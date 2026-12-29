@@ -1,0 +1,261 @@
+use std::bytes::equal;
+use std::bytes::concat;
+use std::byte_fields::contains_word;
+use std::byte_fields::word;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::decimal::digits;
+use std::json::count;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json_members::add;
+use std::json_members::object;
+use std::json_members::ordered_object;
+use std::json_object::checked;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::makoto_digest::v1;
+use std::sha256::hex;
+
+fn join(directory: &[u8], file: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match std::path::join(&directory,&file) { Ok(p) => Some(p), Err(_) => None, }
+}
+
+fn read(file: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    match std::file_snapshot::read(&file,67108864) { Ok(data) => Some(data), Err(_) => None, }
+}
+
+fn load(folder: &[u8], name: &[u8], members: &mut Vec<u8>) -> Option<Vec<u8>> uses fs,alloc {
+    let path = join(&folder,&name)?;
+    let data = read(&path)?;
+    let digest = hex(&data);
+    add(&mut members,&name,&digest,true)?;
+    Some(data)
+}
+
+fn exact(dir: &[u8], expected: usize) -> Option<()> uses fs,alloc {
+    let entries = match std::directory::names(&dir,expected) { Ok(all) => all, Err(_) => { return None; } };
+    if entries.len() != expected { return None; }
+    Some(())
+}
+
+fn text(doc: &[u8], p: usize, key: &[u8]) -> Option<Vec<u8>> uses alloc {
+    string(&doc,field(&doc,p,&key))
+}
+
+fn check_summary(doc: &[u8], total: usize) -> Option<()> uses alloc {
+    let summary = field(&doc,0,b"summary");
+    let tool = field(&doc,0,b"toolchain");
+    let profile = text(&doc,tool,b"saniwa_profile")?;
+    if !equal(&profile,b"makoto-linear/4") || !is_value(&doc,field(&doc,tool,b"ukehi_rules"),b"2")
+        || !is_value(&doc,field(&doc,0,b"stage"),b"\"S0\"")
+        || !is_value(&doc,field(&doc,0,b"assumptions"),b"[]")
+        || count(&doc,summary)? != 4
+        || !is_value(&doc,field(&doc,summary,b"assumed"),b"0")
+        || !is_value(&doc,field(&doc,summary,b"open"),b"0")
+        || unsigned(&doc,field(&doc,summary,b"proved"))? != total as u64
+        || unsigned(&doc,field(&doc,summary,b"total"))? != total as u64 { return None; }
+    let fields = member_offsets(&doc,0)?;
+    let mut arrays = 0usize;
+    for i in 0usize..fields.len() {
+        if i >= fields.len() { return None; }
+        let p = fields[i].value;
+        if p >= doc.len() { return None; }
+        if doc[p] == 91 && count(&doc,p)? > 0 {
+            let name = string(&doc,fields[i].key)?;
+            if !contains_word(b"entry_points environment interfaces obligations",&name) || arrays >= 4 { return None; }
+            arrays += 1;
+        }
+    }
+    if arrays != 4 { return None; }
+    Some(())
+}
+
+fn evidence(folder: &[u8], inv: &[u8], doc: &[u8], total: usize, files: &mut Vec<u8>) -> Option<usize>
+    uses alloc,fs
+{
+    let store = join(&folder,b"arith.evidence")?;
+    exact(&store,total)?;
+    let goals = array_offsets(&inv,field(&inv,0,b"goals"))?;
+    let rows = array_offsets(&doc,field(&doc,0,b"obligations"))?;
+    if rows.len() != total || goals.len() != total { return None; }
+    let mut bytes = 0usize;
+    for i in 0usize..total {
+        if i >= rows.len() || i >= goals.len() { return None; }
+        let row = rows[i];
+        let goal = goals[i];
+        let id = text(&inv,goal,b"id")?;
+        let kind = text(&inv,goal,b"class")?;
+        let digest = text(&inv,goal,b"digest")?;
+        let id2 = text(&doc,row,b"id")?;
+        let kind2 = text(&doc,row,b"class")?;
+        let digest2 = text(&doc,row,b"goal")?;
+        if !equal(&id,&id2) || !equal(&kind,&kind2) || !equal(&digest,&digest2)
+            || !is_value(&doc,field(&doc,row,b"axioms"),b"[]")
+            || !is_value(&doc,field(&doc,row,b"depends_on"),b"[]")
+            || !is_value(&doc,field(&doc,row,b"status"),b"\"proved\"") { return None; }
+        let address = text(&doc,row,b"evidence")?;
+        let key = std::makoto_digest::key(&address)?;
+        let name = concat(b"arith.evidence/",&key)?;
+        let data = load(&folder,&name,&mut files)?;
+        let actual = v1(b"evidence",&data)?;
+        if !equal(&address,&actual) || data.len() > usize::MAX-bytes { return None; }
+        bytes += data.len();
+    }
+    Some(bytes)
+}
+
+fn size(fields: &mut Vec<u8>, key: &[u8], n: usize) -> Option<()> uses alloc {
+    let decimal = digits(n as u64)?;
+    add(&mut fields,&key,&decimal,false)
+}
+
+pub fn identify(folder: &[u8], fixture: &[u8], total: usize, expected: &[u8]) -> Option<Vec<u8>> {
+    if total == 0 || total > 65536 { return None; }
+    exact(&folder,11)?;
+    let mut files: Vec<u8> = vec_new();
+    let names = b"definitions.txt hosts.json Kamotsu.lock Kamotsu.toml";
+    let mut pos = 0usize;
+    while pos < names.len() decreases names.len()-pos {
+        let part = word(&names,pos)?;
+        load(&folder,&names[part.start..part.end],&mut files)?;
+        pos = part.next;
+    }
+    let source = load(&folder,b"main.mkt",&mut files)?;
+    let contract = load(&folder,b"main.spec.mkt",&mut files)?;
+    let sample = read(&fixture)?;
+    if !equal(&source,&sample) || contract.len() != 0 { return None; }
+    let core = load(&folder,b"core.json",&mut files)?;
+    let canonical = std::json_order::sorted_utf8(&core)?;
+    if !equal(&canonical,&core) { return None; }
+    let raw = load(&folder,b"inventory.json",&mut files)?;
+    let inv = checked(&raw)?;
+    let artifact = load(&folder,b"arith",&mut files)?;
+    let manifest = load(&folder,b"arith.ofuda",&mut files)?;
+    let doc = checked(&manifest)?;
+    let core_id = v1(b"core",&core)?;
+    let computed = v1(b"artifact",&artifact)?;
+    let claim = text(&doc,field(&doc,0,b"artifact"),b"digest")?;
+    let goal_core = text(&inv,0,b"core")?;
+    let receipt_core = text(&doc,0,b"core")?;
+    if !equal(&computed,&claim) || !equal(&goal_core,&core_id) || !equal(&receipt_core,&core_id)
+        || !is_value(&inv,field(&inv,0,b"rules"),b"2") { return None; }
+    check_summary(&doc,total)?;
+    let n = evidence(&folder,&inv,&doc,total,&mut files)?;
+    let hashes = object(&files)?;
+    let encoded = std::json_text::spaced(&hashes)?;
+    let pin = hex(&encoded);
+    if !equal(&expected,b"open") && !equal(&pin,&expected) { return None; }
+    let ofuda = v1(b"ofuda",&manifest)?;
+    let mut out: Vec<u8> = vec_new();
+    add(&mut out,b"archive",&pin,true)?;
+    size(&mut out,b"core_bytes",core.len())?;
+    add(&mut out,b"core",&core_id,true)?;
+    size(&mut out,b"ofuda_bytes",manifest.len())?;
+    add(&mut out,b"ofuda",&ofuda,true)?;
+    size(&mut out,b"receipts",total)?;
+    size(&mut out,b"evidence_bytes",n)?;
+    let data = ordered_object(&out)?;
+    if data.len() == 0 { return None; }
+    Some(data)
+}
+
+pub fn rows(plan: &[u8]) -> Option<Vec<u8>> {
+    let all = array_offsets(&plan,0)?;
+    let mut out = writer();
+    for i in 0usize..all.len() {
+        if i >= all.len() { return None; }
+        let row = all[i];
+        let key = string(&plan,item(&plan,row,0))?;
+        let count = unsigned(&plan,item(&plan,row,1))?;
+        let fixture = string(&plan,item(&plan,row,2))?;
+        put(&mut out,&key);
+        put(&mut out,b"\t");
+        number(&mut out,count);
+        put(&mut out,b"\t");
+        put(&mut out,&fixture);
+        put(&mut out,b"\n");
+    }
+    let data = finish(out)?;
+    if data.len() == 0 { return None; }
+    Some(data)
+}
+
+pub fn inventory(plan: &[u8], archive: &[u8], reports: &[u8], format: &[u8]) -> Option<Vec<u8>> {
+    let cases = array_offsets(&plan,0)?;
+    if cases.len() == 0 { return None; }
+    exact(&archive,cases.len())?;
+    let mut fields: Vec<u8> = vec_new();
+    for i in 0usize..cases.len() {
+        if i >= cases.len() { return None; }
+        let row = cases[i];
+        let key = string(&plan,item(&plan,row,0))?;
+        let file = join(&reports,&key)?;
+        let data = read(&file)?;
+        let summary = checked(&data)?;
+        if unsigned(&summary,field(&summary,0,b"receipts"))? != unsigned(&plan,item(&plan,row,1))? { return None; }
+        add(&mut fields,&key,&summary,false)?;
+    }
+    let records = if equal(&format,b"sorted") { object(&fields)? } else { ordered_object(&fields)? };
+    let line = std::json_text::spaced(&records)?;
+    // The old Boxes and Combined logs print a dictionary with single
+    // quotes. Only controlled ASCII names, addresses and integers occur.
+    let output = if equal(&format,b"console") {
+        std::source_text::replace_all(&line,b"\"",b"'")?
+    } else if equal(&format,b"sorted") || equal(&format,b"json") { line } else { return None; };
+    let final_line = concat(&output,b"\n")?;
+    if final_line.len() == 0 { return None; }
+    Some(final_line)
+}
+
+fn closure(dir: &[u8], folder: &[u8], suffix: &[u8], fields: &mut Vec<u8>) -> Option<()> uses fs,alloc {
+    let path = join(&dir,&folder)?;
+    let names = match std::directory::names(&path,256) { Ok(entries) => entries, Err(_) => { return None; } };
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        if std::bytes::ends_with(&names[i],&suffix) {
+            let key = join(&folder,&names[i])?;
+            load(&dir,&key,&mut fields)?;
+        }
+    }
+    Some(())
+}
+
+pub fn producers(kind: &[u8], dir: &[u8], controls: bool) -> Option<Vec<u8>> {
+    if !contains_word(b"loans boxes combined",&kind) || dir.len() == 0 { return None; }
+    let files = b"loan_counter.sh open_loans_release.sh open_cases/host.sh render/fixtures/Linear.json open_cases/Kamotsu.toml open_cases/build.sh open_cases/plans.json open_cases/controls.json";
+    let mut fields: Vec<u8> = vec_new();
+    let mut pos = 0usize;
+    while pos < files.len() decreases files.len()-pos {
+        let part = word(&files,pos)?;
+        load(&dir,&files[part.start..part.end],&mut fields)?;
+        pos = part.next;
+    }
+    closure(&dir,b"open_cases",b".lean.in",&mut fields)?;
+    closure(&dir,b"open_cases/src",b".mkt",&mut fields)?;
+    let files_doc = object(&fields)?;
+    let spaced = std::json_text::spaced(&files_doc)?;
+    let actual = hex(&spaced);
+    let archive = join(&dir,b"open_cases/archive.json")?;
+    let raw = read(&archive)?;
+    let doc = checked(&raw)?;
+    let expected = text(&doc,0,b"driver")?;
+    if !equal(&actual,&expected) { return None; }
+    let family = member_offsets(&doc,field(&doc,0,&kind))?;
+    let mut selected: Vec<u8> = vec_new();
+    for i in 0usize..family.len() {
+        if i >= family.len() { return None; }
+        let key = string(&doc,family[i].key)?;
+        if std::bytes::ends_with(&key,b"_controls") == controls {
+            std::json_members::add_value(&mut selected,&key,&doc,family[i].value)?;
+        }
+    }
+    let output = object(&selected)?;
+    if output.len() == 0 { return None; }
+    Some(output)
+}

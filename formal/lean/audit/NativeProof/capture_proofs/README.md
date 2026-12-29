@@ -5,8 +5,8 @@ run the live checks and the native emission smoke test.
 
 ```sh
 a=audit/NativeProof
-python3 -B "$a/arena_capture.py" --audit --history history
-python3 -B "$a/arena_capture.py" --audit --history history --sanitize
+bash "$a/arena_capture.sh" --audit --history history
+bash "$a/arena_capture.sh" --audit --history history --sanitize
 bash "$a/capture_proofs/test.sh" history
 ```
 
@@ -14,10 +14,10 @@ For full Lean and leanchecker replay, use a new output directory and the
 matching pinned store checkout with the Lean dependencies built.
 
 ```sh
-lake env python3 -B audit/NativeProof/kvstore_controls.py --lean --export-history history-new
+lake env bash audit/NativeProof/kvstore_controls.sh --lean --export-history history-new
 ```
 
-The [capture adapter](../arena_capture.py) collects all 36 prefixes and
+The [capture adapter](../arena_capture.sh) collects all 36 prefixes and
 checks the portable arena trace against the export, including its final
 newline. For the Lean run, the [source generator](src/models.mkt)
 checks the submission order of [148 models](models.txt) and

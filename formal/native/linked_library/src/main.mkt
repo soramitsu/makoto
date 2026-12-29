@@ -1,0 +1,213 @@
+// Compare the emitted Core and ordered Ukehi statements with the signed
+// source receipt before compiling the retained Core entry table.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::json::field;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_object::checked;
+use std::json_order::sorted_ascii;
+use std::json_text::indented;
+use std::makoto_digest::v1;
+use std::sha256::hex;
+
+fn canonical(cert: &[u8], core: &[u8], emitted: &[u8]) -> Option<()> uses alloc {
+    let package = field(&cert,0,b"package");
+    let summary = field(&cert,0,b"summary");
+    if !is_value(&cert,field(&cert,package,b"name"),b"\"norito\"")
+        || !is_value(&cert,field(&cert,package,b"kind"),b"\"lib\"")
+        || !is_value(&cert,field(&cert,0,b"stage"),b"\"S0\"")
+        || !is_value(&cert,field(&cert,0,b"assumptions"),b"[]")
+        || unsigned(&cert,field(&cert,summary,b"open"))? != 0
+        || unsigned(&cert,field(&cert,summary,b"assumed"))? != 0
+        || unsigned(&cert,field(&cert,summary,b"proved"))? != unsigned(&cert,field(&cert,summary,b"total"))? {
+        return None;
+    }
+    if emitted.len() == 0 || core.len() != emitted.len()-1 || emitted[emitted.len()-1] != 10
+        || !equal(&core,&emitted[0..emitted.len()-1]) { return None; }
+    let signed = string(&cert,field(&cert,0,b"core"))?;
+    let artifact = string(&cert,field(&cert,field(&cert,0,b"artifact"),b"digest"))?;
+    let core_id = v1(b"core",&core)?;
+    let file_id = v1(b"artifact",&core)?;
+    if !equal(&signed,&core_id) || !equal(&artifact,&file_id) { return None; }
+    Some(())
+}
+
+fn table(core: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let doc = checked(&core)?;
+    let functions = array_offsets(&doc,field(&doc,0,b"fns"))?;
+    let mut out = writer();
+    put(&mut out,b"#define main norito_generated_main\n#include \"library.c\"\n#undef main\n");
+    put(&mut out,b"__attribute__((used,visibility(\"default\"))) void (*const makoto_core_entries[])(void) = {\n");
+    for i in 0usize..functions.len() {
+        if i >= functions.len() { return None; }
+        let intrinsic = field(&doc,functions[i],b"intrinsic");
+        if intrinsic >= doc.len() { return None; }
+        if is_value(&doc,intrinsic,b"null") {
+            put(&mut out,b" (void (*)(void))mk_fn");
+            number(&mut out,i as u64);
+            put(&mut out,b",\n");
+        } else {
+            put(&mut out,b" 0,\n");
+        }
+    }
+    put(&mut out,b"};\n");
+    finish(out)
+}
+
+fn statement(out: &mut Writer, doc: &[u8], row: usize) -> Option<()> uses alloc {
+    put(&mut out,b"{\"id\":");
+    put_json(&mut out,&doc,field(&doc,row,b"id"))?;
+    put(&mut out,b",\"class\":");
+    put_json(&mut out,&doc,field(&doc,row,b"class"))?;
+    put(&mut out,b",\"span\":");
+    put_json(&mut out,&doc,field(&doc,row,b"span"))?;
+    put(&mut out,b",\"depends_on\":");
+    put_json(&mut out,&doc,field(&doc,row,b"depends_on"))?;
+    put(&mut out,b",\"goal\":");
+    put_json(&mut out,&doc,field(&doc,row,b"goal"))?;
+    put(&mut out,b"}");
+    Some(())
+}
+
+fn obligations(cert: &[u8], lines: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let doc = std::json_text::from_lines(&lines)?;
+    if !std::json_object::unique_names(&doc) { return None; }
+    let records = array_offsets(&doc,0)?;
+    let goals = field(&cert,0,b"obligations");
+    let signed = array_offsets(&cert,goals)?;
+    let unique = std::json_array::index_by_string(&cert,goals,b"id")?;
+    let defs = string(&cert,field(&cert,0,b"definitions"))?;
+    let count = std::decimal::digits(signed.len() as u64)?;
+    let status = std::template::render_two(b"generated @0@ obligations (definitions @1@); ledger: 0 entries",&count,&defs)?;
+    let mut found = false;
+    let mut expected = writer();
+    let mut actual = writer();
+    put(&mut expected,b"[");
+    put(&mut actual,b"[");
+    let mut at = 0usize;
+    for i in 0usize..records.len() {
+        if i >= records.len() { return None; }
+        let row = records[i];
+        let kind = string(&doc,field(&doc,row,b"kind"))?;
+        if equal(&kind,b"status") && is_value(&doc,field(&doc,row,b"component"),b"\"Ukehi\"") {
+            let message = string(&doc,field(&doc,row,b"message"))?;
+            if equal(&message,&status) { found = true; }
+        }
+        if !equal(&kind,b"obligation") { continue; }
+        if at >= signed.len() { return None; }
+        if at > 0 { put(&mut actual,b","); put(&mut expected,b","); }
+        statement(&mut actual,&doc,row)?;
+        statement(&mut expected,&cert,signed[at])?;
+        at += 1;
+    }
+    if !found || at != signed.len() { return None; }
+    put(&mut expected,b"]");
+    put(&mut actual,b"]");
+    let target = finish(expected)?;
+    let emitted = finish(actual)?;
+    let signed_order = sorted_ascii(&target)?;
+    let order = sorted_ascii(&emitted)?;
+    if !equal(&order,&signed_order) { return None; }
+    let mut members: Vec<u8> = vec_new();
+    add(&mut members,b"count",&count,false)?;
+    add(&mut members,b"definitions",&defs,true)?;
+    let identity = hex(&order);
+    add(&mut members,b"ordered_statements_sha256",&identity,true)?;
+    std::json_members::ordered_object(&members)
+}
+
+fn input(at: usize) -> Option<Vec<u8>> uses alloc,env,fs {
+    read_argument(at,134217728)
+}
+
+fn hash_file(members: &mut Vec<u8>, name: &[u8], at: usize) -> Option<()> uses alloc,env,fs {
+    let contents = input(at)?;
+    let digest = hex(&contents);
+    add(&mut members,&name,&digest,true)
+}
+
+fn report(raw: &[u8], cert: &[u8]) -> Option<Vec<u8>> uses alloc,env,fs {
+    let lines = input(5)?;
+    let source = obligations(&cert,&lines)?;
+    let index = input(9)?;
+    let doc = checked(&index)?;
+    let entries = input(10)?;
+    let table_doc = std::json_text::compact(&entries)?;
+    let bound = array_offsets(&table_doc,0)?;
+    let routines = array_offsets(&doc,field(&doc,0,b"functions"))?;
+    let flags = input(11)?;
+    let options = std::json_lines::strings(&flags)?;
+    let ofuda = v1(b"ofuda",&raw)?;
+    let n = std::decimal::digits(bound.len() as u64)?;
+    let total = std::decimal::digits(routines.len() as u64)?;
+    let mut members: Vec<u8> = vec_new();
+    add(&mut members,b"source_certificate",&ofuda,true)?;
+    add_value(&mut members,b"canonical_core",&cert,field(&cert,0,b"core"))?;
+    add(&mut members,b"emitter_source_obligations",&source,false)?;
+    add_value(&mut members,b"toolchain",&cert,field(&cert,field(&cert,0,b"toolchain"),b"build"))?;
+    hash_file(&mut members,b"compiler_sha256",6)?;
+    hash_file(&mut members,b"generated_c_sha256",7)?;
+    hash_file(&mut members,b"image_sha256",8)?;
+    add(&mut members,b"entries",&n,false)?;
+    add(&mut members,b"functions",&total,false)?;
+    add(&mut members,b"c_flags",&options,false)?;
+    add(&mut members,b"install_name",b"@rpath/library.dylib",true)?;
+    add(&mut members,b"codesign_identifier",b"library.dylib",true)?;
+    let record = std::json_members::ordered_object(&members)?;
+    let destination = path_argument(12)?;
+    let sorted = sorted_ascii(&record)?;
+    let archived = indented(&sorted,2)?;
+    let file = std::bytes::concat(&archived,b"\n")?;
+    match std::fs::write_new(&destination,&file) {
+        Ok(_) => {},
+        Err(_) => { return None; },
+    }
+    let pretty = indented(&record,2)?;
+    std::bytes::concat(&pretty,b"\n")
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs {
+    let mode = path_argument(1)?;
+    let raw = input(2)?;
+    let cert = checked(&raw)?;
+    let mut extra = [0u8;1];
+    if equal(&mode,b"obligations") {
+        let end = os_arg(4,&mut extra);
+        if end != -2 { return None; }
+        let lines = input(3)?;
+        return obligations(&cert,&lines);
+    }
+    let core = input(3)?;
+    let emitted = input(4)?;
+    canonical(&cert,&core,&emitted)?;
+    if equal(&mode,b"table") {
+        let end = os_arg(5,&mut extra);
+        if end != -2 { return None; }
+        return table(&core);
+    }
+    if equal(&mode,b"report") {
+        let end = os_arg(13,&mut extra);
+        if end != -2 { return None; }
+        return report(&raw,&cert);
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(bytes) => { print_bytes(&bytes); 0 },
+        None => { eprint_bytes(b"invalid Norito source certificate, Core or compiler observations\n"); 1 },
+    }
+}

@@ -1,0 +1,324 @@
+use loans::raw;
+use term_bindings::bindings;
+use std::bit_fields::relative;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::byte_writer::take;
+use std::byte_writer::put_json;
+use std::bytes::equal;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::decimal::digits;
+use std::json::field;
+use std::json::item;
+use std::json_string::encode;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::json_value::boolean;
+use std::json_value::string;
+use std::little_endian::load32;
+use std::template::render;
+use std::template::render_one;
+
+struct WriterInputs {
+    start: u64, lines: Vec<usize>, binders: Vec<u8>, args: Vec<u8>, header: Vec<u8>,
+    targets: [u64;3], env: Vec<u8>, apply_header: Vec<u8>,
+}
+
+// Index the three callee contracts by name. The environment uses increasing
+// addresses, while each execution retains its original order of transfers.
+fn inputs(d: &[u8], apply_header: &[u8]) -> Option<WriterInputs> uses alloc {
+    let start = unsigned(&d,field(&d,0,b"start"))?;
+    let rows = array_offsets(&d,field(&d,0,b"targets"))?;
+    if start == 0 || start%4 != 0 || start > 0xffffffff || rows.len() != 3 { return None; }
+    let mut targets = [0u64;3];
+    let mut env = writer();
+    put(&mut env,b"[");
+    let mut last = 0u64;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let target = unsigned(&d,item(&d,rows[i],0))?;
+        let name = string(&d,item(&d,rows[i],1))?;
+        if target <= last || target%4 != 0 || target > 0xffffffff { return None; }
+        if equal(&name,b"crc") { targets[0] = target; }
+        if equal(&name,b"write_header") { targets[1] = target; }
+        if equal(&name,b"write_word") { targets[2] = target; }
+        if i > 0 { put(&mut env,b", "); }
+        number(&mut env,target);
+        last = target;
+    }
+    put(&mut env,b"]");
+    if targets[0] == 0 || targets[1] == 0 || targets[2] == 0 { return None; }
+    let args = string(&d,field(&d,0,b"args"))?;
+    let binders = string(&d,field(&d,0,b"bind"))?;
+    let lines = array_offsets(&d,field(&d,0,b"lines"))?;
+    let hdr = render_one(b"hdr schemaHdr out schema schemaValue cap layout (offset @0@) (size @0@)",&args)?;
+    let apply = render_one(&apply_header,&hdr)?;
+    Some(WriterInputs {start:start,lines:lines,binders:binders,args:args,header:hdr,
+                       targets:targets,env:finish(env)?,apply_header:apply})
+}
+
+fn definition(out: &mut Writer, d: &[u8], input: &WriterInputs, name: &[u8],
+              ty: &[u8], expr: &[u8]) -> Option<()> uses alloc {
+    let values = bindings(&d,&input.lines,&expr)?;
+    put(&mut out,b"def ");
+    put(&mut out,&name);
+    put(&mut out,b" ");
+    put(&mut out,&input.binders);
+    put(&mut out,b" : ");
+    put(&mut out,&ty);
+    put(&mut out,b" :=\n");
+    put(&mut out,&values);
+    put(&mut out,b"\n");
+    Some(())
+}
+
+// Keep decisions in trace order, including repeated uses of a condition.
+// Lean checks the fixed branch outcomes against the linked instructions.
+fn guards(out: &mut Writer, d: &[u8], input: &WriterInputs, row: usize, index: &[u8]) -> Option<()> uses alloc {
+    let selected = array_offsets(&d,item(&d,row,0))?;
+    let observed = array_offsets(&d,item(&d,row,1))?;
+    if selected.len() != observed.len() { return None; }
+    let mut fixed = writer();
+    let mut actual = writer();
+    put(&mut fixed,b"[");
+    put(&mut actual,b"[");
+    for i in 0usize..selected.len() {
+        if i >= selected.len() || i >= observed.len() { return None; }
+        let pc = unsigned(&d,item(&d,selected[i],0))?;
+        if pc != unsigned(&d,item(&d,observed[i],0))? { return None; }
+        let bit = boolean(&d,item(&d,selected[i],1))?;
+        let term = string(&d,item(&d,observed[i],1))?;
+        if i > 0 {
+            put(&mut fixed,b",");
+            put(&mut actual,b",");
+        }
+        put(&mut fixed,b"(");
+        number(&mut fixed,pc);
+        if bit { put(&mut fixed,b",true)"); }
+        else { put(&mut fixed,b",false)"); }
+        put(&mut actual,b"(");
+        number(&mut actual,pc);
+        put(&mut actual,b",");
+        put(&mut actual,&term);
+        put(&mut actual,b")");
+    }
+    put(&mut fixed,b"]");
+    put(&mut actual,b"]");
+    let actual_text = finish(actual)?;
+    let fixed_text = finish(fixed)?;
+    let guard = concat(b"guards",&index)?;
+    definition(&mut out,&d,&input,&guard,b"List (Nat × Bool)",&actual_text)?;
+    put(&mut out,b"def fixed");
+    put(&mut out,&index);
+    put(&mut out,b" : List (Nat × Bool) := ");
+    put(&mut out,&fixed_text);
+    put(&mut out,b"\n");
+    let facts = concat(b"facts",&index)?;
+    let value = string(&d,item(&d,row,2))?;
+    definition(&mut out,&d,&input,&facts,b"Bool",&value)
+}
+
+struct Witnesses {
+    sites: [u64;3], first: usize, steps: u64,
+}
+
+struct Calls {
+    text: Vec<u8>, evidence: Vec<u8>, header: bool,
+}
+
+fn calls(w: &mut Witnesses, d: &[u8], code: &[u8], input: &WriterInputs,
+         items: usize, index: usize, steps: u64) -> Option<Calls> uses alloc {
+    let sites = array_offsets(&d,items)?;
+    let mut text = writer();
+    let mut evidence = writer();
+    put(&mut text,b"[");
+    if sites.len() == 0 {
+        put(&mut evidence,b"    simp at mem\n");
+    } else {
+        put(&mut evidence,b"    simp only [List.mem_cons,List.not_mem_nil,or_false] at mem\n    rcases mem with rfl");
+        for i in 1usize..sites.len() { put(&mut evidence,b" | rfl"); }
+        put(&mut evidence,b"\n");
+    }
+    let mut header = false;
+    for i in 0usize..sites.len() {
+        if i >= sites.len() { return None; }
+        let pc = unsigned(&d,item(&d,sites[i],0))?;
+        let dest = unsigned(&d,item(&d,sites[i],1))?;
+        if pc < input.start || pc%4 != 0 || pc-input.start >= code.len() as u64 { return None; }
+        let word = load32(&code,(pc-input.start) as usize) as u64;
+        if word >> 26 != 37 || relative(pc,word & 0x3ffffff,26,2)? != dest { return None; }
+        if i > 0 { put(&mut text,b","); }
+        put(&mut text,b"(");
+        number(&mut text,pc);
+        put(&mut text,b",");
+        number(&mut text,dest);
+        put(&mut text,b")");
+        put(&mut evidence,b"    · simp only [Child, Prod.mk.injEq, Nat.reduceEqDiff, and_self, if_true, if_false]\n");
+        let mut kind = 0usize;
+        if dest == input.targets[0] {
+            if w.sites[0] == 0 {
+                w.first = index;
+                w.steps = steps;
+            }
+            put(&mut evidence,b"      exact Norito.Release.Crc64Progress.helperReturns\n");
+        } else if dest == input.targets[1] {
+            kind = 1;
+            header = true;
+            put(&mut evidence,&input.apply_header);
+        } else if dest == input.targets[2] {
+            kind = 2;
+            put(&mut evidence,b"      exact HeaderProgress.calleeReturns\n");
+        } else { return None; }
+        if kind >= 3 || (w.sites[kind] != 0 && w.sites[kind] != pc) { return None; }
+        w.sites[kind] = pc;
+    }
+    put(&mut text,b"]");
+    Some(Calls {text:finish(text)?,evidence:finish(evidence)?,header:header})
+}
+
+fn children(w: &Witnesses, input: &WriterInputs) -> Option<Vec<u8>> uses alloc {
+    let mut text = writer();
+    let mut previous = 0u64;
+    for rank in 0usize..3usize {
+        let mut key = 3usize;
+        let mut pc = u64::MAX;
+        for i in 0usize..3usize {
+            if i >= 3 { return None; }
+            if w.sites[i] > previous && w.sites[i] < pc {
+                key = i;
+                pc = w.sites[i];
+            }
+        }
+        if key >= 3 { return None; }
+        previous = pc;
+        put(&mut text,b"  if site = (");
+        number(&mut text,pc);
+        put(&mut text,b",");
+        number(&mut text,input.targets[key]);
+        put(&mut text,b") then ");
+        if key == 0 { put(&mut text,b"propositionOf Norito.Release.Crc64Progress.helperReturns"); }
+        else if key == 1 {
+            put(&mut text,b"HeaderDone ");
+            put(&mut text,&input.header);
+        } else { put(&mut text,b"HeaderProgress.WordReturns"); }
+        put(&mut text,b" else\n");
+    }
+    finish(text)
+}
+
+struct Sections {
+    definitions: Writer, alternatives: Writer, simp: Writer,
+    walks: Writer, done: Writer, cases: Writer, branches: Writer, records: Writer,
+}
+
+fn path(out: &mut Sections, input: &WriterInputs, index: usize, steps: u64, calls: &Calls,
+        done: &[u8]) -> Option<()> uses alloc {
+    let n = digits(index as u64)?;
+    let vars = [copy(&n)?,copy(&input.args)?];
+    let named = render_one(b"guards@0@,fixed@0@,facts@0@,",&n)?;
+    put(&mut out.simp,&named);
+    if index != 0 {
+        put(&mut out.alternatives,b" ∨\n  ");
+        put(&mut out.cases,b" | ");
+    }
+    put(&mut out.cases,b"path");
+    let condition = render(b"(guards@0@ @1@ = fixed@0@ ∧ facts@0@ @1@ = true",&vars)?;
+    put(&mut out.alternatives,&condition);
+    if calls.header {
+        let valid = render_one(b" ∧ (HeaderGuardsPlain.valid @0@ = true ∨ HeaderGuardsPadded.valid @0@ = true)",&input.header)?;
+        put(&mut out.alternatives,&valid);
+    }
+    put(&mut out.alternatives,b")");
+    let fields = [copy(&n)?,digits(steps)?,copy(&calls.text)?];
+    let walk = render(b"theorem fixedWalk@0@ : trace env start raw @1@ start fixed@0@ = some @2@ := by decide +kernel\n",&fields)?;
+    put(&mut out.walks,&walk);
+    let args = [copy(&n)?,digits(steps)?,copy(&input.args)?,copy(&calls.text)?];
+    let ctor = render(&done,&args)?;
+    put(&mut out.done,&ctor);
+    put(&mut out.branches,b"  · obtain ⟨walk,abi");
+    if calls.header { put(&mut out.branches,b",header"); }
+    let apply = render_one(b"⟩ := path\n    apply Done.p@0@ (by simpa only [walk] using fixedWalk@0@) abi\n    intro site mem\n",&n)?;
+    put(&mut out.branches,&apply);
+    put(&mut out.branches,&calls.evidence);
+    Some(())
+}
+
+fn modules(out: &mut Sections, input: &WriterInputs, w: &Witnesses, code: &[u8],
+           write: bool, rules: &[Vec<u8>]) -> Option<Vec<u8>> uses alloc {
+    if rules.len() != 6 || w.sites[0] < input.start { return None; }
+    let imports = if write { copy(b"import audit.Norito.SliceDistance\n")? } else { copy(b"")? };
+    let name = if write { copy(b"WritePaths")? } else { copy(b"SealPaths")? };
+    let parent = if write { copy(b"WriteFrame")? } else { copy(b"SealFrame")? };
+    let distance = if write {
+        render_one(b"  have distance := Norito.SliceDistance.word_distance out cap src srcLen (offset @0@) n\n",&input.args)?
+    } else { copy(b"")? };
+    let definitions = take(&mut out.definitions)?;
+    let alternatives = take(&mut out.alternatives)?;
+    let simp = take(&mut out.simp)?;
+    let walks = take(&mut out.walks)?;
+    let done = take(&mut out.done)?;
+    let cases = take(&mut out.cases)?;
+    let branches = take(&mut out.branches)?;
+    let records = take(&mut out.records)?;
+    let params = [imports,copy(&name)?,definitions,copy(&input.binders)?,copy(&input.args)?,
+                  alternatives,distance,simp,copy(&rules[4])?];
+    let arguments = render(&rules[0],&params)?;
+    let values = [name,parent,copy(&rules[5])?,digits(input.start)?,raw(&code)?,copy(&input.env)?,
+                  copy(&input.binders)?,children(&w,&input)?,walks,done,
+                  copy(&input.args)?,cases,branches,
+                  digits((w.sites[0]-input.start)/4)?,digits(w.steps)?,digits(w.first as u64)?];
+    let source = render(&rules[1],&values)?;
+    let partition = encode(&arguments)?;
+    let module_text = encode(&source)?;
+    let mut packet = writer();
+    put(&mut packet,b"[");
+    put(&mut packet,&partition);
+    put(&mut packet,b",");
+    put(&mut packet,&module_text);
+    put(&mut packet,b",[");
+    put(&mut packet,&records);
+    put(&mut packet,b"]]");
+    finish(packet)
+}
+
+pub fn writers(d: &[u8], code: &[u8], rules: &[Vec<u8>]) -> Option<Vec<u8>> {
+    if code.len() == 0 || code.len()%4 != 0 || code.len() > 67108864 || rules.len() != 6 { return None; }
+    let name = string(&d,field(&d,0,b"name"))?;
+    let write = equal(&name,b"write_frame");
+    if !write && !equal(&name,b"seal_frame") { return None; }
+    let input = inputs(&d,&rules[3])?;
+    let mut out = Sections {definitions:writer(),alternatives:writer(),simp:writer(),walks:writer(),
+                            done:writer(),cases:writer(),branches:writer(),records:writer()};
+    let domain = string(&d,field(&d,0,b"domain"))?;
+    let offset = string(&d,field(&d,0,b"offset"))?;
+    let size = string(&d,field(&d,0,b"size"))?;
+    definition(&mut out.definitions,&d,&input,b"valid",b"Bool",&domain)?;
+    definition(&mut out.definitions,&d,&input,b"offset",b"BitVec 64",&offset)?;
+    definition(&mut out.definitions,&d,&input,b"size",b"BitVec 64",&size)?;
+    let mut w = Witnesses {sites:[0u64;3],first:0,steps:0};
+    let rows = array_offsets(&d,field(&d,0,b"paths"))?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        let count = unsigned(&d,item(&d,row,4))?;
+        if count == 0 { return None; }
+        let transfers = item(&d,row,3);
+        let c = calls(&mut w,&d,&code,&input,transfers,i,count)?;
+        let index = digits(i as u64)?;
+        guards(&mut out.definitions,&d,&input,row,&index)?;
+        path(&mut out,&input,i,count,&c,&rules[2])?;
+        if i > 0 { put(&mut out.records,b","); }
+        put(&mut out.records,b"{\"caller_steps\":");
+        number(&mut out.records,count);
+        put(&mut out.records,b",\"guards\":");
+        put_json(&mut out.records,&d,item(&d,row,0))?;
+        put(&mut out.records,b",\"calls\":");
+        put_json(&mut out.records,&d,transfers)?;
+        put(&mut out.records,b"}");
+    }
+    modules(&mut out,&input,&w,&code,write,&rules)
+}

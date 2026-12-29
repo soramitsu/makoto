@@ -1,0 +1,39 @@
+/// Result of publishing an exclusively created named temporary file.
+pub enum Published {
+    /// The original file contents were synced, the destination linked and the staging name removed.
+    Complete,
+    /// The operation did not install the destination.
+    Refused,
+    /// The destination was installed, but removing the staging name failed.
+    CleanupPending,
+}
+
+/// Create a private stage at the supplied path, write and sync the initialized
+/// bytes, then publish at destination without replacing an existing entry.
+/// Both paths must name distinct entries in a directory controlled by the caller. Sync the
+/// containing directory separately before acknowledging durable publication.
+pub fn publish_new(
+    stage: &[u8],
+    stage_len: usize,
+    destination: &[u8],
+    name_len: usize,
+    data: &[u8],
+    used: usize,
+) -> Published
+    uses fs
+    ensures used > data.len() ==> result == Published::Refused
+    ensures (stage_len == 0 || stage_len > stage.len()) ==> result == Published::Refused
+    ensures (name_len == 0 || name_len > destination.len()) ==> result == Published::Refused
+    ensures forall |k in 0..stage.len()|
+        k < stage_len && stage[k] == 0 ==> result == Published::Refused
+    ensures forall |k in 0..destination.len()|
+        k < name_len && destination[k] == 0 ==> result == Published::Refused
+    ensures stage_len == name_len && stage@ == destination@ ==> result == Published::Refused;
+
+example publish_new("a", 1, "b", 1, [1], 2) == Published::Refused;
+example publish_new("a", 2, "b", 1, [], 0) != Published::Complete;
+example publish_new("a", 1, "a", 1, [], 0) == Published::Refused;
+example publish_new("", 0, "b", 1, [], 0) != Published::CleanupPending;
+example publish_new([65, 0], 2, "b", 1, [], 0) == Published::Refused;
+example publish_new("a", 1, [0], 1, [], 0) == Published::Refused;
+example publish_new("a", 1, "b", 2, [], 0) == Published::Refused;

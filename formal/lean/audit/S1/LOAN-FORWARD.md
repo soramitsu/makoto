@@ -141,8 +141,8 @@ archived hashes. This qualification does not execute a new interpreter
 observation during offline reconstruction.
 
 ```sh
-audit=formal/lean/audit/S1/loan_lengths.py
-python3.12 -OBS "$audit" --forward --bundle "$prior" --artifacts "$artifacts" \
+audit=formal/lean/audit/S1/loan_lengths.sh
+bash "$audit" --forward --bundle "$prior" --artifacts "$artifacts" \
   --check-report "$artifacts/forward/report.json"
 ```
 
@@ -150,7 +150,7 @@ For a clean single-worker replay use Lean 4.30.0 and leanchecker.
 
 ```sh
 work="$(mktemp -d)"
-nice -n 14 python3.12 -OBS "$audit" --forward --bundle "$prior" --artifacts "$artifacts" \
+nice -n 14 bash "$audit" --forward --bundle "$prior" --artifacts "$artifacts" \
   --report "$work/report.json" --emit "$work/sources"
 cmp "$work/report.json" "$artifacts/forward/report.json"
 ```
@@ -162,11 +162,11 @@ run records the measured current launcher digest. Check the two identities
 before comparing all other report fields.
 
 ```sh
-nice -n 14 python3.12 -OBS "$audit" --forward --bundle "$prior" --artifacts "$artifacts" \
+nice -n 14 bash "$audit" --forward --bundle "$prior" --artifacts "$artifacts" \
   --packet "$work/new" --compiler "$compiler" --observer "$observer" \
   --harness "$harness" --report "$work/fresh.json"
 test "$(jq -r .inputs.production.interpreter.driver "$work/fresh.json")" = \
-  5b2dfbb50d96be0194b65f11720ba1a89ea200e8007e5773631119fdd8579ad9
+  28be433e429a014d3fe46cb0a456eb4c4f1baab21e3ecebf29fb94799e62ad46
 test "$(jq -r .inputs.production.interpreter.driver "$artifacts/forward/report.json")" = \
   e8521bfa445a9b48fc152001f4e85c8002ed5bf3285dcbc5111ae5d94adc6bec
 jq -S 'del(.inputs.production.interpreter.driver)' "$work/fresh.json" > "$work/new-fields"

@@ -12,8 +12,8 @@ also use `table_cases.json` and `payload_owners.json`.
 
 ```sh
 bash header_records/test.sh "$history"
-python3 -B arena_capture.py --headers --history "$history" --readback
-python3 -B arena_capture.py --headers --history "$history" --readback --sanitize
+bash arena_capture.sh --headers --history "$history" --readback
+bash arena_capture.sh --headers --history "$history" --readback --sanitize
 ```
 
 [The reader](src/main.mkt) consumes the complete shared log before

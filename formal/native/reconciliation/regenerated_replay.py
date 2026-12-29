@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 
 if __package__:
     from . import branch_operands as operands, regenerated_tokens as tokens, regenerated_program as program
-    from . import translation_flow, emulator_callbacks, translation_context, regenerated_recorder, regenerated_stream, branch_profile
+    from . import translation_flow, emulator_callbacks, translation_context, branch_profile
     from . import branch_guards, translation_registers
 else:
     import branch_operands as operands
@@ -17,16 +17,17 @@ else:
     import translation_flow
     import emulator_callbacks
     import translation_context
-    import regenerated_recorder
-    import regenerated_stream
     import branch_profile
     import branch_guards
     import translation_registers
 
 check, read, digest, canonical = operands.check, operands.read, operands.digest, operands.canonical
 HERE = Path(__file__).resolve().parent
+CALLBACK_PROOFS = read(HERE/"recorder_checks/proofs.json",1<<16,"missing callback inventory")
+check(digest(CALLBACK_PROOFS)=="85d9654e8b91a189f563ac0172d8c4fa5db14c4d33b8c3f63955e44f18fd6b88",
+      "changed callback inventory")
 EXTRA = {
-    **regenerated_stream.PROOFS,
+    **{k:tuple(v) for k,v in json.loads(CALLBACK_PROOFS).items()},
     "SailReserved": ("checked arguments", "03"),
     "AddressFlow": ("complete erase exit corresponding stable", "01112"),
     "AddressInstances": ("earlierOk snapshotOk currentOk outputOk matched cross boundary distinguish", "00001211"),
@@ -55,7 +56,7 @@ EXTRA = {
     "BranchObservations": ("oldRead oldCorrect freshRead freshCorrect bound mixed transfer stream cuts allPrefixes interpreted",
                            "12122233333"),
 }
-GENERATED = (*regenerated_stream.DATA, "RecorderReadback", "AddressInstances", "EmulatorReadback", "ContextTables", "RegisterTables",
+GENERATED = ("RetailBoot", "HiddenDispatchData", "RecorderReadback", "AddressInstances", "EmulatorReadback", "ContextTables", "RegisterTables",
              "BranchCode", "BranchProfileCode", "BranchProfileGateCode", "BranchObservations")
 ASSUMPTIONS = {"1": "propext", "2": "propext, Quot.sound", "3": "propext, Classical.choice, Quot.sound"}
 
@@ -87,8 +88,8 @@ def extension(bundle, deps, record):
     for key in ("BranchHalt", "BranchPrefixes", *operands.GENERAL, *EXTRA):
         if key not in GENERATED:
             src[key] = read(HERE/(key+".lean"), 1 << 20, "missing "+key).decode()
-    src.update(regenerated_stream.checked(record["protocol"]))
-    src["RecorderReadback"] = regenerated_recorder.witness(record["recorder"])
+    src.update(tokens.protocol(record["protocol"]))
+    src["RecorderReadback"] = tokens.recorder_witness(record["recorder"])
     src["EmulatorReadback"] = emulator_callbacks.witness(record["callbacks"])
     src["AddressInstances"] = translation_flow.witness(record["address"])
     src["ContextTables"] = translation_context.witness(record["context"])

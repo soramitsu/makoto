@@ -1,0 +1,551 @@
+use std::byte_fields::identifier;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::writer;
+use std::byte_writer::Writer;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::occurrences;
+use std::bytes::starts_with;
+use std::decimal::parse_u64;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::json_value::array_offsets;
+use std::json_value::boolean;
+use std::json_value::same_encoded;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::source_text::replace_all;
+
+fn fail(message: &[u8]) -> Option<Vec<u8>> uses io
+    ensures result == None
+{
+    eprint_bytes(&message);
+    eprint_bytes(b"\n");
+    None
+}
+
+fn letter(c: u8) -> bool {
+    c == 95 || (65 <= c && c <= 90) || (97 <= c && c <= 122)
+}
+
+fn space(c: u8) -> bool {
+    c == 32 || (9 <= c && c <= 13)
+}
+
+fn symbol(c: u8) -> bool {
+    c == 61 || c == 40 || c == 41 || c == 123 || c == 125 || c == 59 || c == 44 || c == 58
+}
+
+fn safe(token: &[u8]) -> bool {
+    if token.len() == 0 { return false; }
+    if token.len() == 1 && symbol(token[0]) { return true; }
+    if equal(&token,b"==") { return true; }
+    if !letter(token[0]) { return false; }
+    for i in 1usize..token.len() {
+        let c = token[i];
+        if !letter(c) && (c < 48 || c > 57) { return false; }
+    }
+    true
+}
+
+fn token(out: &mut Writer, word: &[u8], first: bool) -> () uses alloc {
+    if !first { put(&mut out,b","); }
+    put(&mut out,b"\"");
+    put(&mut out,&word);
+    put(&mut out,b"\"");
+}
+
+// The two assignments use a deliberately small lexical grammar.
+// The C compiler emits exactly one permitted comment spelling.
+fn lex(text: &[u8], c: bool) -> Option<Vec<u8>> uses alloc,io {
+    let mut out = writer();
+    let mut first = true;
+    put(&mut out,b"[");
+    let mut p = 0usize;
+    while p < text.len() decreases text.len()-p {
+        let ch = text[p];
+        if space(ch) { p += 1; continue; }
+        let mut end = p+1;
+        if letter(ch) {
+            let span = identifier(&text,p)?;
+            end = span.end;
+        } else if ch == 61 && p+1 < text.len() && text[p+1] == 61 {
+            end = p+2;
+        } else if ch == 47 && p+1 < text.len() && text[p+1] == 42 {
+            let asterisk = find(&text,b"*",p+2);
+            if asterisk >= text.len() || text.len()-asterisk < 2 || text[asterisk+1] != 47 {
+                return fail(b"unexpected branch comment");
+            }
+            end = asterisk+2;
+            if !c || end <= p || end > text.len() ||
+               !equal(&text[p..end],b"/* unreachable after return */") {
+                return fail(b"unexpected branch comment");
+            }
+            p = end;
+            continue;
+        } else if !symbol(ch) {
+            for i in p+1..text.len() {
+                if i >= text.len() { return None; }
+                if space(text[i]) || symbol(text[i]) || letter(text[i]) { return fail(b"unknown branch token"); }
+            }
+            return fail(b"unconsumed branch text");
+        }
+        if end <= p || end > text.len() { return None; }
+        token(&mut out,&text[p..end],first);
+        first = false;
+        p = end;
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn suffix(word: &[u8], prefix: &[u8]) -> Option<u64> {
+    let pos = prefix.len();
+    if pos >= word.len() || word.len()-pos > 10 || !starts_with(&word,&prefix) ||
+       (word[pos] == 48 && word.len()-pos != 1) { return None; }
+    parse_u64(&word[pos..word.len()])
+}
+
+fn label(doc: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let fields = array_offsets(&doc,0)?;
+    if fields.len() != 2 { return None; }
+    let word = string(&doc,fields[0])?;
+    let prefix = string(&doc,fields[1])?;
+    let mut out = writer();
+    match suffix(&word,&prefix) {
+        Some(n) => number(&mut out,n),
+        None => {
+            put(&mut out,b"unexpected label ");
+            put(&mut out,&word);
+            let message = finish(out)?;
+            return fail(&message);
+        },
+    }
+    finish(out)
+}
+
+fn id(doc: &[u8], offsets: &[usize], pos: usize, prefix: &[u8]) -> Option<u64> uses alloc {
+    if pos >= offsets.len() { return None; }
+    let word = string(&doc,offsets[pos])?;
+    suffix(&word,&prefix)
+}
+
+fn labels(doc: &[u8], fetch: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let fields = array_offsets(&doc,0)?;
+    if fields.len() != 2 { return None; }
+    let hint = array_offsets(&doc,fields[0])?;
+    let reset = array_offsets(&doc,fields[1])?;
+    if hint.len() <= 45 || hint.len() >= 80 { return fail(b"unexpected hint size"); }
+    if reset.len() <= 45 || reset.len() >= 90 { return fail(b"unexpected reset size"); }
+    let local = same_encoded(&doc,hint[20],b"\"{\"",0);
+    let mut jump = 0usize;
+    for i in 0usize..reset.len() {
+        if i >= reset.len() { return None; }
+        if jump == 0 && same_encoded(&doc,reset[i],b"\"goto\"",0) { jump = i+1; }
+    }
+    if jump == 0 { return fail(b"missing exception label"); }
+    let exit = id(&doc,&reset,jump,b"end_block_exception_")?;
+    let mut marker = writer();
+    put(&mut marker,b"end_block_exception_");
+    number(&mut marker,exit);
+    put(&mut marker,b": ;");
+    let text = finish(marker)?;
+    if occurrences(&fetch,&text) != 1 { return fail(b"missing exception label"); }
+    let mut last = 0u64;
+    if local { last = id(&doc,&hint,26,b"zgsz3")?; }
+    let ids = [id(&doc,&hint,9,b"cleanup_")?,id(&doc,&hint,11,b"end_cleanup_")?,
+               id(&doc,&hint,13,b"end_function_")?,id(&doc,&hint,15,b"end_block_exception_")?,
+               id(&doc,&hint,18,b"zcbz3")?,id(&doc,&reset,1,b"zgaz3")?,
+               id(&doc,&reset,13,b"zgsz3")?,id(&doc,&reset,22,b"zgsz3")?,exit,last];
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..10 {
+        if i > 0 { put(&mut out,b","); }
+        number(&mut out,ids[i]);
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+// Only tokens in the assignment grammar can become quoted Lean strings.
+fn strings(doc: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc,io {
+    let items = array_offsets(&doc,pos)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..items.len() {
+        if i >= items.len() { return None; }
+        let word = string(&doc,items[i])?;
+        if !safe(&word) { return fail(b"unsafe token"); }
+        token(&mut out,&word,i == 0);
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn literal(doc: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc,io {
+    let pair = array_offsets(&doc,pos)?;
+    if pair.len() != 2 { return fail(b"expected two token streams"); }
+    let hint = strings(&doc,pair[0])?;
+    let reset = strings(&doc,pair[1])?;
+    let mut out = writer();
+    put(&mut out,b"⟨");
+    put(&mut out,&hint);
+    put(&mut out,b",\n    ");
+    put(&mut out,&reset);
+    put(&mut out,b"⟩");
+    finish(out)
+}
+
+fn declarations(name: &[u8], doc: &[u8], a: usize, b: usize, labels: usize, current: bool) -> Option<Vec<u8>> uses alloc,io {
+    if !equal(&name,b"old") && !equal(&name,b"fresh") { return fail(b"unknown model"); }
+    let ids = array_offsets(&doc,labels)?;
+    if ids.len() != 10 { return fail(b"bad labels"); }
+    let mut numbers = writer();
+    for i in 0usize..10 {
+        if i >= ids.len() { return None; }
+        let n = match unsigned(&doc,ids[i]) {
+            Some(value) => value, None => { return fail(b"bad labels"); },
+        };
+        if n >= 10000000000 { return fail(b"bad labels"); }
+        if i > 0 { put(&mut numbers,b","); }
+        number(&mut numbers,n);
+    }
+    let source = literal(&doc,a)?;
+    let target = literal(&doc,b)?;
+    let values = finish(numbers)?;
+    let mut out = writer();
+    put(&mut out,b"\ndef ");
+    put(&mut out,&name);
+    put(&mut out,b"Src : Tokens := ");
+    put(&mut out,&source);
+    put(&mut out,b"\ndef ");
+    put(&mut out,&name);
+    put(&mut out,b"Tgt : Tokens := ");
+    put(&mut out,&target);
+    put(&mut out,b"\ndef ");
+    put(&mut out,&name);
+    put(&mut out,b"Names : Labels := ⟨");
+    put(&mut out,&values);
+    put(&mut out,b"⟩\ndef ");
+    put(&mut out,&name);
+    put(&mut out,b"Code : Code := ");
+    if current { put(&mut out,b"⟨true,.global⟩"); } else { put(&mut out,b"⟨false,.localVar⟩"); }
+    let mut template = writer();
+    put(&mut template,b"\n\ntheorem @Read :\n    accepts @Src @Tgt @Names @Code @Code = true := by\n  decide +kernel\n");
+    put(&mut template,b"\ntheorem @Correct (s : Store) (trap : Bool) (arg : Option Kind) :\n");
+    put(&mut template,b"    source @Code s trap arg = compiled @Code s trap arg :=\n");
+    put(&mut template,b"  correspondence @Read s trap arg\n\n#print axioms @Read\n#print axioms @Correct\n");
+    let text = finish(template)?;
+    let proofs = replace_all(&text,b"@",&name)?;
+    put(&mut out,&proofs);
+    finish(out)
+}
+
+fn routes(doc: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc,io {
+    let rows = array_offsets(&doc,pos)?;
+    if rows.len() != 64 { return fail(b"unexpected route types"); }
+    let mut out = writer();
+    put(&mut out,b"[\n  ");
+    for i in 0usize..64 {
+        if i >= rows.len() { return None; }
+        let fields = array_offsets(&doc,rows[i])?;
+        if fields.len() != 3 { return fail(b"unexpected route types"); }
+        let top = match unsigned(&doc,fields[0]) {
+            Some(n) => n, None => { return fail(b"unexpected route types"); },
+        };
+        let width = match unsigned(&doc,fields[1]) {
+            Some(n) => n, None => { return fail(b"unexpected route types"); },
+        };
+        let sign = match boolean(&doc,fields[2]) {
+            Some(flag) => flag, None => { return fail(b"unexpected route types"); },
+        };
+        if top >= 64 || width > 64 { return fail(b"unexpected route types"); }
+        if i > 0 { put(&mut out,b",\n  "); }
+        put(&mut out,b"⟨");
+        number(&mut out,top);
+        put(&mut out,b",");
+        number(&mut out,width);
+        if sign { put(&mut out,b",true⟩"); } else { put(&mut out,b",false⟩"); }
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn statement(doc: &[u8], pos: usize, name: &[u8], current: bool) -> Option<Vec<u8>> uses alloc,io {
+    let fields = array_offsets(&doc,pos)?;
+    if fields.len() != 3 { return fail(b"missing model inputs"); }
+    declarations(&name,&doc,fields[0],fields[1],fields[2],current)
+}
+
+fn witness(doc: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let fields = array_offsets(&doc,0)?;
+    if fields.len() != 4 { return fail(b"missing branch observations"); }
+    let old_model = statement(&doc,fields[0],b"old",false)?;
+    let new_model = statement(&doc,fields[1],b"fresh",true)?;
+    let source = routes(&doc,fields[2])?;
+    let target = routes(&doc,fields[3])?;
+    let mut out = writer();
+    put(&mut out,b"import BranchSegments\nimport BranchInterpreter\nimport BranchReadback\n");
+    put(&mut out,b"\nnamespace NiuePay.BranchObservations\nopen BranchHelper BranchWrites BranchReadback\n");
+    put(&mut out,b"set_option autoImplicit false\nset_option maxRecDepth 65536\nset_option maxHeartbeats 90000000\n");
+    put(&mut out,&old_model);
+    put(&mut out,&new_model);
+    put(&mut out,b"\ndef routesSrc : List Route := ");
+    put(&mut out,&source);
+    put(&mut out,b"\ndef targetRows : List Route := ");
+    put(&mut out,&target);
+    theorems(&mut out);
+    finish(out)
+}
+
+// This statement is fixed. Only the checked observations above vary.
+fn theorems(out: &mut Writer) -> () uses alloc {
+    put(&mut out,b"\n");
+    put(&mut out,b"def left := freshCode.toModel routesSrc\n");
+    put(&mut out,b"def right := freshCode.toModel targetRows\n");
+    put(&mut out,b"\n");
+    put(&mut out,b"theorem bound : BranchTransfer.Matches left right :=\n");
+    put(&mut out,b"  BranchReadback.matched freshRead rfl rfl routesSrc targetRows (by decide +kernel) (by decide +kernel)\n");
+    put(&mut out,b"\n");
+    put(&mut out,b"theorem mixed : accepts freshSrc oldTgt oldNames freshCode oldCode = false :=\n");
+    put(&mut out,b"  cannot_mix (by decide)\n");
+    put(&mut out,b"\n");
+    put(&mut out,b"theorem transfer (last : Bool) : BranchTransfer.Retail left right last :=\n");
+    put(&mut out,b"  BranchTransfer.retail bound last\n");
+    put(&mut out,b"\n");
+    put(&mut out,b"theorem stream : BranchWire.Retail left right :=\n");
+    put(&mut out,b"  BranchWire.retail bound\n");
+    put(&mut out,b"\n");
+    put(&mut out,b"theorem cuts : BranchSegments.Retail left right BranchSegments.cuts :=\n");
+    put(&mut out,b"  BranchSegments.fixed bound\n");
+    put(&mut out,b"\n");
+    put(&mut out,b"theorem allPrefixes (n : Nat) (s : Trajectory.Flat.State) (last : Bool) :\n");
+    put(&mut out,b"    let h := opened s.pc .reset last\n");
+    put(&mut out,b"    let r := Prefix.run BranchArbitrary.bounded n s\n");
+    put(&mut out,b"    Prefix.Boundary BranchArbitrary.bounded n r ∧\n");
+    put(&mut out,b"      ∃ v events, BranchHelper.State.pc v = r.state.pc ∧ List.length events = r.trace.length ∧\n");
+    put(&mut out,b"        ∀ lse dev,\n");
+    put(&mut out,b"          BranchInterpreter.drive BranchCode.sail left .sail lse dev r.trace.length s h = some (r.state,v,events) ∧\n");
+    put(&mut out,b"          BranchInterpreter.drive BranchCode.generated right .generated lse dev r.trace.length s h = some (r.state,v,events) :=\n");
+    put(&mut out,b"  by\n");
+    put(&mut out,b"    simp only [BranchInterpreter.simulation BranchCode.src bound.1,\n");
+    put(&mut out,b"      BranchInterpreter.simulation BranchCode.tgt (show Valid right from bound.2.2.2 ▸ bound.1)]\n");
+    put(&mut out,b"    exact BranchTransfer.arbitrary bound n s last\n");
+    put(&mut out,b"\n");
+    put(&mut out,b"open Trajectory Trajectory.Flat Trajectory.RetailTrajectory in\n");
+    put(&mut out,b"theorem interpreted (last : Bool) :\n");
+    put(&mut out,b"    RetailResult.Checked sourceRows (RetailResult.result sourceRows) ∧\n");
+    put(&mut out,b"    ∃ t : Machine, ∃ v events, t.1.pc = 0x340000000 ∧ BranchHelper.State.pc v = t.1.pc ∧ v.kind = .ret ∧\n");
+    put(&mut out,b"      ∀ extra : RetailDecode.Memory,\n");
+    put(&mut out,b"        (∀ k, ¬ reserved k → (layout table extra t).bytes k = (boot extra).bytes k) ∧\n");
+    put(&mut out,b"        (∀ j : Fin 96, (layout table extra t).bytes (SailEntry.destination+j.val) =\n");
+    put(&mut out,b"          some (RetailResult.byteAt\n");
+    put(&mut out,b"            (BlockedChain.publish (RetailResult.result sourceRows).outcome.totals) j.val).toNat) ∧\n");
+    put(&mut out,b"        ∀ lse dev, let s := boot extra\n");
+    put(&mut out,b"          BranchInterpreter.drive BranchCode.sail left .sail lse dev 20069979 s (opened s.pc .reset last) =\n");
+    put(&mut out,b"            some (layout table extra t,v,events) ∧\n");
+    put(&mut out,b"          BranchInterpreter.drive BranchCode.generated right .generated lse dev 20069979 s (opened s.pc .reset last) =\n");
+    put(&mut out,b"            some (layout table extra t,v,events) := by\n");
+    put(&mut out,b"  simp only [BranchInterpreter.simulation BranchCode.src bound.1,\n");
+    put(&mut out,b"    BranchInterpreter.simulation BranchCode.tgt (show Valid right from bound.2.2.2 ▸ bound.1)]\n");
+    put(&mut out,b"  exact transfer last\n");
+    put(&mut out,b"\n");
+    put(&mut out,b"#print axioms bound\n");
+    put(&mut out,b"#print axioms mixed\n");
+    put(&mut out,b"#print axioms transfer\n");
+    put(&mut out,b"#print axioms stream\n");
+    put(&mut out,b"#print axioms cuts\n");
+    put(&mut out,b"#print axioms allPrefixes\n");
+    put(&mut out,b"#print axioms interpreted\n");
+    put(&mut out,b"end NiuePay.BranchObservations\n");
+}
+
+fn probes() -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"{\"recorder\":[");
+    put(&mut out,b"\"observe_cut();\"");
+    put(&mut out,b",\"fputc(x, fd);\"");
+    put(&mut out,b"]");
+    put(&mut out,b",\"family\":[");
+    put(&mut out,b"\"unit zf(unit zgsz312) { zgsz312 = zfn(zghz34); goto cleanup_1; cleanup_1: ; }\"");
+    put(&mut out,b",\"unit zf(unit zgsz38){zgsz38=zfn(zghz35); goto cleanup_33; cleanup_33: ;}\"");
+    put(&mut out,b",\"unit zf(unit zgsz312) { zgsz312 = zfn(zghz34); goto cleanup_1; cleanup_1: ; } /*hi*/\"");
+    put(&mut out,b",\"unit zf(unit zgaz38){zgaz38=zfn(zghz35); goto cleanup_33; cleanup_33: ;}\"");
+    put(&mut out,b",\"unit zf(unit zgsz38){zgsz38=zfm(zghz35); goto cleanup_33; cleanup_33: ;}\"");
+    put(&mut out,b",\"unit zf(unit zgsz38){zgsz38=zfn(zghz35); goto cleanup_32; cleanup_33: ;}\"");
+    put(&mut out,b",\"unit zf(unit zgsz38){zgsz38=zfn(zghz35); return cleanup_33; cleanup_33: ;}\"");
+    put(&mut out,b",\"unit zf(unit zgsz38){zgsz38=zfn(zghz35); goto cleanup_33; cleanup_33: ;}()\"");
+    put(&mut out,b",\"unit zf(unit zgsz38){zgsz38=zfn(zghz35); goto cleanup_33; cleanup_33: ;}#\"");
+    put(&mut out,b"]");
+    put(&mut out,b",\"capture\":[");
+    put(&mut out,b"\"zcbz31 = zcbz32; zcbz32 = zcbz31;\"");
+    put(&mut out,b",\"zcbz32 = zcbz32; zcbz32 = zcbz32;\"");
+    put(&mut out,b",\"zcbz31 = zcbz33; zcbz32 = zcbz31;\"");
+    put(&mut out,b"]");
+    put(&mut out,b",\"literals\":[");
+    put(&mut out,b"\"foo(1, \\\"src/v8_base.sail:12.3-12.4\\\", \\\"zghz31\\\");\"");
+    put(&mut out,b",\"foo(2, \\\"src/v8_base.sail:12.3-12.4\\\", \\\"zghz31\\\");\"");
+    put(&mut out,b",\"foo(1, \\\"src/v8_base.sail:10.3-12.4\\\", \\\"zghz31\\\");\"");
+    put(&mut out,b",\"foo(1, \\\"src/v8_base.sail:12.3-12.4\\\", \\\"zghz32\\\");\"");
+    put(&mut out,b",\"foo(1, \\\"src/v8_base.sail:12.3-12.4\\\", \\\"zghz31\\\"); /*\"");
+    put(&mut out,b"]");
+    put(&mut out,b",\"definitions\":[");
+    put(&mut out,b"\"unit zf(unit a)\\n{\\n  return a;\\n}\\n\"");
+    put(&mut out,b",\"unit zg(unit a)\\n{\\n  return a;\\n}\\n\"");
+    put(&mut out,b",\"unit zh(unit a)\\n{\\n  return a;\\n}\\n\"");
+    put(&mut out,b",\"unit zf(unit a)\\n{\\n  return a;\\n}\\nunit zf(unit a)\\n{\\n  return a;\\n}\\n\"");
+    put(&mut out,b",\"unit zf(unit a)\\n{\\n  return a;\"");
+    put(&mut out,b"]");
+    put(&mut out,b",\"signatures\":[");
+    put(&mut out,b"[\"bool\",\"unit\"]");
+    put(&mut out,b",[\"foo\",\"zcbz3776\"]");
+    put(&mut out,b"]");
+    put(&mut out,b",\"bodies\":[");
+    put(&mut out,b"\"return()\"");
+    put(&mut out,b",\"do_work(); return()\"");
+    put(&mut out,b",\"thing = true; return()\"");
+    put(&mut out,b",\"_PC = unbound; return()\"");
+    put(&mut out,b"]");
+    put(&mut out,b",\"labels\":[");
+    put(&mut out,b"\"cleanup_03\"");
+    put(&mut out,b",\"cleanup_\"");
+    put(&mut out,b",\"cleanup_-1\"");
+    put(&mut out,b",\"cleanup_2\\\\n\"");
+    put(&mut out,b",\"done_1\"");
+    put(&mut out,b",\"cleanup_10000000000\"");
+    put(&mut out,b"]");
+    put(&mut out,b",\"unsafe\":[");
+    put(&mut out,b"\"\\\\\"");
+    put(&mut out,b",\"end\\naxiom false\"");
+    put(&mut out,b",\"z#eval\"");
+    put(&mut out,b",\"\\\"\"");
+    put(&mut out,b",\"false\\\\x00\"");
+    put(&mut out,b",\"#print\"");
+    put(&mut out,b"]");
+    put(&mut out,b",\"routes\":[");
+    put(&mut out,b"[true,64,false]");
+    put(&mut out,b",[64,64,false]");
+    put(&mut out,b",[5,65,false]");
+    put(&mut out,b",[31,32,1]");
+    put(&mut out,b"]");
+    put(&mut out,b",\"guard\":[");
+    put(&mut out,b"[\"zmergez3var.ztup1 =\",\"zmergez3var.ztup0 =\"]");
+    put(&mut out,b",[\"goto #;\",\"goto @;\"]");
+    put(&mut out,b",[\"zError_Undefined(\",\"zError_Unknown(\"]");
+    put(&mut out,b",[\"@: ;\",\"other(); @: ;\"]");
+    put(&mut out,b"]");
+    put(&mut out,b",\"ops\":[");
+    put(&mut out,b"\"publish\\naxiom forged\"");
+    put(&mut out,b",\"arbitrary\"");
+    put(&mut out,b",1");
+    put(&mut out,b"]");
+    put(&mut out,b",\"keys\":[");
+    put(&mut out,b"\"fresh\"");
+    put(&mut out,b",\"generated\"");
+    put(&mut out,b",\"programs\"");
+    put(&mut out,b",\"sail\"");
+    put(&mut out,b",\"definitions\"");
+    put(&mut out,b",\"new_sha256\"");
+    put(&mut out,b"]");
+    put(&mut out,b"}");
+    finish(out)
+}
+
+fn rejected(bits: &[u8], count: usize) -> bool {
+    if bits.len() != count { return false; }
+    for i in 0usize..bits.len() {
+        if bits[i] != 1 { return false; }
+    }
+    true
+}
+
+fn controls(doc: &[u8], bits: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let values = array_offsets(&doc,0)?;
+    if values.len() != 7 { return fail(b"incomplete branch observations"); }
+    let names = b"[\"identical\",\"lexical\",\"renumbered\",\"other\",\"other\",\"other\",\"other\",\"other\",\"other\",\"other\",\"other\",\"other\",\"other\",\"other\",\"other\"]";
+    let definitions = b"[[\"zh\"],[\"zg\"],{\"identical\":1}]";
+    if !same_encoded(&doc,values[0],b"true",0) || !same_encoded(&doc,values[1],b"3",0) ||
+       !same_encoded(&doc,values[2],&names,0) || !same_encoded(&doc,values[3],&definitions,0) ||
+       !same_encoded(&doc,values[4],b"true",0) ||
+       !same_encoded(&doc,values[5],b"[\".done (.lit .unit)\"]",0) ||
+       !same_encoded(&doc,values[6],b"0",0) {
+        return fail(b"different branch reader observations");
+    }
+    if !rejected(&bits,35) { return fail(b"unexpected branch reader verdict"); }
+    copy(b"Checked the recorder, renamings, literals, program and 35 changed inputs.\n")
+}
+
+fn emission(doc: &[u8], bits: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let values = array_offsets(&doc,0)?;
+    if values.len() != 2 || !same_encoded(&doc,values[0],b"[1,23,69,295,73,575]",0) {
+        return fail(b"different decoder group sizes");
+    }
+    let reports = array_offsets(&doc,values[1])?;
+    if reports.len() != 4 { return fail(b"wrong dispatch observation count"); }
+    let required = b"aliased dispatch|wrong lifetime|wrong lifetime|nonlocal dispatch";
+    for i in 0usize..4 {
+        if i >= reports.len() { return None; }
+        let message = string(&doc,reports[i])?;
+        let part = std::byte_fields::column(&required,i,124)?;
+        if find(&message,&required[part.start..part.end],0) == message.len() {
+            return fail(b"unexpected dispatch storage verdict");
+        }
+    }
+    if !rejected(&bits,30) { return fail(b"unexpected dispatch input verdict"); }
+    copy(b"Checked six decoder groups and 34 grammar, dispatch and lifetime refusals.\n")
+}
+
+fn retained(doc: &[u8], bits: &[u8], actual: &[u8], saved: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let values = array_offsets(&doc,0)?;
+    if values.len() != 4 || unsigned(&doc,values[0])? != 56 ||
+       unsigned(&doc,values[1])? != unsigned(&doc,values[2])? {
+        return fail(b"different proof report coverage");
+    }
+    let facts = b"[true,true,true,true,true,true,12,true,true,true,true,true,true]";
+    if !same_encoded(&doc,values[3],&facts,0) || !equal(&actual,&saved) {
+        return fail(b"different branch evidence");
+    }
+    if !rejected(&bits,60) { return fail(b"unexpected evidence control verdict"); }
+    copy(b"Checked 56 reports, four regenerated Lean modules and 60 rejected edits.\n")
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"probes") { return probes(); }
+    let data = read_argument(2,16777216)?;
+    if equal(&mode,b"controls") || equal(&mode,b"emission") || equal(&mode,b"retained") {
+        let bits = read_argument(3,65536)?;
+        if equal(&mode,b"controls") { return controls(&data,&bits); }
+        if equal(&mode,b"emission") { return emission(&data,&bits); }
+        let actual = read_argument(4,67108864)?;
+        let saved = read_argument(5,67108864)?;
+        return retained(&data,&bits,&actual,&saved);
+    }
+    if equal(&mode,b"sail") || equal(&mode,b"c") { return lex(&data,equal(&mode,b"c")); }
+    if equal(&mode,b"suffix") { return label(&data); }
+    if equal(&mode,b"labels") {
+        let fetch = read_argument(3,16777216)?;
+        return labels(&data,&fetch);
+    }
+    if equal(&mode,b"strings") { return strings(&data,0); }
+    if equal(&mode,b"literal") { return literal(&data,0); }
+    if equal(&mode,b"routes") { return routes(&data,0); }
+    if equal(&mode,b"declare") {
+        let fields = array_offsets(&data,0)?;
+        if fields.len() != 5 { return fail(b"bad declaration data"); }
+        let name = string(&data,fields[0])?;
+        let current = match boolean(&data,fields[4]) {
+            Some(flag) => flag, None => { return fail(b"unknown model"); },
+        };
+        return declarations(&name,&data,fields[1],fields[2],fields[3],current);
+    }
+    if equal(&mode,b"witness") { return witness(&data); }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() { Some(out) => { print_bytes(&out); 0 }, None => 1, }
+}

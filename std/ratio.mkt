@@ -1,0 +1,94 @@
+fn less(left: &Fraction, right: &Fraction) -> bool {
+    left.numerator * right.denominator < right.numerator * left.denominator
+}
+
+fn sift(values: &mut [Fraction], root: usize, end: usize)
+    requires end <= values.len()
+{
+    let mut i = root;
+    while i < end / 2
+        decreases end - i
+    {
+        let mut child = i * 2 + 1;
+        if child >= end { return; }
+        if child + 1 < end && less(&values[child], &values[child+1]) {
+            child += 1;
+        }
+        if !less(&values[i], &values[child]) { break; }
+        slice_swap(&mut values, i, child);
+        i = child;
+    }
+}
+
+pub fn median(values: &mut [Fraction]) -> Option<Fraction> {
+    let n = values.len();
+    if n == 0 { return None; }
+    for i in 0usize..n {
+        if values[i].denominator == 0 { return None; }
+    }
+    let mut root = n / 2;
+    while root > 0
+        decreases root
+    {
+        root -= 1;
+        sift(&mut values, root, n);
+    }
+    let mut end = n;
+    while end > 1
+        invariant end <= values.len()
+        decreases end
+    {
+        end -= 1;
+        slice_swap(&mut values, 0, end);
+        sift(&mut values, 0, end);
+    }
+    let i = n / 2;
+    if i >= values.len() || values[i].denominator == 0 { return None; }
+    let a = values[i].numerator;
+    let b = values[i].denominator;
+    if n % 2 == 1 || i == 0 {
+        return Some(Fraction { numerator: a, denominator: b });
+    }
+    let c = values[i-1].numerator;
+    let d = values[i-1].denominator;
+    let divisor = b * d * 2;
+    if divisor == 0 { return None; }
+    Some(Fraction { numerator: a*d + b*c, denominator: divisor })
+}
+
+pub fn binary64(numerator: BigUint, denominator: BigUint) -> Option<u64> {
+    if denominator == 0 { return None; }
+    if numerator == 0 { return Some(0); }
+    // Normalize to [1,2). Stop at the lowest normal exponent even for
+    // subnormals, whose significand then has no implicit leading bit.
+    let mut top = numerator;
+    let mut bottom = denominator;
+    let mut exponent = 1023u64;
+    for i in 0usize..1024
+        invariant exponent >= 1 && exponent <= 2046
+    {
+        if top < bottom && exponent > 1 {
+            top = top * 2;
+            exponent -= 1;
+        } else if top >= bottom * 2 {
+            if exponent == 2046 { return None; }
+            bottom = bottom * 2;
+            exponent += 1;
+        } else {
+            break;
+        }
+    }
+    if bottom == 0 { return None; }
+    let scaled = top << 52;
+    let mut q = scaled / bottom;
+    let twice = (scaled % bottom) * 2;
+    if twice > bottom || (twice == bottom && q % 2 == 1) {
+        q += 1;
+    }
+    // Add the full significand, including its leading bit, so rounding
+    // into the next exponent and into the normal range needs no fixup.
+    if q > 9007199254740992 { return None; }
+    let bits = (exponent - 1) * 4503599627370496 + (q as u64);
+    if bits >= 0x7ff0000000000000 { return None; }
+    Some(bits)
+}

@@ -8,16 +8,14 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 from core_binding import binding_digest, encoded, replay, run_checker
-from flow import PIN, words
-from length_read import prove as prove_prefix
+from macho import PIN, words
+from native_suite import prove_prefix
 from macho import Image, require
-from norito import digest, sha, write_json
+from norito import bind_source, signed_clauses, digest, sha, write_json
 from release.acyclic_progress import compile_module
-from release.composition_source import bind_source, signed_clauses
 from release.header_writer import sat_module
 from release.normal_effects import proof_directory
-from release.utf8_result import audited
-from span_calls import bind
+from release.span_writer_result import bind
 
 
 def prefix_check(mode, *inputs, template=None):
@@ -49,7 +47,7 @@ def check_prefix_containers(image, core, out):
 
 
 def prefix_image(body):
-    fixed, action, seen = prefix_check('audit', body)
+    fixed, action, seen = prefix_check('signed', body, template=HERE.parent/'core_axioms.lean.inc')
     offsets = encoded(seen)
     template = HERE/'prefix_flow.lean.inc'
     flow, coverage = prefix_check('flow', body, offsets, template=template)
@@ -154,7 +152,6 @@ def run(public_file, span_file, stage):
     def compile(name, text):
         modules[name] = compile_module(stage,name,text,paths)
 
-    fixed = audited(fixed, 'PrefixImage', 'Norito.Release.PrefixImage.releaseFixedValue', True)
     fixed_proof = sat_module(fixed_dir,'PrefixImage',fixed,paths)
     compile('PrefixFlow', flow)
     compile('Utf8Callers', caller_source)

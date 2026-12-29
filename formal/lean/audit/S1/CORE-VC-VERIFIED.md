@@ -39,15 +39,16 @@ Run from the matching source tree.
 
 ```sh
 work=$(mktemp -d)
+export KAMOTSU="${KAMOTSU:-kamotsu}"
 python3.12 -OB "$bundle/check_results.py"
-python3.12 -OB formal/lean/audit/S1/corevc_published.py \
+sh formal/lean/audit/S1/corevc_scalar.sh published \
   --bundle "$bundle" --jobs 4 --report "$work/published.json"
-python3.12 -OB formal/lean/audit/S1/corevc_published.py \
+sh formal/lean/audit/S1/corevc_scalar.sh published \
   --bundle "$bundle" --check-report "$work/published.json"
 ```
 
-The [package driver](corevc_published.py) runs the complete
-[automatic replay](corevc_automatic.py) and [byte verifier replay](corevc_verified.py).
+The [package driver](corevc_scalar.sh) runs the complete
+[automatic replay](corevc_scalar.sh) and [byte verifier replay](corevc_scalar.sh).
 Each smaller replay can also run separately with the same arguments
 and its own `automatic.json` or `verified.json` path.
 Use a fresh path with `--report`. The offline `--check-report` checks

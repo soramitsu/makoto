@@ -1,0 +1,88 @@
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::decimal::digits;
+use std::json::item;
+use std::json::count;
+use std::json_value::unsigned;
+use std::json_value::boolean;
+use std::json_value::array_offsets;
+use std::little_endian::load32;
+use std::template::render_two;
+use std::template::render_three;
+
+pub fn clear(code: &[u8], width: u64, site: u64) -> Option<Vec<u8>> {
+    if code.len() != 48 || site != 32 || (width != 64 && width != 128) { return None; }
+    let compare = if width == 64 { 0xf100fc3fu32 } else { 0xf101fc3fu32 };
+    let size = if width == 64 { 0x52800808u32 } else { 0x52801008u32 };
+    let fixed = [compare, 0x54000128, 0xa9bf7bfd, 0x910003fd, size, 0xcb010108,
+                 0x8b010000, 0xaa0803e1, 0, 0xa8c17bfd, 0x52800000, 0xd65f03c0];
+    for i in 0usize..12 {
+        if i != 8 && load32(&code, i*4) != fixed[i] { return None; }
+    }
+    let w = digits(width)?;
+    let last = digits(width-1)?;
+    render_two(b"example (base start : Nat) (mem : base+@0@ < W) (test : start ≤ @1@) : base+start+(@0@-start) = base+@0@ ∧ base+@0@ < W := by omega", &w, &last)
+}
+
+fn argument(doc: &[u8], row: usize, i: usize) -> Option<u64> {
+    unsigned(&doc, item(&doc, row, i))
+}
+
+pub fn finalize(doc: &[u8], rows: usize, width: u64, site: u64) -> Option<Vec<u8>> {
+    if width != 64 && width != 128 { return None; }
+    let wide = width == 128;
+    let depth = if wide { 272u64 } else { 160u64 };
+    let block = width/2;
+    let offsets = array_offsets(&doc, rows)?;
+    if offsets.len() != (if wide { 516usize } else { 64usize }) { return None; }
+    let mut out = writer();
+    put(&mut out, b"private def offsets_");
+    if wide { put(&mut out, b"sha512"); } else { put(&mut out, b"sha2"); }
+    put(&mut out, b"_finalize : List (Option (Nat × Nat)) := [");
+    for i in 0usize..offsets.len() {
+        if i >= offsets.len() { return None; }
+        let row = offsets[i];
+        let tag = if wide { i/129 } else { 0usize };
+        let valid = !wide || i%129 != 0;
+        let residue = if wide {
+            if i%129 == 0 { 0u64 } else { (i%129 - 1) as u64 }
+        } else { i as u64 };
+        if residue >= width || count(&doc, row)? != 4 || argument(&doc, row, 0)? != tag as u64 ||
+           boolean(&doc, item(&doc, row, 1))? != valid || argument(&doc, row, 2)? != residue {
+            return None;
+        }
+        let calls = item(&doc, row, 3);
+        if tag == 0 && valid && residue > 0 { put(&mut out, b", "); }
+        if !valid || residue == width-1 {
+            if count(&doc, calls)? != 0 { return None; }
+            if valid && tag == 0 { put(&mut out, b"none"); }
+        } else {
+            if count(&doc, calls)? != 1 { return None; }
+            let call = item(&doc, calls, 0);
+            if count(&doc, call)? != 4 || argument(&doc, call, 0)? != site ||
+               argument(&doc, call, 1)? != depth { return None; }
+            let offset = argument(&doc, call, 2)?;
+            let size = argument(&doc, call, 3)?;
+            if offset != block+residue+1 || size != width-1-residue { return None; }
+            if tag == 0 {
+                put(&mut out, b"some (");
+                number(&mut out, offset);
+                put(&mut out, b", ");
+                number(&mut out, size);
+                put(&mut out, b")");
+            }
+        }
+    }
+    put(&mut out, b"]\nexample : offsets_");
+    if wide { put(&mut out, b"sha512"); } else { put(&mut out, b"sha2"); }
+    let w = digits(width)?;
+    let b = digits(block)?;
+    let d = digits(depth)?;
+    let ranges = render_two(b"_finalize = (List.range @0@).map (fun i => if i+1 < @0@ then some (@1@+i+1,@0@-1-i) else none) := by decide +kernel\n", &w, &b)?;
+    let bound = render_three(b"example (sp used : Nat) (frame : @0@ ≤ sp ∧ sp < W ∧ sp%16=0) (taken : used%@2@+1 < @2@) : sp-@0@+@1@+used%@2@+1+(@2@-1-used%@2@) ≤ sp ∧ sp < W := by omega", &d, &b, &w)?;
+    put(&mut out, &ranges);
+    put(&mut out, &bound);
+    finish(out)
+}

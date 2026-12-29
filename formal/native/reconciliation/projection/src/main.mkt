@@ -1,6 +1,8 @@
 // These are candidate Lean sources. The external proof runner always checks
 // them against the actual release and replays the resulting objects.
 mod graph;
+mod controls;
+use std::file_args::path_argument;
 mod image;
 use image::image;
 use graph::graph;
@@ -512,6 +514,10 @@ fn changes(raw: &[u8], d: &[u8], sources: &[u8]) -> Option<Vec<u8>>
 {
     if !sample(&raw) || !sealed(&raw) { return None; }
     let flow = graph(&raw, true)?;
+    mutations(&flow,&d,&sources)
+}
+
+fn mutations(flow: &[u8], d: &[u8], sources: &[u8]) -> Option<Vec<u8>> uses alloc {
     let mut out = writer();
     put(&mut out, b"{");
     let a = edits(&mut out, &d, &sources, &flow, b"flow", 4);
@@ -523,7 +529,7 @@ fn changes(raw: &[u8], d: &[u8], sources: &[u8]) -> Option<Vec<u8>>
 }
 
 fn run(cmd: &[u8]) -> Option<Vec<u8>>
-    uses alloc, env, fs
+    uses alloc, env, fs, io
 {
     let data = read_arg(2)?;
     if equal(&cmd, b"selector") {
@@ -536,6 +542,20 @@ fn run(cmd: &[u8]) -> Option<Vec<u8>>
     let table = read_arg(3)?;
     if equal(&cmd, b"image") { return image(&table, &data); }
     let d = compact(&table)?;
+    let stage = equal(&cmd,b"control-plan");
+    if stage || equal(&cmd,b"control-report") {
+        let raw = controls::batch(&data)?;
+        if !sample(&raw) || !sealed(&raw) { return None; }
+        let flow = graph(&raw,true)?;
+        let inventory = read_arg(4)?;
+        let catalog = compact(&inventory)?;
+        let local = path_argument(5)?;
+        let positive_dir = path_argument(6)?;
+        let job = path_argument(7)?;
+        let sources = controls::originals(&catalog,&d,&flow,&local,&positive_dir)?;
+        let edits = mutations(&flow,&d,&sources)?;
+        return controls::controls(&raw,&d,&edits,&job,stage);
+    }
     if equal(&cmd, b"combined") {
         let rules = read_arg(4)?;
         let inputs = read_arg(5)?;

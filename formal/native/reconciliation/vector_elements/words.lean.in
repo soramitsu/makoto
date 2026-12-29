@@ -1,0 +1,60 @@
+import ConcreteVectorDecode
+
+namespace NiuePay.ConcreteVectorWords
+open NiuePay.ConcreteVectorDecode
+set_option autoImplicit false
+set_option maxRecDepth 8192
+set_option maxHeartbeats 4000000
+
+structure Pattern where
+  tag : Nat
+  high : Nat
+  shape : Shape
+  size : Option Size
+  rounding : Option Nat
+  unsigned : Bool
+
+def patterns : List Pattern := [
+#PATTERNS]
+
+def extract (high : Nat) : Fields :=
+  let bit := fun (k : Nat) => high / 2^k % 2 == 1
+  ⟨bit 12,bit 20,bit 19,bit 2,bit 13⟩
+
+def agrees (p : Pattern) : Bool :=
+  let f := extract p.high
+  p.high < 2^22 && p.size == sailSize p.shape.half p.shape.scalar f.sz f.q &&
+    (p.size.isNone || (p.rounding == sailMode p.shape.kind f.o1 f.o2 && p.unsigned == f.u))
+
+theorem complete : patterns.length = 108 ∧ patterns.all agrees = true := by decide
+
+def word (p : Pattern) (rd rn : RegNo) : Nat :=
+  p.high * 1024 + rn.toNat * 32 + rd.toNat
+
+theorem fields (p : Pattern) (h : p ∈ patterns) (rd rn : RegNo) :
+    word p rd rn < 2^32 ∧ word p rd rn / 1024 = p.high ∧
+    word p rd rn / 32 % 32 = rn.toNat ∧ word p rd rn % 32 = rd.toNat := by
+  have valid := List.all_eq_true.mp complete.2 p h
+  simp only [agrees,Bool.and_eq_true,decide_eq_true_eq] at valid
+  have := (registers rd).2
+  have := (registers rn).2
+  unfold word
+  omega
+
+def reference (p : Pattern) (rd rn : RegNo) : Option Args :=
+  p.size.map (fun size => ⟨size,rd.toNat,rn.toNat,p.rounding,p.unsigned⟩)
+
+theorem allRegisters (p : Pattern) (h : p ∈ patterns) (rd rn : RegNo) :
+    emitted p.shape (extract (word p rd rn / 1024)) rd rn = reference p rd rn := by
+  have valid := List.all_eq_true.mp complete.2 p h
+  simp only [agrees,Bool.and_eq_true,Bool.or_eq_true,beq_iff_eq] at valid
+  rw [(fields p h rd rn).2.1,decode,sail,reference,← valid.1.2]
+  rcases valid.2 with inv | ⟨m,u⟩
+  · rw [Option.isNone_iff_eq_none.mp inv]
+    rfl
+  · rw [m,u]
+
+#print axioms complete
+#print axioms fields
+#print axioms allRegisters
+end NiuePay.ConcreteVectorWords

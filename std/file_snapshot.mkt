@@ -79,33 +79,40 @@ pub fn read(path: &[u8], limit: usize) -> Result<Vec<u8>,i64> {
 }
 
 fn stream(handle: i64, size: u64) -> Result<[u8;64],i64>
-    uses fs
+    uses fs, alloc
     ensures match result { Ok(_) => true, Err(e) => -4095 <= e && e < 0, }
 {
     let mut prefix = begin();
-    let mut buffer = [0u8;32768];
+    let mut buffer = match repeat(0,32768) {
+        Some(bytes) => bytes,
+        None => { return Err(-12); },
+    };
     let mut remaining = size;
     while remaining >= 32768
+        invariant buffer.len() == 32768
         decreases remaining
     {
         let read = refill(handle,&mut buffer,0,0);
         match read {
-            Ok(n) => { if n != 32768 { return Err(-5); } },
+            Ok(n) => { if n != 32768 || buffer.len() != 32768 { return Err(-5); } },
             Err(e) => { return Err(e); },
         }
         let consumed = extend(&mut prefix,&buffer);
         if !consumed { return Err(-27); }
         remaining -= 32768;
     }
-    let n = remaining as usize;
-    if n >= 32768 { return Err(-5); }
-    let rc = fill(handle,&mut buffer[0..n]);
-    if rc < 0 { return Err(rc); }
+    // The final refill must reach EOF with exactly the predicted tail.
+    let tail = refill(handle,&mut buffer,0,0);
+    let n = match tail {
+        Ok(n) => n,
+        Err(e) => { return Err(e); },
+    };
+    if n != remaining as usize || n >= buffer.len() { return Err(-5); }
     Ok(finish(&prefix,&buffer[0..n]))
 }
 
 fn measured(path: &[u8], handle: i64, limit: u64) -> Result<Digest,i64>
-    uses fs
+    uses fs, alloc
     ensures match result {
         Ok(d) => d.size <= limit && d.size <= 0x1fffffffffffffff,
         Err(e) => -4095 <= e && e < 0,

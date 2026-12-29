@@ -5,55 +5,46 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
-import re
 import subprocess
 
 if __package__:
-    from . import register_body_sources as source, trajectory
-    from .register_body_c import c_body
+    from . import carry_body, trajectory, vector_sail
     from .path_evidence import check, read_regular
 else:
-    import register_body_sources as source
+    import carry_body
     import trajectory
-    from register_body_c import c_body
+    import vector_sail
     from path_evidence import check, read_regular
 
 HERE = Path(__file__).resolve().parent
+STUBS = "8398ea2afc1a73d3b30c6a4106475986c65482eaa2b362c41027b2ae936cc494"
+
+
+def extract(sail, snapshot):
+    return carry_body.sections(sail, snapshot, STUBS)
+
+
+def read_model(mode, packet):
+    inputs = [packet]
+    for name in ("wrappers.json", "procedures.json"):
+        inputs.append(read_regular(HERE/"register_programs"/name, 1 << 20, "bad register grammar"))
+    return json.loads(trajectory.run_checker("reconciliation/register_programs", [mode], inputs))
 
 
 def project(parts):
-    source.wrappers(parts)
-    bodies = {}
-    owned = {}
-    for c, label in ((False, "sail"), (True, "generated")):
-        fields = {}
-        for write in (False, True):
-            k = "write" if write else "read"
-            rows = source.cases(parts[("z" if c else "")+k+"_gpr"], write, c)
-            values = []
-            for i, reg in rows:
-                check((i == "_" or str(int(i)) == i) and str(int(reg)) == reg, "bad case")
-                case = "none" if i == "_" else f"some {int(i)}"
-                values.append(f"({case},{int(reg)})")
-            fields[k] = "[" + ",".join(values) + "]"
-        for name, k in zip(source.PROCS, ("xRead", "xSet", "vRead", "vPart", "vSet"), strict=True):
-            if c:
-                value, owned[name] = c_body(name, parts["z"+name])
-            else:
-                value = source.sail_body(name, parts[name])
-            fields[k] = value
-        bodies[label] = fields
-    all_cells = [n for names in owned.values() for n in names]
-    check(len(set(all_cells)) == len(all_cells), "overlapping scratch cells")
-    return bodies, owned
+    return read_model("project", trajectory.canonical(parts))
 
 
 def render(bodies):
-    lines = ["import RegisterBody", "namespace NiuePay.RegisterBody.Observed"]
-    for label, fields in bodies.items():
-        lines.append(f"def {label} : Model where")
-        lines.extend(f"  {k} := {v}" for k, v in fields.items())
-    return "\n".join(lines + ["end NiuePay.RegisterBody.Observed", ""])
+    return carry_body.reader("register-module", trajectory.canonical(bodies)).decode()
+
+
+def controls(parts, bodies):
+    edits = carry_body.specification("register-edits.json")
+    changes = carry_body.reader("changes", trajectory.canonical(parts), edits)
+    models = read_model("controls", changes)
+    packet = trajectory.canonical([bodies, models])
+    return json.loads(carry_body.reader("register-controls", packet, edits))
 
 
 def extension(bodies):
@@ -64,7 +55,7 @@ def extension(bodies):
 
 def modules(sail, snapshot):
     """Source extension for a replay already containing RetailDecode."""
-    return extension(project(source.extract(sail, snapshot))[0])
+    return extension(project(extract(sail, snapshot))[0])
 
 
 THEOREMS = ("dispatch xRead xSet putXEq readBack vRead vPart vSet putVEq preservedZ "
@@ -72,27 +63,39 @@ THEOREMS = ("dispatch xRead xSet putXEq readBack vRead vPart vSet putVEq preserv
 
 
 def verify(text, names):
-    for name in names:
-        head = f"'NiuePay.RegisterBody.{name}' "
-        found = [s for s in text.splitlines() if s.startswith(head)]
-        check(len(found) == 1, f"missing theorem report {name}")
-        if found[0] == head + "does not depend on any axioms":
-            continue
-        m = re.fullmatch(re.escape(head) + r"depends on axioms: \[([^]]+)\]", found[0])
-        check(m and set(m[1].split(", ")) <= {"propext", "Quot.sound", "Classical.choice"},
-              "unexpected axioms for " + name)
+    carry_body.reader("axioms", trajectory.canonical(["RegisterBody", text, names]))
 
 
 def adapters():
     """Locate the two-limb input convention. Semantics of GMP is assumed."""
     out = {}
-    loop = ("for (size_t r=0; r<32; r++)\n"
-            "        mpz_import(*z_Z.data[r].bits, 2, -1, 8, 0, 0, regs+V+2*r);")
     for name in ("vector_sail.c", "vector_continuous.h"):
         data = read_regular(HERE/name, 1 << 20, "bad vector adapter")
-        check(data.decode().count(loop) == 1, "changed import in " + name)
+        carry_body.reader("adapter", data)
         out[name] = sha256(data).hexdigest()
     return out
+
+
+def probe(snapshot, runtime, gmp, work):
+    """Build the independent C oracle with the authenticated runtime."""
+    work.mkdir()
+    vector_sail.prepare(snapshot, runtime, work)
+    gmp = gmp.resolve(strict=True)
+    flags = ["clang", "-I", str(gmp/"include"), "-DHAVE_SETCONFIG"]
+    subprocess.run(flags + ["-O0", "-w", "-Dmain=armv9main", "-c", "armv9.c"],
+                   cwd=work, check=True)
+    return link_probe(work, gmp)
+
+
+def link_probe(work, gmp):
+    data = read_regular(HERE/"register_body_probe.c", 1 << 20, "bad register probe")
+    (work/"probe.c").write_bytes(data)
+    subprocess.run(["clang", "-I", str(gmp/"include"), "-DHAVE_SETCONFIG", "-O2",
+                    "-o", "probe", "probe.c", "armv9.o", *(k for k in vector_sail.LIB if k.endswith(".c")),
+                    "-L", str(gmp/"lib"), "-lgmp", "-lz"], cwd=work, check=True)
+    observations = subprocess.check_output([work.resolve()/"probe"], cwd=work)
+    return json.loads(trajectory.run_checker("reconciliation/register_programs",
+                                              ["probe"], [observations]))
 
 
 def main():
@@ -113,19 +116,14 @@ def main():
     check(version.startswith("Lean (version 4.30.0,"), "requires Lean 4.30.0")
     os.environ["LEAN_NUM_THREADS"] = "1"
     out.mkdir()
-    parts = source.extract(args.sail, args.snapshot)
+    parts = extract(args.sail, args.snapshot)
     context = adapters()
     bodies, owned = project(parts)
     files = extension(bodies)
     files["RetailDecode"] = read_regular(HERE/"RetailDecode.lean", 1 << 20, "bad decoder").decode()
     changed, rejected, same = [], [], []
     if args.controls:
-        if __package__:
-            from . import register_body_controls
-        else:
-            import register_body_controls
-        files["RegisterBodyControls"], changed, rejected, same = register_body_controls.render(
-            project, parts, bodies)
+        files["RegisterBodyControls"], changed, rejected, same = controls(parts, bodies)
     print(f"Rechecking {len(files)} modules in {out}", flush=True)
     reports = trajectory.replay(files, out/"lean", lean, 1, stack=131072, progress=None)
     for name, log in reports.items():
@@ -135,22 +133,15 @@ def main():
         verify(reports["RegisterBodyControls"], changed)
     result = None
     if args.runtime:
-        if __package__:
-            from . import register_body_probe
-        else:
-            import register_body_probe
         print("Compiling and probing the pinned C snapshot.", flush=True)
-        result = register_body_probe.probe(args.snapshot, args.runtime, args.gmp, out/"probe")
-        check(result == {"max_vl": 2048, "current_vl": 128, "enabled": 0, "sve": 1, "sme": 1,
-                         "X_read": 128, "X_set": 64, "V_read": 160, "Vpart_read": 192, "V_set": 160,
-                         "synthetic_bit128": 1}, "changed C observations " + str(result))
+        result = probe(args.snapshot, args.runtime, args.gmp, out/"probe")
         print("Checked all 704 register, width and part combinations in C.", flush=True)
     report = {
         "lean": version, "leanchecker": True,
-        "model_sha256": source.hidden_dispatch.hidden.vector_sail.MODEL,
-        "base_sha256": source.sail_correspondence.BASE,
-        "prelude_sha256": source.PRELUDE,
-        "stubs_sha256": source.STUBS,
+        "model_sha256": vector_sail.MODEL,
+        "base_sha256": carry_body.sail_correspondence.BASE,
+        "prelude_sha256": carry_body.PRELUDE,
+        "stubs_sha256": STUBS,
         "adapter_sha256": context,
         "sections_sha256": {k: sha256(v.encode()).hexdigest() for k, v in parts.items()},
         "files_sha256": sha256(trajectory.canonical(files)).hexdigest(),

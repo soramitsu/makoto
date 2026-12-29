@@ -1,0 +1,96 @@
+use std::bytes::equal;
+use std::bytes::concat;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json::item;
+use std::json_value::array_offsets;
+use std::json_value::string;
+
+pub fn identifier(name: &[u8]) -> bool {
+    if name.len() == 0 { return false; }
+    match std::byte_fields::identifier(&name,0) {
+        Some(span) => span.start == 0 && span.end == name.len(),
+        None => false,
+    }
+}
+
+pub fn create(parent: &[u8], name: &[u8]) -> Option<Vec<u8>> {
+    if name.len() == 0 || !identifier(&name) { return None; }
+    let path = match std::path::join(&parent,&name) {
+        Ok(child) => child,
+        Err(_) => { return None; },
+    };
+    if path.len() == 0 { return None; }
+    match std::fs::create_dir_all(&path) {
+        Ok(_) => Some(path),
+        Err(_) => None,
+    }
+}
+
+pub fn split(batch: &[u8], plan: &[u8], folder: &[u8]) -> Option<()> {
+    if folder.len() == 0 { return None; }
+    let expected = b"Array Cross Multi Chain Forest Grid Nest Weighted Interleave Dispatch Blend DualMix SplitMix FrameLoop SignedTree WideMix MultiFrame ScatterMix Woven";
+    let cases = array_offsets(&batch,0)?;
+    let plans = array_offsets(&plan,0)?;
+    if cases.len() != 19 || plans.len() != 19 { return None; }
+    for i in 0usize..19 {
+        if i >= cases.len() || i >= plans.len() { return None; }
+        let name = string(&batch,field(&batch,cases[i],b"family"))?;
+        let span = std::byte_fields::column(&expected,i,32)?;
+        if span.start >= span.end || span.end > expected.len() ||
+           !equal(&name,&expected[span.start..span.end]) { return None; }
+        let record = files::value(&batch,cases[i])?;
+        let data = files::value(&plan,plans[i])?;
+        let path = concat(&name,b".json")?;
+        let rows = concat(&name,b".plan")?;
+        files::save(&folder,&path,&record)?;
+        files::save(&folder,&rows,&data)?;
+    }
+    Some(())
+}
+
+pub fn opens(doc: &[u8], at: usize) -> Option<Vec<u8>> {
+    if at >= doc.len() { return None; }
+    let value = files::value(&doc,at)?;
+    let ids = if doc[at] == 34 { std::template::render_one(b"[@0@]",&value)? } else { value };
+    let offsets = array_offsets(&ids,0)?;
+    for i in 0usize..offsets.len() {
+        if i >= offsets.len() { return None; }
+        let name = string(&ids,offsets[i])?;
+        if name.len() == 0 { return None; }
+    }
+    if ids.len() < 2 { return None; }
+    Some(ids)
+}
+
+pub fn pinned(info: &[u8], expected: &[u8]) -> Option<()> {
+    let actual = string(&info,field(&info,0,b"core"))?;
+    let key = std::makoto_digest::key(&actual)?;
+    if expected.len() == 64 && equal(&key,&expected) { return Some(()); }
+    if expected.len() == 71 && equal(&actual,&expected) { return Some(()); }
+    None
+}
+
+pub fn decoded(changes: &[u8], trailer: &[u8]) -> Option<Vec<u8>> {
+    let rows = array_offsets(&changes,0)?;
+    let mut w = writer();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let at = rows[i];
+        if std::json::count(&changes,at)? != 2 { return None; }
+        let name = string(&changes,item(&changes,at,0))?;
+        if !identifier(&name) { return None; }
+        let data = files::value(&changes,item(&changes,at,1))?;
+        let tree = core_tree::tree(&data)?;
+        put(&mut w,b"\nprivate def ");
+        put(&mut w,&name);
+        put(&mut w,b" : J := ");
+        put(&mut w,&tree);
+    }
+    put(&mut w,&trailer);
+    let out = finish(w)?;
+    if out.len() < trailer.len() { return None; }
+    Some(out)
+}

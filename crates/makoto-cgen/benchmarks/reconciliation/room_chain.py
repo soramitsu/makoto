@@ -11,9 +11,7 @@ import subprocess
 import mixes
 import paired_stats
 from mixes import arm, compile_commands, digest, require
-import driver
 from run import check_timing
-import wrapper
 
 RUNS = ("first", "repeat")
 
@@ -35,8 +33,8 @@ def image(root, fixture, body, inputs):
 
 
 def harness(path):
-    adapter = wrapper.lift(path)
-    model, closure = driver.lift(path)
+    adapter = arm.adapter(path)
+    model, closure = arm.timing_lift(path)
     require(adapter["start"] == closure["wrapper"], "timing closure calls a different adapter")
     require(len(closure["calls"]) == 16, "expected sixteen calls")
     return adapter["expression"], model, closure["calls"]

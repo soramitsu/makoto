@@ -8,14 +8,36 @@ one Lean module per protected routine, covering every recorded theorem
 variant. Both modes reject missing or duplicated sites. The host compiles
 and independently checks each generated module before publishing the report.
 
-From the repository root, run the fixture with the checkout's Kamotsu, jq
-and shasum. It compares module hashes against the independent generators
-on a two-entry example with reversed reload order and exercises changed
-hashes, duplicate sites and missing entries.
+## Canary sites and linked words
+
+The [Makoto decoder](src/sites.mkt) checks the two loads of the Darwin
+process guard against a single loader binding, reconstructs the FP-relative
+spill and checks the frame depth. It recognizes both epilogue load orders.
+The host compares the complete list of sites with an independent register
+decoder. The Lean proofs check instruction effects, control-flow edges and
+all direct stores through FP or SP between each save and comparison.
+The normal result still assumes that the process guard stays stable and
+that indirect writes and callees preserve the saved bytes.
+
+On the linked library with SHA-256
+`2b1150f4de4057b829f617219b8e24a08ff7dfcab16d70d21ad49e19c3a84e89`,
+the generator covered 156 routines and 11,288 instructions in 25 batches.
+It identified 33 guarded entries and 500 direct stores, and generated nine
+negative controls. The `sequence` mode emits the same per-site Lean
+declarations for the body inventory and reload proofs.
+
+From the repository root, run the fixture with this checkout's Kamotsu,
+jq, xxd and shasum. It checks both load orders and rejects sixteen
+changes to the observed layout and instruction stream. The linked and
+typed cases cover reversed reload order, changed hashes, duplicate sites
+and missing entries. Use the pinned Lean toolchain for independent replay.
 
 ```sh
-sh formal/native/release/guard_goals/test.sh
+GUARD_GOALS_CHECK_LEAN=1 sh formal/native/release/guard_goals/test.sh
+python3 -B formal/native/release/failure_flow.py --mode canaries "$image" "$work/canaries"
 ```
+
+## Linked and typed guards
 
 To run the proofs with existing artifacts, use the directories produced
 by the release library progress driver. `guards` is its archived proofs

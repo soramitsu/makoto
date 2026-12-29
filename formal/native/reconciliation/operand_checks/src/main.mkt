@@ -1,0 +1,360 @@
+use std::lean_reports::axiom_line;
+use std::byte_fields::column;
+use std::byte_fields::text_line;
+use std::byte_fields::word;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::json::is_value;
+use std::json_text::compact;
+use std::json_object::index;
+use std::json_object::get;
+use std::json_string::encode;
+use std::json_value::array_offsets;
+use std::json_value::boolean;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::source_text::replace_unique;
+
+fn fail(reason: &[u8]) -> Option<Vec<u8>> uses io
+    ensures result == None
+{
+    eprint_bytes(&reason);
+    eprint_bytes(b"\n");
+    None
+}
+
+// The operand transcript has an independent byte pin at its caller.
+// Check the shape of the theorem list even after that pin matches.
+fn operand_line(line: &[u8]) -> bool uses alloc {
+    let row = match axiom_line(&line) { Some(v) => v, None => { return false; }, };
+    let at = row.declaration.next;
+    if at > line.len() || !starts_with(&line,b"'NiuePay.BranchOperands.") { return false; }
+    equal(&line[at..line.len()],b"depends on axioms: [propext]") ||
+    equal(&line[at..line.len()],b"depends on axioms: [propext, Quot.sound]") ||
+    equal(&line[at..line.len()],b"depends on axioms: [propext, Classical.choice, Quot.sound]")
+}
+
+fn operands(doc: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let obj = index(&doc,0)?;
+    if obj.keys.len() != 5 { return fail(b"missing operand reports"); }
+    let keys = b"BranchOperands BranchOperandsObserved BranchOperandsBound BranchOperandsRun BranchOperandsControls";
+    let mut count = 0usize;
+    for i in 0usize..5 {
+        let k = column(&keys,i,32)?;
+        let pos = match get(&obj,&keys[k.start..k.end]) {
+            Some(value) => value, None => { return fail(b"missing operand reports"); },
+        };
+        let log = string(&doc,pos)?;
+        let mut p = 0usize;
+        while p < log.len()
+            decreases log.len()-p
+        {
+            let row = text_line(&log,p)?;
+            if row.start > row.end || row.end > log.len() { return None; }
+            if !operand_line(&log[row.start..row.end]) || count >= 16 {
+                return fail(b"unexpected theorem list or assumptions");
+            }
+            count += 1;
+            p = row.next;
+        }
+    }
+    if count != 16 { return fail(b"unexpected theorem list or assumptions"); }
+    copy(b"ok")
+}
+
+// The extension reports require both theorem order and the exact list
+// of dependencies. Only count and reset omit Classical.choice.
+fn ordered(log: &[u8], key: &[u8], names: &[u8]) -> Option<bool> uses alloc {
+    let mut offset = 0usize;
+    let mut p = 0usize;
+    while p < names.len()
+        decreases names.len()-p
+    {
+        if offset >= log.len() { return Some(false); }
+        let row = text_line(&log,offset)?;
+        if row.start > row.end || row.end > log.len() { return None; }
+        let item = word(&names,p)?;
+        let name = copy(&names[item.start..item.end])?;
+        let mut expected = writer();
+        put(&mut expected,b"'NiuePay.");
+        put(&mut expected,&key);
+        put(&mut expected,b".");
+        put(&mut expected,&name);
+        put(&mut expected,b"' depends on axioms: [propext, ");
+        if !equal(&name,b"count") && !equal(&name,b"reset") {
+            put(&mut expected,b"Classical.choice, ");
+        }
+        put(&mut expected,b"Quot.sound]");
+        let wanted = finish(expected)?;
+        if !equal(&log[row.start..row.end],&wanted) { return Some(false); }
+        p = item.next;
+        offset = row.next;
+    }
+    Some(offset == log.len())
+}
+
+fn general(doc: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let reports = index(&doc,0)?;
+    if reports.keys.len() != 2 || get(&reports,b"BranchArbitrary") == None ||
+       get(&reports,b"BranchTransfer") == None { return fail(b"missing general branch proof"); }
+    let arbitrary = string(&doc,get(&reports,b"BranchArbitrary")?)?;
+    if !ordered(&arbitrary,b"BranchArbitrary",b"enabled retire advance paired")? {
+        return fail(b"unexpected theorem or assumptions for BranchArbitrary");
+    }
+    let transfer = string(&doc,get(&reports,b"BranchTransfer")?)?;
+    if !ordered(&transfer,b"BranchTransfer",b"arbitrary reset landing retail")? {
+        return fail(b"unexpected theorem or assumptions for BranchTransfer");
+    }
+    copy(b"ok")
+}
+
+// Describe expression trees, leaving Z3 construction and interpretation
+// to the independent branch reader. Rows encode side and a list of paths.
+// A path contains guard bits, calls with arguments, then the predicates.
+fn branch(i: usize) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[false,[");
+    for arm in 0usize..2 {
+        if arm == 1 {
+            if i == 5 { break; }
+            put(&mut out,b",[[false],[");
+        } else { put(&mut out,b"[[true],["); }
+        if i < 4 {
+            if i == 3 { put(&mut out,b"[\"X_read\",17,64],"); }
+            else { put(&mut out,b"[\"X_read\",17,32],"); }
+        } else { put(&mut out,b"[\"ConditionHolds\",[\"val\",1,4]],"); }
+        if arm == 0 {
+            put(&mut out,b"[\"BranchTo\",[\"+\",[\"var\",\"pc\",64],228],128,true]");
+            if i == 7 { put(&mut out,b",[\"BranchNotTaken\",128,true]"); }
+        } else { put(&mut out,b"[\"BranchNotTaken\",128,true]"); }
+        put(&mut out,b"],[");
+        if i < 4 {
+            if i == 1 && arm == 1 { put(&mut out,b"[\"bit\",1,"); }
+            else { put(&mut out,b"[\"bit\",0,"); }
+            if i == 2 { put(&mut out,b"[\"var\",\"reply_1\",32]]"); }
+            else { put(&mut out,b"[\"var\",\"reply_0\",32]]"); }
+        } else {
+            if i == 6 && arm == 1 { put(&mut out,b"[\"bool\",\"test_1\"]"); }
+            else { put(&mut out,b"[\"bool\",\"test_0\"]"); }
+        }
+        put(&mut out,b"]]");
+    }
+    put(&mut out,b"]]");
+    finish(out)
+}
+
+fn call(i: usize) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[true,[[[],[[\"X_set\",30,64,[\"+\",");
+    if i == 10 { put(&mut out,b"[\"var\",\"reply_0\",64]"); }
+    else { put(&mut out,b"[\"var\",\"pc\",64]"); }
+    if i == 11 { put(&mut out,b",[\"var\",\"offset\",64]"); }
+    else { put(&mut out,b",4"); }
+    put(&mut out,b"]],[\"BranchTo\",[\"&\",[\"+\",[\"var\",\"pc\",64],8],");
+    if i == 9 { put(&mut out,b"-2"); } else { put(&mut out,b"-1"); }
+    put(&mut out,b"],129,false]],[]]]]");
+    finish(out)
+}
+
+fn expressions() -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..12 {
+        if i != 0 { put(&mut out,b","); }
+        let trial = if i < 8 { branch(i)? } else { call(i)? };
+        put(&mut out,&trial);
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+// Each call and return first runs unmodified. Subsequent cases change
+// the record, exception path, EL, returned target, stride or return kind.
+fn edit(text: &[u8], i: usize, c: bool) -> Option<Vec<u8>> uses alloc {
+    if i == 1 && !c {
+        return replace_unique(&text,b"AddGCSRecord(PC_read() + 4)",b"AddGCSRecord(PC_read() + 8)");
+    }
+    if i == 2 && c { return replace_unique(&text,b"have_exception",b"have_exception && false"); }
+    if i == 3 && c { return replace_unique(&text,b"zPSTATE.zEL",b"zEL0"); }
+    if i == 5 {
+        if c { return replace_unique(&text,b"ztarget = zLoadCheck",b"zLoadCheck"); }
+        return replace_unique(&text,b"target = LoadCheck",b"LoadCheck");
+    }
+    if i == 6 && c { return replace_unique(&text,b"UINT64_C(8)",b"UINT64_C(0)"); }
+    if i == 7 && !c { return replace_unique(&text,b"PRET",b"PRETAA"); }
+    copy(&text)
+}
+
+fn features(doc: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let pairs = array_offsets(&doc,0)?;
+    if pairs.len() != 2 { return fail(b"expected call and return sources"); }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..2 {
+        if i >= pairs.len() { return None; }
+        let pair = array_offsets(&doc,pairs[i])?;
+        if pair.len() != 2 { return fail(b"expected Sail and C"); }
+        if i == 0 { put(&mut out,b"[4,[129,64],["); }
+        else { put(&mut out,b",[5,[130,0,30,0,0,1],["); }
+        for j in 0usize..4 {
+            if j != 0 { put(&mut out,b","); }
+            put(&mut out,b"[");
+            for k in 0usize..2 {
+                if k >= pair.len() { return None; }
+                if k != 0 { put(&mut out,b","); }
+                let source = string(&doc,pair[k])?;
+                let changed = match edit(&source,4*i+j,k == 1) {
+                    Some(v) => v, None => { return fail(b"missing or ambiguous GCS edit"); },
+                };
+                let quoted = encode(&changed)?;
+                put(&mut out,&quoted);
+            }
+            put(&mut out,b"]");
+        }
+        put(&mut out,b"]]");
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn expected(i: usize) -> Option<Vec<u8>> uses alloc {
+    if i == 0 { return copy(b".test ⟨228, false⟩ 17 32 0 true"); }
+    if i == 1 { return copy(b"different test on opposite arm"); }
+    if i == 2 || i == 3 { return copy(b"different bit source"); }
+    if i == 4 { return copy(b".flags ⟨228, false⟩ 1"); }
+    if i == 5 { return copy(b"unexpected conditional paths"); }
+    if i == 6 { return copy(b"different condition reply"); }
+    if i == 7 { return copy(b"unexpected conditional effects"); }
+    if i == 8 { return copy(b".call ⟨8, true⟩ 30 64 4"); }
+    if i == 9 { return copy(b"invalid relative address mask"); }
+    if i == 10 { return copy(b"expected addition to PC"); }
+    if i == 11 { return copy(b"expected width"); }
+    if i == 12 || i == 16 { return copy(b"1"); }
+    if i == 13 { return copy(b"wrong active GCS argument to AddGCSRecord"); }
+    if i == 14 { return copy(b"wrong active GCS event order"); }
+    if i == 15 { return copy(b"bad GCS EL"); }
+    if i == 17 { return copy(b"wrong active GCS argument to BranchTo"); }
+    if i == 18 { return copy(b"wrong active GCS argument to SetCurrentGCSPointer"); }
+    copy(b"wrong active GCS argument to LoadCheckGCSRecord")
+}
+
+fn symbolic(doc: &[u8], pos: usize) -> Option<bool> uses alloc {
+    let rows = array_offsets(&doc,pos)?;
+    if rows.len() != 20 { return Some(false); }
+    for i in 0usize..20 {
+        if i >= rows.len() { return None; }
+        let parts = array_offsets(&doc,rows[i])?;
+        if parts.len() != 2 { return Some(false); }
+        let value = string(&doc,parts[1])?;
+        let wanted = expected(i)?;
+        if i%4 == 0 {
+            if boolean(&doc,parts[0]) != Some(true) || !equal(&value,&wanted) { return Some(false); }
+        } else {
+            if boolean(&doc,parts[0]) != Some(false) || find(&value,&wanted,0) == value.len() {
+                return Some(false);
+            }
+        }
+    }
+    Some(true)
+}
+
+fn pins(doc: &[u8], pos: usize) -> Option<bool> uses alloc {
+    let edits = array_offsets(&doc,pos)?;
+    if edits.len() != 10 { return Some(false); }
+    for i in 0usize..10 {
+        if i >= edits.len() { return None; }
+        let message = string(&doc,edits[i])?;
+        if i%2 == 0 {
+            if !equal(&message,b"different operand extension") { return Some(false); }
+        } else if !equal(&message,b"changed operand replay") { return Some(false); }
+    }
+    Some(true)
+}
+
+fn control_slot(doc: &[u8], pos: usize) -> Option<usize> uses alloc {
+    let row = array_offsets(&doc,pos)?;
+    if row.len() != 2 { return None; }
+    let name = string(&doc,row[0])?;
+    let side = string(&doc,row[1])?;
+    let names = b"recordLink noRecord returnKind returnSource uncheckedReturn pointerStride pointerOrigin noLoad noExceptionCheck continueAfterCallFault continueAfterReturnFault";
+    for i in 0usize..11 {
+        let key = column(&names,i,32)?;
+        if equal(&name,&names[key.start..key.end]) {
+            if i >= 8 {
+                if !equal(&side,b"generated") { return None; }
+                return Some(16+i);
+            }
+            if equal(&side,b"sail") { return Some(3*i); }
+            if equal(&side,b"generated") { return Some(3*i+1); }
+            if equal(&side,b"both") { return Some(3*i+2); }
+            return None;
+        }
+    }
+    None
+}
+
+fn live(doc: &[u8], pos: usize) -> Option<bool> uses alloc {
+    let info = array_offsets(&doc,pos)?;
+    if info.len() != 2 || unsigned(&doc,info[0]) != Some(20) { return Some(false); }
+    let trials = array_offsets(&doc,info[1])?;
+    if trials.len() != 27 { return Some(false); }
+    let mut seen = [false;27];
+    for i in 0usize..27 {
+        if i >= trials.len() { return None; }
+        let slot = control_slot(&doc,trials[i])?;
+        if slot >= 27 || seen[slot] { return Some(false); }
+        seen[slot] = true;
+    }
+    Some(true)
+}
+
+fn controls(doc: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let groups = array_offsets(&doc,0)?;
+    if groups.len() != 3 || symbolic(&doc,groups[0]) != Some(true) { return fail(b"changed operand observation"); }
+    let mut out = writer();
+    put(&mut out,b"Checked 12 symbolic expressions and eight GCS cases.\n");
+    if !is_value(&doc,groups[1],b"null") {
+        if pins(&doc,groups[1]) != Some(true) { return fail(b"changed operand pin control"); }
+        put(&mut out,b"Rejected ten altered source and report bundles.\n");
+    }
+    if !is_value(&doc,groups[2],b"null") {
+        if live(&doc,groups[2]) != Some(true) { return fail(b"changed GCS controls"); }
+        put(&mut out,b"Checked 20 GCS queries and 27 mutation rejections.\n");
+    }
+    finish(out)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"expressions") { return expressions(); }
+    let raw = read_argument(2,2097152)?;
+    if equal(&mode,b"halt") {
+        if !ordered(&raw,b"BranchHalt",b"exitRequest lastSelector landing operandKind retail")? {
+            return fail(b"different terminal branch conclusions or assumptions");
+        }
+        return copy(b"ok");
+    }
+    if equal(&mode,b"prefixes") {
+        if !ordered(&raw,b"BranchPrefixes",b"cut count paired retail")? {
+            return fail(b"different prefix conclusions or assumptions");
+        }
+        return copy(b"ok");
+    }
+    let doc = compact(&raw)?;
+    if equal(&mode,b"general") { return general(&doc); }
+    if equal(&mode,b"operands") { return operands(&doc); }
+    if equal(&mode,b"features") { return features(&doc); }
+    if equal(&mode,b"controls") { return controls(&doc); }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() { Some(data) => { print_bytes(&data); 0 }, None => 1, }
+}

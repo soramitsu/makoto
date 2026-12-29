@@ -1,0 +1,315 @@
+use lower::Gate;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::byte_writer::put_json;
+use std::bytes::equal;
+use std::json::field;
+use std::json::item;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::json_value::boolean;
+
+fn indices(w: &mut Writer, xs: &[usize]) -> Option<()> uses alloc {
+    put(&mut w,b"[");
+    for i in 0usize..xs.len() {
+        if i >= xs.len() { return None; }
+        if i > 0 { put(&mut w,b","); }
+        number(&mut w,xs[i] as u64);
+    }
+    put(&mut w,b"]");
+    Some(())
+}
+
+fn row(w: &mut Writer, xs: &[BigInt]) -> Option<()> uses alloc {
+    put(&mut w,b"[");
+    for i in 0usize..xs.len() {
+        if i >= xs.len() { return None; }
+        if i > 0 { put(&mut w,b","); }
+        let s = std::signed_decimal::format_integer(xs[i])?;
+        put(&mut w,b"\"");
+        put(&mut w,&s);
+        put(&mut w,b"\"");
+    }
+    put(&mut w,b"]");
+    Some(())
+}
+
+fn clause(w: &mut Writer, gate: &lower::Clause) -> Option<()> uses alloc {
+    let op = gate.op;
+    if op == Gate::Atom {
+        put(&mut w,b"[\"atom\",");
+        row(&mut w,&gate.row)?;
+    } else if op == Gate::Constant {
+        if gate.a == 0 { put(&mut w,b"[\"const\",false"); }
+        else { put(&mut w,b"[\"const\",true"); }
+    } else {
+        if op == Gate::Not { put(&mut w,b"[\"not\","); }
+        else if op == Gate::And { put(&mut w,b"[\"and\","); }
+        else if op == Gate::Or { put(&mut w,b"[\"or\","); }
+        else { put(&mut w,b"[\"iff\","); }
+        number(&mut w,gate.a as u64);
+        if op != Gate::Not {
+            put(&mut w,b",");
+            number(&mut w,gate.b as u64);
+        }
+    }
+    put(&mut w,b"]");
+    Some(())
+}
+
+fn direct(w: &mut Writer, g: &lower::Graph, c: &branches::Cases) -> Option<()> uses alloc {
+    number(&mut w,g.width as u64);
+    put(&mut w,b",[");
+    for i in 0usize..c.rows.len() {
+        if i >= c.rows.len() { return None; }
+        if i > 0 { put(&mut w,b","); }
+        put(&mut w,b"[");
+        for j in 0usize..c.rows[i].len() {
+            if i >= c.rows.len() || j >= c.rows[i].len() { return None; }
+            if j > 0 { put(&mut w,b","); }
+            row(&mut w,&c.rows[i][j])?;
+        }
+        put(&mut w,b"]");
+    }
+    put(&mut w,b"],[[");
+    for i in 0usize..g.nodes.len() {
+        if i >= g.nodes.len() { return None; }
+        if i > 0 { put(&mut w,b","); }
+        clause(&mut w,&g.nodes[i])?;
+    }
+    put(&mut w,b"],");
+    indices(&mut w,&g.premises)?;
+    put(&mut w,b",");
+    number(&mut w,g.claim as u64);
+    put(&mut w,b",");
+    indices(&mut w,&c.cycles)?;
+    put(&mut w,b"]");
+    Some(())
+}
+
+fn derive(statement: &[u8], class: &[u8], selector: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if !std::byte_fields::contains_word(
+        b"bounds disjoint invariant_entry invariant_preserved overflow postcondition precondition termination",
+        &class) { return None; }
+    let mut t = syntax::parse(&statement)?;
+    let data = syntax::prepare(&mut t,&selector)?;
+    let mut w = writer();
+    put(&mut w,b"[");
+    if data.len() == 0 {
+        let g = lower::build(&t)?;
+        let c = branches::enumerate(&g)?;
+        direct(&mut w,&g,&c)?;
+    } else {
+        if !equal(&class,b"bounds") { return None; }
+        put(&mut w,b"0,[[[\"-1\"]]],");
+        put(&mut w,&data);
+    }
+    if t.prepared { put(&mut w,b",true]"); } else { put(&mut w,b",false]"); }
+    finish(w)
+}
+
+pub fn one(doc: &[u8], pos: usize) -> Option<Vec<u8>> {
+    if pos >= doc.len() { return None; }
+    let statement = string(&doc,field(&doc,pos,b"statement"))?;
+    let class = string(&doc,field(&doc,pos,b"class"))?;
+    let selector = string(&doc,field(&doc,pos,b"selector"))?;
+    derive(&statement,&class,&selector)
+}
+
+struct Evidence {
+    matrices: Writer,
+    rows: Writer,
+    problems: Writer,
+    trees: Writer,
+    selectors: Vec<std::frequency::Entry>,
+    controls: Vec<std::frequency::Entry>,
+    prepared: u64,
+    branches: u64,
+    cycles: u64,
+    signed_rows: u64,
+    coefficients: u64,
+}
+
+fn reject(s: &mut Evidence, label: &[u8], text: &[u8], class: &[u8], selector: &[u8])
+    -> Option<()> uses alloc {
+    match derive(&text,&class,&selector) {
+        Some(_) => None,
+        None => { std::frequency::record(&mut s.controls,&label)?; Some(()) },
+    }
+}
+
+fn mutations(s: &mut Evidence, text: &[u8], class: &[u8], selector: &[u8]) -> Option<()> uses alloc {
+    let missing = std::source_text::replace_first(&text,b"∀ (",b"∀ ")?;
+    reject(&mut s,b"omittedBinder",&missing,&class,&selector)?;
+    reject(&mut s,b"unknownSelector",&text,&class,b"unrecognized")?;
+    let first = std::byte_fields::line(&text,0)?;
+    let mut last = first.next;
+    let mut at = first.next;
+    while at < text.len() decreases text.len()-at {
+        let line = std::byte_fields::line(&text,at)?;
+        if line.next <= at || line.next > text.len() { return None; }
+        last = at;
+        at = line.next;
+    }
+    if last > text.len() || first.next > last { return None; }
+    let changed = std::bytes::concat(&text[0..last],b"  missing = missing")?;
+    reject(&mut s,b"unsupportedClaim",&changed,&class,&selector)?;
+    if !equal(&selector,b"direct") {
+        let shortened = std::bytes::concat(&text[0..first.next],&text[last..text.len()])?;
+        reject(&mut s,b"removedLengthFacts",&shortened,&class,&selector)?;
+    }
+    Some(())
+}
+
+fn account(s: &mut Evidence, doc: &[u8], controls: bool) -> Option<()> uses alloc {
+    let branches = array_offsets(&doc,item(&doc,0,1))?;
+    if branches.len() == 0 || branches.len() as u64 > u64::MAX-s.branches { return None; }
+    s.branches += branches.len() as u64;
+    for j in 0usize..branches.len() {
+        if j >= branches.len() { return None; }
+        let rows = array_offsets(&doc,branches[j])?;
+        if rows.len() as u64 > u64::MAX-s.signed_rows { return None; }
+        s.signed_rows += rows.len() as u64;
+        if controls {
+            if rows.len() == 0 { return None; }
+            let pos = item(&doc,rows[0],0);
+            let before = string(&doc,pos)?;
+            let n = std::signed_decimal::parse_integer(&before)?;
+            let changed = std::signed_decimal::format_integer(n+1)?;
+            let quoted = std::json_string::encode(&changed)?;
+            let edited = std::json_edit::replace_value(&doc,pos,&quoted)?;
+            if equal(&doc,&edited) { return None; }
+            std::frequency::record(&mut s.controls,b"constantEdits")?;
+        }
+        for k in 0usize..rows.len() {
+            if k >= rows.len() { return None; }
+            let count = std::json::count(&doc,rows[k])?;
+            if count as u64 > u64::MAX-s.coefficients { return None; }
+            s.coefficients += count as u64;
+        }
+    }
+    let problem = item(&doc,0,2);
+    if std::json::count(&doc,problem)? == 4 {
+        let n = std::json::count(&doc,item(&doc,problem,3))?;
+        if n as u64 > u64::MAX-s.cycles { return None; }
+        s.cycles += n as u64;
+    }
+    Some(())
+}
+
+fn collect(s: &mut Evidence, doc: &[u8], pos: usize, controls: bool) -> Option<()> uses alloc {
+    let derived = one(&doc,pos)?;
+    let prepared = boolean(&derived,item(&derived,0,3))?;
+    if boolean(&doc,field(&doc,pos,b"prepared"))? != prepared { return None; }
+    if prepared {
+        if s.prepared == u64::MAX { return None; }
+        s.prepared += 1;
+    }
+    let selector = string(&doc,field(&doc,pos,b"selector"))?;
+    std::frequency::record(&mut s.selectors,&selector)?;
+    if controls {
+        let text = string(&doc,field(&doc,pos,b"statement"))?;
+        let class = string(&doc,field(&doc,pos,b"class"))?;
+        mutations(&mut s,&text,&class,&selector)?;
+    }
+    account(&mut s,&derived,controls)?;
+    let matrix = std::json_array::subarray(&derived,0,0,2)?;
+    put(&mut s.matrices,&matrix);
+    put(&mut s.rows,b"[");
+    put_json(&mut s.rows,&doc,field(&doc,pos,b"id"))?;
+    put(&mut s.rows,b",");
+    put_json(&mut s.rows,&doc,field(&doc,pos,b"class"))?;
+    put(&mut s.rows,b",");
+    put_json(&mut s.rows,&doc,field(&doc,pos,b"selector"))?;
+    put(&mut s.rows,b",");
+    if matrix.len() < 2 { return None; }
+    put(&mut s.rows,&matrix[1..matrix.len()]);
+    put_json(&mut s.problems,&derived,item(&derived,0,2))?;
+    put(&mut s.trees,b"{\"carriers\":");
+    put_json(&mut s.trees,&doc,field(&doc,pos,b"carriers"))?;
+    put(&mut s.trees,b",\"claim\":");
+    put_json(&mut s.trees,&doc,field(&doc,pos,b"claim"))?;
+    put(&mut s.trees,b",\"hyps\":");
+    put_json(&mut s.trees,&doc,field(&doc,pos,b"hyps"))?;
+    put(&mut s.trees,b",\"prepared\":");
+    put_json(&mut s.trees,&doc,field(&doc,pos,b"prepared"))?;
+    put(&mut s.trees,b"}");
+    Some(())
+}
+
+fn frequencies(entries: &[std::frequency::Entry]) -> Option<Vec<u8>> uses alloc {
+    let mut members: Vec<u8> = vec_new();
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let count = std::decimal::digits(entries[i].count)?;
+        std::json_members::add(&mut members,&entries[i].key,&count,false)?;
+    }
+    std::json_members::object(&members)
+}
+
+fn statistics(s: &Evidence, count: usize) -> Option<Vec<u8>> uses alloc {
+    let mut w = writer();
+    let edits = frequencies(&s.controls)?;
+    let selectors = frequencies(&s.selectors)?;
+    put(&mut w,b"{\"branches\":");
+    number(&mut w,s.branches);
+    put(&mut w,b",\"coefficients\":");
+    number(&mut w,s.coefficients);
+    put(&mut w,b",\"controls\":");
+    put(&mut w,&edits);
+    put(&mut w,b",\"cycles\":");
+    number(&mut w,s.cycles);
+    put(&mut w,b",\"goals\":");
+    number(&mut w,count as u64);
+    put(&mut w,b",\"prepared\":");
+    number(&mut w,s.prepared);
+    put(&mut w,b",\"rows\":");
+    number(&mut w,s.signed_rows);
+    put(&mut w,b",\"selectors\":");
+    put(&mut w,&selectors);
+    put(&mut w,b"}");
+    finish(w)
+}
+
+pub fn project(doc: &[u8], controls: bool) -> Option<Vec<u8>> {
+    let goals = array_offsets(&doc,field(&doc,0,b"goals"))?;
+    if doc.len() == 0 || goals.len() == 0 { return None; }
+    let mut s = Evidence { matrices:writer(), rows:writer(), problems:writer(), trees:writer(),
+                           selectors:vec_new(), controls:vec_new(), prepared:0, branches:0,
+                           cycles:0, signed_rows:0, coefficients:0 };
+    for i in 0usize..goals.len() {
+        if i >= goals.len() { return None; }
+        if i == 0 {
+            put(&mut s.matrices,b"[");
+            put(&mut s.rows,b"[");
+            put(&mut s.problems,b"[");
+            put(&mut s.trees,b"[");
+        } else {
+            put(&mut s.matrices,b",");
+            put(&mut s.rows,b",");
+            put(&mut s.problems,b",");
+            put(&mut s.trees,b",");
+        }
+        collect(&mut s,&doc,goals[i],controls)?;
+    }
+    put(&mut s.matrices,b"]");
+    put(&mut s.rows,b"]");
+    put(&mut s.problems,b"]");
+    put(&mut s.trees,b"]");
+    let stats = statistics(&s,goals.len())?;
+    let matrices = std::byte_writer::take(&mut s.matrices)?;
+    let rows = std::byte_writer::take(&mut s.rows)?;
+    let problems = std::byte_writer::take(&mut s.problems)?;
+    let trees = std::byte_writer::take(&mut s.trees)?;
+    let mut fields: Vec<u8> = vec_new();
+    std::json_members::add(&mut fields,b"data",&stats,false)?;
+    std::json_members::add(&mut fields,b"matrices",&matrices,false)?;
+    std::json_members::add(&mut fields,b"problems",&problems,false)?;
+    std::json_members::add(&mut fields,b"rows",&rows,false)?;
+    std::json_members::add(&mut fields,b"trees",&trees,false)?;
+    let encoded = std::json_members::object(&fields)?;
+    std::json_order::sorted_utf8(&encoded)
+}

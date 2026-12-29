@@ -5,7 +5,7 @@ from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
 
-import feature_trials as shifts
+import terminal_boot as shifts
 import effect_mops as mops
 from open_operands import abi, check, read
 from operand_proofs import digest, serialized

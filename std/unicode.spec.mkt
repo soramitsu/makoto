@@ -60,6 +60,42 @@ example whitespace(0xd800) != true;
 example whitespace(0xfeff) != true;
 example whitespace(u32::MAX) != true;
 
+/// Drop Unicode whitespace at either end, including U+001C..U+001F.
+/// Preserve internal spacing byte for byte. Invalid UTF-8 and allocation
+/// failures return None.
+pub fn trim(text: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(out) => out.len() <= text.len(), None => true, };
+
+example trim(b"") admits Some([]);
+example trim(b"\t\r\n ") admits Some([]);
+example trim(b" a  \tb \n") admits Some([97,32,32,9,98]);
+example trim([28,97,29,30,98,31]) admits Some([97,29,30,98]);
+example trim([194,160,206,177,227,128,128]) admits Some([206,177]);
+example trim([226,128,139,32]) admits Some([226,128,139]);
+example trim([240,159,152,128,10]) admits Some([240,159,152,128]);
+example trim([0,9,0]) admits Some([0,9,0]);
+example trim([192,160]) admits None;
+example trim([97,226,128]) admits None;
+example trim([237,160,128]) admits None;
+example trim(b"") forbids Some([32]);
+
+/// Drop only trailing Unicode whitespace. Preserve indentation and return
+/// None for invalid UTF-8, including invalid bytes before the last space.
+pub fn trim_end(text: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(out) => out.len() <= text.len(), None => true, };
+
+example trim_end(b"") admits Some([]);
+example trim_end(b" \n\t") admits Some([]);
+example trim_end(b"  a \tb\r\n") admits Some([32,32,97,32,9,98]);
+example trim_end([194,160,206,177,227,128,128]) admits Some([194,160,206,177]);
+example trim_end([28,97,31]) admits Some([28,97]);
+example trim_end([0,9,0]) admits Some([0,9,0]);
+example trim_end([237,160,128,32]) admits None;
+example trim_end([240,159,152]) admits None;
+example trim_end(b"") forbids Some([97]);
+
 /// Trim Unicode whitespace and replace each internal run by one ASCII
 /// space, preserving every other UTF-8 sequence. Use the same predicate
 /// as whitespace, including U+001C..U+001F. Reject invalid UTF-8 or
@@ -81,3 +117,21 @@ example words([192,160]) admits None;
 example words([97,226,128]) admits None;
 example words([237,160,128]) admits None;
 example words(b"") forbids Some([32]);
+
+/// Show one UTF-8 string as a quoted diagnostic. Prefer single quotes,
+/// switching to double quotes when that avoids escaping single quotes.
+/// Use backslash escapes for the delimiter, backslash, tab, LF, CR and
+/// nonprintable scalars. Reject invalid UTF-8 or failed allocation.
+pub fn quoted(text: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(q) => q.len() >= 2, None => true, };
+
+example quoted(b"") admits Some([39,39]);
+example quoted(b"'") admits Some([34,39,34]);
+example quoted(b"'\"") admits Some([39,92,39,34,39]);
+example quoted([9,10,13,92]) admits Some([39,92,116,92,110,92,114,92,92,39]);
+example quoted([31]) admits Some([39,92,120,49,102,39]);
+example quoted([226,128,139]) admits Some([39,92,117,50,48,48,98,39]);
+example quoted([240,159,152,128]) admits Some([39,240,159,152,128,39]);
+example quoted([255]) admits None;
+example quoted(b"x") forbids Some([120]);

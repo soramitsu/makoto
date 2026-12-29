@@ -342,7 +342,72 @@ def audit(image, kind, sail, proof, cadical=None):
                 versions={k: version(k) for k in ("pypcode", "capstone", "z3-solver", "unicorn")})
 
 
+def observe(model, command, *args):
+    """Run the grouped native requests through the independent architecture tools."""
+    if command == "sum":
+        value = const(args[0])
+        return z.simplify(sum(resize(lane(value, j, 8), 16) for j in range(8))).as_long()
+    if command == "stride":
+        from types import SimpleNamespace
+        helper = SimpleNamespace(getUserDefinedOpName=lambda: "NEON_uaddlv")
+        return State.user_op([helper], [const(-1), const(args[0])])
+    if command == "vset":
+        index, word, changed = args
+        raw = word.to_bytes(4, "little")
+        effect, = decode({"word": (0x1000 + 4*index, raw)})["word"]
+
+        def different(data, state):
+            try:
+                sl.compare(model, data, effect, state=state)
+            except spec.Difference:
+                return True
+            return False
+
+        partial = different(raw, State)
+        pending = []
+        compare(model, "batch", index, effect, pending)
+        return [partial, len(pending), different(changed.to_bytes(4, "little"), VSet)]
+    if command == "product":
+        outputs = Circuit().word(const(args[0])*const(args[1]))
+        return [set(outputs) <= {-1, 1}, sum(1 << j for j, bit in enumerate(outputs) if bit == 1)]
+    if command == "divide":
+        circuit = Circuit()
+        x, y = z.BitVecs("x y", 64)
+        quotient = circuit.word(z.UDiv(x, y))
+        return [quotient == circuit.word(z.UDiv(z.Extract(63, 0, x), y)),
+                quotient == circuit.word(z.UDiv(y, x))]
+    if command == "swap":
+        if __package__:
+            from . import vector_commit as commit
+        else:
+            import vector_commit as commit
+        state = commit.State({}, 0)
+        state.reg["x20"] = state.reg["x26"] = state.i+256
+        state.group_layout(state.i, state.old, entering=True)
+        left, right = args
+        state.mem[left], state.mem[right] = state.mem[right], state.mem[left]
+        return state.group_layout(state.i, state.old, entering=True)
+    raise ValueError("unknown grouped instruction control")
+
+
+def exercise():
+    from core_binding import encoded
+    package = "reconciliation/vector_trials"
+    observations = []
+    model = Model()
+    for request in json.loads(arm.run_checker(package, ["requests"], [])):
+        try:
+            observations.append(observe(model, *request))
+        except ValueError as error:
+            observations.append(str(error))
+    return arm.run_checker(package, ["check"], [encoded(observations)]).decode()
+
+
 if __name__ == "__main__":
+    import sys
+    if sys.argv[1:] == ["--controls"]:
+        print(exercise())
+        raise SystemExit
     parser = argparse.ArgumentParser(description=__doc__)
     for opt in ("image", "sail", "proof"):
         parser.add_argument("--"+opt, type=Path, required=True)

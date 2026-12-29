@@ -32,6 +32,45 @@ cp increment missing
 printf '\037\040\003\325' | dd of=missing bs=4 conv=notrunc 2>/dev/null
 reject scan missing
 echo 'Counted CRC loops checked in both directions. Missing loops and missing increments rejected.'
+# Bind both helper ABIs to the observed CPU trace and generated proof
+# bytes. The small image fixture concatenates the wrapper and the helper.
+xxd -r -p "$here/../link_marks/crc.hex" > library.code
+xxd -r -p "$here/../../crc64_machine/string.hex" > benchmark.code
+xxd -r -p "$here/wrapper.hex" > library.caller
+printf '{}\n' > library.core
+: > benchmark.caller
+: > benchmark.core
+cat "$here/../crc64_progress.lean.inc" "$here/RankBase.lean.inc" > model
+cat "$here/../crc64_progress.lean.inc" "$here/Legacy.lean.inc" > historical
+for name in library benchmark; do
+    facts="$here/$name.json"
+    cat "$name.caller" "$name.code" > image
+    for mode in progress historical; do
+        if [ "$mode" = progress ]; then template=model; else template=historical; fi
+        "$check" "$mode" "$name.code" "$facts" "$template" "$name.caller" image "$name.core" > packet
+        jq -cS 'del(.report)' packet > "$name-$mode.sources"
+        jq -cS '.report' packet > "$name-$mode.receipt"
+    done
+    for edit in '.machine.function_start+=4' '.machine.function_bytes-=4' \
+                '.machine.whole_routine_words-=1' '.machine.symbol="_missing"' \
+                '.machine.image_sha256="missing"' '.trace[0]=0' '.trace[1]+=1' \
+                '.trace[2]=.trace[3]' '.steps=257' '.size=16'; do
+        jq "$edit" "$facts" > changed
+        reject progress "$name.code" changed model "$name.caller" image "$name.core"
+    done
+    reject historical "$name.code" "$facts" historical "$name.caller" "$name.core" image
+done
+shasum -a 256 -c <<'SUMS'
+2156c78fbc89406d4a8643e2b9425cde680f581c8dbfb0ad02aa37b2a3e104b6  library-progress.sources
+bc62486f8bc400ffa3e25877d29751e99637f41e8ff165eef6d600c068352db8  library-historical.sources
+a043616c4f35ab891ecc2c003446ca4507ff8b4e8547e3333b4c40ac9d40ebde  benchmark-progress.sources
+ff08059693187c668a023b992b5d9355c4f46ecf9eac8cf85a75cf925c7eb5b5  benchmark-historical.sources
+b8b0629d2957620536e1478ea428b92898d2e6002b2894c13538e28c8a2139fb  library-progress.receipt
+57738798bfe9b21f26cc38faaccdb1f6c301898470c7c8362029d29fa1f449db  library-historical.receipt
+274ee700a1077da351f281a13953bfb414baf6c3928a444cca6c1d7be34d8831  benchmark-progress.receipt
+e379cba6fbf164e3c3bc10bd72ba5e6a3001f20ad2c558b64dabeb2732ea0243  benchmark-historical.receipt
+SUMS
+echo 'Matched CRC64 library and benchmark sources and receipts in both formats, plus 22 refusals.'
 if [ "$#" = 0 ]; then exit 0; fi
 [ "$(digest < helper)" = 0ec00b999ee57e78d147789f01cb81aef0949907bf7ca4bf2dfd15f6c0d6747b ]
 "$check" scan helper > ranks
@@ -39,8 +78,6 @@ jq -e '(.loops|length)==9 and .loops[3]==[615,637,633,14,13,".downThree"] and
        .loops[8]==[976,982,981,11,31,".one"]' ranks >/dev/null
 printf '[86,1409286145,10,8]' > mutation
 : > empty
-cat "$here/../crc64_progress.lean.inc" "$here/RankBase.lean.inc" > model
-cat "$here/../crc64_progress.lean.inc" "$here/Legacy.lean.inc" > historical
 "$check" chunks helper mutation model empty > proof
 jq -e '(.blocks | length)==31 and .blocks[30][:2]==[960,24]' proof >/dev/null
 [ "$(jq -jr '.base' proof | digest)" = b5811c7229edc7be7ea5eb54e80fd24bc65cca0bbe71e6ba51d6cb8e9fa8a6d5 ]

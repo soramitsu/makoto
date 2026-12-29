@@ -1,0 +1,252 @@
+// Select a set of public rules and the transitive closure of their local
+// calls. The two outputs are built from the verifier's original tokens.
+// Both packages still have to compile, check their contracts and match
+// their own independent inventories. Unsupported item forms fail closed.
+mod files;
+mod tokens;
+mod lex;
+use files::read_file;
+use files::append_bytes;
+use files::argument;
+use files::argument_absent;
+use files::bytes_equal;
+use lex::next;
+use lex::skip;
+use lex::end;
+use lex::at;
+use lex::ident;
+use lex::valid_source;
+use tokens::opener;
+use tokens::closing;
+use tokens::body_close;
+
+fn lookup(src: &[u8], names: &[u64], word: &[u8]) -> usize {
+    let mut i: usize = 0;
+    while i < names.len()
+        decreases names.len() - i
+    {
+        let p = names[i] as usize;
+        if p < src.len() && word.len() > 0 && src[p] == word[0] && at(&src, p, &word) { return i; }
+        i += 1;
+    }
+    return names.len();
+}
+
+// Scan only top-level separators. A contract or sample can itself
+// contain array types, repeated values, strings and nested expressions.
+fn stop(s: &[u8], start: usize, body: bool) -> usize {
+    let mut p = start;
+    while p < s.len()
+        decreases s.len() - p
+    {
+        if at(&s, p, b";") {
+            if body { return 0; }
+            return p + 1;
+        }
+        if body && at(&s, p, b"{") {
+            let close = body_close(&s, p);
+            if close <= p || close >= s.len() { return 0; }
+            return close + 1;
+        }
+        let mut last = p;
+        if opener(&s, p) { last = closing(&s, p); }
+        if last >= s.len() { return 0; }
+        let q = next(&s, last);
+        if q <= p { return 0; }
+        p = q;
+    }
+    return 0;
+}
+
+fn index_rules(src: &[u8], names: &mut [u64; 2048], starts: &mut [u64; 2048],
+    stops: &mut [u64; 2048], imports: &mut Vec<u8>) -> usize uses alloc {
+    let mut p = skip(&src, 0);
+    let mut count: usize = 0;
+    while p < src.len()
+        decreases src.len() - p
+    {
+        let importing = at(&src, p, b"use");
+        let last = stop(&src, p, !importing);
+        if last <= p || last > src.len() { return 0; }
+        if importing {
+            if count != 0 { return 0; }
+            let saved = append_bytes(&mut imports, &src[p..last]);
+            if !saved { return 0; }
+            let newline = append_bytes(&mut imports, b"\n");
+            if !newline { return 0; }
+        } else {
+            let mut f = p;
+            if at(&src, p, b"pub") { f = next(&src, p); }
+            if !at(&src, f, b"fn") || count >= 2048 { return 0; }
+            let name = next(&src, f);
+            let after = end(&src, name);
+            if name >= after || after > src.len() || !ident(&src, name) || !at(&src, next(&src, name), b"(") { return 0; }
+            if lookup(&src, &names[0..count], &src[name..after]) != count { return 0; }
+            starts[count] = p as u64;
+            stops[count] = last as u64;
+            names[count] = name as u64;
+            count += 1;
+        }
+        if last <= p { return 0; }
+        p = skip(&src, last);
+    }
+    return count;
+}
+
+fn mark_roots(src: &[u8], names: &[u64], starts: &[u64], active: &mut [u8; 2048]) -> bool uses env, alloc {
+    let mut i: usize = 3;
+    while i < 2051
+        decreases 2051 - i
+    {
+        if argument_absent(i) { return i > 3; }
+        let mut key: Vec<u8> = vec_new();
+        let known = argument(i, &mut key);
+        if !known || key.len() == 0 { return false; }
+        let id = lookup(&src, &names, &key);
+        if id >= names.len() || id >= starts.len() || id >= 2048 { return false; }
+        if !at(&src, starts[id] as usize, b"pub") || active[id] != 0 { return false; }
+        active[id] = 1;
+        i += 1;
+    }
+    return argument_absent(i);
+}
+
+// 0 absent, 1 queued, 2 visited. Visiting a definition once also
+// handles self-recursion and calls to definitions earlier in the file.
+fn mark_calls(src: &[u8], names: &[u64], stops: &[u64], active: &mut [u8; 2048]) -> bool {
+    if names.len() > 2048 || stops.len() != names.len() { return false; }
+    let mut budget = names.len() + 1;
+    while budget > 0
+        decreases budget
+    {
+        budget -= 1;
+        let mut i: usize = 0;
+        while i < names.len() && i < 2048 && active[i] != 1
+            decreases names.len() - i
+        { i += 1; }
+        if i >= names.len() { return true; }
+        if i >= stops.len() || i >= 2048 { return false; }
+        active[i] = 2;
+        let mut p = next(&src, names[i] as usize);
+        let last = stops[i] as usize;
+        if last > src.len() || p >= last { return false; }
+        while p < last
+            decreases last - p
+        {
+            let q = next(&src, p);
+            if q <= p { return false; }
+            if q < last && at(&src, q, b"(") && ident(&src, p) {
+                let finish = end(&src, p);
+                if finish <= p || finish > src.len() { return false; }
+                let j = lookup(&src, &names, &src[p..finish]);
+                if j < names.len() && j < 2048 && active[j] == 0 { active[j] = 1; }
+            }
+            p = q;
+        }
+    }
+    return false;
+}
+
+fn implementation(src: &[u8], starts: &[u64], stops: &[u64], active: &[u8], out: &mut Vec<u8>) -> bool uses alloc {
+    let mut i: usize = 0;
+    while i < starts.len()
+        decreases starts.len() - i
+    {
+        if i >= stops.len() || i >= active.len() { return false; }
+        if active[i] == 2 {
+            let first = starts[i] as usize;
+            let last = stops[i] as usize;
+            if first >= last || last > src.len() { return false; }
+            let saved = append_bytes(&mut out, &src[first..last]);
+            if !saved { return false; }
+            let newline = append_bytes(&mut out, b"\n");
+            if !newline { return false; }
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn companion(src: &[u8], names: &[u64], starts: &[u64], active: &[u8], contracts: &[u8], out: &mut Vec<u8>) -> bool uses alloc {
+    let mut declared: [u8; 2048] = [0; 2048];
+    let mut p = skip(&contracts, 0);
+    while p < contracts.len()
+        decreases contracts.len() - p
+    {
+        let sample = at(&contracts, p, b"example");
+        let mut f = p;
+        if at(&contracts, p, b"pub") { f = next(&contracts, p); }
+        if !sample && !at(&contracts, f, b"fn") { return false; }
+        let name = next(&contracts, f);
+        let after = end(&contracts, name);
+        if after <= name || after > contracts.len() { return false; }
+        let id = lookup(&src, &names, &contracts[name..after]);
+        if id >= names.len() || id >= starts.len() || id >= active.len() || id >= 2048 { return false; }
+        let last = stop(&contracts, p, false);
+        if last <= p || last > contracts.len() { return false; }
+        if active[id] == 2 {
+            if sample {
+                if declared[id] == 0 { return false; }
+            } else {
+                if declared[id] != 0 || at(&contracts, p, b"pub") != at(&src, starts[id] as usize, b"pub") { return false; }
+                declared[id] = 1;
+            }
+            let saved = append_bytes(&mut out, &contracts[p..last]);
+            if !saved { return false; }
+            if sample {
+                let newline = append_bytes(&mut out, b"\n");
+                if !newline { return false; }
+            } else {
+                let space = append_bytes(&mut out, b"\n\n");
+                if !space { return false; }
+            }
+        }
+        p = skip(&contracts, last);
+    }
+    let mut i: usize = 0;
+    while i < starts.len()
+        decreases starts.len() - i
+    {
+        if i >= active.len() || i >= 2048 { return false; }
+        if active[i] == 2 && at(&src, starts[i] as usize, b"pub") && declared[i] == 0 { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+fn main() -> u8 uses env, io, fs, alloc {
+    let mut file: Vec<u8> = vec_new();
+    let mut mode: Vec<u8> = vec_new();
+    let mut src: Vec<u8> = vec_new();
+    let input = argument(1, &mut file);
+    let selection = argument(2, &mut mode);
+    if !input || !selection || mode.len() == 0 || argument_absent(3) { return 2; }
+    let loaded = read_file(&file, &mut src);
+    if !loaded || !valid_source(&src) { return 1; }
+    let mut names: [u64; 2048] = [0; 2048];
+    let mut starts: [u64; 2048] = [0; 2048];
+    let mut stops: [u64; 2048] = [0; 2048];
+    let mut active: [u8; 2048] = [0; 2048];
+    let mut code: Vec<u8> = vec_new();
+    let count = index_rules(&src, &mut names, &mut starts, &mut stops, &mut code);
+    if count == 0 || count > 2048 { return 1; }
+    let roots = mark_roots(&src, &names[0..count], &starts[0..count], &mut active);
+    if !roots { return 1; }
+    let complete = mark_calls(&src, &names[0..count], &stops[0..count], &mut active);
+    if !complete { return 1; }
+    if bytes_equal(&mode, b"--implementation") {
+        let ready = implementation(&src, &starts[0..count], &stops[0..count], &active, &mut code);
+        if !ready || code.len() == 0 { return 1; }
+        print_bytes(&code);
+    } else {
+        let mut contracts: Vec<u8> = vec_new();
+        let mut out: Vec<u8> = vec_new();
+        let known = read_file(&mode, &mut contracts);
+        if !known || !valid_source(&contracts) { return 1; }
+        let ready = companion(&src, &names[0..count], &starts[0..count], &active, &contracts, &mut out);
+        if !ready || out.len() == 0 { return 1; }
+        print_bytes(&out);
+    }
+    return 0;
+}
+

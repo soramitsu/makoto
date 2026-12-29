@@ -1,0 +1,127 @@
+use std::bytes::equal;
+use std::json::field;
+use std::json_value::array_offsets;
+use std::json_value::encoded;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::json_object::index;
+use std::json_object::get;
+use cases::Sample;
+
+// thumb_machine.c prints 56 fields, with carry inserted before PAN.
+// Retain all other fields when following the PC to the next word.
+fn before(data: &[u8], at: usize, mode: u64, flags: usize) -> Option<[u64;56]> uses alloc {
+    let fields = array_offsets(&data,at)?;
+    if fields.len() != 56 || flags > 15 { return None; }
+    let mut x = [0u64;56];
+    for j in 0usize..56usize {
+        if j >= fields.len() { return None; }
+        x[j] = unsigned(&data,fields[j])?;
+    }
+    let pc = if mode == 0 { 0u64 } else { 4096u64 };
+    let el = if mode == 0 { 3u64 } else { 0u64 };
+    let arm32 = if mode == 0 { 0u64 } else { 1u64 };
+    let thumb = if mode == 3 { 1u64 } else { 0u64 };
+    let bits = flags as u64;
+    if x[0] != pc || x[29] != el || x[54] != arm32 || x[48] != thumb || x[35] != 0 || x[8] != 0 ||
+       x[51] != (bits & 1) || x[39] != ((bits >> 1u32) & 1) ||
+       x[52] != ((bits >> 2u32) & 1) || x[38] != ((bits >> 3u32) & 1) { return None; }
+    Some(x)
+}
+
+fn trial(data: &[u8], at: usize, sample: &Sample, flags: usize, abort: bool,
+         entries: &mut [usize;64]) -> Option<()> uses alloc {
+    let row = array_offsets(&data,at)?;
+    if row.len() != 3 { return None; }
+    let status = unsigned(&data,row[0])?;
+    let err = string(&data,row[1])?;
+    let pair = array_offsets(&data,row[2])?;
+    if pair.len() == 0 || sample.mode > 3 || flags > 15 { return None; }
+    let mut expected = before(&data,pair[0],sample.mode,flags)?;
+    let slot = (sample.mode as usize)*16+flags;
+    if slot >= 64 { return None; }
+    if entries[slot] == 0 { entries[slot] = pair[0]; }
+    else {
+        let previous = encoded(&data,entries[slot])?;
+        let current = encoded(&data,pair[0])?;
+        if !equal(&previous,&current) { return None; }
+    }
+    if abort {
+        if status != 1 || pair.len() != 1 ||
+           !equal(&err,b"Assertion failed: src/instrs32.sail:3029.20-3029.21\n") { return None; }
+        return Some(());
+    }
+    if status != 0 || err.len() != 0 || pair.len() != 2 || expected[0] > 4096 { return None; }
+    let after = array_offsets(&data,pair[1])?;
+    if after.len() != 56 { return None; }
+    expected[0] = expected[0]+4;
+    expected[3] = sample.mode;
+    expected[4] = sample.word;
+    expected[5] = 14;
+    expected[6] = 0;
+    if sample.mode == 0 { expected[7] = 10; }
+    expected[55] = sample.tag;
+    for j in 0usize..56usize {
+        if j >= after.len() || unsigned(&data,after[j])? != expected[j] { return None; }
+    }
+    Some(())
+}
+
+// Every assertion case was also present in the terminal trials.
+// Match by machine mode and instruction word, independently of names.
+fn overlap(rows: &[u8], captured: &[u8], data: &[u8], at: usize, sample: &Sample) -> Option<()> uses alloc {
+    let table = index(&rows,0)?;
+    let prior = index(&captured,0)?;
+    let mut count = 0usize;
+    let mut found = false;
+    for i in 0usize..table.keys.len() {
+        if i >= table.keys.len() { return None; }
+        let pos = table.keys[i].value;
+        let tag = unsigned(&rows,field(&rows,pos,b"tag"))?;
+        if tag < 3896 || tag > 3899 { continue; }
+        if count >= 4 { return None; }
+        count += 1;
+        let mode = unsigned(&rows,field(&rows,pos,b"mode"))?;
+        let word = unsigned(&rows,field(&rows,pos,b"word"))?;
+        if mode != sample.mode || word != sample.word { continue; }
+        let a = table.keys[i].start;
+        let b = table.keys[i].end;
+        if found || a > b || b > table.names.len() { return None; }
+        let previous = encoded(&captured,get(&prior,&table.names[a..b])?)?;
+        let current = encoded(&data,at)?;
+        if !equal(&previous,&current) { return None; }
+        found = true;
+    }
+    if count != 4 || !found { return None; }
+    Some(())
+}
+
+pub fn inspect(rows: &[u8], captured: &[u8], data: &[u8]) -> Option<Vec<u8>> {
+    let table = index(&data,0)?;
+    if table.keys.len() != 100 { return None; }
+    let mut entries = [0usize;64];
+    let mut assertions = 0usize;
+    let mut total = 0usize;
+    for n in 0usize..100usize {
+        let s = cases::sample(n)?;
+        let at = get(&table,&s.key)?;
+        let abort = (s.tag == 2901 || s.tag == 2902) && (s.option == 0 || s.option == 4);
+        if abort { overlap(&rows,&captured,&data,at,&s)?; }
+        let runs = array_offsets(&data,at)?;
+        let expected = if s.mode == 0 { 1usize } else { 16usize };
+        if runs.len() != expected { return None; }
+        for j in 0usize..runs.len() {
+            if j >= runs.len() || total >= 1060 { return None; }
+            trial(&data,runs[j],&s,j,abort,&mut entries)?;
+            total += 1;
+            if abort {
+                if assertions >= 64 { return None; }
+                assertions += 1;
+            }
+        }
+    }
+    if total != 1060 || assertions != 64 { return None; }
+    let summary = std::bytes::copy(b"{\"total\":1060,\"assertions\":64,\"returns\":996,\"fields\":56}")?;
+    if summary.len() <= 2 { return None; }
+    Some(summary)
+}

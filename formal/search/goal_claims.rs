@@ -1,6 +1,6 @@
 //! Goals with a known counterexample, given to the native checker.
 //!
-//! `goals.py` adds this file to a copy of the compiler as a module. It takes the
+//! `goals.sh` adds this file to a copy of the compiler as a module. It takes the
 //! goals of real programs and changes them. Then it looks for values that satisfy every
 //! hypothesis of a changed goal and not its claim. The evaluator below follows
 //! `formal/lean/Makoto/Prelude.lean` and shares no code with the checker. When the checker
@@ -58,7 +58,7 @@ fn simple(p: &Program, t: &Ty) -> Option<Carrier> {
     Some(match t {
         Ty::Unit | Ty::Mutex(_) | Ty::Atomic(_) | Ty::Task(_) => Carrier::Unit,
         Ty::Bool => Carrier::Bool,
-        Ty::Int(_) | Ty::MathInt | Ty::MathNat => Carrier::Int,
+        Ty::Int(_) | Ty::BigInt | Ty::BigUint | Ty::MathInt | Ty::MathNat => Carrier::Int,
         Ty::Array(e, _) | Ty::Slice(e) | Ty::Seq(e) => Carrier::List(all(e)?),
         Ty::Option(e) => Carrier::Option(all(e)?),
         Ty::Box(e) | Ty::Shared(e) => simple(p, e)?,
@@ -1129,13 +1129,13 @@ fn accepts(defs: &DefinitionBodies, g: &Generated, base: Digest, i: usize) -> Op
 }
 
 /// Every translation that stands alone in a certificate.
-const LEAVES: [Translation; 37] = {
+const LEAVES: [Translation; 38] = {
     use Translation::*;
     [
         Direct, Expanded, Contextual, Focused, Computed, Sparse, Thin, Bounds, Recursive, RecursiveCore, Congruence, PointwiseStore,
         Relational, Polynomial, Abstract, Frames, ReadChain, PackedWord, FrameObservations, GuardedCalculation, RejectedCell, CallFootprint,
         CheckedCallValue, FrameReturn, CopyStep, Grounded, ConcreteEncodings, IntegerRelations, PredicateFacts, FunctionBounds, BoundedWords,
-        Sliced, IntegerCuts, FocusedCuts, Affine, ArithmeticClasses, AffineClasses,
+        Sliced, IntegerCuts, FocusedCuts, Affine, ArithmeticClasses, AffineClasses, LiftedProducts,
     ]
 };
 /// Every translation that names one of the above for each part of the goal.
@@ -1151,7 +1151,7 @@ fn listed(t: Translation) -> bool {
         Direct | Expanded | Contextual | Focused | Computed | Sparse | Thin | Bounds | Recursive | RecursiveCore | Congruence | PointwiseStore | Relational | Polynomial
         | Abstract | Frames | ReadChain | PackedWord | FrameObservations | GuardedCalculation | RejectedCell | CallFootprint | CheckedCallValue | FrameReturn | CopyStep
         | Grounded | ConcreteEncodings | IntegerRelations | PredicateFacts | FunctionBounds | BoundedWords | Sliced | IntegerCuts | FocusedCuts | Affine
-        | ArithmeticClasses | AffineClasses => LEAVES.iter().any(|x| *x as usize == t as usize),
+        | ArithmeticClasses | AffineClasses | LiftedProducts => LEAVES.iter().any(|x| *x as usize == t as usize),
         Components | Cases | Induction | CaseComponents | DiscreteRanges | DiscreteCases | ContractCases | InvertedCases | FiniteRange | Control | WordCases => {
             PARTED.iter().any(|x| *x as usize == t as usize)
         }

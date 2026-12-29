@@ -1,0 +1,116 @@
+// Node and conversion tags follow the two Clang spelling tables in
+// decode. Clang uses an empty object for absent for-loop expressions.
+pub const HOLE: usize = 0;
+pub const FUNCTION_DECL: usize = 1;
+pub const VAR_DECL: usize = 2;
+pub const PARAM_DECL: usize = 3;
+pub const BLOCK: usize = 4;
+pub const DECL_STMT: usize = 5;
+pub const IF_STMT: usize = 6;
+pub const FOR_STMT: usize = 7;
+pub const WHILE_STMT: usize = 8;
+pub const DO_STMT: usize = 9;
+pub const RETURN_STMT: usize = 10;
+pub const BREAK_STMT: usize = 11;
+pub const CONTINUE_STMT: usize = 12;
+pub const DECL_REF: usize = 13;
+pub const IMPLICIT_CAST: usize = 14;
+pub const C_STYLE_CAST: usize = 15;
+pub const INTEGER_LITERAL: usize = 16;
+pub const CHAR_LITERAL: usize = 17;
+pub const STRING_LITERAL: usize = 18;
+pub const PARENS: usize = 19;
+pub const COMPOUND_LITERAL: usize = 20;
+pub const IMPLICIT_ZERO: usize = 21;
+pub const INITIALIZER: usize = 22;
+pub const SIZE_OR_ALIGN: usize = 23;
+pub const MEMBER: usize = 24;
+pub const SUBSCRIPT: usize = 25;
+pub const CONDITIONAL: usize = 26;
+pub const CALL: usize = 27;
+pub const UNARY: usize = 28;
+pub const BINARY: usize = 29;
+pub const COMPOUND_ASSIGN: usize = 30;
+pub const UNUSED_ATTRIBUTE: usize = 31;
+
+pub const LOAD_VALUE: usize = 1;
+pub const ARRAY_DECAY: usize = 2;
+pub const NO_OP: usize = 3;
+pub const BIT_CAST: usize = 4;
+pub const TO_VOID: usize = 5;
+pub const INTEGRAL_CAST: usize = 6;
+pub const POINTER_TO_INT: usize = 7;
+pub const NULL_TO_POINTER: usize = 8;
+
+/// Type and member data are projected by object_layout from the ABI
+/// checked by Clang. Class 0 has no known layout, 1 is unsigned, 2 signed,
+/// 3 a pointer, 4 an aggregate and 5 an array.
+#[derive(Copy)]
+pub struct Layout {
+    pub width: usize, pub alignment: usize, pub class: u8, pub base: usize,
+    pub first: usize, pub members: usize,
+}
+
+#[derive(Copy)]
+pub struct Member { pub name: usize, pub offset: usize }
+
+/// The interpreter uses the original Clang declarations. References bind
+/// by declaration ID. Name-based lookup is reserved for functions and the
+/// public event labels shared across the two translation units.
+#[derive(Copy)]
+pub struct Node {
+    pub kind: usize, pub op: usize, pub cast: usize, pub name: usize, pub decl: usize,
+    pub nested: usize, pub length: usize, pub ty: usize, pub desugared: usize,
+    pub arg: usize, pub literal: usize, pub value: i128, pub is_enum: bool, pub is_function: bool,
+    pub initialized: bool, pub stat: bool, pub arrow: bool, pub post: bool,
+}
+
+pub struct Program {
+    pub nodes: Vec<Node>, pub roots: usize, pub types: Vec<Layout>, pub fields: Vec<Member>,
+}
+
+pub struct Pair {
+    pub names: std::byte_pool::Pool, pub plain: Program, pub measured: Program,
+}
+
+pub fn pair(before: &[u8], original: &[u8], after: &[u8], observed: &[u8], constants: &[u8])
+    -> Result<Pair,u8> uses alloc
+    ensures match result { Ok(_) => true, Err(code) => code == 1 || code == 2, };
+
+pub fn child(program: &Program, node: usize, index: usize) -> Option<usize>
+    ensures match result { Some(k) => k < program.nodes.len(), None => true, };
+
+pub fn peel(program: &Program, node: usize) -> Option<usize>
+    ensures match result { Some(k) => k < program.nodes.len(), None => true, };
+
+pub fn layout(program: &Program, ty: usize) -> Option<Layout>
+    ensures match result { Some(t) => ty < program.types.len() && t.width > 0 && t.alignment > 0, None => true, };
+
+pub fn member(program: &Program, ty: usize, key: usize, position: usize) -> Option<usize>
+    ensures match result { Some(_) => ty < program.types.len(), None => true, };
+
+example pair(b"[]",b"{}",b"[]",b"{}",b"{}") forbids Err(0);
+example pair(b"[]",b"{}",b"[{\"kind\":\"Other\"}]",b"{}",b"{}") admits Err(2);
+
+example child(Program { nodes:[
+    Node { kind:19,op:0,cast:0,name:1,decl:2,nested:1,length:1,ty:3,desugared:3,
+    arg:0,literal:0,value:0,is_enum:false,is_function:false,initialized:false,stat:false,arrow:false,post:false },
+    Node { kind:13,op:0,cast:0,name:1,decl:2,nested:1,length:0,ty:3,desugared:3,
+    arg:0,literal:0,value:0,is_enum:false,is_function:false,initialized:false,stat:false,arrow:false,post:false }
+], roots:1, types:[], fields:[] },0,0) admits Some(1);
+example child(Program { nodes:[], roots:0, types:[], fields:[] },0,0) forbids Some(0);
+example peel(Program { nodes:[
+    Node { kind:19,op:0,cast:0,name:1,decl:2,nested:1,length:1,ty:3,desugared:3,
+    arg:0,literal:0,value:0,is_enum:false,is_function:false,initialized:false,stat:false,arrow:false,post:false },
+    Node { kind:13,op:0,cast:0,name:1,decl:2,nested:1,length:0,ty:3,desugared:3,
+    arg:0,literal:0,value:0,is_enum:false,is_function:false,initialized:false,stat:false,arrow:false,post:false }
+], roots:1, types:[], fields:[] },0) admits Some(1);
+example peel(Program { nodes:[], roots:0, types:[], fields:[] },0) forbids Some(0);
+example layout(Program { nodes:[], roots:0,
+    types:[Layout { width:8, alignment:8, class:4, base:0, first:0, members:1 }],
+    fields:[Member { name:2, offset:4 }] },0) admits Some(Layout { width:8, alignment:8, class:4, base:0, first:0, members:1 });
+example layout(Program { nodes:[], roots:0, types:[], fields:[] },0) forbids Some(Layout { width:8, alignment:8, class:4, base:0, first:0, members:1 });
+example member(Program { nodes:[], roots:0,
+    types:[Layout { width:8, alignment:8, class:4, base:0, first:0, members:1 }],
+    fields:[Member { name:2, offset:4 }] },0,2,0) admits Some(4);
+example member(Program { nodes:[], roots:0,types:[],fields:[] },0,3,0) forbids Some(4);

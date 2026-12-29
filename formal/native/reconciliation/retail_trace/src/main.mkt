@@ -1,6 +1,7 @@
 // Propose the retail PC trace in Lean's Piece language. Each constructor
 // builds the term and its exact expansion as little-endian byte offsets.
-// The host independently checks the complete trace digest and linked image.
+// The report binds the exact input bytes, including the complete offset
+// stream. Each recorded segment must also match its own expansion.
 use std::byte_writer::Writer;
 use std::byte_writer::writer;
 use std::byte_writer::put;
@@ -200,7 +201,31 @@ fn segment(inv: &mut Inventory, calls: &[u8], i: usize, input: &[u8], sample: bo
     triple(pre,selected,post)
 }
 
-fn pieces(inv: &mut Inventory, calls: &[u8]) -> Option<Vec<u8>> uses alloc, io, env, fs {
+struct Trace {
+    full: std::sha256::Stream,
+    durations: Writer,
+    digests: Writer,
+    steps: usize,
+}
+
+fn record(trace: &mut Trace, bytes: &[u8], first: bool) -> Option<()> uses alloc {
+    if bytes.len()%4 != 0 || bytes.len()/4 > usize::MAX-trace.steps { return None; }
+    trace.steps += bytes.len()/4;
+    let hashed = std::sha256::update(&mut trace.full,&bytes);
+    if !hashed { return None; }
+    if !first {
+        put(&mut trace.durations,b",");
+        put(&mut trace.digests,b",");
+    }
+    number(&mut trace.durations,(bytes.len()/4) as u64);
+    let digest = std::sha256::hex(&bytes);
+    put(&mut trace.digests,b"\"");
+    put(&mut trace.digests,&digest);
+    put(&mut trace.digests,b"\"");
+    Some(())
+}
+
+fn pieces(inv: &mut Inventory, calls: &[u8], trace: &mut Trace, report: bool) -> Option<Vec<u8>> uses alloc, io, env, fs {
     let mut out = writer();
     for i in 0usize..33 {
         let raw = read_argument(4+i,8000000)?;
@@ -212,6 +237,7 @@ fn pieces(inv: &mut Inventory, calls: &[u8]) -> Option<Vec<u8>> uses alloc, io, 
             eprint_bytes(b"\n");
             return None;
         }
+        if report { record(&mut trace,&raw,i == 0)?; }
         if i != 0 { put(&mut out,b",\n   "); }
         put(&mut out,&piece.term);
     }
@@ -258,7 +284,7 @@ fn ranges(meta: &mut Writer, out: &mut Writer, inv: &Inventory) -> Option<()> us
     Some(())
 }
 
-fn pages(meta: &mut Writer, out: &mut Writer, inv: &Inventory, image: &[u8]) -> Option<()> uses alloc, io {
+fn pages(meta: &mut Writer, out: &mut Writer, inv: &Inventory, image: &[u8], report: bool) -> Option<()> uses alloc, io {
     let mut count = 0usize;
     for i in 0usize..71
         invariant count <= i
@@ -274,7 +300,15 @@ fn pages(meta: &mut Writer, out: &mut Writer, inv: &Inventory, image: &[u8]) -> 
             let start = 4096*i;
             if start+4096 > image.len() { eprint_bytes(b"incomplete code page\n"); return None; }
             if count != 0 { put(&mut meta,b","); }
-            number(&mut meta,(0x100174000+start) as u64);
+            let address = (0x100174000+start) as u64;
+            if report {
+                put(&mut meta,b"\"0x");
+                hexadecimal(&mut meta,address,0);
+                put(&mut meta,b"\":\"");
+                let hash = std::sha256::hex(&image[start..start+4096]);
+                put(&mut meta,&hash);
+                put(&mut meta,b"\"");
+            } else { number(&mut meta,address); }
             put(&mut out,b"  if p = 0x");
             hexadecimal(&mut out,(0x100174+i) as u64,0);
             put(&mut out,b" then some 0x");
@@ -287,21 +321,49 @@ fn pages(meta: &mut Writer, out: &mut Writer, inv: &Inventory, image: &[u8]) -> 
     Some(())
 }
 
-fn project(inv: &Inventory, image: &[u8], program: &[u8]) -> Option<Vec<u8>> uses alloc, io {
+fn project(inv: &Inventory, image: &[u8], program: &[u8], trace: &mut Trace, report: bool) -> Option<Vec<u8>> uses alloc, io {
     let mut meta = writer();
     let mut out = writer();
-    put(&mut meta,b"{\"pages\":[");
+    if report {
+        let full = std::sha256::finalize(&trace.full)?;
+        if trace.steps != 20069979 ||
+            !equal(&full,b"e45c62c5aa623a6dc734502082919ff19d0f523e3aa8950922a346ef53d03288") {
+            eprint_bytes(b"wrong retail trace\n");
+            return None;
+        }
+        let durations = std::byte_writer::take(&mut trace.durations)?;
+        let digests = std::byte_writer::take(&mut trace.digests)?;
+        let hash = std::sha256::hex(&image);
+        put(&mut meta,b"{\"image_sha256\":\"");
+        put(&mut meta,&hash);
+        put(&mut meta,b"\",\"pc_sha256\":\"");
+        put(&mut meta,&full);
+        put(&mut meta,b"\",\"steps\":");
+        number(&mut meta,trace.steps as u64);
+        put(&mut meta,b",\"durations\":[");
+        put(&mut meta,&durations);
+        put(&mut meta,b"],\"segments_sha256\":[");
+        put(&mut meta,&digests);
+        put(&mut meta,b"],\"pages_sha256\":{");
+    } else { put(&mut meta,b"{\"pages\":["); }
     put(&mut out,b"import RetailTrace\n\nnamespace NiuePay.RetailTraceData\nopen RetailTrace\nset_option autoImplicit false\n\n");
     put(&mut out,b"def pages : Pages := fun p =>\n");
-    pages(&mut meta,&mut out,&inv,&image)?;
-    put(&mut meta,b"],\"ranges\":[");
+    pages(&mut meta,&mut out,&inv,&image,report)?;
+    if report { put(&mut meta,b"},\"ranges\":["); }
+    else { put(&mut meta,b"],\"ranges\":["); }
     put(&mut out,b"  none\n\ndef ranges : Ranges :=\n  [");
     ranges(&mut meta,&mut out,&inv)?;
-    put(&mut meta,b"]}\n");
+
     put(&mut out,b"]\n\ndef pieces : List Piece :=\n  [");
     put(&mut out,&program);
     put(&mut out,b"]\n\nend NiuePay.RetailTraceData\n");
     let source = finish(out)?;
+    if report {
+        let digest = std::sha256::hex(&source);
+        put(&mut meta,b"],\"data_sha256\":\"");
+        put(&mut meta,&digest);
+        put(&mut meta,b"\"}\n");
+    } else { put(&mut meta,b"]}\n"); }
     put(&mut meta,&source);
     finish(meta)
 }
@@ -309,10 +371,23 @@ fn project(inv: &Inventory, image: &[u8], program: &[u8]) -> Option<Vec<u8>> use
 fn run(mode: &[u8]) -> Option<Vec<u8>> uses env, fs, io, alloc {
     let mut inv = Inventory { seen: [[false;1024];71] };
     let calls = read_argument(3,16)?;
-    if equal(&mode,b"source") {
+    let fixture = equal(&mode,b"fixture-report");
+    let report = fixture || equal(&mode,b"report");
+    if report || equal(&mode,b"source") {
         let image = read_argument(2,1048576)?;
-        let program = pieces(&mut inv,&calls)?;
-        return project(&inv,&image,&program);
+        if report {
+            let digest = std::sha256::hex(&image);
+            let allowed = if fixture {
+                equal(&digest,b"ff08aa0c430de476bad31ffd23f3c5273507cdc7f5f2c0c4d124f1d8bdd72e19")
+            } else {
+                equal(&digest,b"a53af1f7dcca9294ccf170d4cde4f04846d297b90104b02cc95ebbcde16d3a4f") ||
+                equal(&digest,b"217c1092f895f54c8d8ff79fd05fb857100483fa3fef1d2b1d623051bcd3a0e7")
+            };
+            if !allowed { eprint_bytes(b"wrong retail image\n"); return None; }
+        }
+        let mut trace = Trace { full: std::sha256::stream(), durations: writer(), digests: writer(), steps: 0 };
+        let program = pieces(&mut inv,&calls,&mut trace,report)?;
+        return project(&inv,&image,&program,&mut trace,report);
     }
     if equal(&mode,b"sample") {
         let i = argument(2,32)? as usize;

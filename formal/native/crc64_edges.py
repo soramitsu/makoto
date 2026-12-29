@@ -477,3 +477,286 @@ def wrapper(image,core,helper):
     return {"name":"frame::crc64_xz","reachable_words":len(visited),
             "callee":"_mk_crc64_xz_copy","domain":"valid slice descriptor, start <= end <= length; immutable, nonwrapping span",
             "mutation_checks":5}
+
+
+def machine_layout(code, layout=None):
+    """Expose the Makoto machine cutpoints to the independent scalar CPU."""
+    import json
+    from types import SimpleNamespace
+    from core_binding import run_checker
+
+    raw = run_checker("crc64_machine", ["layout"], [code]) if layout is None else layout
+    wide, reductions, residuals = json.loads(raw)
+    words = struct.unpack(f"<{len(code)//4}I", code)
+    blocks, bridges = [], []
+    for copy, first, body, merge, residual, end, short, partial, skip, bridge in wide:
+        blocks.append(SimpleNamespace(
+            copy=copy, first=first, end=end, init=words[first:body], skips=(short, partial),
+            words=words[body:merge], merge=words[merge:residual],
+            residual=words[residual:end], residual_skip=skip))
+        bridges.append((copy, end, words[end:bridge]))
+    finishes = [SimpleNamespace(kind=kind, first=first, words=words[first:end])
+                for kind, first, end in reductions]
+    small = [SimpleNamespace(copy=copy, absorb=absorb, count=count, first=first,
+                             ops=words[first:ctrl], ctrl=words[ctrl:end], next_guard=guard)
+             for copy, absorb, count, first, ctrl, end, guard in residuals]
+    return blocks, finishes, small, bridges
+
+
+def check_machine(path, symbol, mutations, proof_dir=None):
+    """Replay the linked CRC64 machine goals after checking entry and tail behavior."""
+    import hashlib
+    import json
+    import os
+    from pathlib import Path
+    import shutil
+    import subprocess
+    import tempfile
+    from core_binding import encoded, run_checker
+    from macho import Image
+
+    image = Image(path)
+    address, code = image.symbol(symbol)
+    blocks, finishes, small, bridges = machine_layout(code)
+    words = struct.unpack(f"<{len(code)//4}I", code)
+    check_middle(words, blocks, finishes, small, bridges, symbol == "_mk_crc64_update")
+    entry_tail = check(image, symbol, blocks, finishes)
+    facts = dict(start=address, image_sha256=hashlib.sha256(image.data).hexdigest(),
+                 symbol=symbol, entry_tail=sorted(entry_tail),
+                 edge_controls=mutation_checks(image, symbol, blocks, finishes) if mutations else 0)
+    mode = "controls" if mutations else "prove"
+    packet = run_checker("crc64_machine", [mode], [code, encoded(facts)])
+    receipt, source = packet.split(b"\n", 1)
+    lean = Path(__file__).resolve().parents[1] / "lean"
+    with tempfile.TemporaryDirectory(prefix="norito-crc64-machine-") as tmp:
+        work = Path(tmp)
+        root = work / "audit/Norito"
+        root.mkdir(parents=True)
+        generated = work / "Crc64Image.lean"
+        generated.write_bytes(source)
+        env = dict(os.environ, LEAN_PATH=os.pathsep.join((str(work), str(lean / ".lake/build/lib/lean"))))
+        for module in ("Crc64Machine", "Crc64Residual", "Crc64Schedule"):
+            subprocess.run(["lean", "-DwarningAsError=true", "-o", root / (module + ".olean"),
+                            "audit/Norito/" + module + ".lean"], cwd=lean, env=env, check=True)
+        subprocess.run(["lean", "-DwarningAsError=true", "-R", work, "-o",
+                        generated.with_suffix(".olean"), generated], cwd=lean, env=env, check=True)
+        subprocess.run(["leanchecker", "Crc64Image"], cwd=lean, env=env, check=True)
+        if proof_dir is not None:
+            shutil.copytree(work, proof_dir)
+    return json.loads(receipt)
+
+
+
+def progress_trace(image, address, code, loops, update):
+    """Witness the same symbolic prefix ending in a taken, non-progressing B.NE."""
+    counters = {end for _, end, _, _, _, kind in loops if kind == ".one"}
+    table = Table(image)
+    # Prefer the scalar byte-loop backedge. An unrolled short path
+    # supplies an equally observable Z flag at its fixed length tests.
+    for prefer_loop in (True, False):
+        for size in (10, 8, 2, 7):
+            seed = inputs(0, 64) if update else zext(MASK, 64)
+            cpu = CPU(image, table, address, code, seed, inputs(64, 8*size), size, False, update)
+            steps = 0
+            while cpu.pc is not None:
+                pc = cpu.pc
+                conditional = code[pc] & 0xff00001e == 0x54000000
+                if conditional and (not prefer_loop or pc in counters) and cpu.condition(1):
+                    require(cpu.stack == 2, "short CRC path lost its saved frame")
+                    flags = cpu.flags
+                    cpu.words = code.copy()
+                    cpu.words[pc] = 0x54000001
+                    cpu.step()
+                    require(cpu.pc == pc and cpu.flags == flags, "mutated edge failed to loop")
+                    return dict(trace=[pc, cpu.words[pc], *flags], steps=steps, size=size)
+                require(steps < 256, "unexpected short-copy trace")
+                cpu.step()
+                steps += 1
+    raise ValueError("no reached comparison with a nonzero result in short CRC path")
+
+
+def pack_rows(rows, bits, width):
+    """Keep each symbolic output bit in its own little-endian 25-byte row."""
+    require(len(bits) == width, 'wrong affine register width')
+    for bit in bits:
+        require(0 <= bit < (1 << 200), 'oversized affine row')
+        rows.extend(bit.to_bytes(25, 'little'))
+
+
+def read_trace(image, code):
+    """Execute the 32 read-only scalar paths and export untransposed affine bits."""
+    address, _ = image.symbol('_mk_crc64_xz_copy')
+    require(tuple(code[:2]) == SAVE, 'unexpected callee-save stores')
+    table = Table(image)
+    paths, rows, constants = {}, bytearray(), None
+    for residue in range(16):
+        for long in (False, True):
+            data = inputs(64, 128 if long else residue * 8)
+            size = Long(residue) if long else residue
+            cpu = CPU(image, table, address, code, zext(MASK, 64), data, size, False, False)
+            cpu.run([675] if long else [])
+            require(not cpu.writes, 'read-only entry wrote the input')
+            paths[('long' if long else 'short') + str(residue)] = sorted(cpu.seen)
+            if long:
+                consumed = residue if residue >= 8 else 16
+                require(cpu.pc == 675 and cpu.stack == 2 and cpu.x[10] == Offset('src', consumed)
+                        and cpu.x[11] == Long(residue, -consumed), 'incorrect vector entry pointers or stack')
+                values = tuple(cpu.x[i] for i in (8, 9, 12, 13)) + (literal(cpu.v[0]),)
+                require(constants is None or values == constants, 'coefficient varies across scalar partitions')
+                constants = values
+                bits = cpu.v[1]
+            else:
+                require(cpu.pc is None and cpu.stack == 4, 'short return did not restore the saved registers')
+                bits = zext(cpu.x[0], 64)
+            pack_rows(rows, bits, 128 if long else 64)
+    return dict(paths=paths, constants=constants), bytes(rows)
+
+
+def memory_trace(image, blocks, finishes, *, registers):
+    """Observe stores at fetch time and project the scalar CRC register independently."""
+    traces, rows = [], bytearray()
+
+    class Trace(CPU):
+        def __init__(self, *args):
+            super().__init__(*args)
+            self.events = []
+            self.size = self.x[2]
+            self.copy = self.x[0] != 0
+
+        def step(self):
+            self.at = self.pc
+            super().step()
+
+        def access(self, addr, size, rd, load, vector=False):
+            if not load:
+                w = self.words[self.at]
+                root = self.x[(w >> 5) & 31]
+                require(isinstance(root, Offset) and root.name == 'dst', 'scalar CRC store lost destination')
+                index = self.x[(w >> 16) & 31] if w & 0xffe0fc00 == 0xf8206800 else 0
+                value = self.v[rd] if vector else zext(self.x[rd], 64)
+                require(value[:8*size] == self.data[8*addr.delta:8*(addr.delta+size)],
+                        'scalar copy stores differ from the corresponding source byte forms')
+                self.events.append((self.at, w, root.delta, index, addr.delta, size))
+            return super().access(addr, size, rd, load, vector)
+
+        def run(self, stops=()):
+            phase = 'tail' if self.pc else 'long' if isinstance(self.size, Long) else 'short'
+            residue = self.size.residue if isinstance(self.size, Long) else self.size
+            if phase == 'tail':
+                require(self.copy == (13 in self.x) and self.x[13 if self.copy else 11] == residue,
+                        'unexpected scalar tail counters')
+            super().run(stops)
+            traces.append(dict(phase=phase, residue=residue, copy=self.copy, events=self.events))
+            if not registers:
+                return
+            bits = crc(zext(0, 64), self.v[1]) if phase == 'long' else zext(self.x[0], 64)
+            pack_rows(rows, bits, 64)
+
+    check(image, '_mk_crc64_xz_copy', blocks, finishes, cpu_type=Trace)
+    return traces, bytes(rows)
+
+
+def copy_projection(data):
+    """Generate the same vector module for the frame import audit and standalone replay."""
+    import json
+    from pathlib import Path
+    from core_binding import encoded, run_checker
+
+    layout = run_checker('crc64_machine', ['layout'], [data])
+    plan = json.loads(run_checker('release/crc_bindings', ['layout'], [data, layout]))
+    folder = Path(__file__).resolve().parent / 'release/link_marks'
+    vector = run_checker('release/link_marks', ['--crc-vec'], [data, encoded(plan['window'])],
+                         trailing=[folder/'CrcVector.lean.inc', folder/'CrcBlock.lean.inc'])
+    return layout, plan, vector
+
+
+def memory_proof(image_path, direct, out, *, copy_only=False):
+    """Run the independent CPU and Lean checks before publishing the native receipts."""
+    import json
+    from pathlib import Path
+    import shutil
+    import tempfile
+    from core_binding import encoded, run_checker
+    from macho import Image, PIN, words
+    from norito import write_json
+    from release.acyclic_progress import compile_module
+    from release.link_slot_memory import proposed_kind
+
+    root = Path(__file__).resolve().parent / 'release'
+    templates = root/'crc_bindings'
+    image_path, direct, out = (p.resolve() for p in (image_path, direct, out))
+    out.mkdir(parents=True, exist_ok=True)
+    image = Image(image_path)
+    symbol = '_mk_crc64_xz_copy'
+    address, raw = image.symbol(symbol)
+    code = words(raw)
+    layout, plan, vector = copy_projection(raw)
+    blocks, finishes, mini, bridges = machine_layout(raw, layout)
+    check_middle(code, blocks, finishes, mini, bridges, False)
+    traces, rows = memory_trace(image, blocks, finishes, registers=not copy_only)
+    observations = encoded(dict(start=address, traces=traces))
+    scalar = run_checker('release/link_marks', ['--crc-edge'], [raw, observations],
+                         trailing=[root/'link_marks/CrcEdges.lean.inc'])
+    stores = [i for i, w in enumerate(code) if proposed_kind(w) == 'indirect']
+    facts = dict(address=address, offset=image._ranges[address][0], stores=stores)
+    model = (root/'link_slot_memory_crc.lean.inc').read_bytes()
+    inputs = [raw, layout, image.data, encoded(facts), vector, scalar, model]
+    record = run_checker('release/crc_bindings', ['footprint'], inputs)
+    report = json.loads(record)
+    vector_text, _, groups = json.loads(vector)
+    for name, source in [('CrcCopySlotModel', model.decode()), ('CrcCopyVector', vector_text),
+                         ('CrcCopyEdges', json.loads(scalar)[0])]:
+        require(compile_module(out, name, source, [out, direct]) == report['theorems'][name],
+                'stale CRC copy module ' + name)
+    write_json(out/'link-slot-crc-copy.json', report)
+    if copy_only:
+        return report
+
+    machine = out/'machine'
+    with tempfile.TemporaryDirectory(dir=out) as tmp:
+        fresh = Path(tmp)/'machine'
+        checksum = check_machine(image_path, symbol, True, fresh)
+        shutil.copytree(fresh, machine, dirs_exist_ok=True)
+        write_json(machine/'machine.json', checksum)
+    forms = json.loads(run_checker('release/crc_bindings', ['columns'], [encoded(report['scalar_paths']), rows]))
+    tables = dict(plan['memory'], start=address, groups=groups, paths=report['scalar_paths'], forms=forms)
+    pieces = ('CopyBytes', 'CopyBlock', 'ScalarBytes', 'EdgeRegisters', 'LaneImage', 'StoreMutants')
+    packet = run_checker('release/crc_bindings', ['memory'], [raw, encoded(tables)],
+                         trailing=[templates/(name+'.lean.inc') for name in pieces])
+    copied, scalar_bytes, regs, lanes, changes, sites = json.loads(packet)
+    decoder = run_checker('release/crc_bindings', ['lanes'], [raw, encoded(plan['lanes']),
+                          (templates/'lanes.lean.inc').read_bytes()])
+    search = [out, direct, machine, PIN/'.lake/build/lib/lean']
+    modules = {}
+    for name, source in [
+        ('CrcCopyMemory', (root/'crc64_memory.lean.inc').read_text()),
+        ('CrcCopyBytes', copied), ('CrcScalarBytes', scalar_bytes),
+        ('CrcAffine', (root/'crc64_memory_affine.lean.inc').read_text()),
+        ('CrcEdgeRegs', regs), ('CrcLaneStep', (root/'crc64_memory_lane.lean.inc').read_text()),
+        ('CrcLaneImage', lanes), ('CrcLaneDecode', decoder.decode()),
+        ('CrcCopyResult', (root/'crc64_memory_result.lean.inc').read_text()),
+        ('CrcStoreMutants', changes)
+    ]:
+        modules[name] = compile_module(out, name, source, search)
+    files = [out/(name+suffix) for suffix in ('.lean', '.olean') for name in modules]
+    inputs[3] = encoded(dict(facts, modules=modules))
+    result = json.loads(run_checker('release/crc_bindings', ['compose'],
+                        [*inputs, record, encoded(checksum), encoded(sites)],
+                        trailing=[*files, machine/'Crc64Image.olean']))
+    write_json(out/'crc64-copy-result.json', result)
+    return result
+
+
+if __name__ == "__main__":
+    import argparse
+    import json
+    from pathlib import Path
+
+    parser = argparse.ArgumentParser(description="Replay linked CRC64 copy/read and reduction proofs.")
+    parser.add_argument("--image", type=Path, required=True)
+    parser.add_argument("--symbol", default="_mk_crc64_xz_copy",
+                        help="CRC64 function symbol, e.g. _mk_crc64_update in the String benchmark")
+    parser.add_argument("--mutations", action="store_true", help="kernel-check negative proofs")
+    parser.add_argument("--proof-dir", type=Path, help="retain the checked Lean source and modules in a new directory")
+    args = parser.parse_args()
+    print(json.dumps(check_machine(args.image, args.symbol, args.mutations, args.proof_dir), sort_keys=True))

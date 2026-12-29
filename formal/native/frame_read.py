@@ -7,7 +7,7 @@ import struct
 
 from core_binding import binding_digest, padding, verify_frame as verify_obligation
 from core_expr import Terms, boolean
-from flow import signed
+from macho import signed
 from header_write import Descriptor, Header
 from macho import Image, require
 from prepared_frame import MASK, Stack, Word, lit

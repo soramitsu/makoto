@@ -1,4 +1,4 @@
--- Generated from the Rust Core, validator, Ukehi and compiler sources by assumption_ledger.py.
+-- Generated from the Rust Core, validator, Ukehi and compiler sources by lowering.sh assumption_ledger.
 namespace NativeProof.AssumptionLedger.Source
 
 def assumeEntry : Bool := true

@@ -53,7 +53,7 @@ and four changed receipts with recomputed evidence and Ofuda digests.
 Those four change the first ID, profile, base or goal.
 
 `earlierComplete` joins the 27-position result to the prior checked
-contracts. For the 29-position release, the [driver](loan_loops_receipt.py)
+contracts. For the 29-position release, the [driver](loan_loops_receipt.sh)
 generates Lean declarations from the actual files and 29 production
 verifier observations. It reuses 16 borrowing and five scalar statement
 identities. Lean checks eight additional statement hashes, every new
@@ -107,7 +107,7 @@ these theorems. Both releases remain at S0.
 ## Reproduction
 
 From the checkout, set `evidence` to the folder containing `observed.json.gz`
-and `report.json`. With Python 3.12, the following regenerates all proof
+and `report.json`. The driver regenerates all proof
 inputs, compares the two pinned releases and checks the recorded result
 without running Lean, Rust or the verifier. Add `--emit "$fresh"` to write
 the reconstructed source closure and audit scripts to a new directory.
@@ -116,7 +116,7 @@ the reconstructed source closure and audit scripts to a new directory.
 pack=target/services-02/qualification-sail-20261221
 packet=target/services-02/qualification-dispatch-20261221
 check_counter_release() {
-  python3.12 -OBS formal/lean/audit/S1/loan_loops_receipt.py --stage issuance \
+  bash formal/lean/audit/S1/loan_loops_receipt.sh --stage issuance \
     --bundle "$pack/s1" --dispatch "$packet/s1" "$@"
 }
 check_counter_release --archive "$evidence"

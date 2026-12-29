@@ -91,8 +91,8 @@ Use a Kamotsu built from this checkout or set `S1_LOAN_OBSERVER` to the
 absolute path of a matching `s1_loans` executable.
 
 ```sh
-audit=formal/lean/audit/S1/loan_counter_rebase.py
-python3.12 -OB "$audit" --bundle "$prior" --combined "$artifacts/combined" \
+audit=formal/lean/audit/S1/loan_counter_rebase.sh
+bash "$audit" --bundle "$prior" --combined "$artifacts/combined" \
   --observed "$artifacts/rebase/observed.json.gz" \
   --check-report "$artifacts/rebase/report.json"
 ```
@@ -104,7 +104,7 @@ dependencies outside `propext`, `Classical.choice` and `Quot.sound`.
 
 ```sh
 work="$(mktemp -d)"
-nice -n 14 python3.12 -OB "$audit" --bundle "$prior" --combined "$artifacts/combined" \
+nice -n 14 bash "$audit" --bundle "$prior" --combined "$artifacts/combined" \
   --observed "$artifacts/rebase/observed.json.gz" --report "$work/report.json" \
   --emit "$work/sources"
 cmp "$work/report.json" "$artifacts/rebase/report.json"

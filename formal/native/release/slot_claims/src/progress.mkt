@@ -1,0 +1,266 @@
+use sites::arg;
+use term_bindings::bindings;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::size;
+use std::byte_pool::intern;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::take;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::decimal::digits;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json::is_value;
+use std::json_string::encode;
+use std::json_value::array_offsets;
+use std::json_value::boolean;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::little_endian::load32;
+use std::sha256::hex;
+use std::u64_set::normalize;
+
+// BL and BLR delegate to another entry. A direct B may only target a word
+// in the same body. In particular the immediate is a signed word offset.
+pub fn leaf(code: &[u8]) -> bool {
+    if code.len() == 0 || code.len()%4 != 0 || code.len() > 67108864 { return false; }
+    for i in 0usize..(code.len()/4) {
+        if i >= 16777216 { return false; }
+        let w = load32(&code,4*i);
+        if w>>26 == 37 || (w & 0xfffffc1f) == 0xd63f0000 { return false; }
+        if w>>26 == 5 {
+            let offset = (w & 0x03ffffff) as usize;
+            if offset >= 0x02000000 {
+                if i < 0x04000000-offset { return false; }
+            } else if i+offset >= code.len()/4 { return false; }
+        }
+    }
+    true
+}
+
+// Mirror the observer's interning order. A reused Boolean expression
+// keeps the original index, even if the dependency pass later prunes
+// many earlier assignments of other types.
+struct Terms { keys: Pool, rows: Writer }
+
+fn symbol(i: usize) -> Option<Vec<u8>> uses alloc {
+    let n = digits(i as u64)?;
+    concat(b"v",&n)
+}
+
+fn begin(d: &[u8]) -> Option<Terms> uses alloc {
+    let lines = array_offsets(&d,field(&d,0,b"lines"))?;
+    let mut keys = pool();
+    let mut rows = writer();
+    put(&mut rows,b"[");
+    for i in 0usize..lines.len() {
+        if i >= lines.len() { return None; }
+        let row = lines[i];
+        let name = symbol(i)?;
+        let actual = string(&d,item(&d,row,0))?;
+        if !equal(&name,&actual) { return None; }
+        let ty = string(&d,item(&d,row,1))?;
+        let rhs = string(&d,item(&d,row,2))?;
+        let key = if equal(&ty,b"Bool") { concat(b"=",&rhs)? } else { name };
+        let id = intern(&mut keys,&key)?; if id != i { return None; }
+        if i > 0 { put(&mut rows,b","); }
+        put_json(&mut rows,&d,row)?;
+    }
+    Some(Terms {keys:keys,rows:rows})
+}
+
+fn bind(t: &mut Terms, rhs: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let n = size(&t.keys);
+    let key = concat(b"=",&rhs)?;
+    let i = intern(&mut t.keys,&key)?;
+    let name = symbol(i)?;
+    if i == n {
+        if n > 0 { put(&mut t.rows,b","); }
+        put(&mut t.rows,b"[\"");
+        put(&mut t.rows,&name);
+        put(&mut t.rows,b"\",\"Bool\",");
+        let quoted = encode(&rhs)?;
+        put(&mut t.rows,&quoted);
+        put(&mut t.rows,b"]");
+    }
+    Some(name)
+}
+
+fn either(t: &mut Terms, a: &[u8], b: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if equal(&a,b"false") || equal(&b,b"true") { return copy(&b); }
+    if equal(&a,b"true") || equal(&b,b"false") || equal(&a,&b) { return copy(&a); }
+    let head = concat(&a,b" || ")?;
+    let rhs = concat(&head,&b)?;
+    bind(&mut t,&rhs)
+}
+
+fn negate(t: &mut Terms, a: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if equal(&a,b"true") { return copy(b"false"); }
+    if equal(&a,b"false") { return copy(b"true"); }
+    let rhs = concat(b"!",&a)?;
+    bind(&mut t,&rhs)
+}
+
+// The return observer supplies one (length, guard) per path. Preserve
+// traversal order within equal lengths and bind each budget test once.
+fn choice(t: &mut Terms, d: &[u8], returns: &[usize], steps: u64, budget: u64)
+    -> Option<Vec<u8>> uses alloc {
+    let mut active = copy(b"false")?;
+    for i in 0usize..returns.len() {
+        let row = returns[i];
+        if unsigned(&d,item(&d,row,0))? == steps {
+            let guard = string(&d,item(&d,row,1))?;
+            active = either(&mut t,&active,&guard)?;
+        }
+    }
+    let mut test = writer();
+    put(&mut test,&active);
+    put(&mut test,b" && decide ((");
+    number(&mut test,steps);
+    put(&mut test,b" : Nat) \xe2\x89\xa4 ");
+    number(&mut test,budget);
+    put(&mut test,b")");
+    let rhs = finish(test)?;
+    bind(&mut t,&rhs)
+}
+
+// Reducing pairwise avoids constructing a left-nested Lean term. An
+// odd last choice advances to the next level without another binding.
+fn balanced(t: &mut Terms, choices: &mut Vec<Vec<u8>>) -> Option<Vec<u8>> uses alloc {
+    let mut n = choices.len();
+    while n > 1
+        decreases n
+    {
+        if n > choices.len() || n > 67108864 { return None; }
+        let half = (n+1)/2;
+        for i in 0usize..half {
+            if i >= 67108864 || 2*i >= choices.len() { return None; }
+            let value = if 2*i+1 < n {
+                if 2*i+1 >= choices.len() { return None; }
+                either(&mut t,&choices[2*i],&choices[2*i+1])?
+            } else { copy(&choices[2*i])? };
+            if i >= choices.len() { return None; }
+            choices[i] = value;
+        }
+        if half >= n { return None; }
+        n = half;
+    }
+    if choices.len() == 0 { return None; }
+    copy(&choices[0])
+}
+
+fn witness(out: &mut Writer, d: &[u8], pos: usize) -> Option<()> uses alloc {
+    let args = item(&d,pos,0);
+    let expected = boolean(&d,item(&d,pos,1))?;
+    let vars = array_offsets(&d,field(&d,0,b"vars"))?;
+    if count(&d,args)? != vars.len() || !boolean(&d,field(&d,0,b"memory"))?
+        || count(&d,field(&d,0,b"extra"))? != 0 { return None; }
+    put(&mut out,b"\ntheorem concreteWitness : ");
+    if expected { put(&mut out,b" "); } else { put(&mut out,b"\xc2\xac"); }
+    put(&mut out,b" covered ");
+    for i in 0usize..vars.len() {
+        if i >= vars.len() { return None; }
+        let name = string(&d,vars[i])?;
+        if i > 0 { put(&mut out,b" "); }
+        number(&mut out,unsigned(&d,field(&d,args,&name))?);
+    }
+    put(&mut out,b" (fun _ => 0) := by unfold covered; decide +kernel\n");
+    Some(())
+}
+
+fn theorem(d: &[u8], t: &mut Terms, covered: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let domain = string(&d,field(&d,0,b"domain"))?;
+    let outside = negate(&mut t,&domain)?;
+    let claim = either(&mut t,&outside,&covered)?;
+    put(&mut t.rows,b"]");
+    let rows = take(&mut t.rows)?;
+    let lines = array_offsets(&rows,0)?;
+    let assertion = concat(&claim,b" = true")?;
+    let prop = bindings(&rows,&lines,&assertion)?;
+    let args = string(&d,field(&d,0,b"binders"))?;
+    let mut out = writer();
+    put(&mut out,b"import Std.Tactic.BVDecide\nimport Lean\nset_option maxHeartbeats 0\nset_option maxRecDepth 65536\nset_option linter.unusedVariables false\n");
+    let test = field(&d,0,b"witness");
+    if is_value(&d,test,b"null") {
+        put(&mut out,b"theorem entryFinishes ");
+        put(&mut out,&args);
+        put(&mut out,b" :\n");
+        put(&mut out,&prop);
+        put(&mut out,b" := by\n  bv_decide (config := {binaryProofs := false, trimProofs := false, timeout := 240})\n");
+    } else {
+        put(&mut out,b"def covered ");
+        put(&mut out,&args);
+        put(&mut out,b" : Prop :=\n");
+        put(&mut out,&prop);
+        witness(&mut out,&d,test)?;
+    }
+    finish(out)
+}
+
+pub fn obligation(d: &[u8], code: &[u8]) -> Option<Vec<u8>> {
+    if !leaf(&code) { return None; }
+    let returns = array_offsets(&d,field(&d,0,b"returns"))?;
+    let mut lengths: Vec<u64> = vec_new();
+    for i in 0usize..returns.len() {
+        if i >= returns.len() { return None; }
+        let n = unsigned(&d,item(&d,returns[i],0))?;
+        if n == 0 { return None; }
+        let room = vec_try_reserve(&mut lengths,1);
+        if !room { return None; }
+        vec_push(&mut lengths,n);
+    }
+    let count = normalize(&mut lengths);
+    if count == 0 || count > lengths.len() { return None; }
+    let bound = field(&d,0,b"bound");
+    let budget = if is_value(&d,bound,b"null") { lengths[count-1] } else { unsigned(&d,bound)? };
+    let mut choices: Vec<Vec<u8>> = vec_new();
+    let mut terms = begin(&d)?;
+    let mut steps = writer();
+    put(&mut steps,b"[");
+    for i in 0usize..count {
+        if i >= lengths.len() { return None; }
+        if i != 0 { put(&mut steps,b","); }
+        number(&mut steps,lengths[i]);
+        let active = choice(&mut terms,&d,&returns,lengths[i],budget)?;
+        arg(&mut choices,active)?;
+    }
+    put(&mut steps,b"]");
+    let ns = finish(steps)?;
+    let covered = balanced(&mut terms,&mut choices)?;
+    let source = theorem(&d,&mut terms,&covered)?;
+    let quoted = encode(&source)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    put(&mut out,&quoted);
+    put(&mut out,b",{\"pc\":");
+    number(&mut out,unsigned(&d,field(&d,0,b"pc"))?);
+    put(&mut out,b",\"instruction_bound_including_ret\":");
+    number(&mut out,budget);
+    put(&mut out,b",\"finite_return_paths_lifted\":");
+    number(&mut out,returns.len() as u64);
+    put(&mut out,b",\"path_lengths\":");
+    put(&mut out,&ns);
+    put(&mut out,b",\"unreturned_paths_excluded_by_coverage\":");
+    put_json(&mut out,&d,field(&d,0,b"excluded"))?;
+    if !is_value(&d,field(&d,0,b"callees"),b"null") {
+        put(&mut out,b",\"internal_callees\":");
+        put_json(&mut out,&d,field(&d,0,b"callees"))?;
+        put(&mut out,b",\"machine_sha256\":\"");
+        let machine = hex(&code);
+        put(&mut out,&machine);
+        put(&mut out,b"\",\"proof_sha256\":\"");
+        let proofHash = hex(&source);
+        put(&mut out,&proofHash);
+        put(&mut out,b"\"");
+    }
+    put(&mut out,b"}]");
+    finish(out)
+}

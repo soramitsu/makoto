@@ -1,0 +1,319 @@
+// The reviewed numeric Core hashes include every statement's site ID.
+// Only the header uses a partial body, so inspect its six stores directly.
+use std::bytes::equal;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::put_json;
+use std::byte_writer::decimal_words_le;
+use std::byte_writer::finish;
+use std::byte_writer::Writer;
+use std::decimal::digits;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::json_string::encode;
+use std::template::render;
+use std::template::render_one;
+use std::template::render_two;
+use live::exact;
+
+fn append_arg(out: &mut Vec<Vec<u8>>, v: Vec<u8>) -> Option<()> uses alloc {
+    let ok = vec_try_reserve(&mut out,1);
+    if !ok { return None; }
+    vec_push(&mut out,v);
+    Some(())
+}
+
+fn words(code: &[u8], a: usize, b: usize) -> Option<Vec<u8>> uses alloc {
+    if a > b || b > code.len() || a%4 != 0 || b%4 != 0 { return None; }
+    let mut out = writer();
+    decimal_words_le(&mut out,&code[a..b],true);
+    finish(out)
+}
+
+fn call(name: &[u8], entry: u64, code: &[u8], a: usize, b: usize) -> Option<Vec<u8>> uses alloc {
+    let data = words(&code,a,b)?;
+    let mut out = writer();
+    put(&mut out,&name);
+    put(&mut out,b" ");
+    number(&mut out,entry);
+    put(&mut out,b" ");
+    put(&mut out,&data);
+    finish(out)
+}
+
+fn expand(templates: &[u8], name: &[u8], args: &[Vec<u8>]) -> Option<Vec<u8>> uses alloc {
+    let text = string(&templates,field(&templates,0,&name))?;
+    render(&text,&args)
+}
+
+fn header(core: &[u8], fid: usize, plan: &[u8], row: usize) -> Option<()> uses alloc {
+    let f = item(&core,field(&core,0,b"fns"),fid);
+    let parameter = item(&core,field(&core,f,b"params"),0);
+    exact(&core,parameter,b"{\"local\":0,\"mode\":\"RefMut\"}")?;
+    let local = item(&core,field(&core,f,b"locals"),0);
+    exact(&core,field(&core,local,b"ty"),b"{\"Slice\":{\"Int\":\"U8\"}}")?;
+    let body = field(&core,f,b"body");
+    let stores = [78u64,82,84,48,0];
+    for i in 0usize..6 {
+        let node = item(&core,body,2*i);
+        let site = digits(unsigned(&core,field(&core,node,b"site"))?)?;
+        let id = render_one(b"frame::write_header#s@0@.bounds.1",&site)?;
+        let expected = string(&plan,item(&plan,field(&plan,row,b"source_sites"),i))?;
+        if !equal(&id,&expected) { return None; }
+        let k = field(&core,node,b"kind");
+        let check = field(&core,k,b"BoundsCheck");
+        exact(&core,field(&core,check,b"place"),b"{\"local\":0,\"proj\":[]}")?;
+        let index = digits(i as u64)?;
+        let value = render_one(b"{\"Const\":{\"Int\":{\"ty\":\"Usize\",\"value\":\"@0@\"}}}",&index)?;
+        exact(&core,field(&core,check,b"index"),&value)?;
+        if i < 5 {
+            let target = digits(unsigned(&core,field(&core,check,b"dst"))?)?;
+            let place = render_one(b"{\"local\":0,\"proj\":[{\"Index\":@0@}]}",&target)?;
+            let byte = digits(stores[i])?;
+            let literal = render_one(b"{\"Const\":{\"Int\":{\"ty\":\"U8\",\"value\":\"@0@\"}}}",&byte)?;
+            let stmt = item(&core,body,2*i+1);
+            let assign = field(&core,field(&core,stmt,b"kind"),b"Assign");
+            exact(&core,field(&core,assign,b"place"),&place)?;
+            exact(&core,field(&core,assign,b"src"),&literal)?;
+        }
+    }
+    Some(())
+}
+
+fn header_args(args: &mut Vec<Vec<u8>>, pcs: &[u64], entry: u64, code: &[u8]) -> Option<()> uses alloc {
+    if pcs.len() != 6 { return None; }
+    let mut bind = writer();
+    let mut list = writer();
+    let mut values = writer();
+    put(&mut list,b"[");
+    for i in 0usize..pcs.len() {
+        if i >= pcs.len() { return None; }
+        if i > 0 {
+            put(&mut bind,b",");
+            put(&mut list,b", ");
+            put(&mut values,b" ");
+        }
+        if i == 2 || i == 4 { put(&mut bind,b"(.ls,"); }
+        else { put(&mut bind,b"(.eq,"); }
+        number(&mut bind,i as u64);
+        put(&mut bind,b",");
+        number(&mut bind,pcs[i]);
+        put(&mut bind,b")");
+        number(&mut list,pcs[i]);
+        number(&mut values,pcs[i]);
+    }
+    put(&mut list,b"]");
+    append_arg(&mut args,call(b"headerGuards",entry,&code,0,120)?)?;
+    append_arg(&mut args,finish(bind)?)?;
+    append_arg(&mut args,finish(list)?)?;
+    append_arg(&mut args,finish(values)?)
+}
+
+fn utf8(templates: &[u8], entry: u64, code: &[u8], fid: &[u8], label: &[u8], pcs: &[u64], tail: &[u64])
+    -> Option<Vec<u8>> uses alloc {
+    if entry > u64::MAX-308 || pcs.len() != 9 || tail.len() != 2 { return None; }
+    let mut dispatch: Vec<Vec<u8>> = vec_new();
+    append_arg(&mut dispatch,copy(&fid)?)?;
+    append_arg(&mut dispatch,call(b"slowDispatch",entry,&code,0,52)?)?;
+    append_arg(&mut dispatch,digits(entry+88)?)?;
+    append_arg(&mut dispatch,digits(entry+308)?)?;
+    append_arg(&mut dispatch,words(&code,308,332)?)?;
+    append_arg(&mut dispatch,digits(entry+288)?)?;
+    let first = expand(&templates,b"dispatch",&dispatch)?;
+    let mut bindings = writer();
+    for i in 1usize..9 {
+        if i >= pcs.len() { return None; }
+        if i > 1 { put(&mut bindings,b","); }
+        put(&mut bindings,b"(");
+        number(&mut bindings,(i-1) as u64);
+        put(&mut bindings,b",");
+        number(&mut bindings,pcs[i]);
+        put(&mut bindings,b")");
+    }
+    let mut args: Vec<Vec<u8>> = vec_new();
+    append_arg(&mut args,copy(&fid)?)?;
+    append_arg(&mut args,copy(&label)?)?;
+    append_arg(&mut args,call(b"chunkGuards",entry+88,&code,88,200)?)?;
+    append_arg(&mut args,digits(pcs[0])?)?;
+    append_arg(&mut args,digits(entry+272)?)?;
+    append_arg(&mut args,finish(bindings)?)?;
+    append_arg(&mut args,call(b"tailGuards",entry+288,&code,288,308)?)?;
+    append_arg(&mut args,digits(tail[0])?)?;
+    append_arg(&mut args,digits(tail[1])?)?;
+    let second = expand(&templates,b"chunk",&args)?;
+    concat(&first,&second)
+}
+
+fn simple(templates: &[u8], caller: &[u8], entry: u64, code: &[u8],
+          fid: &[u8], label: &[u8], pcs: &[u64]) -> Option<Vec<u8>> uses alloc {
+    if pcs.len() == 0 || pcs[0] < entry { return None; }
+    let mut args: Vec<Vec<u8>> = vec_new();
+    append_arg(&mut args,copy(&fid)?)?;
+    append_arg(&mut args,copy(&label)?)?;
+    let pc = pcs[0];
+    if equal(&caller,b"frame::write_header") {
+        header_args(&mut args,&pcs,entry,&code)?;
+        return expand(&templates,b"header",&args);
+    }
+    if equal(&caller,b"payload::get_le") {
+        if pcs.len() != 2 { return None; }
+        append_arg(&mut args,call(b"getLEGuard",entry,&code,0,96)?)?;
+        append_arg(&mut args,digits(pc)?)?;
+        append_arg(&mut args,digits(pcs[1])?)?;
+        return expand(&templates,b"get",&args);
+    }
+    if pcs.len() != 1 { return None; }
+    if equal(&caller,b"literal::digit") {
+        let offset = (pc-entry) as usize;
+        if offset < 8 { return None; }
+        let prefix = call(b"digitGuard",entry,&code,0,8)?;
+        let suffix = words(&code,offset-8,offset)?;
+        append_arg(&mut args,render_two(b"@0@ @1@",&prefix,&suffix)?)?;
+        append_arg(&mut args,digits(pc)?)?;
+        return expand(&templates,b"digit",&args);
+    }
+    if equal(&caller,b"literal::prefix_crc") {
+        append_arg(&mut args,call(b"prefixGuard",entry,&code,0,20)?)?;
+        append_arg(&mut args,digits(pc)?)?;
+        return expand(&templates,b"prefix",&args);
+    }
+    if equal(&caller,b"payload::put_le") {
+        append_arg(&mut args,call(b"putLEGuard",entry,&code,0,104)?)?;
+        append_arg(&mut args,digits(pc)?)?;
+        return expand(&templates,b"put",&args);
+    }
+    let write = equal(&caller,b"frame::write_word");
+    if !write && !equal(&caller,b"frame::read_word") { return None; }
+    let mode = if write { copy(b"true")? } else { copy(b"false")? };
+    let name = concat(b"frameWordGuard ",&mode)?;
+    append_arg(&mut args,call(&name,entry,&code,0,(pc-entry) as usize)?)?;
+    append_arg(&mut args,digits(pc)?)?;
+    append_arg(&mut args,mode)?;
+    expand(&templates,b"frameWord",&args)
+}
+
+fn targets(d: &[u8], routine: usize, plan: &[u8], row: usize, entry: u64, length: usize)
+    -> Option<Vec<u64>> uses alloc {
+    let sites = array_offsets(&plan,field(&plan,row,b"source_sites"))?;
+    let mut pcs: Vec<u64> = vec_new();
+    if length < 40 { return None; }
+    for i in 0usize..sites.len() {
+        if i >= sites.len() { return None; }
+        let id = string(&plan,sites[i])?;
+        let pc = live::destination(&d,routine,&id)?;
+        if pc < entry || pc-entry > (length-40) as u64 || pc%4 != 0 { return None; }
+        let ok = vec_try_reserve(&mut pcs,1);
+        if !ok { return None; }
+        vec_push(&mut pcs,pc);
+    }
+    Some(pcs)
+}
+
+fn record(out: &mut Writer, plan: &[u8], row: usize, pcs: &[u64], label: &[u8], text: &[u8])
+    -> Option<()> uses alloc {
+    put(&mut out,b"{\"caller\":");
+    put_json(&mut out,&plan,field(&plan,row,b"caller"))?;
+    put(&mut out,b",\"source_sites\":");
+    put_json(&mut out,&plan,field(&plan,row,b"source_sites"))?;
+    put(&mut out,b",\"domain\":");
+    put_json(&mut out,&plan,field(&plan,row,b"domain"))?;
+    put(&mut out,b",\"diagnostic_pcs\":[");
+    for i in 0usize..pcs.len() {
+        if i >= pcs.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        number(&mut out,pcs[i]);
+    }
+    let claim = encode(&label)?;
+    let lean = encode(&text)?;
+    put(&mut out,b"],\"theorem\":");
+    put(&mut out,&claim);
+    put(&mut out,b",\"lean\":");
+    put(&mut out,&lean);
+    put(&mut out,b"}");
+    Some(())
+}
+
+fn fingerprint(plan: &[u8], rule: usize, digest: &[u8]) -> Option<()> uses alloc {
+    let hashes = array_offsets(&plan,field(&plan,rule,b"hashes"))?;
+    for i in 0usize..hashes.len() {
+        if i >= hashes.len() { return None; }
+        let value = string(&plan,hashes[i])?;
+        if equal(&value,&digest) { return Some(()); }
+    }
+    None
+}
+
+fn emit(out: &mut Writer, core: &[u8], d: &[u8], raw: &[u8], plan: &[u8], rule: usize,
+        templates: &[u8], caller: &[u8], fid: usize, digest: &[u8]) -> Option<()> uses alloc {
+    let routine = field(&d,field(&d,0,b"functions"),&caller);
+    if unsigned(&d,item(&d,routine,1))? != fid as u64 { return None; }
+    let entry = unsigned(&d,item(&d,routine,0))?;
+    let start = unsigned(&d,item(&d,routine,3))? as usize;
+    let length = unsigned(&d,item(&d,routine,4))? as usize;
+    if start > raw.len() || length > raw.len()-start || length%4 != 0 || entry%4 != 0 { return None; }
+    if equal(&caller,b"frame::write_header") {
+        header(&core,fid,&plan,rule)?;
+    } else {
+        fingerprint(&plan,rule,&digest)?;
+    }
+    let pcs = targets(&d,routine,&plan,rule,entry,length)?;
+    let id = digits(fid as u64)?;
+    let label = concat(b"selection",&id)?;
+    if equal(&caller,b"simdutf8::utf8_words") {
+        let second = item(&plan,0,1);
+        let second_name = string(&plan,field(&plan,second,b"caller"))?;
+        if !equal(&second_name,&caller) { return None; }
+        let tail = targets(&d,routine,&plan,second,entry,length)?;
+        let claim = concat(b"tailFault",&id)?;
+        let text = utf8(&templates,entry,&raw[start..start+length],&id,&label,&pcs,&tail)?;
+        record(&mut out,&plan,rule,&pcs,&label,&text)?;
+        put(&mut out,b",");
+        record(&mut out,&plan,second,&tail,&claim,b"")?;
+    } else {
+        if !equal(&caller,b"frame::write_header") && count(&d,item(&d,routine,5))? != pcs.len() { return None; }
+        let text = simple(&templates,&caller,entry,&raw[start..start+length],&id,&label,&pcs)?;
+        record(&mut out,&plan,rule,&pcs,&label,&text)?;
+    }
+    Some(())
+}
+
+pub fn generate(core: &[u8], d: &[u8], raw: &[u8], plan: &[u8], templates: &[u8], inventory: &[u8])
+    -> Option<Vec<u8>> {
+    if core.len() == 0 || raw.len() == 0 { return None; }
+    let rows = array_offsets(&inventory,0)?;
+    let rules = array_offsets(&plan,0)?;
+    if rules.len() != 9 { return None; }
+    let mut seen = [false;9];
+    let mut out = writer();
+    let mut first = true;
+    put(&mut out,b"[");
+    for fid in 0usize..rows.len() {
+        if fid >= rows.len() { return None; }
+        let name = string(&inventory,item(&inventory,rows[fid],0))?;
+        let hash = string(&inventory,item(&inventory,rows[fid],1))?;
+        for i in 0usize..9 {
+            if i == 1 { continue; }
+            if i >= rules.len() { return None; }
+            let row = rules[i];
+            let wanted = string(&plan,field(&plan,row,b"caller"))?;
+            if !equal(&name,&wanted) { continue; }
+            if seen[i] { return None; }
+            seen[i] = true;
+            if !first { put(&mut out,b","); }
+            first = false;
+            emit(&mut out,&core,&d,&raw,&plan,row,&templates,&name,fid,&hash)?;
+        }
+    }
+    for i in 0usize..9 {
+        if i != 1 && !seen[i] { return None; }
+    }
+    put(&mut out,b"]");
+    finish(out)
+}

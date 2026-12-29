@@ -1,0 +1,43 @@
+/// Return the distinct paths in a line list, sorted one slash-separated
+/// component at a time. A path precedes its descendants. Use normalized
+/// names for filesystem comparisons. This does not interpret dot segments
+/// or resolve links. Reject blank entries, NUL and allocation failure.
+pub fn ordered_paths(raw: &[u8]) -> Option<Vec<Vec<u8>>>
+    uses alloc
+    ensures match result { Some(paths) => paths.len() <= raw.len() && (raw.len() == 0 || paths.len() > 0), None => true, };
+
+example ordered_paths(b"") admits Some([]);
+example ordered_paths(b"a!\na/x\na\na/x\n") admits Some([[97],[97,47,120],[97,33]]);
+example ordered_paths(b"b\r\na") admits Some([[97],[98]]);
+example ordered_paths(b"a\n\nb") admits None;
+example ordered_paths([97,0]) admits None;
+example ordered_paths(b"a\n") forbids Some([]);
+
+/// Write a sorted JSON object of SHA-256 hex digests for the regular
+/// files in a line list. Key by full path as given, or just its final
+/// component if basename is set. Apply file_snapshot::digest to each
+/// file with the supplied byte limit. Reject read errors, repeated keys,
+/// invalid UTF-8 keys, empty lines and allocation failures.
+pub fn hashes(files: &[u8], basename: bool, limit: u64) -> Option<Vec<u8>>
+    uses fs,alloc
+    ensures match result { Some(doc) => doc.len() >= 2 && (files.len() == 0 || doc.len() > 2), None => true, };
+
+example hashes(b"",false,0) admits Some([123,125]);
+example hashes(b"\n",true,1) admits None;
+example hashes(b"\n",false,0) forbids Some([123,125]);
+
+/// Hash the regular files of a private directory into a sorted JSON
+/// object keyed by their relative paths. Use the traversal budgets of
+/// file_tree::files and the per-file limit of file_snapshot::digest.
+/// No filename delimiters are needed. Reject invalid UTF-8, links and
+/// incomplete reads. The caller keeps the tree private during traversal.
+pub fn tree(root: &[u8], entries: usize, depth: usize, bytes_per_file: u64) -> Option<Vec<u8>>
+    uses fs,alloc
+    ensures match result {
+        Some(doc) => root.len() > 0 && depth <= 128 && doc.len() >= 2,
+        None => true,
+    };
+
+example tree(b"",0,0,0) admits None;
+example tree(b".",1,129,100) admits None;
+example tree(b"",1,1,10) forbids Some([123,125]);

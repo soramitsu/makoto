@@ -1,0 +1,233 @@
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::size;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_fields::line;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::find;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::json::field;
+use std::json::member;
+use std::json_value::string;
+use std::json_string::encode;
+use std::json_object::get;
+use std::json_object::index;
+
+fn add(set: &mut Pool, id: &[u8]) -> Option<()> uses alloc {
+    let before = size(&set);
+    let i = intern(&mut set, &id)?;
+    if i != before || id.len() == 0 { return None; }
+    Some(())
+}
+
+// All inputs have passed the package inventory check, including
+// duplicate rejection. Match the full record, not the package's digest.
+pub fn compare(library: &[u8], client: &[u8], collections: bool) -> Option<Vec<u8>> {
+    if library.len() > 0 && client.len() == 0 { return None; }
+    let mut expected = pool();
+    let mut p = 0usize;
+    while p < library.len()
+        decreases library.len() - p
+    {
+        let end = find(&library, b"\0", p + 1);
+        if library[p] != 0 || end <= p || end > library.len() { return None; }
+        add(&mut expected, &library[p + 1..end])?;
+        p = end;
+    }
+    let mut matched = 0usize;
+    let mut total = 0usize;
+    p = 0;
+    while p < client.len()
+        decreases client.len() - p
+    {
+        let end = find(&client,b"\0",p + 1);
+        if client[p] != 0 || end <= p || end > client.len() { return None; }
+        if starts_with(&client[p + 1..end], b"string::") ||
+           (collections && starts_with(&client[p + 1..end], b"collections::")) {
+            let i = locate(&expected,&client[p + 1..end])?;
+            if matched >= client.len() { return None; }
+            matched += 1;
+        }
+        if total >= client.len() { return None; }
+        total += 1;
+        p = end;
+    }
+    if matched != size(&expected) { return None; }
+    let mut out = writer();
+    number(&mut out,matched as u64);
+    put(&mut out,b" ");
+    number(&mut out,total as u64);
+    put(&mut out,b"\n");
+    finish(out)
+}
+
+fn add_ids(names: &mut Pool, ids: &[u8]) -> Option<()> uses alloc {
+    let mut i = 0usize;
+    while i < ids.len()
+        decreases ids.len() - i
+    {
+        let s = line(&ids,i)?;
+        add(&mut names,&ids[i..s.end])?;
+        i = s.next;
+    }
+    Some(())
+}
+
+fn contains(names: &Pool, id: &[u8]) -> bool {
+    match locate(&names,&id) { Some(_) => true, None => false, }
+}
+
+pub fn select(records: &[u8], ids: &[u8], complement: bool) -> Option<Vec<u8>> {
+    if ids.len() > 0 && records.len() == 0 { return None; }
+    let mut names = pool();
+    add_ids(&mut names,&ids)?;
+    let mut out = writer();
+    let mut p = 0usize;
+    let mut found = 0usize;
+    while p < records.len()
+        decreases records.len() - p
+    {
+        let end = find(&records,b"\0",p + 1);
+        let t = find(&records,b"\t",p + 1);
+        if records[p] != 0 || t <= p || t >= end || end > records.len() { return None; }
+        let include = contains(&names,&records[p+1..t]);
+        if include {
+            if found >= records.len() { return None; }
+            found += 1;
+        }
+        if complement && starts_with(&records[p+1..t], b"string::") {
+            if include { return None; }
+        } else if include != complement { put(&mut out,&records[p..end]); }
+        p = end;
+    }
+    if found != size(&names) { return None; }
+    finish(out)
+}
+
+pub fn prior(pins: &[u8]) -> Option<Vec<u8>> {
+    if pins.len() < 3 { return None; }
+    let mut out = writer();
+    for i in 0usize..2usize {
+        let group = if i == 0 { field(&pins,0,b"LOOKUP") } else { field(&pins,0,b"WRITES") };
+        if group >= pins.len() || pins[group] != 123 { return None; }
+        let mut p = group+1;
+        while p < pins.len() && pins[p] != 125
+            decreases pins.len() - p
+        {
+            let m = member(&pins,p)?;
+            let id = string(&pins,m.key)?;
+            if find(&id,b"#d.lemma.",0) < id.len() {
+                put(&mut out,&id);
+                put(&mut out,b"\n");
+            }
+            p = m.next;
+        }
+    }
+    finish(out)
+}
+
+// Add the explicit store families to the three pinned module inventories.
+// Ten early returns are also HashMap operations. Their two pins must agree.
+fn combined(pins: &[u8], selected: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let base = index(&selected,0)?;
+    let map = string(&pins,field(&pins,0,b"MAP"))?;
+    if selected.len() < 3 || selected[selected.len()-1] != 125 { return None; }
+    let mut out = writer();
+    put(&mut out,&selected[0..selected.len()-1]);
+    for i in 0usize..5usize {
+        let group = if i == 0 { field(&pins,0,b"LOOKUP") }
+            else if i == 1 { field(&pins,0,b"RETURNS") }
+            else if i == 2 { field(&pins,0,b"WRITES") }
+            else if i == 3 { field(&pins,0,b"UPDATE_LAWS") }
+            else { field(&pins,0,b"COLLECTION_EXAMPLES") };
+        if group >= pins.len() || pins[group] != 123 { return None; }
+        let mut p = group+1;
+        while p < pins.len() && pins[p] != 125
+            decreases pins.len()-p
+        {
+            let m = member(&pins,p)?;
+            let id = string(&pins,m.key)?;
+            let digest = string(&pins,m.value)?;
+            if starts_with(&id,&map) && map.len() <= id.len() && starts_with(&id[map.len()..id.len()], b"::") {
+                let expected = string(&selected,get(&base,&id)?)?;
+                if !equal(&digest,&expected) { return None; }
+            } else {
+                let key = encode(&id)?;
+                put(&mut out,b",");
+                put(&mut out,&key);
+                put(&mut out,b":\"");
+                put(&mut out,&digest);
+                put(&mut out,b"\"");
+            }
+            p = m.next;
+        }
+    }
+    put(&mut out,b"}");
+    finish(out)
+}
+
+pub fn scope(raw: &[u8], pins: &[u8], selected: &[u8], helpers: &[u8], lemmas: &[u8]) -> Option<Vec<u8>> {
+    if pins.len() < 3 { return None; }
+    let claims = combined(&pins,&selected)?;
+    let table = index(&claims,0)?;
+    let mut names = pool();
+    add_ids(&mut names,&helpers)?;
+    add_ids(&mut names,&lemmas)?;
+    let mut digests = pool();
+    let mut seen = pool();
+    let mut outside = writer();
+    let mut p = 0usize;
+    let mut count = 0usize;
+    let mut named = 0usize;
+    let mut pinned = 0usize;
+    while p < raw.len()
+        decreases raw.len() - p
+    {
+        let s = line(&raw,p)?;
+        let a = find(&raw,b"\t",p);
+        if a <= p || a >= s.end { return None; }
+        let b = find(&raw,b"\t",a+1);
+        if b <= a+1 || b >= s.end || s.end-b != 72 || !starts_with(&raw[b+1..s.end],b"sha256:") { return None; }
+        add(&mut seen,&raw[p..a])?;
+        let text = starts_with(&raw[p..a],b"string::");
+        let other = contains(&names,&raw[p..a]);
+        if other && text { return None; }
+        if other {
+            if named >= raw.len() { return None; }
+            named += 1;
+        }
+        match get(&table,&raw[p..a]) {
+            Some(at) => {
+                let digest = string(&claims,at)?;
+                if text || other || !equal(&raw[b+8..s.end],&digest) { return None; }
+                if pinned >= raw.len() { return None; }
+                pinned += 1;
+            },
+            None => {
+                if !text && !other {
+                    put(&mut outside,&raw[p..s.next]);
+                    p = s.next;
+                    continue;
+                }
+            },
+        }
+        let i = intern(&mut digests,&raw[b+1..s.end])?;
+        if count >= raw.len() { return None; }
+        count += 1;
+        p = s.next;
+    }
+    if named != size(&names) || pinned != table.keys.len() { return None; }
+    let mut out = writer();
+    number(&mut out,count as u64);
+    put(&mut out,b" ");
+    number(&mut out,size(&digests) as u64);
+    put(&mut out,b"\n");
+    let rest = finish(outside)?;
+    put(&mut out,&rest);
+    finish(out)
+}

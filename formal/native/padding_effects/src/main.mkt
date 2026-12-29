@@ -1,0 +1,286 @@
+// check.sh freezes the image, Core, function ranges and import table.
+// The portable proof path needs the source effects even for deliberately
+// changed instructions. Only the full comparison executes both sides.
+mod source;
+mod machine;
+use std::bytes::equal;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::decimal_words_le;
+use std::byte_writer::finish;
+use std::file_args::read_argument;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::encoded;
+use std::json_matrix::unsigned_row;
+
+fn zero_import(link: &[u8]) -> Option<u64> uses alloc {
+    let entries = array_offsets(&link,field(&link,0,b"imports"))?;
+    let mut found = false;
+    let mut addr = 0u64;
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let p = entries[i];
+        if is_value(&link,item(&link,p,1),b"\"_bzero\"") {
+            if found { return None; }
+            addr = unsigned(&link,item(&link,p,0))?;
+            found = true;
+        }
+    }
+    if !found { return None; }
+    Some(addr)
+}
+
+fn helper(d: &[u8], f: usize) -> usize {
+    let n = field(&d,f,b"name");
+    let owner = field(&d,n,b"module");
+    let name = field(&d,n,b"name");
+    let first = if is_value(&d,owner,b"\"sha2\"") { 0usize }
+        else if is_value(&d,owner,b"\"sha512\"") { 2usize }
+        else { return 4; };
+    if is_value(&d,name,b"\"clear_tail\"") { return first; }
+    if is_value(&d,name,b"\"write_length\"") { return first+1; }
+    4
+}
+
+fn labels(out: &mut Writer, memory: &[u8], portable: bool) -> Option<()> uses alloc {
+    put(&mut out,b"[");
+    for i in 0usize..memory.len() {
+        if i >= memory.len() { return None; }
+        if i != 0 {
+            if portable { put(&mut out,b","); } else { put(&mut out,b", "); }
+        }
+        let n = memory[i] as u64;
+        if n == 0 { put(&mut out,b"-1"); }
+        else if portable { number(&mut out,n); }
+        else { number(&mut out,n-1); }
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn suffix(memory: &[u8]) -> Option<usize> {
+    let mut cut = memory.len();
+    for i in 0usize..memory.len() {
+        if i >= memory.len() || i >= 128 { return None; }
+        if memory[i] == 0 {
+            if cut == memory.len() { cut = i; }
+        } else if i >= cut || (memory[i] as usize) != i+1 { return None; }
+    }
+    Some(cut)
+}
+
+fn reaches_all(seen: &[bool], count: usize) -> bool {
+    for i in 0usize..count {
+        if i >= seen.len() || !seen[i] { return false; }
+    }
+    true
+}
+
+fn inputs() -> Option<[u8;144]> {
+    let mut result_bytes = [0u8;144];
+    for i in 0usize..144 {
+        if i >= 144 { return None; }
+        result_bytes[i] = (i+1) as u8;
+    }
+    Some(result_bytes)
+}
+
+fn cuts(out: &mut Writer, values: &[u8], size: usize) uses alloc {
+    put(&mut out,b" (if i < (");
+    put(&mut out,&values);
+    put(&mut out,b" : List Nat)[start.val]! ∨ ");
+    number(&mut out,size as u64);
+    put(&mut out,b" ≤ i then old i else 0)");
+}
+
+fn theorem(out: &mut Writer, id: u64, size: usize, clear: bool, left: &[u8], right: &[u8])
+    -> Option<()> uses alloc
+{
+    if size > 128 { return None; }
+    if clear {
+        put(&mut out,b"theorem clear");
+        number(&mut out,id);
+        put(&mut out,b" (start : Fin ");
+        number(&mut out,(size+1) as u64);
+        put(&mut out,b") (i : Nat) (old : Nat → UInt8) :\n");
+        cuts(&mut out,&left,size);
+        put(&mut out,b" =\n");
+        cuts(&mut out,&right,size);
+    } else {
+        put(&mut out,b"theorem length");
+        number(&mut out,id);
+        put(&mut out,b" (value : Int → UInt8) : applyMap ");
+        put(&mut out,&left);
+        put(&mut out,b" value = applyMap ");
+        put(&mut out,&right);
+        put(&mut out,b" value");
+    }
+    put(&mut out,b" := rfl\n");
+    Some(())
+}
+
+fn effects(d: &[u8], code: &[u8], pc: u64, bzero: u64, shape: &source::Shape, clear: bool,
+           portable: bool, id: u64, out: &mut Writer) -> Option<()> uses alloc {
+    let size = shape.width;
+    if size != 64 && size != 128 { return None; }
+    let initial = inputs()?;
+    let mut covered = [false;64];
+    let mut left = writer();
+    let mut right = writer();
+    let attempts = if clear { size+1 } else { 1usize };
+    if clear { put(&mut left,b"["); put(&mut right,b"["); }
+    for start in 0usize..attempts {
+        if size > 128 { return None; }
+        let src = source::execute(&d,size,clear,start,&initial[0..size+16])?;
+        if start != 0 { put(&mut left,b","); put(&mut right,b","); }
+        if portable {
+            labels(&mut left,&src[0..size],true)?;
+            continue;
+        }
+        let arm = machine::execute(&code,pc,bzero,size,shape.words,clear,start,&initial[0..size+16],&mut covered)?;
+        if size > 128 || !equal(&src[0..size],&arm[0..size]) { return None; }
+        if clear {
+            let a = suffix(&src[0..size])?;
+            let b = suffix(&arm[0..size])?;
+            number(&mut left,a as u64);
+            number(&mut right,b as u64);
+        } else {
+            labels(&mut left,&src[0..size],false)?;
+            labels(&mut right,&arm[0..size],false)?;
+        }
+    }
+    if clear { put(&mut left,b"]"); put(&mut right,b"]"); }
+    let a = finish(left)?;
+    if portable { put(&mut out,&a); return Some(()); }
+    if !reaches_all(&covered,code.len()/4) { return None; }
+    let b = finish(right)?;
+    theorem(&mut out,id,size,clear,&a,&b)
+}
+
+fn portable_row(out: &mut Writer, d: &[u8], code: &[u8], pc: u64, bzero: u64,
+                shape: &source::Shape, clear: bool) -> Option<()> uses alloc {
+    let n = field(&d,0,b"name");
+    put(&mut out,b"{\"code\":");
+    decimal_words_le(&mut out,&code,false);
+    put(&mut out,b",\"effects\":");
+    effects(&d,&code,pc,bzero,&shape,clear,true,0,&mut out)?;
+    put(&mut out,b",\"module\":");
+    put_json(&mut out,&d,field(&d,n,b"module"))?;
+    put(&mut out,b",\"name\":");
+    put_json(&mut out,&d,field(&d,n,b"name"))?;
+    put(&mut out,b",\"params\":");
+    number(&mut out,shape.words as u64);
+    put(&mut out,b",\"pc\":");
+    number(&mut out,pc);
+    put(&mut out,b",\"requires\":");
+    put_json(&mut out,&d,field(&d,0,b"requires"))?;
+    put(&mut out,b",\"size\":");
+    number(&mut out,shape.width as u64);
+    put(&mut out,b"}");
+    Some(())
+}
+
+fn record(out: &mut Writer, id: u64, helper_id: usize, n: usize) uses alloc {
+    put(&mut out,b"{\"id\": ");
+    number(&mut out,id);
+    put(&mut out,b", \"name\": \"");
+    if helper_id < 2 { put(&mut out,b"sha2"); } else { put(&mut out,b"sha512"); }
+    if helper_id%2 == 0 { put(&mut out,b"::clear_tail"); } else { put(&mut out,b"::write_length"); }
+    put(&mut out,b"\", \"reachable_words\": ");
+    number(&mut out,(n/4) as u64);
+    put(&mut out,b", \"domain\": \"valid block; start \\u2264 block size for clear_tail\", ");
+    put(&mut out,b"\"effect\": \"all bytes of the native and Core result agree\"}");
+}
+
+fn doc(index: usize) -> Option<Vec<u8>> uses env,fs,alloc {
+    let raw = read_argument(index,67108864)?;
+    std::json_order::sorted_ascii(&raw)
+}
+
+fn run(portable: bool) -> Option<()> uses io,env,fs,alloc {
+    let image = read_argument(2,67108864)?;
+    let core = doc(3)?;
+    let ranges = doc(4)?;
+    let link = doc(5)?;
+    let bzero = zero_import(&link)?;
+    let functions = array_offsets(&core,field(&core,0,b"fns"))?;
+    let entries = array_offsets(&ranges,0)?;
+    let mut found = [false;4];
+    let mut any = false;
+    let mut report = writer();
+    let mut lean = writer();
+    if portable {
+        put(&mut report,b"{\"bzero\":");
+        number(&mut report,bzero);
+        put(&mut report,b",\"rows\":");
+    } else {
+        put(&mut lean,b"import Std\nset_option maxRecDepth 32768\n");
+        put(&mut lean,b"/-- Byte labels denote independent values from the original memory or length words. -/\n");
+        put(&mut lean,b"def applyMap (m : List Int) (value : Int → UInt8) := m.map value\n");
+    }
+    put(&mut report,b"[");
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let row = unsigned_row(&ranges,entries[i],4)?;
+        if row.len() != 4 { return None; }
+        let fid = row[0] as usize;
+        if fid >= functions.len() { return None; }
+        let k = helper(&core,functions[fid]);
+        if k >= 4 { continue; }
+        if found[k] { return None; }
+        found[k] = true;
+        let pos = row[2] as usize;
+        let count = row[3] as usize;
+        if pos > image.len() || count > image.len()-pos || count == 0 || count%4 != 0 { return None; }
+        let d = encoded(&core,functions[fid])?;
+        let shape = source::shape(&d)?;
+        if any {
+            if portable { put(&mut report,b","); } else { put(&mut report,b", "); }
+        }
+        any = true;
+        if portable {
+            portable_row(&mut report,&d,&image[pos..pos+count],row[1],bzero,&shape,k%2 == 0)?;
+        } else {
+            effects(&d,&image[pos..pos+count],row[1],bzero,&shape,k%2 == 0,false,row[0],&mut lean)?;
+            record(&mut report,row[0],k,count);
+        }
+    }
+    if !reaches_all(&found,4) { return None; }
+    if portable { put(&mut report,b"]}"); } else { put(&mut report,b"]\n"); }
+    let data = finish(report)?;
+    let body = finish(lean)?;
+    print_bytes(&data);
+    print_bytes(&body);
+    Some(())
+}
+
+fn dispatch() -> Option<()> uses env,fs,io,alloc {
+    let mode = std::file_args::path_argument(1)?;
+    let mut buf = [0u8;1];
+    if equal(&mode,b"shape") {
+        let extra = os_arg(3,&mut buf);
+        if extra != -2 { return None; }
+        let d = doc(2)?;
+        let value = source::shape(&d)?;
+        let bytes = std::decimal::digits(value.width as u64)?;
+        print_bytes(&bytes);
+        return Some(());
+    }
+    let extra = os_arg(6,&mut buf);
+    if extra != -2 || (!equal(&mode,b"observe") && !equal(&mode,b"compare")) { return None; }
+    run(equal(&mode,b"observe"))
+}
+
+fn main() -> u8 uses io,env,fs,alloc {
+    match dispatch() {
+        Some(_) => 0,
+        None => { eprint_bytes(b"invalid SHA padding code, source effects or image projections\n"); 1 },
+    }
+}

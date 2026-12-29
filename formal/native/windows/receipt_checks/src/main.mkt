@@ -1,3 +1,5 @@
+mod packet;
+mod seals;
 // The host selects the checkout paths and supplies their bytes. Only the
 // released specification records participate in source correspondence.
 // All comparisons below use sorted JSON objects and ordered arrays.
@@ -16,9 +18,7 @@ use std::json::count;
 use std::json::is_value;
 use std::json_object::index;
 use std::json_order::sorted_ascii;
-use std::json_string::encode;
 use std::json_text::from_lines;
-use std::json_value::same_encoded;
 use std::json_value::string;
 use std::json_value::unsigned;
 use std::json_value::array_offsets;
@@ -26,78 +26,26 @@ use std::makoto_digest::v1;
 
 fn records(d: &[u8], first: usize) -> Option<Vec<u8>> uses env, fs, alloc {
     let paths = index(&d,field(&d,0,b"paths"))?;
-    let mut sources = writer();
-    let mut interfaces = writer();
-    put(&mut sources,b"[");
-    put(&mut interfaces,b"[");
+    let mut inputs: Vec<seals::Specification> = vec_new();
     for i in 0usize..paths.keys.len() {
         if i >= paths.keys.len() { return None; }
         let begin = paths.keys[i].start;
         let stop = paths.keys[i].end;
         if begin >= stop || stop > paths.names.len() { return None; }
         let path = copy(&paths.names[begin..stop])?;
-        if path.len() <= 13 || !starts_with(&path,b"src/") || !ends_with(&path,b".spec.mkt") { return None; }
-        let module = encode(&path[4..path.len()-9])?;
-        let quoted = encode(&path)?;
         let n = unsigned(&d,paths.keys[i].value)?;
         if n >= paths.keys.len() as u64 || n > (usize::MAX - first) as u64 { return None; }
         let data = read_argument(first+n as usize,usize::MAX)?;
-        let pin = v1(b"source",&data)?;
-        // Console interfaces have no cross-module specification dependencies.
-        let mut body = writer();
-        put(&mut body,b"{\"edition\":\"2027\",\"spec\":\"");
-        put(&mut body,&pin);
-        put(&mut body,b"\",\"uses\":[]}");
-        let raw = finish(body)?;
-        let seal = v1(b"interface",&raw)?;
-        if i > 0 {
-            put(&mut sources,b",");
-            put(&mut interfaces,b",");
-        }
-        put(&mut sources,b"{\"digest\":\"");
-        put(&mut sources,&pin);
-        put(&mut sources,b"\",\"path\":");
-        put(&mut sources,&quoted);
-        put(&mut sources,b",\"role\":\"spec\"}");
-        put(&mut interfaces,b"{\"digest\":\"");
-        put(&mut interfaces,&seal);
-        put(&mut interfaces,b"\",\"module\":");
-        put(&mut interfaces,&module);
-        put(&mut interfaces,b"}");
+        let room = vec_try_reserve(&mut inputs,1);
+        if !room { return None; }
+        vec_push(&mut inputs,seals::Specification { path:path, data:data });
     }
-    put(&mut interfaces,b"],");
-    let prefix = finish(interfaces)?;
-    let suffix = finish(sources)?;
-    let mut both = writer();
-    put(&mut both,b"{\"interfaces\":");
-    put(&mut both,&prefix);
-    put(&mut both,b"\"sources\":");
-    put(&mut both,&suffix);
-    put(&mut both,b"]}");
-    let text = finish(both)?;
-    sorted_ascii(&text)
+    seals::records(&inputs)
 }
 
 fn seals(doc: &[u8], expected: &[u8]) -> Option<()> uses alloc {
-    if !is_value(&doc,field(&doc,0,b"edition"),b"\"2027\"") ||
-        !same_encoded(&doc,field(&doc,0,b"interfaces"),&expected,field(&expected,0,b"interfaces")) {
-        return None;
-    }
-    let paths = array_offsets(&expected,field(&expected,0,b"sources"))?;
-    let files = array_offsets(&doc,field(&doc,field(&doc,0,b"sources"),b"files"))?;
-    let mut matched = 0usize;
-    for i in 0usize..files.len() {
-        if i >= files.len() { return None; }
-        let p = files[i];
-        let role = string(&doc,field(&doc,p,b"role"))?;
-        let path = string(&doc,field(&doc,p,b"path"))?;
-        if equal(&role,b"spec") || ends_with(&path,b".spec.mkt") {
-            if matched >= paths.len() || !same_encoded(&doc,p,&expected,paths[matched]) { return None; }
-            matched += 1;
-        }
-    }
-    if matched == 0 || matched != paths.len() { return None; }
-    Some(())
+    if !is_value(&doc,field(&doc,0,b"edition"),b"\"2027\"") { return None; }
+    seals::matches(&doc,&expected)
 }
 
 // Compare the exact record. In particular, integer zero is not a JSON
@@ -251,6 +199,7 @@ fn reference(d: &[u8], log: &[u8]) -> Option<Vec<u8>> uses alloc {
 fn run(mode: &[u8]) -> Option<Vec<u8>> uses io, env, fs, alloc {
     let raw = read_argument(2,usize::MAX)?;
     let d = sorted_ascii(&raw)?;
+    if equal(&mode,b"packet") { return packet::prepare(&d); }
     if equal(&mode,b"records") { return records(&d,3); }
     let bytes = read_argument(3,usize::MAX)?;
     if equal(&mode,b"reference") { return reference(&d,&bytes); }

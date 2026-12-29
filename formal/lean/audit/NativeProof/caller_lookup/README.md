@@ -14,7 +14,7 @@ The first command observes the System, Reuse and Fresh layouts in
 ordinary C and ASan/UBSan. The second checks swapped comparisons,
 overshot search misses and changed replacement tests on fresh slots.
 
-The package reads files supplied by the C bridge in `local_stream.py`.
+The package reads files supplied by the C bridge in [`arena_inputs/headers.sh`](../arena_inputs/headers.sh).
 
 * `predicate` checks the complete block between the adjacent statements
   against `prelude.c.inc` and quotes the actual break condition for

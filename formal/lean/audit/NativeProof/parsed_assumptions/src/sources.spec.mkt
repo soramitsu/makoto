@@ -1,0 +1,50 @@
+pub struct Input {
+    pub path: Vec<u8>,
+    pub text: Vec<u8>,
+    pub keywords: Vec<[usize;2]>,
+}
+
+/// Decode path/text pairs, sort by raw path bytes and collect lexical
+/// occurrences independently of the observed lexer and parser.
+pub fn inputs(files: &[u8]) -> Option<Vec<Input>>
+    uses alloc
+    ensures match result { Some(v) => v.len() > 0 && v.len() <= files.len(), None => true, };
+
+example inputs(b"[]") == None;
+example inputs(b"[[\"z\",\"\"],[\"z\",\"\"]]") == None;
+example inputs(b"[[\"z\",\"assume false; // assume\"]]") != Some([]);
+
+/// This audit corpus has no quoted strings. Return only entire
+/// standalone keywords, skipping comments and longer identifiers.
+pub fn keywords(text: &[u8]) -> Option<Vec<[usize;2]>>
+    uses alloc
+    ensures match result { Some(v) => v.len() <= text.len(), None => true, };
+
+example keywords(b"assume assumed _assume a\x78iom") == Some([[0,6],[23,28]]);
+example keywords(b"// assume\n/* assume */ assume") == Some([[23,29]]);
+example keywords(b"\"assume\"") == None;
+example keywords(b"") != Some([[1,2]]);
+
+/// Read an ordered, nonempty source range with 32-bit components.
+pub fn location(doc: &[u8], p: usize) -> Option<[usize;3]>
+    uses alloc
+    ensures match result {
+        Some(v) => v[0] < 4294967296 && v[1] < v[2] && v[2] < 4294967296,
+        None => true,
+    };
+
+example location(b"[3,2,7]",0) == Some([3,2,7]);
+example location(b"[3,2,2]",0) == None;
+example location(b"[3,2,4294967296]",0) == None;
+example location(b"[true,2,3]",0) == None;
+example location(b"[]",0) != Some([0,1,1]);
+
+/// Match the observer's files and keywords to the independently
+/// sorted paths and byte offsets. Return the file records in that order.
+pub fn inspect(files: &[Input], trace: &[u8]) -> Option<Vec<usize>>
+    uses alloc
+    ensures match result { Some(v) => v.len() == files.len(), None => true, };
+
+example inspect([],b"{\"files\":[]}") == Some([]);
+example inspect([],b"{}") == None;
+example inspect([],b"[]") != Some([0]);

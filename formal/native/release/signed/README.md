@@ -8,11 +8,12 @@ unsupported binding shapes fail before any source is written.
 | --- | --- |
 | `strings`, `lengths`, `spans`, `tagged` | Public reader and payload match clauses |
 | `start`, `seal` | Encoder definitions, with an optional third argument pinning the function index used by the linked machine projection |
+| `assign`, `assign-control` | Four `text::assign` postconditions with an optional function index, then the lowered length limit in the first clause |
 | `header`, `word`, `public` | Frame writer clauses |
 | `span-write`, `text-write`, `write_bytes`, `write_field` | Span, text and payload writer clauses |
 | `header-body`, `word-body` | Ordered stores of the typed frame writer bodies |
 
-The release host in [composition_source.py](../composition_source.py)
+The release host in [norito.py](../../norito.py)
 passes the same typed Core as the machine check. The encoder's two
 definitions use different binders. Payload matches preserve the order of
 the Some and None branches. Public readers compare the actual three-way
@@ -28,8 +29,8 @@ definition of the expected byte.
 
 To replay the fixed regression, pass the archived optimized Norito Core
 to `formal/native/release/signed/test.sh library.core.json [checker]` from
-the repository root. The test compares 15 original Lean outputs, rejects
-25 malformed variants and checks six changed terms. Set
+the repository root. The test compares 17 original Lean outputs, rejects
+39 malformed variants and checks six changed terms. Set
 `SIGNED_CHECK_LEAN=1` with Lean 4.30 on the path to prove the original
 store effect and the disagreement after changing the first magic byte.
 Without a prebuilt checker, set `KAMOTSU` to a compiler with this checkout's

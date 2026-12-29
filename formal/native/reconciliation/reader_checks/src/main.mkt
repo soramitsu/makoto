@@ -1,0 +1,329 @@
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::json_value::signed;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::bytes::find;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::json::is_value;
+use std::json_text::compact;
+use std::json_string::encode;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::source_text::replace_unique;
+use std::source_text::replace_all;
+
+fn fail(reason: &[u8]) -> Option<Vec<u8>> uses io
+    ensures result == None
+{
+    eprint_bytes(&reason);
+    eprint_bytes(b"\n");
+    None
+}
+
+// The observer compares these reference definitions against the emitted
+// C using the independent, capture-avoiding token comparison.
+fn zeros() -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"void zZeros(lbits *zcbz31, sail_int zn) {\n");
+    put(&mut out,b"  __label__ end_function_1, end_block_exception_2, end_function_3;\n");
+    put(&mut out,b"  zeros((*(&zcbz31)), zn);\n");
+    put(&mut out,b"  end_function_1: ; goto end_function_3;\n");
+    put(&mut out,b"  end_block_exception_2: ; goto end_function_3;\n");
+    put(&mut out,b"  end_function_3: ;\n}");
+    finish(out)
+}
+
+fn fp16() -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"bool zHaveFP16Ext(unit zgsz31) {\n");
+    put(&mut out,b"  __label__ end_function_1, end_block_exception_2;\n");
+    put(&mut out,b"  bool zcbz31;\n  zcbz31 = true;\n  end_function_1: ;\n");
+    put(&mut out,b"  return zcbz31;\n  end_block_exception_2: ;\n  return false;\n}");
+    finish(out)
+}
+
+fn unit_header() -> Option<Vec<u8>> uses alloc {
+    copy(b"\n#define UNIT 0\n")
+}
+
+fn undefined() -> Option<Vec<u8>> uses alloc {
+    copy(b"\nvoid undefined_int(sail_int *rop, const int n)\n{\n  mpz_set_ui(*rop, (uint64_t) n);\n}\n")
+}
+
+fn bits() -> Option<Vec<u8>> uses alloc {
+    copy(b"\nvoid zeros(lbits *rop, const sail_int op)\n{\n  rop->len = mpz_get_ui(op);\n  mpz_set_ui(*rop->bits, 0);\n}\n")
+}
+
+fn runtime(implementation: &[u8], header: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let macro = unit_header()?;
+    let initialize = undefined()?;
+    let zero = bits()?;
+    if find(&header,&macro,0) == header.len() || find(&implementation,&initialize,0) == implementation.len() ||
+       find(&implementation,&zero,0) == implementation.len() { return fail(b"changed runtime constants"); }
+    copy(b"ok")
+}
+
+fn references() -> Option<Vec<u8>> uses alloc {
+    let a = zeros()?;
+    let b = fp16()?;
+    let c = undefined()?;
+    let d = bits()?;
+    let e = unit_header()?;
+    let runtime_text = concat(&c,&d)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    let x = encode(&a)?;
+    put(&mut out,&x);
+    put(&mut out,b",");
+    let y = encode(&b)?;
+    put(&mut out,&y);
+    put(&mut out,b",");
+    let z = encode(&runtime_text)?;
+    put(&mut out,&z);
+    put(&mut out,b",");
+    let h = encode(&e)?;
+    put(&mut out,&h);
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn width_probe(width: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[\"function decode_probe (x) = { execute_probe(SignExtend(0b000000000000, 64)) }\",");
+    put(&mut out,b"\"unit zdecode_probe(uint64_t x) {\\n          RECREATE(lbits)(&zghz1);\\n");
+    put(&mut out,b"          zZeros(&zghz1, ");
+    put(&mut out,&width);
+    put(&mut out,b");\\n          RECREATE(lbits)(&zghz2);\\n");
+    put(&mut out,b"          sign_extend(&zghz2, zghz1, INT64_C(64));\\n");
+    put(&mut out,b"          return zexecute_probe(zghz2);\\n        }\",[[0,4]],[12]]");
+    finish(out)
+}
+
+fn fp_probe(arg: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[\"function decode_probe (other) = { execute_probe(1) }\",");
+    put(&mut out,b"\"unit zdecode_probe(uint64_t other) { return zexecute_probe(zHaveFP16Ext(");
+    put(&mut out,&arg);
+    put(&mut out,b")); }\",[[0,1]],[1]]");
+    finish(out)
+}
+
+fn primitive_plan() -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[[");
+    for i in 0usize..5 {
+        if i != 0 { put(&mut out,b","); }
+        let trial = if i == 0 { width_probe(b"12")? }
+                    else if i == 1 { fp_probe(b"UNIT")? }
+                    else if i == 2 { width_probe(b"13")? }
+                    else if i == 3 { width_probe(b"x")? }
+                    else { fp_probe(b"other")? };
+        put(&mut out,&trial);
+    }
+    put(&mut out,b"],[[[\"ref\",\"dst\"],[\"var\",\"UNIT\"]],[[\"ref\",\"dst\"]],");
+    put(&mut out,b"[[\"var\",\"UNIT\"]],[[\"ref\",\"dst\"],[\"var\",\"other\"]]],");
+    put(&mut out,b"[[0,\"zeros(\",\"ones(\"],[0,\"goto end_function_\",\"goto end_block_exception_\"],");
+    put(&mut out,b"[1,\" = true;\",\" = false;\"],");
+    put(&mut out,b"[2,\"mpz_set_ui(*rop, (uint64_t) n);\",\"mpz_set_ui(*rop, (uint64_t) n+1);\"],");
+    put(&mut out,b"[2,\"rop->len = mpz_get_ui(op);\",\"rop->len = mpz_get_ui(op)+1;\"],");
+    put(&mut out,b"[3,\"#define UNIT 0\",\"#define UNIT 1\"]]]");
+    finish(out)
+}
+
+fn primitive_checks(doc: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let rows = array_offsets(&doc,0)?;
+    if rows.len() != 3 || !is_value(&doc,rows[0],b"[false,[false],[false],[false],[false]]") {
+        return fail(b"unexpected default primitive scope");
+    }
+    let changed = b"[[true,null],[false],[false],[false],[false],[false],[false]]";
+    if !is_value(&doc,rows[1],&changed) { return fail(b"synthetic primitive edit survived"); }
+    if is_value(&doc,rows[2],b"null") {
+        return copy(b"Checked default scope and six synthetic helper edits.\n");
+    }
+    let live = array_offsets(&doc,rows[2])?;
+    if live.len() != 4 || !is_value(&doc,live[0],&changed) { return fail(b"helper edit survived"); }
+    if !is_value(&doc,live[1],b"[[true,[\"b64\",[\"lit\",0],[\"lit\",12]]],[true,[\"lit\",1]],[false],[false],[false]]") {
+        return fail(b"unexpected primitive interpretation");
+    }
+    if !is_value(&doc,live[2],b"[[[true,0],[false],[false],[false]],{\"dst\":0}]") {
+        return fail(b"unexpected undefined_int interpretation");
+    }
+    if !is_value(&doc,live[3],b"[true,false,true,true,false]") { return fail(b"primitive scope leaked"); }
+    copy(b"Checked both primitive scopes, twelve helper edits and normal and exceptional cleanup.\n")
+}
+
+// Preserve the original source text. Every changed body passes through
+// the normal grammar and the independently compiled decoder checker.
+fn local_declaration(i: usize) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"bool zConditionHolds(uint64_t zcond)\n{\n  ");
+    if i == 0 { put(&mut out,b"bool"); }
+    else if i == 1 { put(&mut out,b"unit"); }
+    else { put(&mut out,b"fbits"); }
+    put(&mut out,b" zgaz33220;\n  return false;\n}");
+    finish(out)
+}
+
+fn damaged(body: &[u8], i: usize) -> Option<Vec<u8>> uses alloc {
+    if i == 0 { return replace_unique(&body,b"unit result;",b"unit result; bool temp; temp = zn;"); }
+    if i == 1 { return replace_unique(&body,b"unit result;",b"unit result; uint64_t temp; temp = (UINT64_MAX + 1);"); }
+    if i == 2 { return replace_unique(&body,b"unit result;",b"unit result; int64_t temp; temp = UINT64_MAX;"); }
+    if i == 3 { return concat(&body,b" x"); }
+    if i == 4 { return replace_unique(&body,b"zn << 2",b"zn << 1"); }
+    if i == 5 { return replace_unique(&body,b"21",b"20"); }
+    if i == 6 { return replace_unique(&body,b"zn << 2",b"zn << 64"); }
+    if i == 7 { return replace_unique(&body,b"return result;",b""); }
+    if i == 8 { return replace_all(&body,b"true",b"false"); }
+    if i == 9 { return replace_unique(&body,b"return result;",b"return INT64_C(1);"); }
+    if i == 10 { return replace_unique(&body,b"result = ",b"goto unknown; result = "); }
+    if i == 11 { return replace_unique(&body,b"result = ",b"for_start_1: ; goto for_start_1; result = "); }
+    if i == 12 { return replace_unique(&body,b"result = ",b"outside = UNIT; result = "); }
+    if i == 13 { return replace_unique(&body,b"return result;",b"return bad;"); }
+    replace_unique(&body,b"zghz2, true",b"zghz3, true")
+}
+
+fn reader_plan(doc: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let fields = array_offsets(&doc,0)?;
+    if fields.len() != 4 { return None; }
+    let body = string(&doc,fields[1])?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    put(&mut out,&doc);
+    put(&mut out,b",[[2,0],[2,1],[2,262144],[2,524287]],[");
+    for i in 0usize..3 {
+        if i != 0 { put(&mut out,b","); }
+        let raw = local_declaration(i)?;
+        let source = encode(&raw)?;
+        put(&mut out,&source);
+    }
+    put(&mut out,b"],[");
+    for i in 0usize..15 {
+        if i != 0 { put(&mut out,b","); }
+        let raw = damaged(&body,i)?;
+        let source = encode(&raw)?;
+        put(&mut out,b"[");
+        put(&mut out,&source);
+        if i < 3 { put(&mut out,b",[2,2]]"); } else { put(&mut out,b",[2,262144]]"); }
+    }
+    put(&mut out,b"],[15,1],[\"lit\",\"#eval 1\"],");
+    put(&mut out,b"[\"{}\",\"[]\",\"{\\\"BodyPlan\\\":\\\"#eval 0\\\"}\",\"{\\\"../outside\\\":\\\"import Std\\\"}\"],");
+    put(&mut out,b"[\"source (69,[2,1]) = some (2,[2,8])\",");
+    put(&mut out,b"\"generated (69,[15,1]) = some (2,[15,4])\",");
+    put(&mut out,b"\"generated (69,[2,524287]) = some (2,[2,4])\"],");
+    put(&mut out,b"[[0,\"def request\"],[0,\"def source69\"],[1,\"theorem pair14\"],");
+    put(&mut out,b"[1,\"def table35\"],[1,\"theorem agreement\"],[1,\"theorem covered\"],[1,\"theorem last\"]]]");
+    finish(out)
+}
+
+// Four edge inputs, each observed once in Sail and once in generated C.
+fn arguments(doc: &[u8], pos: usize) -> Option<bool> uses alloc {
+    let rows = array_offsets(&doc,pos)?;
+    if rows.len() != 8 { return Some(false); }
+    let results = [0u64,4,18446744073708503040,18446744073709551612];
+    for i in 0usize..8 {
+        if i >= rows.len() { return None; }
+        let row = array_offsets(&doc,rows[i])?;
+        if row.len() != 2 || !is_value(&doc,row[0],b"\"execute_aarch64_instrs_branch_conditional_cond\"") {
+            return Some(false);
+        }
+        let args = array_offsets(&doc,row[1])?;
+        if i/2 >= 4 || args.len() != 2 || unsigned(&doc,args[0]) != Some(2) ||
+           unsigned(&doc,args[1]) != Some(results[i/2]) { return Some(false); }
+    }
+    Some(true)
+}
+
+fn reason(i: usize) -> Option<Vec<u8>> uses alloc {
+    if i < 3 { return copy(b"declaration zgaz33220"); }
+    if i < 6 { return copy(b"write to temp"); }
+    if i < 20 { return copy(b""); }
+    if i == 20 { return copy(b"ambiguous"); }
+    if i == 21 { return copy(b"shadowed"); }
+    if i%2 == 0 { return copy(b"different body sources"); }
+    copy(b"different effect proofs")
+}
+
+fn rejections(doc: &[u8], pos: usize) -> Option<bool> uses alloc {
+    let observations = array_offsets(&doc,pos)?;
+    if observations.len() != 30 { return Some(false); }
+    for i in 0usize..30 {
+        if i >= observations.len() { return None; }
+        let expected = reason(i)?;
+        let text = string(&doc,observations[i])?;
+        if text.len() == 0 || (expected.len() > 0 && find(&text,&expected,0) == text.len()) {
+            return Some(false);
+        }
+    }
+    Some(true)
+}
+
+fn kernel(doc: &[u8], pos: usize) -> Option<bool> uses alloc {
+    let observations = array_offsets(&doc,pos)?;
+    if observations.len() != 3 { return Some(false); }
+    for i in 0usize..3 {
+        if i >= observations.len() { return None; }
+        let row = array_offsets(&doc,observations[i])?;
+        if row.len() != 2 || signed(&doc,row[0])? == 0 { return Some(false); }
+        let text = string(&doc,row[1])?;
+        if find(&text,b"Tactic `decide` proved that the proposition",0) == text.len() { return Some(false); }
+    }
+    Some(true)
+}
+
+fn archive(doc: &[u8], pos: usize) -> Option<bool> uses alloc {
+    let data = array_offsets(&doc,pos)?;
+    if data.len() != 3 || unsigned(&doc,data[0]) != Some(809) { return Some(false); }
+    let problem = string(&doc,data[2])?;
+    if find(&problem,b"shadowed",0) == problem.len() { return Some(false); }
+    let changes = array_offsets(&doc,data[1])?;
+    if changes.len() != 7 { return Some(false); }
+    for i in 0usize..7 {
+        if i >= changes.len() { return None; }
+        let message = string(&doc,changes[i])?;
+        if message.len() == 0 { return Some(false); }
+    }
+    Some(true)
+}
+
+fn reader_checks(doc: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let rows = array_offsets(&doc,0)?;
+    if rows.len() != 5 || arguments(&doc,rows[0]) != Some(true) { return fail(b"changed decoder arguments"); }
+    if rejections(&doc,rows[1]) != Some(true) { return fail(b"unexpected decoder rejection"); }
+    if !is_value(&doc,rows[2],b"[true,true,true]") { return fail(b"accepted invalid source file"); }
+    let mut out = writer();
+    put(&mut out,b"Checked four signed offsets, 30 reader rejections and three file controls.\n");
+    if !is_value(&doc,rows[3],b"null") {
+        if kernel(&doc,rows[3]) != Some(true) { return fail(b"unexpected kernel verdict"); }
+        put(&mut out,b"Checked six Lean examples and three false propositions.\n");
+    }
+    if !is_value(&doc,rows[4],b"null") {
+        if archive(&doc,rows[4]) != Some(true) { return fail(b"unexpected body archive"); }
+        put(&mut out,b"Checked 809 archived modules, seven byte edits and a shadowed module.\n");
+    }
+    finish(out)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"references") { return references(); }
+    if equal(&mode,b"primitive-plan") { return primitive_plan(); }
+    let raw = read_argument(2,8388608)?;
+    if equal(&mode,b"runtime") {
+        let header = read_argument(3,8388608)?;
+        return runtime(&raw,&header);
+    }
+    let data = compact(&raw)?;
+    if equal(&mode,b"reader-plan") { return reader_plan(&data); }
+    if equal(&mode,b"reader") { return reader_checks(&data); }
+    if equal(&mode,b"primitives") { return primitive_checks(&data); }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() { Some(data) => { print_bytes(&data); 0 }, None => 1, }
+}

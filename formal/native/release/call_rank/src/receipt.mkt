@@ -1,0 +1,155 @@
+use std::bytes::equal;
+use std::bytes::find;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json::end;
+use std::json::is_value;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::json_string::encode;
+use std::json_object::checked;
+use std::json_order::sorted_ascii;
+use std::json_text::indented;
+use std::sha256::hex;
+
+fn hash(out: &mut Writer, bytes: &[u8]) uses alloc {
+    let digest = hex(&bytes);
+    put(&mut out, b"\"");
+    put(&mut out, &digest);
+    put(&mut out, b"\"");
+}
+
+pub fn inventory(paths: &[u8]) -> Option<Vec<u8>> {
+    if paths.len() == 0 { return None; }
+    let mut p = 0usize;
+    let mut out = writer();
+    put(&mut out, b"{");
+    while p < paths.len()
+        decreases paths.len() - p
+    {
+        let stop = find(&paths, b"\0", p);
+        if stop <= p || stop >= paths.len() || paths[p] == 47 { return None; }
+        let name = encode(&paths[p..stop])?;
+        let file = match std::fs::read(&paths[p..stop], 67108864) {
+            Ok(data) => data,
+            Err(_) => { return None; },
+        };
+        if p != 0 { put(&mut out, b","); }
+        put(&mut out, &name);
+        put(&mut out, b":");
+        hash(&mut out, &file);
+        p = stop + 1;
+    }
+    put(&mut out, b"}");
+    let data = finish(out)?;
+    sorted_ascii(&data)
+}
+
+fn verifier_base(evidence: &[u8], image: &[u8], expected: u64) -> Option<Vec<u8>> uses alloc {
+    let bundle = checked(&evidence)?;
+    let id = string(&bundle, field(&bundle, 0, b"image_sha256"))?;
+    let rows = array_offsets(&bundle, field(&bundle, 0, b"objects"))?;
+    if !equal(&id, &image) || rows.len() == 0 || rows.len() as u64 != expected { return None; }
+    let mut base: Vec<u8> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let text = string(&bundle, rows[i])?;
+        let object = checked(&text)?;
+        let b = string(&object, field(&object, 0, b"base"))?;
+        if b.len() == 0 || (i > 0 && !equal(&b, &base)) { return None; }
+        if i == 0 { base = b; }
+    }
+    encode(&base)
+}
+
+fn command(out: &mut Writer, root: &[u8]) uses alloc {
+    put(&mut out, b"[\"sh\",\"");
+    put(&mut out, &root);
+    put(&mut out, b"/formal/native/release/call_graph.sh\",");
+}
+
+fn paths(out: &mut Writer, request: &[u8], sources: &[u8]) -> Option<()> uses alloc {
+    let args = checked(&request)?;
+    let root = field(&args, 0, b"root");
+    let file = field(&args, 0, b"image");
+    let output = field(&args, 0, b"out");
+    let mode = field(&args, 0, b"mode");
+    if !is_value(&args, mode, b"\"produce\"") && !is_value(&args, mode, b"\"replay\"") {
+        return None;
+    }
+    let name = string(&args, file)?;
+    let cwd = string(&args, root)?;
+    let folder = string(&args, output)?;
+    if name.len() == 0 || cwd.len() == 0 || folder.len() == 0 { return None; }
+    let r = end(&args, root);
+    let q = end(&args, output);
+    if r > args.len() || q > args.len() || root >= r || output >= q
+        || r-root < 2 || q-output < 2 { return None; }
+    put(&mut out, b",\"mode\":");
+    put_json(&mut out, &args, mode)?;
+    put(&mut out, b",\"reproduce\":{\"cwd\":");
+    put_json(&mut out, &args, root)?;
+    put(&mut out, b",\"produce\":");
+    command(&mut out, &args[root+1..r-1]);
+    put_json(&mut out, &args, file)?;
+    put(&mut out, b",");
+    put_json(&mut out, &args, output)?;
+    put(&mut out, b"],\"replay\":");
+    command(&mut out, &args[root+1..r-1]);
+    put_json(&mut out, &args, file)?;
+    put(&mut out, b",");
+    put(&mut out, &args[output..q-1]);
+    put(&mut out, b"/replay\",\"--replay\",");
+    put(&mut out, &args[output..q-1]);
+    put(&mut out, b"/call-graph.a2.json\",\"--expect-sources\",");
+    hash(&mut out, &sources);
+    put(&mut out, b"],\"branches\":");
+    command(&mut out, &args[root+1..r-1]);
+    put(&mut out, b"\"--branches\",");
+    put_json(&mut out, &args, file)?;
+    put(&mut out, b"],\"mutations\":");
+    command(&mut out, &args[root+1..r-1]);
+    put(&mut out, b"\"--mutations\",");
+    put_json(&mut out, &args, file)?;
+    put(&mut out, b"]}");
+    Some(())
+}
+
+pub fn report(image: &[u8], summary: &[u8], evidence: &[u8], branch: &[u8], edits: &[u8],
+              before: &[u8], after: &[u8], request: &[u8]) -> Option<Vec<u8>> {
+    if image.len() == 0 || evidence.len() == 0 || !equal(&before, &after) { return None; }
+    let data = checked(&summary)?;
+    let digest = hex(&image);
+    let image_id = string(&data, field(&data, 0, b"image_sha256"))?;
+    if !equal(&digest, &image_id) || data.len() < 3 || data[0] != 123 || data[data.len()-1] != 125 {
+        return None;
+    }
+    let count = unsigned(&data, field(&data, 0, b"objects"))?;
+    let base = verifier_base(&evidence, &digest, count)?;
+    let branches = checked(&branch)?;
+    let mutations = checked(&edits)?;
+    let mut out = writer();
+    put(&mut out, &data[0..data.len()-1]);
+    put(&mut out, b",\"unconditional_branches\":");
+    put_json(&mut out, &branches, field(&branches, 0, b"result"))?;
+    put(&mut out, b",\"rejected_word_mutations\":");
+    put_json(&mut out, &mutations, field(&mutations, 0, b"result"))?;
+    put(&mut out, b",\"base\":");
+    put(&mut out, &base);
+    put(&mut out, b",\"bundle_sha256\":");
+    hash(&mut out, &evidence);
+    put(&mut out, b",\"verification_sources\":");
+    put(&mut out, &before);
+    put(&mut out, b",\"verification_sources_sha256\":");
+    hash(&mut out, &before);
+    paths(&mut out, &request, &before)?;
+    put(&mut out, b"}");
+    let text = finish(out)?;
+    let sorted = sorted_ascii(&text)?;
+    indented(&sorted, 2)
+}

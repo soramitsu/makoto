@@ -1,0 +1,63 @@
+import CoreVCEntryRelease
+import CoreVCNativeIdentified
+
+namespace Makoto.S1.CoreVC.Native.Entry.Sample
+open Bridge Verify NativeProof EvidenceReplay Windows SHA256 Example Example.Verified
+open Makoto.S1.CoreVC.Loop.Count
+set_option autoImplicit false
+set_option maxRecDepth 131072
+set_option maxHeartbeats 100000000
+
+def octs : Octets := @0@
+def tree : CoreJson.J := @1@
+def ledger : Octets := @2@
+def decodedLedger : CoreJson.J := @3@
+def index : Published.Index := {Example.Verified.header with core := @4@}
+def release : Published.Package := ⟨octs,ledger,files⟩
+def actual : Schema.Program :=
+  (Schema.decode tree).getD ⟨"",[],[],[],[],[],[],[],none⟩
+def caller := (actual.fns[6]?).get (by core_refl)
+def cmds := (program caller).get (by core_refl)
+def count := (actual.fns[5]?).get (by core_refl)
+def decl := (body count).get (by core_refl)
+def payload := frame "core" octs
+
+theorem core_read : Verify.parse 256 octs = some tree := by core_refl
+theorem bytes : CoreBytes.encode 256 tree = some (packBytes octs) := by decide +kernel
+theorem projected : CoreBytes.Projected (packBytes octs) Schema.decode actual :=
+  ⟨256,tree,bytes,by core_refl⟩
+theorem doc_read : Verify.parse 256 ledger = some decodedLedger := by core_refl
+theorem canonical : CoreBytes.encode 256 decodedLedger = some (packBytes ledger) := by decide +kernel
+theorem fields : Published.decode decodedLedger = some index := by core_refl
+theorem genesis : Identity.labels decodedLedger = some refs := by core_refl
+theorem first_half : chain SHA256.initial ((pad payload).take (64*64)) = boundary := by
+  rw [show (pad payload).take (64*64) = (pad coreFrame).take (64*64) by decide +kernel]
+  exact front
+theorem second_half : SHA256.output (chain boundary ((pad payload).drop (64*64))) = index.core :=
+  by decide +kernel
+theorem core_identity : tagged "core" octs = some index.core :=
+  SHA256.split (xs := payload) (n := 64) (by decide +kernel) (by decide +kernel) first_half second_half
+
+theorem same_goals :
+    (Auto.mode (table actual 6 caller)).goals (table actual 6 caller) 32 = some observed.goals :=
+  by core_refl
+theorem correct_inventory : Entry.inventory actual 6 caller observed.goals = true := by
+  apply mode_iff.mpr
+  refine ⟨same_goals,?_⟩
+  decide +kernel
+theorem valid_receipts : series kernel index.base observed.goals packet.receipts suggestions = true :=
+  @5@
+theorem authenticated : Entry.check kernel preludeBytes release = true := by
+  refine Entry.check_iff.mpr ⟨decodedLedger,index,refs,tree,actual,6,caller,cmds,
+    observed.goals,packet.receipts,suggestions,doc_read,fields,genesis,core_read,?_,?_,?_,?_,?_,
+    same_goals,assigned,selected,canonical,bytes,exact_names,
+    ⟨core_identity,definitions_hash,prelude_hash,all_goals,base_hash,all_files⟩,?_,?_,
+    correct_inventory,valid_receipts⟩ <;> core_refl
+theorem verified : Entry.Correct actual :=
+  (Entry.total authenticated).2 actual projected
+
+#print axioms core_identity
+#print axioms same_goals
+#print axioms authenticated
+#print axioms verified
+end Makoto.S1.CoreVC.Native.Entry.Sample

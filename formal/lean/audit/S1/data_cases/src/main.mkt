@@ -232,7 +232,7 @@ fn candidate(source: &[u8], theorem: &[u8]) -> Option<bool> uses io, alloc {
     Some(true)
 }
 
-fn layout(cfg: &[u8], family: &[u8]) -> Option<bool> uses alloc {
+fn layout(cfg: &[u8], family: &[u8], raw: &[u8]) -> Option<bool> uses alloc {
     let value = string(&cfg, field(&cfg, 0, b"family"))?;
     if !equal(&family, &value) { return None; }
     let modules = count(&cfg, field(&cfg, 0, b"modules"))?;
@@ -242,7 +242,13 @@ fn layout(cfg: &[u8], family: &[u8]) -> Option<bool> uses alloc {
     let batches = unsigned(&cfg, field(&cfg, 0, b"batches"))?;
     if observations != 4 { return None; }
     if equal(&family, b"values") { return Some(modules == 13 && proofs == 15 && runs == 4 && batches == 100); }
-    if equal(&family, b"loans") { return Some(modules == 4 && proofs == 15 && runs == 4 && batches == 60); }
+    if equal(&family, b"loans") {
+        // Only the archived plan predating ConstantType has fifteen
+        // controls. Removing that control from the current plan must fail.
+        let digest = hex(&raw);
+        let prior = proofs == 15 && equal(&digest,b"8a832bfa595d48f0b2e93e22bc6ec2cf254e5fd8c702b3d611aa11148a07bb98");
+        return Some(modules == 4 && (proofs == 16 || prior) && runs == 4 && batches == 60);
+    }
     if equal(&family, b"slices") { return Some(modules == 3 && proofs == 7 && runs == 6 && batches == 100); }
     Some(equal(&family, b"vectors") && modules == 3 && proofs == 12 && runs == 6 && batches == 80)
 }
@@ -371,7 +377,7 @@ fn run() -> Option<bool> uses io, alloc, env, fs {
     }
     let plans = compact(&raw)?;
     let cfg = token(&plans, field(&plans, 0, &family))?;
-    if !layout(&cfg, &family)? { return None; }
+    if !layout(&cfg, &family, &raw)? { return None; }
     if equal(&mode, b"plan") { print_bytes(&cfg); return Some(true); }
     let label = argument(4)?;
     let data = input(5)?;

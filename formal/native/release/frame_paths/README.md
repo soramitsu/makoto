@@ -23,8 +23,8 @@ backward call. It also checks malformed observations.
 ```sh
 release=formal/native/release
 sh "$release/frame_paths/test.sh"
-python3 -B "$release/control_bounds.py" --image "$IMAGE" --core "$CORE" --out "$work/bounds"
-python3 -B "$release/crc64_progress.py" --image "$IMAGE" --core "$CORE" --out "$work/crc64"
+sh "$release/control_bounds.sh" --image "$IMAGE" --core "$CORE" --out "$work/bounds"
+sh "$release/crc64_progress.sh" --image "$IMAGE" --core "$CORE" --out "$work/crc64"
 python3 -B "$release/link_slot_memory_header.py" --progress "$work/bounds" \
     "$IMAGE" "$CORE" "$work/header"
 for name in write_frame seal_frame
@@ -60,3 +60,69 @@ python3 -B "$release/frame_seal_progress.py" --entry domains \
 On the same image all 29 Core calls in the seven fixtures were reached.
 They contributed 141 private slots. The standalone test exercises the
 older five-fixture layout with one reached and one unreachable call.
+
+## Bounded header reader
+
+The [reader renderer](src/bounded.mkt) checks the instruction coverage,
+the two calls to the word reader at byte offsets 23 and 31 and the
+default wrapper target. It selects the live symbolic assignments and
+generates the refinement and linked progress modules. The
+[observer](../link_slot_memory_header.py) checks the Core layout and
+records the returned tag at the exact size limit for both the inclusive
+comparison and its strict control.
+
+```sh
+python3 -B "$release/link_slot_memory_header.py" --streaming "$work/bounds" \
+    "$IMAGE" "$CORE" "$work/streaming"
+```
+
+On the same library, 28 symbolic path guards cover all 149 instructions.
+The user-supplied maximum is an inclusive 64-bit value. The default
+wrapper supplies 67,108,864. The equality control uses size and limit
+three and checks that only the inclusive comparison accepts.
+
+## Public frame calls
+
+The [transfer renderer](src/transfers.mkt) walks the instruction words
+and matches the observed call sites to the frame entries, private stack
+records and Darwin imports. It checks the default reader wrapper when
+present. The [observer](../frame_seal_progress.py) supplies the loan
+propositions from its symbolic executions, including separate plain and
+padded cases for the header writer. Replay regenerates each module and
+checks the corresponding SAT instance before using a recorded proof.
+
+```sh
+python3 -B "$release/frame_seal_progress.py" --entry public \
+    "$IMAGE" "$CORE" "$work/public"
+python3 -B "$release/frame_seal_progress.py" --entry public --replay "$work/public" \
+    "$IMAGE" "$CORE" "$work/public-replay"
+```
+
+The five public bodies on this library produce six domain proofs, plus a
+proof for the default wrapper. The inventory records all ten internal
+calls, including one unreachable word write in the header. The three
+Darwin calls consist of a reached `_bzero` and two unreachable copies,
+`_memcpy` and `_memmove`. The standalone test also exercises the older
+nine-call layout without the wrapper.
+
+## Public frame writers
+
+The [writer renderer](src/writers.mkt) connects each observed guard to
+its assignment, selects the live terms and emits the [partition](Partition.lean.inc)
+and [return theorem](NativeWriter.lean.inc). Each call must match its
+instruction word and callee. The environment lists callee addresses in
+ascending order, while each path retains its original execution order.
+The linked library above has six seal paths and seven write paths. Each
+writer calls three distinct callees across its paths.
+
+Replay both partitions from the archives created above with the following
+commands.
+
+```sh
+for name in seal_frame write_frame
+do
+    python3 -B "$release/frame_seal_progress.py" --entry "$name" \
+        --replay-arguments "$work/$name/arguments" "$IMAGE" "$CORE" \
+        "$work/$name-replay" "$work/header" "$work/bounds" "$work/crc64"
+done
+```

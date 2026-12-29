@@ -1,0 +1,156 @@
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::occurrences;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::source_text::replace_unique;
+
+fn name(i: usize) -> Option<Vec<u8>> uses alloc {
+    if i == 0 { return copy(b"zAArch32_ExceptionClass"); }
+    if i == 1 { return copy(b"zAArch64_ExceptionClass"); }
+    if i == 2 { return copy(b"zNextInstrAddr"); }
+    None
+}
+
+fn body(model: &[u8], symbol: &[u8]) -> Option<[usize;2]> uses alloc {
+    let head = std::bytes::concat(b"\nvoid ",&symbol)?;
+    let marker = std::bytes::concat(&head,b"(")?;
+    let mut cursor = 0usize;
+    let mut start = 0usize;
+    while cursor < model.len()
+        decreases model.len()-cursor
+    {
+        let found = find(&model,&marker,cursor);
+        if found >= model.len() { break; }
+        if found < cursor { return None; }
+        cursor = found+1;
+        let b = find(&model,b"\n",cursor);
+        if b >= model.len() { return None; }
+        if model.len()-b >= 3 && equal(&model[b..b+3],b"\n{\n") {
+            if start != 0 { return None; }
+            start = cursor;
+        }
+    }
+    if start == 0 || start >= model.len() { return None; }
+    let stop = find(&model,b"\n}\n",start);
+    if stop < start || stop >= model.len() || model.len()-stop < 3 { return None; }
+    for i in start..stop+3 {
+        if i >= model.len() || model[i] > 127 || model[i] == 0 { return None; }
+    }
+    Some([start,stop+3])
+}
+
+fn rewrite(raw: &[u8], before: &[u8], after: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if find(&raw,&after,0) < raw.len() { return None; }
+    let changed = replace_unique(&raw,&before,&after)?;
+    let restored = replace_unique(&changed,&after,&before)?;
+    if !equal(&restored,&raw) { return None; }
+    Some(changed)
+}
+
+fn repair(raw: &[u8], index: usize) -> Option<Vec<u8>> uses alloc {
+    if index == 0 {
+        return rewrite(&raw,b"zgaz35476 = (INT64_C(32) == INT64_C(32));",
+                            b"zgaz35476 = (z__ThisInstrEnc != z__T16);");
+    }
+    if index == 1 {
+        return rewrite(&raw,b"zgaz33275 = (INT64_C(32) == INT64_C(32));",
+                            b"zgaz33275 = (z__ThisInstrEnc != z__T16);");
+    }
+    if index != 2 { return None; }
+    rewrite(&raw,
+        b"      CONVERT_OF(sail_int, mach_int)(&zghz3262525, INT64_C(4));",
+        b"      if (z__ThisInstrEnc == z__T16) {\n        CONVERT_OF(sail_int, mach_int)(&zghz3262525, INT64_C(2));\n      } else {\n        CONVERT_OF(sail_int, mach_int)(&zghz3262525, INT64_C(4));\n      }")
+}
+
+fn identity(out: &mut Writer, symbol: &[u8], raw: &[u8], changed: &[u8]) uses alloc {
+    let before = std::sha256::hex(&raw);
+    let after = std::sha256::hex(&changed);
+    put(&mut out,b"\"");
+    put(&mut out,&symbol);
+    put(&mut out,b"\":{\"edited\":\"");
+    put(&mut out,&after);
+    put(&mut out,b"\",\"original\":\"");
+    put(&mut out,&before);
+    put(&mut out,b"\"}");
+}
+
+// Each per-function diff has its own context boundary. Count preceding
+// lines in both files separately, including the earlier insertions.
+fn patch(out: &mut Writer, model: &[u8], spans: &[[usize;2]], edited: &[Vec<u8>])
+    -> Option<()> uses alloc
+{
+    if spans.len() != 3 || edited.len() != 3 { return None; }
+    let positions = [spans[0][0] as u64,spans[1][0] as u64,spans[2][0] as u64];
+    let order = std::permutation::order_u64(&positions)?;
+    let mut end = 0usize;
+    let mut extra = 0usize;
+    put(&mut out,b"}\n--- a/armv9.c\n+++ b/armv9.c\n");
+    for j in 0usize..order.len() {
+        if j >= order.len() { return None; }
+        let i = order[j];
+        if i >= spans.len() || i >= edited.len() { return None; }
+        let span = spans[i];
+        let a = span[0];
+        let b = span[1];
+        if a < end || a > b || b > model.len() { return None; }
+        let lines = occurrences(&model[0..a],b"\n");
+        if lines > usize::MAX-extra { return None; }
+        let hunks = std::line_diff::unified_hunks(&model[a..b],&edited[i],3,lines,lines+extra)?;
+        put(&mut out,&hunks);
+        let left = occurrences(&model[a..b],b"\n");
+        let right = occurrences(&edited[i],b"\n");
+        if right < left || right-left > usize::MAX-extra { return None; }
+        extra += right-left;
+        end = b;
+    }
+    put(&mut out,b"\x00");
+    end = 0;
+    for j in 0usize..order.len() {
+        if j >= order.len() { return None; }
+        let i = order[j];
+        if i >= spans.len() || i >= edited.len() { return None; }
+        let span = spans[i];
+        let start = span[0];
+        if end > start || start >= model.len() { return None; }
+        put(&mut out,&model[end..start]);
+        put(&mut out,&edited[i]);
+        end = span[1];
+    }
+    if end > model.len() { return None; }
+    put(&mut out,&model[end..model.len()]);
+    Some(())
+}
+
+pub fn inspect(model: &[u8], edit: bool) -> Option<Vec<u8>> {
+    let mut out = writer();
+    let mut spans = [[0usize;2];3];
+    let mut edited: Vec<Vec<u8>> = vec_new();
+    if edit { put(&mut out,b"{"); }
+    for i in 0usize..3 {
+        let symbol = name(i)?;
+        let span = body(&model,&symbol)?;
+        let a = span[0];
+        let b = span[1];
+        if a >= b || b > model.len() { return None; }
+        if edit {
+            spans[i] = span;
+            let changed = repair(&model[a..b],i)?;
+            if i > 0 { put(&mut out,b","); }
+            identity(&mut out,&symbol,&model[a..b],&changed);
+            let room = vec_try_reserve(&mut edited,1);
+            if !room { return None; }
+            vec_push(&mut edited,changed);
+        } else {
+            if i > 0 { put(&mut out,b"\x00"); }
+            put(&mut out,&model[a..b]);
+        }
+    }
+    if edit { patch(&mut out,&model,&spans,&edited)?; }
+    let bytes = finish(out)?;
+    if bytes.len() < 3 { return None; }
+    Some(bytes)
+}

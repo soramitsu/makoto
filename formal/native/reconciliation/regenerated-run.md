@@ -49,16 +49,19 @@ GMP using 64-bit limbs and zlib. The measured environment used Apple Clang
 21.0.0, GMP 6.3.0, Python 3.12.16, pypcode 4.1.0, capstone 5.0.9,
 z3-solver 5.5.0.0 and unicorn 2.1.4. Put the platform compiler first on
 `PATH`. Set `py` to this Python environment and `build` to the completed
-output of [regenerate_sail.py](regenerate_sail.py). Set `snapshot` to the
+output of [regenerate_sail.sh](regenerate_sail.sh). Set `snapshot` to the
 pinned historical `armv9.c.gz` and `runtime0171` to the extracted
-`sail-0.17.1/lib` directory.
+`sail-0.17.1/lib` directory. Check the
+[Makoto branch decoder](regenerated_branches/README.md) with the local
+Kamotsu build before recording either model.
 
 ```sh
 d=formal/native/reconciliation
 e=target/services-02
 work=$(mktemp -d)
 gmp=$(brew --prefix gmp)
-"$py" -OB "$d/regenerated_run_tests.py" -v
+sh "$d/regenerated_branches/test.sh"
+"$py" -OB "$d/regenerated_run.py" --controls
 "$py" -OB "$d/regenerated_run.py" --evidence "$e" --profile snapshot \
   --mode tail --model "$snapshot" --runtime "$runtime0171" \
   --gmp "$gmp" --out "$work/snapshot"
@@ -84,7 +87,7 @@ object. The following commands rebuild it for each run.
 "$py" -OB "$d/regenerated_run.py" --evidence "$e" --profile regenerated \
   --mode continuous --model "$build/arm-v9.4-a/c/armv9.c" \
   --runtime "$build/lib" --gmp "$gmp" --out "$work/continuous"
-"$py" -OB "$d/regenerated_compare.py" --evidence "$e" --archive "$work" \
+"$py" -OB "$d/regenerated_run.py" --compare --evidence "$e" --archive "$work" \
   --out "$work/comparison.json"
 ```
 
@@ -99,7 +102,7 @@ source inputs and executing again is needed to reproduce a native observation.
   --mode tail --archive "$work/snapshot"
 "$py" -OB "$d/regenerated_run.py" --evidence "$e" --profile regenerated \
   --mode tail --archive "$work/regenerated"
-"$py" -OB "$d/regenerated_compare.py" --evidence "$e" --archive "$work" \
+"$py" -OB "$d/regenerated_run.py" --compare --evidence "$e" --archive "$work" \
   --check "$work/comparison.json"
 ```
 
@@ -174,8 +177,10 @@ UNKNOWN as the model does. Taken samples retain their actual local byte.
 The checker compares the result to the branch prediction for the unbroken
 schedule and checks the partition against the pinned Lean source.
 
-[regenerated_compare.py](regenerated_compare.py) checks all four complete
-recordings again and compares the reconstructed streams directly with the
+The runner independently replays all four recordings against the original
+schedule and packets. The [Makoto comparison](regenerated_branches/src/comparison.mkt)
+checks the canonical reports and build inputs, reads the branch files
+again as data and compares the reconstructed streams directly with the
 actual uninterrupted process samples. It checks the taken and two validity bits between
 profiles at every cut, including all independent openings. The comparison
 retains digests for the raw concatenated segmented stream, the uninterrupted

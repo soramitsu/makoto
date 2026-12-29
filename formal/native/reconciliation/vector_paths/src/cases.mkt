@@ -1,0 +1,114 @@
+use std::bytes::equal;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+
+fn item(out: &mut Writer, requests: bool, request: &[u8], answer: &[u8]) uses alloc {
+    if requests { put(&mut out,&request); } else { put(&mut out,&answer); }
+}
+
+// Both linked entry addresses must take exactly one permitted continuation.
+// Unequal high halves are significant even when all low 32 bits agree.
+fn entry(out: &mut Writer, requests: bool) uses alloc {
+    let lengths = [0u64,1,255,256,65535,65536,4294967296,u64::MAX];
+    for link in 0usize..2usize {
+        if link == 0 { item(&mut out,requests,b"[\"link\",\"chain\"]",b"[82,448,8]"); }
+        else { item(&mut out,requests,b",[\"link\",\"slices\"]",b",[82,448,8]"); }
+        for row in 0usize..15usize {
+            let n = if row < 8 { lengths[row] } else { 256u64 };
+            if requests {
+                put(&mut out,b",[\"lengths\"");
+                for j in 0usize..8usize {
+                    put(&mut out,b",");
+                    if row == 7+j && j != 0 { number(&mut out,4294967552); }
+                    else { number(&mut out,n); }
+                }
+                put(&mut out,b"]");
+            } else if row >= 8 || n > 65535 { put(&mut out,b",[]"); }
+            else if n >= 256 { put(&mut out,b",[true]"); }
+            else { put(&mut out,b",[false]"); }
+        }
+    }
+    item(&mut out,requests,b",[\"mutations\",\"chain\"]",b",20");
+    item(&mut out,requests,b",[\"erase\",447,51]",b",\"uninitialized byte at 440\"");
+    item(&mut out,requests,b",[\"damage\",288,42]",b",\"corrupt frame at word 51 (sat)\"");
+    item(&mut out,requests,b",[\"short\",4]",b",\"wrong batch length\"");
+    item(&mut out,requests,b",[\"large\",\"chain\",1048577]",b",\"grouped image\"");
+    item(&mut out,requests,b",[\"large\",\"other\",1048577]",b",\"unknown driver\"");
+    item(&mut out,requests,b",[\"symlink\",\"slices\"]",b",\"grouped image\"");
+}
+
+fn step(out: &mut Writer, requests: bool) uses alloc {
+    item(&mut out,requests,b"[\"coverage\"]",b"[208,156,256,8,32,14,26,400,11]");
+    item(&mut out,requests,b",[\"mutations\"]",b",[13,8]");
+    item(&mut out,requests,b",[\"short\",1]",b",\"wrong vector fragment length\"");
+    item(&mut out,requests,b",[\"long\",4]",b",\"wrong vector fragment length\"");
+    item(&mut out,requests,b",[\"word\",4294967295]",b",\"incomplete ARM64 decoding\"");
+    item(&mut out,requests,b",[\"word\",3573751839]",b",\"unsupported operand-free instruction at 72\"");
+    item(&mut out,requests,b",[\"unknown\"]",b",\"empty group bypass: counterexample check unknown\"");
+    item(&mut out,requests,b",[\"handoff\",10,20,256,42]",b",true");
+    let regs = [1u64,2,3,4,5,6,7,0,28,11,23,19,9,10,22,24];
+    let slots = [64u64,120,128,136,144,232,240,264];
+    for i in 0usize..24usize {
+        if requests {
+            if i < 16 {
+                put(&mut out,b",[\"register\",");
+                number(&mut out,regs[i]);
+            } else {
+                put(&mut out,b",[\"slot\",");
+                number(&mut out,slots[i-16]);
+            }
+            put(&mut out,b"]");
+        } else { put(&mut out,b",false"); }
+    }
+    item(&mut out,requests,b",[\"driver\",\"other\"]",b",\"unknown vector driver\"");
+    item(&mut out,requests,b",[\"source\",\"chain\"]",b",\"different vector source\"");
+    item(&mut out,requests,b",[\"large\",\"slices\",1048577]",b",\"invalid vector image\"");
+}
+
+fn scalar(out: &mut Writer, requests: bool) uses alloc {
+    item(&mut out,requests,b"[\"shape\",29,69]",b"null");
+    let heads = [91u64,957,1012];
+    for i in 0usize..3usize {
+        let pc = heads[i];
+        item(&mut out,requests,b",[\"head\",",b",\"scalar loop bounds or progress at word ");
+        number(&mut out,pc);
+        item(&mut out,requests,b"]",b" (sat)\"");
+        item(&mut out,requests,b",[\"advance\",",b",null");
+        if requests { number(&mut out,pc); put(&mut out,b"]"); }
+        item(&mut out,requests,b",[\"pointer\",",b",\"wrong saved slot or pointer at word ");
+        number(&mut out,pc);
+        item(&mut out,requests,b",4,6]",b" (sat)\"");
+    }
+    // STR X0,[SP,#imm] into saved state or a caller-owned slot.
+    for i in 0usize..2usize {
+        let offset = if i == 0 { 480u64 } else { 640u64 };
+        if requests {
+            put(&mut out,b",[\"store\",91,");
+            number(&mut out,0xf90003e0 | ((offset/8) << 10));
+            put(&mut out,b"]");
+        } else { put(&mut out,b",\"write to caller or saved state\""); }
+    }
+    item(&mut out,requests,b",[\"call\",4295032832,2483028112,555]",b",null");
+    item(&mut out,requests,b",[\"call\",4295032832,2483028112,556]",b",\"scalar call or return address\"");
+    item(&mut out,requests,b",[\"branch\",4295032832,402653183]",b",\"scalar branch outside function\"");
+}
+
+pub fn column(suite: &[u8], requests: bool) -> Option<Vec<u8>> {
+    let mut out = writer();
+    put(&mut out,b"[");
+    if equal(&suite,b"entry") { entry(&mut out,requests); }
+    else if equal(&suite,b"step") { step(&mut out,requests); }
+    else if equal(&suite,b"scalar") { scalar(&mut out,requests); }
+    else if equal(&suite,b"retained") {
+        item(&mut out,requests,b"[\"chain\"],[\"slices\"]",
+             b"[1527,1055,472,18,55,49],[1527,1055,472,18,55,49]");
+    }
+    else { return None; }
+    put(&mut out,b"]");
+    let data = finish(out)?;
+    if data.len() <= 2 { return None; }
+    Some(data)
+}

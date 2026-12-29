@@ -1,0 +1,216 @@
+use storage::join;
+use storage::read;
+use storage::write;
+use storage::document;
+use storage::sorted;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::bytes::ends_with;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json::item;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_members::add;
+use std::json_order::sorted_utf8;
+use std::makoto_digest::v1;
+
+// Rebuild the source set of the profile-3 compiler. In particular a
+// toolchain.json match alone would not notice an edited compiler source.
+fn rust(path: &[u8]) -> bool {
+    if !starts_with(&path,b"crates/") || path.len() <= 7 { return false; }
+    let slash = find(&path,b"/",7);
+    if slash >= path.len() { return false; }
+    let start = slash+1;
+    if equal(&path[start..path.len()],b"Cargo.toml") || equal(&path[start..path.len()],b"build.rs") ||
+        starts_with(&path[start..path.len()],b"src/") { return true; }
+    starts_with(&path,b"crates/makoto-cgen/vendor/mimalloc/") &&
+        (ends_with(&path,b".c") || ends_with(&path,b".h"))
+}
+
+fn lean(path: &[u8]) -> bool {
+    if starts_with(&path,b"formal/lean/") && path.len() >= 12 {
+        if starts_with(&path,b"formal/lean/Makoto/") { return ends_with(&path,b".lean"); }
+        return std::byte_fields::contains_word(
+            b"lean-toolchain lean-toolchain.sha256 Makoto.lean lakefile.toml lake-manifest.json",
+            &path[12..path.len()]);
+    }
+    if starts_with(&path,b"formal/saniwa/") && path.len() >= 14 {
+        if starts_with(&path,b"formal/saniwa/Saniwa/") { return ends_with(&path,b".lean"); }
+        if find(&path,b"/",14) < path.len() { return false; }
+        return ends_with(&path,b".lean") || std::byte_fields::contains_word(
+            b"lakefile.toml lake-manifest.json lean-toolchain",&path[14..path.len()]);
+    }
+    false
+}
+
+fn library(path: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if !starts_with(&path,b"std/") || !ends_with(&path,b".mkt") || path.len() < 5 { return Some(vec_new()); }
+    let name = std::path::file_name(&path)?;
+    let flat = concat(b"std/",&name)?;
+    if equal(&path,&flat) { return Some(flat); }
+    let folders = b"std/text/src/ std/collections/src/ std/uint/src/ std/bigint/src/";
+    if name.len() > path.len() { return None; }
+    if std::byte_fields::contains_word(&folders,&path[0..path.len()-name.len()]) { return Some(flat); }
+    Some(vec_new())
+}
+
+fn names(root: &[u8], files: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let mut fields: Vec<u8> = vec_new();
+    let mut pos = 0usize;
+    while pos < files.len() decreases files.len()-pos {
+        let end = find(&files,b"\0",pos);
+        if pos >= end || end >= files.len() { return None; }
+        let path = copy(&files[pos..end])?;
+        if path.len() == 0 || path[0] == 47 || path[0] == 46 ||
+            find(&path,b"/.",0) < path.len() { return None; }
+        let name = if equal(&path,b"Cargo.toml") || equal(&path,b"Cargo.lock") || rust(&path) || lean(&path) {
+            copy(&path)?
+        } else { library(&path)? };
+        if name.len() > 0 {
+            let file = join(&root,&path)?;
+            let data = match std::file_snapshot::digest(&file,268435456) {
+                Ok(d) => d, Err(_) => { return None; },
+            };
+            add(&mut fields,&name,&data.hash,true)?;
+        }
+        pos = end+1;
+    }
+    let doc = sorted(&fields)?;
+    if field(&doc,0,b"crates/ukehi/src/symex.rs") == doc.len() ||
+        field(&doc,0,b"crates/ukehi/src/scope.rs") == doc.len() ||
+        field(&doc,0,b"crates/kamotsu/src/native_proof/mod.rs") == doc.len() { return None; }
+    Some(doc)
+}
+
+pub fn versioned(root: &[u8], files: &[u8], version: &[u8]) -> Option<Vec<u8>> {
+    if root.len() == 0 || files.len() == 0 { return None; }
+    let doc = names(&root,&files)?;
+    let entries = member_offsets(&doc,0)?;
+    if version.len() == 0 { return None; }
+    let quoted = std::json_string::encode(&version)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        put(&mut out,b"[");
+        put_json(&mut out,&doc,entries[i].key)?;
+        put(&mut out,b",");
+        put_json(&mut out,&doc,entries[i].value)?;
+        put(&mut out,b"],");
+    }
+    put(&mut out,b"[\"rustc\",");
+    put(&mut out,&quoted);
+    put(&mut out,b"]]");
+    finish(out)
+}
+
+pub fn inventory(root: &[u8], files: &[u8], candidate: &[u8]) -> Option<Vec<u8>> {
+    if root.len() == 0 || files.len() == 0 { return None; }
+    let raw = sorted_utf8(&candidate)?;
+    let values = array_offsets(&raw,0)?;
+    if values.len() == 0 { return None; }
+    let compiler = values[values.len()-1];
+    let version = string(&raw,item(&raw,compiler,1))?;
+    let rebuilt = versioned(&root,&files,&version)?;
+    if !equal(&rebuilt,&candidate) { return None; }
+    Some(rebuilt)
+}
+
+pub fn select(manifest: &[u8], paths: &[u8]) -> Option<Vec<u8>> {
+    if paths.len() == 0 { return None; }
+    let tool = string(&manifest,field(&manifest,field(&manifest,0,b"toolchain"),b"build"))?;
+    let mut found: Vec<u8> = vec_new();
+    let mut pos = 0usize;
+    while pos < paths.len() decreases paths.len()-pos {
+        let end = find(&paths,b"\0",pos);
+        if pos >= end || end >= paths.len() { return None; }
+        let data = match std::file_snapshot::read(&paths[pos..end],16777216) {
+            Ok(bytes) => bytes,
+            Err(_) => { return None; },
+        };
+        let tagged = v1(b"tool",&data)?;
+        if equal(&tagged,&tool) {
+            if found.len() > 0 && !equal(&found,&data) { return None; }
+            found = data;
+        }
+        pos = end+1;
+    }
+    if found.len() == 0 { return None; }
+    Some(found)
+}
+
+pub fn jobs(cache: &[u8], folder: &[u8]) -> Option<Vec<u8>> {
+    if cache.len() == 0 { return None; }
+    let files = std::file_tree::files(&cache,8192,20)?;
+    let mut fields: Vec<u8> = vec_new();
+    for i in 0usize..files.len() {
+        if i >= files.len() { return None; }
+        if equal(&files[i],b"evidence") || ends_with(&files[i],b"/evidence") {
+            let data = read(&cache,&files[i])?;
+            let hash = v1(b"evidence",&data)?;
+            add(&mut fields,&hash,&data,true)?;
+        }
+    }
+    let receipts = sorted(&fields)?;
+    schedule(&cache,&folder,&receipts,false)
+}
+
+pub fn released(directory: &[u8], folder: &[u8]) -> Option<Vec<u8>> {
+    if directory.len() == 0 { return None; }
+    schedule(&directory,&folder,b"{}",true)
+}
+
+fn schedule(directory: &[u8], folder: &[u8], receipts: &[u8], release: bool) -> Option<Vec<u8>> uses alloc,fs {
+    let report = if release { document(&folder,b"ofuda.json")? } else { document(&folder,b"report.json")? };
+    let rows = array_offsets(&report,field(&report,0,b"obligations"))?;
+    if rows.len() == 0 || rows.len() > 4096 || (!release && rows.len() != 18) { return None; }
+    let mut out = writer();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = string(&report,field(&report,rows[i],b"id"))?;
+        if name.len() == 0 || find(&name,b"\n",0) < name.len() ||
+            find(&name,b"\r",0) < name.len() || find(&name,b"\0",0) < name.len() { return None; }
+        let hash = string(&report,field(&report,rows[i],b"evidence"))?;
+        let data = if release {
+            std::makoto_digest::load_v1(b"evidence",&directory,&hash,4194304)?
+        } else { string(&receipts,field(&receipts,0,&hash))? };
+        let num = std::decimal::digits(i as u64)?;
+        let path = concat(&num,b".cert")?;
+        write(&folder,&path,&data)?;
+        put(&mut out,&name);
+        put(&mut out,b"\n");
+    }
+    finish(out)
+}
+
+pub fn trace(raw: &[u8], job: &[u8]) -> Option<Vec<u8>> {
+    if job.len() == 0 { return None; }
+    let doc = std::json_object::checked(&raw)?;
+    let kept = b"[\"id\",\"digest\",\"selector\",\"expected\",\"mixedSource\",\"goal\",\"statement\",\"definitions\",\"branches\",\"weights\",\"calls\"]";
+    let selected = std::json_members::select_fields(&doc,0,&kept)?;
+    let original = std::json_value::encoded(&doc,field(&doc,0,b"kernel"))?;
+    let model = sorted_utf8(&original)?;
+    write(&job,b"kernel",&model)?;
+    sorted_utf8(&selected)
+}
+
+pub fn package(templates: &[u8], name: &[u8], root: &[u8], negative: bool) -> Option<Vec<u8>> {
+    let allowed = if negative { std::byte_fields::contains_word(b"twice product next",&name) }
+        else { std::byte_fields::contains_word(b"product chain steps",&name) };
+    if root.len() == 0 || !allowed { return None; }
+    let config = read(&templates,b"Kamotsu.toml.in")?;
+    let manifest = std::template::render_one(&config,&name)?;
+    let file = if negative { concat(&name,b".false.mkt.in")? } else { concat(&name,b".mkt.in")? };
+    let source = read(&templates,&file)?;
+    write(&root,b"Kamotsu.toml",&manifest)?;
+    write(&root,b"src/main.mkt",&source)?;
+    Some(vec_new())
+}

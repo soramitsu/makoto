@@ -23,6 +23,29 @@ impl TcpStream {
             Err(e) => -4095 <= e && e < 0,
         };
 
+    /// Send from the entire input window. A successful call can transfer
+    /// fewer bytes than requested.
+    pub fn send(&self, data: &[u8], deadline_ms: u64) -> Result<usize, i64>
+        uses net
+        ensures match result {
+            Ok(n) => n <= data.len(),
+            Err(e) => -4095 <= e && e < 0,
+        };
+
+    /// Send the entire input, using the same deadline for every write.
+    /// Return zero on success, -5 for a stalled write, or a negative host
+    /// error. A prefix may already have reached the peer on failure.
+    pub fn send_all(&self, data: &[u8], deadline_ms: u64) -> i64
+        uses net
+        ensures -4095 <= result && result <= 0
+        ensures data.len() == 0 ==> result == 0;
+
+    /// Signal end of input to the peer. The caller can still read from
+    /// the stream and must close the handle.
+    pub fn shutdown_write(&self) -> i64
+        uses net
+        ensures -4095 <= result && result <= 0;
+
     /// Consume the descriptor even if closing reports a negative host status.
     pub fn close(self) -> i64
         uses net
@@ -35,3 +58,10 @@ example TcpStream::recv(TcpStream { handle: 1 }, [0] => [42], 50) admits Ok(1);
 example TcpStream::recv(TcpStream { handle: 1 }, [0] => [42], 50) forbids Ok(2);
 example TcpStream::close(TcpStream { handle: 1 }) admits 0;
 example TcpStream::close(TcpStream { handle: 1 }) forbids 1;
+example TcpStream::send(TcpStream { handle: 1 }, b"ab", 50) admits Ok(1);
+example TcpStream::send(TcpStream { handle: 1 }, b"a", 50) forbids Ok(2);
+example TcpStream::send_all(TcpStream { handle: 1 }, b"ab", 50) admits 0;
+example TcpStream::send_all(TcpStream { handle: 1 }, b"ab", 50) admits -5;
+example TcpStream::send_all(TcpStream { handle: 1 }, b"", 50) forbids -5;
+example TcpStream::shutdown_write(TcpStream { handle: 1 }) admits 0;
+example TcpStream::shutdown_write(TcpStream { handle: 1 }) forbids 1;

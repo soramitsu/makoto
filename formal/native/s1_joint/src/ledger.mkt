@@ -1,0 +1,77 @@
+use std::bytes::equal;
+use std::bytes::find;
+use std::json::field;
+use std::json::count;
+use std::json::item;
+use std::json_value::encoded;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::json_value::same_encoded;
+use std::json_members::add;
+use std::json_members::object;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+
+pub fn issuance(doc: &[u8], start: usize, stop: usize) -> Option<Vec<u8>> {
+    let rows = array_offsets(&doc,field(&doc,0,b"obligations"))?;
+    if start >= stop || stop > rows.len() || stop > 29 { return None; }
+    let mut out = writer();
+    for i in start..stop {
+        if i >= rows.len() { return None; }
+        let id = string(&doc,field(&doc,rows[i],b"id"))?;
+        let digest = string(&doc,field(&doc,rows[i],b"evidence"))?;
+        let name = std::makoto_digest::key(&digest)?;
+        let word = std::byte_fields::word(&id,0)?;
+        if word.start != 0 || word.end != id.len() || find(&id,b"\0",0) < id.len() { return None; }
+        put(&mut out,&name);
+        put(&mut out,b" ");
+        put(&mut out,&id);
+        put(&mut out,b"\n");
+    }
+    finish(out)
+}
+
+pub fn checked(inputs: &[u8], report: &[u8]) -> Option<Vec<u8>> {
+    if inputs.len() == 0 || report.len() == 0 { return None; }
+    if !same_encoded(&inputs,0,&report,field(&report,0,b"inputs")) { return None; }
+    let expected = field(&inputs,0,b"extension");
+    let sources = std::json_value::member_offsets(&inputs,expected)?;
+    let replay = field(&report,0,b"replay");
+    let logs = std::json_value::member_offsets(&report,replay)?;
+    if count(&report,0)? != 3 || logs.len() != sources.len() { return None; }
+    for i in 0usize..logs.len() {
+        if i >= logs.len() || i >= sources.len() { return None; }
+        let name = string(&inputs,sources[i].key)?;
+        let actual = string(&report,logs[i].key)?;
+        if !equal(&name,&actual) || !std::json::is_value(&report,logs[i].value,b"[]") { return None; }
+    }
+    let audit = field(&report,0,b"assumptions");
+    if count(&report,audit)? != 1 { return None; }
+    let msg = string(&report,item(&report,audit,0))?;
+    if !std::bytes::starts_with(&msg,b"Audited ") ||
+       !std::bytes::ends_with(&msg,b" theorem declarations.") { return None; }
+    encoded(&report,0)
+}
+
+pub fn selected(profile: &[u8], comparison: &[u8]) -> Option<Vec<u8>> {
+    if profile.len() == 0 || comparison.len() == 0 { return None; }
+    let names = std::json_members::sorted_keys(&profile)?;
+    let subset = std::json_members::select_fields(&comparison,0,&names)?;
+    let normalized = std::json_file::ordered(&subset,false)?;
+    if !equal(&normalized,&profile) { return None; }
+    encoded(&comparison,0)
+}
+
+pub fn hints(plan: &[u8], variant: &[u8], key: &[u8]) -> Option<Vec<u8>> {
+    if key.len() == 0 { return None; }
+    let cores = encoded(&plan,field(&plan,0,b"core"))?;
+    let last = encoded(&variant,field(&variant,0,&key))?;
+    let hashes = std::json_edit::replace_value(&cores,item(&cores,0,2),&last)?;
+    let digest = encoded(&variant,field(&variant,0,b"ofuda"))?;
+    if count(&hashes,0)? != 3 || count(&digest,0)? != 8 || count(&last,0)? != 8 { return None; }
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"core",&hashes,false)?;
+    add(&mut fields,b"ofuda",&digest,false)?;
+    object(&fields)
+}

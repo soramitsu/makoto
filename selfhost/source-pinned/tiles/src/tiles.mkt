@@ -1,0 +1,49 @@
+pub fn twice(x: u8) -> u16 {
+    2 * (x as u16)
+}
+
+fn limited(x: u8) -> Option<u8>
+    ensures match result {
+        Some(n) => n == value(x) && n <= 15,
+        None => value(x) < 0,
+    }
+{
+    if x < 16 {
+        return Some(x);
+    }
+    None
+}
+
+fn unpack(input: &[u8], out: &mut [u8]) -> Option<Fault>
+    requires input.len() == 2 * out.len()
+    ensures match result {
+        Some(e) => if e.tag == Tag::Bad {
+            e.at < input.len() && complete(input, out, e.at / 2)
+                && forall |j in e.at / 2..out.len()| out[j] == old(out)[j]
+        } else {
+            e.at == input.len() && out == old(out)
+        },
+        None => true,
+    }
+{
+    let mut i: usize = 0;
+    while i < out.len()
+        invariant i <= out.len() && input.len() == 2 * out.len()
+        invariant forall |j in 0..i| out[j] == 16 * value(input[2 * j]) + value(input[2 * j + 1])
+        invariant forall |j in i..out.len()| out[j] == old(out)[j]
+        decreases out.len() - i
+    {
+        let at = 2 * i;
+        let high = match limited(input[at]) {
+            Some(n) => n,
+            None => { return Some(Fault { tag: Tag::Bad, at: at }); }
+        };
+        let low = match limited(input[at + 1]) {
+            Some(n) => n,
+            None => { return Some(Fault { tag: Tag::Bad, at: at + 1 }); }
+        };
+        out[i] = 16 * high + low;
+        i += 1;
+    }
+    None
+}

@@ -1,0 +1,217 @@
+// Match each C call with the corresponding Lean tuple on BOTH sides of
+// the assignment. Only the eight calls are relevant, not tuple unpacking.
+use std::byte_fields::column;
+use std::byte_fields::line;
+use std::byte_fields::normalize_newlines;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::copy;
+use std::decimal::canonical_u64;
+use std::sha256::hex;
+use std::source_text::compact;
+use std::source_text::replace_first;
+use std::source_text::replace_unique;
+use std::source_text::section;
+
+fn tuple(args: &[u8], named: bool) -> Option<Vec<u8>> uses alloc {
+    let fields = compact(&args)?;
+    let mut out = writer();
+    match column(&fields,4,44) { Some(_) => { return None; }, None => {}, }
+    for i in 0usize..4 {
+        let span = column(&fields,i,44)?;
+        let mut start = span.start;
+        if named {
+            if start >= span.end || fields[start] != 118 { return None; }
+            start += 1;
+        }
+        if start >= span.end || canonical_u64(&fields[start..span.end])? > 15 { return None; }
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"v");
+        put(&mut out,&fields[start..span.end]);
+    }
+    finish(out)
+}
+
+fn calls(c: &[u8], key: &[u8], named: bool) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    let mut at = 0usize;
+    let mut count = 0usize;
+    while at < c.len() decreases c.len()-at {
+        let row = line(&c,at)?;
+        at = row.next;
+        let p = find(&c[row.start..row.end],&key,0);
+        if p >= row.end-row.start { continue; }
+        let start = row.start+p;
+        if key.len() >= row.end-start { return None; }
+        let stop = find(&c[start..row.end],b");",key.len());
+        if stop == row.end-start { continue; }
+        if stop < key.len() || stop > row.end-start || count >= 8 { return None; }
+        let args = tuple(&c[start+key.len()..start+stop],named)?;
+        put(&mut out,b"let \xe2\x9f\xa8");
+        put(&mut out,&args);
+        put(&mut out,b"\xe2\x9f\xa9 := f \xe2\x9f\xa8");
+        put(&mut out,&args);
+        put(&mut out,b"\xe2\x9f\xa9\n");
+        count += 1;
+    }
+    if count != 8 { return None; }
+    finish(out)
+}
+
+fn bindings(lean: &[u8], tuples: bool) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    let mut at = 0usize;
+    while at < lean.len() decreases lean.len()-at {
+        let row = line(&lean,at)?;
+        at = row.next;
+        let start = find(&lean[row.start..row.end],b"let ",0);
+        if start >= row.end-row.start { continue; }
+        if tuples && find(&lean[row.start..row.end],b"\xe2\x9f\xa9 := f \xe2\x9f\xa8",0) >= row.end-row.start { continue; }
+        put(&mut out,&lean[row.start+start..row.end]);
+        put(&mut out,b"\n");
+    }
+    finish(out)
+}
+
+fn schedule(c: &[u8], lean: &[u8], argon: bool) -> Option<()> uses alloc {
+    let expected = if argon { calls(&c,b"G(",true)? } else { calls(&c,b"QUARTERROUND(",false)? };
+    let actual = bindings(&lean,true)?;
+    if !equal(&actual,&expected) { return None; }
+    Some(())
+}
+
+fn register(out: &mut Writer, seen: &[bool;4], name: u8) -> Option<()> uses alloc {
+    if name < 97 || name > 100 { return None; }
+    if !seen[(name-97) as usize] { put(&mut out,b"q."); }
+    let byte = [name];
+    put(&mut out,&byte);
+    Some(())
+}
+
+// Authenticate the punctuation of the macro along with the five register
+// positions. Each assignment changes which subsequent reads use q.
+fn update(out: &mut Writer, seen: &mut [bool;4], text: &[u8]) -> Option<()> uses alloc {
+    let pattern = b"x[?] += x[?], x[?] = ROTATE((x[?] ^ x[?]), ";
+    if text.len() <= pattern.len() || pattern.len() != 43 { return None; }
+    for i in 0usize..43 {
+        if pattern[i] == 63 {
+            if text[i] < 97 || text[i] > 100 { return None; }
+        } else if text[i] != pattern[i] { return None; }
+    }
+    let stop = find(&text,b")",43);
+    if stop <= 43 || stop >= text.len() || canonical_u64(&text[43..stop])? >= 32 { return None; }
+    let a = text[2];
+    let d = text[16];
+    if a < 97 || a > 100 || d < 97 || d > 100 { return None; }
+    put(&mut out,b"let ");
+    put(&mut out,&text[2..3]);
+    put(&mut out,b" := ");
+    register(&mut out,&seen,a)?;
+    put(&mut out,b" + ");
+    register(&mut out,&seen,text[10])?;
+    seen[(a-97) as usize] = true;
+    put(&mut out,b"\nlet ");
+    put(&mut out,&text[16..17]);
+    put(&mut out,b" := rot (");
+    register(&mut out,&seen,text[31])?;
+    put(&mut out,b" ^^^ ");
+    register(&mut out,&seen,text[38])?;
+    seen[(d-97) as usize] = true;
+    put(&mut out,b") ");
+    put(&mut out,&text[43..stop]);
+    put(&mut out,b"\n");
+    Some(())
+}
+
+fn quarter(c: &[u8], lean: &[u8]) -> Option<()> uses alloc {
+    let macro = section(&c,b"#define QUARTERROUND",b"static void chacha20_core")?;
+    let mut expected = writer();
+    let mut seen = [false;4];
+    let mut at = 0usize;
+    let mut n = 0usize;
+    while at < macro.len() decreases macro.len()-at {
+        let row = line(&macro,at)?;
+        at = row.next;
+        let p = find(&macro[row.start..row.end],b"x[",0);
+        if p >= row.end-row.start { continue; }
+        if n >= 4 { return None; }
+        update(&mut expected,&mut seen,&macro[row.start+p..row.end])?;
+        n += 1;
+    }
+    let body = section(&lean,b"def quarter",b"def schedule")?;
+    let actual = bindings(&body,false)?;
+    let updates = finish(expected)?;
+    if n != 4 || !equal(&updates,&actual) { return None; }
+    Some(())
+}
+
+fn rounds(c: &[u8], lean: &[u8]) -> Option<()> uses alloc {
+    let pos = find(&lean,b"namespace Provider\n",0);
+    if pos >= lean.len() || find(&c,b"for (i = 20; i > 0; i -= 2)",0) >= c.len() ||
+        find(&lean,b"loop 20 m",pos) >= lean.len() { return None; }
+    quarter(&c,&lean[pos..lean.len()])?;
+    schedule(&c,&lean[pos..lean.len()],false)
+}
+
+fn rejected(c: &[u8], lean: &[u8], before: &[u8], after: &[u8]) -> Option<()> uses alloc {
+    let changed = replace_first(&c,&before,&after)?;
+    match rounds(&changed,&lean) {
+        Some(_) => None,
+        None => Some(()),
+    }
+}
+
+pub fn chacha(c: &[u8], lean: &[u8]) -> Option<Vec<u8>> {
+    if c.len() == 0 || lean.len() == 0 { return None; }
+    let hash = hex(&c);
+    if !equal(&hash,b"6bff8a2e69892124567ebf1ca3905918240d25eae6e1728a514aea6603c2a660") { return None; }
+    let model = normalize_newlines(&lean)?;
+    rounds(&c,&model)?;
+    rejected(&c,&model,b"x[a] += x[b]",b"x[a] += x[c]")?;
+    rejected(&c,&model,b"QUARTERROUND(0, 4, 8, 12);",b"QUARTERROUND(1, 4, 8, 12);")?;
+    rejected(&c,&model,b"i = 20",b"i = 18")?;
+    copy(b"OpenSSL ChaCha20 quarter round, schedule and loop count match Lean. Rejected all three edits.\n")
+}
+
+pub fn guard(host: &[u8]) -> Option<Vec<u8>> {
+    if host.len() < 32 { return None; }
+    let src = normalize_newlines(&host)?;
+    let wrapper = section(&src,b"int64_t mk_os_argon2id(",b"#ifdef MK_BLS")?;
+    let sha = hex(&wrapper);
+    if !equal(&sha,b"dec696738337d68a1b196609ec42ac531cee68167eca75dab5cbe085da34f865") { return None; }
+    section(&wrapper,b"if (cap < 32",b"uint32_t version")
+}
+
+pub fn permutation(macros: &[u8], lean: &[u8]) -> Option<Vec<u8>> {
+    if macros.len() == 0 || lean.len() == 0 { return None; }
+    schedule(&macros,&lean,true)?;
+    copy(b"ok\n")
+}
+
+pub fn probe(c: &[u8], lean: &[u8], host: &[u8], template: &[u8]) -> Option<Vec<u8>> {
+    if c.len() == 0 || host.len() == 0 || lean.len() == 0 || template.len() == 0 { return None; }
+    let hash = hex(&c);
+    if !equal(&hash,b"187071061b26d62d3d4e42e56295ae0beee83780123a4e119e44892d3da28dfd") { return None; }
+    let macros = section(&c,b"#undef G\n",b"#undef PERMUTATION_P_COLUMN")?;
+    let accepted = permutation(&macros,&lean)?;
+    if !equal(&accepted,b"ok\n") { return None; }
+    let wrapper = guard(&host)?;
+    let points = section(&c,b"#define ARGON2_SYNC_POINTS",b"\n")?;
+    let helpers = section(&c,b"static ossl_inline uint64_t rotr64(const uint64_t w, const unsigned int c)\n{",b"static void init_block_value")?;
+    let layout = section(&c,b"memory_blocks = ctx->m_cost;",b"if (initialize(ctx)")?;
+    let mut out = writer();
+    put(&mut out,&points);
+    put(&mut out,b"\n");
+    put(&mut out,&helpers);
+    put(&mut out,b"\n");
+    put(&mut out,&macros);
+    let provider = finish(out)?;
+    let source = normalize_newlines(&template)?;
+    let first = replace_unique(&source,b"/* PROVIDER */",&provider)?;
+    let second = replace_unique(&first,b"/* GUARD */",&wrapper)?;
+    replace_unique(&second,b"/* LAYOUT */",&layout)
+}

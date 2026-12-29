@@ -24,6 +24,7 @@ Usage: sh service.sh AUDIT --work NEW_DIR [--inputs DIR --reviewed DIR] PARENTS
 These audits use compiled fixtures or saved Core instead of --inputs and --reviewed.
   data_box_nested    --checked DIR --compiler MAKOTOC
   host_box           --checked DIR --host DIR --compiler MAKOTOC
+  samples            --compiler MAKOTOC --names NAME ... (emit heap fixtures only)
   task_fork          --tasks DIR --atomic DIR
   stats_composed     --checked DIR
   stats_consumer     --checked DIR [--constructor-run DIR]
@@ -78,6 +79,12 @@ need() {
     : > "$tmp/used.$1"
     cat "$tmp/arg.$1"
 }
+check_args() {
+    for arg in "$tmp"/arg.*; do
+        key=${arg##*.}
+        [ -e "$tmp/used.$key" ] || die "unexpected --$key for $audit"
+    done
+}
 if [ -n "${S1_SERVICE_DRIVER:-}" ]; then
     case $S1_SERVICE_DRIVER in
         /*) driver=$S1_SERVICE_DRIVER;;
@@ -99,12 +106,19 @@ saved=
 case $audit in
     stats_constructor|gate_bundle) corpus_args;;
     host_finite) finite_inputs;;
-    data_box_nested|host_box)
+    data_box_nested|host_box|samples)
         compiler=$(need compiler)
         [ -x "$compiler" ] || die "missing compiler $compiler";;
     stats_consumer)
         if [ -s "$tmp/arg.constructor-run" ]; then saved=$(need constructor-run); fi;;
 esac
+if [ "$audit" = samples ]; then
+    need names > "$tmp/samples"
+    check_args
+    mkdir "$work"
+    while IFS= read -r name; do sample "$name" </dev/null; done < "$tmp/samples"
+    exit 0
+fi
 "$driver" requests "$audit" > "$tmp/requests"
 : > "$tmp/parents"
 : > "$tmp/probes"
@@ -119,10 +133,7 @@ while read -r name probe; do
     inputs=$(need inputs)
     reviewed_input "$name" "$inputs/$name.json" "$inputs/$name.ukehi"
 done < "$tmp/requests"
-for arg in "$tmp"/arg.*; do
-    key=${arg##*.}
-    [ -e "$tmp/used.$key" ] || die "unexpected --$key for $audit"
-done
+check_args
 
 "$driver" plan "$audit" > "$tmp/plan"
 "$driver" audit "$audit" > "$tmp/audit.lean"

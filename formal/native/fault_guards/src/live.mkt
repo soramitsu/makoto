@@ -1,0 +1,296 @@
+use std::bytes::equal;
+use std::bytes::copy;
+use std::bytes::starts_with;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::decimal_words_le;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::decimal::digits;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json_value::encoded;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::json_string::encode;
+use std::template::render_one;
+use std::template::render_two;
+use std::template::render_three;
+use std::little_endian::load32;
+
+fn push(values: &mut Vec<u64>, x: u64) -> Option<()> uses alloc {
+    let ok = vec_try_reserve(&mut values,1);
+    if !ok { return None; }
+    vec_push(&mut values,x);
+    Some(())
+}
+
+pub fn edges(code: &[u8], entry: u64, dest: u64) -> Option<Vec<u64>> {
+    if code.len()%4 != 0 || entry%4 != 0 || code.len() > 67108864 || entry > 0xffffffff { return None; }
+    let mut found: Vec<u64> = vec_new();
+    for i in 0usize..code.len()/4 {
+        if i >= 16777216 { return None; }
+        let offset = 4*i;
+        if offset > code.len() || code.len()-offset < 4 { return None; }
+        let word = load32(&code,offset);
+        if (word & 0xff000010) != 0x54000000 && (word & 0x7e000000) != 0x34000000 { continue; }
+        let bits = (word/32)%524288;
+        let delta = if bits >= 262144 { bits as i64 - 524288 } else { bits as i64 };
+        if delta < -262144 || delta >= 262144 { return None; }
+        let pc = entry + offset as u64;
+        if pc > 0x1ffffffff { return None; }
+        let target = pc as i64 + 4*delta;
+        if target >= 0 && target as u64 == dest {
+            push(&mut found,pc)?;
+        }
+    }
+    Some(found)
+}
+
+pub fn targets(incoming: &[u8]) -> Option<Vec<u64>> {
+    if incoming.len() < 2 { return None; }
+    let indices = array_offsets(&incoming,0)?;
+    let mut values: Vec<u64> = vec_new();
+    let mut last = 0u64;
+    for i in 0usize..indices.len() {
+        if i >= indices.len() { return None; }
+        let pc = unsigned(&incoming,indices[i])?;
+        if i > 0 && pc <= last { return None; }
+        last = pc;
+        push(&mut values,pc)?;
+    }
+    Some(values)
+}
+
+pub fn find_site(core: &[u8], body: usize, site: u64) -> Option<usize> {
+    if body >= core.len() { return None; }
+    let rows = std::json_filter::object_offsets(&core,body)?;
+    let mut kind = core.len();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let p = field(&core,rows[i],b"site");
+        if p >= core.len() || unsigned(&core,p)? != site { continue; }
+        if kind < core.len() { return None; }
+        kind = field(&core,rows[i],b"kind");
+        if kind >= core.len() { return None; }
+    }
+    if kind >= core.len() { return None; }
+    Some(kind)
+}
+
+pub fn exact(core: &[u8], p: usize, expected: &[u8]) -> Option<()> {
+    if p >= core.len() { return None; }
+    let value = encoded(&core,p)?;
+    let actual = std::json_order::sorted_ascii(&value)?;
+    if !equal(&actual,&expected) { return None; }
+    Some(())
+}
+
+fn wanted(core: &[u8], node: usize, plan: &[u8], row: usize, bounds: bool, plus: bool)
+    -> Option<Vec<u8>> uses alloc {
+    let left = unsigned(&plan,field(&plan,row,b"a"))?;
+    let a = digits(left)?;
+    let right = field(&plan,row,b"b");
+    if bounds {
+        let b = digits(unsigned(&plan,right)?)?;
+        let check = field(&core,node,b"BoundsCheck");
+        let slice = render_one(b"{\"local\":@0@,\"proj\":[]}",&a)?;
+        let index = render_one(b"{\"Copy\":@0@}",&b)?;
+        exact(&core,field(&core,check,b"place"),&slice)?;
+        exact(&core,field(&core,check,b"index"),&index)?;
+        return render_two(b"decide (lengths @0@ \xe2\x89\xa4 locals @1@)",&a,&b);
+    }
+    let value = field(&core,field(&core,node,b"Let"),b"rv");
+    let immediate = is_value(&plan,right,b"null");
+    let b = if immediate { copy(b"1")? } else { digits(unsigned(&plan,right)?)? };
+    let rhs = if immediate { copy(b"{\"Const\":{\"Int\":{\"ty\":\"Usize\",\"value\":\"1\"}}}")? }
+              else { render_one(b"{\"Copy\":@0@}",&b)? };
+    let op = if plus { copy(b"Add")? } else { copy(b"Sub")? };
+    let expr = render_three(b"{\"lhs\":{\"Copy\":@0@},\"op\":\"@1@\",\"rhs\":@2@}",&a,&op,&rhs)?;
+    exact(&core,field(&core,value,b"Binary"),&expr)?;
+    let other = if immediate { copy(b"(1 : Word)")? } else { render_one(b"(locals @0@)",&b)? };
+    if plus { return render_two(b"coreOverflow .add (locals @0@).toNat @1@.toNat",&a,&other); }
+    render_two(b"decide (locals @0@ < @1@)",&a,&other)
+}
+
+pub fn destination(d: &[u8], routine: usize, key: &[u8]) -> Option<u64> {
+    if routine >= d.len() { return None; }
+    let pairs = array_offsets(&d,item(&d,routine,5))?;
+    let mut pc = 0u64;
+    let mut seen = false;
+    for i in 0usize..pairs.len() {
+        if i >= pairs.len() { return None; }
+        let name = string(&d,item(&d,pairs[i],0))?;
+        if equal(&name,&key) {
+            if seen { return None; }
+            seen = true;
+            pc = unsigned(&d,item(&d,pairs[i],1))?;
+        }
+    }
+    if !seen { return None; }
+    Some(pc)
+}
+
+fn render_gate(out: &mut Writer, plan: &[u8], gate: usize, words: &[u8], pc: u64, dest: u64,
+           claim: &[u8], bounds: bool, plus: bool) -> Option<()> uses alloc {
+    let ops = array_offsets(&plan,item(&plan,gate,0))?;
+    let test = string(&plan,item(&plan,gate,1))?;
+    let binds = array_offsets(&plan,item(&plan,gate,2))?;
+    let mut w = writer();
+    put(&mut w,b"liveGate ");
+    number(&mut w,pc);
+    put(&mut w,b" ");
+    decimal_words_le(&mut w,&words,true);
+    let exp = finish(w)?;
+    put(&mut out,b"theorem decodedLive");
+    number(&mut out,pc);
+    put(&mut out,b" : ");
+    put(&mut out,&exp);
+    put(&mut out,b" = some ([");
+    for i in 0usize..ops.len() {
+        if i >= ops.len() { return None; }
+        let op = string(&plan,ops[i])?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b".");
+        put(&mut out,&op);
+    }
+    put(&mut out,b"],.");
+    put(&mut out,&test);
+    put(&mut out,b",");
+    number(&mut out,dest);
+    put(&mut out,b") := by decide +kernel\ntheorem live");
+    number(&mut out,pc);
+    put(&mut out,b" (regs locals");
+    if bounds { put(&mut out,b" lengths"); }
+    put(&mut out,b" : Nat \xe2\x86\x92 Word)\n");
+    for i in 0usize..binds.len() {
+        if i >= binds.len() { return None; }
+        let binding = string(&plan,binds[i])?;
+        put(&mut out,b"    (h");
+        number(&mut out,i as u64);
+        put(&mut out,b" : ");
+        put(&mut out,&binding);
+        put(&mut out,b")\n");
+    }
+    put(&mut out,b"    : (");
+    put(&mut out,&exp);
+    put(&mut out,b").map (fun g => liveTaken g.1 g.2.1 regs) = some (");
+    put(&mut out,&claim);
+    put(&mut out,b") := by\n  rw [decodedLive");
+    number(&mut out,pc);
+    put(&mut out,b"]\n  simp only [Option.map_some,Option.some.injEq]\n");
+    if plus { put(&mut out,b"  rw [\xe2\x86\x90sourceAddCarry]\n"); }
+    put(&mut out,b"  simp [liveTaken");
+    if ops.len() > 0 { put(&mut out,b",regStep,assign"); }
+    if starts_with(&test,b"compare") { put(&mut out,b",wordCompare"); }
+    put(&mut out,b", *]\n    <;> (unfold Word at *; first | (apply Bool.eq_iff_iff.mpr; simp; bv_omega) | bv_omega)\n");
+    Some(())
+}
+
+fn branches(out: &mut Writer, lean: &mut Writer, plan: &[u8], rule: usize, entry: u64,
+            code: &[u8], dest: u64, incoming: &[u64], claim: &[u8], bounds: bool, plus: bool)
+    -> Option<()> uses alloc {
+    let gates = array_offsets(&plan,field(&plan,rule,b"gates"))?;
+    let mut direct = edges(&code,entry,dest)?;
+    if gates.len() == 0 { return None; }
+    if direct.len() == 0 {
+        let op = string(&plan,item(&plan,gates[0],1))?;
+        if dest < 4 || !starts_with(&op,b"carry") { return None; }
+        push(&mut direct,dest-4)?;
+    }
+    if direct.len() != gates.len() { return None; }
+    for i in 0usize..gates.len() {
+        if i >= gates.len() || i >= direct.len() { return None; }
+        let gate = gates[i];
+        let pc = direct[i];
+        let ops = array_offsets(&plan,item(&plan,gate,0))?;
+        if ops.len() > 32 || pc < entry || pc-entry > code.len() as u64 { return None; }
+        let test = string(&plan,item(&plan,gate,1))?;
+        let count = ops.len() + if starts_with(&test,b"zero") { 0usize } else { 1usize };
+        if count > 33 || pc-entry < (count*4) as u64 { return None; }
+        let start = pc - (count*4) as u64;
+        if start < entry { return None; }
+        for j in 0usize..count {
+            if j >= 33 || (4*j) as u64 > pc { return None; }
+            if std::u64_set::contains(&incoming,pc-(4*j) as u64) { return None; }
+        }
+        let a = (start-entry) as usize;
+        let b = (pc-entry) as usize;
+        if a > b || b > code.len() || code.len()-b < 4 { return None; }
+        render_gate(&mut lean,&plan,gate,&code[a..b+4],pc,dest,&claim,bounds,plus)?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"{\"theorem\":\"live");
+        number(&mut out,pc);
+        put(&mut out,b"\",\"pc\":");
+        number(&mut out,pc);
+        put(&mut out,b",\"start\":");
+        number(&mut out,start);
+        put(&mut out,b",\"register_binding_predicates\":");
+        put_json(&mut out,&plan,item(&plan,gate,2))?;
+        put(&mut out,b"}");
+    }
+    Some(())
+}
+
+fn emit(out: &mut Writer, core: &[u8], d: &[u8], raw: &[u8], plan: &[u8], rule: usize, incoming: &[u64])
+    -> Option<()> uses alloc {
+    let caller = string(&plan,field(&plan,rule,b"caller"))?;
+    let owner = string(&plan,field(&plan,rule,b"owner"))?;
+    let kind = string(&plan,field(&plan,rule,b"kind"))?;
+    let bounds = equal(&kind,b"bounds");
+    let plus = equal(&kind,b"Add");
+    if !plus && !bounds && !equal(&kind,b"Sub") { return None; }
+    let site = unsigned(&plan,field(&plan,rule,b"site"))?;
+    let routines = field(&d,0,b"functions");
+    let routine = field(&d,routines,&caller);
+    let source = field(&d,routines,&owner);
+    let fid = unsigned(&d,item(&d,source,1))?;
+    let f = item(&core,field(&core,0,b"fns"),fid as usize);
+    let node = find_site(&core,field(&core,f,b"body"),site)?;
+    let claim = wanted(&core,node,&plan,rule,bounds,plus)?;
+    let serial = digits(site)?;
+    let key = if bounds { render_two(b"@0@#s@1@.bounds.1",&owner,&serial)? }
+              else { render_two(b"@0@#s@1@.overflow.1",&owner,&serial)? };
+    let dest = destination(&d,routine,&key)?;
+    let pc = unsigned(&d,item(&d,routine,0))?;
+    let base = unsigned(&d,item(&d,routine,3))? as usize;
+    let size = unsigned(&d,item(&d,routine,4))? as usize;
+    if base > raw.len() || size > raw.len()-base || size < 40 || dest < pc
+        || dest-pc > (size-40) as u64 || dest%4 != 0 { return None; }
+    put(&mut out,b"{\"caller\":");
+    put_json(&mut out,&plan,field(&plan,rule,b"caller"))?;
+    let quoted = encode(&key)?;
+    put(&mut out,b",\"source_sites\":[");
+    put(&mut out,&quoted);
+    put(&mut out,b"],\"diagnostic_pcs\":[");
+    number(&mut out,dest);
+    put(&mut out,b"],\"guards\":[");
+    let mut lean = writer();
+    branches(&mut out,&mut lean,&plan,rule,pc,&raw[base..base+size],dest,&incoming,&claim,bounds,plus)?;
+    put(&mut out,b"],\"domain\":\"At the decoded arithmetic/loop instructions with the listed register-to-source and counter-range bindings.\",\"lean\":");
+    let text = finish(lean)?;
+    let escaped = encode(&text)?;
+    put(&mut out,&escaped);
+    put(&mut out,b"}");
+    Some(())
+}
+
+pub fn generate(core: &[u8], d: &[u8], raw: &[u8], plan: &[u8], incoming: &[u8]) -> Option<Vec<u8>> {
+    if core.len() == 0 || raw.len() == 0 { return None; }
+    let rows = array_offsets(&plan,0)?;
+    if rows.len() != 15 { return None; }
+    let points = targets(&incoming)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        emit(&mut out,&core,&d,&raw,&plan,rows[i],&points)?;
+    }
+    put(&mut out,b"]");
+    finish(out)
+}

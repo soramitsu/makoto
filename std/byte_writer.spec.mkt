@@ -9,9 +9,40 @@ pub fn writer() -> Writer
     uses alloc
     ensures result.ok && result.data.len() == 0;
 
+/// Count bytes written without consuming the buffer.
+/// Return None if a previous write failed.
+pub fn length(out: &Writer) -> Option<usize>
+    ensures match result {
+        Some(n) => out.ok && n == out.data.len(),
+        None => !out.ok,
+    };
+
+example length(Writer { data: [], ok: true }) == Some(0);
+example length(Writer { data: [0, 128, 255], ok: true }) == Some(3);
+example length(Writer { data: [65], ok: true }) != Some(0);
+example length(Writer { data: [65], ok: false }) == None;
+example length(Writer { data: [], ok: false }) != Some(0);
+
 pub fn put(out: &mut Writer, text: &[u8])
     uses alloc
     ensures out.ok ==> old(out).ok && out.data.len() == old(out).data.len() + text.len();
+
+/// Append binary unsigned 64-bit little-endian words. As with put, a
+/// failed writer stays failed and finish returns None.
+pub fn words64_le(out: &mut Writer, words: &[u64])
+    uses alloc
+    ensures out.ok ==> old(out).ok && out.data.len() == old(out).data.len() + 8 * words.len();
+
+example words64_le(Writer { data: [42], ok: true } =>
+    Writer { data: [42,1,2,3,4,5,6,7,8], ok: true }, [0x0807060504030201]);
+example words64_le(Writer { data: [], ok: true } =>
+    Writer { data: [0,0,0,0,0,0,0,0,255,255,255,255,255,255,255,255], ok: true }, [0,u64::MAX]);
+example words64_le(Writer { data: [1], ok: false } =>
+    Writer { data: [1], ok: false }, [42]);
+example words64_le(Writer { data: [1], ok: true } =>
+    Writer { data: [1], ok: true }, []);
+example words64_le(Writer { data: [], ok: true } =>
+    Writer { data: [1], ok: true }, [1]) forbids ();
 
 pub fn number(out: &mut Writer, n: u64)
     uses alloc
@@ -46,6 +77,44 @@ example decimal_bytes(Writer { data: [], ok: true } => Writer { data: [91,54,53,
 example decimal_bytes(Writer { data: [35], ok: false } => Writer { data: [35], ok: false }, [1], true);
 example decimal_bytes(Writer { data: [], ok: true } =>
     Writer { data: [91,49,44,50,93], ok: true }, [1,2], true) forbids ();
+
+/// Append decimal byte arrays grouped into rows of at most width bytes.
+/// The last row may be short. Empty input has zero rows. A zero width
+/// fails the writer before appending anything, even for empty input.
+pub fn decimal_chunks(out: &mut Writer, data: &[u8], width: usize, spaced: bool)
+    uses alloc
+    ensures out.ok ==> old(out).ok && width > 0;
+
+example decimal_chunks(Writer { data: [], ok: true } =>
+    Writer { data: [91,91,49,44,50,93,44,91,51,93,93], ok: true }, [1,2,3], 2, false);
+example decimal_chunks(Writer { data: [35], ok: true } =>
+    Writer { data: [35,91,91,48,44,32,50,53,53,93,44,32,91,49,93,93], ok: true }, [0,255,1], 2, true);
+example decimal_chunks(Writer { data: [], ok: true } =>
+    Writer { data: [91,93], ok: true }, [], 96, true);
+example decimal_chunks(Writer { data: [], ok: true } =>
+    Writer { data: [91,91,49,93,93], ok: true }, [1], 1, true);
+example decimal_chunks(Writer { data: [42], ok: true } =>
+    Writer { data: [42], ok: false }, [1], 0, true);
+example decimal_chunks(Writer { data: [], ok: false } =>
+    Writer { data: [], ok: false }, [1], 1, true);
+example decimal_chunks(Writer { data: [], ok: true } =>
+    Writer { data: [91,93], ok: true }, [], 0, false) forbids ();
+
+/// Append a decimal array of unsigned little-endian 32-bit words.
+/// Set spaced to insert a space after each comma. Incomplete input
+/// fails the writer before appending any bytes.
+pub fn decimal_words_le(out: &mut Writer, data: &[u8], spaced: bool)
+    uses alloc
+    ensures out.ok ==> old(out).ok && data.len() % 4 == 0 && out.data.len() >= old(out).data.len() + 2;
+
+example decimal_words_le(Writer { data: [35], ok: true } =>
+    Writer { data: [35,91,49,44,32,50,53,54,93], ok: true }, [1,0,0,0,0,1,0,0], true);
+example decimal_words_le(Writer { data: [], ok: true } =>
+    Writer { data: [91,48,44,52,50,57,52,57,54,55,50,57,53,93], ok: true }, [0,0,0,0,255,255,255,255], false);
+example decimal_words_le(Writer { data: [], ok: true } => Writer { data: [91,93], ok: true }, [], true);
+example decimal_words_le(Writer { data: [35], ok: true } => Writer { data: [35], ok: false }, [1,2,3,4,5], false);
+example decimal_words_le(Writer { data: [35], ok: false } => Writer { data: [35], ok: false }, [1,0,0,0], true);
+example decimal_words_le(Writer { data: [], ok: true } => Writer { data: [91,93], ok: true }, [1], true) forbids ();
 
 /// Append two lowercase hexadecimal digits per byte, preserving leading
 /// zeroes. Use reverse to write the last byte first for little-endian words.
@@ -145,3 +214,18 @@ example integer(Writer { data: [], ok: true } =>
     Writer { data: [57,50,50,51,51,55,50,48,51,54,56,53,52,55,55,53,56,48,55], ok: true }, i64::MAX);
 example integer(Writer { data: [], ok: false } => Writer { data: [], ok: false }, 9);
 example integer(Writer { data: [], ok: true } => Writer { data: [], ok: true }, -1) forbids ();
+
+/// Append a signed 128-bit decimal integer without leading zeroes.
+pub fn integer128(out: &mut Writer, n: i128)
+    uses alloc
+    ensures out.ok ==> old(out).ok && out.data.len() > old(out).data.len()
+    ensures out.ok ==> out.data.len() <= old(out).data.len() + 40;
+
+example integer128(Writer { data: [35], ok: true } => Writer { data: [35,45,49], ok: true }, -1);
+example integer128(Writer { data: [], ok: true } => Writer { data: [48], ok: true }, 0);
+example integer128(Writer { data: [], ok: true } =>
+    Writer { data: [45,49,55,48,49,52,49,49,56,51,52,54,48,52,54,57,50,51,49,55,51,49,54,56,55,51,48,51,55,49,53,56,56,52,49,48,53,55,50,56], ok: true }, i128::MIN);
+example integer128(Writer { data: [], ok: true } =>
+    Writer { data: [49,55,48,49,52,49,49,56,51,52,54,48,52,54,57,50,51,49,55,51,49,54,56,55,51,48,51,55,49,53,56,56,52,49,48,53,55,50,55], ok: true }, i128::MAX);
+example integer128(Writer { data: [], ok: false } => Writer { data: [], ok: false }, 1);
+example integer128(Writer { data: [], ok: true } => Writer { data: [], ok: true }, 8) forbids ();

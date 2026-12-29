@@ -1,0 +1,170 @@
+use std::little_endian::load16;
+use std::little_endian::load32;
+use std::little_endian::load64;
+use std::byte_index::sort_unique;
+use std::byte_index::lookup;
+use std::bytes::equal;
+use std::bytes::find;
+use stream::uleb;
+use stream::finish;
+use stream::exports;
+
+fn starts(bytes: &[u8]) -> Result<Vec<usize>,Failure> uses alloc {
+    let mut result_offsets: Vec<usize> = vec_new();
+    let mut pos = 0usize;
+    let mut address = 0usize;
+    while pos < bytes.len()
+        invariant address < 303448
+        decreases bytes.len()-pos
+    {
+        let delta = uleb(&bytes,&mut pos)?;
+        if delta == 0 {
+            finish(&bytes,pos)?;
+            if result_offsets.len() != 562 { return Err(Failure::Count); }
+            return Ok(result_offsets);
+        }
+        address += delta;
+        if address < 2104 || address >= 303448 || address%4 != 0 { return Err(Failure::Start); }
+        let saved = vec_try_reserve(&mut result_offsets,1);
+        if !saved { return Err(Failure::Storage); }
+        vec_push(&mut result_offsets,address);
+    }
+    Err(Failure::Truncated)
+}
+
+fn add(keys: &mut Vec<Key>, first: usize, last: usize, value: usize) -> Result<(),Failure> uses alloc {
+    let saved = vec_try_reserve(&mut keys,1);
+    if !saved { return Err(Failure::Storage); }
+    vec_push(&mut keys,Key { start:first, end:last, value:value });
+    Ok(())
+}
+
+fn record(data: &[u8], stop: usize, index: usize, table: &mut Symbols) -> Result<(),Failure> uses alloc
+    requires index < 3029
+    requires data.len() >= 461648 && stop >= 461648 && stop <= data.len()
+{
+    let pos = 412600+16*index;
+    let offset = load32(&data,pos) as usize;
+    if offset == 0 || offset >= stop-461648 { return Err(Failure::Index); }
+    let first = 461648+offset;
+    if offset != 1 && data[first-1] != 0 { return Err(Failure::Index); }
+    let end = find(&data[0..stop],b"\0",first);
+    if end < first || end >= stop { return Err(Failure::Terminator); }
+    let kind = data[pos+4];
+    let section = data[pos+5];
+    let flags = load16(&data,pos+6);
+    let address = load64(&data,pos+8);
+    if index >= 2955 {
+        if kind != 1 || section != 0 || flags != 256 || address != 0 || first == end {
+            return Err(Failure::Ordinal);
+        }
+        return add(&mut table.imports,first,end,index);
+    }
+    // Invalid unslid addresses cannot match the bounded offsets from
+    // either the export trie or the function start table.
+    let relative = if address < 0x100000000 { usize::MAX } else { (address-0x100000000) as usize };
+    if index >= 2945 {
+        if kind != 15 || section != 1 { return Err(Failure::Definition); }
+        add(&mut table.exported,first,end,relative)?;
+    }
+    if (kind == 14 || kind == 15 || kind == 30) && section == 1 &&
+       !equal(&data[first..end],b"__mh_execute_header") {
+        add(&mut table.functions,first,end,relative)?;
+    }
+    Ok(())
+}
+
+fn collect(data: &[u8], stop: usize, offsets: Vec<usize>) -> Result<Symbols,Failure> uses alloc
+    requires data.len() >= 461648 && stop >= 461648 && stop <= data.len()
+{
+    let mut table = Symbols { starts:offsets, functions:vec_new(), exported:vec_new(), imports:vec_new() };
+    for i in 0usize..3029usize { record(&data,stop,i,&mut table)?; }
+    let functions = sort_unique(&data,&mut table.functions);
+    if !functions { return Err(Failure::Duplicate); }
+    let distinct = sort_unique(&data,&mut table.exported);
+    if !distinct || table.exported.len() != 10 { return Err(Failure::Exports); }
+    Ok(table)
+}
+
+fn imports(data: &[u8], entries: &[Key]) -> Result<(),Failure> {
+    if entries.len() != 74 { return Err(Failure::Imports); }
+    for i in 0usize..entries.len() {
+        let a = entries[i].start;
+        let b = entries[i].end;
+        if a >= b || b > data.len() { return Err(Failure::Imports); }
+        for j in 0usize..i {
+            if j >= entries.len() { return Err(Failure::Imports); }
+            let c = entries[j].start;
+            let d = entries[j].end;
+            if c >= d || d > data.len() || equal(&data[a..b],&data[c..d]) {
+                return Err(Failure::Imports);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn public_names(data: &[u8], entries: &[Key]) -> Result<(),Failure> uses alloc {
+    if data.len() < 411704 { return Err(Failure::Exports); }
+    let trie = exports(&data[411416..411704])?;
+    if trie.keys.len() != entries.len() { return Err(Failure::Exports); }
+    for i in 0usize..entries.len() {
+        let a = entries[i].start;
+        let b = entries[i].end;
+        if a > b || b > data.len() ||
+           lookup(&trie.names,&trie.keys,&data[a..b]) != Some(entries[i].value) {
+            return Err(Failure::Exports);
+        }
+    }
+    Ok(())
+}
+
+fn interval(offsets: &[usize], start: usize) -> Option<usize> {
+    for i in 0usize..offsets.len() {
+        if offsets[i] == start { return Some(i); }
+    }
+    None
+}
+
+fn region(data: &[u8], names: &[Key], offsets: &[usize], name: &[u8], start: usize, end: usize)
+    -> Result<(),Failure>
+{
+    if lookup(&data,&names,&name) != Some(start) { return Err(Failure::Symbol); }
+    let index = match interval(&offsets,start) {
+        Some(i) => i, None => { return Err(Failure::Symbol); },
+    };
+    if index >= offsets.len() || index+1 >= offsets.len() || offsets[index+1] != end {
+        return Err(Failure::Symbol);
+    }
+    Ok(())
+}
+
+fn boundaries(data: &[u8], names: &[Key], offsets: &[usize]) -> Result<(),Failure> {
+    if offsets.len() != 562 || names.len() != 562 || lookup(&data,&names,b"_main") != Some(76444) {
+        return Err(Failure::Boundaries);
+    }
+    let mut found = [false;562];
+    for i in 0usize..names.len() {
+        let index = match interval(&offsets,names[i].value) {
+            Some(j) => j, None => { return Err(Failure::Boundaries); },
+        };
+        if index >= 562 || found[index] { return Err(Failure::Boundaries); }
+        found[index] = true;
+    }
+    region(&data,&names,&offsets,b"__RNCNvNtCshXqY3UYjyfD_4main6corpus3runs_0B5_",0x3080,0x3080+4*281)?;
+    region(&data,&names,&offsets,b"__RNvNtNtCshXqY3UYjyfD_4main6corpus3ffi12record_batch",0x1098c,0x1098c+4*77)?;
+    region(&data,&names,&offsets,b"_makoto_23niue_fee_reconciliation_14reconciliation_record_batch",0x449d0,0x449d0+4*989)?;
+    region(&data,&names,&offsets,b"__RINvNtCsgtPOCBgevO_4core9panicking13assert_failedTyhEBL_ECshXqY3UYjyfD_4main",
+           0x45b78,0x45b78+4*9)
+}
+
+pub fn check(data: &[u8], strings: usize) -> Result<Symbols,Failure> {
+    if data.len() < 461648 || strings > data.len()-461648 { return Err(Failure::Symbols); }
+    let offsets = starts(&data[411704..412600])?;
+    let table = collect(&data,461648+strings,offsets)?;
+    imports(&data,&table.imports)?;
+    public_names(&data,&table.exported)?;
+    boundaries(&data,&table.functions,&table.starts)?;
+    if table.starts.len() != 562 || table.imports.len() != 74 { return Err(Failure::Count); }
+    Ok(table)
+}

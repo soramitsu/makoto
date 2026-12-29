@@ -11,7 +11,7 @@ The [frame host](../frame_contracts.py) uses these projections to check
 both public writer outcomes and both offsets of the private word store.
 Makoto locates the three linked calls and the word store for the negative
 controls. The Python observers execute the altered instructions. The
-[encoder host](../encoder_start_result.py) sends all 40 returned bytes,
+[encoder host](../prepared_seal.sh) sends all 40 returned bytes,
 including padding, and the instruction coverage of the initializer.
 Lean, leanchecker and LRAT replay remain independent checks of the
 generated proof modules.
@@ -70,7 +70,7 @@ linked library, Core and a fresh proof directory.
 
 ```sh
 release=formal/native/release
-python3 -B "$release/control_bounds.py" --image "$IMAGE" --core "$CORE" --out "$work/bounds"
+sh "$release/control_bounds.sh" --image "$IMAGE" --core "$CORE" --out "$work/bounds"
 python3 -B "$release/link_slot_memory_header.py" "$IMAGE" "$CORE" "$work/slots"
 python3 -B "$release/link_slot_memory_header.py" --frame "$IMAGE" "$CORE" "$work/frame"
 python3 -B "$release/link_slot_memory_header.py" --result "$IMAGE" "$CORE" "$work/result"
@@ -80,3 +80,36 @@ python3 -B "$release/link_slot_memory_header.py" --progress "$work/bounds" "$IMA
 On that image the frame writer reaches 95 words in seven symbolic
 paths. Five conditional windows cover three distinct calls. The only
 indirect store in the writer itself lies outside the source paths.
+
+## CRC callers and public reader
+
+The [instruction observers](../checksum_domains.py) record X0, X1, X2
+and the call PC before the CRC helper changes caller-saved registers.
+The [Makoto checker](src/handoff.mkt) binds the branch immediate to the
+callee, checks the writer's event order and the reader's stack depth,
+and requires consistent registers on repeated paths. It checks all
+reader and nested header instruction visits and the exact word-load
+path. The 96-byte caller frame and 64-byte nested header give a maximum
+of 160 private bytes. The CRC helper uses 32 bytes after the header
+has returned.
+
+The [fixture](handoff.json) uses the same image as the header fixture.
+It covers six writer guards, ten reader guards that call CRC, and 35
+reader paths across 83 instructions. The test compares the four Lean
+modules with the original generator's hashes, checks the edits for
+four writer arguments or transfers, five reader sites and two checksum
+comparisons, and rejects wrong failure reasons. The independent reader
+also executes six changes to header, padding and output operations on
+the linked image. Literal formatter proofs reuse the same backwards
+slice for each cache state.
+
+The [signed replay commands](../../README.md) use these projections.
+To replay the reader source proof separately, point `frames` at the
+directory containing the aggregate `frame-contracts.json`. The caller
+command needs the prepared frame receipt and its verified frame imports.
+
+```sh
+release=formal/native/release
+sh "$release/prepared_crc_call.sh" "$inputs" "$prepared_frame" "$frame_imports" "$work/caller"
+sh "$release/frame_open_source.sh" "$frames" "$work/reader"
+```

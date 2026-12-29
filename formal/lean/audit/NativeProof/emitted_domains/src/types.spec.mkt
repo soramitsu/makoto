@@ -1,0 +1,87 @@
+pub struct Table {
+    pub types: Vec<usize>,
+    pub functions: Vec<usize>,
+}
+
+pub struct Kind {
+    pub tag: Vec<u8>,
+    pub value: usize,
+}
+
+pub struct Word {
+    pub bits: u64,
+    pub low: i64,
+    pub high: u64,
+}
+
+pub struct Field {
+    pub name: Vec<u8>,
+    pub ty: usize,
+}
+
+/// Offsets in a canonical, compact Core JSON document.
+pub fn index(core: &[u8]) -> Option<Table> uses alloc
+    ensures match result { Some(t) => core.len() > 0, None => true, };
+example index(b"{\"types\":[],\"spec_fns\":[]}") == Some(Table { types:[], functions:[] });
+example index(b"") != Some(Table { types:[], functions:[] });
+
+/// Validate a Core identifier and return its decoded spelling.
+pub fn id(core: &[u8], at: usize) -> Option<Vec<u8>> uses alloc
+    ensures match result { Some(s) => s.len() > 0, None => true, };
+example id(b"\"x0\"",0) == Some([120,48]);
+example id(b"\"1x\"",0) == None;
+example id(b"\"x.y\"",0) != Some([]);
+
+pub fn spec_name(core: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc
+    ensures match result { Some(_) => pos < core.len(), None => true, };
+example spec_name(b"{}",0) == None;
+example spec_name(b"",0) != Some([]);
+
+/// Bounds for each supported machine integer, including 64-bit Usize.
+pub fn limits(word: &[u8]) -> Option<Word>
+    ensures match result { Some(w) => w.bits > 0 && w.bits <= 64, None => true, };
+example limits(b"I8") == Some(Word { bits:8, low:-128, high:127 });
+example limits(b"Usize") == Some(Word { bits:64, low:0, high:18446744073709551615 });
+example limits(b"I32") != Some(Word { bits:128, low:0, high:0 });
+
+pub fn split(core: &[u8], pos: usize) -> Option<Kind> uses alloc
+    ensures match result { Some(_) => pos < core.len(), None => true, };
+example split(b"{\"Array\":[\"Bool\",4294967296]}",0) == None;
+example split(b"",0) != Some(Kind { tag:[], value:0 });
+
+pub fn fields(core: &[u8], t: &Table, ty: usize) -> Option<Vec<Field>> uses alloc
+    ensures match result { Some(_) => ty < core.len(), None => true, };
+example fields(b"\"Bool\"",Table { types:[], functions:[] },0) == None;
+example fields(b"",Table { types:[], functions:[] },0) != Some([]);
+
+pub fn variant(core: &[u8], t: &Table, ty: usize, i: usize) -> Option<Vec<u8>> uses alloc
+    ensures match result { Some(_) => ty < core.len(), None => true, };
+example variant(b"\"Bool\"",Table { types:[], functions:[] },0,0) == None;
+example variant(b"",Table { types:[], functions:[] },0,0) != Some([]);
+
+/// The result of a Boolean specification is Prop. In data positions
+/// the carrier is Bool, including inside sequences and options.
+pub fn carrier(core: &[u8], t: &Table, ty: usize, predicate: bool) -> Option<Vec<u8>> uses alloc
+    ensures match result { Some(_) => ty < core.len(), None => true, };
+example carrier(b"\"Bool\"",Table { types:[], functions:[] },0,true) == Some([80,114,111,112]);
+example carrier(b"\"Bool\"",Table { types:[], functions:[] },0,false) == Some([66,111,111,108]);
+example carrier(b"",Table { types:[], functions:[] },0,true) != Some([]);
+
+/// Reconstruct off-domain values independently from the Core type.
+pub fn fallback(core: &[u8], t: &Table, ty: usize) -> Option<Vec<u8>> uses alloc
+    ensures match result { Some(_) => ty < core.len(), None => true, };
+example fallback(b"\"Bool\"",Table { types:[], functions:[] },0) == Some([70,97,108,115,101]);
+example fallback(b"",Table { types:[], functions:[] },0) != Some([]);
+
+/// The empty expression represents a type with no implicit restriction.
+pub fn domain(core: &[u8], t: &Table, ty: usize, expr: &[u8]) -> Option<Vec<u8>> uses alloc
+    ensures match result { Some(_) => ty < core.len(), None => true, };
+example domain(b"\"MathInt\"",Table { types:[], functions:[] },0,b"x") == Some([]);
+example domain(b"",Table { types:[], functions:[] },0,b"x") != Some([]);
+
+/// Right-associate the nonempty terms in source order.
+pub fn conjunction(parts: &[Vec<u8>]) -> Option<Vec<u8>> uses alloc
+    ensures match result { Some(s) => parts.len() > 0 || s.len() == 0, None => true, };
+example conjunction([]) == Some([]);
+example conjunction([[],[97],[]]) == Some([97]);
+example conjunction([]) != Some([120]);

@@ -33,16 +33,16 @@ preconditions. Behaviour on inputs outside this domain can differ.
 
 ## Reproduce the complete audit
 
-Use Python 3.11 or later, Lean 4.30.0 and its matching `leanchecker`.
+Use Bash, jq, Lean 4.30.0 and its matching `leanchecker`.
 From the root of a frozen source tree with locked offline Cargo
 dependencies and the release compiler built in its own target, run
 
 ```sh
-python3 -OB formal/lean/audit/S1/core_vc.py --calls --release --jobs 2 \
+bash formal/lean/audit/S1/core_vc.sh --calls --release --jobs 2 \
   --kamotsu target/release/kamotsu --report /tmp/core-vc-calls.json
 ```
 
-The [driver](core_vc.py) reobserves the Core, raw syntax and
+The [driver](core_vc.sh) reobserves the Core, raw syntax and
 released proposition text of the [source package](core_vc_calls/main.mkt)
 and two source edits. It replays 40 modules before the assumption audit
 of 61 conclusions. The audit follows dependencies transitively and

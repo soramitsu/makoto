@@ -1,0 +1,148 @@
+use sources::location;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::decimal::digits;
+use std::diagnostics::position;
+use std::json::count;
+use std::json::field;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::template::render_two;
+use std::template::render_three;
+
+fn row(out: &mut Vec<Entry>, doc: &[u8], loc: [usize;3], owner: &[u8],
+       fields: &[usize], declared: bool) -> Option<()> uses alloc {
+    if fields.len() != 3 { return None; }
+    let site = if declared { 0u64 } else { unsigned(&doc,fields[0])? };
+    if site >= 4294967296 { return None; }
+    let span = location(&doc,fields[1])?;
+    if span != loc { return None; }
+    let statement = string(&doc,fields[2])?;
+    let id = if declared { copy(&owner)? } else {
+        let number = digits(site)?;
+        render_two(b"@0@#s@1@",&owner,&number)?
+    };
+    for i in 0usize..out.len() {
+        if i >= out.len() || equal(&out[i].id,&id) { return None; }
+        if out[i].loc[0] == loc[0] && out[i].loc[1] == loc[1] { return None; }
+    }
+    let room = vec_try_reserve(&mut out,1);
+    if !room { return None; }
+    vec_push(&mut out,Entry { loc:loc,declared:declared,site:site,id:id,statement:statement });
+    Some(())
+}
+
+fn declaration(out: &mut Vec<Entry>, doc: &[u8], p: usize, tag: &[u8], owner: &[u8],
+               sites: &[[usize;3]]) -> Option<()> uses alloc {
+    let fields = array_offsets(&doc,p)?;
+    if fields.len() < 3 { return None; }
+    let kind = string(&doc,fields[0])?;
+    let name = string(&doc,fields[1])?;
+    if !equal(&kind,&tag) || !equal(&name,&owner) { return None; }
+    if equal(&tag,b"axiomDecl") {
+        if fields.len() != 4 || sites.len() != 1 { return None; }
+        row(&mut out,&doc,sites[0],&owner,&fields[1..4],true)?;
+    } else {
+        if fields.len() != 3 { return None; }
+        let rows = array_offsets(&doc,fields[2])?;
+        if rows.len() != sites.len() { return None; }
+        for i in 0usize..sites.len() {
+            if i >= rows.len() || i >= sites.len() { return None; }
+            let data = array_offsets(&doc,rows[i])?;
+            row(&mut out,&doc,sites[i],&owner,&data,false)?;
+        }
+    }
+    Some(())
+}
+
+pub fn core(doc: &[u8], decls: &[Decl], sites: &[Vec<[usize;3]>]) -> Option<Vec<Entry>> {
+    let items = array_offsets(&doc,field(&doc,0,b"core"))?;
+    let mut out: Vec<Entry> = vec_new();
+    let mut n = 0usize;
+    for phase in 0usize..2usize {
+        for i in 0usize..decls.len() {
+            if i >= decls.len() || i >= sites.len() { return None; }
+            if equal(&decls[i].tag,b"other") { continue; }
+            if equal(&decls[i].tag,b"function") != (phase == 1) { continue; }
+            if n >= items.len() { return None; }
+            declaration(&mut out,&doc,items[n],&decls[i].tag,&decls[i].owner,&sites[i])?;
+            n += 1;
+        }
+    }
+    if n != items.len() || decls.len() != sites.len() { return None; }
+    Some(out)
+}
+
+// Visit parsed marks by increasing source offset in each file, independent
+// of their presentation in Core. An item can start before its keyword
+// (e.g. visibility). A statement must start exactly on its keyword.
+fn lexical(files: &[Input], rows: &[Entry]) -> Option<()> {
+    let mut used = 0usize;
+    for f in 0usize..files.len() {
+        if f >= files.len() { return None; }
+        let mut from = 0usize;
+        for k in 0usize..files[f].keywords.len() {
+            let mut index = rows.len();
+            let mut first = usize::MAX;
+            for i in 0usize..rows.len() {
+                if i >= rows.len() { return None; }
+                let loc = rows[i].loc;
+                if loc[0] == f && loc[1] >= from && loc[1] < first {
+                    first = loc[1];
+                    index = i;
+                }
+            }
+            if index >= rows.len() || f >= files.len() || k >= files[f].keywords.len() { return None; }
+            let token = files[f].keywords[k];
+            let lo = token[0];
+            let hi = token[1];
+            let stop = rows[index].loc[2];
+            if first > lo || lo >= hi || hi > stop || stop > files[f].text.len() { return None; }
+            if rows[index].declared {
+                if !equal(&files[f].text[lo..hi],b"a\x78iom") { return None; }
+            } else if first != lo || !equal(&files[f].text[lo..hi],b"assume") { return None; }
+            if used >= rows.len() { return None; }
+            used += 1;
+            from = first+1;
+        }
+    }
+    if used != rows.len() { return None; }
+    Some(())
+}
+
+fn matches(doc: &[u8], p: usize, entry: &Entry, span: &[u8], ranged: bool) -> Option<()> uses alloc {
+    if count(&doc,p)? != (if ranged { 5usize } else { 4usize }) { return None; }
+    if ranged && location(&doc,field(&doc,p,b"range"))? != entry.loc { return None; }
+    let kind = string(&doc,field(&doc,p,b"kind"))?;
+    if entry.declared {
+        if !equal(&kind,b"a\x78iom") { return None; }
+    } else if !equal(&kind,b"assume") { return None; }
+    let id = string(&doc,field(&doc,p,b"id"))?;
+    let at = string(&doc,field(&doc,p,b"span"))?;
+    let statement = string(&doc,field(&doc,p,b"statement"))?;
+    if !equal(&entry.id,&id) || !equal(&span,&at) || !equal(&entry.statement,&statement) { return None; }
+    Some(())
+}
+
+pub fn compare(files: &[Input], rows: &[Entry], trace: &[u8], cli: &[u8]) -> Option<()> {
+    lexical(&files,&rows)?;
+    let ukehi = array_offsets(&trace,field(&trace,0,b"ledger"))?;
+    let audit = array_offsets(&cli,0)?;
+    if ukehi.len() != rows.len() || audit.len() != rows.len() { return None; }
+    for i in 0usize..rows.len() {
+        if i >= rows.len() || i >= ukehi.len() || i >= audit.len() { return None; }
+        let loc = rows[i].loc;
+        let f = loc[0];
+        if f >= files.len() { return None; }
+        let point = position(&files[f].text,loc[1])?;
+        if point[1] == usize::MAX { return None; }
+        let line = digits(point[0] as u64)?;
+        let column = digits((point[1]+1) as u64)?;
+        let span = render_three(b"@0@:@1@:@2@",&files[f].path,&line,&column)?;
+        matches(&trace,ukehi[i],&rows[i],&span,true)?;
+        matches(&cli,audit[i],&rows[i],&span,false)?;
+    }
+    if trace.len() == 0 || cli.len() == 0 { return None; }
+    Some(())
+}

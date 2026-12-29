@@ -292,7 +292,8 @@ check_inner replies "${early[@]}" --guarded "$work/guarded" --builtin "$work/bui
 check_inner primitive "${early[@]}" --guarded "$work/guarded" --builtin "$work/builtin" --replies "$work/replies"
 check_inner expand "${early[@]}" --requests "$work/requests" --guarded "$work/guarded"
 check_inner masks "${early[@]}" --requests "$work/requests"
-python3.12 -OBS "$d/register_objects.py" --packet "$packet" --arm "$arm" \
+export KAMOTSU="$PWD/target/release/kamotsu"
+sh "$d/register_objects.sh" --packet "$packet" --arm "$arm" \
   --gmp "$gmp" --out "$work/objects"
 native=(--object "$work/objects/fixed/armv9.o" --gmp "$gmp")
 check_inner system "${common[@]}" --operands "$operands" "${native[@]}" --requests "$work/requests"

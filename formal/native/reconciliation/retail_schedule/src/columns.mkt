@@ -1,0 +1,188 @@
+use std::bytes::repeat;
+use std::bytes::equal;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::hex_bytes;
+use std::byte_writer::finish;
+use std::sha256::hex;
+use std::xorshift64::draw;
+use std::little_endian::store64;
+use std::little_endian::load64;
+
+pub fn generate(rows: usize) -> Option<Vec<u8>> {
+    if rows != 1000000 { return None; }
+    let mut data = repeat(0,50000000)?;
+    let tariffs = [100u64,200,300,500,1000];
+    let mut cursor = [0x0123456789abcdefu64];
+    for i in 0usize..1000000usize {
+        let kind = draw(&mut cursor);
+        let amount = draw(&mut cursor);
+        let chance = draw(&mut cursor);
+        let mut count = 0u64;
+        let mut due = 0u64;
+        let mut paid = 0u64;
+        let mut fee = 0u64;
+        if data.len() != 50000000 { return None; }
+        if kind%5 != 0 {
+            count = amount%3+1;
+            if chance%3 != 0 { due = count*10; }
+            paid = due;
+            fee = paid;
+            data[49000000+i] = 11;
+            if i >= data.len() { return None; }
+            data[i] = 1;
+        } else {
+            due = tariffs[(amount%5) as usize];
+            if due == 0 { return None; }
+            if chance%10 != 0 { paid = due; }
+            else {
+                let partial_payment = draw(&mut cursor);
+                paid = partial_payment%due;
+            }
+            data[49000000+i] = 4;
+        }
+        if paid > due { return None; }
+        let fields = [due,paid,due-paid,count,count,fee];
+        for j in 0usize..6usize {
+            let saved = store64(&mut data,1000000+8000000*j+8*i,fields[j]);
+            if !saved { return None; }
+        }
+    }
+    if data.len() != 50000000 { return None; }
+    Some(data)
+}
+
+fn pins(out: &mut Writer, data: &[u8]) -> Option<()> uses alloc,io
+    requires data.len() == 50000000
+{
+    let digests = [
+        b"d6e6df7677ed29477168bc6800ac8a4e9540cfea50fead564d0691ff18437c41",
+        b"8710b003a3630234923d74b49b283ff073034dce33ea6890503a8dc65db213d8",
+        b"b3956c62e0fbe507641a787c9b29ec1fe6672e0ac87b717df0e9f2ea6351bf1e",
+        b"35d45c80b14975e21b3877598c5d6d2e296560af5d35324a0e64564e3f996e5a",
+        b"4b4cff7540284eff29c4913366edda39a8d980958806aede17263e5aa97c3f3e",
+        b"4b4cff7540284eff29c4913366edda39a8d980958806aede17263e5aa97c3f3e",
+        b"e4cf3f571f9676d161055b5102e61d33b09ade25d76a96fb52417a7f0f8a56ff",
+        b"a5b2829dabdcbe8098118de6e7d84d8e2594b95ee731ade840b0737f54c1c065",
+    ];
+    put(&mut out,b"\"columns\":[");
+    for i in 0usize..8usize {
+        let a = if i == 0 { 0usize } else { 1000000+8000000*(i-1) };
+        let b = if i == 7 { 50000000usize } else { 1000000+8000000*i };
+        if a > b || b > data.len() { return None; }
+        let actual = hex(&data[a..b]);
+        if !equal(&actual,&digests[i]) { eprint_bytes(b"different retail input\n"); return None; }
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"\"");
+        put(&mut out,&actual);
+        put(&mut out,b"\"");
+    }
+    put(&mut out,b"],\"prefixes\":[");
+    Some(())
+}
+
+fn ledger(out: &mut Writer, sums: &[u64;7]) -> Option<()> uses alloc {
+    let offsets = [0usize,16,32,48,56,72,88];
+    let mut data = [0u8;96];
+    for j in 0usize..7usize {
+        let saved = store64(&mut data,offsets[j],sums[j]);
+        if !saved { return None; }
+    }
+    put(&mut out,b"\"");
+    hex_bytes(&mut out,&data,false);
+    put(&mut out,b"\"");
+    Some(())
+}
+
+fn receipt(data: &[u8], i: usize, sums: &mut [u64;7]) -> Option<()> uses io
+    requires data.len() == 50000000 && i < 1000000
+{
+    let due = load64(&data,1000000+8*i);
+    let paid = load64(&data,9000000+8*i);
+    let waived = load64(&data,17000000+8*i);
+    let n = load64(&data,25000000+8*i);
+    let ac = load64(&data,33000000+8*i);
+    let af = load64(&data,41000000+8*i);
+    let flags = data[49000000+i];
+    if due > 1000 || paid > due || waived != due-paid {
+        eprint_bytes(b"invalid retail amount\n");
+        return None;
+    }
+    let mut added = [0u64;7];
+    if data[i] == 1 {
+        if flags != 11 || n < 1 || n > 3 || waived != 0 || ac != n || af != paid {
+            eprint_bytes(b"invalid retail payment\n");
+            return None;
+        }
+        added = [0,0,0,0,1,n,paid];
+    } else {
+        if data[i] != 0 || n != 0 || flags != 4 {
+            eprint_bytes(b"invalid retail maintenance\n");
+            return None;
+        }
+        added = [1,due,paid,waived,0,0,0];
+    }
+    for j in 0usize..7usize {
+        if sums[j] > 1000000000 || added[j] > 1000 { return None; }
+        sums[j] += added[j];
+    }
+    Some(())
+}
+
+pub fn summary(data: &[u8]) -> Option<Vec<u8>> {
+    if data.len() != 50000000 { eprint_bytes(b"different retail input\n"); return None; }
+    let mut out = writer();
+    pins(&mut out,&data)?;
+    let mut sums = [0u64;7];
+    ledger(&mut out,&sums)?;
+    for i in 0usize..1000000usize {
+        receipt(&data,i,&mut sums)?;
+        if (i+1)%65535 == 0 || i == 999999 {
+            let end = (i+1) as u64;
+            let mut room = true;
+            for j in 0usize..7usize {
+                if sums[j] > end*1000 { room = false; }
+            }
+            if !room || sums[0] > 1000000 || sums[4] > 1000000 ||
+               sums[0]+sums[4] != end || end*1000 >= u64::MAX-65535 {
+                eprint_bytes(b"insufficient headroom\n");
+                return None;
+            }
+            put(&mut out,b",");
+            ledger(&mut out,&sums)?;
+        }
+    }
+    if sums != [199782u64,83800600,79651843,4148757,800218,1599865,10690050] {
+        eprint_bytes(b"different retail totals\n");
+        return None;
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+pub fn checkpoints(doc: &[u8]) -> Option<Vec<u8>> {
+    if doc.len() == 0 { return None; }
+    let data = std::json_text::compact(&doc)?;
+    let rows = std::json_value::array_offsets(&data,0)?;
+    if rows.len() != 17 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let fields = std::json_value::array_offsets(&data,rows[i])?;
+        if fields.len() != 8 { return None; }
+        let cursor = std::json_value::unsigned(&data,fields[0])?;
+        let mut sums = [0u64;7];
+        for j in 0usize..7 {
+            if j >= 7 || j+1 >= fields.len() { return None; }
+            sums[j] = std::json_value::unsigned(&data,fields[j+1])?;
+        }
+        if i != 0 { put(&mut out,b","); }
+        ledger(&mut out,&sums)?;
+    }
+    put(&mut out,b"]");
+    let encoded = finish(out)?;
+    if encoded.len() <= 2 { return None; }
+    Some(encoded)
+}

@@ -1,0 +1,309 @@
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::json::is_value;
+use std::json_object::index;
+use std::json_object::get;
+use std::json_string::encode;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::same;
+use std::json_value::unsigned;
+use std::source_text::replace_unique;
+
+fn fail(reason: &[u8]) -> Option<Vec<u8>> uses io
+    ensures result == None
+{
+    eprint_bytes(&reason);
+    eprint_bytes(b"\n");
+    None
+}
+
+fn flag(b: bool) -> u8 {
+    if b { 1 } else { 0 }
+}
+
+// Enumerate Sail then C. Each kind varies 16 low address residues and
+// four flags (LSE, device, RCpc, store). The word kind also varies SIMD.
+fn trial(i: usize) -> Option<Vec<u8>> uses alloc {
+    if i >= 2560 { return None; }
+    let local = i%1280;
+    let word = local >= 256 && local < 768;
+    let slot = if word { (local-256)/2 } else { local%256 };
+    let joint = local >= 1024;
+    let simd = if word { local%2 == 1 } else { local >= 768 && !joint };
+    let width = if local < 256 { 1u8 } else if word { 8u8 } else { 16u8 };
+    let residue = (slot/16) as u8;
+    let multiple = if joint { 8u8 } else { width };
+    if multiple == 0 { return None; }
+    let reference = residue%multiple == 0;
+    let row = [flag(i >= 1280),flag(slot%2 == 1),width,flag(simd),flag(joint),
+               residue,flag(slot%16 >= 8),flag(slot%8 >= 4),flag(slot%4 >= 2),flag(reference)];
+    copy(&row)
+}
+
+fn alignment() -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    for i in 0usize..2560 {
+        let row = trial(i)?;
+        put(&mut out,&row);
+    }
+    finish(out)
+}
+
+fn partitions(doc: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let cases = array_offsets(&doc,0)?;
+    if cases.len() != 2560 { return fail(b"wrong alignment census"); }
+    let mut aborted = 0u64;
+    let mut returned = 0u64;
+    for i in 0usize..2560 {
+        if i >= cases.len() { return None; }
+        let pair = array_offsets(&doc,cases[i])?;
+        let row = trial(i)?;
+        if row.len() != 10 || pair.len() != 2 { return fail(b"bad observed partition"); }
+        if row[9] == 0 {
+            if !is_value(&doc,pair[0],b"null") { return fail(b"missing abort"); }
+            if !is_value(&doc,pair[1],b"null") { return fail(b"unexpected alignment reference"); }
+            if aborted >= 2560 { return None; }
+            aborted += 1;
+        } else {
+            let nonempty = match array_offsets(&doc,pair[0]) { Some(v) => v.len() != 0, None => false, };
+            if !nonempty || !same(&doc,pair[0],pair[1]) {
+                return fail(b"changed aligned partition");
+            }
+            if returned >= 2560 { return None; }
+            returned += 1;
+        }
+    }
+    if aborted != 1824 || returned != 736 { return fail(b"wrong alignment census"); }
+    copy(b"Enforced alignment reached 1824 aborts and preserved 736 normal partitions.\n")
+}
+
+fn select(rows: &[u8], sp: bool) -> Option<u64> uses alloc {
+    let offsets = array_offsets(&rows,0)?;
+    for i in 0usize..offsets.len() {
+        if i >= offsets.len() { return None; }
+        let args = array_offsets(&rows,offsets[i])?;
+        if args.len() <= 2 { return None; }
+        let stack = unsigned(&rows,args[2])? == 31;
+        if (sp && stack) || (!sp && !stack && unsigned(&rows,args[1])? == 139) {
+            return Some(i as u64);
+        }
+    }
+    None
+}
+
+fn source(doc: &[u8], name: &[u8], c: bool) -> Option<Vec<u8>> uses alloc {
+    let fields = index(&doc,0)?;
+    let pair = array_offsets(&doc,get(&fields,&name)?)?;
+    if pair.len() != 2 { return None; }
+    if c { string(&doc,pair[1]) } else { string(&doc,pair[0]) }
+}
+
+fn change(text: &[u8], before: &[u8], after: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    if !equal(&before,&after) {
+        match replace_unique(&text,&before,&after) {
+            Some(v) => { return Some(v); }, None => {},
+        };
+    }
+    eprint_bytes(b"bad mutation ");
+    fail(&before)
+}
+
+// Alter both sides, retaining their independent event agreement check.
+// For the last edit the FP check moves after descriptor construction.
+fn instruction(text: &[u8], i: usize, c: bool) -> Option<Vec<u8>> uses alloc,io {
+    if i == 0 {
+        if c { return change(&text,b"!= zEL0",b"== zEL0"); }
+        return change(&text,b"PSTATE.EL != EL0",b"PSTATE.EL == EL0");
+    }
+    if i == 1 {
+        if c { return change(&text,b"zprivileged, ztagchecked);",b"zprivileged, not(ztagchecked));"); }
+        return change(&text,b"privileged, tagchecked);",b"privileged, not_bool(tagchecked));");
+    }
+    if i == 2 {
+        if c { return change(&text,b"ASIMD(zmemop, znontemporal,",b"ASIMD(zmemop, true,"); }
+        return change(&text,b"ASIMD(memop, nontemporal,",b"ASIMD(memop, true,");
+    }
+    if i == 3 {
+        if c { return change(&text,b"zgaz3225928, false)",b"zgaz3225928, true)"); }
+        return change(&text,b"is_signed, t, regsize == 64, false)",b"is_signed, t, regsize == 64, true)");
+    }
+    if i == 4 {
+        if c { return change(&text,b"zCheckSPAlignment(UNIT)",b"UNIT"); }
+        return change(&text,b"CheckSPAlignment()",b"()");
+    }
+    if c {
+        let first = change(&text,b"zCheckFPEnabled64(UNIT);",b"UNIT;")?;
+        return change(&first,b"znontemporal, ztagchecked);",b"znontemporal, ztagchecked); zCheckFPEnabled64(UNIT);");
+    }
+    let first = change(&text,b"CheckFPEnabled64();",b"")?;
+    change(&first,b"nontemporal, tagchecked);",b"nontemporal, tagchecked); CheckFPEnabled64();")
+}
+
+fn helper(i: usize) -> Option<Vec<u8>> uses alloc {
+    if i == 6 || i == 9 || i == 11 { return copy(b"Mem_read__2"); }
+    if i < 12 { return copy(b"Mem_set__2"); }
+    if i == 12 { return copy(b"NewAccDesc"); }
+    if i == 13 { return copy(b"CreateAccDescASIMD"); }
+    if i == 14 { return copy(b"CreateAccDescGPR"); }
+    if i == 15 { return copy(b"_get_SCTLR_EL1_Type_A"); }
+    if i == 16 { return copy(b"AlignmentEnforced"); }
+    copy(b"AArch64_UnalignedAccessFaults")
+}
+
+fn single(text: &[u8], i: usize) -> Option<Vec<u8>> uses alloc,io {
+    if i == 6 { return change(&text,b"not_bool(aligned) & AArch64",b"aligned & AArch64"); }
+    if i == 7 { return change(&text,b"not(zaligned)",b"zaligned"); }
+    if i == 8 { return change(&text,b"AlignmentFault(accdesc)",b"AlignmentFault(accdesc.acctype)"); }
+    if i == 9 { return change(&text,b"zAArch64_Abort(zaddress,",b"zAArch64_Abort(zaddress + UINT64_C(1),"); }
+    if i == 10 { return change(&text,b"zAArch64_Abort(zaddress, zghz313522)",b"zAArch64_Abort(zaddress, zaccdesc)"); }
+    if i == 11 { return change(&text,b"AArch64_Abort(address, AlignmentFault(accdesc))",b"AlignmentFault(accdesc)"); }
+    if i == 12 { return change(&text,b"accdesc.acqsc = false",b"accdesc.acqsc = true"); }
+    if i == 13 { return change(&text,b"zNewAccDesc(zAccessType_ASIMD)",b"zNewAccDesc(zAccessType_GPR)"); }
+    if i == 14 { return change(&text,b"accdesc.write = memop == MemOp_STORE",b"accdesc.write = memop == MemOp_LOAD"); }
+    if i == 15 { return change(&text,b">> INT64_C(1)",b">> INT64_C(0)"); }
+    if i == 16 { return change(&text,b"A == 0b1",b"A == 0b0"); }
+    change(&text,b"zcbz32228 = false;",b"zcbz32228 = true;")
+}
+
+// The instruction rows are indexed into the original decoded requests.
+// The observer retains the independent symbolic execution of both sides.
+fn edits(rows: &[u8], doc: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let load = select(&rows,false)?;
+    let stack = select(&rows,true)?;
+    let mut out = writer();
+    put(&mut out,b"[[");
+    for i in 0usize..6 {
+        if i != 0 { put(&mut out,b","); }
+        let vector = i == 2 || i == 5;
+        let key = if vector { b"22" } else { b"20" };
+        let ordinal = if vector { 0u64 } else if i == 4 { stack } else { load };
+        let sail = source(&doc,&key,false)?;
+        let c = source(&doc,&key,true)?;
+        let a = instruction(&sail,i,false)?;
+        let b = instruction(&c,i,true)?;
+        put(&mut out,b"[");
+        put(&mut out,&key);
+        put(&mut out,b",");
+        number(&mut out,ordinal);
+        put(&mut out,b",");
+        let encoded_a = encode(&a)?;
+        put(&mut out,&encoded_a);
+        put(&mut out,b",");
+        let encoded_b = encode(&b)?;
+        put(&mut out,&encoded_b);
+        put(&mut out,b"]");
+    }
+    for i in 6usize..18 {
+        if i == 6 || i == 12 { put(&mut out,b"],["); }
+        else { put(&mut out,b","); }
+        let name = helper(i)?;
+        let c = i == 7 || i == 9 || i == 10 || i == 13 || i == 15 || i == 17;
+        let src = source(&doc,&name,c)?;
+        let changed = single(&src,i)?;
+        put(&mut out,b"[");
+        let encoded_name = encode(&name)?;
+        put(&mut out,&encoded_name);
+        if i < 12 { put(&mut out,b",["); }
+        else { put(&mut out,b","); }
+        if c { put(&mut out,b"true,"); } else { put(&mut out,b"false,"); }
+        if i < 12 {
+            if i == 7 || i == 8 || i == 10 { put(&mut out,b"true,"); } else { put(&mut out,b"false,"); }
+            put(&mut out,b"16,false,true,");
+            if i == 7 { put(&mut out,b"8,"); } else { put(&mut out,b"1,"); }
+            put(&mut out,b"false,true,false],");
+            if i == 6 { put(&mut out,b"false,"); } else { put(&mut out,b"true,"); }
+        }
+        let encoded_changed = encode(&changed)?;
+        put(&mut out,&encoded_changed);
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]]");
+    finish(out)
+}
+
+fn label(i: usize) -> Option<Vec<u8>> uses alloc {
+    if i == 0 { return copy(b"inverted privilege"); }
+    if i == 1 { return copy(b"reversed tag check"); }
+    if i == 2 { return copy(b"SIMD hint"); }
+    if i == 3 { return copy(b"wrong load syndrome"); }
+    if i == 4 { return copy(b"missing SP check"); }
+    if i == 5 { return copy(b"late FP check"); }
+    if i == 6 { return copy(b"inverted Sail guard"); }
+    if i == 7 { return copy(b"inverted C guard"); }
+    if i == 8 { return copy(b"descriptor class in place of record"); }
+    if i == 9 { return copy(b"different C abort address"); }
+    if i == 10 { return copy(b"lost C fault record"); }
+    if i == 11 { return copy(b"missing Sail abort"); }
+    helper(i)
+}
+
+fn rejection(i: usize) -> Option<Vec<u8>> uses alloc {
+    if i == 0 { return copy(b"requested CreateAccDescGPR argument 2"); }
+    if i == 1 { return copy(b"requested CreateAccDescGPR argument 3"); }
+    if i == 2 { return copy(b"requested CreateAccDescASIMD argument 1"); }
+    if i == 3 { return copy(b"requested AArch64_SetLSInstructionSyndrome argument 4"); }
+    if i == 4 { return copy(b"wrong input order at CheckSPAlignment"); }
+    if i == 5 { return copy(b"wrong input order at CheckFPEnabled64"); }
+    if i == 6 || i == 11 { return copy(b"missing fault check"); }
+    if i == 7 { return copy(b"unexpected fault predicate"); }
+    if i == 8 { return copy(b"wrong alignment fault descriptor"); }
+    if i < 11 { return copy(b"wrong alignment abort"); }
+    if i < 15 { return copy(b"unexpected ordinary access descriptor"); }
+    if i == 15 { return copy(b"SCTLR_EL1.A"); }
+    copy(b"wrong ordinary alignment fault profile")
+}
+
+fn check(log: &[u8], cases: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let items = array_offsets(&log,0)?;
+    if items.len() != 18 { return fail(b"wrong guard census"); }
+    let mut out = writer();
+    for i in 0usize..18 {
+        if i == 6 { let message = partitions(&cases)?; put(&mut out,&message); }
+        if i >= items.len() { return None; }
+        let reason = string(&log,items[i])?;
+        let name = label(i)?;
+        let wanted = rejection(i)?;
+        if reason.len() == 0 {
+            eprint_bytes(b"accepted changed input ");
+            return fail(&name);
+        }
+        if find(&reason,&wanted,0) == reason.len() {
+            eprint_bytes(b"wrong rejection for ");
+            eprint_bytes(&name);
+            eprint_bytes(b": ");
+            return fail(&reason);
+        }
+        put(&mut out,b"Rejected ");
+        put(&mut out,&name);
+        put(&mut out,b" (");
+        put(&mut out,&reason);
+        put(&mut out,b")\n");
+    }
+    put(&mut out,b"Rejected six coordinated and twelve one-sided memory edits.\n");
+    finish(out)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"alignment") { return alignment(); }
+    let raw = read_argument(2,1048576)?;
+    let more = read_argument(3,8388608)?;
+    let first = compact(&raw)?;
+    let second = compact(&more)?;
+    if equal(&mode,b"edits") { return edits(&first,&second); }
+    if equal(&mode,b"check") { return check(&first,&second); }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() { Some(data) => { print_bytes(&data); 0 }, None => 1, }
+}

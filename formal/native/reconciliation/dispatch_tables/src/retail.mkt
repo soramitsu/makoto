@@ -1,0 +1,115 @@
+use std::bytes::equal;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::json_object::index;
+use std::json_object::get;
+use std::json_value::string;
+use std::json_value::member_offsets;
+use std::json_members::object;
+use std::json_members::add;
+use std::source_text::replace_all;
+
+fn intersection(base: &[u8], support: &[u8]) -> Option<()> uses alloc {
+    let a = index(&base,0)?;
+    let b = index(&support,0)?;
+    let left = string(&base,get(&a,b"SailFields")?)?;
+    let right = string(&support,get(&b,b"SailFields")?)?;
+    if !equal(&left,&right) { return None; }
+    let fields = member_offsets(&support,0)?;
+    for i in 0usize..fields.len() {
+        if i >= fields.len() { return None; }
+        let name = string(&support,fields[i].key)?;
+        if equal(&name,b"SailFields") { continue; }
+        match get(&a,&name) {
+            Some(_) => { return None; },
+            None => {},
+        };
+    }
+    Some(())
+}
+
+pub fn shared(base: &[u8], support: &[u8]) -> bool {
+    if base.len() == 0 || support.len() == 0 { return false; }
+    match intersection(&base,&support) {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+fn rejected(tables: &[u8], functions: &[u8], bindings: &[u8]) -> bool uses alloc {
+    match inventory::handlers(&tables,&functions,&bindings) {
+        Some(_) => false,
+        None => true,
+    }
+}
+
+pub fn handlers(tables: &[u8], functions: &[u8], bindings: &[u8]) -> Option<Vec<u8>> {
+    let good = inventory::handlers(&tables,&functions,&bindings)?;
+    let left = replace_all(&functions,b"=> source6 xs",b"=> source7 xs")?;
+    let right = replace_all(&functions,b"=> generated6 xs",b"=> generated7 xs")?;
+    let map = index(&bindings,0)?;
+    let a = get(&map,b"6")?;
+    let b = get(&map,b"7")?;
+    let stop = std::json::end(&bindings,b);
+    if b >= stop || stop > bindings.len() { return None; }
+    let bad = std::json_edit::replace_value(&bindings,a,&bindings[b..stop])?;
+    if !rejected(&tables,&left,&bindings) || !rejected(&tables,&right,&bindings) ||
+       !rejected(&tables,&functions,&bad) { return None; }
+    Some(good)
+}
+
+fn reports(logs: &[u8]) -> Option<()> uses alloc {
+    let map = index(&logs,0)?;
+    if map.keys.len() != 2 { return None; }
+    let silent = string(&logs,get(&map,b"DispatchHandlers")?)?;
+    let claims = string(&logs,get(&map,b"DispatchRetail")?)?;
+    if silent.len() != 0 { return None; }
+    let names = b"inventory link requests effects trajectory everyStep retail";
+    let words = std::byte_fields::split_ranges(&names,b" ")?;
+    let mut out = writer();
+    for i in 0usize..words.len() {
+        if i >= words.len() { return None; }
+        let a = words[i].start;
+        let b = words[i].end;
+        if a >= b || b > names.len() { return None; }
+        put(&mut out,b"'NiuePay.FullRetail.");
+        put(&mut out,&names[a..b]);
+        put(&mut out,b"' depends on axioms: [propext");
+        if i != 0 { put(&mut out,b", Classical.choice, Quot.sound"); }
+        put(&mut out,b"]\n");
+    }
+    let expected = finish(out)?;
+    if !equal(&claims,&expected) { return None; }
+    Some(())
+}
+
+pub fn report(files: &[u8], logs: &[u8], objects: &[u8]) -> Option<Vec<u8>> {
+    reports(&logs)?;
+    let count = std::json_value::unsigned(&objects,0)?;
+    let names = member_offsets(&files,0)?;
+    if names.len() < 2 || (count != 0 && count != (names.len()-2) as u64) { return None; }
+    let map = index(&files,0)?;
+    let first = get(&map,b"DispatchHandlers")?;
+    let last = get(&map,b"DispatchRetail")?;
+    let mut hashes: Vec<u8> = vec_new();
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let key = string(&files,names[i].key)?;
+        let source = string(&files,names[i].value)?;
+        let digest = std::sha256::hex(&source);
+        add(&mut hashes,&key,&digest,true)?;
+    }
+    let sources = object(&hashes)?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"sources",&sources,false)?;
+    add(&mut fields,b"trusted",&objects,false)?;
+    add(&mut fields,b"reports",&logs,false)?;
+    add(&mut fields,b"handlers",b"62",false)?;
+    add(&mut fields,b"sites",b"971",false)?;
+    add(&mut fields,b"steps",b"20069979",false)?;
+    add(&mut fields,b"bindings",b"b416c483c5bf68ddc92130f0b8b872c1e3910c4ab6e10fb72a5a740f481e4096",true)?;
+    let doc = object(&fields)?;
+    if doc.len() <= 2 { return None; }
+    Some(doc)
+}

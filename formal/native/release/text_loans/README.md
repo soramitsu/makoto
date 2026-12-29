@@ -1,12 +1,15 @@
 # Closed Text call domains
 
-The [Text fixture observer](../text_fixture_progress.py) independently
+The [Text fixture observer](../composition.py) independently
 executes the two closed Core examples and records the concrete stack
-offsets, validator bytes and comparison operands. Makoto renders their
-Lean claims, reconstructs the stack-depth lookup, checks the initializer
-call target and computes the compact-write verdicts. The host publishes
-`domains.json` after Lean, leanchecker and four instruction controls
-succeed.
+offsets, validator bytes and comparison operands. The [call checks](src/trace.mkt)
+bind the writer and validator signatures, verify the short-buffer branch
+and compute the validator bits used by the next instruction. Makoto renders
+the Lean claims, reconstructs the stack-depth lookup, checks the initializer
+call target and computes the compact-write verdicts. It generates four
+instruction edits and checks the independent observer's three diagnostics
+and reachability witness before publishing the report. The observer runs
+Lean and leanchecker on every generated proof.
 
 The [observation](fixture.json) comes from image
 `2b1150f4de4057b829f617219b8e24a08ff7dfcab16d70d21ad49e19c3a84e89`.
@@ -24,10 +27,43 @@ reversing a valid UTF-8 verdict fails.
 ```sh
 TEXT_LOANS_CHECK_LEAN=1 formal/native/release/text_loans/test.sh
 (cd formal/lean && lake build Makoto.NativeLoops Makoto.Utf8)
-python3 -B formal/native/release/text_fixture_progress.py --domains-only \
+sh formal/native/release/text_fixture_progress.sh --domains-only \
     "$IMAGE" "$CORE" "$work/text-domains"
 ```
+
+The [progress proof](../fixture_progress/README.md) uses the resulting call domains.
 
 The executable takes the observation, control template, validator
 template, writer template and memory theorem. It writes the projected
 report on the first line and the complete Lean module on the rest.
+
+## Private stack and return
+
+The [closed-example harness](../../package_closed.py) binds the probe,
+guard and imported calls to the linked image. It passes those addresses,
+the Core signature and the instruction bytes to [the stack checker](src/stack.mkt).
+For `--closed` the checker verifies the Unit ABI and return sequence as
+well as the initializer. The harness symbolically executes the suffix
+starting just after `memcpy`. All stack bytes outside the initialized
+regions and the saved registers and canary remain poisoned.
+
+[release.hex](release.hex) contains the 460 bytes at address 41324 in
+the same release. The 1,023 iterations of four 16-byte stores cover
+65,472 bytes. Seven tail stores complete the 65,535-byte range. Makoto
+checks every byte exactly once with `std::byte_ranges::claim` and emits
+the [Lean coverage and separation claims](initial.lean.inc) for the
+131,200-byte frame. The [checked body](checked.hex) contains all 456
+bytes at address 38488 in the linked checked image
+`4d8e76ab22fe2a167adec69891439d11c78b2c6aad6b765f78b45d9c84a44a44`.
+It uses a 131,216-byte frame. Reproducing this layout used the same Core
+(`0634f9612946ea10e07ad570ba506a08a607c50bd3a64cea68db1776d5713e59`),
+checked C from `makotoc emit-c` and the normal
+[link flags](../../norito.py) with Clang's `-mllvm -inline-threshold=160`.
+The default inline threshold on this host yields different frame offsets.
+
+The fixture above also needs `xxd`. It checks the exact initializer
+theorems and body digests for both routines, then rejects 90 prefix word
+edits, 18 return sequence edits, 12 signature or address changes,
+a repeated store and a zero loop increment. The optional Lean pass covers
+the five call sites. The closed-example harness replays the private stack
+theorem in its call context.

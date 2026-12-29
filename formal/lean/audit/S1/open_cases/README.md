@@ -1,11 +1,14 @@
 # OpenLoans, OpenBoxes and Combined examples
 
 The [Makoto driver](src/main.mkt) selects source fixtures, renders Lean
-sample modules, and prepares proof and ownership controls. The shared
-[release host](../open_loans_release.py) stages the tools and archive
-directories, calls the existing CoreVC reductions, and checks compiler
-diagnostics. The samples read witnesses in Ofuda order. The release
-verifier remains responsible for authenticating those witnesses.
+sample modules and prepares proof and ownership controls. The shared
+[release host](host.sh) stages the tools and archive directories and
+calls the separate statement and receipt readers. The [archive
+reader](src/release.mkt) measures the complete payload, binds each
+obligation to its inventory row, and checks the artifact and Core
+digests. The [release controls](src/actions.mkt) check the pinned
+tools, interpreter transcript, refusal codes and exact failed goals.
+The release verifier remains responsible for authenticating witnesses.
 
 Run the focused checks from the repository root with `jq`, `shasum`
 and a Kamotsu built from this checkout. The default builds the package
@@ -22,7 +25,9 @@ The checks cover the 17 source paths and receipt counts, 24 Lean modules
 with synthetic witnesses, 23 false goals and 10 invalid ownership edits.
 They also require refusals for changed release counts, missing source
 spans, malformed evidence identifiers and unpaired edits. The production
-controls add one damaged receipt in each of six packages.
+controls add one damaged receipt in each of six packages. Additional
+fixtures exercise archive completeness, the four LoanCounter controls,
+producer identity and ordered diagnostics.
 
 The second command checks the [shared assumption and dependency
 audits](../loan_cases/src/stages.mkt) and the [supplementary
@@ -30,12 +35,13 @@ census](../loan_cases/src/census.mkt). Set `S1_LOAN_DRIVER` to reuse a
 matching `s1_loan_cases` executable. The four open-program stages
 exercise 27 required and excluded dependency lists. The census compares
 the core, Ofuda and all 121 evidence files for 11 synthetic packages and
-checks their expected VM verdicts. The [host](../combined.py) enumerates
+checks their expected VM verdicts. The [ownership driver](../../../../native/s1_counter_proof)
+checks the package and module sets. Its [host](../combined.sh) enumerates
 directories and invokes Lean for a fresh replay.
 
 To build and verify a release of the driver itself, keep the compiler
 fixed throughout the following commands. Use an absolute path for
-`KAMOTSU`. The tested package discharged 1,273 obligations.
+`KAMOTSU`. The tested package discharged 5,090 obligations.
 
 ```sh
 set -eu
@@ -62,7 +68,7 @@ For the shared checker repeat the sequence with `here=formal/lean/audit/S1/loan_
 `S1_LOAN_DRIVER="$exe" sh "$here/check.sh" --rust`. Replace the initial
 source copy with `sh "$here/build.sh" "$work" "$KAMOTSU"` so that the
 temporary package also contains the shared Core tree library. Its tested
-build discharged 3,887 obligations. The Rust comparison needs the local Rust
+build discharged 5,958 obligations. The Rust comparison needs the local Rust
 toolchain and the locked Cargo dependencies available offline.
 
 The archived reports identify the original scripts by digest. Their
@@ -72,6 +78,7 @@ control fixtures against the driver digest before comparing those
 fields. A change to the replacement closure requires a fresh comparison.
 
 For the archived proofs or live compiler checks, use the separate
-pinned tools and packets described in [OpenLoans](../OPEN-LOANS.md#reproduction),
+pinned tools and packets described in [LoanCounter](../LOAN-COUNTER.md),
+[OpenLoans](../OPEN-LOANS.md#reproduction),
 [OpenBoxes](../OPEN-BOXES.md#reproduction) and [Combined](../COMBINED.md#reproduction).
 The focused checks alone do not establish the Lean theorems.

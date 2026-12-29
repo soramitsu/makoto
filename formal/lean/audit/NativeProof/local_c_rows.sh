@@ -29,7 +29,7 @@ trap 'rm -rf "$work"' EXIT
 trap 'exit 1' HUP INT TERM
 if [[ -z $sources ]]; then
     sources=$work/sources
-    python3 -B "$here/local_c_direct.py" --history "$history" --stage-c "$sources"
+    bash "$here/local_c_direct.sh" --history "$history" --stage-c "$sources"
 else
     sources=$(cd "$sources" && pwd -P)
 fi

@@ -1,0 +1,175 @@
+use terms::Goal;
+use terms::add;
+use std::json::field;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::bytes::copy;
+use std::bytes::join;
+use std::bytes::concat;
+use std::template::render;
+use std::template::render_one;
+use std::template::render_two;
+use std::decimal::digits;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+
+fn choice(names: &[Vec<u8>], a: usize, b: usize) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    let mut clear = false;
+    put(&mut out,b"(");
+    for k in 0usize..names.len() {
+        if k >= names.len() { return None; }
+        if k != a && k != b {
+            if !clear { put(&mut out,b"clear"); clear = true; }
+            put(&mut out,b" _");
+            put(&mut out,&names[k]);
+        }
+    }
+    if clear { put(&mut out,b"; "); }
+    put(&mut out,b"omega)");
+    finish(out)
+}
+
+fn tactics(names: &[Vec<u8>]) -> Option<Vec<u8>> uses alloc {
+    let mut parts: Vec<Vec<u8>> = vec_new();
+    let n = names.len();
+    let empty = choice(&names,n,n)?;
+    add(&mut parts,empty)?;
+    for i in 0usize..n {
+        let one = choice(&names,i,n)?;
+        add(&mut parts,one)?;
+    }
+    for j in 0usize..n {
+        if j >= n { return None; }
+        for k in j+1..n {
+            let pair = choice(&names,j,k)?;
+            add(&mut parts,pair)?;
+        }
+    }
+    join(&parts,b" | ")
+}
+
+fn local_check(g: &Goal, props: &[u8], steps: &[u8], name: &[u8], statement: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let args = [copy(&name)?,copy(&g.variables)?,copy(&props)?,copy(&statement)?,copy(&steps)?];
+    render(b"private theorem @0@ @1@ @2@ : @3@ := by\n  classical\n  first | @4@\n",&args)
+}
+
+fn negative(g: &Goal, statement: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut hyps: Vec<Vec<u8>> = vec_new();
+    for k in 0usize..g.premises.len() {
+        if k >= g.premises.len() { return None; }
+        let n = digits(k as u64)?;
+        let decl = render_two(b"(_h@0@ : @1@)",&n,&g.premises[k])?;
+        add(&mut hyps,decl)?;
+    }
+    let args = [copy(&g.variables)?,join(&hyps,b" ")?,copy(&statement)?];
+    render(b"example @0@ @1@ : @2@+1 := by omega\n",&args)
+}
+
+fn representatives(d: &[u8], graph: usize, length: usize) -> Option<Vec<usize>> uses alloc {
+    let edges = array_offsets(&d,field(&d,graph,b"edges"))?;
+    let reps = array_offsets(&d,field(&d,graph,b"representatives"))?;
+    if edges.len() != length || reps.len() != length { return None; }
+    let mut ids: Vec<usize> = vec_new();
+    for i in 0usize..length {
+        if i >= edges.len() || i >= reps.len() { return None; }
+        let kids = array_offsets(&d,edges[i])?;
+        for j in 0usize..kids.len() {
+            if j >= kids.len() || unsigned(&d,kids[j])? as usize >= i { return None; }
+        }
+        if i >= reps.len() { return None; }
+        let r = unsigned(&d,reps[i])? as usize;
+        if r >= reps.len() || unsigned(&d,reps[r])? as usize != r { return None; }
+        let ok = vec_try_reserve(&mut ids,1);
+        if !ok { return None; }
+        vec_push(&mut ids,r);
+    }
+    Some(ids)
+}
+
+pub fn build(d: &[u8], graph: usize, index: usize, branch: usize) -> Option<Checks> {
+    if graph >= d.len() { return None; }
+    let g = terms::goal(&d,field(&d,graph,b"goal"))?;
+    let branches = array_offsets(&d,field(&d,graph,b"branches"))?;
+    if branches.len() != 1 { return None; }
+    let rows = array_offsets(&d,branches[0])?;
+    let nodes = array_offsets(&d,field(&d,graph,b"nodes"))?;
+    if g.premises.len() >= 14 || rows.len() > 32 || nodes.len() > 1024 { return None; }
+    let reps = representatives(&d,graph,nodes.len())?;
+    let columns = array_offsets(&d,field(&d,graph,b"columns"))?;
+    let mut coords: Vec<Vec<u8>> = vec_new();
+    let mut lower = 0usize;
+    for k in 0usize..columns.len() {
+        if k >= columns.len() { return None; }
+        let r = unsigned(&d,columns[k])? as usize;
+        if r < lower || r >= nodes.len() || r >= reps.len() || reps[r] != r { return None; }
+        let coord = string(&d,nodes[r])?;
+        add(&mut coords,coord)?;
+        lower = r+1;
+    }
+    let mut arguments: Vec<Vec<u8>> = vec_new();
+    let mut formals: Vec<Vec<u8>> = vec_new();
+    let mut names: Vec<Vec<u8>> = vec_new();
+    for k in 0usize..g.names.len() {
+        if k >= g.names.len() { return None; }
+        let arg = copy(&g.names[k])?;
+        add(&mut arguments,arg)?;
+    }
+    if g.premises.len() >= 14 { return None; }
+    let count = g.premises.len()+1;
+    for k in 0usize..count {
+        let name = if k < g.premises.len() {
+            let n = digits((k+1) as u64)?;
+            concat(b"h",&n)?
+        } else { copy(b"counterexample")? };
+        let prop = if k < g.premises.len() { copy(&g.premises[k])? } else { render_one(b"\xc2\xac (@0@)",&g.claim)? };
+        let arg = copy(&name)?;
+        let formal = render_two(b"(_@0@ : @1@)",&name,&prop)?;
+        add(&mut formals,formal)?;
+        add(&mut arguments,arg)?;
+        add(&mut names,name)?;
+    }
+    let props = join(&formals,b" ")?;
+    let steps = tactics(&names)?;
+    let id = digits(index as u64)?;
+    let mut pieces: Vec<Vec<u8>> = vec_new();
+    let mut facts: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let n = digits(i as u64)?;
+        let name = render_two(b"classRow@0@_@1@",&id,&n)?;
+        let claim = terms::nonnegative(&d,rows[i],&coords)?;
+        let item = local_check(&g,&props,&steps,&name,&claim)?;
+        let applied = terms::invoke(&name,&arguments)?;
+        add(&mut pieces,item)?;
+        add(&mut facts,applied)?;
+    }
+    let mut changed: Vec<u8> = vec_new();
+    for i in 0usize..reps.len() {
+        if i >= reps.len() || i >= nodes.len() { return None; }
+        let r = reps[i];
+        let mut selected = false;
+        for k in 0usize..columns.len() {
+            if k >= columns.len() { return None; }
+            if unsigned(&d,columns[k])? as usize == r { selected = true; }
+        }
+        if i != r && selected {
+            if r >= nodes.len() || i >= nodes.len() { return None; }
+            let n = digits(i as u64)?;
+            let name = render_two(b"classMerge@0@_@1@",&id,&n)?;
+            let left = string(&d,nodes[i])?;
+            let right = string(&d,nodes[r])?;
+            let claim = render_two(b"((@0@) : Int) = (@1@)",&left,&right)?;
+            let item = local_check(&g,&props,&steps,&name,&claim)?;
+            add(&mut pieces,item)?;
+            if changed.len() == 0 { changed = negative(&g,&claim)?; }
+        }
+    }
+    let number = digits(branch as u64)?;
+    let reject = concat(b"reject",&number)?;
+    let args = [join(&pieces,b"\n")?,id,copy(&g.statement)?,copy(&g.intro)?,terms::invoke(&reject,&coords)?,terms::conjunction(&facts)?];
+    let leaf = render(b"@0@private def classGoal@1@ : Prop :=\n@2@\ntheorem classLeaf@1@ : classGoal@1@ := by\n  classical\n  intro @3@\n  apply Classical.byContradiction\n  intro counterexample\n  apply @4@\n  exact @5@\nrun_cmd checkNativeProofAxioms \x60classLeaf@1@\n",&args)?;
+    Some(Checks { theorem:leaf, changed:changed })
+}

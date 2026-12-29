@@ -1,0 +1,127 @@
+pub fn valid(start: usize, end: usize) -> bool {
+    start <= end
+}
+
+fn step(start: usize, end: usize) -> Option<Span>
+    ensures match result {
+        Some(v) => start < v.start && v.start <= v.end && v.end <= end,
+        None => true,
+    }
+{
+    if start >= end { return None; }
+    Some(Span { start: start + 1, end: end })
+}
+
+fn chain(input: Span) -> Option<Span>
+    ensures match result {
+        Some(v) => input.start < v.start && v.start <= v.end && v.end == input.end,
+        None => true,
+    }
+{
+    let first = match step(input.start, input.end) {
+        Some(v) => v,
+        None => { return None; }
+    };
+    let second = match step(first.start, input.end) {
+        Some(v) => v,
+        None => { return None; }
+    };
+    let third = match step(second.start, input.end) {
+        Some(v) => v,
+        None => { return None; }
+    };
+    if third.end == input.end { Some(third) } else { None }
+}
+
+fn packed(input: Span, tag: u8) -> Option<Entry>
+    ensures match result {
+        Some(v) => input.start < v.raw.start && v.raw.start <= v.raw.end && v.raw.end <= input.end,
+        None => true,
+    }
+{
+    let first = match step(input.start, input.end) {
+        Some(v) => v,
+        None => { return None; }
+    };
+    let second = match step(first.start, input.end) {
+        Some(v) => v,
+        None => { return None; }
+    };
+    match step(second.start, input.end) {
+        Some(bytes) => Some(Entry { marker: tag, raw: bytes }),
+        None => None,
+    }
+}
+
+fn reserve(n: usize) -> Option<usize>
+    ensures match result {
+        Some(v) => n <= 8 && 0 < v && v == 8 + width(n as int) + n && v <= 24,
+        None => n > 8,
+    }
+{
+    if n > 8 { return None; }
+    Some(8 + n + n)
+}
+
+fn amount(n: usize, mode: Kind) -> usize
+    ensures n <= 8 ==> result <= 8
+    ensures result == (if mode == Kind::Fixed { 8 } else { width(n as int) })
+{
+    if mode == Kind::Fixed { return 8; }
+    n
+}
+
+fn mark(out: &mut [u8], at: usize, mode: Kind, n: usize) -> Option<usize>
+    ensures match result {
+        Some(v) => (v <= out.len() && at <= v) && v == at + (if mode == Kind::Fixed { 8 } else { width(n as int) }),
+        None => out == old(out) && at + (if mode == Kind::Fixed { 8 } else { width(n as int) }) > out.len(),
+    }
+{
+    let len = amount(n, mode);
+    if at > out.len() || len > out.len() - at { return None; }
+    Some(at + len)
+}
+
+fn count(out: &mut [u8], at: usize, mode: Kind, n: usize) -> Option<usize>
+    requires at + 8 <= out.len()
+    ensures match result {
+        Some(v) => (v <= out.len() && at <= v) && counted(out, at as int, v as int, mode == Kind::Fixed, n as int),
+        None => out == old(out) && at + (if mode == Kind::Fixed { width(n as int) } else { 8 }) > out.len(),
+    }
+{
+    Some(at + 8)
+}
+
+fn fill(out: &mut [u8], at: usize, n: usize) -> Option<usize>
+    requires at + 24 <= out.len()
+    ensures match result {
+        Some(v) => at < v && v <= out.len() && v == (at + 8) + width(n as int) + n,
+        None => n > 8,
+    }
+{
+    let len = match reserve(n) {
+        Some(v) => v,
+        None => { return None; }
+    };
+    let first = mark(&mut out, at, Kind::Compact, n);
+    let slot = match first {
+        Some(v) => v,
+        None => { return None; }
+    };
+    let second = count(&mut out, slot, Kind::Compact, n);
+    let expected = slot + 8;
+    assert second == Some(expected);
+    if n > 0 { let value = out[expected]; }
+    Some(at + len)
+}
+
+fn exact(out: &mut [u8], at: usize, n: usize) -> usize
+    requires at + 24 <= out.len()
+    requires n <= 8
+{
+    let prefix = amount(n, Kind::Compact);
+    let next = mark(&mut out, at, Kind::Compact, n);
+    let expected = at + prefix;
+    assert next == Some(expected);
+    expected
+}

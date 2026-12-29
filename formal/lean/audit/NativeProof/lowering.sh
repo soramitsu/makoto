@@ -14,7 +14,7 @@ first=$native/lower.rs
 second=/dev/null
 key=${1-}
 case "$key" in
-    countdown_projection|countdown_emitted|countdown_guard_keys|countdown_occurrences|source_assumptions|carrier_defaults|assumption_ledger)
+    countdown_projection|countdown_emitted|countdown_guard_keys|countdown_occurrences|source_assumptions|carrier_defaults|assumption_ledger|loop_cut)
         exec bash "$here/runner/listing.sh" "$@" ;;
     recursive_descent) unit=DescentSource proof=- first=$ukehi/countdown/descent.rs ;;
     statement_frame) unit=StatementFrameSource proof=StatementFrame first=$ukehi/term.rs ;;

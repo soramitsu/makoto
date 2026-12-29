@@ -1,0 +1,345 @@
+use terms::add;
+use terms::Goal;
+use std::bytes::copy;
+use std::bytes::join;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::json::field;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::boolean;
+use std::json_value::string;
+use std::decimal::digits;
+use std::template::render;
+use std::template::render_one;
+use std::template::render_two;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+
+struct Atom {
+    row: Vec<BigInt>,
+    name: Vec<u8>,
+    concrete: Vec<u8>,
+}
+
+struct Formula {
+    atoms: Vec<Atom>,
+    hypotheses: Vec<u8>,
+    requirements: Vec<Vec<u8>>,
+}
+
+fn column(name: &[u8], ty: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if equal(&ty,b"Int") { return copy(&name); }
+    if equal(&ty,b"Bool") { return render_one(b"(if @0@ then (0 : Int) else -1)",&name); }
+    if equal(&ty,b"Prop") { return render_one(b"(@@ite Int @0@ (Classical.propDecidable _) 0 (-1))",&name); }
+    if std::bytes::starts_with(&ty,b"List ") { return render_one(b"(Makoto.Seq.len @0@)",&name); }
+    None
+}
+
+fn coordinates(d: &[u8], graph: usize, g: &Goal) -> Option<Vec<Vec<u8>>> uses alloc {
+    let indices = array_offsets(&d,field(&d,graph,b"columns"))?;
+    let mut result_xs: Vec<Vec<u8>> = vec_new();
+    let mut lower = 0usize;
+    for k in 0usize..indices.len() {
+        if k >= indices.len() { return None; }
+        let i = unsigned(&d,indices[k])? as usize;
+        if i < lower || i >= g.names.len() || i >= g.types.len() { return None; }
+        let expr = column(&g.names[i],&g.types[i])?;
+        add(&mut result_xs,expr)?;
+        lower = i+1;
+    }
+    Some(result_xs)
+}
+
+fn combined(d: &[u8], node: &[usize], op: &[u8], prior: &[Vec<u8>]) -> Option<Vec<u8>> uses alloc {
+    if node.len() < 2 { return None; }
+    if equal(&op,b"constant") && node.len() == 2 {
+        if boolean(&d,node[1])? { return copy(b"True"); }
+        return copy(b"False");
+    }
+    let i = unsigned(&d,node[1])? as usize;
+    if i >= prior.len() { return None; }
+    if equal(&op,b"not") && node.len() == 2 { return render_one(b"(\xc2\xac @0@)",&prior[i]); }
+    if node.len() != 3 { return None; }
+    let j = unsigned(&d,node[2])? as usize;
+    if j >= prior.len() { return None; }
+    if equal(&op,b"and") { return render_two(b"(@0@ \xe2\x88\xa7 @1@)",&prior[i],&prior[j]); }
+    if equal(&op,b"or") { return render_two(b"(@0@ \xe2\x88\xa8 @1@)",&prior[i],&prior[j]); }
+    if equal(&op,b"iff") { return render_two(b"(@0@ \xe2\x86\x94 @1@)",&prior[i],&prior[j]); }
+    None
+}
+
+fn signed(expr: &[u8], positive: bool) -> Option<Vec<u8>> uses alloc {
+    if positive { return copy(&expr); }
+    render_one(b"(\xc2\xac@0@)",&expr)
+}
+
+fn expressions(d: &[u8], graph: usize, xs: &[Vec<u8>]) -> Option<Formula> uses alloc {
+    let nodes = array_offsets(&d,field(&d,graph,b"nodes"))?;
+    let mut atoms: Vec<Atom> = vec_new();
+    let mut symbolic: Vec<Vec<u8>> = vec_new();
+    let mut source: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..nodes.len() {
+        if i >= nodes.len() { return None; }
+        let node = array_offsets(&d,nodes[i])?;
+        if node.len() < 2 { return None; }
+        let op = string(&d,node[0])?;
+        if equal(&op,b"atom") {
+            if node.len() != 2 { return None; }
+            let row_pos = node[1];
+            let row = terms::row(&d,row_pos)?;
+            for j in 0usize..atoms.len() {
+                if j >= atoms.len() || std::integer_vector::equal(&row,&atoms[j].row) { return None; }
+            }
+            let concrete = terms::nonnegative(&d,row_pos,&xs)?;
+            let n = digits(i as u64)?;
+            let name = concat(b"a",&n)?;
+            let sym = copy(&name)?;
+            let actual = render_one(b"(@0@)",&concrete)?;
+            add(&mut symbolic,sym)?;
+            add(&mut source,actual)?;
+            let ok = vec_try_reserve(&mut atoms,1);
+            if !ok { return None; }
+            vec_push(&mut atoms,Atom { row:row, name:name, concrete:concrete });
+        } else {
+            let sym = combined(&d,&node,&op,&symbolic)?;
+            let actual = combined(&d,&node,&op,&source)?;
+            if sym.len() > 100000 || actual.len() > 67108864 { return None; }
+            add(&mut symbolic,sym)?;
+            add(&mut source,actual)?;
+        }
+    }
+    let roots = array_offsets(&d,field(&d,graph,b"roots"))?;
+    if roots.len() == 0 { return None; }
+    let mut parts: Vec<Vec<u8>> = vec_new();
+    let mut requirements: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..roots.len() {
+        if i >= roots.len() { return None; }
+        let pair = array_offsets(&d,roots[i])?;
+        if pair.len() != 2 { return None; }
+        let j = unsigned(&d,pair[0])? as usize;
+        let positive = boolean(&d,pair[1])?;
+        if j >= symbolic.len() || j >= source.len() || (i+1 == roots.len() && positive) { return None; }
+        let term = signed(&symbolic[j],positive)?;
+        let part = render_one(b"(@0@)",&term)?;
+        let req = signed(&source[j],positive)?;
+        add(&mut parts,part)?;
+        add(&mut requirements,req)?;
+    }
+    Some(Formula { atoms:atoms, hypotheses:join(&parts,b" \xe2\x88\xa7 ")?, requirements:requirements })
+}
+
+fn signed_atom(d: &[u8], pos: usize, atoms: &[Atom]) -> Option<Vec<u8>> uses alloc {
+    let row = terms::row(&d,pos)?;
+    for i in 0usize..atoms.len() {
+        if i >= atoms.len() { return None; }
+        if std::integer_vector::equal(&row,&atoms[i].row) { return copy(&atoms[i].name); }
+    }
+    let opposite = std::integer_vector::complement_nonnegative(&row)?;
+    for i in 0usize..atoms.len() {
+        if i >= atoms.len() { return None; }
+        if std::integer_vector::equal(&opposite,&atoms[i].row) {
+            return render_one(b"(\xc2\xac @0@)",&atoms[i].name);
+        }
+    }
+    if row.len() == 0 { return None; }
+    let negative = row[0] < 0;
+    for j in 1usize..row.len() {
+        if j >= row.len() || row[j] != 0 { return None; }
+    }
+    if negative { return copy(b"False"); }
+    copy(b"True")
+}
+
+fn path(d: &[u8], pos: usize, atoms: &[Atom]) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&d,pos)?;
+    if rows.len() == 0 { return copy(b"(True)"); }
+    let mut parts: Vec<Vec<u8>> = vec_new();
+    for j in 0usize..rows.len() {
+        if j >= rows.len() { return None; }
+        let name = signed_atom(&d,rows[j],&atoms)?;
+        let fact = render_one(b"(@0@)",&name)?;
+        add(&mut parts,fact)?;
+    }
+    let clause = join(&parts,b" \xe2\x88\xa7 ")?;
+    render_one(b"(@0@)",&clause)
+}
+
+fn cover(d: &[u8], branches: &[usize], f: &Formula, id: &[u8], drop_last: bool) -> Option<Vec<u8>> uses alloc {
+    let mut paths: Vec<Vec<u8>> = vec_new();
+    let mut decls: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..branches.len() {
+        if i >= branches.len() { return None; }
+        if !drop_last || i+1 < branches.len() {
+            let clause = path(&d,branches[i],&f.atoms)?;
+            add(&mut paths,clause)?;
+        }
+    }
+    for i in 0usize..f.atoms.len() {
+        if i >= f.atoms.len() { return None; }
+        let decl = render_one(b"(@0@ : Prop)",&f.atoms[i].name)?;
+        add(&mut decls,decl)?;
+    }
+    let choices = if paths.len() == 0 { copy(b"False")? } else { join(&paths,b" \xe2\x88\xa8 ")? };
+    let args = [copy(&id)?,join(&decls,b" ")?,copy(&f.hypotheses)?,choices];
+    render(b"theorem cover@0@ @1@ : (@2@) \xe2\x86\x92 (@3@) := by\n  classical\n  grind\n",&args)
+}
+
+fn fallback(g: &Goal) -> Option<Vec<u8>> uses alloc {
+    let mut cases: Vec<Vec<u8>> = vec_new();
+    for k in 0usize..g.names.len() {
+        if k >= g.types.len() || k >= g.names.len() { return None; }
+        if equal(&g.types[k],b"Bool") {
+            let item = concat(b"cases ",&g.names[k])?;
+            add(&mut cases,item)?;
+        } else if equal(&g.types[k],b"Prop") {
+            let n = digits(k as u64)?;
+            let item = render_two(b"by_cases flag@0@ : @1@",&n,&g.names[k])?;
+            add(&mut cases,item)?;
+        }
+    }
+    if cases.len() == 0 || cases.len() > 4 { return copy(b""); }
+    let steps = join(&cases,b" <;> ")?;
+    render_one(b" | (@0@ <;> simp_all <;> omega)",&steps)
+}
+
+struct Sources {
+    positions: Vec<Vec<u8>>,
+    claims: Vec<Vec<u8>>,
+}
+
+fn premises(d: &[u8], graph: usize, g: &Goal, length: usize) -> Option<Sources> uses alloc {
+    let included = array_offsets(&d,field(&d,graph,b"included"))?;
+    if length == 0 { return None; }
+    let mut positions: Vec<Vec<u8>> = vec_new();
+    let mut claims: Vec<Vec<u8>> = vec_new();
+    for k in 0usize..included.len() {
+        if k >= included.len() { return None; }
+        let j = included.len()-1-k;
+        if j >= included.len() { return None; }
+        if boolean(&d,included[j])? {
+            if j >= g.premises.len() { return None; }
+            let text = copy(&g.premises[j])?;
+            let n = digits((j+1) as u64)?;
+            let h = concat(b"h",&n)?;
+            add(&mut positions,h)?;
+            add(&mut claims,text)?;
+        }
+    }
+    if length == 0 || positions.len() > length-1 { return None; }
+    let missing = length-1-positions.len();
+    for i in 0usize..missing {
+        let truth = copy(b"True")?;
+        let intro = copy(b"True.intro")?;
+        add(&mut positions,intro)?;
+        add(&mut claims,truth)?;
+    }
+    let final_name = copy(b"noClaim")?;
+    let negated = render_one(b"\xc2\xac (@0@)",&g.claim)?;
+    add(&mut positions,final_name)?;
+    add(&mut claims,negated)?;
+    Some(Sources { positions:positions, claims:claims })
+}
+
+fn apply_port(name: &[u8], names: &[Vec<u8>], last: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut args: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let item = copy(&names[i])?;
+        add(&mut args,item)?;
+    }
+    let p = copy(&last)?;
+    add(&mut args,p)?;
+    terms::invoke(&name,&args)
+}
+
+fn ports(out: &mut std::byte_writer::Writer, id: &[u8], g: &Goal, f: &Formula, src: &Sources) -> Option<Vec<u8>> uses alloc {
+    let extra = fallback(&g)?;
+    let mut proofs: Vec<Vec<u8>> = vec_new();
+    for j in 0usize..f.requirements.len() {
+        if j >= src.positions.len() || j >= src.claims.len() || j >= f.requirements.len() { return None; }
+        let n = digits(j as u64)?;
+        let name = render_two(b"port@0@_@1@",&id,&n)?;
+        let args = [copy(&name)?,copy(&g.variables)?,copy(&src.claims[j])?,copy(&f.requirements[j])?,copy(&extra)?];
+        let theorem = render(b"private theorem @0@ @1@ (h : @2@) : @3@ := by\n  classical\n  first | exact h | trivial | omega | (simp_all <;> omega)@4@ | (simp_all [Makoto.Seq.len] <;> omega) | grind\n",&args)?;
+        if j != 0 { put(&mut out,b"\n"); }
+        put(&mut out,&theorem);
+        let applied = apply_port(&name,&g.names,&src.positions[j])?;
+        add(&mut proofs,applied)?;
+    }
+    let product = terms::conjunction(&proofs)?;
+    let mut concrete: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..f.atoms.len() {
+        if i >= f.atoms.len() { return None; }
+        let entry = copy(&f.atoms[i].concrete)?;
+        add(&mut concrete,entry)?;
+    }
+    let name = concat(b"cover",&id)?;
+    apply_port(&name,&concrete,&product)
+}
+
+fn leaves(out: &mut std::byte_writer::Writer, d: &[u8], branches: &[usize], start: usize, xs: &[Vec<u8>]) -> Option<()> uses alloc {
+    if branches.len() == 0 { put(&mut out,b"  exact choices\n"); return Some(()); }
+    if branches.len() == 1 {
+        put(&mut out,b"  have path0 := choices\n");
+    } else {
+        put(&mut out,b"  rcases choices with ");
+        for i in 0usize..branches.len() {
+            if i != 0 { put(&mut out,b" | "); }
+            put(&mut out,b"path");
+            number(&mut out,i as u64);
+        }
+        put(&mut out,b"\n");
+    }
+    for j in 0usize..branches.len() {
+        if j >= branches.len() || start > usize::MAX-j { return None; }
+        let n = digits((start+j) as u64)?;
+        let target = concat(b"reject",&n)?;
+        let application = terms::invoke(&target,&xs)?;
+        put(&mut out,b"  \xc2\xb7 apply ");
+        put(&mut out,&application);
+        let rows = array_offsets(&d,branches[j])?;
+        if rows.len() > 1 {
+            put(&mut out,b"\n    rcases path");
+            number(&mut out,j as u64);
+            put(&mut out,b" with \xe2\x9f\xa8");
+            for k in 0usize..rows.len() {
+                if k != 0 { put(&mut out,b","); }
+                put(&mut out,b"s");
+                number(&mut out,k as u64);
+            }
+            put(&mut out,b"\xe2\x9f\xa9\n    repeat' apply And.intro\n    all_goals first | assumption | omega\n");
+        } else { put(&mut out,b"\n    first | assumption | omega\n"); }
+    }
+    Some(())
+}
+
+pub fn build(d: &[u8], graph: usize, index: usize, branch: usize) -> Option<Checks> {
+    if graph >= d.len() { return None; }
+    let id = digits(index as u64)?;
+    let g = terms::goal(&d,field(&d,graph,b"goal"))?;
+    let xs = coordinates(&d,graph,&g)?;
+    let f = expressions(&d,graph,&xs)?;
+    let branches = array_offsets(&d,field(&d,graph,b"branches"))?;
+    let coverage = cover(&d,&branches,&f,&id,false)?;
+    let mut out = writer();
+    put(&mut out,&coverage);
+    let src = premises(&d,graph,&g,f.requirements.len())?;
+    let choices = ports(&mut out,&id,&g,&f,&src)?;
+    let head = render_two(b"private def goal@0@ : Prop :=\n@1@\ntheorem leaf@0@ : goal@0@ := by\n  classical\n",&id,&g.statement)?;
+    put(&mut out,&head);
+    if g.intro.len() != 0 {
+        put(&mut out,b"  intro ");
+        put(&mut out,&g.intro);
+        put(&mut out,b"\n");
+    }
+    put(&mut out,b"  apply Classical.byContradiction\n  intro noClaim\n  have choices := ");
+    put(&mut out,&choices);
+    put(&mut out,b"\n");
+    leaves(&mut out,&d,&branches,branch,&xs)?;
+    let checks = render_one(b"run_cmd checkNativeProofAxioms \x60cover@0@\nrun_cmd checkNativeProofAxioms \x60leaf@0@\n",&id)?;
+    put(&mut out,&checks);
+    Some(Checks { theorem:finish(out)?, changed:cover(&d,&branches,&f,&id,true)? })
+}

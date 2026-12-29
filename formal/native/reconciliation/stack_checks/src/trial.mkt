@@ -1,0 +1,173 @@
+// Keep identities, execution order and unpaired Rust receipt timings while
+// transplanting the four paired clocks across experiments. The independent
+// reader must still reject the repeated block of 120 integer tuples.
+use std::csv_record::Record;
+use std::csv_record::position;
+use std::csv_record::line;
+use std::csv_record::record;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number128;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::copy;
+use std::decimal::parse_u64;
+use std::json_string::encode;
+
+const PAIRS: usize = 120;
+
+fn paired(name: &[u8], chain: bool) -> Option<Vec<u8>> uses alloc {
+    if equal(&name,b"makoto_ns") || equal(&name,b"makoto_cpu_ns") { return copy(&name); }
+    if equal(&name,b"rust_ns") || equal(&name,b"rust_columns_ns") {
+        if chain { return copy(b"rust_columns_ns"); }
+        return copy(b"rust_ns");
+    }
+    if equal(&name,b"rust_cpu_ns") || equal(&name,b"rust_columns_cpu_ns") {
+        if chain { return copy(b"rust_columns_cpu_ns"); }
+        return copy(b"rust_cpu_ns");
+    }
+    None
+}
+
+fn revised(header: &Record, row: &Record, donor: &Record, sample: &Record,
+           edit: usize) -> Option<Vec<u8>> uses alloc {
+    let mut fields: Vec<Vec<u8>> = vec_new();
+    let mut changed = 0usize;
+    for i in 0usize..header.fields.len() {
+        if i >= header.fields.len() || i >= row.fields.len() { return None; }
+        let mut value = copy(&row.fields[i])?;
+        let mut alter = false;
+        if edit <= 4 || edit == 11 {
+            match paired(&header.fields[i],edit == 2) {
+                Some(name) => {
+                    if edit == 11 {
+                        // Double both sides. Ratios stay unchanged.
+                        let n = parse_u64(&value)?;
+                        let mut out = writer();
+                        number128(&mut out,2*(n as u128));
+                        value = finish(out)?;
+                    } else {
+                        let idx = position(&donor,&name)?;
+                        if idx >= sample.fields.len() { return None; }
+                        value = copy(&sample.fields[idx])?;
+                    }
+                    alter = true;
+                },
+                None => {},
+            }
+        } else if (edit == 5 || edit == 6) && equal(&header.fields[i],b"seed") {
+            value = copy(b"0")?;
+            alter = true;
+        } else if edit == 7 && equal(&header.fields[i],b"order") {
+            value = copy(b"RM")?;
+            alter = true;
+        } else if edit == 8 && equal(&header.fields[i],b"receipts") {
+            value = copy(b"999999")?;
+            alter = true;
+        } else if edit == 10 && equal(&header.fields[i],b"rust_cpu_ns") {
+            value = copy(b"0")?;
+            alter = true;
+        }
+        if alter {
+            if changed >= 4 { return None; }
+            changed += 1;
+        }
+        let room = vec_try_reserve(&mut fields,1);
+        if !room { return None; }
+        vec_push(&mut fields,value);
+    }
+    let required = if edit <= 4 || edit == 11 { 4usize } else { 1usize };
+    if changed != required { return None; }
+    line(&fields)
+}
+
+fn apply(data: &[u8], source: &[u8], edit: usize) -> Option<Vec<u8>> uses alloc {
+    let first = if edit == 0 || edit == 4 { PAIRS } else { 0usize };
+    let count = if edit <= 4 || edit == 6 { PAIRS } else { 1usize };
+    let header = record(&data,0)?;
+    let donor = record(&source,0)?;
+    let mut out = writer();
+    let row = line(&header.fields)?;
+    put(&mut out,&row);
+    let mut pos = header.next;
+    let mut from = donor.next;
+    let mut index = 0usize;
+    while pos < data.len()
+        decreases data.len()-pos
+    {
+        let r = record(&data,pos)?;
+        if r.fields.len() != header.fields.len() { return None; }
+        if edit != 9 && index >= first && index-first < count {
+            if edit <= 4 {
+                let sample = record(&source,from)?;
+                if sample.fields.len() != donor.fields.len() { return None; }
+                from = sample.next;
+                let changed = revised(&header,&r,&donor,&sample,edit)?;
+                put(&mut out,&changed);
+            } else {
+                let changed = revised(&header,&r,&header,&r,edit)?;
+                put(&mut out,&changed);
+            }
+        } else if edit != 9 || r.next != data.len() {
+            let unchanged = line(&r.fields)?;
+            put(&mut out,&unchanged);
+        }
+        if index >= data.len() { return None; }
+        index += 1;
+        pos = r.next;
+    }
+    if index < first || index-first < count { return None; }
+    finish(out)
+}
+
+fn change(out: &mut Writer, edit: usize, name: &[u8], raw: &[u8], source: &[u8],
+          label: &[u8], reason: &[u8]) -> Option<()> uses alloc {
+    let csv = apply(&raw,&source,edit)?;
+    let text = encode(&csv)?;
+    if edit != 0 { put(&mut out,b","); }
+    put(&mut out,b"[\"");
+    put(&mut out,&name);
+    put(&mut out,b"\",\"");
+    put(&mut out,&label);
+    put(&mut out,b"\",\"");
+    put(&mut out,&reason);
+    put(&mut out,b"\",");
+    put(&mut out,&text);
+    put(&mut out,b"]");
+    Some(())
+}
+
+pub fn clocks(slices: &[u8], chain: &[u8], hold: &[u8], earlier: &[u8],
+              primary: &[u8], prior: &[u8]) -> Option<Vec<u8>> {
+    let mut out = writer();
+    put(&mut out,b"[");
+    change(&mut out,0,b"slices",&slices,&slices,
+           b"changed mix, same clocks",b"repeated timing block")?;
+    change(&mut out,1,b"slices",&slices,&earlier,
+           b"third into fourth",b"repeated timing block")?;
+    change(&mut out,2,b"chain",&chain,&primary,
+           b"primary, changed Rust receipts",b"repeated timing block")?;
+    change(&mut out,3,b"chain",&chain,&prior,
+           b"holdout into chain",b"repeated timing block")?;
+    change(&mut out,4,b"hold",&hold,&prior,
+           b"holdout into another seed",b"repeated clocks")?;
+    change(&mut out,5,b"hold",&hold,&hold,
+           b"wrong seed",b"incomplete or repeated clocks")?;
+    change(&mut out,6,b"hold",&hold,&hold,
+           b"renamed seed",b"wrong holdout seeds")?;
+    change(&mut out,7,b"slices",&slices,&slices,
+           b"changed order",b"wrong trial order")?;
+    change(&mut out,8,b"chain",&chain,&chain,
+           b"wrong length",b"wrong chained length")?;
+    change(&mut out,9,b"hold",&hold,&hold,
+           b"missing pair",b"incomplete or repeated clocks")?;
+    change(&mut out,10,b"slices",&slices,&slices,
+           b"zero CPU",b"bad duration")?;
+    change(&mut out,11,b"slices",&slices,&slices,
+           b"same ratios, different clocks",b"changed clock files")?;
+    put(&mut out,b"]");
+    let body = finish(out)?;
+    if body.len() <= 2 { return None; }
+    Some(body)
+}

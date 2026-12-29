@@ -1,0 +1,142 @@
+use decode::read;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::hexadecimal;
+use std::byte_writer::finish;
+use std::decimal::digits;
+
+fn same(left: &Schedule, right: &Schedule) -> bool {
+    for i in 0usize..16usize {
+        let a = left.calls[i];
+        let b = right.calls[i];
+        if a.site != b.site || a.lo != b.lo || a.hi != b.hi { return false; }
+    }
+    true
+}
+
+fn duplicate(code: &[u32]) -> Option<[u32;281]> {
+    if code.len() != 281 { return None; }
+    let mut data = [0u32;281];
+    for pc in 0usize..281usize {
+        if pc >= code.len() { return None; }
+        data[pc] = code[pc];
+    }
+    Some(data)
+}
+
+pub fn changed(code: &[u32], link: &Link) -> Option<Gap> {
+    if code.len() != 281 { return None; }
+    let positions = [0usize,9,13,15,16,19,24,25,26,27,48,248,254,267,275,277,280];
+    let masks = [0x400u32,1,1,0x400,0x10000,1,0x10000,0x20,0x400,1,0x1000,0x20,0x20,1,0x400,0x20,1];
+    let mut altered = duplicate(&code)?;
+    for i in 0usize..17usize {
+        let pc = positions[i];
+        if pc >= 281 || pc >= code.len() { return None; }
+        altered[pc] = code[pc]^masks[i];
+        match read(&altered,&link,true) {
+            Some(_) => {
+                let id = digits(pc as u64)?;
+                eprint_bytes(b"accepted changed timing instruction at ");
+                eprint_bytes(&id);
+                eprint_bytes(b"\n");
+                return None;
+            },
+            None => {},
+        }
+        altered[pc] = code[pc];
+    }
+    // Change the first high endpoint and its expected count to 65534,
+    // preserving local consistency but skipping a row before the next call.
+    altered[14] = altered[14]^32;
+    altered[18] = altered[18]^32;
+    let schedule = read(&altered,&link,false)?;
+    Some(Gap { rejected:positions.len(), schedule:schedule })
+}
+
+// Include every instruction of the first block, both extended literal
+// forms and the shared assertion path in the Lean mutation statements.
+fn examples(out: &mut Writer, code: &[u32]) -> Option<Vec<u8>> uses alloc {
+    let positions = [14usize,15,16,17,18,19,20,21,22,23,24,25,26,27,32,46,50,54,56,248,249,254,258,260,278,279,280];
+    let bits = [5u32,5,16,5,5,0,0,0,0,0,16,5,10,5,16,5,5,5,5,6,0,5,5,5,0,0,0];
+    let mut text = writer();
+    put(&mut out,b"[");
+    for i in 0usize..27usize {
+        let pc = positions[i];
+        let bit = bits[i];
+        if pc >= code.len() || bit >= 32 { return None; }
+        if i > 0 {
+            put(&mut out,b",");
+            put(&mut text,b"\n");
+        }
+        put(&mut out,b"[");
+        number(&mut out,pc as u64);
+        put(&mut out,b",");
+        number(&mut out,bit as u64);
+        put(&mut out,b"]");
+        put(&mut text,b"example : agrees (image.set ");
+        number(&mut text,pc as u64);
+        put(&mut text,b" 0x");
+        hexadecimal(&mut text,(code[pc]^(1u32 <<% bit)) as u64,1);
+        put(&mut text,b") = false := by rfl");
+    }
+    put(&mut out,b"]");
+    finish(text)
+}
+
+pub fn classify(code: &[u32], link: &Link) -> Option<Changes> {
+    if code.len() != 281 { return None; }
+    let schedule = read(&code,&link,false)?;
+    let mut widths = writer();
+    let mut count = 0usize;
+    let mut alternate = duplicate(&code)?;
+    let mut altered = duplicate(&code)?;
+    for pc in 0usize..281usize {
+        if pc >= code.len() { return None; }
+        let word = code[pc];
+        for bit in 0usize..32usize {
+            let next = word^(1u32 <<% (bit as u32));
+            if pc >= 281 { return None; }
+            altered[pc] = next;
+            match read(&altered,&link,true) {
+                Some(candidate) => {
+                    let opcode = word >> 21;
+                    if bit != 31 || (opcode != 0x294 && opcode != 0x694) || !same(&candidate,&schedule) {
+                        eprint_bytes(b"unexpected accepted word\n");
+                        return None;
+                    }
+                    if count >= 281 { return None; }
+                    if count > 0 { put(&mut widths,b","); }
+                    number(&mut widths,pc as u64);
+                    count += 1;
+                    alternate[pc] = next;
+                },
+                None => {},
+            }
+        }
+        altered[pc] = word;
+    }
+    let combined = read(&alternate,&link,true)?;
+    if count != 42 || !same(&combined,&schedule) {
+        eprint_bytes(b"MOVZ variants disagree\n");
+        return None;
+    }
+    let sites = finish(widths)?;
+    let mut out = writer();
+    put(&mut out,b"{\"rejected\":");
+    number(&mut out,(281*32-count) as u64);
+    put(&mut out,b",\"movz_widths\":[");
+    put(&mut out,&sites);
+    put(&mut out,b"],\"lean_edits\":");
+    let edits = examples(&mut out,&code)?;
+    put(&mut out,b"}");
+    let summary = finish(out)?;
+    let mut data: Vec<u32> = vec_new();
+    for i in 0usize..281usize {
+        let room = vec_try_reserve(&mut data,1);
+        if !room { return None; }
+        vec_push(&mut data,alternate[i]);
+    }
+    Some(Changes { alternate:data, summary:summary, examples:edits })
+}

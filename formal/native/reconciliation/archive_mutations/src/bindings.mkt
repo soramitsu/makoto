@@ -1,0 +1,91 @@
+use std::json::field;
+use std::json::item;
+use std::json::end;
+use std::json::is_value;
+use std::json_edit::replace_value;
+use std::json_order::sorted_utf8;
+use std::json_order::compact_ascii;
+use std::json_text::spaced;
+use std::json_value::array_offsets;
+use std::byte_index::Key;
+use std::byte_index::sort_unique;
+use std::byte_index::lookup;
+use std::bytes::concat;
+use std::bytes::equal;
+use edits::record;
+
+pub fn reassign(raw: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() == 0 { return None; }
+    let doc = sorted_utf8(&raw)?;
+    let rows = field(&doc,0,b"obligations");
+    let first = field(&doc,item(&doc,rows,0),b"evidence");
+    let next = field(&doc,item(&doc,rows,1),b"evidence");
+    let limit = end(&doc,next);
+    if first >= doc.len() || next >= limit || limit > doc.len() { return None; }
+    let changed = replace_value(&doc,first,&doc[next..limit])?;
+    if equal(&doc,&changed) { return None; }
+    Some(changed)
+}
+
+// Compare canonical JSON string tokens. A changed escape spelling of
+// the same ID must not turn a shared obligation into an added one.
+fn id(doc: &[u8], at: usize) -> Option<Key> {
+    let start = field(&doc,at,b"id");
+    if start >= doc.len() || doc[start] != 34 { return None; }
+    let limit = end(&doc,start);
+    if start >= limit || limit > doc.len() { return None; }
+    Some(Key { start:start, end:limit, value:at })
+}
+
+pub fn added(before: &[u8], after: &[u8]) -> Option<Vec<u8>> {
+    if before.len() == 0 || after.len() == 0 { return None; }
+    let base = sorted_utf8(&before)?;
+    let current = sorted_utf8(&after)?;
+    let previous = array_offsets(&base,field(&base,0,b"obligations"))?;
+    let rows = array_offsets(&current,field(&current,0,b"obligations"))?;
+    let mut keys: Vec<Key> = vec_new();
+    for i in 0usize..previous.len() {
+        if i >= previous.len() { return None; }
+        let key = id(&base,previous[i])?;
+        let ok = vec_try_reserve(&mut keys,1);
+        if !ok { return None; }
+        vec_push(&mut keys,key);
+    }
+    let sorted = sort_unique(&base,&mut keys);
+    if !sorted { return None; }
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let key = id(&current,rows[i])?;
+        if key.start >= key.end || key.end > current.len() { return None; }
+        match lookup(&base,&keys,&current[key.start..key.end]) {
+            Some(_) => {},
+            None => {
+                let goal = field(&current,key.value,b"goal");
+                let bad = b"\"sha256:0000000000000000000000000000000000000000000000000000000000000000\"";
+                let changed = replace_value(&current,goal,&bad)?;
+                if equal(&current,&changed) { return None; }
+                return Some(changed);
+            },
+        }
+    }
+    None
+}
+
+pub fn chain(out: &mut Vec<u8>, reference: &[u8], harness: &[u8], object: &[u8], manifest: &[u8])
+    -> Option<()>
+{
+    if manifest.len() == 0 { return None; }
+    let doc = compact_ascii(&manifest)?;
+    let gate = field(&doc,0,b"exit");
+    if gate >= doc.len() { return None; }
+    let code = if is_value(&doc,gate,b"0") { 50u8 } else { 48u8 };
+    let new_gate = [code];
+    let changed = replace_value(&doc,gate,&new_gate)?;
+    let text = spaced(&changed)?;
+    let main = concat(&harness,b" ")?;
+    let obj = concat(&object,b" ")?;
+    record(&mut out,b"selfcheck.rs",b"selfcheck.rs",b"changed build inputs",&reference)?;
+    record(&mut out,b"main.rs",b"main.rs",b"changed build inputs",&main)?;
+    record(&mut out,b"kernel.o",b"kernel.o",b"different C object",&obj)?;
+    record(&mut out,b"repeat/manifest.json",b"reversed gate",b"exit disagrees",&text)
+}

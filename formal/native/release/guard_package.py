@@ -18,13 +18,14 @@ from core_closed import abi_layout, closed_theorem, execute
 from core_expr import Terms, boolean
 from core_stack import StackPointer, stack_read
 from release.composition import FixtureDomains
-from flow import PIN, annotate, linkage, literal, words
-from macho import Image, require
+from macho import Image, PIN, annotate, linkage, literal, require, words
 from norito import sha, write_json
-from release import (
-    guard_indirect, guard_indirect_digest, guard_indirect_final, guard_indirect_init,
-    guards,
-    guard_indirect_sha, guard_indirect_sha_fixtures, guard_indirect_text,
+from release.failure_flow import (
+    compile_guard_module,
+    expected_guarded_entries,
+    guard_site,
+    semantic_proofs,
+    write_module,
 )
 
 GROUPS = {
@@ -145,7 +146,7 @@ def unit_observations(image, core):
             continue
         ws = words(raw)
         depths, _ = annotate(base, ws, set(image.starts), imports, probes)
-        guard = guards.guard_site(image, base, ws, depths, terminal, got)
+        guard = guard_site(image, base, ws, depths, terminal, got)
         if not guard:
             continue
         require(fn["ret"] == "Unit" and not any(fn[k] for k in ("params", "requires", "effects")),
@@ -164,6 +165,40 @@ def unit_observations(image, core):
     return rows, body
 
 
+def initial_guards(image, core, out):
+    """Collect Core/linked executions for the native constructor write check."""
+    out = Path(out).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    imports, probes = linkage(image)
+    terminal, = [pc for pc, name in imports.items() if name == "___stack_chk_fail"]
+    cookie, = [pc for pc, bind in image.bind_names.items() if bind == ("___stack_chk_guard", 1, 0)]
+    program = encoded(core)
+    ranges = run_checker("image", ["ranges"], [image.data, program])
+    index = run_checker("image", ["index"], [image.data])
+    observations = json.loads(run_checker("initial_effects", ["samples"], [image.data, program, ranges, index]))
+    rows, body = [], bytearray()
+    for fid, (base, raw) in image.core_entries(core).items():
+        fn = core["fns"][fid]
+        name = fn["name"]["module"]
+        if name not in ("sha2", "sha512") or fn["name"]["name"] != "new":
+            continue
+        code = words(raw)
+        depths, _ = annotate(base, code, set(image.starts), imports, probes)
+        site = guard_site(image, base, code, depths, terminal, cookie)
+        samples = observations[name]
+        rows.append(dict(name=name, start=base, size=len(raw), depths=depths, site=site, samples=samples))
+        body.extend(raw)
+    templates = [HERE / "guard_indirect_final.lean.inc", HERE / "guard_indirect_init.lean.inc"]
+    templates.extend(HERE / "guard_writes" / name for name in (
+        "Constructor.lean.inc", "Mutation.lean.inc", "Report.json.in", "Mutation.json.in"))
+    source, entries = json.loads(run_checker("release/guard_writes", [], [encoded(rows), body], trailing=templates))
+    digest = compile_guard(out, "InitialGuard", source, [out])
+    report = dict(image_sha256=sha(image.data), proposal_sha256=digest, entries=entries,
+                  assumptions=["declared hidden result storage is valid and disjoint from the private stack"])
+    write_json(out / "initial-guards.json", report)
+    return report
+
+
 def unit_guards(image, core, out):
     out = out.resolve()
     out.mkdir(parents=True, exist_ok=True)
@@ -172,9 +207,159 @@ def unit_guards(image, core, out):
     report, source = json.loads(run_checker("release/guard_units", [], [encoded(rows), body], trailing=templates))
     path = out/"UnitGuardWrites.lean"
     path.write_text(source)
-    guards.compile_module(path, out)
+    compile_guard_module(path, out)
     report.update(image_sha256=sha(image.data), lean_sha256=sha(path.read_bytes()))
     write_json(out/"unit-guards.json", report)
+    return report
+
+
+def frame_guards(image, core, out):
+    """Replay closed frame caller traces and the altered Header result slot."""
+    from release.checksum_domains import HELPER
+    from release.frame_seal_progress import GuardedCaller, GuardOverlap
+
+    out = Path(out).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    entries = image.core_entries(core)
+    ids = {pc: core["fns"][i]["name"]["name"] for i, (pc, _) in entries.items()
+           if core["fns"][i]["name"]["module"] == "frame"}
+    ids[image.address(HELPER)] = "crc"
+    imports, probes = linkage(image)
+    terminal, = [pc for pc, symbol in imports.items() if symbol == "___stack_chk_fail"]
+    cookie, = [pc for pc, symbol in image.bind_names.items() if symbol == ("___stack_chk_guard", 1, 0)]
+    header = ["import Lean", "set_option linter.unusedVariables false", "set_option maxRecDepth 16384",
+              (HERE / "guard_indirect.lean.inc").read_text(), "open Norito.Release.GuardWrites"]
+    source = ["\n".join(header) + "\n"]
+    files = ("Frame.lean.inc", "Frame.json.in", "FrameMutation.lean.inc", "FrameMutation.json.in")
+    templates = [HERE / "guard_units" / name for name in files]
+    rows = []
+    mutation = tail = None
+    for fid, (start, raw) in entries.items():
+        fn = core["fns"][fid]
+        if not fn["test"] or fn["name"]["module"] != "frame":
+            continue
+        require(fn["ret"] == "Unit" and not any(fn[k] for k in ("params", "effects", "requires")), "open frame fixture")
+        code = words(raw)
+        depths, _ = annotate(start, code, set(image.starts), imports, probes)
+        site = guard_site(image, start, code, depths, terminal, cookie)
+        if site is None:
+            require(ids[start] == "segmented_checksum_has_identical_crc_across_each_join"
+                    and code == [0x52800000, 0xd65f03c0], "unrecognized unguarded frame fixture")
+            continue
+        site["allocation"] = max(depths)
+        test = GuardedCaller(image, ids, site)
+        symbol = site["symbol"]
+        require(image.symbol(symbol) == (start, raw), "frame caller bytes disagree with linked symbol")
+        source.append(test.check(symbol) + "\n")
+        data = dict(fid=fid, name="frame::" + ids[start], site=site, saved=test.saved_guard,
+                    seen=sorted(k for sym, k in test.seen if sym == symbol),
+                    footprints=test.footprints, calls=test.callsites)
+        text, row, control = json.loads(run_checker("release/guard_units", ["frame"], [encoded(data), raw],
+                                                    trailing=templates))
+        source.append(text)
+        rows.append(row)
+        if control is not None:
+            require(mutation is None, "duplicate frame control")
+            mutation, tail = control
+            offset = mutation["pc"] - start
+            require(0 <= offset <= len(raw)-4 and struct.unpack_from("<I", raw, offset)[0] == mutation["original"],
+                    "frame control instruction changed")
+            changed = bytearray(raw)
+            struct.pack_into("<I", changed, offset, mutation["mutated"])
+
+            class Changed:
+                def symbol(self, name):
+                    return (start, bytes(changed)) if name == symbol else image.symbol(name)
+
+                def __getattr__(self, name):
+                    return getattr(image, name)
+
+            try:
+                GuardedCaller(Changed(), ids, site).check(symbol)
+            except GuardOverlap as err:
+                require("callee inspect_header" in str(err), "wrong frame control rejection")
+                mutation["reason"] = str(err)
+            else:
+                raise ValueError("overlapping Header result slot survived")
+    require(len(rows) == 5 + int("inspect_header_bounded" in ids.values()) and tail is not None,
+            "missing frame canary evidence")
+    digest = compile_guard(out, "FrameGuardEffects", "".join(source) + tail, [out])
+    report = dict(image_sha256=sha(image.data), proposal_sha256=digest, entries=rows, mutation=mutation,
+                  assumptions=["valid private stack, stable process guard, returning Darwin ABI",
+                               "above incoming SP, certified frame callees confine writes to their exclusive buffer or hidden result; CRC with null output is read-only"])
+    write_json(out / "frame-guards.json", report)
+    return report
+
+
+def sha_fixture_guards(image, core, out):
+    """Trace the closed SHA callers and replay the private store and call proofs."""
+    from sha_final import GuardOverlap
+    from sha_test_entries import GuardedFixture
+
+    out = Path(out).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    entries = image.core_entries(core)
+    names = {pc: "::".join(core["fns"][i]["name"][k] for k in ("module", "name"))
+             for i, (pc, _) in entries.items()}
+    imports, probes = linkage(image)
+    terminal, = [pc for pc, name in imports.items() if name == "___stack_chk_fail"]
+    cookie, = [pc for pc, name in image.bind_names.items() if name == ("___stack_chk_guard", 1, 0)]
+    header = ["import Lean", "set_option maxRecDepth 65536", "set_option maxHeartbeats 0",
+              (HERE / "guard_indirect.lean.inc").read_text(), (HERE / "guard_indirect_unit.lean.inc").read_text(),
+              (HERE / "guard_indirect_sha_fixtures.lean.inc").read_text(),
+              "open Norito.Release.GuardWrites Norito.Release.UnitGuards Norito.Release.ShaFixtureGuards"]
+    source = ["\n".join(header) + "\n"]
+    files = ("Closed.lean.inc", "Closed.json.in", "ClosedMutation.lean.inc", "ClosedMutation.json.in")
+    templates = [HERE / "guard_units" / name for name in files]
+    rows = []
+    mutation = tail = None
+    for fid, (start, raw) in entries.items():
+        fn = core["fns"][fid]
+        if not fn["test"] or fn["name"]["module"] not in ("sha2", "sha512", "sha256"):
+            continue
+        require(fn["ret"] == "Unit" and not any(fn[k] for k in ("params", "effects", "requires")), "open SHA fixture")
+        code = words(raw)
+        depths, _ = annotate(start, code, set(image.starts), imports, probes)
+        depth = max(depths)
+        site = guard_site(image, start, code, depths, terminal, cookie)
+        if site is None:
+            require(names[start] == "sha512::update_prefix_respects_extent_and_preserves_state_on_refusal"
+                    and code == [0x52800000, 0xd65f03c0], "unrecognized unguarded SHA fixture")
+            continue
+        test = GuardedFixture(image, imports, names, site, depth)
+        test.run(start, raw)
+        require(test.saved and test.checked and test.reg[0] == 0, "incomplete guarded execution")
+        data = dict(fid=fid, name=names[start], frame=depth, site=site, seen=sorted(test.seen),
+                    dynamic=test.dynamic_stores, stores=[[pc, sorted(t)] for pc, t in sorted(test.observed.items())],
+                    calls=[[pc, target, names[target], sorted(t)] for (pc, target), t in sorted(test.sites.items())])
+        text, row, control = json.loads(run_checker("release/guard_units", ["sha"], [encoded(data), raw],
+                                                    trailing=templates))
+        source.append(text)
+        rows.append(row)
+        if control is not None:
+            require(mutation is None, "duplicate SHA fixture control")
+            mutation, tail = control
+            offset = mutation["pc"] - start
+            require(0 <= offset <= len(raw)-4 and struct.unpack_from("<I", raw, offset)[0] == mutation["original"],
+                    "SHA fixture control instruction changed")
+            changed = bytearray(raw)
+            struct.pack_into("<I", changed, offset, mutation["mutated"])
+            try:
+                GuardedFixture(image, imports, names, site, depth).run(start, bytes(changed))
+            except GuardOverlap as err:
+                require("X8 indirect result" in str(err), "wrong mutation rejection")
+                mutation["error"] = str(err)
+            else:
+                raise ValueError("shifted SHA-224 output survived the guard checks")
+    require(len(rows) == 6 and tail is not None, "missing SHA/schema proof")
+    path = out / "ShaFixtureGuards.lean"
+    path.write_text("".join(source) + tail)
+    compile_guard_module(path, out)
+    report = dict(image_sha256=sha(image.data), entries=rows, mutation=mutation, lean_sha256=sha(path.read_bytes()),
+                  assumptions=["valid private Darwin stack and stable process guard",
+                               "total certified SHA/schema callees confine caller-visible writes to their declared mutable regions",
+                               "AArch64 symbolic executor for the closed aggregate and fixed-array ABI"])
+    write_json(out / "sha-fixture-guards.json", report)
     return report
 
 
@@ -195,15 +380,241 @@ def decode_image(im,core):
         ws=words(im._function_bytes(start))
         functions[start]=ws
         depths,_=annotate(start,ws,all_starts,imports,probes)
-        site=guards.guard_site(im,start,ws,depths,terminal,got)
+        site=guard_site(im,start,ws,depths,terminal,got)
         if site:
             name,fid=names[start]
             require(name not in protected, "duplicate protected Core name")
             protected[name]=(fid,site,max(depths))
-    expected = guards.expected_guarded_entries({name for name, _ in names.values()})
+    expected = expected_guarded_entries({name for name, _ in names.values()})
     require(protected.keys() == expected and sum(map(len,functions.values()))*4 == im.text.size,
             "expected all guarded routines and all of linked __text")
     return protected,functions,terminal,got
+
+
+def text_guards(image, core, out):
+    """Compose the independently replayed Text object and closed-call domains."""
+    from release.composition import TEXT_FIXTURE, text_domains
+    from native_suite import text_object
+
+    out = Path(out).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    text_object(image, core, out / "object", release=True)
+    domain = text_domains(image, core, out / "domains")
+    require(domain["image_sha256"] == sha(image.data), "Text fixture proof used another binary")
+    named = {"::".join(core["fns"][i]["name"][k] for k in ("module", "name")): entry
+             for i, entry in image.core_entries(core).items()}
+    imports, probes = linkage(image)
+    terminal, = [pc for pc, symbol in imports.items() if symbol == "___stack_chk_fail"]
+    cookie, = [pc for pc, symbol in image.bind_names.items() if symbol == ("___stack_chk_guard", 1, 0)]
+    header = ["import TextObjectCandidate", "import TextFixtureDomains", "set_option linter.unusedVariables false",
+              (HERE / "guard_indirect_final.lean.inc").read_text(), (HERE / "guard_indirect_text.lean.inc").read_text(),
+              "open Norito.Release.TextGuard Norito.Release.FinalGuard"]
+    source = ["\n".join(header) + "\n"]
+    templates = [HERE / "guard_windows" / name for name in ("Text.lean.inc", "TextFixture.lean.inc", "Text.json.in")]
+    rows = []
+    for name in ("text::empty", TEXT_FIXTURE):
+        start, raw = named[name]
+        code = words(raw)
+        depths, _ = annotate(start, code, set(image.starts), imports, probes)
+        site = guard_site(image, start, code, depths, terminal, cookie)
+        require(site is not None, "missing Text guard")
+        data = dict(name=name, depths=depths, site=site, memcpy=[pc for pc, s in imports.items() if s == "_memcpy"],
+                    sites=domain["sites"], memory_sites=domain["memory_sites"])
+        text, row = json.loads(run_checker("release/guard_windows", ["text"], [encoded(data), raw], trailing=templates))
+        source.append(text)
+        rows.append(row)
+    paths = [out, out / "domains", out / "object", PIN / ".lake/build/lib/lean"]
+    digest = compile_guard(out, "TextGuard", "".join(source), paths)
+    report = dict(image_sha256=sha(image.data), source_sha256=digest, entries=rows,
+                  assumptions=["Darwin writable private stack and valid disjoint hidden Text result; bound memcpy, validator and writer footprints"])
+    write_json(out / "text-guards.json", report)
+    return report
+
+
+def write_windows(image, core, out, finalizer):
+    """Observe the linked stores and replay the generated private and output range proofs."""
+    from sha_final import GuardOverlap, guarded_case
+    from sha_digest import guarded_digest
+
+    out = Path(out).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    names = {"::".join(core["fns"][i]["name"][k] for k in ("module", "name")): (i, pc, raw)
+             for i, (pc, raw) in image.core_entries(core).items()}
+    imports, probes = linkage(image)
+    cookie, = [a for a, v in image.bind_names.items() if v == ("___stack_chk_guard", 1, 0)]
+    terminal, = [a for a, v in imports.items() if v == "___stack_chk_fail"]
+    folder = HERE / "guard_windows"
+    header = ["import Lean", "set_option linter.unusedVariables false", (HERE / "guard_indirect_final.lean.inc").read_text(),
+              "open Norito.Release.FinalGuard"]
+    if finalizer:
+        routines = ("sha2::finalize", "sha512::finalize")
+        files = ("Final.lean.inc", "Final.json.in", "Padding.lean.inc", "ZeroControl.lean.inc")
+        mode, module = "final", "FinalGuard"
+    else:
+        routines = ("sha2::digest", "sha2::digest224", "sha512::digest", "sha256::schema_hash")
+        files = ("Digest.lean.inc", "Digest.json.in", "Output.lean.inc", "Private.lean.inc", "LoanControl.lean.inc")
+        header.append((folder / "Mask.lean.inc").read_text().rstrip("\n"))
+        mode, module = "digest", "GuardDigest"
+    source = ["\n".join(header) + "\n"]
+    entries, controls = [], []
+    for full in routines:
+        fid, start, raw = names[full]
+        fn = core["fns"][fid]
+        wide = full.startswith("sha512::")
+        width = 128 if wide else 64
+        family = "sha512" if wide else "sha2"
+        compressor = names[family + "::compress"][1]
+        finish = names[family + "::finalize"][1]
+        code = words(raw)
+        depths, _ = annotate(start, code, set(image.starts), imports, probes)
+        depth = max(depths)
+        site = guard_site(image, start, code, depths, terminal, cookie)
+        require(site is not None, "missing SHA guard")
+        cases, seen = [], set()
+        for tag in range(4 if wide else 1):
+            if finalizer:
+                events, failed = set(), set()
+                for good in (True, False) if wide else (True,):
+                    for residue in range(width):
+                        path = guarded_case(image, imports, site, raw, compressor, width, tag, residue, good,
+                                            events if good else failed)
+                        seen.update(path)
+                cases.append(dict(tag=tag, events=sorted(events | failed), failed=sorted(failed)))
+            else:
+                for good in (True, False) if wide else (True,):
+                    events = set()
+                    for empty in (False, True):
+                        for above in (False, True) if full == "sha2::digest224" else (False,):
+                            mask, capacity = guarded_digest(image, imports, site, raw, core, fn, compressor, finish,
+                                                            depth, tag, empty, good, above, events)
+                    cases.append(dict(tag=tag, good=good, events=sorted(events), mask=mask, capacity=capacity))
+        data = dict(name=full, depth=depth, site=site, fid=fid, cases=cases, seen=sorted(seen),
+                    zeros=[p for p, symbol in imports.items() if symbol == "_bzero"])
+        text, entry, control = json.loads(run_checker("release/guard_windows", [mode], [encoded(data), raw],
+                                                      trailing=[folder / filename for filename in files]))
+        source.append(text)
+        entries.append(entry)
+        if control is not None:
+            offset = control["pc"] - start
+            require(0 <= offset <= len(raw) - 4 and struct.unpack_from("<I", raw, offset)[0] == control["original"],
+                    "SHA control instruction changed")
+            altered = bytearray(raw)
+            struct.pack_into("<I", altered, offset, control["changed"])
+            try:
+                if finalizer:
+                    guarded_case(image, imports, site, altered, compressor, width, 0, width-9, True, set())
+                else:
+                    guarded_digest(image, imports, site, altered, core, fn, compressor, finish,
+                                   depth, 0, True, True, False, set())
+            except GuardOverlap as err:
+                control["reason"] = str(err)
+                controls.append(control)
+            else:
+                raise ValueError("altered SHA write escaped the guard check")
+        if not finalizer:
+            entry["mutation"] = control
+    require(len(controls) == 1, "missing SHA write control")
+    path = out / (module + ".lean")
+    path.write_text("".join(source))
+    compile_guard_module(path, out)
+    report = dict(image_sha256=sha(image.data), entries=entries)
+    if finalizer:
+        report.update(proposal_sha256=sha(path.read_bytes()), mutation=controls[0],
+                      assumptions=["Darwin private stack and declared result are disjoint and valid",
+                                   "Darwin bzero writes within its argument range; certified compressors write state and private stack"])
+    else:
+        report.update(source_sha256=sha(path.read_bytes()),
+                      assumptions=["private stack, valid ABI input/output and known compressor/finalizer writable regions"])
+    write_json(out / (mode + "-guards.json"), report)
+    return report
+
+
+def final_guards(image, core, out):
+    return write_windows(image, core, out, True)
+
+
+def digest_guards(image, core, out):
+    return write_windows(image, core, out, False)
+
+
+def update_packet(rows, site, raw):
+    folder = HERE / "guard_writes"
+    files = ("Guarded.lean.inc", "Overlap.lean.inc", "Indexed.lean.inc", "Wider.lean.inc",
+             "Context.lean.inc", "Inventory.lean.inc", "Site.json.in", "Update.json.in", "Overlap.json.in")
+    metadata = encoded(dict(rows=rows, site=site))
+    return json.loads(run_checker("release/guard_writes", ["updates"], [metadata, raw],
+                                  trailing=[folder / name for name in files]))
+
+
+def update_guards(image, core, out):
+    """Replay the compression and stream observers against the same linked loan proofs."""
+    from macho import check_compression, check_update
+    from native_suite import checker_sources
+    from release import sha_stream_bounds
+
+    out = Path(out).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    loans = sha_stream_bounds.stack_loans(image, core, out)
+    require(loans["image_sha256"] == sha(image.data) and loans["sorted_core_json_sha256"] == sha(encoded(core)),
+            "SHA loan evidence identity mismatch")
+    compressors = check_compression(image, core, out / "compression")
+    traces = check_update(image, core, out / "updates")
+    names = {"::".join(core["fns"][i]["name"][k] for k in ("module", "name")): pc
+             for i, (pc, _) in image.core_entries(core).items()}
+    groups = {}
+    for row in loans["sites"]:
+        groups.setdefault(names[row["caller"]], []).append(row)
+    imports, probes = linkage(image)
+    terminal, = [pc for pc, name in imports.items() if name == "___stack_chk_fail"]
+    got, = [pc for pc, symbol in image.bind_names.items() if symbol == ("___stack_chk_guard", 1, 0)]
+    for model, lines in (
+        ("GuardModel", ["import Flow", (HERE / "guards.lean.inc").read_text()]),
+        ("GuardShaModel", ["import ShaLoans", "import GuardModel", (HERE / "guard_indirect_sha.lean.inc").read_text()]),
+    ):
+        compile_guard_module(write_module(out, model, lines), out)
+    sites, updates, overlap = [], [], []
+    for start, rows in groups.items():
+        raw = image._function_bytes(start)
+        code = words(raw)
+        depths, _ = annotate(start, code, set(image.starts), imports, probes)
+        site = guard_site(image, start, code, depths, terminal, got)
+        require(site is not None, "SHA caller is missing a decoded guard")
+        text, calls, update, control = update_packet(rows, site, raw)
+        module = out / f"GuardShaAt{start}.lean"
+        module.write_text(text)
+        compile_guard_module(module, out)
+        sites.extend(calls)
+        if update is not None:
+            updates.append(update)
+        if control is not None:
+            overlap.append(control)
+    expected = {"sha2::update", "sha512::update"} | ({"sha512::update_prefix"} & names.keys())
+    require({row["routine"] for row in updates} == expected and len(overlap) == 1 and len(sites) == len(loans["sites"]),
+            "missing guarded update or overlap check")
+    files = (Path(__file__), HERE / "guard_indirect_sha.lean.inc", HERE / "failure_flow.py", HERE / "guards.lean.inc",
+             HERE / "sha_stream_bounds.py", HERE / "compose_sha.lean.inc", HERE.parent / "macho.py",
+             HERE.parent / "core_axioms.lean.inc", HERE.parent / "ShaUpdate.lean")
+    inputs = {p.name: sha(p.read_bytes()) for p in files}
+    compression = HERE.parent / "compression"
+    updates_dir = HERE.parent / "update_effects"
+    sources = [*checker_sources(compression), compression / "check.sh", compression / "Prelude.lean.inc",
+               *checker_sources(updates_dir), updates_dir / "check.sh", *checker_sources(HERE.parent / "core_tables")]
+    inputs.update({str(p.relative_to(HERE.parent)): sha(p.read_bytes()) for p in sources})
+    for folder in (HERE / "sha_loans", HERE / "guard_writes"):
+        sources = [*checker_sources(folder), *folder.glob("*.lean.inc"), *folder.glob("*.json.in")]
+        inputs.update({str(p.relative_to(HERE)): sha(p.read_bytes()) for p in sources})
+    report = {
+        "image_sha256": sha(image.data), "sites": sites, "updates": updates,
+        "compressor_footprint_traces": compressors, "update_traces": traces,
+        "linked_words_scanned": loans["linked_instructions_checked_for_incoming_calls"],
+        "overlap_controls": overlap, "input_hashes": inputs,
+        "assumptions": ["valid aligned private Darwin stacks, writable context disjoint from that stack",
+                        "AArch64 instruction models, SHA symbolic memory lifter and Darwin call ABI"],
+        "property": "Every compressor's caller-visible mutable state and private stack preserve its caller's eight saved "
+                    "guard bytes. Every indexed block store and context write in either guarded update preserves the guard.",
+    }
+    write_json(out / "sha-guard.json", report)
+    return report
 
 
 def one_update(folder,report,row,site,ws,loans):
@@ -221,13 +632,10 @@ def one_update(folder,report,row,site,ws,loans):
     text=(folder/f"GuardShaAt{start}.lean").read_text()
     # The input report has no generated module hash for this proof. Reconstruct precisely
     # the evidence from the linked routine and match the emitted module byte for byte.
-    expected=[f"import {stem}", "import GuardShaModel", "open Norito.Native.ShaLoans Norito.Release.GuardSha",
-              "set_option maxRecDepth 524288","set_option maxHeartbeats 0",guard_indirect_sha.call_proof(call,site)]
-    code,recovered=guard_indirect_sha.update_proofs(start,ws,site,call)
-    require(recovered==row,"unexpected indexed store or context footprint")
-    expected.extend(code)
-    if row["routine"]=="sha2::update": expected.append(guard_indirect_sha.overlap_control(call,site)[0])
-    require("\n".join(expected)+"\n"==text,"SHA update proof source does not match decoded words")
+    raw = struct.pack(f"<{len(ws)}I", *ws)
+    expected, sites, recovered, _ = update_packet(calls, site, raw)
+    require(sites == calls and recovered == row, "unexpected indexed store or context footprint")
+    require(expected == text, "SHA update proof source does not match decoded words")
     return body(proposal)+"\n"+body(text),lookup
 
 
@@ -235,7 +643,7 @@ def inventory(protected, functions, terminal, cookie):
     rows = []
     for name, (fid, site, depth) in protected.items():
         code = functions[site["start"]]
-        decoded = guards.semantic_proofs(site, code, fid, cookie, terminal)
+        decoded = semantic_proofs(site, code, fid, cookie, terminal)
         declarations = [line for line in decoded
                         if line.startswith("def ") or line.startswith("theorem ") and "Decoded :" in line]
         rows.append(dict(name=name, fid=fid, site=site, depth=depth, decoded="\n".join(declarations)))
@@ -330,14 +738,14 @@ def reload_proofs(image, core, out):
     out.mkdir(parents=True, exist_ok=True)
     data, functions, terminal = observations(image, core)
     names = {"::".join(fn["name"][k] for k in ("module", "name")) for fn in core["fns"]}
-    data["expected"] = sorted(guards.expected_guarded_entries(names))
+    data["expected"] = sorted(expected_guarded_entries(names))
     base = (HERE / "guard_indirect_reload.lean.inc").read_bytes()
     generated = json.loads(run_checker("release/guard_goals", ["reload"], [encoded(data), base]))
-    # The image observer supplies the independent instruction semantics.
+    # Makoto regenerates each save and reload from the linked words.
     lines = ["import GuardModel", "open Norito.Release.Guards Norito.Native.Flow"]
     for i, row in enumerate(data["rows"]):
         site = row["site"]
-        lines.extend(guards.semantic_proofs(site, functions[site["start"]], i, data["cookie"], terminal))
+        lines.extend(semantic_proofs(site, functions[site["start"]], i, data["cookie"], terminal))
     for name, source in (
         ("Flow", (HERE.parent / "Flow.lean").read_text()),
         ("GuardModel", "import Flow\n" + (HERE / "guards.lean.inc").read_text()),
@@ -378,10 +786,10 @@ def run(image, core, out):
     out = out.resolve()
     out.mkdir(parents=True, exist_ok=True)
     families = {
-        "frame": guard_indirect.frame_fixtures, "init": guard_indirect_init.run,
-        "final": guard_indirect_final.run, "digest": guard_indirect_digest.run,
-        "text": guard_indirect_text.run, "update": guard_indirect_sha.run,
-        "sha_fixtures": guard_indirect_sha_fixtures.run, "units": unit_guards,
+        "frame": frame_guards, "init": initial_guards,
+        "final": final_guards, "digest": digest_guards,
+        "text": text_guards, "update": update_guards,
+        "sha_fixtures": sha_fixture_guards, "units": unit_guards,
     }
     require(families.keys() == GROUPS.keys(), "missing guard proof family")
     with tempfile.TemporaryDirectory(dir=out, prefix=".checking-") as temp:
@@ -417,13 +825,30 @@ if __name__ == "__main__":
     parser=argparse.ArgumentParser(description=__doc__)
     for name in ("image","core","out"):
         parser.add_argument(name,type=Path)
-    parser.add_argument("--mode", choices=("package", "reload", "normal", "bodies", "units"), default="package")
+    parser.add_argument("--mode", choices=("package", "reload", "normal", "bodies", "units", "initial", "updates", "final", "digest", "sha-fixtures", "text", "frame"), default="package")
     parser.add_argument("--proofs", type=Path, help="proof directory containing reload and the eight body groups")
     args=parser.parse_args()
     if bool(args.proofs) != (args.mode in ("normal", "bodies")):
         parser.error("--proofs is required only with --mode normal or bodies")
     inputs = Image(args.image), json.loads(args.core.read_bytes()), args.out
-    if args.mode == "units":
+    if args.mode == "frame":
+        report = frame_guards(*inputs)
+        print(f"Checked {len(report['entries'])} closed frame fixtures")
+    elif args.mode == "text":
+        report = text_guards(*inputs)
+        print(f"Checked {len(report['entries'])} guarded Text entries")
+    elif args.mode == "sha-fixtures":
+        report = sha_fixture_guards(*inputs)
+        print(f"Checked {len(report['entries'])} guarded SHA fixtures")
+    elif args.mode in ("final", "digest"):
+        report = write_windows(*inputs, finalizer=args.mode == "final")
+        print(f"Checked {len(report['entries'])} guarded routines")
+    elif args.mode == "updates":
+        report = update_guards(*inputs)
+        print(f"Checked {len(report['sites'])} guarded compressor calls and {len(report['updates'])} updates")
+    elif args.mode == "initial":
+        print(len(initial_guards(*inputs)["entries"]), "constructors protected")
+    elif args.mode == "units":
         report = unit_guards(*inputs)
         print(f"Checked {len(report['entries'])} closed guard fixtures")
     elif args.mode == "normal":

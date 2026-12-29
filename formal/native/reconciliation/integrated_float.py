@@ -11,7 +11,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 
 import dispatch_c
-import dispatch_checks
+import dispatch_audit as audit
 import effect_graph
 import integrated_policy as policy
 import operand_proofs as proof
@@ -258,12 +258,12 @@ def check_body(a,model):
     def decoder(name):
         return dispatch_c.Reader(name,model[spans["z__Decode"+name]]).read()
     rows,miss = decoder(GROUP)
-    check(miss==misses[GROUP] and list(map(dispatch_checks.convert,rows))==groups[GROUP],
+    check(miss==misses[GROUP] and audit.converted(rows)==groups[GROUP],
           "different FPSIMD dispatch")
     root,miss = decoder("A64")
     # The generated final arm is unconditional. The Sail first-match
     # check independently establishes its positive guard on every seed.
-    check(miss is None and [(dispatch_checks.fields(t),g) for t,g in root]==
+    check(miss is None and audit.converted_routes(root)==
           [*roots["A64"][:-1],([],roots["A64"][-1][1])],"different A64 dispatch")
     for name,(s,h) in pins.items():
         if s:

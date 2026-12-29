@@ -1,0 +1,200 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::hexadecimal;
+use std::byte_writer::decimal_bytes;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::json_text::compact;
+use std::json_string::encode;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::little_endian::load32;
+use std::little_endian::store32;
+
+struct Edit {
+    label: Vec<u8>,
+    pc: usize,
+    word: u32,
+    reason: Vec<u8>,
+    input: Vec<u8>,
+}
+
+fn make(label: &[u8], pc: usize, word: u32, reason: &[u8], input: &[u8])
+    -> Option<Edit> uses alloc {
+    Some(Edit { label:copy(&label)?, pc:pc, word:word, reason:copy(&reason)?, input:copy(&input)? })
+}
+
+// A reason asks for a structural rejection. Its optional input also
+// witnesses a fault in the separate Lean interpreter. An empty reason
+// asks for a complete lift and disagreement with the source instead.
+fn control(i: usize) -> Option<Edit> uses alloc {
+    match i {
+        0 => make(b"truncated",182,0x0,b"function extent",b""),
+        1 => make(b"reserved register",7,0xaa0103f2,b"reserved",b"good zero"),
+        2 => make(b"load before frame",0,0xf94003fe,b"stack read",b"good zero"),
+        3 => make(b"overwrite caller",6,0xa9077bfd,b"outside private",b"good zero"),
+        4 => make(b"uninitialized spill",42,0xa9013bf4,b"frame or totals",b"good zero"),
+        5 => make(b"wrong stride",61,0x3876685b,b"column width",b"good 0 zero maint"),
+        6 => make(b"wrong row",61,0xf877785b,b"row address",b"good 0 zero maint"),
+        7 => make(b"wrong descriptor",45,0xf9400062,b"pointer",b""),
+        8 => make(b"unmodelled call",54,0x94000000,b"unsupported instruction",b"good 0 zero pay"),
+        9 => make(b"unexpected cycle",54,0x14000000,b"unbounded path",b"good 0 zero pay"),
+        10 => make(b"external jump",53,0x14000100,b"outside function",b""),
+        11 => make(b"stale flags",83,0x54000080,b"stale flags",b""),
+        12 => make(b"write to column",158,0xa9005433,b"caller write",b"good 0 zero maint"),
+        13 => make(b"duplicate store",159,0xa9002c10,b"caller write",b"good 0 zero maint"),
+        14 => make(b"aliased destinations",166,0xa94677fd,b"overlapping LDP",b"bad zero"),
+        15 => make(b"wrong LR",166,0xa94677fe,b"restore",b"bad zero"),
+        16 => make(b"unknown return",173,0xd65f0380,b"unsupported instruction",b"bad zero"),
+        17 => make(b"malformedCode",10,0x528000c1,b"",b"bad zero"),
+        18 => make(b"maintenanceFlag",78,0x36180994,b"",b"good 0 zero maint"),
+        19 => make(b"overflowConservation",66,0xeb1e037f,b"",b"good 0 zero { maint with s := 0, c := top }"),
+        20 => make(b"waivedRollback",177,0xd2800014,b"",b"good 0 { zero with wh := top, wl := top } maint"),
+        21 => make(b"paymentCount",56,0x9100066c,b"",b"good 0 { zero with p := 2 } pay"),
+        22 => make(b"assessedCount",114,0xeb0e01df,b"",b"good 0 zero { pay with ac := 2 }"),
+        23 => make(b"wrongLowWord",101,0x8b0f036f,b"",b"good 0 zero maint"),
+        24 => make(b"carryHigh",86,0x9100057c,b"",b"good 0 { zero with sh := 3, sl := top } maint"),
+        25 => make(b"nextIndex",106,0x910006f6,b"",b"two 0 zero maint"),
+        26 => make(b"unknownKind",151,0x528000a1,b"",b"good 0 zero { maint with k := 2 }"),
+        27 => make(b"paymentRollback",174,0xaa0c03f7,b"",b"good 0 { zero with p := 1, ph := top, pl := top } pay"),
+        _ => None,
+    }
+}
+
+fn changed(raw: &[u8], edit: &Edit) -> Option<Vec<u8>> uses alloc {
+    if raw.len() != 728 { return None; }
+    if edit.pc == 182 { return copy(&raw[0..724]); }
+    if edit.pc > 181 { return None; }
+    let pos = 4*edit.pc;
+    if load32(&raw,pos) == edit.word { return None; }
+    let mut image = copy(&raw)?;
+    let ok = store32(&mut image,pos,edit.word);
+    if !ok { return None; }
+    Some(image)
+}
+
+pub fn mutations(raw: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() != 728 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..28usize {
+        let edit = control(i)?;
+        let image = changed(&raw,&edit)?;
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,b"[\"");
+        put(&mut out,&edit.label);
+        put(&mut out,b"\",\"");
+        put(&mut out,&edit.reason);
+        put(&mut out,b"\",");
+        decimal_bytes(&mut out,&image,false);
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn run(code: &mut Writer, edit: &Edit, entry: bool) uses alloc {
+    if entry { put(&mut code,b"entryRun"); } else { put(&mut code,b"iterationRun"); }
+    put(&mut code,b" (image.set ");
+    number(&mut code,edit.pc as u64);
+    put(&mut code,b" 0x");
+    hexadecimal(&mut code,edit.word as u64,1);
+    put(&mut code,b") ");
+    put(&mut code,&edit.input);
+}
+
+fn theorems(code: &mut Writer, edit: &Edit, doc: &[u8], pair: usize) -> Option<()> uses alloc {
+    let offsets = array_offsets(&doc,pair)?;
+    if offsets.len() != 2 { return None; }
+    let start = string(&doc,offsets[0])?;
+    let advance = string(&doc,offsets[1])?;
+    if start.len() == 0 || advance.len() == 0 { return None; }
+    // The backwards edge through PC 56 is reached only by a payment.
+    let entry = edit.pc < 61 && edit.pc != 56;
+    put(&mut code,b"\nprivate def changed_");
+    put(&mut code,&edit.label);
+    if entry {
+        put(&mut code,b" (n : Lengths) (t : Totals) : Exit Totals :=\n  ");
+        put(&mut code,&start);
+    } else {
+        put(&mut code,b" (n : Lengths) (i : Word) (t : Totals) (r : Row) : Exit Totals :=\n  ");
+        put(&mut code,&advance);
+    }
+    put(&mut code,b"\ntheorem execute_");
+    put(&mut code,&edit.label);
+    put(&mut code,b" :\n    ");
+    run(&mut code,&edit,entry || equal(&start,&advance));
+    put(&mut code,b" = some (changed_");
+    put(&mut code,&edit.label);
+    put(&mut code,b" ");
+    put(&mut code,&edit.input);
+    put(&mut code,b") := by rfl\ntheorem reject_");
+    put(&mut code,&edit.label);
+    put(&mut code,b" : changed_");
+    put(&mut code,&edit.label);
+    put(&mut code,b" ");
+    put(&mut code,&edit.input);
+    put(&mut code,b" \xe2\x89\xa0 ");
+    if entry { put(&mut code,b"referenceEntry "); }
+    else { put(&mut code,b"referenceIteration step "); }
+    put(&mut code,&edit.input);
+    put(&mut code,b" := by decide +kernel\n");
+    Some(())
+}
+
+fn name(out: &mut Writer, label: &[u8], comma: bool) uses alloc {
+    if comma { put(&mut out,b","); }
+    put(&mut out,b"\"");
+    put(&mut out,&label);
+    put(&mut out,b"\"");
+}
+
+pub fn render(trees: &[u8], header: &[u8]) -> Option<Vec<u8>> {
+    if header.len() == 0 || trees.len() == 0 { return None; }
+    let doc = compact(&trees)?;
+    let pairs = array_offsets(&doc,0)?;
+    if pairs.len() != 11 { return None; }
+    let mut code = writer();
+    put(&mut code,&header);
+    let mut out = writer();
+    let mut faults = writer();
+    let mut has_fault = false;
+    put(&mut out,b"{\"report\":{\"structural\":[");
+    for i in 0usize..17usize {
+        let edit = control(i)?;
+        name(&mut out,&edit.label,i != 0);
+        if edit.input.len() != 0 {
+            name(&mut faults,&edit.label,has_fault);
+            has_fault = true;
+            put(&mut code,b"example : ");
+            let entry = equal(&edit.input,b"good zero") || equal(&edit.input,b"bad zero");
+            run(&mut code,&edit,entry);
+            put(&mut code,b" = none := by rfl\n");
+        }
+    }
+    let mut semantic = writer();
+    for j in 0usize..11usize {
+        if j >= pairs.len() { return None; }
+        let edit = control(17+j)?;
+        name(&mut semantic,&edit.label,j != 0);
+        theorems(&mut code,&edit,&doc,pairs[j])?;
+    }
+    put(&mut code,b"end NiuePay.Batch\n");
+    let text = finish(code)?;
+    let source = encode(&text)?;
+    let controls = finish(semantic)?;
+    let rejected = finish(faults)?;
+    put(&mut out,b"],\"semantic\":[");
+    put(&mut out,&controls);
+    put(&mut out,b"],\"machine_faults\":[");
+    put(&mut out,&rejected);
+    put(&mut out,b"],\"machine_counterexamples\":[");
+    put(&mut out,&controls);
+    put(&mut out,b"]},\"source\":");
+    put(&mut out,&source);
+    put(&mut out,b"}");
+    finish(out)
+}

@@ -1,0 +1,65 @@
+mod guard;
+mod frames;
+mod entry;
+use std::json_text::compact;
+use std::byte_fields::line;
+use guard::fold;
+use frames::carriers;
+use frames::controls;
+use frames::translated;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::bytes::equal;
+use std::source_text::replace_unique;
+use std::template::render_two;
+
+fn generate(source: &[u8], guards: &[u8], fold_rs: &[u8]) -> Option<Vec<u8>> uses env,fs,alloc {
+    let constants = read_argument(5,1048576)?;
+    let types = read_argument(6,1048576)?;
+    let value = read_argument(7,1048576)?;
+    carriers(&guards,&constants,&types,&value)?;
+    let actual = translated(&source,&guards)?;
+    let changed = replace_unique(&source,b"i < 0 || i >= len as i128",b"i < 0 || i > len as i128")?;
+    let wrong = translated(&changed,&guards)?;
+    if equal(&actual,&wrong) { return None; }
+    let raw = read_argument(8,65536)?;
+    let raw_fold = read_argument(9,65536)?;
+    let edits = compact(&raw)?;
+    let fold_edits = compact(&raw_fold)?;
+    controls(&source,&guards,&edits,false)?;
+    controls(&fold_rs,&guards,&fold_edits,true)?;
+    let pattern = read_argument(10,65536)?;
+    render_two(&pattern,&actual,&wrong)
+}
+
+fn run() -> Option<Vec<u8>> uses env,fs,alloc {
+    let mode = path_argument(1)?;
+    let guards = read_argument(2,1048576)?;
+    let fold_rs = read_argument(3,1048576)?;
+    fold(&fold_rs,&guards)?;
+    if equal(&mode,b"fold") { return Some(vec_new()); }
+    let source = read_argument(4,1048576)?;
+    if equal(&mode,b"translate") { return translated(&source,&guards); }
+    if equal(&mode,b"frames") { return generate(&source,&guards,&fold_rs); }
+    let api = read_argument(5,1048576)?;
+    let scheduler = read_argument(6,1048576)?;
+    let value = read_argument(7,1048576)?;
+    let kernel = read_argument(8,1048576)?;
+    let template = read_argument(9,65536)?;
+    let sig = line(&template,0)?;
+    if equal(&mode,b"project") {
+        return entry::project(&guards,&source,&api,&scheduler,&value,&kernel,&template[sig.start..sig.end]);
+    }
+    if !equal(&mode,b"entry") { return None; }
+    let raw = read_argument(10,65536)?;
+    let edits = compact(&raw)?;
+    let pattern = read_argument(11,65536)?;
+    entry::generate(&guards,&source,&api,&scheduler,&value,&kernel,&template[sig.start..sig.end],&edits,&pattern)
+}
+
+fn main() -> u8 uses env,fs,alloc,io {
+    match run() {
+        Some(text) => { print_bytes(&text); 0 },
+        None => { eprint_bytes(b"changed interpreter frame or entry source\n"); 1 },
+    }
+}

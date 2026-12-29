@@ -1,0 +1,603 @@
+// Bind the generated C names and turn flattened statements into typed
+// lifetime events. The path reader decides which statements are reached.
+use std::byte_fields::line;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::size;
+use std::byte_pool::entry;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::take;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::bytes::starts_with;
+use std::bytes::find;
+use std::source_text::find_last;
+use std::file_args::read_argument;
+use std::json_object::Index;
+use std::json_object::index;
+use std::json_object::get;
+use std::json_string::encode_ascii;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::string;
+
+fn refuse(message: &[u8]) -> Option<()> uses io {
+    eprint_bytes(&message);
+    eprint_bytes(b"\n");
+    None
+}
+
+fn quote(out: &mut Writer, value: &[u8]) -> Option<()> uses alloc {
+    let encoded = encode_ascii(&value)?;
+    put(&mut out,&encoded);
+    Some(())
+}
+
+// The signature alphabet distinguishes sail_int, lbits, the adder and
+// mask tuples. '_' denotes an unmanaged value, '&' an output address.
+fn managed(ty: &[u8]) -> u8 {
+    if equal(&ty,b"sail_int") { return 73; }
+    if equal(&ty,b"lbits") { return 66; }
+    95
+}
+
+fn tuple_kind(ty: &[u8]) -> u8 {
+    if equal(&ty,b"ztuple_z8z5bvzCz0z5bv4z9") { return 65; }
+    if equal(&ty,b"ztuple_z8z5bvzCz0z5bvz9") { return 77; }
+    95
+}
+
+struct Cells {
+    names: Pool,
+    kinds: Vec<u8>,
+    borrowed: usize,
+    local_start: usize,
+}
+
+fn cells() -> Cells uses alloc {
+    Cells { names:pool(), kinds:vec_new(), borrowed:0, local_start:0 }
+}
+
+fn bind(c: &mut Cells, name: &[u8], ty: u8) -> Option<()> uses alloc,io {
+    let id = intern(&mut c.names,&name)?;
+    if id != c.kinds.len() || name.len() == 0 { return refuse(b"shadowed operand"); }
+    let room = vec_try_reserve(&mut c.kinds,1);
+    if !room { return None; }
+    vec_push(&mut c.kinds,ty);
+    Some(())
+}
+
+fn bindings(out: &mut Writer, c: &Cells, first: usize, stop: usize) -> Option<()> uses alloc {
+    put(&mut out,b"{");
+    if first > stop { return None; }
+    for i in first..stop {
+        if i >= c.kinds.len() { return None; }
+        if i > first { put(&mut out,b","); }
+        let name = entry(&c.names,i)?;
+        quote(&mut out,&name)?;
+        put(&mut out,b":\"");
+        let one = [c.kinds[i]];
+        put(&mut out,&one);
+        put(&mut out,b"\"");
+    }
+    put(&mut out,b"}");
+    Some(())
+}
+
+struct Header {
+    name: Vec<u8>,
+    signature: Vec<u8>,
+}
+
+fn header(text: &[u8], c: &mut Cells) -> Option<Header> uses alloc,io {
+    let first = line(&text,0)?;
+    let stop = first.end;
+    if stop < 9 || stop > text.len() || !starts_with(&text,b"unit z") || text[stop-1] != 41 {
+        eprint_bytes(b"unsupported procedure header\n");
+        return None;
+    }
+    let paren = find(&text,b"(",5);
+    if paren < 6 || paren >= stop-1 { return None; }
+    let name = copy(&text[5..paren])?;
+    let mut kinds = writer();
+    let mut pos = paren + 1;
+    while pos < stop-1
+        invariant stop > 0 && stop <= text.len()
+        decreases stop - pos
+    {
+        let end = find(&text[0..stop-1],b", ",pos);
+        if end <= pos || end >= stop { return None; }
+        let arg = copy(&text[pos..end])?;
+        let space = find_last(&arg,b" ");
+        if space == 0 || space >= arg.len() || space+1 == arg.len() { return None; }
+        let tag = managed(&arg[0..space]);
+        let one = [tag];
+        put(&mut kinds,&one);
+        if tag != 95 { bind(&mut c,&arg[space+1..arg.len()],tag)?; }
+        if end == stop-1 { break; }
+        if stop-end < 4 { return None; }
+        pos = end + 2;
+    }
+    c.borrowed = c.kinds.len();
+    let shape = finish(kinds)?;
+    Some(Header { name:name, signature:shape })
+}
+
+struct Signatures {
+    targets: Pool,
+    shapes: Vec<Vec<u8>>,
+    helpers: Index,
+    nofold: bool,
+}
+
+fn signatures(source: &[u8], helpers: &[u8], nofold: bool) -> Option<Signatures> uses alloc,io {
+    let mut names = pool();
+    let mut shapes: Vec<Vec<u8>> = vec_new();
+    let rows = array_offsets(&source,0)?;
+    let room = vec_try_reserve(&mut shapes,rows.len());
+    if !room { return None; }
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let raw = string(&source,rows[i])?;
+        let mut args = cells();
+        let h = header(&raw,&mut args)?;
+        let id = intern(&mut names,&h.name)?;
+        if id != i || shapes.len() >= vec_capacity(&shapes) { return None; }
+        let sig = copy(&h.signature)?;
+        vec_push(&mut shapes,sig);
+    }
+    let table = index(&helpers,0)?;
+    Some(Signatures { targets:names, shapes:shapes, helpers:table, nofold:nofold })
+}
+
+fn globals(c: &mut Cells, layout: &[u8], offset: usize) -> Option<()> uses alloc,io {
+    let slots = index(&layout,offset)?;
+    for i in 0usize..slots.keys.len() {
+        if i >= slots.keys.len() { return None; }
+        let a = slots.keys[i].start;
+        let b = slots.keys[i].end;
+        if a >= b || b > slots.names.len() { return None; }
+        let k = string(&layout,slots.keys[i].value)?;
+        if k.len() != 1 || (k[0] != 73 && k[0] != 66) { return None; }
+        bind(&mut c,&slots.names[a..b],k[0])?;
+    }
+    c.local_start = c.kinds.len();
+    Some(())
+}
+
+// A static descriptor or FPCR name may be shadowed by a local struct.
+// Retain its declaration depth and invalidate it when that block ends.
+fn locals(c: &mut Cells, doc: &[u8], pos: usize, layout: &[u8], shadows: &Index)
+    -> Option<()> uses alloc,io
+{
+    let tokens = array_offsets(&doc,pos)?;
+    let mut depth = 0usize;
+    let mut seen = pool();
+    let mut active: Vec<usize> = vec_new();
+    for i in 0usize..tokens.len() {
+        if i >= tokens.len() { return None; }
+        let t = string(&doc,tokens[i])?;
+        if equal(&t,b"{") {
+            if depth == usize::MAX { return None; }
+            depth += 1;
+            continue;
+        }
+        if equal(&t,b"}") {
+            if depth == 0 { return None; }
+            for j in 0usize..active.len() {
+                if j >= active.len() { return None; }
+                if active[j] == depth { active[j] = 0; }
+            }
+            depth -= 1;
+            continue;
+        }
+        if i < 2 || i+1 == tokens.len() { continue; }
+        if i+1 >= tokens.len() { return None; }
+        let ty = string(&doc,tokens[i-1])?;
+        let prev = string(&doc,tokens[i-2])?;
+        let after = string(&doc,tokens[i+1])?;
+        let id = match locate(&c.names,&t) { Some(j) => j, None => usize::MAX };
+        if id >= c.borrowed && id < c.local_start {
+            if managed(&ty) != 95 || equal(&after,b";") { return refuse(b"managed cell is shadowed"); }
+            continue;
+        }
+        let shadow = match get(&shadows,&t) { Some(j) => j, None => layout.len() };
+        let declaration = equal(&prev,b"struct");
+        let kind = tuple_kind(&ty);
+        if shadow == layout.len() && (id < c.local_start || id == usize::MAX) &&
+                (!declaration || kind == 95) { continue; }
+        if declaration {
+            let new_id = intern(&mut seen,&t)?;
+            if new_id != active.len() || depth == 0 || !equal(&after,b";") {
+                return refuse(b"duplicate C local");
+            }
+            if shadow != layout.len() {
+                let declared = string(&layout,shadow)?;
+                let expect = concat(b"struct ",&ty)?;
+                if !equal(&declared,&expect) { return refuse(b"incorrect shadow type"); }
+            } else {
+                if kind == 95 { return None; }
+                bind(&mut c,&t,kind)?;
+            }
+            let room = vec_try_reserve(&mut active,1);
+            if !room { return None; }
+            vec_push(&mut active,depth);
+        } else {
+            let known = match locate(&seen,&t) {
+                None => false,
+                Some(j) => j < active.len() && active[j] > 0,
+            };
+            if !known { return refuse(b"out of scope local"); }
+        }
+    }
+    if depth != 0 || size(&seen) < shadows.keys.len() || c.kinds.len() < c.local_start ||
+            size(&seen)-shadows.keys.len() != c.kinds.len()-c.local_start {
+        return refuse(b"missing struct declaration");
+    }
+    Some(())
+}
+
+struct Events {
+    out: Writer,
+    first: bool,
+    reads: Vec<usize>,
+    resets: Pool,
+}
+
+fn event(log: &mut Events, op: &[u8], name: &[u8]) -> Option<()> uses alloc {
+    if !log.first { put(&mut log.out,b","); }
+    log.first = false;
+    put(&mut log.out,b"[\"");
+    put(&mut log.out,&op);
+    put(&mut log.out,b"\",");
+    quote(&mut log.out,&name)?;
+    put(&mut log.out,b"]");
+    Some(())
+}
+
+fn variable(c: &Cells, log: &mut Events, ref_name: &[u8]) -> Option<u8> uses alloc,io {
+    let split = find(&ref_name,b".",0);
+    if split > ref_name.len() { return None; }
+    let id = match locate(&c.names,&ref_name[0..split]) {
+        Some(j) => j,
+        None => { return Some(95); },
+    };
+    if id >= c.kinds.len() { return None; }
+    let kind = c.kinds[id];
+    let room = vec_try_reserve(&mut log.reads,1);
+    if !room { return None; }
+    vec_push(&mut log.reads,id);
+    event(&mut log,b"read",&ref_name[0..split])?;
+    if kind == 65 || kind == 77 {
+        if equal(&ref_name[split..ref_name.len()],b".ztup1") {
+            return Some(if kind == 65 { 95u8 } else { 66u8 });
+        }
+        if equal(&ref_name[split..ref_name.len()],b".ztup0") { return Some(66); }
+        eprint_bytes(b"invalid tuple access\n");
+        return None;
+    }
+    if split != ref_name.len() {
+        eprint_bytes(b"unexpected direct access to managed storage\n");
+        return None;
+    }
+    Some(kind)
+}
+
+fn scalar(op: &[u8]) -> bool {
+    equal(&op,b"not") || equal(&op,b"&") || equal(&op,b"|") || equal(&op,b">>") ||
+    equal(&op,b"<<") || equal(&op,b"+") || equal(&op,b"-") || equal(&op,b"*") ||
+    equal(&op,b"==") || equal(&op,b"!=") || equal(&op,b"<") || equal(&op,b">") ||
+    equal(&op,b"<=") || equal(&op,b">=")
+}
+
+fn exceptional(name: &[u8]) -> bool {
+    equal(&name,b"CREATE:zexception") || equal(&name,b"KILL:zexception") ||
+    equal(&name,b"zError_Undefined") || equal(&name,b"zError_See")
+}
+
+fn in_place(name: &[u8]) -> bool {
+    equal(&name,b"add_int") || equal(&name,b"min_int") || equal(&name,b"max_int") ||
+    equal(&name,b"not_bits") || equal(&name,b"zElem_set")
+}
+
+fn atom(doc: &[u8], pos: usize, tag: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let row = array_offsets(&doc,pos)?;
+    if row.len() != 2 { return None; }
+    let op = string(&doc,row[0])?;
+    if !equal(&op,&tag) { return None; }
+    string(&doc,row[1])
+}
+
+// An execution call may borrow distinct static cells, never a temporary
+// tuple or a managed formal borrowed by this invocation.
+fn lend(c: &Cells, log: &mut Events, name: &[u8], doc: &[u8], args: &[usize], shape: &[u8])
+    -> Option<()> uses alloc,io
+{
+    if args.len() != shape.len() { return None; }
+    let mut passed = pool();
+    for i in 0usize..shape.len() {
+        if i >= shape.len() || i >= args.len() { return None; }
+        if shape[i] != 73 && shape[i] != 66 { continue; }
+        let var = atom(&doc,args[i],b"var")?;
+        let id = locate(&c.names,&var)?;
+        if id < c.borrowed || id >= c.local_start { return refuse(b"invalid borrowed argument"); }
+        let n = size(&passed);
+        let ix = intern(&mut passed,&var)?;
+        if ix != n { return refuse(b"shared managed actuals"); }
+        event(&mut log,b"lend",&var)?;
+    }
+    event(&mut log,b"enter",&name)
+}
+
+fn check_call(s: &Signatures, helpers: &[u8], name: &[u8], shape: &[u8]) -> Option<bool> uses alloc,io {
+    match locate(&s.targets,&name) {
+        Some(id) => {
+            if id >= s.shapes.len() { return None; }
+            if equal(&s.shapes[id],&shape) { return Some(true); }
+        },
+        None => {
+            if s.nofold && equal(&name,b"undefined_int") {
+                if equal(&shape,b"&I_") { return Some(false); }
+            } else {
+                match get(&s.helpers,&name) {
+                    Some(k) => {
+                        let expected = string(&helpers,k)?;
+                        if equal(&expected,&shape) { return Some(false); }
+                    },
+                    None => {
+                        let mut unknown = starts_with(&name,b"zexecute_");
+                        for i in 0usize..shape.len() {
+                            if shape[i] != 95 { unknown = true; }
+                        }
+                        if !unknown { return Some(false); }
+                        eprint_bytes(b"unknown signature\n");
+                        return None;
+                    },
+                }
+            }
+        },
+    }
+    eprint_bytes(b"wrong managed types for ");
+    eprint_bytes(&name);
+    eprint_bytes(b"\n");
+    None
+}
+
+fn update(log: &mut Events, name: &[u8], dest: &[u8], id: usize, first_read: usize,
+          doc: &[u8], args: &[usize]) -> Option<()> uses alloc,io {
+    if first_read > log.reads.len() { return None; }
+    let mut used = false;
+    for i in first_read..log.reads.len() {
+        if i >= log.reads.len() { return None; }
+        if log.reads[i] == id {
+            if used || !in_place(&name) || args.len() < 2 {
+                return refuse(b"unsafe overlapping arguments");
+            }
+            let same = match atom(&doc,args[1],b"var") {
+                Some(v) => equal(&v,&dest),
+                None => false,
+            };
+            if !same { return refuse(b"unsafe overlapping arguments"); }
+            used = true;
+        }
+    }
+    if used { event(&mut log,b"in_place",&name)?; }
+    let end = find(&name,b":",0);
+    if end > name.len() { return None; }
+    if equal(&name[0..end],b"CREATE") { return event(&mut log,b"create",&dest); }
+    if equal(&name[0..end],b"KILL") { return event(&mut log,b"kill",&dest); }
+    if equal(&name[0..end],b"RECREATE") {
+        let n = size(&log.resets);
+        let k = intern(&mut log.resets,&dest)?;
+        if k != n { return refuse(b"missing or repeated RECREATE site"); }
+        return event(&mut log,b"reset",&dest);
+    }
+    event(&mut log,b"write",&dest)
+}
+
+fn expression(c: &Cells, s: &Signatures, helpers: &[u8], log: &mut Events,
+              doc: &[u8], pos: usize, allow_write: bool, depth: usize)
+    -> Option<u8> uses alloc,io
+    decreases depth
+{
+    if depth == 0 { return None; }
+    let row = array_offsets(&doc,pos)?;
+    if row.len() < 2 { return None; }
+    let op = string(&doc,row[0])?;
+    if equal(&op,b"var") {
+        if row.len() != 2 { return None; }
+        let value = string(&doc,row[1])?;
+        return variable(&c,&mut log,&value);
+    }
+    if equal(&op,b"lit") || equal(&op,b"string") {
+        if row.len() != 2 { return None; }
+        return Some(95);
+    }
+    if !equal(&op,b"call") {
+        // The C generator lowers short-circuit tests to branches. No
+        // effects or addresses are allowed inside arithmetic operators.
+        if !scalar(&op) { eprint_bytes(b"unrecognized managed expression\n"); return None; }
+        for j in 1usize..row.len() {
+            if j >= row.len() { return None; }
+            let value = expression(&c,&s,&helpers,&mut log,&doc,row[j],false,depth-1)?;
+            if value != 95 { eprint_bytes(b"untyped scratch operand\n"); return None; }
+        }
+        return Some(95);
+    }
+    if row.len() != 3 { return None; }
+    let name = string(&doc,row[1])?;
+    let args = array_offsets(&doc,row[2])?;
+    let mut desc = writer();
+    let mut start = 0usize;
+    let mut dest = usize::MAX;
+    if args.len() > 0 {
+        match atom(&doc,args[0],b"ref") {
+            None => {},
+            Some(v) => {
+                if !allow_write { eprint_bytes(b"nested destination\n"); return None; }
+                match locate(&c.names,&v) {
+                    None => {
+                        if !exceptional(&name) { eprint_bytes(b"unbound scratch address\n"); return None; }
+                        event(&mut log,b"exception",&v)?;
+                        return Some(95);
+                    },
+                    Some(k) => {
+                        if k < c.borrowed { eprint_bytes(b"write to borrowed cell\n"); return None; }
+                        if k >= c.kinds.len() { return None; }
+                        let access = [38u8,c.kinds[k]];
+                        put(&mut desc,&access);
+                        start = 1;
+                        dest = k;
+                    },
+                }
+            },
+        }
+    }
+    let before = log.reads.len();
+    if start > args.len() { return None; }
+    for k in start..args.len() {
+        if k >= args.len() { return None; }
+        let value = expression(&c,&s,&helpers,&mut log,&doc,args[k],false,depth-1)?;
+        let byte = [value];
+        put(&mut desc,&byte);
+    }
+    let shape = finish(desc)?;
+    let execution = check_call(&s,&helpers,&name,&shape)?;
+    if execution { lend(&c,&mut log,&name,&doc,&args,&shape)?; }
+    if dest != usize::MAX {
+        let var = entry(&c.names,dest)?;
+        update(&mut log,&name,&var,dest,before,&doc,&args)?;
+    }
+    Some(95)
+}
+
+fn statement(c: &Cells, s: &Signatures, helpers: &[u8], log: &mut Events, doc: &[u8], pos: usize)
+    -> Option<()> uses alloc,io
+{
+    let row = array_offsets(&doc,pos)?;
+    if row.len() < 2 { return None; }
+    let op = string(&doc,row[0])?;
+    if equal(&op,b"jump") {
+        if row.len() != 2 { return None; }
+        return Some(());
+    }
+    if equal(&op,b"declare") {
+        if row.len() != 3 { return None; }
+        let name = string(&doc,row[1])?;
+        let id = match locate(&c.names,&name) { Some(i) => i, None => { return Some(()); } };
+        if id < c.local_start || id >= c.kinds.len() { return refuse(b"invalid declaration"); }
+        let text = string(&doc,row[2])?;
+        let begin = if starts_with(&text,b"struct:") { 7usize } else { 0usize };
+        if begin > text.len() || tuple_kind(&text[begin..text.len()]) != c.kinds[id] {
+            return refuse(b"invalid declaration");
+        }
+        return event(&mut log,b"declare",&name);
+    }
+    let mut target = row[1];
+    if equal(&op,b"assign") {
+        if row.len() != 4 { return None; }
+        let name = string(&doc,row[1])?;
+        let base = find(&name,b".",0);
+        if base > name.len() { return None; }
+        match locate(&c.names,&name[0..base]) {
+            Some(_) => { return refuse(b"unmanaged copy to cell"); },
+            None => {},
+        }
+        target = row[2];
+    } else if equal(&op,b"test") {
+        if row.len() != 3 { return None; }
+    } else if row.len() != 2 || (!equal(&op,b"return") && !equal(&op,b"eval")) {
+        return refuse(b"unexpected generated statement");
+    }
+    let write = equal(&op,b"eval");
+    let kind = expression(&c,&s,&helpers,&mut log,&doc,target,write,64)?;
+    if kind != 95 { return refuse(b"managed C value used outside helper"); }
+    Some(())
+}
+
+// The row is [procedure name, C source, lexical tokens, flattened code].
+// The Python C reader produces all four fields from the same body.
+fn routine(out: &mut Writer, doc: &[u8], row: &[usize], layout: &[u8], table: &Index,
+           helpers: &[u8], s: &Signatures) -> Option<()> uses alloc,io {
+    if row.len() != 4 { return None; }
+    let name = string(&doc,row[0])?;
+    let text = string(&doc,row[1])?;
+    let mut c = cells();
+    let h = header(&text,&mut c)?;
+    if !equal(&h.name,&name) { return refuse(b"different procedure name"); }
+    let key = get(&table,&name)?;
+    let meta = array_offsets(&layout,key)?;
+    if meta.len() != 2 { return None; }
+    globals(&mut c,&layout,meta[0])?;
+    let shadows = index(&layout,meta[1])?;
+    locals(&mut c,&doc,row[2],&layout,&shadows)?;
+    let code = array_offsets(&doc,row[3])?;
+    let mut log = Events { out:writer(), first:true, reads:vec_new(), resets:pool() };
+    for i in 0usize..code.len() {
+        if i >= code.len() { return None; }
+        if i > 0 { put(&mut log.out,b","); }
+        put(&mut log.out,b"[");
+        log.first = true;
+        statement(&c,&s,&helpers,&mut log,&doc,code[i])?;
+        put(&mut log.out,b"]");
+    }
+    if c.borrowed > c.local_start || size(&log.resets) != c.local_start-c.borrowed {
+        return refuse(b"missing or repeated RECREATE site");
+    }
+    put(&mut out,b"[");
+    quote(&mut out,&name)?;
+    put(&mut out,b",");
+    bindings(&mut out,&c,0,c.borrowed)?;
+    put(&mut out,b",");
+    bindings(&mut out,&c,c.local_start,c.kinds.len())?;
+    put(&mut out,b",");
+    bindings(&mut out,&c,c.borrowed,c.local_start)?;
+    let events = take(&mut log.out)?;
+    put(&mut out,b",[");
+    put(&mut out,&events);
+    put(&mut out,b"]]");
+    Some(())
+}
+
+fn data(n: usize) -> Option<Vec<u8>> uses fs,env,alloc {
+    let raw = read_argument(n,33554432)?;
+    compact(&raw)
+}
+
+fn check() -> Option<Vec<u8>> uses fs,env,alloc,io {
+    let mut mode = [0u8;16];
+    let n = os_arg(1,&mut mode);
+    if n < 1 { return None; }
+    let nofold = equal(&mode[0..n as usize],b"nofold");
+    if !nofold && !equal(&mode[0..n as usize],b"bodies") { return None; }
+    let doc = data(2)?;
+    let layout = data(3)?;
+    let helpers = data(4)?;
+    let targets = data(5)?;
+    let table = index(&layout,0)?;
+    let s = signatures(&targets,&helpers,nofold)?;
+    let rows = array_offsets(&doc,0)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        let row = array_offsets(&doc,rows[i])?;
+        routine(&mut out,&doc,&row,&layout,&table,&helpers,&s)?;
+    }
+    put(&mut out,b"]\n");
+    finish(out)
+}
+
+fn main() -> u8 uses fs,env,alloc,io {
+    match check() {
+        Some(output) => { print_bytes(&output); 0 },
+        None => { eprint_bytes(b"invalid scratch program\n"); 1 },
+    }
+}

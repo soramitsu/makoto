@@ -1,0 +1,121 @@
+use abi::Target;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::decimal::digits;
+use std::json::field;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::template::render_one;
+use std::template::render_two;
+use std::template::render_three;
+
+fn declarations(out: &mut Writer, d: &[u8], functions: &[usize], targets: &[Target])
+    -> Option<Vec<u8>> uses alloc
+{
+    let mut ids = writer();
+    let mut typed = writer();
+    put(&mut ids,b"{");
+    put(&mut out,b"def actual : Nat \xe2\x86\x92 Option Fn\n");
+    for i in 0usize..targets.len() {
+        if i >= targets.len() || targets[i].index >= functions.len() { return None; }
+        let index = targets[i].index;
+        let body = field(&d,functions[index],b"body");
+        let id = digits(index as u64)?;
+        let slots = digits(targets[i].slots as u64)?;
+        let entry = render_two(b"\"@0@\":@1@",&targets[i].name,&id)?;
+        if i > 0 { put(&mut ids,b","); }
+        put(&mut ids,&entry);
+        let erased = execution::block(&d,&functions,body,false)?;
+        let line = render_three(b"| @0@ => some \xe2\x9f\xa8@1@, @2@\xe2\x9f\xa9\n",&id,&slots,&erased)?;
+        put(&mut out,&line);
+        let actual = execution::block(&d,&functions,body,true)?;
+        let args = [std::bytes::copy(&id)?,std::bytes::copy(&targets[i].locals)?,
+            std::bytes::copy(&targets[i].params)?,actual];
+        let fn_def = std::template::render(b"def typed@0@ : TypedFn := \xe2\x9f\xa8@1@, \xe2\x9f\xa8@2@, .flag\xe2\x9f\xa9,@3@\xe2\x9f\xa9\n",&args)?;
+        let signature = render_two(b"theorem abi@0@ : typed@0@.signature.params = @1@ := rfl\n",&id,&targets[i].expected)?;
+        put(&mut typed,&fn_def);
+        put(&mut typed,&signature);
+    }
+    put(&mut ids,b"}");
+    let definitions = finish(typed)?;
+    put(&mut out,b"| _ => none\nopen NativeProof.TypeErasure\n");
+    put(&mut out,&definitions);
+    finish(ids)
+}
+
+fn check_types(out: &mut Writer, targets: &[Target], functions: usize) -> Option<()> uses alloc {
+    let mut actual = writer();
+    let mut checks = writer();
+    let mut last = 0usize;
+    put(&mut out,b"def actualSignatures : Signatures\n");
+    for i in 0usize..targets.len() {
+        if i >= targets.len() || targets[i].index >= functions { return None; }
+        last = targets[i].index;
+        let id = digits(last as u64)?;
+        let signature = render_one(b"  | @0@ => some typed@0@.signature\n",&id)?;
+        put(&mut out,&signature);
+        let checked = render_one(b"theorem checkedTypes@0@ : typed@0@.valid actualSignatures = true := by decide +kernel\n",&id)?;
+        let erased = render_one(b"theorem checkedErasure@0@ : actual @0@ = some typed@0@.erase := rfl\n",&id)?;
+        let audit = render_one(b"run_cmd checkNativeProofAxioms \x60checkedTypes@0@\nrun_cmd checkNativeProofAxioms \x60checkedErasure@0@\n",&id)?;
+        put(&mut checks,&checked);
+        put(&mut checks,&erased);
+        put(&mut checks,&audit);
+        let definition = render_one(b"  | @0@ => some typed@0@\n",&id)?;
+        put(&mut actual,&definition);
+    }
+    let tests = finish(checks)?;
+    let table = finish(actual)?;
+    put(&mut out,b"  | _ => none\n");
+    put(&mut out,&tests);
+    put(&mut out,b"def actualTyped : RuntimeTrace.Program\n");
+    put(&mut out,&table);
+    put(&mut out,b"  | _ => none\ntheorem programErasure : RuntimeTrace.erased actualTyped = actual := by\n  funext i\n");
+    if last >= functions { return None; }
+    for i in 0usize..last+1 { put(&mut out,b"  rcases i with _ | i\n  \xc2\xb7 rfl\n"); }
+    put(&mut out,b"  rfl\nrun_cmd checkNativeProofAxioms \x60programErasure\n");
+    Some(())
+}
+
+fn control(out: &mut Writer, d: &[u8], functions: &[usize], targets: &[Target]) -> Option<()> uses alloc {
+    let mut add = functions.len();
+    for i in 0usize..targets.len() {
+        if i >= targets.len() { return None; }
+        if targets[i].code == 0 { add = targets[i].index; }
+    }
+    if add >= functions.len() { return None; }
+    let edited = execution::alter_tag(&d,field(&d,functions[add],b"body"))?;
+    let updated = array_offsets(&edited,field(&edited,0,b"fns"))?;
+    if add >= updated.len() { return None; }
+    let body = execution::block(&edited,&updated,field(&edited,updated[add],b"body"),true)?;
+    let id = digits(add as u64)?;
+    let stmt = render_two(b"def wrongTag : TypedFn := { typed@0@ with body := @1@ }\n",&id,&body)?;
+    let check = render_one(b"theorem wrongTagErasure : actual @0@ = some wrongTag.erase := rfl\n",&id)?;
+    put(&mut out,&stmt);
+    put(&mut out,&check);
+    put(&mut out,b"theorem wrongTagRejected : wrongTag.valid actualSignatures = false := by decide +kernel\n");
+    put(&mut out,b"run_cmd checkNativeProofAxioms \x60wrongTagErasure\nrun_cmd checkNativeProofAxioms \x60wrongTagRejected");
+    Some(())
+}
+
+pub fn extract(raw: &[u8]) -> Option<Model> {
+    if raw.len() == 0 { return None; }
+    let d = std::json_text::compact(&raw)?;
+    if !std::json_object::unique_names(&d) { return None; }
+    let functions = array_offsets(&d,field(&d,0,b"fns"))?;
+    let targets = abi::targets(&d,&functions)?;
+    let mut out = writer();
+    let ids = declarations(&mut out,&d,&functions,&targets)?;
+    check_types(&mut out,&targets,functions.len())?;
+    control(&mut out,&d,&functions,&targets)?;
+    Some(Model { declaration:finish(out)?, ids:ids })
+}
+
+pub fn kernel(ids: &[u8]) -> Option<Vec<u8>> {
+    if ids.len() == 0 { return None; }
+    let d = std::json_text::compact(&ids)?;
+    let args = [digits(unsigned(&d,field(&d,0,b"contradiction"))?)?,digits(unsigned(&d,field(&d,0,b"add_at"))?)?,
+        digits(unsigned(&d,field(&d,0,b"add_product"))?)?,digits(unsigned(&d,field(&d,0,b"greater"))?)?];
+    std::template::render(b"\xe2\x9f\xa8actual,@0@,@1@,@2@,@3@,rfl,rfl,rfl,rfl\xe2\x9f\xa9",&args)
+}

@@ -13,17 +13,19 @@ else
     sh "$here/build.sh" "$tmp"
     driver=$tmp/target/debug/s1_service
 fi
-unzip -Z1 "$zip" > "$tmp/list"
-sort "$tmp/list" | uniq -d > "$tmp/repeated"
-if [ -s "$tmp/repeated" ]; then echo 'duplicate archive member' >&2; exit 1; fi
-unzip -p "$zip" "$pkg.ofuda" > "$tmp/doc"
+if [ -z "${S1_CONTRACTS:-}" ]; then S1_CONTRACTS=$(sh "$here/../service_build.sh" s1_contracts "$tmp"); fi
+# Read a single snapshot. The Makoto ZIP reader checks for repeated
+# member names and validates the local headers, lengths and CRCs.
+cp "$zip" "$tmp/archive"
+"$S1_CONTRACTS" member "$tmp/archive" "$pkg.ofuda" > "$tmp/doc"
 if [ -n "${S1_PACKAGE_OFUDA:-}" ]; then cmp "$S1_PACKAGE_OFUDA" "$tmp/doc"; fi
 "$driver" keys "$pkg" "$tmp/doc" > "$tmp/keys"
 mkdir "$tmp/receipts"
 while IFS= read -r digest; do
     case $digest in *[!0-9a-f]*) exit 1;; esac
     [ "${#digest}" = 64 ] || exit 1
-    unzip -p "$zip" "$pkg.evidence/$digest" > "$tmp/receipts/$digest"
+    "$S1_CONTRACTS" member "$tmp/archive" "$pkg.evidence/$digest" > "$tmp/receipts/$digest"
 done < "$tmp/keys"
+cmp "$zip" "$tmp/archive"
 if [ "$pkg" = transfer ]; then mkdir "$4"; fi
 "$driver" "$pkg" "$tmp/doc" "$tmp/receipts" "$3" "$4"

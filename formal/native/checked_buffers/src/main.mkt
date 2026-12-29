@@ -1,0 +1,668 @@
+// Check the emitted strided array and nested-field paths. The release
+// decoder in release/array_plans has its own blocks and lane interpreter.
+use std::file_args::read_argument;
+use std::file_args::path_argument;
+use std::bytes::equal;
+use std::bytes::copy;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::byte_writer::decimal_bytes;
+use std::byte_writer::put_json;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json_object::checked;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::string;
+
+fn fixed(code: &[u32], seen: &mut [u8], at: usize, words: &[u32]) -> Option<()> {
+    if at%4 != 0 || at >= 2048 || words.len() > 512 { return None; }
+    for i in 0usize..words.len() {
+        if i >= 512 || i >= words.len() { return None; }
+        let index = at/4+i;
+        if index >= code.len() || index >= seen.len() || code[index] != words[i] { return None; }
+        seen[index] = 1;
+    }
+    Some(())
+}
+
+fn target(code: &[u32], seen: &mut [u8], d: &[u8], at: usize, move_bytes: bool) -> Option<()> uses alloc {
+    let base = unsigned(&d,field(&d,0,b"base"))?;
+    if base%4 != 0 || at%4 != 0 || at >= 2048 || base > u64::MAX-2048 { return None; }
+    let idx = at/4;
+    if idx >= code.len() || idx >= seen.len() { return None; }
+    let w = code[idx];
+    if w>>26 != 37 { return None; }
+    seen[idx] = 1;
+    let pc = std::bit_fields::relative(base+(at as u64),(w&0x3ffffff) as u64,26,2)?;
+    if move_bytes {
+        let offsets = array_offsets(&d,field(&d,0,b"memmove"))?;
+        for i in 0usize..offsets.len() {
+            if i >= offsets.len() { return None; }
+            if unsigned(&d,offsets[i])? == pc { return Some(()); }
+        }
+        return None;
+    }
+    if pc != unsigned(&d,field(&d,0,b"target"))? { return None; }
+    Some(())
+}
+
+fn write_paths(code: &[u32], seen: &mut [u8]) -> Option<()> {
+    // Establish the private frame; CINC and CSEL implement [9,2,1]. The
+    // UDIV compares n <= (len-pos)/stride after SUBS excluded pos>len.
+    let at0 = [0xa9bb67fau32,0xa9015ff8,0xa90257f6,0xa9034ff4,0xa9047bfd,0x910103fd,0xf9400408,
+        0x7100045f,0x52800029,0x9a891529,0x7100005f,0x5280012a,0x9a890149,0xeb01010b,
+        0x540000a3,0xf940046a,0x9ac9096b,0xeb0b015f,0x54000129,0xd2800000,0xd2800001,
+        0xa9447bfd,0xa9434ff4,0xa94257f6,0xa9415ff8,0xa8c567fa,0xd65f03c0,0xf940000c,
+        0xf940006b,0xd100052d,0x7100085f,0x54000f62];
+    fixed(&code,&mut seen,0,&at0)?;
+    // For Fixed and Compact the wide zero-store preparations affect only
+    // scratch registers. X14=0, X13=stride-1, X16=stride-2, W0=1. No
+    // memory access occurs in this prelude, even for an empty input slice.
+    let at32 = [0xd280000eu32,0xd1000d2f,0xd1000930,0x927ae611,0xb2400222,0x927d0a03,0x927df204,
+        0xb2400085,0x8b0c0020,0x91008406,0x91000587,0xcb0403f3,0xd1000514,0xcb0803f5,
+        0x52800020,0x6f00e400,0x52800816,0xeb01011f,0x9a813117,0xcb170298,0xeb0f031f,
+        0x9a8f3318,0xaa3703f9,0x8b190119,0xeb0f033f,0x9a8f3339];
+    fixed(&code,&mut seen,0x80,&at32)?;
+    // i==n returns Some(cursor). Otherwise i<n gives len-cursor>=stride,
+    // so both fallback branches are impossible. The first STRB writes 1.
+    let at58 = [0xeb0a01dfu32,0x54fffb40,0xeb01011a,0x54000143,0xeb1a01bf,0x54000108,0x38216980,
+        0xf10005bf,0x54000860,0xf100221f,0x540001a2,0x52800038,0x14000039];
+    fixed(&code,&mut seen,0xe8,&at58)?;
+    // Fixed has stride-2=7<8, so the short zero-fill loop is chosen. Its
+    // immediate seed and pointer increments are interpreted below. Compact
+    // branches past the fill because its prefix has just one byte.
+    let at127 = [0xcb1801b7u32,0x8b180198,0x38216b1f];
+    fixed(&code,&mut seen,0x1fc,&at127)?;
+    let at132 = [0x54ffffa1u32];
+    fixed(&code,&mut seen,0x210,&at132)?;
+    // Advance cursor before storing byte[i] at cursor-1. On the valid
+    // iteration domain it is positive, representable and cursor-1<len.
+    let at133 = [0xab090021u32,0x54000782,0xb40008a1,0xd1000437,0xeb0802ff,0x54000982,0x386e6978,
+        0x38376998,0x8b0900c6,0xb10005ce,0x54fff443];
+    fixed(&code,&mut seen,0x214,&at133)?;
+    // Dense has stride=1, so X12+=stride-1 changes nothing. The dedicated
+    // loop increments the source pointer instead of retaining an index.
+    let at154 = [0xb40002eau32,0x8b0d018c,0x52800020,0xab01012d,0x54000482,0xb40005ad,0x8b01012d,
+        0xd10005ad,0xeb0801bf,0x54000662,0x8b09002d,0x3840156e,0x3821698e,0xaa0d03e1,
+        0xf100054a,0x54fffe81,0xaa0d03e1,0xa9447bfd,0xa9434ff4,0xa94257f6,0xa9415ff8,
+        0xa8c567fa,0xd65f03c0,0x52800020,0xa9447bfd,0xa9434ff4,0xa94257f6,0xa9415ff8,
+        0xa8c567fa,0xd65f03c0];
+    fixed(&code,&mut seen,0x268,&at154)?;
+    Some(())
+}
+
+fn read_paths(code: &[u32], seen: &mut [u8]) -> Option<()> {
+    // The caller's two slice descriptors are read only for their base/len.
+    // All bad at/end/len or count guards return None before any buffer store.
+    let at0 = [0xa9bf7bfdu32,0x910003fd,0xaa0003e9,0xd2800000,0x7100047f,0x52800028,0x9a881508,
+        0x7100007f,0x5280012a,0x9a88014a,0xeb01004d,0x540001c3,0xf940052b,0xaa0003e8,
+        0xeb0b005f,0x540000e8,0xf940048c,0x9aca09a8,0xeb08019f,0x54000149,0xd2800000,
+        0xd2800008,0xaa0803e1,0xa8c17bfd,0xd65f03c0,0xaa0003e8,0xaa0803e1,0xa8c17bfd,
+        0xd65f03c0];
+    fixed(&code,&mut seen,0,&at0)?;
+    // UMULH and checked ADD cannot trap after the division bound. X8 is
+    // the final cursor pos+n*stride, X11 the data length and X12 the count.
+    let at29 = [0x9bca7d88u32,0xb50010a8,0x9b0a7d88,0xab010108,0x54001182,0xf940012d,0xf9400089,
+        0x7100047f,0x54000508,0xf100055f,0x54000480,0x8b0d014e,0xd10009ce,0xaa0103ef,
+        0xeb0801ff,0x54000422,0xd2800010,0xaa0a03f1,0xaa0e03e0];
+    fixed(&code,&mut seen,0x74,&at29)?;
+    // At cursor c, input prefix bytes are read from c+stride-2 down to c.
+    // The bounds guards precede each LDRB. All header checks finish before
+    // branching into the extraction pass; e.g. a bad last header writes no output.
+    let at48 = [0x8b1101e2u32,0xd1000842,0xeb0f005f,0x540007c3,0xeb0b005f,0x54000642,0xd378de10,
+        0x386f6802,0xaa020210,0xd1000400,0xd1000631,0xf100063f,0x54fffe81,0xf100061f,
+        0x54fffac1,0xab0a01ef,0x54fffd63];
+    fixed(&code,&mut seen,0xc0,&at48)?;
+    // Dense branches directly to +0x134 and has no headers. The guard at
+    // +0x12c is impossible (only tested with layout<=1 and stride==1).
+    // X15 is c-1 *modulo* the word size, including c=0 at the first byte.
+    // All addressing adds are modular and the effective addresses below are
+    // the proven natural offsets c and c+stride-1.
+    let at77 = [0xb40002ccu32,0xd280000e,0x8b0a01ad,0xd100042f,0x52800020,0x9bca7dd0,0xb5000510,
+        0x910005f0,0xeb01021f,0x540005e3,0x8b0f0151,0xeb10023f,0x540006c3,0xeb0b023f,
+        0x540007c2,0x386f69b0,0x382e6930,0x910005ce,0x8b0a01ef,0xeb0e019f,0x54fffe21,
+        0x17ffffb4,0x52800020,0xaa0803e1,0xa8c17bfd,0xd65f03c0];
+    fixed(&code,&mut seen,0x134,&at77)?;
+    // Symbolic 64-bit lanes from LSL/ORR: after the descending loop, lane j
+    // is precisely the byte at c+j (or zero in each unfilled high lane).
+    Some(())
+}
+
+fn reserve(code: &[u32], seen: &mut [u8]) -> Option<()> {
+    // Fixed uses subs/ccmp-HS; compact/dense take len>pos. The final
+    // checked ADD is covered by reservation_bounds below in both cases.
+    let at0 = [0xf9400408u32,0x34000102,0xeb01011f,0x54000129,0x52800028,0xab010101,0x54000182,
+        0x52800020,0xd65f03c0,0xeb010108,0xfa482900,0x54000082,0xd2800000,0xd2800001,
+        0xd65f03c0,0x52800108,0xab010101,0x54fffec3];
+    fixed(&code,&mut seen,0,&at0)?;
+    Some(())
+}
+
+fn begin(code: &[u32], seen: &mut [u8]) -> Option<()> {
+    // Return the old cursor and parent in X0/X1 on every path, including
+    // an already failed writer. Output descriptor is accessed for len only.
+    let at0 = [0xaa0103e9u32,0xaa0003e8,0xf9400800,0xf9401101,0x3940610a,0x3400004a,0xd65f03c0,
+        0xf940052a,0xb9400109,0x340001c9,0xeb00015f,0x540001e9,0x5280002a,0xab00014a,
+        0x54000262];
+    fixed(&code,&mut seen,0,&at0)?;
+    // On success store pos+reserved. CCMP with NZCV=0 if layout==Compact
+    // followed by CSET NE produces oldCompact || layout==Compact.
+    let at15 = [0xf900090au32,0x3940650a,0x7100053f,0x7a401940,0x1a9f07e9,0x39006509,0xf9001100,
+        0xd65f03c0,0xeb00014a,0xfa482940,0x540000a2];
+    fixed(&code,&mut seen,0x3c,&at15)?;
+    // A failed reservation sets failed and still records newly opened mark,
+    // exactly as the source assignment after advance. No output data writes.
+    let at26 = [0x52800029u32,0x39006109,0xf9001100,0xd65f03c0,0x5280010a,0xab00014a,0x54fffde3];
+    fixed(&code,&mut seen,0x68,&at26)?;
+    Some(())
+}
+
+fn patch(code: &[u32], seen: &mut [u8], d: &[u8]) -> Option<()> uses alloc {
+    // X19=len. ANDS X13,X3,#0xffffffff checks the Layout discriminant. CSINC
+    // gives reserved=8 for Fixed and 1 otherwise. X12=len-child survives the
+    // first check; failing returns None before touching caller data.
+    let at0 = [0xd10183ffu32,0xa90167fa,0xa9025ff8,0xa90357f6,0xa9044ff4,0xa9057bfd,0x910143fd,
+        0xf9400413,0xf2407c6d,0x52800109,0x9a9f052b,0xeb02026c,0x54000182,0xd2800009,
+        0xd280000a,0xaa0903e0,0xaa0a03e1,0xa9457bfd,0xa9444ff4,0xa94357f6,0xa9425ff8,
+        0xa94167fa,0x910183ff,0xd65f03c0];
+    fixed(&code,&mut seen,0,&at0)?;
+    // X8=childEnd, X10=at+reserved, X3=size, W2=(layout != Fixed).
+    // SUBS/B.LO and CMP/B.HI exclude the two invalid prefix spans.
+    let at24 = [0xaa0203e8u32,0xd2800009,0xd280000a,0xeb01004e,0x54fffe63,0xeb0e017f,0x54fffe28,
+        0xab01016a,0x54000ce2,0xeb0a0103,0x54000de3,0xf10001bf,0x1a9f07e2,0xb40001ad];
+    fixed(&code,&mut seen,0x60,&at24)?;
+    // The checked LengthWrite width recurrence uses the same 128 threshold
+    // and both shift immediates; X13=width, X20=extra=width-reserved.
+    let at38 = [0x5280002du32,0xf102007f,0x540000c3,0xaa0303e9,0xd34efd2e,0xd347fd29,0x910005ad,
+        0xb5ffffae,0xcb0b01b4,0xeb0c029f,0x54fffba8,0x14000005,0x5280010d,0xcb0b01b4,
+        0xeb0c029f,0x54fffb08];
+    fixed(&code,&mut seen,0x98,&at38)?;
+    // extra==0 jumps straight to writing the prefix, as does an empty
+    // child. Otherwise room for extra implies len-extra>=child. Pointers are
+    // in the same buffer, destination=source+extra>source. The absolute
+    // address difference selected by CSEL is extra. Width<=10 and size>=128
+    // imply extra<size, hence memcpy and the scalar fallback are unreachable.
+    let at54 = [0xf9400016u32,0xeb0b01bf,0xaa0803f5,0x54000360,0xeb0a011f,0x54000329,0xeb140269,
+        0x54000183,0xeb09011f,0x54000148,0x8b0a02c9,0x8b140120,0xcb0d016b,0xeb09001f,
+        0x9a8b828b,0xeb03017f,0x540002e2,0xeb09001f,0x54000382];
+    fixed(&code,&mut seen,0xd8,&at54)?;
+    // X0=&out/start; X1=at; W2=compact; X3=size. Retained ABI calls are
+    // all to the very same independently verified native prefix writer.
+    let at84 = [0xa9004ff6u32,0x910003e0];
+    fixed(&code,&mut seen,0x150,&at84)?;
+    target(&code,&mut seen,&d,0x158,false)?;
+    let at87 = [0xf2401c1fu32,0x54fff6a0,0xab15028a,0x54000822,0x52800029,0x17ffffb3];
+    fixed(&code,&mut seen,0x15c,&at87)?;
+    // Preserve at, layout and child size in X23/X24/X25 around memmove;
+    // X0 is destination, X1=old child start and X2=size. Rebuild the
+    // descriptor and restore prefix arguments, then return child+extra.
+    let at100 = [0xaa0103f7u32,0xaa0903e1,0xaa0203f8,0xaa0303e2,0xaa0303f9];
+    fixed(&code,&mut seen,0x190,&at100)?;
+    target(&code,&mut seen,&d,0x1a4,true)?;
+    let at106 = [0xaa1803e2u32,0xaa1903e3,0xaa1703e1,0xa9004ff6,0x910003e0];
+    fixed(&code,&mut seen,0x1a8,&at106)?;
+    target(&code,&mut seen,&d,0x1bc,false)?;
+    let at112 = [0xf2401c1fu32,0x54fffd01,0x17ffff9b];
+    fixed(&code,&mut seen,0x1c0,&at112)?;
+    Some(())
+}
+
+
+fn write_record(out: &mut Writer, stride: usize, code: &[u32]) -> Option<()> uses alloc {
+    if stride == 0 || stride > 9 || code.len() <= 131 { return None; }
+    let inc = code[130];
+    let dec = code[131];
+    if (inc&0xffc003ff) != 0x91000318 || (dec&0xffc003ff) != 0xf10002f7 { return None; }
+    // 2 is the arbitrary source byte. 3 denotes a missing record byte.
+    let mut cells = [3u8;9];
+    cells[stride-1] = 2;
+    if stride > 1 {
+        cells[0] = 1;
+        let mut pos = ((code[69]>>5)&65535) as usize;
+        if pos > stride-1 { return None; }
+        let mut left = stride-1-pos;
+        for j in 0usize..8usize {
+            if left == 0 { break; }
+            if pos >= stride || pos >= 9 || cells[pos] != 3 { return None; }
+            cells[pos] = 0;
+            let advance = ((inc>>10)&4095) as usize;
+            let step = ((dec>>10)&4095) as usize;
+            if advance >= 4096 || step == 0 || step > left { return None; }
+            pos += advance;
+            left -= step;
+        }
+        if left != 0 { return None; }
+    }
+    put(&mut out,b"[");
+    for i in 0usize..stride {
+        if i >= 9 || cells[i] > 2 { return None; }
+        if i > 0 { put(&mut out,b","); }
+        if cells[i] == 2 { put(&mut out,b"null"); } else { number(&mut out,cells[i] as u64); }
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+// Track source-byte positions through the descending LSL/ORR sequence.
+// High lanes stay empty. Every populated lane must be in increasing order.
+fn read_record(out: &mut Writer, stride: usize, code: &[u32]) -> Option<()> uses alloc {
+    if stride == 0 || stride > 9 || code.len() <= 58 { return None; }
+    if stride == 1 { put(&mut out,b"[]"); return Some(()); }
+    let rotate = ((code[54]>>16)&63) as usize;
+    if rotate > 63 { return None; }
+    let shift = (64-rotate)%64;
+    if shift%8 != 0 || shift == 0 || shift >= 64 { return None; }
+    let decrement = ((code[58]>>10)&4095) as usize;
+    let step = ((code[57]>>10)&4095) as usize;
+    let mut lanes = [255u8;8];
+    let mut remaining = stride;
+    let mut pos = stride-2;
+    for k in 0usize..8usize {
+        if remaining == 1 { break; }
+        if pos >= stride-1 || decrement == 0 || decrement >= remaining { return None; }
+        for j in 0usize..8usize {
+            let idx = 7-j;
+            if idx >= 8 { return None; }
+            lanes[idx] = if idx < shift/8 { 255u8 } else { lanes[idx-shift/8] };
+        }
+        if lanes[0] != 255 { return None; }
+        lanes[0] = pos as u8;
+        remaining -= decrement;
+        if remaining > 1 {
+            if step > pos { return None; }
+            pos -= step;
+        }
+    }
+    if remaining != 1 { return None; }
+    for i in 0usize..8usize {
+        let expected = if i < stride-1 { i as u8 } else { 255u8 };
+        if lanes[i] != expected { return None; }
+    }
+    decimal_bytes(&mut out,&lanes[0..stride-1],false);
+    Some(())
+}
+
+fn path(d: &[u8], mode: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let offsets = array_offsets(&d,field(&d,0,b"code"))?;
+    let size = offsets.len();
+    if size == 0 || size > 512 { return None; }
+    let mut words = [0u32;512];
+    for i in 0usize..size {
+        if i >= 512 || i >= offsets.len() { return None; }
+        let word = unsigned(&d,offsets[i])?;
+        if word > 0xffffffff { return None; }
+        words[i] = word as u32;
+    }
+    let mut seen = [0u8;512];
+    let mut out = writer();
+    put(&mut out,b"[");
+    let write = equal(&mode,b"write_paths");
+    let read = equal(&mode,b"read_paths");
+    if write || read {
+        if write {
+            write_paths(&words[0..size],&mut seen)?;
+            seen[130] = 1;
+            seen[131] = 1;
+        } else { read_paths(&words[0..size],&mut seen)?; }
+        let strides = [9usize,2,1];
+        put(&mut out,b"[");
+        for j in 0usize..3usize {
+            if j > 0 { put(&mut out,b","); }
+            if write { write_record(&mut out,strides[j],&words[0..size])?; }
+            else { read_record(&mut out,strides[j],&words[0..size])?; }
+        }
+        put(&mut out,b"]");
+    } else {
+        if equal(&mode,b"begin") { begin(&words[0..size],&mut seen)?; }
+        else if equal(&mode,b"reserve") { reserve(&words[0..size],&mut seen)?; }
+        else if equal(&mode,b"patch") { patch(&words[0..size],&mut seen,&d)?; }
+        else { return None; }
+        let mut count = 0usize;
+        for i in 0usize..512usize { if seen[i] != 0 && count < 512 { count += 1; } }
+        number(&mut out,count as u64);
+    }
+    put(&mut out,b",[");
+    let mut first = true;
+    for i in 0usize..512usize {
+        if seen[i] == 0 { continue; }
+        if !first { put(&mut out,b","); }
+        number(&mut out,(i as u64)*4);
+        first = false;
+    }
+    put(&mut out,b"]]");
+    finish(out)
+}
+
+fn bind(d: &[u8], array: bool) -> Option<Vec<u8>> uses alloc {
+    let digest = field(&d,0,b"digest");
+    if array {
+        if !is_value(&d,digest,b"\"83ac69ce81e0be6f01663dbf629bf87024839cd4809749a2c49efe5760f60155\"") { return None; }
+    } else if !is_value(&d,digest,b"\"23c570adfa634f0383a958ff78b4d7ee9a1162fb379e4ffe3dabcf17165e42d6\"") {
+        return None;
+    }
+    let mut out = writer();
+    put_json(&mut out,&d,field(&d,0,b"ids"))?;
+    finish(out)
+}
+
+fn statuses(d: &[u8], key: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let rows = std::json_array::octets(&d,field(&d,0,&key))?;
+    if rows.len() != 48 { return None; }
+    for i in 0usize..rows.len() {
+        if i >= rows.len() || rows[i] > 7 { return None; }
+    }
+    let mut out = writer();
+    decimal_bytes(&mut out,&rows,true);
+    finish(out)
+}
+
+fn field_cases(out: &mut Writer, d: &[u8], name: &[u8], seal: bool) -> Option<()> uses alloc {
+    let data = statuses(&d,&name)?;
+    put(&mut out,b"\ndef ");
+    put(&mut out,&name);
+    put(&mut out,b"States : Array Nat := #");
+    put(&mut out,&data);
+    put(&mut out,b"\ntheorem ");
+    put(&mut out,&name);
+    put(&mut out,b"_fields : ∀ (l : Fin 3) (failed marked match_ ok : Bool),\n    ");
+    put(&mut out,&name);
+    put(&mut out,b"States[(((l.val*2+failed.toNat)*2+marked.toNat)*2+match_.toNat)*2+ok.toNat]! =\n      fields ");
+    if seal { put(&mut out,b"true"); } else { put(&mut out,b"false"); }
+    put(&mut out,b" (l.val==1) failed marked match_ ok := by decide +kernel\n");
+    Some(())
+}
+
+fn fields(d: &[u8], model: &[u8], release: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,&model);
+    field_cases(&mut out,&d,b"finish_field",false)?;
+    field_cases(&mut out,&d,b"seal",true)?;
+    if release.len() > 0 {
+        put(&mut out,b"\n");
+        put(&mut out,&release);
+    }
+    finish(out)
+}
+
+fn machine_words(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let records = array_offsets(&d,field(&d,0,b"write"))?;
+    let strides = [9usize,2,1];
+    if records.len() != 3 { return None; }
+    let mut out = writer();
+    for i in 0usize..3usize {
+        if i >= records.len() { return None; }
+        let cells = array_offsets(&d,records[i])?;
+        if cells.len() != strides[i] { return None; }
+        put(&mut out,b"  | ");
+        number(&mut out,i as u64);
+        put(&mut out,b" => [");
+        for j in 0usize..cells.len() {
+            if j >= cells.len() { return None; }
+            if j > 0 { put(&mut out,b","); }
+            if is_value(&d,cells[j],b"null") { put(&mut out,b"none"); }
+            else {
+                let value = unsigned(&d,cells[j])?;
+                if value > 255 { return None; }
+                put(&mut out,b"some ");
+                number(&mut out,value);
+            }
+        }
+        put(&mut out,b"]\n");
+    }
+    put(&mut out,b"  | _ => []");
+    finish(out)
+}
+
+fn positions(out: &mut Writer, i: usize, lanes: &[u8], n: usize) -> Option<()> uses alloc {
+    if n > 8 || lanes.len() != n || n == 0 { return None; }
+    put(&mut out,b"\ntheorem header_");
+    number(&mut out,i as u64);
+    let mut seen = [false;8];
+    for j in 0usize..n {
+        if j >= lanes.len() { return None; }
+        let lane = lanes[j] as usize;
+        if lane >= n || lane >= 8 || seen[lane] { return None; }
+        seen[lane] = true;
+        put(&mut out,b" (b");
+        number(&mut out,lane as u64);
+        put(&mut out,b" : Fin 256)");
+    }
+    put(&mut out,b" : (");
+    for j in 0usize..n {
+        if j >= 8 || j >= lanes.len() { return None; }
+        if j > 0 { put(&mut out,b" + "); }
+        put(&mut out,b"b");
+        number(&mut out,lanes[j] as u64);
+        put(&mut out,b".val*");
+        let weights = [1u64,0x100,0x10000,0x1000000,0x100000000,0x10000000000,
+                       0x1000000000000,0x100000000000000];
+        number(&mut out,weights[j]);
+    }
+    put(&mut out,b" = 1) ↔ (");
+    for j in 0usize..n {
+        if j > 0 { put(&mut out,b" ∧ "); }
+        put(&mut out,b"b");
+        number(&mut out,j as u64);
+        if j == 0 { put(&mut out,b".val=1"); } else { put(&mut out,b".val=0"); }
+    }
+    put(&mut out,b") := by omega\n");
+    Some(())
+}
+
+fn arrays(d: &[u8], model: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let rows = statuses(&d,b"encoder")?;
+    let words = machine_words(&d)?;
+    let first = std::source_text::replace_unique(&model,b"--RECORDS",&words)?;
+    let source = std::source_text::replace_unique(&first,b"--ENCODER",&rows)?;
+    let mut out = writer();
+    put(&mut out,&source);
+    let checks = array_offsets(&d,field(&d,0,b"read"))?;
+    if checks.len() != 3 || !is_value(&d,checks[2],b"[]") { return None; }
+    let wide = std::json_array::octets(&d,checks[0])?;
+    let compact = std::json_array::octets(&d,checks[1])?;
+    positions(&mut out,0,&wide,8)?;
+    positions(&mut out,1,&compact,1)?;
+    finish(out)
+}
+
+fn metadata(core: &[u8], ranges: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let names = array_offsets(&core,field(&core,0,b"fns"))?;
+    let mut out = writer();
+    put(&mut out,b"{\"fns\":[");
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        put_json(&mut out,&core,field(&core,names[i],b"name"))?;
+    }
+    put(&mut out,b"],\"entries\":");
+    put_json(&mut out,&ranges,0)?;
+    put(&mut out,b"}");
+    finish(out)
+}
+
+fn verify_arguments(d: &[u8], axes: &[u8]) -> Option<()> uses alloc {
+    let sets = array_offsets(&axes,0)?;
+    let mut widths: Vec<usize> = vec_new();
+    for j in 0usize..sets.len() {
+        if j >= sets.len() { return None; }
+        let n = std::json::count(&axes,sets[j])?;
+        let room = vec_try_reserve(&mut widths,1);
+        if !room { return None; }
+        vec_push(&mut widths,n);
+    }
+    let tuples = array_offsets(&d,field(&d,0,b"args"))?;
+    if tuples.len() != std::cartesian::size(&widths)? { return None; }
+    for i in 0usize..tuples.len() {
+        if i >= tuples.len() { return None; }
+        let row = array_offsets(&d,tuples[i])?;
+        let point = std::cartesian::coordinates(&widths,i)?;
+        if row.len() != sets.len() { return None; }
+        for j in 0usize..sets.len() {
+            if j >= sets.len() || j >= row.len() || j >= point.len() { return None; }
+            let x = std::json_value::signed(&d,row[j])?;
+            if std::json_value::signed(&axes,item(&axes,sets[j],point[j]))? != x { return None; }
+        }
+    }
+    Some(())
+}
+
+fn linked(out: &mut Writer, d: &[u8], id: u64, image: &[u8]) -> Option<()> uses alloc {
+    let rows = array_offsets(&d,0)?;
+    let mut matched = false;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let fields = array_offsets(&d,rows[i])?;
+        if fields.len() != 4 { return None; }
+        if unsigned(&d,fields[0])? != id { continue; }
+        if matched { return None; }
+        matched = true;
+        let base = unsigned(&d,fields[1])?;
+        let at = unsigned(&d,fields[2])?;
+        let n = unsigned(&d,fields[3])?;
+        if base%4 != 0 || at%4 != 0 || n%4 != 0 || n == 0 ||
+           at > image.len() as u64 || n > image.len() as u64-at { return None; }
+        let start = at as usize;
+        let end = (at+n) as usize;
+        if start >= end || end > image.len() { return None; }
+        put(&mut out,b",\"base\":");
+        number(&mut out,base);
+        put(&mut out,b",\"code\":");
+        std::byte_writer::decimal_words_le(&mut out,&image[start..end],false);
+    }
+    if !matched { return None; }
+    Some(())
+}
+
+fn imports(out: &mut Writer, d: &[u8], symbol: &[u8]) -> Option<()> uses alloc {
+    let rows = array_offsets(&d,field(&d,0,b"imports"))?;
+    put(&mut out,b"[");
+    let mut first = true;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = array_offsets(&d,rows[i])?;
+        if row.len() != 2 { return None; }
+        let name = string(&d,row[1])?;
+        if !equal(&name,&symbol) { continue; }
+        if !first { put(&mut out,b","); }
+        first = false;
+        number(&mut out,unsigned(&d,row[0])?);
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+// Dispatch an image_controls edit using freshly decoded machine ranges.
+// The same inputs are prepared for the unmodified image first.
+fn prepare(d: &[u8], ranges: &[u8], image: &[u8], linkage: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let key = string(&d,field(&d,0,b"key"))?;
+    let colon = std::bytes::find(&key,b"::",0);
+    if colon == 0 || colon > key.len() || key.len()-colon <= 2 { return None; }
+    let module_name = copy(&key[0..colon])?;
+    let name = copy(&key[colon+2..key.len()])?;
+    let kind = string(&d,field(&d,0,b"check"))?;
+    let label = string(&d,field(&d,0,b"label"))?;
+    let id = unsigned(&d,field(&d,0,b"id"))?;
+    let encoder = equal(&kind,b"encoder");
+    let tagged = equal(&kind,b"tagged");
+    let mut out = writer();
+    if encoder {
+        verify_arguments(&d,b"[[0,1,2],[0,1],[0,1],[0,1],[0,1]]")?;
+        put(&mut out,b"encoder");
+    } else if tagged {
+        if equal(&name,b"get_tagged") {
+            verify_arguments(&d,b"[[0,1,2],[0,1],[-1,0,1],[-1,0,1],[0,1,2,255],[0,1]]")?;
+        } else if equal(&name,b"read_option") {
+            verify_arguments(&d,b"[[0,1,2],[1],[-1,0,1],[-1,0,1],[0,1,2,255],[0,1]]")?;
+        } else if equal(&name,b"read_result") {
+            verify_arguments(&d,b"[[0,1,2],[0],[-1,0,1],[-1,0,1],[0,1,2,255],[0,1]]")?;
+        } else { return None; }
+        put(&mut out,b"tagged");
+    } else if equal(&kind,b"reservation") {
+        if equal(&module_name,b"encoder") { put(&mut out,b"begin"); } else { put(&mut out,b"reserve"); }
+    } else if equal(&kind,b"patch") || equal(&kind,b"write_paths") || equal(&kind,b"read_paths") {
+        put(&mut out,&kind);
+    } else if equal(&kind,b"put_span") { put(&mut out,b"put-span"); }
+    else if equal(&kind,b"caller") || equal(&kind,b"array") || equal(&kind,b"marker") || equal(&kind,b"collection") {
+        put(&mut out,b"control");
+    } else { return None; }
+    put(&mut out,b"\nRejected ");
+    put(&mut out,&name);
+    put(&mut out,b" ");
+    put(&mut out,&label);
+    put(&mut out,b"\n");
+    if encoder { put(&mut out,b"{\"routines\":["); }
+    if tagged { put(&mut out,b"{\""); put(&mut out,&name); put(&mut out,b"\":"); }
+    put(&mut out,b"{\"name\":\"");
+    put(&mut out,&name);
+    put(&mut out,b"\",\"target\":");
+    put_json(&mut out,&d,field(&d,0,b"target"))?;
+    linked(&mut out,&ranges,id,&image)?;
+    if equal(&kind,b"put_span") {
+        put(&mut out,b",\"memcpy\":");
+        imports(&mut out,&linkage,b"_memcpy")?;
+    } else if equal(&kind,b"patch") {
+        put(&mut out,b",\"memmove\":");
+        imports(&mut out,&linkage,b"_memmove")?;
+    } else if !encoder && !tagged {
+        put(&mut out,b",\"module\":\"");
+        put(&mut out,&module_name);
+        put(&mut out,b"\",\"args\":");
+        put_json(&mut out,&d,field(&d,0,b"args"))?;
+    }
+    put(&mut out,b"}");
+    if encoder { put(&mut out,b"]}"); }
+    if tagged { put(&mut out,b"}"); }
+    finish(out)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs {
+    let mode = path_argument(1)?;
+    let input = read_argument(2,67108864)?;
+    let d = checked(&input)?;
+    let mut buf = [0u8;1];
+    if equal(&mode,b"metadata") || equal(&mode,b"prepare") {
+        let data = read_argument(3,1048576)?;
+        let ranges = checked(&data)?;
+        if equal(&mode,b"metadata") {
+            let unused = os_arg(4,&mut buf);
+            if unused != -2 { return None; }
+            return metadata(&d,&ranges);
+        }
+        let unused = os_arg(6,&mut buf);
+        if unused != -2 { return None; }
+        let image = read_argument(4,67108864)?;
+        let imports = read_argument(5,1048576)?;
+        let linkage = checked(&imports)?;
+        return prepare(&d,&ranges,&image,&linkage);
+    }
+    let array = equal(&mode,b"arrays");
+    let release = equal(&mode,b"fields-release");
+    let source = array || release || equal(&mode,b"fields");
+    let last = if release { 5usize } else if source { 4usize } else { 3usize };
+    let next = os_arg(last,&mut buf);
+    if next != -2 { return None; }
+    if equal(&mode,b"bind-array") { return bind(&d,true); }
+    if equal(&mode,b"bind-fields") { return bind(&d,false); }
+    if source {
+        let model = read_argument(3,1048576)?;
+        if array { return arrays(&d,&model); }
+        if release {
+            let tail = read_argument(4,1048576)?;
+            return fields(&d,&model,&tail);
+        }
+        return fields(&d,&model,b"");
+    }
+    path(&d,&mode)
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid array or nested field path\n"); 1 },
+    }
+}

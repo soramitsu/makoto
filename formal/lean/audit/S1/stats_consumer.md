@@ -2,7 +2,7 @@
 
 Run from `formal/lean/audit/S1` with the pinned Lean tools and the
 [service planner prerequisites](real_goals.md#shared-service-replay-driver).
-Use a fresh output directory. Supply the proof tree from `data_package.py`.
+Use a fresh output directory. Supply the proof tree from `data_package.sh`.
 The optional `--constructor-run` names the complete
 `service.sh stats_constructor` run over Windows releases and the pinned archive.
 

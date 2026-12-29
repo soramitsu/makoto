@@ -1,0 +1,72 @@
+mod audit;
+mod model;
+mod reader;
+use audit::validate;
+use model::replay;
+use reader::proof_edits;
+use reader::image_edits;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::file_snapshot::read;
+use std::json::field;
+use std::json_text::compact;
+use std::json_value::string;
+use std::sha256::hex;
+
+fn pinned(name: &[u8], data: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let pins = replay(3,b"")?;
+    let object = equal(&name,b"kernel.o");
+    let local = equal(&name,b"capture_probe.rs");
+    let mut pos = field(&pins,field(&pins,0,b"sources"),&name);
+    if object { pos = field(&pins,0,b"kernel_object_sha256"); }
+    if local { pos = field(&pins,0,b"probe_sha256"); }
+    let key = string(&pins,pos)?;
+    let sum = hex(&data);
+    if equal(&sum,&key) { return copy(b"true"); }
+    if object { eprint_bytes(b"capture probe different freshly built object\n"); }
+    else if local { eprint_bytes(b"capture probe local Rust observer changed\n"); }
+    else {
+        eprint_bytes(b"capture probe different ");
+        eprint_bytes(&name);
+        eprint_bytes(b"\n");
+    }
+    None
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"metadata") { return replay(3,b""); }
+    if equal(&mode,b"columns") { return replay(4,b""); }
+    if equal(&mode,b"input") {
+        let name = path_argument(2)?;
+        let raw = read_argument(3,16777216)?;
+        return pinned(&name,&raw);
+    }
+    if equal(&mode,b"trace") {
+        let path = path_argument(2)?;
+        let data = match read(&path,67108864) { Ok(bytes) => bytes, Err(_) => { return None; }, };
+        return replay(1,&data);
+    }
+    if equal(&mode,b"check") || equal(&mode,b"controls") {
+        let raw = read_argument(2,1048576)?;
+        return validate(&raw,equal(&mode,b"controls"));
+    }
+    if equal(&mode,b"reader") || equal(&mode,b"image") {
+        let raw = read_argument(2,1048576)?;
+        let doc = compact(&raw)?;
+        if equal(&mode,b"image") { return image_edits(&doc); }
+        let edits = read_argument(3,1048576)?;
+        let plan = compact(&edits)?;
+        let log = read_argument(4,1048576)?;
+        return proof_edits(&doc,&plan,&log);
+    }
+    if equal(&mode,b"stream") { return replay(2,b""); }
+    if equal(&mode,b"report") { return replay(0,b""); }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() { Some(data) => { print_bytes(&data); 0 }, None => 1, }
+}

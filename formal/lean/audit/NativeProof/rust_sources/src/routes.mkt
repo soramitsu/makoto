@@ -1,0 +1,134 @@
+use std::bytes::equal;
+use std::bytes::copy;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_string::encode;
+use std::template::render_one;
+use std::template::render_two;
+use std::template::render_three;
+use patterns::captures;
+
+fn arguments(rules: &[u8], text: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let forms = array_offsets(&rules,field(&rules,0,b"arg_forms"))?;
+    let quoted = encode(&text)?;
+    for i in 0usize..forms.len() {
+        if i < forms.len() && is_value(&rules,forms[i],&quoted) { return Some(quoted); }
+    }
+    None
+}
+
+fn simple(rules: &[u8], tag: usize, fields: &[Vec<u8>]) -> Option<Vec<u8>> uses alloc {
+    if fields.len() == 0 { return None; }
+    let first = encode(&fields[0])?;
+    if is_value(&rules,tag,b"\"refuse\"") {
+        return render_one(b".refuse @0@",&first);
+    }
+    if fields.len() < 2 { return None; }
+    let args = arguments(&rules,&fields[1])?;
+    if is_value(&rules,tag,b"\"call\"") { return render_two(b".call @0@ @1@",&first,&args); }
+    if is_value(&rules,tag,b"\"establish\"") { return render_two(b".establish @0@ @1@",&first,&args); }
+    None
+}
+
+fn strings(out: &mut Writer, rules: &[u8], pos: usize) -> Option<()> uses alloc {
+    let values = array_offsets(&rules,pos)?;
+    put(&mut out,b"[");
+    for i in 0usize..values.len() {
+        if i >= values.len() { return None; }
+        if i > 0 { put(&mut out,b", "); }
+        put_json(&mut out,&rules,values[i])?;
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn refinement(rules: &[u8], entry: usize) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b".refine ");
+    strings(&mut out,&rules,item(&rules,entry,1))?;
+    put(&mut out,b" ");
+    strings(&mut out,&rules,item(&rules,entry,2))?;
+    put(&mut out,b" ");
+    put_json(&mut out,&rules,item(&rules,entry,3))?;
+    put(&mut out,b" .focused");
+    finish(out)
+}
+
+fn pipeline(rules: &[u8], names: &[Vec<u8>], index: usize) -> Option<Vec<u8>> uses alloc {
+    let order = array_offsets(&rules,field(&rules,0,b"pipeline_selectors"))?;
+    if order.len() != 3 || names.len() != 3 { return None; }
+    for i in 0usize..order.len() {
+        if i >= names.len() || i >= order.len() { return None; }
+        let selector = string(&rules,order[i])?;
+        if !equal(&selector,&names[i]) { return None; }
+    }
+    if index == 0 { return copy(b".pipeline false false"); }
+    if index == 1 { return copy(b".pipeline true false"); }
+    if index == 2 { return copy(b".pipeline true true"); }
+    None
+}
+
+pub fn leaf(rules: &[u8], body: &[Vec<u8>], names: &[Vec<u8>], index: usize) -> Option<Vec<u8>> {
+    if index >= names.len() { return None; }
+    let forms = array_offsets(&rules,field(&rules,0,b"leaf"))?;
+    for i in 0usize..forms.len() {
+        if i >= forms.len() { return None; }
+        let entry = forms[i];
+        let pattern = string(&rules,item(&rules,entry,1))?;
+        match captures(&pattern,&body) {
+            Some(fields) => { return simple(&rules,item(&rules,entry,0),&fields); },
+            None => {},
+        }
+    }
+    let refines = array_offsets(&rules,field(&rules,0,b"refines"))?;
+    for i in 0usize..refines.len() {
+        if i >= refines.len() { return None; }
+        let entry = refines[i];
+        let pattern = string(&rules,item(&rules,entry,0))?;
+        match captures(&pattern,&body) {
+            Some(_) => {
+                if names.len() != 1 { return None; }
+                return refinement(&rules,entry);
+            },
+            None => {},
+        }
+    }
+    let trim = string(&rules,field(&rules,0,b"trim"))?;
+    match captures(&trim,&body) {
+        Some(fields) => {
+            if names.len() != 2 || fields.len() != 3 || index >= names.len()
+                || !lexical::contains(&names,&fields[0]) { return None; }
+            let i = if equal(&fields[0],&names[index]) { 1usize } else { 2usize };
+            if i >= fields.len() { return None; }
+            return render_one(b".trim @0@ .focused",&fields[i]);
+        },
+        None => {},
+    }
+    let steps = string(&rules,field(&rules,0,b"pipeline"))?;
+    captures(&steps,&body)?;
+    pipeline(&rules,&names,index)
+}
+
+pub fn component(rules: &[u8], body: &[Vec<u8>]) -> Option<Vec<u8>> {
+    if body.len() == 0 { return None; }
+    match captures(b"$PATH(goal, definitions)?",&body) {
+        Some(fields) => {
+            if fields.len() != 1 { return None; }
+            return encode(&fields[0]);
+        },
+        None => {},
+    }
+    let pattern = string(&rules,field(&rules,0,b"induction"))?;
+    let fields = captures(&pattern,&body)?;
+    if fields.len() != 5 { return None; }
+    render_three(b"\"definitions.recursive_induction_goals (@0@..@1@ steps) then sequent::components (at most @2@ subgoals)\"",
+        &fields[0],&fields[1],&fields[3])
+}

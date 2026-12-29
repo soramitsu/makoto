@@ -13,8 +13,8 @@ C history. The plan smoke test also requires `arena.json`.
 
 ```sh
 bash header_events/test.sh "$history"
-python3 -B arena_capture.py --headers --history "$history"
-python3 -B arena_capture.py --headers --history "$history" --sanitize
+bash arena_capture.sh --headers --history "$history"
+bash arena_capture.sh --headers --history "$history" --sanitize
 bash capture_proofs/test.sh "$history"
 ```
 

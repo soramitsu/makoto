@@ -1,0 +1,168 @@
+use std::bytes::concat;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json::item;
+use std::json_value::array_offsets;
+use std::json_value::encoded;
+use std::json_value::string;
+use std::json_value::same;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_members::select_fields;
+use storage::read;
+use storage::doc;
+use storage::save;
+use storage::path;
+use storage::indexed;
+use storage::sorted;
+
+fn sources(dir: &[u8], names: &[u8], prefix: &[u8], ext: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let list = array_offsets(&names,0)?;
+    let mut fields: Vec<u8> = vec_new();
+    for i in 0usize..list.len() {
+        if i >= list.len() { return None; }
+        let name = string(&names,list[i])?;
+        let stem = concat(&prefix,&name)?;
+        let file = concat(&stem,&ext)?;
+        let body = read(&dir,&file)?;
+        add(&mut fields,&name,&body,true)?;
+    }
+    sorted(&fields)
+}
+
+pub fn config(model: &[u8], link: bool) -> Option<Vec<u8>> {
+    if model.len() == 0 { return None; }
+    let dir = path(&model,b"templates")?;
+    let mut fields: Vec<u8> = vec_new();
+    if link {
+        let states = doc(&model,b"link_states.json",false)?;
+        let templates = sources(&dir,
+            b"[\"Header\",\"Start\",\"Shared\",\"Front\",\"Split\",\"Core\",\"Ofuda\",\"Hash\",\"Goal\",\"Stem\",\"Fragment\",\"Ledger\",\"Bound\",\"Family\"]",
+            b"link",b".lean.in")?;
+        add(&mut fields,b"states",&states,false)?;
+        add(&mut fields,b"templates",&templates,false)?;
+    } else {
+        let plan = doc(&model,b"certificates.json",false)?;
+        let templates = sources(&dir,b"[\"Header\",\"Kernel\",\"Core\",\"Index\",\"Receipt\",\"Run\",\"Signed\"]",
+            b"cert",b".lean.in")?;
+        add(&mut fields,b"templates",&templates,false)?;
+        let extra = sorted(&fields)?;
+        let combined = std::json_edit::union(&plan,&extra)?;
+        return std::json_file::ordered(&combined,false);
+    }
+    sorted(&fields)
+}
+
+pub fn kernel(job: &[u8]) -> Option<Vec<u8>> {
+    if job.len() == 0 { return None; }
+    let header = read(&job,b"header")?;
+    let body = read(&job,b"Matched.lean")?;
+    let ids = doc(&job,b"ids.json",false)?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"header",&header,true)?;
+    add(&mut fields,b"bodies",&body,true)?;
+    add(&mut fields,b"ids",&ids,false)?;
+    sorted(&fields)
+}
+
+fn rows(cases: &[u8], base: usize, keys: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let list = array_offsets(&cases,field(&cases,base,b"rows"))?;
+    if list.len() != 16 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..list.len() {
+        if i >= list.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        let row = select_fields(&cases,list[i],&keys)?;
+        put(&mut out,&row);
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn same_inputs(cases: &[u8], first: usize, other: usize) -> Option<()> uses alloc {
+    let reference = array_offsets(&cases,field(&cases,first,b"rows"))?;
+    let group = array_offsets(&cases,field(&cases,other,b"rows"))?;
+    if group.len() != 16 || group.len() != reference.len() { return None; }
+    for i in 0usize..group.len() {
+        if i >= reference.len() || i >= group.len() { return None; }
+        let a = reference[i];
+        let b = group[i];
+        let cert = field(&cases,a,b"cert");
+        let alt = field(&cases,b,b"cert");
+        if !same(&cases,field(&cases,a,b"calls"),field(&cases,b,b"calls")) ||
+            !same(&cases,field(&cases,a,b"matrices"),field(&cases,b,b"matrices")) ||
+            !same(&cases,field(&cases,cert,b"weights"),field(&cases,alt,b"weights")) { return None; }
+    }
+    Some(())
+}
+
+pub fn common(job: &[u8], cases: &[u8], signed: bool) -> Option<Vec<u8>> {
+    if job.len() == 0 || cases.len() == 0 { return None; }
+    let list = array_offsets(&cases,0)?;
+    if list.len() != 6 { return None; }
+    let first = list[0];
+    for i in 1usize..6usize {
+        if i >= list.len() { return None; }
+        same_inputs(&cases,first,list[i])?;
+    }
+    let index = item(&cases,field(&cases,first,b"rows"),8);
+    let goal = field(&cases,index,b"goal");
+    let hyps = encoded(&cases,field(&cases,goal,b"hyps"))?;
+    let data = rows(&cases,first,b"[\"cert\",\"calls\",\"matrices\"]")?;
+    if !signed {
+        for i in 0usize..4usize {
+            let group = std::decimal::digits(i as u64)?;
+            let mut fields: Vec<u8> = vec_new();
+            add(&mut fields,b"group",&group,false)?;
+            add(&mut fields,b"rows",&data,false)?;
+            let packet = sorted(&fields)?;
+            let key = indexed(i,b".runs")?;
+            save(&job,&key,&packet)?;
+        }
+        return Some(hyps);
+    }
+    let projected = read(&job,b"projected")?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"group",b"0",false)?;
+    add(&mut fields,b"rows",&data,false)?;
+    add(&mut fields,b"projected",&projected,true)?;
+    sorted(&fields)
+}
+
+pub fn generate(job: &[u8], cases: &[u8]) -> Option<Vec<u8>> {
+    if job.len() == 0 || cases.len() == 0 { return None; }
+    let list = array_offsets(&cases,0)?;
+    if list.len() != 6 { return None; }
+    let mut tags = writer();
+    put(&mut tags,b"[");
+    for k in 0usize..6usize {
+        if k >= list.len() { return None; }
+        let data = rows(&cases,list[k],b"[\"cert\",\"goal\",\"data\"]")?;
+        let id = std::decimal::digits(k as u64)?;
+        let mut fields: Vec<u8> = vec_new();
+        add(&mut fields,b"index",&id,false)?;
+        add_value(&mut fields,b"base",&cases,field(&cases,list[k],b"base"))?;
+        add(&mut fields,b"rows",&data,false)?;
+        let packet = sorted(&fields)?;
+        let key = indexed(k,b".index")?;
+        save(&job,&key,&packet)?;
+        if k > 0 { put(&mut tags,b","); }
+        put(&mut tags,b"[");
+        number(&mut tags,k as u64);
+        put(&mut tags,b",[");
+        let entries = array_offsets(&data,0)?;
+        for j in 0usize..entries.len() {
+            if j >= entries.len() { return None; }
+            if j > 0 { put(&mut tags,b","); }
+            put_json(&mut tags,&data,field(&data,entries[j],b"data"))?;
+        }
+        put(&mut tags,b"]]");
+    }
+    put(&mut tags,b"]");
+    finish(tags)
+}

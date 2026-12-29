@@ -1,0 +1,61 @@
+pub fn valid(input: Span, next: Option<usize>) -> bool {
+    input.start <= input.end && next == Some(input.end)
+}
+
+fn make(n: usize, marker: u8) -> [u8; 4]
+    requires n <= 240
+    ensures result == fields(n as int, marker)
+{
+    [1u8, marker, (n + 15) as u8, n as u8]
+}
+
+fn read(data: &[u8], input: Span) -> Option<Entry>
+    requires input.start + 4 <= input.end <= input.start + 244 && input.end <= data.len()
+    ensures result != None ==> (input.start + 4 <= input.end && input.end <= data.len() && data[input.start + 0] == 1)
+    ensures result != None ==> header(data, input.start as int, input.end as int)
+    ensures header(data, input.start as int, input.end as int) ==>
+        result == Some(Entry { marker: data[input.start + 1], raw: Span { start: (input.start + 4) as usize, end: input.end } })
+    ensures match result {
+        Some(v) => input.start < v.raw.start <= v.raw.end && v.raw.end == input.end && v.raw.end <= data.len(),
+        None => true,
+    }
+{
+    let at = input.start;
+    let n = input.end - at - 4;
+    let fields = make(n, data[at + 1]);
+    let mut i: usize = 0;
+    while i < 4
+        invariant i <= 4
+        invariant forall |j in 0..i| data[at + j] == fields[j]
+        decreases 4 - i
+    {
+        proof { assert header(data, at as int, input.end as int) ==> data[at + i] == fields[i]; }
+        if data[at + i] != fields[i] {
+            return None;
+        }
+        i += 1;
+    }
+    proof {
+        assert data[at + 0] == fields[0];
+        assert fields[0] == 1;
+    }
+    Some(Entry { marker: data[at + 1], raw: Span { start: at + 4, end: input.end } })
+}
+
+fn checked(start: usize, end: usize) -> Option<Span>
+    ensures match result {
+        Some(v) => v.start <= v.end,
+        None => true,
+    }
+{
+    if start > end { return None; }
+    Some(Span { start: start, end: end })
+}
+
+fn distance(start: usize, end: usize) -> usize {
+    let span = match checked(start, end) {
+        Some(v) => v,
+        None => { return 0; }
+    };
+    span.end - span.start
+}

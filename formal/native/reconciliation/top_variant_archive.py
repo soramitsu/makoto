@@ -4,6 +4,7 @@ import argparse
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import sys
 
 import regenerate_sail
 import top_variant as v
@@ -21,6 +22,24 @@ def json_eq(path, obj):
     require(json.loads(path.read_bytes()) == json.loads(json.dumps(obj)), "changed " + path.name)
 
 
+def depth_readers(archive, root, mode):
+    """Check the signed readers with exactly the reviewed JSON migration."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    try:
+        from core_binding import run_checker
+    finally:
+        sys.path.pop(0)
+    run_checker("reconciliation/wrapper_depth",
+                [mode, root/"top_depth.json", archive, root], [])
+
+
+def prepared(archive, root):
+    depth_readers(archive, root, "variant-archive")
+    for path in root.iterdir():
+        if path.name not in {"top_depth.json", "top_control.py", "top_variant.py"}:
+            same(archive/path.name, path.read_bytes())
+
+
 def verify(packet, archive, model_path):
     report = json.loads(checked(archive/"report.json", REPORT))
     for name, pin in report["files"].items():
@@ -31,8 +50,7 @@ def verify(packet, archive, model_path):
     with TemporaryDirectory(prefix="top-variant-") as name:
         root = Path(name)
         v.prepare(archive, root)
-        for p in root.iterdir():
-            same(archive/p.name, p.read_bytes())
+        prepared(archive, root)
         runtime = root/"lib"
         regenerate_sail.stage_library(packet/"inputs/releases/sail-0.19.tbz", runtime)
         for file, pin in v.top_native.NEW_RUNTIME.items():

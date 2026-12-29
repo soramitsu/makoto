@@ -1,0 +1,156 @@
+use std::json_object::checked;
+use std::json::item;
+use std::json::field;
+use std::json::is_value;
+use std::json_value::unsigned;
+use std::json_value::same_encoded;
+use std::json_value::array_offsets;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::little_endian::load32;
+use std::byte_index::Key;
+use std::byte_index::sort;
+
+fn get(d: &[u8], row: usize, i: usize) -> Option<u64> {
+    unsigned(&d, item(&d, row, i))
+}
+
+fn next(out: &mut Writer, x: u64) uses alloc {
+    put(&mut out, b",");
+    number(&mut out, x);
+}
+
+// Decode ADRP x16 and LDR x16,[x16,#offset] independently of Flow.
+fn pointer(pc: u64, page: u64, load: u64) -> Option<u64> {
+    if pc > 0xffffffff || (page & 0x9f00001f) != 0x90000010
+        || (load & 0xffc003ff) != 0xf9400210 { return None; }
+    let delta = 4 * ((page >> 5) & 0x7ffff) + ((page >> 29) & 3);
+    let mut base = pc / 4096 + delta;
+    if delta >= 0x100000 {
+        if base < 0x200000 { return None; }
+        base -= 0x200000;
+    }
+    if base > 0xfffff { return None; }
+    Some(base * 4096 + 8 * ((load >> 10) & 4095))
+}
+
+fn link(out: &mut Writer, image: &[u8], d: &[u8], bindings: &[usize], pc: u64,
+        symbol: usize, probe: bool) -> Option<()> uses alloc {
+    let segment = field(&d, 0, b"segment");
+    let base = get(&d, segment, 0)?;
+    let file = get(&d, segment, 1)?;
+    let size = get(&d, segment, 2)?;
+    if pc < base || pc > 0xffffffff || size < 12 || pc - base > size - 12
+        || file > 0xffffffff { return None; }
+    let p = (file + (pc-base)) as usize;
+    if p > image.len() || image.len() - p < 12 { return None; }
+    let page = load32(&image, p) as u64;
+    let load = load32(&image, p+4) as u64;
+    let jump = load32(&image, p+8) as u64;
+    let address = pointer(pc, page, load)?;
+    if jump != (if probe { 0xd63f0200u64 } else { 0xd61f0200u64 }) { return None; }
+    let mut found = false;
+    for i in 0usize..bindings.len() {
+        let row = bindings[i];
+        if get(&d, row, 0)? == address {
+            let name = item(&d, row, 1);
+            if found || get(&d, row, 2)? != 1 || get(&d, row, 3)? != 0
+                || (probe && !is_value(&d, name, b"\"___chkstk_darwin\""))
+                || (!probe && !same_encoded(&d, name, &d, symbol)) { return None; }
+            found = true;
+        }
+    }
+    if !found { return None; }
+    let fatal = is_value(&d, symbol, b"\"_exit\"") || is_value(&d, symbol, b"\"___stack_chk_fail\"");
+    put(&mut out, b"[");
+    number(&mut out, pc);
+    next(&mut out, if probe { 0u64 } else if fatal { 2u64 } else { 1u64 });
+    next(&mut out, page);
+    next(&mut out, load);
+    next(&mut out, jump);
+    next(&mut out, address);
+    put(&mut out, b"]");
+    Some(())
+}
+
+fn linkage(out: &mut Writer, image: &[u8], d: &[u8]) -> Option<()> uses alloc {
+    let imports = array_offsets(&d, field(&d, 0, b"imports"))?;
+    let probes = array_offsets(&d, field(&d, 0, b"probes"))?;
+    let bindings = array_offsets(&d, field(&d, 0, b"bindings"))?;
+    let mut names: Vec<Key> = vec_new();
+    put(&mut out, b",\"links\":[");
+    let mut first = true;
+    for i in 0usize..imports.len() {
+        if i >= imports.len() { return None; }
+        let pc = get(&d, imports[i], 0)?;
+        let name = item(&d, imports[i], 1);
+        let stop = std::json::end(&d, name);
+        if name >= stop || stop > d.len() || name >= d.len() || d[name] != 34 { return None; }
+        let ok = vec_try_reserve(&mut names, 1);
+        if !ok { return None; }
+        vec_push(&mut names, Key { start:name, end:stop, value:name });
+        if !first { put(&mut out, b","); }
+        first = false;
+        link(&mut out, &image, &d, &bindings, pc, name, false)?;
+    }
+    for i in 0usize..probes.len() {
+        if i >= probes.len() { return None; }
+        let pc = unsigned(&d, probes[i])?;
+        if pc < 8 { return None; }
+        if !first { put(&mut out, b","); }
+        first = false;
+        link(&mut out, &image, &d, &bindings, pc-8, d.len(), true)?;
+    }
+    let valid = sort(&d, &mut names);
+    if !valid { return None; }
+    put(&mut out, b"],\"imports\":[");
+    for i in 0usize..names.len() {
+        if i > 0 { put(&mut out, b","); }
+        if i >= names.len() { return None; }
+        put_json(&mut out, &d, names[i].value)?;
+    }
+    put(&mut out, b"]");
+    Some(())
+}
+
+pub fn layout(image: &[u8], view: &[u8]) -> Option<Vec<u8>> {
+    if image.len() == 0 || view.len() == 0 { return None; }
+    let d = checked(&view)?;
+    let text = field(&d, 0, b"text");
+    let base = get(&d, text, 0)?;
+    let file = get(&d, text, 1)?;
+    let size = get(&d, text, 2)?;
+    if base > 0xffffffff || file > image.len() as u64 || size > image.len() as u64 - file
+        || size == 0 || size > 0xffffffff - base { return None; }
+    let rows = array_offsets(&d, field(&d, 0, b"functions"))?;
+    let mut out = writer();
+    put(&mut out, b"{\"base\":");
+    number(&mut out, base);
+    put(&mut out, b",\"file\":");
+    number(&mut out, file);
+    put(&mut out, b",\"stop\":");
+    number(&mut out, base+size);
+    put(&mut out, b",\"functions\":[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let pc = get(&d, rows[i], 0)?;
+        let offset = get(&d, rows[i], 1)?;
+        let n = get(&d, rows[i], 2)?;
+        if pc < base || pc-base >= size || offset < file || offset-file != pc-base
+            || n == 0 || n > size-(pc-base) { return None; }
+        if i != 0 { put(&mut out, b","); }
+        put(&mut out, b"[");
+        number(&mut out, pc);
+        next(&mut out, n);
+        put(&mut out, b"]");
+    }
+    put(&mut out, b"],\"depths\":");
+    put_json(&mut out, &d, field(&d, 0, b"depths"))?;
+    linkage(&mut out, &image, &d)?;
+    put(&mut out, b"}");
+    finish(out)
+}

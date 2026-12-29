@@ -35,3 +35,8 @@ proof and rejects a changed result. For the linked controls use
 These fixtures exercise the interpreter and theorem projection. Complete
 release verification also binds the Core, establishes the callees and
 checks the generated collection, tag, span and reader-domain modules.
+
+The [tagged reader replay](../../tagged_read/) independently enumerates
+all six tag axes and checks the 12,792 projected rows. It also compares
+the generated Lean module with a separate interpretation of the checked
+ABI, in which the three functions call `get_span`.

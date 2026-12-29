@@ -6,7 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import inner_effects_helpers as helpers
-import feature_trials as native
+import terminal_boot as native
 import operand_proofs as proof
 from open_operands import abi,base,check,dims,read
 

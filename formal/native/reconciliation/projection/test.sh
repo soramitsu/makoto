@@ -5,10 +5,14 @@ here=$(CDPATH='' cd "$(dirname "$0")" && pwd)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/projection.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
-cp -R "$here/Kamotsu.toml" "$here/src" "$tmp/"
+if [ "$#" = 0 ]; then
+    cp -R "$here/Kamotsu.toml" "$here/src" "$tmp/"
+    "${KAMOTSU:-kamotsu}" --package "$tmp" build >&2
+    checker=$tmp/target/debug/projection
+else
+    checker=$(CDPATH='' cd "$(dirname "$1")" && pwd)/$(basename "$1")
+fi
 cd "$tmp"
-"${KAMOTSU:-kamotsu}" --package "$tmp" build >&2
-checker=./target/debug/projection
 refuse() {
     if "$checker" "$@" > out 2> err || [ -s out ]; then
         echo "unexpected output for $1" >&2
@@ -52,4 +56,14 @@ refuse physical raw
 refuse flow raw
 refuse combined raw "$here/blocks.json" "$here/stores.json" sources
 refuse changes raw "$here/changes.json" sources
+mkdir job
+printf '[[4,"%07912d"]]\n' 0 > unsigned
+refuse control-plan unsigned "$here/changes.json" "$here/catalog.json" "$here/.." "$here/.." job
+refuse control-report unsigned "$here/changes.json" "$here/catalog.json" "$here/.." "$here/.." job
+test -z "$(ls -A job)"
+sh "$here/../linked_controls.sh" --help | grep -q -- '--lean-bin'
+if sh "$here/../linked_controls.sh" --image image --proof job > out 2> err || [ -s out ]; then
+    echo "accepted missing Lean installation" >&2
+    exit 1
+fi
 echo 'Reconciliation source fixtures and refusal checks passed'

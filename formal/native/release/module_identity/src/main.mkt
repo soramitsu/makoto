@@ -291,17 +291,118 @@ fn stale(d: &[u8]) -> Option<Reply> uses alloc {
     Some(Reply::Data(copy(b"ok\n")?))
 }
 
-fn run() -> Option<Reply> uses env, fs, alloc {
+// The process adapter resolves paths and invokes Lean. Keep the transcript
+// format shared with the in-memory clients of probe and advance.
+fn last(i: usize) -> bool uses env {
     let mut extra = [0u8;1];
-    let last = os_arg(3,&mut extra);
-    if last != -2 { return None; }
+    let n = os_arg(i,&mut extra);
+    n == -2
+}
+
+fn paths(i: usize, objects: bool) -> Option<Vec<u8>> uses env,fs,alloc {
+    let raw = read_argument(i,67108864)?;
+    let doc = std::json_lines::strings(&raw)?;
+    let rows = array_offsets(&doc,0)?;
+    for j in 0usize..rows.len() {
+        if j >= rows.len() { return None; }
+        let path = string(&doc,rows[j])?;
+        if path.len() == 0 || path[0] != 47 || (objects && !ends_with(&path,b".olean")) { return None; }
+    }
+    Some(doc)
+}
+
+fn initialize() -> Option<Reply> uses env,fs,alloc {
+    let project = std::file_args::path_argument(2)?;
+    let library = std::file_args::path_argument(3)?;
+    let builtins = std::file_args::path_argument(4)?;
+    let dirs = paths(5,false)?;
+    let seeds = paths(6,true)?;
+    let mut m: Vec<u8> = vec_new();
+    std::json_members::add(&mut m,b"project",&project,true)?;
+    std::json_members::add(&mut m,b"library",&library,true)?;
+    std::json_members::add(&mut m,b"builtins",&builtins,true)?;
+    std::json_members::add(&mut m,b"roots",&dirs,false)?;
+    std::json_members::add(&mut m,b"seeds",&seeds,false)?;
+    std::json_members::add(&mut m,b"observations",b"[]",false)?;
+    Some(Reply::Data(std::json_members::object(&m)?))
+}
+
+fn record(d: &[u8]) -> Option<Reply> uses env,fs,alloc {
+    let deps = paths(3,true)?;
+    if last(4) {
+        if field(&d,0,b"imports") != d.len() { return None; }
+        let next = std::json_edit::set_member(&d,0,b"imports",&deps)?;
+        return Some(Reply::Data(next));
+    }
+    if !last(5) { return None; }
+    let raw = read_argument(4,67108864)?;
+    let query = compact(&raw)?;
+    let read = field(&query,0,b"read");
+    let object = string(&query,item(&query,read,0))?;
+    let src = string(&query,item(&query,read,1))?;
+    let name = string(&query,item(&query,read,2))?;
+    let obj_hash = match std::file_snapshot::digest(&object,1073741824) {
+        Ok(v) => v,
+        Err(_) => { return reject(b"unbound compiled import ",&object); },
+    };
+    let src_hash = match std::file_snapshot::digest(&src,1073741824) {
+        Ok(v) => v,
+        Err(_) => { return reject(b"missing checked Lean text for ",&name); },
+    };
+    let mut row = writer();
+    put(&mut row,b"[[");
+    quoted(&mut row,&object)?;
+    put(&mut row,b",");
+    quoted(&mut row,&src_hash.hash)?;
+    put(&mut row,b",");
+    quoted(&mut row,&obj_hash.hash)?;
+    put(&mut row,b",");
+    put(&mut row,&deps);
+    put(&mut row,b"]]");
+    let extra = finish(row)?;
+    let at = field(&d,0,b"observations");
+    let stop = std::json::end(&d,at);
+    if at >= stop || stop > d.len() { return None; }
+    let all = std::json_array::concat(&d[at..stop],&extra)?;
+    let next = std::json_edit::replace_value(&d,at,&all)?;
+    Some(Reply::Data(next))
+}
+
+fn step(d: &[u8], r: &Roots) -> Option<Reply> uses env,fs,alloc {
+    let result_text = match advance(&d,&r)? {
+        Reply::Data(data) => data,
+        Reply::Error(reason) => { return Some(Reply::Error(reason)); },
+    };
+    let doc = compact(&result_text)?;
+    let archive = field(&doc,0,b"archive");
+    if archive < doc.len() {
+        let stop = std::json::end(&doc,archive);
+        if stop <= archive || stop > doc.len() { return None; }
+        let inventory = std::json_order::sorted_ascii(&doc[archive..stop])?;
+        return Some(Reply::Data(inventory));
+    }
+    let read = field(&doc,0,b"read");
+    let src = string(&doc,item(&doc,read,1))?;
+    let target = std::file_args::path_argument(3)?;
+    let saved = std::fs::write_new(&target,&doc);
+    match saved { Ok(_) => Some(Reply::Data(src)), Err(_) => None, }
+}
+
+fn run() -> Option<Reply> uses env, fs, alloc {
     let mut mode = [0u8;10];
     let count = os_arg(1,&mut mode);
     if count < 0 || count > 10 { return None; }
     let n = count as usize;
     if n > 10 { return None; }
+    if equal(&mode[0..n],b"init") && last(7) { return initialize(); }
     let raw = read_argument(2,67108864)?;
     let d = compact(&raw)?;
+    if equal(&mode[0..n],b"record") { return record(&d); }
+    if equal(&mode[0..n],b"step") && last(4) {
+        let r = roots(&d)?;
+        return step(&d,&r);
+    }
+    if !last(3) { return None; }
     if equal(&mode[0..n],b"compare") { return compare(&d); }
     if equal(&mode[0..n],b"stale") { return stale(&d); }
     let r = roots(&d)?;

@@ -1,0 +1,100 @@
+use std::bytes::copy;
+use std::bytes::equal;
+use std::decimal::digits;
+use std::json::item;
+use std::template::render_named;
+use std::template::render_one;
+use std::template::render_two;
+use std::template::render_three;
+use scalar::term;
+use scalar::Binder;
+
+struct Goal {
+    width: u64,
+    lower: bool,
+}
+
+fn goal(id: &[u8]) -> Option<Goal> uses alloc {
+    for i in 0usize..2 {
+        let width = if i == 0 { 32u64 } else { 64u64 };
+        let prefix = if i == 0 { copy(b"sha2")? } else { copy(b"sha512")? };
+        let a = render_one(b"\"@0@::output_byte#d.spec_wf.4\"",&prefix)?;
+        let b = render_one(b"\"@0@::output_byte#d.spec_wf.5\"",&prefix)?;
+        if equal(&id,&a) { return Some(Goal { width:width, lower:true }); }
+        if equal(&id,&b) { return Some(Goal { width:width, lower:false }); }
+    }
+    None
+}
+
+fn expression(index: &[u8], width: u64) -> Option<Vec<u8>> uses alloc {
+    if width != 32 && width != 64 { return None; }
+    let lanes = digits(width/8)?;
+    let last = digits(width/8-1)?;
+    render_three(b"[\"Infix\",\"Mul\",[\"Infix\",\"Sub\",[\"Int\",\"@0@\"],[\"Infix\",\"Mod\",[\"Var\",@1@],[\"Int\",\"@2@\"]]],[\"Int\",\"8\"]]",
+        &last,&index,&lanes)
+}
+
+fn claim(g: &Goal, shift: &[u8], changed: bool) -> Option<Vec<u8>> uses alloc {
+    if g.lower {
+        let op = if changed { b"Lt" } else { b"Le" };
+        return render_two(b"[\"Infix\",\"And\",[\"Infix\",\"@0@\",[\"Int\",\"0\"],@1@],[\"Infix\",\"Le\",@1@,[\"Int\",\"4294967295\"]]]",
+            &op,&shift);
+    }
+    if g.width < 8 { return None; }
+    let n = digits(if changed { g.width-8 } else { g.width })?;
+    render_two(b"[\"Infix\",\"Lt\",@0@,[\"Int\",\"@1@\"]]",&shift,&n)
+}
+
+fn hypotheses(width: u64) -> Option<Vec<u8>> uses alloc {
+    let max = if width == 32 { copy(b"4294967295")? } else { copy(b"18446744073709551615")? };
+    let n = digits(width)?;
+    render_two(b"\xe2\x88\x80 (x0_words : List Int) (x0_i : Int),\n  (h1 : ((Makoto.Seq.len x0_words) = (8 : Int)) \xe2\x88\xa7 (\xe2\x88\x80 w0 : Int, ((0 : Int) \xe2\x89\xa4 w0) \xe2\x86\x92 ((w0 < (8 : Int)) \xe2\x86\x92 (((0 : Int) \xe2\x89\xa4 (Makoto.Seq.get x0_words w0)) \xe2\x88\xa7 ((Makoto.Seq.get x0_words w0) \xe2\x89\xa4 (@0@ : Int)))))) \xe2\x86\x92\n  (h2 : ((0 : Int) \xe2\x89\xa4 x0_i) \xe2\x88\xa7 (x0_i < (@1@ : Int))) \xe2\x86\x92\n  ",
+        &max,&n)
+}
+
+fn bridge(conjunction: &[u8], expected: &[u8], names: &[Binder], lower: bool, text: &[u8])
+    -> Option<Vec<u8>> uses alloc
+{
+    if !lower {
+        return render_one(b"  change some (RawGround.V.p (decide (@0@))) = some (.p true) at result\n  simpa only [Option.some.injEq,RawGround.V.p.injEq,decide_eq_true_eq] using result\n",&text);
+    }
+    let left = item(&expected,0,2);
+    let lo = term(&expected,left,&names)?;
+    let hi = term(&expected,item(&expected,0,3),&names)?;
+    let expr = term(&expected,item(&expected,left,3),&names)?;
+    let keys = [copy(b"LO_LEAN")?,copy(b"LO_TEXT")?,copy(b"EXPR_TEXT")?,copy(b"HI_LEAN")?,copy(b"HI_TEXT")?];
+    let values = [copy(&lo.lean)?,copy(&lo.text)?,copy(&expr.text)?,copy(&hi.lean)?,copy(&hi.text)?];
+    render_named(&conjunction,&keys,&values)
+}
+
+pub fn module(d: &[u8], receipt: &signed::Receipt, kernel: &[u8], template: &[u8], conjunction: &[u8])
+    -> Option<Vec<u8>>
+{
+    if receipt.source >= d.len() { return None; }
+    let g = goal(&receipt.name)?;
+    let names = [copy(b"x0_words")?,copy(b"x0_i")?];
+    let kinds = [copy(b"List Int")?,copy(b"Int")?];
+    let binders = signed::binders(&d,receipt.source,&names,&kinds,2)?;
+    if binders.len() != 2 || g.width < 8 { return None; }
+    let index = digits(binders[1].id)?;
+    let shift = expression(&index,g.width)?;
+    let expected = claim(&g,&shift,false)?;
+    let edited = claim(&g,&shift,true)?;
+    let source = std::json::field(&d,receipt.source,b"claim");
+    if !std::json::is_value(&d,source,&expected) { return None; }
+    let actual = term(&d,source,&binders)?;
+    let changed = term(&edited,0,&binders)?;
+    let prefix = hypotheses(g.width)?;
+    let statement = std::bytes::concat(&prefix,&actual.text)?;
+    if !equal(&statement,&receipt.statement) { return None; }
+    let mutated = std::bytes::concat(&prefix,&changed.text)?;
+    let connection = bridge(&conjunction,&expected,&binders,g.lower,&actual.text)?;
+    let witness = if g.lower { g.width/8-1 } else { 0u64 };
+    let keys = [copy(b"WORDS")?,copy(b"INDEX")?,copy(b"ACTUAL_LEAN")?,copy(b"CHANGED_LEAN")?,
+        copy(b"KERNEL")?,copy(b"BASE")?,copy(b"ID")?,copy(b"DIGEST")?,copy(b"BYTES")?,
+        copy(b"STATEMENT")?,copy(b"BRIDGE")?,copy(b"MUTATED")?,copy(b"WITNESS")?];
+    let values = [digits(binders[0].id)?,index,copy(&actual.lean)?,copy(&changed.lean)?,
+        copy(&kernel)?,copy(&receipt.base)?,copy(&receipt.name)?,copy(&receipt.digest)?,copy(&receipt.bytes)?,
+        statement,connection,mutated,digits(witness)?];
+    render_named(&template,&keys,&values)
+}

@@ -1,0 +1,414 @@
+use std::bit_fields::relative;
+use std::bit_fields::sign_extend;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::byte_writer::take;
+use std::bytes::copy;
+use std::decimal::digits;
+use std::file_args::read_argument;
+use std::json::field;
+use std::json_string::encode;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::little_endian::load32;
+use std::template::render;
+
+struct Load { reg: u64, page: u64, offset: u64 }
+
+struct Site {
+    start: u64, setup: u64, depth: u64, save: u64, check: u64, failure: u64,
+    distance: u64, pro: Load, ep: Load, saved: u64, reversed: bool,
+}
+
+fn value(d: &[u8], row: usize, name: &[u8]) -> Option<u64> {
+    unsigned(&d,field(&d,row,&name))
+}
+
+fn word(code: &[u8], start: u64, pc: u64) -> Option<u64> {
+    if pc < start || pc%4 != 0 || pc-start > 67108864 { return None; }
+    let i = (pc-start) as usize;
+    if i+4 > code.len() { return None; }
+    Some(load32(&code,i) as u64)
+}
+
+// Both ADRP/LDR pairs must address the same loader binding. The
+// dereference that follows must use the same register and offset zero.
+fn guard_load(code: &[u8], start: u64, pc: u64, slot: u64) -> Option<Load> {
+    if pc > u64::MAX-8 { return None; }
+    let adrp = word(&code,start,pc)?;
+    let ldr = word(&code,start,pc+4)?;
+    let deref = word(&code,start,pc+8)?;
+    let reg = adrp&31;
+    if (adrp&0x9f000000) != 0x90000000 || reg >= 31 { return None; }
+    let repeated = 0xf9400000|(reg*33);
+    if (ldr&0xffc003ff) != repeated || deref != repeated { return None; }
+    let immediate = ((adrp >> 3)&0x1ffffc)|((adrp >> 29)&3);
+    let page = relative(pc&0xfffffffffffff000,immediate,21,12)?;
+    let offset = (ldr >> 7)&0x7ff8;
+    if page > slot || slot-page != offset { return None; }
+    Some(Load {reg:reg,page:page,offset:offset})
+}
+
+fn observe(code: &[u8], depths: &[u8], start: u64, terminal: u64, slot: u64)
+    -> Option<Option<Site>> {
+    if start > u64::MAX-67108864 || start%4 != 0 || code.len()%4 != 0
+        || code.len() == 0 || code.len() > 67108864 { return None; }
+    let failure = start+(code.len() as u64)-4;
+    let mut call = false;
+    let mut branch = 0u64;
+    let mut branches = 0u64;
+    for i in 0usize..code.len()/4 {
+        if i >= 16777216 || 4*i+4 > code.len() { return None; }
+        let pc = start+4*(i as u64);
+        let w = load32(&code,4*i) as u64;
+        if w >> 26 == 37 && relative(pc,w&0x3ffffff,26,2) == Some(terminal) {
+            if pc != failure { return None; }
+            call = true;
+        }
+        if (w&0xff00001f) == 0x54000001 && relative(pc,(w >> 5)&0x7ffff,19,2) == Some(failure) {
+            if branches > 16777216 { return None; }
+            branch = pc;
+            branches = branches+1;
+        }
+    }
+    if !call { return Some(None); }
+    if branches != 1 || branch < start+20 || branch > failure { return None; }
+    let check = branch-20;
+    let reverse = (word(&code,start,check)?&0x9f000000) == 0x90000000;
+    let load_pc = if reverse { check } else { check+4 };
+    let ep = guard_load(&code,start,load_pc,slot)?;
+    let restore_pc = if reverse { check+12 } else { check };
+    let restore = word(&code,start,restore_pc)?;
+    let saved = restore&31;
+    if (restore&0xffe00fe0) != 0xf84003a0 || saved == ep.reg { return None; }
+    let delta = sign_extend((restore >> 12)&511,9)?;
+    if delta >= 0 || delta < -256 || delta%8 != 0 { return None; }
+
+    // Find the unique store to this FP-relative location and the
+    // unambiguous fixed frame-pointer setup preceding its guard load.
+    let mut save = u64::MAX;
+    let pattern = (restore&0xffffffe0)^0x400000;
+    for i in 0usize..((check-start)/4) as usize {
+        if i < 3 { continue; }
+        if i >= 16777216 || 4*i+4 > code.len() { return None; }
+        let w = load32(&code,4*i) as u64;
+        if (w&0xffffffe0) == pattern && ((load32(&code,4*i-12) as u64)&0x9f000000) == 0x90000000 {
+            if save != u64::MAX { return None; }
+            save = start+4*(i as u64)-12;
+        }
+    }
+    if save == u64::MAX || save < start || save > u64::MAX-12 { return None; }
+    let pro = guard_load(&code,start,save,slot)?;
+    if pro.reg != (word(&code,start,save+12)?&31) { return None; }
+    let mut setup = u64::MAX;
+    let mut depth = 0u64;
+    for i in 0usize..((save-start)/4) as usize {
+        if i >= 16777216 || 4*i+4 > code.len() { return None; }
+        let w = load32(&code,4*i) as u64;
+        if (w&0xffc003ff) == 0x910003fd {
+            if setup != u64::MAX { return None; }
+            setup = start+4*(i as u64);
+            // Sequence-only replay needs just the words. The whole-image
+            // pass also checks the setup against the Flow stack table.
+            if depths.len() > 0 {
+                if 4*i+4 > depths.len() { return None; }
+                let sp = load32(&depths,4*i) as u64;
+                let add = (w >> 10)&4095;
+                if add > sp { return None; }
+                depth = sp-add;
+            }
+        }
+    }
+    if setup == u64::MAX { return None; }
+    Some(Some(Site {start:start,setup:setup,depth:depth,save:save,check:check,failure:failure,
+                    distance:(-delta) as u64,pro:pro,ep:ep,saved:saved,reversed:reverse}))
+}
+
+fn words(code: &[u8], start: u64, pc: u64, count: u64) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    for i in 0u64..count {
+        if pc > u64::MAX-24 || i >= 6 { return None; }
+        if i > 0 { put(&mut out,b", "); }
+        number(&mut out,word(&code,start,pc+4*i)?);
+    }
+    finish(out)
+}
+
+fn semantics(g: &Site, code: &[u8], model: &[u8], index: u64, terminal: u64, slot: u64)
+    -> Option<Vec<u8>> uses alloc {
+    if g.save > u64::MAX-16 || g.check > u64::MAX-24 || g.failure > u64::MAX-4 { return None; }
+    let off = 0u64 -% g.distance;
+    let args = [digits(g.ep.reg)?,digits(g.ep.page)?,digits(g.ep.offset)?,digits(g.saved)?,digits(off)?];
+    let loads = if g.reversed {
+        render(b".adrp @0@ @1@, .load @0@ @0@ @2@, .load @0@ @0@ 0, .load @3@ 29 @4@",&args)?
+    } else {
+        render(b".load @3@ 29 @4@, .adrp @0@ @1@, .load @0@ @0@ @2@, .load @0@ @0@ 0",&args)?
+    };
+    let fields = [digits(index)?,words(&code,g.start,g.save,4)?,words(&code,g.start,g.check,6)?,
+        digits(word(&code,g.start,g.failure)?)?,digits(g.save)?,digits(g.pro.reg)?,digits(g.pro.page)?,
+        digits(g.pro.offset)?,digits(off)?,digits(g.check)?,loads,digits(g.ep.reg)?,digits(g.saved)?,
+        digits(g.failure)?,digits(terminal)?,digits(g.save+16)?,digits(slot)?,digits(g.check+24)?,digits(g.failure+4)?];
+    render(&model,&fields)
+}
+
+pub fn sequence(d: &[u8], code: &[u8], model: &[u8]) -> Option<Vec<u8>> {
+    if code.len() == 0 { return None; }
+    let start = value(&d,0,b"start")?;
+    let terminal = value(&d,0,b"terminal")?;
+    let slot = value(&d,0,b"slot")?;
+    let index = value(&d,0,b"index")?;
+    let g = observe(&code,b"",start,terminal,slot)??;
+    semantics(&g,&code,&model,index,terminal,slot)
+}
+
+fn record(g: &Site, symbol: &[u8], model: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if g.check > u64::MAX-20 { return None; }
+    let reversed = if g.reversed { copy(b"true")? } else { copy(b"false")? };
+    let fields = [digits(g.start)?,digits(g.setup)?,digits(g.depth)?,digits(g.save)?,digits(g.check)?,
+        digits(g.check+20)?,digits(g.failure)?,digits(g.distance)?,encode(&symbol)?,digits(g.pro.reg)?,
+        digits(g.pro.page)?,digits(g.pro.offset)?,digits(g.ep.reg)?,digits(g.saved)?,digits(g.ep.page)?,
+        digits(g.ep.offset)?,reversed];
+    render(&model,&fields)
+}
+
+// Use a balanced expression for the piecewise constant stack depth.
+// A linear chain exceeds Lean's reduction limit on larger routines.
+fn lookup(out: &mut Writer, rows: &[[u64;2]], fuel: usize) -> Option<()> uses alloc decreases fuel {
+    if rows.len() == 0 || fuel == 0 { return None; }
+    if rows.len() == 1 {
+        number(&mut out,rows[0][1]);
+        return Some(());
+    }
+    let mid = rows.len()/2;
+    if mid == 0 || mid >= rows.len() { return None; }
+    put(&mut out,b"(if p < ");
+    number(&mut out,rows[mid][0]);
+    put(&mut out,b" then ");
+    lookup(&mut out,&rows[0..mid],fuel-1)?;
+    put(&mut out,b" else ");
+    lookup(&mut out,&rows[mid..rows.len()],fuel-1)?;
+    put(&mut out,b")");
+    Some(())
+}
+
+fn table(out: &mut Writer, start: u64, depths: &[u8], name: &[u8]) -> Option<()> uses alloc {
+    if start > u64::MAX-67108864 { return None; }
+    let mut rows: Vec<[u64;2]> = vec_new();
+    let mut previous = u64::MAX;
+    for i in 0usize..depths.len()/4 {
+        if i >= 16777216 || 4*i+4 > depths.len() { return None; }
+        let depth = load32(&depths,4*i) as u64;
+        if depth != previous {
+            let room = vec_try_reserve(&mut rows,1);
+            if !room { return None; }
+            vec_push(&mut rows,[start+4*(i as u64),depth]);
+            previous = depth;
+        }
+    }
+    put(&mut out,b"def ");
+    put(&mut out,&name);
+    if rows.len() == 1 { put(&mut out,b" (_"); } else { put(&mut out,b" (p"); }
+    put(&mut out,b" : Nat) : Nat := ");
+    lookup(&mut out,&rows,26)?;
+    put(&mut out,b"\n");
+    Some(())
+}
+
+struct Layout { data: Vec<u8>, witness: Vec<u8>, first: u64, last: u64 }
+
+fn layout(g: &Site) -> Option<Layout> uses alloc {
+    let fields = [digits(g.setup)?,digits(g.depth)?,digits(g.distance)?,digits(g.save)?,digits(g.check)?,digits(g.failure)?];
+    let witness = render(b"⟨@0@,@1@,@2@,@3@,@4@,@5@⟩",&fields)?;
+    let args = [copy(&witness)?];
+    let data = render(b"(some @0@)",&args)?;
+    if g.save > u64::MAX-16 || g.check > u64::MAX-20 { return None; }
+    Some(Layout {data:data,witness:witness,first:g.save+16,last:g.check+20})
+}
+
+fn mutants(g: &Site, code: &[u8], depths: &[u8], data: &[u8], terminal: u64, model: &[u8])
+    -> Option<Vec<u8>> uses alloc {
+    if g.save > u64::MAX-16 || g.check > u64::MAX-20 || g.failure > u64::MAX-4 { return None; }
+    let mut out = writer();
+    table(&mut out,g.start,&depths,b"mutDepth")?;
+    let load = word(&code,g.start,g.save+4)?;
+    let spill = word(&code,g.start,g.save+12)?;
+    let compare = word(&code,g.start,g.check+16)?;
+    let branch = word(&code,g.start,g.check+20)?;
+    let call = word(&code,g.start,g.failure)?;
+    let pc = g.save+16;
+    let depth = word(&depths,g.start,pc)?;
+    if g.failure < pc || g.check+20 < pc || call > 0xffffffff || g.ep.reg >= 31 { return None; }
+    let skip = 0x14000000|(((g.failure-pc)/4)&0x3ffffff);
+    let flags = 0x14000000|(((g.check+20-pc)/4)&0x3ffffff);
+    let fields = [digits(g.save+4)?,digits(load^0x400)?,digits(g.pro.reg)?,digits(g.pro.offset)?,
+        digits(g.save+12)?,digits(spill^0x8000)?,digits(0u64 -% g.distance)?,digits(g.check+16)?,
+        digits((compare&0xffe0ffff)|(g.ep.reg << 16))?,digits(g.ep.reg)?,digits(g.saved)?,
+        digits(g.check+20)?,digits(branch^1)?,digits(g.failure)?,digits(call+1)?,digits(terminal)?,
+        digits(g.start)?,digits(g.failure+4)?,digits(pc)?,digits(depth)?,copy(&data)?,
+        digits(spill&0xffffffe0)?,digits(skip)?,digits(flags)?];
+    let controls = render(&model,&fields)?;
+    put(&mut out,&controls);
+    finish(out)
+}
+
+fn direct_store(w: u64) -> bool {
+    let rn = (w >> 5)&31;
+    if rn != 29 && rn != 31 { return false; }
+    if (w&0x3a000000) == 0x28000000 { return ((w >> 22)&1) == 0; }
+    let op = (w >> 22)&3;
+    ((w&0x3b000000) == 0x39000000 || (w&0x3b000000) == 0x38000000)
+        && (op == 0 || (op == 2 && ((w >> 26)&1) == 1))
+}
+
+struct Batch { source: Writer, lines: u64, stores: u64 }
+
+fn blocks(batch: &mut Batch, id: u64, start: u64, code: &[u8], depths: &[u8], site: &Layout)
+    -> Option<()> uses alloc {
+    if start > u64::MAX-67108864 || code.len() > 67108864 || batch.lines > 25 { return None; }
+    let hi = start+(code.len() as u64);
+    let suffix = [digits(id)?];
+    let name = render(b"depth@0@",&suffix)?;
+    table(&mut batch.source,start,&depths,&name)?;
+    batch.lines = batch.lines+1;
+    let mut args = writer();
+    let mut count = 0u64;
+    for i in 0usize..code.len()/4 {
+        if i >= 16777216 || 4*i+4 > code.len() || 4*i+4 > depths.len() { return None; }
+        let pc = start+4*(i as u64);
+        let w = load32(&code,4*i) as u64;
+        if i%32 != 0 { put(&mut args,b","); }
+        put(&mut args,b"(");
+        number(&mut args,w);
+        put(&mut args,b",");
+        number(&mut args,load32(&depths,4*i) as u64);
+        put(&mut args,b")");
+        if site.first <= pc && pc <= site.last && direct_store(w) {
+            if count >= 32 { return None; }
+            count = count+1;
+        }
+        if i%32 == 31 || i+1 == code.len()/4 {
+            let k = ((i as u64)/32)*32;
+            if k > 16777216 || batch.lines > 67108864 { return None; }
+            let base = start+4*k;
+            let pairs = take(&mut args)?;
+            let fields = [digits(id)?,digits(k)?,digits(start)?,digits(hi)?,digits(base)?,copy(&site.data)?,copy(&pairs)?];
+            let edge = render(b"theorem edges@0@_@1@ : block releaseEnv depth@0@ @2@ @3@ @4@ @5@ [@6@] = true := by decide +kernel\n",&fields)?;
+            put(&mut batch.source,&edge);
+            batch.lines = batch.lines+1;
+            if site.witness.len() > 0 {
+                let params = [digits(id)?,digits(k)?,digits(base)?,copy(&site.witness)?,pairs,digits(count)?];
+                let stores = render(b"theorem stores@0@_@1@ : directStores @2@ @3@ [@4@] = @5@ := by decide +kernel\n",&params)?;
+                put(&mut batch.source,&stores);
+                if count > 32 || batch.stores > 67108864 { return None; }
+                batch.stores = batch.stores+count;
+                batch.lines = batch.lines+1;
+            }
+            count = 0;
+        }
+    }
+    Some(())
+}
+
+fn environment(d: &[u8], rows: &[usize], terminal: u64, header: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,&header);
+    put(&mut out,b"def releaseEnv : Env := ⟨#[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        number(&mut out,value(&d,rows[i],b"start")?);
+    }
+    let imports = array_offsets(&d,field(&d,0,b"imports"))?;
+    put(&mut out,b"], #[");
+    for i in 0usize..imports.len() {
+        if i >= imports.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        number(&mut out,unsigned(&d,imports[i])?);
+    }
+    put(&mut out,b"], #[");
+    number(&mut out,terminal);
+    put(&mut out,b"], #[");
+    let probes = array_offsets(&d,field(&d,0,b"probes"))?;
+    for i in 0usize..probes.len() {
+        if i >= probes.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        number(&mut out,unsigned(&d,probes[i])?);
+    }
+    put(&mut out,b"]⟩\n");
+    finish(out)
+}
+
+pub fn canaries(d: &[u8], code: &[u8], depths: &[u8]) -> Option<Vec<u8>> {
+    if code.len() == 0 || code.len() != depths.len() || code.len() > 67108864 { return None; }
+    let model = read_argument(5,65536)?;
+    let site_model = read_argument(6,65536)?;
+    let controls = read_argument(7,65536)?;
+    let terminal = value(&d,0,b"terminal")?;
+    let slot = value(&d,0,b"slot")?;
+    let first = value(&d,0,b"start")?;
+    let rows = array_offsets(&d,field(&d,0,b"rows"))?;
+    let header = b"import GuardModel\nopen Norito.Release.Guards\nopen Norito.Native.Flow\n";
+    let env = environment(&d,&rows,terminal,&header)?;
+    let mut sequence_text = writer();
+    put(&mut sequence_text,&header);
+    let mut inventory = writer();
+    let mut batches = writer();
+    let mut negative = writer();
+    put(&mut negative,&env);
+    let mut batch = Batch {source:writer(),lines:0,stores:0};
+    let mut at = 0usize;
+    let mut index = 0u64;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() || at > 67108864 || first > u64::MAX-67108864 { return None; }
+        let start = value(&d,rows[i],b"start")?;
+        let size = value(&d,rows[i],b"size")?;
+        if start != first+(at as u64) || size == 0 || size%4 != 0 || size > 67108864 { return None; }
+        let stop = at+(size as usize);
+        if stop > code.len() || stop > depths.len() || stop <= at { return None; }
+        let obs = observe(&code[at..stop],&depths[at..stop],start,terminal,slot)?;
+        let layout_data = match obs {
+            None => Layout {data:copy(b"none")?,witness:copy(b"")?,first:u64::MAX,last:0},
+            Some(g) => {
+                let symbol = string(&d,field(&d,rows[i],b"symbol"))?;
+                let row = record(&g,&symbol,&site_model)?;
+                if index > 0 { put(&mut inventory,b","); }
+                put(&mut inventory,&row);
+                let text = semantics(&g,&code[at..stop],&model,index,terminal,slot)?;
+                put(&mut sequence_text,&text);
+                let l = layout(&g)?;
+                if index == 0 {
+                    let edits = mutants(&g,&code[at..stop],&depths[at..stop],&l.data,terminal,&controls)?;
+                    put(&mut negative,&edits);
+                }
+                if index >= 16777216 { return None; }
+                index = index+1;
+                l
+            },
+        };
+        if batch.lines == 0 {
+            if i > 0 { put(&mut batches,b","); }
+            put(&mut batch.source,&env);
+        }
+        blocks(&mut batch,i as u64,start,&code[at..stop],&depths[at..stop],&layout_data)?;
+        if batch.lines >= 25 || i+1 == rows.len() {
+            let source = take(&mut batch.source)?;
+            let quoted = encode(&source)?;
+            put(&mut batches,&quoted);
+            batch.lines = 0;
+        }
+        at = stop;
+    }
+    if at != code.len() || index == 0 { return None; }
+    let sequences = finish(sequence_text)?;
+    let mutations = finish(negative)?;
+    let fields = [encode(&sequences)?,finish(batches)?,encode(&mutations)?,digits(batch.stores)?,
+        digits(rows.len() as u64)?,digits((code.len()/4) as u64)?,digits(index)?,finish(inventory)?,
+        digits(slot)?,digits(terminal)?];
+    let result_data = render(b"[@0@,[@1@],@2@,{\"direct_frame_store_instructions\":@3@,\"routines\":@4@,\"instructions\":@5@,\"failure_calls\":@6@,\"sites\":[@7@],\"guard_binding\":@8@,\"failure_stub\":@9@,\"mutation_checks\":9}]",&fields)?;
+    if result_data.len() == 0 { return None; }
+    Some(result_data)
+}

@@ -104,6 +104,26 @@ fn negative_row(data: &mut [u64; 65535], row: usize, width: usize) -> usize {
     return dest;
 }
 
+// A positive row can share a suffix of zero coefficients in the
+// preceding row with its own zero prefix. All three words must agree,
+// so writing the next row preserves every earlier coefficient. Keep
+// the reserved contradiction row and all negated rows separate.
+fn atom_start(data: &[u64], used: usize, row: &[u64], width: usize) -> usize {
+    if data.len() != 65535 || row.len() != 195 || used > 65534 || width > 195 { return used; }
+    let mut start = used;
+    while start > width && used - start < width
+        invariant start <= used
+        decreases start
+    {
+        let n = used - start;
+        if start - width < 3 || width - n < 3 { return start; }
+        if row[n] != 0 || row[n+1] != 0 || row[n+2] != 0 { return start; }
+        if data[start-1] != 0 || data[start-2] != 0 || data[start-3] != 0 { return start; }
+        start -= 3;
+    }
+    return start;
+}
+
 // Case state uses [0..4] for counters, [4..1028] for known values,
 // [1028..2052] for the change stack, [2052..3076] for the split queue
 // and [3076..3204] for up to 128 row offsets. One assignment per node.
@@ -164,12 +184,13 @@ fn parse_graph(s: &[u8], nodes: &mut [u64; 3074], data: &mut [u64; 65535],
             let initial: bool = assign(&mut state, id, bit + 1);
             if !initial { return 0; }
         } else if tag == 1 {
-            if used + width > 65534 { return 0; }
-            let stored: bool = graph_atom(&mut data, used, &record, width);
+            let start = atom_start(&data, used, &record, width);
+            if start > used || start + width > 65534 { return 0; }
+            let stored: bool = graph_atom(&mut data, start, &record, width);
             if !stored { return 0; }
-            nodes[index + 1] = used as u64;
+            nodes[index + 1] = start as u64;
             nodes[index + 2] = 0;
-            used += width;
+            used = start + width;
         } else {
             if record[0] >= id as u64 { return 0; }
             nodes[index + 1] = record[0];

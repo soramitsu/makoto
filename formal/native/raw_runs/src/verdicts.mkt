@@ -1,0 +1,273 @@
+use files::load;
+use files::token;
+use batches::census;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::bytes::ends_with;
+use std::decimal::canonical_u64;
+use std::frequency::Entry;
+use std::frequency::frequency;
+use std::frequency::record;
+use std::json::field;
+use std::json::item;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::template::captures;
+
+#[derive(Copy)]
+enum Stage { Repaired, Historical, Spelling, Matched }
+
+struct Verdict {
+    name: Vec<u8>,
+    accepted: bool,
+    functions: u64,
+    lean: u64,
+    returns: u64,
+    faults: u64,
+    limits: u64,
+    invalid: u64,
+    runs: u64,
+}
+
+struct Delta {
+    names: Vec<Entry>,
+    exceptions: Vec<Entry>,
+    runs: u64,
+    invalid: u64,
+    broken: u64,
+}
+
+fn summary(text: &[u8]) -> Option<Verdict> uses alloc {
+    let parts = captures(&text,b"@0@ @1@ by Rust: @2@ functions, @3@ accepted by Lean, @4@ returns @5@ faults @6@ limits @7@ invalid")?;
+    if parts.len() != 8 { return None; }
+    let accepted = equal(&parts[1],b"accepted");
+    if !accepted && !equal(&parts[1],b"refused") { return None; }
+    let name = copy(&parts[0])?;
+    let functions = canonical_u64(&parts[2])?;
+    let lean = canonical_u64(&parts[3])?;
+    let returns = canonical_u64(&parts[4])?;
+    let faults = canonical_u64(&parts[5])?;
+    let limits = canonical_u64(&parts[6])?;
+    let invalid = canonical_u64(&parts[7])?;
+    if lean > functions || returns > u32::MAX as u64 || faults > u32::MAX as u64 ||
+        limits > u32::MAX as u64 || invalid > u32::MAX as u64 { return None; }
+    Some(Verdict { name:name,accepted:accepted,functions:functions,lean:lean,
+        returns:returns,faults:faults,limits:limits,invalid:invalid,runs:returns+faults+limits+invalid })
+}
+
+fn finished(log: &[u8], offsets: &[usize]) -> Option<()> uses alloc {
+    if offsets.len() == 0 { return None; }
+    let last = string(&log,offsets[offsets.len()-1])?;
+    if equal(&last,b"Finished.") { Some(()) } else { None }
+}
+
+fn earlier(report: &[u8]) -> Option<u64> uses alloc {
+    let stats = token(&report,b"earlier")?;
+    let files = field(&stats,0,b"files");
+    let log = token(&report,b"old")?;
+    let offsets = array_offsets(&log,0)?;
+    finished(&log,&offsets)?;
+    if offsets.len() == 0 { return None; }
+    let mut seen: Vec<Entry> = vec_new();
+    let mut accepted = 0u64;
+    let mut unread = 0u64;
+    let mut runs = 0u64;
+    for i in 0usize..offsets.len()-1 {
+        if i >= offsets.len() { return None; }
+        let text = string(&log,offsets[i])?;
+        let name = if ends_with(&text,b" unreadable for Lean") {
+            let a = captures(&text,b"@0@ refused by Rust: unreadable for Lean")?;
+            if a.len() != 1 || !starts_with(&a[0],b"no_") || unread == u64::MAX { return None; }
+            unread += 1;
+            copy(&a[0])?
+        } else {
+            let row = summary(&text)?;
+            if row.accepted == starts_with(&row.name,b"no_") { return None; }
+            if row.accepted {
+                if row.lean != row.functions || row.invalid != 0 || row.runs > u64::MAX-runs ||
+                    accepted == u64::MAX { return None; }
+                accepted += 1;
+                runs += row.runs;
+            } else if row.lean != 0 { return None; }
+            copy(&row.name)?
+        };
+        let key = concat(&name,b".json")?;
+        if field(&stats,files,&key) >= stats.len() { return None; }
+        let n = record(&mut seen,&name)?;
+        if n != 1 { return None; }
+    }
+    if accepted > seen.len() as u64 || accepted != unsigned(&stats,field(&stats,0,b"programs"))? ||
+        seen.len() as u64-accepted != unsigned(&stats,field(&stats,0,b"refused"))? ||
+        runs != unsigned(&stats,field(&stats,0,b"runs"))? { return None; }
+    Some(unread)
+}
+
+// The three known differences have a diagnostic but no invalid run.
+fn exception(name: &[u8], cause: &[u8], rust: bool) -> bool {
+    if rust { return equal(&name,b"case_recursive_type") && equal(&cause,b"a type deeper than 64"); }
+    (equal(&name,b"case_no_measure") && equal(&cause,b"E0918")) ||
+        (equal(&name,b"case_second_let") && equal(&cause,b"E0904"))
+}
+
+fn alias(name: &[u8]) -> bool {
+    equal(&name,b"case_alias_box") || equal(&name,b"case_alias_read") ||
+        equal(&name,b"case_alias_write") || equal(&name,b"case_alias_dropped")
+}
+
+fn difference(dir: &[u8], stage: Stage, text: &[u8], batch: &[u8], delta: &mut Delta)
+    -> Option<u64> uses alloc,fs {
+    let rust = ends_with(&batch,b".accepted");
+    let fields = if rust {
+        captures(&text,b"@0@.accepted function @1@ accepted by Rust only (@2@), @3@ returns @4@ faults @5@ limits @6@ invalid @7@ internal")?
+    } else { captures(&text,b"@0@.refused function @1@ accepted by Lean only, @2@ returns @3@ faults @4@ limits @5@ invalid, Rust @6@")? };
+    if fields.len() < 7 { return None; }
+    let full_name = if rust { concat(&fields[0],b".accepted")? } else { concat(&fields[0],b".refused")? };
+    if !equal(&full_name,&batch) { return None; }
+    let fid = canonical_u64(&fields[1])?;
+    let invalid = if rust { canonical_u64(&fields[6])? } else { canonical_u64(&fields[5])? };
+    let known = if rust { exception(&fields[0],&fields[2],true) }
+        else { exception(&fields[0],&fields[6],false) };
+    if known {
+        if invalid != 0 { return None; }
+        let n = record(&mut delta.exceptions,&fields[0])?;
+        if n != 1 { return None; }
+        return Some(0);
+    }
+    match stage {
+        Stage::Historical => {
+            if !rust { return None; }
+            if equal(&fields[0],b"case_alias_dropped") {
+                if !equal(&fields[2],b"a part that may have been dropped") { return None; }
+            } else if !equal(&fields[2],b"no variant check in force") { return None; }
+            if starts_with(&fields[0],b"case_") && (!alias(&fields[0]) || invalid == 0) { return None; }
+        },
+        Stage::Spelling => { if rust { return None; } },
+        _ => { return None; },
+    }
+    // Moving between accepted and refused batches can change the function
+    // number. Recover its source name from the corresponding Core file.
+    let file = concat(&batch,b".json")?;
+    let core = load(&dir,&file)?;
+    let f = item(&core,field(&core,0,b"fns"),fid as usize);
+    let name = string(&core,field(&core,field(&core,f,b"name"),b"name"))?;
+    let prefix = concat(&fields[0],b":")?;
+    let key = concat(&prefix,&name)?;
+    record(&mut delta.names,&key)?;
+    if invalid > 0 {
+        if delta.broken == u64::MAX { return None; }
+        delta.broken += 1;
+    }
+    Some(invalid)
+}
+
+fn value(doc: &[u8], p: usize, key: &[u8]) -> Option<u64> uses alloc {
+    let k = field(&doc,p,&key);
+    if k >= doc.len() { return Some(0); }
+    unsigned(&doc,k)
+}
+
+fn check_totals(row: Verdict, stats: &[u8], batch: usize, disagreements: u64, invalid: u64,
+                run: bool, delta: &mut Delta) -> Option<()> uses alloc {
+    let size = unsigned(&stats,field(&stats,batch,b"functions"))?;
+    let inputs = unsigned(&stats,field(&stats,batch,b"rows"))?;
+    if size != row.functions || disagreements > size { return None; }
+    let yes = if row.accepted { size-disagreements } else { disagreements };
+    if row.lean != yes { return None; }
+    let want = if run { (size as BigInt)*(inputs as BigInt) } else { 0BigInt };
+    if row.runs as BigInt != want { return None; }
+    if run && row.accepted {
+        let answers = field(&stats,batch,b"answers");
+        let returns = value(&stats,answers,b"return")?;
+        let limits = value(&stats,answers,b"limit")?;
+        let internal = value(&stats,answers,b"internal")?;
+        if row.invalid != invalid || returns < row.returns || limits < row.limits ||
+            internal > row.invalid || returns > row.runs || limits > row.runs-returns ||
+            internal > row.runs-returns-limits || row.faults > row.runs-returns-limits-internal {
+            return None;
+        }
+        if row.runs > u64::MAX-delta.runs || row.invalid > u64::MAX-delta.invalid { return None; }
+        delta.runs += row.runs;
+        delta.invalid += row.invalid;
+    }
+    Some(())
+}
+
+fn examine(dir: &[u8], log: &[u8], stats: &[u8], stage: Stage) -> Option<Delta> uses alloc,fs {
+    let lines = array_offsets(&log,0)?;
+    finished(&log,&lines)?;
+    if lines.len() == 0 { return None; }
+    let batches = member_offsets(&stats,field(&stats,0,b"batches"))?;
+    let mut delta = Delta { names:vec_new(),exceptions:vec_new(),runs:0,invalid:0,broken:0 };
+    let mut pos = 0usize;
+    let mut count = 0u64;
+    let mut invalid = 0u64;
+    let run = match stage { Stage::Historical => true, Stage::Repaired => true, _ => false, };
+    for i in 0usize..lines.len()-1 {
+        if i >= lines.len() || pos >= batches.len() { return None; }
+        let text = string(&log,lines[i])?;
+        let key = string(&stats,batches[pos].key)?;
+        if find(&text,b" only",0) < text.len() {
+            let bad = difference(&dir,stage,&text,&key,&mut delta)?;
+            if count == u64::MAX || bad > u64::MAX-invalid { return None; }
+            count += 1;
+            invalid += bad;
+        } else {
+            let row = summary(&text)?;
+            if !equal(&row.name,&key) || row.accepted != ends_with(&key,b".accepted") { return None; }
+            check_totals(row,&stats,batches[pos].value,count,invalid,run,&mut delta)?;
+            pos += 1;
+            count = 0;
+            invalid = 0;
+        }
+    }
+    if pos != batches.len() || count != 0 { return None; }
+    let expected = match stage { Stage::Repaired => 3usize, Stage::Spelling => 3usize, _ => 0usize, };
+    if delta.exceptions.len() != expected { return None; }
+    Some(delta)
+}
+
+fn stopped(report: &[u8]) -> Option<()> uses alloc {
+    let rows = array_offsets(&report,field(&report,0,b"stopped"))?;
+    if rows.len() != 4 { return None; }
+    let mut found: Vec<Entry> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let text = string(&report,rows[i])?;
+        let parts = captures(&text,b"@0@.accepted function @1@: accepted by the checker, but @2@")?;
+        if parts.len() != 3 || !alias(&parts[0]) { return None; }
+        record(&mut found,&parts[0])?;
+    }
+    if found.len() != 4 { return None; }
+    Some(())
+}
+
+pub fn verify(folder: &[u8], report: &[u8]) -> Option<Results> {
+    if folder.len() == 0 || report.len() == 0 { return None; }
+    let unread = earlier(&report)?;
+    let current = concat(&folder,b"/generated")?;
+    let original = concat(&folder,b"/changed/SpelledPaths")?;
+    let stats = token(&report,b"coverage")?;
+    let before = census(&original)?;
+    let after = token(&report,b"results")?;
+    let gap = token(&report,b"gap")?;
+    let spelled = token(&report,b"spelled")?;
+    let agreed = token(&report,b"agreed")?;
+    let repaired = examine(&current,&after,&stats,Stage::Repaired)?;
+    if repaired.invalid != 0 || value(&stats,field(&stats,0,b"answers"),b"internal")? != 0 { return None; }
+    let prior = examine(&original,&gap,&before,Stage::Historical)?;
+    let extra = examine(&current,&spelled,&stats,Stage::Spelling)?;
+    let same = examine(&original,&agreed,&before,Stage::Matched)?;
+    if same.names.len() != 0 || prior.names.len() != extra.names.len() { return None; }
+    for i in 0usize..prior.names.len() {
+        if i >= prior.names.len() { return None; }
+        if frequency(&extra.names,&prior.names[i].key) != prior.names[i].count { return None; }
+    }
+    stopped(&report)?;
+    Some(Results { unread:unread,runs:repaired.runs,changes:prior.names.len() as u64,
+        broken:prior.broken,invalid:prior.invalid })
+}

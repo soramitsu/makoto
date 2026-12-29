@@ -3,7 +3,43 @@ use std::bytes::copy;
 use std::bytes::find;
 use std::decimal::canonical_u64;
 
+fn identifier(key: &[u8]) -> bool {
+    if key.len() == 0 { return false; }
+    for i in 0usize..key.len() {
+        let c = key[i];
+        if c != 95 && !(65 <= c && c <= 90) && !(97 <= c && c <= 122)
+            && !(i > 0 && 48 <= c && c <= 57) { return false; }
+    }
+    true
+}
+
+fn position(marker: &[u8], names: &[Vec<u8>]) -> Option<usize> {
+    if names.len() == 0 { return Some(canonical_u64(&marker)? as usize); }
+    for i in 0usize..names.len() {
+        if i < names.len() && std::bytes::equal(&names[i],&marker) { return Some(i); }
+    }
+    None
+}
+
 pub fn render(source: &[u8], values: &[Vec<u8>]) -> Option<Vec<u8>> {
+    let names: Vec<Vec<u8>> = vec_new();
+    substitute(&source,&names,&values)
+}
+
+pub fn render_named(source: &[u8], names: &[Vec<u8>], values: &[Vec<u8>]) -> Option<Vec<u8>> {
+    if names.len() != values.len() { return None; }
+    for i in 0usize..names.len() {
+        if i >= names.len() || !identifier(&names[i]) { return None; }
+    }
+    // Only the first occurrence of a name can be used. The same
+    // final check therefore rejects both duplicate and unused names.
+    substitute(&source,&names,&values)
+}
+
+fn substitute(source: &[u8], names: &[Vec<u8>], values: &[Vec<u8>]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(_) => values.len() <= source.len(), None => true, }
+{
     if values.len() > source.len()/3 { return None; }
     let mut used: Vec<bool> = vec_new();
     for i in 0usize..values.len() {
@@ -27,7 +63,7 @@ pub fn render(source: &[u8], values: &[Vec<u8>]) -> Option<Vec<u8>> {
             let put = append(&mut out,b"@");
             if !put { return None; }
         } else {
-            let index = canonical_u64(&source[start+1..stop])? as usize;
+            let index = position(&source[start+1..stop],&names)?;
             if index >= values.len() || index >= used.len() { return None; }
             let put = append(&mut out,&values[index]);
             if !put { return None; }
@@ -85,6 +121,14 @@ fn consume(source: &[u8], pos: usize, literal: &[u8], pending: bool, final_part:
 }
 
 pub fn captures(source: &[u8], pattern: &[u8]) -> Option<Vec<Vec<u8>>> {
+    let mut names: Vec<Vec<u8>> = vec_new();
+    scan(&source,&pattern,false,&mut names)
+}
+
+fn scan(source: &[u8], pattern: &[u8], named: bool, names: &mut Vec<Vec<u8>>)
+    -> Option<Vec<Vec<u8>>> uses alloc
+    ensures match result { Some(rows) => rows.len() <= source.len(), None => true, }
+{
     let mut fields: Vec<Vec<u8>> = vec_new();
     let mut literal: Vec<u8> = vec_new();
     let mut offset = 0usize;
@@ -104,9 +148,17 @@ pub fn captures(source: &[u8], pattern: &[u8]) -> Option<Vec<Vec<u8>>> {
             let put = append(&mut literal,b"@");
             if !put { return None; }
         } else {
-            let index = canonical_u64(&pattern[start+1..stop])?;
             offset = consume(&source,offset,&literal,pending,false,&mut fields)?;
-            if index != fields.len() as u64 { return None; }
+            if named {
+                if !identifier(&pattern[start+1..stop]) { return None; }
+                let name = copy(&pattern[start+1..stop])?;
+                let room = vec_try_reserve(&mut names,1);
+                if !room { return None; }
+                vec_push(&mut names,name);
+            } else {
+                let index = canonical_u64(&pattern[start+1..stop])?;
+                if index != fields.len() as u64 { return None; }
+            }
             literal = vec_new();
             pending = true;
         }
@@ -115,4 +167,49 @@ pub fn captures(source: &[u8], pattern: &[u8]) -> Option<Vec<Vec<u8>>> {
     let end = consume(&source,offset,&literal,pending,true,&mut fields)?;
     if end != source.len() || fields.len() > source.len() { return None; }
     Some(fields)
+}
+
+pub fn named_captures(source: &[u8], pattern: &[u8]) -> Option<Bindings> {
+    let mut markers: Vec<Vec<u8>> = vec_new();
+    let fields = scan(&source,&pattern,true,&mut markers)?;
+    if markers.len() != fields.len() { return None; }
+    let mut names: Vec<Vec<u8>> = vec_new();
+    let mut values: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..fields.len() {
+        if i >= markers.len() || i >= fields.len() { return None; }
+        match position(&markers[i],&names) {
+            Some(j) => {
+                if j >= values.len() || !std::bytes::equal(&values[j],&fields[i]) { return None; }
+            },
+            None => {
+                let name = copy(&markers[i])?;
+                let value = copy(&fields[i])?;
+                let room = vec_try_reserve(&mut names,1);
+                if !room { return None; }
+                let more = vec_try_reserve(&mut values,1);
+                if !more { return None; }
+                vec_push(&mut names,name);
+                vec_push(&mut values,value);
+            },
+        }
+    }
+    if names.len() != values.len() || names.len() > source.len() { return None; }
+    Some(Bindings { names:names, values:values })
+}
+
+pub fn bind(fields: &mut Bindings, name: &[u8], value: &[u8]) -> Option<()> {
+    if fields.names.len() != fields.values.len() || !identifier(&name) { return None; }
+    if position(&name,&fields.names) != None { return None; }
+    let key = copy(&name)?;
+    let data = copy(&value)?;
+    let first = vec_try_reserve(&mut fields.names,1);
+    if !first { return None; }
+    let second = vec_try_reserve(&mut fields.values,1);
+    if !second { return None; }
+    let n = fields.names.len();
+    if n == usize::MAX { return None; }
+    vec_push(&mut fields.names,key);
+    vec_push(&mut fields.values,data);
+    if fields.names.len() != n+1 || fields.values.len() != n+1 { return None; }
+    Some(())
 }

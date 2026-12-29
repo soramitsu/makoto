@@ -1,0 +1,121 @@
+use std::bit_fields::relative;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::hex_bytes;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::json::item;
+use std::json::count;
+use std::json::is_value;
+use std::json_value::unsigned;
+use std::json_value::boolean;
+use std::json_value::array_offsets;
+use std::little_endian::load32;
+use std::little_endian::store32;
+
+fn payload_checks(doc: &[u8], body: &[u8]) -> Option<usize> uses alloc {
+    let base = unsigned(&doc, item(&doc, 0, 0))?;
+    if base%4 != 0 || base > u64::MAX - 16384 { return None; }
+    let targets = array_offsets(&doc, item(&doc, 0, 1))?;
+    let seen = array_offsets(&doc, item(&doc, 0, 2))?;
+    if seen.len() == 0 || seen.len() > body.len()/4 { return None; }
+    let mut last = 0u64;
+    for i in 0usize..seen.len() {
+        if i >= seen.len() { return None; }
+        let offset = unsigned(&doc, seen[i])?;
+        if offset%4 != 0 || offset >= body.len() as u64 || (i > 0 && offset <= last) { return None; }
+        last = offset;
+    }
+    let mut copied = false;
+    let mut moved = false;
+    for i in 0usize..body.len()/4 {
+        if i >= 4096 { return None; }
+        let word = load32(&body, i*4);
+        if word >> 26 == 37 {
+            let target = relative(base + (i*4) as u64, (word & 0x3ffffff) as u64, 26, 2)?;
+            let mut matched = false;
+            for j in 0usize..targets.len() {
+                if j >= targets.len() { return None; }
+                let row = targets[j];
+                if count(&doc, row)? != 2 { return None; }
+                if unsigned(&doc, item(&doc, row, 0))? == target {
+                    if matched { return None; }
+                    let name = item(&doc, row, 1);
+                    if is_value(&doc, name, b"\"_memcpy\"") { copied = true; }
+                    else if is_value(&doc, name, b"\"_memmove\"") { moved = true; }
+                    else { return None; }
+                    matched = true;
+                }
+            }
+            if !matched { return None; }
+        }
+    }
+    if !copied || !moved { return None; }
+    Some(seen.len())
+}
+
+fn alter(out: &mut Writer, raw: &[u8], id: usize, off: usize, mask: u32) -> Option<()> uses alloc {
+    if raw.len() < 4 || off > raw.len()-4 || off%4 != 0 { return None; }
+    let mut changed = copy(&raw)?;
+    let value = load32(&raw, off) ^ mask;
+    let ok = store32(&mut changed, off, value);
+    if !ok { return None; }
+    put(&mut out, b"[");
+    number(&mut out, id as u64);
+    put(&mut out, b",\"");
+    hex_bytes(&mut out, &changed, false);
+    put(&mut out, b"\"]");
+    Some(())
+}
+
+pub fn plan(doc: &[u8], payload: &[u8], wrapper: &[u8], seal: &[u8]) -> Option<Vec<u8>> {
+    if payload.len() == 0 || wrapper.len() == 0 || seal.len() == 0 || payload.len()%4 != 0 ||
+       wrapper.len()%4 != 0 || seal.len()%4 != 0 || count(&doc, 0)? != 5 { return None; }
+    let reached = payload_checks(&doc, &payload)?;
+    let finish_count = unsigned(&doc, item(&doc, 0, 3))?;
+    let seal_count = unsigned(&doc, item(&doc, 0, 4))?;
+    if finish_count != (wrapper.len()/4) as u64 || seal_count != (seal.len()/4) as u64 { return None; }
+    let mut out = writer();
+    put(&mut out, b"[[{\"name\":\"payload::finish_field\",\"reachable_words\":");
+    number(&mut out, reached as u64);
+    put(&mut out, b",\"requires_entries\":[],\"linked_imports\":[\"_memcpy\",\"_memmove\"],\"requires_imports\":[\"_memmove\"],");
+    put(&mut out, b"\"runtime_assumptions\":[\"Darwin libc memmove preserves the source snapshot over the proven overlapping ranges\"]},");
+    put(&mut out, b"{\"name\":\"encoder::finish_field\",\"reachable_words\":");
+    number(&mut out, finish_count);
+    put(&mut out, b",\"requires_entries\":[\"payload::finish_field\"]},{\"name\":\"encoder::seal\",\"reachable_words\":");
+    number(&mut out, seal_count);
+    put(&mut out, b",\"requires_entries\":[\"frame::seal_frame\"]}],[");
+    let offsets = [0x6cusize, 0x94, 0x17c, 0x184, 0x188, 0x1d0, 0x238, 0x3c, 0x28];
+    let masks = [1u32, 3072, 65536, 65536, 1, 65536, 65536, 1, 1];
+    for i in 0usize..9 {
+        if i > 0 { put(&mut out, b","); }
+        if i < 7 { alter(&mut out, &payload, 0, offsets[i], masks[i])?; }
+        else if i == 7 { alter(&mut out, &wrapper, 1, offsets[i], masks[i])?; }
+        else { alter(&mut out, &seal, 2, offsets[i], masks[i])?; }
+    }
+    put(&mut out, b"]]");
+    finish(out)
+}
+
+pub fn rejected(doc: &[u8]) -> Option<Vec<u8>> {
+    if doc.len() == 0 || count(&doc, 0)? != 9 { return None; }
+    let mut out = writer();
+    put(&mut out, b"[");
+    for i in 0usize..9 {
+        if !boolean(&doc, item(&doc, 0, i))? { return None; }
+        if i != 0 { put(&mut out, b","); }
+        if i == 0 { put(&mut out, b"\"reserved-span guard\""); }
+        if i == 1 { put(&mut out, b"\"width increment\""); }
+        if i == 2 { put(&mut out, b"\"memmove source\""); }
+        if i == 3 { put(&mut out, b"\"memmove count\""); }
+        if i == 4 { put(&mut out, b"\"memmove target\""); }
+        if i == 5 { put(&mut out, b"\"prefix store index\""); }
+        if i == 6 { put(&mut out, b"\"returned cursor\""); }
+        if i == 7 { put(&mut out, b"\"mark equality\""); }
+        if i == 8 { put(&mut out, b"\"open-field sentinel\""); }
+    }
+    put(&mut out, b"]");
+    finish(out)
+}

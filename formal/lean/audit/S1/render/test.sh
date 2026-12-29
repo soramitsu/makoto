@@ -265,6 +265,11 @@ sed 's/Goal3/Goal4/g' raw-proof > bad
 reject --direct short bad
 cat raw-proof raw-proof > bad
 reject --direct short bad
+# Two columns fit 46 nonzero rows in 4096 steps. Row 47 crosses that limit.
+jq -c '.mode="limits" | .weights=[[range(46) | 1] + [0]]' short > budget
+test "$("$driver" --direct budget empty)" = '[256,4096]'
+jq -c '.weights[0][46]=1' budget > boundary
+test "$("$driver" --direct boundary empty)" = '[256,8192]'
 jq -c '.mode="limits" | .weights=[[range(110) | 1]]' short > budget
 test "$("$driver" --direct budget empty)" = '[256,8192]'
 jq -c '.mode="limits"' large > budget

@@ -1,0 +1,306 @@
+// Independently rebuild every domain payload. The proof emitter is
+// given statements, manifests and original bytes, never this report.
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::size;
+use std::byte_pool::entry;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::concat;
+use std::decimal::digits;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_value::encoded;
+use std::json_value::string;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_members::select_fields;
+use std::json_members::object;
+use std::sha256::hex;
+use storage::read;
+use storage::doc;
+use storage::save;
+use storage::path;
+use storage::sorted;
+
+struct Payloads {
+    cores: Pool, definitions: Pool, preludes: Pool, ofudas: Pool,
+    goals: Pool, evidences: Pool, bases: Pool,
+}
+
+fn measured(values: &mut Pool, domain: &[u8], data: &[u8], expected: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let actual = std::makoto_digest::v1(&domain,&data)?;
+    if !equal(&expected,&actual) { return None; }
+    intern(&mut values,&data)?;
+    let n = digits(data.len() as u64)?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"bytes",&n,false)?;
+    add(&mut fields,b"tag",&actual,true)?;
+    object(&fields)
+}
+
+fn statistics(counts: &mut Vec<u8>, domain: &[u8], values: &Pool, expected: usize, bindings: u64)
+    -> Option<()> uses alloc
+{
+    if size(&values) != expected || expected > 96 || domain.len() > 16 { return None; }
+    let mut payload = 0u64;
+    let mut framed = 0u64;
+    let mut blocks = 0u64;
+    for i in 0usize..expected {
+        let data = entry(&values,i)?;
+        let message = std::makoto_digest::frame_v1(&domain,&data)?;
+        if data.len() > 67108864 || message.len() > 67109000 ||
+            payload > 7000000000 || framed > 7000000000 || blocks > 7000000000 { return None; }
+        payload += data.len() as u64;
+        framed += message.len() as u64;
+        blocks += (message.len() as u64 + 72)/64;
+    }
+    let mut fields: Vec<u8> = vec_new();
+    let n = digits(bindings)?;
+    add(&mut fields,b"bindings",&n,false)?;
+    let distinct = digits(expected as u64)?;
+    add(&mut fields,b"distinct",&distinct,false)?;
+    let p = digits(payload)?;
+    add(&mut fields,b"payload_bytes",&p,false)?;
+    let f = digits(framed)?;
+    add(&mut fields,b"framed_bytes",&f,false)?;
+    let b = digits(blocks)?;
+    add(&mut fields,b"padded_blocks",&b,false)?;
+    let row = object(&fields)?;
+    add(&mut counts,&domain,&row,false)
+}
+
+fn totals(all: &Payloads) -> Option<Vec<u8>> uses alloc {
+    let mut counts: Vec<u8> = vec_new();
+    statistics(&mut counts,b"core",&all.cores,6,6)?;
+    statistics(&mut counts,b"definitions",&all.definitions,1,6)?;
+    statistics(&mut counts,b"prelude",&all.preludes,1,6)?;
+    statistics(&mut counts,b"ofuda",&all.ofudas,6,6)?;
+    statistics(&mut counts,b"goal",&all.goals,26,96)?;
+    statistics(&mut counts,b"base",&all.bases,6,6)?;
+    statistics(&mut counts,b"evidence",&all.evidences,96,96)?;
+    object(&counts)
+}
+
+fn text(data: &[u8], at: usize, name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    string(&data,field(&data,at,&name))
+}
+
+fn claim(all: &mut Payloads, ledger: &[u8], receipt: usize, cases: &[u8], row: usize)
+    -> Option<Vec<u8>> uses alloc
+{
+    let goal = field(&cases,row,b"goal");
+    let id = text(&cases,goal,b"id")?;
+    let key = text(&cases,goal,b"digest")?;
+    let name = text(&ledger,receipt,b"id")?;
+    let tag = text(&ledger,receipt,b"goal")?;
+    if !equal(&id,&name) || !equal(&key,&tag) { return None; }
+    let tool = field(&ledger,0,b"toolchain");
+    let mut goal_fields: Vec<u8> = vec_new();
+    add_value(&mut goal_fields,b"definitions",&ledger,field(&ledger,0,b"definitions"))?;
+    add_value(&mut goal_fields,b"prelude",&ledger,field(&ledger,tool,b"prelude"))?;
+    add(&mut goal_fields,b"rules",b"2",false)?;
+    add_value(&mut goal_fields,b"statement",&cases,field(&cases,goal,b"statement"))?;
+    let block = sorted(&goal_fields)?;
+    let statement = text(&cases,goal,b"statement")?;
+    let digest = hex(&statement);
+    let encoded_data = text(&cases,row,b"data")?;
+    let data = std::hex::decode(&encoded_data)?;
+    let evidence_key = text(&ledger,receipt,b"evidence")?;
+    let g = measured(&mut all.goals,b"goal",&block,&tag)?;
+    let w = measured(&mut all.evidences,b"evidence",&data,&evidence_key)?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"id",&id,true)?;
+    add(&mut fields,b"statement_sha256",&digest,true)?;
+    add(&mut fields,b"goal",&g,false)?;
+    add(&mut fields,b"evidence",&w,false)?;
+    object(&fields)
+}
+
+fn identify(all: &mut Payloads, release: &[u8], cases: &[u8], k: usize, prelude: &[u8], definitions: &[u8])
+    -> Option<Vec<u8>> uses alloc
+{
+    let rows = array_offsets(&cases,field(&cases,item(&cases,0,k),b"rows"))?;
+    let ledger = encoded(&release,field(&release,0,b"manifest"))?;
+    let entries = array_offsets(&ledger,field(&ledger,0,b"obligations"))?;
+    if entries.len() != 16 || rows.len() != 16 { return None; }
+    let mut claims = writer();
+    let mut goals = writer();
+    put(&mut claims,b"[");
+    put(&mut goals,b"[");
+    for i in 0usize..16usize {
+        if i >= entries.len() || i >= rows.len() { return None; }
+        if i > 0 {
+            put(&mut claims,b",");
+            put(&mut goals,b",");
+        }
+        let body = claim(&mut all,&ledger,entries[i],&cases,rows[i])?;
+        put(&mut claims,&body);
+        put(&mut goals,b"[");
+        put_json(&mut goals,&ledger,field(&ledger,entries[i],b"id"))?;
+        put(&mut goals,b",");
+        put_json(&mut goals,&ledger,field(&ledger,entries[i],b"goal"))?;
+        put(&mut goals,b"]");
+    }
+    put(&mut claims,b"]");
+    put(&mut goals,b"]");
+    let records = finish(claims)?;
+    let pairs = finish(goals)?;
+    let tool = field(&ledger,0,b"toolchain");
+    let build = text(&ledger,tool,b"build")?;
+    let pre = text(&ledger,tool,b"prelude")?;
+    let defs = text(&ledger,0,b"definitions")?;
+    let mut base_fields: Vec<u8> = vec_new();
+    add(&mut base_fields,b"definitions",&defs,true)?;
+    add(&mut base_fields,b"goals",&pairs,false)?;
+    add(&mut base_fields,b"kernel",&build,true)?;
+    add(&mut base_fields,b"prelude",&pre,true)?;
+    add(&mut base_fields,b"support",b"[]",false)?;
+    let block = sorted(&base_fields)?;
+    let raw = text(&release,0,b"core")?;
+    let index = digits(k as u64)?;
+    let core = text(&ledger,0,b"core")?;
+    let ofuda = text(&release,0,b"label")?;
+    let base = text(&ledger,0,b"base")?;
+    let a = measured(&mut all.ofudas,b"ofuda",&ledger,&ofuda)?;
+    let b = measured(&mut all.cores,b"core",&raw,&core)?;
+    let c = measured(&mut all.definitions,b"definitions",&definitions,&defs)?;
+    let d = measured(&mut all.preludes,b"prelude",&prelude,&pre)?;
+    let e = measured(&mut all.bases,b"base",&block,&base)?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"index",&index,false)?;
+    add(&mut fields,b"ofuda",&a,false)?;
+    add(&mut fields,b"core",&b,false)?;
+    add(&mut fields,b"definitions",&c,false)?;
+    add(&mut fields,b"prelude",&d,false)?;
+    add(&mut fields,b"base",&e,false)?;
+    add(&mut fields,b"build",&build,true)?;
+    add(&mut fields,b"rows",&records,false)?;
+    object(&fields)
+}
+
+fn observed(job: &[u8], bundle: &[u8], plan: &[u8], cases: &[u8], k: usize)
+    -> Option<Vec<u8>> uses alloc,fs
+{
+    let n = digits(k as u64)?;
+    let name = concat(b"Index",&n)?;
+    let stage = path(&job,&name)?;
+    let core = read(&stage,b"core")?;
+    let observed = path(&bundle,b"certificate/observed")?;
+    let saved = path(&observed,&name)?;
+    let manifest = doc(&saved,b"arith.ofuda",true)?;
+    let digest = string(&plan,item(&plan,field(&plan,0,b"ofuda"),k))?;
+    let label = concat(b"sha256:",&digest)?;
+    let rows = array_offsets(&cases,field(&cases,item(&cases,0,k),b"rows"))?;
+    let mut list = writer();
+    put(&mut list,b"[");
+    for j in 0usize..rows.len() {
+        if j >= rows.len() { return None; }
+        if j > 0 { put(&mut list,b","); }
+        let goal = select_fields(&cases,field(&cases,rows[j],b"goal"),b"[\"id\",\"statement\",\"digest\"]")?;
+        put(&mut list,&goal);
+    }
+    put(&mut list,b"]");
+    let goals = finish(list)?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"core",&core,true)?;
+    add(&mut fields,b"manifest",&manifest,false)?;
+    add(&mut fields,b"goals",&goals,false)?;
+    add(&mut fields,b"label",&label,true)?;
+    sorted(&fields)
+}
+
+fn reviewed(dir: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let a = read(&dir,b"BorrowCertLink.lean")?;
+    let b = read(&dir,b"BorrowCertSerialize.lean")?;
+    let c = read(&dir,b"BorrowCertPosition.lean")?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"BorrowCertLink",&a,true)?;
+    add(&mut fields,b"BorrowCertSerialize",&b,true)?;
+    add(&mut fields,b"BorrowCertPosition",&c,true)?;
+    object(&fields)
+}
+
+fn prerequisites(bundle: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let first = read(&bundle,b"certificate/report.json")?;
+    let second = read(&bundle,b"certificate-tags/report.json")?;
+    let a = hex(&first);
+    let b = hex(&second);
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"certificate",&a,true)?;
+    add(&mut fields,b"certificate-tags",&b,true)?;
+    object(&fields)
+}
+
+pub fn series(job: &[u8], bundle: &[u8], dir: &[u8], plan: &[u8]) -> Option<Vec<u8>> {
+    if job.len() == 0 || dir.len() == 0 || bundle.len() == 0 { return None; }
+    let mut all = Payloads { cores:pool(), definitions:pool(), preludes:pool(), ofudas:pool(),
+                             goals:pool(), evidences:pool(), bases:pool() };
+    let prelude = read(&job,b"prelude")?;
+    let definitions = read(&job,b"Index0/definitions")?;
+    let cases = doc(&job,b"cases",true)?;
+    if count(&cases,0)? != 6 { return None; }
+    let mut proofs = writer();
+    let mut releases = writer();
+    put(&mut proofs,b"[");
+    put(&mut releases,b"[");
+    for k in 0usize..6usize {
+        if k > 0 {
+            put(&mut proofs,b",");
+            put(&mut releases,b",");
+        }
+        let input = observed(&job,&bundle,&plan,&cases,k)?;
+        let record = identify(&mut all,&input,&cases,k,&prelude,&definitions)?;
+        put(&mut proofs,&input);
+        put(&mut releases,&record);
+    }
+    put(&mut proofs,b"]");
+    put(&mut releases,b"]");
+    let inventory = finish(releases)?;
+    let data = finish(proofs)?;
+    let counts = totals(&all)?;
+    let prior = prerequisites(&bundle)?;
+    let mut summary: Vec<u8> = vec_new();
+    add(&mut summary,b"prerequisites",&prior,false)?;
+    add(&mut summary,b"releases",&inventory,false)?;
+    add(&mut summary,b"counts",&counts,false)?;
+    let stats = sorted(&summary)?;
+    save(&job,b"link-summary",&stats)?;
+    let modules = reviewed(&dir)?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"cases",&data,false)?;
+    add(&mut fields,b"prelude",&prelude,true)?;
+    add(&mut fields,b"definitions",&definitions,true)?;
+    add(&mut fields,b"reviewed",&modules,false)?;
+    sorted(&fields)
+}
+
+pub fn stages(job: &[u8]) -> Option<Vec<u8>> {
+    if job.len() == 0 { return None; }
+    let raw = read(&job,b"link-output")?;
+    let packet = std::json_order::compact_ascii(&raw)?;
+    let names = encoded(&packet,field(&packet,0,b"names"))?;
+    save(&job,b"link-names",&names)?;
+    let expected = b"[\"prefix\",\"raw_parts\",\"statements\",\"ledgers\",\"bindings\",\"family\",\"audit\"]";
+    let list = member_offsets(&packet,field(&packet,0,b"stages"))?;
+    if list.len() != 7 { return None; }
+    let mut out = writer();
+    for i in 0usize..7usize {
+        if i >= list.len() { return None; }
+        let name = string(&packet,list[i].key)?;
+        let key = string(&expected,item(&expected,0,i))?;
+        if !equal(&name,&key) { return None; }
+        let modules = encoded(&packet,list[i].value)?;
+        save(&job,&name,&modules)?;
+        put(&mut out,&name);
+        put(&mut out,b"\n");
+    }
+    finish(out)
+}

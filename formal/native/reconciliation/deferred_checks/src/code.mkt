@@ -1,0 +1,281 @@
+use std::byte_fields::word;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::size;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::hexadecimal;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::decimal::canonical_u64;
+use std::json::field;
+use std::json_string::encode;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::little_endian::load32;
+use std::sha256::hex;
+use std::source_text::find_last;
+use std::source_text::replace_unique;
+
+struct Edit {
+    pc: usize,
+    mask: u32,
+    decoded: Vec<u8>,
+}
+
+fn edit(pc: usize, mask: u32, decoded: &[u8]) -> Option<Edit> uses alloc {
+    let text = copy(&decoded)?;
+    Some(Edit { pc:pc, mask:mask, decoded:text })
+}
+
+// The first 32 replacements are legal. Preserve their actual operands.
+// The last 23 encodings must fail the Lean decoder rather than alias an op.
+fn mutation(i: usize) -> Option<Edit> uses alloc {
+    match i {
+        0 => edit(12,0x1000000,b".cbz false false 10 345"),
+        1 => edit(31,0x400,b".ldr 10 31 152"),
+        2 => edit(49,0x200000,b".mov 8 19"),
+        3 => edit(53,0x20,b".bCond .hi 128"),
+        4 => edit(54,0x400000,b".cmnImm 17 32"),
+        5 => edit(55,0x1,b".bCond .lo 127"),
+        6 => edit(67,0x1000000,b".cbz false true 19 221"),
+        7 => edit(73,0x20,b".add 11 2 4"),
+        8 => edit(76,0x10000,b".indexed false 11 5 9"),
+        9 => edit(88,0x10000,b".ccmpEqImm 1 10"),
+        10 => edit(101,0x20000000,b".add 10 11 10"),
+        11 => edit(102,0x2000,b".cinc 9 9 .eq"),
+        12 => edit(108,0x20,b".bCond .ne 77"),
+        13 => edit(110,0x10000,b".subs 2 2 17"),
+        14 => edit(111,0x10000,b".ccmpHs 2 6"),
+        15 => edit(122,0x400,b".addImm 8 8 0"),
+        16 => edit(125,0x1,b".bCond .eq 76"),
+        17 => edit(130,0x10000,b".indexed true 7 20 9"),
+        18 => edit(137,0x1,b".bCond .ne 183"),
+        19 => edit(167,0x80000,b".tbnz 6 1 305"),
+        20 => edit(181,0x20,b".bCond .ne 129"),
+        21 => edit(214,0x1,b".bCond .eq 130"),
+        22 => edit(233,0x10000,b".adc 11 15 10"),
+        23 => edit(236,0x10000,b".sub 15 15 24"),
+        24 => edit(241,0x20,b".adc 15 29 15"),
+        25 => edit(249,0x20,b".imm true 1 5"),
+        26 => edit(327,0x10000,b".neg 15 14"),
+        27 => edit(330,0x10000,b".adc 16 17 17"),
+        28 => edit(335,0x20,b".adc 16 29 16"),
+        29 => edit(340,0x10000,b".adc 12 26 13"),
+        30 => edit(341,0x8000,b".stp 12 11 0 32"),
+        31 => edit(344,0x400,b".str 13 0 80"),
+        32 => edit(0,0x400,b""), // frame size
+        33 => edit(1,0x200000,b""), // negative pair offset
+        34 => edit(7,0x400,b""), // shifted move
+        35 => edit(11,0x400,b""), // bitfield end
+        36 => edit(15,0x10,b""), // reserved condition bit
+        37 => edit(31,0x800000,b""), // other addressing mode
+        38 => edit(49,0x10000,b""), // platform register x18
+        39 => edit(76,0x1000,b""), // unscaled indexed load
+        40 => edit(88,0x1,b""), // nonzero alternate flags
+        41 => edit(102,0x10000,b""), // dissimilar CINC sources
+        42 => edit(110,0x400,b""), // shifted subtraction
+        43 => edit(111,0x1000,b""), // different CCMP condition
+        44 => edit(130,0x2000,b""), // changed extension
+        45 => edit(155,0x10000,b""), // nonzero ADCS operand
+        46 => edit(156,0x1000,b""), // other CSET condition
+        47 => edit(167,0x1000000,b""), // TBZ
+        48 => edit(233,0x400,b""), // ADC subopcode
+        49 => edit(266,0x10000,b""), // nonzero CSINC operand
+        50 => edit(267,0x400,b""), // unmodeled TST mask
+        51 => edit(268,0x1000,b""), // other CSEL condition
+        52 => edit(346,0xc00,b""), // aliased pair destinations
+        53 => edit(352,0x80000000,b""), // narrow stack operation
+        54 => edit(353,0x20,b""), // alternate return register
+        _ => None,
+    }
+}
+
+fn substitute(source: &[u8], token: &[u8], value: &[u8], schedule: bool)
+    -> Option<Vec<u8>> uses alloc,io
+{
+    match replace_unique(&source,&token,&value) {
+        Some(v) => Some(v),
+        None => {
+            if schedule { eprint_bytes(b"missing or repeated placeholder "); }
+            else { eprint_bytes(b"missing or repeated token "); }
+            eprint_bytes(&token);
+            eprint_bytes(b"\n");
+            None
+        },
+    }
+}
+
+fn ranges(doc: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let calls = array_offsets(&doc,field(&doc,0,&name))?;
+    if calls.len() != 16 { return None; }
+    let mut out = writer();
+    for i in 0usize..16usize {
+        if i >= calls.len() { return None; }
+        let row = array_offsets(&doc,calls[i])?;
+        if row.len() != 3 { return None; }
+        let lo = unsigned(&doc,row[1])?;
+        let hi = unsigned(&doc,row[2])?;
+        if i != 0 { put(&mut out,b", "); }
+        put(&mut out,b"(");
+        number(&mut out,lo);
+        put(&mut out,b", ");
+        number(&mut out,hi);
+        put(&mut out,b")");
+    }
+    finish(out)
+}
+
+pub fn plan(doc: &[u8], template: &[u8]) -> Option<Vec<u8>> {
+    if doc.len() == 0 || template.len() == 0 { return None; }
+    let guard = string(&doc,field(&doc,0,b"guard"))?;
+    let calls = ranges(&doc,b"calls")?;
+    let gap = ranges(&doc,b"gap")?;
+    let a = substitute(&template,b"@GUARD@",&guard,true)?;
+    let b = substitute(&a,b"@RANGES@",&calls,true)?;
+    substitute(&b,b"@GAP@",&gap,true)
+}
+
+fn literal(out: &mut Writer, value: u32) uses alloc {
+    put(&mut out,b"0x");
+    hexadecimal(&mut out,value as u64,1);
+}
+
+fn controls(raw: &[u8], doc: &[u8], ops: &[usize], meta: &mut Writer)
+    -> Option<Vec<u8>> uses alloc,io
+{
+    let mut out = writer();
+    put(&mut meta,b",\"changes\":[");
+    for i in 0usize..55usize {
+        let change = mutation(i)?;
+        let pc = change.pc;
+        if pc >= ops.len() || pc >= 354 { return None; }
+        if i == 32 { put(&mut meta,b"],\"invalid\":["); }
+        else if i > 0 { put(&mut meta,b","); }
+        number(&mut meta,pc as u64);
+        if i > 0 { put(&mut out,b"\n"); }
+        put(&mut out,b"example : decode ");
+        number(&mut out,pc as u64);
+        put(&mut out,b" ");
+        literal(&mut out,load32(&raw,4*pc)^change.mask);
+        if i < 32 {
+            let current = string(&doc,ops[pc])?;
+            if equal(&current,&change.decoded) {
+                eprint_bytes(b"ineffective edit\n");
+                return None;
+            }
+            put(&mut out,b" = some (");
+            put(&mut out,&change.decoded);
+            put(&mut out,b") := by rfl");
+        } else {
+            put(&mut out,b" = none := by rfl");
+        }
+    }
+    put(&mut meta,b"]");
+    finish(out)
+}
+
+fn branch(name: &[u8]) -> bool {
+    equal(&name,b".jump") || equal(&name,b".bCond") ||
+        equal(&name,b".cbz") || equal(&name,b".tbnz")
+}
+
+fn instruction(text: &[u8]) -> bool {
+    if text.len() < 2 || text[0] != 46 { return false; }
+    for i in 0usize..text.len() {
+        let c = text[i];
+        if c != 32 && c != 46 && !(c >= 48 && c <= 57) &&
+            !(c >= 65 && c <= 90) && !(c >= 97 && c <= 122) { return false; }
+    }
+    true
+}
+
+fn operands(doc: &[u8], ops: &[usize], meta: &mut Writer) -> Option<Vec<u8>> uses alloc,io {
+    let mut out = writer();
+    let mut names = pool();
+    let mut branches = 0usize;
+    put(&mut meta,b",\"destinations\":{");
+    for pc in 0usize..354usize {
+        if pc >= ops.len() { return None; }
+        let text = string(&doc,ops[pc])?;
+        if !instruction(&text) { return None; }
+        if pc != 0 { put(&mut out,b",\n  "); }
+        put(&mut out,&text);
+        let first = word(&text,0)?;
+        if first.start >= first.end || first.end > text.len() { return None; }
+        let name = copy(&text[first.start..first.end])?;
+        let id = intern(&mut names,&name)?;
+        if id >= 354 { return None; }
+        if branch(&name) {
+            let pos = find_last(&text,b" ");
+            if pos >= text.len() || branches >= 354 { return None; }
+            let target = canonical_u64(&text[pos+1..text.len()])?;
+            if target >= 354 { return None; }
+            if branches != 0 { put(&mut meta,b","); }
+            put(&mut meta,b"\"");
+            number(&mut meta,pc as u64);
+            put(&mut meta,b"\":");
+            number(&mut meta,target);
+            branches += 1;
+        }
+    }
+    if branches != 67 {
+        eprint_bytes(b"wrong branch count\n");
+        return None;
+    }
+    put(&mut meta,b"},\"branches\":");
+    number(&mut meta,branches as u64);
+    put(&mut meta,b",\"constructors\":");
+    number(&mut meta,size(&names) as u64);
+    finish(out)
+}
+
+fn image(raw: &[u8], template: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let mut bytes = writer();
+    for i in 0usize..raw.len() {
+        if i > 0 { put(&mut bytes,b", "); }
+        number(&mut bytes,raw[i] as u64);
+    }
+    let mut words = writer();
+    for i in 0usize..354usize {
+        if i > 0 { put(&mut words,b", "); }
+        literal(&mut words,load32(&raw,i*4));
+    }
+    let data = finish(bytes)?;
+    let values = finish(words)?;
+    let a = substitute(&template,b"@BYTES@",&data,false)?;
+    substitute(&a,b"@WORDS@",&values,false)
+}
+
+pub fn project(raw: &[u8], doc: &[u8], listing: &[u8], template: &[u8])
+    -> Option<Vec<u8>>
+{
+    if raw.len() != 1416 || doc.len() == 0 { return None; }
+    let ops = array_offsets(&doc,0)?;
+    if ops.len() != 354 { return None; }
+    let mut out = writer();
+    put(&mut out,b"{\"machine\":{\"instructions\":354");
+    let llvm = operands(&doc,&ops,&mut out)?;
+    let edits = controls(&raw,&doc,&ops,&mut out)?;
+    let first = image(&raw,&template)?;
+    let next = substitute(&first,b"@LLVM@",&llvm,false)?;
+    let text = substitute(&next,b"@CONTROLS@",&edits,false)?;
+    let body = hex(&raw);
+    let log = hex(&listing);
+    let source = hex(&text);
+    let quoted = encode(&text)?;
+    put(&mut out,b",\"body_sha256\":\"");
+    put(&mut out,&body);
+    put(&mut out,b"\",\"llvm_sha256\":\"");
+    put(&mut out,&log);
+    put(&mut out,b"\",\"module_sha256\":\"");
+    put(&mut out,&source);
+    put(&mut out,b"\"},\"source\":");
+    put(&mut out,&quoted);
+    put(&mut out,b"}");
+    finish(out)
+}

@@ -1,0 +1,236 @@
+// Interpret only the constructor fragment. Scalar and fixed array
+// assignments are evaluated before the Darwin field layout is consulted.
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json::only_member;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::string;
+
+struct Locals {
+    words: [[u64;128];16],
+    lengths: [usize;16],
+    arrays: [bool;16],
+}
+
+fn register(d: &[u8], pos: usize) -> Option<usize> {
+    let k = unsigned(&d,pos)?;
+    if k >= 16 { return None; }
+    Some(k as usize)
+}
+
+fn slot(d: &[u8], pos: usize) -> Option<usize> {
+    let v = only_member(&d,pos)?;
+    if field(&d,pos,b"Copy") != v.value && field(&d,pos,b"Move") != v.value { return None; }
+    register(&d,v.value)
+}
+
+fn scalar(s: &Locals, d: &[u8], p: usize) -> Option<u64> uses alloc {
+    let v = only_member(&d,p)?;
+    if field(&d,p,b"Const") == v.value {
+        let n = field(&d,v.value,b"Int");
+        let digits = string(&d,field(&d,n,b"value"))?;
+        return std::decimal::parse_u64(&digits);
+    }
+    let r = slot(&d,p)?;
+    if r >= 16 || s.lengths[r] != 1 || s.arrays[r] { return None; }
+    Some(s.words[r][0])
+}
+
+fn assign(s: &mut Locals, d: &[u8], dest: usize, p: usize) -> Option<()> uses alloc {
+    if dest >= 16 || s.lengths[dest] != 0 { return None; }
+    let rv = only_member(&d,p)?;
+    let a = rv.value;
+    if field(&d,p,b"Array") == a {
+        let elems = array_offsets(&d,a)?;
+        if elems.len() == 0 || elems.len() > 128 { return None; }
+        for i in 0usize..elems.len() {
+            if i >= elems.len() || i >= 128 || dest >= 16 { return None; }
+            let x = scalar(&s,&d,elems[i])?;
+            s.words[dest][i] = x;
+        }
+        if dest >= 16 { return None; }
+        s.lengths[dest] = elems.len();
+        s.arrays[dest] = true;
+    } else if field(&d,p,b"Repeat") == a {
+        let n = unsigned(&d,field(&d,a,b"len"))? as usize;
+        let x = scalar(&s,&d,field(&d,a,b"elem"))?;
+        if n == 0 || n > 128 || dest >= 16 { return None; }
+        for i in 0usize..n {
+            if i >= 128 || dest >= 16 { return None; }
+            s.words[dest][i] = x;
+        }
+        if dest >= 16 { return None; }
+        s.lengths[dest] = n;
+        s.arrays[dest] = true;
+    } else if field(&d,p,b"Use") == a {
+        if field(&d,a,b"Const") < d.len() {
+            let x = scalar(&s,&d,a)?;
+            if dest >= 16 { return None; }
+            s.words[dest][0] = x;
+            s.lengths[dest] = 1;
+        } else {
+            let r = slot(&d,a)?;
+            if r >= 16 || dest >= 16 || s.lengths[r] == 0 { return None; }
+            let data = s.words[r];
+            let n = s.lengths[r];
+            let arr = s.arrays[r];
+            s.words[dest] = data;
+            s.lengths[dest] = n;
+            s.arrays[dest] = arr;
+        }
+    } else { return None; }
+    Some(())
+}
+
+fn selected(s: &Locals, d: &[u8], p: usize) -> Option<Vec<usize>> uses alloc {
+    let tag = scalar(&s,&d,field(&d,p,b"scrutinee"))?;
+    let arms = array_offsets(&d,field(&d,p,b"arms"))?;
+    let mut choice = d.len();
+    for j in 0usize..arms.len() {
+        if j >= arms.len() { return None; }
+        let a = arms[j];
+        let pat = field(&d,a,b"pattern");
+        let variant = only_member(&d,pat)?;
+        if field(&d,pat,b"Variant") != variant.value { return None; }
+        let k = unsigned(&d,variant.value)?;
+        if k == tag {
+            if choice != d.len() { return None; }
+            choice = a;
+        }
+    }
+    if choice >= d.len() { return None; }
+    array_offsets(&d,field(&d,choice,b"body"))
+}
+
+fn interpret(s: &mut Locals, d: &[u8], stmts: &[usize], branch: bool) -> Option<usize>
+    uses alloc
+    decreases if branch { 0 } else { 1 }
+{
+    let mut aggregate = d.len();
+    let mut dest = 16usize;
+    for i in 0usize..stmts.len() {
+        if i >= stmts.len() { return None; }
+        let kind = field(&d,stmts[i],b"kind");
+        let v = only_member(&d,kind)?;
+        let pos = v.value;
+        if field(&d,kind,b"Return") == pos {
+            if branch || aggregate >= d.len() || i+1 != stmts.len() { return None; }
+            let r = slot(&d,field(&d,pos,b"value"))?;
+            if r != dest { return None; }
+            return Some(aggregate);
+        }
+        if aggregate != d.len() { return None; }
+        if field(&d,kind,b"Switch") == pos {
+            if branch { return None; }
+            let body = selected(&s,&d,pos)?;
+            let checked = interpret(&mut s,&d,&body,true)?;
+            if checked != d.len() { return None; }
+        } else if field(&d,kind,b"Let") == pos {
+            let r = register(&d,field(&d,pos,b"dst"))?;
+            let rv = field(&d,pos,b"rv");
+            let x = only_member(&d,rv)?;
+            if field(&d,rv,b"Struct") == x.value {
+                if branch || r >= 16 || s.lengths[r] != 0 { return None; }
+                aggregate = x.value;
+                dest = r;
+            } else {
+                assign(&mut s,&d,r,rv)?;
+            }
+        } else { return None; }
+    }
+    if !branch { return None; }
+    Some(d.len())
+}
+
+fn alignment(d: &[u8], ty: usize) -> Option<usize> {
+    let v = only_member(&d,ty)?;
+    if field(&d,ty,b"Enum") == v.value { return Some(4); }
+    if field(&d,ty,b"Int") != v.value { return None; }
+    if is_value(&d,v.value,b"\"U8\"") { return Some(1); }
+    if is_value(&d,v.value,b"\"U32\"") { return Some(4); }
+    if is_value(&d,v.value,b"\"U64\"") { return Some(8); }
+    None
+}
+
+fn append(out: &mut Vec<u8>, x: u64, width: usize) -> Option<()> uses alloc {
+    if width == 0 || width > 8 { return None; }
+    if width < 8 && x >> (8*(width as u32)) != 0 { return None; }
+    let mut bytes = [0u8;8];
+    let ok = std::little_endian::store64(&mut bytes,0,x);
+    if !ok || width > 8 { return None; }
+    let added = std::bytes::append(&mut out,&bytes[0..width]);
+    if !added { return None; }
+    Some(())
+}
+
+fn emit(out: &mut Vec<u8>, s: &Locals, d: &[u8], ty: usize, arg: usize) -> Option<()> uses alloc {
+    let array = field(&d,ty,b"Array");
+    let is_array = array < d.len();
+    let elem = if is_array { item(&d,array,0) } else { ty };
+    let width = alignment(&d,elem)?;
+    if width == 0 || width > 8 { return None; }
+    let pad = out.len()%width;
+    if pad != 0 {
+        if pad >= width { return None; }
+        append(&mut out,0,width-pad)?;
+    }
+    if !is_array {
+        let x = scalar(&s,&d,arg)?;
+        return append(&mut out,x,width);
+    }
+    let n = unsigned(&d,item(&d,array,1))? as usize;
+    let slot_id = slot(&d,arg)?;
+    if slot_id >= 16 || !s.arrays[slot_id] || s.lengths[slot_id] != n || n > 128 { return None; }
+    for i in 0usize..n {
+        if i >= 128 || slot_id >= 16 { return None; }
+        append(&mut out,s.words[slot_id][i],width)?;
+    }
+    Some(())
+}
+
+pub fn tags(d: &[u8], f: usize, types: &[usize]) -> Option<usize> {
+    let params = field(&d,f,b"params");
+    if !is_value(&d,field(&d,f,b"requires"),b"[]") || !is_value(&d,field(&d,f,b"effects"),b"[]") {
+        return None;
+    }
+    if is_value(&d,params,b"[]") { return Some(1); }
+    if !is_value(&d,params,b"[{\"local\":0,\"mode\":\"Value\"}]") { return None; }
+    let param = item(&d,field(&d,f,b"locals"),0);
+    let ty = field(&d,param,b"ty");
+    let k = unsigned(&d,field(&d,ty,b"Enum"))? as usize;
+    if k >= types.len() { return None; }
+    let decl = field(&d,types[k],b"Enum");
+    let names = array_offsets(&d,field(&d,decl,b"variants"))?;
+    if names.len() == 0 || names.len() > 256 { return None; }
+    Some(names.len())
+}
+
+pub fn initial(d: &[u8], f: usize, types: &[usize], tag: usize) -> Option<Vec<u8>> {
+    let n = tags(&d,f,&types)?;
+    if tag >= n { return None; }
+    let mut s = Locals { words: [[0u64;128];16], lengths: [0usize;16], arrays: [false;16] };
+    if !is_value(&d,field(&d,f,b"params"),b"[]") {
+        s.words[0][0] = tag as u64;
+        s.lengths[0] = 1;
+    }
+    let stmts = array_offsets(&d,field(&d,f,b"body"))?;
+    let rv = interpret(&mut s,&d,&stmts,false)?;
+    let decl = field(&d,f,b"ret");
+    let index = unsigned(&d,field(&d,decl,b"Struct"))? as usize;
+    let actual = unsigned(&d,field(&d,rv,b"ty"))? as usize;
+    if index != actual || index >= types.len() { return None; }
+    let layout = field(&d,types[index],b"Struct");
+    let members = array_offsets(&d,field(&d,layout,b"fields"))?;
+    let args = array_offsets(&d,field(&d,rv,b"fields"))?;
+    if members.len() != args.len() { return None; }
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..members.len() {
+        if i >= members.len() || i >= args.len() { return None; }
+        let ty = field(&d,members[i],b"ty");
+        emit(&mut out,&s,&d,ty,args[i])?;
+    }
+    if out.len() == 0 || out.len() > 256 { return None; }
+    Some(out)
+}

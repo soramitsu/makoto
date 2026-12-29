@@ -27,10 +27,13 @@ kernel. Set `src` to the `arm-v9.4-a/src` directory from sail-arm commit
 `329d5009fe33afcf6fa2cda0e52c1c1ed3d8a1d8`. It must contain
 `instrs64.sail`, `v8_base.sail` and `prelude.sail`. Set `snapshot`
 to the pinned `armv9.c.gz` from the [grouped qualification](grouped-arm64.md#sail-execution).
-Run from the repository root.
+Run from the repository root with `kamotsu` built from this checkout on PATH.
+The small `body_programs` test uses `jq` and synthetic bodies and does not
+require the Arm inputs.
 
 ```sh
 d=formal/native/reconciliation
+sh "$d/body_programs/test.sh"
 work=$(mktemp -d)
 "$py" -B "$d/carry_body.py" --sail "$src/instrs64.sail" \
   --snapshot "$snapshot" --lean-bin "$LEAN_BIN" \
@@ -59,8 +62,9 @@ bundle enter the replay.
 
 ## What is checked
 
-The [reader](carry_body.py) authenticates the source and compressed and
-uncompressed C bytes. It locates complete definitions, verifies label
+The [host](carry_body.py) authenticates the source and compressed and
+uncompressed C bytes. The [Makoto reader](body_programs/src/main.mkt)
+locates complete definitions using [the section boundaries](body_programs/carry-sections.json), verifies label
 uniqueness and forward jumps, and separates each trimmed nonempty line
 into string fragments. Concatenating these fragments must recover the
 whole line. The generated module contains the rows and no arithmetic
@@ -92,7 +96,7 @@ from `BitVec.toInt`, proves the two carry conversions valid, and compares
 the three C shifts and ORs with Sail concatenation for all 16 flag
 combinations. The C tuple's upper 60 flag bits must be zero.
 
-[Changed-input controls](carry_body_controls.py) operate after file
+[Changed-input controls](body_programs/carry-edits.json) operate after file
 authentication. Nine changes must produce specified, successful but
 wrong results. They change source and C operands, carry interpretation,
 flag assignment or packing, and both C helpers. Seven further changes
@@ -103,8 +107,11 @@ local rename must preserve the generated expression.
 ## Scope
 
 The theorem concerns the two concrete definitions under the restricted
-readers and value semantics above. Python selection, splitting and
-literal serialization still bind the file bytes to the Lean constants.
+readers and value semantics above. The Makoto selector, lexer and serializer
+bind file bytes to Lean constants. The [report checker](body_programs/src/reports.mkt)
+requires exactly one report per requested theorem and checks every listed
+axiom. File authentication, decompression and process execution remain
+in the Python host.
 The readers specialize the pinned generator's syntax and normal control
 flow. The prelude equations and tuple layout and copy routines are
 checked against exact supported forms.

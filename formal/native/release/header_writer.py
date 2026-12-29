@@ -11,13 +11,12 @@ HERE=Path(__file__).resolve().parent
 sys.path.insert(0,str(HERE.parent))
 from core_binding import encoded, replay, run_checker
 from core_expr import typename
-from flow import PIN,linkage,words
+from macho import PIN,linkage,words
 from header_write import bind
 from macho import Image,require
-from norito import sha,write_json
+from norito import bind_source, signed_clauses, sha,write_json
 from prepared_frame import Stack
 from release.acyclic_progress import compile_module
-from release.composition_source import signed_clauses
 from release.link_slot_memory_header import HeaderWindows,run as footprint
 
 
@@ -88,13 +87,20 @@ def native_source(trace,symbol,label):
     return '\n'.join(lines)+'\n'
 
 
-def sat_module(stage,mod,src,imports):
+def sat_module(stage,mod,src,imports, *, keep_log=True):
     stage.mkdir(parents=True,exist_ok=True);file=stage/(mod+'.lean');file.write_text(src)
     sat=subprocess.check_output(['lake','env','which','cadical'],cwd=PIN,text=True).strip()
     env=dict(os.environ,LEAN_PATH=os.pathsep.join(map(str,[stage,*imports])),MAKOTO_CORE_LRAT_DIR=str(stage),MAKOTO_CORE_CADICAL=sat)
-    with (stage/(mod+'.log')).open('w') as log:
-        ret=subprocess.run(['lean',f'-Dsat.solver={HERE.parent/"core_lrat.sh"}','-DwarningAsError=true','-R',stage,'-o',file.with_suffix('.olean'),file],cwd=PIN,env=env,stdout=log,stderr=log)
-    if ret.returncode:raise ValueError((stage/(mod+'.log')).read_text()[:5000])
+    command = ['lean', f'-Dsat.solver={HERE.parent/"core_lrat.sh"}', '-DwarningAsError=true',
+               '-R', stage, '-o', file.with_suffix('.olean'), file]
+    if keep_log:
+        log_path = stage/(mod+'.log')
+        with log_path.open('w') as log:
+            process = subprocess.run(command, cwd=PIN, env=env, stdout=log, stderr=log)
+        if process.returncode:
+            raise ValueError(log_path.read_text()[:5000])
+    else:
+        subprocess.run(command, cwd=PIN, env=env, check=True)
     subprocess.run(['leanchecker',mod],cwd=PIN,env=env,check=True);replay(stage/'problem.cnf',stage/'refutation.lrat')
     return {'source':sha(file.read_bytes()),'cnf':sha((stage/'problem.cnf').read_bytes()),'lrat':sha((stage/'refutation.lrat').read_bytes())}
 
@@ -104,12 +110,68 @@ def render(mode, data):
 
 
 def projection(mode, terms, roots, **data):
-    if mode in ("refusal", "actions", "word"):
+    if mode in ("refusal", "actions", "word", "open-result", "open-calls"):
         data["audit"] = (HERE.parent / "core_axioms.lean.inc").read_text()
     data["vars"] = list(terms.vars)
     data["lines"] = [(term.name, term.width, expression) for term, expression in terms.lines]
-    data["roots"] = [[term.name for term in group] for group in roots]
+    data["roots"] = roots if mode == "bindings" else [[term.name for term in group] for group in roots]
     return render(mode, data)
+
+
+def primitive_projection(image, core, fn, pc, raw, name):
+    from core_arm import run as machine
+    from core_expr import Terms
+    from core_source import inputs
+
+    terms = Terms()
+    _, registers, domain = inputs(core, fn, terms)
+    paths, rejected = machine(raw, registers, terms, domain, 64, False, pc, image)
+    require(paths and not rejected, 'partial primitive machine model')
+    return projection('primitive', terms, [terms.outcomes(paths, 64)], name=name)
+
+
+def primitive_modules(image, core):
+    # The Core equations, Layout discriminants and template joins are checked
+    # in Makoto. The independent ARM observer supplies both outcome terms.
+    selected = json.loads(run_checker('release/frame_checks', ['primitives'], [encoded(core)]))
+    entries, blocks, identities = image.core_entries(core), [], {}
+    for fid, name, declaration in selected:
+        pc, body = entries[fid]
+        blocks.append(primitive_projection(image, core, core['fns'][fid], pc, body, declaration))
+        identities[name] = dict(id=fid, address=pc, bytes=len(body), machine_sha256=sha(body))
+    sources = run_checker('release/frame_checks', ['modules'], [
+        '\n\n'.join(blocks).encode(), (HERE/'frame_primitives.lean.inc').read_bytes(),
+        (HERE.parent/'core_axioms.lean.inc').read_bytes()])
+    return json.loads(sources), identities
+
+
+def primitives(image, core, stage, definitions):
+    stage = stage.resolve()
+    stage.mkdir(parents=True, exist_ok=True)
+    paths = [stage, definitions, PIN/'.lake/build/lib/lean']
+    sources, identities = primitive_modules(image, core)
+    compile_module(stage, 'FramePrimitiveProjection', sources['FramePrimitiveProjection'], paths)
+    checks = {}
+    for key, module in (('offset', 'NativeOffset'), ('crc', 'NativeCrc')):
+        replayed = sat_module(stage/key, module, sources[module], paths, keep_log=False)
+        paths.insert(0, stage/key)
+        checks[key] = dict(theorem_sha256=replayed['source'], cnf_sha256=replayed['cnf'],
+                           lrat_sha256=replayed['lrat'])
+    stem = stage/'audit/Norito/Crc64Contract'
+    stem.parent.mkdir(parents=True, exist_ok=True)
+    source = stem.with_suffix('.lean')
+    source.write_bytes((PIN/'audit/Norito/Crc64Contract.lean').read_bytes())
+    env = dict(os.environ, LEAN_PATH=os.pathsep.join(map(str, paths)))
+    subprocess.run(['lean', '-DwarningAsError=true', '-R', stage, '-o', stem.with_suffix('.olean'), source],
+                   cwd=PIN, env=env, check=True)
+    subprocess.run(['leanchecker', 'audit.Norito.Crc64Contract'], cwd=PIN, env=env, check=True)
+    join = compile_module(stage, 'FramePrimitiveSource', sources['FramePrimitiveSource'], paths)
+    report = dict(image_sha256=sha(image.data), entries=identities, checks=checks, source_join_sha256=join,
+                  definitions_sha256=sha((definitions/'MakotoPkg/Defs.lean').read_bytes()),
+                  theorems=['Norito.Release.FramePrimitives.linkedPayloadStart',
+                            'Norito.Release.FramePrimitives.linkedExtendCrc'])
+    write_json(stage/'frame-primitives.json', report)
+    return report
 
 
 def frame_paths(image, core, mode, terms):
@@ -330,7 +392,6 @@ def run(inputs, header, primitives, out):
     from frame_write import bind as writer_bind,mutation_controls
     from header_write import mutations
     from release import header_contract
-    from release.composition_source import bind_source
     inputs,header,primitives,out=(p.resolve() for p in (inputs,header,primitives,out))
     out.mkdir(parents=True,exist_ok=True)
     image,core,_,ids=header_contract.inputs(*(inputs/p for p in ('image','core','artifact','ofuda','definitions')))
@@ -439,7 +500,6 @@ def changed_store(image, core, out, paths):
 
 def word_proofs(inputs, header, writers, out):
     from release import header_contract
-    from release.composition_source import bind_source
 
     inputs, header, writers, out = (p.resolve() for p in (inputs, header, writers, out))
     out.mkdir(exist_ok=True, parents=True)

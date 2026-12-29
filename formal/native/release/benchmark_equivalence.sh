@@ -77,9 +77,18 @@ if [ "$strict" -eq 0 ]; then set -- --record-all; fi
 
 compile encoder "$here/encoder"
 binder=$tmp/encoder/target/debug/encoder_binding
-observe=$here/equivalence/observations.py
+compile image "$here/../image"
+inspect=$tmp/image/target/debug/image
 export KAMOTSU="$kamotsu"
-"$python" -B "$observe" "$tmp"
+for binary in original candidate; do
+    "$inspect" model "$tmp/$binary" > "$tmp/$binary.model"
+done
+for input in prior.library library program; do
+    binary=candidate
+    if [ "$input" = prior.library ]; then binary=original; fi
+    "$python" -IB "$here/encoder/engines.py" obligation "$tmp/$binary" \
+        "$tmp/$input.info" "$tmp/$input" "$tmp/$input.goal"
+done
 {
     printf '['
     comma=
@@ -93,9 +102,10 @@ export KAMOTSU="$kamotsu"
         "$binder" program "$tmp/candidate" "$tmp/library" "$tmp/program" \
             "$tmp/program.goal" "$tmp/program.info" "$tmp/library.goal" "$tmp/library.info" "$tmp/$source"
         if [ -n "$checkout" ]; then
-            "$python" -B "$observe" rust "$tmp/$source" "$checkout" "$rlib" "$tmp/reference"
+            "$here/../../../examples/norito/benchmark/rust_reference.sh" check \
+                "$tmp/$source" "$checkout" "$rlib" > "$tmp/reference"
             printf ',"rust":'
-            cat "$tmp/reference"
+            jq -cSj . "$tmp/reference"
         fi
         printf '}'
         comma=,

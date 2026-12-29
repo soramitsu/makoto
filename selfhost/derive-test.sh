@@ -119,10 +119,13 @@ fixture() {
     if [ "$strict" = 35 ]; then set -- replay-pruned "$@"; fi
     if [ "$strict" = complete ]; then set -- replay-complete-v1 "$@"; fi
     if [ "$strict" = 33 ]; then set -- replay-prepared-classes "$@"; fi
+    if [ "$strict" = bounded ]; then set -- replay-bounded-components "$@"; fi
     if [ "$strict" = 28 ]; then set -- replay-mixed-components "$@"; fi
     if [ "$strict" = 26 ]; then set -- replay-premise-splits "$@"; fi
     if [ "$strict" = 30 ]; then set -- replay-observed-masks "$@"; fi
     if [ "$strict" = 25 ]; then set -- replay-intro-classes "$@"; fi
+    if [ "$strict" = leaves ]; then set -- replay-direct-cases "$@"; fi
+    if [ "$strict" = grounded ]; then set -- replay-grounded-cases "$@"; fi
     if [ "$strict" = 24 ]; then set -- replay-mixed-cases "$@"; fi
     if [ "$strict" = 22 ]; then set -- replay-intro-leaves "$@"; fi
     if [ "$strict" = 21 ]; then set -- replay-implication-frames "$@"; fi
@@ -130,6 +133,7 @@ fixture() {
     if [ "$strict" = 19 ]; then set -- replay-infix "$@"; fi
     if [ "$strict" = 18 ]; then set -- replay-cuts "$@"; fi
     if [ "$strict" = 17 ]; then set -- replay-quotient "$@"; fi
+    if [ "$strict" = sums ]; then set -- replay-sliced-sums "$@"; fi
     if [ "$strict" = 16 ]; then set -- replay-infix "$@"; fi
     if [ "$strict" = 15 ]; then set -- replay-control "$@"; fi
     if [ "$strict" = 14 ]; then set -- replay-class-components "$@"; fi
@@ -153,6 +157,10 @@ fixture() {
     elif [ "$want" = 0 ] && [ "$strict" = 35 ]; then
         grep -Fq '1 pruned witnesses replayed with makoto-pruned-prefixes/1. 0 other envelopes decoded only.' "$tmp/out"
         grep -q "^1 pinned statements regenerated from source" "$tmp/out"
+    elif [ "$want" = 0 ] && [ "$strict" = bounded ]; then
+        grep -Fq '1 component witnesses replayed with makoto-class-components/3.' "$tmp/out"
+        grep -Fq '0 other envelopes decoded only.' "$tmp/out"
+        grep -q "^1 pinned statements regenerated from source" "$tmp/out"
     elif [ "$want" = 0 ] && [ "$strict" = 28 ]; then
         grep -Fq '1 component witnesses replayed with makoto-class-components/2.' "$tmp/out"
         grep -Fq '0 other envelopes decoded only.' "$tmp/out"
@@ -167,6 +175,14 @@ fixture() {
         grep -q "^2 pinned statements regenerated from source" "$tmp/out"
     elif [ "$want" = 0 ] && [ "$strict" = 25 ]; then
         grep -Fq '1 tree witnesses replayed with makoto-tree-intro/3.' "$tmp/out"
+        grep -Fq '0 other envelopes decoded only.' "$tmp/out"
+        grep -q "^1 pinned statements regenerated from source" "$tmp/out"
+    elif [ "$want" = 0 ] && [ "$strict" = leaves ]; then
+        grep -Fq '1 cases witnesses replayed with makoto-boolean-cases/4.' "$tmp/out"
+        grep -Fq '0 other envelopes decoded only.' "$tmp/out"
+        grep -q "^1 pinned statements regenerated from source" "$tmp/out"
+    elif [ "$want" = 0 ] && [ "$strict" = grounded ]; then
+        grep -Fq '1 cases witnesses replayed with makoto-boolean-cases/3.' "$tmp/out"
         grep -Fq '0 other envelopes decoded only.' "$tmp/out"
         grep -q "^1 pinned statements regenerated from source" "$tmp/out"
     elif [ "$want" = 0 ] && [ "$strict" = 24 ]; then
@@ -194,6 +210,10 @@ fixture() {
     elif [ "$want" = 0 ] && [ "$strict" = 17 ]; then
         grep -Fq '1 quotient witnesses replayed with makoto-observed-division/1. 0 other envelopes decoded only.' "$tmp/out"
         grep -q "^2 pinned statements regenerated from source" "$tmp/out"
+    elif [ "$want" = 0 ] && [ "$strict" = sums ]; then
+        grep -Fq '1 additional sliced witnesses replayed with makoto-sliced-infix/3.' "$tmp/out"
+        grep -Fq '0 other envelopes decoded only.' "$tmp/out"
+        grep -q "^1 pinned statements regenerated from source" "$tmp/out"
     elif [ "$want" = 0 ] && [ "$strict" = 16 ]; then
         grep -Fq '1 additional sliced witnesses replayed with makoto-sliced-infix/1. 0 other envelopes decoded only.' "$tmp/out"
         grep -q "^1 pinned statements regenerated from source" "$tmp/out"
@@ -1283,6 +1303,46 @@ fixture mixed-cases-false 1 "$cases_claim"'x0_c = true' 'z::tiny#s12.postconditi
 control_selectors=
 echo 'Source-derived mixed Boolean cases and refusal controls passed.'
 
+# The grounded leaves are separated by a bounds leaf. Keep both matrix
+# boundaries exact and reject the same selector sequence under version 2.
+printf '%s return true; }\n' "$cases_body" > "$pkg/src/z.mkt"
+matrix_selectors='["grounded","bounds","grounded","bounds","bounds","bounds","bounds","bounds"]'
+control_selectors=$matrix_selectors
+fixture grounded-cases-legacy 1 "$cases_claim"'true = true' 'z::tiny#s12.postcondition.1' postcondition
+strict=grounded
+fixture grounded-cases 0 "$cases_claim"'true = true' 'z::tiny#s12.postcondition.1' postcondition
+weights='[[1],[1],[0],[1],[1],[1],[1],[1]]'
+fixture grounded-cases-zero 1 "$cases_claim"'true = true' 'z::tiny#s12.postcondition.1' postcondition
+weights='[[1],[1],[1],[1],[1],[1],[1]]'
+fixture grounded-cases-row 1 "$cases_claim"'true = true' 'z::tiny#s12.postcondition.1' postcondition
+weights='[[1],[1],[1],[1],[1],[1],[1],[1]]'
+control_selectors='["grounded","grounded","bounds","bounds","bounds","bounds","bounds"]'
+fixture grounded-cases-omitted 1 "$cases_claim"'true = true' 'z::tiny#s12.postcondition.1' postcondition
+control_selectors='["focused","bounds","grounded","bounds","bounds","bounds","bounds","bounds"]'
+fixture grounded-cases-selector 1 "$cases_claim"'true = true' 'z::tiny#s12.postcondition.1' postcondition
+control_selectors=$matrix_selectors
+printf '%s return c; }\n' "$cases_body" > "$pkg/src/z.mkt"
+fixture grounded-cases-false 1 "$cases_claim"'x0_c = true' 'z::tiny#s12.postcondition.1' postcondition
+control_selectors=
+echo 'Source-derived grounded Boolean cases and refusal controls passed.'
+
+# Repeat the two separated leaves under the direct rule. The old
+# grounded profile cannot accept a direct selector at either position.
+printf '%s return true; }\n' "$cases_body" > "$pkg/src/z.mkt"
+control_selectors='["direct","bounds","direct","bounds","bounds","bounds","bounds","bounds"]'
+fixture direct-cases-legacy 1 "$cases_claim"'true = true' 'z::tiny#s12.postcondition.1' postcondition
+strict=leaves
+fixture direct-cases 0 "$cases_claim"'true = true' 'z::tiny#s12.postcondition.1' postcondition
+weights='[[1],[1],[0],[1],[1],[1],[1],[1]]'
+fixture direct-cases-zero 1 "$cases_claim"'true = true' 'z::tiny#s12.postcondition.1' postcondition
+weights='[[1],[1],[1],[1],[1],[1],[1]]'
+fixture direct-cases-omitted 1 "$cases_claim"'true = true' 'z::tiny#s12.postcondition.1' postcondition
+weights='[[1],[1],[1],[1],[1],[1],[1],[1]]'
+printf '%s return c; }\n' "$cases_body" > "$pkg/src/z.mkt"
+fixture direct-cases-false 1 "$cases_claim"'x0_c = true' 'z::tiny#s12.postcondition.1' postcondition
+control_selectors=
+echo 'Source-derived direct Boolean cases and refusal controls passed.'
+
 
 # The Boolean clauses force the guard false. Only then can the final
 # precondition supply the bound required by this postcondition.
@@ -1425,6 +1485,45 @@ fixture case-components-omitted-arm 1 "$pair_goal" 'z::tiny#s4.postcondition.1' 
 control_selectors=
 echo 'Source-derived mixed components and refusal controls passed.'
 
+# Keep each offset bound tied to the exact endpoints in the original
+# context. The Boolean split repeats both checks independently per arm.
+signature='pub fn tiny(n: u8, a: bool) -> u8 requires n <= 3;'
+printf 'pub fn tiny(n: u8, a: bool) -> u8 { let u: bool = a || false; return n + 1; }\n' > "$pkg/src/z.mkt"
+plus_goal="$cases_names,$cases_hyp"'\n  ((0 : Int) ≤ (x0_n + (1 : Int))) ∧ ((x0_n + (1 : Int)) ≤ (255 : Int))'
+control_selectors='["bounds","integer_relations","bounds","integer_relations"]'
+weights='[[1],[1],[1],[1]]'
+fixture bounded-cases-legacy 1 "$plus_goal" 'z::tiny#s4.overflow.1' overflow
+strict=bounded
+fixture bounded-cases 0 "$plus_goal" 'z::tiny#s4.overflow.1' overflow
+weights='[[1],[1],[0],[1]]'
+fixture bounded-cases-zero 1 "$plus_goal" 'z::tiny#s4.overflow.1' overflow
+weights='[[1],[1],[1],[1]]'
+control_selectors='["bounds","integer_relations","bounds","bounds"]'
+fixture bounded-cases-selector 1 "$plus_goal" 'z::tiny#s4.overflow.1' overflow
+control_selectors='["bounds","integer_relations","bounds","integer_relations"]'
+signature='pub fn tiny(n: u8, a: bool) -> u8 requires n <= 255;'
+plus_goal=$(printf '%s' "$plus_goal" | sed 's/3 : Int/255 : Int/')
+fixture bounded-cases-false 1 "$plus_goal" 'z::tiny#s4.overflow.1' overflow
+
+signature='pub fn tiny(n: u8) -> u8 requires n >= 1;'
+printf 'pub fn tiny(n: u8) -> u8 { return n - 1; }\n' > "$pkg/src/z.mkt"
+minus_goal='∀ (x0_n : Int),\n  (h1 : ((0 : Int) ≤ x0_n) ∧ (x0_n ≤ (255 : Int))) →\n  (h2 : x0_n ≥ (1 : Int)) →\n  ((0 : Int) ≤ (x0_n - (1 : Int))) ∧ ((x0_n - (1 : Int)) ≤ (255 : Int))'
+profile='"profile":"makoto-linear/4","translation":"components"'
+control_selectors='["integer_relations","bounds"]'
+weights='[[1],[1]]'
+strict=28
+fixture bounded-components-legacy 1 "$minus_goal" 'z::tiny#s0.overflow.1' overflow
+strict=bounded
+fixture bounded-components 0 "$minus_goal" 'z::tiny#s0.overflow.1' overflow
+weights='[[1]]'
+fixture bounded-components-omitted 1 "$minus_goal" 'z::tiny#s0.overflow.1' overflow
+weights='[[1],[1]]'
+signature='pub fn tiny(n: u8) -> u8 requires n >= 0;'
+minus_goal=$(printf '%s' "$minus_goal" | sed 's/≥ (1 : Int)/≥ (0 : Int)/')
+fixture bounded-components-false 1 "$minus_goal" 'z::tiny#s0.overflow.1' overflow
+control_selectors=
+echo 'Source-derived offset bounds in components and refusal controls passed.'
+
 
 # A single control leaf. The only way a result of 7 can equal 0 is
 # for the disjunctive guard to be impossible for all accepted inputs.
@@ -1522,6 +1621,30 @@ fixture infix-large-claims 0 "$infix_goal" "$post" postcondition
 strict=16
 fixture infix-over-budget 1 "$infix_goal" "$post" postcondition
 echo 'Sliced infix replay and term budget controls passed.'
+
+# Slice out the long y conjunction and keep the literal y equality.
+# The two contradictory row pairs sum to -2 and 255 - usize::MAX.
+infix_case 32 1
+sum_condition=$(printf '%s' "$source" | sed 's/x == 1/y == 1/g')
+sum_term=$(printf '%s' "$term" | sed 's/x0_x/x0_y/g')
+signature="pub fn tiny(x: usize, y: usize) -> usize requires $sum_condition requires y == 1 requires x < 256;"
+printf 'pub fn tiny(x: usize, y: usize) -> usize { return x + 1; }\n' > "$pkg/src/z.mkt"
+sum_header=$(printf '%s' "$infix_header" | sed 's/255 : Int/18446744073709551615 : Int/g')
+sum_goal="$sum_header(h3 : $sum_term)"' →\n  (h4 : x0_y = (1 : Int)) →\n  (h5 : x0_x < (256 : Int)) →\n  ((0 : Int) ≤ (x0_x + (1 : Int))) ∧ ((x0_x + (1 : Int)) ≤ (18446744073709551615 : Int))'
+sum_weights='[[1,0,0,1],[0,0,1,0,1]]'
+weights=$sum_weights
+strict=bounded
+fixture sum-slice-legacy 1 "$sum_goal" 'z::tiny#s0.overflow.1' overflow
+strict=sums
+fixture sum-slice 0 "$sum_goal" 'z::tiny#s0.overflow.1' overflow
+for weights in '[[1]]' '[[1,0,0,1]]' '[[1,0,0,1],[0,0,0,0,0]]' '[[0,0,1,0,1],[1,0,0,1]]'; do
+    fixture sum-slice-bad-row 1 "$sum_goal" 'z::tiny#s0.overflow.1' overflow
+done
+weights=$sum_weights
+signature=$(printf '%s' "$signature" | sed 's/x < 256/x <= 18446744073709551615/')
+sum_goal=$(printf '%s' "$sum_goal" | sed 's/x0_x < (256 : Int)/x0_x ≤ (18446744073709551615 : Int)/')
+fixture sum-slice-false 1 "$sum_goal" 'z::tiny#s0.overflow.1' overflow
+echo 'Sliced sum matrix replay and refusal controls passed.'
 
 # Repeated complete premises cross the observed-data threshold. With
 # q = x / 2 and 0 <= x <= 255, the two quotient rows and the negated

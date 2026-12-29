@@ -1,0 +1,46 @@
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::bytes::find;
+use std::lean_tokens::identifier;
+
+fn names(line: &[u8], start: usize) -> Option<Vec<Span>> uses alloc {
+    let mut result_names: Vec<Span> = vec_new();
+    if start > line.len() { return None; }
+    if equal(&line[start..line.len()],b"does not depend on any axioms") {
+        return Some(result_names);
+    }
+    let label = b"depends on axioms: [";
+    if line.len() == 0 || line[line.len()-1] != 93 ||
+       label.len() >= line.len()-start || !starts_with(&line[start..line.len()],&label) {
+        return None;
+    }
+    let stop = line.len()-1;
+    let mut cursor = start+label.len();
+    while cursor < stop
+        decreases stop-cursor
+    {
+        if stop >= line.len() { return None; }
+        let end = find(&line[0..stop],b", ",cursor);
+        if end <= cursor || end > stop || !identifier(&line[cursor..end],true) { return None; }
+        if end < stop && stop-end <= 2 { return None; }
+        let next = if end == stop { line.len() } else { end+2 };
+        let ok = vec_try_reserve(&mut result_names,1);
+        if !ok { return None; }
+        vec_push(&mut result_names,Span { start:cursor, end:end, next:next });
+        if end == stop { return Some(result_names); }
+        cursor = next;
+    }
+    None
+}
+
+pub fn axiom_line(line: &[u8]) -> Option<AxiomReport> {
+    if line.len() == 0 || line[0] != 39 { return None; }
+    // An apostrophe can occur inside an identifier, so look for the
+    // delimiter including its following space.
+    let stop = find(&line,b"' ",1);
+    if stop <= 1 || stop > line.len() || line.len()-stop < 2 ||
+       !identifier(&line[1..stop],true) { return None; }
+    let deps = names(&line,stop+2)?;
+    let decl = Span { start:1, end:stop, next:stop+2 };
+    Some(AxiomReport { declaration:decl, dependencies:deps })
+}

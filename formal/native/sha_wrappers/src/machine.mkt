@@ -1,0 +1,687 @@
+// Register values are little-endian bit vectors. Pointers are complete
+// opaque words in a reserved ID range. Slicing one cannot yield an address.
+use std::symbolic_bits::constant;
+use std::symbolic_bits::concrete;
+use std::symbolic_bits::symbol;
+use std::symbolic_bits::identity;
+use std::symbolic_bits::transfer;
+use std::symbolic_bits::shift;
+use std::symbolic_bits::reverse_bytes;
+use std::bit_fields::relative;
+use std::bit_fields::sign_extend;
+use std::little_endian::load32;
+use std::little_endian::load_uint;
+
+// Segment 0 is immutable text. 1 is the stack with empty SP at 4096,
+// 2..5 are the context, result and two descriptors. 6 is the guard
+// address, 7 the process guard value, 8 saved registers, 9 invalid LR,
+// 10 an excluded length and 11 an opaque input pointer.
+#[derive(Copy)]
+struct Address { region: usize, off: u64 }
+
+fn pointer(region: usize, off: u64) -> Option<[u32;128]> {
+    if region == 0 { return Some(constant(off as u128)); }
+    if region > 31 || off >= 262144 { return None; }
+    let id = 0x1000000u32 | ((region as u32)<<18) | (off as u32);
+    symbol(id,64)
+}
+
+fn address(v: &[u32;128]) -> Option<Address> {
+    match concrete(&v) {
+        Some(n) => {
+            if n > u64::MAX as u128 { return None; }
+            return Some(Address { region: 0, off: n as u64 });
+        },
+        None => (),
+    }
+    let id = identity(&v[0..64])?;
+    if id < 0x1040000 || concrete(&v[64..128])? != 0 { return None; }
+    Some(Address { region: ((id>>18)&31) as usize, off: (id&262143) as u64 })
+}
+
+fn offset(a: Address, delta: i64) -> Option<Address> {
+    if a.region > 5 && a.region != 11 { return None; }
+    let b = relative(a.off,delta as% u64,64,0)?;
+    Some(Address { region: a.region, off: b })
+}
+
+fn equal_bits(a: &[u32], b: &[u32]) -> bool {
+    if a.len() != b.len() { return false; }
+    for i in 0usize..a.len() {
+        if i >= a.len() || i >= b.len() || a[i] == 0 || a[i] != b[i] { return false; }
+    }
+    true
+}
+
+struct Cpu {
+    regs: [[u32;128];64],
+    cells: [u32;40960],
+    sizes: [usize;6],
+    sp: usize,
+    z: u8,
+    c: u8,
+    calls: usize,
+    fixture: bool,
+}
+
+fn setup(s: &mut Cpu) -> Option<()> {
+    s.sp = 4096;
+    s.sizes[1] = 4096;
+    s.z = 1;
+    s.c = 1;
+    s.calls = 0;
+    for i in 19usize..31 {
+        if i >= 64 { return None; }
+        s.regs[i] = pointer(8,i as u64)?;
+    }
+    s.regs[31] = constant(0);
+    for i in 40usize..48 {
+        if i >= 64 { return None; }
+        s.regs[i] = symbol(i as u32,128)?;
+    }
+    Some(())
+}
+
+fn restored(s: &Cpu) -> Option<()> {
+    if s.sp != 4096 { return None; }
+    for i in 19usize..31 {
+        if i >= 64 { return None; }
+        let a = address(&s.regs[i])?;
+        if a.region != 8 || a.off != i as u64 { return None; }
+    }
+    for i in 40usize..48 {
+        if i >= 64 { return None; }
+        if identity(&s.regs[i][0..64])? != i as u32 { return None; }
+    }
+    Some(())
+}
+
+fn clobber(s: &mut Cpu) -> Option<()> {
+    if s.calls >= 12000 { return None; }
+    let id = 100000u32+64*(s.calls as u32);
+    s.calls = s.calls+1;
+    for r in 0usize..64 {
+        if r >= 64 { return None; }
+        if r >= 40 && r < 48 {
+            let high = symbol(id+(r as u32),64)?;
+            let ok = transfer(&mut s.regs[r],64,&high,0,64);
+            if !ok { return None; }
+        } else if r < 19 || r >= 32 {
+            s.regs[r] = [0u32;128];
+        }
+    }
+    s.regs[30] = pointer(9,0)?;
+    s.z = 0;
+    s.c = 0;
+    Some(())
+}
+
+fn value(s: &Cpu, r: usize) -> Option<u64> {
+    if r >= 64 { return None; }
+    let n = concrete(&s.regs[r])?;
+    if n > u64::MAX as u128 { return None; }
+    Some(n as u64)
+}
+
+fn base(s: &Cpu, n: usize) -> Option<Address> {
+    if n >= 32 { return None; }
+    if n == 31 { return Some(Address { region: 1, off: s.sp as u64 }); }
+    address(&s.regs[n])
+}
+
+fn position(s: &Cpu, a: Address, n: usize) -> Option<usize> {
+    let k = a.region;
+    let i = a.off as usize;
+    if k == 0 || k >= 6 || i > s.sizes[k] || n > s.sizes[k]-i { return None; }
+    if k == 1 {
+        if i < s.sp || i > 4096 || n > 4096-i { return None; }
+        return Some(i*8);
+    }
+    if i > 256 || n > 256-i { return None; }
+    Some(32768 + 2048*(k-2) + i*8)
+}
+
+fn index(view: &Image, address: u64, width: usize) -> Option<usize> {
+    if address < view.base { return None; }
+    let delta = (address-view.base) as usize;
+    if delta > view.size || width > view.size-delta || delta > usize::MAX-view.pos { return None; }
+    Some(view.pos+delta)
+}
+
+fn read(s: &mut Cpu, image: &[u8], view: &Image, a: Address, n: usize) -> Option<[u32;128]> {
+    if n == 0 || n > 16 { return None; }
+    if a.region == 0 {
+        if a.off == view.guard {
+            if n != 8 { return None; }
+            return pointer(6,0);
+        }
+        let pos = index(&view,a.off,n)?;
+        let bits = load_uint(&image,pos,n)?;
+        return Some(constant(bits));
+    }
+    if a.region == 6 && a.off == 0 && n == 8 { return pointer(7,0); }
+    let pos = position(&s,a,n)?;
+    let mut bits = [1u32;128];
+    if s.fixture && a.region == 1 {
+        // Test bodies may copy indeterminate private bytes, including
+        // padding. Give each an independent identity, never a known zero.
+        for i in 0usize..n*8 {
+            if pos > 32768 || i >= 128 { return None; }
+            if s.cells[pos+i] == 0 { s.cells[pos+i] = 0x30000000+(pos as u32)+(i as u32); }
+        }
+    }
+    let ok = transfer(&mut bits,0,&s.cells,pos,n*8);
+    if !ok { return None; }
+    Some(bits)
+}
+
+fn init(s: &mut Cpu, region: usize, off: usize, bits: &[u32]) -> Option<()> {
+    if bits.len()%8 != 0 { return None; }
+    let pos = position(&s,Address { region: region, off: off as u64 },bits.len()/8)?;
+    let ok = transfer(&mut s.cells,pos,&bits,0,bits.len());
+    if !ok { return None; }
+    Some(())
+}
+
+// A raw store and a writable loan are different observations. The latter
+// has one entry for the entire call, regardless of how it is simulated.
+struct Observation {
+    pc: u64,
+    instructions: [usize;1200],
+    steps: usize,
+    events: [[u64;6];256],
+    count: usize,
+    saved: bool,
+    loaded: bool,
+    slot: usize,
+    save: u64,
+    check: u64,
+    guarded: bool,
+    overlap: bool,
+}
+
+fn record(s: &Cpu, log: &mut Observation, kind: u64, a: Address, width: usize) -> Option<()> {
+    if log.count >= 256 || s.sp > 4096 || (a.region != 1 && a.region != 3) { return None; }
+    let pos = position(&s,a,width)?;
+    if pos > 40960 || (log.guarded && (!log.saved || log.loaded)) { return None; }
+    let row = [log.pc,kind,a.region as u64,a.off,width as u64,s.sp as u64];
+    let i = log.count;
+    if i >= 256 { return None; }
+    log.events[i] = row;
+    log.count = i+1;
+    if log.guarded && a.region == 1 && width > 0 {
+        let start = a.off as usize;
+        if log.slot > 4088 || start > 4096 || width > 4096-start { return None; }
+        if start < log.slot+8 && log.slot < start+width {
+            log.overlap = true;
+            return None;
+        }
+    }
+    Some(())
+}
+
+fn access(s: &mut Cpu, image: &[u8], view: &Image, log: &mut Observation,
+          a: Address, n: usize, reg: usize, reading: bool) -> Option<()> {
+    if reg >= 64 || n == 0 || n > 16 { return None; }
+    if reading {
+        if log.guarded && log.pc == log.check {
+            if !log.saved || a.region != 1 || a.off != log.slot as u64 || n != 8 { return None; }
+            log.loaded = true;
+        }
+        let v = read(&mut s,&image,&view,a,n)?;
+        if reg != 31 { s.regs[reg] = v; }
+    } else {
+        if a.region != 1 && (s.fixture || a.region != 3) { return None; }
+        if log.guarded && log.pc == log.save {
+            let guard = address(&s.regs[reg])?;
+            if guard.region != 7 || guard.off != 0 || a.region != 1 || a.off != log.slot as u64 || n != 8 { return None; }
+            log.saved = true;
+        } else if (log.guarded && log.saved && !log.loaded) || (!log.guarded && s.fixture) {
+            record(&s,&mut log,2,a,n)?;
+        }
+        let bits = s.regs[reg];
+        init(&mut s,a.region,a.off as usize,&bits[0..8*n])?;
+    }
+    Some(())
+}
+
+fn stack(s: &mut Cpu, p: Address) -> Option<()> {
+    if p.region != 1 || p.off > 4096 || p.off%16 != 0 { return None; }
+    s.sp = p.off as usize;
+    Some(())
+}
+
+fn scaled(n: i64, width: i64) -> Option<i64> {
+    if n < -64 || n > 0x07ffffffffffffff { return None; }
+    if width == 1 { return Some(n); }
+    if width == 2 { return Some(n*2); }
+    if width == 4 { return Some(n*4); }
+    if width == 8 { return Some(n*8); }
+    if width == 16 { return Some(n*16); }
+    None
+}
+
+fn pair(s: &mut Cpu, image: &[u8], view: &Image, log: &mut Observation, w: u32) -> Option<()> {
+    let n = ((w>>5)&31) as usize;
+    let vector = (w&0x4000000) != 0;
+    let mode = (w>>23)&3;
+    let reading = (w&0x400000) != 0;
+    if mode == 0 || (mode != 2 && n != 31) { return None; }
+    let size = if vector { 4i64 <<% (w>>30) } else if (w>>31) != 0 { 8i64 } else { 4i64 };
+    let k = sign_extend(((w>>15)&127) as u64,7)?;
+    if size < 4 || size > 16 || k < -64 || k > 63 { return None; }
+    let a = base(&s,n)?;
+    let changed = offset(a,scaled(k,size)?)?;
+    let first = if mode == 1 { a } else { changed };
+    let second = offset(first,size)?;
+    let bank = if vector { 32usize } else { 0usize };
+    let r1 = ((w&31) as usize)|bank;
+    let r2 = (((w>>10)&31) as usize)|bank;
+    if reading && r1 == r2 { return None; }
+    if mode == 3 { stack(&mut s,changed)?; }
+    access(&mut s,&image,&view,&mut log,first,size as usize,r1,reading)?;
+    access(&mut s,&image,&view,&mut log,second,size as usize,r2,reading)?;
+    if mode == 1 { stack(&mut s,changed)?; }
+    Some(())
+}
+
+fn single(s: &mut Cpu, image: &[u8], view: &Image, log: &mut Observation, w: u32) -> Option<()> {
+    let n = ((w>>5)&31) as usize;
+    let m = ((w>>16)&31) as usize;
+    let vector = (w&0x4000000) != 0;
+    let bank = if vector { 32usize } else { 0usize };
+    let r = ((w&31) as usize)|bank;
+    let size = if vector && (w&0x800000) != 0 { 16i64 } else { 1i64 <<% (w>>30) };
+    if size < 1 || size > 16 || n >= 32 { return None; }
+    let a = base(&s,n)?;
+    let mut mode = 0u32;
+    let mut delta = 0i64;
+    if (w&0x3b000000) == 0x39000000 {
+        delta = scaled(((w>>10)&4095) as i64,size)?;
+    } else if (w&0x200000) != 0 {
+        if ((w>>13)&7) != 3 || ((w>>10)&3) != 2 { return None; }
+        let index = value(&s,m)?;
+        if index > 0x07ffffffffffffff { return None; }
+        let unit = if (w&0x1000) != 0 { size } else { 1i64 };
+        if unit < 1 || unit > 16 { return None; }
+        delta = scaled(index as i64,unit)?;
+    } else {
+        mode = (w>>10)&3;
+        if mode == 2 { return None; }
+        delta = sign_extend(((w>>12)&511) as u64,9)?;
+    }
+    let changed = if delta == 0 { a } else { offset(a,delta)? };
+    let p = if mode == 1 { a } else { changed };
+    access(&mut s,&image,&view,&mut log,p,size as usize,r,(w&0x400000) != 0)?;
+    if mode == 1 || mode == 3 {
+        if n == 31 { stack(&mut s,changed)?; }
+        else {
+            if n == r { return None; }
+            s.regs[n] = pointer(changed.region,changed.off)?;
+        }
+    }
+    Some(())
+}
+
+// Flags use zero for unknown, one for false and two for true. Comparing
+// an arbitrary mismatched length determines Z but leaves C unknown.
+fn compare(s: &mut Cpu, a: &[u32;128], b: &[u32;128]) -> Option<()> {
+    if equal_bits(&a,&b) {
+        s.z = 2;
+        s.c = 2;
+        return Some(());
+    }
+    let x = address(&a)?;
+    let y = address(&b)?;
+    if (x.region == 10 && y.region == 0 && x.off == y.off) ||
+       (y.region == 10 && x.region == 0 && y.off == x.off) {
+        s.z = 1;
+        s.c = 0;
+        return Some(());
+    }
+    if x.region != 0 || y.region != 0 { return None; }
+    s.z = if x.off == y.off { 2u8 } else { 1u8 };
+    s.c = if x.off >= y.off { 2u8 } else { 1u8 };
+    Some(())
+}
+
+fn condition(s: &Cpu, cond: u32) -> Option<bool> {
+    if cond <= 1 {
+        if s.z == 0 { return None; }
+        return Some((s.z == 2) == (cond == 0));
+    }
+    if s.c == 0 { return None; }
+    if cond == 2 || cond == 3 { return Some((s.c == 2) == (cond == 2)); }
+    if (cond != 8 && cond != 9) || s.z == 0 { return None; }
+    Some((s.c == 2 && s.z == 1) == (cond == 8))
+}
+
+fn jump(s: &Cpu, i: usize, w: u32) -> Option<usize> {
+    if i >= 12000 { return None; }
+    if (w>>26) == 5 {
+        let dest = relative(i as u64,(w&0x3ffffff) as u64,26,0)?;
+        return Some(dest as usize);
+    }
+    let mut take = false;
+    if (w&0xff000010) == 0x54000000 { take = condition(&s,w&15)?; }
+    else {
+        let v = value(&s,(w&31) as usize)?;
+        let zero = if (w>>31) == 0 { (v&0xffffffff) == 0 } else { v == 0 };
+        take = zero != ((w&0x1000000) != 0);
+    }
+    if !take { return Some(i+1); }
+    let dest = relative(i as u64,((w>>5)&0x7ffff) as u64,19,0)?;
+    Some(dest as usize)
+}
+
+fn bit_move(s: &mut Cpu, w: u32, d: usize, n: usize, m: usize) -> Option<()> {
+    if d >= 31 || n >= 32 || m >= 32 { return None; }
+    let op = w&0xffc00000;
+    let rot = (w>>16)&63;
+    let end = (w>>10)&63;
+    let a = s.regs[n];
+    if (w&0xfffffc00) == 0xdac00c00 {
+        s.regs[d] = reverse_bytes(&a[0..64])?;
+    } else if (w&0xfffffc00) == 0x5ac00800 {
+        s.regs[d] = reverse_bytes(&a[0..32])?;
+    } else if op == 0xd3400000 {
+        if end == 63 { s.regs[d] = shift(&a[0..64],rot as usize,false)?; }
+        else {
+            if end >= 63 || rot != end+1 || rot >= 64 { return None; }
+            s.regs[d] = shift(&a[0..64],(64-rot) as usize,true)?;
+        }
+    } else if (w&0xffe00000) == 0x93c00000 {
+        let k = end as usize;
+        if k >= 64 { return None; }
+        let mut bits = [1u32;128];
+        let lo = transfer(&mut bits,0,&s.regs[m],k,64-k);
+        let hi = transfer(&mut bits,64-k,&a,0,k);
+        if !lo || !hi { return None; }
+        s.regs[d] = bits;
+    } else if op == 0x92400000 || op == 0xd2400000 {
+        if end >= 63 { return None; }
+        let mask = std::bit_fields::rotate_right64((1u64<<%(end+1)) -% 1,rot);
+        if op == 0xd2400000 {
+            let x = value(&s,n)?;
+            s.regs[d] = constant((x^mask) as u128);
+        } else {
+            let mut bits = [1u32;128];
+            for i in 0usize..64 {
+                if i >= 64 || a[i] == 0 { return None; }
+                if ((mask>>(i as u32))&1) == 1 { bits[i] = a[i]; }
+            }
+            s.regs[d] = bits;
+        }
+    } else { return None; }
+    Some(())
+}
+
+fn integer(s: &mut Cpu, pc: u64, w: u32) -> Option<()> {
+    let d = (w&31) as usize;
+    let n = ((w>>5)&31) as usize;
+    let m = ((w>>16)&31) as usize;
+    let imm = ((w>>10)&4095) as u64;
+    let op = w&0xffc00000;
+    if d >= 32 || n >= 32 || m >= 32 || imm > 4095 { return None; }
+    if op == 0x91000000 || op == 0xd1000000 {
+        let delta = if op == 0x91000000 { imm as i64 } else { -(imm as i64) };
+        let p = offset(base(&s,n)?,delta)?;
+        if d == 31 { return stack(&mut s,p); }
+        s.regs[d] = pointer(p.region,p.off)?;
+    } else if (w&0x9f000000) == 0x90000000 {
+        if d == 31 { return None; }
+        let bits = (((w>>5)&0x7ffff)<<2) | ((w>>29)&3);
+        let p = relative(pc&0xfffffffffffff000,bits as u64,21,12)?;
+        s.regs[d] = constant(p as u128);
+    } else if (w&0xffe0ffe0) == 0xaa0003e0 {
+        let src = s.regs[m];
+        if d == 31 || src[0] == 0 { return None; }
+        s.regs[d] = src;
+    } else if (w&0x7f800000) == 0x52800000 {
+        if d == 31 { return None; }
+        let k = ((w>>21)&3)*16;
+        let x = (((w>>5)&65535) as u64)<<% k;
+        s.regs[d] = constant(x as u128);
+    } else if (w&0x7fc0001f) == 0x7100001f {
+        let a = s.regs[n];
+        let b = constant(imm as u128);
+        compare(&mut s,&a,&b)?;
+    } else if (w&0x7fe0fc1f) == 0x6b00001f {
+        let a = s.regs[n];
+        let b = s.regs[m];
+        compare(&mut s,&a,&b)?;
+    } else if (w&0xffe00000) == 0x8b000000 {
+        let x = value(&s,m)?;
+        let delta = x <<% ((w>>10)&63);
+        let p = address(&s.regs[n])?;
+        if d == 31 || delta > u64::MAX-p.off || (p.region > 5 && p.region != 11) { return None; }
+        s.regs[d] = pointer(p.region,p.off+delta)?;
+    } else if op == 0xf1000000 {
+        if d == 31 { return None; }
+        let a = s.regs[n];
+        let b = constant(imm as u128);
+        compare(&mut s,&a,&b)?;
+        let x = value(&s,n)?;
+        s.regs[d] = constant((x -% imm) as u128);
+    } else { bit_move(&mut s,w,d,n,m)?; }
+    Some(())
+}
+
+fn duplicate(v: &[u32;128]) -> Option<[u32;128]> {
+    let mut data = [1u32;128];
+    let a = transfer(&mut data,0,&v,0,64);
+    let b = transfer(&mut data,64,&v,0,64);
+    if !a || !b { return None; }
+    Some(data)
+}
+
+fn lane_op(op: u32, a: &[u32], b: &[u32]) -> Option<[u32;128]> {
+    if op == 0x4f435400 { return shift(&a,3,true); }
+    if op == 0x6ee04400 {
+        let low = (concrete(&b)?&255) as% usize;
+        if low < 128 { return shift(&a,low,true); }
+        if low > 255 { return None; }
+        return shift(&a,256-low,false);
+    }
+    let x = concrete(&a)? as% u64;
+    if op == 0x6ee0b800 { return Some(constant((0u64 -% x) as u128)); }
+    let y = concrete(&b)? as% u64;
+    if op == 0x4e601c00 { return Some(constant((x & (y^u64::MAX)) as u128)); }
+    if op == 0x4ee08400 { return Some(constant((x +% y) as u128)); }
+    None
+}
+
+fn table(s: &Cpu, first: usize, indices: usize) -> Option<[u32;128]> {
+    let mut data = [1u32;128];
+    if first >= 32 || indices >= 32 { return None; }
+    for j in 0usize..16 {
+        if j >= 16 || first >= 32 || indices >= 32 { return None; }
+        let v = s.regs[32+indices];
+        let i = concrete(&v[j*8..j*8+8])? as% usize;
+        if i < 64 {
+            let r = 32+(first+i/16)%32;
+            if r >= 64 { return None; }
+            let ok = transfer(&mut data,8*j,&s.regs[r],8*(i%16),8);
+            if !ok { return None; }
+        }
+    }
+    Some(data)
+}
+
+fn vector(s: &mut Cpu, image: &[u8], view: &Image, w: u32) -> Option<()> {
+    let d = (w&31) as usize;
+    let n = ((w>>5)&31) as usize;
+    let m = ((w>>16)&31) as usize;
+    if d >= 32 || n >= 32 || m >= 32 { return None; }
+    let fixed = w&0xfffffc00;
+    let pair = w&0xffe0fc00;
+    if (w&0xffffffe0) == 0x6f00e400 {
+        s.regs[32+d] = constant(0);
+    } else if (w&0xbff8fc00) == 0x0f00e400 && s.fixture {
+        let byte = ((((w>>16)&7)<<5) | ((w>>5)&31)) as u128;
+        let mut value = 0u128;
+        let size = if (w&0x40000000) != 0 { 16usize } else { 8usize };
+        for i in 0usize..size { value = (value<<%8) | byte; }
+        s.regs[32+d] = constant(value);
+    } else if s.fixture { return None; }
+    else if fixed == 0x4e080c00 {
+        let v = duplicate(&s.regs[n])?;
+        s.regs[32+d] = v;
+    } else if fixed == 0x4d40cc00 || fixed == 0x4ddfcc00 {
+        let a = address(&s.regs[n])?;
+        let v = read(&mut s,&image,&view,a,8)?;
+        s.regs[32+d] = duplicate(&v)?;
+        if fixed == 0x4ddfcc00 {
+            let next = offset(a,8)?;
+            s.regs[n] = pointer(next.region,next.off)?;
+        }
+    } else if pair == 0x4e006000 {
+        let result_bits = table(&s,n,m)?;
+        s.regs[32+d] = result_bits;
+    } else if (w&0xffe0ffe0) == 0x2a2003e0 {
+        let v = value(&s,m)?;
+        s.regs[d] = constant(((v^u64::MAX)&0xffffffff) as u128);
+    } else if pair == 0x9ac02400 {
+        let k = value(&s,m)?%64;
+        let src = s.regs[n];
+        let v = shift(&src[0..64],k as usize,false)?;
+        s.regs[d] = v;
+    } else {
+        let op = if fixed == 0x4f435400 || fixed == 0x6ee0b800 { fixed } else { pair };
+        let mut data = [1u32;128];
+        for lane in 0usize..2 {
+            if lane >= 2 || n >= 32 || m >= 32 { return None; }
+            let at = lane*64;
+            let a = s.regs[32+n];
+            let b = s.regs[32+m];
+            let v = lane_op(op,&a[at..at+64],&b[at..at+64])?;
+            let ok = transfer(&mut data,at,&v,0,64);
+            if !ok { return None; }
+        }
+        s.regs[32+d] = data;
+    }
+    Some(())
+}
+
+// Context fields and compression results occupy disjoint label ranges.
+// Each byte includes all eight ordered bit origins.
+struct Final {
+    tag: usize,
+    residue: usize,
+    valid: bool,
+    length: usize,
+    compressions: usize,
+}
+
+fn length(width: usize, tag: usize) -> Option<usize> {
+    if width == 64 && tag == 0 { return Some(32); }
+    if width != 128 || tag >= 4 { return None; }
+    let lengths = [48usize,64,28,32];
+    Some(lengths[tag])
+}
+
+fn labels(s: &mut Cpu, region: usize, off: usize, n: usize, id: u32) -> Option<()> {
+    let pos = position(&s,Address { region: region, off: off as u64 },n)?;
+    if n > 4096 || pos > 40960 || 8*n > 40960-pos || id > 0x1ffefff { return None; }
+    for j in 0usize..n {
+        if j >= 4096 || id > 0x1ffefff || pos > 40960 { return None; }
+        let b = symbol(id+(j as u32),8)?;
+        let ok = transfer(&mut s.cells,pos+8*j,&b,0,8);
+        if !ok { return None; }
+    }
+    Some(())
+}
+
+fn prepare_final(s: &mut Cpu, width: usize, f: &Final) -> Option<()> {
+    let wide = width == 128;
+    if (width != 64 && !wide) || f.residue >= width || f.length < 1 || f.length > 64 { return None; }
+    let skip = if wide { 8usize } else { 0usize };
+    let low = if wide { 200usize } else { 96usize };
+    s.sizes[2] = if wide { 216usize } else { 104usize };
+    s.sizes[3] = f.length;
+    s.regs[0] = pointer(2,0)?;
+    let output = pointer(3,0)?;
+    labels(&mut s,2,skip,width/2,1000)?;
+    labels(&mut s,2,skip+width/2,width,1100)?;
+    labels(&mut s,3,0,f.length,1400)?;
+    let mut counter = symbol(1500,64)?;
+    if f.valid {
+        let bits = constant(f.residue as u128);
+        let ok = transfer(&mut counter,0,&bits,0,if wide { 7usize } else { 6usize });
+        if !ok { return None; }
+    }
+    init(&mut s,2,low,&counter[0..64])?;
+    if wide {
+        let tag = constant(f.tag as u128);
+        let high = symbol(1501,64)?;
+        init(&mut s,2,0,&tag[0..32])?;
+        labels(&mut s,2,4,4,1300)?;
+        init(&mut s,2,208,&high[0..64])?;
+        s.sizes[4] = 16;
+        let cap = if f.valid { constant(f.length as u128) } else { pointer(10,f.length as u64)? };
+        init(&mut s,4,0,&output[0..64])?;
+        init(&mut s,4,8,&cap[0..64])?;
+        s.regs[1] = pointer(4,0)?;
+        if !f.valid { s.sizes[3] = 0; }
+    } else {
+        if !f.valid { return None; }
+        s.regs[8] = output;
+    }
+    Some(())
+}
+
+fn two_blocks(width: usize, residue: usize) -> bool {
+    (width == 128 && residue >= 112) || (width == 64 && residue >= 56)
+}
+
+// Expected block bits are read directly from the immutable context.
+// In the last 8 or 16 bytes the big-endian bit count is the original
+// little-endian byte count shifted three bits to the left.
+fn block(s: &Cpu, pos: usize, width: usize, f: &Final) -> Option<()> {
+    if (width != 64 && width != 128) || pos > 40960 || 8*width > 40960-pos { return None; }
+    let src = if width == 128 { 32768usize+72*8 } else { 32768usize+32*8 };
+    let counter = if width == 128 { 32768usize+200*8 } else { 32768usize+96*8 };
+    let bound = if width == 128 { 112usize } else { 56usize };
+    let last = !two_blocks(width,f.residue) || f.compressions != 0;
+    for byte in 0usize..width {
+        if byte >= 128 || byte >= width { return None; }
+        for bit in 0usize..8 {
+            if bit >= 8 || byte >= 128 || byte >= width || width > 128 || pos > 40960 { return None; }
+            let lane = byte*8+bit;
+            if lane >= 40960-pos || src > 39936 || counter > 39936 { return None; }
+            let mut expected = 1u32;
+            if last && byte >= bound {
+                let k = (width-1-byte)*8+bit;
+                if k >= 3 {
+                    if k >= 1024 { return None; }
+                    expected = s.cells[counter+k-3];
+                }
+            } else if f.compressions == 0 {
+                if byte < f.residue { expected = s.cells[src+lane]; }
+                else if byte == f.residue && bit == 7 { expected = 2; }
+            }
+            if s.cells[pos+lane] != expected { return None; }
+        }
+    }
+    Some(())
+}
+
+fn compressor(s: &mut Cpu, f: &mut Final, width: usize, state: Address, input: Address) -> Option<()> {
+    if !f.valid || f.compressions > 1 || state.region != 1 || input.region != 1 ||
+       (width != 64 && width != 128) { return None; }
+    let start = position(&s,state,width/2)?;
+    let data = position(&s,input,width)?;
+    if start > 40960 || data > 40960 || (start+width*4 > data && data+width*8 > start) { return None; }
+    let initial = if f.compressions == 0 { 1000u32 } else { 2000u32 };
+    for i in 0usize..width/2 {
+        if i >= 64 || start > 40960 || initial > 2000 { return None; }
+        let pos = start+8*i;
+        if pos > 40952 || identity(&s.cells[pos..pos+8])? != initial+(i as u32) { return None; }
+    }
+    block(&s,data,width,&f)?;
+    let id = if f.compressions == 0 { 2000u32 } else { 2100u32 };
+    labels(&mut s,1,state.off as usize,width/2,id)?;
+    if f.compressions > 1 { return None; }
+    f.compressions = f.compressions+1;
+    Some(())
+}

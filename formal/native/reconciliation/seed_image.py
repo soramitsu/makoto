@@ -220,7 +220,7 @@ def constants(table):
 
 def check(run: Path) -> dict:
     previous = capture.check(run)
-    image = capture.driver.arm.Image(run / "measure")
+    image = capture.arm.Image(run / "measure")
     require(sha256(image.data).hexdigest() == previous["files"]["measure"], "changed generator image")
     main, body = capture._code(image, "_4main4main")
     require(main == previous["main"]["start"] and START < END and
@@ -280,7 +280,7 @@ def controls(run: Path) -> list[str]:
         changed[index] = word
         reject(label, decode, changed, reason)
 
-    image = capture.driver.arm.Image(run / "measure")
+    image = capture.arm.Image(run / "measure")
     require(sha256(image.data).hexdigest() == record["image_sha256"], "changed generator image")
     constants(_table(image))
     section = image._section("__TEXT", "__const")

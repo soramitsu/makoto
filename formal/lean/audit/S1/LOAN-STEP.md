@@ -87,7 +87,7 @@ assurance stage stays S0.
 
 ## Reproduction
 
-Use Python 3.12 and Kamotsu from this checkout, with `prior` the extracted
+Use Bash and Kamotsu from this checkout, with `prior` the extracted
 Sail qualification, `s` the dispatch qualification's `s1` directory,
 `evidence` the base containing the four reports and `work` an existing
 scratch directory. The offline check regenerates all inputs and
@@ -96,7 +96,7 @@ checks the pinned report without Lean execution.
 ```sh
 x=formal/lean/audit/S1
 run_step_check() {
-  python3.12 -OBS "$x/loan_loops_receipt.py" --stage step \
+  bash "$x/loan_loops_receipt.sh" --stage step \
     --bundle "$prior/s1" --dispatch "$s" \
     --loops "$evidence/recognized-loops" --release "$evidence/recognized-release" \
     --combined "$evidence/recognized-combined" "$@"

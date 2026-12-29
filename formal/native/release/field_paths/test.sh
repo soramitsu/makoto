@@ -63,6 +63,46 @@ while IFS= read -r name; do
 done < cases
 echo 'Matched 48 cases and 23 paths, rejected 48 changed costs, three dependency changes and three wrapper edits'
 
+# This independent trace is from a later signed library. The relative
+# displacements of its three copy and field calls differ from those above.
+"$bin" cases > classes
+test "$(digest classes)" = 3add4d61aa1d7733de2966e35fa9e2c38270f543f2f29637a7410e02806f11e8
+jq -jr .partition "$here/observations.json" > partition
+cmp "$here/partition.lean.inc" partition
+jq -c .guards "$here/effects.json" > guards
+"$bin" guards guards > goals
+test "$(digest goals)" = ee11549662dbf1127cfed7d335cab52f5b80479ab406fc4bfed269c68ae48e50
+for name in payload wrapper seal; do
+    jq -r ".$name" "$here/effects.json" | xxd -r -p > "signed-$name"
+done
+jq -c .facts "$here/effects.json" > facts
+edits() { "$bin" edits "$1" signed-payload signed-wrapper signed-seal; }
+edits facts > changes
+test "$(digest changes)" = 1ceedc9cfc2cd67c7b826cdeb5bfef39347dc5111bac96ca83d7d6caba2e9ba7
+printf '[true,true,true,true,true,true,true,true,true]' > outcomes
+"$bin" rejected outcomes > labels
+test "$(digest labels)" = e19558efc2604cda35a1d4c1847d495b3b134252a8cd0b96d59ad5fca379f9af
+refuse() {
+    if "$@" > out 2> error || [ -s out ]; then
+        echo "Unexpected acceptance of $*" >&2
+        exit 1
+    fi
+    grep -qx 'invalid field progress inputs' error
+}
+for edit in '.[1:48]' 'reverse' '.[0][3]=[]' '.[3][0]=2' '.[5][1]=4' '.[7][2]="order"'; do
+    jq "$edit" guards > changed
+    refuse "$bin" guards changed
+done
+for edit in '.[0]+=4' '.[1][2][1]="_other"' '.[1][3][0]+=4' '.[2][1]=1' '.[2][2]=4' '.[3]-=1' '.[4]+=1'; do
+    jq "$edit" facts > changed
+    refuse edits changed
+done
+for i in 0 1 2 3 4 5 6 7 8; do
+    jq ".[$i]=false" outcomes > changed
+    refuse "$bin" rejected changed
+done
+echo 'Matched 24 field lemmas and nine edits, rejected 13 stale observations and nine accepted edits'
+
 if [ "${FIELD_CHECK_LEAN:-0}" = 1 ]; then
     cp "$here/../../Flow.lean" Flow.lean
     cp "$here/../ControlBounds.lean.inc" ControlBounds.lean

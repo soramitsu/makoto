@@ -75,7 +75,7 @@ compare the saved report and reconstructed inputs without running Lean.
 ```sh
 x=formal/lean/audit/S1
 run_counter_rules() {
-  python3.12 -OBS "$x/loan_recognize.py" --rules --bundle "$prior/s1" --dispatch "$s" "$@"
+  bash "$x/loan_recognize.sh" --rules --bundle "$prior/s1" --dispatch "$s" "$@"
 }
 run_counter_rules --archive "$s/canonical-rules"
 ```

@@ -1,9 +1,10 @@
 # Lean proof archive identity
 
 The [Makoto checker](src/main.mkt) reconstructs the import graph from
-Lean's own dependency listings. The [host](../../core_binding.py) resolves
-filesystem paths, runs `lean --deps` with the original search order,
-reads and hashes each requested source and compiled object, and rebuilds
+Lean's own dependency listings. The [process adapter](resolve.sh) resolves
+filesystem paths and runs `lean --deps` in the requested search order.
+Makoto records the dependencies and hashes each source and compiled
+object. The [in-memory callers](../../core_binding.py) also rebuild
 project support modules with Lake's setup when available.
 
 `probe` emits a sorted, duplicate-free set of Lean imports for the seed
@@ -27,7 +28,9 @@ archive, use an output directory from the [direct stack stage](../link_marks/REA
 and the Lean version pinned in `formal/lean`.
 
 ```sh
-sh formal/native/release/module_identity/test.sh
+MODULE_IDENTITY_CHECK_LEAN=1 sh formal/native/release/module_identity/test.sh
+bash formal/native/release/module_identity/resolve.sh -I "$work/direct" \
+  -I formal/lean/.lake/build/lib/lean -- "$work/direct"/*.olean
 PYTHONPATH=formal/native python3 -B - "$work/direct" <<'PY'
 from pathlib import Path
 import sys

@@ -1,0 +1,125 @@
+use scalar::Binder;
+use scalar::term;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::bytes::find;
+use std::byte_fields::line;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::template::render_one;
+use std::template::render_three;
+
+fn required(block: &[u8], p: usize, expected: &[u8], prefix: bool) -> Option<usize> {
+    let s = line(&block,p)?;
+    if s.start > s.end || s.end > block.len() { return None; }
+    if prefix {
+        if !starts_with(&block[s.start..s.end],&expected) { return None; }
+    } else if !equal(&block[s.start..s.end],&expected) { return None; }
+    Some(s.next)
+}
+
+fn declaration(defs: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut start = defs.len();
+    let mut end = defs.len();
+    let mut p = 0usize;
+    while p < defs.len()
+        decreases defs.len()-p
+    {
+        let stop = find(&defs,b"\n\n",p);
+        if p > stop || stop > defs.len() { return None; }
+        if starts_with(&defs[p..stop],b"def m_payload.sf_groups ") {
+            if start < defs.len() { return None; }
+            start = p;
+            end = stop;
+        }
+        if stop == defs.len() { p = stop; }
+        else {
+            if defs.len()-stop < 2 { return None; }
+            p = stop+2;
+        }
+    }
+    if start >= end || end > defs.len() { return None; }
+    let block = copy(&defs[start..end])?;
+    let b = required(&block,0,b"def m_payload.sf_groups (x0_value : Int) : Int :=",false)?;
+    let c = required(&block,b,b"  if ",true)?;
+    let e = required(&block,c,b"termination_by (x0_value + (1 : Int)).toNat",false)?;
+    let stop = required(&block,e,b"decreasing_by makoto_decreasing",false)?;
+    if stop != block.len() { return None; }
+    Some(block)
+}
+
+fn goal_count(d: &[u8], expected: &[u8]) -> Option<usize> uses alloc {
+    let rows = array_offsets(&d,field(&d,0,b"statements"))?;
+    let mut found = false;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() || count(&d,rows[i])? != 2 { return None; }
+        let name = string(&d,item(&d,rows[i],0))?;
+        if equal(&name,b"payload::groups#d.termination.1") {
+            let text = string(&d,item(&d,rows[i],1))?;
+            if found || !equal(&text,&expected) { return None; }
+            found = true;
+        }
+    }
+    if !found { return None; }
+    Some(rows.len())
+}
+
+fn tag(d: &[u8], p: usize, i: usize, word: &[u8]) -> bool uses alloc {
+    match string(&d,item(&d,p,i)) { Some(s) => equal(&s,&word), None => false, }
+}
+
+fn binder(d: &[u8], selected: usize) -> Option<u64> uses alloc {
+    let names = field(&d,selected,b"names");
+    let spellings = field(&d,selected,b"spellings");
+    let binders = field(&d,selected,b"binders");
+    let first = item(&d,binders,0);
+    if count(&d,names)? != 1 || !tag(&d,names,0,b"x0_value") || count(&d,spellings)? != 1
+        || !tag(&d,spellings,0,b"x0_value") || count(&d,binders)? != 1 || count(&d,first)? != 2
+        || !tag(&d,first,1,b"Int") { return None; }
+    unsigned(&d,item(&d,first,0))
+}
+
+fn infix(d: &[u8], p: usize, op: &[u8]) -> bool uses alloc {
+    if !tag(&d,p,0,b"Infix") || !tag(&d,p,1,&op) { return false; }
+    match count(&d,p) { Some(n) => n == 4, None => false, }
+}
+
+pub fn derive(raw: &[u8], template: &[u8]) -> Option<Model> {
+    if raw.len() == 0 || template.len() == 0 { return None; }
+    let d = std::json_text::compact(&raw)?;
+    let selected = field(&d,0,b"selected");
+    let statement = string(&d,field(&d,selected,b"statement"))?;
+    let goals = goal_count(&d,&statement)?;
+    if goals == 0 { return None; }
+    let id = binder(&d,selected)?;
+    let names = [Binder { id:id, name:copy(b"x0_value")? }];
+    let premises = field(&d,selected,b"rawPremises");
+    let branch = item(&d,premises,1);
+    if unsigned(&d,field(&d,selected,b"premises"))? != 2 || count(&d,premises)? != 2
+        || count(&d,branch)? != 2 || !tag(&d,branch,0,b"Not") { return None; }
+    let claim = field(&d,selected,b"claim");
+    let bound = item(&d,claim,3);
+    if !infix(&d,claim,b"And") || !infix(&d,bound,b"Lt") { return None; }
+    let first = term(&d,item(&d,premises,0),&names)?;
+    let condition = term(&d,item(&d,branch,1),&names)?;
+    let guard = scalar::operand(&condition)?;
+    let conclusion = term(&d,claim,&names)?;
+    let expected = render_three(b"\xe2\x88\x80 (x0_value : Int),\n  (h1 : @0@) \xe2\x86\x92\n  (h2 : \xc2\xac@1@) \xe2\x86\x92\n  @2@",
+        &first.text,&guard,&conclusion.text)?;
+    if !equal(&statement,&expected) { return None; }
+    let argument = term(&d,item(&d,bound,2),&names)?;
+    let definitions = string(&d,field(&d,0,b"definitions"))?;
+    let decl = declaration(&definitions)?;
+    let negated = render_one(b"(.unary .notP @0@)",&condition.lean)?;
+    let keys = [copy(b"DEFINITION")?,copy(b"ID")?,copy(b"DOMAIN")?,copy(b"BRANCH")?,
+        copy(b"ARGUMENT")?,copy(b"CLAIM")?,copy(b"STATEMENT")?];
+    let values = [decl,std::decimal::digits(id)?,copy(&first.lean)?,negated,
+        copy(&argument.lean)?,copy(&conclusion.lean)?,expected];
+    let source = std::template::render_named(&template,&keys,&values)?;
+    Some(Model { source:source, count:goals })
+}

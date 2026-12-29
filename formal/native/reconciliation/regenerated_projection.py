@@ -7,23 +7,21 @@ from pathlib import Path
 import re
 
 if __package__:
-    from . import regenerated_census as census, regenerated_program as program, translation_flow, emulator_callbacks, translation_context, regenerated_recorder, regenerated_stream, branch_profile
+    from . import regenerated_program as program, translation_flow, emulator_callbacks, translation_context, branch_profile
     from . import branch_guards, translation_registers
     from . import regenerated_tokens as tokens, branch_operands as operands
 else:
-    import regenerated_census as census
     import regenerated_program as program
     import translation_flow
     import emulator_callbacks
     import translation_context
-    import regenerated_recorder
-    import regenerated_stream
     import branch_profile
     import branch_guards
     import translation_registers
     import regenerated_tokens as tokens
     import branch_operands as operands
 
+census = tokens
 pin = census.pin
 bp = census.branch_project
 check, digest, canonical = pin.check, operands.digest, operands.canonical
@@ -147,8 +145,9 @@ def extract(args):
                   prior=old_projection, profiles=[profile_a, profile_b], before=original["revision"],
                   after=fresh["revision"], old_sha256=digest(archive), new_sha256=digest(current),
                   reset_owner=before, groups=groups, observation_sha256=pin.OBSERVATIONS)
-    report["protocol"] = regenerated_stream.inputs(args.step_inputs)
-    report["recorder"] = regenerated_recorder.extract(archive, current)
+    report["protocol"] = tokens.callback("inputs",paths=[args.step_inputs])
+    report["recorder"] = tokens.callback("extract",(tokens.HERE/"regenerated_run.h").read_bytes(),
+                                         archive,current)
     report["bindings"] = definitions(reached, archive, current, inputs["definitions"])
     report["recording"] = recording(archive, current, old_parts["src/v8_base.sail"],
                                     new_parts["src/v8_base.sail"])
@@ -206,8 +205,8 @@ def verify_observations(record, coverage):
     check(record["sail"] == record["generated"] and record["sail"]["hint"] and
           record["sail"]["reset"] and not record["prior"]["hint"] and not record["prior"]["reset"],
           "mismatched profiles")
-    regenerated_recorder.witness(record["recorder"])
-    regenerated_stream.checked(record["protocol"])
+    tokens.recorder_witness(record["recorder"])
+    tokens.protocol(record["protocol"])
     branch_profile.witness(record["profile_paths"])
     branch_guards.witness(record["profile_guards"])
     translation_registers.witness(record["registers"], record["context"])

@@ -1,0 +1,237 @@
+use std::byte_writer::writer;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::json::field;
+use std::json::count;
+use std::json::item;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::template::render_one;
+use std::template::render_two;
+use scalar::Binder;
+use scalar::length_term;
+
+struct Index {
+    id: u64,
+    numeral: usize,
+    guard: bool,
+}
+
+struct Fact {
+    id: u64,
+    numeral: usize,
+    minimum: bool,
+    reversed: bool,
+}
+
+struct Frame {
+    names: Vec<Binder>,
+    selected: usize,
+    other: u64,
+    premises: usize,
+}
+
+pub fn column(d: &[u8], p: usize) -> Option<u64> {
+    if p >= d.len() || count(&d,p)? != 3 || !is_value(&d,item(&d,p,0),b"\"App\"")
+        || !is_value(&d,item(&d,p,1),b"[\"Const\",\"Makoto.Seq.len\"]") { return None; }
+    let args = item(&d,p,2);
+    let x = item(&d,args,0);
+    if count(&d,args)? != 1 || count(&d,x)? != 2 || !is_value(&d,item(&d,x,0),b"\"Var\"") { return None; }
+    unsigned(&d,item(&d,x,1))
+}
+
+fn infix(d: &[u8], p: usize, op: &[u8]) -> bool {
+    is_value(&d,item(&d,p,0),b"\"Infix\"") && is_value(&d,item(&d,p,1),&op)
+        && count(&d,p) == Some(4)
+}
+
+fn numeral(d: &[u8], p: usize) -> Option<usize> {
+    if count(&d,p)? != 2 || !is_value(&d,item(&d,p,0),b"\"Int\"") { return None; }
+    Some(item(&d,p,1))
+}
+
+fn index(d: &[u8], p: usize) -> Option<Index> uses alloc {
+    let guard = infix(&d,p,b"\"And\"");
+    let upper = if guard { item(&d,p,3) } else { p };
+    if !infix(&d,upper,b"\"Lt\"") { return None; }
+    let value = item(&d,upper,2);
+    if guard {
+        let lower = item(&d,p,2);
+        if !infix(&d,lower,b"\"Le\"") || !is_value(&d,item(&d,lower,2),b"[\"Int\",\"0\"]")
+            || !std::json_value::same(&d,item(&d,lower,3),value) { return None; }
+    }
+    Some(Index { id:column(&d,item(&d,upper,3))?, numeral:numeral(&d,value)?, guard:guard })
+}
+
+fn fact(d: &[u8], p: usize) -> Option<Fact> uses alloc {
+    let left = item(&d,p,2);
+    let right = item(&d,p,3);
+    if infix(&d,p,b"\"Le\"") {
+        return Some(Fact { id:column(&d,right)?, numeral:numeral(&d,left)?, minimum:true, reversed:true });
+    }
+    let minimum = infix(&d,p,b"\"Ge\"");
+    if !minimum && !infix(&d,p,b"\"Eq\"") { return None; }
+    Some(Fact { id:column(&d,left)?, numeral:numeral(&d,right)?, minimum:minimum, reversed:false })
+}
+
+fn integer(d: &[u8], p: usize) -> Option<Vec<u8>> uses alloc {
+    let n = string(&d,p)?;
+    if !std::decimal::is_canonical_integer(&n) { return None; }
+    Some(n)
+}
+
+fn push(names: &mut Vec<Binder>, id: u64, name: Vec<u8>) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut names,1);
+    if !room { return None; }
+    vec_push(&mut names,Binder { id:id, name:name });
+    Some(())
+}
+
+fn frame(d: &[u8], src: usize, selected: u64) -> Option<Option<Frame>> uses alloc {
+    let labels = array_offsets(&d,field(&d,src,b"names"))?;
+    let declarations = array_offsets(&d,field(&d,src,b"binders"))?;
+    if labels.len() != declarations.len() { return None; }
+    let mut names: Vec<Binder> = vec_new();
+    let mut found = labels.len();
+    let mut max = 0u64;
+    let mut other = selected;
+    for i in 0usize..labels.len() {
+        if i >= labels.len() || i >= declarations.len() { return None; }
+        let p = declarations[i];
+        if count(&d,p)? != 2 { return None; }
+        let id = unsigned(&d,item(&d,p,0))?;
+        let carrier = string(&d,item(&d,p,1))?;
+        let name = string(&d,labels[i])?;
+        for j in 0usize..names.len() {
+            if j >= names.len() || names[j].id == id { return None; }
+        }
+        if id > max { max = id; }
+        if starts_with(&carrier,b"List ") {
+            if id == selected { found = i; }
+            else if other == selected { other = id; }
+        }
+        push(&mut names,id,name)?;
+    }
+    if found >= labels.len() { return Some(None); }
+    if other == selected {
+        if max == 18446744073709551615 { return None; }
+        other = max+1;
+        push(&mut names,other,copy(b"unused")?)?;
+    }
+    let n = unsigned(&d,field(&d,src,b"premises"))?;
+    if n > d.len() as u64 { return None; }
+    Some(Some(Frame { names:names, selected:found, other:other, premises:n as usize }))
+}
+
+fn location(d: &[u8], row: usize, premises: usize) -> Option<Vec<u8>> uses alloc {
+    let pos = unsigned(&d,item(&d,row,0))?;
+    if pos >= premises as u64 || pos == 18446744073709551615 { return None; }
+    let mut out = writer();
+    put(&mut out,b"h");
+    number(&mut out,pos+1);
+    let path = array_offsets(&d,item(&d,row,1))?;
+    for i in 0usize..path.len() {
+        if i >= path.len() { return None; }
+        let direction = unsigned(&d,path[i])?;
+        if direction > 1 { return None; }
+        if direction == 0 { put(&mut out,b".1"); } else { put(&mut out,b".2"); }
+    }
+    finish(out)
+}
+
+fn arguments(d: &[u8], src: usize, premises: usize) -> Option<Vec<u8>> uses alloc {
+    let names = array_offsets(&d,field(&d,src,b"names"))?;
+    let mut out = writer();
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let name = string(&d,names[i])?;
+        if i > 0 { put(&mut out,b" "); }
+        put(&mut out,&name);
+    }
+    for i in 0usize..premises {
+        put(&mut out,b" h");
+        number(&mut out,(i as u64)+1);
+    }
+    finish(out)
+}
+
+fn length(id: u64) -> Option<Vec<u8>> uses alloc {
+    let n = std::decimal::digits(id)?;
+    render_one(b"[\"App\",[\"Const\",\"Makoto.Seq.len\"],[[\"Var\",@0@]]]",&n)
+}
+
+fn past_end(g: &Index, end: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let len = length(g.id)?;
+    let upper = render_two(b"[\"Infix\",\"Lt\",@0@,@1@]",&end,&len)?;
+    if !g.guard { return Some(upper); }
+    render_two(b"[\"Infix\",\"And\",[\"Infix\",\"Le\",[\"Int\",\"0\"],@0@],@1@]",&end,&upper)
+}
+
+fn other_array(f: &Fact, end: &[u8], id: u64) -> Option<Vec<u8>> uses alloc {
+    let len = length(id)?;
+    if f.reversed { return render_two(b"[\"Infix\",\"Le\",@0@,@1@]",&end,&len); }
+    if f.minimum { return render_two(b"[\"Infix\",\"Ge\",@0@,@1@]",&len,&end); }
+    render_two(b"[\"Infix\",\"Eq\",@0@,@1@]",&len,&end)
+}
+
+fn last_line(statement: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut p = 0usize;
+    for i in 0usize..statement.len() {
+        if statement[i] == 10 { p = i+1; }
+    }
+    if p >= statement.len() { return None; }
+    std::unicode::trim(&statement[p..statement.len()])
+}
+
+pub fn select(d: &[u8], src: usize, statement: &[u8]) -> Option<Option<Case>> {
+    if src >= d.len() { return None; }
+    let p = field(&d,src,b"claim");
+    if p >= d.len() { return None; }
+    let g = match index(&d,p) { Some(v) => v, None => { return Some(None); }, };
+    let numeral = integer(&d,g.numeral)?;
+    if g.guard && starts_with(&numeral,b"-") { return Some(None); }
+    let value = std::signed_decimal::parse_integer(&numeral)?;
+    let env = match frame(&d,src,g.id)? { Some(v) => v, None => { return Some(None); }, };
+    if env.selected >= env.names.len() { return None; }
+    let binder = copy(&env.names[env.selected].name)?;
+    let claim = length_term(&d,p,&env.names)?;
+    let printed = string(&d,field(&d,src,b"statement"))?;
+    let conclusion = last_line(&statement)?;
+    if !equal(&printed,&statement) || !equal(&conclusion,&claim.text) { return None; }
+    let rows = array_offsets(&d,field(&d,src,b"conjuncts"))?;
+    // Prefer the exact-length fact, even when a lower bound precedes it.
+    for pass in 0usize..2 {
+        for i in 0usize..rows.len() {
+            if i >= rows.len() || count(&d,rows[i])? != 3 { return None; }
+            let pos = item(&d,rows[i],2);
+            match fact(&d,pos) {
+                None => {},
+                Some(f) => {
+                    let n = integer(&d,f.numeral)?;
+                    let bound = std::signed_decimal::parse_integer(&n)?;
+                    if f.id == g.id && f.minimum == (pass == 1) && value < bound {
+                        let end = render_one(b"[\"Int\",\"@0@\"]",&n)?;
+                        let bad = past_end(&g,&end)?;
+                        let wrong = other_array(&f,&end,env.other)?;
+                        let changed = length_term(&bad,0,&env.names)?;
+                        let other = length_term(&wrong,0,&env.names)?;
+                        let actual = length_term(&d,pos,&env.names)?;
+                        let path = location(&d,rows[i],env.premises)?;
+                        let args = arguments(&d,src,env.premises)?;
+                        return Some(Some(Case { binder:copy(&binder)?, count:n,
+                            minimum:f.minimum, changed:copy(&changed.lean)?, wrong:copy(&other.lean)?,
+                            guard:g.guard, hypothesis:path, fact:copy(&actual.lean)?,
+                            claim:copy(&claim.lean)?, arguments:args }));
+                    }
+                },
+            }
+        }
+    }
+    Some(None)
+}

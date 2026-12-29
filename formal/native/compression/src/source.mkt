@@ -1,0 +1,385 @@
+// Execute only the fixed-array Core fragment used by the two compressors.
+// Values in local slots and array cells are node IDs, never physical pointers.
+use term::make;
+use term::value;
+use std::bytes::equal;
+use std::json::field;
+use std::json::is_value;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::json_value::member_offsets;
+use std::json_value::array_offsets;
+
+struct Machine {
+    bits: u64,
+    regs: [usize;256],
+    heap: Vec<Vec<usize>>,
+    rows: Vec<[u64;3]>,
+}
+
+fn variant(d: &[u8], at: usize) -> Option<usize> uses alloc {
+    let keys = member_offsets(&d,at)?;
+    if keys.len() != 1 { return None; }
+    Some(keys[0].value)
+}
+
+fn local(d: &[u8], at: usize, key: &[u8]) -> Option<usize> uses alloc {
+    let index = unsigned(&d,field(&d,at,&key))?;
+    if index >= 256 { return None; }
+    Some(index as usize)
+}
+
+fn operand(m: &mut Machine, d: &[u8], pos: usize) -> Option<usize> uses alloc {
+    let arg = variant(&d,pos)?;
+    if field(&d,pos,b"Const") == arg {
+        let num = field(&d,field(&d,arg,b"Int"),b"value");
+        let text = string(&d,num)?;
+        let x = std::decimal::parse_u64(&text)?;
+        let id = make(&mut m.rows,0,x,0)?;
+        return Some(id);
+    }
+    if field(&d,pos,b"Copy") != arg && field(&d,pos,b"Move") != arg { return None; }
+    let r = unsigned(&d,arg)? as usize;
+    if r >= 256 || m.regs[r] >= m.rows.len() { return None; }
+    Some(m.regs[r])
+}
+
+fn binary(m: &mut Machine, op: &[u8], x: usize, y: usize) -> Option<usize> uses alloc,io {
+    let shift = equal(&op,b"Shl") || equal(&op,b"ShlWrap");
+    if shift || equal(&op,b"Shr") {
+        let count = value(&m.rows,y)?;
+        if count >= m.bits { eprint_bytes(b"out of range shift\n"); return None; }
+        let id = make(&mut m.rows,if shift { 3 } else { 4 },x as u64,count)?;
+        return Some(id);
+    }
+    let tag = if equal(&op,b"AddWrap") { 5u64 }
+        else if equal(&op,b"BitOr") { 6u64 }
+        else if equal(&op,b"BitXor") { 7u64 }
+        else if equal(&op,b"BitAnd") { 8u64 } else { 0u64 };
+    if tag != 0 {
+        let id = make(&mut m.rows,tag,x as u64,y as u64)?;
+        return Some(id);
+    }
+    let a = value(&m.rows,x)?;
+    let b = value(&m.rows,y)?;
+    if equal(&op,b"Lt") {
+        let id = make(&mut m.rows,9,if a < b { 1 } else { 0 },0)?;
+        return Some(id);
+    }
+    let n = if equal(&op,b"Add") && a <= u64::MAX-b { a+b }
+        else if equal(&op,b"Sub") && b <= a { a-b }
+        else if equal(&op,b"Div") && b != 0 { a/b }
+        else if equal(&op,b"Mul") && (a as u128)*(b as u128) <= u64::MAX as u128 {
+            ((a as u128)*(b as u128)) as u64
+        } else { eprint_bytes(b"Core checked arithmetic fault\n"); return None; };
+    let id = make(&mut m.rows,0,n,0)?;
+    Some(id)
+}
+
+fn array(m: &mut Machine, data: Vec<usize>) -> Option<usize> uses alloc {
+    if data.len() > 256 || m.heap.len() >= 256 { return None; }
+    let id = make(&mut m.rows,10,m.heap.len() as u64,0)?;
+    let room = vec_try_reserve(&mut m.heap,1);
+    if !room { return None; }
+    vec_push(&mut m.heap,data);
+    Some(id)
+}
+
+fn vector(m: &Machine, r: usize) -> Option<usize> {
+    if r >= 256 { return None; }
+    let id = m.regs[r];
+    if id >= m.rows.len() { return None; }
+    let node = m.rows[id];
+    if node[0] != 10 { return None; }
+    Some(node[1] as usize)
+}
+
+fn place(m: &Machine, d: &[u8], at: usize) -> Option<[usize;2]> uses alloc {
+    let row = local(&d,at,b"local")?;
+    let path = array_offsets(&d,field(&d,at,b"proj"))?;
+    if path.len() == 0 { return Some([row,usize::MAX]); }
+    if path.len() != 1 { return None; }
+    let r = local(&d,path[0],b"Index")?;
+    if r >= 256 { return None; }
+    let ix = value(&m.rows,m.regs[r])? as usize;
+    let vec = vector(&m,row)?;
+    if vec >= m.heap.len() || ix >= m.heap[vec].len() { return None; }
+    Some([vec,ix])
+}
+
+fn rhs(m: &mut Machine, d: &[u8], pos: usize) -> Option<usize> uses alloc,io {
+    let arg = variant(&d,pos)?;
+    if field(&d,pos,b"Binary") == arg {
+        let left = operand(&mut m,&d,field(&d,arg,b"lhs"))?;
+        let right = operand(&mut m,&d,field(&d,arg,b"rhs"))?;
+        let op = string(&d,field(&d,arg,b"op"))?;
+        let id = binary(&mut m,&op,left,right)?;
+        return Some(id);
+    }
+    if field(&d,pos,b"Load") == arg {
+        let ix = place(&m,&d,arg)?;
+        let r = ix[0];
+        if ix[1] == usize::MAX && r < 256 { return Some(m.regs[r]); }
+        if r >= m.heap.len() || ix[1] >= m.heap[r].len() { return None; }
+        return Some(m.heap[r][ix[1]]);
+    }
+    if field(&d,pos,b"Use") == arg {
+        let id = operand(&mut m,&d,arg)?;
+        return Some(id);
+    }
+    if field(&d,pos,b"Cast") == arg {
+        let to = field(&d,arg,b"to");
+        if !is_value(&d,field(&d,arg,b"wrapping"),b"false") ||
+            (m.bits == 32 && !is_value(&d,to,b"\"U32\"")) ||
+            (m.bits == 64 && !is_value(&d,to,b"\"U64\"")) {
+            eprint_bytes(b"unmodeled cast\n");
+            return None;
+        }
+        let id = operand(&mut m,&d,field(&d,arg,b"arg"))?;
+        return Some(id);
+    }
+    if field(&d,pos,b"Unary") == arg {
+        if !is_value(&d,field(&d,arg,b"op"),b"\"BitNot\"") { return None; }
+        let id = operand(&mut m,&d,field(&d,arg,b"arg"))?;
+        let node = make(&mut m.rows,2,id as u64,0)?;
+        return Some(node);
+    }
+    let mut data: Vec<usize> = vec_new();
+    if field(&d,pos,b"Repeat") == arg {
+        let n = unsigned(&d,field(&d,arg,b"len"))? as usize;
+        if n > 256 { return None; }
+        let v = operand(&mut m,&d,field(&d,arg,b"elem"))?;
+        for i in 0usize..n {
+            let room = vec_try_reserve(&mut data,1);
+            if !room { return None; }
+            vec_push(&mut data,v);
+        }
+    } else if field(&d,pos,b"Array") == arg {
+        let items = array_offsets(&d,arg)?;
+        if items.len() > 256 { return None; }
+        for i in 0usize..items.len() {
+            if i >= items.len() { return None; }
+            let v = operand(&mut m,&d,items[i])?;
+            let room = vec_try_reserve(&mut data,1);
+            if !room { return None; }
+            vec_push(&mut data,v);
+        }
+    } else { return None; }
+    let node = array(&mut m,data)?;
+    Some(node)
+}
+
+fn statements(m: &mut Machine, d: &[u8], fns: &[usize], body: &[usize], depth: usize)
+    -> Option<usize> uses alloc,io
+    decreases depth
+{
+    for i in 0usize..body.len() {
+        if i >= body.len() { return None; }
+        let pos = field(&d,body[i],b"kind");
+        let arg = variant(&d,pos)?;
+        if field(&d,pos,b"Return") == arg {
+            let v = field(&d,arg,b"value");
+            if is_value(&d,v,b"null") { return Some(usize::MAX); }
+            let result_id = operand(&mut m,&d,v)?;
+            return Some(result_id);
+        }
+        if field(&d,pos,b"Assign") == arg {
+            let p = place(&m,&d,field(&d,arg,b"place"))?;
+            let id = operand(&mut m,&d,field(&d,arg,b"src"))?;
+            let r = p[0];
+            let ix = p[1];
+            if ix == usize::MAX {
+                if r >= 256 { return None; }
+                m.regs[r] = id;
+            } else {
+                if r >= m.heap.len() || ix >= m.heap[r].len() { return None; }
+                m.heap[r][ix] = id;
+            }
+        } else {
+            let dst = local(&d,arg,b"dst")?;
+            if dst >= 256 { return None; }
+            if field(&d,pos,b"Let") == arg {
+                let id = rhs(&mut m,&d,field(&d,arg,b"rv"))?;
+                if id >= m.rows.len() { return None; }
+                m.regs[dst] = id;
+            } else if field(&d,pos,b"BoundsCheck") == arg {
+                let id = operand(&mut m,&d,field(&d,arg,b"index"))?;
+                let ix = value(&m.rows,id)?;
+                let p = place(&m,&d,field(&d,arg,b"place"))?;
+                let k = vector(&m,p[0])?;
+                if p[1] != usize::MAX || k >= m.heap.len() || ix >= m.heap[k].len() as u64 {
+                    eprint_bytes(b"Core bounds fault\n");
+                    return None;
+                }
+                m.regs[dst] = id;
+            } else if field(&d,pos,b"Call") == arg {
+                let fid = unsigned(&d,field(&d,field(&d,arg,b"callee"),b"Fn"))? as usize;
+                if fid >= fns.len() || depth == 0 { return None; }
+                let name = field(&d,fns[fid],b"name");
+                if !is_value(&d,field(&d,name,b"name"),b"\"rotate_right\"") ||
+                   (m.bits == 32 && !is_value(&d,field(&d,name,b"module"),b"\"sha2\"")) ||
+                   (m.bits == 64 && !is_value(&d,field(&d,name,b"module"),b"\"sha512\"")) {
+                    eprint_bytes(b"unmodeled call\n");
+                    return None;
+                }
+                let args = array_offsets(&d,field(&d,arg,b"args"))?;
+                if args.len() != 2 { return None; }
+                let x = operand(&mut m,&d,field(&d,args[0],b"Value"))?;
+                let y = operand(&mut m,&d,field(&d,args[1],b"Value"))?;
+                let n = value(&m.rows,y)?;
+                if n == 0 || n >= m.bits {
+                    eprint_bytes(b"Core rotate precondition failed\n");
+                    return None;
+                }
+                let callee = array_offsets(&d,field(&d,fns[fid],b"body"))?;
+                let saved = m.regs;
+                m.regs = [usize::MAX;256];
+                m.regs[0] = x;
+                m.regs[1] = y;
+                let ret = statements(&mut m,&d,&fns,&callee,depth-1)?;
+                if ret >= m.rows.len() { return None; }
+                m.regs = saved;
+                m.regs[dst] = ret;
+            } else { return None; }
+        }
+    }
+    Some(usize::MAX)
+}
+
+fn inputs(m: &mut Machine, prefix: u64, n: usize) -> Option<usize> uses alloc {
+    if n > 128 { return None; }
+    let mut data: Vec<usize> = vec_new();
+    for i in 0usize..n {
+        let id = make(&mut m.rows,1,prefix,i as u64)?;
+        let room = vec_try_reserve(&mut data,1);
+        if !room { return None; }
+        vec_push(&mut data,id);
+    }
+    let slot = array(&mut m,data)?;
+    Some(slot)
+}
+
+// Resolve slots by the checked source origins rather than assuming the
+// bootstrap compiler's current temporary numbering.
+fn bindings(d: &[u8], f: usize) -> Option<[usize;10]> uses alloc {
+    let locals = array_offsets(&d,field(&d,f,b"locals"))?;
+    if locals.len() > 256 { return None; }
+    let mut ids = [usize::MAX;10];
+    for i in 0usize..locals.len() {
+        if i >= locals.len() { return None; }
+        let key = field(&d,field(&d,locals[i],b"origin"),b"Source");
+        if key < d.len() {
+            let name = string(&d,field(&d,key,b"name"))?;
+            if name.len() == 1 && name[0] >= 97 && name[0] <= 105 {
+                let slot = (name[0]-97) as usize;
+                if slot >= 9 { return None; }
+                ids[slot] = i;
+            } else if equal(&name,b"schedule") { ids[9] = i; }
+        }
+    }
+    for i in 0usize..10 {
+        if i >= 10 || ids[i] >= 256 { return None; }
+    }
+    Some(ids)
+}
+
+fn schedule(m: &mut Machine, vars: &[usize;10], first: usize, n: usize) -> Option<()> uses alloc {
+    let target = vector(&m,vars[9])?;
+    if first > 80 || n > 16 { return None; }
+    for j in 0usize..n {
+        let i = first+j;
+        if target >= m.heap.len() || i >= m.heap[target].len() { return None; }
+        let id = m.heap[target][i];
+        let root = make(&mut m.rows,36,id as u64,0)?;
+        let word = make(&mut m.rows,1,119,i as u64)?;
+        if target >= m.heap.len() || i >= m.heap[target].len() { return None; }
+        m.heap[target][i] = word;
+    }
+    Some(())
+}
+
+fn repeat_loop(m: &mut Machine, d: &[u8], fns: &[usize], pos: usize, pass: usize, vars: &[usize;10])
+    -> Option<()> uses alloc,io
+{
+    if pass < 1 || pass > 3 || vars[8] >= 256 { return None; }
+    let head = array_offsets(&d,field(&d,pos,b"head"))?;
+    let body = array_offsets(&d,field(&d,pos,b"body"))?;
+    let cond = field(&d,pos,b"cond");
+    for count in 0usize..129 {
+        let test = statements(&mut m,&d,&fns,&head,1)?;
+        let c = operand(&mut m,&d,cond)?;
+        if c >= m.rows.len() || m.rows[c][0] != 9 { return None; }
+        if m.rows[c][1] == 0 {
+            if pass == 1 {
+                let mark = make(&mut m.rows,32,0,0)?;
+                let loaded = schedule(&mut m,&vars,0,16)?;
+            }
+            return Some(());
+        }
+        if count >= 128 || (m.bits == 32 && count >= 64) { return None; }
+        let next = statements(&mut m,&d,&fns,&body,1)?;
+        if pass > 1 {
+            let slot = vars[8];
+            if slot >= 256 { return None; }
+            let ix = value(&m.rows,m.regs[slot])?;
+            if ix == 0 || ix > 80 { return None; }
+            if pass == 2 {
+                let mark = make(&mut m.rows,33,ix-1,0)?;
+                let updated = schedule(&mut m,&vars,(ix-1) as usize,1)?;
+            } else {
+                let mark = make(&mut m.rows,34,ix-1,0)?;
+                for j in 0usize..8 {
+                    if j >= 8 || vars[j] >= 256 { return None; }
+                    let id = m.regs[vars[j]];
+                    let root = make(&mut m.rows,36,id as u64,0)?;
+                    if j == 0 || j == 4 {
+                        let fresh = make(&mut m.rows,1,97+j as u64,ix-1)?;
+                        m.regs[vars[j]] = fresh;
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn execute(d: &[u8], functions: &[usize], fid: usize, bits: u64) -> Option<Vec<[u64;3]>> {
+    if fid >= functions.len() || (bits != 32 && bits != 64) { return None; }
+    let f = functions[fid];
+    if !is_value(&d,field(&d,f,b"requires"),b"[]") || !is_value(&d,field(&d,f,b"effects"),b"[]") ||
+        !is_value(&d,field(&d,f,b"ret"),b"\"Unit\"") ||
+        !is_value(&d,field(&d,f,b"params"),b"[{\"local\":0,\"mode\":\"RefMut\"},{\"local\":1,\"mode\":\"Ref\"}]") {
+        eprint_bytes(b"unexpected ABI\n");
+        return None;
+    }
+    let vars = bindings(&d,f)?;
+    let mut m = Machine { regs: [usize::MAX;256], heap: vec_new(), bits: bits, rows: vec_new() };
+    let state = inputs(&mut m,115,8)?;
+    let block = inputs(&mut m,98,2*(bits as usize))?;
+    m.regs[0] = state;
+    m.regs[1] = block;
+    let body = array_offsets(&d,field(&d,f,b"body"))?;
+    let mut pass = 0usize;
+    for i in 0usize..body.len() {
+        if i >= body.len() { return None; }
+        let pos = field(&d,field(&d,body[i],b"kind"),b"While");
+        if pos < d.len() {
+            if pass >= 3 { return None; }
+            pass += 1;
+            let done = repeat_loop(&mut m,&d,&functions,pos,pass,&vars)?;
+        } else {
+            let one = [body[i]];
+            let executed = statements(&mut m,&d,&functions,&one,1)?;
+        }
+    }
+    if pass != 3 { eprint_bytes(b"changed compression loop structure\n"); return None; }
+    let mark = make(&mut m.rows,35,0,0)?;
+    for i in 0usize..8 {
+        if m.heap.len() == 0 || i >= m.heap[0].len() { return None; }
+        let v = m.heap[0][i];
+        let root = make(&mut m.rows,36,v as u64,0)?;
+    }
+    let nodes = mem_replace(&mut m.rows,vec_new());
+    if nodes.len() == 0 { return None; }
+    Some(nodes)
+}

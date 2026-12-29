@@ -25,8 +25,8 @@ From `formal/lean`, use a Kamotsu built from this checkout and the
 ```sh
 a=audit/NativeProof
 bash "$a/descriptor_samples/test.sh" history
-python3 -B "$a/arena_capture.py" --headers --history history --readback
-python3 -B "$a/arena_capture.py" --headers --history history --readback --sanitize
+bash "$a/arena_capture.sh" --headers --history history --readback
+bash "$a/arena_capture.sh" --headers --history history --readback --sanitize
 ```
 
 The first command checks the portable route bytes and malformed source

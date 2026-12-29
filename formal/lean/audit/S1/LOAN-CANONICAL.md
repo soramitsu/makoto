@@ -51,7 +51,7 @@ shape against the release's 20,200 Core bytes.
 The ordinary and locked native releases verified and matched with
 Lean hidden and the evidence cache disabled. The release stayed at S0.
 It proved 29 obligations with no open goals or assumptions. Its 29
-evidence files contain 9,114 bytes. The [driver](loan_recognize.py)
+evidence files contain 9,114 bytes. The [driver](loan_recognize.sh)
 checks the complete pinned archive and recomputes the receipt identities.
 The [Makoto generator](loan_cases/src/receipts.mkt) derives proposition
 types and proofs from the inventory. The
@@ -106,7 +106,7 @@ file was rejected with `O0804`.
 
 Set `prior` to the extracted Sail qualification, `s` to the dispatch
 qualification's `s1` directory, and `work` to a fresh scratch directory.
-Use Python 3.12 and Kamotsu built from this checkout. The offline
+Use Bash and Kamotsu built from this checkout. The offline
 comparison requires no Lean installation. Run
 `sh formal/lean/audit/S1/loan_cases/check.sh --rust` from the repository
 root to regenerate all three Core samples and check the 74 audit targets,
@@ -115,7 +115,7 @@ root to regenerate all three Core samples and check the 74 audit targets,
 ```sh
 x=formal/lean/audit/S1
 run_canonical_audit() {
-  python3.12 -OBS "$x/loan_recognize.py" --canonical --bundle "$prior/s1" --dispatch "$s" "$@"
+  bash "$x/loan_recognize.sh" --canonical --bundle "$prior/s1" --dispatch "$s" "$@"
 }
 run_canonical_audit --archive "$s/canonical"
 ```
@@ -138,7 +138,7 @@ checked before use. The Rust probe builds against locked offline
 dependencies.
 
 ```sh
-python3.12 -OBS "$x/loan_recognize.py" --canonical --produce "$work/production" \
+bash "$x/loan_recognize.sh" --canonical --produce "$work/production" \
   --kamotsu "$tools/kamotsu" --observer "$tools/observe"
 cmp "$work/production/release.json" "$s/canonical/release.json"
 cmp "$work/production/rust.json" "$s/canonical/rust.json"
@@ -167,7 +167,7 @@ the complete frame proof's object directory via repeated `--checked DIR`.
 
 ```sh
 run_canonical_frames() {
-  python3.12 -OBS "$x/loan_recognize.py" --frames --bundle "$prior/s1" --dispatch "$s" "$@"
+  bash "$x/loan_recognize.sh" --frames --bundle "$prior/s1" --dispatch "$s" "$@"
 }
 run_canonical_frames --archive "$s/canonical-frames"
 run_canonical_frames --work "$work/frame-check" --jobs 2

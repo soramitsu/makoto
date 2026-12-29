@@ -7,7 +7,7 @@ They leave the production verifier, translation and proof profiles unchanged.
 
 ## Reproduce
 
-Use a frozen checkout, Python 3.12, the locked offline Cargo dependencies,
+Use a frozen checkout, Bash, jq, the locked offline Cargo dependencies,
 Lean 4.30.0 and the matching `leanchecker`. Point `tool` at one immutable
 release build of `kamotsu`. Build the [Makoto observer](observer/src/main.mkt)
 with a current `kamotsu` and `makotoc` on the tool path. The observer is
@@ -23,23 +23,26 @@ export ELAN_TOOLCHAIN="$(cat formal/lean/lean-toolchain)"
 mkdir "$out/observer"
 sh "$here/observer/build.sh" "$out/observer"
 export S1_LOAN_OBSERVER="$out/observer/target/debug/s1_loans"
-python3.12 -OB "$here/borrow_chain.py" --jobs 4 --kamotsu "$tool" \
+export S1_PRODUCTION_DRIVER="$(sh "$here/../service_build.sh" s1_production "$out/driver")"
+bash "$here/borrow_chain.sh" --jobs 4 --kamotsu "$tool" \
   --save "$out/s1/nested" --report "$out/borrow-chain.json"
-python3.12 -OB "$here/borrow_chain.py" --audit sequence --jobs 4 --kamotsu "$tool" \
+bash "$here/borrow_chain.sh" --audit sequence --jobs 4 --kamotsu "$tool" \
   --save "$out/sequence" --report "$out/borrow-sequence.json"
 cp "$out/sequence"/* "$out/s1/nested/"
-python3.12 -OB "$here/borrow_chain.py" --audit gate --jobs 4 --bundle "$out" \
+bash "$here/borrow_chain.sh" --audit gate --jobs 4 --bundle "$out" \
   --kamotsu "$tool" --report "$out/borrow-gate.json"
-python3.12 -OB "$here/borrow_chain.py" --audit indices --kamotsu "$tool" \
+bash "$here/borrow_chain.sh" --audit indices --kamotsu "$tool" \
   --save "$out/s1/nested-indices" --report "$out/borrow-indices.json"
 ```
 
 The Makoto observer reads [the reviewed Core and inventory
 hashes](observer/pins.json) and reconstructs each edited source, statement
-digest, Lean tree and indexed Core projection. The shared Python host
-invokes the existing Rust, coverage, release and Lean tools and records
-the [proof inventory](observer/proofs.json). Without `S1_LOAN_OBSERVER` the
-host builds the observer from this checkout in a private directory.
+digest, Lean tree and indexed Core projection. The [Makoto production
+driver](../../../../native/s1_production/src/borrow.mkt) assembles the
+modules, hashes the sources, checks the [proof inventory](observer/proofs.json)
+and orders the reports by numeric index. The shell adapter invokes Rust,
+Kamotsu, Lean and leanchecker. Each Makoto tool can also be built on
+demand from this checkout in a private directory.
 The commands without `--bundle` build the Rust observer in a private
 temporary directory. The first three commands check the Core and ordered
 obligation inventories, compile Lean in a clean directory and replay
@@ -54,23 +57,23 @@ in `$bundle/s1/nested` and `$bundle/s1/nested-indices`. To reproduce from
 these files run
 
 ```sh
-python3.12 -OB "$here/borrow_chain.py" --jobs 4 --bundle "$bundle" \
+bash "$here/borrow_chain.sh" --jobs 4 --bundle "$bundle" \
   --kamotsu "$tool" --report "$out/replayed-chain.json"
-python3.12 -OB "$here/borrow_chain.py" --audit sequence --jobs 4 --bundle "$bundle" \
+bash "$here/borrow_chain.sh" --audit sequence --jobs 4 --bundle "$bundle" \
   --kamotsu "$tool" --report "$out/replayed-sequence.json"
-python3.12 -OB "$here/borrow_chain.py" --audit gate --jobs 4 --bundle "$bundle" \
+bash "$here/borrow_chain.sh" --audit gate --jobs 4 --bundle "$bundle" \
   --kamotsu "$tool" --report "$out/replayed-gate.json"
-python3.12 -OB "$here/borrow_chain.py" --audit indices --bundle "$bundle" \
+bash "$here/borrow_chain.sh" --audit indices --bundle "$bundle" \
   --kamotsu "$tool" --report "$out/replayed-indices.json"
 ```
 
 For a quick offline check of the published archive, use the same frozen
-proof sources. With the prebuilt observer from above, the following
+proof sources. With both prebuilt Makoto tools from above, the following
 commands need no compiler build, Lean or network. The second command
 uses `jq` and `shasum` to exercise refusal controls on disposable inputs.
 
 ```sh
-python3.12 -OB "$here/borrow_chain.py" --audit archive --bundle "$bundle"
+bash "$here/borrow_chain.sh" --audit archive --bundle "$bundle"
 sh "$here/observer/check.sh" "$bundle"
 ```
 
@@ -93,7 +96,7 @@ when comparing current coverage to a historical packet.
 | `borrow-sequence.json` | 62 | 18 | 13 |
 | `borrow-gate.json` | 69 | 5 | 14 |
 
-`borrow_chain.py` can read a five-case archive by adding
+`borrow_chain.sh` can read a five-case archive by adding
 `--dispatch "$other/s1/nested"` for the two new triples. Omitting
 `--kamotsu` skips the native release tests on the three Lean audits.
 `--audit indices` measures native coverage and requires the executable.

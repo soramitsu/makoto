@@ -1,0 +1,142 @@
+// Only the archive reader can supply authenticated inputs. This checker
+// compares both observed targets and renders the exact bytes for signing.
+mod claims;
+mod proofs;
+use std::bytes::equal;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::json::field;
+use std::json::is_value;
+use std::json_value::encoded;
+use std::json_value::string;
+use std::json_value::member_offsets;
+use std::json_value::unsigned;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_members::object;
+use std::json_order::sorted_ascii;
+
+fn source() -> Option<Vec<u8>> uses env,fs,alloc,io {
+    let kind = path_argument(2)?;
+    let console = equal(&kind,b"console");
+    let provider = equal(&kind,b"provider");
+    if !console && !provider && !equal(&kind,b"service") { return None; }
+    let raw = read_argument(3,usize::MAX)?;
+    let subject = read_argument(4,usize::MAX)?;
+    if console {
+        let image = read_argument(5,usize::MAX)?;
+        let program = read_argument(6,usize::MAX)?;
+        let cert = read_argument(7,usize::MAX)?;
+        if !equal(&image,&program) || !equal(&raw,&cert) {
+            eprint_bytes(b"machine proof covers different bytes\n");
+            return None;
+        }
+    }
+    let doc = sorted_ascii(&raw)?;
+    claims::project(&doc,&subject,console,provider)
+}
+
+fn count_goals(d: &[u8], entries: &[u8]) -> Option<u64> uses alloc {
+    let counts = member_offsets(&d,field(&d,0,b"counts"))?;
+    let index = std::json_object::index(&entries,0)?;
+    if counts.len() != index.keys.len() || counts.len() == 0 { return None; }
+    let mut total = 0u64;
+    for i in 0usize..counts.len() {
+        if i >= counts.len() { return None; }
+        let key = string(&d,counts[i].key)?;
+        let row = std::json_object::get(&index,&key)?;
+        let goals = unsigned(&entries,field(&entries,row,b"goals"))?;
+        if goals != unsigned(&d,counts[i].value)? || goals > u64::MAX-total { return None; }
+        total += goals;
+    }
+    Some(total)
+}
+
+fn boolean(d: &[u8], name: &[u8]) -> Option<bool> {
+    let pos = field(&d,0,&name);
+    if is_value(&d,pos,b"true") { return Some(true); }
+    if is_value(&d,pos,b"false") { return Some(false); }
+    None
+}
+
+fn qualify(d: &[u8], publish: bool) -> Option<Vec<u8>> uses alloc,fs,io,env {
+    let local = boolean(&d,b"unsigned")?;
+    let operator = boolean(&d,b"operator")?;
+    let delegated = field(&d,0,b"delegated_review");
+    let external = !is_value(&d,delegated,b"null");
+    if local && (operator || external || publish) {
+        eprint_bytes(b"external approvals and publication require attestation\n");
+        return None;
+    }
+    let manifests = encoded(&d,field(&d,0,b"manifests"))?;
+    if local {
+        if !equal(&manifests,b"{}") { return None; }
+    } else {
+        let keys = std::json_members::sorted_keys(&manifests)?;
+        if !equal(&keys,b"[\"inputs/aarch64\",\"inputs/x86_64\",\"provider/aarch64\",\"provider/x86_64\",\"reader/aarch64\",\"reader/x86_64\",\"reviewed/aarch64\",\"reviewed/x86_64\"]") { return None; }
+    }
+    let sources = field(&d,0,b"sources");
+    let left = encoded(&d,field(&d,sources,b"x86_64"))?;
+    let right = encoded(&d,field(&d,sources,b"aarch64"))?;
+    if !equal(&left,&right) {
+        eprint_bytes(b"Windows source claims differ across targets\n");
+        return None;
+    }
+    let total = count_goals(&d,&left)?;
+    let digits = std::decimal::digits(total)?;
+    let mut regression: Vec<u8> = vec_new();
+    add_value(&mut regression,b"escape",&d,field(&d,0,b"reader"))?;
+    let regressions = object(&regression)?;
+    let mut out: Vec<u8> = vec_new();
+    add(&mut out,b"schema",b"makoto.windows.qualification.v3",true)?;
+    add(&mut out,b"repository",b"soramitsu/makoto",true)?;
+    add(&mut out,b"stage",b"S0",true)?;
+    add_value(&mut out,b"run_id",&d,field(&d,0,b"run_id"))?;
+    add_value(&mut out,b"attempt",&d,field(&d,0,b"attempt"))?;
+    add_value(&mut out,b"commit",&d,field(&d,0,b"commit"))?;
+    if operator { add(&mut out,b"review",b"operator",true)?; }
+    else if external { add(&mut out,b"review",b"delegated",true)?; }
+    else { add(&mut out,b"review",b"fixture",true)?; }
+    add_value(&mut out,b"delegated_review",&d,delegated)?;
+    add_value(&mut out,b"proofs",&d,field(&d,0,b"proofs"))?;
+    add(&mut out,b"regressions",&regressions,false)?;
+    add(&mut out,b"manifests",&manifests,false)?;
+    add(&mut out,b"entries",&left,false)?;
+    add(&mut out,b"goals",&digits,false)?;
+    let report = object(&out)?;
+    if publish {
+        let destination = path_argument(3)?;
+        match std::fs::write_new(&destination,&report) {
+            Ok(_) => {},
+            Err(_) => { return None; },
+        }
+    }
+    Some(report)
+}
+
+fn run() -> Option<Vec<u8>> uses env,fs,alloc,io {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"source") { return source(); }
+    let request = read_argument(2,usize::MAX)?;
+    let d = sorted_ascii(&request)?;
+    if equal(&mode,b"proofs") { return proofs::inventory(&d); }
+    if equal(&mode,b"reader") {
+        let left = read_argument(3,usize::MAX)?;
+        let right = read_argument(4,usize::MAX)?;
+        match proofs::regression(&d,&left,&right) {
+            Some(report) => { return Some(report); },
+            None => { eprint_bytes(b"reader Core or ordered goals differ across targets\n"); return None; },
+        }
+    }
+    if equal(&mode,b"report") || equal(&mode,b"publish") {
+        return qualify(&d,equal(&mode,b"publish"));
+    }
+    None
+}
+
+fn main() -> u8 uses env,fs,alloc,io {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"incomplete Windows qualification\n"); 1 },
+    }
+}

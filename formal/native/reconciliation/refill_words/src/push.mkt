@@ -1,0 +1,260 @@
+use inputs::execution_edits;
+use trace::push_columns;
+use trace::vector;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::concat;
+use std::decimal::digits;
+use std::json::count;
+use std::json::end;
+use std::json::field;
+use std::json::is_value;
+use std::json::item;
+use std::json_edit::overlay;
+use std::json_order::sorted_ascii;
+use std::json_text::indented;
+use std::json_value::unsigned;
+use std::little_endian::load64;
+use std::little_endian::store64;
+
+// A successful row takes the common prefix, one dispatch arm, then
+// the flags store and epilogue. Guards precede their respective stores.
+fn reached(pc: usize, path: usize) -> bool {
+    if pc < 76 || (127 <= pc && pc < 140) { return true; }
+    if path == 0 { return 122 <= pc && pc < 127; }
+    if path == 1 || path == 2 {
+        let limit = if path == 1 { 80usize } else { 84usize };
+        return pc < limit || pc == 95 || pc == 96 || (123 <= pc && pc < 127);
+    }
+    pc < 95
+}
+
+fn growth(column: usize) -> usize {
+    if column < 7 { return 97+3*column; }
+    140
+}
+
+// On a full column, include only the prefix through the selected guard,
+// the cold argument setup and the growth call itself. The interpreter
+// stops before the call returns.
+fn counts(raw: &[u8], paths: [u64;5], full: bool) -> Option<[u64;143]> {
+    if raw.len() != 1144 { return None; }
+    let guards = [11usize,20,29,38,47,59,70,130];
+    let mut visits = [0u64;143];
+    for pc in 0usize..143usize {
+        let mut n = 0u64;
+        for mode in 0usize..5usize {
+            let amount = paths[mode];
+            if amount > 1000000 { return None; }
+            let selected = reached(pc,mode);
+            if full {
+                for column in 0usize..8usize {
+                    let grow = growth(column);
+                    if grow > 140 { return None; }
+                    if (selected && pc <= guards[column]) || pc == grow || pc == grow+1 {
+                        if amount > u64::MAX-n { return None; }
+                        n += amount;
+                    }
+                }
+            } else if selected {
+                if amount > u64::MAX-n { return None; }
+                n += amount;
+            }
+        }
+        if load64(&raw,8*pc) != n { return None; }
+        visits[pc] = n;
+    }
+    Some(visits)
+}
+
+fn paths(raw: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if raw.len() != 2288 { return None; }
+    let success = counts(&raw[0..1144],[32u64;5],false)?;
+    let full = counts(&raw[1144..2288],[2u64;5],true)?;
+    let mut covered = 0u64;
+    let mut combined = 0u64;
+    for i in 0usize..143usize {
+        if covered >= 143 || combined >= 143 { return None; }
+        if success[i] > 0 { covered += 1; }
+        if success[i] > 0 || full[i] > 0 { combined += 1; }
+    }
+    let mut calls = [0u64;8];
+    for j in 0usize..8usize {
+        let start = growth(j);
+        if start > 140 { return None; }
+        calls[j] = full[start+1];
+    }
+    let mut out = writer();
+    put(&mut out,b"{\"success\":");
+    number(&mut out,success[0]);
+    put(&mut out,b",\"full\":");
+    number(&mut out,full[0]);
+    put(&mut out,b",\"full_by_column\":");
+    let calls_json = vector(&calls)?;
+    put(&mut out,&calls_json);
+    put(&mut out,b",\"success_visits\":");
+    let success_json = vector(&success)?;
+    put(&mut out,&success_json);
+    put(&mut out,b",\"full_visits\":");
+    let full_json = vector(&full)?;
+    put(&mut out,&full_json);
+    put(&mut out,b",\"success_words\":");
+    number(&mut out,covered);
+    put(&mut out,b",\"combined_words\":");
+    number(&mut out,combined);
+    put(&mut out,b"}");
+    let doc = finish(out)?;
+    sorted_ascii(&doc)
+}
+
+pub fn synthetic(raw: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() == 0 { return None; }
+    if raw.len() != 2288 { eprint_bytes(b"unexpected synthetic push length\n"); return None; }
+    match paths(&raw) {
+        Some(doc) => Some(doc),
+        None => { eprint_bytes(b"unexpected push control flow\n"); None },
+    }
+}
+
+fn encode(doc: &[u8], walks: &[u8], name: &[u8], scale: u64, out: &mut [u8]) -> Option<()> {
+    let observed = field(&doc,field(&doc,0,b"synthetic"),&name);
+    let expected = field(&walks,0,&name);
+    if count(&doc,observed)? != 143 || count(&walks,expected)? != 143 { return None; }
+    for i in 0usize..143usize {
+        let a = unsigned(&doc,item(&doc,observed,i))?;
+        let b = unsigned(&walks,item(&walks,expected,i))?;
+        if b > 143 || (scale != 32 && scale != 2) { return None; }
+        let expected_count = if scale == 32 { b*32 } else { b*2 };
+        if a != expected_count { return None; }
+        let ok = store64(&mut out,8*i,a);
+        if !ok { return None; }
+    }
+    Some(())
+}
+
+pub fn visit_controls(report: &[u8], paths_doc: &[u8]) -> Option<Vec<u8>> {
+    if report.len() == 0 { return None; }
+    let doc = sorted_ascii(&report)?;
+    let mut raw = [0u8;2288];
+    let success = encode(&doc,&paths_doc,b"success_visits",32,&mut raw[0..1144]);
+    if success == None { eprint_bytes(b"synthetic visits differ from encoded paths success_visits\n"); return None; }
+    let full = encode(&doc,&paths_doc,b"full_visits",2,&mut raw[1144..2288]);
+    if full == None { eprint_bytes(b"synthetic visits differ from encoded paths full_visits\n"); return None; }
+    let summary = synthetic(&raw)?;
+    if !is_value(&doc,field(&doc,0,b"synthetic"),&summary) {
+        eprint_bytes(b"changed synthetic push summary\n");
+        return None;
+    }
+    let mut edits = 0u64;
+    for i in 0usize..286usize {
+        raw[8*i] = raw[8*i]^1;
+        // The buffer has the exact size. counts() must find a different
+        // control-flow count in the affected half of the trace.
+        if i < 143 {
+            if counts(&raw[0..1144],[32u64;5],false) != None { return None; }
+        } else {
+            if counts(&raw[1144..2288],[2u64;5],true) != None { return None; }
+        }
+        raw[8*i] = raw[8*i]^1;
+        if edits >= 286 { return None; }
+        edits += 1;
+    }
+    digits(edits)
+}
+
+fn same(doc: &[u8], other: &[u8], name: &[u8]) -> bool {
+    let pos = field(&other,0,&name);
+    let stop = end(&other,pos);
+    if stop <= pos || stop > other.len() { return false; }
+    is_value(&doc,field(&doc,0,&name),&other[pos..stop])
+}
+
+fn case_patch(raw: &[u8], doc: &[u8], rows: usize) -> Option<Vec<u8>> uses alloc,io {
+    if rows > 1000000 || raw.len() != 50*rows+1144 { return None; }
+    let columns = push_columns(&raw[0..50*rows],rows)?;
+    if !same(&doc,&columns,b"chunks") || !same(&doc,&columns,b"column_sha256") {
+        eprint_bytes(b"push and generator columns differ\n");
+        return None;
+    }
+    let decisions = field(&doc,0,b"decisions");
+    let maintenance = unsigned(&doc,field(&doc,decisions,b"maintenance"))?;
+    let payment = unsigned(&doc,field(&doc,decisions,b"payment"))?;
+    let modes = [maintenance,0,0,0,payment];
+    let visited = match counts(&raw[50*rows..raw.len()],modes,false) {
+        Some(found) => found,
+        None => { eprint_bytes(b"unexpected push control flow\n"); return None; },
+    };
+    let mut total = 0u64;
+    let mut words = 0u64;
+    for i in 0usize..143usize {
+        if visited[i] > u64::MAX-total || words >= 143 { return None; }
+        total += visited[i];
+        if visited[i] > 0 { words += 1; }
+    }
+    let mut out = writer();
+    put(&mut out,b"{\"visits\":");
+    let visited_json = vector(&visited)?;
+    put(&mut out,&visited_json);
+    put(&mut out,b",\"instructions\":");
+    number(&mut out,total);
+    put(&mut out,b",\"visited_words\":");
+    number(&mut out,words);
+    put(&mut out,b"}");
+    finish(out)
+}
+
+// The generator contributes decisions and state hashes. The push trace
+// supplies every physical column byte and replaces the visit counters.
+pub fn push_report(raw: &[u8], generator: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() == 0 { return None; }
+    if raw.len() < 2288 { eprint_bytes(b"short generator trace\n"); return None; }
+    let summary = synthetic(&raw[0..2288])?;
+    let doc = sorted_ascii(&generator)?;
+    let edges = field(&doc,0,b"edge_cases");
+    if count(&doc,edges)? != 4 { eprint_bytes(b"different edge cases\n"); return None; }
+    let mut pos = 2288usize;
+    let mut out = writer();
+    for i in 0usize..5usize {
+        let start = if i == 0 { 0usize } else { item(&doc,edges,i-1) };
+        let stop = end(&doc,start);
+        if start >= stop || stop > doc.len() { return None; }
+        let rows = unsigned(&doc,field(&doc,start,b"rows"))? as usize;
+        if rows > 1000000 { return None; }
+        let size = 50*rows+1144;
+        if pos > raw.len() || size > raw.len()-pos {
+            eprint_bytes(b"short generator trace\n");
+            return None;
+        }
+        let patch = case_patch(&raw[pos..pos+size],&doc[start..stop],rows)?;
+        if i == 0 {
+            if patch.len() == 0 { return None; }
+            put(&mut out,&patch[0..patch.len()-1]);
+            put(&mut out,b",\"edge_cases\":[");
+        } else {
+            if i > 1 { put(&mut out,b","); }
+            let edge = overlay(&doc[start..stop],&patch)?;
+            put(&mut out,&edge);
+        }
+        pos += size;
+    }
+    if pos != raw.len() { eprint_bytes(b"trailing push trace\n"); return None; }
+    put(&mut out,b"],\"synthetic\":");
+    put(&mut out,&summary);
+    let edits = execution_edits(b"",true)?;
+    put(&mut out,b",\"execution_edits\":");
+    put(&mut out,&edits);
+    put(&mut out,b",\"generator_input_sha256\":");
+    put_json(&mut out,&doc,field(&doc,0,b"input_sha256"))?;
+    put(&mut out,b",\"generator_interpreter_sha256\":");
+    put_json(&mut out,&doc,field(&doc,0,b"interpreter_sha256"))?;
+    put(&mut out,b",\"input_sha256\":\"fa5563c8856877fa0a17eb9dcb5336cff50a92a49a44c4955b8a2419d1c8204f\"");
+    put(&mut out,b",\"interpreter_sha256\":\"88dac781e72b3a2fdafbf0574471435adfe1666f6e47683d17251a8dedeb99c1\"}");
+    let patch = finish(out)?;
+    let report = overlay(&doc,&patch)?;
+    let sorted = sorted_ascii(&report)?;
+    let text = indented(&sorted,2)?;
+    concat(&text,b"\n")
+}

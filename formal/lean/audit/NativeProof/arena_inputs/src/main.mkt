@@ -1,0 +1,480 @@
+// Preserve byte spellings across the C observer, native replayers and
+// Lean fixtures. Addresses and descriptor words can exceed JSON's usual
+// floating-point range and must be passed through as decimal tokens.
+use std::file_args::read_argument;
+use std::file_args::path_argument;
+use std::decimal::argument;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::byte_fields::word;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::json::item;
+use std::json::count;
+use std::json::field;
+use std::json::end;
+use std::json_array::subarray;
+use std::json_object::checked;
+use std::json_pointer::resolve;
+use std::json_value::string;
+use std::json_members::add;
+use std::json_members::ordered_object;
+use std::json_edit::overlay;
+use std::sha256::hex;
+use std::fs::write_new;
+
+fn input(i: usize) -> Option<Vec<u8>> uses alloc,env,fs {
+    let raw = read_argument(i,67108864)?;
+    checked(&raw)
+}
+
+fn save(name: &[u8], data: &[u8]) -> Option<()> uses alloc,fs {
+    match write_new(&name,&data) { Ok(_) => Some(()), Err(_) => None, }
+}
+
+// observer_stream has already decoded addresses, ownership events and
+// field bytes. Preserve the separate final cleanup for each prefix.
+fn observation(doc: &[u8], n: usize, fields: bool) -> Option<Vec<u8>> uses alloc,fs {
+    if n > 35 || count(&doc,0)? != 3 { return None; }
+    let base = item(&doc,0,0);
+    let groups = item(&doc,0,1);
+    let cells = item(&doc,0,2);
+    if count(&doc,groups)? != n+1 { return None; }
+    let calls = subarray(&doc,groups,0,n)?;
+    let cleanup = item(&doc,groups,n);
+    let mut replay = writer();
+    put(&mut replay,b"[");
+    put(&mut replay,&calls);
+    put(&mut replay,b",[[");
+    number(&mut replay,n as u64);
+    put(&mut replay,b",");
+    put_json(&mut replay,&doc,cleanup)?;
+    put(&mut replay,b"]],");
+    put_json(&mut replay,&doc,base)?;
+    put(&mut replay,b",");
+    if fields { put_json(&mut replay,&doc,cells)?; } else { put(&mut replay,b"null"); }
+    put(&mut replay,b"]");
+    let wire = finish(replay)?;
+    let mut prefix = writer();
+    put(&mut prefix,b"[");
+    put_json(&mut prefix,&doc,base)?;
+    put(&mut prefix,b",");
+    put(&mut prefix,&calls);
+    put(&mut prefix,b",");
+    put_json(&mut prefix,&doc,cleanup)?;
+    put(&mut prefix,b"]");
+    let row = finish(prefix)?;
+    let mut rec = writer();
+    put(&mut rec,b"{\"calls\":");
+    put(&mut rec,&calls);
+    put(&mut rec,b",\"cleanup\":[");
+    put_json(&mut rec,&doc,cleanup)?;
+    put(&mut rec,b"]");
+    if fields {
+        put(&mut rec,b",\"fields\":");
+        put_json(&mut rec,&doc,cells)?;
+    }
+    put(&mut rec,b"}");
+    let record = finish(rec)?;
+    save(b"record.json",&record)?;
+    save(b"prefix.json",&row)?;
+    save(b"calls.json",&calls)?;
+    Some(wire)
+}
+
+// Project the keys in the review order. Build arrays for the independent
+// native readers and objects for the Lean evidence generator.
+fn project(doc: &[u8], names: &[u8], object: bool, extras: usize) -> Option<Vec<u8>> uses alloc,fs,env {
+    let mut out = writer();
+    let mut member: Vec<u8> = vec_new();
+    let mut p = 0usize;
+    if !object { put(&mut out,b"["); }
+    while p < names.len()
+        decreases names.len()-p
+    {
+        let s = word(&names,p)?;
+        if s.end <= p || s.start >= s.end || s.end > names.len() { return None; }
+        let at = field(&doc,0,&names[s.start..s.end]);
+        let limit = end(&doc,at);
+        if at >= limit || limit > doc.len() { return None; }
+        if object { add(&mut member,&names[s.start..s.end],&doc[at..limit],false)?; }
+        else {
+            if p > 0 { put(&mut out,b","); }
+            put(&mut out,&doc[at..limit]);
+        }
+        p = s.end;
+    }
+    if object { return ordered_object(&member); }
+    if names.len() == 0 || extras > 32 { return None; }
+    for i in 0usize..extras {
+        let raw = input(5+i)?;
+        put(&mut out,b",");
+        put(&mut out,&raw);
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn array(n: usize) -> Option<Vec<u8>> uses alloc,fs,env {
+    if n > 4096 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..n {
+        let doc = input(3+i)?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,&doc);
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn object(names: &[u8]) -> Option<Vec<u8>> uses alloc,fs,env {
+    let mut p = 0usize;
+    let mut i = 3usize;
+    let mut members: Vec<u8> = vec_new();
+    while p < names.len()
+        decreases names.len()-p
+    {
+        let key = word(&names,p)?;
+        if key.start >= key.end || key.end > names.len() || key.end <= p || i > 256 { return None; }
+        let doc = input(i)?;
+        add(&mut members,&names[key.start..key.end],&doc,false)?;
+        i += 1;
+        p = key.end;
+    }
+    ordered_object(&members)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,fs,env {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"pin") {
+        let src = read_argument(2,33554432)?;
+        let digest = hex(&src);
+        if !equal(&digest,b"0b1d661903f9b920cd7ada510ecce5d59b502ffa397a91c71dd834b232a49dbc") { return None; }
+        return Some(src);
+    }
+    if equal(&mode,b"array") { return array(argument(2,4096)? as usize); }
+    if equal(&mode,b"object") {
+        let names = path_argument(2)?;
+        return object(&names);
+    }
+    if equal(&mode,b"sites") {
+        let raw = read_argument(2,1048576)?;
+        return sites(&raw);
+    }
+    let doc = input(2)?;
+    if equal(&mode,b"plans") {
+        let routes = input(3)?;
+        let moves = input(4)?;
+        let stores = input(5)?;
+        return plans(&doc,&routes,&moves,&stores);
+    }
+    if equal(&mode,b"report") {
+        let record = input(3)?;
+        return compare_report(&doc,&record);
+    }
+    if equal(&mode,b"timeline") {
+        let table = std::json_object::index(&doc,0)?;
+        match std::json_object::get(&table,b"timeline") {
+            Some(i) => { let mut data = writer(); put_json(&mut data,&doc,i)?; return finish(data); },
+            None => { return Some(vec_new()); },
+        }
+    }
+    if equal(&mode,b"compact") { return Some(doc); }
+    if equal(&mode,b"errors") || equal(&mode,b"bounds") || equal(&mode,b"stops") {
+        return projected_events(&doc,&mode);
+    }
+    if equal(&mode,b"alter") {
+        let plan = input(3)?;
+        return altered(&doc,&plan,argument(4,4096)? as usize);
+    }
+    if equal(&mode,b"chain") { return chain(&doc); }
+    if equal(&mode,b"journal") {
+        let record = input(3)?;
+        return journal(&doc,&record,argument(4,1)? == 1);
+    }
+    if equal(&mode,b"edits") {
+        let record = input(3)?;
+        return cases(&doc,&record,b"");
+    }
+    if equal(&mode,b"cases") {
+        let calls = input(3)?;
+        let before = input(4)?;
+        return cases(&doc,&calls,&before);
+    }
+    if equal(&mode,b"count") {
+        let mut w = writer();
+        number(&mut w,count(&doc,0)? as u64);
+        return finish(w);
+    }
+    if equal(&mode,b"merge") {
+        let patch = input(3)?;
+        return overlay(&doc,&patch);
+    }
+    if equal(&mode,b"observe") {
+        let n = argument(3,35)?;
+        let fields = argument(4,1)?;
+        return observation(&doc,n as usize,fields==1);
+    }
+    if equal(&mode,b"prefix") { return subarray(&doc,0,0,argument(3,35)? as usize); }
+    let part = path_argument(3)?;
+    if equal(&mode,b"counts") { return readbacks(&doc,&part); }
+    if equal(&mode,b"record") { return project(&doc,&part,true,0); }
+    if equal(&mode,b"tuple") { return project(&doc,&part,false,argument(4,32)? as usize); }
+    let start = resolve(&doc,0,&part)?;
+    if equal(&mode,b"lines") { return frame(&doc,start); }
+    if equal(&mode,b"text") { return string(&doc,start); }
+    if !equal(&mode,b"value") { return None; }
+    let stop = end(&doc,start);
+    if start >= stop || stop > doc.len() { return None; }
+    copy(&doc[start..stop])
+}
+
+fn main() -> u8 uses alloc,env,io,fs {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid observer input or capture record\n"); 1 },
+    }
+}
+
+// The output journal is replayed from the projected calls. It must not
+// take the ordering or number of output lines from the observed journal.
+fn journal(rows: &[u8], record: &[u8], reuse: bool) -> Option<Vec<u8>> uses alloc {
+    let offsets = std::json_value::array_offsets(&rows,0)?;
+    if offsets.len() != 35 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[[");
+    for i in 0usize..offsets.len() {
+        if i >= offsets.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        put_json(&mut out,&rows,field(&rows,offsets[i],b"op"))?;
+    }
+    put(&mut out,b"],");
+    let names = b"phases timeline probes reads calls fields cleanup";
+    let mut p = 0usize;
+    while p < names.len()
+        decreases names.len()-p
+    {
+        let key = word(&names,p)?;
+        put_json(&mut out,&record,field(&record,0,&names[key.start..key.end]))?;
+        put(&mut out,b",");
+        p = key.next;
+    }
+    if reuse { put(&mut out,b"true]"); } else { put(&mut out,b"false]"); }
+    finish(out)
+}
+
+fn readbacks(doc: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let operations = count(&doc,item(&doc,0,0))?;
+    let at = item(&doc,0,1);
+    if count(&doc,0)? != 2 { return None; }
+    let reuse = equal(&name,b"Reuse");
+    if reuse {
+        if !std::json::is_value(&doc,at,b"{\"a\":1591,\"c\":1593,\"p\":5067,\"s\":954,\"t\":3839,\"w\":2}") { return None; }
+    } else {
+        if !equal(&name,b"Fresh") && !equal(&name,b"System") { return None; }
+        if !std::json::is_value(&doc,at,b"{\"a\":1591,\"c\":1593,\"p\":5066,\"s\":954,\"t\":3839,\"w\":2}") { return None; }
+    }
+    let mut out = writer();
+    put(&mut out,&name);
+    put(&mut out,b" checked ");
+    number(&mut out,operations as u64);
+    put(&mut out,b" stdio operations {'a': 1591, 'c': 1593, 'p': ");
+    if reuse { put(&mut out,b"5067"); } else { put(&mut out,b"5066"); }
+    put(&mut out,b", 's': 954, 't': 3839, 'w': 2}\n");
+    finish(out)
+}
+
+fn frame(doc: &[u8], start: usize) -> Option<Vec<u8>> uses alloc {
+    let body = std::json_array::join_strings(&doc,start,b"\n")?;
+    if count(&doc,start)? == 0 { return Some(body); }
+    std::bytes::concat(&body,b"\n")
+}
+
+// Join arrays of controls in observation order. Never sort by address
+// or omit a failed edit because it shares a projected record.
+fn chain(doc: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let offsets = std::json_value::array_offsets(&doc,0)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    let mut emitted = false;
+    for i in 0usize..offsets.len() {
+        if i >= offsets.len() { return None; }
+        let at = offsets[i];
+        let n = count(&doc,at)?;
+        if n == 0 { continue; }
+        let stop = end(&doc,at);
+        if stop <= at || stop > doc.len() || stop-at < 3 { return None; }
+        if emitted { put(&mut out,b","); }
+        put(&mut out,&doc[at+1..stop-1]);
+        emitted = true;
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn cases(doc: &[u8], rec: &[u8], before: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let ids = std::json_value::array_offsets(&doc,0)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..ids.len() {
+        if i >= ids.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        put(&mut out,&rec);
+        let pos = ids[i];
+        if before.len() == 0 {
+            if count(&doc,pos)? != 3 { return None; }
+            for j in 0usize..3usize {
+                put(&mut out,b",");
+                put_json(&mut out,&doc,item(&doc,pos,j))?;
+            }
+        } else {
+            put(&mut out,b",");
+            put(&mut out,&before);
+            put(&mut out,b",");
+            put_json(&mut out,&doc,pos)?;
+        }
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+// Restore exactly one observed entry into the repaired trace. Both
+// traces must have the same number of events. The independent readers
+// check the resulting diagnosis and the associated call number.
+fn altered(actual: &[u8], plan: &[u8], n: usize) -> Option<Vec<u8>> uses alloc {
+    if count(&plan,0)? != 2 { return None; }
+    let clean = item(&plan,0,0);
+    let edits = item(&plan,0,1);
+    let pair = item(&plan,edits,n);
+    if count(&plan,pair)? != 2 || count(&plan,clean)? != count(&actual,0)? { return None; }
+    let i = std::json_value::unsigned(&plan,item(&plan,pair,0))? as usize;
+    let a = item(&actual,0,i);
+    let b = end(&actual,a);
+    if a >= b || b > actual.len() { return None; }
+    let start = item(&plan,clean,i);
+    let limit = end(&plan,start);
+    let last = end(&plan,clean);
+    if clean > start || start >= limit || limit > last || last > plan.len()
+        || equal(&actual[a..b],&plan[start..limit]) { return None; }
+    let mut out = writer();
+    put(&mut out,&plan[clean..start]);
+    put(&mut out,&actual[a..b]);
+    put(&mut out,&plan[limit..last]);
+    finish(out)
+}
+
+fn projected_events(doc: &[u8], mode: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let failures = equal(&mode,b"errors");
+    let bounds = equal(&mode,b"bounds");
+    let events = if failures { field(&doc,0,b"calls") } else { 0usize };
+    let entries = std::json_value::array_offsets(&doc,events)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    let mut emitted = false;
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let row = entries[i];
+        if failures {
+            let failed = std::json_value::boolean(&doc,field(&doc,row,b"error"))?;
+            if i != 0 { put(&mut out,b","); }
+            if failed { put(&mut out,b"1"); } else { put(&mut out,b"0"); }
+        } else if bounds {
+            let tests = std::json_value::array_offsets(&doc,row)?;
+            if i != 0 { put(&mut out,b","); }
+            put(&mut out,b"[");
+            let mut any = false;
+            for j in 0usize..tests.len() {
+                if j >= tests.len() { return None; }
+                let test = tests[j];
+                if std::json::is_value(&doc,item(&doc,test,0),b"41") { continue; }
+                if any { put(&mut out,b","); }
+                put_json(&mut out,&doc,test)?;
+                any = true;
+            }
+            put(&mut out,b"]");
+        } else if std::json::is_value(&doc,item(&doc,row,0),b"\"E\"") {
+            if emitted { put(&mut out,b","); }
+            put(&mut out,b"[");
+            put_json(&mut out,&doc,item(&doc,row,6))?;
+            put(&mut out,b",");
+            put_json(&mut out,&doc,item(&doc,row,7))?;
+            put(&mut out,b"]");
+            emitted = true;
+        }
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+// The source catalog is also the order in which descriptors are indexed.
+// Keep site IDs numeric and distinguish an absent guard from its spelling.
+fn sites(data: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut w = writer();
+    let mut p = 0usize;
+    put(&mut w,b"[");
+    while p < data.len()
+        decreases data.len()-p
+    {
+        let line = std::byte_fields::line(&data,p)?;
+        if line.next <= p || line.end < p || line.end > data.len() { return None; }
+        let row = copy(&data[p..line.end])?;
+        let cols = std::byte_fields::split_ranges(&row,b"\t")?;
+        if cols.len() != 6 { return None; }
+        if p > 0 { put(&mut w,b","); }
+        put(&mut w,b"[");
+        for i in 0usize..6usize {
+            if i >= cols.len() { return None; }
+            let a = cols[i].start;
+            let b = cols[i].end;
+            if a >= b || b > row.len() { return None; }
+            if i > 0 { put(&mut w,b","); }
+            if i == 3 { number(&mut w,std::decimal::parse_u64(&row[a..b])?); }
+            else if i == 5 && equal(&row[a..b],b"-") { put(&mut w,b"\"\""); }
+            else {
+                let text = std::json_string::encode_ascii(&row[a..b])?;
+                put(&mut w,&text);
+            }
+        }
+        put(&mut w,b"]");
+        p = line.next;
+    }
+    put(&mut w,b"]");
+    finish(w)
+}
+
+fn plans(selections: &[u8], routes: &[u8], moves: &[u8], stores: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let projected = std::json_array::transpose(&selections,0)?;
+    if count(&projected,0)? != 4 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    put_json(&mut out,&projected,item(&projected,0,0))?;
+    put(&mut out,b",");
+    put_json(&mut out,&projected,item(&projected,0,1))?;
+    put(&mut out,b",");
+    put(&mut out,&routes);
+    put(&mut out,b",");
+    put(&mut out,&moves);
+    put(&mut out,b",");
+    put(&mut out,&stores);
+    put(&mut out,b"]");
+    let columns = finish(out)?;
+    std::json_array::transpose(&columns,0)
+}
+
+fn compare_report(expected: &[u8], record: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let fields = std::json_value::member_offsets(&expected,0)?;
+    let actual = std::json_object::index(&record,0)?;
+    for i in 0usize..fields.len() {
+        if i >= fields.len() { return None; }
+        let name = string(&expected,fields[i].key)?;
+        let at = std::json_object::get(&actual,&name)?;
+        if !std::json_value::same_encoded(&expected,fields[i].value,&record,at) { return None; }
+    }
+    Some(vec_new())
+}

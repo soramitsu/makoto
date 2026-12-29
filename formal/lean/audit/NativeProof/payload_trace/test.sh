@@ -1,5 +1,5 @@
 #!/bin/sh
-# Use a history exported by kvstore_controls.py --lean --export-history.
+# Use a history exported by kvstore_controls.sh --lean --export-history.
 set -eu
 if [ "$#" != 1 ]; then
     echo "Usage: $0 HISTORY" >&2

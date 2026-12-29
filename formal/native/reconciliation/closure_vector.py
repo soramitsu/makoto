@@ -4,11 +4,8 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-import closure_vector_extract as extract
 import closure_vector_trials as trials
 import concrete_vector as vector
-import concrete_vector_bits as bits
-import concrete_vector_decode as decode
 import integrated_build as build
 import integrated_float_trials as trial
 import integrated_policy as policy
@@ -39,8 +36,8 @@ NAMES = ("ConcreteVector","ConcreteVectorBits","ConcreteVectorDecode","Integrate
 
 def references(concrete,model,spans,files):
     _,native = dims.pinned(concrete/"vector",vector.REPORT)
-    _,packed = dims.pinned(concrete/"vector-bits",bits.REPORT)
-    _,decoder = dims.pinned(concrete/"vector-decode",decode.REPORT)
+    _,packed = dims.pinned(concrete/"vector-bits",vector.proof_plan("elements")["pin"])
+    _,decoder = dims.pinned(concrete/"vector-decode",vector.proof_plan("decoders")["pin"])
     for key in NAMES[:3]:
         check(decoder[key+".lean"]==files[key].encode(),"changed decoder proof")
     check(packed["ConcreteVectorBits.lean"]==decoder["ConcreteVectorBits.lean"],"changed bits")
@@ -80,6 +77,15 @@ def executables(a,temp,model,changed,lib,source):
     return binaries
 
 
+def source_bindings(inputs, model, spans, changed, alternate, runtime):
+    checker = "reconciliation/vector_fixed"
+    names = json.loads(proof.run_checker(checker, ["functions"], []))
+    return json.loads(proof.run_checker(checker, ["bind"], [
+        vector.select.definitions(model, spans, names),
+        vector.select.definitions(changed, alternate, names),
+        runtime, inputs["v8_base"], inputs["prelude"], inputs["stubs"], inputs["impdefs"]]))
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     for name in ("packet","arm","concrete","build","policy-build","gmp","lean-bin"):
@@ -95,7 +101,7 @@ def main():
     inputs = {}
     for name in ("v8_base","prelude","stubs","impdefs"):
         path = "src/"+name+".sail"
-        inputs[name] = read(root/path,24<<20,pins[path]).decode()
+        inputs[name] = read(root/path,24<<20,pins[path])
     model,lib,_ = build.inputs(a.packet,a.arm)
     sites,_ = policy.source(a.packet)
     changed,_ = policy.apply(model,policy.select(sites))
@@ -105,9 +111,8 @@ def main():
     files = {key:(proof.HERE/(key+".lean")).read_text() for key in NAMES}
     spans = abi.census.index(model)
     forms,index = references(a.concrete,model,spans,files)
-    bindings = extract.read_sources(inputs,model,spans,lib["sail.c"])
     alt = abi.census.index(changed)
-    check(bindings==extract.read_sources(inputs,changed,alt,lib["sail.c"]),"policy changed primitive")
+    bindings = source_bindings(inputs,model,spans,changed,alt,lib["sail.c"])
     check((forms,index)==references(a.concrete,changed,alt,files),"policy changed caller")
     with TemporaryDirectory() as tmp:
         executables_here = executables(a,Path(tmp).resolve(),model,changed,lib,source)
@@ -115,7 +120,7 @@ def main():
     totals = {k:sum(row[k] for row in counts.values()) for k in ("steps","programs","snapshots")}
     print("FPToFixed",len(index),"sites",len(forms),"forms per build",totals,flush=True)
     report = dict(models=[build.REPORT,policy.REPORT],links=trial.LINKS,
-                  parents=[vector.REPORT,bits.REPORT,decode.REPORT,trial.REPORT],
+                  parents=[vector.REPORT,vector.proof_plan("elements")["pin"],vector.proof_plan("decoders")["pin"],trial.REPORT],
                   totals=totals,counts=counts,sites=len(index),legal=len(forms),mutations=len(bindings["controls"]),
                   oracle=proof.digest((proof.HERE/"closure_vector_trials.py").read_bytes()))
     tables = dict(primitives=bindings,sites=index,traces=traces)

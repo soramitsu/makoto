@@ -4,7 +4,7 @@ import json
 import re
 
 import effect_a32 as a32
-import feature_trials as shift
+import terminal_boot as shift
 import effect_graph as graph
 import effect_mops as mops
 import integrated_build as build

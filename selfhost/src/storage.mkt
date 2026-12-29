@@ -1,3 +1,7 @@
+use emit::series_kind;
+use symbols::find_fn;
+use symbols::result_type_in;
+use lex::ident;
 use emit::temp;
 use symbols::atomic_state;
 use symbols::slot_option;
@@ -81,7 +85,7 @@ pub fn preserve(catalog: &[u64], s: &[u8], owner: usize, start: usize, capture: 
             variable(&s, binding);
             print_str(".value.data);\n");
         }
-        if !capture && kind == 15 && at(&s, start, b"{") {
+        if !capture && (kind == 15 || kind == 54) && at(&s, start, b"{") {
             print_str("free(");
             variable(&s, binding);
             print_str(".data);\n");
@@ -222,8 +226,6 @@ fn release_local(catalog: &[u64], s: &[u8], owner: usize, stop: usize, name: usi
         }
         return;
     }
-    let mut payload = result_payload(kind, true);
-    if owned_option(&catalog, &s, kind) { payload = option_value(kind); }
     let pairs = vector_pair(kind);
     if pairs != 0 {
         if kind >= 203886185 && kind <= 220663401 && lookup_in(&catalog, &s, owner, stop, name) == name {
@@ -245,6 +247,14 @@ fn release_local(catalog: &[u64], s: &[u8], owner: usize, stop: usize, name: usi
         }
         return;
     }
+    if kind == 99 {
+        if lookup_in(&catalog, &s, owner, stop, name) == name {
+            print_str("drop_array_rows(&");
+            variable(&s, name);
+            print_str(");\n");
+        }
+        return;
+    }
     if kind == 93 {
         if lookup_in(&catalog, &s, owner, stop, name) == name {
             print_str("snapshot_queue(&");
@@ -253,13 +263,22 @@ fn release_local(catalog: &[u64], s: &[u8], owner: usize, stop: usize, name: usi
         }
         return;
     }
-    let vector = kind == 15 || kind == 54 || kind == 56 || kind == 91;
-    // Inline handle arms are consumed by their match. Only a tagged
-    // heap record carries a live bit and needs storage cleanup here.
-    if record_enum(kind) {
-        if resource_member(&catalog, &s, kind, s.len()) != 0 { return; }
-        payload = enum_record(&catalog, &s, kind);
-    }
+    release_payload(&catalog, &s, owner, stop, name, kind);
+}
+
+// Drop the live alternative of an outcome or a scalar vector owner.
+// Queue rows and synchronization handles have already been handled.
+fn payload_type(catalog: &[u64], s: &[u8], kind: usize) -> usize {
+    if record_enum(kind) { return enum_record(&catalog, &s, kind); }
+    if owned_option(&catalog, &s, kind) { return option_value(kind); }
+    return result_payload(kind, true);
+}
+
+fn release_payload(catalog: &[u64], s: &[u8], owner: usize, stop: usize, name: usize, kind: usize) uses io {
+    let vector = kind == 15 || kind == 54 || kind == 56 || kind == 91 || kind == 64 || kind == 70 || kind == 75 || kind == 16777502 || kind == 16777504 || series_kind(kind) == 3;
+    // A matched handle has no heap record to release.
+    if record_enum(kind) && resource_member(&catalog, &s, kind, s.len()) != 0 { return; }
+    let payload = payload_type(&catalog, &s, kind);
     let wrapped = record_enum(kind) || owned_option(&catalog, &s, kind) || owned_outcome(&catalog, &s, kind) || (result_payload(kind, false) == 85 && owned_record_in(&catalog, &s, payload));
     if vector_outcome(&catalog, &s, kind) {
         if lookup_in(&catalog, &s, owner, stop, name) != name { return; }
@@ -277,6 +296,27 @@ fn release_local(catalog: &[u64], s: &[u8], owner: usize, stop: usize, name: usi
             print_str("(&");
             variable(&s, name);
             print_str(".error,0);\n");
+        }
+        return;
+    }
+    if kind == 2900000015 || kind == 3920000018 {
+        if lookup_in(&catalog, &s, owner, stop, name) == name {
+            print_str("snapshot_queue(&");
+            variable(&s, name);
+            print_str(".value,0);\n");
+        }
+        return;
+    }
+    // A named optional vector can still own nested buffers when its
+    // scope ends. Drop each live element before freeing the allocation.
+    // Taking the successful payload has already reset its length.
+    if slot_option(kind) && owned_element(option_value(kind)) != 0 {
+        if lookup_in(&catalog, &s, owner, stop, name) == name {
+            print_str("storage_items_");
+            print_uint(owned_element(option_value(kind)) as u64);
+            print_str("(&");
+            variable(&s, name);
+            print_str(".value,0);\n");
         }
         return;
     }
@@ -312,6 +352,38 @@ fn release_local(catalog: &[u64], s: &[u8], owner: usize, stop: usize, name: usi
     print_str(",0);\n");
 }
 
+// The anonymous result of a direct call lives through its match.
+// Restrict this owner to the final expression of an Option<Vec<u8>>
+// function. On every returning path the buffer is freed or moved.
+pub fn tail_byte_result(catalog: &[u64], s: &[u8], owner: usize, value: usize, brace: usize) -> usize {
+    if catalog.len() == 0 || value >= brace || brace >= s.len() || !ident(&s, value) || !at(&s, brace, b"{") { return 0; }
+    let mut open = next(&s, value);
+    if at(&s, open, b"::") { open = next(&s, next(&s, open)); }
+    if !at(&s, open, b"(") || next(&s, closing(&s, open)) != brace { return 0; }
+    if result_type_in(&catalog, &s, owner) != 89 { return 0; }
+    let body = body_start_in(&catalog, &s, owner);
+    let end = next(&s, closing(&s, brace));
+    if body >= value || end >= s.len() || end != closing(&s, body) { return 0; }
+    let out = result_type_in(&catalog, &s, find_fn(&catalog, &s, value));
+    if out == 800000018 || out == 800000085 { return out; }
+    0
+}
+
+// A final scalar match cannot return a view of its temporary buffer.
+// All arms return through release, after the last read of the capture.
+pub fn tail_optional_bytes(catalog: &[u64], s: &[u8], owner: usize, value: usize, brace: usize) -> bool {
+    if catalog.len() == 0 || value >= brace || brace >= s.len() || !ident(&s, value) || !at(&s, brace, b"{") { return false; }
+    let mut open = next(&s, value);
+    if at(&s, open, b"::") { open = next(&s, next(&s, open)); }
+    if !at(&s, open, b"(") || next(&s, closing(&s, open)) != brace { return false; }
+    let out = result_type_in(&catalog, &s, owner);
+    if out < 2 || out > 6 { return false; }
+    let body = body_start_in(&catalog, &s, owner);
+    let end = next(&s, closing(&s, brace));
+    if body >= value || end >= s.len() || end != closing(&s, body) { return false; }
+    return result_type_in(&catalog, &s, find_fn(&catalog, &s, value)) == 89;
+}
+
 pub fn release(catalog: &[u64], s: &[u8], owner: usize, start: usize, stop: usize) {
     if start == body_start_in(&catalog, &s, owner) { preserve(&catalog, &s, owner, start, false); }
     // A pure call can remove a pair or exchange an existing allocation.
@@ -330,6 +402,18 @@ pub fn release(catalog: &[u64], s: &[u8], owner: usize, start: usize, stop: usiz
                 variable(&s, snapshot);
                 if saved == 88 { print_str(".big);\n"); }
                 else { print_str(".data);\n"); }
+            }
+        }
+        if at(&s, p, b"match") {
+            let value = next(&s, p);
+            let brace = boundary(&s, value, stop);
+            if brace < stop && (tail_byte_result(&catalog, &s, owner, value, brace) != 0
+                || tail_optional_bytes(&catalog, &s, owner, value, brace)) {
+                print_str("if(");
+                temp(value, brace);
+                print_str(".some)free(");
+                temp(value, brace);
+                print_str(".value.data);\n");
             }
         }
         if at(&s, p, b"match") && at(&s, next(&s, p), b"shared_try_new") {
@@ -365,7 +449,7 @@ pub fn vector_local(catalog: &[u64], s: &[u8], owner: usize, name: usize, init: 
     if !at(&s, paren, b"(") || !at(&s, close, b")") || next(&s, close) != stop { return false; }
     let kind: usize = type_code_in(&catalog, &s, param_annotation(&s, name));
     if kind != 15 && kind != 56 && kind != 93 && !has_alloc(&catalog, &s, owner) { return false; }
-    if at(&s, next(&s, name), b":") && (kind == 54 || kind == 56 || kind == 91 || kind == 93 || owned_element(kind) != 0 || (kind >= 203886185 && kind <= 220663401) || (kind >= 170331751 && kind <= 187108967)) {
+    if at(&s, next(&s, name), b":") && (kind == 54 || kind == 56 || kind == 91 || kind == 64 || kind == 70 || kind == 75 || kind == 16777502 || kind == 16777504 || kind == 93 || owned_element(kind) != 0 || (kind >= 203886185 && kind <= 220663401) || series_kind(kind) == 3) {
         emit_type(kind);
     } else { print_str("m_vec "); }
     variable(&s, name);

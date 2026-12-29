@@ -1,0 +1,202 @@
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::byte_fields::text_line;
+use std::json::field;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_value::unsigned;
+use std::json_object::index;
+use std::json_object::get;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_members::object;
+use std::sha256::hex;
+
+fn dependencies(source: &[u8], log: &[u8], cases: bool) -> Option<usize> uses alloc {
+    let marker = b"#print axioms ";
+    let mut p = 0usize;
+    let mut q = 0usize;
+    let mut count = 0usize;
+    while p < source.len()
+        decreases source.len()-p
+    {
+        let line = text_line(&source,p)?;
+        let a = line.start;
+        let b = line.end;
+        p = line.next;
+        if b-a <= marker.len() || !starts_with(&source[a..b],&marker) { continue; }
+        let start = a+marker.len();
+        let decl = std::byte_fields::identifier(&source,start)?;
+        if decl.start != start || decl.end != b { return None; }
+        let name = std::bytes::copy(&source[start..b])?;
+        let short = equal(&name,b"arm_exit") || equal(&name,b"run_related");
+        let axioms = if cases { std::bytes::copy(b"[propext]")? }
+                     else if short { std::bytes::copy(b"[propext, Quot.sound]")? }
+                     else { std::bytes::copy(b"[propext, Classical.choice, Quot.sound]")? };
+        let expected = std::template::render_two(b"'NiuePay.Barrier.@0@' depends on axioms: @1@",&name,&axioms)?;
+        let row = text_line(&log,q)?;
+        if !equal(&log[row.start..row.end],&expected) || count >= 204 { return None; }
+        q = row.next;
+        count += 1;
+    }
+    if q != log.len() { return None; }
+    Some(count)
+}
+
+pub fn claims(modules: &[u8], logs: &[u8]) -> bool {
+    match check_claims(&modules,&logs) {
+        Some(n) => n == 204 && modules.len() > 0 && logs.len() > 0,
+        None => false,
+    }
+}
+
+fn check_claims(modules: &[u8], logs: &[u8]) -> Option<usize> uses alloc {
+    let files = index(&modules,0)?;
+    let reports = index(&logs,0)?;
+    if files.keys.len() != 5 || reports.keys.len() != 4 { return None; }
+    let labels = b"Barrier,BarrierOutcome,BarrierC,BarrierCases";
+    let mut count = 0usize;
+    for i in 0usize..4usize {
+        let key = std::byte_fields::column(&labels,i,44)?;
+        let name = std::bytes::copy(&labels[key.start..key.end])?;
+        let module = string(&modules,get(&files,&name)?)?;
+        let log = string(&logs,get(&reports,&name)?)?;
+        let n = dependencies(&module,&log,i == 3)?;
+        if count > 204 || n > 204-count { return None; }
+        count += n;
+    }
+    let edits = get(&files,b"BarrierEdits")?;
+    Some(count)
+}
+
+fn messages(expected: &[u8], text: &[u8]) -> Option<()> uses alloc {
+    let lines = array_offsets(&expected,0)?;
+    if lines.len() != 7 || std::bytes::occurrences(&text,b"error:") != 7 { return None; }
+    let mut n = 0usize;
+    let mut p = 0usize;
+    let prefix = b"BarrierEdits.lean:";
+    while p < text.len()
+        decreases text.len()-p
+    {
+        let line = text_line(&text,p)?;
+        p = line.next;
+        if !starts_with(&text[line.start..line.end],&prefix) { continue; }
+        let raw = std::bytes::copy(&text[line.start..line.end])?;
+        let hit = std::byte_pattern::search(&raw,b"BarrierEdits.lean:@d@:@d@: error: @l@",0)?;
+        if hit.start != 0 || hit.end != raw.len() || hit.captures.len() != 3 || n >= lines.len() { return None; }
+        let row = std::decimal::parse_u64(&hit.captures[0])?;
+        if row != unsigned(&expected,lines[n])? ||
+           find(&hit.captures[2],b"failed",0) == hit.captures[2].len() ||
+           find(&hit.captures[2],b"rfl",0) == hit.captures[2].len() { return None; }
+        n += 1;
+    }
+    if n != 7 { return None; }
+    Some(())
+}
+
+pub fn rejected(expected: &[u8], text: &[u8]) -> bool {
+    match messages(&expected,&text) {
+        Some(_) => text.len() > 0 && expected.len() > 0,
+        None => false,
+    }
+}
+
+fn digest(text: &[u8]) -> bool {
+    if text.len() != 64 { return false; }
+    for i in 0usize..64usize {
+        if i >= text.len() { return false; }
+        let c = text[i];
+        if !(c >= 48 && c <= 57) && !(c >= 97 && c <= 102) { return false; }
+    }
+    true
+}
+
+fn value(doc: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    std::json_value::encoded(&doc,field(&doc,0,&name))
+}
+
+fn hashes(doc: &[u8], pos: usize, count: usize) -> Option<Vec<u8>> uses alloc {
+    let entries = member_offsets(&doc,pos)?;
+    if entries.len() != count { return None; }
+    let mut map: Vec<u8> = vec_new();
+    for j in 0usize..entries.len() {
+        if j >= entries.len() { return None; }
+        let key = string(&doc,entries[j].key)?;
+        let raw = string(&doc,entries[j].value)?;
+        let hash = hex(&raw);
+        add(&mut map,&key,&hash,true)?;
+    }
+    object(&map)
+}
+
+fn checked_build(doc: &[u8], kind: &[u8], at: usize) -> Option<()> uses alloc {
+    let meta = index(&doc,at)?;
+    if meta.keys.len() != 5 { return None; }
+    let labels = b"model,object,header,driver,program";
+    for j in 0usize..5usize {
+        let span = std::byte_fields::column(&labels,j,44)?;
+        let key = std::bytes::copy(&labels[span.start..span.end])?;
+        let observed = string(&doc,get(&meta,&key)?)?;
+        if !digest(&observed) { return None; }
+        if j == 4 { continue; }
+        let pos = field(&doc,0,&key);
+        let expected = string(&doc,if j == 3 { pos } else { field(&doc,pos,&kind) })?;
+        if !equal(&observed,&expected) { return None; }
+    }
+    Some(())
+}
+
+fn runs(doc: &[u8], summary: &[u8], data: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let at = field(&doc,0,b"builds");
+    let builds = index(&doc,at)?;
+    if builds.keys.len() != 2 { return None; }
+    checked_build(&doc,b"fixed",get(&builds,b"fixed")?)?;
+    checked_build(&doc,b"no-fold",get(&builds,b"no-fold")?)?;
+    let observed = hex(&data);
+    let mut fields: Vec<u8> = vec_new();
+    add_value(&mut fields,b"builds",&doc,at)?;
+    add(&mut fields,b"observations",&observed,true)?;
+    add(&mut fields,b"per_build",&summary,false)?;
+    object(&fields)
+}
+
+pub fn report(doc: &[u8], text: &[u8], rows: &[u8], captured: &[u8], first: &[u8], second: &[u8])
+        -> Option<Vec<u8>> {
+    if !equal(&first,&second) { return None; }
+    let modules = value(&doc,b"modules")?;
+    let outputs = value(&doc,b"logs")?;
+    let expected = value(&doc,b"expected")?;
+    if !claims(&modules,&outputs) || !rejected(&expected,&text) { return None; }
+    let observed = std::json_object::checked(&first)?;
+    let summary = reset::inspect(&rows,&captured,&observed)?;
+    let native = runs(&doc,&summary,&first)?;
+    let parts = field(&doc,0,b"parts");
+    let fixed = hashes(&doc,field(&doc,parts,b"fixed"),20)?;
+    let control = hashes(&doc,field(&doc,parts,b"no-fold"),22)?;
+    let mut defs: Vec<u8> = vec_new();
+    add(&mut defs,b"fixed",&fixed,false)?;
+    add(&mut defs,b"no-fold",&control,false)?;
+    let ids = object(&defs)?;
+    let programs = hashes(&modules,0,5)?;
+    let examples = cases::examples(100)?;
+    let negative = hex(&text);
+    let mut fields: Vec<u8> = vec_new();
+    add_value(&mut fields,b"parent",&doc,field(&doc,0,b"parent"))?;
+    add_value(&mut fields,b"sail",&doc,field(&doc,0,b"sail"))?;
+    add_value(&mut fields,b"runtime",&doc,field(&doc,0,b"runtime"))?;
+    add_value(&mut fields,b"projected",&doc,field(&doc,0,b"projected"))?;
+    add(&mut fields,b"definitions",&ids,false)?;
+    add(&mut fields,b"instructions",&examples,false)?;
+    add(&mut fields,b"logs",&outputs,false)?;
+    add(&mut fields,b"negative",&negative,true)?;
+    add(&mut fields,b"modules",&programs,false)?;
+    add(&mut fields,b"declarations",b"204",false)?;
+    add(&mut fields,b"native",&native,false)?;
+    let raw = object(&fields)?;
+    let pretty = std::json_text::indented(&raw,2)?;
+    let report = std::bytes::concat(&pretty,b"\n")?;
+    if report.len() <= 2 { return None; }
+    Some(report)
+}

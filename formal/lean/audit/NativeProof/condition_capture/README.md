@@ -13,7 +13,7 @@ bash local_controls.sh --lookup --history "$history"
 bash local_reports.sh --evaluation --history "$history" --observe
 ```
 
-The C bridge in `local_guard_capture.py` runs each build and hands the
+The C bridge in `local_guard_capture.sh` runs each build and hands the
 generated source and observed bytes to the Makoto readers. Every argument
 after a native mode is a file path. The readers use compact JSON for the
 decoded records and the original bytes for C source and observer lines.

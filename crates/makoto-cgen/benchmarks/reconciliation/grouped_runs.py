@@ -17,7 +17,6 @@ import mixes
 import paired_stats
 import room_chain
 import room_controls
-import driver
 from run import check_timing
 
 digest, require = mixes.digest, mixes.require
@@ -40,7 +39,7 @@ CHAIN_CODE = {
 
 def rust_body(path):
     image = mixes.arm.Image(path)
-    start, raw = driver.unique(image, "_4main6corpus10ref_record")
+    start, raw = mixes.arm.unique(image, "_4main6corpus10ref_record")
     require(raw and len(raw) % 4 == 0 and
             not any(start - 8 < p < start + len(raw) for p in image.patches),
             "invalid Rust control body")

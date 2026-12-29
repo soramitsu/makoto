@@ -1,0 +1,105 @@
+use std::byte_fields::text_line;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::hexadecimal;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::occurrences;
+use std::utf8::scalars;
+use std::utf8::valid;
+use std::unicode::whitespace;
+
+// Accept exactly one bracketed, nonempty list of lowercase 32-bit words.
+// Whitespace is permitted only before a word. Read the complete declaration
+// before comparing values so malformed suffixes cannot pass unnoticed.
+fn parse(data: &[u8]) -> Option<Vec<u64>> uses alloc {
+    let chars = scalars(&data)?;
+    if chars.len() < 12 || chars[0] != 91 || chars[chars.len()-1] != 93 { return None; }
+    let mut words: Vec<u64> = vec_new();
+    let mut cursor = 0usize;
+    let mut word = 0u64;
+    for pos in 1usize..chars.len() {
+        if pos >= chars.len() { return None; }
+        let ch = chars[pos];
+        if cursor == 0 {
+            // Unicode splits fields at the ASCII information separators,
+            // but they are not valid leading space for an integer literal.
+            if ch >= 28 && ch <= 31 { return None; }
+            if whitespace(ch) { continue; }
+            if ch != 48 { return None; }
+            cursor = 1;
+        } else if cursor == 1 {
+            if ch != 120 { return None; }
+            cursor = 2;
+        } else if cursor < 10 {
+            let mut digit = 0u64;
+            if ch >= 48 && ch <= 57 { digit = (ch-48) as u64; }
+            else if ch >= 97 && ch <= 102 { digit = (ch-87) as u64; }
+            else { return None; }
+            if word > 0xfffffff || digit > 15 { return None; }
+            word = word*16+digit;
+            cursor += 1;
+        } else {
+            let room = vec_try_reserve(&mut words,1);
+            if !room { return None; }
+            vec_push(&mut words,word);
+            if pos+1 == chars.len() { return Some(words); }
+            if ch != 44 { return None; }
+            word = 0;
+            cursor = 0;
+        }
+    }
+    None
+}
+
+pub fn check(source: &[u8], name: &[u8], expected: &[u64]) -> Option<Vec<u8>> {
+    if name.len() == 0 || !valid(&source) { return None; }
+    let head = concat(b"def ",&name)?;
+    let prefix = concat(&head,b" : List Nat := ")?;
+    if occurrences(&source,&prefix) != 1 { return concat(b"ambiguous Lean words ",&name); }
+    let start = find(&source,&prefix,0);
+    if start >= source.len() || prefix.len() > source.len()-start { return None; }
+    let first = start+prefix.len();
+    let last = find(&source,b"\n\n",first);
+    if first > last || last > source.len() { return None; }
+    let actual = match parse(&source[first..last]) {
+        Some(words) => words,
+        None => { return concat(b"unexpected Lean syntax ",&name); },
+    };
+    if actual.len() != expected.len() { return concat(b"different Lean words ",&name); }
+    for i in 0usize..actual.len() {
+        if i >= actual.len() || i >= expected.len() { return None; }
+        if actual[i] != expected[i] { return concat(b"different Lean words ",&name); }
+    }
+    copy(b"")
+}
+
+pub fn address(source: &[u8], name: &[u8], expected: u64) -> Option<Vec<u8>> {
+    if name.len() == 0 || !valid(&source) { return None; }
+    let mut out = writer();
+    put(&mut out,b"def ");
+    put(&mut out,&name);
+    put(&mut out,b" : Nat := 0x");
+    hexadecimal(&mut out,expected,1);
+    let target = finish(out)?;
+    let mut pos = 0usize;
+    let mut seen = false;
+    while pos < source.len()
+        decreases source.len()-pos
+    {
+        let line = text_line(&source,pos)?;
+        if line.start > line.end || line.end > source.len() || line.next <= pos || line.next > source.len() {
+            return None;
+        }
+        if equal(&source[line.start..line.end],&target) {
+            if seen { return concat(b"different linked address ",&name); }
+            seen = true;
+        }
+        pos = line.next;
+    }
+    if !seen { return concat(b"different linked address ",&name); }
+    copy(b"")
+}

@@ -1,5 +1,7 @@
 // Source plans, release controls and Lean reductions for the three
 // private-program families. No certificate or Lean object is trusted.
+mod release;
+mod actions;
 use std::byte_pool::pool;
 use std::byte_pool::intern;
 use std::byte_writer::Writer;
@@ -354,10 +356,43 @@ fn sample(kind: &[u8], plan: &[u8], pos: usize, folder: &[u8], program: &[u8], p
 }
 
 fn run(mode: &[u8], kind: &[u8]) -> Option<Vec<u8>> uses env,fs,alloc {
+    if equal(&mode,b"action") { return actions::run(&kind); }
+    if equal(&mode,b"producers") || equal(&mode,b"prior-controls") {
+        let dir = std::file_args::path_argument(3)?;
+        return release::producers(&kind,&dir,equal(&mode,b"prior-controls"));
+    }
+    if equal(&mode,b"identity") {
+        let dir = std::file_args::path_argument(3)?;
+        let fixture = std::file_args::path_argument(4)?;
+        if equal(&kind,b"counter") {
+            return release::identify(&dir,&fixture,24,b"39e11af694814b764780b3429f6b9049f34bc38ec16499bc5add266999910e02");
+        }
+        if !equal(&kind,b"sample") { return None; }
+        let n = std::decimal::argument(5,65536)?;
+        let pin = std::file_args::path_argument(6)?;
+        return release::identify(&dir,&fixture,n as usize,&pin);
+    }
     let raw = input(3)?;
     let doc = compact(&raw)?;
     let pos = suite(&doc,&kind)?;
     if equal(&mode,b"plan") { return plan(&doc,pos,&kind); }
+    if equal(&mode,b"rows") {
+        let cases = plan(&doc,pos,&kind)?;
+        return release::rows(&cases);
+    }
+    if equal(&mode,b"inventory") {
+        let cases = plan(&doc,pos,&kind)?;
+        let archive = std::file_args::path_argument(4)?;
+        let results = std::file_args::path_argument(5)?;
+        let format = std::file_args::path_argument(6)?;
+        return release::inventory(&cases,&archive,&results,&format);
+    }
+    if equal(&mode,b"binding") {
+        let mut fields: Vec<u8> = vec_new();
+        std::json_members::add_value(&mut fields,b"boundary",&doc,field(&doc,pos,b"boundary"))?;
+        std::json_members::add(&mut fields,b"alignment",b"formatted_ok",true)?;
+        return std::json_members::object(&fields);
+    }
     if equal(&mode,b"controls") {
         let mut key = [0u8;32];
         let n = os_arg(4,&mut key);

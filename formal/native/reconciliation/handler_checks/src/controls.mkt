@@ -1,0 +1,45 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+
+// The external decoder and symbolic memory interpreter run each edit.
+// Keep expected failures separate from the requests sent to the host.
+fn edit(out: &mut Writer, requests: bool, query: &[u8], failure: &[u8]) uses alloc {
+    if requests { put(&mut out,&query); }
+    else {
+        put(&mut out,b"\"handler ");
+        put(&mut out,&failure);
+        put(&mut out,b"\"");
+    }
+}
+
+pub fn cases(requests: bool, extra: bool) -> Option<Vec<u8>> {
+    let mut out = writer();
+    put(&mut out,b"[");
+    if extra {
+        edit(&mut out,requests,b"[\"spill\",1,32]",b"transfer type");
+        put(&mut out,b",");
+        edit(&mut out,requests,b"[\"spill\",1,64]",b"transfer value");
+        put(&mut out,b",");
+        edit(&mut out,requests,b"[\"lane\",-199,0]",b"byte or lane");
+    } else {
+        edit(&mut out,requests,b"[\"drop\",1]",b"coverage");
+        put(&mut out,b",");
+        // Flip imm14 bit zero in the TBNZ at 0x408cc. The host
+        // re-decodes the changed instruction before submitting it.
+        edit(&mut out,requests,b"[\"target\",264396,32]",b"edge");
+        put(&mut out,b",");
+        edit(&mut out,requests,b"[\"reverse\",1]",b"address");
+        put(&mut out,b",");
+        edit(&mut out,requests,b"[\"truncate\",1]",b"transfer count");
+        put(&mut out,b",");
+        edit(&mut out,requests,b"[\"register\",18,0]",b"register x18");
+        put(&mut out,b",");
+        edit(&mut out,requests,b"[\"register\",10,2]",b"register x10");
+    }
+    put(&mut out,b"]");
+    let bytes = finish(out)?;
+    if bytes.len() < 3 { return None; }
+    Some(bytes)
+}

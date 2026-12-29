@@ -1,0 +1,102 @@
+pub fn load(cells: &[u64], start: usize, width: usize) -> Word {
+    if width == 0 || width > 8 || start >= cells.len() || width > cells.len()-start { return Word::Invalid; }
+    let stop = start + width;
+    let first = cells[start];
+    if first > 256 {
+        // A lane token uses three bits each for width-1 and index.
+        let high = first >> 6;
+        if high < 5 || (first & 63) != ((width-1) as u64)*8 { return Word::Invalid; }
+        for i in start..stop {
+            if i < start || i-start > 7 || cells[i] != (first | ((i-start) as u64)) { return Word::Invalid; }
+        }
+        return Word::Symbol(high-5);
+    }
+    let mut value = 0u64;
+    for i in start..stop {
+        let cell = cells[i];
+        if cell == 0 || cell > 256 || i < start || i-start > 7 { return Word::Invalid; }
+        value = value | ((cell-1) <<% (8*((i-start) as u32)));
+    }
+    Word::Bits(value)
+}
+
+fn token(id: u64, width: usize) -> u64 {
+    if id > 0x03fffffffffffffa || width == 0 || width > 8 { return 0; }
+    ((id+5)<<6) | (((width-1) as u64)<<3)
+}
+
+pub fn store(cells: &mut [u64], start: usize, width: usize, value: Word) -> bool {
+    if width == 0 || width > 8 || start > cells.len() || width > cells.len()-start { return false; }
+    let stop = start + width;
+    match value {
+        Word::Invalid => { return false; },
+        Word::Bits(bits) => {
+            if width < 8 && (bits >> (8*(width as u32))) != 0 { return false; }
+            let mut left = bits;
+            for i in start..stop {
+                cells[i] = (left & 255) + 1;
+                left = left >> 8;
+            }
+        },
+        Word::Symbol(id) => {
+            if id > 0x03fffffffffffffa { return false; }
+            let first = token(id,width);
+            for i in start..stop {
+                cells[i] = first | ((i-start) as u64);
+            }
+        },
+    }
+    true
+}
+
+// Preserve the identity of every byte on a vector move. A later scalar
+// load still checks that the lanes name one complete word.
+pub fn copy_initialized(dest: &mut [u64], offset: usize, src: &[u64], start: usize, count: usize) -> bool {
+    if offset > dest.len() || count > dest.len()-offset ||
+       start > src.len() || count > src.len()-start { return false; }
+    for i in 0usize..count {
+        if src[start+i] == 0 { return false; }
+    }
+    for i in 0usize..count {
+        dest[offset+i] = src[start+i];
+    }
+    true
+}
+
+// A concrete vector can span two scalar words. Keep the initialized
+// cell encoding used by load/store, and never coerce symbols into bits.
+pub fn load_bits(cells: &[u64], start: usize, width: usize) -> Option<u128> {
+    if width == 0 || width > 16 || start > cells.len() || width > cells.len()-start { return None; }
+    let mut value = 0u128;
+    for i in 0usize..width {
+        if i >= 16 || start > cells.len() || i >= cells.len()-start { return None; }
+        let cell = cells[start+i];
+        if cell == 0 || cell > 256 { return None; }
+        value = value | (((cell-1) as u128) <<% ((8*i) as u32));
+    }
+    Some(value)
+}
+
+pub fn store_bits(cells: &mut [u64], start: usize, width: usize, value: u128) -> bool {
+    if width == 0 || width > 16 || start > cells.len() || width > cells.len()-start { return false; }
+    if width < 16 && (value >> (8*(width as u32))) != 0 { return false; }
+    let mut left = value;
+    for i in start..start+width {
+        cells[i] = (((left % 256) as u8) as u64)+1;
+        left = left >> 8;
+    }
+    true
+}
+
+pub fn symbols(cells: &mut [u64], width: usize, first: u64) -> bool {
+    if width == 0 || width > 8 || cells.len()%width != 0 { return false; }
+    let count = (cells.len()/width) as u64;
+    if count == 0 { return true; }
+    if first > 0x03fffffffffffffa || count-1 > 0x03fffffffffffffa-first { return false; }
+    // The last ID fits and no partial word remains. The lane is always
+    // in 0..width, so it cannot overlap the width field of the token.
+    for i in 0usize..cells.len() {
+        cells[i] = token(first +% ((i/width) as u64),width) | ((i%width) as u64);
+    }
+    true
+}

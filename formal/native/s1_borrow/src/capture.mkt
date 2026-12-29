@@ -1,0 +1,121 @@
+use std::bytes::equal;
+use std::bytes::copy;
+use std::bytes::find;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_members::add;
+use storage::doc;
+use storage::sorted;
+
+pub fn event(raw: &[u8], verify: bool) -> Option<Vec<u8>> {
+    if raw.len() == 0 { return None; }
+    let mut pos = 0usize;
+    let mut found: Vec<u8> = vec_new();
+    while pos < raw.len() decreases raw.len()-pos {
+        let line = std::byte_fields::line(&raw,pos)?;
+        let row = std::json_object::checked(&raw[line.start..line.end])?;
+        let k = field(&row,0,b"kind");
+        if verify && is_value(&row,k,b"\"verify\"") || !verify && is_value(&row,k,b"\"release\"") {
+            if found.len() > 0 { return None; }
+            found = if verify {
+                std::json_members::select_fields(&row,0,b"[\"kind\",\"ofuda\",\"artifact\",\"reviewed\",\"outcome\"]")?
+            } else {
+                std::json_members::select_fields(&row,0,b"[\"kind\",\"ofuda\",\"artifact\",\"reviewed\",\"obligations\"]")?
+            };
+        }
+        pos = line.next;
+    }
+    std::json_file::ordered(&found,false)
+}
+
+pub fn array(folder: &[u8], count: usize) -> Option<Vec<u8>> {
+    if count == 0 || count > 4096 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..count {
+        if i > 0 { put(&mut out,b","); }
+        let name = storage::indexed(i,b".json")?;
+        let raw = doc(&folder,&name,false)?;
+        put(&mut out,&raw);
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+pub fn evidence(ofuda: &[u8]) -> Option<Vec<u8>> {
+    if ofuda.len() == 0 { return None; }
+    let rows = array_offsets(&ofuda,field(&ofuda,0,b"obligations"))?;
+    if rows.len() != 16 { return None; }
+    let mut out = writer();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let id = string(&ofuda,field(&ofuda,rows[i],b"id"))?;
+        let key = string(&ofuda,field(&ofuda,rows[i],b"evidence"))?;
+        let name = std::makoto_digest::key(&key)?;
+        let word = std::byte_fields::word(&id,0)?;
+        if word.start != 0 || word.end != id.len() || find(&id,b"\0",0) < id.len() { return None; }
+        put(&mut out,&name);
+        put(&mut out,b" ");
+        put(&mut out,&id);
+        put(&mut out,b"\n");
+    }
+    finish(out)
+}
+
+fn digest(path: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let file = match std::file_snapshot::digest(&path,536870912) {
+        Ok(value) => value, Err(_) => { return None; },
+    };
+    copy(&file.hash)
+}
+
+pub fn tools(compiler: &[u8], harness: &[u8]) -> Option<Vec<u8>> {
+    if compiler.len() == 0 || harness.len() == 0 { return None; }
+    let tool = digest(&compiler)?;
+    let exporter = digest(&harness)?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"compiler",&tool,true)?;
+    add(&mut fields,b"harness",&exporter,true)?;
+    sorted(&fields)
+}
+
+pub fn identities(plan: &[u8]) -> Option<Vec<u8>> {
+    if plan.len() == 0 { return None; }
+    let tool = string(&plan,field(&plan,0,b"compiler"))?;
+    let exporter = string(&plan,field(&plan,0,b"harness"))?;
+    if tool.len() != 64 || exporter.len() != 64 { return None; }
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"compiler",&tool,true)?;
+    add(&mut fields,b"harness",&exporter,true)?;
+    sorted(&fields)
+}
+
+// Only accept a complete gzip member whose CRC and output length match.
+pub fn expand(data: &[u8]) -> Option<Vec<u8>> {
+    if data.len() < 18 { return None; }
+    let size = std::little_endian::load32(&data,data.len()-4) as usize;
+    if size == 0 || size > 67108864 { return None; }
+    let mut out = std::bytes::repeat(0,size)?;
+    let expanded = flate_gzip::gunzip(&data,&mut out);
+    let n = match expanded { Ok(v) => v, Err(_) => { return None; }, };
+    if n != size { return None; }
+    std::json_file::ordered(&out,false)
+}
+
+// gzip -n -9 uses the Unix OS code even on macOS. The older producer
+// wrote zlib's platform code. The archive hashes the compressed file.
+pub fn gzip(data: &[u8], raw: &[u8], platform: &[u8]) -> Option<Vec<u8>> {
+    if data.len() < 18 || !std::bytes::starts_with(&data,b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x02") { return None; }
+    let checked = expand(&data)?;
+    if !equal(&checked,&raw) { return None; }
+    let mut out = copy(&data)?;
+    if out.len() < 18 { return None; }
+    if equal(&platform,b"Darwin") { out[9] = 19; }
+    else if equal(&platform,b"Linux") { out[9] = 3; }
+    Some(out)
+}

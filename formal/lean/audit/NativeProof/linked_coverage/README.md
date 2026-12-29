@@ -9,7 +9,7 @@ out=$(mktemp -d)
 "$k" --package std/text proof-coverage --report "$out/text.json"
 "$k" --package std/collections proof-coverage --report "$out/collections.json"
 "$k" --package examples/0.2/kvstore proof-coverage --report "$out/kvstore.json"
-KAMOTSU="$k" python3 -B formal/lean/audit/NativeProof/linked_library_coverage.py \
+KAMOTSU="$k" bash formal/lean/audit/NativeProof/linked_library_coverage.sh \
     --kamotsu "$k" --text "$out/text.json" --collections "$out/collections.json" \
     --kvstore "$out/kvstore.json" --report-controls --remaining "$out/remaining.tsv"
 ```

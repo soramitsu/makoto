@@ -14,12 +14,12 @@ this checkout. The history needs `process.c`, `arena.json`,
 
 ```sh
 bash stdio_inventory/test.sh
-python3 -B local_memory_sites.py --stdio --history "$history" --controls
-python3 -B local_memory_sites.py --stdio --history "$history" --readback --controls
+bash local_memory_sites.sh --stdio --history "$history" --controls
+bash local_memory_sites.sh --stdio --history "$history" --readback --controls
 ```
 
 Repeat the two live checks with `--sanitize` to include sanitizer headers.
-The [host](../local_memory_sites.py) isolates the sources, reinstalls the
+The [host](../local_memory_sites.sh) isolates the sources, reinstalls the
 observer, invokes Clang and compares the installation byte for byte.
 The [eight edits](src/edits.mkt) change a forwarding call, event operands,
 a log destination, a macro, an untracked write, standard output, an

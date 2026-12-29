@@ -1,0 +1,126 @@
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::bytes::copy;
+use std::json_members::add;
+use std::json_members::object;
+use std::json_object::index;
+use std::json_object::get;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+
+// A get and an update select the same source declaration. Retain the
+// original complete C definitions for the lifetime and mutation checks.
+struct Selection {
+    fields: Vec<u8>,
+    code: Vec<u8>,
+    hashes: Vec<u8>,
+}
+
+fn selected(model: &[u8], fields: &[u8]) -> Option<Selection> uses alloc {
+    let declarations = index(&fields,0)?;
+    let spans = std::c_tokens::definition_spans(&model,b"z")?;
+    let mut out = Selection { fields:vec_new(), code:vec_new(), hashes:vec_new() };
+    for i in 0usize..spans.len() {
+        if i >= spans.len() { return None; }
+        let a = spans[i][0];
+        let b = spans[i][1];
+        if a >= b || b > model.len() { return None; }
+        let key = copy(&model[a..b])?;
+        let prefix = if starts_with(&key,b"z_get_") { 6usize }
+                     else if starts_with(&key,b"z_update_") { 9usize } else { continue; };
+        if prefix >= key.len() { return None; }
+        let at = get(&declarations,&key[prefix..key.len()])?;
+        std::json_members::add_value(&mut out.fields,&key,&fields,at)?;
+        let start = spans[i][2];
+        let end = spans[i][3];
+        if start >= end || end > model.len() { return None; }
+        let hash = std::sha256::hex(&model[start..end]);
+        add(&mut out.hashes,&key,&hash,true)?;
+        add(&mut out.code,&key,&model[start..end],true)?;
+    }
+    Some(out)
+}
+
+fn widths(counts: [usize;6]) -> Option<Vec<u8>> uses alloc {
+    let names = [copy(b"get32")?,copy(b"get64")?,copy(b"get128")?,copy(b"update32")?,copy(b"update64")?,copy(b"update128")?];
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..6usize {
+        let n = std::decimal::digits(counts[i] as u64)?;
+        if counts[i] > 0 { add(&mut out,&names[i],&n,false)?; }
+    }
+    object(&out)
+}
+
+pub fn inspect(model: &[u8], fields: &[u8], control: bool) -> Option<Vec<u8>> {
+    if model.len() == 0 || fields.len() == 0 { return None; }
+    let data = selected(&model,&fields)?;
+    let layouts = object(&data.fields)?;
+    let rows = layout::sorted(&layouts)?;
+    let want = if control { 1959usize } else { 1957usize };
+    if rows.len() != want { return None; }
+    let bodies = object(&data.code)?;
+    let names = index(&bodies,0)?;
+    let mut counts = [0usize;6];
+    let mut aliases = 0usize;
+    let mut unfolded = 0usize;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let at = get(&names,&rows[i].key)?;
+        let body = std::json_value::string(&bodies,at)?;
+        if changes::validate(&rows[i],&body,control)? {
+            if aliases >= 496 { return None; }
+            aliases += 1;
+        }
+        if control && equal(&rows[i].key,b"z_update_DBGOSLSR_Type_OSLM") {
+            if unfolded > 0 { return None; }
+            unfolded = 1;
+        }
+        let base = if rows[i].setter { 3usize } else { 0usize };
+        let offset = if rows[i].width == 32 { 0usize } else if rows[i].width == 64 { 1usize } else { 2usize };
+        let id = base+offset;
+        if id >= 6 || counts[id] >= want { return None; }
+        counts[id] += 1;
+    }
+    if aliases != 496 || (control && unfolded != 1) { return None; }
+    let life = cells::inspect(&model,&rows,&bodies)?;
+    let sizes = widths(counts)?;
+    let hashes = object(&data.hashes)?;
+    let model_hash = std::sha256::hex(&model);
+    let mut out = writer();
+    put(&mut out,b"[");
+    put(&mut out,&layouts);
+    put(&mut out,b",{\"lifecycle\":");
+    put(&mut out,&life);
+    put(&mut out,b",\"widths\":");
+    put(&mut out,&sizes);
+    put(&mut out,b",\"bodies\":");
+    put(&mut out,&hashes);
+    put(&mut out,b",\"model\":\"");
+    put(&mut out,&model_hash);
+    put(&mut out,b"\"},{\"position\":");
+    number(&mut out,rows.len() as u64);
+    put(&mut out,b",\"alias\":");
+    number(&mut out,aliases as u64);
+    put(&mut out,b",\"unused\":");
+    number(&mut out,unfolded as u64);
+    put(&mut out,b"}]");
+    let doc = finish(out)?;
+    if doc.len() == 0 { return None; }
+    Some(doc)
+}
+
+fn shared(fixed: &[u8], control: &[u8], stock: &[u8]) -> Option<bool> uses alloc {
+    let a = std::json_order::sorted_ascii(&fixed)?;
+    let b = std::json_order::sorted_ascii(&control)?;
+    let c = std::json_order::sorted_ascii(&stock)?;
+    if !equal(&a,&c) || std::json::count(&a,0)? != 1957 { return None; }
+    let less = std::json_edit::remove_member(&b,0,b"z_get_MDCR_EL2_Type_EBWE")?;
+    let rest = std::json_edit::remove_member(&less,0,b"z_get_MDSCR_EL1_Type_EMBWE")?;
+    Some(equal(&a,&rest))
+}
+
+pub fn compare(fixed: &[u8], control: &[u8], stock: &[u8]) -> bool {
+    fixed.len() > 0 && control.len() > 0 && stock.len() > 0 && shared(&fixed,&control,&stock) == Some(true)
+}

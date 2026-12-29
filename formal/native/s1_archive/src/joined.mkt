@@ -1,0 +1,600 @@
+use std::bytes::equal;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::bytes::starts_with;
+use std::byte_fields::word;
+use std::byte_fields::contains_word;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::json::field;
+use std::json::count;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::same_encoded;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_members::object;
+use std::json_object::checked;
+use std::json_object::index;
+use std::json_object::get;
+use std::json_order::sorted_utf8;
+use std::makoto_digest::v1;
+use std::sha256::hex;
+
+fn join(dir: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match std::path::join(&dir,&name) { Ok(p) => Some(p), Err(_) => None, }
+}
+
+fn read(dir: &[u8], file: &[u8]) -> Option<Vec<u8>> uses alloc, fs {
+    let path = join(&dir,&file)?;
+    match std::file_snapshot::read(&path,67108864) { Ok(data) => Some(data), Err(_) => None, }
+}
+
+fn table_file(job: &[u8], name: &[u8], file: &[u8]) -> Option<Vec<u8>> uses alloc, fs {
+    let dir = join(&job,&name)?;
+    read(&dir,&file)
+}
+
+fn save(dir: &[u8], file: &[u8], data: &[u8]) -> Option<()> uses alloc, fs {
+    let path = join(&dir,&file)?;
+    match std::fs::write_new(&path,&data) { Ok(_) => Some(()), Err(_) => None, }
+}
+
+fn member(doc: &[u8], p: usize, name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    string(&doc,field(&doc,p,&name))
+}
+
+fn formatted(raw: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let json = std::json_order::sorted_ascii(&raw)?;
+    let pretty = std::json_text::indented(&json,2)?;
+    concat(&pretty,b"\n")
+}
+
+fn tables(structured: bool) -> Option<Vec<u8>> uses alloc {
+    if structured { copy(b"Branch Loop") } else { copy(b"Count Guarded Nested") }
+}
+
+fn samples(structured: bool) -> Option<Vec<u8>> uses alloc {
+    if structured { copy(b"Branch Loop Join First Math Else") } else { tables(false) }
+}
+
+// The two structured refusals stop before publication. Only Branch and
+// Loop publish traces for the proof generator. The other four go to the VM.
+fn goals(name: &[u8]) -> Option<usize> {
+    if equal(&name,b"Nested") { return Some(12); }
+    if equal(&name,b"Count") || equal(&name,b"Guarded") { return Some(8); }
+    if equal(&name,b"Loop") { return Some(6); }
+    if equal(&name,b"Join") { return Some(3); }
+    if contains_word(b"Branch First Math Else",&name) { return Some(4); }
+    if equal(&name,b"FalseCall") || equal(&name,b"Stall") { return Some(0); }
+    None
+}
+
+fn digest_file(fields: &mut Vec<u8>, dir: &[u8], name: &[u8]) -> Option<()> uses fs,alloc {
+    let data = read(&dir,&name)?;
+    let hash = hex(&data);
+    add(&mut fields,&name,&hash,true)
+}
+
+fn digest_list(fields: &mut Vec<u8>, dir: &[u8], names: &[u8]) -> Option<()> uses fs,alloc {
+    let mut pos = 0usize;
+    while pos < names.len() decreases names.len()-pos {
+        let part = word(&names,pos)?;
+        digest_file(&mut fields,&dir,&names[part.start..part.end])?;
+        pos = part.next;
+    }
+    Some(())
+}
+
+fn registered_core(folder: &[u8], doc: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let core = read(&folder,b"core.json")?;
+    let id = v1(b"core",&core)?;
+    let claimed = member(&doc,0,b"core")?;
+    if !equal(&id,&claimed) { return None; }
+    Some(id)
+}
+
+fn evidence(doc: &[u8], row: usize) -> Option<Vec<u8>> uses alloc {
+    let pin = member(&doc,row,b"evidence")?;
+    let file = std::makoto_digest::key(&pin)?;
+    concat(b"arith.evidence/",&file)
+}
+
+fn mixed_input(base: &[u8], name: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let folder = join(&base,&name)?;
+    let original = join(&base,b"fixtures")?;
+    let fixture = join(&original,&name)?;
+    let manifest = read(&folder,b"arith.ofuda")?;
+    let previous = read(&fixture,b"arith.ofuda")?;
+    let doc = sorted_utf8(&manifest)?;
+    let prior = sorted_utf8(&previous)?;
+    let core = registered_core(&folder,&doc)?;
+    if !same_encoded(&doc,field(&doc,0,b"base"),&prior,field(&prior,0,b"base")) ||
+       !same_encoded(&doc,field(&doc,0,b"obligations"),&prior,field(&prior,0,b"obligations")) { return None; }
+    let rows = array_offsets(&doc,field(&doc,0,b"obligations"))?;
+    if rows.len() != goals(&name)? { return None; }
+    let mut claims: Vec<u8> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let id = member(&doc,rows[i],b"id")?;
+        let file = evidence(&doc,rows[i])?;
+        let data = read(&folder,&file)?;
+        let reference = read(&fixture,&file)?;
+        if !equal(&data,&reference) { return None; }
+        let hash = hex(&data);
+        add(&mut claims,&id,&hash,true)?;
+    }
+    let files = object(&claims)?;
+    let ofuda = v1(b"ofuda",&manifest)?;
+    let n = std::decimal::digits(rows.len() as u64)?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"core",&core,true)?;
+    add(&mut fields,b"ofuda",&ofuda,true)?;
+    add(&mut fields,b"count",&n,false)?;
+    add(&mut fields,b"files",&files,false)?;
+    object(&fields)
+}
+
+// The host runs receipt_identity on every positive structured example
+// and supplies the byte-for-byte definition file from the same checkout.
+fn structured_input(base: &[u8], name: &[u8], definitions: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let dir = join(&base,&name)?;
+    let raw = read(&dir,b"inventory.json")?;
+    let inv = checked(&raw)?;
+    let core = registered_core(&dir,&inv)?;
+    let defs = read(&dir,b"definitions.txt")?;
+    let contract = read(&dir,b"main.spec.mkt")?;
+    if contract.len() != 0 || !equal(&definitions,&defs) { return None; }
+    let mut fields: Vec<u8> = vec_new();
+    digest_list(&mut fields,&dir,b"main.mkt main.spec.mkt definitions.txt core.json inventory.json")?;
+    let n = goals(&name)?;
+    if n == 0 { return object(&fields); }
+    // The receipt reader follows each obligation to its named file.
+    // Also reject unreferenced objects, including hidden directory entries.
+    let proofs = join(&dir,b"arith.evidence")?;
+    let entries = match std::directory::names(&proofs,n) { Ok(files) => files, Err(_) => { return None; } };
+    if entries.len() != n { return None; }
+    let manifest = read(&dir,b"arith.ofuda")?;
+    let doc = checked(&manifest)?;
+    let tag = member(&doc,0,b"core")?;
+    let rows = array_offsets(&doc,field(&doc,0,b"obligations"))?;
+    if n != rows.len() || !equal(&tag,&core) || !is_value(&doc,field(&doc,0,b"entry_points"),b"[\"main::main\"]") ||
+       !is_value(&doc,field(&doc,0,b"assumptions"),b"[]") { return None; }
+    digest_list(&mut fields,&dir,b"Kamotsu.toml Kamotsu.lock Prelude.lean arith.ofuda arith")?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let file = evidence(&doc,rows[i])?;
+        digest_file(&mut fields,&dir,&file)?;
+        if equal(&name,b"Branch") || equal(&name,b"Loop") {
+            let id = std::decimal::digits(i as u64)?;
+            let trace = std::template::render_one(b"trace@0@.json",&id)?;
+            digest_file(&mut fields,&dir,&trace)?;
+        }
+    }
+    object(&fields)
+}
+
+pub fn inputs(scope: &[u8], job: &[u8], archive: &[u8]) -> Option<Vec<u8>> {
+    if job.len() == 0 || archive.len() == 0 { return None; }
+    let structured = equal(&scope,b"structured");
+    if !structured && !equal(&scope,b"mixed") { return None; }
+    let names = if structured { copy(b"Branch Loop Join First Math Else FalseCall Stall")? } else { tables(false)? };
+    let defs = if structured { read(&job,b"definitions")? } else { vec_new() };
+    let mut fields: Vec<u8> = vec_new();
+    let mut pos = 0usize;
+    while pos < names.len() decreases names.len()-pos {
+        let x = word(&names,pos)?;
+        let name = copy(&names[x.start..x.end])?;
+        let record = if structured { structured_input(&archive,&name,&defs)? } else { mixed_input(&archive,&name)? };
+        add(&mut fields,&name,&record,false)?;
+        pos = x.next;
+    }
+    let ledger = object(&fields)?;
+    formatted(&ledger)
+}
+
+fn control(table: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if equal(&table,b"Count") { return copy(b"Strict"); }
+    if equal(&table,b"Guarded") { return copy(b"GuardedStrict"); }
+    if equal(&table,b"Nested") { return copy(b"NestedStall"); }
+    if equal(&table,b"Branch") { return copy(b"FalseCall"); }
+    if equal(&table,b"Loop") { return copy(b"Stall"); }
+    None
+}
+
+pub fn audit(table: &[u8], job: &[u8], templates: &[u8]) -> Option<Vec<u8>> {
+    if job.len() == 0 || templates.len() == 0 { return None; }
+    let bad = control(&table)?;
+    let n = goals(&table)?;
+    let structured = n < 8;
+    let family = if structured { copy(b"Structured")? } else { copy(b"Mixed")? };
+    let mut steps = writer();
+    for i in 0usize..n {
+        if i > 0 { put(&mut steps,b"\n"); }
+        put(&mut steps,b"CoreVCNativeInputs"); number(&mut steps,i as u64);
+        put(&mut steps,b"\nCoreVCNativeGoal"); number(&mut steps,i as u64);
+        put(&mut steps,b"\nCoreVC"); put(&mut steps,&family);
+        put(&mut steps,b"Step"); number(&mut steps,i as u64);
+    }
+    let rows = finish(steps)?;
+    let module_name = concat(&family,b".modules.in")?;
+    let target_name = concat(&family,b".targets.in")?;
+    let imports_name = concat(&family,b".imports")?;
+    let modules = read(&templates,&module_name)?;
+    let targets = read(&templates,&target_name)?;
+    let imports = read(&templates,&imports_name)?;
+    let inputs = std::template::render_one(&modules,&rows)?;
+    let claims = std::template::render_one(&targets,&bad)?;
+    save(&job,b"modules",&inputs)?;
+    save(&job,b"targets",&claims)?;
+    save(&job,b"imports",&imports)?;
+    Some(bad)
+}
+
+fn pinned(job: &[u8], file: &[u8], expected: &[u8]) -> Option<()> uses fs,alloc {
+    let data = read(&job,&file)?;
+    let actual = hex(&data);
+    if !equal(&actual,&expected) { return None; }
+    Some(())
+}
+
+pub fn attest(scope: &[u8], job: &[u8], code: &[u8]) -> Option<Vec<u8>> {
+    if job.len() == 0 || code.len() == 0 { return None; }
+    if equal(&scope,b"tools") {
+        pinned(&job,b"kamotsu",b"397fa13b7835d1847ee53d1553a181b15cdf76d772ef35d3f4295d0febeae3c3")?;
+        pinned(&job,b"observe",b"cfd30c1073c8d266aab94b52d31535387f16a8790cc91974e371c0b1ccb2c914")?;
+        pinned(&job,b"harness",b"1220c484d8caa4f12ca9ef2a532d71cf099b7448460c4d3e6f7e9f15138c8cbd")?;
+    } else if equal(&scope,b"mixed") {
+        pinned(&code,b"CoreVCMixedExercise.lean",b"b88125c6a66ca297904772eef1aa9b87dd005c02b66290a20486b16d25943631")?;
+        pinned(&job,b"Count/audit.lean",b"686d3b8f5ec2978b0481b483905ad492fe5e796c3f635aa796286cde784c72e4")?;
+        pinned(&job,b"Guarded/audit.lean",b"42d81a840441fdb308d154a5295fb77b83ffe02b7b459de9630bf45fae287330")?;
+        pinned(&job,b"Nested/audit.lean",b"3faed79aa0736cda4bbc32714b375449f8dfd843000af832febacd2e4364a743")?;
+    } else if !equal(&scope,b"structured") { return None; }
+    Some(vec_new())
+}
+
+fn report_pin(structured: bool) -> Option<Vec<u8>> uses alloc {
+    if structured { return copy(b"f9190d9f0612d104c82115dab18124afb973c21c15094e2bd6b68007ad78f400"); }
+    copy(b"ae2300fd357813b025af7c3f64995a92a80b65512c7ac863297b704a3bf43a86")
+}
+
+fn expected(name: &[u8], structured: bool) -> Option<Vec<u8>> uses alloc {
+    if structured {
+        let ending = if equal(&name,b"Loop") { copy(b"9 calls")? } else { copy(b"1 call")? };
+        let msg = std::template::render_two(b"@0@ accepted two orders and rejected nine changes. Both interpreters matched @1@.",
+            &name,&ending)?;
+        return std::json_string::encode(&msg);
+    }
+    let steps = if equal(&name,b"Count") { copy(b"4785")? }
+        else if equal(&name,b"Guarded") { copy(b"4795")? } else { copy(b"10593")? };
+    let calls = if equal(&name,b"Nested") { copy(b"530")? } else { copy(b"266")? };
+    std::template::render_two(b"[\"Two orders accepted and eight changed releases refused.\",\"Both entry interpreters returned [9, 9, 255, 255]. Both traces contain count(9) = 9 and count(255) = 255.\",\"Machine ran @0@ steps with @1@ matching calls and peak depth 2.\"]",&steps,&calls)
+}
+
+fn checked_controls(job: &[u8], prior: &[u8], structured: bool, offline: bool) -> Option<Vec<u8>> uses fs,alloc {
+    let names = samples(structured)?;
+    let mut fields: Vec<u8> = vec_new();
+    let mut pos = 0usize;
+    while pos < names.len() decreases names.len()-pos {
+        let x = word(&names,pos)?;
+        let name = copy(&names[x.start..x.end])?;
+        let value = expected(&name,structured)?;
+        if offline {
+            let p = field(&prior,field(&prior,0,b"controls"),&name);
+            if !is_value(&prior,p,&value) { return None; }
+        } else {
+            let raw = table_file(&job,&name,b"result")?;
+            let actual = if structured {
+                let text = std::unicode::trim(&raw)?;
+                std::json_string::encode(&text)?
+            } else { std::json_lines::strings(&raw)? };
+            if !equal(&actual,&value) { return None; }
+        }
+        add(&mut fields,&name,&value,false)?;
+        pos = x.next;
+    }
+    object(&fields)
+}
+
+fn counts_and_audits(fields: &mut Vec<u8>, job: &[u8], prior: &[u8], structured: bool, offline: bool)
+    -> Option<()> uses alloc,fs
+{
+    let names = tables(structured)?;
+    let mut metrics: Vec<u8> = vec_new();
+    let mut checks: Vec<u8> = vec_new();
+    let mut pos = 0usize;
+    while pos < names.len() decreases names.len()-pos {
+        let x = word(&names,pos)?;
+        let name = copy(&names[x.start..x.end])?;
+        let raw = table_file(&job,&name,b"counts")?;
+        let values = checked(&raw)?;
+        if count(&values,0)? != 3 { return None; }
+        add(&mut metrics,&name,&values,false)?;
+        let verdict = if offline {
+            member(&prior,field(&prior,0,b"audits"),&name)?
+        } else {
+            let msg = table_file(&job,&name,b"audit.log")?;
+            std::unicode::trim(&msg)?
+        };
+        if !starts_with(&verdict,b"Audited ") || !std::bytes::ends_with(&verdict,b" theorem declarations.") {
+            return None;
+        }
+        add(&mut checks,&name,&verdict,true)?;
+        pos = x.next;
+    }
+    let totals = object(&metrics)?;
+    let audits = object(&checks)?;
+    let label = if structured { copy(b"counts")? } else { copy(b"schedule")? };
+    add(&mut fields,&label,&totals,false)?;
+    add(&mut fields,b"audits",&audits,false)
+}
+
+// Structured reports publish just the seven shared extensions plus all
+// table-specific logs. Every module, including other parents, is replayed.
+fn include_log(name: &[u8], structured: bool) -> bool {
+    if !structured || !starts_with(&name,b"shared/") { return true; }
+    if name.len() < 7 { return false; }
+    contains_word(b"CoreVCStructuredEntry CoreVCStructuredTrace CoreVCStructuredCalls CoreVCStructuredReceipt CoreVCMixedTrace CoreVCMixedCoverage CoreVCMixedStructuredTrace",&name[7..name.len()])
+}
+
+fn sources(fields: &mut Vec<u8>, job: &[u8], prior: &[u8], structured: bool, offline: bool)
+    -> Option<()> uses fs,alloc
+{
+    let raw = read(&job,b"sources")?;
+    let doc = checked(&raw)?;
+    let codes = index(&doc,0)?;
+    let report = index(&prior,field(&prior,0,b"reports"))?;
+    if codes.keys.len() == 0 { return None; }
+    if !offline && (!same_encoded(&prior,field(&prior,0,b"sources"),&doc,0) || codes.keys.len() != report.keys.len()) {
+        return None;
+    }
+    let mut hashes: Vec<u8> = vec_new();
+    let mut logs: Vec<u8> = vec_new();
+    for i in 0usize..codes.keys.len() {
+        if i >= codes.keys.len() { return None; }
+        let start = codes.keys[i].start;
+        let end = codes.keys[i].end;
+        if start >= end || end > codes.names.len() { return None; }
+        add_value(&mut hashes,&codes.names[start..end],&doc,codes.keys[i].value)?;
+        if include_log(&codes.names[start..end],structured) {
+            let pos = get(&report,&codes.names[start..end])?;
+            add_value(&mut logs,&codes.names[start..end],&prior,pos)?;
+        }
+    }
+    if structured { digest_file(&mut hashes,&job,b"CoreVCStructuredExercise.lean")?; }
+    let modules = object(&hashes)?;
+    let checked_logs = object(&logs)?;
+    add(&mut fields,b"sources",&modules,false)?;
+    add(&mut fields,b"reports",&checked_logs,false)
+}
+
+pub fn result_bytes(scope: &[u8], job: &[u8], raw: &[u8], offline: bool) -> Option<Vec<u8>> {
+    if job.len() == 0 || raw.len() == 0 { return None; }
+    let structured = equal(&scope,b"structured");
+    if !structured && !equal(&scope,b"mixed") { return None; }
+    let expected = report_pin(structured)?;
+    if offline {
+        let hash = hex(&raw);
+        if !equal(&hash,&expected) { return None; }
+    }
+    let prior = checked(&raw)?;
+    let mut fields: Vec<u8> = vec_new();
+    let data = read(&job,b"inputs")?;
+    let inputs = checked(&data)?;
+    add(&mut fields,b"inputs",&inputs,false)?;
+    sources(&mut fields,&job,&prior,structured,offline)?;
+    counts_and_audits(&mut fields,&job,&prior,structured,offline)?;
+    let results = checked_controls(&job,&prior,structured,offline)?;
+    add(&mut fields,b"controls",&results,false)?;
+    let json = object(&fields)?;
+    let output = formatted(&json)?;
+    if (offline && !equal(&output,&raw)) || output.len() == 0 { return None; }
+    if structured {
+        let digest = hex(&output);
+        if !equal(&digest,&expected) { return None; }
+    }
+    Some(output)
+}
+
+// An OpenCore extension sees only the selected mixed table and shared
+// parents. Generate its proof group separately, so an earlier object can
+// never satisfy a new theorem by name.
+fn checkout(s1: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc, fs {
+    let file = std::lean_tokens::module_path(&name)?;
+    read(&s1,&file)
+}
+
+fn starting_modules(s1: &[u8], job: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let bytes = read(&job,b"parents")?;
+    let parents = checked(&bytes)?;
+    let inventory = index(&parents,0)?;
+    if parents.len() < 3 || inventory.keys.len() == 0 { return None; }
+    let mut fields = copy(&parents[1..parents.len()-1])?;
+    let extras = b"Soundness Rules Control";
+    let mut pos = 0usize;
+    while pos < extras.len() decreases extras.len()-pos {
+        let part = word(&extras,pos)?;
+        let source = checkout(&s1,&extras[part.start..part.end])?;
+        match get(&inventory,&extras[part.start..part.end]) {
+            Some(p) => {
+                let supplied = string(&parents,p)?;
+                if !equal(&source,&supplied) { return None; }
+            },
+            None => {
+                add(&mut fields,&extras[part.start..part.end],&source,true)?;
+            },
+        }
+        pos = part.next;
+    }
+    let raw = read(&s1,b"loan_cases/open_core.json")?;
+    let plan = checked(&raw)?;
+    let names = array_offsets(&plan,field(&plan,0,b"modules"))?;
+    if names.len() != 19 { return None; }
+    let mut modules: Vec<u8> = vec_new();
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let name = string(&plan,names[i])?;
+        if !starts_with(&name,b"OpenCore") { return None; }
+        let data = checkout(&s1,&name)?;
+        add(&mut modules,&name,&data,true)?;
+        add(&mut fields,&name,&data,true)?;
+    }
+    let proof_data = object(&modules)?;
+    let merged = object(&fields)?;
+    index(&merged,0)?;
+    save(&job,b"proof",&proof_data)?;
+    let vm = checkout(&s1,b"OpenCoreVM")?;
+    save(&job,b"vm",&vm)?;
+    Some(merged)
+}
+
+// The archive names proofs by obligation. The OpenCore proof also needs
+// the actual sorted filenames that the Lean interpreter receives.
+fn scalar_inputs(root: &[u8], job: &[u8], table: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let dir = join(&root,&table)?;
+    let mut fields: Vec<u8> = vec_new();
+    digest_list(&mut fields,&dir,b"core.json arith.ofuda Prelude.lean")?;
+    let path = join(&dir,b"arith.evidence")?;
+    let files = std::file_manifest::tree(&path,64,0,67108864)?;
+    let entries = index(&files,0)?;
+    let mut names = writer();
+    for i in 0usize..entries.keys.len() {
+        if i >= entries.keys.len() { return None; }
+        let a = entries.keys[i].start;
+        let b = entries.keys[i].end;
+        if a >= b || b > entries.names.len() { return None; }
+        let file = concat(b"arith.evidence/",&entries.names[a..b])?;
+        let tagged = concat(b"sha256:",&entries.names[a..b])?;
+        std::makoto_digest::key(&tagged)?;
+        add_value(&mut fields,&file,&files,entries.keys[i].value)?;
+        put(&mut names,&entries.names[a..b]);
+        put(&mut names,b"\n");
+    }
+    let args = finish(names)?;
+    let file = concat(b"files-",&table)?;
+    save(&job,&file,&args)?;
+    object(&fields)
+}
+
+fn split(job: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let all = read(&job,b"all")?;
+    let modules = index(&all,0)?;
+    let proof_data = read(&job,b"proof")?;
+    let extra = index(&proof_data,0)?;
+    let closure = read(&job,b"closure")?;
+    let imports = read(&job,b"vm-imports")?;
+    let mut before: Vec<u8> = vec_new();
+    let mut selected: Vec<u8> = vec_new();
+    let mut added = 0usize;
+    let mut pos = 0usize;
+    while pos < closure.len() decreases closure.len()-pos {
+        let name = std::byte_fields::line(&closure,pos)?;
+        let p = get(&modules,&closure[name.start..name.end])?;
+        add_value(&mut selected,&closure[name.start..name.end],&all,p)?;
+        match get(&extra,&closure[name.start..name.end]) {
+            Some(_) => {
+                if added >= extra.keys.len() { return None; }
+                added += 1;
+            },
+            None => { add_value(&mut before,&closure[name.start..name.end],&all,p)?; },
+        }
+        pos = name.next;
+    }
+    let used = object(&selected)?;
+    let included = index(&used,0)?;
+    if added != extra.keys.len() || included.keys.len() <= added { return None; }
+    let mut vm_pos = 0usize;
+    while vm_pos < imports.len() decreases imports.len()-vm_pos {
+        let name = std::byte_fields::line(&imports,vm_pos)?;
+        get(&included,&imports[name.start..name.end])?;
+        vm_pos = name.next;
+    }
+    let prior = object(&before)?;
+    let parents = index(&prior,0)?;
+    save(&job,b"prior",&prior)?;
+    save(&job,b"selected",&used)?;
+    let mut counts = writer();
+    number(&mut counts,parents.keys.len() as u64);
+    put(&mut counts,b" parents and ");
+    number(&mut counts,added as u64);
+    put(&mut counts,b" new modules.\n");
+    finish(counts)
+}
+
+fn scalar_project(root: &[u8], job: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let message = split(&job)?;
+    let tables = tables(false)?;
+    let mut pos = 0usize;
+    let mut cases: Vec<u8> = vec_new();
+    while pos < tables.len() decreases tables.len()-pos {
+        let name = word(&tables,pos)?;
+        let case = scalar_inputs(&root,&job,&tables[name.start..name.end])?;
+        add(&mut cases,&tables[name.start..name.end],&case,false)?;
+        pos = name.next;
+    }
+    let inputs = object(&cases)?;
+    save(&job,b"inventory",&inputs)?;
+    Some(message)
+}
+
+fn scalar_bind(job: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let mut fields: Vec<u8> = vec_new();
+    let parent = report_pin(false)?;
+    add(&mut fields,b"parent",&parent,true)?;
+    let files = read(&job,b"inventory")?;
+    add(&mut fields,b"inputs",&files,false)?;
+    let prior = read(&job,b"prior-digests")?;
+    add(&mut fields,b"imports",&prior,false)?;
+    let proof_data = read(&job,b"proof-digests")?;
+    add(&mut fields,b"proof",&proof_data,false)?;
+    let mut scripts: Vec<u8> = vec_new();
+    digest_list(&mut scripts,&job,b"audit walk vm")?;
+    let hashes = object(&scripts)?;
+    add(&mut fields,b"scripts",&hashes,false)?;
+    let info = object(&fields)?;
+    formatted(&info)
+}
+
+fn scalar_record(job: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let inputs = read(&job,b"inputs")?;
+    let logs = read(&job,b"logs")?;
+    if std::bytes::find(&logs,b"error:",0) != logs.len() || std::bytes::find(&logs,b"sorryAx",0) != logs.len() {
+        return None;
+    }
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"inputs",&inputs,false)?;
+    add(&mut fields,b"reports",&logs,false)?;
+    let audit = read(&job,b"assumptions")?;
+    let scanned = read(&job,b"dependencies")?;
+    let a = std::json_lines::strings(&audit)?;
+    let b = std::json_lines::strings(&scanned)?;
+    add(&mut fields,b"assumptions",&a,false)?;
+    add(&mut fields,b"dependencies",&b,false)?;
+    let tables = tables(false)?;
+    let mut pos = 0usize;
+    let mut vm: Vec<u8> = vec_new();
+    while pos < tables.len() decreases tables.len()-pos {
+        let part = word(&tables,pos)?;
+        let name = concat(b"vm-",&tables[part.start..part.end])?;
+        let raw = read(&job,&name)?;
+        let lines = std::json_lines::strings(&raw)?;
+        add(&mut vm,&tables[part.start..part.end],&lines,false)?;
+        pos = part.next;
+    }
+    let outputs = object(&vm)?;
+    add(&mut fields,b"vm",&outputs,false)?;
+    let report = object(&fields)?;
+    formatted(&report)
+}
+
+pub fn open_core(step: &[u8], job: &[u8], root: &[u8]) -> Option<Vec<u8>> {
+    if job.len() == 0 || root.len() == 0 { return None; }
+    if equal(&step,b"stage") { return starting_modules(&root,&job); }
+    if equal(&step,b"project") { return scalar_project(&root,&job); }
+    if equal(&step,b"bind") { return scalar_bind(&job); }
+    if equal(&step,b"record") { return scalar_record(&job); }
+    None
+}

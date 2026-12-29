@@ -18,6 +18,55 @@ check, regs = driver.check, driver.regs
 SP, LEDGER = retail.SP, retail.LEDGER
 
 
+MASKS = (None, bytes(i | 1 for i in range(256)), bytes(i | 2 for i in range(256)))
+
+
+class Observer:
+    """Collect an independent frame and byte masks from Unicorn memory hooks."""
+
+    def __init__(self):
+        self.records = []
+
+    def begin(self, i, spans):
+        check(i == len(self.records), "wrong segment order")
+        self.bounds = [(p, p+len(b)) for p, b in spans]
+        self.counts = [[0, 0] for _ in spans]
+        self.maps = [bytearray(len(b)) for _, b in spans]
+        self.index = i
+        self.fault = None
+
+    def access(self, cpu, kind, address, size, value, user):
+        # The eight independent columns end at successive 16 MiB boundaries.
+        if address < STACK:
+            j = 5 + (address - (ce.TOPS[0] - (1 << 24))) // (1 << 24)
+        elif address < ce.CAPTURE:
+            j = 0
+        elif address < ce.HEADER:
+            j = 2
+        elif address < ce.RESULT-ce.PAGE:
+            j = 3
+        else:
+            j = 1
+        write = kind == uc.UC_MEM_WRITE
+        if not (0 <= j < len(self.maps) and self.bounds[j][0] <= address and
+                address+size <= self.bounds[j][1] and size > 0 and
+                (not write or j == 0 or (j == 1 and self.index == 32))):
+            self.fault = (kind, address, size)
+            cpu.emu_stop()
+            return
+        self.counts[j][write] += size
+        lo = address-self.bounds[j][0]
+        region = self.maps[j]
+        if j >= 5:
+            region[lo:lo+size] = b"\x01"*size
+        else:
+            region[lo:lo+size] = region[lo:lo+size].translate(MASKS[1+write])
+
+    def end(self):
+        check(self.fault is None, f"out-of-frame Unicorn access {self.fault}")
+        self.records.append((self.counts, [bytes(b) for b in self.maps]))
+
+
 @dataclass(frozen=True)
 class State:
     registers: dict

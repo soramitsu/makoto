@@ -1,0 +1,176 @@
+use std::bytes::copy;
+use std::bytes::equal;
+use std::byte_writer::writer;
+use std::byte_writer::Writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::json_value::boolean;
+use std::json_object::index;
+use std::json_object::get;
+use std::template::render_two;
+use std::template::render_three;
+
+pub fn sample(n: usize) -> Option<Sample> {
+    // Two full CRm ranges, four nXS immediates, then A32 and Thumb
+    // options for each barrier. Preserve this order in the trace file.
+    if n >= 100 { return None; }
+    let bases = [0xd50330bfu64,0xd503309fu64,0xd503323fu64,0xf57ff050u64,0xf3bf8f50u64,0xf57ff040u64,0xf3bf8f40u64];
+    let k = if n < 32 { n/16 } else if n < 36 { 2usize } else { 3+(n-36)/16 };
+    if k >= 7 || bases[k] > 4294967295 { return None; }
+    let option = if n < 36 { n%16 } else { (n-36)%16 };
+    if option >= 16 { return None; }
+    let mode = if k < 3 { 0u64 } else if k%2 == 1 { 1u64 } else { 3u64 };
+    let shift = if k == 2 { 1024u64 } else if mode == 0 { 256u64 } else { 1u64 };
+    if shift > 1024 { return None; }
+    let word = bases[k] + shift*(option as u64);
+    let tag = layout::tag(k+4)?;
+    let a = std::decimal::digits(tag)?;
+    let b = std::decimal::digits(option as u64)?;
+    let key = render_two(b"@0@_@1@",&a,&b)?;
+    if mode > 3 || word > 4294967295 || key.len() == 0 { return None; }
+    Some(Sample { mode:mode, word:word, tag:tag, option:option as u64, i:k+4, key:key })
+}
+
+pub fn examples(count: usize) -> Option<Vec<u8>> {
+    if count > 100 { return None; }
+    let mut entries: Vec<u8> = vec_new();
+    for n in 0usize..count {
+        let s = sample(n)?;
+        let mut out = writer();
+        put(&mut out,b"{\"mode\":");
+        number(&mut out,s.mode);
+        put(&mut out,b",\"tag\":");
+        number(&mut out,s.tag);
+        put(&mut out,b",\"option\":");
+        number(&mut out,s.option);
+        put(&mut out,b",\"word\":");
+        number(&mut out,s.word);
+        put(&mut out,b"}");
+        let row = finish(out)?;
+        std::json_members::add(&mut entries,&s.key,&row,false)?;
+    }
+    let doc = std::json_members::ordered_object(&entries)?;
+    if doc.len() < 2 { return None; }
+    Some(doc)
+}
+
+pub fn semantics(i: usize) -> Option<Vec<u8>> {
+    let text = match i {
+        4 => copy(b"Sail.a64 .dmb ")?,
+        5 => copy(b"Sail.a64 .dsb ")?,
+        6 => copy(b"Sail.nxs ")?,
+        7 => copy(b"Sail.arm .dmb ")?,
+        8 => copy(b"Sail.arm .dmb ")?,
+        9 => copy(b"Sail.arm .dsb ")?,
+        10 => copy(b"Sail.arm .dsb ")?,
+        _ => { return None; },
+    };
+    if i < 4 || i > 10 || text.len() == 0 { return None; }
+    Some(text)
+}
+
+fn header(out: &mut Writer) -> Option<()> uses alloc {
+    put(&mut out,b"import BarrierC\n");
+    put(&mut out,b"import DecodeRetry\n");
+    put(&mut out,b"namespace NiuePay.Barrier\n");
+    put(&mut out,b"open NiuePay.TopControl.Retry\n");
+    put(&mut out,b"set_option maxRecDepth 65536\n");
+    put(&mut out,b"set_option maxHeartbeats 16000000\n");
+    put(&mut out,b"def finish (raised : Bool) : Tree := if raised then .propagate else .done\n");
+    put(&mut out,b"def last (c : Bool) (e : End) : Option Tree := do\n");
+    put(&mut out,b"  let .entry tag calls := e | none\n");
+    put(&mut out,b"  let some (site, name, args) := calls.getLast? | none\n");
+    put(&mut out,b"  guard (tag == site)\n");
+    put(&mut out,b"  match tag, name, args with\n");
+    for i in 4usize..11usize {
+        let symbol = layout::symbol(i)?;
+        let sail = semantics(i)?;
+        put(&mut out,b"  | ");
+        number(&mut out,layout::tag(i)?);
+        put(&mut out,b", \"");
+        put(&mut out,&symbol);
+        put(&mut out,b"\", [");
+        if i < 6 { put(&mut out,b"op,"); }
+        put(&mut out,b"i] =>\n    some (if c then C.");
+        put(&mut out,&symbol);
+        put(&mut out,b" finish false ");
+        if i < 6 { put(&mut out,b"op "); }
+        put(&mut out,b"i else ");
+        put(&mut out,&sail);
+        put(&mut out,b"i)\n");
+    }
+    put(&mut out,b"  | _, _, _ => none\n\n");
+    Some(())
+}
+
+fn path(doc: &[u8], at: usize, row: &Sample) -> Option<Vec<u8>> uses alloc {
+    let calls = array_offsets(&doc,at)?;
+    let expected = if row.mode == 3 { 2usize } else { 1usize };
+    if calls.len() != expected { return None; }
+    let mut out = writer();
+    for i in 0usize..calls.len() {
+        if i >= calls.len() { return None; }
+        let fields = array_offsets(&doc,calls[i])?;
+        if fields.len() != 4 { return None; }
+        let tag = unsigned(&doc,fields[0])?;
+        let name = string(&doc,fields[1])?;
+        let args = array_offsets(&doc,fields[2])?;
+        let bad = boolean(&doc,fields[3])?;
+        if i+1 == calls.len() {
+            let callee = layout::symbol(row.i)?;
+            if !equal(&name,&callee) || bad || tag != row.tag { return None; }
+            if row.tag == 195 || row.tag == 197 {
+                let op = if row.tag == 195 { 1u64 } else { 0u64 };
+                if args.len() != 2 || unsigned(&doc,args[0])? != op || unsigned(&doc,args[1])? != row.option { return None; }
+            } else if args.len() != 1 || unsigned(&doc,args[0])? != row.option { return None; }
+        } else {
+            if tag != 2854 || args.len() < 2 || unsigned(&doc,args[1])? != 14 ||
+               !equal(&name,b"zdecode_aarch32_instrs_B_T3enc_A_txt") { return None; }
+        }
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"(");
+        number(&mut out,tag);
+        put(&mut out,b",\"");
+        put(&mut out,&name);
+        put(&mut out,b"\",[");
+        for j in 0usize..args.len() {
+            if j >= args.len() { return None; }
+            if j > 0 { put(&mut out,b", "); }
+            number(&mut out,unsigned(&doc,args[j])?);
+        }
+        put(&mut out,b"])");
+    }
+    finish(out)
+}
+
+pub fn cases(doc: &[u8]) -> Option<Vec<u8>> {
+    let table = index(&doc,0)?;
+    if table.keys.len() != 100 { return None; }
+    let mut out = writer();
+    header(&mut out)?;
+    for i in 0usize..100usize {
+        let row = sample(i)?;
+        let calls = path(&doc,get(&table,&row.key)?,&row)?;
+        let sem = semantics(row.i)?;
+        let mode = std::decimal::digits(row.mode)?;
+        let word = std::decimal::digits(row.word)?;
+        let call = render_two(b"follow c @0@ @1@",&mode,&word)?;
+        let head = render_two(b"theorem trace@0@ (c : Bool) : @1@ =\n    .entry ",&row.key,&call)?;
+        let mid = render_three(b" [@0@] := by cases c <;> rfl\n#print axioms trace@1@\ntheorem same@1@ (c : Bool) : last c (@2@) =\n    some (",&calls,&row.key,&call)?;
+        let tail = std::template::render_one(b") := by\n  rw [trace@0@]\n  cases c <;> rfl\n#print axioms same@0@\n\n",&row.key)?;
+        put(&mut out,&head);
+        number(&mut out,row.tag);
+        put(&mut out,&mid);
+        put(&mut out,&sem);
+        number(&mut out,row.option);
+        put(&mut out,&tail);
+    }
+    put(&mut out,b"end NiuePay.Barrier\n");
+    let code = finish(out)?;
+    if code.len() == 0 { return None; }
+    Some(code)
+}

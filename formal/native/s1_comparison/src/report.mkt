@@ -1,0 +1,212 @@
+use std::bytes::equal;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::byte_fields::word;
+use std::byte_fields::contains_word;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json_members::add;
+use std::json_members::object;
+use std::json_object::checked;
+use std::json_value::string;
+use std::json_value::unsigned;
+
+pub fn packages(suite: &[u8]) -> Option<Vec<u8>> {
+    if suite.len() == 0 { return None; }
+    let base = b"mask divrem search transfer codec fill ledger";
+    let services = b"gate files echo crypto tls";
+    if equal(&suite,b"acceptance") { return copy(&base); }
+    if equal(&suite,b"windows-services") { return copy(&services); }
+    if equal(&suite,b"libraries") { return copy(b"sha2 norito"); }
+    if equal(&suite,b"archive") { return concat(&base,b" sha2 norito"); }
+    let windows = concat(&base,b" octet pair workspace")?;
+    if equal(&suite,b"windows") { return Some(windows); }
+    if equal(&suite,b"windows-reader") { return concat(&windows,b" escape"); }
+    if equal(&suite,b"windows-release") {
+        return std::template::render_two(b"@0@ @1@",&windows,&services);
+    }
+    None
+}
+
+fn read(dir: &[u8], name: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let file = match std::path::join(&dir,&name) { Ok(p) => p, Err(_) => { return None; }, };
+    match std::file_snapshot::read(&file,268435456) { Ok(v) => Some(v), Err(_) => None, }
+}
+
+fn flag(out: &mut Vec<u8>, key: &[u8], value: bool) -> Option<()> uses alloc {
+    if value { return add(&mut out,&key,b"true",false); }
+    add(&mut out,&key,b"false",false)
+}
+
+fn identity(raw: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let doc = checked(&raw)?;
+    let target = string(&doc,field(&doc,field(&doc,0,b"codegen"),b"target"))?;
+    let build = string(&doc,field(&doc,field(&doc,0,b"toolchain"),b"build"))?;
+    let mut out: Vec<u8> = vec_new();
+    add(&mut out,b"build",&build,true)?;
+    add(&mut out,b"target",&target,true)?;
+    object(&out)
+}
+
+fn bound(dir: &[u8], name: &[u8], row: &[u8], producer: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc, fs {
+    let file = concat(&name,b".ofuda")?;
+    let raw = read(&dir,&file)?;
+    let id = identity(&raw)?;
+    if producer.len() == 0 {
+        let ok = std::bytes::append(&mut producer,&id);
+        if !ok { return None; }
+    } else if !equal(&producer,&id) { return None; }
+    let hash = std::sha256::hex(&raw);
+    if row.len() < 3 || row[0] != 123 || row[row.len()-1] != 125 { return None; }
+    let mut out = copy(&row[1..row.len()-1])?;
+    add(&mut out,b"ofuda_sha256",&hash,true)?;
+    object(&out)
+}
+
+fn count(doc: &[u8], key: &[u8]) -> Option<u64> {
+    unsigned(&doc,field(&doc,0,&key))
+}
+
+fn totals(rows: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let keys = b"bodies equal matched compared total additional recognized";
+    let packages = std::json_object::index(&rows,0)?;
+    let mut result_bytes: Vec<u8> = vec_new();
+    let mut pos = 0usize;
+    while pos < keys.len() decreases keys.len()-pos {
+        let s = word(&keys,pos)?;
+        let mut total = 0u64;
+        for i in 0usize..packages.keys.len() {
+            if i >= packages.keys.len() { return None; }
+            let at = packages.keys[i].value;
+            let n = unsigned(&rows,field(&rows,at,&keys[s.start..s.end]))?;
+            if n > u64::MAX-total { return None; }
+            total += n;
+        }
+        let mut digits = writer();
+        number(&mut digits,total);
+        let value = finish(digits)?;
+        add(&mut result_bytes,&keys[s.start..s.end],&value,false)?;
+        pos = s.next;
+    }
+    object(&result_bytes)
+}
+
+fn compare_rows(data: &mut Vec<u8>, dir: &[u8], names: &[u8], release: bool) -> Option<()> uses fs,alloc {
+    let mut rows: Vec<u8> = vec_new();
+    let mut producer: Vec<u8> = vec_new();
+    let mut pos = 0usize;
+    while pos < names.len() decreases names.len()-pos {
+        let s = word(&names,pos)?;
+        let file = concat(&names[s.start..s.end],b".row")?;
+        let raw = read(&dir,&file)?;
+        let row = checked(&raw)?;
+        if release {
+            let value = bound(&dir,&names[s.start..s.end],&row,&mut producer)?;
+            add(&mut rows,&names[s.start..s.end],&value,false)?;
+        } else {
+            add(&mut rows,&names[s.start..s.end],&row,false)?;
+        }
+        pos = s.next;
+    }
+    let packages = object(&rows)?;
+    let sum = totals(&packages)?;
+    add(&mut data,b"packages",&packages,false)?;
+    add(&mut data,b"totals",&sum,false)?;
+    if release { return add(&mut data,b"producer",&producer,false); }
+    add(&mut data,b"producer",b"null",false)
+}
+
+pub fn assemble(dir: &[u8], suite: &[u8], options: &[u8]) -> Option<Vec<u8>> {
+    let names = packages(&suite)?;
+    let mut data: Vec<u8> = vec_new();
+    add(&mut data,b"suite",&suite,true)?;
+    flag(&mut data,b"declarations",contains_word(&options,b"declarations"))?;
+    flag(&mut data,b"host_questions",contains_word(&options,b"host"))?;
+    flag(&mut data,b"reused_oleans",contains_word(&options,b"cache"))?;
+    let lean = read(&dir,b"lean")?;
+    let rust = read(&dir,b"rust")?;
+    let libraries = read(&dir,b"libraries")?;
+    add(&mut data,b"lean",&lean,false)?;
+    add(&mut data,b"rust",&rust,false)?;
+    add(&mut data,b"libraries",&libraries,false)?;
+    if contains_word(&options,b"controls") {
+        if !contains_word(&names,b"transfer") { return None; }
+        add(&mut data,b"controls",b"[\"no-io\",\"not-literal\",\"wrong-slot\"]",false)?;
+    } else { add(&mut data,b"controls",b"[]",false)?; }
+    compare_rows(&mut data,&dir,&names,contains_word(&options,b"release"))?;
+    let doc = object(&data)?;
+    let pretty = std::json_text::indented(&doc,2)?;
+    concat(&pretty,b"\n")
+}
+
+fn ratios(out: &mut Writer, doc: &[u8], summary: bool) -> Option<()> uses alloc {
+    number(&mut out,count(&doc,b"equal")?);
+    put(&mut out,b"/");
+    number(&mut out,count(&doc,b"bodies")?);
+    if summary { put(&mut out,b" bodies, "); }
+    else { put(&mut out,b" equal, "); }
+    number(&mut out,count(&doc,b"compared")?);
+    put(&mut out,b"/");
+    number(&mut out,count(&doc,b"total")?);
+    if summary { put(&mut out,b" goals. "); }
+    else { put(&mut out,b" goals, "); }
+    number(&mut out,count(&doc,b"recognized")?);
+    put(&mut out,b"/");
+    number(&mut out,count(&doc,b"additional")?);
+    Some(())
+}
+
+fn verdict(out: &mut Writer, doc: &[u8], key: &[u8]) -> Option<()> uses alloc {
+    if std::json_value::boolean(&doc,field(&doc,0,&key))? { put(&mut out,b"True"); }
+    else { put(&mut out,b"False"); }
+    Some(())
+}
+
+fn value(doc: &[u8], key: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let at = field(&doc,0,&key);
+    let stop = std::json::end(&doc,at);
+    if at >= stop || stop > doc.len() { return None; }
+    copy(&doc[at..stop])
+}
+
+pub fn status(name: &[u8], raw: &[u8]) -> Option<Vec<u8>> {
+    let doc = checked(&raw)?;
+    let mut out = writer();
+    put(&mut out,&name);
+    put(&mut out,b": ");
+    ratios(&mut out,&doc,false)?;
+    put(&mut out,b" lemma laws recognized, static ");
+    verdict(&mut out,&doc,b"accepted")?;
+    put(&mut out,b", layered ");
+    verdict(&mut out,&doc,b"layered")?;
+    put(&mut out,b", spec model ");
+    verdict(&mut out,&doc,b"modeled")?;
+    put(&mut out,b", entry ");
+    let run = string(&doc,field(&doc,0,b"entry_run"))?;
+    put(&mut out,&run);
+    put(&mut out,b", refused ");
+    let refused = value(&doc,b"refused")?;
+    let spaced = std::json_text::spaced(&refused)?;
+    let printed = std::source_text::replace_all(&spaced,b"\"",b"'")?;
+    put(&mut out,&printed);
+    put(&mut out,b"\n");
+    finish(out)
+}
+
+pub fn summary(raw: &[u8], require_all: bool) -> Option<Vec<u8>> {
+    let doc = checked(&raw)?;
+    let sum = value(&doc,b"totals")?;
+    let controls = std::json_value::array_offsets(&doc,field(&doc,0,b"controls"))?;
+    if require_all && count(&sum,b"equal")? != count(&sum,b"bodies")? { return None; }
+    let mut out = writer();
+    put(&mut out,b"Compared ");
+    ratios(&mut out,&sum,true)?;
+    put(&mut out,b" additional lemma laws recognized. ");
+    number(&mut out,controls.len() as u64);
+    put(&mut out,b" print mutations rejected. Goal validity is not checked by this comparison.\n");
+    finish(out)
+}

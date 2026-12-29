@@ -3,6 +3,7 @@
 
 Compilation is local. All inputs to the model are computed from the pinned
 retail link and seed. Archive mode never executes a stored binary.
+Use --branch-probe to test reset and instruction cases in isolation.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -14,8 +15,9 @@ import stat
 import json
 from pathlib import Path
 import re
-from struct import unpack_from
+from struct import pack
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 
 if __package__:
@@ -26,6 +28,9 @@ else:
 sail, split = whole.sail, whole.split
 check, digest, read = whole.check, whole.digest, whole.read
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+from core_binding import encoded, run_checker
+sys.path.pop(0)
 CHECKED = "def1dc60e92ac77e6f5ddc23687cd6d5e4e20e8e9d28f689477fe593ea584d50"
 NEW_MODEL = "ab457ba8338739e152a52cc057c2b1f256776736fba93196a8bc6d40ac839748"
 NEW_RUNTIME = {
@@ -172,66 +177,25 @@ def link(work, gmp, continuous):
     return prog.resolve()
 
 
+CHECKER = "reconciliation/regenerated_branches"
+
+
 def action(word, pc):
-    """Decode only the branch classes reached by vector_schedule.audit."""
-    if word == 0xd65f03c0:       # RET X30
-        return RET, None
-    if word & 0x1c000000 != 0x14000000:
-        return None
-
-    def target(field, bits):
-        sign = 1 << (bits-1)
-        offset = ((field & (2*sign-1)) ^ sign) - sign
-        return pc + 4*offset
-
-    if word & 0x7c000000 == 0x14000000:  # B, BL
-        return (CALL if word >> 31 else DIRECT), target(word, 26)
-    if word & 0xff000010 == 0x54000000 or word & 0x7e000000 == 0x34000000:
-        dest = target(word >> 5, 19)     # B.cond, CBZ, CBNZ
-    elif word & 0x7e000000 == 0x36000000:
-        dest = target(word >> 5, 14)     # TBZ, TBNZ
-    else:
-        raise ValueError("unsupported transfer")
-    check(dest != pc+4, "ambiguous conditional successor")
-    return None, dest
+    """One transfer in the instruction-offset coordinate system."""
+    item, = json.loads(run_checker(CHECKER, ["actions"], [pack("<II", word, pc)]))
+    return None if item is None else tuple(item)
 
 
 def branch_samples(trial, indices):
-    """Reconstruct retired branch events from code bytes and the independent
-    schedule. A segmented child begins after reset even at a later cut."""
-    image = trial.live[2][1]
-    actions = {}
-    prior = bytearray([8 | CALL])
-    recent = bytearray([8 | RESET])
-    kind = UNKNOWN
-    taken = [0, 0, 0]
-    for i in indices:
-        pcs = memoryview(trial.pcs[i]).cast("I")
-        stop = trial.plan["segments"][i]["stop"]-trial.plan["base"]
-        for pc in set(pcs)-actions.keys():
-            actions[pc] = action(unpack_from("<I", image, pc)[0], pc)
-        for j, pc in enumerate(pcs):
-            end = pcs[j+1] if j+1 < len(pcs) else stop
-            branch = actions[pc]
-            jump = False
-            if branch is not None:
-                tag, dest = branch
-                if tag is None:
-                    jump = end == dest
-                    tag = DIRECT
-                else:
-                    jump = True
-                if jump:
-                    check(tag == RET or end == dest, "different immediate target")
-                    taken[tag] += 1
-                    kind = tag
-            if not jump:
-                check(end == pc+4, "different fallthrough")
-            # Boot is taken, with SPE previous valid and last valid both false.
-            # Neither validity bit becomes true on the selected path.
-            prior.append(8*jump | CALL)
-            recent.append(8*jump | kind)
-    return bytes(prior), bytes(recent), dict(zip(KINDS[:3], taken, strict=True))
+    """Project both model revisions from the same linked image and raw PC streams."""
+    selected = list(indices)
+    plan = trial.plan
+    stops = b"".join(pack("<q", plan["segments"][i]["stop"]-plan["base"]) for i in selected)
+    data = [trial.live[2][1], stops, *(trial.pcs[i] for i in selected)]
+    header, states = run_checker(CHECKER, ["samples"], data).split(b"\n", 1)
+    size = 1+sum(len(trial.pcs[i])//4 for i in selected)
+    check(len(states) == 2*size, "wrong branch sample count")
+    return states[:size], states[size:], json.loads(header)
 
 
 def controls(samples):
@@ -257,12 +221,7 @@ def same_trace(actual, old):
 
 
 def cases(mode):
-    if mode == "callers":
-        return list(range(0, split.N, 2))
-    if mode == "tail":
-        return sorted([*range(0, split.N, 2), split.N-2])
-    check(mode in ("segments", "continuous"), "unsupported mode")
-    return list(range(split.N))
+    return json.loads(run_checker(CHECKER, ["cases", mode], []))
 
 
 def execute(prog, trial, folder, mode, jobs):
@@ -365,23 +324,11 @@ def check_observations(root, trial, indices, recent):
 
 
 def stitch(streams):
-    """BranchSegments.rebuild on the kind lane of already checked PC/byte pairs.
-    The running kind is the only field patched on a fallthrough. Retain
-    taken samples exactly, including the validity flags."""
-    out = bytearray([8 | RESET])
-    changes = []
-    for raw in streams:
-        check(raw[:1] == out[:1], "wrong restart byte")
-        changed = 0
-        for sample in raw[1:]:
-            event = sample
-            if not sample & 8:
-                kind = out[-1] & 7
-                event = (sample & ~7) | (UNKNOWN if kind == RESET else kind)
-            changed += event != sample
-            out.append(event)
-        changes.append(changed)
-    return out, changes
+    """Rebuild the continuous branch kinds from separate process captures."""
+    parts = list(streams)
+    sizes = b"".join(pack("<Q", len(part)) for part in parts)
+    header, merged = run_checker(CHECKER, ["stitch"], [sizes, b"".join(parts)]).split(b"\n", 1)
+    return bytearray(merged), json.loads(header)
 
 
 def check_stitch(trial, root, observed):
@@ -471,7 +418,268 @@ def measure(trial, args, recent):
         execute(prog, trial, args.out/"run", args.mode, args.jobs)
 
 
+def observer_hashes(continuous):
+    return encoded({k: digest(v) for k, v in observer_inputs(continuous).items()})
+
+
+def compare_recordings():
+    """Supply fresh independent replay observations to the Makoto comparison."""
+    parser = argparse.ArgumentParser(description="Compare all four retail recordings as data")
+    parser.add_argument("--evidence", type=Path, required=True)
+    parser.add_argument("--archive", type=Path, required=True)
+    dest = parser.add_mutually_exclusive_group(required=True)
+    dest.add_argument("--out", type=Path)
+    dest.add_argument("--check", type=Path)
+    args = parser.parse_args(sys.argv[2:])
+    if args.out and (args.out.exists() or args.out.is_symlink()):
+        parser.error("choose a new output file")
+    machine = args.evidence/"niuepay-machine"
+    original = machine/"continuous"
+    trial = split.propose(args.evidence)
+    prior = reference(trial, original)
+    rows = [encoded(trial.plan["sha256"]), observer_hashes(False), observer_hashes(True)]
+    for recent in (False, True):
+        for mode in ("segments", "continuous"):
+            name = mode if recent else "snapshot-"+mode
+            print("Checking", name, flush=True)
+            rows.append(encoded(versions(recent) | verify(
+                trial, prior, original, machine/"retail-steps", args.archive/name/"run", mode, recent)))
+    command = ["compare", args.archive, "--check" if args.check else "--out", args.check or args.out]
+    sys.stdout.buffer.write(run_checker(CHECKER, command, [b"["+b",".join(rows)+b"]"]))
+
+
+def observe():
+    """Collect branch, build and packet observations from the live readers."""
+    from io import BytesIO
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    def align(parts, live, recent):
+        sizes = b"".join(pack("<Q", len(p)) for p in parts)
+        profile = "regenerated" if recent else "snapshot"
+        return json.loads(run_checker(CHECKER, ["aligned", profile], [sizes, b"".join(parts), live]))
+
+    def difference(old, new):
+        return json.loads(run_checker(CHECKER, ["difference"], [old, new]))
+
+    def canonical(value):
+        return (json.dumps(value, sort_keys=True, indent=2, allow_nan=False)+"\n").encode()
+
+    def provenance(root, report):
+        return json.loads(run_checker(CHECKER, ["provenance", root], [encoded(report), observer_hashes(False)]))
+
+    run = sys.modules[__name__]
+    inputs = json.loads(run_checker(CHECKER, ["stimuli"], []))
+    facts, replies = [], []
+
+    def record(operation, *args):
+        try:
+            operation(*args)
+        except ValueError as error:
+            replies.append(str(error))
+        else:
+            replies.append(None)
+
+    facts.append([action(*pair) for pair in inputs["transfers"][:4]])
+    for pair in inputs["transfers"][4:]:
+        record(action, *pair)
+    words = pack("<4I", *inputs["code"])
+    trial = SimpleNamespace(live=[None, None, (0, words)], pcs=[pack("<4I", 0, 4, 8, 12)],
+                            plan={"base": 0, "segments": [{"stop": 0x340000000, "steps": 4}]},
+                            request=lambda _: bytes(816))
+    prior, recent, taken = branch_samples(trial, [0])
+    facts.append([list(prior), list(recent), taken])
+    skipped = SimpleNamespace(**(vars(trial) | {"pcs": [pack("<2I", 0, 8)]}))
+    record(branch_samples, skipped, [0])
+    skipped.live = [None, None, (0, bytes(16))]
+    record(branch_samples, skipped, [0])
+    streams = list(map(bytes, inputs["pieces"]))
+    merged, changes = stitch(streams)
+    empty, none = stitch([])
+    facts.append([list(merged), changes, list(empty), none])
+    for invalid in inputs["restarts"]:
+        record(stitch, [*streams, bytes(invalid)])
+    record(check_stitch, trial, None, [{"steps": 4}])
+
+    old, new = map(bytes, inputs["profiles"])
+    parts = [new[:4], bytes([11, 4, 10])]
+    aligned = align(parts, new, True)
+    facts.append([aligned["changed_fallthroughs"], aligned["continuous_kind_samples"],
+                  align([old[:4], old[3:]], old, False)["last"], difference(old, new)])
+    for changed in (old[:-1], old+b"\0", old[:1]+b"\0"+old[2:], old[:-1]+b"\x18"):
+        record(difference, changed, new)
+    record(align, parts, old, False)
+    record(align, parts, new[:4]+bytes([4, 10]), True)
+    record(align, parts, b"".join(parts), True)
+    record(align, [bytes([11, 15])], bytes([11, 15]), True)
+
+    with TemporaryDirectory(prefix="branch-recordings-") as tmp:
+        root = Path(tmp)
+        report = {"uninterrupted": False, "observations": []}
+        for i, piece in zip((0, 32), parts, strict=True):
+            (root/str(i)).mkdir()
+            (root/str(i)/"branches.bin").write_bytes(piece)
+            report["observations"].append(dict(segments=[i], steps=len(piece)-1, branch_sha256=digest(piece)))
+        facts.append(run_checker(CHECKER, ["recordings", root], [encoded(report)]) == b"".join(parts))
+        (root/"32/branches.bin").write_bytes(bytes([11, 4, 8]))
+        record(run_checker, CHECKER, ["recordings", root], [encoded(report)])
+
+        report = versions(False) | {"uninterrupted": False}
+        build = json.loads((HERE/"regenerated_branches/fixtures/snapshot-build.json").read_bytes())
+        items = build["inputs"]
+        path = root/"build.json"
+        path.write_bytes(canonical(build))
+        facts.append(provenance(root, report) == build)
+        path.write_bytes(canonical(build)+b" ")
+        record(provenance, root, report)
+        for key in inputs["build"]:
+            path.write_bytes(canonical(build | {"inputs": items | {key: "0"*64}}))
+            record(provenance, root, report)
+        path.write_bytes(canonical(build | {"object_sha256": "invalid"}))
+        record(provenance, root, report)
+
+        (root/"bank.bin").write_bytes(bytes(784))
+        (root/"branches.bin").write_bytes(recent)
+        (root/"control.bin").write_bytes(controls(5))
+        facts.append(check_observations(root, trial, [0], True)["final"])
+        record(check_observations, root, trial, [0], False)
+        for index, mask in inputs["hints"]:
+            changed = bytearray(recent)
+            changed[index] ^= mask
+            (root/"branches.bin").write_bytes(changed)
+            record(check_observations, root, trial, [0], True)
+        (root/"branches.bin").write_bytes(recent)
+        (root/"control.bin").write_bytes(controls(4))
+        record(check_observations, root, trial, [0], True)
+        (root/"control.bin").write_bytes(controls(5))
+        (root/"bank.bin").write_bytes(bytes(783)+b"x")
+        record(check_observations, root, trial, [0], True)
+
+    first = pack("<QI4B", 4, inputs["code"][0], 1, 1, 1, 2)+bytes(28)
+    second = bytes(16)
+    data = first+second
+    with patch.object(run, "PACKETS", digest(data)):
+        complete = list(packet_spans(BytesIO(data), [1, 1])) == [first, second]
+        for index, *replacement in inputs["headers"]:
+            changed = data[:index]
+            if replacement:
+                changed += bytes(replacement)+data[index+1:]
+            record(list, packet_spans(BytesIO(changed), [1, 1]))
+
+    packet = pack("<QI4B", 4, 0, 2, 1, 0, 1)+bytes(20)
+    data = packet*120000
+    with patch.object(run, "PACKETS", digest(data)):
+        pieces = list(packet_spans(BytesIO(data), [116508, 3492]))
+        facts.append([complete, pieces == [packet*116508, packet*3492]])
+
+    def event(pc):
+        return pack("<QI4B", pc, 0, 1, 1, 0, 1)+bytes([128])+bytes(18)
+
+    first, last = event(4), event(8)
+    both = first+last
+    trial = SimpleNamespace(plan={"segments": [{"steps": 1}, {"steps": 1}]})
+    with (TemporaryDirectory(prefix="packet-recordings-") as tmp, patch.object(split, "N", 2),
+          patch.object(whole, "STEPS", 2), patch.object(run, "PACKET_BYTES", len(both)),
+          patch.object(run, "PACKETS", digest(both))):
+        root = Path(tmp)
+        (root/"run").mkdir()
+        (root/"run/instructions.bin").write_bytes(both)
+        (root/"instructions.bin").write_bytes(both)
+        for i, piece in enumerate((first, last)):
+            (root/str(i)).mkdir()
+            (root/str(i)/"instructions.bin").write_bytes(piece)
+        continuous = packet_check(root, trial, root, [0, 1], True)
+        segments = packet_check(root, trial, root, [0, 1], False)
+        facts.append([continuous == segments, continuous[1]["offset"]])
+        record(packet_check, root, trial, root, [1, 0], False)
+        for offset in inputs["events"]:
+            changed = bytearray(last)
+            changed[offset] ^= 1
+            (root/"1/instructions.bin").write_bytes(changed)
+            record(packet_check, root, trial, root, [1], False)
+        (root/"instructions.bin").write_bytes(last+first)
+        record(packet_check, root, trial, root, [0, 1], True)
+        (root/"instructions.bin").write_bytes(first)
+        record(packet_check, root, trial, root, [0, 1], True)
+        (root/"run/instructions.bin").write_bytes(first+first)
+        record(packet_check, root, trial, root, [0], False)
+
+        record(instrument, b"uint64_t read_mem(uint64_t address) { return 0; }")
+        real = root/"original"
+        real.write_bytes(b"data")
+        (root/"symlink").symlink_to(real)
+        record(pinned, root/"symlink", 20, digest(b"data"))
+        record(pinned, real, 20, digest(b"changed"))
+
+    facts.append([cases("callers"), cases("tail")[-2:], cases("segments")])
+    record(cases, "partial")
+    print(run_checker(CHECKER, ["controls"], [encoded([facts, replies])]).decode(), end="")
+
+
+def run_probe(work, model, raw, recent, runtime, gmp, trusted=None):
+    """Run the independent C observer on Makoto's authenticated request stream."""
+    source = pinned(HERE/"branch_trials"/"probe.c", 1 << 20,
+                    "78c597a07a5324ecc14721396f0b788767d17a19b97d8e999b0b8558ac59ff2b")
+    (work/"probe.c").write_bytes(source)
+    (work/"kind.h").write_bytes(run_checker("reconciliation/branch_trials", ["enum"], [model]))
+    if trusted:
+        path = trusted.resolve(strict=True)
+        check(pinned(path.with_name("armv9.c"), 512 << 20, digest(model)) == model,
+              "wrong model next to object")
+        (work/"armv9.o").write_bytes(read(path, 512 << 20, "bad local object"))
+    else:
+        (work/"armv9.c").write_bytes(model)
+        compile_model(work, gmp)
+    cmd = flags(gmp)+["-O2", "-DALIGNED="+str(int(recent)), "-o", "probe",
+                      "probe.c", "armv9.o", *sorted(k for k in runtime if k.endswith(".c")),
+                      "-L", str(gmp.resolve()/"lib"), "-lgmp", "-lz"]
+    subprocess.run(cmd, check=True, cwd=work)
+    observed = json.loads(subprocess.check_output([work/"probe"], input=raw, cwd=work))
+    run_checker("reconciliation/branch_trials", ["current" if recent else "snapshot"], [encoded(observed)])
+    return dict(observed=observed, model=digest(model), runtime=runtime, requests=digest(raw),
+                trusted_object=bool(trusted), object=digest((work/"armv9.o").read_bytes()),
+                probe=digest(source), adapter=digest((work/"vector_sail.c").read_bytes()))
+
+
+def probe_cli():
+    if __package__:
+        from . import branch_helpers
+    else:
+        import branch_helpers
+    parser = argparse.ArgumentParser(description="Check reset, 29 entry steps and 1,308 branch inputs.")
+    parser.add_argument("--branch-probe", action="store_true", required=True)
+    for name in ("bundle", "model", "runtime", "gmp", "out"):
+        parser.add_argument("--"+name, required=True, type=Path)
+    parser.add_argument("--old", action="store_true", help="read the compressed baseline snapshot")
+    parser.add_argument("--trusted-object", type=Path, help="reuse an explicitly trusted local compilation")
+    args = parser.parse_args()
+    if args.out.exists():
+        parser.error("choose a fresh report path")
+    _, full, requests = branch_helpers.inputs(args.bundle)
+    raw = branch_helpers.trials("requests", requests, full["SailPiece00"].encode())
+    model = load_model(args.model, not args.old)
+    runtime = sail.LIB if args.old else NEW_RUNTIME
+    with TemporaryDirectory(prefix="branch-probe-") as tmp:
+        work = Path(tmp).resolve()
+        for name, pin in runtime.items():
+            (work/name).write_bytes(pinned(args.runtime/name, 1 << 20, pin))
+        (work/"arm_snapshot.h").write_text(sail.header(model))
+        (work/"vector_sail.c").write_bytes((HERE/"vector_sail.c").read_bytes())
+        report = run_probe(work, model, raw, not args.old, runtime, args.gmp, args.trusted_object)
+    whole.write(args.out, report)
+    print(report["model"], report["observed"])
+
+
 def main():
+    if "--branch-probe" in sys.argv[1:]:
+        probe_cli()
+        return
+    if sys.argv[1:2] == ["--compare"]:
+        compare_recordings()
+        return
+    if sys.argv[1:] == ["--controls"]:
+        observe()
+        return
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--evidence", type=Path, required=True)
     parser.add_argument("--mode", choices=("callers", "tail", "segments", "continuous"), required=True)

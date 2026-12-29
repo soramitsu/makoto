@@ -33,6 +33,8 @@ header 46ff52196f534a7184ee08273ddf81dfa1b318336d4282d8d9d6794039b0869a
 word ee28824390272ba5a5f09a96de89cca6d0a113dbb155a74a03cc168a905e1f24
 public 535b3aef186d44fdb0dbae07dbc768c71e9c83cf236fba52e271b677dab38d7c
 span-write c00108619b98b14af7187606b778194c36c78f256d7f208e7cf163adce74cb3a
+assign 89d42962349c2dcc82d6f652fc4d6085c2ae8c9e4c0d86838bf0abbe5a15f65f
+assign-control ec330f4d7a80f6e6baf4834f2a3dc8f4ea528a595738857216d7b3b9fa3a875f
 text-write 68d07562b5b2f8e6811e32b2ddf78bee00196f3f350882192a0f6fba50a1ad2e
 write_bytes 59c63a42dfc0d9d60cf28b23086dcbf04f72110dfd1874053aee15b78e1bb7eb
 write_field 2679b21273eaee146451b7f728140d521fd19be192009420f1bd0480f1f6bd39
@@ -45,6 +47,25 @@ reject() {
     fi
     grep -q 'unsupported signed Core contract' error
 }
+# Pin text::assign to its linked function ID and four signed clauses.
+"$checker" assign core 153 > out
+test "$(shasum -a 256 < out | cut -d ' ' -f 1)" = 89d42962349c2dcc82d6f652fc4d6085c2ae8c9e4c0d86838bf0abbe5a15f65f
+if "$checker" assign core 152 > out 2> error || [ -s out ]; then exit 1; fi
+grep -q 'unsupported signed Core contract' error
+reject assign '.fns[153].public=false'
+reject assign '.fns[153].ret="U32"'
+reject assign '.fns[153].params[0].mode="Ref"'
+reject assign 'del(.fns[153].ensures[0])'
+reject assign '.fns[153].ensures[2].origin="Inline"'
+reject assign '.spec_fns[39].name.module="other"'
+reject assign '(.types[]|select(.Struct.name.name=="Text").Struct.name.module)="other"'
+reject assign '.fns[153].ensures[0].prop.kind.Binary[0]="Gt"'
+reject assign '.fns[153].ensures[0].prop.kind.Binary[2].kind.Binary[1].kind.Binary[2].kind.Int="-1"'
+reject assign '.fns[153].ensures[0].prop.kind.Binary[2].kind.Binary[2].kind.Call[1][0].kind.View.kind.Local=2'
+reject assign '.fns[153].ensures[1].prop.kind.Unsupported=1'
+reject assign '.fns[153].ensures[3].prop.kind={"Old":{"kind":{"Local":1}}}'
+reject assign-control '.fns[153].ensures[0].prop.kind.Binary[2].kind.Binary[1].kind.Binary[2].kind.Int="65534"'
+
 reject strings '(.fns[]|select(.name.name=="read_string").ensures[0].prop.kind.Match[1][0].pattern.Some.id)=3'
 reject lengths '(.types[]|select(.Enum.name.name=="Layout").Enum.variants)+=["Other"]'
 reject spans '(.fns[]|select(.name.name=="read_bytes").ensures)=[]'
@@ -92,7 +113,7 @@ changed_term public '.fns[67].ensures[0].prop.kind.Match[1][0].pattern.Some.id=2
     9cf1f12bd138029195b44a2cd3ffc1ead75f17ab163b004571a8bc807c9e7c48
 changed_term header-body '.fns[77].body[1].kind.Assign.src.Const.Int.value="77"' \
     9d8dacceb36b4c823eb6d3f4024b26e9e1339c43e7732a69b8c1c734cb0fa4f3
-echo 'Matched 15 signed outputs, 25 rejected edits and six changed terms'
+echo 'Matched 17 signed outputs, 39 rejected edits and six changed terms'
 
 if [ "${SIGNED_CHECK_LEAN:-0}" = 1 ]; then
     # Check the actual translation against the independent wire definition.

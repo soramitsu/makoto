@@ -1,0 +1,77 @@
+mod reference;
+mod units;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::json_text::compact;
+use std::sha256::hex;
+
+fn read(path: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    match std::fs::read(&path,16777216) { Ok(bytes) => Some(bytes), Err(_) => None, }
+}
+
+fn verify(template: &[u8], edits: &[u8], mutations: bool) -> Option<()> uses alloc,fs,io {
+    let mut files = 0usize;
+    let mut rejected = 0usize;
+    for i in 0usize..16usize {
+        let signed = i >= 8;
+        let checked = i%2 == 0;
+        let mode = (i%8)/2;
+        let name = units::filename(mode,signed,checked)?;
+        let unit = read(&name)?;
+        if units::compare(&unit,&template,mode,signed,checked) != Some(0) {
+            eprint_bytes(b"unexpected generated C in ");
+            eprint_bytes(&name);
+            eprint_bytes(b"\n");
+            return None;
+        }
+        if mutations {
+            let n = units::controls(&unit,&template,&edits,mode,signed,checked)?;
+            if rejected > 50 || n > 50-rejected { return None; }
+            rejected += n;
+        }
+        if files >= 16 { return None; }
+        files += 1;
+    }
+    if files != 16 || (mutations && rejected != 50) { return None; }
+    print_bytes(b"Matched ");
+    print_uint(files as u64);
+    print_bytes(b" complete checked and release C units.\n");
+    if mutations {
+        print_bytes(b"Rejected ");
+        print_uint(rejected as u64);
+        print_bytes(b" altered C units.\n");
+    }
+    Some(())
+}
+
+fn run() -> Option<()> uses alloc,env,fs,io {
+    let mode = path_argument(1)?;
+    let template = read_argument(2,1048576)?;
+    if equal(&mode,b"contract") {
+        let source = read_argument(3,16777216)?;
+        let contract = reference::model(&template,true)?;
+        let probe = concat(&source,&contract)?;
+        match std::fs::write_new(b"WideDivisionAudit.lean",&probe) {
+            Err(_) => { return None; }, Ok(_) => {},
+        }
+        let hash = hex(&source);
+        print_bytes(&hash);
+        return Some(());
+    }
+    if equal(&mode,b"check") { return verify(&template,b"",false); }
+    if equal(&mode,b"mutations") {
+        let raw = read_argument(3,1048576)?;
+        let edits = compact(&raw)?;
+        return verify(&template,&edits,true);
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(_) => 0,
+        None => { eprint_bytes(b"wide division observation, reference or control failed\n"); 1 },
+    }
+}

@@ -12,10 +12,8 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 from core_binding import assert_objects, closure, replay
-from flow import PIN, words
-from macho import require
-from norito import sha, write_json
-from release.composition_source import bind_source
+from macho import PIN, require
+from norito import bind_source, sha, write_json
 from release.header_writer import actions, admission, parts_source
 from release.header_contract import inputs as bind_inputs
 from release.string_results import archived
@@ -115,8 +113,8 @@ def materialize(frame, root, expected_prepared):
 
 
 def sources_and_assertions(frame, reports, image, core, compiled, origins):
-    from crc64_machine import loops, reductions
-    from release import frame_primitives, link_slot_memory_crc
+    from crc64_edges import copy_projection
+    from release.header_writer import primitive_modules
     native, crc = reports['native_frame'], reports['native_crc']
     expected, objects, assertions = {}, dict(native['module_sha256']), {}
     expected.update(crc['modules'])
@@ -147,14 +145,12 @@ def sources_and_assertions(frame, reports, image, core, compiled, origins):
                     FramePrimitiveSource=reports['primitives']['source_join_sha256'],
                     HeaderSource=reports['headers']['source_equivalence_sha256'])
     assertions['FrameWordRange'] = (word['cnf'],word['lrat'])
-    projections,_ = frame_primitives.native_text(image,core)
-    primitive = (HERE/'frame_primitives.lean.inc').read_text().replace('NATIVE_PROJECTIONS',projections)
+    primitive, _ = primitive_modules(image, core)
     _, data = image.symbol('_mk_crc64_xz_copy')
-    first = next(b for b in loops(data) if b.copy)
-    finish = next(r for r in reductions(data) if r.first>first.end and r.kind=='barrett')
-    vector,_,_ = link_slot_memory_crc.vector_proof(words(data),first.first,finish.first+len(finish.words))
+    _, _, packet = copy_projection(data)
+    vector, _, _ = json.loads(packet)
     generated = {
-        'FramePrimitiveProjection':primitive.split('NATIVE_GOALS')[0]+'\nend Norito.Release.FramePrimitives\n',
+        'FramePrimitiveProjection':primitive['FramePrimitiveProjection'],
         'Flow':(HERE.parent/'Flow.lean').read_text(),'GuardModel':'import Flow\n'+(HERE/'guards.lean.inc').read_text(),
         'LinkRegister':(HERE/'link_register.lean.inc').read_text(),'LinkSlotMemory':(HERE/'link_slot_memory.lean.inc').read_text(),
         'CrcCopySlotModel':(HERE/'link_slot_memory_crc.lean.inc').read_text(),'CrcCopyVector':vector,
@@ -274,10 +270,386 @@ def run(frame_file, prepared_file, out):
     return checked
 
 
-if __name__=='__main__':
-    parser=argparse.ArgumentParser(description=__doc__)
-    for arg in ('frame','prepared','out'):
-        parser.add_argument(arg,type=Path)
-    a=parser.parse_args()
-    result=run(a.frame.resolve(),a.prepared.resolve(),a.out.resolve())
-    print(len(result['compiled_modules']),'compiled modules,',len(result['assertions']),'independently replayed SAT assertions')
+def entry_check(mode, value, *files):
+    from core_binding import encoded, run_checker
+    return json.loads(run_checker('release/entry_archive', [mode], [encoded(value), *files]))
+
+
+def checked_generation(report, root, paths, names):
+    seeds = [root / (name + '.olean') for name in names]
+    modules = closure(seeds, paths, artifact_roots=paths)
+    assert_objects(report['compiled_modules'], modules)
+    return modules
+
+
+def merge_generations(dest, dependencies):
+    """Copy the first resolved object for each name after checking the shared identities."""
+    rows, shared = entry_check('merge', [modules for modules, _ in dependencies])
+    dest.mkdir()
+    identities = {}
+    for name, group, identity in rows:
+        require(all(part.isidentifier() for part in name.split('.')), 'invalid module name')
+        rel = Path(*name.split('.'))
+        roots = dependencies[group][1]
+        obj = next(((root / rel).with_suffix('.olean') for root in roots
+                    if (root / rel).with_suffix('.olean').is_file()), None)
+        require(obj is not None, 'missing checked module ' + name)
+        src = ((PIN / rel) if obj.is_relative_to(LIB) else obj).with_suffix('.lean')
+        require(sha(obj.read_bytes()) == identity['object_sha256'] and
+                sha(src.read_bytes()) == identity['source_sha256'], 'different linked proof input ' + name)
+        target = (dest / rel).with_suffix('.olean')
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(obj, target)
+        shutil.copyfile(src, target.with_suffix('.lean'))
+        identities[name] = identity
+    return identities, shared
+
+
+def merge_imports(dest, dependencies):
+    return merge_generations(dest, dependencies)[0]
+
+
+def compose(mode, out, frame_file, checked_paths, dependencies, receipt):
+    """Replay each linked composition against the objects Lean actually resolves."""
+    from core_binding import stale_archive_control
+    from release.acyclic_progress import compile_module
+
+    out.mkdir(parents=True, exist_ok=True)
+    stage = Path(tempfile.mkdtemp(prefix='proofs-', dir=out.resolve()))
+    imports = stage / 'imports'
+    bound, shared = merge_generations(imports, dependencies)
+    search = [stage, imports, LIB]
+    validated_imports(frame_file, paths=search if checked_paths is None else checked_paths)
+    endpoint = 'PreparedFrame' if mode == 'frame' else 'PreparedAssign'
+    control = endpoint + 'Controls'
+    proof = compile_module(stage, endpoint, (HERE / f'prepared_{mode}.lean.inc').read_text(), search)
+    tests = compile_module(stage, control, (HERE / f'prepared_{mode}_controls.lean.inc').read_text(), search)
+    seeds = [stage / (name + '.olean') for name in (endpoint, control)]
+    resolved = closure(seeds, search, artifact_roots=search)
+    expected = entry_check(mode + '-imports', [bound, resolved])
+    used = {name: item for name, item in resolved.items() if name not in (endpoint, control)}
+    assert_objects(expected, used)
+    receipt.update(proof_directory=stage.name, proof_sha256=proof, control_sha256=tests,
+                   shared_modules=shared, compiled_modules=resolved,
+                   stale_module_control=stale_archive_control(stage, search))
+    if mode == 'frame':
+        receipt['input_modules'] = len(bound)
+    for directory in (stage, out):
+        write_json(directory / f'prepared-{mode}.json', receipt)
+    return receipt
+
+
+def prepared_frame(public_file, text_file, start_file, seal_file, prepared_file, frame_file, out):
+    from core_binding import check_archive
+
+    public, utf = archived(public_file)
+    text, writer = archived(text_file)
+    start, init = archived(start_file)
+    seal, end = archived(seal_file)
+    prepared, sequence = archived(prepared_file)
+    frame, frame_root = validated_imports(frame_file, prepared_file=prepared_file)
+    hashes = dict(public=sha(public_file.read_bytes()), text=sha(text_file.read_bytes()),
+                  start=sha(start_file.read_bytes()), seal=sha(seal_file.read_bytes()),
+                  prepared=sha(prepared_file.read_bytes()), frame=sha(frame_file.read_bytes()))
+    receipt = entry_check('frame', dict(public=public, text=text, start=start, seal=seal,
+                                        prepared=prepared, frame=frame, hashes=hashes))
+    paths = [sequence, init, init / 'bits', end, end / 'callee', writer, writer / 'span',
+             utf, utf / 'full-word', LIB, utf / 'block', utf / 'block/words']
+    checked = check_archive(prepared, sequence, paths)
+    dependencies = [(checked, paths), (frame['compiled_modules'], [frame_root])]
+    return compose('frame', out, frame_file, None, dependencies, receipt)
+
+
+def prepared_assign(assignment_file, prepared_file, frame_file, out):
+    assignment, assign_dir = archived(assignment_file)
+    prepared, prepared_dir = archived(prepared_file)
+    hashes = dict(assignment=sha(assignment_file.read_bytes()), prepared=sha(prepared_file.read_bytes()),
+                  frame=sha(frame_file.read_bytes()))
+    receipt = entry_check('assign', dict(assignment=assignment, prepared=prepared, hashes=hashes),
+                          (HERE / 'prepared_frame.lean.inc').read_bytes())
+    frame_paths = [prepared_dir, prepared_dir / 'imports', LIB]
+    frame_modules = checked_generation(prepared, prepared_dir, frame_paths, ['PreparedFrame', 'PreparedFrameControls'])
+    assign_paths = [assign_dir, prepared_dir / 'imports', LIB]
+    assign_modules = checked_generation(assignment, assign_dir, assign_paths, ['TextAssignResult', 'TextAssignControl'])
+    dependencies = [(frame_modules, frame_paths), (assign_modules, assign_paths)]
+    return compose('assign', out, frame_file, frame_paths, dependencies, receipt)
+
+
+def crc_imports(phase, bound, compiled):
+    from core_binding import encoded
+    from release.checksum_domains import crc_packet
+
+    pair = crc_packet('imports', encoded(dict(phase=phase, bound=bound, compiled=compiled)))
+    assert_objects(*json.loads(pair))
+
+
+def crc_reader(phase, image, frame, out, **files):
+    """Compile the lifted read-only helper in the original Lean import order."""
+    from core_binding import encoded
+    from macho import Image
+    from release.acyclic_progress import compile_module
+    from release.checksum_domains import HELPER, crc_packet, read_sources
+
+    binary = Image(image)
+    parent, root = validated_imports(frame)
+    facts = dict(phase=phase, frame=parent, frame_pin=sha(frame.read_bytes()))
+    prior, previous = {}, {}
+    for label, path in files.items():
+        prior[label], previous[label] = archived(path)
+        facts[label] = prior[label]
+        facts[label+'_pin'] = sha(path.read_bytes())
+    if phase == 'suffix':
+        facts['table_pin'] = sha(binary.read(binary.address('_mk_crc64_byte'), 2048))
+    packet = crc_packet('bind', binary.symbol(HELPER)[1], encoded(facts),
+                        (HERE/'crc_schedule/contracts.json').read_bytes(), binary.data)
+    report = json.loads(packet)
+    models = read_sources(binary, phase)
+    report.update(models['detail'])
+    out.mkdir(parents=True, exist_ok=True)
+    stage = Path(tempfile.mkdtemp(prefix='proofs-', dir=out.resolve()))
+    search = [stage, root, LIB]
+    bound = parent['compiled_modules']
+    if phase in ('entry', 'suffix'):
+        search[1:1] = [previous['prior']] if phase == 'entry' else [previous['entry'], previous['prior']]
+        key, dependency = ('prior', 'CrcReadLaneTail') if phase == 'entry' else ('entry', 'CrcReadEntry')
+        bound = checked_generation(prior[key], previous[key], search, [dependency])
+
+    # Lane and wide first recompile their predecessor(s) from the linked words.
+    predecessor = {'lane_tail':'CrcReadSchedule', 'wide':'CrcReadLaneTail'}.get(phase)
+    for _, name, source in models['modules']:
+        if predecessor:
+            require((previous['prior']/(name+'.lean')).read_text() == source, 'different linked CRC projection')
+        proof = compile_module(stage, name, source, search)
+        if phase != 'wide':
+            report['proof_sha256'] = proof
+        if name == predecessor:
+            bound = checked_generation(prior['prior'], stage, search, [name])
+            if phase == 'lane_tail':
+                crc_imports('schedule', parent['compiled_modules'], bound)
+            predecessor = None
+    endpoint = models['modules'][-1][1]
+    compiled = closure([stage/(endpoint+'.olean')], search, artifact_roots=search)
+    crc_imports(phase, bound, compiled)
+    if 'controls' in models:
+        report['mutation_source_sha256'] = compile_module(stage, 'CrcReadSuffixControls', models['controls'], search)
+    report.update(proof_directory=stage.name, compiled_modules=compiled)
+    for directory in (stage, out):
+        write_json(directory/('crc-read-'+phase.replace('_', '-')+'.json'), report)
+    return report
+
+
+def crc_generations(receipts, roots):
+    """Resolve each endpoint with precisely its original search roots."""
+    prepared = roots['prepared']
+    caller = [roots['caller'], prepared, prepared/'imports', LIB]
+    assign = [roots['assignment'], roots['assignment']/'imports', LIB]
+    suffix = [roots['suffix'], roots['entry'], roots['lane'], roots['frame'], LIB]
+    wide = [roots['wide'], roots['frame'], LIB]
+    for key, paths, names in (
+        ('caller', caller, ['PreparedCrcCall']),
+        ('assignment', assign, ['PreparedAssign', 'PreparedAssignControls']),
+        ('suffix', suffix, ['CrcReadSuffix']),
+        ('wide', wide, ['CrcWideResult']),
+    ):
+        yield checked_generation(receipts[key], roots[key], paths, names), paths
+
+
+def crc_writer(phase, inputs, prepared, frame, out, loadable_image=None, **files):
+    """Supply the checked objects and machine observations for the two encoder endpoints."""
+    from core_binding import encoded, stale_archive_control
+    from macho import Image
+    from norito import compare_loader
+    from release.acyclic_progress import compile_module
+    from release.checksum_domains import HELPER, call_controls, call_projection, crc_packet, read_sources
+    from release.header_writer import render
+
+    receipts, roots, pins = {}, {}, {}
+    for key, path in dict(files, prepared=prepared, frame=frame).items():
+        raw = path.read_bytes()
+        receipts[key], roots[key] = validated_imports(path) if key == 'frame' else archived(path)
+        require(json.loads(raw) == receipts[key], 'changed CRC receipt '+key)
+        pins[key] = sha(raw)
+    core_bytes = (inputs/'core').read_bytes()
+    core = json.loads(core_bytes)
+    reference = inputs/'image'
+    image = Image(reference)
+    out.mkdir(parents=True, exist_ok=True)
+    stage = Path(tempfile.mkdtemp(prefix='proofs-', dir=out.resolve()))
+    if phase == 'caller':
+        ids = dict(image_sha256=sha(image.data), core=sha(core_bytes), **pins)
+        report = json.loads(render('crc-inputs', dict(ids=ids, prior=receipts['prepared'], frame=receipts['frame'])))
+        prior = roots['prepared']
+        search = [prior, prior/'imports', LIB]
+        bound = checked_generation(receipts['prepared'], prior, search, ['PreparedFrame', 'PreparedFrameControls'])
+        validated_imports(frame, paths=search)
+        name, source = actions(image, core, 'seal_frame')
+        require((roots['frame']/(name+'.lean')).read_text() == source, 'different CRC caller predicates')
+        projection, call = call_projection(image, core, reader=False)
+        controls = call_controls(image, core, family='writer', site=call['pc'])
+        search.insert(0, stage)
+        endpoint, filename = 'PreparedCrcCall', 'prepared-crc-call.json'
+        proof = compile_module(stage, endpoint, projection, search)
+        report.update(call=call, rejected_changes=controls, proof_sha256=proof)
+    else:
+        dependencies = list(crc_generations(receipts, roots))
+        facts = dict(receipts, pins=pins, reference=sha(image.data), core=sha(core_bytes), packaging=None)
+        if loadable_image is not None:
+            comparison = stage/'loadable-image.json'
+            facts['packaging'] = compare_loader(reference, loadable_image, files['caller'], pins['caller'], comparison)
+            facts['comparison'] = sha(comparison.read_bytes())
+            image = Image(loadable_image)
+        projection, call = call_projection(image, core, reader=False)
+        target, body = image.symbol(HELPER)
+        facts.update(call=call, target=target, table=sha(image.read(image.address('_mk_crc64_byte'), 2048)))
+        template = (HERE/'prepared_crc_machine.lean.inc').read_bytes()
+        packet = crc_packet('machine', body, encoded(facts), template, image.data)
+        result, source = packet.split(b'\n', 1)
+        report = json.loads(result)
+        for owner, name, expected in read_sources(image, phase, projection)["modules"]:
+            require((roots[owner]/(name+".lean")).read_text() == expected, "different CRC import "+name)
+        bound = merge_imports(stage/'imports', dependencies)
+        search = [stage, stage/'imports', LIB]
+        validated_imports(frame, paths=search)
+        for name, stem in (('PreparedCrcReturn', 'prepared_crc_return'),
+                           ('CrcReadObservations', 'crc_read_observations'), ('CrcFullRead', 'crc_full_read')):
+            compile_module(stage, name, (HERE/(stem+'.lean.inc')).read_text(), search)
+        endpoint, filename = 'PreparedCrcMachine', 'prepared-crc-machine.json'
+        compile_module(stage, endpoint, source.decode(), search)
+    compiled = closure([stage/(endpoint+'.olean')], search, artifact_roots=search)
+    crc_imports(phase, bound, compiled)
+    if phase == 'machine':
+        report['changed_object_control'] = stale_archive_control(stage, search)
+    report.update(proof_directory=stage.name, compiled_modules=compiled)
+    for directory in (stage, out):
+        write_json(directory/filename, report)
+    return report
+
+
+def run_crc(phase, argv):
+    if phase == 'machine':
+        parser = argparse.ArgumentParser(prog='prepared_crc_machine.sh',
+                                         description='Replay the prepared encoder and its physical CRC imports.')
+        names = ('inputs', 'prepared', 'assignment', 'caller', 'entry', 'lane', 'wide', 'suffix', 'frame', 'out')
+        parser.add_argument('--loadable-image', type=Path, help='recheck projections on the UUID-enabled image')
+        labels = {}
+    elif phase == 'caller':
+        parser = argparse.ArgumentParser(prog='prepared_crc_call.sh',
+                                         description='Bind the prepared Text CRC argument registers.')
+        names = ('inputs', 'prepared', 'frame', 'out')
+        labels = {'prepared': 'prepared_file', 'frame': 'frame_file'}
+    else:
+        parser = argparse.ArgumentParser(prog=f'crc_read_{phase}.sh', description='Replay a CRC read proof stage.')
+        stages = {'schedule': (), 'lane_tail': ('prior',), 'wide': ('prior',),
+                  'entry': ('schedule', 'prior'), 'suffix': ('prior', 'entry')}
+        names = ('image', 'frame', *stages[phase], 'out')
+        labels = {'prior': {'lane_tail':'schedule', 'wide':'tail'}.get(phase, 'lane')}
+    for name in names:
+        parser.add_argument(name, type=Path, metavar=labels.get(name, name))
+    args = parser.parse_args(argv)
+    if phase in ('machine', 'caller'):
+        return crc_writer(phase, **vars(args))
+    return crc_reader(phase, **vars(args))
+
+
+def observe_reader(frame, imagefile, work):
+    """Expose independent interpreter projections for the physical reader checker."""
+    from core_binding import encoded, run_checker
+    from macho import words
+    from release import checksum_domains as crc, header_contract as header
+    from release.acyclic_progress import linked_environment
+
+    inputs = frame / 'inputs'
+    image, core, entries, identity = bind_inputs(imagefile, *(inputs / k for k in ('core', 'artifact', 'ofuda', 'definitions')))
+    signed = bind_source(image, *((inputs / k).read_bytes() for k in ('core', 'artifact', 'ofuda', 'source-replay.jsonl')))
+    fn, = (fn for fn in core['fns'] if fn['name'] == {'module': 'frame', 'name': 'open_frame'})
+    observed, paths = crc.open_result(image, core)
+    registers, call = crc.call_projection(image, core, reader=True)
+    projections = dict(FrameOpenObserved=observed, FrameOpenCalls=crc.checksum_calls(image, core),
+                       HeaderObserved=header.native_module(image, entries)[0],
+                       HeaderContracts=header.public_contracts(core, entries),
+                       OpenRegisters=registers, openPost=header.postcondition(core, fn, 'openPost'))
+    for name, text in projections.items():
+        (work / name).write_text(text)
+    raw = b''.join(image._function_bytes(pc) for pc in image.starts)
+    require(raw == image.read(image.text.addr, image.text.size), 'different linked text')
+    (work / 'declarations').write_bytes(run_checker('release/progress_audit', ['transitive'],
+                                                   [encoded(linked_environment(image)), raw]))
+    helper, body = image.symbol('_mk_crc64_xz_copy')
+    (work / 'helper').write_bytes(body)
+    headers = {key: [entries[key][1], words(entries[key][2])]
+               for key in ('inspect_header', 'inspect_header_bounded', 'read_word')}
+    write_json(work / 'observations', dict(identity=identity, signed=signed, native=paths, headers=headers,
+               helper=helper, call=call, stack_bytes=crc.header_stack(image, entries),
+               mutation_controls={k: crc.call_controls(image, core, family=f)
+                                  for k, f in [('caller', 'reader'), ('result', 'comparison')]}))
+
+
+def replay_reader(rollup, work, stage):
+    """Feed the native plan to the shared Lean resolver, SAT replay and compiler."""
+    from release.acyclic_progress import compile_module
+    from release.header_writer import sat_module
+
+    full, crc = archived(rollup)
+    paths = [crc, crc / 'imports', LIB]
+    modules = checked_generation(full, crc, paths, ['PreparedCrcMachine'])
+    plan = json.loads((work / 'plan').read_bytes())
+    files, assertions = plan['files'], plan['assertions']
+    root = stage / 'imports'
+    readers = [({name: row['identity']}, [Path(row['folder'])]) for name, row in files.items()]
+    bound = merge_imports(root, [(modules, paths), *readers])
+    for name in assertions:
+        dst = stage / 'assertions' / name
+        dst.mkdir(parents=True)
+        for filename in ('problem.cnf', 'refutation.lrat'):
+            shutil.copyfile(Path(files[name]['folder']) / filename, dst / filename)
+    def rebuild(name):
+        recompile(name, root, stage, files[name]['identity'], assertions.get(name))
+        print('Replayed', name, flush=True)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(rebuild, sorted(files)))
+    shutil.rmtree(stage / 'rebuild')
+    sat = sat_module(stage / 'registers', 'OpenRegisters', (work / 'OpenRegisters').read_text(), [root])
+    paths = [stage, stage / 'registers', root]
+    compile_module(stage, 'OpenPhysical', (HERE / 'frame_open_physical.lean.inc').read_text(), paths)
+    closure_map = closure([stage / 'OpenPhysical.olean'], paths, artifact_roots=paths)
+    write_json(work / 'resolved', dict(bound=bound, sat=sat, modules=closure_map))
+
+
+def main():
+    argv = sys.argv[1:]
+    if argv[:1] in (['--reader-observations'], ['--reader-replay']):
+        driver = observe_reader if argv[0] == '--reader-observations' else replay_reader
+        driver(*(Path(p).resolve() for p in argv[1:]))
+        return
+
+    if argv[:1] == ["--crc"]:
+        print(run_crc(argv[1], argv[2:])["theorem"])
+        return
+    if argv[:1] == ['--frame']:
+        parser = argparse.ArgumentParser(prog='prepared_frame.sh',
+                                         description='Join the three public calls with the signed frame.')
+        names = ('public', 'text', 'start', 'seal', 'prepared', 'imports', 'out')
+        driver = prepared_frame
+    elif argv[:1] == ['--assign']:
+        parser = argparse.ArgumentParser(prog='prepared_assign.sh',
+                                         description='Join UTF-8 assignment with the signed frame.')
+        names = ('assignment', 'prepared', 'imports', 'out')
+        driver = prepared_assign
+    else:
+        parser = argparse.ArgumentParser(description=__doc__)
+        names = ('frame_file', 'prepared', 'out')
+        driver = run
+    for name in names:
+        parser.add_argument(name, type=Path)
+    args = parser.parse_args(argv if driver is run else argv[1:])
+    files = [getattr(args, name).resolve() for name in names]
+    result = driver(*files)
+    if driver is run:
+        print(len(result['compiled_modules']), 'compiled modules,', len(result['assertions']),
+              'independently replayed SAT assertions')
+    else:
+        print(result['theorem'])
+
+
+if __name__ == '__main__':
+    main()

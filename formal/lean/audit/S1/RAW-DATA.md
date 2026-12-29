@@ -106,11 +106,15 @@ interpreter reproduced every one of the [earlier control packet](RAW-SEMANTICS.m
 ## Reproduction
 
 From the repository root, compare both reports, the pinned pre-repair
-source, the current production sources, both sets of captured programs
-and the recomputed measurements without executing Lean or Rust.
+source, the production sources from `75826d8b`, both sets of captured
+programs and the recomputed measurements without executing Lean or Rust.
+Build Kamotsu from this checkout. The launcher extracts the original
+sources with `git archive` unless supplied with `--sources ROOT`.
+The [Makoto comparison](../../../native/raw_runs/src/aggregate.mkt)
+checks each input, outcome, value or fault, tick count and diagnostic.
 
 ```sh
-python3.12 -OBS formal/lean/audit/S1/raw_data.py \
+sh formal/lean/audit/S1/raw_data.sh \
   --archive target/services-02/qualification-semantics-20261222/core-data
 ```
 
@@ -122,7 +126,7 @@ temporary source tree with its own Cargo target.
 
 ```sh
 work=$(mktemp -d)
-python3.12 -OBS formal/lean/audit/S1/raw_data.py \
+sh formal/lean/audit/S1/raw_data.sh \
   --parent target/services-02/qualification-semantics-20261222/core \
   --work "$work/replay" --jobs 2
 cargo test --locked --offline -p makoto-interp projected_drop_tests

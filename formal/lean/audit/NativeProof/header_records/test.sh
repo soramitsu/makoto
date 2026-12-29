@@ -41,7 +41,7 @@ reject 'release before search' parse "$work/bad"
 reject 'allocation clock went backwards' parse "$work/bad"
 if [[ $# == 1 ]]; then
     export HEADER_RECORDS
-    python3 -B "$here/../arena_capture.py" --history "$1" --stage-local "$work/c"
+    bash "$here/../arena_capture.sh" --history "$1" --stage-local "$work/c"
     cmp "$work/driver" "$work/c/table_cases.c"
     "$HEADER_RECORDS" variants "$work/c/process.c" "$here/writes.json" >"$work/variants"
     printf '%s\n' \

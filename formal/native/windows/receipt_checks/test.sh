@@ -108,3 +108,5 @@ for edit in '.[0:1]' '.[1:2]' '.+[.[0]]' '.+[.[1]]' '.+[{kind:"diagnostic"}]' \
     refuse reference run bad
 done
 echo 'Checked Windows seal order, exact verdict, release inputs, proof counts and interpreter transcript.'
+
+sh "$here/packets.sh" "$bin"

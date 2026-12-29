@@ -35,6 +35,14 @@ Use --eight-one for the 32-bit shared guard at seed 65042 missed on
 --eight-holdout by build b66fd234.
 Use --nine-six for the six --nine-holdout and --nine-validation
 misses from build aa546156.
+Use --ten-eight for the eight --ten-holdout and --ten-validation
+misses from build b69e8a33.
+Use --eleven-five and --twelve-five for the five misses each from
+--eleven-holdout and --twelve-holdout in build b84408d7.
+Use --thirteen-three for the three misses from --thirteen-holdout and
+--thirteen-validation in build e7979053.
+Use --fourteen-five for the five misses from --fourteen-holdout and
+--fourteen-validation in build dab38c77.
 With --wide or --opaque, --bit and --previous together include the earlier
 compiler's parity search as well.
 """
@@ -313,6 +321,47 @@ def nine_six_cases():
     yield from paired_cases(0xDA759E1F4BFDF08E, range(70001, 70065), {64: {70044, 70049, 70060, 70063}})
     yield from multiple_streams({"multi_wide": words(0x0D24375A8EEC9237)}, (32,), range(71001, 71024), (32, 71023))
     yield from multiple_streams({"multi_wide": words(0x7F8880A49F92565A)}, (32,), range(74001, 74034), (32, 74033))
+
+
+def ten_eight_cases():
+    yield from paired_cases(0xC549F021E9996553, range(76001, 76065), {64: {76052}})
+    yield from multiple_streams({"multi_wide": words(0xAEF8A692C4BD4F25)}, (32,), range(77001, 77117), (32, 77116))
+    yield from multiple_streams({"shared": words(0x389E36F93787B5C2)}, (32, 64), range(77001, 77129), (64, 77015))
+    # Each 64-bit case follows the entire 32-bit stream.
+    for selected in [(32, 80033), (32, 80035), (64, 80034), (64, 80058), (64, 80087)]:
+        yield from multiple_streams({"shared": words(0x5A6D95313707F75C)}, (32, 64), range(80001, 80129), selected)
+
+
+def eleven_five_cases():
+    # Each stream draws all 128 32-bit teachers before the 64-bit ones.
+    streams = {"multi_wide": 0xE4D0E5DC305516DB, "shared": 0x62C34D841C90EF2A}
+    for family, width, seed in [
+        ("multi_wide", 32, 83019), ("multi_wide", 32, 83104), ("shared", 32, 83121),
+        ("shared", 64, 83021), ("multi_wide", 64, 83077),
+    ]:
+        yield from multiple_streams({family: words(streams[family])}, (32, 64), range(83001, 83129), (width, seed))
+
+
+def twelve_five_cases():
+    for selected in [(32, 89062), (32, 89128), (64, 89006), (64, 89033)]:
+        yield from multiple_streams({"shared": words(0xAD6A58787F7628E2)}, (32, 64), range(89001, 89129), selected)
+    yield from multiple_streams({"multi_wide": words(0x90BB4DFFC70E7DDC)}, (32, 64), range(89001, 89129), (64, 89126))
+
+
+def thirteen_three_cases():
+    yield from multiple_streams({"shared": words(0x2DC70AE64F610E95)}, (32,), range(95001, 95084), (32, 95083))
+    # The 64-bit streams continue after all 128 draws for 32-bit teachers.
+    yield from multiple_streams({"multi_wide": words(0x45B28CCD10D49650)}, (32, 64), range(95001, 95129), (64, 95067))
+    yield from multiple_streams({"multi_wide": words(0x3283E9FDB400FBA7)}, (32, 64), range(98001, 98129), (64, 98127))
+
+
+def fourteen_five_cases():
+    yield from multiple_streams({"shared": words(0x0454FE7F046C7AB8)}, (32,), range(101001, 101026), (32, 101025))
+    yield from multiple_streams({"multi_wide": words(0xA7B9370528AF206B)}, (32,), range(101001, 101059), (32, 101058))
+    # Advance the independent two-point stream across all u32 teachers before u64.
+    yield from paired_cases(0xDEC8870E53768D14, range(102001, 102129), {64: {102028}}, two=True, binned=False)
+    yield from paired_cases(0x440E6FD9A7F2D3EA, range(103001, 103065), {32: {103030}})
+    yield from multiple_streams({"multi_wide": words(0xEE0AAB4E5AB8125E)}, (32,), range(104001, 104065), (32, 104064))
 
 
 def multiple_teacher(width, family, seed, points, base, y_first=False):
@@ -644,7 +693,8 @@ def regressions(runs, opaque=False, multiple=False):
                 count = 2 if "_multi_two_" in case else 4 if "_multi_wide_" in case else 3
                 tail = "_multi_tail_" in case
                 expected = (mode in (FEEDBACK, BIT, "adaptive+guided")
-                            or (mode == "previous+bit" and count == 2 and case != "u32_multi_two_48075")
+                            or (mode == "previous+bit" and count == 2
+                                and case not in ("u32_multi_two_48075", "u64_multi_two_102028"))
                             or (tail and mode in ("adaptive+opaque", "adaptive+opaque2x")))
                 if row["status"] == "timeout":
                     yield f"{case} {mode} timed out"
@@ -667,6 +717,16 @@ def regressions(runs, opaque=False, multiple=False):
                         "u32_shared_65042",
                         "u64_multi_wide_70044", "u64_multi_wide_70049", "u64_multi_wide_70060",
                         "u64_multi_wide_70063", "u32_multi_wide_71023", "u32_multi_wide_74033",
+                        "u64_multi_wide_76052", "u32_multi_wide_77116", "u64_shared_77015",
+                        "u32_shared_80033", "u32_shared_80035", "u64_shared_80034",
+                        "u64_shared_80058", "u64_shared_80087",
+                        "u32_multi_wide_83019", "u32_multi_wide_83104", "u32_shared_83121",
+                        "u64_shared_83021", "u64_multi_wide_83077",
+                        "u32_shared_89062", "u32_shared_89128", "u64_shared_89006",
+                        "u64_shared_89033", "u64_multi_wide_89126",
+                        "u32_shared_95083", "u64_multi_wide_95067", "u64_multi_wide_98127",
+                        "u32_shared_101025", "u32_multi_wide_101058",
+                        "u32_multi_wide_103030", "u32_multi_wide_104064",
                     ) else 0
                     if (row["status"] != "mismatch" or row.get("found") != found or not row.get("feedback_bits")
                             or row["grid"]["inputs"] - row["grid"]["exact"] != count - found):
@@ -737,6 +797,11 @@ def main():
     suite.add_argument("--seven-eight", action="store_true", help="compare the eight misses from --seven-holdout and --seven-validation, including --bit")
     suite.add_argument("--eight-one", action="store_true", help="compare the u32 seed 65042 shared-guard miss, including --bit")
     suite.add_argument("--nine-six", action="store_true", help="compare the six misses from --nine-holdout and --nine-validation, including --bit")
+    suite.add_argument("--ten-eight", action="store_true", help="compare the eight misses from --ten-holdout and --ten-validation, including --bit")
+    suite.add_argument("--eleven-five", action="store_true", help="compare the five misses from --eleven-holdout, including --bit")
+    suite.add_argument("--twelve-five", action="store_true", help="compare the five misses from --twelve-holdout, including --bit")
+    suite.add_argument("--thirteen-three", action="store_true", help="compare the three misses from --thirteen-holdout and --thirteen-validation, including --bit")
+    suite.add_argument("--fourteen-five", action="store_true", help="compare the five misses from --fourteen-holdout and --fourteen-validation, including --bit")
     suite.add_argument("--wide", action="store_true", help="compare full-width exceptions with and without a vocabulary")
     suite.add_argument("--opaque", action="store_true", help="compare ten structured wide-input teachers without Core guidance")
     parser.add_argument("--jobs", type=int, default=6, help="parallel teachers, with sequential trials per teacher")
@@ -746,7 +811,8 @@ def main():
     args.compare_bit = (args.parity_case or args.cancellations or args.close_pairs or args.two
                         or args.tight or args.random_two or args.three or args.new_three or args.holdout_three
                         or args.shared_case or args.guard_three or args.trio_six or args.six_three or args.next_seven
-                        or args.seven_eight or args.eight_one or args.nine_six)
+                        or args.seven_eight or args.eight_one or args.nine_six or args.ten_eight
+                        or args.eleven_five or args.twelve_five or args.thirteen_three or args.fourteen_five)
     if args.compare_bit:
         args.multiple = args.bit = True
     if min(args.jobs, args.trials, args.probe_trials, args.timeout) < 1:
@@ -755,7 +821,8 @@ def main():
         parser.error("--bit requires --multiple, --parity-case, --cancellations, --close-pairs, "
                      "--two, --tight, --random-two, --three, --new-three, --holdout-three, --shared-case, "
                      "--guard-three, --trio-six, --six-three, --next-seven, --seven-eight, --eight-one, "
-                     "--nine-six, --wide or --opaque")
+                     "--nine-six, --ten-eight, --eleven-five, --twelve-five, --thirteen-three, --fourteen-five, "
+                     "--wide or --opaque")
     builds = {}
     for key in ("kamotsu", "makotoc", *(["previous"] if args.previous else [])):
         path = shutil.which(getattr(args, key))
@@ -787,7 +854,17 @@ def main():
                 for mode in ("guided", "opaque", "feedback"):
                     bench.FLAGS["previous+" + mode] = bench.FLAGS["adaptive+" + mode]
         bench.CASES.clear()
-        if args.nine_six:
+        if args.fourteen_five:
+            cases = fourteen_five_cases()
+        elif args.thirteen_three:
+            cases = thirteen_three_cases()
+        elif args.twelve_five:
+            cases = twelve_five_cases()
+        elif args.eleven_five:
+            cases = eleven_five_cases()
+        elif args.ten_eight:
+            cases = ten_eight_cases()
+        elif args.nine_six:
             cases = nine_six_cases()
         elif args.eight_one:
             cases = eight_one_cases()

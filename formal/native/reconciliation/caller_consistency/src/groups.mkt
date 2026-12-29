@@ -1,0 +1,193 @@
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::entry;
+use std::byte_pool::intern;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::csv_record::position;
+use std::decimal_field::canonical;
+use std::json_string::encode;
+
+struct Trial {
+    mix: Option<usize>,
+    seed: Option<usize>,
+    clocks: [usize;4],
+}
+
+fn columns(header: &Record) -> Option<Trial> {
+    let rust = position(&header,b"rust_columns_ns");
+    let m = position(&header,b"makoto_ns")?;
+    let mc = position(&header,b"makoto_cpu_ns")?;
+    let r = match rust { Some(i) => i, None => position(&header,b"rust_ns")?, };
+    let rc = match rust {
+        Some(_) => position(&header,b"rust_columns_cpu_ns")?,
+        None => position(&header,b"rust_cpu_ns")?,
+    };
+    Some(Trial { mix:position(&header,b"mix"), seed:position(&header,b"seed"),
+                 clocks:[m,r,mc,rc] })
+}
+
+fn label(row: &Record, col: Option<usize>, missing: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match col {
+        Some(i) => {
+            if i >= row.fields.len() { return copy(b"null"); }
+            encode(&row.fields[i])
+        },
+        None => copy(&missing),
+    }
+}
+
+fn key(row: &Record, schema: &Trial) -> Option<Vec<u8>> uses alloc {
+    let mix = label(&row,schema.mix,b"\"chain\"")?;
+    let seed = label(&row,schema.seed,b"null")?;
+    let mut out = writer();
+    put(&mut out,&mix);
+    put(&mut out,b",");
+    put(&mut out,&seed);
+    finish(out)
+}
+
+fn sample(out: &mut Writer, row: &Record, schema: &Trial) -> Option<()> uses alloc {
+    put(&mut out,b"[");
+    for i in 0usize..4usize {
+        if i > 0 { put(&mut out,b","); }
+        let col = schema.clocks[i];
+        if col >= row.fields.len() { return None; }
+        let value = canonical(&row.fields[col],4300)?;
+        put(&mut out,&value);
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+struct Chain {
+    first: usize,
+    last: usize,
+    count: usize,
+}
+
+// The input may interleave seeds or mixes. Maintain a linked list of
+// row indices per label so each trial is visited a constant number of times.
+struct Index {
+    keys: Pool,
+    groups: Vec<Chain>,
+    next: Vec<usize>,
+}
+
+fn index(rows: &[Record], schema: &Trial, pairs: usize) -> Option<Index> uses alloc {
+    let mut keys = pool();
+    let mut groups: Vec<Chain> = vec_new();
+    let mut next: Vec<usize> = vec_new();
+    let ok = vec_try_reserve(&mut next,rows.len());
+    if !ok || rows.len() == 0 || pairs == 0 { return None; }
+    vec_push(&mut next,0);
+    for i in 1usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let tag = key(&rows[i],&schema)?;
+        let slot = intern(&mut keys,&tag)?;
+        if slot > groups.len() || slot >= (rows.len()-1)/pairs { return None; }
+        if slot == groups.len() {
+            let room = vec_try_reserve(&mut groups,1);
+            if !room { return None; }
+            vec_push(&mut groups,Chain { first:i, last:i, count:1 });
+        } else {
+            let last = groups[slot].last;
+            let first = groups[slot].first;
+            let count = groups[slot].count;
+            if last >= next.len() || count >= pairs { return None; }
+            next[last] = i;
+            groups[slot] = Chain { first:first, last:i, count:count+1 };
+        }
+        let room = vec_try_reserve(&mut next,1);
+        if !room { return None; }
+        vec_push(&mut next,0);
+    }
+    Some(Index { keys:keys, groups:groups, next:next })
+}
+
+fn samples(rows: &[Record], schema: &Trial) -> Option<Vec<Vec<u8>>> uses alloc {
+    let mut encoded: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        // Match the archived CSV reader's decoded field bound, including
+        // columns that are ignored when comparing the paired arms.
+        for j in 0usize..rows[i].fields.len() {
+            if j >= rows[i].fields.len() || rows[i].fields[j].len() > 131072 { return None; }
+        }
+        let mut out = writer();
+        if i > 0 { sample(&mut out,&rows[i],&schema)?; }
+        let bytes = finish(out)?;
+        let room = vec_try_reserve(&mut encoded,1);
+        if !room { return None; }
+        vec_push(&mut encoded,bytes);
+    }
+    Some(encoded)
+}
+
+fn block(rows: &[Vec<u8>], items: &Index, i: usize, pairs: usize)
+    -> Option<Vec<u8>> uses alloc
+{
+    if i >= items.groups.len() || items.groups[i].count != pairs { return None; }
+    let mut pos = items.groups[i].first;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for j in 0usize..pairs {
+        if pos == 0 || pos >= rows.len() || pos >= items.next.len() { return None; }
+        if j > 0 { put(&mut out,b","); }
+        put(&mut out,&rows[pos]);
+        pos = items.next[pos];
+    }
+    if pos != 0 { return None; }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn grouped(rows: &[Vec<u8>], items: &Index, pairs: usize) -> Option<Vec<u8>> uses alloc {
+    let mut seen = pool();
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..items.groups.len() {
+        let tag = entry(&items.keys,i)?;
+        let clocks = block(&rows,&items,i,pairs)?;
+        let slot = intern(&mut seen,&clocks)?;
+        if slot != i { return None; }
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        put(&mut out,&tag);
+        put(&mut out,b",");
+        put(&mut out,&clocks);
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+pub fn trials(rows: &[Record], pairs: usize, path: &[u8]) -> Option<Vec<u8>> {
+    if rows.len() == 0 || pairs == 0 { return None; }
+    if rows.len() == 1 {
+        for i in 0usize..rows[0].fields.len() {
+            if i >= rows[0].fields.len() || rows[0].fields[i].len() > 131072 { return None; }
+        }
+        return copy(b"[]");
+    }
+    let schema = columns(&rows[0])?;
+    let data = samples(&rows,&schema)?;
+    let output = match index(&rows,&schema,pairs) {
+        Some(items) => grouped(&data,&items,pairs),
+        None => None,
+    };
+    let doc = match output {
+        Some(v) => v,
+        None => {
+            eprint_bytes(b"incomplete or repeated clocks in ");
+            eprint_bytes(&path);
+            eprint_bytes(b"\n");
+            return None;
+        },
+    };
+    if doc.len() < 2 { return None; }
+    Some(doc)
+}

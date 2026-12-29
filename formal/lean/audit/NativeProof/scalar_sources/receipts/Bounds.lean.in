@@ -1,0 +1,52 @@
+import Matched
+import audit.NativeProof.BoundsReceipt
+import audit.NativeProof.EvidenceRead
+open NativeProof NativeProof.EvidenceReplay
+set_option maxRecDepth 65536
+set_option maxHeartbeats 4000000
+def ds : List MixedDeclarations.Decl := @DECLS@
+def ps : List RawGround.Raw := @PREMISES@
+def claim : RawGround.Raw := @CLAIM@
+def changed : RawGround.Raw := @CHANGED@
+private def kernel : DirectAffineGoal.Kernel := @PROGRAM@
+private def expected : Expected := ⟨EvidenceSource.profile,@BASE@,
+  @ID@,@GOAL@⟩
+private def bytes : Bytes := @BYTES@
+private def cert : Cert := ⟨expected,.bounds,[],[],[],@WEIGHTS@,false⟩
+deriving instance DecidableEq for Cert
+private theorem decoded : EvidenceRead.read bytes = some cert := by decide +kernel
+private def replay (t : RawGround.Raw) (bs : Bytes) := BoundsReceipt.replay ds ps.length t 16 kernel 2048
+  EvidenceRead.read expected bs
+private theorem established : RawBounds.establish ds ps.length 16 claim = true := by cbv
+private theorem refused : RawBounds.establish ds ps.length 16 changed = false := by cbv
+theorem accepted_bytes : replay claim bytes = some () := by
+  unfold replay BoundsReceipt.replay
+  rw [EvidenceRead.replay_eq _ _ _ _ _ _ decoded, established]
+  decide +kernel
+theorem original_claim (rho : Nat → BinderRead.Source α) (typed : MixedDeclarations.Typed ds rho) :
+    DirectFormula.original 17 claim (MixedGoal.sourceEnv ds rho) = some (.p true) :=
+  BoundsReceipt.checked_bytes _ _ _ _ _ _ _ _ _ accepted_bytes rho typed
+theorem changed_claim : replay changed bytes = none := by
+  unfold replay BoundsReceipt.replay
+  rw [EvidenceRead.replay_eq _ _ _ _ _ _ decoded, refused]
+  decide +kernel
+theorem changed_bytes : replay claim (bytes ++ [10]) = none := by
+  unfold replay BoundsReceipt.replay
+  rw [established]
+  decide +kernel
+-- The rejected strict upper bound is false at x = -1 in Euclidean arithmetic.
+theorem counterexample : DirectFormula.original 17 changed (MixedGoal.sourceEnv ds
+    (fun _ => (BinderRead.Source.num (-1) : BinderRead.Source Unit))) = some (.p false) ∧
+    ∀ p ∈ ps, DirectFormula.original 17 p (MixedGoal.sourceEnv ds
+    (fun _ => (BinderRead.Source.num (-1) : BinderRead.Source Unit))) = some (.p true) := by
+  refine ⟨by decide +kernel,?_⟩
+  intro p hp
+  simp only [ps,List.mem_singleton] at hp
+  subst p
+  decide +kernel
+run_cmd checkNativeProofAxioms `decoded
+run_cmd checkNativeProofAxioms `accepted_bytes
+run_cmd checkNativeProofAxioms `original_claim
+run_cmd checkNativeProofAxioms `changed_claim
+run_cmd checkNativeProofAxioms `changed_bytes
+run_cmd checkNativeProofAxioms `counterexample

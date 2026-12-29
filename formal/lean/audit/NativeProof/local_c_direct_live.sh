@@ -28,7 +28,7 @@ if [[ -n $sources ]]; then
     sources=$(cd "$sources" && pwd -P)
 else
     sources=$work/sources
-    python3 -B "$here/local_c_direct.py" --history "$history" --stage-c "$sources"
+    bash "$here/local_c_direct.sh" --history "$history" --stage-c "$sources"
 fi
 cmp "$history/process.c" "$sources/plain/process.c"
 source "$here/first_refusal/tools.sh"
@@ -75,7 +75,7 @@ capture() {
     cp -R "$source" "$dir"
     (cd "$dir" && cc -std=c11 -O2 -Wall -Wextra -Werror \
         -DCAPTURE_PAYLOADS -DCAPTURE_ARENA -DCAPTURE_ARENA_FIELDS "$@" table_cases.c -o observe)
-    python3 -B "$here/local_guard_capture.py" --history "$history" "--live-$label" "$dir"
+    bash "$here/local_guard_capture.sh" --history "$history" "--live-$label" "$dir"
     for file in "$dir"/*.c "$source"/*.c; do
         cmp "$source/${file##*/}" "$dir/${file##*/}"
     done

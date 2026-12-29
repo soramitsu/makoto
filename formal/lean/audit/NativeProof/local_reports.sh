@@ -56,7 +56,7 @@ arena=$history/arena.json
 "$LOCAL_ORIGINS" search "$rows" > "$work/selections"
 stage=(--history "$history" --stage-reports "$work")
 if [[ $mode != local ]]; then stage+=(--with-guards); fi
-python3 -B "$here/local_guard_capture.py" "${stage[@]}"
+bash "$here/local_guard_capture.sh" "${stage[@]}"
 files=(local-steps.tsv local-copies.tsv value-origins.tsv)
 
 origins() {
@@ -76,7 +76,7 @@ if [[ $mode == local ]]; then
         for build in plain sanitized; do
             args=(--history "$history" --origin-records "$work")
             if [[ $build == sanitized ]]; then args+=(--sanitize); fi
-            python3 -B "$here/local_guard_capture.py" "${args[@]}"
+            bash "$here/local_guard_capture.sh" "${args[@]}"
             for layout in System Reuse Fresh; do
                 origins live "$work/$layout" "$work/$build-$layout"
             done
@@ -120,5 +120,5 @@ if [[ $action != --expected ]]; then
 fi
 args=(--history "$history" --compare-report "$work/$mode/expected")
 if ((${#observe[@]})); then args+=(--observe); fi
-python3 -B "$here/local_guard_capture.py" "${args[@]}"
+bash "$here/local_guard_capture.sh" "${args[@]}"
 if [[ $action == --expected ]]; then cat "$work/$mode/expected"; fi

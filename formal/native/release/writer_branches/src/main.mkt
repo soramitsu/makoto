@@ -1,0 +1,324 @@
+use std::bit_fields::relative;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::decimal::canonical_u64;
+use std::decimal::digits;
+use std::file_args::read_argument;
+use std::json::field;
+use std::json::item;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::unsigned128;
+use std::json_value::same;
+use std::json_string::encode;
+use std::json_text::compact;
+use std::little_endian::load32;
+use std::sha256::hex;
+use std::source_text::replace_unique;
+use std::template::render;
+use std::template::render_one;
+
+struct Site {
+    branch: u64, word: u64, fail: u64, start: u64, check: u64, next: u64,
+    stmt: Statement, theorem: Vec<u8>, model: Vec<u8>,
+    actual: Vec<u8>, opposite: Vec<u8>, entry: usize, budget: usize,
+}
+
+fn attribute(d: &[u8], row: usize, key: &[u8]) -> Option<u64> {
+    unsigned(&d,field(&d,row,&key))
+}
+
+fn suffix(name: &[u8], prefix: &[u8]) -> Option<u64> {
+    if prefix.len() >= name.len() || !starts_with(&name,&prefix) { return None; }
+    canonical_u64(&name[prefix.len()..name.len()])
+}
+
+struct Statement { binder: Vec<u8>, guard: Vec<u8> }
+
+// Copy the hypotheses of the independently checked normal-return theorem.
+// The proof below consumes both this theorem and its exact decodeAll input.
+fn statement(raw: &[u8], theorem: &[u8], check: u64) -> Option<Statement> uses alloc {
+    let head = render_one(b"theorem @0@ ",&theorem)?;
+    let start = find(&raw,&head,0);
+    if start >= raw.len() || head.len() == 0 || head.len() > raw.len()-start { return None; }
+    let from = start+head.len()-1;
+    let end = find(&raw,b" :\n    observes",from);
+    if end <= from || end >= raw.len() { return None; }
+    let binder = copy(&raw[from..end])?;
+    let n = digits(check)?;
+    let exact = render_one(b" :\n    observes slide @0@ (decodeAll @0@ ",&n)?;
+    if exact.len() > raw.len()-end || !starts_with(&raw[end..raw.len()],&exact) { return None; }
+    let a = end+exact.len();
+    let z = find(&raw,b") t",a);
+    if z <= a || a > raw.len() || z >= raw.len() { return None; }
+    let guard = copy(&raw[a..z])?;
+    let index = suffix(&guard,b"guard")?;
+    Some(Statement { binder:binder,guard:guard })
+}
+
+fn six_words(body: &[u8], offset: usize, invert: bool) -> Option<Vec<u8>> uses alloc {
+    if offset > 67108864 || offset+24 > body.len() { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..6 {
+        let pos = offset + i*4;
+        if pos > 67108888 || pos+4 > body.len() { return None; }
+        let mut w = load32(&body,pos) as u64;
+        if i == 5 && invert { w = w ^ 1; }
+        if i > 0 { put(&mut out,b", "); }
+        number(&mut out,w);
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn bind_entry(d: &[u8], entries: &[usize], row: usize) -> Option<usize> {
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        if same(&d,field(&d,row,b"name"),field(&d,entries[i],b"name")) { return Some(entries[i]); }
+    }
+    None
+}
+
+fn site(d: &[u8], entries: &[usize], row: usize, body: &[u8], trap: u64) -> Option<Site> uses alloc {
+    let entry = bind_entry(&d,&entries,row)?;
+    let start = attribute(&d,entry,b"start")?;
+    let budget = field(&d,entry,b"instruction_budget");
+    if unsigned128(&d,budget)? == 0 { return None; }
+    let check = attribute(&d,row,b"check")?;
+    let next = attribute(&d,row,b"next_pc")?;
+    if start != attribute(&d,row,b"base")? || start > check || check > 0xffffffff { return None; }
+    if next != check+24 || check%4 != 0 || start%4 != 0 { return None; }
+    let pos = (check-start) as usize;
+    if pos > 67108864 || pos+24 > body.len() { return None; }
+    let branch = check+20;
+    let word = load32(&body,pos+20) as u64;
+    if (word & 0xff00001f) != 0x54000001 { return None; }
+    let fail = relative(branch,(word >> 5) & 0x7ffff,19,2)?;
+    if fail < start || fail-start > 67108864 { return None; }
+    let offset = (fail-start) as usize;
+    if offset > 67108864 || offset+4 > body.len() { return None; }
+    let call = load32(&body,offset) as u64;
+    if call >> 26 != 37 || relative(fail,call & 0x3ffffff,26,2)? != trap { return None; }
+    let model = string(&d,field(&d,row,b"model"))?;
+    let fid = suffix(&model,b"GuardNormal")?;
+    let tag = digits(fid)?;
+    let expected = render_one(b"checkedNormal@0@_0",&tag)?;
+    let theorem = string(&d,item(&d,field(&d,row,b"theorems"),0))?;
+    if !equal(&theorem,&expected) { return None; }
+    let raw = string(&d,field(&d,row,b"source"))?;
+    let digest = hex(&raw);
+    let reported = string(&d,field(&d,row,b"sha256"))?;
+    if !equal(&digest,&reported) { return None; }
+    let s = statement(&raw,&theorem,check)?;
+    Some(Site { branch:branch,word:word,fail:fail,start:start,check:check,next:next,entry:entry,budget:budget,
+                stmt:s,theorem:theorem,model:model,
+                actual:six_words(&body,pos,false)?,opposite:six_words(&body,pos,true)? })
+}
+
+fn inventory(d: &[u8], body: &[u8]) -> Option<Vec<Site>> uses alloc {
+    let trap = attribute(&d,0,b"trap")?;
+    let entries = array_offsets(&d,field(&d,0,b"entries"))?;
+    let guards = array_offsets(&d,field(&d,0,b"guards"))?;
+    if guards.len() != 4 || entries.len() != 4 { return None; }
+    let mut sites: Vec<Site> = vec_new();
+    let mut at = 0usize;
+    for i in 0usize..4 {
+        if i >= guards.len() { return None; }
+        let row = guards[i];
+        let size = attribute(&d,row,b"size")?;
+        if at > body.len() || size > 67108864 || size as usize > body.len()-at { return None; }
+        let end = at + size as usize;
+        let s = site(&d,&entries,row,&body[at..end],trap)?;
+        for j in 0usize..sites.len() {
+            if j >= sites.len() || sites[j].entry == s.entry || sites[j].branch == s.branch { return None; }
+        }
+        let room = vec_try_reserve(&mut sites,1);
+        if !room { return None; }
+        vec_push(&mut sites,s);
+        at = end;
+    }
+    if at != body.len() { return None; }
+    Some(sites)
+}
+
+// Preserve import and report order, but emit the case split and its proof
+// terms in ascending branch-address order.
+fn preceding(sites: &[Site], pc: u64) -> Option<usize> {
+    let mut n = 0usize;
+    for i in 0usize..sites.len() {
+        if i >= sites.len() || n >= 4 { return None; }
+        if sites[i].branch < pc { n = n+1; }
+    }
+    Some(n)
+}
+
+fn sorted(sites: &[Site]) -> Option<[usize;4]> {
+    let mut index = [0usize;4];
+    if sites.len() != 4 { return None; }
+    for i in 0usize..4 {
+        if i >= sites.len() { return None; }
+        let n = preceding(&sites,sites[i].branch)?;
+        if n >= 4 { return None; }
+        index[n] = i;
+    }
+    Some(index)
+}
+
+fn image(sites: &[Site], order: &[usize;4], source: &[u8], model: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut cases = writer();
+    let mut addresses = writer();
+    let mut proofs = writer();
+    for i in 0usize..4 {
+        let k = order[i];
+        if k >= sites.len() { return None; }
+        let p = sites[k].branch;
+        put(&mut cases,b"  | ");
+        number(&mut cases,p);
+        put(&mut cases,b" => some ");
+        number(&mut cases,sites[k].word);
+        put(&mut cases,b"\n");
+        if i > 0 { put(&mut addresses,b", "); }
+        number(&mut addresses,p);
+        put(&mut proofs,b"  · exact ⟨");
+        number(&mut proofs,sites[k].fail);
+        put(&mut proofs,b",by decide +kernel,by decide +kernel,by decide +kernel⟩\n");
+    }
+    let args = [finish(cases)?,finish(addresses)?,finish(proofs)?];
+    let extra = render(&model,&args)?;
+    replace_unique(&source,b"-- guard theorems\n",&extra)
+}
+
+// Reuse the public writer certificate for the reduced control flow. Its
+// assumption audit belongs to the final, transported statement below.
+fn rank(kernel: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let end = find(&kernel,b"end Norito.Release.WriterProgress\n",0);
+    if end >= kernel.len() { return None; }
+    let a = replace_unique(&kernel[0..end],b"import WriterImage",b"import WriterFixtureImage")?;
+    let b = replace_unique(&a,b"namespace Norito.Release.WriterProgress",b"namespace Norito.Release.WriterFixtures")?;
+    let c = replace_unique(&b,b"theorem allWritersReturn",b"theorem reducedReturn")?;
+    render_one(b"@0@end Norito.Release.WriterFixtures\n",&c)
+}
+
+fn normal(s: &Site, model: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let args = [digits(s.branch)?,copy(&s.stmt.guard)?,copy(&s.actual)?,digits(s.check)?,
+                copy(&s.opposite)?,copy(&s.stmt.binder)?,digits(s.next)?,copy(&s.theorem)?];
+    render(&model,&args)
+}
+
+fn returns(s: &Site, d: &[u8], model: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut budget = writer();
+    put_json(&mut budget,&d,s.budget)?;
+    let args = [digits(s.start)?,copy(&s.stmt.binder)?,digits(s.branch)?,digits(s.check)?,
+                digits(s.next)?,copy(&s.stmt.guard)?,finish(budget)?];
+    render(&model,&args)
+}
+
+fn name(start: u64) -> Option<Vec<u8>> uses alloc {
+    let n = digits(start)?;
+    render_one(b"Norito.Release.WriterFixtures.fixture@0@Returns",&n)
+}
+
+fn join(sites: &[Site], order: &[usize;4], d: &[u8], kernel: &[u8],
+        model: &[u8], check: &[u8], entry: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut imports = writer();
+    let mut checks = writer();
+    let mut entries = writer();
+    let mut names = writer();
+    let mut audit = writer();
+    for i in 0usize..4 {
+        let k = order[i];
+        if i >= sites.len() || k >= sites.len() { return None; }
+        put(&mut imports,b"import ");
+        put(&mut imports,&sites[i].model);
+        put(&mut imports,b"\n");
+        let evidence = normal(&sites[k],&check)?;
+        put(&mut checks,&evidence);
+        let claim = returns(&sites[k],&d,&entry)?;
+        put(&mut entries,&claim);
+        let theorem = name(sites[k].start)?;
+        if i > 0 { put(&mut names,b","); put(&mut audit,b"\n"); }
+        put(&mut names,b"``");
+        put(&mut names,&theorem);
+        put(&mut audit,b"#print axioms ");
+        put(&mut audit,&theorem);
+    }
+    let args = [finish(imports)?,copy(&kernel)?,finish(checks)?,finish(entries)?,finish(names)?,finish(audit)?];
+    render(&model,&args)
+}
+
+fn report(out: &mut Writer, sites: &[Site]) -> Option<()> uses alloc {
+    put(&mut out,b",[");
+    for i in 0usize..sites.len() {
+        if i >= sites.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"{\"branch\":");
+        number(&mut out,sites[i].branch);
+        put(&mut out,b",\"failure\":");
+        number(&mut out,sites[i].fail);
+        put(&mut out,b",\"normal\":");
+        number(&mut out,sites[i].next);
+        put(&mut out,b",\"prior_theorem\":\"");
+        put(&mut out,&sites[i].theorem);
+        put(&mut out,b"\"}");
+    }
+    put(&mut out,b"],[");
+    for i in 0usize..sites.len() {
+        if i >= sites.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        let theorem = name(sites[i].start)?;
+        put(&mut out,b"[");
+        number(&mut out,sites[i].start);
+        put(&mut out,b",\"");
+        put(&mut out,&theorem);
+        put(&mut out,b"\"]");
+    }
+    put(&mut out,b"]]");
+    Some(())
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs {
+    let raw = read_argument(1,1048576)?;
+    let d = compact(&raw)?;
+    let code = read_argument(2,67108864)?;
+    let sites = inventory(&d,&code)?;
+    let order = sorted(&sites)?;
+    let source = read_argument(3,4194304)?;
+    let base = read_argument(4,1048576)?;
+    let kernel = read_argument(5,1048576)?;
+    let extra = read_argument(6,1048576)?;
+    let model = read_argument(7,1048576)?;
+    let check = read_argument(8,1048576)?;
+    let entry = read_argument(9,1048576)?;
+    let linked = image(&sites,&order,&source,&extra)?;
+    let ranked = rank(&base)?;
+    let joined = join(&sites,&order,&d,&kernel,&model,&check,&entry)?;
+    let a = encode(&linked)?;
+    let b = encode(&ranked)?;
+    let c = encode(&joined)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    put(&mut out,&a);
+    put(&mut out,b",");
+    put(&mut out,&b);
+    put(&mut out,b",");
+    put(&mut out,&c);
+    report(&mut out,&sites)?;
+    finish(out)
+}
+
+fn main() -> u8 uses env,fs,alloc,io {
+    match run() {
+        Some(packet) => { print_bytes(&packet); 0 },
+        None => { eprint_bytes(b"invalid guarded writers\n"); 1 },
+    }
+}

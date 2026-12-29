@@ -47,6 +47,42 @@ jq '{build:.,files:["demo.ofuda","demo.json","demo.exe"]}' build > request
 "$bin" manifest request demo.ofuda demo.json demo.exe > manifest.bin
 jq -cjS .manifest "$ref" > expected
 cmp expected manifest.bin
+# The producer captures the runner's environment and publishes exclusively.
+# The consumer must regenerate those bytes from the actual directory.
+export GITHUB_WORKFLOW_REF=soramitsu/makoto/.github/workflows/kamotsu-package-tests.yml@refs/heads/master
+export GITHUB_EVENT_NAME=push RUNNER_ENVIRONMENT=github-hosted RUNNER_OS=Windows RUNNER_ARCH=ARM64
+GITHUB_SHA=$(jq -r .commit build)
+export GITHUB_SHA GITHUB_RUN_ID=123 GITHUB_RUN_ATTEMPT=2
+mkdir 'export dir' empty
+cp demo.* 'export dir/'
+"$bin" directory build 'export dir' > actual
+cmp expected actual
+jq '.repository = "other"' build > foreign
+refuse directory foreign 'export dir'
+jq '.unexpected = true' build > extended
+refuse directory extended 'export dir'
+refuse create aarch64 empty
+refuse create x86_64 'export dir'
+refuse create aarch64 'export dir' extra
+(export RUNNER_ENVIRONMENT=self-hosted; refuse create aarch64 'export dir')
+(unset GITHUB_RUN_ATTEMPT; refuse create aarch64 'export dir')
+mkdir 'export dir/child'
+refuse create aarch64 'export dir'
+rmdir 'export dir/child'
+ln -s demo.exe 'export dir/link'
+refuse create aarch64 'export dir'
+rm 'export dir/link'
+test ! -e 'export dir/provenance.json'
+"$bin" create aarch64 'export dir' > actual
+cmp expected actual
+refuse create aarch64 'export dir'
+cmp expected 'export dir/provenance.json'
+"$bin" directory build 'export dir' > actual
+cmp expected actual
+printf 'modified' > 'export dir/demo.ofuda'
+"$bin" directory build 'export dir' > changed
+if cmp -s changed expected; then exit 1; fi
+cmp expected 'export dir/provenance.json'
 jq '.files=[]' request > missing
 refuse manifest missing
 jq '.files[0]=.files[1]' request > duplicate

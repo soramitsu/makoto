@@ -1,0 +1,102 @@
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::decimal::digits;
+use std::json::field;
+use std::json::item;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::template::render_named;
+
+pub fn declarations(defs: &[u8]) -> Option<Vec<u8>> {
+    if defs.len() == 0 { return None; }
+    let wanted = [copy(b"inductive m_payload.T_Layout ")?,copy(b"structure m_encoder.T_Writer ")?,
+        copy(b"structure m_text.T_Text ")?,copy(b"def m_payload.sf_wrote ")?,copy(b"def m_encoder.sf_write_state ")?];
+    let blocks = std::byte_fields::split_ranges(&defs,b"\n\n")?;
+    let mut out = writer();
+    for j in 0usize..wanted.len() {
+        let mut found = false;
+        for i in 0usize..blocks.len() {
+            if i >= blocks.len() || j >= wanted.len() { return None; }
+            let a = blocks[i].start;
+            let b = blocks[i].end;
+            if a > b || b > defs.len() { return None; }
+            if starts_with(&defs[a..b],&wanted[j]) {
+                if found { return None; }
+                if j > 0 { put(&mut out,b"\n\n"); }
+                put(&mut out,&defs[a..b]);
+                found = true;
+            }
+        }
+        if !found { return None; }
+    }
+    finish(out)
+}
+
+fn eligible(name: &[u8], statement: &[u8]) -> Option<bool> uses alloc {
+    if !starts_with(&name,b"encoder::write_") { return Some(false); }
+    let offset = std::source_text::find_last(&statement,b"\n");
+    let start = if offset < statement.len() { offset+1 } else { 0usize };
+    if start > statement.len() { return None; }
+    let claim = std::unicode::trim(&statement[start..statement.len()])?;
+    Some(starts_with(&claim,b"MakotoPkg.m_encoder.sf_write_state x0_w x0_w x0_out x0_out "))
+}
+
+fn render(d: &[u8], r: &signed::Receipt, index: usize, templates: &Templates) -> Option<Vec<u8>> uses alloc {
+    let source = writer_terms::extract(&d,r.source,&r.statement)?;
+    let extra = if equal(&r.name,b"\"encoder::write_bool#s2.postcondition.3\"") {
+        let keys = [copy(b"NEGATED")?];
+        let values = [copy(&source.negated)?];
+        render_named(&templates.controls,&keys,&values)?
+    } else { copy(b"")? };
+    let expected = std::template::render_three(b"\xe2\x9f\xa8EvidenceSource.profile,@0@,@1@,@2@\xe2\x9f\xa9",&r.base,&r.name,&r.digest)?;
+    let keys = [copy(b"INDEX")?,copy(b"SITE")?,copy(b"EXPECTED")?,copy(b"DATA")?,copy(b"STATEMENT")?,
+        copy(b"INTRO")?,copy(b"WRITER")?,copy(b"ALIAS")?,copy(b"OUT")?,copy(b"FLAG")?,copy(b"READ")?,copy(b"BRANCH")?,copy(b"EXTRA")?];
+    if source.branch >= d.len() || source.read >= d.len() { return None; }
+    let values = [digits(index as u64)?,copy(&source.site)?,expected,copy(&r.bytes)?,copy(&r.statement)?,
+        copy(&source.intro)?,copy(&source.writer)?,copy(&source.alias)?,copy(&source.output)?,copy(&source.flag)?,
+        digits((source.read+1) as u64)?,digits((source.branch+1) as u64)?,extra];
+    render_named(&templates.one,&keys,&values)
+}
+
+pub fn module(archive: &[u8], d: &[u8], directory: &[u8], kernel: &[u8], templates: &Templates)
+    -> Option<Module>
+{
+    let defs = string(&d,field(&d,0,b"definitions"))?;
+    let keys = [copy(b"DECLARATIONS")?,copy(b"KERNEL")?];
+    let values = [declarations(&defs)?,copy(&kernel)?];
+    let prefix = render_named(&templates.head,&keys,&values)?;
+    let mut out = writer();
+    put(&mut out,&prefix);
+    let mut total = 0usize;
+    let mut accepted = 0usize;
+    let obs = array_offsets(&archive,field(&archive,0,b"obligations"))?;
+    let rows = array_offsets(&d,field(&d,0,b"statements"))?;
+    let sources = std::json_object::index(&d,field(&d,0,b"selections"))?;
+    if obs.len() != rows.len() { return None; }
+    for i in 0usize..obs.len()
+        invariant accepted <= total && total <= i
+    {
+        if i >= obs.len() || i >= rows.len() { return None; }
+        let ob = obs[i];
+        let cert = signed::read(&archive,ob,&directory)?;
+        if cert.contextual {
+            total += 1;
+            let name = string(&archive,field(&archive,ob,b"id"))?;
+            let statement = string(&d,item(&d,rows[i],1))?;
+            if eligible(&name,&statement)? {
+                if !cert.unit_weight { return None; }
+                let src = std::json_object::get(&sources,&name)?;
+                let r = signed::receipt(&archive,ob,&d,rows[i],src,&cert.data)?;
+                let fragment = render(&d,&r,accepted,&templates)?;
+                put(&mut out,&fragment);
+                accepted += 1;
+            }
+        }
+    }
+    if accepted == 0 || accepted > total { return None; }
+    Some(Module { text:finish(out)?, accepted:accepted, total:total })
+}

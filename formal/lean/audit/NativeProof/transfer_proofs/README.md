@@ -14,7 +14,7 @@ addresses. Corrections come from the matching allocation in that same
 execution. Lean checks that each reconstructed row is accepted and its
 changed counterpart is rejected.
 
-For a full replay, run `lake env python3 -B audit/NativeProof/kvstore_controls.py --lean`
+For a full replay, run `lake env bash audit/NativeProof/kvstore_controls.sh --lean`
 from `formal/lean` after building the Lean dependencies. Add `--sanitize`
 to rebuild the C traces with ASan and UBSan. The fixture by itself checks
 source generation only.

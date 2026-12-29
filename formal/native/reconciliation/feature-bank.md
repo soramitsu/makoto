@@ -8,11 +8,11 @@ instead of a valid feature would invalidate the ordinal argument.
 
 ## Projection
 
-[The reader](feature_bank.py) checks declaration order, all 258 source
+[The reader](flag_group/src/features.mkt) checks declaration order, all 258 source
 registers and their defaults, and all writes of `InitFeatureImpl`.
 It matches the repaired C enum, full match for `num_of_Feature`,
 in-place stores, lookup, allocation size and vector bodies. The C
-reader also checks the declarations, number of occurrences and startup
+[storage reader](flag_group/src/storage.mkt) also checks the declarations, number of occurrences and startup
 and finish routines for the 258 initializer scratch integers and the
 lookup scratch integer. It covers the four contiguous writes that clear
 AA64EL0 through AA64EL3 in `TakeReset`. The caller supplies whether
@@ -28,7 +28,7 @@ initialization theorem covers arbitrary initial vector contents,
 arbitrary implementation-register assignments and both reset choices.
 Every query then agrees with Sail. The last slot retains its old value.
 
-The generated `FeatureConfig.lean` instantiates the two [flag
+The [generated](flag_group/src/config.mkt) `FeatureConfig.lean` instantiates the two [flag
 queries](flag-effects.md) at indices 108 and 131 and composes them with
 all three selector and body theorems.
 
@@ -59,8 +59,8 @@ paths, the guard of the reset block or the behavior of an invalid enum.
 
 ## Native check
 
-[The driver](feature_trials.py) first observes the complete repaired
-Arm model after `model_init`, then after `z__InitSystem`. The count of
+The [Makoto driver](flag_group/src/vector.mkt) uses a
+[C observer](feature_vector.c) to sample the repaired Arm model after `model_init`, then after `z__InitSystem`. The count of
 enabled registers changes from 250 to 249. The first vector is zero.
 After system initialization 249 feature entries are enabled.
 
@@ -77,7 +77,7 @@ the 258 replies and the two wrapper replies.
 
 ## Reproduction
 
-Use the paths in the [flag guide](flag-effects.md). The two archive
+Use the paths and checkout tools in the [flag guide](flag-effects.md). The two archive
 commands work without Lean, Clang or the native program. For fresh
 proofs use Lean and `leanchecker` 4.30.0. For native execution use the
 matching Apple linker, repaired object and GMP. The measured build
@@ -88,12 +88,30 @@ the three feature modules. Omit
 
 ```sh
 d=formal/native/reconciliation
-python3.12 -OBS "$d/feature_bank.py" --packet "$packet" --arm "$arm" \
-  --dimensions "$root/execution-dimensions" --flags "$root/flag-effects" --archive "$root/feature-bank"
-python3.12 -OBS "$d/feature_trials.py" --packet "$packet" --arm "$arm" \
+sh "$d/flag_group/test.sh"
+python3.12 -OBS "$d/terminal_boot.py" --feature-bank --packet "$packet" --arm "$arm" \
+  --dimensions "$root/execution-dimensions" --flag-archive "$root/flag-effects" \
+  --archive "$root/feature-bank"
+python3.12 -OBS "$d/terminal_boot.py" --feature-trials --packet "$packet" --arm "$arm" \
   --archive "$root/feature-trials"
-python3.12 -OBS "$d/feature_bank.py" --packet "$packet" --arm "$arm" \
-  --dimensions "$root/execution-dimensions" --flags "$root/flag-effects" --lean-bin "$leanbin" --out "$work/feature-bank"
-python3.12 -OBS "$d/feature_trials.py" --packet "$packet" --arm "$arm" \
+python3.12 -OBS "$d/terminal_boot.py" --feature-bank --packet "$packet" --arm "$arm" \
+  --dimensions "$root/execution-dimensions" --flag-archive "$root/flag-effects" \
+  --lean-bin "$leanbin" --out "$work/feature-bank"
+python3.12 -OBS "$d/terminal_boot.py" --feature-trials --packet "$packet" --arm "$arm" \
   --object "$fixed_object" --gmp "$gmp" --out "$work/feature-trials"
 ```
+
+## Port comparison
+
+The Makoto and original readers agreed on 181 C fragments and the
+same 955 rejected edits. The fresh bank runs produced identical Lean
+modules and report bytes and both readers refused all eight archive
+controls. They rejected 17 additional changes to the
+Sail and C interface. Fresh C observer runs yielded identical driver,
+input, observation and report bytes. The two traces each contained
+809,634 bytes. The comparison used the derivative from the
+[flag comparison](flag-effects.md). The bank check also needed the
+final feature ordinal guard folded away and fresh dimension records
+from the 39 decoder rows. The original archived model, object and
+parent reports were unavailable. The published pins remain in place
+and reject these private fixtures.

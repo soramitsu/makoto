@@ -21,8 +21,8 @@ The live commands require the table history from the direct C run.
 
 ```sh
 bash memory_walk/test.sh
-python3 -B local_memory_sites.py --history "$history" --controls
-python3 -B local_memory_sites.py --history "$history" --readback --controls
+bash local_memory_sites.sh --history "$history" --controls
+bash local_memory_sites.sh --history "$history" --readback --controls
 ```
 
 Repeat both live commands with `--sanitize`. Each layout has 475 typed

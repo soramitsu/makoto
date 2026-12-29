@@ -1,0 +1,46 @@
+use std::bit_fields::sign_extend;
+
+// SUB/SUBS select the unsigned absolute distance. CMP/B.HI take the
+// disjoint path. A preceding CMP/B.EQ must compare the same two pointers.
+pub fn decode(code: &[u32], guarded: bool) -> Option<Distance> {
+    let i = if guarded { 2usize } else { 0usize };
+    if code.len() != i + 5 { return None; }
+    if guarded {
+        let eq = code[0];
+        let b = code[1];
+        if (eq & 0xffe0fc1f) != 0xeb00001f || (b & 0xff00001f) != 0x54000000 {
+            return None;
+        }
+    }
+    let sub = code[i];
+    let subs = code[i+1];
+    let mux = code[i+2];
+    let cmp = code[i+3];
+    let bhi = code[i+4];
+    let rs = (sub >> 5) & 31;
+    let rd = (sub >> 16) & 31;
+    let diff = sub & 31;
+    let neg = subs & 31;
+    let length = (cmp >> 16) & 31;
+    if rs == rd || diff == neg || diff >= 18 || neg >= 18 ||
+        (sub & 0xffe0fc00) != 0xcb000000 ||
+        subs != (0xeb000000 | (rs <<% 16) | (rd <<% 5) | neg) ||
+        mux != (0x9a808000 | (diff <<% 16) | (neg <<% 5) | diff) ||
+        cmp != (0xeb00001f | (length <<% 16) | (diff <<% 5)) ||
+        (bhi & 0xff00001f) != 0x54000002 {
+        return None;
+    }
+    if guarded && code[0] != (0xeb00001f | (rs <<% 16) | (rd <<% 5)) {
+        return None;
+    }
+    if diff == rs || diff == rd || diff == length || neg == rs || neg == rd || neg == length {
+        return None;
+    }
+    if rs >= 32 || rd >= 32 || length >= 32 { return None; }
+    let step = sign_extend(((bhi >> 5) & 0x7ffff) as u64,19)?;
+    if step < -262144 || step > 262143 { return None; }
+    if code.len() != 5 && code.len() != 7 { return None; }
+    if diff >= 18 || neg >= 18 || rs == rd || diff == neg { return None; }
+    Some(Distance { src:rs as usize, dst:rd as usize, length:length as usize,
+                    diff:diff as usize, neg:neg as usize, delta:step + (i as i64) + 4 })
+}

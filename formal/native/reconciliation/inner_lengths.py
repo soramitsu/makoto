@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 
 import dispatch_audit
 import operand_proofs as proof
-import feature_bank
+import terminal_boot
 import inner_lengths_paths as paths
 import scalar_guards
 from open_operands import abi,check,dims,read
@@ -22,12 +22,13 @@ PARENTS = ("ExecutionOperands","ExecutionWrites","ScalarValues","ScalarWords","S
 
 def helper(text,model,spans):
     name = "CurrentVL_read"
-    definition = feature_bank.flag.first(name,text)
+    definition = terminal_boot.sail_function(name,text)
     check(definition=="""function CurrentVL_read () = {
     let 'SVL = CurrentSVL_read();
     return(if HaveSME() & PSTATE.SM == 0b1 then SVL else CurrentNSVL_read())
 }""","different length chooser")
-    names,_,wrappers = feature_bank.source(text)
+    inventory = terminal_boot.flag("features",text.encode())
+    names,_,wrappers = json.loads(inventory)
     check(names[233]=="FEAT_SME" and wrappers["HaveSME"]==233,"SME binding")
     low = """function LowestSetBit x = {
     foreach (i from 0 to ('N - 1) by 1 in inc) {
@@ -40,8 +41,10 @@ def helper(text,model,spans):
 }"""
     check(text.count(low)==1,"source low scan")
     code = {k:model[spans[k]] for k in ("zCurrentVL_read","zHaveSME","zLowestSetBit")}
-    for k,template in zip(code,(feature_bank.LENGTH,feature_bank.wrapper("HaveSME","FEAT_SME"),
-                                scalar_guards.scan(False)),strict=True):
+    # The length definition immediately follows the ordered wrapper templates.
+    length,sme = [terminal_boot.flag("template",inventory,str(i).encode()).decode()
+                  for i in (len(wrappers),list(wrappers).index("HaveSME"))]
+    for k,template in zip(code,(length,sme,scalar_guards.scan(False)),strict=True):
         abi.census.correspond(template.encode(),code[k])
     return {k:sha256(v).hexdigest() for k,v in code.items()}
 

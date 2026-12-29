@@ -59,6 +59,22 @@ printf '%s\n' '{"Top":"import Left\nimport Right\n","Left":"import Root\n","Righ
 printf '0 Root\n1 Left\n1 Right\n2 Top\n' >expected
 cmp actual expected
 refuse plan graph flat
+
+# Dispatch also accepts Init, and visits modules alphabetically within
+# each wave even when their last prerequisites finish in reverse order.
+mkdir dispatch fifo_order
+printf '%s\n' '{"B":"import Init\n","D":"import A\n","A":"import Std\n","C":"import B\n"}' >graph
+"$bin" dispatch graph dispatch >actual
+printf '0 A\n0 B\n1 C\n1 D\n' >expected
+cmp actual expected
+printf 'import Init\n' >expected
+cmp dispatch/B.lean expected
+refuse plan graph fifo_order
+sed 's/import Init/import Std/' graph >plain
+mkdir fifo_plain
+"$bin" plan plain fifo_plain >actual
+printf '0 A\n0 B\n1 D\n1 C\n' >expected
+cmp actual expected
 i=0
 for doc in '{"A":"import A\n"}' '{"A":"import Missing\n"}' '{"../other":"x"}' \
            '{"A":"one","A":"two"}' '{"A":1}' '{"":"x"}' '{}'; do
@@ -66,6 +82,8 @@ for doc in '{"A":"import A\n"}' '{"A":"import Missing\n"}' '{"../other":"x"}' \
     mkdir "case$i"
     printf '%s\n' "$doc" >graph
     refuse plan graph "case$i"
+    mkdir "dispatch$i"
+    refuse dispatch graph "dispatch$i"
 done
 echo 'Checked source authentication, input kinds, dependencies and import refusals'
 

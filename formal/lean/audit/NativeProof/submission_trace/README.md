@@ -7,7 +7,7 @@ standalone fixture or add an [exported table history](../payload_trace/README.md
 a=audit/NativeProof
 bash "$a/local_submission_controls.sh"
 bash "$a/local_submission_controls.sh" --history history --all-swaps
-python3 -B "$a/local_guard_capture.py" --history history --readback
+bash "$a/local_guard_capture.sh" --history history --readback
 ```
 
 The C observer reads back each submitted write from the actual descriptor.

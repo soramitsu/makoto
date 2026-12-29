@@ -1,4 +1,5 @@
 use std::bytes::append;
+use std::bytes::copy;
 use std::utf8::scalars;
 
 // Unicode 15.0.0, General_Category outside C* and Z*, plus U+0020.
@@ -217,6 +218,39 @@ fn width(cp: u32) -> usize {
     4
 }
 
+fn nonspace_range(text: &[u8]) -> Option<[usize;2]> uses alloc {
+    let chars = scalars(&text)?;
+    let mut start = text.len();
+    let mut end = 0usize;
+    let mut pos = 0usize;
+    for i in 0usize..chars.len() {
+        if i >= chars.len() { return None; }
+        let cp = chars[i];
+        let n = width(cp);
+        if pos > text.len() || n > text.len()-pos { return None; }
+        if !whitespace(cp) {
+            if start == text.len() { start = pos; }
+            end = pos+n;
+        }
+        pos += n;
+    }
+    if pos != text.len() || end > text.len() { return None; }
+    if start > end { return Some([0usize,0usize]); }
+    Some([start,end])
+}
+
+pub fn trim(text: &[u8]) -> Option<Vec<u8>> {
+    let span = nonspace_range(&text)?;
+    if span[0] > span[1] || span[1] > text.len() { return None; }
+    copy(&text[span[0]..span[1]])
+}
+
+pub fn trim_end(text: &[u8]) -> Option<Vec<u8>> {
+    let span = nonspace_range(&text)?;
+    if span[1] > text.len() { return None; }
+    copy(&text[0..span[1]])
+}
+
 pub fn words(text: &[u8]) -> Option<Vec<u8>> {
     let chars = scalars(&text)?;
     let mut out: Vec<u8> = vec_new();
@@ -243,5 +277,49 @@ pub fn words(text: &[u8]) -> Option<Vec<u8>> {
         pos += n;
     }
     if pos != text.len() || out.len() > text.len() { return None; }
+    Some(out)
+}
+
+fn escape(out: &mut Vec<u8>, cp: u32) -> bool uses alloc {
+    if cp == 9 { return append(&mut out,b"\\t"); }
+    if cp == 10 { return append(&mut out,b"\\n"); }
+    if cp == 13 { return append(&mut out,b"\\r"); }
+    let ok = if cp <= 255 { append(&mut out,b"\\x") }
+        else if cp <= 65535 { append(&mut out,b"\\u") }
+        else { append(&mut out,b"\\U") };
+    if !ok { return false; }
+    let places = if cp <= 255 { 2usize } else if cp <= 65535 { 4usize } else { 8usize };
+    std::hex::append_padded_u64(&mut out,cp as u64,places)
+}
+
+pub fn quoted(text: &[u8]) -> Option<Vec<u8>> {
+    let chars = scalars(&text)?;
+    let single = std::bytes::find(&text,b"'",0) < text.len();
+    let double = std::bytes::find(&text,b"\"",0) < text.len();
+    let quote = if single && !double { 34u8 } else { 39u8 };
+    let mark = [quote];
+    let mut out = copy(&mark)?;
+    let mut pos = 0usize;
+    for i in 0usize..chars.len() {
+        if i >= chars.len() { return None; }
+        let cp = chars[i];
+        let n = width(cp);
+        if pos > text.len() || n > text.len()-pos { return None; }
+        if printable(cp) {
+            if cp == 92 || cp == quote as u32 {
+                let slash = append(&mut out,b"\\");
+                if !slash { return None; }
+            }
+            let done = append(&mut out,&text[pos..pos+n]);
+            if !done { return None; }
+        } else {
+            let done = escape(&mut out,cp);
+            if !done { return None; }
+        }
+        pos += n;
+    }
+    if pos != text.len() { return None; }
+    let ok = append(&mut out,&mark);
+    if !ok || out.len() < 2 { return None; }
     Some(out)
 }

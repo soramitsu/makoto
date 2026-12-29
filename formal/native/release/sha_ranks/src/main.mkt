@@ -1,0 +1,75 @@
+mod wide;
+use wide::wide;
+mod closed;
+use closed::closed;
+mod entries;
+use entries::entries;
+mod stream;
+use stream::stream;
+mod finalize;
+use finalize::finalize;
+use finalize::fixtures;
+mod loops;
+use loops::loops;
+mod common;
+mod rounds;
+use rounds::rounds;
+use std::bytes::equal;
+use std::file_args::read_argument;
+use std::json_text::compact;
+
+fn run() -> Option<Vec<u8>> uses env,fs,alloc {
+    let mut mode = [0u8;16];
+    let n = os_arg(1,&mut mode);
+    if n < 0 { return None; }
+    let raw = read_argument(2,16777216)?;
+    let d = compact(&raw)?;
+    let code = read_argument(3,67108864)?;
+    let model = read_argument(4,1048576)?;
+    let proof_text = read_argument(5,1048576)?;
+    let receipt = read_argument(6,1048576)?;
+    let details = read_argument(7,1048576)?;
+    let rebind = equal(&mode[0..n as usize],b"rebind");
+    if rebind || equal(&mode[0..n as usize],b"wide") {
+        let widths = read_argument(8,24)?;
+        let prelude = read_argument(9,1048576)?;
+        let cert = read_argument(10,1048576)?;
+        return wide(&d,&code,&model,&proof_text,&receipt,&details,&widths,&prelude,&cert,rebind);
+    }
+    if equal(&mode[0..n as usize],b"closed") {
+        let child = read_argument(8,1048576)?;
+        let finalizer = read_argument(9,1048576)?;
+        let stores = read_argument(10,16777216)?;
+        return closed(&d,&code,&model,&proof_text,&receipt,&details,&child,&finalizer,&stores);
+    }
+    let wide = equal(&mode[0..n as usize],b"digest");
+    if wide || equal(&mode[0..n as usize],b"entries") {
+        let extra = read_argument(8,16777216)?;
+        return entries(&d,&code,&model,&proof_text,&receipt,&details,&extra,wide);
+    }
+    if equal(&mode[0..n as usize],b"fixtures") {
+        return fixtures(&d,&code,&model,&proof_text,&receipt,&details);
+    }
+    if equal(&mode[0..n as usize],b"final") {
+        let callee = read_argument(8,1048576)?;
+        return finalize(&d,&code,&model,&proof_text,&receipt,&details,&callee);
+    }
+    if equal(&mode[0..n as usize],b"cost") {
+        return stream(&d,&code,&model,&proof_text,&receipt,&details);
+    }
+    if equal(&mode[0..n as usize],b"loops") {
+        let altered = read_argument(8,1048576)?;
+        return loops(&d,&code,&model,&proof_text,&receipt,&details,&altered);
+    }
+    if equal(&mode[0..n as usize],b"rounds") {
+        return rounds(&d,&code,&model,&proof_text,&receipt,&details);
+    }
+    None
+}
+
+fn main() -> u8 uses env,fs,alloc,io {
+    match run() {
+        Some(packet) => { print_bytes(&packet); 0 },
+        None => { eprint_bytes(b"invalid SHA control projection\n"); 1 },
+    }
+}

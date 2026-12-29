@@ -3,8 +3,8 @@
 set -eu
 extra=''
 case ${1-} in
-    --ukehi|--json|--sparse|--countdown|--guard|--accessor|--occurrences|--ledger|--linked|--evidence|\
-    --ground-probe|--raw-probe|--ground-stock|--ground-cases|--raw-cases)
+    --ukehi|--json|--sparse|--countdown|--guard|--accessor|--occurrences|--ledger|--parsed|--text|--linked|--evidence|\
+    --ground-probe|--raw-probe|--ground-stock|--ground-cases|--raw-cases|--core-memory|--production)
         [ "$#" = 4 ] || { echo "usage: $0 $1 CARGO_JSONL SOURCE OUTPUT" >&2; exit 2; }
         if [ "$1" = --sparse ]; then
             libs='ukehi makoto_front makoto_interp makoto_core'
@@ -16,12 +16,29 @@ case ${1-} in
             base=makoto_base
         fi
         case "$1" in
+            --core-memory)
+                libs='makoto_core makoto_front makoto_interp'
+                base=makoto_core
+                extra='-Adead_code'
+                ;;
             --evidence)
                 libs='serde serde_json makoto_base'
                 base=serde
                 ;;
+            --text)
+                libs='makoto_front makoto_validate ukehi'
+                base=makoto_validate
+                ;;
+            --parsed)
+                libs='makoto_front makoto_validate ukehi makoto_syntax makoto_core makoto_base serde_json'
+                base=makoto_validate
+                ;;
             --linked)
                 libs='makoto_front makoto_validate ukehi makoto_core makoto_interp makoto_cgen serde_json'
+                base=makoto_validate
+                ;;
+            --production)
+                libs='makoto_front makoto_validate ukehi makoto_core serde_json'
                 base=makoto_validate
                 ;;
             --countdown) libs='makoto_core ukehi makoto_base makoto_validate' ;;

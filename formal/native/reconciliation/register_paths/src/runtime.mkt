@@ -1,0 +1,145 @@
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::copy;
+use std::json::field;
+use std::json::item;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_value::string;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_members::object;
+use std::c_tokens::canonical;
+
+// A column-zero return type and exact name identify a possible definition.
+// Skip calls and prototypes. A closing brace at column zero ends the body.
+pub fn definition(code: &[u8], name: &[u8]) -> Option<Vec<u8>> {
+    if name.len() == 0 { return None; }
+    let call = std::template::render_one(b" @0@(",&name)?;
+    let mut pos = 0usize;
+    let mut out: Vec<u8> = vec_new();
+    while pos < code.len()
+        decreases code.len()-pos
+    {
+        let at = find(&code,&call,pos);
+        if at >= code.len() { break; }
+        pos = at+1;
+        let line = std::source_text::find_last(&code[0..at],b"\n");
+        let start = if line == at { 0usize } else { line+1 };
+        if start >= at { continue; }
+        let ty = match std::byte_fields::identifier(&code[start..at],0) {
+            Some(s) => s,
+            None => { continue; },
+        };
+        if ty.start != 0 || ty.end != at-start { continue; }
+        let open = find(&code,b"{",at);
+        if open <= at || open >= code.len() { continue; }
+        let args = std::source_text::compact(&code[at..open])?;
+        if args.len() < 4 || !std::bytes::ends_with(&args,b")") { continue; }
+        if find(&args,b";",0) < args.len() || find(&args,b"}",0) < args.len() { continue; }
+        let stop = find(&code,b"\n}",open);
+        if stop < start || stop >= code.len() || code.len()-stop < 2 { return None; }
+        if out.len() != 0 { return None; }
+        out = copy(&code[start..stop+2])?;
+    }
+    if out.len() == 0 || out.len() > code.len() { return None; }
+    Some(out)
+}
+
+fn pinned(defs: &[u8], name: &[u8], data: &[u8]) -> Option<()> uses alloc {
+    let key = field(&defs,field(&defs,0,b"inputs"),&name);
+    let pin = string(&defs,key)?;
+    let hash = std::sha256::hex(&data);
+    if !equal(&pin,&hash) { return None; }
+    Some(())
+}
+
+fn header(defs: &[u8], data: &[u8]) -> Option<()> uses alloc {
+    let decls = array_offsets(&defs,field(&defs,0,b"declarations"))?;
+    if decls.len() != 11 { return None; }
+    for i in 0usize..decls.len() {
+        if i >= decls.len() { return None; }
+        let line = string(&defs,decls[i])?;
+        let exact = std::template::render_one(b"\n@0@\n",&line)?;
+        if !std::source_text::unique(&data,&exact) { return None; }
+    }
+    Some(())
+}
+
+// Preserve raw spacing when selecting a mutation site, then compare tokens.
+fn controls(defs: &[u8], seen: &[u8]) -> Option<()> uses alloc {
+    let edits = array_offsets(&defs,field(&defs,0,b"controls"))?;
+    if edits.len() != 9 { return None; }
+    for i in 0usize..edits.len() {
+        if i >= edits.len() { return None; }
+        let row = edits[i];
+        let key = string(&defs,item(&defs,row,0))?;
+        let before = string(&defs,item(&defs,row,1))?;
+        let after = string(&defs,item(&defs,row,2))?;
+        let code = string(&seen,field(&seen,0,&key))?;
+        let changed = std::source_text::replace_first(&code,&before,&after)?;
+        let a = canonical(&code)?;
+        let b = canonical(&changed)?;
+        if equal(&a,&b) { return None; }
+    }
+    Some(())
+}
+
+// For offline replay recompute the same digest inventory directly from
+// the templates. For a fresh projection compare each observed token too.
+fn receipt(defs: &[u8], observed: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let rows = member_offsets(&defs,field(&defs,0,b"templates"))?;
+    if rows.len() != 19 { return None; }
+    let mut hashes: Vec<u8> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let key = string(&defs,rows[i].key)?;
+        let desired = string(&defs,rows[i].value)?;
+        let tokens = canonical(&desired)?;
+        if observed.len() > 0 {
+            let body = string(&observed,field(&observed,0,&key))?;
+            let actual = canonical(&body)?;
+            if !equal(&tokens,&actual) { return None; }
+        }
+        let hash = std::sha256::hex(&tokens);
+        add(&mut hashes,&key,&hash,true)?;
+    }
+    let digests = object(&hashes)?;
+    let mut out: Vec<u8> = vec_new();
+    add_value(&mut out,b"inputs",&defs,field(&defs,0,b"inputs"))?;
+    add_value(&mut out,b"declarations",&defs,field(&defs,0,b"declarations"))?;
+    add(&mut out,b"tokens_sha256",&digests,false)?;
+    add_value(&mut out,b"controls",&defs,field(&defs,0,b"controls"))?;
+    object(&out)
+}
+
+pub fn project(defs: &[u8], source: &[u8], failures: &[u8], types: &[u8]) -> Option<Vec<u8>> {
+    pinned(&defs,b"sail.c",&source)?;
+    pinned(&defs,b"sail_failure.c",&failures)?;
+    pinned(&defs,b"sail.h",&types)?;
+    header(&defs,&types)?;
+    let rows = member_offsets(&defs,field(&defs,0,b"templates"))?;
+    let mut parts: Vec<u8> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let key = string(&defs,rows[i].key)?;
+        let body = if equal(&key,b"sail_assert") { definition(&failures,&key)? }
+                   else { definition(&source,&key)? };
+        add(&mut parts,&key,&body,true)?;
+    }
+    let seen = object(&parts)?;
+    let out = receipt(&defs,&seen)?;
+    controls(&defs,&seen)?;
+    if out.len() == 0 { return None; }
+    Some(out)
+}
+
+pub fn verify(defs: &[u8], record: &[u8]) -> Option<Vec<u8>> {
+    let expected = receipt(&defs,b"")?;
+    let a = std::json_order::sorted_ascii(&expected)?;
+    let b = std::json_order::sorted_ascii(&record)?;
+    if !equal(&a,&b) { return None; }
+    let out = copy(b"ok")?;
+    if out.len() != 2 { return None; }
+    Some(out)
+}

@@ -1,0 +1,135 @@
+use std::bytes::append;
+use std::bytes::copy;
+use std::byte_index::sort_unique;
+
+pub fn byte(data: &[u8], pos: &mut usize) -> Result<u8,Failure> {
+    if pos >= data.len() { return Err(Failure::Truncated); }
+    let value = data[pos];
+    pos += 1;
+    Ok(value)
+}
+
+pub fn uleb(data: &[u8], pos: &mut usize) -> Result<usize,Failure> {
+    let first = pos;
+    let value = read_uleb(&data,&mut pos)?;
+    if value > 0x1fffff || pos <= first || pos > data.len() { return Err(Failure::Oversized); }
+    Ok(value)
+}
+
+fn read_uleb(data: &[u8], pos: &mut usize) -> Result<usize,Failure> {
+    let mut n = 0usize;
+    for i in 0usize..3usize {
+        let b = byte(&data,&mut pos)?;
+        n = n | (((b&127) as usize) << (7*i as u32));
+        if b < 128 {
+            if i > 0 && b == 0 { return Err(Failure::Nonminimal); }
+            return Ok(n);
+        }
+    }
+    Err(Failure::Oversized)
+}
+
+pub fn name(data: &[u8], pos: &mut usize) -> Result<(),Failure> {
+    let stop = name_end(&data,pos)?;
+    if stop <= pos || stop > data.len() { return Err(Failure::Missing); }
+    pos = stop;
+    Ok(())
+}
+
+fn name_end(data: &[u8], start: usize) -> Result<usize,Failure> {
+    if start >= data.len() || data[start] == 0 { return Err(Failure::Missing); }
+    for i in 1usize..128usize {
+        if i >= data.len()-start { return Err(Failure::Missing); }
+        if data[start+i] == 0 {
+            return Ok(start+i+1);
+        }
+    }
+    Err(Failure::Missing)
+}
+
+pub fn finish(data: &[u8], pos: usize) -> Result<(),Failure> {
+    if pos > data.len() { return Err(Failure::Truncated); }
+    for i in pos..data.len() {
+        if data[i] != 0 { return Err(Failure::Trailing); }
+    }
+    Ok(())
+}
+
+fn terminal(data: &[u8], pos: &mut usize, prefix: &[u8], entries: &mut Exports)
+    -> Result<(),Failure> uses alloc
+{
+    let size = uleb(&data,&mut pos)?;
+    if size == 0 { return Ok(()); }
+    let start = pos;
+    let flags = uleb(&data,&mut pos)?; if flags != 0 { return Err(Failure::Flags); }
+    let address = uleb(&data,&mut pos)?;
+    if pos < start || pos-start != size { return Err(Failure::Record); }
+    let offset = entries.names.len();
+    let saved = append(&mut entries.names,&prefix);
+    if !saved { return Err(Failure::Storage); }
+    let room = vec_try_reserve(&mut entries.keys,1);
+    if !room { return Err(Failure::Storage); }
+    vec_push(&mut entries.keys,Key { start:offset, end:entries.names.len(), value:address });
+    Ok(())
+}
+
+// A valid trie never has more pending nodes than available byte offsets.
+// Each child stores its prefix in an append-only byte buffer.
+struct Pending {
+    depth: usize,
+    nodes: [[usize;3];288],
+    names: Vec<u8>,
+}
+
+fn children(data: &[u8], at: usize, prefix: &[u8], stack: &mut Pending)
+    -> Result<(),Failure> uses alloc
+{
+    let mut pos = at;
+    let n = byte(&data,&mut pos)?; let count = n as usize;
+    for i in 0usize..count {
+        let first = pos;
+        name(&data,&mut pos)?;
+        if pos <= first || pos > data.len() { return Err(Failure::Missing); }
+        let start = stack.names.len();
+        let one = append(&mut stack.names,&prefix);
+        let two = append(&mut stack.names,&data[first..pos-1]);
+        if !one || !two { return Err(Failure::Storage); }
+        let child = uleb(&data,&mut pos)?;
+        if stack.depth >= 288 { return Err(Failure::Cycle); }
+        stack.nodes[stack.depth] = [child,start,stack.names.len()];
+        stack.depth += 1;
+    }
+    Ok(())
+}
+
+pub fn exports(data: &[u8]) -> Result<Exports,Failure> {
+    if data.len() == 0 || data.len() > 288 { return Err(Failure::Truncated); }
+    let mut stack = Pending { depth:1, nodes:[[0usize;3];288], names:vec_new() };
+    let mut seen = [false;288];
+    let mut entries = Exports { names:vec_new(), keys:vec_new() };
+    for k in 0usize..289usize {
+        if stack.depth == 0 {
+            let unique = sort_unique(&entries.names,&mut entries.keys);
+            if !unique { return Err(Failure::Flags); }
+            return Ok(entries);
+        }
+        if stack.depth > 288 { return Err(Failure::Cycle); }
+        stack.depth -= 1;
+        let node = stack.nodes[stack.depth];
+        let mut pos = node[0];
+        let first = node[1];
+        let end = node[2];
+        if pos >= data.len() || pos >= 288 { return Err(Failure::Truncated); }
+        if seen[pos] || first > end || end > stack.names.len() || end-first >= 128 {
+            return Err(Failure::Cycle);
+        }
+        seen[pos] = true;
+        let prefix = match copy(&stack.names[first..end]) {
+            Some(bytes) => bytes,
+            None => { return Err(Failure::Storage); },
+        };
+        terminal(&data,&mut pos,&prefix,&mut entries)?;
+        children(&data,pos,&prefix,&mut stack)?;
+    }
+    Err(Failure::Cycle)
+}

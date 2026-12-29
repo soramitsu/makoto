@@ -1,0 +1,150 @@
+mod plan;
+mod replay;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+
+use std::bytes::equal;
+use std::file_args::read_argument;
+use std::file_args::path_argument;
+
+fn limbs(out: &mut Writer, index: usize, high: u64, low: u64) uses alloc {
+    put(&mut out,b"[");
+    for j in 0usize..7 {
+        if j > 0 { put(&mut out,b","); }
+        number(&mut out,if j < index { low } else if j == index { high } else { 0u64 });
+    }
+    put(&mut out,b"]");
+}
+
+fn vectors() -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    let max = 4294967295u64;
+    let carries = [0u64,1,u64::MAX];
+    for i in 0usize..7 {
+        for k in 0usize..3 {
+            put(&mut out,b"{\"op\":\"add_at\",\"digits\":");
+            limbs(&mut out,7,0,max);
+            put(&mut out,b",\"offset\":");
+            number(&mut out,i as u64);
+            put(&mut out,b",\"value\":");
+            number(&mut out,carries[k]);
+            put(&mut out,b"}\n\n");
+        }
+        for k in 0usize..2 {
+            put(&mut out,b"{\"op\":\"greater\",\"left\":");
+            limbs(&mut out,i,k as u64,max);
+            put(&mut out,b",\"right\":");
+            limbs(&mut out,i,if k == 0 { 1u64 } else { 0u64 },0);
+            put(&mut out,b"}\n\n");
+        }
+    }
+    put(&mut out,b"{\"op\":\"greater\",\"left\":");
+    limbs(&mut out,7,0,max);
+    put(&mut out,b",\"right\":");
+    limbs(&mut out,7,0,max);
+    put(&mut out,b"}\n\n");
+    for k in 0usize..3 {
+        for start in 0usize..2 {
+            put(&mut out,b"{\"op\":\"add_product\",\"digits\":");
+            limbs(&mut out,7,0,if start == 0 { max } else { 0u64 });
+            put(&mut out,b",\"lo\":");
+            number(&mut out,if k == 0 { 1u64 } else { u64::MAX });
+            put(&mut out,b",\"hi\":");
+            number(&mut out,if k == 0 { 0u64 } else if k == 1 { 9223372036854775807u64 } else { 9223372036854775808u64 });
+            put(&mut out,b",\"weight\":");
+            number(&mut out,if k == 2 { 9223372036854775807u64 } else { 1u64 });
+            put(&mut out,b"}\n\n");
+        }
+    }
+    let data = finish(out)?;
+    if data.len() == 0 { return None; }
+    Some(data)
+}
+
+fn read(root: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let path = match std::path::join(&root,&name) { Ok(p) => p, Err(_) => { return None; }, };
+    match std::fs::read(&path,134217728) { Ok(data) => Some(data), Err(_) => None, }
+}
+
+fn save(root: &[u8], name: &[u8], data: &[u8]) -> Option<()> uses alloc,fs {
+    let path = match std::path::join(&root,&name) { Ok(p) => p, Err(_) => { return None; }, };
+    match std::fs::write_new(&path,&data) { Ok(_) => Some(()), Err(_) => None, }
+}
+
+fn slot(ids: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let pos = std::json::field(&ids,0,&name);
+    std::decimal::digits(std::json_value::unsigned(&ids,pos)?)
+}
+
+fn render(root: &[u8], templates: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let frame = read(&root,b"frame")?;
+    if frame.len() < 2 || frame[frame.len()-1] != 10 || frame[frame.len()-2] == 10 { return None; }
+    let slots = read(&root,b"ids.json")?;
+    let ids = std::json_order::sorted_utf8(&slots)?;
+    let functions = [slot(&ids,b"add_at")?,slot(&ids,b"add_product")?,slot(&ids,b"greater")?,slot(&ids,b"contradiction")?];
+    let control = read(&templates,b"Control.lean.in")?;
+    let kernel = read(&templates,b"Kernel.lean.in")?;
+    let paths = std::template::render(&control,&functions)?;
+    let helpers = std::template::render(&kernel,&functions)?;
+    let checked = std::bytes::concat(&paths,&helpers)?;
+    let declaration = read(&root,b"Matched.lean")?;
+    let widths = replay::widths(&ids)?;
+    let cases = read(&root,b"cases")?;
+    let responses = read(&root,b"report")?;
+    let result_set = replay::check(&cases,&responses,&ids)?;
+    let mut observed = writer();
+    put(&mut observed,&declaration);
+    put(&mut observed,&widths);
+    put(&mut observed,&result_set.proofs);
+    let source = finish(observed)?;
+    save(&root,b"captured.json",&frame[0..frame.len()-1])?;
+    save(&root,b"Control.lean",&checked)?;
+    save(&root,b"Observed.lean",&source)?;
+    save(&root,b"limits",&result_set.limits)?;
+    std::decimal::digits(result_set.count as u64)
+}
+fn run() -> Option<Vec<u8>> uses env,fs,alloc {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"render") {
+        let root = path_argument(2)?;
+        let templates = path_argument(3)?;
+        return render(&root,&templates);
+    }
+    if equal(&mode,b"vectors") { return vectors(); }
+    if equal(&mode,b"array") {
+        let raw = read_argument(2,16777216)?;
+        let doc = std::json_text::compact(&raw)?;
+        let values = std::json_value::array_offsets(&doc,0)?;
+        let mut out = writer();
+        put(&mut out,b"[");
+        for i in 0usize..values.len() {
+            if i >= values.len() { return None; }
+            let text = std::json_value::string(&doc,values[i])?;
+            if i != 0 { put(&mut out,b", "); }
+            put(&mut out,&text);
+        }
+        put(&mut out,b"]");
+        return finish(out);
+    }
+    if equal(&mode,b"integer") {
+        let raw = read_argument(2,1048576)?;
+        let token = std::decimal_field::canonical(&raw,raw.len())?;
+        if !equal(&token,&raw) { return None; }
+        return Some(token);
+    }
+    if equal(&mode,b"matrix") {
+        let d = read_argument(2,16777216)?;
+        return plan::matrix(&d);
+    }
+    None
+}
+
+fn main() -> u8 uses env,fs,io,alloc {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"Invalid kernel invocation, matrix or observation\n"); 1 },
+    }
+}

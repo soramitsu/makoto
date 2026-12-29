@@ -1,0 +1,42 @@
+/// List regular files below a private directory, in host traversal order,
+/// returning names relative to root with slash separators. The entry
+/// budget counts directories as well as files, excluding root. Depth is
+/// the maximum number of subdirectories on a path, from 0 through 128.
+/// Refuse symlinks, special files, failed opens, allocation failures and
+/// exhausted budgets. This is a traversal, not an atomic snapshot.
+/// Callers must keep the directory tree private during use.
+pub fn files(root: &[u8], limit: usize, depth: usize) -> Option<Vec<Vec<u8>>>
+    uses fs, alloc
+    ensures match result {
+        Some(paths) => root.len() > 0 && depth <= 128 && paths.len() <= limit,
+        None => true,
+    };
+
+example files(b"",0,0) admits None;
+example files(b"",1,128) forbids Some([]);
+example files(b"test",16,129) admits None;
+example files(b"test",16,129) forbids Some([[97]]);
+
+/// Apply the same traversal and bounds as files, failing if any entry
+/// has the exact basename banned. This includes empty directories.
+/// An empty banned name disables the extra check.
+pub fn files_rejecting(root: &[u8], limit: usize, depth: usize, banned: &[u8]) -> Option<Vec<Vec<u8>>>
+    uses fs, alloc
+    ensures match result {
+        Some(paths) => root.len() > 0 && depth <= 128 && paths.len() <= limit,
+        None => true,
+    };
+
+example files_rejecting(b"",0,0,b".git") admits None;
+example files_rejecting(b"test",16,129,b".git") forbids Some([]);
+
+/// Require a flat directory containing exactly the regular files in
+/// expected, comparing basenames byte for byte in any enumeration order.
+/// Subdirectories, links, duplicate entries and failed reads all fail.
+/// As with files, the caller must keep the tree private during traversal.
+pub fn exact(root: &[u8], expected: &Vec<Vec<u8>>) -> bool
+    uses fs, alloc
+    ensures result ==> root.len() > 0;
+
+example exact(b"",[]) == false;
+example exact(b"",[[97]]) != true;

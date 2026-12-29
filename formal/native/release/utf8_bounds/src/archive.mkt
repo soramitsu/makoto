@@ -1,0 +1,183 @@
+// Bind each ordered proof packet to the signed image and to the supplied
+// scalar/vector interpreters. The host only compiles the selected modules.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::decimal::digits;
+use std::file_args::read_argument;
+use std::json::field;
+use std::json::item;
+use std::json::end;
+use std::json::is_value;
+use std::json_object::checked;
+use std::json_string::encode;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::sha256::hex;
+
+fn digest(out: &mut Writer, key: &[u8], data: &[u8]) uses alloc {
+    let sha = hex(&data);
+    put(&mut out,b",\"");
+    put(&mut out,&key);
+    put(&mut out,b"\":\"");
+    put(&mut out,&sha);
+    put(&mut out,b"\"");
+}
+
+fn source(modules: &mut Writer, name: &[u8], data: &[u8]) -> Option<()> uses alloc {
+    if data.len() == 0 { return None; }
+    let quoted = encode(&data)?;
+    put(&mut modules,b"[\"");
+    put(&mut modules,&name);
+    put(&mut modules,b"\",");
+    put(&mut modules,&quoted);
+    put(&mut modules,b"]");
+    Some(())
+}
+
+fn rows(modules: &mut Writer, report: &mut Writer, packet: &[u8], private: bool) -> Option<()> uses alloc {
+    let prefix = if private { copy(b"WordsTailRows")? } else { copy(b"Utf8ScalarRows")? };
+    let count = if private { 4usize } else { 8usize };
+    for i in 0usize..count {
+        let decimal = digits(i as u64)?;
+        let name = concat(&prefix,&decimal)?;
+        let content = string(&packet,item(&packet,0,i+1))?;
+        put(&mut modules,b",");
+        source(&mut modules,&name,&content)?;
+        if !private {
+            let key = concat(&name,b".lean")?;
+            digest(&mut report,&key,&content);
+        }
+    }
+    Some(())
+}
+
+fn check_image(facts: &[u8], name: &[u8], expected: &[u8]) -> Option<()> uses alloc {
+    let previous = field(&facts,0,&name);
+    let digest = string(&facts,field(&facts,previous,b"image_sha256"))?;
+    if !equal(&digest,&expected) { return None; }
+    Some(())
+}
+
+fn scan_dependencies(facts: &[u8], id: &[u8]) -> Option<()> uses alloc, env, fs {
+    check_image(&facts,b"public",&id)?;
+    let previous = field(&facts,0,b"public");
+    let start = unsigned(&facts,field(&facts,previous,b"start"))?;
+    if start != unsigned(&facts,field(&facts,0,b"reference"))? { return None; }
+    let archived = read_argument(7,1048576)?;
+    let model = read_argument(8,1048576)?;
+    let reviewed = read_argument(9,1048576)?;
+    let expected = read_argument(10,1048576)?;
+    if !equal(&archived,&expected) || !equal(&model,&reviewed) { return None; }
+    Some(())
+}
+
+pub fn plan(raw: &[u8], packet: &[u8], image: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() == 0 || packet.len() == 0 || image.len() == 0 { return None; }
+    let facts = checked(&raw)?;
+    let mode = field(&facts,0,b"phase");
+    let scalar = is_value(&facts,mode,b"\"scalar\"");
+    let private = is_value(&facts,mode,b"\"words\"");
+    let vector = is_value(&facts,mode,b"\"vector\"");
+    let join = is_value(&facts,mode,b"\"complete\"");
+    let imports = is_value(&facts,mode,b"\"imports\"");
+    if !scalar && !private && !vector && !join && !imports { return None; }
+    let mut extra = [0u8;1];
+    let limit = if private { 11usize } else if join { 5usize } else { 6usize };
+    let more = os_arg(limit,&mut extra);
+    if more != -2 { return None; }
+    let p = checked(&packet)?;
+    let entries = array_offsets(&p,0)?;
+    let count = if scalar { 10usize } else if private { 6usize } else { 1usize };
+    if entries.len() != count+1 { return None; }
+    let last = item(&p,0,count);
+    let stop = end(&p,last);
+    if last >= stop || stop > p.len() || p[last] != 123 || stop-last < 3 || p[stop-1] != 125 { return None; }
+    let theorem = string(&p,item(&p,0,count-1))?;
+    let mut result_data = writer();
+    let mut modules = writer();
+    put(&mut result_data,&p[last..stop-1]);
+    digest(&mut result_data,b"image_sha256",&image);
+    let id = hex(&image);
+    if vector || join {
+        digest(&mut result_data,b"source_sha256",&theorem);
+    } else {
+        digest(&mut result_data,b"proof_sha256",&theorem);
+    }
+    let filename = if vector {
+        let model = read_argument(5,1048576)?;
+        source(&mut modules,b"Flow",&model)?;
+        put(&mut modules,b",");
+        source(&mut modules,b"Utf8Progress",&theorem)?;
+        put(&mut result_data,b",\"body_semantics\":");
+        put_json(&mut result_data,&facts,field(&facts,0,b"semantics"))?;
+        copy(b"utf8-progress.json")?
+    } else if scalar {
+        let model = read_argument(5,1048576)?;
+        source(&mut modules,b"Utf8ScalarModel",&model)?;
+        put(&mut modules,b",");
+        let code = string(&p,item(&p,0,0))?;
+        source(&mut modules,b"Utf8ScalarCode",&code)?;
+        digest(&mut result_data,b"model_sha256",&model);
+        let code_id = hex(&code);
+        put(&mut result_data,b",\"certificate_modules_sha256\":{\"Utf8ScalarCode.lean\":\"");
+        put(&mut result_data,&code_id);
+        put(&mut result_data,b"\"");
+        rows(&mut modules,&mut result_data,&p,false)?;
+        put(&mut result_data,b"}");
+        put(&mut modules,b",");
+        source(&mut modules,b"Utf8ScalarProgress",&theorem)?;
+        copy(b"utf8-scalar-progress.json")?
+    } else if join {
+        check_image(&facts,b"vector",&id)?;
+        check_image(&facts,b"scalar",&id)?;
+        source(&mut modules,b"Utf8Complete",&theorem)?;
+        copy(b"utf8-complete.json")?
+    } else if private {
+        scan_dependencies(&facts,&id)?;
+        let model = read_argument(5,1048576)?;
+        let machine = read_argument(6,1048576)?;
+        let length = unsigned(&p,field(&p,last,b"words"))?;
+        if machine.len() == 0 || machine.len()%4 != 0 || (machine.len()/4) as u64 != length { return None; }
+        source(&mut modules,b"WordsModel",&model)?;
+        let code = string(&p,item(&p,0,0))?;
+        put(&mut modules,b",");
+        source(&mut modules,b"WordsImage",&code)?;
+        rows(&mut modules,&mut result_data,&p,true)?;
+        put(&mut modules,b",");
+        source(&mut modules,b"WordsComplete",&theorem)?;
+        digest(&mut result_data,b"machine_sha256",&machine);
+        put(&mut result_data,b",\"reachable_semantics_words\":");
+        let observed = field(&facts,0,b"semantics");
+        put_json(&mut result_data,&facts,field(&facts,observed,b"simdutf8::utf8_words"))?;
+        copy(b"utf8-words-progress.json")?
+    } else {
+        let core = read_argument(5,67108864)?;
+        if core.len() == 0 { return None; }
+        source(&mut modules,b"TextImportCandidate",&theorem)?;
+        digest(&mut result_data,b"core_structural_sha256",&core);
+        put(&mut result_data,b",\"scoped_text\":");
+        put_json(&mut result_data,&facts,field(&facts,0,b"semantics"))?;
+        put(&mut result_data,b",\"hypotheses\":[\"valid disjoint Makoto loans, nonwrapping native object and private stack ranges\",\"initialized input slice and Darwin ABI preserving callee-saved registers; libSystem memcpy/memmove memory contracts\"]");
+        copy(b"text-imports.json")?
+    };
+    put(&mut result_data,b"}");
+    let report = finish(result_data)?;
+    let verified = checked(&report)?;
+    let ordered = finish(modules)?;
+    let mut out = writer();
+    put(&mut out,b"{\"filename\":\"");
+    put(&mut out,&filename);
+    put(&mut out,b"\",\"modules\":[");
+    put(&mut out,&ordered);
+    put(&mut out,b"],\"report\":");
+    put(&mut out,&verified);
+    put(&mut out,b"}");
+    finish(out)
+}

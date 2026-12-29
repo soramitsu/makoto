@@ -1,0 +1,216 @@
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::frequency::Entry;
+use std::frequency::record;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_value::encoded;
+use std::json_value::string;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_members::object;
+use std::makoto_digest::v1;
+use std::sha256::hex;
+use storage::read;
+use storage::doc;
+use storage::path;
+use storage::sorted;
+
+fn label(plan: &[u8], k: usize) -> Option<Vec<u8>> uses alloc {
+    let key = string(&plan,item(&plan,field(&plan,0,b"ofuda"),k))?;
+    if key.len() != 64 || !std::hex::is_lowercase(&key) { return None; }
+    concat(b"sha256:",&key)
+}
+
+pub fn vm(plan: &[u8], labels: bool) -> Option<Vec<u8>> {
+    if count(&plan,field(&plan,0,b"ofuda"))? != 6 { return None; }
+    let mut out = writer();
+    for k in 0usize..6usize {
+        if !labels {
+            put(&mut out,b"Index");
+            number(&mut out,k as u64);
+            put(&mut out,b" ");
+        }
+        let key = label(&plan,k)?;
+        put(&mut out,&key);
+        if !labels { put(&mut out,b" matched 16 statements, 16 files and five controls."); }
+        put(&mut out,b"\n");
+    }
+    let output = finish(out)?;
+    if output.len() < 432 { return None; }
+    Some(output)
+}
+
+fn receipt(plan: &[u8], cases: &[u8], row: usize, position: usize, totals: &mut Vec<Entry>)
+    -> Option<Vec<u8>> uses alloc
+{
+    if position == 0 || position > 16 { return None; }
+    let cert = field(&cases,row,b"cert");
+    let goal = field(&cases,row,b"goal");
+    let slot = item(&plan,field(&plan,0,b"receipts"),position-1);
+    let selector = string(&cases,field(&cases,cert,b"translation"))?;
+    if is_value(&cases,field(&cases,cert,b"prepared"),b"true") {
+        record(&mut totals,b"field-slice")?;
+    } else if field(&plan,slot,b"columns") < plan.len() &&
+              is_value(&plan,item(&plan,field(&plan,slot,b"shape"),1),b"1") {
+        record(&mut totals,b"direct-simplified")?;
+    } else {
+        record(&mut totals,&selector)?;
+    }
+    record(&mut totals,b"files")?;
+    let raw = string(&cases,field(&cases,row,b"data"))?;
+    let evidence = std::hex::decode(&raw)?;
+    let tag = v1(b"evidence",&evidence)?;
+    let calls = encoded(&cases,field(&cases,row,b"calls"))?;
+    let matrices = encoded(&cases,field(&cases,row,b"matrices"))?;
+    let requests = array_offsets(&calls,0)?;
+    let branches = array_offsets(&matrices,0)?;
+    if requests.len() != branches.len() || branches.len() == 0 { return None; }
+    let columns = count(&matrices,item(&matrices,branches[0],0))?;
+    let mut rows = writer();
+    put(&mut rows,b"[");
+    for j in 0usize..branches.len() {
+        if j >= branches.len() || j >= requests.len() { return None; }
+        if j > 0 { put(&mut rows,b","); }
+        let n = count(&matrices,branches[j])?;
+        let weights = count(&calls,field(&calls,requests[j],b"weights"))?;
+        record(&mut totals,b"branches")?;
+        std::frequency::add(&mut totals,b"rows",n as u64)?;
+        std::frequency::add(&mut totals,b"active_rows",weights as u64)?;
+        number(&mut rows,n as u64);
+    }
+    put(&mut rows,b"]");
+    let sizes = finish(rows)?;
+    let pos = std::decimal::digits(position as u64)?;
+    let bytes = std::decimal::digits(evidence.len() as u64)?;
+    let width = std::decimal::digits(columns as u64)?;
+    let n = std::decimal::digits(branches.len() as u64)?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"position",&pos,false)?;
+    add_value(&mut fields,b"id",&cases,field(&cases,goal,b"id"))?;
+    add_value(&mut fields,b"profile",&cases,field(&cases,cert,b"profile"))?;
+    add_value(&mut fields,b"goal",&cases,field(&cases,goal,b"digest"))?;
+    add(&mut fields,b"selector",&selector,true)?;
+    add(&mut fields,b"evidence",&tag,true)?;
+    add(&mut fields,b"bytes",&bytes,false)?;
+    add(&mut fields,b"kernel_calls",&n,false)?;
+    add(&mut fields,b"rows",&sizes,false)?;
+    add(&mut fields,b"columns",&width,false)?;
+    let signed = hex(&matrices);
+    let host = hex(&calls);
+    add(&mut fields,b"signed",&signed,true)?;
+    add(&mut fields,b"host",&host,true)?;
+    object(&fields)
+}
+
+fn index(job: &[u8], plan: &[u8], cases: &[u8], k: usize, totals: &mut Vec<Entry>)
+    -> Option<Vec<u8>> uses fs,alloc
+{
+    let base = item(&cases,0,k);
+    let rows = array_offsets(&cases,field(&cases,base,b"rows"))?;
+    if rows.len() != 16 { return None; }
+    let mut list = writer();
+    put(&mut list,b"[");
+    for i in 0usize..16usize {
+        if i >= rows.len() { return None; }
+        if i > 0 { put(&mut list,b","); }
+        let one = receipt(&plan,&cases,rows[i],i+1,&mut totals)?;
+        put(&mut list,&one);
+    }
+    put(&mut list,b"]");
+    let entries = finish(list)?;
+    let key = std::decimal::digits(k as u64)?;
+    let stage = concat(b"Index",&key)?;
+    let dir = path(&job,&stage)?;
+    let source = read(&dir,b"module")?;
+    let inventory = read(&dir,b"inventory")?;
+    let core = read(&dir,b"core")?;
+    let key1 = hex(&source);
+    let key2 = hex(&inventory);
+    let tag = v1(b"core",&core)?;
+    let release = label(&plan,k)?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"index",&key,false)?;
+    add(&mut fields,b"source",&key1,true)?;
+    add(&mut fields,b"inventory",&key2,true)?;
+    add(&mut fields,b"core",&tag,true)?;
+    add(&mut fields,b"ofuda",&release,true)?;
+    add_value(&mut fields,b"base",&cases,field(&cases,base,b"base"))?;
+    add(&mut fields,b"receipts",&entries,false)?;
+    object(&fields)
+}
+
+fn files(dir: &[u8], logs: usize) -> Option<Vec<u8>> uses alloc,fs {
+    let version = read(&dir,b"version.log")?;
+    if !std::bytes::starts_with(&version,b"Lean (version 4.30.0,") { return None; }
+    let depth = if logs == 0 { 5usize } else { 0usize };
+    let all = std::file_manifest::tree(&dir,512,depth,67108864)?;
+    let files = if field(&all,0,b"report.json") < all.len() {
+        std::json_edit::remove_member(&all,0,b"report.json")?
+    } else { all };
+    if logs != 0 && member_offsets(&files,0)?.len() != logs { return None; }
+    Some(files)
+}
+
+pub fn manifest(job: &[u8], dir: &[u8], plan: &[u8]) -> Option<Vec<u8>> {
+    if job.len() == 0 || dir.len() == 0 { return None; }
+    let expected = vm(&plan,false)?;
+    let actual = read(&dir,b"identity-vm.log")?;
+    if !equal(&expected,&actual) { return None; }
+    let cases = doc(&job,b"cases",true)?;
+    if count(&cases,0)? != 6 { return None; }
+    let mut indices = writer();
+    let mut totals: Vec<Entry> = vec_new();
+    put(&mut indices,b"[");
+    for k in 0usize..6usize {
+        if k > 0 { put(&mut indices,b","); }
+        let entry = index(&job,&plan,&cases,k,&mut totals)?;
+        put(&mut indices,&entry);
+    }
+    put(&mut indices,b"]");
+    let table = finish(indices)?;
+    let mut summary: Vec<u8> = vec_new();
+    for j in 0usize..totals.len() {
+        if j >= totals.len() { return None; }
+        let value = std::decimal::digits(totals[j].count)?;
+        add(&mut summary,&totals[j].key,&value,false)?;
+    }
+    let stats = object(&summary)?;
+    let tools = doc(&dir,b"observed/tools.json",true)?;
+    let kernel = doc(&job,b"Index0/kernel",true)?;
+    let key = v1(b"core",&kernel)?;
+    let modules = doc(&job,b"base-inventory",true)?;
+    let names = doc(&job,b"names",true)?;
+    let logs = files(&dir,0)?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"tools",&tools,false)?;
+    add(&mut fields,b"kernel",&key,true)?;
+    add(&mut fields,b"modules",&modules,false)?;
+    add(&mut fields,b"conclusions",&names,false)?;
+    add(&mut fields,b"totals",&stats,false)?;
+    add(&mut fields,b"indices",&table,false)?;
+    add(&mut fields,b"files",&logs,false)?;
+    sorted(&fields)
+}
+
+pub fn additional(job: &[u8], dir: &[u8], linked: bool) -> Option<Vec<u8>> {
+    if job.len() == 0 || dir.len() == 0 { return None; }
+    let source = if linked { doc(&job,b"link-summary",true)? } else { doc(&job,b"tag-summary",false)? };
+    let names = if linked { doc(&job,b"link-names",true)? } else { doc(&job,b"tag-names",true)? };
+    let modules = if linked { doc(&job,b"link-inventory",true)? } else { doc(&job,b"tag-inventory",true)? };
+    let logs = files(&dir,if linked { 8usize } else { 2usize })?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"modules",&modules,false)?;
+    add(&mut fields,b"conclusions",&names,false)?;
+    add(&mut fields,b"files",&logs,false)?;
+    let extra = sorted(&fields)?;
+    std::json_edit::union(&source,&extra)
+}

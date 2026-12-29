@@ -1,0 +1,85 @@
+use std::bytes::equal;
+use std::file_args::read_argument;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::boolean;
+
+fn bit(name: &[u8]) -> u8 {
+    if equal(&name,b"LinkedMach") { return 1; }
+    if equal(&name,b"LinkedMachImage") { return 2; }
+    if equal(&name,b"Relocated") { return 4; }
+    if equal(&name,b"RelocatedTable") { return 8; }
+    if equal(&name,b"CounterTrace") { return 16; }
+    if equal(&name,b"HandlerTrace") { return 32; }
+    if equal(&name,b"HandlerMemory") { return 64; }
+    if equal(&name,b"HandlerClosed") { return 128; }
+    0
+}
+
+fn requires_set(module: u8) -> u8 {
+    if module == 8 || module == 16 { return 1|2|4; }
+    if module == 32 || module == 64 { return 16; }
+    if module == 128 { return 32|64; }
+    0
+}
+
+fn validate(doc: &[u8], first: usize) -> Option<bool> uses alloc,env,fs,io {
+    let keys = array_offsets(&doc,0)?;
+    let mut present = 0u8;
+    if keys.len() == 8 {
+        for i in 0usize..keys.len() {
+            if i >= keys.len() { return None; }
+            let entry = array_offsets(&doc,keys[i])?;
+            if entry.len() != 2 { return None; }
+            let name = string(&doc,entry[0])?;
+            present |= bit(&name);
+        }
+    }
+    if present != 255 || keys.len() != 8 {
+        eprint_bytes(b"handler source inventory\n");
+        return Some(false);
+    }
+    let mut loaded = 0u8;
+    let mut index = first;
+    for i in 0usize..keys.len() {
+        if i >= keys.len() { return None; }
+        let entry = array_offsets(&doc,keys[i])?;
+        if entry.len() != 2 { return None; }
+        let name = string(&doc,entry[0])?;
+        let module = bit(&name);
+        if boolean(&doc,entry[1]) != Some(true) {
+            eprint_bytes(b"mutable Lean source\n");
+            return Some(false);
+        }
+        let dependencies = requires_set(module);
+        if (loaded & dependencies) != dependencies {
+            eprint_bytes(b"handler dependency order\n");
+            return Some(false);
+        }
+        // The two generated modules have independent image and table
+        // parsers. For each static module compare the complete snapshots.
+        if module != 2 && module != 8 {
+            if index > 128 { return None; }
+            let actual = read_argument(index,1048576)?;
+            let expected = read_argument(index+1,1048576)?;
+            if !equal(&actual,&expected) {
+                eprint_bytes(b"different Lean source ");
+                eprint_bytes(&name);
+                eprint_bytes(b"\n");
+                return Some(false);
+            }
+            index += 2;
+        }
+        loaded |= module;
+    }
+    Some(loaded == 255)
+}
+
+pub fn check(input: &[u8], first: usize) -> bool {
+    if input.len() == 0 || first > 116 { return false; }
+    match compact(&input) {
+        Some(doc) => validate(&doc,first) == Some(true),
+        None => false,
+    }
+}

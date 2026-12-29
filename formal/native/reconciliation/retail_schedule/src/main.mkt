@@ -1,0 +1,72 @@
+mod branches;
+mod columns;
+mod trace;
+use std::bytes::equal;
+use std::bytes::copy;
+use std::file_args::read_argument;
+use std::file_args::path_argument;
+use std::decimal::argument;
+use std::sha256::hex;
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"seed") { return columns::generate(1000000); }
+    if equal(&mode,b"inputs") {
+        let data = read_argument(2,50000000)?;
+        return columns::summary(&data);
+    }
+    if equal(&mode,b"batch") {
+        let n = argument(2,0xffffffff)?;
+        let suffix = read_argument(3,65536)?;
+        return trace::batch(n as usize,&suffix);
+    }
+    if equal(&mode,b"prefixes") {
+        let data = read_argument(2,65536)?;
+        return columns::checkpoints(&data);
+    }
+    let cli = equal(&mode,b"--image");
+    let image = if cli {
+        let mut extra = [0u8;1];
+        let end = os_arg(3,&mut extra);
+        if end != -2 { return None; }
+        let path = path_argument(2)?;
+        match std::file_snapshot::read(&path,1048576) {
+            Ok(data) => data,
+            Err(_) => { eprint_bytes(b"invalid chain image\n"); return None; },
+        }
+    } else { read_argument(2,1048576)? };
+    if equal(&mode,b"branches") {
+        let calls = branches::check(&image)?;
+        return copy(&calls);
+    }
+    if image.len() < 0x4527c+1527*4 { eprint_bytes(b"truncated chain\n"); return None; }
+    let digest = hex(&image);
+    let fixture_output = equal(&mode,b"fixture-report");
+    let demo = equal(&mode,b"fixture") || fixture_output;
+    if demo {
+        if !equal(&digest,b"ff08aa0c430de476bad31ffd23f3c5273507cdc7f5f2c0c4d124f1d8bdd72e19") {
+            eprint_bytes(b"different control fixture\n");
+            return None;
+        }
+    } else if !equal(&digest,b"a53af1f7dcca9294ccf170d4cde4f04846d297b90104b02cc95ebbcde16d3a4f") &&
+              !equal(&digest,b"217c1092f895f54c8d8ff79fd05fb857100483fa3fef1d2b1d623051bcd3a0e7") {
+        eprint_bytes(b"different measured chain\n");
+        return None;
+    }
+    let calls = branches::check(&image)?;
+    let raw = equal(&mode,b"raw") || equal(&mode,b"raw-input");
+    let supplied = equal(&mode,b"raw-input") || equal(&mode,b"audit-input");
+    if !cli && !demo && !raw && !supplied && !equal(&mode,b"audit") { return None; }
+    let data = if supplied { read_argument(3,50000000)? } else { columns::generate(1000000)? };
+    let plan = trace::predict(&digest,&calls,&data,raw)?;
+    if cli || fixture_output {
+        let ordered = std::json_order::sorted_ascii(&plan)?;
+        let report = std::json_text::indented(&ordered,2)?;
+        return std::bytes::concat(&report,b"\n");
+    }
+    Some(plan)
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() { Some(output) => { print_bytes(&output); 0 }, None => 1, }
+}

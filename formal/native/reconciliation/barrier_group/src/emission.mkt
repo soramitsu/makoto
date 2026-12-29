@@ -1,0 +1,151 @@
+use std::bytes::copy;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::json::item;
+use std::json_value::string;
+use std::json_value::encoded;
+use std::json_value::array_offsets;
+use std::source_text::replace_first;
+use std::template::render_one;
+use std::template::render_two;
+use std::template::render_three;
+
+struct Change {
+    target: usize,
+    body: usize,
+    decoder: usize,
+    option: u64,
+}
+
+fn change(j: usize) -> Option<Change> {
+    // First mutate the ARM32 bodies, then an A64 exception edge,
+    // a decoder alias selector and the nXS operand.
+    let callee = [3usize,3usize,2usize,2usize,1usize,1usize,1usize];
+    let decoder = [9usize,10usize,7usize,8usize,5usize,5usize,6usize];
+    let option = [4u64,3u64,1u64,5u64,1u64,4u64,1u64];
+    if j >= 7 { return None; }
+    let target = if j < 5 { callee[j] } else { decoder[j] };
+    Some(Change { target:target,body:callee[j],decoder:decoder[j],option:option[j] })
+}
+
+fn mutation(code: &[u8], j: usize) -> Option<Vec<u8>> uses alloc {
+    match j {
+        0 => replace_first(&code,b"zb__11 >> INT64_C(3)",b"zb__11 >> INT64_C(2)"),
+        1 => replace_first(&code,b"zIsHCRXEL2Enabled(UNIT)",b"zEL2Enabled(UNIT)"),
+        2 => replace_first(&code,b"zdomain = zMBReqDomain_OuterShareable;",b"zdomain = zMBReqDomain_InnerShareable;"),
+        3 => replace_first(&code,b"== UINT64_C(0b10)",b"== UINT64_C(0b11)"),
+        4 => replace_first(&code,b"if (have_exception)",b"if (false)"),
+        5 => replace_first(&code,b"== UINT64_C(0x4)",b"== UINT64_C(0x5)"),
+        6 => replace_first(&code,b"znXS = true;",b"znXS = false;"),
+        _ => None,
+    }
+}
+
+fn procedure(i: usize) -> Option<usize> {
+    if i < 11 { return Some(i); }
+    let experiment = change(i-11)?;
+    Some(experiment.target)
+}
+
+pub fn requests(parts: &[u8]) -> Option<Vec<u8>> {
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..18usize {
+        let key = layout::symbol(procedure(i)?)?;
+        let body = string(&parts,std::json::field(&parts,0,&key))?;
+        let raw = if i < 11 { copy(&body)? } else { mutation(&body,i-11)? };
+        // The shared parser reserves unary -1. Fold only this mask.
+        let normalized = std::source_text::replace_all(&raw,b"safe_rshift(UINT64_MAX, 64 - 1)",b"safe_rshift(UINT64_MAX, 63)")?;
+        let value = std::json_string::encode_ascii(&normalized)?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,&value);
+    }
+    put(&mut out,b"]");
+    let doc = finish(out)?;
+    if doc.len() <= 2 { return None; }
+    Some(doc)
+}
+
+fn edits(programs: &[Vec<u8>]) -> Option<Vec<u8>> uses alloc {
+    if programs.len() != 18 { return None; }
+    let mut out = writer();
+    put(&mut out,b"import Barrier\nnamespace NiuePay.Barrier\n");
+    put(&mut out,b"set_option linter.unusedVariables false\nset_option maxRecDepth 16000\n");
+    put(&mut out,b"set_option maxHeartbeats 16000000\n");
+    let mut line = 6usize;
+    let mut expected = writer();
+    put(&mut expected,b"[");
+    for j in 0usize..7usize {
+        let wrong = change(j)?;
+        let label = std::decimal::digits(j as u64)?;
+        let open = render_one(b"namespace Wrong@0@\n",&label)?;
+        put(&mut out,&open);
+        if line >= usize::MAX { return None; }
+        line += 1;
+        let pair = [wrong.body,wrong.decoder];
+        for k in 0usize..2usize {
+            let row = if pair[k] == wrong.target { 11+j } else { pair[k] };
+            if row >= programs.len() { return None; }
+            let n = std::bytes::occurrences(&programs[row],b"\n");
+            if n > usize::MAX-line { return None; }
+            line += n;
+            put(&mut out,&programs[row]);
+        }
+        if j > 0 { put(&mut expected,b","); }
+        number(&mut expected,line as u64);
+        let symbol = layout::symbol(wrong.decoder)?;
+        let sem = cases::semantics(wrong.decoder)?;
+        let header = render_two(b"theorem edit@0@ : @1@ (fun p => if p then .propagate else .done) false ",&label,&symbol)?;
+        put(&mut out,&header);
+        if wrong.decoder == 5 { put(&mut out,b"0 "); }
+        number(&mut out,wrong.option);
+        put(&mut out,b" = ");
+        put(&mut out,&sem);
+        number(&mut out,wrong.option);
+        let tail = render_one(b" := by rfl\nend Wrong@0@\n",&label)?;
+        put(&mut out,&tail);
+        if line > usize::MAX-2 { return None; }
+        line += 2;
+    }
+    put(&mut expected,b"]");
+    put(&mut out,b"end NiuePay.Barrier\n");
+    let rows = finish(expected)?;
+    let code = finish(out)?;
+    let source = std::json_string::encode_ascii(&code)?;
+    render_two(b"@0@,@1@",&source,&rows)
+}
+
+pub fn emit(doc: &[u8]) -> Option<Vec<u8>> {
+    let parts = array_offsets(&doc,0)?;
+    if parts.len() != 18 { return None; }
+    let mut code = writer();
+    put(&mut code,b"import Barrier\nnamespace NiuePay.Barrier.C\n");
+    put(&mut code,b"set_option linter.unusedVariables false\nset_option maxRecDepth 16000\n");
+    let mut stats: Vec<u8> = vec_new();
+    let mut programs: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..parts.len() {
+        if i >= parts.len() { return None; }
+        let body = encoded(&doc,parts[i])?;
+        let projected = project::project(procedure(i)?,&body)?;
+        let term = string(&projected,item(&projected,0,0))?;
+        if i < 11 {
+            let key = layout::symbol(i)?;
+            std::json_members::add_value(&mut stats,&key,&projected,item(&projected,0,1))?;
+            put(&mut code,&term);
+            put(&mut code,b"\n");
+        }
+        let room = vec_try_reserve(&mut programs,1);
+        if !room { return None; }
+        vec_push(&mut programs,term);
+    }
+    put(&mut code,b"end NiuePay.Barrier.C\n");
+    let text = finish(code)?;
+    let source = std::json_string::encode_ascii(&text)?;
+    let meta = std::json_members::object(&stats)?;
+    let mutations = edits(&programs)?;
+    let data = render_three(b"[@0@,@1@,@2@]",&source,&meta,&mutations)?;
+    if data.len() <= 2 { return None; }
+    Some(data)
+}

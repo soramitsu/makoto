@@ -1,0 +1,356 @@
+// Verify the pinned Lean inputs before staging anything for the kernel.
+// The launcher only supplies the working directory and the Lean binaries.
+use std::byte_fields::column;
+use std::byte_fields::word;
+use std::byte_fields::normalize_newlines;
+use std::byte_fields::text_line;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::bytes::find;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::decimal::argument;
+use std::decimal::digits;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::file_snapshot::read;
+use std::source_text::replace_unique;
+use std::fs::write_new;
+use std::json::end;
+use std::json::field;
+use std::json_object::index;
+use std::json_object::get;
+use std::json_string::encode_ascii;
+use std::json_text::compact;
+use std::json_text::indented;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::sha256::hex;
+
+struct Inputs {
+    pins: Vec<u8>,
+    theorems: Vec<u8>,
+}
+
+fn part(doc: &[u8], key: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let a = field(&doc,0,&key);
+    let b = end(&doc,a);
+    if a >= b || b > doc.len() { return None; }
+    copy(&doc[a..b])
+}
+
+// Module order controls compilation and theorem order controls replay.
+// Both are shared with the wrapper readers and pinned before parsing.
+fn inputs() -> Option<Inputs> uses fs,env,alloc,io {
+    let raw = read_argument(2,4096)?;
+    let digest = hex(&raw);
+    if !equal(&digest,b"273c0f96efd4fe475ead75c35a25853c49132020f62a7c66d2812fc786c0888a") {
+        eprint_bytes(b"changed depth inputs\n");
+        return None;
+    }
+    let doc = compact(&raw)?;
+    let pins = part(&doc,b"modules")?;
+    let theorems = part(&doc,b"theorems")?;
+    Some(Inputs { pins:pins, theorems:theorems })
+}
+
+fn module_name(i: usize) -> Option<Vec<u8>> uses alloc {
+    let names = b"TopControl TopWrappers TopPaths TopRepair TopCorrected TopDepth";
+    let part = column(&names,i,32)?;
+    if part.start >= part.end || part.end > names.len() { return None; }
+    copy(&names[part.start..part.end])
+}
+
+fn theorem(names: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc {
+    let short = string(&names,pos)?;
+    concat(b"NiuePay.TopControl.",&short)
+}
+
+fn quote(out: &mut Writer, name: &[u8]) -> Option<()> uses alloc {
+    let text = encode_ascii(&name)?;
+    put(&mut out,&text);
+    Some(())
+}
+
+fn pretty(out: Writer) -> Option<Vec<u8>> uses alloc {
+    let raw = finish(out)?;
+    indented(&raw,2)
+}
+
+fn load(folder: &[u8], file: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let dir = concat(&folder,b"/")?;
+    let path = concat(&dir,&file)?;
+    match read(&path,16777216) {
+        Ok(contents) => Some(contents),
+        Err(_) => None,
+    }
+}
+
+fn modules(out: &mut Writer, data: &Inputs, base: &[u8], local: &[u8], stage: bool)
+    -> Option<()> uses alloc,io,fs
+{
+    let pins = index(&data.pins,0)?;
+    if pins.keys.len() != 5 { return None; }
+    put(&mut out,b"{");
+    for i in 0usize..6 {
+        let name = module_name(i)?;
+        let file = concat(&name,b".lean")?;
+        let text = if i == 5 { load(&local,&file)? } else { load(&base,&file)? };
+        let digest = hex(&text);
+        if i < 5 {
+            let pos = get(&pins,&name)?;
+            let pin = string(&data.pins,pos)?;
+            if !equal(&pin,&digest) {
+                eprint_bytes(b"unexpected module ");
+                eprint_bytes(&name);
+                eprint_bytes(b"\n");
+                return None;
+            }
+        }
+        if stage {
+            match write_new(&file,&text) {
+                Ok(_) => {},
+                Err(_) => { return None; },
+            }
+        }
+        if i > 0 { put(&mut out,b","); }
+        quote(&mut out,&name)?;
+        put(&mut out,b":");
+        quote(&mut out,&digest)?;
+    }
+    put(&mut out,b"}");
+    Some(())
+}
+
+fn query(data: &Inputs) -> Option<Vec<u8>> uses alloc {
+    let names = array_offsets(&data.theorems,0)?;
+    if names.len() != 10 { return None; }
+    let mut out = writer();
+    put(&mut out,b"import TopDepth");
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let name = theorem(&data.theorems,names[i])?;
+        put(&mut out,b"\n#print axioms ");
+        put(&mut out,&name);
+    }
+    finish(out)
+}
+
+fn command(i: usize) -> Option<Vec<u8>> uses alloc {
+    let flags = b"lean -j1 -s262144 -M3000 -DwarningAsError=true ";
+    if i == 12 { return concat(&flags,b"DepthAxioms.lean"); }
+    if i > 12 { return None; }
+    let name = module_name(i/2)?;
+    if i % 2 == 1 { return concat(b"leanchecker ",&name); }
+    let mut out = writer();
+    put(&mut out,&flags);
+    put(&mut out,b"-o ");
+    put(&mut out,&name);
+    put(&mut out,b".olean ");
+    put(&mut out,&name);
+    put(&mut out,b".lean");
+    finish(out)
+}
+
+fn prepare(data: &Inputs) -> Option<Vec<u8>> uses alloc,io,env,fs {
+    let corrected = path_argument(3)?;
+    let local = path_argument(4)?;
+    let mut inventory = writer();
+    modules(&mut inventory,&data,&corrected,&local,true)?;
+    let checked = finish(inventory)?;
+    let mut out = writer();
+    for i in 0usize..13 {
+        let line = command(i)?;
+        if i > 0 { put(&mut out,b"\n"); }
+        put(&mut out,&line);
+    }
+    finish(out)
+}
+
+fn argv(out: &mut Writer, i: usize) -> Option<()> uses alloc {
+    let cmd = command(i)?;
+    let mut pos = 0usize;
+    put(&mut out,b"[");
+    while pos < cmd.len()
+        decreases cmd.len()-pos
+    {
+        let span = word(&cmd,pos)?;
+        if span.start > span.end || span.end > cmd.len() || span.next <= pos { return None; }
+        if pos > 0 { put(&mut out,b","); }
+        quote(&mut out,&cmd[span.start..span.end])?;
+        pos = span.next;
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+// The launcher stops after any failed process. Preserve that prefix,
+// including its failing status and combined stdout and stderr.
+fn transcript() -> Option<Vec<u8>> uses fs,env,alloc {
+    let dir = path_argument(2)?;
+    let last = argument(3,12)?;
+    let status = argument(4,255)?;
+    if last > 12 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..(last as usize)+1 {
+        if i != 0 { put(&mut out,b","); }
+        let name = digits(i as u64)?;
+        let raw = load(&dir,&name)?;
+        let text = normalize_newlines(&raw)?;
+        put(&mut out,b"{\"command\":");
+        argv(&mut out,i)?;
+        put(&mut out,b",\"status\":");
+        if (i as u64) == last { number(&mut out,status); } else { number(&mut out,0); }
+        put(&mut out,b",\"output\":");
+        quote(&mut out,&text)?;
+        put(&mut out,b"}");
+    }
+    put(&mut out,b"]");
+    pretty(out)
+}
+
+fn dependencies(out: &mut Writer, text: &[u8]) -> Option<()> uses alloc,io {
+    if equal(&text,b"does not depend on any axioms") {
+        put(&mut out,b"[]");
+        return Some(());
+    }
+    let prefix = b"depends on axioms: [";
+    if !starts_with(&text,&prefix) || text.len() <= prefix.len() || text[text.len()-1] != 93 {
+        eprint_bytes(b"unexpected proof output\n");
+        return None;
+    }
+    let stop = text.len()-1;
+    let mut pos = prefix.len();
+    put(&mut out,b"[");
+    while pos < stop
+        invariant stop < text.len()
+        decreases stop-pos
+    {
+        let end = find(&text[0..stop],b", ",pos);
+        if pos > end || end > stop { return None; }
+        if !equal(&text[pos..end],b"propext") && !equal(&text[pos..end],b"Quot.sound") &&
+                !equal(&text[pos..end],b"Classical.choice") {
+            eprint_bytes(b"unexpected axiom\n");
+            return None;
+        }
+        if pos > prefix.len() { put(&mut out,b","); }
+        quote(&mut out,&text[pos..end])?;
+        if end == stop { break; }
+        if stop-end <= 2 { eprint_bytes(b"unexpected axiom\n"); return None; }
+        pos = end+2;
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn ledger(out: &mut Writer, data: &Inputs, raw: &[u8]) -> Option<()> uses alloc,io {
+    let names = array_offsets(&data.theorems,0)?;
+    if names.len() != 10 { return None; }
+    let mut pos = 0usize;
+    put(&mut out,b"{");
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        if pos >= raw.len() { eprint_bytes(b"missing proof check\n"); return None; }
+        let expected = theorem(&data.theorems,names[i])?;
+        let tail = concat(&expected,b"' ")?;
+        let mark = concat(b"'",&tail)?;
+        let span = text_line(&raw,pos)?;
+        if span.end < pos || span.end > raw.len() || mark.len() > span.end-pos ||
+                !starts_with(&raw[pos..span.end],&mark) {
+            eprint_bytes(b"unexpected proof output or missing proof check\n");
+            return None;
+        }
+        if i > 0 { put(&mut out,b","); }
+        quote(&mut out,&expected)?;
+        put(&mut out,b":");
+        dependencies(&mut out,&raw[pos+mark.len()..span.end])?;
+        pos = span.next;
+    }
+    if pos != raw.len() { eprint_bytes(b"unexpected proof output\n"); return None; }
+    put(&mut out,b"}");
+    Some(())
+}
+
+fn report(data: &Inputs) -> Option<Vec<u8>> uses alloc,io,env,fs {
+    let raw = read_argument(3,1048576)?;
+    let mut out = writer();
+    put(&mut out,b"{\"modules\":");
+    modules(&mut out,&data,b".",b".",false)?;
+    put(&mut out,b",\"axioms\":");
+    ledger(&mut out,&data,&raw)?;
+    put(&mut out,b",\"max_internal_depth\":7}");
+    pretty(out)
+}
+
+// The signed archives contain the old drivers as measured data.
+// Accept only the pin-preserving change of constants and imports. Any
+// other byte change on either side requires a new correspondence check.
+fn historical(data: &Inputs, variant: bool) -> Option<Vec<u8>> uses alloc,env,fs {
+    let archive = path_argument(3)?;
+    let current = path_argument(4)?;
+    let control = load(&archive,b"top_control.py")?;
+    let a = hex(&control);
+    if !equal(&a,b"16ba6acd23a61de0e14dd4547912c77736192daffd098ef07096350af544dd7e") { return None; }
+    let plan = replace_unique(&control,b"def source(text, name):",
+        b"def depth_plan():\n    return json.loads(checked(HERE/\"top_depth.json\", \"273c0f96efd4fe475ead75c35a25853c49132020f62a7c66d2812fc786c0888a\"))\n\n\ndef source(text, name):")?;
+    let no_import = replace_unique(&plan,b"    import top_depth\n",b"")?;
+    let terms = replace_unique(&no_import,b"top_depth.THEOREMS",b"depth_plan()[\"theorems\"]")?;
+    let source = replace_unique(&terms,b"\"top_depth.py\"",b"\"top_depth.json\"")?;
+    let after = load(&current,b"top_control.py")?;
+    if !equal(&after,&source) { return None; }
+    if !variant { return copy(b"ok"); }
+    let driver = load(&archive,b"top_variant.py")?;
+    let b = hex(&driver);
+    if !equal(&b,b"ddf6e78bc73618737df3355645989552d07412cd48630ede252554a22204fe17") { return None; }
+    let changed = replace_unique(&driver,b"from top_depth import MODULES",b"\nMODULES = original.depth_plan()[\"modules\"]")?;
+    let adapted = replace_unique(&changed,b"\"top_depth.py\"",b"\"top_depth.json\"")?;
+    let local = load(&current,b"top_variant.py")?;
+    if !equal(&local,&adapted) { return None; }
+    let prior = load(&archive,b"top_depth.py")?;
+    let c = hex(&prior);
+    if !equal(&c,b"30ebe82cadb7b53b3c8ee45f91b6727c804cc21c62aea3b5dafe5cf5e324bae2") { return None; }
+    let header = b"MODULES = ";
+    let split = b"\nTHEOREMS = ";
+    let start = find(&prior,&header,0);
+    let mid = find(&prior,&split,0);
+    let stop = find(&prior,b"\n\n\ndef main()",0);
+    if start >= mid || mid >= stop || stop > prior.len() ||
+        header.len() > mid-start || split.len() > stop-mid { return None; }
+    let modules = replace_unique(&prior[start+header.len()..mid],b",\n}",b"\n}")?;
+    let theorems = replace_unique(&prior[mid+split.len()..stop],b",\n]",b"\n]")?;
+    let pins = compact(&modules)?;
+    let names = compact(&theorems)?;
+    if !equal(&pins,&data.pins) || !equal(&names,&data.theorems) { return None; }
+    copy(b"ok")
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,io,env,fs {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"log") { return transcript(); }
+    let data = inputs()?;
+    if equal(&mode,b"control-archive") { return historical(&data,false); }
+    if equal(&mode,b"variant-archive") { return historical(&data,true); }
+    if equal(&mode,b"prepare") { return prepare(&data); }
+    if equal(&mode,b"queries") { return query(&data); }
+    if equal(&mode,b"ledger") {
+        let log = read_argument(3,1048576)?;
+        let mut out = writer();
+        ledger(&mut out,&data,&log)?;
+        return pretty(out);
+    }
+    if equal(&mode,b"report") { return report(&data); }
+    None
+}
+
+fn main() -> u8 uses alloc,io,env,fs {
+    match run() {
+        Some(out) => { print_bytes(&out); print_bytes(b"\n"); 0 },
+        None => { eprint_bytes(b"invalid depth proof\n"); 1 },
+    }
+}

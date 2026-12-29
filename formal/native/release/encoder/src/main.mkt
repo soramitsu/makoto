@@ -1,6 +1,11 @@
 // Bind the results of the native proof engines to one staged executable.
 // The program mode also resolves public calls and checks the build log.
+mod receipt;
+mod prepared;
+mod witness;
+use witness::witness;
 use std::bytes::equal;
+use prepared::prepared;
 use std::bytes::append;
 use std::bytes::find;
 use std::decimal::parse_u64;
@@ -130,9 +135,7 @@ fn resolves(data: &[u8], fns: usize, call: usize, index: usize) -> bool {
     index == 2 && named(&data, target, b"\"encoder\"", b"\"seal\"")
 }
 
-fn abi(data: &[u8]) -> bool {
-    let fns = field(&data, 0, b"fns");
-    let encoder = entry(&data, fns);
+fn signature(data: &[u8], encoder: usize) -> bool {
     let params = field(&data, encoder, b"params");
     if !is_value(&data, field(&data, encoder, b"public"), b"true")
         || !mode(&data, params, 0, b"\"RefMut\"")
@@ -142,6 +145,13 @@ fn abi(data: &[u8]) -> bool {
         || item(&data, params, 4) != data.len() {
         return false;
     }
+    true
+}
+
+fn abi(data: &[u8]) -> bool {
+    let fns = field(&data, 0, b"fns");
+    let encoder = entry(&data, fns);
+    if !signature(&data, encoder) { return false; }
     let body = field(&data, encoder, b"body");
     let mut pos = item(&data, body, 0);
     let mut count = 0usize;
@@ -512,6 +522,36 @@ fn contracts() -> bool
     true
 }
 
+fn prepared_program(full: bool) -> bool uses alloc, io, env, fs {
+    let d = document(2);
+    let fns = field(&d, 0, b"fns");
+    let function = entry(&d, fns);
+    if !signature(&d, function) {
+        eprint_bytes(b"wrong prepared ABI\n");
+        return false;
+    }
+    // The initializer proof consumes only the first five statements.
+    // The continuation mode checks the exact remaining three as well.
+    let body = field(&d, function, b"body");
+    for i in 0usize..3 {
+        let pos = if i == 0 { 1usize } else if i == 1 { 3usize } else { 4usize };
+        let kind = field(&d, item(&d, body, pos), b"kind");
+        if !resolves(&d, fns, field(&d, kind, b"Call"), i) {
+            if i == 0 { eprint_bytes(b"wrong prepared arguments for start\n"); }
+            else if i == 1 { eprint_bytes(b"wrong prepared arguments for write_text\n"); }
+            else { eprint_bytes(b"wrong prepared arguments for seal\n"); }
+            return false;
+        }
+    }
+    match prepared(&d, function, full) {
+        Some(text) => {
+            print_bytes(&text);
+            true
+        },
+        None => false,
+    }
+}
+
 fn main() -> u8
     uses env, fs, alloc, io
 {
@@ -520,14 +560,50 @@ fn main() -> u8
     if n <= 0 {
         return 2;
     }
-    let ok = if same(&command[0..n as usize], b"contracts") {
+    let ok = if same(&command[0..n as usize], b"alter") {
+        let data = document(2);
+        let target = entry(&data,field(&data,0,b"fns"));
+        match std::file_args::path_argument(3) {
+            Some(mode) => match prepared::mutate(&data,target,&mode) {
+                Some(changed) => {
+                    print_bytes(&changed);
+                    true
+                },
+                None => false,
+            },
+            None => false,
+        }
+    } else if same(&command[0..n as usize], b"contracts") {
         contracts()
     } else if same(&command[0..n as usize], b"program") {
         program(true)
+    } else if same(&command[0..n as usize], b"prepared") {
+        prepared_program(false)
+    } else if same(&command[0..n as usize], b"return") {
+        prepared_program(true)
     } else if same(&command[0..n as usize], b"encoder") {
         program(false)
+    } else if same(&command[0..n as usize], b"start-ids") || same(&command[0..n as usize], b"seal-ids")
+        || same(&command[0..n as usize], b"start-code") || same(&command[0..n as usize], b"child-code")
+        || same(&command[0..n as usize], b"start") || same(&command[0..n as usize], b"seal") {
+        match witness(&command[0..n as usize]) {
+            Some(source) => {
+                print_bytes(&source);
+                true
+            },
+            None => false,
+        }
     } else {
-        return 2;
+        match receipt::receipt(&command[0..n as usize]) {
+            Some(data) => {
+                print_bytes(&data);
+                true
+            },
+            None => {
+                eprint_bytes(b"invalid prepared encoder proof inputs\n");
+                false
+            },
+        }
     };
     if ok { 0 } else { 1 }
 }

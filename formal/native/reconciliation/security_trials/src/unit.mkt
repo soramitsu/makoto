@@ -1,0 +1,127 @@
+use std::bytes::copy;
+use std::bytes::equal;
+use std::json::field;
+use std::json::item;
+use std::json_object::get;
+use std::json_object::index;
+use std::json_value::string;
+use std::json_value::member_offsets;
+use std::json_value::array_offsets;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+
+fn hashes(data: &[u8], name: &[u8], inventory: &[u8], size: usize) -> Option<()> uses alloc {
+    let fields = member_offsets(&data,field(&data,0,&name))?;
+    let expected = index(&data,field(&data,0,&inventory))?;
+    if fields.len() != size || expected.keys.len() != size { return None; }
+    for i in 0usize..fields.len() {
+        if i >= fields.len() { return None; }
+        let key = string(&data,fields[i].key)?;
+        let raw = string(&data,fields[i].value)?;
+        let value = std::sha256::hex(&raw);
+        let pin = string(&data,get(&expected,&key)?)?;
+        if !equal(&value,&pin) { return None; }
+    }
+    Some(())
+}
+
+fn declarations(out: &mut Writer, data: &[u8], defs: &[u8], model: &[u8], group: &[u8], unique: bool) -> Option<()> uses alloc {
+    let entries = array_offsets(&defs,field(&defs,0,&group))?;
+    let source = index(&data,field(&data,0,&group))?;
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let key = string(&defs,entries[i])?;
+        let body = string(&data,get(&source,&key)?)?;
+        if unique {
+            let literal = std::template::render_one(b"\n@0@\n",&body)?;
+            if !std::source_text::unique(&model,&literal) { return None; }
+        }
+        put(&mut out,&body);
+        put(&mut out,b"\n");
+    }
+    Some(())
+}
+
+// Use the start and end of each complete C definition, including its
+// signature. The extractor has already ruled out duplicate definitions.
+fn function(model: &[u8], spans: &[[usize;4]], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    for k in 0usize..spans.len() {
+        let start = spans[k][0];
+        let end = spans[k][1];
+        if start >= end || end > model.len() { return None; }
+        if equal(&model[start..end],&name) {
+            let i = spans[k][2];
+            let j = spans[k][3];
+            if i >= j || j > model.len() { return None; }
+            return copy(&model[i..j]);
+        }
+    }
+    None
+}
+
+pub fn prototype(definition: &[u8]) -> Option<Vec<u8>> {
+    let mut n = std::bytes::find(&definition,b"{",0);
+    if n == definition.len() { return None; }
+    while n > 0
+        invariant n <= definition.len()
+        decreases n
+    {
+        let c = definition[n-1];
+        if c != 32 && c != 10 && c != 13 && c != 9 { break; }
+        n -= 1;
+    }
+    if n == 0 || n >= definition.len() || definition[n-1] != 41 { return None; }
+    let header = std::bytes::concat(&definition[0..n],b";")?;
+    if header.len() < 2 || header.len() > definition.len() { return None; }
+    Some(header)
+}
+
+pub fn compile(data: &[u8], defs: &[u8], model: &[u8], harness: &[u8]) -> Option<Vec<u8>> {
+    hashes(&data,b"registers",b"register_digests",169)?;
+    hashes(&data,b"observed",b"observed_digests",31)?;
+    let mut unit = writer();
+    put(&mut unit,b"#include \"sail.h\"\n#include \"sail_failure.h\"\n");
+    declarations(&mut unit,&data,&defs,&model,b"registers",false)?;
+    declarations(&mut unit,&data,&defs,&model,b"observed",true)?;
+    let spans = std::c_tokens::definition_spans(&model,b"z")?;
+    let functions = array_offsets(&defs,field(&defs,0,b"functions"))?;
+    if functions.len() != 30 { return None; }
+    let registers = index(&data,field(&data,0,b"registers"))?;
+    let observed = index(&data,field(&data,0,b"observed"))?;
+    let mut bodies = writer();
+    let mut digests: Vec<u8> = vec_new();
+    for i in 0usize..functions.len() {
+        if i >= functions.len() { return None; }
+        let row = functions[i];
+        let source = string(&defs,item(&defs,row,0))?;
+        let key = string(&defs,item(&defs,row,1))?;
+        let symbol = string(&defs,item(&defs,row,2))?;
+        let text = function(&model,&spans,&symbol)?;
+        if !equal(&source,b"model") {
+            let pos = if equal(&source,b"observed") { get(&observed,&key)? }
+                      else { get(&registers,&key)? };
+            let expected = string(&data,pos)?;
+            if !equal(&text,&expected) { return None; }
+        }
+        let decl = prototype(&text)?;
+        put(&mut unit,&decl);
+        put(&mut unit,b"\n");
+        put(&mut bodies,&text);
+        put(&mut bodies,b"\n");
+        let hash = std::sha256::hex(&text);
+        std::json_members::add(&mut digests,&symbol,&hash,true)?;
+    }
+    let definitions = finish(bodies)?;
+    put(&mut unit,&definitions);
+    put(&mut unit,&harness);
+    let code = finish(unit)?;
+    let named = std::json_members::object(&digests)?;
+    let mut packet: Vec<u8> = vec_new();
+    std::json_members::add(&mut packet,b"unit",&code,true)?;
+    std::json_members::add(&mut packet,b"functions",&named,false)?;
+    let result_doc = std::json_members::object(&packet)?;
+    if result_doc.len() == 0 { return None; }
+    Some(result_doc)
+}

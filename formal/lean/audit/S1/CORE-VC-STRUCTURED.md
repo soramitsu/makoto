@@ -79,20 +79,21 @@ Both interpreters matched the expected slots and 14 direct invocations.
 ## Reproduce
 
 Set `packet` to the extracted `qualification-sail-20261221` directory.
-Run from the matching source checkout with Python 3.12, Lean 4.30.0
-and its `leanchecker` on the search path.
+Run from the matching source checkout with Lean 4.30.0 and its
+`leanchecker` on the search path. Set `KAMOTSU` to a compiler built from
+the checkout to build the Makoto audit tools.
 
 ```sh
 s1=formal/lean/audit/S1
 result="$packet/s1/structured"
 work=$(mktemp -d)
 if [ "$(uname)" = Darwin ]; then ulimit -S -s 32768; fi
-nice -n 12 python3.12 -OB "$s1/corevc_structured.py" \
+nice -n 12 bash "$s1/corevc_structured.sh" \
   --bundle "$result/bundle" --jobs 2 --report "$work/structured.json"
 cmp "$work/structured.json" "$result/structured.json"
 ```
 
-The [driver](corevc_structured.py) builds 249 modules from source in
+The [driver](corevc_structured.sh) builds 249 modules from source in
 fresh directories and runs `leanchecker` on each. Generated objects
 are private to each table. The report records all source hashes, the
 49 structured and generated module logs, and the interpreter results.
@@ -104,7 +105,7 @@ To check the saved report and regenerate its input and source hashes
 without running Lean, use
 
 ```sh
-python3.12 -OB "$s1/corevc_structured.py" --bundle "$result/bundle" \
+bash "$s1/corevc_structured.sh" --bundle "$result/bundle" \
   --check-report "$result/structured.json"
 ```
 
@@ -112,7 +113,7 @@ The SHA-256 of the canonical report is
 `f9190d9f0612d104c82115dab18124afb973c21c15094e2bd6b68007ad78f400`.
 For optional production reproduction, add `--native-tools DIR` to
 either command. The directory must contain the exact `kamotsu`,
-`observe` and `harness` executables pinned in the driver. This repeats
+`observe` and `harness` executables pinned in the [archive reader](../../../native/s1_archive/src/joined.mkt). This repeats
 the ordinary and locked native releases, independent verification,
 Core and goal observations, trace comparisons and both failed builds
 in private workspaces with Lean hidden.
@@ -130,7 +131,7 @@ SHA-256 values are pinned separately from the proof report.
 
 The compiler and test executable match the [field audit](../NativeProof/FIELD-SLICES.md).
 The test is [native_proof::audit::export](../../../../crates/kamotsu/src/native_proof/audit.rs).
-The [observer](production.rs) uses the [library build helper](../NativeProof/linked_goals.py).
+The [observer](production.rs) uses the [library build helper](production/operations.sh).
 To build candidates from a frozen checkout with its own target directory,
 run the following from its root. A different toolchain, checkout path or
 source revision can change binary identities. The native comparison
@@ -140,18 +141,15 @@ refuses different tools before running them.
 export CARGO_TARGET_DIR="$(mktemp -d)"
 export CARGO_BUILD_JOBS=2 RUSTUP_TOOLCHAIN=1.94.1
 tools=$(mktemp -d)
-PYTHONPATH="$s1" python3.12 -OB - "$tools" <<'PY'
-from pathlib import Path
-import shutil, sys
-import corevc_native as native
-out = Path(sys.argv[1]).resolve()
-common = ["--release", "--locked", "--offline", "-p", "kamotsu"]
-build = native.mixed.dag.cargo_executable
-shutil.copy(build(["build", *common, "--bin", "kamotsu"], "bin"), out / "kamotsu")
-shutil.copy(build(["test", *common, "--lib", "--no-run"], "lib"), out / "harness")
-native.production.observer(out, native.HERE / "production.rs", False, execution=True)
-PY
-python3.12 -OB "$s1/corevc_structured.py" --bundle "$result/bundle" \
+cargo build --release --locked --offline -p kamotsu --bin kamotsu
+harness=$(cargo test --release --locked --offline -p kamotsu --lib --no-run \
+  --message-format=json-render-diagnostics | jq -ser '
+    [.[] | select(.target.kind == ["lib"] and .target.name == "kamotsu" and .executable) | .executable]
+    | if length == 1 then .[0] else error("missing unique kamotsu harness") end')
+install -m 0555 "$CARGO_TARGET_DIR/release/kamotsu" "$tools/kamotsu"
+install -m 0555 "$harness" "$tools/harness"
+bash "$s1/production.sh" compile "$s1/production.rs" "$tools/observe" "$PWD" 0 linked
+bash "$s1/corevc_structured.sh" --bundle "$result/bundle" \
   --check-report "$result/structured.json" --native-tools "$tools"
 ```
 

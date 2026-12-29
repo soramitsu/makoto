@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 import execution_helpers_paths as path
 import execution_helpers_trials as native
 import open_operands as opened
-import feature_bank as bank
+import terminal_boot as bank
 
 abi, base, dims = opened.abi, opened.base, opened.dims
 check, read, trace = opened.check, opened.read, base.operand
@@ -263,7 +263,7 @@ def inputs(packet,arm,root):
     selectors = abi.dec.read_source(instr)
     model = read(arm/"compiler/fixed/arm-v9.4-a/c/armv9.c",512<<20,abi.dec.MODEL)
     spans = abi.census.index(model)
-    features = json.loads(read(root/"feature-bank/report.json",1<<20,bank.PIN))
+    features = json.loads(read(root/"feature-bank/report.json",1<<20,bank.FEATURES))
     check(source.count("function HaveAArch32() = true\n") == 1 and
           features["model"] == abi.dec.MODEL and
           features["features"][4:8] == ["FEAT_AA64EL"+str(i) for i in range(4)],"A64 feature order")
@@ -515,7 +515,7 @@ def main():
                  "helpers.c":harness,"rules.json":canonical(rules),
                  "projection.json":canonical([orders,enum,imm])})
     report = dict(model=abi.dec.MODEL,operands=base.REPORT,signatures=abi.REPORT,
-                  dimensions=dims.REPORT,bindings=abi.dec.REPORT,features=bank.PIN,
+                  dimensions=dims.REPORT,bindings=abi.dec.REPORT,features=bank.FEATURES,
                   object=native.driver.OBJECT,executable=program,runtime=digest(canonical(runtime)),
                   bodies=digest(canonical([sail,c])),counts=counts,
                   decoders=len(decoders),calls=len({(k,i) for k,i,_ in positions}),

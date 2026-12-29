@@ -1,0 +1,140 @@
+// Resume inspections bind source text, the exact Lean object header,
+// and every byte of each checked object. Symlinks are identified by
+// the host and only permitted to point at the corresponding parent.
+use std::bytes::equal;
+use std::bytes::concat;
+use std::json::field;
+use std::json_value::member_offsets;
+use std::json_value::string;
+use std::json_string::encode;
+use std::json_members::add;
+use std::json_members::object;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::lean_tokens::module_path;
+use std::sha256::hex;
+use storage::path;
+use storage::read;
+use storage::save;
+use storage::indexed;
+
+pub fn install(dir: &[u8], sources: &[u8], collect: bool) -> Option<Vec<u8>> {
+    if dir.len() == 0 || sources.len() == 0 { return None; }
+    let rows = member_offsets(&sources,0)?;
+    let mut out = writer();
+    if collect { put(&mut out,b"["); }
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = string(&sources,rows[i].key)?;
+        let file = indexed(i,b".lean")?;
+        if !collect {
+            let code = string(&sources,rows[i].value)?;
+            save(&dir,&file,&code)?;
+            put(&mut out,&file);
+            put(&mut out,b"\n");
+        } else {
+            let location = path(&dir,&file)?;
+            let text = encode(&location)?;
+            let module_key = encode(&name)?;
+            let log = indexed(i,b".imports")?;
+            let raw = read(&dir,&log)?;
+            let imports = std::json_lines::strings(&raw)?;
+            if i != 0 { put(&mut out,b","); }
+            put(&mut out,b"[");
+            put(&mut out,&module_key);
+            put(&mut out,b",");
+            put(&mut out,&text);
+            put(&mut out,b",");
+            put(&mut out,&imports);
+            put(&mut out,b"]");
+        }
+    }
+    if collect { put(&mut out,b"]"); }
+    finish(out)
+}
+
+fn files(dir: &[u8], sources: &[u8], lean: bool, expected: &mut Vec<u8>) -> Option<()> uses alloc,fs {
+    let rows = member_offsets(&sources,0)?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = string(&sources,rows[i].key)?;
+        let hash = string(&sources,rows[i].value)?;
+        let file = if lean { module_path(&name)? } else { std::bytes::copy(&name)? };
+        let text = read(&dir,&file)?;
+        let key = hex(&text);
+        if !equal(&key,&hash) { return None; }
+        add(&mut expected,&file,b"true",false)?;
+    }
+    Some(())
+}
+
+pub fn inspect(dir: &[u8], sources: &[u8], objects: &[u8], extras: &[u8], header: &[u8],
+    inventory: &[u8], parent: &[u8]) -> Option<Vec<u8>> {
+    if dir.len() == 0 || header.len() == 0 { return None; }
+    let raw = std::hex::decode(&header)?;
+    let mut expected: Vec<u8> = vec_new();
+    files(&dir,&sources,true,&mut expected)?;
+    files(&dir,&extras,false,&mut expected)?;
+    let rows = member_offsets(&objects,0)?;
+    let mut hashes: Vec<u8> = vec_new();
+    let mut links = std::byte_pool::pool();
+    let mut actual: Vec<u8> = vec_new();
+    let mut offset = 0usize;
+    while offset < inventory.len() decreases inventory.len()-offset {
+        let span = std::byte_fields::line(&inventory,offset)?;
+        if span.start >= span.end || span.end > inventory.len() || span.next <= offset { return None; }
+        let marker = inventory[span.start];
+        if marker != 76 && marker != 70 { return None; }
+        let name = std::bytes::copy(&inventory[span.start+1..span.end])?;
+        if !std::path::is_normal_relative(&name) { return None; }
+        if marker == 76 {
+            if parent.len() == 0 || !std::bytes::ends_with(&name,b".olean") { return None; }
+            let id = std::byte_pool::intern(&mut links,&name)?;
+        }
+        add(&mut actual,&name,b"true",false)?;
+        offset = span.next;
+    }
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = string(&objects,rows[i].key)?;
+        let file = module_path(&name)?;
+        let binary = std::source_text::replace_unique(&file,b".lean",b".olean")?;
+        add(&mut expected,&binary,b"true",false)?;
+        let data = if std::byte_pool::locate(&links,&binary) == None { read(&dir,&binary)? }
+            else { read(&parent,&binary)? };
+        if !std::bytes::starts_with(&data,&raw) { return None; }
+        let hash = hex(&data);
+        add(&mut hashes,&name,&hash,true)?;
+    }
+    let a = object(&actual)?;
+    let b = object(&expected)?;
+    let left = std::json_file::ordered(&a,false)?;
+    let right = std::json_file::ordered(&b,false)?;
+    if !equal(&left,&right) { return None; }
+    object(&hashes)
+}
+
+pub fn edits(dir: &[u8], data: &[u8], prefix: &[u8]) -> Option<Vec<u8>> {
+    if dir.len() == 0 || prefix.len() == 0 { return None; }
+    let rows = member_offsets(&data,0)?;
+    if rows.len() != 15 { return None; }
+    let mut hashes: Vec<u8> = vec_new();
+    let mut names = writer();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = string(&data,rows[i].key)?;
+        let body = string(&data,rows[i].value)?;
+        let file = concat(&prefix,&name)?;
+        let filename = concat(&file,b".json")?;
+        save(&dir,&filename,&body)?;
+        put(&mut names,&filename);
+        put(&mut names,b"\n");
+        let hash = hex(&body);
+        add(&mut hashes,&filename,&hash,true)?;
+    }
+    let list = finish(names)?;
+    let order = concat(&prefix,b"order")?;
+    save(&dir,&order,&list)?;
+    object(&hashes)
+}

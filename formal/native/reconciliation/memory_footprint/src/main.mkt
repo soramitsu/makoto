@@ -1,0 +1,533 @@
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::number128;
+use std::byte_writer::hex_bytes;
+use std::bytes::equal;
+use std::bytes::copy;
+use std::bytes::repeat;
+use std::file_args::read_argument;
+use std::file_args::path_argument;
+use std::little_endian::load32;
+use std::little_endian::load64;
+use std::little_endian::load_uint;
+use std::sha256::hex;
+
+fn fail(reason: &[u8]) -> Option<Vec<u8>> uses io
+    ensures result == None
+{
+    eprint_bytes(&reason);
+    eprint_bytes(b"\n");
+    None
+}
+
+fn name(i: usize) -> Option<Vec<u8>> uses alloc {
+    if i == 0 { return copy(b"stack"); }
+    if i == 1 { return copy(b"result"); }
+    if i == 2 { return copy(b"capture"); }
+    if i == 3 { return copy(b"header"); }
+    if i == 4 { return copy(b"image"); }
+    if i == 5 { return copy(b"kind"); }
+    if i == 6 { return copy(b"scheduled"); }
+    if i == 7 { return copy(b"collected"); }
+    if i == 8 { return copy(b"waived"); }
+    if i == 9 { return copy(b"payments"); }
+    if i == 10 { return copy(b"assessed_count"); }
+    if i == 11 { return copy(b"assessed_fee"); }
+    if i == 12 { return copy(b"flags"); }
+    None
+}
+
+fn wrong(i: usize, detail: &[u8]) -> Option<Vec<u8>> uses alloc,io
+    ensures result == None
+{
+    let key = name(i)?;
+    eprint_bytes(b"wrong ");
+    eprint_bytes(&key);
+    fail(&detail)
+}
+
+fn plus(x: u64, y: u64) -> Option<u64> {
+    if y > u64::MAX-x { return None; }
+    Some(x+y)
+}
+
+// The observation starts with the segment number and object count, then
+// [reads, writes, bytes] for each object, followed by concatenated masks.
+struct Span {
+    reads: u64,
+    writes: u64,
+    start: usize,
+    end: usize,
+}
+
+fn spans(d: &[u8]) -> Option<Vec<Span>> uses alloc {
+    if d.len() < 16 { return None; }
+    let count = load64(&d,8);
+    if count != 5 && count != 13 { return None; }
+    let mut parts: Vec<Span> = vec_new();
+    let mut pos = 16usize+24*(count as usize);
+    if pos > d.len() { return None; }
+    for i in 0usize..count as usize {
+        if i >= 13 { return None; }
+        let p = 16+24*i;
+        if p > d.len() || d.len()-p < 24 { return None; }
+        let read = load64(&d,p);
+        let write = load64(&d,p+8);
+        let len = load64(&d,p+16);
+        if pos > d.len() || len > (d.len()-pos) as u64 { return None; }
+        let end = pos+len as usize;
+        let ok = vec_try_reserve(&mut parts,1);
+        if !ok { return None; }
+        vec_push(&mut parts,Span { reads:read, writes:write, start:pos, end:end });
+        pos = end;
+    }
+    if pos != d.len() { return None; }
+    Some(parts)
+}
+
+fn all(mask: &[u8], value: u8) -> bool {
+    for i in 0usize..mask.len() {
+        if mask[i] != value { return false; }
+    }
+    true
+}
+
+fn header(mask: &[u8], entry: bool) -> bool {
+    if mask.len() != 192 { return false; }
+    for i in 0usize..mask.len() {
+        let expected = if entry && i%24 >= 8 { 1u8 } else { 0u8 };
+        if mask[i] != expected { return false; }
+    }
+    true
+}
+
+// The vector loop reads both assessment columns even for maintenance.
+// Only payment rows of the final scalar suffix read the assessment.
+fn column(mask: &[u8], field: usize, kinds: &[u8], first: usize, n: usize, reads: u64) -> bool {
+    if n > 65535 || first > 1000000 { return false; }
+    let stride = if field == 5 || field == 12 { 1usize } else { 8usize };
+    if mask.len() != stride*n { return false; }
+    if field != 10 && field != 11 { return reads == mask.len() as u64 && all(&mask,1); }
+    let grouped = n-n%256;
+    if grouped > 65535 || 8*grouped > mask.len() || !all(&mask[0..8*grouped],1) { return false; }
+    let mut total = 8*grouped;
+    for i in grouped..n {
+        if i >= 65535 || first+i >= kinds.len() || total > 524280 { return false; }
+        let kind = kinds[first+i];
+        let start = i*8;
+        if start+8 > mask.len() || !all(&mask[start..start+8],kind) { return false; }
+        if kind == 1 { total += 8; }
+    }
+    reads == total as u64
+}
+
+fn suffix(kinds: &[u8], first: usize, n: usize) -> bool {
+    if n > 65535 || first > 1000000 { return false; }
+    let tail = n-n%256;
+    for i in tail..n {
+        if i >= 65535 || first+i >= kinds.len() || kinds[first+i] > 1 { return false; }
+    }
+    true
+}
+
+fn contract(d: &[u8], kinds: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let parts = match spans(&d) {
+        Some(v) => v, None => { return fail(b"wrong footprint shape"); },
+    };
+    if d.len() < 16 { return None; }
+    let segment = load64(&d,0);
+    let batch = segment%2 == 1;
+    if segment > 32 || parts.len() != (if batch { 13usize } else { 5usize }) {
+        return fail(b"wrong footprint shape");
+    }
+    let first = ((segment as usize)/2)*65535;
+    let n = if segment == 31 { 16975usize } else { 65535usize };
+    for i in 0usize..parts.len() {
+        if i >= parts.len() { return None; }
+        let start = parts[i].start;
+        let end = parts[i].end;
+        let rd = parts[i].reads;
+        let wr = parts[i].writes;
+        if start > end || end > d.len() { return None; }
+        let length = end-start;
+        if i == 0 {
+            let lo = if batch { 0usize } else { 1088usize };
+            let hi = if batch { 1344usize } else { 1456usize };
+            if length != 4096 || lo > length || hi > length ||
+               !all(&d[start..start+lo],0) || !all(&d[start+hi..end],0) {
+                return fail(b"access outside active stack");
+            }
+        } else if i == 1 {
+            let writes = if segment == 32 { 96u64 } else { 0u64 };
+            if length != 96 || rd != 0 || wr != writes ||
+               !all(&d[start..end],if segment == 32 { 2u8 } else { 0u8 }) { return fail(b"wrong result access"); }
+        } else if i == 2 {
+            let reads = if segment == 0 { 8u64 } else { 0u64 };
+            if length != 8 || wr != 0 || rd != reads ||
+               !all(&d[start..end],if segment == 0 { 1u8 } else { 0u8 }) { return fail(b"wrong capture access"); }
+        } else if i == 3 {
+            let entry = !batch && segment < 32;
+            let reads = if entry { 128u64 } else { 0u64 };
+            if !header(&d[start..end],entry) || wr != 0 || rd != reads { return fail(b"wrong descriptor access"); }
+        } else if i >= 5 {
+            if i == 5 && !suffix(&kinds,first,n) { return fail(b"wrong receipt suffix"); }
+            if wr != 0 || !column(&d[start..end],i,&kinds,first,n,rd) {
+                return wrong(i,b" read set");
+            }
+        }
+    }
+    copy(b"ok")
+}
+
+struct Transfers {
+    fetch: Vec<u8>,
+    reads: u64,
+    writes: u64,
+    translations: u64,
+}
+
+fn reject(reason: &[u8]) -> Option<Transfers> uses io
+    ensures result == None
+{
+    eprint_bytes(&reason);
+    eprint_bytes(b"\n");
+    None
+}
+
+// Count single memory operations from the independent PC stream. Retain
+// first-visit order for diagnostics, but inspect each instruction once.
+fn transfers(segment: u64, image: &[u8], pcs: &[u8]) -> Option<Transfers> uses alloc,io {
+    if pcs.len()%4 != 0 { return reject(b"incomplete PC offset"); }
+    if segment > 32 || pcs.len() > 8000000 || image.len() > 1048576 { return None; }
+    let mut counts: Vec<u64> = vec_new();
+    for i in 0usize..image.len()/4 {
+        let ok = vec_try_reserve(&mut counts,1);
+        if !ok { return None; }
+        vec_push(&mut counts,0);
+    }
+    let mut order: Vec<usize> = vec_new();
+    for i in 0usize..pcs.len()/4 {
+        let index = load32(&pcs,4*i) as usize;
+        let slot = index/4;
+        if index%4 != 0 || slot >= counts.len() { return reject(b"wrong instruction offset"); }
+        if counts[slot] == 0 {
+            let ok = vec_try_reserve(&mut order,1);
+            if !ok { return None; }
+            vec_push(&mut order,slot);
+        }
+        if counts[slot] >= 2000000 { return None; }
+        counts[slot] += 1;
+    }
+    let mut fetch = repeat(0,image.len())?;
+    let mut reads = 0u64;
+    let mut writes = 0u64;
+    let mut walks = (pcs.len()/4) as u64;
+    for i in 0usize..order.len() {
+        if i >= order.len() { return None; }
+        let slot = order[i];
+        if slot >= counts.len() || slot >= 262144 { return None; }
+        let visits = counts[slot];
+        if visits > 2000000 { return None; }
+        let pos = slot*4;
+        if pos > image.len() || image.len()-pos < 4 || pos > fetch.len() || fetch.len()-pos < 4 { return None; }
+        for j in 0usize..4 {
+            if pos+j >= fetch.len() { return None; }
+            fetch[pos+j] = 1;
+        }
+        let word = load32(&image,pos);
+        if (word & 0x0a000000) != 0x08000000 { continue; }
+        let op = word >> 22;
+        let base = (word >> 5) & 31;
+        let mut cost = visits;
+        let mut width = 8u64;
+        if op == 0x2a4 || op == 0x2a5 {
+            // Pair X crosses a 16-byte boundary for an odd immediate.
+            if base != 0 && base != 19 && base != 27 && base != 29 && base != 31 {
+                return reject(b"unaccounted pair base");
+            }
+            width = 16;
+            if (word & 0x8000) != 0 { cost = 2*visits; }
+        } else if (op >= 0x1b3 && op <= 0x1b6) || op == 0x2b4 || op == 0x2b5 {
+            // Each Q transfer consists of two eight-byte halves.
+            if op >= 0x200 { width = 32; cost = 4*visits; }
+            else { width = 16; cost = 2*visits; }
+        } else if op == 0x3f1 {
+            if segment%2 == 0 || visits%2 != 0 { return reject(b"unexpected vector byte loads"); }
+            // Consecutive kind and flags loads in an unaligned batch:
+            // half cross a 16-byte boundary and read one byte at a time.
+            if ((segment/2)*65535)%8 != 0 { cost = visits+7*(visits/2); }
+        } else if op == 0xe0 || op == 0xe1 {
+            width = 1;
+        } else if op != 0x3e0 && op != 0x3e1 && op != 0x3e4 && op != 0x3e5 {
+            return reject(b"unexpected memory operation");
+        }
+        if width > 32 { return None; }
+        if (op & 1) == 1 { reads = plus(reads,width*visits)?; }
+        else { writes = plus(writes,width*visits)?; }
+        walks = plus(walks,cost)?;
+    }
+    if walks > u64::MAX/8 { return None; }
+    Some(Transfers { fetch:fetch, reads:reads, writes:writes, translations:8*walks })
+}
+
+fn summary(segment: &[u8], image: &[u8], pcs: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    if segment.len() != 8 { return None; }
+    let usage = transfers(load64(&segment,0),&image,&pcs)?;
+    let mut out = writer();
+    put(&mut out,b"[\"");
+    hex_bytes(&mut out,&usage.fetch,false);
+    put(&mut out,b"\",[");
+    number(&mut out,usage.reads);
+    put(&mut out,b",");
+    number(&mut out,usage.writes);
+    put(&mut out,b"],");
+    number(&mut out,usage.translations);
+    put(&mut out,b"]");
+    finish(out)
+}
+
+// Compare individual masks, not only total byte volumes. The image is
+// fetched according to the PC trace and never read as data by Unicorn.
+fn object(out: &mut Writer, key: &[u8], rd: u64, wr: u64, mask: &[u8]) uses alloc {
+    let mut read = 0usize;
+    let mut written = 0usize;
+    for i in 0usize..mask.len()
+        invariant read <= i && written <= i
+    {
+        if mask[i] == 1 || mask[i] == 3 { read += 1; }
+        if mask[i] == 2 || mask[i] == 3 { written += 1; }
+    }
+    put(&mut out,b"\"");
+    put(&mut out,&key);
+    put(&mut out,b"\":{\"reads\":");
+    number(&mut out,rd);
+    put(&mut out,b",\"writes\":");
+    number(&mut out,wr);
+    put(&mut out,b",\"read_extent\":");
+    number(&mut out,read as u64);
+    put(&mut out,b",\"written_extent\":");
+    number(&mut out,written as u64);
+    put(&mut out,b",\"sha256\":\"");
+    let digest = hex(&mask);
+    put(&mut out,&digest);
+    put(&mut out,b"\"}");
+}
+
+fn compare(d: &[u8], image: &[u8], pcs: &[u8], raw: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let parts = match spans(&d) {
+        Some(v) => v, None => { return fail(b"memory footprint length"); },
+    };
+    if parts.len() != 5 && parts.len() != 13 { return None; }
+    let header_size = 16+24*parts.len();
+    if header_size > d.len() || raw.len() < 224 || d.len()-header_size != raw.len()-224 {
+        return fail(b"memory footprint length");
+    }
+    if d.len() < 16 { return None; }
+    let usage = transfers(load64(&d,0),&image,&pcs)?;
+    if !all(&raw[16*parts.len()..208],0) || load64(&raw,208) != usage.translations ||
+       load64(&raw,216) != 0 { return fail(b"translation or unused spans"); }
+    let mut reads = 0u64;
+    let mut writes = 0u64;
+    for i in 0usize..parts.len() {
+        if i >= parts.len() { return None; }
+        reads = plus(reads,parts[i].reads)?;
+        writes = plus(writes,parts[i].writes)?;
+    }
+    if reads != usage.reads || writes != usage.writes { return fail(b"wrong memory transfer volume"); }
+    let mut pos = 224usize;
+    let mut out = writer();
+    put(&mut out,b"{\"objects\":{");
+    for i in 0usize..parts.len() {
+        if i >= parts.len() || i >= 13 { return None; }
+        let start = parts[i].start;
+        let end = parts[i].end;
+        let mut rd = parts[i].reads;
+        let wr = parts[i].writes;
+        if start > end || end > d.len() || pos > raw.len() || end-start > raw.len()-pos { return None; }
+        let stop = pos+(end-start);
+        if stop > raw.len() || stop < pos { return None; }
+        if i == 4 {
+            if rd != 0 || wr != 0 || !all(&d[start..end],0) { return fail(b"unexpected image data"); }
+            rd = pcs.len() as u64;
+        }
+        if raw.len() < 224 { return None; }
+        if load64(&raw,i*16) != rd || load64(&raw,i*16+8) != wr { return wrong(i,b" byte count"); }
+        if i == 4 {
+            if !equal(&raw[pos..stop],&usage.fetch) { return wrong(i,b" byte footprint"); }
+        } else if !equal(&raw[pos..stop],&d[start..end]) { return wrong(i,b" byte footprint"); }
+        if i > 0 { put(&mut out,b","); }
+        let key = name(i)?;
+        object(&mut out,&key,rd,wr,&raw[pos..stop]);
+        pos = stop;
+    }
+    put(&mut out,b"},\"page_table_reads\":");
+    number(&mut out,usage.translations);
+    put(&mut out,b",\"sha256\":\"");
+    let digest = hex(&raw);
+    put(&mut out,&digest);
+    put(&mut out,b"\"}");
+    finish(out)
+}
+
+// Expected span lengths and initial memory follow the response as a
+// separate input. Only the first two spans (stack and result) may change.
+fn response(data: &[u8], initial: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    if initial.len() < 8 { return fail(b"wrong state packet size"); }
+    let count = load64(&initial,0);
+    if count < 2 || count > 13 { return fail(b"wrong state packet size"); }
+    let header_size = 8+8*(count as usize);
+    if header_size > initial.len() || data.len() < 800 ||
+       data.len()-800 != initial.len()-header_size { return fail(b"wrong state packet size"); }
+    let steps = load64(&data,8);
+    if load64(&data,0) != 0x5341494c || steps == 0 || steps > 2000000 { return fail(b"wrong state packet"); }
+    if (load64(&data,280) & 0xffffffff0fffffff) != 0 { return fail(b"malformed NZCV"); }
+    let mut out = writer();
+    put(&mut out,b"[[");
+    number(&mut out,steps);
+    for i in 0usize..34 {
+        put(&mut out,b",");
+        number(&mut out,load64(&data,16+i*8));
+    }
+    for i in 0usize..32 {
+        let q = load_uint(&data,288+i*16,16)?;
+        put(&mut out,b",");
+        number128(&mut out,q);
+    }
+    put(&mut out,b"]");
+    let mut p = 800usize;
+    let mut q = header_size;
+    for i in 0usize..count as usize {
+        if i >= 13 || 16+8*i > initial.len() { return None; }
+        let size = load64(&initial,8+8*i);
+        if p > data.len() || size > (data.len()-p) as u64 ||
+           q > initial.len() || size > (initial.len()-q) as u64 { return fail(b"wrong state packet size"); }
+        let end = p+size as usize;
+        let stop = q+size as usize;
+        if p > end || end > data.len() || q > stop || stop > initial.len() { return None; }
+        if i < 2 {
+            put(&mut out,b",\"");
+            hex_bytes(&mut out,&data[p..end],false);
+            put(&mut out,b"\"");
+        } else if !equal(&data[p..end],&initial[q..stop]) {
+            let mut err = writer();
+            put(&mut err,b"changed object ");
+            number(&mut err,i as u64);
+            let message = finish(err)?;
+            return fail(&message);
+        }
+        p = end;
+        q = stop;
+    }
+    if p != data.len() || q != initial.len() { return fail(b"trailing Sail data"); }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+// Reject a missing observation or an accepted mutation. For the
+// recorded archive retain the original distinction between any rejected
+// byte change and a changed state whose Lean projection must differ.
+fn diagnostic(i: usize, msg: &[u8], recorded: bool) -> bool {
+    if msg.len() == 0 { return false; }
+    if recorded { return i < 25 || find(&msg,b"projection",0) < msg.len(); }
+    if i == 0 { return equal(&msg,b"invalid segment archive pc.bin"); }
+    if i == 1 { return equal(&msg,b"changed Sail runtime"); }
+    if i == 2 { return starts_with(&msg,b"choose archive"); }
+    if i == 3 { return starts_with(&msg,b"fresh replay requires"); }
+    if i == 4 { return starts_with(&msg,b"incomplete retail register file"); }
+    if i == 8 { return starts_with(&msg,b"unexpected NZCV bits"); }
+    if i <= 9 { return starts_with(&msg,b"out-of-range retail register"); }
+    if i <= 11 { return starts_with(&msg,b"wrong retail memory extent"); }
+    if i == 12 { return starts_with(&msg,b"wrong retail partition"); }
+    if i == 13 { return equal(&msg,b"early publication"); }
+    if i == 14 { return equal(&msg,b"wrong final publication"); }
+    starts_with(&msg,b"out-of-frame Unicorn access")
+}
+
+fn rejections(raw: &[u8], archive: bool) -> Option<Vec<u8>> uses alloc,io {
+    let doc = compact(&raw)?;
+    let rows = array_offsets(&doc,0)?;
+    let count = if archive { 28usize } else { 20usize };
+    if rows.len() != count { return fail(b"missing controls"); }
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let msg = string(&doc,rows[i])?;
+        if !diagnostic(i,&msg,archive) { return fail(b"unexpected control outcome"); }
+    }
+    if archive { return copy(b"28"); }
+    copy(b"20")
+}
+
+fn observations(raw: &[u8], errors: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let doc = compact(&raw)?;
+    let fields = array_offsets(&doc,0)?;
+    if fields.len() != 7 { return fail(b"incomplete hook observations"); }
+    let snapshot = string(&doc,fields[1])?;
+    if !starts_with(&doc,b"[[\"out\",\"pc.bin\",\"memory.bin\"],") ||
+       !starts_with(&snapshot,b"\xe2\x9f\xa80x100177628, ") { return fail(b"wrong segment inputs"); }
+    // Independent publication order, overlapping read/write marks,
+    // eight distinct column masks and the number of stopped callbacks.
+    let columns = array_offsets(&doc,fields[5])?;
+    if columns.len() != 8 || unsigned(&doc,fields[6])? != 5 {
+        return fail(b"wrong Unicorn callbacks");
+    }
+    for i in 0usize..columns.len() {
+        if i >= columns.len() { return None; }
+        let mask = string(&doc,columns[i])?;
+        if !equal(&mask,b"0101010101010101") { return fail(b"wrong column access"); }
+    }
+    if fields.len() != 7 || fields[2] > fields[5] || fields[5] > doc.len() { return None; }
+    if !equal(&doc[fields[2]..fields[5]],b"[2,1,4,3,6,5,9,8,0,7,11,10],[4,3],\"0000020203010101\",") {
+        return fail(b"wrong ledger or stack observation");
+    }
+    rejections(&errors,false)
+}
+
+fn plan() -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    // [byte offset, XOR mask] for response, PC trace and memory log.
+    put(&mut out,b"[[[[0,1],[8,1],[16,1],[24,1],[168,1],[272,1],[280,1],[799,1],[800,1],[4896,1],[-1,1]],");
+    put(&mut out,b"[[0,1],[1000,1],[-1,1]],");
+    put(&mut out,b"[[0,1],[8,1],[24,1],[80,1],[208,8],[216,1],[224,1],[-1,1]]],");
+    put(&mut out,b"[0,8,95],[\"x18\",\"q31\"]]");
+    finish(out)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"plan") { return plan(); }
+    let d = read_argument(2,16777216)?;
+    if equal(&mode,b"observations") {
+        let errors = read_argument(3,65536)?;
+        return observations(&d,&errors);
+    }
+    if equal(&mode,b"recorded") { return rejections(&d,true); }
+    if equal(&mode,b"contract") {
+        let kinds = read_argument(3,1000000)?;
+        return contract(&d,&kinds);
+    }
+    if equal(&mode,b"response") {
+        let initial = read_argument(3,16777216)?;
+        return response(&d,&initial);
+    }
+    let image = read_argument(3,1048576)?;
+    let pcs = read_argument(4,8000000)?;
+    if equal(&mode,b"transfers") { return summary(&d,&image,&pcs); }
+    if equal(&mode,b"compare") {
+        let raw = read_argument(5,16777216)?;
+        return compare(&d,&image,&pcs,&raw);
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() { Some(data) => { print_bytes(&data); 0 }, None => 1, }
+}

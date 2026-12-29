@@ -1,0 +1,39 @@
+import CoreBytes@0@
+import Control
+import audit.NativeProof.CoreMatch
+open NativeProof CoreJson CoreChunks
+set_option maxRecDepth 8192
+set_option maxHeartbeats 4000000
+
+def expectedSlots : List (Option TypeErasure.TypedFn) := [@1@]
+@2@theorem decodedCore : CoreChunks.decode b@3@ = some expectedSlots := by
+  unfold CoreChunks.decode; rw [read@3@]
+  change [@4@].mapM CoreDecode.function = some expectedSlots
+  simp only [List.mapM_cons,List.mapM_nil,@5@]
+  rfl
+theorem decodedProgram : CoreDecode.program expectedSlots = actualTyped := by
+  funext i
+@6@  rfl
+def fromBytes (rows : List (List HostMatrixSource.Coeff)) (ws : List HostMatrixSource.Weight) : Option Bool := do
+  let fs ← CoreChunks.decode b@3@
+  RuntimeVerdict.defaultCheck (CoreDecode.program fs) @7@ rows ws
+theorem canonicalInvocation (rows : List (List HostMatrixSource.Coeff)) (ws : List HostMatrixSource.Weight)
+    (xs : List Int) (width : ∀ r ∈ rows, r.length=xs.length+1) (yes : fromBytes rows ws=some true) :
+    ¬ (∀ r ∈ rows, 0 ≤ value (HostMatrix.sourceRow r) xs) := by
+  apply defaultInvocation rows ws xs width
+  simpa [fromBytes,decodedCore,decodedProgram] using yes
+run_cmd checkNativeProofAxioms `decodedCore
+run_cmd checkNativeProofAxioms `canonicalInvocation
+theorem tagRefused : CoreChunks.decode b@8@ ≠ some expectedSlots := by
+  apply CoreMatch.refused (id := @9@) (path := [@10@]) (index := @11@) (which := .wordConstant)
+  · rfl
+  · unfold CoreChunks.decode; rw [read@8@]; rfl
+run_cmd checkNativeProofAxioms `tagRefused
+theorem bodyRefused : CoreChunks.decode b@12@ ≠ some expectedSlots := by
+  apply CoreMatch.refused (id := @9@) (path := [@13@]) (index := @14@) (which := .addition)
+  · rfl
+  · unfold CoreChunks.decode; rw [read@12@]; rfl
+run_cmd checkNativeProofAxioms `bodyRefused
+run_cmd Lean.Elab.Command.liftIO (IO.FS.writeFile "audit-original.json" (CoreChunks.original b@3@))
+run_cmd Lean.Elab.Command.liftIO (IO.FS.writeFile "audit-tag.json" (CoreChunks.original b@8@))
+run_cmd Lean.Elab.Command.liftIO (IO.FS.writeFile "audit-body.json" (CoreChunks.original b@12@))

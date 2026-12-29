@@ -1,0 +1,204 @@
+// Check LLVM operands independently of the body digest. A single altered
+// operand must break its own landmark even when every other one is intact.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::hexadecimal;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::little_endian::load32;
+use std::little_endian::store32;
+use std::source_text::replace_unique;
+
+fn mask(pc: usize, grouped: bool) -> u32 {
+    if grouped {
+        return match pc {
+            42 => 1, 44 => 1, 49 => 0x200000, 52 => 1, 53 => 1,
+            68 => 0x10000, 77 => 0x10000, 78 => 1, 86 => 0x2000,
+            51 => 32, 54 => 32, 55 => 32, 56 => 32, 58 => 32,
+            60 => 32, 62 => 32, 64 => 32, 120 => 32, 129 => 32, 130 => 32,
+            _ => 0,
+        };
+    }
+    match pc {
+        48 => 0x200000, 51 => 1, 52 => 1, 68 => 0x10000, 87 => 0x2000,
+        122 => 1, 129 => 0x10000, 50 => 32, 53 => 32, 54 => 32, 55 => 32,
+        57 => 32, 59 => 32, 61 => 32, 63 => 32, 130 => 32,
+        _ => 0,
+    }
+}
+
+pub fn change(raw: &[u8], grouped: bool) -> Option<Vec<u8>> {
+    if (grouped && raw.len() != 1120) || (!grouped && raw.len() != 1160) { return None; }
+    let mut changed = copy(&raw)?;
+    for pc in 0usize..raw.len()/4 {
+        if pc >= raw.len()/4 { return None; }
+        let bit = mask(pc,grouped);
+        if bit == 0 { continue; }
+        let word = load32(&raw,pc*4) ^ bit;
+        let stored = store32(&mut changed,pc*4,word);
+        if !stored { return None; }
+    }
+    Some(changed)
+}
+
+fn room_site(pc: usize, op: &[u8]) -> bool {
+    match pc {
+        48 => equal(&op,b".invert 8 19"),
+        50 => equal(&op,b".cmp 9 8"),
+        51 => equal(&op,b".memory false 17 31 8"),
+        53 => equal(&op,b".cmp 13 8"),
+        55 => equal(&op,b".cmp 15 8"),
+        57 => equal(&op,b".cmp 2 8"),
+        59 => equal(&op,b".cmp 10 8"),
+        61 => equal(&op,b".cmp 11 8"),
+        63 => equal(&op,b".cmp 4 8"),
+        68 => equal(&op,b".indexed true 30 20 8"),
+        87 => equal(&op,b".incHs 13 13"),
+        122 => equal(&op,b".memory false 12 31 0"),
+        129 => equal(&op,b".mov 12 14"),
+        130 => equal(&op,b".indexed true 30 20 8"),
+        _ => true,
+    }
+}
+
+fn grouped_site(pc: usize, op: &[u8]) -> bool {
+    match pc {
+        0 => equal(&op,b".enter128"),
+        42 => equal(&op,b".memory false 8 31 24"),
+        44 => equal(&op,b".pair true 9 13 0 0"),
+        49 => equal(&op,b".invert 8 19"),
+        51 => equal(&op,b".cmp 9 8"),
+        52 => equal(&op,b".memory false 3 31 16"),
+        54 => equal(&op,b".cmp 13 8"),
+        56 => equal(&op,b".cmp 15 8"),
+        58 => equal(&op,b".cmp 12 8"),
+        60 => equal(&op,b".cmp 10 8"),
+        62 => equal(&op,b".cmp 11 8"),
+        64 => equal(&op,b".cmp 20 8"),
+        68 => equal(&op,b".indexed true 30 1 8"),
+        77 => equal(&op,b".subs 3 25 26"),
+        78 => equal(&op,b".bCond .lo 217"),
+        86 => equal(&op,b".incHs 13 13"),
+        120 => equal(&op,b".indexed true 30 1 8"),
+        129 => equal(&op,b".subs 3 25 26"),
+        130 => equal(&op,b".bCond .lo 217"),
+        215 => equal(&op,b".leave128"),
+        _ => true,
+    }
+}
+
+fn landmark(pc: usize, grouped: bool, op: &[u8]) -> bool {
+    if grouped && pc >= 53 && pc <= 65 && pc%2 == 1 { return equal(&op,b".higher 118"); }
+    if !grouped && pc >= 52 && pc <= 64 && pc%2 == 0 { return equal(&op,b".higher 121"); }
+    if starts_with(&op,b".higher ") { return false; }
+    if grouped { return grouped_site(pc,&op); }
+    room_site(pc,&op)
+}
+
+fn constructor(out: &mut Writer, op: &[u8], grouped: bool) uses alloc {
+    if starts_with(&op,b".higher ") || starts_with(&op,b".incHs ") ||
+            (grouped && starts_with(&op,b".subs ")) {
+        put(&mut out,&op);
+    } else {
+        put(&mut out,b".base (");
+        put(&mut out,&op);
+        put(&mut out,b")");
+    }
+}
+
+// The published Lean modules group comparisons before branch mutations.
+// Preserve this order separately from the report's sorted instruction set.
+fn examples(raw: &[u8], grouped: bool, changed: &[Instruction], order: &[usize])
+    -> Option<Vec<u8>> uses alloc
+{
+    let mut out = writer();
+    for i in 0usize..order.len() {
+        if i >= order.len() { return None; }
+        let pc = order[i];
+        if pc >= raw.len()/4 || pc >= changed.len() { return None; }
+        let bit = mask(pc,grouped);
+        if bit == 0 { return None; }
+        if i > 0 { put(&mut out,b"\n"); }
+        put(&mut out,b"example : decode");
+        if grouped { put(&mut out,b"Grouped "); } else { put(&mut out,b"Room "); }
+        number(&mut out,pc as u64);
+        put(&mut out,b" 0x");
+        hexadecimal(&mut out,(load32(&raw,pc*4) ^ bit) as u64,1);
+        put(&mut out,b" = some (");
+        constructor(&mut out,&changed[pc].term,grouped);
+        put(&mut out,b") := by rfl");
+    }
+    finish(out)
+}
+
+pub fn generate(raw: &[u8], grouped: bool, rows: &[Instruction],
+                changed: &[Instruction], template: &[u8]) -> Option<Entry> {
+    if (grouped && rows.len() != 280) || (!grouped && rows.len() != 290) ||
+            rows.len() != changed.len() || raw.len()%4 != 0 || raw.len()/4 != rows.len() { return None; }
+    let mut words = writer();
+    let mut ops = writer();
+    let mut dest = writer();
+    let mut edits = writer();
+    put(&mut dest,b"{");
+    put(&mut edits,b"[");
+    let mut branches = 0usize;
+    let mut any = false;
+    for pc in 0usize..rows.len() {
+        if pc >= rows.len() || pc >= changed.len() || pc >= raw.len()/4 { return None; }
+        let edited = mask(pc,grouped) != 0;
+        if !landmark(pc,grouped,&rows[pc].term) {
+            eprint_bytes(b"unexpected selector or loop entry\n");
+            return None;
+        }
+        if edited == equal(&rows[pc].term,&changed[pc].term) ||
+                (edited && landmark(pc,grouped,&changed[pc].term)) {
+            eprint_bytes(b"different selector operands\n");
+            return None;
+        }
+        if edited {
+            if any { put(&mut edits,b","); }
+            number(&mut edits,pc as u64);
+            any = true;
+        }
+        if rows[pc].target != usize::MAX {
+            if branches > 0 { put(&mut dest,b","); }
+            put(&mut dest,b"\"");
+            number(&mut dest,pc as u64);
+            put(&mut dest,b"\":");
+            number(&mut dest,rows[pc].target as u64);
+            if branches >= rows.len() { return None; }
+            branches += 1;
+        }
+        if pc > 0 { put(&mut words,b", "); put(&mut ops,b",\n  "); }
+        put(&mut words,b"0x");
+        hexadecimal(&mut words,load32(&raw,pc*4) as u64,1);
+        constructor(&mut ops,&rows[pc].term,grouped);
+    }
+    if (grouped && branches != 64) || (!grouped && branches != 69) {
+        eprint_bytes(b"unexpected branch inventory\n");
+        return None;
+    }
+    put(&mut dest,b"}");
+    put(&mut edits,b"]");
+    let destinations = finish(dest)?;
+    let changes = finish(edits)?;
+    let table = finish(ops)?;
+    let code = finish(words)?;
+    let room = [48usize,51,50,53,55,57,59,61,63,52,54,68,87,122,129,130];
+    let group = [42usize,44,49,52,51,54,56,58,60,62,64,53,55,68,77,78,86,120,129,130];
+    let controls = if grouped { examples(&raw,true,&changed,&group)? }
+                   else { examples(&raw,false,&changed,&room)? };
+    let mut decimals = writer();
+    std::byte_writer::decimal_bytes(&mut decimals,&raw,true);
+    let bytes = finish(decimals)?;
+    if bytes.len() < 2 { return None; }
+    let a = replace_unique(&template,b"@BYTES@",&bytes[1..bytes.len()-1])?;
+    let b = replace_unique(&a,b"@WORDS@",&code)?;
+    let c = replace_unique(&b,b"@LLVM@",&table)?;
+    let source = replace_unique(&c,b"@CONTROLS@",&controls)?;
+    Some(Entry { source:source, destinations:destinations, changes:changes })
+}

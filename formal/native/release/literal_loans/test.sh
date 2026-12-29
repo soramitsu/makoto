@@ -55,3 +55,23 @@ head -c 36 format > short
 reject sites prefix short helper
 head -c 12 helper > short
 reject sites prefix format short
+
+# Keep the independently observed SSA claim and the original axiom audit.
+printf '%s\n' '{"vars":[["n",8]],"lines":[["v0",8,"n"],["v1",0,"v0 == n"]],"claim":"v1"}' >claim
+"$exe" --domain claim "$here/Domain.lean.inc" "$here/../../core_axioms.lean.inc" >source
+grep -qxF 'theorem loans (n : BitVec 8) :' source
+grep -qxF '  let v1 : Bool := v0 == n' source
+grep -qxF '  v1 = true := by' source
+grep -qxF 'run_cmd checkCoreAxioms `loans true' source
+: >empty
+jq '.claim="true"' claim >wrong
+jq '.lines[0][0]="v3"' claim >order
+jq '.lines[1][1]=16' claim >numeric
+for changed in empty missing wrong order numeric; do
+    if "$exe" --domain "$changed" "$here/Domain.lean.inc" "$here/../../core_axioms.lean.inc" >partial 2>err; then
+        echo 'accepted missing literal caller claim' >&2
+        exit 1
+    fi
+    test ! -s partial
+    test -s err
+done

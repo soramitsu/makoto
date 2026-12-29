@@ -1,0 +1,307 @@
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::hex_bytes;
+use std::byte_writer::finish;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::json::field;
+use std::json::item;
+use std::json_value::array_offsets;
+use std::json_value::encoded;
+use std::json_value::string;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_members::select_fields;
+use storage::read;
+use storage::doc;
+use storage::save;
+use storage::path;
+use storage::indexed;
+use storage::sorted;
+
+fn files(evidence: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let files = std::file_tree::files(&evidence,16,0)?;
+    if files.len() != 16 { return None; }
+    let mut fields: Vec<u8> = vec_new();
+    for i in 0usize..files.len() {
+        if i >= files.len() { return None; }
+        add(&mut fields,&files[i],b"0",false)?;
+    }
+    let object = sorted(&fields)?;
+    std::json_members::sorted_keys(&object)
+}
+
+fn packet(job: &[u8], index: usize, base: &[u8], goal: &[u8], definitions: &[u8],
+          slot: &[u8], trace: &[u8]) -> Option<()> uses alloc,fs {
+    let obs = select_fields(&trace,0,
+        b"[\"goal\",\"id\",\"digest\",\"definitions\",\"statement\",\"expected\",\"selector\",\"branches\",\"calls\",\"dags\",\"weights\"]")?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"base",&base,true)?;
+    add(&mut fields,b"definitions",&definitions,true)?;
+    add(&mut fields,b"goal",&goal,false)?;
+    add(&mut fields,b"slot",&slot,false)?;
+    add(&mut fields,b"trace",&obs,false)?;
+    let body = sorted(&fields)?;
+    let key = indexed(index,b".packet")?;
+    save(&job,&key,&body)?;
+    let key = indexed(index,b".goal")?;
+    save(&job,&key,&goal)?;
+    let key = indexed(index,b".trace")?;
+    save(&job,&key,&trace)?;
+    let kernel = encoded(&trace,field(&trace,0,b"kernel"))?;
+    if index == 0 {
+        save(&job,b"kernel",&kernel)?;
+    } else {
+        let previous = read(&job,b"kernel")?;
+        if !equal(&kernel,&previous) { return None; }
+    }
+    Some(())
+}
+
+fn statements(job: &[u8], inventory: &[u8], definitions: &[u8]) -> Option<()> uses alloc,fs {
+    let goals = array_offsets(&inventory,field(&inventory,0,b"goals"))?;
+    let mut out = writer();
+    put(&mut out,b"{\"definitions\":");
+    let escaped = std::json_string::encode(&definitions)?;
+    put(&mut out,&escaped);
+    put(&mut out,b",\"statements\":[");
+    for i in 0usize..goals.len() {
+        if i >= goals.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        put_json(&mut out,&inventory,field(&inventory,goals[i],b"id"))?;
+        put(&mut out,b",");
+        put_json(&mut out,&inventory,field(&inventory,goals[i],b"statement"))?;
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]}");
+    let data = finish(out)?;
+    save(&job,b"statements",&data)
+}
+
+pub fn prepare(job: &[u8], saved: &[u8], plan: &[u8], k: usize) -> Option<Vec<u8>> {
+    if k >= 6 || plan.len() == 0 { return None; }
+    let header = doc(&saved,b"arith.ofuda",true)?;
+    let ofuda = field(&plan,0,b"ofuda");
+    let pin = string(&plan,item(&plan,ofuda,k))?;
+    let expected = concat(b"sha256:",&pin)?;
+    let identity = std::makoto_digest::v1(b"ofuda",&header)?;
+    if !equal(&expected,&identity) { return None; }
+    let base = string(&header,field(&header,0,b"base"))?;
+    let entries = array_offsets(&header,field(&header,0,b"obligations"))?;
+    let verification = doc(&saved,b"verification.json",true)?;
+    let evidence = path(&saved,b"arith.evidence")?;
+    let keys = files(&evidence)?;
+    let core = read(&job,b"core")?;
+    let package = read(&job,b"package")?;
+    let source = read(&job,b"module")?;
+    let lock = doc(&job,b"lock",false)?;
+    let definitions = read(&job,b"definitions")?;
+    let inventory = doc(&job,b"inventory",true)?;
+    let goals = array_offsets(&inventory,field(&inventory,0,b"goals"))?;
+    let traces = doc(&job,b"traces",true)?;
+    let rows = array_offsets(&traces,0)?;
+    let slots = array_offsets(&plan,field(&plan,0,b"receipts"))?;
+    if goals.len() != 16 || entries.len() != 16 || slots.len() != 16 || rows.len() != 16 { return None; }
+    statements(&job,&inventory,&definitions)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..16usize {
+        if i >= goals.len() || i >= entries.len() || i >= slots.len() || i >= rows.len() { return None; }
+        let goal = encoded(&inventory,goals[i])?;
+        let slot = encoded(&plan,slots[i])?;
+        let trace = encoded(&traces,rows[i])?;
+        packet(&job,i,&base,&goal,&definitions,&slot,&trace)?;
+        let reference = string(&header,field(&header,entries[i],b"evidence"))?;
+        let raw = std::makoto_digest::load_v1(b"evidence",&evidence,&reference,4194304)?;
+        let name = indexed(i,b".receipt")?;
+        save(&job,&name,&raw)?;
+        if i > 0 { put(&mut out,b","); }
+        let id = select_fields(&goal,0,b"[\"id\",\"digest\"]")?;
+        put(&mut out,&id);
+    }
+    put(&mut out,b"]");
+    let table = finish(out)?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"manifest",&header,false)?;
+    add(&mut fields,b"expected",&expected,true)?;
+    add(&mut fields,b"verification",&verification,false)?;
+    add(&mut fields,b"lock",&lock,false)?;
+    add(&mut fields,b"package",&package,true)?;
+    add(&mut fields,b"module",&source,true)?;
+    add(&mut fields,b"core",&core,true)?;
+    add(&mut fields,b"files",&keys,false)?;
+    add(&mut fields,b"goals",&table,false)?;
+    save(&job,b"base",&base)?;
+    sorted(&fields)
+}
+
+pub fn direct(trace: &[u8]) -> Option<Vec<u8>> {
+    if trace.len() == 0 { return None; }
+    let branches = array_offsets(&trace,field(&trace,0,b"branches"))?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..branches.len() {
+        if i >= branches.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        let matrix = std::json_matrix::decimal_strings(&trace,branches[i])?;
+        put(&mut out,&matrix);
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn requests(job: &[u8], count: usize, matrices: &[u8], calls: &[u8], cert: &[u8])
+    -> Option<usize> uses alloc,fs {
+    let ms = array_offsets(&matrices,0)?;
+    let cs = array_offsets(&calls,0)?;
+    let ws = array_offsets(&cert,field(&cert,0,b"weights"))?;
+    if ms.len() == 0 || ms.len() != cs.len() || ms.len() != ws.len() || ms.len() > 18 || count > 18-ms.len() { return None; }
+    for i in 0usize..ms.len() {
+        if i >= ms.len() || i >= ws.len() || i >= cs.len() || count > usize::MAX-i { return None; }
+        let mut fields: Vec<u8> = vec_new();
+        add_value(&mut fields,b"rows",&matrices,ms[i])?;
+        add_value(&mut fields,b"weights",&cert,ws[i])?;
+        let body = sorted(&fields)?;
+        let key = indexed(count+i,b".matrix")?;
+        save(&job,&key,&body)?;
+        let expected = encoded(&calls,cs[i])?;
+        let name = indexed(count+i,b".expected")?;
+        save(&job,&name,&expected)?;
+    }
+    if count > usize::MAX-ms.len() { return None; }
+    Some(count+ms.len())
+}
+
+pub fn assemble(job: &[u8]) -> Option<Vec<u8>> {
+    if job.len() == 0 { return None; }
+    let mut out = writer();
+    let base = read(&job,b"base")?;
+    let escaped = std::json_string::encode(&base)?;
+    put(&mut out,b"{\"base\":");
+    put(&mut out,&escaped);
+    put(&mut out,b",\"rows\":[");
+    let mut count = 0usize;
+    for i in 0usize..16usize {
+        let name = indexed(i,b".packet")?;
+        let record = doc(&job,&name,true)?;
+        let name = indexed(i,b".receipt")?;
+        let cert = doc(&job,&name,true)?;
+        let calls = encoded(&record,field(&record,field(&record,0,b"trace"),b"calls"))?;
+        let slot = field(&record,0,b"slot");
+        let matrices = if field(&record,slot,b"prepared") < record.len() {
+            let name = indexed(i,b".projected")?;
+            doc(&job,&name,false)?
+        } else {
+            let trace = encoded(&record,field(&record,0,b"trace"))?;
+            direct(&trace)?
+        };
+        count = requests(&job,count,&matrices,&calls,&cert)?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"{\"calls\":");
+        put(&mut out,&calls);
+        put(&mut out,b",\"cert\":");
+        put(&mut out,&cert);
+        put(&mut out,b",\"data\":\"");
+        hex_bytes(&mut out,&cert,false);
+        put(&mut out,b"\",\"goal\":");
+        put_json(&mut out,&record,field(&record,0,b"goal"))?;
+        put(&mut out,b",\"matrices\":");
+        put(&mut out,&matrices);
+        put(&mut out,b"}");
+    }
+    if count != 18 { return None; }
+    put(&mut out,b"]}");
+    finish(out)
+}
+
+// The two direct controls in Flat are deliberately outside the length
+// selector. Check their original, uncollapsed matrices and host calls.
+fn direct_control(goal: &[u8], trace: &[u8], cert: &[u8], defs: &[u8]) -> Option<()> uses alloc {
+    let g = field(&trace,0,b"goal");
+    let dag = item(&trace,field(&trace,0,b"dags"),0);
+    let actual = string(&trace,field(&trace,0,b"definitions"))?;
+    if !equal(&actual,&defs) ||
+       !std::json::is_value(&trace,field(&trace,0,b"selector"),b"\"direct\"") ||
+       !std::json::is_value(&cert,field(&cert,0,b"translation"),b"\"direct\"") ||
+       !std::json_value::same_encoded(&trace,field(&trace,0,b"weights"),&cert,field(&cert,0,b"weights")) ||
+       !std::json_value::same_encoded(&trace,field(&trace,0,b"branches"),&trace,field(&trace,dag,b"branches")) ||
+       !std::json_value::same_encoded(&trace,field(&trace,0,b"statement"),&trace,field(&trace,g,b"statement")) ||
+       !std::json_value::same_encoded(&trace,field(&trace,0,b"statement"),&goal,field(&goal,0,b"statement")) {
+        return None;
+    }
+    let binders = array_offsets(&trace,field(&trace,g,b"binders"))?;
+    let names = array_offsets(&goal,field(&goal,0,b"binders"))?;
+    if names.len() != binders.len() { return None; }
+    for i in 0usize..names.len() {
+        if i >= names.len() || i >= binders.len() { return None; }
+        if !std::json_value::same_encoded(&trace,item(&trace,binders[i],0),&goal,names[i]) { return None; }
+    }
+    Some(())
+}
+
+fn same_claim(goal: &[u8], trace: &[u8], cert: &[u8]) -> bool {
+    std::json_value::same_encoded(&trace,field(&trace,0,b"id"),&goal,field(&goal,0,b"id")) &&
+    std::json_value::same_encoded(&trace,field(&trace,0,b"id"),&cert,field(&cert,0,b"id")) &&
+    std::json_value::same_encoded(&trace,field(&trace,0,b"digest"),&goal,field(&goal,0,b"digest")) &&
+    std::json_value::same_encoded(&trace,field(&trace,0,b"digest"),&cert,field(&cert,0,b"goal"))
+}
+
+pub fn samples(job: &[u8], saved: &[u8], plan: &[u8], name: &[u8]) -> Option<Vec<u8>> {
+    if job.len() == 0 || saved.len() == 0 || plan.len() == 0 { return None; }
+    let flat = equal(&name,b"Flat");
+    let forward = equal(&name,b"Forward");
+    let single = equal(&name,b"Single");
+    if !flat && !forward && !single && !equal(&name,b"Pair") && !equal(&name,b"Deep") { return None; }
+    let total = if single { 1usize } else { 3usize };
+    let observed = doc(&job,b"observed",true)?;
+    let kernel = doc(&job,b"expected-kernel",true)?;
+    let manifest = doc(&saved,b"arith.ofuda",true)?;
+    let inventory = doc(&saved,b"inventory.json",true)?;
+    let definitions = read(&saved,b"definitions.txt")?;
+    let evidence = path(&saved,b"arith.evidence")?;
+    let base = string(&manifest,field(&manifest,0,b"base"))?;
+    let entries = array_offsets(&manifest,field(&manifest,0,b"obligations"))?;
+    let goals = array_offsets(&inventory,field(&inventory,0,b"goals"))?;
+    let rows = array_offsets(&observed,0)?;
+    if entries.len() != total || goals.len() != total || rows.len() != total { return None; }
+    let slots = field(&plan,0,b"receipts");
+    let mut selectors = writer();
+    put(&mut selectors,b"[");
+    let mut n = 0usize;
+    for i in 0usize..total {
+        if i >= goals.len() || i >= entries.len() || i >= rows.len() { return None; }
+        let goal = encoded(&inventory,goals[i])?;
+        let trace = encoded(&observed,rows[i])?;
+        let reference = string(&manifest,field(&manifest,entries[i],b"evidence"))?;
+        let cert = std::makoto_digest::load_v1(b"evidence",&evidence,&reference,4194304)?;
+        if !same_claim(&goal,&trace,&cert) ||
+           !std::json_value::same_encoded(&trace,field(&trace,0,b"kernel"),&kernel,0) { return None; }
+        let matrices = direct(&trace)?;
+        if flat && i > 0 {
+            direct_control(&goal,&trace,&cert,&definitions)?;
+        } else {
+            if !equal(&matrices,b"[[[-1]]]") || !std::json::is_value(&cert,field(&cert,0,b"weights"),b"[[1]]") {
+                return None;
+            }
+            let slot = if forward && i == 2 { 11usize } else { 3usize };
+            let recipe = encoded(&plan,item(&plan,slots,slot))?;
+            packet(&job,i,&base,&goal,&definitions,&recipe,&trace)?;
+            let receipt = indexed(i,b".receipt")?;
+            save(&job,&receipt,&cert)?;
+        }
+        let calls = encoded(&trace,field(&trace,0,b"calls"))?;
+        n = requests(&job,n,&matrices,&calls,&cert)?;
+        if i != 0 { put(&mut selectors,b","); }
+        put(&mut selectors,b"[");
+        put_json(&mut selectors,&goal,field(&goal,0,b"id"))?;
+        put(&mut selectors,b",");
+        put_json(&mut selectors,&cert,field(&cert,0,b"translation"))?;
+        put(&mut selectors,b"]");
+    }
+    put(&mut selectors,b"]");
+    let digits = std::decimal::digits(n as u64)?;
+    save(&job,b"calls",&digits)?;
+    finish(selectors)
+}

@@ -76,6 +76,7 @@ bash audit/NativeProof/lowering.sh countdown_occurrences
 bash audit/NativeProof/lowering.sh source_assumptions --mutations
 bash audit/NativeProof/lowering.sh carrier_defaults --mutations --declarations
 bash audit/NativeProof/lowering.sh assumption_ledger --mutations --compiled
+bash audit/NativeProof/loop_cut.sh --mutations
 ```
 
 The [Core inventory](src/carriers.mkt) also scans files that are absent from
@@ -85,5 +86,7 @@ implementations against the same Cargo artifacts as the original.
 The [default declaration checks](src/declarations.mkt) first check the four
 emitted Lean modules. Each of eight changes must elaborate before its
 consumer rejects it. Historical generated comments are retained so existing
-Lean files compare byte for byte. The small `assumption_ledger.py` helper
-remains for the separately sealed loop-cut recording.
+Lean files compare byte for byte. The [loop inventory](../lowering/loop_cut.json)
+uses the same reader for declarations, scoped methods and entire modules.
+The [loop initialization check](../LOOP-INITIALIZATION.md) also verifies
+the originally sealed recording.

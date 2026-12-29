@@ -90,6 +90,16 @@ call targets, guards, loop assertions, jumps and scalar operators.
 
 From the repository root, the archived comparison reconstructs source
 hashes, parent evidence, observer inputs and controls without Lean.
+Set `KAMOTSU` to a compiler from this checkout. The
+[proof driver](../../../native/s1_counter_proof) regenerates the audit,
+dependency walk and source inventory. The
+[Makoto reader](../../../native/s1_counter/README.md) decodes the
+compressed traces and recreates all 59 Core edits. The report also
+identifies the original reader at revision
+`75826d8bebaf4d58fb26e4975809433e58be82864cdcf63fac33b1cf3953cb5f`.
+The comparison reads that blob as data with `git show`. In an exported
+tree, set `S1_HISTORICAL_SOURCE` to an export of that revision containing
+`formal/lean/audit/S1/counter_inputs.py`.
 
 ```sh
 e=target/services-02
@@ -102,7 +112,7 @@ set -- --bundle "$e/qualification-sail-20261221/s1" \
   --dispatch "$e/qualification-dispatch-20261221/s1" \
   --aggregates "$e/qualification-concrete-20261222/core" \
   --recognized "$e/qualification-retry-20261221/recognized-release"
-python3.12 -OBS formal/lean/audit/S1/counter.py "$@" \
+bash formal/lean/audit/S1/counter.sh "$@" \
   --archive "$e/qualification-concrete-20261222/core-counters"
 ```
 
@@ -115,7 +125,7 @@ checked aggregate tree.
 
 ```sh
 work=$(mktemp -d)
-python3.12 -OBS formal/lean/audit/S1/counter.py "$@" \
+bash formal/lean/audit/S1/counter.sh "$@" \
   --jobs 2 --work "$work/replay"
 ```
 

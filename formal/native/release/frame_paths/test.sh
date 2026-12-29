@@ -113,3 +113,113 @@ shasum -a 256 -c <<'END'
 46e165439f1413a7b4e51ffe1d407dbea169aeced38fe72e76e5fe0077537b65  ClosedFrameLoans.lean
 0a0542acd44e74ea6d84495af1cd8883c6e98923c53915df4b0b8263fc873ef0  sites
 END
+
+# Model two word reads and the recorded equality control. This short
+# sequence tests projection only. The real run also checks wordSite,
+# defaultTarget, maxBranch and fastReader in Lean.
+echo '0280a05201000014' | xxd -r -p > default
+echo '000000000b000094000000000900000008000094' | xxd -r -p > bounded
+echo 'c0035fd6' | xxd -r -p > word
+echo 'header model' > model
+jq -cn '{
+    entries:[["inspect_header",0,8,7],["inspect_header_bounded",1,16,6],["read_word",2,64,1]],
+    seen:[0,1,2,3,4],calls:[[1,23],[4,31]],guards:2,
+    control:{pc:28,word:9,replacement:3,returned_tags:[1,0],size:3,maximum:3},
+    binders:"(x : Bool)",lines:[["v0","Bool","false"],["v1","Bool","x"]],conclusion:"v1"
+}' > stream
+reader() {
+    "$exe" bounded "$1" bounded default word model "$here/Bounded.lean.inc" \
+        "$here/Finishes.lean.inc" "$here/Refines.lean.inc"
+}
+reader stream > packet
+jq -e '.[2].helper_calls == [[20,23],[32,31]] and .[2].reachable_header_words == 5' packet >/dev/null
+jq -jr '.[0]' packet > Refines.lean
+jq -jr '.[1]' packet > Bounded.lean
+for change in '.seen|=.[1:]' '.calls[0][1]=31' '.calls[1][0]=3' '.entries[2][2]=68' \
+              '.entries[1][2]=20' '.control.word=3' '.control.returned_tags=[1,1]' \
+              '.control.maximum=4' '.lines[1][2]="v2"' '.conclusion="v7"'; do
+    jq "$change" stream > changed
+    reject reader changed
+done
+shasum -a 256 -c <<'END'
+83e009ddf4ae0e03e2fd241636686d14187b12874a45d77d518a4afeda8ba572  Refines.lean
+c06f6692a2bc9ea84794834f332f77d43a7736a192caf527923a87940e451b60  Bounded.lean
+END
+
+# A non-streaming layout has nine internal call sites. One header
+# transfer and a Darwin copy are absent from the observed paths.
+echo '1800009417000094170000941300009412000094f8ffff970f000094f8ffff97f0ffff970700009408000094' | xxd -r -p > public
+jq -cn '
+    def body($name;$start;$size;$sites):
+        {name:$name,start:$start,size:$size,sites:$sites,memory:[],seen:[]};
+    def site($pc;$name): [$pc,$name,64,[[-16,16]]];
+    {wrapper:0,entries:[[16,"write_header"],[32,"inspect_header"],[48,"seal_frame"],
+        [64,"open_frame"],[80,"write_frame"],[108,"read_word"],[112,"write_word"]],
+     imports:[[116,"_bzero"],[120,"_memmove"]],
+     bodies:[
+        (body("write_header";16;12;[site(20;"write_word")]) | .seen=[1,2] | .memory=[[24,116]]),
+        body("inspect_header";32;8;[site(32;"read_word"),site(36;"read_word")]),
+        body("seal_frame";48;8;[site(48;"write_header"),site(52;"write_word")]),
+        body("open_frame";64;4;[[64,"inspect_header",64,[[-48,32]]]]),
+        body("write_frame";80;12;[site(80;"write_header"),site(84;"write_word")])
+    ]}' > handoffs
+jq -cn '[range(0;6)|"statement \(.)\n"]' > claims
+echo 'audit' > audit
+handoff() {
+    "$exe" handoff "$1" "$2" claims "$here/Forwarded.lean.inc" model "$here/Calls.lean.inc" audit
+}
+handoff handoffs public > packet
+jq -e '.[0] == null and (.[1]|length) == 6 and (.[2]|length) == 9 and
+    .[2][0].outcome == "unreachable on header domain" and
+    .[3][0].outcome == "domain proved" and .[3][1].outcome == "unreachable on frame domain"' packet >/dev/null
+jq -cS . packet > ordinary.json
+cat default public > extended
+jq '.wrapper=8 | .entries[1][1]="inspect_header_bounded" | .entries+=[[24,"inspect_header"]] |
+    .bodies[1].name="inspect_header_bounded" | .bodies[3].sites[0][1]="inspect_header_bounded"' handoffs > expanded
+handoff expanded extended > packet
+jq -e '(.[2]|length) == 10 and .[2][0].forwarded_registers == [0,1,8]' packet >/dev/null
+jq -cS . packet > extended.json
+for change in '.bodies[0].seen=[0,1,2]' '.bodies[0].memory=[]' '.bodies[4].seen=[2]' \
+              '.bodies[1].sites|=.[1:]' '.bodies[0].sites[0][3]+=[[-24,16]]' \
+              '.bodies[3].sites[0][3][0][0]=-80' '.bodies|=reverse' '.wrapper=8'; do
+    jq "$change" handoffs > changed
+    reject handoff changed public
+done
+shasum -a 256 -c <<'END'
+781b45c7de2ea6ffaa81afedf8480678d5260e078dc46989e6bdf3aaeafc7ed9  ordinary.json
+230a4ec3fde8d9a21aed95f9a89874c5da0b6b2fe1b4374d7ab11bba0f1b5484  extended.json
+END
+
+# One path visits all three callees. A second path returns immediately.
+echo '81000054f5ffff97f8ffff97f1ffff97c0035fd6' | xxd -r -p > body
+jq -cn '{
+    name:"seal_frame",start:64,targets:[[16,"write_word"],[24,"crc"],[40,"write_header"]],
+    args:"out n",bind:"(out n : BitVec 64)",domain:"v1",offset:"v2",size:"n",
+    lines:[["v0","Bool","false"],["v1","Bool","true"],["v2","BitVec 64","out"]],
+    paths:[[[[64,false]],[[64,"v1"]],"v1",[[68,24],[72,40],[76,16]],5],
+           [[[64,true]],[[64,"v1"]],"v1",[],2]]
+}' > seal
+jq '.name="write_frame"' seal > "write"
+echo 'writer model' > trace
+writers() {
+    "$exe" writers "$1" "$2" "$here/Partition.lean.inc" "$here/NativeWriter.lean.inc" \
+        "$here/Done.lean.inc" "$here/ApplyHeader.lean.inc" audit trace
+}
+for name in write seal; do
+    writers "$name" body > packet
+    jq -e '(.[0] | contains("let v0") | not) and
+           (.[1] | contains("fixedWalk1")) and .[2][1].calls == [] and
+           .[2][0].calls == [[68,24],[72,40],[76,16]]' packet >/dev/null
+    jq -cS . packet > "$name.json"
+done
+for change in '.targets|=reverse' '.paths[1][1][0][0]=68' '.paths[0][3]|=.[1:]' \
+              '.paths[0][3][0][1]=16' '.paths[0][4]=0' '.size="v3"' \
+              '.paths[1][0][0][1]=1' '.name="read_frame"'; do
+    jq "$change" seal > changed
+    reject writers changed body
+done
+reject writers seal code
+shasum -a 256 -c <<'END'
+d63296b365bfa87608e08393544880d198f7ce0e38d22beaf123b387baf07da7  write.json
+9ddf843842e6a59030ab907b1951878cf673d728483f11514b1fde8440d8b625  seal.json
+END

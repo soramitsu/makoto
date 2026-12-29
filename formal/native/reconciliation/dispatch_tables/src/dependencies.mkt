@@ -1,0 +1,95 @@
+use std::byte_index::Key;
+use std::byte_index::lookup;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::json_object::index;
+use std::json_value::string;
+
+fn name(text: &[u8]) -> bool {
+    if text.len() == 0 { return false; }
+    for i in 0usize..text.len() {
+        let c = text[i];
+        if c != 95 && c != 46 && !(c >= 48 && c <= 57) && !(c >= 65 && c <= 90) &&
+           !(c >= 97 && c <= 122) { return false; }
+    }
+    true
+}
+
+fn imports(text: &[u8], names: &[u8], labels: &[Key], vertex: usize,
+           edges: &mut Vec<[usize;2]>) -> Option<()> uses alloc {
+    let mut targets: Vec<usize> = vec_new();
+    let mut p = 0usize;
+    while p < text.len()
+        decreases text.len()-p
+    {
+        let line = std::byte_fields::line(&text,p)?;
+        let a = line.start;
+        let b = line.end;
+        if a > b || b > text.len() || line.next <= p { return None; }
+        p = line.next;
+        if b-a <= 7 || !starts_with(&text[a..b],b"import ") ||
+           !name(&text[a+7..b]) || equal(&text[a+7..b],b"Std") ||
+           equal(&text[a+7..b],b"Lean.Elab.Tactic.Basic") { continue; }
+        let child = match lookup(&names,&labels,&text[a+7..b]) {
+            Some(k) => k,
+            None => labels.len(),
+        };
+        let ok = vec_try_reserve(&mut targets,1);
+        if !ok { return None; }
+        vec_push(&mut targets,child);
+    }
+    for i in 0usize..targets.len() {
+        if i >= targets.len() { return None; }
+        let child = targets[targets.len()-1-i];
+        let ok = vec_try_reserve(&mut edges,1);
+        if !ok { return None; }
+        vec_push(&mut edges,[vertex,child]);
+    }
+    Some(())
+}
+
+pub fn closure(files: &[u8], root: &[u8]) -> Option<Vec<u8>> {
+    let table = index(&files,0)?;
+    let mut labels: Vec<Key> = vec_new();
+    for i in 0usize..table.keys.len() {
+        if i >= table.keys.len() { return None; }
+        let a = table.keys[i].start;
+        let b = table.keys[i].end;
+        if a > b || b > table.names.len() { return None; }
+        let ok = vec_try_reserve(&mut labels,1);
+        if !ok { return None; }
+        vec_push(&mut labels,Key { start:a, end:b, value:i });
+    }
+    let entry = lookup(&table.names,&labels,&root)?;
+    let mut edges: Vec<[usize;2]> = vec_new();
+    for i in 0usize..table.keys.len() {
+        if i >= table.keys.len() { return None; }
+        let src = string(&files,table.keys[i].value)?;
+        imports(&src,&table.names,&labels,i,&mut edges)?;
+    }
+    // A missing import targets the extra vertex. Reaching it is an error.
+    if labels.len() == usize::MAX { return None; }
+    let roots = [entry];
+    let order = std::graph::preorder(labels.len()+1,&edges,&roots)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..order.len() {
+        if i >= order.len() || order[i] >= labels.len() { return None; }
+        let k = order[i];
+        let a = labels[k].start;
+        let b = labels[k].end;
+        if a > b || b > table.names.len() || !std::lean_tokens::identifier(&table.names[a..b],true) {
+            return None;
+        }
+        let encoded = std::json_string::encode(&table.names[a..b])?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,&encoded);
+    }
+    put(&mut out,b"]");
+    let data = finish(out)?;
+    if data.len() <= 2 { return None; }
+    Some(data)
+}

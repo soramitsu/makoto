@@ -1,0 +1,166 @@
+use std::bytes::equal;
+use std::bytes::copy;
+use std::bytes::starts_with;
+use std::json::item;
+use std::json::field;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_fields::split_ranges;
+
+pub fn shape(args: &[u8], at: usize) -> Option<Vec<u8>> {
+    if at >= args.len() { return None; }
+    let parts = array_offsets(&args,at)?;
+    let text = std::json_array::join_strings(&args,at,b", ")?;
+    if parts.len() == 1 { return Some(text); }
+    std::template::render_one(b"(@0@)",&text)
+}
+
+fn distinct(doc: &[u8], parts: &[usize]) -> Option<bool> uses alloc {
+    let mut seen = pool();
+    for i in 0usize..parts.len() {
+        if i >= parts.len() { return None; }
+        let name = string(&doc,parts[i])?;
+        let pos = intern(&mut seen,&name)?;
+        if pos != i { return Some(false); }
+    }
+    Some(true)
+}
+
+fn slices(row: &[u8], a: &[usize], b: &[usize], s: &[usize], c: &[usize]) -> Option<bool> uses alloc {
+    for i in 0usize..a.len() {
+        if i >= a.len() || i >= b.len() || i >= s.len() || i >= c.len() { return None; }
+        if std::json::count(&row,s[i])? != 2 || std::json::count(&row,b[i])? != 2 ||
+           !std::json_value::same(&row,a[i],s[i]) || !std::json_value::same(&row,s[i],c[i]) {
+            return Some(false);
+        }
+        let low = unsigned(&row,item(&row,s[i],0))?;
+        let width = unsigned(&row,item(&row,s[i],1))?;
+        let high = unsigned(&row,item(&row,b[i],0))?;
+        let shift = unsigned(&row,item(&row,b[i],1))?;
+        if shift != low || high > 64 || width != 64-high { return Some(false); }
+    }
+    Some(true)
+}
+
+fn unit(row: &[u8], c: usize, signature: &[u8], prototype: &[u8],
+        definition: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let args = field(&row,c,b"args");
+    if !equal(&signature,b"unit -> unit") || !equal(&prototype,b"unit") ||
+       std::json::count(&row,args)? != 1 || !std::json::is_value(&row,item(&row,args,0),b"\"UNIT\"") {
+        return copy(b"unit signature or actual");
+    }
+    let dummy = std::byte_pattern::search(&definition,b"unit zgsz3@d@",0)?;
+    if dummy.start != 0 || dummy.end != definition.len() || definition.len() <= 5 {
+        return copy(b"unit C formal");
+    }
+    std::template::render_one(b"[[],\"@0@\"]",&definition[5..definition.len()])
+}
+
+fn types(row: &[u8], fields: &[usize], limit: u64) -> Option<[Vec<u8>;2]> uses alloc {
+    let mut sig = writer();
+    let mut prototype = writer();
+    if fields.len() != 1 { put(&mut sig,b"("); }
+    for i in 0usize..fields.len() {
+        if i >= fields.len() { return None; }
+        let low = unsigned(&row,item(&row,fields[i],0))?;
+        let n = unsigned(&row,item(&row,fields[i],1))?;
+        if n == 0 || n > 26 || n > limit || low > limit-n { return None; }
+        if i != 0 { put(&mut sig,b", "); put(&mut prototype,b", "); }
+        put(&mut sig,b"bits(");
+        number(&mut sig,n);
+        put(&mut sig,b")");
+        put(&mut prototype,b"uint64_t");
+    }
+    if fields.len() != 1 { put(&mut sig,b")"); }
+    put(&mut sig,b" -> unit");
+    Some([finish(sig)?,finish(prototype)?])
+}
+
+fn vector(row: &[u8], args: &[usize], fields: &[usize], definition: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let params = split_ranges(&definition,b", ")?;
+    if params.len() != args.len() { return copy(b"C definition types"); }
+    let mut out = writer();
+    put(&mut out,b"[[");
+    let mut reordered = false;
+    for i in 0usize..params.len() {
+        if i >= params.len() || i >= fields.len() || i >= args.len() { return None; }
+        let a = params[i].start;
+        let b = params[i].end;
+        if a > b || b > definition.len() || b-a <= 10 ||
+           !starts_with(&definition[a..b],b"uint64_t z") { return copy(b"C definition types"); }
+        let ident = std::byte_fields::identifier(&definition,a+9)?;
+        if ident.start != a+9 || ident.end != b { return copy(b"C definition types"); }
+        let name = string(&row,args[i])?;
+        let c = reader::encode(&name)?;
+        if !equal(&c,&definition[a+9..b]) { reordered = true; }
+        let width = unsigned(&row,item(&row,fields[i],1))?;
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,b"[\"");
+        put(&mut out,&name);
+        put(&mut out,b"\",\"");
+        put(&mut out,&c);
+        put(&mut out,b"\",");
+        number(&mut out,width);
+        put(&mut out,b"]");
+    }
+    if reordered { return copy(b"C formal order"); }
+    put(&mut out,b"],null]");
+    finish(out)
+}
+
+pub fn bind(row: &[u8]) -> Option<Vec<u8>> {
+    if row.len() == 0 { return None; }
+    let seq = array_offsets(&row,0)?;
+    if seq.len() != 5 { return None; }
+    let group = string(&row,seq[0])?;
+    let a = seq[1];
+    let b = seq[2];
+    let s = seq[3];
+    let c = seq[4];
+    let expected = string(&row,field(&row,s,b"group"))?;
+    let name = string(&row,field(&row,s,b"name"))?;
+    let target = reader::encode(&name)?;
+    let tag = unsigned(&row,field(&row,s,b"tag"))?;
+    for i in 1usize..3usize {
+        if i >= seq.len() { return None; }
+        let actual = string(&row,field(&row,seq[i],b"target"))?;
+        if !equal(&expected,&group) || !equal(&actual,&target) ||
+           unsigned(&row,field(&row,seq[i],b"tag"))? != tag {
+            return copy(b"different decoder identity");
+        }
+    }
+    let x = array_offsets(&row,field(&row,a,b"fields"))?;
+    let y = array_offsets(&row,field(&row,b,b"fields"))?;
+    let z = array_offsets(&row,field(&row,s,b"slices"))?;
+    let w = array_offsets(&row,field(&row,c,b"slices"))?;
+    let args = field(&row,s,b"args");
+    let source = array_offsets(&row,args)?;
+    let locals = array_offsets(&row,field(&row,c,b"args"))?;
+    let n = x.len();
+    if n != y.len() || n != z.len() || n != w.len() || n != source.len() ||
+       !distinct(&row,&source)? || !distinct(&row,&locals)? { return copy(b"arity or alias"); }
+    if !slices(&row,&x,&y,&z,&w)? { return copy(b"changed source or C argument slice"); }
+    let pattern = string(&row,field(&row,s,b"pattern"))?;
+    let params = shape(&row,args)?;
+    if !equal(&params,&pattern) { return copy(b"Sail formal order"); }
+    let signature = string(&row,field(&row,s,b"signature"))?;
+    let prototype = string(&row,field(&row,c,b"prototype"))?;
+    let definition = string(&row,field(&row,c,b"definition"))?;
+    if n == 0 { return unit(&row,c,&signature,&prototype,&definition); }
+    if n > 12 || n != locals.len() { return copy(b"non-unit arity"); }
+    let limit = if equal(&group,b"T16") { 16u64 } else { 32u64 };
+    let names = match types(&row,&z,limit) {
+        Some(v) => v,
+        None => { return copy(b"invalid operand width"); },
+    };
+    if !equal(&names[0],&signature) { return copy(b"Sail formal types"); }
+    if !equal(&names[1],&prototype) { return copy(b"C prototype types"); }
+    vector(&row,&source,&z,&definition)
+}

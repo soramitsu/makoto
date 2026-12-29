@@ -78,7 +78,7 @@ values. It also replayed each inner writeback in reverse order.
 
 ## Reproduction
 
-Use Lean and `leanchecker` 4.30.0 on `PATH`, Python 3.12 and Kamotsu
+Use Lean and `leanchecker` 4.30.0 on `PATH`, Bash and Kamotsu
 from this checkout. Set `packet` to the extracted
 `qualification-sail-20261221` directory and `artifacts` to the directory
 containing `combined`, `rebase`, `weights` and `inner`. The first command
@@ -89,10 +89,10 @@ second checks the entire import closure in a new directory.
 s1=formal/lean/audit/S1
 work=$(mktemp -d)
 if [ "$(uname)" = Darwin ]; then ulimit -S -s 32768; fi
-python3.12 -OB "$s1/loan_counter_rebase.py" --stage inner --bundle "$packet/s1" \
+bash "$s1/loan_counter_rebase.sh" --stage inner --bundle "$packet/s1" \
   --combined "$artifacts/combined" --rebase-observed "$artifacts/rebase/observed.json.gz" \
   --observed "$artifacts/weights/observed.json.gz" --check-report "$artifacts/inner/report.json"
-python3.12 -OB "$s1/loan_counter_rebase.py" --stage inner --bundle "$packet/s1" \
+bash "$s1/loan_counter_rebase.sh" --stage inner --bundle "$packet/s1" \
   --combined "$artifacts/combined" --rebase-observed "$artifacts/rebase/observed.json.gz" \
   --observed "$artifacts/weights/observed.json.gz" --report "$work/report.json"
 cmp "$work/report.json" "$artifacts/inner/report.json"

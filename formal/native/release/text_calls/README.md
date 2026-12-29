@@ -1,6 +1,6 @@
 # Linked Text memory calls
 
-The [Text observer](../utf8_progress.py) reads the three Text functions,
+The [Text observer](../../utf8.py) reads the three Text functions,
 the public UTF-8 wrapper, and the SIMD validator, word scanner and block
 helper from the linked image. It also supplies the Flow stack depths.
 Makoto follows calls and external tail branches from the four roots,
@@ -26,7 +26,7 @@ confirms Lean rejects a change to the assignment count register.
 
 ```sh
 TEXT_CALLS_CHECK_LEAN=1 formal/native/release/text_calls/test.sh
-python3 -B formal/native/release/utf8_progress.py --mode imports \
+sh formal/native/release/utf8_progress.sh --mode imports \
     --image "$IMAGE" --core "$CORE" --out "$work/text-calls"
 ```
 

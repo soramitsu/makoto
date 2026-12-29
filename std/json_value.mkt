@@ -1,5 +1,7 @@
 use std::decimal::parse_u64;
+use std::decimal::parse_i64;
 use std::decimal::parse_u128;
+use std::decimal::canonical_i128;
 use std::bytes::equal;
 use std::json::end;
 use std::json::is_value;
@@ -8,16 +10,36 @@ use std::json::item;
 use std::json::member;
 use std::json_string::decode;
 
+pub fn encoded(doc: &[u8], pos: usize) -> Option<Vec<u8>> {
+    let limit = end(&doc,pos);
+    if pos >= limit || limit > doc.len() { return None; }
+    std::bytes::copy(&doc[pos..limit])
+}
+
 pub fn unsigned(doc: &[u8], pos: usize) -> Option<u64> {
     let limit = end(&doc, pos);
     if pos >= limit || limit > doc.len() { return None; }
     parse_u64(&doc[pos..limit])
 }
 
+pub fn signed(doc: &[u8], pos: usize) -> Option<i64> {
+    let limit = end(&doc, pos);
+    if pos >= limit || limit > doc.len() { return None; }
+    parse_i64(&doc[pos..limit])
+}
+
 pub fn unsigned128(doc: &[u8], pos: usize) -> Option<u128> {
     let limit = end(&doc, pos);
     if pos >= limit || limit > doc.len() { return None; }
     parse_u128(&doc[pos..limit])
+}
+
+pub fn signed128(doc: &[u8], pos: usize) -> Option<i128> {
+    let limit = end(&doc, pos);
+    if pos >= limit || limit > doc.len() { return None; }
+    // JSON permits negative zero. Match signed() for this spelling.
+    if limit - pos == 2 && doc[pos] == 45 && doc[limit-1] == 48 { return Some(0); }
+    canonical_i128(&doc[pos..limit])
 }
 
 pub fn string(doc: &[u8], pos: usize) -> Option<Vec<u8>> {
@@ -40,6 +62,25 @@ pub fn array_offsets(doc: &[u8], pos: usize) -> Option<Vec<usize>> {
         if !ok { return None; }
         vec_push(&mut offsets, i);
         i = entry.next;
+        if offsets.len() > i { return None; }
+    }
+    None
+}
+
+pub fn member_offsets(doc: &[u8], pos: usize) -> Option<Vec<Member>> {
+    if pos >= doc.len() || doc[pos] != 123 { return None; }
+    let mut offsets: Vec<Member> = vec_new();
+    let mut i = pos + 1;
+    while i < doc.len()
+        invariant offsets.len() <= i
+        decreases doc.len() - i
+    {
+        if doc[i] == 125 { return Some(offsets); }
+        let entry = member(&doc, i)?;
+        let ok = vec_try_reserve(&mut offsets, 1);
+        if !ok { return None; }
+        i = entry.next;
+        vec_push(&mut offsets, entry);
         if offsets.len() > i { return None; }
     }
     None

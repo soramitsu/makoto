@@ -22,6 +22,21 @@ printf 'w\000P\000\000p\000A\002\000hep\000P\002\000x\nc\000P\000\000b\000A\001\
 printf '%s' '["Px\nAhe\n","AAPPA"]' >"$work/writes"
 "$SIMULATED_STREAMS" writes "$work/calls" >"$work/out"
 cmp "$work/writes" "$work/out"
+printf 'w\004P\000\000p\003A\002\000heo\003A\002\000hep\004P\002\000x\nc\004P\000\000b\003A\001\000\n' >"$work/observed"
+"$SIMULATED_STREAMS" normalize "$work/observed" >"$work/out"
+cmp "$work/calls" "$work/out"
+printf 'w\000P\000\000p\000A\001\000yp\000P\002\000y\nc\000P\000\000b\000A\001\000\n' >"$work/other"
+test "$("$SIMULATED_STREAMS" compare "$work/calls" "$work/other")" = 5
+printf 'o\003A\002\000h' >"$work/short"
+reject normalize "$work/short"
+for fragment in 'w\000R\000\000' 'a\000P\000\000' 'w\000P\000\000'; do
+    printf '%b' "$fragment" >"$work/short"
+    reject compare "$work/calls" "$work/short"
+done
+printf 'one\r\n\ntwo\n' >"$work/raw"
+test "$("$SIMULATED_STREAMS" lines "$work/raw")" = '["one","","two"]'
+printf '\377' >"$work/raw"
+reject lines "$work/raw"
 printf 'p\000A\002\000he' >"$work/calls"
 reject writes "$work/calls"
 grep -Fqx 'pending output after final flush' "$work/err"
@@ -39,4 +54,4 @@ reject summary "$work/bad" "$work/data"
 printf '%s' "${plan%\"markers\"*}"'"markers":[2,1]}' >"$work/bad"
 reject summary "$work/bad" "$work/data"
 grep -Fqx 'wrong simulated markers' "$work/err"
-echo 'Matched byte and line order and coverage. Rejected four malformed or changed inputs.'
+echo 'Matched primitive, byte and line order and coverage. Rejected nine malformed or changed inputs.'

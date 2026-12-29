@@ -1,0 +1,1322 @@
+mod replay;
+mod direct;
+mod direct_replay;
+mod joined;
+use std::json::item;
+use std::json::count;
+use std::json::is_value;
+use std::json_object::checked;
+use std::json_value::same_encoded;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::concat;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::decimal_bytes;
+use std::byte_writer::decimal_chunks;
+use std::byte_writer::finish;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::ordered;
+use std::byte_pool::entry;
+use std::json::field;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_members::add;
+
+use std::json_string::encode;
+use std::json_text::compact;
+use std::decimal::digits;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::makoto_digest::v1;
+use std::makoto_digest::key;
+use std::template::render;
+
+fn load(dir: &[u8], name: &[u8]) -> Option<Vec<u8>> uses fs, alloc {
+    let path = match std::path::join(&dir,&name) { Ok(p) => p, Err(_) => { return None; }, };
+    match std::file_snapshot::read(&path,67108864) { Ok(v) => Some(v), Err(_) => None, }
+}
+
+fn fragment(templates: &[u8], file: &[u8], fields: &[Vec<u8>]) -> Option<Vec<u8>> uses fs, alloc {
+    let source = load(&templates,&file)?;
+    render(&source,&fields)
+}
+
+fn member(doc: &[u8], pos: usize, name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    string(&doc,field(&doc,pos,&name))
+}
+
+fn quote(text: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let scalars = std::utf8::scalars(&text)?;
+    for i in 0usize..scalars.len() {
+        if i >= scalars.len() { return None; }
+        if scalars[i] != 10 && !std::unicode::printable(scalars[i]) { return None; }
+    }
+    encode(&text)
+}
+
+fn digest(tagged: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let id = key(&tagged)?;
+    let bytes = std::hex::decode(&id)?;
+    let mut out = writer();
+    decimal_bytes(&mut out,&bytes,true);
+    finish(out)
+}
+
+fn chunks(data: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"List.flatten ");
+    decimal_chunks(&mut out,&data,96,true);
+    finish(out)
+}
+
+fn comma(out: &mut Writer, i: usize) uses alloc {
+    if i > 0 { put(&mut out,b", "); }
+}
+
+fn sequence(n: usize, before: &[u8], after: &[u8], list: bool) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    if list { put(&mut out,b"["); }
+    for i in 0usize..n {
+        if i > 0 {
+            if list { put(&mut out,b", "); } else { put(&mut out,b","); }
+        }
+        put(&mut out,&before);
+        number(&mut out,i as u64);
+        put(&mut out,&after);
+    }
+    if list { put(&mut out,b"]"); }
+    finish(out)
+}
+
+fn series(n: usize, before: &[u8], after: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    for i in 0usize..n {
+        put(&mut out,b"(Bool.and_eq_true _ _ |>.mpr ⟨");
+        put(&mut out,&before);
+        number(&mut out,i as u64);
+        put(&mut out,&after);
+        put(&mut out,b",");
+    }
+    put(&mut out,b"rfl");
+    for i in 0usize..n { put(&mut out,b"⟩)"); }
+    finish(out)
+}
+
+fn lines(text: &[u8], codepoints: bool) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[");
+    let mut pos = 0usize;
+    while pos < text.len() decreases text.len()-pos {
+        let span = std::byte_fields::line(&text,pos)?;
+        comma(&mut out,pos);
+        if codepoints {
+            let chars = std::utf8::scalars(&text[pos..span.next])?;
+            put(&mut out,b"List.map Char.ofNat [");
+            for i in 0usize..chars.len() {
+                if i >= chars.len() { return None; }
+                comma(&mut out,i);
+                number(&mut out,chars[i] as u64);
+            }
+            put(&mut out,b"]");
+        } else {
+            let value = quote(&text[pos..span.next])?;
+            put(&mut out,&value);
+        }
+        pos = span.next;
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+struct Labels {
+    definitions: Vec<u8>,
+    prelude: Vec<u8>,
+    build: Vec<u8>,
+}
+
+fn labels(doc: &[u8]) -> Option<Labels> uses alloc {
+    let tool = field(&doc,0,b"toolchain");
+    Some(Labels { definitions:member(&doc,0,b"definitions")?, prelude:member(&doc,tool,b"prelude")?,
+        build:member(&doc,tool,b"build")? })
+}
+
+// These payloads use the original statements in inventory order. Named
+// evidence files below have their own order, independent of this one.
+fn payload(fields: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let doc = std::template::render_one(b"{@0@}",&fields)?;
+    std::json_order::sorted_utf8(&doc)
+}
+
+fn base_frame(doc: &[u8], rows: &[usize], tags: &Labels) -> Option<Vec<u8>> uses alloc {
+    let mut goals = writer();
+    put(&mut goals,b"[");
+    for i in 0usize..rows.len() {
+        let id = member(&doc,rows[i],b"id")?;
+        let goal = member(&doc,rows[i],b"goal")?;
+        let a = encode(&id)?;
+        let b = encode(&goal)?;
+        if i != 0 { put(&mut goals,b","); }
+        put(&mut goals,b"["); put(&mut goals,&a); put(&mut goals,b","); put(&mut goals,&b); put(&mut goals,b"]");
+    }
+    put(&mut goals,b"]");
+    let ordered_goals = finish(goals)?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"definitions",&tags.definitions,true)?;
+    add(&mut fields,b"goals",&ordered_goals,false)?;
+    add(&mut fields,b"kernel",&tags.build,true)?;
+    add(&mut fields,b"prelude",&tags.prelude,true)?;
+    add(&mut fields,b"support",b"[]",false)?;
+    payload(&fields)
+}
+
+fn goal_frame(statement: &[u8], tags: &Labels) -> Option<Vec<u8>> uses alloc {
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"definitions",&tags.definitions,true)?;
+    add(&mut fields,b"prelude",&tags.prelude,true)?;
+    add(&mut fields,b"rules",b"2",false)?;
+    add(&mut fields,b"statement",&statement,true)?;
+    payload(&fields)
+}
+
+fn filenames(doc: &[u8], rows: &[usize]) -> Option<Pool> uses alloc {
+    let mut names = pool();
+    for i in 0usize..rows.len() {
+        let pin = member(&doc,rows[i],b"evidence")?;
+        let id = key(&pin)?;
+        let added = intern(&mut names,&id);
+        if added? != i { return None; }
+    }
+    Some(names)
+}
+
+fn originals(inv: &[u8], goals: &[usize]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..goals.len() {
+        let name = member(&inv,goals[i],b"id")?;
+        let text = member(&inv,goals[i],b"statement")?;
+        let a = quote(&name)?;
+        let b = quote(&text)?;
+        comma(&mut out,i);
+        put(&mut out,b"("); put(&mut out,&a); put(&mut out,b","); put(&mut out,&b); put(&mut out,b")");
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn boundary(config: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let fields = array_offsets(&config,field(&config,0,b"boundary"))?;
+    if fields.len() != 8 { return None; }
+    let mut out = writer();
+    for i in 0usize..fields.len() {
+        if i >= fields.len() { return None; }
+        let x = unsigned(&config,fields[i])?;
+        if x > 4294967295 { return None; }
+        if i != 0 { put(&mut out,b","); }
+        number(&mut out,x);
+    }
+    finish(out)
+}
+
+fn header(templates: &[u8], raw: &[u8], tags: &Labels, original: &[u8], prelude: &[u8], config: &[u8])
+    -> Option<Vec<u8>> uses fs, alloc
+{
+    let ledger = v1(b"ofuda",&raw)?;
+    let state = boundary(&config)?;
+    let alignment = member(&config,0,b"alignment")?;
+    let args = [digest(&tags.definitions)?,digest(&tags.prelude)?,digest(&tags.build)?,copy(&original)?,
+        chunks(&prelude)?,digest(&ledger)?,state,alignment];
+    fragment(&templates,b"Labels.lean.in",&args)
+}
+
+fn prove_goals(templates: &[u8], inv: &[u8], goals: &[usize], tags: &Labels) -> Option<Vec<u8>> uses alloc, fs {
+    let form = load(&templates,b"Statement.lean.in")?;
+    let mut out = writer();
+    for i in 0usize..goals.len() {
+        let text = member(&inv,goals[i],b"statement")?;
+        let payload = goal_frame(&text,&tags)?;
+        let args = [digits(i as u64)?,quote(&text)?,lines(&text,true)?,chunks(&payload)?];
+        let term = render(&form,&args)?;
+        put(&mut out,&term);
+    }
+    finish(out)
+}
+
+fn prove_files(templates: &[u8], names: &Pool) -> Option<Vec<u8>> uses fs, alloc {
+    let form = load(&templates,b"Evidence.lean.in")?;
+    let order = ordered(&names)?;
+    let mut out = writer();
+    for j in 0usize..order.len() {
+        if j >= order.len() { return None; }
+        let i = order[j];
+        let filename = entry(&names,i)?;
+        let args = [digits(j as u64)?,quote(&filename)?,digits(i as u64)?];
+        let term = render(&form,&args)?;
+        put(&mut out,&term);
+    }
+    finish(out)
+}
+
+fn goal_hashes(templates: &[u8], n: usize, base: &[u8]) -> Option<Vec<u8>> uses fs, alloc {
+    let mut printed = writer();
+    put(&mut printed,b"[");
+    for i in 0usize..n {
+        comma(&mut printed,i);
+        put(&mut printed,b"(Goal"); number(&mut printed,i as u64);
+        put(&mut printed,b".goal.id,String.join Goal"); number(&mut printed,i as u64);
+        put(&mut printed,b".goal.lines)");
+    }
+    put(&mut printed,b"]");
+    let args = [finish(printed)?,sequence(n,b"printed",b"",false)?,
+        sequence(n,b"Identity.goalIdentity refs Goal",b".goal",true)?,
+        sequence(n,b"goal_hash",b"",false)?,series(n,b"evidence_hash",b"")?,chunks(&base)?];
+    fragment(&templates,b"GoalHashes.lean.in",&args)
+}
+
+fn bindings(templates: &[u8], raw: &[u8], inv: &[u8], prelude: &[u8], config: &[u8])
+    -> Option<Vec<u8>> uses alloc, fs
+{
+    let doc = compact(&raw)?;
+    let rows = array_offsets(&doc,field(&doc,0,b"obligations"))?;
+    let goals = array_offsets(&inv,field(&inv,0,b"goals"))?;
+    if goals.len() != rows.len() || rows.len() == 0 { return None; }
+    let tags = labels(&doc)?;
+    let text = originals(&inv,&goals)?;
+    let intro = header(&templates,&raw,&tags,&text,&prelude,&config)?;
+    let proofs = prove_goals(&templates,&inv,&goals,&tags)?;
+    let names = filenames(&doc,&rows)?;
+    let evidence = prove_files(&templates,&names)?;
+    let base = base_frame(&doc,&rows,&tags)?;
+    let end = goal_hashes(&templates,rows.len(),&base)?;
+    let mut out = writer();
+    put(&mut out,&intro);
+    put(&mut out,&proofs);
+    put(&mut out,&evidence);
+    put(&mut out,&end);
+    finish(out)
+}
+
+fn claims(doc: &[u8], names: &Pool, rows: &[usize]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        let filename = entry(&names,i)?;
+        let id = member(&doc,rows[i],b"id")?;
+        let role = member(&doc,rows[i],b"class")?;
+        let a = quote(&id)?;
+        let b = quote(&role)?;
+        let c = quote(&filename)?;
+        comma(&mut out,i);
+        put(&mut out,b"⟨"); put(&mut out,&a); put(&mut out,b","); put(&mut out,&b);
+        put(&mut out,b",proof"); number(&mut out,i as u64);
+        put(&mut out,b".digest,"); put(&mut out,&c); put(&mut out,b"⟩");
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn named(names: &Pool) -> Option<Vec<u8>> uses alloc {
+    let order = ordered(&names)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..order.len() {
+        if i >= order.len() { return None; }
+        let filename = entry(&names,order[i])?;
+        let text = quote(&filename)?;
+        comma(&mut out,i);
+        put(&mut out,b"("); put(&mut out,&text); put(&mut out,b",proof");
+        number(&mut out,order[i] as u64); put(&mut out,b".bytes)");
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn same_files(names: &Pool, data: &[u8]) -> Option<()> uses alloc {
+    let mut seen = pool();
+    let mut pos = 0usize;
+    while pos < data.len() decreases data.len()-pos {
+        let s = std::byte_fields::separated(&data,pos,0)?;
+        if s.end == s.next || s.start == s.end { return None; }
+        let _id = std::byte_pool::locate(&names,&data[s.start..s.end])?;
+        let n = std::byte_pool::size(&seen);
+        let added = intern(&mut seen,&data[s.start..s.end]);
+        if added? != n { return None; }
+        pos = s.next;
+    }
+    if std::byte_pool::size(&seen) != std::byte_pool::size(&names) { return None; }
+    Some(())
+}
+
+fn published(templates: &[u8], raw: &[u8], config: &[u8], listing: &[u8]) -> Option<Vec<u8>> uses fs, alloc {
+    let doc = checked(&raw)?;
+    let rows = array_offsets(&doc,field(&doc,0,b"obligations"))?;
+    let expected = unsigned(&config,field(&config,0,b"count"))?;
+    if rows.len() == 0 || rows.len() as u64 != expected { return None; }
+    let names = filenames(&doc,&rows)?;
+    same_files(&names,&listing)?;
+    let core = member(&doc,0,b"core")?;
+    let args = [member(&config,0,b"namespace")?,chunks(&raw)?,core_tree::tree(&raw)?,
+        digest(&core)?,claims(&doc,&names,&rows)?,named(&names)?];
+    fragment(&templates,b"Published.lean.in",&args)
+}
+
+fn save(dir: &[u8], file: &[u8], bytes: &[u8]) -> Option<()> uses alloc, fs {
+    let path = match std::path::join(&dir,&file) { Ok(p) => p, Err(_) => { return None; }, };
+    match std::fs::write_new(&path,&bytes) { Ok(_) => Some(()), Err(_) => None, }
+}
+
+fn filename(i: usize, suffix: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let n = digits(i as u64)?;
+    concat(&n,&suffix)
+}
+
+fn cell_name(i: usize, j: usize) -> Option<Vec<u8>> uses alloc {
+    let a = filename(i,b"-")?;
+    let b = digits(j as u64)?;
+    concat(&a,&b)
+}
+
+fn span(doc: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc {
+    let stop = std::json::end(&doc,pos);
+    if pos >= stop || stop > doc.len() { return None; }
+    copy(&doc[pos..stop])
+}
+
+fn matches(doc: &[u8], p: usize, name: &[u8], expected: &[u8]) -> bool uses alloc {
+    match member(&doc,p,&name) { Some(s) => equal(&s,&expected), None => false, }
+}
+
+fn equal_member(a: &[u8], p: usize, b: &[u8], q: usize, name: &[u8]) -> bool {
+    same_encoded(&a,field(&a,p,&name),&b,field(&b,q,&name))
+}
+
+fn inventory(inv: &[u8], goals: &[usize], definitions: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut lines = writer();
+    put(&mut lines,b"[");
+    for i in 0usize..goals.len() {
+        let name = member(&inv,goals[i],b"id")?;
+        let statement = member(&inv,goals[i],b"statement")?;
+        let a = quote(&name)?;
+        let b = quote(&statement)?;
+        comma(&mut lines,i);
+        put(&mut lines,b"["); put(&mut lines,&a); put(&mut lines,b","); put(&mut lines,&b); put(&mut lines,b"]");
+    }
+    put(&mut lines,b"]");
+    let texts = finish(lines)?;
+    let mut values: Vec<u8> = vec_new();
+    add(&mut values,b"definitions",&definitions,true)?;
+    add(&mut values,b"statements",&texts,false)?;
+    payload(&values)
+}
+
+fn release(doc: &[u8], inv: &[u8], core: &[u8], expected: u64) -> Option<()> uses alloc {
+    let hash = v1(b"core",&core)?;
+    let tool = field(&doc,0,b"toolchain");
+    let summary = field(&doc,0,b"summary");
+    if !matches(&doc,0,b"core",&hash) || !matches(&inv,0,b"core",&hash) ||
+        !is_value(&inv,field(&inv,0,b"rules"),b"2") ||
+        !matches(&doc,tool,b"saniwa_profile",b"makoto-linear/4") ||
+        !is_value(&doc,field(&doc,0,b"assumptions"),b"[]") || count(&doc,summary)? != 4 ||
+        !is_value(&doc,field(&doc,summary,b"assumed"),b"0") || !is_value(&doc,field(&doc,summary,b"open"),b"0") ||
+        unsigned(&doc,field(&doc,summary,b"total"))? != expected ||
+        unsigned(&doc,field(&doc,summary,b"proved"))? != expected { return None; }
+    Some(())
+}
+
+fn source_matches(t: &[u8], inv: &[u8], g: usize) -> Option<()> uses alloc {
+    let src = field(&t,0,b"mixedSource");
+    let binders = array_offsets(&t,field(&t,src,b"binders"))?;
+    let carriers = array_offsets(&inv,field(&inv,g,b"carriers"))?;
+    if !same_encoded(&t,field(&t,src,b"spellings"),&inv,field(&inv,g,b"binders")) ||
+        binders.len() != carriers.len() { return None; }
+    for i in 0usize..binders.len() {
+        if i >= binders.len() || i >= carriers.len() { return None; }
+        if count(&t,binders[i])? != 2 ||
+            !same_encoded(&t,item(&t,binders[i],1),&inv,carriers[i]) { return None; }
+    }
+    let dags = array_offsets(&t,field(&t,0,b"dags"))?;
+    if dags.len() != 1 { return None; }
+    let dag = dags[0];
+    let included = array_offsets(&t,field(&t,dag,b"included"))?;
+    if included.len() != count(&inv,field(&inv,g,b"hyps"))? ||
+        !equal_member(&t,dag,&t,0,b"goal") || !equal_member(&t,dag,&t,0,b"branches") { return None; }
+    for i in 0usize..included.len() {
+        if i >= included.len() || !is_value(&t,included[i],b"true") { return None; }
+    }
+    Some(())
+}
+
+// The trace contains a legacy expected.profile. Bind its base, goal and
+// name, and check the actual direct certificate's profile and exact bytes.
+fn source_binding(doc: &[u8], row: usize, inv: &[u8], g: usize, t: &[u8], data: &[u8], definitions: &[u8])
+    -> Option<()> uses alloc
+{
+    let expected = field(&t,0,b"expected");
+    let id = member(&inv,g,b"id")?;
+    let goal = member(&inv,g,b"digest")?;
+    let base = member(&doc,0,b"base")?;
+    if !matches(&doc,row,b"goal",&goal) || !matches(&doc,row,b"id",&id) ||
+        !matches(&doc,row,b"status",b"proved") || !equal_member(&doc,row,&inv,g,b"class") ||
+        !is_value(&doc,field(&doc,row,b"axioms"),b"[]") ||
+        !is_value(&doc,field(&doc,row,b"depends_on"),b"[]") ||
+        !matches(&t,expected,b"id",&id) || !matches(&t,expected,b"base",&base) ||
+        !matches(&t,expected,b"goal",&goal) || !matches(&t,0,b"id",&id) ||
+        !matches(&t,0,b"digest",&goal) || !matches(&t,0,b"selector",b"direct") ||
+        !matches(&t,0,b"definitions",&definitions) || !equal_member(&t,0,&inv,g,b"statement") { return None; }
+    let weights = span(&t,field(&t,0,b"weights"))?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"base",&base,true)?;
+    add(&mut fields,b"goal",&goal,true)?;
+    add(&mut fields,b"id",&id,true)?;
+    add(&mut fields,b"profile",b"makoto-linear/4",true)?;
+    add(&mut fields,b"translation",b"direct",true)?;
+    add(&mut fields,b"weights",&weights,false)?;
+    let canonical = payload(&fields)?;
+    if !equal(&canonical,&data) { return None; }
+    source_matches(&t,&inv,g)
+}
+
+fn requests(t: &[u8], job: &[u8], i: usize, joins: bool) -> Option<()> uses alloc, fs {
+    let mixed = span(&t,field(&t,0,b"mixedSource"))?;
+    let goal = span(&t,field(&t,0,b"goal"))?;
+    let statement = member(&t,0,b"statement")?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"mixedSource",&mixed,false)?;
+    add(&mut fields,b"goal",&goal,false)?;
+    add(&mut fields,b"statement",&statement,true)?;
+    let input = payload(&fields)?;
+    let file = filename(i,b".source")?;
+    save(&job,&file,&input)?;
+    let branches = span(&t,field(&t,0,b"branches"))?;
+    let weights = span(&t,field(&t,0,b"weights"))?;
+    let mut limits: Vec<u8> = vec_new();
+    add(&mut limits,b"mode",b"limits",true)?;
+    add(&mut limits,b"branches",&branches,false)?;
+    add(&mut limits,b"weights",&weights,false)?;
+    if joins { add(&mut limits,b"joins",b"true",false)?; }
+    else { add(&mut limits,b"joins",b"false",false)?; }
+    let config = payload(&limits)?;
+    let file = filename(i,b".request")?;
+    save(&job,&file,&config)
+}
+
+fn matrix(doc: &[u8], branch: usize, weights: usize) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&doc,branch)?;
+    if rows.len() != count(&doc,weights)? { return None; }
+    let mut out = writer();
+    put(&mut out,b"{\"rows\":[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let cells = array_offsets(&doc,rows[i])?;
+        comma(&mut out,i); put(&mut out,b"[");
+        for j in 0usize..cells.len() {
+            if j >= cells.len() { return None; }
+            let value = if cells[j] < doc.len() && doc[cells[j]] == 34 {
+                string(&doc,cells[j])?
+            } else {
+                span(&doc,cells[j])?
+            };
+            if !std::decimal::is_canonical_integer(&value) { return None; }
+            comma(&mut out,j); put(&mut out,&value);
+        }
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"],\"weights\":");
+    let ws = span(&doc,weights)?;
+    put(&mut out,&ws);
+    put(&mut out,b"}");
+    finish(out)
+}
+
+fn matrices(t: &[u8], job: &[u8], i: usize, tasks: &mut Writer) -> Option<()> uses fs, alloc {
+    let branches = array_offsets(&t,field(&t,0,b"branches"))?;
+    let weights = array_offsets(&t,field(&t,0,b"weights"))?;
+    let calls = array_offsets(&t,field(&t,0,b"calls"))?;
+    if branches.len() != weights.len() || weights.len() != calls.len() { return None; }
+    for j in 0usize..branches.len() {
+        if j >= branches.len() || j >= weights.len() || j >= calls.len() { return None; }
+        let proposed = matrix(&t,branches[j],weights[j])?;
+        let id = cell_name(i,j)?;
+        let file = concat(&id,b".matrix")?;
+        save(&job,&file,&proposed)?;
+        put(&mut tasks,b"matrix "); put(&mut tasks,&id); put(&mut tasks,b"\n");
+    }
+    Some(())
+}
+
+// Mixed and structured archives keep the published release beside the
+// observer files. A live direct replay instead uses its locked build.
+fn stage(templates: &[u8], n: u64, dir: &[u8], job: &[u8], joins: bool) -> Option<Vec<u8>> uses fs, alloc {
+    let release_dir = if joins { copy(&dir)? } else {
+        match std::path::join(&dir,b"locked/target/release") { Ok(p) => p, Err(_) => { return None; }, }
+    };
+    let raw = load(&release_dir,b"arith.ofuda")?;
+    let doc = checked(&raw)?;
+    let core = load(&dir,b"core.json")?;
+    let inventory_bytes = load(&dir,b"inventory.json")?;
+    let inv = std::json_order::sorted_utf8(&inventory_bytes)?;
+    let goals = array_offsets(&inv,field(&inv,0,b"goals"))?;
+    let rows = array_offsets(&doc,field(&doc,0,b"obligations"))?;
+    if n == 0 || goals.len() != rows.len() || rows.len() as u64 != n { return None; }
+    release(&doc,&inv,&core,n)?;
+    let definitions = load(&templates,b"Definitions.lean.in")?;
+    let input = inventory(&inv,&goals,&definitions)?;
+    save(&job,b"statements",&input)?;
+    save(&job,b"manifest",&raw)?;
+    save(&job,b"inventory",&inv)?;
+    save(&job,b"core",&core)?;
+    let names = filenames(&doc,&rows)?;
+    if joins {
+        let listing = load(&job,b"names")?;
+        same_files(&names,&listing)?;
+        let plan = trace_jobs(&inv,&doc,&goals,&rows,&names)?;
+        save(&job,b"trace-plan",&plan)?;
+    }
+    let mut tasks = writer();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() || i >= goals.len() { return None; }
+        let name = entry(&names,i)?;
+        let file = concat(b"arith.evidence/",&name)?;
+        let data = load(&release_dir,&file)?;
+        let digest = v1(b"evidence",&data)?;
+        if !matches(&doc,rows[i],b"evidence",&digest) { return None; }
+        let dest = concat(b"evidence/",&name)?;
+        save(&job,&dest,&data)?;
+        let num = filename(i,b".json")?;
+        let trace_file = concat(b"trace",&num)?;
+        let bytes = load(&dir,&trace_file)?;
+        let t = std::json_order::sorted_utf8(&bytes)?;
+        source_binding(&doc,rows[i],&inv,goals[i],&t,&data,&definitions)?;
+        save(&job,&num,&t)?;
+        requests(&t,&job,i,joins)?;
+        put(&mut tasks,b"source "); number(&mut tasks,i as u64); put(&mut tasks,b"\n");
+        matrices(&t,&job,i,&mut tasks)?;
+    }
+    finish(tasks)
+}
+
+fn job_file(job: &[u8], i: usize, suffix: &[u8]) -> Option<Vec<u8>> uses alloc, fs {
+    let file = filename(i,&suffix)?;
+    load(&job,&file)
+}
+
+fn compare_calls(job: &[u8], t: &[u8], i: usize) -> Option<()> uses fs, alloc {
+    let expected = array_offsets(&t,field(&t,0,b"calls"))?;
+    for j in 0usize..expected.len() {
+        if j >= expected.len() { return None; }
+        let id = cell_name(i,j)?;
+        let file = concat(&id,b".call")?;
+        let data = load(&job,&file)?;
+        let row = std::byte_fields::line(&data,0)?;
+        let call = std::json_order::sorted_utf8(&data[row.start..row.end])?;
+        if !is_value(&t,expected[j],&call) { return None; }
+    }
+    Some(())
+}
+
+
+// The live and archived paths share the ordered receipt reader. The live
+// path also asks the matching Rust observer for each original goal.
+fn trace_plan(dir: &[u8], config: &[u8], table: &[u8]) -> Option<Vec<u8>> uses alloc, fs {
+    let raw = load(&dir,b"locked/target/release/arith.ofuda")?;
+    let doc = checked(&raw)?;
+    let core = load(&dir,b"core.json")?;
+    let info = load(&dir,b"inventory.json")?;
+    let inv = std::json_order::sorted_utf8(&info)?;
+    let goals = array_offsets(&inv,field(&inv,0,b"goals"))?;
+    let rows = array_offsets(&doc,field(&doc,0,b"obligations"))?;
+    let n = unsigned(&config,field(&config,0,b"count"))?;
+    if n == 0 || rows.len() as u64 != n || goals.len() != rows.len() { return None; }
+    if equal(&table,b"minimum") && !matches(&inv,0,b"core",
+        b"sha256:b5fcc4a83b37b1a00ccb3521dbd5fbe84b9893bcd11d047dd7e82b088c0ed8cc") { return None; }
+    release(&doc,&inv,&core,n)?;
+    let names = filenames(&doc,&rows)?;
+    trace_jobs(&inv,&doc,&goals,&rows,&names)
+}
+
+fn trace_jobs(inv: &[u8], doc: &[u8], goals: &[usize], rows: &[usize], names: &Pool)
+    -> Option<Vec<u8>> uses alloc
+{
+    let mut out = writer();
+    for i in 0usize..rows.len() {
+        if i >= goals.len() || i >= rows.len() { return None; }
+        let id = member(&inv,goals[i],b"id")?;
+        let word = std::byte_fields::word(&id,0)?;
+        if word.start != 0 || word.end != id.len() || !matches(&doc,rows[i],b"id",&id) { return None; }
+        let name = entry(&names,i)?;
+        number(&mut out,i as u64);
+        put(&mut out,b" "); put(&mut out,&id);
+        put(&mut out,b" "); put(&mut out,&name);
+        put(&mut out,b"\n");
+    }
+    finish(out)
+}
+
+struct Totals {
+    premises: usize,
+    branches: usize,
+    rows: usize,
+}
+
+fn direct_rows(t: &[u8], totals: &mut Totals) -> Option<Vec<u8>> uses alloc {
+    let branches = array_offsets(&t,field(&t,0,b"branches"))?;
+    let weights = array_offsets(&t,field(&t,0,b"weights"))?;
+    if branches.len() != weights.len() || branches.len() > usize::MAX-totals.branches { return None; }
+    totals.branches += branches.len();
+    let mut out = writer();
+    put(&mut out,b"[");
+    for j in 0usize..branches.len() {
+        if j >= branches.len() || j >= weights.len() { return None; }
+        let n = count(&t,branches[j])?;
+        if n > usize::MAX-totals.rows { return None; }
+        totals.rows += n;
+        // Matrix requests allow whitespace for the independent reader.
+        // Offset-based JSON access below requires the compact encoding.
+        let formatted = matrix(&t,branches[j],weights[j])?;
+        let request = compact(&formatted)?;
+        let rows = span(&request,field(&request,0,b"rows"))?;
+        if j > 0 { put(&mut out,b","); }
+        put(&mut out,&rows);
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+// Require all independent matrix replays before publishing any goal.
+fn direct_table(templates: &[u8], program: &[u8], job: &[u8], steps: &[u8]) -> Option<Vec<u8>> uses alloc, fs {
+    let joins = steps.len() > 0;
+    let mut bytes = 0usize;
+    let inv = load(&job,b"inventory")?;
+    let goals = array_offsets(&inv,field(&inv,0,b"goals"))?;
+    let raw = load(&job,b"manifest")?;
+    let doc = checked(&raw)?;
+    let rows = array_offsets(&doc,field(&doc,0,b"obligations"))?;
+    if rows.len() == 0 || rows.len() != goals.len() { return None; }
+    let names = filenames(&doc,&rows)?;
+    let mut totals = Totals { premises:0, branches:0, rows:0 };
+    let mut log = writer();
+    let first = job_file(&job,0,b".json")?;
+    let kernel = field(&first,0,b"kernel");
+    let raw_kernel = span(&first,kernel)?;
+    let frame = concat(&raw_kernel,b"\n")?;
+    save(&job,b"frame",&frame)?;
+    for i in 0usize..goals.len() {
+        if i >= goals.len() || i >= rows.len() { return None; }
+        let goal = span(&inv,goals[i])?;
+        let t = job_file(&job,i,b".json")?;
+        if !same_encoded(&first,kernel,&t,field(&t,0,b"kernel")) { return None; }
+        compare_calls(&job,&t,i)?;
+        let terms = job_file(&job,i,b".terms")?;
+        let matrices = direct_rows(&t,&mut totals)?;
+        let packet = direct::unit(&templates,i,&goal,&t,&terms,&matrices,equal(&program,b"calls"),joins)?;
+        let split = direct::split(&templates,i,&t)?;
+        let name = filename(i,b".unit")?;
+        save(&job,&name,&packet)?;
+        let name = filename(i,b".split")?;
+        save(&job,&name,&split)?;
+        if joins {
+            let raw_limits = job_file(&job,i,b".limits")?;
+            let limits = compact(&raw_limits)?;
+            let code = candidate(&steps,i,&t,&terms,&limits,true)?;
+            let args = [digits(i as u64)?,code];
+            let text = fragment(&steps,b"Step.lean.in",&args)?;
+            let file = filename(i,b".step")?;
+            save(&job,&file,&text)?;
+        }
+        let n = count(&goal,field(&goal,0,b"hyps"))?;
+        if n > usize::MAX-totals.premises { return None; }
+        totals.premises += n;
+        let id = member(&goal,0,b"id")?;
+        let pin = member(&doc,rows[i],b"evidence")?;
+        let key = entry(&names,i)?;
+        let file = concat(b"evidence/",&key)?;
+        let data = load(&job,&file)?;
+        let actual = v1(b"evidence",&data)?;
+        if !equal(&actual,&pin) || data.len() > usize::MAX-bytes { return None; }
+        bytes += data.len();
+        put(&mut log,&id); put(&mut log,b" "); number(&mut log,data.len() as u64);
+        put(&mut log,b" bytes "); put(&mut log,&pin); put(&mut log,b"\n");
+    }
+    if joins {
+        let metrics = [digits(bytes as u64)?,digits(totals.branches as u64)?,digits(totals.rows as u64)?];
+        return render(b"[@0@,@1@,@2@]\n",&metrics);
+    }
+    let complete = direct::complete(&templates,&program,goals.len())?;
+    save(&job,b"complete",&complete)?;
+    number(&mut log,goals.len() as u64);
+    put(&mut log,b" goals, "); number(&mut log,totals.premises as u64);
+    put(&mut log,b" premises, "); number(&mut log,totals.branches as u64);
+    put(&mut log,b" branches, "); number(&mut log,totals.rows as u64);
+    put(&mut log,b" rows.\n");
+    finish(log)
+}
+
+fn ids(t: &[u8]) -> Option<Pool> uses alloc {
+    let src = field(&t,0,b"mixedSource");
+    let binders = array_offsets(&t,field(&t,src,b"binders"))?;
+    let mut names = pool();
+    for i in 0usize..binders.len() {
+        if i >= binders.len() { return None; }
+        let row = binders[i];
+        let value = unsigned(&t,item(&t,row,0))?;
+        let name = digits(value)?;
+        let added = intern(&mut names,&name);
+        if added? != i { return None; }
+    }
+    Some(names)
+}
+
+fn declaration(t: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let src = field(&t,0,b"mixedSource");
+    let binders = array_offsets(&t,field(&t,src,b"binders"))?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..binders.len() {
+        if i >= binders.len() { return None; }
+        let ty = string(&t,item(&t,binders[i],1))?;
+        comma(&mut out,i);
+        put(&mut out,b"("); number(&mut out,i as u64);
+        if equal(&ty,b"Int") { put(&mut out,b",.int)"); }
+        else if equal(&ty,b"Bool") { put(&mut out,b",.bool)"); }
+        else { return None; }
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn rename(text: &[u8], names: &Pool) -> Option<Vec<u8>> uses alloc {
+    if text.len() == 0 { return None; }
+    let mut out = writer();
+    let mut pos = 0usize;
+    while pos < text.len() decreases text.len()-pos {
+        let start = std::bytes::find(&text,b".var ",pos);
+        if start < pos || start > text.len() { return None; }
+        if start == text.len() { put(&mut out,&text[pos..start]); break; }
+        if text.len()-start <= 5 { return None; }
+        let s = std::byte_fields::digit_run(&text,start+5,10)?;
+        let slot = std::byte_pool::locate(&names,&text[s.start..s.end])?;
+        put(&mut out,&text[pos..start+5]);
+        number(&mut out,slot as u64);
+        pos = s.next;
+    }
+    finish(out)
+}
+
+fn candidate(templates: &[u8], i: usize, t: &[u8], terms: &[u8], limits: &[u8], joins: bool)
+    -> Option<Vec<u8>> uses fs, alloc
+{
+    let names = ids(&t)?;
+    let k = std::byte_pool::size(&names);
+    let src = field(&t,0,b"mixedSource");
+    let n = count(&t,field(&t,src,b"hyps"))?;
+    let mut pos = 0usize;
+    let mut premises = writer();
+    put(&mut premises,b"[");
+    for j in 0usize..n {
+        let s = std::byte_fields::line(&terms,pos)?;
+        let term = rename(&terms[s.start..s.end],&names)?;
+        comma(&mut premises,j);
+        put(&mut premises,&term);
+        pos = s.next;
+    }
+    put(&mut premises,b"]");
+    let s = std::byte_fields::line(&terms,pos)?;
+    if s.next != terms.len() || count(&limits,0)? != 2 { return None; }
+    let claim = rename(&terms[s.start..s.end],&names)?;
+    let fuel = unsigned(&limits,item(&limits,0,0))?;
+    let budget = unsigned(&limits,item(&limits,0,1))?;
+    let planner = if joins { copy(b"Mixed")? } else { copy(b"Auto")? };
+    let args = [digits(i as u64)?,planner,declaration(&t)?,finish(premises)?,claim,
+        digits(fuel)?,digits(budget)?,digits(k as u64)?];
+    fragment(&templates,b"Candidate.lean.in",&args)
+}
+
+fn automatic(templates: &[u8], config: &[u8], job: &[u8]) -> Option<Vec<u8>> uses alloc, fs {
+    let ns = member(&config,0,b"namespace")?;
+    let n = unsigned(&config,field(&config,0,b"count"))? as usize;
+    if n == 0 || n > 65536 { return None; }
+    let mut out = writer();
+    let header_args = [ns];
+    let head = fragment(&templates,b"Automatic.lean.in",&header_args)?;
+    put(&mut out,&head);
+    for i in 0usize..n {
+        let trace = job_file(&job,i,b".json")?;
+        let terms = job_file(&job,i,b".terms")?;
+        let limits = job_file(&job,i,b".limits")?;
+        let code = candidate(&templates,i,&trace,&terms,&limits,false)?;
+        put(&mut out,b"\n"); put(&mut out,&code);
+    }
+    let args = [sequence(n,b"Automatic",b".suggestion",true)?,sequence(n,b"Goal",b".goal",true)?,
+        sequence(n,b"Goal",b".receipt",true)?,sequence(n,b"Auto.plans,Automatic",b".selected",false)?,
+        series(n,b"Automatic",b".accepted")?];
+    let conclusion = fragment(&templates,b"Total.lean.in",&args)?;
+    put(&mut out,b"\n"); put(&mut out,&conclusion);
+    finish(out)
+}
+
+fn plan(t: &[u8], limits: &[u8], stop_first: bool) -> Option<Vec<u8>> uses alloc {
+    let names = ids(&t)?;
+    let mut out = writer();
+    put(&mut out,b"⟨[");
+    for i in 0usize..std::byte_pool::size(&names) {
+        let name = entry(&names,i)?;
+        comma(&mut out,i); put(&mut out,&name);
+    }
+    put(&mut out,b"],32,");
+    let branches = field(&t,0,b"branches");
+    if count(&t,branches)? == 1 && stop_first {
+        let n = count(&t,item(&t,branches,0))?;
+        put(&mut out,b"some "); number(&mut out,n as u64);
+    } else { put(&mut out,b"none"); }
+    if count(&limits,0)? != 2 { return None; }
+    let fuel = unsigned(&limits,item(&limits,0,0))?;
+    let budget = unsigned(&limits,item(&limits,0,1))?;
+    put(&mut out,b","); number(&mut out,fuel);
+    put(&mut out,b","); number(&mut out,budget);
+    put(&mut out,b"⟩");
+    finish(out)
+}
+
+fn receipt(goal: &[u8], data: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let hash = digest(&goal)?;
+    let mut out = writer();
+    put(&mut out,b"⟨"); put(&mut out,&hash); put(&mut out,b",");
+    decimal_bytes(&mut out,&data,true);
+    put(&mut out,b"⟩");
+    finish(out)
+}
+
+fn prove_one(templates: &[u8], job: &[u8], i: usize, split: bool, doc: &[u8], row: usize)
+    -> Option<Vec<u8>> uses fs, alloc
+{
+    let trace = job_file(&job,i,b".json")?;
+    compare_calls(&job,&trace,i)?;
+    let limits = job_file(&job,i,b".limits")?;
+    let pin = member(&doc,row,b"evidence")?;
+    let dir = concat(&job,b"/evidence")?;
+    let data = std::makoto_digest::load_v1(b"evidence",&dir,&pin,67108864)?;
+    let goal = member(&doc,row,b"goal")?;
+    let args = [digits(i as u64)?,receipt(&goal,&data)?,plan(&trace,&limits,split)?];
+    fragment(&templates,b"Plan.lean.in",&args)
+}
+
+fn statements(inv: &[u8], goals: &[usize]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..goals.len() {
+        let text = member(&inv,goals[i],b"statement")?;
+        let rendered = lines(&text,false)?;
+        comma(&mut out,i); put(&mut out,&rendered);
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn verified(templates: &[u8], config: &[u8], job: &[u8]) -> Option<Vec<u8>> uses alloc, fs {
+    let ns = member(&config,0,b"namespace")?;
+    let sample = equal(&ns,b"Calls.Sample");
+    let core = load(&job,b"core")?;
+    let raw = load(&job,b"manifest")?;
+    let doc = checked(&raw)?;
+    let inv = load(&job,b"inventory")?;
+    let goals = array_offsets(&inv,field(&inv,0,b"goals"))?;
+    let rows = array_offsets(&doc,field(&doc,0,b"obligations"))?;
+    let n = rows.len();
+    if n == 0 || n != goals.len() || n as u64 != unsigned(&config,field(&config,0,b"count"))? { return None; }
+    let mut out = writer();
+    put(&mut out,b"import CoreVCNativeReader\nimport CoreVCNativeObserved\n");
+    for i in 0usize..n {
+        put(&mut out,b"import CoreVCNativeGoal"); number(&mut out,i as u64); put(&mut out,b"\n");
+    }
+    let args = [ns,chunks(&core)?,core_tree::tree(&core)?,member(&config,0,b"mode")?,statements(&inv,&goals)?];
+    let packet = fragment(&templates,b"Packet.lean.in",&args)?;
+    put(&mut out,&packet);
+    for i in 0usize..n {
+        if i >= rows.len() || i >= goals.len() { return None; }
+        let claim = field(&inv,goals[i],b"claim");
+        let split = (sample && i == 0) || is_value(&inv,item(&inv,claim,0),b"\"or\"");
+        let source = prove_one(&templates,&job,i,split,&doc,rows[i])?;
+        put(&mut out,b"\n"); put(&mut out,&source);
+    }
+    let base = member(&doc,0,b"base")?;
+    let values = [digest(&base)?,sequence(n,b"proof",b"",true)?,sequence(n,b"plan",b"",true)?,
+        series(n,b"replayed",b"")?];
+    let conclusion = fragment(&templates,b"Verified.lean.in",&values)?;
+    put(&mut out,b"\n"); put(&mut out,&conclusion);
+    finish(out)
+}
+
+fn replaced(doc: &[u8], patch: &[u8], name: &[u8]) -> bool {
+    let p = field(&patch,0,&name);
+    p < patch.len() && !same_encoded(&patch,p,&doc,field(&doc,0,&name))
+}
+
+// Reconstruct the original ledger with precisely the three observed changes.
+// Pin all input bytes before using the staged source in a verifier process.
+fn entry_program(templates: &[u8], fixture: &[u8], original: &[u8], work: &[u8]) -> Option<Vec<u8>> uses alloc, fs {
+    let core = load(&fixture,b"core.json")?;
+    let source = load(&fixture,b"main.mkt")?;
+    let patch = load(&fixture,b"release-fields.json")?;
+    let canonical = std::json_order::sorted_utf8(&patch)?;
+    let prior = std::json_order::sorted_utf8(&original)?;
+    if !equal(&canonical,&patch) || count(&patch,0)? != 3 ||
+        !replaced(&prior,&patch,b"core") || !replaced(&prior,&patch,b"sources") ||
+        !replaced(&prior,&patch,b"codegen") { return None; }
+    let combined = std::json_edit::overlay(&prior,&patch)?;
+    let ledger = std::json_order::sorted_utf8(&combined)?;
+    let id = v1(b"core",&core)?;
+    if !matches(&ledger,0,b"core",&id) || count(&ledger,field(&ledger,0,b"obligations"))? != 6 ||
+        !is_value(&ledger,field(&ledger,0,b"entry_points"),b"[\"main::main\"]") { return None; }
+    let hashes = replay::entry_inputs(&core,&source,&ledger)?;
+    let args = [chunks(&core)?,core_tree::tree(&core)?,chunks(&ledger)?,core_tree::tree(&ledger)?,
+        digest(&id)?,series(6,b"Automatic",b".accepted")?];
+    let code = fragment(&templates,b"Entry.lean.in",&args)?;
+    save(&work,b"main.mkt",&source)?;
+    save(&work,b"arith.ofuda",&ledger)?;
+    save(&work,b"inputs.json",&hashes)?;
+    Some(code)
+}
+
+// Mixed programs and structured callers have different entry proofs but
+// use the same Core projection, manifest rows and signed receipt reader.
+fn joined_config(templates: &[u8], name: &[u8]) -> Option<Vec<u8>> uses fs, alloc {
+    let raw = load(&templates,b"Joined.json")?;
+    let all = checked(&raw)?;
+    span(&all,field(&all,0,&name))
+}
+
+fn joined_terms(folder: &[u8], job: &[u8]) -> Option<Vec<u8>> uses fs, alloc {
+    let bytes = load(&folder,b"inventory.json")?;
+    let inv = std::json_order::sorted_utf8(&bytes)?;
+    let goals = array_offsets(&inv,field(&inv,0,b"goals"))?;
+    if goals.len() == 0 || goals.len() > 65536 { return None; }
+    let inventory = joined::request(&inv,true)?;
+    save(&job,b"inventory",&inv)?;
+    save(&job,b"observed.request",&inventory)?;
+    let mut jobs = writer();
+    put(&mut jobs,b"observed\n");
+    for i in 0usize..goals.len() {
+        if i >= goals.len() { return None; }
+        let g = span(&inv,goals[i])?;
+        let req = joined::request(&g,false)?;
+        let file = filename(i,b".request")?;
+        save(&job,&file,&req)?;
+        number(&mut jobs,i as u64);
+        put(&mut jobs,b"\n");
+    }
+    finish(jobs)
+}
+
+fn joined_reject(templates: &[u8], name: &[u8], config: &[u8], core: &[u8], job: &[u8])
+    -> Option<Vec<u8>> uses alloc,fs
+{
+    let inv = load(&job,b"inventory")?;
+    let index = joined::bad_goal(&config,&inv)?;
+    let goal = member(&config,0,b"id")?;
+    let file = if matches(&config,0,b"family",b"Structured") {
+        copy(b"StructuredReject.lean.in")?
+    } else { copy(b"MixedReject.lean.in")? };
+    let args = [copy(&name)?,core_tree::tree(&core)?,digits(core.len() as u64)?,joined::packed(&core)?,
+        load(&job,b"observed.term")?,job_file(&job,index,b".term")?,digits(index as u64)?,
+        quote(&goal)?,joined::values(&config)?];
+    fragment(&templates,&file,&args)
+}
+
+fn joined_goals(job: &[u8], folder: &[u8], doc: &[u8], rows: &[usize], structured: bool)
+    -> Option<Vec<u8>> uses fs,alloc
+{
+    let dir = concat(&folder,b"/arith.evidence")?;
+    let mut out = writer();
+    for i in 0usize..rows.len() {
+        let pin = member(&doc,rows[i],b"evidence")?;
+        let data = std::makoto_digest::load_v1(b"evidence",&dir,&pin,67108864)?;
+        let goal = member(&doc,rows[i],b"goal")?;
+        let text = receipt(&goal,&data)?;
+        let term = job_file(&job,i,b".term")?;
+        if i > 0 || !structured { put(&mut out,b"\n"); }
+        put(&mut out,b"def Goal"); number(&mut out,i as u64);
+        put(&mut out,b".goal : Goal := "); put(&mut out,&term);
+        put(&mut out,b"\ndef proof"); number(&mut out,i as u64);
+        put(&mut out,b" : Receipt := "); put(&mut out,&text);
+        if !structured { put(&mut out,b"\n"); }
+    }
+    finish(out)
+}
+
+fn joined_packet(templates: &[u8], name: &[u8], folder: &[u8], job: &[u8]) -> Option<Vec<u8>> uses fs, alloc {
+    let config = joined_config(&templates,&name)?;
+    let core = load(&folder,b"core.json")?;
+    if field(&config,0,b"id") < config.len() {
+        return joined_reject(&templates,&name,&config,&core,&job);
+    }
+    let structured = matches(&config,0,b"family",b"Structured");
+    let ledger = load(&folder,b"arith.ofuda")?;
+    let doc = checked(&ledger)?;
+    let inv = load(&job,b"inventory")?;
+    let rows = array_offsets(&doc,field(&doc,0,b"obligations"))?;
+    let n = rows.len();
+    if n == 0 || n != count(&inv,field(&inv,0,b"goals"))? { return None; }
+    if !equal(&name,b"Open") && unsigned(&config,field(&config,0,b"count"))? != n as u64 { return None; }
+    let names = filenames(&doc,&rows)?;
+    let tag = member(&doc,0,b"core")?;
+    let goals = joined_goals(&job,&folder,&doc,&rows,structured)?;
+    let evidence = sequence(n,b"proof",b"",true)?;
+    let size = digits(core.len() as u64)?;
+    let observed = load(&job,b"observed.term")?;
+    if structured {
+        let args = [chunks(&core)?,size,joined::packed(&core)?,core_tree::tree(&core)?,observed,
+            goals,chunks(&ledger)?,core_tree::tree(&ledger)?,digest(&tag)?,claims(&doc,&names,&rows)?,
+            named(&names)?,evidence];
+        let packet = fragment(&templates,b"StructuredPacket.lean.in",&args)?;
+        save(&job,b"Packet.lean",&packet)?;
+        let concrete = [member(&config,0,b"slots")?,joined::calls(&config)?];
+        let sample = fragment(&templates,b"StructuredExample.lean.in",&concrete)?;
+        save(&job,b"Example.lean",&sample)?;
+    } else {
+        let args = [chunks(&core)?,size,joined::packed(&core)?,core_tree::tree(&core)?,observed];
+        let source = fragment(&templates,b"MixedProgram.lean.in",&args)?;
+        save(&job,b"Program.lean",&source)?;
+        let publication = [goals,chunks(&ledger)?,core_tree::tree(&ledger)?,digest(&tag)?,
+            claims(&doc,&names,&rows)?,named(&names)?,evidence];
+        let text = fragment(&templates,b"MixedRelease.lean.in",&publication)?;
+        save(&job,b"Release.lean",&text)?;
+        let manifest = load(&templates,b"MixedManifest.lean.in")?;
+        save(&job,b"Manifest.lean",&manifest)?;
+    }
+    // Loan packages consume the same three source fragments but check
+    // identities with their own entry definition and supplied Prelude.
+    if equal(&name,b"Open") { return Some(vec_new()); }
+    let prelude = load(&folder,b"Prelude.lean")?;
+    let text = bindings(&templates,&ledger,&inv,&prelude,&config)?;
+    if structured {
+        let args = [text];
+        let tags = fragment(&templates,b"StructuredTags.lean.in",&args)?;
+        save(&job,b"Tags.lean",&tags)?;
+    } else {
+        let split = std::bytes::find(&text,b"theorem front :",0);
+        if split == 0 || split >= text.len() { return None; }
+        let first = [copy(&text[0..split])?];
+        let second = [copy(&text[split..text.len()])?];
+        let hashes = fragment(&templates,b"MixedHashes.lean.in",&first)?;
+        let tags = fragment(&templates,b"MixedTags.lean.in",&second)?;
+        save(&job,b"Hashes.lean",&hashes)?;
+        save(&job,b"Tags.lean",&tags)?;
+    }
+    let args = [joined::imports(n,structured)?,sequence(n,b"Automatic",b".suggestion",true)?,
+        sequence(n,b"Example.Goal",b".goal",true)?,sequence(n,b"Example.Goal",b".receipt",true)?,
+        sequence(n,b"Mixed.plans,Automatic",b".selected",false)?,series(n,b"Automatic",b".accepted")?];
+    let file = if structured { copy(b"StructuredAuthenticated.lean.in")? }
+        else { copy(b"MixedAuthenticated.lean.in")? };
+    let theorem = fragment(&templates,&file,&args)?;
+    save(&job,b"Authenticated.lean",&theorem)?;
+    Some(vec_new())
+}
+
+fn json_arg(i: usize) -> Option<Vec<u8>> uses env, fs, alloc {
+    let data = read_argument(i,67108864)?;
+    compact(&data)
+}
+
+fn last(at: usize) -> bool uses env {
+    let mut unused = [0u8;1];
+    let next = os_arg(at,&mut unused);
+    next == -2
+}
+
+fn run() -> Option<Vec<u8>> uses alloc, fs, env {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"direct-count") && last(3) {
+        let config = json_arg(2)?;
+        let n = unsigned(&config,field(&config,0,b"count"))?;
+        if n == 0 || n > 65536 { return None; }
+        return digits(n);
+    }
+    if equal(&mode,b"direct-projected") && last(4) {
+        let raw = read_argument(2,67108864)?;
+        let inv = json_arg(3)?;
+        let id = v1(b"core",&raw)?;
+        if !matches(&inv,0,b"core",&id) { return None; }
+        let size = digits(raw.len() as u64)?;
+        return std::template::render_two(b"Projected @0@ Core bytes @1@\n",&size,&id);
+    }
+    if equal(&mode,b"direct-publish") && last(4) {
+        let bytes = read_argument(2,67108864)?;
+        let path = path_argument(3)?;
+        match std::fs::write_new(&path,&bytes) { Ok(_) => { return Some(vec_new()); }, Err(_) => { return None; }, }
+    }
+    if equal(&mode,b"direct-roots") && last(3) {
+        let phase = path_argument(2)?;
+        return direct_replay::roots(&phase);
+    }
+    if equal(&mode,b"direct-plan") && last(7) {
+        let phase = path_argument(2)?;
+        let prior = path_argument(3)?;
+        let tree = path_argument(4)?;
+        let job = path_argument(5)?;
+        let expected = json_arg(6)?;
+        return direct_replay::plan(&phase,&prior,&tree,&job,&expected);
+    }
+    if equal(&mode,b"direct-report") && last(5) {
+        let phase = path_argument(2)?;
+        let job = path_argument(3)?;
+        let expected = json_arg(4)?;
+        return direct_replay::finish_report(&phase,&job,&expected);
+    }
+    if equal(&mode,b"direct-distance") && last(3) {
+        let templates = json_arg(2)?;
+        return std::template::render_one(b"{\"mode\":\"distance\",\"templates\":@0@}",&templates);
+    }
+    if equal(&mode,b"trace-plan") && last(5) {
+        let dir = path_argument(2)?;
+        let config = json_arg(3)?;
+        let table = path_argument(4)?;
+        return trace_plan(&dir,&config,&table);
+    }
+    if equal(&mode,b"direct-table") && last(5) {
+        let templates = json_arg(2)?;
+        let program = path_argument(3)?;
+        let job = path_argument(4)?;
+        return direct_table(&templates,&program,&job,b"");
+    }
+    if equal(&mode,b"joined-table") && last(5) {
+        let templates = json_arg(2)?;
+        let steps = path_argument(3)?;
+        let job = path_argument(4)?;
+        if steps.len() == 0 { return None; }
+        return direct_table(&templates,b"mixed",&job,&steps);
+    }
+    if equal(&mode,b"direct-kernel") && last(4) {
+        let templates = json_arg(2)?;
+        let job = path_argument(3)?;
+        let ids = load(&job,b"ids.json")?;
+        let raw = load(&job,b"manifest")?;
+        let ledger = checked(&raw)?;
+        return direct::kernel(&templates,&ids,&ledger);
+    }
+    if equal(&mode,b"direct-witness") && last(4) {
+        let table = path_argument(2)?;
+        let raw = read_argument(3,67108864)?;
+        return direct::witness(&table,&raw);
+    }
+    if equal(&mode,b"direct-split") && last(5) {
+        let parts = json_arg(2)?;
+        if count(&parts,0)? != 2 { return None; }
+        let inputs = string(&parts,item(&parts,0,0))?;
+        let checked_part = string(&parts,item(&parts,0,1))?;
+        let dir = path_argument(3)?;
+        let i = std::decimal::argument(4,65536)? as usize;
+        let name = filename(i,b".lean")?;
+        let file = concat(b"CoreVCNativeInputs",&name)?;
+        save(&dir,&file,&inputs)?;
+        return Some(checked_part);
+    }
+    if equal(&mode,b"entry") && last(6) {
+        let templates = path_argument(2)?;
+        let fixture = path_argument(3)?;
+        let original = read_argument(4,67108864)?;
+        let work = path_argument(5)?;
+        return entry_program(&templates,&fixture,&original,&work);
+    }
+    if equal(&mode,b"compiler") && last(3) {
+        let bytes = read_argument(2,268435456)?;
+        let id = std::sha256::hex(&bytes);
+        if !equal(&id,b"397fa13b7835d1847ee53d1553a181b15cdf76d772ef35d3f4295d0febeae3c3") { return None; }
+        return copy(b"");
+    }
+    if (equal(&mode,b"entry-append") || equal(&mode,b"entry-validate")) && last(5) {
+        let dir = path_argument(2)?;
+        let raw = read_argument(3,67108864)?;
+        let inputs = json_arg(4)?;
+        return replay::entry_report(&dir,&raw,&inputs,equal(&mode,b"entry-validate"));
+    }
+    if equal(&mode,b"chunks") && last(3) {
+        let data = read_argument(2,67108864)?;
+        return chunks(&data);
+    }
+    if equal(&mode,b"receipt") && last(4) {
+        let data = read_argument(2,67108864)?;
+        let goal = path_argument(3)?;
+        return receipt(&goal,&data);
+    }
+    if equal(&mode,b"modules") && last(3) {
+        let phase = path_argument(2)?;
+        return replay::modules(&phase);
+    }
+    if (equal(&mode,b"validate") || equal(&mode,b"append")) && last(6) {
+        let phase = path_argument(2)?;
+        let root = path_argument(3)?;
+        let raw = read_argument(4,67108864)?;
+        let cold = read_argument(5,67108864)?;
+        return replay::phase_report(&phase,&root,&raw,&cold,equal(&mode,b"validate"));
+    }
+    let templates = path_argument(2)?;
+    if equal(&mode,b"joined-terms") && last(4) {
+        let job = path_argument(3)?;
+        return joined_terms(&templates,&job);
+    }
+    if equal(&mode,b"joined-packet") && last(6) {
+        let name = path_argument(3)?;
+        let folder = path_argument(4)?;
+        let job = path_argument(5)?;
+        return joined_packet(&templates,&name,&folder,&job);
+    }
+    if equal(&mode,b"candidate") && last(7) {
+        let i = std::decimal::argument(3,65536)?;
+        let t = json_arg(4)?;
+        let terms = read_argument(5,67108864)?;
+        let limits = json_arg(6)?;
+        return candidate(&templates,i as usize,&t,&terms,&limits,true);
+    }
+    if (equal(&mode,b"verified") || equal(&mode,b"automatic")) && last(5) {
+        let config = json_arg(3)?;
+        let job = path_argument(4)?;
+        if equal(&mode,b"verified") { return verified(&templates,&config,&job); }
+        return automatic(&templates,&config,&job);
+    }
+    if equal(&mode,b"stage") && last(6) {
+        let config = json_arg(3)?;
+        let n = unsigned(&config,field(&config,0,b"count"))?;
+        let dir = path_argument(4)?;
+        let job = path_argument(5)?;
+        return stage(&templates,n,&dir,&job,false);
+    }
+    if equal(&mode,b"joined-stage") && last(6) {
+        let table = path_argument(3)?;
+        let dir = path_argument(4)?;
+        let job = path_argument(5)?;
+        let config = joined_config(&templates,&table)?;
+        let n = unsigned(&config,field(&config,0,b"count"))?;
+        return stage(&templates,n,&dir,&job,true);
+    }
+    if equal(&mode,b"published") && last(6) {
+        let raw = read_argument(3,67108864)?;
+        let config = json_arg(4)?;
+        let listing = read_argument(5,1048576)?;
+        return published(&templates,&raw,&config,&listing);
+    }
+    if (equal(&mode,b"bindings") || equal(&mode,b"identity")) && last(7) {
+        let raw = read_argument(3,67108864)?;
+        let inv = json_arg(4)?;
+        let prelude = read_argument(5,67108864)?;
+        let config = json_arg(6)?;
+        let body = bindings(&templates,&raw,&inv,&prelude,&config)?;
+        if equal(&mode,b"bindings") { return Some(body); }
+        let ns = member(&config,0,b"namespace")?;
+        let args = [ns,body];
+        return fragment(&templates,b"Identity.lean.in",&args);
+    }
+    None
+}
+
+fn main() -> u8 uses fs, env, alloc, io {
+    match run() {
+        Some(bytes) => { print_bytes(&bytes); 0 },
+        None => { eprint_bytes(b"Invalid scalar receipt proof inputs\n"); 1 },
+    }
+}

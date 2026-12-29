@@ -5,13 +5,16 @@ use files::put_decimal;
 // Lower the typed statement itself. No receipt bits, matrices, suggested
 // branches, variable order or reference graph are inputs to this module.
 //
-// w[0..6] count interned formulas, referenced binders, stored rows,
-// length facts, translated premises and the remaining term budget.
+// w[0..6] store the number of interned formulas and binders, the next
+// free atom offset, the length and premise counts and the term budget.
 // w[16..528] maps original binder order to one-based dense columns.
 // w[528..592] records list length facts in first-use order, followed
 // by w[592..720] for retained whole premises in source order.
 // w[720..3792] holds triples (tag, left, right) for formulas 1..1024.
-// Each row starts with its constant and stores 65 pairs. The low bit
+// For atoms, left is a row offset and right is its length in words.
+// Rows end at the last nonzero coefficient. All later columns are
+// implicitly zero, including those introduced by later premises.
+// Each row starts with its constant and stores up to 65 pairs. The low bit
 // of the first word is the sign, the other bits hold the high magnitude.
 // The second word is the low magnitude. Zero has a unique encoding.
 // Stored atoms use w[4096..47776], expression scratch w[48000..64640].
@@ -90,14 +93,18 @@ fn lower_gcd(a: u64, b: u64) -> u64 {
 // Normalize c + g*k >= 0 to floor(c/g) + k >= 0. Both signs of an
 // equality need the original row, so normalize a fresh copy each time.
 fn lower_atom(w: &mut [u64; 65535], source: usize, negate: bool) -> usize {
-    if source < 48000 || source > 65300 || w[2] >= 336 || w[1] > 64 || w[0] > 1024 { return 0; }
+    if source < 48000 || source > 65300 || w[1] > 64 || w[0] > 1024 { return 0; }
     let width: usize = 2 * (1 + w[1] as usize);
     let mut j: usize = 2;
     let mut g: u64 = 0;
+    let mut span: usize = 0;
     while j < width
         decreases width - j
     {
         if w[source + j] > 1 { return 0; }
+        // Exact division by the positive gcd leaves every nonzero
+        // coefficient nonzero. Both signs have the same support.
+        if w[source + j + 1] != 0 { span = j + 2; }
         if g != 1 {
             let coefficient = w[source + j + 1];
             let divisor = lower_gcd(g, coefficient);
@@ -111,11 +118,11 @@ fn lower_atom(w: &mut [u64; 65535], source: usize, negate: bool) -> usize {
         return raw_formula(&mut w, 0, 0, 0);
     }
     let count: usize = w[0] as usize;
-    let rows = w[2];
-    let fresh: usize = 4096 + 130 * (rows as usize);
+    let fresh = w[2] as usize;
+    if span < 4 || span > width || span > 130 || fresh < 4096 || fresh > 47776 - span { return 0; }
     j = 0;
-    while j < width
-        decreases width - j
+    while j < span
+        decreases span - j
     {
         let n: u64 = w[source + j + 1];
         let mut value: u64 = n / g;
@@ -136,21 +143,21 @@ fn lower_atom(w: &mut [u64; 65535], source: usize, negate: bool) -> usize {
     while i < count
         decreases count - i
     {
-        if w[720 + 3 * i] == 1 {
+        if w[720 + 3 * i] == 1 && w[722 + 3 * i] == span as u64 {
             let prior: usize = w[721 + 3 * i] as usize;
-            if prior < 4096 || prior >= fresh { return 0; }
+            if prior < 4096 || prior >= fresh || fresh - prior < span { return 0; }
             j = 0;
-            while j < width && w[prior + j] == w[fresh + j]
-                decreases width - j
+            while j < span && w[prior + j] == w[fresh + j]
+                decreases span - j
             {
                 j += 1;
             }
-            if j == width { return i + 1; }
+            if j == span { return i + 1; }
         }
         i += 1;
     }
-    w[2] = rows + 1;
-    return raw_formula(&mut w, 1, fresh as u64, 0);
+    w[2] = (fresh + span) as u64;
+    return raw_formula(&mut w, 1, fresh as u64, span as u64);
 }
 
 fn clear_form(w: &mut [u64; 65535], p: usize) {
@@ -378,20 +385,26 @@ fn graph_comma(dst: &mut Vec<u8>, number: u64) -> bool uses alloc {
     return put_decimal(&mut dst, number);
 }
 
-fn graph_row(w: &[u64], p: usize, order: &[u64], dst: &mut Vec<u8>) -> bool uses alloc {
+fn graph_row(w: &[u64], p: usize, span: usize, order: &[u64], dst: &mut Vec<u8>) -> bool uses alloc {
     if w.len() != 65535 || p < 4096 || p >= 47776 || order.len() != 65 || w[1] > 64 { return false; }
+    if span < 4 || span > 2 * (w[1] as usize + 1) || span % 2 != 0 || span > 47776 - p { return false; }
     let mut i: usize = 0;
     while i <= w[1] as usize
         decreases 65 - i
     {
         let col: usize = order[i] as usize;
         if col > 64 { return false; }
-        let sign: bool = graph_comma(&mut dst, w[p + 2 * col] & 1);
-        if !sign { return false; }
-        let word: bool = graph_comma(&mut dst, w[p + 2 * col + 1]);
-        if !word { return false; }
-        let high: bool = graph_comma(&mut dst, w[p + 2 * col] >> 1);
-        if !high { return false; }
+        if 2 * col >= span {
+            let zero: bool = append_bytes(&mut dst, b",0,0,0");
+            if !zero { return false; }
+        } else {
+            let sign: bool = graph_comma(&mut dst, w[p + 2 * col] & 1);
+            if !sign { return false; }
+            let word: bool = graph_comma(&mut dst, w[p + 2 * col + 1]);
+            if !word { return false; }
+            let high: bool = graph_comma(&mut dst, w[p + 2 * col] >> 1);
+            if !high { return false; }
+        }
         i += 1;
     }
     return true;
@@ -443,7 +456,7 @@ fn graph_write(w: &[u64], conclusion: usize, dst: &mut Vec<u8>) -> bool uses all
             let bit: bool = graph_comma(&mut dst, x);
             if !bit { return false; }
         } else if tag == 1 {
-            let row: bool = graph_row(&w, x as usize, &order, &mut dst);
+            let row: bool = graph_row(&w, x as usize, y as usize, &order, &mut dst);
             if !row { return false; }
         } else {
             if x == 0 || x > i as u64 { return false; }
@@ -549,6 +562,7 @@ pub fn statement_graph(s: &[u8], prepared: bool, dst: &mut Vec<u8>) -> bool {
 pub fn tree_graph(a: &[u64], claim: usize, dst: &mut Vec<u8>) -> bool {
     if a.len() != 65535 || claim == 0 || a[0] > 65535 || dst.len() != 0 { return false; }
     let mut w: [u64; 65535] = [0; 65535];
+    w[2] = 4096;
     w[5] = 4096;
     let conclusion: usize = lower_term(&a, &mut w, claim, 48000, false, 128);
     if conclusion == 0 || conclusion > 1024 { return false; }

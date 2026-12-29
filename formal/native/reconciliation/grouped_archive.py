@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Cross-check the retained grouped package, proofs and trials as data only.
 
-Run trusted checkout code. For new native or machine proofs use grouped_run.py
+Run trusted checkout code. For new native or machine proofs use carry_run.py --variant grouped
 or grouped_verify.py with independent local toolchains and fresh outputs.
 """
 import argparse
@@ -9,12 +9,13 @@ from dataclasses import replace
 import json
 from pathlib import Path
 import re
+import shutil
 import tempfile
 
 if __package__:
-    from . import grouped_tests, grouped_verify as audit, room_archive as prior
+    from . import carry_run, grouped_verify as audit, room_archive as prior
 else:
-    import grouped_tests
+    import carry_run
     import grouped_verify as audit
     import room_archive as prior
 
@@ -40,8 +41,8 @@ def sources(root):
     for name, total, fixture in [
         ("run", 844, mixes.rebuilt_fixture), ("carry", prior.carry_run.TOTAL, mixes.carry_fixture),
         ("pay-run", prior.pay_verify.TOTAL, mixes.pay_fixture),
-        ("room-run", prior.room_run.TOTAL, mixes.room_fixture),
-        ("grouped-run", audit.grouped_run.TOTAL, mixes.grouped_fixture),
+        ("room-run", carry_run.RELEASES["room"]["total"], mixes.room_fixture),
+        ("grouped-run", carry_run.RELEASES["grouped"]["total"], mixes.grouped_fixture),
     ]:
         run = root / name
         expect(name + " manifest", digest(run / "manifest.json"),
@@ -56,9 +57,9 @@ def sources(root):
         require(len(files) == 8 and files == verify.inventory(root / "package"),
                 "different prepared grouped package")
         prior.carry_run.check_source(root / "carry/package", base, work / "expected-carry")
-        previous = prior.room_run.check_source(capacity / "package", base, work / "expected-room",
+        previous = carry_run.project("room", capacity / "package", base, work / "expected-room",
                                               root / "pay-run")
-        current = audit.grouped_run.check_source(root / "grouped-run/package", base,
+        current = carry_run.project("grouped", root / "grouped-run/package", base,
                                                  work / "expected-grouped", capacity)
         return previous, current
 
@@ -72,12 +73,12 @@ def replay(root, projection, times):
            [prior.MANIFESTS["run"], prior.MANIFESTS["room-run"], MANIFEST])
     expect("primary measurements", record["timing"], times)
     expect("source and rebuild", record["source"],
-           {**projection, "c_sha256": fixture.source, "locked_files": audit.grouped_run.TOTAL + 3})
+           {**projection, "c_sha256": fixture.source, "locked_files": carry_run.RELEASES["grouped"]["total"] + 3})
     image = mixes.arm.Image(run / "measure")
     address, raw = image.symbol(mixes.arm.SYMBOL)
     expected = {"object_sha256": fixture.obj, "function_sha256": verify.digest(raw),
                 "image_sha256": fixture.image, "entry": hex(address),
-                "wrapper_call": verify.wrapper.lift(run / "measure")["call"],
+                "wrapper_call": verify.arm.adapter(run / "measure")["call"],
                 "sections": len(image.sections), "text_bytes": image.text.size}
     rebuild = record["rebuild"]
     expect("linked rebuild", {k: rebuild[k] for k in expected}, expected)
@@ -103,19 +104,17 @@ def proofs(root, previous, current):
     proof = report["grouped"]
     expect("grouped manifest", proof["manifest_sha256"], MANIFEST)
     core, record = audit.grouped_core.generate(run / "package", root / "room-run/package")
-    loop, paths = audit.grouped_iteration.generate(raw)
+    loop, paths = verify.arm.generated("grouped", raw, "GroupedIteration.lean.in")
     for name, text in [("GroupedCore.lean", core), ("GroupedIteration.lean", loop)]:
         expect("generated " + name, report["source"][name], verify.digest(text.encode()))
     expect("projected Core", proof["core"], record)
     expect("loop paths", proof["iteration"], paths)
     entry = proof["entry"]
-    decoder = audit.grouped_arm
     expect("selector", [entry["instructions"], entry["image_sha256"], entry["body_sha256"],
-                        entry["module_sha256"], entry["llvm_changes"], entry["first_reads"],
-                        entry["higher"], entry["address"]],
+                        entry["module_sha256"], entry["address"]],
            [280, digest(run / "measure"), verify.digest(raw), report["source"]["GroupedEntry.lean"],
-            sorted(decoder.EDITS), [68, 120], list(decoder.HI_BRANCHES), proof["wrapper"]["target"]])
-    prior.check_entry(folder, entry, raw, decoder=decoder, variant="Grouped", branch_count=64)
+            proof["wrapper"]["target"]])
+    prior.check_entry(folder, entry, raw, variant="Grouped")
     for name in ("run", "carry", "pay-run", "room-run", "grouped-run"):
         expect(name + " adapter", proof["adapter"], audit.check_adapter(root / name / "measure", folder))
     driver = {}
@@ -143,7 +142,7 @@ def controls(root):
     require("independent Python sums match all 112 states" in mix_log and
             "rejected broken_oracle on retail preflight, exit 101" in mix_log,
             "missing prefix controls")
-    checks = grouped_tests.check(root)
+    checks = input_controls(root)
     expect("independent controls", load(root / "checks/controls.json"), checks)
     return checks
 
@@ -174,6 +173,46 @@ def measurements(root):
     return result
 
 
+def input_controls(bundle):
+    run = bundle / "grouped-run"
+    previous, base = bundle / "room-run", bundle / "run"
+    verify.inputs(run, bundle / "tools", expected_obligations=carry_run.RELEASES["grouped"]["total"])
+    raw = mixes.check_inputs(run, mixes.grouped_fixture(run))
+    report = verify.arm.adapter(run / "measure", controls=True)
+    rejected = []
+    _, _, wrapper = verify.arm.adapter_link(run / "measure")
+    audit.bind_words(wrapper, audit.HERE)
+    for _, label, reason, data in verify.edits("adapter", wrapper):
+        with verify.rejects(rejected, label, reason):
+            audit.bind_words(data, audit.HERE)
+
+    with tempfile.TemporaryDirectory(prefix="grouped-controls-") as tmp:
+        work = Path(tmp)
+        current = shutil.copytree(run, work / "current", symlinks=True)
+        verify.inventory(current)
+        package = current / "package"
+
+        def project():
+            with tempfile.TemporaryDirectory(dir=work) as stage:
+                return carry_run.project("grouped", package, base, Path(stage) / "expected", previous)
+
+        project()
+        receipt = verify.project_controls("grouped", package, project, rejected)
+        witness = next(iter(sorted(receipt.with_suffix(".evidence").iterdir())))
+        key = witness.relative_to(current).as_posix()
+        alternate = mixes.matching_reference(current, grouped_runs.REFERENCES["difference"])
+        for name, label, reason, data in verify.edits(
+                "grouped", (current / "measure").read_bytes(), raw, witness.read_bytes(),
+                alternate, (previous / "kernel.o").read_bytes(), trailing=[key]):
+            with verify.rehashed(current, name, data), verify.rejects(rejected, label, reason):
+                if name == key:
+                    verify.inputs(current, bundle / "tools", expected_obligations=carry_run.RELEASES["grouped"]["total"])
+                else:
+                    mixes.check_inputs(current, mixes.grouped_fixture(current))
+    require(len(rejected) == len(set(rejected)), "duplicate control")
+    return {**report, "count": len(rejected), "rejected": rejected}
+
+
 def check(root):
     print(prior.check_inventory(root), "files agree with the inventory")
     previous, current = sources(root)
@@ -196,4 +235,9 @@ def check(root):
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--archive", type=Path, required=True)
-    check(p.parse_args().archive)
+    p.add_argument("--controls", action="store_true", help="run input controls only")
+    args = p.parse_args()
+    if args.controls:
+        print(json.dumps(input_controls(args.archive), indent=2, sort_keys=True))
+    else:
+        check(args.archive)

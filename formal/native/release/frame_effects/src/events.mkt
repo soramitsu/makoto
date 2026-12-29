@@ -1,0 +1,185 @@
+use std::byte_ranges::claim;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::json::count;
+use std::json::is_value;
+use std::json::item;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::boolean;
+use std::json_value::unsigned;
+
+fn event(out: &mut Writer, index: usize, slot: u64) uses alloc {
+    put(&mut out, b"[\"event\",");
+    number(&mut out, index as u64);
+    put(&mut out, b",");
+    number(&mut out, slot);
+    put(&mut out, b"]");
+}
+
+fn compare(out: &mut Writer, index: usize, slot: u64, expected: &[u8]) uses alloc {
+    put(&mut out, b",[\"eq\",");
+    event(&mut out, index, slot);
+    put(&mut out, b",");
+    put(&mut out, &expected);
+    put(&mut out, b"]");
+}
+
+// The observed offset is only a path selector. The actual symbolic
+// address is still equated to the expected address in the Lean goal.
+fn address(out: &mut Writer, index: usize, base: &[u8], offset: u64) uses alloc {
+    put(&mut out, b",[\"eq\",");
+    event(&mut out, index, 1);
+    put(&mut out, b",[\"+\",");
+    put(&mut out, &base);
+    put(&mut out, b",");
+    number(&mut out, offset);
+    put(&mut out, b"]]");
+}
+
+fn prefix(out: &mut Writer, d: &[u8], rows: &[usize], width: usize) -> Option<()> uses alloc {
+    if width == 0 || width > 3 { return None; }
+    for i in 0usize..width {
+        if i >= rows.len() || i >= 3 { return None; }
+        let row = rows[i];
+        if count(&d, row)? != 4 || !is_value(&d, item(&d,row,0), b"\"store\"") ||
+            unsigned(&d, item(&d,row,2))? != 1 { return None; }
+        address(&mut out, i, b"[\"+\",\"out\",\"start\"]", i as u64);
+        put(&mut out, b",[\"set\",\"prefix_byte\",[\">>>\",\"n\",");
+        number(&mut out, (7*i) as u64);
+        put(&mut out, b"]]");
+        if i+1 < width {
+            put(&mut out, b",[\"set\",\"prefix_byte\",[\"|||\",\"prefix_byte\",128]]");
+        }
+        put(&mut out, b",[\"eq\",[\"resize\",");
+        event(&mut out, i, 3);
+        put(&mut out, b",8],[\"resize\",\"prefix_byte\",8]]");
+    }
+    Some(())
+}
+
+fn checksum(out: &mut Writer, d: &[u8], rows: &[usize], width: usize, nonempty: bool) -> Option<usize> uses alloc {
+    if width == 0 || width > 3 || (!nonempty && width != 1) { return None; }
+    let n = if nonempty { 2usize } else { 1usize };
+    for k in 0usize..n {
+        if k > 1 { return None; }
+        let i = width + k;
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        if count(&d, row)? != 2 || !is_value(&d, item(&d,row,0), b"\"crc\"") ||
+            unsigned(&d, item(&d,row,1))? != 4 { return None; }
+        if k == 0 {
+            compare(&mut out, i, 1, b"18446744073709551615");
+            compare(&mut out, i, 2, b"[\"+\",\"out\",\"start\"]");
+            put(&mut out, b",[\"eq\",");
+            event(&mut out, i, 3);
+            put(&mut out, b",");
+            number(&mut out, width as u64);
+            put(&mut out, b"]");
+            compare(&mut out, i, 4, b"0");
+        } else {
+            compare(&mut out, i, 1, b"\"prefix_crc\"");
+            compare(&mut out, i, 2, b"\"src\"");
+            compare(&mut out, i, 3, b"\"n\"");
+            compare(&mut out, i, 4, b"\"body\"");
+        }
+    }
+    Some(width+n)
+}
+
+// Little-endian byte extraction for both a header field and a machine
+// store. An empty source name selects the observed event value.
+fn octets(out: &mut Writer, name: &[u8], index: usize, size: usize, bits: u64) -> Option<()> uses alloc {
+    if size == 0 || size > 16 || bits == 0 || bits > 128 { return None; }
+    for i in 0usize..size {
+        if i >= 16 { return None; }
+        put(&mut out, b",[\"resize\",[\">>>\",");
+        if name.len() == 0 { event(&mut out, index, 3); }
+        else { put(&mut out, &name); }
+        put(&mut out, b",[\"resize\",");
+        number(&mut out, (8*i) as u64);
+        put(&mut out, b",");
+        number(&mut out, bits);
+        put(&mut out, b"]],8]");
+    }
+    Some(())
+}
+
+fn header(out: &mut Writer) -> Option<()> uses alloc {
+    put(&mut out, b",[\"set\",\"checksum\",[\"^^^\",18446744073709551615,\"final_crc\"]]");
+    put(&mut out, b",[\"set\",\"header\",[\"array\"");
+    let magic = b"NRT0\0\0";
+    for i in 0usize..6 {
+        put(&mut out, b",[\"resize\",");
+        number(&mut out, magic[i] as u64);
+        put(&mut out, b",8]");
+    }
+    octets(&mut out, b"\"schema_value\"", 0, 16, 128)?;
+    put(&mut out, b",[\"resize\",0,8]");
+    octets(&mut out, b"\"payload\"", 0, 8, 64)?;
+    octets(&mut out, b"\"checksum\"", 0, 8, 64)?;
+    put(&mut out, b",[\"resize\",2,8]]]");
+    Some(())
+}
+
+fn writes(out: &mut Writer, d: &[u8], rows: &[usize], first: usize, padded: bool) -> Option<()> uses alloc {
+    let mut used = [0u8;40];
+    let mut zeroed = false;
+    if first > rows.len() { return None; }
+    for i in first..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        if is_value(&d, item(&d,row,0), b"\"zero\"") {
+            if !padded || zeroed || count(&d,row)? != 2 || unsigned(&d,item(&d,row,1))? != 2 { return None; }
+            compare(&mut out, i, 1, b"[\"+\",\"out\",40]");
+            compare(&mut out, i, 2, b"[\"-\",\"start\",40]");
+            zeroed = true;
+            continue;
+        }
+        if !is_value(&d, item(&d,row,0), b"\"store\"") || count(&d,row)? != 4 { return None; }
+        let offset = unsigned(&d,item(&d,row,1))? as usize;
+        let size = unsigned(&d,item(&d,row,2))? as usize;
+        let bits = unsigned(&d,item(&d,row,3))?;
+        let fresh = claim(&mut used, offset, size);
+        if !fresh || offset >= 40 || size > 16 { return None; }
+        address(&mut out, i, b"\"out\"", offset as u64);
+        put(&mut out, b",[\"set\",\"octets\",[\"array\"");
+        octets(&mut out, b"", i, size, bits)?;
+        put(&mut out, b"]]");
+        for j in 0usize..size {
+            if j >= 16 { return None; }
+            put(&mut out, b",[\"eq\",[\"at\",\"octets\",");
+            number(&mut out, j as u64);
+            put(&mut out, b"],[\"at\",\"header\",");
+            number(&mut out, (offset+j) as u64);
+            put(&mut out, b"]]");
+        }
+    }
+    if padded != zeroed { return None; }
+    for i in 0usize..40 { if used[i] == 0 { return None; } }
+    Some(())
+}
+
+pub fn project(raw: &[u8]) -> Option<Vec<u8>> {
+    let d = compact(&raw)?;
+    if count(&d, 0)? != 4 { return None; }
+    let width = unsigned(&d,item(&d,0,0))? as usize;
+    let nonempty = boolean(&d,item(&d,0,1))?;
+    let padded = boolean(&d,item(&d,0,2))?;
+    let rows = array_offsets(&d,item(&d,0,3))?;
+    // Three prefix bytes, two CRC calls, forty one-byte stores and a bzero.
+    if rows.len() > 46 { return None; }
+    let mut out = writer();
+    put(&mut out, b"[[\"eq\",[\"reg\",0],\"used\"]");
+    prefix(&mut out, &d, &rows, width)?;
+    let first = checksum(&mut out, &d, &rows, width, nonempty)?;
+    header(&mut out)?;
+    writes(&mut out, &d, &rows, first, padded)?;
+    put(&mut out, b"]");
+    let result_bytes = finish(out)?;
+    if result_bytes.len() == 0 { return None; }
+    Some(result_bytes)
+}

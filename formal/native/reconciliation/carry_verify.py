@@ -8,10 +8,9 @@ import shutil
 import tempfile
 
 if __package__:
-    from . import arm, carry_arm, carry_core, carry_run, core_row, source, verify
+    from . import arm, carry_core, carry_run, core_row, source, verify
 else:
     import arm
-    import carry_arm
     import carry_core
     import carry_run
     import core_row
@@ -34,11 +33,9 @@ def generate(raw, package, base, output, controls):
     (output / "Linked.lean").write_text(linked, encoding="utf-8")
     core, _ = core_row.generate(baseline, False)
     (output / "CoreRow.lean").write_text(core, encoding="utf-8")
-    entry, iteration, report = carry_arm.lift(raw)
+    code, (entry, iteration, report) = arm.generated("carry", raw, "CarryLinked.lean.in")
     candidate, report["core"] = carry_core.generate(package, baseline, controls)
     (output / "CarryCore.lean").write_text(candidate, encoding="utf-8")
-    code = (HERE / "CarryLinked.lean.in").read_text(encoding="utf-8")
-    code = code.replace("@ENTRY@", entry).replace("@ITERATION@", iteration)
     (output / "CarryLinked.lean").write_text(code, encoding="utf-8")
     code, report["execution"] = arm.batch_module("image", raw, "CarryExecution.lean.in", entry, iteration)
     (output / "CarryExecution.lean").write_text(code, encoding="utf-8")

@@ -1,0 +1,266 @@
+use std::bit_fields::relative;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::decimal::digits;
+use std::json::end;
+use std::json::count;
+use std::json::field;
+use std::json::is_value;
+use std::json::item;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::source_text::replace_unique;
+use std::template::render_two;
+use std::template::render_three;
+
+fn same(d: &[u8], a: usize, b: usize) -> bool {
+    let q = end(&d, a);
+    a < q && q <= d.len() && is_value(&d, b, &d[a..q])
+}
+
+// The reader selects registers in guard order. Several guards can share a
+// call, but repeated observations for a guard must agree. The writer has
+// just one register expression, even across distinct guards.
+fn guards(d: &[u8], reader: bool, pc: u64) -> Option<usize> uses alloc {
+    let rows = array_offsets(&d, field(&d, 0, b"events"))?;
+    let roots = item(&d, field(&d, 0, b"roots"), 0);
+    let mut n = 0usize;
+    let mut reached = false;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        if count(&d, row)? != 3 { return None; }
+        let guard = item(&d, row, 0);
+        let events = item(&d, row, 1);
+        let call = item(&d, row, 2);
+        if guard >= d.len() || d[guard] != 34 { return None; }
+        let mut fresh = true;
+        for j in 0usize..i {
+            if j >= rows.len() { return None; }
+            if same(&d, guard, item(&d, rows[j], 0)) {
+                if reader && !same(&d, call, item(&d, rows[j], 2)) { return None; }
+                fresh = false;
+                break;
+            }
+        }
+        if fresh {
+            if n >= rows.len() { return None; }
+            n += 1;
+        }
+        if is_value(&d, call, b"null") {
+            if reader || (!is_value(&d, events, b"[]") && !is_value(&d, events, b"[\"header\",\"word\"]")) {
+                return None;
+            }
+            continue;
+        }
+        let registers = item(&d, call, 2);
+        if count(&d, call)? != 3 || unsigned(&d, item(&d, call, 0))? != pc
+            || count(&d, registers)? != 3 { return None; }
+        if reader {
+            if !is_value(&d, item(&d, call, 1), b"-96") { return None; }
+        } else if !same(&d, roots, registers) || !is_value(&d, events, b"[\"crc\",\"header\",\"word\"]") {
+            return None;
+        }
+        reached = true;
+    }
+    if !reached || n == 0 { return None; }
+    Some(n)
+}
+
+pub fn capture(d: &[u8], reader: bool, registers: &[u8], route: &[u8]) -> Option<Vec<u8>> {
+    if d.len() == 0 || registers.len() == 0 { return None; }
+    let pc = unsigned(&d, field(&d, 0, b"pc"))?;
+    let callee = unsigned(&d, field(&d, 0, b"target"))?;
+    let bl = unsigned(&d, field(&d, 0, b"bl"))?;
+    if pc % 4 != 0 || bl >> 26 != 37 || relative(pc, bl & 0x3ffffff, 26, 2)? != callee { return None; }
+    let paths = guards(&d, reader, pc)?;
+    let template = string(&d, field(&d, 0, b"template"))?;
+    let mut out = writer();
+    put(&mut out, b"{\"pc\":");
+    number(&mut out, pc);
+    put(&mut out, b",\"bl\":");
+    number(&mut out, bl);
+    if reader { put(&mut out, b",\"caller_stack\":-96,\"callee\":"); }
+    else { put(&mut out, b",\"target\":"); }
+    number(&mut out, callee);
+    if reader { put(&mut out, b",\"selected_guards\":"); }
+    else { put(&mut out, b",\"distinct_path_guards\":"); }
+    number(&mut out, paths as u64);
+    put(&mut out, b"}\n");
+    if reader {
+        let site = digits(pc)?;
+        let dest = digits(callee)?;
+        let source = render_three(&template, &site, &dest, &registers)?;
+        put(&mut out, &source);
+    } else {
+        if route.len() == 0 { return None; }
+        let first = replace_unique(&template, b"REGISTER_PROJECTION", &registers)?;
+        let source = replace_unique(&first, b"ROUTE_PROJECTION", &route)?;
+        put(&mut out, &source);
+    }
+    finish(out)
+}
+
+fn covered(d: &[u8]) -> Option<u64> uses alloc {
+    let symbol = field(&d, 0, b"symbol");
+    let seen = array_offsets(&d, field(&d, 0, b"seen"))?;
+    let size = unsigned(&d, field(&d, 0, b"bytes"))?;
+    if size == 0 || size % 4 != 0 || size / 4 != seen.len() as u64 { return None; }
+    for i in 0usize..seen.len() {
+        if i >= seen.len() || !same(&d, symbol, item(&d, seen[i], 0))
+            || unsigned(&d, item(&d, seen[i], 1))? != i as u64 { return None; }
+    }
+    Some(size / 4)
+}
+
+pub fn observed(d: &[u8], result_bytes: bool, body: &[u8]) -> Option<Vec<u8>> {
+    if d.len() == 0 || body.len() == 0 { return None; }
+    let template = string(&d, field(&d, 0, b"template"))?;
+    let audit = string(&d, field(&d, 0, b"audit"))?;
+    let source = render_two(&template, &body, &audit)?;
+    if !result_bytes { return Some(source); }
+    let address = unsigned(&d, field(&d, 0, b"address"))?;
+    let paths = unsigned(&d, field(&d, 0, b"paths"))?;
+    let n = covered(&d)?;
+    if paths == 0 || address % 4 != 0 { return None; }
+    let mut out = writer();
+    put(&mut out, b"{\"address\":");
+    number(&mut out, address);
+    put(&mut out, b",\"instructions\":");
+    number(&mut out, n);
+    put(&mut out, b",\"paths\":");
+    number(&mut out, paths);
+    put(&mut out, b"}\n");
+    put(&mut out, &source);
+    finish(out)
+}
+
+pub fn stack(d: &[u8]) -> Option<Vec<u8>> {
+    if d.len() == 0 { return None; }
+    covered(&d)?;
+    let targets = array_offsets(&d, field(&d, 0, b"targets"))?;
+    if targets.len() != 1 || unsigned(&d, targets[0])? != unsigned(&d, field(&d, 0, b"read_word"))? {
+        return None;
+    }
+    // StreamingHeader.fastReadBinds and bothReadable select this leaf at
+    // offsets 23 and 31. The two callees use disjoint time intervals.
+    let words = array_offsets(&d, field(&d, 0, b"code"))?;
+    let expected = [0xa9402408u64,0xeb01012a,0xfa472940,0x540006c8,
+                    0x8b010108,0xb9400109,0x3940110a,0xaa0a8129,0x3940150a,0xaa0aa129,
+                    0x3940190a,0xaa0ac12b,0x91001d08,0x39400108,0xaa08e160,0xd65f03c0];
+    for i in 0usize..16 {
+        let ix = if i < 4 { i } else { i + 53 };
+        if ix >= words.len() || unsigned(&d, words[ix])? != expected[i] { return None; }
+    }
+    copy(b"{\"caller\":96,\"bounded_header\":64,\"read_word\":0,\"crc\":32,\"maximum\":160}")
+}
+
+const SEAL: u8 = 0;
+const OPEN: u8 = 1;
+const COMPARE: u8 = 2;
+
+fn mutation(out: &mut Writer, d: &[u8], mode: u8, label: &[u8], pc: u64, word: u64,
+            errors: &[usize], rejected: bool, index: usize) -> Option<()> uses alloc {
+    if index > 0 { put(&mut out, b","); }
+    if !rejected {
+        put(&mut out, b"[\"");
+        put(&mut out, &label);
+        put(&mut out, b"\",");
+        number(&mut out, pc);
+        put(&mut out, b",");
+        number(&mut out, word);
+        put(&mut out, b"]");
+        return Some(());
+    }
+    if index >= errors.len() { return None; }
+    let error = string(&d, errors[index])?;
+    put(&mut out, b"\"");
+    put(&mut out, &label);
+    if mode == COMPARE {
+        if find(&error, b"witness disagrees", 0) >= error.len() { return None; }
+        put(&mut out, b"\":");
+        number(&mut out, pc);
+        return Some(());
+    }
+    put(&mut out, b"\":{\"pc\":");
+    number(&mut out, pc);
+    if mode == SEAL {
+        if find(&error, b"contract", 0) >= error.len() && find(&error, b"CRC", 0) >= error.len() {
+            return None;
+        }
+        put(&mut out, b",\"replacement\":");
+        number(&mut out, word);
+        put(&mut out, b",\"error\":");
+    } else {
+        if equal(&label, b"transfer") {
+            if !equal(&error, b"uncertified reader call") { return None; }
+        } else if equal(&label, b"stack") {
+            if !equal(&error, b"invalid nested header frame or indirect result slot") { return None; }
+        } else if !equal(&error, b"header witness disagrees with its contract") { return None; }
+        put(&mut out, b",\"rejection\":");
+    }
+    put_json(&mut out, &d, errors[index])?;
+    put(&mut out, b"}");
+    Some(())
+}
+
+fn change(out: &mut Writer, d: &[u8], code: &[usize], base: u64, pc: u64, original: u64,
+          altered: u64, label: &[u8], errors: &[usize], rejected: bool, i: usize) -> Option<()> uses alloc {
+    if pc < base { return None; }
+    let ix = ((pc - base) / 4) as usize;
+    if ix >= code.len() || unsigned(&d, code[ix])? != original { return None; }
+    mutation(&mut out, &d, OPEN, &label, pc, altered, &errors, rejected, i)
+}
+
+pub fn controls(d: &[u8], rejected: bool) -> Option<Vec<u8>> {
+    if d.len() == 0 { return None; }
+    let family = field(&d, 0, b"family");
+    let code = array_offsets(&d, field(&d, 0, b"code"))?;
+    let base = unsigned(&d, field(&d, 0, b"base"))?;
+    if base % 4 != 0 || base > 0xffffffff || code.len() > 16777216 { return None; }
+    let mut errors: Vec<usize> = vec_new();
+    let mut out = writer();
+    if rejected {
+        errors = array_offsets(&d, field(&d, 0, b"errors"))?;
+        put(&mut out, b"{");
+    } else { put(&mut out, b"["); }
+    if is_value(&d, family, b"\"writer\"") {
+        if code.len() != 4 || unsigned(&d, code[0])? != 0x8b140101
+            || unsigned(&d, code[1])? != 0xd2800000 || unsigned(&d, code[2])? != 0xaa1503e2
+            || (rejected && errors.len() != 4) { return None; }
+        mutation(&mut out,&d,SEAL,b"source",base,0x8b140121,&errors,rejected,0)?;
+        mutation(&mut out,&d,SEAL,b"destination",base+4,0xd2800020,&errors,rejected,1)?;
+        mutation(&mut out,&d,SEAL,b"size",base+8,0xaa1403e2,&errors,rejected,2)?;
+        mutation(&mut out,&d,SEAL,b"branch",base+12,0x14000001,&errors,rejected,3)?;
+    } else if is_value(&d, family, b"\"reader\"") {
+        if rejected && errors.len() != 5 { return None; }
+        change(&mut out,&d,&code,base,0x4958,0xd2800000,0xd2800020,b"read_mode",&errors,rejected,0)?;
+        change(&mut out,&d,&code,base,0x4954,0x8b1802e1,0x8b1702e1,b"input_offset",&errors,rejected,1)?;
+        change(&mut out,&d,&code,base,0x491c,0xf9400be2,0xf9400fe2,b"input_length",&errors,rejected,2)?;
+        change(&mut out,&d,&code,base,0x495c,0x94001677,0x94000001,b"transfer",&errors,rejected,3)?;
+        change(&mut out,&d,&code,base,0x4878,0xd10183ff,0xd101c3ff,b"stack",&errors,rejected,4)?;
+    } else if is_value(&d, family, b"\"comparison\"") {
+        let mut n = 0usize;
+        for i in 0usize..code.len() {
+            if i >= 16777216 || i >= code.len() { return None; }
+            if unsigned(&d, code[i])? != 0xeb0002bf { continue; }
+            let pc = base + 4 * (i as u64);
+            if n == 0 { mutation(&mut out,&d,COMPARE,b"positive",pc,0xeb1502bf,&errors,rejected,0)?; }
+            else if n == 1 { mutation(&mut out,&d,COMPARE,b"empty",pc,0xeb1502bf,&errors,rejected,1)?; }
+            else { return None; }
+            n += 1;
+        }
+        if n != 2 || (rejected && errors.len() != 2) { return None; }
+    } else { return None; }
+    if rejected { put(&mut out, b"}"); }
+    else { put(&mut out, b"]"); }
+    finish(out)
+}

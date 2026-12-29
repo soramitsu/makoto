@@ -1,0 +1,188 @@
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::byte_fields::contains_word;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::hex_bytes;
+use std::byte_writer::finish;
+use std::coff::table;
+use std::coff::symbol_name;
+use std::hex::decode;
+use std::little_endian::load16;
+use std::little_endian::load32;
+
+fn code(arm: bool) -> Option<Vec<u8>> uses alloc {
+    if arm {
+        return decode(b"000000949f0e0071e00313aa610000540000009402000014000000941f04007120020054e103002ae00313aa00000094080800511f050071280100541f0c0071e1179f1ae20318aae00315aa0000009480fdffb4f80300aa04000014d808809202000014180080d2");
+    }
+    decode(b"e800000000488bcf4183ff037507e800000000eb05e80000000083f80174388bd0488bcfe8000000008d48fe83f901771d83f8038bd54c8bc6498bce0f94c2e800000000488bd84885c074b4eb0c48c7c3b9ffffffeb03488bdd")
+}
+
+fn sites(arm: bool) -> [usize;5] {
+    if arm { return [0usize,16,24,44,76]; }
+    return [1usize,15,22,37,64];
+}
+
+fn index(label: &[u8]) -> usize {
+    if equal(&label,b"ERR_clear_error") { return 0; }
+    if equal(&label,b"SSL_accept") { return 1; }
+    if equal(&label,b"SSL_connect") { return 2; }
+    if equal(&label,b"SSL_get_error") { return 3; }
+    if equal(&label,b"mk_tls_wait") { return 4; }
+    if equal(&label,b"SSL_CTX_load_verify_store") { return 5; }
+    if equal(&label,b"mk_tls_handshake") { return 6; }
+    7
+}
+
+fn forbidden(label: &[u8]) -> bool {
+    contains_word(b"_dupenv_s _wdupenv_s getenv _wgetenv getenv_s _wgetenv_s GetEnvironmentVariableA GetEnvironmentVariableW",&label)
+        || contains_word(b"SSL_CTX_set_default_verify_paths SSL_CTX_set_default_verify_file SSL_CTX_set_default_verify_dir SSL_CTX_set_default_verify_store",&label)
+        || contains_word(b"SSL_CTX_load_verify_locations SSL_CTX_load_verify_file SSL_CTX_load_verify_dir",&label)
+}
+
+fn trust(label: &[u8]) -> bool {
+    for i in 0usize..label.len() {
+        if label[i] > 127 { return false; }
+    }
+    if label.len() >= 6 && starts_with(&label,b"__imp_") {
+        return !forbidden(&label[6..label.len()]);
+    }
+    !forbidden(&label)
+}
+
+struct Interval {
+    start: usize,
+    size: usize,
+    refs: [usize;5],
+}
+
+fn inspect(obj: &[u8], arm: bool) -> Option<Interval> uses alloc {
+    let t = table(&obj, if arm { 0xaa64u16 } else { 0x8664u16 })?;
+    let mut symbols = [usize::MAX;7];
+    let mut section = 0usize;
+    let mut skip = 0usize;
+    for i in 0usize..t.symbols {
+        if skip > 0 { skip -= 1; continue; }
+        if i > 0xffffffff || t.start > 0xffffffff { return None; }
+        let pos = t.start + i*18;
+        if pos+17 >= obj.len() { return None; }
+        skip = obj[pos+17] as usize;
+        if obj[pos+16] != 2 { continue; }
+        let name = symbol_name(&obj,pos,t.strings,t.stop)?;
+        if !trust(&obj[name.start..name.end]) { return None; }
+        let id = index(&obj[name.start..name.end]);
+        if id >= 7 { continue; }
+        if symbols[id] != usize::MAX || load16(&obj,pos+14) != 0x20 || load32(&obj,pos+8) != 0 {
+            return None;
+        }
+        symbols[id] = i;
+        let defined = load16(&obj,pos+12) as usize;
+        if id == 6 { section = defined; }
+        else if defined != 0 { return None; }
+    }
+    if skip != 0 || section < 1 || section > t.count || section > 32767 { return None; }
+    for i in 0usize..7 {
+        if symbols[i] == usize::MAX { return None; }
+    }
+
+    let head = 20 + 40*(section-1);
+    if head+40 > obj.len() || !equal(&obj[head..head+8],b".text$mn") ||
+        load32(&obj,head+36) & 0xff0fffff != 0x60001020 { return None; }
+    let length = load32(&obj,head+16) as usize;
+    let data = load32(&obj,head+20) as usize;
+    let rel = load32(&obj,head+24) as usize;
+    let rows = load16(&obj,head+32) as usize;
+    if t.count > 65535 || data < 20 + 40*t.count || data+length > rel ||
+        rel + 10*rows > t.start || t.start > obj.len() { return None; }
+    let bytes = code(arm)?;
+    let first = if arm { 96usize } else { 128usize };
+    if bytes.len() > 128 || first > 128 { return None; }
+    let stop = first + bytes.len();
+    if stop >= length || data+stop > obj.len() || !equal(&obj[data+first..data+stop],&bytes) { return None; }
+
+    let kind = if arm { 3u16 } else { 4u16 };
+    let offsets = sites(arm);
+    let mut refs = [0usize;5];
+    let mut seen = 0usize;
+    for i in 0usize..rows {
+        let p = rel + 10*i;
+        let offset = load32(&obj,p) as usize;
+        if offset+4 > length || load16(&obj,p+8) != kind { return None; }
+        if offset >= stop || first >= offset+4 { continue; }
+        if seen >= 5 || offset < first || offset-first != offsets[seen] ||
+            load32(&obj,p+4) as usize != symbols[seen] { return None; }
+        refs[seen] = p;
+        seen += 1;
+    }
+    if seen != 5 { return None; }
+    Some(Interval { start:data+first, size:bytes.len(), refs:refs })
+}
+
+pub fn checked(obj: &[u8], arm: bool) -> Option<Vec<u8>> {
+    if obj.len() < 20 { return None; }
+    let span = inspect(&obj,arm)?;
+    if span.size == 0 { return None; }
+    copy(b"ok\n")
+}
+
+fn edit(obj: &mut [u8], arm: bool, pos: usize) -> bool uses alloc {
+    if pos >= obj.len() { return false; }
+    let saved = obj[pos];
+    obj[pos] = saved ^ 1;
+    let refused = match inspect(&obj,arm) { None => true, Some(_) => false, };
+    obj[pos] = saved;
+    refused
+}
+
+pub fn controls(obj: &[u8], arm: bool) -> Option<Vec<u8>> {
+    if obj.len() < 20 { return None; }
+    let span = inspect(&obj,arm)?;
+    if span.size > 128 || span.start > obj.len() || span.size > obj.len()-span.start { return None; }
+    let mut data = copy(&obj)?;
+    for i in 0usize..span.size {
+        let refused = edit(&mut data,arm,span.start+i);
+        if !refused { return None; }
+    }
+    for i in 0usize..5 {
+        if span.refs[i] > usize::MAX-8 { return None; }
+        for part in 0usize..3 {
+            let refused = edit(&mut data,arm,span.refs[i]+4*part);
+            if !refused { return None; }
+        }
+    }
+    let mut out = writer();
+    number(&mut out,(span.size+15) as u64);
+    finish(out)
+}
+
+pub fn replay(source: &[u8]) -> Option<Vec<u8>> {
+    if source.len() == 0 { return None; }
+    let mut out = writer();
+    put(&mut out,&source);
+    put(&mut out,b"\nopen Windows.Tls.Retry\n");
+    for m in 0usize..2 {
+        let data = code(m == 1)?;
+        let offsets = sites(m == 1);
+        if m == 0 { put(&mut out,b"example : encode .x64 = ("); }
+        else { put(&mut out,b"example : encode .arm = ("); }
+        number(&mut out,data.len() as u64);
+        put(&mut out,b", 0x");
+        hex_bytes(&mut out,&data,false);
+        put(&mut out,b", [");
+        for i in 0usize..5 {
+            if i > 0 { put(&mut out,b", "); }
+            put(&mut out,b"(");
+            number(&mut out,offsets[i] as u64);
+            if i == 0 { put(&mut out,b", \"ERR_clear_error\")"); }
+            if i == 1 { put(&mut out,b", \"SSL_accept\")"); }
+            if i == 2 { put(&mut out,b", \"SSL_connect\")"); }
+            if i == 3 { put(&mut out,b", \"SSL_get_error\")"); }
+            if i == 4 { put(&mut out,b", \"mk_tls_wait\")"); }
+        }
+        put(&mut out,b"]) := rfl\n");
+    }
+    put(&mut out,b"#print axioms Windows.Tls.Retry.correspondence\n#print axioms Windows.Tls.Retry.terminal_code\n");
+    finish(out)
+}

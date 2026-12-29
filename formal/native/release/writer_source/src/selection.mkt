@@ -1,0 +1,100 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json::is_value;
+use std::json_value::unsigned;
+use std::json_value::same;
+use std::json_value::array_offsets;
+
+// The observer supplies the same function numbers used for the linked
+// image. Reject a number that selects a different qualified Core name.
+fn selected(d: &[u8], fns: &[usize], id: usize, namespace: &[u8]) -> Option<usize> {
+    let n = unsigned(&d, id)?;
+    if n >= fns.len() as u64 { return None; }
+    let i = n as usize;
+    if i >= fns.len() { return None; }
+    let f = fns[i];
+    let name = field(&d, f, b"name");
+    if !is_value(&d, field(&d, name, b"module"), &namespace) { return None; }
+    Some(f)
+}
+
+fn names(out: &mut Writer, d: &[u8], list: usize) -> Option<()> uses alloc {
+    let rows = array_offsets(&d, list)?;
+    put(&mut out, b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if i != 0 { put(&mut out, b","); }
+        put_json(&mut out, &d, field(&d, rows[i], b"name"))?;
+    }
+    put(&mut out, b"]");
+    Some(())
+}
+
+fn writers(out: &mut Writer, d: &[u8], core: usize) -> Option<()> uses alloc {
+    let types = array_offsets(&d, field(&d, core, b"types"))?;
+    let mut found = false;
+    for i in 0usize..types.len() {
+        if i >= types.len() { return None; }
+        let record = field(&d, types[i], b"Struct");
+        if is_value(&d, field(&d, record, b"name"), b"{\"module\":\"encoder\",\"name\":\"Writer\"}") {
+            if found { return None; }
+            found = true;
+            names(&mut out, &d, field(&d, record, b"fields"))?;
+        }
+    }
+    if !found { return None; }
+    Some(())
+}
+
+fn request(out: &mut Writer, d: &[u8], fns: &[usize], job: usize) -> Option<()> uses alloc {
+    let name = field(&d, job, b"name");
+    let f = selected(&d, &fns, field(&d, job, b"encoder"), b"\"encoder\"")?;
+    if !same(&d, field(&d, field(&d, f, b"name"), b"name"), name) { return None; }
+    put(&mut out, b"{\"name\":");
+    put_json(&mut out, &d, name)?;
+    put(&mut out, b",\"ensures\":");
+    put_json(&mut out, &d, field(&d, f, b"ensures"))?;
+    if !is_value(&d, name, b"\"write_text\"") {
+        if !is_value(&d, name, b"\"write_field\"") && !is_value(&d, name, b"\"write_bytes\"")
+            && !is_value(&d, name, b"\"write_string\"") { return None; }
+        let id = field(&d, job, b"payload");
+        let g = selected(&d, &fns, id, b"\"payload\"")?;
+        if !same(&d, field(&d, field(&d, g, b"name"), b"name"), name) { return None; }
+        put(&mut out, b",\"body\":");
+        put_json(&mut out, &d, field(&d, f, b"body"))?;
+        put(&mut out, b",\"payload\":");
+        put_json(&mut out, &d, id)?;
+    }
+    put(&mut out, b"}");
+    Some(())
+}
+
+pub fn select_jobs(d: &[u8]) -> Option<Vec<u8>> {
+    if d.len() == 0 { return None; }
+    let core = field(&d, 0, b"core");
+    let fns = array_offsets(&d, field(&d, core, b"fns"))?;
+    let advance = field(&d, 0, b"advance");
+    let f = selected(&d, &fns, advance, b"\"encoder\"")?;
+    if !is_value(&d, field(&d, field(&d, f, b"name"), b"name"), b"\"advance\"") { return None; }
+    let requests = array_offsets(&d, field(&d, 0, b"requests"))?;
+    if requests.len() == 0 || requests.len() > 4 { return None; }
+    let mut out = writer();
+    put(&mut out, b"{\"advance\":");
+    put_json(&mut out, &d, advance)?;
+    put(&mut out, b",\"specs\":");
+    names(&mut out, &d, field(&d, core, b"spec_fns"))?;
+    put(&mut out, b",\"writers\":[");
+    writers(&mut out, &d, core)?;
+    put(&mut out, b"],\"jobs\":[");
+    for i in 0usize..requests.len() {
+        if i >= requests.len() { return None; }
+        if i != 0 { put(&mut out, b","); }
+        request(&mut out, &d, &fns, requests[i])?;
+    }
+    put(&mut out, b"]}");
+    finish(out)
+}

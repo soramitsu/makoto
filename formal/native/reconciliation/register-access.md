@@ -1,6 +1,6 @@
 # Arm register accessors
 
-The [reader](register_access.py) parses all 743 Sail bitfield
+The [Makoto reader](register_fields/src/layout.mkt) parses all 743 Sail bitfield
 declarations and 5,836 field names in the pinned model. It checks every
 indexed `z_get_` and `z_update_` body in each complete C emission.
 259 source types have emitted helpers. A field can be declared without
@@ -73,9 +73,9 @@ bound across the three emissions.
 
 ## Native comparison
 
-The [test generator](register_trials.py) links a separate driver to
-the corresponding unmodified Arm object and the Sail runtime. The
-independent oracle enumerates bit positions from low to high. Each
+The [test generator](register_fields/src/trials.mkt) emits a separate
+driver for each Arm object. The [host](terminal_boot.py) links each
+driver to its object and the Sail runtime. The independent oracle enumerates bit positions from low to high. Each
 accessor receives zero, all ones, two alternating patterns, each
 single set bit and each single clear bit. Updates also receive each
 single set and clear field bit. The driver checks wide inputs remain
@@ -86,29 +86,70 @@ expected result without invoking the emulator.
 
 ## Reproduction
 
-Set `packet` to the Sail qualification directory, `arm` to the
+With Kamotsu and Makotoc from this checkout, run
+`sh formal/native/reconciliation/register_fields/test.sh` for a portable
+fixture. It checks the Lean table and C driver bytes, 1,060 trial inputs
+and results, scratch lifetimes and rejection of edited evidence. It
+needs jq and either `shasum` or `sha256sum`.
+
+For the qualification, set `packet` to the Sail qualification directory, `arm` to the
 dispatch qualification's `arm64` subdirectory, and `root` to the
 new qualification. The first command checks the archive on its own.
 For a native rerun use the matching Apple Clang, LP64 GMP and Lean
 4.30.0 toolchain. Set `leanbin` to the folder containing both Lean
 executables and `gmp` to the GMP prefix. Use fresh output paths.
-The [object build](register_objects.py) pins the three object hashes.
+The [object build](register_objects.sh) uses Kamotsu from this checkout
+and `bzip2`. Makoto checks the Sail archive, six headers, C sources and
+the three object hashes. The shell starts Clang in each fresh directory.
 It also supplies the first two objects for the [barrier check](barrier-effects.md).
 
 ```sh
 d=formal/native/reconciliation
-python3.12 -OBS "$d/register_access.py" --packet "$packet" --arm "$arm" \
+python3.12 -OBS "$d/terminal_boot.py" --registers --packet "$packet" --arm "$arm" \
   --archive "$root/registers"
 work=$(mktemp -d)
-python3.12 -OBS "$d/register_objects.py" --packet "$packet" --arm "$arm" \
+export KAMOTSU="$PWD/target/release/kamotsu"
+sh "$d/register_objects.sh" --packet "$packet" --arm "$arm" \
   --gmp "$gmp" --out "$work/objects"
 fixed_object="$work/objects/fixed/armv9.o"
 nofold_object="$work/objects/no-fold/armv9.o"
 stock_object="$work/objects/stock/armv9.o"
-python3.12 -OBS "$d/register_access.py" --packet "$packet" --arm "$arm" \
+python3.12 -OBS "$d/terminal_boot.py" --registers --packet "$packet" --arm "$arm" \
   --objects "$fixed_object" "$nofold_object" "$stock_object" --gmp "$gmp" \
   --lean-bin "$leanbin" --jobs 3 --out "$work/registers"
 ```
+
+## Port comparison
+
+The [model scan](register_fields/src/scan.mkt), [scratch analysis](register_fields/src/cells.mkt)
+and [report writer](register_fields/src/report.mkt) run in Makoto. The
+Python launcher stages authenticated files, starts Clang and Lean, and
+passes results to the readers. The trial oracle uses
+`std::bit_fields::gather128` and `scatter128`. It is independent of
+the C definitions and of the proof table generator.
+
+The old and new readers agreed on the layouts, helper digests, scratch
+histories and mutation counts from three controlled C models. Both
+generated the same C drivers, Lean table, 659,094 input records and
+expected words. The linked trials returned those words. Both readers
+also rejected nine changes to the Sail declarations, 16 to the runtime,
+ten to the split update and 22 to scratch lifetimes.
+
+Lean and `leanchecker` accepted the seven modules in both fresh
+runs. The reports differed only in the three independently linked
+program hashes. Each launcher replayed the other’s archive and refused
+nine archive changes covering report and module bytes, an observation,
+build metadata, Lean logs, trial and mutation counts and the proof total.
+The archive edits reused the checked model scans.
+
+The historical model and object bytes were unavailable. Local copies
+of the [barrier comparison models](barrier-effects.md) and a stock
+emission were used with temporary comparison pins. The wide-record
+lifetime macros were reformatted. The control included two added
+getters, two reconstructed shift computations and the corresponding
+36 scratch cells. The stock object needed the null coverage hook for
+the local Sail runtime. Both launchers rejected these models under the
+published pins. This comparison leaves the historical replay open.
 
 ## Scope
 

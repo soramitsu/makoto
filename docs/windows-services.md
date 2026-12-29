@@ -122,10 +122,11 @@ the installed inputs. To exercise the resulting compiler and provider run
 ```powershell
 $arch = Split-Path $env:MAKOTO_WINDOWS_CRYPTO -Leaf
 python -B scripts/windows-crypto/check-provider.py --architecture $arch --kamotsu target/release/kamotsu.exe
-python -B formal/native/windows/chacha.py
+& ./formal/native/windows/provider_cases/run.ps1 -Architecture $arch
 python -B scripts/windows-crypto/check-crypto.py --architecture $arch --kamotsu target/release/kamotsu.exe
 python -B scripts/windows-crypto/check-tls.py --architecture $arch
-python -B formal/native/windows/tls_trace.py --architecture $arch --output target/tls-trace.json
+$env:KAMOTSU = (Resolve-Path target/release/kamotsu.exe).Path
+python -B scripts/windows-crypto/check-tls.py --architecture $arch --trace-output target/tls-trace.json
 ```
 
 Use `--offline --check` on the builder and `--check` on the staging command
@@ -216,7 +217,7 @@ sign on behalf of the operator or alter the inputs to the machine audit.
 
 ### Prepare an offline review
 
-The [review packet tool](../formal/native/windows/review_packet.py) collects
+The [Makoto packet checker](../formal/native/windows/receipt_checks/src/packet.mkt) collects
 the exact review subjects and sealed specifications for all 15 packages,
 including the linked interface of `echo`. Start with fresh local exports.
 Use the [provider setup](#static-tls-and-cryptography) and build the release
@@ -227,9 +228,16 @@ $arch = Split-Path $env:MAKOTO_WINDOWS_CRYPTO -Leaf
 python -B scripts/check-windows-reviews.py --policies scripts/windows-reviews/policies --approvals scripts/windows-reviews/signatures.json --export target/windows-reviewed
 python -B scripts/windows-crypto/check-crypto.py --architecture $arch --kamotsu target/release/kamotsu.exe --export target/windows-provider
 python -B scripts/windows-crypto/check-tls.py --architecture $arch --kamotsu target/release/kamotsu.exe --export target/windows-provider
-python -B formal/native/windows/tls_trace.py --architecture $arch --output target/windows-provider/tls-trace.json
-python -B formal/native/windows/review_packet.py $arch --reviewed target/windows-reviewed --provider target/windows-provider --export target/windows-review-packet
+$env:KAMOTSU = (Resolve-Path target/release/kamotsu.exe).Path
+python -B scripts/windows-crypto/check-tls.py --architecture $arch --trace-output target/windows-provider/tls-trace.json
+python -B formal/native/windows/release_bundle.py packet $arch --reviewed target/windows-reviewed --provider target/windows-provider --export target/windows-review-packet
 ```
+
+The [release adapter](../formal/native/windows/release_bundle.py) checks the
+ZIP archives and supplies only the verified subjects and Ofuda to Makoto.
+The checker reads the checkout specifications, reconstructs the sealed
+interfaces and writes a fresh directory. The portable comparison runs with
+`sh formal/native/windows/receipt_checks/test.sh`.
 
 Check the package and specification digests in `index.json` against an
 independently generated packet. Review each specification and its exact
@@ -313,7 +321,7 @@ foreach ($arch in "x86_64", "aarch64") {
 }
 gh run download $run --repo soramitsu/makoto --name "windows-qualification-$attempt" --dir "$root/final"
 if ($LASTEXITCODE) { throw "Qualification download failed" }
-python -B formal/native/windows/qualify.py --inputs $root --proofs "$root/proofs" --run-id $run --attempt $attempt --commit $commit --verify "$root/final/windows-qualification.json" @review
+python -B formal/native/windows/compare_targets.py --qualify --inputs $root --proofs "$root/proofs" --run-id $run --attempt $attempt --commit $commit --verify "$root/final/windows-qualification.json" @review
 if ($LASTEXITCODE) { throw "Release verification failed" }
 ```
 

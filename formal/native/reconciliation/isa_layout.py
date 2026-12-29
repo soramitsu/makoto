@@ -174,8 +174,11 @@ def transfer_inventory(safety, image):
     Both halves of a paired transfer count. Dynamic order is checked by
     the instruction model. The offset inventory is a set of access sites.
     """
+    return check_operands(safety, *isa_runtime.cross.image(image))
+
+
+def check_operands(safety, digest, code):
     cross = isa_runtime.cross
-    digest, code = cross.image(image)
     check(digest == safety["image_sha256"], "different access image")
     expected = Counter()
     for name, body in code.items():
@@ -192,6 +195,46 @@ def transfer_inventory(safety, image):
     return dict(words=len({(name, pc) for name,pc,_,_ in expected}),
                 loads=sum(n for (_,_,write,_), n in expected.items() if not write),
                 stores=sum(n for (_,_,write,_), n in expected.items() if write))
+
+
+class Reader:
+    """Return observations of the actual layout, runtime and Sail models."""
+
+    def observe(self, command, *args):
+        from pathlib import Path
+        import struct
+        from tempfile import TemporaryDirectory
+        if __package__:
+            from . import isa_sail as sail
+        else:
+            import isa_sail as sail
+
+        rt = isa_runtime
+        if command == "layout":
+            return OUTER_SP, OUTER_SP - ADAPTER_SP + 608, ROWS - args[0] * args[1]
+        if command == "footprints":
+            return footprints(dict(caller=dict(calls=args[0])))
+        if command == "addresses":
+            spans = [(k, 0, size, k in WRITABLE) for k, (size, _) in OBJECTS.items() if k != "image"]
+            return addresses(spans + args[1], shared=args[0])["separated_pairs"]
+        if command == "sail":
+            with TemporaryDirectory() as folder:
+                path = Path(folder) / "instrs64.sail"
+                path.write_text(args[0])
+                return sail.audit(path, {})
+        if command == "extract":
+            return sail.extract(args[:-1], args[-1])
+        raw = struct.pack("<I", int(args[0], 16))
+        if command == "inventory":
+            report = dict(image_sha256="test", batch=dict(accesses=args[1]), caller=dict(accesses=[]))
+            return check_operands(report, "test", {"batch": raw})
+        op, = rt.cross.decode(raw, 0x1000)
+        if command == "ext":
+            return sail.ext(op, dict(zip(("Q", "imm4", "Rd", "Rn", "Rm"), args[1:], strict=True)))
+        if command == "load":
+            state = rt.mem.State(dict(x0=rt.STACK + args[1], sp=rt.STACK), {}, ())
+            return rt.step(state, op, args[2])
+        raise ValueError("unknown architecture request")
 
 
 def audit(safety, image):

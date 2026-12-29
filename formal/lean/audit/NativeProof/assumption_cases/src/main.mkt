@@ -1,0 +1,74 @@
+mod fixtures;
+mod ledger;
+mod edits;
+mod review;
+use std::byte_fields::contains_word;
+use std::bytes::equal;
+use std::decimal::argument;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::fs::write_new;
+use std::json::item;
+use std::json::count;
+use std::json_value::array_offsets;
+use std::json_value::string;
+
+fn write(path: &[u8], source: &[u8]) -> Option<()> uses fs {
+    match write_new(&path,&source) { Ok(_) => Some(()), Err(_) => None, }
+}
+
+fn install(files: &[u8]) -> Option<()> uses fs,alloc {
+    let rows = array_offsets(&files,0)?;
+    if rows.len() != 1 && rows.len() != 5 { return None; }
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        if count(&files,row)? != 2 { return None; }
+        let path = string(&files,item(&files,row,0))?;
+        let text = string(&files,item(&files,row,1))?;
+        if !contains_word(b"src/main.mkt src/zed.mkt src/zed.spec.mkt src/zed.proof.mkt src/alpha.mkt",&path) { return None; }
+        write(&path,&text)?;
+    }
+    Some(())
+}
+
+fn run() -> Option<()> uses env,fs,io,alloc {
+    let mode = path_argument(1)?;
+    let folder = path_argument(2)?;
+    if equal(&mode,b"ledger") {
+        let raw = read_argument(3,16777216)?;
+        let data = review::messages(&raw)?;
+        let codes = fixtures::read_file(&folder,b"kamotsu/src/codes.rs")?;
+        let entry = ledger::code(&codes,b"LEDGER_ENTRY")?;
+        let log = ledger::audited(&data,&entry)?;
+        print_bytes(&log);
+        return Some(());
+    }
+    let id = argument(3,97)? as usize;
+    if equal(&mode,b"parsed") || equal(&mode,b"linked") {
+        let data = fixtures::parsed(&folder,id)?;
+        if equal(&mode,b"linked") { install(&data)?; }
+        print_bytes(&data);
+        return Some(());
+    }
+    let sample = fixtures::fixture(&folder,id)?;
+    if equal(&mode,b"program") { print_bytes(&sample.source); }
+    else if equal(&mode,b"label") { print_bytes(&sample.label); }
+    else if equal(&mode,b"install") {
+        write(b"src/main.mkt",&sample.source)?;
+        if sample.companion.len() > 0 { write(b"src/source.mkt",&sample.companion)?; }
+        print_bytes(&sample.action);
+    } else if equal(&mode,b"verify") {
+        let crates = path_argument(4)?;
+        let logs = path_argument(5)?;
+        review::verify(&sample,&crates,&logs)?;
+    } else { return None; }
+    Some(())
+}
+
+fn main() -> u8 uses env,fs,alloc,io {
+    match run() {
+        Some(_) => 0,
+        None => { eprint_bytes(b"refused assumption fixture, ledger or compiler diagnostic\n"); 1 },
+    }
+}

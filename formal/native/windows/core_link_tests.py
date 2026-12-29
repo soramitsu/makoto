@@ -11,7 +11,6 @@ from unittest.mock import patch
 import compare_targets
 import core_link
 import diagnostic_schedules
-import reader
 import receipt
 import refine
 import write_schedules
@@ -281,9 +280,9 @@ class ProjectionTests(unittest.TestCase):
 
 class ReaderTests(unittest.TestCase):
     def test_local_export_requires_explicit_provenance_mode(self):
-        args = ["reader.py", "x86_64", "--inputs", "export", "--makotoc", "makotoc", "--bound", "2"]
+        args = ["refine.py", "reader", "x86_64", "--inputs", "export", "--makotoc", "makotoc", "--bound", "2"]
         with patch("sys.argv", args), patch("sys.stderr"), self.assertRaises(SystemExit) as error:
-            reader.main()
+            refine.main()
         self.assertEqual(error.exception.code, 2)
 
     def test_regression_archive_is_regenerated_and_complete(self):
@@ -292,18 +291,31 @@ class ReaderTests(unittest.TestCase):
         check.mkdir()
         image, raw = b"image", b"core"
         origin = {"manifest_sha256": "producer"}
-        entry = dict(core=reader.receipt.digest("core", raw),
-                     artifact=reader.receipt.digest("artifact", image),
+        entry = dict(core=receipt.digest("core", raw),
+                     artifact=receipt.digest("artifact", image),
                      toolchain="tool", goals=[["first", "a"], ["second", "b"]], reviewed=False)
-        self.enterContext(patch.object(reader, "declarations", return_value="-- reader inputs"))
-        self.enterContext(patch.object(reader, "binding", return_value=(image, entry)))
-        files = reader.archive("x86_64", image, raw, entry, origin)
-        for name, data in files.items():
-            (check / name).write_bytes(data)
-        reader.export(check, output, files)
+        self.enterContext(patch.object(refine, "reader_input", return_value="-- reader inputs"))
+        self.enterContext(patch.object(refine, "reader_binding", return_value=(image, entry)))
+        # Construct the producer directory independently of archive verification.
+        modules = (*refine.MODEL, *core_link.DECODERS, "CoreSource", "DecodeSource",
+                   "CoreRefinement", "SourceRefinement", "Reader")
+        for module in modules:
+            (check / f"{module}.lean").write_bytes(refine.module_path(module).read_bytes())
+        (check / "lean-toolchain").write_bytes((refine.ROOT / "formal/lean/lean-toolchain").read_bytes())
+        (check / "ReaderInput.lean").write_bytes(b"-- reader inputs")
+        (check / "ReaderControls.lean").write_bytes((refine.HERE / "reader_plans/ReaderControls.lean.in").read_bytes())
+        parts, proof = refine.reader_proofs([[], [125]], 2)
+        for name, code in parts.items():
+            (check / f"{name.capitalize()}.lean").write_bytes(code.encode())
+        (check / "ReaderProof.lean").write_bytes(proof.encode())
+        (check / "Reader.olean").write_bytes(b"never publish this object")
+        refine.reader_archive(check, "x86_64", image, raw, entry, origin, output=output)
+        files = {f.name: f.read_bytes() for f in output.iterdir()}
+        self.assertEqual(len(files), 86)
+        self.assertNotIn("Reader.olean", files)
 
         def verify(producer=origin, tool="tool"):
-            return reader.check_archive(output, root, "x86_64", producer, tool)
+            return refine.check_reader_archive(output, root, "x86_64", producer, tool)
 
         self.assertEqual(verify()[:2], (raw, entry["goals"]))
         for name in ("Reader.lean", "ReaderInput.lean", "ReaderControls.lean", "ReaderProof.lean",
@@ -319,7 +331,7 @@ class ReaderTests(unittest.TestCase):
             verify(producer={"unsigned": True})
         (check / "ReaderProof.lean").write_bytes(b"-- unchecked")
         with self.assertRaisesRegex(ValueError, "ReaderProof"):
-            reader.export(check, root / "bad", files)
+            refine.reader_archive(check, "x86_64", image, raw, entry, origin, output=root / "bad")
         self.assertFalse((root / "bad").exists())
         (output / "Batch0.lean").rename(output / "Extra.lean")
         with self.assertRaisesRegex(ValueError, "inventory"):
@@ -330,16 +342,16 @@ class ReaderTests(unittest.TestCase):
         for name in ("escape.ofuda", "escape.json", "escape.exe", "provenance.json"):
             (root / name).touch()
         with self.assertRaisesRegex(ValueError, "inventory"):
-            reader.binding(root, "x86_64")
+            refine.reader_binding(root, "x86_64")
         (root / "provenance.json").unlink()
         with self.assertRaisesRegex(ValueError, "inventory"):
-            reader.binding(root, "x86_64", signed=True)
+            refine.reader_binding(root, "x86_64", signed=True)
 
     def test_plan_requires_byte_paths_and_connected_prefixes(self):
         for paths in ({}, [False], [[], [True]], [[], ["0"]], [[], [256]], [[], [-1]],
                       [[], [1], [1, 2]], [[], []], [[1]], [[], [1.0]]):
             with self.subTest(paths=paths), self.assertRaises(ValueError):
-                reader.proofs(paths, 2)
+                refine.reader_proofs(paths, 2)
 
     def test_batches_split_at_exact_byte_and_cover_both_ends(self):
         # Parse the actual generated terms. The final proof must place each
@@ -348,7 +360,7 @@ class ReaderTests(unittest.TestCase):
             for markers in ([], [0, 1, 7, 8, 24, 254, 255], [125], range(256)):
                 paths = [prefix[:i] for i in range(len(prefix) + 1)]
                 paths.extend(prefix + [i] for i in markers)
-                parts, proof = reader.proofs(paths, len(prefix) + 2)
+                parts, proof = refine.reader_proofs(paths, len(prefix) + 2)
                 branch = proof.split(f"Source.Reader.Covers source program bound {prefix} :=\n")[1]
                 terms = re.findall(r"batch\d+|single \(i := \d+\) node\d+", branch.splitlines()[0])
                 seen, split = [], []
@@ -356,7 +368,7 @@ class ReaderTests(unittest.TestCase):
                     if term.startswith("batch"):
                         scope = parts[term].split(f"Range source program bound {prefix} ")[1]
                         base, count = map(int, scope.split(" :=")[0].split())
-                        self.assertTrue(0 < count <= reader.refine.BLOCK_SIZE)
+                        self.assertTrue(0 < count <= refine.BLOCK_SIZE)
                     else:
                         base = int(term.split(" := ")[1].split(")")[0])
                         count, child = 1, term.split()[-1]
@@ -368,11 +380,11 @@ class ReaderTests(unittest.TestCase):
                 self.assertEqual(split, list(markers))
 
     def test_no_reads_and_adaptive_cover(self):
-        parts, proof = reader.proofs([], 0)
+        parts, proof = refine.reader_proofs([], 0)
         self.assertFalse(parts)
         self.assertIn("leaf (by decide +kernel)", proof)
-        parts, proof = reader.proofs([[], [125]], 2)
-        self.assertEqual((parts, proof), reader.proofs([[125], []], 2))
+        parts, proof = refine.reader_proofs([[], [125]], 2)
+        self.assertEqual((parts, proof), refine.reader_proofs([[125], []], 2))
         self.assertEqual(len(parts), 65)
         self.assertEqual(proof.count("branch (by decide +kernel)"), 2)
         self.assertIn("single (i := 125) node0", proof)

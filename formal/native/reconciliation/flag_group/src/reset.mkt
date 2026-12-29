@@ -1,0 +1,172 @@
+use std::bytes::equal;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json_value::array_offsets;
+use std::json_value::encoded;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_object::index;
+use std::json_object::get;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_members::object;
+use std::sha256::hex;
+
+pub fn driver(machine: &[u8]) -> Option<Vec<u8>> {
+    let end = std::bytes::find(&machine,b"int main(",0);
+    if end >= machine.len() { return None; }
+    let mut out = writer();
+    put(&mut out,&machine[0..end]);
+    put(&mut out,b"\n");
+    put(&mut out,b"int main(int argc, char **argv) {\n");
+    put(&mut out,b"    if (argc != 3) return 1;\n");
+    put(&mut out,b"    const uint32_t word = (uint32_t)strtoul(argv[1], NULL, 10);\n");
+    put(&mut out,b"    const unsigned flags = (unsigned)strtoul(argv[2], NULL, 10);\n");
+    put(&mut out,b"    if (flags >= 16) return 2;\n");
+    put(&mut out,b"    model_init();\n");
+    put(&mut out,b"    z__InitSystem(UNIT);\n");
+    put(&mut out,b"    store(0,0xd2800001,4);\n");
+    put(&mut out,b"    store(4,0xf2a00001 | (flags << 17),4);\n");
+    put(&mut out,b"    store(8,0xd51b4201,4);\n");
+    put(&mut out,b"    store(12,word,4);\n");
+    put(&mut out,b"    for (int i=0;i<3;i++) {\n");
+    put(&mut out,b"        zstep_model(UNIT);\n");
+    put(&mut out,b"        if (have_exception) return 3;\n");
+    put(&mut out,b"    }\n");
+    put(&mut out,b"    observe();\n");
+    put(&mut out,b"    zstep_model(UNIT);\n");
+    put(&mut out,b"    observe();\n");
+    put(&mut out,b"    if (have_exception) return 4;\n");
+    put(&mut out,b"    model_fini();\n");
+    put(&mut out,b"    return 0;\n");
+    put(&mut out,b"}\n");
+    let data = finish(out)?;
+    if data.len() < 32 { return None; }
+    Some(data)
+}
+
+// The oracle below uses the bits of the input index directly. It does
+// not evaluate either of the symbolic expressions in the Lean program.
+fn trial(data: &[u8], at: usize, i: usize, flags: u64) -> Option<()> uses alloc {
+    if flags >= 16 { return None; }
+    let pair = array_offsets(&data,at)?;
+    if pair.len() != 2 { return None; }
+    let before = array_offsets(&data,pair[0])?;
+    let after = array_offsets(&data,pair[1])?;
+    if before.len() != 56 || after.len() != 56 { return None; }
+    let mut x = [0u64;56];
+    for j in 0usize..56usize {
+        if j >= before.len() { return None; }
+        x[j] = unsigned(&data,before[j])?;
+    }
+    let n = (flags >> 3u32) & 1;
+    let z = (flags >> 2u32) & 1;
+    let c = (flags >> 1u32) & 1;
+    let v = flags & 1;
+    if x[0] != 12 || x[3] != 0 || x[4] != 0xd51b4201 || x[5] != 14 || x[8] != 0 ||
+       x[29] != 3 || x[38] != n || x[52] != z || x[39] != c || x[51] != v ||
+       x[55] != 702 { return None; }
+    let op = layout::op(i)?;
+    x[0] = 16;
+    x[4] = op.word;
+    x[55] = op.site;
+    if i == 0 {
+        x[38] = 0;
+        x[52] = z | v;
+        x[39] = c & (v ^ 1);
+        x[51] = 0;
+    } else if i == 1 {
+        x[39] = c ^ 1;
+    } else {
+        x[38] = (c ^ 1) & (z ^ 1);
+        x[52] = z & c;
+        x[39] = c | z;
+        x[51] = (c ^ 1) & z;
+    }
+    for j in 0usize..56usize {
+        if j >= after.len() || unsigned(&data,after[j])? != x[j] { return None; }
+    }
+    Some(())
+}
+
+pub fn digest(text: &[u8]) -> bool {
+    if text.len() != 64 { return false; }
+    for i in 0usize..64usize {
+        if i >= text.len() { return false; }
+        let c = text[i];
+        if !(c >= 48 && c <= 57) && !(c >= 97 && c <= 102) { return false; }
+    }
+    true
+}
+
+pub fn inspect(data: &[u8]) -> Option<Vec<u8>> {
+    let program = string(&data,field(&data,0,b"program"))?;
+    let rows = index(&data,field(&data,0,b"rows"))?;
+    if !digest(&program) || rows.keys.len() != 3 { return None; }
+    for i in 0usize..3usize {
+        let x = layout::op(i)?;
+        let cases = array_offsets(&data,get(&rows,&x.key)?)?;
+        if cases.len() != 16 { return None; }
+        for j in 0usize..16usize {
+            if j >= cases.len() { return None; }
+            trial(&data,cases[j],i,j as u64)?;
+        }
+    }
+    let ok = std::bytes::copy(b"ok")?;
+    if ok.len() != 2 { return None; }
+    Some(ok)
+}
+
+fn metadata(doc: &[u8], entries: &mut Vec<u8>) -> Option<()> uses alloc {
+    let names = b"parent,model,object";
+    for i in 0usize..3usize {
+        let span = std::byte_fields::column(&names,i,44)?;
+        let key = std::bytes::copy(&names[span.start..span.end])?;
+        let raw = string(&doc,field(&doc,0,&key))?;
+        if !digest(&raw) { return None; }
+        add(&mut entries,&key,&raw,true)?;
+    }
+    let source = string(&doc,field(&doc,0,b"driver"))?;
+    let header = string(&doc,field(&doc,0,b"header"))?;
+    let a = hex(&source);
+    let b = hex(&header);
+    add(&mut entries,b"driver",&a,true)?;
+    add(&mut entries,b"header",&b,true)?;
+    Some(())
+}
+
+pub fn report(doc: &[u8]) -> Option<Vec<u8>> {
+    let data = encoded(&doc,field(&doc,0,b"native"))?;
+    let ok = inspect(&data)?;
+    let conclusions = unsigned(&doc,field(&doc,0,b"conclusions"))?;
+    let defs = index(&doc,field(&doc,0,b"definitions"))?;
+    let modules = index(&doc,field(&doc,0,b"modules"))?;
+    if conclusions != 9 || defs.keys.len() != 9 || modules.keys.len() != 2 { return None; }
+    for i in 0usize..defs.keys.len() {
+        if i >= defs.keys.len() { return None; }
+        let raw = string(&doc,defs.keys[i].value)?;
+        if !digest(&raw) { return None; }
+    }
+    let retry = string(&doc,get(&modules,b"FlagRetry")?)?;
+    let write = string(&doc,get(&modules,b"FlagWrite")?)?;
+    let a = hex(&retry);
+    let b = hex(&write);
+    let mut hashes: Vec<u8> = vec_new();
+    add(&mut hashes,b"FlagRetry",&a,true)?;
+    add(&mut hashes,b"FlagWrite",&b,true)?;
+    let ids = object(&hashes)?;
+    let mut entries: Vec<u8> = vec_new();
+    metadata(&doc,&mut entries)?;
+    add_value(&mut entries,b"definitions",&doc,field(&doc,0,b"definitions"))?;
+    add(&mut entries,b"modules",&ids,false)?;
+    add_value(&mut entries,b"logs",&doc,field(&doc,0,b"logs"))?;
+    add(&mut entries,b"conclusions",b"9",false)?;
+    add(&mut entries,b"native",&data,false)?;
+    let bytes = object(&entries)?;
+    let pretty = std::json_text::indented(&bytes,2)?;
+    let out = std::bytes::concat(&pretty,b"\n")?;
+    if out.len() < 3 { return None; }
+    Some(out)
+}

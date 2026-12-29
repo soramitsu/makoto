@@ -1,0 +1,189 @@
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::template::render_one;
+use std::template::render_two;
+use std::template::render_three;
+use std::source_text::unique;
+use std::json_members::add;
+use std::json_members::object;
+
+pub fn runtime(failure: &[u8], sail: &[u8], barrier: &[u8]) -> Option<Vec<u8>> {
+    let assertion = b"unit sail_assert(bool b, const_sail_string msg)\n{\n  if (b) return UNIT;\n  fprintf(stderr, \"Assertion failed: %s\\n\", msg);\n  exit(EXIT_FAILURE);\n}";
+    let shift = b"fbits safe_rshift(const fbits x, const fbits n)\n{\n  if (n >= 64) {\n    return 0ul;\n  } else {\n    return x >> n;\n  }\n}";
+    if find(&failure,&assertion,0) == failure.len() || find(&sail,&shift,0) == sail.len() { return None; }
+    let mut ids: Vec<u8> = vec_new();
+    let a = std::sha256::hex(&failure);
+    let b = std::sha256::hex(&sail);
+    let c = std::sha256::hex(&barrier);
+    add(&mut ids,b"sail_failure.c",&a,true)?;
+    add(&mut ids,b"sail.c",&b,true)?;
+    add(&mut ids,b"concurrency_interface/barrier.sail",&c,true)?;
+    let doc = object(&ids)?;
+    if doc.len() <= 2 { return None; }
+    Some(doc)
+}
+
+fn accessor(ty: &[u8], field: &[u8], width: &[u8], offset: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let signature = render_two(b"uint64_t z_get_@0@_Type_@1@(struct z@0@_Type zv) {",&ty,&field)?;
+    let mask = render_two(b"zcbz31=(safe_rshift(UINT64_MAX,64-@0@) & (zgaz31 >> INT64_C(@1@)));",&width,&offset)?;
+    let mut out = writer();
+    put(&mut out,&signature);
+    put(&mut out,b"__label__ end_function_1,end_block_exception_2; uint64_t zcbz31; uint64_t zgaz31; zgaz31=zv.zbits;");
+    put(&mut out,&mask);
+    put(&mut out,b"end_function_1:; return zcbz31; end_block_exception_2:; return UINT64_C(0xdeadc0de); }");
+    finish(out)
+}
+
+fn send(sync: bool) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    if sync { put(&mut out,b"unit zDataSynchronizzationBarrier("); }
+    else { put(&mut out,b"unit zDataMemoryBarrier("); }
+    put(&mut out,b"enum zMBReqDomain zdomain,enum zMBReqTypes ztypes");
+    if sync { put(&mut out,b",bool znXS"); }
+    put(&mut out,b") { __label__ end_function_1,end_block_exception_2; unit zcbz31;");
+    put(&mut out,b"struct zBarrier zgaz31; CREATE(zBarrier)(&zgaz31);");
+    put(&mut out,b"{ struct zDxB zghz31; zghz31.zdomain=zdomain; zghz31.znXS=");
+    if sync { put(&mut out,b"znXS;"); }
+    else { put(&mut out,b"false;"); }
+    put(&mut out,b"zghz31.ztypes=ztypes; ");
+    if sync { put(&mut out,b"zBarrier_DSB"); }
+    else { put(&mut out,b"zBarrier_DMB"); }
+    put(&mut out,b"(&zgaz31,zghz31); } zcbz31=zsail_barrier(zgaz31); KILL(zBarrier)(&zgaz31);");
+    put(&mut out,b"end_function_1:; return zcbz31; end_block_exception_2:; return UNIT; }");
+    finish(out)
+}
+
+fn initial(ty: &[u8], first: &[u8], last: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let signature = render_one(b"enum z@0@ zundefined_@0@(unit zgsz31) {",&ty)?;
+    let body = render_three(b"enum z@0@ zcbz31; zcbz31=z@0@_@1@; end_function_1:; return zcbz31; end_block_exception_2:; return z@0@_@2@; }",&ty,&first,&last)?;
+    let mut out = writer();
+    put(&mut out,&signature);
+    put(&mut out,b"__label__ end_function_1,end_block_exception_2;");
+    put(&mut out,&body);
+    finish(out)
+}
+
+fn helper(i: usize) -> Option<Vec<u8>> uses alloc {
+    if i == 11 {
+        return copy(b"unit zsail_barrier(struct zBarrier zgsz31) { __label__ end_function_1, end_block_exception_2; unit zcbz31; zcbz31=UNIT; end_function_1:; return zcbz31; end_block_exception_2:; return UNIT; }");
+    }
+    if i == 12 || i == 13 { return send(i == 13); }
+    if i == 14 { return accessor(b"HCR",b"BSU",b"2",b"10"); }
+    if i == 15 { return accessor(b"HCRX_EL2",b"FnXS",b"1",b"3"); }
+    if i == 16 {
+        let mut out = writer();
+        put(&mut out,b"bool zneq_anyzIEMBReqDomainz5zK(\n");
+        put(&mut out,b"        enum zMBReqDomain zx,enum zMBReqDomain zy) {\n");
+        put(&mut out,b"        __label__ end_function_1,end_block_exception_2; bool zcbz31; bool zgaz31;\n");
+        put(&mut out,b"        zgaz31=eq_zMBReqDomain(zx,zy); zcbz31=not(zgaz31);\n");
+        put(&mut out,b"        end_function_1:; return zcbz31; end_block_exception_2:; return false; }");
+        return finish(out);
+    }
+    if i == 17 { return initial(b"DSBAlias",b"SSBB",b"DSB"); }
+    if i == 18 { return initial(b"MBReqDomain",b"Nonshareable",b"FullSystem"); }
+    if i == 19 { return initial(b"MBReqTypes",b"Reads",b"All"); }
+    if i == 20 || i == 21 {
+        let name = layout::symbol(i)?;
+        let mut out = writer();
+        put(&mut out,b"unit ");
+        put(&mut out,&name);
+        put(&mut out,b"(unit zgsz31) {\n");
+        put(&mut out,b"                __label__ cleanup_1,end_cleanup_2,end_function_3,end_block_exception_4;\n");
+        put(&mut out,b"                unit zcbz31; zcbz31=UNIT; goto cleanup_1; goto end_cleanup_2;\n");
+        put(&mut out,b"                cleanup_1:; goto end_function_3; end_cleanup_2:; end_function_3:;\n");
+        put(&mut out,b"                return zcbz31; end_block_exception_4:; return UNIT; }");
+        return finish(out);
+    }
+    None
+}
+
+fn constructors(model: &[u8]) -> bool {
+    if !unique(&model,b"struct zDxB {\n  enum zMBReqDomain zdomain;\n  bool znXS;\n  enum zMBReqTypes ztypes;\n};") { return false; }
+    if !unique(&model,b"static void CREATE(zBarrier)(struct zBarrier *op) {\n  op->kind = Kind_zBarrier_DMB;\n}") { return false; }
+    if !unique(&model,b"static void KILL(zBarrier)(struct zBarrier *op) {\n  {}\n}") { return false; }
+    if !unique(&model,b"static bool EQUAL(zMBReqDomain)(enum zMBReqDomain op1, enum zMBReqDomain op2) {\n  return op1 == op2;\n}") { return false; }
+    if !unique(&model,b"static void zBarrier_DMB(struct zBarrier *rop, struct zDxB op) {\n  {}\n  rop->kind = Kind_zBarrier_DMB;\n  rop->variants.zBarrier_DMB = op;\n}") { return false; }
+    if !unique(&model,b"static void zBarrier_DSB(struct zBarrier *rop, struct zDxB op) {\n  {}\n  rop->kind = Kind_zBarrier_DSB;\n  rop->variants.zBarrier_DSB = op;\n}") { return false; }
+    true
+}
+
+fn constant(model: &[u8], bits: &[u8], digit: &[u8]) -> Option<()> uses alloc {
+    let pattern = render_two(b"  zgsz3@@d@@ = UINT64_C(0b@0@);\n  zEL@1@ = zgsz3@@d@@;",&bits,&digit)?;
+    let hits = std::byte_pattern::all(&model,&pattern)?;
+    let mut seen = false;
+    for i in 0usize..hits.len() {
+        if i >= hits.len() || hits[i].captures.len() != 2 { return None; }
+        if equal(&hits[i].captures[0],&hits[i].captures[1]) {
+            if seen { return None; }
+            seen = true;
+        }
+    }
+    if !seen { return None; }
+    Some(())
+}
+
+fn correspond(left: &[u8], right: &[u8]) -> Option<()> uses alloc {
+    let names = b"zcbz3 zgsz3 zgaz3 zghz3 zuz3 zaliasshadowz3 zdomainshadowz3 ztypesshadowz3 case_ cleanup_ end_cleanup_ end_function_ end_block_exception_ finish_match_ for_start_ for_end_ loop_start_ loop_end_";
+    let count = std::c_tokens::numbered_bindings(&left,&right,&names)?;
+    Some(())
+}
+
+fn definition(model: &[u8], spans: &[[usize;4]], key: &[u8]) -> Option<Vec<u8>> uses alloc {
+    for i in 0usize..spans.len() {
+        if i >= spans.len() { return None; }
+        let a = spans[i][0];
+        let b = spans[i][1];
+        if a > b || b > model.len() { return None; }
+        if equal(&model[a..b],&key) {
+            let start = spans[i][2];
+            let end = spans[i][3];
+            if start >= end || end > model.len() { return None; }
+            return copy(&model[start..end]);
+        }
+    }
+    None
+}
+
+pub fn extract(model: &[u8], control: bool) -> Option<Vec<u8>> {
+    if !constructors(&model) { return None; }
+    constant(&model,b"00",b"0")?;
+    constant(&model,b"01",b"1")?;
+    constant(&model,b"10",b"2")?;
+    let spans = std::c_tokens::definition_spans(&model,b"z")?;
+    let mut entries: Vec<u8> = vec_new();
+    let count = if control { 22usize } else { 20usize };
+    for i in 0usize..count {
+        let name = layout::symbol(i)?;
+        let code = definition(&model,&spans,&name)?;
+        if i >= 11 {
+            let reference = helper(i)?;
+            correspond(&reference,&code)?;
+        }
+        add(&mut entries,&name,&code,true)?;
+    }
+    let doc = object(&entries)?;
+    if doc.len() <= 2 { return None; }
+    Some(doc)
+}
+
+pub fn paired(fixed: &[u8], control: &[u8]) -> Option<Vec<u8>> {
+    for i in 0usize..11usize {
+        let key = layout::symbol(i)?;
+        let left = std::json_value::string(&fixed,std::json::field(&fixed,0,&key))?;
+        let right = std::json_value::string(&control,std::json::field(&control,0,&key))?;
+        if i == 1 {
+            let a = std::source_text::replace_unique(&right,b"zSpeculativeStoreBypassBarrierToPA(UNIT)",b"UNIT")?;
+            let b = std::source_text::replace_unique(&a,b"zSpeculativeStoreBypassBarrierToVA(UNIT)",b"UNIT")?;
+            correspond(&left,&b)?;
+        } else {
+            correspond(&left,&right)?;
+        }
+    }
+    let ok = copy(b"ok")?;
+    if ok.len() != 2 { return None; }
+    Some(ok)
+}

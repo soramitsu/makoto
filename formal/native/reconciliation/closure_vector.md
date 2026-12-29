@@ -15,12 +15,16 @@ sites using `FixedToFP` remain outside this extension.
 
 ## Reproduction
 
-From the repository root, replay with the earlier Sail, dispatch and
-[vector packets](concrete-vector.md) available.
+Run the [source binding regression](vector_fixed/README.md) with a
+Kamotsu built from this checkout. It uses compact source excerpts and
+checks both translations and all 17 refusal cases. To replay the full
+packet from the repository root, also supply the earlier Sail, dispatch
+and [vector packets](concrete-vector.md).
 
 ```sh
 d=formal/native/reconciliation
 export KAMOTSU="$PWD/target/release/kamotsu"
+sh "$d/vector_fixed/test.sh"
 q=target/services-02
 packet="$q/qualification-sail-20261221"
 arm="$q/qualification-dispatch-20261221/arm64"
@@ -52,7 +56,7 @@ Expected SHA-256 of `report.json` is
 
 ## Source bindings and proofs
 
-[The reader](closure_vector_extract.py) checks the pinned Sail bodies,
+[The native reader](vector_fixed/src/binding.mkt) checks the pinned Sail bodies,
 their generated C counterparts in both models, the FPCR field getters,
 integer slice helpers and the relevant runtime operations. It parses
 the arithmetic right-hand sides of the source and resolves C temporary

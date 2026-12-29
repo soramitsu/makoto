@@ -155,6 +155,11 @@ pub fn section(text: &[u8], first: &[u8], limit: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+pub fn unique_section(text: &[u8], first: &[u8], limit: &[u8]) -> Option<Vec<u8>> {
+    if !unique(&text,&first) || !unique(&text,&limit) { return None; }
+    section(&text,&first,&limit)
+}
+
 pub fn replace_exact(text: &[u8], before: &[u8], after: &[u8], expected: usize) -> Option<Vec<u8>> {
     if before.len() == 0 || expected > text.len() { return None; }
     let mut p = 0usize;
@@ -312,4 +317,101 @@ pub fn lower_camel_case(name: &[u8]) -> Option<Vec<u8>> {
     }
     if upper { return None; }
     Some(out)
+}
+
+fn token_word(c: u8) -> bool {
+    c == 95 || (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+}
+
+fn token_end(text: &[u8], start: usize, operators: &[u8]) -> usize
+    requires start < text.len()
+    ensures result > start && result <= text.len()
+{
+    let mut end = start + 1;
+    if token_word(text[start]) {
+        while end < text.len()
+            invariant start < end && end <= text.len()
+            decreases text.len() - end
+        {
+            if !token_word(text[end]) { break; }
+            end += 1;
+        }
+        return end;
+    }
+    let mut i = 0usize;
+    while i < operators.len()
+        invariant start < end && end <= text.len()
+        decreases operators.len() - i
+    {
+        match std::byte_fields::word(&operators, i) {
+            Some(s) => {
+                let n = s.end - s.start;
+                if n > end - start && n <= text.len() - start &&
+                   std::bytes::starts_with(&text[start..text.len()], &operators[s.start..s.end]) {
+                    end = start + n;
+                }
+                i = s.next;
+            },
+            None => { break; },
+        }
+    }
+    end
+}
+
+pub fn same_tokens(left: &[u8], right: &[u8], operators: &[u8]) -> bool {
+    if left.len() == 0 && right.len() == 0 { return true; }
+    let mut i = 0usize;
+    let mut j = 0usize;
+    while i < left.len()
+        invariant i <= left.len() && j <= right.len()
+        decreases left.len() - i
+    {
+        if space(left[i]) {
+            i += 1;
+            continue;
+        }
+        while j < right.len()
+            invariant j <= right.len()
+            decreases right.len() - j
+        {
+            if !space(right[j]) { break; }
+            j += 1;
+        }
+        if j == right.len() { return false; }
+        let a = token_end(&left, i, &operators);
+        let b = token_end(&right, j, &operators);
+        if !std::bytes::equal(&left[i..a], &right[j..b]) { return false; }
+        i = a;
+        j = b;
+    }
+    while j < right.len()
+        decreases right.len() - j
+    {
+        if !space(right[j]) { return false; }
+        j += 1;
+    }
+    true
+}
+
+pub fn braced_definition(text: &[u8], prefix: &[u8], opening: &[u8]) -> Option<Vec<u8>> {
+    if prefix.len() == 0 || opening.len() == 0 || opening[opening.len()-1] != 123 { return None; }
+    if find(&prefix,b"\n",0) != prefix.len() || find(&opening,b"\n",0) != opening.len() { return None; }
+    let mut pos = 0usize;
+    while pos < text.len()
+        decreases text.len()-pos
+    {
+        let i = find(&text,&prefix,pos);
+        if i >= text.len() || i < pos { return None; }
+        pos = i+1;
+        if i > 0 && text[i-1] != 10 { continue; }
+        let j = find(&text,b"\n",i);
+        if j >= text.len() || j <= i || j-i <= prefix.len() { continue; }
+        if j-i-prefix.len() <= opening.len() || !std::bytes::ends_with(&text[i..j],&opening) { continue; }
+        let k = find(&text,b"\n}",j);
+        if k < j || k >= text.len() || text.len()-k < 2 { return None; }
+        let out = std::bytes::copy(&text[i..k+2])?;
+        if out.len() == 0 || out.len() > text.len() { return None; }
+        return Some(out);
+    }
+    None
 }

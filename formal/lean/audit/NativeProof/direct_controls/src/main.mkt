@@ -299,10 +299,14 @@ fn arg(name: &[u8]) -> bool uses env {
 
 fn run(err: &mut Writer) -> Option<Vec<u8>> uses env,fs,alloc {
     if arg(b"cases") { return cases(); }
+    if arg(b"stage-cases") { let data = cases()?; return files(&data); }
     let first = read_argument(2,33554432)?;
-    if arg(b"direct") || arg(b"live") {
+    if arg(b"module") { return source(b"",&first); }
+    if arg(b"declarations") { let checks = read_argument(3,33554432)?; return source(&first,&checks); }
+    if arg(b"direct") || arg(b"live") || arg(b"stage-imports") {
         let digest = hex(&first);
-        if arg(b"direct") && equal(&digest,b"54e0e3c9e5606c4ae4773ac61c5c75dfbc9baaadca968711cecc160fdd4989e6") {
+        if (arg(b"direct") || arg(b"stage-imports")) && equal(&digest,b"54e0e3c9e5606c4ae4773ac61c5c75dfbc9baaadca968711cecc160fdd4989e6") {
+            if arg(b"stage-imports") { return stage_imports(&first); }
             return Some(first);
         }
         if arg(b"live") && equal(&digest,b"a04296ddb77e9b194711da690ab1e2f4acd2e9cd7e2d1bb4a298166dd3e4f5ae") {
@@ -319,6 +323,7 @@ fn run(err: &mut Writer) -> Option<Vec<u8>> uses env,fs,alloc {
         }
     }
     if arg(b"changes") { return changes(&first,&mut err); }
+    if arg(b"stage-changes") { let edits = changes(&first,&mut err)?; return stage_changes(&edits); }
     let next = read_argument(3,33554432)?;
     let out = writer();
     if arg(b"assert") {
@@ -367,4 +372,212 @@ fn main() -> u8 uses env,fs,alloc,io {
             1
         },
     }
+}
+
+// Use exactly the preamble that the Lean driver prepends to exported
+// bodies. Discover imports from these same bytes before starting Lean.
+fn source(declarations: &[u8], body: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"import Makoto.V2\nimport Makoto.Proof.Seq\nimport audit.NativeProof.AxiomCheck\n");
+    put(&mut out,&declarations);
+    put(&mut out,b"\n");
+    put(&mut out,&body);
+    finish(out)
+}
+
+fn save(name: &[u8], data: &[u8]) -> Option<()> uses alloc,fs {
+    match std::fs::write_new(&name,&data) { Ok(_) => Some(()), Err(_) => None, }
+}
+
+fn files(doc: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let rows = std::json_value::member_offsets(&doc,0)?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = string(&doc,rows[i].key)?;
+        let data = string(&doc,rows[i].value)?;
+        save(&name,&data)?;
+    }
+    Some(vec_new())
+}
+
+// A module name may only contain nonempty ASCII identifiers. In
+// particular no import, even in an altered history, can escape this tree.
+fn module_path(name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut first = true;
+    for i in 0usize..name.len() {
+        if i >= name.len() { return None; }
+        let c = name[i];
+        if c == 46 {
+            if first { return None; }
+            first = true;
+        } else {
+            if !identifier(c) || (first && c >= 48 && c <= 57) { return None; }
+            first = false;
+        }
+    }
+    if first { return None; }
+    let relative = std::source_text::replace_all(&name,b".",b"/")?;
+    concat(&relative,b".lean")
+}
+
+fn read_module(dir: &[u8], path: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let file = match join(&dir,&path) { Ok(v) => v, Err(_) => { return None; }, };
+    let data = match read(&file,33554432) { Ok(v) => v, Err(_) => { return None; }, };
+    if !std::utf8::valid(&data) { return None; }
+    std::byte_fields::normalize_newlines(&data)
+}
+
+fn dependencies(names: &mut std::byte_pool::Pool, edges: &mut Vec<[usize;2]>,
+                list: &[u8], owner: usize, roots: bool) -> Option<()> uses alloc {
+    let mut pos = 0usize;
+    while pos < list.len()
+        decreases list.len()-pos
+    {
+        let row = line(&list,pos)?;
+        if row.next <= pos || row.end <= pos || row.end > list.len() { return None; }
+        let n = std::byte_pool::intern(&mut names,&list[pos..row.end])?;
+        if !roots {
+            let room = vec_try_reserve(&mut edges,1);
+            if !room { return None; }
+            vec_push(&mut edges,[n,owner]);
+        }
+        pos = row.next;
+    }
+    Some(())
+}
+
+// A layer is a set of independent modules. Multiple jobs may compile a
+// layer concurrently, and each lower layer must have passed leanchecker.
+fn schedule(names: &std::byte_pool::Pool, edges: &[[usize;2]]) -> Option<Vec<u8>> uses alloc {
+    let n = std::byte_pool::size(&names);
+    let order = std::graph::topological(n,&edges)?;
+    let mut depth: Vec<usize> = vec_new();
+    for i in 0usize..n {
+        let ok = vec_try_reserve(&mut depth,1);
+        if !ok { return None; }
+        vec_push(&mut depth,0usize);
+    }
+    let mut maximum = 0usize;
+    for i in 0usize..order.len() {
+        if i >= order.len() { return None; }
+        let id = order[i];
+        if id >= depth.len() { return None; }
+        let mut level = 0usize;
+        for k in 0usize..edges.len() {
+            if k >= edges.len() { return None; }
+            if edges[k][1] != id { continue; }
+            let dep = edges[k][0];
+            if dep >= depth.len() { return None; }
+            let prior = depth[dep];
+            if prior >= n { return None; }
+            if prior >= level { level = prior+1; }
+        }
+        if level >= n || id >= depth.len() { return None; }
+        depth[id] = level;
+        if level > maximum { maximum = level; }
+    }
+    let mut out = writer();
+    for level in 0usize..n {
+        if level > maximum { break; }
+        for i in 0usize..n {
+            if i >= depth.len() { return None; }
+            if depth[i] != level { continue; }
+            let name = std::byte_pool::entry(&names,i)?;
+            number(&mut out,level as u64);
+            put(&mut out,b"\t");
+            put(&mut out,&name);
+            put(&mut out,b"\n");
+        }
+    }
+    finish(out)
+}
+
+fn stage_imports(list: &[u8]) -> Option<Vec<u8>> uses alloc,env,fs {
+    let audit = std::file_args::path_argument(3)?;
+    let history = std::file_args::path_argument(4)?;
+    let project = std::file_args::path_argument(5)?;
+    let mut names = std::byte_pool::pool();
+    let mut edges: Vec<[usize;2]> = vec_new();
+    dependencies(&mut names,&mut edges,&list,0,true)?;
+    let direct = std::byte_pool::size(&names);
+    let mut i = 0usize;
+    while i < 4096
+        decreases 4096-i
+    {
+        if i == std::byte_pool::size(&names) { return schedule(&names,&edges); }
+        let module = std::byte_pool::entry(&names,i)?;
+        let path = module_path(&module)?;
+        let data = if i < direct {
+            let template = concat(&path,b".inc")?;
+            let body = read_module(&audit,&template)?;
+            source(b"",&body)?
+        } else if has(&module,b".") {
+            read_module(&project,&path)?
+        } else { read_module(&history,&path)? };
+        let deps = imports(&data)?;
+        dependencies(&mut names,&mut edges,&deps,i,false)?;
+        for j in 0usize..path.len() {
+            if j >= path.len() { return None; }
+            if path[j] == 47 {
+                match std::fs::create_dir_all(&path[0..j]) {
+                    Ok(_) => {}, Err(_) => { return None; },
+                }
+            }
+        }
+        save(&path,&data)?;
+        i += 1;
+    }
+    None
+}
+
+fn quoted(out: &mut Writer, text: &[u8]) -> Option<()> uses alloc {
+    let double = has(&text,b"'") && !has(&text,b"\"");
+    if double {
+        let encoded = encode(&text)?;
+        put(&mut out,&encoded);
+    } else {
+        put(&mut out,b"'");
+        for i in 0usize..text.len() {
+            if i >= text.len() { return None; }
+            let c = text[i];
+            if c == 10 { put(&mut out,b"\\n"); }
+            else if c == 9 { put(&mut out,b"\\t"); }
+            else if c == 13 { put(&mut out,b"\\r"); }
+            else {
+                if c < 32 || c > 126 { return None; }
+                if c == 39 || c == 92 { put(&mut out,b"\\"); }
+                put(&mut out,&text[i..i+1]);
+            }
+        }
+        put(&mut out,b"'");
+    }
+    Some(())
+}
+
+fn stage_changes(data: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let rows = std::json_value::array_offsets(&data,0)?;
+    let mut out = writer();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        let file = std::decimal::digits(i as u64)?;
+        let path = string(&data,item(&data,row,0))?;
+        let new = string(&data,item(&data,row,1))?;
+        let name = string(&data,item(&data,row,2))?;
+        let theorem = string(&data,item(&data,row,3))?;
+        let refresh = std::json_value::boolean(&data,item(&data,row,4))?;
+        let changed = string(&data,item(&data,row,5))?;
+        save(&file,&changed)?;
+        put(&mut out,&file);
+        put(&mut out,b"\t");
+        put(&mut out,&path);
+        put(&mut out,b"\t");
+        put(&mut out,&name);
+        put(&mut out,b"\t");
+        put(&mut out,&theorem);
+        if refresh { put(&mut out,b"\t1\t"); } else { put(&mut out,b"\t0\t"); }
+        quoted(&mut out,&new)?;
+        put(&mut out,b"\n");
+    }
+    finish(out)
 }

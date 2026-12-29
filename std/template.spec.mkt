@@ -90,3 +90,86 @@ example captures(b"ab", b"@0@c") admits None;
 example captures(b"ab", b"a@0@b") admits None;
 example captures(b"x", b"@18446744073709551616@") admits None;
 example captures(b"", b"") forbids Some([[1]]);
+
+/// Replace @name@ markers in a single pass. Each name must be a unique
+/// ASCII identifier with a corresponding value, and each must occur at
+/// least once in the source. Repeated markers share a value. Use @@ for
+/// a literal @. Marker bytes in inserted text are never interpreted.
+pub fn render_named(source: &[u8], names: &[Vec<u8>], values: &[Vec<u8>]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(_) => names.len() == values.len() && values.len() <= source.len(), None => true, };
+
+example render_named(b"@@",[],[]) admits Some([64]);
+example render_named(b"@B@@a_1@@B@",[[97,95,49],[66]],[[120],[121]]) admits Some([121,120,121]);
+example render_named(b"@A@:@B@",[[65],[66]],[[64,66,64],[]]) admits Some([64,66,64,58]);
+example render_named(b"@A@",[[65],[65]],[[97],[98]]) admits None;
+example render_named(b"@A@",[[65],[66]],[[97],[98]]) admits None;
+example render_named(b"@A@",[[97]],[[97]]) admits None;
+example render_named(b"@1A@",[[49,65]],[[97]]) admits None;
+example render_named(b"@-@",[[45]],[[97]]) admits None;
+example render_named(b"@A",[[65]],[[97]]) admits None;
+example render_named(b"@A@",[[65]],[]) forbids Some([]);
+
+pub struct Bindings {
+    pub names: Vec<Vec<u8>>,
+    pub values: Vec<Vec<u8>>,
+}
+
+/// Match @name@ markers with the identifier syntax of render_named.
+/// Capture nonempty byte strings in first-use order. A repeated name
+/// must have exactly the same value at every occurrence. Distinct names
+/// may have equal values. As with captures, use @@ for a literal @ and
+/// separate captures with a literal. Match its first occurrence without
+/// backtracking, even when a repeated name has already been bound.
+pub fn named_captures(source: &[u8], pattern: &[u8]) -> Option<Bindings>
+    uses alloc
+    ensures match result {
+        Some(b) => b.names.len() == b.values.len() && b.names.len() <= source.len(),
+        None => true,
+    };
+
+example named_captures(b"",b"") admits Some(Bindings { names:[], values:[] });
+example named_captures(b"@",b"@@") admits Some(Bindings { names:[], values:[] });
+example named_captures(b"X:Y:X",b"@b@:@a@:@b@") admits
+    Some(Bindings { names:[[98],[97]], values:[[88],[89]] });
+example named_captures(b"1=1",b"@_2@=@x@") admits
+    Some(Bindings { names:[[95,50],[120]], values:[[49],[49]] });
+example named_captures([255,0,64,255,0],b"@a@@@@a@") admits
+    Some(Bindings { names:[[97]], values:[[255,0]] });
+example named_captures(b"X:Y",b"@x@:@x@") admits None;
+example named_captures(b":Y",b"@x@:@y@") admits None;
+example named_captures(b"X:",b"@x@:@y@") admits None;
+example named_captures(b"XY",b"@x@@y@") admits None;
+example named_captures(b"X",b"@1x@") admits None;
+example named_captures(b"X",b"@a-b@") admits None;
+example named_captures(b"X",b"@a") admits None;
+example named_captures(b"A:B:A:B",b"@x@:@x@") admits None;
+example named_captures(b"X",b"@x@") forbids Some(Bindings { names:[[120]], values:[] });
+
+/// Append one fresh ASCII identifier and its replacement to the parallel
+/// lists used by render_named. Both lists retain their contents on failure.
+/// Values can be empty and may contain arbitrary marker bytes.
+pub fn bind(fields: &mut Bindings, name: &[u8], value: &[u8]) -> Option<()>
+    uses alloc
+    ensures match result {
+        Some(_) => fields.names.len() == old(fields).names.len() + 1,
+        None => true,
+    }
+    ensures match result {
+        Some(_) => fields.values.len() == old(fields).values.len() + 1,
+        None => true,
+    }
+    ensures result == Some(()) ==> fields.names.len() == fields.values.len();
+
+example bind(Bindings { names: [], values: [] } =>
+    Bindings { names: [[97]], values: [[64]] }, b"a", b"@") admits Some(());
+example bind(Bindings { names: [[97]], values: [[64]] } =>
+    Bindings { names: [[97],[98]], values: [[64],[]] }, b"b", b"") admits Some(());
+example bind(Bindings { names: [[97]], values: [[64]] } =>
+    Bindings { names: [[97]], values: [[64]] }, b"a", b"x") admits None;
+example bind(Bindings { names: [[97]], values: [] } =>
+    Bindings { names: [[97]], values: [] }, b"b", b"x") admits None;
+example bind(Bindings { names: [], values: [] } =>
+    Bindings { names: [], values: [] }, b"1", b"x") admits None;
+example bind(Bindings { names: [], values: [] } =>
+    Bindings { names: [], values: [] }, b"field", b"x") forbids Some(());

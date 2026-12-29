@@ -1,0 +1,227 @@
+use verify::Object;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::json::field;
+use std::json::item;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_string::encode;
+use std::json_order::sorted_utf8;
+use std::json_edit::remove_member;
+use std::json_edit::replace_value;
+use std::json_edit::swap_values;
+use std::json_edit::overlay;
+use std::makoto_digest::v1;
+use std::makoto_digest::key;
+use std::source_text::replace_unique;
+
+struct Sample {
+    prelude: Vec<u8>,
+    doc: Vec<u8>,
+    objects: Vec<Object>,
+}
+
+fn value(d: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc {
+    let end = std::json::end(&d,pos);
+    if pos >= end || end > d.len() { return None; }
+    copy(&d[pos..end])
+}
+
+fn row(doc: &[u8], index: usize) -> usize {
+    item(&doc,field(&doc,0,b"obligations"),index)
+}
+
+fn seed(d: &[u8]) -> Option<Sample> uses alloc {
+    let prelude = string(&d,field(&d,0,b"prelude"))?;
+    let manifest = value(&d,field(&d,0,b"manifest"))?;
+    let doc = sorted_utf8(&manifest)?;
+    let rows = array_offsets(&d,field(&d,0,b"evidence"))?;
+    if rows.len() != 3 { return None; }
+    let mut objects: Vec<Object> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let cert = value(&d,rows[i])?;
+        let data = sorted_utf8(&cert)?;
+        let address = v1(b"evidence",&data)?;
+        let filename = key(&address)?;
+        let room = vec_try_reserve(&mut objects,1);
+        if !room { return None; }
+        vec_push(&mut objects,Object { key:filename, data:data });
+    }
+    Some(Sample { prelude:prelude, doc:doc, objects:objects })
+}
+
+fn expected(doc: &[u8], prelude: &[u8], objects: &[Object], accept: bool) -> Option<()> uses alloc,fs {
+    match closed::check(&doc,&prelude,b"",&objects) {
+        Some(c) => {
+            if accept && c.closed == 2 && c.tests == 1 && c.unvisited == 1 && c.modular == 1 { return Some(()); }
+        },
+        None => { if !accept { return Some(()); } },
+    }
+    None
+}
+
+// Change the address along with the certificate so the decoder must
+// reject the supplied bytes for a reason other than an outdated digest.
+fn mutation(s: &Sample, index: usize, bytes: &[u8], readdress: bool, accept: bool) -> Option<()> uses alloc,fs {
+    if index >= s.objects.len() { return None; }
+    let address = v1(b"evidence",&bytes)?;
+    let encoded = encode(&address)?;
+    let doc = if readdress { replace_value(&s.doc,field(&s.doc,row(&s.doc,index),b"evidence"),&encoded)? }
+        else { copy(&s.doc)? };
+    let mut objects: Vec<Object> = vec_new();
+    for i in 0usize..s.objects.len() {
+        if i >= s.objects.len() { return None; }
+        let data = if i == index { copy(&bytes)? } else { copy(&s.objects[i].data)? };
+        let filename = if i == index && readdress { key(&address)? } else { copy(&s.objects[i].key)? };
+        let room = vec_try_reserve(&mut objects,1);
+        if !room { return None; }
+        vec_push(&mut objects,Object { key:filename, data:data });
+    }
+    expected(&doc,&s.prelude,&objects,accept)
+}
+
+fn patch(s: &Sample, i: usize, change: &[u8], accept: bool) -> Option<()> uses alloc,fs {
+    if i >= s.objects.len() { return None; }
+    let edited = overlay(&s.objects[i].data,&change)?;
+    let canonical = sorted_utf8(&edited)?;
+    mutation(&s,i,&canonical,true,accept)
+}
+
+fn invalid_site(cert: &[u8], base: &[u8], goal: &[u8], name: &[u8]) -> Option<()> uses alloc {
+    let encoded = encode(&name)?;
+    let data = replace_value(&cert,field(&cert,0,b"id"),&encoded)?;
+    match closed::reduction(&data,&base,&name,&goal,true) { Some(_) => None, None => Some(()), }
+}
+
+fn limits(s: &Sample, d: &[u8]) -> Option<usize> uses alloc {
+    if s.objects.len() != 3 { return None; }
+    let cert = overlay(&s.objects[0].data,b"{\"test_reduction\":{\"steps\":100000000,\"visits\":3}}")?;
+    let id = string(&cert,field(&cert,0,b"id"))?;
+    let base = string(&cert,field(&cert,0,b"base"))?;
+    let goal = string(&cert,field(&cert,0,b"goal"))?;
+    if cert.len() >= 1048576 { return None; }
+    let pad = std::bytes::repeat(120,1048576-cert.len())?;
+    let stem = concat(b"test",&pad)?;
+    let name = replace_unique(&id,b"test",&stem)?;
+    let quoted = encode(&name)?;
+    let data = replace_value(&cert,field(&cert,0,b"id"),&quoted)?;
+    if data.len() != 1048576 { return None; }
+    let counts = closed::reduction(&data,&base,&name,&goal,true)??;
+    if counts.steps != 100000000 || counts.visits != 3 { return None; }
+    let over = concat(b"x",&name)?;
+    invalid_site(&cert,&base,&goal,&over)?;
+    let sites = array_offsets(&d,field(&d,0,b"invalid_sites"))?;
+    for i in 0usize..sites.len() {
+        if i >= sites.len() { return None; }
+        let bad = string(&d,sites[i])?;
+        invalid_site(&cert,&base,&goal,&bad)?;
+    }
+    if sites.len() != 7 { return None; }
+    Some(1+sites.len())
+}
+
+fn encoding(s: &Sample, cert: &[u8]) -> Option<usize> uses alloc,fs {
+    let invalid = concat(&cert,b"\xff")?;
+    mutation(&s,0,&invalid,true,false)?;
+    let suffix = concat(&cert,b" ")?;
+    mutation(&s,0,&suffix,true,false)?;
+    mutation(&s,0,&suffix,false,false)?;
+    let second = concat(&cert,&cert)?;
+    mutation(&s,0,&second,true,false)?;
+    let base = value(&cert,field(&cert,0,b"base"))?;
+    let start = std::template::render_one(b"{\"base\":@0@,",&base)?;
+    if cert.len() < 2 { return None; }
+    let duplicate = concat(&start,&cert[1..cert.len()])?;
+    mutation(&s,0,&duplicate,true,false)?;
+    let zero = replace_unique(&cert,b"\"visits\":3",b"\"visits\":-0")?;
+    mutation(&s,0,&zero,true,false)?;
+    let escape = replace_unique(&cert,b"closed_test",b"closed\\u005ftest")?;
+    mutation(&s,0,&escape,true,false)?;
+    let others = remove_member(&cert,0,b"base")?;
+    let add_base = std::template::render_one(b"{\"base\":@0@}",&base)?;
+    let reordered = overlay(&others,&add_base)?;
+    mutation(&s,0,&reordered,true,false)?;
+    Some(8)
+}
+
+fn edits(s: &Sample, d: &[u8], list: &[u8]) -> Option<usize> uses alloc,fs {
+    if s.objects.len() != 3 { return None; }
+    let cases = array_offsets(&d,field(&d,0,&list))?;
+    for i in 0usize..cases.len() {
+        if i >= cases.len() || s.objects.len() != 3 { return None; }
+        let change = value(&d,cases[i])?;
+        if std::bytes::equal(&list,b"omit") {
+            let name = string(&d,cases[i])?;
+            let data = remove_member(&s.objects[0].data,0,&name)?;
+            mutation(&s,0,&data,true,false)?;
+        } else if std::bytes::equal(&list,b"fields") {
+            patch(&s,0,&change,false)?;
+        } else if std::bytes::equal(&list,b"counts") {
+            let counts = std::template::render_one(b"{\"test_reduction\":@0@}",&change)?;
+            patch(&s,0,&counts,false)?;
+        } else if std::bytes::equal(&list,b"mixed") {
+            patch(&s,2,&change,false)?;
+        } else {
+            let pos = if std::bytes::equal(&list,b"toolchain") { field(&s.doc,0,b"toolchain") } else { row(&s.doc,0) };
+            let raw = value(&s.doc,pos)?;
+            let edited = overlay(&raw,&change)?;
+            let replaced = replace_value(&s.doc,pos,&edited)?;
+            let altered = sorted_utf8(&replaced)?;
+            expected(&altered,&s.prelude,&s.objects,false)?;
+        }
+    }
+    if cases.len() == 0 { return None; }
+    Some(cases.len())
+}
+
+fn manifest(s: &Sample) -> Option<usize> uses alloc,fs {
+    let first = row(&s.doc,0);
+    let last = row(&s.doc,2);
+    let reversed = swap_values(&s.doc,first,last)?;
+    expected(&reversed,&s.prelude,&s.objects,false)?;
+    let head = value(&s.doc,first)?;
+    let duplicate = replace_value(&s.doc,row(&s.doc,1),&head)?;
+    expected(&duplicate,&s.prelude,&s.objects,false)?;
+    let build = value(&s.doc,field(&s.doc,field(&s.doc,0,b"toolchain"),b"build"))?;
+    let changed = replace_value(&s.doc,field(&s.doc,0,b"definitions"),&build)?;
+    expected(&changed,&s.prelude,&s.objects,false)?;
+    let ledger = replace_value(&s.doc,field(&s.doc,0,b"assumptions"),b"[\"assumption\"]")?;
+    expected(&ledger,&s.prelude,&s.objects,false)?;
+    Some(4)
+}
+
+fn cross_site(s: &Sample, cert: &[u8]) -> Option<usize> uses alloc,fs {
+    patch(&s,1,b"{\"test_reduction\":{\"steps\":9,\"visits\":6}}",false)?;
+    let id = value(&s.doc,field(&s.doc,row(&s.doc,2),b"id"))?;
+    let goal = value(&s.doc,field(&s.doc,row(&s.doc,2),b"goal"))?;
+    let change = std::template::render_two(b"{\"id\":@0@,\"goal\":@1@}",&id,&goal)?;
+    let updated = overlay(&cert,&change)?;
+    let canonical = sorted_utf8(&updated)?;
+    mutation(&s,2,&canonical,true,false)?;
+    Some(2)
+}
+
+pub fn run(raw: &[u8]) -> Option<usize> {
+    if raw.len() == 0 { return None; }
+    let d = std::json_text::compact(&raw)?;
+    let sample = seed(&d)?;
+    expected(&sample.doc,&sample.prelude,&sample.objects,true)?;
+    patch(&sample,2,b"{\"profile\":\"makoto-linear/4-contiguous/1\",\"prepared\":true}",true)?;
+    if sample.objects.len() != 3 { return None; }
+    let cert = copy(&sample.objects[0].data)?;
+    let a = limits(&sample,&d)?;
+    let b = encoding(&sample,&cert)?;
+    let c = edits(&sample,&d,b"omit")?;
+    let e = edits(&sample,&d,b"fields")?;
+    let f = edits(&sample,&d,b"counts")?;
+    let g = edits(&sample,&d,b"mixed")?;
+    let h = edits(&sample,&d,b"toolchain")?;
+    let j = edits(&sample,&d,b"row")?;
+    let k = manifest(&sample)?;
+    let m = cross_site(&sample,&cert)?;
+    if a != 8 || b != 8 || c != 6 || e != 8 || f != 17 || g != 7 || h != 5 || j != 5 || k != 4 || m != 2 { return None; }
+    // A plausible count is still not a verdict on the execution.
+    patch(&sample,0,b"{\"test_reduction\":{\"steps\":9,\"visits\":2}}",true)?;
+    Some(a+b+c+e+f+g+h+j+k+m)
+}

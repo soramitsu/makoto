@@ -1,6 +1,6 @@
 # Rebuild the mixed loan proof from its sources
 
-[The host](loan_trace.py) reconstructs the inputs to the
+[The host](loan_trace.sh) reconstructs the inputs to the
 [mixed machine](LOAN-MACHINE.md) and the [frame proof](LOAN-FRAME.md).
 The [Makoto checker](loan_cases/src/cold.mkt) compares the exact union
 of all seven incremental reports against
@@ -37,14 +37,14 @@ interpreter. See their individual pages for the exact theorem hypotheses.
 
 Set `packet` to the extracted `qualification-sail-20261221` directory
 and `artifacts` to the dispatch qualification's `s1` directory.
-Use Kamotsu from this checkout and Python 3.12 with Lean and `leanchecker`
+Use Kamotsu from this checkout and Bash with Lean and `leanchecker`
 4.30.0 on `PATH`.
 From the repository root, first compare the pinned report offline.
 
 ```sh
 s1=formal/lean/audit/S1
 run_cold_audit() {
-  python3.12 -OBS "$s1/loan_trace.py" --stage cold --bundle "$packet/s1" \
+  bash "$s1/loan_trace.sh" --stage cold --bundle "$packet/s1" \
     --dispatch "$artifacts" --controls "$@"
 }
 run_cold_audit --archive "$artifacts/cold"

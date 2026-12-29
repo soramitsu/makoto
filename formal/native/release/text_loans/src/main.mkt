@@ -1,3 +1,5 @@
+mod trace;
+mod stack;
 // Reconstruct the closed Text fixture's call-site and stack-loan proofs.
 // The symbolic executor supplies the concrete argument observations and
 // its own closed declarations. Lean checks this additional projection.
@@ -234,7 +236,37 @@ fn receipts(report: &mut Writer, source: &mut Writer, d: &[u8], sites: &[usize],
     Some(())
 }
 
-fn run() -> Option<Vec<u8>> uses alloc, env, fs {
+fn run() -> Option<Vec<u8>> uses alloc, env, fs, io {
+    let mut mode = [0u8;8];
+    let n = os_arg(1,&mut mode);
+    if (n == 6 && std::bytes::equal(&mode[0..6],b"--loan")) ||
+        (n == 7 && (std::bytes::equal(&mode[0..7],b"--setup") || std::bytes::equal(&mode[0..7],b"--edits") ||
+                    std::bytes::equal(&mode[0..7],b"--final"))) {
+        let input = read_argument(2,4194304)?;
+        let data = std::json_order::sorted_utf8(&input)?;
+        let raw = read_argument(3,134217728)?;
+        let mut extra = [0u8;1];
+        if n == 7 && std::bytes::equal(&mode[0..7],b"--final") {
+            let last = os_arg(5,&mut extra);
+            if last != -2 { return None; }
+            let source = read_argument(4,4194304)?;
+            return trace::observe(&mode[0..7],&data,&raw,&source);
+        }
+        let last = os_arg(4,&mut extra);
+        if last != -2 { return None; }
+        if n == 6 { return trace::observe(&mode[0..6],&data,&raw,b""); }
+        return trace::observe(&mode[0..7],&data,&raw,b"");
+    }
+    if n == 8 && (std::bytes::equal(&mode,b"--prefix") || std::bytes::equal(&mode,b"--closed")) {
+        let mut extra = [0u8;1];
+        let last = os_arg(5,&mut extra);
+        if last != -2 { return None; }
+        let raw = read_argument(2,1048576)?;
+        let data = std::json_object::checked(&raw)?;
+        let code = read_argument(3,1048576)?;
+        let template = read_argument(4,1048576)?;
+        return stack::observe(&data,&code,&template,std::bytes::equal(&mode,b"--closed"));
+    }
     let mut more = [0u8;1];
     let extra = os_arg(6, &mut more);
     if extra != -2 { return None; }

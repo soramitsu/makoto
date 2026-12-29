@@ -20,8 +20,8 @@ from the direct C run. The smoke test takes the four-file history with
 
 ```sh
 bash arena_replay/test.sh "$history"
-python3 -B arena_capture.py --history "$history"
-python3 -B arena_capture.py --history "$history" --sanitize
+bash arena_capture.sh --history "$history"
+bash arena_capture.sh --history "$history" --sanitize
 ```
 
 The live runs need `process.c`, `table_cases.json` and `payload_owners.json`.

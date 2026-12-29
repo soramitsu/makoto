@@ -1,0 +1,102 @@
+#!/bin/sh
+# Portable archive and transcript controls. The Windows workflow separately
+# runs Lean and leanchecker on the real PE and released escape Core.
+set -eu
+here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+trap 'exit 1' HUP INT TERM
+if [ "$#" = 0 ]; then
+    cp -R "$here/src" "$here/Kamotsu.toml" "$work/"
+    "${KAMOTSU:-kamotsu}" --package "$work" build >&2
+    bin=$work/target/debug/reader_plans
+else
+    bin=$(CDPATH='' cd -- "$(dirname "$1")" && pwd)/$(basename "$1")
+fi
+cd "$work"
+refuse() {
+    rc=0
+    "$bin" "$@" >partial 2>error || rc=$?
+    test "$rc" = 1
+    test ! -s partial
+}
+mkdir inputs
+touch inputs/escape.exe inputs/escape.ofuda inputs/escape.json
+"$bin" inputs inputs >/dev/null
+refuse signed inputs
+touch inputs/provenance.json
+refuse inputs inputs
+"$bin" signed inputs >/dev/null
+ln -s inputs link
+refuse signed link
+mv inputs/escape.json verdict
+ln -s ../verdict inputs/escape.json
+refuse signed inputs
+rm inputs/escape.json
+mkdir inputs/escape.json
+refuse signed inputs
+
+# Generate the expected transcript independently, in numerical batch order.
+jq -n 'def line: "\u0027"+.+"\u0027 depends on axioms: [propext, Classical.choice, Quot.sound]";
+       {bound:2,log:[("projected"|line),"[[], [125]]"],
+        batches:[range(65)|[("batch"+tostring|line)]],conclusion:[("translation"|line)]}' >log
+test "$("$bin" verify log)" = 2
+for edit in '.log[0]+="!"' '.log+=["extra"]' '.log[1]="[[125]]"' '.log[1]="[[],[]]"' \
+    '.bound=1' 'del(.batches[0])' '.batches[2]=.batches[1]' '.batches|=reverse' \
+    '.batches[64]+=["extra"]' '.conclusion=[]' '.conclusion[0]+="!"'; do
+    jq "$edit" log >bad
+    refuse verify bad
+done
+"$bin" discover log >plan
+jq -e '(.parts|length)==65 and (.proof|contains("single (i := 125) node0"))' plan >/dev/null
+mkdir lean
+"$bin" model | jq -r '.[]' >names
+while read -r name; do
+    case "$name" in
+        CoreJson) cp "$here/../../../lean/audit/NativeProof/CoreJson.lean" lean/ ;;
+        *) cp "$here/../$name.lean" lean/ ;;
+    esac
+done <names
+cp "$here/../../../lean/lean-toolchain" lean/
+cp "$here/ReaderControls.lean.in" lean/ReaderControls.lean
+printf '%s\n' '-- input' >declaration
+cp declaration lean/ReaderInput.lean
+jq -jr '.proof' plan >lean/ReaderProof.lean
+i=0
+while [ "$i" -lt 65 ]; do
+    jq -jr --arg n "batch$i" '.parts[$n]' plan >"lean/Batch$i.lean"
+    i=$((i+1))
+done
+touch lean/Reader.olean
+printf core >core
+printf image >image
+digest() { { printf 'makoto.%s.v1\000' "$1"; cat "$2"; } | shasum -a 256 | cut -d' ' -f1; }
+jq -n --arg c "sha256:$(digest core core)" --arg a "sha256:$(digest artifact image)" \
+    '{core:$c,toolchain:"compiler",verdict:{ofuda:"proof",artifact:$a}}' >release
+jq -n '{obligations:[range(5)|{id:tostring,goal:("goal"+tostring)}]}' >ofuda
+"$bin" entry release ofuda >entry.json
+jq -e '.goals[4]==["4","goal4"] and .reviewed==false' entry.json >/dev/null
+jq 'del(.obligations[2])' ofuda >short
+refuse entry release short
+jq '{entry:.,arch:"x86_64",origin:{unsigned:true},toolchain:"compiler"}' entry.json >request
+"$bin" regression request core >/dev/null
+refuse regression request image
+set -- request core image declaration "$here/.."
+"$bin" publish "$@" lean out >digest
+test "$(cat digest)" = "$(shasum -a 256 out/results.json | cut -d' ' -f1)"
+test ! -e out/Reader.olean
+jq -e '(.source_sha256|length)==83 and .bound==2 and .theorem=="translation"' out/results.json >/dev/null
+"$bin" check "$@" out | cmp - digest
+refuse publish "$@" lean out
+printf x >>lean/Batch0.lean
+refuse publish "$@" lean unchecked
+test ! -e unchecked
+for file in Reader.lean Batch64.lean ReaderControls.lean ReaderInput.lean ReaderProof.lean core.json results.json lean-toolchain; do
+    cp "out/$file" prior
+    printf x >>"out/$file"
+    refuse check "$@" out
+    mv prior "out/$file"
+done
+touch out/extra
+refuse check "$@" out
+echo 'Checked producer inventories, 65 reader batches, transcript edits and the 86-file archive.'

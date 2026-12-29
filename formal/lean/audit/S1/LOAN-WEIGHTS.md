@@ -90,7 +90,7 @@ combined program. This is a restricted S1 result. The release remains S0.
 
 ## Reproduction
 
-Use Kamotsu built from this checkout, Python 3.12, and Lean and
+Use Kamotsu built from this checkout, Bash, and Lean and
 `leanchecker` 4.30.0 on `PATH`. The [Makoto reader](loan_cases/src/receipts.mkt)
 authenticates the combined scalar receipts and compares their projections
 against the eight separate Count traces. The host supplies the two sets of
@@ -103,11 +103,11 @@ directories. Run from the repository root.
 s1=formal/lean/audit/S1
 work=$(mktemp -d)
 if [ "$(uname)" = Darwin ]; then ulimit -S -s 32768; fi
-python3.12 -OB "$s1/loan_counter_rebase.py" --stage weights --bundle "$packet/s1" \
+bash "$s1/loan_counter_rebase.sh" --stage weights --bundle "$packet/s1" \
   --combined "$artifacts/combined" --rebase-observed "$artifacts/rebase/observed.json.gz" \
   --observed "$artifacts/weights/observed.json.gz" \
   --check-report "$artifacts/weights/report.json" --emit "$work/sources"
-python3.12 -OB "$s1/loan_counter_rebase.py" --stage weights --bundle "$packet/s1" \
+bash "$s1/loan_counter_rebase.sh" --stage weights --bundle "$packet/s1" \
   --combined "$artifacts/combined" --rebase-observed "$artifacts/rebase/observed.json.gz" \
   --observed "$artifacts/weights/observed.json.gz" \
   --report "$work/report.json" --jobs 2

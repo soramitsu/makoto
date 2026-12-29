@@ -53,6 +53,34 @@ output directory. The replay creates fresh Lean sources and objects,
 reads the timed links as data and uses the emulator for instruction
 trials. It does not run an archived benchmark executable.
 
+Set `KAMOTSU` to a compiler built from this checkout. Keep `TOOLS` set
+to the frozen pair used for the archived release. For a standalone check,
+run `sh formal/native/reconciliation/isa_checks/test.sh`. It validates the
+native requests and replays recorded observations without optional tools.
+The live command below exercises the independent Python bindings to
+Capstone, Unicorn, Z3 and SLEIGH. Both use the same
+[Makoto checks](isa_checks/src/main.mkt) for 78 step and circuit
+observations, 38 memory checks, 14 layout and Sail checks, 57 SLEIGH
+observations and 23 counter and report checks. The
+[13 instruction edits](isa_checks/src/steps.mkt) are also used for
+`--mutations` on real images. These standalone cases use extracted
+words and a synthetic report. Only the full qualification consumes the
+linked image, pinned Sail source and Lean evidence.
+
+Run `sh formal/native/reconciliation/handler_checks/test.sh` to replay
+the recorded handler observations against a sparse image. This checks
+all 91 fetched words, the complete 1,468-row extraction on that fixture,
+the dependency order of eight Lean modules and nine expected rejections.
+The live `handler_binding.py --controls` command runs those edits through
+Capstone and the symbolic memory interpreter. The full qualification
+also checks the digest of the entire generated Lean module.
+
+Run `sh formal/native/reconciliation/image_fields/test.sh` to check
+the native reader on [synthetic Mach-O layouts](image_fields/fixtures/README.md).
+It reconstructs a complete 132-page module, checks signed partial pages
+and replays 28 file and five source edits. The synthetic links pass the
+structure checks and must fail the retained whole-file identities.
+
 ```sh
 d=formal/native/reconciliation
 e=target/services-02
@@ -60,6 +88,8 @@ work=$(mktemp -d)
 python3.12 -m venv "$work/solver"
 py="$work/solver/bin/python"
 "$py" -m pip install z3-solver==5.5.0.0 capstone==5.0.9 unicorn==2.1.4 pypcode==4.1.0
+"$py" -OB "$d/isa_crosscheck.py" --controls all
+"$py" -OB "$d/handler_binding.py" --controls
 commit=329d5009fe33afcf6fa2cda0e52c1c1ed3d8a1d8
 sail="$work/instrs64.sail"
 curl -fL "https://raw.githubusercontent.com/rems-project/sail-arm/$commit/arm-v9.4-a/src/instrs64.sail" -o "$sail"
@@ -111,8 +141,9 @@ closure frame pointer, they construct the two assertion arguments
 and enter the 91-word [handler trace](HandlerTrace.lean). This trace
 derives the counter input registers. The [memory theorem](HandlerMemory.lean)
 checks the 608-byte frame, slot initialization, resolver binding site
-and separated address ranges. The [independent trace check](handler_binding.py)
-accounts for seven blocks, eight loads, 53 stores and 418 initialized
+and separated address ranges. The [independent trace check](handler_checks/src/main.mkt)
+matches decoded observations and the [symbolic replay](handler_binding.py)
+checks the planned transfers across seven blocks, eight loads, 53 stores and 418 initialized
 bytes. The eight relocation modules now produce 33 dependency reports.
 The three failure-site words are already in the closure and the
 handler is already in the prefix. The instruction count stays 1,468.
@@ -194,7 +225,9 @@ and side channels remain outside this result.
 
 ### Evidence and trust boundary
 
-* [Independent image reader](image_integrity.py). Reconstruct the
+* [Independent image reader](image_fields/src/main.mkt). The
+  [host driver](image_integrity.py) supplies bounded file snapshots.
+  Reconstruct the
   original 537,368 bytes from 132 page literals and compare the
   entire file, including trailing zeros. Check 131 signed pages on
   each of eight chain files and 108 on each of eight slice files. Check
@@ -335,7 +368,7 @@ first refusal position when a batch fails.
 
 The initial run checked 98 Lean modules with 303 dependency reports and
 another 22 caller reports. Current runs also cover the four assertion
-modules above. All 16 [negative controls](linked_controls.py)
+modules above. All 16 [negative controls](linked_controls.sh)
 failed at their expected checks, including stale ledger reuse, reading
 status from X0 and returning the internal ledger layout to Rust.
 
@@ -349,6 +382,16 @@ including the assertion handler itself. The source release remains at
 unreviewed S0.
 
 ### Run the collected checks
+
+The [Makoto comparison](payment_links/src/text.mkt) checks entire linked text
+sections. The [binding checks](payment_links/src/bindings.mkt) connect each
+measured image to the same call, release and batch proof. The timing check
+compares complete ordered blocks against the independent reference and
+counts a delay when either wall time exceeds twice its own CPU time.
+Use a `kamotsu` built from this checkout via `KAMOTSU` or `PATH`. Run
+`sh formal/native/reconciliation/payment_links/test.sh` for the standalone
+regression on modeled images, identities and clocks. It needs no solver
+or retained archive.
 
 Use the [same local prerequisites](#run-the-residual-checks), the frozen
 Makoto tools and a new directory. Run the negative controls only on
@@ -365,7 +408,7 @@ work=$(mktemp -d)
   --repeat-archive "$run-rebuild" --delta-archive "$e/7f2d9dfc-delta-arm/validation" \
   --tools "$TOOLS" --lean-bin "$LEAN_BIN" --direct "$work/proof" \
   --solver-timeout 600 --require-faster > "$work/checks.json"
-"$py" -OB "$d/linked_controls.py" --image "$run/chain/measure" \
+sh "$d/linked_controls.sh" --image "$run/chain/measure" \
   --proof "$work/proof" --lean-bin "$LEAN_BIN"
 ```
 
@@ -610,6 +653,27 @@ in `adaptive_verify.py` against trusted local copies. The producer
 needs that exact toolchain, Apple Clang 21.0.0 and rustc 1.97.1. Other
 toolchains can change the instructions and invalidate the pins.
 
+For the [adaptive controls](adaptive_checks/src/controls.mkt), set
+`KAMOTSU` to a compiler built from this checkout or put it on `PATH`.
+The symbolic CPU and Z3 circuit translator run independently. Makoto
+checks the resulting observations, all 64 signed gate assignments and 20
+outputs for every pair of four-bit inputs. The [standalone regression](adaptive_checks/test.sh)
+uses recorded Z3 5.5.0 observations plus deliberate changes. Run
+`sh formal/native/reconciliation/adaptive_checks/test.sh` without a solver
+or archive. Use the command below to exercise the live translator.
+
+Run `sh formal/native/reconciliation/path_controls/test.sh` with Python 3,
+a C++17 compiler and the current Kamotsu to exercise the
+[proof file reader](path_evidence.py) without an archive or solver.
+[Makoto](path_controls/src/edits.mkt) generates a small contradiction,
+its expected digests and five edits to the formula or proof. The
+regression replaces the archive after a private snapshot has been made,
+checks rejection of links, a FIFO, a sparse oversized proof and extra
+entries, and exercises both Makoto and streaming C++ RUP replay.
+The same edits run against a regenerated ARM path formula under
+`adaptive_lrat.py --mutations`. Only the archive runs below check
+the retained ARM paths.
+
 ```sh
 d=formal/native/reconciliation
 e=target/services-02
@@ -620,7 +684,7 @@ work=$(mktemp -d)
 python3.12 -m venv "$work/solver"
 py="$work/solver/bin/python"
 "$py" -m pip install z3-solver==5.5.0.0
-"$py" -OB "$d/adaptive_tests.py"
+"$py" -OB "$d/adaptive_circuit.py" --controls
 "$py" -OB "$d/adaptive_verify.py" --machine "$machine" --study "$study" \
   --candidate "$candidate" --repeat-archive "$candidate-rebuild" \
   --tools "$TOOLS" --lean-bin "$LEAN_BIN" --mutations --require-faster \
@@ -790,7 +854,7 @@ and a per-module log. A failed run may leave intermediate files.
    metadata outside the sections can differ. The result reports both
    whole-file digests. The [Mach-O reader](../macho.py) extracts the
    instructions directly from the archived executable.
-3. [The instruction lifter](arm.py) executes both sides of each supported
+3. [The Makoto instruction lifter](batch_walk/src/main.mkt) executes both sides of each supported
    conditional branch, stopping at return or the first indexed load.
    Instruction 61 is the loop head. Eight data pointers, the length,
    index, status, ten register limbs or counters, two spilled limbs
@@ -817,13 +881,13 @@ and a per-module log. A failed run may leave intermediate files.
    all seven totals from each successful call to the next. The theorem
    `millionReceipts` instantiates the result for 15 chunks of 65,535
    and one of 16,975 rows. It covers arbitrary rows with those sizes.
-6. [The Rust adapter](wrapper.py) checks all 77 linked instructions
+6. [The Rust adapter reader](batch_adapter/src/binding.mkt) checks all 77 linked instructions
    leading from the vectors to the eight slice descriptors and back.
    The [range proof](Wrapper.lean.in) rules out reversed ranges, unequal
    column lengths, invalid endpoints and oversized chunks. It proves
    the selected rows and address calculations for both strides.
    A zero-length suffix can start one past the data without a read.
-7. [The measured Rust closure](driver.py) has 281 instructions. Its
+7. [The measured Rust closure](timed_closure/src/decode.mkt) has 281 instructions. Its
    compiler unrolled all 16 calls. The reader recovers each pair of
    bounds from the instructions, checks the empty initial record,
    and checks that all calls use the same columns and accumulator.
@@ -859,8 +923,8 @@ The native controls refresh both file hashes before changing trial values
 or output lines. They also check a wall-only tie and a one-nanosecond win
 that rounds to a printed speedup of 1.000000x.
 
-Run with `--mutations` to check [source](source_tests.py), [archive and
-image](archive_tests.py), [timing](replay/src/controls.mkt) and [instruction](arm_tests.py)
+Run with `--mutations` to check [source](baseline_checks/src/projection.mkt), [archive](archive_mutations/src/inventory.mkt),
+[image](archive_mutations/src/linked.mkt), [timing](replay/src/controls.mkt) and [instruction](baseline_checks/src/machine.mkt)
 controls. The latter include both structural rejections and decodable
 changes. For the decodable changes, Lean checks an explicit input that
 disagrees with the independent rule. These include late overflow in
@@ -869,6 +933,31 @@ assessment comparison. The adapter controls flip each of the 2,464 bits
 in turn. One timing control shortens the first range and changes its
 expected count to match. Every local count is still consistent, but the
 global coverage test detects a missing row.
+
+For the source controls alone, first verify the frozen release and then
+run `python3.12 -OB formal/native/reconciliation/verify.py --source-controls
+batch-run/package`. Makoto locates each of the 234 executable statements
+and changes 21 individual operands or declarations. The independent
+[projector](source.py) checks each modified Core. Four release edits include
+a changed postcondition with matching Core and artifact digests. Run
+`sh formal/native/reconciliation/baseline_checks/test.sh` for modeled edit
+and rendering fixtures without an archive. The [regression](baseline_checks/test.sh)
+pins the edit bytes and generated examples. The full `--mutations` run also
+invokes the independent [translator](core_row.py) and [lifter](batch_walk/src/main.mkt) and
+checks the generated examples with Lean.
+
+Run `sh formal/native/reconciliation/batch_walk/test.sh` with `jq`,
+`xxd` and `shasum` to check all six register layouts. The [fixture
+guide](batch_walk/README.md) describes the synthetic instruction streams
+and the separate role of the signed image and Lean checks.
+
+For just the 17 inventory and seven image controls on the baseline
+release, run `python3.12 -OB formal/native/reconciliation/verify.py
+--archive-controls --archive batch-run --tools "$TOOLS"`. The reader
+works on a disposable copy. It rechecks the inventory after each edit
+and compares the linked sections against the original image. This
+mode requires the matching tools for identity checks and skips the
+source proof replay and Lean build.
 
 ## From Core to instruction bytes
 
@@ -892,7 +981,7 @@ or failed live-state check leaves the computation stuck. The bound resets
 at the loop head. [Loop induction](Batch.lean) accounts for every iteration.
 
 [Execution](Execution.lean.in) reads the actual 728 little-endian bytes.
-The Python lift proposes two symbolic trees. The Lean kernel reduces
+The Makoto lifter proposes two symbolic trees. The Lean kernel reduces
 the interpreter to each tree by definitional equality (`rfl`), including
 the position of every success and fault result. The proof also checks
 the little-endian grouping against the extracted octets. [Agreement](Agreement.lean)
@@ -932,18 +1021,23 @@ It checks a common unique outcome for both Core programs and both binaries.
 The stack, branch traces and execution times can differ.
 
 Run the following after the original verification. Each output must be new.
-The decoder comparison uses LLVM's disassembler and accepts `--objdump PATH`.
+The [decoder comparison](compare_decode.sh) uses LLVM's disassembler and
+accepts `--objdump PATH`. Set `KAMOTSU` to a compiler built from this checkout
+if it is outside `PATH`. The [Makoto reader](llvm_batch/src/main.mkt) checks
+the Mach-O symbol and code range, reads both LLVM byte formats and emits
+claims for [the independent Lean decoder](Decode.lean). It reads the linked
+image as bytes. Only the local compiler, disassembler and proof tools run.
 
 ```sh
 audit=formal/native/reconciliation
 python3.12 -OB "$audit/carry_verify.py" --base batch-run --archive carry-run \
   --tools "$TOOLS" --lean-bin "$LEAN_BIN" --output carry-check --mutations
-python3.12 -OB "$audit/carry_run_tests.py" --base batch-run --archive carry-run \
+python3.12 -OB "$audit/carry_run.py" --controls --base batch-run --archive carry-run \
   --output carry-controls.json
 python3.12 -OB "$audit/carry_verify.py" --compare --base batch-run --archive carry-run \
   --tools "$TOOLS" --lean-bin "$LEAN_BIN" --output paired-check
 for run in batch-run carry-run; do
-  python3.12 -OB "$audit/compare_decode.py" --image "$run/measure" \
+  sh "$audit/compare_decode.sh" --image "$run/measure" \
     --output "$run-llvm" --lean-bin "$LEAN_BIN"
 done
 ```
@@ -1014,9 +1108,9 @@ certificates. Use new directories for outputs.
 audit=formal/native/reconciliation
 python3.12 -OB "$audit/pay_verify.py" --base batch-run --carry carry-run \
   --archive pay-run --tools "$TOOLS" --lean-bin "$LEAN_BIN" --output pay-check
-python3.12 -OB "$audit/compare_decode.py" --image pay-run/measure \
+sh "$audit/compare_decode.sh" --image pay-run/measure \
   --output pay-llvm --lean-bin "$LEAN_BIN"
-python3.12 -OB "$audit/carry_run_tests.py" --base batch-run --archive pay-run \
+python3.12 -OB "$audit/carry_run.py" --controls --base batch-run --archive pay-run \
   --pay --output pay-controls.json
 sh "$audit/column_tests.sh" --imports pay-check \
   --lean-bin "$LEAN_BIN" --output column-controls
@@ -1039,11 +1133,11 @@ row. If a counter or high word lacks that space, execution uses the
 original checked path. Both paths return the first failure, its index
 and the totals for exactly the accepted rows.
 
-1. The [source replay](room_run.py) verifies the 1,635-obligation Ofuda
+1. The [source replay](goal_transitions/README.md) verifies the 1,635-obligation Ofuda
    with the frozen tool pair and regenerates the C, object and linked
    function. The four archive inputs are checked against the obligation
    inventories and the hashes of the evidence bytes. The [input
-   controls](input_tests.py) also change the outer manifest when changing
+   controls](archive_mutations/src/bindings.mkt) also change the outer manifest when changing
    a file. [Rebuilding the Lean modules](room_verify.py) never runs
    the measured executable or loads archived proof objects.
 2. [Headroom](Headroom.lean) proves the remaining capacity decreases
@@ -1053,7 +1147,7 @@ and the totals for exactly the accepted rows.
    release. [Core reduction](RoomCore.lean.in) checks both loops and
    the dispatch. Each of seven changes must fail the production
    projection check and exhibit a different result in Lean.
-3. The [decoder](room_arm.py) compares the 290 linked words with LLVM,
+3. The [decoder](llvm_batch/src/selector.mkt) compares the 290 linked words with LLVM,
    including all 69 branch targets. [Entry](RoomEntry.lean.in) covers
    invalid shapes, empty input and live register and spill values at
    instructions 68 and 130. [Iteration](RoomIteration.lean.in) covers
@@ -1111,13 +1205,23 @@ Use the [preparation and measurement commands](../../../crates/makoto-cgen/bench
 to create `room-run`. Keep the other three releases, `TOOLS` and
 `LEAN_BIN` from the preceding sections. All output paths must be new.
 
+The [Makoto mutation generator](archive_mutations/src/main.mkt) supplies
+the changed sources, Ofuda, linked instructions and manifest bytes for the
+capacity, grouped and count-first checks. Their archive readers apply each
+edit to a temporary copy and check the independent reader's refusal.
+Set `KAMOTSU` to a current compiler or put it on PATH. Run
+`sh formal/native/reconciliation/archive_mutations/test.sh` without
+an archive to check the edits on modeled inputs, including all 299 LLVM
+rows and the 79 changes to the linked adapter spans. The commands with
+`--controls` below also require the original releases and input pins.
+
 ```sh
 audit=formal/native/reconciliation
-python3.12 -OB "$audit/room_run.py" --archive room-run --tools "$TOOLS" \
+python3.12 -OB "$audit/carry_run.py" --variant room --archive room-run --tools "$TOOLS" \
   --base batch-run --payment pay-run --output replay.json
-python3.12 -OB "$audit/room_tests.py" --archive room-run --tools "$TOOLS" \
+python3.12 -OB "$audit/room_archive.py" --controls --archive room-run --tools "$TOOLS" \
   --base batch-run --payment pay-run --output projection-controls.json
-python3.12 -OB "$audit/input_tests.py" --archive room-run --tools "$TOOLS" \
+python3.12 -OB "$audit/room_archive.py" --inputs --archive room-run --tools "$TOOLS" \
   --base batch-run --carry carry-run --payment pay-run
 sh "$audit/lean_schedule/test.sh"
 python3.12 -OB "$audit/room_verify.py" --archive room-run --tools "$TOOLS" \
@@ -1127,10 +1231,16 @@ sh "$audit/column_tests.sh" --imports room-proof \
   --lean-bin "$LEAN_BIN" --output memory-controls
 ```
 
+The four-archive input check requires seven refusals and two accepted
+changes to the linker UUID that preserve the batch instructions. After
+the chained comparison in the [benchmark procedure](../../../crates/makoto-cgen/benchmarks/reconciliation/capacity.md),
+run `python3.12 -OB "$audit/room_archive.py" --archive room-run --chain chain`
+to test the five substitutions in its sources, object, exit gate and trial data.
+
 ## Grouped maintenance
 
 The fifth release is an opt-in change to the two maintenance paths. The
-[release check](grouped_run.py) regenerates all four source files from
+[release check](goal_transitions/README.md) regenerates all four source files from
 the frozen original, validates the source and evidence inventories, then
 performs a native replay and locked build with an isolated cache. The
 [comparison](grouped_archive.py) can also be run offline on the retained
@@ -1162,7 +1272,7 @@ slices, the first error, and the full accepted prefix.
 
 ### What is tied to linked instructions
 
-The [entry checker](grouped_arm.py) compares the Lean decoder with LLVM
+The [entry checker](entry.sh) compares the Lean decoder with LLVM
 on all 280 words and on 20 changed operands. The 64 branch sites include
 seven unsigned capacity tests. A valid nonempty batch reaches word 68
 or 120. The two loops have 13 and 20 paths, with longest paths of 48
@@ -1170,11 +1280,30 @@ and 64 instructions. Their 208 distinct sites overlap at the exit.
 The five instruction faults and seven changes of result include removing
 the borrow branch and inverting the three independent wide-overflow tests.
 
+To check either entry independently, use a Kamotsu built from this checkout
+and the bin directory of Lean 4.30. Each output directory must be new.
+
+```sh
+sh entry.sh room --archive "$bundle/room-run" --output "$work/room" --lean-bin "$lean"
+sh entry.sh grouped --image "$bundle/grouped-run/measure" --output "$work/grouped" --lean-bin "$lean"
+sh llvm_batch/test.sh
+```
+
+The launcher snapshots the Mach-O, checks the function's extent, digest
+and runtime patches, then invokes LLVM on the original and changed images.
+Use `--objdump PATH` to select the trusted LLVM executable. Makoto checks
+the listings and generates the module. The launcher rebuilds every import
+from local source and invokes Lean and leanchecker. The multi-module drivers
+use `--emit` for generation only and run their own proof checks. The archive
+reader uses `entry-rows` to reconstruct sources from retained listings,
+with the image and module hashes checked by its caller. The portable tests
+use synthetic instructions with known selector operands and branch counts.
+
 | Model | Checked observations | Remaining premises |
 | --- | --- | --- |
 | [Guard](AdapterGuard.lean) | Adapter words 0–33 read lengths and select rejection or setup, including the 65,535 limit | Rust vector layout and incoming register meanings |
 | [Descriptor memory](DescriptorMemory.lean) | Words 34–70 construct eight slice descriptors in the adapter's 160-byte frame, including the stack argument | Initialized aligned ranges, disjoint writes, pointer and index tags |
-| [Call binding](wrapper.py) and [return](AdapterExit.lean) | The Python lift resolves the relocated BL at word 71. The [later Lean proof](AdapterCall.lean.in) checks the shared call and its return link. Words 72–76 recover SP, FP, LR, accepted count and status | Normal transfer to the callee and return to the right PC with the modeled ABI result |
+| [Call binding](batch_adapter/src/binding.mkt) and [return](AdapterExit.lean) | The Makoto reader resolves the relocated BL at word 71. The [later Lean proof](AdapterCall.lean.in) checks the shared call and its return link. Words 72–76 recover SP, FP, LR, accepted count and status | Normal transfer to the callee and return to the right PC with the modeled ABI result |
 | [Private stack](GroupedFrame.lean) | The 23 SP-related sites include eight spills or reloads. The two adjusted pointers reach the loop head. The scheduled pair saved at 140 is available at 278 for rollback | Aligned nonwrapping 128-byte frame, initialized tagged values and separation from the caller |
 | [Caller record](GroupedWriteback.lean) | Only words 202–207 store through non-SP addresses. The six pairs determine all 96 output bytes | Valid totals pointer, modeled transfer and register semantics |
 | [Return trace](GroupedTrace.lean) and [stores](GroupedStores.lean) | The final reached edge supplies the actual register bank for writeback. A shape error bypasses the stores. Empty valid slices reach them | Linked subset semantics and local writes to the record or private frame |
@@ -1200,8 +1329,8 @@ for package generation, timing controls and measurements.
 audit=formal/native/reconciliation
 b=target/services-02/7f2d9dfc-grouped
 python3.12 -OB "$audit/grouped_archive.py" --archive "$b"
-python3.12 -OB "$audit/grouped_tests.py" --archive "$b"
-python3.12 -OB "$audit/grouped_run.py" --archive "$b" --tools "$TOOLS" --output grouped-replay.json
+python3.12 -OB "$audit/grouped_archive.py" --controls --archive "$b"
+python3.12 -OB "$audit/carry_run.py" --variant grouped --archive "$b" --tools "$TOOLS" --output grouped-replay.json
 python3.12 -OB "$audit/grouped_verify.py" --archive "$b" --tools "$TOOLS" \
   --lean-bin "$LEAN_BIN" --output grouped-proof
 ```
@@ -1222,7 +1351,7 @@ branches to `0x100043be4` and sets LR to `0x10000fcc0`. The proof
 derives the signed displacement, handles a common slide, reconstructs
 the handoff from the descriptors and totals, and connects the return
 link to the adapter exit. All 32 changes of a single bit in the call
-fail the binding. [Extraction](adapter_call.py) checks the raw bytes
+fail the binding. [Extraction](batch_adapter/src/main.mkt) checks the raw bytes
 and addresses. [Dispatch](CountExecution.lean) checks the sixth
 image's own entry cuts against the grouped entry. This use of the
 shared adapter does not require equal callee instructions.
@@ -1283,8 +1412,8 @@ audit=formal/native/reconciliation
 v=target/services-02/7f2d9dfc-validation
 export KAMOTSU="$PWD/target/release/kamotsu"
 python3.12 -OB "$audit/count_archive.py" --archive "$v"
-python3.12 -OB "$audit/count_tests.py" --archive "$v"
-python3.12 -OB "$audit/count_run.py" --archive "$v" --tools "$TOOLS" --output count-replay.json
+python3.12 -OB "$audit/count_archive.py" --controls --archive "$v"
+python3.12 -OB "$audit/carry_run.py" --variant count --archive "$v" --tools "$TOOLS" --output count-replay.json
 python3.12 -OB "$audit/count_verify.py" --archive "$v" --tools "$TOOLS" \
   --lean-bin "$LEAN_BIN" --output checked
 sh "$audit/count_trace_tests.sh" --proof checked --lean-bin "$LEAN_BIN"
@@ -1308,7 +1437,9 @@ are restored. Bytes outside the private frames and the result area are
 unchanged.
 
 The statement is about the count-first image. The [extractor](closure_verify.py)
-also checks the other five measured callers. All six share the first
+checks manifests, symbol addresses and runtime patches for all six callers.
+The [Makoto projection](timed_closure/src/projection.mkt) compares their
+bindings and emits the Lean input. All six share the first
 280 words, with a per-image branch to the assertion handler at word 280.
 The adapter's own call at word 71 is resolved separately for each image.
 [ClosureImage](ClosureImage.lean.in) reads the little-endian bytes,
@@ -1335,8 +1466,9 @@ constructs a successful trace for valid rows. The
 [converse](ClosureAcceptance.lean) proves that the reached status fits
 in a byte, so the caller's low-byte test cannot hide a refusal.
 
-Every single-bit edit of the 281 words was tested in the independent
-[Python reader](driver.py). It rejected 8,950 of 8,992. The other 42
+The [Makoto reader](timed_closure/src/controls.mkt) tests every single-bit
+edit of the 281 words independently of Lean. It rejects 8,950 of 8,992.
+The other 42
 switch unshifted MOVZ literals between W and X registers and preserve
 the decoded plan. Lean checks 27 individual edits, the simultaneous
 42-width change and a one-row gap whose count still matches its bounds.
@@ -1355,6 +1487,17 @@ a normal return for invalid rows and leaves execution of the panic
 handler open.
 
 ### Reproduce the caller audit
+
+With a current `kamotsu` on PATH or set in `KAMOTSU`, run
+`sh formal/native/reconciliation/timed_closure/test.sh` to check the
+reader and both Lean projections on modeled words. This exercises the
+16 calls, all 8,992 single-bit changes, a one-row gap and the six-image
+comparison. The [stack reader](timed_closure/src/frames.mkt) checks the
+six fixed frame sizes and rejects unknown split bodies and scalar fallbacks.
+The split and delta layouts require the full body digest. Checking their
+frame sizes leaves the delta loop execution proof open.
+The standalone test assumes extracted bytes and supplied
+addresses. The archive audit below binds them to the measured images.
 
 Use a trusted checkout for the readers. The first command checks the
 retained data and regenerates the proof sources. The second builds
@@ -1382,7 +1525,7 @@ and checks each changed digest through the chain of reports.
 
 The [deferred maintenance study](../../../crates/makoto-cgen/benchmarks/reconciliation/delta.md)
 uses Core `22057d9b…` and the frozen `7f2d9dfc` compiler. The S0 receipt
-has 1,796 proved obligations. [Native replay](delta_run.py) regenerates
+has 1,796 proved obligations. [Native replay](goal_transitions/README.md) regenerates
 the prepared package, compares each proposition with count-first by ID,
 checks the release with the matching verifier and rebuilds with a fresh
 cache. All 1,799 locked files and the generated C and object agree.
@@ -1444,7 +1587,7 @@ objects. Fresh certificate replay and fresh Lean checking are separate.
 ```sh
 audit=formal/native/reconciliation
 python3.12 -OB "$audit/delta_archive.py" --archive "$v" --independent
-python3.12 -OB "$audit/delta_run.py" --archive "$v" --tools "$TOOLS" --output replay.json
+python3.12 -OB "$audit/carry_run.py" --variant delta --archive "$v" --tools "$TOOLS" --output replay.json
 python3.12 -OB "$audit/delta_verify.py" --archive "$v" --lean-bin "$LEAN_BIN" --output proof
 ```
 
@@ -1460,7 +1603,7 @@ instruction semantics, the tagged memory model and the ABI mapping.
 1. [DeferredCode](DeferredCode.lean.in) reconstructs 354 little-endian
    words from the 1,416 exported bytes of `record_batch`. Each decoded
    instruction re-encodes to its input word. The operands and 67 branch
-   destinations agree with the [LLVM reading](deferred_code.py).
+   destinations agree with the [LLVM reading](llvm_batch/src/main.mkt).
    The body SHA-256 is
    `61b09af387cde41e7e63abfae5aa5bdc12e86409abc4313c2f09a13fead815c2`.
 2. [DeferredCPU](DeferredCPU.lean) and [DeferredFrame](DeferredFrame.lean)
@@ -1509,6 +1652,21 @@ image. The earlier count-first theorem uses a smaller 464-byte layout.
 
 ### Recheck the linked study
 
+[The native LLVM reader](llvm_batch/src/main.mkt) selects family 5 for
+the deferred batch. It checks addresses and bytes before rendering the
+operands from LLVM text alone. The archive host pins the batch body and
+that operand list. [The projection](deferred_checks/src/code.mkt) reads
+the linked words separately and emits the two generated Lean modules
+and the inventory. [Its controls](deferred_checks/src/controls.mkt)
+supply changed inputs to the same readers used by the archive command.
+
+Run `sh formal/native/reconciliation/llvm_batch/test.sh` and
+`sh formal/native/reconciliation/deferred_checks/test.sh` with this
+checkout's Kamotsu for standalone tests. These exercise the five operand
+grammars and the generated source and controls with modeled inputs.
+Use the archive commands below to bind the two independent readings
+to the measured executable.
+
 Set `v` to the outer `7f2d9dfc-delta-arm` directory. Execute the readers
 from a trusted checkout. The first two commands treat all retained files
 as data. The third regenerates the typed projections, disassembles the
@@ -1520,10 +1678,10 @@ use `$v/validation`.
 ```sh
 audit=formal/native/reconciliation
 python3.12 -OB "$audit/deferred_archive.py" --archive "$v" --independent
-python3.12 -OB "$audit/deferred_tests.py" --archive "$v"
+python3.12 -OB "$audit/deferred_archive.py" --archive "$v" --controls
 python3.12 -OB "$audit/deferred_verify.py" --archive "$v/validation" \
   --lean-bin "$LEAN_BIN" --output fresh-proof
-python3.12 -OB "$audit/delta_run.py" --archive "$v/validation" \
+python3.12 -OB "$audit/carry_run.py" --variant delta --archive "$v/validation" \
   --tools "$TOOLS" --output fresh-replay.json
 ```
 
@@ -1609,6 +1767,25 @@ The archive reader separately requires the measured binary's identity.
 
 ### Recheck the deferred caller
 
+[The native caller checker](caller_checks/src/main.mkt) projects the
+three common modules and the 281-word image from the independent
+closure and adapter readers. It generates all six prefix inventories
+from the harness file names. [The clock reader](caller_consistency/src/main.mkt)
+checks the strict gates independently of the benchmark statistics.
+Its `--trials` mode preserves seed and mix order even for interleaved
+rows. It compares 120-pair blocks using the four integer clocks alone.
+The campaign reader retains the set of earlier blocks across files.
+
+Run `sh formal/native/reconciliation/caller_checks/test.sh` and
+`sh formal/native/reconciliation/caller_consistency/test.sh` with this
+checkout's Kamotsu to reproduce the projection and timing controls.
+The standalone tests use modeled inputs. They do not establish the
+identity of a measured closure. The archive controls below exercise
+17 proof and time-series changes and nine campaign inventory checks.
+To test only one timing prefix, use
+`python3.12 -OB "$audit/caller_prefix.py" --previous "$v/arm" --campaign "$v/chains" --scope chains --controls`
+for the full third study or supply the corresponding earlier prefix.
+
 Set `v` to the extracted `7f2d9dfc-delta-caller` directory. Use a
 trusted checkout and a new output path. The offline reader regenerates
 proof inputs and timing summaries without executing retained artifacts.
@@ -1620,11 +1797,11 @@ separate and requires matching frozen tools.
 ```sh
 audit=formal/native/reconciliation
 python3.12 -OB "$audit/caller_archive.py" --archive "$v"
-python3.12 -OB "$audit/caller_tests.py" --archive "$v"
+python3.12 -OB "$audit/caller_archive.py" --archive "$v" --controls
 python3.12 -OB "$audit/caller_verify.py" --archive "$v/arm" \
   --lean-bin "$LEAN_BIN" --output fresh-caller
 python3.12 -OB "$audit/caller_archive.py" --archive "$v" --rebuilt fresh-caller
-python3.12 -OB "$audit/delta_run.py" --archive "$v/arm/validation" \
+python3.12 -OB "$audit/carry_run.py" --variant delta --archive "$v/arm/validation" \
   --tools "$TOOLS" --output fresh-replay.json
 ```
 
@@ -1701,6 +1878,16 @@ backing and stops at the return or assertion entry.
 
 ### Recheck the stack qualification
 
+[The native stack checker](stack_checks/src/main.mkt) generates the six
+derived Lean modules. It compares SP operands at all 354 instruction
+positions with the separately parsed LLVM listing. Run
+`sh formal/native/reconciliation/stack_checks/test.sh` with this checkout's
+Kamotsu to reproduce the source digests, operand checks, proof edits and
+paired-clock transfers. This standalone fixture uses the 35 stack words
+from [the site list](SpillStep.lean) with NOPs at other positions and
+modeled timing inputs. The archive commands below also bind the measured
+body and the LLVM operands to their published digests.
+
 Set `v` to the extracted `7f2d9dfc-delta-stack` directory. Use a trusted
 checkout. The offline reader checks all four [timing studies](../../../crates/makoto-cgen/benchmarks/reconciliation/delta.md#fourth-measurement)
 and the archived proofs as data. The fresh build uses Lean 4.30.0,
@@ -1712,16 +1899,19 @@ path. The comparison covers all 239 proof files including the earlier
 ```sh
 audit=formal/native/reconciliation
 python3.12 -OB "$audit/stack_archive.py" --archive "$v" --independent
-python3.12 -OB "$audit/stack_tests.py" --archive "$v"
+python3.12 -OB "$audit/stack_archive.py" --archive "$v" --controls
 python3.12 -OB "$audit/stack_verify.py" --archive "$v/caller" \
   --lean-bin "$LEAN_BIN" --output fresh-stack --jobs 4
 python3.12 -OB "$audit/stack_archive.py" --archive "$v" --rebuilt fresh-stack
-python3.12 -OB "$audit/delta_run.py" --archive "$v/caller/arm/validation" \
+python3.12 -OB "$audit/carry_run.py" --variant delta --archive "$v/caller/arm/validation" \
   --tools "$TOOLS" --output fresh-replay.json
 ```
 
-Only the last command requires the frozen Makoto tool pair. It checks
-the native source release and locked rebuild separately. Omit
+The archive controls use disposable copies for 24 operand and proof
+checks and 14 timing checks. To run only the timing controls use
+`python3.12 -OB "$audit/stack_timing.py" --previous "$v/caller" --campaign "$v/full" --controls`.
+Only the last command in the block requires the frozen Makoto tool pair.
+It checks the native source release and locked rebuild separately. Omit
 `--independent` to use the existing 21 million rows' expected sums.
 
 ## Receipt array to closure
@@ -1847,7 +2037,9 @@ executables or service as a whole.
 
 The [local probe](capture_probe.py) compiles the exact generated C
 source, checks the object identity and builds a [Rust observer](capture_probe.rs)
-with the pinned toolchain. Its 576 edge cases include both receipt kinds,
+with the pinned toolchain. The [Makoto reference](capture_rows/src/model.mkt)
+supplies the source and compiler identities and independently generates
+the observer's expected stream. Its 576 edge cases include both receipt kinds,
 absent options, all assessment-coordinate mismatch combinations and
 64-bit boundaries. Five pass, and 72, 249 and 250 produce codes 1, 2
 and 3. The probe checks 61 growth checkpoints and all 50 million
@@ -1863,6 +2055,15 @@ maintenance errors and 10 payment errors. A second attempt gives the
 same error and unchanged balances in each case. The account 8 and
 revision 2 controls each accept one otherwise valid payment.
 
+The standalone [fixture](capture_rows/test.sh) uses a current Kamotsu
+and `jq`. It checks the independent 50,036,761-byte stream, its
+24,944-byte report and all 33 report mutations. The bounded caller's
+reference reads the eight live columns directly from this model.
+The fixture exercises
+the reader with sample image metadata and one targeted word in the
+template. The archive controls additionally use the measured image,
+all regenerated sources, five input files and the inherited objects.
+
 Set `v` to the extracted `7f2d9dfc-delta-capture`. The offline readers
 execute no retained programs. Use a trusted checkout. The fresh proof
 build needs Lean 4.30.0, `leanchecker` and LLVM. The fresh probe needs
@@ -1871,25 +2072,26 @@ the pinned Apple ARM64 clang and rustc. Use new output paths.
 ```sh
 audit=formal/native/reconciliation
 run="$v/stack/caller/arm/validation/delta-run"
+sh "$audit/capture_rows/test.sh"
 python3.12 -OB "$audit/lifetime_archive.py" --stage capture --archive "$v"
-python3.12 -OB "$audit/capture_tests.py" --archive "$v"
+python3.12 -OB "$audit/lifetime_archive.py" --stage capture --archive "$v" --controls
 python3.12 -OB "$audit/capture_probe.py" --run "$run" --report "$v/probe.json" --independent --controls
 python3.12 -OB "$audit/capture_probe.py" --run "$run" --output new-probe.json
 python3.12 -OB "$audit/projection_verify.py" --stage capture --archive "$v/stack" \
   --lean-bin "$LEAN_BIN" --output fresh-capture --jobs 4
 python3.12 -OB "$audit/lifetime_archive.py" --stage capture --archive "$v" --rebuilt fresh-capture --observed new-probe.json
-python3.12 -OB "$audit/capture_tests.py" --archive "$v" --rebuilt fresh-capture --lean-bin "$LEAN_BIN"
+bash "$audit/lifetime_controls.sh" --stage capture --archive "$v" --rebuilt fresh-capture --lean-bin "$LEAN_BIN"
 ```
 
 The build checks 98 modules with 376 dependency reports. Every one
 of the earlier 239 proof files must match. The final comparison
 checks all 300 proof files and the fresh probe report byte for byte.
-The final test command also runs Lean on seven changed sources and
-checks which proofs fail. Supply only a trusted local rebuild for
+The final test command also runs Lean on [seven changed sources](proof_series/capture.json)
+and checks which proofs fail. Supply only a trusted local rebuild for
 these imports.
 Use `--independent` on the archive reader to also regenerate the
 21 million earlier seed rows. Native source replay is separate. Use
-`delta_run.py --archive "$v/stack/caller/arm/validation"` with the
+`carry_run.py --variant delta --archive "$v/stack/caller/arm/validation"` with the
 matching trusted Makoto tools as above.
 
 ## Linked receipt generator
@@ -1962,28 +2164,39 @@ uses a local Rust compiler with overflow checks enabled.
 ```sh
 audit=formal/native/reconciliation
 run="$v/capture/stack/caller/arm/validation/delta-run"
+sh "$audit/seed_words/test.sh"
 python3.12 -OB "$audit/lifetime_archive.py" --stage seed --archive "$v"
-python3.12 -OB "$audit/seed_tests.py" --archive "$v"
+python3.12 -OB "$audit/lifetime_archive.py" --stage seed --archive "$v" --controls
 python3.12 -OB "$audit/seed_image.py" --run "$run" --controls
 python3.12 -OB "$audit/seed_probe.py" --run "$run" --report "$v/probe.json" --independent --controls
 python3.12 -OB "$audit/seed_probe.py" --run "$run" --output new-seed.json
 python3.12 -OB "$audit/projection_verify.py" --stage seed --archive "$v/capture" \
   --lean-bin "$LEAN_BIN" --output fresh-seed --jobs 4
 python3.12 -OB "$audit/lifetime_archive.py" --stage seed --archive "$v" --rebuilt fresh-seed --observed new-seed.json
-python3.12 -OB "$audit/seed_tests.py" --archive "$v" --rebuilt fresh-seed --lean-bin "$LEAN_BIN"
+bash "$audit/lifetime_controls.sh" --stage seed --archive "$v" --rebuilt fresh-seed --lean-bin "$LEAN_BIN"
 ```
 
 The proof build checks 114 modules with 423 dependency reports. All
 300 inherited files must match the prior qualification. The new proof
 directory has 349 files. The offline controls reject 25 reader changes,
-16 image changes and 19 report changes. The last command imports only
-the trusted local rebuild. It checks that Lean rejects a changed word,
+16 image changes and 19 report changes. The [Lean controls](proof_series/seed.json)
+import only the trusted local rebuild. They check that Lean rejects a changed word,
 lost state propagation, acceptance of unchecked constants and an
 incorrect claim that the first absent timestamp is zero.
 
+The standalone [test](seed_words/test.sh) uses a current Kamotsu,
+`jq`, 133 instruction words and six literals. It checks a 64-row sample
+from the pinned local Rust interpreter and regenerates the million-row
+report. It uses one word in the Lean template to test a source edit.
+The archive checks additionally require the measured executable, its
+identity and fixup checks, the full generated source and the inherited
+proof files.
+
 The [interpreter](seed_probe.rs) executes the extracted words in a
-separate model with synthetic starting bytes. The [reference](seed_probe.py)
-independently computes expected bytes and states. A fresh `--output`
+separate model with synthetic starting bytes. The [Makoto reference](seed_words/src/model.mkt)
+independently computes expected bytes and states using ordinary remainders.
+The [host](seed_probe.py) loads the measured image and, for a fresh
+`--output`, compiles only the local interpreter. Makoto then
 checks all 160 million receipt bytes, including six million padding
 bytes, one million post-receipt states, instruction visits and the
 final 1,048 scratch bytes. It also changes 17 instructions or constants
@@ -2069,7 +2282,7 @@ python3.12 -OB "$bench/projection_cases.py" --run "$run" --study "$v/study"
 python3.12 -OB "$bench/projection.py" --run "$run" --observe fresh-observation.json
 python3.12 -OB "$audit/projection_verify.py" --archive "$v/seeded" \
   --lean-bin "$LEAN_BIN" --output fresh-projection --jobs 4
-python3.12 -OB "$audit/lifetime_controls.py" --stage projection --archive "$v" \
+bash "$audit/lifetime_controls.sh" --stage projection --archive "$v" \
   --rebuilt fresh-projection --lean-bin "$LEAN_BIN"
 python3.12 -OB "$audit/lifetime_archive.py" --stage projection --archive "$v" \
   --rebuilt fresh-projection --observed fresh-observation.json
@@ -2084,7 +2297,7 @@ cases, with 229 refusals retried. It checks allocation failure at each
 of eight reservations, a maximum-length caller rejected on its first
 row and the unchanged seven totals on the million-row run. Run the
 [paired benchmark](../../../crates/makoto-cgen/benchmarks/reconciliation/projection.md#reproduction)
-separately for new timings. Native source replay still uses `delta_run.py`
+separately for new timings. Native source replay still uses `carry_run.py --variant delta`
 with the matching trusted tools and the validation directory above.
 
 ## Relinked bounded caller
@@ -2159,13 +2372,16 @@ the oracle's prefix and status, checks the 160-byte stride, both
 adapter calls, zero accepted on retry, matching status and twelve
 unchanged ledger words. Each negative control edits one bit before
 the reader checks the candidate. A digest rejection in a pinned
-region establishes byte identity only. Another 37 controls change
+region establishes byte identity only. The [binding reader](boundary_bindings/src/imports.mkt)
+checks the common resolver and five stubs against the loader's section,
+symbol, relocation and pointer data. Another 37 controls change
 import or fixup metadata and ten change observation data or inventory.
 Four targeted Lean mutations break the release order, refusal branch,
 full-refusal check and producer sequence.
 
 The separate [instrumented process](boundary_alloc.rs) returns a null
-pointer on a chosen Rust request. Its [independent calculator](boundary_alloc.py)
+pointer on a chosen Rust request. Its
+[independent calculator](boundary_words/src/allocation.mkt)
 predicts the exact request sizes, alignment, release counts, totals
 and read-ahead. The observer checks pointer identity and order before
 each release. All 32 failures across four capacities release the 112
@@ -2186,17 +2402,32 @@ the new relink as data.
 audit=formal/native/reconciliation
 prior="$v/projection"
 base="$prior/seeded/capture/stack/caller/arm/validation"
+sh "$audit/boundary_words/test.sh"
+sh "$audit/boundary_bindings/test.sh"
 python3.12 -OB "$audit/lifetime_archive.py" --stage boundary --archive "$v"
-python3.12 -OB "$audit/boundary_tests.py" --archive "$v"
+python3.12 -OB "$audit/lifetime_archive.py" --stage boundary --archive "$v" --controls
 python3.12 -OB "$audit/boundary_probe.py" --run "$base/delta-run" --output fresh-observed
 python3.12 -OB "$audit/projection_verify.py" --stage boundary --archive "$prior" --image fresh-observed/project \
   --lean-bin "$LEAN_BIN" --output fresh-proof --jobs 4
-python3.12 -OB "$audit/lifetime_controls.py" --stage boundary --archive "$v" \
+bash "$audit/lifetime_controls.sh" --stage boundary --archive "$v" \
   --rebuilt fresh-proof --lean-bin "$LEAN_BIN"
 python3.12 -OB "$audit/lifetime_archive.py" --stage boundary --archive "$v" \
   --rebuilt fresh-proof --observed fresh-observed
-python3.12 -OB "$audit/delta_run.py" --archive "$base" --tools "$TOOLS" --output native-replay.json
+python3.12 -OB "$audit/carry_run.py" --variant delta --archive "$base" --tools "$TOOLS" --output native-replay.json
 ```
+
+The standalone `boundary_words/test.sh` reconstructs the 52 requests,
+the output bytes and the complete allocation report using the five
+build identities in the reservation fixture. To run only the fresh
+allocation probe on the pinned host, use
+`python3.12 -OB "$audit/boundary_probe.py" --run "$base/delta-run" --allocation`.
+
+The standalone `boundary_bindings/test.sh` models the resolver and
+`_free` import. It checks 384 single-bit changes, eight metadata edits
+and the six altered allocation records. The archive command with
+`--controls` reads all five imports from the retained program, checks
+function fixups and submits the changed reports and filesystem entries
+to the same observation reader used by the boundary audit.
 
 The six new modules add 29 dependency reports to the 122-module
 projection qualification. The comparison covers 393 proof files,
@@ -2232,7 +2463,7 @@ and body words [101,185) in the 290-word `bounded::<true>` caller.
 These 113 words are disjoint from the 74 previously reassembled
 control words. The theorem checks their positions in the same caller,
 six constant loads from twelve 64-bit lanes and the original frame,
-seed and argument assignments. [The image reader](refill_image.py)
+seed and argument assignments. [The image reader](refill_image.sh)
 extracts operands, offsets, targets and the file-backed constant
 range. It rejects fixups overlapping that range.
 
@@ -2297,8 +2528,13 @@ produce 800,218 payments and 199,782 maintenance receipts, including
 20,062 fourth draws. Four further inputs have lengths 1, 65,534,
 65,535 and 65,536 with distinct seeds.
 
-The [archive reader](lifetime_archive.py) compares every retail chunk
-and column digest with the compiled observation, and the state
+The [Makoto reader](refill_words/src/trace.mkt) checks visit counts,
+balances and scratch patterns in the interpreter's binary trace. It
+uses [ordered SHA-256 ranges](../../../std/sha256_ranges.spec.mkt) to
+hash each column across chunks without copying the column. The
+[archive reader](lifetime_archive.py) passes both earlier observations
+to the [comparison](refill_words/src/audit.mkt). It matches every retail
+chunk and column digest with the compiled observation, and the state
 sequence, decisions and totals with the earlier seeded run. Physical
 slot hashes may differ across initial patterns. The eight columns
 agree over all 50,000,000 live bytes.
@@ -2329,20 +2565,30 @@ retained code and proof objects as data.
 audit=formal/native/reconciliation
 prior="$v/boundary"
 base="$prior/projection/seeded/capture/stack/caller/arm/validation"
+sh "$audit/refill_words/test.sh"
 python3.12 -OB "$audit/lifetime_archive.py" --stage refill --archive "$v"
-python3.12 -OB "$audit/refill_tests.py" --archive "$v"
+python3.12 -OB "$audit/lifetime_archive.py" --stage refill --archive "$v" --controls
 python3.12 -OB "$audit/boundary_probe.py" --run "$base/delta-run" --output fresh-observed
-python3.12 -OB "$audit/refill_image.py" --image fresh-observed/project --controls
-python3.12 -OB "$audit/refill_probe.py" --image fresh-observed/project \
+bash "$audit/refill_image.sh" --image fresh-observed/project --controls
+bash "$audit/refill_probe.sh" --image fresh-observed/project \
   --output fresh-replay.json --controls
 python3.12 -OB "$audit/projection_verify.py" --stage refill --archive "$prior" --image fresh-observed/project \
   --lean-bin "$LEAN_BIN" --output fresh-proof --jobs 4
-python3.12 -OB "$audit/lifetime_controls.py" --stage refill --archive "$v" \
+bash "$audit/lifetime_controls.sh" --stage refill --archive "$v" \
   --rebuilt fresh-proof --lean-bin "$LEAN_BIN"
 python3.12 -OB "$audit/lifetime_archive.py" --stage refill --archive "$v" \
   --rebuilt fresh-proof --observed fresh-observed --replay fresh-replay.json
-python3.12 -OB "$audit/delta_run.py" --archive "$base" --tools "$TOOLS" --output native-replay.json
+python3.12 -OB "$audit/carry_run.py" --variant delta --archive "$base" --tools "$TOOLS" --output native-replay.json
 ```
+
+The standalone script uses [extracted words](refill_words/machine.json),
+the pinned interpreter sources, two compressed Rust samples and the
+two recorded reports. It reuses the generator report's logical fields
+to exercise the comparison in isolation. The archive controls use the
+separate seeded and compiled observations and check both replay files.
+For a fresh run the Python adapter compiles the local Rust source and
+checks each interpreter refusal. Makoto reads a snapshot of the full
+452,322,028-byte trace and constructs the 18,235-byte canonical report.
 
 Nine modules add 35 checked dependency reports. The complete build
 compares 421 proof files, including 393 inherited files, for 137
@@ -2446,9 +2692,9 @@ earlier array calculation.
 
 The [instruction interpreter](push_probe.rs) takes physical receipt
 slots from the [generator interpreter](refill_probe.rs). The
-[reader](push_probe.py) compares state, decisions, totals and live
+[Makoto reader](refill_words/src/push.mkt) compares state, decisions, totals and live
 column bytes with the earlier run, including the short last chunk.
-The [image checker](push_image.py) predicts visit counts separately.
+The [image checker](push_image.sh) predicts visit counts separately.
 
 | Input | Checked result |
 | --- | --- |
@@ -2473,7 +2719,7 @@ stops at the calls and makes no claim about their results.
 | Lean theorem with a specified failing goal | 12 |
 
 The bit checks overlap the previous storage inventory. The
-[comparison tests](push_tests.py) exercise the checks separately
+[comparison tests](refill_words/src/comparison.mkt) exercise the checks separately
 from the archive digest. The [Lean controls](proof_series/push.json)
 require the expected diagnostic at the edited theorem.
 
@@ -2489,21 +2735,22 @@ as data and rebuild proof objects locally.
 audit=formal/native/reconciliation
 prior="$v/refill"
 base="$prior/boundary/projection/seeded/capture/stack/caller/arm/validation"
+sh "$audit/refill_words/test.sh"
 python3.12 -OB "$audit/lifetime_archive.py" --stage push --archive "$v"
-python3.12 -OB "$audit/push_tests.py" --archive "$v"
+python3.12 -OB "$audit/lifetime_archive.py" --stage push --archive "$v" --controls
 python3.12 -OB "$audit/boundary_probe.py" --run "$base/delta-run" --output fresh-observed
-python3.12 -OB "$audit/refill_probe.py" --image fresh-observed/project \
+bash "$audit/refill_probe.sh" --image fresh-observed/project \
   --output fresh-generator.json --controls
-python3.12 -OB "$audit/push_image.py" --image fresh-observed/project --controls
-python3.12 -OB "$audit/push_probe.py" --image fresh-observed/project \
+bash "$audit/push_image.sh" --image fresh-observed/project --controls
+bash "$audit/push_probe.sh" --image fresh-observed/project \
   --output fresh-push.json --refill fresh-generator.json --controls
 python3.12 -OB "$audit/projection_verify.py" --stage push --archive "$prior" --image fresh-observed/project \
   --lean-bin "$LEAN_BIN" --output fresh-proof --jobs 4
-python3.12 -OB "$audit/lifetime_controls.py" --stage push --archive "$v" \
+bash "$audit/lifetime_controls.sh" --stage push --archive "$v" \
   --rebuilt fresh-proof --lean-bin "$LEAN_BIN"
 python3.12 -OB "$audit/lifetime_archive.py" --stage push --archive "$v" --rebuilt fresh-proof \
   --observed fresh-observed --generator fresh-generator.json --replay fresh-push.json
-python3.12 -OB "$audit/delta_run.py" --archive "$base" --tools "$TOOLS" --output native-replay.json
+python3.12 -OB "$audit/carry_run.py" --variant delta --archive "$base" --tools "$TOOLS" --output native-replay.json
 ```
 
 Twelve modules add 41 dependency reports. Compare 458 proof files
@@ -2623,6 +2870,9 @@ The [ARM64 harness](bridge_probe.rs) uses a private 768-byte caller
 frame and synthetic alternating rows. All 352 calls enter the Rust
 adapter. It rejects 13 invalid ranges or shapes with code 7 before
 calling the kernel. The other 339 calls reach the Makoto object.
+The [case generator](bridge_calls/src/model.mkt) predicts the complete
+input and output streams, including the returned ledger after each
+retry or split.
 The [launcher](bridge_probe.py) checks all 57 observer words,
 77 adapter words and 354 kernel words before executing a fresh
 build. It resolves each BL before masking
@@ -2644,8 +2894,11 @@ caller frame after return and avoids the dead callee frames.
 Each follow-up reuses the same columns without refilling them and
 copies the 96 returned ledger bytes. The harness checks SP, distinct
 test patterns for preserved registers and caller storage, and the
-entire payload. The [transcript tests](bridge_tests.py) independently derive
-the output lines from case records, including all 4,224 ledger words.
+entire payload. The [transcript reader](bridge_calls/src/transcript.mkt)
+independently derives the output lines from case records, including
+all 4,224 ledger words. It counts pairs and the final odd row, writes
+each field in [big-endian order](../../../std/big_endian.spec.mkt)
+and reads the 96-byte ledger back as twelve words.
 The total number of accepted rows counts repeated and split tests.
 
 | Negative control | Rejected changes |
@@ -2670,24 +2923,32 @@ Treat the retained programs and proof objects as data.
 audit=formal/native/reconciliation
 prior="$v/push"
 base="$prior/refill/boundary/projection/seeded/capture/stack/caller/arm/validation"
+sh "$audit/bridge_calls/test.sh"
 python3.12 -OB "$audit/lifetime_archive.py" --stage bridge --archive "$v"
-python3.12 -OB "$audit/bridge_tests.py" --archive "$v"
+python3.12 -OB "$audit/lifetime_archive.py" --stage bridge --archive "$v" --controls
 python3.12 -OB "$audit/boundary_probe.py" --run "$base/delta-run" --output fresh-observed
-python3.12 -OB "$audit/refill_probe.py" --image fresh-observed/project \
+bash "$audit/refill_probe.sh" --image fresh-observed/project \
   --output fresh-generator.json --controls
-python3.12 -OB "$audit/push_probe.py" --image fresh-observed/project \
+bash "$audit/push_probe.sh" --image fresh-observed/project \
   --output fresh-push.json --refill fresh-generator.json --controls
 python3.12 -OB "$audit/bridge_image.py" --image fresh-observed/project --controls
 python3.12 -OB "$audit/bridge_probe.py" --run "$base/delta-run" --output fresh-bridge.json --controls
 python3.12 -OB "$audit/projection_verify.py" --stage bridge --archive "$prior" --image fresh-observed/project \
   --lean-bin "$LEAN_BIN" --output fresh-proof --jobs 4
-python3.12 -OB "$audit/lifetime_controls.py" --stage bridge --archive "$v" \
+bash "$audit/lifetime_controls.sh" --stage bridge --archive "$v" \
   --rebuilt fresh-proof --lean-bin "$LEAN_BIN" --jobs 3
 python3.12 -OB "$audit/lifetime_archive.py" --stage bridge --archive "$v" --rebuilt fresh-proof \
   --observed fresh-observed --generator fresh-generator.json --replay fresh-push.json \
   --compiled fresh-bridge.json
-python3.12 -OB "$audit/delta_run.py" --archive "$base" --tools "$TOOLS" --output native-replay.json
+python3.12 -OB "$audit/carry_run.py" --variant delta --archive "$base" --tools "$TOOLS" --output native-replay.json
 ```
+
+The standalone `bridge_calls/test.sh` compares both Makoto models
+with reference digests for 25,377 input bytes, 33,537 output bytes
+and 75,151 bytes of case data. The archive controls also check the
+complete canonical report against the original build inputs and
+instruction spans. Only the fresh compilation command runs the
+instrumented process.
 
 Seventeen new Lean modules add 75 dependency reports. The full
 comparison covers 510 proof files including all 458 inherited
@@ -2782,8 +3043,9 @@ destructor frame may be overwritten.
 ### Independent checks on the relink and observer
 
 [lifetime_image.py](lifetime_image.py) checks the executable bytes,
-`_free` stub, lazy pointer and binding. [lifetime_machine.py](lifetime_machine.py)
-runs the original words with a resolved slot and synthetic inputs.
+`_free` stub, lazy pointer and binding. The
+[Makoto interpreter](lifetime_words/src/machine.mkt) runs the original
+words with a resolved slot and synthetic inputs.
 Each of the four incoming sites (bounded words 219, 282 and 287
 and `scratch` word 153) gets all 256 capacity masks. Across 1,024
 runs the model visits all 41 words, executes 31,232 body instructions,
@@ -2791,6 +3053,14 @@ reads 12,288 header words and makes 4,096 transfers. Exactly 512
 runs take each exit. Starting at a landing pad does not establish
 reachability or unwinding. The checks reject 2,432 single-bit
 edits and 123 further changes to literals, metadata and execution.
+
+Run `sh formal/native/reconciliation/lifetime_words/test.sh` with a
+current Kamotsu for the standalone execution check. The
+[test data](lifetime_words/record.json) contains the call pairs,
+destructor, release sites and stub extracted from the pinned reservation
+words. This check compares all 1,024 traces and the summary and requires
+the expected diagnostics for 48 execution changes. The archive checks
+below also inspect the loader metadata, Lean literals and caller code.
 
 The [Rust observer](lifetime_probe.rs) has a different, 226-word
 destructor because it instruments deallocation. It checks actual
@@ -2801,10 +3071,13 @@ callback. Four runs succeed and twelve refuse a row. Together the
 runs account for 1,296 drops and 5,248 releases, including 2,176
 releases at length zero. The reserved bytes total 16,716,200,
 compared with 11,625,850 live bytes. The observer rejects 26,245
-changed event sequences. [lifetime_tests.py](lifetime_tests.py)
-independently checks the reconstructed transcript against the
-retained digests, with 36,741 event edits and 208 batch edits.
-Rebuild and run the observer to check fresh execution.
+changed event sequences. The [native audit](lifetime_events/src/audit.mkt)
+independently checks the [predicted transcript](lifetime_events/src/observer.mkt)
+against the retained digests, with 36,741 event edits and 208 batch
+edits. The standalone `lifetime_events/test.sh` reproduces the exact
+request and response bytes from the original model. It also changes
+one release and updates its transcript digest to exercise the decoder's
+order check. Rebuild and run the Rust observer to check fresh execution.
 
 ### Reproducing the destruction checks
 
@@ -2821,11 +3094,12 @@ audit=formal/native/reconciliation
 prior="$v/bridge"
 base="$prior/push/refill/boundary/projection/seeded/capture/stack/caller/arm/validation"
 python3.12 -OB "$audit/lifetime_archive.py" --archive "$v"
-python3.12 -OB "$audit/lifetime_tests.py" --archive "$v"
+sh "$audit/lifetime_events/test.sh"
+python3.12 -OB "$audit/lifetime_probe.py" --archive "$v"
 python3.12 -OB "$audit/boundary_probe.py" --run "$base/delta-run" --output fresh-observed
-python3.12 -OB "$audit/refill_probe.py" --image fresh-observed/project \
+bash "$audit/refill_probe.sh" --image fresh-observed/project \
   --output fresh-generator.json --controls
-python3.12 -OB "$audit/push_probe.py" --image fresh-observed/project \
+bash "$audit/push_probe.sh" --image fresh-observed/project \
   --output fresh-push.json --refill fresh-generator.json --controls
 python3.12 -OB "$audit/bridge_image.py" --image fresh-observed/project --controls
 python3.12 -OB "$audit/bridge_probe.py" --run "$base/delta-run" --output fresh-bridge.json --controls
@@ -2833,12 +3107,12 @@ python3.12 -OB "$audit/lifetime_image.py" --image fresh-observed/project --contr
 python3.12 -OB "$audit/lifetime_probe.py" --run "$base/delta-run" --output fresh-drops.json --controls
 python3.12 -OB "$audit/projection_verify.py" --stage lifetime --archive "$prior" --image fresh-observed/project \
   --lean-bin "$LEAN_BIN" --output fresh-proof --jobs 4
-python3.12 -OB "$audit/lifetime_controls.py" --archive "$v" \
+bash "$audit/lifetime_controls.sh" --archive "$v" \
   --rebuilt fresh-proof --lean-bin "$LEAN_BIN" --jobs 3
 python3.12 -OB "$audit/lifetime_archive.py" --archive "$v" --rebuilt fresh-proof \
   --observed fresh-observed --generator fresh-generator.json --replay fresh-push.json \
   --compiled fresh-bridge.json --drops fresh-drops.json
-python3.12 -OB "$audit/delta_run.py" --archive "$base" --tools "$TOOLS" --output native-replay.json
+python3.12 -OB "$audit/carry_run.py" --variant delta --archive "$base" --tools "$TOOLS" --output native-replay.json
 ```
 
 Twenty-two new modules add 96 dependency reports. Compare 577 proof
@@ -2872,7 +3146,7 @@ timings, signed Norito entries or deployment approval.
 
 The [destruction proof](#bounded-column-destruction) starts
 failure cleanup with a partial set of headers and the two error
-words in Q0. The [reservation replay](reservation_replay.py) checks
+words in Q0. The [reservation replay](reservation_replay.sh) checks
 how those inputs arise in the same Apple ARM64 relink. It also
 checks the successful headers used by [PushCopy](PushCopy.lean).
 This is a separate executable model. The Lean theorems retain their
@@ -2880,10 +3154,16 @@ original hypotheses.
 
 ### Input partition and call contract
 
-[reservation_image.py](reservation_image.py) checks the bounded
-caller and the four internal functions, including branch destinations
-and imported symbols. The [decoder](reservation_words.py) and
-[interpreter](reservation_run.py) follow the first 25 bounded
+[reservation_replay.sh](reservation_replay.sh) runs the Makoto
+Mach-O readers on a private copy of each relink. The [layout
+reader](boundary_bindings/src/layout.mkt) checks symbol and section
+addresses against the bytes, the lazy resolver, all five import slots
+and the [143-word push routine](boundary_bindings/src/pusher.mkt).
+The [native image check](reservation_words/src/binding.mkt)
+checks the seven code ranges, their digests, the destructor symbol
+and overlaps with loader writes or embedded data. The
+[decoder](reservation_words/src/instruction.mkt) and
+[interpreter](reservation_words/src/machine.mkt) follow the first 25 bounded
 instructions, `scratch`, `try_reserve_exact`, `finish_grow` and
 `drop`. Execution ends at the entrance to word 25 or 270.
 
@@ -2946,7 +3226,8 @@ Allow additional space for external callees.
 
 ### Reproduction and limits
 
-Use the trusted current checkout and Python 3.12. Set `v` to the
+Use a Kamotsu built from the trusted current checkout.
+Set `v` to the
 extracted `7f2d9dfc-delta-lifetime` directory. The replay is a
 companion to that frozen archive. Its sources follow the archive's
 snapshot. Choose a new output file.
@@ -2954,9 +3235,11 @@ snapshot. Choose a new output file.
 ```sh
 audit=formal/native/reconciliation
 obs="$v/bridge/push/refill/boundary/observed"
-python3.12 -OB "$audit/reservation_replay.py" --observed "$obs" --controls \
+sh "$audit/boundary_bindings/test.sh"
+sh "$audit/reservation_words/test.sh"
+bash "$audit/reservation_replay.sh" --observed "$obs" --controls \
   --output reservation.json
-python3.12 -OB "$audit/reservation_tests.py" --observed "$obs"
+bash "$audit/reservation_replay.sh" --observed "$obs" --tests
 ```
 
 Add `--fresh fresh-observed` to the replay command for the
@@ -2969,10 +3252,29 @@ and peak requested bytes. Seventeen successful reservations agree
 on attempts and payload size. Three invalid widths are outside the
 fixed-width entry point.
 
-The controls change 41 reached words and require the intended
-diagnostic for each. [reservation_tests.py](reservation_tests.py)
-compares 127 concrete runs with the interval paths. It separately
-checks 230 uniform comparisons and rejects 256 ambiguous ones.
+The [controls](reservation_words/changes.json) change 41 reached words
+in the archived image and require the intended diagnostic for each.
+The `--tests` run compares 127 concrete runs with the interval paths.
+It separately checks 230 uniform comparisons and rejects 256 ambiguous
+ones. The [report calculations](reservation_words/src/reports.mkt)
+check instruction counts, stack depths, allocated bytes, per-word hits
+and the correspondence with the variable-width observer.
+
+The standalone `test.sh` needs only Kamotsu. It checks the coverage
+table, all 19 trace hashes, the 127 concrete runs, all 41 edits and
+the [52 observer cases](reservation_words/allocation.json). The
+[word fixture](reservation_words/binding.json) reconstructs the caller
+from the boundary and refill instruction checks. The callee lists come
+from [AcquireImage](AcquireImage.lean), [AcquireGrow](AcquireGrow.lean)
+and [LifetimeImage](LifetimeImage.lean). Both stub encodings and all
+five function bodies match the pinned SHA-256 digests. The fixture uses
+modeled loader metadata. Reading the Mach-O load commands, checking
+lazy bindings and comparing separate relinks require the archive.
+
+The smaller [assembly fixture](reservation_words/fixture.s) exercises
+the decoder and eleven common edits on a relocated caller with short
+replacement callees. The pinned replay rejects its instruction counts.
+
 Ownership, pointer provenance and the allocator contract are
 assumptions. A universal proof of the reservation code, the loaded
 ISA and the physical producer loop remains open. There are no new
@@ -2993,7 +3295,7 @@ acquired prefix, saved registers and error words on failure.
 and the 34 words of `try_reserve_exact`. [AcquireGrow](AcquireGrow.lean)
 checks the 86 words of `finish_grow`. The proofs reassemble the
 instructions and interpret the relevant operations in a specialized
-model. The [reader](acquire_verify.py) matches the literal lists,
+model. The [Makoto reader](acquire_words/src/literals.mkt) matches the literal lists,
 including the successful copy, and their addresses to the linked
 image. The instruction-by-instruction replay remains a separate check.
 
@@ -3030,7 +3332,11 @@ image. The instruction-by-instruction replay remains a separate check.
 
 ### Rebuilding the extension
 
-Use the trusted local sources, Python 3.12 and Lean 4.30.0.
+Use the trusted local sources, Kamotsu built from this checkout and
+Lean 4.30.0. The acquisition reader checks the pinned predecessor,
+rebuilds from the local source tree in import order and feeds the
+dependency reports and linked instruction digests to
+[the Makoto report writer](acquire_words/src/qualified.mkt).
 Set `v` to the extracted `7f2d9dfc-delta-lifetime` directory.
 Use the [lifetime rebuild](#reproducing-the-destruction-checks)
 to produce `fresh-proof` outside that archive. The extension
@@ -3040,16 +3346,22 @@ names and bytes, including dependency logs. The reader regenerates
 the extension report and checks it against a separate digest from
 the two matching builds before the mutation tests load any objects.
 
+The standalone `acquire_words/test.sh` check reads the local Lean
+sources as text and compares their word lists and addresses with the
+seven pinned reservation ranges. It exercises the image and report
+controls. The archive commands additionally check the actual linked
+image, the lifetime proof inventory and the host's rebuild guards.
 Use new output paths. For a fresh relink, replace the `obs` assignment
 below with `obs=fresh-observed`.
 
 ```sh
 audit=formal/native/reconciliation
 obs="$v/bridge/push/refill/boundary/observed"
-python3.12 -OB "$audit/acquire_tests.py" --lifetime "$v" --observed "$obs"
-python3.12 -OB "$audit/acquire_verify.py" --lifetime "$v" --base fresh-proof \
+sh "$audit/acquire_words/test.sh"
+bash "$audit/acquire_verify.sh" --tests --lifetime "$v" --observed "$obs"
+bash "$audit/acquire_verify.sh" --lifetime "$v" --base fresh-proof \
   --observed "$obs" --lean-bin "$LEAN_BIN" --output fresh-acquire --jobs 4
-python3.12 -OB "$audit/lifetime_controls.py" --stage acquire --lifetime "$v" --observed "$obs" \
+bash "$audit/lifetime_controls.sh" --stage acquire --lifetime "$v" --observed "$obs" \
   --rebuilt fresh-acquire --lean-bin "$LEAN_BIN" --jobs 3
 ```
 

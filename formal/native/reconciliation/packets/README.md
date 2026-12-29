@@ -38,8 +38,14 @@ four. Only `integrated` accepts `--records DIR`. Omitting `--stage` selects
 `semantics`, which includes the concrete and closure replays.
 
 Run `sh formal/native/reconciliation/packets/test.sh` with jq and shasum
-for the fixture checks. The test compares the eight original argument
-lists at both worker limits and all three generated CSVs, including a
-quoted multiline field. It also exercises source changes, malformed
+for the fixture checks. The test compares the eight argument lists at
+both worker limits with the original schedules adjusted for the current
+S1, vector, terminal and retail launchers. Both retail checks use
+[the runner](../integrated_runner.py), first with `--observations`
+and then in its default independent replay mode. The retry group selects barriers,
+flags, register accessors, the feature bank and feature trials with
+explicit modes of [the terminal driver](../terminal_boot.py).
+The test compares all three generated CSVs, including a quoted
+multiline field. It also exercises source changes, malformed
 plans and 21 inventory changes. The fixtures do not qualify a historical
 release or run the archived programs.

@@ -1,0 +1,91 @@
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json::count;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+
+pub fn request(data: &[u8], inventory: bool) -> Option<Vec<u8>> {
+    if data.len() == 0 { return None; }
+    let mode = if inventory { std::bytes::copy(b"core-inventory")? } else { std::bytes::copy(b"core-row")? };
+    std::template::render_two(b"{\"data\":@0@,\"mode\":\"@1@\",\"projection\":false,\"signed\":true}",&data,&mode)
+}
+
+pub fn packed(data: &[u8]) -> Option<Vec<u8>> {
+    if data.len() == 0 || data.len() > usize::MAX/2 { return None; }
+    let mut out = writer();
+    std::byte_writer::hex_bytes(&mut out,&data,true);
+    let text = finish(out)?;
+    if text.len() != 2*data.len() { return None; }
+    Some(text)
+}
+
+pub fn imports(n: usize, structured: bool) -> Option<Vec<u8>> {
+    if n == 0 || n > 65536 { return None; }
+    let mut out = writer();
+    for i in 0usize..n {
+        if i > 0 { put(&mut out,b"\n"); }
+        if structured { put(&mut out,b"import CoreVCStructuredStep"); }
+        else { put(&mut out,b"import CoreVCMixedStep"); }
+        number(&mut out,i as u64);
+    }
+    finish(out)
+}
+
+pub fn calls(config: &[u8]) -> Option<Vec<u8>> {
+    let n = unsigned(&config,field(&config,0,b"calls"))?;
+    if n != 1 && n != 9 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0u64..n {
+        if i >= 9 { return None; }
+        if i > 0 { put(&mut out,b", "); }
+        put(&mut out,b"(5,["); number(&mut out,9-i);
+        put(&mut out,b"],"); number(&mut out,8-i);
+        put(&mut out,b")");
+    }
+    put(&mut out,b"]");
+    let text = finish(out)?;
+    if text.len() <= 2 { return None; }
+    Some(text)
+}
+
+pub fn values(config: &[u8]) -> Option<Vec<u8>> {
+    let items = array_offsets(&config,field(&config,0,b"values"))?;
+    if items.len() == 0 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..items.len() {
+        if i >= items.len() { return None; }
+        if i > 0 { put(&mut out,b", "); }
+        let value = unsigned(&config,items[i])?;
+        number(&mut out,value);
+    }
+    put(&mut out,b"]");
+    let text = finish(out)?;
+    if text.len() <= 2 { return None; }
+    Some(text)
+}
+
+pub fn bad_goal(config: &[u8], inventory: &[u8]) -> Option<usize> {
+    let goals = array_offsets(&inventory,field(&inventory,0,b"goals"))?;
+    let expected = field(&config,0,b"id");
+    let position = field(&config,0,b"index");
+    let fixed = !std::json::is_value(&config,position,b"null");
+    let mut index = goals.len();
+    for i in 0usize..goals.len() {
+        if i >= goals.len() { return None; }
+        let goal = goals[i];
+        if std::json_value::same_encoded(&inventory,field(&inventory,goal,b"id"),&config,expected) {
+            if index < goals.len() || (fixed && unsigned(&config,position)? != i as u64) { return None; }
+            if count(&inventory,field(&inventory,goal,b"binders"))? != count(&config,field(&config,0,b"values"))? {
+                return None;
+            }
+            index = i;
+        }
+    }
+    if index >= goals.len() || index >= inventory.len() { return None; }
+    Some(index)
+}

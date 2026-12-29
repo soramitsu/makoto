@@ -1,0 +1,140 @@
+use std::byte_fields::line;
+use std::bytes::copy;
+use std::bytes::find;
+use std::bytes::equal;
+use std::bytes::occurrences;
+use std::source_text::compact;
+use std::source_text::replace_span;
+use std::source_text::replace_first;
+use std::source_text::replace_unique;
+use std::source_text::unique;
+use std::source_tokens::find_sequence;
+use std::source_tokens::unique_block;
+use std::source_tokens::same;
+use std::rust_tokens::scan;
+use std::template::render_two;
+
+fn expected(guards: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let start = find(&guards,&name,0);
+    if start >= guards.len() || name.len() > guards.len()-start || !unique(&guards,&name) { return None; }
+    let pos = start+name.len();
+    let stop = find(&guards,b"\n@@",pos);
+    if stop <= pos || stop > guards.len() { return None; }
+    copy(&guards[pos..stop])
+}
+
+pub fn fragment(source: &[u8], guards: &[u8], name: &[u8]) -> Option<()> {
+    if source.len() == 0 { return None; }
+    let want = expected(&guards,&name)?;
+    find_sequence(&source,&want,0)?;
+    Some(())
+}
+
+// A short signature covers the method name and often the first argument.
+// Check the whole body following it. A match-arm marker already includes
+// the opening brace, and may itself contain a destructuring pattern.
+pub fn body(source: &[u8], signature: &[u8]) -> Option<Vec<u8>> {
+    if signature.len() == 0 { return None; }
+    let span = unique_block(&source,&signature)?;
+    let first = if signature[signature.len()-1] == 123 {
+        signature.len()
+    } else {
+        let brace = find_sequence(&source[span.start..span.end],b"{",signature.len())?;
+        brace.end
+    };
+    if span.start >= span.end || first >= span.end-span.start { return None; }
+    copy(&source[span.start+first..span.end-1])
+}
+
+// Erase only the contents of individually named dead branches. Their
+// guards, order and positions relative to the live code remain checked.
+pub fn method(source: &[u8], guards: &[u8], name: &[u8], signature: &[u8], dead: &[u8]) -> Option<()> {
+    if signature.len() == 0 { return None; }
+    let want = expected(&guards,&name)?;
+    let mut actual = body(&source,&signature)?;
+    let mut pos = 0usize;
+    while pos < dead.len()
+        decreases dead.len()-pos
+    {
+        let marker = line(&dead,pos)?;
+        let arm = unique_block(&actual,&dead[marker.start..marker.end])?;
+        if arm.start >= arm.end || marker.end-marker.start >= arm.end-arm.start { return None; }
+        actual = replace_span(&actual,arm.start+(marker.end-marker.start),arm.end-1,b"")?;
+        pos = marker.next;
+    }
+    if !same(&actual,&want) { return None; }
+    Some(())
+}
+
+// Match the Rust token projection, including lifetimes, raw identifiers
+// and raw strings. A malformed file is rejected by the full scan below.
+fn prefix(source: &[u8], offset: usize, pattern: &[u8]) -> bool {
+    let mut p = 0usize;
+    let mut i = offset;
+    while p < pattern.len()
+        decreases pattern.len()-p
+    {
+        let word = match scan(&pattern,p) { Some(s) => s, None => { return false; }, };
+        if word.start == pattern.len() { return true; }
+        let token = match scan(&source,i) { Some(s) => s, None => { return false; }, };
+        if !equal(&source[token.start..token.end],&pattern[word.start..word.end]) { return false; }
+        p = word.next;
+        i = token.next;
+    }
+    true
+}
+
+fn fold_item(source: &[u8], guards: &[u8], name: &[u8], header: &[u8]) -> Option<()> uses alloc {
+    let want = expected(&guards,&name)?;
+    let required = render_two(b"@0@ @1@ }",&header,&want)?;
+    let mut pos = 0usize;
+    let mut seen = false;
+    while pos < source.len()
+        decreases source.len()-pos
+    {
+        let token = scan(&source,pos)?;
+        if token.start == source.len() { break; }
+        if prefix(&source,pos,b"fn default") { return None; }
+        if prefix(&source,pos,&header) {
+            if seen || !prefix(&source,pos,&required) { return None; }
+            seen = true;
+        }
+        pos = token.next;
+    }
+    if !seen { return None; }
+    Some(())
+}
+
+// No checked caller can enter the borrowed recursion path. Eligibility
+// requires a struct first local and the default fold stack is empty.
+pub fn fold(source: &[u8], templates: &[u8]) -> Option<()> {
+    if source.len() == 0 { return None; }
+    let field = b"k_partial";
+    let guards = replace_unique(&templates,&field,&field[2..9])?;
+    fold_item(&source,&guards,b"@@fold_eligible\n",b"pub(super) fn eligible(p: &Program, id: FnId, f: &Func) -> bool {")?;
+    fold_item(&source,&guards,b"@@fold_stack\n",b"#[derive(Default)] pub(super) struct Folds<'p> {")?;
+    fold_item(&source,&guards,b"@@fold_depth\n",b"pub(super) fn depth(&self) -> usize {")?;
+    Some(())
+}
+
+// Two intrinsic paths surround parameter binding. Name the first in the
+// local copy before checking both guards and every ordinary transition.
+pub fn schedule(source: &[u8], guards: &[u8]) -> Option<()> {
+    if source.len() == 0 { return None; }
+    let text = compact(&source)?;
+    if occurrences(&text,b"modcase_values;modfold;pubmodcontract_cases;") != 1
+        || occurrences(&text,b"Step::Descend") != 2 || occurrences(&text,b".foldable") != 1 { return None; }
+    let span = unique_block(&source,b"fn call(&mut self, fr: &mut Frame<'p>, s: &'p Stmt, dst: Option<LocalId>, callee: &Callee, args: &'p [Arg], ghost_args: &[Spec]) -> X<Step<'p>> {")?;
+    let intrinsic = b"if let Some(i) = target.intrinsic {";
+    if occurrences(&source[span.start..span.end],&intrinsic) != 2 { return None; }
+    let call = replace_first(&source[span.start..span.end],&intrinsic,b"if intrinsic_first {")?;
+    method(&source,&guards,b"@@enter\n",b"fn enter(&mut self, fid:",b"if self.check {")?;
+    method(&source,&guards,b"@@new\n",b"fn new(fid: FnId, f:",b"")?;
+    method(&source,&guards,b"@@ghost_values\n",b"fn ghost_values(",b"for g in ghost_args {")?;
+    method(&call,&guards,b"@@call\n",b"fn call(",b"if intrinsic_first {\nif self.check {\nif let Some(i) = target.intrinsic {")?;
+    method(&source,&guards,b"@@bind_args\n",b"fn bind_args(",b"Some(Arg::Scratch(n)) => {\nSome(Arg::Const(n)) => {")?;
+    method(&source,&guards,b"@@complete_call\n",b"fn complete_call(",b"if let Some(cell) = pending.lock {")?;
+    method(&source,&guards,b"@@loop_step\n",b"fn loop_step(",b"if self.check {")?;
+    method(&source,&guards,b"@@run_frames\n",b"fn run_frames(",b"")?;
+    Some(())
+}

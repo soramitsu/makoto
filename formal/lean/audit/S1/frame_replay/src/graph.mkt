@@ -1,0 +1,112 @@
+use std::byte_fields::identifier;
+use std::byte_fields::line;
+use std::byte_fields::word;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::fs::read;
+use std::path::join;
+use std::template::render_one;
+use std::utf8::valid;
+
+pub fn load(root: &[u8], path: &[u8]) -> Option<Vec<u8>> {
+    if root.len() == 0 || path.len() == 0 { return None; }
+    let file = match join(&root,&path) { Ok(s) => s, Err(_) => { return None; }, };
+    match read(&file,4194304) { Ok(s) => Some(s), Err(_) => None, }
+}
+
+fn simple(stem: &[u8]) -> bool {
+    match identifier(&stem,0) { Some(s) => s.start == 0 && s.end == stem.len(), None => false, }
+}
+
+pub fn lean_path(stem: &[u8]) -> Option<Vec<u8>> {
+    if stem.len() == 0 || !simple(&stem) { return None; }
+    render_one(b"formal/lean/audit/NativeProof/@0@.lean",&stem)
+}
+
+pub fn dependency(name: &[u8]) -> Option<Vec<u8>> {
+    if name.len() == 0 { return None; }
+    if starts_with(&name,b"Init.") || starts_with(&name,b"Lean.") || starts_with(&name,b"Std.")
+        || equal(&name,b"Init") || equal(&name,b"Lean") || equal(&name,b"Std") {
+        return Some(vec_new());
+    }
+    let prefix = b"audit.NativeProof.";
+    if !starts_with(&name,&prefix) || prefix.len() >= name.len() || !simple(&name[prefix.len()..name.len()]) { return None; }
+    let stem = copy(&name[prefix.len()..name.len()])?;
+    if stem.len() >= name.len() { return None; }
+    Some(stem)
+}
+
+fn imports(source: &[u8]) -> Option<Vec<Vec<u8>>> uses alloc {
+    if !valid(&source) { return None; }
+    let mut items: Vec<Vec<u8>> = vec_new();
+    let mut p = 0usize;
+    while p < source.len()
+        decreases source.len()-p
+    {
+        let row = line(&source,p)?;
+        if starts_with(&source[row.start..row.end],b"import ") {
+            let names = import_line(&mut items,&source[row.start..row.end]);
+            names?;
+        }
+        p = row.next;
+    }
+    Some(items)
+}
+
+fn import_line(items: &mut Vec<Vec<u8>>, text: &[u8]) -> Option<()> uses alloc {
+    let key = word(&text,0)?;
+    let mut i = key.next;
+    while i < text.len()
+        decreases text.len()-i
+    {
+        let token = match word(&text,i) { Some(t) => t, None => { break; }, };
+        let dep = dependency(&text[token.start..token.end])?;
+        if dep.len() > 0 {
+            let room = vec_try_reserve(&mut items,1);
+            if !room { return None; }
+            vec_push(&mut items,dep);
+        }
+        i = token.next;
+    }
+    Some(())
+}
+
+// Install a module only after all its imports are installed. Repeated
+// imports share a record. A cycle or overlong chain exhausts the bound.
+fn visit(modules: &mut Vec<Module>, root: &[u8], stem: &[u8], depth: usize) -> Option<usize>
+    uses alloc,fs
+    decreases depth
+{
+    for k in 0usize..modules.len() {
+        if k >= modules.len() { return None; }
+        if equal(&modules[k].name,&stem) { return Some(modules[k].level); }
+    }
+    if depth == 0 { return None; }
+    let path = lean_path(&stem)?;
+    let source = load(&root,&path)?;
+    let deps = imports(&source)?;
+    let mut level = 0usize;
+    for i in 0usize..deps.len() {
+        if i >= deps.len() { return None; }
+        let child = visit(&mut modules,&root,&deps[i],depth-1);
+        let rank = child?;
+        if rank >= 43 { return None; }
+        if rank >= level { level = rank+1; }
+    }
+    if modules.len() >= 43 { return None; }
+    let name = copy(&stem)?;
+    let space = vec_try_reserve(&mut modules,1);
+    if !space { return None; }
+    vec_push(&mut modules,Module { name:name, level:level });
+    Some(level)
+}
+
+pub fn closure(root: &[u8]) -> Option<Vec<Module>> {
+    if root.len() == 0 { return None; }
+    let mut modules: Vec<Module> = vec_new();
+    let ok = visit(&mut modules,&root,b"RuntimeRefinement",43);
+    ok?;
+    if modules.len() != 43 { return None; }
+    Some(modules)
+}

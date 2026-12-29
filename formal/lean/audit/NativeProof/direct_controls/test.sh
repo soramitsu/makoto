@@ -3,6 +3,7 @@
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd -P)
 work=$(mktemp -d "${TMPDIR:-/tmp}/direct-controls.XXXXXXXX")
+work=$(cd "$work" && pwd -P)
 trap 'rm -rf "$work"' EXIT
 trap 'exit 1' HUP INT TERM
 if [[ -z ${DIRECT_CONTROLS:-} ]]; then
@@ -66,8 +67,36 @@ printf '[0,"Probe","site"]' > "$work/info"
 reject 'expected source mismatch in Probe.site' mismatch "$work/info" "$work/diagnostic" "$work/Probe.lean"
 echo 'Checked import selection, framing, registry fields and Lean diagnostics. Rejected nine invalid inputs.'
 
+# Exercise the full root inventory with a small synthetic source closure.
+# The project prefix and the history must both contribute dependencies.
+(
+    cd "$work"
+    roots=$here/../capture_proofs/direct.txt
+    mkdir -p templates earlier project/Makoto/Proof project/audit/NativeProof ordered cycle missing
+    while read -r module; do
+        printf 'import Earlier\r\n' > "templates/$module.lean.inc"
+    done < "$roots"
+    printf 'import Lean\n' > project/Makoto/V2.lean
+    printf 'import Std\n' > project/Makoto/Proof/Seq.lean
+    printf 'import Init\n' > project/audit/NativeProof/AxiomCheck.lean
+    printf 'import Makoto.V2\n' > earlier/Earlier.lean
+    args=(stage-imports "$roots" "$work/templates" "$work/earlier" "$work/project")
+    (cd ordered; "$DIRECT_CONTROLS" "${args[@]}" > plan)
+    test "$(wc -l < ordered/plan)" -eq 255
+    grep -Fqx $'0\tMakoto.V2' ordered/plan
+    grep -Fqx $'1\tEarlier' ordered/plan
+    grep -Fqx $'2\tLocalCTest' ordered/plan
+    printf 'import Earlier\n' > normalized
+    "$DIRECT_CONTROLS" module normalized | cmp - ordered/LocalCTest.lean
+    printf 'import LocalCTest\n' > earlier/Earlier.lean
+    (cd cycle; reject 'invalid direct C audit input' "${args[@]}")
+    rm earlier/Earlier.lean
+    (cd missing; reject 'invalid direct C audit input' "${args[@]}")
+)
+echo 'Checked module layers and normalized source bytes. Rejected a cycle and a missing dependency.'
+
 if [[ $# == 1 ]]; then
-    python3 -B "$here/../local_c_direct.py" --history "$1" --stage-c "$work/c"
+    bash "$here/../local_c_direct.sh" --history "$1" --stage-c "$work/c"
     "$DIRECT_CONTROLS" changes "$here/edits.jsonl" "$work/c" > "$work/changes"
     digest d8b97a3953eba4d2ca717aaa7809efb79d1113c0cf12108bd849dbadf1d2cdc9 "$work/changes"
     sed '1d' "$here/edits.jsonl" > "$work/short"

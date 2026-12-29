@@ -1,0 +1,59 @@
+mod rust;
+mod cases;
+mod relocation;
+mod caller;
+mod layout;
+use std::decimal::argument;
+use std::file_args::read_argument;
+use std::file_args::path_argument;
+use std::bytes::equal;
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"compare") {
+        let kind = path_argument(2)?;
+        let slices = equal(&kind,b"slices");
+        if !slices && !equal(&kind,b"chain") { return None; }
+        let before = read_argument(3,1048576)?;
+        let left = read_argument(4,4194304)?;
+        let after = read_argument(5,1048576)?;
+        let right = read_argument(6,4194304)?;
+        return rust::compare(&before,&left,&after,&right,slices);
+    }
+    if equal(&mode,b"edits") {
+        let image = read_argument(2,1048576)?;
+        let index = read_argument(3,4194304)?;
+        return rust::edits(&image,&index);
+    }
+    let requests = equal(&mode,b"requests");
+    if requests || equal(&mode,b"check") {
+        let suite = path_argument(2)?;
+        let cases = cases::column(&suite,requests)?;
+        if requests { return Some(cases); }
+        let observed = read_argument(3,65536)?;
+        if !equal(&observed,&cases) {
+            eprint_bytes(b"unexpected vector observation\n");
+            return None;
+        }
+        return Some(cases);
+    }
+    let data = read_argument(2,1048576)?;
+    if equal(&mode,b"layout") { return layout::check(&data,argument(3,u64::MAX)?); }
+    if equal(&mode,b"canonical") {
+        match caller::canonical(&data) {
+            Ok(output) => { return Some(output); },
+            Err(error) => {
+                let reason = caller::message(error)?;
+                eprint_bytes(&reason);
+                eprint_bytes(b"\n");
+                return None;
+            },
+        }
+    }
+    if equal(&mode,b"sweep") { return caller::sweep(&data); }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() { Some(output) => { print_bytes(&output); 0 }, None => 1, }
+}

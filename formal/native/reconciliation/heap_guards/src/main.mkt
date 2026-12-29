@@ -1,0 +1,355 @@
+use std::byte_fields::line;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::writer;
+use std::byte_writer::Writer;
+use std::bytes::find;
+use std::big_endian::store_uint;
+use std::byte_index::Key;
+use std::byte_index::sort_unique;
+use std::byte_pool::Pool;
+use std::byte_pool::intern;
+use std::byte_pool::pool;
+use std::bytes::append;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::little_endian::append_words64;
+use std::little_endian::load64;
+use std::little_endian::store64;
+use std::sha256::hex;
+
+fn fail(reason: &[u8]) -> Option<Vec<u8>> uses io
+    ensures result == None
+{
+    eprint_bytes(&reason);
+    eprint_bytes(b"\n");
+    None
+}
+
+// The allocator owns serials above the 1391 static register roots.
+// The pin omits process addresses but includes the size and GMP bit.
+fn table(raw: &[u8], expected: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    if expected.len() != 120 || raw.len() < 56 || (raw.len()-56)%32 != 0 ||
+       !equal(&raw[0..56],&expected[0..56]) || load64(&expected,8) != ((raw.len()-56)/32) as u64 {
+        return fail(b"different allocation counters");
+    }
+    let mut order: Vec<Key> = vec_new();
+    let mut names: Vec<u8> = vec_new();
+    for i in 0usize..(raw.len()-56)/32 {
+        let offset = 56+i*32;
+        if offset > raw.len() || raw.len()-offset < 32 { return None; }
+        let serial = load64(&raw,offset);
+        let base = load64(&raw,offset+8);
+        let size = load64(&raw,offset+16);
+        if serial <= 1391 || serial > load64(&expected,0) || base == 0 || size == 0 ||
+           base > u64::MAX-size || load64(&raw,offset+24) > 1 {
+            return fail(b"invalid initial or final block");
+        }
+        let mut key = [0u8;8];
+        let start = names.len();
+        let stored = store_uint(&mut key,0,8,serial as u128);
+        let added = append(&mut names,&key);
+        if !stored || !added { return None; }
+        let ready = vec_try_reserve(&mut order,1);
+        if !ready { return None; }
+        vec_push(&mut order,Key { start: start, end: names.len(), value: offset });
+    }
+    let unique = sort_unique(&names,&mut order);
+    if !unique { return fail(b"invalid initial or final block"); }
+    let mut inventory: Vec<u8> = vec_new();
+    for i in 0usize..order.len() {
+        if i >= order.len() { return None; }
+        let offset = order[i].value;
+        if offset > raw.len() || raw.len()-offset < 32 { return None; }
+        let id = append(&mut inventory,&raw[offset..offset+8]);
+        let size_and_flag = append(&mut inventory,&raw[offset+16..offset+32]);
+        if !id || !size_and_flag {
+            return None;
+        }
+    }
+    let digest = hex(&inventory);
+    if !equal(&digest,&expected[56..120]) { return fail(b"different allocation inventory"); }
+    copy(b"verified\n")
+}
+// Each guard's first and last occurrence bracket every interior use.
+// Number anchors in wire order. Allocator events and cuts always survive.
+struct Seen { first: usize, last: usize }
+struct Event { id: usize, forced: bool, number: usize }
+struct Entry { id: usize, low: usize, high: usize }
+struct Dictionary { keys: Pool, nodes: Vec<u8> }
+
+fn tree(parts: &[Event], bounds: &[Seen], dict: &mut Dictionary, depth: usize) -> Option<Entry>
+    uses alloc decreases depth
+{
+    if depth == 0 || parts.len() == 0 { return None; }
+    let mut lo = 0usize;
+    let mut hi = 0usize;
+    let mut a = 0usize;
+    let mut b = 0usize;
+    if parts.len() == 1 {
+        let k = parts[0].id;
+        if k >= bounds.len() { return None; }
+        lo = bounds[k].first;
+        hi = bounds[k].last;
+    } else {
+        let mid = parts.len()/2;
+        let left = tree(&parts[0..mid],&bounds,&mut dict,depth-1)?;
+        let right = tree(&parts[mid..parts.len()],&bounds,&mut dict,depth-1)?;
+        lo = if left.low > right.low { left.low } else { right.low };
+        hi = if left.high < right.high { left.high } else { right.high };
+        a = left.id;
+        b = right.id;
+    }
+    let mut key = [0u8;40];
+    let n = store64(&mut key,0,parts.len() as u64);
+    let lower = store64(&mut key,8,lo as u64);
+    let upper = store64(&mut key,16,hi as u64);
+    let left = store64(&mut key,24,a as u64);
+    let right = store64(&mut key,32,b as u64);
+    if !n || !lower || !upper || !left || !right { return None; }
+    let id = intern(&mut dict.keys,&key)?;
+    if id == dict.nodes.len()/40 {
+        let added = append(&mut dict.nodes,&key);
+        if !added { return None; }
+    }
+    Some(Entry { id: id, low: lo, high: hi })
+}
+
+fn compress(raw: &[u8], cuts: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if raw.len() == 0 || raw.len()%72 != 0 || cuts.len()%40 != 0 { return None; }
+    let mut events: Vec<Event> = vec_new();
+    let mut guards = pool();
+    let mut bounds: Vec<Seen> = vec_new();
+    for i in 0usize..raw.len()/72 {
+        let at = i*72;
+        if at > raw.len() || raw.len()-at < 72 { return None; }
+        let op = load64(&raw,at);
+        let id = intern(&mut guards,&raw[at..at+72])?;
+        if id == bounds.len() {
+            let ready = vec_try_reserve(&mut bounds,1);
+            if !ready { return None; }
+            vec_push(&mut bounds,Seen { first: i, last: i });
+        } else {
+            if id >= bounds.len() { return None; }
+            bounds[id].last = i;
+        }
+        let ready = vec_try_reserve(&mut events,1);
+        if !ready { return None; }
+        vec_push(&mut events,Event { id: id, forced: op != 2 && op != 4, number: 0 });
+    }
+    for i in 0usize..cuts.len()/40 {
+        let offset = i*40;
+        if offset > cuts.len() || cuts.len()-offset < 40 { return None; }
+        let start = load64(&cuts,offset) as usize;
+        let model = load64(&cuts,offset+8) as usize;
+        let stop = load64(&cuts,offset+16) as usize;
+        if start >= model || model >= stop || stop > events.len() { return None; }
+        events[start].forced = true;
+        if model >= events.len() { return None; }
+        events[model].forced = true;
+        if stop > events.len() { return None; }
+        events[stop-1].forced = true;
+    }
+    let mut anchors: Vec<usize> = vec_new();
+    for i in 0usize..events.len() {
+        if i >= events.len() { return None; }
+        let id = events[i].id;
+        if id >= bounds.len() { return None; }
+        if events[i].forced || bounds[id].first == i || bounds[id].last == i {
+            events[i].number = anchors.len();
+            let ready = vec_try_reserve(&mut anchors,1);
+            if !ready { return None; }
+            vec_push(&mut anchors,i);
+        }
+    }
+    for i in 0usize..bounds.len() {
+        if i >= bounds.len() { return None; }
+        let first = bounds[i].first;
+        let last = bounds[i].last;
+        if first >= events.len() || last >= events.len() { return None; }
+        bounds[i].first = events[first].number;
+        bounds[i].last = events[last].number;
+    }
+
+    // One 64-bit chunk count, then the (wire index, one-based node)
+    // pairs, then all five-word nodes in first-encounter postorder.
+    let mut out: Vec<u8> = vec_new();
+    let count = [anchors.len() as u64];
+    let added = append_words64(&mut out,&count);
+    if !added { return None; }
+    let mut dict = Dictionary { keys: pool(), nodes: vec_new() };
+    for i in 0usize..anchors.len() {
+        if i >= anchors.len() { return None; }
+        let start = anchors[i];
+        let stop = if i+1 < anchors.len() { anchors[i+1] } else { events.len() };
+        if start >= stop || stop > events.len() { return None; }
+        let mut root = 0u64;
+        if start+1 < stop {
+            let node = tree(&events[start+1..stop],&bounds,&mut dict,24)?;
+            if node.id == usize::MAX { return None; }
+            root = (node.id as u64)+1;
+        }
+        let pair = [start as u64,root];
+        let added = append_words64(&mut out,&pair);
+        if !added { return None; }
+    }
+    let added = append(&mut out,&dict.nodes);
+    if !added { return None; }
+    Some(out)
+}
+
+// Select mutations from the actual trace. Do not pass the expected
+// diagnostics to the observer that applies them.
+fn patch(out: &mut Writer, tick: u64, col: u64, raw: &[u8]) -> () uses alloc {
+    put(&mut out,b"set ");
+    number(&mut out,tick);
+    put(&mut out,b" ");
+    number(&mut out,col);
+    for i in 0usize..raw.len()/8 {
+        let at = i*8;
+        if at <= raw.len() && raw.len()-at >= 8 {
+            put(&mut out,b" ");
+            number(&mut out,load64(&raw,at));
+        }
+    }
+    put(&mut out,b"\n");
+}
+
+fn single_plan(raw: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if raw.len() != 3890*72 { return None; }
+    let mut out = writer();
+    // Event 154 retires a block created by 153. Event 158 guards a
+    // different limb array of the same size. Event 53 is in the future.
+    patch(&mut out,158,7,&raw[154*72+8..154*72+24]);
+    patch(&mut out,0,7,&raw[53*72+8..53*72+24]);
+    let limb = load64(&raw,158*72+64);
+    if limb > u64::MAX-8 { return None; }
+    put(&mut out,b"set 158 8 ");
+    number(&mut out,limb+8);
+    put(&mut out,b"\nset 24 7 259\nset 24 6 9223372036854775809\nset 52 8 8\n");
+    put(&mut out,b"set 0 6 2\nset 0 6 4294967294\nset 0 6 4294967296\nset 0 5 2147483648\n");
+    put(&mut out,b"set 0 4 1\nset 53 1 75501\nset 53 2 18446744073709551612\n");
+    put(&mut out,b"set 53 0 6\nset 155 0 0\nset 53 8 1\n");
+    patch(&mut out,1376,1,&raw[154*72+8..154*72+40]);
+    // An in-range index still changes the pinned schedule. The alias
+    // preserves both endpoints and the address-independent schedule.
+    put(&mut out,b"set 24 7 5\nalias 153 154 2 61940\nshort\nsame\n");
+    finish(out)
+}
+
+fn copy_event(out: &mut Writer, to: usize, from: usize) -> () uses alloc {
+    put(&mut out,b"copy ");
+    number(&mut out,to as u64);
+    put(&mut out,b" ");
+    number(&mut out,from as u64);
+    put(&mut out,b"\n");
+}
+
+fn prefix_plan(raw: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if raw.len() != 442036*72 { return None; }
+    let mut opening = raw.len();
+    let mut guard = raw.len();
+    let mut next = raw.len();
+    for i in 0usize..raw.len()/72 {
+        let at = i*72;
+        if at > raw.len() || raw.len()-at < 72 { return None; }
+        let serial = load64(&raw,at+8);
+        if serial == 4294967296 {
+            if opening == raw.len() { opening = i; }
+            if guard == raw.len() && load64(&raw,at) == 4 { guard = i; }
+        }
+        if serial == 4294967297 && next == raw.len() && load64(&raw,at) == 4 { next = i; }
+    }
+    if opening == raw.len() || guard == raw.len() || next == raw.len() { return None; }
+    let mut out = writer();
+    copy_event(&mut out,guard,next);
+    copy_event(&mut out,next,guard);
+    copy_event(&mut out,opening,guard);
+    copy_event(&mut out,guard,opening);
+    put(&mut out,b"set 3 6 2147483648\ncopy 3 0\nshort\n");
+    put(&mut out,b"file cuts.bin\nfile instructions.bin\nfile 0/out\nfile 0/pc.bin\nfile 0/memory.bin\n");
+    finish(out)
+}
+
+fn reports(prefix: bool, observed: &[u8], data: &[u8]) -> Option<Vec<u8>> uses io,alloc {
+    let mut answers = writer();
+    if prefix {
+        put(&mut answers,b"442036 8581 113 31520 7997 410516\n");
+        put(&mut answers,b"inactive borrow\ninactive borrow\ninactive borrow\nnon-fresh borrow\n");
+        put(&mut answers,b"magnitude\ndifferent guard or allocation schedule\ndifferent trace length\n");
+        put(&mut answers,b"changed cuts.bin\nchanged instructions.bin\nchanged 0/out\nchanged 0/pc.bin\nchanged 0/memory.bin\n");
+    } else {
+        if find(&data,b"2810,3890,75501",0) == data.len() { return fail(b"wrong heap projection"); }
+        put(&mut answers,b"120 928 63 185 2810 22 156\n");
+        put(&mut answers,b"stale or mismatched GMP\nstale or mismatched GMP\nstale or mismatched GMP\n");
+        put(&mut answers,b"vector access\nvector access\nsentinel\nmagnitude\nmagnitude\nmagnitude\nmagnitude\n");
+        put(&mut answers,b"mismatched reservation\nnon-fresh\nbad operation\nmissing resize release\n");
+        put(&mut answers,b"missing resize claim\nunexpected event payload\nmismatched reservation\ndifferent guard\n");
+        put(&mut answers,b"overlapping live\ntrace length\nallocator result differs\n");
+    }
+    let expected = finish(answers)?;
+    let mut at = 0usize;
+    let mut pos = 0usize;
+    while at < expected.len() decreases expected.len()-at {
+        let key = line(&expected,at)?;
+        let seen = line(&observed,pos)?;
+        if key.next <= at || key.next > expected.len() { return None; }
+        let reason = copy(&expected[key.start..key.end])?;
+        let reply = copy(&observed[seen.start..seen.end])?;
+        if at == 0 {
+            if !equal(&reply,&reason) { return fail(b"different heap coverage"); }
+        } else {
+            if find(&reply,&reason,0) == reply.len() { return fail(b"unexpected heap control verdict"); }
+        }
+        at = key.next;
+        pos = seen.next;
+    }
+    if pos != observed.len() { return fail(b"extra heap control verdict"); }
+    if prefix { return copy(b"Matched the 96-step prefix and rejected 12 changes.\n"); }
+    copy(b"Matched the isolated step and rejected 21 changes.\n")
+}
+fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"table") {
+        let raw = read_argument(2,4194304)?;
+        let expected = read_argument(3,120)?;
+        return table(&raw,&expected);
+    }
+    if equal(&mode,b"compress") {
+        let raw = read_argument(2,33554432)?;
+        let cuts = read_argument(3,4096)?;
+        return compress(&raw,&cuts);
+    }
+    if equal(&mode,b"single-plan") {
+        let raw = read_argument(2,3890*72)?;
+        return single_plan(&raw);
+    }
+    if equal(&mode,b"prefix-plan") {
+        let raw = read_argument(2,442036*72)?;
+        return prefix_plan(&raw);
+    }
+    if equal(&mode,b"single-check") || equal(&mode,b"prefix-check") {
+        let report = read_argument(2,8192)?;
+        let data = read_argument(3,8388608)?;
+        return reports(equal(&mode,b"prefix-check"),&report,&data);
+    }
+    if equal(&mode,b"roundtrip") {
+        let anchors = read_argument(2,32)?;
+        let normal = read_argument(3,32)?;
+        let swapped = read_argument(4,32)?;
+        let wanted = [0u8,1,2,5,6,7,8,9];
+        let expected = [4u8,2,0,2,4,3,3,1,2,4];
+        if !equal(&anchors,&wanted) || !equal(&normal,&expected) || equal(&swapped,&expected) {
+            return fail(b"unexpected dictionary expansion");
+        }
+        return copy(b"Expanded the original guard sequence and detected swapped children.\n");
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() { Some(data) => { print_bytes(&data); 0 }, None => 1, }
+}

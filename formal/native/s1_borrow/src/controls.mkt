@@ -1,0 +1,128 @@
+// Recreate the negative controls with canonical bytes and fresh receipt
+// names. A mismatched path must never substitute for a proof rejection.
+use std::bytes::equal;
+use std::bytes::concat;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::encoded;
+use std::json_value::unsigned;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::makoto_digest::key;
+use std::makoto_digest::v1;
+use std::makoto_digest::load_v1;
+use storage::save;
+use storage::doc;
+use storage::path;
+use storage::sorted;
+
+pub fn edit(folder: &[u8], plan: &[u8], slot: usize) -> Option<Vec<u8>> {
+    if slot >= 6 { return None; }
+    let zero = doc(&folder,b"Index0/arith.ofuda",true)?;
+    let header = doc(&folder,b"Index1/arith.ofuda",true)?;
+    let evidence = path(&folder,b"Index1/arith.evidence")?;
+    let obligations = array_offsets(&header,field(&header,0,b"obligations"))?;
+    if obligations.len() != 16 { return None; }
+    let mut files: Vec<u8> = vec_new();
+    for i in 0usize..obligations.len() {
+        if i >= obligations.len() { return None; }
+        let id = string(&header,field(&header,obligations[i],b"evidence"))?;
+        let bytes = load_v1(b"evidence",&evidence,&id,4194304)?;
+        let cert = std::json_file::ordered(&bytes,true)?;
+        add(&mut files,&id,&cert,false)?;
+    }
+    let certs = sorted(&files)?;
+    let changes = array_offsets(&plan,field(&plan,0,b"changes"))?;
+    if changes.len() != 6 || slot >= changes.len() { return None; }
+    let mut request: Vec<u8> = vec_new();
+    add_value(&mut request,b"name",&plan,item(&plan,changes[slot],0))?;
+    add_value(&mut request,b"position",&plan,item(&plan,changes[slot],1))?;
+    add_value(&mut request,b"base",&zero,field(&zero,0,b"base"))?;
+    add(&mut request,b"header",&header,false)?;
+    add(&mut request,b"certificates",&certs,false)?;
+    sorted(&request)
+}
+
+pub fn control(data: &[u8]) -> Option<Vec<u8>> {
+    if data.len() == 0 { return None; }
+    let plan = field(&data,0,b"control");
+    let header = encoded(&data,field(&data,0,b"header"))?;
+    let digest = v1(b"ofuda",&header)?;
+    let expected = string(&data,field(&data,plan,b"ofuda"))?;
+    let bytes = string(&data,field(&data,0,b"data"))?;
+    let cert = v1(b"evidence",&bytes)?;
+    let id = string(&data,field(&data,plan,b"evidence"))?;
+    if !equal(&expected,&digest) || !equal(&id,&cert) || unsigned(&data,field(&data,plan,b"exit"))? != 1 {
+        return None;
+    }
+    encoded(&data,plan)
+}
+
+pub fn install(previous: &[u8], data: &[u8], target: &[u8]) -> Option<Vec<u8>> {
+    if target.len() == 0 { return None; }
+    let expected = control(&data)?;
+    let id = string(&expected,field(&expected,0,b"evidence"))?;
+    let before = string(&data,field(&data,0,b"old"))?;
+    let bytes = string(&data,field(&data,0,b"data"))?;
+    let header = encoded(&data,field(&data,0,b"header"))?;
+    let goals = array_offsets(&header,field(&header,0,b"obligations"))?;
+    if goals.len() != 16 { return None; }
+    let mut found = false;
+    for i in 0usize..goals.len() {
+        if i >= goals.len() { return None; }
+        let hash = string(&header,field(&header,goals[i],b"evidence"))?;
+        if equal(&hash,&before) { return None; }
+        let name = key(&hash)?;
+        let file = concat(b"arith.evidence/",&name)?;
+        if equal(&hash,&id) {
+            if found { return None; }
+            found = true;
+            save(&target,&file,&bytes)?;
+        } else {
+            let raw = load_v1(b"evidence",&previous,&hash,4194304)?;
+            save(&target,&file,&raw)?;
+        }
+    }
+    if !found { return None; }
+    save(&target,b"arith.ofuda",&header)?;
+    Some(expected)
+}
+
+pub fn verify(expected: &[u8], events: &[u8]) -> Option<Vec<u8>> {
+    if events.len() == 0 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    let mut first = true;
+    let mut pos = 0usize;
+    while pos < events.len() decreases events.len()-pos {
+        let row = std::byte_fields::line(&events,pos)?;
+        let event = std::json_object::checked(&events[row.start..row.end])?;
+        let kind = field(&event,0,b"kind");
+        if is_value(&event,kind,b"\"verify\"") { return None; }
+        if is_value(&event,kind,b"\"diagnostic\"") &&
+            is_value(&event,field(&event,0,b"severity"),b"\"error\"") {
+            if !first { put(&mut out,b","); }
+            first = false;
+            put(&mut out,b"[");
+            put_json(&mut out,&event,field(&event,0,b"code"))?;
+            put(&mut out,b",");
+            put_json(&mut out,&event,field(&event,0,b"message"))?;
+            put(&mut out,b"]");
+        }
+        pos = row.next;
+    }
+    if first { return None; }
+    put(&mut out,b"]");
+    let messages = finish(out)?;
+    let canonical = std::json_file::ordered(&messages,false)?;
+    if !std::json_value::same_encoded(&expected,field(&expected,0,b"errors"),&canonical,0) { return None; }
+    let goal = string(&expected,field(&expected,0,b"goal"))?;
+    concat(&goal,b"\n")
+}

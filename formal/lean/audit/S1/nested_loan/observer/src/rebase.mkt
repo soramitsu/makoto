@@ -1,0 +1,667 @@
+// Proofs shared by the combined, nested and recognized releases. The
+// first 16 witnesses are rebased from Index1. The remaining witnesses
+// belong to the scalar program and are decoded individually.
+use std::bytes::concat;
+use std::bytes::equal;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::byte_writer::decimal_bytes;
+use std::byte_writer::hex_bytes;
+use std::byte_writer::put_json;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json_value::string;
+use std::json_value::encoded;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_members::object;
+use std::template::Bindings;
+use std::template::bind;
+use std::template::render_named;
+use std::template::render_one;
+use std::source_text::replace_all;
+use std::source_text::replace_unique;
+use std::makoto_digest::v1;
+use std::decimal::digits;
+use certificates::render;
+use link::generate_link;
+
+fn read(root: &[u8], file: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let path = match std::path::join(&root,&file) { Ok(data) => data, Err(_) => { return None; }, };
+    match std::file_snapshot::read(&path,67108864) { Ok(data) => Some(data), Err(_) => None, }
+}
+
+fn begin() -> Bindings uses alloc {
+    Bindings { names:vec_new(), values:vec_new() }
+}
+
+fn fill(template: &[u8], args: &Bindings) -> Option<Vec<u8>> uses alloc {
+    render_named(&template,&args.names,&args.values)
+}
+
+fn header(cfg: &[u8], names: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let source = generate_link(b"header",&cfg,&names)?;
+    replace_unique(&source,b"namespace Makoto.S1.Loans.Nested.Borrow.Sequence.Certificates.Link\n",
+        b"namespace Makoto.S1.Loans.Nested.Borrow.Sequence.Certificates.Link.Combined\n")
+}
+
+fn close(out: &mut Writer) uses alloc {
+    put(&mut out,b"end Makoto.S1.Loans.Nested.Borrow.Sequence.Certificates.Link.Combined\n");
+}
+
+fn octets(data: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    decimal_bytes(&mut out,&data,true);
+    finish(out)
+}
+
+fn signed(raw: &[u8], row: usize, name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let data = encoded(&raw,field(&raw,row,&name))?;
+    std::json_text::spaced(&data)
+}
+
+fn invocations(rows: &[u8], row: usize) -> Option<Vec<u8>> uses alloc {
+    let entries = array_offsets(&rows,field(&rows,row,b"calls"))?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        if i > 0 { put(&mut out,b", "); }
+        let cells = signed(&rows,entries[i],b"cells")?;
+        let weights = signed(&rows,entries[i],b"weights")?;
+        put(&mut out,b".invoke ");
+        put(&mut out,&cells);
+        put(&mut out,b" ");
+        put(&mut out,&weights);
+        put(&mut out,b" ");
+        put_json(&mut out,&rows,field(&rows,entries[i],b"columns"))?;
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn route(fields: &mut Bindings, config: &[u8], i: usize) -> Option<()> uses alloc {
+    if i == 0 || i > 16 { return None; }
+    if i == 9 || i == 10 {
+        let flag = if i == 9 { std::bytes::copy(b"false")? } else { std::bytes::copy(b"true")? };
+        let site = concat(b".slice ",&flag)?;
+        let data = render_one(b"(R := sliceRoute) (g := some (5,Bounds.branches @0@ 6))",&flag)?;
+        bind(&mut fields,b"site",&site)?;
+        bind(&mut fields,b"reduction",&data)?;
+        bind(&mut fields,b"profile",b"sliceProfile")?;
+        bind(&mut fields,b"mode",b"slice")?;
+    } else {
+        let raw = string(&config,item(&config,field(&config,0,b"leaves"),i-1))?;
+        let leaf = replace_all(&raw,b"{k}",b"1")?;
+        let site = concat(b".ordinary ",&leaf)?;
+        let data = render_one(b"(R := route) (g := @0@)",&leaf)?;
+        bind(&mut fields,b"site",&site)?;
+        bind(&mut fields,b"reduction",&data)?;
+        bind(&mut fields,b"profile",b"plainProfile")?;
+        bind(&mut fields,b"mode",b"ordinary")?;
+    }
+    Some(())
+}
+
+fn observation(cfg: &[u8], model: &[u8], rows: &[u8], row: usize, i: usize) -> Option<Vec<u8>> uses alloc {
+    let mut args = begin();
+    route(&mut args,&cfg,i)?;
+    let n = digits(i as u64)?;
+    let id = concat(b"identities.g",&n)?;
+    let file = concat(b"files.g",&n)?;
+    let matrices = signed(&rows,row,b"matrices")?;
+    let calls = invocations(&rows,row)?;
+    let request = render_one(b"[@0@,1]",&n)?;
+    let run = render(b"replay",&cfg,&request)?;
+    bind(&mut args,b"i",&n)?;
+    bind(&mut args,b"id",&id)?;
+    bind(&mut args,b"file",&file)?;
+    bind(&mut args,b"signed",&matrices)?;
+    bind(&mut args,b"calls",&calls)?;
+    bind(&mut args,b"run",&run)?;
+    fill(&model,&args)
+}
+
+fn series(pattern: &[u8], start: usize, stop: usize, sep: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    if start > stop { return None; }
+    for i in start..stop {
+        if i > start { put(&mut out,&sep); }
+        let n = digits(i as u64)?;
+        let name = render_one(&pattern,&n)?;
+        put(&mut out,&name);
+    }
+    finish(out)
+}
+
+fn files(dir: &[u8], cfg: &[u8], link: &[u8], rows: &[u8], ledger: &[u8])
+    -> Option<Vec<u8>> uses alloc,fs
+{
+    let slots = array_offsets(&rows,0)?;
+    if slots.len() != 16 { return None; }
+    let entry = read(&dir,b"rebaseFiles.lean.in")?;
+    let model = read(&dir,b"rebaseRow.lean.in")?;
+    let end = read(&dir,b"rebaseInventory.lean.in")?;
+    let key = string(&ledger,field(&ledger,0,b"base"))?;
+    let stamp = std::makoto_digest::key(&key)?;
+    let raw = std::hex::decode(&stamp)?;
+    let digest = octets(&raw)?;
+    let mut ids = writer();
+    let mut witnesses = writer();
+    let mut observations = writer();
+    let mut claims = writer();
+    for i in 0usize..16usize {
+        if i >= slots.len() { return None; }
+        let row = slots[i];
+        if i > 0 {
+            put(&mut ids,b",\n  ");
+            put(&mut witnesses,b",\n  ");
+            put(&mut claims,b" \xe2\x88\xa7\n");
+        }
+        let request = encoded(&rows,row)?;
+        let value = render(b"expected",&cfg,&request)?;
+        let data = string(&rows,field(&rows,row,b"data"))?;
+        let bytes = std::hex::decode(&data)?;
+        let goal = field(&rows,row,b"goal");
+        let statement = string(&rows,field(&rows,goal,b"statement"))?;
+        let proof_row = observation(&cfg,&model,&rows,row,i+1)?;
+        put(&mut ids,&value);
+        decimal_bytes(&mut witnesses,&bytes,true);
+        put(&mut claims,b"(");
+        put(&mut claims,&statement);
+        put(&mut claims,b")");
+        put(&mut observations,&proof_row);
+    }
+    let ids = finish(ids)?;
+    let values = finish(witnesses)?;
+    let declarations = finish(observations)?;
+    let inventory = finish(claims)?;
+    let mut first = begin();
+    bind(&mut first,b"base",&digest)?;
+    bind(&mut first,b"ids",&ids)?;
+    bind(&mut first,b"files",&values)?;
+    let block = fill(&entry,&first)?;
+    let logs = series(b"log@0@",1,17,b",")?;
+    let proofs = series(b"accepted@0@",1,17,b",")?;
+    let mut last = begin();
+    bind(&mut last,b"logs",&logs)?;
+    bind(&mut last,b"proofs",&proofs)?;
+    bind(&mut last,b"claims",&inventory)?;
+    let assumptions = fill(&end,&last)?;
+    let start = header(&link,b"[\"LoanRebase\",\"BorrowCertSigned\"]")?;
+    let mut out = writer();
+    put(&mut out,&start);
+    put(&mut out,&block);
+    put(&mut out,&declarations);
+    put(&mut out,&assumptions);
+    close(&mut out);
+    finish(out)
+}
+
+fn witness(i: usize) -> Option<Vec<u8>> uses alloc {
+    let n = digits(i as u64)?;
+    if i <= 16 { concat(b"files.g",&n) } else { concat(b"file",&n) }
+}
+
+fn certificate(i: usize) -> Option<Vec<u8>> uses alloc {
+    let n = digits(i as u64)?;
+    if i <= 16 { render_one(b"(log@0@.current identities.g@0@)",&n) } else { concat(b"scalar",&n) }
+}
+
+fn scalar(cfg: &[u8], ledger: &[u8], goals: &[u8], evidence: &[u8], model: &[u8], i: usize)
+    -> Option<Vec<u8>> uses alloc,fs
+{
+    if i < 17 { return None; }
+    let slot = item(&ledger,field(&ledger,0,b"obligations"),i-1);
+    let tag = string(&ledger,field(&ledger,slot,b"evidence"))?;
+    let raw = std::makoto_digest::load_v1(b"evidence",&evidence,&tag,4194304)?;
+    let doc = std::json_order::sorted_utf8(&raw)?;
+    let mut fields: Vec<u8> = vec_new();
+    add_value(&mut fields,b"base",&ledger,field(&ledger,0,b"base"))?;
+    add_value(&mut fields,b"goal",&ledger,field(&ledger,slot,b"goal"))?;
+    add_value(&mut fields,b"id",&ledger,field(&ledger,slot,b"id"))?;
+    add(&mut fields,b"profile",b"makoto-linear/4",true)?;
+    add(&mut fields,b"translation",b"direct",true)?;
+    add_value(&mut fields,b"weights",&doc,field(&doc,0,b"weights"))?;
+    let wanted = object(&fields)?;
+    if !equal(&doc,&wanted) { return None; }
+    let mut claim: Vec<u8> = vec_new();
+    add(&mut claim,b"cert",&doc,false)?;
+    add_value(&mut claim,b"goal",&goals,item(&goals,0,i-1))?;
+    let packet = object(&claim)?;
+    let key = render(b"expected",&cfg,&packet)?;
+    let n = digits(i as u64)?;
+    let bytes = octets(&raw)?;
+    let weights = signed(&doc,0,b"weights")?;
+    let mut args = begin();
+    bind(&mut args,b"i",&n)?;
+    bind(&mut args,b"key",&key)?;
+    bind(&mut args,b"bytes",&bytes)?;
+    bind(&mut args,b"weights",&weights)?;
+    fill(&model,&args)
+}
+
+fn suffix(dir: &[u8], cfg: &[u8], link: &[u8], ledger: &[u8], goals: &[u8], evidence: &[u8])
+    -> Option<Vec<u8>> uses alloc,fs
+{
+    let total = count(&goals,0)?;
+    if total < 17 || total > 29 { return None; }
+    let first = header(&link,b"[\"LoanRebaseFiles\"]")?;
+    let model = read(&dir,b"rebaseEntry.lean.in")?;
+    let ending = read(&dir,b"rebaseSuffix.lean.in")?;
+    let mut out = writer();
+    put(&mut out,&first);
+    let mut bytes = writer();
+    let mut certs = writer();
+    let mut reads = writer();
+    put(&mut bytes,b"[");
+    put(&mut certs,b"[");
+    for i in 1usize..total+1 {
+        if i > 1 {
+            put(&mut certs,b", ");
+            put(&mut bytes,b", ");
+            put(&mut reads,b",");
+        }
+        let name = witness(i)?;
+        let claim = certificate(i)?;
+        put(&mut bytes,&name);
+        put(&mut certs,&claim);
+        if i <= 16 {
+            put(&mut reads,b"rotate");
+            number(&mut reads,i as u64);
+            put(&mut reads,b".after");
+        } else {
+            put(&mut reads,b"decoded");
+            number(&mut reads,i as u64);
+            let entry = scalar(&cfg,&ledger,&goals,&evidence,&model,i)?;
+            put(&mut out,&entry);
+        }
+    }
+    put(&mut bytes,b"]");
+    put(&mut certs,b"]");
+    let bytes = finish(bytes)?;
+    let certs = finish(certs)?;
+    let reads = finish(reads)?;
+    let canonical = series(b"canonical@0@",1,total+1,b",")?;
+    let mut args = begin();
+    bind(&mut args,b"witnesses",&bytes)?;
+    bind(&mut args,b"certificates",&certs)?;
+    bind(&mut args,b"reads",&reads)?;
+    bind(&mut args,b"canonical",&canonical)?;
+    let body = fill(&ending,&args)?;
+    put(&mut out,&body);
+    close(&mut out);
+    finish(out)
+}
+
+fn tags(link: &[u8], ledger: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&ledger,field(&ledger,0,b"obligations"))?;
+    if rows.len() < 17 || rows.len() > 29 { return None; }
+    let mut fields: Vec<u8> = vec_new();
+    for part in 0usize..4usize {
+        if part * 8 >= rows.len() { break; }
+        let first = if part >= 2 { header(&link,b"[\"LoanRebaseSuffix\"]")? }
+                    else { header(&link,b"[\"LoanRebaseFiles\"]")? };
+        let mut out = writer();
+        put(&mut out,&first);
+        for j in 0usize..8usize {
+            if part >= 4 || j >= 8 { return None; }
+            let pos = part*8+j;
+            if pos >= rows.len() { break; }
+            let key = witness(pos+1)?;
+            put(&mut out,b"theorem tag");
+            number(&mut out,pos as u64+1);
+            put(&mut out,b" : Identity.hash \"evidence\" ");
+            put(&mut out,&key);
+            put(&mut out,b" =\n    some ");
+            put_json(&mut out,&ledger,field(&ledger,rows[pos],b"evidence"))?;
+            put(&mut out,b" := by decide +kernel\n");
+        }
+        close(&mut out);
+        let source = finish(out)?;
+        let n = digits(part as u64)?;
+        let name = concat(b"LoanRebaseTags",&n)?;
+        add(&mut fields,&name,&source,true)?;
+    }
+    object(&fields)
+}
+
+fn tail(link: &[u8], ledger: &[u8], goals: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let entries = array_offsets(&goals,0)?;
+    let mut modules: Vec<u8> = vec_new();
+    if entries.len() < 17 { return None; }
+    for i in 16usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let mut fields: Vec<u8> = vec_new();
+        let n = digits(i as u64+1)?;
+        add(&mut fields,b"manifest",&ledger,false)?;
+        add_value(&mut fields,b"item",&goals,entries[i])?;
+        add(&mut fields,b"index",b"1",false)?;
+        add(&mut fields,b"position",&n,false)?;
+        add(&mut fields,b"stem",b"",true)?;
+        let packet = object(&fields)?;
+        let response = generate_link(b"goal",&link,&packet)?;
+        let group = field(&response,field(&response,0,b"stages"),b"statements");
+        let sources = member_offsets(&response,group)?;
+        if sources.len() != 1 { return None; }
+        let body = string(&response,sources[0].value)?;
+        let opened = replace_unique(&body,b"namespace Makoto.S1.Loans.Nested.Borrow.Sequence.Certificates.Link\n",
+            b"namespace Makoto.S1.Loans.Nested.Borrow.Sequence.Certificates.Link.Combined\n")?;
+        let source = replace_unique(&opened,b"end Makoto.S1.Loans.Nested.Borrow.Sequence.Certificates.Link\n",
+            b"end Makoto.S1.Loans.Nested.Borrow.Sequence.Certificates.Link.Combined\n")?;
+        let name = concat(b"LoanRebaseGoal",&n)?;
+        add(&mut modules,&name,&source,true)?;
+    }
+    object(&modules)
+}
+
+fn terminal(key: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let hex = std::makoto_digest::key(&key)?;
+    if hex.len() != 64 { return None; }
+    let mut words = writer();
+    put(&mut words,b"[");
+    for i in 0usize..8usize {
+        if i >= 8 || i*8+8 > hex.len() { return None; }
+        if i > 0 { put(&mut words,b","); }
+        let word = std::hex::parse_u64(&hex[i*8..i*8+8])?;
+        number(&mut words,word);
+    }
+    put(&mut words,b"]");
+    finish(words)
+}
+
+fn hashes(job: &[u8], dir: &[u8], link: &[u8], ledger: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let mut modules: Vec<u8> = vec_new();
+    let raw = read(&job,b"hints")?;
+    let hints = std::json_text::compact(&raw)?;
+    let start = header(&link,b"[\"BorrowCertIdentity\"]")?;
+    let tag = v1(b"ofuda",&ledger)?;
+    let chunks = generate_link(b"chunks",&link,&ledger)?;
+    let mut split: Vec<u8> = vec_new();
+    add(&mut split,b"name",b"Ofuda",true)?;
+    add(&mut split,b"kind",b"ofuda",true)?;
+    add(&mut split,b"key",&tag,true)?;
+    add(&mut split,b"blocks",b"78",false)?;
+    add(&mut split,b"shared",b"",true)?;
+    add_value(&mut split,b"halfway",&hints,field(&hints,0,b"ofuda"))?;
+    let request = object(&split)?;
+    let proof_split = generate_link(b"split",&link,&request)?;
+    let mut part = writer();
+    put(&mut part,&start);
+    put(&mut part,b"def dataOfuda : Octets := ");
+    put(&mut part,&chunks);
+    put(&mut part,b"\n");
+    put(&mut part,&proof_split);
+    close(&mut part);
+    let ofuda = finish(part)?;
+    add(&mut modules,b"LoanRebaseOfuda",&ofuda,true)?;
+    let core = read(&job,b"core")?;
+    let key = v1(b"core",&core)?;
+    let expected = string(&ledger,field(&ledger,0,b"core"))?;
+    if !equal(&expected,&key) { return None; }
+    let first = header(&link,b"[\"LoanRebaseChain\",\"BorrowCertIdentity\"]")?;
+    let chunks = generate_link(b"chunks",&link,&core)?;
+    let mut args = begin();
+    bind(&mut args,b"chunks",&chunks)?;
+    let states = field(&hints,0,b"core");
+    let words = terminal(&key)?;
+    for i in 0usize..4usize {
+        let raw = if i == 3 { std::bytes::copy(&words)? }
+                  else { encoded(&hints,item(&hints,states,i))? };
+        let state = generate_link(b"state",&link,&raw)?;
+        let names = b"[\"first\",\"second\",\"third\",\"final\"]";
+        let name = string(&names,item(&names,0,i))?;
+        bind(&mut args,&name,&state)?;
+    }
+    let label = std::json_string::encode(&key)?;
+    bind(&mut args,b"key",&label)?;
+    let model = read(&dir,b"rebaseCore.lean.in")?;
+    let body = fill(&model,&args)?;
+    let mut out = writer();
+    put(&mut out,&first);
+    put(&mut out,&body);
+    close(&mut out);
+    let code = finish(out)?;
+    add(&mut modules,b"LoanRebaseCore",&code,true)?;
+    object(&modules)
+}
+
+fn fragment(link: &[u8], name: &[u8], data: &[u8]) -> Option<Vec<u8>> uses alloc {
+    // Preserve the exact sequence of the manifest's top-level keys.
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"index",b"",true)?;
+    add(&mut fields,b"name",&name,true)?;
+    add(&mut fields,b"fields",&data,false)?;
+    let packet = render_one(b"{@0@}",&fields)?;
+    generate_link(b"fragment",&link,&packet)
+}
+
+fn fragments(link: &[u8], ledger: &[u8], out: &mut Writer) -> Option<()> uses alloc {
+    let mut pre: Vec<u8> = vec_new();
+    let mut post: Vec<u8> = vec_new();
+    let members = member_offsets(&ledger,0)?;
+    let rows = field(&ledger,0,b"obligations");
+    let n = count(&ledger,rows)?;
+    if n < 17 || n > 29 { return None; }
+    for i in 0usize..members.len() {
+        if i >= members.len() { return None; }
+        let key = string(&ledger,members[i].key)?;
+        let pos = members[i].value;
+        if pos < rows { add_value(&mut pre,&key,&ledger,pos)?; }
+        else if pos > rows { add_value(&mut post,&key,&ledger,pos)?; }
+    }
+    let one = render_one(b"{@0@}",&pre)?;
+    let two = std::json_array::subarray(&ledger,rows,0,12)?;
+    let three = std::json_array::subarray(&ledger,rows,12,n)?;
+    let four = render_one(b"{@0@}",&post)?;
+    let a = fragment(&link,b"Pre",&one)?;
+    let b = fragment(&link,b"Front",&two)?;
+    let c = fragment(&link,b"Back",&three)?;
+    let d = fragment(&link,b"Post",&four)?;
+    put(&mut out,&a);
+    put(&mut out,&b);
+    put(&mut out,&c);
+    put(&mut out,&d);
+    Some(())
+}
+
+fn ledger_source(dir: &[u8], link: &[u8], ledger: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let first = header(&link,b"[\"LoanRebase\",\"LoanRebaseOfuda\"]")?;
+    let mut out = writer();
+    put(&mut out,&first);
+    fragments(&link,&ledger,&mut out)?;
+    let rows = array_offsets(&ledger,field(&ledger,0,b"obligations"))?;
+    let mut triples = writer();
+    let mut goals = writer();
+    put(&mut triples,b"[");
+    put(&mut goals,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if i > 0 { put(&mut goals,b","); put(&mut triples,b", "); }
+        let id = field(&ledger,rows[i],b"id");
+        let goal = field(&ledger,rows[i],b"goal");
+        let tag = field(&ledger,rows[i],b"evidence");
+        put(&mut goals,b"[");
+        put_json(&mut goals,&ledger,id)?;
+        put(&mut goals,b",");
+        put_json(&mut goals,&ledger,goal)?;
+        put(&mut goals,b"]");
+        put(&mut triples,b"(");
+        put_json(&mut triples,&ledger,id)?;
+        put(&mut triples,b",");
+        put_json(&mut triples,&ledger,goal)?;
+        put(&mut triples,b",");
+        put_json(&mut triples,&ledger,tag)?;
+        put(&mut triples,b")");
+    }
+    put(&mut goals,b"]");
+    put(&mut triples,b"]");
+    let triples = finish(triples)?;
+    let goals = finish(goals)?;
+    let compiler = field(&ledger,0,b"toolchain");
+    let prelude = encoded(&ledger,field(&ledger,compiler,b"prelude"))?;
+    let kernel = encoded(&ledger,field(&ledger,compiler,b"build"))?;
+    let definitions = encoded(&ledger,field(&ledger,0,b"definitions"))?;
+    let core = encoded(&ledger,field(&ledger,0,b"core"))?;
+    let base = encoded(&ledger,field(&ledger,0,b"base"))?;
+    let mut block: Vec<u8> = vec_new();
+    add(&mut block,b"definitions",&definitions,false)?;
+    add(&mut block,b"goals",&goals,false)?;
+    add(&mut block,b"kernel",&kernel,false)?;
+    add(&mut block,b"prelude",&prelude,false)?;
+    add(&mut block,b"support",b"[]",false)?;
+    let bytes = object(&block)?;
+    let chunks = generate_link(b"chunks",&link,&bytes)?;
+    let mut args = begin();
+    bind(&mut args,b"core",&core)?;
+    bind(&mut args,b"definitions",&definitions)?;
+    bind(&mut args,b"prelude",&prelude)?;
+    bind(&mut args,b"kernel",&kernel)?;
+    bind(&mut args,b"base",&base)?;
+    bind(&mut args,b"triples",&triples)?;
+    bind(&mut args,b"chunks",&chunks)?;
+    let model = read(&dir,b"rebaseLedger.lean.in")?;
+    let body = fill(&model,&args)?;
+    put(&mut out,&body);
+    close(&mut out);
+    finish(out)
+}
+
+fn input_header(link: &[u8], total: usize) -> Option<Vec<u8>> uses alloc {
+    if total < 17 || total > 29 { return None; }
+    let mut imports = writer();
+    put(&mut imports,b"[\"LoanRebaseLedger\",\"LoanRebaseCore\",\"BorrowCertBound1\"");
+    for i in 17usize..total+1 {
+        put(&mut imports,b",\"LoanRebaseGoal");
+        number(&mut imports,i as u64);
+        put(&mut imports,b"\"");
+    }
+    for i in 0usize..(total+7)/8 {
+        put(&mut imports,b",\"LoanRebaseTags");
+        number(&mut imports,i as u64);
+        put(&mut imports,b"\"");
+    }
+    put(&mut imports,b"]");
+    let names = finish(imports)?;
+    header(&link,&names)
+}
+
+fn texts(args: &mut Bindings, goals: &[u8]) -> Option<()> uses alloc {
+    let rows = array_offsets(&goals,0)?;
+    let mut source = writer();
+    let mut pairs = writer();
+    let mut hashes = writer();
+    put(&mut source,b"[");
+    put(&mut pairs,b"[");
+    put(&mut hashes,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let id = field(&goals,rows[i],b"id");
+        if i > 0 { put(&mut source,b", "); }
+        put(&mut source,b"(");
+        put_json(&mut source,&goals,id)?;
+        put(&mut source,b",");
+        put_json(&mut source,&goals,field(&goals,rows[i],b"statement"))?;
+        put(&mut source,b")");
+        if i >= 16 {
+            if i > 16 { put(&mut pairs,b", "); put(&mut hashes,b", "); }
+            put(&mut pairs,b"(");
+            put_json(&mut pairs,&goals,id)?;
+            put(&mut pairs,b",textGoal");
+            number(&mut pairs,i as u64+1);
+            put(&mut pairs,b")");
+            put(&mut hashes,b"(");
+            put_json(&mut hashes,&goals,id)?;
+            put(&mut hashes,b",Identity.hash \"goal\" (Identity.goal goalFields textGoal");
+            number(&mut hashes,i as u64+1);
+            put(&mut hashes,b"))");
+        }
+    }
+    put(&mut source,b"]");
+    put(&mut pairs,b"]");
+    put(&mut hashes,b"]");
+    let a = finish(source)?;
+    let b = finish(pairs)?;
+    let c = finish(hashes)?;
+    bind(&mut args,b"source",&a)?;
+    bind(&mut args,b"pairs",&b)?;
+    bind(&mut args,b"hashes",&c)?;
+    Some(())
+}
+
+fn inputs(job: &[u8], dir: &[u8], link: &[u8], ledger: &[u8], goals: &[u8])
+    -> Option<Vec<u8>> uses alloc,fs
+{
+    let total = count(&goals,0)?;
+    if total < 17 || total > 29 { return None; }
+    let start = input_header(&link,total)?;
+    let model = read(&dir,b"rebaseInputs.lean.in")?;
+    let align = read(&dir,b"rebaseAligned.lean.in")?;
+    let core = read(&job,b"core")?;
+    let mut packed = writer();
+    hex_bytes(&mut packed,&core,true);
+    let hex = finish(packed)?;
+    let tag = v1(b"ofuda",&ledger)?;
+    let label = std::json_string::encode(&tag)?;
+    let n = digits(total as u64)?;
+    let len = digits(core.len() as u64)?;
+    let names = series(b"tag@0@",1,total+1,b",")?;
+    let rewrites = series(b"originalGoal@0@",17,total+1,b",")?;
+    let reductions = series(b"checkedGoal@0@",17,total+1,b",")?;
+    let mut args = begin();
+    texts(&mut args,&goals)?;
+    bind(&mut args,b"total",&n)?;
+    bind(&mut args,b"length",&len)?;
+    bind(&mut args,b"hex",&hex)?;
+    bind(&mut args,b"label",&label)?;
+    bind(&mut args,b"tags",&names)?;
+    bind(&mut args,b"rewrites",&rewrites)?;
+    bind(&mut args,b"reductions",&reductions)?;
+    let detail = fill(&model,&args)?;
+    let mut out = writer();
+    put(&mut out,&start);
+    put(&mut out,&detail);
+    for i in 0usize..16usize {
+        let mut sub = begin();
+        let index = digits(i as u64)?;
+        let position = digits(i as u64+1)?;
+        let cert = certificate(i+1)?;
+        bind(&mut sub,b"index",&index)?;
+        bind(&mut sub,b"i",&position)?;
+        bind(&mut sub,b"cert",&cert)?;
+        let body = fill(&align,&sub)?;
+        put(&mut out,&body);
+    }
+    put(&mut out,b"  | n+16, small => by omega\n");
+    close(&mut out);
+    finish(out)
+}
+
+pub fn generate(mode: &[u8], job: &[u8], dir: &[u8], evidence: &[u8]) -> Option<Vec<u8>> {
+    if mode.len() == 0 || job.len() == 0 || dir.len() == 0 { return None; }
+    let config = read(&job,b"config")?;
+    let cfg = std::json_text::compact(&config)?;
+    let link = read(&job,b"link-config")?;
+    let ledger = read(&job,b"manifest")?;
+    let goals = read(&job,b"goals")?;
+    let total = count(&goals,0)?;
+    if total != 24 && total != 27 && total != 29 ||
+        count(&ledger,field(&ledger,0,b"obligations"))? != total { return None; }
+    if equal(&mode,b"hashes") { return hashes(&job,&dir,&link,&ledger); }
+    if equal(&mode,b"ledger") { return ledger_source(&dir,&link,&ledger); }
+    if equal(&mode,b"inputs") { return inputs(&job,&dir,&link,&ledger,&goals); }
+    if equal(&mode,b"files") {
+        let rows = read(&job,b"rows")?;
+        return files(&dir,&cfg,&link,&rows,&ledger);
+    }
+    if equal(&mode,b"suffix") { return suffix(&dir,&cfg,&link,&ledger,&goals,&evidence); }
+    if equal(&mode,b"tags") { return tags(&link,&ledger); }
+    if equal(&mode,b"goals") { return tail(&link,&ledger,&goals); }
+    None
+}

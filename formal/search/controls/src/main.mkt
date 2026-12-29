@@ -1,0 +1,254 @@
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::bytes::occurrences;
+use std::decimal::argument;
+use std::decimal::digits;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::template::render_three;
+use std::json::field;
+use std::json_value::string;
+
+struct Control {
+    name: Vec<u8>,
+    file: Vec<u8>,
+    before: Vec<u8>,
+    after: Vec<u8>,
+    family: Vec<u8>,
+    seeds: usize,
+}
+
+// These sites refer to the disposable compiler checkout. Require a
+// single match before emitting any replacement source.
+fn control(i: usize) -> Option<Control> uses alloc {
+    if i == 0 {
+        return Some(Control {
+            name:copy(b"stale-check")?,
+            file:copy(b"crates/makoto-validate/src/validate.rs")?,
+            before:copy(b"let hit = |p: &Place| may_contain(q, p) && !(keeps && p.proj.len() == q.proj.len());")?,
+            after:copy(b"let hit = |p: &Place| is_prefix(q, p) && !(keeps && p.proj.len() == q.proj.len());")?,
+            family:copy(b"data")?, seeds:4000,
+        });
+    }
+    if i == 1 {
+        return Some(Control {
+            name:copy(b"strict-quotient")?,
+            file:copy(b"crates/kamotsu/src/native_proof/division.rs")?,
+            before:copy(b"            le(product.clone(), n.clone()),")?,
+            after:copy(b"            lt(product.clone(), n.clone()),")?,
+            family:copy(b"arithmetic")?, seeds:400,
+        });
+    }
+    if i == 2 {
+        return Some(Control {
+            name:copy(b"remainder-sign")?,
+            file:copy(b"crates/kamotsu/src/native_proof/truncation.rs")?,
+            before:copy(b"add(imp(le(int(0), x.clone()), le(int(0), r.clone())));")?,
+            after:copy(b"add(le(int(0), r.clone()));")?,
+            family:copy(b"arithmetic")?, seeds:800,
+        });
+    }
+    if i == 3 {
+        return Some(Control {
+            name:copy(b"signed-full-mask")?,
+            file:copy(b"crates/kamotsu/src/native_proof/masks.rs")?,
+            before:copy(b"if (m + 1).count_ones() == 1 && (!sign || m < modulus / 2) =>")?,
+            after:copy(b"if (m + 1).count_ones() == 1 =>")?,
+            family:copy(b"arithmetic")?, seeds:2000,
+        });
+    }
+    if i == 4 {
+        return Some(Control {
+            name:copy(b"or-of-bounds")?,
+            file:copy(b"crates/kamotsu/src/native_proof/ranges.rs")?,
+            before:copy(b"a.hi.zip(b.hi).map(|(x, y)| x.max(y))")?,
+            after:copy(b"a.hi.zip(b.hi).map(|(x, y)| x.min(y))")?,
+            family:copy(b"arithmetic")?, seeds:2000,
+        });
+    }
+    if i == 5 {
+        return Some(Control {
+            name:copy(b"read-after-update")?,
+            file:copy(b"crates/kamotsu/src/native_proof/ranges.rs")?,
+            before:copy(b"old.hull(self.bounds(v, d + 1))")?,
+            after:copy(b"{ let _ = old; self.bounds(v, d + 1) }")?,
+            family:copy(b"collections")?, seeds:800,
+        });
+    }
+    if i == 6 {
+        return Some(Control {
+            name:copy(b"spread-write")?,
+            file:copy(b"crates/kamotsu/src/native_proof/reads.rs")?,
+            before:copy(b"                self.relation(Op::Eq, at.clone(), i.clone()),\n                self.in_bounds(base, at),")?,
+            after:copy(b"                self.relation(Op::Le, at.clone(), i.clone()),\n                self.in_bounds(base, at),")?,
+            family:copy(b"collections")?, seeds:400,
+        });
+    }
+    if i == 7 {
+        return Some(Control {
+            name:copy(b"dropped-offset")?,
+            file:copy(b"crates/kamotsu/src/native_proof/reads.rs")?,
+            before:copy(b"let at = infix(Op::Add, start, i.clone());")?,
+            after:copy(b"let at = { let _ = start; i.clone() };")?,
+            family:copy(b"collections")?, seeds:400,
+        });
+    }
+    if i == 8 {
+        return Some(Control {
+            name:copy(b"narrow-group")?,
+            file:copy(b"crates/makoto-cgen/src/slice_sum.rs")?,
+            before:copy(b"let bits = 2 * plan.input.bits();")?,
+            after:copy(b"let bits = plan.input.bits();")?,
+            family:copy(b"compiled")?, seeds:400,
+        });
+    }
+    if i == 9 {
+        return Some(Control {
+            name:copy(b"swapped-count")?,
+            file:copy(b"crates/makoto-cgen/src/integer_count.rs")?,
+            before:copy(b"let (lhs, rhs) = if plan.element_first {")?,
+            after:copy(b"let (lhs, rhs) = if !plan.element_first {")?,
+            family:copy(b"compiled")?, seeds:400,
+        });
+    }
+    if i == 10 {
+        return Some(Control {
+            name:copy(b"unsigned-shift")?,
+            file:copy(b"crates/makoto-cgen/src/integer.rs")?,
+            before:copy(b"Shr => format!(\"mk_i_shr({lhs}, {rhs}, {width}, {signed})\"),")?,
+            after:copy(b"Shr => format!(\"mk_i_shr({lhs}, {rhs}, {width}, 0)\"),")?,
+            family:copy(b"compiled")?, seeds:400,
+        });
+    }
+    None
+}
+
+fn lookup(name: &[u8]) -> Option<Control> uses alloc {
+    for i in 0usize..11usize {
+        let trial = control(i)?;
+        if equal(&name,&trial.name) { return Some(trial); }
+    }
+    None
+}
+
+fn patch(trial: &Control, src: &[u8]) -> Option<u8> uses io,alloc {
+    let n = occurrences(&src,&trial.before);
+    if n != 1 {
+        let count = digits(n as u64)?;
+        let reason = render_three(b"@0@: expected one occurrence of the original line in @1@, found @2@\n",&trial.name,&trial.file,&count)?;
+        eprint_bytes(&reason);
+        return Some(1);
+    }
+    let text = std::source_text::replace_unique(&src,&trial.before,&trial.after)?;
+    print_bytes(&text);
+    Some(0)
+}
+
+// The summary gives the nominal step boundary, even when the last
+// search is clipped to the seed budget. The runner reads one row at
+// a time and stops as soon as the search observes a fault.
+fn plan(trial: &Control, step: usize) -> Option<()> uses io {
+    if step == 0 || step > 4294967295 || trial.seeds > 4000 { return None; }
+    print_bytes(&trial.file);
+    print_str(" ");
+    print_bytes(&trial.family);
+    print_str(" ");
+    print_uint(trial.seeds as u64);
+    println();
+    let mut first = 0usize;
+    while first < trial.seeds
+        invariant first <= trial.seeds
+        decreases trial.seeds-first
+    {
+        let boundary = first+step;
+        let end = if boundary < trial.seeds { boundary } else { trial.seeds };
+        print_uint(first as u64);
+        print_str(" ");
+        print_uint(end as u64);
+        print_str(" ");
+        print_uint(boundary as u64);
+        println();
+        first = end;
+    }
+    Some(())
+}
+
+// Internal compiler refusals do not demonstrate that an accepted
+// program fails. Report only the first fault, in seed order.
+fn outcome(trial: &Control, boundary: u64, raw: &[u8]) -> Option<u8> uses alloc,io {
+    let doc = std::json_object::checked(&raw)?;
+    let rows = std::json_value::array_offsets(&doc,field(&doc,0,b"findings"))?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        let kind = string(&doc,field(&doc,row,b"kind"))?;
+        if starts_with(&kind,b"fault") {
+            let seed = std::json_value::unsigned(&doc,field(&doc,row,b"seed"))?;
+            let message = string(&doc,field(&doc,row,b"message"))?;
+            let end = std::utf8::prefix_end(&message,160)?;
+            if end > message.len() { return None; }
+            print_bytes(&trial.name);
+            print_str(": found within ");
+            print_uint(boundary);
+            print_str(" seeds: seed ");
+            print_uint(seed);
+            print_str(": ");
+            print_bytes(&kind);
+            print_str(": ");
+            print_bytes(&message[0..end]);
+            println();
+            return Some(0);
+        }
+    }
+    Some(3)
+}
+
+fn last(i: usize) -> bool uses env {
+    let mut extra = [0u8;1];
+    let n = os_arg(i,&mut extra);
+    n == -2
+}
+
+fn run() -> Option<u8> uses env,io,fs,alloc {
+    let what = path_argument(1)?;
+    if equal(&what,b"names") && last(2) {
+        for i in 0usize..11usize {
+            let entry = control(i)?;
+            print_bytes(&entry.name);
+            println();
+        }
+        return Some(0);
+    }
+    let name = path_argument(2)?;
+    let trial = lookup(&name)?;
+    if equal(&what,b"plan") && last(4) {
+        let step = argument(3,4294967295)?;
+        let ok = plan(&trial,step as usize)?;
+        return Some(0);
+    }
+    if equal(&what,b"patch") && last(4) {
+        let src = read_argument(3,16777216)?;
+        return patch(&trial,&src);
+    }
+    if equal(&what,b"outcome") && last(5) {
+        let boundary = argument(3,4294971295)?;
+        let doc = read_argument(4,67108864)?;
+        return outcome(&trial,boundary,&doc);
+    }
+    if equal(&what,b"miss") && last(3) {
+        print_bytes(&trial.name);
+        print_str(": NOT found in ");
+        print_uint(trial.seeds as u64);
+        print_str(" seeds\n");
+        return Some(0);
+    }
+    None
+}
+
+fn main() -> u8 uses env,io,fs,alloc {
+    match run() {
+        Some(code) => code,
+        None => { eprint_bytes(b"Invalid search control, source or report\n"); 2 },
+    }
+}

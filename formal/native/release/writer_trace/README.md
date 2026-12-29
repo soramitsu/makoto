@@ -33,14 +33,22 @@ retains the relevant statements and observations. It drops source
 locations and type annotations and reindexes the sole specification
 function to zero. All six Lean modules must match the original generators.
 
-[The release host](../encoder_span_result.py) passes the observed code,
+[The release host](../span_writer_result.py) passes the observed code,
 ordered Core fields and signed clauses to these checks. It submits the
 result and the control to Lean and leanchecker. The span proof includes
 a separate instruction interpreter in Lean. The Text proof also checks
 all rows and rejected mutations with the independent register observer
-in [encoder_calls.py](../../encoder_calls.py).
+in [encoder_calls](../../encoder_calls/README.md).
+
+The [Core selector](../writer_source/src/selection.mkt) checks the
+requested encoder and payload indices against the complete program.
+The [receipt checker](../writer_source/src/summary.mkt) compares
+the nested span proof with the published receipt, allowing the fresh
+proof directory name. String inputs must match the archived bytes.
+The checker verifies the observed row counts and binds the linked
+instructions and control modules to the final report.
 
 ```sh
-python3 -B formal/native/release/encoder_span_result.py "$validator" "$span" "$callers" "$work/fields"
-python3 -B formal/native/release/encoder_span_result.py --string "$validator" "$span" "$strings" "$work/string"
+sh formal/native/release/encoder_span_result.sh "$validator" "$span" "$callers" "$work/fields"
+sh formal/native/release/encoder_span_result.sh --string "$validator" "$span" "$strings" "$work/string"
 ```

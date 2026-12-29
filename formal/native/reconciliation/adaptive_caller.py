@@ -16,11 +16,9 @@ import subprocess
 import tempfile
 
 if __package__:
-    from . import arm, driver, wrapper
+    from . import arm
 else:
     import arm
-    import driver
-    import wrapper
 
 HERE = Path(__file__).resolve().parent
 require = arm.require
@@ -67,13 +65,13 @@ def extract(path, fixture):
     require(digest(image.data) == full, f"different measured executable in {path}")
 
     def entry(suffix):
-        pc, code = driver.unique(image, suffix)
+        pc, code = arm.unique(image, suffix)
         require(not any(pc - 8 < p < pc + len(code) for p in image.patches),
                 f"runtime patch overlaps {suffix}")
         return pc, code
 
     first, closure = entry("_4main6corpus3runs_0B5_")
-    adapter, bridge = entry(wrapper.WRAPPER)
+    adapter, bridge = entry(arm.WRAPPER)
     batch, kernel = entry(arm.SYMBOL)
     require((batch, kernel) == image.symbol(arm.SYMBOL), "wrong linked batch symbol")
     handlers = [s for s in image._symbols if "4core9panicking13assert_failedTyhE" in s]
@@ -86,7 +84,7 @@ def extract(path, fixture):
 
 def bind(words, c):
     # An individually correct expected count does not imply a complete schedule.
-    calls = driver.read(words, c.first, c.adapter, c.panic)
+    calls = arm.timing_calls(struct.pack("<281I", *words), c.first, c.adapter, c.panic)
     require([pc for pc, _, _ in calls] == list(SITES), "different adapter call sites")
     require([(lo, hi) for _, lo, hi in calls] == RANGES, "different million-row partition")
 
@@ -126,38 +124,32 @@ def controls(c, reference):
 
     for _, _, raw in edits(c.bridge):
         rejected(compare, replace(c, bridge=raw), reference)
-        rejected(wrapper.project, c.adapter, c.batch, raw)
+    checks = arm.adapter_project(c.adapter, c.batch, c.bridge, controls=True)
+    require(checks["wrapper_bit_mutations"] == 8 * len(c.bridge), "adapter mutation coverage")
     words = list(struct.unpack("<281I", c.closure))
-    widths = []
-    for pc, bit, raw in edits(c.closure):
+    for _, _, raw in edits(c.closure):
         rejected(compare, replace(c, closure=raw), reference)
-        try:
-            bind(struct.unpack("<281I", raw), c)
-        except ValueError:
-            continue
-        # MOVZ Wd and MOVZ Xd with the same unshifted 16-bit literal agree.
-        require(bit == 31 and words[pc] >> 21 in (0x294, 0x694), "unexpected equivalent edit")
-        widths.append(pc)
-    require(len(widths) == 42, "changed MOVZ equivalences")
-    alternate = words.copy()
-    for pc in widths:
-        alternate[pc] ^= 1 << 31
+    # Classify the same 8,992 edits in one native invocation. The reader
+    # also checks the schedule at every accepted MOVZ width change.
+    alternate, report = arm.timing_reader("controls", c.closure, c.first, c.adapter, c.panic)
+    widths = report["movz_widths"]
+    require(len(widths) == 42 and report["rejected"] == 8950, "changed MOVZ equivalences")
     bind(alternate, c)
     gap = words.copy()
     gap[14] ^= 32
     gap[18] ^= 32
-    driver.read(gap, c.first, c.adapter, c.panic)
+    arm.timing_calls(struct.pack("<281I", *gap), c.first, c.adapter, c.panic)
     rejected(bind, gap, c)
     # A correct opcode pointing one word inside the callee must still fail.
     for key in ("first", "adapter", "batch", "panic"):
         changed = replace(c, **{key: getattr(c, key) + 4})
         rejected(compare, changed, reference)
         if key == "batch":
-            rejected(wrapper.project, changed.adapter, changed.batch, changed.bridge)
+            rejected(arm.adapter_project, changed.adapter, changed.batch, changed.bridge)
         else:
             rejected(bind, words, changed)
     return {"canonical_bit_rejections": 8 * (len(c.closure) + len(c.bridge)),
-            "adapter_bit_rejections": 8 * len(c.bridge),
+            "adapter_bit_rejections": checks["wrapper_bit_mutations"],
             "closure_bit_rejections": 8 * len(c.closure) - len(widths),
             "equivalent_movz_width_sites": widths, "wrong_addresses": 4, "consistent_gap": 1}
 
@@ -172,7 +164,7 @@ def audit(study, mutations, candidate=None):
     records, plans = {}, {}
     for name, c in family.items():
         bind(struct.unpack("<281I", c.closure), c)
-        plan = plans[name] = wrapper.project(c.adapter, c.batch, c.bridge)
+        plan = plans[name] = arm.adapter_project(c.adapter, c.batch, c.bridge)
         compare(c, family["base"])
         full, kernel, stack = fixtures[name]
         records[name] = {
@@ -197,7 +189,7 @@ def audit(study, mutations, candidate=None):
         "assertion_offsets_from_guarded": offsets,
         "calls": [[pc, lo, hi] for pc, (lo, hi) in zip(SITES, RANGES, strict=True)],
         "assertion_word": 278, "assertion_call_word": 280, "adapter_paths": plan["paths"],
-        "descriptors": plan["descriptors"], "return_order": driver.RESULT,
+        "descriptors": plan["descriptors"], "return_order": arm.RESULT,
         "requires": plan["requires"] + [
             "Darwin ARM64 closure x0 points to a Columns reference, x8 to a disjoint 96-byte result",
             "Aligned private stack for closure (176), adapter (160) and the listed batch frame",

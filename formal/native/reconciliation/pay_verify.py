@@ -8,63 +8,33 @@ import shutil
 import tempfile
 
 if __package__:
-    from . import (arm, carry_run, carry_verify, pay_arm,
+    from . import (arm, carry_run, carry_verify,
                    pay_core, source, verify)
 else:
     import arm
     import carry_run
     import carry_verify
-    import pay_arm
     import pay_core
     import source
     import verify
 
-import pay
 import mixes
 
 HERE = Path(__file__).resolve().parent
-CORE = "sha256:b5e12f68865b0199ad9f35fbeab4a7ed77a954f93d7f940f4e7fe618c23e05ba"
-TREE = "sha256:cf2b17dc29754973b27d696c410a7b042d871c98688921f93af0aa5532a0ecfa"
-TOTAL = 1162
-GOALS = {"add_wide": 14, "record_one": 512, "record_batch": 366}
-BASE = "0f04084d4511a3f8b3e2a174f913d31bfe2f5ba7ecafb735d7304d7ac31accbf"
-RECEIPT = "6e20f006cdb47aa6dbf0bf9707b74eb0fdf2512471c8440b45b2aa4fb93806df"
-
-
-def compare_goals(before, after):
-    """Account for every goal, including changed statements under surviving IDs."""
-    def index(receipt):
-        return {p["id"]: [p["class"], p["goal"], p["depends_on"]] for p in receipt["obligations"]}
-
-    old, new = index(before), index(after)
-    both = old.keys() & new.keys()
-    changed = sorted(k for k in both if old[k] != new[k])
-    added, removed = sorted(new.keys() - both), sorted(old.keys() - both)
-    affected = tuple("reconciliation::" + name + "#" for name in GOALS)
-    arm.require(all(k.startswith(affected) for k in added + removed), "unexpected new or missing ID")
-    source.expect("goal counts", [len(both), len(changed), len(added), len(removed)],
-                  [714, 315, 448, 130])
-    # The new ensures clauses also affect existing callers and examples.
-    # Pin their complete ordered statements, dependencies and evidence.
-    source.expect("baseline receipt", verify.digest(source.canonical(before)), BASE)
-    source.expect("payment receipt", verify.digest(source.canonical(after)), RECEIPT)
-    return {"unchanged": len(both) - len(changed), "changed": changed,
-            "removed": removed, "added": added}
+CORE = carry_run.RELEASES["payment"]["core"]
+TOTAL = carry_run.RELEASES["payment"]["total"]
 
 
 def check_source(package, base, expected):
-    return carry_run.project(package, base, expected, pay.prepare, "payment", CORE, TREE, TOTAL,
-                             GOALS, compare_goals)
+    return carry_run.project("payment", package, base, expected, base)
 
 
 def generate(base, carry, root, out):
     names, report = carry_verify.join(base, carry, out)
     raw = mixes.check_inputs(root, mixes.pay_fixture(root))
-    entry, iteration, proof = pay_arm.lift(raw)
+    linked, (entry, iteration, proof) = arm.generated("payment", raw, "PayLinked.lean.in")
     core, proof["core"] = pay_core.generate(root / "package", base / "package", True)
     source.expect("payment projection", proof["core"]["core"], CORE)
-    linked = (HERE / "PayLinked.lean.in").read_text(encoding="utf-8")
-    linked = linked.replace("@ENTRY@", entry).replace("@ITERATION@", iteration)
     machine, proof["execution"] = arm.batch_module("image", raw, "PayExecution.lean.in", entry, iteration)
     controls, proof["controls"] = arm.batch_module("pay", raw, "PayControls.lean.in")
     verify.check_driver(root, proof, out)

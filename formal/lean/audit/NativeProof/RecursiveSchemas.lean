@@ -5,7 +5,7 @@ import audit.NativeProof.DescentWalk
 `crates/ukehi/src/countdown/descent.rs`) over the term language below,
 including symbol interning, scoped guard facts, strict lets, quantifier and
 pattern scopes, and the call check for the scalar, quotient, interval and
-list-prefix measures. `recursive_schemas.py` matches the Rust text against
+list-prefix measures. `recursive_schemas.sh` matches the Rust text against
 the templates this model follows and generates the decision constants in
 `RecursiveSchemasSource`. The rest of production admission (`assess`) is not
 modelled here.

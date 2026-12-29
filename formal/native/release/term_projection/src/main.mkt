@@ -1,3 +1,10 @@
+mod cases;
+mod handoff;
+use handoff::capture;
+use handoff::observed;
+use handoff::stack;
+use handoff::controls;
+use std::bit_fields::relative;
 mod frame;
 use frame::frame_source;
 mod header;
@@ -16,6 +23,7 @@ use std::byte_fields::identifier;
 use std::byte_index::Key;
 use std::byte_index::sort_unique;
 use std::byte_index::lookup;
+use std::bytes::copy;
 use std::bytes::equal;
 use std::bytes::find;
 use std::decimal::parse_u64;
@@ -153,7 +161,26 @@ fn mark(d: &[u8], keys: &[Key], expression: &[u8], live: &mut [bool], before: us
     Some(true)
 }
 
+// Fixed signatures for the CRC and public reader projections. A literal
+// formatter declaration quantifies over every recorded input.
+const LITERAL: u8 = 3;
+const WRITER_REGISTERS: u8 = 4;
+const READER_REGISTERS: u8 = 5;
+const READER_RESULT: u8 = 6;
+const READER_CALLS: u8 = 7;
+
 fn allowed(name: &[u8], style: u8) -> bool {
+    if style == LITERAL { return true; }
+    if style == WRITER_REGISTERS {
+        return equal(&name, b"out") || equal(&name, b"align") || equal(&name, b"n") || equal(&name, b"layout");
+    }
+    if style == READER_REGISTERS || style == READER_RESULT || style == READER_CALLS {
+        return (style == READER_RESULT && equal(&name, b"result"))
+            || equal(&name, b"input") || equal(&name, b"schema") || equal(&name, b"capacity")
+            || equal(&name, b"schemaLen") || equal(&name, b"used") || equal(&name, b"align")
+            || equal(&name, b"tag") || equal(&name, b"layout") || equal(&name, b"size")
+            || equal(&name, b"checksum") || equal(&name, b"allPaddingZero") || equal(&name, b"actualCRC");
+    }
     if style == 0 { return equal(&name, b"a0") || equal(&name, b"a1"); }
     if style == 1 {
         return equal(&name, b"cap") || equal(&name, b"off")
@@ -178,12 +205,17 @@ fn dependencies(d: &[u8], program: &Program, roots: usize, style: u8) -> Option<
     if arity == 0 { return None; }
     for i in 0usize..arity {
         let name = text(&d, item(&d, roots, i))?;
-        match lookup(&d, &program.keys, &name) {
-            Some(k) => {
-                if k >= keep.len() { return None; }
-                keep[k] = true;
-            },
-            None => {},
+        if style >= LITERAL {
+            if name.len() == 0 { return None; }
+            mark(&d, &program.keys, &name, &mut keep, n)?;
+        } else {
+            match lookup(&d, &program.keys, &name) {
+                Some(k) => {
+                    if k >= keep.len() { return None; }
+                    keep[k] = true;
+                },
+                None => {},
+            }
         }
     }
     let mut i = n;
@@ -295,6 +327,7 @@ fn project(d: &[u8], program: &Program, which: usize, style: u8) -> Option<Proje
         let pos = program.terms[i].expression;
         if pos == 0 {
             if !allowed(&d[a..b], style) { return None; }
+            if style >= LITERAL { continue; }
             if space {
                 put(&mut args, b" ");
                 put(&mut params, b" ");
@@ -314,14 +347,19 @@ fn project(d: &[u8], program: &Program, which: usize, style: u8) -> Option<Proje
     }
     let arity = count(&d, roots)?;
     put(&mut body, b"  ");
-    if arity > 1 { put(&mut body, b"("); }
+    let registers = style == WRITER_REGISTERS || style == READER_REGISTERS;
+    if registers { put(&mut body, b"⟨"); }
+    else if arity > 1 { put(&mut body, b"("); }
     for i in 0usize..arity {
-        if i != 0 { put(&mut body, b","); }
+        if i > 1 && style == READER_RESULT { put(&mut body, b" ++ "); }
+        else if i > 0 && style == WRITER_REGISTERS { put(&mut body, b", "); }
+        else if i > 0 { put(&mut body, b","); }
         if style == 2 && arity > 1 { put(&mut body, b" "); }
         let value = text(&d, item(&d, roots, i))?;
         put(&mut body, &value);
     }
-    if arity > 1 { put(&mut body, b")"); }
+    if registers { put(&mut body, b"⟩"); }
+    else if arity > 1 { put(&mut body, b")"); }
     let arguments = finish(args)?;
     let declarations = finish(params)?;
     let bindings = finish(body)?;
@@ -685,12 +723,7 @@ fn calls(out: &mut Writer, d: &[u8]) -> Option<bool>
         let word = uint(&d, item(&d, code, i))?;
         if word / 67108864 != 37 { continue; }
         if i >= 16777216 { return None; }
-        let imm = word % 67108864;
-        let mut dest = pc + 4*(i as u64) + 4*imm;
-        if imm >= 33554432 {
-            if dest < 268435456 { return None; }
-            dest -= 268435456;
-        }
+        let dest = relative(pc + 4*(i as u64), word % 67108864, 26, 2)?;
         for k in 0usize..3 {
             if uint(&d, item(&d, targets, k))? == dest {
                 if found[k] { return None; }
@@ -763,10 +796,85 @@ fn success_inputs(out: &mut Writer, d: &[u8]) -> Option<bool>
     Some(true)
 }
 
+fn crc_source(d: &[u8], reader: bool) -> Option<Vec<u8>> uses alloc {
+    let program = index(&d)?;
+    let groups = array_offsets(&d, field(&d, 0, b"roots"))?;
+    if reader {
+        if groups.len() != 1 || count(&d, groups[0])? != 4 { return None; }
+        let handoff = project(&d, &program, 0, READER_REGISTERS)?;
+        return capture(&d, true, &handoff.body, b"");
+    }
+    if groups.len() != 2 || count(&d, groups[0])? != 3 || count(&d, groups[1])? != 1 { return None; }
+    let registers = project(&d, &program, 0, WRITER_REGISTERS)?;
+    let route = project(&d, &program, 1, 2)?;
+    capture(&d, false, &registers.body, &route.body)
+}
+
+fn open_source(d: &[u8], result_bytes: bool) -> Option<Vec<u8>> uses alloc {
+    let program = index(&d)?;
+    let groups = array_offsets(&d, field(&d, 0, b"roots"))?;
+    let n = if result_bytes { 4usize } else { 1usize };
+    if groups.len() != 1 || count(&d, groups[0])? != n { return None; }
+    let style = if result_bytes { READER_RESULT } else { READER_CALLS };
+    let output = project(&d, &program, 0, style)?;
+    observed(&d, result_bytes, &output.body)
+}
+
+fn crc_inputs(d: &[u8], reader: bool) -> Option<Vec<u8>> uses alloc {
+    let ids = field(&d, 0, b"ids");
+    let prior = field(&d, 0, b"prior");
+    let frame = field(&d, 0, b"frame");
+    if !matching(&d, ids, prior, reader) || !matching(&d, ids, frame, reader) { return None; }
+    let mut out = writer();
+    if reader {
+        let receipts = field(&d, prior, b"receipts");
+        if !same(&d, field(&d, receipts, b"native_frame"), field(&d, ids, b"native_frame")) { return None; }
+        put(&mut out, b"{\"entry\":\"frame::open_frame\",\"theorem\":\"Norito.Release.FrameOpen.physical\",");
+        put(&mut out, b"\"domain\":\"Valid Darwin slices and disjoint indirect result storage, with private stack and a normally returning physical read-only CRC run on the positive path.\",");
+        put(&mut out, b"\"result\":\"All 24 result bytes encode the unique signed Option. The theorem covers malformed headers, padding, size and checksum refusals, zero payload and positive payload, and preserves caller memory outside the return slot.\",");
+        put(&mut out, b"\"signed_headers_sha256\":");
+        token(&mut out, &d, field(&d, receipts, b"headers"))?;
+        put(&mut out, b",\"crc_caller_sha256\":");
+        token(&mut out, &d, field(&d, ids, b"native_frame"))?;
+        put(&mut out, b",\"core\":");
+        token(&mut out, &d, field(&d, ids, b"core"))?;
+        put(&mut out, b",\"ofuda\":");
+        token(&mut out, &d, field(&d, ids, b"ofuda"))?;
+    } else {
+        let signature = field(&d, prior, b"signed");
+        if !same(&d, field(&d, signature, b"checked_core_sha256"), field(&d, ids, b"core"))
+            || !same(&d, field(&d, prior, b"frame_receipt_sha256"), field(&d, ids, b"frame")) { return None; }
+        put(&mut out, b"{\"theorem\":\"Norito.Release.PreparedCrcCall.input\",\"signed\":");
+        token(&mut out, &d, signature)?;
+        put(&mut out, b",\"prepared_receipt_sha256\":");
+        token(&mut out, &d, field(&d, ids, b"prepared"))?;
+        put(&mut out, b",\"frame_receipt_sha256\":");
+        token(&mut out, &d, field(&d, ids, b"frame"))?;
+    }
+    put(&mut out, b",\"image_sha256\":");
+    token(&mut out, &d, field(&d, ids, b"image_sha256"))?;
+    put(&mut out, b"}");
+    finish(out)
+}
+
 fn generate(mode: &[u8], d: &[u8]) -> Option<Vec<u8>>
     uses alloc
 {
     let mut out = writer();
+    if equal(&mode, b"bindings") {
+        let program = index(&d)?;
+        let p = project(&d, &program, 0, LITERAL)?;
+        return copy(&p.body);
+    }
+    if equal(&mode, b"crc-writer") { return crc_source(&d, false); }
+    if equal(&mode, b"crc-reader") { return crc_source(&d, true); }
+    if equal(&mode, b"crc-inputs") { return crc_inputs(&d, false); }
+    if equal(&mode, b"open-inputs") { return crc_inputs(&d, true); }
+    if equal(&mode, b"open-result") { return open_source(&d, true); }
+    if equal(&mode, b"open-calls") { return open_source(&d, false); }
+    if equal(&mode, b"open-stack") { return stack(&d); }
+    if equal(&mode, b"crc-controls") { return controls(&d, false); }
+    if equal(&mode, b"crc-rejections") { return controls(&d, true); }
     if equal(&mode, b"header-frame") { return header_source(&d,false,false,true); }
     if equal(&mode, b"header-progress") { return progress(&d); }
     if equal(&mode, b"header-stores") { return inventory(&d); }
@@ -807,6 +915,27 @@ fn run() -> Option<Vec<u8>>
     let mut mode = [0u8;32];
     let n = os_arg(1, &mut mode);
     let mut extra = [0u8;1];
+    if n == 9 && equal(&mode[0..9],b"formatter") {
+        let last = os_arg(7,&mut extra);
+        if last != -2 { return None; }
+        let raw = input(2)?;
+        let data = std::json_order::sorted_utf8(&raw)?;
+        let doc = cases::expressions(&data)?;
+        let program = index(&doc)?;
+        let mut bodies: Vec<Vec<u8>> = vec_new();
+        for i in 0usize..28 {
+            let p = project(&doc,&program,i,LITERAL)?;
+            let room = vec_try_reserve(&mut bodies,1);
+            if !room { return None; }
+            let body = copy(&p.body)?;
+            vec_push(&mut bodies,body);
+        }
+        let template = input(3)?;
+        let capacity = input(4)?;
+        let partition = input(5)?;
+        let audit = input(6)?;
+        return cases::module_source(&doc,&bodies,&template,&capacity,&partition,&audit);
+    }
     let more = os_arg(3, &mut extra);
     if n <= 0 || more != -2 { return None; }
     let raw = input(2)?;

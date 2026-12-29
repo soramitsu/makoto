@@ -1,0 +1,200 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::decimal::parse_u64;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::string;
+
+struct Argument {
+    scalar: bool,
+    output: bool,
+    id: u64,
+    width: u64,
+    data: Vec<u8>,
+}
+
+fn fixed(text: &[u8]) -> Option<u64> {
+    if text.len() <= 7 || !starts_with(&text,b".fixed ") { return None; }
+    parse_u64(&text[7..text.len()])
+}
+
+pub fn limit(window: &[u8], start: u64, count: u64, width: u64) -> Option<u64> {
+    let mut end = 0u64;
+    if equal(&window,b".offset") {
+        if count > u64::MAX-start { return None; }
+        end = start + count;
+    } else if equal(&window,b".count") { end = count; }
+    else if equal(&window,b".all") { end = width; }
+    else if equal(&window,b".stat") { end = 64; }
+    else if equal(&window,b".seal") {
+        if count > u64::MAX-16 { return None; }
+        end = count + 16;
+    } else if equal(&window,b".decrypt") {
+        if count < 16 { return None; }
+        end = count - 16;
+    } else if !equal(&window,b".absent") { end = fixed(&window)?; }
+    if start > end || end > width { return None; }
+    Some(end)
+}
+
+fn status(text: &[u8]) -> Option<u64> {
+    if starts_with(&text,b".fixed ") { return fixed(&text); }
+    if equal(&text,b".positive") || equal(&text,b".port") || equal(&text,b".der") { return Some(1); }
+    if equal(&text,b".signal") { return Some(2); }
+    Some(0)
+}
+
+fn constant(d: &[u8], index: usize) -> Option<Vec<u8>> uses alloc {
+    let entry = item(&d,field(&d,0,b"consts"),index);
+    let kind = field(&d,field(&d,entry,b"value"),b"kind");
+    let terms = array_offsets(&d,field(&d,kind,b"Array"))?;
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..terms.len() {
+        if i >= terms.len() { return None; }
+        let literal = field(&d,field(&d,terms[i],b"kind"),b"Int");
+        let text = string(&d,literal)?;
+        let n = parse_u64(&text)?;
+        if n > 255 { return None; }
+        let room = vec_try_reserve(&mut out,1);
+        if !room { return None; }
+        vec_push(&mut out,n as u8);
+    }
+    Some(out)
+}
+
+fn argument(d: &[u8], locals: usize, arg: usize) -> Option<Argument> uses alloc {
+    let mut a = Argument { scalar:false, output:false, id:0, width:0, data:vec_new() };
+    let operand = field(&d,arg,b"Value");
+    if operand < d.len() {
+        a.scalar = true;
+        let slot = field(&d,operand,b"Copy");
+        if slot < d.len() {
+            let j = unsigned(&d,slot)?;
+            let ty = field(&d,item(&d,locals,j as usize),b"ty");
+            if ty >= d.len() { return None; }
+            a.data = if is_value(&d,ty,b"{\"Int\":\"I64\"}") { std::bytes::copy(b"17")? }
+                else { std::bytes::copy(b"1")? };
+        } else {
+            // Preserve the complete decimal literal, including U64::MAX.
+            let n = field(&d,field(&d,operand,b"Const"),b"Int");
+            let text = string(&d,field(&d,n,b"value"))?;
+            let _value = std::decimal::canonical_i128(&text)?;
+            a.data = text;
+        }
+        return Some(a);
+    }
+    let c = field(&d,arg,b"Const");
+    if c < d.len() {
+        let id = unsigned(&d,c)?;
+        a.data = constant(&d,id as usize)?;
+        return Some(a);
+    }
+    let dst = field(&d,arg,b"Mut");
+    a.output = dst < d.len();
+    let place = if a.output { dst } else { field(&d,arg,b"Shared") };
+    let j = unsigned(&d,field(&d,place,b"local"))?;
+    let ty = field(&d,item(&d,locals,j as usize),b"ty");
+    if ty >= d.len() { return None; }
+    let arr = field(&d,ty,b"Array");
+    let n = if arr < d.len() { unsigned(&d,item(&d,arr,1))? } else { 128u64 };
+    a.id = j;
+    a.width = n;
+    if a.output { return Some(a); }
+    let projection = array_offsets(&d,field(&d,place,b"proj"))?;
+    let start = if projection.len() == 0 { 0u64 } else { 1u64 };
+    let end = if start == 1 && n > 4 { 4u64 } else { n };
+    if start > end { return Some(a); }
+    if end > 67108864 { return None; }
+    for i in start..end {
+        let room = vec_try_reserve(&mut a.data,1);
+        if !room { return None; }
+        vec_push(&mut a.data,((i + j%251)%251) as u8);
+    }
+    Some(a)
+}
+
+fn value(args: &[Argument], i: usize) -> Option<u64> {
+    if i >= args.len() || !args[i].scalar { return None; }
+    parse_u64(&args[i].data)
+}
+
+fn show(out: &mut Writer, a: &Argument, prefix: u64) uses alloc {
+    if a.scalar {
+        put(&mut out,b"v");
+        put(&mut out,&a.data);
+    } else if a.output {
+        put(&mut out,b"w");
+        number(&mut out,a.id);
+        put(&mut out,b".");
+        number(&mut out,a.width);
+    } else {
+        put(&mut out,b"b");
+        for i in 0usize..a.data.len() {
+            if i as u64 >= prefix { break; }
+            if i != 0 { put(&mut out,b","); }
+            number(&mut out,a.data[i] as u64);
+        }
+    }
+}
+
+fn arguments(out: &mut Writer, args: &[Argument], observation: bool) -> Option<()> uses alloc {
+    let mut comma = false;
+    for i in 0usize..args.len() {
+        if observation && args[i].output { continue; }
+        if comma { put(&mut out,b";"); }
+        comma = true;
+        let mut prefix = u64::MAX;
+        if observation && !args[i].scalar && i+1 < args.len() && args[i+1].scalar {
+            prefix = value(&args,i+1)?;
+        }
+        show(&mut out,&args[i],prefix);
+    }
+    Some(())
+}
+
+pub fn reply(doc: &[u8], locals: usize, call: usize, op: &Shape) -> Option<Vec<u8>> {
+    if locals >= doc.len() || call >= doc.len() { return None; }
+    let positions = array_offsets(&doc,field(&doc,call,b"args"))?;
+    let mut args: Vec<Argument> = vec_new();
+    let mut width = 0u64;
+    for i in 0usize..positions.len() {
+        if i >= positions.len() { return None; }
+        let a = argument(&doc,locals,positions[i])?;
+        if a.output { width = a.width; }
+        let room = vec_try_reserve(&mut args,1);
+        if !room { return None; }
+        vec_push(&mut args,a);
+    }
+    let start = if equal(&op.window,b".offset") { value(&args,2)? } else { 0u64 };
+    let tagged = equal(&op.window,b".seal") || equal(&op.window,b".decrypt");
+    let mut count = 0u64;
+    if equal(&op.status,b".count") { count = value(&args,3)?; }
+    else if equal(&op.tag,b"Random") { count = value(&args,1)?; }
+    else if tagged { count = value(&args,5)?; }
+    let end = limit(&op.window,start,count,width)?;
+    let z = status(&op.status)?;
+    let mut out = writer();
+    number(&mut out,start);
+    put(&mut out,b" ");
+    number(&mut out,count);
+    put(&mut out,b" ");
+    number(&mut out,start);
+    put(&mut out,b" ");
+    number(&mut out,end);
+    put(&mut out,b" ");
+    number(&mut out,z);
+    put(&mut out,b" [");
+    arguments(&mut out,&args,false)?;
+    put(&mut out,b"] [");
+    if tagged || starts_with(&op.window,b".fixed ") { arguments(&mut out,&args,true)?; }
+    put(&mut out,b"]");
+    finish(out)
+}

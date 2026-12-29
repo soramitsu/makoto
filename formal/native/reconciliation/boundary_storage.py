@@ -7,6 +7,8 @@ the Rust ABI, receipt initialization and memory separation remain assumptions.
 Push growth is checked only through the call targets. It is unreachable given
 the established spare capacity before each push.
 """
+from copy import copy
+import json
 import struct
 
 if __package__:
@@ -328,63 +330,68 @@ def _lazy_bindings(image):
     raise ValueError("missing storage binding table")
 
 
-def _binder(image):
+CHECKER = "reconciliation/boundary_bindings"
+
+
+def _check(mode, metadata, *payloads):
+    data = json.dumps(metadata, separators=(",", ":"), allow_nan=False).encode("ascii")
+    raw = code.arm.run_checker(CHECKER, [mode], [data, *payloads])
+    return json.loads(raw)
+
+
+def _binder(image, *, controls=False):
     """Bind the common lazy resolver, up to its external indirect jump."""
     section = image._section("__TEXT", "__stub_helper")
-    require(section.backed and section.addr == 0x10003e6b4 and section.size == 864,
-            "wrong storage resolver extent")
-    require(image.dylibs == ["/usr/lib/libSystem.B.dylib"] and
-            image.bind_names.get(0x100052470) == ("dyld_stub_binder", 1, 0),
-            "wrong storage resolver binding")
-    words = list(struct.unpack("<6I", image.read(section.addr, 24)))
-
-    def read(candidate):
-        r = code._Reader(section.addr, candidate)
-        r.page(17, 0x100054be8)
-        r.need(_add(17, 17, 0xbe8), 0xa9bf47f0)
-        r.page(16, 0x100052470)
-        r.need(_mem(16, 16, 0x470), 0xd61f0200)
-        r.done()
-
-    return {"start": section.addr, "words": words}, code._changes(words, read)
+    words = list(struct.unpack("<6I", image.read(0x10003e6b4, 24)))
+    metadata = {
+        "start": section.addr, "backed": section.backed, "size": section.size,
+        "binding": image.bind_names.get(0x100052470), "libraries": image.dylibs, "words": words,
+    }
+    count = _check("resolver-controls" if controls else "resolver", metadata)
+    return {"start": section.addr, "words": words}, count
 
 
-def _import(image, name, start, slot, table, resolver):
+def _import(image, name, start, slot, table, resolver, *, controls=False):
     section = image._section("__TEXT", "__stubs")
-    require(section.backed and section.addr <= start and start + 12 <= section.addr + section.size
-            and (start - section.addr) % 12 == 0, "bad storage stub location")
     pointers = image._section("__DATA", "__la_symbol_ptr")
-    offset = slot - pointers.addr
-    require(pointers.backed and 0 <= offset <= pointers.size - 8 and
-            image.segments[3][:2] == ("__DATA", pointers.addr) and
-            start - section.addr == 12 * (offset // 8), "wrong lazy pointer layout")
-    require(slot in image.patches and slot in image.bindings and slot in image.rebases
-            and image.bind_names.get(slot) == (name, 1, 0), "wrong storage import " + name)
-    # Initially each lazy pointer is rebased to its own helper. LDR W16
-    # picks up a table offset, then B reaches the common binder above.
-    helper, = struct.unpack_from("<Q", image.data, pointers.offset + offset)
-    require(helper == resolver + 24 + start - section.addr, "wrong initial lazy pointer")
+    metadata = {
+        "name": name, "start": start, "slot": slot, "resolver": resolver,
+        "stubs": [section.addr, section.size, section.backed],
+        "pointers": [pointers.addr, pointers.size, pointers.backed, pointers.offset],
+        "segment": image.segments[3][:2], "patch": slot in image.patches,
+        "bound": slot in image.bindings, "rebased": slot in image.rebases,
+        "binding": image.bind_names.get(slot),
+    }
+    # The native layout check validates the initial pointer before using
+    # its value to select any bytes from the immutable text segment.
+    helper = _check("helper", metadata, image.data)
     words = list(struct.unpack("<3I", image.read(start, 12)))
     words.extend(struct.unpack("<3I", image.read(helper, 12)))
-    # SET_SEGMENT_AND_OFFSET_ULEB (segment 3, two-byte offset),
-    # SET_DYLIB_ORDINAL_IMM 1, SET_SYMBOL, DO_BIND, DONE.
-    require(128 <= offset < 16384, "unexpected storage binding offset")
-    binding = bytes((0x73, 0x80 | (offset & 127), offset >> 7, 0x11, 0x40))
-    binding += name.encode("ascii") + b"\0\x90\0"
-
-    def read(candidate):
-        r = code._Reader(start, candidate[:3])
-        r.page(16, slot)
-        r.need(_mem(16, 16, slot & 4095), 0xd61f0200)
-        r.done()
-        r = code._Reader(helper, candidate[3:])
-        r.need(0x18000050)
-        r.jump(resolver, 0x14000000)
-        require(table.startswith(binding, r.word()), "wrong lazy binding " + name)
-        r.done()
-
+    metadata.update(words=words, helper=helper)
+    count = _check("stub-controls" if controls else "stub", metadata, table)
     return {"start": start, "slot": slot, "words": words[:3], "helper": helper,
-            "helper_words": words[3:5], "binding_offset": words[5]}, code._changes(words, read)
+            "helper_words": words[3:5], "binding_offset": words[5]}, count
+
+
+def import_controls(program):
+    """Exercise import metadata and the independent function fixup check."""
+    image = code.arm.Image(program)
+    table = _lazy_bindings(image)
+    binder, count = _binder(image, controls=True)
+    for name, (target, slot) in IMPORTS.items():
+        _, changes = _import(image, name, target, slot, table, binder["start"], controls=True)
+        count += changes
+    for entry, suffix, _ in FUNCTIONS.values():
+        bad = copy(image)
+        bad.patches = set(image.patches) | {entry}
+        try:
+            code._code(bad, suffix)
+        except ValueError as exc:
+            require("fixup in function" in str(exc), f"unexpected failure for fixup in function: {exc}")
+        else:
+            raise ValueError("accepted a change to fixup in function")
+        count += 1
+    return count
 
 
 def check(image):

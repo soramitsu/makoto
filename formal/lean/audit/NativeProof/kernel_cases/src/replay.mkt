@@ -1,0 +1,269 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::number128;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::json::field;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::boolean;
+use std::byte_fields::line;
+
+fn natural(d: &[u8], name: &[u8]) -> Option<u64> uses alloc {
+    unsigned(&d,field(&d,0,&name))
+}
+
+fn flag(out: &mut Writer, value: bool) uses alloc {
+    if value { put(&mut out,b"true"); } else { put(&mut out,b"false"); }
+}
+
+fn list(out: &mut Writer, d: &[u8], name: &[u8], reverse: bool) -> Option<()> uses alloc {
+    let offsets = array_offsets(&d,field(&d,0,&name))?;
+    put(&mut out,b"[");
+    for i in 0usize..offsets.len() {
+        if i >= offsets.len() { return None; }
+        let j = if reverse { offsets.len()-1-i } else { i };
+        if j >= offsets.len() { return None; }
+        if i != 0 { put(&mut out,b", "); }
+        number(&mut out,unsigned(&d,offsets[j])?);
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn words(out: &mut Writer, d: &[u8], name: &[u8]) -> Option<()> uses alloc {
+    put(&mut out,b"(.words ");
+    list(&mut out,&d,&name,false)?;
+    put(&mut out,b")");
+    Some(())
+}
+
+fn scalar(out: &mut Writer, n: u64, typed: bool, size: bool) uses alloc {
+    if !typed { put(&mut out,b", (.word "); }
+    else if size { put(&mut out,b", (.number .size "); }
+    else { put(&mut out,b", (.number .word "); }
+    number(&mut out,n);
+    put(&mut out,b")");
+}
+
+// The runtime invocation keeps the word and machine-size tags. Its
+// projection to CoreExec retains the numeric arguments only.
+fn invocation(out: &mut Writer, id: u64, op: &[u8], d: &[u8], typed: bool) -> Option<()> uses alloc {
+    number(&mut out,id);
+    put(&mut out,b" [");
+    if equal(&op,b"contradiction") {
+        words(&mut out,&d,b"cells")?;
+        put(&mut out,b", ");
+        words(&mut out,&d,b"weights")?;
+        scalar(&mut out,natural(&d,b"columns")?,typed,true);
+        put(&mut out,b"] none");
+    } else if equal(&op,b"greater") {
+        words(&mut out,&d,b"left")?;
+        put(&mut out,b", ");
+        words(&mut out,&d,b"right")?;
+        put(&mut out,b"] none");
+    } else {
+        words(&mut out,&d,b"digits")?;
+        if equal(&op,b"add_at") {
+            scalar(&mut out,natural(&d,b"offset")?,typed,true);
+            scalar(&mut out,natural(&d,b"value")?,typed,false);
+        } else if equal(&op,b"add_product") {
+            scalar(&mut out,natural(&d,b"lo")?,typed,false);
+            scalar(&mut out,natural(&d,b"hi")?,typed,false);
+            scalar(&mut out,natural(&d,b"weight")?,typed,false);
+        } else { return None; }
+        put(&mut out,b"] (some 0)");
+    }
+    Some(())
+}
+
+fn referent(out: &mut Writer, report: &[u8], mutable_digits: bool) -> Option<()> uses alloc {
+    if mutable_digits {
+        put(&mut out,b"some ");
+        words(&mut out,&report,b"digits")?;
+    } else {
+        if !is_value(&report,field(&report,0,b"digits"),b"null") { return None; }
+        put(&mut out,b"none");
+    }
+    Some(())
+}
+
+fn reference(out: &mut Writer, op: &[u8], d: &[u8], model: &[u8], report: &[u8], ok: bool)
+    -> Option<()> uses alloc
+{
+    put(&mut out,b"(");
+    if equal(&op,b"contradiction") {
+        if model.len() == 0 { return None; }
+        put(&mut out,&model);
+    } else if equal(&op,b"greater") {
+        put(&mut out,b"greater ");
+        list(&mut out,&d,b"left",true)?;
+        put(&mut out,b" ");
+        list(&mut out,&d,b"right",true)?;
+    } else {
+        if equal(&op,b"add_at") {
+            put(&mut out,b"addAt ");
+            list(&mut out,&d,b"digits",false)?;
+            put(&mut out,b" ");
+            number(&mut out,natural(&d,b"offset")?);
+            put(&mut out,b" ");
+            number(&mut out,natural(&d,b"value")?);
+        } else {
+            put(&mut out,b"applyTerms ");
+            list(&mut out,&d,b"digits",false)?;
+            put(&mut out,b" (productTerms ");
+            number(&mut out,natural(&d,b"lo")?);
+            put(&mut out,b" ");
+            number(&mut out,natural(&d,b"hi")?);
+            put(&mut out,b" ");
+            number(&mut out,natural(&d,b"weight")?);
+            put(&mut out,b")");
+        }
+        put(&mut out,b") = ");
+        if ok {
+            put(&mut out,b"some ");
+            list(&mut out,&report,b"digits",false)?;
+        } else { put(&mut out,b"none"); }
+        return Some(());
+    }
+    put(&mut out,b") = ");
+    flag(&mut out,ok);
+    Some(())
+}
+
+fn start(out: &mut Writer, n: usize) uses alloc {
+    put(&mut out,b"\ntheorem case");
+    number(&mut out,n as u64);
+    put(&mut out,b" : ");
+}
+
+fn close(out: &mut Writer, n: usize) uses alloc {
+    put(&mut out,b" := by decide +kernel\nrun_cmd checkNativeProofAxioms \x60case");
+    number(&mut out,n as u64);
+}
+
+fn runtime(out: &mut Writer, steps: u64, depth_limit: bool, gas: u64, typed: &[u8]) uses alloc {
+    put(&mut out,b"RuntimeMachine.invoke actualTyped ");
+    number128(&mut out,(steps as u128)*2+4);
+    if depth_limit { put(&mut out,b" 1 "); } else { put(&mut out,b" RuntimeEntry.maxDepth "); }
+    number(&mut out,gas);
+    put(&mut out,b" ");
+    put(&mut out,&typed);
+    put(&mut out,b" = ");
+}
+
+fn assertions(out: &mut Writer, limits: &mut Writer, first: usize, ids: &[u8],
+    d: &[u8], model: &[u8], report: &[u8]) -> Option<usize> uses alloc
+{
+    if first > 10000000 { return None; }
+    let op = std::json_value::string(&d,field(&d,0,b"op"))?;
+    let id = natural(&ids,&op)?;
+    let ok = boolean(&report,field(&report,0,b"ok"))?;
+    let steps = natural(&report,b"steps")?;
+    let changed = equal(&op,b"add_at") || equal(&op,b"add_product");
+    let matrix = equal(&op,b"contradiction");
+    start(&mut out,first);
+    if matrix { put(&mut out,b"observe actual 8192 "); } else { put(&mut out,b"observe actual 4096 "); }
+    invocation(&mut out,id,&op,&d,false)?;
+    put(&mut out,b" = some (.flag ");
+    flag(&mut out,ok);
+    put(&mut out,b", ");
+    referent(&mut out,&report,changed)?;
+    put(&mut out,b")");
+    close(&mut out,first);
+    start(&mut out,first+1);
+    reference(&mut out,&op,&d,&model,&report,ok)?;
+    close(&mut out,first+1);
+
+    let mut call = writer();
+    invocation(&mut call,id,&op,&d,true)?;
+    let typed = finish(call)?;
+    start(&mut out,first+2);
+    runtime(&mut out,steps,false,steps,&typed);
+    put(&mut out,b"some \xe2\x9f\xa8");
+    flag(&mut out,ok);
+    put(&mut out,b", ");
+    referent(&mut out,&report,changed)?;
+    put(&mut out,b", ");
+    number(&mut out,steps);
+    put(&mut out,b"\xe2\x9f\xa9");
+    close(&mut out,first+2);
+
+    // One fewer step must reject the unit matrix. One frame cannot
+    // accommodate the product's nested call to add_at.
+    let gas = matrix && is_value(&d,field(&d,0,b"cells"),b"[1,1,0]") &&
+        is_value(&d,field(&d,0,b"columns"),b"1") && is_value(&d,field(&d,0,b"weights"),b"[1]");
+    let depth = equal(&op,b"add_product") && is_value(&d,field(&d,0,b"lo"),b"1") &&
+        is_value(&d,field(&d,0,b"weight"),b"1") && is_value(&d,field(&d,0,b"digits"),b"[0,0,0,0,0,0,0]");
+    if !gas && !depth { return Some(first+3); }
+    if steps == 0 { return None; }
+    start(&mut out,first+3);
+    if depth {
+        put(&mut limits,b"depth 1 ");
+        runtime(&mut out,steps,true,steps,&typed);
+    } else {
+        put(&mut limits,b"steps ");
+        number(&mut limits,steps-1);
+        put(&mut limits,b" ");
+        runtime(&mut out,steps,false,steps-1,&typed);
+    }
+    put(&mut limits,&d);
+    put(&mut limits,b"\n");
+    put(&mut out,b"none");
+    close(&mut out,first+3);
+    Some(first+4)
+}
+
+fn compact(raw: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let d = std::json_text::compact(&raw)?;
+    if !std::json_object::unique_names(&d) { return None; }
+    Some(d)
+}
+
+pub fn check(plan: &[u8], responses: &[u8], ids: &[u8]) -> Option<Replay> {
+    let mut cursor = 0usize;
+    let mut answer = 0usize;
+    let mut count = 0usize;
+    let mut index = 0usize;
+    let mut out = writer();
+    let mut limits = writer();
+    while cursor < plan.len()
+        invariant count <= cursor
+        decreases plan.len()-cursor
+    {
+        let req = line(&plan,cursor)?;
+        let model = line(&plan,req.next)?;
+        let reply = line(&responses,answer)?;
+        let d = compact(&plan[req.start..req.end])?;
+        let report = compact(&responses[reply.start..reply.end])?;
+        index = assertions(&mut out,&mut limits,index,&ids,&d,&plan[model.start..model.end],&report)?;
+        cursor = model.next;
+        answer = reply.next;
+        count = count+1;
+    }
+    if count == 0 || answer != responses.len() { return None; }
+    Some(Replay { proofs:finish(out)?, limits:finish(limits)?, count:count })
+}
+
+pub fn widths(ids: &[u8]) -> Option<Vec<u8>> {
+    if ids.len() == 0 { return None; }
+    let id = natural(&ids,b"contradiction")?;
+    let mut out = writer();
+    for i in 0usize..2 {
+        let width = if i == 0 { 62usize } else { 64usize };
+        put(&mut out,b"\n#eval show IO Unit from do\n  unless decide (observe actual 8192 ");
+        number(&mut out,id);
+        put(&mut out,b" [(.words [1, 1, 0");
+        for j in 0usize..width { put(&mut out,b", 0, 0, 0"); }
+        put(&mut out,b"]), (.words [1]), (.word ");
+        number(&mut out,(width+1) as u64);
+        put(&mut out,b")] none = some (.flag true, none)) do\n    throw (IO.userError \"direct closure failed at ");
+        number(&mut out,width as u64);
+        put(&mut out,b" projected variables\")\n");
+    }
+    finish(out)
+}
+

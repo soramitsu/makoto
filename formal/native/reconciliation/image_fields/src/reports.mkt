@@ -1,0 +1,108 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::sha256::hex;
+use std::bytes::equal;
+
+pub fn authentic(pins: &[u8]) -> bool {
+    if pins.len() != 1040 { return false; }
+    let hash = hex(&pins);
+    equal(&hash,b"3c08989deb3d0c824d2c76f4cae984056101023723fde0f916cd6ee3dc7a8ed9")
+}
+
+fn signature_fields(out: &mut Writer, hash: &[u8], limit: usize) uses alloc {
+    put(&mut out,b"\"code_directory_sha256\":\"");
+    put(&mut out,&hash);
+    put(&mut out,b"\",\"signed_bytes\":");
+    number(&mut out,limit as u64);
+    put(&mut out,b",\"signed_pages\":");
+    let tail = if limit%4096 == 0 { 0u64 } else { 1u64 };
+    number(&mut out,(limit/4096) as u64+tail);
+}
+
+fn complete(out: Writer) -> Result<Vec<u8>,Failure> uses alloc {
+    match finish(out) {
+        Some(bytes) => Ok(bytes),
+        None => Err(Failure::Storage),
+    }
+}
+
+pub fn chain_image(data: &[u8]) -> Result<Vec<u8>,Failure> {
+    let directory = chain::verify(&data)?;
+    let bytes = print_chain(&data,&directory)?;
+    Ok(bytes)
+}
+
+fn print_chain(data: &[u8], directory: &[u8]) -> Result<Vec<u8>,Failure> uses alloc
+    requires data.len() >= 4312
+{
+    let hash = hex(&data);
+    let mut out = writer();
+    put(&mut out,b"{\"image_sha256\":\"");
+    put(&mut out,&hash);
+    put(&mut out,b"\",\"image_bytes\":");
+    number(&mut out,data.len() as u64);
+    // The structural profile requires each exact count. Rebased lazy
+    // locations are counted only once in the union of written slots.
+    put(&mut out,b",\"functions\":562,\"imports\":74,\"sections\":16,");
+    put(&mut out,b"\"fixups\":{\"rebases\":636,\"eager\":6,\"lazy\":72,\"distinct_slots\":642},");
+    signature_fields(&mut out,&directory,data.len()-4312);
+    put(&mut out,b"}");
+    complete(out)
+}
+
+pub fn slice_image(data: &[u8]) -> Result<Vec<u8>,Failure> {
+    layout::slice(&data)?;
+    let directory = signature::check(&data,441328,238536)?;
+    let bytes = print_slice(&data,&directory)?;
+    Ok(bytes)
+}
+
+fn print_slice(data: &[u8], directory: &[u8]) -> Result<Vec<u8>,Failure> uses alloc
+{
+    let hash = hex(&data);
+    let mut out = writer();
+    put(&mut out,b"{\"image_sha256\":\"");
+    put(&mut out,&hash);
+    put(&mut out,b"\",");
+    signature_fields(&mut out,&directory,441328);
+    put(&mut out,b"}");
+    complete(out)
+}
+
+pub fn signed_pages(data: &[u8], limit: usize, executable: u64) -> Result<Vec<u8>,Failure> {
+    let directory = signature::check(&data,limit,executable)?;
+    let bytes = print_signature(&directory,limit)?;
+    Ok(bytes)
+}
+
+fn print_signature(directory: &[u8], limit: usize) -> Result<Vec<u8>,Failure> uses alloc
+{
+    let mut out = writer();
+    put(&mut out,b"{");
+    signature_fields(&mut out,&directory,limit);
+    put(&mut out,b"}");
+    complete(out)
+}
+
+pub fn linked_module(source: &[u8], data: &[u8], closure: &[u8], adapter: &[u8], batch: &[u8])
+    -> Result<Vec<u8>,Failure>
+{
+    let pages = lean::check(&source,&data,&closure,&adapter,&batch)?;
+    let bytes = print_module(&source,pages)?;
+    Ok(bytes)
+}
+
+fn print_module(source: &[u8], pages: usize) -> Result<Vec<u8>,Failure> uses alloc
+{
+    let hash = hex(&source);
+    let mut out = writer();
+    put(&mut out,b"{\"literal_pages\":");
+    number(&mut out,pages as u64);
+    put(&mut out,b",\"module_sha256\":\"");
+    put(&mut out,&hash);
+    put(&mut out,b"\"}");
+    complete(out)
+}

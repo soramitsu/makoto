@@ -13,21 +13,26 @@ import os
 from pathlib import Path
 import stat
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 
 if __package__:
-    from . import heap_certificate, path_evidence, retail_seed_audit, sail_heap, step_capture
+    from . import heap_certificate, path_evidence, retail_seed_audit, sail_heap, vector_continuous as continuous
 else:
     import heap_certificate
     import path_evidence
     import retail_seed_audit
     import sail_heap
-    import step_capture
+    import vector_continuous as continuous
 
-continuous = step_capture.continuous
 split = continuous.split
 check, digest, write = continuous.check, continuous.digest, continuous.write
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+from core_binding import encoded, run_checker
+sys.path.pop(0)
+
+CHECKER = "reconciliation/step_controls"
 BOOT = "eeeacff2fd1bbebe83e5f15a0f6f00f34b95dbe00135defb48bd09dc9ad45dec"
 LIMITS = {"opening.bin": 50542544, "steps.log": 4096, "control.bin": 712,
           "heap.bin": 64 << 20, "heap-counts.bin": 96, "instructions.bin": 2 << 30}
@@ -122,16 +127,12 @@ def freeze(run, out):
 
 
 def history(run):
-    raw = bytearray()
-    for i in range(split.N):
-        state, pc, _ = split.read_segment(run/str(i))
-        count = int.from_bytes(state[8:16], "little")
-        check(len(state) >= 4992 and count and count*4 == len(pc), "invalid replay boundary")
-        raw.extend(state[8:16])
-        raw.extend(pc)
-        raw.extend(state[16:4992])
-    check(len(raw) == continuous.STEPS*4 + 4984*split.N, "wrong history size")
-    return raw
+    def records():
+        for i in range(split.N):
+            state, pc, _ = split.read_segment(run/str(i))
+            yield state
+            yield pc
+    return run_checker(CHECKER, ["history"], records())
 
 
 def proof_inputs(run):
@@ -170,83 +171,46 @@ def native(prog, run, temp, request, expected):
     output = temp/"result"
     call = subprocess.run([prog, temp/"boot", stream, temp/"schedule", output], check=True,
                           stdout=subprocess.PIPE, text=True)
-    pc, reads, writes, walks, changes, size = map(int, call.stdout.split())
-    check((pc, reads, writes, walks) == (0x340000000, 50923864, 418392, 217952040)
-          and 0 < changes <= 97*continuous.STEPS and size == stream.stat().st_size,
-          "wrong step totals")
     result = path_evidence.read_regular(output, 96, "missing execution output")
-    check(len(result) == 96 and result.hex() == expected, "wrong publication")
-    return dict(steps=continuous.STEPS, pc=pc, fetches=continuous.STEPS*4, reads=reads,
-                writes=writes, table_bytes=walks, changed_slots=changes, result=expected,
-                schedule_sha256=digest(packet), instruction_bytes=size)
+    return json.loads(run_checker(CHECKER, ["publication"], [
+        call.stdout.encode(), str(stream.stat().st_size).encode(), result, expected.encode(), packet]))
 
 
 def corruptions(prefix):
-    """Return a small, damaged prefix and its exact expected failure site."""
-    records = []
-    start = 0
-    while start+16 <= len(prefix):
-        tags, data, direction, count = prefix[start+12:start+16]
-        reg = start+16+tags+data*9
-        end = reg+9*count
-        if end > len(prefix):
-            break
-        records.append((start, start+16+tags, data, direction, reg, count, end))
-        start = end
+    """Decode the Makoto proposals in instruction order."""
+    proposals = run_checker(CHECKER, ["damaged"], [prefix])
     cases = {}
-
-    def change(label, index, offset, reason):
-        end = records[index][-1]
-        check(records[index][0] <= offset < end, "mutation outside record")
-        buf = bytearray(prefix[:end])
-        buf[offset] ^= 1
-        cases[label] = (buf, index, reason)
-
-    check(len(records) >= 100, "missing record prefix")
-    for name, offset, reason in (("next", 0, "next PC"), ("word", 8, "fetched word"),
-                                 ("root", 16, "byte events"), ("fetch", 24, "byte events"),
-                                 ("register", 29, "register delta")):
-        change(name, 0, offset, reason)
-    for j, (p, first, size, writing, pos, count, end) in enumerate(records):
-        if size:
-            label = "write" if writing else "read"
-            if label not in cases:
-                change(label, j, first+8, "byte events")
-                change(label+"_address", j, first, "byte events")
-                change(label+"_direction", j, p+14, "byte events")
-                change(label+"_walk", j, p+28, "byte events")
-                change(label+"_order", j, first-1, "byte events")
-        if count >= 2 and "duplicate" not in cases:
-            buf = bytearray(prefix[:end])
-            buf[pos+9] = buf[pos]
-            cases["duplicate"] = buf, j, "register delta"
-            buf = bytearray(prefix[:end-9])
-            buf[p+15] -= 1
-            cases["omitted"] = buf, j, "register delta"
-            cases["short"] = prefix[:end-1], j, "bad record bounds"
-        for k in range(pos, end, 9):
-            slot = prefix[k]
-            label = "flags" if slot == 32 else "high" if slot >= 34 and slot % 2 == 0 else None
-            if label and label not in cases:
-                change(label, j, k+8, "register delta")
-    check(len(cases) == 20, "incomplete mutation coverage")
+    for line in proposals.decode("ascii").splitlines():
+        label, index, reason, payload = line.split("\t")
+        cases[label] = bytes.fromhex(payload), int(index), reason
     return cases
 
 
 def mutations(prog, run, temp):
     with (run/"instructions.bin").open("rb") as stream:
-        cases = corruptions(stream.read(1 << 16))
+        prefix = stream.read(1 << 16)
     damaged = temp/"damaged"
     result = temp/"should-not-publish"
-    rejected = {}
-    for label, (data, index, reason) in cases.items():
+    observations = []
+    cases = corruptions(prefix)
+    for data, _, _ in cases.values():
         damaged.write_bytes(data)
         call = subprocess.run([prog, temp/"boot", damaged, temp/"schedule", result],
                               capture_output=True, text=True)
-        check(call.returncode > 0 and f"step {index} PC " in call.stderr and
-              ": "+reason in call.stderr and not result.exists(), "unexpected verdict: "+label)
-        rejected[label] = {"step": index, "reason": reason}
-    return rejected
+        observations.append([call.returncode, call.stderr, result.exists()])
+        # Stop before invoking the runner again if any check failed.
+        if len(observations) < len(cases):
+            run_checker(CHECKER, ["pending"], [prefix, encoded(observations)])
+    return json.loads(run_checker(CHECKER, ["verdicts"], [prefix, encoded(observations)]))
+
+
+def instrument(work):
+    names = ("vector_continuous.h", "vector_sail.c", "vector_trace.h", "rts.c")
+    inputs = [(work / name).read_bytes() for name in names]
+    header, runtime = run_checker(CHECKER, ["instrument"], inputs).split(b"\0")
+    (work / "step_stream.h").write_bytes((HERE / "step_stream.h").read_bytes())
+    (work / "vector_continuous.h").write_bytes(header)
+    (work / "rts.c").write_bytes(runtime)
 
 
 def qualify(evidence, output, lean_bin, jobs, snapshot, sail_source, archive=None, runtime=None, gmp=None,
@@ -264,8 +228,10 @@ def qualify(evidence, output, lean_bin, jobs, snapshot, sail_source, archive=Non
     if archive is None:
         work = output/"model"
         work.mkdir()
-        step_capture.prepare(work, snapshot, runtime)
-        prog = step_capture.build(work, gmp)
+        continuous.prepare(work, snapshot, runtime)
+        instrument(work)
+        sail_heap.prepare(work)
+        prog = sail_heap.build(work, gmp)
         model = {p.name: digest(p.read_bytes()) for p in sorted(work.iterdir()) if p.is_file()}
         archive = output/"run"
         continuous.execute(prog, archive, request)
@@ -302,23 +268,209 @@ def qualify(evidence, output, lean_bin, jobs, snapshot, sail_source, archive=Non
     return result
 
 
+ENTRY = "reconciliation/entry_pieces"
+ENTRY_SIZE = 8260
+
+
+def entry_buffers(raw):
+    return [(size, int(value, 16)) for size, value in json.loads(run_checker(ENTRY, ["buffers"], [raw]))]
+
+
+def entry_slices(run):
+    """The reader walks the original recording, retaining only the even pieces."""
+    sizes = [(run/str(i)/"pc.bin").stat().st_size for i in range(33)]
+    data = run_checker(ENTRY, ["slices"], [encoded(sizes)], trailing=[run/"instructions.bin"])
+    positions, raw = data.split(b"\n", 1)
+    offset = 0
+    for i, index, size in json.loads(positions):
+        yield i, index, raw[offset:offset+size]
+        offset += size
+    check(offset == len(raw), "incorrect stream coverage")
+
+
+def entry_sources(sources, prints, report, run, boot):
+    def checkpoint(i):
+        with (run/str(i)/"out").open("rb") as stream:
+            return stream.read(4992)[16:]
+
+    check(len(boot) == 50542768, "wrong boot image")
+    sources["SailEntry"] = (HERE/"SailEntry.lean").read_bytes()
+    prints["SailEntry"] = ("SailEntry", "written erase independent")
+    observations = []
+    for i, index, raw in entry_slices(run):
+        inputs = [boot[:5416], checkpoint(i), (run/str(i)/"pc.bin").read_bytes(), raw]
+        if i:
+            inputs.append(checkpoint(i-1))
+        result = run_checker(ENTRY, ["piece", str(i), str(index)], inputs)
+        info, module = result.split(b"\n", 1)
+        name = f"SailPiece{i:02d}"
+        sources[name] = module
+        prints[name] = (name, "schedule observed unobserved controls")
+        observations.append(json.loads(info))
+    report["entry"] = json.loads(run_checker(ENTRY, ["summary"], [encoded(observations)]))
+
+
 def branch_proofs(retail, lean_bin, snapshot, sail_source, version, run, request):
     """Append to the private proof tree built by this run, never the archive."""
     if __package__:
-        from . import sail_correspondence, sail_entry
+        from . import sail_correspondence
     else:
         import sail_correspondence
-        import sail_entry
     sites = json.loads((retail/"support.json").read_bytes())["sites"]
     sources, prints, report = sail_correspondence.proof_inputs(snapshot, sail_source, sites)
-    sail_entry.extend(sources, prints, report, run, request)
+    entry_sources(sources, prints, report, run, request)
     compiler, modules = split.vector_verify.residual_verify.prove(
         sources, retail/"lean", lean_bin, prints=prints)
     check(compiler == version and list(modules) == list(prints), "incomplete Sail qualification")
     return dict(**report, modules=modules, reports=sum(len(m["theorems"]) for m in modules.values()))
 
 
+def controls():
+    """Collect observations on real descriptors and the instruction and caller readers."""
+    from unittest.mock import patch
+
+    kinds, hooks, modes, edits = json.loads(run_checker(CHECKER, ["stimuli"], []))
+    replies = []
+
+    def record(operation, *args, error=ValueError, **kwargs):
+        try:
+            operation(*args, **kwargs)
+        except error as caught:
+            replies.append(str(caught) if error is ValueError else error.__name__)
+        else:
+            replies.append(None)
+
+    with TemporaryDirectory(prefix="step-archive-controls-") as tmp:
+        work = Path(tmp)
+        run = work/"archive"
+        run.mkdir()
+        for name in LIMITS:
+            (run/name).write_bytes(b"a")
+        for j in range(33):
+            part = run/str(j)
+            part.mkdir()
+            for name in split.SIZES:
+                (part/name).write_bytes(bytes([j]))
+
+        out = work/"copy"
+        files = freeze(run, out)
+        target = run/"instructions.bin"
+        target.write_bytes(b"replacement")
+        summary = [len(files), (out/target.name).read_text(), files["32/out"]["sha256"]]
+        record(freeze, run, out, error=FileExistsError)
+        extra = run/"8/extra"
+        extra.touch()
+        record(freeze, run, work/"unknown")
+        extra.unlink()
+        (run/"heap-counts.bin").unlink()
+        record(freeze, run, work/"missing")
+        (run/"heap-counts.bin").write_bytes(b"a")
+
+        link = work/"root"
+        link.symlink_to(run)
+        record(freeze, link, work/"bad-root", error=OSError)
+        part = run/"2"
+        part.rename(work/"moved")
+        part.symlink_to(work/"moved")
+        record(freeze, run, work/"bad-part", error=OSError)
+        part.unlink()
+        (work/"moved").rename(part)
+        target.unlink()
+        for kind in kinds:
+            if kind == "fifo":
+                os.mkfifo(target)
+            elif kind == "link":
+                target.symlink_to(run/"control.bin")
+            else:
+                with target.open("xb") as stream:
+                    if kind == "large":
+                        stream.truncate(LIMITS[target.name]+1)
+            record(freeze, run, work/kind)
+            target.unlink()
+        target.write_bytes(b"a")
+
+        path = run/"control.bin"
+        new = work/"new"
+        new.write_bytes(b"b")
+        real_open = os.open
+
+        def swap(*args, **kwargs):
+            os.replace(new, path)
+            return real_open(*args, **kwargs)
+
+        with directory(run) as fd, patch.object(os, "open", swap):
+            record(copy_record, fd, path.name, LIMITS[path.name], work/"out")
+
+        observer = work/"observer"
+        observer.mkdir()
+        for name in continuous.ADAPTER:
+            (observer/name).write_bytes((HERE/name).read_bytes())
+        with (observer/"vector_continuous.h").open("ab") as stream:
+            stream.write(b" ")
+        (observer/"rts.c").write_bytes(b"")
+        record(instrument, observer)
+        for hook in hooks:
+            record(run_checker, CHECKER, ["hook"], [hook.encode()])
+        for mode in modes:
+            params = {key: run if key == "archive" else work for key in mode}
+            record(qualify, None, None, None, 1, None, None, **params)
+        record(history, run)
+        record(corruptions, bytes(25))
+
+        first = run/"0/pc.bin"
+        record(list, entry_slices(run))
+        first.write_bytes(bytes(4))
+        record(list, entry_slices(run))
+        target.write_bytes(bytes([255])*16)
+        record(list, entry_slices(run))
+        first.write_bytes(bytes(4*97))
+        target.write_bytes(bytes(16*97))
+        record(list, entry_slices(run))
+        print(run_checker(CHECKER, ["archive"], [encoded(summary+[replies])]).decode(), end="")
+
+    if os.environ.get("MAKOTO_TEST_STEP_RUN"):
+        run = Path(os.environ["MAKOTO_TEST_STEP_RUN"])
+        with (run/"instructions.bin").open("rb") as stream:
+            original = stream.read(ENTRY_SIZE)
+        records = entry_buffers(original)
+        restored = b"".join(v.to_bytes(n, "little") for n, v in records)
+        replies.clear()
+        record(entry_buffers, original[:-1])
+        record(entry_buffers, original+b"\0")
+        for offset, value in edits:
+            damaged = bytearray(original)
+            damaged[offset] = value
+            record(entry_buffers, damaged)
+        segments = list(entry_slices(run))
+        last = segments[-1][2]
+        with (run/"instructions.bin").open("rb") as stream:
+            stream.seek(-len(last), os.SEEK_END)
+            tail = stream.read()
+        summary = [len(records), replies, [[i, at] for i, at, _ in segments],
+                   sum(len(data) for _, _, data in segments)]
+        inputs = [encoded(summary), original, restored, tail, last]
+        print(run_checker(CHECKER, ["callers"], inputs).decode(), end="")
+
+        # Only this test mode accepts a path to a trusted local runner.
+        # Never choose an executable from an archive.
+        if os.environ.get("MAKOTO_TEST_STEP_RUNNER"):
+            runner = Path(os.environ["MAKOTO_TEST_STEP_RUNNER"])
+            root = HERE.parents[2]/"target/services-02"
+            boot, _ = continuous.boot_image(*continuous.seg.fixtures(
+                (root/"niuepay-vector/chain/measure").read_bytes())[:2])
+            check(digest(boot) == BOOT, "unexpected boot request")
+            with TemporaryDirectory(prefix="step-runner-controls-") as tmp:
+                temp = Path(tmp)
+                (temp/"boot").write_bytes(boot)
+                (temp/"schedule").write_bytes(history(run))
+                rejected = mutations(runner, run, temp)
+            print(f"Runner rejected {len(rejected)} damaged prefixes.")
+
+
 def main():
+    if sys.argv[1:] == ["--controls"]:
+        controls()
+        return
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ("evidence", "output", "lean-bin", "snapshot", "sail-source"):
         parser.add_argument("--"+key, required=True, type=Path)

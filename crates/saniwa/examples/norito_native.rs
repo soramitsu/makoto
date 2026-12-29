@@ -281,7 +281,19 @@ fn run(
             launch.arg(directory.join(script));
             launch
         }
-        "scalar" | "widths" | "crc-step" | "spans" | "span-transfer" | "guards" | "padding" => {
+        "spans" | "span-transfer" => {
+            let mut launch = Command::new("bash");
+            launch.arg(directory.join("span_goals.sh")).arg(family);
+            launch
+        }
+        "padding" => {
+            let mut launch = Command::new("sh");
+            launch
+                .arg(directory.join("../padding_effects/check.sh"))
+                .arg("--emit");
+            launch
+        }
+        "scalar" | "widths" | "crc-step" | "guards" => {
             // The existing symbolic interpreters supply observations to the Makoto emitters.
             let mut host = Command::new("python3");
             host.arg("-I")

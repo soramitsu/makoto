@@ -1,0 +1,87 @@
+use scoped::decode;
+use std::bytes::copy;
+use std::json::field;
+use std::json::is_value;
+use std::json::item;
+use std::json_edit::replace_value;
+use std::json_value::at_path;
+use std::json_value::unsigned;
+use std::decimal::digits;
+use std::template::render_one;
+use std::template::render_named;
+
+fn slot(d: &[u8], number: usize) -> Option<Vec<u8>> uses alloc {
+    let i = unsigned(&d,item(&d,field(&d,0,b"params"),number))?;
+    let text = digits(i)?;
+    render_one(b"{\"Local\":@0@}",&text)
+}
+
+pub fn word(template: &[u8], d: &[u8], index: u64) -> Option<Vec<u8>> {
+    if d.len() == 0 { return None; }
+    let assign = at_path(&d,0,b"[\"body\",\"kind\",\"If\",2,\"kind\",\"Let\"]",0)?;
+    let binary = at_path(&d,assign,b"[2,\"kind\",\"Machine\"]",0)?;
+    let arg = at_path(&d,binary,b"[2,0,\"kind\",\"Call\",1,2,\"kind\"]",0)?;
+    let binding = unsigned(&d,field(&d,item(&d,assign,0),b"id"))?;
+    if binding == u64::MAX { return None; }
+    let other = digits(binding+1)?;
+    let bad = render_one(b"{\"Bound\":@0@}",&other)?;
+    let out_of_scope = replace_value(&d,arg,&bad)?;
+    if !scoped::rejects_scope(&out_of_scope,index) { return None; }
+
+    // The third chained comparison binder carries the upper limit.
+    let chain = at_path(&d,0,b"[\"requires\",0,\"prop\",\"kind\",\"Binary\",1,\"kind\",\"Binary\",2]",0)?;
+    let bound = at_path(&d,chain,b"[\"kind\",\"Let\",2,\"kind\",\"Let\",2,\"kind\",\"Let\",1,\"kind\"]",0)?;
+    if !is_value(&d,bound,b"{\"Int\":\"8\"}") { return None; }
+    let tightened = replace_value(&d,bound,b"{\"Int\":\"7\"}")?;
+    let domain = decode(&tightened,index,b"word")?;
+
+    let count = slot(&d,2)?;
+    let same = replace_value(&d,arg,&count)?;
+    let operand = decode(&same,index,b"word")?;
+
+    let offset = slot(&d,1)?;
+    let place = at_path(&d,0,b"[\"decreases\",0,\"kind\"]",0)?;
+    let wrong = replace_value(&d,place,&offset)?;
+    let measure = decode(&wrong,index,b"word")?;
+
+    let op = item(&d,binary,0);
+    if !is_value(&d,op,b"\"BitOr\"") { return None; }
+    let changed = replace_value(&d,op,b"\"BitAnd\"")?;
+    let ret = decode(&changed,index,b"word")?;
+    let keys = [copy(b"DOMAIN")?,copy(b"OPERAND")?,copy(b"MEASURE")?,copy(b"RETURN")?];
+    let values = [copy(&domain.pre)?,copy(&operand.operand)?,copy(&measure.rank)?,copy(&ret.body)?];
+    render_named(&template,&keys,&values)
+}
+
+pub fn quotients(template: &[u8], groups: &[u8], i: u64, var: &[u8], j: u64) -> Option<Vec<u8>> {
+    if groups.len() == 0 || var.len() == 0 { return None; }
+    let branch = at_path(&groups,0,b"[\"body\",\"kind\",\"If\"]",0)?;
+    let base_pos = at_path(&groups,branch,b"[1,\"kind\"]",0)?;
+    let two = replace_value(&groups,base_pos,b"{\"Int\":\"2\"}")?;
+    let base = decode(&two,i,b"groups")?;
+
+    let call = at_path(&groups,branch,b"[2,\"kind\",\"Binary\",2,\"kind\",\"Call\"]",0)?;
+    let div_pos = at_path(&groups,call,b"[1,0,\"kind\",\"Binary\",2,\"kind\"]",0)?;
+    let smaller = replace_value(&groups,div_pos,b"{\"Int\":\"64\"}")?;
+    let divisor = decode(&smaller,i,b"groups")?;
+
+    let body = at_path(&var,0,b"[\"body\",\"kind\",\"Binary\"]",0)?;
+    let mut chain = item(&var,body,1);
+    for n in 0usize..3usize {
+        chain = at_path(&var,chain,b"[\"kind\",\"Let\",2]",0)?;
+    }
+    let op = at_path(&var,chain,b"[\"kind\",\"Binary\",2,\"kind\",\"Binary\",0]",0)?;
+    if !is_value(&var,op,b"\"Lt\"") { return None; }
+    let inclusive = replace_value(&var,op,b"\"Le\"")?;
+    let boundary = decode(&inclusive,j,b"var_bytes")?;
+
+    let more = at_path(&var,body,b"[2,\"kind\",\"If\",2,\"kind\",\"Binary\",2,\"kind\",\"Call\"]",0)?;
+    let add = at_path(&var,more,b"[1,1,\"kind\",\"Binary\"]",0)?;
+    if !is_value(&var,item(&var,add,0),b"\"Add\"") { return None; }
+    let number = field(&var,item(&var,add,2),b"kind");
+    let unchanged = replace_value(&var,number,b"{\"Int\":\"0\"}")?;
+    let advance = decode(&unchanged,j,b"var_bytes")?;
+    let keys = [copy(b"BASE")?,copy(b"DIVISOR")?,copy(b"BOUNDARY")?,copy(b"ADVANCE")?];
+    let values = [copy(&base.body)?,copy(&divisor.operand)?,copy(&boundary.body)?,copy(&advance.body)?];
+    render_named(&template,&keys,&values)
+}

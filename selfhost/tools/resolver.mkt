@@ -2,6 +2,8 @@ use manifest::manifest_name;
 use manifest::manifest_end;
 use manifest::manifest_module;
 use manifest::manifest_dep_count;
+use manifest::manifest_strict;
+use manifest::manifest_public_edges;
 use manifest::manifest_dep;
 use manifest::manifest_path;
 use manifest::manifest_02;
@@ -83,7 +85,7 @@ fn standard_reserved(s: &[u8], p: usize) -> bool {
 
 // 0 = unseen, 1 = requested, 2 = emitted. A companion may itself
 // introduce new dependencies. Every module is emitted at most once.
-fn standard_rewrite(s: &[u8], seen: &mut [u64; 64], dst: &mut Vec<u8>) -> bool uses alloc {
+fn standard_rewrite(s: &[u8], seen: &mut [u64; 128], dst: &mut Vec<u8>) -> bool uses alloc {
     let mut pos: usize = skip(&s, 0);
     let mut first: usize = 0;
     let mut after_use = false;
@@ -119,7 +121,7 @@ fn standard_rewrite(s: &[u8], seen: &mut [u64; 64], dst: &mut Vec<u8>) -> bool u
     return append_bytes(&mut dst, &s[first..s.len()]);
 }
 
-fn standard_pending(seen: &[u64; 64]) -> usize {
+fn standard_pending(seen: &[u64; 128]) -> usize {
     let mut i: usize = 0;
     while i < seen.len()
         decreases seen.len() - i
@@ -130,7 +132,7 @@ fn standard_pending(seen: &[u64; 64]) -> usize {
     0
 }
 
-fn standard_part(id: usize, part: usize, name: &[u8], marker: &[u8], seen: &mut [u64; 64],
+fn standard_part(id: usize, part: usize, name: &[u8], marker: &[u8], seen: &mut [u64; 128],
     log: &mut Vec<u8>, out: &mut Vec<u8>) -> bool uses alloc
 {
     let mut data: Vec<u8> = vec_new();
@@ -144,7 +146,7 @@ fn standard_part(id: usize, part: usize, name: &[u8], marker: &[u8], seen: &mut 
     return standard_rewrite(&data, &mut seen, &mut out);
 }
 
-fn standard_module(id: usize, seen: &mut [u64; 64], log: &mut Vec<u8>, stream: &mut Vec<u8>,
+fn standard_module(id: usize, seen: &mut [u64; 128], log: &mut Vec<u8>, stream: &mut Vec<u8>,
     bodies: &mut Vec<u8>, specs: &mut Vec<u8>) -> bool uses alloc
 {
     let mut name: Vec<u8> = vec_new();
@@ -190,7 +192,7 @@ fn implicit_string(root: &[u8]) -> bool {
 }
 
 fn standard_link(root: &[u8], bodies: &[u8], specs: &[u8], log: &mut Vec<u8>, stream: &mut Vec<u8>) -> bool uses alloc {
-    let mut seen: [u64; 64] = [0; 64];
+    let mut seen: [u64; 128] = [0; 128];
     let mut code: Vec<u8> = vec_new();
     let mut interfaces: Vec<u8> = vec_new();
     let entry = standard_rewrite(&root, &mut seen, &mut code);
@@ -404,6 +406,9 @@ fn resolver_load(dir: &[u8], route: &[u8], name: &[u8], slot: usize,
     let last: usize = manifest_end(&m, actual);
     if actual >= last || last > m.len() { return false; }
     if slot != 0 {
+        // Even an edge-free strict library could name a sibling or
+        // consumer in the combined source stream. Refuse such graphs.
+        if manifest_strict(&m) { return false; }
         if !bytes_equal(&m[actual..last], &name) { return false; }
         if manifest_module(&m, 0) == m.len() { return false; }
     }
@@ -867,6 +872,29 @@ fn resolver_explicit(m: &[u8], name: &[u8], pool: &[u8], nodes: &[u64; 8192], co
     return 8192;
 }
 
+// R14 for a strict binary. Discovery rejects duplicate
+// package names and distinct routes to one name. Its count includes
+// the binary. If every other package is a direct dependency there can
+// be no undeclared reference. If even one edge is private, exclude
+// declarations or source modules that can expose it. The caller already
+// rejected main.spec.mkt and main.proof.mkt.
+fn strict_root(m: &[u8], root: &[u8], count: usize) -> bool {
+    if count == 0 || count > 1024 { return false; }
+    if count == 1 || !manifest_strict(&m) { return true; }
+    if manifest_dep_count(&m) != count - 1 { return false; }
+    if manifest_public_edges(&m) { return true; }
+    let mut p: usize = skip(&root, 0);
+    while p < root.len()
+        decreases root.len() - p
+    {
+        if at(&root, p, b"mod") || at(&root, p, b"pub") || at(&root, p, b"impl") { return false; }
+        let step = next(&root, p);
+        if step <= p { return false; }
+        p = step;
+    }
+    return true;
+}
+
 // Preserve the binary root's exact bytes, inserting generated imports
 // immediately after its local declarations. Return the insertion offset.
 fn resolver_root(dir: &[u8], m: &[u8], root: &[u8], mask: usize, names: &mut Vec<u8>,
@@ -874,6 +902,7 @@ fn resolver_root(dir: &[u8], m: &[u8], root: &[u8], mask: usize, names: &mut Vec
     nodes: &mut [u64; 8192], count: usize) -> usize uses fs, alloc
 {
     if !resolver_allowed(&root, mask) { return root.len(); }
+    if !strict_root(&m, &root, count) { return root.len(); }
     let saved: bool = resolver_record(&mut log, &m);
     if !saved { return root.len(); }
     let source: bool = resolver_record(&mut log, &root);
@@ -970,6 +999,12 @@ pub fn resolve(dir: &[u8], log: &mut Vec<u8>, stream: &mut Vec<u8>) -> bool {
             // so the same compiled stream also supports -DMAKOTO_TEST.
             if slot == 0 {
                 if main_status != 0 { return false; }
+                // A strict library can expose a type through any of
+                // its modules or through a foreign type alias. Require
+                // an explicit public edge to every possible owner.
+                if count > 1 && manifest_strict(&pool[b..c]) {
+                    if manifest_dep_count(&pool[b..c]) != count - 1 || !manifest_public_edges(&pool[b..c]) { return false; }
+                }
                 let synthetic: bool = append_bytes(&mut root, b"fn main() {}\n");
                 if !synthetic { return false; }
             }

@@ -1,0 +1,325 @@
+use std::u64_set::normalize;
+use std::u64_set::contains;
+use std::u64_set::is_subset;
+use std::u64_set::intersection_count;
+use std::hex::parse_u64;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::bytes::equal;
+use std::bytes::copy;
+use std::bytes::starts_with;
+use std::file_args::read_argument;
+use std::file_args::path_argument;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::little_endian::load32;
+use std::little_endian::load64;
+use std::bit_fields::relative;
+use std::integer::align_up;
+
+fn fail(reason: &[u8]) -> Option<Vec<u8>> uses io
+    ensures result == None
+{
+    eprint_bytes(&reason);
+    eprint_bytes(b"\n");
+    None
+}
+
+fn plus(a: u64, b: u64) -> Option<u64> {
+    if a > u64::MAX-b { return None; }
+    Some(a+b)
+}
+
+fn decimal(value: u64) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    number(&mut out,value);
+    finish(out)
+}
+
+// Each unpacked field starts on its own boundary. Round the final
+// object size to the largest alignment before forming an array.
+fn record(data: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if data.len()%16 != 0 { return None; }
+    let mut alignment = 1u64;
+    let mut size = 0u64;
+    for i in 0usize..data.len()/16 {
+        let width = load64(&data,16*i);
+        let align = load64(&data,16*i+8);
+        size = plus(align_up(size,align)?,width)?;
+        if align > alignment { alignment = align; }
+    }
+    let total = align_up(size,alignment)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    number(&mut out,total);
+    put(&mut out,b",");
+    number(&mut out,alignment);
+    put(&mut out,b"]");
+    finish(out)
+}
+
+// The observer emits each symbol in linked address order. Keep the
+// original names with the projections so failed ranges are identifiable.
+fn ranges(data: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    if data.len() < 32 { return None; }
+    let base = load64(&data,0);
+    let limit = plus(base,load64(&data,8))?;
+    let count = load64(&data,16);
+    if load64(&data,24) != 0 { return fail(b"missing common symbol"); }
+    if count == 0 || count > 1000000 { return None; }
+    let mut pos = 32usize;
+    let mut start = base;
+    let mut stop = base;
+    for i in 0u64..count {
+        if pos > data.len() || data.len()-pos < 32 { return None; }
+        let addr = load64(&data,pos);
+        let width = load64(&data,pos+8);
+        let alignment = load64(&data,pos+16);
+        let n = load64(&data,pos+24);
+        pos += 32;
+        if pos > data.len() || n > (data.len()-pos) as u64 { return None; }
+        let end = pos+n as usize;
+        if end > data.len() || end < pos { return None; }
+        if width == 0 || alignment == 0 || addr%alignment != 0 {
+            eprint_bytes(b"misaligned common symbol ");
+            return fail(&data[pos..end]);
+        }
+        if stop > addr || addr > limit || width > limit-addr {
+            eprint_bytes(b"overlapping or out-of-range common symbol ");
+            return fail(&data[pos..end]);
+        }
+        if i == 0 { start = addr; }
+        stop = addr+width;
+        pos = end;
+    }
+    while pos < data.len()
+        decreases data.len()-pos
+    {
+        if data.len()-pos < 8 { return None; }
+        if load64(&data,pos) >= start { return fail(b"unexpected symbol in model storage"); }
+        pos += 8;
+    }
+    decimal(count)
+}
+
+// A 40-byte record contains the relocation kind, linked PC, expected
+// address and two original and two linked words. Kind 0 is BL, 1 is
+// a relaxed ADRP/ADD and 2 retains the GOT load. No instruction executes.
+fn targets(data: &[u8], single: bool) -> Option<Vec<u8>> uses alloc,io {
+    if data.len()%40 != 0 || (single && data.len() != 40) { return None; }
+    for i in 0usize..data.len()/40 {
+        let pos = i*40;
+        if pos > data.len() || data.len()-pos < 40 { return None; }
+        let tag = load64(&data,pos);
+        let pc = load64(&data,pos+8);
+        let expected = load64(&data,pos+16);
+        let page = load32(&data,pos+32);
+        if tag == 0 {
+            if page >> 26 != 0x25 { return fail(b"expected BL"); }
+            let target = relative(pc,(page & 0x3ffffff) as u64,26,2);
+            if single { return decimal(target?); }
+            if target != Some(expected) { return fail(b"wrong linked branch target"); }
+        } else {
+            if tag > 2 { return None; }
+            let original = load32(&data,pos+24);
+            let load = load32(&data,pos+28);
+            let offset = load32(&data,pos+36);
+            let reg = original & 31;
+            let pair = (reg << 5) | reg;
+            if reg == 31 || original != (0x90000000 | reg) || load != (0xf9400000 | pair) {
+                return fail(b"expected unrelocated ADRP/LDR");
+            }
+            if (page & 0x9f00001f) != original { return fail(b"changed ADRP destination"); }
+            let opcode = if tag == 2 { 0xf9400000u32 } else { 0x91000000u32 };
+            if (offset & 0xffc003ff) != (opcode | pair) { return fail(b"wrong page register, opcode or shift"); }
+            let imm = (((page >> 5) & 0x7ffff) << 2) | ((page >> 29) & 3);
+            let top = relative(pc & 0xfffffffffffff000,imm as u64,21,12)?;
+            let low = ((offset >> 10) & 4095) as u64;
+            let target = plus(top,if tag == 2 { low << 3 } else { low })?;
+            if single { return decimal(target); }
+            if expected != target {
+                if tag == 1 { return fail(b"wrong linked static address"); }
+                return fail(b"wrong linked GOT address");
+            }
+        }
+    }
+    decimal((data.len()/40) as u64)
+}
+
+fn push(values: &mut Vec<u64>, word: u64) -> bool uses alloc {
+    let room = vec_try_reserve(&mut values,1);
+    if !room { return false; }
+    vec_push(&mut values,word);
+    true
+}
+
+// C calls are packed as (callee << 16) | caller. Reader IDs instead
+// belong to an implicit register column and occupy 16 bits per entry.
+// Scan hexadecimal chunks from their low end without a bigint limit.
+fn unpack(d: &[u8], at: usize, registers: bool) -> Option<Vec<u64>> uses alloc {
+    let columns = array_offsets(&d,at)?;
+    let mut edges: Vec<u64> = vec_new();
+    for i in 0usize..columns.len() {
+        if i >= columns.len() || i > 65535 { return None; }
+        let text = string(&d,columns[i])?;
+        if text.len() <= 2 || text[0] != 48 || (text[1] != 120 && text[1] != 88) { return None; }
+        let mut first = 2usize;
+        while first < text.len()
+            decreases text.len()-first
+        {
+            if text[first] != 48 { break; }
+            first += 1;
+        }
+        let width = if registers { 4usize } else { 8usize };
+        let mut end = text.len();
+        while end > first
+            invariant end <= text.len()
+            decreases end
+        {
+            let mut start = first;
+            if end-first > width { start = end-width; }
+            if start >= end { return None; }
+            let raw = parse_u64(&text[start..end])?;
+            let edge = if registers { raw | ((i as u64) << 16) } else { raw };
+            let ok = push(&mut edges,edge);
+            if !ok { return None; }
+            end = start;
+        }
+    }
+    Some(edges)
+}
+
+fn projected(data: &[u8]) -> Option<Vec<u64>> uses alloc {
+    if data.len()%4 != 0 { return None; }
+    let mut edges: Vec<u64> = vec_new();
+    for i in 0usize..data.len()/4 {
+        let word = load32(&data,i*4) as u64;
+        let ok = push(&mut edges,word);
+        if !ok { return None; }
+    }
+    Some(edges)
+}
+
+fn supported(d: &[u8], at: usize, refs: &[u64], bit: u64) -> Option<()> uses alloc {
+    let indexes = array_offsets(&d,at)?;
+    let mut members: Vec<u64> = vec_new();
+    for i in 0usize..indexes.len() {
+        if i >= indexes.len() { return None; }
+        let item = unsigned(&d,indexes[i])?;
+        let ok = push(&mut members,item);
+        if !ok { return None; }
+    }
+    let n = normalize(&mut members);
+    for i in 0usize..refs.len() {
+        if n > members.len() { return None; }
+        if (refs[i] & bit) != 0 && !contains(&members[0..n],refs[i] >> 16) {
+            return None;
+        }
+    }
+    Some(())
+}
+
+fn graph(raw: &[u8], actual_refs: &[u8], actual_calls: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let d = compact(&raw)?;
+    let parts = array_offsets(&d,0)?;
+    if parts.len() != 5 { return None; }
+    let restricted = parts[3];
+    let unrestricted = parts[4];
+    let mut edges = unpack(&d,parts[0],false)?;
+    let mut gated = unpack(&d,parts[1],false)?;
+    let mut refs = unpack(&d,parts[2],true)?;
+    let mut reads = projected(&actual_refs)?;
+    let mut calls = projected(&actual_calls)?;
+    for i in 0usize..gated.len() {
+        if i >= gated.len() { return None; }
+        let word = gated[i];
+        let ok = push(&mut edges,word);
+        if !ok { return None; }
+    }
+    let r = normalize(&mut refs);
+    let u = normalize(&mut reads);
+    let e = normalize(&mut edges);
+    let g = normalize(&mut gated);
+    let c = normalize(&mut calls);
+    if r > refs.len() || u > reads.len() || e > edges.len() || g > gated.len() || c > calls.len() {
+        return None;
+    }
+    if u > r || !is_subset(&reads[0..u],&refs[0..r]) {
+        return fail(b"compiled register reference absent from C graph");
+    }
+    if c > e || !is_subset(&calls[0..c],&edges[0..e]) {
+        return fail(b"compiled direct call absent from C graph");
+    }
+    if supported(&d,restricted,&reads[0..u],1) == None ||
+       supported(&d,unrestricted,&reads[0..u],2) == None {
+        return fail(b"compiled reference outside support");
+    }
+    let seen = intersection_count(&calls[0..c],&gated[0..g]);
+    let mut out = writer();
+    put(&mut out,b"{\"register_edges\":");
+    number(&mut out,u as u64);
+    put(&mut out,b",\"extra_graph_references\":");
+    number(&mut out,(r-u) as u64);
+    put(&mut out,b",\"generated_edges\":");
+    number(&mut out,c as u64);
+    put(&mut out,b",\"extra_graph_calls\":");
+    number(&mut out,(e-c) as u64);
+    put(&mut out,b",\"gated_edges\":");
+    number(&mut out,seen as u64);
+    put(&mut out,b"}");
+    finish(out)
+}
+
+// Keep pin, size, alias and relocation controls separate from acceptance.
+// A missing observation, success, or an unrelated diagnostic is a failure.
+fn controls(raw: &[u8], linked: bool) -> Option<Vec<u8>> uses alloc,io {
+    let d = compact(&raw)?;
+    let rows = array_offsets(&d,0)?;
+    let count = if linked { 5usize } else { 4usize };
+    if rows.len() != count { return fail(b"missing controls"); }
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let msg = string(&d,rows[i])?;
+        if !linked {
+            if !equal(&msg,b"wrong input") { return fail(b"accepted changed input"); }
+        } else if i == 0 {
+            if !starts_with(&msg,b"wrong register size") { return fail(b"accepted changed size"); }
+        } else if i == 1 {
+            if !starts_with(&msg,b"overlapping") { return fail(b"accepted alias"); }
+        } else if i == 2 {
+            if !starts_with(&msg,b"misaligned") { return fail(b"accepted skew"); }
+        } else if i == 3 {
+            if !equal(&msg,b"wrong linked branch target") { return fail(b"accepted changed branch"); }
+        } else if !equal(&msg,b"wrong linked static address") {
+            return fail(b"accepted changed static address");
+        }
+    }
+    decimal(count as u64)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let mode = path_argument(1)?;
+    // Width, alignment, skew, then [relocation tag, word offset, XOR mask].
+    if equal(&mode,b"plan") { return copy(b"[248,8,1,[[45,0,1],[93,1,1024]]]"); }
+    let data = read_argument(2,67108864)?;
+    if equal(&mode,b"pins") { return controls(&data,false); }
+    if equal(&mode,b"linked") { return controls(&data,true); }
+    if equal(&mode,b"graph") {
+        let reads = read_argument(3,16777216)?;
+        let calls = read_argument(4,16777216)?;
+        return graph(&data,&reads,&calls);
+    }
+    if equal(&mode,b"layout") { return record(&data); }
+    if equal(&mode,b"ranges") { return ranges(&data); }
+    if equal(&mode,b"target") { return targets(&data,true); }
+    if equal(&mode,b"targets") { return targets(&data,false); }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() { Some(data) => { print_bytes(&data); 0 }, None => 1, }
+}

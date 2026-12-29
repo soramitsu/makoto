@@ -1,0 +1,342 @@
+use std::byte_fields::column;
+use std::byte_writer::finish;
+use std::byte_writer::take;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::writer;
+use std::byte_writer::Writer;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::occurrences;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::little_endian::append_words64;
+use std::little_endian::load64;
+use std::sha256::hex;
+
+fn fail(message: &[u8]) -> Option<Vec<u8>> uses io
+    ensures result == None
+{
+    eprint_bytes(&message);
+    eprint_bytes(b"\n");
+    None
+}
+
+// A shortened run can have its own counts. Only the isolated first SUB
+// omits stack borrows. The full run also needs every pinned total.
+fn counters(raw: &[u8], request: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    if raw.len() != 96 || request.len() != 104 { return fail(b"bad heap sample request or counters"); }
+    let samples = load64(&request,0);
+    let maximum = load64(&request,8);
+    if samples < 2 || samples > maximum || maximum != 20069980 {
+        return fail(b"bad heap sample request or counters");
+    }
+    let allocated = load64(&raw,16);
+    let resized = load64(&raw,24);
+    let retired = load64(&raw,32);
+    let peak = load64(&raw,40);
+    let live = load64(&raw,48);
+    let indices = load64(&raw,56);
+    let headers = load64(&raw,64);
+    let borrowed = load64(&raw,72);
+    let high = 1391u128+(allocated as u128)+(resized as u128);
+    let minimum = (samples as u128)*32;
+    if load64(&raw,0) != samples || load64(&raw,8) != 2 || high > (u64::MAX as u128) ||
+       (retired as u128)+(live as u128) != (allocated as u128) || live == 0 || live > peak ||
+       peak >= 2097152 || peak > allocated || resized == 0 || (indices as u128) < minimum ||
+       (headers as u128) < minimum || borrowed > headers || (borrowed == 0) != (samples == 2) ||
+       load64(&raw,80) != 1 || load64(&raw,88) != 1 {
+        return fail(b"inconsistent heap counters");
+    }
+    if samples == maximum && !equal(&raw,&request[8..104]) {
+        return fail(b"different full-run heap counters");
+    }
+    let mut out = writer();
+    number(&mut out,high as u64);
+    finish(out)
+}
+
+// The observer applies each edit to the same input. It receives the
+// target file, resulting length and zero or more offset/value pairs.
+// Only after checking its ordered refusal bits do we return the labels.
+struct Plan { edits: Writer, names: Writer, count: usize }
+
+fn begin(plan: &mut Plan, name: &[u8], decrement: bool, stats: bool, size: usize) -> () uses alloc {
+    if plan.count > 0 { put(&mut plan.names,b","); }
+    put(&mut plan.names,b"\"");
+    if decrement { put(&mut plan.names,b"decrement "); }
+    put(&mut plan.names,&name);
+    put(&mut plan.names,b"\"");
+    if plan.count < usize::MAX { plan.count += 1; }
+    if stats { put(&mut plan.edits,b"counts "); } else { put(&mut plan.edits,b"data "); }
+    number(&mut plan.edits,size as u64);
+}
+
+fn set_word(out: &mut Writer, offset: usize, value: u64) -> () uses alloc {
+    put(&mut out,b" ");
+    number(&mut out,offset as u64);
+    put(&mut out,b" ");
+    number(&mut out,value);
+}
+
+fn resize(plan: &mut Plan, name: &[u8], stats: bool, size: usize) -> () uses alloc {
+    begin(&mut plan,&name,false,stats,size);
+    put(&mut plan.edits,b"\n");
+}
+
+fn replace(plan: &mut Plan, name: &[u8], size: usize, offset: usize, value: u64) -> () uses alloc {
+    begin(&mut plan,&name,false,false,size);
+    set_word(&mut plan.edits,offset,value);
+    put(&mut plan.edits,b"\n");
+}
+
+fn address(plan: &mut Plan, name: &[u8], size: usize, row: usize, value: u64) -> () uses alloc {
+    begin(&mut plan,&name,false,false,size);
+    if row <= usize::MAX-56 {
+        set_word(&mut plan.edits,row+32,value);
+        set_word(&mut plan.edits,row+56,value);
+    }
+    put(&mut plan.edits,b"\n");
+}
+
+fn edits(data: &[u8], counts: &[u8]) -> Option<Plan> uses alloc {
+    let size = data.len();
+    if size < 32+72*1392 || size > 4718640 || counts.len() != 96 { return None; }
+    let first = 16usize;
+    let rows = load64(&data,8) as usize;
+    if rows < 1392 || rows > 32768 { return None; }
+    let second = 32+72*rows;
+    if second > size-72 { return None; }
+    let vector = first+72*1391;
+    let root = load64(&data,first+32);
+    let mut lowest = root;
+    for i in 0usize..1391 {
+        let base = load64(&data,first+72*i+32);
+        if base < lowest { lowest = base; }
+    }
+    if lowest < 64 { return None; }
+
+    let mut plan = Plan { edits: writer(), names: writer(), count: 0 };
+    put(&mut plan.names,b"{\"rejected\":[");
+    resize(&mut plan,b"short frame",false,second-17);
+    resize(&mut plan,b"short footer",false,size-1);
+    resize(&mut plan,b"trailing byte",false,size+1);
+    replace(&mut plan,b"frame time",size,second-16,0);
+    replace(&mut plan,b"frame length",size,8,u64::MAX);
+    replace(&mut plan,b"birth chronology",size,vector+24,1392);
+    replace(&mut plan,b"register order",size,first,1);
+    replace(&mut plan,b"allocation sharing",size,vector+24,1);
+    address(&mut plan,b"static alias",size,vector,root);
+    address(&mut plan,b"common prefix",size,vector,lowest-64);
+    address(&mut plan,b"linked placement",size,first,1125899906842624);
+    address(&mut plan,b"stale register",size,second,1125899906842624);
+    replace(&mut plan,b"type",size,vector+8,0);
+    replace(&mut plan,b"parent",size,vector+16,1392);
+    replace(&mut plan,b"owner",size,vector,1391);
+    replace(&mut plan,b"interior",size,vector+56,1);
+    address(&mut plan,b"overflow",size,vector,u64::MAX-7);
+    replace(&mut plan,b"extent",size,vector+64,0);
+    replace(&mut plan,b"alignment",size,vector+48,0);
+    resize(&mut plan,b"missing counters",true,88);
+
+    // The full capture also rejects plausible one-count decreases.
+    let names = b"samples snapshots allocations resizes retirements peak live indices headers borrows changes steps_with_changes";
+    for i in 0usize..12 {
+        let key = column(&names,i,32)?;
+        let n = load64(&counts,8*i);
+        begin(&mut plan,&names[key.start..key.end],false,true,96);
+        set_word(&mut plan.edits,8*i,if n == 0 { 1u64 } else { 0u64 });
+        put(&mut plan.edits,b"\n");
+        if load64(&counts,0) == 20069980 {
+            if n == 0 { return None; }
+            begin(&mut plan,&names[key.start..key.end],true,true,96);
+            set_word(&mut plan.edits,8*i,n-1);
+            put(&mut plan.edits,b"\n");
+        }
+    }
+    put(&mut plan.names,b"]}\n");
+    Some(plan)
+}
+
+// One fresh model for each case. Successful cases finish through the
+// ordinary close path. A refusal must name sample 1 and leave no counts.
+fn live(records: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let keys = b"0123456789abcde";
+    let reasons = b"shared indirect storage|indirect address or extent|integer used length|indirect address or extent|shared indirect storage|vector index or extent|bits header|unknown or retired allocation|unknown or retired allocation|vector index or extent|unknown or retired allocation|untracked free|step state";
+    let mut pos = 0usize;
+    for i in 0usize..15 {
+        if pos > records.len() || records.len()-pos < 40 { return fail(b"missing monitor observation"); }
+        let key = load64(&records,pos);
+        let code = load64(&records,pos+8);
+        let present = load64(&records,pos+16);
+        let size = load64(&records,pos+24) as usize;
+        let length = load64(&records,pos+32) as usize;
+        pos += 40;
+        if key != keys[i] as u64 || size > records.len()-pos { return fail(b"invalid monitor record"); }
+        let error = pos+size;
+        if length > records.len()-error { return fail(b"invalid monitor record"); }
+        if i < 2 {
+            if code != 0 || present != 1 || size != 96 { return fail(b"failed live control"); }
+            if load64(&records,pos) != 2 || load64(&records,pos+8) != (1+i) as u64 ||
+               load64(&records,pos+80) != i as u64 { return fail(b"missing live transition"); }
+        } else {
+            let reason = column(&reasons,i-2,124)?;
+            let mut expected = writer();
+            put(&mut expected,b"Sail heap: ");
+            put(&mut expected,&reasons[reason.start..reason.end]);
+            put(&mut expected,b" at sample 1\n");
+            let message = finish(expected)?;
+            if code != 1 || present != 0 || size != 0 ||
+               find(&records[error..error+length],&message,0) == length {
+                return fail(b"failed negative control");
+            }
+        }
+        pos = error+length;
+    }
+    if pos != records.len() { return fail(b"extra monitor observation"); }
+    copy(b"{\"passed\":2,\"rejected\":13}\n")
+}
+
+// Observe the placement independently of the Python snapshot reader.
+// The linked image and every recorded frame must use one common slide.
+fn image(header: &[u8], addresses: &[u8], data: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    if header.len() != 112 || addresses.len() != 1391*8 { return fail(b"different register image layout"); }
+    let section = load64(&header,0);
+    let size = load64(&header,8);
+    let symbols = load64(&header,16);
+    let lo = load64(&header,24) as i128;
+    let hi = load64(&header,32) as i128;
+    let mut lowest = u64::MAX;
+    for i in 0usize..1391 {
+        let address = load64(&addresses,8*i);
+        if address < lowest { lowest = address; }
+    }
+    if size != 4314679 || lowest < 64 || section != lowest-64 || !equal(&header[104..112],b"__common") {
+        return fail(b"different register image layout");
+    }
+    let mut relative: Vec<u8> = vec_new();
+    for i in 0usize..1391 {
+        let address = load64(&addresses,8*i);
+        if address < lowest { return None; }
+        let offset = [address-lowest];
+        let added = append_words64(&mut relative,&offset);
+        if !added { return None; }
+    }
+    let digest = hex(&relative);
+    if !equal(&header[40..104],&digest) { return fail(b"different register image layout"); }
+
+    let mut pos = 0usize;
+    if data.len() < 88 { return fail(b"short frame prefix"); }
+    let slide = (load64(&data,48) as i128)-(load64(&addresses,0) as i128);
+    for _frame in 0usize..2 {
+        if pos > data.len() || data.len()-pos < 16 { return fail(b"short frame prefix"); }
+        let rows = load64(&data,pos+8) as usize;
+        pos += 16;
+        if rows < 1391 || rows > 32768 { return fail(b"invalid frame extent or time"); }
+        for i in 0usize..rows {
+            if pos > data.len() || data.len()-pos < 72 { return fail(b"short snapshot"); }
+            let base = load64(&data,pos+32) as i128;
+            let extent = load64(&data,pos+40) as i128;
+            if i < 1391 {
+                let distance = base-(load64(&addresses,i*8) as i128);
+                if slide != distance || distance%16384 != 0 { return fail(b"different image slide"); }
+            } else {
+                if base+extent > slide+lo && slide+hi > base { return fail(b"indirect alias of linked sections"); }
+            }
+            pos += 72;
+        }
+    }
+    let mut out = writer();
+    put(&mut out,b"{\"roots\":1391,\"common_symbols\":");
+    number(&mut out,symbols);
+    put(&mut out,b",\"common_bytes\":4314679,\"placement\":\"");
+    put(&mut out,&digest);
+    put(&mut out,b"\"}\n");
+    finish(out)
+}
+
+// The observer runs the real source rewriter, bounded archive reader and
+// frame decoder. Its reply preserves output bytes and error text.
+fn probes() -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"vector op.data[i]\nvector (rop->data) + n\nvector rop->data[m]\nvector z_Z.data[31]\n");
+    put(&mut out,b"vector z_Z.data[i++]\nvector f(op.data[i], op.data)\nmodel changed\n");
+    put(&mut out,b"runtime mpz_init(*p->bits); mpz_add(*p->bits,*x.bits,*y.bits);\n");
+    put(&mut out,b"symlink absent\nframe 2 2 1 1 0 1 1 64 64 0 1 1\n");
+    finish(out)
+}
+
+fn source_reply(i: usize, ok: bool, text: &[u8]) -> bool {
+    if i < 4 { return ok && occurrences(&text,b"sail_heap_index(") == 1; }
+    if i == 7 {
+        return ok && occurrences(&text,b"sail_heap_bits(") == 4 &&
+               occurrences(&text,b"sail_heap_bits(p->bits, 1)") == 1;
+    }
+    if ok { return false; }
+    if i == 4 { return find(&text,b"unsupported",0) < text.len(); }
+    if i == 5 { return find(&text,b"uncovered",0) < text.len(); }
+    if i == 6 { return find(&text,b"different generated model",0) < text.len(); }
+    if i == 8 { return find(&text,b"invalid heap",0) < text.len(); }
+    i == 9 && find(&text,b"short frame",0) < text.len()
+}
+
+fn source_controls(records: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let mut p = 0usize;
+    for i in 0usize..10 {
+        if p > records.len() || records.len()-p < 16 { return fail(b"missing source control"); }
+        let ok = load64(&records,p);
+        let len = load64(&records,p+8) as usize;
+        p += 16;
+        if ok > 1 || len > records.len()-p { return fail(b"invalid source control"); }
+        if !source_reply(i,ok == 1,&records[p..p+len]) { return fail(b"different source control verdict"); }
+        p += len;
+    }
+    if p != records.len() { return fail(b"extra source control"); }
+    copy(b"Checked vector and header instrumentation and five rejected inputs.\n")
+}
+fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"counts") {
+        let counts = read_argument(2,128)?;
+        let request = read_argument(3,104)?;
+        return counters(&counts,&request);
+    }
+    if equal(&mode,b"wire") || equal(&mode,b"verify") {
+        let data = read_argument(2,4718640)?;
+        let counts = read_argument(3,96)?;
+        let mut plan = edits(&data,&counts)?;
+        if equal(&mode,b"wire") {
+            let answer = take(&mut plan.edits);
+            return answer;
+        }
+        let observed = read_argument(4,64)?;
+        if observed.len() != plan.count { return fail(b"missing wire verdict"); }
+        for i in 0usize..observed.len() {
+            if i >= observed.len() || observed[i] != 1 { return fail(b"accepted heap mutation"); }
+        }
+        let answer = take(&mut plan.names);
+        return answer;
+    }
+    if equal(&mode,b"keys") { return copy(b"0123456789abcde"); }
+    if equal(&mode,b"live") {
+        let records = read_argument(2,16777216)?;
+        return live(&records);
+    }
+    if equal(&mode,b"probes") { return probes(); }
+    if equal(&mode,b"source") {
+        let records = read_argument(2,65536)?;
+        return source_controls(&records);
+    }
+    if equal(&mode,b"image") {
+        let header = read_argument(2,256)?;
+        let addresses = read_argument(3,16384)?;
+        let data = read_argument(4,4718640)?;
+        return image(&header,&addresses,&data);
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() { Some(data) => { print_bytes(&data); 0 }, None => 1, }
+}

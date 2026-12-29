@@ -1,0 +1,111 @@
+use std::json::field;
+use std::json::item;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::bytes::equal;
+use std::bit_fields::relative;
+use std::little_endian::load32;
+
+pub fn target(pc: u64, word: u32) -> Option<u64> {
+    if pc%4 != 0 { return None; }
+    if (word & 0x7c000000) == 0x14000000 {
+        return relative(pc,(word & 0x3ffffff) as u64,26,2);
+    }
+    if (word & 0xff000010) == 0x54000000 || (word & 0x7e000000) == 0x34000000 {
+        return relative(pc,((word>>5) & 0x7ffff) as u64,19,2);
+    }
+    if (word & 0x7e000000) == 0x36000000 {
+        return relative(pc,((word>>5) & 0x3fff) as u64,14,2);
+    }
+    None
+}
+
+fn push(v: &mut Vec<u64>, x: u64) -> Option<()> uses alloc {
+    let ok = vec_try_reserve(&mut v,1);
+    if !ok { return None; }
+    vec_push(&mut v,x);
+    Some(())
+}
+
+fn binding(linkage: &[u8], name: &[u8]) -> Option<u64> uses alloc {
+    let rows = array_offsets(&linkage,field(&linkage,0,b"imports"))?;
+    let mut address = 0u64;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let key = string(&linkage,item(&linkage,rows[i],1))?;
+        if equal(&key,&name) {
+            if address != 0 { return None; }
+            address = unsigned(&linkage,item(&linkage,rows[i],0))?;
+            if address == 0 { return None; }
+        }
+    }
+    if address == 0 { return None; }
+    Some(address)
+}
+
+fn paired(writes: &[[u64;3]], exits: &[u64], incoming: &[u64]) -> Option<()> uses io {
+    if writes.len() != exits.len() { return None; }
+    for i in 0usize..writes.len() {
+        if i >= writes.len() || i >= exits.len() { return None; }
+        let write = writes[i][1];
+        if write < 28 || write > 0xffffffff || exits[i] != write+8 { return None; }
+        for j in 1u64..10 {
+            let pc = write-28+4*j;
+            if std::u64_set::contains(&incoming,pc) {
+                eprint_bytes(b"branch enters a partial diagnostic\n");
+                return None;
+            }
+        }
+    }
+    Some(())
+}
+
+// Scan every retained function, not just the entries with source names.
+// An explicit branch over cold code is still an incoming edge.
+pub fn scan(image: &[u8], layout: &[u8], linkage: &[u8]) -> Option<Traffic> {
+    let fwrite = binding(&linkage,b"_fwrite")?;
+    let exit = binding(&linkage,b"_exit")?;
+    binding(&linkage,b"_memcpy")?;
+    let functions = array_offsets(&layout,field(&layout,0,b"functions"))?;
+    let mut incoming: Vec<u64> = vec_new();
+    let mut writes: Vec<[u64;3]> = vec_new();
+    let mut exits: Vec<u64> = vec_new();
+    let mut stop = 0u64;
+    for i in 0usize..functions.len() {
+        if i >= functions.len() { return None; }
+        let f = functions[i];
+        let start = unsigned(&layout,item(&layout,f,0))?;
+        let file = unsigned(&layout,item(&layout,f,1))? as usize;
+        let size = unsigned(&layout,item(&layout,f,2))? as usize;
+        if start < stop || start > 0xffffffff || start%4 != 0 || size%4 != 0 { return None; }
+        if file > image.len() || size > image.len()-file || size > 67108864 { return None; }
+        stop = start+size as u64;
+        push(&mut incoming,start)?;
+        for j in 0usize..size/4 {
+            if j >= 16777216 { return None; }
+            let offset = 4*j;
+            if offset > size || size-offset < 4 || file > image.len() || offset > image.len()-file { return None; }
+            let pos = file+offset;
+            if pos > image.len() || image.len()-pos < 4 { return None; }
+            let word = load32(&image,pos);
+            let pc = start+offset as u64;
+            let dest = match target(pc,word) { Some(x) => x, None => { continue; }, };
+            push(&mut incoming,dest)?;
+            if (word & 0x7c000000) != 0x14000000 || (dest != fwrite && dest != exit) { continue; }
+            if (word>>31) != 1 { return None; }
+            if dest == exit {
+                push(&mut exits,pc)?;
+            } else {
+                if offset < 28 || size-offset < 12 { return None; }
+                let ok = vec_try_reserve(&mut writes,1);
+                if !ok { return None; }
+                vec_push(&mut writes,[start,pc,pos as u64]);
+            }
+        }
+    }
+    let count = std::u64_set::normalize(&mut incoming);
+    if count > incoming.len() || writes.len() == 0 { return None; }
+    paired(&writes,&exits,&incoming[0..count])?;
+    Some(Traffic { incoming:incoming,count:count,writes:writes })
+}

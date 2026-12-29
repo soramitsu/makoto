@@ -95,3 +95,34 @@ pub fn compact_ascii(data: &[u8]) -> Option<Vec<u8>> {
     put(&mut out,&d[start..d.len()]);
     finish(out)
 }
+
+pub fn is_canonical_integers(data: &[u8], signed64: bool) -> bool {
+    if data.len() == 0 { return false; }
+    let encoded = match sorted_utf8(&data) { Some(v) => v, None => { return false; }, };
+    if !std::bytes::equal(&encoded,&data) { return false; }
+    // sorted_utf8 validates JSON syntax, but retains every number's
+    // original bytes. Skip strings before inspecting numeric tokens.
+    let mut p = 0usize;
+    while p < data.len()
+        decreases data.len()-p
+    {
+        let c = data[p];
+        if c == 34 || c == 45 || (48 <= c && c <= 57) {
+            let next = end(&data,p);
+            if next <= p || next > data.len() { return false; }
+            if c != 34 {
+                if c == 45 && (p+1 >= data.len() || data[p+1] == 48) { return false; }
+                let start = if c == 45 { p+1 } else { p };
+                if start >= next { return false; }
+                for i in start..next {
+                    if i >= data.len() || data[i] < 48 || data[i] > 57 { return false; }
+                }
+                if signed64 {
+                    match std::json_value::signed(&data,p) { Some(_) => {}, None => { return false; }, }
+                }
+            }
+            p = next;
+        } else { p += 1; }
+    }
+    true
+}

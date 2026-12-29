@@ -1,0 +1,93 @@
+import audit.NativeProof.DirectBranchReceipt
+import SignedDefs
+import Matched
+open NativeProof EvidenceReplay DirectBranchReceipt
+set_option maxRecDepth 65536
+set_option maxHeartbeats 16000000
+set_option linter.unusedVariables false
+
+namespace LoadWords
+private def kernel : DirectAffineGoal.Kernel := @KERNEL@
+private def e : Expected := ⟨EvidenceSource.profile,@BASE@,@ID@,@DIGEST@⟩
+private def bytes : Bytes := @BYTES@
+private def first : List (List Int) := @FIRST@
+private def second : List (List Int) := @SECOND@
+private def rows : Branches := Prefix.concrete [first,second]
+private def m : Matrix := @FIRST@
+private def nMatrix : Matrix := @SECOND@
+private def a : Weights := @LEFT_WEIGHTS@
+private def b : Weights := @RIGHT_WEIGHTS@
+private theorem packed : EvidenceWire.canonical (certificate e a b) = some bytes := by decide +kernel
+private theorem secondRan : MixedReceipt.invoke kernel 1024 nMatrix b = true := by decide +kernel
+theorem accepted : MixedReceipt.replayPrepared (some (2,rows)) kernel 1024 EvidenceRead.read e bytes = some () := by
+  rw [verdict _ _ _ _ _ _ a b m nMatrix rfl rfl (by decide) packed (by rfl), secondRan]
+  have firstRan : MixedReceipt.invoke kernel 1024 m a = true := by decide +kernel
+  rw [firstRan] <;> rfl
+
+private theorem lengthRow (l n : Int) (h : 0 ≤ l) :
+    0 ≤ value (Prefix.rowOf [0,1,0]) [l,n] := by
+  simp [Prefix.rowOf, value, dot]
+  omega
+private theorem upperRow (l n : Int) (h : n ≤ 16) :
+    0 ≤ value (Prefix.rowOf [16,0,-1]) [l,n] := by
+  simp [Prefix.rowOf, value, dot]
+  omega
+private theorem lowerRow (l n : Int) (h : 0 ≤ n) :
+    0 ≤ value (Prefix.rowOf [0,0,1]) [l,n] := by
+  simp [Prefix.rowOf, value, dot]
+  omega
+private theorem positiveRow (l n : Int) (h : 1 ≤ n) :
+    0 ≤ value (Prefix.rowOf [-1,0,1]) [l,n] := by
+  simp [Prefix.rowOf, value, dot]
+  omega
+private theorem deniedLowerRow (l n : Int) (h : n ≤ 0) :
+    0 ≤ value (Prefix.rowOf [0,0,-1]) [l,n] := by
+  simp [Prefix.rowOf, value, dot]
+  omega
+private theorem deniedUpperRow (l n : Int) (h : 18 ≤ n) :
+    0 ≤ value (Prefix.rowOf [-18,0,1]) [l,n] := by
+  simp [Prefix.rowOf, value, dot]
+  omega
+
+private theorem successor_positive (n : Int) (lo : 0 ≤ n) (nz : n ≠ 0) : 1 ≤ n := by omega
+private theorem failed_lower (n : Int) (h : ¬ 0 ≤ n-1) : n ≤ 0 := by omega
+private theorem failed_upper (n : Int) (h : ¬ n-1 ≤ 16) : 18 ≤ n := by omega
+
+theorem cover (l n : Int) (hlen : 0 ≤ l) (bounds : 0 ≤ n ∧ n ≤ 16) (nz : n ≠ 0)
+    (denied : ¬ (0 ≤ n-1 ∧ n-1 ≤ 16)) : Covered [l,n] rows := by
+  have positive := successor_positive n bounds.1 nz
+  by_cases lower : 0 ≤ n-1
+  · have branch := failed_upper n (fun high => denied ⟨lower,high⟩)
+@RIGHT_COVER@
+  · have branch := failed_lower n lower
+@LEFT_COVER@
+
+theorem printed : @STATEMENT@ := by
+  intro x0_block x0_n _h1 h2 h3
+  apply Classical.byContradiction
+  intro denied
+  exact refutes _ _ [Makoto.Seq.len x0_block, x0_n] rows _ _ accepted
+    (cover _ _ (by simp [Makoto.Seq.len]) h2 h3 denied)
+
+private def changedWeight : Weights := @CHANGED_WEIGHT@
+private def changedBytes : Bytes := @CHANGED_BYTES@
+theorem refusedWeight : MixedReceipt.replayPrepared (some (2,rows)) kernel 1024 EvidenceRead.read e changedBytes = none := by
+  have enc : EvidenceWire.canonical (certificate e changedWeight b) = some changedBytes := by decide +kernel
+  rw [verdict _ _ _ _ _ _ changedWeight b m nMatrix rfl rfl (by decide) enc (by rfl)]
+  have no : MixedReceipt.invoke kernel 1024 m changedWeight = false := by decide +kernel
+  rw [no] <;> rfl
+
+private def wrongSign : List (List Int) := @WRONG@
+private def wrongMatrix : Matrix := @WRONG@
+theorem refusedSign :
+    MixedReceipt.replayPrepared (some (2,Prefix.concrete [wrongSign,second])) kernel 1024 EvidenceRead.read e bytes = none := by
+  rw [verdict _ _ _ _ _ _ a b wrongMatrix nMatrix rfl rfl (by decide) packed (by rfl)]
+  have no : MixedReceipt.invoke kernel 1024 wrongMatrix a = false := by decide +kernel
+  rw [no] <;> rfl
+
+run_cmd checkNativeProofAxioms `LoadWords.accepted
+run_cmd checkNativeProofAxioms `LoadWords.cover
+run_cmd checkNativeProofAxioms `LoadWords.printed
+run_cmd checkNativeProofAxioms `LoadWords.refusedWeight
+run_cmd checkNativeProofAxioms `LoadWords.refusedSign
+end LoadWords

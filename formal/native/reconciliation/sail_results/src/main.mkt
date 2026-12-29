@@ -1,0 +1,321 @@
+mod cases;
+use std::decimal::argument;
+use std::json_edit::swap_values;
+use std::json_edit::replace_value;
+use std::json_edit::remove_member;
+use std::json::end;
+use std::json_value::at_path;
+use std::bytes::equal;
+use std::bytes::copy;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::boolean;
+use std::json_value::same;
+use std::json_value::same_encoded;
+use std::json_object::checked;
+
+fn refuse(text: &[u8]) -> Option<Vec<u8>> uses io
+    ensures result == None
+{
+    eprint_bytes(&text);
+    eprint_bytes(b"\n");
+    None
+}
+
+fn add(left: u64, right: u64) -> Option<u64> {
+    if left > u64::MAX-right { return None; }
+    Some(left+right)
+}
+
+fn amount(doc: &[u8], row: usize, key: &[u8]) -> Option<u64> {
+    unsigned(&doc,field(&doc,row,&key))
+}
+
+fn images(doc: &[u8], link: usize, chain: bool) -> bool {
+    let at = field(&doc,link,b"images");
+    if chain {
+        return is_value(&doc,at,b"[\"a53af1f7dcca9294ccf170d4cde4f04846d297b90104b02cc95ebbcde16d3a4f\",\"217c1092f895f54c8d8ff79fd05fb857100483fa3fef1d2b1d623051bcd3a0e7\"]");
+    }
+    is_value(&doc,at,b"[\"9b808576fdf646407b44747875b3a770f9e833104028affa96c188eeabb7e909\",\"20d2a17753f4820c326f1b18a1c51026e9a7964ad5d0af2e489030e31fba0864\"]")
+}
+
+fn bound(doc: &[u8], steps: usize, batches: usize, chain: bool) -> Option<()> uses alloc {
+    let regions = field(&doc,steps,b"regions");
+    let hashes = field(&doc,batches,b"hashes");
+    let entries = member_offsets(&doc,regions)?;
+    let keys = member_offsets(&doc,hashes)?;
+    if amount(&doc,steps,b"words")? != 1949 || entries.len() != keys.len() { return None; }
+    let batch = field(&doc,field(&doc,regions,b"batch"),b"sha256");
+    if chain {
+        if !is_value(&doc,batch,b"\"f64bd79044fdaa23181b7fc7f4b5566fda343d8e1c47e4facb594387354c872d\"") { return None; }
+    } else if !is_value(&doc,batch,b"\"22376febd1da629fd9247640c5f3591c03f9e3c8e35d24a6d197c6f4cef23814\"") {
+        return None;
+    }
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let key = string(&doc,entries[i].key)?;
+        if !same(&doc,field(&doc,entries[i].value,b"sha256"),field(&doc,hashes,&key)) { return None; }
+    }
+    Some(())
+}
+
+fn required(name: &[u8]) -> usize
+    ensures result <= 12
+{
+    if equal(&name,b"empty") { return 0; }
+    if equal(&name,b"group") { return 1; }
+    if equal(&name,b"suffix") { return 2; }
+    if equal(&name,b"overflow-after-group") { return 3; }
+    if equal(&name,b"mixed-after-group") { return 4; }
+    if name.len() == 7 && equal(&name[0..6],b"error-") && name[6] >= 49 && name[6] <= 55 {
+        return name[6] as usize - 44;
+    }
+    12
+}
+
+// Track the twelve cases by label. The extended run interleaves additional
+// rows, so neither the number of cases nor their order identifies them.
+fn batches(doc: &[u8], at: usize) -> Option<[u64;2]> uses alloc {
+    let trials = array_offsets(&doc,field(&doc,at,b"trials"))?;
+    let extended = boolean(&doc,field(&doc,at,b"extended"))?;
+    let cases = if extended { 253usize } else { 12usize };
+    if trials.len() != cases || amount(&doc,at,b"cases")? != cases as u64 { return None; }
+    let mut found = [false;12];
+    let accepted = [0u64,256,257,257,294,0,0,0,0,0,0,0];
+    let statuses = [0u64,0,0,5,1,1,2,3,4,5,6,7];
+    let mut total = 0u64;
+    for i in 0usize..trials.len() {
+        if i >= trials.len() { return None; }
+        let row = trials[i];
+        total = add(total,amount(&doc,row,b"steps")?)?;
+        let name = string(&doc,field(&doc,row,b"name"))?;
+        let k = required(&name);
+        if k < 12 {
+            found[k] = amount(&doc,row,b"accepted")? == accepted[k] &&
+                       amount(&doc,row,b"status")? == statuses[k];
+        }
+    }
+    for i in 0usize..12usize { if !found[i] { return None; } }
+    if total != amount(&doc,at,b"steps")? { return None; }
+    Some([cases as u64,total])
+}
+
+fn decisions(doc: &[u8], chain: usize) -> Option<()> {
+    let up = field(&doc,chain,b"resolver");
+    let wrap = field(&doc,chain,b"diagnostic");
+    if amount(&doc,up,b"initial")? != 0 || amount(&doc,up,b"final")? != 1 ||
+       amount(&doc,up,b"steps")? != 6116 || amount(&doc,wrap,b"initial")? != u64::MAX ||
+       amount(&doc,wrap,b"final")? != 0 || amount(&doc,wrap,b"steps")? != 6120 { return None; }
+    Some(())
+}
+
+fn expected_steps(words: u64, reps: u64) -> Option<u64> {
+    if words > 4377 { return None; }
+    if reps == 1 { return Some(words); }
+    if reps == 16 { return Some(16*words); }
+    None
+}
+
+fn steps(doc: &[u8], at: usize, reps: u64) -> Option<[u64;2]> uses alloc {
+    let entries = member_offsets(&doc,field(&doc,at,b"regions"))?;
+    let expected = amount(&doc,at,b"words")?;
+    if amount(&doc,at,b"trials")? != reps ||
+       amount(&doc,at,b"seed")? != 8923061 || amount(&doc,at,b"registers_per_step")? != 66 ||
+       amount(&doc,at,b"steps")? != expected_steps(expected,reps)? { return None; }
+    let mut words = 0u64;
+    let mut branches = 0u64;
+    let mut outcomes = 0u64;
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let row = entries[i].value;
+        let count = amount(&doc,row,b"words")?;
+        if amount(&doc,row,b"steps")? != expected_steps(count,reps)? { return None; }
+        words = add(words,count)?;
+        branches = add(branches,amount(&doc,row,b"conditional_branches")?)?;
+        outcomes = add(outcomes,amount(&doc,row,b"both_outcomes")?)?;
+    }
+    if words != expected { return None; }
+    Some([branches,outcomes])
+}
+
+fn summary(doc: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let chain = field(&doc,0,b"chain");
+    let slices = field(&doc,0,b"slices");
+    let members = member_offsets(&doc,0)?;
+    if members.len() != 2 || chain == doc.len() || slices == doc.len() {
+        return refuse(b"missing linked driver");
+    }
+    let links = [chain,slices];
+    let mut calls = 0u64;
+    let mut total = 0u64;
+    for i in 0usize..2usize {
+        let link = links[i];
+        if !images(&doc,link,i == 0) { return refuse(b"wrong image set"); }
+        let individual = field(&doc,link,b"individual");
+        let group = field(&doc,link,b"batches");
+        if bound(&doc,individual,group,i == 0) == None { return refuse(b"inconsistent trial regions"); }
+        let t = match batches(&doc,group) {
+            Some(pair) => pair, None => { return refuse(b"incomplete batch execution"); },
+        };
+        calls = add(calls,t[0])?;
+        total = add(total,t[1])?;
+        if i == 0 && decisions(&doc,link) == None { return refuse(b"missing Sail counter decisions"); }
+    }
+    let left = field(&doc,field(&doc,chain,b"batches"),b"trials");
+    let right = field(&doc,field(&doc,slices,b"batches"),b"trials");
+    if !same(&doc,left,right) { return refuse(b"different batch results"); }
+    let checks = [field(&doc,chain,b"individual"),field(&doc,chain,b"caller"),field(&doc,slices,b"individual")];
+    let reps = amount(&doc,checks[0],b"trials")?;
+    if (reps != 1 && reps != 16) || amount(&doc,checks[1],b"words")? != 479 {
+        return refuse(b"incomplete Sail replay");
+    }
+    let mut branches = 0u64;
+    let mut covered = 0u64;
+    for i in 0usize..3usize {
+        let t = match steps(&doc,checks[i],reps) {
+            Some(pair) => pair, None => { return refuse(b"incomplete single-step replay"); },
+        };
+        branches = add(branches,t[0])?;
+        covered = add(covered,t[1])?;
+    }
+    if branches != 327 || covered != (if reps == 16 { 327u64 } else { 0u64 }) {
+        return refuse(b"missing branch coverage");
+    }
+    let mut out = writer();
+    put(&mut out,b"{\"both_outcomes\":");
+    number(&mut out,covered);
+    put(&mut out,b",\"call_steps\":");
+    number(&mut out,total);
+    put(&mut out,b",\"conditional_sites\":327,\"model_sha256\":\"d65d3d2747bfc627b2b20051b6383aa250cdf836fc1eda3b45113348c001fefa\",");
+    put(&mut out,b"\"refusal_steps\":12236,\"runtime\":\"8217b279ef55b3c32e792b9683a75f2ce0cfad29\",\"single_steps\":");
+    if reps > 16 { return None; }
+    number(&mut out,4377*reps);
+    put(&mut out,b",\"snapshot_sha256\":\"44b10531cb18ebbaebf8ac63f1b7a2f73950e693aeef874f216e759f31463d6e\",");
+    put(&mut out,b"\"source\":\"f7e11ae2622b099bfe5211aa7c37e38b9a653afb\",\"whole_calls\":");
+    number(&mut out,calls);
+    put(&mut out,b"}");
+    finish(out)
+}
+
+// Held-out report controls. The host supplies a canonical JSON document
+// with keys sorted recursively, as in the archived Sail reports.
+fn mutation(doc: &[u8], which: u64) -> Option<Vec<u8>> uses alloc {
+    let chain = field(&doc,0,b"chain");
+    if which == 0 {
+        let images = field(&doc,chain,b"images");
+        return swap_values(&doc,item(&doc,images,0),item(&doc,images,1));
+    }
+    if which == 1 || which == 5 {
+        let regions = at_path(&doc,chain,b"[\"caller\",\"regions\"]",0)?;
+        let pos = if which == 1 { at_path(&doc,regions,b"[\"counter\",\"steps\"]",0)? }
+                  else { at_path(&doc,regions,b"[\"handler\",\"both_outcomes\"]",0)? };
+        let n = unsigned(&doc,pos)?;
+        if n == 0 { return None; }
+        let mut out = writer();
+        number(&mut out,n-1);
+        let value = finish(out)?;
+        return replace_value(&doc,pos,&value);
+    }
+    if which == 2 {
+        let trials = at_path(&doc,chain,b"[\"batches\",\"trials\"]",0)?;
+        let rows = array_offsets(&doc,trials)?;
+        if rows.len() != 12 { return None; }
+        return replace_value(&doc,field(&doc,rows[11],b"status"),b"0");
+    }
+    if which == 3 {
+        return replace_value(&doc,at_path(&doc,chain,b"[\"diagnostic\",\"final\"]",0)?,b"1");
+    }
+    if which == 4 {
+        let slot = at_path(&doc,0,b"[\"slices\",\"batches\",\"trials\",1,\"ledger_sha256\"]",0)?;
+        return replace_value(&doc,slot,b"\"0000000000000000000000000000000000000000000000000000000000000000\"");
+    }
+    None
+}
+
+// Match the independent machine archives without importing their
+// judgments into fresh replay.
+fn compare(doc: &[u8], machine: &[u8], chain: bool) -> Option<()> uses alloc {
+    let link = if chain { field(&doc,0,b"chain") } else { field(&doc,0,b"slices") };
+    let images = field(&doc,link,b"images");
+    let rows = array_offsets(&machine,field(&machine,0,b"links"))?;
+    if rows.len() != 2 { return None; }
+    for i in 0usize..2usize {
+        if i >= rows.len() { return None; }
+        if !same_encoded(&doc,item(&doc,images,i),&machine,field(&machine,rows[i],b"image_sha256")) { return None; }
+    }
+    let hashes = at_path(&doc,link,b"[\"batches\",\"hashes\"]",0)?;
+    let target = at_path(&machine,0,b"[\"isa\",\"hashes\"]",0)?;
+    if !same_encoded(&doc,hashes,&machine,target) { return None; }
+    if chain {
+        let observed = at_path(&machine,0,b"[\"caller_isa\",\"sleigh\",\"regions\"]",0)?;
+        let entries = member_offsets(&machine,observed)?;
+        let callers = at_path(&doc,link,b"[\"caller\",\"regions\"]",0)?;
+        let regions = member_offsets(&doc,callers)?;
+        if regions.len() != entries.len() { return None; }
+        for i in 0usize..entries.len() {
+            if i >= entries.len() { return None; }
+            let name = string(&machine,entries[i].key)?;
+            let actual = field(&doc,callers,&name);
+            let expected = entries[i].value;
+            if !same_encoded(&doc,field(&doc,actual,b"words"),&machine,field(&machine,expected,b"words")) ||
+               !same_encoded(&doc,field(&doc,actual,b"sha256"),&machine,field(&machine,expected,b"sha256")) {
+                return None;
+            }
+        }
+    }
+    Some(())
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"requests") { return cases::column(&mode); }
+    let raw = read_argument(2,16777216)?;
+    let doc = checked(&raw)?;
+    if equal(&mode,b"check") {
+        let expected = cases::column(&mode)?;
+        if !equal(&expected,&doc) { return refuse(b"unexpected Sail observation"); }
+        return Some(doc);
+    }
+    if equal(&mode,b"mutate") { return mutation(&doc,argument(3,5)?); }
+    if equal(&mode,b"compare") {
+        let a = read_argument(3,67108864)?;
+        let b = read_argument(4,67108864)?;
+        let chain = checked(&a)?;
+        let slices = checked(&b)?;
+        let answer = summary(&doc)?;
+        if compare(&doc,&chain,true) == None || compare(&doc,&slices,false) == None {
+            return refuse(b"different machine archive");
+        }
+        return Some(answer);
+    }
+    if equal(&mode,b"single") || equal(&mode,b"extended") {
+        let at = field(&doc,0,b"links");
+        let stop = end(&doc,at);
+        if at >= stop || stop > doc.len() { return None; }
+        let result_doc = summary(&doc[at..stop])?;
+        if equal(&mode,b"extended") {
+            let expected = remove_member(&doc,0,b"links")?;
+            if !equal(&expected,&result_doc) { return refuse(b"different extended summary"); }
+        } else if amount(&result_doc,0,b"whole_calls")? != 24 {
+            return refuse(b"different short trial count");
+        }
+        return copy(&doc[at..stop]);
+    }
+    if equal(&mode,b"summary") { return summary(&doc); }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() { Some(out) => { print_bytes(&out); 0 }, None => 1, }
+}

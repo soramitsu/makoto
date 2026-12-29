@@ -97,7 +97,24 @@ pub fn write_new(path: &[u8], data: &[u8]) -> Result<(), i64> {
     written
 }
 
-pub fn create_dir_all(path: &[u8]) -> Result<(), i64> {
+pub fn hard_link(src: &[u8], dst: &[u8]) -> Result<(), i64> {
+    if src.len() == 0 || dst.len() == 0 {
+        return Err(-22);
+    }
+    let status = os_link(&src, src.len(), &dst, dst.len());
+    if status < 0 {
+        return Err(status);
+    }
+    Ok(())
+}
+
+fn directories(path: &[u8], exclusive: bool) -> Result<(), i64>
+    uses fs
+    ensures match result {
+        Ok(_) => path.len() > 0,
+        Err(e) => -4095 <= e && e < 0,
+    }
+{
     if path.len() == 0 {
         return Err(-22);
     }
@@ -119,7 +136,7 @@ pub fn create_dir_all(path: &[u8]) -> Result<(), i64> {
         }
         status = os_mkdir(&path, path.len());
     }
-    if status == -17 {
+    if status == -17 && !exclusive {
         let h = os_open(&path, path.len(), 2);
         if h < 0 {
             return Err(h);
@@ -130,4 +147,23 @@ pub fn create_dir_all(path: &[u8]) -> Result<(), i64> {
         return Err(status);
     }
     Ok(())
+}
+
+pub fn create_dir_all(path: &[u8]) -> Result<(), i64> {
+    directories(&path, false)
+}
+
+pub fn create_dir_new(path: &[u8]) -> Result<(), i64> {
+    if path.len() == 0 {
+        return Err(-22);
+    }
+    // A trailing separator must not create the leaf in the parent loop.
+    let mut n = path.len();
+    while n > 1 && path[n - 1] == 47
+        invariant n <= path.len()
+        decreases n
+    {
+        n -= 1;
+    }
+    directories(&path[0..n], true)
 }

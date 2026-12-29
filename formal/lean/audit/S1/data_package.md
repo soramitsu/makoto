@@ -48,7 +48,8 @@ meaning. The [derivations](DataLawRoutes.lean) include the mask involution,
 the byte round trip, the [ledger sum](data_lemma_sum.md) and three
 [Norito writer laws](data_lemma_digits.md). The interpretation check
 supports acyclic definitions in the given order, the singleton
-recursive ledger sum and the [workspace model](DataWorkspaceModel.lean).
+recursive ledger sum, [guarded countdowns](DataCountdown.lean)
+and the [workspace model](DataWorkspaceModel.lean).
 The latter takes `total(-1) = 0` to extend the recurrence outside its
 declared domain. Its proof covers every argument list and makes no
 uniqueness claim. The local writer model does not establish a
@@ -63,7 +64,7 @@ writer laws alone cannot admit that package.
 | [Octet](OctetComplete.lean) | The kernel proves package acceptance and correctness from the canonical x86-64 Windows Core. The public boundary function maps 255 to 0 and 256 to 77. The reader is checked for every modeled stream. |
 | [Escape](EscapeComplete.lean) | The kernel decodes the 6,890 Windows Core bytes and proves the single function postcondition directly from the exact XOR assignment equation. The entry has an empty row and still passes every function check. |
 | [Reader examples](ReaderExamples.lean) | Both reader programs satisfy the executable theorem and every scalar example. Reversing each example's sign fails the check. |
-| [Transfer](DataPackageFilesVM.lean) | The evaluator accepted the x86-64 Windows Core, five bodies, 20 function certificates and eight example questions. The [kernel replay](transfer_kernel.py) constructs a separate proof for this concrete program. |
+| [Transfer](DataPackageFilesVM.lean) | The evaluator accepted the x86-64 Windows Core, five bodies, 20 function certificates and eight example questions. The [kernel replay](transfer_kernel.sh) constructs a separate proof for this concrete program. |
 
 The octet proof decodes 8,198 bytes of [Core](OctetData.lean), regenerates
 [both questions](OctetAsked.lean) including all hypotheses, checks the
@@ -102,8 +103,11 @@ evaluation of the regenerated terms. These results use rules v1.
 
 ## Reproduce
 
-Use Python 3.12, Lean 4.30.0 and `leanchecker` on Linux or WSL. Start in
-the repository root. Allow up to 7 GB of memory per parallel Lean process.
+Run from the repository root with Lean 4.30.0 and `leanchecker`.
+Allow 7 GB per parallel Lean process and up to 15 GB each for
+`DataCertCalls`, `DataCertMoves` and the transfer reductions. The
+[package driver](../../../native/s1_package/README.md) prepares the
+module order, compares the replay sources and records each transcript.
 The [service planner](real_goals.md#shared-service-replay-driver)
 checks the packed literals, Transfer row order and receipt identities.
 Use current `kamotsu` and `makotoc` with `jq`, `shasum`, `zip` and `unzip`.
@@ -114,7 +118,7 @@ checks when supplied with those archives.
 ```sh
 audit=formal/lean/audit/S1
 sh "$audit/service/check-package.sh"
-python3 -B "$audit/data_package.py" --work /tmp/s1-package --jobs 2
+sh "$audit/data_package.sh" --work /tmp/s1-package --jobs 2
 ```
 
 For a comparison to the original octet bundle and a fresh transfer replay
@@ -123,10 +127,10 @@ for transfer. The Core file contains no trailing newline. Each work
 directory must be new.
 
 ```sh
-python3 -B "$audit/data_package.py" --work /tmp/s1-windows --jobs 2 \
+sh "$audit/data_package.sh" --work /tmp/s1-windows --jobs 2 \
   --octet "$REVIEWED/octet.zip" --transfer "$REVIEWED/transfer.zip" \
   --core "$CORES/transfer.json" --escape /tmp/s1-windows-comparison/inputs/escape.json
-python3 -B "$audit/transfer_kernel.py" --checked /tmp/s1-windows --work /tmp/s1-transfer \
+sh "$audit/transfer_kernel.sh" --checked /tmp/s1-windows --work /tmp/s1-transfer \
   --transfer "$REVIEWED/transfer.zip" --core "$CORES/transfer.json" --jobs 2
 ```
 

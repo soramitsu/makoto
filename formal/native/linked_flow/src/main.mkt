@@ -1,0 +1,877 @@
+// Propose a stack depth for each reachable ARM64 instruction. Flow.lean
+// checks the proposal again against the linked words during qualification.
+use std::json::field;
+use std::byte_writer::Writer;
+use std::byte_writer::put_json;
+use std::byte_writer::hexadecimal;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::little_endian::load32;
+use std::bit_fields::relative;
+use std::bit_fields::sign_extend;
+use std::file_args::read_argument;
+use std::bytes::equal;
+
+struct Environment {
+    starts: Vec<u64>,
+    probes: Vec<u64>,
+    imports: Vec<u64>,
+    stops: Vec<u64>,
+}
+
+fn append(xs: &mut Vec<u64>, value: u64) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut xs,1);
+    if !room { return None; }
+    vec_push(&mut xs,value);
+    Some(())
+}
+
+fn list(d: &[u8], key: &[u8]) -> Option<Vec<u64>> uses alloc {
+    let rows = array_offsets(&d,field(&d,0,&key))?;
+    let mut values: Vec<u64> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let pc = unsigned(&d,rows[i])?;
+        append(&mut values,pc)?;
+    }
+    Some(values)
+}
+
+fn environment(d: &[u8]) -> Option<Environment> uses alloc {
+    let starts = list(&d,b"starts")?;
+    linked_environment(&d,starts)
+}
+
+fn linked_environment(d: &[u8], starts: Vec<u64>) -> Option<Environment> uses alloc {
+    let probes = list(&d,b"probes")?;
+    let rows = array_offsets(&d,field(&d,0,b"imports"))?;
+    let mut imports: Vec<u64> = vec_new();
+    let mut stops: Vec<u64> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let pair = array_offsets(&d,rows[i])?;
+        if pair.len() != 2 { return None; }
+        let addr = unsigned(&d,pair[0])?;
+        append(&mut imports,addr)?;
+        if is_value(&d,pair[1],b"\"_exit\"") || is_value(&d,pair[1],b"\"___stack_chk_fail\"") {
+            append(&mut stops,addr)?;
+        }
+    }
+    Some(Environment { starts:starts, probes:probes, imports:imports, stops:stops })
+}
+
+fn contains(xs: &[u64], value: u64) -> bool {
+    for i in 0usize..xs.len() { if xs[i] == value { return true; } }
+    false
+}
+
+// Positive means the instruction consumes stack space. Indexed loads and
+// stores write back their signed, scaled displacement only in modes 1,3.
+fn delta(w: u32) -> Option<i128> {
+    let group = (w>>25)&15;
+    let rn = (w>>5)&31;
+    let rd = w&31;
+    if group == 7 || group == 15 { return Some(0); }
+    if group == 5 || group == 13 {
+        if (w&0x1fe00000) == 0x0b200000 && rd == 31 && ((w>>29)&1) == 0 { return None; }
+        return Some(0);
+    }
+    if group == 8 || group == 9 {
+        let op = w&0x1f800000;
+        if op == 0x11000000 {
+            if rd != 31 || ((w>>29)&1) != 0 { return Some(0); }
+            if rn != 31 { return None; }
+            let imm = ((w>>10)&4095) as i128;
+            let k = if ((w>>22)&1) != 0 { imm*4096 } else { imm };
+            if ((w>>30)&1) == 0 { return Some(-k); }
+            return Some(k);
+        }
+        if op == 0x12000000 {
+            if rd == 31 && ((w>>29)&3) != 3 { return None; }
+            return Some(0);
+        }
+        if (w&0x1f000000) == 0x10000000 || op == 0x12800000 || op == 0x13000000 || op == 0x13800000 {
+            return Some(0);
+        }
+    }
+    if group == 4 || group == 6 || group == 12 || group == 14 {
+        if rn != 31 { return Some(0); }
+        if (w&0x3a000000) == 0x28000000 {
+            let mode = (w>>23)&3;
+            if mode != 1 && mode != 3 { return Some(0); }
+            let factor = if ((w>>26)&1) != 0 { (w>>30)&3 } else { (w>>31)&1 };
+            let k = sign_extend(((w>>15)&127) as u64,7)? as i128;
+            let scale = (4u64 <<% factor) as i128;
+            return Some(-k*scale);
+        }
+        let op = w&0x3b000000;
+        if op == 0x39000000 || op == 0x18000000 { return Some(0); }
+        if op == 0x38000000 {
+            let mode = (w>>10)&3;
+            if ((w>>21)&1) != 0 {
+                if mode != 2 { return None; }
+                return Some(0);
+            }
+            if mode == 1 || mode == 3 { return Some(-(sign_extend(((w>>12)&511) as u64,9)? as i128)); }
+            return Some(0);
+        }
+    }
+    None
+}
+
+struct Graph {
+    base: u64,
+    depths: Vec<u64>,
+    pending: Vec<[u64;2]>,
+    top: usize,
+    order: [usize;5],
+    used: usize,
+    counts: [u64;5],
+}
+
+// The LIFO walk follows fallthrough first. Keep counter names in the
+// order of their first occurrences for the serialized Flow report.
+fn enqueue(g: &mut Graph, pc: u64, depth: u64) -> Option<()> uses alloc {
+    if pc < g.base || (pc-g.base)%4 != 0 || depth%16 != 0 { return None; }
+    let off = (pc-g.base)/4;
+    if off > 16777216 { return None; }
+    let pos = off as usize;
+    if pos >= g.depths.len() { return None; }
+    let i = g.top;
+    if i > 16777216 || i > g.pending.len() { return None; }
+    if i == g.pending.len() {
+        let room = vec_try_reserve(&mut g.pending,1);
+        if !room { return None; }
+        vec_push(&mut g.pending,[off,depth]);
+    } else {
+        if i >= g.pending.len() { return None; }
+        g.pending[i] = [off,depth];
+    }
+    g.top = i+1;
+    Some(())
+}
+
+fn bump(g: &mut Graph, k: usize) -> Option<()> {
+    if k >= 5 || g.counts[k] >= 16777216 { return None; }
+    if g.counts[k] == 0 {
+        let pos = g.used;
+        if pos >= 5 { return None; }
+        g.order[pos] = k;
+        g.used = pos+1;
+    }
+    g.counts[k] += 1;
+    Some(())
+}
+
+fn target(env: &Environment, pc: u64, w: u32, width: u32) -> Option<u64> {
+    let bits = if width == 26 { w&0x3ffffff } else if width == 19 { (w>>5)&0x7ffff } else { (w>>5)&0x3fff };
+    let p = relative(pc,bits as u64,width,2)?;
+    if p > u64::MAX-4 || contains(&env.probes,p) || contains(&env.probes,p+4) { return None; }
+    Some(p)
+}
+
+fn follow(g: &mut Graph, env: &Environment, pc: u64, depth: u64, w: u32) -> Option<()> uses alloc {
+    if pc > u64::MAX-4 { return None; }
+    let mut d = depth;
+    if w == 0xd65f03c0 {
+        if depth != 0 { return None; }
+        return bump(&mut g,0);
+    }
+    if w == 0xd63f0200 {
+        if !contains(&env.probes,pc) { return None; }
+        bump(&mut g,1)?;
+    } else if (w&0x7c000000) == 0x14000000 {
+        let addr = target(&env,pc,w,26)?;
+        if (w>>31) != 0 {
+            if !contains(&env.starts,addr) && !contains(&env.imports,addr) { return None; }
+            bump(&mut g,2)?;
+            if contains(&env.stops,addr) { return Some(()); }
+        } else if addr >= g.base && (addr-g.base)/4 < g.depths.len() as u64 {
+            return enqueue(&mut g,addr,depth);
+        } else {
+            if depth != 0 || !contains(&env.starts,addr) { return None; }
+            return bump(&mut g,3);
+        }
+    } else if (w&0xff000010) == 0x54000000 || (w&0x7e000000) == 0x34000000 || (w&0x7e000000) == 0x36000000 {
+        let width = if (w&0x7e000000) == 0x36000000 { 14u32 } else { 19u32 };
+        let addr = target(&env,pc,w,width)?;
+        enqueue(&mut g,addr,depth)?;
+        bump(&mut g,4)?;
+    } else {
+        let diff = delta(w)?;
+        if diff < -16777216 || diff > 16777216 { return None; }
+        let next = (depth as i128)+diff;
+        if next < 0 || next > u64::MAX as i128 { return None; }
+        d = next as u64;
+    }
+    enqueue(&mut g,pc+4,d)
+}
+
+fn label(i: usize) -> Option<Vec<u8>> uses alloc {
+    if i == 0 { return std::bytes::copy(b"returns"); }
+    if i == 1 { return std::bytes::copy(b"stack_probe_calls"); }
+    if i == 2 { return std::bytes::copy(b"direct_calls"); }
+    if i == 3 { return std::bytes::copy(b"tail_calls"); }
+    if i == 4 { return std::bytes::copy(b"conditional_branches"); }
+    None
+}
+
+fn analyze(env: &Environment, start: u64, code: &[u8]) -> Option<Graph> uses alloc {
+    if code.len() == 0 || code.len()%4 != 0 || code.len() > 67108864 || start > u64::MAX-67108864 { return None; }
+    let mut g = Graph { base:start, depths:vec_new(), pending:vec_new(), top:0,
+                        counts:[0u64;5], order:[0usize;5], used:0 };
+    for i in 0usize..code.len()/4 { append(&mut g.depths,u64::MAX)?; }
+    enqueue(&mut g,start,0)?;
+    // Each fresh word schedules at most two edges. A previously reached
+    // word checks its depth and cannot add any further work.
+    if code.len() > 67108864 { return None; }
+    let limit = code.len()/2+1;
+    for i in 0usize..limit {
+        if g.top == 0 { break; }
+        let index = g.top-1;
+        g.top = index;
+        if index >= g.pending.len() { return None; }
+        let pending = g.pending[index];
+        let off = pending[0];
+        if off > 16777216 || start > u64::MAX-67108864 { return None; }
+        let pos = off as usize;
+        if pos >= g.depths.len() || pos >= 16777216 { return None; }
+        let d = pending[1];
+        let prior = g.depths[pos];
+        if prior != u64::MAX {
+            if prior != d { return None; }
+            continue;
+        }
+        g.depths[pos] = d;
+        follow(&mut g,&env,start+4*off,d,load32(&code,4*pos))?;
+    }
+    if g.top != 0 { return None; }
+    Some(g)
+}
+
+fn annotate(env: &Environment, start: u64, code: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let g = analyze(&env,start,&code)?;
+    let mut out = writer();
+    put(&mut out,b"[[");
+    for i in 0usize..g.depths.len() {
+        if i >= g.depths.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        if g.depths[i] == u64::MAX { put(&mut out,b"null"); }
+        else { number(&mut out,g.depths[i]); }
+    }
+    put(&mut out,b"],{");
+    for j in 0usize..g.used {
+        if j >= 5 { return None; }
+        let i = g.order[j];
+        if i >= 5 { return None; }
+        if j != 0 { put(&mut out,b","); }
+        let text = label(i)?;
+        put(&mut out,b"\"");
+        put(&mut out,&text);
+        put(&mut out,b"\":");
+        number(&mut out,g.counts[i]);
+    }
+    put(&mut out,b"}]");
+    finish(out)
+}
+
+
+// The image reader supplies the exact file ranges and sorted entry PCs.
+// A branch-only observation can keep dead words; a proof must close every
+// instruction in the image.
+#[derive(Copy)]
+struct Routine {
+    base: u64,
+    lo: usize,
+    hi: usize,
+    local: u64,
+    budget: u64,
+    rank: u64,
+}
+
+fn functions(d: &[u8], image: &[u8]) -> Option<Vec<Routine>> uses alloc {
+    let rows = array_offsets(&d,field(&d,0,b"functions"))?;
+    if rows.len() == 0 || rows.len() > 16777216 { return None; }
+    let mut items: Vec<Routine> = vec_new();
+    let mut next = 0u64;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = array_offsets(&d,rows[i])?;
+        if row.len() != 3 { return None; }
+        let base = unsigned(&d,row[0])?;
+        let offset = unsigned(&d,row[1])?;
+        let length = unsigned(&d,row[2])?;
+        if length == 0 || length%4 != 0 || length > 67108864 || base < next || base > u64::MAX-length
+            || offset > image.len() as u64 || length > (image.len() as u64)-offset { return None; }
+        next = base+length;
+        let item = Routine { base:base, lo:offset as usize, hi:(offset+length) as usize, local:0,budget:0,rank:0 };
+        let ok = vec_try_reserve(&mut items,1);
+        if !ok { return None; }
+        vec_push(&mut items,item);
+    }
+    Some(items)
+}
+
+fn body(r: Routine, image: &[u8], env: &Environment) -> Option<Graph> uses alloc {
+    if r.lo > r.hi || r.hi > image.len() { return None; }
+    analyze(&env,r.base,&image[r.lo..r.hi])
+}
+
+fn view(out: &mut Writer, d: &[u8], image: &[u8]) -> Option<()> uses alloc {
+    let segments = array_offsets(&d,field(&d,0,b"segments"))?;
+    let mut found = false;
+    for i in 0usize..segments.len() {
+        if i >= segments.len() { return None; }
+        let row = array_offsets(&d,segments[i])?;
+        if row.len() != 7 { return None; }
+        let off = unsigned(&d,row[0])? as usize;
+        if off > image.len() || image.len()-off < 16 { return None; }
+        if !equal(&image[off..off+7],b"__TEXT\0") { continue; }
+        if found { return None; }
+        found = true;
+        put(&mut out,b"{\"segment\":[");
+        put_json(&mut out,&d,row[1])?;
+        put(&mut out,b",");
+        put_json(&mut out,&d,row[3])?;
+        put(&mut out,b",");
+        put_json(&mut out,&d,row[4])?;
+    }
+    if !found { return None; }
+    let sections = array_offsets(&d,field(&d,0,b"sections"))?;
+    let id = unsigned(&d,field(&d,0,b"text"))? as usize;
+    if id >= sections.len() { return None; }
+    let section = array_offsets(&d,sections[id])?;
+    if section.len() != 6 { return None; }
+    put(&mut out,b"],\"text\":[");
+    put_json(&mut out,&d,section[2])?;
+    put(&mut out,b",");
+    put_json(&mut out,&d,section[4])?;
+    put(&mut out,b",");
+    put_json(&mut out,&d,section[3])?;
+    put(&mut out,b"],\"functions\":");
+    put_json(&mut out,&d,field(&d,0,b"functions"))?;
+    Some(())
+}
+
+fn bind_names(out: &mut Writer, d: &[u8], image: &[u8]) -> Option<()> uses alloc {
+    let patches = array_offsets(&d,field(&d,0,b"patches"))?;
+    let mut first = true;
+    put(&mut out,b"[");
+    for i in 0usize..patches.len() {
+        if i >= patches.len() { return None; }
+        let row = array_offsets(&d,patches[i])?;
+        if row.len() == 1 { continue; }
+        if row.len() != 5 { return None; }
+        let a = unsigned(&d,row[1])? as usize;
+        let b = unsigned(&d,row[2])? as usize;
+        if a >= b || b > image.len() { return None; }
+        let name = std::json_string::encode_ascii(&image[a..b])?;
+        if !first { put(&mut out,b","); }
+        first = false;
+        put(&mut out,b"[");
+        put_json(&mut out,&d,row[0])?;
+        put(&mut out,b",");
+        put(&mut out,&name);
+        put(&mut out,b",");
+        put_json(&mut out,&d,row[3])?;
+        put(&mut out,b",");
+        put_json(&mut out,&d,row[4])?;
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn observation(index: &[u8], links: &[u8], image: &[u8], branches: bool) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    view(&mut out,&index,&image)?;
+    put(&mut out,b",\"imports\":");
+    put_json(&mut out,&links,field(&links,0,b"imports"))?;
+    put(&mut out,b",\"probes\":");
+    put_json(&mut out,&links,field(&links,0,b"probes"))?;
+    put(&mut out,b",\"bindings\":");
+    bind_names(&mut out,&index,&image)?;
+    put(&mut out,b",\"depths\":[");
+    if branches {
+        let routines = functions(&index,&image)?;
+        let env = setup(&routines,&links)?;
+        let mut first = true;
+        for i in 0usize..routines.len() {
+            if i >= routines.len() { return None; }
+            let r = routines[i];
+            let g = body(r,&image,&env)?;
+            for j in 0usize..g.depths.len() {
+                if j >= g.depths.len() || j >= 16777216 || r.base > u64::MAX-67108864
+                    || r.lo > image.len() || 4*j+4 > image.len()-r.lo { return None; }
+                if load32(&image,r.lo+4*j)>>26 != 5 { continue; }
+                if !first { put(&mut out,b","); }
+                first = false;
+                put(&mut out,b"[");
+                number(&mut out,r.base+4*(j as u64));
+                put(&mut out,b",");
+                if g.depths[j] == u64::MAX { put(&mut out,b"null"); }
+                else { number(&mut out,g.depths[j]); }
+                put(&mut out,b"]");
+            }
+        }
+    }
+    put(&mut out,b"]}");
+    finish(out)
+}
+
+fn setup(routines: &[Routine], links: &[u8]) -> Option<Environment> uses alloc {
+    let mut starts: Vec<u64> = vec_new();
+    for i in 0usize..routines.len() { append(&mut starts,routines[i].base)?; }
+    linked_environment(&links,starts)
+}
+
+struct Totals {
+    order: [usize;5],
+    counts: [u64;5],
+    used: usize,
+    words: usize,
+}
+
+fn accumulate(t: &mut Totals, g: &Graph) -> Option<()> {
+    if t.words > 16777216 || g.depths.len() > 16777216-t.words { return None; }
+    t.words += g.depths.len();
+    for i in 0usize..g.used {
+        if i >= 5 { return None; }
+        let k = g.order[i];
+        if k >= 5 { return None; }
+        if t.counts[k] == 0 {
+            let pos = t.used;
+            if pos >= 5 { return None; }
+            t.order[pos] = k;
+            t.used = pos+1;
+        }
+        if t.counts[k] > u64::MAX-g.counts[k] { return None; }
+        t.counts[k] += g.counts[k];
+    }
+    Some(())
+}
+
+fn find(starts: &[u64], dest: u64) -> Option<usize> {
+    let mut lo = 0usize;
+    let mut hi = starts.len();
+    while lo < hi
+        invariant hi <= starts.len()
+        decreases hi-lo
+    {
+        let mid = lo+(hi-lo)/2;
+        if mid < lo || mid >= hi || mid >= starts.len() { return None; }
+        if starts[mid] == dest { return Some(mid); }
+        if starts[mid] < dest { lo = mid+1; } else { hi = mid; }
+    }
+    None
+}
+
+struct Calls {
+    edges: Vec<[usize;2]>,
+    heights: Vec<u64>,
+}
+
+// Follow internal BL and inter-routine B edges only. The dependency
+// orientation places the callee before its caller. Parallel edges retain
+// their own live depths and the largest contribution wins.
+fn outgoing(calls: &mut Calls, env: &Environment, image: &[u8], r: Routine,
+            g: &Graph, caller: usize) -> Option<u64> uses alloc {
+    let mut local = 0u64;
+    for j in 0usize..g.depths.len() {
+        if j >= g.depths.len() || j >= 16777216 || r.lo > image.len() || 4*j+4 > image.len()-r.lo
+            || r.base > u64::MAX-67108864 { return None; }
+        let depth = g.depths[j];
+        if depth == u64::MAX { return None; }
+        if depth > local { local = depth; }
+        let w = load32(&image,r.lo+4*j);
+        if w&0x7c000000 != 0x14000000 { continue; }
+        let dest = relative(r.base+4*(j as u64),(w&0x3ffffff) as u64,26,2)?;
+        if w>>31 == 0 && dest >= r.base && (dest-r.base)/4 < g.depths.len() as u64 { continue; }
+        match find(&env.starts,dest) {
+            Some(callee) => {
+                let ok = vec_try_reserve(&mut calls.edges,1);
+                if !ok { return None; }
+                vec_push(&mut calls.edges,[callee,caller]);
+                append(&mut calls.heights,depth)?;
+            },
+            None => {},
+        }
+    }
+    Some(local)
+}
+
+fn budgets(routines: &mut [Routine], env: &Environment, image: &[u8]) -> Option<Totals> uses alloc {
+    let mut calls = Calls { edges:vec_new(),heights:vec_new() };
+    let mut totals = Totals {order:[0usize;5],counts:[0u64;5],used:0,words:0};
+    let mut boundaries: Vec<usize> = vec_new();
+    for i in 0usize..routines.len() {
+        if i >= routines.len() { return None; }
+        let r = routines[i];
+        if r.base > u64::MAX-4 || contains(&env.probes,r.base) || contains(&env.probes,r.base+4) { return None; }
+        let g = body(r,&image,&env)?;
+        accumulate(&mut totals,&g)?;
+        let local = outgoing(&mut calls,&env,&image,r,&g,i)?;
+        if i >= routines.len() { return None; }
+        routines[i].local = local;
+        let ok = vec_try_reserve(&mut boundaries,1);
+        if !ok { return None; }
+        vec_push(&mut boundaries,calls.edges.len());
+    }
+    let order = std::graph::topological(routines.len(),&calls.edges)?;
+    if order.len() != routines.len() { return None; }
+    for j in 0usize..order.len() {
+        if j >= order.len() { return None; }
+        let i = order[j];
+        if i >= routines.len() || i >= boundaries.len() { return None; }
+        let mut budget = routines[i].local;
+        let mut rank = 0u64;
+        let first = if i == 0 { 0usize } else { boundaries[i-1] };
+        let end = boundaries[i];
+        if first > end { return None; }
+        for k in first..end {
+            if k >= calls.edges.len() || k >= calls.heights.len() { return None; }
+            let child = calls.edges[k][0];
+            if child >= routines.len() { return None; }
+            let target = routines[child];
+            let depth = calls.heights[k];
+            if target.rank == u64::MAX || depth > u64::MAX-target.budget { return None; }
+            let cost = depth+target.budget;
+            if cost > budget { budget = cost; }
+            if target.rank >= rank { rank = target.rank+1; }
+        }
+        if i >= routines.len() { return None; }
+        routines[i].budget = budget;
+        routines[i].rank = rank;
+    }
+    Some(totals)
+}
+
+// Emit the same balanced piecewise-constant lookup for the whole-image
+// rank and budget tables and for each routine's stack depth changes.
+// An internal node has three visits, a leaf only one. At most 24
+// branches are active for a 64 MiB image of four-byte instructions.
+fn lookup(out: &mut Writer, rows: &[[u64;2]]) -> Option<()> uses alloc {
+    if rows.len() == 0 || rows.len() > 16777216 { return None; }
+    let mut stack = [[0usize;3];32];
+    stack[0] = [0usize,rows.len(),0];
+    let mut top = 1usize;
+    let fuel = rows.len()*4;
+    for step in 0usize..fuel {
+        if top == 0 { return Some(()); }
+        if top > 32 { return None; }
+        let j = top-1;
+        let v = stack[j];
+        let lo = v[0];
+        let hi = v[1];
+        if lo >= hi || hi > rows.len() { return None; }
+        if hi-lo == 1 {
+            let leaf = rows[lo];
+            if leaf.len() != 2 { return None; }
+            number(&mut out,leaf[1]);
+            top = j;
+            continue;
+        }
+        let mid = lo+(hi-lo)/2;
+        if mid >= rows.len() || top >= 32 { return None; }
+        if v[2] == 0 {
+            put(&mut out,b"(if p < ");
+            let pair = rows[mid];
+            if pair.len() != 2 { return None; }
+            number(&mut out,pair[0]);
+            put(&mut out,b" then ");
+            stack[j][2] = 1;
+            stack[top] = [lo,mid,0];
+            top += 1;
+        } else if v[2] == 1 {
+            put(&mut out,b" else ");
+            stack[j][2] = 2;
+            stack[top] = [mid,hi,0];
+            top += 1;
+        } else {
+            put(&mut out,b")");
+            top = j;
+        }
+    }
+    None
+}
+
+fn row(rows: &mut Vec<[u64;2]>, address: u64, value: u64) -> Option<()> uses alloc {
+    let ok = vec_try_reserve(&mut rows,1);
+    if !ok { return None; }
+    vec_push(&mut rows,[address,value]);
+    Some(())
+}
+
+fn literal(out: &mut Writer, xs: &[u64]) uses alloc {
+    put(&mut out,b"#[");
+    for i in 0usize..xs.len() {
+        if i != 0 { put(&mut out,b","); }
+        number(&mut out,xs[i]);
+    }
+    put(&mut out,b"]");
+}
+
+fn header(env: &Environment, routines: &[Routine]) -> Option<Vec<u8>> uses alloc {
+    let mut costs: Vec<[u64;2]> = vec_new();
+    let mut ranks: Vec<[u64;2]> = vec_new();
+    for i in 0usize..routines.len() {
+        let r = routines[i];
+        row(&mut costs,r.base,r.budget)?;
+        row(&mut ranks,r.base,r.rank)?;
+    }
+    let mut out = writer();
+    put(&mut out,b"import Flow\nopen Norito.Native.Flow\nset_option maxRecDepth 1048576\nset_option maxHeartbeats 0\nnamespace Candidate\n");
+    put(&mut out,b"def budget (p : Nat) : Nat := ");
+    lookup(&mut out,&costs)?;
+    put(&mut out,b"\ndef rank (p : Nat) : Nat := ");
+    lookup(&mut out,&ranks)?;
+    put(&mut out,b"\ndef env : Env := \xe2\x9f\xa8");
+    literal(&mut out,&env.starts);
+    put(&mut out,b",");
+    literal(&mut out,&env.imports);
+    put(&mut out,b",");
+    literal(&mut out,&env.stops);
+    put(&mut out,b",");
+    literal(&mut out,&env.probes);
+    put(&mut out,b"\xe2\x9f\xa9\n");
+    finish(out)
+}
+
+fn declaration(out: &mut Writer, index: usize, r: Routine, image: &[u8], env: &Environment) -> Option<()> uses alloc {
+    let g = body(r,&image,&env)?;
+    if r.lo > r.hi || r.hi > image.len() || r.hi-r.lo > 67108864 || r.base > u64::MAX-67108864 { return None; }
+    let ix = index as u64;
+    put(&mut out,b"def f");
+    number(&mut out,ix);
+    put(&mut out,b" : Routine := \xe2\x9f\xa8");
+    number(&mut out,r.base);
+    put(&mut out,b",");
+    number(&mut out,r.base+(r.hi-r.lo) as u64);
+    put(&mut out,b",[");
+    let mut runs: Vec<[u64;2]> = vec_new();
+    let mut last = u64::MAX;
+    for j in 0usize..g.depths.len() {
+        if j >= g.depths.len() || j >= 16777216 || r.lo > image.len() || 4*j+4 > image.len()-r.lo
+            || r.base > u64::MAX-67108864 { return None; }
+        let pc = r.base+4*(j as u64);
+        let depth = g.depths[j];
+        if depth == u64::MAX { return None; }
+        if last != depth { row(&mut runs,pc,depth)?; }
+        last = depth;
+        if j != 0 { put(&mut out,b","); }
+        put(&mut out,b"(");
+        number(&mut out,pc);
+        put(&mut out,b",0x");
+        hexadecimal(&mut out,load32(&image,r.lo+4*j) as u64,1);
+        put(&mut out,b")");
+    }
+    if runs.len() > 1 { put(&mut out,b"],fun p => "); }
+    else { put(&mut out,b"],fun _ => "); }
+    lookup(&mut out,&runs)?;
+    put(&mut out,b"\xe2\x9f\xa9\ntheorem invariant");
+    number(&mut out,ix);
+    put(&mut out,b" : check env f");
+    number(&mut out,ix);
+    put(&mut out,b" = true := by decide +kernel\ntheorem bounded");
+    number(&mut out,ix);
+    put(&mut out,b" : f");
+    number(&mut out,ix);
+    put(&mut out,b".code.all (boundedWord env budget rank f");
+    number(&mut out,ix);
+    put(&mut out,b") = true := by decide +kernel\n");
+    Some(())
+}
+
+fn summary(image: &[u8], routines: &[Routine], links: &[u8], totals: &Totals) -> Option<Vec<u8>> uses alloc {
+    let hash = std::sha256::hex(&image);
+    let mut out = writer();
+    put(&mut out,b"{\"image_sha256\":\"");
+    put(&mut out,&hash);
+    put(&mut out,b"\",\"routines\":[");
+    for i in 0usize..routines.len() {
+        let r = routines[i];
+        if r.lo >= r.hi || r.hi > image.len() { return None; }
+        let body_hash = std::sha256::hex(&image[r.lo..r.hi]);
+        let n = ((r.hi-r.lo)/4) as u64;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"{\"address\":");
+        number(&mut out,r.base);
+        put(&mut out,b",\"sha256\":\"");
+        put(&mut out,&body_hash);
+        put(&mut out,b"\",\"instructions\":");
+        number(&mut out,n);
+        put(&mut out,b",\"reachable\":");
+        number(&mut out,n);
+        put(&mut out,b",\"max_stack_bytes\":");
+        number(&mut out,r.local);
+        put(&mut out,b",\"max_internal_stack_bytes\":");
+        number(&mut out,r.budget);
+        put(&mut out,b",\"max_nested_internal_calls\":");
+        number(&mut out,r.rank);
+        put(&mut out,b"}");
+    }
+    put(&mut out,b"],\"counts\":{");
+    for i in 0usize..totals.used {
+        if i >= 5 { return None; }
+        let k = totals.order[i];
+        if k >= 5 { return None; }
+        let text = label(k)?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"\"");
+        put(&mut out,&text);
+        put(&mut out,b"\":");
+        number(&mut out,totals.counts[k]);
+    }
+    put(&mut out,b"},\"imports\":{");
+    let imports = array_offsets(&links,field(&links,0,b"imports"))?;
+    for i in 0usize..imports.len() {
+        if i >= imports.len() { return None; }
+        let pair = array_offsets(&links,imports[i])?;
+        if pair.len() != 2 { return None; }
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"\"");
+        put_json(&mut out,&links,pair[0])?;
+        put(&mut out,b"\":");
+        put_json(&mut out,&links,pair[1])?;
+    }
+    put(&mut out,b"},\"stack_probe_sites\":");
+    put_json(&mut out,&links,field(&links,0,b"probes"))?;
+    put(&mut out,b",\"replay\":\"lean +kernel and leanchecker\"}");
+    let compact = finish(out)?;
+    std::json_text::indented(&compact,2)
+}
+
+// Keep whole routines together, even if one alone exceeds the usual
+// batch limit. Every file has its own copy of the immutable header.
+fn modules(jobs: &mut Writer, dir: &[u8], env: &Environment, image: &[u8], routines: &[Routine]) -> Option<()> uses fs,alloc {
+    let prefix = header(&env,&routines)?;
+    let mut start = 0usize;
+    for batch in 0usize..routines.len() {
+        if start == routines.len() { break; }
+        if start > routines.len() { return None; }
+        let mut source = writer();
+        put(&mut source,&prefix);
+        let mut words = 0usize;
+        for i in start..routines.len() {
+            if i >= routines.len() { return None; }
+            let r = routines[i];
+            if r.hi <= r.lo || r.hi-r.lo > 67108864 || words > 16777216 { return None; }
+            let n = (r.hi-r.lo)/4;
+            if words != 0 && words+n > 450 { break; }
+            declaration(&mut source,i,r,&image,&env)?;
+            words += n;
+            start = i+1;
+        }
+        if words == 0 { return None; }
+        put(&mut source,b"end Candidate\n");
+        let text = finish(source)?;
+        let id = std::decimal::digits(batch as u64)?;
+        let file = std::template::render_one(b"FlowCandidate@0@.lean",&id)?;
+        let path = match std::path::join(&dir,&file) {
+            Ok(p) => p,
+            Err(_) => { return None; },
+        };
+        match std::fs::write_new(&path,&text) {
+            Ok(_) => {},
+            Err(_) => { return None; },
+        }
+        if batch > 0 { put(&mut jobs,b","); }
+        put(&mut jobs,b"[\"FlowCandidate");
+        put(&mut jobs,&id);
+        put(&mut jobs,b"\",");
+        number(&mut jobs,words as u64);
+        put(&mut jobs,b"]");
+    }
+    if start != routines.len() { return None; }
+    Some(())
+}
+
+fn candidate(index: &[u8], links: &[u8], image: &[u8], dir: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let mut routines = functions(&index,&image)?;
+    let env = setup(&routines,&links)?;
+    let totals = budgets(&mut routines,&env,&image)?;
+    let report = summary(&image,&routines,&links,&totals)?;
+    let mut out = writer();
+    put(&mut out,b"{\"routines\":");
+    number(&mut out,routines.len() as u64);
+    put(&mut out,b",\"words\":");
+    number(&mut out,totals.words as u64);
+    put(&mut out,b",\"jobs\":[");
+    modules(&mut out,&dir,&env,&image,&routines)?;
+    put(&mut out,b"]}\n");
+    put(&mut out,&report);
+    put(&mut out,b"\n");
+    finish(out)
+}
+
+fn document(i: usize) -> Option<Vec<u8>> uses env,fs,alloc {
+    let raw = read_argument(i,33554432)?;
+    std::json_text::compact(&raw)
+}
+
+fn run() -> Option<Vec<u8>> uses env,fs,alloc {
+    let mode = std::file_args::path_argument(1)?;
+    let mut extra = [0u8;1];
+    if equal(&mode,b"lift") {
+        let end = os_arg(6,&mut extra);
+        if end != -2 { return None; }
+        let index = document(2)?;
+        let links = document(3)?;
+        let image = read_argument(4,67108864)?;
+        let dir = std::file_args::path_argument(5)?;
+        return candidate(&index,&links,&image,&dir);
+    }
+    if equal(&mode,b"emit") || equal(&mode,b"branches") || equal(&mode,b"mutations") {
+        let end = os_arg(5,&mut extra);
+        if end != -2 { return None; }
+        let index = document(2)?;
+        let links = document(3)?;
+        let image = read_argument(4,67108864)?;
+        return observation(&index,&links,&image,equal(&mode,b"branches"));
+    }
+    let n = os_arg(4,&mut extra);
+    if n != -2 { return None; }
+    let raw = read_argument(2,8388608)?;
+    let d = std::json_object::checked(&raw)?;
+    let env = environment(&d)?;
+    let code = read_argument(3,67108864)?;
+    if equal(&mode,b"one") {
+        let pc = unsigned(&d,field(&d,0,b"start"))?;
+        return annotate(&env,pc,&code);
+    }
+    if !equal(&mode,b"batch") { return None; }
+    let rows = array_offsets(&d,field(&d,0,b"parts"))?;
+    let mut off = 0usize;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() || off > code.len() { return None; }
+        let pc = unsigned(&d,field(&d,rows[i],b"start"))?;
+        let size = unsigned(&d,field(&d,rows[i],b"size"))?;
+        if size > 67108864 { return None; }
+        let n = size as usize;
+        if n > code.len()-off { return None; }
+        let end = off+n;
+        if i > 0 { put(&mut out,b","); }
+        match annotate(&env,pc,&code[off..end]) {
+            Some(row) => { put(&mut out,&row); },
+            None => { put(&mut out,b"null"); },
+        }
+        off = end;
+    }
+    if off != code.len() { return None; }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn main() -> u8 uses env,fs,io,alloc {
+    match run() {
+        Some(doc) => { print_bytes(&doc); 0 },
+        None => { eprint_bytes(b"invalid linked stack annotation\n"); 1 },
+    }
+}

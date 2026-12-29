@@ -1,0 +1,129 @@
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::json::item;
+use std::json::field;
+use std::json_object::index;
+use std::json_object::get;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::template::render_one;
+use std::template::render_three;
+
+fn simple(name: &[u8]) -> bool {
+    match std::byte_fields::identifier(&name,0) {
+        Some(span) => span.start == 0 && span.end == name.len(),
+        None => false,
+    }
+}
+
+fn guards(short: &[u8], at: usize) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&short,at)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = string(&short,rows[i])?;
+        if !simple(&name) { return None; }
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b".");
+        put(&mut out,&name);
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+pub fn cases(short: &[u8]) -> Option<Vec<u8>> {
+    let table = index(&short,0)?;
+    let mut out = writer();
+    put(&mut out,b"import DecodeLeaves\n\nnamespace NiuePay.Leaves\n");
+    put(&mut out,b"variable {α : Type} (h : Calls α) (cond : Nat)\n\n");
+    for i in 0usize..table.keys.len() {
+        if i >= table.keys.len() { return None; }
+        let a = table.keys[i].start;
+        let b = table.keys[i].end;
+        if a > b || b > table.names.len() || !simple(&table.names[a..b]) { return None; }
+        let pos = table.keys[i].value;
+        let test = std::json_value::boolean(&short,field(&short,pos,b"conditional"))?;
+        let flag = if test { std::bytes::copy(b"true")? } else { std::bytes::copy(b"false")? };
+        let tests = guards(&short,field(&short,pos,b"guards"))?;
+        let leaf = string(&short,field(&short,pos,b"leaf"))?;
+        if !simple(&leaf) { return None; }
+        let statement = render_three(b" :\n    wrap h @0@ (emitted h cond @1@) =\n    wrap h @0@ (sail h cond .@2@ @1@) :=\n  decoder h cond @0@ @1@ .@2@\n",&flag,&tests,&leaf)?;
+        put(&mut out,b"theorem ");
+        put(&mut out,&table.names[a..b]);
+        put(&mut out,&statement);
+        put(&mut out,b"#print axioms ");
+        put(&mut out,&table.names[a..b]);
+        put(&mut out,b"\n\n");
+    }
+    put(&mut out,b"end NiuePay.Leaves\n");
+    let data = finish(out)?;
+    if data.len() == 0 { return None; }
+    Some(data)
+}
+
+fn module(source: &[u8], log: &[u8]) -> Option<()> uses alloc {
+    let lines = std::unicode::trim(&log)?;
+    let tag = b"#print axioms ";
+    let mut p = 0usize;
+    let mut q = 0usize;
+    while p < source.len()
+        decreases source.len()-p
+    {
+        let a = p;
+        let b = find(&source,b"\n",p);
+        if b < a || b > source.len() { return None; }
+        p = if b < source.len() { b+1 } else { b };
+        if b-a <= tag.len() || !starts_with(&source[a..b],&tag) || !simple(&source[a+tag.len()..b]) { continue; }
+        let prefix = render_one(b"'NiuePay.Leaves.@0@' depends on axioms: ",&source[a+tag.len()..b])?;
+        let row = std::byte_fields::text_line(&lines,q)?;
+        let end = row.end;
+        if prefix.len() > end-row.start || !starts_with(&lines[row.start..end],&prefix) { return None; }
+        let tail = row.start+prefix.len();
+        if !equal(&lines[tail..end],b"[propext, Quot.sound]") &&
+           !equal(&lines[tail..end],b"[propext, Classical.choice, Quot.sound]") { return None; }
+        q = row.next;
+    }
+    if q == 0 || q != lines.len() { return None; }
+    Some(())
+}
+
+pub fn report(edges: &[u8], leaves: &[u8], reports: &[u8], model: &[u8], signatures: &[u8]) -> Option<Vec<u8>> {
+    let refs = index(&edges,item(&edges,0,0))?;
+    let short = std::json_value::encoded(&edges,item(&edges,0,1))?;
+    let erased = index(&short,0)?;
+    let logs = index(&reports,0)?;
+    if logs.keys.len() != 2 || refs.keys.len() != 3939 || erased.keys.len() != 30 { return None; }
+    let first = string(&reports,get(&logs,b"DecodeLeaves")?)?;
+    let second = string(&reports,get(&logs,b"DecodeCases")?)?;
+    let generated = cases(&short)?;
+    module(&leaves,&first)?;
+    module(&generated,&second)?;
+    let mut hashes: Vec<u8> = vec_new();
+    let formal = std::sha256::hex(&signatures);
+    let source = std::sha256::hex(&model);
+    let base = std::sha256::hex(&leaves);
+    let linked = std::sha256::hex(&generated);
+    add(&mut hashes,b"DecodeLeaves",&base,true)?;
+    add(&mut hashes,b"DecodeCases",&linked,true)?;
+    let digests = std::json_members::object(&hashes)?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"source",&source,true)?;
+    add(&mut fields,b"signatures",&formal,true)?;
+    add(&mut fields,b"controls",b"10",false)?;
+    add_value(&mut fields,b"references",&edges,item(&edges,0,0))?;
+    add(&mut fields,b"erased",&short,false)?;
+    add(&mut fields,b"proof",&digests,false)?;
+    add(&mut fields,b"results",&reports,false)?;
+    let doc = std::json_members::object(&fields)?;
+    let pretty = std::json_text::indented(&doc,2)?;
+    let data = std::bytes::concat(&pretty,b"\n")?;
+    if data.len() <= 2 { return None; }
+    Some(data)
+}

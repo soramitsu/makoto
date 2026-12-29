@@ -28,11 +28,20 @@ Both hosts accept `--stage capture`, `seed`, `projection`, `boundary`,
 previous qualification as `--archive`. The archive host takes the
 qualification being checked and defaults to lifetime.
 
-The [control host](../lifetime_controls.py) compares the independent
-rebuild to the retained data. Makoto edits a single theorem prefix and
+The [control host](../lifetime_controls.sh) runs individual Lean
+processes. Makoto [prepares each edit](src/controls.mkt), compares
+the independent rebuild to the retained data and validates the resulting
+diagnostics. The [capture controls](capture.json)
+change the full local source and check each named theorem's dependency
+list. For the other stages, Makoto edits a single theorem prefix and
 checks the Lean exit code, filename, diagnostic and exact range required
-by that stage. The acquire controls also use the existing reservation
-reader. See [the replay guide](../README.md) for complete commands.
+by that stage. The [seed controls](seed.json) also require a failed axiom
+report for the named theorem, including the private `SeedLoop.succSeed`.
+The [acquire host](../acquire_verify.sh) checks the inherited lifetime
+inventory and the regenerated report against separate pins before
+the acquisition controls load a rebuilt dependency. It uses the
+[reservation reader](../reservation_replay.sh) for the image checks.
+See [the replay guide](../README.md) for complete commands.
 
 Run from the root with a current Makoto toolchain, jq and shasum.
 
@@ -41,7 +50,7 @@ leanbin=$(cd formal/lean && dirname "$(elan which lean)")
 sh formal/native/reconciliation/proof_series/test.sh "$leanbin"
 ```
 
-The test compares five image literals and 154 edited local sources
+The test compares five image literals and 165 edited local sources
 and line ranges against independent reference digests. A small false
 claim checks both the Lean diagnostic and the named theorem’s failed
 axiom report. The full historical controls

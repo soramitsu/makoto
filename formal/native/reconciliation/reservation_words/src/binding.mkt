@@ -1,0 +1,152 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::json::field;
+use std::json::item;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::little_endian::store32;
+use std::sha256::hex;
+
+// The independent image reader decodes the load commands and validates
+// calls, imports and lazy binding. These checks use its unslid addresses.
+struct Text {
+    base: u64,
+    offset: u64,
+    patches: Vec<usize>,
+    data: Vec<usize>,
+}
+
+fn clean(layout: &[u8], text: &Text, start: u64, size: u64) -> Option<()> uses io {
+    if start < 8 || start < text.base || size > u64::MAX-start { return None; }
+    let limit = start+size;
+    // A relocation writes eight bytes. Reject an overlap at either end.
+    for i in 0usize..text.patches.len() {
+        if i >= text.patches.len() { return None; }
+        let p = unsigned(&layout,text.patches[i])?;
+        if start-8 < p && p < limit {
+            eprint_bytes(b"runtime text fixup\n");
+            return None;
+        }
+    }
+    // Data-in-code records use file offsets instead of virtual addresses.
+    let displacement = start-text.base;
+    if displacement > u64::MAX-text.offset { return None; }
+    let file = text.offset+displacement;
+    if size > u64::MAX-file { return None; }
+    for i in 0usize..text.data.len() {
+        if i >= text.data.len() { return None; }
+        let span = text.data[i];
+        let left = unsigned(&layout,item(&layout,span,0))?;
+        let right = unsigned(&layout,item(&layout,span,1))?;
+        if left < file+size && file < right {
+            eprint_bytes(b"data in release code\n");
+            return None;
+        }
+    }
+    Some(())
+}
+
+fn check(layout: &[u8], text: &Text, out: &mut Writer, name: &[u8],
+         base: u64, count: usize, digest: &[u8]) -> Option<()> uses alloc,io
+{
+    if name.len() == 0 { return None; }
+    let mut start = 0u64;
+    let mut words = 0usize;
+    let caller = equal(&name,b"bounded");
+    if caller {
+        let row = field(&layout,0,b"caller");
+        start = unsigned(&layout,item(&layout,row,0))?;
+        words = item(&layout,row,1);
+    } else {
+        let imported = name[0] == 95;
+        let table = if imported { field(&layout,0,b"imports") } else { field(&layout,0,b"functions") };
+        let entry = field(&layout,table,&name);
+        if imported {
+            let helper = unsigned(&layout,field(&layout,entry,b"helper"))?;
+            clean(&layout,&text,helper,12)?;
+        }
+        start = unsigned(&layout,field(&layout,entry,b"start"))?;
+        words = field(&layout,entry,b"words");
+    }
+    let positions = array_offsets(&layout,words)?;
+    if start != base || positions.len() != count || count > 290 {
+        eprint_bytes(b"wrong reservation range ");
+        eprint_bytes(&name);
+        eprint_bytes(b"\n");
+        return None;
+    }
+    clean(&layout,&text,start,4*(count as u64))?;
+    let mut packed = writer();
+    for i in 0usize..positions.len() {
+        if i >= positions.len() { return None; }
+        let word = unsigned(&layout,positions[i])?;
+        if word > 0xffffffff { return None; }
+        let mut bytes = [0u8;4];
+        let stored = store32(&mut bytes,0,word as u32);
+        if !stored { return None; }
+        put(&mut packed,&bytes);
+    }
+    let payload = finish(packed)?;
+    let actual = hex(&payload);
+    if !equal(&actual,&digest) {
+        if caller { eprint_bytes(b"changed caller bytes\n"); }
+        else {
+            eprint_bytes(b"changed reservation code ");
+            eprint_bytes(&name);
+            eprint_bytes(b"\n");
+        }
+        return None;
+    }
+    if !caller { put(&mut out,b","); }
+    put(&mut out,b"\"");
+    put(&mut out,&name);
+    put(&mut out,b"\":[");
+    number(&mut out,start);
+    put(&mut out,b",");
+    put_json(&mut out,&layout,words)?;
+    put(&mut out,b"]");
+    Some(())
+}
+
+pub fn bind(layout: &[u8]) -> Option<Vec<u8>> {
+    if layout.len() == 0 { return None; }
+    let base = unsigned(&layout,field(&layout,0,b"text_address"))?;
+    let offset = unsigned(&layout,field(&layout,0,b"text_offset"))?;
+    let patches = array_offsets(&layout,field(&layout,0,b"patches"))?;
+    let data = array_offsets(&layout,field(&layout,0,b"data_in_code"))?;
+    let text = Text { base:base, offset:offset, patches:patches, data:data };
+    let mut out = writer();
+    put(&mut out,b"{");
+    check(&layout,&text,&mut out,b"bounded",0x100000cb8,290,
+          b"036ed627376d0d4352f39304117927beca4c7212ad4aedd443e2a23cbcc83809")?;
+    check(&layout,&text,&mut out,b"scratch",0x100007258,193,
+          b"1ef8f44b46169f49237a7125de42efaaaeb8ddc3be09737d07ff6726988512e7")?;
+    check(&layout,&text,&mut out,b"drop",0x10000180c,41,
+          b"cfb5affa7d4073eea48e3523708da82bfc51a403be337a103a43251de27951bf")?;
+    check(&layout,&text,&mut out,b"finish_grow",0x100039da8,86,
+          b"a8d674f087052f9dfd89b410de6cfbd49c6822a133e9adcaf1e8dd90210e3b5f")?;
+    check(&layout,&text,&mut out,b"try_reserve_exact",0x100001ab0,34,
+          b"5a0c40d7617c322ff2e44e9e5e7d01de6632527831e681449263e0132456bf84")?;
+    check(&layout,&text,&mut out,b"_malloc",0x10003e51c,3,
+          b"0d4d5f8fdce24b10106c1b1ecda4b6b7ef23a5ae2c3f91b53c21312b299061f3")?;
+    check(&layout,&text,&mut out,b"_free",0x10003e4ec,3,
+          b"43900a13a561b0a0ca9a705e224259f1abe3031d281fe2503a3d4a4068352e9d")?;
+    let binder = field(&layout,0,b"binder");
+    let resolver = unsigned(&layout,field(&layout,binder,b"start"))?;
+    clean(&layout,&text,resolver,24)?;
+    let symbol = string(&layout,field(&layout,0,b"destructor"))?;
+    if !equal(&symbol,b"__RINvNtCsgtPOCBgevO_4core3ptr9drop_glueNtNtNtCseZB7EzNwQQN_14projection_run6corpus3ffi7ColumnsEBG_") {
+        eprint_bytes(b"wrong Columns destructor\n");
+        return None;
+    }
+    put(&mut out,b"}");
+    let encoded = finish(out)?;
+    if encoded.len() == 0 { return None; }
+    Some(encoded)
+}

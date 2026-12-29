@@ -23,6 +23,10 @@ matches() {
     test "$(shasum -a 256 "$1" | cut -d' ' -f1)" = "$2"
 }
 plan=$here/plans.json
+"$exe" action tools | jq -e '
+    .compiler == "397fa13b7835d1847ee53d1553a181b15cdf76d772ef35d3f4295d0febeae3c3" and
+    .observer == "cfd30c1073c8d266aab94b52d31535387f16a8790cc91974e371c0b1ccb2c914"
+' >/dev/null
 reject plan unknown "$plan"
 for edit in '.loans.cases.swap+=1' '.loans.blocks=64' '.loans.boundary[3]=4294967296' \
             '.loans.module="Unknown"' 'del(.loans.cases.entry)'; do
@@ -115,3 +119,70 @@ for key in split cycle recursion pass rotate descend; do
     fi
 done
 echo 'Matched 23 false goals and 10 invalid ownership edits. Rejected missing or duplicate edits.'
+
+# Exercise the metadata reader without relying on a historic compiler.
+# The fabricated evidence below tests file binding only. The full driver
+# also checks every statement and witness with receipt_identity.
+mkdir -p bundle/arith.evidence
+for file in hosts.json definitions.txt main.spec.mkt Kamotsu.lock Kamotsu.toml; do
+    : >"bundle/$file"
+done
+printf image >bundle/arith
+printf abc >bundle/main.mkt
+printf '{}' >bundle/core.json
+id=baca26f089e3e2e4f24b550835c8062c7db9cad9aa6d2be7251408267b99c6b4
+key=bd7583edb6fc60a03038e23c6e26407de3b35f75827c67c597c4cfbe2cfc766a
+printf '{}' >"bundle/arith.evidence/$key"
+cat >bundle/inventory.json <<EOF
+{"core":"sha256:$id","rules":2,"goals":[{"id":"g","digest":"d","class":"assert"}]}
+EOF
+cat >bundle/arith.ofuda <<EOF
+{"core":"sha256:$id","summary":{"total":1,"proved":1,"assumed":0,"open":0},"stage":"S0",
+"toolchain":{"ukehi_rules":2,"saniwa_profile":"makoto-linear/4"},"assumptions":[],
+"entry_points":["main"],"environment":["env"],"interfaces":["interface"],
+"artifact":{"digest":"sha256:e365cbb4700a20e2f555a6e1080e2c6c226caaabdacc765b78a36c94aabf1ae5"},
+"obligations":[{"id":"g","goal":"d","class":"assert","status":"proved","axioms":[],"depends_on":[],"evidence":"sha256:$key"}]}
+EOF
+set -- identity sample bundle bundle/main.mkt 1
+"$exe" "$@" open > identity
+pin=$(jq -er '.archive' identity)
+"$exe" "$@" "$pin" > again
+cmp identity again
+reject "$@" "$id"
+reject identity counter bundle bundle/main.mkt
+cp bundle/arith.ofuda original
+for edit in '.stage="S1"' '.summary.open=1' '.obligations[0].class="other"' \
+            '.obligations[0].depends_on=["a"]' '.other=[1]' '.entry_points=[]'; do
+    jq "$edit" original >bundle/arith.ofuda
+    reject "$@" open
+done
+cp original bundle/arith.ofuda
+: >bundle/arith.evidence/.hidden
+reject "$@" open
+rm bundle/arith.evidence/.hidden
+printf ' ' >>"bundle/arith.evidence/$key"
+reject "$@" open
+reject action compiler original
+reject action observer original
+reject action trace original
+mkdir probes
+"$exe" action counter probes "$here/../LoanCounter.mkt" > plan
+test "$(wc -l <plan)" -eq 3
+grep -q 'p.right.bytes\[6\] =' probes/proof0
+reject action counter probes "$here/../LoanCounter.mkt"
+cat >errors <<'EOF'
+{"kind":"diagnostic","severity":"error","code":"K0201","message":"open `g`"}
+{"kind":"diagnostic","severity":"error","code":"K0301"}
+EOF
+"$exe" action refused g errors
+reject action refused h errors
+reject action refused O0804 errors
+echo '{"kind":"diagnostic","severity":"error","code":"O0804"}' >tamper
+"$exe" action refused O0804 tamper
+cat tamper >>errors
+reject action refused g errors
+"$exe" producers boxes "$here/.." >scripts
+"$exe" prior-controls boxes "$here/.." >refusals
+jq -e 'keys == ["open_boxes_example","open_boxes_release"]' scripts >/dev/null
+jq -e 'keys == ["open_boxes_controls"]' refusals >/dev/null
+echo 'Checked archive completeness, source identity, producer pins, release edits and diagnostic refusals.'

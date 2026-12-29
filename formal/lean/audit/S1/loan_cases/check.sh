@@ -374,13 +374,17 @@ for stage in vacancy inner order frame; do
 done
 echo 'Matched suspension, inner-call, writeback schedule and frame audits.'
 
-for stage in open_loans open_boxes agreement open_combined; do
+for stage in open_core open_loans open_boxes agreement open_combined; do
     plan=$here/$stage.json
     "$exe" "$stage" "$plan" "$here/Audit.lean.in" > audit
     "$exe" walk "$plan" "$here/Receipt.lean.in" > scan
     "$exe" verdicts "$plan" > vm
     printf '\n' >> vm
     case $stage in
+        open_core)
+            matches audit 4fd80128107ac53f9188b992763780e1db6bee54534311e54b1b6db4ee4ff28b
+            matches scan 3f14f43ae5aac95cf93759d28a02476d185a723fd4b10ca79a42ade5b07c5e71
+            matches vm fe039b67ebdaa5b64d803bd8dad0993e3172bfdcc1385408d6ca8980606c65d7;;
         open_loans)
             matches audit 5a69f41c014e9833d73a4e62ee035fb8539cf694cb0160c46fe31a64622c7c02
             matches scan 1faa0567565ee23a9355a40f2febc9b0a4f757ce45de237b4b6d0746ef15c646
@@ -424,7 +428,35 @@ for stage in open_loans open_boxes agreement open_combined; do
         reject record "$plan" expected bad
     done
 done
-echo 'Matched four ownership audits, 27 dependency walks and their VM controls.'
+for stage in aggregate counter counter_goals unified; do
+    plan=$here/$stage.json
+    "$exe" "$stage" "$plan" "$here/Audit.lean.in" > audit
+    "$exe" walk "$plan" "$here/Receipt.lean.in" > scan
+    case $stage in
+        aggregate)
+            matches audit bcf0c68627e2ad3384f4d5b0cf1313eb4a2554a6f045af109433ee308d165968
+            matches scan 2be0d61b178b0c456471e40b8318cea568002aae0f0376562a9dd0820b37261d ;;
+        counter)
+            matches audit a762503ae9dc298c3058e4e70bb9d016d2399792679d385cc7e76d8f9034a75f
+            matches scan 4fb122638ca9057c648c7268755f85c445bc9f945e376a8e574c4c910081d845 ;;
+        counter_goals)
+            matches audit 3109c0c3d12834c3bd1488e132290260310b0d9d7441dc4bf36489d124c874e9
+            matches scan 2c70d0462ef35ea68abce54307fa5757df73526fb08451ea558ea04f24df2bf8 ;;
+        unified)
+            matches audit b60904e218e039ff00ca0c86272545b23babced065e6254b0e377978b9cdfea2
+            matches scan 11a78c09c47c11d670d68e9efe455d7539acb6674ee38e7934c72277d3d4a9f1 ;;
+    esac
+    for edit in 'del(.modules[0])' '.targets[1]=.targets[0]' '.endpoints[0]="Bad"'; do
+        jq "$edit" "$plan" >bad
+        reject "$stage" bad "$here/Audit.lean.in"
+    done
+    for edit in 'del(.dependencies[0])' 'del(.dependencies[0].need[0])' '.dependencies[0].exclude[0]="!"'; do
+        jq "$edit" "$plan" >bad
+        reject walk bad "$here/Receipt.lean.in"
+    done
+done
+echo 'Matched OpenCore, four ownership audits, 33 dependency walks and their VM controls.'
+echo 'Matched four mixed proof audits and all 17 dependency walks.'
 
 # The host lists files. The native executable reads and digests them.
 plan=$here/census.json

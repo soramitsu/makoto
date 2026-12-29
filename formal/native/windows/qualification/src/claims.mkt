@@ -1,0 +1,77 @@
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_members::object;
+use std::json_members::omit_fields;
+use std::json_edit::replace_value;
+
+fn strip_evidence(doc: &[u8], ids: &[usize]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..ids.len() {
+        if i >= ids.len() { return None; }
+        let goal = omit_fields(&doc,ids[i],b"[\"evidence\"]")?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,&goal);
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn host_fields(doc: &[u8], provider: bool) -> Option<Vec<u8>> uses alloc {
+    let portable = omit_fields(&doc,0,b"[\"artifact\",\"base\",\"codegen\"]")?;
+    let position = field(&portable,0,b"toolchain");
+    let tools = omit_fields(&portable,position,b"[\"build\",\"kernel\"]")?;
+    let common = replace_value(&portable,position,&tools)?;
+    if !provider { return Some(common); }
+    let runtime = field(&common,0,b"runtime");
+    let parts = array_offsets(&common,field(&common,runtime,b"components"))?;
+    if parts.len() == 0 { return None; }
+    let last = parts[parts.len()-1];
+    let component = omit_fields(&common,last,b"[\"digest\"]")?;
+    replace_value(&common,last,&component)
+}
+
+fn specifications(doc: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let sources = field(&doc,0,b"sources");
+    let files = array_offsets(&doc,field(&doc,sources,b"files"))?;
+    let mut specs: Vec<u8> = vec_new();
+    for i in 0usize..files.len() {
+        if i >= files.len() { return None; }
+        let role = field(&doc,files[i],b"role");
+        if role >= doc.len() { return None; }
+        if is_value(&doc,role,b"\"spec\"") {
+            let name = string(&doc,field(&doc,files[i],b"path"))?;
+            add_value(&mut specs,&name,&doc,field(&doc,files[i],b"digest"))?;
+        }
+    }
+    object(&specs)
+}
+
+pub fn project(doc: &[u8], subject: &[u8], console: bool, provider: bool) -> Option<Vec<u8>> {
+    if doc.len() == 0 || (console && provider) { return None; }
+    let pos = field(&doc,0,b"obligations");
+    let ids = array_offsets(&doc,pos)?;
+    let goals = strip_evidence(&doc,&ids)?;
+    let stripped = replace_value(&doc,pos,&goals)?;
+    let common = host_fields(&stripped,provider)?;
+    let hash = std::sha256::hex(&common);
+    let review = std::makoto_digest::v1(b"review",&subject)?;
+    let total = std::decimal::digits(ids.len() as u64)?;
+    let mut out: Vec<u8> = vec_new();
+    add(&mut out,b"claims_sha256",&hash,true)?;
+    add(&mut out,b"subject",&review,true)?;
+    add_value(&mut out,b"core",&doc,field(&doc,0,b"core"))?;
+    add(&mut out,b"goals",&total,false)?;
+    if console {
+        let specs = specifications(&doc)?;
+        add(&mut out,b"specifications",&specs,false)?;
+    }
+    object(&out)
+}

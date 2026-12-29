@@ -1,0 +1,219 @@
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::ends_with;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::locate;
+use std::byte_pool::intern;
+use std::byte_pool::entry;
+use std::template::render_one;
+use std::template::render_two;
+use std::json_members::add;
+use std::source_text::unique;
+use std::source_text::find_last;
+use features::Bank;
+
+fn table(b: &Bank, code: &[u8]) -> Option<()> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"enum zFeature { ");
+    for i in 0usize..258usize {
+        if i >= b.names.len() { return None; }
+        if i > 0 { put(&mut out,b", "); }
+        put(&mut out,b"z");
+        put(&mut out,&b.names[i]);
+    }
+    put(&mut out,b" };");
+    let labels = finish(out)?;
+    if !unique(&code,&labels) ||
+       !unique(&code,b"struct zz5vecz8z5boolz9 {\n  size_t len;\n  bool *data;\n};\ntypedef struct zz5vecz8z5boolz9 zz5vecz8z5boolz9;") ||
+       !unique(&code,b"zz5vecz8z5boolz9 zFeatureImpl;") ||
+       !unique(&code,b"CREATE(zz5vecz8z5boolz9)(&zFeatureImpl);") ||
+       !unique(&code,b"KILL(zz5vecz8z5boolz9)(&zFeatureImpl);") ||
+       std::bytes::occurrences(&code,b"zFeatureImpl") != 529 { return None; }
+    Some(())
+}
+
+fn declarations(b: &Bank, code: &[u8], values: bool) -> Option<()> uses alloc {
+    let prefix = if values { copy(b"  zFEAT_")? } else { copy(b"bool zFEAT_")? };
+    let mut pos = 0usize;
+    let mut n = 0usize;
+    while pos < code.len()
+        decreases code.len()-pos
+    {
+        let i = find(&code,&prefix,pos);
+        if i == code.len() { break; }
+        if i < pos || i >= code.len() { return None; }
+        pos = i+1;
+        if i != 0 && code[i-1] != 10 { continue; }
+        let j = find(&code,b"\n",i);
+        if j <= i || j > code.len() { return None; }
+        if values {
+            if !ends_with(&code[i..j],b"_IMPLEMENTED = true;") &&
+               !ends_with(&code[i..j],b"_IMPLEMENTED = false;") { continue; }
+        } else if !ends_with(&code[i..j],b"_IMPLEMENTED;") { continue; }
+        if n >= 258 || n >= b.names.len() || n >= b.defaults.len() { return None; }
+        let value = if b.defaults[n] { copy(b"true")? } else { copy(b"false")? };
+        let expected = if values {
+            render_two(b"  z@0@_IMPLEMENTED = @1@;",&b.names[n],&value)?
+        } else { render_one(b"bool z@0@_IMPLEMENTED;",&b.names[n])? };
+        if !equal(&code[i..j],&expected) { return None; }
+        n += 1;
+    }
+    if n != 258 { return None; }
+    Some(())
+}
+
+fn fragment(code: &[u8], anchor: &[u8], begin: &[u8], end: &[u8], keep: usize, pos: usize)
+        -> Option<Vec<u8>> uses alloc {
+    let at = find(&code,&anchor,pos);
+    if at >= code.len() { return None; }
+    let start = find_last(&code[0..at],&begin);
+    let stop = find(&code,&end,at);
+    if start >= at || stop < at || stop >= code.len() || keep > code.len()-stop { return None; }
+    let first = if equal(&begin,b"\n") { start+1 } else { start };
+    if first > stop+keep { return None; }
+    copy(&code[first..stop+keep])
+}
+
+fn clear(code: &[u8], lookup_end: usize) -> Option<Vec<u8>> uses alloc {
+    let pos = find(&code,b"vector_update_zz5vecz8z5boolz9(&zFeatureImpl",lookup_end);
+    if pos == code.len() { return None; }
+    fragment(&code,b", false);",b"\n      {\n        {\n",b"\n      {\n        unit ",0,pos)
+}
+
+fn allocate(code: &[u8]) -> Option<Vec<u8>> uses alloc {
+    fragment(&code,b"UNDEFINED(vector_zz5vecz8z5boolz9)(&zFeatureImpl,",b"RECREATE(",b";",1,0)
+}
+
+// The initializer allocates a distinct sail_int cell for every feature.
+// Its startup sequence is in reverse declaration order. Lookup uses one
+// additional cell. Check complete token lists with no renaming here.
+fn cells(names: &mut Pool, body: &[u8], first: usize, count: usize) -> Option<()> uses alloc {
+    let hits = std::byte_pattern::all(&body,b"RECREATE(sail_int)(&@w@);")?;
+    if hits.len() != count || first > 258 || count > 258 { return None; }
+    for i in 0usize..hits.len() {
+        if i >= hits.len() || i >= 258 || hits[i].captures.len() != 1 { return None; }
+        let id = intern(&mut names,&hits[i].captures[0])?;
+        if id != first+i { return None; }
+    }
+    Some(())
+}
+
+fn lifetime(names: &Pool, code: &[u8], parts: &mut Vec<u8>, startup: bool, init: bool)
+        -> Option<()> uses alloc {
+    let prefix = if startup { copy(b"startup_")? } else { copy(b"finish_")? };
+    let symbol = if init { copy(b"zInitFeatureImpl")? } else { copy(b"zIsFeatureImplemented")? };
+    let key = std::bytes::concat(&prefix,&symbol)?;
+    let head = render_one(b"void @0@(void)",&key)?;
+    let at = find(&code,&head,0);
+    let end = find(&code,b"\n}\n",at);
+    if at >= end || end >= code.len() || code.len()-end < 2 { return None; }
+    let mut out = writer();
+    put(&mut out,&head);
+    put(&mut out,b"{");
+    let n = if init { 258usize } else { 1usize };
+    for i in 0usize..n {
+        if i >= 258 { return None; }
+        let j = if !init { 258usize } else if startup { 257-i } else { i };
+        let name = entry(&names,j)?;
+        if startup { put(&mut out,b"CREATE"); } else { put(&mut out,b"KILL"); }
+        put(&mut out,b"(sail_int)(&");
+        put(&mut out,&name);
+        put(&mut out,b");");
+    }
+    put(&mut out,b"}");
+    let expected = finish(out)?;
+    let exact = std::c_tokens::numbered_bindings(&expected,&code[at..end+2],b"")?;
+    add(&mut parts,&key,&code[at..end+2],true)?;
+    Some(())
+}
+
+fn uses_of(names: &Pool, code: &[u8]) -> Option<()> uses alloc {
+    let mut declared = [false;259];
+    let mut counts = [0usize;259];
+    let mut pos = 0usize;
+    while pos < code.len()
+        decreases code.len()-pos
+    {
+        let i = find(&code,b"zghz3",pos);
+        if i == code.len() { break; }
+        if i < pos || i >= code.len() || code.len()-i < 5 { return None; }
+        pos = i+5;
+        let end = match std::byte_fields::digit_run(&code,pos,10) {
+            Some(s) => s.end,
+            None => { continue; },
+        };
+        if end <= i || end > code.len() { return None; }
+        let slot = match locate(&names,&code[i..end]) {
+            Some(id) => id,
+            None => { continue; },
+        };
+        if slot >= 259 || counts[slot] >= 6 { return None; }
+        counts[slot] = counts[slot]+1;
+        if i >= 9 && (i == 9 || code[i-10] == 10) && equal(&code[i-9..i],b"sail_int ") &&
+           end < code.len() && code[end] == 59 && (end+1 == code.len() || code[end+1] == 10) {
+            declared[slot] = true;
+        }
+    }
+    for i in 0usize..259usize {
+        if !declared[i] || counts[i] != 6 { return None; }
+    }
+    Some(())
+}
+
+fn span(code: &[u8], index: &[[usize;4]], name: &[u8]) -> Option<[usize;2]> {
+    for j in 0usize..index.len() {
+        if j >= index.len() { return None; }
+        let a = index[j][0];
+        let b = index[j][1];
+        if a > b || b > code.len() { return None; }
+        if equal(&code[a..b],&name) { return Some([index[j][2],index[j][3]]); }
+    }
+    None
+}
+
+pub fn extract(doc: &[u8], code: &[u8]) -> Option<Vec<u8>> {
+    let b = features::bank(&doc)?;
+    table(&b,&code)?;
+    declarations(&b,&code,false)?;
+    declarations(&b,&code,true)?;
+    let index = std::c_tokens::definition_spans(&code,b"z")?;
+    let mut parts: Vec<u8> = vec_new();
+    let mut names = pool();
+    let mut lookup_end = 0usize;
+    // Read the initializer first so its cells occupy slots 0 through 257.
+    for n in 0usize..172usize {
+        let i = 171-n;
+        let key = bank_code::key(&b,i)?;
+        let bounds = span(&code,&index,&key)?;
+        let a = bounds[0];
+        let z = bounds[1];
+        if a >= z || z > code.len() { return None; }
+        if i == 171 { cells(&mut names,&code[a..z],0,258)?; }
+        if i == 169 {
+            cells(&mut names,&code[a..z],258,1)?;
+            lookup_end = z;
+        }
+        add(&mut parts,&key,&code[a..z],true)?;
+    }
+    for i in 172usize..177usize {
+        let key = bank_code::key(&b,i)?;
+        let anchor = render_one(b" @0@zz5vecz8z5boolz9(",&key)?;
+        let raw = if i == 175 { allocate(&code)? }
+                  else if i == 176 { clear(&code,lookup_end)? }
+                  else { fragment(&code,&anchor,b"\n",b"\n}\n",2,0)? };
+        add(&mut parts,&key,&raw,true)?;
+    }
+    lifetime(&names,&code,&mut parts,true,true)?;
+    lifetime(&names,&code,&mut parts,false,true)?;
+    lifetime(&names,&code,&mut parts,true,false)?;
+    lifetime(&names,&code,&mut parts,false,false)?;
+    uses_of(&names,&code)?;
+    let result_doc = std::json_members::object(&parts)?;
+    if result_doc.len() <= 2 { return None; }
+    Some(result_doc)
+}

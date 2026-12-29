@@ -1,0 +1,180 @@
+use std::bytes::equal;
+use std::bytes::copy;
+use std::byte_fields::text_line;
+use std::byte_fields::column;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json::item;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_members::add;
+use std::json_order::sorted_utf8;
+
+pub fn hosts(records: &[u8], shapes: &[u8], controls: bool) -> Option<Vec<u8>> {
+    let rows = array_offsets(&records,0)?;
+    let mut names = std::byte_pool::pool();
+    let mut pos = 0usize;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() || pos >= shapes.len() { return None; }
+        let line = text_line(&shapes,pos)?;
+        if line.start > line.end || line.end > shapes.len() { return None; }
+        let row = copy(&shapes[line.start..line.end])?;
+        let cols = std::byte_fields::split_ranges(&row,b"\t")?;
+        if cols.len() != 3 { return None; }
+        let first = column(&row,0,9)?;
+        let name = string(&records,field(&records,rows[i],b"variant"))?;
+        let index = std::byte_pool::intern(&mut names,&name)?;
+        if first.end > row.len() || index != i || !equal(&name,&row[0..first.end]) { return None; }
+        pos = line.next;
+    }
+    if pos != shapes.len() { return None; }
+    let mut w = writer();
+    if controls {
+        put(&mut w,b"Checked 13 declaration and 7 Rust host controls, including 4 alternative Lean shapes\n");
+    }
+    put(&mut w,b"Observed ");
+    number(&mut w,rows.len() as u64);
+    put(&mut w,b" host signatures, effects, status bounds and write windows\n");
+    let out = finish(w)?;
+    if out.len() == 0 { return None; }
+    Some(out)
+}
+
+pub fn heap_source(fixture: &[u8], source: &[u8], missing: bool) -> Option<Vec<u8>> {
+    if fixture.len() == 0 { return None; }
+    if missing {
+        let mut w = writer();
+        put(&mut w,&source);
+        let rows = array_offsets(&fixture,field(&fixture,0,b"missing"))?;
+        for i in 0usize..rows.len() {
+            if i >= rows.len() { return None; }
+            let body = string(&fixture,item(&fixture,rows[i],0))?;
+            put(&mut w,&body);
+            put(&mut w,b"\n");
+        }
+        return finish(w);
+    }
+    let guards = array_offsets(&fixture,field(&fixture,0,b"guards"))?;
+    let mut changed = copy(&source)?;
+    for i in 0usize..guards.len() {
+        if i >= guards.len() { return None; }
+        let guard = string(&fixture,guards[i])?;
+        let next = std::source_text::replace_unique(&changed,&guard,b"")?;
+        changed = next;
+    }
+    Some(changed)
+}
+
+pub fn heap(action: &[u8], fixture: &[u8], input: &[u8]) -> Option<Vec<u8>> {
+    if equal(&action,b"opens") {
+        return files::value(&fixture,field(&fixture,0,b"ids"));
+    }
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"family",b"Heap",true)?;
+    if equal(&action,b"diagnostics") {
+        let rows = std::json_text::from_lines(&input)?;
+        add(&mut fields,b"diagnostics",&rows,false)?;
+        add(&mut fields,b"action",b"guarded",true)?;
+    } else {
+        if equal(&action,b"guarded") {
+            let info = std::json_object::checked(&input)?;
+            let actual = string(&info,field(&info,0,b"core"))?;
+            let pin = string(&fixture,field(&fixture,0,b"core"))?;
+            if !equal(&actual,&pin) { return None; }
+        } else if !equal(&action,b"open") { return None; }
+        add(&mut fields,b"action",&action,true)?;
+    }
+    let additions = files::packet(&fields)?;
+    let request = std::json_edit::overlay(&fixture,&additions)?;
+    let out = sorted_utf8(&request)?;
+    if out.len() == 0 { return None; }
+    Some(out)
+}
+
+pub fn worker(action: &[u8], fixture: &[u8], index: u64, info: &[u8], baseline: &[u8],
+              templates: &[u8]) -> Option<Vec<u8>>
+{
+    if index > 3 { return None; }
+    if equal(&action,b"opens") {
+        let goals = array_offsets(&info,field(&info,0,b"goals"))?;
+        if index != 2 || goals.len() != 1 { return None; }
+        let mut w = writer();
+        put(&mut w,b"[");
+        put_json(&mut w,&info,field(&info,goals[0],b"id"))?;
+        put(&mut w,b"]");
+        let ids = finish(w)?;
+        if ids.len() == 0 { return None; }
+        return Some(ids);
+    }
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"mode",&action,true)?;
+    add(&mut fields,b"fixture",&fixture,false)?;
+    if equal(&action,b"edit") || equal(&action,b"proof") {
+        let i = std::decimal::digits(index)?;
+        add(&mut fields,b"index",&i,false)?;
+    } else if !equal(&action,b"plan") { return None; }
+    if equal(&action,b"proof") {
+        add(&mut fields,b"info",&info,false)?;
+        add(&mut fields,b"original",&baseline,false)?;
+        add(&mut fields,b"templates",&templates,false)?;
+    }
+    let request = files::packet(&fields)?;
+    let out = sorted_utf8(&request)?;
+    if out.len() == 0 { return None; }
+    Some(out)
+}
+
+pub fn announce(family: &[u8], name: &[u8], raw: &[u8], info: &[u8]) -> Option<Vec<u8>> {
+    let goals = array_offsets(&info,field(&info,0,b"goals"))?;
+    let digest = string(&info,field(&info,0,b"core"))?;
+    let computed = std::makoto_digest::v1(b"core",&raw)?;
+    if !equal(&computed,&digest) { return None; }
+    if equal(&family,b"Flow") &&
+       !equal(&digest,b"sha256:c1b35f14422cd47126656a5078771edb2655ccda5946d54fa590492f69c73580") {
+        return None;
+    }
+    let mut w = writer();
+    if equal(&family,b"Heap") {
+        put(&mut w,b"Heap wrappers: ");
+        number(&mut w,raw.len() as u64);
+        put(&mut w,b" Core bytes, ");
+        put(&mut w,&digest);
+        put(&mut w,b"\n");
+    } else if equal(&family,b"Worker") {
+        if goals.len() != 1 { return None; }
+        put(&mut w,b"Observed ");
+        number(&mut w,raw.len() as u64);
+        put(&mut w,b" bytes, ");
+        put(&mut w,&digest);
+        put(&mut w,b", one rules-2 worker postcondition.\n");
+    } else if equal(&family,b"Addition") {
+        put(&mut w,b"Observed ");
+        put(&mut w,&digest);
+        put(&mut w,b" and ");
+        number(&mut w,goals.len() as u64);
+        put(&mut w,b" ordered rules-2 statements\n");
+    } else {
+        put(&mut w,b"Observed ");
+        put(&mut w,&digest);
+        put(&mut w,b" with ");
+        number(&mut w,raw.len() as u64);
+        put(&mut w,b" bytes and ");
+        if equal(&family,b"Accumulator") {
+            if goals.len() != 9 { return None; }
+            put(&mut w,b"nine accumulator");
+        } else {
+            number(&mut w,goals.len() as u64);
+            put(&mut w,b" ");
+            if equal(&family,b"Linear") { put(&mut w,b"linear "); }
+            put(&mut w,&name);
+        }
+        put(&mut w,b" goals\n");
+    }
+    let out = finish(w)?;
+    if out.len() == 0 { return None; }
+    Some(out)
+}

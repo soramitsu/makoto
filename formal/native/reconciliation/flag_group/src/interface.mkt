@@ -1,0 +1,180 @@
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::bytes::ends_with;
+use std::byte_writer::writer;
+use std::byte_writer::Writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::entry;
+use std::byte_pool::locate;
+use std::template::render_one;
+
+// The runtime test recovers its own interface from v8_base and the
+// emitted ABI. It does not consume the feature proof's inventory.
+fn block(text: &[u8], c: bool) -> Option<Vec<u8>> uses alloc {
+    let head = if c { copy(b"enum zFeature {")? } else { copy(b"enum Feature = {")? };
+    let start = find(&text,&head,0);
+    let end = find(&text,b"}",start);
+    if start >= end || end >= text.len() || end-start <= head.len() { return None; }
+    if c {
+        if text.len()-end < 2 || text[end+1] != 59 { return None; }
+        return copy(&text[start..end+2]);
+    }
+    copy(&text[start..end+1])
+}
+
+fn labels(raw: &[u8], c: bool) -> Option<Pool> uses alloc {
+    let a = find(&raw,b"{",0);
+    let b = find(&raw,b"}",0);
+    if a >= b || b >= raw.len() { return None; }
+    let body = copy(&raw[a+1..b])?;
+    let parts = std::byte_fields::split_ranges(&body,b",")?;
+    if parts.len() != 258 { return None; }
+    let mut names = pool();
+    for i in 0usize..parts.len() {
+        if i >= parts.len() { return None; }
+        let start = parts[i].start;
+        let end = parts[i].end;
+        if start >= end || end > body.len() { return None; }
+        let text = std::unicode::trim(&body[start..end])?;
+        let field = std::byte_fields::identifier(&text,0)?;
+        if field.start != 0 || field.end != text.len() || text.len() == 0 { return None; }
+        let offset = if c { 1usize } else { 0usize };
+        if c && text[0] != 122 { return None; }
+        if offset >= text.len() || text.len()-offset <= 5 || !starts_with(&text[offset..text.len()],b"FEAT_") { return None; }
+        let id = intern(&mut names,&text[offset..text.len()])?;
+        if id != i { return None; }
+    }
+    Some(names)
+}
+
+fn defaults(text: &[u8], names: &Pool) -> Option<[u8;258]> uses alloc {
+    let hits = std::byte_pattern::all(&text,b"register FEAT_@w@ : bool = @w@")?;
+    let mut bits = [2u8;258];
+    for i in 0usize..hits.len() {
+        if i >= hits.len() || hits[i].captures.len() != 2 { return None; }
+        let a = hits[i].start;
+        let b = hits[i].end;
+        if a >= b || b > text.len() { return None; }
+        if (a > 0 && text[a-1] != 10) || (b < text.len() && text[b] != 10) { continue; }
+        let value = copy(&hits[i].captures[1])?;
+        let key = std::bytes::concat(b"FEAT_",&hits[i].captures[0])?;
+        let tail = b"_IMPLEMENTED";
+        if !ends_with(&key,&tail) || key.len() <= tail.len() { continue; }
+        let id = locate(&names,&key[0..key.len()-tail.len()])?;
+        if id >= 258 || bits[id] != 2 { return None; }
+        if equal(&value,b"true") { bits[id] = 1; }
+        else if equal(&value,b"false") { bits[id] = 0; }
+        else { return None; }
+    }
+    for i in 0usize..258usize {
+        if bits[i] > 1 { return None; }
+    }
+    Some(bits)
+}
+
+fn exact(text: &[u8], names: &Pool, c: bool) -> Option<()> uses alloc {
+    let pattern = if c { copy(b"bool zFEAT_@w@;")? }
+                  else { copy(b"    FeatureImpl[num_of_Feature(FEAT_@w@)] = FEAT_@w@;")? };
+    let hits = std::byte_pattern::all(&text,&pattern)?;
+    let mut j = 0usize;
+    for i in 0usize..hits.len() {
+        if i >= hits.len() || hits[i].captures.len() == 0 { return None; }
+        let a = hits[i].start;
+        let b = hits[i].end;
+        if a >= b || b > text.len() { return None; }
+        if (a > 0 && text[a-1] != 10) || (b < text.len() && text[b] != 10) { continue; }
+        let k = hits[i].captures.len()-1;
+        if k >= hits[i].captures.len() || !ends_with(&hits[i].captures[k],b"_IMPLEMENTED") { continue; }
+        let key = entry(&names,j)?;
+        let expected = if c { render_one(b"bool z@0@_IMPLEMENTED;",&key)? }
+            else { render_one(b"    FeatureImpl[num_of_Feature(@0@)] = @0@_IMPLEMENTED;",&key)? };
+        if j >= 258 || !equal(&text[a..b],&expected) { return None; }
+        j += 1;
+    }
+    if j != 258 { return None; }
+    Some(())
+}
+
+fn declarations(out: &mut Writer, code: &[u8], names: &Pool, enumeration: &[u8]) -> Option<()> uses alloc {
+    let layout = b"struct zz5vecz8z5boolz9 {\n  size_t len;\n  bool *data;\n};\ntypedef struct zz5vecz8z5boolz9 zz5vecz8z5boolz9;";
+    if find(&code,&layout,0) == code.len() || find(&code,b"\nzz5vecz8z5boolz9 zFeatureImpl;\n",0) == code.len() { return None; }
+    put(&mut out,b"#include \"sail.h\"\n#include <stdio.h>\n");
+    put(&mut out,&enumeration);
+    put(&mut out,b"\n");
+    put(&mut out,&layout);
+    put(&mut out,b"\nextern zz5vecz8z5boolz9 zFeatureImpl;\nextern bool have_exception;\n");
+    put(&mut out,b"extern void model_init(void);\nextern void model_fini(void);\n");
+    let api = b"unit z__InitSystem(unit);\nunit zInitFeatureImpl(unit);\nbool zIsFeatureImplemented(enum zFeature);\nint64_t znum_of_Feature(enum zFeature);\nbool zHaveFlagFormatExt(unit);\nbool zHaveFlagManipulateExt(unit);\n";
+    let mut pos = 0usize;
+    while pos < api.len()
+        decreases api.len()-pos
+    {
+        let line = std::byte_fields::text_line(&api,pos)?;
+        let needle = render_one(b"\n@0@\n",&api[line.start..line.end])?;
+        if find(&code,&needle,0) == code.len() { return None; }
+        pos = line.next;
+    }
+    put(&mut out,&api);
+    for i in 0usize..258usize {
+        let name = entry(&names,i)?;
+        let decl = render_one(b"extern bool z@0@_IMPLEMENTED;\n",&name)?;
+        put(&mut out,&decl);
+    }
+    put(&mut out,b"static bool *const reg[] = {");
+    for i in 0usize..258usize {
+        let name = entry(&names,i)?;
+        let key = render_one(b"&z@0@_IMPLEMENTED",&name)?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,&key);
+    }
+    put(&mut out,b"};\nstatic const enum zFeature feat[] = {");
+    for i in 0usize..258usize {
+        let name = entry(&names,i)?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"z");
+        put(&mut out,&name);
+    }
+    put(&mut out,b"};\n");
+    Some(())
+}
+
+pub fn generate(sail: &[u8], boot: &[u8], code: &[u8], harness: &[u8]) -> Option<Vec<u8>> {
+    if find(&sail,b"register FeatureImpl : vector(259, bool)",0) == sail.len() ||
+       find(&boot,b"    FEAT_DoubleLock_IMPLEMENTED = false;\n    FEAT_EPAC_IMPLEMENTED = false;\n    InitVariantImplemented();\n    InitFeatureImpl();",0) == boot.len() { return None; }
+    let source = block(&sail,false)?;
+    let enumeration = block(&code,true)?;
+    let names = labels(&source,false)?;
+    let actual = labels(&enumeration,true)?;
+    let bits = defaults(&sail,&names)?;
+    exact(&sail,&names,false)?;
+    exact(&code,&names,true)?;
+    let mut out = writer();
+    put(&mut out,b"[[");
+    for i in 0usize..258usize {
+        let expected = entry(&names,i)?;
+        let target = entry(&actual,i)?;
+        if !equal(&expected,&target) { return None; }
+        if i > 0 { put(&mut out,b","); }
+        let quoted = std::json_string::encode_ascii(&expected)?;
+        put(&mut out,&quoted);
+    }
+    put(&mut out,b"],[");
+    for i in 0usize..258usize {
+        if i > 0 { put(&mut out,b","); }
+        std::byte_writer::number(&mut out,bits[i] as u64);
+    }
+    put(&mut out,b"]]");
+    let nul = [0u8];
+    put(&mut out,&nul);
+    declarations(&mut out,&code,&names,&enumeration)?;
+    put(&mut out,&harness);
+    let data = finish(out)?;
+    if data.len() < 3 { return None; }
+    Some(data)
+}

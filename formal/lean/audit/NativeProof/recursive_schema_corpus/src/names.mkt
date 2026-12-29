@@ -1,0 +1,76 @@
+use std::bytes::occurrences;
+use std::byte_fields::column;
+use std::byte_fields::contains_word;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::decimal::digits;
+use std::lean_tokens::identifier;
+use std::template::render_one;
+use std::template::render_two;
+
+fn component(name: &[u8], index: usize, prefix: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let part = column(&name,index,46)?;
+    if part.end < part.start || part.end > name.len() || prefix.len() >= part.end-part.start { return None; }
+    if !starts_with(&name[part.start..part.end],&prefix) { return None; }
+    copy(&name[part.start+prefix.len()..part.end])
+}
+
+pub fn carrier(name: &[u8]) -> bool {
+    if name.len() == 0 { return false; }
+    if contains_word(b"Int Nat Prop Bool Unit",&name) { return true; }
+    if !identifier(&name,true) || !starts_with(&name,b"MakotoPkg.") || occurrences(&name,b".") != 2 { return false; }
+    match component(&name,2,b"T_") { Some(_) => true, None => false, }
+}
+
+pub fn global(name: &[u8]) -> Option<Vec<u8>> {
+    if name.len() == 0 || !identifier(&name,true) || find(&name,b"'",0) < name.len() { return None; }
+    if contains_word(b"True False true false",&name) { return copy(b".leaf"); }
+    if starts_with(&name,b"Makoto.") || (starts_with(&name,b"List.") && occurrences(&name,b".") == 1) {
+        return render_one(b"(.const \"@0@\")",&name);
+    }
+    if !starts_with(&name,b"MakotoPkg.") { return None; }
+    let module = component(&name,1,b"m_")?;
+    if occurrences(&name,b".") == 2 {
+        let function = component(&name,2,b"sf_")?;
+        return render_two(b"(.specFn \xe2\x9f\xa8\"@0@\", \"@1@\"\xe2\x9f\xa9)",&module,&function);
+    }
+    component(&name,2,b"T_")?;
+    component(&name,3,b"v_")?;
+    if occurrences(&name,b".") != 3 { return None; }
+    copy(b".leaf")
+}
+
+pub fn local(name: &[u8], id: u64) -> Option<Vec<u8>> {
+    if name.len() == 0 || !identifier(&name,true) { return None; }
+    let n = digits(id)?;
+    let mut term = render_one(b"(.var @0@)",&n)?;
+    let mut p = 0usize;
+    while p < name.len()
+        decreases name.len()-p
+    {
+        let i = find(&name,b".",p);
+        if i == name.len() { break; }
+        if i < p || i >= name.len() || !starts_with(&name[i+1..name.len()],b"f_") { return None; }
+        term = render_one(b"(.opaque1 @0@)",&term)?;
+        p = i+1;
+    }
+    Some(term)
+}
+
+pub fn operator(token: &[u8]) -> Option<Vec<u8>> {
+    let keys = [copy(b"+")?,copy(b"-")?,copy(b"*")?,copy(b"/")?,copy(b"%")?,copy(b"=")?,copy(b"\xe2\x89\xa0")?,
+                copy(b"<")?,copy(b"\xe2\x89\xa4")?,copy(b">")?,copy(b"\xe2\x89\xa5")?,copy(b"\xe2\x88\xa7")?,copy(b"\xe2\x88\xa8")?,copy(b"\xe2\x86\x92")?,copy(b"\xe2\x86\x94")?];
+    let values = [copy(b"add")?,copy(b"sub")?,copy(b"mul")?,copy(b"div")?,copy(b"mod")?,copy(b"eq")?,
+                  copy(b"ne")?,copy(b"lt")?,copy(b"le")?,copy(b"gt")?,copy(b"ge")?,copy(b"and")?,copy(b"or")?,
+                  copy(b"imp")?,copy(b"iff")?];
+    for i in 0usize..keys.len() {
+        if equal(&token,&keys[i]) {
+            let text = copy(&values[i])?;
+            if text.len() > 3 { return None; }
+            return Some(text);
+        }
+    }
+    copy(b"")
+}

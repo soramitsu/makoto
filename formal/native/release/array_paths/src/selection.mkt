@@ -1,0 +1,83 @@
+// Preserve Core order. The binding checker later qualifies all references
+// in this fragment against the complete program, including callees.
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json::is_value;
+use std::json_object::checked;
+use std::json_value::array_offsets;
+use std::sha256::hex;
+
+fn selected_type(doc: &[u8], variant: usize, encoder: bool) -> bool {
+    let name = field(&doc, field(&doc, variant, b"name"), b"name");
+    is_value(&doc, name, b"\"Layout\"") || is_value(&doc, name, b"\"Option\"")
+        || (encoder && is_value(&doc, name, b"\"Writer\""))
+}
+
+pub fn select(raw: &[u8], read: bool, encoder: bool) -> Option<Vec<u8>> {
+    if raw.len() == 0 || (read && encoder) { return None; }
+    let d = checked(&raw)?;
+    let fns = array_offsets(&d, field(&d, 0, b"fns"))?;
+    let types = array_offsets(&d, field(&d, 0, b"types"))?;
+    let mut entry = fns.len();
+    let mut target = fns.len();
+    let mut body = writer();
+    put(&mut body, b"[[");
+    let mut first = true;
+    for i in 0usize..fns.len() {
+        if i >= fns.len() { return None; }
+        let at = field(&d, fns[i], b"name");
+        let module = field(&d, at, b"module");
+        let name = field(&d, at, b"name");
+        let payload = is_value(&d, module, b"\"payload\"");
+        let caller = is_value(&d, module, b"\"encoder\"");
+        let reader = is_value(&d, name, b"\"read_array\"");
+        let writer_fn = is_value(&d, name, b"\"write_array\"");
+        let include = (payload && (is_value(&d, name, b"\"array_stride\"")
+            || ((read || encoder) && (reader || is_value(&d, name, b"\"get_le\"")))
+            || (!read && (writer_fn || is_value(&d, name, b"\"put_le\"")))))
+            || (encoder && caller && writer_fn);
+        if include {
+            if !first { put(&mut body, b","); }
+            first = false;
+            put_json(&mut body, &d, fns[i])?;
+            if (!encoder && (reader || writer_fn)) || (encoder && caller) {
+                if entry != fns.len() { return None; }
+                entry = i;
+            }
+            if encoder && payload && writer_fn {
+                if target != fns.len() { return None; }
+                target = i;
+            }
+        }
+    }
+    if entry == fns.len() || (encoder && target == fns.len()) { return None; }
+    put(&mut body, b"],[");
+    first = true;
+    for i in 0usize..types.len() {
+        if i >= types.len() { return None; }
+        if selected_type(&d, field(&d, types[i], b"Enum"), encoder)
+            || selected_type(&d, field(&d, types[i], b"Struct"), encoder) {
+            if !first { put(&mut body, b","); }
+            first = false;
+            put_json(&mut body, &d, types[i])?;
+        }
+    }
+    put(&mut body, b"]]");
+    let fragment = finish(body)?;
+    let digest = hex(&fragment);
+    let mut out = writer();
+    put(&mut out, b"[");
+    number(&mut out, entry as u64);
+    put(&mut out, b",");
+    if encoder { number(&mut out, target as u64); } else { put(&mut out, b"null"); }
+    put(&mut out, b",\"");
+    put(&mut out, &digest);
+    put(&mut out, b"\",");
+    put(&mut out, &fragment);
+    put(&mut out, b"]");
+    finish(out)
+}

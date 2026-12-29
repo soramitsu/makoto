@@ -4,7 +4,7 @@ From `formal/lean` with the Lean dependencies built, export a fresh history
 to a new directory and check the C observations against the ownership model.
 
 ```sh
-lake env python3 -B audit/NativeProof/kvstore_controls.py --lean --export-history history
+lake env bash audit/NativeProof/kvstore_controls.sh --lean --export-history history
 bash audit/NativeProof/payload_audit.sh --history history
 bash audit/NativeProof/payload_audit.sh --history history --sanitize
 sh audit/NativeProof/payload_trace/test.sh history

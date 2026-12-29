@@ -1,0 +1,194 @@
+// Memoized formatter paths use two disjoint cache records. Offset 0
+// is the readiness flag and offset 1 holds the cached validator result.
+use term_bindings::bindings;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::entry;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_pool::ordered;
+use std::byte_pool::size;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json::is_value;
+use std::json_string::encode;
+use std::json_value::array_offsets;
+use std::json_value::same;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::little_endian::load32;
+
+fn edit(out: &mut Writer, code: &[u8], word: u32, flip: u32, args: &[u8]) -> Option<()> uses alloc {
+    for i in 0usize..(code.len()/4) {
+        if i >= 16777216 { return None; }
+        if load32(&code,4*i) == word {
+            put(&mut out,b"[");
+            number(&mut out,(i as u64)*4);
+            put(&mut out,b",");
+            number(&mut out,(word ^ flip) as u64);
+            put(&mut out,b",");
+            put(&mut out,&args);
+            put(&mut out,b"]");
+            return Some(());
+        }
+    }
+    None
+}
+
+fn plan(code: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if code.len() == 0 || code.len()%4 != 0 || code.len() > 67108864 { return None; }
+    let mut out = writer();
+    put(&mut out,b"{\"samples\":[{},{\"cap\":3},{\"cap\":7},{\"cap\":9},{\"tag_utf\":0},{\"body_utf\":0},{\"tag\":0},{\"body\":0},{\"tag\":0,\"body\":0}],");
+    put(&mut out,b"\"states\":[[0,0],[1,0],[0,1],[1,1]],\"controls\":[");
+    edit(&mut out,&code,0x39400068,0x400,b"{},[0,0]")?;
+    put(&mut out,b",");
+    edit(&mut out,&code,0x39000680,0x400,b"{},[0,0]")?;
+    put(&mut out,b",");
+    edit(&mut out,&code,0x39000288,0x20,b"{},[0,0]")?;
+    put(&mut out,b",");
+    edit(&mut out,&code,0x39400480,0x400,b"{\"body_utf\":0},[1,1]")?;
+    put(&mut out,b"]}");
+    finish(out)
+}
+
+fn updates(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let cap = unsigned(&d,field(&d,0,b"cap"))?;
+    let tag = unsigned(&d,field(&d,0,b"tag"))?;
+    let body = unsigned(&d,field(&d,0,b"body"))?;
+    let valid = unsigned(&d,field(&d,0,b"tag_utf"))?;
+    let ready = field(&d,0,b"ready");
+    if valid > 1 || count(&d,ready)? != 2 { return None; }
+    let fit = cap >= 6 && tag <= cap-6 && body <= cap-6-tag;
+    let writes = array_offsets(&d,field(&d,0,b"writes"))?;
+    let mut at = 0usize;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..2usize {
+        let state = unsigned(&d,item(&d,ready,i))?;
+        if state > 1 { return None; }
+        // The body is not visited until the tag succeeds. A capacity
+        // failure must leave even initially unready records untouched.
+        if fit && (i == 0 || valid == 1) && state == 0 {
+            if at != 0 { put(&mut out,b","); }
+            number(&mut out,i as u64);
+            for j in 0usize..2usize {
+                if at >= writes.len() || j >= 2 { return None; }
+                let event = writes[at];
+                if count(&d,event)? != 2 || unsigned(&d,item(&d,event,0))? != i as u64
+                    || unsigned(&d,item(&d,event,1))? != (1-j) as u64 { return None; }
+                at += 1;
+            }
+        }
+    }
+    if at != writes.len() { return None; }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn predicates(d: &[u8], pos: usize) -> Option<Pool> uses alloc {
+    let rows = array_offsets(&d,pos)?;
+    let mut names = pool();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = string(&d,rows[i])?;
+        if name.len() == 0 { return None; }
+        let id = intern(&mut names,&name)?;
+    }
+    Some(names)
+}
+
+// Equality is structural because both symbolic interpreters share the
+// same arena of typed Boolean expressions. Emit a deterministic order.
+fn difference(out: &mut Writer, left: &Pool, right: &Pool) -> Option<()> uses alloc {
+    let ids = ordered(&left)?;
+    let mut first = true;
+    put(&mut out,b"[");
+    for i in 0usize..ids.len() {
+        if i >= ids.len() { return None; }
+        let name = entry(&left,ids[i])?;
+        match locate(&right,&name) {
+            Some(_) => {},
+            None => {
+                if !first { put(&mut out,b","); }
+                first = false;
+                let quoted = encode(&name)?;
+                put(&mut out,&quoted);
+            },
+        }
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn cancel(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let base = field(&d,0,b"base");
+    let helper = field(&d,0,b"helper");
+    let abi = field(&d,base,b"domain");
+    if !same(&d,abi,field(&d,helper,b"domain")) { return None; }
+    let publicGuards = predicates(&d,field(&d,base,b"guards"))?;
+    let privateGuards = predicates(&d,field(&d,helper,b"guards"))?;
+    let publicGoals = predicates(&d,field(&d,base,b"goals"))?;
+    let privateGoals = predicates(&d,field(&d,helper,b"goals"))?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    difference(&mut out,&publicGuards,&privateGuards)?;
+    put(&mut out,b",");
+    difference(&mut out,&privateGuards,&publicGuards)?;
+    put(&mut out,b",");
+    difference(&mut out,&privateGoals,&publicGoals)?;
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn theorem(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let shapes = predicates(&d,field(&d,0,b"paths"))?;
+    if size(&shapes) != 9 || unsigned(&d,field(&d,0,b"cases"))? != 36 { return None; }
+    let binders = string(&d,field(&d,0,b"binders"))?;
+    let name = string(&d,field(&d,0,b"claim"))?;
+    let lines = array_offsets(&d,field(&d,0,b"lines"))?;
+    let goal = concat(&name,b" = true")?;
+    let prop = bindings(&d,&lines,&goal)?;
+    let mut out = writer();
+    put(&mut out,b"theorem cacheEquivalent ");
+    put(&mut out,&binders);
+    put(&mut out,b" :\n");
+    put(&mut out,&prop);
+    put(&mut out,b" := by\n  bv_decide (config := {binaryProofs := false, trimProofs := false})\n");
+    finish(out)
+}
+
+fn report(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if unsigned(&d,field(&d,0,b"mutations"))? != 4 { return None; }
+    let visited = unsigned(&d,field(&d,0,b"seen"))?;
+    if visited == 0 { return None; }
+    let mut out = writer();
+    put(&mut out,b"{\"symbol\":");
+    put_json(&mut out,&d,field(&d,0,b"symbol"))?;
+    put(&mut out,b",\"reachable_words\":");
+    number(&mut out,visited);
+    put(&mut out,b",\"cache_states\":4,\"public_shape_classes\":9,\"mutation_checks\":4,");
+    put(&mut out,b"\"domain\":\"two disjoint two-byte caches; ready and active cached value canonical Booleans\",");
+    put(&mut out,b"\"postcondition\":\"effective UTF-8 uses a ready value or validates and stores value then ready; tag precedes body; capacity failures leave caches untouched\"}");
+    finish(out)
+}
+
+pub fn project(d: &[u8], code: &[u8]) -> Option<Vec<u8>> {
+    if d.len() == 0 { return None; }
+    let mode = field(&d,0,b"mode");
+    if is_value(&d,mode,b"\"plan\"") { return plan(&code); }
+    if code.len() != 0 { return None; }
+    if is_value(&d,mode,b"\"updates\"") { return updates(&d); }
+    if is_value(&d,mode,b"\"cancel\"") { return cancel(&d); }
+    if is_value(&d,mode,b"\"theorem\"") { return theorem(&d); }
+    if is_value(&d,mode,b"\"report\"") { return report(&d); }
+    None
+}

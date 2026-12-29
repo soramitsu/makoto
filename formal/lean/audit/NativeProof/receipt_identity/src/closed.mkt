@@ -1,0 +1,171 @@
+use domain::Entry;
+use std::byte_index::Key;
+use std::bytes::equal;
+use std::bytes::append;
+use std::bytes::copy;
+use std::bytes::find;
+use std::json::field;
+use std::json::count;
+use std::json::is_value;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::makoto_digest::v1;
+use std::makoto_digest::key;
+
+fn canonical(d: &[u8]) -> Option<()> uses alloc {
+    if d.len() == 0 || d[0] != 123 || !std::json_order::is_canonical_integers(&d,true) { return None; }
+    Some(())
+}
+
+fn matches(d: &[u8], p: usize, name: &[u8], expected: &[u8]) -> bool uses alloc {
+    match string(&d,field(&d,p,&name)) { Some(value) => equal(&value,&expected), None => false, }
+}
+
+fn toolchain(d: &[u8], prelude: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let tc = field(&d,0,b"toolchain");
+    let build = string(&d,field(&d,tc,b"build"))?;
+    let kernel = field(&d,tc,b"kernel");
+    let library = v1(b"proof-library",b"[]")?;
+    let filename = key(&build)?;
+    if filename.len() != 64 || !matches(&d,tc,b"saniwa_profile",b"makoto-linear/5")
+        || !matches(&d,tc,b"makoto",b"0.2.0") || !matches(&d,tc,b"portfolio",b"linear-elimination/5")
+        || !is_value(&d,field(&d,tc,b"ukehi_rules"),b"3") || count(&d,kernel)? != 3
+        || !matches(&d,kernel,b"name",b"makoto-linear") || !matches(&d,kernel,b"version",b"5")
+        || !matches(&d,kernel,b"build",&build) || !matches(&d,tc,b"proof_library",&library)
+        || !matches(&d,tc,b"prelude",&prelude) { return None; }
+    Some(build)
+}
+
+fn base(d: &[u8], rows: &[usize], prelude: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let pre = v1(b"prelude",&prelude)?;
+    let build = toolchain(&d,&pre)?;
+    let definitions = string(&d,field(&d,0,b"definitions"))?;
+    let filename = key(&definitions)?;
+    if filename.len() != 64 { return None; }
+    let mut goals: Vec<Entry> = vec_new();
+    let mut names: Vec<u8> = vec_new();
+    let mut keys: Vec<Key> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = string(&d,field(&d,rows[i],b"id"))?;
+        let digest = string(&d,field(&d,rows[i],b"goal"))?;
+        let hash = key(&digest)?;
+        if hash.len() != 64 { return None; }
+        let start = names.len();
+        let ok = append(&mut names,&name);
+        if !ok { return None; }
+        let room = vec_try_reserve(&mut keys,1);
+        if !room { return None; }
+        vec_push(&mut keys,Key { start:start, end:names.len(), value:i });
+        let slot = vec_try_reserve(&mut goals,1);
+        if !slot { return None; }
+        vec_push(&mut goals,Entry { name:name, digest:digest });
+    }
+    let distinct = std::byte_index::sort_unique(&names,&mut keys);
+    if !distinct { return None; }
+    let bytes = domain::payload(0,&pre,&definitions,&build,&goals)?;
+    v1(b"base",&bytes)
+}
+
+pub fn reduction(data: &[u8], base: &[u8], name: &[u8], goal: &[u8], assertion: bool)
+    -> Option<Option<Reduction>> {
+    if data.len() == 0 || data.len() > 1048576 { return None; }
+    canonical(&data)?;
+    if !matches(&data,0,b"base",&base) || !matches(&data,0,b"id",&name)
+        || !matches(&data,0,b"goal",&goal) { return None; }
+    let translation = string(&data,field(&data,0,b"translation"))?;
+    if !matches(&data,0,b"profile",b"makoto-linear/5") {
+        if !profiles::admits_profile(&data,2) || field(&data,0,b"weights") >= data.len()
+            || find(&data,b"\"closed_test\"",0) < data.len() || find(&data,b"\"test_reduction\"",0) < data.len()
+            || find(&data,b"\"makoto-linear/5\"",0) < data.len() { return None; }
+        return Some(None);
+    }
+    if !assertion || count(&data,0)? != 6 || !equal(&translation,b"closed_test") { return None; }
+    let split = closed_site::split(&name)?;
+    if split >= name.len() { return None; }
+    let counts = field(&data,0,b"test_reduction");
+    if count(&data,counts)? != 2 { return None; }
+    let steps = unsigned(&data,field(&data,counts,b"steps"))?;
+    let visits = unsigned(&data,field(&data,counts,b"visits"))?;
+    if visits >= steps || steps > 100000000 { return None; }
+    Some(Some(Reduction { item:copy(&name[0..split])?, steps:steps, visits:visits }))
+}
+
+fn site(d: &[u8], p: usize, base: &[u8], directory: &[u8], objects: &[Object])
+    -> Option<Option<Reduction>> uses alloc,fs {
+    if !matches(&d,p,b"status",b"proved") || !is_value(&d,field(&d,p,b"depends_on"),b"[]")
+        || !is_value(&d,field(&d,p,b"axioms"),b"[]") { return None; }
+    let address = string(&d,field(&d,p,b"evidence"))?;
+    let data = verify::evidence(&address,&directory,&objects,1048576)?;
+    let name = string(&d,field(&d,p,b"id"))?;
+    let goal = string(&d,field(&d,p,b"goal"))?;
+    reduction(&data,&base,&name,&goal,matches(&d,p,b"class",b"assert"))
+}
+
+fn totals(reductions: &[Reduction]) -> Option<usize> uses alloc {
+    let mut names: Vec<u8> = vec_new();
+    let mut keys: Vec<Key> = vec_new();
+    for i in 0usize..reductions.len() {
+        if i >= reductions.len() { return None; }
+        let start = names.len();
+        let ok = append(&mut names,&reductions[i].item);
+        if !ok { return None; }
+        let room = vec_try_reserve(&mut keys,1);
+        if !room { return None; }
+        vec_push(&mut keys,Key { start:start, end:names.len(), value:i });
+    }
+    let sorted = std::byte_index::sort(&names,&mut keys);
+    if !sorted { return None; }
+    let mut tests = 0usize;
+    let mut steps = 0u64;
+    let mut seen = 0u64;
+    let mut last = reductions.len();
+    for i in 0usize..keys.len() {
+        if i >= keys.len() { return None; }
+        let j = keys[i].value;
+        if j >= reductions.len() { return None; }
+        if last >= reductions.len() || !equal(&reductions[last].item,&reductions[j].item) {
+            if tests == usize::MAX { return None; }
+            tests += 1;
+            seen = 0;
+            steps = reductions[j].steps;
+        }
+        if steps != reductions[j].steps || seen >= steps || reductions[j].visits >= steps-seen { return None; }
+        seen += reductions[j].visits;
+        last = j;
+    }
+    Some(tests)
+}
+
+pub fn check(doc: &[u8], prelude: &[u8], directory: &[u8], objects: &[Object]) -> Option<Counts> {
+    if doc.len() == 0 { return None; }
+    canonical(&doc)?;
+    let rows = array_offsets(&doc,field(&doc,0,b"obligations"))?;
+    let digest = base(&doc,&rows,&prelude)?;
+    let summary = field(&doc,0,b"summary");
+    if !matches(&doc,0,b"base",&digest) || !is_value(&doc,field(&doc,0,b"assumptions"),b"[]")
+        || count(&doc,summary)? != 4 || unsigned(&doc,field(&doc,summary,b"proved"))? != rows.len() as u64
+        || unsigned(&doc,field(&doc,summary,b"total"))? != rows.len() as u64
+        || !is_value(&doc,field(&doc,summary,b"assumed"),b"0") || !is_value(&doc,field(&doc,summary,b"open"),b"0") { return None; }
+    let mut reductions: Vec<Reduction> = vec_new();
+    let mut zero = 0usize;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        match site(&doc,rows[i],&digest,&directory,&objects)? {
+            None => {},
+            Some(r) => {
+                if r.visits == 0 {
+                    if zero == usize::MAX { return None; }
+                    zero += 1;
+                }
+                let room = vec_try_reserve(&mut reductions,1);
+                if !room { return None; }
+                vec_push(&mut reductions,r);
+            },
+        }
+    }
+    let tests = totals(&reductions)?;
+    if reductions.len() > rows.len() { return None; }
+    Some(Counts { closed:reductions.len(), tests:tests, unvisited:zero, modular:rows.len()-reductions.len() })
+}

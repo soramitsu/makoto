@@ -1,0 +1,265 @@
+use lexical::at;
+use lexical::prefix;
+use lexical::closing;
+use lexical::contains;
+use std::byte_fields::Span;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::copy;
+use std::json::field;
+use std::json_value::string;
+
+fn append(list: &mut Vec<Vec<u8>>, value: &[u8]) -> Option<()> uses alloc {
+    let text = copy(&value)?;
+    let room = vec_try_reserve(&mut list,1);
+    if !room { return None; }
+    vec_push(&mut list,text);
+    Some(())
+}
+
+fn variants(t: &[Vec<u8>]) -> Option<Vec<Vec<u8>>> uses alloc {
+    let mut start = t.len();
+    for i in 0usize..t.len() {
+        if i >= t.len() { return None; }
+        if at(&t,i,b"enum") && at(&t,i+1,b"Translation") {
+            if start != t.len() || t.len()-i < 3 { return None; }
+            start = i+2;
+        }
+    }
+    if start >= t.len() || !at(&t,start,b"{") { return None; }
+    let end = closing(&t,start)?;
+    let mut names: Vec<Vec<u8>> = vec_new();
+    let mut i = start+1;
+    while i < end
+        decreases end-i
+    {
+        if end > t.len() || end-i < 2 || !patterns::selector(&t[i]) || !at(&t,i+1,b",") { return None; }
+        if contains(&names,&t[i]) { return None; }
+        append(&mut names,&t[i])?;
+        i += 2;
+    }
+    Some(names)
+}
+
+// Locate one plain function. The full token signature must end immediately
+// before the body, with no visibility or attributes before the keyword.
+fn function(t: &[Vec<u8>], rules: &[u8], name: &[u8]) -> Option<Span> uses alloc {
+    let mut start = t.len();
+    for i in 0usize..t.len() {
+        if i >= t.len() { return None; }
+        if t.len()-i >= 3 && at(&t,i,b"fn") && at(&t,i+1,&name) && at(&t,i+2,b"(") {
+            if start != t.len() || i == 0 || !(at(&t,i-1,b"}") || at(&t,i-1,b";")) { return None; }
+            start = i;
+        }
+    }
+    let signature = string(&rules,field(&rules,0,&name))?;
+    let first = prefix(&t,start,&signature)?;
+    if !at(&t,first,b"{") { return None; }
+    let last = closing(&t,first)?;
+    Some(Span { start:first, end:last, next:last+1 })
+}
+
+fn roots(t: &[Vec<u8>], top: &[usize], name: &[u8]) -> bool {
+    let mut found = false;
+    for k in 0usize..top.len() {
+        if k >= top.len() { return false; }
+        let i = top[k];
+        if i < t.len() && t.len()-i >= 3 && at(&t,i,b"mod") && at(&t,i+1,&name) && at(&t,i+2,b";") {
+            if found { return false; }
+            found = true;
+        }
+    }
+    found
+}
+
+fn bindings(t: &[Vec<u8>], top: &[usize], body: &Span, macros: &mut Vec<Vec<u8>>)
+    -> Option<()> uses alloc
+{
+    if body.start >= body.end || body.end >= t.len() { return None; }
+    for i in body.start..body.end {
+        if i >= t.len() { return None; }
+        if at(&t,i+1,b"::") && (i == 0 || !at(&t,i-1,b"::")) && patterns::procedure(&t[i])
+            && !at(&t,i,b"ukehi") && !roots(&t,&top,&t[i]) { return None; }
+        if at(&t,i+1,b"!") && patterns::procedure(&t[i]) && !contains(&macros,&t[i]) {
+            append(&mut macros,&t[i])?;
+        }
+    }
+    Some(())
+}
+
+fn scope(t: &[Vec<u8>], top: &[usize], rules: &[u8]) -> Option<()> uses alloc {
+    let mut found = false;
+    for k in 0usize..top.len() {
+        if k >= top.len() { return None; }
+        let i = top[k];
+        if at(&t,i,b"single_scope") || at(&t,i,b"r#single_scope") {
+            if found || i == 0 || !at(&t,i-1,b"fn") { return None; }
+            found = true;
+        }
+    }
+    if !found { return None; }
+    let body = function(&t,&rules,b"single_scope")?;
+    if body.start >= body.next || body.next > t.len() { return None; }
+    let pattern = string(&rules,field(&rules,0,b"scope"))?;
+    patterns::captures(&pattern,&t[body.start..body.next])?;
+    Some(())
+}
+
+fn match_block(t: &[Vec<u8>], rules: &[u8], body: Span, composite: bool) -> Option<Span> uses alloc {
+    if body.start >= body.end || body.end >= t.len() { return None; }
+    let start = prefix(&t,body.start,b"{ single_scope(goal)?;")?;
+    let args = if composite { prefix(&t,start,b"let goals = match rule {")? }
+        else { prefix(&t,start,b"match translation {")? };
+    if args == 0 || args > body.end { return None; }
+    let end = closing(&t,args-1)?;
+    if end < args || end >= body.end || body.end >= t.len() { return None; }
+    if composite {
+        let tail = string(&rules,field(&rules,0,b"component_tail"))?;
+        patterns::captures(&tail,&t[end..body.end+1])?;
+    } else if end+1 != body.end { return None; }
+    Some(Span { start:args, end:end, next:end+1 })
+}
+
+// Arms may name several selectors. A guard, binding or attribute is
+// outside this extraction grammar.
+fn covered(t: &[Vec<u8>], first: usize, names: &mut Vec<Vec<u8>>) -> Option<usize> uses alloc {
+    if first >= t.len() { return None; }
+    if at(&t,first,b"_") { return Some(first+1); }
+    let mut i = first;
+    while i < t.len()
+        decreases t.len()-i
+    {
+        if t.len()-i < 3 || !at(&t,i,b"Translation") || !at(&t,i+1,b"::")
+            || !patterns::selector(&t[i+2]) { return None; }
+        append(&mut names,&t[i+2])?;
+        i += 3;
+        if i >= t.len() || !at(&t,i,b"|") { return Some(i); }
+        i += 1;
+    }
+    None
+}
+
+fn arm(t: &[Vec<u8>], arrow: usize) -> Option<Span> uses alloc {
+    if arrow >= t.len() || !at(&t,arrow,b"=>") { return None; }
+    let start = arrow+1;
+    let mut end = start;
+    let block = at(&t,start,b"{");
+    while end < t.len() && !at(&t,end,b",")
+        decreases t.len()-end
+    {
+        if at(&t,end,b"{") || at(&t,end,b"[") || at(&t,end,b"(") {
+            let last = closing(&t,end)?;
+            end = last+1;
+        } else { end += 1; }
+        if block { break; }
+    }
+    if start >= end || end > t.len() { return None; }
+    let next = if end < t.len() && at(&t,end,b",") { end+1 } else { end };
+    Some(Span { start:start, end:end, next:next })
+}
+
+struct Table {
+    names: Vec<Vec<u8>>,
+    values: Vec<Vec<u8>>,
+}
+
+fn parse_arms(t: &[Vec<u8>], rules: &[u8], composite: bool) -> Option<Table> uses alloc {
+    let mut i = 0usize;
+    let mut wildcard = false;
+    let mut table = Table { names:vec_new(), values:vec_new() };
+    while i < t.len()
+        decreases t.len()-i
+    {
+        if wildcard { return None; }
+        let mut names: Vec<Vec<u8>> = vec_new();
+        let arrow = covered(&t,i,&mut names)?;
+        let body = arm(&t,arrow)?;
+        if body.start >= body.end || body.end > t.len() || body.next <= i { return None; }
+        if names.len() == 0 {
+            if !composite { return None; }
+            patterns::captures(b"return Err($STR.into())",&t[body.start..body.end])?;
+            wildcard = true;
+        } else {
+            if composite && names.len() != 1 { return None; }
+            for j in 0usize..names.len() {
+                if j >= names.len() || contains(&table.names,&names[j]) { return None; }
+                if body.start >= body.end || body.end > t.len() { return None; }
+                let value = if composite { routes::component(&rules,&t[body.start..body.end])? }
+                    else { routes::leaf(&rules,&t[body.start..body.end],&names,j)? };
+                append(&mut table.names,&names[j])?;
+                append(&mut table.values,&value)?;
+            }
+        }
+        if body.next <= i || body.next > t.len() { return None; }
+        i = body.next;
+    }
+    if composite != wildcard { return None; }
+    Some(table)
+}
+
+fn entry(out: &mut Writer, name: &[u8], table: &Table, composite: bool) -> Option<()> uses alloc {
+    for i in 0usize..table.names.len() {
+        if i >= table.names.len() || i >= table.values.len() { return None; }
+        if equal(&table.names[i],&name) {
+            if name.len() == 0 { return None; }
+            let first = std::bytes::ascii_lowercase(&name[0..1])?;
+            put(&mut out,b"  | .");
+            put(&mut out,&first);
+            put(&mut out,&name[1..name.len()]);
+            put(&mut out,b" => ");
+            if composite { put(&mut out,b"some "); }
+            put(&mut out,&table.values[i]);
+            put(&mut out,b"\n");
+            return Some(());
+        }
+    }
+    if composite { return Some(()); }
+    None
+}
+
+fn render(header: &[u8], names: &[Vec<u8>], leaf: &Table, composite: &Table)
+    -> Option<Vec<u8>> uses alloc
+{
+    if leaf.names.len() != names.len() { return None; }
+    let mut out = writer();
+    put(&mut out,&header);
+    put(&mut out,b"def route : Selector \xe2\x86\x92 Route\n");
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        entry(&mut out,&names[i],&leaf,false)?;
+    }
+    put(&mut out,b"\n/-- The decomposition \x60component_goals\x60 applies, or \x60none\x60 when it refuses the rule. -/\n");
+    put(&mut out,b"def decompose : Selector \xe2\x86\x92 Option String\n");
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        entry(&mut out,&names[i],&composite,true)?;
+    }
+    put(&mut out,b"  | _ => none\n\nend NativeProof.SelectorDispatchSource\n");
+    finish(out)
+}
+
+pub fn extract(d: &[u8], rules: &[u8], header: &[u8]) -> Option<Model> {
+    if d.len() == 0 || rules.len() == 0 { return None; }
+    let t = lexical::tokens(&d,false)?;
+    let top = lexical::top(&t)?;
+    let names = variants(&t)?;
+    let leaf = function(&t,&rules,b"matrices")?;
+    let composite = function(&t,&rules,b"component_goals")?;
+    scope(&t,&top,&rules)?;
+    let mut macros: Vec<Vec<u8>> = vec_new();
+    bindings(&t,&top,&leaf,&mut macros)?;
+    bindings(&t,&top,&composite,&mut macros)?;
+    screen::module_screen(&d,&rules)?;
+    if !screen::file(&d,&macros) { return None; }
+    let primary = match_block(&t,&rules,leaf,false)?;
+    let secondary = match_block(&t,&rules,composite,true)?;
+    if primary.start > primary.end || primary.end > t.len() || secondary.start > secondary.end
+        || secondary.end > t.len() { return None; }
+    let routes = parse_arms(&t[primary.start..primary.end],&rules,false)?;
+    let components = parse_arms(&t[secondary.start..secondary.end],&rules,true)?;
+    let bytes = render(&header,&names,&routes,&components)?;
+    Some(Model { source:bytes, macros:macros })
+}

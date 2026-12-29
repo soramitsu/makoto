@@ -1,0 +1,143 @@
+use std::bytes::copy;
+use std::bytes::equal;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json_pointer::resolve;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::json_value::same_encoded;
+
+fn matches(d: &[u8], p: usize, expected: &[u8]) -> bool uses alloc {
+    match string(&d,p) { Some(s) => equal(&s,&expected), None => false, }
+}
+
+fn digest(data: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if data.len() > 268435456 { return None; }
+    let hash = std::sha256::hex(&data);
+    copy(&hash)
+}
+
+fn pinned(raw: &[u8], info: &[u8], pins: &[u8], archive: &[u8], vector: bool) -> Option<()> uses alloc {
+    let canonical = std::json_order::sorted_utf8(&raw)?;
+    if !equal(&raw,&canonical) { return None; }
+    let core = std::makoto_digest::v1(b"core",&raw)?;
+    if !matches(&archive,field(&archive,0,b"core"),&core) || !matches(&info,field(&info,0,b"core"),&core)
+        || !is_value(&info,field(&info,0,b"rules"),b"2") { return None; }
+    let hash = digest(&info)?;
+    let pin = if vector { resolve(&pins,0,b"/pins/Vector/Baseline")? } else { resolve(&pins,0,b"/Copy/inventory")? };
+    if !matches(&pins,pin,&hash) || !matches(&archive,resolve(&archive,0,b"/toolchain/saniwa_profile")?,b"makoto-linear/4") { return None; }
+    if !vector && (!is_value(&archive,field(&archive,0,b"assumptions"),b"[]")
+        || !is_value(&archive,field(&archive,0,b"summary"),b"{\"assumed\":0,\"open\":0,\"proved\":10,\"total\":10}")) { return None; }
+    Some(())
+}
+
+pub fn inventory(raw: &[u8], info: &[u8], definitions: &[u8], expected: &[u8], archive: &[u8], pins: &[u8], vector: bool)
+    -> Option<Vec<u8>>
+{
+    if !equal(&definitions,&expected) { return None; }
+    if !vector {
+        let hash = digest(&definitions)?;
+        if !equal(&hash,b"41eb46c8455ff6e0e9a4644968d6293240127efb57098e27b005fb085add2c30") { return None; }
+    }
+    pinned(&raw,&info,&pins,&archive,vector)?;
+    let goals = array_offsets(&info,field(&info,0,b"goals"))?;
+    let obligations = array_offsets(&archive,field(&archive,0,b"obligations"))?;
+    let n = if vector { 18usize } else { 10usize };
+    if goals.len() != n || obligations.len() != n { return None; }
+    let mut out = writer();
+    let defs = std::json_string::encode(&definitions)?;
+    put(&mut out,b"{\"definitions\":");
+    put(&mut out,&defs);
+    put(&mut out,b",\"statements\":[");
+    for i in 0usize..goals.len() {
+        if i >= goals.len() || i >= obligations.len() { return None; }
+        let row = obligations[i];
+        let id = field(&info,goals[i],b"id");
+        if !same_encoded(&info,id,&archive,field(&archive,row,b"id")) ||
+            !same_encoded(&info,field(&info,goals[i],b"digest"),&archive,field(&archive,row,b"goal")) { return None; }
+        if !vector && (!is_value(&archive,field(&archive,row,b"axioms"),b"[]") ||
+            !is_value(&archive,field(&archive,row,b"depends_on"),b"[]")) { return None; }
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        put_json(&mut out,&info,id)?;
+        put(&mut out,b",");
+        put_json(&mut out,&info,field(&info,goals[i],b"statement"))?;
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]}");
+    let data = finish(out)?;
+    if data.len() == 0 { return None; }
+    Some(data)
+}
+
+pub fn routing(rust: &[u8], reference: &[u8]) -> Option<()> {
+    let first = std::bytes::find(&rust,b"Translation::Bounds => {",0);
+    let last = std::bytes::find(&rust,b"Translation::Relational => {",0);
+    if first >= last || last >= rust.len() || !std::source_tokens::same(&rust[first..last],&reference) { return None; }
+    Some(())
+}
+
+fn vector_source(d: &[u8], g: usize) -> Option<()> uses alloc {
+    let claim = field(&d,g,b"claim");
+    if !matches(&d,field(&d,g,b"id"),b"main::fan#s5.precondition.2")
+        || !is_value(&d,claim,b"[\"gt\",[\"app\",\"Makoto.Seq.len\",[[\"app\",\"Makoto.V2.list_slice\",[[\"proj\",[\"var\",1],\"elems\"],[\"var\",4],[\"var\",5]]]]],[\"int\",\"0\"]]") { return None; }
+    let sorts = field(&d,g,b"carriers");
+    let hyps = field(&d,g,b"hyps");
+    if !is_value(&d,item(&d,sorts,1),b"[\"vector\",\"Int\"]") || !matches(&d,item(&d,sorts,4),b"Int")
+        || !matches(&d,item(&d,sorts,5),b"Int")
+        || !is_value(&d,item(&d,hyps,2),b"[\"eq\",[\"app\",\"Makoto.Seq.len\",[[\"proj\",[\"var\",1],\"elems\"]]],[\"int\",\"6\"]]")
+        || !is_value(&d,item(&d,hyps,9),b"[\"eq\",[\"var\",4],[\"int\",\"2\"]]")
+        || !is_value(&d,item(&d,hyps,11),b"[\"eq\",[\"var\",5],[\"int\",\"4\"]]") { return None; }
+    Some(())
+}
+
+fn names(d: &[u8], g: usize) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    let binders = array_offsets(&d,field(&d,g,b"binders"))?;
+    for i in 0usize..binders.len() {
+        if i >= binders.len() { return None; }
+        let name = string(&d,binders[i])?;
+        if !std::lean_tokens::identifier(&name,false) { return None; }
+        if i != 0 { put(&mut out,b" "); }
+        put(&mut out,&name);
+    }
+    let n = std::json::count(&d,field(&d,g,b"hyps"))?;
+    for i in 0usize..n {
+        put(&mut out,b" h");
+        number(&mut out,(i+1) as u64);
+    }
+    finish(out)
+}
+
+pub fn vector(info: &[u8], archive: &[u8], directory: &[u8], ids: &[u8], template: &[u8]) -> Option<Vec<u8>> {
+    let g = resolve(&info,0,b"/goals/16")?;
+    vector_source(&info,g)?;
+    let row = resolve(&archive,0,b"/obligations/16")?;
+    let data = signed::read(&archive,row,&directory)?;
+    let cert = std::json_object::checked(&data.data)?;
+    if !data.bounds || !data.unit_weight || !is_value(&cert,field(&cert,0,b"prepared"),b"true")
+        || !matches(&cert,field(&cert,0,b"profile"),b"makoto-linear/4-vector-slice/1") { return None; }
+    let id = string(&info,field(&info,g,b"id"))?;
+    let hash = string(&info,field(&info,g,b"digest"))?;
+    let base = string(&archive,field(&archive,0,b"base"))?;
+    if !matches(&cert,field(&cert,0,b"id"),&id) || !matches(&cert,field(&cert,0,b"base"),&base)
+        || !matches(&cert,field(&cert,0,b"goal"),&hash) || !matches(&archive,field(&archive,row,b"id"),&id)
+        || !matches(&archive,field(&archive,row,b"goal"),&hash) { return None; }
+    let statement = string(&info,field(&info,g,b"statement"))?;
+    let binders = field(&info,g,b"binders");
+    let arguments = [string(&info,item(&info,binders,1))?,string(&info,item(&info,binders,4))?,string(&info,item(&info,binders,5))?];
+    let inputs = std::bytes::join(&arguments,b" ")?;
+    let keys = [copy(b"PROGRAM")?,copy(b"BASE")?,copy(b"ID")?,copy(b"GOAL")?,copy(b"BYTES")?,
+        copy(b"STATEMENT")?,copy(b"NAMES")?,copy(b"INPUTS")?];
+    let values = [scalar_proofs::program(&ids)?,signed::digest(&base)?,std::json_string::encode_ascii(&id)?,
+        signed::digest(&hash)?,signed::array(&data.data)?,statement,names(&info,g)?,inputs];
+    let out = std::template::render_named(&template,&keys,&values)?;
+    if out.len() == 0 { return None; }
+    Some(out)
+}

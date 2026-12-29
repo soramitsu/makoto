@@ -1,0 +1,665 @@
+// Bind execution receipts to every retained Core entry and every
+// compiler-generated function in this exact linked image.
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::entry;
+use std::byte_pool::locate;
+use std::byte_pool::intern;
+use std::byte_pool::ordered;
+use std::bytes::append;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::file_args::path_argument;
+use std::json::field;
+use std::json::item;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_members::object;
+use std::json_object::checked;
+use std::json_order::sorted_ascii;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_value::encoded;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::json_value::same_encoded;
+use std::sha256::hex;
+use std::template::render_one;
+use std::template::render_two;
+use std::decimal::digits;
+
+fn path(dir: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match std::path::join(&dir,&name) { Ok(p) => Some(p), Err(_) => None, }
+}
+
+fn input(p: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    match std::file_snapshot::read(&p,134217728) { Ok(data) => Some(data), Err(_) => None, }
+}
+
+fn read(dir: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let p = path(&dir,&name)?;
+    input(&p)
+}
+
+fn json(dir: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let raw = read(&dir,&name)?;
+    checked(&raw)
+}
+
+fn emit(data: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let pretty = std::json_text::indented(&data,2)?;
+    concat(&pretty,b"\n")
+}
+
+fn text(doc: &[u8], row: usize, key: &[u8]) -> Option<Vec<u8>> uses alloc {
+    string(&doc,field(&doc,row,&key))
+}
+
+fn numeric(doc: &[u8], row: usize, key: &[u8]) -> Option<u64> uses alloc {
+    unsigned(&doc,field(&doc,row,&key))
+}
+
+fn at(doc: &[u8], row: usize, i: usize) -> Option<usize> uses alloc {
+    let k = unsigned(&doc,item(&doc,row,i))?;
+    if k > usize::MAX as u64 { return None; }
+    Some(k as usize)
+}
+
+fn symbol(image: &[u8], index: &[u8], symbols: &[usize], pc: u64) -> Option<Vec<u8>> uses alloc {
+    let section = numeric(&index,0,b"text")?;
+    let mut found = index.len();
+    for i in 0usize..symbols.len() {
+        if i >= symbols.len() { return None; }
+        let row = symbols[i];
+        if unsigned(&index,item(&index,row,2))? == pc && unsigned(&index,item(&index,row,3))? == section {
+            if found != index.len() { return None; }
+            found = row;
+        }
+    }
+    if found >= index.len() { return None; }
+    let a = at(&index,found,0)?;
+    let b = at(&index,found,1)?;
+    if a >= b || b > image.len() { return None; }
+    for i in 0usize..symbols.len() {
+        if i >= symbols.len() { return None; }
+        let row = symbols[i];
+        if row == found { continue; }
+        let l = at(&index,row,0)?;
+        let r = at(&index,row,1)?;
+        if l > r || r > image.len() || equal(&image[a..b],&image[l..r]) { return None; }
+    }
+    copy(&image[a..b])
+}
+
+struct Entries {
+    names: Pool,
+    addresses: Vec<u64>,
+    evidence: Vec<Vec<u8>>,
+    retained: usize,
+}
+
+fn table_slot(t: &Entries, pc: u64) -> Option<usize> uses alloc {
+    for i in 0usize..t.addresses.len() {
+        if i >= t.addresses.len() { return None; }
+        if t.addresses[i] == pc { return Some(i); }
+    }
+    Some(t.addresses.len())
+}
+
+fn insert(t: &mut Entries, name: &[u8], pc: u64) -> Option<()> uses alloc {
+    let id = intern(&mut t.names,&name)?;
+    if id != t.addresses.len() || table_slot(&t,pc)? != id { return None; }
+    let room = vec_try_reserve(&mut t.addresses,1);
+    let more = vec_try_reserve(&mut t.evidence,1);
+    if !room || !more { return None; }
+    vec_push(&mut t.addresses,pc);
+    let fresh: Vec<u8> = vec_new();
+    vec_push(&mut t.evidence,fresh);
+    Some(())
+}
+
+fn bind(work: &[u8], image: &[u8], core: &[u8]) -> Option<Entries> uses alloc,fs {
+    let index = json(&work,b"index")?;
+    let ranges = json(&work,b"ranges")?;
+    let functions = array_offsets(&index,field(&index,0,b"functions"))?;
+    let symbols = array_offsets(&index,field(&index,0,b"symbols"))?;
+    let rows = array_offsets(&ranges,0)?;
+    let program = checked(&core)?;
+    let fns = array_offsets(&program,field(&program,0,b"fns"))?;
+    let mut t = Entries { names:pool(), addresses:vec_new(), evidence:vec_new(), retained:rows.len() };
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let f = at(&ranges,rows[i],0)?;
+        if f >= fns.len() { return None; }
+        let name = field(&program,fns[f],b"name");
+        let source = text(&program,name,b"module")?;
+        let local = text(&program,name,b"name")?;
+        let label = render_two(b"@0@::@1@",&source,&local)?;
+        let pc = unsigned(&ranges,item(&ranges,rows[i],1))?;
+        insert(&mut t,&label,pc)?;
+    }
+    for i in 0usize..functions.len() {
+        if i >= functions.len() { return None; }
+        let row = functions[i];
+        let pc = unsigned(&index,item(&index,row,0))?;
+        if table_slot(&t,pc)? >= t.addresses.len() {
+            let label = symbol(&image,&index,&symbols,pc)?;
+            insert(&mut t,&label,pc)?;
+        }
+    }
+    if t.addresses.len() != functions.len() { return None; }
+    Some(t)
+}
+
+fn list_add(out: &mut Vec<u8>, value: &[u8], quote: bool) -> Option<()> uses alloc {
+    if out.len() != 0 {
+        let comma = append(&mut out,b",");
+        if !comma { return None; }
+    }
+    let ok = if quote {
+        let text = std::json_string::encode(&value)?;
+        append(&mut out,&text)
+    } else { append(&mut out,&value) };
+    if !ok { return None; }
+    Some(())
+}
+
+fn locate_name(t: &Entries, name: &[u8]) -> Option<usize> uses alloc {
+    let i = locate(&t.names,&name)?;
+    if i >= t.addresses.len() { return None; }
+    Some(i)
+}
+
+fn record(t: &mut Entries, name: &[u8], report: &[u8], row: usize, rule: &[u8], label: &[u8]) -> Option<()> uses alloc {
+    let i = locate_name(&t,&name)?;
+    let address = string(&rule,item(&rule,0,4))?;
+    if address.len() != 0 {
+        let pc = if equal(&address,b"pc|address") {
+            let first = field(&report,row,b"pc");
+            if first < report.len() { unsigned(&report,first)? } else { numeric(&report,row,b"address")? }
+        } else { numeric(&report,row,&address)? };
+        if i >= t.addresses.len() || t.addresses[i] != pc { return None; }
+    }
+    let mut proof_fields: Vec<u8> = vec_new();
+    add(&mut proof_fields,b"family",&label,true)?;
+    let cost = string(&rule,item(&rule,0,5))?;
+    if cost.len() != 0 {
+        let key = b"instruction_bound_including_ret_or_terminal_exit";
+        if equal(&cost,b"linear_bound") {
+            let extent = field(&report,row,b"linear_bound");
+            let scale = numeric(&report,extent,b"scale")?;
+            let offset = numeric(&report,extent,b"constant")?;
+            let bound = (scale as u128)*(u64::MAX as u128)+(offset as u128);
+            let mut writer = std::byte_writer::writer();
+            std::byte_writer::number128(&mut writer,bound);
+            let value = std::byte_writer::finish(writer)?;
+            add(&mut proof_fields,&key,&value,false)?;
+        } else {
+            let pos = if equal(&cost,b"@") { row } else { field(&report,row,&cost) };
+            let raw = encoded(&report,pos)?;
+            if !equal(&raw,b"null") { add(&mut proof_fields,&key,&raw,false)?; }
+        }
+    }
+    let evidence = object(&proof_fields)?;
+    if i >= t.evidence.len() { return None; }
+    list_add(&mut t.evidence[i],&evidence,false)
+}
+
+fn single(t: &mut Entries, data: &[u8], row: usize, rule: &[u8], label: &[u8]) -> Option<()> uses alloc {
+    let key = string(&rule,item(&rule,0,3))?;
+    if key.len() == 0 { return None; }
+    let name = if key[0] == 61 { copy(&key[1..key.len()])? } else { text(&data,row,&key)? };
+    record(&mut t,&name,&data,row,&rule,&label)
+}
+
+fn apply_rule(t: &mut Entries, data: &[u8], rule: &[u8]) -> Option<()> uses alloc {
+    let kind = string(&rule,item(&rule,0,1))?;
+    let label = string(&rule,item(&rule,0,2))?;
+    if equal(&kind,b"single") { return single(&mut t,&data,0,&rule,&label); }
+    if equal(&kind,b"prefix") {
+        let row = field(&data,0,b"prefix_control");
+        if row < data.len() && data[row] != 110 { single(&mut t,&data,row,&rule,&label)?; }
+        return Some(());
+    }
+    let start = if equal(&kind,b"transitive") {
+        field(&data,field(&data,0,b"transitive"),b"entry_bounds")
+    } else { field(&data,0,b"entries") };
+    if start >= data.len() { return Some(()); }
+    if equal(&kind,b"list") {
+        let rows = array_offsets(&data,start)?;
+        for i in 0usize..rows.len() {
+            if i >= rows.len() { return None; }
+            single(&mut t,&data,rows[i],&rule,&label)?;
+        }
+        return Some(());
+    }
+    if !equal(&kind,b"entries") && !equal(&kind,b"transitive") { return None; }
+    let rows = member_offsets(&data,start)?;
+    let prefix = string(&rule,item(&rule,0,3))?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let local = string(&data,rows[i].key)?;
+        let name = concat(&prefix,&local)?;
+        record(&mut t,&name,&data,rows[i].value,&rule,&label)?;
+    }
+    Some(())
+}
+
+fn validate_utf8(doc: &[u8]) -> Option<()> uses alloc {
+    let at = field(&doc,0,b"entries");
+    let name = text(&doc,0,b"name")?;
+    let expected = b"payload::valid_utf8";
+    let mut seen = pool();
+    if at >= doc.len() { return None; }
+    if doc[at] == 123 {
+        let rows = member_offsets(&doc,at)?;
+        for i in 0usize..rows.len() {
+            if i >= rows.len() { return None; }
+            let key = string(&doc,rows[i].key)?;
+            let hit = intern(&mut seen,&key)?;
+        }
+    } else {
+        let rows = array_offsets(&doc,at)?;
+        for i in 0usize..rows.len() {
+            if i >= rows.len() { return None; }
+            let key = string(&doc,rows[i])?;
+            let hit = intern(&mut seen,&key)?;
+        }
+    }
+    let a = locate(&seen,&name)?;
+    let b = locate(&seen,&expected)?;
+    if a == b || std::byte_pool::size(&seen) != 2 { return None; }
+    Some(())
+}
+
+fn present(t: &Pool, name: &[u8]) -> bool uses alloc {
+    match locate(&t,&name) { Some(_) => true, None => false, }
+}
+
+fn families(out: &mut Vec<u8>, t: &mut Entries, rules: &[u8], data: &[u8], hash: &[u8], subset: bool) -> Option<()> uses alloc {
+    let inventory = std::json_object::index(&data,0)?;
+    if inventory.keys.len() == 0 { return None; }
+    let streaming = present(&t.names,b"frame::extend_crc_range");
+    let rows = array_offsets(&rules,0)?;
+    let mut all = pool();
+    let mut checked = pool();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let rule = encoded(&rules,rows[i])?;
+        let family = string(&rule,item(&rule,0,0))?;
+        if !streaming && (equal(&family,b"streaming_header") || equal(&family,b"streaming_range")) { continue; }
+        let id = intern(&mut all,&family)?;
+        match std::json_object::get(&inventory,&family) {
+            Some(pos) => {
+                let doc = encoded(&data,pos)?;
+                let image = text(&doc,0,b"image_sha256")?;
+                if !equal(&hash,&image) { return None; }
+                if equal(&family,b"utf8") { validate_utf8(&doc)?; }
+                let hit = intern(&mut checked,&family)?;
+                apply_rule(&mut t,&doc,&rule)?;
+            },
+            None => { if !subset { return None; } },
+        }
+    }
+    let expected = if streaming { 38usize } else { 36usize };
+    if std::byte_pool::size(&checked) != inventory.keys.len() || std::byte_pool::size(&all) != expected { return None; }
+    let order = ordered(&all)?;
+    let mut proved: Vec<u8> = vec_new();
+    let mut pending: Vec<u8> = vec_new();
+    for i in 0usize..order.len() {
+        if i >= order.len() { return None; }
+        let name = entry(&all,order[i])?;
+        if present(&checked,&name) {
+            list_add(&mut proved,&name,true)?;
+        } else { list_add(&mut pending,&name,true)?; }
+    }
+    let full = render_one(b"[@0@]",&proved)?;
+    let missing = render_one(b"[@0@]",&pending)?;
+    add(&mut out,b"proof_families_checked",&full,false)?;
+    add(&mut out,b"proof_families_pending",&missing,false)
+}
+
+fn local(out: &mut Vec<u8>, t: &Entries, data: &[u8]) -> Option<()> uses alloc {
+    let root = field(&data,0,b"bounds");
+    let limits = field(&data,field(&data,root,b"local"),b"entry_bounds");
+    if limits < data.len() {
+        let rows = member_offsets(&data,limits)?;
+        for i in 0usize..rows.len() {
+            if i >= rows.len() { return None; }
+            let name = string(&data,rows[i].key)?;
+            let ix = locate_name(&t,&name)?;
+        }
+        add_value(&mut out,b"local_instruction_bounds",&data,limits)?;
+    } else { add(&mut out,b"local_instruction_bounds",b"{}",false)?; }
+    let sites = field(&data,field(&data,0,b"sha"),b"sites");
+    let mut pcs: Vec<u8> = vec_new();
+    if sites < data.len() {
+        let rows = array_offsets(&data,sites)?;
+        for i in 0usize..rows.len() {
+            if i >= rows.len() { return None; }
+            let caller = text(&data,rows[i],b"caller")?;
+            if locate_name(&t,&caller)? >= t.retained { return None; }
+            let pc = encoded(&data,field(&data,rows[i],b"compressor_pc"))?;
+            list_add(&mut pcs,&pc,false)?;
+        }
+    }
+    let all = render_one(b"[@0@]",&pcs)?;
+    add(&mut out,b"sha_byte_phases_including_callees",&all,false)
+}
+
+fn count(out: &mut Vec<u8>, key: &[u8], n: usize) -> Option<()> uses alloc {
+    let bytes = digits(n as u64)?;
+    add(&mut out,&key,&bytes,false)
+}
+
+fn totals(out: &mut Vec<u8>, t: &Entries, subset: bool) -> Option<()> uses alloc {
+    let mut complete: Vec<u8> = vec_new();
+    let mut pending: Vec<u8> = vec_new();
+    let mut other: Vec<u8> = vec_new();
+    let mut originals = 0usize;
+    let mut generated = 0usize;
+    let order = ordered(&t.names)?;
+    if t.retained > order.len() || order.len() != t.evidence.len() { return None; }
+    let generated_total = order.len()-t.retained;
+    for i in 0usize..order.len() {
+        if i >= order.len() { return None; }
+        let slot = order[i];
+        let name = entry(&t.names,slot)?;
+        if slot >= t.evidence.len() { return None; }
+        if t.evidence[slot].len() > 0 {
+            let facts = render_one(b"[@0@]",&t.evidence[slot])?;
+            add(&mut complete,&name,&facts,false)?;
+            if slot < t.retained {
+                if originals >= t.retained { return None; }
+                originals += 1;
+            } else {
+                if generated >= generated_total { return None; }
+                generated += 1;
+            }
+        } else if !subset { return None; }
+        else if slot < t.retained { list_add(&mut pending,&name,true)?; }
+        else { list_add(&mut other,&name,true)?; }
+    }
+    let full = object(&complete)?;
+    let missing = render_one(b"[@0@]",&pending)?;
+    let private_names = render_one(b"[@0@]",&other)?;
+    add(&mut out,b"full_entry_proofs",&full,false)?;
+    count(&mut out,b"core_entries",t.retained)?;
+    count(&mut out,b"core_entries_with_full_progress",originals)?;
+    add(&mut out,b"core_entries_without_full_progress",&missing,false)?;
+    count(&mut out,b"compiler_generated_entries",generated_total)?;
+    count(&mut out,b"compiler_generated_entries_with_full_progress",generated)?;
+    add(&mut out,b"compiler_generated_without_full_progress",&private_names,false)
+}
+
+fn coverage(work: &[u8], data: &[u8], subset: bool) -> Option<Vec<u8>> uses alloc,fs {
+    let image = read(&work,b"image")?;
+    let core = read(&work,b"core")?;
+    let mut table = bind(&work,&image,&core)?;
+    let rules = json(&work,b"rules")?;
+    let hash = hex(&image);
+    let core_hash = hex(&core);
+    let mut out: Vec<u8> = vec_new();
+    add(&mut out,b"image_sha256",&hash,true)?;
+    add(&mut out,b"core_sha256",&core_hash,true)?;
+    add(&mut out,b"whole_package_functional_refinement",b"false",false)?;
+    families(&mut out,&mut table,&rules,&data,&hash,subset)?;
+    local(&mut out,&table,&data)?;
+    totals(&mut out,&table,subset)?;
+    add(&mut out,b"domain",b"each proof's admitted input, memory, instruction and Darwin ABI conditions",true)?;
+    add(&mut out,b"meaning",b"full entry proofs include internal callees; local bounds and byte phases are counted separately",true)?;
+    Some(out)
+}
+
+// Resolve symlinks and invoke the independent Core comparator in the
+// host. Recheck the referenced reports before recording any evidence.
+fn referenced(dir: &[u8], doc: &[u8], row: usize, key: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let name = text(&doc,row,&key)?;
+    if name.len() == 0 || std::bytes::find(&name,b"\x00",0) < name.len() { return None; }
+    if name[0] == 47 { return Some(name); }
+    path(&dir,&name)
+}
+
+fn identified(file: &[u8], doc: &[u8], row: usize) -> Option<Vec<u8>> uses alloc,fs {
+    let raw = input(&file)?;
+    let declared = text(&doc,row,b"sha256")?;
+    let hash = hex(&raw);
+    if !equal(&hash,&declared) { return None; }
+    checked(&raw)
+}
+
+fn requests(work: &[u8], sources: bool) -> Option<Vec<u8>> uses alloc,fs {
+    let dir = read(&work,b"parent")?;
+    let manifest = json(&work,b"manifest")?;
+    let refs = member_offsets(&manifest,0)?;
+    if refs.len() == 0 || refs.len() > 38 { return None; }
+    let mut out = std::byte_writer::writer();
+    for i in 0usize..refs.len() {
+        if i >= refs.len() { return None; }
+        let row = refs[i].value;
+        let report = referenced(&dir,&manifest,row,b"file")?;
+
+        std::byte_writer::number(&mut out,i as u64);
+        std::byte_writer::put(&mut out,b"\x00");
+        if sources {
+            let id = digits(i as u64)?;
+            let file = concat(b"report-",&id)?;
+            let absolute = read(&work,&file)?;
+            let doc = identified(&absolute,&manifest,row)?;
+            if field(&doc,0,b"core_sha256") < doc.len() && field(&manifest,row,b"core") < manifest.len() {
+                let core = referenced(&dir,&manifest,row,b"core")?;
+                std::byte_writer::put(&mut out,&core);
+            }
+        } else { std::byte_writer::put(&mut out,&report); }
+        std::byte_writer::put(&mut out,b"\x00");
+    }
+    std::byte_writer::finish(out)
+}
+
+fn check_core(source: &mut Vec<u8>, work: &[u8], core: &[u8], name: &[u8], doc: &[u8], alternate: bool, number: &[u8]) -> Option<()> uses alloc,fs {
+    let at = field(&doc,0,b"core_sha256");
+    if at >= doc.len() { return Some(()); }
+    let expected = string(&doc,at)?;
+    let original = if alternate {
+        let file = concat(b"original-",&number)?;
+        read(&work,&file)?
+    } else { copy(&core)? };
+    let hash = hex(&original);
+    // The acyclic checker hashes the parsed object with sorted keys and
+    // standard spaces. All remaining reports hash the exact source file.
+    if equal(&name,b"acyclic") {
+        let sorted = sorted_ascii(&original)?;
+        let spaced = std::json_text::spaced(&sorted)?;
+        let canonical = hex(&spaced);
+        if !equal(&canonical,&expected) { return None; }
+    } else if !equal(&hash,&expected) { return None; }
+    if !equal(&original,&core) {
+        let file = concat(b"comparison-",&number)?;
+        let comparison = json(&work,&file)?;
+        add(&mut source,b"reference_core_sha256",&hash,true)?;
+        add(&mut source,b"core_equivalence",&comparison,false)?;
+    }
+    Some(())
+}
+
+fn indexed(work: &[u8], subset: bool) -> Option<Vec<u8>> uses alloc,fs {
+    let core = read(&work,b"core")?;
+    let manifest = json(&work,b"manifest")?;
+    let refs = member_offsets(&manifest,0)?;
+    let mut reports: Vec<u8> = vec_new();
+    let mut sources: Vec<u8> = vec_new();
+    for i in 0usize..refs.len() {
+        if i >= refs.len() { return None; }
+        let name = string(&manifest,refs[i].key)?;
+        let row = refs[i].value;
+        let number = digits(i as u64)?;
+        let file = concat(b"report-",&number)?;
+        let absolute = read(&work,&file)?;
+        let doc = identified(&absolute,&manifest,row)?;
+        add(&mut reports,&name,&doc,false)?;
+        let mut source: Vec<u8> = vec_new();
+        add(&mut source,b"report",&absolute,true)?;
+        add_value(&mut source,b"sha256",&manifest,field(&manifest,row,b"sha256"))?;
+        let alternate = field(&manifest,row,b"core") < manifest.len();
+        check_core(&mut source,&work,&core,&name,&doc,alternate,&number)?;
+        let record = object(&source)?;
+        add(&mut sources,&name,&record,false)?;
+    }
+    let data = object(&reports)?;
+    let mut fields = coverage(&work,&data,subset)?;
+    let evidence = object(&sources)?;
+    add(&mut fields,b"evidence_sources",&evidence,false)?;
+    add(&mut fields,b"derivation",b"inventory of previously replayed components; each report locates its own proof objects",true)?;
+    let output = object(&fields)?;
+    emit(&output)
+}
+
+// Generate the work list independently of any evidence directory. Thirteen
+// base components share a two-worker pool. The rest consume their artifacts.
+fn schedule(work: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let image = read(&work,b"image")?;
+    let core = read(&work,b"core")?;
+    let table = bind(&work,&image,&core)?;
+    let streaming = present(&table.names,b"frame::extend_crc_range");
+    let doc = json(&work,b"schedule")?;
+    let tasks = array_offsets(&doc,0)?;
+    let mut parallel: Vec<u8> = vec_new();
+    let mut serial: Vec<u8> = vec_new();
+    let mut names = pool();
+    for i in 0usize..tasks.len() {
+        if i >= tasks.len() { return None; }
+        let row = tasks[i];
+        let name = string(&doc,item(&doc,row,0))?;
+        if !streaming && (equal(&name,b"streaming_header") || equal(&name,b"streaming_range")) { continue; }
+        if name.len() > 0 {
+            if present(&names,&name) { return None; }
+            let index = intern(&mut names,&name)?;
+        }
+        let call = encoded(&doc,row)?;
+        if i < 13 { list_add(&mut parallel,&call,false)?; }
+        else { list_add(&mut serial,&call,false)?; }
+    }
+    let rules = json(&work,b"rules")?;
+    let rows = array_offsets(&rules,0)?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let family = string(&rules,item(&rules,rows[i],0))?;
+        let extra = equal(&family,b"streaming_header") || equal(&family,b"streaming_range");
+        if present(&names,&family) != (streaming || !extra) { return None; }
+    }
+    if tasks.len() != 51 { return None; }
+    render_two(b"{\"parallel\":[@0@],\"serial\":[@1@]}",&parallel,&serial)
+}
+
+fn failures(extra: &[u8], count: u64) -> Option<Vec<u8>> uses alloc {
+    let flow = field(&extra,0,b"flow");
+    let linked = field(&extra,0,b"linked");
+    let typed = field(&extra,0,b"typed");
+    let rows = size_of(&extra,field(&extra,typed,b"entries"))?;
+    if numeric(&extra,flow,b"entries")? != count || rows as u64 != numeric(&extra,linked,b"guarded_entries")? { return None; }
+    let mut result_fields: Vec<u8> = vec_new();
+    add_value(&mut result_fields,b"entries",&extra,field(&extra,flow,b"entries"))?;
+    add_value(&mut result_fields,b"words",&extra,field(&extra,flow,b"words"))?;
+    add_value(&mut result_fields,b"guarded_entries",&extra,field(&extra,linked,b"guarded_entries"))?;
+    add_value(&mut result_fields,b"typed_variants",&extra,field(&extra,typed,b"typed_variants"))?;
+    add_value(&mut result_fields,b"domain",&extra,field(&extra,typed,b"domain"))?;
+    add(&mut result_fields,b"flow",b"failure-flow/failure-flow.json",true)?;
+    add(&mut result_fields,b"linked_words",b"linked-guards/linked-guards.json",true)?;
+    add(&mut result_fields,b"typed_contracts",b"typed-guard-contracts/failure-guard-contracts.json",true)?;
+    object(&result_fields)
+}
+
+fn linked(data: &[u8], hash: &[u8], key: &[u8]) -> Option<usize> uses alloc {
+    let row = field(&data,0,&key);
+    let identity = text(&data,row,b"image_sha256")?;
+    if !equal(&identity,&hash) { return None; }
+    Some(row)
+}
+
+fn size_of(data: &[u8], row: usize) -> Option<usize> uses alloc {
+    if row >= data.len() { return None; }
+    if data[row] == 123 {
+        let members = member_offsets(&data,row)?;
+        return Some(members.len());
+    }
+    let items = array_offsets(&data,row)?;
+    Some(items.len())
+}
+
+fn returns(data: &[u8], hash: &[u8], n: u64) -> Option<Vec<u8>> uses alloc {
+    let registers = linked(&data,&hash,b"registers")?;
+    let pairs = linked(&data,&hash,b"pairs")?;
+    let frames = linked(&data,&hash,b"frames")?;
+    let bodies = linked(&data,&hash,b"physical")?;
+    let counts = field(&data,registers,b"counts");
+    if bodies >= data.len() || numeric(&data,frames,b"entries")? != n || size_of(&data,field(&data,registers,b"routines"))? as u64 != n
+        || numeric(&data,frames,b"tail_calls")? != numeric(&data,counts,b"tail_calls")?
+        || numeric(&data,pairs,b"save")? != numeric(&data,counts,b"saved")?
+        || numeric(&data,pairs,b"restore")? != numeric(&data,counts,b"restored")? { return None; }
+    let mut out: Vec<u8> = vec_new();
+    add_value(&mut out,b"entries",&data,field(&data,frames,b"entries"))?;
+    add_value(&mut out,b"direct_internal_calls",&data,field(&data,frames,b"direct_calls"))?;
+    add_value(&mut out,b"tail_calls",&data,field(&data,frames,b"tail_calls"))?;
+    add_value(&mut out,b"returns",&data,field(&data,counts,b"returns"))?;
+    add_value(&mut out,b"saves",&data,field(&data,pairs,b"save"))?;
+    add_value(&mut out,b"restores",&data,field(&data,pairs,b"restore"))?;
+    add_value(&mut out,b"domain",&data,field(&data,frames,b"domain"))?;
+    add(&mut out,b"control",b"return-address/link-register.json",true)?;
+    add(&mut out,b"byte_memory",b"link-pairs/link-pairs.json",true)?;
+    add(&mut out,b"continuations",b"linked-returns/call-frames.json",true)?;
+    add(&mut out,b"observations",b"physical-returns/physical-returns.json",true)?;
+    object(&out)
+}
+
+fn fresh(work: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let reports = json(&work,b"checked")?;
+    let mut fields = coverage(&work,&reports,false)?;
+    let index = json(&work,b"index")?;
+    let count = size_of(&index,field(&index,0,b"functions"))?;
+    let image = read(&work,b"image")?;
+    let hash = hex(&image);
+    let facts = json(&work,b"observations")?;
+    let flow = failures(&facts,count as u64)?;
+    let frames = returns(&facts,&hash,count as u64)?;
+    let archive = read(&work,b"generation")?;
+    if !std::bytes::starts_with(&archive,b"proofs-") || std::bytes::find(&archive,b"/",0) < archive.len() { return None; }
+    add(&mut fields,b"failure_exclusion",&flow,false)?;
+    add(&mut fields,b"return_addresses",&frames,false)?;
+    add(&mut fields,b"proof_directory",&archive,true)?;
+    let doc = object(&fields)?;
+    emit(&doc)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs {
+    let mode = path_argument(1)?;
+    let work = path_argument(2)?;
+    let mut more = [0u8;1];
+    let end = os_arg(3,&mut more);
+    if end != -2 { return None; }
+    if equal(&mode,b"canonical") {
+        let raw = input(&work)?;
+        return sorted_ascii(&raw);
+    }
+    if equal(&mode,b"plan") { return schedule(&work); }
+    if equal(&mode,b"fresh") { return fresh(&work); }
+    if equal(&mode,b"requests") { return requests(&work,false); }
+    if equal(&mode,b"sources") { return requests(&work,true); }
+    if equal(&mode,b"index") || equal(&mode,b"index-subset") {
+        return indexed(&work,equal(&mode,b"index-subset"));
+    }
+    if equal(&mode,b"coverage") || equal(&mode,b"partial") {
+        let data = json(&work,b"checked")?;
+        let fields = coverage(&work,&data,equal(&mode,b"partial"))?;
+        let doc = object(&fields)?;
+        return emit(&doc);
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(bytes) => { print_bytes(&bytes); 0 },
+        None => { eprint_bytes(b"invalid progress archive, linked entry or proof family\n"); 1 },
+    }
+}

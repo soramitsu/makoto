@@ -47,7 +47,7 @@ general theorem to the call, transition, path, fuel and uniqueness
 proofs. The existing differential and refusal checks run under
 [the trace replay](LOAN-TRACE.md).
 
-Use Lean and `leanchecker` 4.30.0 on `PATH`, Python 3.12 and Kamotsu
+Use Lean and `leanchecker` 4.30.0 on `PATH`, Bash and Kamotsu
 from this checkout.
 Set `packet` and `artifacts` as in the trace replay. From the
 repository root, run the offline check followed by the fresh build.
@@ -57,7 +57,7 @@ s1=formal/lean/audit/S1
 work=$(mktemp -d)
 if [ "$(uname)" = Darwin ]; then ulimit -S -s 32768; fi
 run_order_audit() {
-  python3.12 -OB "$s1/loan_trace.py" --stage order --bundle "$packet/s1" \
+  bash "$s1/loan_trace.sh" --stage order --bundle "$packet/s1" \
     --combined "$artifacts/combined" --nested "$artifacts/nested" \
     --rebase "$artifacts/rebase/observed.json.gz" --weights "$artifacts/weights/observed.json.gz" "$@"
 }

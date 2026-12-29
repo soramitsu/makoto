@@ -1,0 +1,56 @@
+use std::bytes::find;
+use std::bytes::equal;
+use std::source_text::compact;
+use std::source_text::strip_c_comments;
+
+fn operation(code: &[u8], name: &[u8], actions: &[u8]) -> Option<()> uses alloc {
+    let mut pos = 0usize;
+    let call = std::template::render_one(b" @0@(",&name)?;
+    while pos < code.len()
+        decreases code.len()-pos
+    {
+        let match_at = find(&code,&call,pos);
+        if match_at == code.len() { return None; }
+        pos = match_at + 1;
+        let n = std::source_text::find_last(&code[0..match_at],b"\n");
+        let start = if n == match_at { 0usize } else { n+1 };
+        if start >= match_at { continue; }
+        let token = std::byte_fields::identifier(&code[start..match_at],0)?;
+        if token.start != 0 || token.end != match_at-start { continue; }
+        let opening = find(&code,b"{",match_at);
+        if opening == code.len() || opening < match_at { return None; }
+        let header = compact(&code[match_at..opening])?;
+        if !std::bytes::ends_with(&header,b")") { continue; }
+        let close = find(&code,b"\n}",opening);
+        if close == code.len() || close <= opening { return None; }
+        let body = strip_c_comments(&code[opening+1..close])?;
+        let actual = compact(&body)?;
+        if !equal(&actual,&actions) { return None; }
+        return Some(());
+    }
+    None
+}
+
+// Keep this projection independent of the separately pinned release hash.
+pub fn verify(code: &[u8]) -> Option<Vec<u8>> {
+    operation(&code,b"safe_rshift",b"if(n>=64){return0ul;}else{returnx>>n;}")?;
+    operation(&code,b"CONVERT_OF(lbits, fbits)",b"rop->len=len;mpz_set_ui(*rop->bits,op&safe_rshift(UINT64_MAX,64-len));")?;
+    operation(&code,b"CONVERT_OF(fbits, lbits)",b"returnmpz_get_ui(*op.bits);")?;
+    operation(&code,b"CONVERT_OF(sail_int, mach_int)",b"mpz_set_si(*rop,op);")?;
+    operation(&code,b"CONVERT_OF(mach_int, sail_int)",b"returnmpz_get_si(op);")?;
+    operation(&code,b"sub_int",b"mpz_sub(*rop,op1,op2);")?;
+    operation(&code,b"COPY(lbits)",b"rop->len=op.len;mpz_set(*rop->bits,*op.bits);")?;
+    operation(&code,b"CREATE(lbits)",b"rop->bits=(mpz_t*)sail_malloc(sizeof(mpz_t));rop->len=0;mpz_init(*rop->bits);")?;
+    operation(&code,b"RECREATE(lbits)",b"rop->len=0;mpz_set_ui(*rop->bits,0);")?;
+    operation(&code,b"KILL(lbits)",b"mpz_clear(*rop->bits);sail_free(rop->bits);")?;
+    operation(&code,b"CREATE(sail_int)",b"mpz_init(*rop);")?;
+    operation(&code,b"RECREATE(sail_int)",b"mpz_set_ui(*rop,0);")?;
+    operation(&code,b"KILL(sail_int)",b"mpz_clear(*rop);")?;
+    operation(&code,b"normalize_lbits",b"mpz_set_ui(sail_lib_tmp1,1);mpz_mul_2exp(sail_lib_tmp1,sail_lib_tmp1,rop->len);mpz_sub_ui(sail_lib_tmp1,sail_lib_tmp1,1);mpz_and(*rop->bits,*rop->bits,sail_lib_tmp1);")?;
+    operation(&code,b"vector_subrange_lbits",b"uint64_tn=mpz_get_ui(n_mpz);uint64_tm=mpz_get_ui(m_mpz);rop->len=n-(m-1ul);mpz_fdiv_q_2exp(*rop->bits,*op.bits,m);normalize_lbits(rop);")?;
+    operation(&code,b"vector_update_subrange_lbits",b"uint64_tn=mpz_get_ui(n_mpz);uint64_tm=mpz_get_ui(m_mpz);mpz_set(*rop->bits,*op.bits);rop->len=op.len;for(uint64_ti=0;i<n-(m-1ul);i++){if(mpz_tstbit(*slice.bits,i)){mpz_setbit(*rop->bits,i+m);}else{mpz_clrbit(*rop->bits,i+m);}}")?;
+    let digest = std::sha256::hex(&code);
+    let data = std::bytes::copy(&digest)?;
+    if code.len() == 0 || data.len() != 64 { return None; }
+    Some(data)
+}

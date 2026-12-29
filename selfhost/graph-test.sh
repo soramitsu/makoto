@@ -125,6 +125,24 @@ graph wide-negative "$(wide 334)\n" "65,1,334,0$zeros\n"
 graph exhausted-negative "$(wide 335)\n"
 graph exhausted-positive "$(wide 336)\n"
 
+# These 336 rows do fit because every first-column row ends in
+# exactly the 63 zero coefficients preceding its last-column neighbor.
+# Revisit row zero after storing the final row and deriving its negation.
+gap=$(awk 'BEGIN {for (i=1;i<64;i++) printf ",0,0,0"}')
+first="0,0,0,0,3,1$gap"
+last="0,0,0$gap,1,9,0"
+shared=$(awk -v a="$first" -v b="$last" 'BEGIN {
+    print "65,336,2"
+    for(i=0;i<168;i++) {print "1," a; print "1," b}
+    print "0,1"
+    print "335,0"
+}')
+graph shared-zero-rows "$shared\n" "65,1,1,0$gap,0,9,0,$first\n"
+# The sign of a nonzero coefficient is significant even if its low
+# word is zero. A negative zero in the first row remains malformed.
+graph shared-invalid-zero "$(printf '%s' "$shared" | sed '2s/0,3,1/1,0,0/')\n"
+
+
 # The last assignment is visited first. Preserve all 128 row positions.
 rows() {
     awk -v n="$1" 'BEGIN {
@@ -273,6 +291,7 @@ formula() {
         term = tree(0,n,0) " ∨ " tree(0,n,1)
         if(extra == 1) term = "¬(" term ")"
         if(extra == 2) term = "(" term ") ∧ (x0_x ≤ (" n " : Int))"
+        if(extra == 3) term = tree(0,n,0)
         printf "∀ (x0_x : Int),\n  (h1 : %s) →\n  True", term
     }'
 }
@@ -287,6 +306,63 @@ lowered 128 0 512
 lowered 128 1 513
 lowered 128 2 514
 lowered 256 0 1024
+# Fit 512 distinct atoms and 511 gates with a single binder. All
+# stored rows retain the same width, including the final atom.
+lowered 512 3 1024
+formula 513 3 > "$tmp/source"
+refuse lowerer-overfull-tree
 formula 256 1 > "$tmp/source"
 refuse lowerer-node-count
+
+# The conclusion introduces the right binder first. Reusing the same
+# atom after seeing the left binder must not change its identity. Emit
+# in declaration order, filling the missing column with a zero.
+printf '%s' '∀ (x0_a : Int) (x0_b : Int),
+  (h1 : x0_a ≤ (9 : Int)) →
+  (h2 : x0_b ≤ (3 : Int)) →
+  (x0_b ≤ (3 : Int)) ∧ (x0_a ≤ (9 : Int))' > "$tmp/source"
+"$tmp/generate" < "$tmp/source" > "$tmp/g"
+printf '3,3,3\n1,0,3,0,0,0,0,1,1,0\n1,0,9,0,1,1,0,0,0,0\n3,0,1\n0,1\n1,1\n2,0\n' > "$tmp/expected"
+cmp "$tmp/expected" "$tmp/g"
+
+# The premise matches a prefix of the conclusion's row. Conflating
+# them would prove this false implication (take a = 3 and b = 1).
+printf '%s' '∀ (x0_a : Int) (x0_b : Int),
+  (h1 : x0_a ≤ (3 : Int)) →
+  ((x0_a + x0_b) ≤ (3 : Int))' > "$tmp/source"
+"$tmp/generate" < "$tmp/source" > "$tmp/g"
+graph unequal-spans "$(cat "$tmp/g")\n" '3,1,4,0,0,1,0,0,1,0,0,3,0,1,1,0,0,0,0\n'
+direct unequal-spans 1 '[[1]]' "$(cat "$tmp/g")\n"
+
+# Use all 63 binders. The first 63 atoms occupy 4,158 words and
+# each following atom occupies 128. Only 308 more fit in 43,680 words.
+packed() {
+    awk -v n="$1" '
+    function tree(a,n, m) {
+        if(n==1) return "(x0_b" (a<63?a:62) " ≤ (" a " : Int))"
+        m=int(n/2)
+        return "(" tree(a,m) " ∧ " tree(a+m,n-m) ")"
+    }
+    BEGIN {
+        printf "∀"
+        for(i=0;i<63;i++) printf " (x0_b%d : Int)", i
+        printf ",\n  (h1 : %s) →\n  True", tree(0,n)
+    }'
+}
+packed 371 > "$tmp/source"
+"$tmp/generate" < "$tmp/source" > "$tmp/g"
+awk -F, '
+    NR==1 && $0!="64,742,2" {exit 1}
+    $1==1 && NF>2 {
+        if(NF!=193 || $2!=0 || $3!=n || $4!=0) exit 1
+        for(i=0;i<63;i++) {
+            k=5+3*i; want=(i==(n<63?n:62))
+            if($k!=want || $(k+1)!=want || $(k+2)!=0) exit 1
+        }
+        n++
+    }
+    END {if(n!=371) exit 1}
+' "$tmp/g"
+packed 372 > "$tmp/source"
+refuse lowerer-atom-capacity
 echo 'Direct graph expansion and replay checks passed'

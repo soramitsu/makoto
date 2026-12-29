@@ -1,0 +1,50 @@
+use std::byte_fields::word;
+use std::byte_fields::line;
+use std::byte_fields::contains_word;
+use std::bytes::equal;
+use std::bytes::copy;
+use std::bytes::concat;
+
+fn permitted(kind: &[u8], fields: &[u8], supplied: &[u8]) -> Option<()> uses alloc {
+    if !contains_word(&supplied,b"work") { return None; }
+    let mut pos = 0usize;
+    while pos < fields.len() decreases fields.len()-pos {
+        let key = match word(&fields,pos) { Some(k) => k, None => { break; }, };
+        pos = key.next;
+        if fields[key.start] != 63 && !contains_word(&supplied,&fields[key.start..key.end]) { return None; }
+    }
+    pos = 0;
+    while pos < supplied.len() decreases supplied.len()-pos {
+        let key = match word(&supplied,pos) { Some(k) => k, None => { break; }, };
+        pos = key.next;
+        let name = copy(&supplied[key.start..key.end])?;
+        if equal(&name,b"work") { continue; }
+        if equal(&name,b"jobs") && !equal(&kind,b"wake") { continue; }
+        if contains_word(&fields,&name) { continue; }
+        let optional = concat(b"?",&name)?;
+        if !contains_word(&fields,&optional) { return None; }
+    }
+    Some(())
+}
+
+pub fn select(jobs: &[u8], task: &[u8], supplied: &[u8]) -> Option<Vec<u8>> {
+    if task.len() == 0 { return None; }
+    let mut pos = 0usize;
+    while pos < jobs.len() decreases jobs.len()-pos {
+        let row = line(&jobs,pos)?;
+        pos = row.next;
+        let job = word(&jobs[row.start..row.end],0)?;
+        if job.end > row.end-row.start { return None; }
+        let a = row.start+job.start;
+        let b = row.start+job.end;
+        if a > b || b > row.end || b > jobs.len() { return None; }
+        if !equal(&task,&jobs[a..b]) { continue; }
+        let kind = word(&jobs,b)?;
+        if kind.end > row.end { return None; }
+        permitted(&jobs[kind.start..kind.end],&jobs[kind.end..row.end],&supplied)?;
+        let value = copy(&jobs[kind.start..kind.end])?;
+        if value.len() == 0 { return None; }
+        return Some(value);
+    }
+    None
+}

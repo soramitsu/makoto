@@ -7,14 +7,12 @@ from pathlib import Path
 import sys
 
 if __package__:
-    from . import boundary_image, bridge_image, lifetime_image, push_image, refill_image
+    from . import boundary_image, bridge_image, lifetime_image
     from . import capture_code, seed_image, stack_verify as base
 else:
     import boundary_image
     import bridge_image
     import lifetime_image
-    import push_image
-    import refill_image
     import capture_code
     import seed_image
     import stack_verify as base
@@ -28,7 +26,21 @@ require, expect, verify = base.require, base.expect, base.verify
 encoded, digest = base.arm.encoded, base.caller.base.mixes.digest
 SERIES = HERE / "proof_series"
 PLAN = json.loads((SERIES / "modules.json").read_bytes())
-IMAGES = {"refill": refill_image, "push": push_image, "bridge": bridge_image, "lifetime": lifetime_image}
+IMAGES = {"refill": None, "push": None, "bridge": bridge_image, "lifetime": lifetime_image}
+
+
+def linked(stage, path, *, controls=False):
+    reader = IMAGES[stage]
+    if reader:
+        return reader.controls(path) if controls else reader.check(path)
+    require(path.is_file() and not path.is_symlink(), "missing or indirect image")
+    image = path.read_bytes()
+    names = (HERE / "boundary_bindings" / (stage + ".json")).read_bytes()
+    code = run_checker("image", ["code"], [image, names])
+    index = run_checker("image", ["index"], [image])
+    mode = stage + ("-controls" if controls else "-report")
+    record = json.loads(run_checker("reconciliation/boundary_bindings", [mode], [code, index, image]))
+    return record["controls"] if controls else record
 
 
 def native(mode, stage, request, *data):
@@ -66,7 +78,7 @@ def generate(stage, image, previous=None):
     elif stage == "boundary":
         words, machine = boundary_image.read(image, run_path(previous))
     elif stage in IMAGES:
-        machine = IMAGES[stage].check(image)
+        machine = linked(stage, image)
         if stage == "refill":
             words = {k: machine[k] for k in ("setup", "body", "table")}
         if stage == "push":

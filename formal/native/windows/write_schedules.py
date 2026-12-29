@@ -11,7 +11,6 @@ import subprocess
 import tempfile
 
 import core_link
-import pe
 import receipt
 import refine
 from core_binding import encoded, run_checker
@@ -136,7 +135,7 @@ def load_inputs(directory, arch, report):
         binary = (directory / f"{name}.exe").read_bytes()
         if receipt.digest("artifact", binary) != entry["artifact"] or entry["exit_status"] != 0:
             raise ValueError(f"{name} does not match the writer release report")
-        pe.parse(binary, arch)
+        receipt.parse_image(binary, arch)
         inputs[name] = binary, split_output(name, bytes.fromhex(entry["stdout_hex"]))
     return inputs
 
@@ -229,7 +228,7 @@ def prove_outputs(directory, entries):
 
 def run_driver(description, audit):
     parser = argparse.ArgumentParser(description=description)
-    parser.add_argument("arch", choices=pe.MACHINES)
+    parser.add_argument("arch", choices=receipt.MACHINES)
     parser.add_argument("--inputs", type=Path, required=True)
     parser.add_argument("--report", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)

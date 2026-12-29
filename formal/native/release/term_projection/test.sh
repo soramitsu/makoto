@@ -184,3 +184,117 @@ for edit in '.expected[0]+=1' '.expected[1]-=1' '.indirect=[48]' '.paths[0]="v2"
     reject header-frame "$temp/change"
 done
 echo 'Frame path counts, linked write windows and unreachable-store controls passed'
+
+# Backwards slice from a formatter predicate containing several names.
+jq '.roots = [["[(4,v10),(8,v2)]"]]' "$temp/trace" > "$temp/formatter"
+"$bin" bindings "$temp/formatter" > "$temp/got"
+printf '%s\n%s\n%s' '  let v10 : BitVec 64 := a0' '  let v2 : Bool := v10 == a0' \
+    '  [(4,v10),(8,v2)]' > "$temp/expected"
+cmp "$temp/got" "$temp/expected"
+jq '.lines[2][2]="v2"' "$temp/formatter" > "$temp/change"
+reject bindings "$temp/change"
+
+# Archived symbolic observations use the same templates as the live host.
+trace="$here/handoff.json"
+jq --rawfile template "$here/../prepared_crc_call.lean.inc" \
+    '.writer + {template:$template}' "$trace" > "$temp/writer"
+jq --rawfile template "$here/open_registers.lean.inc" \
+    '.reader + {template:$template}' "$trace" > "$temp/reader"
+for key in observed calls; do
+    jq --arg key "$key" --rawfile template "$here/open_$key.lean.inc" \
+        --rawfile audit "$here/../../core_axioms.lean.inc" \
+        '.[$key] + {template:$template,audit:$audit}' "$trace" > "$temp/$key"
+done
+jq '.stack' "$trace" > "$temp/stack"
+"$bin" crc-writer "$temp/writer" > "$temp/a"
+"$bin" crc-reader "$temp/reader" > "$temp/b"
+"$bin" open-result "$temp/observed" > "$temp/c"
+"$bin" open-calls "$temp/calls" > "$temp/d"
+"$bin" open-stack "$temp/stack" > "$temp/e"
+head -n1 "$temp/a" | jq -e '. == {bl:2483033935,pc:17916,target:41784,distinct_path_guards:6}' >/dev/null
+head -n1 "$temp/b" | jq -e '. == {bl:2483033719,pc:18780,callee:41784,caller_stack:-96,selected_guards:10}' >/dev/null
+head -n1 "$temp/c" | jq -e '. == {address:18552,instructions:83,paths:35}' >/dev/null
+jq -e '. == {caller:96,bounded_header:64,read_word:0,crc:32,maximum:160}' "$temp/e" >/dev/null
+test "$(tail -n+2 "$temp/a" | digest)" = 528a8e6e0bb09da5ecf296b95d5b3fb3e97776baa7a42e9b8cc5b6e2652fa4a7
+test "$(tail -n+2 "$temp/b" | digest)" = 5334317929ff48985de53c73fcdb3bf46005fd8d1753a1882a087d671271afad
+test "$(tail -n+2 "$temp/c" | digest)" = d370db157130e476bcadae16244908f6e7f9918e965dbf2fe8d2a1333a07e926
+test "$(digest < "$temp/d")" = 5d10b8e7aaca01b633460cf00965d99b62e5079c0aa5b0c8c5293c2bdd617251
+
+refuse_trace() {
+    jq "$3" "$temp/$2" > "$temp/change"
+    reject "$1" "$temp/change"
+}
+for edit in '.bl+=1' '.events[0][1]=["header","word"]' '.events[0][2][2][2]="n"' \
+            '.events[1][1]=["unexpected"]' '.lines[91][2]="wireCRC"' '.roots[1]=["pd"]'; do
+    refuse_trace crc-writer writer "$edit"
+done
+for edit in '.pc+=4' '.bl=1' '.target+=4' '.events[1][2][1]=-64' '.events[2][2][2][1]="v99"' \
+            '.roots[0][2]="idsc"' '.events=[]'; do
+    refuse_trace crc-reader reader "$edit"
+done
+for edit in '.seen[0][0]="other"' 'del(.seen[1])' '.paths=0' '.roots[0][0]="sdsc"'; do
+    refuse_trace open-result observed "$edit"
+done
+refuse_trace open-calls calls '.roots[0][0]="result"'
+for edit in '.seen[2][1]=1' '.targets=[]' '.read_word+=4' '.code[3]+=1' '.code[57]+=1' '.code[68]+=1'; do
+    refuse_trace open-stack stack "$edit"
+done
+
+for family in writer reader comparison; do
+    jq --arg family "$family" '.controls.reader + .controls[$family]' "$trace" > "$temp/controls"
+    "$bin" crc-controls "$temp/controls" > "$temp/edits"
+    "$bin" crc-rejections "$temp/controls" > "$temp/report"
+    case "$family" in
+        writer)
+            jq -e '.source.pc==17904 and .branch.replacement==335544321 and length==4' "$temp/report" >/dev/null
+            jq -e '.[2]==["size",17912,2853438434]' "$temp/edits" >/dev/null ;;
+        reader)
+            jq -e '.transfer.pc==18780 and .stack.pc==18552 and length==5' "$temp/report" >/dev/null
+            jq -e '.[1]==["input_offset",18772,2333541089]' "$temp/edits" >/dev/null ;;
+        comparison)
+            jq -e '. == {positive:18784,empty:18828}' "$temp/report" >/dev/null
+            jq -e '.[1]==["empty",18828,3944022719]' "$temp/edits" >/dev/null ;;
+    esac
+    refuse_trace crc-controls controls '.code=[]'
+    refuse_trace crc-rejections controls '.errors[0]="unexpected mutation symbol"'
+    refuse_trace crc-rejections controls 'del(.errors[0])'
+done
+
+jq -n '{image_sha256:"i",core:"c",ofuda:"o"} as $id |
+    {ids:($id+{frame:"f",prepared:"p",native_frame:"n"}),frame:$id,
+     prior:($id+{receipts:{native_frame:"n",headers:"h"},signed:{checked_core_sha256:"c"},frame_receipt_sha256:"f"})}' \
+    > "$temp/ids"
+"$bin" crc-inputs "$temp/ids" | jq -e '.signed.checked_core_sha256=="c" and .prepared_receipt_sha256=="p"' >/dev/null
+"$bin" open-inputs "$temp/ids" | jq -e '.signed_headers_sha256=="h" and .crc_caller_sha256=="n"' >/dev/null
+for edit in '.ids.core="stale"' '.frame.image_sha256="other"' '.prior.image_sha256="other"'; do
+    refuse_trace crc-inputs ids "$edit"
+    refuse_trace open-inputs ids "$edit"
+done
+refuse_trace crc-inputs ids '.prior.frame_receipt_sha256="other"'
+refuse_trace open-inputs ids '.ids.native_frame="other"'
+refuse_trace open-inputs ids '.prior.ofuda="stale"'
+echo 'CRC caller transfers, reader stack, formatter slices and signed inputs passed'
+
+# Exercise distinct concrete guards, geometry erasure and CRC extent selection.
+jq -n '{bits:2,crc:200,vars:["x"],binders:"(x : Bool)",lines:[["v0",1,"!x"]],domain:"v0",
+    geometry:[[1000,"tag",true]],paths:[range(9) | (1000+4*.) as $pc |
+      [[[$pc,true]],[[$pc,"v0"]],"true",if .==0 then [[1100,200]] else [] end,7]]}' >"$temp/cases"
+formatter() {
+    "$bin" formatter "$1" "$here/FormatCases.lean.inc" \
+        "$here/../literal_format_capacity.lean.inc" "$here/../literal_format_partition.lean.inc" \
+        "$here/../../core_axioms.lean.inc"
+}
+formatter "$temp/cases" >"$temp/packet"
+jq -e '.[0]=="FormatCases2" and (.[1]|length)==9 and .[1][0][4] and
+    (.[1][1][4]|not) and .[2][0].cache_ready==2 and
+    (.[5]|contains("namespace FormatCases2") and contains("def fixed8"))' "$temp/packet" >/dev/null
+for edit in '.bits=4' '.roots=[]' 'del(.paths[0])' '.paths[0]=.paths[1]' '.geometry[0][2]=false' \
+    '.paths[1][1][0][0]+=4' '.paths[1][4]=0'; do
+    jq "$edit" "$temp/cases" >"$temp/changed"
+    status=0
+    formatter "$temp/changed" >"$temp/partial" 2>"$temp/error" || status=$?
+    test "$status" = 1
+    test ! -s "$temp/partial"
+    test -s "$temp/error"
+done
+echo 'Checked all nine formatter declarations and rejected inconsistent projections.'

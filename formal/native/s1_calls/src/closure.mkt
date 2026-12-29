@@ -1,0 +1,246 @@
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::bytes::find;
+use std::byte_fields::line;
+use std::byte_fields::word;
+use std::byte_fields::separated;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::entry;
+use std::byte_pool::size;
+use std::byte_pool::locate;
+use std::byte_pool::intern;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::graph::preorder;
+use std::utf8::valid;
+use std::sha256::hex;
+use std::json_string::encode;
+
+struct Sources {
+    ids: Pool,
+    defined: Pool,
+    edges: Vec<[usize;2]>,
+}
+
+fn builtin(name: &[u8]) -> bool {
+    let n = find(&name,b".",0);
+    if n > name.len() { return false; }
+    equal(&name[0..n],b"Init") || equal(&name[0..n],b"Std") || equal(&name[0..n],b"Lean")
+}
+
+// Use the same restricted lines as the S1 scheduler. Each name on
+// an import line is a dependency, in source order.
+fn imports(graph: &mut Sources, module: usize, row: &[u8]) -> Option<()> uses alloc {
+    if !starts_with(&row,b"import ") { return Some(()); }
+    let mut pos = 7usize;
+    while pos < row.len() decreases row.len()-pos {
+        let token = match word(&row,pos) { Some(s) => s, None => { break; }, };
+        if !builtin(&row[token.start..token.end]) {
+            let item = intern(&mut graph.ids,&row[token.start..token.end]);
+            let dep = item?;
+            let space = vec_try_reserve(&mut graph.edges,1);
+            if !space { return None; }
+            vec_push(&mut graph.edges,[module,dep]);
+        }
+        pos = token.next;
+    }
+    Some(())
+}
+
+fn add(graph: &mut Sources, name: &[u8], text: &[u8]) -> Option<()> uses alloc {
+    if name.len() == 0 || !valid(&name) || !valid(&text) { return None; }
+    let count = size(&graph.defined);
+    let added = intern(&mut graph.defined,&name);
+    if added? != count { return None; }
+    let ix = intern(&mut graph.ids,&name);
+    let id = ix?;
+    let mut pos = 0usize;
+    while pos < text.len() decreases text.len()-pos {
+        let row = line(&text,pos)?;
+        let ok = imports(&mut graph,id,&text[row.start..row.end]);
+        ok?;
+        pos = row.next;
+    }
+    Some(())
+}
+
+fn parse(data: &[u8]) -> Option<Sources> uses alloc {
+    let mut graph = Sources { ids:pool(), defined:pool(), edges:vec_new() };
+    let mut i = 0usize;
+    while i < data.len() decreases data.len()-i {
+        let name = separated(&data,i,0)?;
+        let text = separated(&data,name.next,0)?;
+        if name.next <= name.end || text.next <= text.end { return None; }
+        let ok = add(&mut graph,&data[name.start..name.end],&data[text.start..text.end]);
+        ok?;
+        i = text.next;
+    }
+    Some(graph)
+}
+
+fn attached(names: &Pool, modules: &[u8]) -> Option<()> uses alloc {
+    let mut pos = 0usize;
+    while pos < modules.len() decreases modules.len()-pos {
+        let s = match word(&modules,pos) { Some(t) => t, None => { break; }, };
+        locate(&names,&modules[s.start..s.end])?;
+        pos = s.next;
+    }
+    Some(())
+}
+
+pub fn dependencies(data: &[u8], root: &[u8], modules: &[u8]) -> Option<Vec<u8>> {
+    if data.len() == 0 || root.len() == 0 { return None; }
+    let graph = parse(&data)?;
+    let mut roots = indices(&graph,&root)?;
+    if roots.len() == 0 { return None; }
+    let inputs = locate(&graph.ids,b"HostReadyInputs")?;
+    let ok = vec_try_reserve(&mut roots,1);
+    if !ok { return None; }
+    vec_push(&mut roots,inputs);
+    let order = preorder(size(&graph.ids),&graph.edges,&roots)?;
+    let mut names = pool();
+    let mut out = writer();
+    for i in 0usize..order.len() {
+        if i >= order.len() { return None; }
+        let name = entry(&graph.ids,order[i])?;
+        locate(&graph.defined,&name)?;
+        let id = intern(&mut names,&name);
+        if id? != i { return None; }
+        put(&mut out,&name);
+        put(&mut out,b"\n");
+    }
+    attached(&names,&modules)?;
+    let result_bytes = finish(out)?;
+    if result_bytes.len() == 0 { return None; }
+    Some(result_bytes)
+}
+
+fn indices(graph: &Sources, list: &[u8]) -> Option<Vec<usize>> uses alloc {
+    let mut result_ids: Vec<usize> = vec_new();
+    let mut i = 0usize;
+    while i < list.len() decreases list.len()-i {
+        let span = match word(&list,i) { Some(s) => s, None => { break; }, };
+        let id = locate(&graph.ids,&list[span.start..span.end])?;
+        let space = vec_try_reserve(&mut result_ids,1);
+        if !space { return None; }
+        vec_push(&mut result_ids,id);
+        i = span.next;
+    }
+    Some(result_ids)
+}
+
+pub fn split(data: &[u8], prior: &[u8]) -> Option<Groups> {
+    partition(&data,&prior,b"")
+}
+
+pub fn partition(data: &[u8], prior: &[u8], required: &[u8]) -> Option<Groups> {
+    let graph = parse(&data)?;
+    let n = size(&graph.defined);
+    if n != size(&graph.ids) { return None; }
+    let roots = indices(&graph,&prior)?;
+    let ids = preorder(n,&graph.edges,&roots)?;
+    let mut seen = pool();
+    let mut checked = writer();
+    let mut pending = writer();
+    for i in 0usize..ids.len() {
+        if i >= ids.len() { return None; }
+        let name = entry(&graph.ids,ids[i])?;
+        let inserted = intern(&mut seen,&name);
+        inserted?;
+        put(&mut checked,&name);
+        put(&mut checked,b"\n");
+    }
+    for i in 0usize..n {
+        let name = entry(&graph.defined,i)?;
+        match locate(&seen,&name) {
+            Some(_) => {},
+            None => {
+                put(&mut pending,&name);
+                put(&mut pending,b"\n");
+            },
+        }
+    }
+    attached(&graph.defined,&required)?;
+    let mut cursor = 0usize;
+    while cursor < required.len() decreases required.len()-cursor {
+        let s = match word(&required,cursor) { Some(t) => t, None => { break; }, };
+        match locate(&seen,&required[s.start..s.end]) {
+            Some(_) => { return None; },
+            None => {},
+        }
+        cursor = s.next;
+    }
+    let old_names = finish(checked)?;
+    let new_names = finish(pending)?;
+    if old_names.len() == 0 || new_names.len() == 0 { return None; }
+    Some(Groups { checked:old_names, pending:new_names })
+}
+
+// Walk only imports of fresh proof modules and the emitted definitions.
+// A fresh module can import a sibling, but that sibling and its dependencies
+// are visited at its own place in the supplied order.
+fn external(fresh: &Sources, prior: &Sources, extra: &[u8]) -> Option<Vec<usize>> uses alloc {
+    let mut roots: Vec<usize> = vec_new();
+    let size_edges = fresh.edges.len();
+    for i in 0usize..size_edges {
+        if i >= fresh.edges.len() { return None; }
+        let name = entry(&fresh.ids,fresh.edges[i][1])?;
+        match locate(&fresh.defined,&name) {
+            Some(_) => {},
+            None => {
+                let ix = locate(&prior.defined,&name)?;
+                let id = locate(&prior.ids,&name)?;
+                let space = vec_try_reserve(&mut roots,1);
+                if !space { return None; }
+                vec_push(&mut roots,id);
+            },
+        }
+    }
+    let extra_ids = indices(&prior,&extra)?;
+    for i in 0usize..extra_ids.len() {
+        if i >= extra_ids.len() { return None; }
+        let room = vec_try_reserve(&mut roots,1);
+        if !room { return None; }
+        vec_push(&mut roots,extra_ids[i]);
+    }
+    Some(roots)
+}
+
+fn library_matches(data: &[u8]) -> bool uses alloc {
+    let mut i = 0usize;
+    while i < data.len() decreases data.len()-i {
+        let name = match separated(&data,i,0) { Some(s) => s, None => { return false; }, };
+        let body = match separated(&data,name.next,0) { Some(s) => s, None => { return false; }, };
+        if equal(&data[name.start..name.end],b"Makoto.V2") {
+            let digest = hex(&data[body.start..body.end]);
+            return equal(&digest,b"c607d11c26659df95f7cbd72aae1b5bd068abb68c6ad996ea3d169d3ab27ce79");
+        }
+        i = body.next;
+    }
+    false
+}
+
+pub fn release_parents(emitted: &[u8], available: &[u8], extra: &[u8]) -> Option<Vec<u8>> {
+    let fresh = parse(&emitted)?;
+    let definitions = locate(&fresh.defined,b"MakotoPkg.Defs")?;
+    let prior = parse(&available)?;
+    let roots = external(&fresh,&prior,&extra)?;
+    let ids = preorder(size(&prior.ids),&prior.edges,&roots)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..ids.len() {
+        if i >= ids.len() { return None; }
+        let name = entry(&prior.ids,ids[i])?;
+        let index = locate(&prior.defined,&name)?;
+        if equal(&name,b"Makoto.V2") && !library_matches(&available) { return None; }
+        let text = encode(&name)?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,&text);
+    }
+    put(&mut out,b"]");
+    let data = finish(out)?;
+    if data.len() < 2 { return None; }
+    Some(data)
+}

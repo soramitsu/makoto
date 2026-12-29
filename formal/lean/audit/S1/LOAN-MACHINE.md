@@ -94,7 +94,7 @@ borrower graph. Array contents do not choose scalar branches in this
 projection. General S1 soundness remains open.
 
 The proof uses Count's eight checked scalar receipts and the six ownership
-releases, with sixteen checked obligations each. The Python driver binds
+releases, with sixteen checked obligations each. The [Makoto driver](../../../native/s1_joint/README.md) binds
 the merged Ofuda and all 24 of its evidence files to the reported bytes.
 This driver does not derive the combined execution from those 24 certificates.
 The source compiler, native release verification and the connection from
@@ -102,8 +102,8 @@ the merged arithmetic statements to their projections have separate checks.
 
 ## Reproduction
 
-Use Lean and `leanchecker` 4.30.0 on `PATH`, Python 3.12, and the repository
-root as the working directory. Let `packet` be the extracted
+Run from the repository root with a checkout-built Kamotsu, Bash and jq.
+Put Lean and `leanchecker` 4.30.0 on `PATH` for a fresh replay. Let `packet` be the extracted
 `qualification-sail-20261221` directory. Set `combined` to the merged
 production release directory including `core.json`, `arith.ofuda`,
 `arith.evidence`, both source files, the manifest, lockfile, inventory,
@@ -116,9 +116,9 @@ in a fresh directory.
 s1=formal/lean/audit/S1
 work=$(mktemp -d)
 if [ "$(uname)" = Darwin ]; then ulimit -S -s 32768; fi
-python3.12 -OB "$s1/loan_machine.py" --bundle "$packet/s1" --combined "$combined" \
+bash "$s1/loan_machine.sh" --bundle "$packet/s1" --combined "$combined" \
   --check-report "$report" --mutations --emit "$work/sources"
-python3.12 -OB "$s1/loan_machine.py" --bundle "$packet/s1" --combined "$combined" \
+bash "$s1/loan_machine.sh" --bundle "$packet/s1" --combined "$combined" \
   --report "$work/loan-machine.json" --jobs 2 --dependency-report "$work/parents.json"
 ```
 

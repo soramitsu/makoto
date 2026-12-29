@@ -1,0 +1,195 @@
+// Independent inputs for RFC 9106 section 3.6. Construct the diagonal
+// permutation by rotating rows, independently of the eight provider calls.
+use std::bit_fields::rotate_right64;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::hexadecimal;
+use std::byte_writer::finish;
+use std::little_endian::load64;
+use std::shake256::digest;
+use std::source_text::replace_unique;
+
+fn vector(index: usize) -> Option<[u64;16]> uses alloc {
+    let mut row = [0u64;16];
+    if index >= 4 {
+        if index >= 36 { return None; }
+        let seed = [(index-4) as u8];
+        let bytes = digest(&seed,128)?;
+        if bytes.len() != 128 { return None; }
+        for i in 0usize..16 { row[i] = load64(&bytes,i*8); }
+    } else {
+        for i in 0usize..16 {
+            if index == 1 { row[i] = u64::MAX; }
+            if index == 2 { row[i] = i as u64; }
+            if index == 3 { row[i] = 1u64 <<% ((i*4) as u32); }
+        }
+    }
+    Some(row)
+}
+
+fn permutation(input: &[u64;16]) -> Option<[u64;16]> {
+    let mut state = [0u64;16];
+    for i in 0usize..16 { state[i] = input[i]; }
+    let shifts = [32u32,24,16,63];
+    for skew in 0usize..2 {
+        for col in 0usize..4 {
+            let mut pos = [0usize;4];
+            for row in 0usize..4 { pos[row] = row*4 + (col + row*skew)%4; }
+            for step in 0usize..4 {
+                let i = pos[(2*step)%4];
+                let j = pos[(2*step+1)%4];
+                let k = pos[(2*step+3)%4];
+                if i >= 16 || j >= 16 || k >= 16 { return None; }
+                let a = state[i];
+                let b = state[j];
+                let product = (a & 0xffffffff) *% (b & 0xffffffff);
+                state[i] = a +% b +% (2 *% product);
+                state[k] = rotate_right64(state[k] ^ state[i],shifts[step]);
+            }
+        }
+    }
+    Some(state)
+}
+
+fn matrix(out: &mut Writer, row: &[u64;16]) uses alloc {
+    put(&mut out,b"\xe2\x9f\xa8");
+    for i in 0usize..16 {
+        if i != 0 { put(&mut out,b", "); }
+        if i%4 == 0 { put(&mut out,b"\xe2\x9f\xa8"); }
+        number(&mut out,row[i]);
+        if i%4 == 3 { put(&mut out,b"\xe2\x9f\xa9"); }
+    }
+    put(&mut out,b"\xe2\x9f\xa9");
+}
+
+fn c_number(out: &mut Writer, n: u64) uses alloc {
+    put(&mut out,b"0x");
+    hexadecimal(&mut out,n,1);
+    put(&mut out,b"ULL");
+}
+
+fn states(lean: bool) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    for index in 0usize..36 {
+        let row = vector(index)?;
+        let expected = permutation(&row)?;
+        if lean {
+            put(&mut out,b"#guard Spec.permutation ");
+            matrix(&mut out,&row);
+            put(&mut out,b" == ");
+            matrix(&mut out,&expected);
+            put(&mut out,b"\n");
+        } else {
+            if index > 0 { put(&mut out,b",\n"); }
+            put(&mut out,b"{");
+            for i in 0usize..16 {
+                if i > 0 { put(&mut out,b","); }
+                c_number(&mut out,row[i]);
+            }
+            for i in 0usize..16 {
+                put(&mut out,b",");
+                c_number(&mut out,expected[i]);
+            }
+            put(&mut out,b"}");
+        }
+    }
+    finish(out)
+}
+
+fn layout(out: &mut Writer, row: &[u64;6]) uses alloc {
+    put(&mut out,b"#guard decide (accepted ");
+    number(&mut out,row[0]);
+    put(&mut out,b" ");
+    number(&mut out,row[1]);
+    put(&mut out,b" ");
+    number(&mut out,row[2]);
+    if row[3] == 0 {
+        put(&mut out,b") == false\n");
+    } else {
+        put(&mut out,b") == true\n#guard (let s := layout ");
+        number(&mut out,row[0]);
+        put(&mut out,b" ");
+        number(&mut out,row[2]);
+        put(&mut out,b"; s.segment == ");
+        number(&mut out,row[3]);
+        put(&mut out,b" && s.lane == ");
+        number(&mut out,row[4]);
+        put(&mut out,b" && s.blocks == ");
+        number(&mut out,row[5]);
+        put(&mut out,b")\n");
+    }
+}
+
+fn costs(lean: bool) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    let lanes = [0u32,1,2,3,257,0xffffff,0x1000000,0x20000000,0xffffffff];
+    let passes = [0u32,1,0xffffffff];
+    let mut total = 0usize;
+    for i in 0usize..9 {
+        let p = lanes[i];
+        // Form the six boundary cases modulo 2^32 before sorting.
+        let a = 8u32 *% p;
+        let b = 12u32 *% p;
+        let mut edges = [0u32,a-%1,a,b-%1,b,0xffffffff];
+        for j in 0usize..6 {
+            for k in j+1..6 {
+                if edges[k] < edges[j] {
+                    let before = edges[k];
+                    edges[k] = edges[j];
+                    edges[j] = before;
+                }
+            }
+        }
+        for time in 0usize..3 {
+            let t = passes[time];
+            for edge in 0usize..6 {
+                let m = edges[edge];
+                if edge > 0 && edges[edge-1] == m { continue; }
+                let mut segment = 0u64;
+                if t > 0 && p > 0 && p < 0x1000000 && m >= a {
+                    segment = (m as u64) / (4 * (p as u64));
+                }
+                if segment > 0xffffffff { return None; }
+                let lane = segment * 4;
+                let blocks = (lane as u128) * (p as u128);
+                if blocks > 0xffffffff { return None; }
+                let row = [m as u64,t as u64,p as u64,segment,lane,blocks as u64];
+                if lean { layout(&mut out,&row); }
+                else {
+                    if total > 0 { put(&mut out,b",\n"); }
+                    put(&mut out,b"{");
+                    for n in 0usize..6 {
+                        if n > 0 { put(&mut out,b","); }
+                        c_number(&mut out,row[n]);
+                    }
+                    put(&mut out,b"}");
+                }
+                if total >= 144 { return None; }
+                total += 1;
+            }
+        }
+    }
+    if total != 144 { return None; }
+    finish(out)
+}
+
+pub fn examples(model: &[u8], lean: bool) -> Option<Vec<u8>> {
+    if model.len() == 0 { return None; }
+    let inputs = states(lean)?;
+    let limits = costs(lean)?;
+    if !lean {
+        let with_states = replace_unique(&model,b"/* INPUTS */",&inputs)?;
+        return replace_unique(&with_states,b"/* COSTS */",&limits);
+    }
+    let mut out = writer();
+    put(&mut out,&model);
+    put(&mut out,b"\nopen Windows.Argon2\n");
+    put(&mut out,b"local instance (m t p : Nat) : Decidable (accepted m t p) := by unfold accepted; infer_instance\n");
+    put(&mut out,&inputs);
+    put(&mut out,&limits);
+    put(&mut out,b"#print axioms Windows.Argon2.admitted\n#print axioms Windows.Argon2.layout_correct\n#print axioms Windows.Argon2.mask\n");
+    put(&mut out,b"#print axioms Windows.Argon2.add_correct\n#print axioms Windows.Argon2.g_correct\n#print axioms Windows.Argon2.permutation_correct\n");
+    finish(out)
+}

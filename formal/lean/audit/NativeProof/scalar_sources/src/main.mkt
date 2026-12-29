@@ -1,0 +1,302 @@
+mod closed_print;
+mod closed_cases;
+mod closed_defs;
+mod writer_cases;
+mod writer_terms;
+mod length_print;
+mod lengths;
+mod length_sites;
+mod length_claim;
+mod quotient;
+mod signed;
+mod shift;
+mod scalar;
+mod mixed;
+mod receipt;
+mod field_source;
+mod field_trace;
+mod slices;
+mod scalar_proofs;
+mod countdown;
+use std::bytes::equal;
+use std::file_args::read_argument;
+use std::file_args::path_argument;
+use std::source_text::replace_unique;
+
+fn length_modules(archive: &[u8], directory: &[u8], inventory: &[u8], kernel: &[u8], templates: &[u8])
+    -> Option<()> uses env,fs,alloc,io
+{
+    let root = path_argument(7)?;
+    let batch = lengths::collect(&archive,&inventory,&directory)?;
+    let defs = std::json_value::string(&inventory,std::json::field(&inventory,0,b"definitions"))?;
+    let head = load(&templates,b"LengthKernel.lean.in")?;
+    let positive = load(&templates,b"Length.lean.in")?;
+    let keys = [std::bytes::copy(b"KERNEL")?];
+    let values = [std::bytes::copy(&kernel)?];
+    let text = std::template::render_named(&head,&keys,&values)?;
+    let negative = load(&templates,b"Control.lean.in")?;
+    let n = batch.exact.len();
+    let exact = length_print::module(&batch.exact,0,false,false,&positive)?;
+    let controls = length_print::module(&batch.exact,0,false,true,&negative)?;
+    let lower = length_print::module(&batch.minimum,n,true,false,&positive)?;
+    let minimum = length_print::module(&batch.minimum,n,true,true,&negative)?;
+    let report = lengths::report(&batch)?;
+    save(&root,b"SignedDefs.lean",&defs)?;
+    save(&root,b"LengthKernel.lean",&text)?;
+    save(&root,b"SignedLengths.lean",&exact)?;
+    save(&root,b"LengthControls.lean",&controls)?;
+    save(&root,b"MinimumLengths.lean",&lower)?;
+    save(&root,b"MinimumControls.lean",&minimum)?;
+    print_bytes(&report);
+    Some(())
+}
+
+
+fn load(root: &[u8], file: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let path = match std::path::join(&root,&file) { Ok(p) => p, Err(_) => { return None; }, };
+    match std::fs::read(&path,16777216) { Ok(d) => Some(d), Err(_) => None, }
+}
+
+fn read(index: usize) -> Option<Vec<u8>> uses fs,alloc,env {
+    let raw = read_argument(index,1073741824)?;
+    std::json_text::compact(&raw)
+}
+
+fn target_mode(mode: &[u8]) -> bool {
+    equal(&mode,b"--targets") || equal(&mode,b"--writer-targets") || equal(&mode,b"--closed-targets")
+}
+
+fn proofs(mode: &[u8]) -> Option<()> uses fs,env,alloc,io {
+    let archive = read(2)?;
+    let directory = path_argument(3)?;
+    if target_mode(&mode) {
+        let ids = signed::targets(&archive,&directory,&mode)?;
+        print_bytes(&ids);
+        return Some(());
+    }
+    let inventory = read(4)?;
+    let kernel = read_argument(5,1048576)?;
+    let root = path_argument(6)?;
+    if equal(&mode,b"--closed") { return closed_modules(&archive,&directory,&inventory,&kernel,&root); }
+    if equal(&mode,b"--writers") { return writer_module(&archive,&directory,&inventory,&kernel,&root); }
+    if equal(&mode,b"--lengths") { return length_modules(&archive,&directory,&inventory,&kernel,&root); }
+    let goal = path_argument(7)?;
+    let r = signed::selected(&archive,&inventory,&directory,&goal)?;
+    if equal(&mode,b"--quotient") {
+        let template = load(&root,b"Quotient.lean.in")?;
+        let out = quotient::module(&inventory,&r,&kernel,&template)?;
+        print_bytes(&out);
+        return Some(());
+    }
+    if equal(&mode,b"--shift") {
+        let template = load(&root,b"Shift.lean.in")?;
+        let bridge = load(&root,b"Conjunction.lean.in")?;
+        let out = shift::module(&inventory,&r,&kernel,&template,&bridge)?;
+        print_bytes(&out);
+        return Some(());
+    }
+    None
+}
+
+
+fn save(root: &[u8], file: &[u8], data: &[u8]) -> Option<()> uses alloc,fs {
+    let p = match std::path::join(&root,&file) { Ok(v) => v, Err(_) => { return None; }, };
+    match std::fs::write_new(&p,&data) { Ok(_) => Some(()), Err(_) => None, }
+}
+
+fn receipts() -> Option<()> uses alloc,env,fs {
+    let case_name = path_argument(2)?;
+    let directory = path_argument(3)?;
+    let templates = path_argument(4)?;
+    let archive = read(5)?;
+    let inventory = read(6)?;
+    let data = read_argument(7,16777216)?;
+    let raw = load(&directory,b"trace.json")?;
+    let doc = std::json_order::sorted_utf8(&raw)?;
+    let ids = load(&directory,b"ids.json")?;
+    let bounds = equal(&case_name,b"bounds");
+    let cert = receipt::check(&doc,&archive,&inventory,&data,bounds)?;
+    receipt::calls(&doc,&directory)?;
+    let original = load(&templates,b"Source.lean.in")?;
+    let module_name = if bounds { std::bytes::copy(b"Bounds.lean.in")? } else { std::bytes::copy(b"Receipt.lean.in")? };
+    let template = load(&templates,&module_name)?;
+    let modules = scalar_proofs::modules(&doc,&cert,&ids,&case_name,&original,&template)?;
+    if bounds { return save(&directory,b"Bounds.lean",&modules.replay); }
+    save(&directory,b"Source.lean",&modules.source)?;
+    save(&directory,b"Receipt.lean",&modules.replay)
+}
+
+fn sorted(index: usize) -> Option<Vec<u8>> uses env,alloc,fs {
+    let data = read_argument(index,268435456)?;
+    std::json_order::sorted_utf8(&data)
+}
+
+fn slice_commands(mode: &[u8]) -> Option<()> uses env,fs,io,alloc {
+    if equal(&mode,b"--bounds-routing") {
+        let code = read_argument(2,16777216)?;
+        let rule = read_argument(3,1048576)?;
+        return slices::routing(&code,&rule);
+    }
+    let info = sorted(2)?;
+    let archive = sorted(3)?;
+    if equal(&mode,b"--slice-inventory") {
+        let core = read_argument(4,268435456)?;
+        let definitions = read_argument(5,16777216)?;
+        let expected = read_argument(6,16777216)?;
+        let pins = read(7)?;
+        let kind = path_argument(8)?;
+        if !equal(&kind,b"field") && !equal(&kind,b"vector") { return None; }
+        let inventory = slices::inventory(&core,&info,&definitions,&expected,&archive,&pins,equal(&kind,b"vector"))?;
+        print_bytes(&inventory);
+        return Some(());
+    }
+    let directory = path_argument(4)?;
+    let ids = read(5)?;
+    let template = read_argument(6,16777216)?;
+    let text = slices::vector(&info,&archive,&directory,&ids,&template)?;
+    print_bytes(&text);
+    Some(())
+}
+
+fn side(index: usize) -> Option<bool> uses alloc,env {
+    let which = path_argument(index)?;
+    if equal(&which,b"0") { return Some(false); }
+    if equal(&which,b"1") { return Some(true); }
+    None
+}
+
+fn field_commands(mode: &[u8]) -> Option<Vec<u8>> uses env,fs,alloc {
+    if equal(&mode,b"--projected") {
+        let d = sorted(2)?;
+        return field_source::projected(&d,0);
+    }
+    if equal(&mode,b"--field-observe") {
+        let t = sorted(2)?;
+        let g = sorted(3)?;
+        let archive = sorted(4)?;
+        let data = read_argument(5,16777216)?;
+        let definitions = read_argument(6,16777216)?;
+        return field_trace::observe(&t,&g,0,&archive,&data,&definitions,side(7)?);
+    }
+    let info = sorted(2)?;
+    let archive = sorted(3)?;
+    let directory = path_argument(4)?;
+    let ids = read(5)?;
+    let template = read_argument(6,16777216)?;
+    let definitions = read_argument(7,16777216)?;
+    let folder = path_argument(8)?;
+    let data = load(&folder,b"trace.json")?;
+    let trace = std::json_order::sorted_utf8(&data)?;
+    receipt::calls(&trace,&folder)?;
+    field_trace::module(&trace,&info,&archive,&directory,&ids,&template,&definitions,side(9)?)
+}
+
+fn run() -> Option<()> uses alloc,env,fs,io {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"--projected") || equal(&mode,b"--field-observe") || equal(&mode,b"--field-slice") {
+        let body = field_commands(&mode)?;
+        print_bytes(&body);
+        return Some(());
+    }
+    if equal(&mode,b"--bounds-routing") || equal(&mode,b"--slice-inventory") || equal(&mode,b"--vector-slice") {
+        return slice_commands(&mode);
+    }
+    if equal(&mode,b"--receipt") { return receipts(); }
+    if equal(&mode,b"--mixed") {
+        let doc = read(2)?;
+        let g = mixed::lift(&doc)?;
+        let terms = mixed::lines(&g)?;
+        print_bytes(&terms);
+        return Some(());
+    }
+    if equal(&mode,b"--shift") || equal(&mode,b"--quotient") || equal(&mode,b"--lengths") || target_mode(&mode) || equal(&mode,b"--writers") || equal(&mode,b"--closed") { return proofs(&mode); }
+    let raw = read_argument(1,1073741824)?;
+    let template = read_argument(2,16777216)?;
+    let root = path_argument(3)?;
+    let model = countdown::derive(&raw,&template)?;
+    let unmoved = replace_unique(&model.source,b"sf_groups (x0_value / (128 : Int))",b"sf_groups (x0_value / (1 : Int))")?;
+    let changed = replace_unique(&model.source,b"else ((1 : Int) +",b"else ((2 : Int) +")?;
+    let other = replace_unique(&model.source,b"else (0 : Int)\n",b"else (1 : Int)\n")?;
+    save(&root,b"Groups.lean",&model.source)?;
+    save(&root,b"Unmoved.lean",&unmoved)?;
+    save(&root,b"ChangedReturn.lean",&changed)?;
+    save(&root,b"ChangedDefault.lean",&other)?;
+    let count = std::decimal::digits(model.count as u64)?;
+    print_bytes(&count);
+    Some(())
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(_) => 0,
+        None => { eprint_bytes(b"Invalid signed source declaration, evidence or proof input\n"); 1 },
+    }
+}
+
+fn writer_module(archive: &[u8], directory: &[u8], d: &[u8], kernel: &[u8], root: &[u8])
+    -> Option<()> uses fs,env,io,alloc
+{
+    let files = writer_cases::Templates {
+        head:load(&root,b"Writers.lean.in")?, one:load(&root,b"Write.lean.in")?,
+        controls:load(&root,b"WriteControls.lean.in")?,
+    };
+    let data = writer_cases::module(&archive,&d,&directory,&kernel,&files)?;
+    let output = path_argument(7)?;
+    save(&output,b"ContextualWrites.lean",&data.text)?;
+    let n = std::decimal::digits(data.accepted as u64)?;
+    let m = std::decimal::digits(data.total as u64)?;
+    let report = std::template::render_two(b"Verified @0@ failed-writer statements and their matrices among @1@ signed contextual receipts.\n",&n,&m)?;
+    print_bytes(&report);
+    Some(())
+}
+
+fn save_examples(root: &[u8], texts: &[Vec<u8>], cases: &[closed_cases::Case]) -> Option<()> uses alloc,fs {
+    let imports = b"import ClosedData\nopen NativeProof NativeProof.EvidenceReplay NativeProof.ContextualClosed\nset_option maxRecDepth 4096\nset_option maxHeartbeats 350000\nset_option linter.unusedSimpArgs false\n";
+    let mut batch = std::byte_writer::writer();
+    let mut start = 0usize;
+    for i in 0usize..texts.len() {
+        if i >= texts.len() || i >= cases.len() { return None; }
+        let id = std::decimal::digits(i as u64)?;
+        let path = std::template::render_one(b"ClosedSingle@0@.lean",&id)?;
+        let source = std::bytes::concat(&imports,&texts[i])?;
+        save(&root,&path,&source)?;
+        let label = std::template::render_one(b"ClosedSingle@0@.name",&id)?;
+        save(&root,&label,&cases[i].name)?;
+        if i == start { std::byte_writer::put(&mut batch,&imports); }
+        std::byte_writer::put(&mut batch,&texts[i]);
+        if (i+1)%48 == 0 || i+1 == texts.len() {
+            let n = std::decimal::digits(start as u64)?;
+            let filename = std::template::render_one(b"ClosedBatch@0@.lean",&n)?;
+            let group = std::byte_writer::take(&mut batch)?;
+            save(&root,&filename,&group)?;
+            start = i+1;
+        }
+    }
+    Some(())
+}
+
+fn closed_modules(archive: &[u8], directory: &[u8], d: &[u8], kernel: &[u8], root: &[u8])
+    -> Option<()> uses fs,env,io,alloc
+{
+    let templates = closed_print::Templates {
+        data:load(&root,b"ClosedData.lean.in")?, matrix:load(&root,b"ClosedMatrix.lean.in")?,
+        one:load(&root,b"Closed.lean.in")?, controls:load(&root,b"ClosedControls.lean.in")?,
+    };
+    let batch = closed_cases::collect(&archive,&d,&directory)?;
+    let defs = std::json_value::string(&d,std::json::field(&d,0,b"definitions"))?;
+    let edits = closed_print::edits(&d,&defs,&batch)?;
+    let data = closed_print::data(&batch,&kernel,&templates)?;
+    let texts = closed_print::examples(&batch,&defs,&templates)?;
+    let output = path_argument(7)?;
+    save(&output,b"Defs.lean",&defs)?;
+    save(&output,b"ChangedDefs.lean",&edits.module)?;
+    save(&output,b"changed-definition.json",&edits.changed_definition)?;
+    save(&output,b"changed-statement.json",&edits.changed_statement)?;
+    save(&output,b"ClosedData.lean",&data)?;
+    save_examples(&output,&texts,&batch.cases)?;
+    let n = std::decimal::digits(texts.len() as u64)?;
+    let opened = std::decimal::digits(batch.open_sites as u64)?;
+    let report = std::template::render_two(b"@0@ @1@\n",&n,&opened)?;
+    print_bytes(&report);
+    Some(())
+}

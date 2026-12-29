@@ -93,11 +93,11 @@ Run these comparisons without a Lean installation.
 ~~~sh
 x=formal/lean/audit/S1
 s="$packet/s1"
-python3.12 -OBS "$x/loan_nested_sparse.py" --stage binding --bundle "$prior/s1" \
+bash "$x/loan_nested_sparse.sh" --stage binding --bundle "$prior/s1" \
   --combined "$s/combined" --nested "$s/nested" \
   --observed "$s/nested-observed.json.gz" --archive "$s/binding"
 for part in flow sparse; do
-  python3.12 -OBS "$x/loan_nested_sparse.py" --stage "$part" --bundle "$prior/s1" \
+  bash "$x/loan_nested_sparse.sh" --stage "$part" --bundle "$prior/s1" \
     --dispatch "$s" --archive "$s/$part"
 done
 ~~~
@@ -109,12 +109,12 @@ to compile the entire dependency graph again.
 
 ~~~sh
 if [ "$(uname)" = Darwin ]; then ulimit -S -s 65520; fi
-python3.12 -OBS "$x/loan_nested_sparse.py" --stage binding --bundle "$prior/s1" \
+bash "$x/loan_nested_sparse.sh" --stage binding --bundle "$prior/s1" \
   --combined "$s/combined" --nested "$s/nested" \
   --observed "$s/nested-observed.json.gz" --jobs 2 --work "$work/binding"
-python3.12 -OBS "$x/loan_nested_sparse.py" --stage flow --bundle "$prior/s1" \
+bash "$x/loan_nested_sparse.sh" --stage flow --bundle "$prior/s1" \
   --dispatch "$s" --jobs 2 --work "$work/flow"
-python3.12 -OBS "$x/loan_nested_sparse.py" --bundle "$prior/s1" \
+bash "$x/loan_nested_sparse.sh" --bundle "$prior/s1" \
   --dispatch "$s" --jobs 2 --checked "$work/flow" --work "$work/sparse"
 cmp "$work/flow/report.json" "$s/flow/report.json"
 cmp "$work/sparse/report.json" "$s/sparse/report.json"

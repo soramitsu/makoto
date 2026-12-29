@@ -1,0 +1,22 @@
+# Native proof inputs
+
+The checked-build, release and composition drivers read their input
+inventories from the same [Makoto program](src/main.mkt).
+
+```sh
+sh formal/native/proof_sources/test.sh
+```
+
+Run `proof_sources checked ROOT`, `proof_sources release ROOT` or
+`proof_sources composition ROOT` with the repository root. Each scope
+includes the preceding one and prints sorted JSON mapping repository
+paths to SHA-256 digests. The package selector includes `Kamotsu.toml`
+and all nested `src/**/*.mkt` files. Locks, evidence and compiled
+objects stay outside the inventory. The individual template and runner
+selections live alongside the package names in the source.
+
+Change the corresponding selector when a proof moves into another
+package or starts relying on a new template. The test checks the three
+inventories, then adds and removes files in a disposable copy. The
+release verifier also compares the initial and final source sets during
+a run.

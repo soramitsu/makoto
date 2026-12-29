@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
 """Reconstruct the conditional entry blocks in the repaired Arm decoders."""
-from collections import defaultdict
 import json
 from pathlib import Path
 import re
 
-import condition_body as body
+import decode_bodies as body
 import execution_writes
-import feature_trials as driver
+import terminal_boot as driver
 from open_operands import abi,base,check,dims,read
 import operand_proofs as proof
 from scalar_guards import digest
@@ -17,27 +16,17 @@ REPORT = "273696e723acec5e9c9c43302c03b1612f58e59824778f96906e1f606e7581b2"
 
 def adapt(raw):
     """Alpha-convert only the 39 locals and two labels used by the prior controls."""
-    steps = body.c_steps(raw)
-    pool = defaultdict(list)
-    for name,ty in body.C_LOCALS.items():
-        pool[ty].append(name)
-    labels = {"case_5646":"case_5340","case_5645":"case_5341"}
-    sub = dict(labels)
-    for op,*args in steps:
-        if op == "declare":
-            k,ty = args
-            check(k not in sub and pool[ty],"wrong declaration")
-            sub[k] = pool[ty].pop(0)
-    check(len(sub) == len(set(sub.values())) == 41,"wrong substitution")
-    renamed = re.sub(r"\b\w+\b",lambda m:sub.get(m[0],m[0]),raw)
-    abi.census.correspond(raw.encode(),renamed.encode())
-    body.declaration_controls(renamed)
+    steps = body.condition_steps(raw)
+    renamed = body.condition("rename", body.canonical(steps), body.condition_spec("locals.json"),
+                             raw.encode()).decode()
+    abi.census.correspond(raw.encode(), renamed.encode())
+    body.condition_declarations(renamed)
     return renamed
 
 
-def proof_source(source,raw):
-    definition, = re.findall(r"^function ConditionHolds cond = \{.*?^\}",source,re.M|re.S)
-    return body.observed(definition,adapt(raw))
+def proof_source(source, raw):
+    definition = body.condition("sail-source", source.encode()).decode()
+    return body.condition_observed(definition, adapt(raw))
 
 GET = """uint64_t zAArch32_CurrentCond(unit zgsz31) {
  __label__ cleanup_1,end_cleanup_2,end_function_3,end_block_exception_4;

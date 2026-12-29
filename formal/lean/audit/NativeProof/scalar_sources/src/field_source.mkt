@@ -1,0 +1,107 @@
+use std::bytes::copy;
+use std::bytes::equal;
+use std::decimal::digits;
+use std::json::item;
+use std::json::field;
+use std::json::count;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::same;
+use std::template::render_one;
+use std::template::render_two;
+use std::template::render_three;
+
+fn length(right: bool) -> Option<Vec<u8>> uses alloc {
+    let name = if right { copy(b"f_right")? } else { copy(b"f_left")? };
+    render_one(b"[\"app\",\"Makoto.Seq.len\",[[\"proj\",[\"proj\",[\"var\",0],\"@0@\"],\"f_bytes\"]]]",&name)
+}
+
+fn conjunction(d: &[u8], pos: usize) -> bool {
+    is_value(&d,item(&d,pos,0),b"\"and\"")
+}
+
+fn record(d: &[u8], pos: usize, right: bool) -> Option<Vec<u8>> uses alloc {
+    let fact = item(&d,pos,1);
+    let len = length(right)?;
+    let equation = render_one(b"[\"eq\",@0@,[\"int\",\"6\"]]",&len)?;
+    if !conjunction(&d,pos) || !conjunction(&d,fact) || !conjunction(&d,item(&d,pos,2))
+        || !is_value(&d,item(&d,fact,1),&equation)
+        || !is_value(&d,item(&d,item(&d,fact,2),0),b"\"forall\"") { return None; }
+    let name = if right { copy(b"right")? } else { copy(b"left")? };
+    render_one(b".both (.both (.length Bounds.@0@ 6) .skip) .skip",&name)
+}
+
+fn atom(d: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc {
+    if count(&d,pos)? != 3 { return None; }
+    let a = item(&d,pos,1);
+    let b = item(&d,pos,2);
+    let op = item(&d,pos,0);
+    for i in 1u64..6u64 {
+        let index = digits(i)?;
+        let variable = render_one(b"[\"var\",@0@]",&index)?;
+        if conjunction(&d,pos) {
+            let bounded = render_one(b"[\"and\",[\"le\",[\"int\",\"0\"],@0@],[\"le\",@0@,[\"int\",\"18446744073709551615\"]]]",&variable)?;
+            if is_value(&d,pos,&bounded) { return render_one(b".bounded @0@",&index); }
+        } else if is_value(&d,a,&variable) {
+            if is_value(&d,op,b"\"eq\"") {
+                if is_value(&d,b,b"[\"int\",\"0\"]") { return render_one(b".fixed @0@ 0",&index); }
+                if is_value(&d,b,b"[\"int\",\"2\"]") { return render_one(b".fixed @0@ 2",&index); }
+                return None;
+            }
+            let strict = is_value(&d,op,b"\"lt\"");
+            if !strict && !is_value(&d,op,b"\"le\"") { return None; }
+            let next = digits(i+1)?;
+            let bound = render_one(b"[\"var\",@0@]",&next)?;
+            if !strict && is_value(&d,b,&bound) { return render_two(b".ordered @0@ @1@",&index,&next); }
+            let flag = if strict { copy(b"true")? } else { copy(b"false")? };
+            let left = length(false)?;
+            let right = length(true)?;
+            if is_value(&d,b,&left) { return render_two(b".capped @0@ Bounds.left @1@",&index,&flag); }
+            if is_value(&d,b,&right) { return render_two(b".capped @0@ Bounds.right @1@",&index,&flag); }
+        }
+    }
+    None
+}
+
+pub fn projected(d: &[u8], pos: usize) -> Option<Vec<u8>> {
+    if pos >= d.len() { return None; }
+    let hyps = array_offsets(&d,pos)?;
+    if hyps.len() != 16 || !conjunction(&d,hyps[0]) { return None; }
+    let a = record(&d,item(&d,hyps[0],1),false)?;
+    let b = record(&d,item(&d,hyps[0],2),true)?;
+    let first = render_two(b"[.both (@0@) (@1@)",&a,&b)?;
+    let mut out = std::byte_writer::writer();
+    std::byte_writer::put(&mut out,&first);
+    for i in 1usize..hyps.len() {
+        if i >= hyps.len() { return None; }
+        let part = atom(&d,hyps[i])?;
+        std::byte_writer::put(&mut out,b", ");
+        std::byte_writer::put(&mut out,&part);
+    }
+    std::byte_writer::put(&mut out,b"]");
+    std::byte_writer::finish(out)
+}
+
+fn claim(d: &[u8], g: usize, right: bool) -> Option<()> uses alloc {
+    let name = if right { b"main::fan#s3.precondition.2" } else { b"main::fan#s3.precondition.1" };
+    let field_name = if right { copy(b"f_right")? } else { copy(b"f_left")? };
+    let a = if right { b"4" } else { b"1" };
+    let b = if right { b"5" } else { b"2" };
+    let id = std::json_value::string(&d,field(&d,g,b"id"))?;
+    let claim = render_three(b"[\"gt\",[\"app\",\"Makoto.Seq.len\",[[\"app\",\"Makoto.V2.list_slice\",[[\"proj\",[\"proj\",[\"var\",0],\"@0@\"],\"f_bytes\"],[\"var\",@1@],[\"var\",@2@]]]]],[\"int\",\"0\"]]",&field_name,&a,&b)?;
+    if !equal(&id,&name) || !is_value(&d,field(&d,g,b"claim"),&claim)
+        || !is_value(&d,field(&d,g,b"binders"),b"[\"x0_p\",\"t0_0\",\"t1_0\",\"t2_0\",\"t3_0\",\"t4_0\"]")
+        || !is_value(&d,field(&d,g,b"carriers"),b"[[\"named\",\"main\",\"Pair\"],\"Int\",\"Int\",\"Int\",\"Int\",\"Int\"]")
+        || count(&d,field(&d,g,b"hyps"))? != 16 { return None; }
+    Some(())
+}
+
+pub fn original(d: &[u8]) -> Option<()> {
+    if d.len() == 0 { return None; }
+    let goals = array_offsets(&d,field(&d,0,b"goals"))?;
+    if goals.len() != 10 { return None; }
+    claim(&d,goals[8],false)?;
+    claim(&d,goals[9],true)?;
+    if !same(&d,field(&d,goals[8],b"hyps"),field(&d,goals[9],b"hyps")) { return None; }
+    Some(())
+}

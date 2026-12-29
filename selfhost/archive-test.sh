@@ -41,30 +41,35 @@ sh "$here/input.sh" "$tmp" statement witness files > "$tmp/reader.input"
 # Each id and statement occupies exactly 262144 bytes including both
 # separators. The first record leaves one byte for the definitions NUL.
 records() {
-    awk -v extra="$1" 'BEGIN {
+    awk -v extra="$1" -v count="$2" 'BEGIN {
         spaces = " "
         for (i = 0; i < 18; i++) spaces = spaces spaces
         printf "{\"definitions\":\"\",\"goals\":["
-        for (i = 0; i < 512; i++) {
+        for (i = 0; i < count; i++) {
             n = i == 0 ? 262138 + extra : 262139
             printf "%s[\"%03d\",[],[],[],\"%s\",[]]", i ? "," : "", i, substr(spaces, 1, n)
         }
         printf "]}"
     }'
 }
-records 0 | "$claims" extract > "$tmp/archive"
+records 0 512 | "$claims" extract > "$tmp/archive"
 [ "$(wc -c < "$tmp/archive")" -eq 134217728 ]
 [ "$("$tmp/reader" "$tmp/archive")" = 134217728 ]
+records 1 512 | "$claims" extract > "$tmp/archive"
+[ "$("$tmp/reader" "$tmp/archive")" = 134217729 ]
+records 0 768 | "$claims" extract > "$tmp/archive"
+[ "$(wc -c < "$tmp/archive")" -eq 201326592 ]
+[ "$("$tmp/reader" "$tmp/archive")" = 201326592 ]
 printf '\000' >> "$tmp/archive"
 rc=0
 "$tmp/reader" "$tmp/archive" > "$tmp/result" || rc=$?
 [ "$rc" = 1 ] && [ ! -s "$tmp/result" ] || exit 1
 rc=0
-records 1 | "$claims" extract > "$tmp/archive" 2> "$tmp/error" || rc=$?
+records 1 768 | "$claims" extract > "$tmp/archive" 2> "$tmp/error" || rc=$?
 [ "$rc" = 1 ] && [ ! -s "$tmp/archive" ] || exit 1
 
 # Reuse the 800-assertion function from derive-test.sh. Each module
-# fits in 32 MiB. Three cross the old archive limit, six exceed 128 MiB.
+# fits in 32 MiB. Six cross 128 MiB and nine exceed 192 MiB.
 frame() {
     count=$1
     shift
@@ -89,7 +94,12 @@ fi
 [ "${digest%% *}" = a1de7598f9b4215d63ecc1de7043290a527a6acaadbf529143074d5448d2bd3a ]
 [ "$("$tmp/reader" "$tmp/archive")" = 70345248 ]
 frame 800 a b c d e f
+"$derive" inventory "$tmp/frame" > "$tmp/archive"
+bytes=$(wc -c < "$tmp/archive" | tr -d ' ')
+[ "$bytes" -gt 134217728 ] && [ "$bytes" -lt 201326592 ] || exit 1
+[ "$("$tmp/reader" "$tmp/archive")" = "$bytes" ]
+frame 800 a b c d e f g h i
 rc=0
 "$derive" inventory "$tmp/frame" > "$tmp/archive" 2> "$tmp/error" || rc=$?
 [ "$rc" = 1 ] && [ ! -s "$tmp/archive" ] || exit 1
-echo 'Archive extraction, reading and source generation passed within the 128 MiB limit and refused oversized inputs.'
+echo 'Statement archives passed extraction, reading and generation up to 192 MiB and refused oversized inputs.'

@@ -47,7 +47,7 @@ for edit in '.spec=50' '.fn.ret.Int="U32"' '.fn.ensures[0].prop.kind.Binary[0]="
     reject span wrapper changed "$here/span.lean.inc" image
 done
 
-# Independent register schedules extracted by crc64_machine on this release.
+# Register schedules extracted by crc64_machine on this release.
 dd if=image of=helper bs=1 skip=42380 count=3936 2>/dev/null
 cat > schedule <<'JSON'
 {"blocks":[[true,235,37,97,42,60],[false,675,14,88,42,46]],

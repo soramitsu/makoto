@@ -1,0 +1,193 @@
+use std::byte_pattern::search;
+use std::byte_fields::line;
+use std::byte_fields::column;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::ends_with;
+use std::bytes::starts_with;
+use std::bytes::find;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::json_string::encode;
+use std::unicode::trim;
+use std::decimal::parse_u64;
+use std::decimal::canonical_i128;
+use std::template::render_two;
+use std::template::render_three;
+
+fn word(x: &[u8], stem: &[u8]) -> bool uses alloc {
+    if !starts_with(&x,&stem) || x.len() < stem.len() { return false; }
+    if x.len() == stem.len() { return true; }
+    let tail = copy(&x[stem.len()..x.len()]);
+    match tail {
+        Some(t) => {
+            if t.len() <= 8 || !starts_with(&t,b"shadowz3") { return false; }
+            match parse_u64(&t[8..t.len()]) { Some(_) => true, None => false }
+        },
+        None => false,
+    }
+}
+
+fn term(x: &[u8], env: &[Write]) -> Option<Vec<u8>> uses alloc {
+    let v = trim(&x)?;
+    if v.len() >= 2 && v[0] == 34 && v[v.len()-1] == 34 {
+        return encode(&v[1..v.len()-1]);
+    }
+    if starts_with(&v,b"INT64_C(") || starts_with(&v,b"UINT64_C(") {
+        let k = if starts_with(&v,b"U") { 9usize } else { 8usize };
+        if v.len() > k+1 && v[v.len()-1] == 41 {
+            match canonical_i128(&v[k..v.len()-1]) {
+                Some(_) => { return copy(&v[k..v.len()-1]); },
+                None => {},
+            }
+        }
+    }
+    if word(&v,b"zexp16") || word(&v,b"zexp32") || word(&v,b"zexp64") {
+        if v.len() < 6 { return None; }
+        return encode(&v[1..6]);
+    }
+    if word(&v,b"zfrac16") || word(&v,b"zfrac32") || word(&v,b"zfrac64") {
+        if v.len() < 7 { return None; }
+        return encode(&v[1..7]);
+    }
+    let mut i = env.len();
+    while i > 0
+        invariant i <= env.len()
+        decreases i
+    {
+        i -= 1;
+        if equal(&env[i].destination,&v) { return copy(&env[i].value); }
+    }
+    if equal(&v,b"zN") || equal(&v,b"zi") || equal(&v,b"zfbits") || equal(&v,b"zvalue_name") {
+        if v.len() <= 1 { return None; }
+        return encode(&v[1..v.len()]);
+    }
+    encode(&v)
+}
+
+fn converted(args: &[u8], env: &[Write]) -> Option<Vec<u8>> uses alloc {
+    let a = column(&args,0,44)?;
+    let b = column(&args,1,44)?;
+    let c = column(&args,2,44)?;
+    if find(&args,b",",c.start) < args.len() { return None; }
+    let x = term(&args[a.start..a.end],&env)?;
+    let width = if equal(&x,b"\"exp16\"") { copy(b"5")? }
+        else if equal(&x,b"\"exp32\"") { copy(b"8")? }
+        else if equal(&x,b"\"exp64\"") { copy(b"11")? }
+        else if equal(&x,b"\"frac16\"") { copy(b"10")? }
+        else if equal(&x,b"\"frac32\"") { copy(b"23")? }
+        else if equal(&x,b"\"frac64\"") { copy(b"52")? }
+        else { return Some(x); };
+    let size = term(&args[b.start..b.end],&env)?;
+    let bit = trim(&args[c.start..c.end])?;
+    if !equal(&width,&size) || !equal(&bit,b"true") { return None; }
+    Some(x)
+}
+
+fn op(name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if equal(&name,b"add_real") || equal(&name,b"add_int") { return copy(b"add"); }
+    if equal(&name,b"sub_real") || equal(&name,b"sub_int") { return copy(b"sub"); }
+    if equal(&name,b"neg_real") || equal(&name,b"neg_int") { return copy(b"neg"); }
+    if equal(&name,b"real_power") { return copy(b"pow"); }
+    if equal(&name,b"mult_real") { return copy(b"mul"); }
+    if equal(&name,b"to_real") { return copy(b"real"); }
+    if equal(&name,b"sail_unsigned") { return copy(b"uint"); }
+    if equal(&name,b"round_down") { return copy(b"floor"); }
+    if equal(&name,b"pow2") { return copy(b"pow2"); }
+    copy(b"")
+}
+
+fn assign(env: &mut Vec<Write>, dst: &[u8], kind: &[u8], value: Vec<u8>) -> Option<()> uses alloc {
+    let name = copy(&dst)?;
+    let operation = copy(&kind)?;
+    let room = vec_try_reserve(&mut env,1);
+    if !room { return None; }
+    vec_push(&mut env,Write { destination:name,operation:operation,value:value });
+    Some(())
+}
+
+fn record(text: &[u8], env: &mut Vec<Write>) -> Option<()> uses alloc {
+    if !ends_with(&text,b");") || text.len() < 3 { return Some(()); }
+    let s = copy(&text[0..text.len()-2])?;
+    let conv = search(&s,b"CONVERT_OF(@*@)(&@w@, @l@",0)?;
+    if conv.start == 0 && conv.end == s.len() && conv.captures.len() == 3 {
+        let kind = copy(&conv.captures[0])?;
+        let value = if equal(&kind,b"lbits, fbits") { converted(&conv.captures[2],&env)? }
+                    else if equal(&kind,b"real, sail_string") || equal(&kind,b"sail_int, mach_int") {
+                        term(&conv.captures[2],&env)?
+                    } else { return Some(()); };
+        return assign(&mut env,&conv.captures[1],b"",value);
+    }
+    let machine = search(&s,b"@w@ = CONVERT_OF(mach_int, sail_int)(@w@",0)?;
+    if machine.start == 0 && machine.end == s.len() && machine.captures.len() == 2 {
+        let x = term(&machine.captures[1],&env)?;
+        return assign(&mut env,&machine.captures[0],b"",x);
+    }
+    let cp = search(&s,b"COPY(@w@)(&@w@, @l@",0)?;
+    if cp.start == 0 && cp.end == s.len() && cp.captures.len() == 3 {
+        if !equal(&cp.captures[0],b"real") && !equal(&cp.captures[0],b"sail_int") { return Some(()); }
+        if find(&cp.captures[2],b")",0) < cp.captures[2].len() { return Some(()); }
+        let x = if equal(&cp.captures[1],b"zvalue_name") && ends_with(&cp.captures[2],b".ztup2") {
+            encode(b"value_name")?
+        } else { term(&cp.captures[2],&env)? };
+        return assign(&mut env,&cp.captures[1],b"copy",x);
+    }
+    let call = search(&s,b"@w@(&@w@, @l@",0)?;
+    if call.start != 0 || call.end != s.len() || call.captures.len() != 3 { return Some(()); }
+    let operator = op(&call.captures[0])?;
+    if operator.len() == 0 { return Some(()); }
+    let args = copy(&call.captures[2])?;
+    let split = find(&args,b",",0);
+    if split > args.len() { return None; }
+    let left = term(&args[0..split],&env)?;
+    let value = if split == args.len() { render_two(b"[\"@0@\",@1@]",&operator,&left)? }
+                else {
+                    let right = term(&args[split+1..args.len()],&env)?;
+                    render_three(b"[\"@0@\",@1@,@2@]",&operator,&left,&right)?
+                };
+    if value.len() > 65536 { return None; }
+    assign(&mut env,&call.captures[1],&call.captures[0],value)
+}
+
+pub fn read(body: &[u8]) -> Option<Vec<Write>> {
+    let mut env: Vec<Write> = vec_new();
+    let mut i = 0usize;
+    while i < body.len()
+        decreases body.len()-i
+    {
+        let part = line(&body,i)?;
+        let text = trim(&body[part.start..part.end])?;
+        record(&text,&mut env)?;
+        if part.next <= i || part.next > body.len() { return None; }
+        i = part.next;
+    }
+    let mut rows: Vec<Write> = vec_new();
+    for j in 0usize..env.len() {
+        if j >= env.len() { return None; }
+        if env[j].operation.len() == 0 { continue; }
+        let value = copy(&env[j].value)?;
+        assign(&mut rows,&env[j].destination,&env[j].operation,value)?;
+    }
+    if rows.len() > body.len() { return None; }
+    Some(rows)
+}
+
+pub fn writes(rows: &[Write], name: &[u8], omit_negation: bool) -> Option<Vec<u8>> {
+    let mut out = writer();
+    put(&mut out,b"[");
+    let mut first = true;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if !equal(&rows[i].destination,&name) || (omit_negation && equal(&rows[i].operation,b"neg_real")) {
+            continue;
+        }
+        if !first { put(&mut out,b","); }
+        first = false;
+        put(&mut out,&rows[i].value);
+    }
+    put(&mut out,b"]");
+    let data = finish(out)?;
+    if data.len() < 2 { return None; }
+    Some(data)
+}

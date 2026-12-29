@@ -1,0 +1,75 @@
+use std::bytes::copy;
+use std::bytes::equal;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::boolean;
+use std::json_value::signed;
+
+fn refuse(reason: &[u8]) -> Option<Vec<u8>> uses io
+    ensures result == None
+{
+    eprint_bytes(&reason);
+    eprint_bytes(b"\n");
+    None
+}
+
+pub fn check(encoded: &[u8], depth: u64) -> Option<Vec<u8>> {
+    if depth != 448+160+480 { return refuse(b"wrong batch depth"); }
+    let ledger = depth + 160;
+    let outer = ledger + 176 + 32;
+    // The adapter returns before panic, leaving only the closure and
+    // thunk above the 608-byte panic frame. All frames are 16-aligned.
+    let limits = [0u64,640,depth,ledger,outer-32,outer];
+    for i in 0usize..5usize {
+        if limits[i] >= limits[i+1] || limits[i]%16 != 0 { return refuse(b"frame nesting"); }
+    }
+    if outer != 1456 || outer%16 != 0 || ledger < 608 || outer-ledger+608 != 816 {
+        return refuse(b"frame nesting");
+    }
+    let doc = compact(&encoded)?;
+    let rows = array_offsets(&doc,0)?;
+    let mut slots: Vec<i64> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let fields = array_offsets(&doc,rows[i])?;
+        if fields.len() != 6 { return refuse(b"caller access shape"); }
+        let name = string(&doc,fields[0])?;
+        let closure = equal(&name,b"closure");
+        let category = string(&doc,fields[2])?;
+        let at = signed(&doc,fields[3])?;
+        let size = signed(&doc,fields[4])?;
+        let write = match boolean(&doc,fields[5]) {
+            Some(flag) => flag, None => { return refuse(b"caller access shape"); },
+        };
+        if (!closure && !equal(&name,b"adapter")) || (size != 1 && size != 8 && size != 16) ||
+           at%size != 0 { return refuse(b"caller access shape"); }
+        if equal(&category,b"stack") {
+            // Offsets are relative to the base of the adapter.
+            let low = if closure { 160i64 } else { 0i64 };
+            let high = if closure { 336i64 } else { 160i64 };
+            if at < low || at > high-size { return refuse(b"caller frame escape"); }
+        } else if equal(&category,b"output") {
+            if !closure || !write || size != 8 { return refuse(b"tuple write"); }
+            for j in 0usize..slots.len() {
+                if j >= slots.len() { return None; }
+                if slots[j] == at { return refuse(b"tuple write"); }
+            }
+            let space = vec_try_reserve(&mut slots,1);
+            if !space { return None; }
+            vec_push(&mut slots,at);
+        } else if equal(&category,b"capture") {
+            if !closure || write || at != 0 || size != 8 { return refuse(b"capture read"); }
+        } else if !equal(&category,b"header") || closure || write || size != 8 ||
+                  at < 0 || at > 184 || (at%24 != 8 && at%24 != 16) {
+            return refuse(b"column header read");
+        }
+    }
+    // Twelve distinct aligned writes inside this range cover the tuple.
+    if slots.len() != 12 { return refuse(b"tuple transfer"); }
+    for j in 0usize..slots.len() {
+        if j >= slots.len() { return None; }
+        if slots[j] < 0 || slots[j] >= 96 { return refuse(b"tuple transfer"); }
+    }
+    copy(b"[1456,816,1088]")
+}

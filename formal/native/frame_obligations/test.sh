@@ -5,9 +5,12 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 trap 'exit 1' HUP INT TERM
 if [ "$#" -eq 0 ]; then
-    cp -R "$here/Kamotsu.toml" "$here/src" "$work/"
-    "${KAMOTSU:-kamotsu}" --package "$work" build >&2
-    bin=$work/target/debug/frame_obligations
+    for package in frame_distance frame_obligations; do
+        mkdir "$work/$package"
+        cp -R "$here/../$package/Kamotsu.toml" "$here/../$package/src" "$work/$package/"
+    done
+    "${KAMOTSU:-kamotsu}" --package "$work/frame_obligations" build >&2
+    bin=$work/frame_obligations/target/debug/frame_obligations
 else
     bin=$(CDPATH='' cd -- "$(dirname "$1")" && pwd)/$(basename "$1")
 fi

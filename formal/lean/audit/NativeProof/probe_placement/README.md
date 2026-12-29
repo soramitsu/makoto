@@ -5,11 +5,11 @@ from this checkout and a table history containing `process.c`, `arena.json`,
 `payload_owners.json` and `table_cases.json`.
 
 ```sh
-python3 -B local_guard_capture.py --sites --history "$history"
-python3 -B local_guard_capture.py --sites --history "$history" --sanitize
+bash local_guard_capture.sh --sites --history "$history"
+bash local_guard_capture.sh --sites --history "$history" --sanitize
 ```
 
-The [host](../local_memory_sites.py) prepares a separate directory for the
+The [host](../local_memory_sites.sh) prepares a separate directory for the
 reference harness. It checks the original and instrumented Clang trees,
 then calls [the placement checker](src/main.mkt) before compiling System,
 Reuse and Fresh. The C inputs must remain byte-identical during the audit.

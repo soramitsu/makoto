@@ -22,6 +22,7 @@ private def spelled (f : Func) (x : Var) : String :=
   | .result => "r0"
   | .exit site => s!"ex{site}"
   | .reply site => s!"cr{site}"
+  | .window site => s!"w{site}"
   | .final site j => s!"cw{site}_{j}"
   | .version l k => match (f.locals[l]?).map (·.origin) with
     | some (LocalOrigin.Source n 0) => s!"x{k}_{n}"
@@ -124,12 +125,12 @@ private def arms (p : Program) (print : List Nat → Term → String) (ys : List
 
 /-- `xs` are the binders of the goal, `ys` the quantifiers around the term. The
     number bounds the depth, as in `fallback`. -/
-private def term (p : Program) (xs : List Var) : Nat → List Nat → Term → String
+private def termWith (extra : Program → Nat → Option String) (p : Program) (xs : List Var) : Nat → List Nat → Term → String
   | 0,_,_ => "?"
   | n+1,ys,t =>
-  let on := term p xs n ys
+  let on := termWith extra p xs n ys
   let quantified := fun (name : String) (x : Nat) (ty : Ty) (a : Term) =>
-    s!"({name} {if x % 2 = 0 then "w" else "b"}{x/2}:{carrier p ty} {term p xs n (ys ++ [x]) a})"
+    s!"({name} {if x % 2 = 0 then "w" else "b"}{x/2}:{carrier p ty} {termWith extra p xs n (ys ++ [x]) a})"
   match t with
   | .var (.bound x) => match ys.reverse.findIdx? (· = x) with | some i => s!"q{ys.length-1-i}" | none => "?"
   | .var x => match xs.findIdx? (·.name = x) with | some i => s!"v{i}" | none => "?"
@@ -166,12 +167,18 @@ private def term (p : Program) (xs : List Var) : Nat → List Nat → Term → S
   | .payload (.Enum i) k j a => s!"({helper p i "field" s!"_{k}_{j}"} {on a})"
   | .app i a => match p.specFns[i]? with
     | some g => s!"((fn {g.name.modName}.{g.name.name}) {" ".intercalate ((listed a).map on)})"
-    | none => "?"
+    | none => match extra p i with
+      | some name => s!"({name} {" ".intercalate ((listed a).map on)})"
+      | none => "?"
   | .part a i j => s!"(Makoto.Seq.subrange {on a} {on i} {on j})"
-  | .pick ty _ _ s _ _ => match arms p (term p xs n) ys ty t with
+  | .loan a i j => s!"(Makoto.V2.list_slice {on a} {on i} {on j})"
+  | .splice a i j w => s!"(Makoto.V2.list_splice {on a} {on i} {on j} {on w})"
+  | .pick ty _ _ s _ _ => match arms p (termWith extra p xs n) ys ty t with
     | some as => s!"(match {on s}{String.join as})"
     | none => "?"
   | .payload .. | .nil | .cons .. => "?"
+
+private def term := termWith (fun _ _ => none)
 
 private def word : Class → String
   | .overflow => "overflow" | .divZero => "div_zero" | .shift => "shift" | .bounds => "bounds"
@@ -181,17 +188,24 @@ private def word : Class → String
   | .lemmaLaw => "lemma_law"
 
 /-- Each obligation with its number within the site and class. -/
-private def shown (p : Program) (f : Func) (gs : List Obligation) : List String := Id.run do
-  let mut seen : List (Option Nat × Class) := []
+private def labelled (binder : Func → Var → String) (extra : Program → Nat → Option String) (p : Program) (f : Func)
+    (gs : List (String × Obligation)) : List String := Id.run do
+  let mut seen : List (Option Nat × String) := []
   let mut out := []
-  for g in gs do
-    let key := (g.site,g.cls)
+  for (label,g) in gs do
+    let key := (g.site,label)
     let n := seen.count key+1
     seen := key::seen
     let place := match g.site with | none => "d" | some i => s!"s{i}"
-    let xs := g.binders.map fun x => s!"{spelled f x}:{carrier p x.ty}"
-    out := s!"#{place}.{word g.cls}.{n} [{" ".intercalate xs}] [{" ".intercalate (g.hyps.map (term p g.binders 100000 []))}] {term p g.binders 100000 [] g.claim}"::out
+    let xs := g.binders.map fun x => s!"{binder f x}:{carrier p x.ty}"
+    out := s!"#{place}.{label}.{n} [{" ".intercalate xs}] [{" ".intercalate (g.hyps.map (termWith extra p g.binders 100000 []))}] {termWith extra p g.binders 100000 [] g.claim}"::out
   return out.reverse
+
+private def shownWith (extra : Program → Nat → Option String) (p : Program) (f : Func)
+    (gs : List Obligation) : List String :=
+  labelled spelled extra p f (gs.map fun g => (word g.cls,g))
+
+private def shown := shownWith (fun _ _ => none)
 
 private def functions (text : String) : List (Nat × List String) :=
   let add := fun (acc : List (Nat × List String)) (line : String) =>

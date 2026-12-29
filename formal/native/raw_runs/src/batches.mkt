@@ -1,0 +1,139 @@
+use files::capture;
+use files::tally;
+use statements::classify;
+use statements::View;
+use std::bytes::equal;
+use std::bytes::ends_with;
+use std::bytes::concat;
+use std::bytes::find;
+use std::decimal::digits;
+use std::decimal::parse_u64;
+use std::directory::names;
+use std::frequency::Entry;
+use std::frequency::record;
+use std::json::field;
+use std::json::is_value;
+use std::json_members::add;
+use std::json_members::object;
+use std::json_order::sorted_utf8;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+
+struct Counts {
+    sides: Vec<Entry>,
+    codes: Vec<Entry>,
+    kinds: Vec<Entry>,
+    forms: Vec<Entry>,
+}
+
+fn diagnostics(doc: &[u8], result_pos: usize, codes: &mut Vec<Entry>) -> Option<()> uses alloc {
+    let items = array_offsets(&doc,result_pos)?;
+    if items.len() == 0 { return None; }
+    for i in 0usize..items.len() {
+        if i >= items.len() { return None; }
+        let code = string(&doc,items[i])?;
+        if code.len() != 5 || code[0] != 69 || code[1] != 48 { return None; }
+        let n = parse_u64(&code[2..5])?;
+        if n > 999 { return None; }
+        record(&mut codes,&code)?;
+    }
+    Some(())
+}
+
+fn answers(doc: &[u8], p: usize, rows: usize, local: &mut Vec<Entry>, kinds: &mut Vec<Entry>)
+    -> Option<()> uses alloc {
+    let items = array_offsets(&doc,p)?;
+    if items.len() != rows { return None; }
+    for i in 0usize..items.len() {
+        if i >= items.len() { return None; }
+        let parts = array_offsets(&doc,items[i])?;
+        if parts.len() != 3 { return None; }
+        let kind = string(&doc,parts[0])?;
+        record(&mut local,&kind)?;
+        record(&mut kinds,&kind)?;
+    }
+    Some(())
+}
+
+fn summarize(functions: usize, rows: usize, local: &[Entry]) -> Option<Vec<u8>> uses alloc {
+    let mut data: Vec<u8> = vec_new();
+    let a = digits(functions as u64)?;
+    let b = digits(rows as u64)?;
+    let c = tally(&local)?;
+    add(&mut data,b"functions",&a,false)?;
+    add(&mut data,b"rows",&b,false)?;
+    add(&mut data,b"answers",&c,false)?;
+    object(&data)
+}
+
+fn batch(core: &[u8], doc: &[u8], side: &[u8], stats: &mut Counts) -> Option<Vec<u8>> uses alloc {
+    let refused = equal(&side,b"refused");
+    if !refused && !equal(&side,b"accepted") { return None; }
+    let functions = array_offsets(&core,field(&core,0,b"fns"))?;
+    let pair = array_offsets(&doc,0)?;
+    if pair.len() != 2 { return None; }
+    let rows = array_offsets(&doc,pair[0])?;
+    let seen = array_offsets(&doc,pair[1])?;
+    let mut local: Vec<Entry> = vec_new();
+    let mut index = 0usize;
+    for fid in 0usize..functions.len() {
+        if fid >= functions.len() { return None; }
+        let body = field(&core,functions[fid],b"body");
+        if !is_value(&core,body,b"null") {
+            if index >= seen.len() { return None; }
+            let observed = array_offsets(&doc,seen[index])?;
+            if observed.len() != 2 || unsigned(&doc,observed[0])? != fid as u64 { return None; }
+            record(&mut stats.sides,&side)?;
+            classify(&core,body,View::Static,&mut stats.forms)?;
+            if refused { diagnostics(&doc,observed[1],&mut stats.codes)?; }
+            else { answers(&doc,observed[1],rows.len(),&mut local,&mut stats.kinds)?; }
+            index += 1;
+        }
+    }
+    if index != seen.len() { return None; }
+    summarize(index,rows.len(),&local)
+}
+
+pub fn census(folder: &[u8]) -> Option<Vec<u8>> {
+    if folder.len() == 0 { return None; }
+    let entries = match names(&folder,32768) { Ok(v) => v, Err(_) => { return None; }, };
+    let mut data: Vec<u8> = vec_new();
+    let mut manifest: Vec<u8> = vec_new();
+    let mut stats = Counts { sides:vec_new(),codes:vec_new(),kinds:vec_new(),forms:vec_new() };
+    let mut batches: Vec<u8> = vec_new();
+    let mut count = 0usize;
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        if ends_with(&entries[i],b".json") {
+            let n = entries[i].len();
+            if n < 6 || count >= 16384 { return None; }
+            let dot = find(&entries[i],b".",0);
+            if dot == 0 || dot >= n-5 { return None; }
+            let file = concat(&entries[i][0..n-5],b".seen")?;
+            let core = capture(&folder,&entries[i],&mut manifest)?;
+            let canonical = sorted_utf8(&core)?;
+            if !equal(&canonical,&core) { return None; }
+            let raw = capture(&folder,&file,&mut manifest)?;
+            let doc = compact(&raw)?;
+            let summary = batch(&core,&doc,&entries[i][dot+1..n-5],&mut stats)?;
+            add(&mut batches,&entries[i][0..n-5],&summary,false)?;
+            count += 1;
+        }
+    }
+    if count == 0 || count > 16384 || 2*count != entries.len() { return None; }
+    let sides = tally(&stats.sides)?;
+    let codes = tally(&stats.codes)?;
+    let kinds = tally(&stats.kinds)?;
+    let forms = tally(&stats.forms)?;
+    let summary = object(&batches)?;
+    let files = object(&manifest)?;
+    add(&mut data,b"functions",&sides,false)?;
+    add(&mut data,b"codes",&codes,false)?;
+    add(&mut data,b"answers",&kinds,false)?;
+    add(&mut data,b"statements",&forms,false)?;
+    add(&mut data,b"batches",&summary,false)?;
+    add(&mut data,b"files",&files,false)?;
+    object(&data)
+}

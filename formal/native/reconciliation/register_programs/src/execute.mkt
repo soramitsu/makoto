@@ -1,0 +1,491 @@
+use std::template::captures;
+use std::template::render_one;
+use std::template::render_two;
+use std::template::render_three;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::byte_fields::word;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+
+struct Slot {
+    key: Vec<u8>,
+    kind: Vec<u8>,
+    value: Vec<u8>,
+    open: bool,
+}
+
+struct Frame {
+    slots: Vec<Slot>,
+    globals: usize,
+    guards: Vec<Vec<u8>>,
+    effect: Vec<u8>,
+    stopped: bool,
+    system: usize,
+}
+
+fn lookup(frame: &Frame, key: &[u8]) -> Option<usize> {
+    for i in 0usize..frame.slots.len() {
+        if i >= frame.slots.len() { return None; }
+        if equal(&frame.slots[i].key,&key) { return Some(i); }
+    }
+    None
+}
+
+fn add(frame: &mut Frame, key: &[u8], kind: &[u8], value: &[u8], open: bool) -> Option<()> uses alloc {
+    match lookup(&frame,&key) { Some(_) => { return None; }, None => (), }
+    let cell = Slot { key: copy(&key)?, kind: copy(&kind)?, value: copy(&value)?, open: open };
+    let room = vec_try_reserve(&mut frame.slots,1);
+    if !room { return None; }
+    vec_push(&mut frame.slots,cell);
+    Some(())
+}
+
+fn empty() -> Frame uses alloc {
+    Frame { slots: vec_new(), globals: 0, guards: vec_new(), effect: vec_new(), stopped: false, system: 0 }
+}
+
+fn initialize(proc: &Procedure, name: &[u8]) -> Option<Frame> uses alloc {
+    let mut state = empty();
+    for i in 0usize..proc.names.len() {
+        if i >= proc.names.len() || i >= proc.types.len() { return None; }
+        add(&mut state,&proc.names[i],&proc.types[i],b"",false)?;
+    }
+    state.globals = proc.names.len();
+    add(&mut state,b"zn",b"sail_int",b".n",true)?;
+    if equal(&name,b"Vpart_read") {
+        add(&mut state,b"zpart",b"sail_int",b".part",true)?;
+        add(&mut state,b"zwidth",b"sail_int",b".width",true)?;
+    } else {
+        add(&mut state,b"zwidth",b"int64_t",b".width",true)?;
+    }
+    if equal(&name,b"X_set") {
+        add(&mut state,b"zvalue_name",b"sbits",b".value",true)?;
+    } else if equal(&name,b"V_set") {
+        add(&mut state,b"zvalue_name",b"lbits",b".value",true)?;
+    } else if equal(&name,b"V_read") || equal(&name,b"Vpart_read") {
+        add(&mut state,&proc.output,b"lbits",b"",true)?;
+    } else if !equal(&name,b"X_read") { return None; }
+    Some(state)
+}
+
+fn fork(frame: &Frame) -> Option<Frame> uses alloc {
+    let mut child = empty();
+    for i in 0usize..frame.slots.len() {
+        if i >= frame.slots.len() { return None; }
+        add(&mut child,&frame.slots[i].key,&frame.slots[i].kind,&frame.slots[i].value,frame.slots[i].open)?;
+    }
+    child.globals = frame.globals;
+    child.system = frame.system;
+    child.effect = copy(&frame.effect)?;
+    Some(child)
+}
+
+fn numeric(text: &[u8], start: usize) -> bool {
+    if start >= text.len() { return false; }
+    for i in start..text.len() {
+        if i >= text.len() || text[i] < 48 || text[i] > 57 { return false; }
+    }
+    true
+}
+
+fn constant(text: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let args = captures(&text,b"INT64_C(@0@)")?;
+    if args.len() != 1 || !numeric(&args[0],0) { return None; }
+    if args[0].len() > 1 && args[0][0] == 48 { return None; }
+    render_one(b"(.lit @0@)",&args[0])
+}
+
+fn read(frame: &Frame, key: &[u8], kind: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if equal(&kind,b"int64_t") && starts_with(&key,b"INT64_C(") { return constant(&key); }
+    if equal(&kind,b"unit") && equal(&key,b"UNIT") { return copy(b"unit"); }
+    if equal(&kind,b"bool") && (equal(&key,b"true") || equal(&key,b"false")) { return copy(&key); }
+    let i = lookup(&frame,&key)?;
+    if i >= frame.slots.len() || !frame.slots[i].open || !equal(&frame.slots[i].kind,&kind)
+        || frame.slots[i].value.len() == 0 { return None; }
+    copy(&frame.slots[i].value)
+}
+
+fn write(frame: &mut Frame, key: &[u8], kind: &[u8], value: &[u8]) -> Option<()> uses alloc {
+    let i = lookup(&frame,&key)?;
+    if i >= frame.slots.len() || !frame.slots[i].open || !equal(&frame.slots[i].kind,&kind)
+        || frame.slots[i].value.len() != 0 || value.len() == 0 { return None; }
+    frame.slots[i].value = copy(&value)?;
+    Some(())
+}
+
+fn issue(frame: &mut Frame, value: &[u8]) -> Option<()> uses alloc {
+    if frame.effect.len() != 0 { return None; }
+    frame.effect = copy(&value)?;
+    Some(())
+}
+
+fn checked(guards: &[Vec<u8>], value: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    for i in 0usize..guards.len() {
+        if i >= guards.len() { return None; }
+        put(&mut out,b"(.check ");
+        put(&mut out,&guards[i]);
+        put(&mut out,b" ");
+    }
+    put(&mut out,&value);
+    for i in 0usize..guards.len() { put(&mut out,b")"); }
+    finish(out)
+}
+
+fn assertion(frame: &mut Frame, dst: &[u8], rhs: &[u8]) -> Option<()> uses alloc {
+    let args = captures(&rhs,b"sail_assert(@0@, \"src/v8_base.sail:@1@\")")?;
+    if args.len() != 2 { return None; }
+    for i in 0usize..args[1].len() {
+        if args.len() != 2 || i >= args[1].len() { return None; }
+        let c = args[1][i];
+        if (c < 48 || c > 57) && c != 45 && c != 46 { return None; }
+    }
+    if args.len() != 2 { return None; }
+    let guard = read(&frame,&args[0],b"bool")?;
+    let room = vec_try_reserve(&mut frame.guards,1);
+    if !room { return None; }
+    vec_push(&mut frame.guards,guard);
+    write(&mut frame,&dst,b"unit",b"unit")
+}
+
+fn compare(frame: &Frame, rhs: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if starts_with(&rhs,b"(") {
+        let args = captures(&rhs,b"(@0@ == INT64_C(@1@))")?;
+        if args.len() != 2 { return None; }
+        let a = read(&frame,&args[0],b"int64_t")?;
+        let raw = render_one(b"INT64_C(@0@)",&args[1])?;
+        let b = constant(&raw)?;
+        return render_two(b"(.eq @0@ @1@)",&a,&b);
+    }
+    let args = captures(&rhs,b"@0@(@1@, @2@)")?;
+    if args.len() != 3 { return None; }
+    let a = read(&frame,&args[1],b"sail_int")?;
+    let b = read(&frame,&args[2],b"sail_int")?;
+    if equal(&args[0],b"gteq") { return render_two(b"(.le @1@ @0@)",&a,&b); }
+    if equal(&args[0],b"lteq") { return render_two(b"(.le @0@ @1@)",&a,&b); }
+    if equal(&args[0],b"zneq_int") { return render_two(b"(.ne @0@ @1@)",&a,&b); }
+    if equal(&args[0],b"eq_int") { return render_two(b"(.eq @0@ @1@)",&a,&b); }
+    if equal(&args[0],b"lt") { return render_two(b"(.lt @0@ @1@)",&a,&b); }
+    None
+}
+
+fn assign(frame: &mut Frame, dst: &[u8], rhs: &[u8]) -> Option<()> uses alloc {
+    if equal(&rhs,b"zCurrentVL_read(UNIT)") {
+        if frame.system != 0 { return None; }
+        frame.system = 1;
+        return write(&mut frame,&dst,b"int64_t",b".vl");
+    }
+    if equal(&rhs,b"zPSTATE.zEL") { return write(&mut frame,&dst,b"uint64_t",b"el"); }
+    if starts_with(&rhs,b"zIsSVEEnabled(") {
+        let args = captures(&rhs,b"zIsSVEEnabled(@0@)")?;
+        if args.len() != 1 || frame.system != 1 { return None; }
+        let el = read(&frame,&args[0],b"uint64_t")?;
+        if !equal(&el,b"el") { return None; }
+        frame.system = 2;
+        return write(&mut frame,&dst,b"bool",b"sve");
+    }
+    if starts_with(&rhs,b"sail_assert(") { return assertion(&mut frame,&dst,&rhs); }
+    if starts_with(&rhs,b"(") || starts_with(&rhs,b"gteq(") || starts_with(&rhs,b"lteq(") ||
+        starts_with(&rhs,b"zneq_int(") || starts_with(&rhs,b"eq_int(") || starts_with(&rhs,b"lt(") {
+        let value = compare(&frame,&rhs)?;
+        return write(&mut frame,&dst,b"bool",&value);
+    }
+    if starts_with(&rhs,b"CONVERT_OF(mach_int, sail_int)") {
+        let args = captures(&rhs,b"CONVERT_OF(mach_int, sail_int)(@0@)")?;
+        if args.len() != 1 { return None; }
+        let value = read(&frame,&args[0],b"sail_int")?;
+        return write(&mut frame,&dst,b"int64_t",&value);
+    }
+    if starts_with(&rhs,b"CONVERT_OF(") {
+        let args = captures(&rhs,b"CONVERT_OF(@0@, lbits)(@1@, true)")?;
+        if args.len() != 2 { return None; }
+        let value = read(&frame,&args[1],b"lbits")?;
+        if equal(&args[0],b"sbits") {
+            let small = render_one(b"(.small @0@)",&value)?;
+            return write(&mut frame,&dst,b"sbits",&small);
+        }
+        if !equal(&args[0],b"fbits") { return None; }
+        let fixed = render_one(b"(.fixed @0@)",&value)?;
+        return write(&mut frame,&dst,b"uint64_t",&fixed);
+    }
+    if starts_with(&rhs,b"zget_R(") {
+        let args = captures(&rhs,b"zget_R(@0@)")?;
+        if args.len() != 1 { return None; }
+        let index = read(&frame,&args[0],b"int64_t")?;
+        let value = render_one(b"(.getR @0@)",&index)?;
+        return write(&mut frame,&dst,b"uint64_t",&value);
+    }
+    if starts_with(&rhs,b"zset_R(") {
+        let args = captures(&rhs,b"zset_R(@0@, @1@)")?;
+        if args.len() != 2 { return None; }
+        let index = read(&frame,&args[0],b"int64_t")?;
+        let value = read(&frame,&args[1],b"uint64_t")?;
+        let action = render_two(b"(.setR @0@ @1@)",&index,&value)?;
+        issue(&mut frame,&action)?;
+        return write(&mut frame,&dst,b"unit",b"unit");
+    }
+    let i = lookup(&frame,&dst)?;
+    if i >= frame.slots.len() { return None; }
+    let kind = copy(&frame.slots[i].kind)?;
+    let value = read(&frame,&rhs,&kind)?;
+    write(&mut frame,&dst,&kind,&value)
+}
+
+// The non-scalar primitives receive an explicit output pointer. Check
+// both argument count and types before assigning the resulting term.
+fn apply(frame: &mut Frame, dst: &[u8], args: &[u8], kind: &[u8], tag: &[u8], signature: &[u8])
+    -> Option<()> uses alloc
+{
+    let mut term = writer();
+    if tag.len() > 0 {
+        put(&mut term,b"(.");
+        put(&mut term,&tag);
+    }
+    let mut pos = 0usize;
+    let mut offset = 0usize;
+    while pos < signature.len() decreases signature.len()-pos {
+        let formal = word(&signature,pos)?;
+        let end = find(&args,b", ",offset);
+        if end <= offset || end > args.len() { return None; }
+        let value = read(&frame,&args[offset..end],&signature[formal.start..formal.end])?;
+        if tag.len() > 0 { put(&mut term,b" "); }
+        put(&mut term,&value);
+        pos = formal.next;
+        if end == args.len() { offset = end; }
+        else {
+            if args.len()-end <= 2 { return None; }
+            offset = end+2;
+        }
+    }
+    if offset != args.len() { return None; }
+    if tag.len() > 0 { put(&mut term,b")"); }
+    let computed = finish(term)?;
+    write(&mut frame,&dst,&kind,&computed)
+}
+
+fn primitive(frame: &mut Frame, op: &[u8], dst: &[u8], args: &[u8]) -> Option<()> uses alloc {
+    if equal(&op,b"CONVERT_OF(lbits, fbits)") {
+        let row = captures(&args,b"@0@, UINT64_C(64) , true")?;
+        if row.len() != 1 { return None; }
+        return apply(&mut frame,&dst,&row[0],b"lbits",b"unpack64",b"uint64_t");
+    }
+    if equal(&op,b"CONVERT_OF(lbits, sbits)") {
+        let row = captures(&args,b"@0@, true")?;
+        if row.len() != 1 { return None; }
+        return apply(&mut frame,&dst,&row[0],b"lbits",b"",b"sbits");
+    }
+    if equal(&op,b"vector_access_zz5vecz8z5bvz9") {
+        let row = captures(&args,b"z_Z, @0@")?;
+        if row.len() != 1 { return None; }
+        return apply(&mut frame,&dst,&row[0],b"lbits",b"getZ",b"sail_int");
+    }
+    if equal(&op,b"CONVERT_OF(sail_int, mach_int)") {
+        return apply(&mut frame,&dst,&args,b"sail_int",b"",b"int64_t");
+    }
+    if equal(&op,b"z__id") { return apply(&mut frame,&dst,&args,b"sail_int",b"",b"sail_int"); }
+    if equal(&op,b"COPY(lbits)") { return apply(&mut frame,&dst,&args,b"lbits",b"",b"lbits"); }
+    if equal(&op,b"sub_int") { return apply(&mut frame,&dst,&args,b"sail_int",b"sub",b"sail_int sail_int"); }
+    if equal(&op,b"mult_int") { return apply(&mut frame,&dst,&args,b"sail_int",b"mul",b"sail_int sail_int"); }
+    if equal(&op,b"zZeros") { return apply(&mut frame,&dst,&args,b"lbits",b"zeros",b"sail_int"); }
+    if equal(&op,b"zero_extend") { return apply(&mut frame,&dst,&args,b"lbits",b"extend",b"lbits sail_int"); }
+    if equal(&op,b"zV_read") { return apply(&mut frame,&dst,&args,b"lbits",b"getV",b"sail_int int64_t"); }
+    if equal(&op,b"vector_subrange_lbits") {
+        return apply(&mut frame,&dst,&args,b"lbits",b"slice",b"lbits sail_int sail_int");
+    }
+    if equal(&op,b"vector_update_subrange_lbits") {
+        return apply(&mut frame,&dst,&args,b"lbits",b"updateLow",b"lbits sail_int sail_int lbits");
+    }
+    None
+}
+
+fn local(key: &[u8]) -> bool {
+    if equal(&key,b"zVL") || equal(&key,b"zvlen") { return true; }
+    return (starts_with(&key,b"zgsz") || starts_with(&key,b"zgaz") || starts_with(&key,b"zcbz"))
+        && numeric(&key,4);
+}
+
+fn statement(frame: &mut Frame, text: &[u8], out: &[u8]) -> Option<()> uses alloc {
+    if equal(&text,b"STOP;") { frame.stopped = true; return Some(()); }
+    if starts_with(&text,b"sbits ") || starts_with(&text,b"unit ") || starts_with(&text,b"int64_t ") ||
+       starts_with(&text,b"uint64_t ") || starts_with(&text,b"bool ") {
+        let decl = captures(&text,b"@0@ @1@;")?;
+        if decl.len() != 2 || !local(&decl[1]) { return None; }
+        return add(&mut frame,&decl[1],&decl[0],b"",true);
+    }
+    if starts_with(&text,b"RECREATE(") {
+        let args = captures(&text,b"RECREATE(@0@)(&@1@);")?;
+        if args.len() != 2 { return None; }
+        let i = lookup(&frame,&args[1])?;
+        if i >= frame.globals || i >= frame.slots.len() || frame.slots[i].open ||
+            !equal(&frame.slots[i].kind,&args[0]) { return None; }
+        frame.slots[i].open = true;
+        return Some(());
+    }
+    if starts_with(&text,b"vector_update_zz5vecz8z5bvz9(") {
+        let args = captures(&text,b"vector_update_zz5vecz8z5bvz9(&z_Z, z_Z, @0@, @1@);")?;
+        if args.len() != 2 { return None; }
+        let index = read(&frame,&args[0],b"sail_int")?;
+        let value = read(&frame,&args[1],b"lbits")?;
+        let effect = render_two(b"(.setZ @0@ @1@)",&index,&value)?;
+        return issue(&mut frame,&effect);
+    }
+    if find(&text,b" = ",0) < text.len() {
+        let parts = captures(&text,b"@0@ = @1@;")?;
+        if parts.len() != 2 { return None; }
+        return assign(&mut frame,&parts[0],&parts[1]);
+    }
+    if find(&text,b"((*(&",0) < text.len() {
+        let args = captures(&text,b"@0@((*(&@1@)), @2@);")?;
+        if args.len() != 3 || !equal(&args[1],&out) { return None; }
+        let i = lookup(&frame,&out)?;
+        if i >= frame.slots.len() || !equal(&frame.slots[i].kind,b"lbits") { return None; }
+        return primitive(&mut frame,&args[0],&out,&args[2]);
+    }
+    let args = captures(&text,b"@0@(&@1@, @2@);")?;
+    if args.len() != 3 || !starts_with(&args[1],b"zghz") || !numeric(&args[1],4) { return None; }
+    primitive(&mut frame,&args[0],&args[1],&args[2])
+}
+
+// A scalar join may initialize exactly one existing caller slot. Branch
+// locals are gone here. A conditional effect remains an explicit branch.
+fn merge_scalar(frame: &mut Frame, cond: &[u8], left: &Frame, right: &Frame) -> Option<()> uses alloc {
+    if left.guards.len() != 0 || right.guards.len() != 0 { return None; }
+    if left.effect.len() > 0 || right.effect.len() > 0 {
+        let a = if left.effect.len() == 0 { copy(b".skip")? } else { copy(&left.effect)? };
+        let b = if right.effect.len() == 0 { copy(b".skip")? } else { copy(&right.effect)? };
+        let action = render_three(b"(.branch @0@ @1@ @2@)",&cond,&a,&b)?;
+        issue(&mut frame,&action)?;
+    }
+    let mut target = frame.slots.len();
+    for i in 0usize..frame.slots.len() {
+        if i >= frame.slots.len() || i >= left.slots.len() || i >= right.slots.len() { return None; }
+        if frame.slots[i].open && frame.slots[i].value.len() == 0 &&
+            (left.slots[i].value.len() > 0 || right.slots[i].value.len() > 0) {
+            if target != frame.slots.len() { return None; }
+            target = i;
+        }
+    }
+    if target >= frame.slots.len() { return None; }
+    let key = copy(&frame.slots[target].key)?;
+    let kind = copy(&frame.slots[target].kind)?;
+    let a = read(&left,&key,&kind)?;
+    let b = read(&right,&key,&kind)?;
+    let joined = if equal(&kind,b"bool") && equal(&a,b"true") {
+        render_two(b"(.either @0@ @1@)",&cond,&b)?
+    } else if equal(&kind,b"bool") && equal(&b,b"false") {
+        render_two(b"(.both @0@ @1@)",&cond,&a)?
+    } else if equal(&kind,b"int64_t") && equal(&cond,b"sve") {
+        render_two(b"(.sve @0@ @1@)",&a,&b)?
+    } else if equal(&kind,b"unit") && equal(&a,b"unit") && equal(&b,b"unit") {
+        copy(b"unit")?
+    } else { return None; };
+    write(&mut frame,&key,&kind,&joined)
+}
+
+fn returned(frame: &Frame, output: &[u8], kind: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if !frame.stopped || frame.effect.len() != 0 { return None; }
+    let value = read(&frame,&output,&kind)?;
+    let computed = render_one(b"(.result @0@)",&value)?;
+    checked(&frame.guards,&computed)
+}
+
+fn merge(frame: &mut Frame, cond: &[u8], left: &Frame, right: &Frame, output: &[u8])
+    -> Option<()> uses alloc
+{
+    if frame.system != left.system || frame.system != right.system { return None; }
+    if left.stopped || right.stopped {
+        let i = lookup(&frame,&output)?;
+        if i >= frame.slots.len() || frame.slots[i].value.len() != 0 { return None; }
+        let a = returned(&left,&output,&frame.slots[i].kind)?;
+        let b = returned(&right,&output,&frame.slots[i].kind)?;
+        let value = render_three(b"(.branch @0@ @1@ @2@)",&cond,&a,&b)?;
+        issue(&mut frame,&value)?;
+        frame.stopped = true;
+    } else {
+        merge_scalar(&mut frame,&cond,&left,&right)?;
+    }
+    for i in 0usize..frame.globals {
+        if i >= frame.slots.len() || i >= left.slots.len() || i >= right.slots.len() { return None; }
+        if left.slots[i].open || right.slots[i].open { frame.slots[i].open = true; }
+    }
+    Some(())
+}
+
+fn end_scope(frame: &mut Frame, keep: usize) -> Option<()> uses alloc {
+    let mut count = frame.slots.len();
+    while count > keep decreases count {
+        if count == 0 || count != frame.slots.len() { return None; }
+        let removed = vec_remove(&mut frame.slots,count-1);
+        count = count-1;
+    }
+    Some(())
+}
+
+// Execute only while consuming the complete normalized token stream.
+// The cursor returned to a caller is immediately after its closing brace.
+fn block(frame: &mut Frame, code: &[u8], start: usize, output: &[u8], depth: usize)
+    -> Option<usize> uses alloc decreases depth
+{
+    if depth == 0 { return None; }
+    let live = frame.slots.len();
+    let mut pos = start;
+    while pos < code.len() decreases code.len()-pos {
+        if code[pos] == 125 {
+            if start > 0 { end_scope(&mut frame,live)?; }
+            return Some(pos+1);
+        }
+        if frame.stopped { return None; }
+        let mut next = pos;
+        if starts_with(&code[pos..code.len()],b"{ ") {
+            if code.len()-pos < 2 { return None; }
+            next = block(&mut frame,&code,pos+2,&output,depth-1)?;
+        } else if starts_with(&code[pos..code.len()],b"if (") {
+            if code.len()-pos < 4 { return None; }
+            let end = find(&code,b") { ",pos+4);
+            if end <= pos+4 || end >= code.len() || code.len()-end < 4 { return None; }
+            let condition = read(&frame,&code[pos+4..end],b"bool")?;
+            let mut left = fork(&frame)?;
+            let split = block(&mut left,&code,end+4,&output,depth-1)?;
+            if split >= code.len() || code.len()-split < 8 ||
+                !starts_with(&code[split..code.len()],b" else { ") { return None; }
+            let mut right = fork(&frame)?;
+            next = block(&mut right,&code,split+8,&output,depth-1)?;
+            merge(&mut frame,&condition,&left,&right,&output)?;
+        } else {
+            let stop = find(&code,b";",pos);
+            if stop <= pos || stop >= code.len() { return None; }
+            statement(&mut frame,&code[pos..stop+1],&output)?;
+            next = stop+1;
+        }
+        if next <= pos || next >= code.len() || code[next] != 32 { return None; }
+        pos = next+1;
+    }
+    None
+}
+
+pub fn evaluate(proc: &Procedure, name: &[u8]) -> Option<Vec<u8>> {
+    if name.len() == 0 || proc.code.len() == 0 { return None; }
+    let mut frame = initialize(&proc,&name)?;
+    let end = block(&mut frame,&proc.code,0,&proc.output,128)?;
+    if end != proc.code.len() { return None; }
+    for i in 0usize..frame.globals {
+        if i >= frame.slots.len() || !frame.slots[i].open { return None; }
+    }
+    let set = equal(&name,b"V_set");
+    if frame.stopped == set || frame.system != (if set { 2usize } else { 0usize }) { return None; }
+    if equal(&name,b"V_read") { return returned(&frame,&proc.output,b"lbits"); }
+    if set || equal(&name,b"X_set") {
+        let computed = read(&frame,&proc.output,b"unit")?;
+    } else {
+        let i = lookup(&frame,&proc.output)?;
+        if i >= frame.slots.len() { return None; }
+        let expected = if equal(&name,b"X_read") { copy(b"sbits")? } else { copy(b"lbits")? };
+        if !equal(&frame.slots[i].kind,&expected) { return None; }
+    }
+    if frame.effect.len() == 0 { return None; }
+    checked(&frame.guards,&frame.effect)
+}

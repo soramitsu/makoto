@@ -280,7 +280,7 @@ def sources(stage, args):
 
 
 def selected(args,plan):
-    import feature_bank
+    import terminal_boot
     from open_operands import abi,dims
     files = {}
     for name,pin in plan["parents"].items():
@@ -294,7 +294,7 @@ def selected(args,plan):
     files["InnerSelected"] = source
     tree = args.packet/"inputs/new/arm-v9.4-a"
     text = "\n".join(read(tree/k,12<<20,h).decode() for k,h in abi.source.pin.arm(tree,"new")[0]["inputs"])
-    names,_,_ = feature_bank.source(text)
+    names,_,_ = terminal_boot.feature_source(text)
     features = json.loads(native("features",source,json.dumps(names)))
     summary = dict(**plan["parents"],enable=plan["enable"],features=features,groups=64,sites=176)
     seal(args,plan["report"],files,{},summary,plan["imports"],plan["negative"])

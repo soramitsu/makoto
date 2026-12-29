@@ -1,0 +1,129 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::bytes::concat;
+use std::json::field;
+use std::json::count;
+use std::json::item;
+use std::json_string::encode;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::at_path;
+use std::source_text::replace_first;
+
+fn change(out: &mut Writer, doc: &[u8], name: &[u8], label: &[u8],
+          before: &[u8], after: &[u8]) -> Option<()> uses alloc {
+    let source = string(&doc,field(&doc,0,&name))?;
+    let edited = replace_first(&source,&before,&after)?;
+    let path = concat(&name,b".lean")?;
+    let file = encode(&path)?;
+    let reason = encode(&label)?;
+    let text = encode(&edited)?;
+    put(&mut out,b"[");
+    put(&mut out,&file);
+    put(&mut out,b",");
+    put(&mut out,&reason);
+    put(&mut out,b",");
+    put(&mut out,&text);
+    put(&mut out,b"],");
+    Some(())
+}
+
+pub fn proof_edits(doc: &[u8], plan: &[u8], log: &[u8]) -> Option<Vec<u8>> {
+    if doc.len() == 0 || plan.len() == 0 || log.len() == 0 { return None; }
+    if count(&doc,0)? != 20 || count(&plan,0)? != 7 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..13usize {
+        let edit = match i {
+            0 => change(&mut out,&doc,b"CaptureReceipt",b"option load",b"offset p 48",b"offset p 56"),
+            1 => change(&mut out,&doc,b"CaptureValidity",b"validity",b"a.month = r.month",b"True"),
+            2 => change(&mut out,&doc,b"CaptureVector",b"growth",b"2*v.cap",b"v.cap"),
+            3 => change(&mut out,&doc,b"CaptureLoop",b"loop",b"cursor+160",b"cursor+152"),
+            4 => change(&mut out,&doc,b"CaptureCapacity",b"capacity",b"1048576",b"1048575"),
+            5 => change(&mut out,&doc,b"CaptureHeap",b"column",b"addr - (b c).toNat",b"addr - (b c).toNat + 1"),
+            6 => change(&mut out,&doc,b"CaptureHeader",b"copy",b"(128,128)",b"(128,160)"),
+            7 => change(&mut out,&doc,b"CaptureFrame",b"capture",b"offset s 472",b"offset s 480"),
+            8 => change(&mut out,&doc,b"CaptureTrait",b"trait",b"offset table 40",b"offset table 32"),
+            9 => change(&mut out,&doc,b"CaptureCode",b"dispatch",b"0xd63f0120",b"0xd63f0100"),
+            10 => change(&mut out,&doc,b"CaptureInput",b"handoff",b"slide+link.method",b"slide+link.resume"),
+            11 => change(&mut out,&doc,b"CaptureDriver",b"refusal",b"report.code = status r",b"True"),
+            12 => change(&mut out,&doc,b"CaptureSafety",b"separation",b"160000000",b"159999999"),
+            _ => None,
+        };
+        edit?;
+    }
+    // These seven controls are also compiled through Lean on the trusted rebuild.
+    for i in 0usize..7usize {
+        let row = item(&plan,0,i);
+        let name = string(&plan,item(&plan,row,0))?;
+        let label = string(&plan,item(&plan,row,2))?;
+        let before = string(&plan,item(&plan,row,3))?;
+        let after = string(&plan,item(&plan,row,4))?;
+        change(&mut out,&doc,&name,&label,&before,&after)?;
+    }
+    let changed = replace_first(&log,b"propext",b"sorryAx")?;
+    let text = encode(&changed)?;
+    put(&mut out,b"[\"CaptureDriver.log\",\"axiom\",");
+    put(&mut out,&text);
+    put(&mut out,b"],[\"SpillImage.olean\",\"parent object\",\"\"]]");
+    finish(out)
+}
+
+fn value(doc: &[u8], path: &[u8]) -> Option<u64> uses alloc {
+    unsigned(&doc,at_path(&doc,0,&path,0)?)
+}
+
+fn directive(out: &mut Writer, label: &[u8], expected: &[u8], index: u64, replacement: u64)
+    uses alloc
+{
+    put(&mut out,b"[\"");
+    put(&mut out,&label);
+    put(&mut out,b"\",\"");
+    put(&mut out,&expected);
+    put(&mut out,b"\",");
+    number(&mut out,index);
+    put(&mut out,b",");
+    number(&mut out,replacement);
+    put(&mut out,b"]");
+}
+
+fn instruction(out: &mut Writer, doc: &[u8], words: usize, start: u64, pc: u64,
+               label: &[u8]) -> Option<()> uses alloc {
+    if pc < start || (pc-start)%4 != 0 { return None; }
+    let i = (pc-start)/4;
+    if i >= 1564 { return None; }
+    let word = unsigned(&doc,item(&doc,words,i as usize))?;
+    if word > 0xffffffff { return None; }
+    put(&mut out,b",");
+    directive(&mut out,&label,b"wrong instruction",i,word^32);
+    Some(())
+}
+
+pub fn image_edits(doc: &[u8]) -> Option<Vec<u8>> {
+    if doc.len() == 0 { return None; }
+    let body = field(&doc,0,b"body");
+    let start = value(&doc,b"[\"main\",\"start\"]")?;
+    let table = value(&doc,b"[\"main\",\"vtable\"]")?;
+    let method = value(&doc,b"[\"vtables\",\"entries\",1,5]")?;
+    if start != 0x100003650 || table != 0x10005c3a0 || count(&doc,body)? != 1564 { return None; }
+    let slot = table+40;
+    let mut out = writer();
+    put(&mut out,b"[");
+    directive(&mut out,b"Rust closure substituted",b"wrong Rust vtable",slot,method);
+    put(&mut out,b",");
+    directive(&mut out,b"missing method rebase",b"wrong Rust vtable fixups",slot,0);
+    put(&mut out,b",");
+    directive(&mut out,b"conflicting binding",b"wrong Rust vtable fixups",slot,0);
+    put(&mut out,b",");
+    directive(&mut out,b"arm order",b"wrong trial order table",0x4a700,1);
+    put(&mut out,b",");
+    directive(&mut out,b"allocator",b"wrong allocator binding",0,0);
+    instruction(&mut out,&doc,body,start,0x100003790,b"allocation size")?;
+    instruction(&mut out,&doc,body,start,0x1000038d8,b"receipt field")?;
+    instruction(&mut out,&doc,body,start,0x1000038fc,b"receipt stride")?;
+    put(&mut out,b"]");
+    finish(out)
+}

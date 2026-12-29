@@ -47,10 +47,10 @@ soundness for arbitrary Core programs remain open.
 
 ## Independent checks
 
-[The literal reader](counter_matrix_syntax.py) consumes every binder,
+[The literal reader](../../../native/s1_counter_matrix/src/syntax.mkt) consumes every binder,
 sequential premise, nested index binder and claim of a statement. It
 checks carrier types, projection and update paths. [The independent
-lowering](counter_matrices.py) starts from only the statement, class and
+lowering](../../../native/s1_counter_matrix/src/lower.mkt) starts from only the statement, class and
 selector. It builds arithmetic comparisons, canonicalizes integral
 coefficients, interns Boolean formulas, propagates truth assignments and
 splits unresolved gates. A false arithmetic atom has coefficients for
@@ -89,12 +89,17 @@ generated input trees, release bytes, the exact receipt stores and
 every output file. It repeats the literal derivations and Python
 controls without invoking Lean. Run from the repository root with
 the existing qualification packets under `target/services-02`. Use
-`--services PATH` for another copy of that directory.
+`--services PATH` for another copy of that directory. Build Kamotsu from
+this checkout and set `KAMOTSU` to that executable. The [native
+driver](../../../native/s1_counter_matrix/README.md) measures three
+historical source blobs from Git to reproduce the producer identities
+in the report. For an exported tree, set `S1_HISTORICAL_SOURCE` to a
+checkout of the recorded revision. The driver never executes these blobs.
 
 ```sh
 e=target/services-02
 d=formal/lean/audit/S1
-python3.12 -OBS "$d/counter_matrices.py" \
+bash "$d/counter_matrices.sh" \
   --archive "$e/qualification-closure-20261222/core-matrices"
 ```
 
@@ -107,7 +112,7 @@ optional `--generated "$work/replay/generated"` selects an equivalent
 fresh inventory in place of the archived one.
 
 ```sh
-python3.12 -OBS "$d/counter_matrices.py" \
+bash "$d/counter_matrices.sh" \
   --lean-bin "$(dirname "$(command -v lean)")" \
   --checked "$work/replay" --out "$work/matrices"
 ```

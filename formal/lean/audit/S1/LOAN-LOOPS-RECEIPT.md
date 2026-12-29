@@ -111,7 +111,7 @@ each list in the borrower section. To compare these Lean files with the
 original source digests using freshly generated inventories, run
 `sh formal/lean/audit/S1/loan_cases/check.sh --rust`.
 
-Use Python 3.12 and Kamotsu from this checkout. Set `prior` to the extracted
+Use Bash and Kamotsu from this checkout. Set `prior` to the extracted
 Sail qualification, `s` to the dispatch qualification's `s1` directory,
 `evidence` to the directory containing the three new reports and
 `work` to an existing scratch directory.
@@ -119,7 +119,7 @@ Sail qualification, `s` to the dispatch qualification's `s1` directory,
 ```sh
 x=formal/lean/audit/S1
 run_loop_receipts() {
-  python3.12 -OBS "$x/loan_loops_receipt.py" \
+  bash "$x/loan_loops_receipt.sh" \
     --bundle "$prior/s1" --dispatch "$s" \
     --loops "$evidence/recognized-loops" --release "$evidence/recognized-release" "$@"
 }

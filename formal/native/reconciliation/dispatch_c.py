@@ -1,19 +1,65 @@
-"""Parse the complete Sail 0.19 dispatch functions in the authenticated translation unit.
+"""Read C dispatch functions and transport independent Sail observations.
 
-There is no input from the Sail clause reader. The common row type describes
-the operations remaining after resolving local copies, labels and branches.
+The C reader consumes only tokens in the authenticated translation unit.
+Both readers expose the same row shape after resolving the C locals,
+labels and branches.
 """
 from collections import Counter
+from dataclasses import dataclass
 from functools import lru_cache
+import json
+from pathlib import Path
 import re
+import sys
 
 if __package__:
-    from . import regenerated_census as census, regenerated_binding as rb
-    from .dispatch_source import Row, check
+    from . import regenerated_tokens as census, regenerated_binding as rb, sail_preflight as pin
 else:
-    import regenerated_census as census
+    import regenerated_tokens as census
     import regenerated_binding as rb
-    from dispatch_source import Row, check
+    import sail_preflight as pin
+
+check = pin.check
+INSTRUCTIONS = ("src/instrs32.sail", "src/instrs64.sail", "src/instrs64_sve.sail",
+                "src/instrs64_sme.sail")
+ENTRIES = ("A64", "A32", "T32", "T16")
+
+
+@dataclass(frozen=True)
+class Row:
+    tag: int
+    need: list       # offset, width, value. Zero width denotes the complete opcode.
+    avoid: list
+    nested: bool     # negated match on a slice of the low five bits
+    invalid: list    # mismatching any single bit raises after writing SEE
+    target: str
+    fields: list
+    location: str
+
+
+def sail(args, inputs):
+    # The standalone T16 receipt carries the same launcher and package.
+    here = Path(__file__).resolve().parent
+    sys.path.insert(0, str(here if (here/"core_binding.py").is_file() else here.parent))
+    try:
+        from core_binding import run_checker
+    finally:
+        sys.path.pop(0)
+    return json.loads(run_checker("reconciliation/dispatch_clauses",args,inputs))
+
+
+def source_rows(rows):
+    return [Row(**{k:list(map(tuple,v)) if isinstance(v,list) else v for k,v in row.items()})
+            for row in rows]
+
+
+def read_source(root):
+    info, _, _ = pin.arm(root,"new")
+    names = [name for name,_ in info["inputs"]]
+    data = [pin.read(root/name,12 << 20,h) for name,h in info["inputs"]]
+    tables, misses, routes = sail(["read"],[json.dumps(names).encode(),*data])
+    return ({g:source_rows(rows) for g,rows in tables.items()},misses,
+            {g:[(list(map(tuple,tests)),name) for tests,name in rows] for g,rows in routes.items()})
 
 
 @lru_cache(maxsize=512)

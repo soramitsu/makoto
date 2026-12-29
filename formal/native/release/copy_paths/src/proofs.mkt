@@ -29,14 +29,16 @@ fn label(out: &mut Writer, positive: bool) uses alloc {
     else { put(&mut out, b"zero"); }
 }
 
-fn binders(out: &mut Writer, d: &[u8], row: usize, slots: bool, positive: bool) -> Option<()> uses alloc {
+fn binders(out: &mut Writer, d: &[u8], row: usize, slots: bool, positive: bool, bulk_name: &[u8]) -> Option<()> uses alloc {
     put(&mut out, b"theorem ");
-    label(&mut out, positive);
+    if bulk_name.len() == 0 { label(&mut out, positive); }
+    else { put(&mut out, &bulk_name); }
     if slots {
         put(&mut out, b"Slot (m : Nat → UInt8) (out outLen atByte src srcLen n top i : Nat)\n");
         put(&mut out, b"    (validOut : out+outLen < W) (validSrc : src+srcLen < W)\n");
     } else {
-        put(&mut out, b"Returns (out outLen atByte src srcLen n : Nat)\n");
+        if bulk_name.len() == 0 { put(&mut out, b"Returns"); }
+        put(&mut out, b" (out outLen atByte src srcLen n : Nat)\n");
         put(&mut out, b"    (validOut : out + outLen < W) (validSrc : src + srcLen < W)\n");
     }
     put(&mut out, b"    (within : atByte ≤ outLen) (fits : n ≤ outLen-atByte) (reads : n ≤ srcLen)\n");
@@ -260,7 +262,7 @@ pub fn paths(d: &[u8], row: usize, code: &[u8], candidate: &[u8], template: &[u8
         let goals = unsigned(&d, item(&d, pos, 1))?;
         let steps = mark(&d, item(&d, pos, 2), code.len()/4, false, &mut seen)?;
         costs[j] = steps;
-        binders(&mut out, &d, pos, slots, j == 1)?;
+        binders(&mut out, &d, pos, slots, j == 1, b"")?;
         if slots { slot(&mut out, &d, pos, j == 1, goals)?; }
         else { returns(&mut out, &d, pos, j == 1, steps, goals, pc, pc+code.len() as u64)?; }
     }
@@ -323,4 +325,26 @@ pub fn assignment(d: &[u8], row: usize, code: &[u8], template: &[u8]) -> Option<
     locations(&mut data, &code, pc, &seen, LIVE)?;
     put(&mut data, b"}");
     Some(Proof { source: source, report: finish(data)? })
+}
+
+pub fn bulk_theorem(doc: &[u8], text: bool, positive: bool) -> Option<Vec<u8>> {
+    if doc.len() == 0 || count(&doc, 0)? != 3 { return None; }
+    let mut out = writer();
+    let name = if text {
+        if positive { b"bulk_1_1" } else { b"bulk_1_0" }
+    } else {
+        if positive { b"bulk_0_1" } else { b"bulk_0_0" }
+    };
+    binders(&mut out, &doc, 0, false, positive, &name)?;
+    let goals = array_offsets(&doc, item(&doc, 0, 1))?;
+    if goals.len() == 0 || goals.len() > 2048 { return None; }
+    put(&mut out, b"  ");
+    for i in 0usize..goals.len() {
+        if i >= goals.len() { return None; }
+        if i > 0 { put(&mut out, b" ∧ "); }
+        let goal = string(&doc, goals[i])?;
+        put(&mut out, &goal);
+    }
+    put(&mut out, b" := by\n  dsimp [wadd,wsub,W] at *\n  repeat' first | omega | split");
+    finish(out)
 }

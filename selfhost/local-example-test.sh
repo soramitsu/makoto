@@ -83,4 +83,40 @@ reject 's/=> \[3u8; 2\]/=> src/'
 reject 's/== false;/== 0;/'
 reject 's/length(text: \&\[u8\])/length(text: \&mut [u8])/'
 reject 's/ensures result == text.len()//'
-echo 'Local examples passed six proposals, four traps and 16 refusals.'
+
+# A root can have its own examples before and after main. A module of
+# the same program may define an unrelated item with the same name.
+cat > "$work/main.mkt" <<'MKT'
+mod other;
+fn controls() -> bool { true }
+example controls() admits true;
+fn read(x: usize) -> usize ensures result == x { x }
+example read(19) admits 19;
+fn main() {}
+example read(20) forbids 21;
+#file other
+fn read(x: usize) -> usize ensures result == 0 { 0 }
+example read(19) admits 0;
+MKT
+for tool in "$seed" "$checked"; do
+    build "$tool" "$work/main.mkt"
+    [ "$(grep -c '^m_bool admitted=1;' "$work/test.c")" -eq 4 ] || fail 'root proposal count'
+    "$work/test"
+done
+trap_bad 's/read(19) admits 19/read(19) forbids 19/'
+trap_bad 's/read(20) forbids 21/read(20) admits 21/'
+reject 's/controls() admits true/controls() admits 1/'
+reject 's/controls() admits true/controls(1) admits true/'
+reject 's/controls() admits true/controls() forbids true/'
+reject 's/example controls()/example unknown()/'
+reject 's/example controls()/example read(1)/'
+reject 's/example read(19) admits 19;/example read(x) admits 19;/'
+reject 's/example read(19) admits 19;/example read(19) admits 19/'
+
+sed -e '/^mod /d' -e '/^#file/,$d' "$work/main.mkt" > "$work/standalone.mkt"
+for tool in "$seed" "$checked"; do
+    build "$tool" "$work/standalone.mkt"
+    [ "$(grep -c '^m_bool admitted=1;' "$work/test.c")" -eq 3 ] || fail 'single-file count'
+    "$work/test"
+done
+echo 'Local module and root examples passed proposal counts, inverted proposals and refusals.'

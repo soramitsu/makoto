@@ -1,0 +1,204 @@
+use storage::read;
+use storage::write;
+use storage::sorted;
+use storage::document;
+use storage::digest;
+use std::bytes::equal;
+use std::bytes::concat;
+use std::json::field;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::json_object::index;
+use std::json_object::get;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+
+fn module(fields: &mut Vec<u8>, here: &[u8], name: &[u8]) -> Option<()> uses fs,alloc {
+    let id = std::byte_fields::identifier(&name,0)?;
+    if id.start != 0 || id.end != name.len() { return None; }
+    let file = concat(&name,b".lean")?;
+    let text = read(&here,&file)?;
+    add(&mut fields,&name,&text,true)
+}
+
+fn listed(fields: &mut Vec<u8>, plan: &[u8], here: &[u8], key: &[u8]) -> Option<()> uses alloc,fs {
+    let names = array_offsets(&plan,field(&plan,0,&key))?;
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let name = string(&plan,names[i])?;
+        module(&mut fields,&here,&name)?;
+    }
+    Some(())
+}
+
+fn disjoint(first: &[u8], second: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let result_doc = std::json_edit::overlay(&first,&second)?;
+    let total = std::json::count(&result_doc,0)?;
+    let added = std::json::count(&second,0)?;
+    if total < added || total-added != std::json::count(&first,0)? || result_doc.len() < 2 { return None; }
+    Some(result_doc)
+}
+
+fn endpoints(plan: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let names = array_offsets(&plan,field(&plan,0,b"endpoints"))?;
+    if names.len() == 0 { return None; }
+    let mut out = writer();
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let name = string(&plan,names[i])?;
+        put(&mut out,&name);
+        put(&mut out,b"\n");
+    }
+    finish(out)
+}
+
+fn ownership(plan: &[u8], here: &[u8], folder: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let mut fields: Vec<u8> = vec_new();
+    listed(&mut fields,&plan,&here,b"proofs")?;
+    let provided = sorted(&fields)?;
+    let generated = document(&folder,b"generated")?;
+    let combined = disjoint(&provided,&generated)?;
+    let ordered = std::json_order::sorted_utf8(&combined)?;
+    let actual = std::json_value::member_offsets(&ordered,0)?;
+    let expected = array_offsets(&plan,field(&plan,0,b"modules"))?;
+    if actual.len() != expected.len() { return None; }
+    for i in 0usize..expected.len() {
+        if i >= actual.len() || i >= expected.len() { return None; }
+        let name = string(&ordered,actual[i].key)?;
+        let wanted = string(&plan,expected[i])?;
+        if !equal(&name,&wanted) { return None; }
+    }
+    let mut supporting: Vec<u8> = vec_new();
+    listed(&mut supporting,&plan,&here,b"linear")?;
+    let linear = sorted(&supporting)?;
+    disjoint(&ordered,&linear)
+}
+
+pub fn assemble(plan: &[u8], here: &[u8], pool: &[u8], folder: &[u8]) -> Option<Vec<u8>> {
+    let root = string(&plan,field(&plan,0,b"root"))?;
+    let mut fields: Vec<u8> = vec_new();
+    if equal(&root,b"Unified") {
+        module(&mut fields,&here,b"CounterMatrices")?;
+        module(&mut fields,&here,b"CounterMatrixSource")?;
+        module(&mut fields,&here,b"CounterMatrixPacket")?;
+    }
+    let checked_proof = if field(&plan,0,b"proofs") < plan.len() {
+        ownership(&plan,&here,&folder)?
+    } else {
+        listed(&mut fields,&plan,&here,b"modules")?;
+        sorted(&fields)?
+    };
+    let roots = if equal(&root,b"CounterGoalPacket") {
+        concat(&root,b"\nMakoto.V2\nMakoto.Proof.Termination\n")?
+    } else if field(&plan,0,b"endpoints") < plan.len() {
+        endpoints(&plan)?
+    } else { concat(&root,b"\n")? };
+    let full = disjoint(&pool,&checked_proof)?;
+    if full.len() < 2 { return None; }
+    write(&folder,b"roots",&roots)?;
+    write(&folder,b"proof",&checked_proof)?;
+    Some(full)
+}
+
+pub fn partition(folder: &[u8]) -> Option<Vec<u8>> {
+    if folder.len() == 0 { return None; }
+    let doc = read(&folder,b"all")?;
+    let full = index(&doc,0)?;
+    let checked_proof = read(&folder,b"proof")?;
+    let additions = index(&checked_proof,0)?;
+    let names = read(&folder,b"closure")?;
+    let mut pos = 0usize;
+    let mut seen = std::byte_pool::pool();
+    let mut parents: Vec<u8> = vec_new();
+    let mut included = 0usize;
+    while pos < names.len() decreases names.len()-pos {
+        let s = std::byte_fields::line(&names,pos)?;
+        if s.start >= s.end || s.end > names.len() || s.next <= pos || s.next > names.len() { return None; }
+        let key = std::bytes::copy(&names[s.start..s.end])?;
+        let before = std::byte_pool::size(&seen);
+        let uid = std::byte_pool::intern(&mut seen,&key);
+        if uid? != before { return None; }
+        let at = get(&full,&key)?;
+        match get(&additions,&key) {
+            Some(_) => {
+                if included == usize::MAX { return None; }
+                included += 1;
+            },
+            None => { add_value(&mut parents,&key,&doc,at)?; },
+        }
+        pos = s.next;
+    }
+    if included != additions.keys.len() { return None; }
+    if field(&checked_proof,0,b"OpenLoans") < checked_proof.len() &&
+       std::byte_pool::size(&seen) != full.keys.len() { return None; }
+    let prior = sorted(&parents)?;
+    write(&folder,b"prior",&prior)?;
+    let mut w = writer();
+    let count = std::json::count(&prior,0)?;
+    number(&mut w,count as u64);
+    put(&mut w,b" ");
+    number(&mut w,included as u64);
+    finish(w)
+}
+
+fn source_hash(fields: &mut Vec<u8>, folder: &[u8], key: &[u8], file: &[u8]) -> Option<()> uses fs,alloc {
+    let bytes = read(&folder,&file)?;
+    digest(&mut fields,&key,&bytes)
+}
+
+fn historical(fields: &mut Vec<u8>, folder: &[u8], key: &[u8], file: &[u8], expected: &[u8])
+    -> Option<()> uses fs,alloc {
+    let bytes = read(&folder,&file)?;
+    let measured = std::sha256::hex(&bytes);
+    if !equal(&measured,&expected) { return None; }
+    add(&mut fields,&key,&measured,true)
+}
+
+pub fn inputs(folder: &[u8], parent: &[u8], is_goal: bool) -> Option<Vec<u8>> {
+    if parent.len() != 64 { return None; }
+    let imports = document(&folder,b"imports")?;
+    let checked_proof = document(&folder,b"proof-digests")?;
+    let mut info: Vec<u8> = vec_new();
+    let mut scripts: Vec<u8> = vec_new();
+    source_hash(&mut scripts,&folder,b"audit",b"audit")?;
+    source_hash(&mut scripts,&folder,b"scan",b"scan")?;
+    if is_goal {
+        add(&mut info,b"counters",&parent,true)?;
+        source_hash(&mut scripts,&folder,b"CounterGoalEmit.lean",b"CounterGoalEmit.lean")?;
+        source_hash(&mut scripts,&folder,b"CounterGoalReplay.lean",b"CounterGoalReplay.lean")?;
+        historical(&mut scripts,&folder,b"counter_matrices.py",b"counter_matrices.py",
+            b"f2f79c8a1d7eaebf1a07cd7edbae1b359bc9ab8a10572fc10718800954c2c05f")?;
+        historical(&mut scripts,&folder,b"counter_matrix_syntax.py",b"counter_matrix_syntax.py",
+            b"0ec0e6eeefabe2dbe1a9ca8cf5210eb3ea8d1eff08fa703ffd5401c88e75d22c")?;
+    } else {
+        add(&mut info,b"aggregate",&parent,true)?;
+        source_hash(&mut scripts,&folder,b"vm",b"CounterVM.lean")?;
+        historical(&mut scripts,&folder,b"reader",b"counter_inputs.py",
+            b"f036ca4a7ba67e7b0a4a2a537956a460743d5d42ff1392e71f5095c0d4346ea7")?;
+        let captured = read(&folder,b"capture.json")?;
+        add_value(&mut info,b"cases",&captured,field(&captured,0,b"hashes"))?;
+    }
+    let values = sorted(&scripts)?;
+    add(&mut info,b"scripts",&values,false)?;
+    add(&mut info,b"imports",&imports,false)?;
+    add(&mut info,b"proof",&checked_proof,false)?;
+    sorted(&info)
+}
+
+pub fn vm_imports(folder: &[u8], checked: &[u8]) -> Option<()> {
+    if checked.len() == 0 { return None; }
+    let list = read(&folder,b"vm-imports")?;
+    let mut pos = 0usize;
+    while pos < list.len() decreases list.len()-pos {
+        let name = std::byte_fields::line(&list,pos)?;
+        if name.start >= name.end || name.end > list.len() ||
+            name.next <= pos || name.next > list.len() { return None; }
+        if field(&checked,0,&list[name.start..name.end]) >= checked.len() { return None; }
+        pos = name.next;
+    }
+    Some(())
+}

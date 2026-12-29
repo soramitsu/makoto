@@ -591,7 +591,8 @@ fn tuple_argument(s: &[u8], defs: &[u8], ctx: &[u64], p: usize, arg: &mut [u64; 
         let tail: usize = word(&s, key);
         if !starts(&s, tail, b" := ") || end != start + 2 { return 0; }
         let token: usize = tail + 4;
-        let after: usize = word(&s, token);
+        let mut after: usize = word(&s, token);
+        if ctx[319] == 1 && after == token { after = scalar(&s, token); }
         if after <= token || after >= start || start - after != 1 || s[after] != 32 { return 0; }
         let kind: usize = ctx[owner + 1] as usize;
         if kind > 268 { return 0; }
@@ -932,6 +933,7 @@ fn tuple_projection(s: &[u8], defs: &[u8], predicates: bool, arrays: bool, updat
     if !tuple_types(&defs, &mut ctx, arrays) { return false; }
     // Type entries end before 318. Bindings start at 320.
     if updates { ctx[318] = 1; }
+    if updates && !predicates { ctx[319] = 1; }
     let mut p: usize = 0;
     while p < s.len()
         decreases s.len() - p
@@ -1273,4 +1275,87 @@ pub fn project_buffers(s: &[u8], defs: &[u8], out: &mut Vec<u8>) -> bool {
     }
     if !payload_constraint(&s, &ty, &tags, p, s.len(), &mut plain) { return false; }
     return tuple_projection(&plain, &defs, false, true, false, &mut out);
+}
+
+// The record profile accepts exactly one product of two integers.
+// Reconstruct the entire declaration, including its unique default value,
+// from the names parsed by the tuple projector. There are no axioms,
+// equations or additional definitions in this grammar.
+fn product_declaration(name: &[u8], a: &[u8], b: &[u8], dst: &mut Vec<u8>) -> bool uses alloc {
+    return append_bytes(&mut dst, b"import Makoto.Prelude\nimport Makoto.Proof.Termination\n\nnamespace MakotoPkg\nnoncomputable section\n\nstructure ")
+        && append_bytes(&mut dst, &name) && append_bytes(&mut dst, b" where\n  ")
+        && append_bytes(&mut dst, &a) && append_bytes(&mut dst, b" : Int\n  ")
+        && append_bytes(&mut dst, &b) && append_bytes(&mut dst, b" : Int\nderiving DecidableEq\ninstance : Inhabited MakotoPkg.")
+        && append_bytes(&mut dst, &name) && append_bytes(&mut dst, b" :=\n  \xe2\x9f\xa8({ ")
+        && append_bytes(&mut dst, &a) && append_bytes(&mut dst, b" := (0 : Int), ")
+        && append_bytes(&mut dst, &b) && append_bytes(&mut dst, b" := (0 : Int) } : MakotoPkg.")
+        && append_bytes(&mut dst, &name) && append_bytes(&mut dst, b")\xe2\x9f\xa9\n\nend\nend MakotoPkg\n");
+}
+
+pub fn library_record_defs(defs: &[u8]) -> bool {
+    if defs.len() == 0 || defs.len() > 4096 { return false; }
+    let mut ctx: [u64; 512] = [0; 512];
+    let parsed = tuple_types(&defs, &mut ctx, false);
+    if !parsed || ctx[0] != 40 || ctx[4] != 9 || ctx[6] != 1 || ctx[8] != 1 { return false; }
+    let name = ctx[2] as usize;
+    let end = ctx[3] as usize;
+    let a = ctx[5] as usize;
+    let b = ctx[7] as usize;
+    if name >= end || end > defs.len() || a >= b || b >= defs.len() { return false; }
+    let module = word(&defs, name);
+    let x = word(&defs, a);
+    let y = word(&defs, b);
+    if module <= name + 2 || end <= module + 3 || x <= a + 2 || y <= b + 2
+        || bytes_equal(&defs[a..x], &defs[b..y]) { return false; }
+    let mut expected: Vec<u8> = vec_new();
+    let built = product_declaration(&defs[name..end], &defs[a..x], &defs[b..y], &mut expected);
+    return built && bytes_equal(&expected, &defs);
+}
+
+// Forget whole antecedents involving opaque bit operations. The resulting
+// stronger obligation must replay on the remaining hypotheses alone.
+// Keep binder order, the final conclusion and all other terms verbatim.
+fn product_context(s: &[u8], dst: &mut Vec<u8>) -> bool uses alloc {
+    if s.len() < 4 || s.len() > 262143 { return false; }
+    if !starts(&s, 0, b"\xe2\x88\x80 ") { return append_bytes(&mut dst, &s); }
+    let mut p: usize = 3;
+    while p < s.len() && starts(&s, p, b" (")
+        decreases s.len() - p
+    {
+        let end = group(&s, p + 1);
+        if end <= p { return false; }
+        p = end;
+    }
+    if !starts(&s, p, b",\n  ") { return false; }
+    p += 4;
+    if !append_bytes(&mut dst, &s[0..p]) { return false; }
+    while p < s.len() && starts(&s, p, b"(h")
+        decreases s.len() - p
+    {
+        let end = group(&s, p);
+        let name = word(&s, p + 1);
+        if end <= p || end <= name || !starts(&s, name, b" : ") || !starts(&s, end, b" \xe2\x86\x92\n  ") { return false; }
+        let mut skip = false;
+        let mut k = name;
+        while k < end
+            decreases end - k
+        {
+            if starts(&s, k, b"(Makoto.bxor ") || starts(&s, k, b"(Makoto.band ") { skip = true; }
+            k += 1;
+        }
+        if skip {
+            if !append_bytes(&mut dst, &s[p..name]) || !append_bytes(&mut dst, b" : (0 : Int) = (0 : Int))") { return false; }
+        } else if !append_bytes(&mut dst, &s[p..end]) { return false; }
+        if !append_bytes(&mut dst, &s[end..end+7]) { return false; }
+        p = end + 7;
+    }
+    return p < s.len() && append_bytes(&mut dst, &s[p..s.len()]);
+}
+
+pub fn library_record_projection(s: &[u8], defs: &[u8], dst: &mut Vec<u8>) -> bool {
+    if s.len() == 0 || dst.len() != 0 || !library_record_defs(&defs) { return false; }
+    let mut plain: Vec<u8> = vec_new();
+    let ready = tuple_projection(&s, &defs, false, false, true, &mut plain);
+    if !ready { return false; }
+    return product_context(&plain, &mut dst);
 }

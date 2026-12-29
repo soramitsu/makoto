@@ -44,7 +44,7 @@ python3.12 -OB "$d/decode_bodies.py" --bundle "$bundle/trajectory.json" \
   --bodies "$bundle/bodies.json" --effects "$bundle/effects.json" \
   --lean-bin "$LEAN_BIN" --jobs 3
 LEAN_BIN="$LEAN_BIN" MAKOTO_TEST_CORRESPONDENCE="$bundle" \
-  python3.12 -OB "$d/decode_tests.py" -v
+  python3.12 -OB "$d/decode_bodies.py" --reader-controls
 ```
 
 The first command authenticates all source bytes before compilation.
@@ -115,6 +115,28 @@ A separate comparison of six positional inputs per decoder matched
 for this comparison. These tests run independently of the 971-site retail
 trajectory. Reproduce the retail checks with the authenticated inputs above.
 
+## Local condition checks
+
+Run `sh formal/native/reconciliation/condition_programs/test.sh` with
+`jq`, `shasum` and Kamotsu built from this checkout. The synthetic
+trees exercise the exported step lists, Lean rendering, local type
+checks and label substitutions. The test rejects 39 storage type
+changes and 16 structural edits.
+
+The [condition reader](condition_programs/src/main.mkt) selects both
+`ConditionHolds` definitions from authenticated inputs, applies the
+[six source edits](condition_programs/edits.json) and normalizes the
+definitions for the [shared parser](decode_syntax.py). It then projects
+the original and changed trees into Lean. The execution audit uses the
+same reader to rename the 39 locals and two labels of its later model
+before independently checking the correspondence.
+
+During the port, both Lean exports for the pinned model matched the
+original bytes. Lean 4.30 rechecked the two programs on all 256 inputs
+and the six disagreement witnesses. The comparison also covered 78
+declaration substitutions and omissions, 200 changed jump targets and
+46 return expressions. These checks use the model in isolation.
+
 ## Local term checks
 
 Run `sh formal/native/reconciliation/effect_terms/test.sh` with
@@ -169,7 +191,7 @@ or a clause with an unmodeled guard.
    [flag-test proof](ConditionSites.lean) replace the manual computations
    at the corresponding operations. [ConditionProof](ConditionProof.lean)
    checks all 256 inputs to each extracted decision program. The
-   [reader](condition_body.py) exports 28 Sail steps and 142 C steps
+   [reader](condition_programs/src/main.mkt) exports 28 Sail steps and 142 C steps
    including forward jumps. Six deliberately changed programs produce
    kernel-checked disagreements.
 4. The [execution reader](execute_bodies.py) compares 35 pairs of
@@ -209,7 +231,7 @@ paired and split memory paths agree on both totals. The count omits
 instruction fetch and internal accesses by helpers. It does not by
 itself identify the addresses or transferred values.
 
-The [condition reader](condition_body.py) checks all 39 local C types
+The [Makoto condition reader](condition_programs/src/main.mkt) checks all 39 local C types
 before projecting the declarations into the untyped instruction list.
 For example, changing the selector `zgaz33220` to `bool` would turn case
 2 into case 1. With flags 8 and condition 4 that changes the result.
@@ -225,9 +247,10 @@ incomplete schedules, missing requests and ineffective edits.
 They include stale tuple reads, swapped bit masks, an omitted rounding
 assignment, altered signed offsets, wrong flag registers, a shift by
 64, changed branch destinations, carry inputs and SIMD predicates.
-The [portable tests](decode_tests.py) cover changed bundles, overlapping
+The [portable tests](reader_checks/README.md) cover changed bundles, overlapping
 guards, failed returns, missing fields, malformed files and three false
-Lean claims.
+Lean claims. Run `sh "$d/reader_checks/test.sh"` for the synthetic
+observations without Lean or the archive.
 
 ## Limits and first open cases
 

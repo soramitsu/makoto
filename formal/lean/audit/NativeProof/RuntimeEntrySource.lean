@@ -1,4 +1,4 @@
--- Generated from the production invocation by runtime_entry.py.
+-- Generated from the production invocation by runtime_entry.sh.
 namespace NativeProof.RuntimeEntry
 
 def maxSteps : Nat := 10000000

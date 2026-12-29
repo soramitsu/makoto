@@ -1,0 +1,317 @@
+use modes::Environment;
+use modes::environment;
+use modes::body;
+use std::bit_fields::relative;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::byte_writer::take;
+use std::byte_writer::put_json;
+use std::bytes::equal;
+use std::bytes::copy;
+use std::decimal::digits;
+use std::json::field;
+use std::json::item;
+use std::json_string::encode;
+use std::json_value::array_offsets;
+use std::json_value::boolean;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::little_endian::load32;
+use std::template::render;
+use std::template::render_one;
+use std::template::render_two;
+
+struct Targets {
+    prefix: u64, utf: u64, fixture: u64, base: u64,
+}
+
+fn targets(d: &[u8], functions: &[usize]) -> Option<Targets> uses alloc {
+    let mut out = Targets {prefix:0,utf:0,fixture:0,base:0};
+    for i in 0usize..functions.len() {
+        if i >= functions.len() { return None; }
+        let row = functions[i];
+        let pc = unsigned(&d,item(&d,row,1))?;
+        let name = string(&d,item(&d,row,3))?;
+        if pc > 0xffffffff || pc%4 != 0 { return None; }
+        if equal(&name,b"payload::get_prefix") { out.prefix = pc; }
+        if equal(&name,b"simdutf8::valid_utf8") { out.utf = pc; }
+        if equal(&name,b"collections::empty_and_multi_element_sequences") {
+            out.fixture = unsigned(&d,item(&d,row,0))?;
+            out.base = pc;
+        }
+    }
+    if out.prefix == 0 || out.utf == 0 || out.base == 0 { return None; }
+    Some(out)
+}
+
+struct Sites {
+    pc: [u64;19], owners: [usize;19], crossing: [bool;19], count: usize, utf_index: usize,
+}
+
+fn include(s: &mut Sites, pc: u64) -> Option<()> {
+    if pc == 0 || pc%4 != 0 || pc > 0xffffffff { return None; }
+    for i in 0usize..s.count {
+        if i >= 18 { return None; }
+        if s.pc[i] == pc { return Some(()); }
+    }
+    let i = s.count;
+    if i >= 18 { return None; }
+    s.pc[i] = pc;
+    s.count = i+1;
+    Some(())
+}
+
+// The original reader loan suite separates closed fixture sites from
+// the public reader sites. Both sets must agree with the linked bodies.
+fn inventory(d: &[u8], t: &Targets, missing: usize) -> Option<Sites> uses alloc {
+    let rows = array_offsets(&d,field(&d,0,b"sites"))?;
+    let extras = array_offsets(&d,field(&d,0,b"excluded_fixture_sites"))?;
+    let mut s = Sites {pc:[0u64;19],owners:[missing;19],crossing:[false;19],count:0,utf_index:0};
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        let name = string(&d,field(&d,row,b"callee"))?;
+        if equal(&name,b"payload::get_prefix") {
+            if unsigned(&d,field(&d,row,b"target"))? != t.prefix { return None; }
+            let pc = unsigned(&d,field(&d,row,b"address"))?;
+            include(&mut s,pc)?;
+        }
+        if equal(&name,b"simdutf8::valid_utf8") {
+            let caller = string(&d,field(&d,row,b"caller"))?;
+            if !equal(&caller,b"payload::read_string") || s.pc[18] != 0 ||
+               unsigned(&d,field(&d,row,b"target"))? != t.utf { return None; }
+            s.pc[18] = unsigned(&d,field(&d,row,b"address"))?;
+            s.utf_index = i;
+        }
+    }
+    for i in 0usize..extras.len() {
+        if i >= extras.len() { return None; }
+        let name = string(&d,field(&d,extras[i],b"caller"))?;
+        if equal(&name,b"collections::empty_and_multi_element_sequences") {
+            let pc = unsigned(&d,field(&d,extras[i],b"address"))?;
+            include(&mut s,pc)?;
+        }
+    }
+    if s.pc[18] == 0 || s.count != 18 { return None; }
+    Some(s)
+}
+
+fn slot(s: &Sites, pc: u64) -> Option<usize> {
+    for i in 0usize..18usize {
+        if i >= 18 { return None; }
+        if s.pc[i] == pc { return Some(i); }
+    }
+    None
+}
+
+struct Declarations {
+    bodies: Writer, live: Writer, use_mode: Writer,
+}
+
+fn emit(out: &mut Declarations, pc: u64, fid: u64) -> Option<()> uses alloc {
+    let at = digits(pc)?;
+    let id = digits(fid)?;
+    let statement = render_two(b"theorem site@0@ {regs} (h : Reached env body@1@ @0@ regs) : canonical (regs 3) = true := reachedFacts checked@1@ h 3 (by decide +kernel)\n",&at,&id)?;
+    let clause = render_two(b"  | @0@ => ∃ regs, Reached env body@1@ @0@ regs ∧ w.mode = regs 3\n",&at,&id)?;
+    let use_mode = render_one(b"  · obtain ⟨regs,reach,mode⟩ := live\n    exact fun _ => mode.symm ▸ site@0@ reach\n",&at)?;
+    put(&mut out.bodies,&statement);
+    put(&mut out.live,&clause);
+    put(&mut out.use_mode,&use_mode);
+    Some(())
+}
+
+fn scan(out: &mut Declarations, s: &mut Sites, d: &[u8], row: usize, code: &[u8],
+        env: &Environment, t: &Targets) -> Option<()> uses alloc {
+    let fid = unsigned(&d,item(&d,row,0))?;
+    let start = unsigned(&d,item(&d,row,1))?;
+    let name = string(&d,item(&d,row,3))?;
+    let typed = boolean(&d,item(&d,row,4))?;
+    if start > 0xffffffff || code.len()%4 != 0 || code.len() > 67108864 { return None; }
+    if start == t.base && (code.len() < 68 || load32(&code,64) != 0x52800023) { return None; }
+    let mut sites: Vec<u64> = vec_new();
+    for i in 0usize..(code.len()/4) {
+        if i >= 16777216 { return None; }
+        let w = load32(&code,4*i) as u64;
+        if w >> 26 == 5 || w >> 26 == 37 {
+            let pc = start+4*(i as u64);
+            let target = relative(pc,w%67108864,26,2)?;
+            if target == t.prefix {
+                let key = slot(&s,pc)?;
+                if key >= 18 || s.owners[key] != d.len() { return None; }
+                s.owners[key] = row;
+                let room = vec_try_reserve(&mut sites,1);
+                if !room { return None; }
+                vec_push(&mut sites,pc);
+            }
+            if pc == s.pc[18] {
+                if target != t.utf || !equal(&name,b"payload::read_string") || s.owners[18] != d.len() { return None; }
+                s.owners[18] = row;
+            }
+        }
+    }
+    if sites.len() > 0 {
+        let source = body(&env,&code,start,fid,&sites,&name,typed)?;
+        put(&mut out.bodies,&source);
+        for i in 0usize..sites.len() {
+            if i >= sites.len() { return None; }
+            emit(&mut out,sites[i],fid)?;
+            if i+1 == sites.len() && equal(&name,b"collections::next_entry") {
+                let key = slot(&s,sites[i])?;
+                if key >= 18 { return None; }
+                s.crossing[key] = true;
+            }
+        }
+    }
+    Some(())
+}
+
+fn natural_list(out: &mut Writer, values: &[u64]) uses alloc {
+    put(&mut out,b"#[");
+    for i in 0usize..values.len() {
+        if i > 0 { put(&mut out,b","); }
+        number(&mut out,values[i]);
+    }
+    put(&mut out,b"]");
+}
+
+fn environment_text(env: &Environment) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    natural_list(&mut out,&env.starts);
+    put(&mut out,b", ");
+    natural_list(&mut out,&env.imports);
+    put(&mut out,b", ");
+    natural_list(&mut out,&env.stops);
+    put(&mut out,b", ");
+    natural_list(&mut out,&env.probes);
+    finish(out)
+}
+
+struct Ordered {
+    mode_list: Writer, callers: Writer, report: Writer,
+}
+
+fn record(out: &mut Ordered, d: &[u8], s: &Sites, t: &Targets, key: usize, first: bool)
+    -> Option<()> uses alloc
+{
+    if key >= 19 { return None; }
+    let row = s.owners[key];
+    if row >= d.len() { return None; }
+    let caller = item(&d,row,3);
+    let name = string(&d,caller)?;
+    let start = unsigned(&d,item(&d,row,1))?;
+    let id = unsigned(&d,item(&d,row,0))?;
+    let pc = s.pc[key];
+    put(&mut out.callers,b"  | ");
+    number(&mut out.callers,pc);
+    put(&mut out.callers,b" => some body");
+    number(&mut out.callers,id);
+    put(&mut out.callers,b"\n");
+    if key == 18 { return Some(()); }
+    if !first {
+        put(&mut out.mode_list,b",");
+        put(&mut out.report,b",");
+    }
+    number(&mut out.mode_list,pc);
+    put(&mut out.report,b"{\"site\":");
+    number(&mut out.report,pc);
+    put(&mut out.report,b",\"target\":");
+    number(&mut out.report,t.prefix);
+    put(&mut out.report,b",\"caller\":");
+    put_json(&mut out.report,&d,caller)?;
+    put(&mut out.report,b",\"entry\":");
+    number(&mut out.report,start);
+    put(&mut out.report,b",\"typed_input_registers\":[");
+    if equal(&name,b"payload::get_span") { put(&mut out.report,b"3"); }
+    put(&mut out.report,b"],\"native_domain_theorem\":\"site");
+    number(&mut out.report,pc);
+    put(&mut out.report,b"\",\"callee_save_crossing\":");
+    if s.crossing[key] { put(&mut out.report,b"true}"); }
+    else { put(&mut out.report,b"false}"); }
+    Some(())
+}
+
+// Keep the clauses in Core order, sorting the membership list and
+// the receipt rows by site address. The UTF handoff has no W3 demand.
+fn ordered(d: &[u8], s: &Sites, t: &Targets) -> Option<Ordered> uses alloc {
+    let mut out = Ordered {mode_list:writer(),callers:writer(),report:writer()};
+    put(&mut out.mode_list,b"[");
+    put(&mut out.report,b"[");
+    let mut previous = 0u64;
+    let mut first = true;
+    for n in 0usize..19usize {
+        let mut best = u64::MAX;
+        let mut key = 19usize;
+        for i in 0usize..19usize {
+            if i >= 19 { return None; }
+            let pc = s.pc[i];
+            if pc > previous && pc < best {
+                best = pc;
+                key = i;
+            }
+        }
+        if key >= 19 { return None; }
+        record(&mut out,&d,&s,&t,key,first)?;
+        if key < 18 { first = false; }
+        previous = best;
+    }
+    put(&mut out.mode_list,b"]");
+    put(&mut out.report,b"]");
+    Some(out)
+}
+
+fn render_claim(d: &[u8], env: &Environment, t: &Targets, s: &Sites,
+                out: &mut Declarations, base: &[u8], paths: &[u8], model: &[u8], axioms: &[u8])
+    -> Option<Vec<u8>> uses alloc
+{
+    if t.base > 0xffffffff { return None; }
+    let mut sorted = ordered(&d,&s,&t)?;
+    let bodies = take(&mut out.bodies)?;
+    let live = take(&mut out.live)?;
+    let use_mode = take(&mut out.use_mode)?;
+    let members = take(&mut sorted.mode_list)?;
+    let callers = take(&mut sorted.callers)?;
+    let rows = take(&mut sorted.report)?;
+    let values = [copy(&base)?,copy(&paths)?,environment_text(&env)?,bodies,members,
+                  digits(s.pc[18])?,digits(t.utf)?,digits(t.prefix)?,live,use_mode,
+                  digits(s.utf_index as u64)?,callers,digits(t.fixture)?,digits(t.base)?,
+                  digits(t.base+64)?,digits(0x52800043)?,copy(&axioms)?];
+    let source = render(&model,&values)?;
+    let text = encode(&source)?;
+    let mut packet = writer();
+    put(&mut packet,b"[");
+    put(&mut packet,&text);
+    put(&mut packet,b",");
+    put(&mut packet,&rows);
+    put(&mut packet,b",");
+    number(&mut packet,s.pc[18]);
+    put(&mut packet,b",");
+    number(&mut packet,t.utf);
+    put(&mut packet,b",");
+    number(&mut packet,t.base+64);
+    put(&mut packet,b"]");
+    finish(packet)
+}
+
+pub fn domains(d: &[u8], code: &[u8], base: &[u8], paths: &[u8], model: &[u8], axioms: &[u8]) -> Option<Vec<u8>> {
+    if code.len() == 0 { return None; }
+    let functions = array_offsets(&d,field(&d,0,b"functions"))?;
+    let env = environment(&d)?;
+    let t = targets(&d,&functions)?;
+    let mut sites = inventory(&d,&t,d.len())?;
+    let mut out = Declarations { bodies:writer(), live:writer(), use_mode:writer() };
+    let mut at = 0usize;
+    for i in 0usize..functions.len() {
+        if i >= functions.len() { return None; }
+        let row = functions[i];
+        let size = unsigned(&d,item(&d,row,2))?;
+        if size > 67108864 || at > code.len() || size as usize > code.len()-at { return None; }
+        let end = at+size as usize;
+        scan(&mut out,&mut sites,&d,row,&code[at..end],&env,&t)?;
+        at = end;
+    }
+    if at != code.len() { return None; }
+    render_claim(&d,&env,&t,&sites,&mut out,&base,&paths,&model,&axioms)
+}

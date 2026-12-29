@@ -1,0 +1,348 @@
+use layout::Field;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::bytes::find;
+use std::bytes::copy;
+use std::byte_fields::identifier;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::entry;
+use std::byte_pool::locate;
+use std::byte_pool::intern;
+use std::byte_pool::size;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::template::render_one;
+use std::template::render_two;
+use std::template::render_three;
+
+struct Cell {
+    kind: Vec<u8>,
+    owner: usize,
+    events: Vec<u8>,
+    uses_left: usize,
+    declared: bool,
+    created: bool,
+    killed: bool,
+}
+
+struct Ledger {
+    names: Pool,
+    cells: Vec<Cell>,
+    owners: Pool,
+}
+
+fn word(c: u8) -> bool {
+    c == 95 || (65 <= c && c <= 90) || (97 <= c && c <= 122) || (48 <= c && c <= 57)
+}
+
+fn single(ids: &[usize], event: u8) -> Option<u8> {
+    if ids.len() != 1 { return None; }
+    Some(event)
+}
+
+// One event per actual operand. The update primitive has four source
+// operands, subrange has three and subtraction has two. The destination
+// is always first, including the in-place field replacement.
+fn event(line: &[u8], ids: &[usize], n: usize) -> Option<u8> {
+    if starts_with(&line,b"RECREATE(") { return single(&ids,1); }
+    if starts_with(&line,b"vector_update_subrange_lbits(") {
+        if ids.len() != 5 { return None; }
+    } else if starts_with(&line,b"vector_subrange_lbits(") {
+        if ids.len() != 4 { return None; }
+    } else if starts_with(&line,b"sub_int(") {
+        if ids.len() != 3 { return None; }
+    } else if starts_with(&line,b"COPY(lbits)(&((&") {
+        if ids.len() != 2 { return None; }
+        return Some(if n == 0 { 3u8 } else { 4u8 });
+    } else if (starts_with(&line,b"COPY(") || starts_with(&line,b"CONVERT_OF(")) &&
+              find(&line,b")(&zghz",0) < line.len() {
+        return single(&ids,2);
+    } else if find(&line,b" = CONVERT_OF(",0) < line.len() ||
+              (starts_with(&line,b"COPY(") && find(&line,b"((*(&zcbz",0) < line.len()) {
+        return single(&ids,4);
+    } else { return None; }
+    Some(if n == 0 { 2u8 } else { 4u8 })
+}
+
+fn project(book: &mut Ledger, owner: usize, raw: &[u8]) -> Option<()> uses alloc {
+    let mut at = 0usize;
+    while at < raw.len()
+        decreases raw.len()-at
+    {
+        let span = std::byte_fields::line(&raw,at)?;
+        let line = std::unicode::trim(&raw[at..span.end])?;
+        at = span.next;
+        let mut ids: Vec<usize> = vec_new();
+        let hits = std::byte_pattern::all(&line,b"zghz3@d@")?;
+        for j in 0usize..hits.len() {
+            if j >= hits.len() { return None; }
+            let a = hits[j].start;
+            let p = hits[j].end;
+            if a >= p || p > line.len() { return None; }
+            if (a > 0 && word(line[a-1])) || (p < line.len() && word(line[p])) { continue; }
+            let id = match locate(&book.names,&line[a..p]) {
+                Some(x) => x, None => { continue; },
+            };
+            if id >= book.cells.len() || book.cells[id].owner != owner { return None; }
+            for i in 0usize..ids.len() {
+                if i >= ids.len() || ids[i] == id { return None; }
+            }
+            let room = vec_try_reserve(&mut ids,1);
+            if !room { return None; }
+            vec_push(&mut ids,id);
+        }
+        for i in 0usize..ids.len() {
+            if i >= ids.len() { return None; }
+            let id = ids[i];
+            let code = event(&line,&ids,i)?;
+            if id >= book.cells.len() { return None; }
+            let one = [code];
+            let appended = std::bytes::append(&mut book.cells[id].events,&one);
+            if !appended { return None; }
+        }
+    }
+    Some(())
+}
+
+fn helper(book: &mut Ledger, key: &[u8], raw: &[u8]) -> Option<()> uses alloc {
+    let items = std::byte_pattern::all(&raw,b"RECREATE(@w@)(&@w@);")?;
+    if items.len() == 0 { return Some(()); }
+    let before = size(&book.owners);
+    let owner = intern(&mut book.owners,&key)?;
+    if owner != before { return None; }
+    for i in 0usize..items.len() {
+        if i >= items.len() || items[i].captures.len() != 2 { return None; }
+        let name = copy(&items[i].captures[1])?;
+        if !starts_with(&name,b"zghz3") { return None; }
+        let digits = std::byte_fields::digit_run(&name,5,10)?;
+        if digits.end != name.len() { return None; }
+        let id = intern(&mut book.names,&name)?;
+        if id != book.cells.len() { return None; }
+        let kind = copy(&items[i].captures[0])?;
+        let count = if starts_with(&kind,b"z") { 7usize } else { 6usize };
+        let cell = Cell { kind:kind, owner:owner, events:vec_new(), uses_left:count,
+                          declared:false, created:false, killed:false };
+        let room = vec_try_reserve(&mut book.cells,1);
+        if !room { return None; }
+        vec_push(&mut book.cells,cell);
+    }
+    project(&mut book,owner,&raw)
+}
+
+fn references(book: &mut Ledger, model: &[u8]) -> Option<()> uses alloc {
+    let mut pos = 0usize;
+    while pos < model.len()
+        decreases model.len()-pos
+    {
+        let at = find(&model,b"zghz3",pos);
+        if at == model.len() { break; }
+        let token = identifier(&model,at)?;
+        pos = token.end;
+        if token.start != at || (at > 0 && word(model[at-1])) { continue; }
+        let id = match locate(&book.names,&model[at..pos]) {
+            Some(x) => x, None => { continue; },
+        };
+        if id >= book.cells.len() || book.cells[id].uses_left == 0 { return None; }
+        book.cells[id].uses_left -= 1;
+        if pos >= model.len() || model[pos] != 59 || (pos+1 < model.len() && model[pos+1] != 10) { continue; }
+        let mut start = at;
+        while start > 0
+            invariant start <= at
+            decreases start
+        {
+            if model[start-1] == 10 { break; }
+            start -= 1;
+        }
+        let ty = copy(&book.cells[id].kind)?;
+        let prefix = render_one(b"@0@ ",&ty)?;
+        let record = render_one(b"struct @0@ ",&ty)?;
+        if equal(&model[start..at],&prefix) || equal(&model[start..at],&record) {
+            if book.cells[id].declared { return None; }
+            book.cells[id].declared = true;
+        }
+    }
+    Some(())
+}
+
+fn hook_body(book: &mut Ledger, owner: usize, body: &[u8], start: bool) -> Option<()> uses alloc {
+    let calls = std::byte_pattern::all(&body,b"@w@(@w@)(&@w@);")?;
+    let mut pos = 0usize;
+    for i in 0usize..calls.len() {
+        if i >= calls.len() || calls[i].captures.len() != 3 { return None; }
+        let at = calls[i].start;
+        if at < pos || at >= body.len() { return None; }
+        let gap = std::unicode::trim(&body[pos..at])?;
+        if gap.len() != 0 { return None; }
+        pos = calls[i].end;
+        let op = if start { copy(b"CREATE")? } else { copy(b"KILL")? };
+        if !equal(&calls[i].captures[0],&op) { return None; }
+        let id = locate(&book.names,&calls[i].captures[2])?;
+        if id >= book.cells.len() || book.cells[id].owner != owner ||
+           !equal(&book.cells[id].kind,&calls[i].captures[1]) { return None; }
+        if start {
+            if book.cells[id].created { return None; }
+            book.cells[id].created = true;
+        } else {
+            if book.cells[id].killed { return None; }
+            book.cells[id].killed = true;
+        }
+    }
+    if pos > body.len() { return None; }
+    let tail = std::unicode::trim(&body[pos..body.len()])?;
+    if tail.len() != 0 { return None; }
+    Some(())
+}
+
+// Only a definition and its matching model_init/model_fini call may
+// mention a hook. Neither an omitted hook nor a second call is harmless.
+fn hooks(book: &mut Ledger, model: &[u8], prefix: &[u8], parent: &[u8], start: bool) -> Option<()> uses alloc {
+    let top = find(&model,&parent,0);
+    if top >= model.len() { return None; }
+    let end = find(&model,b"\n}",top);
+    if end >= model.len() { return None; }
+    let mut declared = pool();
+    let mut called = pool();
+    let mut pos = 0usize;
+    while pos < model.len()
+        decreases model.len()-pos
+    {
+        let a = find(&model,&prefix,pos);
+        if a == model.len() { break; }
+        let word_span = identifier(&model,a)?;
+        pos = word_span.end;
+        if word_span.start != a || (a > 0 && word(model[a-1])) { continue; }
+        if prefix.len() < 2 || pos < a || prefix.len() > pos-a { return None; }
+        let name = copy(&model[a+prefix.len()-2..pos])?;
+        if !starts_with(&name,b"z_get_") && !starts_with(&name,b"z_update_") { continue; }
+        let owner = locate(&book.owners,&name)?;
+        if a >= 6 && equal(&model[a-6..a],b"\nvoid ") {
+            let before = size(&declared);
+            let id = intern(&mut declared,&name)?;
+            if id != before || !starts_with(&model[pos..model.len()],b"(void)\n{\n") || model.len()-pos < 9 { return None; }
+            let block = pos+9;
+            let close = find(&model,b"}",block);
+            if close == model.len() || close < block { return None; }
+            hook_body(&mut book,owner,&model[block..close],start)?;
+        } else {
+            if a < 3 || a <= top || pos >= end || !equal(&model[a-3..a],b"\n  ") ||
+                !starts_with(&model[pos..model.len()],b"();\n") { return None; }
+            let before = size(&called);
+            let id = intern(&mut called,&name)?;
+            if id != before { return None; }
+        }
+    }
+    if size(&called) != size(&book.owners) || size(&declared) != size(&book.owners) { return None; }
+    Some(())
+}
+
+fn wide_operation(model: &[u8], name: &[u8], op: &[u8]) -> Option<()> uses alloc {
+    let body = render_two(b"static void @0@(@1@)(struct @1@ *op) {\n  @0@(lbits)(&op->zbits);\n}",&op,&name)?;
+    if find(&model,&body,0) == model.len() { return None; }
+    Some(())
+}
+
+fn types(model: &[u8], rows: &[Field]) -> Option<usize> uses alloc {
+    let mut tags = pool();
+    let mut wide: Vec<bool> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let id = intern(&mut tags,&rows[i].tag)?;
+        let big = rows[i].width == 128;
+        if id == wide.len() {
+            let space = vec_try_reserve(&mut wide,1);
+            if !space { return None; }
+            vec_push(&mut wide,big);
+        } else if id > wide.len() || wide[id] != big { return None; }
+    }
+    let mut seen = pool();
+    let mut p = 0usize;
+    while p < model.len()
+        decreases model.len()-p
+    {
+        let tail = find(&model,b" zbits;};\n",p);
+        if tail == model.len() { break; }
+        p = tail+1;
+        let mut a = tail;
+        while a > 0
+            invariant a <= tail
+            decreases a
+        {
+            if model[a-1] == 10 { break; }
+            a -= 1;
+        }
+        let args = match std::template::captures(&model[a..tail],b"struct @0@ {@1@") {
+            Some(args) => args, None => { continue; },
+        };
+        if args.len() != 2 { continue; }
+        let id = match locate(&tags,&args[0]) { Some(k) => k, None => { continue; }, };
+        if id >= wide.len() { return None; }
+        let before = size(&seen);
+        let mark = intern(&mut seen,&args[0])?;
+        if mark != before { return None; }
+        if wide[id] {
+            if !equal(&args[1],b"lbits") { return None; }
+            wide_operation(&model,&args[0],b"CREATE")?;
+            wide_operation(&model,&args[0],b"RECREATE")?;
+            wide_operation(&model,&args[0],b"KILL")?;
+            let body = render_one(b"static void COPY(@0@)(struct @0@ *rop, const struct @0@ op) {\n  COPY(lbits)(&rop->zbits, op.zbits);\n}",&args[0])?;
+            if find(&model,&body,0) == model.len() { return None; }
+        } else if !equal(&args[1],b"uint64_t") { return None; }
+    }
+    if size(&seen) != size(&tags) { return None; }
+    Some(size(&tags))
+}
+
+fn evidence(book: &Ledger, structs: usize) -> Option<Vec<u8>> uses alloc {
+    let mut cells: Vec<u8> = vec_new();
+    for i in 0usize..book.cells.len() {
+        if i >= book.cells.len() || !book.cells[i].declared || book.cells[i].uses_left != 0 ||
+            !book.cells[i].created || !book.cells[i].killed { return None; }
+        let key = entry(&book.names,i)?;
+        let owner = entry(&book.owners,book.cells[i].owner)?;
+        let replace = starts_with(&book.cells[i].kind,b"z");
+        let trace = if replace {
+            if !equal(&book.cells[i].events,b"\x01\x02\x03\x04") { return None; }
+            copy(b"[\"reset\",\"store\",\"replace\",\"read\"]")?
+        } else {
+            if !equal(&book.cells[i].events,b"\x01\x02\x04") { return None; }
+            copy(b"[\"reset\",\"store\",\"read\"]")?
+        };
+        let row = render_three(b"[\"@0@\",\"@1@\",@2@]",&owner,&book.cells[i].kind,&trace)?;
+        std::json_members::add(&mut cells,&key,&row,false)?;
+    }
+    let doc = std::json_members::ordered_object(&cells)?;
+    let mut out = writer();
+    put(&mut out,b"{\"structs\":");
+    number(&mut out,structs as u64);
+    put(&mut out,b",\"managed\":");
+    number(&mut out,size(&book.owners) as u64);
+    put(&mut out,b",\"scratch\":");
+    number(&mut out,book.cells.len() as u64);
+    put(&mut out,b",\"cells\":");
+    put(&mut out,&doc);
+    put(&mut out,b"}");
+    finish(out)
+}
+
+pub fn inspect(model: &[u8], rows: &[Field], bodies: &[u8]) -> Option<Vec<u8>> {
+    if model.len() == 0 || rows.len() == 0 { return None; }
+    let mut book = Ledger { names:pool(), cells:vec_new(), owners:pool() };
+    let index = std::json_object::index(&bodies,0)?;
+    if index.keys.len() != rows.len() { return None; }
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let at = std::json_object::get(&index,&rows[i].key)?;
+        let raw = std::json_value::string(&bodies,at)?;
+        helper(&mut book,&rows[i].key,&raw)?;
+    }
+    let structs = types(&model,&rows)?;
+    references(&mut book,&model)?;
+    hooks(&mut book,&model,b"startup_z_",b"\nvoid model_init(void)\n{",true)?;
+    hooks(&mut book,&model,b"finish_z_",b"\nvoid model_fini(void)\n{",false)?;
+    let doc = evidence(&book,structs)?;
+    if doc.len() <= 2 { return None; }
+    Some(doc)
+}

@@ -1,0 +1,339 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::json::field;
+use std::json::item;
+use std::json_value::string;
+use std::json_value::boolean;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::decimal::digits;
+use std::template::Bindings;
+use std::template::bind;
+use std::template::render_named;
+use std::template::render_one;
+use std::template::render_two;
+use std::template::render_three;
+use std::json_string::encode;
+use std::bytes::concat;
+
+fn take(fields: &mut Bindings, key: &[u8], text: Writer) -> Option<()> uses alloc {
+    let data = finish(text)?;
+    bind(&mut fields,&key,&data)
+}
+
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::json_members::add;
+use std::bytes::equal;
+use std::sha256::hex;
+
+struct Calls {
+    crc: u64,
+    utf: u64,
+    tag: u64,
+    body: u64,
+    checksum: u64,
+}
+
+fn observe(s: &mut Calls, pc: u64, dest: u64) -> Option<()> {
+    if pc == 0 { return None; }
+    if dest == s.crc {
+        if s.checksum != 0 && s.checksum != pc { return None; }
+        s.checksum = pc;
+    } else if dest == s.utf {
+        if s.tag == 0 { s.tag = pc; }
+        else if pc != s.tag && pc != s.body {
+            if s.body != 0 { return None; }
+            if pc < s.tag {
+                s.body = s.tag;
+                s.tag = pc;
+            } else { s.body = pc; }
+        }
+    } else { return None; }
+    Some(())
+}
+
+fn inventory(d: &[u8], groups: &[usize], crc: u64, utf: u64) -> Option<Calls> uses alloc {
+    if crc == utf { return None; }
+    let mut s = Calls { crc:crc, utf:utf, tag:0, body:0, checksum:0 };
+    for i in 0usize..groups.len() {
+        if i >= groups.len() { return None; }
+        let cases = array_offsets(&d,item(&d,groups[i],1))?;
+        if cases.len() != 9 { return None; }
+        for j in 0usize..cases.len() {
+            if j >= cases.len() { return None; }
+            let sites = array_offsets(&d,item(&d,cases[j],2))?;
+            let mut needs_crc = false;
+            for k in 0usize..sites.len() {
+                if k >= sites.len() { return None; }
+                let p = unsigned(&d,item(&d,sites[k],0))?;
+                let dest = unsigned(&d,item(&d,sites[k],1))?;
+                observe(&mut s,p,dest)?;
+                if dest == crc { needs_crc = true; }
+            }
+            if j >= cases.len() || boolean(&d,item(&d,cases[j],4))? != needs_crc { return None; }
+        }
+    }
+    if s.tag == 0 || s.body == 0 || s.checksum == 0 || s.tag == s.checksum || s.body == s.checksum {
+        return None;
+    }
+    Some(s)
+}
+
+fn child(d: &[u8], path: usize, s: &Calls, out: &mut Writer, first: &mut [bool;1]) -> Option<Vec<u8>> uses alloc {
+    let calls = array_offsets(&d,item(&d,path,2))?;
+    let mut list = writer();
+    put(&mut list,b"[");
+    if calls.len() == 0 {
+        put(&mut out,b"    simp at belongs\n");
+    } else {
+        put(&mut out,b"    simp only [List.mem_cons,List.not_mem_nil,or_false] at belongs\n");
+        put(&mut out,b"    rcases belongs with rfl");
+        for i in 1usize..calls.len() { put(&mut out,b" | rfl"); }
+        put(&mut out,b"\n");
+    }
+    for i in 0usize..calls.len() {
+        if i >= calls.len() { return None; }
+        let pc = unsigned(&d,item(&d,calls[i],0))?;
+        let dest = unsigned(&d,item(&d,calls[i],1))?;
+        if i != 0 { put(&mut list,b","); }
+        put(&mut list,b"(");
+        number(&mut list,pc);
+        put(&mut list,b",");
+        number(&mut list,dest);
+        put(&mut list,b")");
+        put(&mut out,b"    · exact ");
+        if dest == s.crc { put(&mut out,b"crcReturns _ _ extent\n"); }
+        else if pc == s.tag {
+            first[0] = true;
+            put(&mut out,b"utfReturns tagLen\n");
+        } else { put(&mut out,b"utfReturns bodyLen\n"); }
+    }
+    put(&mut list,b"]");
+    finish(list)
+}
+
+fn decimal(fields: &mut Bindings, key: &[u8], n: u64) -> Option<()> uses alloc {
+    let decimal_text = digits(n)?;
+    bind(&mut fields,&key,&decimal_text)
+}
+
+fn machine(fields: &mut Bindings, key: &[u8], raw: &[u8]) -> Option<()> uses alloc {
+    if raw.len() == 0 || raw.len()%4 != 0 { return None; }
+    let mut w = writer();
+    std::byte_writer::decimal_words_le(&mut w,&raw,false);
+    take(&mut fields,&key,w)
+}
+
+fn routes(fields: &mut Bindings, out: &mut Writer, d: &[u8], group: usize,
+          bits: usize, s: &Calls, records: &mut Writer) -> Option<()> uses alloc {
+    let states = array_offsets(&d,item(&d,group,1))?;
+    let log = array_offsets(&d,item(&d,group,2))?;
+    let args = string(&d,item(&d,group,3))?;
+    let binders = string(&d,item(&d,group,4))?;
+    let key = digits(bits as u64)?;
+    let beginning = render_one(b"namespace R@0@\nopen FormatCases@0@\n",&key)?;
+    put(&mut out,&beginning);
+    let mut sum = writer();
+    let mut proof_lines = writer();
+    let mut control = false;
+    if states.len() != 9 || log.len() != states.len() { return None; }
+    for i in 0usize..states.len() {
+        if i >= states.len() || i >= log.len() { return None; }
+        let row = states[i];
+        let length = unsigned(&d,item(&d,row,3))?;
+        if unsigned(&d,item(&d,row,0))? != i as u64 ||
+            unsigned(&d,field(&d,log[i],b"cache_ready"))? != bits as u64 ||
+            unsigned(&d,field(&d,log[i],b"steps"))? != length ||
+            !std::json_value::same(&d,item(&d,row,2),field(&d,log[i],b"callees")) { return None; }
+        if i != 0 || bits != 0 { put(&mut records,b","); }
+        put_json(&mut records,&d,log[i])?;
+        let j = digits(i as u64)?;
+        let n = digits(length)?;
+        put(&mut proof_lines,b"  · obtain ⟨guards,abi");
+        if boolean(&d,item(&d,row,4))? { put(&mut proof_lines,b",extent"); }
+        let choice = render_one(b"⟩ := h\n    apply Done.r@0@ guards abi (by simpa only [guards] using path@0@)\n    intro p belongs\n",&j)?;
+        put(&mut proof_lines,&choice);
+        let mut reached = [false];
+        let sites = child(&d,row,&s,&mut proof_lines,&mut reached)?;
+        if bits == 0 && reached[0] && !control {
+            bind(&mut fields,b"case",&j)?;
+            bind(&mut fields,b"count",&n)?;
+            control = true;
+        }
+        let path = render_three(b"theorem path@0@ : walk env start raw @1@ start fixed@0@ = some @2@ := by decide +kernel\n",&j,&n,&sites)?;
+        put(&mut out,&path);
+        let clause = render_two(b"  | r@0@ (guards : eval@0@ @1@ = fixed@0@) (abi : abi@0@ @1@ = true)\n",&j,&args)?;
+        let step = render_three(b"      (run : walk env start raw @0@ start (eval@1@ @2@) = some ",&n,&j,&args)?;
+        let done = render_two(b")\n      (calls : ∀ site ∈ (@0@ : List (Nat × Nat)), Child cap tagLen bodyLen site) : Done @1@\n",&sites,&args)?;
+        put(&mut sum,&clause);
+        put(&mut sum,&step);
+        put(&mut sum,&sites);
+        put(&mut sum,&done);
+    }
+    if bits == 0 && !control { return None; }
+    let decl = render_one(b"inductive Done @0@ : Prop where\n",&binders)?;
+    let ret = render_two(b"theorem returns @0@ (ok : valid @1@ = true) : Done @1@ := by\n  rcases partition @1@ ok with h | h | h | h | h | h | h | h | h\n",&binders,&args)?;
+    let end = render_one(b"end R@0@\n",&key)?;
+    let clauses = finish(sum)?;
+    let body = finish(proof_lines)?;
+    put(&mut out,&decl);
+    put(&mut out,&clauses);
+    put(&mut out,&ret);
+    put(&mut out,&body);
+    put(&mut out,&end);
+    Some(())
+}
+
+fn digest(folder: &[u8], leaf: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let path = match std::path::join(&folder,&leaf) { Ok(p) => p, Err(_) => { return None; }, };
+    let raw = match std::file_snapshot::read(&path,268435456) {
+        Ok(data) => data,
+        Err(_) => { return None; },
+    };
+    let id = hex(&raw);
+    std::bytes::copy(&id)
+}
+
+fn cache_hash(out: &[u8], hashes: &mut Vec<u8>, bit: usize, label: &[u8]) -> Option<()> uses alloc,fs {
+    let n = digits(bit as u64)?;
+    let expected = concat(b"FormatCases",&n)?;
+    if !equal(&label,&expected) { return None; }
+    let dir = concat(b"cache",&n)?;
+    let folder = match std::path::join(&out,&dir) { Ok(p) => p, Err(_) => { return None; }, };
+    let file = concat(&expected,b".lean")?;
+    let h = digest(&folder,&file)?;
+    add(&mut hashes,&label,&h,true)
+}
+
+fn report(d: &[u8], hash: &[u8], src: &[u8], records: &[u8], modules: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let symbol = string(&d,field(&d,0,b"symbol"))?;
+    if !std::lean_tokens::identifier(&symbol,false) { return None; }
+    let start = digits(unsigned(&d,field(&d,0,b"start"))?)?;
+    let pub_pc = digits(unsigned(&d,field(&d,0,b"pub"))?)?;
+    let public = render_one(b"{\"pc\":@0@,\"theorem\":\"FormatProgress.publicReturns\"}",&pub_pc)?;
+    let helper = render_one(b"{\"pc\":@0@,\"theorem\":\"FormatProgress.helperReturns\"}",&start)?;
+    let mut entries: Vec<u8> = vec_new();
+    add(&mut entries,b"literal::format",&public,false)?;
+    add(&mut entries,&symbol,&helper,false)?;
+    let claims = std::json_members::ordered_object(&entries)?;
+    let id = hex(&src);
+    let mut receipt: Vec<u8> = vec_new();
+    add(&mut receipt,b"image_sha256",&hash,true)?;
+    add(&mut receipt,b"entries",&claims,false)?;
+    add(&mut receipt,b"proof_sha256",&id,true)?;
+    add(&mut receipt,b"partition_sha256",&modules,false)?;
+    add(&mut receipt,b"admitted_paths",&records,false)?;
+    add(&mut receipt,b"cache_states",b"4",false)?;
+    add(&mut receipt,b"domain",b"canonical cache Booleans, readable immutable inputs, disjoint writable output and cache records, private Darwin stack, returning memcpy and PMULL",true)?;
+    let info = std::json_members::ordered_object(&receipt)?;
+    let code = encode(&src)?;
+    render_two(b"[@0@,@1@]",&info,&code)
+}
+
+pub fn progress(d: &[u8], hash: &[u8]) -> Option<Vec<u8>> {
+    if hash.len() != 64 { return None; }
+    let groups = array_offsets(&d,field(&d,0,b"cases"))?;
+    if groups.len() != 4 { return None; }
+    let utf = unsigned(&d,field(&d,0,b"utf"))?;
+    let crc = unsigned(&d,field(&d,0,b"crc"))?;
+    let base = unsigned(&d,field(&d,0,b"start"))?;
+    let pub_pc = unsigned(&d,field(&d,0,b"pub"))?;
+    let memcpy = unsigned(&d,field(&d,0,b"memcpy"))?;
+    let setters = inventory(&d,&groups,crc,utf)?;
+    let names: Vec<Vec<u8>> = vec_new();
+    let values: Vec<Vec<u8>> = vec_new();
+    let mut fields = Bindings { names:names, values:values };
+    let args = string(&d,item(&d,groups[0],3))?;
+    let binders = string(&d,item(&d,groups[0],4))?;
+    let helper = read_argument(4,1048576)?;
+    let wrapper = read_argument(5,1048576)?;
+    let out = path_argument(8)?;
+    let walk = read_argument(9,1048576)?;
+    let template = read_argument(10,1048576)?;
+    if setters.tag < base || (setters.tag-base)%4 != 0 || setters.tag-base >= helper.len() as u64 { return None; }
+    decimal(&mut fields,b"start",base)?;
+    decimal(&mut fields,b"pub",pub_pc)?;
+    decimal(&mut fields,b"tag_call",setters.tag)?;
+    decimal(&mut fields,b"body_call",setters.body)?;
+    decimal(&mut fields,b"crc_call",setters.checksum)?;
+    decimal(&mut fields,b"index",(setters.tag-base)/4)?;
+    decimal(&mut fields,b"crc",crc)?;
+    decimal(&mut fields,b"utf",utf)?;
+    decimal(&mut fields,b"memcpy",memcpy)?;
+    machine(&mut fields,b"raw",&helper)?;
+    machine(&mut fields,b"public",&wrapper)?;
+    bind(&mut fields,b"walk",&walk)?;
+    bind(&mut fields,b"args",&args)?;
+    bind(&mut fields,b"binders",&binders)?;
+    let mut hashes: Vec<u8> = vec_new();
+    let mut body = writer();
+    let mut records = writer();
+    put(&mut records,b"[");
+    for i in 0usize..groups.len() {
+        if i >= groups.len() { return None; }
+        let group = groups[i];
+        let label = string(&d,item(&d,group,0))?;
+        cache_hash(&out,&mut hashes,i,&label)?;
+        if !std::json_value::same(&d,item(&d,group,3),item(&d,groups[0],3)) ||
+           !std::json_value::same(&d,item(&d,group,4),item(&d,groups[0],4)) { return None; }
+        routes(&mut fields,&mut body,&d,group,i,&setters,&mut records)?;
+    }
+    put(&mut records,b"]");
+    take(&mut fields,b"routes",body)?;
+    let rows = finish(records)?;
+    let sources = std::json_members::ordered_object(&hashes)?;
+    let src = render_named(&template,&fields.names,&fields.values)?;
+    report(&d,&hash,&src,&rows,&sources)
+}
+
+fn attach(data: &mut Vec<u8>, dir: &[u8], file: &[u8]) -> Option<()> uses alloc,fs {
+    let code = digest(&dir,&file)?;
+    add(&mut data,&file,&code,true)
+}
+
+pub fn parser(d: &[u8], hash: &[u8]) -> Option<Vec<u8>> {
+    if hash.len() != 64 { return None; }
+    let body = read_argument(4,1048576)?;
+    if body.len() == 0 || body.len()%4 != 0 { return None; }
+    let src = read_argument(5,16777216)?;
+    let dir = path_argument(8)?;
+    let mut hashes: Vec<u8> = vec_new();
+    attach(&mut hashes,&dir,b"ParseArguments.lean")?;
+    attach(&mut hashes,&dir,b"problem.cnf")?;
+    attach(&mut hashes,&dir,b"refutation.lrat")?;
+    let args = std::json_members::ordered_object(&hashes)?;
+    let calls = array_offsets(&d,field(&d,0,b"calls"))?;
+    let mut table: Vec<u8> = vec_new();
+    for i in 0usize..calls.len() {
+        if i >= calls.len() { return None; }
+        let pc = digits(unsigned(&d,item(&d,calls[i],0))?)?;
+        let dest = digits(unsigned(&d,item(&d,calls[i],1))?)?;
+        add(&mut table,&pc,&dest,false)?;
+    }
+    let sites = std::json_members::ordered_object(&table)?;
+    let edited = unsigned(&d,field(&d,0,b"controls"))?;
+    if edited == u64::MAX { return None; }
+    let total = digits(edited+1)?;
+    let words = digits((body.len()/4) as u64)?;
+    let proof_id = hex(&src);
+    let mut data: Vec<u8> = vec_new();
+    add(&mut data,b"image_sha256",&hash,true)?;
+    add(&mut data,b"entry",b"literal::parse",true)?;
+    std::json_members::add_value(&mut data,b"pc",&d,field(&d,0,b"start"))?;
+    add(&mut data,b"words",&words,false)?;
+    std::json_members::add_value(&mut data,b"reached_words",&d,field(&d,0,b"seen"))?;
+    std::json_members::add_value(&mut data,b"paths",&d,field(&d,0,b"variants"))?;
+    std::json_members::add_value(&mut data,b"tag_compare_head",&d,field(&d,0,b"head"))?;
+    add(&mut data,b"tag_compare_bound",b"6 * tag length",true)?;
+    add(&mut data,b"calls",&sites,false)?;
+    add(&mut data,b"arguments",&args,false)?;
+    add(&mut data,b"proof_sha256",&proof_id,true)?;
+    add(&mut data,b"mutation_controls",&total,false)?;
+    add(&mut data,b"domain",b"typed immutable tag and candidate, disjoint writable result, valid nonwrapping loans and private Darwin stack",true)?;
+    std::json_members::ordered_object(&data)
+}

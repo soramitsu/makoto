@@ -5,7 +5,7 @@ use std::byte_writer::put;
 use std::byte_writer::finish;
 use std::byte_writer::number;
 use std::byte_writer::integer;
-use std::bit_fields::sign_extend;
+use frame_distance::decode;
 use std::bytes::equal;
 use std::bytes::find;
 use std::file_args::read_argument;
@@ -72,60 +72,36 @@ fn register(out: &mut Writer, n: u64) uses alloc {
     put(&mut out,b",");
 }
 
-// SUB/SUBS select the unsigned absolute distance. CMP/B.HI take the
-// disjoint path. A preceding CMP/B.EQ must compare the same two pointers.
 fn branch(d: &[u8], guarded: bool) -> Option<Vec<u8>> uses alloc, io {
-    let i = if guarded { 2usize } else { 0usize };
-    if count(&d,0)? != i + 5 { return None; }
-    if guarded {
-        let eq = instruction(&d,0)?;
-        let b = instruction(&d,1)?;
-        if (eq & 0xffe0fc1f) != 0xeb00001f || (b & 0xff00001f) != 0x54000000 {
-            eprint_bytes(b"invalid prior CMP;B.EQ\n");
+    let n = if guarded { 7usize } else { 5usize };
+    if count(&d,0)? != n { return None; }
+    let mut code: Vec<u32> = vec_new();
+    for i in 0usize..n {
+        let word = instruction(&d,i)?;
+        if word > 0xffffffff { return None; }
+        let room = vec_try_reserve(&mut code,1);
+        if !room { return None; }
+        vec_push(&mut code,word as u32);
+    }
+    let plan = match decode(&code,guarded) {
+        Some(v) => v,
+        None => {
+            eprint_bytes(b"malformed distance branch, wrong pointers or aliased scratch registers\n");
             return None;
-        }
-    }
-    let sub = instruction(&d,i)?;
-    let subs = instruction(&d,i+1)?;
-    let mux = instruction(&d,i+2)?;
-    let cmp = instruction(&d,i+3)?;
-    let bhi = instruction(&d,i+4)?;
-    let rs = (sub >> 5) & 31;
-    let rd = (sub >> 16) & 31;
-    let diff = sub & 31;
-    let neg = subs & 31;
-    let length = (cmp >> 16) & 31;
-    if rs == rd || diff == neg || diff >= 18 || neg >= 18 ||
-        (sub & 0xffe0fc00) != 0xcb000000 ||
-        subs != (0xeb000000 | (rs <<% 16) | (rd <<% 5) | neg) ||
-        mux != (0x9a808000 | (diff <<% 16) | (neg <<% 5) | diff) ||
-        cmp != (0xeb00001f | (length <<% 16) | (diff <<% 5)) ||
-        (bhi & 0xff00001f) != 0x54000002 {
-        eprint_bytes(b"malformed disjoint-copy distance branch\n");
-        return None;
-    }
-    if guarded && instruction(&d,0)? != (0xeb00001f | (rs <<% 16) | (rd <<% 5)) {
-        eprint_bytes(b"equality shortcut uses the wrong pointers\n");
-        return None;
-    }
-    if diff == rs || diff == rd || diff == length || neg == rs || neg == rd || neg == length {
-        eprint_bytes(b"scratch-register alias\n");
-        return None;
-    }
-    let step = sign_extend((bhi >> 5) & 0x7ffff,19)?;
-    if step < -262144 || step > 262143 { return None; }
+        },
+    };
     let mut out = writer();
     put(&mut out,b"{\"inputs\":[");
-    register(&mut out,rs);
-    register(&mut out,rd);
-    number(&mut out,length);
+    register(&mut out,plan.src as u64);
+    register(&mut out,plan.dst as u64);
+    number(&mut out,plan.length as u64);
     put(&mut out,b"],\"discard\":[");
-    register(&mut out,diff);
-    number(&mut out,neg);
+    register(&mut out,plan.diff as u64);
+    number(&mut out,plan.neg as u64);
     put(&mut out,b"],\"count\":");
-    number(&mut out,(i+5) as u64);
+    number(&mut out,n as u64);
     put(&mut out,b",\"delta\":");
-    integer(&mut out,step + (i as i64) + 4);
+    integer(&mut out,plan.delta);
     // Initial slots are zero, offset, capacity, size and source length.
     // Preserve the symbolic executor's term order. Slot 7 is capacity minus offset.
     put(&mut out,b",\"terms\":[[3,\"!=\",0],[1,\"<=\",2],[2,\"-\",1],[3,\"<=\",7],[3,\"<=\",4]],\"premises\":[5,6,8,9]}");

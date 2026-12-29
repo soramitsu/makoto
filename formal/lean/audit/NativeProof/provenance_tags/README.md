@@ -13,8 +13,8 @@ in the same history directory.
 
 ```sh
 bash provenance_tags/test.sh "$history"
-python3 -B arena_capture.py --origins --history "$history"
-python3 -B arena_capture.py --origins --history "$history" --sanitize
+bash arena_capture.sh --origins --history "$history"
+bash arena_capture.sh --origins --history "$history" --sanitize
 ```
 
 Two [declaration edits](types.json) store a 32-bit serial in the upper

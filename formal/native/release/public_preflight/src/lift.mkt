@@ -1,0 +1,377 @@
+use std::bit_fields::relative;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::take;
+use std::little_endian::load32;
+
+// Seed terms supplied by the independent Core evaluator. Index 0 denotes
+// an undefined register and can never be an operand.
+const ALIGN: u64 = 1;
+const CAP: u64 = 2;
+const LENGTH: u64 = 3;
+const START_OK: u64 = 4;
+const START: u64 = 5;
+const WIDTH_OK: u64 = 6;
+const WIDTH: u64 = 7;
+const UNFINISHED: u64 = 8;
+const NO: u64 = 9;
+const YES: u64 = 10;
+const ZERO: u64 = 11;
+const ONE: u64 = 12;
+const USED: u64 = 13;
+const FIRST: u64 = 14;
+
+struct Program {
+    out: Writer,
+    next: u64,
+}
+
+fn term(p: &mut Program, op: &[u8], a: u64, b: u64, c: u64) -> Option<u64> uses alloc {
+    if p.next >= 65536 { return None; }
+    if p.next > FIRST { put(&mut p.out, b","); }
+    put(&mut p.out, b"[\"");
+    put(&mut p.out, &op);
+    put(&mut p.out, b"\",");
+    number(&mut p.out, a);
+    put(&mut p.out, b",");
+    number(&mut p.out, b);
+    put(&mut p.out, b",");
+    number(&mut p.out, c);
+    put(&mut p.out, b"]");
+    let id = p.next;
+    p.next = id + 1;
+    Some(id)
+}
+
+fn literal(p: &mut Program, x: u64) -> Option<u64> uses alloc {
+    if x == 0 { return Some(ZERO); }
+    if x == 1 { return Some(ONE); }
+    if x == 65536 { return Some(USED); }
+    term(&mut p, b"num", x, 0, 0)
+}
+
+fn binary(p: &mut Program, op: &[u8], a: u64, b: u64) -> Option<u64> uses alloc {
+    if a == 0 || b == 0 { return None; }
+    term(&mut p, &op, a, b, 0)
+}
+
+fn neg(p: &mut Program, id: u64) -> Option<u64> uses alloc {
+    if id == 0 { return None; }
+    term(&mut p, b"!", id, 0, 0)
+}
+
+fn condition(p: &mut Program, cc: u32, carry: u64, zero: u64) -> Option<u64> uses alloc {
+    if carry == 0 || zero == 0 { return None; }
+    if cc == 0 { return Some(zero); }
+    if cc == 2 { return Some(carry); }
+    if cc == 3 { return neg(&mut p, carry); }
+    if cc == 8 {
+        let nz = neg(&mut p, zero)?;
+        return binary(&mut p, b"&&", carry, nz);
+    }
+    if cc == 9 {
+        let lo = neg(&mut p, carry)?;
+        return binary(&mut p, b"||", lo, zero);
+    }
+    None
+}
+
+fn choose(p: &mut Program, x: u64, limit: u64, small: u64, other: u64) -> Option<u64> uses alloc {
+    let bound = literal(&mut p, limit)?;
+    let test = binary(&mut p, b"<=", x, bound)?;
+    let yes = literal(&mut p, small)?;
+    term(&mut p, b"if", test, yes, other)
+}
+
+// The capacity sum uses 66 bits. It must not wrap when the alignment
+// or either length approaches the largest representable machine word.
+fn conclude(p: &mut Program, valid: u64, admitted: u64, bad: u64) -> Option<()> uses alloc {
+    let start = term(&mut p, b"wide", START, 0, 0)?;
+    let width = term(&mut p, b"wide", WIDTH, 0, 0)?;
+    let mid = binary(&mut p, b"+", start, width)?;
+    let len = term(&mut p, b"wide", LENGTH, 0, 0)?;
+    let total = binary(&mut p, b"+", mid, len)?;
+    let nonzero = binary(&mut p, b"!=", START, ZERO)?;
+    let max_text = literal(&mut p, 65535)?;
+    let fits = binary(&mut p, b"<=", LENGTH, max_text)?;
+    let source = binary(&mut p, b"&&", nonzero, fits)?;
+    let capacity = term(&mut p, b"wide", CAP, 0, 0)?;
+    let available = binary(&mut p, b"<=", total, capacity)?;
+    let want = binary(&mut p, b"&&", source, available)?;
+    let nonempty = binary(&mut p, b"!=", ALIGN, ZERO)?;
+    let mask = binary(&mut p, b"-", ALIGN, ONE)?;
+    let bits = binary(&mut p, b"&&&", ALIGN, mask)?;
+    let one_bit = binary(&mut p, b"==", bits, ZERO)?;
+    let aligned = binary(&mut p, b"&&", nonempty, one_bit)?;
+    let large = choose(&mut p, ALIGN, 32, 64, ALIGN)?;
+    let middle = choose(&mut p, ALIGN, 16, 48, large)?;
+    let size_start = choose(&mut p, ALIGN, 8, 40, middle)?;
+    let three = literal(&mut p, 3)?;
+    let high = choose(&mut p, LENGTH, 16383, 2, three)?;
+    let size_width = choose(&mut p, LENGTH, 127, 1, high)?;
+    let position = binary(&mut p, b"==", START, size_start)?;
+    let prefix = binary(&mut p, b"==", WIDTH, size_width)?;
+    let sizes = binary(&mut p, b"&&", position, prefix)?;
+    let partition = binary(&mut p, b"&&", aligned, sizes)?;
+    let refused = neg(&mut p, admitted)?;
+    let cases = binary(&mut p, b"||", refused, partition)?;
+    let complete = binary(&mut p, b"&&", valid, cases)?;
+    let returned = binary(&mut p, b"&&", START_OK, WIDTH_OK)?;
+    let finished = neg(&mut p, UNFINISHED)?;
+    let core = binary(&mut p, b"&&", returned, finished)?;
+    let safe = neg(&mut p, bad)?;
+    let paths = binary(&mut p, b"&&", complete, safe)?;
+    let exact = binary(&mut p, b"==", admitted, want)?;
+    let machine = binary(&mut p, b"&&", paths, exact)?;
+    let claim = binary(&mut p, b"&&", core, machine)?;
+    Some(())
+}
+
+// The public library takes two descriptors. The timed C adapter passes
+// capacity directly and keeps its failure flag in a private stack slot.
+// Release omits one saved pair, shifting every later stack PC by one.
+const PUBLIC: u8 = 0;
+const CHECKED: u8 = 1;
+const RELEASE: u8 = 2;
+
+fn timed_stack(pc: usize, mode: u8) -> u32 {
+    if mode == CHECKED && pc < 8 {
+        let setup = [0xd10283ffu32,0xa90757f6,0xa9084ff4,0xa9097bfd,0x910243fd,0xa93c07a0,0,0xa90423e2];
+        return setup[pc];
+    }
+    if mode == RELEASE && pc < 7 {
+        let setup = [0xd10203ffu32,0xa9064ff4,0xa9077bfd,0x9101c3fd,0xa93e07a0,0,0xa93d23a2];
+        return setup[pc];
+    }
+    if pc > 33 { return 0; }
+    let k = if mode == RELEASE { pc+1 } else { pc };
+    if k == 15 { return 0x79006fff; }
+    if k == 18 { return 0xb80323ff; }
+    if k == 22 { return 0xa90193eb; }
+    if k == 25 { return 0xf90017e8; }
+    if k == 28 { return 0x3900c3e9; }
+    if k == 29 { return 0x3900c7ff; }
+    if k == 31 { return 0xf9001fe9; }
+    if k == 32 { return 0xa9007fff; }
+    if k == 33 { return 0xf9000bff; }
+    0
+}
+
+fn timed_exits(code: &[u8], mode: u8) -> bool {
+    if mode == RELEASE {
+        return code.len() >= 448 &&
+            load32(&code,208) == 0xf102027f && load32(&code,212) == 0x54000303 &&
+            load32(&code,440) == 0x52800028 && load32(&code,444) == 0x3900c3e8;
+    }
+    let setup = [0xa93d07a0u32,0xaa0003f4,0xd100c3a0,0xaa0103f5,0xaa0803e1];
+    for i in 0usize..5 {
+        if load32(&code,212+4*i) != setup[i] { return false; }
+    }
+    load32(&code,368) == 0x52800028 && load32(&code,372) == 0x3900c3e8
+}
+
+// Check the output load after acceptance, the leaf alignment refusal,
+// and the callee-save restore and zero return on the length refusal.
+fn exits(code: &[u8]) -> bool {
+    if load32(&code, 164) != 0xf9400014 || load32(&code, 272) != 0xd2800000 ||
+       load32(&code, 276) != 0xd65f03c0 { return false; }
+    let restore = [0xa9457bfdu32,0xa9444ff4,0xa94357f6,0xa9425ff8,0xa94167fa,0xa8c66ffc,0xaa0803e0,0xd65f03c0];
+    for i in 0usize..8 {
+        if load32(&code, 628+4*i) != restore[i] { return false; }
+    }
+    true
+}
+
+// Each work item contains the symbolic registers followed by the path
+// state. The control-flow PC is a word index, including at the exits.
+const PC: usize = 32;
+const C: usize = 33;
+const Z: usize = 34;
+const GUARD: usize = 35;
+const LOOPS: usize = 36;
+const SIZE: usize = 37;
+const STEPS: usize = 38;
+const FAILED: usize = 39;
+
+fn execute(p: &mut Program, s: &mut [u64;40], pc: usize, w: u32, mode: u8) -> Option<u64> uses alloc {
+    let d = (w & 31) as usize;
+    let n = ((w >> 5) & 31) as usize;
+    let m = ((w >> 16) & 31) as usize;
+    if d >= 32 || n >= 32 || m >= 32 { return None; }
+    let mut branch = 0u64;
+    let saved = [0xa9ba6ffcu32,0xa90167fa,0xa9025ff8,0xa90357f6,0xa9044ff4,0xa9057bfd,0x910143fd];
+    let mov = w & 0xff800000;
+    let slot = if mode == PUBLIC { 0u32 } else { timed_stack(pc, mode) };
+    let length_pc = if mode == RELEASE { 35usize } else { 36usize };
+    if slot != 0 {
+        if w != slot { return None; }
+        if slot == 0x3900c3e9 {
+            if s[9] == 0 { return None; }
+            s[FAILED] = s[9];
+        }
+    } else if mode != PUBLIC && pc == length_pc {
+        if w != 0xf8696873 || s[m] != USED || n != 3 || s[3] != 0 { return None; }
+        s[d] = LENGTH;
+    } else if mode == PUBLIC && pc >= 4 && pc <= 10 {
+        if w != saved[pc-4] { return None; }
+    } else if mode == PUBLIC && pc == 21 {
+        if w != 0xf8686855 || s[m] != USED || n != 2 || s[2] != 0 { return None; }
+        s[d] = LENGTH;
+    } else if mode == PUBLIC && pc == 33 {
+        if w != 0xf9400413 { return None; }
+        s[d] = CAP;
+    } else if mov == 0x52800000 || mov == 0x92800000 || (mode == PUBLIC && mov == 0xd2800000) {
+        let amount = 16 * ((w >> 21) & 3);
+        let raw = (((w >> 5) & 65535) as u64) <<% amount;
+        let value = if mov == 0x92800000 { u64::MAX - raw } else { raw };
+        s[d] = literal(&mut p, value)?;
+    } else if w & 0xffe0ffe0 == 0xaa0003e0 {
+        if s[m] == 0 { return None; }
+        s[d] = s[m];
+    } else if w & 0xffe0fc00 == 0xca000000 {
+        s[d] = binary(&mut p, b"^^^", s[n], s[m])?;
+    } else if w & 0xffc0fc00 == 0xd340fc00 {
+        let shift = literal(&mut p, ((w >> 16) & 63) as u64)?;
+        s[d] = binary(&mut p, b">>>", s[n], shift)?;
+    } else if w & 0x9fc00000 == 0x91000000 || w & 0xffe0fc00 == 0xeb000000 {
+        let b = if w & 0x9fc00000 == 0x91000000 {
+            let imm = literal(&mut p, ((w >> 10) & 4095) as u64)?;
+            imm
+        } else { s[m] };
+        let a = s[n];
+        if w & 0x20000000 != 0 {
+            if w & 0x40000000 == 0 { return None; }
+            s[C] = binary(&mut p, b">=", a, b)?;
+            s[Z] = binary(&mut p, b"==", a, b)?;
+        }
+        if d != 31 {
+            if w & 0x40000000 != 0 { s[d] = binary(&mut p, b"-", a, b)?; }
+            else { s[d] = binary(&mut p, b"+", a, b)?; }
+        }
+    } else if mode != PUBLIC && w == 0x1a9f17e9 {
+        if s[Z] == 0 { return None; }
+        s[9] = term(&mut p, b"if", s[Z], ONE, ZERO)?;
+    } else if w & 0xffe00c00 == 0x9a800000 {
+        if s[n] == 0 || s[m] == 0 { return None; }
+        let test = condition(&mut p, (w >> 12) & 15, s[C], s[Z])?;
+        s[d] = term(&mut p, b"if", test, s[n], s[m])?;
+    } else if w & 0xff000010 == 0x54000000 {
+        branch = condition(&mut p, w & 15, s[C], s[Z])?;
+    } else if w & 0xfe000000 == 0xb4000000 {
+        if w & 0x1000000 != 0 { branch = binary(&mut p, b"!=", s[d], ZERO)?; }
+        else { branch = binary(&mut p, b"==", s[d], ZERO)?; }
+    } else { return None; }
+    Some(branch)
+}
+
+fn capture_width(s: &mut [u64;40], pc: usize, mode: u8) {
+    if mode == PUBLIC && pc == 30 { s[SIZE] = s[11]; }
+    if mode == RELEASE && pc == 44 { s[SIZE] = s[10]; }
+    if mode == CHECKED && pc == 45 { s[SIZE] = s[9]; }
+}
+
+pub fn trace(code: &[u8], mode: u8) -> Option<Vec<u8>> {
+    if mode > RELEASE || code.len() < 376 || code.len()%4 != 0 { return None; }
+    if mode == PUBLIC {
+        if code.len() < 660 || !exits(&code) { return None; }
+    } else if !timed_exits(&code, mode) { return None; }
+    let accepted = if mode == PUBLIC { 41u64 } else if mode == CHECKED { 53u64 } else { 52u64 };
+    let refused = if mode == PUBLIC { 157u64 } else if mode == CHECKED { 92u64 } else { 110u64 };
+    let seal = if mode == PUBLIC { 68u64 } else if mode == CHECKED { 94u64 } else { 112u64 };
+    let loop_pc = if mode == PUBLIC { 26u64 } else if mode == CHECKED { 41u64 } else { 40u64 };
+    let mut p = Program { out: writer(), next: FIRST };
+    put(&mut p.out, b"[[");
+    let mut stack = [[0u64;40];64];
+    let mut depth = 1usize;
+    let mut initial = [0u64;40];
+    if mode == PUBLIC { initial[3] = ALIGN; }
+    else {
+        initial[1] = CAP;
+        initial[4] = ALIGN;
+    }
+    initial[31] = ZERO;
+    initial[GUARD] = YES;
+    stack[0] = initial;
+    let mut valid = NO;
+    let mut admitted = NO;
+    let mut bad = NO;
+    let mut seen = [false;53];
+    let mut costs = [0u64;3];
+    for fuel in 0usize..16384 {
+        if depth == 0 { break; }
+        if depth > 64 { return None; }
+        depth = depth - 1;
+        let mut s = stack[depth];
+        let i = s[PC];
+        if i == accepted || i == refused || i == seal {
+            let k = if i == accepted { 0usize } else if i == refused { 1usize } else { 2usize };
+            if k >= 3 { return None; }
+            if s[STEPS] > costs[k] { costs[k] = s[STEPS]; }
+            valid = binary(&mut p, b"||", valid, s[GUARD])?;
+            if i == accepted {
+                admitted = binary(&mut p, b"||", admitted, s[GUARD])?;
+                let position = if mode == PUBLIC { s[9] } else { s[8] };
+                let a = binary(&mut p, b"==", position, START)?;
+                let b = binary(&mut p, b"==", s[SIZE], WIDTH)?;
+                let eq = binary(&mut p, b"&&", a, b)?;
+                let wrong = neg(&mut p, eq)?;
+                let path = binary(&mut p, b"&&", s[GUARD], wrong)?;
+                bad = binary(&mut p, b"||", bad, path)?;
+            } else if (mode == PUBLIC && i == refused) || (mode != PUBLIC && i == seal) {
+                // The public epilogue returns x8. The timed direct edge
+                // skips the later failure store and must already be failed.
+                let actual = if mode == PUBLIC { s[8] } else { s[FAILED] };
+                let expected = if mode == PUBLIC { ZERO } else { ONE };
+                let changed = binary(&mut p, b"!=", actual, expected)?;
+                let path = binary(&mut p, b"&&", s[GUARD], changed)?;
+                bad = binary(&mut p, b"||", bad, path)?;
+            }
+            continue;
+        }
+        if i >= accepted || i >= 53 || s[STEPS] >= 16384 { return None; }
+        if i == loop_pc {
+            if s[LOOPS] >= 10 {
+                bad = binary(&mut p, b"||", bad, s[GUARD])?;
+                continue;
+            }
+            s[LOOPS] = s[LOOPS] + 1;
+        }
+        let pc = i as usize;
+        if pc >= 53 { return None; }
+        seen[pc] = true;
+        let w = load32(&code, pc*4);
+        let branch = execute(&mut p, &mut s, pc, w, mode)?;
+        capture_width(&mut s, pc, mode);
+        if s[STEPS] >= 16384 { return None; }
+        s[STEPS] = s[STEPS] + 1;
+        if branch != 0 {
+            let previous = s[GUARD];
+            s[PC] = relative(i, ((w >> 5) & 0x7ffff) as u64, 19, 0)?;
+            s[GUARD] = binary(&mut p, b"&&", previous, branch)?;
+            if depth >= 64 { return None; }
+            stack[depth] = s;
+            depth = depth + 1;
+            let fallthrough = neg(&mut p, branch)?;
+            s[GUARD] = binary(&mut p, b"&&", previous, fallthrough)?;
+        }
+        s[PC] = i + 1;
+        if depth >= 64 { return None; }
+        stack[depth] = s;
+        depth = depth + 1;
+    }
+    if depth != 0 { return None; }
+    for i in 0usize..53 { if (i as u64) < accepted && !seen[i] { return None; } }
+    conclude(&mut p, valid, admitted, bad)?;
+    put(&mut p.out, b"],{\"checked_words\":");
+    number(&mut p.out, accepted);
+    put(&mut p.out, b",\"max_steps_to_partition\":{\"success\":");
+    number(&mut p.out, costs[0]);
+    put(&mut p.out, b",\"short-or-oversize\":");
+    number(&mut p.out, costs[1]);
+    put(&mut p.out, b",\"bad-alignment\":");
+    number(&mut p.out, costs[2]);
+    put(&mut p.out, b"}}]");
+    take(&mut p.out)
+}

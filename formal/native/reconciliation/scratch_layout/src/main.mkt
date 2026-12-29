@@ -1,0 +1,359 @@
+// Verify each C body's static scratch storage in the complete translation
+// unit. Every selected name belongs to a single contiguous region, from
+// the generated prototype through the closing brace of its finish hook.
+use std::byte_fields::contains_identifier;
+use std::byte_fields::identifier;
+use std::byte_fields::line;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::entry;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_pool::size;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::bytes::ends_with;
+use std::bytes::equal;
+use std::source_text::unique;
+use std::source_text::words;
+use std::json_text::compact;
+use std::json_string::encode_ascii;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::file_args::read_argument;
+
+fn refuse(message: &[u8]) -> Option<()> uses io {
+    eprint_bytes(&message);
+    eprint_bytes(b"\n");
+    None
+}
+
+struct Hooks {
+    names: Pool,
+    repeated: Pool,
+}
+
+fn branch(text: &[u8]) -> bool {
+    contains_identifier(&text,b"if") || contains_identifier(&text,b"goto") ||
+    contains_identifier(&text,b"switch") || contains_identifier(&text,b"while") ||
+    contains_identifier(&text,b"return") || contains_identifier(&text,b"for")
+}
+
+fn hook_line(h: &mut Hooks, raw: &[u8], prefix: &[u8], conditional: bool)
+    -> Option<()> uses alloc,io
+{
+    let start = find(&raw,&prefix,0);
+    if start == raw.len() { return Some(()); }
+    if start != 2 || !starts_with(&raw,b"  ") || !ends_with(&raw,b"();") ||
+        prefix.len() >= raw.len()-2 || raw.len()-prefix.len() < 6 {
+        return refuse(b"unrecognized model lifetime call");
+    }
+    let left = prefix.len()+1;
+    let right = raw.len()-3;
+    if left >= right || find(&raw,&prefix,3) != raw.len() { return refuse(b"unrecognized model lifetime call"); }
+    let id = identifier(&raw,left)?;
+    if id.start != left || id.end != right { return refuse(b"unrecognized model lifetime call"); }
+    if conditional { return refuse(b"conditional initialization or shutdown"); }
+    let n = size(&h.names);
+    let key = intern(&mut h.names,&raw[left..right])?;
+    if key < n { let flag = intern(&mut h.repeated,&raw[left..right])?; }
+    Some(())
+}
+
+fn hooks(model: &[u8], marker: &[u8], prefix: &[u8]) -> Option<Hooks> uses alloc,io {
+    let begin = find(&model,&marker,0);
+    if begin >= model.len() { return None; }
+    let end = find(&model,b"\n}",begin);
+    if end >= model.len() || end <= begin { return None; }
+    let mut h = Hooks { names:pool(), repeated:pool() };
+    let mut conditional = false;
+    let mut pos = begin;
+    while pos < end
+        invariant end <= model.len()
+        decreases end-pos
+    {
+        let span = line(&model[0..end],pos)?;
+        if span.start > span.end || span.end > end || span.next <= pos { return None; }
+        if branch(&model[span.start..span.end]) { conditional = true; }
+        hook_line(&mut h,&model[span.start..span.end],&prefix,conditional)?;
+        pos = span.next;
+    }
+    if size(&h.names) == 0 { return None; }
+    Some(h)
+}
+
+fn once(h: &Hooks, name: &[u8]) -> bool {
+    match locate(&h.names,&name) {
+        None => false,
+        Some(_) => match locate(&h.repeated,&name) { Some(_) => false, None => true },
+    }
+}
+
+fn scratch(name: &[u8]) -> bool {
+    if name.len() <= 4 || !starts_with(&name,b"zghz") { return false; }
+    for i in 4usize..name.len() {
+        if name[i] < 48 || name[i] > 57 { return false; }
+    }
+    true
+}
+
+fn word_byte(c: u8) -> bool {
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95
+}
+
+struct Region {
+    start: usize,
+    end: usize,
+}
+
+struct Owners {
+    names: Pool,
+    regions: Vec<Region>,
+}
+
+fn claim(all: &mut Owners, name: &[u8], first: usize, end: usize) -> Option<()> uses alloc,io {
+    let key = intern(&mut all.names,&name)?;
+    if key != all.regions.len() { return refuse(b"shared temporary between routines"); }
+    let room = vec_try_reserve(&mut all.regions,1);
+    if !room { return None; }
+    vec_push(&mut all.regions,Region { start:first, end:end });
+    Some(())
+}
+
+// In each selected region every reference must be declared there.
+// In the full model no selected name may occur outside its own region.
+fn references(text: &[u8], local: &Pool, all: &Owners, whole: bool) -> Option<()> uses io {
+    let mut pos = 0usize;
+    while pos < text.len()
+        decreases text.len()-pos
+    {
+        let p = find(&text,b"zghz",pos);
+        if p == text.len() { break; }
+        if p < pos || p >= text.len() { return None; }
+        let id = identifier(&text,p)?;
+        if id.end <= p || id.end > text.len() { return None; }
+        pos = id.end;
+        if p > 0 && word_byte(text[p-1]) { continue; }
+        if !scratch(&text[p..pos]) { continue; }
+        if whole {
+            match locate(&all.names,&text[p..pos]) {
+                None => {},
+                Some(i) => {
+                    if i >= all.regions.len() { return None; }
+                    if p < all.regions[i].start || pos > all.regions[i].end {
+                        return refuse(b"nonlocal use of selected scratch names");
+                    }
+                },
+            }
+        } else {
+            match locate(&local,&text[p..pos]) {
+                None => { return refuse(b"foreign or undeclared scratch reference"); },
+                Some(_) => {},
+            }
+        }
+    }
+    Some(())
+}
+
+struct Storage {
+    names: Pool,
+    kinds: Vec<u8>,
+}
+
+fn declaration(c: &mut Storage, text: &[u8], declared: &mut Writer) -> Option<()> uses alloc,io {
+    if !ends_with(&text,b";") { return Some(()); }
+    let mut kind = 0u8;
+    let mut start = 0usize;
+    if starts_with(&text,b"sail_int ") { start = 9; kind = 73; }
+    else if starts_with(&text,b"lbits ") { start = 6; kind = 66; }
+    else if starts_with(&text,b"struct zAccessDescriptor ") { start = 25; kind = 68; }
+    else if starts_with(&text,b"struct zFPCRType ") { start = 17; kind = 70; }
+    else { return Some(()); }
+    if start >= text.len() || !scratch(&text[start..text.len()-1]) { return Some(()); }
+    let id = intern(&mut c.names,&text[start..text.len()-1])?;
+    if id != c.kinds.len() { return refuse(b"repeated static cell"); }
+    let ready = vec_try_reserve(&mut c.kinds,1);
+    if !ready { return None; }
+    vec_push(&mut c.kinds,kind);
+    put(&mut declared,&text);
+    put(&mut declared,b"\n");
+    Some(())
+}
+
+fn declarations(front: &[u8], name: &[u8]) -> Option<Storage> uses alloc,io {
+    let mut cells = Storage { names:pool(), kinds:vec_new() };
+    let mut declared = writer();
+    let mut pos = 0usize;
+    while pos < front.len()
+        decreases front.len()-pos
+    {
+        let row = line(&front,pos)?;
+        if row.end < pos || row.end > front.len() || row.next <= pos { return None; }
+        declaration(&mut cells,&front[pos..row.end],&mut declared)?;
+        pos = row.next;
+    }
+    let mut managed = false;
+    for i in 0usize..cells.kinds.len() {
+        if i >= cells.kinds.len() { return None; }
+        if cells.kinds[i] == 73 || cells.kinds[i] == 66 { managed = true; }
+    }
+    if !managed { eprint_bytes(b"repeated static cell\n"); return None; }
+    put(&mut declared,b"\nvoid startup_");
+    put(&mut declared,&name);
+    put(&mut declared,b"(void)\n");
+    let expected = finish(declared)?;
+    let start = find(&front,b"\n\n",0);
+    if start >= front.len() || front.len()-start < 2 ||
+            !starts_with(&front[start+2..front.len()],&expected) {
+        eprint_bytes(b"noncontiguous scratch declarations\n");
+        return None;
+    }
+    Some(cells)
+}
+
+fn lifecycle(text: &[u8], name: &[u8], cells: &Storage, create: bool)
+    -> Option<()> uses alloc,io
+{
+    let mut out = writer();
+    if create { put(&mut out,b"void startup_"); } else { put(&mut out,b"void finish_"); }
+    put(&mut out,&name);
+    put(&mut out,b"(void) { ");
+    for i in 0usize..cells.kinds.len() {
+        if i >= cells.kinds.len() { return None; }
+        let ix = if create { i } else { cells.kinds.len()-1-i };
+        if ix >= cells.kinds.len() { return None; }
+        let kind = cells.kinds[ix];
+        if kind != 73 && kind != 66 { continue; }
+        let var = entry(&cells.names,ix)?;
+        if create { put(&mut out,b"CREATE("); } else { put(&mut out,b"KILL("); }
+        if kind == 73 { put(&mut out,b"sail_int"); } else { put(&mut out,b"lbits"); }
+        put(&mut out,b")(&");
+        put(&mut out,&var);
+        put(&mut out,b"); ");
+    }
+    put(&mut out,b"}");
+    let expected = finish(out)?;
+    let actual = words(&text)?;
+    if unique(&actual,&expected) { return Some(()); }
+    if create { return refuse(b"different startup"); }
+    refuse(b"different finish")
+}
+
+fn write_cells(out: &mut Writer, cells: &Storage, managed: bool) -> Option<()> uses alloc {
+    put(&mut out,b"{");
+    let mut first = true;
+    for i in 0usize..cells.kinds.len() {
+        if i >= cells.kinds.len() { return None; }
+        let kind = cells.kinds[i];
+        if managed != (kind == 73 || kind == 66) { continue; }
+        if !first { put(&mut out,b","); }
+        first = false;
+        let name = entry(&cells.names,i)?;
+        let key = encode_ascii(&name)?;
+        put(&mut out,&key);
+        if kind == 73 { put(&mut out,b":\"I\""); }
+        else if kind == 66 { put(&mut out,b":\"B\""); }
+        else if kind == 68 { put(&mut out,b":\"struct zAccessDescriptor\""); }
+        else if kind == 70 { put(&mut out,b":\"struct zFPCRType\""); }
+        else { return None; }
+    }
+    put(&mut out,b"}");
+    Some(())
+}
+
+// Searching backwards from a selected body avoids rescanning the
+// complete translation unit for each prototype.
+fn prototype(model: &[u8], start: usize) -> Option<usize> {
+    if start > model.len() { return None; }
+    let mut pos = start;
+    while pos > 0
+        invariant pos <= start && start <= model.len()
+        decreases pos
+    {
+        pos -= 1;
+        if model[pos] == 10 && starts_with(&model[pos..start],b"\nunit ") {
+            return Some(pos+1);
+        }
+    }
+    Some(0)
+}
+
+// Bind a checked source to its externally indexed byte range before
+// interpreting declarations or reading the trailing shutdown routine.
+fn routine(out: &mut Writer, all: &mut Owners, model: &[u8], name: &[u8],
+           text: &[u8], start: usize, end: usize) -> Option<()> uses alloc,io {
+    if start >= end || end > model.len() || !equal(&text,&model[start..end]) {
+        return refuse(b"wrong C body");
+    }
+    let begin = prototype(&model,start)?;
+    let stop = find(&model,b"\n}",end);
+    if begin >= start || stop < end || stop >= model.len() || model.len()-stop < 2 { return None; }
+    let close = stop+2;
+    let head = concat(b"unit ",&name)?;
+    let sig = concat(&head,b"(")?;
+    if !starts_with(&model[begin..start],&sig) { return refuse(b"missing generated prototype"); }
+    let cells = declarations(&model[begin..start],&name)?;
+    lifecycle(&model[begin..start],&name,&cells,true)?;
+    lifecycle(&model[end..close],&name,&cells,false)?;
+    references(&model[begin..close],&cells.names,&all,false)?;
+    for i in 0usize..size(&cells.names) {
+        let key = entry(&cells.names,i)?;
+        claim(&mut all,&key,begin,close)?;
+    }
+    let label = encode_ascii(&name)?;
+    put(&mut out,&label);
+    put(&mut out,b":[");
+    write_cells(&mut out,&cells,true)?;
+    put(&mut out,b",");
+    write_cells(&mut out,&cells,false)?;
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn check() -> Option<Vec<u8>> uses fs,env,alloc,io {
+    let model = read_argument(1,536870912)?;
+    let raw = read_argument(2,33554432)?;
+    let doc = compact(&raw)?;
+    let init = hooks(&model,b"\nvoid model_init(void)\n{",b"startup_z")?;
+    let fini = hooks(&model,b"\nvoid model_fini(void)\n{",b"finish_z")?;
+    let rows = array_offsets(&doc,0)?;
+    let mut all = Owners { names:pool(), regions:vec_new() };
+    let mut out = writer();
+    let mut visited = pool();
+    put(&mut out,b"{");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = array_offsets(&doc,rows[i])?;
+        if row.len() != 4 { return None; }
+        let name = string(&doc,row[0])?;
+        let key = intern(&mut visited,&name)?;
+        if key != i { eprint_bytes(b"repeated function\n"); return None; }
+        if !once(&init,&name) || !once(&fini,&name) {
+            eprint_bytes(b"missing or repeated model lifetime hook\n");
+            return None;
+        }
+        let text = string(&doc,row[1])?;
+        let start = unsigned(&doc,row[2])?;
+        let end = unsigned(&doc,row[3])?;
+        if end > model.len() as u64 || start >= end { return None; }
+        if i > 0 { put(&mut out,b","); }
+        routine(&mut out,&mut all,&model,&name,&text,start as usize,end as usize)?;
+    }
+    put(&mut out,b"}\n");
+    references(&model,&visited,&all,true)?;
+    finish(out)
+}
+
+fn main() -> u8 uses fs,env,alloc,io {
+    match check() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid scratch layout\n"); 1 },
+    }
+}

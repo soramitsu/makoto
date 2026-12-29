@@ -1,0 +1,261 @@
+// Words in the private stack and indirect result use the same lane
+// representation. Only a complete spill may restore a saved identity.
+use std::symbolic_bytes::Word;
+use std::symbolic_bytes::load;
+use std::symbolic_bytes::load_bits;
+use std::symbolic_bytes::store;
+use std::symbolic_bytes::store_bits;
+use std::bit_fields::relative;
+use std::bit_fields::sign_extend;
+use std::little_endian::load32;
+use std::little_endian::load_uint;
+use std::json::field;
+use std::json_matrix::unsigned_row;
+use std::json_value::array_offsets;
+use std::bytes::equal;
+
+pub fn locate(image: &[u8], index: &[u8]) -> Option<View> {
+    let libs = array_offsets(&index,field(&index,0,b"dylibs"))?;
+    if libs.len() == 0 { return None; }
+    let lib = unsigned_row(&index,libs[0],2)?;
+    if lib.len() != 2 { return None; }
+    let a = lib[0] as usize;
+    let b = lib[1] as usize;
+    if b > image.len() || a > b || !equal(&image[a..b],b"/usr/lib/libSystem.B.dylib") { return None; }
+    let segs = array_offsets(&index,field(&index,0,b"segments"))?;
+    let mut view = View { base: 0, start: 0, size: 0, guard: 0 };
+    for i in 0usize..segs.len() {
+        if i >= segs.len() { return None; }
+        let seg = unsigned_row(&index,segs[i],7)?;
+        if seg.len() != 7 { return None; }
+        let name = seg[0] as usize;
+        if name > image.len() || image.len()-name < 16 { return None; }
+        if !equal(&image[name..name+7],b"__TEXT\0") { continue; }
+        if view.size != 0 || seg[4] == 0 || seg[4] > seg[2] || seg[5] != 5 || seg[6] != 5 { return None; }
+        view.base = seg[1];
+        view.start = seg[3] as usize;
+        view.size = seg[4] as usize;
+    }
+    let fixups = array_offsets(&index,field(&index,0,b"patches"))?;
+    let mut found = false;
+    for i in 0usize..fixups.len() {
+        if i >= fixups.len() { return None; }
+        let at = fixups[i];
+        let cells = array_offsets(&index,at)?;
+        if cells.len() == 1 { continue; }
+        let patch = unsigned_row(&index,at,5)?;
+        if patch.len() != 5 { return None; }
+        let lo = patch[1] as usize;
+        let hi = patch[2] as usize;
+        if hi > image.len() || lo > hi { return None; }
+        if !equal(&image[lo..hi],b"___stack_chk_guard") { continue; }
+        if found || patch[3] != 1 || patch[4] != 0 { return None; }
+        found = true;
+        view.guard = patch[0];
+    }
+    if !found || view.size == 0 || view.start > image.len() || view.size > image.len()-view.start { return None; }
+    Some(view)
+}
+
+// 0 is uninitialized, 1 concrete, 2 stack, 3 result, 4 guard address,
+// 5 opaque frame pointer, link register or canary (IDs 0, 1 and 2).
+#[derive(Copy)]
+struct Value { kind: u8, bits: u128 }
+
+struct Cpu {
+    reg: [Value;64],
+    frame: [u64;1024],
+    out: [u64;256],
+    sp: usize,
+    size: usize,
+    flags: u8,
+}
+
+fn reg(cpu: &Cpu, r: usize, base: bool) -> Option<Value> {
+    if r == 31 && base { return Some(Value { kind: 2, bits: cpu.sp as u128 }); }
+    if r >= 64 || cpu.reg[r].kind == 0 { return None; }
+    Some(cpu.reg[r])
+}
+
+fn plus(v: Value, off: i64) -> Option<Value> {
+    if v.kind < 1 || v.kind > 4 || v.bits > u64::MAX as u128 { return None; }
+    let address = relative(v.bits as u64,off as% u64,64,0)?;
+    Some(Value { kind: v.kind, bits: address as u128 })
+}
+
+fn fetch(mem: &[u64], i: usize, width: usize) -> Option<Value> {
+    if width == 16 {
+        let n = load_bits(&mem,i,width)?;
+        return Some(Value { kind: 1, bits: n });
+    }
+    match load(&mem,i,width) {
+        Word::Symbol(id) => Some(Value { kind: 5, bits: id as u128 }),
+        Word::Bits(n) => Some(Value { kind: 1, bits: n as u128 }),
+        Word::Invalid => None,
+    }
+}
+
+fn write(mem: &mut [u64], i: usize, width: usize, value: Value) -> Option<()> {
+    if value.kind == 1 {
+        let ok = store_bits(&mut mem,i,width,value.bits);
+        if !ok { return None; }
+    } else {
+        if value.kind != 5 || value.bits > 2 || width != 8 { return None; }
+        let token = Word::Symbol(value.bits as u64);
+        let ok = store(&mut mem,i,width,token);
+        if !ok { return None; }
+    }
+    Some(())
+}
+
+fn input(cpu: &Cpu, image: &[u8], view: &View, p: Value, width: usize) -> Option<Value> {
+    if p.bits > u64::MAX as u128 { return None; }
+    let addr = p.bits as u64;
+    if p.kind == 1 {
+        if addr == view.guard && width == 8 { return Some(Value { kind: 4, bits: 0 }); }
+        if addr < view.base { return None; }
+        let delta = (addr-view.base) as usize;
+        if delta > view.size || width > view.size-delta || view.start > image.len() || delta > image.len()-view.start { return None; }
+        let value = load_uint(&image,view.start+delta,width)?;
+        return Some(Value { kind: 1, bits: value });
+    }
+    if p.kind == 4 && addr == 0 && width == 8 { return Some(Value { kind: 5, bits: 2 }); }
+    let i = addr as usize;
+    if p.kind == 2 && i >= cpu.sp { return fetch(&cpu.frame,i,width); }
+    if p.kind == 3 && i <= cpu.size && width <= cpu.size-i { return fetch(&cpu.out,i,width); }
+    None
+}
+
+fn move_bytes(cpu: &mut Cpu, image: &[u8], view: &View, p: Value, r: usize, width: usize, reading: bool)
+    -> Option<()>
+{
+    if r >= 64 { return None; }
+    if reading {
+        let v = input(&cpu,&image,&view,p,width)?;
+        cpu.reg[r] = v;
+        return Some(());
+    }
+    if p.bits > 1024 { return None; }
+    let i = p.bits as usize;
+    let value = reg(&cpu,r,false)?;
+    if p.kind == 2 && i >= cpu.sp { return write(&mut cpu.frame,i,width,value); }
+    if p.kind == 3 && i <= cpu.size && width <= cpu.size-i { return write(&mut cpu.out,i,width,value); }
+    None
+}
+
+// Handle the two slots in architectural order with one base calculation.
+fn memory(cpu: &mut Cpu, image: &[u8], view: &View, w: u32, d: usize, rn: usize) -> Option<()> {
+    let op = w & 0xffc00000;
+    let addr = reg(&cpu,rn,true)?;
+    let reading = (w & 0x400000) != 0;
+    if op == 0xa9000000 || op == 0xa9400000 || op == 0x29000000 ||
+       op == 0xad000000 || op == 0xad400000 {
+        let vector = (w & 0x4000000) != 0;
+        let size = if vector { 16i64 } else if (w>>31) != 0 { 8i64 } else { 4i64 };
+        let offset = sign_extend(((w>>15)&127) as u64,7)?;
+        if offset < -64 || offset > 63 || size < 4 || size > 16 { return None; }
+        let first = plus(addr,size*offset)?;
+        let second = plus(first,size)?;
+        let bank = if vector { 32usize } else { 0usize };
+        let a = d | bank;
+        let b = (((w>>10)&31) as usize) | bank;
+        if reading && (a == b || a == 31 || b == 31) { return None; }
+        move_bytes(&mut cpu,&image,&view,first,a,size as usize,reading)?;
+        return move_bytes(&mut cpu,&image,&view,second,b,size as usize,reading);
+    }
+    if reading && d == 31 { return None; }
+    if op == 0xf9000000 || op == 0xf9400000 {
+        let p = plus(addr,8*(((w>>10)&4095) as i64))?;
+        return move_bytes(&mut cpu,&image,&view,p,d,8,reading);
+    }
+    let mode = w & 0xffe00c00;
+    if mode != 0xf8000000 && mode != 0xf8400000 && mode != 0x3c800000 { return None; }
+    let p = plus(addr,sign_extend(((w>>12)&511) as u64,9)?)?;
+    if mode == 0x3c800000 { return move_bytes(&mut cpu,&image,&view,p,d|32,16,false); }
+    move_bytes(&mut cpu,&image,&view,p,d,8,reading)
+}
+
+fn step(cpu: &mut Cpu, image: &[u8], view: &View, base: u64, i: usize, w: u32) -> Option<usize> {
+    if i >= 128 || base > u64::MAX-512 { return None; }
+    let d = (w&31) as usize;
+    let rn = ((w>>5)&31) as usize;
+    let op = w & 0xffc00000;
+    let imm = (w>>10)&4095;
+    if d >= 32 { return None; }
+    if op == 0x91000000 || op == 0xd1000000 {
+        let delta = if op == 0xd1000000 { -(imm as i64) } else { imm as i64 };
+        let addr = plus(reg(&cpu,rn,true)?,delta)?;
+        if d == 31 {
+            if addr.kind != 2 || addr.bits > 1024 || addr.bits%16 != 0 { return None; }
+            cpu.sp = addr.bits as usize;
+        } else { cpu.reg[d] = addr; }
+    } else if (w&0x9f000000) == 0x90000000 {
+        if d == 31 { return None; }
+        let page = (base+4*(i as u64)) & 0xfffffffffffff000;
+        let bits = (((w>>5)&0x7ffff)<<2) | ((w>>29)&3);
+        let ptr = relative(page,bits as u64,21,12)?;
+        cpu.reg[d] = Value { kind: 1, bits: ptr as u128 };
+    } else if w == 0x6f00e400 {
+        cpu.reg[32] = Value { kind: 1, bits: 0 };
+    } else if (w&0xffc0001f) == 0x7100001f {
+        let r = reg(&cpu,rn,false)?;
+        if r.kind != 1 { return None; }
+        cpu.flags = if (r.bits&0xffffffff) == imm as u128 { 2u8 } else { 1u8 };
+    } else if (w&0xffe0fc1f) == 0xeb00001f {
+        let a = reg(&cpu,rn,false)?;
+        let b = reg(&cpu,((w>>16)&31) as usize,false)?;
+        if a.kind != b.kind || (a.kind == 5 && a.bits != b.bits) { return None; }
+        cpu.flags = if a.bits == b.bits { 2u8 } else { 1u8 };
+    } else if (w&0xff000010) == 0x54000000 {
+        if (w&15) > 1 || cpu.flags == 0 { return None; }
+        if (cpu.flags == 2) == ((w&1) == 0) {
+            let target = relative(i as u64,((w>>5)&0x7ffff) as u64,19,0)?;
+            return Some(target as usize);
+        }
+    } else if (w&0xff000000) == 0x35000000 {
+        let v = reg(&cpu,d,false)?;
+        if v.kind != 1 { return None; }
+        if (v.bits&0xffffffff) != 0 {
+            let target = relative(i as u64,((w>>5)&0x7ffff) as u64,19,0)?;
+            return Some(target as usize);
+        }
+    } else if (w>>26) == 5 {
+        let target = relative(i as u64,(w&0x3ffffff) as u64,26,0)?;
+        return Some(target as usize);
+    } else { memory(&mut cpu,&image,&view,w,d,rn)?; }
+    Some(i+1)
+}
+
+pub fn execute(image: &[u8], view: &View, code: &[u8], base: u64, size: usize, tag: usize) -> Option<Trace> {
+    if size == 0 || size > 256 || code.len() == 0 || code.len() > 512 ||
+       code.len()%4 != 0 || base%4 != 0 || tag > 255 { return None; }
+    let mut cpu = Cpu {
+        reg: [Value { kind: 0, bits: 0 };64],
+        frame: [0u64;1024], out: [0u64;256], sp: 1024, size: size, flags: 0,
+    };
+    cpu.reg[0] = Value { kind: 1, bits: tag as u128 };
+    cpu.reg[8] = Value { kind: 3, bits: 0 };
+    cpu.reg[29] = Value { kind: 5, bits: 0 };
+    cpu.reg[30] = Value { kind: 5, bits: 1 };
+    cpu.reg[31] = Value { kind: 1, bits: 0 };
+    let mut trace = Trace { bytes: [0u8;256], seen: [false;128] };
+    let mut i = 0usize;
+    for attempt in 0usize..128 {
+        if i >= 128 || i >= code.len()/4 || trace.seen[i] { return None; }
+        trace.seen[i] = true;
+        let w = load32(&code,i*4);
+        if w == 0xd65f03c0 {
+            if cpu.sp != 1024 || cpu.reg[29].kind != 5 || cpu.reg[29].bits != 0 ||
+               cpu.reg[30].kind != 5 || cpu.reg[30].bits != 1 { return None; }
+            for k in 0usize..size {
+                if k >= 256 { return None; }
+                let cell = cpu.out[k];
+                if cell == 0 || cell > 256 { return None; }
+                trace.bytes[k] = (cell-1) as u8;
+            }
+            return Some(trace);
+        }
+        i = step(&mut cpu,&image,&view,base,i,w)?;
+    }
+    None
+}

@@ -1,0 +1,151 @@
+mod links;
+mod report;
+mod modules;
+mod render;
+mod observation;
+mod storage;
+mod capture;
+mod controls;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::bytes::equal;
+
+fn json(n: usize, exact: bool) -> Option<Vec<u8>> uses env,alloc,fs {
+    let path = path_argument(n)?;
+    std::json_file::read(&path,67108864,exact)
+}
+
+fn run() -> Option<Vec<u8>> uses env,alloc,fs {
+    let action = path_argument(1)?;
+    if equal(&action,b"series") {
+        let job = path_argument(2)?;
+        let bundle = path_argument(3)?;
+        let dir = path_argument(4)?;
+        let plan = json(5,false)?;
+        return links::series(&job,&bundle,&dir,&plan);
+    }
+    if equal(&action,b"stages") {
+        let job = path_argument(2)?;
+        return links::stages(&job);
+    }
+    if equal(&action,b"labels") || equal(&action,b"vm") {
+        let plan = json(2,false)?;
+        return report::vm(&plan,equal(&action,b"labels"));
+    }
+    if equal(&action,b"manifest") || equal(&action,b"tag-report") || equal(&action,b"link-report") {
+        let job = path_argument(2)?;
+        let dir = path_argument(3)?;
+        if equal(&action,b"manifest") {
+            let plan = json(4,false)?;
+            return report::manifest(&job,&dir,&plan);
+        }
+        return report::additional(&job,&dir,equal(&action,b"link-report"));
+    }
+    if equal(&action,b"proofs") || equal(&action,b"tags") {
+        let job = path_argument(2)?;
+        let s1 = path_argument(3)?;
+        return modules::proofs(&job,&s1,equal(&action,b"tags"));
+    }
+    if equal(&action,b"groups") || equal(&action,b"inventory") || equal(&action,b"compare") {
+        let job = path_argument(2)?;
+        let list = read_argument(3,4096)?;
+        if equal(&action,b"compare") {
+            let tree = path_argument(4)?;
+            return modules::inventory(&job,&list,&tree,false);
+        }
+        return modules::inventory(&job,&list,b"",equal(&action,b"groups"));
+    }
+    if equal(&action,b"config") || equal(&action,b"link-config") {
+        let model = path_argument(2)?;
+        return render::config(&model,equal(&action,b"link-config"));
+    }
+    if equal(&action,b"kernel") {
+        let job = path_argument(2)?;
+        return render::kernel(&job);
+    }
+    if equal(&action,b"generate") || equal(&action,b"common") || equal(&action,b"signed") {
+        let job = path_argument(2)?;
+        let cases = json(3,true)?;
+        if equal(&action,b"generate") { return render::generate(&job,&cases); }
+        return render::common(&job,&cases,equal(&action,b"signed"));
+    }
+    if equal(&action,b"samples") {
+        let job = path_argument(2)?;
+        let saved = path_argument(3)?;
+        let plan = json(4,false)?;
+        let name = path_argument(5)?;
+        return observation::samples(&job,&saved,&plan,&name);
+    }
+    if equal(&action,b"prepare") {
+        let job = path_argument(2)?;
+        let saved = path_argument(3)?;
+        let plan = json(4,false)?;
+        let k = std::decimal::argument(5,5)?;
+        return observation::prepare(&job,&saved,&plan,k as usize);
+    }
+    if equal(&action,b"assemble") {
+        let job = path_argument(2)?;
+        return observation::assemble(&job);
+    }
+    if equal(&action,b"edit") {
+        let folder = path_argument(2)?;
+        let plan = json(3,false)?;
+        let slot = std::decimal::argument(4,5)?;
+        return controls::edit(&folder,&plan,slot as usize);
+    }
+    if equal(&action,b"control") {
+        let packet = json(2,false)?;
+        return controls::control(&packet);
+    }
+    if equal(&action,b"install") {
+        let previous = path_argument(2)?;
+        let packet = json(3,false)?;
+        let target = path_argument(4)?;
+        return controls::install(&previous,&packet,&target);
+    }
+    if equal(&action,b"diagnostics") {
+        let expected = json(2,true)?;
+        let events = read_argument(3,16777216)?;
+        return controls::verify(&expected,&events);
+    }
+    if equal(&action,b"release") || equal(&action,b"verify") {
+        let file = read_argument(2,16777216)?;
+        return capture::event(&file,equal(&action,b"verify"));
+    }
+    if equal(&action,b"array") {
+        let dir = path_argument(2)?;
+        let n = std::decimal::argument(3,4096)?;
+        return capture::array(&dir,n as usize);
+    }
+    if equal(&action,b"evidence") {
+        let ofuda = json(2,true)?;
+        return capture::evidence(&ofuda);
+    }
+    if equal(&action,b"tools") {
+        let compiler = path_argument(2)?;
+        let harness = path_argument(3)?;
+        return capture::tools(&compiler,&harness);
+    }
+    if equal(&action,b"identities") {
+        let plan = json(2,false)?;
+        return capture::identities(&plan);
+    }
+    if equal(&action,b"expand") {
+        let data = read_argument(2,67108864)?;
+        return capture::expand(&data);
+    }
+    if equal(&action,b"gzip") {
+        let stream = read_argument(2,67108864)?;
+        let raw = read_argument(3,67108864)?;
+        let platform = path_argument(4)?;
+        return capture::gzip(&stream,&raw,&platform);
+    }
+    None
+}
+
+fn main() -> u8 uses env,alloc,fs,io {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"Invalid nested-loan archive, release or source controls\n"); 1 },
+    }
+}

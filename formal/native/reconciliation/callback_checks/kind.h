@@ -1,0 +1,1 @@
+enum zBranchType { zBranchType_DIRCALL, zBranchType_INDCALL, zBranchType_ERET, zBranchType_DBGEXIT, zBranchType_RET, zBranchType_DIR, zBranchType_INDIR, zBranchType_EXCEPTION, zBranchType_TMFAIL, zBranchType_RESET, zBranchType_UNKNOWN };

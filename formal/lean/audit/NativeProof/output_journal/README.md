@@ -4,7 +4,7 @@ Run from `formal/lean` using a Kamotsu built from this checkout.
 
 ```sh
 bash audit/NativeProof/local_output_controls.sh
-lake env python3 -B audit/NativeProof/kvstore_controls.py --lean --export-history history
+lake env bash audit/NativeProof/kvstore_controls.sh --lean --export-history history
 bash audit/NativeProof/local_output_controls.sh --history history --all-swaps
 ```
 

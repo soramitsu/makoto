@@ -10,10 +10,9 @@ import shutil
 import subprocess
 
 from decode_syntax import require
-from top_control import MODEL, checked, source, write_json
+from top_control import MODEL, checked, digest, source, write_json
 from top_native import NEW_RUNTIME
-from thumb_patch import A32, A64, PC, body, digest
-from thumb_reset import ARM_INPUTS, CASES, FIELDS, MODELS, TRACE_PINS, abi, versions
+from thumb_reset import ARM_INPUTS, CASES, FIELDS, MODELS, TRACE_PINS, abi, bodies, copy_reader, versions
 
 
 HERE = Path(__file__).resolve().parent
@@ -62,9 +61,10 @@ def read_plan(code):
     require(b"enum z__InstrEnc { z__A64, z__A32, z__T16, z__T32 };" in code, "encoding order")
     start = code.index(b"\nunit z__InstructionExecute(unit ")+1
     instruction=code[start:code.index(b"\n}\n",start)+2].decode()
+    a32, a64, pc = bodies(code)
     return (increment(instruction,"zghz3262546","zghz3262547","zghz3262548"),
-            increment(body(code,PC)[1],"zghz3262524","zghz3262525","zghz3262526"),
-            valid_il(body(code,A64)[1]),valid_il(body(code,A32)[1]))
+            increment(pc,"zghz3262524","zghz3262525","zghz3262526"),
+            valid_il(a64),valid_il(a32))
 
 
 def read_source(src):
@@ -253,8 +253,9 @@ def check_all(arm,model,collection,lean_bin,out):
     write_json(out/"differences.json",comparison(traces))
     text,names,unique=proof(traces,plans)
     proof_log=kernel(lean_bin,out,text,names,altered_rows(traces,plans))
-    for file in ("thumb_reset.py","thumb_patch.py","thumb_machine.c","thumb_audit.py",
-                 "thumb_variant.py","top_control.py","top_lower.py","top_reader.py","top_correction.py",
+    copy_reader(out)
+    for file in ("thumb_reset.py","thumb_machine.c","thumb_audit.py",
+                 "top_control.py","top_lower.py","top_reader.py","top_correction.py",
                  "top_native.py","decode_syntax.py"):
         shutil.copyfile(HERE/file,out/file)
     report={"collection":digest((collection/"collection.json").read_bytes()),
@@ -266,7 +267,7 @@ def check_all(arm,model,collection,lean_bin,out):
             "shared_conditional_branch_result":{
                 profile:{key:{field:rows[key][12][field] for field in ("Z","IT","cond","opcode","taken","pc")}
                          for key in ("beq","bne")} for profile,rows in traces.items()}}
-    report["files"]={p.name:digest(p.read_bytes()) for p in sorted(out.iterdir()) if p.is_file()}
+    report["files"]={str(p.relative_to(out)):digest(p.read_bytes()) for p in sorted(out.rglob("*")) if p.is_file()}
     write_json(out/"report.json",report)
     print(f"{len(names)} proof checks, {report['trials']} complete reset trials, "
           f"{report['states']} rows, {len(proof_log['false_observations'])} false observations rejected")
@@ -282,4 +283,3 @@ def main():
 
 if __name__=="__main__":
     main()
-

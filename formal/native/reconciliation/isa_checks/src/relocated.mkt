@@ -1,0 +1,91 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::json_pointer::resolve;
+use std::json_edit::replace_value;
+
+pub fn change(doc: &[u8], pointer: &[u8], value: &[u8]) -> Option<Vec<u8>> {
+    let pos = resolve(&doc,0,&pointer)?;
+    if doc.len() == 0 { return None; }
+    replace_value(&doc,pos,&value)
+}
+
+fn summary(out: &mut Writer, requests: bool, fixture: &[u8], path: &[u8],
+           replacement: &[u8], expected: &[u8]) -> Option<()> uses alloc {
+    if requests {
+        put(&mut out,b",[\"summary\",");
+        if path.len() == 0 { put(&mut out,&fixture); }
+        else {
+            let data = change(&fixture,&path,&replacement)?;
+            put(&mut out,&data);
+        }
+        put(&mut out,b"]");
+    } else {
+        put(&mut out,b",");
+        put(&mut out,&expected);
+    }
+    Some(())
+}
+
+fn pair(out: &mut Writer, requests: bool, command: &[u8], answer: &[u8]) uses alloc {
+    put(&mut out,b",");
+    if requests { put(&mut out,&command); }
+    else { put(&mut out,&answer); }
+}
+
+pub fn column(requests: bool, fixture: &[u8]) -> Option<Vec<u8>> {
+    if requests && fixture.len() == 0 { return None; }
+    let mut out = writer();
+    if requests {
+        let words = [0xf82a0129u32,0xb7f821e9,0xaa0403f7,0xaa0303f3,0xaa0003e8,0xf00001e0,
+                     0x91300000,0xf9400009,0xd63f0120,0x910063e8,0x90000009,0x9130c129,
+                     0xa90327e8,0x910023e8,0xd0ffff89,0x912cc129,0xa90427e8,0x90000181,
+                     0x9125f421,0x94008b24];
+        put(&mut out,b"[[\"init\",137524,[");
+        for i in 0usize..20usize {
+            let pc = if i < 9 { 0x214c8+4*i } else { 0x21908+4*(i-9) };
+            if i > 0 { put(&mut out,b","); }
+            put(&mut out,b"[");
+            number(&mut out,pc as u64);
+            put(&mut out,b",");
+            number(&mut out,words[i] as u64);
+            put(&mut out,b"]");
+        }
+        put(&mut out,b"],-608,-368,1,0,396496,1]");
+    } else { put(&mut out,b"[20"); }
+
+    pair(&mut out,requests,b"[\"effects\"]",b"null");
+    pair(&mut out,requests,b"[\"continuation\",20,false]",b"null");
+    pair(&mut out,requests,b"[\"controls\"]",
+        b"{\"0x214c8\":\"unknown atomic operation\",\"0x214cc\":\"counter dispatch\",\"0x214e0\":\"shared address\",\"0x214e8\":\"TLV call\",\"0x21910\":\"diagnostic pointer\",\"0x21930\":\"diagnostic call\",\"sleigh\":\"different addend\"}");
+    pair(&mut out,requests,b"[\"memory\"]",b"{}");
+    pair(&mut out,requests,b"[\"continuation\",19,false]",b"\"counter pc sequence\"");
+    pair(&mut out,requests,b"[\"continuation\",20,true]",b"\"counter pc sequence\"");
+    pair(&mut out,requests,b"[\"register\",\"x10\",2]",b"null");
+    pair(&mut out,requests,b"[\"continuation\",20,false]",b"\"atomic increment\"");
+    pair(&mut out,requests,b"[\"instruction\",136392,\"b82a0129\"]",b"\"unknown atomic operation\"");
+    pair(&mut out,requests,b"[\"addresses\",true,[]]",b"33");
+    pair(&mut out,requests,b"[\"addresses\",true,[[\"image\",396496,396504,true]]]",b"\"read-only destination\"");
+
+    let bad = b"\"incomplete counter checks\"";
+    summary(&mut out,requests,&fixture,b"",b"",b"33")?;
+    summary(&mut out,requests,&fixture,b"/2/words",b"1467",&bad)?;
+    if requests {
+        let changed = change(&fixture,b"/2/kinds/ret",b"4")?;
+        summary(&mut out,true,&changed,b"/2/kinds/indirect",b"2",&bad)?;
+    } else { pair(&mut out,false,b"",&bad); }
+    summary(&mut out,requests,&fixture,b"/2/boundaries/high",b"280004",&bad)?;
+    summary(&mut out,requests,&fixture,b"/2/extension/first_masks",b"{\"525\":20}",&bad)?;
+    summary(&mut out,requests,&fixture,b"/2/extension/certificate",b"[]",&bad)?;
+    summary(&mut out,requests,&fixture,b"/2/batch_sha256",b"\"other\"",b"\"different relocated input\"")?;
+    summary(&mut out,requests,&fixture,b"/2/handler/loads",b"7",b"\"unbound handler trace\"")?;
+    summary(&mut out,requests,&fixture,b"/2/handler/rejected",b"[]",b"\"unbound handler trace\"")?;
+    summary(&mut out,requests,&fixture,b"/2/modules",b"{}",b"\"incomplete relocation proof\"")?;
+    summary(&mut out,requests,&fixture,b"/2/layout/separated_pairs",b"23",b"\"unbound runtime layout\"")?;
+    put(&mut out,b"]");
+    let data = finish(out)?;
+    if data.len() == 0 { return None; }
+    Some(data)
+}

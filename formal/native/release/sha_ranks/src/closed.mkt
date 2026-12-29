@@ -1,0 +1,426 @@
+use common::number_at;
+use common::digest;
+use common::words;
+use finalize::node;
+use finalize::raw_array;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::number128;
+use std::byte_writer::integer;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::bytes::find;
+use std::bytes::equal;
+use std::decimal::digits;
+use std::graph::batches;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json::count;
+use std::json_string::encode;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::unsigned128;
+use std::json_value::signed;
+use std::little_endian::load32;
+use std::template::render;
+use std::template::render_one;
+
+fn amount(n: u128) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    number128(&mut out,n);
+    finish(out)
+}
+
+fn has_line(text: &[u8], line: &[u8]) -> bool {
+    let i = find(&text,&line,0);
+    if i >= text.len() || line.len() > text.len()-i { return false; }
+    let j = i+line.len();
+    (i == 0 || text[i-1] == 10) && (j == text.len() || (j < text.len() && text[j] == 10))
+}
+
+// Match the private-memory proof in complete groups of twenty stores.
+// The symbolic evaluator observes the writes independently of Lean.
+fn trace(d: &[u8], text: &[u8], fid: u64, n: usize) -> Option<u64> uses alloc {
+    let f = field(&d,0,b"fn");
+    if !is_value(&d,field(&d,f,b"test"),b"true") || !is_value(&d,field(&d,0,b"unit"),b"true")
+        || !is_value(&d,field(&d,f,b"params"),b"[]") || !is_value(&d,field(&d,f,b"ret"),b"\"Unit\"")
+        || !is_value(&d,field(&d,f,b"effects"),b"[]") || !is_value(&d,field(&d,f,b"requires"),b"[]") { return None; }
+    let levels = array_offsets(&d,field(&d,0,b"depths"))?;
+    if levels.len() != n { return None; }
+    let mut depth = 0u64;
+    for i in 0usize..levels.len() {
+        if i >= levels.len() { return None; }
+        let h = unsigned(&d,levels[i])?;
+        if h > depth { depth = h; }
+    }
+    let rows = array_offsets(&d,field(&d,0,b"writes"))?;
+    if rows.len() == 0 || rows.len() > 1048576 || depth > 2147483647 { return None; }
+    let mut low = i64::MAX;
+    let mut all = writer();
+    put(&mut all,b"def writes");
+    number(&mut all,fid);
+    put(&mut all,b" : List Store := ");
+    for group in 0usize..(rows.len()+19)/20 {
+        if group > 52428 { return None; }
+        let offset = group*20;
+        let fields = [digits(fid)?,digits(offset as u64)?];
+        let tag = render(b"writes@0@_@1@",&fields)?;
+        if group > 0 { put(&mut all,b" ++ "); }
+        put(&mut all,&tag);
+        let mut line = writer();
+        put(&mut line,b"def ");
+        put(&mut line,&tag);
+        put(&mut line,b" : List Store := [");
+        for j in 0usize..20 {
+            if offset > 1048576 || j >= 20 { return None; }
+            if offset+j >= rows.len() { break; }
+            let row = rows[offset+j];
+            if count(&d,row)? != 3 { return None; }
+            let h = signed(&d,item(&d,row,0))?;
+            if h < low { low = h; }
+            if j > 0 { put(&mut line,b", "); }
+            put(&mut line,b"(");
+            integer(&mut line,h);
+            put(&mut line,b", ");
+            integer(&mut line,signed(&d,item(&d,row,1))?);
+            put(&mut line,b", ");
+            number(&mut line,unsigned(&d,item(&d,row,2))?);
+            put(&mut line,b")");
+        }
+        put(&mut line,b"]");
+        let definition = finish(line)?;
+        if !has_line(&text,&definition) { return None; }
+    }
+    let definition = finish(all)?;
+    if depth > 2147483647 || low != -(depth as i64) || !has_line(&text,&definition) { return None; }
+    Some(depth)
+}
+
+struct Call {
+    target: u64, cost: u128, source: Vec<u8>, name: Vec<u8>,
+}
+
+fn callee(d: &[u8], row: usize, pc: u64, body: &[u8], compressor: &[u8], child: &[u8],
+          wide: &[u8]) -> Option<Call> uses alloc {
+    let target = number_at(&d,row,b"pc")?;
+    let bits = number_at(&d,row,b"bits")?;
+    let name = string(&d,field(&d,row,b"name"))?;
+    if bits != 0 {
+        if !((bits == 32 && equal(&name,b"sha2::compress")) || (bits == 64 && equal(&name,b"sha512::compress"))) { return None; }
+        let module = if bits == 32 { copy(b"CompressorSha2")? } else { copy(b"CompressorSha512")? };
+        let k = if bits == 32 { 2945u64 } else { 4801u64 };
+        let args = [digits(pc)?,module,words(&body,body.len(),0)?,digits(k)?,digits(target)?,digits(bits)?];
+        let source = render(&compressor,&args)?;
+        return Some(Call {target:target,cost:k as u128,source:source,name:name});
+    }
+    let rows = array_offsets(&d,field(&d,0,b"loans"))?;
+    let mut which = rows.len();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if unsigned(&d,item(&d,rows[i],0))? == pc {
+            if which != rows.len() { return None; }
+            which = i;
+        }
+    }
+    if which >= rows.len() { return None; }
+    let loan = rows[which];
+    let clause = string(&d,item(&d,loan,3))?;
+    let small = equal(&name,b"sha2::finalize");
+    let large = equal(&name,b"sha512::finalize");
+    if !small && !large && !equal(&name,b"sha512::digest") { return None; }
+    let r = if small { field(&d,0,b"small") } else if large { field(&d,0,b"big") } else { field(&d,0,b"digest") };
+    if number_at(&d,r,b"pc")? != target { return None; }
+    let k = if small || large { unsigned128(&d,field(&d,r,b"complete_instruction_bound"))? }
+            else { unsigned128(&d,field(&d,r,b"inclusive_u64_instruction_bound"))? };
+    let source = if large {
+        let tag = unsigned(&d,item(&d,loan,1))?;
+        if tag >= 4 { return None; }
+        let cap = unsigned(&d,item(&d,loan,2))?;
+        let args = [digits(pc)?,raw_array(&body)?,digits(tag)?,digits(cap)?,amount(k)?,clause,digits(which as u64)?];
+        render(&wide,&args)?
+    } else {
+        let module = if small { copy(b"FinalizeProgress")? }
+                     else { let address = digits(target)?; render_one(b"CompleteSha512Digest.E@0@",&address)? };
+        let rule = if small { copy(b"finalize")? } else { copy(b"entry")? };
+        let args = [digits(pc)?,module,raw_array(&body)?,digits(target)?,amount(k)?,clause,rule,digits(which as u64)?];
+        render(&child,&args)?
+    };
+    Some(Call {target:target,cost:k,source:source,name:name})
+}
+
+struct Op { rule: Vec<u8>, next: [usize;2], target: u64, cost: u128, compressor_bits: u64 }
+
+fn word_index(base: u64, pc: u64, n: usize) -> Option<usize> {
+    if pc < base || (pc-base)%4 != 0 || (pc-base)/4 >= n as u64 { return None; }
+    Some(((pc-base)/4) as usize)
+}
+
+// Successors come from the common linked control-flow observer. The generated
+// Lean theorem decodes each word again, including every direct call.
+fn graph(d: &[u8], code: &[u8], base: u64, n: usize, compressor: &[u8], child: &[u8], wide: &[u8],
+         source: &mut Writer, calls: &mut Writer) -> Option<Vec<Op>> uses alloc {
+    let rows = array_offsets(&d,field(&d,0,b"graph"))?;
+    let children = array_offsets(&d,field(&d,0,b"calls"))?;
+    if rows.len() != n || n > 4096 || base > u64::MAX-16384 { return None; }
+    let mut at = n*4;
+    let mut which = 0usize;
+    let mut ops: Vec<Op> = vec_new();
+    for i in 0usize..n {
+        if i >= rows.len() || i >= 4096 || base > u64::MAX-16384 { return None; }
+        let pc = base+(i as u64)*4;
+        let name = string(&d,item(&d,rows[i],0))?;
+        let dests = array_offsets(&d,item(&d,rows[i],1))?;
+        let call = equal(&name,b"call");
+        let mut target = 0u64;
+        let mut bits = 0u64;
+        let mut k = 0u128;
+        if call {
+            if which >= children.len() || dests.len() != 2 { return None; }
+            let row = children[which];
+            bits = number_at(&d,row,b"bits")?;
+            let size = number_at(&d,row,b"size")?;
+            if size == 0 || size > 1048576 || at > 67108864 { return None; }
+            let stop = at+(size as usize);
+            if stop < at || stop > code.len() { return None; }
+            let c = callee(&d,row,pc,&code[at..stop],&compressor,&child,&wide)?;
+            if dests.len() != 2 || c.target != unsigned(&d,dests[0])? { return None; }
+            target = c.target;
+            k = c.cost;
+            put(&mut source,&c.source);
+            if which > 0 { put(&mut calls,b","); }
+            put(&mut calls,b"\"");
+            number(&mut calls,pc);
+            put(&mut calls,b"\":\"");
+            put(&mut calls,&c.name);
+            put(&mut calls,b"\"");
+            at = stop;
+            if which >= children.len() { return None; }
+            which = which+1;
+        }
+        let mut next = [n,n];
+        let rule = if call || equal(&name,b"next") {
+            let j = if call { 1usize } else { 0usize };
+            if j >= dests.len() || dests.len() != j+1 { return None; }
+            next[0] = word_index(base,unsigned(&d,dests[j])?,n)?;
+            if call { copy(b"call")? } else { copy(b"go")? }
+        } else if equal(&name,b"choose") {
+            if dests.len() != 2 { return None; }
+            next[0] = word_index(base,unsigned(&d,dests[0])?,n)?;
+            next[1] = word_index(base,unsigned(&d,dests[1])?,n)?;
+            copy(b"choose")?
+        } else {
+            if dests.len() != 0 { return None; }
+            if equal(&name,b"return") { copy(b"ret")? }
+            else if equal(&name,b"stop") { copy(b"stop")? }
+            else { return None; }
+        };
+        let room = vec_try_reserve(&mut ops,1);
+        if !room { return None; }
+        vec_push(&mut ops,Op {rule:rule,next:next,target:target,cost:k,compressor_bits:bits});
+    }
+    if which != children.len() || at != code.len() { return None; }
+    Some(ops)
+}
+
+struct Phase { begin: usize, leave: usize, cost: u64 }
+
+fn phase(d: &[u8], row: usize, code: &[u8], base: u64, ops: &[Op], model: &[u8], source: &mut Writer,
+         guards: &mut Writer, clauses: &mut Writer, records: &mut Writer) -> Option<Phase> uses alloc {
+    let first = number_at(&d,row,b"byte_phase_entry_pc")?;
+    let limit = number_at(&d,row,b"exclusive_limit")?;
+    let call = number_at(&d,row,b"compressor_pc")?;
+    let target = number_at(&d,row,b"compressor")?;
+    let exit = number_at(&d,row,b"exit_pc")?;
+    let cost = number_at(&d,row,b"callee_instructions")?;
+    if !is_value(&d,field(&d,row,b"mode"),b"\"countup\"") || number_at(&d,row,b"counter_register")? != 20
+        || first < 12 || ops.len() > 4096 || base > u64::MAX-16384 { return None; }
+    let start = first-12;
+    let i = word_index(base,start,ops.len())?;
+    let site = word_index(base,call,ops.len())?;
+    let leave = word_index(base,exit,ops.len())?;
+    if i < 1 || i >= 4096 || i*4 > code.len() || site != i+11 || leave != i+14 || site >= ops.len() { return None; }
+    if load32(&code,i*4-4) != 0x14000004 || !equal(&ops[site].rule,b"call")
+        || ops[site].target != target || ops[site].cost != cost as u128 { return None; }
+    let mut seed = i;
+    for j in 0usize..i {
+        if j >= 4096 || j*4+4 > code.len() { return None; }
+        if load32(&code,j*4) == 0xd2800014 { seed = j; }
+    }
+    if seed >= i || i >= 4096 || base > u64::MAX-16384 || limit > 65535 || cost > 65535 { return None; }
+    let module = if ops[site].compressor_bits == 32 && cost == 2945 { copy(b"CompressorSha2")? }
+                 else if ops[site].compressor_bits == 64 && cost == 4801 { copy(b"CompressorSha512")? } else { return None; };
+    let begin = base+4*(seed as u64);
+    let charge = if cost == 2945 { (14*limit+11)*2946 } else { (14*limit+11)*4802 };
+    let value = charge+((i-seed) as u64);
+    let args = [digits(begin)?,digits(seed as u64)?,digits(i as u64)?,digits(leave as u64)?,digits(start)?,
+                digits(limit)?,digits(call)?,module,digits(charge)?,digits(0xd2800014+32*limit)?];
+    let statement = render(&model,&args)?;
+    put(&mut source,&statement);
+    let fields = [digits(begin)?,digits(exit)?];
+    let guard = render(b"  if p = @0@ then return .bytes @1@\n  guard (!(p > @0@ && p < @1@))\n",&fields)?;
+    put(&mut guards,&guard);
+    let fields = [digits(begin)?,digits(value)?];
+    let clause = render(b"  | @0@ => k = @1@ ∧ Phase@0@\n",&fields)?;
+    put(&mut clauses,&clause);
+    let fields = [digits(begin)?,digits(exit)?,digits(value)?,digits(call)?,digits(limit)?];
+    let record = render(b"\"@0@\":{\"exit\":@1@,\"inclusive_cost\":@2@,\"compressor_call\":@3@,\"count\":@4@}",&fields)?;
+    put(&mut records,&record);
+    Some(Phase {begin:seed,leave:leave,cost:value})
+}
+
+// Remove each loop interior and append the weighted phase in stream
+// order. The resulting first-mention order determines the Lean text.
+fn rank(base: u64, ops: &[Op], phases: &[Phase], children: &mut Writer, lines: &mut Writer)
+    -> Option<u128> uses alloc {
+    let n = ops.len();
+    if n == 0 || n > 4096 || phases.len() > 8 || base > u64::MAX-16384 { return None; }
+    let mut covered = [false;4096];
+    let mut starts = [false;4096];
+    let mut resume = [0usize;4096];
+    let mut charge = [0u64;4096];
+    for i in 0usize..phases.len() {
+        if i >= phases.len() { return None; }
+        let a = phases[i].begin;
+        let z = phases[i].leave;
+        if a >= z || z >= n || a >= 4096 { return None; }
+        for k in a..z {
+            if k >= 4096 || covered[k] { return None; }
+            covered[k] = true;
+        }
+        starts[a] = true;
+        resume[a] = z;
+        charge[a] = phases[i].cost;
+    }
+    let mut nodes: Vec<usize> = vec_new();
+    let mut edges: Vec<[usize;2]> = vec_new();
+    if n > 4096 || phases.len() > 8 { return None; }
+    for i in 0usize..n+phases.len() {
+        if i < n && i < 4096 && covered[i] { continue; }
+        let k = if i < n { i } else {
+            if i-n >= phases.len() { return None; }
+            phases[i-n].begin
+        };
+        if k >= ops.len() || k >= 4096 || base > u64::MAX-16384 { return None; }
+        let pc = base+4*(k as u64);
+        let dst = node(&mut nodes,k)?;
+        if !starts[k] && equal(&ops[k].rule,b"call") {
+            let fields = [digits(pc)?,digits(ops[k].target)?,amount(ops[k].cost)?];
+            let line = render(b"  | @0@ => d = @1@ ∧ k = @2@ ∧ C@0@\n",&fields)?;
+            put(&mut children,&line);
+        }
+        let next = if starts[k] { [resume[k],n] } else { ops[k].next };
+        for j in 0usize..2 {
+            let dest = next[j];
+            if dest == n { continue; }
+            if dest >= n || dest >= 4096 || (covered[dest] && !starts[dest]) { return None; }
+            let src = node(&mut nodes,dest)?;
+            let room = vec_try_reserve(&mut edges,1);
+            if !room { return None; }
+            vec_push(&mut edges,[src,dst]);
+        }
+    }
+    let order = batches(nodes.len(),&edges)?;
+    let mut costs = [0u128;4097];
+    for i in 0usize..order.len() {
+        if i >= order.len() || order[i][1] >= nodes.len() { return None; }
+        let k = nodes[order[i][1]];
+        if k >= ops.len() || k >= 4096 || base > u64::MAX-16384 { return None; }
+        let pc = base+4*(k as u64);
+        let next = if starts[k] { [resume[k],n] } else { ops[k].next };
+        if next[0] > 4096 || next[1] > 4096 { return None; }
+        let a = costs[next[0]];
+        let b = costs[next[1]];
+        let tail = if a > b { a } else { b };
+        let value = if starts[k] { charge[k] as u128 } else {
+            let extra = ops[k].cost;
+            if extra == u128::MAX { return None; }
+            extra+1
+        };
+        if value > u128::MAX-tail { return None; }
+        costs[k] = value+tail;
+        let rule = if starts[k] { copy(b"bytes")? } else { copy(&ops[k].rule)? };
+        let fields = [digits(pc)?,amount(costs[k])?,rule];
+        let line = render(b"theorem p@0@ : Done @0@ @1@ := .@2@ (by decide +kernel)",&fields)?;
+        put(&mut lines,&line);
+        if starts[k] {
+            let fields = [digits(charge[k])?,digits(pc)?];
+            let cert = render(b" (k := @0@) ⟨rfl,phase@1@⟩",&fields)?;
+            put(&mut lines,&cert);
+        } else if equal(&ops[k].rule,b"call") {
+            let fields = [amount(ops[k].cost)?,digits(pc)?];
+            let cert = render(b" (k := @0@) ⟨rfl,rfl,ok@1@⟩",&fields)?;
+            put(&mut lines,&cert);
+        }
+        for j in 0usize..2 {
+            if next[j] == n { continue; }
+            if next[j] >= 4096 || base > u64::MAX-16384 { return None; }
+            put(&mut lines,b" p");
+            number(&mut lines,base+4*(next[j] as u64));
+        }
+        put(&mut lines,b"\n");
+    }
+    Some(costs[0])
+}
+
+pub fn closed(d: &[u8], code: &[u8], model: &[u8], phase_model: &[u8], receipt: &[u8],
+              compressor: &[u8], child: &[u8], wide: &[u8], stores: &[u8]) -> Option<Vec<u8>> {
+    if code.len() == 0 || code.len() > 67108864 { return None; }
+    let base = number_at(&d,0,b"pc")?;
+    let fid = number_at(&d,0,b"fid")?;
+    let n = count(&d,field(&d,0,b"graph"))?;
+    if base > u64::MAX-16384 || n > 4096 || n == 0 || n*4 > code.len() { return None; }
+    let depth = trace(&d,&stores,fid,n)?;
+    let mut call_text = writer();
+    let mut calls = writer();
+    let ops = graph(&d,&code,base,n,&compressor,&child,&wide,&mut call_text,&mut calls)?;
+    let mut phase_text = writer();
+    let mut guards = writer();
+    let mut clauses = writer();
+    let mut records = writer();
+    let mut phases: Vec<Phase> = vec_new();
+    let sites = array_offsets(&d,field(&d,0,b"sites"))?;
+    let name = string(&d,field(&d,0,b"name"))?;
+    let expected = if equal(&name,b"sha2::known_answers_and_padding") { 6usize }
+                   else if equal(&name,b"sha2::incremental_across_blocks")
+                        || equal(&name,b"sha512::split_message_and_bad_width") { 1usize }
+                   else if equal(&name,b"sha512::widths_and_padding") { 0usize } else { return None; };
+    if sites.len() != expected { return None; }
+    for j in 0usize..sites.len() {
+        if j >= sites.len() { return None; }
+        if j > 0 { put(&mut records,b","); }
+        let p = phase(&d,sites[j],&code,base,&ops,&phase_model,&mut phase_text,&mut guards,&mut clauses,&mut records)?;
+        let room = vec_try_reserve(&mut phases,1);
+        if !room { return None; }
+        vec_push(&mut phases,p);
+    }
+    let mut children = writer();
+    let mut lines = writer();
+    let bound = rank(base,&ops,&phases,&mut children,&mut lines)?;
+    let frame = string(&d,field(&d,0,b"frame"))?;
+    let preface = if frame.len() == 0 { copy(b"")? }
+                  else { render_one(b"namespace Frame\n@0@\nend Frame\n",&frame)? };
+    let constants = string(&d,field(&d,0,b"constants"))?;
+    let mut loans = writer();
+    put_json(&mut loans,&d,field(&d,0,b"owned"))?;
+    if n > 4096 || n*4 > code.len() || base > u64::MAX-16384 { return None; }
+    let args = [digits(base)?,preface,constants,raw_array(&code[0..n*4])?,finish(call_text)?,finish(phase_text)?,
+                digits(base+4*(n as u64))?,finish(guards)?,finish(children)?,finish(clauses)?,finish(lines)?,
+                amount(bound)?,digits(fid)?,digits(depth)?];
+    let source = render(&model,&args)?;
+    let fields = [digits(base)?,digits(n as u64)?,finish(calls)?,finish(records)?,amount(bound)?,digits(depth)?,
+                  finish(loans)?,digest(&source)?];
+    let report = render(&receipt,&fields)?;
+    let quoted = encode(&source)?;
+    let mut packet = writer();
+    put(&mut packet,b"[");
+    put(&mut packet,&quoted);
+    put(&mut packet,b",");
+    put(&mut packet,&report);
+    put(&mut packet,b"]");
+    finish(packet)
+}

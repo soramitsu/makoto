@@ -1,0 +1,286 @@
+use std::byte_writer::writer;
+use std::byte_writer::Writer;
+use std::byte_writer::number;
+use std::byte_writer::integer128;
+use std::byte_writer::put;
+use std::byte_writer::take;
+use std::byte_writer::finish;
+use std::byte_pool::pool;
+use std::byte_pool::Pool;
+use std::byte_pool::size;
+use std::byte_pool::intern;
+use input::Plan;
+use input::Row;
+
+// Each key contains the ISA, instruction and signed incoming SEE.
+// Record its first occurrence. Successful handler calls also run once
+// with an injected exception, immediately after the original trial.
+struct Log {
+    cases: Pool,
+    request: Writer,
+    response: Writer,
+    counts: [u64;4],
+    order: Vec<usize>,
+    misses: Pool,
+    tags: [u8;3940],
+    runs: u64,
+}
+
+fn begin(checked: &[u8]) -> Option<Log> uses alloc {
+    let mut tags = [0u8;3940];
+    let offsets = std::json_value::array_offsets(&checked,0)?;
+    for i in 0usize..offsets.len() {
+        if i >= offsets.len() { return None; }
+        let n = std::json_value::unsigned(&checked,offsets[i])?;
+        if n == 0 || n > 3939 { return None; }
+        tags[n as usize] = 4;
+    }
+    Some(Log { cases:pool(), request:writer(), response:writer(),
+               counts:[0u64;4], order:vec_new(), misses:pool(), tags:tags, runs:0 })
+}
+
+fn emit(log: &mut Log, key: &[u8], message: &[u8], kind: usize) -> Option<()> uses alloc {
+    if kind >= 4 || log.runs == u64::MAX { return None; }
+    put(&mut log.request,&key);
+    if kind == 1 { put(&mut log.request,b" 1\n"); }
+    else { put(&mut log.request,b" 0\n"); }
+    put(&mut log.response,&message);
+    put(&mut log.response,b"\n");
+    let count = log.counts[kind];
+    if count == u64::MAX { return None; }
+    if count == 0 {
+        let room = vec_try_reserve(&mut log.order,1);
+        if !room { return None; }
+        vec_push(&mut log.order,kind);
+    }
+    log.counts[kind] = count+1;
+    log.runs += 1;
+    Some(())
+}
+
+fn route(plan: &Plan, entry: usize, word: u64) -> Option<usize> {
+    if entry == 3 { return Some(plan.t16); }
+    if entry == 2 { return Some(plan.t32); }
+    for i in 0usize..plan.arms.len() {
+        if plan.arms[i].entry == entry && word & plan.arms[i].test[0] == plan.arms[i].test[1] {
+            return Some(plan.arms[i].target);
+        }
+    }
+    None
+}
+
+fn matches(row: &Row, word: u64, see: i128) -> bool {
+    if word & row.need[0] != row.need[1] || see >= row.tag as i128 { return false; }
+    if row.nested && word & 24 == 24 { return false; }
+    for i in 0usize..row.avoid.len() {
+        if word & row.avoid[i][0] == row.avoid[i][1] { return false; }
+    }
+    true
+}
+
+fn record(log: &mut Log, key: &[u8], row: &Row, word: u64) -> Option<()> uses alloc {
+    if row.tag == 0 || row.tag > 3939 { return None; }
+    let tag = row.tag as usize;
+    let mut message = writer();
+    for i in 0usize..row.invalid.len() {
+        if i >= row.invalid.len() { return None; }
+        let bit = row.invalid[i][0];
+        if bit >= 32 { return None; }
+        if (word >> (bit as u32)) & 1 != row.invalid[i][1] {
+            let flags = log.tags[tag];
+            log.tags[tag] = flags | 2;
+            put(&mut message,b"C ");
+            put(&mut message,&row.location);
+            put(&mut message,b" ");
+            number(&mut message,row.tag);
+            let bad = finish(message)?;
+            return emit(&mut log,&key,&bad,3);
+        }
+    }
+    let flags = log.tags[tag];
+    log.tags[tag] = flags | 1;
+    number(&mut message,row.tag);
+    for i in 0usize..row.fields.len() {
+        if i >= row.fields.len() { return None; }
+        let bit = row.fields[i][0];
+        let width = row.fields[i][1];
+        if bit >= 32 || width == 0 || width > 32 { return None; }
+        let mask = u64::MAX >> (64u32-(width as u32));
+        put(&mut message,b" ");
+        number(&mut message,(word >> (bit as u32)) & mask);
+    }
+    put(&mut message,b" ");
+    number(&mut message,row.tag);
+    let call = finish(message)?;
+    emit(&mut log,&key,&call,0)?;
+    emit(&mut log,&key,&call,1)
+}
+
+fn trial(log: &mut Log, plan: &Plan, entry: usize, word: u64, see: i128) -> Option<()> uses alloc {
+    let mut request = writer();
+    number(&mut request,entry as u64);
+    put(&mut request,b" ");
+    number(&mut request,word);
+    put(&mut request,b" ");
+    integer128(&mut request,see);
+    let key = finish(request)?;
+    let count = size(&log.cases);
+    let index = intern(&mut log.cases,&key)?;
+    if index != count { return Some(()); }
+    let g = route(&plan,entry,word)?;
+    if g >= plan.groups.len() { return None; }
+    for i in 0usize..plan.groups[g].rows.len() {
+        if g >= plan.groups.len() || i >= plan.groups[g].rows.len() { return None; }
+        if matches(&plan.groups[g].rows[i],word,see) {
+            return record(&mut log,&key,&plan.groups[g].rows[i],word);
+        }
+    }
+    if g >= plan.groups.len() { return None; }
+    let digits = std::decimal::digits(g as u64)?;
+    let miss = intern(&mut log.misses,&digits)?;
+    if miss >= plan.groups.len() { return None; }
+    let mut message = writer();
+    put(&mut message,b"U ");
+    put(&mut message,&plan.groups[g].miss);
+    put(&mut message,b" ");
+    integer128(&mut message,see);
+    let undefined = finish(message)?;
+    emit(&mut log,&key,&undefined,2)
+}
+
+fn extremes(log: &mut Log, plan: &Plan, entry: usize, word: u64) -> Option<()> uses alloc {
+    // The entry dispatch comparison must work beyond the machine word.
+    let magnitude = 9903520314283042199192993792i128;
+    trial(&mut log,&plan,entry,word,-magnitude)?;
+    trial(&mut log,&plan,entry,word,magnitude)
+}
+
+fn boundary(log: &mut Log, plan: &Plan, entry: usize, word: u64, tag: i128) -> Option<()> uses alloc {
+    if tag <= 0 { return None; }
+    trial(&mut log,&plan,entry,word,tag-1)?;
+    trial(&mut log,&plan,entry,word,tag)?;
+    trial(&mut log,&plan,entry,word,-1)
+}
+
+fn exercise(log: &mut Log, plan: &Plan, entry: usize, row: &Row) -> Option<()> uses alloc {
+    let mask = row.need[0];
+    let value = row.need[1];
+    let full = if entry == 3 { 0xffffu64 } else { 0xffffffffu64 };
+    let tag = row.tag as i128;
+    if tag <= 0 { return None; }
+    boundary(&mut log,&plan,entry,value,tag)?;
+    boundary(&mut log,&plan,entry,value | (full ^ mask),tag)?;
+    // Satisfy every unconstrained exception test, then toggle each
+    // individual bit to isolate its effect on the selected clause.
+    let mut word = value;
+    for i in 0usize..row.invalid.len() {
+        let bit = row.invalid[i][0];
+        if bit >= 32 { return None; }
+        let required = row.invalid[i][1];
+        let selected = 1u64 <<% (bit as u32);
+        if mask & selected == 0 {
+            word = (word & (u64::MAX ^ selected)) | (required <<% (bit as u32));
+        }
+    }
+    trial(&mut log,&plan,entry,word,tag-1)?;
+    for i in 0usize..row.invalid.len() {
+        if i >= row.invalid.len() { return None; }
+        let bit = row.invalid[i][0];
+        if bit >= 32 { return None; }
+        trial(&mut log,&plan,entry,word ^ (1u64 <<% (bit as u32)),tag-1)?;
+    }
+    if row.nested {
+        for low in 0u64..32u64 { trial(&mut log,&plan,entry,value | low,tag-1)?; }
+    }
+    Some(())
+}
+
+fn run(log: &mut Log, plan: &Plan) -> Option<()> uses alloc {
+    for word in 0u64..65536u64 {
+        trial(&mut log,&plan,3,word,0)?;
+    }
+    for i in 0usize..plan.arms.len() {
+        if i >= plan.arms.len() { return None; }
+        let entry = plan.arms[i].entry;
+        let value = plan.arms[i].test[1];
+        let mask = plan.arms[i].test[0];
+        extremes(&mut log,&plan,entry,value)?;
+        extremes(&mut log,&plan,entry,value | (0xffffffffu64 ^ mask))?;
+    }
+    for g in 0usize..plan.groups.len() {
+        if g >= plan.groups.len() { return None; }
+        let entry = plan.groups[g].entry;
+        for i in 0usize..plan.groups[g].rows.len() {
+            if g >= plan.groups.len() || i >= plan.groups[g].rows.len() { return None; }
+            exercise(&mut log,&plan,entry,&plan.groups[g].rows[i])?;
+        }
+    }
+    Some(())
+}
+
+fn report(log: &Log) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"{\"runs\":");
+    number(&mut out,log.runs);
+    put(&mut out,b",\"outcomes\":{");
+    for i in 0usize..log.order.len() {
+        if i >= log.order.len() { return None; }
+        let k = log.order[i];
+        if k >= 4 { return None; }
+        if i != 0 { put(&mut out,b","); }
+        if k == 0 { put(&mut out,b"\"call\":"); }
+        if k == 1 { put(&mut out,b"\"injected\":"); }
+        if k == 2 { put(&mut out,b"\"U\":"); }
+        if k == 3 { put(&mut out,b"\"C\":"); }
+        number(&mut out,log.counts[k]);
+    }
+    let mut calls = 0u64;
+    let mut exceptions = 0u64;
+    let mut straight = 0u64;
+    let mut missing = writer();
+    let mut first = true;
+    for i in 1usize..3940usize {
+        if calls >= 3940 || straight >= 3940 || exceptions >= 3940 { return None; }
+        let flags = log.tags[i];
+        if flags & 2 != 0 { exceptions += 1; }
+        if flags & 1 == 0 {
+            if !first { put(&mut missing,b","); }
+            number(&mut missing,i as u64);
+            first = false;
+        } else {
+            calls += 1;
+            if flags & 4 == 0 { straight += 1; }
+        }
+    }
+    let tags = finish(missing)?;
+    put(&mut out,b"},\"reached\":{\"C\":");
+    number(&mut out,exceptions);
+    put(&mut out,b",\"U\":");
+    number(&mut out,size(&log.misses) as u64);
+    put(&mut out,b",\"call\":");
+    number(&mut out,calls);
+    put(&mut out,b"},\"missing_handlers\":[");
+    put(&mut out,&tags);
+    put(&mut out,b"],\"straight_returns\":");
+    number(&mut out,straight);
+    put(&mut out,b"}");
+    finish(out)
+}
+
+pub fn expected(data: &[u8], checked: &[u8]) -> Option<Vec<u8>> {
+    let plan = input::parse(&data)?;
+    let mut log = begin(&checked)?;
+    run(&mut log,&plan)?;
+    let stats = report(&log)?;
+    let request = take(&mut log.request)?;
+    let response = take(&mut log.response)?;
+    let mut out = writer();
+    put(&mut out,&request);
+    put(&mut out,b"\x00");
+    put(&mut out,&response);
+    put(&mut out,b"\x00");
+    put(&mut out,&stats);
+    let bytes = finish(out)?;
+    if bytes.len() <= 2 { return None; }
+    Some(bytes)
+}

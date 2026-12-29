@@ -1,0 +1,136 @@
+use std::byte_fields::contains_word;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::rust_tokens::scan;
+use std::rust_tokens::same;
+use std::rust_tokens::closing;
+use std::rust_tokens::find_sequence;
+use std::rust_tokens::unique_body;
+use std::template::render_three;
+
+fn word(token: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match std::rust_tokens::identifier(&token) {
+        Some(s) => copy(&token[s.start..s.end]),
+        None => copy(&token),
+    }
+}
+
+fn production(src: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if !std::rust_tokens::exact_lines(&src) { return None; }
+    let mut conditional = false;
+    let mut pos = 0usize;
+    while pos < src.len()
+        decreases src.len()-pos
+    {
+        let token = scan(&src,pos)?;
+        pos = token.next;
+        let name = word(&src[token.start..token.end])?;
+        if equal(&name,b"cfg_attr") { return None; }
+        if equal(&name,b"cfg") {
+            if conditional { return None; }
+            conditional = true;
+        }
+    }
+    if !conditional { return copy(&src); }
+    let test = find_sequence(&src,b"#[cfg(test)] mod tests {",0)?;
+    let end = closing(&src,test.end-1)?;
+    if end >= src.len() { return None; }
+    std::source_text::replace_span(&src,test.start,end+1,b" ")
+}
+
+fn import_at(src: &[u8], pos: usize, clause: &[u8]) -> bool {
+    match find_sequence(&src,&clause,pos) {
+        Some(s) => s.start == pos,
+        None => false,
+    }
+}
+
+// Check the two imports, protect all names used by the model, and ensure
+// that neither lifted function can be supplied by a nested or second item.
+fn screen(src: &[u8]) -> Option<()> uses alloc {
+    let mut base = false;
+    let mut core = false;
+    let mut spell = false;
+    let mut encode = false;
+    let mut pos = 0usize;
+    let mut until = 0usize;
+    while pos < src.len()
+        decreases src.len()-pos
+    {
+        let token = scan(&src,pos)?;
+        pos = token.next;
+        let name = word(&src[token.start..token.end])?;
+        let top = token.start >= until;
+        if top && contains_word(b"( [ {",&name) {
+            let end = closing(&src,token.start)?;
+            if end >= src.len() { return None; }
+            until = end+1;
+        }
+        if top && contains_word(b"# ! trait extern macro macro_rules ) ] }",&name) { return None; }
+        if top && equal(&name,b"use") {
+            if import_at(&src,token.start,b"use makoto_base::{Diagnostic, Span};") {
+                if base { return None; }
+                base = true;
+            } else if import_at(&src,token.start,b"use makoto_core::{LocalOrigin, StructDef, TypeOrigin};") {
+                if core { return None; }
+                core = true;
+            } else { return None; }
+        }
+        if contains_word(b"fn struct enum type const static trait union mod",&name) {
+            let item = scan(&src,pos)?;
+            let id = word(&src[item.start..item.end])?;
+            if top && contains_word(b"std String str Write write",&id) { return None; }
+            if equal(&name,b"fn") {
+                if equal(&id,b"spec_spelling") {
+                    if !top || spell { return None; }
+                    spell = true;
+                }
+                if equal(&id,b"encoded_component") {
+                    if !top || encode { return None; }
+                    encode = true;
+                }
+            }
+        }
+    }
+    if !base || !core || !spell || !encode { return None; }
+    Some(())
+}
+
+fn conditional(code: &[u8], guard: &[u8]) -> Option<bool> uses alloc {
+    let form = std::template::render_one(b"if @0@ { std::borrow::Cow::Owned(encoded_component(s)) } else { std::borrow::Cow::Borrowed(s) }",&guard)?;
+    Some(same(&code,&form))
+}
+
+fn condition(code: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if conditional(&code,b"s.contains('<') || s.ends_with(\"::view\")")? {
+        return copy(b"s.contains '<' || s.endsWith \"::view\"");
+    }
+    if conditional(&code,b"s.starts_with('<') || s.ends_with(\"::view\")")? {
+        return copy(b"s.startsWith \"<\" || s.endsWith \"::view\"");
+    }
+    if conditional(&code,b"s.contains('<')")? { return copy(b"s.contains '<'"); }
+    None
+}
+
+fn encoding(code: &[u8], prefix: &[u8], fmt: &[u8]) -> Option<bool> uses alloc {
+    let form = std::template::render_two(b"use std::fmt::Write; let mut text = String::with_capacity(1 + 2 * s.len()); text.push('@0@'); for b in s.bytes() { write!(text, \"{b:02@1@}\").expect(\"writing to a String\"); } text",&prefix,&fmt)?;
+    Some(same(&code,&form))
+}
+
+fn render(test: &[u8], offset: &[u8], prefix: &[u8]) -> Option<Vec<u8>> uses alloc {
+    render_three(b"def specSpelling (s : String) : String :=\n  if @0@ then\n    let digit := fun n : Nat => Char.ofNat (if n < 10 then 48 + n else @1@ + n)\n    s.toUTF8.toList.foldl (fun out b =>\n      (out.push (digit (b.toNat / 16))).push (digit (b.toNat % 16))) \"@2@\"\n  else s",&test,&offset,&prefix)
+}
+
+pub fn generate(names: &[u8]) -> Option<Vec<u8>> {
+    if names.len() == 0 { return None; }
+    let src = production(&names)?;
+    screen(&src)?;
+    let branch = unique_body(&src,b"pub fn spec_spelling(s: &str) -> std::borrow::Cow<'_, str> {")?;
+    let guard = condition(&src[branch.start..branch.end])?;
+    let body = unique_body(&src,b"fn encoded_component(s: &str) -> String {")?;
+    let code = copy(&src[body.start..body.end])?;
+    if encoding(&code,b"0",b"x")? { return render(&guard,b"87",b"0"); }
+    if encoding(&code,b"1",b"x")? { return render(&guard,b"87",b"1"); }
+    if encoding(&code,b"0",b"X")? { return render(&guard,b"55",b"0"); }
+    None
+}

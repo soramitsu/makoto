@@ -1,0 +1,365 @@
+use std::git_tree::regular_files;
+use std::git_tree::blob_range;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::bytes::copy;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::hex::is_lowercase;
+use std::json::field;
+use std::json::is_value;
+use std::json::end;
+use std::json_object::Index;
+use std::json_object::index;
+use std::json_object::get;
+use std::json_order::sorted_utf8;
+use std::json_string::encode;
+use std::json_text::from_lines;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::json_value::same_encoded;
+use std::sha256::hex;
+use std::sha256::digest;
+use std::sha256::begin;
+use std::sha256::extend;
+
+fn raw(i: usize) -> Option<Vec<u8>> uses fs, env, alloc {
+    read_argument(i, 268435456)
+}
+
+fn json(i: usize) -> Option<Vec<u8>> uses fs, env, alloc {
+    let bytes = raw(i)?;
+    sorted_utf8(&bytes)
+}
+
+fn pin_fields(doc: &[u8], at: usize) -> Option<()> uses alloc {
+    let keys = index(&doc, at)?;
+    if keys.keys.len() != 2 { return None; }
+    let rev = string(&doc, get(&keys, b"revision")?)?;
+    let hash = string(&doc, get(&keys, b"sha256")?)?;
+    if rev.len() != 40 || !is_lowercase(&rev) || hash.len() != 64 || !is_lowercase(&hash) {
+        return None;
+    }
+    Some(())
+}
+
+// Resolve only complete object names from the receipt. No path or
+// revision from the evidence is interpreted as a Git option.
+fn plan(doc: &[u8], names: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let at = field(&doc, 0, b"pins");
+    let keys = index(&doc, at)?;
+    let repos = index(&names, 0)?;
+    if repos.keys.len() != keys.keys.len() { return None; }
+    get(&keys, b"norito")?;
+    for i in 0usize..keys.keys.len() {
+        if i >= keys.keys.len() { return None; }
+        let a = keys.keys[i].start;
+        let b = keys.keys[i].end;
+        if a >= b || b > keys.names.len() { return None; }
+        get(&repos, &keys.names[a..b])?;
+        pin_fields(&doc, keys.keys[i].value)?;
+    }
+    let stop = end(&doc, at);
+    if at >= stop || stop > doc.len() { return None; }
+    copy(&doc[at..stop])
+}
+
+fn objects(tree: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let files = regular_files(&tree)?;
+    let mut out = writer();
+    for i in 0usize..files.len() {
+        if i >= files.len() { return None; }
+        let p = files[i].value;
+        let s = files[i].start;
+        if s > tree.len() || p > s || s-p < 13 { return None; }
+        put(&mut out, &tree[p+12..s-1]);
+        put(&mut out, b"\n");
+    }
+    finish(out)
+}
+
+// Match the byte order and executable-bit convention of std::source_tree
+// without extracting Git paths into the worktree. Hash every tracked blob,
+// including files which do not participate in the Ofuda.
+fn snapshot(tree: &[u8], batch: &[u8], resolved: &[u8], pin: &[u8]) -> Option<Vec<u8>> uses alloc, io {
+    pin_fields(&pin, 0)?;
+    let rev = string(&pin, field(&pin, 0, b"revision"))?;
+    if resolved.len() != 41 || resolved[40] != 10 || !equal(&resolved[0..40], &rev) { return None; }
+    let files = regular_files(&tree)?;
+    let mut pos = 0usize;
+    let mut out = writer();
+    let mut entries = writer();
+    put(&mut out, b"{\"pin\":");
+    put(&mut out, &pin);
+    put(&mut out, b",\"files\":{");
+    for i in 0usize..files.len() {
+        if i >= files.len() { return None; }
+        let p = files[i].value;
+        let s = files[i].start;
+        let t = files[i].end;
+        if t > tree.len() || s >= t || p > s || s-p < 13 { return None; }
+        let body = blob_range(&batch, pos, &tree[p+12..s-1])?;
+        if body[0] > body[1] || body[1] >= batch.len() { return None; }
+        pos = body[1] + 1;
+        let hash = digest(&batch[body[0]..body[1]])?;
+        put(&mut entries, &tree[p..p+7]);
+        put(&mut entries, &tree[s..t]);
+        put(&mut entries, b"\0");
+        put(&mut entries, &hash);
+        let source = std::bytes::concat(b"makoto.source.v1\0", &batch[body[0]..body[1]])?;
+        let id = hex(&source);
+        let path = encode(&tree[s..t])?;
+        if i > 0 { put(&mut out, b","); }
+        put(&mut out, &path);
+        put(&mut out, b":\"sha256:");
+        put(&mut out, &id);
+        put(&mut out, b"\"");
+    }
+    let bytes = finish(entries)?;
+    let hash = hex(&bytes);
+    let expected = string(&pin, field(&pin, 0, b"sha256"))?;
+    if pos != batch.len() { return None; }
+    if !equal(&hash, &expected) {
+        eprint_bytes(b"pinned Git source snapshot changed\n");
+        return None;
+    }
+    put(&mut out, b"}}");
+    finish(out)
+}
+
+fn same(a: &[u8], key: &[u8], b: &[u8], name: &[u8]) -> bool {
+    same_encoded(&a, field(&a, 0, &key), &b, field(&b, 0, &name))
+}
+
+// The image reader checked both complete Core entry projections against
+// the same library. Bind its input hashes to the verifier's original bytes.
+// Only the independent Core transfer uses normalized JSON.
+fn binding(identity: &[u8], linked: &[u8], transfer: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if identity.len() < 3 || identity[0] != 123 || identity[identity.len()-1] != 125
+        || !same(&identity, b"checked_core_sha256", &linked, b"reference_core_sha256")
+        || !same(&identity, b"signed_core_sha256", &linked, b"core_sha256") { return None; }
+    let entries = unsigned(&linked, field(&linked, 0, b"linked_core_entries"))?;
+    let generated = unsigned(&linked, field(&linked, 0, b"linked_generated_entries"))?;
+    let mut out = writer();
+    put(&mut out, &identity[0..identity.len()-1]);
+    put(&mut out, b",\"linked_core_entries\":");
+    number(&mut out, entries);
+    put(&mut out, b",\"linked_generated_entries\":");
+    number(&mut out, generated);
+    put(&mut out, b",\"transfer\":");
+    put(&mut out, &transfer);
+    put(&mut out, b"}");
+    finish(out)
+}
+
+fn statuses(log: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let lines = from_lines(&log)?;
+    let doc = sorted_utf8(&lines)?;
+    let rows = array_offsets(&doc, 0)?;
+    let mut out = writer();
+    let mut first = true;
+    put(&mut out, b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let kind = string(&doc, field(&doc, rows[i], b"kind"))?;
+        if equal(&kind, b"status") {
+            if !first { put(&mut out, b","); }
+            first = false;
+            put_json(&mut out, &doc, field(&doc, rows[i], b"message"))?;
+        }
+    }
+    put(&mut out, b"]");
+    finish(out)
+}
+
+fn evidence(src: &[u8], cert: &[u8], log: &[u8], receipt: &[u8]) -> Option<()> uses alloc {
+    let hashes = field(&receipt, 0, b"sha256");
+    let tool = field(&cert, 0, b"toolchain");
+    let messages = statuses(&log)?;
+    if !is_value(&receipt, field(&receipt, 0, b"independent_verifier"), &messages)
+        || !same_encoded(&receipt, field(&receipt, hashes, b"norito"),
+                         &src, field(&src, 0, b"signed_core_sha256"))
+        || !same_encoded(&receipt, field(&receipt, hashes, b"norito.ofuda"),
+                         &src, field(&src, 0, b"ofuda_sha256"))
+        || !same(&receipt, b"stage", &src, b"stage")
+        || !same(&receipt, b"core", &src, b"core")
+        || !same(&receipt, b"summary", &src, b"obligations")
+        || !same(&receipt, b"source_tree", &src, b"source_tree")
+        || !is_value(&receipt, field(&receipt, 0, b"assumptions"), b"[]")
+        || !same(&receipt, b"rebuild", &cert, b"codegen")
+        || !same_encoded(&receipt, field(&receipt, 0, b"toolchain_build"),
+                         &cert, field(&cert, tool, b"build")) { return None; }
+    Some(())
+}
+
+struct Package {
+    name: Vec<u8>,
+    files: Index,
+    matched: u64,
+}
+
+fn packages(receipt: &[u8], snapshots: &[u8], signatures: &[u8]) -> Option<Vec<Package>> uses alloc {
+    let keys = index(&receipt, field(&receipt, 0, b"pins"))?;
+    let repos = index(&snapshots, 0)?;
+    let signed = index(&signatures, 0)?;
+    if keys.keys.len() != repos.keys.len() || keys.keys.len() != signed.keys.len()
+        || !is_value(&signatures, get(&signed, b"norito")?, b"true") { return None; }
+    let mut result_rows: Vec<Package> = vec_new();
+    for i in 0usize..keys.keys.len() {
+        if i >= keys.keys.len() { return None; }
+        let a = keys.keys[i].start;
+        let b = keys.keys[i].end;
+        if a >= b || b > keys.names.len() { return None; }
+        let name = copy(&keys.names[a..b])?;
+        let snapshot_at = get(&repos, &name)?;
+        let pin = keys.keys[i].value;
+        pin_fields(&receipt, pin)?;
+        if !same_encoded(&receipt, pin, &snapshots, field(&snapshots, snapshot_at, b"pin")) {
+            return None;
+        }
+        let signature = get(&signed, &name)?;
+        if !is_value(&signatures, signature, b"true") && !is_value(&signatures, signature, b"false") {
+            return None;
+        }
+        let files = index(&snapshots, field(&snapshots, snapshot_at, b"files"))?;
+        let ok = vec_try_reserve(&mut result_rows, 1);
+        if !ok { return None; }
+        vec_push(&mut result_rows, Package { name:name, files:files, matched:0 });
+    }
+    Some(result_rows)
+}
+
+fn match_file(repos: &mut [Package], path: &[u8], files: &[u8], cert: &[u8], hash: usize)
+    -> Option<()>
+{
+    let dependency = starts_with(&path, b"dependencies/");
+    let manifest = equal(&path, b"Kamotsu.toml");
+    let mut start = 0usize;
+    if dependency {
+        let slash = find(&path, b"/", 13);
+        if slash <= 13 || slash >= path.len() { return None; }
+        start = slash + 1;
+    }
+    if start >= path.len() { return None; }
+    let mut owner = repos.len();
+    let mut digest_at = files.len();
+    for i in 0usize..repos.len() {
+        if i >= repos.len() { return None; }
+        if dependency {
+            if start <= 13 || start >= path.len() { return None; }
+            if !equal(&repos[i].name, &path[13..start-1]) { continue; }
+        } else if manifest && !equal(&repos[i].name, b"norito") { continue; }
+        match get(&repos[i].files, &path[start..path.len()]) {
+            Some(at) => {
+                if owner != repos.len() { return None; }
+                owner = i;
+                digest_at = at;
+            },
+            None => {},
+        }
+    }
+    if owner >= repos.len() || !same_encoded(&files, digest_at, &cert, hash)
+        || repos[owner].matched == u64::MAX { return None; }
+    repos[owner].matched += 1;
+    Some(())
+}
+
+fn qualify(src: &[u8], cert: &[u8], log: &[u8], original: &[u8], snapshots: &[u8], signatures: &[u8])
+    -> Option<Vec<u8>> uses alloc
+{
+    let receipt = sorted_utf8(&original)?;
+    evidence(&src, &cert, &log, &receipt)?;
+    let files = field(&cert, field(&cert, 0, b"sources"), b"files");
+    let rows = array_offsets(&cert, files)?;
+    let expected = unsigned(&receipt, field(&receipt, 0, b"source_files"))?;
+    if rows.len() as u64 != expected { return None; }
+    let mut repos = packages(&receipt, &snapshots, &signatures)?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let path = string(&cert, field(&cert, rows[i], b"path"))?;
+        let at = field(&cert, rows[i], b"digest");
+        let ok = match_file(&mut repos, &path, &snapshots, &cert, at);
+        ok?;
+    }
+    let mut out = writer();
+    put(&mut out, b"{\"matched_git_sources\":{");
+    let mut first = true;
+    for i in 0usize..repos.len() {
+        if i >= repos.len() { return None; }
+        if repos[i].matched > 0 {
+            if !first { put(&mut out, b","); }
+            first = false;
+            let name = encode(&repos[i].name)?;
+            put(&mut out, &name);
+            put(&mut out, b":");
+            number(&mut out, repos[i].matched);
+        }
+    }
+    put(&mut out, b"},\"pins\":");
+    put_json(&mut out, &receipt, field(&receipt, 0, b"pins"))?;
+    put(&mut out, b",\"receipt_sha256\":\"");
+    let hash = hex(&original);
+    put(&mut out, &hash);
+    put(&mut out, b"\",\"source_files\":");
+    number(&mut out, expected);
+    put(&mut out, b",\"verified_commit_signatures\":");
+    put(&mut out, &signatures);
+    put(&mut out, b"}");
+    finish(out)
+}
+
+fn run(mode: &[u8]) -> Option<Vec<u8>> uses fs, env, alloc, io {
+    if equal(&mode, b"binding") {
+        let identity = json(2)?;
+        let linked = json(3)?;
+        let transfer = json(4)?;
+        return binding(&identity, &linked, &transfer);
+    }
+    if equal(&mode, b"qualify") {
+        let src = json(2)?;
+        let cert = json(3)?;
+        let log = raw(4)?;
+        let receipt = raw(5)?;
+        let snapshots = json(6)?;
+        let signatures = json(7)?;
+        return qualify(&src, &cert, &log, &receipt, &snapshots, &signatures);
+    }
+    if equal(&mode, b"objects") {
+        let tree = raw(2)?;
+        return objects(&tree);
+    }
+    if equal(&mode, b"snapshot") {
+        let tree = raw(2)?;
+        let batch = raw(3)?;
+        let resolved = raw(4)?;
+        let pin = json(5)?;
+        return snapshot(&tree, &batch, &resolved, &pin);
+    }
+    if equal(&mode, b"plan") {
+        let doc = json(2)?;
+        let repos = json(3)?;
+        return plan(&doc, &repos);
+    }
+    None
+}
+
+fn main() -> u8 uses fs, env, alloc, io {
+    match path_argument(1) {
+        Some(mode) => {
+            match run(&mode) {
+                Some(bytes) => { print_bytes(&bytes); return 0; },
+                None => {},
+            }
+        },
+        None => { return 2; },
+    }
+    eprint_bytes(b"invalid source binding, Git objects or revision receipt\n");
+    1
+}

@@ -1,0 +1,97 @@
+mod coverage;
+mod rotations;
+mod blocks;
+mod control;
+mod catalog;
+use std::file_args::read_argument;
+use std::file_args::path_argument;
+use std::json_object::checked;
+use std::bytes::equal;
+
+fn doc(i: usize) -> Option<Vec<u8>> uses alloc,env,fs {
+    let data = read_argument(i,67108864)?;
+    checked(&data)
+}
+
+fn receipt() -> Option<Vec<u8>> uses alloc,env,fs {
+    let coverage = doc(2)?;
+    let image = read_argument(3,67108864)?;
+    let ofuda = read_argument(4,67108864)?;
+    let cert = checked(&ofuda)?;
+    let rules = doc(5)?;
+    let directory = path_argument(6)?;
+    let mut out: Vec<u8> = vec_new();
+    let sha = std::sha256::hex(&image);
+    let digest = std::makoto_digest::v1(b"ofuda",&ofuda)?;
+    std::json_members::add(&mut out,b"image_sha256",&sha,true)?;
+    std::json_members::add(&mut out,b"source_certificate",&digest,true)?;
+    std::json_members::add_value(&mut out,b"core",&cert,std::json::field(&cert,0,b"core"))?;
+    std::json_members::add(&mut out,b"guard_rule_sha256",&rules,false)?;
+    std::json_members::add(&mut out,b"proof_directory",&directory,true)?;
+    let extra = std::json_members::object(&out)?;
+    let joined = std::json_edit::union(&coverage,&extra)?;
+    let sorted = std::json_order::sorted_ascii(&joined)?;
+    let text = std::json_text::indented(&sorted,2)?;
+    std::bytes::concat(&text,b"\n")
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let cmd = path_argument(1)?;
+    if equal(&cmd,b"rules") {
+        let files = read_argument(2,1048576)?;
+        return std::file_manifest::hashes(&files,false,67108864);
+    }
+    if equal(&cmd,b"receipt") { return receipt(); }
+    if equal(&cmd,b"actions") {
+        let observations = doc(2)?;
+        let actions = doc(3)?;
+        return std::json_edit::set_member(&observations,0,b"actions",&actions);
+    }
+    if equal(&cmd,b"assemble") {
+        let data = doc(2)?;
+        let rows = doc(3)?;
+        let head = read_argument(4,16777216)?;
+        let tail = read_argument(5,65536)?;
+        let path = path_argument(6)?;
+        return coverage::assemble(&data,&rows,&head,&tail,&path);
+    }
+    if equal(&cmd,b"scan") {
+        let image = read_argument(2,67108864)?;
+        let layout = read_argument(3,67108864)?;
+        let linkage = read_argument(4,67108864)?;
+        let t = control::scan(&image,&layout,&linkage)?;
+        return std::decimal::digits(t.writes.len() as u64);
+    }
+    if equal(&cmd,b"rotations") {
+        let core = doc(2)?;
+        let observations = doc(3)?;
+        let raw = read_argument(4,67108864)?;
+        let profile = doc(5)?;
+        let template = read_argument(6,65536)?;
+        return rotations::generate(&core,&observations,&raw,&profile,&template);
+    }
+    let bytes = read_argument(2,67108864)?;
+    let certbytes = read_argument(3,67108864)?;
+    let mut end = bytes.len();
+    if end > 0 && bytes[end-1] == 10 { end -= 1; }
+    let core = checked(&bytes)?;
+    let cert = checked(&certbytes)?;
+    if equal(&cmd,b"observe") {
+        let image = read_argument(4,67108864)?;
+        let layout = doc(5)?;
+        let linkage = doc(6)?;
+        let ranges = doc(7)?;
+        let shapes = doc(8)?;
+        return blocks::observe(&bytes[0..end],&core,&cert,&image,&layout,&linkage,&ranges,&shapes);
+    }
+    let table = catalog::build(&bytes[0..end],&core,&cert)?;
+    if equal(&cmd,b"catalog") { return std::decimal::digits(table.records.len() as u64); }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(output) => { print_bytes(&output); 0 },
+        None => { eprint_bytes(b"invalid linked diagnostic evidence\n"); 1 },
+    }
+}

@@ -5,10 +5,14 @@ here=$(CDPATH='' cd "$(dirname "$0")" && pwd)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/packets.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
-cp -R "$here/Kamotsu.toml" "$here/src" "$tmp/"
+if [ "$#" = 0 ]; then
+    cp -R "$here/Kamotsu.toml" "$here/src" "$tmp/"
+    "${KAMOTSU:-kamotsu}" --package "$tmp" build >&2
+    checker=$tmp/target/debug/packets
+else
+    checker=$(CDPATH='' cd "$(dirname "$1")" && pwd)/$(basename "$1")
+fi
 cd "$tmp"
-"${KAMOTSU:-kamotsu}" --package "$tmp" build >&2
-checker=./target/debug/packets
 plan="$here/manifest.json"
 matches() {
     test "$(shasum -a 256 "$1" | cut -d' ' -f1)" = "$2"
@@ -34,7 +38,7 @@ for stage in retry operands inner effects integrated concrete closure semantics;
     jq '.[0] |= .[1:]' "$here/$stage.json" > short
     refuse schedule "$stage" "$plan" short paths
 done
-matches trace c4c1bf5574a5558428a0f6ed6039e206437d6a96294cfd8b76b3105089651c48
+matches trace 57f6b4b050200039804d4cd3393a5e793684fe3f9630f9dfebd132dd74111e2f
 jq '.jobs=3' paths > excess
 refuse schedule retry "$plan" "$here/retry.json" excess
 refuse parents unknown "$plan"

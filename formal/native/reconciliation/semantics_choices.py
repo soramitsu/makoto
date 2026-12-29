@@ -9,9 +9,6 @@ from tempfile import TemporaryDirectory
 
 import dispatch_audit
 import dispatch_c
-import dispatch_checks
-import dispatch_proof
-import dispatch_source
 import execution_dimensions as dims
 import integrated_build as build
 import integrated_constraints as constraints
@@ -141,9 +138,9 @@ def inputs(packet,arm,integrated):
     seen = [(file,line,name) for file,line,name,k,src,gen in guards
             if k==KEY and src==gen==["Constraint_UNKNOWN","Constraint_UNDEF","Constraint_NOP"]]
     check(len(seen)==sum(row[3]==KEY for row in guards)==37,"wrong key coverage")
-    source = dispatch_source.read(packet/"inputs/new/arm-v9.4-a")
+    source = dispatch_c.read_source(packet/"inputs/new/arm-v9.4-a")
     gen = dispatch_c.read(model)
-    dispatch_checks.compare(source,gen)
+    dispatch_audit.paired("compare",source,gen)
     check(gen==dispatch_c.read(variant),"unexpected dispatch edit")
     names = re.findall(r'⟨"(zdecode_\w+)","zexecute_',inner["InnerJoinRows.lean"].decode())
     for mnemonic,idx,line,tag in [("ldaxp",3359,29042,579),("ldxp",3448,29128,580)]:
@@ -157,7 +154,7 @@ def inputs(packet,arm,integrated):
               "wrong path position")
     all_files = {k[:-5]:v.decode() for data in (rows,inner)
                  for k,v in data.items() if k.endswith(".lean")}
-    all_files.update(dispatch_proof.modules(source,gen))
+    all_files.update(dispatch_audit.paired("modules",source,gen))
     for k in ("Dispatch","SailFields","SemanticsChoices"):
         all_files[k] = (HERE/(k+".lean")).read_text()
     files = {}

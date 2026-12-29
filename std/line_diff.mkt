@@ -215,6 +215,11 @@ fn coordinates(out: &mut Writer, start: usize, end: usize) -> Option<()> uses al
     Some(())
 }
 
+fn shifted(out: &mut Writer, start: usize, end: usize, offset: usize) -> Option<()> uses alloc {
+    if start > end || end > usize::MAX-offset { return None; }
+    coordinates(&mut out,start+offset,end+offset)
+}
+
 fn rows(out: &mut Writer, data: &[u8], ends: &[usize], a: usize, b: usize, prefix: &[u8])
     -> Option<()> uses alloc
 {
@@ -239,7 +244,7 @@ fn later(pos: usize, limit: usize, n: usize) -> usize {
 }
 
 fn hunks(out: &mut Writer, before: &[u8], after: &[u8], a: &[usize], b: &[usize],
-         edits: &[Region], context: usize) -> Option<()> uses alloc
+         edits: &[Region], context: usize, old_offset: usize, new_offset: usize) -> Option<()> uses alloc
 {
     let mut first = 0usize;
     for i in 0usize..edits.len() {
@@ -254,9 +259,9 @@ fn hunks(out: &mut Writer, before: &[u8], after: &[u8], a: &[usize], b: &[usize]
         let end = later(edits[i].x,a.len(),context);
         let stop = later(edits[i].y,b.len(),context);
         put(&mut out,b"@@ -");
-        coordinates(&mut out,left,end)?;
+        shifted(&mut out,left,end,old_offset)?;
         put(&mut out,b" +");
-        coordinates(&mut out,right,stop)?;
+        shifted(&mut out,right,stop,new_offset)?;
         put(&mut out,b" @@\n");
         let mut cursor = left;
         for k in first..i+1 {
@@ -280,6 +285,23 @@ pub fn unified(before: &[u8], after: &[u8], old_name: &[u8], new_name: &[u8], co
     -> Option<Vec<u8>>
 {
     if !valid_name(&old_name) || !valid_name(&new_name) { return None; }
+    let changes = unified_hunks(&before,&after,context,0,0)?;
+    if changes.len() == 0 { return Some(changes); }
+    let mut out = writer();
+    put(&mut out,b"--- ");
+    put(&mut out,&old_name);
+    put(&mut out,b"\n+++ ");
+    put(&mut out,&new_name);
+    put(&mut out,b"\n");
+    put(&mut out,&changes);
+    let patch = finish(out)?;
+    if patch.len() < 10 { return None; }
+    Some(patch)
+}
+
+pub fn unified_hunks(before: &[u8], after: &[u8], context: usize,
+                     old_offset: usize, new_offset: usize) -> Option<Vec<u8>>
+{
     if equal(&before,&after) { return Some(vec_new()); }
     let mut p = pool();
     let a = lines(&mut p,&before)?;
@@ -287,13 +309,8 @@ pub fn unified(before: &[u8], after: &[u8], old_name: &[u8], new_name: &[u8], co
     let edits = changes(&a.ids,&b.ids,size(&p))?;
     if edits.len() == 0 { return None; }
     let mut out = writer();
-    put(&mut out,b"--- ");
-    put(&mut out,&old_name);
-    put(&mut out,b"\n+++ ");
-    put(&mut out,&new_name);
-    put(&mut out,b"\n");
-    hunks(&mut out,&before,&after,&a.ends,&b.ends,&edits,context)?;
-    let patch = finish(out)?;
-    if patch.len() < 10 { return None; }
-    Some(patch)
+    hunks(&mut out,&before,&after,&a.ends,&b.ends,&edits,context,old_offset,new_offset)?;
+    let body = finish(out)?;
+    if body.len() < 10 { return None; }
+    Some(body)
 }

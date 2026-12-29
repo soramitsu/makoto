@@ -1,0 +1,235 @@
+use std::byte_fields::word;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::ends_with;
+use std::bytes::starts_with;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::directory::names;
+use std::file_snapshot::read;
+use std::file_tree::files;
+use std::fs::create_dir_all;
+use std::fs::write_new;
+use std::json::member;
+use std::json_members::add;
+use std::json_members::object;
+use std::json_value::string;
+use std::path::join;
+use std::sha256::hex;
+use std::source_text::find_last;
+use std::source_text::replace_unique;
+
+fn path(root: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match join(&root,&name) { Ok(p) => Some(p), Err(_) => None, }
+}
+
+pub fn load(root: &[u8], name: &[u8]) -> Option<Vec<u8>> {
+    if root.len() == 0 || name.len() == 0 { return None; }
+    let file = path(&root,&name)?;
+    match read(&file,16777216) { Ok(bytes) => Some(bytes), Err(_) => None, }
+}
+
+pub fn save(root: &[u8], name: &[u8], bytes: &[u8]) -> Option<()> {
+    if root.len() == 0 || name.len() == 0 { return None; }
+    let file = path(&root,&name)?;
+    let slash = find_last(&file,b"/");
+    if slash == 0 || slash >= file.len() { return None; }
+    match create_dir_all(&file[0..slash]) { Ok(_) => {}, Err(_) => { return None; }, }
+    match write_new(&file,&bytes) { Ok(_) => Some(()), Err(_) => None, }
+}
+
+fn bind(out: &mut Vec<u8>, name: &[u8], bytes: &[u8]) -> Option<()> uses alloc {
+    let sum = hex(&bytes);
+    add(&mut out,&name,&sum,true)
+}
+
+fn seal(out: &[u8], pin: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let clean = object(&out)?;
+    let sum = hex(&clean);
+    if !equal(&sum,&pin) { return None; }
+    Some(clean)
+}
+
+// Build the interpreter JSON when no saved snapshot was supplied.
+fn snapshot_from(root: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let mut out: Vec<u8> = vec_new();
+    let cargo = load(&root,b"crates/makoto-interp/Cargo.toml")?;
+    add(&mut out,b"crates/makoto-interp/Cargo.toml",&cargo,true)?;
+    let folder = path(&root,b"crates/makoto-interp/src")?;
+    let entries = files(&folder,4096,32)?;
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        if ends_with(&entries[i],b".rs") {
+            let file = concat(b"crates/makoto-interp/src/",&entries[i])?;
+            let data = load(&root,&file)?;
+            add(&mut out,&file,&data,true)?;
+        }
+    }
+    object(&out)
+}
+
+// The historical driver was itself a measured input. Its PIN was
+// blanked to avoid a circular hash. Read it as data only.
+fn observer(root: &[u8], assets: &[u8], stage: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let s1 = path(&root,b"formal/lean/audit/S1")?;
+    let mut out: Vec<u8> = vec_new();
+    let raw = load(&s1,b"cooperative_tasks.py")?;
+    let driver = replace_unique(&raw,
+        b"PIN = \"1c66bcda0a811e410d256bea434e25aacbd2fceabbd557f63fbd2ad77bfd24a5\"",b"PIN = \"\"")?;
+    bind(&mut out,b"driver",&driver)?;
+    let list = b"Tasks CoreJson CoreBytes SchemaSyntax Schema RawControl RawStep RawSimulation RawProgress RawRun RawPackage Cooperative CooperativeSchedule CooperativeLife CooperativeCells CooperativeNetwork CooperativeCore CooperativeShared CooperativeBytes CooperativeVM Audit False";
+    let mut pos = 0usize;
+    while pos < list.len() decreases list.len()-pos {
+        let s = word(&list,pos)?;
+        let name = concat(&list[s.start..s.end],b".lean")?;
+        let data = if equal(&name,b"CoreJson.lean") {
+            load(&root,b"formal/lean/audit/NativeProof/CoreJson.lean")?
+        } else if equal(&name,b"CoreBytes.lean") {
+            load(&root,b"formal/native/windows/CoreBytes.lean")?
+        } else if equal(&name,b"Audit.lean") || equal(&name,b"False.lean") {
+            let template = concat(&name,b".in")?;
+            load(&assets,&template)?
+        } else { load(&s1,&name)? };
+        bind(&mut out,&name,&data)?;
+        if stage.len() > 0 {
+            let file = concat(b"proof/",&name)?;
+            save(&stage,&file,&data)?;
+        }
+        pos = s.next;
+    }
+    let probe = load(&s1,b"cooperative_probe.rs")?;
+    bind(&mut out,b"cooperative_probe.rs",&probe)?;
+    if stage.len() > 0 {
+        save(&stage,b"rust/crates/makoto-interp/src/sched/cooperative_probe.rs",&probe)?;
+    }
+    seal(&out,b"d7c038288485eb020402863c8100fe04b317773266ec7bc9da6591392ac090a7")
+}
+
+fn hook(assets: &[u8], name: &[u8], data: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let pin = if equal(&name,b"sched.rs") {
+        b"20f1f6e3ce7f44f45cc9d3e05a773f346040de10c2712c54f45b0490590fca82"
+    } else if equal(&name,b"builtins.rs") {
+        b"0f08243c92488382e1803207054dc5315cfd1c6b632f35f4cbdf02676f1694ea"
+    } else if equal(&name,b"tests_02.rs") {
+        b"1dfb71355ccf9d7e5384764a4dc6264f2b2fe1f81127a2d86b1e18a4e3362a23"
+    } else { return copy(&data); };
+    let file = concat(&name,b".in")?;
+    let extra = load(&assets,&file)?;
+    let digest = hex(&extra);
+    if !equal(&digest,&pin) { return None; }
+    concat(&data,&extra)
+}
+
+struct Inputs {
+    root: Vec<u8>,
+    stage: Vec<u8>,
+    assets: Vec<u8>,
+    repair: Vec<u8>,
+    manifest: Vec<u8>,
+}
+
+fn record(ctx: &mut Inputs, name: &[u8], bytes: &[u8]) -> Option<()> uses alloc,fs {
+    bind(&mut ctx.manifest,&name,&bytes)?;
+    let mut data = copy(&bytes)?;
+    if ctx.repair.len() > 0 {
+        let changed = load(&ctx.repair,&name)?;
+        if equal(&name,b"crates/makoto-interp/src/exec.rs") {
+            let sum = hex(&changed);
+            if !equal(&sum,b"e6aec21976ab4f86d6f1aa51eb85985c2856815228e45d50148e5a596e0193a5")
+                || equal(&bytes,&changed) { return None; }
+            data = changed;
+        } else if !equal(&bytes,&changed) { return None; }
+    }
+    if ctx.stage.len() > 0 {
+        let prefix = b"crates/makoto-interp/src/";
+        if starts_with(&name,&prefix) && prefix.len() <= name.len() {
+            let modified = hook(&ctx.assets,&name[prefix.len()..name.len()],&data)?;
+            data = modified;
+        }
+        let dest = concat(b"rust/",&name)?;
+        save(&ctx.stage,&dest,&data)?;
+    }
+    Some(())
+}
+
+fn ordinary(ctx: &mut Inputs, name: &[u8]) -> Option<()> uses alloc,fs {
+    let data = load(&ctx.root,&name)?;
+    record(&mut ctx,&name,&data)
+}
+
+fn cargo(ctx: &mut Inputs) -> Option<()> uses alloc,fs {
+    ordinary(&mut ctx,b"Cargo.toml")?;
+    ordinary(&mut ctx,b"Cargo.lock")?;
+    ordinary(&mut ctx,b"examples/learn-fold/src/tree.mkt")?;
+    ordinary(&mut ctx,b"examples/learn-fold/src/tree.spec.mkt")?;
+    let crates = path(&ctx.root,b"crates")?;
+    let members = match names(&crates,256) { Ok(v) => v, Err(_) => { return None; }, };
+    for i in 0usize..members.len() {
+        if i >= members.len() { return None; }
+        if !equal(&members[i],b"makoto-interp") {
+            let base = concat(b"crates/",&members[i])?;
+            let file = concat(&base,b"/Cargo.toml")?;
+            ordinary(&mut ctx,&file)?;
+        }
+    }
+    let folder = path(&ctx.root,b"std")?;
+    let library = match names(&folder,4096) { Ok(v) => v, Err(_) => { return None; }, };
+    for i in 0usize..library.len() {
+        if i >= library.len() { return None; }
+        if ends_with(&library[i],b".mkt") {
+            let file = concat(b"std/",&library[i])?;
+            ordinary(&mut ctx,&file)?;
+        }
+    }
+    let cases = b"core syntax base front validate";
+    let mut pos = 0usize;
+    while pos < cases.len() decreases cases.len()-pos {
+        let s = word(&cases,pos)?;
+        let base = concat(b"crates/makoto-",&cases[s.start..s.end])?;
+        let sub = concat(&base,b"/src")?;
+        let dir = path(&ctx.root,&sub)?;
+        let entries = files(&dir,4096,32)?;
+        for i in 0usize..entries.len() {
+            if i >= entries.len() { return None; }
+            if ends_with(&entries[i],b".rs") {
+                let file = path(&sub,&entries[i])?;
+                ordinary(&mut ctx,&file)?;
+            }
+        }
+        pos = s.next;
+    }
+    Some(())
+}
+
+pub fn prepare(root: &[u8], assets: &[u8], snapshot: &[u8], stage: &[u8], repair: &[u8]) -> Option<Vec<u8>> {
+    if root.len() == 0 || assets.len() == 0 { return None; }
+    let frozen = if snapshot.len() == 0 { snapshot_from(&root)? }
+                 else { load(&snapshot,b"interpreter.json")? };
+    let sum = hex(&frozen);
+    if !equal(&sum,b"784e819fe5036ad47b975a1aed677b380a0d5be52f16344537117e9f40f6bc69") { return None; }
+    let sources = observer(&root,&assets,&stage)?;
+    let mut ctx = Inputs { root:copy(&root)?, stage:copy(&stage)?, assets:copy(&assets)?,
+                           repair:copy(&repair)?, manifest:vec_new() };
+    cargo(&mut ctx)?;
+    // Only parse paths after authenticating the exact interpreter bytes.
+    let mut pos = 1usize;
+    while pos < frozen.len() decreases frozen.len()-pos {
+        if frozen[pos] == 125 { break; }
+        let row = member(&frozen,pos)?;
+        let name = string(&frozen,row.key)?;
+        let data = string(&frozen,row.value)?;
+        record(&mut ctx,&name,&data)?;
+        pos = row.next;
+    }
+    let mut prod = writer();
+    let inventory = seal(&ctx.manifest,b"3bd331f8082652dceb240031d92143ebb6f8cea574f7341b2374e389b9cdb21b")?;
+    if stage.len() > 0 { save(&stage,b"packet/interpreter.json",&frozen)?; }
+    put(&mut prod,b"{\"production\":");
+    put(&mut prod,&inventory);
+    put(&mut prod,b",\"sources\":");
+    put(&mut prod,&sources);
+    put(&mut prod,b"}");
+    finish(prod)
+}

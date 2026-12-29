@@ -1,0 +1,169 @@
+// Decode the AArch64 reservation and cleanup subset. Each row is either
+// [mnemonic, operands...] or a diagnostic. Unsupported words in unreachable
+// blocks must not reject an execution that never fetches them.
+use std::bit_fields::sign_extend;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::integer;
+use std::byte_writer::hexadecimal;
+use std::byte_writer::finish;
+use std::bytes::copy;
+
+fn begin(out: &mut Writer, name: &[u8], fields: &[u64]) uses alloc {
+    put(&mut out,b"[\"");
+    put(&mut out,&name);
+    put(&mut out,b"\"");
+    for i in 0usize..fields.len() {
+        put(&mut out,b",");
+        number(&mut out,fields[i]);
+    }
+}
+
+fn emit(name: &[u8], fields: &[u64]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    begin(&mut out,&name,&fields);
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn one(name: &[u8], a: u64) -> Option<Vec<u8>> uses alloc {
+    let fields = [a];
+    emit(&name,&fields)
+}
+
+fn two(name: &[u8], a: u64, b: u64) -> Option<Vec<u8>> uses alloc {
+    let fields = [a,b];
+    emit(&name,&fields)
+}
+
+fn three(name: &[u8], a: u64, b: u64, c: u64) -> Option<Vec<u8>> uses alloc {
+    let fields = [a,b,c];
+    emit(&name,&fields)
+}
+
+fn four(name: &[u8], a: u64, b: u64, c: u64, d: u64) -> Option<Vec<u8>> uses alloc {
+    let fields = [a,b,c,d];
+    emit(&name,&fields)
+}
+
+// Scale in the unsigned address space. A backward branch from zero
+// wraps to the top of the address space, and conversely.
+fn target(pc: u64, bits: u64, width: u32) -> Option<u64> {
+    let offset = sign_extend(bits,width)?;
+    Some(pc +% ((offset as% u64) <<% 2))
+}
+
+fn pair(w: u64, top: u64, d: u64, n: u64) -> Option<Vec<u8>> uses alloc {
+    let load = top == 0xa9400000 || top == 0xa8c00000;
+    let pre = top == 0xa9800000;
+    let post = top == 0xa8c00000;
+    let other = (w >> 10)&31;
+    if (load && other == d) || ((pre || post) && n != 31 && (n == d || n == other)) {
+        return copy(b"\"overlapping pair registers\"");
+    }
+    let size = if top == 0xad000000 { 16i64 } else { 8i64 };
+    let offset = sign_extend((w >> 15)&127,7)?;
+    if offset < -64 || offset > 63 { return None; }
+    let mut out = writer();
+    let fields = [d,other,n];
+    if load { begin(&mut out,b"ldp",&fields); }
+    else { begin(&mut out,b"stp",&fields); }
+    put(&mut out,b",");
+    integer(&mut out,offset*size);
+    put(&mut out,b",");
+    number(&mut out,size as u64);
+    if pre { put(&mut out,b",\"pre\"]"); }
+    else if post { put(&mut out,b",\"post\"]"); }
+    else { put(&mut out,b",\"plain\"]"); }
+    finish(out)
+}
+
+fn unscaled(w: u64, form: u64, d: u64, n: u64) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    let fields = [d,n];
+    if form == 0x3c800000 { begin(&mut out,b"str",&fields); }
+    else { begin(&mut out,b"ldr",&fields); }
+    let offset = sign_extend((w >> 12)&511,9)?;
+    put(&mut out,b",");
+    integer(&mut out,offset);
+    if form == 0xb8400000 { put(&mut out,b",4]"); }
+    else if form == 0xf8400000 { put(&mut out,b",8]"); }
+    else { put(&mut out,b",16]"); }
+    finish(out)
+}
+
+pub fn decode(pc: u64, w: u64) -> Option<Vec<u8>> {
+    if pc%4 != 0 || w > 0xffffffff { return None; }
+    let d = w&31;
+    let n = (w >> 5)&31;
+    let m = (w >> 16)&31;
+    if w == 0xd65f03c0 { return one(b"ret",30u64); }
+    let op = w&0xfc000000;
+    if op == 0x14000000 || op == 0x94000000 {
+        let dest = target(pc,w&0x3ffffff,26)?;
+        if op == 0x94000000 { return one(b"bl",dest); }
+        return one(b"b",dest);
+    }
+    if (w&0xff000010) == 0x54000000 && (d <= 3 || d == 8 || d == 9) {
+        let dest = target(pc,(w >> 5)&0x7ffff,19)?;
+        return two(b"cond",d,dest);
+    }
+    let prefix = w >> 24;
+    if prefix == 0xb4 || prefix == 0xb5 || prefix == 0x35 {
+        let dest = target(pc,(w >> 5)&0x7ffff,19)?;
+        let width = if prefix == 0x35 { 32u64 } else { 64u64 };
+        if prefix == 0xb4 { return three(b"cbz",d,width,dest); }
+        return three(b"cbnz",d,width,dest);
+    }
+    if prefix == 0x37 {
+        let dest = target(pc,(w >> 5)&0x3fff,14)?;
+        return three(b"tbnz",d,(w >> 19)&31,dest);
+    }
+
+    let top = w&0xffc00000;
+    if top == 0xa9000000 || top == 0xa9400000 || top == 0xa9800000 ||
+            top == 0xa8c00000 || top == 0xad000000 { return pair(w,top,d,n); }
+    let k = (w >> 10)&4095;
+    if k > 4095 { return None; }
+    if top == 0xf9000000 { return four(b"str",d,n,8*k,8); }
+    if top == 0xf9400000 { return four(b"ldr",d,n,8*k,8); }
+    let form = w&0xffe00c00;
+    if form == 0xb8400000 || form == 0xf8400000 || form == 0x3cc00000 ||
+            form == 0x3c800000 { return unscaled(w,form,d,n); }
+
+    if top == 0x91000000 { return three(b"addi",d,n,k); }
+    if top == 0xd1000000 { return three(b"subi",d,n,k); }
+    if d == 31 && top == 0xf1000000 { return two(b"cmpi",n,k); }
+    if d == 31 && top == 0xb1000000 { return two(b"cmni",n,k); }
+    let reg = w&0xffe0fc00;
+    if reg == 0xcb000000 { return three(b"sub",d,n,m); }
+    if reg == 0xab000000 { return three(b"adds",d,n,m); }
+    if reg == 0x9b007c00 { return three(b"mul",d,n,m); }
+    if reg == 0x9bc07c00 { return three(b"umulh",d,n,m); }
+    if reg == 0xf8206800 { return three(b"strx",d,n,m); }
+    if reg == 0xeb000000 && d == 31 { return two(b"cmp",n,m); }
+    if reg == 0x9a803000 || reg == 0x9a808000 { return four(b"csel",d,n,m,(w >> 12)&15); }
+    if reg == 0xaa000000 && n == 31 { return two(b"mov",d,m); }
+
+    // Only the observed MOVZ shifts and MOVN Xd,#0 belong to this model.
+    let mov = w&0xffe00000;
+    if mov == 0x52800000 || mov == 0xd2800000 || mov == 0xd2e00000 {
+        let bits = (w >> 5)&0xffff;
+        if mov == 0xd2e00000 { return two(b"imm",d,bits <<% 48); }
+        return two(b"imm",d,bits);
+    }
+    if (w&0xffffffe0) == 0x92800000 { return two(b"imm",d,u64::MAX); }
+    if (w&0xffffffe0) == 0x6f00e400 { return one(b"zero",d); }
+    if (w&0xfffffc00) == 0x9e670000 { return two(b"fmov",d,n); }
+    if (w&0xfffffc00) == 0x4e181c00 { return two(b"ins",d,n); }
+    let mut out = writer();
+    put(&mut out,b"\"unsupported reservation instruction 0x");
+    hexadecimal(&mut out,w,8);
+    put(&mut out,b" at 0x");
+    hexadecimal(&mut out,pc,1);
+    put(&mut out,b"\"");
+    finish(out)
+}
+

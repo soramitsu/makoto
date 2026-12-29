@@ -15,7 +15,8 @@ import top_native
 import top_variant_reader as live
 from decode_syntax import require
 from top_control import ABI, PREDICATES, PROCS, ControlReader, checked, digest, source, write_json
-from top_depth import MODULES
+
+MODULES = original.depth_plan()["modules"]
 
 HERE = Path(__file__).resolve().parent
 FIXED = "296a03192944291f21b8619ef83c49e3a71a9bd6b17910c5a5c58c46a4d08b76"
@@ -397,7 +398,7 @@ def prepare(reference, out):
     (out/"sail-runtime-reads.patch").write_bytes(checked(HERE/"sail-runtime-reads.patch", PATCH))
     for name in ("TopVariant.lean", "RuntimeWidth.lean", "RuntimeClasses.lean", "top_classes.py",
                  "decode_syntax.py", "top_reader.py",
-                 "top_lower.py", "top_control.py", "top_depth.py", "top_native.py", "top_probe.h",
+                 "top_lower.py", "top_control.py", "top_depth.json", "top_native.py", "top_probe.h",
                  "top_variant.py", "top_variant_reader.py", "top_variant_probe.h"):
         shutil.copyfile(HERE/name, out/name)
 

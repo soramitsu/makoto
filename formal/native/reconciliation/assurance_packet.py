@@ -25,7 +25,7 @@ ROOT = HERE.parents[2]
 SEMANTICS = "32d23a58ebcf82995acb985fda28e26df4d7fe89ac83122812448462015e6a7b"
 PINS = json.loads(read(HERE/"assurance_pins.json", 1 << 20))
 PREVIOUS = 1548
-STORE = "lake env python3 -B audit/NativeProof/kvstore_controls.py --lean"
+STORE = "lake env bash audit/NativeProof/kvstore_controls.sh --lean"
 # The sealed audit logs predate the Makoto drivers. Only these exact command
 # lines have a different spelling in today's stage lists.
 ARCHIVED_COMMAND = {

@@ -1,0 +1,90 @@
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::concat;
+use std::decimal::digits;
+use std::json::field;
+use std::json_value::array_offsets;
+use std::json_value::boolean;
+use std::json_value::string;
+use std::source_text::replace_all;
+use std::source_text::replace_unique;
+use std::source_text::unique;
+use std::template::render_two;
+
+fn assessment(countdown: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let stop = find(&countdown,b"#[cfg(test)]",0);
+    if stop > countdown.len() { return None; }
+    let body = patterns::compact(&countdown[0..stop])?;
+    let start = find(&body,b"fnassess(",0);
+    if start >= body.len() { return None; }
+    copy(&body[start..body.len()])
+}
+
+pub fn dispatch(countdown: &[u8], rules: &[u8], changes: &[u8]) -> Option<usize> {
+    let policy = admission::read(&countdown,&rules)?;
+    if policy[3] == 0 { return Some(0); }
+    let original = assessment(&countdown)?;
+    patterns::lift(&original,&rules,b"ASSESS")?;
+    let edits = array_offsets(&changes,0)?;
+    if edits.len() != 9 { return None; }
+    for i in 0usize..edits.len() {
+        if i >= edits.len() { return None; }
+        let before = string(&changes,field(&changes,edits[i],b"original"))?;
+        let after = string(&changes,field(&changes,edits[i],b"changed"))?;
+        let changed = replace_unique(&countdown,&before,&after)?;
+        let body = assessment(&changed)?;
+        if equal(&original,&body) { return None; }
+        match patterns::lift(&body,&rules,b"ASSESS") { Some(_) => { return None; }, None => {}, }
+    }
+    Some(9)
+}
+
+fn save(id: usize, suffix: &[u8], data: &[u8]) -> Option<()> uses alloc,fs {
+    let number = digits(id as u64)?;
+    let path = concat(&number,&suffix)?;
+    match std::fs::write_new(&path,&data) { Ok(_) => Some(()), Err(_) => None, }
+}
+
+fn select(source: &[u8], data: &[u8], p: usize) -> Option<[Vec<u8>;2]> uses alloc {
+    let edits = array_offsets(&data,p)?;
+    for i in 0usize..edits.len() {
+        if i >= edits.len() { return None; }
+        let pair = array_offsets(&data,edits[i])?;
+        if pair.len() != 2 { return None; }
+        let before = string(&data,pair[0])?;
+        if !unique(&source,&before) { continue; }
+        let after = string(&data,pair[1])?;
+        let changed = replace_unique(&source,&before,&after)?;
+        let a = replace_all(&before,b"\n",b"\\n")?;
+        let b = replace_all(&after,b"\n",b"\\n")?;
+        let label = render_two(b"'@0@' -> '@1@'",&a,&b)?;
+        return Some([changed,label]);
+    }
+    None
+}
+
+pub fn controls(descent: &[u8], countdown: &[u8], rules: &[u8], template: &[u8],
+                changes: &[u8], baseline: &[u8]) -> Option<()> {
+    if changes.len() == 0 { return None; }
+    let edits = array_offsets(&changes,0)?;
+    if edits.len() != 12 { return None; }
+    for i in 0usize..edits.len() {
+        if i >= edits.len() { return None; }
+        let row = array_offsets(&changes,edits[i])?;
+        if row.len() != 3 { return None; }
+        let admission = boolean(&changes,row[0])?;
+        let expected = string(&changes,row[2])?;
+        let pair = if admission { select(&countdown,&changes,row[1])? } else { select(&descent,&changes,row[1])? };
+        let altered = if admission {
+            walk::module(&descent,&pair[0],&rules,&template)?
+        } else {
+            walk::module(&pair[0],&countdown,&rules,&template)?
+        };
+        if equal(&baseline,&altered) { return None; }
+        save(i+1,b".lean",&altered)?;
+        save(i+1,b".broken",&expected)?;
+        save(i+1,b".edit",&pair[1])?;
+    }
+    Some(())
+}

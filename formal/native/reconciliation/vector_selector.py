@@ -12,6 +12,7 @@ from hashlib import sha256
 import json
 from pathlib import Path
 import struct
+import sys
 
 import z3 as z
 
@@ -110,7 +111,7 @@ def controls(proof):
 
 def audit(image: Path, kind: str, *, mutations=False):
     linked, start, batch, depth = scalar.vector_entry.load_image(image, kind)
-    base, raw = scalar.driver.unique(linked, "_mk_fn7")
+    base, raw = scalar.arm.unique(linked, "_mk_fn7")
     check(depth == scalar.FRAME+scalar.CALLER, "wrong joint frame")
     scalar.check_call(batch, start, base)
     proof = Dispatch(scalar.decode(raw, base), base)
@@ -127,7 +128,27 @@ def audit(image: Path, kind: str, *, mutations=False):
     return result
 
 
+def observe(op, *args):
+    """Evaluate the original symbolic expression and independent term checker."""
+    if op == "threshold":
+        value = mem.evaluate(MIXED, [(scalar.N, mem.const(args[0])), (SAMPLE, mem.const(args[1]))])
+        check(z.is_true(value) or z.is_false(value), "undecided selector")
+        return z.is_true(value)
+    if op == "sum":
+        kinds = [mem.fresh(8) for _ in range(257)]
+        terms = [z.If(a == b, mem.const(0), mem.const(1)) for a, b in zip(kinds, kinds[1:])]
+        return paths.selector(sum(terms[i] for i in args[0]), kinds)
+    raise ValueError("unknown selector control")
+
+
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--controls"]:
+        if __package__:
+            from .vector_control import exercise
+        else:
+            from vector_control import exercise
+        print(exercise("selector", observe))
+        raise SystemExit
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--image", type=Path, required=True)
     parser.add_argument("--kind", choices=scalar.vector_entry.PINS, required=True)

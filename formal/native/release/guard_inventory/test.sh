@@ -58,4 +58,39 @@ for change in '.[0].expected=2' '.[-1].sites=[]' '.[0].windows[0][0]="bad label"
     jq "$change" "$here/loans.json" > "$temp/change"
     reject loans "$temp/change"
 done
-echo "Release guard inventory and saved return slot claims passed"
+
+# Regenerate the live-PC predicate, word block and whole-image theorem
+# for the same linked routine. Use the complete import table shape.
+jq '{start:1536, entries:[1536], imports:[47188,47200,47212,47224],
+    probes:[], slot:66808, terminal:47188, sites:[.rows[0].site],
+    normal:[{check:1616, next_pc:1640, theorems:["checkedNormal6_0"],
+             sha256:"normal", source_sha256:"normal"}]}' "$here/scan.json" > "$temp/flow"
+set -- "$here/FailureModel.lean.inc" "$here/FailureGate.lean.inc" \
+       "$here/FailurePart.lean.inc" "$here/FailureExcluded.lean.inc"
+"$bin" flow "$temp/flow" "$temp/arm" "$@" > "$temp/image"
+test "$(jq -jr '.[0]' "$temp/image" | digest)" = f98acb389ab3a61d12c5e97a1e69d3260a9cc35cbe315db17895f5bd64ee5c58
+test "$(jq -jr '.[1][0][1]' "$temp/image" | digest)" = 333483264d5ba05f3ab79fe364e4ac3aebc29e9d5630aedf54b03b992bd21a66
+test "$(jq -jr '.[2]' "$temp/image" | digest)" = 918782e0e3b0dc0bab5aaebf912bd37f9732c7deda8f4b48550cf8be1a537aea
+for change in '.entries+=[1620]' '.entries+=[1652]' '.sites[0].failure-=4' '.terminal+=12' \
+              '.normal=[]' '.normal[0].theorems=[]' '.normal[0].next_pc+=4' '.normal[0].sha256="altered"'; do
+    jq "$change" "$temp/flow" > "$temp/change"
+    reject flow "$temp/change" "$temp/arm" "$@"
+done
+head -c 119 "$temp/arm" > "$temp/short"
+reject flow "$temp/flow" "$temp/short" "$@"
+
+# Join the six independently generated reports from a second release.
+# The fixture retains the actual sha2::new instruction and proof hashes.
+set -- "$here/GuardFailureCalls.lean.inc" "$here/GuardFailure.json.in"
+"$bin" protected "$here/protected.json" "$@" > "$temp/packet"
+test "$(jq -jr '.[0]' "$temp/packet" | digest)" = 1d3fb3f55d2e668326e1aa2f3edaea3036f21ee61891c96e89edc88f223ce9a6
+test "$(jq -cjrS '.[1]' "$temp/packet" | digest)" = d4536517b8b5177a9641d51c27bd0c49996103a134c6c65d7fff5fd4b89209bd
+for change in '.reports.typed.entries={}' '.reports.typed.linked_guard_proof_sha256="altered"' \
+              '.reports.body.entries[0].failure+=4' '.reports.normal.entries[0].guard+=8' \
+              '.reports.reload.entries[0].reload+=12' '.reports.flow.entries+=1' \
+              '.reports.linked.guard_words-=1' '.modules.normal[0].typed="altered"' \
+              '.sites[0].failure_word+=1' '.failures[0].transfer="B"' '.failures=[]'; do
+    jq "$change" "$here/protected.json" > "$temp/change"
+    reject protected "$temp/change" "$@"
+done
+echo "Release guard inventory, saved return slots and failure proofs passed"

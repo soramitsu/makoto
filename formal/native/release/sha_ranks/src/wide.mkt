@@ -1,0 +1,421 @@
+use common::number_at;
+use common::digest;
+use common::words;
+use std::bit_fields::relative;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::decimal_bytes;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::decimal::digits;
+use std::hex::is_lowercase;
+use std::json::field;
+use std::json::item;
+use std::json_string::encode;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::little_endian::load32;
+use std::little_endian::load64;
+use std::template::render;
+
+fn width(tag: u64) -> u64 {
+    if tag == 0 { 48 } else if tag == 1 { 64 } else if tag == 2 { 28 } else { 32 }
+}
+
+// Bind ADRP and ADD to the independently read __TEXT slice.
+fn lookup(code: &[u8], base: u64, data: &[u8]) -> Option<u64> {
+    if code.len() != 704 || base > u64::MAX-704 || data.len() != 24 { return None; }
+    let adr = load32(&code,60) as u64;
+    let add = load32(&code,64) as u64;
+    let imm = ((adr >> 5)&524287)*4+((adr >> 29)&3);
+    let page = relative((base+60)&0xfffffffffffff000,imm,21,12)?;
+    if page > u64::MAX-4095 || load64(&data,0) != 48 || load64(&data,8) != 64 || load64(&data,16) != 28 {
+        return None;
+    }
+    Some(page+((add >> 10)&4095))
+}
+
+fn environment(d: &[u8], target: u64) -> Option<Vec<u8>> uses alloc {
+    let mut env = writer();
+    put(&mut env,b"#[");
+    number(&mut env,target);
+    put(&mut env,b"]");
+    let names = [copy(b"imports")?,copy(b"stops")?,copy(b"probes")?];
+    for i in 0usize..3 {
+        let entries = array_offsets(&d,field(&d,0,&names[i]))?;
+        put(&mut env,b", #[");
+        for j in 0usize..entries.len() {
+            if j >= entries.len() { return None; }
+            if j > 0 { put(&mut env,b","); }
+            number(&mut env,unsigned(&d,entries[j])?);
+        }
+        put(&mut env,b"]");
+    }
+    finish(env)
+}
+
+enum Action { Ret, Stop, Go, Cond, Compress, Align, Left, Subtract, Advance }
+struct Op { kind: Action, arg: u64 }
+struct Program {
+    ops: Vec<Op>, calls: [u64;2], zero: u64, failure: u64, literal: Vec<u8>
+}
+
+fn flag(pc: u64) -> Option<Vec<u8>> uses alloc {
+    if pc == 14 { return copy(b"tagHigh"); }
+    if pc == 19 { return copy(b"widthEqual"); }
+    if pc == 24 { return copy(b"widthDiffers"); }
+    if pc == 51 { return copy(b"lastByte"); }
+    if pc == 56 { return copy(b"oneBlock"); }
+    if pc == 146 { return copy(b"groupsRemain"); }
+    if pc == 148 { return copy(b"noTail"); }
+    if pc == 161 { return copy(b"bytesRemain"); }
+    if pc == 168 { return copy(b"guardDiffers"); }
+    None
+}
+
+fn symbol(d: &[u8], dest: u64) -> Option<Vec<u8>> uses alloc {
+    let entries = array_offsets(&d,field(&d,0,b"symbols"))?;
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        if unsigned(&d,item(&d,entries[i],0))? == dest { return string(&d,item(&d,entries[i],1)); }
+    }
+    None
+}
+
+fn internal(base: u64, dest: u64) -> Option<u64> {
+    if dest < base || dest-base >= 704 || (dest-base)%4 != 0 { return None; }
+    Some((dest-base)/4)
+}
+
+fn program(d: &[u8], code: &[u8], base: u64, target: u64) -> Option<Program> uses alloc {
+    if code.len() != 704 || base > u64::MAX-704 { return None; }
+    let starts = array_offsets(&d,field(&d,0,b"starts"))?;
+    let mut caller_found = false;
+    let mut callee_found = false;
+    for i in 0usize..starts.len() {
+        if i >= starts.len() { return None; }
+        let addr = unsigned(&d,starts[i])?;
+        if addr == base { caller_found = true; }
+        if addr == target { callee_found = true; }
+    }
+    if !caller_found || !callee_found { return None; }
+    let probes = array_offsets(&d,field(&d,0,b"probes"))?;
+    for i in 0usize..probes.len() {
+        if i >= probes.len() { return None; }
+        let addr = unsigned(&d,probes[i])?;
+        if addr >= base && addr-base < 704 {
+            let at = (addr-base) as usize;
+            if at > 700 || at+4 > code.len() || load32(&code,at) != 0xd63f0200 { return None; }
+        }
+    }
+    let mut ops: Vec<Op> = vec_new();
+    let mut calls = [0u64;2];
+    let mut count = 0usize;
+    let mut zero = u64::MAX;
+    let mut failure = u64::MAX;
+    let mut out = writer();
+    for i in 0usize..176 {
+        if i >= 176 || base > u64::MAX-704 || i*4+4 > code.len() { return None; }
+        let pc = base+4*(i as u64);
+        let w = load32(&code,i*4) as u64;
+        let op = w&0x7e000000;
+        let mut arg = (i as u64)+1;
+        if i > 0 { put(&mut out,b","); }
+        let kind = if w == 0xd65f03c0 {
+            put(&mut out,b".ret");
+            Action::Ret
+        } else if (w&0x7c000000) == 0x14000000 {
+            let dest = relative(pc,w&0x3ffffff,26,2)?;
+            if w >> 31 == 0 {
+                arg = internal(base,dest)?;
+                put(&mut out,b".go ");
+                number(&mut out,arg);
+                Action::Go
+            } else if dest == target {
+                if count >= 2 { return None; }
+                calls[count] = pc;
+                count = count+1;
+                put(&mut out,b".compress");
+                Action::Compress
+            } else {
+                let name = symbol(&d,dest)?;
+                if equal(&name,b"_bzero") && zero == u64::MAX {
+                    zero = pc;
+                    put(&mut out,b".go ");
+                    number(&mut out,arg);
+                    Action::Go
+                } else if equal(&name,b"___stack_chk_fail") && failure == u64::MAX {
+                    failure = pc;
+                    put(&mut out,b".failed");
+                    Action::Stop
+                } else { return None; }
+            }
+        } else if op == 0x36000000 || op == 0x34000000 || (w&0xff000010) == 0x54000000 {
+            let dest = if op == 0x36000000 { relative(pc,(w >> 5)&16383,14,2)? }
+                       else { relative(pc,(w >> 5)&524287,19,2)? };
+            arg = internal(base,dest)?;
+            let name = flag(i as u64)?;
+            put(&mut out,b".cond .");
+            put(&mut out,&name);
+            put(&mut out,b" ");
+            number(&mut out,arg);
+            put(&mut out,b" ");
+            number(&mut out,(i as u64)+1);
+            Action::Cond
+        } else if i == 111 {
+            put(&mut out,b".align");
+            Action::Align
+        } else if i == 118 {
+            put(&mut out,b".copyLeft");
+            Action::Left
+        } else if i == 145 {
+            arg = (w >> 10)&4095;
+            put(&mut out,b".subtract ");
+            number(&mut out,arg);
+            Action::Subtract
+        } else if i == 158 {
+            put(&mut out,b".advanceByte");
+            Action::Advance
+        } else {
+            if arg >= 176 { return None; }
+            put(&mut out,b".go ");
+            number(&mut out,arg);
+            Action::Go
+        };
+        let room = vec_try_reserve(&mut ops,1);
+        if !room { return None; }
+        vec_push(&mut ops,Op {kind:kind,arg:arg});
+    }
+    if count != 2 || zero == u64::MAX || failure == u64::MAX { return None; }
+    Some(Program {ops:ops,calls:calls,zero:zero,failure:failure,literal:finish(out)?})
+}
+
+struct Case { tag: u64, good: bool, pad: u64, stable: bool }
+struct Trace { states: Vec<[u64;4]>, calls: u64, total: u64 }
+
+fn take(pc: u64, case_: &Case, aligned: u64, left: u64) -> Option<bool> {
+    if pc == 14 { return Some(case_.tag > 2); }
+    if pc == 19 { return Some(case_.good); }
+    if pc == 24 { return Some(!case_.good); }
+    if pc == 51 { return Some(case_.pad == 2); }
+    if pc == 56 { return Some(case_.pad == 0); }
+    if pc == 146 { return Some(left != 0); }
+    if pc == 148 { return Some(width(case_.tag) == aligned); }
+    if pc == 161 { return Some(width(case_.tag) != aligned); }
+    if pc == 168 { return Some(!case_.stable); }
+    None
+}
+
+// The control model tracks only the program word, aligned width and
+// remaining output groups. Its traces are compared to full observations.
+fn run_case(ops: &[Op], case_: &Case) -> Option<Trace> uses alloc {
+    let mut pc = 0u64;
+    let mut aligned = 0u64;
+    let mut left = 0u64;
+    let mut calls = 0u64;
+    let mut states: Vec<[u64;4]> = vec_new();
+    for i in 0usize..500 {
+        let k = pc as usize;
+        if k >= ops.len() || pc >= 176 || i >= 500 || calls > 500 { return None; }
+        let room = vec_try_reserve(&mut states,1);
+        if !room { return None; }
+        vec_push(&mut states,[pc,aligned,left,calls]);
+        let arg = ops[k].arg;
+        let mut next = pc+1;
+        let mut done = false;
+        match ops[k].kind {
+            Action::Ret => { if !case_.stable { return None; } done = true; },
+            Action::Stop => { if case_.stable { return None; } done = true; },
+            Action::Go => { next = arg; },
+            Action::Cond => { if take(pc,&case_,aligned,left)? { next = arg; } },
+            Action::Compress => { calls = calls+1; },
+            Action::Align => { aligned = width(case_.tag)&0xfffffffffffffff8; },
+            Action::Left => { left = aligned; },
+            Action::Subtract => { left = left -% arg; },
+            Action::Advance => {
+                if aligned == u64::MAX { return None; }
+                aligned = aligned+1;
+            },
+        }
+        if done {
+            let expected = if !case_.good { 0u64 } else if case_.pad == 0 { 1u64 } else { 2u64 };
+            if calls != expected || calls > 2 || i >= 500 { return None; }
+            let total = (i as u64)+1+4801*calls;
+            return Some(Trace {states:states,calls:calls,total:total});
+        }
+        pc = next;
+    }
+    None
+}
+
+fn observations(d: &[u8], ops: &[Op]) -> Option<()> uses alloc {
+    let rows = array_offsets(&d,field(&d,0,b"traces"))?;
+    if rows.len() != 516 { return None; }
+    // One bad-capacity path, then all 128 residues, for each tag.
+    for i in 0usize..516 {
+        if i >= rows.len() { return None; }
+        let j = i%129;
+        let pad = if j == 128 { 2u64 } else if j > 112 { 1u64 } else { 0u64 };
+        let case_ = Case {tag:(i/129) as u64,good:j != 0,pad:pad,stable:true};
+        let path = run_case(&ops,&case_)?;
+        let pcs = array_offsets(&d,item(&d,rows[i],0))?;
+        if unsigned(&d,item(&d,rows[i],1))? != path.calls || pcs.len() != path.states.len() { return None; }
+        for k in 0usize..pcs.len() {
+            if k >= pcs.len() || k >= path.states.len() || unsigned(&d,pcs[k])? != path.states[k][0] { return None; }
+        }
+    }
+    Some(())
+}
+
+fn boolean(b: bool) -> Option<Vec<u8>> uses alloc {
+    if b { return copy(b"true"); }
+    copy(b"false")
+}
+
+fn emit(case_: &Case, path: &Trace, template: &[u8], lines: &mut Writer, branches: &mut Writer) -> Option<()> uses alloc {
+    let pad = if case_.pad == 0 { copy(b"early")? } else if case_.pad == 1 { copy(b"late")? } else { copy(b"last")? };
+    let flag = if case_.good { 1u64 } else { 0u64 };
+    let guard = if case_.stable { 1u64 } else { 0u64 };
+    let ending = if case_.stable { copy(b"ret")? } else { copy(b"stackFailure")? };
+    let label = [digits(case_.tag)?,digits(flag)?,copy(&pad)?,digits(guard)?];
+    let entry = render(b"t@0@@1@_@2@_@3@",&label)?;
+    let values = [digits(case_.tag)?,boolean(case_.good)?,pad,boolean(case_.stable)?];
+    let claim = render(b"⟨@0@,@1@,.@2@,@3@⟩",&values)?;
+    let mut marks = writer();
+    // Deduct the prefix cost at each state. This includes the full
+    // compressor charge precisely when the call has already returned.
+    if path.states.len() == 0 { return None; }
+    for i in 1usize..path.states.len() {
+        if i >= path.states.len() { return None; }
+        let state = path.states[i];
+        if state[3] > 2 || state[3] > path.calls || i >= 500 { return None; }
+        let spent = (i as u64)+4801*state[3];
+        if spent > path.total { return None; }
+        if i > 1 { put(&mut marks,b","); }
+        put(&mut marks,b"⟨⟨");
+        number(&mut marks,state[0]);
+        put(&mut marks,b",");
+        number(&mut marks,state[1]);
+        put(&mut marks,b",");
+        number(&mut marks,state[2]);
+        put(&mut marks,b"⟩,⟨");
+        number(&mut marks,path.total-spent);
+        put(&mut marks,b",");
+        number(&mut marks,path.calls-state[3]);
+        put(&mut marks,b",.");
+        put(&mut marks,&ending);
+        put(&mut marks,b"⟩⟩");
+    }
+    let triple = [digits(path.total)?,digits(path.calls)?,ending];
+    let first = render(b"⟨@0@,@1@,.@2@⟩",&triple)?;
+    put(&mut branches,b"  · exact ");
+    put(&mut branches,&entry);
+    put(&mut branches,b"\n");
+    let args = [entry,finish(marks)?,claim,first];
+    let section = render(&template,&args)?;
+    put(&mut lines,&section);
+    Some(())
+}
+
+struct Cases {
+    source: Vec<u8>, maximum: u64, fuel: u64, early: u64, wrong: u64,
+    steps: u64, aligned: u64, remaining: u64,
+}
+
+fn cases(ops: &[Op], model: &[u8]) -> Option<Cases> uses alloc {
+    let mut maximum = 0u64;
+    let mut fuel = 0u64;
+    let mut early = 0u64;
+    let mut wrong = 0u64;
+    let mut steps = 0u64;
+    let mut aligned = 0u64;
+    let mut remaining = 0u64;
+    let mut text = writer();
+    for tg in 0usize..8 {
+        let tag = (tg/2) as u64;
+        let good = tg%2 == 1;
+        let mut branches = writer();
+        for ps in 0usize..6 {
+            let case_ = Case {tag:tag,good:good,pad:(ps/2) as u64,stable:ps%2 == 1};
+            let path = run_case(&ops,&case_)?;
+            if path.total > maximum { maximum = path.total; }
+            if path.states.len() as u64 > fuel { fuel = path.states.len() as u64; }
+            if !good && path.total > wrong { wrong = path.total; }
+            if good && ps < 2 && path.total > early { early = path.total; }
+            if tag == 1 && good && ps == 1 {
+                // The changed B.NE branches to itself at word 146.
+                for k in 0usize..path.states.len() {
+                    if k >= path.states.len() { return None; }
+                    if path.states[k][0] == 146 {
+                        steps = k as u64;
+                        aligned = path.states[k][1];
+                        remaining = path.states[k][2];
+                        break;
+                    }
+                }
+            }
+            emit(&case_,&path,&model,&mut text,&mut branches)?;
+        }
+        let args = [digits(tag)?,digits((tg%2) as u64)?,boolean(good)?,finish(branches)?];
+        let theorem = render(b"private theorem t@0@@1@ (p : Padding) (s : Bool) : Guaranteed ⟨@0@,@2@,p,s⟩ := by\n  cases p <;> cases s\n@3@",&args)?;
+        put(&mut text,&theorem);
+    }
+    if steps == 0 || remaining == 0 { return None; }
+    Some(Cases {source:finish(text)?,maximum:maximum,fuel:fuel,early:early,wrong:wrong,
+                steps:steps,aligned:aligned,remaining:remaining})
+}
+
+pub fn wide(d: &[u8], code: &[u8], model: &[u8], trail: &[u8], receipt: &[u8],
+            callee: &[u8], widths: &[u8], prelude: &[u8], cert: &[u8], rebind: bool)
+    -> Option<Vec<u8>> {
+    if code.len() != 704 || callee.len() == 0 { return None; }
+    let base = number_at(&d,0,b"pc")?;
+    let target = number_at(&d,0,b"callee")?;
+    let table = lookup(&code,base,&widths)?;
+    if table != number_at(&d,0,b"table")? || base > u64::MAX-704 { return None; }
+    let image = string(&d,field(&d,0,b"image_sha256"))?;
+    if image.len() != 64 || !is_lowercase(&image) { return None; }
+    let p = program(&d,&code,base,target)?;
+    observations(&d,&p.ops)?;
+    let env = environment(&d,target)?;
+    let linked = words(&code,code.len(),0)?;
+    let rounds = words(&callee,callee.len(),0)?;
+    let mut bytes = writer();
+    decimal_bytes(&mut bytes,&widths,true);
+    let data = finish(bytes)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    if rebind {
+        let args = [env,linked,rounds,digits(base)?,digits(target)?,digits(base+60)?,digits(table)?,data];
+        let text = render(&model,&args)?;
+        let fields = [image,digits(base)?,digits(target)?,digits(p.calls[0])?,digits(p.calls[1])?,
+                      digits(base+584)?,digits(base+644)?,digits(table)?,digest(&text)?,digest(&code)?,digest(&callee)?];
+        let report = render(&receipt,&fields)?;
+        let quoted = encode(&text)?;
+        put(&mut out,&quoted);
+        put(&mut out,b",");
+        put(&mut out,&report);
+    } else {
+        let c = cases(&p.ops,&trail)?;
+        let args = [env,linked,rounds,digits(base)?,digits(target)?,digits(base+60)?,digits(table)?,copy(&data)?,
+                    copy(&prelude)?,copy(&cert)?,copy(&p.literal)?,digits(c.maximum)?,digits(c.fuel)?,
+                    digits(c.early)?,digits(c.wrong)?,copy(&c.source)?,digits(c.aligned)?,digits(c.remaining)?,digits(c.steps)?];
+        let text = render(&model,&args)?;
+        if code.len() != 704 { return None; }
+        let fields = [image,digits(base)?,digits(target)?,digits(p.calls[0])?,digits(p.calls[1])?,
+                      digits(base+584)?,digits(base+644)?,digits(table)?,digest(&text)?,digits(c.maximum)?,digits(c.fuel)?,
+                      digits(c.early)?,digits(c.wrong)?,data,digits(p.zero)?,digits(p.failure)?,
+                      digits(load32(&code,584) as u64)?,digits(c.steps)?,digits(c.remaining)?];
+        let report = render(&receipt,&fields)?;
+        let quoted = encode(&text)?;
+        put(&mut out,&quoted);
+        put(&mut out,b",");
+        put(&mut out,&report);
+    }
+    put(&mut out,b"]");
+    finish(out)
+}

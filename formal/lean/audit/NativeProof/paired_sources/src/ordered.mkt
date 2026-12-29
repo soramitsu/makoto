@@ -1,0 +1,72 @@
+use std::bytes::equal;
+use std::json::field;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::same_encoded;
+
+fn same(n: &[u8], a: usize, r: &[u8], b: usize, key: &[u8]) -> bool {
+    same_encoded(&n,field(&n,a,&key),&r,field(&r,b,&key))
+}
+
+fn sources(n: &[u8], r: &[u8]) -> bool {
+    let nt = field(&n,0,b"toolchain");
+    let rt = field(&r,0,b"toolchain");
+    same(&n,0,&r,0,b"edition") && same(&n,0,&r,0,b"package") &&
+    same(&n,0,&r,0,b"core") && same(&n,0,&r,0,b"sources") &&
+    same(&n,0,&r,0,b"definitions") && same(&n,0,&r,0,b"interfaces") &&
+    same(&n,0,&r,0,b"examples") && same(&n,0,&r,0,b"entry_points") &&
+    same(&n,0,&r,0,b"capabilities") && same(&n,0,&r,0,b"environment") &&
+    same(&n,nt,&r,rt,b"prelude") && same(&n,nt,&r,rt,b"ukehi_rules")
+}
+
+fn obligation(n: &[u8], a: usize, r: &[u8], b: usize) -> Option<()> uses alloc {
+    if !same(&n,a,&r,b,b"id") || !same(&n,a,&r,b,b"class") || !same(&n,a,&r,b,b"span") ||
+        !same(&n,a,&r,b,b"goal") || !same(&n,a,&r,b,b"depends_on") { return None; }
+    if !is_value(&n,field(&n,a,b"status"),b"\"proved\"") || !same(&n,a,&r,b,b"status") { return None; }
+    let first = string(&n,field(&n,a,b"evidence"))?;
+    let second = string(&r,field(&r,b,b"evidence"))?;
+    if first.len() == 0 || second.len() == 0 || !is_value(&n,field(&n,a,b"axioms"),b"[]") { return None; }
+    let axioms = array_offsets(&r,field(&r,b,b"axioms"))?;
+    for i in 0usize..axioms.len() {
+        if i >= axioms.len() { return None; }
+        let name = string(&r,axioms[i])?;
+        if !equal(&name,b"propext") && !equal(&name,b"Quot.sound") && !equal(&name,b"Classical.choice") {
+            return None;
+        }
+    }
+    Some(())
+}
+
+pub fn compare(n: &[u8], r: &[u8]) -> Option<Rows> {
+    if !sources(&n,&r) || !is_value(&n,field(&n,0,b"assumptions"),b"[]") ||
+        !is_value(&r,field(&r,0,b"assumptions"),b"[]") { return None; }
+    let first = field(&n,0,b"obligations");
+    let native = array_offsets(&n,first)?;
+    let reference = array_offsets(&r,field(&r,0,b"obligations"))?;
+    if native.len() != reference.len() { return None; }
+    // Require unique IDs even when duplicate entries appear in both inputs.
+    let unique = std::json_array::index_by_string(&n,first,b"id")?;
+    if unique.keys.len() != native.len() { return None; }
+    for i in 0usize..native.len() {
+        if i >= native.len() || i >= reference.len() { return None; }
+        obligation(&n,native[i],&r,reference[i])?;
+    }
+    if n.len() == 0 || r.len() == 0 || native.len() != reference.len() { return None; }
+    Some(Rows { native:native, reference:reference })
+}
+
+pub fn controls(n: &[u8], r: &[u8], rows: &Rows) -> Option<()> {
+    let length = rows.reference.len();
+    if length == 0 { return None; }
+    let list = field(&r,0,b"obligations");
+    let omitted = std::json_edit::remove_item(&r,list,length-1)?;
+    match compare(&n,&omitted) { Some(_) => { return None; }, None => (), }
+    let missing = std::json_edit::set_member(&r,rows.reference[0],b"evidence",b"null")?;
+    match compare(&n,&missing) { Some(_) => { return None; }, None => (), }
+    if length > 1 {
+        let swapped = std::json_edit::swap_values(&r,rows.reference[0],rows.reference[1])?;
+        match compare(&n,&swapped) { Some(_) => { return None; }, None => (), }
+    }
+    Some(())
+}

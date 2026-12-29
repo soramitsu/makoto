@@ -1,0 +1,124 @@
+use std::bytes::copy;
+use std::bytes::equal;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::template::render_one;
+use std::template::render_two;
+use std::template::render_three;
+use std::source_text::replace_all;
+use layout::Op;
+
+// These equations describe the input program. Both the literal source
+// check and the Bool side of the Lean comparison use this table.
+fn equation(i: usize, bit: usize) -> Option<Vec<u8>> uses alloc {
+    if i == 0 {
+        return match bit {
+            0 => copy(b"0b0"),
+            1 => copy(b"PSTATE.Z | PSTATE.V"),
+            2 => copy(b"PSTATE.C & not_vec(PSTATE.V)"),
+            3 => copy(b"0b0"),
+            _ => None,
+        };
+    }
+    if i == 1 {
+        return match bit {
+            0 => copy(b"PSTATE.N"),
+            1 => copy(b"PSTATE.Z"),
+            2 => copy(b"not_vec(PSTATE.C)"),
+            3 => copy(b"PSTATE.V"),
+            _ => None,
+        };
+    }
+    if i == 2 {
+        return match bit {
+            0 => copy(b"not_vec(PSTATE.C) & not_vec(PSTATE.Z)"),
+            1 => copy(b"PSTATE.Z & PSTATE.C"),
+            2 => copy(b"PSTATE.C | PSTATE.Z"),
+            3 => copy(b"not_vec(PSTATE.C) & PSTATE.Z"),
+            _ => None,
+        };
+    }
+    None
+}
+
+pub fn boolean(i: usize) -> Option<Vec<u8>> {
+    let mut out = writer();
+    for j in 0usize..4usize {
+        if j > 0 { put(&mut out,b", "); }
+        let source = equation(i,j)?;
+        let n = replace_all(&source,b"PSTATE.N",b"n")?;
+        let z = replace_all(&n,b"PSTATE.Z",b"z")?;
+        let c = replace_all(&z,b"PSTATE.C",b"c")?;
+        let v = replace_all(&c,b"PSTATE.V",b"v")?;
+        let neg = replace_all(&v,b"not_vec(",b"(!")?;
+        let zero = replace_all(&neg,b"0b0",b"false")?;
+        let either = replace_all(&zero,b" | ",b" || ")?;
+        let both = replace_all(&either,b" & ",b" && ")?;
+        put(&mut out,&both);
+    }
+    let text = finish(out)?;
+    if i >= 3 || text.len() == 0 { return None; }
+    Some(text)
+}
+
+fn check(text: &[u8], name: &[u8], want: &[u8]) -> Option<()> uses alloc {
+    let actual = first(&text,&name)?;
+    if !equal(&actual,&want) { return None; }
+    Some(())
+}
+
+fn handler(i: usize, x: &Op) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    let head = render_one(b"function @0@ () = {\n    ",&x.handler)?;
+    put(&mut out,&head);
+    if i == 1 {
+        let value = equation(i,2)?;
+        put(&mut out,b"PSTATE.C = ");
+        put(&mut out,&value);
+    } else {
+        let regs = b"nzcv";
+        let names = b"NZCV";
+        for j in 0usize..4usize {
+            let value = equation(i,j)?;
+            let binding = render_two(b"let @0@ : bits(1) = @1@;\n    ",&regs[j..j+1],&value)?;
+            put(&mut out,&binding);
+        }
+        for j in 0usize..4usize {
+            if j > 0 { put(&mut out,b";\n    "); }
+            let store = render_two(b"PSTATE.@0@ = @1@",&names[j..j+1],&regs[j..j+1])?;
+            put(&mut out,&store);
+        }
+    }
+    put(&mut out,b"\n}");
+    finish(out)
+}
+
+pub fn first(text: &[u8], name: &[u8]) -> Option<Vec<u8>> {
+    let prefix = render_one(b"function @0@ ",&name)?;
+    let actual = std::source_text::braced_definition(&text,&prefix,b" = {")?;
+    if name.len() == 0 || actual.len() == 0 { return None; }
+    Some(actual)
+}
+
+pub fn validate(text: &[u8]) -> Option<Vec<u8>> {
+    let mut out = writer();
+    put(&mut out,b"function decode_msr_imm_aarch64_instrs_system_register_cpsr (op2, CRm, op1) = {\n");
+    put(&mut out,b"    if op1 == 0b000 & op2 == 0b000 then {\n        throw(Error_See(\"CFINV\"))\n    };\n");
+    put(&mut out,b"    if op1 == 0b000 & op2 == 0b001 then {\n        throw(Error_See(\"XAFLAG\"))\n    };\n");
+    put(&mut out,b"    if op1 == 0b000 & op2 == 0b010 then {\n        throw(Error_See(\"AXFLAG\"))\n    };\n");
+    let aliases = finish(out)?;
+    if !std::source_text::unique(&text,&aliases) { return None; }
+    for i in 0usize..3usize {
+        let x = layout::op(i)?;
+        let body = handler(i,&x)?;
+        let decode = render_three(b"function @0@ CRm = {\n    if not_bool(@1@()) then {\n        throw(Error_Undefined())\n    };\n    @2@()\n}",&x.decoder,&x.gate,&x.handler)?;
+        let gate = render_two(b"function @0@ () = {\n    return(IsFeatureImplemented(FEAT_@1@))\n}",&x.gate,&x.feature)?;
+        check(&text,&x.handler,&body)?;
+        check(&text,&x.decoder,&decode)?;
+        check(&text,&x.gate,&gate)?;
+    }
+    let ok = copy(b"ok")?;
+    if ok.len() != 2 { return None; }
+    Some(ok)
+}

@@ -1,0 +1,44 @@
+import Lean
+import CooperativeBytes
+import CooperativeLife
+open Lean
+run_cmd do
+  let env := (← getEnv).setExporting false
+  let allowed := #[`propext, `Quot.sound, `Classical.choice]
+  let mut checked : Array Name := #[]
+  for mod in #[`Cooperative, `CooperativeSchedule, `CooperativeLife, `CooperativeCells, `CooperativeNetwork, `CooperativeCore, `CooperativeShared, `CooperativeBytes] do
+    let some i := env.getModuleIdx? mod | throwError "missing module {mod}"
+    let some data := env.header.moduleData[i]? | throwError "missing declarations for {mod}"
+    let before := checked.size
+    for decl in data.constants do
+      match decl with
+      | .axiomInfo a => throwError "unexpected assumption {a.name} in {mod}"
+      | .thmInfo t =>
+        for dep in ← collectAxioms t.name do
+          unless allowed.contains dep do throwError "{t.name} depends on {dep}"
+        checked := checked.push t.name
+      | _ => pure ()
+    if checked.size == before then throwError "no theorems in {mod}"
+  for key in #[`Makoto.S1.Cooperative.sticky,
+               `Makoto.S1.Cooperative.wakeRace,
+               `Makoto.S1.Cooperative.exactlyOnce,
+               `Makoto.S1.Cooperative.selected,
+               `Makoto.S1.Cooperative.blockedIff,
+               `Makoto.S1.Cooperative.dispatch,
+               `Makoto.S1.Cooperative.permutes,
+               `Makoto.S1.Cooperative.Lifecycle.simulation,
+               `Makoto.S1.Cooperative.Lifecycle.conservation,
+               `Makoto.S1.Cooperative.Lifecycle.payload,
+               `Makoto.S1.Cooperative.Cells.atomicStep,
+               `Makoto.S1.Cooperative.Cells.criticalSection,
+               `Makoto.S1.Cooperative.Cells.consuming,
+               `Makoto.S1.Cooperative.Network.started,
+               `Makoto.S1.Cooperative.Network.scheduleReady,
+               `Makoto.S1.Cooperative.Network.deadlock,
+               `Makoto.S1.Cooperative.Network.simulation,
+               `Makoto.S1.Cooperative.Network.fromEntry,
+               `Makoto.S1.Cooperative.Network.stopped,
+               `Makoto.S1.Cooperative.Network.interleavings,
+               `Makoto.S1.Cooperative.Network.fromBytes] do
+    unless checked.contains key do throwError "missing conclusion {key}"
+  logInfo m!"Audited {checked.size} theorem declarations."

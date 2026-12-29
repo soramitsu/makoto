@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Recheck an archived S0 NiuePay run, including the timed Darwin ARM64 loop."""
 import argparse
+from contextlib import contextmanager
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import hashlib
 import json
@@ -13,13 +14,11 @@ import sys
 import tempfile
 
 if __package__:
-    from . import arm, core_row, driver, source, wrapper
+    from . import arm, core_row, source
 else:
     import arm
     import core_row
-    import driver
     import source
-    import wrapper
 
 HERE = Path(__file__).resolve().parent
 DRIVER = HERE.parents[2] / "crates/makoto-cgen/benchmarks/reconciliation"
@@ -35,6 +34,135 @@ DRIVERS = {
 }
 NAME = source.PACKAGE
 require = arm.require
+
+
+@contextmanager
+def edited(path, data):
+    original = path.read_bytes()
+    require(data != original, "no-op control " + path.name)
+    try:
+        path.write_bytes(data)
+        yield
+    finally:
+        path.write_bytes(original)
+
+
+@contextmanager
+def rejects(tested, label, reason):
+    """Fail a control if the independent reader accepts it or fails for another reason."""
+    try:
+        yield
+    except ValueError as error:
+        require(reason in str(error), f"unexpected rejection for {label}: {error}")
+        tested.append(label)
+    else:
+        raise ValueError("accepted " + label)
+
+
+BASELINE = "reconciliation/baseline_checks"
+
+
+def instruction_controls(raw):
+    """Use the same symbolic lifter on each independent Makoto edit."""
+    refused, trees = [], []
+    for name, reason, data in json.loads(run_checker(BASELINE, ["machine"], [raw])):
+        if reason:
+            with rejects(refused, name, reason):
+                arm.lift(bytes(data))
+        else:
+            entry, advance, _ = arm.lift(bytes(data))
+            trees.append((entry, advance))
+    header = (HERE / "Controls.lean.in").read_bytes()
+    generated = json.loads(run_checker(BASELINE, ["render"], [encoded(trees), header]))
+    report = generated["report"]
+    require(refused == report["structural"] and len(refused) == 17 and
+            len(report["machine_faults"]) == 13 and len(report["semantic"]) == len(trees) == 11,
+            "incomplete instruction controls")
+    return generated["source"], report
+
+
+def source_controls(package):
+    """Run the independent projection before testing the release pins."""
+    source.check(package)
+    relative = Path("target/release") / NAME
+    core = json.loads((package / relative).read_bytes())
+    source.project(core)
+    doc = source.canonical(core)
+    plan = json.loads(run_checker(BASELINE, ["project"], [doc]))
+    tested = []
+    for label, reason, start, stop, replacement in plan["edits"]:
+        changed = json.loads(doc[:start] + replacement.encode() + doc[stop:])
+        with rejects(tested, label, reason):
+            source.project(changed)
+    source.project(core)
+    removed = plan["deleted_statements"]
+    operands = len(tested) - sum(removed.values())
+    require(removed == {"add_wide": 20, "record_one": 113, "record_batch": 101} and operands == 21,
+            "incomplete source controls")
+
+    released = []
+    with tempfile.TemporaryDirectory(prefix="batch-source-") as tmp:
+        root = Path(tmp)
+        for path in [*source.SOURCES, relative, relative.with_suffix(".ofuda")]:
+            (root / path).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(package / path, root / path)
+        source.check(root)
+        module, spec = root / "src/reconciliation.mkt", root / "src/reconciliation.spec.mkt"
+        artifact, receipt = root / relative, root / relative.with_suffix(".ofuda")
+        edits = json.loads(run_checker(BASELINE, ["release"],
+                                       [p.read_bytes() for p in (module, spec, artifact, receipt)]))
+        for path, key, reason in ((module, "module", "source tree"), (spec, "spec", "source tree"),
+                                  (receipt, "open", edits["goal"])):
+            with edited(path, edits[key].encode()), rejects(released, key, reason):
+                source.check(root)
+        source.project(json.loads(edits["artifact"]))
+        with edited(artifact, edits["artifact"].encode()), edited(receipt, edits["ofuda"].encode()), \
+                rejects(released, "contract and matching digests", "Core"):
+            source.check(root)
+    return {"deleted_statements": removed, "changed_operands_or_declarations": operands,
+            "release_mutations": len(released)}
+
+
+MUTATIONS = "reconciliation/archive_mutations"
+
+
+def mutation(mode, *inputs, args=(), trailing=()):
+    return run_checker(MUTATIONS, [mode, *args], inputs, trailing=trailing)
+
+
+def edits(mode, *inputs, args=(), trailing=()):
+    """Read length-delimited edits. Core, Ofuda and executable payloads are opaque."""
+    result = mutation(mode, *inputs, args=args, trailing=trailing)
+    offset = 0
+    while offset < len(result):
+        end = result.index(b"\n", offset)
+        part, label, reason, size = json.loads(result[offset:end])
+        offset = end + 1
+        require(0 < size <= len(result) - offset, "invalid edit length")
+        yield part, label, reason, result[offset:offset + size]
+        offset += size
+
+
+def project_controls(family, package, project, rejected):
+    """Run the original source checker on each Makoto edit in isolation."""
+    core = package / "target/release" / NAME
+    paths = {"module": package / "src/reconciliation.mkt",
+             "spec": package / "src/reconciliation.spec.mkt",
+             "core": core, "ofuda": core.with_suffix(".ofuda")}
+    for part, label, reason, data in edits("project", *(p.read_bytes() for p in paths.values()),
+                                           args=[family]):
+        with edited(paths[part], data), rejects(rejected, label, reason):
+            project()
+    return paths["ofuda"]
+
+
+@contextmanager
+def rehashed(directory, name, data, *, ordered=False):
+    manifest = directory / "manifest.json"
+    mode = "ordered" if ordered else "rehash"
+    updated = mutation(mode, manifest.read_bytes(), data, trailing=[name])
+    with edited(directory / name, data), edited(manifest, updated):
+        yield
 
 
 def digest(data):
@@ -175,24 +303,20 @@ def generate(image, output, controls):
     entry, iteration, _ = arm.lift(raw)
     machine, report["execution"] = arm.batch_module("image", raw, "Execution.lean.in", entry, iteration)
     (output / "Execution.lean").write_text(machine, encoding="utf-8")
-    adapter = wrapper.lift(image)
+    adapter = arm.adapter(image)
     template = (HERE / "Wrapper.lean.in").read_text(encoding="utf-8")
     (output / "Wrapper.lean").write_text(template.replace("@GUARD@", adapter.pop("expression")),
                                          encoding="utf-8")
-    harness, closure = driver.lift(image, controls)
+    harness, closure = arm.timing_lift(image, controls)
     require(closure["wrapper"] == adapter["start"], "disconnected batch adapter")
     (output / "Timed.lean").write_text(harness, encoding="utf-8")
     report.update(wrapper=adapter, driver=closure)
     modules = ["Batch", "Spec", "Instructions", "Totals", "Linked", "Chunks", "Wrapper", "Timed",
                "CoreRow", "Decode", "Machine", "Execution", "Agreement"]
     if controls:
-        if __package__:
-            from . import arm_tests
-        else:
-            import arm_tests
-        tests, report["controls"] = arm_tests.module(raw)
+        tests, report["controls"] = instruction_controls(raw)
         (output / "Controls.lean").write_text(tests, encoding="utf-8")
-        report["controls"].update(wrapper.check_mutations(image))
+        report["controls"].update(arm.adapter(image, controls=True))
         modules.append("Controls")
     report["source"] = inventory(output)
     return modules, report
@@ -218,11 +342,7 @@ def prove(modules, report, output, lean_bin):
         text = log.read_text()
         require("sorry" not in text and "error:" not in text, f"incomplete proof in {name}")
         if name == "RoomEntry":
-            if __package__:
-                from . import room_arm
-            else:
-                import room_arm
-            report["theorems"].extend(room_arm.checked_axioms(output))
+            report["theorems"].extend(arm.entry_axioms("room", output / "RoomEntry.log"))
         targets = {"Linked": ["linkedBatch"], "Chunks": ["linkedChunks", "millionReceipts"],
                    "Wrapper": ["linkedWrapper", "wrappedSuccess"], "Timed": ["timedSuccess"],
                    "CoreRow": ["coreLinked", "coreLinkedBatch"],
@@ -296,9 +416,9 @@ def schedule(mode, *inputs, paths=()):
 def check_driver(new, report, out):
     """Bind the separately lifted adapter and driver to the shared proof sources."""
     image = new / "measure"
-    adapter = wrapper.lift(image)
+    adapter = arm.adapter(image)
     guard = adapter.pop("expression")
-    harness, closure = driver.lift(image)
+    harness, closure = arm.timing_lift(image)
     schedule("driver", closure["wrapper"].encode(), adapter["start"].encode(),
              (HERE / "Wrapper.lean.in").read_bytes(), guard.encode(), harness.encode(),
              (out / "Wrapper.lean").read_text().encode(), (out / "Timed.lean").read_text().encode())
@@ -329,14 +449,107 @@ def prove_modules(names, out, lean_bin, *, prove=prove):
     return results
 
 
+def archive_controls(archive, tools):
+    """Validate the inventory and image bindings in an isolated snapshot."""
+    info = inputs(archive, tools)
+    rejected, changed = [], []
+    with tempfile.TemporaryDirectory(prefix="batch-archive-") as tmp:
+        root = Path(tmp) / "archive"
+        shutil.copytree(archive, root, symlinks=True, copy_function=shutil.copyfile)
+        inputs(root, tools)
+        manifest = root / "manifest.json"
+        original = manifest.read_bytes()
+        for _, label, reason, data in edits("manifests", original):
+            with edited(manifest, data), rejects(rejected, label, reason):
+                inputs(root, tools)
+
+        def reindex(label, reason="package layout"):
+            files = inventory(root)
+            del files["manifest.json"]
+            updated = mutation("reindex", original, encoded(files))
+            with edited(manifest, updated), rejects(rejected, label, reason):
+                inputs(root, tools)
+
+        for name in DRIVERS:
+            path = root / name
+            with edited(path, path.read_bytes() + b"\n"):
+                reindex(name, "driver changed")
+
+        stray = root / "additional.rs"
+        stray.write_bytes(b"")
+        with rejects(rejected, "unlisted file", "archive"):
+            inputs(root, tools)
+        reindex("additional file")
+        stray.unlink()
+        stray.symlink_to("main.rs")
+        with rejects(rejected, "indirect path", "symlink"):
+            inputs(root, tools)
+        stray.unlink()
+        obj = root / "kernel.o"
+        removed = Path(tmp) / "kernel.o"
+        obj.rename(removed)
+        reindex("missing object")
+        removed.rename(obj)
+
+        evidence = next(root / k for k in info["files"] if ".evidence/" in k)
+        nested = evidence.parent / "nested"
+        nested.mkdir()
+        for moved in (evidence.with_name("z" * 64), nested / evidence.name):
+            evidence.rename(moved)
+            reindex(moved.relative_to(root).as_posix())
+            moved.rename(evidence)
+        nested.rmdir()
+        inputs(root, tools)
+
+        image = root / "measure"
+        other = archive / "measure"
+        baseline = compare_images(image, other)
+        require(baseline["whole_file_identical"], "image copy differs")
+        layout = arm.Image(image)
+        metadata = {
+            "addr": layout.text.addr, "offset": layout.text.offset,
+            "entry": int(baseline["entry"], 16), "call": int(baseline["wrapper_call"], 16),
+            "constants": layout._section("__TEXT", "__const").offset,
+            "symbols": max(s.offset + s.size for s in layout.sections if s.backed),
+            "batch": arm.SYMBOL,
+            "wrapper": next(n for n in layout._symbols if n.endswith("_4main6corpus3ffi12record_batch")),
+        }
+        for _, label, reason, data in edits("images", layout.data, encoded(metadata)):
+            with rehashed(root, "measure", data):
+                inputs(root, tools)
+                with rejects(changed, label, reason):
+                    compare_images(image, other)
+                if label == "wrapper call":
+                    with rejects(changed, "self comparison", "direct wrapper call"):
+                        compare_images(image, image)
+    return {"archive_mutations": len(rejected), "image_mutations": len(changed)}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--archive", type=Path, required=True)
-    parser.add_argument("--tools", type=Path, required=True, help="trusted kamotsu and makotoc directory")
-    parser.add_argument("--output", type=Path, required=True, help="new directory for Lean and results")
+    parser.add_argument("--archive", type=Path)
+    parser.add_argument("--tools", type=Path, help="trusted kamotsu and makotoc directory")
+    parser.add_argument("--output", type=Path, help="new directory for Lean and results")
     parser.add_argument("--lean-bin", type=Path, help="Lean 4.30 bin directory, separate from PATH")
     parser.add_argument("--mutations", action="store_true")
+    parser.add_argument("--archive-controls", action="store_true", help="only test stored inventory and image checks")
+    parser.add_argument("--source-controls", type=Path, metavar="PACKAGE",
+                        help="test just the projection and release identities of a verified package")
     args = parser.parse_args()
+    if args.source_controls:
+        if args.archive or args.tools or args.output or args.lean_bin or args.mutations or args.archive_controls:
+            parser.error("--source-controls takes only a verified package directory")
+        print(json.dumps(source_controls(args.source_controls), sort_keys=True))
+        return
+    if not args.archive or not args.tools:
+        parser.error("archive replay requires --archive and --tools")
+    if args.archive_controls:
+        if args.output or args.lean_bin or args.mutations:
+            parser.error("--archive-controls takes only --archive and --tools")
+        print(json.dumps(archive_controls(args.archive, args.tools), sort_keys=True))
+        return
+    if not args.output:
+        parser.error("a full proof run requires --output")
     if not args.lean_bin and not shutil.which("lean"):
         parser.error("pass --lean-bin with the Lean 4.30 tool directory")
     lean_bin = (args.lean_bin or Path(shutil.which("lean")).parent).absolute()
@@ -367,13 +580,8 @@ def main():
         require(lifted["execution"]["sha256"] == report["rebuild"]["function_sha256"],
                 "interpreted bytes differ from rebuilt function")
         if args.mutations:
-            if __package__:
-                from . import source_tests, archive_tests
-            else:
-                import source_tests
-                import archive_tests
-            report["controls"] = {**source_tests.check(root / "package"), **check_timing(root, info, mutations=True),
-                                  **archive_tests.check(root, tools)}
+            report["controls"] = {**source_controls(root / "package"), **check_timing(root, info, mutations=True),
+                                  **archive_controls(root, tools)}
         require(inputs(root, tools) == info, "archived inputs changed during replay")
         text = json.dumps(report, indent=2, sort_keys=True)
         (out / "report.json").write_text(text + "\n", encoding="utf-8")

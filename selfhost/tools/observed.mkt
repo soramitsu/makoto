@@ -67,6 +67,8 @@ fn project(m: &[u64], b: &mut [u64; 65535], state: &mut [u64; 65535], p: usize, 
     // Mask observations retain the complete interned operands. The
     // assigned column is free to take the actual value of the AND.
     if op == 26 && state[106] == 1 { return atom(&m, &mut b, &mut state, p); }
+    // Keep capacities as unconstrained observations of the full term.
+    if op == 32 && state[172] == 1 { return atom(&m, &mut b, &mut state, p); }
     if op == 8 || op == 9 || op == 14 { return atom(&m, &mut b, &mut state, p); }
     if (op == 44 || op == 45) && state[100] == 1 {
         // One shared Euclidean quotient, with a nonconstant dividend and
@@ -169,11 +171,12 @@ fn claim_atoms(m: &[u64], b: &mut [u64; 65535], state: &mut [u64; 65535], p: usi
     return y == 0 || claim_atoms(&m, &mut b, &mut state, y, depth - 1);
 }
 
-fn abstract_graph(division: bool, ranges: bool, masks: bool, prefixes: bool, m: &[u64], goal: &[u64], dst: &mut Vec<u8>) -> bool uses alloc {
-    if m.len() != 65535 || goal.len() != 1026 || (!ranges && goal[0] > 48) || goal[0] > 56 { return false; }
+fn abstract_graph(division: bool, ranges: bool, masks: bool, prefixes: bool, vectors: bool, m: &[u64], goal: &[u64], dst: &mut Vec<u8>) -> bool uses alloc {
+    if m.len() != 65535 || goal.len() != 1026 || (!ranges && !vectors && goal[0] > 48) || goal[0] > 56 { return false; }
     let mut b: [u64; 65535] = [0; 65535];
     let mut state: [u64; 65535] = [0; 65535];
     state[3] = 32768;
+    if vectors { state[172] = 1; }
     if masks { state[106] = 1; }
     if prefixes { state[107] = 1; }
     b[0] = 582;
@@ -197,7 +200,7 @@ fn abstract_graph(division: bool, ranges: bool, masks: bool, prefixes: bool, m: 
         let p = goal[i + 2] as usize;
         if p < 4 || p > 65531 { return false; }
         let mut root: usize = 0;
-        if ranges && m[p] == 7 {
+        if (ranges && m[p] == 7) || (vectors && m[p] == 36) {
             // A positive opaque proposition becomes a fresh nonnegative
             // column. It is free to be zero in every original valuation.
             let prop = atom(&m, &mut b, &mut state, p);
@@ -247,7 +250,7 @@ fn abstract_graph(division: bool, ranges: bool, masks: bool, prefixes: bool, m: 
 
 // Collect claim constants and outer integer variables, left to right.
 // The claim fragment has no reads, local binders or spec applications.
-fn observed_arguments(m: &[u64], p: usize, xs: &mut [u64; 9], depth: usize) -> bool
+fn observed_arguments(vectors: bool, m: &[u64], p: usize, xs: &mut [u64; 9], depth: usize) -> bool
     decreases depth
 {
     if depth == 0 || m.len() != 65535 || p < 4 || p > 65531 { return false; }
@@ -269,15 +272,19 @@ fn observed_arguments(m: &[u64], p: usize, xs: &mut [u64; 9], depth: usize) -> b
         return true;
     }
     if x >= p || y >= p { return false; }
-    if op == 8 { return x > 0 && m[x] == 5 && m[x + 2] == 3; }
+    if op == 8 {
+        if x == 0 { return false; }
+        if vectors { return m[x] == 31; }
+        return m[x] == 5 && m[x + 2] == 3;
+    }
     if op != 10 && op != 11 && (op < 16 || op > 25) { return false; }
-    if !observed_arguments(&m, x, &mut xs, depth - 1) { return false; }
-    return observed_arguments(&m, y, &mut xs, depth - 1);
+    if !observed_arguments(vectors, &m, x, &mut xs, depth - 1) { return false; }
+    return observed_arguments(vectors, &m, y, &mut xs, depth - 1);
 }
 
 // The parser recognizes tag 7 only for the exact universal byte range.
 // Instantiate a single whole premise, retaining both index guards.
-fn observed_ranges(m: &mut [u64; 65535], ctx: &mut [u64; 65535], out: &mut [u64; 1026]) -> bool {
+fn observed_ranges(vectors: bool, optional: bool, m: &mut [u64; 65535], ctx: &mut [u64; 65535], out: &mut [u64; 1026]) -> bool {
     if out[0] > 48 { return false; }
     let mut list: u64 = 0;
     let mut i: usize = 0;
@@ -286,17 +293,26 @@ fn observed_ranges(m: &mut [u64; 65535], ctx: &mut [u64; 65535], out: &mut [u64;
     {
         let p = out[2 + i] as usize;
         if p < 4 || p > 65531 { return false; }
-        if m[p] == 7 {
+        if (!vectors && m[p] == 7) || (vectors && m[p] == 36) {
             if list != 0 { return false; }
             let x = m[p + 1] as usize;
-            if x < 4 || x >= p || m[x] != 5 || m[x + 2] != 3 { return false; }
-            list = x as u64;
+            if x < 4 || x >= p || m[x] != 5 { return false; }
+            if vectors {
+                // Tag 36 retains the outer vector after checking the
+                // quantified range. Rebuild its elements projection.
+                if m[x + 2] != 5 { return false; }
+                list = focus_make(&mut m, &mut ctx, 31, x as u64, 0) as u64;
+                if list == 0 { return false; }
+            } else {
+                if m[x + 2] != 3 { return false; }
+                list = x as u64;
+            }
         }
         i += 1;
     }
-    if list == 0 { return false; }
+    if list == 0 { return optional; }
     let mut xs: [u64; 9] = [0; 9];
-    if !observed_arguments(&m, out[1] as usize, &mut xs, 96) || xs[0] == 0 || xs[0] > 8 { return false; }
+    if !observed_arguments(vectors, &m, out[1] as usize, &mut xs, 96) || xs[0] == 0 || xs[0] > 8 { return false; }
     let zero = focus_make(&mut m, &mut ctx, 1, 0, 0) as u64;
     let max = focus_make(&mut m, &mut ctx, 1, 255, 0) as u64;
     let size = focus_make(&mut m, &mut ctx, 8, list, 0) as u64;
@@ -340,8 +356,8 @@ fn attempt(division: bool, ranges: bool, s: &[u8], dst: &mut Vec<u8>) -> bool us
     if !normalize_cases(&s, &mut m, &mut ctx, &mut g) || !select_premises(&m, &mut g, 40) { return false; }
     if !introduce(&s, &mut m, &mut ctx, &g, &mut out) { return false; }
     if out[0] > 48 && !select_premises(&m, &mut out, 28) { return false; }
-    if ranges && !observed_ranges(&mut m, &mut ctx, &mut out) { return false; }
-    return abstract_graph(division, ranges, false, false, &m, &out, &mut dst);
+    if ranges && !observed_ranges(false, false, &mut m, &mut ctx, &mut out) { return false; }
+    return abstract_graph(division, ranges, false, false, false, &m, &out, &mut dst);
 }
 
 pub fn observed_graph(s: &[u8], dst: &mut Vec<u8>) -> bool {
@@ -383,33 +399,43 @@ pub fn integer_graph(s: &[u8], dst: &mut Vec<u8>) -> bool {
         i += 4;
     }
     return introduce(&s, &mut m, &mut ctx, &g, &mut out) && out[0] <= 48
-        && abstract_graph(true, false, false, false, &m, &out, &mut dst);
+        && abstract_graph(true, false, false, false, false, &m, &out, &mut dst);
 }
 
 // A specialized abstract leaf has already undergone case rewriting.
 // Keep the exact selection and introduction order of the abstract
 // observation rule, with no division or byte-range extension.
-pub fn case_observations(s: &[u8], m: &mut [u64; 65535], ctx: &mut [u64; 65535],
+// An abstract case can retain a universal byte range after selection.
+// Instantiate only that whole premise at the claim's own indices. Other
+// leaves of the same case split may have no such premise at all.
+pub fn case_observations(vectors: bool, bytes: bool, s: &[u8], m: &mut [u64; 65535], ctx: &mut [u64; 65535],
     g: &mut [u64; 1026], dst: &mut Vec<u8>) -> bool {
     if g[0] <= 96 || !select_premises(&m, &mut g, 40) { return false; }
     let mut out: [u64; 1026] = [0; 1026];
     if !introduce(&s, &mut m, &mut ctx, &g, &mut out) { return false; }
     if out[0] > 48 && !select_premises(&m, &mut out, 28) { return false; }
-    return abstract_graph(false, false, false, false, &m, &out, &mut dst);
+    if vectors && bytes { return false; }
+    if (vectors || bytes) && !observed_ranges(vectors, true, &mut m, &mut ctx, &mut out) { return false; }
+    return abstract_graph(false, bytes, false, false, vectors, &m, &out, &mut dst);
 }
 
-pub fn observed_conjunction(s: &[u8], dst: &mut Vec<u8>) -> bool {
+// makoto-observed-data/3 also preserves a disjunctive conclusion
+// through the complete projection. Up to 96 premises, the first
+// dependency selection is omitted. Neither disjunct becomes a premise.
+pub fn observed_connective(disjunctions: bool, s: &[u8], dst: &mut Vec<u8>) -> bool {
     if s.len() == 0 { return false; }
     let mut m: [u64; 65535] = [0; 65535];
     let mut ctx: [u64; 65535] = [0; 65535];
     let mut g: [u64; 1026] = [0; 1026];
     let mut out: [u64; 1026] = [0; 1026];
     if !boolean_source(&s, &mut m, &mut ctx, &mut g) { return false; }
-    if g[1] < 4 || g[1] > 65531 || m[g[1] as usize] != 22 { return false; }
+    if g[1] < 4 || g[1] > 65531 { return false; }
+    let op = m[g[1] as usize];
+    if op != 22 && !(disjunctions && g[0] <= 96 && op == 23) { return false; }
     if g[0] > 96 && !select_premises(&m, &mut g, 40) { return false; }
     if !focus_context(&s, &mut m, &mut ctx, &g, &mut out) { return false; }
     if out[0] > 48 && !select_premises(&m, &mut out, 28) { return false; }
-    return abstract_graph(false, false, true, false, &m, &out, &mut dst);
+    return abstract_graph(false, false, true, false, false, &m, &out, &mut dst);
 }
 pub fn prefix_graph(s: &[u8], dst: &mut Vec<u8>) -> bool {
     let mut m: [u64; 65535] = [0; 65535];
@@ -420,5 +446,5 @@ pub fn prefix_graph(s: &[u8], dst: &mut Vec<u8>) -> bool {
     if g[0] > 96 && !select_premises(&m, &mut g, 40) { return false; }
     if !introduce(&s, &mut m, &mut ctx, &g, &mut out) { return false; }
     if out[0] > 48 && !select_premises(&m, &mut out, 28) { return false; }
-    return abstract_graph(false, false, false, true, &m, &out, &mut dst);
+    return abstract_graph(false, false, false, true, false, &m, &out, &mut dst);
 }

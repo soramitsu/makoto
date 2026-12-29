@@ -46,7 +46,7 @@ def conversion_trials(patterns,library=None):
 
 def conversions(argv):
     """Link the LP64 conversion observer or check its pinned archive."""
-    import feature_trials as runtime
+    import terminal_boot as runtime
     p = argparse.ArgumentParser(description=conversions.__doc__)
     for k in ("packet","ranges","object","gmp"):
         p.add_argument("--"+k,type=Path,required=k in ("packet","ranges"))

@@ -35,11 +35,12 @@ reject() {
     grep -q 'different' err
 }
 helper=$(digest helper)
-for phase in schedule lane_tail wide suffix; do
+for phase in schedule lane_tail entry wide suffix; do
     jq -n --arg phase "$phase" --arg i "$image" --arg h "$helper" --arg f "$(digest schedule.lean)" \
        --arg l "$(digest suffix.lean)" --arg e "$(digest controls.lean)" --arg t "$(digest table)" '
-        {phase:$phase,frame:{image_sha256:$i},frame_pin:$f,prior_pin:$l,entry_pin:$e,table_pin:$t,
-         prior:{image_sha256:$i,helper_sha256:$h,frame_receipt_sha256:$f},
+        {phase:$phase,frame:{image_sha256:$i},frame_pin:$f,prior_pin:$l,entry_pin:$e,table_pin:$t,schedule_pin:$t,
+         schedule:{image_sha256:$i,helper_sha256:$h},
+         prior:{image_sha256:$i,helper_sha256:$h,frame_receipt_sha256:$f,schedule_receipt_sha256:$t},
          entry:{image_sha256:$i,helper_sha256:$h,frame_receipt_sha256:$f,lane_receipt_sha256:$l}}' > facts
     bind_stage facts > report
     jq -e --arg i "$image" --arg h "$helper" '.image_sha256==$i and .helper_sha256==$h' report >/dev/null
@@ -48,9 +49,13 @@ for phase in schedule lane_tail wide suffix; do
         reject '.prior.helper_sha256=.prior_pin'
         reject '.prior.frame_receipt_sha256=.prior_pin'
     fi
+    if [ "$phase" = entry ]; then
+        reject '.prior.schedule_receipt_sha256=.frame_pin'
+        reject '.schedule.helper_sha256=.prior_pin'
+    fi
     if [ "$phase" = suffix ]; then
         reject '.entry.lane_receipt_sha256=.frame_pin'
         reject '.entry.image_sha256=.table_pin'
     fi
 done
-echo 'CRC signed schedule, suffix and controls matched. Four receipt checks and twelve rejections passed.'
+echo 'CRC signed schedule, suffix and controls matched. Five receipt checks and seventeen rejections passed.'

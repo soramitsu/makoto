@@ -161,6 +161,43 @@ replay and `--nine-holdout` and `--nine-validation` for two new sets
 of 1,408 teachers. See the
 [shared-guard results](../../docs/learn-adaptive.md#shared-guard-at-seed-65042).
 
+Run `adaptive.py --nine-six --controls` for the six missed pairs from
+those sets. Add `--previous /path/to/aa546156/kamotsu` for the previous
+parity search. The Rust example accepts `--nine-six` for the same
+replays and `--ten-holdout` and `--ten-validation` for two more sets
+of 1,408 teachers. See the
+[six pair results](../../docs/learn-adaptive.md#six-cancelling-pairs).
+
+Run `adaptive.py --ten-eight --controls` to replay the eight misses
+from those two sets. Add `--previous /path/to/b69e8a33/kamotsu` to
+compare parity sweeps. The Rust example supports `--ten-eight` and
+two new sets of 1,408 teachers each, `--eleven-holdout` and
+`--eleven-validation`. See the
+[wide and shared guard results](../../docs/learn-adaptive.md#eight-parity-misses-on-wide-and-shared-guards).
+
+Run `adaptive.py --eleven-five --controls` and
+`adaptive.py --twelve-five --controls` to replay two groups of five
+misses from build `b84408d7`. Add `--previous /path/to/b84408d7/kamotsu`
+for the matched comparison. The Rust driver accepts the same replay
+flags. It also supports `--twelve-holdout`, `--twelve-validation`,
+`--thirteen-holdout` and `--thirteen-validation`, each with 1,408
+teachers. See the
+[ten replays and held-out results](../../docs/learn-adaptive.md#ten-cancelling-pairs-and-four-outer-guards).
+
+Run `adaptive.py --thirteen-three --controls` for the three misses
+from those last two sets. Add `--previous /path/to/e7979053/kamotsu`
+to compare with the previous sweep. The Rust example accepts
+`--thirteen-three` and two new sets of 1,408 teachers each,
+`--fourteen-holdout` and `--fourteen-validation`. See the
+[results for deferred outer probes](../../docs/learn-adaptive.md#three-cancelling-pairs-and-deferred-outer-probes).
+
+Run `adaptive.py --fourteen-five --controls` to replay the five misses
+from those sets. Add `--previous /path/to/dab38c77/kamotsu` to compare
+with the previous parity sweep. The Rust example accepts
+`--fourteen-five`, `--fifteen-holdout` and `--fifteen-validation`.
+Use `--two` and `--random-two` for the 320 two-exception controls.
+See [adaptive interval subdivision](../../docs/learn-adaptive.md#adaptive-interval-subdivision).
+
 ## Fit the same calibration two ways
 
 Run these commands from the repository root. The first uses only

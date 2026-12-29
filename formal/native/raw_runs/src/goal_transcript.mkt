@@ -1,0 +1,103 @@
+use std::byte_fields::word;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::bytes::ends_with;
+use std::decimal::digits;
+use std::json::field;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::template::render_one;
+use std::template::render_three;
+
+struct Counts {
+    functions: [u64;18],
+    obligations: [u64;18],
+}
+
+fn include_batch(names: &[u8], key: &[u8], functions: u64, goals: u64, totals: &mut Counts)
+    -> Option<()> uses alloc {
+    let split = find(&key,b"_",0);
+    if split == 0 || split > key.len() { return None; }
+    let mut pos = 0usize;
+    for i in 0usize..18usize {
+        if i >= 18 { return None; }
+        let name = word(&names,pos)?;
+        if equal(&names[name.start..name.end],&key[0..split]) {
+            if totals.functions[i] > u64::MAX-functions || totals.obligations[i] > u64::MAX-goals { return None; }
+            totals.functions[i] += functions;
+            totals.obligations[i] += goals;
+            return Some(());
+        }
+        pos = name.next;
+    }
+    None
+}
+
+// The VM interleaves refusals, decoded packages and agreement rows. Match
+// the order within each group, including every function and goal count.
+pub fn agreement(stats: &[u8], results: &[u8]) -> Option<Vec<u8>> {
+    if stats.len() == 0 || results.len() == 0 { return None; }
+    let mut out = writer();
+    let families = b"instance case aggregate table scalar mixed owned calls network loans lent changes given slices limits sliced contracts spoken";
+    let packages = b"instance instance_calls instance_grown instance_lent instance_loose instance_rows instance_stated";
+    let mut counts = Counts { functions: [0u64;18], obligations: [0u64;18] };
+    let batches = member_offsets(&stats,field(&stats,0,b"batches"))?;
+    let outside = array_offsets(&stats,field(&stats,0,b"outside"))?;
+    let lines = array_offsets(&results,0)?;
+    if lines.len() == 0 { return None; }
+    let mut seen = 0usize;
+    let mut refused = 0usize;
+    let mut same = 0usize;
+    for i in 0usize..lines.len() {
+        if i >= lines.len() { return None; }
+        let text = string(&results,lines[i])?;
+        if i == lines.len()-1 {
+            if !equal(&text,b"Finished.") { return None; }
+        } else if starts_with(&text,b"The package of ") {
+            let name = word(&packages,same)?;
+            let expected = render_one(b"The package of @0@ is the decoded one.",&packages[name.start..name.end])?;
+            if !equal(&expected,&text) { return None; }
+            same = name.next;
+        } else if ends_with(&text,b": refused by Lean") {
+            if refused >= outside.len() { return None; }
+            let key = string(&stats,outside[refused])?;
+            let expected = render_one(b"@0@: refused by Lean",&key)?;
+            if !equal(&expected,&text) { return None; }
+            refused += 1;
+        } else {
+            if seen >= batches.len() { return None; }
+            let key = string(&stats,batches[seen].key)?;
+            let functions = unsigned(&stats,field(&stats,batches[seen].value,b"functions"))?;
+            let goals = unsigned(&stats,field(&stats,batches[seen].value,b"obligations"))?;
+            let n = digits(functions)?;
+            let m = digits(goals)?;
+            let expected = render_three(b"@0@: @1@ functions, @1@ equal, @2@ obligations",&key,&n,&m)?;
+            if !equal(&text,&expected) { return None; }
+            include_batch(&families,&key,functions,goals,&mut counts)?;
+            seen += 1;
+        }
+    }
+    if seen != batches.len() || refused != outside.len() || same != packages.len() { return None; }
+    let mut pos = 0usize;
+    for i in 0usize..18usize {
+        if i >= 18 { return None; }
+        let name = word(&families,pos)?;
+        put(&mut out,&families[name.start..name.end]);
+        put(&mut out,b": ");
+        number(&mut out,counts.functions[i]);
+        put(&mut out,b" functions with ");
+        number(&mut out,counts.obligations[i]);
+        put(&mut out,b" obligations, all equal to those of Ukehi.\n");
+        pos = name.next;
+    }
+    number(&mut out,refused as u64);
+    put(&mut out,b" programs outside the fragment refused.\n");
+    finish(out)
+}

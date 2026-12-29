@@ -1,0 +1,202 @@
+use audit::release;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::size;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::json::end;
+use std::json::field;
+use std::json_array::reverse;
+use std::json_edit::replace_value;
+use std::json_edit::set_member;
+use std::json_members::add;
+use std::json_members::object;
+use std::json_object::unique_names;
+use std::json_order::sorted_ascii;
+use std::json_order::sorted_utf8;
+use std::json_string::encode;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::makoto_digest::v1;
+
+pub fn goal(rows: &[u8], statement: &[u8]) -> Option<Vec<u8>> {
+    if rows.len() == 0 || unsigned(&rows,field(&rows,0,b"rules"))? != 2 { return None; }
+    let prelude = string(&rows,field(&rows,0,b"prelude"))?;
+    let definitions = string(&rows,field(&rows,0,b"definitions"))?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"prelude",&prelude,true)?;
+    add(&mut fields,b"definitions",&definitions,true)?;
+    add(&mut fields,b"rules",b"2",false)?;
+    add(&mut fields,b"statement",&statement,true)?;
+    let doc = object(&fields)?;
+    let canonical = sorted_utf8(&doc)?;
+    v1(b"goal",&canonical)
+}
+
+fn matches(doc: &[u8], key: &[u8], expected: &[u8]) -> bool uses alloc {
+    match string(&doc,field(&doc,0,&key)) {
+        None => false,
+        Some(value) => equal(&expected,&value),
+    }
+}
+
+// Shared by the live binding and each of the six context controls.
+fn context(name: &[u8], core: &[u8], rows: &[u8], defs: &[u8], doc: &[u8],
+           prelude: &[u8], claims: usize) -> Option<()> uses alloc {
+    if !release(&name,&rows,&doc) || !matches(&rows,b"name",&name) { return None; }
+    let entries = array_offsets(&rows,field(&rows,0,b"goals"))?;
+    if entries.len() != claims { return None; }
+    let id = v1(b"core",&core)?;
+    let source = v1(b"prelude",&prelude)?;
+    let text = v1(b"definitions",&defs)?;
+    if !matches(&rows,b"core",&id) || !matches(&rows,b"prelude",&source)
+        || !matches(&rows,b"definitions",&text) { return None; }
+    Some(())
+}
+
+fn refused(name: &[u8], core: &[u8], rows: &[u8], defs: &[u8], doc: &[u8],
+           prelude: &[u8], n: usize) -> bool uses alloc {
+    match context(&name,&core,&rows,&defs,&doc,&prelude,n) { Some(_) => false, None => true, }
+}
+
+fn controls(name: &[u8], core: &[u8], rows: &[u8], defs: &[u8], doc: &[u8],
+            prelude: &[u8], n: usize) -> Option<()> uses alloc {
+    if n == 0 { return None; }
+    let extra = concat(&core,b"\n")?;
+    let version = replace_value(&rows,field(&rows,0,b"rules"),b"1")?;
+    let altered = concat(&defs,b"\n")?;
+    let reversed = reverse(&doc,field(&doc,0,b"obligations"))?;
+    let assumed = replace_value(&doc,field(&doc,0,b"assumptions"),b"[\"host\"]")?;
+    if !refused(&name,&extra,&rows,&defs,&doc,&prelude,n)
+        || !refused(&name,&core,&version,&defs,&doc,&prelude,n)
+        || !refused(&name,&core,&rows,&altered,&doc,&prelude,n)
+        || !refused(&name,&core,&rows,&defs,&doc,&prelude,n-1)
+        || !refused(&name,&core,&rows,&defs,&reversed,&prelude,n)
+        || !refused(&name,&core,&rows,&defs,&assumed,&prelude,n) { return None; }
+    Some(())
+}
+
+fn selection(input: &[u8]) -> Option<Pool> uses alloc {
+    let mut ids = pool();
+    if input.len() > 0 {
+        let doc = compact(&input)?;
+        let offsets = array_offsets(&doc,0)?;
+        for i in 0usize..offsets.len() {
+            if i >= offsets.len() { return None; }
+            let key = string(&doc,offsets[i])?;
+            let n = intern(&mut ids,&key)?;
+            if i != n { return None; }
+        }
+    }
+    Some(ids)
+}
+
+fn weaken(claim: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut i = claim.len();
+    while i > 0 && i <= claim.len() decreases i {
+        i -= 1;
+        if claim[i] == 10 { return concat(&claim[0..i],b"\n  True"); }
+    }
+    concat(&claim,b"\n  True")
+}
+
+pub fn statements(name: &[u8], core: &[u8], observed: &[u8], exact: &[u8], archive: &[u8],
+                  prelude: &[u8], selected: &[u8]) -> Option<Vec<u8>> {
+    if name.len() == 0 || core.len() == 0 { return None; }
+    let rows = compact(&observed)?;
+    let doc = compact(&archive)?;
+    let text = compact(&exact)?;
+    if !unique_names(&text) { return None; }
+    let defs = string(&text,field(&text,0,b"definitions"))?;
+    let claims = array_offsets(&text,field(&text,0,b"claims"))?;
+    context(&name,&core,&rows,&defs,&doc,&prelude,claims.len())?;
+    let entries = array_offsets(&rows,field(&rows,0,b"goals"))?;
+    let ids = selection(&selected)?;
+    let mut found = pool();
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..entries.len() {
+        if i >= entries.len() || i >= claims.len() { return None; }
+        let claim = string(&text,claims[i])?;
+        let start = entries[i];
+        let stop = end(&rows,start);
+        if start >= stop || stop > rows.len() { return None; }
+        let digest = goal(&rows,&claim)?;
+        let expected = string(&rows,field(&rows,start,b"goal"))?;
+        if !equal(&digest,&expected) { return None; }
+        if selected.len() > 0 {
+            let key = string(&rows,field(&rows,start,b"id"))?;
+            match locate(&ids,&key) {
+                Some(_) => {
+                    let before = size(&found);
+                    let n = intern(&mut found,&key)?;
+                    if n != before { return None; }
+                    let weaker = weaken(&claim)?;
+                    let changed = goal(&rows,&weaker)?;
+                    if equal(&expected,&changed) { return None; }
+                },
+                None => {},
+            }
+        } else {
+            let raw = encode(&claim)?;
+            let row = set_member(&rows[start..stop],0,b"raw",&raw)?;
+            if i > 0 { put(&mut out,b","); }
+            put(&mut out,&row);
+        }
+    }
+    if selected.len() > 0 {
+        let count = size(&found);
+        if count != size(&ids) || count > usize::MAX-6 { return None; }
+        controls(&name,&core,&rows,&defs,&doc,&prelude,claims.len())?;
+        let mut answer = writer();
+        number(&mut answer,(count+6) as u64);
+        return finish(answer);
+    }
+    put(&mut out,b"]");
+    let result_text = finish(out)?;
+    sorted_ascii(&result_text)
+}
+
+// The receipt reader computes the replay base from every original pair,
+// including rows for which the general Lean observer reported a refusal.
+pub fn inventory(observed: &[u8], exact: &[u8]) -> Option<Vec<u8>> {
+    if observed.len() == 0 || exact.len() == 0 { return None; }
+    let rows = compact(&observed)?;
+    let text = compact(&exact)?;
+    if !unique_names(&rows) || !unique_names(&text) { return None; }
+    let defs = string(&text,field(&text,0,b"definitions"))?;
+    let definitions = encode(&defs)?;
+    let claims = array_offsets(&text,field(&text,0,b"claims"))?;
+    let entries = array_offsets(&rows,field(&rows,0,b"goals"))?;
+    if claims.len() != entries.len() { return None; }
+    let mut seen = pool();
+    let mut out = writer();
+    put(&mut out,b"{\"definitions\":");
+    put(&mut out,&definitions);
+    put(&mut out,b",\"statements\":[");
+    for i in 0usize..entries.len() {
+        if i >= entries.len() || i >= claims.len() { return None; }
+        let claim = string(&text,claims[i])?;
+        let key = string(&rows,field(&rows,entries[i],b"id"))?;
+        let n = intern(&mut seen,&key)?;
+        if n != i { return None; }
+        let label = encode(&key)?;
+        let value = encode(&claim)?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        put(&mut out,&label);
+        put(&mut out,b",");
+        put(&mut out,&value);
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]}");
+    finish(out)
+}

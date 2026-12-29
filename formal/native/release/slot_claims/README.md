@@ -14,12 +14,12 @@ release and a fresh output directory.
 
 ```sh
 release=formal/native/release
-python3 "$release/literal_format_progress.py" --slots "$IMAGE" "$CORE" "$work/literal"
+sh "$release/literal_format_progress.sh" --slots "$IMAGE" "$CORE" "$work/literal"
 sh "$release/slot_claims/test.sh"
 ```
 
-The [host](../literal_format_progress.py) traces the real instructions
-and compiles the path partition and candidate modules. Lean checks the
+The [observer](../literal_machine/src/main.mkt) traces the real instructions.
+The [launcher](../literal_format_progress.sh) compiles the path partition and candidate modules. Lean checks the
 events against [the independent model](../link_slot_memory_literal.lean.inc).
 The first cache state also checks that replacing a reached output store
 with a no-op changes the decoded event sequence. The standalone test
@@ -34,10 +34,78 @@ saved-byte theorem assumes valid inputs, bounded cache addresses,
 separation of the saved byte from each loan and effects confined to the
 stated windows.
 
+## Private formatter caches
+
+The public formatter and its private helper share the same symbolic
+inputs. [The cache checker](../term_bindings/src/cache.mkt) selects nine paths and four
+initial readiness combinations. The machine observer tracks the two
+separate two-byte records. A missing cache entry must store the result
+before setting its ready byte. A tag failure skips the body. A capacity
+failure must leave both records untouched.
+
+The checker compares the observed domains, removes identical guard and
+goal terms and selects the live assignments for the Lean equivalence
+proof. It also locates four instruction edits. The observer independently
+executes each one. Run the real check on a fresh directory.
+
+~~~sh
+sh formal/native/literal_io.sh "$IMAGE" "$CORE" --output "$work/cache" --entry cache
+~~~
+
+On the same release, the 36 cases reached 145 words of
+`_mk_reuse_fn86`. All four changed loads and stores failed. The Lean
+source, compiled object, DIMACS, LRAT and report matched the previous
+implementation. The standalone fixture checks the write ordering,
+guard cancellation and proof text and rejects 20 invalid inputs.
+
+## Scalar completion
+
+[The progress checker](src/progress.mkt) consumes typed expressions
+and guarded instruction counts from the independent Core and machine
+interpreters. Each scalar entry must be a leaf. Direct branches stay
+within the body. The checker groups return guards by path length,
+balances the disjunction of budget tests and keeps just the assignments
+required by the contract and coverage claim. Each path includes its
+return instruction. Lean and independent LRAT replay check the result.
+
+~~~sh
+release=formal/native/release
+sh "$release/scalar_progress.sh" "$IMAGE" "$CORE" "$work/scalars"
+sh "$release/scalar_progress.sh" "$IMAGE" "$CORE" "$work/replay" --replay "$work/scalars"
+sh "$release/controls.sh" progress "$IMAGE" "$CORE" "$work/controls"
+~~~
+
+For the image above, the 20 obligations cover 1,542 finite return
+paths. The largest entry budget is 184 instructions. The concrete
+two-byte store succeeds with its computed budget, fails with one
+instruction and fails after changing the controlling branch to a
+self-branch. The fast fixture covers grouping, unused assignments,
+the Boolean store control, malformed traces and changed receipts.
+
+## Reuse of a pinned scalar archive
+
+```sh
+sh formal/native/release/scalar_equivalence.sh "$IMAGE" "$CORE" "$reference" "$work/transfer"
+```
+
+Use the scalar archive independently replayed on the signed `cf2f34d6`
+release. The [transfer checker](src/transfer.mkt) requires the pinned
+report and exactly the 20 catalogued entries. It gets the retained Core
+slots and file ranges from the image reader, reads the bytes from the
+frozen image, and reconstructs every obligation from the independent
+interpreter's observations. Each PC, instruction digest, Lean source,
+return count and budget must agree. The checker also hashes all 60
+`.olean`, CNF and LRAT files and requires the pinned object inventory.
+
+This proves equality with the recorded obligations under the assumption
+that the original reference replay was sound. Use the scalar completion
+commands above to run a fresh kernel and SAT replay. The standalone
+controls reject substituted archives without requiring the signed files.
+
 ## Scalar writers
 
 The [scalar renderer](src/scalar.mkt) consumes the independent Core
-and instruction traces collected in [the host](../scalar_progress.py).
+and instruction traces collected in [the host](../link_slot_memory.py).
 It requires a finite return, one capacity variable across the observed
 stores and a matching static indirect store for each recorded site.
 It orders events by instruction address, guard, offset and width. The
@@ -49,7 +117,7 @@ Run the direct stack stage once before checking the physical store proof.
 ```sh
 release=formal/native/release
 python3 "$release/link_slot_memory.py" "$IMAGE" "$work/direct"
-python3 "$release/scalar_progress.py" --slots "$IMAGE" "$CORE" "$work/scalars" \
+sh "$release/scalar_progress.sh" --slots "$IMAGE" "$CORE" "$work/writers" \
     --physical "$work/direct"
 ```
 

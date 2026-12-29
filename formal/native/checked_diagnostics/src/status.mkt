@@ -1,0 +1,135 @@
+// Tie each replacement status to the precise ten instructions in the
+// positive theorem, then ask Lean to re-decode both instruction windows.
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::byte_writer::decimal_words_le;
+use std::json::item;
+use std::json::field;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::sha256::hex;
+use std::little_endian::load32;
+use std::little_endian::store32;
+
+fn conclusion(source: &[u8], pc: u64, words: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut prefix = writer();
+    put(&mut prefix,b"\ntheorem block");
+    number(&mut prefix,pc);
+    put(&mut prefix,b" : decode ");
+    number(&mut prefix,pc);
+    put(&mut prefix,b" ");
+    decimal_words_le(&mut prefix,&words,true);
+    put(&mut prefix,b" = some ");
+    let key = finish(prefix)?;
+    let start = find(&source,&key,0);
+    if start >= source.len() || key.len() > source.len()-start { return None; }
+    let first = start + key.len();
+    let end = find(&source,b" := by decide +kernel\n",first);
+    if first >= end || end >= source.len() || find(&source,b"\n",first) < end { return None; }
+    if !std::bytes::starts_with(&source[first..end],b"\xe2\x9f\xa8")
+        || !std::bytes::ends_with(&source[first..end],b"\xe2\x9f\xa9") { return None; }
+    copy(&source[first..end])
+}
+
+fn theorem(out: &mut Writer, pc: u64, words: &[u8], render: &[u8], status: u64, kind: usize) uses alloc {
+    put(&mut out,b"theorem ");
+    if kind == 0 { put(&mut out,b"initial"); }
+    else if kind == 1 { put(&mut out,b"refused"); }
+    else { put(&mut out,b"changed"); }
+    number(&mut out,pc);
+    put(&mut out,b" : ");
+    if kind == 2 { put(&mut out,b"("); }
+    put(&mut out,b"decode ");
+    number(&mut out,pc);
+    put(&mut out,b" ");
+    decimal_words_le(&mut out,&words,true);
+    if kind == 2 {
+        put(&mut out,b").map Render.status = some ");
+        number(&mut out,status);
+    } else {
+        if kind == 0 { put(&mut out,b" = some "); }
+        else { put(&mut out,b" \xe2\x89\xa0 some "); }
+        put(&mut out,&render);
+    }
+    put(&mut out,b" := by decide +kernel\n");
+}
+
+fn control(lean: &mut Writer, changes: &mut Writer, image: &[u8], source: &[u8], report: &[u8], row: usize,
+           start: usize, pc: u64) -> Option<Vec<u8>> uses alloc {
+    let status = unsigned(&report,field(&report,row,b"status"))?;
+    if status < 101 || status > 105 || start > image.len() || image.len()-start < 40 { return None; }
+    if load32(&image,start+32) != 0x52800000 + (status as u32)*32 { return None; }
+    let render = conclusion(&source,pc,&image[start..start+40])?;
+    let changed = 101 + (status-100)%5;
+    let mut data = copy(&image)?;
+    if start > data.len() || data.len()-start < 40 { return None; }
+    let stored = store32(&mut data,start+32,0x52800000 + (changed as u32)*32);
+    if !stored || start > data.len() || data.len()-start < 40 { return None; }
+    let digest = hex(&data);
+    theorem(&mut lean,pc,&image[start..start+40],&render,status,0);
+    theorem(&mut lean,pc,&data[start..start+40],&render,changed,1);
+    theorem(&mut lean,pc,&data[start..start+40],&render,changed,2);
+    put(&mut changes,b"{\"pc\":");
+    number(&mut changes,pc);
+    put(&mut changes,b",\"source\":");
+    put_json(&mut changes,&report,field(&report,row,b"site"))?;
+    put(&mut changes,b",\"status\":");
+    number(&mut changes,status);
+    put(&mut changes,b",\"changed_status\":");
+    number(&mut changes,changed);
+    put(&mut changes,b",\"changed_image_sha256\":\"");
+    put(&mut changes,&digest);
+    put(&mut changes,b"\"}");
+    copy(&digest)
+}
+
+pub fn statuses(image: &[u8], layout: &[u8], report: &[u8], source: &[u8], target: &[u8]) -> Option<Vec<u8>> {
+    if target.len() == 0 || image.len() < 40 { return None; }
+    let positive = string(&report,field(&report,0,b"generated_proof_sha256"))?;
+    let digest = hex(&source);
+    if !equal(&positive,&digest) { return None; }
+    let text = unsigned(&layout,field(&layout,0,b"text"))?;
+    let sec = item(&layout,field(&layout,0,b"sections"),text as usize);
+    let base = unsigned(&layout,item(&layout,sec,2))?;
+    let size = unsigned(&layout,item(&layout,sec,3))?;
+    let offset = unsigned(&layout,item(&layout,sec,4))?;
+    if offset > image.len() as u64 || size > image.len() as u64 - offset || size < 40 { return None; }
+    let blocks = array_offsets(&report,field(&report,0,b"blocks"))?;
+    if blocks.len() != 103 { return None; }
+    let mut seen: Vec<Vec<u8>> = vec_new();
+    let mut lean = writer();
+    let mut changes = writer();
+    put(&mut lean,b"import Diagnostics\nopen Norito.Native.Diagnostics\n");
+    put(&mut changes,b"[");
+    for i in 0usize..blocks.len() {
+        if i >= blocks.len() { return None; }
+        let row = blocks[i];
+        let pc = unsigned(&report,field(&report,row,b"address"))?;
+        if pc < base || pc-base > size-40 || pc-base > u64::MAX-offset { return None; }
+        if i > 0 { put(&mut changes,b","); }
+        let changed = control(&mut lean,&mut changes,&image,&source,&report,row,(pc-base+offset) as usize,pc);
+        let hash = changed?;
+        for j in 0usize..seen.len() {
+            if j >= seen.len() || equal(&seen[j],&hash) { return None; }
+        }
+        let room = vec_try_reserve(&mut seen,1);
+        if !room { return None; }
+        vec_push(&mut seen,hash);
+    }
+    put(&mut changes,b"]");
+    let body = finish(lean)?;
+    let output = finish(changes)?;
+    match std::fs::write_new(&target,&body) {
+        Ok(_) => Some(output),
+        Err(_) => None,
+    }
+}

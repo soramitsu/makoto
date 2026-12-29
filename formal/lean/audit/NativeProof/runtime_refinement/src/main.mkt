@@ -1,0 +1,156 @@
+mod facts;
+mod outcome;
+use std::bytes::equal;
+use std::bytes::ends_with;
+use std::bytes::copy;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::file_tree::files;
+use std::fs::read;
+use std::fs::write_new;
+use std::json::item;
+use std::json::count;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::path::join;
+use std::source_text::replace_unique;
+use std::template::render_two;
+
+fn read_file(root: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let path = match join(&root,&name) { Ok(p) => p, Err(_) => { return None; }, };
+    match read(&path,1048576) { Ok(data) => Some(data), Err(_) => None, }
+}
+
+fn tree(root: &[u8], core: bool, guards: &[u8], frames: &[u8]) -> Option<()> uses alloc,fs,io {
+    let paths = files(&root,4096,32)?;
+    let mut lib = false;
+    let mut machine = false;
+    for i in 0usize..paths.len() {
+        if i >= paths.len() { return None; }
+        if !ends_with(&paths[i],b".rs") { continue; }
+        let source = read_file(&root,&paths[i])?;
+        match facts::inspect(&paths[i],&source,core,&guards,&frames) {
+            Some(_) => {},
+            None => {
+                eprint_bytes(b"changed source facts in ");
+                eprint_bytes(&paths[i]);
+                eprint_bytes(b"\n");
+                return None;
+            },
+        }
+        if equal(&paths[i],b"lib.rs") { lib = true; }
+        if equal(&paths[i],b"exec.rs") { machine = true; }
+    }
+    if !lib || (!core && !machine) { return None; }
+    Some(())
+}
+
+fn read_controls(index: usize) -> Option<Vec<u8>> uses env,alloc,fs {
+    let data = read_argument(index,65536)?;
+    compact(&data)
+}
+
+fn edit(source: &[u8], before: &[u8], after: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if before.len() == 0 { return render_two(b"@0@\n@1@\n",&source,&after); }
+    replace_unique(&source,&before,&after)
+}
+
+// The unmodified tree has passed already. Each source fact is local to
+// one file, so recheck exactly the changed file against the same guards.
+fn refusals(core: &[u8], interp: &[u8], kernel: &[u8], guards: &[u8], frames: &[u8], template: &[u8]) -> Option<()> uses env,fs,alloc,io {
+    let data = read_controls(8)?;
+    let rows = array_offsets(&data,0)?;
+    if rows.len() != 31 { return None; }
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let pos = rows[i];
+        if count(&data,pos)? != 4 { return None; }
+        let owner = string(&data,item(&data,pos,0))?;
+        let before = string(&data,item(&data,pos,1))?;
+        let after = string(&data,item(&data,pos,2))?;
+        let reason = string(&data,item(&data,pos,3))?;
+        if equal(&owner,b"kernel") {
+            let changed = edit(&kernel,&before,&after)?;
+            match outcome::extract(&changed,&guards,&template) { Some(_) => { return None; }, None => {}, }
+        } else {
+            let model = equal(&owner,b"core");
+            let name = if model { copy(b"closed_test.rs")? } else if equal(&owner,b"machine") { copy(b"exec.rs")? } else {
+                if !equal(&owner,b"api") { return None; }
+                copy(b"lib.rs")?
+            };
+            let source = if model { read_file(&core,&name)? } else { read_file(&interp,&name)? };
+            let changed = edit(&source,&before,&after)?;
+            match facts::inspect(&name,&changed,model,&guards,&frames) { Some(_) => { return None; }, None => {}, }
+        }
+        print_bytes(b"Extraction refused (");
+        print_bytes(&reason);
+        print_bytes(b")\n");
+    }
+    let call = b"    let kernel = kernel()?;";
+    let new = b"    if rows.len() == 1 {\n        return Ok(false);\n    }\n    let kernel = kernel()?;";
+    let extra = replace_unique(&kernel,&call,&new)?;
+    let control = outcome::extract(&extra,&guards,&template)?;
+    let actual = outcome::extract(&kernel,&guards,&template)?;
+    if !equal(&control,&actual) { return None; }
+    print_bytes(b"Same model (a rejection before the call)\n");
+    Some(())
+}
+
+fn write_case(name: &[u8], data: &[u8]) -> Option<()> uses fs {
+    match write_new(&name,&data) { Ok(_) => Some(()), Err(_) => None, }
+}
+
+fn mutations(kernel: &[u8], guards: &[u8], template: &[u8]) -> Option<()> uses env,fs,alloc {
+    let data = read_controls(9)?;
+    let rows = array_offsets(&data,0)?;
+    let names = [b"1.lean",b"2.lean",b"3.lean",b"4.lean",b"5.lean"];
+    if rows.len() != names.len() { return None; }
+    let original = outcome::extract(&kernel,&guards,&template)?;
+    write_case(b"0.lean",&original)?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() || i >= names.len() { return None; }
+        let pos = rows[i];
+        if count(&data,pos)? != 2 { return None; }
+        let before = string(&data,item(&data,pos,0))?;
+        let after = string(&data,item(&data,pos,1))?;
+        let changed = replace_unique(&kernel,&before,&after)?;
+        let text = outcome::extract(&changed,&guards,&template)?;
+        if equal(&text,&original) { return None; }
+        write_case(&names[i],&text)?;
+    }
+    Some(())
+}
+
+fn run() -> Option<()> uses env,fs,alloc,io {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"arms") {
+        let source = read_argument(2,65536)?;
+        let rules = outcome::arms(&source)?;
+        print_bytes(&rules);
+        return Some(());
+    }
+    let core = path_argument(2)?;
+    let interp = path_argument(3)?;
+    let kernel = read_argument(4,1048576)?;
+    let guards = read_argument(5,1048576)?;
+    let frames = read_argument(6,1048576)?;
+    let template = read_argument(7,1048576)?;
+    tree(&core,true,&guards,&frames)?;
+    tree(&interp,false,&guards,&frames)?;
+    let source = outcome::extract(&kernel,&guards,&template)?;
+    if equal(&mode,b"source") {
+        print_bytes(&source);
+        return Some(());
+    }
+    if !equal(&mode,b"mutations") { return None; }
+    refusals(&core,&interp,&kernel,&guards,&frames,&template)?;
+    mutations(&kernel,&guards,&template)
+}
+
+fn main() -> u8 uses env,fs,alloc,io {
+    match run() {
+        Some(_) => 0,
+        None => { eprint_bytes(b"refused interpreter source, outcome or mutation input\n"); 1 },
+    }
+}

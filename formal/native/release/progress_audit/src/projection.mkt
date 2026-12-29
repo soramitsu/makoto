@@ -1,0 +1,218 @@
+use std::bytes::equal;
+use std::json_object::checked;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json_string::encode;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::sha256::hex;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+
+fn at(d: &[u8], row: usize, index: usize) -> Option<u64> {
+    unsigned(&d,item(&d,row,index))
+}
+
+fn name(d: &[u8], row: usize) -> Option<Vec<u8>> uses alloc {
+    let owner = string(&d,field(&d,row,b"module"))?;
+    let symbol = string(&d,field(&d,row,b"name"))?;
+    if owner.len() == 0 || symbol.len() == 0 { return None; }
+    let mut out = writer();
+    put(&mut out,&owner);
+    put(&mut out,b"::");
+    put(&mut out,&symbol);
+    let qualified = finish(out)?;
+    encode(&qualified)
+}
+
+pub fn routines(d: &[u8], size: usize) -> Option<Vec<Routine>> {
+    if size == 0 || size > 67108864 { return None; }
+    let indices = array_offsets(&d,field(&d,0,b"entries"))?;
+    let names = array_offsets(&d,field(&d,0,b"fns"))?;
+    let mut rows: Vec<Routine> = vec_new();
+    for i in 0usize..indices.len() {
+        if i >= indices.len() { return None; }
+        let row = indices[i];
+        let id = at(&d,row,0)? as usize;
+        let pc = at(&d,row,1)?;
+        let p = at(&d,row,2)? as usize;
+        let n = at(&d,row,3)? as usize;
+        if id >= names.len() || pc%4 != 0 || p > size || n == 0 || n%4 != 0 || n > size-p { return None; }
+        let qualified = name(&d,names[id])?;
+        for j in 0usize..rows.len() {
+            if j >= rows.len() { return None; }
+            if rows[j].id == id || rows[j].pc == pc { return None; }
+        }
+        let room = vec_try_reserve(&mut rows,1);
+        if !room { return None; }
+        vec_push(&mut rows,Routine { id:id,pc:pc,from:p,stop:p+n,name:qualified });
+    }
+    Some(rows)
+}
+
+fn emit(out: &mut Writer, body: &mut Writer, image: &[u8], row: &Routine) -> Option<()> uses alloc {
+    if row.from >= row.stop || row.stop > image.len() { return None; }
+    put(&mut body,&image[row.from..row.stop]);
+    number(&mut out,row.pc);
+    Some(())
+}
+
+fn widths(out: &mut Writer, body: &mut Writer, image: &[u8], rows: &[Routine]) -> Option<()> uses alloc {
+    put(&mut out,b"\"models\":[],\"jobs\":[[\"ReleaseProgress\",\"widths\",\"progress.lean.inc\"]],\"data\":[");
+    let mut stop = 0usize;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let a = rows[i].from;
+        let z = rows[i].stop;
+        if a >= z || z > image.len() || z-a > 67108864 || stop > 67108864 { return None; }
+        stop += z-a;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        put(&mut out,&rows[i].name);
+        put(&mut out,b",");
+        number(&mut out,rows[i].id as u64);
+        put(&mut out,b",");
+        emit(&mut out,&mut body,&image,&rows[i])?;
+        put(&mut out,b",");
+        number(&mut out,stop as u64);
+        put(&mut out,b"]");
+    }
+    if stop > 67108864 { return None; }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn selected(rows: &[Routine], target: &[u8]) -> Option<usize> {
+    let mut pos = rows.len();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if equal(&rows[i].name,&target) {
+            if pos != rows.len() { return None; }
+            pos = i;
+        }
+    }
+    if pos == rows.len() { return None; }
+    Some(pos)
+}
+
+// Select every stub, terminating stubs only, or the two Darwin copies.
+fn stubs(out: &mut Writer, d: &[u8], group: u8) -> Option<()> uses alloc {
+    let imports = array_offsets(&d,field(&d,0,b"imports"))?;
+    let mut count = 0usize;
+    put(&mut out,b"[");
+    for i in 0usize..imports.len() {
+        if i >= imports.len() { return None; }
+        let row = imports[i];
+        let x = item(&d,row,1);
+        if group == 1 && !is_value(&d,x,b"\"_exit\"") && !is_value(&d,x,b"\"___stack_chk_fail\"") { continue; }
+        if group == 2 && !is_value(&d,x,b"\"_memcpy\"") && !is_value(&d,x,b"\"_memmove\"") { continue; }
+        if count > 0 { put(&mut out,b","); }
+        number(&mut out,at(&d,row,0)?);
+        if count >= imports.len() { return None; }
+        count += 1;
+    }
+    if group == 2 && count != 2 { return None; }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn text(out: &mut Writer, body: &mut Writer, d: &[u8], image: &[u8], rows: &[Routine], bulk: bool)
+    -> Option<()> uses alloc
+{
+    if bulk {
+        let span = selected(&rows,b"\"payload::put_span\"")?;
+        let write = selected(&rows,b"\"text::write\"")?;
+        if span >= rows.len() || write >= rows.len() || rows[span].stop < rows[span].from { return None; }
+        put(&mut out,b",[\"BulkProgress\",\"BulkProgress.lean.inc\"]],\"jobs\":[[\"BulkEntries\",\"bulk\",\"bulk_paths/loop.lean.inc\"]],\"cut\":");
+        number(&mut out,(rows[span].stop-rows[span].from) as u64);
+        put(&mut out,b",\"data\":{\"image_sha256\":\"");
+        let id = hex(&image);
+        put(&mut out,&id);
+        put(&mut out,b"\",\"libc\":");
+        stubs(&mut out,&d,2)?;
+        put(&mut out,b",\"span\":");
+        emit(&mut out,&mut body,&image,&rows[span])?;
+        put(&mut out,b",\"text\":");
+        emit(&mut out,&mut body,&image,&rows[write])?;
+        put(&mut out,b"}");
+    } else {
+        let empty = selected(&rows,b"\"text::empty\"")?;
+        if empty >= rows.len() { return None; }
+        put(&mut out,b"],\"jobs\":[[\"EmptyProgress\",\"empty\",\"EmptyProgress.lean.inc\"]],\"data\":[");
+        emit(&mut out,&mut body,&image,&rows[empty])?;
+        put(&mut out,b",");
+        number(&mut out,unsigned(&d,field(&d,0,b"times"))?);
+        put(&mut out,b",");
+        put_json(&mut out,&d,field(&d,0,b"imports"))?;
+        put(&mut out,b",");
+        put_json(&mut out,&d,field(&d,0,b"probes"))?;
+        put(&mut out,b"]");
+    }
+    Some(())
+}
+
+fn bounds(out: &mut Writer, body: &mut Writer, d: &[u8], image: &[u8]) -> Option<()> uses alloc {
+    let section = field(&d,0,b"text");
+    let base = at(&d,section,0)?;
+    let file = at(&d,section,1)? as usize;
+    let size = at(&d,section,2)? as usize;
+    let starts = array_offsets(&d,field(&d,0,b"functions"))?;
+    if size == 0 || starts.len() == 0 || size > 67108864 || base > 0xffffffff
+        || file > image.len() || size > image.len()-file { return None; }
+    put(&mut out,b"],\"jobs\":[[\"Transitive\",\"transitive\",\"progress_goals/Bounds.lean.inc\"],[\"Local\",\"local\",\"progress_goals/Bounds.lean.inc\"]],\"data\":{\"entries\":[");
+    let mut offset = 0usize;
+    for i in 0usize..starts.len() {
+        if i >= starts.len() || offset >= size || offset > 67108864 { return None; }
+        let row = starts[i];
+        let pc = at(&d,row,0)?;
+        let p = at(&d,row,1)? as usize;
+        let n = at(&d,row,2)? as usize;
+        if pc != base+offset as u64 || p < file || p-file != offset
+            || n == 0 || n%4 != 0 || n > size-offset { return None; }
+        if i > 0 { put(&mut out,b","); }
+        number(&mut out,pc);
+        offset += n;
+    }
+    if offset != size { return None; }
+    put(&mut body,&image[file..file+size]);
+    put(&mut out,b"],\"imports\":");
+    stubs(&mut out,&d,0)?;
+    put(&mut out,b",\"stops\":");
+    stubs(&mut out,&d,1)?;
+    put(&mut out,b",\"probes\":");
+    put_json(&mut out,&d,field(&d,0,b"probes"))?;
+    put(&mut out,b"}");
+    Some(())
+}
+
+pub fn project(mode: &[u8], image: &[u8], observation: &[u8]) -> Option<Vec<u8>> {
+    if image.len() == 0 || observation.len() == 0 { return None; }
+    let data = checked(&observation)?;
+    let mut out = writer();
+    let mut body = writer();
+    put(&mut out,b"{");
+    if equal(&mode,b"widths") {
+        let rows = routines(&data,image.len())?;
+        widths(&mut out,&mut body,&image,&rows)?;
+    } else {
+        put(&mut out,b"\"models\":[[\"Flow\",\"../Flow.lean\"],[\"ControlBounds\",\"ControlBounds.lean.inc\"]");
+        if equal(&mode,b"bounds") {
+            bounds(&mut out,&mut body,&data,&image)?;
+        } else {
+            let bulk = equal(&mode,b"bulk");
+            if !bulk && !equal(&mode,b"empty") { return None; }
+            let rows = routines(&data,image.len())?;
+            text(&mut out,&mut body,&data,&image,&rows,bulk)?;
+        }
+    }
+    put(&mut out,b"}\n");
+    let payload = finish(body)?;
+    put(&mut out,&payload);
+    finish(out)
+}

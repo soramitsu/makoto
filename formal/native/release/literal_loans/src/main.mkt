@@ -175,8 +175,69 @@ fn memory(out: &mut Writer, d: &[u8], e: &Entries, code: &[u8]) -> Option<()> us
     Some(())
 }
 
+// Preserve every symbolic assignment here. Dropping dead values can change the
+// archived CNF, so this path cannot use the live-expression projection.
+fn loan_declaration(doc: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let vars = array_offsets(&doc,field(&doc,0,b"vars"))?;
+    let lines = array_offsets(&doc,field(&doc,0,b"lines"))?;
+    if vars.len() == 0 || lines.len() == 0 { return None; }
+    let mut out = writer();
+    for i in 0usize..vars.len() {
+        if i >= vars.len() { return None; }
+        let name = string(&doc,item(&doc,vars[i],0))?;
+        let width = unsigned(&doc,item(&doc,vars[i],1))?;
+        if !std::lean_tokens::identifier(&name,false) || width == 0 || width > 64 { return None; }
+        if i != 0 { put(&mut out,b" "); }
+        put(&mut out,b"(");
+        put(&mut out,&name);
+        put(&mut out,b" : BitVec ");
+        number(&mut out,width);
+        put(&mut out,b")");
+    }
+    put(&mut out,b" :\n");
+    for i in 0usize..lines.len() {
+        if i >= lines.len() { return None; }
+        let row = lines[i];
+        let name = string(&doc,item(&doc,row,0))?;
+        let width = unsigned(&doc,item(&doc,row,1))?;
+        let expr = string(&doc,item(&doc,row,2))?;
+        if name.len() < 2 || name[0] != 118 || std::decimal::canonical_u64(&name[1..name.len()])? != i as u64 ||
+           expr.len() == 0 || width > 64 { return None; }
+        put(&mut out,b"  let ");
+        put(&mut out,&name);
+        if width == 0 { put(&mut out,b" : Bool"); }
+        else {
+            put(&mut out,b" : BitVec ");
+            number(&mut out,width);
+        }
+        put(&mut out,b" := ");
+        put(&mut out,&expr);
+        put(&mut out,b"\n");
+        if i == lines.len()-1 {
+            let claim = string(&doc,field(&doc,0,b"claim"))?;
+            if width != 0 || !equal(&claim,&name) { return None; }
+            put(&mut out,b"  ");
+            put(&mut out,&claim);
+        }
+    }
+    finish(out)
+}
+
 fn run() -> Option<Vec<u8>> uses env, fs, alloc {
     let mut extra = [0u8;1];
+    let mut mode = [0u8;8];
+    let n = os_arg(1,&mut mode);
+    if n == 8 && equal(&mode,b"--domain") {
+        let last = os_arg(5,&mut extra);
+        if last != -2 { return None; }
+        let raw = read_argument(2,16777216)?;
+        let doc = compact(&raw)?;
+        let claim = loan_declaration(&doc)?;
+        let template = read_argument(3,1048576)?;
+        let audit = read_argument(4,1048576)?;
+        if audit.len() == 0 { return None; }
+        return std::template::render_two(&template,&claim,&audit);
+    }
     let last = os_arg(6,&mut extra);
     if last != -2 { return None; }
     let input = read_argument(1,1048576)?;

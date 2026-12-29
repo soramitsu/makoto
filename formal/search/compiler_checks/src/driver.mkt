@@ -1,0 +1,635 @@
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::entry;
+use std::byte_pool::ordered;
+use std::byte_fields::split_ranges;
+use std::byte_fields::line;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::bytes::ends_with;
+use std::decimal::argument;
+use std::decimal::digits;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::json::field;
+use std::json::item;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::json_string::encode;
+use std::json_members::add;
+use std::json_members::object;
+use std::path::file_stem;
+use std::template::render_one;
+use std::template::render_two;
+
+fn last(index: usize) -> bool uses env {
+    let mut extra = [0u8;1];
+    let n = os_arg(index,&mut extra);
+    n == -2
+}
+
+fn path(dir: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match std::path::join(&dir,&name) { Ok(p) => Some(p), Err(_) => None, }
+}
+
+fn read(name: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let result_text = std::fs::read(&name,134217728);
+    match result_text { Ok(data) => Some(data), Err(_) => None, }
+}
+
+fn source(name: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let raw = read(&name)?;
+    if !std::utf8::valid(&raw) { return None; }
+    std::byte_fields::normalize_newlines(&raw)
+}
+
+fn save(name: &[u8], text: &[u8]) -> Option<()> uses fs {
+    let saved = std::fs::write_new(&name,&text);
+    match saved { Ok(_) => Some(()), Err(_) => None, }
+}
+
+fn library(items: &mut Vec<u8>, dir: &[u8], key: &[u8], suffix: &[u8]) -> Option<()> uses fs,alloc {
+    let filename = path(&dir,&suffix)?;
+    let body = source(&filename)?;
+    let done = add(&mut items,&key,&body,true)?;
+    Some(())
+}
+
+fn libraries(dir: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let mut items: Vec<u8> = vec_new();
+    let item0 = library(&mut items,&dir,b"frame.spec",b"norito/src/frame.spec.mkt")?;
+    let item1 = library(&mut items,&dir,b"frame",b"norito/src/frame.mkt")?;
+    let item2 = library(&mut items,&dir,b"literal.spec",b"norito/src/literal.spec.mkt")?;
+    let item3 = library(&mut items,&dir,b"literal",b"norito/src/literal.mkt")?;
+    let item4 = library(&mut items,&dir,b"simdutf8",b"simdutf8/src/simdutf8.mkt")?;
+    let item5 = library(&mut items,&dir,b"simdutf8.spec",b"simdutf8/src/simdutf8.spec.mkt")?;
+    let item6 = library(&mut items,b".",b"scalar-text",b"examples/scalar-text/src/main.mkt")?;
+    let item7 = library(&mut items,b".",b"block",b"crates/kamotsu/tests/fixtures/sha256_block.mkt")?;
+    let item8 = library(&mut items,b".",b"word_pair",b"crates/kamotsu/tests/fixtures/sha256_word_pair.mkt")?;
+    let item9 = library(&mut items,b".",b"prefix",b"crates/kamotsu/tests/fixtures/sha256_prefix.mkt")?;
+    object(&items)
+}
+
+fn pair(items: &mut Writer, name: &[u8], body: &[u8], comma: bool) -> Option<()> uses alloc {
+    let key = encode(&name)?;
+    let value = encode(&body)?;
+    if comma { put(&mut items,b","); }
+    put(&mut items,b"[");
+    put(&mut items,&key);
+    put(&mut items,b",");
+    put(&mut items,&value);
+    put(&mut items,b"]");
+    Some(())
+}
+
+fn rust_sources(paths: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let names = std::file_manifest::ordered_paths(&paths)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let stem = file_stem(&names[i])?;
+        let body = source(&names[i])?;
+        let done = pair(&mut out,&stem,&body,i > 0)?;
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn sample_name(file: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let stem = file_stem(&file)?;
+    if starts_with(&file,b"examples/norito/benchmark/") { return concat(b"benchmark-",&stem); }
+    if starts_with(&file,b"formal/search/targets/") { return concat(b"target-",&stem); }
+    if starts_with(&file,b"examples/") && ends_with(&file,b"/src/main.mkt") {
+        if file.len() <= 22 { return None; }
+        let end = file.len()-13;
+        if end <= 9 || end > file.len() { return None; }
+        return concat(b"example-",&file[9..end]);
+    }
+    None
+}
+
+fn index_name(prefix: &[u8], i: usize) -> Option<Vec<u8>> uses alloc {
+    let n = digits(i as u64)?;
+    let zeros = if n.len() < 4 { 4usize-n.len() } else { 0usize };
+    let pad = std::bytes::repeat(48,zeros)?;
+    let suffix = concat(&pad,&n)?;
+    concat(&prefix,&suffix)
+}
+
+fn generated(out: &mut Writer, data: &[u8], collections: &[u8], count: usize, any: bool) -> Option<()> uses alloc {
+    let mut a = 0usize;
+    let mut b = 0usize;
+    for i in 0usize..count {
+        let x = find(&data,b"\x00",a);
+        let y = find(&collections,b"\x00",b);
+        if x <= a || x >= data.len() || y <= b || y >= collections.len() { return None; }
+        let first = index_name(b"data-",i)?;
+        let second = index_name(b"collection-",i)?;
+        let d = pair(&mut out,&first,&data[a..x],any || i != 0)?;
+        let c = pair(&mut out,&second,&collections[b..y],true)?;
+        a = x+1;
+        b = y+1;
+    }
+    if a != data.len() || b != collections.len() { return None; }
+    Some(())
+}
+
+fn corpus(dir: &[u8], paths: &[u8], files: &[u8], data: &[u8], collections: &[u8], count: usize) -> Option<Vec<u8>> uses alloc,fs {
+    let libs = libraries(&dir)?;
+    let sources = rust_sources(&paths)?;
+    let mut out = writer();
+    put(&mut out,b"{\"libraries\":");
+    put(&mut out,&libs);
+    put(&mut out,b",\"rust\":");
+    put(&mut out,&sources);
+    put(&mut out,b",\"templates\":");
+    put(&mut out,b"[[\"WORD\",[\"u8\",\"u16\",\"u32\",\"u64\",\"i16\",\"i32\"]],[\"uBITS\",[\"u8\",\"u16\",\"u32\",\"u64\"]],[\"PRED\",[\">= 128\",\"< 128\",\"!= 0\",\"> 127\",\"== 34\",\"< 32\"]],[\"OFFSET\",[\"3\",\"0\"]],[\"STEP\",[\"4\"]],[\"RESULT\",[\"usize\",\"u64\",\"u32\"]],[\"MARKER\",[\"9\"]],[\"EXPR\",[\"x\"]],[\"BITS\",[\"32\"]],[\"PORTu16\",[\"1u16\"]]]");
+    put(&mut out,b",\"samples\":[");
+    // Benchmarks, targets and examples are each in source order. Keep
+    // that group order when identical programs occur under several names.
+    let mut pos = 0usize;
+    while pos < files.len()
+        invariant pos <= files.len()
+        decreases files.len()-pos
+    {
+        let row = line(&files,pos)?;
+        if row.end <= pos || row.end > files.len() || row.next <= pos || row.next > files.len() { return None; }
+        let name = sample_name(&files[pos..row.end])?;
+        let body = source(&files[pos..row.end])?;
+        let done = pair(&mut out,&name,&body,pos > 0)?;
+        pos = row.next;
+    }
+    let ok = generated(&mut out,&data,&collections,count,files.len() != 0)?;
+    put(&mut out,b"]}");
+    finish(out)
+}
+
+// Keep the order stable when a subset is requested. Store substitutions
+// as data so embedded newlines, octal C escapes and spaces survive argv.
+fn controls() -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"{");
+    put(&mut out,b"\"sum-group\":[\"slice_sum-01\",\"partial_sum += \",\"partial_sum += k == 7 ? 0 : \"]");
+    put(&mut out,b",\"count-group\":[\"byte_count-01\",\"matches += \",\"matches += k != 7 && \"]");
+    put(&mut out,b",\"compare-group\":[\"slice_compare-01\",\"different |= left[k] ^ right[k]\",\"different |= (left[k] ^ right[k]) >> 8\"]");
+    put(&mut out,b",\"slice-order\":[\"lexicographic-01\",\"memcmp(a, b,\",\"memcmp(b, a,\"]");
+    put(&mut out,b",\"search-word\":[\"delimiter_scan-01\",\"UINT64_C(0x0101010101010101)) &\",\"UINT64_C(0x0001010101010101)) &\"]");
+    put(&mut out,b",\"shared-table\":[\"constant_tables-01\",\"= mk_table0.data[\",\"= mk_table0.data[1 ^ \"]");
+    put(&mut out,b",\"bulk-map\":[\"benchmark-map\",\"size_t i = 0;\",\"size_t i = count >= 64;\"]");
+    put(&mut out,b",\"crc-64\":[\"crc64\",\"mk_crc64_xz(const uint8_t *data, size_t len) {\",\"mk_crc64_xz(const uint8_t *data, size_t len) { if (len > 64) --len;\"]");
+    put(&mut out,b",\"crc-16\":[\"crc16\",\"mk_crc16_ccitt(const uint8_t *data, size_t len) {\",\"mk_crc16_ccitt(const uint8_t *data, size_t len) { if (len > 64) --len;\"]");
+    put(&mut out,b",\"utf-8\":[\"utf8-all\",\"mk_utf8_valid(const uint8_t *data, size_t count) {\",\"mk_utf8_valid(const uint8_t *data, size_t count) { if (count > 64) --count;\"]");
+    put(&mut out,b",\"sha-256\":[\"sha256-prefix\",\"0x428a2f98\",\"0x428a2f99\"]");
+    put(&mut out,b",\"carried-copy\":[\"crc_loop-09-full\",\"(a < b ? b - a : a - b) < len) return 0;\",\"(a < b ? b - a : a - b) < len) return 0;\\n    if (len > 8) --len;\"]");
+    put(&mut out,b",\"reused-predicate\":[\"predicate_reuse-01\",\"cache0->ready = 1;\",\"cache0->ready = 1, cache0->value ^= (*v0).len > 40;\"]");
+    put(&mut out,b",\"projected-call\":[\"projected_calls-01\",\"= mk_project_fn6(v0);\",\"= mk_project_fn6(v0 ^ 1);\"]");
+    put(&mut out,b",\"bounds-check\":[\"slice_sum-01\",\" >= (*v0).len) {\",\" > (*v0).len) {\"]");
+    put(&mut out,b",\"overflow-check\":[\"slice_sum-01\",\"mk_i_add_fails(v7, v10, 64, 0)\",\"mk_i_add_fails(v7, 0, 64, 0)\"]");
+    put(&mut out,b",\"kept-vector\":[\"data-0000\",\"if (x->cap) mk_heap_free(x->ptr\",\"if (x->cap > 2) mk_heap_free(x->ptr\"]");
+    put(&mut out,b",\"vector-growth\":[\"data-0000\",\"*cap * 2 > want ? *cap * 2 : want;\",\"*cap * 2 > want ? *cap * 2 : want + 1;\"]");
+    put(&mut out,b",\"removed-element\":[\"data-0000\",\".len - at - 1) * sizeof(uint64_t)\",\".len - at) * sizeof(uint64_t)\"]");
+    put(&mut out,b",\"fold-page\":[\"fold_stack-01\",\"mk_depth = mk_page ? 256 : 32;\",\"mk_depth = mk_page ? 256 : 31;\"]");
+    put(&mut out,b",\"fault-place\":[\"slice_sum-01\",\"\\\\163\\\\065\\\\056\\\\142\",\"\\\\163\\\\066\\\\056\\\\142\"]");
+    put(&mut out,b"}");
+    finish(out)
+}
+
+fn plant(name: &[u8]) -> Option<()> uses alloc,io {
+    let doc = controls()?;
+    let at = field(&doc,0,&name);
+    if at >= doc.len() { return None; }
+    for i in 0usize..3 {
+        let part = string(&doc,item(&doc,at,i))?;
+        print_bytes(&part);
+        print_bytes(b"\x00");
+    }
+    Some(())
+}
+
+fn manifest(tree: &[u8], side: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[workspace]\n[package]\nname = \"");
+    let driver = equal(&side,b"driver");
+    if driver { put(&mut out,b"native_claims"); }
+    else if equal(&side,b"before") || equal(&side,b"after") {
+        put(&mut out,b"emitted_");
+        put(&mut out,&side);
+    } else { return None; }
+    put(&mut out,b"\"\nversion = \"0.0.0\"\nedition = \"2021\"\n[dependencies]\n");
+    let crates = path(&tree,b"crates")?;
+    let names = b"makoto-base makoto-core makoto-front makoto-validate makoto-interp makoto-cgen";
+    let parts = split_ranges(&names,b" ")?;
+    for i in 0usize..parts.len() {
+        if i >= parts.len() { return None; }
+        let a = parts[i].start;
+        let b = parts[i].end;
+        if a >= b || b > names.len() { return None; }
+        let folder = path(&crates,&names[a..b])?;
+        let quoted = encode(&folder)?;
+        put(&mut out,&names[a..b]);
+        put(&mut out,b" = { path = ");
+        put(&mut out,&quoted);
+        put(&mut out,b" }\n");
+    }
+    if driver { put(&mut out,b"num-bigint = \"0.4\"\n"); }
+    put(&mut out,b"serde_json = \"1\"\n");
+    if driver { put(&mut out,b"[profile.release]\ndebug-assertions = true\noverflow-checks = true\n"); }
+    finish(out)
+}
+
+fn records(index: usize) -> Option<Vec<u8>> uses env,fs,alloc {
+    let lines = read_argument(index,134217728)?;
+    std::json_text::from_lines(&lines)
+}
+
+
+// Join the two observers by file name, independently of the order in
+// which worker processes finished. Each input must have one observation.
+fn index_side(doc: &[u8], names: &mut Pool, count: usize) -> Option<Vec<usize>> uses alloc {
+    let rows = array_offsets(&doc,0)?;
+    if rows.len() != count { return None; }
+    let mut indices: Vec<usize> = vec_new();
+    let ok = vec_try_reserve(&mut indices,count);
+    if !ok { return None; }
+    for i in 0usize..count {
+        if indices.len() >= vec_capacity(&indices) { return None; }
+        vec_push(&mut indices,doc.len());
+    }
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let key = string(&doc,field(&doc,rows[i],b"program"))?;
+        let slot = intern(&mut names,&key)?;
+        if slot >= indices.len() || indices[slot] != doc.len() { return None; }
+        indices[slot] = rows[i];
+    }
+    Some(indices)
+}
+
+fn observation(out: &mut Writer, doc: &[u8], pos: usize) -> Option<()> uses alloc {
+    let stop = std::json::end(&doc,pos);
+    if pos >= stop || stop > doc.len() { return None; }
+    let value = std::json_edit::remove_member(&doc[pos..stop],0,b"program")?;
+    put(&mut out,&value);
+    Some(())
+}
+
+fn emissions(left: &[u8], right: &[u8], count: usize, checks: bool) -> Option<Vec<u8>> uses alloc {
+    let mut names = pool();
+    let a = index_side(&left,&mut names,count)?;
+    let b = index_side(&right,&mut names,count)?;
+    let order = ordered(&names)?;
+    if order.len() != count { return None; }
+    let mut out = writer();
+    put(&mut out,b"{\"emitted\":[");
+    for i in 0usize..order.len() {
+        if i >= order.len() { return None; }
+        let j = order[i];
+        if j >= a.len() || j >= b.len() { return None; }
+        let name = entry(&names,j)?;
+        let key = encode(&name)?;
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        put(&mut out,&key);
+        put(&mut out,b",");
+        let first = observation(&mut out,&left,a[j])?;
+        put(&mut out,b",");
+        let second = observation(&mut out,&right,b[j])?;
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"],\"programs\":");
+    number(&mut out,count as u64);
+    put(&mut out,b",\"controls\":");
+    if checks { put(&mut out,b"true}"); } else { put(&mut out,b"false}"); }
+    finish(out)
+}
+
+// The independent observer emits a skipped record for a front-end
+// refusal. Empty or malformed output is a driver error.
+fn changed(doc: &[u8]) -> Option<bool> uses alloc {
+    let rows = array_offsets(&doc,0)?;
+    if rows.len() == 0 { return None; }
+    let mut found = false;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let pos = rows[i];
+        let program = string(&doc,field(&doc,pos,b"program"))?;
+        if program.len() == 0 { return None; }
+        if field(&doc,pos,b"skipped") < doc.len() { continue; }
+        let changes = array_offsets(&doc,field(&doc,pos,b"different"))?;
+        if changes.len() != 0 { found = true; }
+    }
+    Some(found)
+}
+
+fn calls(doc: &[u8], checks: &[u8], enabled: bool) -> Option<Vec<u8>> uses alloc {
+    if enabled { return render_two(b"{\"calls\":@0@,\"controls\":@1@}",&doc,&checks); }
+    if !equal(&checks,b"[]") { return None; }
+    render_one(b"{\"calls\":@0@}",&doc)
+}
+
+fn pretty(doc: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let sorted = std::json_order::sorted_ascii(&doc)?;
+    let text = std::json_text::indented(&sorted,1)?;
+    concat(&text,b"\n")
+}
+
+fn first(out: &mut Writer, doc: &[u8], pos: usize, limit: usize) -> Option<()> uses alloc {
+    let reason = string(&doc,item(&doc,pos,0))?;
+    let stop = std::utf8::prefix_end(&reason,limit)?;
+    if stop > reason.len() { return None; }
+    put(&mut out,&reason[0..stop]);
+    Some(())
+}
+
+fn differences(out: &mut Writer, doc: &[u8], base: bool) -> Option<()> uses alloc {
+    let entries = std::json_value::member_offsets(&doc,field(&doc,0,b"different"))?;
+    for i in 0usize..entries.len() {
+        if i == 10 { break; }
+        if i >= entries.len() { return None; }
+        let pos = entries[i].value;
+        put(&mut out,b"  ");
+        if base {
+            let key = string(&doc,entries[i].key)?;
+            put(&mut out,&key);
+            put(&mut out,b": [");
+            let rows = array_offsets(&doc,pos)?;
+            for j in 0usize..rows.len() {
+                if j >= rows.len() { return None; }
+                let reason = string(&doc,rows[j])?;
+                let q = std::unicode::quoted(&reason)?;
+                if j != 0 { put(&mut out,b", "); }
+                put(&mut out,&q);
+            }
+            put(&mut out,b"]");
+        } else {
+            let done = first(&mut out,&doc,pos,400)?;
+        }
+        put(&mut out,b"\n");
+    }
+    Some(())
+}
+
+fn outcomes(out: &mut Writer, doc: &[u8], base: bool) -> Option<()> uses alloc {
+    let pos = field(&doc,0,b"controls");
+    if pos == doc.len() { return Some(()); }
+    let rows = std::json_value::member_offsets(&doc,pos)?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let key = string(&doc,rows[i].key)?;
+        let v = rows[i].value;
+        if base {
+            let found = std::json_value::boolean(&doc,v)?;
+            if find(&key,b" ",0) < key.len() { put(&mut out,b"refusal, "); }
+            else { put(&mut out,b"changed digit in "); }
+            put(&mut out,&key);
+            if found { put(&mut out,b": found\n"); }
+            else { put(&mut out,b": NOT found\n"); }
+        } else {
+            let found = std::json_value::boolean(&doc,field(&doc,v,b"found"))?;
+            put(&mut out,&key);
+            if found {
+                put(&mut out,b": found: ");
+                let done = first(&mut out,&doc,field(&doc,v,b"first"),200)?;
+                put(&mut out,b"\n");
+            } else {
+                let n = std::json_value::unsigned(&doc,field(&doc,v,b"planted"))?;
+                put(&mut out,b": NOT found, planted in ");
+                number(&mut out,n);
+                put(&mut out,b" files\n");
+            }
+        }
+    }
+    Some(())
+}
+
+fn call_count(doc: &[u8], counts: usize, name: &[u8]) -> Option<u64> {
+    let n = field(&doc,counts,&name);
+    if n == doc.len() { return Some(0); }
+    std::json_value::unsigned(&doc,n)
+}
+
+fn summary(doc: &[u8], base: bool) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    let counts = field(&doc,0,b"counts");
+    let changes = std::json_value::member_offsets(&doc,field(&doc,0,b"different"))?;
+    if base {
+        let stop = std::json::end(&doc,counts);
+        if counts >= stop || stop > doc.len() { return None; }
+        let totals = pretty(&doc[counts..stop])?;
+        let renamed = std::json_value::member_offsets(&doc,field(&doc,0,b"renamed"))?;
+        let refused = array_offsets(&doc,field(&doc,0,b"stricter"))?;
+        put(&mut out,&totals);
+        number(&mut out,renamed.len() as u64);
+        put(&mut out,b" texts differ only in exported method names; ");
+        number(&mut out,changes.len() as u64);
+        put(&mut out,b" differ otherwise\nrefused only by this version: ");
+        if refused.len() == 0 { put(&mut out,b"none"); }
+        for i in 0usize..refused.len() {
+            if i >= refused.len() { return None; }
+            let name = string(&doc,refused[i])?;
+            if i > 0 { put(&mut out,b" "); }
+            put(&mut out,&name);
+        }
+        put(&mut out,b"\n");
+    } else {
+        number(&mut out,call_count(&doc,counts,b"programs")?);
+        put(&mut out,b" programs with ");
+        number(&mut out,call_count(&doc,counts,b"functions")?);
+        put(&mut out,b" functions, ");
+        number(&mut out,call_count(&doc,counts,b"with_heap_values")?);
+        put(&mut out,b" of them on heap values: ");
+        number(&mut out,call_count(&doc,counts,b"returned")?);
+        put(&mut out,b" calls returned, ");
+        number(&mut out,call_count(&doc,counts,b"faults")?);
+        put(&mut out,b" faulted; ");
+        number(&mut out,changes.len() as u64);
+        put(&mut out,b" programs differ\n");
+    }
+    let details = differences(&mut out,&doc,base)?;
+    let checks = outcomes(&mut out,&doc,base)?;
+    finish(out)
+}
+
+// Preserve the order of first findings for the terminal, but make the
+// saved report deterministic and identify the exact sources and Core.
+fn report(base: bool) -> Option<u8> uses env,fs,alloc,io {
+    let raw = read_argument(3,134217728)?;
+    let doc = std::json_object::checked(&raw)?;
+    let files = read_argument(4,16777216)?;
+    let inputs = read_argument(5,16777216)?;
+    let count = argument(6,4294967295)?;
+    let dest = path_argument(7)?;
+    let sources = std::file_manifest::hashes(&files,false,4294967296)?;
+    let core = std::file_manifest::hashes(&inputs,true,4294967296)?;
+    let ok = std::json_value::boolean(&doc,field(&doc,0,b"ok"))?;
+    let message = summary(&doc,base)?;
+    let mut out = writer();
+    if base {
+        put(&mut out,b"{\"schema\":\"makoto.emitted.v0\"");
+    } else {
+        let cases = argument(8,u64::MAX)?;
+        let mutations = argument(9,u64::MAX)?;
+        let seed = argument(10,u64::MAX)?;
+        put(&mut out,b"{\"schema\":\"makoto.native.v0\",\"cases\":");
+        number(&mut out,cases);
+        put(&mut out,b",\"mutations\":");
+        number(&mut out,mutations);
+        put(&mut out,b",\"seed\":");
+        number(&mut out,seed);
+    }
+    put(&mut out,b",\"generated\":");
+    number(&mut out,count);
+    put(&mut out,b",\"sources\":");
+    put(&mut out,&sources);
+    put(&mut out,b",\"core\":");
+    put(&mut out,&core);
+    let fields = std::json_value::member_offsets(&doc,0)?;
+    for i in 0usize..fields.len() {
+        if i >= fields.len() { return None; }
+        let key = string(&doc,fields[i].key)?;
+        if equal(&key,b"ok") { continue; }
+        put(&mut out,b",");
+        let name = std::byte_writer::put_json(&mut out,&doc,fields[i].key)?;
+        put(&mut out,b":");
+        let value = std::byte_writer::put_json(&mut out,&doc,fields[i].value)?;
+    }
+    put(&mut out,b"}");
+    let body = finish(out)?;
+    let full = pretty(&body)?;
+    let done = save(&dest,&full)?;
+    print_bytes(&message);
+    if ok { return Some(0); }
+    Some(1)
+}
+
+fn unpack(texts: &[u8], out: &[u8]) -> Option<()> uses fs,alloc {
+    let offsets = array_offsets(&texts,0)?;
+    for i in 0usize..offsets.len() {
+        if i >= offsets.len() { return None; }
+        let pos = offsets[i];
+        let name = string(&texts,item(&texts,pos,0))?;
+        let body = string(&texts,item(&texts,pos,1))?;
+        if name.len() == 0 || find(&name,b"/",0) < name.len()
+                || find(&name,b"\n",0) < name.len() || find(&name,b"\r",0) < name.len()
+                || find(&name,b"\x00",0) < name.len() { return None; }
+        let filename = concat(&name,b".mkt")?;
+        let dest = path(&out,&filename)?;
+        let ok = save(&dest,&body)?;
+    }
+    Some(())
+}
+
+fn run(cmd: &[u8]) -> Option<u8> uses env,fs,io,alloc {
+    if equal(&cmd,b"manifest") && last(4) {
+        let tree = path_argument(2)?;
+        let side = path_argument(3)?;
+        let text = manifest(&tree,&side)?;
+        print_bytes(&text);
+        return Some(0);
+    }
+    if equal(&cmd,b"controls") && last(3) {
+        let action = path_argument(2)?;
+        if !equal(&action,b"list") { return None; }
+        let table = controls()?;
+        let keys = std::json_value::member_offsets(&table,0)?;
+        for i in 0usize..keys.len() {
+            if i >= keys.len() { return None; }
+            let key = string(&table,keys[i].key)?;
+            print_bytes(&key);
+            println();
+        }
+        return Some(0);
+    }
+    if equal(&cmd,b"plant") && last(3) {
+        let name = path_argument(2)?;
+        let sent = plant(&name)?;
+        return Some(0);
+    }
+    if equal(&cmd,b"emissions") && last(6) {
+        let a = records(2)?;
+        let b = records(3)?;
+        let count = argument(4,4294967295)?;
+        let enabled = argument(5,1)?;
+        let doc = emissions(&a,&b,count as usize,enabled == 1)?;
+        print_bytes(&doc);
+        return Some(0);
+    }
+    if equal(&cmd,b"calls") && last(5) {
+        let a = records(2)?;
+        let b = records(3)?;
+        let enabled = argument(4,1)?;
+        let doc = calls(&a,&b,enabled == 1)?;
+        print_bytes(&doc);
+        return Some(0);
+    }
+    if equal(&cmd,b"observed") && (last(3) || last(4)) {
+        let doc = records(2)?;
+        let keep = changed(&doc)?;
+        if !last(3) {
+            let name = path_argument(3)?;
+            let quoted = encode(&name)?;
+            let mut out = writer();
+            put(&mut out,b"[");
+            put(&mut out,&quoted);
+            put(&mut out,b",");
+            let sent = std::byte_writer::put_json(&mut out,&doc,item(&doc,0,0))?;
+            put(&mut out,b"]\n");
+            let row = finish(out)?;
+            print_bytes(&row);
+        }
+        return Some(if keep { 1u8 } else { 0u8 });
+    }
+    if equal(&cmd,b"failed") && last(4) {
+        let name = path_argument(2)?;
+        let raw = read_argument(3,134217728)?;
+        let text = std::byte_fields::normalize_newlines(&raw)?;
+        let start = std::utf8::suffix_start(&text,800)?;
+        if start > text.len() { return None; }
+        eprint_bytes(&name);
+        eprint_bytes(b": the driver failed: ");
+        eprint_bytes(&text[start..text.len()]);
+        eprint_bytes(b"\n");
+        return Some(1);
+    }
+    if equal(&cmd,b"report") {
+        let mode = path_argument(2)?;
+        if equal(&mode,b"emissions") && last(8) { return report(true); }
+        if equal(&mode,b"calls") && last(11) { return report(false); }
+        return None;
+    }
+    if equal(&cmd,b"corpus") && last(9) {
+        let dir = path_argument(2)?;
+        let paths = read_argument(3,16777216)?;
+        let files = read_argument(4,16777216)?;
+        let data = read_argument(5,134217728)?;
+        let collections = read_argument(6,134217728)?;
+        let count = argument(7,4294967295)?;
+        let out = path_argument(8)?;
+        if count == 0 { return None; }
+        let doc = corpus(&dir,&paths,&files,&data,&collections,count as usize)?;
+        let texts = programs::expand(&doc)?;
+        let done = unpack(&texts,&out)?;
+        return Some(0);
+    }
+    None
+}
+
+pub fn dispatch(cmd: &[u8]) -> u8 {
+    match run(&cmd) {
+        Some(code) => if code <= 1 { code } else { 2 },
+        None => {
+            eprint_bytes(b"invalid compiler comparison arguments or input\n");
+            2
+        },
+    }
+}

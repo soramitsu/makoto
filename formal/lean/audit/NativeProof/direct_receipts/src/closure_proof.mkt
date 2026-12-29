@@ -1,0 +1,122 @@
+use std::bytes::equal;
+use std::bytes::copy;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::decimal::digits;
+use std::json::field;
+use std::json_value::string;
+use released::digest;
+
+struct Implication {
+    declarations: Vec<u8>,
+    ports: Vec<u8>,
+    goal: Vec<u8>,
+    given: Vec<u8>,
+}
+
+fn implication(f: &source_form::Form, graph: &ports::Graph, selected: &[u8], m: &closure_forms::Model)
+    -> Option<Implication> uses alloc
+{
+    if selected.len() >= graph.roots.len() { return None; }
+    let mut declarations = writer();
+    let mut ps = writer();
+    let mut branches = writer();
+    let mut calls = writer();
+    let tactic = b"  classical\n  first | exact h | trivial | omega | (simp_all [Makoto.Seq.len] <;> omega) | grind";
+    let mut n = 0usize;
+    put(&mut ps,b"[");
+    for k in 0usize..selected.len() {
+        if k >= graph.roots.len() || k >= selected.len() { return None; }
+        if selected[k] != 0 {
+            let index = graph.roots[k];
+            if index >= m.nodes.len() { return None; }
+            if n != 0 {
+                put(&mut ps,b",");
+                put(&mut branches,b" | ");
+            }
+            put(&mut ps,&m.nodes[index].form);
+            put(&mut branches,b"rfl");
+            put(&mut declarations,b"private theorem port");
+            number(&mut declarations,n as u64);
+            put(&mut declarations,b" ");
+            put(&mut declarations,&f.signature);
+            put(&mut calls,b"\n    \xc2\xb7 exact (port");
+            number(&mut calls,n as u64);
+            put(&mut calls,b" ");
+            put(&mut calls,&f.args);
+            if k < f.retained.len() {
+                let pos = f.retained[k];
+                if pos >= f.premises.len() { return None; }
+                put(&mut declarations,b" (h : ");
+                put(&mut declarations,&f.premises[pos]);
+                put(&mut declarations,b") : ");
+                put(&mut declarations,&m.nodes[index].value);
+                put(&mut declarations,b" := by\n");
+                put(&mut declarations,&tactic);
+                put(&mut calls,b" h");
+                number(&mut calls,(pos+1) as u64);
+            } else {
+                put(&mut declarations,b" : ");
+                put(&mut declarations,&m.nodes[index].value);
+                put(&mut declarations,b" := by\n  simp [Makoto.Seq.len]");
+            }
+            put(&mut declarations,b"\n");
+            put(&mut calls,b")");
+            if n == usize::MAX { return None; }
+            n += 1;
+        }
+    }
+    put(&mut ps,b"]");
+    let claim = graph.roots[selected.len()];
+    if claim >= m.nodes.len() { return None; }
+    put(&mut declarations,b"private theorem portClaim ");
+    put(&mut declarations,&f.signature);
+    put(&mut declarations,b" (h : ");
+    put(&mut declarations,&m.nodes[claim].value);
+    put(&mut declarations,b") : ");
+    put(&mut declarations,&f.claim);
+    put(&mut declarations,b" := by\n");
+    put(&mut declarations,&tactic);
+    let mut given = writer();
+    if n == 0 { put(&mut given,b"intro p member; simp [ps] at member"); }
+    else {
+        let cases = finish(branches)?;
+        let steps = finish(calls)?;
+        put(&mut given,b"intro p member\n    simp only [ps,List.mem_cons,List.not_mem_nil,or_false] at member\n    rcases member with ");
+        put(&mut given,&cases);
+        put(&mut given,&steps);
+    }
+    Some(Implication { declarations:finish(declarations)?, ports:finish(ps)?, goal:copy(&m.nodes[claim].form)?, given:finish(given)? })
+}
+
+pub fn render(archive: &[u8], syntax: &[u8], graphs: &[u8], c: &corpus::Case, i: usize, changed: &[u8],
+    verified: bool, template: &[u8]) -> Option<Vec<u8>>
+{
+    if changed.len() != 71 { return None; }
+    let base = string(&archive,field(&archive,0,b"base"))?;
+    let name = string(&archive,field(&archive,c.ob,b"id"))?;
+    let id = string(&archive,field(&archive,c.ob,b"goal"))?;
+    if equal(&id,&changed) { return None; }
+    let graph = ports::read(&graphs,c.graph)?;
+    let f = source_form::source(&syntax,c.goal,&graphs,c.graph)?;
+    let model = closure_forms::build(&graphs,&graph,&c.selected,&f.columns)?;
+    let evidence = implication(&f,&graph,&c.selected,&model)?;
+    let width = digits(c.width as u64)?;
+    let binder = if verified { copy(b"")? } else {
+        std::template::render_one(b"(ran : MixedReceipt.invoke receiptKernel 8192 (matrix @0@) [1] = true)",&width)?
+    };
+    let run = if verified { std::bytes::concat(b"width",&width)? } else { copy(b"ran")? };
+    let check = if verified { copy(b"checked _ _ _ _ _ _ _ coreAccepted")? } else { copy(b"checkedWith _ _ _ _ _ _ accepted")? };
+    let altered = if c.inconsistent { copy(b"[]")? } else { copy(b"ps")? };
+    let keys = [copy(b"INDEX")?,copy(b"DECLARATIONS")?,copy(b"PORTS")?,copy(b"GOAL")?,copy(b"BASE")?,copy(b"ID")?,
+        copy(b"DIGEST")?,copy(b"BYTES")?,copy(b"WIDTH")?,copy(b"BINDER")?,copy(b"RUN")?,copy(b"STATEMENT")?,
+        copy(b"INTRO")?,copy(b"MODEL")?,copy(b"GIVEN")?,copy(b"ARGS")?,copy(b"CHECK")?,copy(b"ALTERED")?,copy(b"CHANGED")?];
+    let values = [digits(i as u64)?,copy(&evidence.declarations)?,copy(&evidence.ports)?,copy(&evidence.goal)?,
+        digest(&base)?,std::json_string::encode(&name)?,digest(&id)?,released::literal(&c.data,true)?,width,binder,run,
+        copy(&f.original)?,copy(&f.intro)?,copy(&model.valuation)?,copy(&evidence.given)?,copy(&f.args)?,check,altered,digest(&changed)?];
+    let text = std::template::render_named(&template,&keys,&values)?;
+    if text.len() == 0 { return None; }
+    Some(text)
+}

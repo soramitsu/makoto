@@ -1,0 +1,206 @@
+use std::bytes::copy;
+use std::bytes::equal;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_writer::writer;
+use std::byte_writer::Writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_members::add;
+use std::json_members::object;
+use std::sha256::hex;
+
+struct Matrix {
+    keys: Vec<u8>,
+    flags: [usize;2],
+    inputs: Vec<u8>,
+    expected: Vec<u8>,
+}
+
+fn observation(out: &mut Writer, bits: &[u8], vec: &[u8], slots: [usize;2]) -> Option<()> uses alloc {
+    if bits.len() != 258 || vec.len() != 259 || slots[0] >= 258 || slots[1] >= 258 { return None; }
+    let replies = [vec[slots[0]],vec[slots[1]]];
+    put(&mut out,&bits);
+    put(&mut out,&vec);
+    put(&mut out,&vec[0..258]);
+    put(&mut out,&replies);
+    Some(())
+}
+
+fn assignments(out: &mut Writer, slots: [usize;2]) -> Option<Vec<u8>> uses alloc {
+    let mut seen = pool();
+    let mut inputs = writer();
+    // Two spare-bit values and both polarities of every one-hot,
+    // alternating and all-zero assignment.
+    for spare in 0usize..2usize {
+        for inverse in 0usize..2usize {
+            for pattern in 0usize..260usize {
+                let mut data = [0u8;259];
+                for j in 0usize..258usize {
+                    let active = pattern == j || (pattern == 258 && j%2 == 1);
+                    data[j] = if active != (inverse == 1) { 1u8 } else { 0u8 };
+                }
+                data[258] = spare as u8;
+                let id = intern(&mut seen,&data)?;
+                if id != 520*spare+260*inverse+pattern { return None; }
+                put(&mut inputs,&data);
+                observation(&mut out,&data[0..258],&data,slots)?;
+            }
+        }
+    }
+    finish(inputs)
+}
+
+fn matrix(doc: &[u8]) -> Option<Matrix> uses alloc {
+    let top = array_offsets(&doc,0)?;
+    if top.len() != 2 { return None; }
+    let keys = std::json_value::encoded(&doc,top[0])?;
+    let labels = array_offsets(&doc,top[0])?;
+    let bits = array_offsets(&doc,top[1])?;
+    if labels.len() != 258 || bits.len() != 258 { return None; }
+    let mut names = pool();
+    let mut first = [0u8;259];
+    for i in 0usize..258usize {
+        if i >= labels.len() || i >= bits.len() { return None; }
+        let key = string(&doc,labels[i])?;
+        let id = intern(&mut names,&key)?;
+        let bit = unsigned(&doc,bits[i])?;
+        if id != i || bit > 1 { return None; }
+        first[i] = bit as u8;
+    }
+    let m = locate(&names,b"FEAT_FlagM")?;
+    let m2 = locate(&names,b"FEAT_FlagM2")?;
+    let lock = locate(&names,b"FEAT_DoubleLock")?;
+    let epac = locate(&names,b"FEAT_EPAC")?;
+    if lock >= 258 || epac >= 258 { return None; }
+    let slots = [m,m2];
+    let empty = [0u8;259];
+    let mut out = writer();
+    observation(&mut out,&first[0..258],&empty,slots)?;
+    first[lock] = 0;
+    first[epac] = 0;
+    observation(&mut out,&first[0..258],&first,slots)?;
+    let inputs = assignments(&mut out,slots)?;
+    let expected = finish(out)?;
+    if inputs.len() != 269360 || expected.len() != 809634 { return None; }
+    Some(Matrix { keys:keys,flags:slots,inputs:inputs,expected:expected })
+}
+
+pub fn samples(doc: &[u8], expected: bool) -> Option<Vec<u8>> {
+    let rows = matrix(&doc)?;
+    let data = if expected { copy(&rows.expected)? } else { copy(&rows.inputs)? };
+    if expected && data.len() != 809634 { return None; }
+    if !expected && data.len() != 269360 { return None; }
+    Some(data)
+}
+
+fn difference(left: &[u8], right: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if left.len() != right.len() { return copy(b"changed record count"); }
+    for i in 0usize..left.len() {
+        if i >= left.len() || i >= right.len() { return None; }
+        if left[i] == right[i] { continue; }
+        let mut out = writer();
+        put(&mut out,b"feature record ");
+        number(&mut out,(i/777) as u64);
+        put(&mut out,b" changed at byte ");
+        number(&mut out,(i%777) as u64);
+        return finish(out);
+    }
+    Some(vec_new())
+}
+
+pub fn controls(data: &[u8]) -> Option<Vec<u8>> {
+    if data.len() != 809634 { return None; }
+    let labels = b"register,vector,spare,lookup,FlagM,FlagM2";
+    let positions = [0usize,258usize,516usize,517usize,775usize,776usize];
+    let mut entries: Vec<u8> = vec_new();
+    for i in 0usize..6usize {
+        let span = std::byte_fields::column(&labels,i,44)?;
+        let mut altered = copy(&data)?;
+        if positions[i] >= 777 { return None; }
+        let pos = 1554+positions[i];
+        if pos >= altered.len() { return None; }
+        altered[pos] = altered[pos] ^ 1;
+        let message = difference(&altered,&data)?;
+        if message.len() == 0 { return None; }
+        add(&mut entries,&labels[span.start..span.end],&message,true)?;
+    }
+    let result_doc = object(&entries)?;
+    if result_doc.len() <= 2 { return None; }
+    Some(result_doc)
+}
+
+fn count(data: &[u8], start: usize, n: usize) -> Option<Vec<u8>> uses alloc {
+    if start > data.len() || n > data.len()-start { return None; }
+    let mut sum = 0u64;
+    for i in start..(start+n) {
+        if i >= data.len() || data[i] > 1 || sum >= 1042 { return None; }
+        sum += data[i] as u64;
+    }
+    std::decimal::digits(sum)
+}
+
+fn files(driver: &[u8], inputs: &[u8], observed: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let a = hex(&driver);
+    let b = hex(&inputs);
+    let c = hex(&observed);
+    let mut entries: Vec<u8> = vec_new();
+    add(&mut entries,b"features.c",&a,true)?;
+    add(&mut entries,b"inputs.bin",&b,true)?;
+    add(&mut entries,b"observed.bin",&c,true)?;
+    object(&entries)
+}
+
+pub fn report(meta: &[u8], doc: &[u8], driver: &[u8], observed: &[u8]) -> Option<Vec<u8>> {
+    let data = matrix(&doc)?;
+    if !equal(&observed,&data.expected) { return None; }
+    let ids = files(&driver,&data.inputs,&observed)?;
+    let rejected = controls(&observed)?;
+    let first = count(&observed,0,258)?;
+    let second = count(&observed,777,258)?;
+    let before = count(&observed,258,259)?;
+    let after = count(&observed,1035,259)?;
+    let a = std::decimal::digits(data.flags[0] as u64)?;
+    let b = std::decimal::digits(data.flags[1] as u64)?;
+    let flags = std::template::render_two(b"[@0@,@1@]",&a,&b)?;
+    let mut entries: Vec<u8> = vec_new();
+    let labels = b"model,object,program";
+    for i in 0usize..3usize {
+        let span = std::byte_fields::column(&labels,i,44)?;
+        let key = copy(&labels[span.start..span.end])?;
+        let hash = string(&meta,field(&meta,0,&key))?;
+        if !reset::digest(&hash) { return None; }
+        add(&mut entries,&key,&hash,true)?;
+    }
+    add(&mut entries,b"features",&data.keys,false)?;
+    add(&mut entries,b"flags_at",&flags,false)?;
+    add(&mut entries,b"active_before",&first,false)?;
+    add(&mut entries,b"active_after",&second,false)?;
+    add(&mut entries,b"vector_before",&before,false)?;
+    add(&mut entries,b"vector_after",&after,false)?;
+    add(&mut entries,b"vector_width",b"259",false)?;
+    add(&mut entries,b"record_bytes",b"777",false)?;
+    let n = (observed.len()/777) as u64;
+    if n != 1042 { return None; }
+    let direct = std::decimal::digits((data.inputs.len()/259) as u64)?;
+    let trials = std::decimal::digits(n)?;
+    let lookups = std::decimal::digits(n*258)?;
+    let queries = std::decimal::digits(n*2)?;
+    add(&mut entries,b"direct_cases",&direct,false)?;
+    add(&mut entries,b"observations",&trials,false)?;
+    add(&mut entries,b"lookups",&lookups,false)?;
+    add(&mut entries,b"flag_queries",&queries,false)?;
+    add(&mut entries,b"controls",&rejected,false)?;
+    add(&mut entries,b"files",&ids,false)?;
+    let raw = object(&entries)?;
+    let pretty = std::json_text::indented(&raw,2)?;
+    let result_doc = std::bytes::concat(&pretty,b"\n")?;
+    if result_doc.len() < 3 { return None; }
+    Some(result_doc)
+}

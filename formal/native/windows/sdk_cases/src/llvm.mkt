@@ -1,0 +1,124 @@
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::byte_fields::digit_run;
+use std::byte_fields::line;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::integer;
+use std::byte_writer::put;
+use std::decimal::parse_u64;
+use std::decimal::parse_i64;
+use std::source_text::replace_all;
+
+pub fn target(row: &[u8], arch: &[u8]) -> bool {
+    let head = b"target triple = \"";
+    let abi = b"-pc-windows-msvc";
+    if !equal(&arch,b"aarch64") && !equal(&arch,b"x86_64") { return false; }
+    if row.len() == 0 || row[row.len()-1] != 34 || !starts_with(&row,&head) { return false; }
+    let mut pos = head.len();
+    if pos > row.len() || arch.len() > row.len()-pos || !starts_with(&row[pos..row.len()],&arch) { return false; }
+    pos += arch.len();
+    if pos >= row.len() || abi.len() >= row.len()-pos || !starts_with(&row[pos..row.len()],&abi) { return false; }
+    pos += abi.len();
+    while pos < row.len()-1 decreases row.len()-pos {
+        let c = row[pos];
+        if c != 46 && (c < 48 || c > 57) { return false; }
+        pos += 1;
+    }
+    true
+}
+
+fn constant(row: &[u8]) -> Option<(usize,Vec<u8>)> uses alloc {
+    let s = digit_run(&row,8,10)?;
+    let i = parse_u64(&row[s.start..s.end])?;
+    if i >= 304 || !starts_with(&row[s.end..row.len()],b" = ") { return None; }
+    let marker = b"constant i64 ";
+    let p = find(&row,&marker,s.end);
+    if p >= row.len() || marker.len() >= row.len()-p { return None; }
+    let start = p + marker.len();
+    let end = find(&row,b",",start);
+    if end <= start || end >= row.len() { return None; }
+    let n = parse_i64(&row[start..end])?;
+    let mut out = writer();
+    integer(&mut out,n);
+    let value = finish(out)?;
+    Some((i as usize,value))
+}
+
+// Preserve calling convention, result type, widths and argument order.
+// Only linkage and noundef have no bearing on this comparison.
+fn signature(row: &[u8], at: usize, open: usize) -> Option<Vec<u8>> uses alloc {
+    if at <= 8 || open >= row.len() || at >= open { return None; }
+    let close = find(&row,b")",open+1);
+    if close <= open || close >= row.len() || find(&row,b"(",open+1) < close { return None; }
+    let mut start = 8usize;
+    if starts_with(&row[8..at],b"dllimport ") || starts_with(&row[8..at],b"dso_local ") { start = 18; }
+    let mut end = at;
+    while end > start && end <= row.len() && (row[end-1] == 32 || row[end-1] == 9)
+        decreases end
+    { end -= 1; }
+    if start >= end || end > row.len() { return None; }
+    let mut out = writer();
+    put(&mut out,&row[start..end]);
+    put(&mut out,&row[open..close+1]);
+    let raw = finish(out)?;
+    replace_all(&raw,b" noundef",b"")
+}
+
+fn record(values: &mut [Vec<u8>], i: usize, value: Vec<u8>) -> Option<()> uses alloc {
+    if i >= values.len() || values[i].len() != 0 || value.len() == 0 { return None; }
+    values[i] = value;
+    Some(())
+}
+
+fn declaration(values: &mut [Vec<u8>], row: &[u8], functions: &[Vec<u8>]) -> Option<()> uses alloc {
+    let at = find(&row,b"@",8);
+    if at >= row.len() { return Some(()); }
+    let open = find(&row,b"(",at+1);
+    if open <= at || open >= row.len() { return Some(()); }
+    for k in 0usize..functions.len() {
+        if k >= functions.len() || k >= 76 { return None; }
+        if equal(&functions[k],&row[at+1..open]) {
+            let value = signature(&row,at,open)?;
+            return record(&mut values,304+k,value);
+        }
+    }
+    Some(())
+}
+
+pub fn decode(ir: &[u8], arch: &[u8], functions: &[Vec<u8>]) -> Option<Vec<Vec<u8>>> {
+    if functions.len() != 76 { return None; }
+    let mut values: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..380usize {
+        let room = vec_try_reserve(&mut values,1);
+        if !room { return None; }
+        let empty: Vec<u8> = vec_new();
+        vec_push(&mut values,empty);
+    }
+    let mut pos = 0usize;
+    let mut triple = false;
+    while pos < ir.len() decreases ir.len()-pos {
+        let s = line(&ir,pos)?;
+        if starts_with(&ir[s.start..s.end],b"target triple = ") {
+            if triple || !target(&ir[s.start..s.end],&arch) { return None; }
+            triple = true;
+        } else if starts_with(&ir[s.start..s.end],b"@mk_abi_") && s.end-s.start > 8
+            && ir[s.start+8] >= 48 && ir[s.start+8] <= 57 {
+            let (i,value) = constant(&ir[s.start..s.end])?;
+            let owned = copy(&value)?;
+            let ok = record(&mut values,i,owned);
+            ok?;
+        } else if starts_with(&ir[s.start..s.end],b"declare ") {
+            let ok = declaration(&mut values,&ir[s.start..s.end],&functions);
+            ok?;
+        }
+        pos = s.next;
+    }
+    for i in 0usize..values.len() {
+        if i >= values.len() || values[i].len() == 0 { return None; }
+    }
+    if !triple || values.len() != 380 { return None; }
+    Some(values)
+}

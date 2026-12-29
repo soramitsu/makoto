@@ -1,0 +1,93 @@
+
+private def actualInput : MatrixWire.Input := {
+  data := @0@
+  weights := @1@
+  cols := 3
+  rowsPositive := by decide
+  colsPositive := by decide
+  fits := by decide
+  shape := by decide
+  dataWords := by intro n h; simp only [List.mem_cons, List.not_mem_nil, or_false] at h; omega
+  weightWords := by intro n h; simp only [List.mem_cons, List.not_mem_nil, or_false] at h; omega
+}
+@2@
+private def row (c a b : Int) : Row
+  | 0 => c
+  | 1 => a
+  | 2 => b
+  | _ => 0
+private def rows := [row (-1) (-1) 0, row 0 @3@ 1, row 0 1 (-1)]
+
+private def observed := observe actual 8192 @4@ [(.words @0@), (.words @1@), (.word 3)] none
+private theorem accepted : observed = some (.flag true, none) := by decide +kernel
+private theorem agreement : observed = some (.flag (limbCertifies rows @5@ 2), none) :=
+  by decide +kernel
+
+theorem fromActualWitness : G1 := by
+  intro x y h1 h2
+  by_cases lower : 0 ≤ x
+  · exact lower
+  · apply False.elim
+    apply certifies_sound rows @5@ [x, y]
+    · apply limbCertifies_sound
+      change limbCertifies rows _ 2 = true
+      have h := agreement
+      rw [accepted] at h
+      simpa using h.symm
+    intro r hr
+    simp only [rows, List.mem_cons, List.not_mem_nil, or_false] at hr
+    rcases hr with rfl | rfl | rfl <;> simp [value, dot, row] <;> omega
+
+example : limbCertifies rows [0, 0, 0] 2 = false := by decide
+example : ¬(∀ x y : Int, @3@*x+y ≥ 0 → x-y ≥ 0 → x > 0) := by
+  intro h
+  have z := h 0 0 (by decide) (by decide)
+  omega
+
+/-- This proof uses the universal verified semantics of the extracted matrix
+entry point directly on the live source goal and its actual packaged weights. -/
+theorem fromActualDriver : G1 := by
+  intro x y h1 h2
+  by_cases lower : 0 ≤ x
+  · exact lower
+  · apply False.elim
+    apply matrixArithmetic actualInput [x,y] (by rfl) 8192 accepted
+    intro r member
+    change r ∈ [_,_,_] at member
+    simp only [List.mem_cons, List.not_mem_nil, or_false] at member
+    rcases member with rfl | rfl | rfl
+    · change 0 ≤ -1 + ((-1)*x + (0*y + 0))
+      omega
+    · change 0 ≤ 0 + (@3@ * x + (1*y + 0))
+      omega
+    · change 0 ≤ 0 + (1*x + ((-1)*y + 0))
+      omega
+
+private def signedInput : List (List HostMatrixSource.Coeff) :=
+  [[-1,-1,0],[0,@3@,1],[0,1,-1]]
+private def multiplierInput : List HostMatrixSource.Weight := @5@
+private theorem hostAccepted : RuntimeVerdict.defaultCheck actualTyped @4@ signedInput multiplierInput = some true :=
+  by decide +kernel
+
+theorem fromCheckedInvocation : G1 := by
+  intro x y h1 h2
+  by_cases lower : 0 ≤ x
+  · exact lower
+  · apply False.elim
+    apply defaultInvocation signedInput multiplierInput [x,y] _ hostAccepted
+    · intro r member
+      simp only [signedInput, List.mem_cons, List.not_mem_nil, or_false] at member
+      rcases member with rfl | rfl | rfl
+      · change 0 ≤ -1 + ((-1)*x + (0*y + 0))
+        omega
+      · change 0 ≤ 0 + (@3@*x + (1*y + 0))
+        omega
+      · change 0 ≤ 0 + (1*x + ((-1)*y + 0))
+        omega
+    · intro r member
+      simp only [signedInput, List.mem_cons, List.not_mem_nil, or_false] at member
+      rcases member with rfl | rfl | rfl <;> rfl
+
+run_cmd checkNativeProofAxioms `fromCheckedInvocation
+run_cmd checkNativeProofAxioms `fromActualWitness
+run_cmd checkNativeProofAxioms `fromActualDriver

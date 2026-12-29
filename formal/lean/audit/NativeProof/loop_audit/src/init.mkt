@@ -1,0 +1,105 @@
+use std::byte_fields::word;
+use std::bytes::append;
+use std::bytes::copy;
+use std::directory::names;
+use std::fs::read;
+use std::path::join;
+use std::sha256::hex;
+use std::source_text::section;
+use std::template::render_one;
+
+// The independent oracle encodes a transfer by its truth table.
+// 0 preserves the input, 1 kills it and 2 generates an initialized bit.
+fn apply(action: u8, bit: bool) -> bool {
+    action == 2 || (action == 0 && bit)
+}
+
+fn encode(lo: bool, hi: bool) -> Option<u8> {
+    if lo && !hi { return None; }
+    if lo != hi { return Some(0); }
+    if lo { return Some(2); }
+    Some(1)
+}
+
+pub fn transfers(a: u8, b: u8) -> Option<[u8;4]> {
+    if a > 2 || b > 2 { return None; }
+    let al = apply(a,false);
+    let ah = apply(a,true);
+    let bl = apply(b,false);
+    let bh = apply(b,true);
+    let seq = encode(apply(b,al),apply(b,ah))?;
+    let meet = encode(al && bl,ah && bh)?;
+    let pre = encode(false,ah && bh)?;
+    let keeps = if pre == 1 { 0u8 } else { 1u8 };
+    Some([seq,meet,pre,keeps])
+}
+
+fn digit(code: u8) -> u8 {
+    if code <= 9 { 48+code } else { 63 }
+}
+
+fn local(pair: u8, index: u8) -> u8 {
+    if index == 0 { pair % 3 } else { pair / 3 }
+}
+
+pub fn table() -> Option<Vec<u8>> {
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..9usize {
+        for j in 0usize..9usize {
+            for l in 0usize..2usize {
+                let a = i as u8;
+                let b = j as u8;
+                let k = l as u8;
+                let r = transfers(local(a,k),local(b,k))?;
+                let row = [digit(a),32,digit(b),32,digit(k),32,digit(r[0]),32,digit(r[1]),32,digit(r[2]),32,digit(r[3]),32,50,10];
+                let ok = append(&mut out,&row);
+                if !ok { return None; }
+            }
+        }
+    }
+    if out.len() != 2592 { return None; }
+    Some(out)
+}
+
+pub fn probe(mask: &[u8], pattern: &[u8]) -> Option<Vec<u8>> {
+    if mask.len() == 0 { return None; }
+    let methods = section(&mask,b"use std::collections::BTreeMap;",b"struct Round {")?;
+    render_one(&pattern,&methods)
+}
+
+fn bind(out: &mut Vec<u8>, folder: &[u8], list: &[u8], labels: bool) -> Option<()> uses alloc,fs {
+    let mut p = 0usize;
+    while p < list.len()
+        decreases list.len()-p
+    {
+        let name = word(&list,p)?;
+        let file = match join(&folder,&list[name.start..name.end]) { Ok(v) => v, Err(_) => { return None; }, };
+        let data = match read(&file,1048576) { Ok(v) => v, Err(_) => { return None; }, };
+        if labels {
+            let a = append(&mut out,&list[name.start..name.end]);
+            let b = append(&mut out,b"\x00");
+            if !a || !b { return None; }
+        }
+        let c = append(&mut out,&data);
+        let d = append(&mut out,b"\x00");
+        if !c || !d { return None; }
+        p = name.next;
+    }
+    Some(())
+}
+
+pub fn seal(root: &[u8], recording: &[u8], historical: bool) -> Option<[u8;64]> {
+    if root.len() == 0 { return None; }
+    let entries = match names(&recording,4) { Ok(v) => v, Err(_) => { return None; }, };
+    if entries.len() != 4 { return None; }
+    let mut out: Vec<u8> = vec_new();
+    let logs = bind(&mut out,&recording,b"Probe.lean axioms.txt probe.rs rows.txt",true);
+    logs?;
+    let units = bind(&mut out,&root,b"LoopInitialization.lean LoopCut.lean LoopCutSource.lean",false);
+    units?;
+    let readers = if historical { copy(b"loop_cut.py")? }
+        else { copy(b"loop_cut.sh lowering/loop_cut.json runner/src/listing.mkt runner/src/rust_source.mkt lowering/src/main.mkt loop_audit/src/init.mkt")? };
+    let tools = bind(&mut out,&root,&readers,false);
+    tools?;
+    Some(hex(&out))
+}

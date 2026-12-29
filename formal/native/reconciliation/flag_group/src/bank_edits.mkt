@@ -1,0 +1,92 @@
+use std::bytes::copy;
+use std::bytes::equal;
+use std::template::render_one;
+use std::source_text::replace_unique;
+use std::decimal::digits;
+use features::Bank;
+
+fn matches(reference: &[u8], code: &[u8]) -> bool uses alloc {
+    let names = b"zcbz3 zgsz3 zgaz3 zghz3 zuz3 zaliasshadowz3 zdomainshadowz3 ztypesshadowz3 case_ cleanup_ end_cleanup_ end_function_ end_block_exception_ finish_match_ for_start_ for_end_ loop_start_ loop_end_";
+    match std::c_tokens::numbered_bindings(&reference,&code,&names) {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+fn reject(reference: &[u8], code: &[u8], needle: &[u8], changed: &[u8]) -> Option<()> uses alloc {
+    if equal(&needle,&changed) { return None; }
+    let altered = replace_unique(&code,&needle,&changed)?;
+    if matches(&reference,&altered) { return None; }
+    Some(())
+}
+
+fn literal(i: usize) -> Option<Vec<u8>> uses alloc {
+    let n = digits(i as u64)?;
+    render_one(b"INT64_C(@0@)",&n)
+}
+
+fn indexed(b: &Bank, reference: &[u8], code: &[u8], init: bool) -> Option<()> uses alloc {
+    for j in 0usize..258usize {
+        let k = (j+1)%258;
+        let lhs = literal(j)?;
+        let rhs = literal(k)?;
+        reject(&reference,&code,&lhs,&rhs)?;
+        if init {
+            if j >= b.names.len() || k >= b.names.len() { return None; }
+            let a = render_one(b"z@0@_IMPLEMENTED);",&b.names[j])?;
+            let c = render_one(b"z@0@_IMPLEMENTED);",&b.names[k])?;
+            reject(&reference,&code,&a,&c)?;
+        }
+    }
+    Some(())
+}
+
+fn changed(b: &Bank, i: usize, reference: &[u8], code: &[u8]) -> Option<()> uses alloc {
+    if i < 168 {
+        if i >= b.slots.len() || b.slots[i] >= 258 { return None; }
+        let j = b.slots[i];
+        let k = (j+1)%258;
+        if j >= b.names.len() || k >= b.names.len() { return None; }
+        let a = render_one(b"z@0@",&b.names[j])?;
+        let c = render_one(b"z@0@",&b.names[k])?;
+        return reject(&reference,&code,&a,&c);
+    }
+    if i == 168 {
+        reject(&reference,&code,b"zHaveSME(",b"zHaveSME2(")?;
+        reject(&reference,&code,b"zCurrentSVL_read(",b"zCurrentNSVL_read(")?;
+        reject(&reference,&code,b"zPSTATE.zSM",b"zPSTATE.zT")?;
+        reject(&reference,&code,b"0b1",b"0b0")?;
+        return reject(&reference,&code,b"zCurrentNSVL_read(",b"zCurrentSVL_read(");
+    }
+    if i == 169 { return Some(()); }
+    if i == 170 || i == 171 { return indexed(&b,&reference,&code,i == 171); }
+    if i == 172 { return reject(&reference,&code,b"[m]",b"[m+1]"); }
+    if i == 173 { return reject(&reference,&code,b"==",b"!="); }
+    if i == 174 { return reject(&reference,&code,b"i++",b"i--"); }
+    if i == 175 { return reject(&reference,&code,b"INT64_C(259)",b"INT64_C(258)"); }
+    if i != 176 { return None; }
+    for j in 4usize..8usize {
+        let a = literal(j)?;
+        reject(&reference,&code,&a,b"INT64_C(8)")?;
+    }
+    Some(())
+}
+
+pub fn validate(doc: &[u8], bodies: &[u8], controls: bool) -> Option<Vec<u8>> {
+    let bank = features::bank(&doc)?;
+    let parts = std::json_object::index(&bodies,0)?;
+    if parts.keys.len() != 181 { return None; }
+    for i in 0usize..177usize {
+        let key = bank_code::key(&bank,i)?;
+        let expected = bank_code::template(&bank,i)?;
+        let at = std::json_object::get(&parts,&key)?;
+        let raw = std::json_value::string(&bodies,at)?;
+        if !matches(&expected,&raw) { return None; }
+        if controls { changed(&bank,i,&expected,&raw)?; }
+    }
+    let data = if controls {
+        copy(b"{\"ordinal\":258,\"index\":258,\"register\":258,\"wrapper\":168,\"clear\":4,\"alias\":1,\"read\":1,\"stride\":1,\"length\":1,\"length-selection\":5}")?
+    } else { copy(b"ok")? };
+    if data.len() < 2 { return None; }
+    Some(data)
+}

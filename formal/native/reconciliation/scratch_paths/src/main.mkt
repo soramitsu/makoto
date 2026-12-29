@@ -1,0 +1,339 @@
+// Replay the ordered statement fetches made by the two path readers.
+// Reaching a cell on one path gives no rights to its value on the next.
+use std::bytes::equal;
+use std::bytes::repeat;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::entry;
+use std::byte_pool::size;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::take;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::file_args::read_argument;
+use std::json::is_value;
+use std::json_object::index;
+use std::json_string::encode_ascii;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::sha256::hex;
+
+struct Routine {
+    cells: Pool,
+    borrowed: usize,
+    globals: usize,
+    statements: Vec<usize>,
+}
+
+struct Counts {
+    names: Pool,
+    totals: Vec<u64>,
+}
+
+struct Summary {
+    events: Counts,
+    aliases: Counts,
+    functions: Pool,
+    used: Pool,
+    path_data: Writer,
+}
+
+fn counters() -> Counts uses alloc {
+    Counts { names:pool(), totals:vec_new() }
+}
+
+fn count(out: &mut Counts, key: &[u8]) -> Option<()> uses alloc {
+    let id = intern(&mut out.names,&key)?;
+    if id == out.totals.len() {
+        let room = vec_try_reserve(&mut out.totals,1);
+        if !room { return None; }
+        vec_push(&mut out.totals,0u64);
+    }
+    if id >= out.totals.len() || out.totals[id] == u64::MAX { return None; }
+    out.totals[id] += 1;
+    Some(())
+}
+
+fn print_counts(out: &mut Writer, c: &Counts) -> Option<()> uses alloc {
+    put(&mut out,b"{");
+    for i in 0usize..c.totals.len() {
+        if i >= c.totals.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        let name = entry(&c.names,i)?;
+        let key = encode_ascii(&name)?;
+        put(&mut out,&key);
+        put(&mut out,b":");
+        number(&mut out,c.totals[i]);
+    }
+    put(&mut out,b"}");
+    Some(())
+}
+
+fn report(data: &mut Summary) -> Option<Vec<u8>> uses alloc {
+    let encoded = take(&mut data.path_data)?;
+    let hash = hex(&encoded);
+    let mut out = writer();
+    put(&mut out,b"{\"functions\":");
+    number(&mut out,size(&data.functions) as u64);
+    put(&mut out,b",\"distinct_cells\":");
+    number(&mut out,size(&data.used) as u64);
+    put(&mut out,b",\"counts\":");
+    print_counts(&mut out,&data.events)?;
+    put(&mut out,b",\"in_place\":");
+    print_counts(&mut out,&data.aliases)?;
+    put(&mut out,b",\"path_sha256\":\"");
+    put(&mut out,&hash);
+    put(&mut out,b"\"}\n");
+    finish(out)
+}
+
+fn cells(names: &mut Pool, doc: &[u8], pos: usize, tuples: bool) -> Option<()> uses alloc {
+    let dict = index(&doc,pos)?;
+    for i in 0usize..dict.keys.len() {
+        if i >= dict.keys.len() { return None; }
+        let a = dict.keys[i].start;
+        let b = dict.keys[i].end;
+        if a >= b || b > dict.names.len() { return None; }
+        let kind = string(&doc,dict.keys[i].value)?;
+        if tuples {
+            if !equal(&kind,b"A") && !equal(&kind,b"M") { return None; }
+        } else if !equal(&kind,b"I") && !equal(&kind,b"B") { return None; }
+        let n = size(&names);
+        let id = intern(&mut names,&dict.names[a..b])?;
+        if id != n { return None; }
+    }
+    Some(())
+}
+
+// Layout of cell IDs: borrowed arguments, tuple locals, static scratch.
+fn routine(doc: &[u8], row: &[usize]) -> Option<Routine> uses alloc {
+    if row.len() != 5 { return None; }
+    let mut names = pool();
+    cells(&mut names,&doc,row[1],false)?;
+    let borrowed = size(&names);
+    cells(&mut names,&doc,row[2],true)?;
+    let globals = size(&names);
+    cells(&mut names,&doc,row[3],false)?;
+    let statements = array_offsets(&doc,row[4])?;
+    Some(Routine { cells:names, borrowed:borrowed, globals:globals, statements:statements })
+}
+
+struct State {
+    flags: Vec<u8>,
+    target: Vec<u8>,
+    called: bool,
+}
+
+fn refuse(reason: &[u8]) -> Option<()> uses io {
+    eprint_bytes(&reason);
+    eprint_bytes(b"\n");
+    None
+}
+
+// Values of flags: 0 unavailable, 1 declared, 2 pending a write, 3 ready.
+// An assignment to a pending cell completes creation or reset.
+fn apply(body: &Routine, state: &mut State, summary: &mut Summary, op: &[u8], name: &[u8])
+    -> Option<()> uses alloc,io
+{
+    count(&mut summary.events,&op)?;
+    if equal(&op,b"in_place") {
+        return count(&mut summary.aliases,&name);
+    }
+    if equal(&op,b"enter") {
+        if state.called || name.len() == 0 || !equal(&state.target,&name) {
+            return refuse(b"incorrect nested execution call");
+        }
+        state.called = true;
+        return Some(());
+    }
+    if equal(&op,b"exception") { return refuse(b"reached exceptional scratch use"); }
+    let id = locate(&body.cells,&name)?;
+    if id >= state.flags.len() { return None; }
+    let prev = state.flags[id];
+    let local = id >= body.borrowed && id < body.globals;
+    if equal(&op,b"declare") {
+        if !local || prev != 0 { return refuse(b"unretired tuple declaration"); }
+        state.flags[id] = 1;
+    } else if equal(&op,b"create") {
+        if !local || prev != 1 { return refuse(b"duplicate CREATE"); }
+        state.flags[id] = 2;
+    } else if equal(&op,b"kill") {
+        if !local || prev != 3 { return refuse(b"unmatched tuple KILL"); }
+        state.flags[id] = 0;
+    } else if equal(&op,b"reset") {
+        if id < body.globals || prev == 2 { return refuse(b"bad reset"); }
+        state.flags[id] = 2;
+        let key = intern(&mut summary.used,&name)?;
+    } else if equal(&op,b"write") {
+        if id < body.borrowed { return refuse(b"write to borrowed cell"); }
+        if prev != 2 && prev != 3 { return refuse(b"no preceding reset or creation"); }
+        state.flags[id] = 3;
+    } else if equal(&op,b"read") {
+        if prev != 3 { return refuse(b"read before definition or after retirement"); }
+        if id < body.borrowed { count(&mut summary.events,b"borrowed_reads")?; }
+    } else if equal(&op,b"lend") {
+        if prev != 3 || id < body.globals { return refuse(b"unready managed argument"); }
+    } else { return None; }
+    Some(())
+}
+
+fn trace(body: &Routine, doc: &[u8], paths: &[u8], target: usize, fetched: usize, summary: &mut Summary)
+    -> Option<()> uses alloc,io
+{
+    let required = if is_value(&paths,target,b"null") { vec_new() } else {
+        let name = string(&paths,target)?;
+        if name.len() == 0 { return None; }
+        name
+    };
+    let mut flags = repeat(0,size(&body.cells))?;
+    for i in 0usize..body.borrowed {
+        if i >= flags.len() { return None; }
+        flags[i] = 3;
+    }
+    let mut state = State { flags:flags, target:required, called:false };
+    let order = array_offsets(&paths,fetched)?;
+    for j in 0usize..order.len() {
+        if j >= order.len() { return None; }
+        let raw = unsigned(&paths,order[j])?;
+        if raw >= body.statements.len() as u64 { return None; }
+        let pc = raw as usize;
+        if pc >= body.statements.len() { return None; }
+        let actions = array_offsets(&doc,body.statements[pc])?;
+        for k in 0usize..actions.len() {
+            if k >= actions.len() { return None; }
+            let row = array_offsets(&doc,actions[k])?;
+            if row.len() != 2 { return None; }
+            let op = string(&doc,row[0])?;
+            let name = string(&doc,row[1])?;
+            apply(&body,&mut state,&mut summary,&op,&name)?;
+        }
+    }
+    for n in 0usize..state.flags.len() {
+        if n >= state.flags.len() { return None; }
+        let flag = state.flags[n];
+        if flag == 1 || flag == 2 || (n >= body.borrowed && n < body.globals && flag != 0) {
+            return refuse(b"unfilled scratch or live local tuple");
+        }
+    }
+    if state.called != (state.target.len() > 0) { return refuse(b"incorrect nested execution call"); }
+    count(&mut summary.events,b"paths")
+}
+
+fn run(doc: &[u8], paths: &[u8]) -> Option<Summary> uses alloc,io {
+    let mut names = pool();
+    let mut routines: Vec<Routine> = vec_new();
+    let rows = array_offsets(&doc,0)?;
+    let reserved = vec_try_reserve(&mut routines,rows.len());
+    if !reserved { return None; }
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = array_offsets(&doc,rows[i])?;
+        if row.len() != 5 { return None; }
+        let name = string(&doc,row[0])?;
+        let id = intern(&mut names,&name)?;
+        if id != i { return None; }
+        let parsed = routine(&doc,&row)?;
+        if routines.len() >= vec_capacity(&routines) { return None; }
+        vec_push(&mut routines,parsed);
+    }
+    let mut summary = Summary {
+        events:counters(), aliases:counters(), functions:pool(), used:pool(), path_data:writer(),
+    };
+    let steps = array_offsets(&paths,0)?;
+    for i in 0usize..steps.len() {
+        if i >= steps.len() { return None; }
+        let row = array_offsets(&paths,steps[i])?;
+        if row.len() != 4 { return None; }
+        let name = string(&paths,row[0])?;
+        let id = locate(&names,&name)?;
+        if id >= routines.len() { return None; }
+        let key = intern(&mut summary.functions,&name)?;
+        trace(&routines[id],&doc,&paths,row[2],row[3],&mut summary)?;
+        put(&mut summary.path_data,b"[");
+        let label = encode_ascii(&name)?;
+        put(&mut summary.path_data,&label);
+        put(&mut summary.path_data,b",");
+        put_json(&mut summary.path_data,&paths,row[1])?;
+        put(&mut summary.path_data,b",");
+        put_json(&mut summary.path_data,&paths,row[3])?;
+        put(&mut summary.path_data,b"]\n");
+    }
+    Some(summary)
+}
+
+fn counted(c: &Counts, name: &[u8], expected: u64) -> bool {
+    match locate(&c.names,&name) {
+        Some(i) => i < c.totals.len() && c.totals[i] == expected,
+        None => false,
+    }
+}
+
+fn coverage(decoders: &mut Summary, executions: &mut Summary) -> Option<Vec<u8>> uses alloc,io {
+    for i in 0usize..size(&decoders.used) {
+        let name = entry(&decoders.used,i)?;
+        match locate(&executions.used,&name) {
+            Some(_) => { eprint_bytes(b"scratch shared with callee\n"); return None; },
+            None => {},
+        }
+    }
+    if !counted(&decoders.events,b"paths",971) || size(&executions.functions) != 35 ||
+        !counted(&executions.events,b"paths",1455) {
+        eprint_bytes(b"incomplete C branch inventory\n");
+        return None;
+    }
+    if !counted(&decoders.events,b"create",30) || !counted(&executions.events,b"create",152) {
+        eprint_bytes(b"tuple coverage\n");
+        return None;
+    }
+    if size(&executions.aliases.names) != 4 ||
+        !counted(&executions.aliases,b"zElem_set",2360) ||
+        !counted(&executions.aliases,b"add_int",7) ||
+        !counted(&executions.aliases,b"max_int",22) ||
+        !counted(&executions.aliases,b"not_bits",8) {
+        eprint_bytes(b"different in-place helpers\n");
+        return None;
+    }
+    let left = report(&mut decoders)?;
+    let right = report(&mut executions)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    put(&mut out,&left);
+    put(&mut out,b",");
+    put(&mut out,&right);
+    put(&mut out,b"]\n");
+    finish(out)
+}
+
+fn data(n: usize) -> Option<Vec<u8>> uses fs,env,alloc {
+    let raw = read_argument(n,67108864)?;
+    compact(&raw)
+}
+
+fn read() -> Option<Vec<u8>> uses fs,env,alloc,io {
+    let mut mode = [0u8;16];
+    let n = os_arg(1,&mut mode);
+    if n < 1 { return None; }
+    let all = equal(&mode[0..n as usize],b"coverage");
+    if !all && !equal(&mode[0..n as usize],b"trace") { return None; }
+    let doc = data(2)?;
+    let paths = data(3)?;
+    let mut sites = run(&doc,&paths)?;
+    if !all { return report(&mut sites); }
+    let calls = data(4)?;
+    let mut executed = run(&doc,&calls)?;
+    coverage(&mut sites,&mut executed)
+}
+
+fn main() -> u8 uses fs,env,alloc,io {
+    match read() {
+        Some(output) => { print_bytes(&output); 0 },
+        None => { eprint_bytes(b"invalid scratch history\n"); 1 },
+    }
+}

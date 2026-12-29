@@ -103,7 +103,7 @@ checks need no receipt packet or Lean installation.
 sh formal/lean/audit/S1/loan_cases/check.sh
 ```
 
-The shared Python 3.12 host regenerates the proof sources with Makoto
+The shared Bash host regenerates the proof sources with Makoto
 and checks the pinned archive without running Lean. Set `caller` to
 the directory containing this report.
 
@@ -113,7 +113,7 @@ sail="$root/qualification-sail-20261221"
 dispatch="$root/qualification-dispatch-20261221"
 prior="$root/qualification-retry-20261221"
 check_caller() {
-  python3.12 -OBS formal/lean/audit/S1/loan_loops_receipt.py --stage caller \
+  bash formal/lean/audit/S1/loan_loops_receipt.sh --stage caller \
     --bundle "$sail/s1" --dispatch "$dispatch/s1" \
     --loops "$prior/recognized-loops" --release "$prior/recognized-release" \
     --combined "$prior/recognized-combined" --step "$prior/recognized-step" "$@"

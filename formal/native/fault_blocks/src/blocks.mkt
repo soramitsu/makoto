@@ -1,0 +1,363 @@
+use std::bytes::equal;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::json_string::encode;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::length;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::put_json;
+use std::byte_writer::decimal_words_le;
+use std::byte_writer::finish;
+use std::little_endian::load32;
+use std::decimal::digits;
+use control::Traffic;
+use catalog::Catalog;
+
+fn at(d: &[u8], row: usize, i: usize) -> Option<u64> uses alloc {
+    unsigned(&d,item(&d,row,i))
+}
+
+fn address(image: &[u8], d: &[u8], key: &[u8], binding: bool) -> Option<u64> uses alloc {
+    let table = if binding { field(&d,0,b"patches") } else { field(&d,0,b"symbols") };
+    let rows = array_offsets(&d,table)?;
+    let mut found = 0u64;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let r = rows[i];
+        if binding && (count(&d,r)? != 5 || at(&d,r,3)? != 1 || at(&d,r,4)? != 0) { continue; }
+        let a = at(&d,r,if binding { 1 } else { 0 })? as usize;
+        let b = at(&d,r,if binding { 2 } else { 1 })? as usize;
+        if b < a || b > image.len() { return None; }
+        if equal(&image[a..b],&key) {
+            if found != 0 { return None; }
+            found = at(&d,r,if binding { 0 } else { 2 })?;
+            if found == 0 { return None; }
+        }
+    }
+    if found == 0 { return None; }
+    Some(found)
+}
+
+fn named(image: &[u8], pos: usize, key: &[u8]) -> bool {
+    if pos > image.len() || image.len()-pos <= key.len() { return false; }
+    image[pos+key.len()] == 0 && equal(&image[pos..pos+key.len()],&key)
+}
+
+fn constants(image: &[u8], d: &[u8]) -> Option<[u64;3]> uses alloc {
+    let rows = array_offsets(&d,field(&d,0,b"sections"))?;
+    let segs = array_offsets(&d,field(&d,0,b"segments"))?;
+    let mut found = [0u64;3];
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let r = rows[i];
+        if !named(&image,at(&d,r,1)? as usize,b"__cstring") { continue; }
+        let seg = at(&d,r,0)? as usize;
+        if seg >= segs.len() { return None; }
+        if !named(&image,at(&d,segs[seg],0)? as usize,b"__TEXT") { continue; }
+        if found[1] != 0 || at(&d,r,5)? != 1 { return None; }
+        found = [at(&d,r,2)?,at(&d,r,3)?,at(&d,r,4)?];
+        if found[1] == 0 { return None; }
+    }
+    if found[1] == 0 { return None; }
+    Some(found)
+}
+
+struct Routine {
+    key: Vec<u8>,
+    fid: usize,
+    pc: u64,
+    file: usize,
+    size: usize,
+    private: bool,
+}
+
+fn routine(image: &[u8], d: &[u8], r: usize, fid: usize, key: Vec<u8>, private: bool) -> Option<Routine> uses alloc {
+    let n = if private { 0usize } else { 1usize };
+    let pc = at(&d,r,n)?;
+    let file = at(&d,r,n+1)? as usize;
+    let size = at(&d,r,n+2)? as usize;
+    if pc > 0xffffffff || pc%4 != 0 || size%4 != 0 || size == 0 || size > 67108864 { return None; }
+    if file > image.len() || size > image.len()-file { return None; }
+    Some(Routine { key:key,fid:fid,pc:pc,file:file,size:size,private:private })
+}
+
+fn private_formatter(image: &[u8], layout: &[u8], entry: &Routine) -> Option<Routine> uses alloc {
+    let id = digits(entry.fid as u64)?;
+    let key = concat(b"_mk_reuse_fn",&id)?;
+    let helper = address(&image,&layout,&key,false)?;
+    if entry.size > 67108864 || entry.pc > 0xffffffff { return None; }
+    let mut calls = false;
+    for i in 0usize..entry.size/4 {
+        if i > 16777216 { return None; }
+        let off = 4*i;
+        if entry.file > image.len() || off > image.len()-entry.file { return None; }
+        let pos = entry.file+off;
+        if pos > image.len() || image.len()-pos < 4 { return None; }
+        let word = load32(&image,pos);
+        if (word>>26) == 37 && control::target(entry.pc+off as u64,word)? == helper {
+            calls = true;
+        }
+    }
+    if !calls { return None; }
+    let rows = array_offsets(&layout,field(&layout,0,b"functions"))?;
+    for j in 0usize..rows.len() {
+        if j >= rows.len() { return None; }
+        if at(&layout,rows[j],0)? == helper {
+            let label = copy(b"private literal::format")?;
+            return routine(&image,&layout,rows[j],entry.fid,label,true);
+        }
+    }
+    None
+}
+
+fn entries(image: &[u8], layout: &[u8], ranges: &[u8], shapes: &[u8]) -> Option<Vec<Routine>> uses alloc {
+    let rows = array_offsets(&ranges,0)?;
+    let hashes = array_offsets(&shapes,0)?;
+    let mut found: Vec<Routine> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let r = rows[i];
+        let fid = at(&ranges,r,0)? as usize;
+        if fid >= hashes.len() { return None; }
+        let key = string(&shapes,item(&shapes,hashes[fid],0))?;
+        let formatter = equal(&key,b"literal::format");
+        let entry = routine(&image,&ranges,r,fid,key,false)?;
+        for j in 0usize..found.len() {
+            if j >= found.len() || found[j].pc == entry.pc || equal(&found[j].key,&entry.key) { return None; }
+        }
+        let ok = vec_try_reserve(&mut found,1);
+        if !ok { return None; }
+        let previous = found.len();
+        vec_push(&mut found,entry);
+        if formatter {
+            if previous >= found.len() { return None; }
+            let private = private_formatter(&image,&layout,&found[previous])?;
+            let more = vec_try_reserve(&mut found,1);
+            if !more { return None; }
+            vec_push(&mut found,private);
+        }
+    }
+    Some(found)
+}
+
+fn symbols(image: &[u8], layout: &[u8], linkage: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let imports = array_offsets(&linkage,field(&linkage,0,b"imports"))?;
+    let mut out = writer();
+    put(&mut out,b"{\"_mk_crc64_xz_copy\":");
+    number(&mut out,address(&image,&layout,b"_mk_crc64_xz_copy",false)?);
+    for i in 0usize..imports.len() {
+        if i >= imports.len() { return None; }
+        put(&mut out,b",");
+        put_json(&mut out,&linkage,item(&linkage,imports[i],1))?;
+        put(&mut out,b":");
+        number(&mut out,at(&linkage,imports[i],0)?);
+    }
+    put(&mut out,b"}");
+    finish(out)
+}
+
+struct Block {
+    start: u64,
+    pc: u64,
+    ident: usize,
+    status: u64,
+    offset: usize,
+    size: usize,
+    address: u64,
+    code: usize,
+}
+
+fn block(image: &[u8], write: [u64;3], cstr: [u64;3], functions: &[Routine], table: &Catalog) -> Option<Block>
+    uses alloc,io {
+    if write[1] < 28 || write[1] > 0xffffffff || write[2] < 28 { return None; }
+    let pc = write[1]-28;
+    let code = write[2] as usize-28;
+    if code > image.len() || image.len()-code < 40 { return None; }
+    let adrp = load32(&image,code+12);
+    let add = load32(&image,code+16);
+    let size = ((load32(&image,code+24)>>5) & 65535) as usize;
+    let bits = ((adrp/32)%524288)*4 + (adrp/536870912)%4;
+    let page = std::bit_fields::relative((pc+12) & 0xfffffffffffff000,bits as u64,21,12)?;
+    if page > 0xffffffff { return None; }
+    let address = page+((add>>10) & 4095) as u64;
+    if address < cstr[0] { return None; }
+    let delta = address-cstr[0];
+    if delta > cstr[1] || size as u64 > cstr[1]-delta || cstr[2] > image.len() as u64 { return None; }
+    if delta as usize > image.len()-cstr[2] as usize { return None; }
+    let offset = cstr[2] as usize+delta as usize;
+    if offset > image.len() || size > image.len()-offset || size == 0 { return None; }
+    for i in 0usize..functions.len() {
+        if i >= functions.len() { return None; }
+        if functions[i].pc == write[0] {
+            let pair = catalog::lookup(&table,functions[i].fid,&image[offset..offset+size])?;
+            return Some(Block { start:write[0],pc:pc,ident:pair[0],status:pair[1] as u64,
+                                offset:offset,size:size,address:address,code:code });
+        }
+    }
+    None
+}
+
+fn emit_block(out: &mut Writer, lean: &mut Writer, image: &[u8], cert: &[u8], b: &Block,
+              stderr: u64, fwrite: u64, exit: u64) -> Option<()> uses alloc {
+    if b.code > image.len() || image.len()-b.code < 40 || b.size == 0
+        || b.offset > image.len() || b.size > image.len()-b.offset { return None; }
+    let stop = b.offset+b.size;
+    if stop <= b.offset || stop > image.len() || image[stop-1] != 10 { return None; }
+    let text = encode(&image[b.offset..stop-1])?;
+    put(&mut out,b"{\"address\":");
+    number(&mut out,b.pc);
+    put(&mut out,b",\"site\":");
+    put_json(&mut out,&cert,b.ident)?;
+    put(&mut out,b",\"message\":");
+    put(&mut out,&text);
+    put(&mut out,b",\"status\":");
+    number(&mut out,b.status);
+    put(&mut out,b"}");
+    put(&mut lean,b"theorem block");
+    number(&mut lean,b.pc);
+    put(&mut lean,b" : decode ");
+    number(&mut lean,b.pc);
+    put(&mut lean,b" ");
+    decimal_words_le(&mut lean,&image[b.code..b.code+40],true);
+    put(&mut lean,b" = some ⟨");
+    number(&mut lean,stderr);
+    put(&mut lean,b", ");
+    number(&mut lean,b.address);
+    put(&mut lean,b", ");
+    number(&mut lean,b.size as u64);
+    put(&mut lean,b", ");
+    number(&mut lean,fwrite);
+    put(&mut lean,b", ");
+    number(&mut lean,b.status);
+    put(&mut lean,b", ");
+    number(&mut lean,exit);
+    put(&mut lean,b"⟩ := by decide +kernel\n");
+    Some(())
+}
+
+fn table(out: &mut Writer, t: &Traffic, name: &[u8], add: u64) -> Option<()> uses alloc {
+    put(&mut out,b"def ");
+    put(&mut out,&name);
+    put(&mut out,b" : List Nat := [");
+    for i in 0usize..t.writes.len() {
+        if i >= t.writes.len() || t.writes[i][1] > 0xffffffff || add > 8 { return None; }
+        if i > 0 { put(&mut out,b", "); }
+        number(&mut out,t.writes[i][1]+add);
+    }
+    put(&mut out,b"]\n");
+    Some(())
+}
+
+fn emit_functions(out: &mut Writer, image: &[u8], cert: &[u8], functions: &[Routine], blocks: &[Block], shapes: &[u8])
+    -> Option<()> uses alloc,fs {
+    let hashes = array_offsets(&shapes,0)?;
+    let mut raw = writer();
+    let mut prefix = writer();
+    let mut target = 0u64;
+    put(&mut out,b",\"functions\":{");
+    for i in 0usize..functions.len() {
+        if i >= functions.len() { return None; }
+        if functions[i].file > image.len() || functions[i].size > image.len()-functions[i].file || functions[i].fid >= hashes.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        let label = encode(&functions[i].key)?;
+        put(&mut out,&label);
+        put(&mut out,b":[");
+        number(&mut out,functions[i].pc);
+        put(&mut out,b",");
+        number(&mut out,functions[i].fid as u64);
+        put(&mut out,b",");
+        if functions[i].private { put(&mut out,b"null"); }
+        else { put_json(&mut out,&shapes,item(&shapes,hashes[functions[i].fid],2))?; }
+        put(&mut out,b",");
+        number(&mut out,length(&raw)? as u64);
+        put(&mut out,b",");
+        number(&mut out,functions[i].size as u64);
+        put(&mut out,b",[");
+        let mut first = true;
+        for j in 0usize..blocks.len() {
+            if j >= blocks.len() { return None; }
+            if blocks[j].start != functions[i].pc { continue; }
+            if !first { put(&mut out,b","); }
+            first = false;
+            put(&mut out,b"[");
+            put_json(&mut out,&cert,blocks[j].ident)?;
+            put(&mut out,b",");
+            number(&mut out,blocks[j].pc);
+            put(&mut out,b"]");
+        }
+        put(&mut out,b"]]");
+        put(&mut raw,&image[functions[i].file..functions[i].file+functions[i].size]);
+        if equal(&functions[i].key,b"payload::get_prefix") {
+            put(&mut prefix,b"{\"base\":");
+            number(&mut prefix,functions[i].pc);
+            put(&mut prefix,b",\"code\":");
+            decimal_words_le(&mut prefix,&image[functions[i].file..functions[i].file+functions[i].size],false);
+        }
+        if equal(&functions[i].key,b"payload::read_word") { target = functions[i].pc; }
+    }
+    if length(&prefix)? == 0 || target == 0 { return None; }
+    put(&mut prefix,b",\"target\":");
+    number(&mut prefix,target);
+    put(&mut prefix,b"}");
+    let packet = finish(prefix)?;
+    let code = finish(raw)?;
+    put(&mut out,b"}");
+    match std::fs::write_new(b"raw",&code) { Ok(_) => {}, Err(_) => { return None; }, }
+    match std::fs::write_new(b"prefix",&packet) { Ok(_) => {}, Err(_) => { return None; }, }
+    Some(())
+}
+
+pub fn observe(raw: &[u8], core: &[u8], cert: &[u8], image: &[u8], layout: &[u8], linkage: &[u8],
+               ranges: &[u8], shapes: &[u8]) -> Option<Vec<u8>> {
+    if image.len() == 0 || raw.len() == 0 { return None; }
+    let records = catalog::build(&raw,&core,&cert)?;
+    let transfers = control::scan(&image,&layout,&linkage)?;
+    let functions = entries(&image,&layout,&ranges,&shapes)?;
+    let stderr = address(&image,&layout,b"___stderrp",true)?;
+    let syms = symbols(&image,&layout,&linkage)?;
+    let fwrite = unsigned(&syms,field(&syms,0,b"_fwrite"))?;
+    let exit = unsigned(&syms,field(&syms,0,b"_exit"))?;
+    let cstr = constants(&image,&layout)?;
+    let mut blocks: Vec<Block> = vec_new();
+    let mut out = writer();
+    let mut lean = writer();
+    put(&mut out,b"{\"symbols\":");
+    put(&mut out,&syms);
+    put(&mut out,b",\"blocks\":[");
+    for i in 0usize..transfers.writes.len() {
+        if i >= transfers.writes.len() { return None; }
+        let b = block(&image,transfers.writes[i],cstr,&functions,&records)?;
+        if i > 0 { put(&mut out,b","); }
+        emit_block(&mut out,&mut lean,&image,&cert,&b,stderr,fwrite,exit)?;
+        let ok = vec_try_reserve(&mut blocks,1);
+        if !ok { return None; }
+        vec_push(&mut blocks,b);
+    }
+    put(&mut out,b"]");
+    table(&mut lean,&transfers,b"writes",0)?;
+    table(&mut lean,&transfers,b"statuses",4)?;
+    table(&mut lean,&transfers,b"exits",8)?;
+    let source = finish(lean)?;
+    let mut edges = writer();
+    put(&mut edges,b"[");
+    for j in 0usize..transfers.count {
+        if j >= transfers.incoming.len() { return None; }
+        if j > 0 { put(&mut edges,b","); }
+        number(&mut edges,transfers.incoming[j]);
+    }
+    put(&mut edges,b"]");
+    let incoming = finish(edges)?;
+    emit_functions(&mut out,&image,&cert,&functions,&blocks,&shapes)?;
+    put(&mut out,b"}");
+    match std::fs::write_new(b"incoming",&incoming) { Ok(_) => {}, Err(_) => { return None; }, }
+    match std::fs::write_new(b"blocks.lean",&source) { Ok(_) => {}, Err(_) => { return None; }, }
+    finish(out)
+}

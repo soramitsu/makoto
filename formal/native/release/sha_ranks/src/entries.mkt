@@ -1,0 +1,223 @@
+use common::number_at;
+use common::digest;
+use common::words;
+use finalize::rank_entry;
+use finalize::raw_array;
+use std::bit_fields::relative;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::decimal::digits;
+use std::hex::is_lowercase;
+use std::json::field;
+use std::json::is_value;
+use std::json_string::encode;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::boolean;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::little_endian::load32;
+use std::template::render;
+use std::template::render_one;
+
+
+fn inventory(name: &[u8]) -> Option<usize> {
+    if equal(&name,b"sha2::update") { return Some(0); }
+    if equal(&name,b"sha512::update") { return Some(1); }
+    if equal(&name,b"sha2::digest") { return Some(2); }
+    if equal(&name,b"sha2::digest224") { return Some(3); }
+    if equal(&name,b"sha256::schema_hash") { return Some(4); }
+    if equal(&name,b"sha512::update_prefix") { return Some(5); }
+    if equal(&name,b"sha512::digest") { return Some(6); }
+    None
+}
+
+struct Phase {
+    guard: usize, start: usize, leave: usize, zero: usize, changed: u64,
+}
+
+// Search the six words before the SUBS/B.EQ pair for a unique CBZ to
+// the phase exit. A saved counter requires its earlier register copy.
+fn phase(code: &[u8], pc: u64, first: u64, exit: u64) -> Option<Phase> {
+    if pc > u64::MAX-16384 || code.len() > 16384 || code.len()%4 != 0 || pc%4 != 0 { return None; }
+    if first < pc+32 || first%4 != 0 || exit <= first || exit%4 != 0 || exit >= pc+(code.len() as u64) { return None; }
+    let start = ((first-pc-8)/4) as usize;
+    let leave = ((exit-pc)/4) as usize;
+    if start < 6 || start > 4096 || start*4 > code.len() { return None; }
+    let mut guard = start;
+    for i in start-6..start {
+        if i >= 4096 || i*4+4 > code.len() { return None; }
+        let w = load32(&code,i*4) as u64;
+        if w >> 24 == 0xb4 && relative(pc+(i as u64)*4,(w >> 5)&524287,19,2)? == exit {
+            if guard != start { return None; }
+            guard = i;
+        }
+    }
+    if guard >= start || guard >= 4096 || 4*guard+4 > code.len() { return None; }
+    let tested = (load32(&code,guard*4) as u64)&31;
+    let copied = ((load32(&code,start*4-8) as u64) >> 16)&31;
+    let mut zero = 1usize;
+    if tested != copied {
+        let saved = 0xaa0003e0 | (tested << 16) | copied;
+        let mut found = guard;
+        for i in 0usize..guard {
+            if i >= 4096 || i*4+4 > code.len() { return None; }
+            if load32(&code,i*4) as u64 == saved {
+                if found != guard { return None; }
+                found = i;
+            }
+        }
+        if found >= guard || guard > 4096 { return None; }
+        zero = 1+guard-found;
+        guard = found;
+    }
+    if guard >= start || guard >= 4096 || start > 4096 || guard*4+4 > code.len() { return None; }
+    let changed = (load32(&code,guard*4) as u64)^16777216;
+    Some(Phase {guard:guard,start:start,leave:leave,zero:zero,changed:changed})
+}
+
+// The typed finalizer must accept all four algorithm tags with the
+// original symbolic output capacity.
+fn typed_call(domains: &[u8], target: u64, image: &[u8]) -> Option<u64> uses alloc {
+    let d = compact(&domains)?;
+    let hash = string(&d,field(&d,0,b"image_sha256"))?;
+    if !equal(&hash,&image) { return None; }
+    let rows = array_offsets(&d,field(&d,0,b"sites"))?;
+    let mut pc = u64::MAX;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        if !is_value(&d,field(&d,row,b"caller"),b"\"sha512::digest\"")
+            || !is_value(&d,field(&d,row,b"callee"),b"\"sha512::finalize\"") { continue; }
+        if pc != u64::MAX || number_at(&d,row,b"target")? != target { return None; }
+        pc = number_at(&d,row,b"pc")?;
+        let cases = array_offsets(&d,field(&d,row,b"domains"))?;
+        let mut covered = [false;4];
+        for j in 0usize..cases.len() {
+            if j >= cases.len() { return None; }
+            let tag = number_at(&d,cases[j],b"tag")?;
+            if tag >= 4 { return None; }
+            if is_value(&d,field(&d,cases[j],b"output_capacity"),b"\"cap\"") {
+                covered[tag as usize] = true;
+            }
+        }
+        for j in 0usize..4 { if !covered[j] { return None; } }
+    }
+    if pc == u64::MAX { return None; }
+    Some(pc)
+}
+
+fn text_array(d: &[u8], key: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let values = array_offsets(&d,field(&d,0,&key))?;
+    let mut out = writer();
+    for i in 0usize..values.len() {
+        if i >= values.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        number(&mut out,unsigned(&d,values[i])?);
+    }
+    finish(out)
+}
+
+fn emit(d: &[u8], row: usize, body: &[u8], compressor: &[u8], typed: u64, template: &[u8],
+        details: &[u8], source: &mut Writer, report: &mut Writer) -> Option<usize> uses alloc {
+    let pc = number_at(&d,row,b"pc")?;
+    let site = field(&d,row,b"site");
+    let name = string(&d,field(&d,site,b"caller"))?;
+    let slot = inventory(&name)?;
+    if !is_value(&d,field(&d,site,b"mode"),b"\"countdown\"") { return None; }
+    let first = number_at(&d,site,b"byte_phase_entry_pc")?;
+    let exit = number_at(&d,site,b"exit_pc")?;
+    let bl = number_at(&d,site,b"compressor_pc")?;
+    let target = number_at(&d,site,b"compressor")?;
+    let reg = number_at(&d,site,b"counter_register")?;
+    let cost = number_at(&d,site,b"callee_instructions")?;
+    let wide = slot == 1 || slot == 5 || slot == 6;
+    let callee = string(&d,field(&d,site,b"callee_name"))?;
+    if wide && !equal(&callee,b"sha512::compress") { return None; }
+    if !wide && !equal(&callee,b"sha2::compress") { return None; }
+    let module = if wide { copy(b"CompressorSha512")? } else { copy(b"CompressorSha2")? };
+    let p = phase(&body,pc,first,exit)?;
+    if first < 8 || bl < first || bl >= exit || bl%4 != 0 || cost == u64::MAX { return None; }
+    if p.start > 4096 || p.guard >= p.start || body.len() > 16384 || pc > u64::MAX-16384 { return None; }
+    let head = (p.start-p.guard) as u64;
+    let guard = pc+4*(p.guard as u64);
+    let ranked = rank_entry(&d,&body,pc,p.guard,p.leave,head,cost)?;
+    if (slot == 6 && ranked.call != typed) { return None; }
+    let args = [digits(pc)?,raw_array(&body)?,digits(p.guard as u64)?,digits(p.start as u64)?,
+                digits(p.leave as u64)?,digits(first-8)?,digits(guard)?,digits(first)?,digits(exit)?,digits(reg)?,
+                digits(head)?,digits(p.changed)?,digits(target)?,module,words(&compressor,compressor.len(),0)?,
+                digits(pc+(body.len() as u64))?,digits(p.zero as u64)?,digits((bl-(first-8))/4)?,
+                copy(&ranked.budget)?,digits(cost+1)?,copy(&ranked.lines)?,copy(&ranked.bound)?];
+    let section = render(&template,&args)?;
+    put(&mut source,&section);
+    let call = if slot == 6 {
+        let address = digits(typed)?;
+        render_one(b",\"typed_finalizer_call\":@0@",&address)?
+    } else { copy(b"")? };
+    let facts = [name,digits(pc)?,copy(&ranked.bound)?,digits(guard)?,digits(exit)?,digits(bl)?,
+                 digits(head)?,digits(cost+1)?,copy(&ranked.nonphase)?,call];
+    let result_row = render(&details,&facts)?;
+    put(&mut report,&result_row);
+    Some(slot)
+}
+
+pub fn entries(d: &[u8], code: &[u8], model: &[u8], template: &[u8], receipt: &[u8],
+               details: &[u8], extra: &[u8], wide: bool) -> Option<Vec<u8>> {
+    if code.len() == 0 || code.len() > 67108864 { return None; }
+    let image = string(&d,field(&d,0,b"image_sha256"))?;
+    if image.len() != 64 || !is_lowercase(&image) { return None; }
+    let finalizer = field(&d,0,b"finalizer");
+    let final_image = string(&d,field(&d,finalizer,b"image_sha256"))?;
+    if !equal(&final_image,&image) { return None; }
+    let entry = field(&d,finalizer,b"entry");
+    if wide && !is_value(&d,entry,b"\"sha512::finalize\"") { return None; }
+    if !wide && !is_value(&d,entry,b"\"sha2::finalize\"") { return None; }
+    let target = number_at(&d,finalizer,b"pc")?;
+    let cost = number_at(&d,finalizer,b"complete_instruction_bound")?;
+    let size = number_at(&d,0,b"final_size")? as usize;
+    if size == 0 || size > code.len() { return None; }
+    let typed = if wide { typed_call(&extra,target,&image)? } else { u64::MAX };
+    let units = array_offsets(&d,field(&d,0,b"units"))?;
+    let prefix = boolean(&d,field(&d,0,b"prefix"))?;
+    let count = if wide { 1usize } else if prefix { 6usize } else { 5usize };
+    if units.len() != count || units.len() == 0 { return None; }
+    let intro = if wide { digits(number_at(&d,units[0],b"pc")?)? } else { copy(&extra)? };
+    let mut source = writer();
+    let mut records = writer();
+    let mut at = size;
+    let mut seen = [false;7];
+    for i in 0usize..units.len() {
+        if i >= units.len() { return None; }
+        let row = units[i];
+        let n = number_at(&d,row,b"size")?;
+        let m = number_at(&d,row,b"compressor_size")?;
+        if n > 16384 || m > 1048576 || at > 67108864 { return None; }
+        let mid = at+(n as usize);
+        let stop = mid+(m as usize);
+        if mid < at || stop < mid || stop > code.len() { return None; }
+        if i > 0 { put(&mut records,b","); }
+        let slot = emit(&d,row,&code[at..mid],&code[mid..stop],typed,&template,&details,&mut source,&mut records)?;
+        if slot >= 7 || seen[slot] || (wide && slot != 6) || (!wide && slot >= count) { return None; }
+        seen[slot] = true;
+        at = stop;
+    }
+    if at != code.len() || size > code.len() { return None; }
+    let args = [intro,digits(target)?,text_array(&d,b"imports")?,text_array(&d,b"stops")?,
+                text_array(&d,b"probes")?,digits(cost)?,raw_array(&code[0..size])?,finish(source)?];
+    let text = render(&model,&args)?;
+    let facts = [image,finish(records)?,digest(&text)?,if wide { digest(&extra)? } else { copy(b"")? }];
+    let report = if wide { render(&receipt,&facts)? } else { render(&receipt,&facts[0..3])? };
+    let mut out = writer();
+    let quoted = encode(&text)?;
+    put(&mut out,b"[");
+    put(&mut out,&quoted);
+    put(&mut out,b",");
+    put(&mut out,&report);
+    put(&mut out,b"]");
+    finish(out)
+}

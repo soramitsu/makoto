@@ -1,0 +1,313 @@
+mod trial;
+use trial::Shape;
+use std::byte_fields::line;
+use std::byte_fields::column;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::json::field;
+use std::json::is_value;
+use std::json_object::checked;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::source_text::unique;
+
+// Observe HostOp::ALL from the same Rust source as the production audit.
+fn observer(source: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if !unique(&source,b"    let records: Vec<_> = HostOp::ALL")
+        || !unique(&source,b"    let src = fs::read(dir.join(") { return None; }
+    let fragment = std::source_text::section(&source,b"    let records: Vec<_> = HostOp::ALL",
+        b"    let src = fs::read(dir.join(")?;
+    let mut out = writer();
+    put(&mut out,b"use makoto_core::HostOp;\nuse serde_json::json;\nuse std::{env,fs,path::PathBuf};\n");
+    put(&mut out,b"fn main() {\n    let out = PathBuf::from(env::args_os().nth(1).unwrap());\n");
+    put(&mut out,&fragment);
+    put(&mut out,b"}\n");
+    finish(out)
+}
+
+fn row(doc: &[u8], p: usize, text: &[u8]) -> Option<Shape> uses alloc {
+    let tag = string(&doc,field(&doc,p,b"variant"))?;
+    let name = string(&doc,field(&doc,p,b"name"))?;
+    let first = column(&text,0,9)?;
+    let second = column(&text,1,9)?;
+    let last = column(&text,2,9)?;
+    if last.end != text.len() || name.len() == 0 || tag.len() == 0 ||
+        second.start == second.end || last.start == last.end ||
+        !equal(&tag,&text[first.start..first.end]) { return None; }
+    let status = copy(&text[second.start..second.end])?;
+    let window = copy(&text[last.start..last.end])?;
+    Some(Shape { tag:tag, name:name, status:status, window:window })
+}
+
+fn table(data: &[u8], shapes: &[u8]) -> Option<Vec<Shape>> uses alloc {
+    let doc = checked(&data)?;
+    let rows = array_offsets(&doc,0)?;
+    let mut items: Vec<Shape> = vec_new();
+    let mut pos = 0usize;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let s = line(&shapes,pos)?;
+        let op = row(&doc,rows[i],&shapes[s.start..s.end])?;
+        for j in 0usize..items.len() {
+            if j >= items.len() || equal(&items[j].tag,&op.tag) || equal(&items[j].name,&op.name) { return None; }
+        }
+        let room = vec_try_reserve(&mut items,1);
+        if !room { return None; }
+        vec_push(&mut items,op);
+        pos = s.next;
+    }
+    if pos != shapes.len() || items.len() == 0 { return None; }
+    Some(items)
+}
+
+fn host(doc: &[u8], f: usize, shapes: &[Shape]) -> Option<usize> uses alloc {
+    let intrinsic = field(&doc,f,b"intrinsic");
+    if intrinsic >= doc.len() { return None; }
+    let h = field(&doc,intrinsic,b"Host");
+    if h >= doc.len() { return Some(shapes.len()); }
+    let tag = string(&doc,h)?;
+    for i in 0usize..shapes.len() {
+        if equal(&tag,&shapes[i].tag) { return Some(i); }
+    }
+    None
+}
+
+struct Totals {
+    declarations: u64,
+    calls: u64,
+    seen: Vec<bool>,
+    out: Writer,
+}
+
+fn prefix(out: &mut Writer, name: &[u8], kind: &[u8], caller: usize, site: u64, callee: u64) uses alloc {
+    put(&mut out,&name);
+    put(&mut out,&kind);
+    number(&mut out,caller as u64);
+    put(&mut out,b" ");
+    number(&mut out,site);
+    put(&mut out,b" ");
+    number(&mut out,callee);
+    put(&mut out,b" ");
+}
+
+// Reverse pushes keep both sides of a branch and each arm in Core order.
+fn push_block(todo: &mut Vec<usize>, d: &[u8], p: usize) -> Option<()> uses alloc {
+    let statements = array_offsets(&d,p)?;
+    for i in 0usize..statements.len() {
+        if i >= statements.len() { return None; }
+        let at = statements[statements.len()-1-i];
+        let room = vec_try_reserve(&mut todo,1);
+        if !room { return None; }
+        vec_push(&mut todo,at);
+    }
+    Some(())
+}
+
+fn branches(todo: &mut Vec<usize>, d: &[u8], kind: usize) -> Option<()> uses alloc {
+    let branch = field(&d,kind,b"If");
+    if branch < d.len() {
+        push_block(&mut todo,&d,field(&d,branch,b"else_block"))?;
+        return push_block(&mut todo,&d,field(&d,branch,b"then_block"));
+    }
+    let cycle = field(&d,kind,b"While");
+    if cycle < d.len() {
+        push_block(&mut todo,&d,field(&d,cycle,b"body"))?;
+        return push_block(&mut todo,&d,field(&d,cycle,b"head"));
+    }
+    let switch = field(&d,kind,b"Switch");
+    if switch < d.len() {
+        let arms = array_offsets(&d,field(&d,switch,b"arms"))?;
+        for i in 0usize..arms.len() {
+            if i >= arms.len() { return None; }
+            let arm = arms[arms.len()-1-i];
+            push_block(&mut todo,&d,field(&d,arm,b"body"))?;
+        }
+    }
+    Some(())
+}
+
+fn walk(t: &mut Totals, d: &[u8], name: &[u8], f: usize, caller: usize, hosts: &[usize],
+        shapes: &[Shape]) -> Option<()> uses alloc {
+    let body = field(&d,f,b"body");
+    if is_value(&d,body,b"null") { return Some(()); }
+    let locals = field(&d,f,b"locals");
+    let mut todo: Vec<usize> = vec_new();
+    push_block(&mut todo,&d,body)?;
+    for step in 0usize..d.len() {
+        if todo.len() == 0 { return Some(()); }
+        let last = todo.len()-1;
+        let stmt = vec_remove(&mut todo,last);
+        let kind = field(&d,stmt,b"kind");
+        if kind >= d.len() { return None; }
+        let call = field(&d,kind,b"Call");
+        if call == d.len() {
+            branches(&mut todo,&d,kind)?;
+            continue;
+        }
+        let callee = unsigned(&d,field(&d,field(&d,call,b"callee"),b"Fn"))?;
+        let id = callee as usize;
+        if id >= hosts.len() { return None; }
+        let op = hosts[id];
+        if op >= shapes.len() { continue; }
+        let site = unsigned(&d,field(&d,stmt,b"site"))?;
+        let reply = trial::reply(&d,locals,call,&shapes[op])?;
+        prefix(&mut t.out,&name,b" call ",caller,site,callee);
+        put(&mut t.out,&shapes[op].name);
+        put(&mut t.out,b"\n");
+        prefix(&mut t.out,&name,b" live ",caller,site,callee);
+        put(&mut t.out,&reply);
+        put(&mut t.out,b"\n");
+        if t.calls == u64::MAX { return None; }
+        t.calls += 1;
+    }
+    None
+}
+
+fn inventory(t: &mut Totals, d: &[u8], name: &[u8], shapes: &[Shape]) -> Option<()> uses alloc {
+    let fns = array_offsets(&d,field(&d,0,b"fns"))?;
+    let mut hosts: Vec<usize> = vec_new();
+    for i in 0usize..fns.len() {
+        if i >= fns.len() { return None; }
+        let id = host(&d,fns[i],&shapes)?;
+        let room = vec_try_reserve(&mut hosts,1);
+        if !room { return None; }
+        vec_push(&mut hosts,id);
+    }
+    let before = t.declarations;
+    for i in 0usize..fns.len() {
+        if i >= fns.len() || i >= hosts.len() { return None; }
+        let op = hosts[i];
+        if op < shapes.len() {
+            if op >= t.seen.len() || t.declarations == u64::MAX { return None; }
+            t.seen[op] = true;
+            t.declarations += 1;
+            put(&mut t.out,&name);
+            put(&mut t.out,b" host ");
+            number(&mut t.out,i as u64);
+            put(&mut t.out,b" ");
+            put(&mut t.out,&shapes[op].name);
+            put(&mut t.out,b"\n");
+        }
+        walk(&mut t,&d,&name,fns[i],i,&hosts,&shapes)?;
+    }
+    if before == t.declarations { return None; }
+    Some(())
+}
+
+fn load(base: &[u8], suffix: &[u8]) -> Option<Vec<u8>> uses alloc, fs {
+    let path = concat(&base,&suffix)?;
+    match std::fs::read(&path,67108864) { Ok(bytes) => Some(bytes), Err(_) => None, }
+}
+
+struct Producer {
+    target: Vec<u8>,
+    build: Vec<u8>,
+}
+
+fn service(t: &mut Totals, dir: &[u8], name: &[u8], shapes: &[Shape]) -> Option<Producer> uses alloc, fs {
+    let base = match std::path::join(&dir,&name) { Ok(p) => p, Err(_) => { return None; }, };
+    let raw = load(&base,b".json")?;
+    let core = checked(&raw)?;
+    let expected = std::makoto_digest::v1(b"core",&raw)?;
+    let observed = load(&base,b".ukehi")?;
+    let obs = checked(&observed)?;
+    let digest = string(&obs,field(&obs,0,b"core"))?;
+    if !equal(&expected,&digest) { return None; }
+    let receipt = load(&base,b".ofuda")?;
+    let doc = checked(&receipt)?;
+    let target = string(&doc,field(&doc,field(&doc,0,b"codegen"),b"target"))?;
+    let build = string(&doc,field(&doc,field(&doc,0,b"toolchain"),b"build"))?;
+    if target.len() == 0 || build.len() == 0 { return None; }
+    inventory(&mut t,&core,&name,&shapes)?;
+    Some(Producer { target:target, build:build })
+}
+
+fn next_service(t: &mut Totals, dir: &[u8], name: &[u8], shapes: &[Shape], p: &Producer)
+    -> Option<()> uses alloc, fs {
+    let other = service(&mut t,&dir,&name,&shapes)?;
+    if !equal(&p.target,&other.target) || !equal(&p.build,&other.build) { return None; }
+    Some(())
+}
+
+fn summary(t: &Totals, p: &Producer) -> Option<Vec<u8>> uses alloc {
+    let mut distinct = 0u64;
+    for i in 0usize..t.seen.len() {
+        if distinct == u64::MAX { return None; }
+        if t.seen[i] { distinct += 1; }
+    }
+    let mut out = writer();
+    number(&mut out,t.declarations);
+    put(&mut out,b" declarations, ");
+    number(&mut out,distinct);
+    put(&mut out,b" distinct operations, ");
+    number(&mut out,t.calls);
+    put(&mut out,b" calls and ");
+    if t.calls > u64::MAX/2 { return None; }
+    number(&mut out,t.calls*2);
+    put(&mut out,b" synthetic replies on ");
+    put(&mut out,&p.target);
+    put(&mut out,b".\n");
+    finish(out)
+}
+
+fn totals(n: usize) -> Option<Totals> uses alloc {
+    let mut seen: Vec<bool> = vec_new();
+    for i in 0usize..n {
+        let room = vec_try_reserve(&mut seen,1);
+        if !room { return None; }
+        vec_push(&mut seen,false);
+    }
+    Some(Totals { declarations:0, calls:0, seen:seen, out:writer() })
+}
+
+fn run() -> Option<Vec<u8>> uses alloc, fs, env {
+    let mut unused = [0u8;1];
+    let mode = path_argument(1)?;
+    let raw = read_argument(2,16777216)?;
+    if equal(&mode,b"observer") {
+        let check = os_arg(3,&mut unused);
+        if check != -2 { return None; }
+        return observer(&raw);
+    }
+    let check = os_arg(6,&mut unused);
+    if check != -2 { return None; }
+    let lines = read_argument(3,1048576)?;
+    let shapes = table(&raw,&lines)?;
+    let mut t = totals(shapes.len())?;
+    if equal(&mode,b"inventory") {
+        let name = path_argument(4)?;
+        let data = read_argument(5,67108864)?;
+        let doc = checked(&data)?;
+        inventory(&mut t,&doc,&name,&shapes)?;
+        let data = std::byte_writer::take(&mut t.out);
+        return data;
+    }
+    if !equal(&mode,b"sites") { return None; }
+    let dir = path_argument(4)?;
+    let output = path_argument(5)?;
+    let p = service(&mut t,&dir,b"gate",&shapes)?;
+    next_service(&mut t,&dir,b"files",&shapes,&p)?;
+    next_service(&mut t,&dir,b"echo",&shapes,&p)?;
+    next_service(&mut t,&dir,b"crypto",&shapes,&p)?;
+    next_service(&mut t,&dir,b"tls",&shapes,&p)?;
+    let report = summary(&t,&p)?;
+    let extracted = std::byte_writer::take(&mut t.out);
+    let sites = extracted?;
+    match std::fs::write_new(&output,&sites) { Ok(_) => Some(report), Err(_) => None, }
+}
+
+fn main() -> u8 uses alloc, io, fs, env {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"Invalid host table, Core site, release identity or output path\n"); 1 },
+    }
+}

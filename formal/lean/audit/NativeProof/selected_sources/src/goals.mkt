@@ -1,0 +1,174 @@
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::decimal::digits;
+use std::json::item;
+use std::json::count;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::string;
+
+fn bound_proof(name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if equal(&name,b"frame::write_header#s40.spec_wf.17") {
+        return copy(b"intros; expose_names; exact headerLength h90.1 h97 h99 h100");
+    }
+    if equal(&name,b"frame::write_header#s40.spec_wf.18") {
+        return copy(b"intros; expose_names; exact \xe2\x9f\xa8by decide, Int.le_trans (by decide : (23 : Int) + 8 \xe2\x89\xa4 40) (headerLength h90.1 h97 h99 h100)\xe2\x9f\xa9");
+    }
+    if equal(&name,b"frame::write_header#s40.spec_wf.19") {
+        return copy(b"intros; expose_names; exact headerByte (headerLength h90.1 h97 h99 h100) h110");
+    }
+    if equal(&name,b"simdutf8::equal_mask#d.refinement.1") { return copy(b"intros; apply complementOr"); }
+    if equal(&name,b"frame::nibble#d.refinement.1") {
+        return copy(b"intros; exact \xe2\x9f\xa8Makoto.Word.le_bxor (by decide), Makoto.Word.bxor_le (by decide)\xe2\x9f\xa9");
+    }
+    if equal(&name,b"frame::nibble#d.spec_wf.2") {
+        return copy(b"intros; simp only [lowNibble, Makoto.Seq.len_cons, Makoto.Seq.len_nil]; omega");
+    }
+    if (starts_with(&name,b"frame::crc64_xz#") || starts_with(&name,b"frame::extend_crc#"))
+        && find(&name,b".bounds.",0) < name.len() { return copy(b"intros; simp only [lowNibble] at *; omega"); }
+    if starts_with(&name,b"literal::digit#") && find(&name,b".overflow.",0) < name.len() {
+        return copy(b"intros; simp only [lowDigit] at *; omega");
+    }
+    if equal(&name,b"payload::put_prefix#s21.overflow.1") { return copy(b"intros; simp only [lowPrefix] at *; omega"); }
+    copy(b"first | omega | ukehi_auto | ukehi_bits | decide +kernel")
+}
+
+pub fn bounds(s: &[u8], selected: &selection::Selection) -> Option<Vec<u8>> {
+    if selected.bounds.len() == 0 || selected.bounds.len() != selected.size { return None; }
+    let mut out = writer();
+    for i in 0usize..selected.bounds.len() {
+        if i >= selected.bounds.len() { return None; }
+        let row = selected.bounds[i];
+        let name = string(&s,item(&s,row,0))?;
+        let text = string(&s,item(&s,row,4))?;
+        let tactic = bound_proof(&name)?;
+        put(&mut out,b"-- ");
+        put(&mut out,&name);
+        put(&mut out,b"\ntheorem B");
+        number(&mut out,i as u64);
+        put(&mut out,b" : ");
+        put(&mut out,&text);
+        put(&mut out,b" := by\n  ");
+        put(&mut out,&tactic);
+        put(&mut out,b"\n");
+    }
+    // Collect axioms only after all statements have been elaborated.
+    for i in 0usize..selected.bounds.len() {
+        put(&mut out,b"run_cmd checkFoundations \x60B");
+        number(&mut out,i as u64);
+        put(&mut out,b"\n");
+    }
+    let body = finish(out)?;
+    if body.len() == 0 { return None; }
+    Some(body)
+}
+
+fn service_proof(s: &[u8], p: usize) -> Option<Vec<u8>> uses alloc {
+    let name = string(&s,item(&s,p,0))?;
+    let premises = array_offsets(&s,item(&s,p,2))?;
+    let claim = item(&s,p,3);
+    for i in 0usize..premises.len() {
+        if i >= premises.len() { return None; }
+        if std::json_value::same(&s,premises[i],claim) { return copy(b"intros; assumption"); }
+    }
+    if equal(&name,b"fees::charge#s15.refinement.1") || equal(&name,b"fees::charge#s15.postcondition.2") {
+        return copy(b"intros; subst_vars; simp only at *; omega");
+    }
+    if starts_with(&name,b"main::") && find(&name,b".refinement.",0) < name.len() {
+        return copy(b"intros; subst_vars; first | assumption | decide +kernel | omega");
+    }
+    copy(b"intros; first | assumption | (left; rfl) | omega")
+}
+
+fn conclusion(i: usize) -> Option<Vec<u8>> uses alloc {
+    if i == 0 { return copy(b"rw [left, right]\n  exact h29"); }
+    if i == 1 { return copy(b"rw [left, right]\n  exact h30"); }
+    if i == 2 { return copy(b"rw [left, right, h5, oldLeft, oldRight]\n  exact h31"); }
+    None
+}
+
+pub fn services(s: &[u8], selected: &selection::Selection, header: &[u8], site: &[u8]) -> Option<Vec<u8>> {
+    if header.len() == 0 { return None; }
+    let mut out = writer();
+    put(&mut out,&header);
+    for i in 0usize..selected.bounds.len() {
+        if i >= selected.bounds.len() { return None; }
+        let p = selected.bounds[i];
+        let text = string(&s,item(&s,p,4))?;
+        let tactic = service_proof(&s,p)?;
+        put(&mut out,b"\ntheorem bound");
+        number(&mut out,i as u64);
+        put(&mut out,b" : ");
+        put(&mut out,&text);
+        put(&mut out,b" := by\n  ");
+        put(&mut out,&tactic);
+        put(&mut out,b"\n\nrun_cmd checkNativeProofAxioms \x60ServiceGoals.bound");
+        number(&mut out,i as u64);
+        put(&mut out,b"\n");
+    }
+    for i in 0usize..selected.contiguous.len() {
+        if i >= selected.contiguous.len() { return None; }
+        let p = selected.contiguous[i];
+        let n = count(&s,item(&s,p,2))?;
+        let mut hypotheses = writer();
+        for j in 0usize..n {
+            if j > 0 { put(&mut hypotheses,b" "); }
+            put(&mut hypotheses,b"h");
+            number(&mut hypotheses,(j+1) as u64);
+        }
+        let keys = [copy(b"INDEX")?,copy(b"STATEMENT")?,copy(b"HYPOTHESES")?,copy(b"CONCLUSION")?];
+        let values = [digits(i as u64)?,string(&s,item(&s,p,4))?,finish(hypotheses)?,conclusion(i)?];
+        let body = std::template::render_named(&site,&keys,&values)?;
+        put(&mut out,&body);
+    }
+    put(&mut out,b"\nend ServiceGoals\n");
+    let body = finish(out)?;
+    if body.len() == 0 { return None; }
+    Some(body)
+}
+
+// Replace only the right-hand side of the quotient inequality. Ask the
+// independent printer to render the entire changed source proposition.
+pub fn strengthen(s: &[u8], goal: usize) -> Option<Edit> {
+    if goal >= s.len() { return None; }
+    let claim = item(&s,goal,3);
+    if count(&s,claim)? != 4 || !is_value(&s,item(&s,claim,0),b"\"Infix\"")
+        || !is_value(&s,item(&s,claim,1),b"\"Ge\"")
+        || !is_value(&s,item(&s,claim,3),b"[\"Int\",\"0\"]") { return None; }
+    let mut changed = writer();
+    put(&mut changed,b"[");
+    put_json(&mut changed,&s,item(&s,goal,1))?;
+    put(&mut changed,b",");
+    put_json(&mut changed,&s,item(&s,goal,2))?;
+    put(&mut changed,b",[\"Infix\",\"Ge\",");
+    put_json(&mut changed,&s,item(&s,claim,2))?;
+    put(&mut changed,b",[\"Int\",\"2\"]]]\n");
+    let mut reference = writer();
+    put(&mut reference,b"[");
+    put_json(&mut reference,&s,item(&s,goal,4))?;
+    put(&mut reference,b",");
+    put_json(&mut reference,&s,item(&s,goal,5))?;
+    put(&mut reference,b"]");
+    Some(Edit { request:finish(changed)?, original:finish(reference)? })
+}
+
+pub fn refusal(original: &[u8], printed: &[u8], template: &[u8]) -> Option<Vec<u8>> {
+    let replies = std::json_text::from_lines(&printed)?;
+    if count(&replies,0)? != 1 || count(&original,0)? != 2 { return None; }
+    let reply = item(&replies,0,0);
+    if count(&replies,reply)? != 2 ||
+        !std::json_value::same_encoded(&original,item(&original,0,1),&replies,item(&replies,reply,1)) { return None; }
+    let changed = string(&replies,item(&replies,reply,0))?;
+    let before = string(&original,item(&original,0,0))?;
+    if equal(&changed,&before) { return None; }
+    let extra = std::template::render_one(&template,&changed)?;
+    if extra.len() == 0 { return None; }
+    Some(extra)
+}

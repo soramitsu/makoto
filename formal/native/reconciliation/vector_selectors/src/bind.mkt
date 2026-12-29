@@ -1,0 +1,356 @@
+use std::json::field;
+use std::byte_fields::digit_run;
+use std::byte_pool::intern;
+use std::byte_pool::pool;
+use std::byte_pool::size;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::writer;
+use std::byte_writer::Writer;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::sha256::hex;
+use std::source_text::replace_all;
+use std::template::named_captures;
+use std::unicode::words;
+
+fn fail(message: &[u8]) -> Option<Vec<u8>> uses io
+    ensures result == None
+{
+    eprint_bytes(&message);
+    eprint_bytes(b"\n");
+    None
+}
+
+fn target(i: usize) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"zexecute_aarch64_instrs_vector_arithmetic_unary_fp16_conv_");
+    if i == 0 { put(&mut out,b"float_bulk_sisd"); }
+    else if i == 1 { put(&mut out,b"float_tieaway_sisd"); }
+    else if i == 2 { put(&mut out,b"int_sisd"); }
+    else { return None; }
+    finish(out)
+}
+
+fn compact(body: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let text = words(&body)?;
+    replace_all(&text,b" ",b"")
+}
+
+// Generated C changes local names between emissions. The template
+// retains every statement and identifies every use of each local.
+fn element(out: &mut Writer) -> () uses alloc {
+    put(&mut out,b"sbits zelement;");
+    put(&mut out,b"{");
+    put(&mut out,b"int64_t @width64@;");
+    put(&mut out,b"{");
+    put(&mut out,b"RECREATE(sail_int)(&@width@);");
+    put(&mut out,b"CONVERT_OF(sail_int, mach_int)(&@width@, zesizze);");
+    put(&mut out,b"RECREATE(sail_int)(&@ident@);");
+    put(&mut out,b"z__id(&@ident@, @width@);");
+    put(&mut out,b"@width64@ = CONVERT_OF(mach_int, sail_int)(@ident@);");
+    put(&mut out,b"}");
+    put(&mut out,b"{");
+    put(&mut out,b"RECREATE(sail_int)(&@initialWidth@);");
+    put(&mut out,b"CONVERT_OF(sail_int, mach_int)(&@initialWidth@, @width64@);");
+    put(&mut out,b"RECREATE(lbits)(&@initial@);");
+    put(&mut out,b"UNDEFINED(lbits)(&@initial@, @initialWidth@);");
+    put(&mut out,b"zelement = CONVERT_OF(sbits, lbits)(@initial@, true);");
+    put(&mut out,b"}");
+    put(&mut out,b"}");
+}
+
+fn template(name: &[u8], into_float: bool) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"unit ");
+    put(&mut out,&name);
+    put(&mut out,b"(int64_t zd, int64_t zdatasizze, sail_int zelements, int64_t zesizze, int64_t zn, ");
+    if !into_float { put(&mut out,b"enum zFPRounding zrounding, "); }
+    put(&mut out,b"bool zis_unsigned)");
+    put(&mut out,b"{");
+    put(&mut out,b"__label__ @return@, @exception@;");
+    put(&mut out,b"unit @ret@;");
+    put(&mut out,b"{");
+    put(&mut out,b"unit @checked@;");
+    put(&mut out,b"{");
+    put(&mut out,b"@checked@ = zCheckFPAdvSIMDEnabled64(UNIT);");
+    put(&mut out,b"if (have_exception) {  goto @exception@;  }");
+    put(&mut out,b"}");
+    put(&mut out,b"}");
+    put(&mut out,b"RECREATE(lbits)(&@source@);");
+    put(&mut out,b"{");
+    put(&mut out,b"RECREATE(sail_int)(&@n@);");
+    put(&mut out,b"CONVERT_OF(sail_int, mach_int)(&@n@, zn);");
+    put(&mut out,b"zV_read(&@source@, @n@, zdatasizze);");
+    put(&mut out,b"}");
+    if !into_float { element(&mut out); }
+    put(&mut out,b"struct zFPCRType @control@;");
+    put(&mut out,b"@control@ = zFPCR_read(UNIT);");
+    put(&mut out,b"bool zmerge;");
+    put(&mut out,b"{");
+    put(&mut out,b"bool @single@;");
+    put(&mut out,b"{");
+    put(&mut out,b"RECREATE(sail_int)(&@one@);");
+    put(&mut out,b"CONVERT_OF(sail_int, mach_int)(&@one@, INT64_C(1));");
+    put(&mut out,b"@single@ = eq_int(zelements, @one@);");
+    put(&mut out,b"}");
+    put(&mut out,b"bool @merge@;");
+    put(&mut out,b"if (@single@) {  @merge@ = zIsMerging(@control@);  } else {  @merge@ = false;  }");
+    put(&mut out,b"zmerge = @merge@;");
+    put(&mut out,b"}");
+    put(&mut out,b"RECREATE(lbits)(&@result@);");
+    put(&mut out,b"if (zmerge) {");
+    put(&mut out,b"{");
+    put(&mut out,b"RECREATE(sail_int)(&@oldD@);");
+    put(&mut out,b"CONVERT_OF(sail_int, mach_int)(&@oldD@, zd);");
+    put(&mut out,b"zV_read(&@result@, @oldD@, INT64_C(128));");
+    put(&mut out,b"}");
+    put(&mut out,b"} else {");
+    put(&mut out,b"RECREATE(lbits)(&@zero@);");
+    put(&mut out,b"CONVERT_OF(lbits, fbits)(&@zero@, UINT64_C(0), UINT64_C(0) , true);");
+    put(&mut out,b"append_64(&@zero@, @zero@, UINT64_C(0x0000000000000000));");
+    put(&mut out,b"append_64(&@zero@, @zero@, UINT64_C(0x0000000000000000));");
+    put(&mut out,b"COPY(lbits)(&@result@, @zero@);");
+    put(&mut out,b"}");
+    if into_float {
+        put(&mut out,b"enum zFPRounding zrounding; zrounding = zFPRoundingMode(@control@);");
+        element(&mut out);
+    }
+    put(&mut out,b"{");
+    put(&mut out,b"int64_t @first@;");
+    put(&mut out,b"{    @first@ = INT64_C(0);");
+    put(&mut out,b"}");
+    put(&mut out,b"int64_t @bound@;");
+    put(&mut out,b"{");
+    put(&mut out,b"{");
+    put(&mut out,b"RECREATE(sail_int)(&@delta@);");
+    put(&mut out,b"CONVERT_OF(sail_int, mach_int)(&@delta@, INT64_C(1));");
+    put(&mut out,b"RECREATE(sail_int)(&@last@);");
+    put(&mut out,b"sub_int(&@last@, zelements, @delta@);");
+    put(&mut out,b"@bound@ = CONVERT_OF(mach_int, sail_int)(@last@);");
+    put(&mut out,b"}");
+    put(&mut out,b"}");
+    put(&mut out,b"int64_t @step@;");
+    put(&mut out,b"{    @step@ = INT64_C(1);");
+    put(&mut out,b"}");
+    put(&mut out,b"{");
+    put(&mut out,b"__label__ @test@, @stop@;");
+    put(&mut out,b"int64_t ze;");
+    put(&mut out,b"ze = @first@;");
+    put(&mut out,b"unit @written@;");
+    put(&mut out,b"@test@: ;");
+    put(&mut out,b"{");
+    put(&mut out,b"if ((ze > @bound@)) goto @stop@;");
+    put(&mut out,b"{");
+    put(&mut out,b"{");
+    put(&mut out,b"RECREATE(sail_int)(&@indexIn@);");
+    put(&mut out,b"CONVERT_OF(sail_int, mach_int)(&@indexIn@, ze);");
+    put(&mut out,b"RECREATE(sail_int)(&@sizeIn@);");
+    put(&mut out,b"CONVERT_OF(sail_int, mach_int)(&@sizeIn@, zesizze);");
+    put(&mut out,b"RECREATE(lbits)(&@input@);");
+    put(&mut out,b"zElem_read(&@input@, @source@, @indexIn@, @sizeIn@);");
+    put(&mut out,b"zelement = CONVERT_OF(sbits, lbits)(@input@, true);");
+    put(&mut out,b"}");
+    put(&mut out,b"unit @readDone@;");
+    put(&mut out,b"@readDone@ = UNIT;");
+    put(&mut out,b"}");
+    put(&mut out,b"sbits @converted@;");
+    put(&mut out,b"{");
+    put(&mut out,b"RECREATE(sail_int)(&@fraction@);");
+    put(&mut out,b"CONVERT_OF(sail_int, mach_int)(&@fraction@, INT64_C(0));");
+    put(&mut out,b"@converted@ =");
+    if into_float { put(&mut out,b"zFixedToFP"); } else { put(&mut out,b"zFPToFixed"); }
+    put(&mut out,b"(zelement, @fraction@, zis_unsigned, @control@, zrounding, zesizze);");
+    put(&mut out,b"if (have_exception) {  goto @exception@;  }");
+    put(&mut out,b"}");
+    put(&mut out,b"{");
+    put(&mut out,b"RECREATE(sail_int)(&@indexOut@);");
+    put(&mut out,b"CONVERT_OF(sail_int, mach_int)(&@indexOut@, ze);");
+    put(&mut out,b"RECREATE(sail_int)(&@sizeOut@);");
+    put(&mut out,b"CONVERT_OF(sail_int, mach_int)(&@sizeOut@, zesizze);");
+    put(&mut out,b"RECREATE(lbits)(&@output@);");
+    put(&mut out,b"CONVERT_OF(lbits, sbits)(&@output@, @converted@, true);");
+    put(&mut out,b"zElem_set(&@result@, @result@, @indexOut@, @sizeOut@, @output@);");
+    put(&mut out,b"}");
+    put(&mut out,b"@written@ = UNIT;");
+    put(&mut out,b"ze = (ze + @step@);");
+    put(&mut out,b"goto @test@;");
+    put(&mut out,b"}");
+    put(&mut out,b"@stop@: ;");
+    put(&mut out,b"}");
+    put(&mut out,b"unit @completed@;");
+    put(&mut out,b"@completed@ = UNIT;");
+    put(&mut out,b"}");
+    put(&mut out,b"{");
+    put(&mut out,b"RECREATE(sail_int)(&@dest@);");
+    put(&mut out,b"CONVERT_OF(sail_int, mach_int)(&@dest@, zd);");
+    put(&mut out,b"@ret@ = zV_set(@dest@, INT64_C(128), @result@);");
+    put(&mut out,b"}");
+    put(&mut out,b"@return@: ;");
+    put(&mut out,b"return @ret@;");
+    put(&mut out,b"@exception@: ;");
+    put(&mut out,b"return UNIT;");
+    put(&mut out,b"}");
+    let body = finish(out)?;
+    compact(&body)
+}
+
+fn definition(source: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if name.len() < 2 || name[0] != 122 { return None; }
+    let key = replace_all(&name[1..name.len()],b"zz",b"z")?;
+    let mut head = writer();
+    put(&mut head,b"function ");
+    put(&mut head,&key);
+    put(&mut head,b" ");
+    let text = finish(head)?;
+    let p = find(&source,&text,0);
+    let stop = find(&source,b"\n}",p);
+    if p >= stop || stop > source.len() || source.len()-stop < 2 { return None; }
+    copy(&source[p..stop+2])
+}
+
+fn sail(name: &[u8], into_float: bool) -> Option<Vec<u8>> uses alloc {
+    if name.len() < 1 { return None; }
+    let mut out = writer();
+    put(&mut out,b"function ");
+    put(&mut out,&name[1..name.len()]);
+    put(&mut out,b" (d, datasize, elements, esize, n, ");
+    if !into_float { put(&mut out,b"rounding, "); }
+    put(&mut out,b"is_unsigned) = {\n    CheckFPAdvSIMDEnabled64();\n");
+    put(&mut out,b"    let operand : bits('datasize) = V_read(n, datasize);\n");
+    let init = b"    element : bits('esize) = undefined;\n";
+    if !into_float { put(&mut out,&init); }
+    put(&mut out,b"    let fpcr : FPCRType = FPCR_read();\n");
+    put(&mut out,b"    let merge : bool = elements == 1 & IsMerging(fpcr);\n");
+    put(&mut out,b"    result : bits(128) = if merge then V_read(d, 128) else Zeros(128);\n");
+    if into_float {
+        put(&mut out,b"    let rounding : FPRounding = FPRoundingMode(fpcr);\n");
+        put(&mut out,&init);
+    }
+    put(&mut out,b"    foreach (e from 0 to (elements - 1) by 1 in inc) {\n");
+    put(&mut out,b"        element = Elem_read(operand, e, esize);\n");
+    put(&mut out,b"        result = Elem_set(result, e, esize, ");
+    if into_float { put(&mut out,b"FixedToFP"); } else { put(&mut out,b"FPToFixed"); }
+    put(&mut out,b"(element, 0, is_unsigned, fpcr, rounding, esize))\n    };\n");
+    put(&mut out,b"    V_set(d, 128) = result\n}");
+    finish(out)
+}
+
+fn numbered(text: &[u8], prefix: &[u8]) -> bool {
+    if !starts_with(&text,&prefix) { return false; }
+    match digit_run(&text,prefix.len(),10) {
+        Some(span) => span.end == text.len(),
+        None => false,
+    }
+}
+
+fn local_name(text: &[u8]) -> bool {
+    numbered(&text,b"zgsz3") || numbered(&text,b"zghz3") ||
+    numbered(&text,b"zgaz3") || numbered(&text,b"zcbz3") ||
+    numbered(&text,b"end_function_") || numbered(&text,b"end_block_exception_") ||
+    numbered(&text,b"for_start_") || numbered(&text,b"for_end_")
+}
+
+// Match the entire function, allowing the generator to choose fresh
+// locals. One role may occur many times. Two roles cannot share a name.
+fn emitted(name: &[u8], body: &[u8], into_float: bool) -> Option<Vec<u8>> uses alloc {
+    let expected = template(&name,into_float)?;
+    let actual = compact(&body)?;
+    let roles = named_captures(&actual,&expected)?;
+    if roles.names.len() != 37 || roles.values.len() != 37 { return None; }
+    let mut names = pool();
+    let mut data: Vec<u8> = vec_new();
+    for i in 0usize..37usize {
+        if i >= roles.names.len() || i >= roles.values.len() { return None; }
+        if !local_name(&roles.values[i]) { return None; }
+        let index = intern(&mut names,&roles.values[i])?;
+        if i != index { return None; }
+        std::json_members::add(&mut data,&roles.names[i],&roles.values[i],true)?;
+    }
+    std::json_members::object(&data)
+}
+
+fn alias(tag: u64, mask: u64, base: u64) -> bool {
+    // Bits 31, 19..28 (or 29), and the immediate subfield at bit 10.
+    if tag == 83 { return mask == 0x9ff80c00 && base == 0x0f000400; }
+    if tag == 84 { return mask == 0xbff80c00 && base == 0x2f000400; }
+    if tag == 85 { return mask == 0xbff81c00 && base == 0x0f001400; }
+    if tag == 406 { return mask == 0x9ff8fc00 && base == 0x0f00f400; }
+    false
+}
+
+fn priority(source: &[u8], sites: &[u8], bodies: &[u8], table: &std::json_object::Index) -> Option<()> uses alloc {
+    let rows = array_offsets(&sites,0)?;
+    let mut seen = pool();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let p = rows[i];
+        let t = field(&sites,p,b"tag");
+        let tag = unsigned(&sites,t)?;
+        if tag != 83 && tag != 84 && tag != 85 && tag != 406 && tag != 339 { continue; }
+        let end = std::json::end(&sites,t);
+        if t >= end || end > sites.len() { return None; }
+        let previous = size(&seen);
+        let key = intern(&mut seen,&sites[t..end])?;
+        if key != previous { return None; }
+        if tag != 339 {
+            let mask = unsigned(&sites,field(&sites,p,b"mask"))?;
+            let base = unsigned(&sites,field(&sites,p,b"base"))?;
+            if !alias(tag,mask,base) { return None; }
+        }
+        if tag == 83 || tag == 339 {
+            let name = string(&sites,field(&sites,p,b"inner"))?;
+            let src = definition(&source,&name)?;
+            if tag == 83 {
+                let body = string(&bodies,std::json_object::get(&table,&name)?)?;
+                if find(&src,b"Error_See",0) < src.len() || find(&body,b"zError_See(",0) < body.len() { return None; }
+            } else {
+                let guard = b"if immh == 0b0000 then {\n        throw(Error_See(\"asimdimm\"))";
+                if find(&src,&guard,0) == src.len() { return None; }
+            }
+        }
+    }
+    if size(&seen) != 5 { return None; }
+    Some(())
+}
+
+pub fn bind(source: &[u8], bodies: &[u8], sites: &[u8]) -> Option<Vec<u8>> {
+    let table = std::json_object::index(&bodies,0)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..3usize {
+        let name = target(i)?;
+        let src = definition(&source,&name)?;
+        let expected = sail(&name,i==2)?;
+        if !equal(&src,&expected) { return fail(b"unrecognized Sail conversion"); }
+        let body = string(&bodies,std::json_object::get(&table,&name)?)?;
+        let roles = match emitted(&name,&body,i==2) {
+            Some(text) => text,
+            None => { return fail(b"unrecognized generated conversion"); },
+        };
+        let original = hex(&src);
+        let generated = hex(&body);
+        let mut data: Vec<u8> = vec_new();
+        std::json_members::add(&mut data,b"target",&name,true)?;
+        std::json_members::add(&mut data,b"source",&original,true)?;
+        std::json_members::add(&mut data,b"generated",&generated,true)?;
+        std::json_members::add(&mut data,b"roles",&roles,false)?;
+        let row = std::json_members::object(&data)?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,&row);
+    }
+    put(&mut out,b"]");
+    let checked = priority(&source,&sites,&bodies,&table);
+    match checked {
+        Some(_) => {},
+        None => { return fail(b"unexpected immediate selection or retry"); },
+    }
+    let result_text = finish(out)?;
+    if result_text.len() < 2 { return None; }
+    Some(result_text)
+}

@@ -13,13 +13,13 @@ from pathlib import Path
 import re
 
 if __package__:
-    from . import regenerated_projection as projection, regenerated_census, regenerated_binding as rb
+    from . import regenerated_projection as projection, regenerated_tokens, regenerated_binding as rb
     from . import sail_correspondence as sc, execute_bodies, decode_bodies as bodies
     from . import body_scratch, memory_single, memory_alignment, memory_offset
     from . import memory_sources, branch_operands_source as branch
 else:
     import regenerated_projection as projection
-    import regenerated_census
+    import regenerated_tokens
     import regenerated_binding as rb
     import sail_correspondence as sc
     import execute_bodies
@@ -93,7 +93,7 @@ def observe(proofs, obs, data, model, sail):
 def read_handlers(proofs, obs, data, model, sail, *, current):
     """Read an authenticated input using the selected C backend dialect."""
     text = data.decode("ascii")
-    spans = {name.encode(): (sl.start, sl.stop) for name, sl in regenerated_census.index(model).items()}
+    spans = {name.encode(): (sl.start, sl.stop) for name, sl in regenerated_tokens.index(model).items()}
     tables, calls, additional = sc.source_tables(text)
     generated = sc.generated_tables(model, spans, calls, additional, sail019=current)
     slots = dispatch_slots(model, spans, generated, current)

@@ -1,0 +1,62 @@
+use std::xorshift64::draw;
+use std::little_endian::store64;
+use std::bytes::repeat;
+
+fn receipt(cursor: &mut [u64;1]) -> Option<[u64;8]> {
+    let kind = draw(&mut cursor);
+    let fee = draw(&mut cursor);
+    let choice = draw(&mut cursor);
+    if kind%5 == 0 {
+        let tariffs = [100u64,200,300,500,1000];
+        let amount = tariffs[(fee%5) as usize];
+        if amount == 0 { return None; }
+        let mut collected = amount;
+        if choice%10 == 0 {
+            let partial_fee = draw(&mut cursor);
+            collected = partial_fee%amount;
+        }
+        if collected > amount { return None; }
+        return Some([0,amount,collected,amount-collected,0,0,0,4]);
+    }
+    let count = 1+fee%3;
+    let charged = if choice%3 == 0 { 0u64 } else { count*10 };
+    Some([1,charged,charged,0,count,count,charged,11])
+}
+
+fn prefix(data: &mut [u8], index: usize, totals: &[u128;7]) -> Option<()> {
+    if data.len() != 50001632 || index > 16 { return None; }
+    let bytes = ledger::publish(&totals)?;
+    let start = 50000000+96*index;
+    for j in 0usize..96usize { data[start+j] = bytes[j]; }
+    Some(())
+}
+
+pub fn fixture(rows: usize) -> Option<Vec<u8>> {
+    if rows != 1000000 { return None; }
+    let mut cursor = [0x0123456789abcdefu64];
+    let mut totals = [0u128;7];
+    let mut data = repeat(0,50001632)?;
+    prefix(&mut data,0,&totals)?;
+    let mut index = 0usize;
+    for i in 0usize..1000000usize {
+        let row = receipt(&mut cursor)?;
+        let status = ledger::apply(&mut totals,&row);
+        if status != 0 || row[0] > 255 || row[7] > 255 || data.len() != 50001632 { return None; }
+        data[i] = row[0] as u8;
+        if 49000000+i >= data.len() { return None; }
+        data[49000000+i] = row[7] as u8;
+        for j in 1usize..7usize {
+            let pos = 1000000+8000000*(j-1)+8*i;
+            let saved = store64(&mut data,pos,row[j]);
+            if !saved { return None; }
+        }
+        if (i+1)%65535 == 0 || i == 999999 {
+            if index >= 16 { return None; }
+            index += 1;
+            prefix(&mut data,index,&totals)?;
+        }
+    }
+    if index != 16 || totals != [199782u128,83800600,79651843,4148757,800218,1599865,10690050] ||
+       data.len() != 50001632 { return None; }
+    Some(data)
+}

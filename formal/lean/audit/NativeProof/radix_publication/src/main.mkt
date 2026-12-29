@@ -1,0 +1,69 @@
+mod observed;
+mod publication;
+mod controls;
+
+use observed::Entry;
+use std::bytes::equal;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+
+fn changed_default(rows: &[Entry], defs: &[u8]) -> Option<Vec<u8>> uses alloc {
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if equal(&rows[i].form,b"power") {
+            return controls::off_domain(&defs,&rows[i].namespace,&rows[i].name);
+        }
+    }
+    None
+}
+
+fn report(rows: &[Entry], defs: &[u8]) -> Option<()> uses alloc,io {
+    let digest = std::sha256::hex(&defs);
+    print_bytes(b"Checked publication under every binder valuation for ");
+    print_uint(rows.len() as u64);
+    print_bytes(b" actual declarations in sha256:");
+    print_bytes(&digest);
+    print_bytes(b"\n");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        print_bytes(b"  ");
+        print_bytes(&rows[i].namespace);
+        print_bytes(b"::");
+        print_bytes(&rows[i].name);
+        print_bytes(b"  ");
+        print_bytes(&rows[i].form);
+        print_bytes(b"\n");
+    }
+    Some(())
+}
+
+fn run() -> Option<()> uses env,alloc,fs,io {
+    let action = path_argument(1)?;
+    let raw = read_argument(2,16777216)?;
+    if equal(&action,b"check-error") {
+        let log = read_argument(3,67108864)?;
+        if !controls::rejected(&raw,&log) { return None; }
+        return Some(());
+    }
+    let rows = observed::read(&raw)?;
+    if equal(&action,b"summary") || equal(&action,b"default") {
+        let defs = read_argument(3,67108864)?;
+        if equal(&action,b"summary") { return report(&rows,&defs); }
+        let changed = changed_default(&rows,&defs)?;
+        print_bytes(&changed);
+    } else {
+        let swap = equal(&action,b"swap");
+        let alter = equal(&action,b"guard");
+        if !swap && !alter && !equal(&action,b"normal") { return None; }
+        let text = publication::generate(&rows,swap,alter)?;
+        print_bytes(&text);
+    }
+    Some(())
+}
+
+fn main() -> u8 uses env,alloc,fs,io {
+    match run() {
+        Some(_) => 0,
+        None => { eprint_bytes(b"Invalid radix observation, missing control or unexpected publication failure\n"); 1 },
+    }
+}

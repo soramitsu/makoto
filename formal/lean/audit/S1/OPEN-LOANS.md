@@ -130,7 +130,7 @@ plan. This last check bypasses the package file-name test. There are
 
 ## Reproduction
 
-Run from the repository root with Python 3.12 and a Kamotsu built from
+Run from the repository root with Kamotsu built from
 this checkout. The [sample and audit drivers](open_cases/README.md)
 run in temporary packages and have focused tests with synthetic inputs.
 Set `evidence` to the directory containing `s1/report.json` and
@@ -140,7 +140,7 @@ sources, generated proofs and audit scripts without running Lean.
 
 ```sh
 check_open_loans() {
-  python3.12 -OBS formal/lean/audit/S1/combined.py --stage loans \
+  bash formal/lean/audit/S1/combined.sh --stage loans \
     --bundle target/services-02/qualification-sail-20261221/s1 \
     --parent target/services-02/qualification-inner-20261221/s1 "$@"
 }
@@ -169,8 +169,8 @@ cmp "$work/repeat/report.json" "$evidence/s1/report.json"
 ```
 
 To regenerate the release inputs, set `kamotsu` and `observer` to the
-frozen executables with the digests in [loan_counter.py](loan_counter.py).
-[The release driver](open_loans_release.py) copies the pinned tools,
+frozen executables with the digests in [the release checks](open_cases/src/actions.mkt).
+[The release driver](open_loans_release.sh) copies the pinned tools,
 hides Lean and elan from the tool path and uses disposable packages.
 It runs build and verify in unreviewed mode, repeats from a fresh
 package with the same lock and checks image, Ofuda, lock and witness
@@ -178,7 +178,7 @@ bytes for equality. The S0 observation of the compiler and observer
 is separate from the Lean theorem.
 
 ```sh
-python3.12 -OBS formal/lean/audit/S1/open_loans_release.py \
+bash formal/lean/audit/S1/open_loans_release.sh \
   --kamotsu "$kamotsu" --observer "$observer" --out "$work/releases"
 diff -qr "$work/releases" "$evidence/s1/releases"
 ```

@@ -1,0 +1,883 @@
+mod controls;
+// Untrusted candidate trees for the independent Lean word interpreter.
+// Slots 0..31 denote registers. Slots 32..47 denote the private frame,
+// indexed by 64-bit word. A descriptor, a column pointer and a scalar
+// remain distinct even when they have the same numerical representation.
+use std::byte_pool::Pool;
+use std::byte_pool::intern;
+use std::byte_pool::entry;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::decimal::digits;
+use std::template::render_one;
+use std::template::render_two;
+use std::template::render_three;
+use std::little_endian::load32;
+
+const BASE: u8 = 0;
+const CARRY: u8 = 1;
+const PAYMENT: u8 = 2;
+const ROOM: u8 = 3;
+const GROUPED: u8 = 4;
+const COUNT: u8 = 5;
+
+#[derive(Copy)]
+struct Layout {
+    family: u8, head: usize, words: usize, frame: usize, caller: usize,
+    index: usize, length: usize, data: [usize;8], live: [usize;12],
+}
+
+fn layout(family: u8, slow: bool) -> Layout {
+    let mut l = Layout { family:family, head:61, words:182, frame:14, caller:0,
+        index:22, length:23, data:[9,2,3,4,5,6,7,24],
+        live:[19,21,16,11,15,32,13,12,17,8,33,10] };
+    if family == CARRY {
+        l.head = 64;
+        l.words = 179;
+        l.frame = 16;
+        l.data = [9,2,3,4,5,32,7,24];
+        l.live = [16,21,20,19,17,33,34,8,13,12,35,14];
+    } else if family == PAYMENT {
+        l.head = 53;
+        l.words = 187;
+        l.live = [16,21,20,19,17,10,14,8,13,12,32,33];
+    } else if family >= ROOM {
+        l.index = 8;
+        l.length = 19;
+        if family == ROOM {
+            l.words = 290;
+            l.head = if slow { 130usize } else { 68usize };
+            l.data = [20,21,22,23,5,6,7,24];
+            l.live = [9,13,14,15,16,2,3,10,11,12,4,33];
+            if slow { l.live = [9,13,12,15,16,2,3,10,11,32,4,33]; }
+        } else {
+            l.words = 280;
+            l.frame = 16;
+            l.head = if slow { 120usize } else { 68usize };
+            l.data = [1,21,22,23,24,5,35,3];
+            l.live = [9,13,2,15,7,12,6,10,11,16,20,4];
+            if family == COUNT {
+                l.words = 299;
+                l.head = if slow { 120usize } else { 66usize };
+                l.data = [1,21,22,23,24,5,3,30];
+                if slow { l.caller = 32; l.data[7] = 35; }
+            }
+        }
+    }
+    l
+}
+
+const UNKNOWN: u8 = 0;
+const WORD: u8 = 1;
+const BYTE: u8 = 2;
+const STATUS: u8 = 3;
+const BIT: u8 = 4;
+const SAVE: u8 = 5;
+const TOTALS: u8 = 6;
+const DESCRIPTOR: u8 = 7;
+const DATA: u8 = 8;
+
+#[derive(Copy)]
+struct Term { tag: u8, id: usize }
+
+fn term(tag: u8, id: usize) -> Term { Term { tag:tag, id:id } }
+fn empty() -> Term { term(UNKNOWN,0) }
+
+fn error(message: &[u8]) uses io {
+    eprint_bytes(&message);
+    eprint_bytes(b"\n");
+}
+
+fn invalid(message: &[u8]) -> Option<Term> uses io ensures result == None {
+    error(&message);
+    None
+}
+
+// Identical immutable expressions share their pool index across forks.
+fn text(pool: &mut Pool, tag: u8, expr: &[u8]) -> Option<Term> uses alloc {
+    if expr.len() > 1048576 { return None; }
+    let id = intern(&mut pool,&expr)?;
+    Some(term(tag,id))
+}
+
+fn scalar(pool: &Pool, t: Term) -> Option<Vec<u8>> uses alloc,io {
+    if t.tag != WORD { error(b"expected initialized 64-bit scalar"); return None; }
+    entry(&pool,t.id)
+}
+
+fn byte(pool: &Pool, t: Term) -> Option<Vec<u8>> uses alloc,io {
+    if t.tag != BYTE { error(b"expected zero-extended byte"); return None; }
+    entry(&pool,t.id)
+}
+
+fn literal(pool: &Pool, t: Term) -> Option<Vec<u8>> uses alloc,io {
+    let s = scalar(&pool,t)?;
+    if s.len() != 1 || s[0] < 48 || s[0] > 55 { error(b"unknown result code"); return None; }
+    Some(s)
+}
+
+fn total(pool: &mut Pool, j: usize) -> Option<Term> uses alloc {
+    let names = b"m sh sl ch cl wh wl p qh ql ph pl";
+    let part = std::byte_fields::column(&names,j,32)?;
+    if part.start >= part.end || part.end > names.len() { return None; }
+    let s = render_one(b"t.@0@",&names[part.start..part.end])?;
+    text(&mut pool,WORD,&s)
+}
+
+fn column(pool: &mut Pool, j: usize, length: bool) -> Option<Term> uses alloc {
+    let names = if length { copy(b"kind scheduled collected waived count assessedCount assessedFee flags")? }
+                else { copy(b"k s c w n ac af f")? };
+    let part = std::byte_fields::column(&names,j,32)?;
+    if part.start >= part.end || part.end > names.len() { return None; }
+    let field = copy(&names[part.start..part.end])?;
+    let s = if length { render_one(b"n.@0@",&field)? } else { render_one(b"r.@0@",&field)? };
+    let tag = if !length && (j == 0 || j == 7) { BYTE } else { WORD };
+    text(&mut pool,tag,&s)
+}
+
+#[derive(Copy)]
+struct State {
+    l: Layout, entering: bool, frame: bool, slots: [Term;48],
+    out: [Term;12], written: usize, flags: [Term;4],
+}
+
+fn initial(pool: &mut Pool, l: Layout, entering: bool) -> Option<State> uses alloc {
+    if l.frame < 12 || l.frame > 16 || l.caller >= 48 || l.index >= 32 || l.length >= 32 { return None; }
+    let z = Term { tag:UNKNOWN, id:0 };
+    let mut s = State { l:l, entering:entering, frame:!entering, slots:[z;48],
+                        out:[z;12], written:0, flags:[z;4] };
+    s.slots[l.caller] = term(TOTALS,0);
+    let save = [28usize,27,26,25,24,23,22,21,20,19,29,30];
+    for j in 0usize..12 {
+        if j >= 12 { return None; }
+        let r = save[j];
+        let loc = if entering { r } else { 32+l.frame-12+j };
+        if loc >= 48 { return None; }
+        s.slots[loc] = term(SAVE,r);
+    }
+    if entering {
+        for i in 1usize..8 { s.slots[i] = term(DESCRIPTOR,i-1); }
+    } else {
+        s.slots[1] = text(&mut pool,WORD,b"3")?;
+        s.slots[22] = text(&mut pool,WORD,b"i")?;
+        s.slots[23] = text(&mut pool,WORD,b"n.kind")?;
+        for i in 0usize..8 {
+            if i >= 8 || l.data[i] >= 48 { return None; }
+            s.slots[l.data[i]] = term(DATA,i);
+        }
+        for j in 0usize..12 {
+            if j >= 12 || l.live[j] >= 48 { return None; }
+            s.slots[l.live[j]] = total(&mut pool,j)?;
+        }
+        if l.family == GROUPED { s.slots[34] = term(DATA,7); }
+        if l.family >= ROOM {
+            s.slots[8] = text(&mut pool,WORD,b"i")?;
+            s.slots[19] = text(&mut pool,WORD,b"n.kind")?;
+        }
+    }
+    Some(s)
+}
+
+fn read(s: &State, r: usize) -> Option<Term> uses io {
+    if r >= 31 || s.slots[r].tag == UNKNOWN { return invalid(b"read of unknown or reserved register"); }
+    Some(s.slots[r])
+}
+
+fn write(s: &mut State, r: usize, value: Term) -> Option<()> uses io {
+    if r == 18 || r >= 31 { error(b"write to reserved or unsupported register"); return None; }
+    s.slots[r] = value;
+    Some(())
+}
+
+// Offsets use eight-byte words. Only the incoming ninth argument can
+// be loaded beyond the current frame.
+fn load(s: &State, pool: &mut Pool, base: usize, off: i64) -> Option<Term> uses alloc,io {
+    if base == 31 {
+        if !s.frame { return invalid(b"stack read outside frame"); }
+        if off >= 0 && (off as usize) == s.l.frame { return Some(term(DESCRIPTOR,7)); }
+        if off < 0 || off >= 16 { return invalid(b"uninitialized stack read"); }
+        let at = 32+(off as usize);
+        if at >= 48 || s.slots[at].tag == UNKNOWN { return invalid(b"uninitialized stack read"); }
+        return Some(s.slots[at]);
+    }
+    let obj = read(&s,base)?;
+    if obj.tag == TOTALS {
+        if !s.entering || off < 0 || off >= 12 || s.written != 0 { return invalid(b"stale totals read"); }
+        return total(&mut pool,off as usize);
+    }
+    if obj.tag != DESCRIPTOR || off < 0 || off > 1 { return invalid(b"read outside slice descriptor"); }
+    if off == 0 { return Some(term(DATA,obj.id)); }
+    column(&mut pool,obj.id,true)
+}
+
+fn store(s: &mut State, base: usize, off: i64, value: Term) -> Option<()> uses io {
+    if base == 31 {
+        if !s.frame || off < 0 || off >= 16 || (off as usize) >= s.l.frame {
+            error(b"stack write outside private frame");
+            return None;
+        }
+        let at = 32+(off as usize);
+        if at >= 48 { return None; }
+        s.slots[at] = value;
+    } else {
+        let obj = read(&s,base)?;
+        if obj.tag != TOTALS || off < 0 || off >= 12 || s.out[off as usize].tag != UNKNOWN {
+            error(b"unexpected or duplicate caller write");
+            return None;
+        }
+        if value.tag != WORD || s.written >= 12 { error(b"expected initialized 64-bit scalar"); return None; }
+        s.out[off as usize] = value;
+        s.written += 1;
+    }
+    Some(())
+}
+
+fn indexed(s: &State, pool: &mut Pool, base: usize, index: usize, narrow: bool) -> Option<Term> uses alloc,io {
+    let obj = read(&s,base)?;
+    let pos = read(&s,index)?;
+    if s.entering || obj.tag != DATA || pos.tag != WORD { return invalid(b"unproved row address"); }
+    let i = entry(&pool,pos.id)?;
+    if !equal(&i,b"i") { return invalid(b"unproved row address"); }
+    if narrow != (obj.id == 0 || obj.id == 7) { return invalid(b"wrong column width or stride"); }
+    column(&mut pool,obj.id,false)
+}
+
+const EQ: usize = 0;
+const LO: usize = 1;
+const LS: usize = 2;
+const HS: usize = 3;
+
+fn flags(s: &mut State, pool: &mut Pool, key: usize, formula: &[u8]) -> Option<()> uses alloc {
+    if key >= 4 { return None; }
+    let clear = Term { tag:UNKNOWN, id:0 };
+    s.flags = [clear;4];
+    s.flags[key] = text(&mut pool,WORD,&formula)?;
+    Some(())
+}
+
+fn flag(s: &State, key: usize) -> Option<Term> uses io {
+    if key >= 4 || s.flags[key].tag != WORD { return invalid(b"unmodelled branch condition or stale flags"); }
+    Some(s.flags[key])
+}
+
+fn assign(s: &mut State, pool: &mut Pool, r: usize, tag: u8, value: &[u8]) -> Option<()> uses alloc,io {
+    let t = text(&mut pool,tag,&value)?;
+    write(&mut s,r,t)
+}
+
+struct Next { done: bool, test: Term, yes: usize, no: usize }
+
+fn advance(pc: usize) -> Next { Next { done:false, test:empty(), yes:pc, no:0 } }
+
+fn branch(test: Term, target: usize, fall: usize, reverse: bool) -> Next {
+    if reverse { return Next { done:false, test:test, yes:fall, no:target }; }
+    Next { done:false, test:test, yes:target, no:fall }
+}
+
+// Defer target validation to the path walker so a fallthrough is
+// checked first on an inverted condition, as in the reference decoder.
+fn target(pc: usize, bits: u32, width: u32) -> usize {
+    match std::bit_fields::relative(pc as u64,bits as u64,width,0) {
+        Some(v) => v as usize,
+        None => usize::MAX,
+    }
+}
+
+fn execute(s: &mut State, pool: &mut Pool, w: u32, pc: usize) -> Option<Next> uses alloc,io {
+    if pc >= 299 { return None; }
+    let next = pc+1;
+    let d = (w & 31) as usize;
+    let a = ((w/32) & 31) as usize;
+    let b = ((w/65536) & 31) as usize;
+    let c = ((w/1024) & 31) as usize;
+    let op = w & 0xffc00000;
+    let reg = w & 0xffe0fc00;
+    let cond = target(pc,(w/32) & 0x7ffff,19);
+    let bit = target(pc,(w/32) & 16383,14);
+    let family = s.l.family;
+    let carry = family >= CARRY;
+    let pay = family >= PAYMENT;
+    let room = family >= ROOM;
+    let grouped = family >= GROUPED;
+    let count = family == COUNT;
+    if s.l.frame > 16 { return None; }
+    let frame = 8192*(s.l.frame as u32);
+    if w == 0xd65f03c0 { return Some(Next { done:true, test:empty(), yes:0, no:0 }); }
+    if w == 0xd10003ff+frame || w == 0x910003ff+frame {
+        let allocate = w/16777216 == 0xd1;
+        if allocate == s.frame { error(b"unbalanced frame"); return None; }
+        for j in 32usize..48 { s.slots[j] = empty(); }
+        s.frame = allocate;
+    } else if op == 0xa9000000 || op == 0xa9400000 {
+        let off = std::bit_fields::sign_extend(((w/32768) & 127) as u64,7)?;
+        if off < -64 || off > 63 { return None; }
+        if op == 0xa9000000 {
+            let x = read(&s,d)?;
+            store(&mut s,a,off,x)?;
+            let y = read(&s,c)?;
+            store(&mut s,a,off+1,y)?;
+        } else {
+            if d == c { error(b"overlapping LDP destinations"); return None; }
+            let x = load(&s,&mut pool,a,off)?;
+            let y = load(&s,&mut pool,a,off+1)?;
+            write(&mut s,d,x)?;
+            write(&mut s,c,y)?;
+        }
+    } else if op == 0xf9400000 || op == 0xf9000000 {
+        let off = ((w/1024) & 4095) as i64;
+        if op == 0xf9400000 {
+            let x = load(&s,&mut pool,a,off)?;
+            write(&mut s,d,x)?;
+        } else {
+            let x = read(&s,d)?;
+            store(&mut s,a,off,x)?;
+        }
+    } else if reg == 0xf8607800 || reg == 0x38606800 {
+        let x = indexed(&s,&mut pool,a,b,reg == 0x38606800)?;
+        write(&mut s,d,x)?;
+    } else if (w & 0xffe0ffe0) == 0xaa0003e0 {
+        let x = read(&s,b)?;
+        write(&mut s,d,x)?;
+    } else if (w & 0xffe0ffe0) == 0xaa2003e0 {
+        let x = scalar(&pool,read(&s,b)?)?;
+        let value = render_one(b"(~~~@0@)",&x)?;
+        assign(&mut s,&mut pool,d,WORD,&value)?;
+    } else if (w & 0xffe00000) == 0x52800000 || (w & 0xffe00000) == 0xd2800000 {
+        let value = digits(((w/32) & 65535) as u64)?;
+        assign(&mut s,&mut pool,d,WORD,&value)?;
+    } else if w == 0x92800014 {
+        assign(&mut s,&mut pool,20,WORD,b"top")?;
+    } else if w == 0xd350feea {
+        let x = scalar(&pool,read(&s,23)?)?;
+        let value = render_one(b"(@0@ >>> 16)",&x)?;
+        assign(&mut s,&mut pool,10,WORD,&value)?;
+    } else if w == 0x1200068e || w == 0x12000a8e || (carry && (w == 0x1200078f || w == 0x12000b8b)) ||
+              (pay && (w == 0x120009fe || w == 0x12000deb)) ||
+              (room && (w == 0x12000a3e || w == 0x12000e31 || w == 0x12000e30)) ||
+              (grouped && (w == 0x12000a2e || w == 0x12000e2e)) {
+        let x = byte(&pool,read(&s,a)?)?;
+        let mask = if c == 1 { 3u64 } else if c == 2 { 7u64 } else { 15u64 };
+        let n = digits(mask)?;
+        let value = render_two(b"(@0@ &&& @1@)",&x,&n)?;
+        assign(&mut s,&mut pool,d,BYTE,&value)?;
+    } else if w == 0x710005df || w == 0x71000ddf || (carry && (w == 0x710005ff || w == 0x71000d7f)) ||
+              (pay && w == 0x710007df) || (count && w == 0x710011df) {
+        let x = byte(&pool,read(&s,a)?)?;
+        let n = digits(c as u64)?;
+        let expr = render_two(b"@0@ = @1@",&x,&n)?;
+        flags(&mut s,&mut pool,EQ,&expr)?;
+    } else if reg == 0x8b000000 || (carry && reg == 0xab000000 && d != 31) ||
+              (w & 0xffe0fc1f) == 0xab00001f {
+        let x = scalar(&pool,read(&s,a)?)?;
+        let y = scalar(&pool,read(&s,b)?)?;
+        if reg == 0x8b000000 || d != 31 {
+            let value = render_two(b"(@0@ + @1@)",&x,&y)?;
+            assign(&mut s,&mut pool,d,WORD,&value)?;
+        }
+        if reg == 0xab000000 {
+            let fits = render_two(b"@1@.toNat + @0@.toNat < 2^64",&x,&y)?;
+            flags(&mut s,&mut pool,LO,&fits)?;
+        }
+    } else if (w & 0xfffffc00) == 0x91000400 {
+        let x = scalar(&pool,read(&s,a)?)?;
+        let value = render_one(b"(@0@ + 1)",&x)?;
+        assign(&mut s,&mut pool,d,WORD,&value)?;
+    } else if (w & 0xffe0fc1f) == 0xeb00001f {
+        let x = scalar(&pool,read(&s,a)?)?;
+        let y = scalar(&pool,read(&s,b)?)?;
+        let eq = render_two(b"@0@ = @1@",&x,&y)?;
+        let ls = render_two(b"@0@ ≤ @1@",&x,&y)?;
+        flags(&mut s,&mut pool,EQ,&eq)?;
+        s.flags[LS] = text(&mut pool,WORD,&ls)?;
+    } else if (w & 0xfffffc1f) == 0xb100041f {
+        let x = scalar(&pool,read(&s,a)?)?;
+        let eq = render_one(b"@0@ + 1 = 0",&x)?;
+        flags(&mut s,&mut pool,EQ,&eq)?;
+    } else if w == 0xfa5b91c0 || (carry && w == 0xfa5e9360) || (count && w == 0xfa5b21c0) {
+        let key = if w == 0xfa5b21c0 { HS } else { LS };
+        let prev = scalar(&pool,flag(&s,key)?)?;
+        let x = scalar(&pool,read(&s,a)?)?;
+        let y = scalar(&pool,read(&s,b)?)?;
+        let eq = render_three(b"@0@ ∧ @1@ = @2@",&prev,&x,&y)?;
+        flags(&mut s,&mut pool,EQ,&eq)?;
+    } else if carry && ((w & 0xfffffc00) == 0xba1f0000 ||
+              (room && (w & 0xffe0fc00) == 0x9a803400 && a == b)) {
+        let high = scalar(&pool,read(&s,a)?)?;
+        let fits = scalar(&pool,flag(&s,LO)?)?;
+        let value = render_two(b"(if @0@ then @1@ else @1@ + 1)",&fits,&high)?;
+        assign(&mut s,&mut pool,d,WORD,&value)?;
+        if (w & 0xfffffc00) == 0xba1f0000 {
+            let no_carry = render_two(b"@0@.toNat + (if @1@ then 0 else 1) < 2^64",&high,&fits)?;
+            flags(&mut s,&mut pool,LO,&no_carry)?;
+        }
+    } else if carry && (w & 0xffffffe0) == 0x1a9f37e0 {
+        let fits = flag(&s,LO)?;
+        write(&mut s,d,term(BIT,fits.id))?;
+    } else if carry && (w & 0xfef80000) == 0x36000000 {
+        let t = read(&s,d)?;
+        if t.tag != BIT { error(b"expected the high carry bit"); return None; }
+        return Some(branch(term(WORD,t.id),bit,next,w/16777216 == 0x37));
+    } else if (pay && w == 0x7200013f) || (room && (w == 0x7200023f || w == 0x7200021f)) ||
+              (grouped && w == 0x720001df) {
+        let t = read(&s,a)?;
+        if t.tag != BIT { error(b"missing carry bit"); return None; }
+        let expr = entry(&pool,t.id)?;
+        flags(&mut s,&mut pool,EQ,&expr)?;
+    } else if (pay && (w == 0x7a440bc0 || w == 0x7a4b0960)) ||
+              (room && (w == 0x7a4b0a20 || w == 0x7a4b0a00)) ||
+              (grouped && (w == 0x7a4409c0 || w == 0x7a4b09c0)) {
+        let prev = scalar(&pool,flag(&s,EQ)?)?;
+        let x = byte(&pool,read(&s,a)?)?;
+        let y = digits(b as u64)?;
+        let eq = render_three(b"@0@ ∧ @1@ = @2@",&prev,&x,&y)?;
+        flags(&mut s,&mut pool,EQ,&eq)?;
+    } else if (pay && (w == 0x9a9f05ef || w == 0x9a9f0521)) ||
+              (room && (w == 0x9a9f04a5 || w == 0x9a9f0621 || w == 0x9a9f0421 || w == 0x9a9f0601)) ||
+              (grouped && (w == 0x9a9f05c1 || w == 0x9a9f0631)) {
+        let eq = scalar(&pool,flag(&s,EQ)?)?;
+        let x = literal(&pool,read(&s,a)?)?;
+        let value = render_two(b"(if @0@ then @1@ else 1)",&eq,&x)?;
+        assign(&mut s,&mut pool,d,STATUS,&value)?;
+    } else if (pay && w == 0x9a8f1161) || (room && (w == 0x9a851021 || w == 0x9a811221)) ||
+              (grouped && w == 0x9a911201) {
+        let no = read(&s,b)?;
+        if no.tag != STATUS { error(b"missing conditional result"); return None; }
+        let eq = scalar(&pool,flag(&s,EQ)?)?;
+        let y = entry(&pool,no.id)?;
+        let x = literal(&pool,read(&s,a)?)?;
+        let value = render_three(b"(if @0@ then @1@ else @2@)",&eq,&y,&x)?;
+        assign(&mut s,&mut pool,d,STATUS,&value)?;
+    } else if (pay && w == 0x9a891521) || (room && (w == 0x9a911621 || w == 0x9a901601)) ||
+              (grouped && w == 0x9a8e15c1) {
+        let eq = scalar(&pool,flag(&s,EQ)?)?;
+        let x = literal(&pool,read(&s,a)?)?;
+        if x.len() != 1 || x[0] >= 55 { error(b"unknown result code"); return None; }
+        let inc = [x[0]+1];
+        let value = render_three(b"(if @0@ then @1@ else @2@)",&eq,&inc,&x)?;
+        assign(&mut s,&mut pool,d,STATUS,&value)?;
+    } else if (grouped && w == 0xeb1a0323) || (count && w == 0xeb1a032e) {
+        let x = scalar(&pool,read(&s,a)?)?;
+        let y = scalar(&pool,read(&s,b)?)?;
+        let value = render_two(b"(@0@ - @1@)",&x,&y)?;
+        assign(&mut s,&mut pool,d,WORD,&value)?;
+        if w == 0xeb1a0323 {
+            let expr = render_two(b"@0@ < @1@",&x,&y)?;
+            flags(&mut s,&mut pool,LO,&expr)?;
+        } else {
+            let expr = render_two(b"@1@ ≤ @0@",&x,&y)?;
+            flags(&mut s,&mut pool,HS,&expr)?;
+        }
+    } else if (w & 0xfc000000) == 0x14000000 {
+        return Some(advance(target(pc,w & 0x3ffffff,26)));
+    } else if (w & 0xff000010) == 0x54000000 {
+        let code = w & 15;
+        let key = if code == 0 || code == 1 { EQ }
+                  else if code == 3 || (code == 2 && pay) { LO }
+                  else if code == 9 { LS } else { 4usize };
+        return Some(branch(flag(&s,key)?,cond,next,code == 1 || code == 2));
+    } else if (w & 0x7e000000) == 0x34000000 {
+        let x = read(&s,d)?;
+        let value = if w >= 0x80000000 { scalar(&pool,x)? } else { byte(&pool,x)? };
+        let eq = render_one(b"@0@ = 0",&value)?;
+        let test = text(&mut pool,WORD,&eq)?;
+        return Some(branch(test,cond,next,(w & 0x1000000) != 0));
+    } else if (w & 0xff000000) == 0x36000000 {
+        let pos = ((w/524288) & 31);
+        if pos >= 8 { error(b"unsupported bit index"); return None; }
+        let value = byte(&pool,read(&s,d)?)?;
+        let n = digits(1u64 <<% pos)?;
+        let eq = render_two(b"@0@ &&& @1@ = 0",&value,&n)?;
+        let test = text(&mut pool,WORD,&eq)?;
+        return Some(branch(test,bit,next,false));
+    } else { error(b"unsupported instruction"); return None; }
+    Some(advance(next))
+}
+
+fn result_fields(out: &mut Writer, s: &State, pool: &Pool, more: bool) -> Option<()> uses alloc,io {
+    put(&mut out,b"⟨");
+    for j in 0usize..12 {
+        if j >= 12 { return None; }
+        let loc = s.l.live[j];
+        if loc >= 48 { return None; }
+        let t = if more { s.slots[loc] } else { s.out[j] };
+        let value = scalar(&pool,t)?;
+        if j > 0 { put(&mut out,b", "); }
+        put(&mut out,&value);
+    }
+    put(&mut out,b"⟩");
+    Some(())
+}
+
+fn check_frame(s: &State, more: bool) -> bool {
+    if s.frame != more || s.l.frame < 12 || s.l.frame > 16 { return false; }
+    let save = [28usize,27,26,25,24,23,22,21,20,19,29,30];
+    for i in 0usize..12 {
+        if i >= 12 { return false; }
+        let r = save[i];
+        let loc = if more { 32+s.l.frame-12+i } else { r };
+        if loc >= 48 || s.slots[loc].tag != SAVE || s.slots[loc].id != r { return false; }
+    }
+    true
+}
+
+fn more(out: &mut Writer, s: &State, pool: &Pool) -> Option<()> uses alloc,io {
+    if s.written != 0 || !check_frame(&s,true) { error(b"frame or totals changed at loop head"); return None; }
+    if s.l.caller >= 48 { return None; }
+    let length = scalar(&pool,read(&s,s.l.length)?)?;
+    if s.slots[s.l.caller].tag != TOTALS || !equal(&length,b"n.kind") {
+        error(b"loop head pointer or length invariant");
+        return None;
+    }
+    if s.l.family <= ROOM {
+        let status = scalar(&pool,read(&s,1)?)?;
+        if !equal(&status,b"3") { error(b"loop head status invariant"); return None; }
+    } else if s.l.family == GROUPED && (s.slots[34].tag != DATA || s.slots[34].id != 7) {
+        error(b"missing grouped pointer spill");
+        return None;
+    }
+    for j in 0usize..8 {
+        if j >= 8 { return None; }
+        let loc = s.l.data[j];
+        if loc >= 48 || s.slots[loc].tag != DATA || s.slots[loc].id != j {
+            error(b"loop head pointer invariant");
+            return None;
+        }
+    }
+    let index = scalar(&pool,read(&s,s.l.index)?)?;
+    put(&mut out,b"(.more ");
+    put(&mut out,&index);
+    put(&mut out,b" ");
+    result_fields(&mut out,&s,&pool,true)?;
+    put(&mut out,b")");
+    Some(())
+}
+
+fn returned(out: &mut Writer, s: &State, pool: &Pool) -> Option<()> uses alloc,io {
+    if !check_frame(&s,false) {
+        error(b"return failed to restore SP, saved registers or LR");
+        return None;
+    }
+    let t = read(&s,1)?;
+    let conditional = t.tag == STATUS && s.l.family >= PAYMENT;
+    if s.written != 12 && (!s.entering || s.written != 0 || conditional) {
+        error(b"partial or missing writeback");
+        return None;
+    }
+    let status = if conditional { entry(&pool,t.id)? } else { literal(&pool,t)? };
+    let index = scalar(&pool,read(&s,0)?)?;
+    put(&mut out,b"(.ret ⟨");
+    if s.written == 0 { put(&mut out,b"t"); }
+    else { result_fields(&mut out,&s,&pool,false)?; }
+    put(&mut out,b", ");
+    put(&mut out,&index);
+    put(&mut out,b", ");
+    put(&mut out,&status);
+    put(&mut out,b"⟩)");
+    Some(())
+}
+
+struct Walk {
+    pool: Pool, out: Writer, reached: [bool;299], budget: usize, paths: usize, longest: usize,
+}
+
+fn walk(budget: usize) -> Walk uses alloc {
+    Walk { pool:std::byte_pool::pool(), out:writer(), reached:[false;299], budget:budget, paths:0, longest:0 }
+}
+
+fn line(out: &mut Writer, depth: usize) uses alloc {
+    put(&mut out,b"\n");
+    for i in 0usize..depth { put(&mut out,b"  "); }
+}
+
+// A fork copies the fixed-size machine state and the path's visited
+// sites. Both successors contribute to the same coverage and step budget.
+fn path(ctx: &mut Walk, raw: &[u8], state: State, start: usize, visited: [bool;299],
+        steps: usize, depth: usize, fuel: usize) -> Option<()>
+    uses alloc,io decreases fuel
+{
+    if fuel == 0 || depth > 299 { return None; }
+    let mut s = state;
+    let mut seen = visited;
+    let mut pc = start;
+    let mut length = steps;
+    let mut done = false;
+    for k in 0usize..300 {
+        if length > 0 && pc == s.l.head { break; }
+        if pc >= 299 || pc >= raw.len()/4 || seen[pc] || ctx.budget == 0 {
+            error(b"unbounded path or branch outside function");
+            return None;
+        }
+        if s.l.family >= ROOM && (length >= 100 || ctx.paths >= 128) {
+            error(b"bad path or runaway fork");
+            return None;
+        }
+        let at = pc*4;
+        if length >= 299 || at > raw.len() || raw.len()-at < 4 { return None; }
+        seen[pc] = true;
+        ctx.reached[pc] = true;
+        ctx.budget -= 1;
+        length += 1;
+        let dest = execute(&mut s,&mut ctx.pool,load32(&raw,at),pc)?;
+        if dest.done { done = true; break; }
+        if dest.test.tag != UNKNOWN {
+            let test = scalar(&ctx.pool,dest.test)?;
+            put(&mut ctx.out,b"(if ");
+            put(&mut ctx.out,&test);
+            put(&mut ctx.out,b" then");
+            line(&mut ctx.out,depth+2);
+            path(&mut ctx,&raw,s,dest.yes,seen,length,depth+1,fuel-1)?;
+            line(&mut ctx.out,depth+1);
+            put(&mut ctx.out,b"else");
+            line(&mut ctx.out,depth+2);
+            path(&mut ctx,&raw,s,dest.no,seen,length,depth+1,fuel-1)?;
+            put(&mut ctx.out,b")");
+            return Some(());
+        }
+        pc = dest.yes;
+    }
+    if done { returned(&mut ctx.out,&s,&ctx.pool)?; }
+    else if length > 0 && pc == s.l.head { more(&mut ctx.out,&s,&ctx.pool)?; }
+    else { return None; }
+    if ctx.paths == usize::MAX { return None; }
+    ctx.paths += 1;
+    if length > ctx.longest { ctx.longest = length; }
+    Some(())
+}
+
+fn run_tree(ctx: &mut Walk, raw: &[u8], l: Layout, entering: bool) -> Option<Vec<u8>> uses alloc,io {
+    let s = initial(&mut ctx.pool,l,entering)?;
+    let start = if entering { 0usize } else { l.head };
+    path(&mut ctx,&raw,s,start,[false;299],0,0,300)?;
+    let tree = std::byte_writer::take(&mut ctx.out)?;
+    std::json_string::encode(&tree)
+}
+
+fn sites(a: &Walk, b: &Walk, family: u8, words: usize) -> Option<usize> uses io {
+    let mut count = 0usize;
+    for i in 0usize..words {
+        if i >= 299 || count >= 299 { return None; }
+        if a.reached[i] || b.reached[i] { count += 1; }
+        else if family < ROOM {
+            error(b"unexamined instructions in batch");
+            return None;
+        } else if family == COUNT && i >= 66 && (i < 116 || i >= 120) && (i < 203 || i >= 206) {
+            error(b"unclassified instruction");
+            return None;
+        }
+    }
+    Some(count)
+}
+
+fn stats(out: &mut Writer, ctx: &Walk, l: Layout) -> Option<()> uses alloc,io {
+    let n = sites(&ctx,&ctx,ROOM,l.words)?;
+    put(&mut out,b"{\"head\":");
+    number(&mut out,l.head as u64);
+    put(&mut out,b",\"paths\":");
+    number(&mut out,ctx.paths as u64);
+    put(&mut out,b",\"longest\":");
+    number(&mut out,ctx.longest as u64);
+    put(&mut out,b",\"sites\":");
+    number(&mut out,n as u64);
+    put(&mut out,b"}");
+    Some(())
+}
+
+fn lift(raw: &[u8], family: u8) -> Option<Vec<u8>> uses alloc,io {
+    let first = layout(family,false);
+    let second = layout(family,true);
+    if first.words > 299 || raw.len() != 4*first.words { error(b"unsupported batch function extent"); return None; }
+    let mut a = walk(20000);
+    let left = run_tree(&mut a,&raw,first,family < ROOM)?;
+    let mut b = walk(if family < ROOM { a.budget } else { 20000usize });
+    let right = run_tree(&mut b,&raw,second,false)?;
+    let n = sites(&a,&b,family,first.words)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    put(&mut out,&left);
+    put(&mut out,b",");
+    put(&mut out,&right);
+    if family < ROOM {
+        put(&mut out,b",{\"entry\":");
+        number(&mut out,a.paths as u64);
+        put(&mut out,b",\"iteration\":");
+        number(&mut out,b.paths as u64);
+        put(&mut out,b",\"instructions\":");
+        number(&mut out,first.words as u64);
+    } else {
+        put(&mut out,b",{\"fast\":");
+        stats(&mut out,&a,first)?;
+        put(&mut out,b",\"slow\":");
+        stats(&mut out,&b,second)?;
+        if family == COUNT { put(&mut out,b",\"loop_sites\":"); }
+        else {
+            let hash = std::sha256::hex(&raw);
+            put(&mut out,b",\"sha256\":\"");
+            put(&mut out,&hash);
+            put(&mut out,b"\",\"sites\":");
+        }
+        number(&mut out,n as u64);
+    }
+    put(&mut out,b"}]");
+    finish(out)
+}
+
+
+// Turn only completed leaves into Option results for the Lean reducer.
+fn candidate(tree: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let next = std::source_text::replace_all(&tree,b"(.more ",b"(some <| .more ")?;
+    std::source_text::replace_all(&next,b"(.ret ",b"(some <| .ret ")
+}
+
+fn add_hash(fields: &mut Vec<u8>, key: &[u8], data: &[u8]) -> Option<()> uses alloc {
+    let hash = std::sha256::hex(&data);
+    std::json_members::add(&mut fields,&key,&hash,true)
+}
+
+fn destination(op: &[u8]) -> bool {
+    std::bytes::starts_with(&op,b".jump ") || std::bytes::starts_with(&op,b".bCond ") ||
+    std::bytes::starts_with(&op,b".higher ") || std::bytes::starts_with(&op,b".cbz ") ||
+    std::bytes::starts_with(&op,b".tbz ") || std::bytes::starts_with(&op,b".tbnz ")
+}
+
+// The independent llvm_batch reader has already decoded each instruction
+// and checked the word and address. Never insert raw disassembly into Lean.
+fn operation(out: &mut Writer, op: &[u8]) -> Option<()> uses alloc {
+    if op.len() < 2 || op[0] != 46 { return None; }
+    for i in 0usize..op.len() {
+        if i >= op.len() { return None; }
+        let c = op[i];
+        if !(c == 32 || c == 46 || (c == 45 && i+1 < op.len() && op[i+1] >= 48 && op[i+1] <= 57) ||
+             (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)) { return None; }
+    }
+    if std::bytes::starts_with(&op,b".ccmpHs ") { put(&mut out,&op); return Some(()); }
+    put(&mut out,b".old (");
+    if std::bytes::starts_with(&op,b".higher ") || std::bytes::starts_with(&op,b".incHs ") ||
+       std::bytes::starts_with(&op,b".subs ") {
+        put(&mut out,&op);
+    } else {
+        put(&mut out,b".base (");
+        put(&mut out,&op);
+        put(&mut out,b")");
+    }
+    put(&mut out,b")");
+    Some(())
+}
+
+fn count_machine(fields: &mut Vec<u8>, raw: &[u8], template: &[u8], listing: &[u8])
+    -> Option<Vec<u8>> uses alloc,io
+{
+    let doc = std::json_text::compact(&listing)?;
+    let ops = std::json_value::array_offsets(&doc,0)?;
+    if ops.len() != 299 || raw.len() != 1196 { error(b"wrong LLVM row count"); return None; }
+    let mut words = writer();
+    let mut llvm = writer();
+    let mut edges: Vec<u8> = vec_new();
+    let mut count = 0u64;
+    for i in 0usize..299 {
+        if i >= ops.len() || i >= 299 { return None; }
+        let op = std::json_value::string(&doc,ops[i])?;
+        if i > 0 { put(&mut words,b", "); put(&mut llvm,b",\n  "); }
+        let at = 4*i;
+        if at > raw.len() || raw.len()-at < 4 { return None; }
+        put(&mut words,b"0x");
+        std::byte_writer::hexadecimal(&mut words,load32(&raw,at) as u64,0);
+        operation(&mut llvm,&op)?;
+        if destination(&op) {
+            let mut start = op.len();
+            while start > 0 && start <= op.len() && op[start-1] != 32
+                decreases start
+            { start -= 1; }
+            if start >= op.len() || count >= 299 { return None; }
+            let target = std::decimal::canonical_u64(&op[start..op.len()])?;
+            if target >= 299 { error(b"bad branch destination"); return None; }
+            let key = digits(i as u64)?;
+            let value = digits(target)?;
+            std::json_members::add(&mut edges,&key,&value,false)?;
+            count += 1;
+        }
+    }
+    let jumps = std::json_members::object(&edges)?;
+    let branches = digits(count)?;
+    std::json_members::add(&mut fields,b"instructions",b"299",false)?;
+    std::json_members::add(&mut fields,b"destinations",&jumps,false)?;
+    std::json_members::add(&mut fields,b"branches",&branches,false)?;
+    add_hash(&mut fields,b"body_sha256",&raw)?;
+    let mut bytes = writer();
+    std::byte_writer::decimal_bytes(&mut bytes,&raw,true);
+    let b = finish(bytes)?;
+    let w = finish(words)?;
+    let terms = finish(llvm)?;
+    if b.len() < 2 { return None; }
+    let a = std::source_text::replace_unique(&template,b"@BYTES@",&b[1..b.len()-1])?;
+    let c = std::source_text::replace_unique(&a,b"@WORDS@",&w)?;
+    std::source_text::replace_unique(&c,b"@LLVM@",&terms)
+}
+
+fn emit(raw: &[u8], family: u8, trees: &[u8]) -> Option<Vec<u8>> uses alloc,fs,env,io {
+    let template = std::file_args::read_argument(3,1048576)?;
+    let fast = std::json_value::string(&trees,std::json::item(&trees,0,0))?;
+    let slow = std::json_value::string(&trees,std::json::item(&trees,0,1))?;
+    let pos = std::json::item(&trees,0,2);
+    let stop = std::json::end(&trees,pos);
+    if stop <= pos || stop > trees.len() { return None; }
+    if family < ROOM {
+        let linked = std::source_text::replace_unique(&template,b"@ENTRY@",&fast)?;
+        let code = std::source_text::replace_unique(&linked,b"@ITERATION@",&slow)?;
+        let mut out = writer();
+        put(&mut out,&trees);
+        put(&mut out,b"\n");
+        put(&mut out,&code);
+        return finish(out);
+    }
+    let checks = controls::generate(&raw,family)?;
+    let mut fields: Vec<u8> = vec_new();
+    std::json_members::add(&mut fields,b"controls",&checks.report,false)?;
+    let a = if family == COUNT {
+        let ops = std::file_args::read_argument(4,1048576)?;
+        add_hash(&mut fields,b"fast_tree_sha256",&fast)?;
+        add_hash(&mut fields,b"slow_tree_sha256",&slow)?;
+        count_machine(&mut fields,&raw,&template,&ops)?
+    } else { std::source_text::replace_unique(&template,b"@SLOW@",&slow)? };
+    let f = candidate(&fast)?;
+    let s = candidate(&slow)?;
+    let b = std::source_text::replace_unique(&a,b"@FAST@",&fast)?;
+    let c = std::source_text::replace_unique(&b,b"@FAST_RESULT@",&f)?;
+    let d = std::source_text::replace_unique(&c,b"@SLOW_RESULT@",&s)?;
+    let code = std::source_text::replace_unique(&d,b"@CONTROLS@",&checks.source)?;
+    let extra = std::json_members::object(&fields)?;
+    let report = std::json_edit::overlay(&trees[pos..stop],&extra)?;
+    let mut out = writer();
+    put(&mut out,&report);
+    put(&mut out,b"\n");
+    put(&mut out,&code);
+    finish(out)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,fs,io,env {
+    let mode = std::file_args::path_argument(1)?;
+    let render = std::bytes::starts_with(&mode,b"emit-");
+    let name = if render && mode.len() >= 5 { copy(&mode[5..mode.len()])? } else { copy(&mode)? };
+    let raw = std::file_args::read_argument(2,4096)?;
+    let family = if equal(&name,b"baseline") { BASE }
+                 else if equal(&name,b"carry") { CARRY }
+                 else if equal(&name,b"payment") { PAYMENT }
+                 else if equal(&name,b"room") { ROOM }
+                 else if equal(&name,b"grouped") { GROUPED }
+                 else if equal(&name,b"count") { COUNT }
+                 else { error(b"unknown batch layout"); return None; };
+    let trees = lift(&raw,family)?;
+    if render { return emit(&raw,family,&trees); }
+    Some(trees)
+}
+
+fn main() -> u8 uses alloc,fs,io,env {
+    match run() {
+        Some(bytes) => { print_bytes(&bytes); 0 },
+        None => { error(b"could not lift linked batch"); 1 },
+    }
+}

@@ -1,0 +1,182 @@
+use std::byte_fields::line;
+use std::byte_fields::identifier;
+use std::byte_fields::separated;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::bytes::ends_with;
+use std::unicode::trim;
+use std::template::captures;
+use source::block;
+use source::capture;
+
+fn remember(names: &mut Vec<Vec<u8>>, name: &[u8]) -> Option<()> uses alloc {
+    for i in 0usize..names.len() {
+        if i >= names.len() || equal(&names[i],&name) { return None; }
+    }
+    let value = copy(&name)?;
+    let room = vec_try_reserve(&mut names,1);
+    if !room { return None; }
+    vec_push(&mut names,value);
+    Some(())
+}
+
+fn variants(out: &mut Writer, src: &[u8]) -> Option<Vec<Vec<u8>>> uses alloc {
+    let data = block(&src,b"pub enum Term {",false)?;
+    let mut names: Vec<Vec<u8>> = vec_new();
+    let mut pos = 0usize;
+    while pos < data.len()
+        decreases data.len()-pos
+    {
+        let row = line(&data,pos)?;
+        pos = row.next;
+        let value = trim(&data[row.start..row.end])?;
+        if value.len() == 0 || starts_with(&value,b"//") { continue; }
+        let name = identifier(&value,0)?;
+        if name.start != 0 { return None; }
+        let suffix = copy(&value[name.end..value.len()])?;
+        if !equal(&suffix,b",") &&
+            !(starts_with(&suffix,b"(") && ends_with(&suffix,b"),")) &&
+            !(starts_with(&suffix,b" {") && ends_with(&suffix,b"},"))
+        { return None; }
+        remember(&mut names,&value[0..name.end])?;
+        put(&mut out,b"  | t");
+        put(&mut out,&value[0..name.end]);
+        put(&mut out,b"\n");
+    }
+    if names.len() == 0 { return None; }
+    Some(names)
+}
+
+pub fn expression(rhs: &[u8]) -> Option<Vec<u8>> {
+    if rhs.len() == 0 { return None; }
+    if equal(&rhs,b"true") || equal(&rhs,b"false") { return copy(&rhs); }
+    if equal(&rhs,b"c.is_atomic()") { return copy(b"carrierAtomic"); }
+    if equal(&rhs,b"args.is_empty() && h.is_atomic()") { return copy(b"argsEmpty && childAtomic"); }
+    if equal(&rhs,b"h.is_atomic()") || equal(&rhs,b"e.is_atomic()") { return copy(b"childAtomic"); }
+    if equal(&rhs,b"e.is_name_like()") { return copy(b"childNameLike"); }
+    None
+}
+
+fn pattern(text: &[u8], names: &[Vec<u8>]) -> Option<Vec<u8>> uses alloc {
+    if text.len() < 7 || !starts_with(&text,b"Term::") { return None; }
+    let id = identifier(&text,6)?;
+    if id.start != 6 { return None; }
+    let tail = copy(&text[id.end..text.len()])?;
+    if tail.len() != 0 && !equal(&tail,b" { .. }") {
+        if tail.len() < 2 || tail[0] != 40 || tail[tail.len()-1] != 41 { return None; }
+        for i in 1usize..tail.len()-1 {
+            if i >= tail.len() { return None; }
+            let c = tail[i];
+            if c == 32 || c == 44 || c == 46 || c == 95 ||
+                (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) { continue; }
+            return None;
+        }
+    }
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        if equal(&names[i],&text[id.start..id.end]) { return copy(&names[i]); }
+    }
+    None
+}
+
+fn alternatives(out: &mut Writer, left: &[u8], names: &[Vec<u8>], seen: &mut Vec<Vec<u8>>)
+                -> Option<()> uses alloc {
+    let mut at = 0usize;
+    put(&mut out,b" ");
+    while at < left.len()
+        decreases left.len()-at
+    {
+        let field = separated(&left,at,124)?;
+        at = field.next;
+        let item = trim(&left[field.start..field.end])?;
+        if equal(&item,b"_") { put(&mut out,b" | _"); }
+        else {
+            let tag = pattern(&item,&names)?;
+            remember(&mut seen,&tag)?;
+            put(&mut out,b" | .t");
+            put(&mut out,&tag);
+        }
+    }
+    if left.len() == 0 || ends_with(&left,b"|") { return None; }
+    Some(())
+}
+
+fn classifier(out: &mut Writer, src: &[u8], names: &[Vec<u8>], header: &[u8], name: &[u8])
+              -> Option<()> uses alloc {
+    let data = block(&src,&header,true)?;
+    let code = std::source_text::strip_c_comments(&data)?;
+    let body = trim(&code)?;
+    let arms = capture(&body,b"match self {@0@}")?;
+    let mut seen: Vec<Vec<u8>> = vec_new();
+    put(&mut out,b"set_option linter.unusedVariables false in\ndef ");
+    put(&mut out,&name);
+    put(&mut out,b" (tag : Tag) (carrierAtomic childAtomic childNameLike argsEmpty : Bool) : Bool :=\n  match tag with\n");
+    let mut pos = 0usize;
+    while pos < arms.len()
+        invariant pos <= arms.len()
+        decreases arms.len()-pos
+    {
+        let arrow = find(&arms,b"=>",pos);
+        if arrow < pos || arrow > arms.len() { return None; }
+        if arrow == arms.len() {
+            let tail = trim(&arms[pos..arrow])?;
+            if tail.len() > 0 { return None; }
+            pos = arms.len(); continue;
+        }
+        if arms.len()-arrow < 2 { return None; }
+        let left = copy(&arms[pos..arrow])?;
+        alternatives(&mut out,&left,&names,&mut seen)?;
+        let rhs = separated(&arms,arrow+2,44)?;
+        if rhs.end == arms.len() { return None; }
+        let expr = trim(&arms[rhs.start..rhs.end])?;
+        let result_text = expression(&expr)?;
+        put(&mut out,b" => ");
+        put(&mut out,&result_text);
+        put(&mut out,b"\n");
+        let next = rhs.next;
+        if next <= pos || next > arms.len() { return None; }
+        pos = next;
+    }
+    put(&mut out,b"\n");
+    Some(())
+}
+
+fn wrapper(out: &mut Writer, src: &[u8]) -> Option<()> uses alloc {
+    let body = block(&src,b"pub fn atomic(&mut self, t: &Term) -> Result<(), PrintError> {",true)?;
+    let code = std::source_text::words(&body)?;
+    // Collapsing whitespace must not change a quoted wrapper character.
+    if !std::rust_tokens::same(&code,&body) { return None; }
+    let fields = captures(&code,b"if t.@0@() { self.term(t) } else { self.out.push('@1@'); self.term(t)?; self.out.push('@2@'); Ok(()) }")?;
+    if fields.len() != 3 { return None; }
+    let atomic = equal(&fields[0],b"is_atomic");
+    if !atomic && !equal(&fields[0],b"is_name_like") { return None; }
+    let left = source::quoted_char(&fields[1])?;
+    let right = source::quoted_char(&fields[2])?;
+    put(&mut out,b"set_option linter.unusedVariables false in\ndef wrap (atomic nameLike : Bool) (text : String) : String :=\n  if ");
+    if atomic { put(&mut out,b"atomic"); } else { put(&mut out,b"nameLike"); }
+    put(&mut out,b" then text else ");
+    put(&mut out,&left);
+    put(&mut out,b" ++ text ++ ");
+    put(&mut out,&right);
+    put(&mut out,b"\n\nend NativeProof.StatementOperandSource\n");
+    Some(())
+}
+
+pub fn generate(term: &[u8]) -> Option<Vec<u8>> {
+    if term.len() == 0 { return None; }
+    let mut out = writer();
+    put(&mut out,b"-- Generated by statement_operands.py from crates/ukehi/src/term.rs.\nnamespace NativeProof.StatementOperandSource\n\ninductive Tag where\n");
+    let tags = variants(&mut out,&term)?;
+    put(&mut out,b"  deriving DecidableEq\n\n");
+    let methods = block(&term,b"impl Term {",false)?;
+    classifier(&mut out,&methods,&tags,b"fn is_atomic(&self) -> bool {",b"atomic")?;
+    classifier(&mut out,&methods,&tags,b"fn is_name_like(&self) -> bool {",b"nameLike")?;
+    wrapper(&mut out,&term)?;
+    finish(out)
+}

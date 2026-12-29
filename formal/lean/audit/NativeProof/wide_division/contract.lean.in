@@ -1,0 +1,93 @@
+
+namespace Makoto.WideDivision
+
+example (x : Nat) : decrement x = (2^@1@ + x - 1) % 2^@1@ := rfl
+example (n d e : Nat) : residual n d e =
+    (2^@2@ + n - (e * d) % 2^@2@) % 2^@2@ := rfl
+example (d : Nat) (p : Nat × Nat) : correct d p =
+    (if 2^@4@ ≤ p.2 then (decrement p.1, (p.2 + d) % 2^@2@) else p) := rfl
+example (neg : Bool) (v : BitVec @2@) : sign neg v = (if neg then -v else v) := rfl
+example (k : Nat) (p : Nat × Nat) : shiftStep k p =
+    (if p.1 < 2^(@1@ - k) then ((p.1 <<< k) % 2^@1@, p.2 - k) else p) := rfl
+example (w s : Nat) : shifts w s = @5@ := rfl
+example (width h l : Nat) : pack width h l = ((h <<< @0@) ||| l) % 2^width := rfl
+
+example (n d : Nat) : smallPath n d = (
+    let high := n / 2^@1@ % 2^@1@
+    let divisor := d % 2^@1@
+    let mid := pack @1@ (high % divisor) (n / 2^@0@ % 2^@0@)
+    let low := pack @1@ (mid % divisor) (n % 2^@0@)
+    pack @2@ (pack @2@ (high / divisor) (mid / divisor)) (low / divisor)) := rfl
+
+example (h d : Nat) : prepare h d =
+    (if d / 2^@1@ = 0 then (h / (d % 2^@1@), h % (d % 2^@1@)) else (0, h)) := rfl
+example (d : Nat) : divisorWindow d = (
+    let s := if d / 2^@1@ = 0 then @0@ else @1@
+    shifts ((d / 2^(s - @0@)) % 2^@1@) s) := rfl
+example (d : Nat) (v p : Nat × Nat) (a : Nat) : consume d v p a = (
+    let r := pack @2@ p.2 a
+    let e := ((r / 2^v.2) % 2^@1@) / (v.1 / 2^@0@)
+    let z := @6@
+    (pack @2@ p.1 z.1, z.2)) := rfl
+example (n d : Nat) : mediumPath n d = (
+    let first := if n / 2^@3@ = 0 then 0 else @0@
+    let high := (n / 2^(first + @0@)) % 2^@1@
+    let p := prepare high d
+    let v := divisorWindow d
+    let middle := if @0@ > first then p else consume d v p (n / 2^@0@ % 2^@0@)
+    consume d v middle (n % 2^@0@)) := rfl
+
+example (n d : Nat) : udiv n d = (
+    if d > n / 2 then if n ≥ d then 1 else 0
+    else if d ≤ 2^@0@ - 1 then smallPath n d
+    else if d / 2^@3@ ≠ 0 then
+      let e := (n / 2^@1@ % 2^@1@) / (d / 2^@1@ % 2^@1@)
+      if residual n d e ≥ d then decrement e else e
+    else (mediumPath n d).1) := rfl
+example (n d : Nat) : unsigned n d = (
+    if d = 0 then (0, 0)
+    else if (n ||| d) / 2^@1@ = 0 then
+      let a := n % 2^@1@
+      let b := d % 2^@1@
+      (a / b, a % b)
+    else
+      let q := udiv n d
+      (q, residual n d q)) := rfl
+
+example {n d : Nat} (hn : n < 2^@2@) (hd : 0 < d) :
+    udiv n d = n / d := udiv_correct hn hd
+example {n d : Nat} (hn : n < 2^@2@) (hd : d < 2^@2@) :
+    unsigned n d = if d = 0 then (0, 0) else (n/d, n%d) := unsigned_correct hn hd
+example {n d : Nat} (hn : n < 2^@2@) (hd : 0 < d) (negN negD : Bool) :
+    sign negN (BitVec.ofNat @2@ n) -
+      sign negD (BitVec.ofNat @2@ d) * sign (negN != negD) (BitVec.ofNat @2@ (udiv n d)) =
+      sign negN (BitVec.ofNat @2@ (n%d)) := computedRemainder hn hd negN negD
+
+example (x : BitVec @2@) : negative x = decide (x.toNat / 2^@4@ ≠ 0) := rfl
+example (x : BitVec @2@) : magnitude x = (if negative x then -x else x) := rfl
+example (a b : BitVec @2@) : signedQuotient a b = (
+    let q := BitVec.ofNat @2@ (udiv (magnitude a).toNat (magnitude b).toNat)
+    if negative a != negative b then -q else q) := rfl
+example (a b : BitVec @2@) : signed a b = (
+    if b = 0 then (0, 0)
+    else if (a.toNat ||| b.toNat) / 2^@1@ = 0 then
+      let x := a.toNat % 2^@1@
+      let y := b.toNat % 2^@1@
+      (BitVec.ofNat @2@ (x/y), BitVec.ofNat @2@ (x%y))
+    else
+      let q := signedQuotient a b
+      (q, a - b*q)) := rfl
+example (a b : BitVec @2@) : signedFault a b =
+    decide (b = 0 ∨ (a = BitVec.ofNat @2@ (2^@4@) ∧ b = ~~~(0 : BitVec @2@))) := rfl
+example (a b : BitVec @2@) : checkedSigned a b =
+    (if signedFault a b then none else some ((signed a b).1.toInt, (signed a b).2.toInt)) := rfl
+
+example (a b : BitVec @2@) : signed a b =
+    (if b = 0 then (0, 0) else (a.sdiv b, a.srem b)) := signed_correct a b
+example : signed (BitVec.intMin @2@) (-1) =
+    (BitVec.intMin @2@, 0) := signed_overflow
+example (a b : BitVec @2@) : checkedSigned a b =
+    (if b.toInt = 0 ∨ (a.toInt = -(2^@4@) ∧ b.toInt = -1) then none
+     else some (a.toInt.tdiv b.toInt, a.toInt.tmod b.toInt)) := checkedSigned_correct a b
+
+end Makoto.WideDivision

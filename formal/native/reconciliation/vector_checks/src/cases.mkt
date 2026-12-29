@@ -1,0 +1,106 @@
+use std::bytes::equal;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+
+fn item(out: &mut Writer, requests: bool, request: &[u8], answer: &[u8]) uses alloc {
+    if requests { put(&mut out,&request); }
+    else { put(&mut out,&answer); }
+}
+
+fn instruction(out: &mut Writer, requests: bool, op: &[u8], pc: u64,
+               mask: u64, expected: &[u8]) uses alloc {
+    put(&mut out,b",");
+    if requests {
+        put(&mut out,b"[\"");
+        put(&mut out,&op);
+        put(&mut out,b"\",");
+        number(&mut out,pc);
+        put(&mut out,b",");
+        number(&mut out,mask);
+        put(&mut out,b"]");
+    } else {
+        put(&mut out,b"\"");
+        put(&mut out,&expected);
+        put(&mut out,b"\"");
+    }
+}
+
+fn caller_cases(out: &mut Writer, requests: bool) uses alloc {
+    item(&mut out,requests,b"[\"callers\"]",
+         b"[358,11,32,1,16,[983025,1000000],146,1456,816,1088,33]");
+    item(&mut out,requests,b",[\"depth\",544]",b",\"wrong batch depth\"");
+    item(&mut out,requests,b",[\"outer\",2,160]",b",\"caller frame escape\"");
+    item(&mut out,requests,b",[\"boundary\"]",b",null");
+    instruction(&mut out,requests,b"counter",0x214c8,65536,b"unknown atomic operation");
+    instruction(&mut out,requests,b"counter",0x21930,1,b"diagnostic target");
+    instruction(&mut out,requests,b"counter",0x214e8,32,b"resolver target");
+    instruction(&mut out,requests,b"handler",0x46a98,1,b"wrong handler edge");
+    item(&mut out,requests,b",[\"input\",1048577,\"chain\"]",b",\"invalid grouped chain image\"");
+    item(&mut out,requests,b",[\"input\",1048577,\"slices\"]",b",\"expected chain driver\"");
+    // Hold the symbolic effect fixed while changing only SLEIGH's word.
+    instruction(&mut out,requests,b"sleigh",0x34e0,1,b"Difference");
+    instruction(&mut out,requests,b"sleigh",0x46a88,0x20000000,b"Difference");
+    instruction(&mut out,requests,b"sleigh",0x214c8,65536,b"Difference");
+    instruction(&mut out,requests,b"sleigh",0x214e8,32,b"Difference");
+    instruction(&mut out,requests,b"sleigh",0x21930,1,b"Difference");
+}
+
+fn selector_cases(out: &mut Writer, requests: bool) uses alloc {
+    item(&mut out,requests,b"[\"threshold\",1023,256]",b"false");
+    item(&mut out,requests,b",[\"threshold\",1024,95]",b",false");
+    item(&mut out,requests,b",[\"threshold\",1024,96]",b",true");
+    item(&mut out,requests,b",[\"threshold\",65535,256]",b",true");
+    // Generate the actual summation order. Equal term counts alone do
+    // not distinguish all pairs from a duplicated first pair.
+    for trial in 0usize..3usize {
+        if requests {
+            put(&mut out,b",[\"sum\",[");
+            let end = if trial == 1 { 255usize } else { 256usize };
+            for i in 0usize..end {
+                if i > 255 { return; }
+                if i > 0 { put(&mut out,b","); }
+                let term = if trial == 0 { 255-i } else if i == 255 { 0usize } else { i };
+                number(&mut out,term as u64);
+            }
+            put(&mut out,b"]]");
+        } else if trial == 0 { put(&mut out,b",null"); }
+        else if trial == 1 { put(&mut out,b",\"missing selector term\""); }
+        else { put(&mut out,b",\"unexpected or duplicate selector term\""); }
+    }
+}
+
+fn result_cases(out: &mut Writer, requests: bool) uses alloc {
+    // Eight row fields followed by the indices of saturated limbs.
+    // A conservation failure precedes an invalid kind. For a valid
+    // row the counter overflows before an amount can overflow.
+    item(&mut out,requests,b"[\"row\",[2,10,7,2,0,0,0,0],[]]",b"1");
+    item(&mut out,requests,b",[\"row\",[2,10,7,3,0,0,0,0],[]]",b",6");
+    item(&mut out,requests,b",[\"row\",[0,10,7,3,1,0,0,4],[0]]",b",2");
+    item(&mut out,requests,b",[\"row\",[1,10,10,0,7,8,10,11],[7]]",b",3");
+    item(&mut out,requests,b",[\"row\",[0,10,7,3,0,0,0,4],[0,1,2]]",b",4");
+    item(&mut out,requests,b",[\"row\",[0,10,7,3,0,0,0,4],[1,2]]",b",5");
+    item(&mut out,requests,b",[\"row\",[0,10,7,3,0,0,0,4],[]]",b",0");
+    item(&mut out,requests,b",[\"row\",[1,10,10,0,7,7,10,11],[7,8,9]]",b",4");
+    item(&mut out,requests,b",[\"row\",[1,10,10,0,7,7,10,11],[8,9]]",b",5");
+    item(&mut out,requests,b",[\"row\",[1,10,10,0,7,7,10,11],[]]",b",0");
+    item(&mut out,requests,b",[\"slots\"]",b",true");
+    item(&mut out,requests,b",[\"prefix\",1,0]",b",\"counterexample\"");
+    item(&mut out,requests,b",[\"kind\",0,1]",b",\"counterexample\"");
+    item(&mut out,requests,b",[\"carries\",2,4,6,1]",b",\"counterexample\"");
+}
+
+pub fn column(suite: &[u8], requests: bool) -> Option<Vec<u8>> {
+    let mut out = writer();
+    put(&mut out,b"[");
+    if equal(&suite,b"caller") { caller_cases(&mut out,requests); }
+    else if equal(&suite,b"selector") { selector_cases(&mut out,requests); }
+    else if equal(&suite,b"result") { result_cases(&mut out,requests); }
+    else { return None; }
+    put(&mut out,b"]");
+    let data = finish(out)?;
+    if data.len() <= 2 { return None; }
+    Some(data)
+}

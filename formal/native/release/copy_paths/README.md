@@ -1,10 +1,10 @@
 # Slice copy walks and saved return addresses
 
 The [driver](../link_slot_memory.py) runs the existing [copy
-observer](../../text_copy.py) for the payload and Text routines. It
+observer](../../text_copy) for the payload and Text routines. It
 replays each symbolic proof before asking Makoto to produce the return
 bounds or saved-address proofs. The Text assignment path also uses the
-separate [object observer](../../text_object.py).
+separate [object observer](../../text_object).
 
 From the repository root, use a Kamotsu built from this checkout and the
 Lean toolchain pinned by `formal/lean`. Build `Makoto.NativeLoops` there
@@ -53,7 +53,7 @@ rejects repeated program counters and verifies returning call targets.
 
 Use the same linked image for every input to `--assign-progress`.
 Prepare `$UTF8` with the validator's `--mode complete` and
-`$CONTROL` with `python3 -B formal/native/release/control_bounds.py
+`$CONTROL` with `sh formal/native/release/control_bounds.sh
 --image "$IMAGE" --core "$CORE" --out "$CONTROL"`. The host checks
 the input reports and validator source before compiling and replaying
 `TextAssign.lean`. Separate public directories can be selected with
@@ -64,3 +64,46 @@ rejects eight cycles and five changed observations. Its assignment
 body differs from the store fixture by the linked validator call.
 Replay of this particular module requires the full public proof and
 control directory via the image command above.
+
+## Darwin memory domains
+
+Use the same signed image and Core for all commands. The
+[driver](../memory_domains.sh) reads the linked image and runs the
+independent [field](../field_trace), [slice](../../text_copy)
+and [finalizer](../sha_stream_bounds.py) observers. The [Makoto
+checker](src/darwin.mkt) decodes the import calls and generates
+`MemoryDomains.lean`. The host checks that module with Lean and
+`leanchecker` before writing `memory-domains.json`.
+
+```sh
+release=formal/native/release
+sh "$release/memory_domains.sh" --image "$IMAGE" --core "$CORE" --out "$OUT"
+sh "$release/memory_domains.sh" --image "$IMAGE" --core "$CORE" --out "$RECHECK" \
+    --replay "$OUT/memory-domains.json"
+```
+
+* `copy_paths memory OBS MODEL` checks eight routines and emits the
+  combined theorem. The payload copy reports instruction indices and
+  the field observer reports byte offsets. The checker validates these
+  units separately. It reconstructs the empty and nonempty bulk paths
+  and checks all 64 short-block and 516 long-block finalizer traces.
+* `copy_paths memory-report OBS MODEL IMAGE CORE MAIN FIELD PREFIX SLICE`
+  regenerates the combined source and fingerprints the image, Core and
+  four compiled sources. To compare an existing archive, append the
+  previous receipt and the same four archived sources in order.
+* `bulk`, `clear` and `finalize` expose the same partial checks to the
+  prefix-slot and [mutation drivers](../controls/README.md). The bulk
+  result includes the symbolic declarations, guards and byte offsets.
+
+For the signed image beginning `2b1150f4`, both replays produced the
+same twelve calls, eight reached and four unreachable, and the same
+Lean sources and objects as the original. This assumes initialized,
+nonwrapping typed loans, a disjoint private stack and the Darwin libc
+contracts. It does not verify the internals of libc.
+
+The [captured observations](fixture/memory.json) cover those twelve
+calls. The isolated receipt fixture substitutes small files for the
+image, Core and two prerequisite modules and checks each hash. It also
+rejects 22 changes to the observations, five changed archives and both
+padding controls. The full commands above regenerate the prerequisites
+from a real library.

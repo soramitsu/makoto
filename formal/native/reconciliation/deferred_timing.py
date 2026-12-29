@@ -6,7 +6,6 @@ Elapsed gates use the original criteria. CPU results and order-adjusted
 intervals are diagnostics, with an interval for each case separately.
 """
 import argparse
-import csv
 from dataclasses import replace
 import json
 from math import isfinite
@@ -14,9 +13,10 @@ from pathlib import Path
 from statistics import median
 
 if __package__:
-    from . import delta_verify
+    from . import delta_verify, trajectory
 else:
     import delta_verify
+    import trajectory
 
 import delta
 import delta_runs
@@ -25,6 +25,9 @@ import seed_timing
 
 require = mixes.require
 PAIRS = 120
+
+
+rejects = delta_verify.verify.rejects
 
 
 def _tables(root, name, result, markdown):
@@ -38,20 +41,14 @@ def _trials(folder, seen):
     # Existing readers check the schedules, individual manifests and linked
     # bodies. Reject a copied 120-pair block even if its CSV label changed.
     path = folder / "trials.csv"
-    with path.open(newline="", encoding="ascii") as f:
-        data = csv.DictReader(f, strict=True)
-        require(data.fieldnames, "missing trial header")
-        rust = "rust_columns" if "rust_columns_ns" in data.fieldnames else "rust"
-        groups = {}
-        for row in data:
-            key = row.get("mix", "chain"), row.get("seed")
-            clocks = tuple(int(row[arm + suffix]) for suffix in ("_ns", "_cpu_ns")
-                           for arm in ("makoto", rust))
-            groups.setdefault(key, []).append(clocks)
-    for block in groups.values():
+    data = trajectory.run_checker("reconciliation/caller_consistency", ["--trials", path], ())
+    groups = {}
+    for mix, seed, clocks in json.loads(data):
+        block = list(map(tuple, clocks))
         values = tuple(block)
         require(len(block) == PAIRS and values not in seen, "incomplete or repeated clocks in " + str(path))
         seen.add(values)
+        groups[mix, seed] = block
     return groups
 
 

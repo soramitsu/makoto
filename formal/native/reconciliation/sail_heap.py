@@ -6,16 +6,24 @@ This audit trusts the C ABI, valid C object provenance, libc allocator,
 GMP contract, generated C translation and the absence of races. A boundary
 snapshot cannot by itself rule out transient intra-instruction violations.
 """
+import argparse
 from hashlib import sha256
+import json
 from pathlib import Path
 import re
-from struct import iter_unpack, pack, unpack, unpack_from
+from struct import iter_unpack, pack, pack_into, unpack, unpack_from
 import subprocess
+import sys
+from tempfile import TemporaryDirectory
 
 if __package__:
     from . import vector_storage as storage
 else:
     import vector_storage as storage
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from core_binding import run_checker
+sys.path.pop(0)
 
 HERE = Path(__file__).resolve().parent
 check = storage.check
@@ -212,6 +220,10 @@ FULL_COUNTS = (20_069_980, 2, 2_052_393_225, 35_803, 2_052_316_797, 76_443, 76_4
 MAX_HEAP = len(LAYOUTS)*(16+32768*72)+16
 
 
+def monitor(mode, *data):
+    return run_checker("reconciliation/heap_monitor", [mode], data)
+
+
 def placement(addresses):
     start = min(addresses)
     return sha256(b"".join(pack("<Q", a-start) for a in addresses)).hexdigest()
@@ -261,21 +273,12 @@ def decode(data, counts, samples):
     that the producer performed every check. Bind the same bytes to a fresh
     execution of the generated adapter for that additional evidence.
     """
-    check(len(counts) == 96 and type(samples) is int and 1 < samples <= 20069980,
+    check(type(samples) is int and 0 <= samples < 2**64 and len(counts) == 96,
           "bad heap sample request or counters")
+    request = pack("<13Q", samples, *FULL_COUNTS)
+    high = int(monitor("counts", counts, request))
     counters = unpack("<12Q", counts)
-    n, frames, alloc, resize, retired, peak, live, indices, headers, borrowed, changed, events = counters
-    high = ROOTS+alloc+resize
-    # SUB SP, SP, #32 performs no wide data transfer. The isolated
-    # single-instruction probe has no borrowed GMP stack headers.
-    check(n == samples and frames == len(LAYOUTS) and high < 1 << 64 and
-          alloc-retired == live and 0 < live <= peak < 1 << 21 and peak <= alloc and
-          resize > 0 and min(indices, headers) >= 32*n and borrowed <= headers and
-          (borrowed == 0) == (n == 2) and
-          changed == events == 1,
-          "inconsistent heap counters")
-    if samples == FULL_COUNTS[0]:
-        check(counters == FULL_COUNTS, "different full-run heap counters")
+    peak, live = counters[5:7]
     pos, previous, layouts = 0, {}, []
     for step, digest in LAYOUTS:
         check(pos+16 <= len(data), "short frame prefix")
@@ -299,3 +302,127 @@ def validate(folder, samples=20069980):
     data = storage.read_regular(folder/"heap.bin", MAX_HEAP, "invalid heap snapshots")
     counts = storage.read_regular(folder/"heap-counts.bin", 96, "invalid heap counters")
     return decode(data, counts, samples)
+
+
+def source_controls():
+    observations = bytearray()
+    for item in monitor("probes").splitlines():
+        action, value = item.split(b" ", 1)
+        try:
+            if action == b"vector":
+                output = guard_vector(value)
+            elif action == b"model":
+                output = guard_model(value)
+            elif action == b"runtime":
+                output = guard_runtime(value)
+            elif action == b"symlink":
+                with TemporaryDirectory() as tmp:
+                    path = Path(tmp)
+                    (path/"heap.bin").symlink_to(value.decode())
+                    validate(path)
+                    output = b""
+            elif action == b"frame":
+                words = list(map(int, value.split()))
+                decode(b"", pack("<12Q", *words), words[0])
+                output = b""
+            else:
+                raise RuntimeError("unknown heap source control")
+        except ValueError as error:
+            ok, output = False, str(error).encode()
+        else:
+            ok = True
+        observations.extend(pack("<2Q", ok, len(output))+output)
+    print(monitor("source", observations).decode(), end="")
+
+
+def live(build, gmp):
+    """Link the checker-owned probe only against a trusted local build."""
+    with TemporaryDirectory(prefix="heap-live-") as tmp:
+        path = Path(tmp).resolve()
+        prog = path/"probe"
+        source = HERE/"heap_monitor/probe.c"
+        for name in ("sail_heap.h", "sail_heap.c"):
+            check((build/name).read_bytes() == (HERE/name).read_bytes(), "changed heap monitor")
+        objects = ["heap_model.o", "heap_sail.o", "heap_rts.o", "elf.o", "sail_failure.o"]
+        subprocess.run(["clang", "-I", str(gmp.resolve()/"include"), "-I", ".", "-DHAVE_SETCONFIG",
+                        "-DMAKOTO_SAIL_TRACE", "-DMAKOTO_SAIL_CONTINUOUS", "-O2", "-o", str(prog),
+                        str(source), "sail_heap.c", *objects, "-L", str(gmp.resolve()/"lib"),
+                        "-lgmp", "-lz"], cwd=build, check=True)
+        records = bytearray()
+        for key in monitor("keys").decode():
+            folder = path/key
+            folder.mkdir()
+            result = subprocess.run([prog, key], cwd=folder, capture_output=True)
+            counters = folder/"heap-counts.bin"
+            raw = counters.read_bytes() if counters.is_file() else b""
+            records.extend(pack("<Qq3Q", ord(key), result.returncode, counters.exists(),
+                                len(raw), len(result.stderr)))
+            records.extend(raw)
+            records.extend(result.stderr)
+        return json.loads(monitor("live", records))
+
+
+def wire(run, samples):
+    """Observe the independent wire decoder on each proposed edit."""
+    validate(run, samples)
+    data = storage.read_regular(run/"heap.bin", MAX_HEAP, "invalid heap snapshots")
+    counts = storage.read_regular(run/"heap-counts.bin", 96, "invalid heap counters")
+    decode(data, counts, samples)
+    refusals = bytearray()
+    for line in monitor("wire", data, counts).splitlines():
+        which, length, *fields = line.split()
+        check(which in (b"data", b"counts"), "invalid heap edit")
+        changed = bytearray(data if which == b"data" else counts)
+        size = int(length)
+        del changed[size:]
+        changed.extend(bytes(size-len(changed)))
+        for offset, value in zip(fields[::2], fields[1::2], strict=True):
+            pack_into("<Q", changed, int(offset), int(value))
+        try:
+            decode(changed if which == b"data" else data,
+                   changed if which == b"counts" else counts, samples)
+        except ValueError:
+            refusals.append(1)
+        else:
+            refusals.append(0)
+    return json.loads(monitor("verify", data, counts, refusals))
+
+
+def image(build, run):
+    """Read linked Mach-O symbols separately from the snapshot checks."""
+    model = (build/"armv9.c").read_bytes()
+    check(sha256(model).hexdigest() == storage.MODEL, "different generated model")
+    names = sorted(n.decode() for n in re.findall(rb"// register (\w+)\n", model))
+    decl = storage.declarations(model, names)
+    sizes = storage.common_layout(storage.Mach((build/"heap_model.o").read_bytes(), 1), decl)
+    link = storage.Mach((build/"sail-steps").read_bytes(), 2)
+    section = link.sections[10]
+    symbols = {name: address for name, _, index, _, address in link.symbols if index == 10}
+    storage.disjoint(sizes, symbols, section.address, section.size)
+    ordered = [symbols["_z"+name.replace("z", "zz")] for name in names]
+    data = storage.read_regular(run/"heap.bin", MAX_HEAP, "invalid heap snapshots")
+    lo = min(s.address for s in link.sections[1:])
+    hi = max(s.address+s.size for s in link.sections[1:])
+    header = pack("<5Q", section.address, section.size, len(sizes), lo, hi)+PLACEMENT.encode()+section.name
+    return json.loads(monitor("image", header, b"".join(pack("<Q", a) for a in ordered), data))
+
+
+if __name__ == "__main__":
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("--controls", action="store_true", required=True)
+    cli.add_argument("--build", type=Path, help="trusted local step_replay build directory")
+    cli.add_argument("--gmp", type=Path, default=GMP)
+    cli.add_argument("--run", type=Path, help="recorded model data, never executed")
+    cli.add_argument("--samples", type=int, default=FULL_COUNTS[0])
+    args = cli.parse_args()
+    report = {}
+    if args.build:
+        report["live"] = live(args.build, args.gmp)
+    if args.run:
+        report["wire"] = wire(args.run, args.samples)
+    if args.build and args.run:
+        report["image"] = image(args.build, args.run)
+    if report:
+        print(json.dumps(report, indent=2))
+    else:
+        source_controls()

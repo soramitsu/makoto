@@ -1,0 +1,89 @@
+use std::bytes::copy;
+use std::bytes::equal;
+use std::json::field;
+use std::json_value::string;
+use std::json_value::member_offsets;
+use std::c_tokens::next;
+
+// The true assertion can carry a diagnostic from any single source line.
+// All other characters in the location are part of the expected definition.
+pub fn location(body: &[u8]) -> Option<Vec<u8>> {
+    let found = std::byte_pattern::all(&body,b"\"src/v8_base.sail:@d@.22-@d@.23\"")?;
+    if found.len() != 1 || found[0].captures.len() != 2 { return None; }
+    let i = found[0].start;
+    let j = found[0].end;
+    if j > body.len() || i >= j || j-i < 3 { return None; }
+    if !equal(&found[0].captures[0],&found[0].captures[1]) { return None; }
+    let text = copy(&body[i+1..j-1])?;
+    if text.len() == 0 || text.len() >= body.len() { return None; }
+    Some(text)
+}
+
+// All five Sail definitions are closed patterns with no name captures.
+// In ELIsInHost, the question marks stand for anonymous match variables.
+pub fn sail(pattern: &[u8], body: &[u8]) -> bool {
+    let operators = b"== != << >> => .. >= <= && ||";
+    pattern.len() > 0 && body.len() > 0 && std::source_text::same_tokens(&pattern,&body,&operators)
+}
+
+pub fn generated(pattern: &[u8], body: &[u8]) -> bool {
+    let names = b"zcbz3 zgsz3 zgaz3 zghz3 zuz3 case_ cleanup_ end_cleanup_ end_function_ end_block_exception_ finish_match_";
+    if pattern.len() == 0 || body.len() == 0 { return false; }
+    match std::c_tokens::numbered_bindings(&pattern,&body,&names) {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+// After checking the complete bijection, recover the three scratch names
+// in the format used by the separate check of their globals and lifetime.
+fn scratch(pattern: &[u8], body: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let keys = [b"zghz32",b"zghz33",b"zghz34"];
+    let mut i = 0usize;
+    let mut j = 0usize;
+    let mut k = 0usize;
+    let mut out = std::byte_writer::writer();
+    std::byte_writer::put(&mut out,b"[");
+    while i < pattern.len() && k < keys.len()
+        decreases pattern.len()-i
+    {
+        let a = next(&pattern,i)?;
+        let b = next(&body,j)?;
+        if a.start == a.end || b.start == b.end || a.next <= i { return None; }
+        if equal(&pattern[a.start..a.end],&keys[k]) {
+            let name = std::json_string::encode(&body[b.start..b.end])?;
+            if k > 0 { std::byte_writer::put(&mut out,b","); }
+            std::byte_writer::put(&mut out,&name);
+            k += 1;
+        }
+        i = a.next;
+        j = b.next;
+    }
+    if k != 3 { return None; }
+    std::byte_writer::put(&mut out,b"]");
+    std::byte_writer::finish(out)
+}
+
+pub fn check(templates: &[u8], observed: &[u8], c: bool) -> Option<Vec<u8>> {
+    let group = if c { field(&templates,0,b"generated") } else { field(&templates,0,b"sail") };
+    let rows = member_offsets(&templates,group)?;
+    if rows.len() != (if c { 6usize } else { 5usize }) || std::json::count(&observed,0)? != rows.len() { return None; }
+    let mut slots: Vec<u8> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let key = string(&templates,rows[i].key)?;
+        let template = string(&templates,rows[i].value)?;
+        let body = string(&observed,field(&observed,0,&key))?;
+        if !c {
+            if !sail(&template,&body) { return None; }
+        } else if equal(&key,b"zSCR_GEN_read") {
+            let text = location(&body)?;
+            let expected = std::source_text::replace_unique(&template,b"SOURCE_POSITION",&text)?;
+            if !generated(&expected,&body) { return None; }
+            slots = scratch(&expected,&body)?;
+        } else if !generated(&template,&body) { return None; }
+    }
+    if !c { slots = copy(b"[]")?; }
+    if slots.len() < 2 { return None; }
+    Some(slots)
+}

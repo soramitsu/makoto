@@ -19,17 +19,65 @@ if [[ -z ${OBSERVER_LOGS:-} ]]; then
     OBSERVER_LOGS="$tmp/transport/target/debug/observer_logs"
 fi
 export OBSERVER_LOGS
+if [[ -z ${RUNTIME_ARITHMETIC:-} ]]; then
+    build_audit runtime_arithmetic
+    RUNTIME_ARITHMETIC="$tmp/runtime_arithmetic/target/debug/runtime_arithmetic"
+fi
+export RUNTIME_ARITHMETIC
+if [[ -z ${RUNTIME_RVALUES:-} ]]; then
+    build_audit runtime_rvalues
+    RUNTIME_RVALUES="$tmp/runtime_rvalues/target/debug/runtime_rvalues"
+fi
+export RUNTIME_RVALUES
+if [[ -z ${RUNTIME_FRAMES:-} ]]; then
+    build_audit runtime_frames
+    RUNTIME_FRAMES="$tmp/runtime_frames/target/debug/runtime_frames"
+fi
+export RUNTIME_FRAMES
+if [[ -z ${RUNTIME_REFINEMENT:-} ]]; then
+    build_audit runtime_refinement
+    RUNTIME_REFINEMENT="$tmp/runtime_refinement/target/debug/runtime_refinement"
+fi
+export RUNTIME_REFINEMENT
+if [[ -z ${RECURSIVE_SCHEMAS:-} ]]; then
+    build_audit recursive_schemas
+    RECURSIVE_SCHEMAS="$tmp/recursive_schemas/target/debug/recursive_schemas"
+fi
+export RECURSIVE_SCHEMAS
+if [[ -z ${STATEMENT_OPERANDS:-} ]]; then
+    build_audit statement_operands
+    STATEMENT_OPERANDS="$tmp/statement_operands/target/debug/statement_operands"
+fi
+export STATEMENT_OPERANDS
+if [[ -z ${RUST_SOURCES:-} ]]; then
+    build_audit rust_sources
+    RUST_SOURCES="$tmp/rust_sources/target/debug/rust_sources"
+fi
+export RUST_SOURCES
+if [[ -z ${RECEIPT_IDENTITY:-} ]]; then
+    build_audit receipt_identity
+    RECEIPT_IDENTITY="$tmp/receipt_identity/target/debug/receipt_identity"
+fi
+export RECEIPT_IDENTITY
 bash audit/NativeProof/check_group.sh <<'SOURCES'
 bash audit/NativeProof/evidence_decoder.sh
 bash audit/NativeProof/evidence_wire.sh --controls
-python3 -B audit/NativeProof/selector_dispatch.py
+bash audit/NativeProof/selector_dispatch.sh
 bash audit/NativeProof/lowering.sh context_implications
 bash audit/NativeProof/direct_constructor_refusal.sh
-python3 -B audit/NativeProof/recursive_schemas.py
-python3 -B audit/NativeProof/statement_operand_text.py
-python3 -B audit/NativeProof/statement_terms.py
-python3 -B audit/NativeProof/statement_term_syntax.py
-python3 -B audit/NativeProof/host_matrix.py
+bash audit/NativeProof/recursive_schemas.sh
+bash audit/NativeProof/recursive_schema_corpus/test.sh
+bash audit/NativeProof/emitted_domains/test.sh
+bash audit/NativeProof/scalar_sources/test.sh
+bash audit/NativeProof/direct_receipts/test.sh
+bash audit/NativeProof/selected_sources/test.sh
+bash audit/NativeProof/paired_sources/test.sh
+bash audit/NativeProof/echo_trace/test.sh
+bash audit/NativeProof/statement_operands.sh
+bash audit/NativeProof/statement_operand_text.sh
+bash audit/NativeProof/statement_terms.sh
+bash audit/NativeProof/statement_term_syntax.sh
+bash audit/NativeProof/host_matrix.sh
 bash audit/NativeProof/lowering.sh worklist_table
 bash audit/NativeProof/lowering.sh initial_case
 bash audit/NativeProof/lowering.sh scheduler
@@ -42,8 +90,8 @@ bash audit/NativeProof/lowering.sh binder_read
 bash audit/NativeProof/lowering.sh direct_sequence
 bash audit/NativeProof/lowering.sh direct_equality
 bash audit/NativeProof/lowering.sh structural_intern
-python3 -B audit/NativeProof/ground_source.py --mutations
-python3 -B audit/NativeProof/raw_ground.py --cases
+bash audit/NativeProof/ground_source.sh --mutations
+bash audit/NativeProof/raw_ground.sh --cases
 bash audit/NativeProof/lowering.sh recursive_descent
 bash audit/NativeProof/lowering.sh countdown_projection
 bash audit/NativeProof/lowering.sh countdown_emitted
@@ -65,18 +113,18 @@ bash audit/NativeProof/lowering.sh list_bounds
 bash audit/NativeProof/lowering.sh record_calls
 bash audit/NativeProof/lowering.sh branch_goals
 bash audit/NativeProof/lowering.sh loop_goals
-python3 -B audit/NativeProof/loop_cut.py
+bash audit/NativeProof/loop_cut.sh
 bash audit/NativeProof/lowering.sh pointwise_store
 bash audit/NativeProof/lowering.sh pointwise_ids
 bash audit/NativeProof/lowering.sh pointwise_copy
 bash audit/NativeProof/lowering.sh radix_rules
 bash audit/NativeProof/lowering.sh radix_binders
 bash audit/NativeProof/lowering.sh radix_codec_rules
-python3 -B audit/NativeProof/runtime_arithmetic.py
-python3 -B audit/NativeProof/runtime_frames.py
-python3 -B audit/NativeProof/runtime_rvalues.py
-python3 -B audit/NativeProof/runtime_entry.py
-python3 -B audit/NativeProof/runtime_refinement.py
+bash audit/NativeProof/runtime_arithmetic.sh
+bash audit/NativeProof/runtime_frames.sh
+bash audit/NativeProof/runtime_rvalues.sh
+bash audit/NativeProof/runtime_entry.sh
+bash audit/NativeProof/runtime_refinement.sh
 SOURCES
 lake build --wfail Makoto.V2 Makoto.Proof.Seq Makoto.Proof.Termination Makoto.Proof.Word
 lake env bash audit/NativeProof/check_modules.sh
@@ -87,6 +135,7 @@ lake env bash audit/NativeProof/observer.sh affine_atom --cases
 lake env bash audit/NativeProof/direct_formula.sh --mutations
 bash audit/NativeProof/lowering.sh binder_read --mutations
 bash audit/NativeProof/lowering.sh direct_sequence --mutations
+lake env bash audit/NativeProof/direct_constructor_sequence/test.sh
 bash audit/NativeProof/lowering.sh direct_equality --mutations
 lake env bash audit/NativeProof/mixed_declarations.sh --mutations
 lake env bash audit/NativeProof/observer.sh mixed_integer
@@ -97,26 +146,27 @@ lake env bash audit/NativeProof/observer.sh scoped_visits --mutations
 lake env bash audit/NativeProof/observer.sh mixed_partial_cases
 lake env bash audit/NativeProof/observer.sh sparse_goal --mutations
 lake env bash audit/NativeProof/observer.sh pruned_receipt
-lake env python3 -B audit/NativeProof/linked_library_coverage.py --prove-all
-lake env python3 -B audit/NativeProof/kvstore_controls.py --lean
+lake env bash audit/NativeProof/linked_library_coverage.sh --prove-all
+lake env bash audit/NativeProof/kvstore_controls.sh --lean
 CASES
 # These fixtures build and independently reproduce executables with cc-macos-arm64/1.
 if [[ "$(uname -s)-$(uname -m)" == Darwin-arm64 ]]; then
     MAKOTO_AUDIT_JOBS=1 bash audit/NativeProof/check_group.sh <<'FIXTURES'
-python3 -B audit/NativeProof/source_assumption_cases.py
-python3 -B audit/NativeProof/mixed_receipt.py
-python3 -B audit/NativeProof/bounds_receipt.py
-python3 -B audit/NativeProof/vector_slice_receipt.py
-python3 -B audit/NativeProof/field_slice_receipt.py
-python3 -B audit/NativeProof/branch_execution.py
-python3 -B audit/NativeProof/loop_execution.py
-python3 -B audit/NativeProof/loop_cut_cases.py
-lake env python3 -B audit/NativeProof/symbolic_receipt.py
-lake env python3 -B audit/NativeProof/parsed_assumptions.py
+bash audit/NativeProof/source_assumption_cases.sh
+bash audit/NativeProof/mixed_receipt.sh
+bash audit/NativeProof/bounds_receipt.sh
+bash audit/NativeProof/vector_slice_receipt.sh
+bash audit/NativeProof/field_slice_receipt.sh
+bash audit/NativeProof/branch_execution.sh
+bash audit/NativeProof/loop_execution.sh
+bash audit/NativeProof/loop_cut_cases.sh
+lake env bash audit/NativeProof/symbolic_receipt.sh
+lake env bash audit/NativeProof/parsed_assumptions.sh
 FIXTURES
 fi
 bash audit/NativeProof/check_group.sh <<'MUTATIONS'
-lake env python3 -B audit/NativeProof/receipt_identity.py --controls
+lake env bash audit/NativeProof/receipt_identity.sh --controls
+bash audit/NativeProof/closed_test_receipt.sh --controls
 bash audit/NativeProof/lowering.sh structural_intern --mutations
 bash audit/NativeProof/lowering.sh intern_cases --mutations
 bash audit/NativeProof/observer.sh boolean_traversal --mutations
@@ -135,37 +185,42 @@ bash audit/NativeProof/lowering.sh goal_inventory --mutations
 bash audit/NativeProof/lowering.sh assumption_ledger --mutations --compiled
 bash audit/NativeProof/lowering.sh source_assumptions --mutations
 bash audit/NativeProof/lowering.sh carrier_defaults --mutations --declarations
-python3 -B audit/NativeProof/ground_source.py --big-proofs
+bash audit/NativeProof/ground_source.sh --big-proofs
 bash audit/NativeProof/lowering.sh descent_goal --mutations
 bash audit/NativeProof/lowering.sh runtime_measure --mutations
-python3 -B audit/NativeProof/runtime_refinement.py --mutations
+bash audit/NativeProof/runtime_refinement.sh --mutations
 bash audit/NativeProof/lowering.sh guarded_sum --declaration --mutations
 bash audit/NativeProof/lowering.sh range_rules --mutations
 bash audit/NativeProof/lowering.sh list_bounds --mutations
 bash audit/NativeProof/lowering.sh record_calls --mutations
 bash audit/NativeProof/lowering.sh branch_goals --mutations
 bash audit/NativeProof/lowering.sh loop_goals --mutations
-python3 -B audit/NativeProof/loop_cut.py --mutations
+bash audit/NativeProof/loop_cut.sh --mutations
 bash audit/NativeProof/lowering.sh pointwise_store --mutations
 bash audit/NativeProof/lowering.sh pointwise_ids --mutations
 bash audit/NativeProof/lowering.sh pointwise_copy --mutations
 bash audit/NativeProof/lowering.sh translate_roots --mutations
-python3 -B audit/NativeProof/pointwise_publication.py --mutations
+bash audit/NativeProof/pointwise_publication.sh --mutations
 bash audit/NativeProof/lowering.sh radix_rules --mutations
 bash audit/NativeProof/lowering.sh radix_binders --mutations
 bash audit/NativeProof/lowering.sh radix_codec_rules --mutations
+lake env bash audit/NativeProof/radix_publication.sh --package audit/NativeProof/radix_publication/fixture --mutations
 bash audit/NativeProof/evidence_decoder.sh --wire
-lake env python3 -B audit/NativeProof/selector_dispatch.py --mutations
+lake env bash audit/NativeProof/selector_dispatch.sh --mutations
 bash audit/NativeProof/lowering.sh context_implications --mutations
 bash audit/NativeProof/direct_constructor_refusal.sh --mutations
-lake env python3 -B audit/NativeProof/recursive_schemas.py --mutations
+lake env bash audit/NativeProof/recursive_schemas.sh --mutations
 bash audit/NativeProof/evidence_read.sh
 bash audit/NativeProof/canonical_strings.sh --mutations
 bash audit/NativeProof/serde_certificate.sh --mutations
-python3 -B audit/NativeProof/direct_closure.py --controls
-python3 -B audit/NativeProof/statement_syntax.py --controls
+bash audit/NativeProof/direct_closure.sh --controls
+bash audit/NativeProof/statement_syntax.sh --controls
+lake env bash audit/NativeProof/receipt_identity/test.sh
 bash audit/NativeProof/lowering.sh statement_carriers --mutations
-python3 -B audit/NativeProof/statement_operand_text.py --mutations
+bash audit/NativeProof/statement_operands.sh --mutations
+bash audit/NativeProof/statement_operand_text.sh --mutations
+lake env bash audit/NativeProof/statement_terms.sh --mutations
+lake env bash audit/NativeProof/statement_term_syntax.sh --mutations
 bash audit/NativeProof/lowering.sh statement_frame --mutations
 bash audit/NativeProof/lowering.sh goal_connectives --mutations
 bash audit/NativeProof/lowering.sh well_formed_types --mutations

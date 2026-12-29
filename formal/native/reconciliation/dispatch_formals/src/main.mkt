@@ -1,0 +1,79 @@
+mod reader;
+mod checks;
+mod controls;
+mod report;
+use std::bytes::equal;
+use std::file_args::read_argument;
+
+fn files(n: usize, first: usize) -> Option<Vec<Vec<u8>>> uses env,fs,alloc {
+    if n > 64 || first > 16 { return None; }
+    let mut inputs: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..n {
+        let bytes = read_argument(i+first,12582912)?;
+        let room = vec_try_reserve(&mut inputs,1);
+        if !room { return None; }
+        vec_push(&mut inputs,bytes);
+    }
+    Some(inputs)
+}
+
+fn document(i: usize) -> Option<Vec<u8>> uses env,fs,alloc {
+    let data = read_argument(i,8388608)?;
+    std::json_object::checked(&data)
+}
+
+fn run() -> Option<Vec<u8>> uses env,fs,alloc {
+    let mode = std::file_args::path_argument(1)?;
+    if equal(&mode,b"source") {
+        let raw = read_argument(2,65536)?;
+        let names = std::json_object::checked(&raw)?;
+        let keys = std::json_value::array_offsets(&names,0)?;
+        let texts = files(keys.len(),3)?;
+        return reader::source(&names,&texts);
+    }
+    if equal(&mode,b"target") {
+        let model = read_argument(2,536870912)?;
+        let raw = read_argument(3,8388608)?;
+        let tables = std::json_object::checked(&raw)?;
+        let groups = std::json_value::member_offsets(&tables,0)?;
+        let texts = files(groups.len(),4)?;
+        return reader::target(&model,&tables,&texts);
+    }
+    if equal(&mode,b"bind") {
+        let data = read_argument(2,1048576)?;
+        let row = std::json_object::checked(&data)?;
+        let binding = checks::bind(&row)?;
+        if binding.len() == 0 || binding[0] != 91 { return None; }
+        return Some(binding);
+    }
+    if equal(&mode,b"controls") {
+        let data = read_argument(2,1048576)?;
+        let rows = std::json_object::checked(&data)?;
+        let parts = std::json_value::array_offsets(&rows,0)?;
+        let mut cases = controls::Cases { empty:vec_new(), single:vec_new(), equal_width:vec_new(), escaped:vec_new() };
+        for i in 0usize..parts.len() {
+            if i >= parts.len() { return None; }
+            let a = parts[i];
+            let b = std::json::end(&rows,a);
+            if a >= b || b > rows.len() { return None; }
+            controls::select(&mut cases,&rows[a..b])?;
+        }
+        return controls::run(&cases);
+    }
+    if equal(&mode,b"documents") {
+        let source = document(2)?;
+        let generated = document(3)?;
+        let sail = document(4)?;
+        let c = document(5)?;
+        let inputs = document(6)?;
+        return report::documents(&source,&generated,&sail,&c,&inputs);
+    }
+    None
+}
+
+fn main() -> u8 uses env,fs,alloc,io {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid decoder signature\n"); 1 },
+    }
+}

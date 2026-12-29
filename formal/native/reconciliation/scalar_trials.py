@@ -7,8 +7,7 @@ import re
 import struct
 from tempfile import TemporaryDirectory
 
-import feature_bank as bank
-import feature_trials as driver
+import terminal_boot as driver
 import operand_proofs as proof
 import scalar_guards as guards
 from open_operands import abi, base, check, read
@@ -117,7 +116,7 @@ def harness(packet,arm,root):
     body = model[spans["zCurrentInstrSet"]]
     abi.census.correspond(SELECT.encode(),body)
     ids["zCurrentInstrSet"] = digest(body)
-    features = json.loads(read(root/"feature-bank/report.json",1<<20,bank.PIN))
+    features = json.loads(read(root/"feature-bank/report.json",1<<20,driver.FEATURES))
     check(features["model"] == abi.dec.MODEL and
           features["features"][4:8] == ["FEAT_AA64EL"+str(i) for i in range(4)] and
           digest(model[spans["zIsFeatureImplemented"]]) == features["fragments"]["zIsFeatureImplemented"],
@@ -300,7 +299,7 @@ def main():
     data = {"scalar.c":source,"observed.bin":raw,"scans.json":proof.serialized(scans),
             "routes.json":proof.serialized(runs)}
     data.update({k+".lean":v.encode() for k,v in files.items()})
-    summary = dict(model=abi.dec.MODEL,object=driver.OBJECT,features=bank.PIN,
+    summary = dict(model=abi.dec.MODEL,object=driver.OBJECT,features=driver.FEATURES,
                    runtime=driver.reset.NEW_RUNTIME,executable=program,bodies=ids,
                    observations=len(raw)//8,scans=len(scans)*2,instructions=counts,
                    states=sum(counts.values()),positive_it=16*240,memop="MemOp_LOAD",

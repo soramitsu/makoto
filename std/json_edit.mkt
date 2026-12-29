@@ -1,3 +1,4 @@
+use std::json_string::encode;
 use std::json::end;
 use std::json::item;
 use std::json::member;
@@ -110,7 +111,7 @@ pub fn swap_values(doc: &[u8], a: usize, b: usize) -> Option<Vec<u8>> {
 
 // Visit each object in its original order. Keep the spelling of the
 // first key even if the patch spells that key using different escapes.
-fn members(out: &mut Vec<u8>, doc: &[u8], other: &[u8], table: &Index, base: bool)
+fn members(out: &mut Vec<u8>, doc: &[u8], other: &[u8], table: &Index, base: bool, replace: bool)
     -> Option<()> uses alloc
 {
     let mut at = 1usize;
@@ -131,6 +132,7 @@ fn members(out: &mut Vec<u8>, doc: &[u8], other: &[u8], table: &Index, base: boo
                 Some(p) => {
                     let stop = end(&other, p);
                     if p >= stop || stop > other.len() { return None; }
+                    if !replace && !equal(&doc[m.value..m.limit], &other[p..stop]) { return None; }
                     append(&mut out, &other[p..stop])
                 },
                 None => append(&mut out, &doc[m.value..m.limit]),
@@ -142,7 +144,7 @@ fn members(out: &mut Vec<u8>, doc: &[u8], other: &[u8], table: &Index, base: boo
     Some(())
 }
 
-pub fn overlay(doc: &[u8], patch: &[u8]) -> Option<Vec<u8>> {
+fn merge(doc: &[u8], patch: &[u8], replace: bool) -> Option<Vec<u8>> uses alloc {
     if doc.len() == 0 || patch.len() == 0 { return None; }
     let a = compact(&doc)?;
     let b = compact(&patch)?;
@@ -152,9 +154,44 @@ pub fn overlay(doc: &[u8], patch: &[u8]) -> Option<Vec<u8>> {
     let mut out: Vec<u8> = vec_new();
     let start = append(&mut out, b"{");
     if !start { return None; }
-    members(&mut out, &a, &b, &right, true)?;
-    members(&mut out, &b, &a, &left, false)?;
+    members(&mut out, &a, &b, &right, true, replace)?;
+    members(&mut out, &b, &a, &left, false, replace)?;
     let closed = append(&mut out, b"}");
     if !closed { return None; }
     Some(out)
+}
+
+pub fn overlay(doc: &[u8], patch: &[u8]) -> Option<Vec<u8>> {
+    if doc.len() == 0 || patch.len() == 0 { return None; }
+    merge(&doc, &patch, true)
+}
+
+pub fn union(left: &[u8], right: &[u8]) -> Option<Vec<u8>> {
+    if left.len() == 0 || right.len() == 0 { return None; }
+    merge(&left, &right, false)
+}
+
+pub fn set_member(doc: &[u8], pos: usize, name: &[u8], replacement: &[u8]) -> Option<Vec<u8>> {
+    if pos >= doc.len() || !value_start(&doc,pos) || doc[pos] != 123 { return None; }
+    let table = index(&doc,pos)?;
+    match get(&table,&name) {
+        Some(value) => { return replace_value(&doc,value,&replacement); },
+        None => {},
+    }
+    let key = encode(&name)?;
+    let value = compact(&replacement)?;
+    let stop = end(&doc,pos);
+    if stop <= pos+1 || stop > doc.len() || doc[stop-1] != 125 { return None; }
+    let mut field: Vec<u8> = vec_new();
+    if stop-1 > pos+1 {
+        let comma = append(&mut field,b",");
+        if !comma { return None; }
+    }
+    let quoted = append(&mut field,&key);
+    if !quoted { return None; }
+    let colon = append(&mut field,b":");
+    if !colon { return None; }
+    let written = append(&mut field,&value);
+    if !written { return None; }
+    replace_span(&doc,stop-1,stop-1,&field)
 }

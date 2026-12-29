@@ -1,13 +1,14 @@
-"""Independent coverage and data checks for the linked assertion path.
+"""Capstone and symbolic memory bindings for the private assertion handler.
 
-The static Lean modules in this checkout are trusted source. The two
-generated modules must encode the pinned file and its exact site list.
-No solver report, executable, or imported object is read as code here.
+The native reader checks the fetched words, decoded control flow and Lean
+sources against the image. Keep the external instruction semantics and
+symbolic stack replay independent of the native extraction.
 """
 from copy import copy
-from hashlib import sha256
+from dataclasses import replace
+import json
 from pathlib import Path
-import struct
+import sys
 
 if __package__:
     from . import image_integrity, isa_runtime as rt
@@ -15,6 +16,11 @@ else:
     import image_integrity
     import isa_runtime as rt
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from core_binding import encoded, run_checker
+sys.path.pop(0)
+
+PACKAGE = "reconciliation/handler_checks"
 check, equal, BASE = rt.check, rt.equal, rt.BASE
 HERE = Path(__file__).resolve().parent
 # Consecutive fetch ranges in execution order. Calls can target PC+4.
@@ -34,68 +40,32 @@ EXPECTED = dict(words=91, blocks=7, calls=6, branches=2, conditional=2,
                 sha256="7aa5f546de07ca4d8a2a86604b6aa3ff5cf4105959d5f448038960408d10ba92")
 
 
+def _operand(tag, value):
+    if tag == 0:
+        return value
+    if tag == 1:
+        return rt.STACK - (-value) if value < 0 else rt.STACK + value
+    if tag == 2:
+        return BASE + value
+    if tag == 3:
+        return rt.mem.SAVED[f"x{value}"]
+    raise ValueError("unknown handler operand")
+
+
 def _transfers():
-    """Offsets are relative to handler entry SP, independent of Capstone."""
-    s, r = rt.STACK, rt.mem.SAVED
-    # Each record gives the first byte, element size and ordered values.
-    stores = {
-        0x45b7c: (-16, 8, r["x29"], BASE+0x34e4),
-        0x45b84: (-32, 8, s+96, s+112),
-        0x45fd4: (-48, 8, s-16, BASE+0x45b9c),
-        0x45fdc: (-176, 8, s-32, BASE+0x5c0b0),
-        0x45fe0: (-160, 8, s-24, BASE+0x5c0b0),
-        0x45ff0: (-144, 8, BASE+0x4d439, 2),
-        0x46004: (-112, 8, s-144, BASE+0x13b10),
-        0x46014: (-96, 8, s-176, BASE+0x13b30),
-        0x4601c: (-80, 8, s-160, BASE+0x13b30),
-        0x46080: (-192, 8, s-48, BASE+0x4607c),
-        0x46088: (-232, 8, BASE+0x50985, s-112),
-        0x46090: (-216, 8, s-232, BASE+0x5c228),
-        0x46098: (-200, 2, 1),
-        0x40de0: (-256, 8, s-192, BASE+0x460a4),
-        0x40dec: (-280, 8, s-232, BASE+0x5c228),
-        0x40df0: (-264, 8, s-216),
-        0x408a8: (-304, 8, s-256, BASE+0x40dfc),
-        0x408b8: (-336, 8, r["x20"], r["x19"]),
-        0x408bc: (-320, 8, s-304, BASE+0x408b4),
-        0x408d4: (-344, 8, s-280),
-        0x408d8: (-368, 8, -1),
-        0x214ac: (-384, 8, s-320, BASE+0x408f8),
-        0x214b4: (-600, 8, s-368, BASE+0x5d570),
-        0x214b8: (-584, 8, BASE+0x5c228),
-    }
-    for i in range(5):
-        stores[0x21498+4*i] = (-464+16*i, 8, r[f"x{28-2*i}"], r[f"x{27-2*i}"])
-    loads = {
-        0x40de8: (-216, 8, s-232, BASE+0x5c228),
-        0x408c4: (-280, 8, s-232),
-        0x408c8: (-224, 8, s-112),
-        0x408dc: (-272, 8, BASE+0x5c228, s-216),
-        0x408e0: (-200, 1, 1),
-        0x408e4: (-199, 1, 0),
-    }
-    return stores, loads
+    plan = json.loads(run_checker(PACKAGE, ["transfers"], []))
+    return tuple({pc: (at, width, *(_operand(*value) for value in operands))
+                  for pc, at, width, *operands in group} for group in plan)
 
 
 def _bind(data, ops):
-    check(len(ops) == len(PC) == len(set(PC)), "handler coverage")
-    body = sha256()
-    for pc, op in zip(PC, ops, strict=True):
+    observed = []
+    for op in ops:
         ins = op.ins
-        check(ins.address == BASE+pc, "handler pc")
-        raw = data[pc:pc+4]
-        check(len(raw) == 4 and raw == ins.bytes, "handler word")
-        body.update(raw)
-        if pc in EDGES:
-            mnemonic, target = EDGES[pc]
-            check(ins.mnemonic == mnemonic and ins.operands[-1].imm == BASE+target,
-                  "handler edge")
-        check(op.conditional == (pc in (0x45ff4, 0x408cc)), "handler predicate")
-        check(("x30" in op.changes) == (ins.mnemonic == "bl"), "handler link write")
-    check(body.hexdigest() == EXPECTED["sha256"], "handler digest")
-    check(rt.STOP == 0x214c8 and data[rt.STOP:rt.STOP+4] == bytes.fromhex("29012af8"),
-          "handler boundary")
-    return body.hexdigest()
+        target = ins.operands[-1].imm if ins.mnemonic in ("b", "bl", "tbnz", "cbnz") else None
+        observed.append([ins.address, ins.bytes.hex(), ins.mnemonic, target,
+                         op.conditional, "x30" in op.changes])
+    return run_checker(PACKAGE, ["bind"], [data, encoded([rt.STOP, observed])]).decode()
 
 
 def _accesses(state, op, write, record):
@@ -148,37 +118,48 @@ def _replay(ops, entry):
     return reads, writes, -depth, len(state.memory)
 
 
-def _controls(data, ops, entry):
-    rejected = {}
+def _edit(data, ops, entry, command, index, value=None):
+    if command == "drop":
+        return _bind(data, ops[:-index])
+    if command == "target":
+        changed = bytearray(data)
+        changed[index] ^= value
+        other = list(ops)
+        other[PC.index(index)] = rt.instruction(bytes(changed), index)
+        return _bind(changed, other)
+    if command in ("reverse", "truncate", "spill"):
+        other = list(ops)
+        op = other[index] = copy(ops[index])
+        op.memory = list(op.memory)
+        if command == "reverse":
+            op.memory.reverse()
+        elif command == "truncate":
+            op.memory.pop()
+        else:
+            op.memory[0] = replace(op.memory[0], value=rt.const(0, value))
+        return _replay(other, entry)
+    changed = copy(entry)
+    if command == "register":
+        changed.regs = {**entry.regs, f"x{index}": rt.const(value)}
+        return _handoff(changed)
+    if command == "lane":
+        changed.memory = dict(entry.memory)
+        changed.memory[index] = (entry.memory[index][0], value)
+        return _replay(ops, changed)
+    raise ValueError("unknown handler control")
 
-    def reject(reason, fn, *args):
+
+def _controls(data, ops, entry, suite="audit"):
+    observations = []
+    for request in json.loads(run_checker(PACKAGE, ["requests", suite], [])):
         try:
-            fn(*args)
-        except ValueError as e:
-            check(str(e) == reason, f"unexpected handler rejection {e}")
-            rejected[reason] = True
-            return
-        raise ValueError("accepted change to " + reason)
-
-    reject("handler coverage", _bind, data, ops[:-1])
-    # Change the not-taken target in both the file and the decoded operand.
-    pc = 0x408cc
-    changed = bytearray(data)
-    changed[pc] ^= 32
-    other = list(ops)
-    other[PC.index(pc)] = rt.instruction(bytes(changed), pc)
-    reject("handler edge", _bind, changed, other)
-    pair = copy(ops[1])
-    pair.memory = pair.memory[::-1]
-    reject("handler address", _replay, [ops[0], pair, *ops[2:]], entry)
-    pair.memory = ops[1].memory[:-1]
-    reject("handler transfer count", _replay, [ops[0], pair, *ops[2:]], entry)
-    wrong = copy(entry)
-    wrong.regs = dict(entry.regs, x18=rt.const(0))
-    reject("handler register x18", _handoff, wrong)
-    wrong.regs = dict(entry.regs, x10=rt.const(2))
-    reject("handler register x10", _handoff, wrong)
-    return rejected
+            _edit(data, ops, entry, *request)
+        except ValueError as error:
+            observations.append(str(error))
+        else:
+            observations.append(None)
+    faults = json.loads(run_checker(PACKAGE, ["check", suite], [encoded(observations)]))
+    return dict.fromkeys(faults, True)
 
 
 def audit(data, ops, entry, *, mutations=False):
@@ -192,70 +173,30 @@ def audit(data, ops, entry, *, mutations=False):
     return dict(result, rejected=_controls(data, ops, entry) if mutations else {})
 
 
-# Both signed links have the same instructions and site list. Check the
-# entire generated table, including imports and theorem bodies, after
-# independently deriving the rows from the image's little-endian words.
-TABLE_SHA256 = "2516135fba4563766fd2a75ef036eb3fe313236561c55861cf2365c7ace9832a"
-TABLE_RANGES = ((0x3080, 281), (0x1098c, 77), (0x449d0, 989), (0x3628, 10),
-                *RANGES, (0x214c8, 9), (0x21908, 11))
-MODULES = {
-    "LinkedMach": (), "LinkedMachImage": (), "Relocated": (),
-    "RelocatedTable": ("LinkedMach", "LinkedMachImage", "Relocated"),
-    "CounterTrace": ("LinkedMach", "LinkedMachImage", "Relocated"),
-    "HandlerTrace": ("CounterTrace",), "HandlerMemory": ("CounterTrace",),
-    "HandlerClosed": ("HandlerTrace", "HandlerMemory"),
-}
-
-
-def _signed(x, bits):
-    sign = 1 << (bits-1)
-    return (x ^ sign) - sign
-
-
-def _row(data, pc):
-    """Extract PC fields for this finite instruction set without Capstone."""
-    word, = struct.unpack_from("<I", data, pc)
-    tag, target = "next", pc+4
-    if word & 0x7c000000 == 0x14000000:
-        tag = "call" if word >> 31 else "branch"
-        target = pc + 4*_signed(word & 0x3ffffff, 26)
-    elif word & 0xff000010 == 0x54000000 or word & 0x7e000000 == 0x34000000:
-        tag, target = "conditional", pc + 4*_signed((word >> 5) & 0x7ffff, 19)
-    elif word & 0x7f000000 == 0x37000000:
-        tag, target = "conditional", pc + 4*_signed((word >> 5) & 0x3fff, 14)
-    elif word & 0x9f000000 == 0x90000000:
-        pages = (((word >> 5) & 0x7ffff) << 2) | ((word >> 29) & 3)
-        tag, target = "page", (pc & ~4095) + 4096*_signed(pages, 21)
-    elif word == 0xd65f03c0:
-        tag = "ret"
-    elif word == 0xd63f0120:
-        tag = "indirect"
-    return f"⟨{pc:#x}, {word:#x}, .{tag}, {target:#x}⟩".encode()
-
-
 def _table(data, source):
-    pcs = sorted(p + 4*i for p, count in TABLE_RANGES for i in range(count))
-    check(len(pcs) == len(set(pcs)) == 1468, "handler table coverage")
-    marker = b"def sites : List Site := [\n  "
-    _, sep, rest = source.partition(marker)
-    check(sep and rest.startswith(b",\n  ".join(_row(data, p) for p in pcs) + b"]\n"),
-          "handler table rows")
-    check(sha256(source).hexdigest() == TABLE_SHA256, "handler table module")
+    run_checker(PACKAGE, ["table"], [data, source])
 
 
 def preflight(data, sources):
     """Validate all eight source snapshots in memory before invoking Lean."""
-    check(set(sources) == MODULES.keys(), "handler source inventory")
+    static = {"LinkedMach", "Relocated", "CounterTrace", "HandlerTrace",
+              "HandlerMemory", "HandlerClosed"}
+    inventory = [[key, type(raw) is bytes] for key, raw in sources.items()]
+    pairs = []
+    for key, raw in sources.items():
+        if key in static:
+            pairs.extend((raw if type(raw) is bytes else b"", (HERE / (key+".lean")).read_bytes()))
+    run_checker(PACKAGE, ["inventory"], [encoded(inventory), *pairs])
     _, bodies = rt.cross.image_regions(data)
-    loaded = set()
-    for name, raw in sources.items():
-        check(type(raw) is bytes, "mutable Lean source")
-        check(loaded.issuperset(MODULES[name]), "handler dependency order")
-        if name == "LinkedMachImage":
-            image_integrity.check_lean(raw, data, bodies)
-        elif name == "RelocatedTable":
-            _table(data, raw)
-        else:
-            check(raw == (HERE / (name+".lean")).read_bytes(), "different Lean source " + name)
-        loaded.add(name)
+    image_integrity.check_lean(sources["LinkedMachImage"], data, bodies)
+    _table(data, sources["RelocatedTable"])
 
+
+if __name__ == "__main__":
+    if sys.argv[1:] != ["--controls"]:
+        raise SystemExit("usage: handler_binding.py --controls")
+    image = run_checker(PACKAGE, ["fixture"], [])
+    operations, initial = rt.handler_exit(image)
+    report = audit(image, operations, initial, mutations=True)
+    report["stack_controls"] = _controls(image, operations, initial, "stack")
+    print(json.dumps(report, sort_keys=True))

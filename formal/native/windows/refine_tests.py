@@ -86,7 +86,7 @@ class RefinementTests(unittest.TestCase):
                         write_schedules.split_output(name, changed)
 
     @patch.dict(write_schedules.CHUNKS, {"mask": [6, 6]}, clear=True)
-    @patch("write_schedules.pe.parse")
+    @patch("write_schedules.receipt.parse_image")
     def test_writer_report_binding(self, parse):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
@@ -122,7 +122,7 @@ class RefinementTests(unittest.TestCase):
                 with patch.dict(report, {field: changed}), self.assertRaises(ValueError):
                     args.report.write_text(json.dumps(report))
                     diagnostic_schedules.run(args, directory)
-            with patch("pe.parse"):
+            with patch("receipt.parse_image"):
                 for name in entries:
                     with patch.dict(entries[name], artifact="changed"), self.assertRaisesRegex(ValueError, name):
                         args.report.write_text(json.dumps(report))
@@ -136,7 +136,7 @@ class RefinementTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "workspace"):
                 diagnostic_schedules.prove_controls(Path("."), "aarch64", {}, entries)
 
-    @patch("diagnostic_schedules.pe.parse")
+    @patch("diagnostic_schedules.receipt.parse_image")
     @patch("refine.parsed_image", return_value="")
     @patch("refine.compile_module")
     def test_arbitrary_read_errors_require_the_expected_proof(self, compile_module, parsed, parse):
@@ -210,7 +210,7 @@ class RefinementTests(unittest.TestCase):
                 refine.compare_statuses(statuses, changed)
 
     @patch("refine.compile_sweep")
-    @patch("refine.pe.parse")
+    @patch("refine.receipt.parse_image")
     def test_pair_sweep_binds_report(self, parse, compile_sweep):
         with tempfile.TemporaryDirectory() as tmp:
             binary, report = Path(tmp) / "pair.exe", Path(tmp) / "results.json"
@@ -223,7 +223,7 @@ class RefinementTests(unittest.TestCase):
                     refine.main()
             compile_sweep.assert_not_called()
 
-    @patch("refine.pe.parse")
+    @patch("refine.receipt.parse_image")
     @patch("refine.compile_sweep")
     @patch("refine.subprocess.check_output")
     def test_core_suite_must_succeed_before_model_comparison(self, check_output, compile_sweep, parse):

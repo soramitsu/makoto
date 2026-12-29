@@ -417,8 +417,68 @@ pub fn model_module(catalog: &[u64], s: &[u8], marker: usize) -> bool {
 }
 
 // Validate even unused imports.
+// A contiguous run of distinct imports cannot collide with a later
+// declaration if none of the local names occurs in the run. Check that
+// property once for the whole file. Any nonstandard form, constant,
+// second run or budget overflow uses the full per-import scans.
+fn clear_imports(s: &[u8], start: usize) -> bool {
+    let mut names: [u64;512] = [0u64;512];
+    let mut used: usize = 0;
+    let mut p = start;
+    while p < s.len() && at(&s, p, b"use")
+        invariant used <= 512
+        decreases s.len() - p
+    {
+        if used >= 512 { return false; }
+        let path = next(&s, p);
+        let separator = next(&s, path);
+        let key = next(&s, separator);
+        let semi = next(&s, key);
+        let step = next(&s, semi);
+        if step <= p || !ident(&s, path) || !at(&s, separator, b"::")
+            || !ident(&s, key) || !at(&s, semi, b";") { return false; }
+        let mut i: usize = 0;
+        while i < used
+            invariant used <= 512
+            decreases used - i
+        {
+            if same_token(&s, names[i] as usize, key) { return false; }
+            i += 1;
+        }
+        names[used] = key as u64;
+        used += 1;
+        p = step;
+    }
+    while p < s.len() && !frame_marker(&s, p)
+        invariant used <= 512
+        decreases s.len() - p
+    {
+        let prior = p;
+        if at(&s, p, b"const") || at(&s, p, b"use") { return false; }
+        if at(&s, p, b"fn") || at(&s, p, b"type") || at(&s, p, b"struct") || at(&s, p, b"enum") || at(&s, p, b"lemma") {
+            let key = next(&s, p);
+            let mut i: usize = 0;
+            while i < used
+                invariant used <= 512
+                decreases used - i
+            {
+                if same_token(&s, names[i] as usize, key) { return false; }
+                i += 1;
+            }
+        }
+        if at(&s, p, b"{") {
+            p = body_close(&s, p);
+            if p >= s.len() { return false; }
+        }
+        p = next(&s, p);
+        if p <= prior { return false; }
+    }
+    return used != 0;
+}
+
 pub fn imports(catalog: &[u64], s: &[u8], start: usize) -> usize {
     if start >= s.len() { return s.len(); }
+    let clear = at(&s, start, b"use") && clear_imports(&s, start);
     let mut p: usize = start;
     while at(&s, p, b"use")
         invariant p <= s.len()
@@ -430,11 +490,12 @@ pub fn imports(catalog: &[u64], s: &[u8], start: usize) -> usize {
         let scope: usize = file_of(&catalog, &s, p);
         let mut prefix: usize = next(&s, scope);
         if scope == 0 { prefix = root_items(&s); }
-        if import_module(&s, prefix, name) != path { return s.len(); }
+        let checked_prefix = clear && prefix == start;
+        if !checked_prefix && import_module(&s, prefix, name) != path { return s.len(); }
         // Resolve the qualified import, even if an unrelated module
         // has a runtime function named like this module's model.
         let decl: usize = find_fn(&catalog, &s, path);
-        if decl < s.len() && local_item(&s, scope, name) { return s.len(); }
+        if !checked_prefix && decl < s.len() && local_item(&s, scope, name) { return s.len(); }
         if at(&s, path, b"std") && at(&s, name, b"task") {
             if local_item(&s, scope, name) { return s.len(); }
         } else if decl == s.len() {

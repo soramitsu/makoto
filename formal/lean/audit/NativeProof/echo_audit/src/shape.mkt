@@ -1,0 +1,95 @@
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+
+fn signature(d: &[u8], f: usize) -> Option<()> uses alloc {
+    if !is_value(&d,field(&d,f,b"public"),b"true") ||
+        !is_value(&d,field(&d,f,b"intrinsic"),b"null") ||
+        !is_value(&d,field(&d,f,b"ret"),b"{\"Int\":\"Usize\"}") ||
+        !is_value(&d,field(&d,f,b"params"),b"[{\"local\":0,\"mode\":\"Value\"},{\"local\":1,\"mode\":\"Ref\"},{\"local\":2,\"mode\":\"Value\"},{\"local\":3,\"mode\":\"RefMut\"}]") { return None; }
+    let locals = array_offsets(&d,field(&d,f,b"locals"))?;
+    if locals.len() != 14 { return None; }
+    for i in 0usize..14usize {
+        if i >= locals.len() { return None; }
+        let ty = field(&d,locals[i],b"ty");
+        if i == 3 {
+            let index = unsigned(&d,field(&d,ty,b"Struct"))?;
+            let record = field(&d,item(&d,field(&d,0,b"types"),index as usize),b"Struct");
+            if std::json_value::member_offsets(&d,ty)?.len() != 1 ||
+                !is_value(&d,field(&d,record,b"name"),b"{\"module\":\"main\",\"name\":\"SendProgress\"}") ||
+                !is_value(&d,field(&d,record,b"fields"),b"[{\"name\":\"attempts\",\"ty\":{\"Int\":\"Usize\"}},{\"name\":\"acknowledged\",\"ty\":{\"Int\":\"Usize\"}},{\"name\":\"last\",\"ty\":{\"Int\":\"I64\"}}]") { return None; }
+        } else if i == 0 || i == 7 || i == 8 {
+            if !is_value(&d,ty,b"{\"Int\":\"I64\"}") { return None; }
+        } else if i == 1 {
+            if !is_value(&d,ty,b"{\"Slice\":{\"Int\":\"U8\"}}") { return None; }
+        } else if i == 5 || i == 11 {
+            if !is_value(&d,ty,b"\"Bool\"") { return None; }
+        } else if !is_value(&d,ty,b"{\"Int\":\"Usize\"}") { return None; }
+    }
+    Some(())
+}
+
+fn kind(d: &[u8], block: usize, i: usize) -> usize {
+    field(&d,item(&d,block,i),b"kind")
+}
+
+fn returns_sent(d: &[u8], at: usize) -> bool {
+    is_value(&d,at,b"{\"Return\":{\"value\":{\"Copy\":4}}}")
+}
+
+// Read the canonical tokens directly. Do not depend on the interpreter's
+// decoding of places, operators, host calls, or loop exits.
+pub fn send_loop(d: &[u8]) -> Option<usize> {
+    let fns = array_offsets(&d,field(&d,0,b"fns"))?;
+    let mut send = fns.len();
+    let mut f = d.len();
+    for i in 0usize..fns.len() {
+        if i >= fns.len() { return None; }
+        let position = fns[i];
+        if is_value(&d,field(&d,position,b"name"),b"{\"module\":\"main\",\"name\":\"send_all\"}") {
+            if f != d.len() { return None; }
+            f = position;
+        }
+        if is_value(&d,field(&d,position,b"intrinsic"),b"{\"Host\":\"Send\"}") {
+            if send != fns.len() { return None; }
+            send = i;
+        }
+    }
+    if send == fns.len() || f == d.len() { return None; }
+    signature(&d,f)?;
+    let outer = field(&d,f,b"body");
+    let step = field(&d,kind(&d,outer,1),b"While");
+    let head = field(&d,step,b"head");
+    let body = field(&d,step,b"body");
+    if count(&d,outer)? != 3 || count(&d,head)? != 1 || count(&d,body)? != 13 ||
+        !is_value(&d,kind(&d,outer,0),b"{\"Let\":{\"dst\":4,\"rv\":{\"Use\":{\"Const\":{\"Int\":{\"ty\":\"Usize\",\"value\":\"0\"}}}}}}") ||
+        !returns_sent(&d,kind(&d,outer,2)) ||
+        !is_value(&d,kind(&d,head,0),b"{\"Let\":{\"dst\":5,\"rv\":{\"Binary\":{\"lhs\":{\"Copy\":4},\"op\":\"Lt\",\"rhs\":{\"Copy\":2}}}}}") ||
+        !is_value(&d,field(&d,step,b"cond"),b"{\"Copy\":5}") { return None; }
+
+    let index = std::decimal::digits(send as u64)?;
+    let expected = std::template::render_one(b"{\"Call\":{\"args\":[{\"Value\":{\"Copy\":0}},{\"Shared\":{\"local\":1,\"proj\":[]}},{\"Value\":{\"Copy\":4}},{\"Value\":{\"Copy\":6}},{\"Value\":{\"Const\":{\"Int\":{\"ty\":\"U64\",\"value\":\"18446744073709551615\"}}}}],\"callee\":{\"Fn\":@0@},\"dst\":7,\"ghost_args\":[]}}",&index)?;
+    let call = kind(&d,body,1);
+    if call >= d.len() || !is_value(&d,call,&expected) ||
+        !is_value(&d,kind(&d,body,0),b"{\"Let\":{\"dst\":6,\"rv\":{\"Binary\":{\"lhs\":{\"Copy\":2},\"op\":\"Sub\",\"rhs\":{\"Copy\":4}}}}}") ||
+        !is_value(&d,kind(&d,body,2),b"{\"Let\":{\"dst\":8,\"rv\":{\"Use\":{\"Copy\":7}}}}") ||
+        !is_value(&d,kind(&d,body,3),b"{\"Let\":{\"dst\":9,\"rv\":{\"Load\":{\"local\":3,\"proj\":[{\"Field\":0}]}}}}") ||
+        !is_value(&d,kind(&d,body,4),b"{\"Let\":{\"dst\":10,\"rv\":{\"Binary\":{\"lhs\":{\"Copy\":9},\"op\":\"Add\",\"rhs\":{\"Const\":{\"Int\":{\"ty\":\"Usize\",\"value\":\"1\"}}}}}}}") ||
+        !is_value(&d,kind(&d,body,5),b"{\"Assign\":{\"place\":{\"local\":3,\"proj\":[{\"Field\":0}]},\"src\":{\"Copy\":10}}}") ||
+        !is_value(&d,kind(&d,body,6),b"{\"Assign\":{\"place\":{\"local\":3,\"proj\":[{\"Field\":2}]},\"src\":{\"Copy\":8}}}") ||
+        !is_value(&d,kind(&d,body,7),b"{\"Let\":{\"dst\":11,\"rv\":{\"Binary\":{\"lhs\":{\"Copy\":8},\"op\":\"Le\",\"rhs\":{\"Const\":{\"Int\":{\"ty\":\"I64\",\"value\":\"0\"}}}}}}}") { return None; }
+
+    let branch = field(&d,kind(&d,body,8),b"If");
+    let stop = field(&d,branch,b"then_block");
+    if !is_value(&d,field(&d,branch,b"cond"),b"{\"Copy\":11}") ||
+        count(&d,stop)? != 1 || !returns_sent(&d,kind(&d,stop,0)) ||
+        !is_value(&d,field(&d,branch,b"else_block"),b"[]") ||
+        !is_value(&d,kind(&d,body,9),b"{\"Let\":{\"dst\":12,\"rv\":{\"Cast\":{\"arg\":{\"Copy\":8},\"to\":\"Usize\",\"wrapping\":false}}}}") ||
+        !is_value(&d,kind(&d,body,10),b"{\"Let\":{\"dst\":13,\"rv\":{\"Binary\":{\"lhs\":{\"Copy\":4},\"op\":\"Add\",\"rhs\":{\"Copy\":12}}}}}") ||
+        !is_value(&d,kind(&d,body,11),b"{\"Assign\":{\"place\":{\"local\":4,\"proj\":[]},\"src\":{\"Copy\":13}}}") ||
+        !is_value(&d,kind(&d,body,12),b"{\"Assign\":{\"place\":{\"local\":3,\"proj\":[{\"Field\":1}]},\"src\":{\"Copy\":4}}}") { return None; }
+    Some(call)
+}

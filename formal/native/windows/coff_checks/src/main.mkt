@@ -6,7 +6,9 @@ use std::byte_writer::number;
 use std::byte_writer::finish;
 use std::bytes::append;
 use std::bytes::equal;
-use std::bytes::find;
+use std::coff::Table;
+use std::coff::table;
+use std::coff::symbol_name;
 use std::file_args::read_argument;
 use std::little_endian::load16;
 use std::little_endian::load32;
@@ -24,45 +26,10 @@ const SLEEP: u8 = 10;
 const WAIT: u8 = 11;
 const EXIT: u8 = 12;
 
-struct Table {
-    count: usize,
-    start: usize,
-    symbols: usize,
-    strings: usize,
-    stop: usize,
-}
-
-fn table(d: &[u8], arm: bool) -> Option<Table> {
-    let machine = if arm { 0xaa64u16 } else { 0x8664u16 };
-    if d.len() < 20 || load16(&d, 0) != machine || load16(&d, 16) != 0 { return None; }
-    let count = load16(&d, 2) as usize;
-    let start = load32(&d, 8) as usize;
-    let symbols = load32(&d, 12) as usize;
-    if start < 20 + 40 * count { return None; }
-    let strings = start + 18 * symbols;
-    if strings + 4 > d.len() { return None; }
-    let stop = strings + load32(&d, strings) as usize;
-    if stop > d.len() { return None; }
-    Some(Table { count: count, start: start, symbols: symbols, strings: strings, stop: stop })
-}
-
 fn label(d: &[u8], pos: usize, t: &Table) -> Option<u8> {
-    if pos > d.len() || d.len() - pos < 8 { return None; }
-    let mut a = pos;
-    let mut b = pos + 8;
-    if load32(&d, pos) == 0 {
-        let offset = load32(&d, pos + 4) as usize;
-        if offset < 4 || t.strings > t.stop || t.stop > d.len() || offset >= t.stop - t.strings { return None; }
-        a = t.strings + offset;
-        b = find(&d[0..t.stop], b"\0", a);
-        if b <= a || b >= t.stop { return None; }
-    } else {
-        while b > a && b <= d.len() decreases b {
-            if d[b-1] != 0 { break; }
-            b = b - 1;
-        }
-    }
-    if a > b || b > d.len() { return None; }
+    let span = symbol_name(&d,pos,t.strings,t.stop)?;
+    let a = span.start;
+    let b = span.end;
     for i in a..b {
         if i >= d.len() || d[i] > 127 { return None; }
     }
@@ -190,7 +157,7 @@ fn clock(d: &[u8], t: &Table, tags: &[u8], name: u8, arm: bool, bytes: &[u8]) ->
 }
 
 fn scheduler(d: &[u8], arm: bool, bytes: &[u8]) -> Option<Section> uses alloc {
-    let t = table(&d, arm)?;
+    let t = table(&d, if arm { 0xaa64u16 } else { 0x8664u16 })?;
     let tags = names(&d, &t)?;
     let workers = unique(&tags, WORKERS)?;
     let base = if arm { 72u32 } else { 0u32 };
@@ -267,7 +234,7 @@ fn run() -> Option<Vec<u8>> uses env, fs, alloc {
     if equal(&mode, b"clocks") {
         let second = read_argument(5, 65536)?;
         let third = read_argument(6, 65536)?;
-        let t = table(&d, arm)?;
+        let t = table(&d, if arm { 0xaa64u16 } else { 0x8664u16 })?;
         let tags = names(&d, &t)?;
         clock(&d, &t, &tags, STEADY, arm, &first)?;
         clock(&d, &t, &tags, UNIX_MS, arm, &second)?;

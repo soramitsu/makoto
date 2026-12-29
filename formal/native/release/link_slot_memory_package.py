@@ -3,23 +3,24 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
+import os
+import subprocess
 import re
 import sys
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 from core_binding import encoded, run_checker
-from flow import PIN
-from literal_io import formatter_cache
+from crc64_edges import memory_proof
+from macho import PIN
+from core_binding import formatter_cache, literal_replay
 from macho import Image, require
 from norito import digest, sha, write_json
 from release.acyclic_progress import compile_module
 from release.guard_package import GROUPS
 from release.normal_effects import proof_directory
-from release import (link_slot_memory,
-                     link_slot_memory_header,
-                     literal_format_progress, crc64_memory,
-                     scalar_progress, link_slot_memory_sha, physical_returns)
+from native_suite import return_stage
+from release import link_slot_memory, link_slot_memory_header
 
 
 def guard_archive(guards, image):
@@ -187,7 +188,7 @@ def summarize(image, corepath, guards, out, *, release=None, progress=None):
     if release is not None:
         summary['verified_release'] = release_binding(release, image, package_bytes)
     if progress is not None:
-        linked = physical_returns.call_loans(out, progress, guards)
+        linked = return_stage("loans", None, out, progress, guards)
         require(linked['image_sha256'] == image_sum and linked['core_sha256'] in core_forms,
                 'physical call windows refer to another image or Core')
         summary['physical_call_windows'] = linked
@@ -237,6 +238,73 @@ def loan_proofs(image, guards, out):
     return report
 
 
+def compressor_proofs(image, core_path, direct, out):
+    """Replay each linked compressor over the independently decoded instructions."""
+    out = out.resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    paths = [out, direct.resolve()]
+    model_files = {
+        "FixedRounds": "FixedRounds.lean.inc",
+        "StoreEffects": "store_effects.lean.inc",
+        "ShaSlot": "link_slot_memory_sha.lean.inc",
+        "ShaSlotAddress": "link_slot_memory_sha_address.lean.inc",
+        "ShaRegs": "link_slot_memory_sha_regs.lean.inc",
+        "ShaPath": "link_slot_memory_sha_path.lean.inc",
+        "ShaSegments": "link_slot_memory_sha_segments.lean.inc",
+    }
+    models = {mod: compile_module(out, mod, (HERE / src).read_text(), paths)
+              for mod, src in model_files.items()}
+    raw = core_path.read_bytes()
+    core = json.loads(raw)
+    selected = [(fn["module"], start, code) for fid, (start, code) in image.core_entries(core).items()
+                if (fn := core["fns"][fid]["name"])["module"] in ("sha2", "sha512") and fn["name"] == "compress"]
+    require(sorted(module for module, _, _ in selected) == ["sha2", "sha512"], "missing SHA compression body")
+    folder = HERE / "link_marks"
+    templates = [folder / name for name in ("ShaProgram.lean.inc", "ShaPart.lean.inc", "ShaProof.lean.inc",
+                                            "ShaMutation.lean.inc", "ShaStore.json.in")]
+
+    def prove(item):
+        module, start, code = item
+        require(image._function_bytes(start) == code, "changed SHA compression bytes")
+        width = 32 if module == "sha2" else 64
+        decoder = out / f"DecodeCompressor{width}.lean"
+        decoder.write_bytes(run_checker("release/link_marks", ["--sha-lean"], [code],
+                                        trailing=[folder / "ShaDecode.lean.inc"]))
+        env = dict(os.environ, LEAN_PATH=os.pathsep.join(map(str, paths)))
+        process = subprocess.run(["lean", "-j1", "-DwarningAsError=true", "--run", decoder],
+                                 cwd=PIN, env=env, capture_output=True, check=True)
+        data = encoded(dict(module=module, start=start))
+        base, source, parts, theorem, proof, control, row = json.loads(
+            run_checker("release/link_marks", ["--sha-cut"], [code, data, process.stdout], trailing=templates))
+        require(row["start"] == start and row["machine_sha256"] == sha(code) and row["state_bytes"] == width,
+                "SHA store proof does not describe this caller")
+        require(theorem == f"ShaSlot{width}" and base == theorem + "Base" and parts and
+                all(name == f"{theorem}Part{i}" for i, (name, _) in enumerate(parts)), "bad compressor proof sequence")
+        receipts = {base: compile_module(out, base, source, paths)}
+
+        def certify(part):
+            name, text = part
+            return name, compile_module(out, name, text, paths)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            receipts.update(pool.map(certify, parts))
+        row["source_sha256"] = compile_module(out, theorem, proof, paths)
+        row["checkpoint_modules"] = receipts
+        return module + "::compress", row, control.encode()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = sorted(pool.map(prove, selected))
+    entries = {name: row for name, row, _ in results}
+    for row in entries.values():
+        models.update(row["checkpoint_modules"])
+    controls = run_checker("release/link_marks", ["--sha-cell"], [text for _, _, text in results],
+                           trailing=[folder / "ShaCells.lean.inc"])
+    models["ShaMutationBytes"] = compile_module(out, "ShaMutationBytes", controls.decode(), paths)
+    result = dict(image_sha256=sha(image.data), core_sha256=sha(raw), models=models, entries=entries)
+    write_json(out / "link-slot-sha.json", result)
+    return result
+
+
 def run(imagefile, corefile, guards, out, *, release=None, progress=None):
     image = Image(imagefile)
     out, guards = out.resolve(), guard_archive(guards.resolve(), image)
@@ -245,8 +313,8 @@ def run(imagefile, corefile, guards, out, *, release=None, progress=None):
 
     def registers():
         link_slot_memory.run(image, direct)
-        crc64_memory.run(imagefile, direct, out/'crc-copy')
-        link_slot_memory_sha.certify(image, corefile, direct, out/'compressor-physical')
+        memory_proof(imagefile, direct, out/'crc-copy')
+        compressor_proofs(image, corefile, direct, out/'compressor-physical')
         link_slot_memory.tag_slots(image, corefile, direct, out/'tags')
         link_slot_memory.prefix_slots(image, corefile, direct, out/'prefixes')
         link_slot_memory.argument_stores(image, corefile, direct, arguments)
@@ -258,22 +326,25 @@ def run(imagefile, corefile, guards, out, *, release=None, progress=None):
         link_slot_memory_header.run_result(image, corefile, out/'header-result-complete')
         link_slot_memory.copy_slots(image, corefile, out/'copies')
         link_slot_memory_header.frame_slots(image, corefile, out/'frame-writer')
-        literal_format_progress.slots(image, corefile, out/'literal')
+        literal_replay("slots", image, corefile, out/'literal')
         link_slot_memory.array_slots(image, corefile, out/'arrays')
-        scalar_progress.slots(image, corefile, out/'scalar-writers')
+        link_slot_memory.scalar_slots(image, corefile, out/'scalar-writers')
 
     with ThreadPoolExecutor(max_workers=3) as pool:
         tasks = [pool.submit(registers), pool.submit(symbolic),
                  pool.submit(loan_proofs, image, guards, out/'loans')]
         for job in tasks:
             job.result()
-    scalar_progress.physical_entries(image, json.loads(corefile.read_bytes()), out/'scalar-writers', direct)
+    link_slot_memory.physical_scalars(image, json.loads(corefile.read_bytes()), out/'scalar-writers', direct)
     return summarize(image, corefile, guards, out, release=release, progress=progress)
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--loans-only', action='store_true', help='recheck guard write windows against the saved return slot')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--compressors-only', action='store_true',
+                      help='replay both compressors with IMAGE CORE DIRECT OUT')
+    mode.add_argument('--loans-only', action='store_true', help='recheck guard write windows against the saved return slot')
     parser.add_argument('image', type=Path)
     parser.add_argument('core', type=Path, nargs='?')
     for arg in ('guards', 'out'):
@@ -292,6 +363,12 @@ if __name__ == '__main__':
         sys.exit(0)
     if not args.core:
         parser.error('expected IMAGE CORE GUARDS OUT')
+    if args.compressors_only:
+        if args.progress or args.release or args.require_complete:
+            parser.error('--compressors-only requires just IMAGE CORE DIRECT OUT')
+        report = compressor_proofs(Image(args.image), args.core, args.guards, args.out)
+        print(len(report['entries']), "SHA compressors")
+        sys.exit(0)
     result = run(args.image, args.core, args.guards, args.out, release=args.release, progress=args.progress)
     if args.require_complete:
         require(result['indirect_store_pcs_open'] == 0 and not result['unverified_fixed_abi_arguments'],

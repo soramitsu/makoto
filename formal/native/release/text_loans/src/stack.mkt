@@ -1,0 +1,225 @@
+// Check the private Text fixture at its first memcpy. The remaining
+// instructions are executed independently against this initial stack.
+use std::bit_fields::relative;
+use std::byte_ranges::claim;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::decimal::digits;
+use std::json::field;
+use std::json::is_value;
+use std::json_value::boolean;
+use std::json_value::unsigned;
+use std::json_string::encode;
+use std::little_endian::load32;
+use std::sha256::hex;
+use std::template::render;
+
+fn fixed(code: &[u8], start: usize, words: &[u32]) -> Option<()> {
+    if start > 1024 || words.len() > 256 { return None; }
+    for i in 0usize..words.len() {
+        if i >= 256 { return None; }
+        let at = start + 4*i;
+        if at+4 > code.len() || load32(&code,at) != words[i] { return None; }
+    }
+    Some(())
+}
+
+// ADRP and LDR form a page-relative reference to an imported slot.
+fn got(code: &[u8], base: u64, pc: usize, reg: u32) -> Option<u64> {
+    if base > 0xffffffff || pc > 1024 || reg > 31 || pc+8 > code.len() { return None; }
+    let page = load32(&code,pc);
+    let load = load32(&code,pc+4);
+    if (page & 0x9f00001f) != (0x90000000 | reg)
+        || (load & 0xffc003ff) != (0xf9400000 | (reg<<5) | reg) { return None; }
+    let bits = (((page>>5) & 0x7ffff)<<2) | ((page>>29) & 3);
+    let origin = ((base + pc as u64)/4096)*4096;
+    let addr = relative(origin,bits as u64,21,12)?;
+    if addr > 0xffffffff { return None; }
+    Some(addr + (((load>>10) & 4095) as u64)*8)
+}
+
+fn target(code: &[u8], base: u64, pc: usize) -> Option<u64> {
+    if base > 0xffffffff || pc > 1024 || pc+4 > code.len() { return None; }
+    let word = load32(&code,pc);
+    if word>>26 != 37 { return None; }
+    relative(base+pc as u64,(word & 0x03ffffff) as u64,26,2)
+}
+
+fn label(d: &[u8], key: &[u8]) -> Option<u64> {
+    unsigned(&d,field(&d,0,&key))
+}
+
+struct Frame { text: u32, temp: u32, frame: u32, delta: usize }
+
+fn prefix(d: &[u8], code: &[u8], f: &Frame) -> Option<u64> {
+    if code.len() < 0xb4 { return None; }
+    let base = label(&d,b"base")?;
+    if base > 0xffffffff { return None; }
+    let save = [0xa9bd57f6u32,0xa9014ff4,0xa9027bfd,0x910083fd,
+        0x52800009 | ((f.frame & 65535)<<5),0x72a00049];
+    fixed(&code,0,&save)?;
+    if label(&d,b"probe")? != base+0x20 || got(&code,base,0x18,16)? != label(&d,b"probe_slot")? { return None; }
+    let reserve = [0xd63f0200u32,0xd14083ff,0xd10003ff | ((f.frame & 4095)<<10)];
+    fixed(&code,0x20,&reserve)?;
+    let guard = got(&code,base,0x2c,8)?;
+    if guard != label(&d,b"guard_slot")? { return None; }
+    let addresses = [0xf9400108u32,0xf81d83a8,0x914043e9,0x91000129 | ((f.temp & 4095)<<10),
+        0x91403d28,0x529fffea,0x910003eb | ((f.text & 4095)<<10),0x8b0a0173];
+    fixed(&code,0x34,&addresses)?;
+    let loopEntry = [0x6f00e400u32,0x8b0a012b];
+    fixed(&code,0x58,&loopEntry)?;
+    let advance = [0x54ffff41u32,0x6f00e400];
+    fixed(&code,0x74,&advance)?;
+    let clear = [0x6f00e401u32];
+    fixed(&code,0x80,&clear)?;
+    let copy = [0x910003f5u32 | ((f.text & 4095)<<10),0x910003e0 | ((f.text & 4095)<<10),
+        0x914043e1,0x91000021 | ((f.temp & 4095)<<10),0x529fffe2];
+    fixed(&code,0x9c,&copy)?;
+    if target(&code,base,0xb0)? != label(&d,b"memcpy")? { return None; }
+    Some(guard)
+}
+
+fn epilogue(d: &[u8], code: &[u8], f: &Frame, guard: u64, restore: &[u32]) -> Option<()> {
+    let base = label(&d,b"base")?;
+    let delta = f.delta;
+    if delta > 4 || code.len() != 0x1c8+delta { return None; }
+    if got(&code,base,0x194+delta,9)? != guard { return None; }
+    fixed(&code,0x1ac+delta,&restore)?;
+    let ret = [0xd65f03c0u32];
+    fixed(&code,0x1c0+delta,&ret)?;
+    if target(&code,base,0x1c4+delta)? != label(&d,b"failure")? { return None; }
+    let function = field(&d,0,b"function");
+    if !is_value(&d,field(&d,function,b"ret"),b"\"Unit\"")
+        || !is_value(&d,field(&d,function,b"params"),b"[]")
+        || !is_value(&d,field(&d,function,b"effects"),b"[]")
+        || !is_value(&d,field(&d,function,b"requires"),b"[]") { return None; }
+    Some(())
+}
+
+fn push(args: &mut Vec<Vec<u8>>, text: Vec<u8>) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut args,1);
+    if !room { return None; }
+    vec_push(&mut args,text);
+    Some(())
+}
+
+// MOVN starts at -distance. ADDS reaches zero for the first time
+// exactly when the positive stride divides distance.
+fn loop_stores(code: &[u8], used: &mut [u8], args: &mut Vec<Vec<u8>>) -> Option<()> uses alloc {
+    let start = load32(&code,0x54);
+    let increment = load32(&code,0x70);
+    if (start & 0xffe0001f) != 0x9280000a || (increment & 0xffc003ff) != 0xb100014a { return None; }
+    let distance = 1usize + (((start>>5) & 65535) as usize);
+    let stride = ((increment>>10) & 4095) as usize;
+    if stride == 0 || stride > 4095 || distance%stride != 0 { return None; }
+    let trips = distance/stride;
+    if trips > 65535 { return None; }
+    let mut batch = writer();
+    for i in 0usize..4usize {
+        let word = load32(&code,0x60+4*i);
+        if (word & 0xffc003ff) != 0x3d800160 { return None; }
+        let offset = (((word>>10) & 4095) as usize)*16;
+        if offset < distance || offset > 65535 { return None; }
+        let first = offset-distance;
+        for k in 0usize..trips {
+            if k >= 65535 || first > 65535 { return None; }
+            let ok = claim(&mut used,first+k*stride,16);
+            if !ok { return None; }
+        }
+        if i > 0 { put(&mut batch,b", "); }
+        put(&mut batch,b"(k*");
+        number(&mut batch,stride as u64);
+        put(&mut batch,b"+");
+        number(&mut batch,first as u64);
+        put(&mut batch,b",16)");
+    }
+    push(&mut args,digits(trips as u64)?)?;
+    push(&mut args,finish(batch)?)?;
+    Some(())
+}
+
+fn remaining(code: &[u8], used: &mut [u8]) -> Option<Vec<u8>> uses alloc {
+    let pcs = [0x7cusize,0x84,0x88,0x8c,0x90,0x94,0x98];
+    let sizes = [16usize,16,16,8,4,2,1];
+    let shapes = [0x3d800100u32,0x3d800100,0x3d800100,0xfd000101,0xb900011f,0x7900011f,0x3900011f];
+    let mut out = writer();
+    for i in 0usize..7usize {
+        let word = load32(&code,pcs[i]);
+        if (word & 0xffc003ff) != shapes[i] { return None; }
+        let width = sizes[i];
+        if width > 16 { return None; }
+        let at = 0xf000 + (((word>>10) & 4095) as usize)*width;
+        let ok = claim(&mut used,at,width);
+        if !ok { return None; }
+        if i > 0 { put(&mut out,b", "); }
+        put(&mut out,b"(");
+        number(&mut out,at as u64);
+        put(&mut out,b",");
+        number(&mut out,width as u64);
+        put(&mut out,b")");
+    }
+    finish(out)
+}
+
+fn theorem(code: &[u8], template: &[u8], f: &Frame) -> Option<Vec<u8>> uses alloc {
+    let text = f.text as u64;
+    let temp = f.temp as u64;
+    let frame = f.frame as u64;
+    if frame < 8 || text+65535 > temp || temp+65535 > frame-8 { return None; }
+    let mut args: Vec<Vec<u8>> = vec_new();
+    let mut used = [0u8;65535];
+    loop_stores(&code,&mut used,&mut args)?;
+    let tail = remaining(&code,&mut used)?;
+    for i in 0usize..65535usize {
+        if used[i] != 1 { return None; }
+    }
+    push(&mut args,tail)?;
+    push(&mut args,digits(text)?)?;
+    push(&mut args,digits(temp)?)?;
+    push(&mut args,digits(frame-8)?)?;
+    push(&mut args,digits(frame)?)?;
+    push(&mut args,digits(frame+48)?)?;
+    render(&template,&args)
+}
+
+fn key(out: &mut Writer, name: &[u8], x: u64) uses alloc {
+    put(&mut out,&name);
+    number(&mut out,x);
+}
+
+pub fn observe(d: &[u8], code: &[u8], template: &[u8], full: bool) -> Option<Vec<u8>> {
+    if d.len() == 0 || code.len() < 0xb4 || template.len() == 0 { return None; }
+    let release = boolean(&d,field(&d,0,b"release"))?;
+    let f = if release { Frame {text:0x40,temp:0x10048,frame:0x20050,delta:4} }
+        else { Frame {text:0x50,temp:0x10058,frame:0x20060,delta:0} };
+    let guard = prefix(&d,&code,&f)?;
+    let restore = [0x914083ffu32,0x910003ff | ((f.frame & 4095)<<10),0xa9427bfd,0xa9414ff4,0xa8c357f6];
+    if full { epilogue(&d,&code,&f,guard,&restore)?; }
+    let source = theorem(&code,&template,&f)?;
+    let quoted = encode(&source)?;
+    let mut out = writer();
+    key(&mut out,b"{\"guard\":",guard);
+    key(&mut out,b",\"text\":",f.text as u64);
+    key(&mut out,b",\"temp\":",f.temp as u64);
+    key(&mut out,b",\"frame\":",f.frame as u64);
+    put(&mut out,b",\"capacity\":65535,\"save\":48,\"restore\":[");
+    for i in 0usize..5usize {
+        if i != 0 { put(&mut out,b","); }
+        number(&mut out,restore[i] as u64);
+    }
+    put(&mut out,b"],\"theorem\":");
+    put(&mut out,&quoted);
+    if full {
+        let machine = hex(&code);
+        put(&mut out,b",\"machine_sha256\":\"");
+        put(&mut out,&machine);
+        put(&mut out,b"\",\"proof\":\"bounded stack initialization loop and Lean-kernel call, exit and private-memory obligations\",");
+        key(&mut out,b"\"domain\":\"valid Darwin private stack (",(f.frame as u64)+48);
+        put(&mut out,b" bytes plus callee frames), stable canary, stack probe and memcpy ABI\"");
+    }
+    put(&mut out,b"}");
+    finish(out)
+}

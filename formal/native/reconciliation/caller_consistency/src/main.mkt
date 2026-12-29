@@ -1,0 +1,514 @@
+// Replay the raw clocks shared by the three deferred timing studies.
+// Keep samples as integers through the strict median and majority gates.
+// The benchmark and its statistics code are not used in this reader.
+mod groups;
+use groups::trials;
+use std::bigint::parse;
+use std::byte_fields::column;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::size;
+use std::byte_pool::intern;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::csv_record::Record;
+use std::csv_record::record;
+use std::csv_record::position;
+use std::decimal::digits;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::float_shortest::shortest;
+use std::fs::read;
+use std::json::end;
+use std::json_order::sorted_ascii;
+use std::json_text::compact;
+use std::json_text::indented;
+use std::json_value::array_offsets;
+use std::ratio::Fraction;
+use std::ratio::median;
+use std::ratio::binary64;
+use std::signed_decimal::format_integer;
+
+const SAMPLES: usize = 120;
+
+fn item(names: &[u8], i: usize) -> Option<Vec<u8>> uses alloc {
+    let span = column(&names,i,32)?;
+    if span.start >= span.end || span.end > names.len() { return None; }
+    copy(&names[span.start..span.end])
+}
+
+fn mix(i: usize) -> Option<Vec<u8>> uses alloc {
+    item(b"retail balanced payment95 maintenance95 carry mismatch overflow chain",i)
+}
+
+fn study(i: usize) -> Option<Vec<u8>> uses alloc {
+    item(b"arm/validation arm/retest chains",i)
+}
+
+fn order(chain: bool, i: usize) -> Option<Vec<u8>> uses alloc {
+    if chain { return item(b"MCR CRM RMC MRC RCM CMR",i%6); }
+    item(b"MR RM RM MR",i%4)
+}
+
+fn label(i: usize) -> Option<Vec<u8>> uses alloc {
+    if i == 0 { return copy(b"first"); }
+    if i == 1 { return copy(b"repeat"); }
+    None
+}
+
+struct Columns {
+    width: usize,
+    trial: usize,
+    order: usize,
+    group: usize,
+    makoto: usize,
+    rust: usize,
+    makoto_cpu: usize,
+    rust_cpu: usize,
+}
+
+fn columns(header: &Record, chain: bool) -> Option<Columns> {
+    let trial = position(&header,b"trial")?;
+    let seq = position(&header,b"order")?;
+    let group = if chain { position(&header,b"receipts")? } else { position(&header,b"mix")? };
+    let m = position(&header,b"makoto_ns")?;
+    let mc = position(&header,b"makoto_cpu_ns")?;
+    let r = if chain { position(&header,b"rust_columns_ns")? } else { position(&header,b"rust_ns")? };
+    let rc = if chain { position(&header,b"rust_columns_cpu_ns")? } else { position(&header,b"rust_cpu_ns")? };
+    Some(Columns { width:header.fields.len(), trial:trial, order:seq, group:group,
+                   makoto:m, rust:r, makoto_cpu:mc, rust_cpu:rc })
+}
+
+struct Pair {
+    m: BigUint,
+    r: BigUint,
+    mc: BigUint,
+    rc: BigUint,
+}
+
+struct Block {
+    rows: Vec<Pair>,
+}
+
+fn positive(text: &[u8]) -> Option<BigUint> uses io {
+    // Keep the same decimal digit bound as the archived Python 3.12 reader.
+    if text.len() <= 4300 {
+        match parse(&text) {
+            Some(v) => { if v > 0 { return Some(v); } },
+            None => {},
+        }
+    }
+    eprint_bytes(b"bad duration\n");
+    None
+}
+
+fn duration(row: &Record, pos: usize) -> Option<BigUint> uses io {
+    if pos >= row.fields.len() { eprint_bytes(b"bad duration\n"); return None; }
+    positive(&row.fields[pos])
+}
+
+fn pair(row: &Record, cols: &Columns, chain: bool, name: &[u8], i: usize)
+    -> Option<Pair> uses io,alloc
+{
+    if i >= SAMPLES { return None; }
+    let trial = digits((i+1) as u64)?;
+    let seq = order(chain,i)?;
+    if row.fields.len() > cols.width || cols.trial >= row.fields.len() || cols.order >= row.fields.len() ||
+            !equal(&row.fields[cols.trial],&trial) || !equal(&row.fields[cols.order],&seq) {
+        eprint_bytes(b"wrong trial order\n");
+        return None;
+    }
+    if cols.group >= row.fields.len() { return None; }
+    if chain {
+        if !equal(&row.fields[cols.group],b"1000000") {
+            eprint_bytes(b"wrong chained length\n");
+            return None;
+        }
+    } else if !equal(&row.fields[cols.group],&name) {
+        eprint_bytes(b"wrong distribution\n");
+        return None;
+    }
+    let m = duration(&row,cols.makoto)?;
+    let r = duration(&row,cols.rust)?;
+    let mc = duration(&row,cols.makoto_cpu)?;
+    let rc = duration(&row,cols.rust_cpu)?;
+    Some(Pair { m:m, r:r, mc:mc, rc:rc })
+}
+
+fn records(data: &[u8]) -> Option<Vec<Record>> uses alloc {
+    for i in 0usize..data.len() {
+        if data[i] > 127 { return None; }
+    }
+    let mut rows: Vec<Record> = vec_new();
+    let mut pos = 0usize;
+    while pos < data.len()
+        decreases data.len()-pos
+    {
+        if data[pos] == 10 || data[pos] == 13 { pos += 1; continue; }
+        let row = record(&data,pos)?;
+        if row.next <= pos { return None; }
+        pos = row.next;
+        let room = vec_try_reserve(&mut rows,1);
+        if !room { return None; }
+        vec_push(&mut rows,row);
+    }
+    Some(rows)
+}
+
+fn clocks(data: &[u8], chain: bool) -> Option<Vec<Block>> uses alloc,io {
+    if data.len() > 0 && (data[0] == 10 || data[0] == 13) {
+        eprint_bytes(b"wrong trial count\n");
+        return None;
+    }
+    let table = records(&data)?;
+    let groups = if chain { 1usize } else { 7usize };
+    if table.len() == 0 || table.len() != groups*SAMPLES + 1 {
+        eprint_bytes(b"wrong trial count\n");
+        return None;
+    }
+    let cols = columns(&table[0],chain)?;
+    let mut blocks: Vec<Block> = vec_new();
+    let mut pos = 1usize;
+    for k in 0usize..groups {
+        let name = mix(if chain { 7usize } else { k })?;
+        let mut rows: Vec<Pair> = vec_new();
+        let reserved = vec_try_reserve(&mut rows,SAMPLES);
+        if !reserved { return None; }
+        for i in 0usize..SAMPLES {
+            if pos >= table.len() { return None; }
+            let value = pair(&table[pos],&cols,chain,&name,i)?;
+            if rows.len() >= vec_capacity(&rows) { return None; }
+            vec_push(&mut rows,value);
+            pos += 1;
+        }
+        let room = vec_try_reserve(&mut blocks,1);
+        if !room { return None; }
+        vec_push(&mut blocks,Block { rows:rows });
+    }
+    Some(blocks)
+}
+
+struct Clock {
+    wins: usize,
+    bits: u64,
+    passed: bool,
+}
+
+struct Summary {
+    wall: Clock,
+    cpu: Clock,
+    delayed: usize,
+}
+
+fn clock(block: &Block, cpu: bool) -> Option<Clock> uses alloc {
+    let mut values: Vec<Fraction> = vec_new();
+    let n = block.rows.len();
+    let reserved = vec_try_reserve(&mut values,n);
+    if !reserved { return None; }
+    let mut wins = 0usize;
+    for i in 0usize..n {
+        if i >= block.rows.len() { return None; }
+        let m = if cpu { block.rows[i].mc } else { block.rows[i].m };
+        let r = if cpu { block.rows[i].rc } else { block.rows[i].r };
+        if r > m {
+            if wins >= n { return None; }
+            wins += 1;
+        }
+        if values.len() >= vec_capacity(&values) { return None; }
+        vec_push(&mut values,Fraction { numerator:r, denominator:m });
+    }
+    let middle = median(&mut values)?;
+    let passed = middle.numerator > middle.denominator && wins > n/2;
+    let bits = binary64(middle.numerator,middle.denominator)?;
+    Some(Clock { wins:wins, bits:bits, passed:passed })
+}
+
+fn summary(block: &Block) -> Option<Summary> uses alloc {
+    let mut delayed = 0usize;
+    for i in 0usize..block.rows.len() {
+        if i >= block.rows.len() { return None; }
+        if block.rows[i].m > 2*block.rows[i].mc || block.rows[i].r > 2*block.rows[i].rc {
+            if delayed >= block.rows.len() { return None; }
+            delayed += 1;
+        }
+    }
+    let wall = clock(&block,false)?;
+    let cpu = clock(&block,true)?;
+    Some(Summary { wall:wall, cpu:cpu, delayed:delayed })
+}
+
+fn write_clock(out: &mut Writer, record: &Clock) -> Option<()> uses alloc {
+    let value = shortest(record.bits)?;
+    put(&mut out,b"{\"wins\":");
+    number(&mut out,record.wins as u64);
+    put(&mut out,b",\"rust_over_makoto\":");
+    put(&mut out,&value);
+    put(&mut out,b",\"passed\":");
+    if record.passed { put(&mut out,b"true}"); }
+    else { put(&mut out,b"false}"); }
+    Some(())
+}
+
+fn write_summary(out: &mut Writer, record: &Summary) -> Option<()> uses alloc {
+    put(&mut out,b"{\"over_twice_cpu\":");
+    number(&mut out,record.delayed as u64);
+    put(&mut out,b",\"wall\":");
+    write_clock(&mut out,&record.wall)?;
+    put(&mut out,b",\"cpu\":");
+    write_clock(&mut out,&record.cpu)?;
+    put(&mut out,b"}");
+    Some(())
+}
+
+// Include all four clocks and preserve trial order in the identity used
+// to detect duplicate measurements, regardless of their CSV spelling.
+fn write_block(block: &Block) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..block.rows.len() {
+        if i >= block.rows.len() { return None; }
+        if i != 0 { put(&mut out,b","); }
+        let m = format_integer(block.rows[i].m as BigInt)?;
+        let r = format_integer(block.rows[i].r as BigInt)?;
+        let mc = format_integer(block.rows[i].mc as BigInt)?;
+        let rc = format_integer(block.rows[i].rc as BigInt)?;
+        put(&mut out,b"[");
+        put(&mut out,&m);
+        put(&mut out,b",");
+        put(&mut out,&r);
+        put(&mut out,b",");
+        put(&mut out,&mc);
+        put(&mut out,b",");
+        put(&mut out,&rc);
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn write_clocks(data: &[u8], chain: bool) -> Option<Vec<u8>> uses alloc,io {
+    let blocks = clocks(&data,chain)?;
+    let mut out = writer();
+    put(&mut out,b"{");
+    for i in 0usize..blocks.len() {
+        if i >= blocks.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        let name = mix(if chain { 7usize } else { i })?;
+        let row = write_block(&blocks[i])?;
+        put(&mut out,b"\"");
+        put(&mut out,&name);
+        put(&mut out,b"\":");
+        put(&mut out,&row);
+    }
+    put(&mut out,b"}");
+    finish(out)
+}
+
+fn duration_token(doc: &[u8], pos: usize) -> Option<BigUint> uses io {
+    let stop = end(&doc,pos);
+    if pos >= stop || stop > doc.len() { return None; }
+    positive(&doc[pos..stop])
+}
+
+// The fourth campaign also has holdout blocks with a separate CSV
+// schema. Accept their ordered clocks through the same exact gate.
+fn check_block(data: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let doc = compact(&data)?;
+    let items = array_offsets(&doc,0)?;
+    let mut rows: Vec<Pair> = vec_new();
+    for i in 0usize..items.len() {
+        if i >= items.len() { return None; }
+        let fields = array_offsets(&doc,items[i])?;
+        if fields.len() != 4 { return None; }
+        let m = duration_token(&doc,fields[0])?;
+        let r = duration_token(&doc,fields[1])?;
+        let mc = duration_token(&doc,fields[2])?;
+        let rc = duration_token(&doc,fields[3])?;
+        let ready = vec_try_reserve(&mut rows,1);
+        if !ready { return None; }
+        vec_push(&mut rows,Pair { m:m,r:r,mc:mc,rc:rc });
+    }
+    let block = Block { rows:rows };
+    let record = summary(&block)?;
+    let mut out = writer();
+    write_summary(&mut out,&record)?;
+    finish(out)
+}
+
+fn trial_path(root: &[u8], key: &[u8], study_id: usize, trial: usize, chain: bool)
+    -> Option<Vec<u8>> uses alloc
+{
+    let name = study(study_id)?;
+    let series = label(trial)?;
+    let mut out = writer();
+    put(&mut out,&root);
+    put(&mut out,b"/");
+    put(&mut out,&name);
+    put(&mut out,b"/study/comparisons/");
+    put(&mut out,&key);
+    if chain { put(&mut out,b"/chain"); }
+    put(&mut out,b"/");
+    put(&mut out,&series);
+    put(&mut out,b"/trials.csv");
+    finish(out)
+}
+
+// The order here is study, first/repeat, seven slices then one chain.
+fn gather(root: &[u8], key: &[u8], seen: &mut Pool) -> Option<Vec<Summary>> uses alloc,fs,io {
+    let mut summaries: Vec<Summary> = vec_new();
+    for s in 0usize..3 {
+        for t in 0usize..2 {
+            for k in 0usize..2 {
+                let chain = k == 1;
+                let path = trial_path(&root,&key,s,t,chain)?;
+                let raw = match read(&path,67108864) {
+                    Ok(data) => data,
+                    Err(_) => { eprint_bytes(b"missing or unreadable trial file\n"); return None; },
+                };
+                let blocks = clocks(&raw,chain)?;
+                for i in 0usize..blocks.len() {
+                    if i >= blocks.len() { return None; }
+                    let identity = write_block(&blocks[i])?;
+                    let n = size(&seen);
+                    let id = intern(&mut seen,&identity)?;
+                    if id != n { eprint_bytes(b"repeated timing block\n"); return None; }
+                    let row = summary(&blocks[i])?;
+                    let room = vec_try_reserve(&mut summaries,1);
+                    if !room { return None; }
+                    vec_push(&mut summaries,row);
+                }
+            }
+        }
+    }
+    if summaries.len() != 48 { eprint_bytes(b"missing workload\n"); return None; }
+    Some(summaries)
+}
+
+fn case_name(out: &mut Writer, k: usize) -> Option<()> uses alloc {
+    let series = label(k/8)?;
+    let name = mix(k%8)?;
+    put(&mut out,b"\"");
+    put(&mut out,&series);
+    put(&mut out,b"/");
+    put(&mut out,&name);
+    put(&mut out,b"\"");
+    Some(())
+}
+
+fn misses(out: &mut Writer, records: &[Summary], cpu: bool) -> Option<()> uses alloc {
+    // List failures by lexical case name, not by measurement order.
+    let lexical = [1usize,4,7,3,5,6,2,0];
+    let mut failed = [false;16];
+    put(&mut out,b"{\"missed\":{");
+    for s in 0usize..3 {
+        if s != 0 { put(&mut out,b","); }
+        let name = study(s)?;
+        put(&mut out,b"\"");
+        put(&mut out,&name);
+        put(&mut out,b"\":[");
+        let mut first = true;
+        for j in 0usize..16 {
+            let k = (j/8)*8 + lexical[j%8];
+            if k >= 16 { return None; }
+            let index = s*16+k;
+            if index >= records.len() { return None; }
+            let passed = if cpu { records[index].cpu.passed } else { records[index].wall.passed };
+            if !passed {
+                failed[k] = true;
+                if !first { put(&mut out,b","); }
+                first = false;
+                case_name(&mut out,k)?;
+            }
+        }
+        put(&mut out,b"]");
+    }
+    let mut all = 0u64;
+    for i in 0usize..16 {
+        if !failed[i] {
+            if all >= 16 { return None; }
+            all += 1;
+        }
+    }
+    put(&mut out,b"},\"passed_every_time\":");
+    number(&mut out,all);
+    put(&mut out,b"}");
+    Some(())
+}
+
+fn report(out: &mut Writer, records: &[Summary]) -> Option<()> uses alloc {
+    put(&mut out,b"{\"cases\":{");
+    for k in 0usize..16 {
+        if k > 0 { put(&mut out,b","); }
+        case_name(&mut out,k)?;
+        put(&mut out,b":{");
+        for s in 0usize..3 {
+            if s > 0 { put(&mut out,b","); }
+            let name = study(s)?;
+            put(&mut out,b"\"");
+            put(&mut out,&name);
+            put(&mut out,b"\":");
+            let idx = s*16 + k;
+            if idx >= records.len() { return None; }
+            write_summary(&mut out,&records[idx])?;
+        }
+        put(&mut out,b"}");
+    }
+    put(&mut out,b"},\"wall\":");
+    misses(&mut out,&records,false)?;
+    put(&mut out,b",\"cpu\":");
+    misses(&mut out,&records,true)?;
+    put(&mut out,b"}");
+    Some(())
+}
+
+fn check(root: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let mut seen = pool();
+    let mut out = writer();
+    put(&mut out,b"{\"controls\":{\"delta\":");
+    let delta = gather(&root,b"delta",&mut seen)?;
+    report(&mut out,&delta)?;
+    put(&mut out,b",\"difference\":");
+    let difference = gather(&root,b"difference",&mut seen)?;
+    report(&mut out,&difference)?;
+    if size(&seen) != 96 { return None; }
+    put(&mut out,b"},\"pairs\":");
+    number(&mut out,96*(SAMPLES as u64));
+    put(&mut out,b"}");
+    let data = finish(out)?;
+    let ordered = sorted_ascii(&data)?;
+    indented(&ordered,2)
+}
+
+fn command() -> Option<Vec<u8>> uses env,alloc,fs,io {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"--archive") {
+        let root = path_argument(2)?;
+        return check(&root);
+    }
+    let raw = read_argument(2,67108864)?;
+    if equal(&mode,b"--trials") {
+        if raw.len() == 0 || raw[0] == 10 || raw[0] == 13 {
+            eprint_bytes(b"missing trial header\n");
+            return None;
+        }
+        let rows = records(&raw)?;
+        let path = path_argument(2)?;
+        return trials(&rows,SAMPLES,&path);
+    }
+    if equal(&mode,b"--slices") { return write_clocks(&raw,false); }
+    if equal(&mode,b"--chain") { return write_clocks(&raw,true); }
+    if equal(&mode,b"--summary") { return check_block(&raw); }
+    None
+}
+
+fn main() -> u8 uses env,alloc,fs,io {
+    match command() {
+        Some(text) => { print_bytes(&text); print_bytes(b"\n"); 0 },
+        None => { eprint_bytes(b"invalid trial data\n"); 1 },
+    }
+}

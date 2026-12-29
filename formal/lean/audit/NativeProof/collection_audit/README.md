@@ -3,8 +3,8 @@
 From `formal/lean`, run
 
 ```sh
-python3 -B audit/NativeProof/kvstore_controls.py
-lake env python3 -B audit/NativeProof/linked_library_coverage.py --prove-helpers --prove-lemmas
+bash audit/NativeProof/kvstore_controls.sh
+lake env bash audit/NativeProof/linked_library_coverage.sh --prove-helpers --prove-lemmas
 ```
 
 The Rust observer supplies the standalone collection and linked store

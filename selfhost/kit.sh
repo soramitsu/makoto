@@ -42,6 +42,66 @@ cp "$unicode/ue_tables.mkt" "$unicode/ue_tables.spec.mkt" "$kit/$unicode/"
 mkdir -p "$kit/selfhost/maintainer/arithmetic" "$kit/std/collections/tests"
 cp std/collections/tests/owned.mkt "$kit/std/collections/tests/"
 cp -R selfhost/maintainer/complete-replay "$kit/selfhost/maintainer/"
+cp -R selfhost/maintainer/http-field "$kit/selfhost/maintainer/"
+cp -R selfhost/maintainer/word-array "$kit/selfhost/maintainer/"
+cp -R selfhost/maintainer/segment-array "$kit/selfhost/maintainer/"
+cp -R selfhost/maintainer/aggregate "$kit/selfhost/maintainer/"
+cp -R selfhost/maintainer/paired-array "$kit/selfhost/maintainer/"
+cp -R selfhost/maintainer/linked-wide "$kit/selfhost/maintainer/"
+cp -R selfhost/maintainer/quarter "$kit/selfhost/maintainer/"
+cp -R selfhost/maintainer/packed-rounds "$kit/selfhost/maintainer/"
+cp -R selfhost/maintainer/window-contract "$kit/selfhost/maintainer/"
+cp -R selfhost/maintainer/digit-contract "$kit/selfhost/maintainer/"
+cp -R selfhost/maintainer/literal-cell "$kit/selfhost/maintainer/"
+cp -R selfhost/maintainer/render-contract "$kit/selfhost/maintainer/"
+cp -R selfhost/maintainer/seek-contract "$kit/selfhost/maintainer/"
+cp -R selfhost/maintainer/radix-contract "$kit/selfhost/maintainer/"
+cp -R selfhost/maintainer/prefix-frame "$kit/selfhost/maintainer/"
+cp -R selfhost/maintainer/limb-contract "$kit/selfhost/maintainer/"
+cp -R selfhost/maintainer/dense-bytes "$kit/selfhost/maintainer/"
+cp -R selfhost/maintainer/octet-contract "$kit/selfhost/maintainer/"
+cp -R selfhost/maintainer/field-links "$kit/selfhost/maintainer/"
+cp -R selfhost/maintainer/byte-fold "$kit/selfhost/maintainer/"
+cp -R selfhost/maintainer/arm-values "$kit/selfhost/maintainer/"
+cp -R selfhost/maintainer/stream-fold "$kit/selfhost/maintainer/"
+cp -R selfhost/maintainer/nested "$kit/selfhost/maintainer/"
+cp -R selfhost/maintainer/digest-vectors "$kit/selfhost/maintainer/"
+cp -R selfhost/maintainer/percent "$kit/selfhost/maintainer/"
+cp -R selfhost/maintainer/byte-domain "$kit/selfhost/maintainer/"
+cp -R selfhost/maintainer/codec "$kit/selfhost/maintainer/"
+cp -R selfhost/maintainer/span "$kit/selfhost/maintainer/"
+cp -R selfhost/maintainer/retain "$kit/selfhost/maintainer/"
+cp -R selfhost/maintainer/classify "$kit/selfhost/maintainer/"
+cp -R selfhost/maintainer/transcode "$kit/selfhost/maintainer/"
+cp -R selfhost/maintainer/advance "$kit/selfhost/maintainer/"
+cp -R selfhost/maintainer/mask "$kit/selfhost/maintainer/"
+cp -R selfhost/maintainer/batch "$kit/selfhost/maintainer/"
+cp -R selfhost/maintainer/nibble "$kit/selfhost/maintainer/"
+cp -R selfhost/maintainer/delimiter "$kit/selfhost/maintainer/"
+cp -R selfhost/maintainer/framing "$kit/selfhost/maintainer/"
+cp -R selfhost/maintainer/chunk "$kit/selfhost/maintainer/"
+cp -R selfhost/maintainer/front "$kit/selfhost/maintainer/"
+cp -R selfhost/maintainer/textscan "$kit/selfhost/maintainer/"
+cp -R selfhost/maintainer/reply "$kit/selfhost/maintainer/"
+cp -R selfhost/maintainer/status "$kit/selfhost/maintainer/"
+cp -R selfhost/maintainer/cursor "$kit/selfhost/maintainer/"
+cp -R selfhost/maintainer/headercall "$kit/selfhost/maintainer/"
+cp -R selfhost/maintainer/fieldtag "$kit/selfhost/maintainer/"
+cp -R selfhost/maintainer/endscan "$kit/selfhost/maintainer/"
+cp -R selfhost/maintainer/hexprefix "$kit/selfhost/maintainer/"
+cp -R selfhost/maintainer/linecut "$kit/selfhost/maintainer/"
+cp -R selfhost/maintainer/numeral "$kit/selfhost/maintainer/"
+cp -R selfhost/maintainer/packet "$kit/selfhost/maintainer/"
+cp -R selfhost/maintainer/five "$kit/selfhost/maintainer/"
+cp -R selfhost/maintainer/overhead "$kit/selfhost/maintainer/"
+cp -R selfhost/maintainer/wrapper "$kit/selfhost/maintainer/"
+cp -R selfhost/maintainer/coordinates "$kit/selfhost/maintainer/"
+cp -R selfhost/maintainer/aligned "$kit/selfhost/maintainer/"
+cp -R selfhost/maintainer/fixed "$kit/selfhost/maintainer/"
+cp -R selfhost/maintainer/statements "$kit/selfhost/maintainer/"
+cp selfhost/maintainer/verifier-path-status-test.sh "$kit/selfhost/maintainer/"
+cp -R selfhost/maintainer/control-components selfhost/maintainer/nested-premises \
+    selfhost/maintainer/sparse-replay "$kit/selfhost/maintainer/"
 cp -R selfhost/maintainer/lift-loans "$kit/selfhost/maintainer/"
 cp selfhost/maintainer/lift-loans.sh selfhost/maintainer/verifier-source.sh "$kit/selfhost/maintainer/"
 cp -R selfhost/maintainer/sliced-focus selfhost/maintainer/intro-classes selfhost/maintainer/grounded-slices selfhost/maintainer/focused-countdown selfhost/maintainer/observed-data selfhost/maintainer/focused-data selfhost/maintainer/context-data selfhost/maintainer/grounded-data selfhost/maintainer/boolean-cases selfhost/maintainer/scalar-frames selfhost/maintainer/relational-context selfhost/maintainer/premise-splits selfhost/maintainer/context-slices selfhost/maintainer/prepared-classes selfhost/maintainer/computed-bounds selfhost/maintainer/class-matrices selfhost/maintainer/class-splits "$kit/selfhost/maintainer/"
@@ -79,16 +139,21 @@ and proves the pinned compiler, driver, statement checkers and audit tool goals.
 verification steps. Full source verification still requires Kamotsu.
 See selfhost/README.md for the supported subset and the qualification process.
 END
-# A stale snapshot must not enter the kit. Recompile the seed in isolation,
-# regenerate it from the exact packaged sources, then run every test suite.
-(
-    cd "$kit"
-    sh selfhost/bootstrap.sh --snapshot
-    cmp seed.c target/selfhost/makoto-seed.c
-)
 COPYFILE_DISABLE=1 tar -czf "$work/kit.tar.gz" -C "$work" \
     makoto-seed/README.md makoto-seed/LICENSE makoto-seed/seed.c \
-    makoto-seed/selfhost "makoto-seed/$kernel/kernel.mkt" "makoto-seed/$library" "makoto-seed/$unicode" "makoto-seed/$flate" "makoto-seed/$date" makoto-seed/examples "makoto-seed/$request" \
+    makoto-seed/selfhost makoto-seed/std/collections/tests/owned.mkt "makoto-seed/$kernel/kernel.mkt" "makoto-seed/$library" "makoto-seed/$unicode" "makoto-seed/$flate" "makoto-seed/$date" makoto-seed/examples "makoto-seed/$request" \
     makoto-seed/libraries/language_tags makoto-seed/libraries/ipaddr makoto-seed/libraries/http1
+# Test the archive itself. A file present only in the staging directory
+# must not allow the bootstrap or a regression test to pass.
+mkdir "$work/check"
+tar -xzf "$work/kit.tar.gz" -C "$work/check"
+(
+    cd "$work/check/makoto-seed"
+    sh selfhost/bootstrap.sh --snapshot
+    cmp seed.c target/selfhost/makoto-seed.c
+    # Grouped release tests run before bootstrap installs its tools.
+    test -x target/selfhost/makoto-release-id
+    cmp selfhost/source-pinned/release-id.sources target/selfhost/release-id.seed.lock
+)
 mv "$work/kit.tar.gz" "$out/makoto-seed.tar.gz"
 echo "Wrote $out/makoto-seed.tar.gz"

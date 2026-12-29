@@ -9,7 +9,7 @@ if [[ $# == 1 && ( $1 == --help || $1 == -h ) ]]; then
 fi
 if [[ $# -gt 0 && ( $1 == --assignments || $1 == --branches ) ]]; then
     here=$(cd "$(dirname "$0")" && pwd -P)
-    exec python3 -B "$here/local_guard_capture.py" "$@"
+    exec bash "$here/local_guard_capture.sh" "$@"
 fi
 if [[ $# -gt 0 && ( $1 == --guard || $1 == --lookup || $1 == --predicates || $1 == --caller || $1 == --scopes ) ]]; then
     variant=${1#--}
@@ -34,10 +34,10 @@ if [[ -n $variant && $variant != scopes ]]; then
         BRANCH_VARIANTS=$work/variants/target/debug/branch_variants
     fi
     export LOCAL_PROBES BRANCH_VARIANTS
-    python3 -B "$here/local_guard_capture.py" --history "$2" --variants "$variant"
+    bash "$here/local_guard_capture.sh" --history "$2" --variants "$variant"
     exit 0
 fi
-python3 -B "$here/arena_capture.py" --history "$2" --stage-local "$work/c"
+bash "$here/arena_capture.sh" --history "$2" --stage-local "$work/c"
 if [[ $variant == scopes ]]; then
     if [[ -z ${DESCRIPTOR_SCOPES:-} ]]; then
         mkdir "$work/scopes"

@@ -1,0 +1,117 @@
+use std::byte_fields::line;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::hexadecimal;
+use std::byte_writer::finish;
+use std::bytes::concat;
+use std::decimal::digits;
+use std::json::field;
+use std::json::count;
+use std::json_edit::replace_value;
+use std::json_string::encode;
+use std::json_value::at_path;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::source_text::replace_first;
+
+fn entry(out: &mut Writer, name: &[u8], label: &[u8], data: &[u8]) -> Option<()> uses alloc {
+    let text = encode(&data)?;
+    put(&mut out,b"[\"");
+    put(&mut out,&name);
+    put(&mut out,b"\",\"");
+    put(&mut out,&label);
+    put(&mut out,b"\",");
+    put(&mut out,&text);
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn change(out: &mut Writer, doc: &[u8], name: &[u8], label: &[u8],
+          before: &[u8], after: &[u8]) -> Option<()> uses alloc {
+    let source = string(&doc,field(&doc,0,&name))?;
+    let edited = replace_first(&source,&before,&after)?;
+    let file = concat(&name,b".lean")?;
+    entry(&mut out,&file,&label,&edited)?;
+    put(&mut out,b",");
+    Some(())
+}
+
+fn proof_edits(out: &mut Writer, doc: &[u8], raw: &[u8], panic: u64) -> Option<()> uses alloc {
+    let mut hex = writer();
+    put(&mut hex,b"0x");
+    hexadecimal(&mut hex,panic,1);
+    let target = finish(hex)?;
+    change(&mut out,&doc,b"DeferredView",b"frame",b"- 480, 480",b"- 464, 464")?;
+    change(&mut out,&doc,b"DeferredPath",b"counter",b"\xe2\x89\xa4 33",b"\xe2\x89\xa4 19")?;
+    change(&mut out,&doc,b"DeferredSend",b"low status",b"% 256",b"% 128")?;
+    change(&mut out,&doc,b"DeferredHandoff",b"restore",b"(z 30)",b"(z 29)")?;
+    change(&mut out,&doc,b"DeferredSlots",b"store",b"112",b"104")?;
+    change(&mut out,&doc,b"DeferredFailure",b"failure",b"Prefix.Refusal",b"True")?;
+    change(&mut out,&doc,b"DeferredImage",b"link",&target,b"0")?;
+    let log = replace_first(&raw,b"propext",b"sorryAx")?;
+    entry(&mut out,b"DeferredSequence.log",b"axiom",&log)
+}
+
+fn clocks(out: &mut Writer, slices: &[u8], chain: &[u8]) -> Option<()> uses alloc {
+    let order = replace_first(&slices,b"retail,1,MR,",b"retail,1,RM,")?;
+    let mix = replace_first(&slices,b"retail,1,MR,",b"balanced,1,MR,")?;
+    let length = replace_first(&chain,b"1,MCR,1000000,",b"1,MCR,999999,")?;
+    let duration = replace_first(&chain,b"1,MCR,1000000,",b"1,MCR,1000000,-")?;
+    entry(&mut out,b"wrong trial order",b"order",&order)?;
+    put(&mut out,b",");
+    entry(&mut out,b"wrong distribution",b"mix",&mix)?;
+    put(&mut out,b",");
+    entry(&mut out,b"wrong chained length",b"length",&length)?;
+    put(&mut out,b",");
+    entry(&mut out,b"bad duration",b"duration",&duration)
+}
+
+pub fn controls(meta: &[u8], sources: &[u8], log: &[u8], slices: &[u8],
+                chain: &[u8]) -> Option<Vec<u8>> {
+    if sources.len() == 0 || log.len() == 0 || count(&sources,0)? != 30 { return None; }
+    let panic = unsigned(&meta,at_path(&meta,0,b"[\"image\",\"panic\"]",0)?)?;
+    let pos = at_path(&meta,0,b"[\"image\",\"calls\",0,2]",0)?;
+    let end = unsigned(&meta,pos)?;
+    if end == 0 { return None; }
+    let changed = digits(end-1)?;
+    let edited = replace_value(&meta,pos,&changed)?;
+    let mut out = writer();
+    put(&mut out,b"{\"proof\":[");
+    proof_edits(&mut out,&sources,&log,panic)?;
+    put(&mut out,b"],\"schedule\":");
+    put(&mut out,&edited);
+    put(&mut out,b",\"clocks\":[");
+    clocks(&mut out,&slices,&chain)?;
+    put(&mut out,b"],\"tie\":[");
+    for i in 0usize..120usize {
+        if i > 0 { put(&mut out,b","); }
+        if i < 60 { put(&mut out,b"[10,12,10,10]"); }
+        else { put(&mut out,b"[10,9,10,10]"); }
+    }
+    put(&mut out,b"]}");
+    finish(out)
+}
+
+pub fn prefix(manifest: &[u8], trials: &[u8]) -> Option<Vec<u8>> {
+    if manifest.len() == 0 || trials.len() == 0 { return None; }
+    let changed = concat(&manifest,b" ")?;
+    let first = encode(&changed)?;
+    let mut pos = 0usize;
+    let mut last = 0usize;
+    while pos < trials.len()
+        invariant last <= pos && pos <= trials.len()
+        decreases trials.len()-pos
+    {
+        last = pos;
+        pos = line(&trials,pos)?.next;
+    }
+    let second = encode(&trials[0..last])?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    put(&mut out,&first);
+    put(&mut out,b",");
+    put(&mut out,&second);
+    put(&mut out,b"]");
+    finish(out)
+}

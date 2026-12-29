@@ -1,0 +1,99 @@
+use std::byte_fields::line;
+use std::bytes::equal;
+use std::bytes::copy;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json::is_value;
+use std::json_text::compact;
+use std::json_text::from_lines;
+use std::json_object::unique_names;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::source_tokens::find_sequence;
+use std::rust_tokens::scan;
+use std::source_text::unique;
+use std::template::render_two;
+
+pub fn program(raw: &[u8], template: &[u8], index: usize) -> Option<[Vec<u8>;2]> {
+    if index > 7 { return None; }
+    let data = compact(&raw)?;
+    let rows = array_offsets(&data,0)?;
+    if rows.len() != 8 || index >= rows.len() { return None; }
+    let p = rows[index];
+    if count(&data,p)? != 3 { return None; }
+    let name = string(&data,item(&data,p,0))?;
+    let head = string(&data,item(&data,p,1))?;
+    let body = string(&data,item(&data,p,2))?;
+    let text = render_two(&template,&head,&body)?;
+    Some([text,name])
+}
+
+fn code(text: &[u8], header: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let key = find_sequence(&text,&header,0)?;
+    if !unique(&text,&header) { return None; }
+    let s = scan(&text,key.next)?;
+    if s.end-s.start != 7 || text[s.start] != 34 || text[s.end-1] != 34 { return None; }
+    copy(&text[s.start+1..s.end-1])
+}
+
+pub fn codes(text: &[u8]) -> Option<[Vec<u8>;2]> {
+    if text.len() == 0 { return None; }
+    let open = code(&text,b"pub const OPEN_OBLIGATION: &str =")?;
+    let entry = code(&text,b"pub const LEDGER_ENTRY: &str =")?;
+    Some([open,entry])
+}
+
+fn check(raw: &[u8], wanted: &[u8], target: u64) -> Option<bool> uses alloc {
+    let data = from_lines(&raw)?;
+    if !unique_names(&data) { return None; }
+    let rows = array_offsets(&data,0)?;
+    let mut found = false;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let start = rows[i];
+        let kind = string(&data,field(&data,start,b"kind"))?;
+        if target == 0 && equal(&kind,b"audit") {
+            if found || !is_value(&data,field(&data,start,b"ledger"),b"[]") { return None; }
+            found = true;
+        }
+        if equal(&kind,b"diagnostic") {
+            let msg = string(&data,field(&data,start,b"code"))?;
+            if equal(&msg,&wanted) {
+                if target == 0 { return None; }
+                let loc = field(&data,start,b"location");
+                if unsigned(&data,field(&data,loc,b"line"))? == target { found = true; }
+            }
+        }
+    }
+    Some(found)
+}
+
+pub fn ledger(raw: &[u8], entry: &[u8]) -> bool {
+    if raw.len() == 0 { return false; }
+    match check(&raw,&entry,0) { Some(ok) => ok, None => false, }
+}
+
+fn assertion(text: &[u8], target: &[u8]) -> Option<u64> {
+    let mut p = 0usize;
+    let mut n = 0u64;
+    while p < text.len()
+        decreases text.len()-p
+    {
+        let row = line(&text,p)?;
+        if n == u64::MAX { return None; }
+        n += 1;
+        if equal(&text[row.start..row.end],&target) { return Some(n); }
+        p = row.next;
+    }
+    None
+}
+
+pub fn refused(raw: &[u8], source: &[u8], open: &[u8], array: bool) -> bool {
+    if raw.len() == 0 { return false; }
+    let number = if array { assertion(&source,b"    assert a[0] == 7;") } else { assertion(&source,b"    assert k == 7;") };
+    let target = match number { Some(n) => n, None => { return false; }, };
+    if target == 0 { return false; }
+    match check(&raw,&open,target) { Some(ok) => ok, None => false, }
+}

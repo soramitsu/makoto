@@ -6,7 +6,6 @@ import json
 import subprocess
 
 import core_link
-import pe
 import receipt
 import refine
 import write_schedules as writers
@@ -58,7 +57,7 @@ def parsed_source(module, arch, binary):
     # Hints used in symbolic execution have to equal the image derived
     # by the Lean loader from the literal PE in the table's data module.
     return (f"import Lean\nimport {module}Data\n" + prelude(module)
-            + refine.parsed_image(arch, pe.parse(binary, arch)))
+            + refine.parsed_image(arch, receipt.parse_image(binary, arch)))
 
 
 def pair_source(task, **fields):
@@ -307,7 +306,7 @@ def run(args, directory):
         binary = (args.inputs / f"{name}.exe").read_bytes()
         if receipt.digest("artifact", binary) != report["entries"][name]["artifact"]:
             raise ValueError(f"changed executable for {name}")
-        pe.parse(binary, args.arch)
+        receipt.parse_image(binary, args.arch)
         inputs[name] = binary
 
     programs = core_link.programs(args.report.parent, report["entries"])

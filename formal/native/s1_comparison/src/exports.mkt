@@ -1,0 +1,148 @@
+use tomlv1_tree::Node;
+use tomlv1_scan::RULES_08;
+use tomlv1_read::ABSENT;
+use tomlv1_read::first;
+use tomlv1_read::next;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::bytes::ends_with;
+use std::json_members::add;
+
+struct Document {
+    bytes: Vec<u8>,
+    nodes: Vec<Node>,
+}
+
+fn path(root: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match std::path::join(&root,&name) { Ok(p) => Some(p), Err(_) => None, }
+}
+
+fn load(root: &[u8], name: &[u8]) -> Option<Document> uses fs, alloc {
+    let file = path(&root,&name)?;
+    let bytes = match std::file_snapshot::read(&file,8388608) { Ok(v) => v, Err(_) => { return None; }, };
+    let mut nodes: Vec<Node> = vec_new();
+    let report = tomlv1_doc::parse_vec(&bytes,RULES_08,&mut nodes);
+    if report.status != tomlv1_scan::STATUS_OK || report.used == 0 || report.used > nodes.len() { return None; }
+    Some(Document { bytes:bytes, nodes:nodes })
+}
+
+fn get(doc: &Document, table: usize, key: &[u8]) -> usize {
+    tomlv1_read::get(&doc.bytes,&doc.nodes,table,&key)
+}
+
+fn text(doc: &Document, table: usize, key: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let at = get(&doc,table,&key);
+    let mut bytes: Vec<u8> = vec_new();
+    let ok = tomlv1_read::string_vec(&doc.bytes,&doc.nodes,at,RULES_08,&mut bytes);
+    if !ok { return None; }
+    Some(bytes)
+}
+
+fn key(doc: &Document, at: usize) -> Option<Vec<u8>> uses alloc {
+    let mut bytes: Vec<u8> = vec_new();
+    let ok = tomlv1_read::key_vec(&doc.bytes,&doc.nodes,at,&mut bytes);
+    if !ok { return None; }
+    Some(bytes)
+}
+
+fn triple(doc: &Document, table: usize) -> bool {
+    if !tomlv1_read::is_table(&doc.nodes,table) { return false; }
+    let mut id = first(&doc.nodes,table);
+    for i in 0usize..3usize {
+        if id == ABSENT { return false; }
+        id = next(&doc.nodes,id);
+    }
+    id == ABSENT
+}
+
+fn alpha(c: u8) -> bool { (c >= 65 && c <= 90) || (c >= 97 && c <= 122) }
+fn simple(c: u8) -> bool { alpha(c) || (c >= 48 && c <= 57) || c == 45 }
+
+pub fn repository(url: &[u8]) -> bool {
+    if url.len() < 22 || !starts_with(&url,b"https://github.com/") { return false; }
+    let mut slash = 0usize;
+    for i in 19usize..url.len() {
+        let c = url[i];
+        if slash == 0 {
+            if c == 47 && i > 19 && i+1 < url.len() { slash = i; }
+            else if !simple(c) { return false; }
+        } else if !simple(c) && c != 95 && !(c == 46 && i > 0 && i-1 > slash) { return false; }
+    }
+    slash != 0
+}
+
+fn hash(doc: &Document, at: usize, field: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let bytes = text(&doc,at,&field)?;
+    if bytes.len() != 64 || !std::hex::is_lowercase(&bytes) { return None; }
+    Some(bytes)
+}
+
+fn pins(doc: &Document) -> Option<usize> uses alloc {
+    let table = get(&doc,0,b"libraries");
+    if !tomlv1_read::is_table(&doc.nodes,table) { return None; }
+    let mut at = first(&doc.nodes,table);
+    if at == ABSENT { return None; }
+    for n in 0usize..doc.nodes.len() {
+        if at == ABSENT { return Some(table); }
+        let name = key(&doc,at)?;
+        if name.len() == 0 || name.len() > 64 || !alpha(name[0]) || !triple(&doc,at) { return None; }
+        for i in 0usize..name.len() {
+            if i >= name.len() || (!simple(name[i]) && name[i] != 95) { return None; }
+        }
+        let url = text(&doc,at,b"url")?;
+        let revision = text(&doc,at,b"revision")?;
+        if !repository(&url) || revision.len() != 40 || !std::hex::is_lowercase(&revision) { return None; }
+        let _sha = hash(&doc,at,b"sha256")?;
+        at = next(&doc.nodes,at);
+    }
+    None
+}
+
+fn patches(root: &[u8], doc: &Document, base: &Document, packages: usize) -> Option<usize> uses fs, alloc {
+    let dir = path(&root,b"patches")?;
+    let release = get(&doc,0,b"release");
+    if release == ABSENT { return Some(release); }
+    if !tomlv1_read::is_table(&doc.nodes,release) { return None; }
+    let mut at = first(&doc.nodes,release);
+    for n in 0usize..doc.nodes.len() {
+        if at == ABSENT { return Some(release); }
+        let name = key(&doc,at)?;
+        if get(&base,packages,&name) == ABSENT || !triple(&doc,at) { return None; }
+        let file = text(&doc,at,b"patch")?;
+        if file.len() <= 6 || !ends_with(&file,b".patch") { return None; }
+        for i in 0usize..file.len()-6 {
+            if i >= file.len() || (!simple(file[i]) && file[i] != 95) { return None; }
+        }
+        let expected = hash(&doc,at,b"patch_sha256")?;
+        let _digest = hash(&doc,at,b"sha256")?;
+        let full = path(&dir,&file)?;
+        let actual = match std::file_snapshot::digest(&full,268435456) { Ok(d) => d, Err(_) => { return None; }, };
+        if !equal(&expected,&actual.hash) { return None; }
+        at = next(&doc.nodes,at);
+    }
+    None
+}
+
+pub fn verify(libraries: &[u8], directory: &[u8]) -> Option<Vec<u8>> {
+    if libraries.len() == 0 || directory.len() == 0 { return None; }
+    let base = load(&libraries,b"export-sources.toml")?;
+    let doc = load(&libraries,b"sources.toml")?;
+    let packages = pins(&base)?;
+    let release = patches(&libraries,&doc,&base,packages)?;
+    let names = match std::directory::names(&directory,3) { Ok(v) => v, Err(_) => { return None; }, };
+    if names.len() != 3 { return None; }
+    let mut fields: Vec<u8> = vec_new();
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        if !equal(&names[i],b"norito") && !equal(&names[i],b"sha2") && !equal(&names[i],b"simdutf8") { return None; }
+        let pin = get(&base,packages,&names[i]);
+        if pin == ABSENT { return None; }
+        let patch = get(&doc,release,&names[i]);
+        let expected = if patch == ABSENT { hash(&base,pin,b"sha256")? } else { hash(&doc,patch,b"sha256")? };
+        let dir = path(&directory,&names[i])?;
+        let digest = std::source_tree::digest(&dir,65536,64)?;
+        if !equal(&digest,&expected) { return None; }
+        add(&mut fields,&names[i],&digest,true)?;
+    }
+    std::json_members::object(&fields)
+}

@@ -164,4 +164,4 @@ Both exercise distinct postconditions without data operands. For
 arithmetic bodies, A64 add/subtract with carry has complete arguments
 at every incoming site. Stateful register reads, flags and writes
 still need proofs. The 15 erased routines and the four pruned calls
-remain in the separate [edge audit](execution_edges.py).
+remain in the separate [edge audit](decoder_edges/src/audit.mkt).

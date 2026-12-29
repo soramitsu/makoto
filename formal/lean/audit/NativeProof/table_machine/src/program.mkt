@@ -1,0 +1,231 @@
+use std::byte_pool::Pool;
+use std::byte_pool::intern;
+use std::byte_pool::entry;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::bytes::ends_with;
+use std::byte_fields::word;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+
+fn symbol(pool: &mut Pool, data: &[u8], pos: usize) -> Option<usize> uses alloc {
+    if pos >= data.len() { return Some(0); }
+    let text = string(&data,pos)?;
+    let index = intern(&mut pool,&text)?;
+    Some(index)
+}
+
+fn lookup(data: &[u8], pos: usize, keys: &[u8]) -> Option<usize> uses alloc {
+    if pos >= data.len() { return Some(0); }
+    let key = string(&data,pos)?;
+    let mut i = 0usize;
+    let mut index = 0usize;
+    while i < keys.len()
+        invariant index <= i
+        decreases keys.len()-i
+    {
+        let part = word(&keys,i)?;
+        if part.start >= part.end || part.end <= i || part.end > keys.len() { return None; }
+        index += 1;
+        if equal(&keys[part.start..part.end],&key) { return Some(index); }
+        i = part.end;
+    }
+    None
+}
+
+fn classify(name: &[u8]) -> u8 {
+    if find(&name,b"*",0) < name.len() { return 3; }
+    if ends_with(&name,b"]") { return 5; }
+    if equal(&name,b"char") || equal(&name,b"int") { return 2; }
+    let start = if starts_with(&name,b"const ") { 6usize } else { 0usize };
+    if start > name.len() { return 0; }
+    if equal(&name[start..name.len()],b"char") || equal(&name[start..name.len()],b"int") ||
+       equal(&name[start..name.len()],b"unsigned char") || equal(&name[start..name.len()],b"size_t") ||
+       equal(&name[start..name.len()],b"unsigned int") || equal(&name[start..name.len()],b"unsigned long") ||
+       equal(&name[start..name.len()],b"unsigned long long") || equal(&name[start..name.len()],b"uint8_t") ||
+       equal(&name[start..name.len()],b"uint32_t") || equal(&name[start..name.len()],b"uint64_t") ||
+       equal(&name[start..name.len()],b"uintptr_t") { return 1; }
+    4
+}
+
+fn catalog(p: &mut Program, keys: &mut Pool, data: &[u8]) -> Option<()> uses alloc {
+    let list = member_offsets(&data,0)?;
+    for i in 0usize..list.len() {
+        if i >= list.len() { return None; }
+        let name = string(&data,list[i].key)?;
+        let ty = intern(&mut keys,&name)?;
+        if ty > 65536 { return None; }
+        let kind = classify(&name);
+        let mut base = 0usize;
+        if kind == 3 {
+            let mut stop = std::source_text::find_last(&name,b"*");
+            if stop >= name.len() { return None; }
+            while stop > 0
+                invariant stop < name.len()
+                decreases stop
+            {
+                if name[stop-1] != 32 { break; }
+                stop -= 1;
+            }
+            base = intern(&mut keys,&name[0..stop])?;
+        }
+        let row = list[i].value;
+        let width = unsigned(&data,item(&data,row,0))? as usize;
+        let alignment = unsigned(&data,item(&data,row,1))? as usize;
+        let fields = array_offsets(&data,item(&data,row,2))?;
+        let first = p.fields.len();
+        for j in 0usize..fields.len() {
+            if j >= fields.len() { return None; }
+            let key = symbol(&mut keys,&data,item(&data,fields[j],0))?;
+            let offset = unsigned(&data,item(&data,fields[j],2))? as usize;
+            let ok = vec_try_reserve(&mut p.fields,1);
+            if !ok || offset >= width { return None; }
+            vec_push(&mut p.fields,Member { name:key, offset:offset });
+        }
+        let previous = p.types.len();
+        if previous > 65537 { return None; }
+        for k in previous..65537usize {
+            if k > ty { break; }
+            let ok = vec_try_reserve(&mut p.types,1);
+            if !ok { return None; }
+            vec_push(&mut p.types,Layout { width:0, alignment:0, class:0, base:0, first:0, members:0 });
+        }
+        if ty >= p.types.len() || p.types[ty].class != 0 { return None; }
+        p.types[ty] = Layout { width:width, alignment:alignment, class:kind, base:base,
+                              first:first, members:fields.len() };
+    }
+    Some(())
+}
+
+fn decode(keys: &mut Pool, data: &[u8], pos: usize, constants: &[u8], nested: usize, length: usize)
+    -> Option<Node> uses alloc
+{
+    let kind = lookup(&data,field(&data,pos,b"kind"),b"FunctionDecl VarDecl ParmVarDecl CompoundStmt DeclStmt IfStmt ForStmt WhileStmt DoStmt ReturnStmt BreakStmt ContinueStmt DeclRefExpr ImplicitCastExpr CStyleCastExpr IntegerLiteral CharacterLiteral StringLiteral ParenExpr CompoundLiteralExpr ImplicitValueInitExpr InitListExpr UnaryExprOrTypeTraitExpr MemberExpr ArraySubscriptExpr ConditionalOperator CallExpr UnaryOperator BinaryOperator CompoundAssignOperator UnusedAttr SwiftAttrAttr C11NoReturnAttr")?;
+    let op = lookup(&data,field(&data,pos,b"opcode"),b"+ - * % / | & >> << == != < <= > >= ! ++ -- && || = += -= |=")?;
+    let cast = lookup(&data,field(&data,pos,b"castKind"),b"LValueToRValue ArrayToPointerDecay NoOp BitCast ToVoid IntegralCast PointerToIntegral NullToPointer FunctionToPointerDecay BuiltinFnToFnPtr")?;
+    let referenced = if kind == DECL_REF { field(&data,pos,b"referencedDecl") } else { pos };
+    let decl = if kind == DECL_REF || kind == VAR_DECL || kind == PARAM_DECL {
+        let key = symbol(&mut keys,&data,field(&data,referenced,b"id"))?;
+        key
+    } else { 0usize };
+    let label = if kind == INITIALIZER { field(&data,pos,b"field") } else { referenced };
+    let name = symbol(&mut keys,&data,field(&data,label,b"name"))?;
+    let t = field(&data,pos,b"type");
+    let ty = symbol(&mut keys,&data,field(&data,t,b"qualType"))?;
+    let plain = symbol(&mut keys,&data,field(&data,t,b"desugaredQualType"))?;
+    let arg = symbol(&mut keys,&data,field(&data,field(&data,pos,b"argType"),b"qualType"))?;
+    let ref_kind = field(&data,referenced,b"kind");
+    let is_enum = kind == DECL_REF && is_value(&data,ref_kind,b"\"EnumConstantDecl\"");
+    let is_function = kind == DECL_REF && is_value(&data,ref_kind,b"\"FunctionDecl\"");
+    let mut value = 0i128;
+    let mut literal = 0usize;
+    if is_enum {
+        let text = entry(&keys,name)?;
+        value = unsigned(&constants,field(&constants,0,&text))? as i128;
+    } else if kind == INTEGER_LITERAL {
+        let digits = string(&data,field(&data,pos,b"value"))?;
+        value = std::decimal::parse_u64(&digits)? as i128;
+    } else if kind == CHAR_LITERAL {
+        value = unsigned(&data,field(&data,pos,b"value"))? as i128;
+    } else if kind == STRING_LITERAL {
+        let quoted = string(&data,field(&data,pos,b"value"))?;
+        let text = std::json_string::decode(&quoted)?;
+        literal = intern(&mut keys,&text)?;
+    }
+    if kind == INITIALIZER && field(&data,pos,b"array_filler") < data.len() { return None; }
+    Some(Node {
+        kind:kind, op:op, cast:cast, name:name, decl:decl, nested:nested, length:length,
+        ty:ty, desugared:if plain == 0 { ty } else { plain }, arg:arg, literal:literal,
+        value:value, is_enum:is_enum, is_function:is_function,
+        initialized:field(&data,pos,b"init") < data.len(),
+        stat:is_value(&data,field(&data,pos,b"storageClass"),b"\"static\""),
+        arrow:is_value(&data,field(&data,pos,b"isArrow"),b"true"),
+        post:is_value(&data,field(&data,pos,b"isPostfix"),b"true")
+    })
+}
+
+fn compile(symbols: &mut Pool, tree: &[u8], layouts: &[u8], constants: &[u8]) -> Option<Program> uses alloc {
+    let empty = intern(&mut symbols,b"")?;
+    if empty != 0 { return None; }
+    let mut pending = array_offsets(&tree,0)?;
+    let mut p = Program { nodes:vec_new(), roots:pending.len(), types:vec_new(), fields:vec_new() };
+    catalog(&mut p,&mut symbols,&layouts)?;
+    // Append each group of children in source order. Offsets into this
+    // queue become direct node indices, including the empty for-loop slot.
+    for i in 0usize..tree.len() {
+        if i == pending.len() { break; }
+        if i >= pending.len() { return None; }
+        let pos = pending[i];
+        let children = field(&tree,pos,b"inner");
+        let first = pending.len();
+        if children < tree.len() {
+            let list = array_offsets(&tree,children)?;
+            for j in 0usize..list.len() {
+                if j >= list.len() { return None; }
+                let ok = vec_try_reserve(&mut pending,1);
+                if !ok { return None; }
+                vec_push(&mut pending,list[j]);
+            }
+        }
+        if first > pending.len() { return None; }
+        let node = decode(&mut symbols,&tree,pos,&constants,first,pending.len()-first)?;
+        let ok = vec_try_reserve(&mut p.nodes,1);
+        if !ok { return None; }
+        vec_push(&mut p.nodes,node);
+    }
+    if p.nodes.len() != pending.len() { return None; }
+    Some(p)
+}
+
+pub fn child(program: &Program, node: usize, index: usize) -> Option<usize> {
+    if node >= program.nodes.len() { return None; }
+    let start = program.nodes[node].nested;
+    if index >= program.nodes[node].length || start >= program.nodes.len() ||
+       index >= program.nodes.len()-start { return None; }
+    Some(start+index)
+}
+
+pub fn peel(program: &Program, node: usize) -> Option<usize> {
+    let mut at = node;
+    for i in 0usize..program.nodes.len() {
+        if at >= program.nodes.len() { return None; }
+        let kind = program.nodes[at].kind;
+        if kind != IMPLICIT_CAST && kind != PARENS { return Some(at); }
+        at = child(&program,at,0)?;
+    }
+    None
+}
+
+pub fn layout(program: &Program, ty: usize) -> Option<Layout> {
+    if ty >= program.types.len() { return None; }
+    let obj = program.types[ty];
+    if obj.width == 0 || obj.alignment == 0 { return None; }
+    Some(obj)
+}
+
+pub fn member(program: &Program, ty: usize, key: usize, position: usize) -> Option<usize> {
+    let obj = layout(&program,ty)?;
+    for i in 0usize..obj.members {
+        if obj.first >= program.fields.len() || i >= program.fields.len()-obj.first { return None; }
+        let slot = program.fields[obj.first+i];
+        if (key != 0 && key == slot.name) || (key == 0 && i == position) { return Some(slot.offset); }
+    }
+    None
+}
+
+pub fn pair(before: &[u8], original: &[u8], after: &[u8], observed: &[u8], constants: &[u8])
+    -> Result<Pair,u8>
+{
+    let mut names = std::byte_pool::pool();
+    let original_ast = compile(&mut names,&before,&original,&constants);
+    let plain = match original_ast { Some(v) => v, None => { return Err(1); }, };
+    let changed_ast = compile(&mut names,&after,&observed,&constants);
+    let measured = match changed_ast { Some(v) => v, None => { return Err(2); }, };
+    Ok(Pair { names:names, plain:plain, measured:measured })
+}

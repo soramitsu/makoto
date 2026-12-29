@@ -216,7 +216,7 @@ fn component_shape(s: &[u8], start: usize, rules: &[u64]) -> bool {
 // Bounded preorder wire check for binary premise splits, with an
 // optional initial introduction. Track the current path and both child
 // depths. Only source regeneration can check that each split is justified.
-fn tree_rules(s: &[u8], start: usize, rules: &mut [u64; 65]) -> usize {
+fn tree_rules(choices: bool, s: &[u8], start: usize, rules: &mut [u64; 65]) -> usize {
     let mut p: usize = start;
     let mut stack: [u64; 13] = [0; 13];
     let mut pending: usize = 1;
@@ -238,8 +238,15 @@ fn tree_rules(s: &[u8], start: usize, rules: &mut [u64; 65]) -> usize {
     {
         if pending > 13 { return s.len(); }
         fuel -= 1;
+        // A left choice consumes one unary step on the current goal.
+        // Its sibling still starts at the original depth. Only /6
+        // accepts this step, immediately under the opening introduction.
+        let after = witness_text(&s, p, b"\"left\",");
         let split: usize = witness_text(&s, p, b"{\"premise\":");
-        if split < s.len() {
+        if choices && intro < s.len() && stack[pending - 1] == 1 && after < s.len() {
+            stack[pending - 1] = 2;
+            p = after;
+        } else if split < s.len() {
             p = witness_unsigned(&s, split, &mut index);
             if p >= s.len() || index[0] > 65535 || pending >= 13 { return s.len(); }
             let depth: u64 = stack[pending - 1];
@@ -279,7 +286,7 @@ fn tree_rules(s: &[u8], start: usize, rules: &mut [u64; 65]) -> usize {
             rules[0] = leaves as u64;
             return witness_text(&s, p, b"}],\"translation\":\"tree\"");
         }
-        p = witness_text(&s, p, b"},");
+        if after >= s.len() { p = witness_text(&s, p, b"},"); }
         if p >= s.len() { return s.len(); }
     }
     return s.len();
@@ -387,6 +394,19 @@ fn pruned_weights(s: &[u8], base: &[u8], goal: &[u8], id: &[u8]) -> usize {
 // Decode other supported makoto-linear/4 envelopes only. Preparation is
 // optional and must use the canonical true spelling. Success exposes the
 // weight bytes for subsequent replay, without validating any proof rule.
+// The /6 decoder accepts only canonical unprepared tree witnesses.
+pub fn intro_weights(s: &[u8], base: &[u8], goal: &[u8], id: &[u8]) -> usize {
+    if s.len() > 1048576 || id.len() > s.len() { return s.len(); }
+    let mut rules: [u64; 65] = [0; 65];
+    let head = witness_binding(&s, &base, &goal, &id);
+    let start = witness_text(&s, head, b"\"profile\":\"makoto-linear/4\",\"steps\":[");
+    if start >= s.len() || witness_text(&s, start, b"\"intro\",") >= s.len() { return s.len(); }
+    let end = tree_rules(true, &s, start, &mut rules);
+    let pos = witness_text(&s, end, b",\"weights\":");
+    if pos >= s.len() || s.len() - pos < 6 || !component_shape(&s, pos, &rules) { return s.len(); }
+    return pos;
+}
+
 pub fn other_weights(s: &[u8], base: &[u8], goal: &[u8], id: &[u8]) -> usize {
     if s.len() > 1048576 || id.len() > s.len() { return s.len(); }
     let mut rules: [u64; 65] = [0; 65];
@@ -423,7 +443,7 @@ pub fn other_weights(s: &[u8], base: &[u8], goal: &[u8], id: &[u8]) -> usize {
     let tree: usize = witness_text(&s, p, b"\"steps\":[");
     if tree < s.len() {
         if rules[0] != 0 { return s.len(); }
-        let parsed: usize = tree_rules(&s, tree, &mut rules);
+        let parsed: usize = tree_rules(false, &s, tree, &mut rules);
         if parsed >= s.len() { return s.len(); }
         p = parsed;
     } else if rules[0] > 0 {

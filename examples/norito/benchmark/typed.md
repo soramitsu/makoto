@@ -110,12 +110,12 @@ python3 -B examples/norito/benchmark/fixed_prevalidated.py \
   --processes 5 --pairs 7 --out "$out/fixed"
 ```
 
-The fixed-schema driver saves the timed library, raw paired CSVs and the compiled benchmark in the directory named by `fixed-prevalidated.json`. To prove that exact library, pass it to `prepared_library.py --image`. The verifier replays the signed source Ofuda, checks the consumer during both Core and release-C emission, and compares its relinked library byte-for-byte with the supplied image. It checks the three C exports and models the prepared encoder’s frame bytes, checksum and termination with valid disjoint ABI loans, defined nonwrapping addresses and a returning Darwin `bzero`. The link uses `cc -dynamiclib -Wl,-no_fixup_chains -Wl,-install_name,@rpath/libnorito_onecall.dylib` with the verified consumer’s `bridge.o`. [Native adapter verifier](../../../formal/native/release/prepared_library.py)
+The fixed-schema driver saves the timed library, raw paired CSVs and the compiled benchmark in the directory named by `fixed-prevalidated.json`. To prove that exact library, pass it to `prepared_library.sh --image`. The verifier replays the signed source Ofuda, checks the consumer during both Core and release-C emission, and compares its relinked library byte-for-byte with the supplied image. It checks the three C exports and models the prepared encoder’s frame bytes, checksum and termination with valid disjoint ABI loans, defined nonwrapping addresses and a returning Darwin `bzero`. The link uses `cc -dynamiclib -Wl,-no_fixup_chains -Wl,-install_name,@rpath/libnorito_onecall.dylib` with the verified consumer’s `bridge.o`. [Native adapter verifier](../../../formal/native/release/prepared_adapter/README.md)
 
 ```sh
 run=$(jq -er '.directory' "$out/fixed/fixed-prevalidated.json")
 source_dir="$s/frozen-native-qualification/proofs-co24h16_/source"
-python3 formal/native/release/prepared_library.py --package "$s/native-source-release/norito" \
+sh formal/native/release/prepared_library.sh --package "$s/native-source-release/norito" \
   --compiler "$s/release-uuid-portable-85/makotoc" --kamotsu "$s/native-toolchain/target/release/kamotsu" \
   --ofuda "$source_dir/norito.ofuda" --core "$source_dir/norito.core" \
   --image "$out/fixed/$run/adapter/libnorito_qualified.dylib" --out "$out/fixed-native-proof"

@@ -1,0 +1,70 @@
+mod selection;
+mod bind;
+mod issue;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::bytes::equal;
+
+use std::json::field;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+
+fn issued(doc: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&doc,0)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let p = rows[i];
+        let mask = unsigned(&doc,field(&doc,p,b"mask"))?;
+        let base = unsigned(&doc,field(&doc,p,b"base"))?;
+        let opcode = string(&doc,field(&doc,p,b"k"))?;
+        let target = string(&doc,field(&doc,p,b"execute"))?;
+        let samples = issue::issue([mask,base],&opcode,&target,&doc,field(&doc,p,b"fields"))?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        for j in 0usize..samples.len() {
+            if j >= samples.len() { return None; }
+            if j > 0 { put(&mut out,b","); }
+            number(&mut out,samples[j]);
+        }
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn json(i: usize) -> Option<Vec<u8>> uses alloc,env,fs {
+    let data = read_argument(i,33554432)?;
+    std::json_object::checked(&data)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"select") {
+        let doc = json(2)?;
+        let sites = json(3)?;
+        let bodies = json(4)?;
+        return selection::selected(&doc,&sites,&bodies);
+    }
+    if equal(&mode,b"issue") {
+        let doc = json(2)?;
+        return issued(&doc);
+    }
+    if equal(&mode,b"bind") {
+        let source = read_argument(2,12582912)?;
+        let bodies = json(3)?;
+        let sites = json(4)?;
+        return bind::bind(&source,&bodies,&sites);
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() { Some(output) => { print_bytes(&output); 0 }, None => 1, }
+}

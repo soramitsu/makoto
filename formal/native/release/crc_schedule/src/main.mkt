@@ -1,3 +1,9 @@
+mod assembly;
+use assembly::machine;
+use assembly::imports;
+use assembly::edit_word;
+mod entry;
+use entry::initialize;
 use std::sha256::hex;
 use std::little_endian::load32;
 use std::json::field;
@@ -508,6 +514,113 @@ fn suffix(
     replace_unique(&template, b"GENERATED_IMAGE", &out.data)
 }
 
+// Each phase uses the same projection functions as the standalone fixtures.
+// The final join regenerates every archived import from the selected image.
+fn file(root: &[u8], path: &[u8]) -> Option<Vec<u8>> uses fs, alloc {
+    let name = match std::path::join(&root,&path) {
+        Ok(p) => p,
+        Err(_) => { return None; },
+    };
+    match read(&name,67108864) {
+        Ok(data) => Some(data),
+        Err(_) => None,
+    }
+}
+
+fn module_source(out: &mut Buffer, owner: &[u8], name: &[u8], data: &[u8]) -> Option<()> uses alloc {
+    if data.len() == 0 { return None; }
+    let source = std::json_string::encode(&data)?;
+    if out.data.len() > 0 { put(&mut out,b","); }
+    put(&mut out,b"[\"");
+    put(&mut out,&owner);
+    put(&mut out,b"\",\"");
+    put(&mut out,&name);
+    put(&mut out,b"\",");
+    put(&mut out,&source);
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn model(out: &mut Buffer, root: &[u8], name: &[u8], path: &[u8]) -> Option<()> uses fs, alloc {
+    let source = file(&root,&path)?;
+    module_source(&mut out,b"wide",&name,&source)
+}
+
+fn projections() -> Option<Vec<u8>> uses alloc, env, fs {
+    let mut trailing = [0u8;1];
+    let extra = os_arg(7,&mut trailing);
+    if extra != -2 { return None; }
+    let code = input(2)?;
+    let metadata = input(3)?;
+    let facts = std::json_object::checked(&metadata)?;
+    let root = std::file_args::path_argument(6)?;
+    let phase = field(&facts,0,b"phase");
+    let full = is_value(&facts,phase,b"\"machine\"");
+    let first = is_value(&facts,phase,b"\"schedule\"");
+    let lane = is_value(&facts,phase,b"\"lane_tail\"");
+    let wide = is_value(&facts,phase,b"\"wide\"");
+    let scalar = is_value(&facts,phase,b"\"entry\"");
+    let tail = is_value(&facts,phase,b"\"suffix\"");
+    if code.len() != 3936 || (!first && !lane && !wide && !scalar && !tail && !full) { return None; }
+    let mut out = buffer();
+    let mut modules = buffer();
+    put(&mut out,b"{\"detail\":");
+    if first || lane || wide || full {
+        let raw = file(&root,b"crc_schedule/blocks.json")?;
+        let data = compact(&raw)?;
+        let template = file(&root,b"crc_read_schedule.lean.inc")?;
+        let table = schedule(&code,&data,&template)?;
+        module_source(&mut modules,b"wide",b"CrcReadSchedule",&table)?;
+    }
+    if lane || wide || full {
+        model(&mut modules,&root,b"CrcReadLaneTail",b"crc_read_lane_tail.lean.inc")?;
+    }
+    if wide || full {
+        model(&mut modules,&root,b"CrcReadWide",b"crc_read_wide.lean.inc")?;
+        model(&mut modules,&root,b"DecodedWide",b"crc_read_wide_decoded.lean.inc")?;
+        model(&mut modules,&root,b"CrcWideTransfers",b"crc_read_wide_blocks.lean.inc")?;
+        model(&mut modules,&root,b"CrcWideResult",b"crc_read_wide_result.lean.inc")?;
+    }
+    if scalar || full {
+        let forms = input(4)?;
+        let start = field(&facts,0,b"trace");
+        let stop = end(&facts,start);
+        if start >= stop || stop > facts.len() { return None; }
+        let template = file(&root,b"crc_read_entry.lean.inc")?;
+        let unit = initialize(&code,&facts[start..stop],&template,&forms)?;
+        let cut = find(&unit,b"\n",0);
+        if cut >= unit.len() { return None; }
+        put(&mut out,&unit[0..cut]);
+        module_source(&mut modules,b"entry",b"CrcReadEntry",&unit[cut+1..unit.len()])?;
+    } else { put(&mut out,b"{}"); }
+    if tail || full {
+        let table = input(5)?;
+        let start = field(&facts,0,b"addresses");
+        let stop = end(&facts,start);
+        if start >= stop || stop > facts.len() { return None; }
+        let model_text = file(&root,b"crc_read_suffix.lean.inc")?;
+        let source = suffix(&code,&facts[start..stop],&model_text,&table,false)?;
+        module_source(&mut modules,b"suffix",b"CrcReadSuffix",&source)?;
+        if tail {
+            let changes = suffix(&code,&facts[start..stop],&model_text,&table,true)?;
+            let controls = std::json_string::encode(&changes)?;
+            put(&mut out,b",\"controls\":");
+            put(&mut out,&controls);
+        }
+    }
+    if full {
+        let assignment = file(&root,b"prepared_assign.lean.inc")?;
+        let caller = text(&facts,field(&facts,0,b"caller"))?;
+        module_source(&mut modules,b"assignment",b"PreparedAssign",&assignment)?;
+        module_source(&mut modules,b"caller",b"PreparedCrcCall",&caller)?;
+    }
+    put(&mut out,b",\"modules\":[");
+    put(&mut out,&modules.data);
+    put(&mut out,b"]}");
+    if !modules.ok || !out.ok { return None; }
+    std::bytes::copy(&out.data)
+}
+
 fn run() -> Option<Vec<u8>>
     uses alloc, env, fs, io
 {
@@ -517,6 +630,17 @@ fn run() -> Option<Vec<u8>>
         return None;
     }
     let mut extra = [0u8; 1];
+    if equal(&cmd[0..n as usize],b"projections") { return projections(); }
+    let audit = equal(&cmd[0..n as usize],b"imports");
+    let change = equal(&cmd[0..n as usize],b"edit");
+    if audit || change {
+        let excess = os_arg(if audit { 3 } else { 4 },&mut extra);
+        if excess != -2 { return None; }
+        let first = input(2)?;
+        if audit { return imports(&first); }
+        let row = input(3)?;
+        return edit_word(&first,&row);
+    }
     let is_schedule = equal(&cmd[0..n as usize], b"schedule");
     let more = os_arg(if is_schedule { 5 } else { 6 }, &mut extra);
     if more != -2 {
@@ -527,8 +651,17 @@ fn run() -> Option<Vec<u8>>
         return None;
     }
     let rows = input(3)?;
+    if equal(&cmd[0..n as usize],b"machine") {
+        let template = input(4)?;
+        let image = input(5)?;
+        return machine(&code,&rows,&template,&image);
+    }
     let d = compact(&rows)?;
     let template = input(4)?;
+    if equal(&cmd[0..n as usize], b"entry") {
+        let forms = input(5)?;
+        return initialize(&code,&d,&template,&forms);
+    }
     if equal(&cmd[0..n as usize], b"bind") {
         let image = input(5)?;
         return bind(&code, &d, &template, &image);
@@ -601,14 +734,15 @@ fn bind(code: &[u8], d: &[u8], profiles: &[u8], image: &[u8]) -> Option<Vec<u8>>
     let lane = equal(&phase, b"lane_tail");
     let wide = equal(&phase, b"wide");
     let tail = equal(&phase, b"suffix");
-    if !first && !lane && !wide && !tail {
+    let initial = equal(&phase,b"entry");
+    if !first && !lane && !wide && !tail && !initial {
         return None;
     }
     let raw = hex(&image);
     let body = hex(&code);
     let frame = field(&d, 0, b"frame");
     let prior = field(&d, 0, b"prior");
-    let entry = field(&d, 0, b"entry");
+    let entry = if initial { field(&d,0,b"schedule") } else { field(&d,0,b"entry") };
     let frame_pin = field(&d, 0, b"frame_pin");
     let prior_pin = field(&d, 0, b"prior_pin");
     let frame_ok = digest_is(&d, field(&d, frame, b"image_sha256"), &raw);
@@ -616,12 +750,12 @@ fn bind(code: &[u8], d: &[u8], profiles: &[u8], image: &[u8]) -> Option<Vec<u8>>
         && digest_is(&d, field(&d, prior, b"helper_sha256"), &body);
     if !frame_ok
         || (!first && !matches)
-        || (tail
+        || ((tail || initial)
             && (!digest_is(&d, field(&d, entry, b"image_sha256"), &raw)
                 || !digest_is(&d, field(&d, entry, b"helper_sha256"), &body))) {
         if first {
             eprint_bytes(b"different CRC helper image\n");
-        } else if tail {
+        } else if tail || initial {
             eprint_bytes(b"different CRC machine inputs\n");
         } else {
             eprint_bytes(b"different CRC helper\n");
@@ -629,12 +763,13 @@ fn bind(code: &[u8], d: &[u8], profiles: &[u8], image: &[u8]) -> Option<Vec<u8>>
         return None;
     }
     if (!first && !same(&d, frame_pin, field(&d, prior, b"frame_receipt_sha256")))
+        || (initial && !same(&d,field(&d,0,b"schedule_pin"),field(&d,prior,b"schedule_receipt_sha256")))
         || (tail
             && (!same(&d, frame_pin, field(&d, entry, b"frame_receipt_sha256"))
                 || !same(&d, prior_pin, field(&d, entry, b"lane_receipt_sha256")))) {
         if wide {
             eprint_bytes(b"different prepared-frame receipt\n");
-        } else if tail {
+        } else if tail || initial {
             eprint_bytes(b"different prerequisite receipts\n");
         } else {
             eprint_bytes(b"different frame receipt\n");
@@ -662,8 +797,10 @@ fn bind(code: &[u8], d: &[u8], profiles: &[u8], image: &[u8]) -> Option<Vec<u8>>
     if wide {
         receipt(&mut out, &d, prior_pin, b"tail_receipt_sha256")?;
     }
-    if tail {
+    if initial || tail {
         receipt(&mut out, &d, prior_pin, b"lane_receipt_sha256")?;
+    }
+    if tail {
         receipt(&mut out, &d, field(&d, 0, b"entry_pin"), b"entry_receipt_sha256")?;
         receipt(&mut out, &d, field(&d, 0, b"table_pin"), b"crc_table_sha256")?;
     }

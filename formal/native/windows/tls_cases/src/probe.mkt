@@ -1,0 +1,83 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::concat;
+use std::json_string::encode;
+
+// LLD resolves symbols even in discarded COMDAT sections. Trap APIs
+// that must stay outside the observed setup and handshake paths.
+fn link(out: &mut Writer, stem: &[u8]) -> Option<()> uses alloc {
+    put(&mut out,b"[\"/subsystem:console\",\"/opt:ref\",\"/wx\",\"/out:");
+    put(&mut out,&stem);
+    put(&mut out,b".exe\",\"tls_probe.obj\",\"");
+    put(&mut out,&stem);
+    put(&mut out,b".obj\",\"ws2_32.lib\"");
+    let symbols = b"ERR_peek_last_error X509_STORE_add_cert X509_VERIFY_PARAM_set1_ip_asc i2d_X509 PEM_read_bio_X509 PEM_read_bio_PrivateKey SSL_select_next_proto SSL_CTX_set_alpn_select_cb SSL_CTX_get_cert_store SSL_CTX_use_certificate SSL_CTX_use_PrivateKey SSL_CTX_check_private_key SSL_get0_param SSL_read_ex SSL_write_ex SSL_shutdown SSL_get_shutdown SSL_get_ex_data";
+    let mut at = 0usize;
+    while at < symbols.len() decreases symbols.len()-at {
+        let entry = std::byte_fields::word(&symbols,at)?;
+        put(&mut out,b",\"/alternatename:");
+        put(&mut out,&symbols[entry.start..entry.end]);
+        put(&mut out,b"=abort\"");
+        at = entry.next;
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn include_path(dir: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if dir.len() == 0 { return None; }
+    let flag = concat(b"/I",&dir)?;
+    encode(&flag)
+}
+
+fn plan(headers: &[u8], includes: &[u8], source: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if source.len() == 0 { return None; }
+    let local = include_path(&headers)?;
+    let provider = include_path(&includes)?;
+    let probe = encode(&source)?;
+    let mut out = writer();
+    put(&mut out,b"{\"compile\":[\"/nologo\",\"/c\",\"/O2\",\"/MT\",\"/std:c11\",\"/W4\",\"/WX\",\"/I.\",");
+    put(&mut out,&local);
+    put(&mut out,b",");
+    put(&mut out,&provider);
+    put(&mut out,b",");
+    put(&mut out,&probe);
+    put(&mut out,b"],\"tls\":");
+    link(&mut out,b"tls")?;
+    put(&mut out,b",\"changed\":");
+    link(&mut out,b"changed")?;
+    put(&mut out,b"}");
+    finish(out)
+}
+
+fn stage_file(root: &[u8], name: &[u8], bytes: &[u8]) -> Option<()> uses fs,alloc {
+    let path = match std::path::join(&root,&name) {
+        Ok(path) => path,
+        Err(_) => { return None; },
+    };
+    match std::fs::write_new(&path,&bytes) {
+        Ok(_) => Some(()),
+        Err(_) => None,
+    }
+}
+
+pub fn stage(root: &[u8], headers: &[u8], includes: &[u8], source: &[u8],
+             obj: &[u8], layout: &[u8]) -> Option<Vec<u8>> {
+    if root.len() == 0 || obj.len() == 0 || layout.len() == 0 { return None; }
+    let changed = std::source_text::replace_unique(&obj,b"org.openssl.winstore:\0",b"org.openssl.winstorX:\0")?;
+    let commands = plan(&headers,&includes,&source)?;
+    if commands.len() == 0 { return None; }
+    stage_file(&root,b"probe_layout.h",&layout)?;
+    stage_file(&root,b"tls.obj",&obj)?;
+    stage_file(&root,b"changed.obj",&changed)?;
+    Some(commands)
+}
+
+pub fn rejected(status: &[u8], output: &[u8], error: &[u8]) -> bool {
+    if status.len() != 1 || status[0] != 50 || output.len() != 0 || error.len() < 27 { return false; }
+    let span = std::byte_fields::trim_ascii(&error);
+    equal(&error[span.start..span.end],b"unexpected Windows ROOT URI")
+}

@@ -7,7 +7,7 @@ import re
 from tempfile import TemporaryDirectory
 
 import effect_a32_helpers as helpers
-import feature_trials as runtime
+import terminal_boot as runtime
 import inner_effects
 import operand_proofs as proof
 from open_operands import abi,base,check,dims,read

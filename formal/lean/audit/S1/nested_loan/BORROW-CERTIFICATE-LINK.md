@@ -18,7 +18,7 @@ Run the offline check from the repository root.
 
 ```sh
 here=formal/lean/audit/S1/nested_loan
-python3.12 -OB "$here/borrow_certificate_link.py" --bundle "$bundle"
+bash "$here/borrow_certificate_link.sh" --bundle "$bundle"
 ```
 
 The offline command re-reads the original bytes, regenerates all Lean
@@ -37,8 +37,9 @@ the six ordered releases and their original goal text. It represents
 Unicode statements as scalar lists and Ofuda fields as ordered JSON
 fragments. The [chaining states](observer/link_states.json) are hints for
 the historical proofs. The kernel must still prove both sides of each
-split from the framed bytes. The report reader independently recomputes
-each identity. Run `sh "$here/observer/check.sh" "$bundle"` on a bundle
+split from the framed bytes. The [report reader](../../../../native/s1_borrow/src/links.mkt)
+independently reconstructs each domain payload and recomputes every
+identity. Run `sh "$here/observer/check.sh" "$bundle"` on a bundle
 including `borrow-indices.json` to check the shared rebase renderer and
 its altered-statement and fragment controls.
 
@@ -49,7 +50,7 @@ also runs as a regression check. Its result is absent from the premises of
 the release theorems.
 
 ```sh
-nice -n 14 python3.12 -OB "$here/borrow_certificate_link.py" \
+nice -n 14 bash "$here/borrow_certificate_link.sh" \
   --bundle "$bundle" --replay --jobs 2
 ```
 

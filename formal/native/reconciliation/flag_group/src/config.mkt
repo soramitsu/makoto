@@ -1,0 +1,83 @@
+use std::byte_writer::writer;
+use std::byte_writer::Writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::template::render_two;
+use std::template::render_three;
+use std::decimal::digits;
+use features::Bank;
+
+fn index(b: &Bank, i: usize) -> Option<Vec<u8>> uses alloc {
+    let x = layout::op(i)?;
+    let mut id = 168usize;
+    for j in 0usize..b.wrappers.len() {
+        if j >= b.wrappers.len() { return None; }
+        if equal(&b.wrappers[j],&x.gate) { id = j; }
+    }
+    if id >= b.slots.len() { return None; }
+    let n = b.slots[id];
+    if n >= b.names.len() { return None; }
+    let key = copy(&b.names[n])?;
+    let want = std::bytes::concat(b"FEAT_",&x.feature)?;
+    if !equal(&key,&want) { return None; }
+    digits(n as u64)
+}
+
+fn gate(out: &mut Writer, b: &Bank, i: usize) -> Option<()> uses alloc {
+    let x = layout::op(i)?;
+    let n = index(&b,i)?;
+    let which = if i == 1 { copy(b"Manipulate")? } else { copy(b"Format")? };
+    let row = render_three(b"def @0@ : Feature := ⟨@1@, by decide⟩\ntheorem has@2@ : (\"@0@\", @0@) ∈ aliases := by decide\n#print axioms has@2@\n",&x.gate,&n,&which)?;
+    put(&mut out,&row);
+    Some(())
+}
+
+fn operation(out: &mut Writer, b: &Bank, i: usize) -> Option<()> uses alloc {
+    let x = layout::op(i)?;
+    let n = index(&b,i)?;
+    let args = if i == 1 { copy(b"q false")? } else { copy(b"false q")? };
+    let decl = render_two(b"def from_@0@ (emit : Bool) (a r : Bank) (clear n z c v : Bool) :\n    Option (Bool × Quad (BitVec 64)) := do\n  let q ← if emit then (program a r clear).bind (fun t => get t @1@)\n",&x.key,&x.gate)?;
+    let call = render_three(b"          else some (sail a r clear @0@)\n  outcome_@1@ emit @2@ n z c v\n",&n,&x.key,&args)?;
+    let goal = render_two(b"theorem bank_@0@ (emit : Bool) (a r : Bank) (clear n z c v : Bool) :\n    from_@0@ emit a r clear n z c v = some (if r @1@ then\n      (false, lift (sail_@0@ n z c v)) else (true, lift (n,z,c,v))) := by\n",&x.key,&n)?;
+    let steps = render_two(b"  unfold from_@0@\n  rw [query]\n  have yes : @1@ < 258 := by decide\n  have no : ¬ @1@ ≤ 7 := by decide\n",&x.key,&n)?;
+    let done = render_two(b"  simp only [@0@, sail, yes, no, and_false, ↓reduceIte, ite_self,\n    Option.bind_eq_bind,Option.bind_some,whole_@1@]\n#print axioms bank_@1@\n\n",&x.gate,&x.key)?;
+    put(&mut out,&decl);
+    put(&mut out,&call);
+    put(&mut out,&goal);
+    put(&mut out,&steps);
+    put(&mut out,&done);
+    Some(())
+}
+
+pub fn generate(doc: &[u8]) -> Option<Vec<u8>> {
+    let b = features::bank(&doc)?;
+    let mut wrappers = std::byte_pool::pool();
+    for i in 0usize..b.wrappers.len() {
+        if i >= b.wrappers.len() { return None; }
+        let id = std::byte_pool::intern(&mut wrappers,&b.wrappers[i])?;
+        if id != i { return None; }
+    }
+    let ids = std::byte_pool::ordered(&wrappers)?;
+    if ids.len() != 168 { return None; }
+    let mut out = writer();
+    put(&mut out,b"import FeatureBank\nimport FlagWrite\nnamespace NiuePay.FeatureBank\nopen NiuePay.FlagWrite\n");
+    put(&mut out,b"set_option maxRecDepth 8192\ndef aliases : List (String × Feature) := [\n");
+    for i in 0usize..ids.len() {
+        if i >= ids.len() || ids[i] >= b.slots.len() { return None; }
+        let key = std::byte_pool::entry(&wrappers,ids[i])?;
+        let n = digits(b.slots[ids[i]] as u64)?;
+        let item = render_two(b"    (\"@0@\", ⟨@1@, by decide⟩)",&key,&n)?;
+        if i > 0 { put(&mut out,b",\n"); }
+        put(&mut out,&item);
+    }
+    put(&mut out,b"]\ntheorem inventory : aliases.length = 168 := by rfl\n#print axioms inventory\n\n");
+    gate(&mut out,&b,1)?;
+    gate(&mut out,&b,0)?;
+    for i in 0usize..3usize { operation(&mut out,&b,i)?; }
+    put(&mut out,b"end NiuePay.FeatureBank\n");
+    let data = finish(out)?;
+    if data.len() < 64 { return None; }
+    Some(data)
+}

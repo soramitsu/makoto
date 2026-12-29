@@ -17,8 +17,7 @@ from core_expr import Terms, Unsupported
 from core_memory import OptionalReturn, RecordObservable, Slice, StructReturn
 from core_source import Core, contract_domain, inputs, width
 from core_stack import Calls
-from flow import signed, words
-from macho import Image
+from macho import Image, signed, words
 
 ROOT = Path(__file__).resolve().parents[2]
 FORMAL = ROOT / "formal/lean"
@@ -426,13 +425,13 @@ def main():
         dest.mkdir()
         # These independently lifted external lemmas share this exact image and Core.
         if "put_prefix" in dependencies:
-            from length_write import run as write_prefixes
+            from native_suite import write_prefixes
 
             external = write_prefixes(img, core, dest / "write-prefix-dependency")
             if "payload::put_prefix" not in external:
                 raise ValueError("missing put_prefix proof")
         if "get_prefix" in dependencies:
-            from length_read import run as read_prefixes
+            from native_suite import read_prefixes
 
             external = read_prefixes(img, core, dest / "read-prefix-dependency")
             if "payload::get_prefix" not in external:

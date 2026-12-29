@@ -1,0 +1,158 @@
+use std::bytes::equal;
+use std::bytes::find;
+use std::decimal::digits;
+use std::hex::is_lowercase;
+use std::hex::decode;
+use std::hex::parse_u64;
+use std::little_endian::load32;
+
+fn take(source: &[u8], at: usize, token: &[u8]) -> Result<usize,Failure> {
+    if at > source.len() || token.len() > source.len()-at ||
+       !equal(&source[at..at+token.len()],&token) { return Err(Failure::Grammar); }
+    Ok(at+token.len())
+}
+
+fn number(source: &[u8], at: usize, value: usize) -> Result<usize,Failure> uses alloc {
+    let text = match digits(value as u64) {
+        Some(bytes) => bytes,
+        None => { return Err(Failure::Storage); },
+    };
+    take(&source,at,&text)
+}
+
+fn leaf(source: &[u8], at: usize, data: &[u8], index: usize) -> Result<usize,Failure> uses alloc {
+    if index >= 4096 { return Err(Failure::Grammar); }
+    let pos = take(&source,at,b"0x")?;
+    let base = index*4096;
+    if base >= data.len() { return Err(Failure::Grammar); }
+    let n = if data.len()-base < 4096 { data.len()-base } else { 4096usize };
+    if n > 4096 || n > data.len()-base || pos > source.len() || 2*n > source.len()-pos {
+        return Err(Failure::Literal);
+    }
+    let end = pos+2*n;
+    if !is_lowercase(&source[pos..end]) { return Err(Failure::Literal); }
+    let bytes = match decode(&source[pos..end]) {
+        Some(raw) => raw,
+        None => { return Err(Failure::Literal); },
+    };
+    if bytes.len() != n { return Err(Failure::Literal); }
+    for i in 0usize..n {
+        if n-1-i >= bytes.len() || bytes[n-1-i] != data[base+i] { return Err(Failure::Page); }
+    }
+    Ok(end)
+}
+
+// A stack of pending grammar productions, independent of the emitter's
+// traversal of page indices. Each internal node consumes three tokens
+// (test, else, close), each leaf exactly one fixed-width literal.
+fn tree(source: &[u8], start: usize, data: &[u8], pages: usize) -> Result<usize,Failure> uses alloc
+    requires pages <= 4096
+{
+    let mut pos = start;
+    let mut low = [0usize;16];
+    let mut high = [0usize;16];
+    let mut stage = [0u8;16];
+    high[0] = pages;
+    let mut depth = 1usize;
+    for k in 0usize..4*pages {
+        if depth == 0 { return Ok(pos); }
+        if depth > 16 { return Err(Failure::Grammar); }
+        let top = depth-1;
+        let lo = low[top];
+        let hi = high[top];
+        if hi <= lo || hi > 4096 { return Err(Failure::Grammar); }
+        if hi-lo == 1 {
+            pos = leaf(&source,pos,&data,lo)?;
+            depth = top;
+        } else if stage[top] == 2 {
+            pos = take(&source,pos,b")")?;
+            depth = top;
+        } else {
+            if depth >= 16 { return Err(Failure::Grammar); }
+            let mid = (lo+hi)/2;
+            if stage[top] == 0 {
+                pos = take(&source,pos,b"(if index < ")?;
+                pos = number(&source,pos,mid)?;
+                pos = take(&source,pos,b" then ")?;
+                stage[top] = 1;
+                low[depth] = lo;
+                high[depth] = mid;
+            } else {
+                pos = take(&source,pos,b" else ")?;
+                stage[top] = 2;
+                low[depth] = mid;
+                high[depth] = hi;
+            }
+            stage[depth] = 0;
+            depth += 1;
+        }
+    }
+    Err(Failure::Grammar)
+}
+
+fn instruction(token: &[u8]) -> Result<u64,Failure> {
+    if token.len() < 3 || token.len() > 10 || token[0] != 48 || token[1] != 120 ||
+       (token.len() > 3 && token[2] == 48) || !is_lowercase(&token[2..token.len()]) {
+        return Err(Failure::Word);
+    }
+    match parse_u64(&token[2..token.len()]) {
+        Some(word) => Ok(word),
+        None => Err(Failure::Word),
+    }
+}
+
+fn words(source: &[u8], at: usize, name: &[u8], body: &[u8]) -> Result<usize,Failure> {
+    let label = take(&source,at,b"def ")?;
+    let suffix = take(&source,label,&name)?;
+    let mut pos = take(&source,suffix,b"Words : List Nat := [")?;
+    let end = find(&source,b"]",pos);
+    if end <= pos || end >= source.len() { return Err(Failure::List); }
+    if body.len()%4 != 0 || body.len() == 0 { return Err(Failure::Word); }
+    let mut same = true;
+    for i in 0usize..body.len()/4 {
+        if pos >= end { return Err(Failure::Word); }
+        let stop = find(&source[0..end],b", ",pos);
+        if stop < pos || stop > end { return Err(Failure::Word); }
+        let word = instruction(&source[pos..stop])?;
+        if word != load32(&body,i*4) as u64 { same = false; }
+        if stop == end {
+            if i+1 != body.len()/4 { return Err(Failure::Word); }
+            pos = end;
+        } else {
+            if end-stop <= 2 { return Err(Failure::Word); }
+            pos = stop+2;
+        }
+    }
+    if pos != end { return Err(Failure::Word); }
+    if !same { return Err(Failure::Instruction); }
+    take(&source,end,b"]\n")
+}
+
+fn read_pages(source: &[u8], data: &[u8], pages: usize) -> Result<usize,Failure> uses alloc
+    requires pages <= 4096
+{
+    let mut pos = take(&source,0,b"import Std\nnamespace NiuePay.Mach\nset_option maxRecDepth 16384\n")?;
+    pos = take(&source,pos,b"set_option maxHeartbeats 8000000\ndef length : Nat := ")?;
+    pos = number(&source,pos,data.len())?;
+    pos = take(&source,pos,b"\ndef pages (index : Nat) : Nat := if index < ")?;
+    pos = number(&source,pos,pages)?;
+    pos = take(&source,pos,b" then ")?;
+    pos = tree(&source,pos,&data,pages)?;
+    pos = take(&source,pos,b" else 0\n")?;
+    Ok(pos)
+}
+
+pub fn check(source: &[u8], data: &[u8], closure: &[u8], adapter: &[u8], batch: &[u8])
+    -> Result<usize,Failure>
+{
+    if data.len() == 0 || data.len() > 16777216 { return Err(Failure::Grammar); }
+    let pages = (data.len()+4095)/4096;
+    if pages == 0 || pages > 4096 { return Err(Failure::Grammar); }
+    let mut pos = read_pages(&source,&data,pages)?;
+    pos = words(&source,pos,b"closure",&closure)?;
+    pos = words(&source,pos,b"adapter",&adapter)?;
+    pos = words(&source,pos,b"batch",&batch)?;
+    pos = take(&source,pos,b"end NiuePay.Mach\n")?;
+    if pos != source.len() { return Err(Failure::Suffix); }
+    Ok(pages)
+}

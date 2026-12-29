@@ -1,0 +1,91 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+
+fn pair(out: &mut Writer, requests: bool, command: &[u8], answer: &[u8]) uses alloc {
+    put(&mut out,b",");
+    if requests { put(&mut out,&command); }
+    else { put(&mut out,&answer); }
+}
+
+fn step(out: &mut Writer, requests: bool, pc: u64, word: u32, expected: &[u8]) uses alloc {
+    put(&mut out,b",");
+    if requests {
+        put(&mut out,b"[\"step\",");
+        number(&mut out,pc);
+        put(&mut out,b",");
+        number(&mut out,word as u64);
+        put(&mut out,b"]");
+    } else { put(&mut out,&expected); }
+}
+
+fn progress(out: &mut Writer, requests: bool, head: u64) uses alloc {
+    for phase in 0usize..3usize {
+        put(&mut out,b",");
+        if requests {
+            put(&mut out,b"[\"edge\",");
+            number(&mut out,head);
+            put(&mut out,b",");
+            number(&mut out,phase as u64);
+            put(&mut out,b"]");
+        } else if phase == 2 { put(&mut out,b"null"); }
+        else {
+            put(&mut out,b"\"loop range or progress at word ");
+            number(&mut out,head);
+            put(&mut out,b" (sat)\"");
+        }
+    }
+}
+
+pub fn column(requests: bool, limit: usize) -> Option<Vec<u8>> {
+    let mut out = writer();
+    if requests { put(&mut out,b"[[\"heads\"]"); }
+    else { put(&mut out,b"[[84,761,805]"); }
+    let ok = b"null";
+    pair(&mut out,requests,b"[\"empty\"]",&ok);
+    pair(&mut out,requests,b"[\"write\",-16,305419896,64]",&ok);
+    pair(&mut out,requests,b"[\"write\",-14,171,8]",&ok);
+    put(&mut out,b",");
+    if requests { put(&mut out,b"[\"read\",-16,8]"); }
+    else { number(&mut out,0x12ab5678); }
+    pair(&mut out,requests,b"[\"read\",-12,8]",b"\"uninitialized byte at -12\"");
+
+    // Reallocating a released slot must leave it uninitialized.
+    pair(&mut out,requests,b"[\"cut\",84]",&ok);
+    pair(&mut out,requests,b"[\"live\",-184]",b"true");
+    step(&mut out,requests,0,0x910603ff,&ok);
+    step(&mut out,requests,1,0xd10603ff,&ok);
+    pair(&mut out,requests,b"[\"read\",-184,8]",b"\"uninitialized byte at -184\"");
+
+    progress(&mut out,requests,84);
+    progress(&mut out,requests,761);
+    progress(&mut out,requests,805);
+    pair(&mut out,requests,b"[\"cut\",84]",&ok);
+    pair(&mut out,requests,b"[\"spill\",-176,\"x21\"]",&ok);
+    pair(&mut out,requests,b"[\"backedge\",84]",b"\"private state in scalar saved_x21\"");
+    pair(&mut out,requests,b"[\"cut\",84]",&ok);
+    pair(&mut out,requests,b"[\"at_end\"]",&ok);
+    pair(&mut out,requests,b"[\"backedge\",84]",b"\"inconsistent loop entry or backedge\"");
+    pair(&mut out,requests,b"[\"cut\",84]",&ok);
+    pair(&mut out,requests,b"[\"drop\",\"x20\"]",&ok);
+    step(&mut out,requests,85,0xf8687a99,b"\"dead state at word 85: {'x20'}\"");
+
+    pair(&mut out,requests,b"[\"invalid_shape\"]",&ok);
+    pair(&mut out,requests,b"[\"finish\",988,0,7,0]",&ok);
+    pair(&mut out,requests,b"[\"finish\",988,0,0,0]",b"\"publication on wrong shape at word 988 (sat)\"");
+    pair(&mut out,requests,b"[\"finish\",988,0,0,8]",b"\"partial ledger\"");
+
+    // A Q register at offset 241 ends on byte 256.
+    pair(&mut out,requests,b"[\"cut\",761]",&ok);
+    pair(&mut out,requests,b"[\"minimum\",1024]",&ok);
+    step(&mut out,requests,640,0x3ccf11a5,&ok);
+    step(&mut out,requests,640,0x3ccf21a5,b"\"selector window\"");
+    pair(&mut out,requests,b"[\"spans\"]",
+        b"[\"batch/1\",\"slice/1\",\"batch/8\",\"slice/8\",\"capture\",\"header\",\"output\",\"stack\"]");
+    put(&mut out,b"]");
+    let data = finish(out)?;
+    if data.len() == 0 || data.len() > limit { return None; }
+    Some(data)
+}

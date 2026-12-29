@@ -1,5 +1,10 @@
 // Read the signed operands and the inlined Writer forwarding statements
 // without trusting the expected marker, caller locals or field positions.
+mod summary;
+use summary::summary;
+use summary::archive;
+mod selection;
+use selection::select_jobs;
 use std::byte_writer::Writer;
 use std::byte_writer::writer;
 use std::byte_writer::finish;
@@ -304,11 +309,23 @@ fn run() -> Option<Vec<u8>>
     let len = os_arg(2, &mut path);
     let more = os_arg(3, &mut extra);
     if n <= 0 || len <= 0 || more != -2 { return None; }
-    let raw = match read(&path[0..len as usize], 8388608) {
+    let raw = match read(&path[0..len as usize], 67108864) {
         Ok(data) => data,
         Err(_) => { return None; },
     };
     let d = compact(&raw)?;
+    if equal(&mode[0..n as usize], b"archive") {
+        if !archive(&d) { return None; }
+        let mut out = writer();
+        put(&mut out, b"true");
+        return finish(out);
+    }
+    if equal(&mode[0..n as usize], b"report-span")
+        || equal(&mode[0..n as usize], b"report-text")
+        || equal(&mode[0..n as usize], b"report-string") {
+        return summary(&d, &mode[0..n as usize]);
+    }
+    if equal(&mode[0..n as usize], b"select") { return select_jobs(&d); }
     if equal(&mode[0..n as usize], b"modules") { return modules(&d); }
     if equal(&mode[0..n as usize], b"dependencies") { return dependencies(&d); }
     if !equal(&mode[0..n as usize], b"call") { return None; }

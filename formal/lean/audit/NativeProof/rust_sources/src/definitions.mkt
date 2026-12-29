@@ -1,0 +1,159 @@
+use std::bytes::equal;
+use std::bytes::copy;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::bytes::ends_with;
+use std::byte_fields::line;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+
+fn indentation(d: &[u8]) -> usize {
+    let mut i = 0usize;
+    while i < d.len() && (d[i] == 32 || d[i] == 9)
+        decreases d.len()-i
+    { i += 1; }
+    i
+}
+
+pub fn body(d: &[u8], header: &[u8], nested: bool) -> Option<Vec<u8>> {
+    if header.len() == 0 || header.len() >= d.len() || header[header.len()-1] != 123 { return None; }
+    let code = std::rust_tokens::mask(&d,true)?;
+    let mut result_start = d.len();
+    let mut result_end = d.len();
+    let mut p = 0usize;
+    while p < code.len()
+        decreases code.len()-p
+    {
+        let s = line(&code,p)?;
+        if s.start > s.end || s.end > code.len() || s.next <= p { return None; }
+        let n = indentation(&code[s.start..s.end]);
+        if n > s.end-s.start { return None; }
+        if (nested || n == 0) && equal(&code[s.start+n..s.end],&header) {
+            if result_start != d.len() || s.end == 0 || s.end >= code.len() || code[s.end] != 10 { return None; }
+            let close = std::rust_tokens::closing(&d,s.end-1)?;
+            if close < n || close >= code.len() || close-n < s.next || close == n
+                || code[close-n-1] != 10 || (close+1 < code.len() && code[close+1] != 10)
+                || !equal(&code[s.start..s.start+n],&code[close-n..close]) { return None; }
+            result_start = s.next;
+            result_end = close-n;
+        }
+        p = s.next;
+    }
+    if result_start >= d.len() || result_end < result_start || result_end > d.len() { return None; }
+    copy(&d[result_start..result_end])
+}
+
+pub fn compact(d: &[u8]) -> Option<Vec<u8>> {
+    let tokens = std::rust_tokens::tokenize(&d)?;
+    let mut out = writer();
+    let mut p = 0usize;
+    for i in 0usize..tokens.len() {
+        if i >= tokens.len() { return None; }
+        let a = tokens[i].start;
+        let b = tokens[i].end;
+        if a > b || b > d.len() { return None; }
+        if i > 0 && a > p { put(&mut out,b" "); }
+        put(&mut out,&d[a..b]);
+        p = b;
+    }
+    let bytes = finish(out)?;
+    if bytes.len() > d.len() { return None; }
+    Some(bytes)
+}
+
+fn append(list: &mut Vec<Vec<u8>>, value: Vec<u8>) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut list,1);
+    if !room { return None; }
+    vec_push(&mut list,value);
+    Some(())
+}
+
+fn word(d: &[u8]) -> bool {
+    match std::rust_tokens::identifier(&d) { Some(s) => s.start == 0, None => false, }
+}
+
+fn member(v: &mut Variant, data: &[u8], named: bool) -> Option<()> uses alloc {
+    let d = std::unicode::trim(&data)?;
+    if d.len() == 0 { return None; }
+    if named {
+        let split = find(&d,b": ",0);
+        if split >= d.len() || d.len()-split < 3 || !word(&d[0..split]) { return None; }
+        append(&mut v.fields,copy(&d[0..split])?)?;
+        append(&mut v.types,copy(&d[split+2..d.len()])?)?;
+    } else { append(&mut v.types,d)?; }
+    Some(())
+}
+
+fn fields(v: &mut Variant, d: &[u8], named: bool) -> Option<()> uses alloc {
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for i in 0usize..d.len() {
+        if i >= d.len() { return None; }
+        let c = d[i];
+        if c == 60 || c == 40 {
+            if depth == usize::MAX { return None; }
+            depth += 1;
+        } else if c == 62 || c == 41 {
+            if depth == 0 { return None; }
+            depth -= 1;
+        } else if c == 44 && depth == 0 {
+            if start > i { return None; }
+            member(&mut v,&d[start..i],named)?;
+            start = i+1;
+        }
+    }
+    if depth != 0 { return None; }
+    if start < d.len() { member(&mut v,&d[start..d.len()],named)?; }
+    Some(())
+}
+
+fn variant(d: &[u8]) -> Option<Variant> uses alloc {
+    let key = std::byte_fields::identifier(&d,0)?;
+    let stop = key.end;
+    if stop == 0 || stop >= d.len() { return None; }
+    let mut v = Variant { name:copy(&d[0..stop])?, fields:vec_new(), types:vec_new() };
+    if equal(&d[stop..d.len()],b",") { return Some(v); }
+    if d.len()-stop >= 3 && d[stop] == 40 && ends_with(&d,b"),") {
+        fields(&mut v,&d[stop+1..d.len()-2],false)?;
+    } else if d.len()-stop >= 6 && starts_with(&d[stop..d.len()],b" { ") && ends_with(&d,b" },") {
+        fields(&mut v,&d[stop+3..d.len()-3],true)?;
+    } else { return None; }
+    Some(v)
+}
+
+pub fn variants(d: &[u8], name: &[u8]) -> Option<Vec<Variant>> {
+    if name.len() == 0 { return None; }
+    let header = std::template::render_one(b"pub enum @0@ {",&name)?;
+    let data = body(&d,&header,true)?;
+    let mut out: Vec<Variant> = vec_new();
+    let mut p = 0usize;
+    while p < data.len()
+        decreases data.len()-p
+    {
+        let s = line(&data,p)?;
+        if s.start > s.end || s.end > data.len() || s.next <= p { return None; }
+        let text = std::unicode::trim(&data[s.start..s.end])?;
+        if text.len() > 0 && !starts_with(&text,b"//") {
+            let v = variant(&text)?;
+            let room = vec_try_reserve(&mut out,1);
+            if !room { return None; }
+            vec_push(&mut out,v);
+        }
+        p = s.next;
+    }
+    Some(out)
+}
+
+pub fn locate(variants: &[Variant], name: &[u8]) -> Option<usize> {
+    let mut found = variants.len();
+    for i in 0usize..variants.len() {
+        if i >= variants.len() { return None; }
+        if equal(&variants[i].name,&name) {
+            if found != variants.len() { return None; }
+            found = i;
+        }
+    }
+    if found >= variants.len() { return None; }
+    Some(found)
+}

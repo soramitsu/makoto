@@ -1,20 +1,30 @@
 """Replay every allocator callback, vector and lbits guard of the first isolated Sail step.
 
 As in sail_heap_epoch.py, --build is for a trusted local build only.
-An archive is data and is never compiled or executed.
+An archive is data and is never compiled or executed. Use --controls
+with MAKOTO_TEST_TRANSIENT_RUN for archive mutations and, optionally,
+MAKOTO_TEST_TRANSIENT_LEAN and MAKOTO_TEST_LEAN_BIN for kernel checks.
 """
 import argparse
 from collections import Counter
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
-from struct import iter_unpack, pack, unpack_from
+from struct import iter_unpack, pack
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
 
 if __package__:
     from . import sail_heap_epoch as epoch, heap_certificate as cert
 else:
     import sail_heap_epoch as epoch
     import heap_certificate as cert
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from core_binding import run_checker
+sys.path.pop(0)
 
 check, read, heap = epoch.check, epoch.read, epoch.heap
 
@@ -65,17 +75,14 @@ EVENTS = 3890
 CREATE, DROP, VECTOR, INIT, HEADER, RELEASE, CLAIM = range(7)
 
 
+def guards(mode, *data):
+    return run_checker("reconciliation/heap_guards", [mode], data)
+
+
 def table(raw, counters, identity):
-    check(len(raw) == 56 + 32*counters[1] and unpack_from("<7Q", raw) == counters,
-          "different allocation counters")
-    blocks = {}
-    for serial, base, size, gmp in iter_unpack("<4Q", raw[56:]):
-        check(heap.ROOTS < serial <= counters[0] and serial not in blocks
-              and base and size and base+size < 2**64 and gmp <= 1, "invalid initial or final block")
-        blocks[serial] = (base, size, gmp)
-    digest = sha256(b"".join(pack("<3Q", k, *blocks[k][1:]) for k in sorted(blocks))).hexdigest()
-    check(digest == identity, "different allocation inventory")
-    return blocks
+    guards("table", raw, pack("<7Q", *counters)+identity.encode())
+    return {serial: (base, size, gmp)
+            for serial, base, size, gmp in iter_unpack("<4Q", raw[56:])}
 
 
 def include_registers(blocks, rows):
@@ -196,7 +203,7 @@ def render(lives, touched, events, old, new, *, count=2810, namespace="HeapTrans
             f"end NiuePay.{namespace}\n").encode()
 
 
-def inspect(run, expected_heap):
+def inspect(run, expected_heap, *, control=False):
     raw = read(run/"heap.bin", heap.MAX_HEAP, "invalid register snapshots")
     check(sha256(raw).hexdigest() == expected_heap, "different register snapshots")
     old, new = [rows for _, rows in cert.records(raw, 2)]
@@ -211,7 +218,12 @@ def inspect(run, expected_heap):
     lives, touched, report = replay(before, after, events)
     report.update(before_sha256=sha256(blobs[0]).hexdigest(), after_sha256=sha256(blobs[1]).hexdigest(),
                   trace_sha256=sha256(blobs[2]).hexdigest(), schedule_sha256=SCHEDULE)
-    return render(lives, touched, events, old, new), report
+    data = render(lives, touched, events, old, new)
+    if control:
+        counts = [report[name] for name in ("transient", "touched", "resizes", "vectors",
+                                            "headers", "init", "sentinel")]
+        observe("single", events, before, after, replay, counts, data)
+    return data, report
 
 
 PRINTS = {
@@ -233,9 +245,76 @@ def qualify(run, output, lean_bin):
     return cert.check_sources(sources, prints, report, output, lean_bin)
 
 
+def checked_kernel(profile, module):
+    modules = os.environ.get("MAKOTO_TEST_"+profile+"_LEAN")
+    tools = os.environ.get("MAKOTO_TEST_LEAN_BIN")
+    if not modules or not tools:
+        return
+    tools = Path(tools).resolve()
+    with TemporaryDirectory() as tmp:
+        env = dict(os.environ, LEAN_PATH=os.pathsep.join((tmp, str(Path(modules).resolve()))),
+                   PATH=str(tools)+os.pathsep+os.environ["PATH"])
+        source = module+".lean"
+        (Path(tmp)/source).write_bytes((heap.HERE/source).read_bytes())
+        subprocess.run([tools/"lean", "-s65536", "-j1", "-DwarningAsError=true", "-o",
+                        module+".olean", source], cwd=tmp, env=env, check=True)
+        subprocess.run([tools/"leanchecker", module], cwd=tmp, env=env, check=True)
+
+
+def observe(profile, events, before, after, observer, counts, data=b"", change_file=None):
+    """Apply the native proposals to fresh lists and report the replay diagnostics."""
+    raw = b"".join(pack("<9Q", *event) for event in events)
+    plan = guards(profile+"-plan", raw).decode().splitlines()
+    replies = [" ".join(map(str, counts))]
+    for line in plan:
+        action, *params = line.split()
+        try:
+            if action == "file":
+                change_file(*params)
+            else:
+                changed = events.copy()
+                arguments = list(map(int, params))
+                if action == "copy":
+                    pos, source = arguments
+                    changed[pos] = events[source]
+                elif action == "set":
+                    pos, field, *words = arguments
+                    row = changed[pos]
+                    changed[pos] = row[:field]+tuple(words)+row[field+len(words):]
+                elif action == "alias":
+                    first, last, field, register = arguments
+                    for pos in (first, last):
+                        row = changed[pos]
+                        changed[pos] = row[:field]+(before[register][0],)+row[field+1:]
+                elif action == "short":
+                    changed.pop()
+                elif action != "same":
+                    raise RuntimeError("unknown guard control")
+                observer(before, before if action == "same" else after, changed)
+        except ValueError as error:
+            replies.append(str(error))
+        else:
+            replies.append("accepted")
+    print(guards(profile+"-check", "\n".join(replies).encode(), data).decode(), end="")
+
+
+def controls():
+    path = os.environ.get("MAKOTO_TEST_TRANSIENT_RUN")
+    if path:
+        archive = Path(path)
+        summary = epoch.validate(archive)
+        inspect(archive, summary["heap_sha256"], control=True)
+    elif not (os.environ.get("MAKOTO_TEST_TRANSIENT_LEAN") and os.environ.get("MAKOTO_TEST_LEAN_BIN")):
+        subprocess.run(["sh", heap.HERE/"heap_guards/test.sh"], check=True)
+    checked_kernel("TRANSIENT", "HeapTransientControls")
+
+
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--controls"]:
+        controls()
+        raise SystemExit
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--build", type=Path, help="trusted local step_capture build directory")
+    parser.add_argument("--build", type=Path, help="trusted local step_replay build directory")
     parser.add_argument("--request", type=Path)
     parser.add_argument("--gmp", type=Path, default=heap.GMP)
     parser.add_argument("--run", type=Path, required=True, help="new capture or existing archive")

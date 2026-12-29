@@ -164,25 +164,34 @@ instruction semantics still rely on the [stated assumptions](#proof-and-assumpti
 
 ## Windows SDK comparison for services
 
-Run the [ABI audit](sdk_abi.py) on a Windows host with the Windows SDK
-and Visual Studio C++ headers installed. Both targets can be checked from
+Run the [Makoto ABI audit](sdk_cases/src/main.mkt) using PowerShell 7.4 or
+later on Windows with the SDK and Visual Studio C++ headers. Build Kamotsu
+and Makotoc first. Both targets can be checked from
 the same host. Clang defaults to `C:/Program Files/LLVM/bin/clang.exe`.
-Use `--clang PATH` to select another installation.
+Use `-Clang PATH` or `-Kamotsu PATH` to select another installation.
 
 ```powershell
-python -B formal/native/windows/sdk_abi.py --architecture x86_64
-python -B formal/native/windows/sdk_abi.py --architecture aarch64
+& ./formal/native/windows/sdk_cases/run.ps1 -Architecture x86_64
+& ./formal/native/windows/sdk_cases/run.ps1 -Architecture aarch64
 ```
 
 Clang emits LLVM IR separately for the freestanding
 [service declarations](../../../crates/makoto-cgen/src/recipe/windows/services.c)
 and for the SDK headers. Each target compares the lowered return and
-argument types of all 74 service imports and 304 numeric observations.
+argument types of all 76 service imports and 304 numeric observations.
 These cover scalar widths and alignment, 14 record layouts with field
 sizes and offsets, and selected constants from the declarations and
 call sites. The SDK probe sets `FD_SETSIZE` to one to match the single
 socket passed in each set. Changes to a sampled call site can require an
-update to the corresponding source pattern in the audit.
+update to the corresponding [source pattern](sdk_cases/abi.tsv). Each
+`%` captures one integer. The second column fixes the expected occurrence
+count and the last columns give the SDK expressions in capture order.
+
+Run `sh formal/native/windows/sdk_cases/test.sh` with Kamotsu and Clang on
+the path for host controls. The script compiles the freestanding probe for
+both MSVC targets, changes signatures, offsets, declarations and import
+lists, and checks the reported differences. Its second IR file is derived
+from the first. Only the Windows run uses independent SDK headers.
 
 This maintainer check compiles probes without linking or running them.
 The freestanding services build uses neither the audit nor the SDK headers.
@@ -196,7 +205,7 @@ Run the [native controls](scheduler.py) on each Windows architecture with
 the release Clang and its sibling LLD. The [probe checker](io_expectations/src/main.mkt)
 compares the ordered scheduler history, file contents, link identity and
 exit status. It also supplies the 22 path cases. The
-[model test](scheduler_machine_tests.py) builds the separate
+[model test](scheduler_cases/README.md) builds the separate
 [io_cases](io_cases/src/main.mkt) from the checkout with Kamotsu.
 Makoto generates the ten publication cuts, four incorrect publication runs,
 59 accepted histories and 924 controls. The refinement host uses the
@@ -219,7 +228,7 @@ python -B formal/native/windows/scheduler.py machine --architecture aarch64
 ```
 
 ```sh
-KAMOTSU="$PWD/target/debug/kamotsu" python3 -B -m unittest discover -s formal/native/windows -p 'scheduler_machine_tests.py'
+KAMOTSU="$PWD/target/debug/kamotsu" SCHEDULER_LEAN=required sh formal/native/windows/scheduler_cases/test.sh
 ```
 
 The [test process](scheduler.c) runs the production scheduler with a single
@@ -276,15 +285,15 @@ See [Crypto.md](Crypto.md) for all nine operations, including the ChaCha20
 block proof and the linked BLS scalar predicate.
 
 After the [Windows provider build](../../../docs/windows-services.md#static-tls-and-cryptography),
-run the [C comparison](argon2.py) on each native architecture. It reads
+run the [C comparison](provider_cases/run.ps1) on each native architecture. It reads
 the cached source archive under `target/windows-crypto/sources` and checks
 the SHA-256 against [providers.json](../../../crates/makoto-cgen/src/recipe/windows/providers.json).
 It also checks the audited OpenSSL `argon2.c` and Makoto
 [host function](../../../crates/makoto-cgen/src/host_crypto.c) hashes.
 
 ```powershell
-python -B formal/native/windows/argon2.py --architecture x86_64
-python -B formal/native/windows/argon2.py --architecture aarch64
+& ./formal/native/windows/provider_cases/run.ps1 -Architecture x86_64
+& ./formal/native/windows/provider_cases/run.ps1 -Architecture aarch64
 ```
 
 The [Lean model](Argon2.lean) covers the scalar cost guard after length
@@ -296,11 +305,11 @@ in-place permutation agrees with the integer formula and parallel
 column and diagonal operations of [RFC 9106 §3.6](https://www.rfc-editor.org/rfc/rfc9106.html#section-3.6).
 
 ```sh
-python3 -B -m unittest discover -s formal/native/windows -p 'argon2_tests.py'
+KAMOTSU="$PWD/target/release/kamotsu" sh formal/native/windows/provider_cases/test.sh
 ```
 
-The [test](argon2_tests.py) uses the pinned Lean and `leanchecker`.
-It compares Lean with an independent Python calculation for 144 boundary
+The [test](provider_cases/test.sh) uses the pinned Lean and `leanchecker`.
+It compares Lean with an independent [Makoto calculation](provider_cases/src/argon.mkt) for 144 boundary
 cases and 36 permutations. The Windows probe checks those same vectors
 by compiling the selected C fragments and compares all eight in-place
 index tuples with Lean. This relies on the manual C model, the fragment
@@ -339,7 +348,7 @@ Clang 20.1.8 COFF functions and nine relocations with the inputs to
 instructions symbolically for every 64-bit sample. This assumes the modeled
 calls, register and stack state, and a fixed layout for the relocations.
 It does not cover arbitrary linked layouts or the host clock implementation.
-The [scheduler and clock tests](scheduler_machine_tests.py) above check
+The [scheduler and clock tests](scheduler_cases/README.md) above check
 the fixed object layouts on hosts without a Windows SDK.
 
 ## Authenticate a hosted run
@@ -356,9 +365,13 @@ downloaded files. A saved verifier log alone cannot authenticate an export.
 
 Set `KAMOTSU` to the compiler built from this checkout for both production
 and verification. The [Makoto checker](build_identity/src/main.mkt)
-constructs the manifest and verification command and checks the returned
-subject. The [host adapter](provenance.py) reads the directory, creates the
-manifest exclusively and runs `gh` for each verification. Run
+reads the hosted runner identity and hashes each regular file at the export
+root. It refuses nested entries and links. On Windows the [producer](build_identity/create.ps1)
+runs `build_identity create ARCH DIRECTORY` to write `provenance.json`
+exclusively. On verification `build_identity directory` regenerates the
+manifest from the expected identity and observed files. The [host adapter](receipt.py)
+executes the checker's `gh` command and returns its fresh reply to Makoto for
+the certificate and subject checks. Run
 `sh formal/native/windows/build_identity/test.sh` from the repository root
 to check the exact bytes and policy against the recorded fixture offline.
 
@@ -379,8 +392,17 @@ The [final qualification](../../../docs/windows-services.md#ci-and-release-archi
 also binds the reviewed archives, sealed specifications, machine inputs,
 eight proof report digests and named conclusions across both hosts.
 The separate `windows-reader` input and its archived proof are bound
-as an unreviewed regression. Production
-requires separate operator signatures.
+as an unreviewed regression. Production requires separate operator signatures.
+
+Run `sh formal/native/windows/qualification/test.sh` for the offline controls.
+The [source comparison](qualification/src/claims.mkt) retains ordered goals
+and nested metadata while removing the host-specific build fields, per-goal
+evidence and the final provider component digest. The [proof inventory](qualification/src/proofs.mkt)
+takes reports from the checked archive reader. The [qualification command](compare_targets.py)
+uses `--qualify` to collect both archives, check signatures and pass the
+observations to [Makoto](qualification/src/main.mkt) for comparison and publication.
+The offline controls exercise these projections with fixture data. They cannot
+authenticate a release.
 
 ## Correspondence with the released Core
 
@@ -393,9 +415,12 @@ cache disabled. It looks for `makotoc` beside `kamotsu` unless given
 `--makotoc PATH`. The [entry generator](entry_sources/src/main.mkt) builds
 the observations and Lean declarations for each image, the 32 eight-byte
 coverage blocks, their joined stream theorem and the writer prefix checks.
-The [reader host](reader.py) uses the same generator for its
+The [reader command](refine.py) uses the same generator for its
 [input declarations and branch selection](entry_sources/ReaderInput.lean.in).
-Archive comparison regenerates these sources from the verified inputs.
+The [reader checker](reader_plans/src/main.mkt) checks the dependency
+transcripts, regenerates the two-read proof from the verified inputs and
+compares the full archive. Only Lean sources, the toolchain pin, the
+Core and the report may appear in the archive.
 
 [Core binding](core_link.py) removes the command's final
 newline and requires the domain-separated digest of the canonical bytes to
@@ -734,11 +759,15 @@ list are empty. Both results depend on the stated entry refinement.
 [Tls.lean](Tls.lean) characterizes active streams over finite handshake
 histories. A failed wait closes the stream. In server mode, requiring
 client authentication entails a present, verified peer and a configured
-protocol list requires a matching selection. The [test](tls_tests.py)
+protocol list requires a matching selection. The [test](tls_cases/test.sh)
 compiles the production admission function and checks its answers against
 the Lean definition for all four roles and 64 sets of facts per role.
 The terminal theorems hold after any number of ready waits. Run the unit
-suite above with a C compiler and pinned Lean.
+suite with a C compiler, `xxd`, `shasum`, pinned Lean and its `leanchecker`.
+
+```sh
+KAMOTSU="$PWD/target/release/kamotsu" sh formal/native/windows/tls_cases/test.sh
+```
 
 On each Windows host the [probe](tls_probe.c) links the exact `tls.obj`
 from the provider lock. Eight setup controls check the Windows ROOT URI,
@@ -751,11 +780,17 @@ client can still use it. They install no roots in Windows.
 The probe supplies OpenSSL and scheduler responses for
 every read/write prefix of length 0 through 4 followed by success, provider
 failure, read/write cancellation or read/write timeout. It checks the call
-order, wait direction, deadline, stream state and return code. The [driver](tls_trace.py)
-compares all 47,616 outcomes with the table checked on the Lean host. The
-signed export binds the observations, object and lock.
+order, wait direction, deadline, stream state and return code. The
+[Makoto driver](tls_cases/src/probe.mkt) stages both objects and generates
+the argument lists for the [MSVC launcher](../../../scripts/windows-crypto/check-tls.py).
+Run it with `--architecture ARCH --trace-output FILE`. The [checker](tls_cases/src/main.mkt)
+requires the edited probe to exit with status 2, empty stdout and the ROOT
+URI diagnostic. It checks all 47,616 outcomes against the table checked on
+the Lean host before creating the report exclusively. The bundle reader
+regenerates the complete report from the adapter source, header and provider lock. Set `KAMOTSU`
+to the absolute path to a compiler built from this checkout.
 
-The [retry check](tls_retry.py) compares the x64 and ARM64 blocks and
+The [retry check](tls_cases/src/retry.mkt) compares the x64 and ARM64 blocks and
 their five calls per target with the locked COFF object.
 [TlsRetry](TlsRetry.lean) checks branch targets and proves the terminal
 result for arbitrary finite retry histories between setup and cleanup.
@@ -782,7 +817,7 @@ progress and the library's certificate checks remain outside this proof.
 2. [PE.lean](PE.lean) reads the complete file as a length and a little-endian
    integer. It checks the PE32+ layout, initialized sections, entry point,
    permissions, Kernel32 imports and DIR64 relocations. The separate
-   [Python reader](pe.py) provides early diagnostics and mutation locations.
+   [Makoto reader](pe_reader/README.md) provides early diagnostics and mutation locations.
    [Makoto](pe_cases/src/main.mkt) renders the proposed image from those
    observations. Lean checks `parsed_eq` against the original PE before
    the symbolic proofs can use it. The [loader tests](compare_tests.py)

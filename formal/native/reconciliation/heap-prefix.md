@@ -98,12 +98,13 @@ use a fresh proof directory. An archived run supplies only bounded data.
 ```sh
 export SDKROOT="$(xcrun --show-sdk-path)"
 export PATH="/usr/bin:$PATH"
+sh "$d/heap_guards/test.sh"
 "$py" -OB "$d/sail_heap_prefix.py" --build "$work/steps/model" \
   --request "$work/request" --run "$work/entry-heap" \
   --output "$work/entry-heap-proof" --lean-bin "$LEAN_BIN"
 MAKOTO_TEST_PREFIX_RUN="$work/entry-heap" \
   MAKOTO_TEST_PREFIX_LEAN="$work/entry-heap-proof/lean" \
-  MAKOTO_TEST_LEAN_BIN="$LEAN_BIN" "$py" -OB "$d/sail_heap_prefix_tests.py"
+  MAKOTO_TEST_LEAN_BIN="$LEAN_BIN" "$py" -OB "$d/sail_heap_prefix.py" --controls
 "$py" -OB "$d/sail_heap_bank.py" --build "$work/steps/model" \
   --request "$work/request" --run "$work/entry-bank" \
   --output "$work/entry-bank-proof" --lean-bin "$LEAN_BIN"
@@ -111,5 +112,8 @@ MAKOTO_TEST_PREFIX_RUN="$work/entry-heap" \
 
 Each proof directory contains generated literals, Lean 4.30.0 and
 `leanchecker` logs and a `report.json` listing input digests and theorem
-dependencies. The original [single-step controls](sail_heap_transient_tests.py)
-continue to use their own fixed profile and archive.
+dependencies. The [Makoto checker](heap_guards/README.md) builds the
+dictionary and checks the replay verdicts for 12 changes to borrows,
+guard order, lengths, cuts and pinned inputs. The
+[single-step controls](grouped-arm64.md#allocation-lifetimes-within-one-instruction)
+use their own fixed profile and archive.

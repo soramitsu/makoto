@@ -65,3 +65,69 @@ done
 reject 1 "$prefix"'["m::f#d",""]]}' "$work/input"
 reject 1 "$prefix"'["m::f#d","A\u0000B"]]}' "$work/input"
 echo 'The independent summary matched five records in three groups, detected two edits and refused 20 invalid inputs.'
+# Rebuild the wire format independently. No framing data comes from
+# the stream being compared. Test both the first and the final group.
+frame() {
+    length=$(wc -c < "$1")
+    printf '%d\n' "$length"
+    cat "$1"
+}
+{
+    printf '%s\n' "$(sha "$work/input")"
+    for part in defs f g examples; do frame "$work/$part"; done
+} > "$work/groups"
+"$reader" "$work/input" --compare-groups "$work/groups" < "$work/export" > "$work/result"
+cmp "$work/result" "$work/expected"
+mismatch() {
+    rc=0
+    "$reader" "$work/input" --compare-groups "$work/changed" < "$work/export" > "$work/result" 2> "$work/error" || rc=$?
+    [ "$rc" = 1 ] && [ ! -s "$work/result" ] || exit 1
+    grep -Fxq "$1" "$work/error"
+}
+{
+    printf '%s\n' "$(sha "$work/edited")"
+    for part in defs f g examples; do frame "$work/$part"; done
+} > "$work/changed"
+mismatch 'Inventory mismatch in source digest'
+{
+    printf '%s\n' "$(sha "$work/input")"
+    printf 0
+    frame "$work/defs"
+} > "$work/changed"
+mismatch 'Inventory mismatch in definitions'
+{
+    printf '%s\n' "$(sha "$work/input")"
+    for part in defs g f examples; do frame "$work/$part"; done
+} > "$work/changed"
+mismatch 'Inventory mismatch in m::f'
+tr 'Y' 'Z' < "$work/groups" > "$work/changed"
+mismatch 'Inventory mismatch in @example'
+{
+    printf '%s\n' "$(sha "$work/input")"
+    for part in defs f; do frame "$work/$part"; done
+} > "$work/changed"
+mismatch 'Inventory mismatch in m::g'
+cat "$work/groups" "$work/g" > "$work/changed"
+mismatch 'Expected end of inventory'
+# Place a difference in the second read of a single statement.
+printf '%020000d' 0 > "$work/long"
+printf '%s["m::f#s1.bounds.1","%s"]]}' "$prefix" "$(cat "$work/long")" > "$work/json"
+printf 'm::f#s1.bounds.1\000%s\000' "$(cat "$work/long")" > "$work/body"
+{
+    printf '%s\n' "$(sha "$work/input")"
+    frame "$work/defs"
+    frame "$work/body"
+} > "$work/groups"
+"$reader" "$work/input" < "$work/json" > "$work/long.pin"
+"$reader" "$work/input" --compare-groups "$work/groups" < "$work/json" > "$work/result"
+cmp "$work/result" "$work/long.pin"
+printf '1' | dd conv=notrunc bs=1 seek=19000 of="$work/groups" 2>/dev/null
+rc=0
+"$reader" "$work/input" --compare-groups "$work/groups" < "$work/json" > "$work/result" 2> "$work/error" || rc=$?
+[ "$rc" = 1 ] && [ ! -s "$work/result" ] || exit 1
+grep -Fxq 'Inventory mismatch in m::f' "$work/error"
+reject 2 "$json" "$work/input" --compare-groups
+reject 2 "$json" "$work/input" --compare-groups "$work/missing"
+reject 2 "$json" "$work/input" --compare-groups "$work/groups" extra
+reject 2 "$json" "$work/input" --compare "$work/groups"
+echo 'Compared all group bytes and detected seven mismatches, including an edit across a read boundary.'

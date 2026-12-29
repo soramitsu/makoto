@@ -83,14 +83,19 @@ fn imports(plan: &[u8], root: &[u8]) -> Option<Vec<u8>> uses alloc {
     let path = field(&plan,0,b"endpoints");
     let n = count(&plan,path)?;
     let first = string(&plan,item(&plan,path,0))?;
-    if n == 1 && equal(&root,b"BoxAgreement") && equal(&first,b"BoxAgreementSample") {
+    if n == 1 && (equal(&root,b"BoxAgreement") && equal(&first,b"BoxAgreementSample")
+        || equal(&root,b"OpenCore") && equal(&first,b"OpenCore")
+        || equal(&root,b"CounterPacket") && equal(&first,b"CounterPacket")
+        || equal(&root,b"CounterGoalPacket") && equal(&first,b"CounterGoalPacket")
+        || equal(&root,b"Unified") && equal(&first,b"Unified")) {
         return Some(first);
     }
     if n != 2 { return None; }
     let last = string(&plan,item(&plan,path,1))?;
     if !(equal(&root,b"OpenLoans") && equal(&first,b"OpenLoansEntry") && equal(&last,b"OpenLoansNegative")
         || equal(&root,b"OpenBoxes") && equal(&first,b"OpenBoxesSelect") && equal(&last,b"OpenBoxesNegative")
-        || equal(&root,b"Combined") && equal(&first,b"CombinedNegative") && equal(&last,b"CombinedCore")) {
+        || equal(&root,b"Combined") && equal(&first,b"CombinedNegative") && equal(&last,b"CombinedCore")
+        || equal(&root,b"Aggregate") && equal(&first,b"AggregateBoundary") && equal(&last,b"AggregateRaw")) {
         return None;
     }
     let mut out = writer();
@@ -137,6 +142,11 @@ pub fn audit(mode: &[u8], raw: &[u8], template: &[u8]) -> Option<Vec<u8>> {
         || equal(&mode,b"receipts") && n == 4 && m == 77
         || equal(&mode,b"binding") && n == 25 && m == 52
         || equal(&mode,b"flow") && n == 6 && m == 24
+        || equal(&mode,b"aggregate") && n == 12 && m == 30
+        || equal(&mode,b"counter") && n == 9 && m == 36
+        || equal(&mode,b"counter_goals") && n == 6 && m == 8
+        || equal(&mode,b"unified") && n == 1 && m == 5
+        || equal(&mode,b"open_core") && n == 19 && m == 65
         || equal(&mode,b"open_loans") && n == 24 && m == 68
         || equal(&mode,b"open_boxes") && n == 16 && m == 38
         || equal(&mode,b"agreement") && n == 8 && m == 25
@@ -157,9 +167,16 @@ pub fn audit(mode: &[u8], raw: &[u8], template: &[u8]) -> Option<Vec<u8>> {
        || equal(&mode,b"main") && !equal(&last,b"LoanCallerMain") { return None; }
     let files = names(&plan,modules,true,b", ")?;
     let required = names(&plan,targets,false,b",\n               ")?;
-    let a = if equal(&mode,b"open_loans") || equal(&mode,b"open_boxes")
+    let a = if equal(&mode,b"open_core") || equal(&mode,b"open_loans") || equal(&mode,b"open_boxes")
+       || equal(&mode,b"aggregate") || equal(&mode,b"counter")
+       || equal(&mode,b"counter_goals") || equal(&mode,b"unified")
         || equal(&mode,b"agreement") || equal(&mode,b"open_combined") {
-        if equal(&mode,b"open_loans") && !equal(&last,b"OpenLoans")
+        if equal(&mode,b"open_core") && !equal(&last,b"OpenCore")
+           || equal(&mode,b"aggregate") && !equal(&last,b"Aggregate")
+           || equal(&mode,b"counter") && !equal(&last,b"CounterPacket")
+           || equal(&mode,b"counter_goals") && !equal(&last,b"CounterGoalPacket")
+           || equal(&mode,b"unified") && !equal(&last,b"Unified")
+           || equal(&mode,b"open_loans") && !equal(&last,b"OpenLoans")
            || equal(&mode,b"open_boxes") && !equal(&last,b"OpenBoxes")
            || equal(&mode,b"agreement") && !equal(&last,b"BoxAgreement")
            || equal(&mode,b"open_combined") && !equal(&last,b"Combined") { return None; }
@@ -253,7 +270,32 @@ fn dependency(plan: &[u8], row: usize, n: usize, i: usize) -> Option<Dependencie
         return group(&plan,row,25,11);
     }
     let root = string(&plan,key)?;
+    if equal(&root,b"Aggregate") && n == 6 && i < 6 {
+        let need = [3usize,5,13,24,35,2];
+        let skip = [7usize,4,7,7,3,3];
+        return group(&plan,row,need[i],skip[i]);
+    }
+    if equal(&root,b"CounterPacket") && n == 5 && i < 5 {
+        let need = [5usize,8,23,5,28];
+        let skip = [5usize,5,5,6,1];
+        return group(&plan,row,need[i],skip[i]);
+    }
+    if equal(&root,b"CounterGoalPacket") && n == 3 && i < 3 {
+        let need = [11usize,12,19];
+        let skip = [6usize,0,0];
+        return group(&plan,row,need[i],skip[i]);
+    }
+    if equal(&root,b"Unified") && n == 3 && i < 3 {
+        let need = [5usize,12,12];
+        let skip = [1usize,0,0];
+        return group(&plan,row,need[i],skip[i]);
+    }
     if n == 6 && i < 6 {
+        if equal(&root,b"OpenCore") {
+            let need = [43usize,11,12,23,13,12];
+            let skip = [12usize,19,19,4,2,2];
+            return group(&plan,row,need[i],skip[i]);
+        }
         if equal(&root,b"OpenLoans") {
             let need = [19usize,33,10,39,11,11];
             let skip = [14usize,7,6,1,7,7];
@@ -447,6 +489,7 @@ pub fn verdicts(raw: &[u8]) -> Option<Vec<u8>> {
     let plan = compact(&raw)?;
     let root = string(&plan,field(&plan,0,b"root"))?;
     let combined = equal(&root,b"Combined");
+    let scalar = equal(&root,b"OpenCore");
     let cases = field(&plan,0,b"cases");
     let n = count(&plan,cases)?;
     if cases >= plan.len() || plan[cases] != 123 || n > 26 { return None; }
@@ -466,6 +509,21 @@ pub fn verdicts(raw: &[u8]) -> Option<Vec<u8>> {
         let key = encode(&name)?;
         if i != 0 { put(&mut out,b","); }
         put(&mut out,&key);
+        if scalar {
+            let steps = if equal(&name,b"Count") && size == 8 { [4785u64,4814] }
+                else if equal(&name,b"Guarded") && size == 8 { [4795u64,4830] }
+                else if equal(&name,b"Nested") && size == 12 { [10593u64,10644] }
+                else { return None; };
+            put(&mut out,b":[\"Replayed ");
+            number(&mut out,size);
+            put(&mut out,b" receipts in both orders. Rejected 10 edits and two exhausted bounds.\",\"Ran ");
+            number(&mut out,steps[0]);
+            put(&mut out,b" main steps and ");
+            number(&mut out,steps[1]);
+            put(&mut out,b" procedure steps through the translated operation.\",\"Observed the false assertion fault and 4 longer programs.\"]");
+            p = row.next;
+            continue;
+        }
         put(&mut out,b":[\"Checked ");
         number(&mut out,size);
         if combined {
@@ -479,7 +537,8 @@ pub fn verdicts(raw: &[u8]) -> Option<Vec<u8>> {
         put(&mut out,b" zeroed witnesses.\"]");
         p = row.next;
     }
-    if !(equal(&root,b"OpenLoans") && n == 11 && total == 75
+    if !(scalar && n == 3 && total == 28
+        || equal(&root,b"OpenLoans") && n == 11 && total == 75
         || (equal(&root,b"OpenBoxes") || equal(&root,b"BoxAgreement")) && n == 3 && total == 7
         || combined && n == 26 && total == 152) { return None; }
     put(&mut out,b"}");

@@ -1,0 +1,94 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::template::render;
+use std::template::render_two;
+use terms::Function;
+
+fn table(out: &mut Writer, model: &Model) -> Option<()> uses alloc {
+    put(&mut out,b"\ndef atom : Nat \xe2\x86\x92 Val\n");
+    for i in 0usize..model.atoms.len() {
+        if i >= model.atoms.len() { return None; }
+        put(&mut out,b"  | ");
+        number(&mut out,i as u64);
+        put(&mut out,b" => ");
+        put(&mut out,&model.atoms[i]);
+        put(&mut out,b"\n");
+    }
+    put(&mut out,b"  | _ => .bad\ndef apply : Val \xe2\x86\x92 List Val \xe2\x86\x92 Val\n");
+    put(&mut out,b"  | .fn 0,[.width w,.flag s,.number x,.number y] => .number (Makoto.bxor w s x y)\n");
+    put(&mut out,b"  | .fn 1,[.truth c,a,b] => if c then a else b\n");
+    Some(())
+}
+
+fn application(out: &mut Writer, id: usize, binary: bool, name: &[u8]) uses alloc {
+    put(&mut out,b"  | .fn ");
+    number(&mut out,id as u64);
+    if binary { put(&mut out,b",[.number p0,.number p1] => .number ("); }
+    else { put(&mut out,b",[.number p0] => .number ("); }
+    put(&mut out,&name);
+    if binary { put(&mut out,b" p0 p1)\n"); } else { put(&mut out,b" p0)\n"); }
+}
+
+fn read_theorem(function: &Function, name: &[u8], args: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let premises = if function.arity == 2 {
+        copy(b"(a0 : \xcf\x81 0 = .number p0) (a1 : \xcf\x81 1 = .number p1)")?
+    } else { copy(b"(a0 : \xcf\x81 0 = .number p0)")? };
+    let facts = if function.arity == 2 { copy(b"a0,a1")? } else { copy(b"a0")? };
+    let fields = [copy(&function.name)?,copy(&args)?,premises,copy(&name)?,facts];
+    render(b"theorem checked_@0@ (tab : Table Val) (ok : NativeProof.Descent.Symbols.Sound (meaning world) tab)\n    (ids : IDs) (\xcf\x81 : Nat \xe2\x86\x92 Val) (fit : Fits tab ids \xcf\x81) (@1@ : Int) @2@\n    (i : Nat) (readId : read tab.lookup ids observed_@0@ = some i) :\n    tab.values[i]? = some (.number (@3@ @1@)) := by\n  apply Eq.trans (read_sound world tab ok ids \xcf\x81 fit observed_@0@ i readId) (congrArg some ?_)\n  apply Eq.trans _ (declaration_@0@ @1@)\n  simp only [value_@0@,observed_@0@,eval,evalArgs,@4@]\nrun_cmd checkMapAxioms \x60MapPublication.checked_@0@\n",&fields)
+}
+
+fn declaration(out: &mut Writer, function: &Function, body: &[u8], name: &[u8], guarded: bool)
+               -> Option<()> uses alloc {
+    let args = if function.arity == 2 { copy(b"p0 p1")? } else { copy(b"p0")? };
+    let env_text = if function.arity == 2 {
+        copy(b"(fun | 0 => .number p0 | 1 => .number p1 | _ => .bad)")?
+    } else { copy(b"(fun | 0 => .number p0 | _ => .bad)")? };
+    let fields = [copy(&function.name)?,copy(&body)?,copy(&args)?,env_text,copy(&name)?];
+    let theorem = render(b"def observed_@0@ : E := @1@\ndef value_@0@ (@2@ : Int) := eval world @3@ observed_@0@\ntheorem declaration_@0@ (@2@ : Int) : value_@0@ @2@ = .number (@4@ @2@) := by\n",&fields)?;
+    put(&mut out,&theorem);
+    if guarded {
+        let script = render_two(b"  conv => rhs; rw [@0@.eq_1]\n  simp only [value_@1@,observed_@1@,eval,evalArgs,world,atom,op,apply]\n  split <;> split <;> simp_all <;> (intro impossible; omega)\n",&name,&function.name)?;
+        put(&mut out,&script);
+    } else { put(&mut out,b"  rfl\n"); }
+    put(&mut out,b"run_cmd checkMapAxioms \x60MapPublication.declaration_");
+    put(&mut out,&function.name);
+    put(&mut out,b"\n");
+    if !guarded {
+        let read = read_theorem(&function,&name,&args)?;
+        put(&mut out,&read);
+    }
+    Some(())
+}
+
+pub fn generate(model: &Model, header: &[u8], guarded: bool) -> Option<Vec<u8>> {
+    if header.len() == 0 || model.functions.len() == 0 || model.functions.len() != model.bodies.len() {
+        return None;
+    }
+    let mut out = writer();
+    let mut theorems = writer();
+    put(&mut out,&header);
+    table(&mut out,&model)?;
+    for i in 0usize..model.functions.len() {
+        if i >= model.functions.len() || i >= model.bodies.len() || i > usize::MAX-2 { return None; }
+        let name = render_two(b"MakotoPkg.m_@0@.sf_@1@",&model.functions[i].namespace,&model.functions[i].name)?;
+        application(&mut out,i+2,model.functions[i].arity == 2,&name);
+        declaration(&mut theorems,&model.functions[i],&model.bodies[i],&name,guarded)?;
+    }
+    put(&mut out,b"  | _,_ => .bad\ndef world : World Val := \xe2\x9f\xa8atom,op,apply,.bad,.bad\xe2\x9f\xa9\n");
+    let lemmas = finish(theorems)?;
+    put(&mut out,&lemmas);
+    if !guarded {
+        put(&mut out,b"def observedRound (n : Int) : Int := match value_mix_round n with | .number x => x | _ => 0\n");
+        put(&mut out,b"theorem four_rounds (x mask : Int) : value_mix_word x mask =\n");
+        put(&mut out,b"    .number (observedRound (observedRound (observedRound (observedRound (Makoto.bxor 64 false x mask))))) := by\n");
+        put(&mut out,b"  simp only [observedRound, declaration_mix_round, declaration_mix_word, MakotoPkg.m_main.sf_mix_word]\n");
+        put(&mut out,b"run_cmd checkMapAxioms \x60MapPublication.four_rounds\n");
+    }
+    put(&mut out,b"end MapPublication\n");
+    finish(out)
+}

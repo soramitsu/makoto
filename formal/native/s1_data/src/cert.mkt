@@ -1,0 +1,120 @@
+// Source identity and theorem inventories of the direct certificate audit.
+use storage::read;
+use storage::write;
+use storage::document;
+use storage::digest;
+use storage::sorted;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::json::field;
+use std::json::item;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_array::join_strings;
+use std::json_members::add;
+use std::json_members::add_value;
+
+pub fn roots(plan: &[u8]) -> Option<Vec<u8>> {
+    if plan.len() == 0 { return None; }
+    let list = join_strings(&plan,field(&plan,0,b"modules"),b"\n")?;
+    let extra = string(&plan,field(&plan,0,b"trace"))?;
+    let mut out = writer();
+    put(&mut out,&list);
+    put(&mut out,b"\n");
+    put(&mut out,&extra);
+    put(&mut out,b"\n");
+    finish(out)
+}
+
+fn keys(out: &mut Writer, text: &[u8], steps: bool) -> Option<()> uses alloc {
+    let names = std::lean_tokens::declaration_names(&text,b"theorem")?;
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        put(&mut out,b"Makoto.S1.Raw.Full.Goal.Cert.");
+        if steps { put(&mut out,b"Steps."); }
+        put(&mut out,&names[i]);
+        put(&mut out,b" ");
+    }
+    Some(())
+}
+
+pub fn targets(job: &[u8], plan: &[u8]) -> Option<Vec<u8>> {
+    if job.len() == 0 { return None; }
+    let modules = field(&plan,0,b"modules");
+    let all = document(&job,b"all")?;
+    let names = array_offsets(&plan,modules)?;
+    let mut out = writer();
+    let mut steps = false;
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let name = string(&plan,names[i])?;
+        if equal(&name,b"DataCertSteps") { steps = true; }
+        let text = string(&all,field(&all,0,&name))?;
+        keys(&mut out,&text,steps)?;
+    }
+    if !steps { return None; }
+    let decls = finish(out)?;
+    let group = join_strings(&plan,modules,b" ")?;
+    write(&job,b"names",&group)?;
+    write(&job,b"targets",&decls)?;
+    let evidence = read(&job,b"modules/DataCertEvidence.lean")?;
+    let mut release = writer();
+    keys(&mut release,&evidence,true)?;
+    put(&mut release,b"sameChecker");
+    finish(release)
+}
+
+// Transform the exact ordered compiler inventory into the mapping used in
+// the certificate report, without collapsing duplicate paths.
+fn inventory(rows: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let names = array_offsets(&rows,0)?;
+    let mut fields: Vec<u8> = vec_new();
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let at = names[i];
+        let name = string(&rows,item(&rows,at,0))?;
+        add_value(&mut fields,&name,&rows,item(&rows,at,1))?;
+    }
+    sorted(&fields)
+}
+
+pub fn inputs(job: &[u8], plan: &[u8]) -> Option<Vec<u8>> {
+    if job.len() == 0 { return None; }
+    let all = document(&job,b"digests")?;
+    let at = field(&plan,0,b"modules");
+    let current = join_strings(&plan,at,b" ")?;
+    let entries = member_offsets(&all,0)?;
+    let mut prior: Vec<u8> = vec_new();
+    let mut here: Vec<u8> = vec_new();
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let name = string(&all,entries[i].key)?;
+        if std::byte_fields::contains_word(&current,&name) {
+            add_value(&mut here,&name,&all,entries[i].value)?;
+        } else { add_value(&mut prior,&name,&all,entries[i].value)?; }
+    }
+    let new = sorted(&here)?;
+    let parents = sorted(&prior)?;
+    if std::json::count(&new,0)? != std::json::count(&plan,at)? { return None; }
+    let rust = document(&job,b"compiler")?;
+    let build = inventory(&rust)?;
+    let harness = read(&job,b"data_goal.rs")?;
+    let vm = read(&job,b"DataCertVM.lean")?;
+    // The historical Python bytes are an input of the published digest.
+    // They are read from Git as data, never executed.
+    let original = read(&job,b"historical")?;
+    let pin = string(&plan,field(&plan,0,b"pin"))?;
+    let raw = std::source_text::replace_unique(&original,&pin,b"")?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"lean",&new,false)?;
+    add(&mut fields,b"parents",&parents,false)?;
+    add(&mut fields,b"rust",&build,false)?;
+    digest(&mut fields,b"harness",&harness)?;
+    digest(&mut fields,b"vm",&vm)?;
+    digest(&mut fields,b"driver",&raw)?;
+    sorted(&fields)
+}

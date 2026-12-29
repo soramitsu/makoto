@@ -11,12 +11,12 @@ containing `process.c`, `table_cases.json`, `payload_owners.json` and
 `arena.json`.
 
 ```sh
-python3 -B arena_capture.py --audit --history "$history"
-python3 -B arena_capture.py --audit --history "$history" --sanitize
+bash arena_capture.sh --audit --history "$history"
+bash arena_capture.sh --audit --history "$history" --sanitize
 bash local_reports.sh --evaluation --history "$history" --observe
 ```
 
-The capture adapter in `local_stream.py` passes raw files to the Makoto
+The capture adapter in [`arena_inputs/observe.sh`](../arena_inputs/observe.sh) passes raw files to the Makoto
 reader. Every argument following the mode names a file. A failed read
 returns 1 without a partial result.
 

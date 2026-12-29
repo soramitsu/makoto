@@ -146,7 +146,7 @@ fn vertices(table: &Index) -> Option<Vec<Key>> uses alloc {
     Some(labels)
 }
 
-fn imports(source: &[u8], labels: &[Key], text: &[u8], child: usize,
+fn imports(source: &[u8], labels: &[Key], text: &[u8], child: usize, dispatch: bool,
            edges: &mut Vec<[usize;2]>) -> Option<()> uses alloc {
     let mut p = 0usize;
     while p < source.len()
@@ -158,8 +158,9 @@ fn imports(source: &[u8], labels: &[Key], text: &[u8], child: usize,
         if span.end-span.start < 7 { return None; }
         let a = span.start+7;
         if equal(&source[a..span.end],b"Std") ||
-            equal(&source[a..span.end],b"Lean.Elab.Tactic.Basic") { continue; }
-        // The two authenticated proof trees use one flat import per line.
+            equal(&source[a..span.end],b"Lean.Elab.Tactic.Basic") ||
+            (dispatch && equal(&source[a..span.end],b"Init")) { continue; }
+        // The generated proof modules use one flat import per line.
         if !simple(&source[a..span.end]) { continue; }
         let parent = lookup(&text,&labels,&source[a..span.end])?;
         let room = vec_try_reserve(&mut edges,1);
@@ -169,7 +170,8 @@ fn imports(source: &[u8], labels: &[Key], text: &[u8], child: usize,
     Some(())
 }
 
-fn prepare(doc: &[u8], pos: usize, dir: &[u8], count: usize) -> Option<Vec<u8>> uses alloc, fs {
+fn prepare(doc: &[u8], pos: usize, dir: &[u8], count: usize,
+           dispatch: bool) -> Option<Vec<u8>> uses alloc, fs {
     let table = index(&doc,pos)?;
     if table.keys.len() == 0 || (count != 0 && count != table.keys.len()) { return None; }
     let labels = vertices(&table)?;
@@ -180,11 +182,15 @@ fn prepare(doc: &[u8], pos: usize, dir: &[u8], count: usize) -> Option<Vec<u8>> 
         let b = labels[i].end;
         if a > b || b > table.names.len() { return None; }
         let src = string(&doc,table.keys[i].value)?;
-        imports(&src,&labels,&table.names,i,&mut edges)?;
+        imports(&src,&labels,&table.names,i,dispatch,&mut edges)?;
         let file = concat(&table.names[a..b],b".lean")?;
         save(&dir,&file,&src)?;
     }
-    let plan = batches(labels.len(),&edges)?;
+    // The dispatch replay prints modules in name order within a wave.
+    // Other replays keep the original FIFO order of ready modules.
+    let plan = if dispatch {
+        std::graph::ordered_batches(labels.len(),&edges)?
+    } else { batches(labels.len(),&edges)? };
     let mut out = writer();
     for j in 0usize..plan.len() {
         if j >= plan.len() { return None; }
@@ -204,7 +210,7 @@ fn prepare(doc: &[u8], pos: usize, dir: &[u8], count: usize) -> Option<Vec<u8>> 
 fn suite(doc: &[u8], root: &Index, dir: &[u8], name: &[u8], count: usize) -> Option<()> uses alloc, fs {
     let pos = get(&root,&name)?;
     let folder = path(&dir,&name)?;
-    let plan = prepare(&doc,pos,&folder,count)?;
+    let plan = prepare(&doc,pos,&folder,count,false)?;
     save(&folder,b"plan",&plan)
 }
 
@@ -260,13 +266,14 @@ fn verify(dir: &[u8], publish: bool) -> Option<Vec<u8>> uses alloc, fs, env, io 
 fn run(mode: &[u8]) -> Option<Vec<u8>> uses alloc, env, fs, io {
     let input = argument(2)?;
     if equal(&mode,b"base") { return checked(&input); }
-    // The trajectory caller has its own identity checks. This operation
-    // only prepares a flat proof tree. It never invokes a tool.
-    if equal(&mode,b"plan") {
+    // These callers check the source identities before planning a flat
+    // proof tree. Neither operation invokes an external tool.
+    let dispatch = equal(&mode,b"dispatch");
+    if dispatch || equal(&mode,b"plan") {
         let folder = argument(3)?;
         let raw = load(&input,268435456)?;
         let doc = compact(&raw)?;
-        return prepare(&doc,0,&folder,0);
+        return prepare(&doc,0,&folder,0,dispatch);
     }
     if equal(&mode,b"verify") || equal(&mode,b"publish") {
         return verify(&input,equal(&mode,b"publish"));

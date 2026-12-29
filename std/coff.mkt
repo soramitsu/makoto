@@ -1,0 +1,40 @@
+use std::bytes::find;
+use std::little_endian::load16;
+use std::little_endian::load32;
+
+pub fn table(data: &[u8], machine: u16) -> Option<Table> {
+    if data.len() < 20 || load16(&data,0) != machine || load16(&data,16) != 0 { return None; }
+    let count = load16(&data,2) as usize;
+    let start = load32(&data,8) as usize;
+    let symbols = load32(&data,12) as usize;
+    if start < 20 + count*40 { return None; }
+    let strings = start + symbols*18;
+    if strings + 4 > data.len() { return None; }
+    let size = load32(&data,strings) as usize;
+    if size < 4 || size > data.len()-strings { return None; }
+    Some(Table { count:count, start:start, symbols:symbols, strings:strings, stop:strings+size })
+}
+
+pub fn symbol_name(data: &[u8], at: usize, strings: usize, stop: usize) -> Option<Span> {
+    if at > strings || strings-at < 8 || strings > stop || stop-strings < 4 || stop > data.len() {
+        return None;
+    }
+    if load32(&data,at) == 0 {
+        let offset = load32(&data,at+4) as usize;
+        if offset < 4 || offset >= stop-strings { return None; }
+        let start = strings+offset;
+        let end = find(&data[0..stop],b"\0",start);
+        if end <= start || end >= stop { return None; }
+        return Some(Span { start:start, end:end, next:end });
+    }
+    let mut end = at+8;
+    while end > at
+        invariant end <= at+8
+        decreases end
+    {
+        if data[end-1] != 0 { break; }
+        end -= 1;
+    }
+    if end <= at { return None; }
+    Some(Span { start:at, end:end, next:end })
+}

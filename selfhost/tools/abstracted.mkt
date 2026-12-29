@@ -8217,10 +8217,39 @@ fn ground_measure(s: &[u8], l: usize, r: usize, env: usize, a: &[u64; 65535]) ->
     return a[v + 2] - a[w + 2];
 }
 
+// Each table lives for one ground_eval on one immutable source. A hit
+// requires the full opening offset. Collisions only cost another scan.
+fn ground_pair(s: &[u8], pairs: &mut [u64; 8192], start: usize) -> usize
+    ensures result <= s.len()
+    ensures result == 0 || start < result
+{
+    let slot: usize = start % 4096;
+    if slot >= 4096 { return balanced(&s, start); }
+    if pairs[slot] == start as u64 {
+        let end: usize = pairs[slot + 4096] as usize;
+        if start < end && end <= s.len() { return end; }
+    }
+    let end = balanced(&s, start);
+    if end != 0 {
+        pairs[slot] = start as u64;
+        pairs[slot + 4096] = end as u64;
+    }
+    return end;
+}
+
+fn ground_indexed(s: &[u8], pairs: &mut [u64; 8192], l: usize) -> usize
+    ensures result <= s.len()
+{
+    if l >= s.len() || s[l] != 40 { return ground_argument(&s, l); }
+    let end = ground_pair(&s, &mut pairs, l);
+    if end > l && token_bytes(&s, end, b".f_") { return letters(&s, end + 1); }
+    return end;
+}
+
 // Each evaluator entry consumes one level. Within a level the path
 // input, fact, elements, size, evaluator has four nonrecursive edges.
 // Each call below spends exactly its distance in that order.
-fn ground_walk(s: &[u8], __route: usize, __rank: usize,
+fn ground_walk(s: &[u8], pairs: &mut [u64; 8192], __route: usize, __rank: usize,
     __p1: usize, __p2: usize, __p3: usize, __p4: usize, __p5: usize, __p6: usize, __p7: usize,
     a: &mut [u64; 65535]) -> bool uses alloc
     decreases __rank
@@ -8238,44 +8267,44 @@ fn ground_walk(s: &[u8], __route: usize, __rank: usize,
         let at: usize = a[0] as usize;
         if at > 49152 { return false; }
         if a[11] == 1 {
-            if a[13] == 1 && u_symbol(&s, l, 136, 131) { return ground_walk(&s, 19, __rank - 4, l, r, env, caller, 0, 0, 0, &mut a); }
-            if a[13] == 1 && token_bytes(&s, l, b"@ite Int ") { return ground_walk(&s, 20, __rank - 4, l, r, env, caller, 0, 0, 0, &mut a); }
+            if a[13] == 1 && u_symbol(&s, l, 136, 131) { return ground_walk(&s, &mut pairs, 19, __rank - 4, l, r, env, caller, 0, 0, 0, &mut a); }
+            if a[13] == 1 && token_bytes(&s, l, b"@ite Int ") { return ground_walk(&s, &mut pairs, 20, __rank - 4, l, r, env, caller, 0, 0, 0, &mut a); }
             if a[12] == 1 && token_bytes(&s, l, b"some ") {
-                if l >= r || r - l <= 5 || ground_argument(&s, l + 5) != r { return false; }
+                if l >= r || r - l <= 5 || ground_indexed(&s, &mut pairs, l + 5) != r { return false; }
                 a[0] = (at + 2) as u64;
-                if !ground_walk(&s, 0, __rank - 5, l + 5, r, env, caller, 0, 0, 0, &mut a) || a[at + 3] != 1 && a[at + 3] != 3 { return false; }
+                if !ground_walk(&s, &mut pairs, 0, __rank - 5, l + 5, r, env, caller, 0, 0, 0, &mut a) || a[at + 3] != 1 && a[at + 3] != 3 { return false; }
                 if a[0] < at as u64 { return false; }
                 a[at] = a[0] - at as u64;
                 a[at + 1] = 10;
                 return true;
             }
             if a[12] == 1 && (l < r && r - l > 9) && token_bytes(&s, l, b"match x0_")
-                && token_bytes(&s, letters(&s, l + 6), b" with | some ") { return ground_walk(&s, 18, __rank - 4, l, r, env, caller, 0, 0, 0, &mut a); }
-            if token_bytes(&s, l, b"match (some ") { return ground_walk(&s, 18, __rank - 4, l, r, env, caller, 0, 0, 0, &mut a); }
+                && token_bytes(&s, letters(&s, l + 6), b" with | some ") { return ground_walk(&s, &mut pairs, 18, __rank - 4, l, r, env, caller, 0, 0, 0, &mut a); }
+            if token_bytes(&s, l, b"match (some ") { return ground_walk(&s, &mut pairs, 18, __rank - 4, l, r, env, caller, 0, 0, 0, &mut a); }
             if bytes_equal(&s[l..r], b"True") { return ground_prop(&mut a, at, true); }
             if bytes_equal(&s[l..r], b"False") { return ground_prop(&mut a, at, false); }
-            if token_bytes(&s, l, b"@dite Prop ") { return ground_walk(&s, 16, __rank - 4, l, r, env, caller, 0, 0, 0, &mut a); }
-            if u_symbol(&s, l, 136, 128) && token_bytes(&s, l + 3, b" b") { return ground_walk(&s, 17, __rank - 4, l, r, env, caller, 0, 0, 0, &mut a); }
+            if token_bytes(&s, l, b"@dite Prop ") { return ground_walk(&s, &mut pairs, 16, __rank - 4, l, r, env, caller, 0, 0, 0, &mut a); }
+            if u_symbol(&s, l, 136, 128) && token_bytes(&s, l + 3, b" b") { return ground_walk(&s, &mut pairs, 17, __rank - 4, l, r, env, caller, 0, 0, 0, &mut a); }
         }
         if a[9] == 1 {
-            if token_bytes(&s, l, b"match ") { return ground_walk(&s, 10, __rank - 4, l, r, env, caller, 0, 0, 0, &mut a); }
+            if token_bytes(&s, l, b"match ") { return ground_walk(&s, &mut pairs, 10, __rank - 4, l, r, env, caller, 0, 0, 0, &mut a); }
             if bytes_equal(&s[l..r], b"true") { return ground_scalar(&mut a, at, 7, 1); }
             if bytes_equal(&s[l..r], b"false") { return ground_scalar(&mut a, at, 7, 0); }
-            if (l < r && r - l > 2) && s[l] == 194 && s[l + 1] == 172 && balanced(&s, l + 2) == r {
-                if !ground_walk(&s, 0, __rank - 5, l + 2, r, env, caller, 0, 0, 0, &mut a) || a[at + 1] != 5 { return false; }
+            if (l < r && r - l > 2) && s[l] == 194 && s[l + 1] == 172 && ground_pair(&s, &mut pairs, l + 2) == r {
+                if !ground_walk(&s, &mut pairs, 0, __rank - 5, l + 2, r, env, caller, 0, 0, 0, &mut a) || a[at + 1] != 5 { return false; }
                 let negative: bool = a[at + 2] == 0;
                 return ground_prop(&mut a, at, negative);
             }
-            if u_symbol(&s, l, 136, 128) && token_bytes(&s, l + 3, b" b") { return ground_walk(&s, 11, __rank - 4, l, r, env, caller, 0, 0, 0, &mut a); }
+            if u_symbol(&s, l, 136, 128) && token_bytes(&s, l + 3, b" b") { return ground_walk(&s, &mut pairs, 11, __rank - 4, l, r, env, caller, 0, 0, 0, &mut a); }
         }
-        if token_bytes(&s, l, b"if ") { return ground_walk(&s, 8, __rank - 4, l, r, env, caller, 0, 0, 0, &mut a); }
-        if token_bytes(&s, l, b"let ") { return ground_walk(&s, 7, __rank - 4, l, r, env, caller, 0, 0, 0, &mut a); }
-        if u_symbol(&s, l, 136, 128) { return ground_walk(&s, 4, __rank - 4, l, r, env, caller, 0, 0, 0, &mut a); }
-        let mut end: usize = ground_argument(&s, l);
-        if end > r && s[l] == 40 && balanced(&s, l) == r { end = r; }
+        if token_bytes(&s, l, b"if ") { return ground_walk(&s, &mut pairs, 8, __rank - 4, l, r, env, caller, 0, 0, 0, &mut a); }
+        if token_bytes(&s, l, b"let ") { return ground_walk(&s, &mut pairs, 7, __rank - 4, l, r, env, caller, 0, 0, 0, &mut a); }
+        if u_symbol(&s, l, 136, 128) { return ground_walk(&s, &mut pairs, 4, __rank - 4, l, r, env, caller, 0, 0, 0, &mut a); }
+        let mut end: usize = ground_indexed(&s, &mut pairs, l);
+        if end > r && s[l] == 40 && ground_pair(&s, &mut pairs, l) == r { end = r; }
         if end <= l || end > r { return false; }
         if a[15] == 3 && end < r && token_bytes(&s, l, b"((0 : Int) - ") && token_bytes(&s, end, b" % ") {
-            return ground_walk(&s, 22, __rank - 4, l, end, r, env, caller, 0, 0, &mut a);
+            return ground_walk(&s, &mut pairs, 22, __rank - 4, l, end, r, env, caller, 0, 0, &mut a);
         }
         if end < r && binary_kind(&s, end) != 0 {
             if end >= r || r - end <= 3 { return false; }
@@ -8284,11 +8313,11 @@ fn ground_walk(s: &[u8], __route: usize, __rank: usize,
                 if next >= r || r - next <= 2 { return false; }
                 next += 2;
             }
-            if next >= r || ground_argument(&s, next) != r || !ground_walk(&s, 0, __rank - 5, l, end, env, caller, 0, 0, 0, &mut a) { return false; }
+            if next >= r || ground_indexed(&s, &mut pairs, next) != r || !ground_walk(&s, &mut pairs, 0, __rank - 5, l, end, env, caller, 0, 0, 0, &mut a) { return false; }
             // In a closed contextual statement only a computed left
             // proposition can discharge the right operand. Its entire
             // canonical parenthesized term must be present in the source.
-            if (a[15] == 2 || a[15] == 3) && a[at+1] == 5 && balanced(&s, next) == r {
+            if (a[15] == 2 || a[15] == 3) && a[at+1] == 5 && ground_pair(&s, &mut pairs, next) == r {
                 let yes = a[at+2] == 1;
                 if !yes && u_symbol(&s, end+1, 136, 167) || yes && u_symbol(&s, end+1, 136, 168)
                     || !yes && u_symbol(&s, end+1, 134, 146) {
@@ -8299,9 +8328,9 @@ fn ground_walk(s: &[u8], __route: usize, __rank: usize,
             // Inside a checked definition a false conjunct suffices,
             // even when the other side would read outside the domain.
             if a[15] == 1 && caller < a[2] as usize && a[at + 1] == 5 && a[at + 2] == 0
-                && u_symbol(&s, end + 1, 136, 167) && balanced(&s, next) == r { return true; }
+                && u_symbol(&s, end + 1, 136, 167) && ground_pair(&s, &mut pairs, next) == r { return true; }
             let right: usize = a[0] as usize;
-            if !ground_walk(&s, 0, __rank - 5, next, r, env, caller, 0, 0, 0, &mut a) { return false; }
+            if !ground_walk(&s, &mut pairs, 0, __rank - 5, next, r, env, caller, 0, 0, 0, &mut a) { return false; }
             if a[9] == 1 { return wide_operation(&s, end, &mut a, at, right); }
             return ground_binary(&s, end, &mut a, at, right);
         }
@@ -8310,7 +8339,7 @@ fn ground_walk(s: &[u8], __route: usize, __rank: usize,
             if token_bytes(&s, module, b".sf_") {
                 let fun: usize = letters(&s, module + 1);
                 if (fun < r && r - fun > 3) && token_bytes(&s, fun, b".f_") && letters(&s, fun + 1) == r {
-                    return ground_walk(&s, 6, __rank - 3, l, fun, fun, env, caller, 0, 0, &mut a)
+                    return ground_walk(&s, &mut pairs, 6, __rank - 3, l, fun, fun, env, caller, 0, 0, &mut a)
                         && ground_field(&s, &mut a, at, &s[fun + 1..r]);
                 }
             }
@@ -8318,30 +8347,30 @@ fn ground_walk(s: &[u8], __route: usize, __rank: usize,
         if a[9] == 1 && end == r && token_bytes(&s, l, b"MakotoPkg.m_") && token_bytes(&s, letters(&s, l + 10), b".T_") {
             return wide_tag(&s, l, r, &mut a);
         }
-        if token_bytes(&s, l, b"MakotoPkg.m_") { return ground_walk(&s, 6, __rank - 3, l, end, r, env, caller, 0, 0, &mut a); }
-        if end < r { return ground_walk(&s, 1, __rank - 3, l, end, r, env, caller, 0, 0, &mut a); }
+        if token_bytes(&s, l, b"MakotoPkg.m_") { return ground_walk(&s, &mut pairs, 6, __rank - 3, l, end, r, env, caller, 0, 0, &mut a); }
+        if end < r { return ground_walk(&s, &mut pairs, 1, __rank - 3, l, end, r, env, caller, 0, 0, &mut a); }
         if s[l] == 40 {
-            let group: usize = balanced(&s, l);
+            let group: usize = ground_pair(&s, &mut pairs, l);
             if group < r {
-                return group > l && token_bytes(&s, group, b".f_") && ground_walk(&s, 0, __rank - 5, l, group, env, caller, 0, 0, 0, &mut a)
+                return group > l && token_bytes(&s, group, b".f_") && ground_walk(&s, &mut pairs, 0, __rank - 5, l, group, env, caller, 0, 0, 0, &mut a)
                     && ground_field(&s, &mut a, at, &s[group + 1..r]);
             }
-            if token_bytes(&s, l, b"([") { return ground_walk(&s, 2, __rank - 4, l, r, env, caller, 0, 0, 0, &mut a); }
-            if token_bytes(&s, l, b"({ ") { return ground_walk(&s, 3, __rank - 4, l, r, env, caller, 0, 0, 0, &mut a); }
+            if token_bytes(&s, l, b"([") { return ground_walk(&s, &mut pairs, 2, __rank - 4, l, r, env, caller, 0, 0, 0, &mut a); }
+            if token_bytes(&s, l, b"({ ") { return ground_walk(&s, &mut pairs, 3, __rank - 4, l, r, env, caller, 0, 0, 0, &mut a); }
             if literal(&s, l, r) {
                 if bytes_equal(&s[l..r], b"(18446744073709551616 : Int)") { return ground_scalar(&mut a, at, 4, 0); }
                 let mut number: [u64; 2] = [0; 2];
                 if !typed_magnitude(&s, l, r, &mut number) || number[1] != 0 { return false; }
                 return ground_scalar(&mut a, at, 1, number[0]);
             }
-            return ground_walk(&s, 0, __rank - 5, l + 1, r - 1, env, caller, 0, 0, 0, &mut a);
+            return ground_walk(&s, &mut pairs, 0, __rank - 5, l + 1, r - 1, env, caller, 0, 0, 0, &mut a);
         }
         let name: usize = letters(&s, l);
         if name <= l || name > r { return false; }
         if env == 0 {
             if caller != a[2] as usize || a[8] >= 32 { return false; }
             a[8] = a[8] + 1;
-            if !ground_walk(&s, 9, __rank - 1, l, name, 0, 0, 0, 0, 0, &mut a) { return false; }
+            if !ground_walk(&s, &mut pairs, 9, __rank - 1, l, name, 0, 0, 0, 0, 0, &mut a) { return false; }
             if a[8] == 0 { return false; }
             a[8] = a[8] - 1;
         } else {
@@ -8366,7 +8395,7 @@ fn ground_walk(s: &[u8], __route: usize, __rank: usize,
         if a[10] == 1 && caller == a[2] as usize && env == 0 && bytes_equal(&s[l..end], b"Makoto.Seq.len")
             && (end < r && r - end > 1) && s[end] == 32 {
             let size: usize = output_length(&s, end + 1, r, &a);
-            if size != 0 { return ground_walk(&s, 12, __rank - 1, size, 0, 0, 0, 0, 0, 0, &mut a); }
+            if size != 0 { return ground_walk(&s, &mut pairs, 12, __rank - 1, size, 0, 0, 0, 0, 0, 0, &mut a); }
         }
         let mut code: usize = 0;
         let mut count: u64 = 0;
@@ -8393,8 +8422,8 @@ fn ground_walk(s: &[u8], __route: usize, __rank: usize,
             decreases r - p
         {
             if args >= 3 || s[p] != 32 { return false; }
-            let last: usize = ground_argument(&s, p + 1);
-            if last <= p + 1 || last > r || !ground_walk(&s, 0, __rank - 2, p + 1, last, env, caller, 0, 0, 0, &mut a) { return false; }
+            let last: usize = ground_indexed(&s, &mut pairs, p + 1);
+            if last <= p + 1 || last > r || !ground_walk(&s, &mut pairs, 0, __rank - 2, p + 1, last, env, caller, 0, 0, 0, &mut a) { return false; }
             args += 1;
             if args == 1 { two = a[0] as usize; }
             if args == 2 { three = a[0] as usize; }
@@ -8504,7 +8533,7 @@ fn ground_walk(s: &[u8], __route: usize, __rank: usize,
             let next: usize = ground_separator(&s, p, stop, b", ");
             let value: usize = a[0] as usize;
             if value > 49152 { return false; }
-            if next <= p || value < at || value - at >= 1026 || !ground_walk(&s, 0, __rank - 1, p, next, env, caller, 0, 0, 0, &mut a) || a[value + 1] != 1 { return false; }
+            if next <= p || value < at || value - at >= 1026 || !ground_walk(&s, &mut pairs, 0, __rank - 1, p, next, env, caller, 0, 0, 0, &mut a) || a[value + 1] != 1 { return false; }
             a[value] = a[value + 2];
             a[0] = (value + 1) as u64;
             if next == stop { p = stop; } else {
@@ -8569,7 +8598,7 @@ fn ground_walk(s: &[u8], __route: usize, __rank: usize,
             a[here + 1] = name as u64;
             a[0] = (here + 2) as u64;
             let next: usize = ground_separator(&s, end + 4, stop, b", ");
-            if next <= end + 4 || !ground_walk(&s, 0, __rank - 1, end + 4, next, env, caller, 0, 0, 0, &mut a)
+            if next <= end + 4 || !ground_walk(&s, &mut pairs, 0, __rank - 1, end + 4, next, env, caller, 0, 0, 0, &mut a)
                 || !ground_sorted(&s, name + 3, line, &a, here + 2) { return false; }
             f = line + 1;
             if next == stop { p = stop; } else {
@@ -8610,10 +8639,10 @@ fn ground_walk(s: &[u8], __route: usize, __rank: usize,
             || !power_match(&s[l..r], &template, &s[start..last], &s[l + 44..width], &s[cap..r - 3], b"") { return false; }
         let at: usize = a[0] as usize;
         if at > 49152 { return false; }
-        if !ground_walk(&s, 0, __rank - 1, l + 44, width, env, caller, 0, 0, 0, &mut a) || a[at + 1] != 1 { return false; }
+        if !ground_walk(&s, &mut pairs, 0, __rank - 1, l + 44, width, env, caller, 0, 0, 0, &mut a) || a[at + 1] != 1 { return false; }
         let n: u64 = a[at + 2];
         a[0] = at as u64;
-        if !ground_walk(&s, 0, __rank - 1, start, last, env, caller, 0, 0, 0, &mut a) || a[at + 1] != 2 || a[at] < 2 || a[at] - 2 != n { return false; }
+        if !ground_walk(&s, &mut pairs, 0, __rank - 1, start, last, env, caller, 0, 0, 0, &mut a) || a[at + 1] != 2 || a[at] < 2 || a[at] - 2 != n { return false; }
         let mut i: usize = 0;
         while i < n as usize
             decreases n as usize - i
@@ -8645,14 +8674,14 @@ fn ground_walk(s: &[u8], __route: usize, __rank: usize,
             group += sort - ty + 1;
         }
         if group >= end { return false; }
-        let gate: usize = balanced(&s, group);
+        let gate: usize = ground_pair(&s, &mut pairs, group);
         if gate <= group || !token_bytes(&s, gate, b" (Classical.propDecidable _) (fun g0 => ") { return false; }
         if !token_bytes(&s, gate + 40, b"if c1 : ") && !(a[12] == 1 && token_bytes(&s, gate + 40, b"@dite Prop ")) { return false; }
         let yes: usize = gate + 40;
-        let close: usize = balanced(&s, yes - 11);
+        let close: usize = ground_pair(&s, &mut pairs, yes - 11);
         if close <= yes || !token_bytes(&s, close, b" (fun g0 => ") { return false; }
         let outside: usize = close + 12;
-        if outside >= end || ground_argument(&s, outside) != end - 1 || s[end - 1] != 41 { return false; }
+        if outside >= end || ground_indexed(&s, &mut pairs, outside) != end - 1 || s[end - 1] != 41 { return false; }
         if !token_bytes(&s, end, b"\ntermination_by (") { return false; }
         let expr: usize = end + 17;
         let limit: usize = call_term(&s, expr);
@@ -8662,18 +8691,18 @@ fn ground_walk(s: &[u8], __route: usize, __rank: usize,
         if n == 18446744073709551615 || previous != 0 && n >= ground_measure(&s, expr, limit, previous, &a) { return false; }
         let at: usize = a[0] as usize;
         if at > 49152 { return false; }
-        if !ground_walk(&s, 0, __rank - 1, outside, end - 1, 0, f, 0, 0, 0, &mut a)
+        if !ground_walk(&s, &mut pairs, 0, __rank - 1, outside, end - 1, 0, f, 0, 0, 0, &mut a)
             || !ground_sorted(&s, ty, sort, &a, at) { return false; }
         a[0] = at as u64;
-        if !ground_walk(&s, 0, __rank - 1, group, gate, env, f, 0, 0, 0, &mut a) || a[at + 1] != 5 { return false; }
+        if !ground_walk(&s, &mut pairs, 0, __rank - 1, group, gate, env, f, 0, 0, 0, &mut a) || a[at + 1] != 5 { return false; }
         if a[at + 2] != 1 {
             // Re-evaluate the exact declared outside value, only for evaluated arguments.
             if a[12] != 1 || a[3] != a[2] && a[13] != 1 { return false; }
             a[0] = at as u64;
-            return ground_walk(&s, 0, __rank - 1, outside, end - 1, 0, f, 0, 0, 0, &mut a);
+            return ground_walk(&s, &mut pairs, 0, __rank - 1, outside, end - 1, 0, f, 0, 0, 0, &mut a);
         }
         a[0] = at as u64;
-        return ground_walk(&s, 0, __rank - 1, yes, close - 1, env, f, 0, 0, 0, &mut a);
+        return ground_walk(&s, &mut pairs, 0, __rank - 1, yes, close - 1, env, f, 0, 0, 0, &mut a);
     }
     // ground_call
     if __route == 6 {
@@ -8697,13 +8726,13 @@ fn ground_walk(s: &[u8], __route: usize, __rank: usize,
         {
             if p >= r || r - p <= 1 || s[p] != 32 || !token_bytes(&s, form, b" (x0_") { return false; }
             let stop: usize = letters(&s, form + 2);
-            let last: usize = balanced(&s, form + 1);
+            let last: usize = ground_pair(&s, &mut pairs, form + 1);
             let value: usize = a[0] as usize;
             if value > 49152 { return false; }
-            let next: usize = ground_argument(&s, p + 1);
+            let next: usize = ground_indexed(&s, &mut pairs, p + 1);
             if stop <= form + 5 || last <= stop || last - stop <= 4 || last >= domain_end || !token_bytes(&s, stop, b" : ") || next <= p + 1 || next > r
                 || !ground_bind(&s, bound, form + 2, stop, &mut a)
-                || !ground_walk(&s, 0, __rank - 2, p + 1, next, env, caller, 0, 0, 0, &mut a)
+                || !ground_walk(&s, &mut pairs, 0, __rank - 2, p + 1, next, env, caller, 0, 0, 0, &mut a)
                 || !ground_sorted(&s, stop + 3, last - 1, &a, value + 3) { return false; }
             p = next;
             form = last;
@@ -8734,15 +8763,15 @@ fn ground_walk(s: &[u8], __route: usize, __rank: usize,
                 if env == 0 { return false; }
                 previous = env;
             }
-            if !ground_walk(&s, 5, __rank - 1, start, end, bound, previous, f, ty, sort, &mut a) { return false; }
+            if !ground_walk(&s, &mut pairs, 5, __rank - 1, start, end, bound, previous, f, ty, sort, &mut a) { return false; }
         } else if a[11] == 1 && token_bytes(&s, start, b"if g0 : ") {
             let mut prior: usize = 0;
             if caller == f {
                 if env == 0 { return false; }
                 prior = env;
             }
-            if !bytes_equal(&s[ty..sort], b"Int") || !ground_walk(&s, 15, __rank - 1, start, end, bound, prior, f, 0, 0, &mut a) { return false; }
-        } else if caller == f || !token_bytes(&s, end, b"\n\n") || !ground_walk(&s, 0, __rank - 2, start, end, bound, f, 0, 0, 0, &mut a) { return false; }
+            if !bytes_equal(&s[ty..sort], b"Int") || !ground_walk(&s, &mut pairs, 15, __rank - 1, start, end, bound, prior, f, 0, 0, &mut a) { return false; }
+        } else if caller == f || !token_bytes(&s, end, b"\n\n") || !ground_walk(&s, &mut pairs, 0, __rank - 2, start, end, bound, f, 0, 0, 0, &mut a) { return false; }
         if a[7] == 0 { return false; }
         a[7] = a[7] - 1;
         if !ground_sorted(&s, ty, sort, &a, args) || cache && !ground_save(&mut a, f, at, args) { return false; }
@@ -8772,7 +8801,7 @@ fn ground_walk(s: &[u8], __route: usize, __rank: usize,
             let here: usize = a[0] as usize;
             if here > 49152 { return false; }
             if next <= sort + 4 || next >= r || r - next <= 2 || !ground_bind(&s, bound, p + 4, end, &mut a)
-                || !ground_walk(&s, 0, __rank - 1, sort + 4, next, bound, caller, 0, 0, 0, &mut a)
+                || !ground_walk(&s, &mut pairs, 0, __rank - 1, sort + 4, next, bound, caller, 0, 0, 0, &mut a)
                 || !ground_sorted(&s, end + 3, sort, &a, here + 3) { return false; }
             bound = here;
             if next > s.len() || s.len() - next < 2 { return false; }
@@ -8780,7 +8809,7 @@ fn ground_walk(s: &[u8], __route: usize, __rank: usize,
         }
         let result_at: usize = a[0] as usize;
         if result_at > 49152 { return false; }
-        return ground_walk(&s, 0, __rank - 1, p, r, bound, caller, 0, 0, 0, &mut a) && ground_finish(&mut a, at, result_at);
+        return ground_walk(&s, &mut pairs, 0, __rank - 1, p, r, bound, caller, 0, 0, 0, &mut a) && ground_finish(&mut a, at, result_at);
     }
     // ground_conditional
     if __route == 8 {
@@ -8799,16 +8828,16 @@ fn ground_walk(s: &[u8], __route: usize, __rank: usize,
         }
         let then_at: usize = ground_separator(&s, test, r, b" then ");
         if then_at <= test || then_at >= r || r - then_at <= 6 { return false; }
-        let else_at: usize = ground_argument(&s, then_at + 6);
+        let else_at: usize = ground_indexed(&s, &mut pairs, then_at + 6);
         if else_at <= then_at + 6 || else_at >= r || r - else_at <= 6 || !token_bytes(&s, else_at, b" else ")
-            || ground_argument(&s, else_at + 6) != r { return false; }
+            || ground_indexed(&s, &mut pairs, else_at + 6) != r { return false; }
         let at: usize = a[0] as usize;
         if at > 49152 { return false; }
-        if !ground_walk(&s, 0, __rank - 1, test, then_at, env, caller, 0, 0, 0, &mut a) || a[at + 1] != 5 { return false; }
+        if !ground_walk(&s, &mut pairs, 0, __rank - 1, test, then_at, env, caller, 0, 0, 0, &mut a) || a[at + 1] != 5 { return false; }
         let truth: bool = a[at + 2] == 1;
         a[0] = at as u64;
-        if truth { return ground_walk(&s, 0, __rank - 1, then_at + 6, else_at, env, caller, 0, 0, 0, &mut a); }
-        return ground_walk(&s, 0, __rank - 1, else_at + 6, r, env, caller, 0, 0, 0, &mut a);
+        if truth { return ground_walk(&s, &mut pairs, 0, __rank - 1, then_at + 6, else_at, env, caller, 0, 0, 0, &mut a); }
+        return ground_walk(&s, &mut pairs, 0, __rank - 1, else_at + 6, r, env, caller, 0, 0, 0, &mut a);
     }
     // ground_input
     if __route == 9 {
@@ -8828,23 +8857,23 @@ fn ground_walk(s: &[u8], __route: usize, __rank: usize,
         let head = base + header;
         if r - l >= s.len() - head || s.len() - head - (r - l) < 4 { return false; }
         let ty = head + (r - l) + 4;
-        let end: usize = balanced(&s, base + header);
+        let end: usize = ground_pair(&s, &mut pairs, base + header);
         if end <= ty || !token_bytes(&s, ty - 3, b" : ") { return false; }
         let mut p: usize = first;
         while p < goal
             decreases goal - p
         {
-            let last: usize = balanced(&s, p);
+            let last: usize = ground_pair(&s, &mut pairs, p);
             let start_label = letters(&s, p + 1);
             if last <= start_label || last - start_label <= 4 || last > goal || goal - last < 7 { return false; }
             let start = start_label + 3;
             if r - l > 18446744073709551615 - start { return false; }
             let eq: usize = start + (r - l);
             if eq < last && last - eq > 4 && token_bytes(&s, start, &s[l..r]) && token_bytes(&s, eq, b" = ")
-                && ground_argument(&s, eq + 3) == last - 1 {
+                && ground_indexed(&s, &mut pairs, eq + 3) == last - 1 {
                 let at: usize = a[0] as usize;
                 if at > 49152 { return false; }
-                return ground_walk(&s, 0, __rank - 4, eq + 3, last - 1, 0, base, 0, 0, 0, &mut a) && ground_sorted(&s, ty, end - 1, &a, at);
+                return ground_walk(&s, &mut pairs, 0, __rank - 4, eq + 3, last - 1, 0, base, 0, 0, 0, &mut a) && ground_sorted(&s, ty, end - 1, &a, at);
             }
             p = last + 7;
         }
@@ -8859,9 +8888,9 @@ fn ground_walk(s: &[u8], __route: usize, __rank: usize,
             a[0] = (none + 4) as u64;
             return true;
         }
-        if a[15] == 3 && token_bytes(&s, ty, b"MakotoPkg.m_") { return ground_walk(&s, 23, __rank - 3, l, r, ty, end - 1, 0, 0, 0, &mut a); }
-        if (a[15] == 1 || a[15] == 3) && bytes_equal(&s[ty..end - 1], b"Bool") { return ground_walk(&s, 21, __rank - 3, l, r, 0, 0, 0, 0, 0, &mut a); }
-        if a[10] == 1 { return ground_walk(&s, 14, __rank - 1, l, r, ty, end - 1, 0, 0, 0, &mut a); }
+        if a[15] == 3 && token_bytes(&s, ty, b"MakotoPkg.m_") { return ground_walk(&s, &mut pairs, 23, __rank - 3, l, r, ty, end - 1, 0, 0, 0, &mut a); }
+        if (a[15] == 1 || a[15] == 3) && bytes_equal(&s[ty..end - 1], b"Bool") { return ground_walk(&s, &mut pairs, 21, __rank - 3, l, r, 0, 0, 0, 0, 0, &mut a); }
+        if a[10] == 1 { return ground_walk(&s, &mut pairs, 14, __rank - 1, l, r, ty, end - 1, 0, 0, 0, &mut a); }
         return false;
     }
     // wide_choice
@@ -8875,20 +8904,20 @@ fn ground_walk(s: &[u8], __route: usize, __rank: usize,
         let at: usize = a[0] as usize;
         if at > 49152 { return false; }
         if r - l <= 6 { return false; }
-        let end: usize = ground_argument(&s, l + 6);
+        let end: usize = ground_indexed(&s, &mut pairs, l + 6);
         if end <= l + 6 || end >= r || r - end <= 8 || !token_bytes(&s, end, b" with | ")
-            || !ground_walk(&s, 0, __rank - 1, l + 6, end, env, caller, 0, 0, 0, &mut a) || a[at + 1] != 6 { return false; }
+            || !ground_walk(&s, &mut pairs, 0, __rank - 1, l + 6, end, env, caller, 0, 0, 0, &mut a) || a[at + 1] != 6 { return false; }
         let variant: usize = a[at + 4] as usize;
         let name: usize = a[at + 2] as usize;
         let first: usize = end + 8;
-        let last: usize = ground_argument(&s, first);
+        let last: usize = ground_indexed(&s, &mut pairs, first);
         if last <= first || last >= r || r - last <= 4 || !token_bytes(&s, last, b" => ") { return false; }
         let array: bool = token_bytes(&s, last + 4, b"([");
         let mut spans: [u64; 3] = [0; 3];
         if !checked_arms(&s, first, r, a[at + 6] as usize, &s, name, variant, a[at + 5] as usize, array, &mut spans)
             || spans[2] != r as u64 { return false; }
         a[0] = at as u64;
-        return ground_walk(&s, 0, __rank - 1, spans[0] as usize, spans[1] as usize, env, caller, 0, 0, 0, &mut a);
+        return ground_walk(&s, &mut pairs, 0, __rank - 1, spans[0] as usize, spans[1] as usize, env, caller, 0, 0, 0, &mut a);
     }
     // wide_interval
     if __route == 11 {
@@ -8910,13 +8939,13 @@ fn ground_walk(s: &[u8], __route: usize, __rank: usize,
             || !out_text(&mut prefix, b") & (") || !append_bytes(&mut prefix, &s[name..end])
             || !append_bytes(&mut prefix, b" < ") || !token_bytes(&s, end, &prefix) { return false; }
         let upper: usize = end + prefix.len();
-        let stop: usize = ground_argument(&s, upper);
+        let stop: usize = ground_indexed(&s, &mut pairs, upper);
         let mut arrow: Vec<u8> = vec_new();
         if stop <= upper || !out_text(&mut arrow, b")) ; ") || !token_bytes(&s, stop, &arrow) { return false; }
         let body: usize = stop + arrow.len();
         let at: usize = a[0] as usize;
         if at > 49152 { return false; }
-        if body >= r || balanced(&s, body) != r || !ground_walk(&s, 0, __rank - 1, upper, stop, env, caller, 0, 0, 0, &mut a)
+        if body >= r || ground_pair(&s, &mut pairs, body) != r || !ground_walk(&s, &mut pairs, 0, __rank - 1, upper, stop, env, caller, 0, 0, 0, &mut a)
             || a[at + 1] != 1 || a[at + 2] == 0 || a[at + 2] > 128 { return false; }
         let count: u64 = a[at + 2];
         let mut i: u64 = 0;
@@ -8926,7 +8955,7 @@ fn ground_walk(s: &[u8], __route: usize, __rank: usize,
         {
             a[0] = at as u64;
             if !ground_bind(&s, env, name, end, &mut a) || !ground_scalar(&mut a, at + 3, 1, i)
-                || !ground_walk(&s, 0, __rank - 1, body, r, at, caller, 0, 0, 0, &mut a) || a[at + 7] != 5 { return false; }
+                || !ground_walk(&s, &mut pairs, 0, __rank - 1, body, r, at, caller, 0, 0, 0, &mut a) || a[at + 7] != 5 { return false; }
             if a[at + 8] != 1 { truth = false; }
             i += 1;
         }
@@ -8941,7 +8970,7 @@ fn ground_walk(s: &[u8], __route: usize, __rank: usize,
         if at > 49152 { return false; }
         let caller: usize = a[2] as usize;
         a[8] = a[8] + 1;
-        if !ground_walk(&s, 0, __rank - 1, rhs, ground_argument(&s, rhs), 0, caller, 0, 0, 0, &mut a) { return false; }
+        if !ground_walk(&s, &mut pairs, 0, __rank - 1, rhs, ground_argument(&s, rhs), 0, caller, 0, 0, 0, &mut a) { return false; }
         if a[8] == 0 { return false; }
         a[8] = a[8] - 1;
         return a[at + 1] == 1;
@@ -8960,18 +8989,18 @@ fn ground_walk(s: &[u8], __route: usize, __rank: usize,
         if f == 0 || !token_bytes(&s, f, b" (x0_") { return false; }
         let ctx: usize = f + 2;
         let ctx_end: usize = letters(&s, ctx);
-        let limit: usize = balanced(&s, f + 1);
+        let limit: usize = ground_pair(&s, &mut pairs, f + 1);
         if ctx_end <= ctx + 3 || limit <= ctx_end || limit - ctx_end <= 4 || !token_bytes(&s, ctx_end, b" : ") || !token_bytes(&s, limit, b" (x0_") { return false; }
         let dst: usize = limit + 2;
         let dst_end: usize = letters(&s, dst);
         if dst_end <= dst + 3 || bytes_equal(&s[ctx..ctx_end], &s[dst..dst_end])
             || !token_bytes(&s, dst_end, b" : List Int) : Prop :=\n  (") { return false; }
         let body: usize = dst_end + 25;
-        let left: usize = balanced(&s, body);
+        let left: usize = ground_pair(&s, &mut pairs, body);
         if left >= s.len() || s.len() - left <= 17 { return false; }
         if left <= body || !u_symbol(&s, left + 1, 136, 167) || s[left] != 32 || !token_bytes(&s, left + 4, b" (") { return false; }
         let univ: usize = left + 5;
-        let end: usize = balanced(&s, univ);
+        let end: usize = ground_pair(&s, &mut pairs, univ);
         if end <= univ + 12 || end > a[2] as usize || a[2] as usize - end < 2 || !token_bytes(&s, end, b"\n\n") || end - body > 8192 { return false; }
         let var: usize = univ + 5;
         let name: usize = letters(&s, var);
@@ -8980,21 +9009,21 @@ fn ground_walk(s: &[u8], __route: usize, __rank: usize,
         while eq < end && !token_bytes(&s, eq, b" = ")
             decreases end - eq
         { eq += 1; }
-        if eq >= end || end - eq <= 5 || ground_argument(&s, eq + 3) != end - 2 { return false; }
+        if eq >= end || end - eq <= 5 || ground_indexed(&s, &mut pairs, eq + 3) != end - 2 { return false; }
         let mut template: Vec<u8> = vec_new();
         if !out_text(&mut template, b"^ %0 : Int, (((0 : Int) $ %0) & (%0 < (Makoto.Seq.len %1))) ; ((Makoto.Seq.get %1 %0) = %2)")
             || !power_match(&s[univ + 1..end - 1], &template, &s[var..name], &s[dst..dst_end], &s[eq + 3..end - 2], b"") { return false; }
         let base: usize = a[2] as usize;
         let at: usize = a[0] as usize;
         if at > 49152 { return false; }
-        if !ground_walk(&s, 12, __rank - 1, size, 0, 0, 0, 0, 0, 0, &mut a) || a[at + 2] == 0 || a[at + 2] > 128 { return false; }
+        if !ground_walk(&s, &mut pairs, 12, __rank - 1, size, 0, 0, 0, 0, 0, 0, &mut a) || a[at + 2] == 0 || a[at + 2] > 128 { return false; }
         let n: usize = a[at + 2] as usize;
         if !ground_space(&a, n + 3) { return false; }
         a[at] = (n + 2) as u64;
         a[at + 1] = 2;
         let env: usize = at + n + 2;
         a[0] = env as u64;
-        if !ground_bind(&s, 0, ctx, ctx_end, &mut a) || !ground_walk(&s, 0, __rank - 2, actual, stop, 0, base, 0, 0, 0, &mut a)
+        if !ground_bind(&s, 0, ctx, ctx_end, &mut a) || !ground_walk(&s, &mut pairs, 0, __rank - 2, actual, stop, 0, base, 0, 0, 0, &mut a)
             || !ground_sorted(&s, ctx_end + 3, limit - 1, &a, env + 3) { return false; }
         let index: usize = a[0] as usize;
         if index > 49152 { return false; }
@@ -9004,7 +9033,7 @@ fn ground_walk(s: &[u8], __route: usize, __rank: usize,
         {
             a[0] = index as u64;
             if !ground_bind(&s, env, var, name, &mut a) || !ground_scalar(&mut a, index + 3, 1, i as u64)
-                || !ground_walk(&s, 0, __rank - 2, eq + 3, end - 2, index, f, 0, 0, 0, &mut a) || a[index + 7] != 1 { return false; }
+                || !ground_walk(&s, &mut pairs, 0, __rank - 2, eq + 3, end - 2, index, f, 0, 0, 0, &mut a) || a[index + 7] != 1 { return false; }
             a[at + 2 + i] = a[index + 8];
             i += 1;
         }
@@ -9031,17 +9060,17 @@ fn ground_walk(s: &[u8], __route: usize, __rank: usize,
         while p < goal
             decreases goal - p
         {
-            let end: usize = balanced(&s, p);
+            let end: usize = ground_pair(&s, &mut pairs, p);
             let start_label = letters(&s, p + 1);
             if end <= start_label || end - start_label <= 4 || end > goal || goal - end < 7 { return false; }
             let start = start_label + 3;
-            let guard: usize = balanced(&s, start);
-            if guard > start && guard < end && end - guard > 6 && s[guard] == 32 && s[guard + 4] == 32 && balanced(&s, guard + 5) == end - 1 {
+            let guard: usize = ground_pair(&s, &mut pairs, start);
+            if guard > start && guard < end && end - guard > 6 && s[guard] == 32 && s[guard + 4] == 32 && ground_pair(&s, &mut pairs, guard + 5) == end - 1 {
                 let first: usize = guard + 6;
                 let last: usize = end - 2;
                 if u_symbol(&s, guard + 1, 134, 148) && bytes_equal(&s[ty..sort], b"Bool") && start < guard && guard - start >= 9 && r - l == guard - start - 9
                     && token_bytes(&s, start + 1, &s[l..r]) && token_bytes(&s, guard - 8, b" = true)") {
-                    if !ground_walk(&s, 0, __rank - 3, first - 1, end - 1, 0, base, 0, 0, 0, &mut a) || a[at + 1] != 5 { return false; }
+                    if !ground_walk(&s, &mut pairs, 0, __rank - 3, first - 1, end - 1, 0, base, 0, 0, 0, &mut a) || a[at + 1] != 5 { return false; }
                     a[at + 1] = 7;
                     return true;
                 }
@@ -9049,25 +9078,25 @@ fn ground_walk(s: &[u8], __route: usize, __rank: usize,
                     if r - l > 18446744073709551615 - first { return false; }
                     let eq: usize = first + (r - l);
                     let assign: bool = eq < last && last - eq > 3 && token_bytes(&s, first, &s[l..r]) && token_bytes(&s, eq, b" = ")
-                        && ground_argument(&s, eq + 3) == last;
+                        && ground_indexed(&s, &mut pairs, eq + 3) == last;
                     let name: usize = call_term(&s, first);
                     if name >= s.len() { return false; }
-                    let stop: usize = ground_argument(&s, name + 1);
+                    let stop: usize = ground_indexed(&s, &mut pairs, name + 1);
                     let predicate: bool = bytes_equal(&s[ty..sort], b"List Int") && token_bytes(&s, first, b"MakotoPkg.m_")
                         && name > first && stop > name + 1 && stop < last && r - l == last - stop - 1 && s[name] == 32 && s[stop] == 32
                         && token_bytes(&s, stop + 1, &s[l..r]);
                     if assign || predicate {
-                        if !ground_walk(&s, 0, __rank - 3, start, guard, 0, base, 0, 0, 0, &mut a) || a[at + 1] != 5 { return false; }
+                        if !ground_walk(&s, &mut pairs, 0, __rank - 3, start, guard, 0, base, 0, 0, 0, &mut a) || a[at + 1] != 5 { return false; }
                         let enabled: bool = a[at + 2] == 1;
                         a[0] = at as u64;
                         if enabled {
                             if assign {
-                                return ground_walk(&s, 0, __rank - 3, eq + 3, last, 0, base, 0, 0, 0, &mut a) && ground_sorted(&s, ty, sort, &a, at);
+                                return ground_walk(&s, &mut pairs, 0, __rank - 3, eq + 3, last, 0, base, 0, 0, 0, &mut a) && ground_sorted(&s, ty, sort, &a, at);
                             }
                             let size: usize = output_length(&s, l, r, &a);
                             if size == 0 { return false; }
                             let f: usize = ground_definition(&s, first, name, &mut a);
-                            return ground_walk(&s, 13, __rank - 1, f, name + 1, stop, size, 0, 0, 0, &mut a);
+                            return ground_walk(&s, &mut pairs, 13, __rank - 1, f, name + 1, stop, size, 0, 0, 0, &mut a);
                         }
                     }
                 }
@@ -9090,7 +9119,7 @@ fn ground_walk(s: &[u8], __route: usize, __rank: usize,
         if l >= r || r - l <= 8 || !token_bytes(&s, l, b"if g0 : ") || !token_bytes(&s, r, b"\ntermination_by (") { return false; }
         let gate: usize = ground_separator(&s, l + 8, r, b" then ");
         if gate <= l + 8 || !token_bytes(&s, gate, b" then (if c1 : ") || gate >= r || r - gate <= 15 { return false; }
-        let end: usize = balanced(&s, gate + 6);
+        let end: usize = ground_pair(&s, &mut pairs, gate + 6);
         if end <= gate + 6 || end >= r || !bytes_equal(&s[end..r], b" else (0 : Int)") { return false; }
         let expr: usize = r + 17;
         let limit: usize = call_term(&s, expr);
@@ -9100,9 +9129,9 @@ fn ground_walk(s: &[u8], __route: usize, __rank: usize,
         if previous != 0 && n >= ground_measure(&s, expr, limit, previous, &a) { return false; }
         let at: usize = a[0] as usize;
         if at > 49152 { return false; }
-        if !ground_walk(&s, 0, __rank - 1, l + 8, gate, env, f, 0, 0, 0, &mut a) || a[at + 1] != 5 || a[at + 2] != 1 { return false; }
+        if !ground_walk(&s, &mut pairs, 0, __rank - 1, l + 8, gate, env, f, 0, 0, 0, &mut a) || a[at + 1] != 5 || a[at + 2] != 1 { return false; }
         a[0] = at as u64;
-        return ground_walk(&s, 0, __rank - 1, gate + 6, end, env, f, 0, 0, 0, &mut a);
+        return ground_walk(&s, &mut pairs, 0, __rank - 1, gate + 6, end, env, f, 0, 0, 0, &mut a);
     }
     // ranged_decision
     if __route == 16 {
@@ -9115,13 +9144,13 @@ fn ground_walk(s: &[u8], __route: usize, __rank: usize,
     // Proof arguments cN are not available as ordinary variables. The
     // evaluator reaches the selected body only after deciding its guard.
         if l >= r || r - l <= 11 { return false; }
-        let gate: usize = balanced(&s, l + 11);
+        let gate: usize = ground_pair(&s, &mut pairs, l + 11);
         if gate <= l + 11 || gate >= r || r - gate <= 35 || !token_bytes(&s, gate, b" (Classical.propDecidable _) (fun c") { return false; }
         let arg: usize = gate + 34;
         let end: usize = letters(&s, arg);
-        let close: usize = balanced(&s, arg - 5);
+        let close: usize = ground_pair(&s, &mut pairs, arg - 5);
         if end <= arg + 1 || s[arg + 1] < 48 || s[arg + 1] > 57 || close <= end || close - end <= 5 || !token_bytes(&s, end, b" => ")
-            || !token_bytes(&s, close, b" (fun ") || !token_bytes(&s, close + 6, &s[arg..end]) || balanced(&s, close + 1) != r { return false; }
+            || !token_bytes(&s, close, b" (fun ") || !token_bytes(&s, close + 6, &s[arg..end]) || ground_pair(&s, &mut pairs, close + 1) != r { return false; }
         let prefix = close + 6;
         let width = end - arg;
         if prefix >= r || width >= r - prefix { return false; }
@@ -9129,13 +9158,13 @@ fn ground_walk(s: &[u8], __route: usize, __rank: usize,
         if arrow >= r || r - arrow <= 5 || !token_bytes(&s, arrow, b" => ") { return false; }
         let at: usize = a[0] as usize;
         if at > 49152 { return false; }
-        if !ground_walk(&s, 0, __rank - 1, l + 11, gate, env, f, 0, 0, 0, &mut a) || a[at + 1] != 5 { return false; }
+        if !ground_walk(&s, &mut pairs, 0, __rank - 1, l + 11, gate, env, f, 0, 0, 0, &mut a) || a[at + 1] != 5 { return false; }
         let status: bool = a[at + 2] == 1;
         a[0] = at as u64;
         if status {
-            return ground_walk(&s, 0, __rank - 1, end + 4, close - 1, env, f, 0, 0, 0, &mut a) && a[at + 1] == 5;
+            return ground_walk(&s, &mut pairs, 0, __rank - 1, end + 4, close - 1, env, f, 0, 0, 0, &mut a) && a[at + 1] == 5;
         }
-        return ground_walk(&s, 0, __rank - 1, arrow + 4, r - 1, env, f, 0, 0, 0, &mut a) && a[at + 1] == 5;
+        return ground_walk(&s, &mut pairs, 0, __rank - 1, arrow + 4, r - 1, env, f, 0, 0, 0, &mut a) && a[at + 1] == 5;
     }
     // ranged_all
     if __route == 17 {
@@ -9158,14 +9187,14 @@ fn ground_walk(s: &[u8], __route: usize, __rank: usize,
             if guard <= end + 12 || guard >= r || r - guard <= 4 || !token_bytes(&s, guard, b" : (") { return false; }
             lower = guard + 4;
         } else if !token_bytes(&s, end + 8, b"((") { return false; }
-        let left: usize = ground_argument(&s, lower);
+        let left: usize = ground_indexed(&s, &mut pairs, lower);
         if left <= lower || left >= r { return false; }
         let mut span: Vec<u8> = vec_new();
         if !out_text(&mut span, b" $ ") || !append_bytes(&mut span, &s[name..end])
             || !out_text(&mut span, b") & (") || !append_bytes(&mut span, &s[name..end])
             || !append_bytes(&mut span, b" < ") || !token_bytes(&s, left, &span) { return false; }
         let upper: usize = left + span.len();
-        let right: usize = ground_argument(&s, upper);
+        let right: usize = ground_indexed(&s, &mut pairs, upper);
         if right <= upper || right >= r || r - right <= 7 { return false; }
         let body: usize = right + 7;
         let mut stop: usize = r;
@@ -9178,10 +9207,10 @@ fn ground_walk(s: &[u8], __route: usize, __rank: usize,
         }
         let at: usize = a[0] as usize;
         if at > 49152 { return false; }
-        if balanced(&s, body) != stop || !ground_walk(&s, 0, __rank - 1, lower, left, env, caller, 0, 0, 0, &mut a) || a[at + 1] != 1 { return false; }
+        if ground_pair(&s, &mut pairs, body) != stop || !ground_walk(&s, &mut pairs, 0, __rank - 1, lower, left, env, caller, 0, 0, 0, &mut a) || a[at + 1] != 1 { return false; }
         let mut i: u64 = a[at + 2];
         a[0] = at as u64;
-        if !ground_walk(&s, 0, __rank - 1, upper, right, env, caller, 0, 0, 0, &mut a) || a[at + 1] != 1 { return false; }
+        if !ground_walk(&s, &mut pairs, 0, __rank - 1, upper, right, env, caller, 0, 0, 0, &mut a) || a[at + 1] != 1 { return false; }
         let limit: u64 = a[at + 2];
         if i > limit || limit - i > 128 { return false; }
         // An empty domain is vacuous, but still require a supported
@@ -9189,7 +9218,7 @@ fn ground_walk(s: &[u8], __route: usize, __rank: usize,
         if i == limit {
             a[0] = at as u64;
             if !ground_bind(&s, env, name, end, &mut a) || !ground_scalar(&mut a, at + 3, 1, i)
-                || !ground_walk(&s, 0, __rank - 1, body, stop, at, caller, 0, 0, 0, &mut a) || a[at + 7] != 5 { return false; }
+                || !ground_walk(&s, &mut pairs, 0, __rank - 1, body, stop, at, caller, 0, 0, 0, &mut a) || a[at + 7] != 5 { return false; }
             return ground_prop(&mut a, at, true);
         }
         let mut truth: bool = true;
@@ -9198,7 +9227,7 @@ fn ground_walk(s: &[u8], __route: usize, __rank: usize,
         {
             a[0] = at as u64;
             if !ground_bind(&s, env, name, end, &mut a) || !ground_scalar(&mut a, at + 3, 1, i)
-                || !ground_walk(&s, 0, __rank - 1, body, stop, at, caller, 0, 0, 0, &mut a) || a[at + 7] != 5 { return false; }
+                || !ground_walk(&s, &mut pairs, 0, __rank - 1, body, stop, at, caller, 0, 0, 0, &mut a) || a[at + 7] != 5 { return false; }
             if a[at + 8] != 1 { truth = false; }
             i += 1;
         }
@@ -9215,7 +9244,7 @@ fn ground_walk(s: &[u8], __route: usize, __rank: usize,
         if r - l <= 13 { return false; }
         let arg: usize = l + 12;
         let variable: bool = a[12] == 1 && token_bytes(&s, l, b"match x0_");
-        let mut end: usize = balanced(&s, l + 6);
+        let mut end: usize = ground_pair(&s, &mut pairs, l + 6);
         if variable { end = letters(&s, l + 6); }
         if (!variable && end <= arg + 1) || end >= r || r - end <= 13 || !token_bytes(&s, end, b" with | some ") { return false; }
         let name: usize = end + 13;
@@ -9234,14 +9263,14 @@ fn ground_walk(s: &[u8], __route: usize, __rank: usize,
             if a[13] == 1 && value != 0 && a[value + 1] == 11 {
                 a[14] = 1;
                 a[0] = at as u64;
-                return ground_walk(&s, 0, __rank - 1, sep + 11, r, env, caller, 0, 0, 0, &mut a) && a[at + 1] == 5;
+                return ground_walk(&s, &mut pairs, 0, __rank - 1, sep + 11, r, env, caller, 0, 0, 0, &mut a) && a[at + 1] == 5;
             }
             if value == 0 || a[value + 1] != 10 || !ground_finish(&mut a, at + 3, value + 2) { return false; }
-        } else if !ground_walk(&s, 0, __rank - 1, arg, end - 1, env, caller, 0, 0, 0, &mut a) { return false; }
+        } else if !ground_walk(&s, &mut pairs, 0, __rank - 1, arg, end - 1, env, caller, 0, 0, 0, &mut a) { return false; }
         if a[at + 4] != 1 && a[at + 4] != 3 { return false; }
         let result_at: usize = a[0] as usize;
         if result_at > 49152 { return false; }
-        return ground_walk(&s, 0, __rank - 1, yes, sep, at, caller, 0, 0, 0, &mut a) && a[result_at + 1] == 5 && ground_finish(&mut a, at, result_at);
+        return ground_walk(&s, &mut pairs, 0, __rank - 1, yes, sep, at, caller, 0, 0, 0, &mut a) && a[result_at + 1] == 5 && ground_finish(&mut a, at, result_at);
     }
     // selected_exists
     if __route == 19 {
@@ -9258,13 +9287,13 @@ fn ground_walk(s: &[u8], __route: usize, __rank: usize,
         let end: usize = letters(&s, name);
         if end >= r || r - end <= 11 || !token_bytes(&s, end, b" : Int, (((") { return false; }
         let start: usize = end + 10;
-        let stop: usize = balanced(&s, start);
+        let stop: usize = ground_pair(&s, &mut pairs, start);
         let mut lower: [u64; 2] = [0; 2];
         if stop <= start || stop >= r || !typed_magnitude(&s, start, stop, &mut lower) || lower[1] != 0 { return false; }
         let at: usize = a[0] as usize;
         if at > 49152 { return false; }
         return ground_bind(&s, env, name, end, &mut a) && ground_scalar(&mut a, at + 3, 1, lower[0])
-            && ground_walk(&s, 0, __rank - 1, end + 8, r, at, caller, 0, 0, 0, &mut a) && a[at + 7] == 5 && a[at + 8] == 1
+            && ground_walk(&s, &mut pairs, 0, __rank - 1, end + 8, r, at, caller, 0, 0, 0, &mut a) && a[at + 7] == 5 && a[at + 8] == 1
             && ground_prop(&mut a, at, true);
     }
     // selected_if
@@ -9276,18 +9305,18 @@ fn ground_walk(s: &[u8], __route: usize, __rank: usize,
         let caller = __p4;
         if l >= r || r > s.len() { return false; }
         if r - l <= 9 { return false; }
-        let gate: usize = balanced(&s, l + 9);
+        let gate: usize = ground_pair(&s, &mut pairs, l + 9);
         if gate <= l + 9 || gate >= r || r - gate <= 29 || !token_bytes(&s, gate, b" (Classical.propDecidable _) ") { return false; }
         let yes: usize = gate + 29;
-        let end: usize = ground_argument(&s, yes);
-        if end <= yes || end >= r || r - end <= 1 || s[end] != 32 || ground_argument(&s, end + 1) != r { return false; }
+        let end: usize = ground_indexed(&s, &mut pairs, yes);
+        if end <= yes || end >= r || r - end <= 1 || s[end] != 32 || ground_indexed(&s, &mut pairs, end + 1) != r { return false; }
         let at: usize = a[0] as usize;
         if at > 49152 { return false; }
-        if !ground_walk(&s, 0, __rank - 1, l + 9, gate, env, caller, 0, 0, 0, &mut a) || a[at + 1] != 5 { return false; }
+        if !ground_walk(&s, &mut pairs, 0, __rank - 1, l + 9, gate, env, caller, 0, 0, 0, &mut a) || a[at + 1] != 5 { return false; }
         let condition: bool = a[at + 2] == 1;
         a[0] = at as u64;
-        if condition { return ground_walk(&s, 0, __rank - 1, yes, end, env, caller, 0, 0, 0, &mut a) && a[at + 1] == 1; }
-        return ground_walk(&s, 0, __rank - 1, end + 1, r, env, caller, 0, 0, 0, &mut a) && a[at + 1] == 1;
+        if condition { return ground_walk(&s, &mut pairs, 0, __rank - 1, yes, end, env, caller, 0, 0, 0, &mut a) && a[at + 1] == 1; }
+        return ground_walk(&s, &mut pairs, 0, __rank - 1, end + 1, r, env, caller, 0, 0, 0, &mut a) && a[at + 1] == 1;
     }
     // checked_boolean
     if __route == 21 {
@@ -9304,15 +9333,15 @@ fn ground_walk(s: &[u8], __route: usize, __rank: usize,
         while p < goal
             decreases goal - p
         {
-            let end: usize = balanced(&s, p);
+            let end: usize = ground_pair(&s, &mut pairs, p);
             let start_label = letters(&s, p + 1);
             if end <= start_label || end - start_label <= 4 || end > goal || goal - end < 7 { return false; }
             let start = start_label + 3;
-            let guard: usize = balanced(&s, start);
+            let guard: usize = ground_pair(&s, &mut pairs, start);
             if start < guard && guard - start >= 9 && r - l == guard - start - 9 && guard < end && end - guard > 6 && s[guard] == 32 && s[guard + 4] == 32
                 && u_symbol(&s, guard + 1, 134, 148) && token_bytes(&s, start + 1, &s[l..r])
-                && token_bytes(&s, guard - 8, b" = true)") && balanced(&s, guard + 5) == end - 1 {
-                if !ground_walk(&s, 0, __rank - 1, guard + 5, end - 1, 0, base, 0, 0, 0, &mut a) || a[at + 1] != 5 { return false; }
+                && token_bytes(&s, guard - 8, b" = true)") && ground_pair(&s, &mut pairs, guard + 5) == end - 1 {
+                if !ground_walk(&s, &mut pairs, 0, __rank - 1, guard + 5, end - 1, 0, base, 0, 0, 0, &mut a) || a[at + 1] != 5 { return false; }
                 a[at + 1] = 7;
                 return true;
             }
@@ -9333,11 +9362,11 @@ fn ground_walk(s: &[u8], __route: usize, __rank: usize,
     // signed intermediate is never loaded as an unsigned integer.
         if r - l <= 14 { return false; }
         let term: usize = l + 13;
-        if end <= term + 1 || !token_bytes(&s, l, b"((0 : Int) - ") || ground_argument(&s, term) != end - 1
+        if end <= term + 1 || !token_bytes(&s, l, b"((0 : Int) - ") || ground_indexed(&s, &mut pairs, term) != end - 1
             || !bytes_equal(&s[end..r], b" % (256 : Int)") { return false; }
         let at: usize = a[0] as usize;
         if at > 49152 { return false; }
-        if !ground_walk(&s, 0, __rank - 1, term, end - 1, env, caller, 0, 0, 0, &mut a) || a[at + 1] != 1 { return false; }
+        if !ground_walk(&s, &mut pairs, 0, __rank - 1, term, end - 1, env, caller, 0, 0, 0, &mut a) || a[at + 1] != 1 { return false; }
         a[14] = 3;
         let raw: u64 = a[at + 2] % 256;
         return ground_scalar(&mut a, at, 1, (256u64 - raw) % 256);
@@ -9364,7 +9393,7 @@ fn ground_walk(s: &[u8], __route: usize, __rank: usize,
         while p < stop
             decreases stop - p
         {
-            let end: usize = balanced(&s, p);
+            let end: usize = ground_pair(&s, &mut pairs, p);
             let start_label = letters(&s, p + 1);
             if end <= start_label || end - start_label <= 4 || end > stop || stop - end < 7 { return false; }
             let start = start_label + 3;
@@ -9376,7 +9405,7 @@ fn ground_walk(s: &[u8], __route: usize, __rank: usize,
             if width > 18446744073709551615 - member { return false; }
             let op = member + width;
             if op < end && end - op > 4 && token_bytes(&s, start, &s[l..r]) && s[dot] == 46 && token_bytes(&s, dot + 1, &s[name..last])
-                && token_bytes(&s, op, b" = ") && ground_argument(&s, op + 3) == end - 1 {
+                && token_bytes(&s, op, b" = ") && ground_indexed(&s, &mut pairs, op + 3) == end - 1 {
                 let at: usize = a[0] as usize;
                 if at > 49152 { return false; }
                 a[at + 1] = 3;
@@ -9385,7 +9414,7 @@ fn ground_walk(s: &[u8], __route: usize, __rank: usize,
                 a[at + 4] = name as u64;
                 a[at + 5] = last as u64;
                 a[0] = (at + 6) as u64;
-                if !ground_walk(&s, 0, __rank - 1, op + 3, end - 1, 0, base, 0, 0, 0, &mut a) || a[at + 7] != 1 { return false; }
+                if !ground_walk(&s, &mut pairs, 0, __rank - 1, op + 3, end - 1, 0, base, 0, 0, 0, &mut a) || a[at + 7] != 1 { return false; }
                 if a[0] < at as u64 { return false; }
                 a[at] = a[0] - at as u64;
                 a[14] = 3;
@@ -9400,7 +9429,8 @@ fn ground_walk(s: &[u8], __route: usize, __rank: usize,
 
 fn ground_eval(s: &[u8], l: usize, r: usize, env: usize, caller: usize, depth: usize, a: &mut [u64; 65535]) -> bool uses alloc {
     if depth > 2048 { return false; }
-    return ground_walk(&s, 0, depth * 5, l, r, env, caller, 0, 0, 0, &mut a);
+    let mut pairs: [u64; 8192] = [0u64; 8192];
+    return ground_walk(&s, &mut pairs, 0, depth * 5, l, r, env, caller, 0, 0, 0, &mut a);
 }
 
 fn ground_comparison(s: &[u8], a: &[u64; 65535], left: usize, right: usize, fuel: usize) -> u8
@@ -29950,6 +29980,12 @@ fn linked_argument(s: &[u8], d: &[u8], first: usize, start: usize, end: usize, r
 
 pub fn linked_refinement(s: &[u8], d: &[u8]) -> bool {
     if s.len() > 32768 || d.len() > 65535 { return false; }
+    return linked_refinement_inner(&s, &d);
+}
+
+fn linked_refinement_inner(s: &[u8], d: &[u8]) -> bool uses alloc
+    ensures result ==> s.len() >= 8
+{
     let mut info: [u64; 2] = [0; 2];
     if !split_statement(&s, &mut info) { return false; }
     let first: usize = info[0] as usize;
@@ -29981,6 +30017,12 @@ pub fn linked_refinement(s: &[u8], d: &[u8]) -> bool {
 }
 pub fn linked_case(s: &[u8], d: &[u8]) -> bool {
     if s.len() > 32768 || d.len() > 65535 { return false; }
+    return linked_case_inner(&s, &d);
+}
+
+fn linked_case_inner(s: &[u8], d: &[u8]) -> bool uses alloc
+    ensures result ==> s.len() >= 8
+{
     let mut info: [u64; 2] = [0; 2];
     if !split_statement(&s, &mut info) { return false; }
     let first: usize = info[0] as usize;
@@ -35872,4 +35914,65 @@ pub fn region_trace(s: &[u8], d: &[u8]) -> bool {
         p = end + 7;
     }
     return cursor_claim(&s, first, goal, s.len(), &rows, 12);
+}
+
+// A byte choice uses one integer field, a guarded two-list fold and
+// a nonrecursive byte expression. Match the entire declaration block,
+// invoking the same equation checks as symbolic replay. Names are
+// parsed independently of the statements and may vary across modules.
+fn choice_boundary(d: &[u8], start: usize) -> usize
+    ensures result <= d.len()
+{
+    if start >= d.len() { return 0; }
+    let mut p = start;
+    while p < d.len() && !token_bytes(&d, p, b"\n\n")
+        invariant p <= d.len()
+        decreases d.len() - p
+    { p += 1; }
+    return p;
+}
+
+fn choice_function(d: &[u8], module: &[u8], name: usize, folded: bool) -> bool uses alloc {
+    let dot = letters(&d, name);
+    if name >= dot || dot >= d.len() || !bytes_equal(&d[name..dot], &module)
+        || !token_bytes(&d, dot, b".sf_") { return false; }
+    let stop = letters(&d, dot + 1);
+    if stop <= dot + 4 || stop >= d.len() || d[stop] != 32 { return false; }
+    let mut symbol: Vec<u8> = vec_new();
+    if !append_bytes(&mut symbol, b" MakotoPkg.") || !append_bytes(&mut symbol, &d[name..stop]) { return false; }
+    if folded { return choice_formula(&symbol, &d, 1); }
+    return choice_unary(&symbol, &d, 1);
+}
+
+pub fn choice_declarations(d: &[u8]) -> bool {
+    if d.len() < 128 || d.len() > 65535 { return false; }
+    let mut prefix: Vec<u8> = vec_new();
+    if !append_bytes(&mut prefix, b"import Makoto.Prelude\nimport Makoto.Proof.Termination\n\nnamespace MakotoPkg\nnoncomputable section\n\nstructure ") { return false; }
+    let name = prefix.len();
+    if name >= d.len() || !token_bytes(&d, name, b"m_") { return false; }
+    let dot = letters(&d, name);
+    if dot <= name + 2 || dot >= d.len() || !token_bytes(&d, dot, b".T_") { return false; }
+    let stop = letters(&d, dot + 1);
+    if stop <= dot + 3 || stop >= d.len() || !token_bytes(&d, stop, b" where\n  f_") { return false; }
+    let field = stop + 9;
+    let end = letters(&d, field);
+    if end <= field + 2 || end >= d.len() { return false; }
+    if !model_schema(b"!0 where\n  !1 : Int\nderiving DecidableEq\ninstance : Inhabited MakotoPkg.!0 :=\n  \xe2\x9f\xa8({ !1 := (0 : Int) } : MakotoPkg.!0)\xe2\x9f\xa9\n\ndef ",
+        &d[name..stop], &d[field..end], b"", b"", &mut prefix) { return false; }
+    let fold = prefix.len();
+    if fold >= d.len() || !token_bytes(&d, 0, &prefix) || !choice_function(&d, &d[name..dot], fold, true) { return false; }
+    let next = choice_boundary(&d, fold);
+    if !token_bytes(&d, next, b"\n\ndef ") || !choice_function(&d, &d[name..dot], next + 6, false) { return false; }
+    let tail = choice_boundary(&d, next + 6);
+    return tail > next && bytes_equal(&d[tail..d.len()], b"\n\nend\nend MakotoPkg\n");
+}
+
+// The previous profiles admit only a 16-bit declaration length. The
+// extended profile reuses their proof rules over the entire declaration
+// block. All saved source offsets are usize or u64, including those
+// passed to the bounded evaluator in linked_branch.
+pub fn linked_wide(s: &[u8], d: &[u8], refinement: bool) -> bool {
+    if s.len() < 8 || s.len() > 32768 || d.len() <= 65535 || d.len() > 131071 { return false; }
+    if refinement { return linked_refinement_inner(&s, &d); }
+    return linked_case_inner(&s, &d);
 }

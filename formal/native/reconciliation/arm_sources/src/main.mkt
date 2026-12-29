@@ -1,0 +1,411 @@
+// Read the two pinned Makefiles as data. Never invoke make and never
+// expand a command in a shell. The program emits the checked argument
+// sequence and hashes the ordered [file, digest] rows independently.
+use std::byte_fields::line;
+use std::byte_fields::word;
+use std::byte_fields::identifier;
+use std::byte_fields::contains_word;
+use std::byte_index::compare;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::byte_writer::take;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::bytes::ends_with;
+use std::directory::names;
+use std::file_args::path_argument;
+use std::file_snapshot::read;
+use std::fs::create_dir_all;
+use std::fs::write_new;
+use std::path::join;
+use std::sha256::hex;
+use std::source_text::words;
+use std::source_text::replace_all;
+use std::source_text::replace_unique;
+use std::source_text::section;
+use std::source_text::unique;
+
+struct Revision {
+    id: [u8;40],
+    makefile: [u8;64],
+    ordered: [u8;64],
+    current: bool,
+}
+
+fn version(label: &[u8]) -> Option<Revision> {
+    if equal(&label,b"new") {
+        return Some(Revision {
+            id:b"329d5009fe33afcf6fa2cda0e52c1c1ed3d8a1d8",
+            makefile:b"4ab40e13ea02ac70bf77d64b826dfe0536b072cd0f5f67b57452c6b9dc325fee",
+            ordered:b"608b5c63ec23966e0a2cdfa6627ecd3b6b174800907563c7627322409203d196",
+            current:true,
+        });
+    }
+    if equal(&label,b"old") {
+        return Some(Revision {
+            id:b"f7e11ae2622b099bfe5211aa7c37e38b9a653afb",
+            makefile:b"28f70f519e57290ee8f4af195854d199c8e4779957f37fba0eb0a4add462facc",
+            ordered:b"f64aeea7fa0b91f53aa31aae28b3ec9496e816a3a5b1159c61dddb54cd445f26",
+            current:false,
+        });
+    }
+    None
+}
+
+fn path(dir: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match join(&dir,&name) { Ok(p) => Some(p), Err(_) => None, }
+}
+
+fn file(root: &[u8], name: &[u8], limit: usize) -> Option<Vec<u8>> uses fs, alloc {
+    let p = path(&root,&name)?;
+    match read(&p,limit) { Ok(data) => Some(data), Err(_) => None, }
+}
+
+fn save(root: &[u8], name: &[u8], data: &[u8]) -> Option<()> uses fs, alloc {
+    let p = path(&root,&name)?;
+    match write_new(&p,&data) { Ok(_) => Some(()), Err(_) => None, }
+}
+
+fn assignment(text: &[u8], key: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut at = 0usize;
+    let mut start = 0usize;
+    let mut end = 0usize;
+    while at < text.len()
+        decreases text.len()-at
+    {
+        let row = line(&text,at)?;
+        at = row.next;
+        if !starts_with(&text[row.start..row.end],&key) { continue; }
+        let eq = find(&text,b"=",row.start);
+        if eq >= row.end || eq < row.start { continue; }
+        let lhs = words(&text[row.start..eq])?;
+        if !equal(&lhs,&key) { continue; }
+        if start != 0 { return None; }
+        start = eq+1;
+        end = row.end;
+    }
+    if start == 0 || start > end || end > text.len() { return None; }
+    words(&text[start..end])
+}
+
+struct Target {
+    sources: Vec<u8>,
+    command: Vec<u8>,
+}
+
+fn target(text: &[u8], current: bool) -> Option<Target> uses alloc {
+    let devices = assignment(&text,b"DEVICES")?;
+    let path_var = assignment(&text,b"DEVICES_PATH")?;
+    let device = replace_unique(&path_var,b"$(DEVICES)",&devices)?;
+    let src_var = assignment(&text,b"SAIL_SRCS")?;
+    let srcs = replace_unique(&src_var,b"$(DEVICES_PATH)",&device)?;
+    let main_file = assignment(&text,b"SAIL_MAIN")?;
+    let flags = assignment(&text,b"SAIL_FLAGS")?;
+    let c_flags = assignment(&text,b"SAIL_C_FLAGS")?;
+    let label = b"c/armv9.c: $(SAIL_SRCS) $(SAIL_MAIN)\n";
+    if !unique(&text,&label) { return None; }
+    let raw = section(&text,&label,b"\n\n")?;
+    let folded = replace_all(&raw[label.len()..raw.len()],b"\\\n",b" ")?;
+    let sail = replace_unique(&folded,b"$(SAIL)",b"sail")?;
+    let expanded = if current {
+        let verbose = assignment(&text,b"VERBOSE_FLAG")?;
+        replace_unique(&sail,b"$(VERBOSE_FLAG)",&verbose)?
+    } else { sail };
+    let c = replace_unique(&expanded,b"$(SAIL_C_FLAGS)",&c_flags)?;
+    let f = replace_unique(&c,b"$(SAIL_FLAGS)",&flags)?;
+    let sources = replace_unique(&f,b"$(SAIL_SRCS)",&srcs)?;
+    let commands = replace_unique(&sources,b"$(SAIL_MAIN)",&main_file)?;
+    let head = line(&commands,0)?;
+    let first = words(&commands[head.start..head.end])?;
+    if !equal(&first,b"mkdir -p c") { return None; }
+    let row = line(&commands,head.next)?;
+    let actual = words(&commands[row.start..row.end])?;
+    if current {
+        if row.next != commands.len() { return None; }
+    } else {
+        let last = words(&commands[row.next..commands.len()])?;
+        if !equal(&last,b"mv c/armv9.c.temp c/armv9.c") { return None; }
+    }
+    let prefix = concat(&srcs,b" ")?;
+    let files = concat(&prefix,&main_file)?;
+    let start = concat(b"sail -dprofile -verbose 1 -memo_z3 -c -O -Oconstant_fold ",&files)?;
+    let expected = if current { concat(&start,b" -o c/armv9")? }
+        else { concat(&start,b" > c/armv9.c.temp")? };
+    if !equal(&actual,&expected) { return None; }
+    Some(Target { sources:files, command:actual })
+}
+
+// Select a single compiler pass as a whole argument. A missing or
+// repeated pass would make the folded / no-fold comparison ambiguous.
+fn arguments(command: &[u8], no_fold: bool) -> Option<Vec<u8>> uses alloc {
+    let flat = words(&command)?;
+    if !starts_with(&flat,b"sail -dprofile -verbose 1 -memo_z3 -c -O ") ||
+        !ends_with(&flat,b" -o c/armv9") { return None; }
+    let mut at = 0usize;
+    let mut hit = false;
+    let mut w = writer();
+    while at < flat.len()
+        decreases flat.len()-at
+    {
+        let part = word(&flat,at)?;
+        at = part.next;
+        if equal(&flat[part.start..part.end],b"-Oconstant_fold") {
+            if hit { return None; }
+            hit = true;
+            if no_fold { continue; }
+        }
+        if part.start != 0 { put(&mut w,b" "); }
+        put(&mut w,&flat[part.start..part.end]);
+    }
+    if !hit { return None; }
+    finish(w)
+}
+
+fn source(name: &[u8]) -> bool {
+    if !starts_with(&name,b"src/") || !ends_with(&name,b".sail") || name.len() < 10 {
+        return false;
+    }
+    match identifier(&name,4) {
+        Some(id) => id.start == 4 && id.end == name.len()-5,
+        None => false,
+    }
+}
+
+fn directive(row: &[u8]) -> bool {
+    if row.len() < 17 || !starts_with(&row,b"$include <") || !ends_with(&row,b".sail>") {
+        return false;
+    }
+    let end = row.len()-6;
+    for i in 10usize..end {
+        let c = row[i];
+        if c != 47 && c != 95 && !(c >= 48 && c <= 57) &&
+            !(c >= 65 && c <= 90) && !(c >= 97 && c <= 122) { return false; }
+    }
+    true
+}
+
+struct Includes {
+    sites: Writer,
+    paths: Writer,
+    count: usize,
+    translated: bool,
+}
+
+fn scan(data: &[u8], name: &[u8], current: bool, inv: &mut Includes) -> Option<()> uses alloc {
+    let interface = current && equal(&name,b"src/interface.sail");
+    let mut number_in_file = 0usize;
+    let mut at = 0usize;
+    while at < data.len()
+        invariant number_in_file <= at
+        decreases data.len()-at
+    {
+        let row = line(&data,at)?;
+        at = row.next;
+        number_in_file += 1;
+        if interface && number_in_file <= 44 &&
+            (starts_with(&data[row.start..row.end],b"$if") ||
+                starts_with(&data[row.start..row.end],b"$else")) { return None; }
+        if find(&data[row.start..row.end],b"$include",0) == row.end-row.start { continue; }
+        if !directive(&data[row.start..row.end]) || row.end-row.start < 17 { return None; }
+        let start = row.start+10;
+        let end = row.end-1;
+        if interface && number_in_file == 45 &&
+            equal(&data[start..end],b"concurrency_interface/translation.sail") {
+            inv.translated = true;
+        }
+        if inv.count >= 17 { return None; }
+        if inv.count > 0 { put(&mut inv.sites,b","); }
+        put(&mut inv.sites,b"[\"");
+        put(&mut inv.sites,&name);
+        put(&mut inv.sites,b"\",");
+        number(&mut inv.sites,number_in_file as u64);
+        put(&mut inv.sites,b",\"");
+        put(&mut inv.sites,&data[start..end]);
+        put(&mut inv.sites,b"\"]");
+        put(&mut inv.paths,&data[start..end]);
+        put(&mut inv.paths,b"\n");
+        inv.count += 1;
+    }
+    if interface && (!inv.translated ||
+        find(&data,b"instantiation sail_translation_start with",0) == data.len() ||
+        find(&data,b"instantiation sail_translation_end with",0) == data.len()) {
+        return None;
+    }
+    Some(())
+}
+
+// Enumerate distinct names from the small, bounded include inventory in
+// byte order. Several source files can include the same library module.
+fn following(paths: &[u8], after: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut at = 0usize;
+    let mut first = paths.len();
+    let mut end = paths.len();
+    while at < paths.len()
+        invariant first <= end && end <= paths.len()
+        decreases paths.len()-at
+    {
+        let row = line(&paths,at)?;
+        at = row.next;
+        if compare(&paths[row.start..row.end],&after) > 0 &&
+            (first == paths.len() || compare(&paths[row.start..row.end],&paths[first..end]) < 0) {
+            first = row.start;
+            end = row.end;
+        }
+    }
+    copy(&paths[first..end])
+}
+
+fn direct(paths: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut previous = copy(b"")?;
+    let mut out = writer();
+    for i in 0usize..15 {
+        let name = following(&paths,&previous)?;
+        if name.len() == 0 { return None; }
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"\"");
+        put(&mut out,&name);
+        put(&mut out,b"\"");
+        previous = name;
+    }
+    let extra = following(&paths,&previous)?;
+    if extra.len() != 0 { return None; }
+    finish(out)
+}
+
+fn report(rev: &Revision, root: &[u8], dest: &[u8]) -> Option<Vec<u8>> uses fs, alloc {
+    let make = file(&root,b"Makefile",65536)?;
+    let sha = hex(&make);
+    if !equal(&sha,&rev.makefile) { return None; }
+    let build = target(&make,rev.current)?;
+    let sources = copy(&build.sources)?;
+    if dest.len() > 0 {
+        save(&dest,b"Makefile",&make)?;
+    }
+    let mut inc = Includes { sites:writer(), paths:writer(), count:0, translated:false };
+    let mut inputs = writer();
+    put(&mut inputs,b"[");
+    let mut count = 0usize;
+    let mut at = 0usize;
+    while at < sources.len()
+        decreases sources.len()-at
+    {
+        let part = word(&sources,at)?;
+        at = part.next;
+        if count >= 22 || !source(&sources[part.start..part.end]) ||
+            contains_word(&sources[0..part.start],&sources[part.start..part.end]) { return None; }
+        let data = file(&root,&sources[part.start..part.end],12582912)?;
+        let checked = scan(&data,&sources[part.start..part.end],rev.current,&mut inc);
+        checked?;
+        let hash = hex(&data);
+        if count > 0 { put(&mut inputs,b","); }
+        put(&mut inputs,b"[\"");
+        put(&mut inputs,&sources[part.start..part.end]);
+        put(&mut inputs,b"\",\"");
+        put(&mut inputs,&hash);
+        put(&mut inputs,b"\"]");
+        if dest.len() > 0 {
+            save(&dest,&sources[part.start..part.end],&data)?;
+        }
+        count += 1;
+    }
+    if count != 22 || inc.count != 17 { return None; }
+    put(&mut inputs,b"]");
+    let table = finish(inputs)?;
+    let ordered = hex(&table);
+    if !equal(&ordered,&rev.ordered) { return None; }
+    let sites = take(&mut inc.sites)?;
+    let paths = take(&mut inc.paths)?;
+    let includes = direct(&paths)?;
+    let mut out = writer();
+    put(&mut out,b"{\"commands\":[\"mkdir -p c\",\"");
+    put(&mut out,&build.command);
+    put(&mut out,b"\"");
+    if !rev.current { put(&mut out,b",\"mv c/armv9.c.temp c/armv9.c\""); }
+    put(&mut out,b"],\"direct_includes\":[");
+    put(&mut out,&includes);
+    put(&mut out,b"],\"include_sites\":[");
+    put(&mut out,&sites);
+    put(&mut out,b"],\"inputs\":");
+    put(&mut out,&table);
+    put(&mut out,b",\"makefile_sha256\":\"");
+    put(&mut out,&sha);
+    put(&mut out,b"\",\"ordered_sha256\":\"");
+    put(&mut out,&ordered);
+    put(&mut out,b"\",\"revision\":\"");
+    put(&mut out,&rev.id);
+    put(&mut out,b"\"}");
+    finish(out)
+}
+
+fn check_files(root: &[u8]) -> Option<()> uses fs, alloc {
+    let src = path(&root,b"src")?;
+    let c = path(&root,b"c")?;
+    match names(&src,22) {
+        Ok(files) => { if files.len() != 22 { return None; } },
+        Err(_) => { return None; },
+    }
+    match names(&c,0) {
+        Ok(files) => { if files.len() != 0 { return None; } },
+        Err(_) => { return None; },
+    }
+    Some(())
+}
+
+fn subdir(root: &[u8], sub: &[u8]) -> Option<()> uses fs, alloc {
+    let directory = path(&root,&sub)?;
+    let status = os_mkdir(&directory,directory.len());
+    if status < 0 { return None; }
+    Some(())
+}
+
+fn run() -> Option<Vec<u8>> uses fs, env, alloc {
+    let mode = path_argument(1)?;
+    let label = path_argument(2)?;
+    let arg = path_argument(3)?;
+    if equal(&mode,b"recipe") {
+        let omit = equal(&label,b"no-fold");
+        if !omit && !equal(&label,b"fixed") { return None; }
+        return arguments(&arg,omit);
+    }
+    if equal(&mode,b"command") {
+        let omit = equal(&label,b"no-fold");
+        if !omit && !equal(&label,b"fixed") { return None; }
+        let rev = version(b"new")?;
+        let make = file(&arg,b"Makefile",65536)?;
+        let sha = hex(&make);
+        if !equal(&sha,&rev.makefile) { return None; }
+        let build = target(&make,true)?;
+        return arguments(&build.command,omit);
+    }
+    let rev = version(&label)?;
+    let info = report(&rev,&arg,b"")?;
+    if equal(&mode,b"inspect") { return Some(info); }
+    if !equal(&mode,b"stage") || !rev.current { return None; }
+    // Stage only after validating the original. Repeat the inventory on
+    // the actual staged bytes before returning a report to the caller.
+    let dest = path_argument(4)?;
+    match create_dir_all(&dest) {
+        Ok(_) => {},
+        Err(_) => { return None; },
+    }
+    subdir(&dest,b"src")?;
+    subdir(&dest,b"c")?;
+    let copied = report(&rev,&arg,&dest)?;
+    check_files(&dest)?;
+    let checked = report(&rev,&dest,b"")?;
+    if !equal(&info,&copied) || !equal(&info,&checked) { return None; }
+    Some(info)
+}
+
+fn main() -> u8 uses fs, env, alloc, io {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"different Arm source, compiler recipe or destination\n"); 1 },
+    }
+}

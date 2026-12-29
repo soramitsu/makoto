@@ -1,0 +1,118 @@
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::bytes::ends_with;
+use std::byte_fields::line;
+use std::byte_writer::writer;
+use std::byte_writer::Writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::decimal::digits;
+use std::template::render_one;
+use std::template::render_two;
+use std::template::render_three;
+use std::json_members::add;
+use std::json_members::object;
+use matching::ordered;
+use matching::values;
+
+fn source_terms(sail: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[");
+    let mut first = true;
+    let mut sign = false;
+    let mut i = 0usize;
+    while i < sail.len()
+        decreases sail.len()-i
+    {
+        let row = line(&sail,i)?;
+        if row.next <= i || row.next > sail.len() { return None; }
+        i = row.next;
+        let text = std::unicode::trim(&sail[row.start..row.end])?;
+        if !starts_with(&text,b"value_name = ") { continue; }
+        if sign { return None; }
+        let end = if text.len() > 0 && ends_with(&text,b";") { text.len()-1 } else { text.len() };
+        if end <= 13 || end > text.len() { return None; }
+        if equal(&text[13..end],b"neg_real(value_name)") { sign = true; continue; }
+        let term = expression::parse(&text[13..end])?;
+        if !first { put(&mut out,b","); }
+        first = false;
+        put(&mut out,&term);
+    }
+    if !sign { return None; }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+// A flushed zero, a subnormal, an infinity sentinel, a NaN and a
+// normal value. Binary32 and binary64 have an extra zero branch.
+fn width(sail: &[u8], body: &[u8], w: u64, e: u64, f: u64, bias: u64, out: &mut Writer)
+    -> Option<()> uses alloc
+{
+    if w < 2 || f < 1 || bias < 1 { return None; }
+    let n = digits(w)?;
+    let size = digits(e)?;
+    let fraction = digits(f)?;
+    let top = digits(w-1)?;
+    let high = digits(w-2)?;
+    let quiet = digits(f-1)?;
+    let sign = render_one(b"fpval[@0@]",&top)?;
+    let exp = render_two(b"fpval[@0@ .. @1@]",&high,&fraction)?;
+    let frac = render_one(b"fpval[@0@ .. 0]",&quiet)?;
+    let bit = render_two(b"frac@0@[@1@]",&n,&quiet)?;
+    if find(&sail,&sign,0) >= sail.len() || find(&sail,&exp,0) >= sail.len() ||
+        find(&sail,&frac,0) >= sail.len() || find(&sail,&bit,0) >= sail.len() { return None; }
+    let a = render_one(b"UINT64_C(1) & (zfpval.bits >> INT64_C(@0@))\n",&top)?;
+    let b = render_three(b"zexp@0@@@W@@ = (safe_rshift(UINT64_MAX, 64 - @1@) & (zfpval.bits >> INT64_C(@2@)));\n",&n,&size,&fraction)?;
+    let c = render_two(b"zfrac@0@@@W@@ = (safe_rshift(UINT64_MAX, 64 - @1@) & (zfpval.bits >> INT64_C(0)));\n",&n,&fraction)?;
+    let d = render_two(b"UINT64_C(1) & (zfrac@0@@@W@@ >> INT64_C(@1@))",&n,&quiet)?;
+    let mut pattern = writer();
+    put(&mut pattern,&a);
+    put(&mut pattern,&b);
+    put(&mut pattern,&c);
+    put(&mut pattern,&d);
+    let steps = finish(pattern)?;
+    if !ordered(&body,&steps) { return None; }
+    let part = render_two(b"[\"mul\",[\"real\",[\"uint\",\"frac@0@\"]],[\"pow\",\"2.0\",-@1@]]",&n,&fraction)?;
+    let delta = digits(bias-1)?;
+    let offset = digits(bias)?;
+    let denormal = render_two(b"[\"mul\",[\"pow\",\"2.0\",-@0@],@1@]",&delta,&part)?;
+    let normal = render_three(b"[\"mul\",[\"pow\",\"2.0\",[\"sub\",[\"uint\",\"exp@0@\"],@1@]],[\"add\",\"1.0\",@2@]]",&n,&offset,&part)?;
+    if w == 16 { put(&mut out,b"\"0.0\","); }
+    else { put(&mut out,b",\"0.0\",\"0.0\","); }
+    put(&mut out,&denormal);
+    put(&mut out,b",[\"pow\",\"2.0\",1000000],\"0.0\",");
+    put(&mut out,&normal);
+    Some(())
+}
+
+pub fn unpack(sail: &[u8], body: &[u8]) -> Option<Vec<u8>> {
+    let original = source_terms(&sail)?;
+    let rows = assignments::read(&body)?;
+    let terms = assignments::writes(&rows,b"zvalue_name",true)?;
+    if !equal(&original,&terms) { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    width(&sail,&body,16,5,10,15,&mut out)?;
+    width(&sail,&body,32,8,23,127,&mut out)?;
+    width(&sail,&body,64,11,52,1023,&mut out)?;
+    put(&mut out,b"]");
+    let expected = finish(out)?;
+    if !equal(&expected,&terms) { return None; }
+    let names = std::source_text::replace_all(&body,b"Nonzzero",b"Nonzero")?;
+    let kinds = values(&names,b"zfptype = zFPType_@w@",true)?;
+    let labels = values(&sail,b"FPType_@w@",true)?;
+    let controls = values(&body,b"z_get_FPCRType_@w@(",true)?;
+    let events = values(&body,b"zFPProcessException(zFPExc_@w@,",true)?;
+    if !equal(&kinds,&labels) || !equal(&kinds,b"[\"Zero\",\"Denormal\",\"Infinity\",\"QNaN\",\"SNaN\",\"Nonzero\",\"Zero\",\"Zero\",\"Denormal\",\"Infinity\",\"QNaN\",\"SNaN\",\"Nonzero\",\"Zero\",\"Zero\",\"Denormal\",\"Infinity\",\"QNaN\",\"SNaN\",\"Nonzero\"]") { return None; }
+    if !equal(&controls,b"[\"FIZ\",\"FZ\",\"AH\",\"FZ16\",\"AHP\"]") ||
+       !equal(&events,b"[\"InputDenorm\",\"InputDenorm\"]") { return None; }
+    if !ordered(&body,b"zHaveAltFP(UNIT)\nzUsingAArch32(UNIT)\nnot(zisbfloat16)\nz_get_FPCRType_FZ16\nz_get_FPCRType_AHP\nif (zfzz)\nif (zfpexc)\nzFPProcessException(zFPExc_InputDenorm,\nif (have_exception)\nif (zfzz)\nif (zfpexc)\nzFPProcessException(zFPExc_InputDenorm,\nif (have_exception)\nzsign == UINT64_C(0b1)\nneg_real(&zvalue_name, zvalue_name)") { return None; }
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"fields",b"[[16,5,10,15],[32,8,23,127],[64,11,52,1023]]",false)?;
+    add(&mut fields,b"kinds",&kinds,false)?;
+    add(&mut fields,b"terms",&terms,false)?;
+    let data = object(&fields)?;
+    if data.len() <= 2 { return None; }
+    Some(data)
+}

@@ -18,6 +18,9 @@ contains the high halfword first. There are no stand-in handlers or
 forced exception flags in the reset program. All 12 recorded states
 before the final instruction, including the reset state, agree with
 the corresponding A32 or Thumb boot in the earlier collection.
+The [Makoto checker](pending_faults/README.md) compares all 55 fields
+in each state, checks the stop and repaired exit, and renders the
+ordered Lean cases.
 
 The stock C reaches `try_154099` in `z__InstructionExecute`. After
 restoring `have_exception` it falls through to a copy of `zgsz3250207`
@@ -35,7 +38,7 @@ the same encoding and word, the measured `SEE` and PC `0x1000`.
 The location is checked in the proof model and the dispatch probes. These runs
 used the object with SHA-256
 `4d9c8abf10047b6a29c4700923148894e3dee86cac7553cfd4782e8a5d600e23`.
-The [combined replay](dispatch_linked.py) recompiled 87 modules and
+The [combined replay](dispatch_links/src/closure.mkt) recompiled 87 modules and
 ran `leanchecker` on each. The 42 additional dependency checks include
 24 for the pending path and 18 for wrapper and dispatch composition.
 
@@ -52,8 +55,8 @@ and on the observations for the eleven-instruction setup.
 
 ## Reproduction
 
-Follow [the compiler guide](runtime-reads.md) through compilation of
-the fixed model. Use an absolute `packet` path to the unpacked dispatch
+Use Kamotsu from this checkout and follow [the compiler guide](runtime-reads.md)
+through compilation of the fixed model. Use an absolute `packet` path to the unpacked dispatch
 qualification. The first command builds the instrumented original,
 then links a separate driver to the same repaired Arm object used in
 the continuous execution. Use fresh paths for `pending-work`,
@@ -84,8 +87,18 @@ python3.12 -OBS "$d/dispatch_pending.py" --packet "$prior" \
   --model "$c/fixed/arm-v9.4-a/c/armv9.c" --build "$c/fixed/build.json" \
   --archive "$c/pending"
 if [ "$(uname)" = Darwin ]; then ulimit -S -s 65520; fi
-python3.12 -OBS "$d/dispatch_linked.py" --dispatch "$packet/arm64/dispatch" \
+python3.12 -OBS "$d/dispatch_audit.py" --linked --dispatch "$packet/arm64/dispatch" \
   --wrappers "$c/variant" --selection "$c/fixed/dispatch.json" \
   --pending "$c/pending" --lean-bin "$lean_bin" --out "$work/linked"
 cmp "$work/linked/report.json" "$c/linked/report.json"
+~~~
+
+The portable test uses a synthetic C fragment and reset histories.
+The second command checks the 13 changed histories and exits against
+the retained collection without building a model.
+
+~~~sh
+sh "$d/pending_faults/test.sh"
+python3.12 -OBS "$d/dispatch_pending.py" --controls --packet "$prior" \
+  --reference "$packet/arm64/thumb/collection" --archive "$c/pending"
 ~~~

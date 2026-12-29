@@ -1,0 +1,45 @@
+# S1 release and certificate checks
+
+[Product replay](../../lean/audit/S1/product_bounds.sh) consumes either a
+proof report and lock or a verified product release. [Direct certificate
+replay](../../lean/audit/S1/data_cert.sh) checks releases of `steps`,
+`product` and `chain`, plus the Ukehi question corpus. See the
+[reproduction commands](../../lean/audit/S1/data_cert.md) for the frozen
+compiler and the historical checker option.
+
+The process adapters run the real compiler, verifier, Ukehi observer,
+Lean and leanchecker. Makoto checks the inputs at each boundary.
+
+* `compiler` reconstructs the build inventory, selects evidence bytes by
+  digest in obligation order and extracts the exact observed fields.
+  `lockfile` reads the compiler's version-one lock via `toml_v1`.
+* `archive` binds the Core, ordered goals, selector, weights, receipts
+  and every direct checker invocation. Independent native readers rebuild
+  statements, release identifiers, signed matrix calls and the checker
+  declaration. A cache entry alone cannot establish an accepted release.
+* `product` prepares the selected proof requests and checks the VM
+  transcript. [s1_product](../s1_product/README.md) builds typed Lean
+  declarations using checkout templates and the archived bytes.
+* `cert` measures the import graph and names every theorem in source
+  order. `release` reconstructs VM expectations from the original
+  functions. `changes` selects proof paths and alters exactly the specified
+  fields of negative fixtures. The report checker independently matches
+  the source map, replay logs, controls and refusal counts.
+
+The historical profile-3 proof names its original driver as a hashed
+input. Its source is read from Git as data only. The archived kernel
+must match the audited digest chosen by the caller. The default uses
+the checkout and `--historical-kernel` reads the fixed Git revision
+`d049ba5e` for both the digest and its Lean checker definitions. A
+successful archive comparison performs no Rust or Lean run.
+
+Use a Kamotsu built from this checkout for the helper tests.
+
+```sh
+bash formal/native/s1_data/test.sh
+bash formal/native/s1_product/test.sh
+```
+
+The tests use disposable synthetic inputs. A full certificate qualification
+requires the original release sources and a report matching the published
+digest.

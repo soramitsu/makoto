@@ -1,0 +1,376 @@
+// Bind the three linked routines, benchmark and signed source to the
+// archived proof inputs. The proof engine sees these same snapshots.
+use std::bytes::equal;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::encoded;
+use std::json_value::same_encoded;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_members::object;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_order::sorted_ascii;
+use std::sha256::hex;
+
+fn path(dir: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match std::path::join(&dir,&name) { Ok(p) => Some(p), Err(_) => None, }
+}
+
+fn read(dir: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let p = path(&dir,&name)?;
+    match std::file_snapshot::read(&p,67108864) { Ok(data) => Some(data), Err(_) => None, }
+}
+
+fn json(dir: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let data = read(&dir,&name)?;
+    sorted_ascii(&data)
+}
+
+fn digest(dir: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let p = path(&dir,&name)?;
+    match std::file_snapshot::digest(&p,1073741824) { Ok(d) => copy(&d.hash), Err(_) => None, }
+}
+
+fn write(dir: &[u8], name: &[u8], data: &[u8]) -> Option<()> uses alloc,fs {
+    let p = path(&dir,&name)?;
+    match std::fs::write_new(&p,&data) { Ok(_) => Some(()), Err(_) => None, }
+}
+
+fn text(doc: &[u8], at: usize, key: &[u8]) -> Option<Vec<u8>> uses alloc {
+    string(&doc,field(&doc,at,&key))
+}
+
+fn require(doc: &[u8], at: usize, key: &[u8], expected: &[u8]) -> Option<()> uses alloc {
+    let value = text(&doc,at,&key)?;
+    if !equal(&value,&expected) { return None; }
+    Some(())
+}
+
+fn number(out: &mut Vec<u8>, key: &[u8], value: u64) -> Option<()> uses alloc {
+    let n = std::decimal::digits(value)?;
+    add(&mut out,&key,&n,false)
+}
+
+// Receipt directories can point at their parent, or a proofs-* child.
+// Only send one complete basename over the shell boundary.
+fn archive(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let p = field(&d,0,b"proof_directory");
+    if p == d.len() { return copy(b"."); }
+    let name = string(&d,p)?;
+    if equal(&name,b".") { return Some(name); }
+    if !std::bytes::starts_with(&name,b"proofs-") { return None; }
+    for i in 0usize..name.len() {
+        if i >= name.len() || name[i] < 32 || name[i] == 47 { return None; }
+    }
+    Some(name)
+}
+
+fn signed_id(prefix: &[u8], input: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let data = concat(&prefix,&input)?;
+    let hash = hex(&data);
+    concat(b"sha256:",&hash)
+}
+
+fn checked_identity(work: &[u8], name: &[u8], signed: &[u8], image: &[u8], exact: bool) -> Option<Vec<u8>> uses alloc,fs {
+    let raw = read(&work,&name)?;
+    let record = sorted_ascii(&raw)?;
+    let second = concat(&name,b"-copy")?;
+    let other = read(&work,&second)?;
+    if exact {
+        if !equal(&raw,&other) { return None; }
+    } else {
+        let copy = sorted_ascii(&other)?;
+        if !equal(&record,&copy) { return None; }
+    }
+    let key = if equal(&name,b"text") { b"source" } else { b"signed" };
+    if !same_encoded(&record,field(&record,0,&key),&signed,0) { return None; }
+    require(&record,0,b"image_sha256",&image)?;
+    Some(record)
+}
+
+fn assertion(work: &[u8], directory: &[u8], report: &[u8], key: &[u8]) -> Option<()> uses alloc,fs {
+    let dir = path(&work,&directory)?;
+    let cnf = digest(&dir,b"problem.cnf")?;
+    let lrat = digest(&dir,b"refutation.lrat")?;
+    let at = field(&report,0,&key);
+    require(&report,at,b"cnf",&cnf)?;
+    require(&report,at,b"lrat",&lrat)
+}
+
+struct Entry {
+    fid: usize,
+    pc: u64,
+    code: Vec<u8>,
+    obligations: usize,
+}
+
+fn entry(core: &[u8], image: &[u8], ranges: &[u8], module_name: &[u8], name: &[u8]) -> Option<Entry> uses alloc {
+    let functions = array_offsets(&core,field(&core,0,b"fns"))?;
+    let mut fid = functions.len();
+    for i in 0usize..functions.len() {
+        if i >= functions.len() { return None; }
+        let n = field(&core,functions[i],b"name");
+        let m = text(&core,n,b"module")?;
+        let routine = text(&core,n,b"name")?;
+        if equal(&m,&module_name) && equal(&routine,&name) {
+            if fid != functions.len() { return None; }
+            fid = i;
+        }
+    }
+    if fid >= functions.len() { return None; }
+    let obligations = count(&core,field(&core,functions[fid],b"ensures"))?;
+    let rows = array_offsets(&ranges,0)?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let r = rows[i];
+        if unsigned(&ranges,item(&ranges,r,0))? == fid as u64 {
+            let pc = unsigned(&ranges,item(&ranges,r,1))?;
+            let offset = unsigned(&ranges,item(&ranges,r,2))?;
+            let size = unsigned(&ranges,item(&ranges,r,3))?;
+            if offset >= image.len() as u64 || size > image.len() as u64 { return None; }
+            let a = offset as usize;
+            let n = size as usize;
+            if a >= image.len() || n > image.len()-a || n == 0 || n%4 != 0 { return None; }
+            let code = copy(&image[a..a+n])?;
+            return Some(Entry { fid: fid, pc: pc, code: code, obligations: obligations });
+        }
+    }
+    None
+}
+
+fn write_projection(work: &[u8], entry: &Entry, child: &Entry) -> Option<()> uses alloc,fs {
+    let ids = json(&work,b"ids")?;
+    if unsigned(&ids,item(&ids,0,0))? != entry.fid as u64 ||
+        unsigned(&ids,item(&ids,0,1))? != child.fid as u64 { return None; }
+    let pc = std::decimal::digits(entry.pc)?;
+    write(&work,b"address",&pc)?;
+    write(&work,b"code",&entry.code)?;
+    write(&work,b"child",&child.code)
+}
+
+fn benchmark(work: &[u8], source: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let bench = json(&work,b"benchmark")?;
+    let program = read(&work,b"program")?;
+    let mut n = program.len();
+    if n > 0 && program[n-1] == 10 { n -= 1; }
+    let id = signed_id(b"makoto.core.v1\0",&program[0..n])?;
+    let at = field(&bench,0,b"benchmark_program");
+    let library = text(&source,0,b"core")?;
+    require(&bench,at,b"benchmark_core",&id)?;
+    require(&bench,at,b"library_core",&library)?;
+    Some(id)
+}
+
+fn initializer(out: &mut Vec<u8>, work: &[u8], start: &Entry, writer: &Entry, text: &[u8], program: &[u8]) -> Option<()> uses alloc,fs {
+    let decls = digest(&work,b"inputs/definitions")?;
+    let signed = digest(&work,b"public-folder/block/MakotoPkg/Defs.lean")?;
+    if !equal(&decls,&signed) { return None; }
+    let row = field(&text,0,b"encoder");
+    require(&text,row,b"theorem",b"Norito.Release.EncoderText.verified")?;
+    let h = digest(&work,b"text-folder/EncoderText.lean")?;
+    require(&text,row,b"proof_sha256",&h)?;
+    let h = digest(&work,b"text-folder/TextWriter.lean")?;
+    require(&text,0,b"proof_sha256",&h)?;
+    if unsigned(&text,field(&text,row,b"start"))? != writer.pc { return None; }
+    write_projection(&work,&start,&writer)?;
+    let hash = hex(&start.code);
+    add(&mut out,b"machine_sha256",&hash,true)?;
+    add(&mut out,b"entry",b"encoder::start",true)?;
+    number(&mut out,b"entry_address",start.pc)?;
+    number(&mut out,b"entry_words",(start.code.len()/4) as u64)?;
+    number(&mut out,b"returned_bytes",40)?;
+    number(&mut out,b"signed_obligations",start.obligations as u64)?;
+    add(&mut out,b"changed_source_clause",b"minimum frame offset",true)?;
+    add(&mut out,b"benchmark_operand_control",b"true",false)?;
+    add(&mut out,b"benchmark_core",&program,true)?;
+    let layout = read(&work,b"layout")?;
+    add(&mut out,b"prepared_layout",&layout,true)?;
+    let owned = digest(&work,b"text")?;
+    add(&mut out,b"encoder_text_receipt_sha256",&owned,true)?;
+    add(&mut out,b"theorems",b"[\"EncoderStart.start\",\"EncoderStart.writeText\",\"PreparedStart.writeText\"]",false)?;
+    add(&mut out,b"scope",b"Linked Darwin ARM64 library, all layouts and 64-bit alignments, mapped disjoint Writer, output and Text loans with a returning memcpy. The two-call composition ends at the Writer passed to seal.",true)
+}
+
+fn dispatcher(out: &mut Vec<u8>, work: &[u8], seal: &Entry, child: &Entry) -> Option<()> uses alloc,fs {
+    write_projection(&work,&seal,&child)?;
+    let hash = hex(&seal.code);
+    let linked = hex(&child.code);
+    let core = digest(&work,b"inputs/core")?;
+    add(&mut out,b"core_sha256",&core,true)?;
+    add(&mut out,b"machine_sha256",&hash,true)?;
+    add(&mut out,b"entry",b"encoder::seal",true)?;
+    number(&mut out,b"start",seal.pc)?;
+    number(&mut out,b"words",(seal.code.len()/4) as u64)?;
+    number(&mut out,b"callee",child.pc)?;
+    number(&mut out,b"callee_words",(child.code.len()/4) as u64)?;
+    add(&mut out,b"callee_sha256",&linked,true)?;
+    add(&mut out,b"source_control",b"minimumFrame",true)?;
+    add(&mut out,b"theorem",b"Norito.Release.EncoderSealResult.fromMemory",true)?;
+    add(&mut out,b"domain",b"Typed Writer fields, disjoint mapped ABI loans, normal returns of frame callees. The success bound holds for arbitrary frame effects on memory.",true)
+}
+
+fn compose(out: &mut Vec<u8>, work: &[u8], source: &[u8], image: &[u8], program: &[u8],
+           bench: &[u8], start: &Entry, seal: &Entry) -> Option<()> uses alloc,fs {
+    let init = checked_identity(&work,b"start",&source,&image,true)?;
+    let end = checked_identity(&work,b"seal",&source,&image,true)?;
+    let owned = digest(&work,b"text")?;
+    require(&init,0,b"benchmark_core",&program)?;
+    require(&init,0,b"benchmark_receipt_sha256",&bench)?;
+    require(&init,0,b"encoder_text_receipt_sha256",&owned)?;
+    let h = hex(&start.code);
+    require(&init,0,b"machine_sha256",&h)?;
+    let h = hex(&seal.code);
+    require(&end,0,b"machine_sha256",&h)?;
+    assertion(&work,b"start-folder/bits",&init,b"native_equations")?;
+    assertion(&work,b"seal-folder/callee",&end,b"callee_assertion")?;
+    add(&mut out,b"theorem",b"Norito.Release.PreparedSeal.encodePrepared",true)?;
+    add(&mut out,b"library_theorem",b"Norito.Release.PreparedSeal.encode",true)?;
+    add(&mut out,b"call_sequence",b"[\"encoder::start\",\"encoder::write_text\",\"encoder::seal\"]",false)?;
+    let init_hash = digest(&work,b"start")?;
+    let end_hash = digest(&work,b"seal")?;
+    add(&mut out,b"start_receipt_sha256",&init_hash,true)?;
+    add(&mut out,b"seal_receipt_sha256",&end_hash,true)?;
+    add(&mut out,b"benchmark_program_core",&program,true)?;
+    add(&mut out,b"controls",b"[\"stale writer cursor\",\"changed output loan\",\"substituted seal schema operand\",\"changed seal result destination\",\"changed Some return\",\"changed None return\"]",false)?;
+    add(&mut out,b"scope",b"The complete typed encode_prepared Core calls three signed library entries on mapped ABI loans and returns the seal cursor on success or zero on refusal. The source match consumes the native seal Option tag and size. The optimized benchmark entry instructions and physical Writer loan are outside this composition. Successful sealing effects are a parameter. Imported memory operations are assumed to return.",true)
+}
+
+fn admit(mode: &[u8], work: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let signed = json(&work,b"signed")?;
+    let image = read(&work,b"inputs/image")?;
+    let ranges = json(&work,b"ranges")?;
+    let core = json(&work,b"inputs/core")?;
+    let h = hex(&image);
+    let mut out: Vec<u8> = vec_new();
+    add(&mut out,b"signed",&signed,false)?;
+    add(&mut out,b"image_sha256",&h,true)?;
+    let exact = equal(&mode,b"join");
+    if !exact {
+        let certificate = json(&work,b"inputs/ofuda")?;
+        let declarations = read(&work,b"inputs/definitions")?;
+        let id = signed_id(b"makoto.definitions.v1\0",&declarations)?;
+        require(&certificate,0,b"definitions",&id)?;
+    }
+    if equal(&mode,b"seal") {
+        let seal = entry(&core,&image,&ranges,b"encoder",b"seal")?;
+        let child = entry(&core,&image,&ranges,b"frame",b"seal_frame")?;
+        dispatcher(&mut out,&work,&seal,&child)?;
+    } else {
+        let public = checked_identity(&work,b"public",&signed,&h,exact)?;
+        let text = checked_identity(&work,b"text",&signed,&h,exact)?;
+        let public_hash = digest(&work,b"public")?;
+        require(&text,0,b"public_receipt_sha256",&public_hash)?;
+        let program = benchmark(&work,&signed)?;
+        let bench = digest(&work,b"benchmark")?;
+        add(&mut out,b"benchmark_receipt_sha256",&bench,true)?;
+        let init = entry(&core,&image,&ranges,b"encoder",b"start")?;
+        let writer = entry(&core,&image,&ranges,b"encoder",b"write_text")?;
+        let hash = hex(&writer.code);
+        require(&text,field(&text,0,b"encoder"),b"machine_sha256",&hash)?;
+        if exact {
+            let seal = entry(&core,&image,&ranges,b"encoder",b"seal")?;
+            compose(&mut out,&work,&signed,&h,&program,&bench,&init,&seal)?;
+        } else if equal(&mode,b"start") {
+            initializer(&mut out,&work,&init,&writer,&text,&program)?;
+        } else { return None; }
+    }
+    object(&out)
+}
+
+fn sharing(work: &[u8], name: &[u8], modules: &[u8]) -> Option<()> uses alloc,fs {
+    let report = json(&work,&name)?;
+    let required = field(&report,0,b"compiled_modules");
+    let checked = member_offsets(&report,required)?;
+    let rows = member_offsets(&modules,0)?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let key = string(&modules,rows[i].key)?;
+        let previous = field(&report,required,&key);
+        if previous < report.len() && !same_encoded(&modules,rows[i].value,&report,previous) {
+            return None;
+        }
+    }
+    Some(())
+}
+
+fn mutations(work: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let cases = json(&work,b"cases")?;
+    let rows = array_offsets(&cases,0)?;
+    let mut out = std::byte_writer::writer();
+    std::byte_writer::put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let control = encoded(&cases,item(&cases,rows[i],0))?;
+        if i > 0 { std::byte_writer::put(&mut out,b","); }
+        std::byte_writer::put(&mut out,&control);
+    }
+    std::byte_writer::put(&mut out,b"]");
+    std::byte_writer::finish(out)
+}
+
+fn complete(mode: &[u8], work: &[u8], stage: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let prior = json(&work,b"admitted")?;
+    let report = json(&work,b"observations")?;
+    let mut out: Vec<u8> = vec_new();
+    add(&mut out,b"proof_directory",&stage,true)?;
+    let modules = encoded(&report,field(&report,0,b"compiled_modules"))?;
+    add(&mut out,b"compiled_modules",&modules,false)?;
+    add_value(&mut out,b"stale_module_control",&report,field(&report,0,b"stale_module_control"))?;
+    let hashes = field(&report,0,b"modules");
+    if equal(&mode,b"join") {
+        sharing(&work,b"public",&modules)?;
+        sharing(&work,b"text",&modules)?;
+        sharing(&work,b"start",&modules)?;
+        sharing(&work,b"seal",&modules)?;
+        add_value(&mut out,b"proof_sha256",&report,field(&report,hashes,b"PreparedSeal"))?;
+        add_value(&mut out,b"control_sha256",&report,field(&report,hashes,b"PreparedSealControls"))?;
+    } else {
+        add_value(&mut out,b"modules",&report,hashes)?;
+        let sat = field(&report,0,b"sat");
+        if equal(&mode,b"start") {
+            let controls = mutations(&work)?;
+            add(&mut out,b"native_mutations",&controls,false)?;
+            add_value(&mut out,b"native_equations",&report,sat)?;
+        } else if equal(&mode,b"seal") {
+            let sources = json(&work,b"sources")?;
+            add_value(&mut out,b"native_mutations",&sources,field(&sources,0,b"controls"))?;
+            add_value(&mut out,b"callee_assertion",&report,sat)?;
+        } else { return None; }
+    }
+    let extra = object(&out)?;
+    let combined = std::json_edit::union(&prior,&extra)?;
+    let canonical = sorted_ascii(&combined)?;
+    let pretty = std::json_text::indented(&canonical,2)?;
+    concat(&pretty,b"\n")
+}
+
+pub fn receipt(task: &[u8]) -> Option<Vec<u8>> {
+    if task.len() < 5 { return None; }
+    if equal(&task,b"canonical") || equal(&task,b"archive") {
+        let data = read_argument(2,67108864)?;
+        let doc = sorted_ascii(&data)?;
+        if equal(&task,b"archive") { return archive(&doc); }
+        return Some(doc);
+    }
+    let mode = path_argument(2)?;
+    let work = path_argument(3)?;
+    if equal(&task,b"admit") { return admit(&mode,&work); }
+    if equal(&task,b"complete") {
+        let stage = path_argument(4)?;
+        return complete(&mode,&work,&stage);
+    }
+    if equal(&task,b"render") {
+        let source = read_argument(3,67108864)?;
+        let code = read_argument(4,67108864)?;
+        return std::source_text::replace_unique(&source,&mode,&code);
+    }
+    None
+}

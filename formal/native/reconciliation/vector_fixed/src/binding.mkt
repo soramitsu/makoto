@@ -1,0 +1,162 @@
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::byte_fields::column;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::json::item;
+use std::json::field;
+use std::json_members::add;
+use std::json_members::object;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::template::render_one;
+use std::template::render_two;
+use std::sha256::hex;
+use std::source_text::replace_first;
+use matching::ordered;
+use support::definition;
+
+fn controls() -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[[\"FPUnpackBase__1\",\"INT64_C(-14)\",\"INT64_C(-13)\"]");
+    put(&mut out,b",[\"FPUnpackBase__1\",\"64 - 52\",\"64 - 51\"]");
+    put(&mut out,b",[\"FPUnpackBase__1\",\"INT64_C(1000000)\",\"INT64_C(100)\"]");
+    put(&mut out,b",[\"FPUnpackBase__1\",\"z_get_FPCRType_FZ16\",\"z_get_FPCRType_FZ\"]");
+    put(&mut out,b",[\"FPToFixed\",\"gt_real(zerror\",\"lt_real(zerror\"]");
+    put(&mut out,b",[\"FPToFixed\",\"zFPRounding_POSINF !=\",\"zFPRounding_NEGINF !=\"]");
+    put(&mut out,b",[\"FPToFixed\",\"zFPExc_Inexact\",\"zFPExc_InvalidOp\"]");
+    put(&mut out,b",[\"FPToFixed\",\"zFPType_QNaN\",\"zFPType_SNaN\"]");
+    put(&mut out,b",[\"SignedSatQ\",\"gt(zi,\",\"lt(zi,\"]");
+    put(&mut out,b",[\"UnsignedSatQ\",\"zsaturated = true\",\"zsaturated = false\"]");
+    put(&mut out,b",[\"FPProcessException\",\"INT64_C(8)\",\"INT64_C(9)\"]");
+    put(&mut out,b",[\"AArch64_FPTrappedException\",\"INT64_C(7)\",\"INT64_C(6)\"]");
+    put(&mut out,b",[\"FPUnpackBase\",\"zisbfloat16 = false\",\"zisbfloat16 = true\"]");
+    put(&mut out,b",[\"runtime\",\"mpz_fdiv_q(*rop, mpq_numref(op)\",\"mpz_tdiv_q(*rop, mpq_numref(op)\"]");
+    put(&mut out,b",[\"runtime\",\"pexp >>= 1\",\"pexp >>= 2\"]");
+    put(&mut out,b",[\"runtime\",\"mpz_tstbit(n, i + start)\",\"mpz_tstbit(n, i)\"]");
+    put(&mut out,b",[\"source\",\"value_name * 2.0 ^ fbits\",\"value_name + 2.0 ^ fbits\"]]");
+    finish(out)
+}
+
+fn evaluate(name: &[u8], sail: &[u8], body: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if equal(&name,b"FPUnpackBase__1") { return unpacking::unpack(&sail,&body); }
+    if equal(&name,b"FPToFixed") { return rounding::check(&sail,&body); }
+    if equal(&name,b"SignedSatQ") { return saturation::check(&sail,&body,false); }
+    if equal(&name,b"UnsignedSatQ") { return saturation::check(&sail,&body,true); }
+    if equal(&name,b"FPProcessException") { return support::events(&sail,&body); }
+    if equal(&name,b"runtime") { return support::runtime(&body); }
+    if equal(&name,b"AArch64_FPTrappedException") {
+        if !support::trap(&sail,&body) { return None; }
+    } else if !equal(&name,b"ExceptionSyndrome") && !support::dispatch(&name,&sail,&body) { return None; }
+    copy(b"ok")
+}
+
+fn check_changes(table: &[u8], name: &[u8], sail: &[u8], body: &[u8]) -> Option<usize> uses alloc {
+    let rows = array_offsets(&table,0)?;
+    let mut checked = 0usize;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let pos = rows[i];
+        let k = string(&table,item(&table,pos,0))?;
+        let source = equal(&k,b"source") && equal(&name,b"FPToFixed");
+        if !source && !equal(&k,&name) { continue; }
+        let before = string(&table,item(&table,pos,1))?;
+        let after = string(&table,item(&table,pos,2))?;
+        let accepted = if source {
+            let changed = replace_first(&sail,&before,&after)?;
+            evaluate(&name,&changed,&body)
+        } else {
+            let changed = replace_first(&body,&before,&after)?;
+            evaluate(&name,&sail,&changed)
+        };
+        match accepted {
+            Some(_) => { return None; },
+            None => {
+                if checked >= 17 { return None; }
+                checked += 1;
+            },
+        }
+    }
+    Some(checked)
+}
+
+fn field_getter(out: &mut Vec<u8>, model: &[u8], bits: &[u8], name: &[u8], pos: &[u8]) -> Option<()> uses alloc {
+    let getter = render_one(b"z_get_FPCRType_@0@",&name)?;
+    let code = string(&model,field(&model,0,&getter))?;
+    let label = render_two(b"@0@ : @1@,",&name,&pos)?;
+    let shift = render_one(b">> INT64_C(@0@)));",&pos)?;
+    if find(&bits,&label,0) >= bits.len() || find(&code,&shift,0) >= code.len() { return None; }
+    let digest = hex(&code);
+    add(&mut out,&getter,&digest,true)
+}
+
+fn helpers(model: &[u8], base: &[u8], prelude: &[u8], stubs: &[u8], config: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let bits = std::source_text::section(&base,b"bitfield FPCRType : bits(64)",b"\n  }")?;
+    let mut out: Vec<u8> = vec_new();
+    field_getter(&mut out,&model,&bits,b"FIZ",b"0")?;
+    field_getter(&mut out,&model,&bits,b"AH",b"1")?;
+    field_getter(&mut out,&model,&bits,b"FZ16",b"19")?;
+    field_getter(&mut out,&model,&bits,b"FZ",b"24")?;
+    field_getter(&mut out,&model,&bits,b"AHP",b"26")?;
+    let accumulated = definition(&stubs,b"function GetAccumulatedFPExceptions ")?;
+    let ase = definition(&stubs,b"function IsASEInstruction ")?;
+    if find(&accumulated,b"return(__UNKNOWN_",0) >= accumulated.len() ||
+        find(&ase,b"return(__UNKNOWN_",0) >= ase.len() { return None; }
+    if find(&config,b"x == \"vector instructions set TFV to 1\" then {\n        return(true)",0) >= config.len() ||
+        find(&config,b"x == \"Support trapping of floating-point exceptions\" then {\n        return(true)",0) >= config.len() { return None; }
+    if find(&prelude,b"get_slice_int(hi - lo + 1, i, lo)",0) >= prelude.len() ||
+        find(&prelude,b"(integer_subrange(i, n, n))[0]",0) >= prelude.len() { return None; }
+    let sub = string(&model,field(&model,0,b"zinteger_subrange"))?;
+    let access = string(&model,field(&model,0,b"zinteger_access"))?;
+    if !ordered(&sub,b"sub_int(&@w@, zhi, zlo)\nINT64_C(1)\nadd_int(\nget_slice_int(@*@, @w@, zi, zlo)") { return None; }
+    if !ordered(&access,b"zinteger_subrange(&@w@, zi, zn, zn)\nUINT64_C(1) & (@*@ >> INT64_C(0))") { return None; }
+    let sub_hash = hex(&sub);
+    let bit_hash = hex(&access);
+    add(&mut out,b"integer_subrange",&sub_hash,true)?;
+    add(&mut out,b"integer_access",&bit_hash,true)?;
+    object(&out)
+}
+
+pub fn assemble(model: &[u8], runtime: &[u8], base: &[u8], prelude: &[u8], stubs: &[u8], config: &[u8]) -> Option<Vec<u8>> {
+    let auxiliary = helpers(&model,&base,&prelude,&stubs,&config)?;
+    let tests = controls()?;
+    let mut fields: Vec<u8> = vec_new();
+    let mut bodies: Vec<u8> = vec_new();
+    let names = b"FPToFixed,FPUnpack__1,FPUnpackBase,FPUnpackBase__1,SignedSatQ,UnsignedSatQ,SatQ,FPProcessException,AArch64_FPTrappedException,ExceptionSyndrome";
+    let mut total = 0usize;
+    for i in 0usize..10 {
+        let span = column(&names,i,44)?;
+        let key = copy(&names[span.start..span.end])?;
+        let prefix = render_one(b"function @0@ ",&key)?;
+        let source = definition(&base,&prefix)?;
+        let label = render_one(b"z@0@",&key)?;
+        let body = string(&model,field(&model,0,&label))?;
+        let answer = evaluate(&key,&source,&body)?;
+        let n = check_changes(&tests,&key,&source,&body)?;
+        if n > 17 || total > 17 { return None; }
+        total += n;
+        let a = hex(&source);
+        let b = hex(&body);
+        let pair = render_two(b"[\"@0@\",\"@1@\"]",&a,&b)?;
+        add(&mut bodies,&key,&pair,false)?;
+        if i == 0 { add(&mut fields,b"conversion",&answer,false)?; }
+        if i == 3 { add(&mut fields,b"unpack",&answer,false)?; }
+        if i == 4 { add(&mut fields,b"signed",&answer,false)?; }
+        if i == 5 { add(&mut fields,b"unsigned",&answer,false)?; }
+        if i == 7 { add(&mut fields,b"trap",&answer,false)?; }
+    }
+    let library = support::runtime(&runtime)?;
+    let changed = check_changes(&tests,b"runtime",b"",&runtime)?;
+    if total > 17 || changed != 17-total { return None; }
+    let versions = object(&bodies)?;
+    add(&mut fields,b"bodies",&versions,false)?;
+    add(&mut fields,b"helpers",&auxiliary,false)?;
+    add(&mut fields,b"runtime",&library,false)?;
+    add(&mut fields,b"controls",&tests,false)?;
+    add(&mut fields,b"fpcr",b"{\"AH\":1,\"AHP\":26,\"FIZ\":0,\"FZ\":24,\"FZ16\":19}",false)?;
+    let data = object(&fields)?;
+    if data.len() <= 2 { return None; }
+    Some(data)
+}

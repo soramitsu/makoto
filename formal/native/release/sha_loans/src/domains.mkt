@@ -1,0 +1,157 @@
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::integer;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::decimal::digits;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json_string::encode;
+use std::json_value::array_offsets;
+use std::json_value::boolean;
+use std::json_value::signed;
+use std::json_value::unsigned;
+use std::template::render;
+use std::template::render_one;
+
+struct Span {
+    stack: bool, writable: bool, symbolic: bool, align: u64,
+    address: Vec<u8>, size: Vec<u8>
+}
+
+fn decimal(n: i64) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    integer(&mut out,n);
+    finish(out)
+}
+
+fn span(d: &[u8], row: usize) -> Option<Span> uses alloc {
+    let region = field(&d,row,b"region");
+    let stack = is_value(&d,region,b"\"stack\"");
+    if !stack && !is_value(&d,region,b"\"out\"") { return None; }
+    let off = signed(&d,field(&d,row,b"offset"))?;
+    let align = unsigned(&d,field(&d,row,b"align"))?;
+    let writable = boolean(&d,field(&d,row,b"mutable"))?;
+    let count = field(&d,row,b"size");
+    let symbolic = is_value(&d,count,b"\"cap\"");
+    if align == 0 || (stack && symbolic) || (!stack && (!writable || off != 0)) { return None; }
+    let size = if symbolic { copy(b"cap")? } else { digits(unsigned(&d,count)?)? };
+    let base = if stack { copy(b"top")? } else { copy(b"out")? };
+    let args = [base,decimal(off)?];
+    let address = render(b"(@0@+(@1@))",&args)?;
+    Some(Span {stack:stack,writable:writable,symbolic:symbolic,align:align,address:address,size:size})
+}
+
+fn hypotheses(low: &[u8], spans: &[Span]) -> Option<Vec<u8>> uses alloc {
+    let mut params = writer();
+    put(&mut params,b"(top : Int)");
+    let mut assumptions = writer();
+    let stack = render_one(b" (stack : 0 ≤ top+(@0@) ∧ top < 2^64 ∧ top%16 = 0)",&low)?;
+    put(&mut assumptions,&stack);
+    let mut external = false;
+    for j in 0usize..spans.len() {
+        if j >= spans.len() { return None; }
+        if spans[j].stack { continue; }
+        if external { return None; }
+        external = true;
+        put(&mut params,b" (out : Int)");
+        if spans[j].symbolic {
+            put(&mut params,b" (cap : Int)");
+            put(&mut assumptions,b" (legal : 0 ≤ cap ∧ cap ≤ 65535)");
+        }
+        let args = [copy(&spans[j].size)?,copy(&low)?];
+        let claim = render(b" (output : 0 ≤ out ∧ out < 2^64 ∧ out+@0@ ≤ 2^64 ∧ (out+@0@ ≤ top+(@1@) ∨ top ≤ out))",&args)?;
+        put(&mut assumptions,&claim);
+    }
+    let text = finish(assumptions)?;
+    put(&mut params,&text);
+    finish(params)
+}
+
+fn checks(d: &[u8], tag: usize, low: &[u8], spans: &[Span]) -> Option<Vec<u8>> uses alloc {
+    let mut text = writer();
+    if !is_value(&d,tag,b"null") {
+        let value = unsigned(&d,tag)?;
+        if value >= 4 { return None; }
+        put(&mut text,b"(");
+        number(&mut text,value);
+        put(&mut text,b" : Nat) < 4 ∧ ");
+    }
+    for i in 0usize..spans.len() {
+        if i >= spans.len() { return None; }
+        if i > 0 { put(&mut text,b" ∧ "); }
+        let fields = [copy(&spans[i].address)?,copy(&spans[i].size)?,digits(spans[i].align)?];
+        let basic = render(b"0 ≤ @0@ ∧ @0@+@1@ ≤ 2^64 ∧ @0@%@2@ = 0 ∧ 0 ≤ (@1@ : Int) ∧ (@1@ : Int) ≤ 65535",&fields)?;
+        put(&mut text,&basic);
+        let claim = if spans[i].stack {
+            let args = [copy(&low)?,copy(&spans[i].address)?,copy(&spans[i].size)?];
+            render(b" ∧ top+(@0@) ≤ @1@ ∧ @1@+@2@ ≤ top",&args)?
+        } else { render(b" ∧ out = @0@ ∧ @1@ = (@1@ : Int)",&fields[0..2])? };
+        put(&mut text,&claim);
+    }
+    // The separation condition is needed whenever either operand is writable.
+    for i in 0usize..spans.len() {
+        if i >= spans.len() { return None; }
+        for j in 0usize..spans.len() {
+            if i >= spans.len() || j >= spans.len() { return None; }
+            if j <= i || (!spans[i].writable && !spans[j].writable) { continue; }
+            let args = [copy(&spans[i].size)?,copy(&spans[j].size)?,copy(&spans[i].address)?,copy(&spans[j].address)?];
+            let claim = render(b" ∧ (@0@ = (0 : Int) ∨ @1@ = (0 : Int) ∨ @2@+@0@ ≤ @3@ ∨ @3@+@1@ ≤ @2@)",&args)?;
+            put(&mut text,&claim);
+        }
+    }
+    finish(text)
+}
+
+pub fn domains(d: &[u8]) -> Option<Vec<u8>> {
+    if d.len() == 0 { return None; }
+    let rows = array_offsets(&d,0)?;
+    if rows.len() == 0 { return None; }
+    let mut source = writer();
+    put(&mut source,b"import Std\nset_option maxHeartbeats 1600000\n");
+    let mut props = writer();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        let pc = unsigned(&d,item(&d,row,0))?;
+        let low = decimal(signed(&d,item(&d,row,1))?)?;
+        let loans = array_offsets(&d,item(&d,row,5))?;
+        if loans.len() == 0 || loans.len() > 8 { return None; }
+        let mut spans: Vec<Span> = vec_new();
+        for j in 0usize..loans.len() {
+            if j >= loans.len() { return None; }
+            let value = span(&d,loans[j])?;
+            let room = vec_try_reserve(&mut spans,1);
+            if !room { return None; }
+            vec_push(&mut spans,value);
+        }
+        let params = hypotheses(&low,&spans)?;
+        let goal = checks(&d,item(&d,row,3),&low,&spans)?;
+        let args = [params,goal,digits(pc)?,digits(i as u64)?];
+        let block = render(b"theorem domains@2@_@3@ @0@ :\n    @1@ := by omega\n",&args)?;
+        let statement = render(b"∀ @0@, @1@",&args[0..2])?;
+        let quoted = encode(&statement)?;
+        if i > 0 { put(&mut props,b","); }
+        put(&mut props,&quoted);
+        put(&mut source,&block);
+    }
+    let text = finish(source)?;
+    let fields = [encode(&text)?,finish(props)?];
+    render(b"[@0@,[@1@]]",&fields)
+}
+
+pub fn alias(d: &[u8]) -> Option<Vec<u8>> {
+    if d.len() == 0 { return None; }
+    let spans = array_offsets(&d,0)?;
+    if spans.len() != 2 { return None; }
+    let ctx = spans[0];
+    let output = spans[1];
+    if !is_value(&d,field(&d,ctx,b"region"),b"\"stack\"")
+        || !is_value(&d,field(&d,output,b"region"),b"\"stack\"")
+        || !boolean(&d,field(&d,output,b"mutable"))?
+        || unsigned(&d,field(&d,ctx,b"size"))? != 104 || unsigned(&d,field(&d,output,b"size"))? != 32 { return None; }
+    let args = [decimal(signed(&d,field(&d,ctx,b"offset"))?)?,decimal(signed(&d,field(&d,output,b"offset"))?)?];
+    render(b"theorem aliasRefutesDisjoint (top : Int) : ¬(top+(@0@)+104 ≤ top+(@1@) ∨ top+(@1@)+32 ≤ top+(@0@)) := by omega\n",&args)
+}

@@ -1,0 +1,75 @@
+use domain::Entry;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::json::field;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::json_text::compact;
+use std::makoto_digest::v1;
+use std::makoto_digest::key;
+
+fn in_memory(objects: &[Object], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    for i in 0usize..objects.len() {
+        if i < objects.len() && equal(&objects[i].key,&name) { return copy(&objects[i].data); }
+    }
+    None
+}
+
+fn matches(doc: &[u8], p: usize, name: &[u8], expected: &[u8]) -> bool uses alloc {
+    match string(&doc,field(&doc,p,&name)) { Some(value) => equal(&value,&expected), None => false, }
+}
+
+fn corresponds(doc: &[u8], p: usize, expected: &Entry) -> bool uses alloc {
+    matches(&doc,p,b"id",&expected.name) && matches(&doc,p,b"goal",&expected.digest)
+}
+
+
+fn document(data: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let doc = compact(&data)?;
+    if !std::json_object::unique_names(&doc) { return None; }
+    Some(doc)
+}
+
+pub fn check(manifest: &[u8], inventory: &[u8], prelude: &[u8], directory: &[u8], objects: &[Object])
+    -> Option<Report> {
+    if manifest.len() == 0 { return None; }
+    let doc = document(&manifest)?;
+    let source = document(&inventory)?;
+    let tc = field(&doc,0,b"toolchain");
+    let version = profiles::rules(&doc,tc)?;
+    let kernel = string(&doc,field(&doc,tc,b"build"))?;
+    let expected = domain::derive(&prelude,&source,&kernel,version)?;
+    if expected.base.len() != 71 || !matches(&doc,tc,b"prelude",&expected.prelude)
+        || !matches(&doc,0,b"definitions",&expected.definitions) || !matches(&doc,0,b"base",&expected.base) { return None; }
+    let obligations = array_offsets(&doc,field(&doc,0,b"obligations"))?;
+    if obligations.len() != expected.goals.len() { return None; }
+    for i in 0usize..obligations.len() {
+        if i >= obligations.len() || i >= expected.goals.len() { return None; }
+        let p = obligations[i];
+        if !matches(&doc,p,b"status",b"proved") || !corresponds(&doc,p,&expected.goals[i]) { return None; }
+        let address = string(&doc,field(&doc,p,b"evidence"))?;
+        let data = evidence(&address,&directory,&objects,1073741824)?;
+        let cert = document(&data)?;
+        if !profiles::admits_profile(&cert,version) || !matches(&cert,0,b"base",&expected.base)
+            || !corresponds(&cert,0,&expected.goals[i]) { return None; }
+    }
+    if expected.base.len() != 71 { return None; }
+    let base = copy(&expected.base)?;
+    if base.len() != 71 { return None; }
+    Some(Report { count:obligations.len(), base:base })
+}
+
+pub fn evidence(address: &[u8], directory: &[u8], objects: &[Object], limit: usize)
+    -> Option<Vec<u8>> {
+    if address.len() != 71 { return None; }
+    if directory.len() > 0 {
+        if objects.len() != 0 { return None; }
+        return std::makoto_digest::load_v1(b"evidence",&directory,&address,limit);
+    }
+    let filename = key(&address)?;
+    let data = in_memory(&objects,&filename)?;
+    if data.len() > limit { return None; }
+    let actual = v1(b"evidence",&data)?;
+    if !equal(&actual,&address) { return None; }
+    Some(data)
+}

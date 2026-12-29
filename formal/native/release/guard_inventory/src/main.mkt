@@ -1,5 +1,9 @@
 // Inventory the failure calls of every linked function and preserve the
 // original, conditional statements of the individual memory proofs.
+mod protection;
+mod flow;
+use flow::failure_image;
+use protection::protected_calls;
 use std::byte_writer::Writer;
 use std::byte_writer::writer;
 use std::byte_writer::finish;
@@ -833,18 +837,30 @@ fn loans(out: &mut Writer, d: &[u8]) -> Option<bool>
 }
 
 fn run() -> Option<Vec<u8>>
-    uses env, fs, alloc
+    uses env, fs, alloc, io
 {
     let mut mode = [0u8;16];
     let n = os_arg(1, &mut mode);
     if n <= 0 { return None; }
     let mut extra = [0u8;1];
     let scanning = equal(&mode[0..n as usize], b"scan");
-    let more = os_arg(if scanning { 4 } else { 3 }, &mut extra);
+    let protect = equal(&mode[0..n as usize], b"protected");
+    let full_flow = equal(&mode[0..n as usize], b"flow");
+    let next = if full_flow { 8usize } else if protect { 5usize } else if scanning { 4usize } else { 3usize };
+    let more = os_arg(next, &mut extra);
     if more != -2 { return None; }
     let data = input(2)?;
     let d = compact(&data)?;
     let mut out = writer();
+    if full_flow {
+        let code = input(3)?;
+        return failure_image(&d,&code);
+    }
+    if protect {
+        let model = input(3)?;
+        let row = input(4)?;
+        return protected_calls(&d,&model,&row);
+    }
     if scanning {
         let raw = input(3)?;
         scan(&mut out, &d, &raw)?;

@@ -1,0 +1,85 @@
+// Exercise the same extension reader on each edited source and raw
+// dependency log. Keep interpretation of Lean diagnostics in proof_series.
+use std::byte_fields::line;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::concat;
+use std::json::field;
+use std::json::count;
+use std::json_string::encode;
+use std::json_value::string;
+use std::source_text::replace_first;
+
+fn entry(out: &mut Writer, name: &[u8], label: &[u8], data: &[u8]) -> Option<()> uses alloc {
+    let text = encode(&data)?;
+    put(&mut out,b"[\"");
+    put(&mut out,&name);
+    put(&mut out,b"\",\"");
+    put(&mut out,&label);
+    put(&mut out,b"\",");
+    put(&mut out,&text);
+    put(&mut out,b"],");
+    Some(())
+}
+
+fn change(out: &mut Writer, doc: &[u8], name: &[u8], label: &[u8],
+          before: &[u8], after: &[u8]) -> Option<()> uses alloc {
+    let source = string(&doc,field(&doc,0,&name))?;
+    let edited = replace_first(&source,&before,&after)?;
+    let file = concat(&name,b".lean")?;
+    entry(&mut out,&file,&label,&edited)
+}
+
+fn logs(out: &mut Writer, log: &[u8]) -> Option<()> uses alloc {
+    let changed = replace_first(&log,b"propext",b"sorryAx")?;
+    entry(&mut out,b"SeedArithmetic.log",b"unapproved axiom",&changed)?;
+    // Preserve each line ending, including those on wrapped dependencies.
+    let mut start = 0usize;
+    let mut pos = 0usize;
+    let mut reversed: Vec<u8> = vec_new();
+    while pos < log.len()
+        invariant start <= pos && pos <= log.len()
+        decreases log.len()-pos
+    {
+        start = pos;
+        pos = line(&log,pos)?.next;
+        if pos <= start || pos > log.len() { return None; }
+        reversed = concat(&log[start..pos],&reversed)?;
+    }
+    if start == 0 { return None; }
+    entry(&mut out,b"SeedArithmetic.log",b"reordered dependencies",&reversed)?;
+    entry(&mut out,b"SeedArithmetic.log",b"missing dependency",&log[0..start])
+}
+
+pub fn reader_edits(doc: &[u8], log: &[u8]) -> Option<Vec<u8>> {
+    if doc.len() == 0 || log.len() == 0 || log.len() > 4096 || count(&doc,0)? != 16 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..16usize {
+        let edit = match i {
+            0 => change(&mut out,&doc,b"SeedArithmetic",b"rotated threshold",b"0x1999999999999999",b"0x1999999999999998"),
+            1 => change(&mut out,&doc,b"SeedRemainder",b"high multiply",b"k.toNat / 2^64",b"k.toNat / 2^63"),
+            2 => change(&mut out,&doc,b"SeedMachine",b"stack register",b"if n = 31",b"if n = 30"),
+            3 => change(&mut out,&doc,b"SeedAssembler",b"logical immediate",b"rotation <<< 16",b"rotation <<< 17"),
+            4 => change(&mut out,&doc,b"SeedProgram",b"initial seed",b"0xcdef",b"0xcdee"),
+            5 => change(&mut out,&doc,b"SeedImage",b"embedded word",b"0xaa0003f6",b"0xaa0003f7"),
+            6 => change(&mut out,&doc,b"SeedMemory",b"padding overwrite",b"p.toNat + 154",b"p.toNat + 155"),
+            7 => change(&mut out,&doc,b"SeedStores",b"hash offset",b"8*(i-122)",b"8*(i-121)"),
+            8 => change(&mut out,&doc,b"SeedInvariant",b"scale factor",b"0x2545f4914f6cdd1d",b"0x2545f4914f6cdd1c"),
+            9 => change(&mut out,&doc,b"SeedDraws",b"payment quantity",b"high v (s.x 0) >>> 1",b"high v (s.x 0) >>> 2"),
+            10 => change(&mut out,&doc,b"SeedPaths",b"maintenance fork",b"(a s).1 % 5",b"(a s).1 % 3"),
+            11 => change(&mut out,&doc,b"SeedFields",b"unused payload",b"s.x 24, s.x 25",b"s.x 25, s.x 24"),
+            12 => change(&mut out,&doc,b"SeedPass",b"waiver test",b"(c s).1 % 10",b"(c s).1 % 5"),
+            13 => change(&mut out,&doc,b"SeedLoop",b"state propagation",b"iterateState next n (next x)",b"iterateState next n x"),
+            14 => change(&mut out,&doc,b"SeedDriver",b"short run",b"walk 1000000",b"walk 999999"),
+            15 => change(&mut out,&doc,b"SeedIsolation",b"zeroed payload",b"some (i.state.stk 176)",b"some 0"),
+            _ => None,
+        };
+        edit?;
+    }
+    logs(&mut out,&log)?;
+    put(&mut out,b"[\"CaptureRetail.olean\",\"parent object\",\"\"]]");
+    finish(out)
+}

@@ -150,8 +150,10 @@ fn matrix_name(out: &mut Writer, i: usize, j: usize) uses alloc {
     number(&mut out,j as u64);
 }
 
-fn safe_id(id: &[u8]) -> bool {
-    if !starts_with(&id,b"main::product#") { return false; }
+fn safe_id(id: &[u8], twice: bool) -> bool {
+    if twice {
+        if !starts_with(&id,b"main::twice#") { return false; }
+    } else if !starts_with(&id,b"main::product#") { return false; }
     for i in 0usize..id.len() {
         let c = id[i];
         if !(c >= 97 && c <= 122 || c >= 48 && c <= 57 || c == 58 || c == 35 || c == 46 || c == 95) {
@@ -161,7 +163,7 @@ fn safe_id(id: &[u8]) -> bool {
     true
 }
 
-fn declaration(out: &mut Writer, doc: &[u8], pos: usize, i: usize) -> Option<()> uses alloc {
+fn declaration(out: &mut Writer, doc: &[u8], pos: usize, i: usize, twice: bool) -> Option<()> uses alloc {
     let branches = array_offsets(&doc,field(&doc,pos,b"branches"))?;
     let ws = field(&doc,pos,b"weights");
     let weights = array_offsets(&doc,ws)?;
@@ -177,7 +179,7 @@ fn declaration(out: &mut Writer, doc: &[u8], pos: usize, i: usize) -> Option<()>
         put(&mut out,b"\n");
     }
     let id = string(&doc,field(&doc,pos,b"id"))?;
-    if !safe_id(&id) { return None; }
+    if !safe_id(&id,twice) { return None; }
     let quoted = encode_ascii(&id)?;
     let digest = string(&doc,field(&doc,pos,b"digest"))?;
     let hash = tagged(&digest)?;
@@ -283,7 +285,7 @@ fn receipt(doc: &[u8], pos: usize, i: usize, raw: &[u8]) -> Option<()> uses allo
 fn emit(out: &mut Writer, doc: &[u8], pos: usize, i: usize, raw: &[u8],
         skeleton: &[u8], package: bool) -> Option<()> uses alloc {
     receipt(&doc,pos,i,&raw)?;
-    declaration(&mut out,&doc,pos,i)?;
+    declaration(&mut out,&doc,pos,i,false)?;
     let mut parts: Vec<Vec<u8>> = vec_new();
     arg(&mut parts,digits(i as u64)?)?;
     arg(&mut parts,packed(&raw)?)?;
@@ -395,4 +397,72 @@ pub fn render_product(request: &[u8], core: &[u8], checker: &[u8]) -> Option<Vec
     }
     arg(&mut values,finish(records)?)?;
     render(&source,&values)
+}
+
+// The two programs use the same Lean Item type. The steps instance has
+// a different entry point, binder numbering and proof selector coverage.
+pub fn steps_items(trace: &[u8]) -> Option<Vec<u8>> {
+    if trace.len() == 0 { return None; }
+    let d = std::json_object::checked(&trace)?;
+    let rows = array_offsets(&d,0)?;
+    if rows.len() != 10 { return None; }
+    let mut out = writer();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        if !is_value(&d,field(&d,row,b"selector"),b"\"direct\"") { return None; }
+        let source = field(&d,row,b"mixedSource");
+        let names = array_offsets(&d,field(&d,source,b"binders"))?;
+        for j in 0usize..names.len() {
+            if j >= names.len() || j > usize::MAX-3 { return None; }
+            if unsigned(&d,item(&d,names[j],0))? != (j+3) as u64 { return None; }
+        }
+        if i > 0 { put(&mut out,b"\n"); }
+        declaration(&mut out,&d,row,i,true)?;
+    }
+    finish(out)
+}
+
+pub fn steps_source(trace: &[u8], core: &[u8], template: &[u8]) -> Option<Vec<u8>> {
+    let mut values: Vec<Vec<u8>> = vec_new();
+    arg(&mut values,packed(&core)?)?;
+    arg(&mut values,steps_core::render(&core)?)?;
+    arg(&mut values,steps_items(&trace)?)?;
+    arg(&mut values,digits(core.len() as u64)?)?;
+    render(&template,&values)
+}
+
+// Pack the complete archived bytes. Re-encoding a decoded certificate here
+// would hide a change in whitespace or field order from EvidenceWire.
+pub fn steps_evidence(base: &[u8], receipts: &[u8], template: &[u8]) -> Option<Vec<u8>> {
+    let mut values: Vec<Vec<u8>> = vec_new();
+    if base.len() != 71 { return None; }
+    arg(&mut values,tagged(&base)?)?;
+    let d = std::json_object::checked(&receipts)?;
+    let files = array_offsets(&d,0)?;
+    if files.len() != 10 { return None; }
+    let mut out = writer();
+    for i in 0usize..files.len() {
+        if i >= files.len() { return None; }
+        if i > 0 { put(&mut out,b"\n"); }
+        let raw = string(&d,files[i])?;
+        if raw.len() == 0 { return None; }
+        let data = packed(&raw)?;
+        let name = digits(i as u64)?;
+        put(&mut out,b"def file");
+        put(&mut out,&name);
+        put(&mut out,b" : List UInt8 :=\n  ");
+        put(&mut out,&data);
+        put(&mut out,b"\ntheorem spelled");
+        put(&mut out,&name);
+        put(&mut out,b" : EvidenceWire.canonical (direct (item");
+        put(&mut out,&name);
+        put(&mut out,b".expected base) item");
+        put(&mut out,&name);
+        put(&mut out,b".weights) = some file");
+        put(&mut out,&name);
+        put(&mut out,b" := by\n  decide +kernel\n");
+    }
+    arg(&mut values,finish(out)?)?;
+    render(&template,&values)
 }

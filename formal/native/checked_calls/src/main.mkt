@@ -1,0 +1,774 @@
+mod machine;
+use machine::Routine;
+use machine::execute;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::decimal_bytes;
+use std::bytes::equal;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::json::field;
+use std::json::is_value;
+use std::json_object::checked;
+use std::json_value::unsigned;
+use std::json_value::signed;
+use std::json_value::string;
+use std::json_value::array_offsets;
+
+fn routine(d: &[u8], node: usize, target: u64) -> Option<Routine> uses alloc {
+    let base = unsigned(&d,field(&d,node,b"base"))?;
+    let code = field(&d,node,b"code");
+    let offsets = array_offsets(&d,code)?;
+    let count = offsets.len();
+    if base%4 != 0 || target%4 != 0 || count == 0 || count > 512 { return None; }
+    let mut words = [0u32;512];
+    for i in 0usize..count {
+        if i >= 512 || i >= offsets.len() { return None; }
+        let value = unsigned(&d,offsets[i])?;
+        if value > 0xffffffff { return None; }
+        words[i] = value as u32;
+    }
+    Some(Routine {base:base,target:target,get:0,utf:0,words:words,count:count})
+}
+
+fn short(kind: usize) -> Option<Vec<u8>> uses alloc {
+    if kind == 0 { return copy(b"get_span"); }
+    if kind == 1 { return copy(b"open_entries"); }
+    if kind == 2 { return copy(b"open_map"); }
+    if kind == 3 { return copy(b"open_sequence"); }
+    if kind == 4 { return copy(b"next_element"); }
+    if kind == 5 { return copy(b"next_entry"); }
+    if kind == 6 { return copy(b"read_bytes"); }
+    if kind == 7 { return copy(b"read_field"); }
+    if kind == 10 { return copy(b"write_field"); }
+    if kind == 11 { return copy(b"write_bytes"); }
+    if kind == 12 { return copy(b"write_string"); }
+    if kind == 13 { return copy(b"read_string"); }
+    if kind == 14 { return copy(b"put_tagged"); }
+    if kind == 15 { return copy(b"write_option"); }
+    if kind == 16 { return copy(b"write_result"); }
+    if kind == 17 { return copy(b"write_option"); }
+    if kind == 18 { return copy(b"write_result"); }
+    if kind == 19 { return copy(b"write_field"); }
+    if kind == 20 { return copy(b"write_bytes"); }
+    if kind == 21 { return copy(b"write_string"); }
+    if kind == 22 { return copy(b"write_array"); }
+    if kind == 23 { return copy(b"finish_field"); }
+    if kind == 24 { return copy(b"seal"); }
+    if kind == 25 { return copy(b"write_text"); }
+    if kind == 26 { return copy(b"write_wide"); }
+    None
+}
+
+fn full(kind: usize) -> Option<Vec<u8>> uses alloc {
+    let name = short(kind)?;
+    if kind >= 17 { return concat(b"encoder::",&name); }
+    if kind == 0 || kind >= 6 { concat(b"payload::",&name) } else { concat(b"collections::",&name) }
+}
+
+fn axes(kind: usize, projected: bool, control: bool) -> [usize;8] {
+    if kind == 23 || kind == 24 { return [3usize,2,2,2,2,1,1,1]; }
+    if kind >= 10 {
+        if control && kind < 22 { return [3usize,2,3,2,2,2,2,2]; }
+        let mut axes = [3usize,1,1,1,2,1,1,1];
+        if kind >= 14 && kind <= 18 { axes[1] = 2; axes[2] = 3; }
+        if kind == 15 || kind == 17 || kind >= 22 { axes[3] = 2; }
+        if kind == 12 || kind == 13 || kind == 21 { axes[5] = 2; }
+        if kind >= 17 { axes[6] = 2; axes[7] = 2; }
+        return axes;
+    }
+    let mut sizes = [3usize,2,2,1,3,2,2,1];
+    if kind == 2 || kind == 3 { sizes[1] = 1; }
+    if control {
+        sizes[3] = 2;
+        sizes[7] = 3;
+    } else if kind == 0 {
+        sizes[0] = 1;
+        sizes[5] = 1;
+    } else if kind == 4 || kind == 5 {
+        sizes[3] = if projected && kind == 4 { 1usize } else { 2usize };
+        sizes[4] = 1;
+        sizes[5] = 1;
+        sizes[7] = 3;
+    } else if kind >= 6 {
+        sizes[5] = 1;
+    }
+    sizes
+}
+
+fn count(sizes: &[usize;8]) -> Option<usize> {
+    let mut total = 1usize;
+    for i in 0usize..8usize {
+        if sizes[i] == 0 || sizes[i] > 3 || total > 2187 { return None; }
+        if sizes[i] == 2 { total *= 2; }
+        else if sizes[i] == 3 { total *= 3; }
+    }
+    Some(total)
+}
+
+// Cartesian order is part of the statement. Distinguish singleton
+// map=true and rel=equal from a singleton whose only value is zero.
+fn point(n: usize, sizes: &[usize;8], kind: usize) -> Option<[u64;8]> {
+    let mut at = n;
+    let mut args = [0u64;8];
+    for j in 0usize..8usize {
+        let i = 7-j;
+        if i >= 8 || sizes[i] == 0 { return None; }
+        args[i] = (at%sizes[i]) as u64;
+        at /= sizes[i];
+    }
+    if at != 0 { return None; }
+    if kind >= 10 {
+        if sizes[2] == 1 { args[2] = 1; }
+        return Some(args);
+    }
+    if kind == 2 { args[1] = 1; }
+    if sizes[4] == 1 { args[4] = 1; }
+    Some(args)
+}
+
+fn coordinate(kind: usize, i: usize, value: u64) -> Option<i64> {
+    if value > 2 { return None; }
+    let shifted = if kind < 10 { i == 4 } else { kind != 23 && kind != 24 && i == 2 };
+    if shifted { Some((value as i64)-1) } else { Some(value as i64) }
+}
+
+fn transitions(r: &Routine, kind: usize, controls: &[u8], seen: &mut [u8]) -> Option<Vec<u8>> uses alloc {
+    let control = controls.len() > 0;
+    let sizes = axes(kind,false,control);
+    let total = count(&sizes)?;
+    let rows = if control { array_offsets(&controls,field(&controls,0,b"args"))? } else { vec_new() };
+    if control && rows.len() != total { return None; }
+    let mut outcomes: Vec<u8> = vec_new();
+    for n in 0usize..total {
+        let args = point(n,&sizes,kind)?;
+        if control {
+            if n >= rows.len() { return None; }
+            let fields = array_offsets(&controls,rows[n])?;
+            let width = if kind == 23 || kind == 24 { 5usize } else { 8usize };
+            if fields.len() != width { return None; }
+            for i in 0usize..width {
+                if i >= 8 || i >= fields.len() || signed(&controls,fields[i])? != coordinate(kind,i,args[i])? { return None; }
+            }
+        }
+        let row = execute(&r,kind,&args,&mut seen)?;
+        if row > 15 { return None; }
+        let room = vec_try_reserve(&mut outcomes,1);
+        if !room { return None; }
+        vec_push(&mut outcomes,row as u8);
+    }
+    Some(outcomes)
+}
+
+fn coverage(seen: &[u8]) -> usize {
+    let mut n = 0usize;
+    for i in 0usize..seen.len() {
+        if seen[i] != 0 && n < seen.len() { n += 1; }
+    }
+    n
+}
+
+
+fn capture_rows(out: &mut Writer, r: &Routine, kind: usize, d: &[u8], tags: bool, seen: &mut [u8])
+    -> Option<bool> uses alloc
+{
+    if kind < 10 || kind == 13 || (tags && (kind < 14 || kind > 18)) { return None; }
+    let name = full(kind)?;
+    let sizes = axes(kind,false,false);
+    let total = count(&sizes)?;
+    let width = if kind == 23 || kind == 24 { 5usize } else { 8usize };
+    let tuples = if tags { array_offsets(&d,field(&d,0,b"args"))? }
+                 else { array_offsets(&d,field(&d,0,b"axes"))? };
+    if tags {
+        if tuples.len() != total { return None; }
+    } else {
+        if tuples.len() != width { return None; }
+        for i in 0usize..width {
+            if i >= tuples.len() || i >= 8 { return None; }
+            let axis = array_offsets(&d,tuples[i])?;
+            if axis.len() != sizes[i] { return None; }
+            for j in 0usize..axis.len() {
+                if j >= axis.len() { return None; }
+                let n = if i == 2 && sizes[i] == 1 { 1u64 } else { j as u64 };
+                if signed(&d,axis[j])? != coordinate(kind,i,n)? { return None; }
+            }
+        }
+    }
+    let mut unique = std::byte_pool::pool();
+    put(&mut out,b"[");
+    let mut valid = true;
+    for n in 0usize..total {
+        let args = point(n,&sizes,kind)?;
+        if tags {
+            if n >= tuples.len() { return None; }
+            let parts = array_offsets(&d,tuples[n])?;
+            if parts.len() != 8 { return None; }
+            for i in 0usize..8usize {
+                if i >= parts.len() || signed(&d,parts[i])? != coordinate(kind,i,args[i])? { return None; }
+            }
+        }
+        let mut scratch = [0u8;2048];
+        let size = machine::capture(&r,kind,&args,&mut seen,&name,tags,&mut scratch)?;
+        if size > 2048 { return None; }
+        let cell = copy(&scratch[0..size])?;
+        let records = field(&cell,0,b"events");
+        if tags {
+            if n > 0 { put(&mut out,b","); }
+            std::byte_writer::put_json(&mut out,&cell,records)?;
+        } else {
+            let offsets = array_offsets(&cell,records)?;
+            for i in 0usize..offsets.len() {
+                if i >= offsets.len() { return None; }
+                let start = offsets[i];
+                let stop = std::json::end(&cell,start);
+                if start >= stop || stop > cell.len() { return None; }
+                let before = std::byte_pool::size(&unique);
+                let idx = std::byte_pool::intern(&mut unique,&cell[start..stop])?;
+                if idx == before {
+                    if idx > 0 { put(&mut out,b","); }
+                    put(&mut out,&cell[start..stop]);
+                }
+            }
+        }
+        if !is_value(&cell,field(&cell,0,b"ok"),b"true") {
+            if tags { return None; }
+            valid = false;
+            break;
+        }
+    }
+    put(&mut out,b"]");
+    Some(valid)
+}
+
+fn visited(out: &mut Writer, seen: &[u8]) uses alloc {
+    put(&mut out,b"[");
+    let mut first = true;
+    for i in 0usize..seen.len() {
+        if seen[i] == 0 || i >= 512 { continue; }
+        if !first { put(&mut out,b","); }
+        first = false;
+        number(&mut out,(i as u64)*4);
+    }
+    put(&mut out,b"]");
+}
+
+fn bound(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if !is_value(&d,field(&d,0,b"digest"),b"\"0fb702c12346b99da4880b4f1e9121946b520bbae49b2629b0001fbbc103c3b5\"") ||
+       !is_value(&d,field(&d,0,b"secondary"),b"\"5b446ba204520c675531a6b98cfa98d5ca749be1c9504dda328dcffb90e7d944\"") {
+        return None;
+    }
+    let mut out = writer();
+    std::byte_writer::put_json(&mut out,&d,field(&d,0,b"ids"))?;
+    finish(out)
+}
+
+fn one(d: &[u8], control: bool, loans: bool, tags: bool) -> Option<Vec<u8>> uses alloc {
+    let name = string(&d,field(&d,0,b"name"))?;
+    let target = field(&d,0,b"target");
+    for k in 0usize..27usize {
+        if k >= 6 && k < 10 { continue; }
+        let expected = short(k)?;
+        if !equal(&name,&expected) { continue; }
+        if k >= 10 {
+            let key = field(&d,0,b"module");
+            if k < 17 && !is_value(&d,key,b"\"payload\"") { continue; }
+            if k >= 17 && !is_value(&d,key,b"\"encoder\"") { continue; }
+        }
+        let mut r = if k >= 10 && k < 22 {
+            routine(&d,0,unsigned(&d,field(&d,target,b"put"))?)?
+        } else { routine(&d,0,unsigned(&d,target)?)? };
+        if k >= 10 && k < 22 {
+            r.get = unsigned(&d,field(&d,target,b"get"))?;
+            r.utf = unsigned(&d,field(&d,target,b"utf"))?;
+        }
+        let mut seen = [0u8;512];
+        if loans || tags {
+            let mut out = writer();
+            put(&mut out,b"[");
+            let valid = capture_rows(&mut out,&r,k,&d,tags,&mut seen)?;
+            put(&mut out,b",");
+            visited(&mut out,&seen);
+            if valid { put(&mut out,b",true]"); } else { put(&mut out,b",false]"); }
+            return finish(out);
+        }
+        let rows = if control { transitions(&r,k,&d,&mut seen)? }
+                   else { transitions(&r,k,b"",&mut seen)? };
+        let mut out = writer();
+        put(&mut out,b"[");
+        visited(&mut out,&seen);
+        put(&mut out,b",");
+        decimal_bytes(&mut out,&rows,false);
+        put(&mut out,b"]");
+        return finish(out);
+    }
+    None
+}
+
+fn label(out: &mut Writer, i: usize) uses alloc {
+    if i == 0 { put(&mut out,b"layout"); }
+    else if i == 1 { put(&mut out,b"mapIdx"); }
+    else if i == 2 { put(&mut out,b"ok"); }
+    else if i == 3 { put(&mut out,b"second"); }
+    else if i == 4 { put(&mut out,b"rel"); }
+    else if i == 5 { put(&mut out,b"zero"); }
+    else if i == 6 { put(&mut out,b"atEnd"); }
+    else { put(&mut out,b"left"); }
+}
+
+fn kernel(out: &mut Writer, kind: usize, projected: bool, records: &[u8]) -> Option<()> uses alloc {
+    let sizes = axes(kind,projected,false);
+    let name = short(kind)?;
+    if records.len() != count(&sizes)? { return None; }
+    put(&mut out,b"def ");
+    put(&mut out,&name);
+    put(&mut out,b"Records : Array Nat := #");
+    decimal_bytes(&mut out,&records,true);
+    put(&mut out,b"\ntheorem ");
+    put(&mut out,&name);
+    put(&mut out,b"_states : ∀");
+    for i in 0usize..8usize {
+        put(&mut out,b" (");
+        label(&mut out,i);
+        put(&mut out,b" : Fin ");
+        number(&mut out,sizes[i] as u64);
+        put(&mut out,b")");
+    }
+    put(&mut out,b",\n    ");
+    put(&mut out,&name);
+    put(&mut out,b"Records[((((((((((((((layout.val");
+    for i in 1usize..8usize {
+        put(&mut out,b")*");
+        number(&mut out,sizes[i] as u64);
+        put(&mut out,b"+");
+        label(&mut out,i);
+        put(&mut out,b".val)");
+    }
+    put(&mut out,b"]! = transition ");
+    number(&mut out,if kind > 5 { 0u64 } else { kind as u64 });
+    put(&mut out,b" (decide (");
+    if kind == 3 { put(&mut out,b"False"); }
+    else if kind == 2 { put(&mut out,b"mapIdx.val=0"); }
+    else { put(&mut out,b"mapIdx.val=1"); }
+    put(&mut out,b")) (ok.val==1)\n      (second.val==1) (rel.val==2) (zero.val==1) (atEnd.val==1) left.val := by decide +kernel\n");
+    Some(())
+}
+
+fn digest(d: &[u8]) -> bool {
+    is_value(&d,field(&d,0,b"digest"),b"\"2f198d40f7ddd20bfa8006b9849e775df5c6e79ad4088faa784bb4cc19886e2a\"")
+}
+
+fn heading(out: &mut Writer) uses alloc {
+    put(&mut out,b"import Collections\nopen Norito.Native.Collections\nset_option maxHeartbeats 4000000\n");
+}
+
+fn wrapper(out: &mut Writer, d: &[u8], entries: usize, kind: usize) -> Option<()> uses alloc {
+    let key = full(kind)?;
+    let body = field(&d,entries,&key);
+    let target = field(&d,entries,b"payload::get_span");
+    if kind == 6 { put(&mut out,b"\"payload::read_bytes\":[\"--dense\","); }
+    else { put(&mut out,b"\"payload::read_field\":[\"--wrapper\","); }
+    put(&mut out,b"{\"base\":");
+    std::byte_writer::put_json(&mut out,&d,field(&d,body,b"base"))?;
+    put(&mut out,b",\"target\":");
+    std::byte_writer::put_json(&mut out,&d,field(&d,target,b"base"))?;
+    put(&mut out,b",\"code\":");
+    std::byte_writer::put_json(&mut out,&d,field(&d,body,b"code"))?;
+    put(&mut out,b"}]");
+    Some(())
+}
+
+fn collection(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if !digest(&d) { return None; }
+    let entries = field(&d,0,b"entries");
+    let prefix = field(&d,entries,b"payload::get_prefix");
+    let span = field(&d,entries,b"payload::get_span");
+    let mut out = writer();
+    let mut body = writer();
+    heading(&mut body);
+    put(&mut out,b"{\"rows\":{");
+    for k in 0usize..6usize {
+        let key = full(k)?;
+        let callee = if k == 4 || k == 5 { span } else { prefix };
+        let target = unsigned(&d,field(&d,callee,b"base"))?;
+        let r = routine(&d,field(&d,entries,&key),target)?;
+        let mut seen = [0u8;512];
+        let records = transitions(&r,k,b"",&mut seen)?;
+        if k > 0 {
+            put(&mut out,b",");
+            put(&mut body,b"\n");
+        }
+        put(&mut out,b"\"");
+        put(&mut out,&key);
+        put(&mut out,b"\":");
+        number(&mut out,coverage(&seen) as u64);
+        if k == 0 {
+            for i in 0usize..2usize {
+                let wrapper_name = full(7-i)?;
+                let body_info = routine(&d,field(&d,entries,&wrapper_name),r.base)?;
+                put(&mut out,b",\"");
+                put(&mut out,&wrapper_name);
+                put(&mut out,b"\":");
+                number(&mut out,body_info.count as u64);
+            }
+        }
+        kernel(&mut body,k,false,&records)?;
+    }
+    // The same fixed-layout reader service checks both tail wrappers.
+    put(&mut out,b"},\"wrappers\":{");
+    wrapper(&mut out,&d,entries,7)?;
+    put(&mut out,b",");
+    wrapper(&mut out,&d,entries,6)?;
+    put(&mut out,b"}}\n");
+    let source = finish(body)?;
+    put(&mut out,&source);
+    finish(out)
+}
+
+fn projection(d: &[u8], doc: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if !digest(&d) { return None; }
+    // The release decoder uses a different order and a smaller element
+    // partition. Verify all coordinates before emitting the actual rows.
+    let order = [0usize,4,5,1,2,3,6,7];
+    let mut out = writer();
+    heading(&mut out);
+    for k in 0usize..8usize {
+        let kind = order[k];
+        let key = short(kind)?;
+        let row = field(&doc,0,&key);
+        let values = array_offsets(&doc,field(&doc,row,b"axes"))?;
+        let sizes = axes(kind,true,false);
+        if values.len() != 8 { return None; }
+        for i in 0usize..8usize {
+            if i >= values.len() { return None; }
+            let items = array_offsets(&doc,values[i])?;
+            if items.len() != sizes[i] { return None; }
+            for j in 0usize..items.len() {
+                if j >= items.len() { return None; }
+                let n = if (kind == 2 && i == 1) || (i == 4 && sizes[4] == 1) { 1u64 } else { j as u64 };
+                if signed(&doc,items[j])? != coordinate(kind,i,n)? { return None; }
+            }
+        }
+        let records = std::json_array::octets(&doc,field(&doc,row,b"records"))?;
+        if k > 0 { put(&mut out,b"\n"); }
+        kernel(&mut out,kind,true,&records)?;
+    }
+    finish(out)
+}
+
+
+fn writer_label(out: &mut Writer, i: usize) uses alloc {
+    if i == 0 { put(&mut out,b"l"); }
+    else if i == 1 { put(&mut out,b"tag"); }
+    else if i == 2 { put(&mut out,b"room"); }
+    else if i == 3 { put(&mut out,b"empty"); }
+    else if i == 4 { put(&mut out,b"ok"); }
+    else if i == 5 { put(&mut out,b"utf"); }
+    else if i == 6 { put(&mut out,b"failed"); }
+    else { put(&mut out,b"compact"); }
+}
+
+fn span_kernel(out: &mut Writer, kind: usize, states: &[u8]) -> Option<()> uses alloc {
+    if kind < 10 || kind > 21 { return None; }
+    let k = (kind-10) as u64;
+    let sizes = axes(kind,false,false);
+    if states.len() != count(&sizes)? { return None; }
+    put(&mut out,b"\ndef records");
+    number(&mut out,k);
+    put(&mut out,b" : Array Nat := #");
+    decimal_bytes(&mut out,&states,true);
+    put(&mut out,b"\ntheorem cases");
+    number(&mut out,k);
+    put(&mut out,b" : ∀");
+    for i in 0usize..8usize {
+        put(&mut out,b" (");
+        writer_label(&mut out,i);
+        put(&mut out,b" : Fin ");
+        number(&mut out,sizes[i] as u64);
+        put(&mut out,b")");
+    }
+    put(&mut out,b", records");
+    number(&mut out,k);
+    put(&mut out,b"[(((((((l.val");
+    for i in 1usize..8usize {
+        put(&mut out,b"*");
+        number(&mut out,sizes[i] as u64);
+        put(&mut out,b"+");
+        writer_label(&mut out,i);
+        put(&mut out,b".val)");
+    }
+    put(&mut out,b"]! =\n    spec ");
+    number(&mut out,k);
+    put(&mut out,b" (tag.val==1) (room.val==0) (empty.val==1) (ok.val==1) (utf.val==1) (failed.val==1) := by decide +kernel\n");
+    Some(())
+}
+
+// The optimized release has a different reader body. Only its independent
+// decoder supplies this table. Check every coordinate and every covered PC.
+fn read_string(data: &[u8], size: usize) -> Option<Vec<u8>> uses alloc {
+    let columns = array_offsets(&data,0)?;
+    if columns.len() != 3 { return None; }
+    let rows = array_offsets(&data,columns[0])?;
+    let seen = array_offsets(&data,columns[1])?;
+    if rows.len() != 12 || seen.len() != size || size > 512 { return None; }
+    for i in 0usize..size {
+        if i >= seen.len() || i >= 512 || unsigned(&data,seen[i])? != (i as u64)*4 { return None; }
+    }
+    let mut states: Vec<u8> = vec_new();
+    let sizes = axes(13,false,false);
+    for i in 0usize..12usize {
+        if i >= rows.len() { return None; }
+        let fields = array_offsets(&data,rows[i])?;
+        if fields.len() != 9 { return None; }
+        let args = point(i,&sizes,13)?;
+        for j in 0usize..8usize {
+            if j >= fields.len() || signed(&data,fields[j])? != coordinate(13,j,args[j])? { return None; }
+        }
+        if fields.len() != 9 { return None; }
+        let row = unsigned(&data,fields[8])?;
+        if row > 7 { return None; }
+        let room = vec_try_reserve(&mut states,1);
+        if !room { return None; }
+        vec_push(&mut states,row as u8);
+    }
+    Some(states)
+}
+
+fn address(d: &[u8], entries: usize, name: &[u8]) -> Option<u64> {
+    let pc = unsigned(&d,field(&d,field(&d,entries,&name),b"base"))?;
+    if pc%4 != 0 { return None; }
+    Some(pc)
+}
+
+fn spans(d: &[u8], model: &[u8], projection: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let ids = bound(&d)?;
+    let entries = field(&d,0,b"entries");
+    let get = address(&d,entries,b"payload::get_span")?;
+    let target = address(&d,entries,b"payload::put_span")?;
+    let utf = address(&d,entries,b"simdutf8::valid_utf8")?;
+    let mut header = writer();
+    let mut lean = writer();
+    put(&mut header,b"{");
+    put(&mut lean,&model);
+    for k in 10usize..22usize {
+        let name = full(k)?;
+        let mut r = routine(&d,field(&d,entries,&name),target)?;
+        r.get = get;
+        r.utf = utf;
+        let states = if k == 13 && projection.len() > 0 {
+            read_string(&projection,r.count)?
+        } else {
+            let mut seen = [0u8;512];
+            let rows = transitions(&r,k,b"",&mut seen)?;
+            if coverage(&seen) != r.count { return None; }
+            rows
+        };
+        if k > 10 { put(&mut header,b","); }
+        put(&mut header,b"\"");
+        put(&mut header,&name);
+        put(&mut header,b"\":");
+        number(&mut header,r.count as u64);
+        span_kernel(&mut lean,k,&states)?;
+    }
+    put(&mut header,b"}\n");
+    let source = finish(lean)?;
+    put(&mut header,&source);
+    finish(header)
+}
+
+fn fixed(r: &Routine, at: usize, words: &[u32]) -> Option<()> {
+    if at%4 != 0 || at/4 > r.count || r.count > 512 || words.len() > r.count-at/4 { return None; }
+    for i in 0usize..words.len() {
+        if at/4 >= 512 || i >= 512 || at/4+i >= 512 || r.words[at/4+i] != words[i] { return None; }
+    }
+    Some(())
+}
+
+fn branch(r: &Routine, at: usize) -> Option<u64> {
+    if at >= 2048 || at%4 != 0 || at/4 >= r.count || at/4 >= 512 || r.base > u64::MAX-2048 { return None; }
+    let w = r.words[at/4];
+    if w>>26 != 37 { return None; }
+    std::bit_fields::relative(r.base+(at as u64),(w&0x3ffffff) as u64,26,2)
+}
+
+// The two loans are live and disjoint. X19 and X21 carry their lengths.
+// Check the width recurrence, destination bounds, and both linked calls.
+// Only the disjoint or zero-size path is justified here.
+fn put_span(r: &Routine, d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let block0 = [0xd10103ffu32,0xa90157f6,0xa9024ff4,0xa9037bfd,0x9100c3fd,
+                 0x3dc00000,0x3d8003e0,0xf9400473];
+    fixed(&r,0,&block0)?;
+    let block0x20 = [0x340001c2u32,0x52800028,0xf102027f,0x540000c3,0xaa1303e9,
+                    0xd34efd2a,0xd347fd29,0x91000508,0xb5ffffaa];
+    fixed(&r,0x20,&block0x20)?;
+    let block0x44 = [0xf94007f5u32,0xeb0102a9,0xfa492102,0x540000e9,0x14000027];
+    fixed(&r,0x44,&block0x44)?;
+    let block0x58 = [0x52800108u32,0xf94007f5,0xeb0102a9,0xfa492102,0x54000448];
+    fixed(&r,0x58,&block0x58)?;
+    let block0x6c = [0xab010108u32,0x54000d22,0xeb0802a8,0xfa482262,0x540003a8,
+                    0xf9400074,0x910003e0,0xaa1303e3];
+    fixed(&r,0x6c,&block0x6c)?;
+    if branch(&r,0x8c)? != r.target { return None; }
+    // The conditional select chooses the nonwrapping subtraction.
+    let block0x90 = [0xf2401c1fu32,0x540002e0,0xf94003e8,0xeb0102a9,0xb4000373,0x54000343,0xeb09027f,
+                    0x54000308,0x8b010100,0xeb14001f,0x540008a0,0xcb000289,0xeb14000a,
+                    0x9a898149,0xeb13013f,0x540003c2];
+    fixed(&r,0x90,&block0x90)?;
+    let restore = [0xa9437bfdu32,0xa9424ff4,0xa94157f6,0x910103ff,0xd65f03c0];
+    let block0xf0 = [0xd2800000u32,0xd2800001];
+    fixed(&r,0xf0,&block0xf0)?;
+    fixed(&r,0xf8,&restore)?;
+    let block0x10c = [0xb4000613u32];
+    fixed(&r,0x10c,&block0x10c)?;
+    let block0x144 = [0xaa0103f5u32,0xaa1403e1,0xaa1303e2];
+    fixed(&r,0x144,&block0x144)?;
+    let dest = branch(&r,0x150)?;
+    let imports = array_offsets(&d,field(&d,0,b"memcpy"))?;
+    let mut found = false;
+    for i in 0usize..imports.len() {
+        if i >= imports.len() { return None; }
+        if unsigned(&d,imports[i])? == dest { found = true; }
+    }
+    if !found { return None; }
+    let block0x154 = [0xaa1503e1u32,0x1400001d];
+    fixed(&r,0x154,&block0x154)?;
+    let block0x1cc = [0xab130021u32,0x54000362,0x52800020];
+    fixed(&r,0x1cc,&block0x1cc)?;
+    fixed(&r,0x1d8,&restore)?;
+    copy(b"74")
+}
+
+
+// The tagged reader and encoder checkers have separate instruction
+// semantics. Derive all of their inputs from the selected machine code.
+fn method(encoder: bool, i: usize) -> Option<Vec<u8>> uses alloc {
+    if encoder {
+        if i == 0 { return copy(b"advance"); }
+        if i == 1 { return copy(b"write_bool"); }
+        if i == 2 { return copy(b"write_length"); }
+        if i == 3 { return copy(b"write_count"); }
+        if i == 4 { return copy(b"write_text"); }
+        if i == 5 { return copy(b"write_signed"); }
+    } else {
+        if i == 0 { return copy(b"get_tagged"); }
+        if i == 1 { return copy(b"read_option"); }
+        if i == 2 { return copy(b"read_result"); }
+    }
+    None
+}
+
+fn delegates(d: &[u8], encoder: bool, projected: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let hash = field(&d,0,b"digest");
+    if encoder {
+        if !is_value(&d,hash,b"\"f9bc353750f42d641422a1c0f3ddb83eb6dcbab512a67163b609f261c3c08185\"") { return None; }
+    } else if !is_value(&d,hash,b"\"f7ae0b404254872b9f76e0c87ddcd872a6a91193a698f9f4f16b3b60edff84f1\"") {
+        return None;
+    }
+    let entries = field(&d,0,b"entries");
+    let n = if encoder { 6usize } else { 3usize };
+    let mut head = writer();
+    let mut packet = writer();
+    put(&mut head,b"{");
+    if encoder { put(&mut packet,b"{\"routines\":["); } else { put(&mut packet,b"{"); }
+    for i in 0usize..n {
+        let name = method(encoder,i)?;
+        let full = if encoder { concat(b"encoder::",&name)? } else { concat(b"payload::",&name)? };
+        let entry = field(&d,entries,&full);
+        let target = if !encoder { address(&d,entries,b"payload::get_span")? }
+            else if i < 2 { 0u64 }
+            else if i < 4 { address(&d,entries,b"payload::put_prefix")? }
+            else if i == 4 { address(&d,entries,b"text::write")? }
+            else { address(&d,entries,b"payload::write_signed")? };
+        let r = routine(&d,entry,target)?;
+        if i > 0 { put(&mut head,b","); put(&mut packet,b","); }
+        put(&mut head,b"\"");
+        put(&mut head,&full);
+        put(&mut head,b"\":");
+        number(&mut head,r.count as u64);
+        if !encoder {
+            put(&mut packet,b"\"");
+            put(&mut packet,&name);
+            put(&mut packet,b"\":");
+        }
+        if projected.len() > 0 {
+            let cols = array_offsets(&projected,field(&projected,0,&full))?;
+            if cols.len() != 3 { return None; }
+            let seen = array_offsets(&projected,cols[1])?;
+            if seen.len() != r.count || seen.len() > 512 { return None; }
+            for j in 0usize..seen.len() {
+                if j >= 512 || j >= seen.len() || unsigned(&projected,seen[j])? != 4*(j as u64) { return None; }
+            }
+            if cols.len() != 3 { return None; }
+            std::byte_writer::put_json(&mut packet,&projected,cols[0])?;
+        } else {
+            put(&mut packet,b"{\"name\":\"");
+            put(&mut packet,&name);
+            put(&mut packet,b"\",\"base\":");
+            number(&mut packet,r.base);
+            put(&mut packet,b",\"target\":");
+            if encoder && i < 2 { put(&mut packet,b"null"); } else { number(&mut packet,target); }
+            put(&mut packet,b",\"code\":");
+            std::byte_writer::put_json(&mut packet,&d,field(&d,entry,b"code"))?;
+            put(&mut packet,b"}");
+        }
+    }
+    if encoder { put(&mut packet,b"]"); }
+    put(&mut packet,b"}");
+    let data = finish(packet)?;
+    put(&mut head,b"}\n");
+    put(&mut head,&data);
+    finish(head)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,fs,env {
+    let mode = path_argument(1)?;
+    let mut extra = [0u8;1];
+    let projection_mode = equal(&mode,b"project");
+    let lean = equal(&mode,b"spans");
+    let projected = equal(&mode,b"span-project");
+    let tagged = equal(&mode,b"tag-project");
+    let n = if projected { 5usize } else if lean || projection_mode || tagged { 4usize } else { 3usize };
+    let last = os_arg(n,&mut extra);
+    if last != -2 { return None; }
+    let raw = read_argument(2,1048576)?;
+    let d = checked(&raw)?;
+    if lean || projected {
+        let model = read_argument(3,1048576)?;
+        if projected {
+            let data = read_argument(4,1048576)?;
+            let doc = checked(&data)?;
+            return spans(&d,&model,&doc);
+        }
+        return spans(&d,&model,b"");
+    }
+    if equal(&mode,b"encoders") { return delegates(&d,true,b""); }
+    if equal(&mode,b"tagged") { return delegates(&d,false,b""); }
+    if projection_mode || tagged {
+        let data = read_argument(3,1048576)?;
+        let doc = checked(&data)?;
+        if tagged { return delegates(&d,false,&doc); }
+        return projection(&d,&doc);
+    }
+    if equal(&mode,b"put-span") {
+        let r = routine(&d,0,unsigned(&d,field(&d,0,b"target"))?)?;
+        return put_span(&r,&d);
+    }
+    if equal(&mode,b"collection") { return collection(&d); }
+    if equal(&mode,b"rows") { return one(&d,false,false,false); }
+    if equal(&mode,b"control") { return one(&d,true,false,false); }
+    if equal(&mode,b"loans") { return one(&d,false,true,false); }
+    if equal(&mode,b"tags") { return one(&d,false,false,true); }
+    if equal(&mode,b"bind") { return bound(&d); }
+    None
+}
+
+fn main() -> u8 uses env,alloc,fs,io {
+    match run() {
+        Some(bytes) => { print_bytes(&bytes); 0 },
+        None => { eprint_bytes(b"invalid checked caller or replay plan\n"); 1 },
+    }
+}

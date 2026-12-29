@@ -1,0 +1,417 @@
+use std::bytes::copy;
+use std::bytes::concat;
+use std::json::count;
+use std::json::end;
+use std::json_text::indented;
+use machine::execute;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_text::compact;
+use std::sha256::hex;
+use std::json_members::add;
+use std::json_members::object;
+use machine::controls;
+
+const SUCCESS: u64 = 8;
+const EXCLUDED: u64 = 9;
+const LIMIT: u64 = 65535;
+
+fn require(ok: bool, reason: &[u8]) -> Option<()> uses io {
+    if ok { return Some(()); }
+    eprint_bytes(&reason);
+    eprint_bytes(b"\n");
+    None
+}
+
+fn value(doc: &[u8], row: usize, key: &[u8]) -> Option<u64> {
+    unsigned(&doc,field(&doc,row,&key))
+}
+
+fn lane(out: &mut Writer, failure: u64) uses alloc {
+    if failure == SUCCESS { put(&mut out,b"null"); } else { number(&mut out,failure); }
+}
+
+fn request(out: &mut Writer, lo: u64, hi: u64, failure: u64, first: bool) uses alloc {
+    if !first { put(&mut out,b","); }
+    put(&mut out,b"[");
+    number(&mut out,lo);
+    put(&mut out,b",");
+    number(&mut out,hi);
+    put(&mut out,b",");
+    lane(&mut out,failure);
+    put(&mut out,b"]");
+}
+
+// A rejected run is encoded as its diagnostic in a batch. Report the first
+// rejection instead of ever interpreting it as a partially computed record.
+fn accepted(runs: &[u8], row: usize) -> Option<()> uses alloc,io {
+    if row >= runs.len() { return None; }
+    if runs[row] == 34 {
+        let why = string(&runs,row)?;
+        return require(false,&why);
+    }
+    Some(())
+}
+
+// The independent Rust observer can use a different width from the caller.
+// Compare only equal capacities, excluding widths outside 1..=65535.
+fn observer_request(doc: &[u8], row: usize) -> Option<(u64,u64)> {
+    let width = value(&doc,row,b"width")?;
+    if width == 0 || width > LIMIT { return Some((0,EXCLUDED)); }
+    let length = value(&doc,row,b"len")?;
+    let cap = if length < width { length } else { width };
+    let failure = field(&doc,row,b"fail_on_request");
+    if cap == 0 || is_value(&doc,failure,b"null") { return Some((cap,SUCCESS)); }
+    let n = unsigned(&doc,failure)?;
+    if n == 0 || n > SUCCESS { return None; }
+    Some((cap,n-1))
+}
+
+fn compare(doc: &[u8], row: usize, runs: &[u8], pos: usize, failure: u64)
+    -> Option<()> uses alloc,io
+{
+    accepted(&runs,pos)?;
+    let requests = value(&runs,pos,b"requests")?;
+    let bytes = field(&runs,pos,b"bytes");
+    let peak = value(&doc,row,b"peak_requested_bytes")?;
+    let left = unsigned(&runs,item(&runs,bytes,0))?;
+    let right = unsigned(&runs,item(&runs,bytes,1))?;
+    let expected = value(&doc,row,b"requests")?;
+    require(requests == expected && left == peak && right == peak,b"observer requests")?;
+    let edge = value(&runs,pos,b"edge")?;
+    let releases = value(&runs,pos,b"releases")?;
+    let released = value(&doc,row,b"released")?;
+    if failure == SUCCESS {
+        // The observer drops the successfully reserved buffers on return.
+        // At word 25, the bounded caller still owns all of them.
+        return require(edge == 25 && releases == 0 && requests == released,b"observer success");
+    }
+    let reads = value(&doc,row,b"reads")?;
+    let no_code = is_value(&doc,field(&doc,row,b"code"),b"null");
+    require(edge == 270 && releases == released && reads == 0 && no_code,b"observer failure")
+}
+
+pub fn projection(image: &[u8], raw: &[u8]) -> Option<Vec<u8>> {
+    if image.len() == 0 { return None; }
+    let digest = hex(&raw);
+    require(equal(&digest,b"2ad486d252d596b0e70ac9b3403a087c83a40387364e440e321fc19ecda7bd00"),
+        b"different allocation report")?;
+    let doc = compact(&raw)?;
+    let rows = array_offsets(&doc,field(&doc,0,b"cases"))?;
+    let mut trials = writer();
+    put(&mut trials,b"[");
+    let mut excluded = 0u64;
+    let mut success = 0u64;
+    let mut failed = 0u64;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let (cap,failure) = observer_request(&doc,rows[i])?;
+        if excluded > i as u64 || success > i as u64 || failed > i as u64 { return None; }
+        if failure == EXCLUDED { excluded += 1; continue; }
+        request(&mut trials,cap,cap,failure,success == 0 && failed == 0);
+        if failure == SUCCESS { success += 1; } else { failed += 1; }
+    }
+    put(&mut trials,b"]");
+    let args = finish(trials)?;
+    let runs = execute(&image,&args)?;
+    let results = array_offsets(&runs,0)?;
+    let mut j = 0usize;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let (cap,failure) = observer_request(&doc,rows[i])?;
+        if failure == EXCLUDED { continue; }
+        if j >= results.len() { return None; }
+        compare(&doc,rows[i],&runs,results[j],failure)?;
+        j += 1;
+    }
+    require(j == results.len() && excluded == 3 && success == 17 && failed == 32,b"observer cases")?;
+    let mut out = writer();
+    put(&mut out,b"{\"failed_reservations\":");
+    number(&mut out,failed);
+    put(&mut out,b",\"successful_reservations\":");
+    number(&mut out,success);
+    put(&mut out,b",\"invalid_width_excluded\":");
+    number(&mut out,excluded);
+    put(&mut out,b"}");
+    finish(out)
+}
+
+// Coverage uses disjoint slices of one vector, in routine order. Keep the
+// lengths from the actual image, including every unreached instruction.
+struct Coverage {
+    start: [usize;6],
+    hits: Vec<u64>,
+}
+
+fn routine(i: usize) -> Option<Vec<u8>> uses alloc {
+    if i == 0 { return copy(b"bounded"); }
+    if i == 1 { return copy(b"scratch"); }
+    if i == 2 { return copy(b"try_reserve_exact"); }
+    if i == 3 { return copy(b"finish_grow"); }
+    if i == 4 { return copy(b"drop"); }
+    None
+}
+
+fn coverage(image: &[u8]) -> Option<Coverage> uses alloc {
+    let mut hits: Vec<u64> = vec_new();
+    let mut start = [0usize;6];
+    for i in 0usize..5usize {
+        let name = routine(i)?;
+        let entry = field(&image,0,&name);
+        let mut size = 0usize;
+        if entry < image.len() { size = count(&image,item(&image,entry,1))?; }
+        if i == 0 {
+            if size < 25 { return None; }
+            size = 25;
+        }
+        for j in 0usize..size {
+            let room = vec_try_reserve(&mut hits,1);
+            if !room { return None; }
+            vec_push(&mut hits,0);
+        }
+        start[i+1] = hits.len();
+    }
+    Some(Coverage { start:start, hits:hits })
+}
+
+fn visit(c: &mut Coverage, runs: &[u8], trace: usize) -> Option<()> uses alloc {
+    let records = array_offsets(&runs,trace)?;
+    for i in 0usize..records.len() {
+        if i >= records.len() { return None; }
+        let row = records[i];
+        let name = item(&runs,row,0);
+        let index = unsigned(&runs,item(&runs,row,1))? as usize;
+        let mut block = 5usize;
+        if is_value(&runs,name,b"\"bounded\"") { block = 0; }
+        if is_value(&runs,name,b"\"scratch\"") { block = 1; }
+        if is_value(&runs,name,b"\"try_reserve_exact\"") { block = 2; }
+        if is_value(&runs,name,b"\"finish_grow\"") { block = 3; }
+        if is_value(&runs,name,b"\"drop\"") { block = 4; }
+        if block >= 5 { return None; }
+        let base = c.start[block];
+        let limit = c.start[block+1];
+        if base > limit || index >= limit-base { return None; }
+        let offset = base+index;
+        if offset >= c.hits.len() { return None; }
+        let n = c.hits[offset];
+        if n == u64::MAX { return None; }
+        c.hits[offset] = n+1;
+    }
+    Some(())
+}
+
+fn totals(out: &mut Writer, c: &Coverage) -> Option<u64> uses alloc,io {
+    let expected = [25u64,193,31,41,37];
+    let mut sum = 0u64;
+    for i in 0usize..5usize {
+        let name = routine(i)?;
+        let base = c.start[i];
+        let limit = c.start[i+1];
+        if limit < base || limit > c.hits.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"\"");
+        put(&mut out,&name);
+        put(&mut out,b"\":{\"words\":");
+        number(&mut out,(limit-base) as u64);
+        put(&mut out,b",\"counts\":[");
+        let mut reached = 0u64;
+        for j in base..limit {
+            if j >= c.hits.len() { return None; }
+            let n = c.hits[j];
+            if n > u64::MAX-sum || reached == u64::MAX { return None; }
+            sum += n;
+            if n != 0 { reached += 1; }
+            if j > base { put(&mut out,b","); }
+            number(&mut out,n);
+        }
+        require(reached == expected[i],b"unexpected reservation coverage")?;
+        put(&mut out,b"],\"visited\":");
+        number(&mut out,reached);
+        put(&mut out,b",\"unreached\":[");
+        let mut first = true;
+        for j in base..limit {
+            if j < base || j >= c.hits.len() { return None; }
+            if c.hits[j] == 0 {
+                if !first { put(&mut out,b","); }
+                number(&mut out,(j-base) as u64);
+                first = false;
+            }
+        }
+        put(&mut out,b"]}");
+    }
+    Some(sum)
+}
+
+// Partition u64 by construction. Zero makes no requests. Both positive
+// intervals exercise each first failure and one complete success.
+fn interval(i: usize) -> Option<(u64,u64,u64)> {
+    if i == 0 { return Some((0,0,SUCCESS)); }
+    if i <= 9 { return Some((1,LIMIT-1,(i-1) as u64)); }
+    if i <= 18 { return Some((LIMIT,u64::MAX,(i-10) as u64)); }
+    None
+}
+
+fn path(out: &mut Writer, c: &mut Coverage, runs: &[u8], pos: usize, i: usize)
+    -> Option<u64> uses alloc,io
+{
+    accepted(&runs,pos)?;
+    let (lo,hi,failure) = interval(i)?;
+    if failure > 8 { return None; }
+    let k = failure as usize;
+    // Empty, failures 1 through 8, and positive success.
+    let steps = [90u64,134,187,240,292,375,438,503,567,545];
+    let expected = if lo == 0 { steps[0] } else { steps[k+1] };
+    let peak = if lo == 0 { 1056u64 } else { if k < 4 { 1136u64 } else { 1200u64 } };
+    let instructions = value(&runs,pos,b"instructions")?;
+    let depth = value(&runs,pos,b"peak")?;
+    require(instructions == expected && depth == peak,b"instruction or stack count")?;
+    let stride = [0u64,1,9,17,25,33,41,49,50];
+    let unit = stride[k];
+    let low = if lo > LIMIT { LIMIT } else { lo };
+    let high = if hi > LIMIT { LIMIT } else { hi };
+    // The full product of two unsigned 64-bit words fits in 128 bits.
+    let expected_left = (low as u128) *% (unit as u128);
+    let expected_right = (high as u128) *% (unit as u128);
+    let bytes = field(&runs,pos,b"bytes");
+    let left = unsigned(&runs,item(&runs,bytes,0))?;
+    let right = unsigned(&runs,item(&runs,bytes,1))?;
+    require(left as u128 == expected_left && right as u128 == expected_right,b"allocated bytes")?;
+
+    let trace = field(&runs,pos,b"trace");
+    visit(&mut c,&runs,trace)?;
+    let limit = end(&runs,trace);
+    if trace >= limit || limit > runs.len() { return None; }
+    let pretty = indented(&runs[trace..limit],2)?;
+    let terminated = concat(&pretty,b"\n")?;
+    let digest = hex(&terminated);
+    if i != 0 { put(&mut out,b","); }
+    put(&mut out,b"{\"length\":[");
+    number(&mut out,lo);
+    put(&mut out,b",");
+    number(&mut out,hi);
+    put(&mut out,b"],\"failure_index\":");
+    lane(&mut out,failure);
+    put(&mut out,b",\"trace_sha256\":\"");
+    put(&mut out,&digest);
+    put(&mut out,b"\",\"edge\":");
+    let edge = value(&runs,pos,b"edge")?;
+    number(&mut out,edge);
+    put(&mut out,b",\"instructions\":");
+    number(&mut out,instructions);
+    put(&mut out,b",\"peak\":");
+    number(&mut out,depth);
+    put(&mut out,b",\"bytes\":[");
+    number(&mut out,left);
+    put(&mut out,b",");
+    number(&mut out,right);
+    put(&mut out,b"],\"requests\":");
+    let requests = value(&runs,pos,b"requests")?;
+    number(&mut out,requests);
+    put(&mut out,b",\"releases\":");
+    let releases = value(&runs,pos,b"releases")?;
+    number(&mut out,releases);
+    put(&mut out,b"}");
+    Some(instructions)
+}
+
+pub fn paths(image: &[u8]) -> Option<Vec<u8>> {
+    if image.len() == 0 { return None; }
+    let mut trials = writer();
+    put(&mut trials,b"[");
+    for i in 0usize..19usize {
+        let (lo,hi,failure) = interval(i)?;
+        request(&mut trials,lo,hi,failure,i == 0);
+    }
+    put(&mut trials,b"]");
+    let args = finish(trials)?;
+    let runs = execute(&image,&args)?;
+    let rows = array_offsets(&runs,0)?;
+    if rows.len() != 19 { return None; }
+    let mut counts = coverage(&image)?;
+    let mut out = writer();
+    put(&mut out,b"{\"cases\":[");
+    let mut executed = 0u64;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let size = path(&mut out,&mut counts,&runs,rows[i],i)?;
+        if size > u64::MAX-executed { return None; }
+        executed += size;
+    }
+    put(&mut out,b"],\"coverage\":{");
+    let measured = totals(&mut out,&counts)?;
+    require(measured == executed,b"coverage accounting")?;
+    put(&mut out,b"}}");
+    finish(out)
+}
+
+pub fn replay(image:&[u8], observations:&[u8], original:&[u8], fresh:&[u8],
+    rules:&[u8]) -> Option<Vec<u8>> {
+    if original.len() == 0 { return None; }
+    let intervals = paths(&image)?;
+    let observer = projection(&image,&observations)?;
+    let mut sources = writer();
+    put(&mut sources,b"[\"");
+    let first = hex(&original);
+    put(&mut sources,&first);
+    if fresh.len() > 0 {
+        let second = hex(&fresh);
+        put(&mut sources,b"\",\"");
+        put(&mut sources,&second);
+    }
+    put(&mut sources,b"\"]");
+    let files = finish(sources)?;
+    let trace = hex(&observations);
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"sources",&files,false)?;
+    add(&mut fields,b"allocation_sha256",&trace,true)?;
+    add(&mut fields,b"observer",&observer,false)?;
+    if rules.len() != 0 {
+        let edits = compact(&rules)?;
+        let changes = controls(&image,&edits)?;
+        if count(&changes,0)? != 41 { return None; }
+        add(&mut fields,b"controls",&changes,false)?;
+    }
+    let measured = object(&fields)?;
+    let doc = std::json_members::overlay(&intervals,&measured)?;
+    indented(&doc,2)
+}
+
+pub fn summary(report:&[u8]) -> Option<Vec<u8>> {
+    if report.len() == 0 { return None; }
+    let data = compact(&report)?;
+    let n = count(&data,field(&data,0,b"cases"))?;
+    let coverage = field(&data,0,b"coverage");
+    let mut out = writer();
+    put(&mut out,b"Interval paths ");
+    number(&mut out,n as u64);
+    for i in 0usize..5usize {
+        let name = routine(i)?;
+        let row = field(&data,coverage,&name);
+        let hits = unsigned(&data,field(&data,row,b"visited"))?;
+        let words = unsigned(&data,field(&data,row,b"words"))?;
+        put(&mut out,b"\n");
+        put(&mut out,&name);
+        put(&mut out,b" ");
+        number(&mut out,hits);
+        put(&mut out,b" of ");
+        number(&mut out,words);
+    }
+    let edits = field(&data,0,b"controls");
+    let k = if edits < data.len() { count(&data,edits)? } else { 0usize };
+    put(&mut out,b"\nRejected edits ");
+    number(&mut out,k as u64);
+    put(&mut out,b"\nReport SHA-256 ");
+    let hash = hex(&report);
+    put(&mut out,&hash);
+    finish(out)
+}

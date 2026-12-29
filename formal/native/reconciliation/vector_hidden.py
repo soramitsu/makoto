@@ -20,17 +20,25 @@ import json
 from pathlib import Path
 import re
 from struct import unpack_from
+import subprocess
 import sys
+from tempfile import TemporaryDirectory
 
 if __package__:
-    from . import isa_sail, vector_sail, vector_schedule as schedule
+    from . import isa_sail, vector_sail
     from .path_evidence import check, read_regular
 else:
     import isa_sail
     import vector_sail
-    import vector_schedule as schedule
     from path_evidence import check, read_regular
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from core_binding import encoded, run_checker
+sys.path.pop(0)
+
+CHECKER = "reconciliation/hidden_graph"
+CHAINS = tuple(row["chain"] for row in vector_sail.qualify_collected.IMAGES)
+BASE = 0x100174000
 TRACE = "e45c62c5aa623a6dc734502082919ff19d0f523e3aa8950922a346ef53d03288"
 REGISTERS_SHA = "bd3cc0fadb7d86221c9f093859aaecc31c446f2d8ac79b9d11f7636d5b0cc43d"
 GRAPH_SHA = "d284d8555fa3f94a913ad3f7d5231ee551acfa3ebd00c392b93fa8a53b92a3dd"
@@ -44,7 +52,7 @@ A32 = {"zExecuteA32", "zExecuteT16", "zExecuteT32__1"}
 def dispatch_sites(image, segments):
     """Read exactly the successful PC stream, without executing an image."""
     check(sys.byteorder == "little", "little-endian host required")
-    check(sha256(image).hexdigest() in schedule.IMAGES, "unrecognized chain")
+    check(sha256(image).hexdigest() in CHAINS, "unrecognized chain")
     trace, visits = sha256(), Counter()
     for i in range(33):
         data = read_regular(segments/str(i)/"pc.bin", 8_000_000, "invalid PC archive")
@@ -57,7 +65,7 @@ def dispatch_sites(image, segments):
     for offset in sorted(visits):
         check(offset % 4 == 0 and offset+4 <= len(image), "invalid instruction address")
         word, = unpack_from("<I", image, offset)
-        sites.append((schedule.BASE+offset, word))
+        sites.append((BASE+offset, word))
     check(len(sites) == 971 and len({w for _, w in sites}) == 808, "incomplete PC inventory")
     return sites
 
@@ -125,51 +133,49 @@ FALSE = re.compile(r"\} else \{  (z\w+) = false;  \}")
 GUARD = re.compile(r"if \(!\((z\w+)\)\) \{")
 
 
-def guard_mask(body, tag):
-    """Necessary literal bits of a generated conjunction, ignoring SEE.
-
-    A false branch assigns false. Thus for the result to be true both the
-    condition and the assignment on the taken edge must hold. For clause
-    661 the nested extra predicate can only remove matches.
-    """
+def _guard_rows(body, tag):
+    """Tokenize the generated C guards shared with sail_correspondence."""
     word = re.search(r"(z\w+) = zmergez3var.ztup1;", body)
-    check(word is not None, "missing opcode extraction")
-    parts, conditions, stack = {word[1]: (32, 0)}, {}, []
+    if not word:
+        return [tag, 0, []]
+    symbols = {word[1]: 0}
+
+    def key(name):
+        return symbols.setdefault(name, len(symbols))
+
+    rows = []
     for line in body[word.end():].splitlines():
         line = line.strip()
         if not line or line in ("{", "}") or line.startswith(("bool ", "uint64_t ", "RECREATE(", "CONVERT_OF(")):
             continue
         if m := SLICE.fullmatch(line):
-            width, shift = int(m[2]), int(m[4])
-            check(m[3] == word[1] and width > 0 and width+shift <= 32, "wrong C opcode slice")
-            parts[m[1]] = width, shift
+            rows.append([1, key(m[1]), key(m[3]), int(m[2]), int(m[4])])
         elif m := EQUAL.fullmatch(line):
-            check(m[2] in parts, "wrong opcode comparison")
-            width, shift = parts[m[2]]
-            value = int(m[3], 0)
-            check(value < 1 << width, "invalid decoder literal")
-            conditions[m[1]] = ((1 << width)-1) << shift, value << shift
+            rows.append([2, key(m[1]), key(m[2]), int(m[3], 0), 0])
         elif m := IF.fullmatch(line):
-            stack.append(conditions[m[1]])
+            rows.append([3, key(m[1]), 0, 0, 0])
         elif m := FALSE.fullmatch(line):
-            check(stack and m[1] in conditions, "unmatched short circuit")
-            left, a = stack.pop()
-            right, b = conditions[m[1]]
-            check(not (left & right), "overlapping comparisons")
-            conditions[m[1]] = left | right, a | b
+            rows.append([4, key(m[1]), 0, 0, 0])
         elif m := MOVE.fullmatch(line):
-            conditions[m[1]] = conditions[m[2]]
+            rows.append([5, key(m[1]), key(m[2]), 0, 0])
         elif m := re.fullmatch(r"(z\w+) = lt\(zSEE, z\w+\);", line):
-            conditions[m[1]] = 0, 0
+            rows.append([6, key(m[1]), 0, 0, 0])
         elif m := GUARD.fullmatch(line):
-            check(not stack, "unterminated guard")
-            return conditions[m[1]]
-        elif tag == 661 and line.startswith("__label__ "):
-            check(len(stack) == 1, "unrecognized extra guard")
-            return stack[0]
+            rows.append([7, key(m[1]), 0, 0, 0])
+            break
+        elif line.startswith("__label__ "):
+            rows.append([8, 0, 0, 0, 0])
+            break
         else:
-            raise ValueError("unrecognized C decoder condition "+line)
-    raise ValueError("missing decoder condition")
+            rows.append([9, line])
+            break
+    return [tag, len(symbols), rows]
+
+
+def guard_mask(body, tag):
+    cases = encoded([_guard_rows(body, tag)])
+    result, = json.loads(run_checker(CHECKER, ["guards"], [cases]))
+    return tuple(result)
 
 
 def decoder_patterns(src, spans, edges):
@@ -188,13 +194,13 @@ def decoder_patterns(src, spans, edges):
             see = re.search(r"&zSEE, INT64_C\((\d+)\)", clause)
             check(see is not None and "goto case_" in clause[:see.start()], "missing decode exit")
             tag = int(see[1])
-            mask, word = guard_mask(clause[:see.start()], tag)
-            patterns[calls[0]] = mask, word, tag
+            patterns[calls[0]] = _guard_rows(clause[:see.start()], tag)
             leaves.add(calls[0])
         check(leaves == {k for k in edges[fn.decode()] if k.startswith("zdecode_")},
               "unclassified C decode edge")
     check(len(patterns) == 2812, "incomplete generated decoder")
-    return patterns
+    masks = json.loads(run_checker(CHECKER, ["guards"], [encoded(list(patterns.values()))]))
+    return {name: (mask, word, patterns[name][0]) for name, (mask, word) in zip(patterns, masks, strict=True)}
 
 
 def selected_patterns(patterns, sail, sites):
@@ -217,70 +223,52 @@ def selected_patterns(patterns, sail, sites):
 
 
 def gated(fn, name, dispatch):
+    """Independent dispatch classification for hidden_dispatch.rows."""
     return ((fn == "z__TryDecodeExecute" and name in A32) or
             (fn.startswith("z__DecodeA64_") and name.startswith("zdecode_") and name not in dispatch))
 
 
 def chunks(numbers, width, limit):
-    check(all(0 < n < 1 << width for n in numbers), "invalid packed identifier")
-    return [hex(sum(n << (j*width) for j, n in enumerate(numbers[i:i+limit])))
-            for i in range(0, len(numbers), limit)]
+    return json.loads(run_checker(CHECKER, ["chunks"], [encoded([numbers, width, limit])]))
+
+
+def _network(mode, edges, refs, registers, roots=(), dispatch=(), retained=(), narrow=(), broad=()):
+    """Only assign dense transport IDs. The checker derives classes and keys."""
+    names = sorted(edges)
+    fn = {name: i for i, name in enumerate(names)}
+    reg = {name: i for i, name in enumerate(registers)}
+
+    def pairs(mapping, target):
+        return [[fn[f], target[item]] for f, items in mapping.items() for item in sorted(items)]
+
+    def ids(items):
+        return sorted(fn[name] for name in items)
+
+    data = encoded([names, len(reg), pairs(edges, fn), pairs(refs, reg), ids(roots),
+                    ids(set(dispatch) & fn.keys()), sorted(reg[r] for r in retained),
+                    ids(narrow), ids(broad)])
+    return names, json.loads(run_checker(CHECKER, [mode], [data]))
 
 
 def export_graph(registers, edges, refs, narrow, broad, retained, decoders):
-    """Give each graph node a nonzero 16-bit key including its coverage class."""
-    check(narrow <= broad <= set(edges), "incorrect reachability partition")
-    keys = {}
-    for kind, members in ((3, narrow), (2, broad-narrow), (0, set(edges)-broad)):
-        for i, name in enumerate(sorted(members), start=1):
-            keys[name] = 4*i+kind
-    check(len(keys) == len(set(keys.values())) and max(keys.values()) < 65536, "invalid graph IDs")
-    calls, cuts = [], []
-    readers = {name: set() for name in registers}
-    for fn, key in keys.items():
-        for name in edges[fn]-{fn}:
-            target = cuts if gated(fn, name, decoders) else calls
-            target.append((key, keys[name]))
-        for reg in refs[fn]:
-            readers[reg].add(key)
-    for reg in retained:
-        readers[reg].add(keys[STEP])
-    for ids in readers.values():
-        check(len(ids) <= 4096, "excessive register references")
-    def pairs(items):
-        return chunks([a | b << 16 for a, b in sorted(items)], 32, 256)
-    packed = [chunks(sorted(ids), 16, 4096)[0] if ids else "0x0" for ids in readers.values()]
-    return dict(functions=keys, root=keys[STEP], ordinary=pairs(calls), gated=pairs(cuts),
-                refs=packed, edges=len(calls), disabled=len(cuts),
-                references=sum(map(len, readers.values())), max_references=max(map(len, readers.values())))
+    check(broad <= edges.keys() and narrow <= edges.keys(), "incorrect reachability partition")
+    names, graph = _network("inventory", edges, refs, registers, dispatch=decoders,
+                            retained=retained, narrow=narrow, broad=broad)
+    graph["functions"] = dict(zip(names, graph["functions"], strict=True))
+    return graph
 
 
 def graph_source(report):
     graph = report["graph"]
-    text = ("import HiddenSupport\n\nnamespace NiuePay.HiddenGraph\n\n"
-            f"def root : Nat := {graph['root']}\n\n")
-    for name in ("ordinary", "gated", "refs"):
-        items = graph[name]
-        check(all(re.fullmatch(r"0x[0-9a-f]+", row) for row in items), "invalid graph chunk")
-        text += f"def {name} : List Nat :=\n  ["+",\n   ".join(items)+"]\n\n"
-    return (text+"end NiuePay.HiddenGraph\n").encode()
-
+    columns = [graph[key] for key in ("root", "ordinary", "gated", "refs")]
+    return run_checker(CHECKER, ["graph"], [encoded(columns)])
 
 
 def closure(edges, refs, roots, dispatch=None):
-    """Follow identifier edges to a fixed point, keeping recursive calls."""
-    seen, used, todo = set(), set(), list(roots)
-    while todo:
-        fn = todo.pop()
-        if fn in seen:
-            continue
-        seen.add(fn)
-        used.update(refs[fn])
-        for name in edges[fn]:
-            if dispatch is not None and gated(fn, name, dispatch):
-                continue
-            todo.append(name)
-    return seen, used
+    registers = sorted({r for rs in refs.values() for r in rs})
+    mode = "broad" if dispatch is None else "narrow"
+    names, (seen, used) = _network(mode, edges, refs, registers, roots, dispatch or ())
+    return {names[i] for i in seen}, {registers[i] for i in used}
 
 
 def support_record(registers, used):
@@ -331,38 +319,112 @@ def audit(snapshot, sail, image, segments):
 
 
 def lean_source(report):
-    registers = report["registers"]
-    check(len(registers) == len(set(registers)) == 1391 and registers == sorted(registers)
-          and all(re.fullmatch(r"[A-Za-z_]\w*", name, re.ASCII) for name in registers), "wrong register list")
-    sites = report["sites"]
-    pcs = [pc for pc, _ in sites]
-    check(len(pcs) == len(set(pcs)) == 971 and pcs == sorted(pcs)
-          and all(type(pc) is int and 0 <= pc < 1 << 64 and pc % 4 == 0 and
-                  type(w) is int and 0 <= w < 1 << 32 for pc, w in sites), "wrong sites")
+    columns = [report[key] for key in
+               ("registers", "sites", "support", "excluded", "support_all", "excluded_all")]
+    return run_checker(CHECKER, ["registers"], [encoded(columns)])
 
-    def mask(suffix):
-        included, omitted = report["support"+suffix], report["excluded"+suffix]
-        check(sorted(included+omitted) == list(range(len(registers))) and
-              all(type(i) is int for i in included+omitted), "incomplete register partition")
-        return hex(sum(1 << i for i in included))
 
-    check(set(report["support"]) <= set(report["support_all"]), "inconsistent register sets")
-    text = ("import HiddenState\n\nnamespace NiuePay.HiddenRegisters\n\n"
-            "def count : Nat := 1391\n"
-            "def registers : List String :=\n  ["+",\n   ".join(json.dumps(n) for n in registers)+"]\n\n"
-            "def mask : Nat := "+mask("")+"\n"
-            "def maskAll : Nat := "+mask("_all")+"\n\n"
-            "def support := HiddenState.supported count mask\n"
-            "def excluded := HiddenState.excluded count mask\n"
-            "def supportAll := HiddenState.supported count maskAll\n"
-            "def excludedAll := HiddenState.excluded count maskAll\n\n"
-            "def sites : List (Nat × Nat) :=\n  ["+",\n   ".join(
-                f"({hex(pc)}, {hex(w)})" for pc, w in sites)+"]\n\n"
-            "end NiuePay.HiddenRegisters\n")
-    return text.encode()
+def _diagnostic(f, *args):
+    try:
+        f(*args)
+    except ValueError as error:
+        return str(error)
+    return ""
+
+
+def _source_observations():
+    """Exercise the source extractor without a pinned snapshot."""
+    with TemporaryDirectory() as tmp:
+        path = Path(tmp)/"model"
+        path.write_bytes(b"changed")
+        changed = _diagnostic(audit, path, None, None, None)
+    partial = _diagnostic(declarations, b"// register SEE\nsail_int zSEE;\n")
+    index = _diagnostic(boundaries, b"unit zstep_model(void)\n{\n}\n")
+    body = b"zstart(zvisible);"
+    source = (body+b"void helper(void) { touch(&zoutside); }\n"
+              b"void model_init(void) {\n  init(&zalias);\n}\n"
+              b"void model_fini(void) {\n}\n")
+    _, refs, escaped, extra = identifiers(source, {b"zstart": (0, len(body))},
+                                          {b"zvisible": "V", b"zoutside": "O", b"zalias": "A"})
+    rows = encoded([changed, partial, index, sorted(refs["zstart"]), sorted(escaped), sorted(extra)])
+    return int(run_checker(CHECKER, ["observations"], [rows]))
+
+
+def _control_program(work, snapshot, runtime, gmp, cached_object):
+    vector_sail.prepare(snapshot, runtime, work)
+    model = (work/"armv9.c").read_bytes()
+    for decl in (b"struct zEDSCR_Type {uint64_t zbits;};", b"struct zEDSCR_Type z_EDSCR;",
+                 b"uint64_t zTPIDR_EL0;", b"bool zHalted(unit);"):
+        check(decl in model, "different control declaration")
+    (work/"controls.c").write_bytes((Path(__file__).parent/"hidden_graph/controls.c").read_bytes())
+    flags = ["clang", "-I", str(gmp.resolve()/"include"), "-DHAVE_SETCONFIG"]
+    if cached_object:
+        data = read_regular(cached_object, 80_000_000, "invalid generated model object")
+        check(sha256(data).hexdigest() == "3ce897f413404b580ddac980f4cca91d20a02844a4e4c1e732bcde0dccd21f1f",
+              "wrong model object")
+        (work/"armv9.o").write_bytes(data)
+    else:
+        subprocess.run(flags+["-O0", "-w", "-Dmain=armv9main", "-c", "armv9.c"], cwd=work, check=True)
+    subprocess.run(flags+["-O2", "-o", "controls", "controls.c", "armv9.o",
+                          *(k for k in vector_sail.LIB if k.endswith(".c")), "-L", str(gmp.resolve()/"lib"),
+                          "-lgmp", "-lz"], cwd=work, check=True)
+    return work/"controls"
+
+
+def _live_controls(snapshot, runtime, gmp, image, cached_object):
+    if __package__:
+        from . import vector_segments as seg
+    else:
+        import vector_segments as seg
+    sail = vector_sail
+    code = read_regular(image, 1 << 20, "invalid chain")
+    check(sha256(code).hexdigest() == CHAINS[0], "wrong caller image")
+    first = seg.opening()
+    pc = first.registers["pc"]
+    address = pc-seg.BASE
+    check(code[address:address+4] == bytes.fromhex("ff8300d1"), "wrong first instruction")
+    ce = seg.ce
+    desc = b"".join(ce.pack(ce.ROWS, p, ce.ROWS) for p in ce.BASES)
+    spans = seg.install(0, first, [(ce.CAPTURE, ce.pack(ce.HEADER)), (ce.HEADER, desc), (seg.BASE, code)], ())
+    reads = [(p, len(b)) for p, b in spans]
+
+    def response(steps, result, memory):
+        return b"".join((sail.pack(0x5341494c, steps, result["pc"]),
+                         sail.pack(*(result[k] for k in sail.SCALAR)),
+                         *(result[k].to_bytes(16, "little") for k in sail.Q), *memory))
+
+    observations = [response(1, first.registers, [data for _, data in spans])]
+    with TemporaryDirectory(prefix="sail-registers-") as tmp:
+        prog = _control_program(Path(tmp), snapshot, runtime, gmp, cached_object)
+        for mode, bound in json.loads(run_checker(CHECKER, ["plan"], [])):
+            with sail.running(prog) as machine:
+                machine.p.stdin.write(sail.pack(mode))
+                observations.append(response(*machine.run(pc, seg.ENTRY, bound, first.registers, spans, reads)))
+    caller = run_checker(CHECKER, ["trials"], observations).decode()
+    return dict(steps=96, caller_sha256=caller, model=sail.MODEL, tpidr_el0="all bits flipped",
+                boot_pc=hex(pc), next_pc=hex(pc+4), halted_pc=hex(pc), debug_status=0x13,
+                scope="single-step debug halt outside the enabled profile and first caller segment")
+
+
+def _controls():
+    parser = argparse.ArgumentParser(description="Check generated C observations and optional live debug controls")
+    parser.add_argument("--controls", action="store_true", required=True)
+    for key in ("snapshot", "runtime", "gmp", "image", "cached-object"):
+        parser.add_argument("--"+key, type=Path)
+    inputs = vars(parser.parse_args())
+    del inputs["controls"]
+    result = dict(observations=_source_observations())
+    if any(inputs.values()):
+        if not all(inputs[key] for key in ("snapshot", "runtime", "gmp", "image")):
+            parser.error("expected --snapshot, --runtime, --gmp and --image")
+        result = _live_controls(**inputs)
+    print(json.dumps(result, indent=2))
 
 
 if __name__ == "__main__":
+    if "--controls" in sys.argv[1:]:
+        _controls()
+        sys.exit(0)
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ("snapshot", "sail", "image", "segments", "output"):
         parser.add_argument("--"+key, type=Path, required=True)
@@ -378,4 +440,3 @@ if __name__ == "__main__":
     print(json.dumps(dict(registers=len(result["registers"]), sites=len(result["sites"]),
                           decoders=len(result["decoders"]), excluded=len(result["excluded"]),
                           excluded_all=len(result["excluded_all"]), lean=result["lean_sha256"])))
-

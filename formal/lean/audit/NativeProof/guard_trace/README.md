@@ -19,8 +19,8 @@ From `formal/lean`, with a Kamotsu built from this checkout and an
 ```sh
 a=audit/NativeProof
 bash "$a/guard_trace/test.sh"
-python3 -B "$a/local_guard_capture.py" --history history
-python3 -B "$a/local_guard_capture.py" --history history --sanitize
+bash "$a/local_guard_capture.sh" --history history
+bash "$a/local_guard_capture.sh" --history history --sanitize
 bash "$a/local_controls.sh" --branches --history history --observe
 ```
 

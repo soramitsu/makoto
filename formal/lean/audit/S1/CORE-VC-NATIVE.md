@@ -9,17 +9,18 @@ Neither theorem takes `Bridge.Valid` as a premise.
 
 ## Reproduction
 
-Use Lean 4.30.0 with `leanchecker`, Python 3.10 or later, and the matching
+Use Lean 4.30.0 with `leanchecker` and the matching
 Rust workspace. Keep each source snapshot in its own Cargo target directory.
 The matching test executable is the one printed by the second Cargo command.
-The [host](corevc_native.py) builds the [Makoto renderer](render/README.md#direct-receipts)
-in a temporary directory. To reuse a checked build, set `S1_RENDER_DRIVER`
-to its absolute path. Export `KAMOTSU` for the independent Core reader.
+The [driver](corevc_native.sh) builds the [receipt reader](../../../native/s1_scalar/README.md)
+and [Makoto renderer](render/README.md#direct-receipts) in a temporary directory.
+To reuse a checked renderer, set `S1_RENDER_DRIVER` to its absolute path.
+Export `KAMOTSU` for the independent Core reader.
 
 ```sh
 cargo build --release --locked --offline -p kamotsu
 cargo test --release --locked --offline -p kamotsu --lib --no-run
-python3 -B formal/lean/audit/S1/corevc_native.py \
+bash formal/lean/audit/S1/corevc_native.sh \
   --kamotsu "$KAMOTSU" --harness "$KAMOTSU_TEST" --output "$NEW_DIRECTORY"
 ```
 
@@ -45,7 +46,7 @@ The 6,574-byte Core projection had identity
 
 ## Coverage
 
-The compact fixture in `corevc_native.py` takes both branches through
+The [compact fixture](core_vc_calls/minimum.mkt) takes both branches through
 `minimum → lower → widen`. Its empty entry point does not invoke these
 procedures. The ranked table theorem covers every admitted argument to
 every ordinary procedure. It gives a return satisfying the emitted contract,
@@ -118,11 +119,11 @@ verify, locked build and second verify ran without Lean on the tool path.
 s=formal/lean/audit/S1
 work=$(mktemp -d)
 for program in distance loop rec; do
-  python3.12 -OB "$s/corevc_native.py" --program "$program" \
+  bash "$s/corevc_native.sh" --program "$program" \
     --kamotsu "$KAMOTSU" --harness "$KAMOTSU_TEST" \
     --reuse-imports "$NEW_DIRECTORY" --output "$work/$program"
 done
-python3.12 -OB "$s/corevc_native.py" --inventory --kamotsu "$KAMOTSU" --checked "$work/distance" \
+bash "$s/corevc_native.sh" --inventory --kamotsu "$KAMOTSU" --checked "$work/distance" \
   --distance --report "$work/distance.json"
 ```
 
@@ -142,7 +143,7 @@ result. It proves sufficiency only. Rejection by this test leaves other
 paths and lower possible execution budgets undecided. The
 [wire proof](CoreVCNativeShortWire.lean) uses the canonical encoder, typed
 reader, unprepared selector, identities and all branches of the original
-replay. The direct unaccelerated `corevc_native.py --distance` run was
+replay. The direct unaccelerated `bash corevc_native.sh --distance` run was
 not used to certify the eight-goal table. The recorded Distance replay
 compiled and kernel-checked 26 modules, including the generated observations.
 A second replay matched all 184 sources and checked the assumptions
@@ -207,7 +208,7 @@ remaining list. To reproduce, use the already checked local output of
 the previous command.
 
 ```sh
-python3.12 -OB formal/lean/audit/S1/corevc_native.py --inventory --kamotsu "$KAMOTSU" \
+bash formal/lean/audit/S1/corevc_native.sh --inventory --kamotsu "$KAMOTSU" \
   --checked "$NEW_DIRECTORY" --report /tmp/receipt-inventory.json
 ```
 
@@ -234,16 +235,17 @@ Check the release bindings and run the two independent replays.
 
 ```sh
 work=$(mktemp -d)
+export KAMOTSU="${KAMOTSU:-kamotsu}"
 python3.12 -OB "$bundle/check_results.py"
-python3.12 -OB formal/lean/audit/S1/corevc_archive.py \
+sh formal/lean/audit/S1/corevc_archive.sh \
   --bundle "$bundle" --jobs 4 --report "$work/direct.json"
-python3.12 -OB formal/lean/audit/S1/corevc_archive.py \
+sh formal/lean/audit/S1/corevc_archive.sh \
   --bundle "$bundle" --copy --jobs 3 --report "$work/fields.json"
 cmp "$work/direct.json" "$bundle/cold/direct.json"
 cmp "$work/fields.json" "$bundle/cold/fields.json"
 ```
 
-The [offline replay](corevc_archive.py) authenticates the ordered
+The [offline replay](corevc_archive.sh) authenticates the ordered
 filenames and source contents of the generated modules using the pins
 in this checkout. It writes a fresh import tree and runs Lean and
 `leanchecker` for each module. It never imports precompiled files from

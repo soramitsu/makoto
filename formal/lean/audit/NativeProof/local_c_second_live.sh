@@ -28,7 +28,7 @@ if [[ -n $sources ]]; then
     sources=$(cd "$sources" && pwd -P)
 else
     sources=$work/sources
-    python3 -B "$here/local_c_direct.py" --history "$history" --stage-c "$sources"
+    bash "$here/local_c_direct.sh" --history "$history" --stage-c "$sources"
 fi
 cmp "$history/process.c" "$sources/plain/process.c"
 source "$here/first_refusal/tools.sh"

@@ -1,0 +1,381 @@
+// Independent encoding of the receipt generator. The frame pointer
+// addresses SP+752 and the receipt starts at SP+416. PC indices refer to
+// the beginning of the bounded caller.
+use std::bytes::copy;
+use std::bytes::concat;
+use std::little_endian::load32;
+use std::little_endian::load64;
+use std::little_endian::store32;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::decimal_words_le;
+use std::byte_writer::finish;
+
+const TABLE: u64 = 0x10003ea20;
+const BASE: u64 = 0x100000cb8;
+const MONTH: u64 = 1793530800000;
+const FACTOR: u64 = 0x2545f4914f6cdd1d;
+
+fn immediate(reg:u32, value:u64, part:u32, wide:bool) -> u32 {
+    let size = if wide { 0x80000000u32 } else { 0u32 };
+    let code = if part == 0 { 0x52800000u32 } else { 0x72800000u32 };
+    let half = ((value >> ((part%4) * 16)) & 65535) as u32;
+    size | code | (part <<% 21) | (half <<% 5) | reg
+}
+
+// ORR Xd,XZR,#pattern, with the canonical rotation field. MOVK fixes
+// the single halfword where the reciprocal differs from its repeating mask.
+fn mask(reg:u32, width:u32, rotation:u32) -> u32 {
+    let length = (64u32 -% (2 *% width)) | ((width/2) -% 1);
+    0xb20003e0 | (rotation <<% 16) | (length <<% 10) | reg
+}
+
+fn patch(reg:u32, value:u64, part:u32) -> u32 {
+    immediate(reg,value,part,true) | 0x20000000
+}
+
+fn add(dst:u32, base:u32, n:u32) -> u32 {
+    0x91000000 | (n <<% 10) | (base <<% 5) | dst
+}
+
+fn scaled(dst:u32, src:u32, amount:u32) -> u32 {
+    0x8b000000 | (src <<% 16) | (amount <<% 10) | (src <<% 5) | dst
+}
+
+fn difference(dst:u32, a:u32, b:u32) -> u32 {
+    0xcb000000 | (b <<% 16) | (a <<% 5) | dst
+}
+
+fn compare(a:u32, b:u32) -> u32 {
+    0xeb00001f | (b <<% 16) | (a <<% 5)
+}
+
+fn mul(dst:u32, a:u32, b:u32, high:bool) -> u32 {
+    let code = if high { 0x9bc07c00u32 } else { 0x9b007c00u32 };
+    code | (b <<% 16) | (a <<% 5) | dst
+}
+
+fn xor_shift(dst:u32, src:u32, n:u32) -> u32 {
+    let code = if n == 25 { 0xca000000u32 } else { 0xca400000u32 };
+    code | (src <<% 16) | (n <<% 10) | (src <<% 5) | dst
+}
+
+fn vector(reg:u32, base:u32, offset:u32, load:bool) -> u32 {
+    let code = if load { 0x3dc00000u32 } else { 0x3d800000u32 };
+    code | ((offset/16) <<% 10) | (base <<% 5) | reg
+}
+
+fn pair(a:u32, b:u32, offset:u32, wide:bool, load:bool) -> u32 {
+    let width = if wide { 16u32 } else { 8u32 };
+    let code = if wide { 0xad000000u32 } else { 0xa9000000u32 };
+    let direction = if load { 0x400000u32 } else { 0u32 };
+    code | direction | ((offset/width) <<% 15) | (b <<% 10) | (31 <<% 5) | a
+}
+
+fn store(reg:u32, offset:u32, size:u32) -> u32 {
+    let pos = 416u32 +% offset;
+    if size == 2 { return 0x790003e0 | ((pos/2) <<% 10) | reg; }
+    if size == 16 {
+        if offset%16 == 0 { return vector(reg,31,pos,false); }
+        return 0x3c800000 | (offset <<% 12) | (24 <<% 5) | reg;
+    }
+    0xf90003e0 | ((pos/8) <<% 10) | reg
+}
+
+fn branch(op:u32, pc:u32, target:u32) -> u32 {
+    if op == 0x14000000 { return op | ((target -% pc) & 0x3ffffff); }
+    op | (((target -% pc) & 0x7ffff) <<% 5)
+}
+
+fn setup(pc:u32) -> Option<u32> {
+    if pc < 53 || pc >= 82 { return None; }
+    if pc < 57 { return Some(immediate(22,FACTOR,pc-53,true)); }
+    if pc == 57 { return Some(add(24,31,416)); }
+    if pc == 58 { return Some(mask(26,4,2)); }
+    if pc == 59 { return Some(patch(26,0xcccccccccccccccd,0)); }
+    if pc == 60 { return Some(mask(27,4,0)); }
+    if pc == 70 { return Some(immediate(20,1,0,false)); }
+    if pc == 74 { return Some(mask(19,2,1)); }
+    if pc == 75 { return Some(patch(19,0xaaaaaaaaaaaaaaab,0)); }
+    let starts = [61u32,64,67,71,76,79];
+    let lanes = [6u32,8,0,10,2,4];
+    let slots = [64u32,48,112,32,96,80];
+    for i in 0usize..6usize {
+        if i >= 6 { return None; }
+        let step = pc -% starts[i];
+        if step > 2 { continue; }
+        let address = TABLE +% (lanes[i] as u64 *% 8);
+        if step == 0 {
+            let page = (BASE +% (pc as u64 *% 4)) >> 12;
+            let disp = (((address >> 12) -% page) & 0x1fffff) as u32;
+            return Some(0x90000008 | ((disp & 3) <<% 29) | (((disp >> 2) & 0x7ffff) <<% 5));
+        }
+        if step == 1 { return Some(vector(0,8,(address & 4095) as u32,true)); }
+        return Some(vector(0,31,slots[i],false));
+    }
+    None
+}
+
+fn body(pc:u32) -> Option<u32> {
+    let value = match pc {
+        101 => xor_shift(8,21,12),
+        102 => xor_shift(8,8,25),
+        103 => xor_shift(8,8,27),
+        104 => mul(9,8,22,false),
+        105 => mul(9,9,26,false),
+        106 => xor_shift(8,8,12),
+        107 => compare(9,27),
+        108 => branch(0x54000009,pc,143),
+        // Payment, including the reciprocal quotient and the conditional
+        // selection of zero or ten times the quantity.
+        109 => xor_shift(8,8,25),
+        110 => xor_shift(8,8,27),
+        111 => mul(9,8,22,false),
+        112 => mul(10,9,19,true),
+        113 => 0xd341fd4a,
+        114 => scaled(10,10,1),
+        115 => difference(9,9,10),
+        116 => add(9,9,1),
+        117 => xor_shift(8,8,12),
+        118 => xor_shift(8,8,25),
+        119 => xor_shift(21,8,27),
+        120 => mul(8,21,22,false),
+        121 => scaled(10,9,2),
+        122 => 0xd37ff94a,
+        123 => 0x4f00e520,
+        124 => store(0,138,16),
+        125 => store(0,122,16),
+        126 => immediate(11,0x101,0,false),
+        127 => store(11,120,2),
+        128 => pair(2,1,96,true,true),
+        129 => store(1,64,16),
+        130 => mul(8,8,19,false),
+        131 => mask(11,2,0),
+        132 => compare(8,11),
+        133 => 0x9a8a93e8,
+        134 => pair(20,8,496,false,false),
+        135 => store(8,96,8),
+        136 => store(31,104,8),
+        137 => store(9,112,8),
+        138 => store(31,0,8),
+        139 => vector(0,31,80,true),
+        140 => pair(2,0,432,true,false),
+        141 => pair(9,8,464,false,false),
+        142 => branch(0x14000000,pc,185),
+        // Maintenance. Reverse Q0 and Q1 below FP and store the fifth
+        // tariff at FP-112. The division guard points to the panic path.
+        143 => pair(0,1,48,true,true),
+        144 => 0xad3b83a1,
+        145 => immediate(9,1000,0,false),
+        146 => 0xf81903a9,
+        147 => xor_shift(8,8,25),
+        148 => xor_shift(9,8,27),
+        149 => mul(8,9,22,false),
+        150 => mul(10,8,26,true),
+        151 => 0xd342fd4a,
+        152 => scaled(10,10,2),
+        153 => difference(8,8,10),
+        154 => 0xd10243aa,
+        155 => 0xf8687948,
+        156 => xor_shift(9,9,12),
+        157 => xor_shift(9,9,25),
+        158 => xor_shift(21,9,27),
+        159 => mul(9,21,22,false),
+        160 => mul(9,9,26,false),
+        161 => 0x93c9052a,
+        162 => 0xaa0803e9,
+        163 => mask(11,4,1),
+        164 => patch(11,0x1999999999999999,3),
+        165 => compare(10,11),
+        166 => branch(0x54000008,pc,174),
+        167 => branch(0xb4000008,pc,266),
+        168 => xor_shift(9,21,12),
+        169 => xor_shift(9,9,25),
+        170 => xor_shift(21,9,27),
+        171 => mul(9,21,22,false),
+        172 => 0x9ac8092a,
+        173 => 0x9b08a549,
+        174 => difference(10,8,9),
+        175 => store(31,120,2),
+        176 => vector(0,31,112,true),
+        177 => store(0,64,16),
+        178 => pair(20,8,496,false,false),
+        179 => store(9,96,8),
+        180 => store(10,104,8),
+        181 => store(31,112,8),
+        182 => vector(0,31,32,true),
+        183 => store(0,0,16),
+        184 => store(31,16,8),
+        _ => { return None; },
+    };
+    Some(value)
+}
+
+fn matches(raw:&[u8], first:u32, mutate:bool) -> Option<u64> {
+    if (first == 53 && raw.len() != 116) || (first == 101 && raw.len() != 336) { return None; }
+    if first != 53 && first != 101 { return None; }
+    for i in 0usize..raw.len()/4 {
+        if i >= 84 { return None; }
+        let pc = first +% (i as u32);
+        let expected = if first == 53 { setup(pc)? } else { body(pc)? };
+        let word = load32(&raw,i*4);
+        if word != expected { return None; }
+        if mutate {
+            for bit in 0usize..32usize {
+                if (word ^ (1u32 <<% (bit as u32))) == expected { return None; }
+            }
+        }
+    }
+    Some(raw.len() as u64 *% 8)
+}
+
+fn constants(raw:&[u8], mutate:bool) -> Option<u64> {
+    if raw.len() != 96 { return None; }
+    let lanes = [7u64,MONTH,1,7,MONTH,1,100,200,300,500,1,MONTH+1];
+    for i in 0usize..12usize {
+        if i >= 12 { return None; }
+        let word = load64(&raw,8*i);
+        if word != lanes[i] { return None; }
+        if mutate {
+            for bit in 0usize..64usize {
+                if (word ^ (1u64 <<% (bit as u32))) == lanes[i] { return None; }
+            }
+        }
+    }
+    Some(768)
+}
+
+fn controls(initial:&[u8], loop_code:&[u8], data:&[u8]) -> Option<Vec<u8>> uses alloc {
+    if initial.len() != 116 || loop_code.len() != 336 || data.len() != 96 { return None; }
+    let one = concat(&initial,&initial[0..4])?;
+    let two = concat(&loop_code,&loop_code[0..4])?;
+    if matches(&initial[0..112],53,false) != None || matches(&one,53,false) != None ||
+       matches(&loop_code[0..332],101,false) != None || matches(&two,101,false) != None { return None; }
+    let mut changed = copy(&data)?;
+    if changed.len() != 96 { return None; }
+    for i in 0usize..16usize {
+        if i >= 16 || changed.len() != 96 { return None; }
+        changed[48+i] = data[64+i];
+        changed[64+i] = data[48+i];
+    }
+    if constants(&data[0..88],false) != None || constants(&changed,false) != None { return None; }
+
+    let points = [58usize,61,63,103,124,141,144,166,167,174];
+    let edits = [load32(&initial,20) | (4u32 << 16),load32(&initial,32) +% 32,
+        load32(&initial,52),xor_shift(21,8,27),load32(&loop_code,96),pair(8,9,464,false,false),
+        0xad3b87a0,branch(0x14000000,166,174),branch(0xb4000008,167,174),difference(10,9,8)];
+    for i in 0usize..10usize {
+        if i >= 10 { return None; }
+        let pc = points[i];
+        let first = if pc < 101 { 53usize } else { 101usize };
+        let mut alt = if first == 53 { copy(&initial)? } else { copy(&loop_code)? };
+        if pc < first || pc > 184 { return None; }
+        let ok = store32(&mut alt,(pc-first)*4,edits[i]);
+        if !ok || matches(&alt,first as u32,false) != None { return None; }
+    }
+    copy(b"[\"truncated setup\",\"extra setup word\",\"truncated loop\",\"extra loop word\",\"short table\",\"swapped tariffs\",\"equivalent mask alias\",\"wrong constant page\",\"swapped spill\",\"overwrite x21\",\"stale hash half\",\"wrong quantity\",\"reversed tariffs\",\"skip fourth draw\",\"wrong panic edge\",\"wrong waiver\",\"unbacked vectors\",\"partial final vector\",\"overlapping fixup\",\"final lane fixup\"]")
+}
+
+fn triple(out:&mut std::byte_writer::Writer, first:bool, pc:usize, addr:u64, size:u64) uses alloc {
+    if !first { put(&mut out,b","); }
+    put(&mut out,b"["); number(&mut out,pc as u64); put(&mut out,b",");
+    number(&mut out,addr); put(&mut out,b","); number(&mut out,size); put(&mut out,b"]");
+}
+
+// Recover receipt-relative writes from the actual addressing modes,
+// including paired vector stores and unaligned STURs through X24.
+fn stores(raw:&[u8], first:usize, last:usize) -> Option<Vec<u8>> uses alloc {
+    if first > last || last > 185 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    let mut comma = false;
+    for pc in first..last {
+        if pc >= 185 { return None; }
+        let word = load32(&raw,pc*4);
+        let base = (word >> 5) & 31;
+        let op = word & 0xffc00000;
+        let mut pos = 0u32;
+        let mut width = 0u32;
+        if op == 0x3c800000 && base == 24 {
+            pos = 416 + ((word >> 12) & 511);
+            width = 16;
+        } else if base == 31 && (op == 0x3d800000 || op == 0x79000000 || op == 0xf9000000) {
+            width = if op == 0x3d800000 { 16u32 } else if op == 0x79000000 { 2u32 } else { 8u32 };
+            pos = ((word >> 10) & 4095) *% width;
+        } else if base == 31 && ((word & 0xffc00000) == 0xad000000 || op == 0xa9000000) {
+            width = if op == 0xad000000 { 32u32 } else { 16u32 };
+            pos = ((word >> 15) & 127) *% (width/2);
+        } else { continue; }
+        if pos < 416 || pos > 607 { return None; }
+        triple(&mut out,!comma,pc,(pos-416) as u64,width as u64);
+        comma = true;
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn spills(raw:&[u8]) -> Option<Vec<u8>> uses alloc {
+    let pcs = [61usize,64,67,71,76,79];
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..6usize {
+        if i >= 6 || pcs[i] >= 82 { return None; }
+        let pc = pcs[i];
+        let page = load32(&raw,4*pc);
+        let imm = (((page >> 5) & 0x7ffff) <<% 2) | ((page >> 29) & 3);
+        let high = ((BASE +% (4 *% (pc as u64))) >> 12) +% (imm as u64);
+        let read = load32(&raw,4*pc+4);
+        let write = load32(&raw,4*pc+8);
+        let addr = (high <<% 12) +% ((((read >> 10) & 4095) as u64) *% 16);
+        let slot = (((write >> 10) & 4095) as u64) *% 16;
+        triple(&mut out,i==0,pc,addr,slot);
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+pub fn report(selected:&[u8], index:&[u8], image:&[u8], tests:bool) -> Option<Vec<u8>> {
+    if image.len() < 96 || selected.len() == 0 { return None; }
+    let patches = std::json_value::encoded(&index,std::json::field(&index,0,b"patches"))?;
+    let raw = layout::body(&selected,0,BASE,&patches)?;
+    if raw.len() != 1160 { return None; }
+    let initial = copy(&raw[212..328])?;
+    let code = copy(&raw[404..740])?;
+    let setup_bits = matches(&initial,53,true)?;
+    let loop_bits = matches(&code,101,true)?;
+    let table = layout::vectors(&index,&image,TABLE,96,tests)?;
+    let data_bits = constants(&table,true)?;
+    let loads = spills(&raw)?;
+    let payment = stores(&raw,109,143)?;
+    let maintenance = stores(&raw,143,185)?;
+
+    let mut out = writer();
+    put(&mut out,b"{\"setup\":"); decimal_words_le(&mut out,&initial,false);
+    put(&mut out,b",\"body\":"); decimal_words_le(&mut out,&code,false);
+    put(&mut out,b",\"table\":[");
+    for i in 0usize..12usize {
+        if i >= 12 { return None; }
+        if i != 0 { put(&mut out,b","); }
+        number(&mut out,load64(&table,8*i));
+    }
+    put(&mut out,b"],\"table_address\":"); number(&mut out,TABLE);
+    put(&mut out,b",\"spills\":"); put(&mut out,&loads);
+    put(&mut out,b",\"branches\":[[108,\"ls\",143],[142,\"b\",185],[166,\"hi\",174],[167,\"cbz_x8\",266]]");
+    put(&mut out,b",\"stores\":{\"payment\":"); put(&mut out,&payment);
+    put(&mut out,b",\"maintenance\":"); put(&mut out,&maintenance);
+    put(&mut out,b"},\"setup_start\":"); number(&mut out,BASE+212);
+    put(&mut out,b",\"body_start\":"); number(&mut out,BASE+404);
+    put(&mut out,b",\"body_end\":"); number(&mut out,BASE+740);
+    put(&mut out,b",\"receipt_offset\":416,\"tariff_offset\":608,\"rejected_bits\":");
+    number(&mut out,setup_bits +% loop_bits);
+    put(&mut out,b",\"rejected_data_bits\":"); number(&mut out,data_bits);
+    if tests {
+        let labels = controls(&initial,&code,&table)?;
+        put(&mut out,b",\"controls\":"); put(&mut out,&labels);
+    }
+    put(&mut out,b"}");
+    let doc = finish(out)?;
+    let sorted = std::json_file::ordered(&doc,false)?;
+    std::json_text::indented(&sorted,2)
+}

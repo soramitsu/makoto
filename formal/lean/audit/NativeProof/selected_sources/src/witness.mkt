@@ -1,0 +1,64 @@
+use std::bytes::equal;
+use std::json::item;
+use std::json_value::string;
+use std::json_string::encode;
+use std::makoto_digest::v1;
+use std::template::render_three;
+
+pub fn matches(base: &[u8], name: &[u8], goal: &[u8], address: &[u8], bytes: &[u8], service: bool, prepared: bool)
+    -> Option<bool>
+{
+    if address.len() != 71 || (prepared && !service) { return Some(false); }
+    let actual = v1(b"evidence",&bytes)?;
+    if !equal(&actual,&address) { return Some(false); }
+    let id = encode(&name)?;
+    let expected = if prepared {
+        render_three(b"{\"base\":\"@0@\",\"goal\":\"@1@\",\"id\":@2@,\"prepared\":true,\"profile\":\"makoto-linear/4-contiguous/1\",\"translation\":\"bounds\",\"weights\":[[1]]}",
+            &base,&goal,&id)?
+    } else if service {
+        render_three(b"{\"base\":\"@0@\",\"goal\":\"@1@\",\"id\":@2@,\"profile\":\"makoto-linear/4\",\"translation\":\"bounds\",\"weights\":[[1]]}",
+            &base,&goal,&id)?
+    } else {
+        render_three(b"{\"base\":\"@0@\",\"goal\":\"@1@\",\"id\":@2@,\"profile\":\"makoto-linear/3\",\"translation\":\"bounds\",\"weights\":[[1]]}",
+            &base,&goal,&id)?
+    };
+    Some(equal(&expected,&bytes))
+}
+
+fn edit(bytes: &[u8], field: &[u8], value: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let changed = std::json_edit::set_member(&bytes,0,&field,&value)?;
+    let sorted = std::json_order::sorted_utf8(&changed)?;
+    if equal(&bytes,&sorted) { return None; }
+    Some(sorted)
+}
+
+fn changed(bytes: &[u8], i: usize, service: bool, prepared: bool, other: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if i == 0 { return edit(&bytes,b"weights",b"[[0]]"); }
+    if i == 1 { return edit(&bytes,b"weights",b"[[true]]"); }
+    if i == 2 { return edit(&bytes,b"translation",b"\"direct\""); }
+    if service {
+        if prepared { return edit(&bytes,b"profile",b"\"makoto-linear/4\""); }
+        return edit(&bytes,b"prepared",b"true");
+    }
+    if i == 3 {
+        let digest = string(&other,item(&other,0,1))?;
+        let quoted = encode(&digest)?;
+        return edit(&bytes,b"goal",&quoted);
+    }
+    let name = string(&other,item(&other,0,0))?;
+    let quoted = encode(&name)?;
+    edit(&bytes,b"id",&quoted)
+}
+
+pub fn controls(base: &[u8], name: &[u8], goal: &[u8], bytes: &[u8], service: bool,
+    prepared: bool, other: &[u8]) -> Option<usize>
+{
+    let mutations = if service { 4usize } else { 5usize };
+    for i in 0usize..mutations {
+        let altered = changed(&bytes,i,service,prepared,&other)?;
+        let updated = v1(b"evidence",&altered)?;
+        if matches(&base,&name,&goal,&updated,&altered,service,prepared)? { return None; }
+    }
+    if mutations != 4 && mutations != 5 { return None; }
+    Some(mutations)
+}

@@ -14,7 +14,7 @@ use std::integer_interval::magnitude;
 use std::bigint::min;
 use std::bigint::max;
 use std::bigint::pow;
-use std::byte_fields::word;
+use std::byte_fields::contains_word;
 use std::byte_fields::line;
 use std::bytes::occurrences;
 use std::byte_pool::Pool;
@@ -83,16 +83,6 @@ fn matches(t: &Table, id: usize, expected: &[u8]) -> bool uses alloc {
         Some(raw) => equal(&raw,&expected),
         None => false,
     }
-}
-
-fn among(k: &[u8], list: &[u8]) -> bool {
-    let mut i = 0usize;
-    while i < list.len() decreases list.len()-i {
-        let name = match word(&list,i) { Some(x) => x, None => { return false; }, };
-        if equal(&k,&list[name.start..name.end]) { return true; }
-        i = name.next;
-    }
-    false
 }
 
 struct Parameter {
@@ -209,7 +199,7 @@ fn combine(op: &[u8], x: &Derived, y: &Derived, issue: &mut Vec<u8>) -> Option<D
     let bounds = match computed {
         Some(v) => v,
         None => {
-            if among(&op,b"quo rem") { return missing(&mut issue,b"sign of ",&op); }
+            if contains_word(b"quo rem",&op) { return missing(&mut issue,b"sign of ",&op); }
             return missing(&mut issue,b"empty loop",b"");
         },
     };
@@ -252,7 +242,7 @@ fn formal(p: &Parameter, bits: bool, issue: &mut Vec<u8>) -> Option<Derived> use
         None => {},
     }
     if equal(&p.name,b"datasize") { return leaf(1,2048); }
-    if among(&p.name,b"position elements regs pairs elements_per_container containers") {
+    if contains_word(b"position elements regs pairs elements_per_container containers",&p.name) {
         return leaf(0,65535);
     }
     missing(&mut issue,b"unbounded argument ",&p.name)
@@ -324,7 +314,7 @@ fn infer(m: &Context, q: usize, bits: bool, guards: usize, issue: &mut Vec<u8>, 
         let k = name(&m.t,call,2)?;
         let args = get(&m.t,call,3)?;
         if bits {
-            if among(&k,b"zX_read zSignedSat zSat zMemU_read") {
+            if contains_word(b"zX_read zSignedSat zSat zMemU_read",&k) {
                 let count = infer(&m,get(&m.t,args,1)?,false,guards,&mut issue,fuel-1)?;
                 if equal(&k,b"zMemU_read") { return width(8*count.bounds[1]); }
                 return width(count.bounds[1]);
@@ -334,7 +324,7 @@ fn infer(m: &Context, q: usize, bits: bool, guards: usize, issue: &mut Vec<u8>, 
             }
             if equal(&k,b"zR_read") { return width(32); }
             if equal(&k,b"zAArch64_AllocationTagFromAddress") { return width(4); }
-            if among(&k,b"zCPYPreSizzeChoice zCPYPostSizzeChoice zSETPreSizzeChoice") {
+            if contains_word(b"zCPYPreSizzeChoice zCPYPostSizzeChoice zSETPreSizzeChoice",&k) {
                 return width(64);
             }
             return missing(&mut issue,b"width of ",&k);
@@ -386,7 +376,7 @@ fn infer(m: &Context, q: usize, bits: bool, guards: usize, issue: &mut Vec<u8>, 
                 match command(&m,b"read",id) {
                     Some(read) => {
                         let k = name(&m.t,read,2)?;
-                        if among(&k,b"zGMID_EL1 zDCZID_EL0") { return width(4); }
+                        if contains_word(b"zGMID_EL1 zDCZID_EL0",&k) { return width(4); }
                     },
                     None => {},
                 }
@@ -410,7 +400,7 @@ fn infer(m: &Context, q: usize, bits: bool, guards: usize, issue: &mut Vec<u8>, 
         return missing(&mut issue,b"width of ",&op);
     }
 
-    if among(&op,b"+ - * DIV MOD Min Max ite") {
+    if contains_word(b"+ - * DIV MOD Min Max ite",&op) {
         if n < 3 { return None; }
         let key = operator(&op)?;
         let x = infer(&m,get(&m.t,q,n-2)?,false,guards,&mut issue,fuel-1)?;
@@ -641,7 +631,7 @@ fn visits(m: &Context, k: &[u8], terms: usize, guards: usize, report: &mut Repor
 {
     let n = length(&m.t,terms)?;
     let sites = assumptions(&m.t,guards,n)?;
-    let control = among(&k,b"zexecute_TBLQ_Z_ZZ__ zexecute_TBXQ_Z_ZZ__");
+    let control = contains_word(b"zexecute_TBLQ_Z_ZZ__ zexecute_TBXQ_Z_ZZ__",&k);
     let mut failed = usize::MAX;
     for i in 0usize..n {
         if i >= sites.len() { return None; }

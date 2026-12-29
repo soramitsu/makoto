@@ -1,0 +1,167 @@
+use std::json::field;
+use std::json::item;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_value::string;
+use std::bytes::equal;
+use std::byte_writer::writer;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+
+fn test_mask(doc: &[u8], pos: usize, n: u64) -> Option<[u64;2]> uses alloc {
+    let parts = array_offsets(&doc,pos)?;
+    if parts.len() != 3 || n > 32 { return None; }
+    let lo = unsigned(&doc,parts[0])?;
+    let k = unsigned(&doc,parts[1])?;
+    let value = unsigned(&doc,parts[2])?;
+    let width = if k == 0 { n } else { k };
+    if lo > n || width > n-lo { return None; }
+    std::bit_fields::match_field(lo as u32,width as u32,value)
+}
+
+fn masked(doc: &[u8], pos: usize, n: u64) -> Option<[u64;2]> uses alloc {
+    if n != 16 && n != 32 { return None; }
+    let tests = array_offsets(&doc,pos)?;
+    let mut mask = 0u64;
+    let mut value = 0u64;
+    for i in 0usize..tests.len() {
+        if i >= tests.len() { return None; }
+        let part = test_mask(&doc,tests[i],n)?;
+        mask = mask | part[0];
+        value = value | part[1];
+    }
+    Some([mask,value])
+}
+
+pub fn masks(data: &[u8]) -> Option<Vec<u8>> {
+    let sets = array_offsets(&data,0)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..sets.len() {
+        if i >= sets.len() { return None; }
+        let row = array_offsets(&data,sets[i])?;
+        if row.len() != 2 { return None; }
+        let n = unsigned(&data,row[0])?;
+        let pair = masked(&data,row[1],n)?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        number(&mut out,pair[0]);
+        put(&mut out,b",");
+        number(&mut out,pair[1]);
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    let raw = finish(out)?;
+    if raw.len() < 2 { return None; }
+    Some(raw)
+}
+
+fn pairs(doc: &[u8], pos: usize, n: u64, kind: usize) -> Option<Vec<[u64;2]>> uses alloc {
+    let sets = array_offsets(&doc,pos)?;
+    let mut out: Vec<[u64;2]> = vec_new();
+    for i in 0usize..sets.len() {
+        if i >= sets.len() { return None; }
+        let room = vec_try_reserve(&mut out,1);
+        if !room { return None; }
+        if kind == 0 {
+            let pair = test_mask(&doc,sets[i],n)?;
+            vec_push(&mut out,pair);
+        } else {
+            let spans = array_offsets(&doc,sets[i])?;
+            if spans.len() != 2 { return None; }
+            let a = unsigned(&doc,spans[0])?;
+            let b = unsigned(&doc,spans[1])?;
+            if a >= n { return None; }
+            if kind == 1 {
+                if b > 1 { return None; }
+            } else if b == 0 || b > n-a { return None; }
+            vec_push(&mut out,[a,b]);
+        }
+    }
+    Some(out)
+}
+
+fn clauses(doc: &[u8], pos: usize, n: u64) -> Option<Vec<Row>> uses alloc {
+    let list = array_offsets(&doc,pos)?;
+    let mut rows: Vec<Row> = vec_new();
+    let mut previous = 0u64;
+    for i in 0usize..list.len() {
+        if i >= list.len() { return None; }
+        let at = list[i];
+        let tag = unsigned(&doc,field(&doc,at,b"tag"))?;
+        if tag == 0 || tag > 3939 || tag < previous { return None; }
+        previous = tag;
+        let need = masked(&doc,field(&doc,at,b"need"),n)?;
+        let avoid = pairs(&doc,field(&doc,at,b"avoid"),n,0)?;
+        let invalid = pairs(&doc,field(&doc,at,b"invalid"),n,1)?;
+        let fields = pairs(&doc,field(&doc,at,b"fields"),n,2)?;
+        let nested = std::json_value::boolean(&doc,field(&doc,at,b"nested"))?;
+        let location = string(&doc,field(&doc,at,b"location"))?;
+        if std::bytes::find(&location,b"\x00",0) != location.len() { return None; }
+        let room = vec_try_reserve(&mut rows,1);
+        if !room { return None; }
+        vec_push(&mut rows,Row { tag:tag, need:need, avoid:avoid, invalid:invalid,
+                                 fields:fields, nested:nested, location:location });
+    }
+    Some(rows)
+}
+
+fn mode(group: &[u8]) -> Option<usize> {
+    if std::bytes::starts_with(&group,b"A64_") { return Some(0); }
+    if std::bytes::starts_with(&group,b"A32_") { return Some(1); }
+    if equal(&group,b"T32") { return Some(2); }
+    if equal(&group,b"T16") { return Some(3); }
+    None
+}
+
+fn routes(doc: &[u8], pos: usize, names: &std::byte_pool::Pool, entry: usize,
+          arms: &mut Vec<Arm>) -> Option<()> uses alloc {
+    let list = array_offsets(&doc,pos)?;
+    for i in 0usize..list.len() {
+        if i >= list.len() { return None; }
+        let parts = array_offsets(&doc,list[i])?;
+        if parts.len() != 2 { return None; }
+        let test = masked(&doc,parts[0],32)?;
+        let key = string(&doc,parts[1])?;
+        let target = locate(&names,&key)?;
+        let room = vec_try_reserve(&mut arms,1);
+        if !room { return None; }
+        vec_push(&mut arms,Arm { entry:entry, test:test, target:target });
+    }
+    Some(())
+}
+
+pub fn parse(doc: &[u8]) -> Option<Plan> {
+    let tables = member_offsets(&doc,item(&doc,0,0))?;
+    let misses = item(&doc,0,1);
+    let roots = item(&doc,0,2);
+    let mut names = pool();
+    let mut groups: Vec<Group> = vec_new();
+    let mut t32 = usize::MAX;
+    for i in 0usize..tables.len() {
+        if i >= tables.len() { return None; }
+        let key = string(&doc,tables[i].key)?;
+        let id = intern(&mut names,&key)?;
+        if id != i { return None; }
+        let entry = mode(&key)?;
+        if entry == 2 { t32 = i; }
+        let n = if entry == 3 { 16u64 } else { 32u64 };
+        let miss = string(&doc,field(&doc,misses,&key))?;
+        if std::bytes::find(&miss,b"\x00",0) != miss.len() { return None; }
+        let rows = clauses(&doc,tables[i].value,n)?;
+        let room = vec_try_reserve(&mut groups,1);
+        if !room { return None; }
+        vec_push(&mut groups,Group { entry:entry, miss:miss, rows:rows });
+    }
+    let t16 = locate(&names,b"T16")?;
+    if t16 >= groups.len() { return None; }
+    let mut arms: Vec<Arm> = vec_new();
+    routes(&doc,field(&doc,roots,b"A64"),&names,0,&mut arms)?;
+    routes(&doc,field(&doc,roots,b"A32"),&names,1,&mut arms)?;
+    Some(Plan { groups:groups, arms:arms, t16:t16, t32:t32 })
+}

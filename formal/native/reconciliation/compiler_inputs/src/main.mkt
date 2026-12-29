@@ -1,0 +1,208 @@
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::file_snapshot::read;
+use std::file_snapshot::digest;
+use std::path::join;
+use std::json::end;
+use std::json_edit::remove_item;
+use std::json_edit::set_member;
+use std::json_object::get;
+use std::json_object::index;
+use std::json_order::sorted_ascii;
+use std::json_value::array_offsets;
+use std::json_value::boolean;
+use std::json_value::string;
+use std::json_value::same_encoded;
+use std::sha256::hex;
+
+fn fail(reason: &[u8]) -> Option<Vec<u8>> uses io
+    ensures result == None
+{
+    eprint_bytes(&reason);
+    eprint_bytes(b"\n");
+    None
+}
+
+fn path(root: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match join(&root,&name) { Ok(p) => Some(p), Err(_) => None, }
+}
+
+fn load(root: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let p = path(&root,&name)?;
+    match read(&p,1048576) { Ok(data) => Some(data), Err(_) => None, }
+}
+
+fn input(i: usize) -> Option<Vec<u8>> uses alloc,env,fs {
+    let raw = read_argument(i,1048576)?;
+    sorted_ascii(&raw)
+}
+
+fn part(doc: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc {
+    let stop = end(&doc,pos);
+    if pos >= stop || stop > doc.len() { return None; }
+    copy(&doc[pos..stop])
+}
+
+fn tools(doc: &[u8], no_fold: bool) -> Option<Vec<u8>> uses alloc {
+    let root = index(&doc,0)?;
+    let reports = index(&doc,get(&root,b"reports")?)?;
+    let pos = if no_fold { get(&reports,b"stock-no-fold")? } else { get(&reports,b"fixed")? };
+    let report = index(&doc,pos)?;
+    part(&doc,get(&report,b"tools")?)
+}
+
+// The prior inputs, recorded toolchains and independently reconstructed
+// compiler arguments all come from authenticated files in the caller.
+fn recipe(prior: &[u8], reports: &[u8], flags: &[u8], proposed: &[u8], no_fold: bool)
+    -> Option<u8> uses alloc
+{
+    let previous = index(&prior,0)?;
+    let current = index(&proposed,0)?;
+    let version = get(&current,b"version")?;
+    let text = string(&proposed,version)?;
+    if !starts_with(&text,b"Sail 0.19.0 ") ||
+       boolean(&proposed,get(&current,b"empty_initial_cache")?) != Some(true) { return Some(1); }
+    let original = get(&previous,b"tools")?;
+    let proposed_tools = get(&current,b"tools")?;
+    let before = index(&prior,original)?;
+    let after = index(&proposed,proposed_tools)?;
+    if !same_encoded(&prior,get(&before,b"z3")?,&proposed,get(&after,b"z3")?) { return Some(1); }
+    let recorded = tools(&reports,no_fold)?;
+    let build = part(&proposed,version)?;
+    let first = set_member(&prior,0,b"version",&build)?;
+    let second = set_member(&first,0,b"tools",&recorded)?;
+    let expected = set_member(&second,0,b"command",&flags)?;
+    if !equal(&proposed,&expected) { return Some(1); }
+    if no_fold && !same_encoded(&prior,original,&proposed,proposed_tools) { return Some(2); }
+    Some(0)
+}
+
+// Hash the raw inputs file, not its canonical representation. The model
+// and build log can be large. Stream each once and use the length from
+// the same snapshot as the model digest.
+fn ledger(root: &[u8], raw: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let path_log = path(&root,b"build.log")?;
+    let path_code = path(&root,b"arm-v9.4-a/c/armv9.c")?;
+    let log = match digest(&path_log,u64::MAX) { Ok(s) => s, Err(_) => { return None; }, };
+    let code = match digest(&path_code,u64::MAX) { Ok(s) => s, Err(_) => { return None; }, };
+    let hash = hex(&raw);
+    let mut out = writer();
+    put(&mut out,b"{\"build_log_sha256\":\"");
+    put(&mut out,&log.hash);
+    put(&mut out,b"\",\"inputs_sha256\":\"");
+    put(&mut out,&hash);
+    put(&mut out,b"\",\"output_bytes\":");
+    number(&mut out,code.size);
+    put(&mut out,b",\"output_sha256\":\"");
+    put(&mut out,&code.hash);
+    put(&mut out,b"\"}");
+    let expected = finish(out)?;
+    let file = load(&root,b"generation.json")?;
+    let actual = sorted_ascii(&file)?;
+    if !equal(&expected,&actual) { return None; }
+    copy(&code.hash)
+}
+
+fn verify() -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let profile = path_argument(2)?;
+    let no_fold = equal(&profile,b"no-fold");
+    if !no_fold && !equal(&profile,b"fixed") { return fail(b"unrecognized compiler profile"); }
+    let prior = input(3)?;
+    let reports = input(4)?;
+    let flags = input(5)?;
+    let root = path_argument(6)?;
+    let raw = load(&root,b"inputs.json")?;
+    let proposed = sorted_ascii(&raw)?;
+    let code = recipe(&prior,&reports,&flags,&proposed,no_fold);
+    if code == Some(2) { return fail(b"different stock tools"); }
+    if code != Some(0) { return fail(b"different recipe or inputs"); }
+    match ledger(&root,&raw) {
+        Some(value) => Some(value), None => fail(b"different generation ledger"),
+    }
+}
+
+// Test proposals are derived independently from the parent command by
+// deleting a flag. Production flags come from the Arm command reader.
+fn without(doc: &[u8], flag: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let table = index(&doc,0)?;
+    let at = get(&table,b"command")?;
+    let items = array_offsets(&doc,at)?;
+    for i in 0usize..items.len() {
+        if i >= items.len() { return None; }
+        let text = string(&doc,items[i])?;
+        if equal(&text,&flag) { return remove_item(&doc,at,i); }
+    }
+    None
+}
+
+fn candidate(prior: &[u8], reports: &[u8], no_fold: bool) -> Option<Vec<u8>> uses alloc {
+    let versions = tools(&reports,no_fold)?;
+    let model = set_member(&prior,0,b"tools",&versions)?;
+    if no_fold { return without(&model,b"-Oconstant_fold"); }
+    Some(model)
+}
+
+fn trial(prior: &[u8], reports: &[u8], flags: &[u8], other: &[u8], no_fold: bool)
+    -> Option<u64> uses alloc
+{
+    let accepted = candidate(&prior,&reports,no_fold)?;
+    if recipe(&prior,&reports,&flags,&accepted,no_fold) != Some(0) ||
+       recipe(&prior,&reports,&other,&accepted,!no_fold) == Some(0) { return None; }
+    let missing = without(&accepted,b"-O")?;
+    if recipe(&prior,&reports,&flags,&missing,no_fold) == Some(0) { return None; }
+    let table = index(&prior,0)?;
+    let originals = index(&prior,get(&table,b"tools")?)?;
+    let proposal = index(&accepted,0)?;
+    let position = get(&proposal,b"tools")?;
+    let replacement = b"\"0000000000000000000000000000000000000000000000000000000000000000\"";
+    for i in 0usize..originals.keys.len() {
+        if i >= originals.keys.len() { return None; }
+        let start = originals.keys[i].start;
+        let stop = originals.keys[i].end;
+        if start > stop || stop > originals.names.len() { return None; }
+        let altered = set_member(&accepted,position,&originals.names[start..stop],&replacement)?;
+        if recipe(&prior,&reports,&flags,&altered,no_fold) == Some(0) { return None; }
+    }
+    let cache = set_member(&accepted,0,b"empty_initial_cache",b"false")?;
+    let arm = set_member(&accepted,0,b"arm",b"{}")?;
+    let release = set_member(&accepted,0,b"release",b"{}")?;
+    let version = set_member(&accepted,0,b"version",b"\"Sail 0.18.0 changed\"")?;
+    if recipe(&prior,&reports,&flags,&cache,no_fold) == Some(0) ||
+       recipe(&prior,&reports,&flags,&arm,no_fold) == Some(0) ||
+       recipe(&prior,&reports,&flags,&release,no_fold) == Some(0) ||
+       recipe(&prior,&reports,&flags,&version,no_fold) == Some(0) { return None; }
+    Some(originals.keys.len() as u64)
+}
+
+fn controls() -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let prior = input(2)?;
+    let reports = input(3)?;
+    let fixed = input(4)?;
+    let unfolded = input(5)?;
+    let a = trial(&prior,&reports,&fixed,&unfolded,false);
+    let b = trial(&prior,&reports,&unfolded,&fixed,true);
+    if a == None || a != b { return fail(b"unexpected compiler input verdict"); }
+    let mut out = writer();
+    put(&mut out,b"Checked both compiler recipes and every tool identity (");
+    number(&mut out,a?);
+    put(&mut out,b" per profile).\n");
+    finish(out)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"verify") { return verify(); }
+    if equal(&mode,b"controls") { return controls(); }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() { Some(data) => { print_bytes(&data); 0 }, None => 1, }
+}

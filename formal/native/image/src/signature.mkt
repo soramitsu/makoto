@@ -1,0 +1,144 @@
+use std::bytes::copy;
+use std::big_endian::load_uint;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::sha256::digest;
+use std::sha256::hex;
+use std::bytes::equal;
+
+fn word(data: &[u8], pos: usize) -> Option<usize> {
+    let value = load_uint(&data, pos, 4)?;
+    if value > 4294967295 { return None; }
+    Some(value as usize)
+}
+
+fn clear(data: &[u8], start: usize, stop: usize) -> bool {
+    if stop > data.len() || start > stop { return false; }
+    for i in start..stop {
+        if data[i] != 0 { return false; }
+    }
+    true
+}
+
+// Validate slot indices and their actual extents independently. No data
+// may be hidden in an overlap, between blobs, or after the declared end.
+fn directory(sig: &[u8], count: usize) -> Option<[usize; 2]> {
+    let length = word(&sig, 4)?;
+    if word(&sig, 0)? != 0xfade0cc0 || (count != 1 && count != 3)
+        || !clear(&sig, length, sig.len()) { return None; }
+    let mut starts = [0usize;3];
+    let mut ends = [0usize;3];
+    let mut total = 12 + 8 * count;
+    for i in 0usize..count {
+        let slot = word(&sig, 12 + 8 * i)?;
+        let start = word(&sig, 16 + 8 * i)?;
+        if start < 12 + 8 * count || start > length || length - start < 8 { return None; }
+        let n = word(&sig, start + 4)?;
+        if n < 8 || n > length - start || start + n > sig.len() { return None; }
+        let mut key = 0usize;
+        if slot == 2 && equal(&sig[start..start+n], b"\xfa\xde\x0c\x01\x00\x00\x00\x0c\x00\x00\x00\x00") {
+            key = 1;
+        } else if slot == 65536 && equal(&sig[start..start+n], b"\xfa\xde\x0b\x01\x00\x00\x00\x08") {
+            key = 2;
+        } else if slot != 0 { return None; }
+        if key >= count || key >= 3 || starts[key] != 0 { return None; }
+        starts[key] = start;
+        ends[key] = start + n;
+    }
+    for i in 0usize..count {
+        let mut next = length;
+        let mut end = 0usize;
+        for j in 0usize..count {
+            if j >= 3 { return None; }
+            if starts[j] >= total && starts[j] < next {
+                next = starts[j];
+                end = ends[j];
+            }
+        }
+        if end == 0 || !clear(&sig, total, next) { return None; }
+        total = end;
+    }
+    if total != length || starts[0] == 0 { return None; }
+    Some([starts[0], ends[0]])
+}
+
+fn pages(image: &[u8], offset: usize, table: usize, size: usize, slots: usize) -> Option<bool> {
+    if offset > image.len() || (size != 4096 && size != 16384) || slots > image.len()/32 || table > 4294967295 {
+        return None;
+    }
+    for i in 0usize..slots {
+        if i > 4294967295 { return None; }
+        let start = if size == 4096 { i * 4096 } else { i * 16384 };
+        let stop = if start + size < offset { start + size } else { offset };
+        let p = table + 32 * i;
+        if start >= stop || stop > image.len() || p > image.len() || image.len() - p < 32 {
+            return None;
+        }
+        let actual = digest(&image[start..stop])?;
+        if !equal(&actual, &image[p..p+32]) { return Some(false); }
+    }
+    Some(true)
+}
+
+pub fn inspect_signature(image: &[u8], offset: usize, code: u64, segment: u64)
+    -> Option<Signature>
+{
+    if offset == 0 || offset >= image.len() || offset > 4294967295 { return None; }
+    let sig = copy(&image[offset..image.len()])?;
+    let count = word(&sig, 8)?;
+    let bounds = directory(&sig, count)?;
+    if bounds[0] > bounds[1] || bounds[1] > sig.len() { return None; }
+    let cd = copy(&sig[bounds[0]..bounds[1]])?;
+    let flags = word(&cd, 12)?;
+    let first = word(&cd, 16)?;
+    let special = word(&cd, 24)?;
+    let slots = word(&cd, 28)?;
+    if special > 2 || slots > 4294967295 || first > 4294967295 || bounds[0] > 4294967295 { return None; }
+    if cd.len() < 102 || word(&cd, 0)? != 0xfade0c02 || word(&cd, 8)? != 0x20400
+        || word(&cd, 20)? != 88 || word(&cd, 32)? != offset
+        || cd[36] != 32 || cd[37] != 2 || cd[38] != 0
+        || !clear(&cd, 40, 72) || !clear(&cd, 80, 88)
+        || first != 102 + 32 * special || !equal(&cd[88..102], b"library.dylib\x00")
+        || first + 32 * slots != cd.len() { return None; }
+    let extent = load_uint(&cd, 72, 8)?;
+    if extent > 18446744073709551615 { return None; }
+    let limit = extent as u64;
+    let mut size = 4096usize;
+    if count == 1 {
+        if flags != 0x20002 || special != 0 || cd[39] != 12 || limit != code { return None; }
+    } else {
+        if flags != 2 || special != 2 || cd[39] != 14 || limit != segment
+            || cd.len() < 166 || !clear(&cd, 134, 166) { return None; }
+        let req = digest(b"\xfa\xde\x0c\x01\x00\x00\x00\x0c\x00\x00\x00\x00")?;
+        if !equal(&cd[102..134], &req) { return None; }
+        size = 16384;
+    }
+    if slots != (offset + size - 1) / size { return None; }
+    let table = offset + bounds[0] + first;
+    let valid = pages(&image, offset, table, size, slots)?;
+    let mut out = writer();
+    put(&mut out, b"{\"bytes\":");
+    number(&mut out, sig.len() as u64);
+    put(&mut out, b",\"cd_sha256\":\"");
+    let hash = hex(&cd);
+    put(&mut out, &hash);
+    put(&mut out, b"\",\"code_limit\":");
+    number(&mut out, offset as u64);
+    put(&mut out, b",\"code_slots\":");
+    number(&mut out, slots as u64);
+    put(&mut out, b",\"entitlements\":false,\"exec_segment_flags\":0,\"exec_segment_limit\":");
+    number(&mut out, limit);
+    put(&mut out, b",\"flags\":");
+    number(&mut out, flags as u64);
+    put(&mut out, b",\"identity\":\"library.dylib\",\"page_size\":");
+    number(&mut out, size as u64);
+    put(&mut out, b",\"profile\":\"");
+    if count == 1 { put(&mut out, b"ld"); } else { put(&mut out, b"codesign"); }
+    put(&mut out, b" ad-hoc\",\"requirements_count\":0,\"special_slots\":");
+    number(&mut out, special as u64);
+    put(&mut out, b",\"team\":null}");
+    let profile = finish(out)?;
+    Some(Signature { first_hash:table, valid_pages:valid, profile:profile })
+}

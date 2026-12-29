@@ -1,0 +1,177 @@
+use domain::Entry;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::decimal_bytes;
+use std::byte_writer::finish;
+use std::json_order::sorted_utf8;
+use std::json_string::encode;
+use std::template::render_one;
+use std::template::render_two;
+use std::template::render_three;
+
+fn statement() -> Option<Vec<u8>> uses alloc {
+    copy(b"\xe2\x88\x80 (x : Int),\n  (\"tag\" = \"\\\") \xe2\x86\x92 x \xe2\x89\xa5 0")
+}
+
+fn name(i: usize) -> Option<Vec<u8>> uses alloc {
+    if i == 0 { return copy(b"main::f#s1"); }
+    if i == 1 { return copy(b"\xe5\x90\x8d\xe5\x89\x8d\t\xce\xb2"); }
+    None
+}
+
+fn hash_literal(n: u8) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"sha256:");
+    for i in 0usize..32usize {
+        let value = if n == 0 { i } else if n == 1 { 31-i } else { n as usize };
+        std::byte_writer::hexadecimal(&mut out,value as u64,2);
+    }
+    finish(out)
+}
+
+fn lean_bytes() -> Option<Vec<u8>> uses alloc {
+    let prelude = hash_literal(4)?;
+    let definitions = hash_literal(5)?;
+    let kernel = hash_literal(3)?;
+    let text = statement()?;
+    let mut entries: Vec<Entry> = vec_new();
+    for j in 0usize..2usize {
+        let entry = Entry { name:name(j)?, digest:hash_literal(j as u8)? };
+        let room = vec_try_reserve(&mut entries,1);
+        if !room { return None; }
+        vec_push(&mut entries,entry);
+    }
+    let mut out = writer();
+    for i in 0usize..3usize {
+        let data = if i == 2 { domain::payload(0,&prelude,&definitions,&kernel,&entries)? }
+            else { domain::payload(i as u64 + 1,&prelude,&definitions,&text,&entries)? };
+        let frame = if i == 2 { std::makoto_digest::frame_v1(b"base",&data)? } else { std::makoto_digest::frame_v1(b"goal",&data)? };
+        decimal_bytes(&mut out,&frame,false);
+        put(&mut out,b"\n");
+    }
+    finish(out)
+}
+
+pub fn framing(actual: &[u8]) -> bool {
+    actual.len() > 0 && match lean_bytes() { Some(expected) => equal(&expected,&actual), None => false, }
+}
+
+// The control encoder uses independent framing and a general-purpose
+// canonical JSON writer. The verifier constructs keys in sorted order.
+fn reference(prefix: &[u8], bytes: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let input = concat(&prefix,&bytes)?;
+    if input.len() as u64 > 2305843009213693951 { return None; }
+    let digest = std::sha256::hex(&input);
+    concat(b"sha256:",&digest)
+}
+
+fn toolchain(rules: u64, kernel: &[u8], prelude: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"{\"build\":");
+    put(&mut out,&kernel);
+    put(&mut out,b",\"prelude\":");
+    put(&mut out,&prelude);
+    put(&mut out,b",\"ukehi_rules\":");
+    number(&mut out,rules);
+    if rules == 1 {
+        put(&mut out,b",\"saniwa_profile\":\"makoto-linear/3\",\"kernel\":{\"version\":\"3\"");
+    } else {
+        put(&mut out,b",\"saniwa_profile\":\"makoto-linear/4\",\"makoto\":\"0.2.0\",\"portfolio\":\"linear-elimination/4\",\"kernel\":{\"version\":\"4\"");
+    }
+    put(&mut out,b",\"name\":\"makoto-linear\",\"build\":");
+    put(&mut out,&kernel);
+    put(&mut out,b"}}");
+    finish(out)
+}
+
+fn goals(rules: u64, d: &[u8], p: &[u8], rows: &mut Vec<Vec<u8>>, hashes: &mut Vec<Vec<u8>>)
+    -> Option<Vec<u8>> uses alloc {
+    let text = statement()?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..2usize {
+        let id = name(i)?;
+        let n = encode(&id)?;
+        let full = concat(&text,&id)?;
+        let s = encode(&full)?;
+        let row = render_two(b"[@0@,@1@]",&n,&s)?;
+        let payload = if rules == 1 {
+            render_three(b"{\"rules\":1,\"statement\":@0@,\"prelude\":@1@,\"definitions\":@2@}",&s,&p,&d)?
+        } else {
+            render_three(b"{\"rules\":2,\"statement\":@0@,\"prelude\":@1@,\"definitions\":@2@}",&s,&p,&d)?
+        };
+        let canonical = sorted_utf8(&payload)?;
+        let digest = reference(b"makoto.goal.v1\0",&canonical)?;
+        let quoted = encode(&digest)?;
+        let entry = render_two(b"[@0@,@1@]",&n,&quoted)?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,&entry);
+        let room = vec_try_reserve(&mut rows,1);
+        if !room { return None; }
+        vec_push(&mut rows,row);
+        let slot = vec_try_reserve(&mut hashes,1);
+        if !slot { return None; }
+        vec_push(&mut hashes,quoted);
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn evidence(rules: u64, base: &[u8], hashes: &[Vec<u8>], objects: &mut Vec<Object>)
+    -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..2usize {
+        if i >= hashes.len() { return None; }
+        let id = name(i)?;
+        let n = encode(&id)?;
+        let raw = if rules == 1 {
+            render_three(b"{\"profile\":\"makoto-linear/3\",\"base\":@0@,\"id\":@1@,\"goal\":@2@,\"translation\":\"direct\",\"weights\":[[1]]}",&base,&n,&hashes[i])?
+        } else {
+            render_three(b"{\"profile\":\"makoto-linear/4\",\"base\":@0@,\"id\":@1@,\"goal\":@2@,\"translation\":\"direct\",\"prepared\":true,\"weights\":[[1]]}",&base,&n,&hashes[i])?
+        };
+        let data = sorted_utf8(&raw)?;
+        let digest = reference(b"makoto.evidence.v1\0",&data)?;
+        let key = std::makoto_digest::key(&digest)?;
+        let ob = render_three(b"{\"id\":@0@,\"goal\":@1@,\"status\":\"proved\",\"evidence\":\"@2@\"}",&n,&hashes[i],&digest)?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,&ob);
+        let room = vec_try_reserve(&mut objects,1);
+        if !room { return None; }
+        vec_push(&mut objects,Object { key:key, data:data });
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+pub fn seed(prelude: &[u8], rules: u64) -> Option<Fixture> {
+    if rules != 1 && rules != 2 { return None; }
+    let pre = reference(b"makoto.prelude.v1\0",&prelude)?;
+    let defs = reference(b"makoto.definitions.v1\0",b"def f := 1\n")?;
+    let p = encode(&pre)?;
+    let d = encode(&defs)?;
+    let kernel = hash_literal(3)?;
+    let k = encode(&kernel)?;
+    let tc = toolchain(rules,&k,&p)?;
+    let mut rows: Vec<Vec<u8>> = vec_new();
+    let mut hashes: Vec<Vec<u8>> = vec_new();
+    let ordered = goals(rules,&d,&p,&mut rows,&mut hashes)?;
+    if rows.len() != 2 { return None; }
+    let source = render_two(b"{\"definitions\":\"def f := 1\\n\",\"statements\":[@0@,@1@]}",&rows[0],&rows[1])?;
+    let first = render_three(b"{\"goals\":@0@,\"kernel\":@1@,\"support\":[],\"prelude\":@2@,",&ordered,&k,&p)?;
+    let last = render_one(b"\"definitions\":@0@}",&d)?;
+    let raw = concat(&first,&last)?;
+    let canonical = sorted_utf8(&raw)?;
+    let digest = reference(b"makoto.base.v1\0",&canonical)?;
+    let base = encode(&digest)?;
+    let mut objects: Vec<Object> = vec_new();
+    let obligations = evidence(rules,&base,&hashes,&mut objects)?;
+    let header = render_three(b"{\"toolchain\":@0@,\"definitions\":@1@,\"base\":@2@,",&tc,&d,&base)?;
+    let tail = render_one(b"\"obligations\":@0@}",&obligations)?;
+    let doc = concat(&header,&tail)?;
+    Some(Fixture { doc:doc, source:source, objects:objects })
+}

@@ -1,0 +1,74 @@
+import CoreVCMixedTags
+@0@
+
+namespace Makoto.S1.CoreVC.Native.Example.CheckedMixed
+open Bridge Verify NativeProof Windows Verified
+set_option autoImplicit false
+set_option maxRecDepth 131072
+set_option maxHeartbeats 100000000
+
+def plans : List Plan := @1@
+theorem inferred : Mixed.plans observed.goals receipts = some plans := by
+  change Mixed.plans @2@ @3@ = some plans
+  rw [@4@,Mixed.plans]
+  rfl
+
+theorem replayed : Verify.series kernel base observed.goals receipts plans = true :=
+  @5@
+
+theorem accepted : MixedEntry.check kernel preludeBytes pkg = true := by
+  have fmt : formatted (Mixed.inventory observed.goals) = true := by
+    have eq : Mixed.inventory observed.goals = observed := by
+      unfold Mixed.inventory
+      rw [lines_aligned]
+      rfl
+    rw [eq]
+    exact formatted_ok
+  have pass : MixedEntry.inspect kernel preludeBytes pkg = some true := by
+    simp only [MixedEntry.inspect,Option.bind_eq_bind,Option.bind_eq_some_iff,Option.pure_def,
+      Option.some.injEq,Bool.and_eq_true,decide_eq_true_eq]
+    have bytes : CoreBytes.encode 256 json = some (packBytes octets) := by rw [packed,encoded]
+    exact ⟨doc,manifest_read,header,header_read,refs,labels_read,json,parsed,prog,decoded,
+      7,start,entry,at_entry,commands,read_entry,(),scan,observed.goals,generated,
+      receipts,assigned,plans,inferred,
+      ⟨⟨⟨⟨manifest_encoded,bytes,exact_names,identities⟩,named⟩,shape⟩,fmt⟩,replayed⟩
+  rw [MixedEntry.check,pass]
+  rfl
+
+theorem entire : MixedEntry.Correct prog := (MixedEntry.total accepted).2 prog projected
+
+def count := (prog.fns[5]?).get (by core_refl)
+def decl := (body count).get (by core_refl)
+
+theorem admitted (x : Int) (h : 0 ≤ x ∧ x ≤ 255) : Admitted count decl [x] := by
+  have arity : count.params.length = 1 := by core_refl
+  have ty : slot count 0 = some (.num .U8) := by core_refl
+  have pre : decl.pre = [] := by core_refl
+  refine ⟨arity.symm,?_,by simp [TrueAt,pre]⟩
+  intro i v seen
+  cases i with
+  | zero => cases seen; exact ⟨_,ty,h⟩
+  | succ => simp [initial] at seen
+
+theorem all_inputs (x : Int) (h : 0 ≤ x ∧ x ≤ 255) :
+    ∃ t, Calls.Answer count decl [x] t x ∧
+      ∀ out, Calls.Mixed.Runs prog 5 [x] out ↔ out = (t,x) := by
+  have main : prog.entry ≠ some 5 := by decide +kernel
+  have fn : prog.fns[5]? = some count := by core_refl
+  have read : body count = some decl := by core_refl
+  obtain ⟨b,seen,total⟩ := entire.1 5 count (by decide) main fn
+  cases Option.some.inj (read.symm.trans seen)
+  obtain ⟨t,v,_,answer,_,unique⟩ := total [x] (admitted x h)
+  have post := answer.2.2.1
+  have same := answer.2.2.2.2 0 (by rw [show count.params.length = 1 by core_refl]; decide)
+  rw [show decl.post = [.bin .eq .result (.localVar 0)] by core_refl] at post
+  simp [TrueAt,eval,compute,same,initial] at post
+  subst v
+  exact ⟨t,answer,unique⟩
+
+#print axioms inferred
+#print axioms replayed
+#print axioms accepted
+#print axioms entire
+#print axioms all_inputs
+end Makoto.S1.CoreVC.Native.Example.CheckedMixed

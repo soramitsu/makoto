@@ -1,0 +1,257 @@
+use std::bytes::copy;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::byte_fields::word;
+use std::json::field;
+use std::json::count;
+use std::json_value::same_encoded;
+use std::json_members::add;
+use std::json_members::object;
+use std::json_order::sorted_ascii;
+use std::sha256::hex;
+
+// The first two names are local to a table. The remaining imports are
+// checked once in the common directory, in dependency order.
+pub fn modules(phase: &[u8]) -> Option<Vec<u8>> {
+    if equal(&phase,b"verified") {
+        return copy(b"CoreVCNativePacket CoreVCNativeExercise CoreVCNativeLower CoreVCNativeJobs CoreVCNativeVerifier CoreVCNativeBytes CoreVCNativeReader CoreVCNativeControls");
+    }
+    if equal(&phase,b"automatic") {
+        return copy(b"CoreVCNativeAutomatic CoreVCNativeAutoExercise CoreVCNativeAuto CoreVCNativeOutcomes");
+    }
+    if equal(&phase,b"published") {
+        return copy(b"CoreVCNativeRelease CoreVCNativeReleaseExercise CoreVCNativeLedger CoreVCNativePublished CoreVCNativePackaging");
+    }
+    if equal(&phase,b"identity") {
+        return copy(b"CoreVCNativeIdentified CoreVCNativeIdentityExercise CoreVCNativeSHA CoreVCNativeIdentity CoreVCNativeIdentityControls");
+    }
+    None
+}
+
+fn parent(phase: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if equal(&phase,b"identity") { return copy(b"published"); }
+    if equal(&phase,b"published") { return copy(b"automatic"); }
+    if equal(&phase,b"automatic") { return copy(b"verified"); }
+    if equal(&phase,b"verified") { return copy(b"direct"); }
+    None
+}
+
+// The published archives are immutable. Only the *previous* report is
+// pinned when appending fresh results. Offline checks pin every report.
+fn pin(phase: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if equal(&phase,b"direct") { return copy(b"6593400258def54a6022c8ece36f121c8c1e9395ada47b1a4abe9c88436384d6"); }
+    if equal(&phase,b"verified") { return copy(b"1665a900ca1996ef3d8bdb317cba9abb71960caf1a31ba8a2dc45af66524d55b"); }
+    if equal(&phase,b"automatic") { return copy(b"748dc88af9c6324d6c25f71e03d2af5039225ff1b3bd8fc11d87c9d4c6bc6a17"); }
+    if equal(&phase,b"published") { return copy(b"489291e3f3d6b360ce28febd42509d708ca110117eded48fa26740ed2e917c49"); }
+    if equal(&phase,b"identity") { return copy(b"4df81ad9095054b43207da454e35658f128d75787a028cd105018328f0addd8f"); }
+    None
+}
+
+fn read(dir: &[u8], base: &[u8], ext: &[u8]) -> Option<Vec<u8>> uses alloc, fs {
+    let file = concat(&base,&ext)?;
+    let path = match std::path::join(&dir,&file) { Ok(p) => p, Err(_) => { return None; }, };
+    match std::file_snapshot::read(&path,67108864) { Ok(v) => Some(v), Err(_) => None, }
+}
+
+fn encode(doc: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let sorted = sorted_ascii(&doc)?;
+    let pretty = std::json_text::indented(&sorted,2)?;
+    concat(&pretty,b"\n")
+}
+
+fn logs(dir: &[u8], base: &[u8]) -> Option<Vec<u8>> uses fs, alloc {
+    let raw = read(&dir,&base,b".log")?;
+    std::json_lines::strings(&raw)
+}
+
+fn packet_report(dir: &[u8], theorem_file: &[u8], exercise: &[u8], expected: &[u8], prior: &[u8], table: &[u8], offline: bool)
+    -> Option<Vec<u8>> uses alloc, fs {
+    let code = read(&dir,&theorem_file,b".lean")?;
+    let control = read(&dir,&exercise,b".lean")?;
+    if !equal(&control,&expected) { return None; }
+    let id = hex(&code);
+    if offline {
+        let c = field(&prior,field(&prior,0,b"cases"),&table);
+        let src = std::json_value::string(&prior,field(&prior,c,b"source"))?;
+        if !equal(&id,&src) { return None; }
+        return copy(b"{}");
+    }
+    let lines = logs(&dir,&theorem_file)?;
+    let a = read(&dir,&theorem_file,b".audit")?;
+    let b = read(&dir,&exercise,b".result")?;
+    let audit = std::unicode::trim(&a)?;
+    let output = std::unicode::trim(&b)?;
+    let mut parts: Vec<u8> = vec_new();
+    add(&mut parts,b"source",&id,true)?;
+    add(&mut parts,b"reports",&lines,false)?;
+    add(&mut parts,b"audit",&audit,true)?;
+    add(&mut parts,b"result",&output,true)?;
+    object(&parts)
+}
+
+fn direct(root: &[u8], cold: &[u8], prior: &[u8], offline: bool) -> Option<Vec<u8>> uses fs, alloc {
+    let doc = sorted_ascii(&cold)?;
+    let pos = field(&doc,0,b"sources");
+    let n = count(&doc,pos)?;
+    if offline {
+        let id = hex(&cold);
+        let expected = pin(b"direct")?;
+        if !equal(&id,&expected) { return None; }
+        let current = read(&root,b"archive",b".json")?;
+        let sources = sorted_ascii(&current)?;
+        if !same_encoded(&doc,pos,&sources,0) { return None; }
+        let imports = std::json_value::unsigned(&prior,field(&prior,0,b"imports"))?;
+        if imports != n as u64 { return None; }
+    } else if !equal(&doc,&prior) { return None; }
+    std::decimal::digits(n as u64)
+}
+
+pub fn phase_report(phase: &[u8], root: &[u8], raw: &[u8], cold: &[u8], offline: bool)
+    -> Option<Vec<u8>> {
+    if raw.len() == 0 { return None; }
+    let previous = parent(&phase)?;
+    let first = equal(&phase,b"verified");
+    let prior = sorted_ascii(&raw)?;
+    if offline {
+        let id = hex(&raw);
+        let expected = pin(&phase)?;
+        if !equal(&id,&expected) { return None; }
+    } else if !first {
+        let encoded = encode(&prior)?;
+        let id = hex(&encoded);
+        let expected = pin(&previous)?;
+        if !equal(&id,&expected) { return None; }
+    }
+    let mut body: Vec<u8> = vec_new();
+    if first {
+        let imports = direct(&root,&cold,&prior,offline)?;
+        add(&mut body,b"imports",&imports,false)?;
+    } else if !offline { add(&mut body,&previous,&prior,false)?; }
+    let shared = concat(&root,b"/shared")?;
+    let names = modules(&phase)?;
+    let p = word(&names,0)?;
+    let e = word(&names,p.next)?;
+    if p.start >= p.end || p.end > names.len() || e.start >= e.end || e.end > names.len() { return None; }
+    let theorem_file = copy(&names[p.start..p.end])?;
+    let exercise = copy(&names[e.start..e.end])?;
+    let check = read(&shared,&exercise,b".lean")?;
+    let sha = hex(&check);
+    let mut hashes: Vec<u8> = vec_new();
+    let mut traces: Vec<u8> = vec_new();
+    add(&mut hashes,&exercise,&sha,true)?;
+    let mut at = e.next;
+    for i in 0usize..names.len() {
+        let part = match word(&names,at) { Some(v) => v, None => { break; }, };
+        if part.start >= part.end || part.end > names.len() { return None; }
+        let name = copy(&names[part.start..part.end])?;
+        let source = read(&shared,&name,b".lean")?;
+        let digest = hex(&source);
+        add(&mut hashes,&name,&digest,true)?;
+        if !offline {
+            let lines = logs(&shared,&name)?;
+            add(&mut traces,&name,&lines,false)?;
+        }
+        at = part.next;
+    }
+    let sources = object(&hashes)?;
+    let mut cases: Vec<u8> = vec_new();
+    let tables = b"minimum distance loop rec";
+    let mut index = 0usize;
+    for i in 0usize..4usize {
+        let part = word(&tables,index)?;
+        if part.start >= part.end || part.end > tables.len() { return None; }
+        let name = copy(&tables[part.start..part.end])?;
+        let prefix = concat(&root,b"/")?;
+        let dir = concat(&prefix,&name)?;
+        let data = packet_report(&dir,&theorem_file,&exercise,&check,&prior,&name,offline)?;
+        add(&mut cases,&name,&data,false)?;
+        index = part.next;
+    }
+    if offline {
+        if !same_encoded(&prior,field(&prior,0,b"sources"),&sources,0) { return None; }
+        if first { return copy(b""); }
+        let start = field(&prior,0,&previous);
+        let stop = std::json::end(&prior,start);
+        if start >= stop || stop > prior.len() { return None; }
+        return encode(&prior[start..stop]);
+    }
+    let reports = object(&traces)?;
+    let packets = object(&cases)?;
+    add(&mut body,b"cases",&packets,false)?;
+    add(&mut body,b"reports",&reports,false)?;
+    add(&mut body,b"sources",&sources,false)?;
+    let all = object(&body)?;
+    encode(&all)
+}
+
+pub fn entry_inputs(core: &[u8], source: &[u8], ledger: &[u8]) -> Option<Vec<u8>> {
+    if core.len() == 0 || source.len() == 0 || ledger.len() == 0 { return None; }
+    let program = hex(&core);
+    let main_id = hex(&source);
+    let release = hex(&ledger);
+    if !equal(&program,b"69b26eb374792dbd2e3a20c8bc21870d802de886d9dac216bb0fe4aeee16cd06") ||
+        !equal(&main_id,b"fb84d5b768b15d73fd8654b9ab5515b72842ce25fc39ab927570075735a93513") ||
+        !equal(&release,b"14ee19ed1867099d5e2b96294eecbd0a376cffbadffad876e13d853cc2a61254") {
+        return None;
+    }
+    let mut inputs: Vec<u8> = vec_new();
+    add(&mut inputs,b"core.json",&program,true)?;
+    add(&mut inputs,b"main.mkt",&main_id,true)?;
+    add(&mut inputs,b"arith.ofuda",&release,true)?;
+    object(&inputs)
+}
+
+// The entry extension is confined to the loop table. Its manifest binds
+// the six scalar receipts to a program with a nonempty main function.
+pub fn entry_report(dir: &[u8], raw: &[u8], inputs: &[u8], offline: bool) -> Option<Vec<u8>> {
+    if raw.len() == 0 || inputs.len() == 0 { return None; }
+    let doc = sorted_ascii(&raw)?;
+    let previous = if offline {
+        let report_id = hex(&raw);
+        if !equal(&report_id,b"e9971ca0d56b90ecb128a4438772adfead099fa519279355bfc6031a03edeff4") { return None; }
+        let start = field(&doc,0,b"identity");
+        let stop = std::json::end(&doc,start);
+        if start >= stop || stop > doc.len() { return None; }
+        encode(&doc[start..stop])?
+    } else { encode(&doc)? };
+    let prior_id = hex(&previous);
+    let expected = pin(b"identity")?;
+    if !equal(&prior_id,&expected) { return None; }
+    let names = b"CoreVCEntry CoreVCEntryTable CoreVCEntryRelease CoreVCEntryObserved CoreVCEntryExample CoreVCEntryExercise";
+    let mut at = 0usize;
+    let mut hashes: Vec<u8> = vec_new();
+    let mut reports: Vec<u8> = vec_new();
+    for i in 0usize..names.len() {
+        let s = match word(&names,at) { Some(v) => v, None => { break; }, };
+        if s.start >= s.end || s.end > names.len() { return None; }
+        let name = copy(&names[s.start..s.end])?;
+        let src = read(&dir,&name,b".lean")?;
+        let sha = hex(&src);
+        add(&mut hashes,&name,&sha,true)?;
+        if !offline && !equal(&name,b"CoreVCEntryExercise") {
+            let log = logs(&dir,&name)?;
+            add(&mut reports,&name,&log,false)?;
+        }
+        at = s.next;
+    }
+    let sources = object(&hashes)?;
+    if offline {
+        if !same_encoded(&doc,field(&doc,0,b"sources"),&sources,0) ||
+            !same_encoded(&doc,field(&doc,0,b"inputs"),&inputs,0) { return None; }
+        return Some(previous);
+    }
+    let audit_text = read(&dir,b"entry",b".audit")?;
+    let result_text = read(&dir,b"entry",b".result")?;
+    let audit = std::unicode::trim(&audit_text)?;
+    let controls = std::unicode::trim(&result_text)?;
+    let lines = object(&reports)?;
+    let mut parts: Vec<u8> = vec_new();
+    add(&mut parts,b"identity",&doc,false)?;
+    add(&mut parts,b"inputs",&inputs,false)?;
+    add(&mut parts,b"sources",&sources,false)?;
+    add(&mut parts,b"reports",&lines,false)?;
+    add(&mut parts,b"audit",&audit,true)?;
+    add(&mut parts,b"controls",&controls,true)?;
+    let data = object(&parts)?;
+    encode(&data)
+}

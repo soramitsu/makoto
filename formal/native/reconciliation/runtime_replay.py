@@ -30,7 +30,7 @@ import integrated_build as build
 import integrated_float_trials as floats
 import integrated_memory
 import integrated_memory_driver
-import integrated_observations
+import integrated_runner
 import integrated_policy as policy
 import integrated_policy_trials
 import integrated_trials
@@ -352,8 +352,7 @@ def retail(lab):
     header = functions("vector_sail.py",["header"])
     run = functions("regenerated_run.py",["change","instrument","adapter","observer_inputs","flags","link"],
                     check=check,re=re,HERE=proof.HERE,sail=header,subprocess=subprocess)
-    items = integrated_observations.expected(lab.a.packet)
-    check(digest(items["report.json"])==integrated_observations.REPORT,"retail record")
+    _, items = integrated_runner.expected(lab.a.packet)
     for name,data in items.items():
         check(read(lab.a.joint/"retail"/name,1<<20)==data,"retail record "+name)
     streams = json.loads(items["streams.json"])

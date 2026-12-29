@@ -1,0 +1,87 @@
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json::is_value;
+use std::json_object::unique_names;
+use std::json_value::same;
+use std::json_value::unsigned;
+use std::json_text::compact;
+
+fn links(doc: &[u8], key: &[u8]) -> bool {
+    let a = item(&doc,0,0);
+    let b = item(&doc,0,1);
+    let link = field(&doc,item(&doc,0,2),&key);
+    let batch = field(&doc,link,b"function_sha256");
+    same(&doc,field(&doc,link,b"image_sha256"),field(&doc,field(&doc,a,b"images"),&key))
+        && same(&doc,field(&doc,link,b"rebuild_sha256"),field(&doc,field(&doc,b,b"images"),&key))
+        && same(&doc,batch,field(&doc,a,b"batch")) && same(&doc,batch,field(&doc,b,b"batch"))
+}
+
+pub fn repeated(doc: &[u8]) -> bool {
+    if doc.len() == 0 { return false; }
+    match compact(&doc) {
+        Some(data) => unique_names(&data) && links(&data,b"chain") && links(&data,b"slices"),
+        None => false,
+    }
+}
+
+fn matches(doc: &[u8], image: usize, linked: usize, name: &[u8]) -> bool {
+    same(&doc,field(&doc,image,&name),field(&doc,linked,&name))
+}
+
+pub fn call(doc: &[u8]) -> Option<u8> {
+    if doc.len() == 0 { return None; }
+    let data = compact(&doc)?;
+    if !unique_names(&data) || count(&data,0)? != 8 { return None; }
+    let certificate = item(&data,0,0);
+    let image = field(&data,certificate,b"linked_image");
+    let batch = field(&data,certificate,b"batch");
+    let linked = item(&data,0,6);
+    if count(&data,linked)? != 8
+        || !matches(&data,image,linked,b"image_sha256")
+        || !matches(&data,image,linked,b"batch_sha256")
+        || !matches(&data,image,linked,b"closure_sha256")
+        || !matches(&data,image,linked,b"adapter_sha256")
+        || !matches(&data,image,linked,b"first")
+        || !matches(&data,image,linked,b"adapter")
+        || !matches(&data,image,linked,b"batch")
+        || !matches(&data,image,linked,b"panic")
+        || !same(&data,field(&data,image,b"image_sha256"),item(&data,0,7))
+        || !same(&data,field(&data,image,b"batch_sha256"),batch) {
+        return Some(1);
+    }
+    let coverage = field(&data,certificate,b"coverage");
+    let scalar = unsigned(&data,field(&data,coverage,b"scalar"))?;
+    let sample = unsigned(&data,field(&data,coverage,b"sample"))?;
+    let abi = unsigned(&data,field(&data,coverage,b"pointer_frame_and_abi"))?;
+    let symbolic = item(&data,0,4);
+    let identity = field(&data,certificate,b"ofuda");
+    if !same(&data,field(&data,certificate,b"variant"),item(&data,0,1))
+        || scalar as u128 + sample as u128 + abi as u128 != 989
+        || !is_value(&data,field(&data,symbolic,b"instructions"),b"989")
+        || !same(&data,batch,field(&data,symbolic,b"sha256"))
+        || !same(&data,batch,field(&data,item(&data,0,5),b"body"))
+        || !same(&data,identity,field(&data,item(&data,0,2),b"ofuda"))
+        || !same(&data,identity,field(&data,item(&data,0,3),b"ofuda")) {
+        return Some(2);
+    }
+    Some(0)
+}
+
+fn passes(doc: &[u8], study: usize, expected: &[u8]) -> bool {
+    is_value(&doc,field(&doc,study,b"wall_passes"),&expected)
+        && is_value(&doc,field(&doc,study,b"unique_blocks"),&expected)
+}
+
+pub fn faster(doc: &[u8]) -> bool {
+    if doc.len() == 0 { return false; }
+    match compact(&doc) {
+        Some(data) => {
+            if !unique_names(&data) { return false; }
+            let paired = field(&data,0,b"paired_timing");
+            if paired < data.len() { passes(&data,paired,b"36") }
+            else { passes(&data,field(&data,0,b"timing"),b"18") }
+        },
+        None => false,
+    }
+}

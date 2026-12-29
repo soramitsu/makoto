@@ -1,0 +1,173 @@
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::decimal::digits;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::template::render_named;
+use std::template::render_three;
+
+fn slot(ids: &[u8], key: &[u8]) -> Option<Vec<u8>> uses alloc {
+    digits(std::json_value::unsigned(&ids,field(&ids,0,&key))?)
+}
+
+pub fn program(ids: &[u8]) -> Option<Vec<u8>> {
+    if ids.len() == 0 { return None; }
+    let slots = [slot(&ids,b"contradiction")?,slot(&ids,b"add_at")?,slot(&ids,b"add_product")?,slot(&ids,b"greater")?];
+    std::template::render(b"\xe2\x9f\xa8actual,@0@,@1@,@2@,@3@,rfl,rfl,rfl,rfl\xe2\x9f\xa9",&slots)
+}
+
+fn rows(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let branches = array_offsets(&d,field(&d,0,b"branches"))?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..branches.len() {
+        if i >= branches.len() { return None; }
+        if i != 0 { put(&mut out,b", "); }
+        put(&mut out,b"[");
+        let matrix = array_offsets(&d,branches[i])?;
+        for j in 0usize..matrix.len() {
+            if j >= matrix.len() { return None; }
+            if j != 0 { put(&mut out,b", "); }
+            put(&mut out,b"Prefix.rowOf [");
+            let cells = array_offsets(&d,matrix[j])?;
+            for k in 0usize..cells.len() {
+                if k >= cells.len() { return None; }
+                let n = string(&d,cells[k])?;
+                if !std::decimal::is_canonical_integer(&n) { return None; }
+                if k != 0 { put(&mut out,b", "); }
+                put(&mut out,&n);
+            }
+            put(&mut out,b"]");
+        }
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn infix(d: &[u8], pos: usize, operator: &[u8]) -> bool uses alloc {
+    if !is_value(&d,item(&d,pos,0),b"\"Infix\"") { return false; }
+    match string(&d,item(&d,pos,1)) { Some(op) => equal(&op,&operator), None => false, }
+}
+
+// Change a single raw operand before lifting it. A change to the
+// emitted Lean text alone would miss mistakes in the term decoder.
+fn variant(d: &[u8], g: &mixed::Lift, bounds: bool) -> Option<Vec<u8>> uses alloc {
+    let claim = field(&d,field(&d,0,b"mixedSource"),b"claim");
+    let left = item(&d,claim,2);
+    let end = std::json::end(&d,claim);
+    let pos = if bounds { item(&d,claim,3) } else { item(&d,left,3) };
+    let stop = std::json::end(&d,pos);
+    if claim >= pos || pos >= stop || stop > end || end > d.len() { return None; }
+    if bounds {
+        if !infix(&d,claim,b"Lt") || !infix(&d,left,b"Mod") || !is_value(&d,pos,b"[\"Int\",\"7\"]") { return None; }
+    } else {
+        if (!infix(&d,claim,b"Ge") && !infix(&d,claim,b"Gt")) || !infix(&d,left,b"Add")
+            || !is_value(&d,pos,b"[\"Int\",\"1\"]") { return None; }
+    }
+    let alternate = if bounds { std::bytes::copy(b"[\"Int\",\"6\"]")? } else { std::bytes::copy(b"[\"Int\",\"-1\"]")? };
+    let updated = render_three(b"@0@@1@@2@",&d[claim..pos],&alternate,&d[stop..end])?;
+    let term = scalar::term(&updated,0,&g.intro.names)?;
+    copy(&term.lean)
+}
+
+fn premises(g: &mixed::Lift) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..g.premises.len() {
+        if i >= g.premises.len() { return None; }
+        if i != 0 { put(&mut out,b", "); }
+        put(&mut out,&g.premises[i]);
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn source(d: &[u8], g: &mixed::Lift, product: bool, template: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let branch = item(&d,field(&d,0,b"branches"),0);
+    let n = count(&d,item(&d,branch,0))?;
+    if n == 0 { return None; }
+    let imports = if product { copy(b"MixedProductSource")? } else { copy(b"MixedReceipt")? };
+    let prepare = if product { copy(b"MixedProductPremises.prepare")? } else { copy(b"MixedGoal.prepareSource")? };
+    let keys = [copy(b"IMPORT")?,copy(b"DECLS")?,copy(b"PREMISES")?,copy(b"CLAIM")?,
+        copy(b"CHANGED")?,copy(b"ROWS")?,copy(b"PREPARE")?,copy(b"WIDTH")?];
+    let values = [imports,copy(&g.intro.declarations)?,premises(&g)?,copy(&g.claim)?,
+        variant(&d,&g,false)?,rows(&d)?,prepare,digits((n-1) as u64)?];
+    render_named(&template,&keys,&values)
+}
+
+fn bounds_module(d: &[u8], g: &mixed::Lift, cert: &receipt::Input, ids: &[u8], template: &[u8])
+    -> Option<Vec<u8>> uses alloc
+{
+    let keys = [copy(b"DECLS")?,copy(b"PREMISES")?,copy(b"CLAIM")?,copy(b"CHANGED")?,copy(b"PROGRAM")?,
+        copy(b"BASE")?,copy(b"ID")?,copy(b"GOAL")?,copy(b"BYTES")?,copy(b"WEIGHTS")?];
+    let values = [copy(&g.intro.declarations)?,premises(&g)?,copy(&g.claim)?,variant(&d,&g,true)?,program(&ids)?,
+        copy(&cert.base)?,copy(&cert.name)?,copy(&cert.goal)?,copy(&cert.bytes)?,copy(&cert.weights)?];
+    render_named(&template,&keys,&values)
+}
+
+fn check_kinds(d: &[u8], g: &mixed::Lift, guarded: bool, product: bool) -> Option<()> uses alloc {
+    let binders = array_offsets(&d,field(&d,field(&d,0,b"mixedSource"),b"binders"))?;
+    let size = if guarded || product { 3usize } else { 2usize };
+    let count_h = if guarded { 4usize } else if product { 5usize } else { 2usize };
+    if binders.len() != size || g.premises.len() != count_h { return None; }
+    for i in 0usize..binders.len() {
+        if i >= binders.len() { return None; }
+        let kind = string(&d,item(&d,binders[i],1))?;
+        let expected = if guarded && i == 2 { std::bytes::copy(b"Bool")? } else { std::bytes::copy(b"Int")? };
+        if !equal(&kind,&expected) { return None; }
+    }
+    Some(())
+}
+
+fn direct_module(g: &mixed::Lift, cert: &receipt::Input, ids: &[u8], guarded: bool, product: bool, template: &[u8])
+    -> Option<Vec<u8>> uses alloc
+{
+    let n = g.intro.names.len();
+    let mut cases = writer();
+    for i in 0usize..n {
+        if i != 0 { put(&mut cases,b"\n"); }
+        put(&mut cases,b"      | ");
+        number(&mut cases,i as u64);
+        put(&mut cases,b" => cases atPos; rfl");
+    }
+    let mut hypotheses = writer();
+    for i in 0usize..g.premises.len() {
+        if i != 0 { put(&mut hypotheses,b" | "); }
+        put(&mut hypotheses,b"rfl");
+    }
+    let identity = render_three(b"\xe2\x9f\xa8\"makoto-linear/3\",@0@,@1@,@2@\xe2\x9f\xa9",&cert.base,&cert.name,&cert.goal)?;
+    let checker = if product { copy(b"MixedProductPremises.checked_bytes")? } else { copy(b"MixedReceipt.checked_bytes")? };
+    let variable = if guarded { copy(b"p")? } else { copy(b"_")? };
+    let model = if guarded { copy(b"if p = 2 then .boolean true else .num 0")? } else { copy(b".num 0")? };
+    let keys = [copy(b"PROGRAM")?,copy(b"IDENTITY")?,copy(b"WEIGHTS")?,copy(b"BYTES")?,copy(b"CHECKER")?,
+        copy(b"VARIABLE")?,copy(b"MODEL")?,copy(b"CASES")?,copy(b"COUNT")?,copy(b"PREMISES")?];
+    let values = [program(&ids)?,identity,copy(&cert.weights)?,copy(&cert.bytes)?,checker,
+        variable,model,finish(cases)?,digits(n as u64)?,finish(hypotheses)?];
+    render_named(&template,&keys,&values)
+}
+
+pub fn modules(d: &[u8], cert: &receipt::Input, ids: &[u8], case_name: &[u8], original: &[u8], template: &[u8]) -> Option<Modules> {
+    let g = mixed::lift(&d)?;
+    if equal(&case_name,b"bounds") {
+        let body = bounds_module(&d,&g,&cert,&ids,&template)?;
+        if body.len() == 0 { return None; }
+        return Some(Modules { source:vec_new(), replay:body });
+    }
+    let product = equal(&case_name,b"product");
+    let guarded = equal(&case_name,b"guarded");
+    if !guarded && !product && !equal(&case_name,b"affine") { return None; }
+    check_kinds(&d,&g,guarded,product)?;
+    let intro = source(&d,&g,product,&original)?;
+    let body = direct_module(&g,&cert,&ids,guarded,product,&template)?;
+    if intro.len() == 0 || body.len() == 0 { return None; }
+    Some(Modules { source:intro, replay:body })
+}

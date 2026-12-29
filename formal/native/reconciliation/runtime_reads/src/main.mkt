@@ -1,0 +1,236 @@
+use std::bytes::concat;
+use std::bytes::equal;
+use std::bytes::find;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::file_snapshot::read;
+use std::json_members::add;
+use std::json_members::object;
+use std::json_object::get;
+use std::json_object::index;
+use std::json_order::sorted_ascii;
+use std::json_value::encoded;
+use std::json_value::string;
+use std::sha256::hex;
+
+fn path(root: &[u8], item: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match std::path::join(&root,&item) { Ok(p) => Some(p), Err(_) => None, }
+}
+
+fn load(root: &[u8], name: &[u8], limit: usize) -> Option<Vec<u8>> uses alloc,fs {
+    let file = path(&root,&name)?;
+    match read(&file,limit) { Ok(data) => Some(data), Err(_) => None, }
+}
+
+fn patch() -> [u8;64] {
+    b"6c9e91fb51b4d8d34e0276b745b00265fc7a5d2e7b26c239369287e7526d1e86"
+}
+
+fn record(fields: &mut Vec<u8>, root: &[u8], name: &[u8]) -> Option<()> uses fs,alloc {
+    let data = load(&root,&name,1048575)?;
+    let hash = hex(&data);
+    add(&mut fields,&name,&hash,true)
+}
+
+fn sources(root: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let mut fields: Vec<u8> = vec_new();
+    record(&mut fields,&root,b"src/lib/constant_fold.ml")?;
+    record(&mut fields,&root,b"src/lib/jib_compile.ml")?;
+    object(&fields)
+}
+
+fn inputs(work: &[u8], here: &[u8], fixed: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let pristine = path(&work,b"original")?;
+    let changed = path(&work,b"source")?;
+    let before = sources(&pristine)?;
+    let after = sources(&changed)?;
+    let local = sources(&fixed)?;
+    if !equal(&after,&local) { return None; }
+    let release = load(&work,b"release.json",1048576)?;
+    let info = index(&release,0)?;
+    let archive = string(&release,get(&info,b"archive")?)?;
+    if !equal(&archive,b"5458e69ac0a5d9f52738d1946509c501897f5487accb9610b1f20c30305d23e0") { return None; }
+    let hash = patch();
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"before",&before,false)?;
+    add(&mut fields,b"after",&after,false)?;
+    add(&mut fields,b"patch",&hash,true)?;
+    record(&mut fields,&here,b"RuntimeReads.sail")?;
+    record(&mut fields,&here,b"runtime_reads.c")?;
+    add(&mut fields,b"release",&archive,true)?;
+    object(&fields)
+}
+
+fn variant(mode: &[u8]) -> Option<usize> {
+    if equal(&mode,b"stock") { return Some(0); }
+    if equal(&mode,b"stock-no-fold") { return Some(1); }
+    if equal(&mode,b"fixed") { return Some(2); }
+    if equal(&mode,b"fixed-no-fold") { return Some(3); }
+    None
+}
+
+fn expected(profile: usize, rows: &[u8]) -> bool {
+    if profile == 0 { return equal(&rows,b"[[0,32,0,1],[1,32,0,1],[2,32,1,1],[3,32,0,1]]"); }
+    if profile == 1 { return equal(&rows,b"[[0,32,0,1],[1,32,0,1],[2,16,1,1],[3,32,0,1]]"); }
+    equal(&rows,b"[[0,32,0,1],[1,32,0,1],[2,16,1,0],[3,32,0,1]]")
+}
+
+fn inspect(profile: usize, code: &[u8], details: &[u8]) -> Option<()> uses alloc {
+    let info = index(&details,0)?;
+    let source = string(&details,get(&info,b"source")?)?;
+    let hash = hex(&code);
+    if !equal(&hash,&source) { return None; }
+    let runs = std::json_value::array_offsets(&details,get(&info,b"runs")?)?;
+    if runs.len() != 2 { return None; }
+    for i in 0usize..2 {
+        if i >= runs.len() { return None; }
+        let rows = encoded(&details,runs[i])?;
+        if !expected(profile,&rows) { return None; }
+    }
+    let width = find(&code,b"eq_z__InstrEnc(z__ThisInstrEnc, z__T16)",0);
+    if (width < code.len()) != (profile != 0) { return None; }
+    let start = find(&code,b"\nunit zouter(enum z__InstrEnc zenc)\n",0);
+    let end = find(&code,b"\nunit zmain(unit);",0);
+    if start >= end || end >= code.len() { return None; }
+    if std::bytes::occurrences(&code[start..end],b"have_exception = true;") != 1 { return None; }
+    let jump = find(&code[start..end],b"have_exception = true;\n    goto end_block_exception_",0);
+    if (jump < end-start) != (profile >= 2) { return None; }
+    Some(())
+}
+
+fn trial(profile: usize, root: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let code = load(&root,b"output.c",16777216)?;
+    let tools = load(&root,b"tools.json",65536)?;
+    let low = load(&root,b"O0",65536)?;
+    let high = load(&root,b"O2",65536)?;
+    let a = std::json_matrix::decimal_rows(&low,4)?;
+    let b = std::json_matrix::decimal_rows(&high,4)?;
+    if !equal(&a,&b) { return None; }
+    let mut pair = std::byte_writer::writer();
+    std::byte_writer::put(&mut pair,b"[");
+    std::byte_writer::put(&mut pair,&a);
+    std::byte_writer::put(&mut pair,b",");
+    std::byte_writer::put(&mut pair,&b);
+    std::byte_writer::put(&mut pair,b"]");
+    let runs = std::byte_writer::finish(pair)?;
+    let hash = hex(&code);
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"tools",&tools,false)?;
+    if profile % 2 == 0 { add(&mut fields,b"flags",b"[\"-c\",\"-O\",\"-Oconstant_fold\"]",false)?; }
+    else { add(&mut fields,b"flags",b"[\"-c\",\"-O\"]",false)?; }
+    add(&mut fields,b"source",&hash,true)?;
+    add(&mut fields,b"runs",&runs,false)?;
+    let report = object(&fields)?;
+    inspect(profile,&code,&report)?;
+    Some(report)
+}
+
+fn details(root: &[u8], mode: &[u8], prior: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    if prior.len() == 0 {
+        let case_dir = path(&root,&mode)?;
+        let data = load(&case_dir,b"details.json",1048576)?;
+        return sorted_ascii(&data);
+    }
+    let doc = index(&prior,0)?;
+    let reports = index(&prior,get(&doc,b"reports")?)?;
+    encoded(&prior,get(&reports,&mode)?)
+}
+
+fn report(work: &[u8], target: &[u8], prior: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let setup = load(&work,b"inputs.json",1048576)?;
+    let names = b"stock stock-no-fold fixed fixed-no-fold";
+    let mut offset = 0usize;
+    let mut cases: Vec<u8> = vec_new();
+    while offset < names.len()
+        decreases names.len()-offset
+    {
+        let key = std::byte_fields::word(&names,offset)?;
+        offset = key.next;
+        let profile = variant(&names[key.start..key.end])?;
+        let filename = concat(&names[key.start..key.end],b".c")?;
+        let data = load(&target,&filename,16777216)?;
+        let row = details(&work,&names[key.start..key.end],&prior)?;
+        inspect(profile,&data,&row)?;
+        add(&mut cases,&names[key.start..key.end],&row,false)?;
+    }
+    let reports = object(&cases)?;
+    let mut doc: Vec<u8> = vec_new();
+    add(&mut doc,b"inputs",&setup,false)?;
+    add(&mut doc,b"reports",&reports,false)?;
+    let canonical = object(&doc)?;
+    let text = std::json_text::indented(&canonical,2)?;
+    concat(&text,b"\n")
+}
+
+fn summary(data: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let doc = sorted_ascii(&data)?;
+    let names = b"stock stock-no-fold fixed fixed-no-fold";
+    let root = index(&doc,0)?;
+    let reports = index(&doc,get(&root,b"reports")?)?;
+    let mut offset = 0usize;
+    let mut out = std::byte_writer::writer();
+    while offset < names.len()
+        decreases names.len()-offset
+    {
+        let key = std::byte_fields::word(&names,offset)?;
+        offset = key.next;
+        let trial = index(&doc,get(&reports,&names[key.start..key.end])?)?;
+        let runs = std::json_value::array_offsets(&doc,get(&trial,b"runs")?)?;
+        if runs.len() != 2 { return None; }
+        let rows = std::json_value::array_offsets(&doc,runs[0])?;
+        if rows.len() != 4 { return None; }
+        let t16 = encoded(&doc,rows[2])?;
+        let text = std::json_text::spaced(&t16)?;
+        std::byte_writer::put(&mut out,&names[key.start..key.end]);
+        std::byte_writer::put(&mut out,b" ");
+        std::byte_writer::put(&mut out,&text);
+        std::byte_writer::put(&mut out,b"\n");
+    }
+    let hash = hex(&data);
+    std::byte_writer::put(&mut out,&hash);
+    std::byte_writer::put(&mut out,b"\n");
+    std::byte_writer::finish(out)
+}
+
+fn run() -> Option<Vec<u8>> uses env,fs,alloc {
+    let action = path_argument(1)?;
+    if equal(&action,b"patch") {
+        let data = read_argument(2,8192)?;
+        let expected = patch();
+        let actual = hex(&data);
+        if !equal(&expected,&actual) { return None; }
+        return Some(data);
+    }
+    if equal(&action,b"summary") {
+        let data = read_argument(2,1048576)?;
+        return summary(&data);
+    }
+    let name = path_argument(2)?;
+    if equal(&action,b"flags") {
+        let profile = variant(&name)?;
+        if profile % 2 == 0 { return std::bytes::copy(b"-c -O -Oconstant_fold"); }
+        return std::bytes::copy(b"-c -O");
+    }
+    let folder = path_argument(3)?;
+    if equal(&action,b"inputs") {
+        let fixed = path_argument(4)?;
+        return inputs(&name,&folder,&fixed);
+    }
+    if equal(&action,b"trial") { return trial(variant(&name)?,&folder); }
+    if equal(&action,b"report") { return report(&name,&folder,b""); }
+    if !equal(&action,b"archive") { return None; }
+    let raw = load(&folder,b"report.json",1048576)?;
+    let pin = hex(&raw);
+    if !equal(&pin,b"98e77c9cd278d1a351fbde92be11c3f637d77e7c4d3f560b0828b5e4f7c4b436") { return None; }
+    let prior = sorted_ascii(&raw)?;
+    let rebuilt = report(&name,&folder,&prior)?;
+    if !equal(&rebuilt,&raw) { return None; }
+    summary(&raw)
+}
+
+fn main() -> u8 uses env,fs,alloc,io {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid runtime-read inputs, translation or observations\n"); 1 },
+    }
+}

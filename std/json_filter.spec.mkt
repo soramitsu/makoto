@@ -1,0 +1,57 @@
+/// For an already validated compact JSON document, enumerate object
+/// positions in the value at root in pre-order. Include the value itself
+/// when it is an object. Offsets refer to the original document. Skip
+/// complete string tokens, including escaped quotes and braces.
+pub fn object_offsets(doc: &[u8], root: usize) -> Option<Vec<usize>>
+    uses alloc
+    ensures match result {
+        Some(items) => root < doc.len() && items.len() <= doc.len(),
+        None => true,
+    };
+
+example object_offsets(b"[{\"x\":[{},{}]},{}]",0) admits Some([1,7,10,15]);
+example object_offsets(b"[{\"x\":[{},{}]},{}]",6) admits Some([7,10]);
+example object_offsets(b"[\"{\\\"{\",{}]",0) admits Some([8]);
+example object_offsets(b"null",0) admits Some([]);
+example object_offsets(b"[]",2) admits None;
+example object_offsets(b"",0) forbids Some([]);
+
+/// Remove every object member with a decoded name in the supplied JSON
+/// array of strings, including members nested inside arrays. Return compact
+/// JSON, preserving key order, number spellings and string escapes. Reject
+/// malformed input and duplicate object names, even in omitted subtrees.
+pub fn without_keys(data: &[u8], keys: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result {
+        Some(out) => keys.len() >= 2 && out.len() > 0 && out.len() <= data.len(),
+        None => true,
+    };
+
+example without_keys(b"[{\"x\":0,\"y\":1},{\"x\":2}]",b"[\"x\"]") admits Some([91,123,34,121,34,58,49,125,44,123,125,93]);
+example without_keys(b"{\"\\u0061\":1}",b"[\"a\"]") admits Some([123,125]);
+example without_keys(b" 1e4 ",b"[]") admits Some([49,101,52]);
+example without_keys(b"{\"a\":{\"b\":1,\"b\":2}}",b"[\"a\"]") admits None;
+example without_keys(b"null",b"[1]") admits None;
+example without_keys(b"{}",b"") forbids Some([123,125]);
+example without_keys(b"[]",b"[]") forbids Some([]);
+
+/// Replace a zero-based index in every single-member object named by
+/// tag with the corresponding string in a JSON array. Keep the object
+/// and its tag. Leave objects with other members intact and visit their
+/// children. Reject invalid JSON, duplicate keys, non-string labels and
+/// indices that are not unsigned integer literals in range.
+pub fn resolve_indices(data: &[u8], tag: &[u8], labels: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result {
+        Some(out) => data.len() > 0 && labels.len() >= 2 && out.len() > 0,
+        None => true,
+    };
+
+example resolve_indices(b"[{\"k\":1}]",b"k",b"[\"a\",\"b\"]") admits Some([91,123,34,107,34,58,34,98,34,125,93]);
+example resolve_indices(b"{\"k\":0,\"a\":1}",b"k",b"[]") admits Some([123,34,107,34,58,48,44,34,97,34,58,49,125]);
+example resolve_indices(b"{\"k\":1}",b"k",b"[\"x\"]") admits None;
+example resolve_indices(b"{\"k\":-1}",b"k",b"[\"x\"]") admits None;
+example resolve_indices(b"{\"k\":0.0}",b"k",b"[\"x\"]") admits None;
+example resolve_indices(b"null",b"k",b"[null]") admits None;
+example resolve_indices(b"",b"k",b"[]") forbids Some([48]);
+example resolve_indices(b"{}",b"k",b"[]") forbids Some([]);

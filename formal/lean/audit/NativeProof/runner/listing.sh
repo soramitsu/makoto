@@ -13,6 +13,7 @@ case "$key" in
     countdown_occurrences) unit=CountdownOccurrenceObserved mode=3 ;;
     carrier_defaults) unit=CarrierDefaultSource proof=CarrierDefaults ;;
     assumption_ledger) unit=AssumptionLedgerSource proof=AssumptionLedger ;;
+    loop_cut) unit=LoopCutSource proof=LoopCut ;;
     *) exit 2 ;;
 esac
 usage() {
@@ -92,6 +93,7 @@ else
     check_lift
     case "$key" in
         source_assumptions) echo "Matched 29 front-end rules and the reviewed shape of 117 Rust functions." ;;
+        loop_cut) echo "Matched 41 loop cut rules and the reviewed shape of 74 Rust items and 2 complete modules." ;;
         carrier_defaults) extract --refusals ;;
         assumption_ledger)
             (cd crates/makoto-core/src && find . -type f -name '*.rs' -print0) > core.list
@@ -104,6 +106,10 @@ else
         for ((i=1; i<=count; ++i)); do extract "$i" > "$i.lean"; done
         case "$key" in
             countdown_*|source_assumptions) extract --refusals ;;
+            loop_cut)
+                [[ $count == 41 ]] || exit 1
+                extract --refusals
+                echo "Refused 21 unrecognized loop cut changes." ;;
         esac
         bash "$here/run_mutations.sh" "$tmp" "$unit.lean" "$proof" "$unit" "$proof"
         case "$key" in
@@ -113,6 +119,7 @@ else
                 echo "Refused 28 unrecognized front-end changes."
                 echo "Each of the $count flag toggles made $proof fail to compile." ;;
             assumption_ledger) echo "Checked $count altered traversal, validation and admission rules." ;;
+            loop_cut) echo "Each of the $count flag toggles made $proof fail to compile." ;;
             carrier_defaults) echo "Rejected $count changed semantic choices and 100 altered datatype/term shapes." ;;
         esac
     fi

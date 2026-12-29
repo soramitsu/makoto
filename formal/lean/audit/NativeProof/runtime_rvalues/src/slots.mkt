@@ -1,0 +1,95 @@
+use std::bytes::copy;
+use std::fs::read;
+use std::path::join;
+use std::source_tokens::unique_block;
+use std::source_tokens::same;
+use std::source_tokens::starts_with;
+use std::source_tokens::find_sequence;
+use std::source_text::replace_span;
+use std::template::render_one;
+use std::json::item;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::boolean;
+use std::source_text::replace_unique;
+
+pub fn data(dir: &[u8], file: &[u8]) -> Option<Vec<u8>> {
+    if dir.len() == 0 || file.len() == 0 { return None; }
+    let path = match join(&dir,&file) { Ok(p) => p, Err(_) => { return None; }, };
+    match read(&path,1048576) { Ok(file) => Some(file), Err(_) => None, }
+}
+
+pub fn reviewed(text: &[u8], expected: &[u8], signature: &[u8]) -> Option<()> {
+    let actual = unique_block(&text,&signature)?;
+    let required = unique_block(&expected,&signature)?;
+    if !same(&text[actual.start..actual.end],&expected[required.start..required.end]) { return None; }
+    Some(())
+}
+
+fn remove(text: &[u8], arm: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let first = find_sequence(&text,&arm,0)?;
+    match find_sequence(&text,&arm,first.end) {
+        Some(_) => { return None; },
+        None => {},
+    }
+    replace_span(&text,first.start,first.end,b"")
+}
+
+// Each BigInt exception has to be present once, with its checked early
+// returns intact. Only operand_slot may return early on the remaining
+// machine paths, all of which must pass through the common wrapper.
+fn wrapper(dir: &[u8], machine: &[u8]) -> Option<()> uses alloc,fs {
+    let template = data(&dir,b"runtime_rvalues/rvalue.rs.in")?;
+    let signature = b"fn rvalue(&mut self, fr: &mut Frame<'p>, s: &Stmt, dst: LocalId, rv: &Rvalue) -> X<Slot<'p>> {";
+    let outer = unique_block(&machine,&signature)?;
+    let function = copy(&machine[outer.start..outer.end])?;
+    let inner = unique_block(&function,b"match rv {")?;
+    let dispatch = copy(&function[inner.start..inner.end])?;
+    let expected = render_one(&template,&dispatch)?;
+    if !same(&function,&expected) || !starts_with(&dispatch,b"match rv { Rvalue::Use(o) => return self.operand_slot(fr, o),") { return None; }
+    let coerce = data(&dir,b"runtime_rvalues/big_coerce.rs.in")?;
+    let binary = data(&dir,b"runtime_arithmetic/big_binary.rs.in")?;
+    let shift = data(&dir,b"runtime_arithmetic/big_shift.rs.in")?;
+    let ordinary = remove(&dispatch,&coerce)?;
+    let narrow = remove(&ordinary,&binary)?;
+    let rest = remove(&narrow,&shift)?;
+    let first = find_sequence(&rest,b"return",0)?;
+    match find_sequence(&rest,b"return",first.end) {
+        Some(_) => None,
+        None => Some(()),
+    }
+}
+
+pub fn transfers(dir: &[u8], value: &[u8], machine: &[u8]) -> Option<()> {
+    if dir.len() == 0 || value.len() == 0 || machine.len() == 0 { return None; }
+    let expected = data(&dir,b"runtime_rvalues/slots.rs.in")?;
+    reviewed(&machine,&expected,b"fn operand_slot(&mut self, fr: &mut Frame<'p>, o: &Operand) -> X<Slot<'p>> {")?;
+    reviewed(&value,&expected,b"#[derive(Clone, Debug, PartialEq)]\npub(crate) enum Slot<'p> {")?;
+    reviewed(&value,&expected,b"pub fn value(&self) -> Option<&Value> {")?;
+    reviewed(&value,&expected,b"pub fn take_value(&mut self) -> Option<Value> {")?;
+    reviewed(&value,&expected,b"pub fn value_mut(&mut self) -> Option<&mut Value> {")?;
+    reviewed(&value,&expected,b"pub fn snapshot(&mut self) -> Self {")?;
+    wrapper(&dir,&machine)
+}
+
+pub fn controls(dir: &[u8], value: &[u8], machine: &[u8], edits: &[u8]) -> Option<()> {
+    if dir.len() == 0 || value.len() == 0 || machine.len() == 0 { return None; }
+    let changes = array_offsets(&edits,0)?;
+    if changes.len() != 9 { return None; }
+    for i in 0usize..changes.len() {
+        if i >= changes.len() { return None; }
+        let row = changes[i];
+        let before = string(&edits,item(&edits,row,0))?;
+        let after = string(&edits,item(&edits,row,1))?;
+        let dispatch = boolean(&edits,item(&edits,row,2))?;
+        let altered = if dispatch {
+            let changed = replace_unique(&machine,&before,&after)?;
+            transfers(&dir,&value,&changed)
+        } else {
+            let changed = replace_unique(&value,&before,&after)?;
+            transfers(&dir,&changed,&machine)
+        };
+        match altered { Some(_) => { return None; }, None => {}, }
+    }
+    Some(())
+}

@@ -1,6 +1,24 @@
 // Read tokens by offset in a validated compact JSON document. As with
 // std::json::field and item, an offset at the end denotes a missing value.
 
+use std::json::Member;
+
+/// Copy one complete value starting at a token offset, including delimiters
+/// and the original spelling of escapes. As with json::end, use a validated
+/// compact document. Return None for a missing token or allocation failure.
+pub fn encoded(doc: &[u8], pos: usize) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result {
+        Some(data) => pos < doc.len() && data.len() > 0 && data.len() <= doc.len()-pos,
+        None => true,
+    };
+
+example encoded(b"[3,[2],5]",3) admits Some([91,50,93]);
+example encoded(b"[\"\\n\"]",1) admits Some([34,92,110,34]);
+example encoded(b"null",0) admits Some([110,117,108,108]);
+example encoded(b"[]",2) admits None;
+example encoded(b"",0) forbids Some([]);
+
 /// Only unsigned decimal integers in the u64 range are accepted.
 pub fn unsigned(doc: &[u8], pos: usize) -> Option<u64>
     ensures match result { Some(_) => pos < doc.len(), None => true, };
@@ -13,6 +31,24 @@ example unsigned(b"\"7\"", 0) == None;
 example unsigned(b"1.5", 0) == None;
 example unsigned(b"-1", 0) == None;
 example unsigned(b"[]", 2) != Some(0);
+
+/// Read a signed decimal integer token in the i64 range. JSON negative
+/// zero reads as zero. Reject fractions, exponents and quoted numerals.
+pub fn signed(doc: &[u8], pos: usize) -> Option<i64>
+    ensures match result { Some(_) => pos < doc.len(), None => true, };
+
+example signed(b"[-8,27]", 1) == Some(-8);
+example signed(b"[-8,27]", 4) == Some(27);
+example signed(b"-0", 0) == Some(0);
+example signed(b"-9223372036854775808", 0) == Some(i64::MIN);
+example signed(b"9223372036854775807", 0) == Some(i64::MAX);
+example signed(b"-9223372036854775809", 0) == None;
+example signed(b"9223372036854775808", 0) == None;
+example signed(b"\"-8\"", 0) == None;
+example signed(b"-1.5", 0) == None;
+example signed(b"1e3", 0) == None;
+example signed(b"null", 0) == None;
+example signed(b"[]", 2) != Some(0);
 
 /// Read an unsigned integer token without rounding or narrowing through
 /// u64. Reject fractions, exponents, signed numbers and values above u128.
@@ -29,6 +65,23 @@ example unsigned128(b"0.5", 0) == None;
 example unsigned128(b"-0", 0) == None;
 example unsigned128(b"false", 0) == None;
 example unsigned128(b"[]", 2) != Some(0);
+
+/// Read an integer token without rounding through a narrower type.
+/// Both JSON zero spellings denote zero. Only i128 values are accepted.
+pub fn signed128(doc: &[u8], pos: usize) -> Option<i128>
+    ensures match result { Some(_) => pos < doc.len(), None => true, };
+example signed128(b"[-3,0]", 1) == Some(-3);
+example signed128(b"[-3,0]", 4) == Some(0);
+example signed128(b"-0", 0) == Some(0);
+example signed128(b"18446744073709551616", 0) == Some(18446744073709551616);
+example signed128(b"-170141183460469231731687303715884105728", 0) == Some(i128::MIN);
+example signed128(b"170141183460469231731687303715884105727", 0) == Some(i128::MAX);
+example signed128(b"-170141183460469231731687303715884105729", 0) == None;
+example signed128(b"170141183460469231731687303715884105728", 0) == None;
+example signed128(b"\"-8\"", 0) == None;
+example signed128(b"-0.5", 0) == None;
+example signed128(b"1e2", 0) == None;
+example signed128(b"[]", 2) != Some(0);
 
 /// Decode the whole JSON string at pos. Reject other types and invalid
 /// escapes. A missing value is distinct from an empty string.
@@ -55,6 +108,26 @@ example array_offsets(b"[]", 0) admits Some([]);
 example array_offsets(b"{}", 0) admits None;
 example array_offsets(b"[1,]", 0) admits None;
 example array_offsets(b"", 0) forbids Some([]);
+
+/// Record each immediate object member in document order, including
+/// repeated keys. The key, value, limit and next offsets refer to doc.
+/// For lookup by decoded name with duplicate rejection use json_object::index.
+pub fn member_offsets(doc: &[u8], pos: usize) -> Option<Vec<Member>>
+    uses alloc
+    ensures match result { Some(v) => pos < doc.len() && v.len() <= doc.len(), None => true, };
+
+example member_offsets(b"{\"z\":1,\"a\":[]}", 0) admits Some([
+    Member { key:1, value:5, limit:6, next:7 },
+    Member { key:7, value:11, limit:13, next:13 },
+]);
+example member_offsets(b"[{\"x\":{},\"x\":2}]", 1) admits Some([
+    Member { key:2, value:6, limit:8, next:9 },
+    Member { key:9, value:13, limit:14, next:14 },
+]);
+example member_offsets(b"{}", 0) admits Some([]);
+example member_offsets(b"[]", 0) admits None;
+example member_offsets(b"{\"a\":1,}", 0) admits None;
+example member_offsets(b"{}", 2) forbids Some([]);
 
 /// Read a Boolean token. Integers, null and quoted strings are distinct.
 pub fn boolean(doc: &[u8], pos: usize) -> Option<bool>

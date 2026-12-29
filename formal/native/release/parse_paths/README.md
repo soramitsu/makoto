@@ -22,21 +22,21 @@ rejection with synthetic observations.
 ```sh
 release=formal/native/release
 sh "$release/parse_paths/test.sh"
-python3 -B "$release/control_bounds.py" --image "$IMAGE" --core "$CORE" --out "$work/bounds"
+sh "$release/control_bounds.sh" --image "$IMAGE" --core "$CORE" --out "$work/bounds"
 ```
 
 ## Literal parser
 
 ```sh
-python3 -B "$release/utf8_progress.py" --mode complete \
+sh "$release/utf8_progress.sh" --mode complete \
     --image "$IMAGE" --core "$CORE" --out "$work/utf8"
-python3 -B "$release/crc64_progress.py" --prefix \
+sh "$release/crc16_progress.sh" \
     --image "$IMAGE" --core "$CORE" --out "$work/prefix"
-python3 -B "$release/literal_format_progress.py" --parse \
+sh "$release/literal_format_progress.sh" --parse \
     "$IMAGE" "$CORE" "$work/parse" "$work/utf8" "$work/prefix" "$work/bounds"
 ```
 
-The [parser observer](../literal_format_progress.py) checks both callee
+The [parser observer](../literal_format_progress.sh) checks both callee
 receipts. On library `2b1150f4de4057b829f617219b8e24a08ff7dfcab16d70d21ad49e19c3a84e89`,
 16 paths reached all 101 instructions. The six-instruction comparison
 loop contributes one of the 96 generated proof steps. The run also
@@ -46,7 +46,7 @@ use a fresh output directory and add `--replay "$work/parse/arguments"`.
 ## Frame reader
 
 ```sh
-python3 -B "$release/crc64_progress.py" \
+sh "$release/crc64_progress.sh" \
     --image "$IMAGE" --core "$CORE" --out "$work/crc64"
 python3 -B "$release/frame_seal_progress.py" --entry open_frame \
     "$IMAGE" "$CORE" "$work/open" "$work/bounds" "$work/crc64"

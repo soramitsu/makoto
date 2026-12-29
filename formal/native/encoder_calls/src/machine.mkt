@@ -1,0 +1,380 @@
+// The incoming scalar arguments are arbitrary. Only finite flags, layout
+// and successful / failed callee outcomes are enumerated. Symbols live
+// above the entire range of concrete W-register immediates.
+use std::bit_fields::relative;
+use std::byte_writer::hexadecimal;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::json::field;
+use std::json::is_value;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+
+const WRITER: u64 = 0x100000000;
+const DESC: u64 = 0x100000001;
+const VALUE: u64 = 0x100000002;
+const SIGNED: u64 = 0x100000003;
+const NEXT: u64 = 0x100000004;
+const POS: u64 = 0x100000005;
+const LIMIT: u64 = 0x100000006;
+const DATA: u64 = 0x100000007;
+const PRIVATE: u64 = 0x100000008;
+const FP: u64 = 0x100000009;
+const RETURN: u64 = 0x10000000a;
+const CALLER: u64 = 0x100000100;
+const ABSENT: u64 = 0xffffffffffffffff;
+
+// At most 48 inputs can each visit 72 words. A longer routine cannot
+// meet the mandatory coverage check even when all paths are disjoint.
+struct Routine {
+    kind: u8,
+    base: u64,
+    target: u64,
+    code: [u32;3456],
+    count: usize,
+}
+
+struct Inputs {
+    layout: u64,
+    failed: u64,
+    compact: u64,
+    success: u64,
+    flag: u64,
+}
+
+struct State {
+    x: [u64;32],
+    position: u64,
+    failed: u64,
+    compact: u64,
+    frame: bool,
+    saved: [u64;4],
+    vector: bool,
+    copied: bool,
+    called: bool,
+    stored: u64,
+    zero: Option<bool>,
+    carry: Option<bool>,
+}
+
+fn start(kind: u8, a: &Inputs) -> State {
+    let mut x = [ABSENT;32];
+    x[0] = WRITER;
+    x[1] = if kind == 0 { a.success } else { DESC };
+    x[2] = if kind == 0 { NEXT } else if kind == 1 { a.flag } else { VALUE };
+    x[3] = if kind == 0 { a.flag } else { SIGNED };
+    x[19] = CALLER+19;
+    x[20] = CALLER+20;
+    x[29] = CALLER+29;
+    x[30] = CALLER+30;
+    x[31] = 0;
+    State { x:x, position:POS, failed:a.failed, compact:a.compact,
+            frame:false, saved:[ABSENT;4], vector:false, copied:false,
+            called:false, stored:ABSENT, zero:None, carry:None }
+}
+
+fn bit(b: bool) -> u64
+    ensures result <= 1
+{
+    if b { 1 } else { 0 }
+}
+
+fn condition(s: &State, cond: u32) -> Option<bool> {
+    if cond > 3 { return None; }
+    let set = if cond < 2 { s.zero? } else { s.carry? };
+    Some(if cond%2 == 0 { set } else { !set })
+}
+
+// The only admitted pair words address offsets 16 and 32 of the
+// caller's private 48-byte frame. Its first 16 bytes hold the descriptor.
+fn spill(s: &mut State, w: u32) -> Option<()> {
+    if !s.frame { return None; }
+    let index = if ((w>>15)&127) == 2 { 0usize } else { 2usize };
+    let lo = (w & 31) as usize;
+    let hi = ((w>>10) & 31) as usize;
+    if lo >= 32 || hi >= 32 || index > 2 { return None; }
+    if (w & 0x400000) != 0 {
+        if s.saved[index] == ABSENT { return None; }
+        s.x[lo] = s.saved[index];
+        s.x[hi] = s.saved[index+1];
+        s.saved[index] = ABSENT;
+        s.saved[index+1] = ABSENT;
+    } else {
+        if s.saved[index] != ABSENT || s.x[lo] == ABSENT || s.x[hi] == ABSENT { return None; }
+        s.saved[index] = s.x[lo];
+        s.saved[index+1] = s.x[hi];
+    }
+    Some(())
+}
+
+fn load(s: &State, a: &Inputs, base: u64, index: u32, bytes: u32) -> Option<u64> {
+    if base == WRITER {
+        if bytes == 4 && index == 0 { return Some(a.layout); }
+        if bytes == 8 && index == 2 { return Some(s.position); }
+        if bytes == 1 && index == 24 { return Some(s.failed); }
+        if bytes == 1 && index == 25 { return Some(s.compact); }
+    }
+    if base == DESC && bytes == 8 {
+        if index == 0 { return Some(DATA); }
+        if index == 1 { return Some(LIMIT); }
+    }
+    None
+}
+
+fn store(s: &mut State, base: u64, index: u32, bytes: u32, value: u64) -> Option<()> {
+    if base != WRITER || value == ABSENT { return None; }
+    if bytes == 8 && index == 2 { s.position = value; }
+    else if bytes == 1 && index == 24 { s.failed = value; }
+    else if bytes == 1 && index == 25 { s.compact = value; }
+    else { return None; }
+    Some(())
+}
+
+fn arguments(s: &State, kind: u8, layout: u64) -> bool {
+    if s.x[0] != PRIVATE || s.x[1] != POS { return false; }
+    if kind == 5 { return s.x[2] == VALUE && s.x[3] == SIGNED; }
+    if s.x[3] != VALUE { return false; }
+    if kind == 4 { return s.x[2] == layout; }
+    if kind == 2 { return s.x[2] == bit(layout != 0); }
+    kind == 3 && s.x[2] == bit(layout == 2)
+}
+
+fn invoke(s: &mut State, success: u64) -> Option<()> {
+    for j in 0usize..19usize {
+        if j >= 32 { return None; }
+        s.x[j] = ABSENT;
+    }
+    s.x[0] = success;
+    s.x[1] = NEXT;
+    s.x[30] = RETURN;
+    s.zero = None;
+    s.carry = None;
+    s.vector = false;
+    s.called = true;
+    Some(())
+}
+
+fn data_op(s: &mut State, a: &Inputs, kind: u8, w: u32, pc: usize,
+           error: &mut Writer) -> Option<()> uses alloc {
+    let d = (w&31) as usize;
+    let n = ((w>>5)&31) as usize;
+    let m = ((w>>16)&31) as usize;
+    if d >= 32 || n >= 32 || m >= 32 { return None; }
+    let op = w&0xffc00000;
+    if w == 0xd100c3ff {
+        if s.frame { return None; }
+        s.frame = true;
+    } else if w == 0x9100c3ff {
+        if !s.frame { return None; }
+        s.frame = false;
+        s.copied = false;
+        s.saved = [ABSENT;4];
+    } else if w == 0xa9014ff4 || w == 0xa9027bfd || w == 0xa9414ff4 || w == 0xa9427bfd {
+        spill(&mut s,w)?;
+    } else if w == 0x910083fd {
+        if !s.frame { return None; }
+        s.x[29] = FP;
+    } else if w == 0x3dc00020 {
+        if s.x[1] != DESC { return None; }
+        s.vector = true;
+    } else if w == 0x3d8003e0 {
+        if !s.frame || !s.vector { return None; }
+        s.copied = true;
+    } else if w == 0x910003e0 {
+        if !s.frame || !s.copied { return None; }
+        s.x[0] = PRIVATE;
+    } else if (w&0xffe0ffe0) == 0xaa0003e0 {
+        if s.x[m] == ABSENT { return None; }
+        s.x[d] = s.x[m];
+    } else if (w&0xff800000) == 0x52800000 {
+        let shift = (w>>21)&3;
+        if shift > 1 { return None; }
+        s.x[d] = (((w>>5)&65535) as u64) << (16*shift);
+    } else if op == 0x39400000 || op == 0xb9400000 || op == 0xf9400000 || op == 0x39000000 || op == 0xf9000000 {
+        let bytes = 1u32<<(w>>30);
+        let index = (w>>10)&4095;
+        let address = s.x[n];
+        if (w & 0x400000) != 0 {
+            let v = load(&s,&a,address,index,bytes)?;
+            s.x[d] = v;
+        } else {
+            let value = s.x[d];
+            let stored = store(&mut s,address,index,bytes,value);
+            match stored {
+                Some(_) => {},
+                None => { put(&mut error,b"unmodeled effect"); return None; },
+            }
+        }
+    } else if (w&0xffc0001f) == 0x7100001f {
+        if s.x[n] >= WRITER { return None; }
+        let imm = ((w>>10)&4095) as u64;
+        s.zero = Some(s.x[n] == imm);
+        s.carry = Some(s.x[n] >= imm);
+    } else if (w&0xfffffc1f) == 0xf2401c1f {
+        if s.x[n] >= WRITER { return None; }
+        s.zero = Some((s.x[n]&255) == 0);
+        s.carry = Some(false);
+    } else if w == 0xeb09011f {
+        if s.x[8] != POS || s.x[9] != LIMIT { return None; }
+        s.zero = None;
+        s.carry = Some(a.success == 0);
+    } else if (w&0xffff0fe0) == 0x1a9f07e0 {
+        let chosen = condition(&s,(w>>12)&15)?;
+        s.x[d] = bit(!chosen);
+    } else if (w&0xffe00c00) == 0x1a800000 {
+        let chosen = condition(&s,(w>>12)&15)?;
+        let value = if chosen { s.x[n] } else { s.x[m] };
+        if value == ABSENT { return None; }
+        s.x[d] = value;
+    } else if w == 0x3828692a {
+        if kind != 1 || s.x[9] != DATA || s.x[8] != POS || a.success == 0
+            || s.stored != ABSENT || s.x[10] > 1 { return None; }
+        s.stored = s.x[10];
+    } else if w == 0x91000508 {
+        if kind != 1 || s.x[8] != POS || a.success == 0 { return None; }
+        s.x[8] = NEXT;
+    } else {
+        put(&mut error,b"unexpected encoder instruction ");
+        hexadecimal(&mut error,w as u64,8);
+        put(&mut error,b" at offset ");
+        number(&mut error,pc as u64);
+        return None;
+    }
+    Some(())
+}
+
+fn result_row(s: &State, a: &Inputs, kind: u8, error: &mut Writer) -> Option<u64> uses alloc {
+    if s.frame || s.x[0] != 0 || s.x[19] != CALLER+19 || s.x[20] != CALLER+20
+        || s.x[29] != CALLER+29 || s.x[30] != CALLER+30 { return None; }
+    let run = kind == 0 || a.failed == 0;
+    let advance = run && a.success == 1;
+    let mark = if kind == 0 { a.flag == 1 } else { kind == 2 || kind == 4 };
+    let compact = a.compact == 1 || (advance && a.layout == 1 && mark);
+    let failed = a.failed == 1 || (run && a.success == 0);
+    let expected = if advance { NEXT } else { POS };
+    if s.position != expected || s.failed != bit(failed) || s.compact != bit(compact) {
+        put(&mut error,b"writer fields differ from source advance");
+        return None;
+    }
+    if s.called != (run && kind > 1) { return None; }
+    let store = if kind == 1 && advance { a.flag } else { ABSENT };
+    if s.stored != store { return None; }
+    Some(bit(s.position == NEXT) | (s.failed<<1) | (s.compact<<2) | (bit(s.called)<<3)
+         | (bit(s.stored != ABSENT)<<4) | (bit(s.stored == 1)<<5))
+}
+
+fn execute(r: &Routine, a: &Inputs, seen: &mut [u8], error: &mut Writer) -> Option<u64> uses alloc {
+    let mut s = start(r.kind,&a);
+    let mut pc = 0u64;
+    for i in 0usize..72usize {
+        if pc >= 13824 || pc%4 != 0 { return None; }
+        let at = (pc/4) as usize;
+        if at >= r.count || at >= 3456 || at >= seen.len() { return None; }
+        let w = r.code[at];
+        seen[at] = 1;
+        let mut taken = false;
+        if w == 0xd65f03c0 { let row = result_row(&s,&a,r.kind,&mut error); return row; }
+        if (w&0xfe000000) == 0x34000000 {
+            let d = (w&31) as usize;
+            if d >= 32 || s.x[d] >= WRITER { return None; }
+            taken = (s.x[d] != 0) == ((w & 0x01000000) != 0);
+        } else if (w&0xff000010) == 0x54000000 {
+            taken = condition(&s,w&15)?;
+        } else if w>>26 == 37 {
+            if r.base > u64::MAX-13824 { return None; }
+            let dest = relative(r.base+pc,(w&0x03ffffff) as u64,26,2)?;
+            if r.kind < 2 || dest != r.target || s.called || !s.frame || !s.copied {
+                put(&mut error,b"wrong or repeated call");
+                return None;
+            }
+            if !arguments(&s,r.kind,a.layout) {
+                put(&mut error,b"wrong call arguments");
+                return None;
+            }
+            invoke(&mut s,a.success)?;
+        } else {
+            data_op(&mut s,&a,r.kind,w,pc as usize,&mut error)?;
+            if s.x[31] != 0 || s.x[18] != ABSENT { return None; }
+        }
+        if taken { pc = relative(pc,((w>>5)&0x7ffff) as u64,19,2)?; }
+        else { pc = pc + 4; }
+    }
+    None
+}
+
+fn routine(d: &[u8], pos: usize) -> Option<Routine> uses alloc {
+    let name = field(&d,pos,b"name");
+    let kind = if is_value(&d,name,b"\"advance\"") { 0u8 }
+        else if is_value(&d,name,b"\"write_bool\"") { 1u8 }
+        else if is_value(&d,name,b"\"write_length\"") { 2u8 }
+        else if is_value(&d,name,b"\"write_count\"") { 3u8 }
+        else if is_value(&d,name,b"\"write_text\"") { 4u8 }
+        else if is_value(&d,name,b"\"write_signed\"") { 5u8 }
+        else { return None; };
+    let base = unsigned(&d,field(&d,pos,b"base"))?;
+    let dst = field(&d,pos,b"target");
+    let target = if kind <= 1 {
+        if !is_value(&d,dst,b"null") { return None; }
+        0u64
+    } else { unsigned(&d,dst)? };
+    if base%4 != 0 || base > u64::MAX-13824 || target%4 != 0 { return None; }
+    let words = array_offsets(&d,field(&d,pos,b"code"))?;
+    let count = words.len();
+    if count == 0 || count > 3456 { return None; }
+    let mut code = [0u32;3456];
+    for j in 0usize..count {
+        if j >= 3456 || j >= words.len() { return None; }
+        let word = unsigned(&d,words[j])?;
+        if word > 0xffffffff { return None; }
+        code[j] = word as u32;
+    }
+    Some(Routine {kind:kind,base:base,target:target,code:code,count:count})
+}
+
+fn observe(r: &Routine, out: &mut Writer, error: &mut Writer) -> Option<()> uses alloc {
+    let mut seen = [0u8;3456];
+    for i in 0u64..48u64 {
+        let a = Inputs {layout:i/16, failed:(i/8)%2, compact:(i/4)%2, success:(i/2)%2, flag:i%2};
+        let row = execute(&r,&a,&mut seen,&mut error)?;
+        if i != 0 { put(&mut out,b", "); }
+        number(&mut out,row);
+    }
+    for i in 0usize..r.count {
+        if i >= 3456 || seen[i] == 0 {
+            put(&mut error,b"uninterpreted encoder words");
+            return None;
+        }
+    }
+    Some(())
+}
+
+fn run(d: &[u8], full: bool, error: &mut Writer) -> Option<Vec<u8>> uses alloc {
+    if d.len() == 0 { return None; }
+    let list = array_offsets(&d,field(&d,0,b"routines"))?;
+    if list.len() != (if full { 6usize } else { 1usize }) { return None; }
+    let mut out = std::byte_writer::writer();
+    put(&mut out,b"[");
+    for i in 0usize..list.len() {
+        if i >= list.len() { return None; }
+        let r = routine(&d,list[i])?;
+        if full && (r.kind as usize) != i { return None; }
+        if i != 0 { put(&mut out,b", "); }
+        observe(&r,&mut out,&mut error)?;
+    }
+    put(&mut out,b"]");
+    std::byte_writer::finish(out)
+}
+
+pub fn table(d: &[u8], full: bool, error: &mut Vec<u8>) -> Option<Vec<u8>> {
+    if d.len() == 0 { return None; }
+    let mut detail = std::byte_writer::writer();
+    let outcome = run(&d,full,&mut detail);
+    let message = std::byte_writer::finish(detail)?;
+    let ok = std::bytes::append(&mut error,&message);
+    if !ok { return None; }
+    let rows = outcome?;
+    // At least one decimal digit and one separator per observation.
+    // The brackets replace the final comma and space.
+    if rows.len() < 144 || (full && rows.len() < 864) { return None; }
+    Some(rows)
+}

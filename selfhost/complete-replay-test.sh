@@ -40,7 +40,7 @@ done < "$fixture/receipts"
 check() {
     expected=$1
     rc=0
-    "$derive" replay-complete-v1 "$2" "$3" "$artifact" "$evidence" "$pkg" \
+    "$derive" "${5:-replay-complete-v1}" "$2" "$3" "$artifact" "$evidence" "$pkg" \
         > "$work/out" 2> "$work/err" || rc=$?
     if [ "$rc" != "$expected" ]; then
         echo "$4 returned $rc, expected $expected" >&2
@@ -50,7 +50,13 @@ check() {
     if [ "$expected" = 0 ]; then
         [ ! -s "$work/err" ]
         grep -q '^12 direct witnesses replayed ' "$work/out"
-        grep -Fq ' 2 closed contextual witnesses replayed.' "$work/out"
+        if [ "${5:-}" = replay-complete-v8 ]; then
+            grep -Fq ' 2 closed contextual witnesses replayed with makoto-closed-context/3.' "$work/out"
+        elif [ "${5:-}" = replay-complete-v6 ] || [ "${5:-}" = replay-complete-v7 ]; then
+            grep -Fq ' 2 closed contextual witnesses replayed with makoto-closed-context/2.' "$work/out"
+        else
+            grep -Fq ' 2 closed contextual witnesses replayed.' "$work/out"
+        fi
         grep -Fq ' 0 other envelopes decoded only.' "$work/out"
         grep -Fxq '14 pinned statements regenerated from source and independently established.' "$work/out"
     else
@@ -61,9 +67,15 @@ check() {
 
 [ "$(digest ofuda "$ofuda")" = "$pin" ]
 check 0 "$ofuda" "$pin" original
+for version in 2 3 4 5 6 7 8; do
+    check 0 "$ofuda" "$pin" "original-v$version" "replay-complete-v$version"
+done
 check 1 "$ofuda" "$(digest artifact "$artifact")" wrong-pin
 printf x >> "$artifact"
 check 1 "$ofuda" "$pin" wrong-artifact
+for version in 2 3 4 5 6 7 8; do
+    check 1 "$ofuda" "$pin" "wrong-artifact-v$version" "replay-complete-v$version"
+done
 gzip -dc "$fixture/artifact.gz" > "$artifact"
 
 # Repin both the member and the complete source tree. The comment
@@ -81,6 +93,9 @@ repin_source() {
     tree=$(digest source-tree "$work/files")
     printf '%s' "$(sed "s/\"tree\":\"sha256:[0-9a-f]*\"/\"tree\":\"sha256:$tree\"/" "$work/member")" > "$work/changed"
     check "$1" "$work/changed" "$(digest ofuda "$work/changed")" "$2"
+    check "$1" "$work/changed" "$(digest ofuda "$work/changed")" "$2-v6" replay-complete-v6
+    check "$1" "$work/changed" "$(digest ofuda "$work/changed")" "$2-v7" replay-complete-v7
+    check "$1" "$work/changed" "$(digest ofuda "$work/changed")" "$2-v8" replay-complete-v8
 }
 printf '\n// Equivalent body.\n' >> "$body"
 check 1 "$ofuda" "$pin" wrong-source
@@ -94,6 +109,9 @@ last=963bd7a089fe33f95ada0e7d845077b25213f76eff681d1426d0f83e7a67a607
 id='window::@example4#d.example.2'
 mv "$evidence/$last" "$work/last"
 check 1 "$ofuda" "$pin" missing-receipt
+check 1 "$ofuda" "$pin" missing-receipt-v6 replay-complete-v6
+check 1 "$ofuda" "$pin" missing-receipt-v7 replay-complete-v7
+check 1 "$ofuda" "$pin" missing-receipt-v8 replay-complete-v8
 receipt() {
     printf '%s' "$(sed "$1" "$work/last")" > "$work/object"
     next=$(digest evidence "$work/object")
@@ -102,6 +120,12 @@ receipt() {
     printf '%s' "$(sed "s/$last/$next/" "$ofuda")" > "$work/changed"
     changed_pin=$(digest ofuda "$work/changed")
     [ "$changed_pin" != "$pin" ]
+    # The newer profiles can establish a valid sparse witness.
+    if [ "$2" != unsupported ]; then
+        check 1 "$work/changed" "$changed_pin" "$2-v6" replay-complete-v6
+        check 1 "$work/changed" "$changed_pin" "$2-v7" replay-complete-v7
+        check 1 "$work/changed" "$changed_pin" "$2-v8" replay-complete-v8
+    fi
     check 1 "$work/changed" "$changed_pin" "$2"
     rm "$evidence/$next"
 }
@@ -143,18 +167,28 @@ if [ "$#" = 3 ]; then
     "$reissue" produce "$base" "$work/claims" > "$work/fresh"
     "$reissue" verify "$base" "$work/claims" "$work/fresh" > "$work/count"
     [ "$(cat "$work/count")" = 14 ]
+    "$reissue" coverage "$base" "$work/claims" > "$work/summary"
+    grep -Fxq '14/14 witnesses generated and replayed' "$work/summary"
     mv "$evidence" "$work/original-evidence"
-    mkdir "$evidence"
+    # The producer has no access to the original objects by argument.
+    # Rebuild the expected directory independently from the wire stream.
+    "$reissue" repack "$ofuda" "$pin" "$work/claims" "$work/fresh" \
+        "$artifact" "$evidence" > "$work/reissued"
+    mkdir "$work/expected"
     while IFS= read -r line; do
         printf '%s' "$line" > "$work/object"
         key=$(digest evidence "$work/object")
-        [ ! -f "$evidence/$key" ]
-        mv "$work/object" "$evidence/$key"
+        [ ! -f "$work/expected/$key" ]
+        mv "$work/object" "$work/expected/$key"
     done < "$work/fresh"
+    diff -r "$work/expected" "$evidence"
     old=c9311a8b3ce750a568f0425ffdfe1284261f056a611d4692d935bb2745027879
     new=1b8b6749810e25e10a97b018192b24e32cfe3f49ba071e914a1f273241238fe3
-    printf '%s' "$(sed "s/$old/$new/" "$ofuda")" > "$work/reissued"
+    printf '%s' "$(sed "s/$old/$new/" "$ofuda")" | cmp - "$work/reissued"
     check 0 "$work/reissued" 4d5549fc3196ef30629c2ab43f81b41d2564471477ba2953ab3a525631f796f1 reissued
+    for version in 2 3 4 5 6 7 8; do
+        check 0 "$work/reissued" 4d5549fc3196ef30629c2ab43f81b41d2564471477ba2953ab3a525631f796f1 "reissued-v$version" "replay-complete-v$version"
+    done
     reject() {
         rc=0
         "$reissue" "$@" > "$work/out" 2> "$work/err" || rc=$?
@@ -164,7 +198,13 @@ if [ "$#" = 3 ]; then
         sed "$edit" "$work/fresh" > "$work/bad"
         if cmp -s "$work/fresh" "$work/bad"; then exit 1; fi
         reject verify "$base" "$work/claims" "$work/bad"
+        reject repack "$ofuda" "$pin" "$work/claims" "$work/bad" "$artifact" "$work/unused"
     done
+    reject repack "$ofuda" "$pin" "$work/claims" "$work/fresh" "$artifact" "$evidence"
+    diff -r "$work/expected" "$evidence"
+    reject repack "$ofuda" "$(digest ofuda "$work/reissued")" "$work/claims" "$work/fresh" "$artifact" "$work/unused"
+    reject repack "$ofuda" "$pin" "$work/claims" "$work/fresh" "$work/input" "$work/unused"
+    [ ! -e "$work/unused" ]
     reject verify "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" "$work/claims" "$work/fresh"
     dd if="$work/claims" bs=2000 count=1 2>/dev/null > "$work/truncated"
     reject produce "$base" "$work/truncated"
@@ -172,6 +212,11 @@ if [ "$#" = 3 ]; then
     printf 'x\000False\000' >> "$work/claims"
     reject produce "$base" "$work/claims"
     reject verify "$base" "$work/claims" "$work/fresh"
-    echo 'Reissued all 14 witnesses from source and rejected 12 invalid inputs.'
+    rc=0
+    "$reissue" coverage "$base" "$work/claims" > "$work/out" 2> "$work/err" || rc=$?
+    [ "$rc" = 1 ]
+    grep -Fxq '14/15 witnesses generated and replayed' "$work/out"
+    grep -Fxq 'Open x' "$work/err"
+    echo 'Reissued all 14 witnesses, checked their Ofuda and refused invalid streams and release inputs.'
 fi
 printf '%s\n' 'Replayed all 14 original S0 receipts and rejected changed, missing and unsupported evidence.'

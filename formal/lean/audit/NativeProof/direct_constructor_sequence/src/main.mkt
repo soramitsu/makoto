@@ -1,0 +1,476 @@
+// Independently reconstruct sequence lengths and signed atom rows from
+// raw Ukehi syntax, then export cases for the separate Lean reader.
+mod graph;
+mod rows;
+use graph::Graph;
+use std::integer_vector::scale;
+use std::integer_vector::combine;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::json::item;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::same;
+use std::json_value::unsigned;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+
+fn tagged(d: &[u8], t: usize, name: &[u8]) -> bool {
+    is_value(&d,item(&d,t,0),&name)
+}
+
+fn application(d: &[u8], t: usize) -> usize {
+    if !tagged(&d,t,b"\"App\"") { return d.len(); }
+    let head = item(&d,t,1);
+    if !tagged(&d,head,b"\"Const\"") { return d.len(); }
+    item(&d,head,1)
+}
+
+fn carrier(d: &[u8], g: &Graph, column: usize) -> usize {
+    if column >= g.columns.len() { return d.len(); }
+    let p = g.columns[column];
+    if p >= g.binders.len() { return d.len(); }
+    item(&d,g.binders[p],1)
+}
+
+fn column_of(d: &[u8], g: &Graph, t: usize) -> Option<usize> {
+    let id = unsigned(&d,item(&d,t,1))?;
+    for i in 0usize..g.columns.len() {
+        if i >= g.columns.len() { return None; }
+        let p = g.columns[i];
+        if p >= g.binders.len() { return None; }
+        let b = item(&d,g.binders[p],0);
+        if unsigned(&d,item(&d,b,0))? == id { return Some(i); }
+    }
+    None
+}
+
+fn contains(set: &[Vec<BigInt>], row: &[BigInt]) -> bool {
+    for i in 0usize..set.len() {
+        if i < set.len() && std::integer_vector::equal(&set[i],&row) { return true; }
+    }
+    false
+}
+
+fn insert(set: &mut Vec<Vec<BigInt>>, row: Vec<BigInt>) -> Option<()> uses alloc {
+    if rows::variable(&row) && !contains(&set,&row) {
+        let room = vec_try_reserve(&mut set,1);
+        if !room { return None; }
+        vec_push(&mut set,row);
+    }
+    Some(())
+}
+
+struct Operand {
+    element: usize,
+    row: Vec<BigInt>,
+}
+
+// A scalar equality is not a sequence premise. A malformed sequence,
+// missing column or unobserved length fact is a failed comparison.
+fn operand(d: &[u8], g: &Graph, t: usize, facts: bool, fuel: usize)
+    -> Option<Option<Operand>> uses alloc decreases fuel
+{
+    if t >= d.len() || fuel == 0 { return None; }
+    let width = g.columns.len();
+    if tagged(&d,t,b"\"Var\"") {
+        let id = unsigned(&d,item(&d,t,1))?;
+        for i in 0usize..g.binders.len() {
+            if i >= g.binders.len() { return None; }
+            let b = g.binders[i];
+            if unsigned(&d,item(&d,item(&d,b,0),0))? == id {
+                let ty = item(&d,b,1);
+                if !tagged(&d,ty,b"\"List\"") { return Some(None); }
+                let c = column_of(&d,&g,t)?;
+                let row = rows::unit(width,c,0)?;
+                if facts && !contains(&g.facts,&row) { return None; }
+                return Some(Some(Operand { element:item(&d,ty,1), row:row }));
+            }
+        }
+        return None;
+    }
+    if tagged(&d,t,b"\"ListLit\"") {
+        let n = std::json::count(&d,item(&d,t,2))?;
+        return Some(Some(Operand { element:item(&d,t,1), row:rows::unit(width,width,n as BigInt)? }));
+    }
+    let name = application(&d,t);
+    let push = is_value(&d,name,b"\"Makoto.Seq.push\"");
+    let join = is_value(&d,name,b"\"Makoto.Seq.concat\"");
+    if !push && !join && !is_value(&d,name,b"\"Makoto.Seq.update\"") { return Some(None); }
+    let args = item(&d,t,2);
+    let left = operand(&d,&g,item(&d,args,0),facts,fuel-1)??;
+    if push {
+        let one = rows::unit(width,width,1)?;
+        let sum = combine(&left.row,&one,1)?;
+        return Some(Some(Operand { element:left.element, row:sum }));
+    }
+    if join {
+        let right = operand(&d,&g,item(&d,args,1),facts,fuel-1)??;
+        if !same(&d,left.element,right.element) { return None; }
+        let sum = combine(&left.row,&right.row,1)?;
+        return Some(Some(Operand { element:left.element, row:sum }));
+    }
+    Some(Some(left))
+}
+
+// mode 0 reconstructs the actual source. Modes 1 and 2 independently
+// perturb every length's intercept or variable coefficients.
+fn linear(d: &[u8], g: &Graph, t: usize, mode: u8, fuel: usize)
+    -> Option<Vec<BigInt>> uses alloc decreases fuel
+{
+    if fuel == 0 { return None; }
+    let width = g.columns.len();
+    let op = item(&d,t,1);
+    if tagged(&d,t,b"\"Int\"") {
+        return rows::unit(width,width,rows::scalar(&d,op)?);
+    }
+    if tagged(&d,t,b"\"Var\"") {
+        let c = column_of(&d,&g,t)?;
+        if !is_value(&d,carrier(&d,&g,c),b"[\"Int\"]") { return None; }
+        return rows::unit(width,c,0);
+    }
+    if tagged(&d,t,b"\"Neg\"") {
+        let x = linear(&d,&g,op,mode,fuel-1)?;
+        return scale(&x,-1);
+    }
+    if tagged(&d,t,b"\"Infix\"") {
+        let a = linear(&d,&g,item(&d,t,2),mode,fuel-1)?;
+        let b = linear(&d,&g,item(&d,t,3),mode,fuel-1)?;
+        if is_value(&d,op,b"\"Add\"") { return combine(&a,&b,1); }
+        if is_value(&d,op,b"\"Sub\"") { return combine(&a,&b,-1); }
+        if is_value(&d,op,b"\"Mul\"") {
+            if a.len() > 0 && !rows::variable(&a) { return scale(&b,a[0]); }
+            if b.len() > 0 && !rows::variable(&b) { return scale(&a,b[0]); }
+        }
+        return None;
+    }
+    if is_value(&d,application(&d,t),b"\"Makoto.Seq.len\"") {
+        let arg = item(&d,item(&d,t,2),0);
+        let x = operand(&d,&g,arg,true,256)??;
+        if mode == 1 {
+            let one = rows::unit(width,width,1)?;
+            return combine(&x.row,&one,1);
+        }
+        if mode == 2 {
+            if x.row.len() == 0 { return None; }
+            let mut v = scale(&x.row,2)?;
+            if v.len() == 0 { return None; }
+            v[0] = x.row[0];
+            return Some(v);
+        }
+        return scale(&x.row,1);
+    }
+    None
+}
+
+fn flag(d: &[u8], g: &Graph, t: usize) -> bool {
+    if tagged(&d,t,b"\"BTrue\"") || tagged(&d,t,b"\"BFalse\"") { return true; }
+    if !tagged(&d,t,b"\"Var\"") { return false; }
+    match column_of(&d,&g,t) {
+        Some(c) => is_value(&d,carrier(&d,&g,c),b"[\"Bool\"]"),
+        None => false,
+    }
+}
+
+// Compare atom rows without root polarity. a <= b and a > b both use
+// b-a >= 0. Integer equality and disequality use both orientations.
+fn source(d: &[u8], g: &Graph, t: usize, mode: u8, set: &mut Vec<Vec<BigInt>>, fuel: usize)
+    -> Option<bool> uses alloc decreases fuel
+{
+    if fuel == 0 { return None; }
+    if tagged(&d,t,b"\"True\"") || tagged(&d,t,b"\"False\"") { return Some(false); }
+    let op = item(&d,t,1);
+    if tagged(&d,t,b"\"Not\"") { return source(&d,&g,op,mode,&mut set,fuel-1); }
+    if !tagged(&d,t,b"\"Infix\"") { return None; }
+    let left = item(&d,t,2);
+    let right = item(&d,t,3);
+    if is_value(&d,op,b"\"And\"") || is_value(&d,op,b"\"Or\"")
+        || is_value(&d,op,b"\"Imp\"") || is_value(&d,op,b"\"Iff\"") {
+        let a = source(&d,&g,left,mode,&mut set,fuel-1)?;
+        let b = source(&d,&g,right,mode,&mut set,fuel-1)?;
+        return Some(a || b);
+    }
+    let eq = is_value(&d,op,b"\"Eq\"") || is_value(&d,op,b"\"Ne\"");
+    if eq && flag(&d,&g,left) && flag(&d,&g,right) { return Some(true); }
+    let up = eq || is_value(&d,op,b"\"Le\"") || is_value(&d,op,b"\"Gt\"");
+    let down = eq || is_value(&d,op,b"\"Ge\"") || is_value(&d,op,b"\"Lt\"");
+    if !up && !down { return None; }
+    let a = linear(&d,&g,left,mode,256)?;
+    let b = linear(&d,&g,right,mode,256)?;
+    if up { insert(&mut set,combine(&b,&a,-1)?)?; }
+    if down { insert(&mut set,combine(&a,&b,-1)?)?; }
+    Some(false)
+}
+
+fn observed(d: &[u8], g: &Graph, id: usize, set: &mut Vec<Vec<BigInt>>,
+    visited: &mut Vec<usize>, fuel: usize) -> Option<()> uses alloc decreases fuel
+{
+    if id >= g.nodes.len() || fuel == 0 { return None; }
+    for i in 0usize..visited.len() {
+        if i < visited.len() && visited[i] == id { return Some(()); }
+    }
+    let room = vec_try_reserve(&mut visited,1);
+    if !room { return None; }
+    vec_push(&mut visited,id);
+    let p = g.nodes[id];
+    if tagged(&d,p,b"\"atom\"") {
+        let row = rows::decode(&d,item(&d,p,1))?;
+        insert(&mut set,row)?;
+    } else if !tagged(&d,p,b"\"constant\"") {
+        let args = array_offsets(&d,p)?;
+        if args.len() == 0 { return None; }
+        for i in 1usize..args.len() {
+            if i >= args.len() { return None; }
+            let child = unsigned(&d,args[i])? as usize;
+            observed(&d,&g,child,&mut set,&mut visited,fuel-1)?;
+        }
+    }
+    Some(())
+}
+
+fn flags_only(d: &[u8], g: &Graph, row: &[BigInt]) -> bool {
+    if row.len() == 0 { return false; }
+    for i in 1usize..row.len() {
+        if i == 0 || i >= row.len() { return false; }
+        if row[i] != 0 && !tagged(&d,carrier(&d,&g,i-1),b"\"Bool\"") { return false; }
+    }
+    true
+}
+
+fn matches(d: &[u8], g: &Graph, term: usize, actual: &[Vec<BigInt>], mode: u8)
+    -> Option<bool> uses alloc
+{
+    let mut expected: Vec<Vec<BigInt>> = vec_new();
+    let boolean = source(&d,&g,term,mode,&mut expected,256)?;
+    for i in 0usize..expected.len() {
+        if i >= expected.len() || !contains(&actual,&expected[i]) { return Some(false); }
+    }
+    for i in 0usize..actual.len() {
+        if i >= actual.len() { return None; }
+        if !contains(&expected,&actual[i]) && !(boolean && flags_only(&d,&g,&actual[i])) {
+            return Some(false);
+        }
+    }
+    Some(true)
+}
+
+fn emit(out: &mut Writer, d: &[u8], g: &Graph, t: usize, ty: usize, equality: bool,
+    result_bytes: &[u8]) -> Option<()> uses alloc
+{
+    if equality { put(&mut out,b"[\"eq\","); } else { put(&mut out,b"[\"len\","); }
+    put_json(&mut out,&d,t)?;
+    put(&mut out,b",");
+    put_json(&mut out,&d,ty)?;
+    put(&mut out,b",");
+    put_json(&mut out,&d,g.declarations)?;
+    put(&mut out,b",");
+    put_json(&mut out,&d,g.projection)?;
+    put(&mut out,b",");
+    put(&mut out,&result_bytes);
+    put(&mut out,b"]\n");
+    Some(())
+}
+
+fn add(a: u64, b: u64) -> Option<u64> {
+    if a > u64::MAX-b { return None; }
+    Some(a+b)
+}
+
+// Inspect only the logical children. List elements, update indices and
+// inserted values do not affect the length read by the proof rule.
+fn lengths(out: &mut Writer, d: &[u8], g: &Graph, t: usize, fuel: usize)
+    -> Option<u64> uses alloc decreases fuel
+{
+    if fuel == 0 { return None; }
+    let tag = item(&d,t,0);
+    if is_value(&d,tag,b"\"Int\"") || is_value(&d,tag,b"\"Var\"")
+        || is_value(&d,tag,b"\"True\"") || is_value(&d,tag,b"\"False\"")
+        || is_value(&d,tag,b"\"BTrue\"") || is_value(&d,tag,b"\"BFalse\"")
+        || is_value(&d,tag,b"\"ListLit\"") { return Some(0); }
+    let mut start = 0usize;
+    let mut count = 0u64;
+    let mut children = t;
+    let mut first_only = false;
+    if is_value(&d,tag,b"\"Not\"") || is_value(&d,tag,b"\"Neg\"")
+        || is_value(&d,tag,b"\"BNot\"") { start = 1; }
+    else if is_value(&d,tag,b"\"Infix\"") { start = 2; }
+    else if is_value(&d,tag,b"\"Let\"") { start = 3; }
+    else {
+        let name = application(&d,t);
+        children = item(&d,t,2);
+        if is_value(&d,name,b"\"Makoto.Seq.len\"") {
+            let value = operand(&d,&g,item(&d,children,0),true,256)??;
+            let bytes = rows::encode(&value.row)?;
+            emit(&mut out,&d,&g,t,value.element,false,&bytes)?;
+            count = 1;
+        } else if is_value(&d,name,b"\"Makoto.Seq.update\"")
+            || is_value(&d,name,b"\"Makoto.Seq.push\"") { first_only = true; }
+        else if !is_value(&d,name,b"\"Makoto.Seq.concat\"")
+            && !is_value(&d,name,b"\"decide\"") && !is_value(&d,name,b"\"Makoto.toBool\"") {
+            return None;
+        }
+    }
+    let args = array_offsets(&d,children)?;
+    let stop = if first_only { 1usize } else { args.len() };
+    if start > stop { return None; }
+    for i in start..stop {
+        if i >= args.len() { return None; }
+        let n = lengths(&mut out,&d,&g,args[i],fuel-1)?;
+        count = add(count,n)?;
+    }
+    Some(count)
+}
+
+fn equality(out: &mut Writer, d: &[u8], g: &Graph, t: usize, id: usize)
+    -> Option<bool> uses alloc
+{
+    if !tagged(&d,t,b"\"Infix\"") || !is_value(&d,item(&d,t,1),b"\"Eq\"") { return Some(false); }
+    let left = operand(&d,&g,item(&d,t,2),false,256)?;
+    let right = operand(&d,&g,item(&d,t,3),false,256)?;
+    let a = match left { Some(x) => x, None => { return Some(false); }, };
+    let b = match right { Some(x) => x, None => { return Some(false); }, };
+    if !same(&d,a.element,b.element) { return None; }
+    let bytes = graph::tree(&d,&g.nodes,id)?;
+    emit(&mut out,&d,&g,t,a.element,true,&bytes)?;
+    Some(true)
+}
+
+struct Counts {
+    reads: u64,
+    equalities: u64,
+    compared: u64,
+    folded: u64,
+    constant: u64,
+    coefficient: u64,
+}
+
+fn compare(out: &mut Writer, d: &[u8], counts: &mut Counts, controls: bool) -> Option<()> uses alloc {
+    let g = graph::project(&d)?;
+    let mut constant = false;
+    let mut coefficient = false;
+    for i in 0usize..g.terms.len() {
+        if i >= g.terms.len() || i >= g.roots.len() { return None; }
+        let t = g.terms[i];
+        let id = g.roots[i];
+        if id >= g.nodes.len() { return None; }
+        if i > 0 {
+            let eq = equality(&mut out,&d,&g,t,id)?;
+            if eq { counts.equalities = add(counts.equalities,1)?; }
+        }
+        let n = lengths(&mut out,&d,&g,t,256)?;
+        counts.reads = add(counts.reads,n)?;
+        if n > 0 {
+            if tagged(&d,g.nodes[id],b"\"constant\"") {
+                counts.folded = add(counts.folded,n)?;
+            } else {
+                let mut actual: Vec<Vec<BigInt>> = vec_new();
+                let mut seen: Vec<usize> = vec_new();
+                observed(&d,&g,id,&mut actual,&mut seen,1024)?;
+                if !matches(&d,&g,t,&actual,0)? { return None; }
+                counts.compared = add(counts.compared,n)?;
+                if controls {
+                    if !matches(&d,&g,t,&actual,1)? { constant = true; }
+                    if !matches(&d,&g,t,&actual,2)? { coefficient = true; }
+                }
+            }
+        }
+    }
+    if constant { counts.constant = add(counts.constant,1)?; }
+    if coefficient { counts.coefficient = add(counts.coefficient,1)?; }
+    Some(())
+}
+
+fn summary(c: &Counts, controls: bool) -> Option<Vec<u8>> uses alloc {
+    if c.reads == 0 || c.equalities == 0 || add(c.compared,c.folded)? != c.reads { return None; }
+    let mut out = writer();
+    number(&mut out,c.reads);
+    put(&mut out,b" raw length reads and ");
+    number(&mut out,c.equalities);
+    put(&mut out,b" whole sequence equality roots matched\n");
+    number(&mut out,c.compared);
+    put(&mut out,b" length reads matched the exact Rust atom rows of their comparisons; ");
+    number(&mut out,c.folded);
+    put(&mut out,b" are in roots Rust folded to a constant\n");
+    if controls {
+        if c.constant == 0 || c.coefficient == 0 { return None; }
+        put(&mut out,b"changed length rows rejected in ");
+        number(&mut out,c.constant);
+        put(&mut out,b" goals (constant + 1) and ");
+        number(&mut out,c.coefficient);
+        put(&mut out,b" goals (coefficients doubled)\n");
+    }
+    finish(out)
+}
+
+fn save(index: usize, data: &[u8]) -> Option<()> uses env,fs,alloc {
+    let path = path_argument(index)?;
+    match std::fs::write_new(&path,&data) { Ok(_) => Some(()), Err(_) => None, }
+}
+
+fn run() -> Option<Vec<u8>> uses env,fs,alloc,io {
+    let mode = path_argument(1)?;
+    let controls = std::bytes::equal(&mode,b"controls");
+    if !controls && !std::bytes::equal(&mode,b"plain") { return None; }
+    let data = read_argument(2,536870912)?;
+    let inventory = std::json_order::compact_ascii(&data)?;
+    let goals = array_offsets(&inventory,0)?;
+    let traces = read_argument(3,536870912)?;
+    let mut pos = 0usize;
+    let mut cases = writer();
+    let mut counts = Counts { reads:0, equalities:0, compared:0, folded:0, constant:0, coefficient:0 };
+    for i in 0usize..goals.len() {
+        if i >= goals.len() { return None; }
+        let line = std::byte_fields::line(&traces,pos)?;
+        if line.start > line.end || line.end > traces.len() { return None; }
+        let trace = std::json_order::compact_ascii(&traces[line.start..line.end])?;
+        pos = line.next;
+        let mut pair = writer();
+        put(&mut pair,b"[");
+        put_json(&mut pair,&inventory,goals[i])?;
+        put(&mut pair,b",");
+        put(&mut pair,&trace);
+        put(&mut pair,b"]");
+        let doc = finish(pair)?;
+        let checked = compare(&mut cases,&doc,&mut counts,controls);
+        match checked {
+            None => {
+                let id = std::json::field(&inventory,goals[i],b"id");
+                let stop = std::json::end(&inventory,id);
+                if id < stop && stop <= inventory.len() {
+                    eprint_bytes(b"Sequence trace mismatch in ");
+                    eprint_bytes(&inventory[id..stop]);
+                    eprint_bytes(b"\n");
+                }
+                return None;
+            },
+            Some(_) => {},
+        }
+    }
+    if pos != traces.len() { return None; }
+    let report = summary(&counts,controls)?;
+    let bytes = finish(cases)?;
+    save(4,&bytes)?;
+    if controls {
+        let first = std::byte_fields::line(&bytes,0)?;
+        if first.end > bytes.len() { return None; }
+        let target = item(&bytes,0,5);
+        let changed = std::json_edit::replace_value(&bytes[0..first.end],target,b"[\"foreign-result\"]")?;
+        let mut out = writer();
+        put(&mut out,&changed);
+        put(&mut out,b"\n");
+        let control = finish(out)?;
+        save(5,&control)?;
+    }
+    Some(report)
+}
+
+fn main() -> u8 uses env,fs,alloc,io {
+    match run() {
+        Some(report) => { print_bytes(&report); 0 },
+        None => { eprint_bytes(b"Failed sequence inventory, graph, length row or mutation check\n"); 1 },
+    }
+}

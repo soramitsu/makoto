@@ -5,6 +5,7 @@ use std::json::is_value;
 use std::bytes::append;
 use std::bytes::append_decimal;
 use std::bytes::equal;
+use std::source_text::replace_unique;
 use std::decimal::parse_u64;
 use std::fs::read;
 use std::json::end;
@@ -136,6 +137,7 @@ const WRITE_FRAME: usize = 11;
 const PUT_SPAN: usize = 12;
 const TEXT_WRITE: usize = 13;
 const SPAN_WRAPPER: usize = 14;
+const TEXT_ASSIGN: usize = 15;
 struct Scope {
     mode: usize,
     writer: usize,
@@ -194,7 +196,11 @@ fn integer(out: &mut Buffer, d: &[u8], pos: usize) -> Option<bool>
 fn local(out: &mut Buffer, m: usize, n: usize) -> Option<bool>
     uses alloc
 {
-    if m >= WORD {
+    if m == TEXT_ASSIGN {
+        if n == 0 { put(&mut out, b"after"); }
+        else if n == 1 { put(&mut out, b"input"); }
+        else { return None; }
+    } else if m >= WORD {
         if n == 0 {
             put(&mut out, b"out");
         } else if n == 1 {
@@ -357,7 +363,11 @@ fn function_name(out: &mut Buffer, d: &[u8], m: usize, id: usize) -> Option<bool
     uses alloc
 {
     let name = field(&d, item(&d, field(&d, 0, b"spec_fns"), id), b"name");
-    if m == START {
+    if m == TEXT_ASSIGN {
+        if !is_value(&d, name, b"{\"module\":\"simdutf8\",\"name\":\"accepts\"}") {
+            return None;
+        }
+    } else if m == START {
         if !is_value(&d, name, b"{\"module\":\"frame\",\"name\":\"offset\"}") {
             return None;
         }
@@ -382,6 +392,11 @@ fn infix(out: &mut Buffer, d: &[u8], m: usize, at: usize, decide: bool) -> Optio
     uses alloc
 {
     let tag = m == TAG_READ || m == TAG_WRITE;
+    if m == TEXT_ASSIGN && !(is_value(&d, at, b"\"And\"") || is_value(&d, at, b"\"Or\"")
+        || is_value(&d, at, b"\"Eq\"") || is_value(&d, at, b"\"Le\"")
+        || is_value(&d, at, b"\"Lt\"") || is_value(&d, at, b"\"Implies\"")) {
+        return None;
+    }
     if is_value(&d, at, b"\"Eq\"") {
         if decide {
             put(&mut out, b" = decide ");
@@ -394,7 +409,7 @@ fn infix(out: &mut Buffer, d: &[u8], m: usize, at: usize, decide: bool) -> Optio
         put(&mut out, b" \xE2\x88\xA8 ");
     } else if (m >= SEAL || tag) && is_value(&d, at, b"\"Ne\"") {
         put(&mut out, b" \xE2\x89\xA0 ");
-    } else if m == SEAL && is_value(&d, at, b"\"Implies\"") {
+    } else if (m == SEAL || m == TEXT_ASSIGN) && is_value(&d, at, b"\"Implies\"") {
         put(&mut out, b" \xE2\x86\x92 ");
     } else if (m == START || tag) && is_value(&d, at, b"\"Ge\"") {
         put(&mut out, b" \xE2\x89\xA5 ");
@@ -503,6 +518,10 @@ fn term(out: &mut Buffer, d: &[u8], s: &Scope, node: usize, fuel: usize) -> Opti
     if k >= d.len() {
         return None;
     }
+    if m == TEXT_ASSIGN && is_value(&d, k, b"\"Result\"") {
+        put(&mut out, b"(ok = true)");
+        return Some(true);
+    }
     if m == SEAL && is_value(&d, k, b"\"Result\"") {
         put(&mut out, b"answer");
         return Some(true);
@@ -562,10 +581,26 @@ fn term(out: &mut Buffer, d: &[u8], s: &Scope, node: usize, fuel: usize) -> Opti
         put(&mut out, b"before");
         return Some(true);
     }
+    if m == TEXT_ASSIGN && is_value(&d, op, b"\"Field\"") {
+        let args = sole(&d, k, b"Field");
+        if length(&d, args)? != 2 { return None; }
+        let base = item(&d, args, 0);
+        let id = index(&d, sole(&d, field(&d, base, b"ty"), b"Struct"))?;
+        let ty = field(&d, item(&d, field(&d, 0, b"types"), id), b"Struct");
+        if !is_value(&d, field(&d, ty, b"name"), b"{\"module\":\"text\",\"name\":\"Text\"}") {
+            return None;
+        }
+        let i = index(&d, item(&d, args, 1))?;
+        let name = field(&d, item(&d, field(&d, ty, b"fields"), i), b"name");
+        put(&mut out, b"(");
+        term(&mut out, &d, &s, base, next)?;
+        put(&mut out, b").f_");
+        return identifier(&mut out, &d, name);
+    }
     if is_value(&d, op, b"\"Field\"") {
         return projection(&mut out, &d, &s, sole(&d, k, b"Field"));
     }
-    if m >= WORD && is_value(&d, op, b"\"Variant\"") {
+    if m >= WORD && m != TEXT_ASSIGN && is_value(&d, op, b"\"Variant\"") {
         let variant = layout_variant(&d, sole(&d, k, b"Variant"))?;
         put(&mut out, b"MakotoPkg.m_payload.T_Layout.v_");
         return identifier(&mut out, &d, variant[1]);
@@ -576,7 +611,7 @@ fn term(out: &mut Buffer, d: &[u8], s: &Scope, node: usize, fuel: usize) -> Opti
     if m != START && is_value(&d, op, b"\"View\"") {
         return term(&mut out, &d, &s, sole(&d, k, b"View"), next);
     }
-    if m != SEAL && is_value(&d, op, b"\"Not\"") {
+    if m != SEAL && m != TEXT_ASSIGN && is_value(&d, op, b"\"Not\"") {
         put(&mut out, b"(\xC2\xAC ");
         term(&mut out, &d, &s, sole(&d, k, b"Not"), next)?;
     } else if m != START && is_value(&d, op, b"\"SeqLen\"") {
@@ -639,7 +674,12 @@ fn term(out: &mut Buffer, d: &[u8], s: &Scope, node: usize, fuel: usize) -> Opti
         if boolean_ne { put(&mut out, b"(decide "); }
         put(&mut out, b"(");
         term(&mut out, &d, &s, a, next)?;
-        infix(&mut out, &d, m, action, decide)?;
+        if m == TEXT_ASSIGN && is_value(&d, action, b"\"Eq\"")
+            && is_value(&d, field(&d, a, b"ty"), b"\"Bool\"") {
+            put(&mut out, b" ↔ ");
+        } else {
+            infix(&mut out, &d, m, action, decide)?;
+        }
         term(&mut out, &d, &s, b, next)?;
         if boolean_ne { put(&mut out, b")"); }
     } else if m != START && is_value(&d, op, b"\"Let\"") {
@@ -700,7 +740,7 @@ fn term(out: &mut Buffer, d: &[u8], s: &Scope, node: usize, fuel: usize) -> Opti
         term(&mut out, &d, &s, item(&d, range, 1), next)?;
         put(&mut out, b" → ");
         term(&mut out, &d, &s, item(&d, args, 1), next)?;
-    } else if m >= WORD && is_value(&d, op, b"\"Machine\"") {
+    } else if m >= WORD && m != TEXT_ASSIGN && is_value(&d, op, b"\"Machine\"") {
         let args = sole(&d, k, b"Machine");
         let operation = item(&d, args, 0);
         let ty = item(&d, args, 1);
@@ -940,12 +980,46 @@ fn span_clause(out: &mut Buffer, d: &[u8], name: &[u8], m: usize) -> Option<bool
     Some(true)
 }
 
+fn assignment(out: &mut Buffer, d: &[u8], f: usize) -> Option<bool> uses alloc {
+    let posts = field(&d, f, b"ensures");
+    if !is_value(&d, field(&d, f, b"public"), b"true")
+        || !is_value(&d, field(&d, f, b"ret"), b"\"Bool\"")
+        || !is_value(&d, field(&d, f, b"params"), b"[{\"local\":0,\"mode\":\"RefMut\"},{\"local\":1,\"mode\":\"Ref\"}]")
+        || length(&d, posts)? != 4 { return None; }
+    let s = Scope { mode: TEXT_ASSIGN, writer: d.len(), result_ty: d.len() };
+    put(&mut out, b"def signedPost (before after : MakotoPkg.m_text.T_Text) (input : List Int) (ok : Bool) : Prop :=\n  ");
+    for i in 0usize..4 {
+        let clause = item(&d, posts, i);
+        if !is_value(&d, field(&d, clause, b"origin"), b"\"SpecFile\"") { return None; }
+        if i != 0 { put(&mut out, b" ∧\n  "); }
+        term(&mut out, &d, &s, field(&d, clause, b"prop"), 128)?;
+    }
+    Some(true)
+}
+
+// Lower the one maximum-size literal in the first Core clause. Keep the
+// independent ASCII clause's bound unchanged and translate both terms.
+fn changed_assignment(out: &mut Buffer, d: &[u8], f: usize) -> Option<bool> uses alloc {
+    let clause = item(&d, field(&d, f, b"ensures"), 0);
+    let p = field(&d, clause, b"prop");
+    let q = end(&d, p);
+    if p >= q || q > d.len() { return None; }
+    let changed = replace_unique(&d[p..q], b"\"kind\":{\"Int\":\"65535\"}", b"\"kind\":{\"Int\":\"65534\"}")?;
+    let mut edited = buffer();
+    put(&mut edited, &d[0..p]);
+    put(&mut edited, &changed);
+    put(&mut edited, &d[q..d.len()]);
+    if !edited.ok { return None; }
+    assignment(&mut out, &edited.data, f)
+}
+
 fn generate(out: &mut Buffer, d: &[u8], mode: &[u8]) -> Option<bool>
     uses alloc, env
 {
     let mut arg = [0u8; 32];
     let count = os_arg(3, &mut arg);
-    if equal(&mode, b"start") || equal(&mode, b"seal") {
+    if equal(&mode, b"start") || equal(&mode, b"seal")
+        || equal(&mode, b"assign") || equal(&mode, b"assign-control") {
         let fid = if count == -2 {
             usize::MAX
         } else {
@@ -954,6 +1028,11 @@ fn generate(out: &mut Buffer, d: &[u8], mode: &[u8]) -> Option<bool>
             }
             parse_u64(&arg[0..count as usize])? as usize
         };
+        if equal(&mode, b"assign") || equal(&mode, b"assign-control") {
+            let f = lookup(&d, b"\"text\"", b"\"assign\"", fid)?;
+            if equal(&mode, b"assign-control") { return changed_assignment(&mut out, &d, f); }
+            return assignment(&mut out, &d, f);
+        }
         if equal(&mode, b"start") {
             return encoder(&mut out, &d, START, lookup(&d, b"\"encoder\"", b"\"start\"", fid)?);
         }

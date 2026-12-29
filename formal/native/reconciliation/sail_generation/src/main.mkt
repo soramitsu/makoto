@@ -1,0 +1,235 @@
+// The process host supplies the selected compiler, plugins, solver and
+// their replies. The report is reconstructed from the staged files. Recheck
+// the full input document after execution before publishing generation.json.
+use std::byte_fields::word;
+use std::byte_fields::separated;
+use std::byte_fields::normalize_newlines;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::file_args::path_argument;
+use std::file_tree::files;
+use std::file_snapshot::read;
+use std::file_snapshot::digest;
+use std::fs::write_new;
+use std::json_object::index;
+use std::json_object::get;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::json_order::sorted_ascii;
+use std::json_string::encode_ascii;
+use std::json_text::indented;
+use std::path::join;
+use std::sha256::hex;
+use std::unicode::trim;
+
+fn path(root: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match join(&root,&name) { Ok(p) => Some(p), Err(_) => None, }
+}
+
+fn load(root: &[u8], name: &[u8], limit: usize) -> Option<Vec<u8>> uses fs, alloc {
+    let p = path(&root,&name)?;
+    match read(&p,limit) { Ok(data) => Some(data), Err(_) => None, }
+}
+
+fn publish(root: &[u8], name: &[u8], data: &[u8]) -> Option<()> uses fs, alloc {
+    let p = path(&root,&name)?;
+    match write_new(&p,&data) { Ok(_) => Some(()), Err(_) => None, }
+}
+
+fn hash(file: &[u8]) -> Option<[u8;64]> uses fs, alloc {
+    match digest(&file,u64::MAX) { Ok(d) => Some(d.hash), Err(_) => None, }
+}
+
+fn document(data: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let canonical = sorted_ascii(&data)?;
+    let formatted = indented(&canonical,2)?;
+    concat(&formatted,b"\n")
+}
+
+// A resolved file name can contain whitespace. Read exactly one nul-
+// terminated byte string per executable or plugin in this fixed order.
+fn toolchain(work: &[u8]) -> Option<Vec<u8>> uses fs, alloc {
+    let labels = b"sail z3 sail_plugin_c.cmxs sail_plugin_coq.cmxs sail_plugin_doc.cmxs sail_plugin_latex.cmxs sail_plugin_lean.cmxs sail_plugin_lem.cmxs sail_plugin_ocaml.cmxs sail_plugin_output.cmxs sail_plugin_smt.cmxs sail_plugin_sv.cmxs";
+    let paths = load(&work,b"tools",65536)?;
+    let mut w = writer();
+    put(&mut w,b"{");
+    let mut offset = 0usize;
+    let mut pos = 0usize;
+    while pos < labels.len()
+        decreases labels.len()-pos
+    {
+        let label = word(&labels,pos)?;
+        pos = label.next;
+        let f = separated(&paths,offset,0)?;
+        if f.start == f.end || f.end == f.next { return None; }
+        let sha = hash(&paths[f.start..f.end])?;
+        if offset > 0 { put(&mut w,b","); }
+        offset = f.next;
+        put(&mut w,b"\"");
+        put(&mut w,&labels[label.start..label.end]);
+        put(&mut w,b"\":\"");
+        put(&mut w,&sha);
+        put(&mut w,b"\"");
+    }
+    if offset != paths.len() { return None; }
+    put(&mut w,b"}");
+    finish(w)
+}
+
+fn library(root: &[u8], arm: &[u8], release: &[u8]) -> Option<()> uses fs, alloc {
+    let object = index(&release,0)?;
+    let manifest = index(&release,get(&object,b"library")?)?;
+    let meta = index(&arm,0)?;
+    let includes = array_offsets(&arm,get(&meta,b"direct_includes")?)?;
+    for i in 0usize..includes.len() {
+        if i >= includes.len() { return None; }
+        let name = string(&arm,includes[i])?;
+        let present = get(&manifest,&name)?;
+    }
+    let names = files(&root,512,16)?;
+    if names.len() != manifest.keys.len() || names.len() != 123 { return None; }
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let expected = string(&release,get(&manifest,&names[i])?)?;
+        let file = path(&root,&names[i])?;
+        let actual = hash(&file)?;
+        if !equal(&expected,&actual) { return None; }
+    }
+    Some(())
+}
+
+fn boundary(c: u8) -> bool {
+    !(c == 95 || (c >= 48 && c <= 57) || (c >= 65 && c <= 90) ||
+        (c >= 97 && c <= 122) || c >= 128)
+}
+
+fn versions(work: &[u8]) -> Option<Vec<u8>> uses fs, alloc {
+    let version = load(&work,b"version",65536)?;
+    let solver = load(&work,b"solver",65536)?;
+    let supported = b"Sail 0.19.0";
+    if !starts_with(&version,&supported) || !starts_with(&solver,b"Z3 version ") { return None; }
+    if version.len() > supported.len() && !boundary(version[supported.len()]) { return None; }
+    let v = encode_ascii(&version)?;
+    let s = encode_ascii(&solver)?;
+    let mut w = writer();
+    put(&mut w,b"\"version\":");
+    put(&mut w,&v);
+    put(&mut w,b",\"solver\":");
+    put(&mut w,&s);
+    finish(w)
+}
+
+fn argv(cmd: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut w = writer();
+    put(&mut w,b"[");
+    let mut p = 0usize;
+    while p < cmd.len()
+        decreases cmd.len()-p
+    {
+        let token = word(&cmd,p)?;
+        let arg = encode_ascii(&cmd[token.start..token.end])?;
+        if p > 0 { put(&mut w,b","); }
+        p = token.next;
+        put(&mut w,&arg);
+    }
+    put(&mut w,b"]");
+    finish(w)
+}
+
+// The Python reference inventories give independent identities for the
+// canonical output of each reader. The command pins cover both pass sets.
+fn inputs(work: &[u8], out: &[u8]) -> Option<Vec<u8>> uses fs, alloc {
+    let arm = load(&work,b"arm.json",65536)?;
+    let release = load(&work,b"release.json",65536)?;
+    let cmd = load(&work,b"command",4096)?;
+    let a = hex(&arm);
+    let r = hex(&release);
+    let c = hex(&cmd);
+    if !equal(&a,b"bc3c35b9b594c6306868bfe78fdee108073a10936bbd58124d74e5980535b5ef") ||
+        !equal(&r,b"cd79e987d31cb89ba97a65f14744a1efe8507a0eae39f4362cc82b410be18c8f") ||
+        (!equal(&c,b"edb1a46d8465ec4deda2608b894e8013117d4f99072c51b6577f946ee7aed414") &&
+         !equal(&c,b"faf97c7b5d538ea166eec7be575dd90dd321500b7d608f06894f987ac2b1bd85")) {
+        return None;
+    }
+    let versions_json = versions(&work)?;
+    let tools = toolchain(&work)?;
+    let before = load(&work,b"initial.json",4096)?;
+    if !equal(&tools,&before) { return None; }
+    let lib = path(&out,b"lib")?;
+    library(&lib,&arm,&release)?;
+    let args = argv(&cmd)?;
+    let mut w = writer();
+    put(&mut w,b"{\"arm\":");
+    put(&mut w,&arm);
+    put(&mut w,b",\"release\":");
+    put(&mut w,&release);
+    put(&mut w,b",\"command\":");
+    put(&mut w,&args);
+    put(&mut w,b",\"tools\":");
+    put(&mut w,&tools);
+    put(&mut w,b",");
+    put(&mut w,&versions_json);
+    put(&mut w,b",\"empty_initial_cache\":true}");
+    let raw = finish(w)?;
+    document(&raw)
+}
+
+fn generation(out: &[u8], original: &[u8]) -> Option<Vec<u8>> uses fs, alloc {
+    let existing = load(&out,b"inputs.json",1048576)?;
+    if !equal(&existing,&original) { return None; }
+    let input_hash = hex(&existing);
+    let log_path = path(&out,b"build.log")?;
+    let log = hash(&log_path)?;
+    let model = load(&out,b"arm-v9.4-a/c/armv9.c",536870912)?;
+    if find(&model,b"#include \"sail.h\"",0) == model.len() ||
+        find(&model,b"step_model(",0) == model.len() ||
+        find(&model,b"Branchtypetaken",0) == model.len() { return None; }
+    let output = hex(&model);
+    let mut w = writer();
+    put(&mut w,b"{\"inputs_sha256\":\"");
+    put(&mut w,&input_hash);
+    put(&mut w,b"\",\"build_log_sha256\":\"");
+    put(&mut w,&log);
+    put(&mut w,b"\",\"output_sha256\":\"");
+    put(&mut w,&output);
+    put(&mut w,b"\",\"output_bytes\":");
+    number(&mut w,model.len() as u64);
+    put(&mut w,b"}");
+    let raw = finish(w)?;
+    let report = document(&raw)?;
+    publish(&out,b"generation.json",&report)?;
+    copy(&output)
+}
+
+fn run() -> Option<Vec<u8>> uses fs, env, alloc {
+    let mode = path_argument(1)?;
+    let work = path_argument(2)?;
+    if equal(&mode,b"reply") {
+        let raw = load(&work,b"reply",65536)?;
+        let lines = normalize_newlines(&raw)?;
+        return trim(&lines);
+    }
+    if equal(&mode,b"tools") { return toolchain(&work); }
+    let out = path_argument(3)?;
+    let data = inputs(&work,&out)?;
+    if equal(&mode,b"inputs") {
+        publish(&out,b"inputs.json",&data)?;
+        return copy(b"");
+    }
+    if equal(&mode,b"generation") { return generation(&out,&data); }
+    None
+}
+
+fn main() -> u8 uses env, alloc, fs, io {
+    match run() {
+        Some(reply) => { print_bytes(&reply); 0 },
+        None => { eprint_bytes(b"invalid or changed Sail build inputs, output or report\n"); 1 },
+    }
+}

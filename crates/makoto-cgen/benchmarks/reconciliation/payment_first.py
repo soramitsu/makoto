@@ -8,6 +8,7 @@ from tempfile import TemporaryDirectory
 
 import valid_first
 import valid_first_rust as matched
+from core_binding import encoded, run_checker
 
 SOURCES = {
     **valid_first.SOURCES,
@@ -54,20 +55,15 @@ def prepare(base, dest):
 def compare(first, repeat, build=BUILD, *, exclude=()):
     seen = set()
     reports = [matched.replay(root, build, seen=seen) for root in (first, repeat)]
-    matched.require(seen.isdisjoint(exclude), "reused reference timings")
+    # Compare the complete ordered paired clocks, including the slow samples.
+    clocks = encoded([list(seen), list(exclude)])
+    counts = json.loads(run_checker("reconciliation/payment_links", ["blocks"], [clocks]))
     runs = [r for report in reports for r in report["runs"].values()]
     names = list(runs[0]["tests"])
-    matched.require(len(seen) == 36 and all(list(r["tests"]) == names for r in runs),
+    matched.require(all(list(r["tests"]) == names for r in runs),
                     "incomplete matched comparison")
-    # Use the already validated paired clocks, including every slow sample.
-    # This is the same delay diagnostic as paired_stats._stats.
-    pairs = sum(map(len, seen))
-    delayed = sum(mw > 2 * mc or rw > 2 * rc
-                  for block in seen for mw, rw, mc, rc in block)
     return {
-        "unique_blocks": len(seen),
-        "pairs": pairs,
-        "over_twice_cpu": delayed,
+        **counts,
         "wall_passes": sum(report["wall_passes"] for report in reports),
         "workloads": {k: matched.valid.ranges([r["tests"][k] for r in runs]) for k in names},
         "archives": reports,

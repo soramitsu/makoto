@@ -17,6 +17,10 @@ sample() {
         boxmixed) source_file=HostBox.mkt;;
         mixedreserve) source_file=HostReserve.mkt;;
         heapchecks) source_file=HostHeap.mkt;;
+        callchain) source_file=HostHeapChain.mkt;;
+        vchain) source_file=HostHeapVecPackage.mkt;;
+        contractbox) source_file=HostHeapPost.mkt;;
+        sharedheap) source_file=SharedHeap.mkt;;
         *) die "unknown service sample $1";;
     esac
     mkdir -p "$folder/src"

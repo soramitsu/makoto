@@ -1,0 +1,82 @@
+use std::bytes::equal;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::same_encoded;
+
+fn matches(d: &[u8], p: usize, key: &[u8], wanted: &[u8]) -> bool uses alloc {
+    match string(&d,field(&d,p,&key)) { Some(actual) => equal(&actual,&wanted), None => false, }
+}
+
+fn identity(d: &[u8], p: usize, id: &[u8], goal: &[u8], base: &[u8]) -> bool uses alloc {
+    matches(&d,p,b"id",&id) && matches(&d,p,b"base",&base) && matches(&d,p,b"goal",&goal)
+        && matches(&d,p,b"profile",b"makoto-linear/3")
+}
+
+fn obligation(doc: &[u8], inv: &[u8], id: &[u8], statement: &[u8], bounds: bool) -> Option<usize> uses alloc {
+    let expected = if bounds { 2usize } else { 1usize };
+    let sites = array_offsets(&doc,field(&doc,0,b"obligations"))?;
+    let rows = array_offsets(&inv,field(&inv,0,b"statements"))?;
+    if sites.len() != expected || rows.len() != expected { return None; }
+    let mut selected = doc.len();
+    for i in 0usize..sites.len() {
+        if i >= sites.len() || i >= rows.len() { return None; }
+        let site = sites[i];
+        if matches(&doc,site,b"id",&id) {
+            let row = rows[i];
+            let name = string(&inv,item(&inv,row,0))?;
+            let text = string(&inv,item(&inv,row,1))?;
+            if selected != doc.len() || count(&inv,row)? != 2 || !equal(&id,&name) || !equal(&statement,&text)
+                || !matches(&doc,site,b"status",b"proved") { return None; }
+            selected = site;
+        }
+    }
+    if selected >= doc.len() { return None; }
+    Some(selected)
+}
+
+pub fn check(d: &[u8], archive: &[u8], inventory: &[u8], data: &[u8], bounds: bool) -> Option<Input> {
+    let cert = std::json_object::checked(&data)?;
+    let id = string(&d,field(&d,0,b"id"))?;
+    let text = string(&d,field(&d,0,b"statement"))?;
+    let defs = string(&d,field(&d,0,b"definitions"))?;
+    if !matches(&inventory,0,b"definitions",&defs) { return None; }
+    let site = obligation(&archive,&inventory,&id,&text,bounds)?;
+    let digest = std::makoto_digest::v1(b"evidence",&data)?;
+    if !matches(&archive,site,b"evidence",&digest) { return None; }
+    let goal = string(&archive,field(&archive,site,b"goal"))?;
+    let base = string(&archive,field(&archive,0,b"base"))?;
+    let expected = field(&d,0,b"expected");
+    if count(&d,expected)? != 4 || count(&cert,0)? != 6 || !matches(&d,0,b"digest",&goal)
+        || !identity(&d,expected,&id,&goal,&base) || !identity(&cert,0,&id,&goal,&base) { return None; }
+    let method = if bounds { b"bounds" } else { b"direct" };
+    if !matches(&d,0,b"selector",&method) || !matches(&cert,0,b"translation",&method) { return None; }
+    if bounds && !is_value(&d,field(&d,0,b"branches"),b"[[[\"-1\"]]]") { return None; }
+    let weights = field(&cert,0,b"weights");
+    let stop = std::json::end(&cert,weights);
+    if weights >= stop || stop > cert.len() || !same_encoded(&cert,weights,&d,field(&d,0,b"weights")) { return None; }
+    let rendered = std::json_text::spaced(&cert[weights..stop])?;
+    Some(Input { name:std::json_string::encode_ascii(&id)?, base:signed::digest(&base)?, goal:signed::digest(&goal)?,
+        weights:rendered, bytes:signed::array(&data)? })
+}
+
+pub fn calls(d: &[u8], directory: &[u8]) -> Option<()> {
+    if directory.len() == 0 { return None; }
+    let observed = array_offsets(&d,field(&d,0,b"calls"))?;
+    if observed.len() == 0 || count(&d,field(&d,0,b"branches"))? != observed.len()
+        || count(&d,field(&d,0,b"weights"))? != observed.len() { return None; }
+    for i in 0usize..observed.len() {
+        if i >= observed.len() { return None; }
+        let k = std::decimal::digits(i as u64)?;
+        let name = std::bytes::concat(b"call-",&k)?;
+        let path = match std::path::join(&directory,&name) { Ok(p) => p, Err(_) => { return None; }, };
+        let raw = match std::fs::read(&path,16777216) { Ok(data) => data, Err(_) => { return None; }, };
+        let request = std::byte_fields::line(&raw,0)?;
+        let expected = std::json_order::sorted_utf8(&raw[request.start..request.end])?;
+        if !is_value(&d,observed[i],&expected) { return None; }
+    }
+    Some(())
+}

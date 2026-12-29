@@ -1,0 +1,91 @@
+use std::bytes::equal;
+use std::bytes::copy;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::template::render_one;
+use std::template::render_two;
+
+fn used(graph: &ports::Graph, selected: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if graph.roots.len() == 0 || graph.roots.len()-1 != selected.len() { return None; }
+    let mut mask = std::bytes::repeat(0,graph.nodes.len())?;
+    for i in 0usize..graph.roots.len() {
+        if i >= graph.roots.len() { return None; }
+        if i >= selected.len() || selected[i] != 0 {
+            let root = graph.roots[i];
+            if root >= mask.len() { return None; }
+            mask[root] = 1;
+        }
+    }
+    for i in 0usize..graph.nodes.len() {
+        if i >= graph.nodes.len() { return None; }
+        let j = graph.nodes.len()-1-i;
+        if j >= graph.nodes.len() || j >= mask.len() { return None; }
+        if mask[j] != 0 && !equal(&graph.nodes[j].op,b"constant") && !equal(&graph.nodes[j].op,b"atom") {
+            let left = graph.nodes[j].left;
+            if left >= j || left >= mask.len() { return None; }
+            mask[left] = 1;
+            if !equal(&graph.nodes[j].op,b"not") {
+                let right = graph.nodes[j].right;
+                if right >= j || right >= mask.len() { return None; }
+                mask[right] = 1;
+            }
+        }
+    }
+    Some(mask)
+}
+
+fn combine(a: &Expr, b: &Expr, form: &[u8], value: &[u8]) -> Option<Expr> uses alloc {
+    Some(Expr { form:render_two(&form,&a.form,&b.form)?, value:render_two(&value,&a.value,&b.value)? })
+}
+
+fn expression(d: &[u8], n: &ports::Node, index: usize, prior: &[Expr], columns: &[Vec<u8>]) -> Option<Expr> uses alloc {
+    if equal(&n.op,b"constant") {
+        if n.value { return Some(Expr { form:copy(b"(.literal true)")?, value:copy(b"True")? }); }
+        return Some(Expr { form:copy(b"(.literal false)")?, value:copy(b"False")? });
+    }
+    if equal(&n.op,b"atom") {
+        let id = std::decimal::digits(index as u64)?;
+        return Some(Expr { form:render_one(b"(.atom @0@)",&id)?, value:source_form::row(&d,n.row,&columns)? });
+    }
+    let a = n.left;
+    let b = n.right;
+    if a >= prior.len() { return None; }
+    if equal(&n.op,b"not") {
+        return Some(Expr { form:render_one(b"(.neg @0@)",&prior[a].form)?, value:render_one(b"(\xc2\xac@0@)",&prior[a].value)? });
+    }
+    if b >= prior.len() { return None; }
+    if equal(&n.op,b"and") { return combine(&prior[a],&prior[b],b"(.both @0@ @1@)",b"(@0@ \xe2\x88\xa7 @1@)"); }
+    if equal(&n.op,b"or") { return combine(&prior[a],&prior[b],b"(.either @0@ @1@)",b"(@0@ \xe2\x88\xa8 @1@)"); }
+    if equal(&n.op,b"iff") { return combine(&prior[a],&prior[b],b"(.equiv @0@ @1@)",b"(@0@ \xe2\x86\x94 @1@)"); }
+    None
+}
+
+pub fn build(d: &[u8], graph: &ports::Graph, selected: &[u8], columns: &[Vec<u8>]) -> Option<Model> {
+    if graph.roots.len() == 0 { return None; }
+    let mask = used(&graph,&selected)?;
+    let mut nodes: Vec<Expr> = vec_new();
+    let mut model = writer();
+    let mut atoms = false;
+    put(&mut model,b"fun");
+    for i in 0usize..graph.nodes.len() {
+        if i >= graph.nodes.len() || i >= mask.len() { return None; }
+        let expr = if mask[i] == 0 { Expr { form:vec_new(), value:vec_new() } }
+            else { expression(&d,&graph.nodes[i],i,&nodes,&columns)? };
+        if mask[i] != 0 && equal(&graph.nodes[i].op,b"atom") {
+            put(&mut model,b"\n    | ");
+            number(&mut model,i as u64);
+            put(&mut model,b" => ");
+            put(&mut model,&expr.value);
+            atoms = true;
+        }
+        let room = vec_try_reserve(&mut nodes,1);
+        if !room { return None; }
+        vec_push(&mut nodes,expr);
+    }
+    if atoms { put(&mut model,b"\n    | _ => False"); } else { put(&mut model,b" _ => False"); }
+    let valuation = finish(model)?;
+    if valuation.len() == 0 { return None; }
+    Some(Model { nodes:nodes, valuation:valuation })
+}

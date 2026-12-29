@@ -123,9 +123,13 @@ claim binder-free 1 "∀$wide,\n  x1024 = x1024"
 claim binder-false 1 "∀$wide,\n  x1023 = x0"
 claim binder-collision 1 "∀$wide (x0 : Int),\n  x0 = x0"
 
-# A full archive is readable but fails as an individual statement.
+# A statement archive can cross the former 128 MiB limit. A full
+# 192 MiB archive is readable but fails as an individual statement.
 # One extra byte must fail at the reader, before any parsing.
 dd if=/dev/zero of="$tmp/input" bs=1048576 count=128 2>/dev/null
+printf x >> "$tmp/input"
+expect archive-past-old-limit 1
+dd if=/dev/zero of="$tmp/input" bs=1048576 count=192 2>/dev/null
 expect archive-byte-limit 1
 printf x >> "$tmp/input"
 expect archive-too-large 2

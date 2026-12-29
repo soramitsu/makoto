@@ -1,0 +1,151 @@
+mod slots;
+use slots::data;
+use slots::transfers;
+use slots::controls;
+use slots::reviewed;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::occurrences;
+use std::file_args::read_argument;
+use std::json_text::compact;
+use std::source_tokens::unique_block;
+use std::source_tokens::find_sequence;
+use std::source_tokens::next;
+use std::source_tokens::same;
+use std::source_text::replace_all;
+use std::source_text::replace_unique;
+use std::template::render;
+use std::template::render_one;
+use std::template::render_two;
+
+struct Paths {
+    div: Vec<u8>,
+    bound: Vec<u8>,
+    shift: Vec<u8>,
+    mask: Vec<u8>,
+}
+
+fn arg(index: usize) -> Option<Vec<u8>> uses env,alloc {
+    let mut data = [0u8;4096];
+    let n = os_arg(index,&mut data);
+    if n <= 0 { return None; }
+    copy(&data[0..n as usize])
+}
+
+fn after(text: &[u8], marker: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let prefix = find_sequence(&text,&marker,0)?;
+    let token = next(&text,prefix.end)?;
+    copy(&text[token.start..token.end])
+}
+
+fn division(arith: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let candidate = unique_block(&arith,b"BinOp::Div | BinOp::Rem => {")?;
+    let arm = copy(&arith[candidate.start..candidate.end])?;
+    let op = after(&arm,b"Ok(if op == BinOp::Div { a")?;
+    let expected = render_one(b"BinOp::Div | BinOp::Rem => {
+        if b == 0 || (t.signed() && a == t.min() && b == -1) {
+            return Err(FaultClass::DivZero);
+        }
+        Ok(if op == BinOp::Div { a @0@ b } else { a % b })
+    }",&op)?;
+    if !same(&arm,&expected) { return None; }
+    if equal(&op,b"/") { return copy(b"Int.tdiv"); }
+    if equal(&op,b"%") { return copy(b"Int.tmod"); }
+    None
+}
+
+fn masking(arith: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let op = after(&arith,b"BinOp::BitAnd => Ok(from_bits(t,bits_of(t,a)")?;
+    let expected = render_one(b"BinOp::BitAnd => Ok(from_bits(t,bits_of(t,a) @0@ bits_of(t,b))),",&op)?;
+    let arm = find_sequence(&arith,&expected,0)?;
+    match find_sequence(&arith,b"BinOp::BitAnd",arm.end) {
+        Some(_) => { return None; },
+        None => {},
+    }
+    if equal(&op,b"&") { return copy(b"&&&"); }
+    if equal(&op,b"|") { return copy(b"|||"); }
+    if equal(&op,b"^") { return copy(b"^^^"); }
+    None
+}
+
+fn paths(value: &[u8]) -> Option<Paths> uses alloc {
+    let method = unique_block(&value,b"pub fn arith(op: BinOp, t: IntTy, a: i128, b: i128) -> Result<i128, FaultClass> {")?;
+    let arith = copy(&value[method.start..method.end])?;
+    let candidate = unique_block(&arith,b"BinOp::Shr => {")?;
+    let arm = copy(&arith[candidate.start..candidate.end])?;
+    let limit = after(&arm,b"if b < 0 || b")?;
+    let bound = if equal(&limit,b">=") { copy(b"≥")? } else if equal(&limit,b">") { copy(b">")? } else { return None; };
+    let right = match find_sequence(&arm,b"Ok(a >> b)",0) { Some(_) => true, None => false, };
+    let op = if right { copy(b">>")? } else { copy(b"<<")? };
+    let expected = render_two(b"BinOp::Shr => {
+        if b < 0 || b @0@ t.bits() as i128 { return Err(FaultClass::Shift); }
+        Ok(a @1@ b)
+    }",&limit,&op)?;
+    if !same(&arm,&expected) { return None; }
+    let shift = if right { copy(b">>>")? } else { copy(b"<<<")? };
+    Some(Paths { div: division(&arith)?, bound: bound, shift: shift, mask: masking(&arith)? })
+}
+
+// The aggregate and scalar arms in exec.rs are reviewed as text with
+// whitespace changes only. Match their tokens and reject interposed
+// comments, even though the separate slot reader permits line comments.
+fn aggregate(machine: &[u8], guards: &[u8], marker: &[u8]) -> Option<()> {
+    let part = unique_block(&machine,&marker)?;
+    if occurrences(&machine[part.start..part.end],b"//") != 0 { return None; }
+    reviewed(&machine,&guards,&marker)
+}
+
+fn dispatch(machine: &[u8], pattern: &[u8]) -> Option<()> {
+    let part = find_sequence(&machine,&pattern,0)?;
+    if occurrences(&machine[part.start..part.end],b"//") != 0 { return None; }
+    Some(())
+}
+
+fn operations(value: &[u8], types: &[u8], machine: &[u8], guards: &[u8]) -> Option<()> {
+    reviewed(&types,&guards,b"pub fn is_big(&self) -> bool {")?;
+    reviewed(&value,&guards,b"fn bits_of(t: IntTy, v: i128) -> u128 {")?;
+    reviewed(&value,&guards,b"fn from_bits(t: IntTy, b: u128) -> i128 {")?;
+    reviewed(&types,&guards,b"pub fn wrap(self, v: i128) -> i128 {")?;
+    aggregate(&machine,&guards,b"Rvalue::Array(xs) => {")?;
+    aggregate(&machine,&guards,b"Rvalue::Repeat { elem, len } => {")?;
+    dispatch(&machine,b"Rvalue::Load(pl) => Self::read_place(fr,pl),")?;
+    dispatch(&machine,b"Rvalue::Len(pl) => Ok(Value::Int(Self::array_len(fr,pl)? as i128, IntTy::Usize)),")?;
+    dispatch(&machine,b"UnOp::Not => match v { Value::Bool(b) => Ok(Value::Bool(!b)), _ => internal(\"`!` of a non-bool\"), },")?;
+    Some(())
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs {
+    let mode = arg(1)?;
+    let value = read_argument(2,16777216)?;
+    let machine = read_argument(3,16777216)?;
+    let dir = arg(4)?;
+    transfers(&dir,&value,&machine)?;
+    if equal(&mode,b"slots") { return Some(vec_new()); }
+    let types = read_argument(5,16777216)?;
+    let guards = data(&dir,b"runtime_rvalues/operations.rs.in")?;
+    operations(&value,&types,&machine,&guards)?;
+    let normal = paths(&value)?;
+    if equal(&mode,b"projection") {
+        let fields = [copy(&normal.div)?,copy(&normal.bound)?,copy(&normal.shift)?,copy(&normal.mask)?];
+        return render(b"@0@\n@1@\n@2@\n@3@\n",&fields);
+    }
+    if !equal(&mode,b"source") { return None; }
+    let changed = replace_all(&value,b"Ok(a >> b)",b"Ok(a << b)")?;
+    let wrong = paths(&changed)?;
+    if equal(&normal.shift,&wrong.shift) { return None; }
+    let raw = data(&dir,b"runtime_rvalues/mutations.json")?;
+    let edits = compact(&raw)?;
+    controls(&dir,&value,&machine,&edits)?;
+    let carrier = replace_unique(&types,b"matches!(self, Ty::BigInt | Ty::BigUint)",b"matches!(self, Ty::BigInt | Ty::BigUint | Ty::Int(_))")?;
+    match operations(&value,&carrier,&machine,&guards) { Some(_) => { return None; }, None => {}, }
+    let lean = data(&dir,b"runtime_rvalues/source.lean.in")?;
+    let fields = [copy(&normal.div)?,copy(&normal.bound)?,copy(&normal.shift)?,copy(&wrong.shift)?,copy(&normal.mask)?];
+    render(&lean,&fields)
+}
+
+fn main() -> u8 uses env,alloc,fs,io {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"changed runtime slot, arithmetic or carrier path\n"); 1 },
+    }
+}

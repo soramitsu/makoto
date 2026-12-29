@@ -1,0 +1,134 @@
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::json::field;
+use std::json::item;
+use std::json_value::unsigned;
+use std::json_value::boolean;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+
+fn push(v: &mut Vec<usize>, n: usize) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut v,1);
+    if !room { return None; }
+    vec_push(&mut v,n);
+    Some(())
+}
+
+fn scan(d: &[u8], root: usize, out: &mut Vec<usize>, fuel: usize) -> Option<()> uses alloc decreases fuel {
+    if fuel == 0 || root >= d.len() { return None; }
+    if d[root] == 91 {
+        let xs = array_offsets(&d,root)?;
+        for i in 0usize..xs.len() {
+            if i >= xs.len() { return None; }
+            scan(&d,xs[i],&mut out,fuel-1)?;
+        }
+    } else if d[root] == 123 {
+        if field(&d,root,b"kind") < d.len() && field(&d,root,b"ty") < d.len() {
+            push(&mut out,root)?;
+        }
+        let pairs = member_offsets(&d,root)?;
+        for i in 0usize..pairs.len() {
+            if i >= pairs.len() { return None; }
+            if !std::json::is_value(&d,pairs[i].key,b"\"span\"") {
+                scan(&d,pairs[i].value,&mut out,fuel-1)?;
+            }
+        }
+    }
+    Some(())
+}
+
+pub fn expressions(d: &[u8], root: usize) -> Option<Vec<usize>> {
+    if root >= d.len() { return None; }
+    let mut out: Vec<usize> = vec_new();
+    scan(&d,root,&mut out,513)?;
+    Some(out)
+}
+
+pub fn select(d: &[u8], t: &Table, name: &[u8]) -> Option<usize> {
+    let mut found = t.functions.len();
+    for i in 0usize..t.functions.len() {
+        if i >= t.functions.len() { return None; }
+        let actual = types::spec_name(&d,t.functions[i])?;
+        if equal(&name,&actual) {
+            if found != t.functions.len() { return None; }
+            found = i;
+        }
+    }
+    if found >= t.functions.len() { return None; }
+    Some(found)
+}
+
+fn names(defs: &[u8]) -> Option<Vec<Vec<u8>>> uses alloc {
+    let mut out: Vec<Vec<u8>> = vec_new();
+    let mut p = 0usize;
+    while p < defs.len()
+        decreases defs.len()-p
+    {
+        let end = find(&defs,b"\n",p);
+        if end < p || end > defs.len() { return None; }
+        let line = copy(&defs[p..end])?;
+        if starts_with(&line,b"def m_") {
+            let m = std::byte_fields::identifier(&line,6)?;
+            if m.start == 6 && m.end <= line.len() && starts_with(&line[m.end..line.len()],b".sf_") {
+                if line.len()-m.end <= 4 { return None; }
+                let n = std::byte_fields::identifier(&line,m.end+4)?;
+                if n.start != m.end+4 || n.end > line.len() || n.end < 4 { return None; }
+                let name = copy(&line[4..n.end])?;
+                let room = vec_try_reserve(&mut out,1);
+                if !room { return None; }
+                vec_push(&mut out,name);
+            }
+        }
+        if end == defs.len() { break; }
+        p = end+1;
+    }
+    Some(out)
+}
+
+pub fn complete(d: &[u8], t: &Table, defs: &[u8]) -> bool {
+    if t.functions.len() > defs.len() { return false; }
+    let emitted = match names(&defs) { Some(v) => v, None => { return false; }, };
+    if emitted.len() != t.functions.len() { return false; }
+    for i in 0usize..emitted.len() {
+        if i >= emitted.len() { return false; }
+        for j in 0usize..i {
+            if i >= emitted.len() || j >= emitted.len() || equal(&emitted[i],&emitted[j]) { return false; }
+        }
+        if i >= emitted.len() { return false; }
+        match select(&d,&t,&emitted[i]) { Some(_) => {}, None => { return false; }, }
+    }
+    true
+}
+
+pub fn dependencies(d: &[u8], t: &Table) -> Option<usize> {
+    let mut edges: Vec<[usize;2]> = vec_new();
+    let mut roots: Vec<usize> = vec_new();
+    for i in 0usize..t.functions.len() {
+        if i >= t.functions.len() { return None; }
+        let f = t.functions[i];
+        if boolean(&d,field(&d,f,b"recursive"))? { push(&mut roots,i)?; }
+        let parts = [field(&d,f,b"requires"),field(&d,f,b"body"),field(&d,f,b"decreases")];
+        for j in 0usize..3usize {
+            let nodes = expressions(&d,parts[j])?;
+            for k in 0usize..nodes.len() {
+                if k >= nodes.len() { return None; }
+                let call = field(&d,field(&d,nodes[k],b"kind"),b"Call");
+                if call < d.len() {
+                    let callee = unsigned(&d,item(&d,call,0))? as usize;
+                    if callee >= t.functions.len() { return None; }
+                    if callee != i {
+                        let room = vec_try_reserve(&mut edges,1);
+                        if !room { return None; }
+                        vec_push(&mut edges,[i,callee]);
+                    }
+                }
+            }
+        }
+    }
+    let order = std::graph::topological(t.functions.len(),&edges)?;
+    let reached = std::graph::preorder(t.functions.len(),&edges,&roots)?;
+    if reached.len() < roots.len() || reached.len() > t.functions.len() { return None; }
+    Some(reached.len()-roots.len())
+}

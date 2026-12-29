@@ -577,11 +577,12 @@ fn arg(mode: &[u8]) -> bool uses env {
 fn run(err: &mut Writer) -> Option<Vec<u8>> uses env,fs,alloc {
     let d = read_argument(2,131072)?;
     let t = declarations(&d)?;
-    if arg(b"select") {
+    if arg(b"select") || arg(b"machine") {
         let ast = read_argument(3,33554432)?;
         let names = read_argument(4,131072)?;
         let constants = read_argument(5,1024)?;
         let answer = select(&t,&d,&ast,&names,&constants,&mut err);
+        if arg(b"machine") { let selected = answer?; return machine(&t,&d,&ast,&selected); }
         return answer;
     }
     let name = read_argument(3,1048576)?;
@@ -609,4 +610,88 @@ fn main() -> u8 uses env,fs,alloc,io {
             1
         },
     }
+}
+
+// Pass the original selected Clang declarations, in order, to the
+// independent C evaluator. The selection and the evaluator both use the
+// reviewed ABI. Precompute the same layout queries as the scalar CLI.
+fn tree(ast: &[u8], selected: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let nodes = array_offsets(&ast,0)?;
+    let wanted = array_offsets(&selected,item(&selected,0,0))?;
+    let mut w = writer();
+    put(&mut w,b"[");
+    let mut next = 0usize;
+    for i in 0usize..wanted.len() {
+        if i >= wanted.len() { return None; }
+        let index = std::json_value::unsigned(&selected,wanted[i])? as usize;
+        if index < next || index >= nodes.len() { return None; }
+        if i > 0 { put(&mut w,b","); }
+        std::byte_writer::put_json(&mut w,&ast,nodes[index])?;
+        next = index+1;
+    }
+    put(&mut w,b"]");
+    finish(w)
+}
+
+fn layouts(t: &Table, d: &[u8], source: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut keys = std::byte_pool::pool();
+    let mut p = 0usize;
+    while p < source.len()
+        decreases source.len()-p
+    {
+        let i = find(&source,b"\"qualType\":",p);
+        if i == source.len() { break; }
+        if i < p || i >= source.len() || source.len()-i < 11 { return None; }
+        let name = string(&source,i+11)?;
+        let id = std::byte_pool::intern(&mut keys,&name)?;
+        let star = find_last(&name,b"*");
+        if star < name.len() {
+            let mut stop = star;
+            while stop > 0
+                invariant stop <= name.len()
+                decreases stop
+            {
+                if name[stop-1] != 32 { break; }
+                stop -= 1;
+            }
+            let base = std::byte_pool::intern(&mut keys,&name[0..stop])?;
+        }
+        p = i+11;
+    }
+    let mut out = writer();
+    put(&mut out,b"{");
+    let mut comma = false;
+    for i in 0usize..std::byte_pool::size(&keys) {
+        let key = std::byte_pool::entry(&keys,i)?;
+        let mut err = writer();
+        // Function types and void have no object size. An access through
+        // an unresolved type is an error at the point of evaluation.
+        let answer = query(&t,&d,&key,&mut err);
+        match answer {
+            Some(details) => {
+                if comma { put(&mut out,b","); }
+                let quoted = encode(&key)?;
+                put(&mut out,&quoted);
+                put(&mut out,b":");
+                put(&mut out,&details);
+                comma = true;
+            },
+            None => {
+                let reason = finish(err)?;
+                if !starts_with(&reason,b"unsupported table object type") { return None; }
+            },
+        }
+    }
+    put(&mut out,b"}");
+    finish(out)
+}
+
+fn machine(t: &Table, d: &[u8], ast: &[u8], selected: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let source = tree(&ast,&selected)?;
+    let types = layouts(&t,&d,&source)?;
+    match std::fs::write_new(b"tree.json",&source) { Ok(_) => {}, Err(_) => { return None; }, }
+    match std::fs::write_new(b"types.json",&types) { Ok(_) => {}, Err(_) => { return None; }, }
+    let mut counts = writer();
+    std::byte_writer::put_json(&mut counts,&selected,item(&selected,0,1))?;
+    finish(counts)
 }

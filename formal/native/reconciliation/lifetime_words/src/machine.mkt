@@ -1,0 +1,569 @@
+// Replay with the lazy slot already resolved. Each mask describes a
+// synthetic entry state. No imported code or retained executable is run.
+use std::bit_fields::relative;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::json::item;
+use std::json::field;
+use std::json::is_value;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+
+const STACK: u64 = 0x1fffff000;
+const EXTERNAL: u64 = 0x700004000;
+
+#[derive(Copy)]
+struct Site {
+    index: u64,
+    pc: u64,
+    link: u64,
+    scratch: bool,
+    words: [u64;2],
+}
+
+#[derive(Copy)]
+struct Program {
+    entry: u64,
+    body: [u64;41],
+    sites: [Site;4],
+    blocks: [usize;8],
+    stub: u64,
+    slot: u64,
+    free: [u64;3],
+}
+
+fn words(data: &[u8], pos: usize, dst: &mut [u64]) -> Option<()> uses alloc {
+    let rows = array_offsets(&data,field(&data,pos,b"words"))?;
+    if rows.len() != dst.len() { return None; }
+    for i in 0usize..rows.len() {
+        if i >= rows.len() || i >= dst.len() { return None; }
+        let word = unsigned(&data,rows[i])?;
+        if word > 0xffffffff { return None; }
+        dst[i] = word;
+    }
+    Some(())
+}
+
+fn program(data: &[u8]) -> Option<Program> uses alloc {
+    let entry = unsigned(&data,field(&data,0,b"entry"))?;
+    let mut body = [0u64;41];
+    words(&data,0,&mut body)?;
+    let import = field(&data,0,b"free");
+    let stub = unsigned(&data,field(&data,import,b"start"))?;
+    let slot = unsigned(&data,field(&data,import,b"slot"))?;
+    let mut free = [0u64;3];
+    words(&data,import,&mut free)?;
+    let calls = array_offsets(&data,field(&data,0,b"sites"))?;
+    let columns = array_offsets(&data,field(&data,0,b"blocks"))?;
+    if calls.len() != 4 || columns.len() != 8 { return None; }
+    let mut sites = [Site { index:0, pc:0, link:0, scratch:false, words:[0,0] };4];
+    for i in 0usize..4usize {
+        if i >= calls.len() { return None; }
+        let pos = calls[i];
+        let pc = unsigned(&data,field(&data,pos,b"pc"))?;
+        let link = unsigned(&data,field(&data,pos,b"link"))?;
+        let index = unsigned(&data,field(&data,pos,b"index"))?;
+        let scratch = is_value(&data,field(&data,pos,b"function"),b"\"scratch\"");
+        let mut pair = [0u64;2];
+        words(&data,pos,&mut pair)?;
+        sites[i] = Site { index:index, pc:pc, link:link, scratch:scratch, words:pair };
+    }
+    let mut blocks = [0usize;8];
+    for i in 0usize..8usize {
+        if i >= columns.len() { return None; }
+        let address = unsigned(&data,field(&data,columns[i],b"site"))?;
+        if address >= 41 { return None; }
+        blocks[i] = address as usize;
+    }
+    Some(Program { entry:entry, body:body, sites:sites, blocks:blocks, stub:stub, slot:slot, free:free })
+}
+
+#[derive(Copy)]
+enum Fault {
+    Pc, Slot, Header, Save, Register, Unwritten, Repeated, Target, Extra, Order, Site,
+    Stack, Link, Tail, Frame, Opcode, Return, Missing, Reads, Bank, Incomplete, Unvisited,
+}
+
+fn message(fault: Fault) -> Option<Vec<u8>> uses alloc {
+    match fault {
+        Fault::Pc => copy(b"unexpected release PC"),
+        Fault::Slot => copy(b"wrong lazy slot"),
+        Fault::Header => copy(b"header address"),
+        Fault::Save => copy(b"save address"),
+        Fault::Register => copy(b"invalid save register"),
+        Fault::Unwritten => copy(b"read before save"),
+        Fault::Repeated => copy(b"repeated spill"),
+        Fault::Target => copy(b"wrong external target"),
+        Fault::Extra => copy(b"extra release"),
+        Fault::Order => copy(b"release order or pointer"),
+        Fault::Site => copy(b"release site"),
+        Fault::Stack => copy(b"external SP"),
+        Fault::Link => copy(b"external link"),
+        Fault::Tail => copy(b"tail bank"),
+        Fault::Frame => copy(b"live frame"),
+        Fault::Opcode => copy(b"unsupported release opcode"),
+        Fault::Return => copy(b"missing release return"),
+        Fault::Missing => copy(b"missing release"),
+        Fault::Reads => copy(b"header read trace"),
+        Fault::Bank => copy(b"restored bank"),
+        Fault::Incomplete => copy(b"incomplete release masks"),
+        Fault::Unvisited => copy(b"incomplete release coverage"),
+    }
+}
+
+struct Entry {
+    start: u64,
+    stop: u64,
+    body: u64,
+    stub: u64,
+    slot: u64,
+    sp: u64,
+    headers: u64,
+    seed: u64,
+    bank: [u64;32],
+    // The caller's frame is immutable. Only the eight header triples can
+    // be read. All paired stores are restricted to the separate save area.
+    memory: [u64;24],
+    owners: [usize;8],
+    pointers: [u64;8],
+    live: usize,
+    expected: [u64;16],
+    loads: usize,
+}
+
+fn salt(seed: u64, i: u64) -> u64 {
+    (seed +% i) *% 0x9e3779b97f4a7c15
+}
+
+fn entry(p: &Program, site: Site, mask: u64) -> Result<Entry,Fault> {
+    if mask > 255 || site.index > 65535 { return Err(Fault::Pc); }
+    let slide = (mask*3+site.index)*0x4000;
+    if p.entry > u64::MAX-slide || p.stub > u64::MAX-slide || p.slot > u64::MAX-slide ||
+       site.pc < 4 || site.pc > u64::MAX-slide || site.link > u64::MAX-slide { return Err(Fault::Pc); }
+    let body = p.entry+slide;
+    let stub = p.stub+slide;
+    let slot = p.slot+slide;
+    let start = site.pc-4+slide;
+    let stop = site.link+slide;
+    let sp = STACK-16*mask;
+    let headers = sp + if site.scratch { 8u64 } else { 224u64 };
+    let seed = mask+site.index*256;
+    let mut memory = [0u64;24];
+    let mut expected = [0u64;16];
+    let mut loads = 0usize;
+    let mut live = 0usize;
+    let mut owners = [0usize;8];
+    let mut pointers = [0u64;8];
+    let capacity = [1u64,65535,3,257];
+    for c in 0usize..8usize {
+        if c >= 8 || loads >= 16 || live >= 8 { return Err(Fault::Incomplete); }
+        let i = c as u64;
+        let address = headers + 24*i;
+        expected[loads] = address;
+        loads += 1;
+        let mut cap = 0u64;
+        let mut ptr = if c == 0 || c == 7 { 1u64 } else { 8u64 };
+        if ((mask >> (c as u32)) & 1) != 0 {
+            // Distinct one-MiB windows for live allocations. Only dangling
+            // pointers are allowed to coincide.
+            let choice = ((i+site.index)%4) as usize;
+            if choice >= 4 || loads >= 16 { return Err(Fault::Incomplete); }
+            cap = capacity[choice];
+            ptr = 0x102000000 + ((5*i+mask)%8)*0x100000;
+            owners[live] = c;
+            pointers[live] = ptr;
+            live += 1;
+            expected[loads] = address+8;
+            loads += 1;
+        }
+        let kind = (mask+i)%3;
+        memory[3*c] = cap;
+        memory[3*c+1] = ptr;
+        memory[3*c+2] = if kind == 0 { 0u64 } else { if kind == 1 { cap } else { cap/2 } };
+    }
+    let mut bank = [0u64;32];
+    for i in 0usize..31usize { bank[i] = salt(seed,i as u64); }
+    bank[31] = sp;
+    Ok(Entry { start:start, stop:stop, body:body, stub:stub, slot:slot, sp:sp, headers:headers,
+        seed:seed, bank:bank, memory:memory, owners:owners, pointers:pointers, live:live,
+        expected:expected, loads:loads })
+}
+
+#[derive(Copy)]
+struct Trace {
+    visits: [usize;80],
+    count: usize,
+    released: [usize;8],
+    frees: usize,
+    reads: usize,
+}
+
+struct State {
+    x: [u64;32],
+    save: [u64;4],
+    valid: [bool;4],
+    branch: u64,
+    addresses: [u64;80],
+    trace: Trace,
+}
+
+fn restored(e: &Entry, s: &State) -> bool {
+    for i in 19usize..30usize {
+        if s.x[i] != e.bank[i] { return false; }
+    }
+    true
+}
+
+fn external(e: &Entry, s: &mut State, n: usize) -> Result<u64,Fault> {
+    if n >= 32 || s.x[n] != EXTERNAL || s.branch == u64::MAX { return Err(Fault::Target); }
+    let i = s.trace.frees;
+    if i >= e.live || i >= 8 { return Err(Fault::Extra); }
+    let col = e.owners[i];
+    if col >= 8 || s.x[0] != e.pointers[i] { return Err(Fault::Order); }
+    let last = col == 7;
+    let expected = if last { 37u64 } else { 7+4*(col as u64) };
+    if s.branch != expected { return Err(Fault::Site); }
+    if e.sp < 32 || e.body > u64::MAX-164 { return Err(Fault::Stack); }
+    let stack = if last { e.sp } else { e.sp-32 };
+    if s.x[31] != stack { return Err(Fault::Stack); }
+    if expected > 40 { return Err(Fault::Site); }
+    let link = if last { e.stop } else { e.body+4*(expected+1) };
+    if s.x[30] != link { return Err(Fault::Link); }
+    if last {
+        if !restored(&e,&s) { return Err(Fault::Tail); }
+        s.valid = [false;4];
+    } else {
+        if s.x[19] != e.headers || s.x[29] != e.sp-16 { return Err(Fault::Frame); }
+    }
+    s.trace.released[i] = col;
+    s.trace.frees = i+1;
+    s.branch = u64::MAX;
+    // The external contract clobbers argument registers, temporaries and
+    // LR. X18 is platform-reserved. Future headers must be found via X19.
+    let mark = 1000+32*(col as u64);
+    for r in 0usize..18usize { s.x[r] = salt(e.seed,mark+(r as u64)); }
+    s.x[30] = salt(e.seed,mark+30);
+    Ok(link)
+}
+
+fn displacement(base: u64, bits: u64, width: u32, shift: u32, why: Fault) -> Result<u64,Fault> {
+    match relative(base,bits,width,shift) {
+        Some(address) => Ok(address),
+        None => Err(why),
+    }
+}
+
+fn pair(e: &Entry, s: &mut State, w: u64, n: usize, d: usize) -> Result<(),Fault> {
+    if n != 31 || e.sp < 32 { return Err(Fault::Save); }
+    let mode = (w >> 23)&3;
+    let target = displacement(s.x[31],(w >> 15)&127,7,3,Fault::Save)?;
+    let addr = if mode == 1 { s.x[31] } else { target };
+    if addr < e.sp-32 || addr > e.sp-16 || addr%16 != 0 { return Err(Fault::Save); }
+    let offset = ((addr-(e.sp-32))/8) as usize;
+    if offset > 2 { return Err(Fault::Save); }
+    for i in 0usize..2usize {
+        let reg = if i == 0 { d } else { ((w >> 10)&31) as usize };
+        if reg >= 31 { return Err(Fault::Register); }
+        let slot = offset+i;
+        if slot >= 4 { return Err(Fault::Save); }
+        if ((w >> 22)&1) == 1 {
+            if !s.valid[slot] { return Err(Fault::Unwritten); }
+            s.x[reg] = s.save[slot];
+        } else {
+            if s.valid[slot] { return Err(Fault::Repeated); }
+            s.save[slot] = s.x[reg];
+            s.valid[slot] = true;
+        }
+    }
+    if mode != 2 { s.x[31] = target; }
+    Ok(())
+}
+
+fn step(e: &Entry, s: &mut State, w: u64, pc: u64, stub: bool) -> Result<u64,Fault> {
+    if pc > u64::MAX-4 { return Err(Fault::Pc); }
+    let next = pc+4;
+    let d = (w&31) as usize;
+    let n = ((w >> 5)&31) as usize;
+    if d >= 32 || n >= 32 { return Err(Fault::Opcode); }
+    let pair_op = w&0xffc00000;
+    if (w >> 22) == (0x91000000 >> 22) && d != 31 {
+        s.x[d] = s.x[n] +% ((w >> 10)&4095);
+    } else if (w >> 21) == (0xaa000000 >> 21) && n == 31 && ((w >> 10)&63) == 0 && d != 31 {
+        let src = ((w >> 16)&31) as usize;
+        if src >= 32 { return Err(Fault::Opcode); }
+        s.x[d] = if src == 31 { 0u64 } else { s.x[src] };
+    } else if (w >> 24) == 0xb4 {
+        if d == 31 || s.x[d] == 0 {
+            return displacement(pc,(w >> 5)&0x7ffff,19,2,Fault::Pc);
+        }
+    } else if (w >> 22) == (0xf9400000 >> 22) && d != 31 {
+        let offset = (w >> 10)&4095;
+        if offset > 4095 { return Err(Fault::Header); }
+        let addr = s.x[n] +% (8*offset);
+        if stub {
+            if addr != e.slot { return Err(Fault::Slot); }
+            s.x[d] = EXTERNAL;
+        } else {
+            if addr < e.headers || (addr-e.headers)%8 != 0 { return Err(Fault::Header); }
+            let index = ((addr-e.headers)/8) as usize;
+            let count = s.trace.reads;
+            if index >= 24 || count >= 80 { return Err(Fault::Header); }
+            s.addresses[count] = addr;
+            s.trace.reads = count+1;
+            s.x[d] = e.memory[index];
+        }
+    } else if pair_op == 0xa9800000 || pair_op == 0xa9000000 || pair_op == 0xa9400000 || pair_op == 0xa8c00000 {
+        pair(&e,&mut s,w,n,d)?;
+    } else if (w >> 26) == 5 || (w >> 26) == 0x25 {
+        if (w >> 31) != 0 { s.x[30] = next; }
+        let dest = displacement(pc,w&0x3ffffff,26,2,Fault::Pc)?;
+        if dest == e.stub { s.branch = (pc -% e.body)/4; }
+        return Ok(dest);
+    } else if (w&0x9f000000) == 0x90000000 && d != 31 {
+        let page = (((w >> 5)&0x7ffff) << 2) | ((w >> 29)&3);
+        s.x[d] = displacement(pc&0xfffffffffffff000,page,21,12,Fault::Slot)?;
+    } else if (w&0xfffffc1f) == 0xd61f0000 {
+        return external(&e,&mut s,n);
+    } else if (w&0xfffffc1f) == 0xd65f0000 {
+        return Ok(s.x[n]);
+    } else {
+        return Err(Fault::Opcode);
+    }
+    Ok(next)
+}
+
+fn run(p: &Program, site: Site, mask: u64) -> Result<Trace,Fault> {
+    let e = entry(&p,site,mask)?;
+    let trace = Trace { visits:[0usize;80], count:0, released:[0usize;8], frees:0, reads:0 };
+    let mut s = State { x:e.bank, save:[0u64;4], valid:[false;4], branch:u64::MAX,
+                        addresses:[0u64;80], trace:trace };
+    let mut pc = e.start;
+    for tick in 0usize..80usize {
+        if pc == e.stop { break; }
+        let stub = pc >= e.stub && pc-e.stub < 12;
+        let mut word = 0u64;
+        if pc >= e.start && pc-e.start < 8 {
+            let i = ((pc-e.start)/4) as usize;
+            if i >= 2 { return Err(Fault::Pc); }
+            word = site.words[i];
+        } else if pc >= e.body && pc-e.body < 164 {
+            let i = ((pc-e.body)/4) as usize;
+            let count = s.trace.count;
+            if i >= 41 || count >= 80 { return Err(Fault::Pc); }
+            word = p.body[i];
+            s.trace.visits[count] = i;
+            s.trace.count = count+1;
+        } else if stub {
+            if pc < e.stub { return Err(Fault::Pc); }
+            let i = ((pc-e.stub)/4) as usize;
+            if i >= 3 { return Err(Fault::Pc); }
+            word = p.free[i];
+        } else {
+            return Err(Fault::Pc);
+        }
+        pc = step(&e,&mut s,word,pc,stub)?;
+    }
+    if pc != e.stop { return Err(Fault::Return); }
+    if s.trace.frees != e.live { return Err(Fault::Missing); }
+    if s.trace.reads != e.loads { return Err(Fault::Reads); }
+    for i in 0usize..e.loads {
+        if i >= 16 || s.addresses[i] != e.expected[i] { return Err(Fault::Reads); }
+    }
+    if !restored(&e,&s) || s.x[31] != e.sp { return Err(Fault::Bank); }
+    Ok(s.trace)
+}
+
+fn list(out: &mut Writer, data: &[usize], len: usize) -> Option<()> uses alloc {
+    put(&mut out,b"[");
+    for i in 0usize..len {
+        if i >= data.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        number(&mut out,data[i] as u64);
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn diagnostic(fault: Fault) -> Option<Vec<u8>> uses alloc,io {
+    let why = message(fault)?;
+    eprint_bytes(&why);
+    eprint_bytes(b"\n");
+    None
+}
+
+fn summary(p: &Program, traces: bool) -> Option<Vec<u8>> uses alloc,io {
+    let mut visits = [0usize;41];
+    let mut releases = [0usize;8];
+    let mut steps = 0usize;
+    let mut reads = 0usize;
+    let mut freed = 0usize;
+    let mut out = writer();
+    if traces { put(&mut out,b"["); }
+    for site in 0usize..4usize {
+        for mask in 0usize..256usize {
+            let t = match run(&p,p.sites[site],mask as u64) {
+                Ok(case) => case,
+                Err(fault) => { return diagnostic(fault); },
+            };
+            for i in 0usize..t.count {
+                if i >= 80 { return None; }
+                let pos = t.visits[i];
+                if pos >= 41 || visits[pos] >= 81920 || steps >= 81920 { return None; }
+                visits[pos] += 1;
+                steps += 1;
+            }
+            for i in 0usize..t.frees {
+                if i >= 8 { return None; }
+                let col = t.released[i];
+                if col >= 8 || releases[col] >= 1024 || freed >= 8192 { return None; }
+                releases[col] += 1;
+                freed += 1;
+            }
+            if reads > 81920 || t.reads > 80 { return None; }
+            reads += t.reads;
+            if traces {
+                if site != 0 || mask != 0 { put(&mut out,b","); }
+                put(&mut out,b"[");
+                list(&mut out,&t.visits,t.count)?;
+                put(&mut out,b",");
+                list(&mut out,&t.released,t.frees)?;
+                put(&mut out,b",");
+                number(&mut out,t.reads as u64);
+                put(&mut out,b"]");
+            }
+        }
+    }
+    if reads != 12288 { return diagnostic(Fault::Incomplete); }
+    for i in 0usize..8usize {
+        if releases[i] != 512 { return diagnostic(Fault::Incomplete); }
+    }
+    for i in 0usize..41usize {
+        if visits[i] == 0 { return diagnostic(Fault::Unvisited); }
+    }
+    if traces {
+        put(&mut out,b"]");
+        return finish(out);
+    }
+    put(&mut out,b"{\"cases\":1024,\"masks_per_site\":256,\"header_reads\":");
+    number(&mut out,reads as u64);
+    put(&mut out,b",\"body_instructions\":");
+    number(&mut out,steps as u64);
+    put(&mut out,b",\"visits\":");
+    list(&mut out,&visits,41)?;
+    put(&mut out,b",\"frees\":");
+    number(&mut out,freed as u64);
+    put(&mut out,b",\"by_column\":");
+    list(&mut out,&releases,8)?;
+    put(&mut out,b",\"tail_calls\":");
+    let tail = releases[7];
+    if tail > 1024 { return None; }
+    number(&mut out,tail as u64);
+    put(&mut out,b",\"direct_returns\":");
+    number(&mut out,(1024-tail) as u64);
+    put(&mut out,b"}");
+    finish(out)
+}
+
+#[derive(Copy)]
+enum Code { Body, Stub, Caller }
+
+fn reject(out: &mut Writer, p: Program, area: Code, caller: usize, index: usize,
+          bit: u32, mask: u64, reason: Fault, name: &[u8], suffix: Option<u64>, first: bool)
+    -> Option<()> uses alloc,io
+{
+    if caller >= 4 || bit >= 32 { return None; }
+    let mut changed = p;
+    let mut site = p.sites[caller];
+    let flip = 1u64 <<% bit;
+    match area {
+        Code::Body => {
+            if index >= 41 { return None; }
+            changed.body[index] = p.body[index] ^ flip;
+        },
+        Code::Stub => {
+            if index >= 3 { return None; }
+            changed.free[index] = p.free[index] ^ flip;
+        },
+        Code::Caller => {
+            if index >= 2 { return None; }
+            site.words[index] = site.words[index] ^ flip;
+        },
+    }
+    let mut label = writer();
+    put(&mut label,&name);
+    match suffix {
+        Some(n) => { put(&mut label,b" "); number(&mut label,n); },
+        None => {},
+    }
+    let title = finish(label)?;
+    match run(&changed,site,mask) {
+        Ok(_) => {
+            eprint_bytes(b"accepted changed release ");
+            eprint_bytes(&title);
+            eprint_bytes(b"\n");
+            return None;
+        },
+        Err(found) => {
+            let why = message(found)?;
+            let expected = message(reason)?;
+            if !equal(&why,&expected) {
+                eprint_bytes(b"wrong rejection for ");
+                eprint_bytes(&title);
+                eprint_bytes(b": ");
+                eprint_bytes(&why);
+                eprint_bytes(b"\n");
+                return None;
+            }
+        },
+    }
+    if !first { put(&mut out,b","); }
+    put(&mut out,b"\"execution ");
+    put(&mut out,&title);
+    put(&mut out,b"\"");
+    Some(())
+}
+
+fn controls(p: Program) -> Option<Vec<u8>> uses alloc,io {
+    let mut out = writer();
+    put(&mut out,b"[");
+    for c in 0usize..8usize {
+        let i = 4+4*c;
+        let mask = 1u64 << (c as u32);
+        let col = Some(c as u64);
+        // Flipping the low LDR immediate bit aliases a capacity or a
+        // length depending on the alignment of the current header.
+        let capacity = if c%2 == 0 { Fault::Extra } else { Fault::Reads };
+        reject(&mut out,p,Code::Body,0,i,10,0,capacity,b"capacity",col,c == 0)?;
+        reject(&mut out,p,Code::Body,0,i+1,5,0,Fault::Extra,b"skip",col,false)?;
+        reject(&mut out,p,Code::Body,0,i+2,10,mask,Fault::Order,b"pointer",col,false)?;
+        reject(&mut out,p,Code::Body,0,p.blocks[c],31,mask,Fault::Link,b"link",col,false)?;
+    }
+    for k in 0usize..4usize {
+        let index = Some(p.sites[k].index);
+        reject(&mut out,p,Code::Caller,k,0,10,0,Fault::Header,b"caller offset",index,false)?;
+        reject(&mut out,p,Code::Caller,k,1,31,0,Fault::Pc,b"caller link",index,false)?;
+    }
+    reject(&mut out,p,Code::Stub,0,0,29,255,Fault::Slot,b"stub page",None,false)?;
+    reject(&mut out,p,Code::Stub,0,1,10,255,Fault::Slot,b"stub offset",None,false)?;
+    reject(&mut out,p,Code::Stub,0,2,5,255,Fault::Target,b"stub register",None,false)?;
+    reject(&mut out,p,Code::Body,0,0,0,0,Fault::Bank,b"register save",None,false)?;
+    reject(&mut out,p,Code::Body,0,2,10,1,Fault::Frame,b"frame pointer",None,false)?;
+    reject(&mut out,p,Code::Body,0,35,0,128,Fault::Tail,b"tail restore",None,false)?;
+    reject(&mut out,p,Code::Body,0,39,0,127,Fault::Bank,b"return restore",None,false)?;
+    reject(&mut out,p,Code::Body,0,40,6,0,Fault::Pc,b"return address",None,false)?;
+    put(&mut out,b"]");
+    finish(out)
+}
+
+pub fn replay(record: &[u8], mode: u8) -> Option<Vec<u8>> {
+    if record.len() == 0 || mode > 2 { return None; }
+    let p = program(&record)?;
+    let encoded = if mode == 2 { controls(p)? } else { summary(&p,mode == 1)? };
+    if encoded.len() == 0 { return None; }
+    Some(encoded)
+}

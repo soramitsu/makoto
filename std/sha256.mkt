@@ -252,3 +252,71 @@ pub fn hex(data: &[u8]) -> [u8; 64] {
     let prefix = begin();
     finish(&prefix, &data)
 }
+
+pub fn digest(data: &[u8]) -> Option<[u8;32]> {
+    let mut bytes = [0u8;32];
+    if data.len() as u64 > 0x1fffffffffffffff { return None; }
+    let prefix = begin();
+    let mut words = prefix.words;
+    digest_words(&data, 0, &mut words);
+    for i in 0usize..32 {
+        let shift = (24usize - (i % 4)*8) as u32;
+        bytes[i] = ((words[i/4] >> shift) & 255) as u8;
+    }
+    Some(bytes)
+}
+
+pub fn stream() -> Stream {
+    Stream { prefix: begin(), tail: [0u8;64], used: 0 }
+}
+
+pub fn update(state: &mut Stream, data: &[u8]) -> bool {
+    if state.used >= 64 || state.prefix.count > 0x1fffffffffffffff { return false; }
+    let available = 0x1fffffffffffffffu64 - state.prefix.count;
+    if state.used as u64 > available || data.len() as u64 > available - state.used as u64 {
+        return false;
+    }
+    let mut tail = state.tail;
+    let mut used = state.used;
+    let mut pos = 0usize;
+    if used > 0 {
+        // Only a block split across two updates needs a copy.
+        while used < 64 && pos < data.len()
+            invariant pos <= data.len()
+            invariant used <= 64
+            invariant used == state.used + pos
+            decreases data.len()-pos
+        {
+            tail[used] = data[pos];
+            pos += 1;
+            used += 1;
+        }
+        if used < 64 {
+            state.tail = tail;
+            state.used = used;
+            return true;
+        }
+        let ok = extend(&mut state.prefix, &tail);
+        if !ok { return false; }
+    }
+    // Compress the aligned middle directly from the input.
+    let remaining = (data.len()-pos)%64;
+    let end = data.len()-remaining;
+    if end < pos || remaining >= 64 { return false; }
+    if pos < end {
+        let ok = extend(&mut state.prefix, &data[pos..end]);
+        if !ok { return false; }
+    }
+    for j in 0usize..remaining {
+        tail[j] = data[end+j];
+    }
+    state.tail = tail;
+    state.used = remaining;
+    true
+}
+
+pub fn finalize(state: &Stream) -> Option<[u8;64]> {
+    if state.used >= 64 || state.prefix.count > 0x1fffffffffffffff ||
+       state.used as u64 > 0x1fffffffffffffff - state.prefix.count { return None; }
+    Some(finish(&state.prefix,&state.tail[0..state.used]))
+}

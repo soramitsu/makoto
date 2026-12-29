@@ -72,6 +72,42 @@ for mode in bounds congruence; do
     reject summary index core inventory manifest evidence "$@"
 done
 
+# Exercise the same file boundaries as a sample packet. The small Core
+# value is for testing emission only. It is not a proof of this program.
+mkdir -p Single/arith.evidence
+cp core Single/core.json
+: > Single/definitions.txt
+jq -cSj --arg hash "$core_id" '{
+  base:$hash, goal:$hash, id:"x", profile:"makoto-linear/4", translation:"bounds", weights:[[1]]
+}' manifest > token
+ref=$(tagged evidence token)
+cp token "Single/arith.evidence/$ref"
+jq -cSj --arg hash "$core_id" --arg ref "sha256:$ref" \
+    '{core:$hash,obligations:[{id:"x",goal:$hash,evidence:$ref}]}' manifest > Single/arith.ofuda
+jq -cSj --arg hash "$core_id" '
+    .goals=[.goals[0]] | .goals[0].digest=$hash |
+    .goals[0].hyps=[["eq",.goals[0].claim[2],["int","6"]]]' inventory > sample.json
+cp sample.json Single/inventory.json
+"$exe" lengths Single Single "$here" > Single.lean
+matches Single.lean 7c681098bae531fa50d7ae08e69d0aecc3473e0932ddb93787512c58165ea280
+reject lengths Deep Single "$here"
+reject lengths Unknown Single "$here"
+for edit in '.core="stale"' '.goals[0].id="bad"' '.goals[0].hyps=[]' \
+    '.goals[0].claim[2][1]="wrong"' '.goals[0].hyps+=.goals[0].hyps'; do
+    jq -cSj "$edit" sample.json > Single/inventory.json
+    reject lengths Single Single "$here"
+done
+cp sample.json Single/inventory.json
+printf ' ' >>"Single/arith.evidence/$ref"
+reject lengths Single Single "$here"
+"$exe" length-edits "$here/lengths/Single.mkt" Single > mutations
+matches mutations 0e490805d126c1c8179f7f7a3dacae136c2192222fd3bcd17e7b566e44cf7ac1
+"$exe" length-edits "$here/../LoanForward.mkt" Forward > mutations
+matches mutations 516057b740816afc0b26233f028ee864baa42a3467c11febfda0760cbdbe8d33
+reject length-edits "$here/lengths/Single.mkt" Forward
+cat "$here/../LoanForward.mkt" "$here/../LoanForward.mkt" > twice
+reject length-edits twice Forward
+
 for stage in summaries forward; do
     plan=$here/$stage.json
     "$exe" "$stage" "$plan" "$here/Audit.lean.in" > audit

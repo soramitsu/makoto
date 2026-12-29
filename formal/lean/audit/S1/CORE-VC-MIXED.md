@@ -108,7 +108,7 @@ connects a `u16` accumulator to the original `u8` input.
 | Guarded | Branch around the loop | 8,673 | 5,259 | 8 | 2,740 | 15 | 302 |
 | Nested | Additional inner countdown with a call | 9,664 | 6,484 | 12 | 3,920 | 17 | 359 |
 
-[The replay driver](corevc_mixed.py) reads the actual Core, Ofuda,
+[The replay driver](corevc_mixed.sh) reads the actual Core, Ofuda,
 Prelude and evidence files. Observer traces suggest decompositions.
 The proof rechecks the syntax, ordered statements, identities, branch
 matrices, arithmetic and proof plans against the bytes. It proves that
@@ -152,7 +152,8 @@ macOS command below raises the subshell stack limit for Lean.
 
 ## Reproduce
 
-Use Lean 4.30.0 with `leanchecker` and Python 3.12. Set `packet` to
+Use Lean 4.30.0 with `leanchecker` and set `KAMOTSU` to a compiler
+built from this checkout for the Makoto audit tools. Set `packet` to
 the extracted `qualification-sail-20261221`. Run from the repository root.
 
 ```sh
@@ -161,7 +162,7 @@ mixed="$packet/s1/mixed"
 work=$(mktemp -d)
 (
 if [ "$(uname)" = Darwin ]; then ulimit -S -s 32768; fi
-python3.12 -OB "$s1/corevc_mixed.py" --bundle "$mixed" \
+bash "$s1/corevc_mixed.sh" --bundle "$mixed" \
   --jobs 4 --report "$work/report.json"
 )
 cmp "$work/report.json" "$mixed/report.json"
@@ -170,7 +171,7 @@ cmp "$work/report.json" "$mixed/report.json"
 For a saved-report comparison without Lean, run
 
 ```sh
-python3.12 -OB "$s1/corevc_mixed.py" --bundle "$mixed" \
+bash "$s1/corevc_mixed.sh" --bundle "$mixed" \
   --check-report "$mixed/report.json"
 ```
 

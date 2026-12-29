@@ -87,7 +87,7 @@ def qualify(run, output, lean_bin):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--build", type=Path, help="trusted local step_capture build")
+    parser.add_argument("--build", type=Path, help="trusted local step_replay build")
     parser.add_argument("--request", type=Path)
     parser.add_argument("--run", type=Path, required=True)
     parser.add_argument("--gmp", type=Path, default=heap.GMP)

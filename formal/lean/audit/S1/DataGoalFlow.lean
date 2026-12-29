@@ -260,7 +260,7 @@ theorem drops (ok : simple p f entry site c vers σ (.Drop q) = some o) (h : Hol
     · exact ⟨d,x,decl,by rw [Static.slotNe put same]; exact here,fit,seen⟩
 end
 
-theorem simples {i : StmtKind} (ok : simple p f entry site c vers σ i = some o) (good : Sound p L.tot o.goals)
+theorem simples {total : Bool} {i : StmtKind} (ok : simple p f entry site c vers σ i = some o) (good : Sound p total o.goals)
     (old : σ.low c = true) (h : Holds p f ℓ ρ σ s) : (∀ e, Calls.inside f s i = .error e → ¬Static.Named e) ∧
     ∀ d, Calls.inside f s i = .ok d → typed p f d.data = true → d.result = none ∧ o.exits = [] ∧
       plan p d.advice ⟨i,site,span⟩ = atom d.advice ∧

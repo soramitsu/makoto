@@ -1,64 +1,26 @@
 use std::bytes::find;
 use std::little_endian::load32;
-use std::bytes::append;
-use std::bytes::append_decimal;
 use std::bytes::equal;
-use std::decimal::parse_u64;
-use std::fs::read;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::decimal_words_le;
+use std::file_args::read_argument;
 use std::json::end;
+use std::json::field;
 use std::json::item;
+use std::json::is_value;
+use std::json_value::string;
+use std::json_value::unsigned;
 use std::json_text::compact;
 use std::json_string::encode;
+use std::sha256::hex;
 
-struct Buffer {
-    data: Vec<u8>,
-    ok: bool,
-}
-
-fn buffer() -> Buffer
-    uses alloc
-{
-    Buffer { data: vec_new(), ok: true }
-}
-
-fn put(out: &mut Buffer, text: &[u8])
-    uses alloc
-{
-    let done = append(&mut out.data, &text);
-    if !done {
-        out.ok = false;
-    }
-}
-
-fn number(out: &mut Buffer, n: u64)
-    uses alloc
-{
-    let done = append_decimal(&mut out.data, n);
-    if !done {
-        out.ok = false;
-    }
-}
-
-fn input(i: usize) -> Option<Vec<u8>>
-    uses env, fs, alloc
-{
-    let mut path = [0u8; 4096];
-    let n = os_arg(i, &mut path);
-    if n <= 0 {
-        return None;
-    }
-    match read(&path[0..n as usize], 67108864) {
-        Ok(data) => Some(data),
-        Err(_) => None,
-    }
-}
-
-fn num(d: &[u8], p: usize) -> Option<u64> {
-    let q = end(&d, p);
-    if p >= q || q > d.len() {
-        return None;
-    }
-    parse_u64(&d[p..q])
+fn input(i: usize) -> Option<Vec<u8>> uses env,fs,alloc {
+    read_argument(i,67108864)
 }
 
 // Keep branch destinations in word units. A non-branch has no target.
@@ -271,17 +233,18 @@ fn ranks(data: &[u8]) -> Option<Vec<[usize; 8]>>
     }
     None
 }
-fn write_loop(out: &mut Buffer, node: [usize; 8], json: bool)
+fn write_loop(out: &mut Writer, node: [usize; 8], json: bool)
     uses alloc
 {
     for k in 2usize..6 {
         number(&mut out, node[k] as u64);
         put(&mut out, b",");
     }
-    if json {
-        put(&mut out, b"\"");
-    }
-    let kind = node[6];
+    loop_kind(&mut out,node[6],json);
+}
+
+fn loop_kind(out: &mut Writer, kind: usize, json: bool) uses alloc {
+    if json { put(&mut out,b"\""); }
     if kind == 4097 {
         put(&mut out, b".one");
     } else if kind == 4098 {
@@ -296,7 +259,7 @@ fn write_loop(out: &mut Buffer, node: [usize; 8], json: bool)
         put(&mut out, b"\"");
     }
 }
-fn rows(out: &mut Buffer, g: &[[usize; 8]])
+fn rows(out: &mut Writer, g: &[[usize; 8]])
     uses alloc
 {
     for i in 0usize..g.len() {
@@ -316,7 +279,7 @@ fn rows(out: &mut Buffer, g: &[[usize; 8]])
         put(&mut out, b"\xe2\x9f\xa9");
     }
 }
-fn scan(out: &mut Buffer, g: &[[usize; 8]])
+fn scan(out: &mut Writer, g: &[[usize; 8]])
     uses alloc
 {
     put(&mut out, b"{\"loops\":[");
@@ -342,7 +305,7 @@ fn scan(out: &mut Buffer, g: &[[usize; 8]])
 // Historical evidence had one proof. New evidence splits its entire range
 // into kernel-checked blocks and combines them with a balanced join term.
 fn model(
-    out: &mut Buffer,
+    out: &mut Writer,
     g: &[[usize; 8]],
     template: &[u8],
     trace: &[u8],
@@ -350,10 +313,10 @@ fn model(
 ) -> Option<bool>
     uses alloc
 {
-    let pc = num(&trace, item(&trace, 0, 0))?;
-    let changed = num(&trace, item(&trace, 0, 1))?;
-    let left = num(&trace, item(&trace, 0, 2))?;
-    let right = num(&trace, item(&trace, 0, 3))?;
+    let pc = unsigned(&trace, item(&trace, 0, 0))?;
+    let changed = unsigned(&trace, item(&trace, 0, 1))?;
+    let left = unsigned(&trace, item(&trace, 0, 2))?;
+    let right = unsigned(&trace, item(&trace, 0, 3))?;
     if pc >= g.len() as u64
         || pc > 65535
         || changed != 0x54000001
@@ -407,10 +370,10 @@ fn model(
         return None;
     }
     put(&mut out, &template[from..template.len()]);
-    Some(out.ok)
+    Some(true)
 }
 
-fn term(out: &mut Buffer, start: usize, stop: usize, fuel: usize) -> Option<bool>
+fn term(out: &mut Writer, start: usize, stop: usize, fuel: usize) -> Option<bool>
     uses alloc
     decreases fuel
 {
@@ -442,25 +405,23 @@ fn term(out: &mut Buffer, start: usize, stop: usize, fuel: usize) -> Option<bool
     Some(true)
 }
 
-fn quoted(out: &mut Buffer, source: &Buffer) -> Option<bool>
-    uses alloc
-{
-    if !source.ok {
-        return None;
-    }
-    let s = encode(&source.data)?;
-    put(&mut out, &s);
-    Some(true)
+fn quoted(out: &mut Writer, source: &[u8]) -> Option<()> uses alloc {
+    let s = encode(&source)?;
+    put(&mut out,&s);
+    Some(())
 }
 
-fn chunks(out: &mut Buffer, n: usize, wrapper: &[u8]) -> Option<bool>
+struct Blocks { digest: [u8;64], rows: Vec<u8> }
+
+fn chunks(out: &mut Writer, n: usize, wrapper: &[u8]) -> Option<Blocks>
     uses alloc
 {
     if n == 0 || n > 65536 {
         return None;
     }
     put(&mut out, b",\"blocks\":[");
-    let mut source = buffer();
+    let mut manifest = writer();
+    let mut source = writer();
     put(&mut source, b"import Lean\n");
     for i in 0usize..n {
         if i % 32 == 0 {
@@ -473,7 +434,7 @@ fn chunks(out: &mut Buffer, n: usize, wrapper: &[u8]) -> Option<bool>
             put(&mut out, b",");
             number(&mut out, count as u64);
             put(&mut out, b",");
-            let mut block = buffer();
+            let mut block = writer();
             put(
                 &mut block,
                 b"import RankBase\nnamespace Norito.Release.Crc64Progress\nset_option maxRecDepth 32000\nset_option maxHeartbeats 8000000\ntheorem at",
@@ -484,7 +445,17 @@ fn chunks(out: &mut Buffer, n: usize, wrapper: &[u8]) -> Option<bool>
             put(&mut block, b" ");
             number(&mut block, count as u64);
             put(&mut block, b" = true := by decide +kernel\nend Norito.Release.Crc64Progress\n");
-            quoted(&mut out, &block)?;
+            let source_bytes = finish(block)?;
+            quoted(&mut out,&source_bytes)?;
+            if i != 0 { put(&mut manifest,b","); }
+            put(&mut manifest,b"{\"first\":");
+            number(&mut manifest,i as u64);
+            put(&mut manifest,b",\"words\":");
+            number(&mut manifest,count as u64);
+            put(&mut manifest,b",\"source_sha256\":\"");
+            let digest = hex(&source_bytes);
+            put(&mut manifest,&digest);
+            put(&mut manifest,b"\"}");
             put(&mut out, b"]");
             put(&mut source, b"import RankBlock");
             number(&mut source, i as u64);
@@ -513,11 +484,162 @@ fn chunks(out: &mut Buffer, n: usize, wrapper: &[u8]) -> Option<bool>
         &mut source,
         b"] do\n    for dep in \xE2\x86\x90 collectAxioms name do\n      unless #[`propext, `Classical.choice, `Quot.sound].contains dep do\n        throwError \"{name} depends on unexpected axiom {dep}\"\n",
     );
-    quoted(&mut out, &source)?;
-    Some(out.ok)
+    let source_bytes = finish(source)?;
+    quoted(&mut out, &source_bytes)?;
+    Some(Blocks { digest:hex(&source_bytes), rows:finish(manifest)? })
 }
 
-fn check(out: &mut Buffer) -> Option<bool>
+// Bind the same-image machine receipt and symbolic CPU trace to both
+// historical (one module) and current (separate rank blocks) evidence.
+fn wrapper(code: &[u8], entry: u64, helper: u64) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    if code.len() == 0 { return finish(out); }
+    if code.len()%4 != 0 || code.len() > 262144 || entry%4 != 0 { return None; }
+    put(&mut out,b"private def wrapper : Array Nat := #");
+    decimal_words_le(&mut out,&code,true);
+    put(&mut out,b"\ntheorem wrapperShape : Norito.Native.ReleaseCrc.decode wrapper ");
+    number(&mut out,entry);
+    put(&mut out,b" = some ");
+    number(&mut out,helper);
+    put(&mut out,b" := by decide +kernel\n");
+    put(&mut out,b"theorem checksumReturns (base lo hi size : Nat) (ord : lo ≤ hi) (fits : hi ≤ size) :\n");
+    put(&mut out,b"    match Norito.Native.ReleaseCrc.exec wrapper ");
+    number(&mut out,entry);
+    put(&mut out,b" base lo hi size with\n    | some (.returned _) => True\n");
+    put(&mut out,b"    | some (.tail dest dst src n) => dest = ");
+    number(&mut out,helper);
+    put(&mut out,b" ∧ dst = 0 ∧ src = base+lo ∧ n = hi-lo ∧ Returns raw rows 0\n");
+    put(&mut out,b"    | none => False := by\n  rw [Norito.Native.ReleaseCrc.validSpan wrapperShape ord fits]; ");
+    put(&mut out,b"by_cases h : lo = hi <;> simp [h,helperReturns]");
+    finish(out)
+}
+
+fn sites(out: &mut Writer, g: &[[usize;8]], addr: u64) -> Option<()> uses alloc {
+    if addr > u64::MAX-262144 { return None; }
+    let mut initial = true;
+    for i in 0usize..g.len() {
+        if i >= g.len() || i >= 65536 { return None; }
+        let back = g[i][2];
+        if back == 0 { continue; }
+        if back >= 65536 { return None; }
+        if !initial { put(&mut out,b","); }
+        put(&mut out,b"{\"start\":");
+        number(&mut out,addr+4*(i as u64));
+        put(&mut out,b",\"backedge\":");
+        number(&mut out,addr+4*(back as u64));
+        put(&mut out,b",\"kind\":");
+        loop_kind(&mut out,g[i][6],true);
+        put(&mut out,b"}");
+        initial = false;
+    }
+    Some(())
+}
+
+fn binding(d: &[u8], raw: &[u8], image: &[u8], timed: bool) -> Option<u64> uses alloc {
+    let m = field(&d,0,b"machine");
+    let symbol = field(&d,m,b"symbol");
+    if timed {
+        if !is_value(&d,symbol,b"\"_mk_crc64_update\"") { return None; }
+    } else if !is_value(&d,symbol,b"\"_mk_crc64_xz_copy\"") { return None; }
+    let addr = unsigned(&d,field(&d,0,b"address"))?;
+    let id = string(&d,field(&d,m,b"image_sha256"))?;
+    let digest = hex(&image);
+    if addr%4 != 0 || addr != unsigned(&d,field(&d,m,b"function_start"))?
+        || !equal(&digest,&id) || find(&image,&raw,0) == image.len()
+        || unsigned(&d,field(&d,m,b"function_bytes"))? != raw.len() as u64
+        || unsigned(&d,field(&d,m,b"whole_routine_words"))? != (raw.len()/4) as u64 { return None; }
+    Some(addr)
+}
+
+fn progress(out: &mut Writer, raw: &[u8], g: &[[usize;8]], legacy: bool)
+    -> Option<()> uses alloc,env,fs
+{
+    let mut extra = [0u8;1];
+    let more = os_arg(8,&mut extra);
+    if more != -2 { return None; }
+    let facts = input(3)?;
+    let d = compact(&facts)?;
+    let template = input(4)?;
+    let caller = input(5)?;
+    let image = input(6)?;
+    let core = input(7)?;
+    let timed = caller.len() == 0;
+    if timed != (core.len() == 0) { return None; }
+    let addr = binding(&d,&raw,&image,timed)?;
+    let start = unsigned(&d,field(&d,0,b"start"))?;
+    if timed && start != 0 { return None; }
+    if !timed && find(&image,&caller,0) == image.len() { return None; }
+    let wrapper_proof = wrapper(&caller,start,addr)?;
+    let pos = field(&d,0,b"trace");
+    let stop = end(&d,pos);
+    if pos >= stop || stop > d.len() { return None; }
+    let pc = unsigned(&d,item(&d,pos,0))?;
+    let changed = unsigned(&d,item(&d,pos,1))?;
+    let size = unsigned(&d,field(&d,0,b"size"))?;
+    let steps = unsigned(&d,field(&d,0,b"steps"))?;
+    if addr > u64::MAX-262144 || pc >= 65536 || pc as usize >= g.len()
+        || g[pc as usize][0]&0xff00001e != 0x54000000
+        || steps > 256 || (size != 10 && size != 8 && size != 2 && size != 7) { return None; }
+    let mut base = writer();
+    model(&mut base,&g,&template,&d[pos..stop],&wrapper_proof)?;
+    let text = finish(base)?;
+    let base_hash = hex(&text);
+    put(&mut out,b"{\"base\":");
+    quoted(&mut out,&text)?;
+    let mut info = Blocks {digest:base_hash,rows:vec_new()};
+    if !legacy {
+        info = chunks(&mut out,g.len(),&wrapper_proof)?;
+    }
+    let m = field(&d,0,b"machine");
+    put(&mut out,b",\"report\":{\"image_sha256\":");
+    put_json(&mut out,&d,field(&d,m,b"image_sha256"))?;
+    put(&mut out,b",\"obligation_sha256\":\"");
+    put(&mut out,&info.digest);
+    put(&mut out,b"\",\"helper\":");
+    put_json(&mut out,&d,field(&d,m,b"symbol"))?;
+    put(&mut out,b",\"address\":");
+    number(&mut out,addr);
+    put(&mut out,b",\"words\":");
+    number(&mut out,g.len() as u64);
+    put(&mut out,b",\"loop_sites\":[");
+    sites(&mut out,&g,addr)?;
+    put(&mut out,b"],\"mutation\":{\"pc\":");
+    number(&mut out,addr+4*pc);
+    put(&mut out,b",\"witness_length\":");
+    number(&mut out,size);
+    put(&mut out,b",\"copy\":false,\"steps_to_self_edge\":");
+    number(&mut out,steps);
+    put(&mut out,b",\"new_word\":");
+    number(&mut out,changed);
+    put(&mut out,b"},\"domain\":");
+    put_json(&mut out,&d,field(&d,m,b"domain"))?;
+    if timed {
+        put(&mut out,b",\"abi\":\"arbitrary 64-bit incoming CRC, stable source and optional disjoint destination\"");
+        put(&mut out,b",\"helper_sha256\":\"");
+        let digest = hex(&raw);
+        put(&mut out,&digest);
+        put(&mut out,b"\"");
+    } else {
+        put(&mut out,b",\"core_sha256\":\"");
+        let digest = hex(&core);
+        put(&mut out,&digest);
+        put(&mut out,b"\",\"entry\":\"frame::crc64_xz\",\"entry_address\":");
+        number(&mut out,start);
+    }
+    if !legacy {
+        put(&mut out,b",\"rank_chunks\":{\"base_sha256\":\"");
+        put(&mut out,&base_hash);
+        put(&mut out,b"\",\"blocks\":[");
+        put(&mut out,&info.rows);
+        put(&mut out,b"]}");
+    }
+    put(&mut out,b"}}");
+    Some(())
+}
+
+
+
+fn check(out: &mut Writer) -> Option<bool>
     uses alloc, env, fs
 {
     let mut mode = [0u8; 16];
@@ -534,7 +656,12 @@ fn check(out: &mut Buffer) -> Option<bool>
             return None;
         }
         scan(&mut out, &g);
-        return Some(out.ok);
+        return Some(true);
+    }
+    let historical = equal(&mode[0..n as usize],b"historical");
+    if historical || equal(&mode[0..n as usize],b"progress") {
+        progress(&mut out,&data,&g,historical)?;
+        return Some(true);
     }
     let legacy = equal(&mode[0..n as usize], b"legacy");
     if !legacy && !equal(&mode[0..n as usize], b"chunks") {
@@ -548,26 +675,27 @@ fn check(out: &mut Buffer) -> Option<bool>
     let trace = compact(&raw)?;
     let template = input(4)?;
     let wrapper = input(5)?;
-    let mut base = buffer();
+    let mut base = writer();
     model(&mut base, &g, &template, &trace, &wrapper)?;
     put(&mut out, b"{\"base\":");
-    quoted(&mut out, &base)?;
+    let base_bytes = finish(base)?;
+    quoted(&mut out, &base_bytes)?;
     if !legacy {
-        chunks(&mut out, g.len(), &wrapper)?;
+        let blocks = chunks(&mut out, g.len(), &wrapper)?;
+        if blocks.rows.len() == 0 { return None; }
     }
     put(&mut out, b"}");
-    Some(out.ok)
+    Some(true)
 }
 fn main() -> u8
     uses alloc, io, env, fs
 {
-    let mut out = buffer();
+    let mut out = writer();
     let verdict = check(&mut out);
     match verdict {
         Some(ok) => {
             if ok {
-                print_bytes(&out.data);
-                return 0;
+                match finish(out) { Some(v) => { print_bytes(&v); return 0; }, None => { return 1; }, }
             }
             1
         },

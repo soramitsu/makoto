@@ -1,0 +1,391 @@
+// Caller and counter words keep their identities even when moved through
+// a pair of vector registers. Pointer arithmetic is confined to its region.
+use std::bit_fields::relative;
+use std::bit_fields::sign_extend;
+use std::little_endian::load32;
+use std::symbolic_bytes::Word;
+use std::symbolic_bytes::load;
+use std::symbolic_bytes::store;
+use std::symbolic_bytes::copy_initialized;
+use std::symbolic_bytes::symbols;
+
+// 0 undefined, 1 concrete, 2 opaque word, 3 stack, 4 context,
+// 5 slice descriptor, 6 GOT-resolved guard address.
+#[derive(Copy)]
+struct Value { kind: u8, value: u64 }
+
+// Symbol IDs 1..6 are data, length, supplied prefix, canary, sum,
+// high+1. IDs 19..30 name saved registers. IDs 100..126 label the
+// original context. IDs from 200 name the abstract loop output.
+fn symbol(id: u64) -> Value { Value { kind: 2, value: id } }
+
+fn same(v: Value, kind: u8, n: u64) -> bool { v.kind == kind && v.value == n }
+
+struct State {
+    regs: [Value;32],
+    vecs: [[u64;16];32],
+    stack: [u64;512],
+    ctx: [u64;216],
+    sp: usize,
+    size: usize,
+    extent: bool,
+    post: bool,
+    guard_ok: bool,
+    flags: u8,
+}
+
+fn reg(s: &State, i: usize) -> Option<Value> {
+    if i >= 32 || s.regs[i].kind == 0 { return None; }
+    Some(s.regs[i])
+}
+
+fn base(s: &State, n: usize, off: i64) -> Option<Value> {
+    let v = if n == 31 { Value { kind: 3, value: s.sp as u64 } } else { reg(&s,n)? };
+    if v.kind == 2 { return None; }
+    let a = relative(v.value,off as% u64,64,0)?;
+    Some(Value { kind: v.kind, value: a })
+}
+
+fn read(mem: &[u64], i: usize) -> Option<Value> {
+    match load(&mem,i,8) {
+        Word::Invalid => None,
+        Word::Bits(b) => Some(Value { kind: 1, value: b }),
+        Word::Symbol(id) => Some(symbol(id)),
+    }
+}
+
+fn write(mem: &mut [u64], i: usize, v: Value) -> Option<()> {
+    if v.kind != 1 && v.kind != 2 { return None; }
+    let word = if v.kind == 1 { Word::Bits(v.value) } else { Word::Symbol(v.value) };
+    let ok = store(&mut mem,i,8,word);
+    if !ok { return None; }
+    Some(())
+}
+
+fn access(s: &mut State, p: Value, r: usize, vector: bool, reading: bool, guard: u64, fits: bool)
+    -> Option<()>
+{
+    if r >= 32 || (reading && !vector && r == 31) { return None; }
+    if p.kind != 3 && p.kind != 4 {
+        if !reading || vector { return None; }
+        if same(p,1,guard) { s.regs[r] = Value { kind: 6, value: 0 }; }
+        else if same(p,6,0) { s.regs[r] = symbol(4); }
+        else if same(p,5,0) { s.regs[r] = symbol(1); }
+        else if same(p,5,8) { s.regs[r] = symbol(2); }
+        else { return None; }
+        return Some(());
+    }
+    let offset = p.value as usize;
+    let width = if vector { 16usize } else { 8usize };
+    if p.kind == 3 {
+        if offset < s.sp { return None; }
+    } else if !fits || offset > s.size || width > s.size-offset { return None; }
+    if vector {
+        let ok = if reading {
+            if p.kind == 3 { copy_initialized(&mut s.vecs[r],0,&s.stack,offset,16) }
+            else { copy_initialized(&mut s.vecs[r],0,&s.ctx,offset,16) }
+        } else {
+            if p.kind == 3 { copy_initialized(&mut s.stack,offset,&s.vecs[r],0,16) }
+            else { copy_initialized(&mut s.ctx,offset,&s.vecs[r],0,16) }
+        };
+        if !ok { return None; }
+    } else if reading {
+        let v = if p.kind == 3 { read(&s.stack,offset)? } else { read(&s.ctx,offset)? };
+        s.regs[r] = v;
+    } else {
+        let v = reg(&s,r)?;
+        if p.kind == 3 { write(&mut s.stack,offset,v)?; } else { write(&mut s.ctx,offset,v)?; }
+    }
+    Some(())
+}
+
+fn memory(s: &mut State, w: u32, d: usize, n: usize, guard: u64, fits: bool) -> Option<()> {
+    let op = w&0xffc00000;
+    let reading = (w&0x400000) != 0;
+    if op == 0xa9000000 || op == 0xa9400000 || op == 0xad000000 || op == 0xad400000 {
+        let vector = (w&0x4000000) != 0;
+        let width = if vector { 16i64 } else { 8i64 };
+        let slot = sign_extend(((w>>15)&127) as u64,7)?;
+        if slot < -64 || slot > 63 || width < 8 || width > 16 { return None; }
+        let a = base(&s,n,slot*width)?;
+        let b = base(&s,n,(slot+1)*width)?;
+        let other = ((w>>10)&31) as usize;
+        if reading && other == d { return None; }
+        access(&mut s,a,d,vector,reading,guard,fits)?;
+        return access(&mut s,b,other,vector,reading,guard,fits);
+    }
+    if op == 0xf9000000 || op == 0xf9400000 {
+        let a = base(&s,n,8*(((w>>10)&4095) as i64))?;
+        return access(&mut s,a,d,false,reading,guard,fits);
+    }
+    let mode = w&0xffe00c00;
+    if mode != 0x3c800000 && mode != 0x3cc00000 && mode != 0xf8000000 && mode != 0xf8400000 {
+        return None;
+    }
+    let delta = sign_extend(((w>>12)&511) as u64,9)?;
+    let a = base(&s,n,delta)?;
+    access(&mut s,a,d,(w&0x4000000) != 0,reading,guard,fits)
+}
+
+// Only the audited straight-line loop shapes use the induction in
+// ShaUpdate.lean. Check the actual BL displacement and both back edges.
+fn call(base: u64, i: usize, w: u32) -> Option<u64> {
+    if i >= 128 || base > u64::MAX-512 || (w>>26) != 37 { return None; }
+    relative(base+(i as u64)*4,(w&0x3ffffff) as u64,26,2)
+}
+
+fn loop_code(code: &[u8], p: &Plan, i: usize) -> Option<usize> {
+    if i >= 128 || (p.width != 64 && p.width != 128) { return None; }
+    let head = load32(&code,i*4);
+    if p.prefix {
+        if head != 0xb4000242 || p.width != 128 { return None; }
+    } else if head != 0xb4000234 && head != 0xb4000254 { return None; }
+    let masked = head != 0xb4000234;
+    let wide = p.width == 128;
+    let cursor = if p.prefix { 0x92401aa8u32 } else if wide { 0x92401ac8u32 } else { 0x924016c8u32 };
+    let mut words = [0u32;18];
+    words[0] = head;
+    words[1] = cursor;
+    words[2] = if wide { 0x910103f7 } else { 0x910083f7 };
+    words[3] = 0xaa1403f8;
+    words[4] = 0x14000003;
+    words[5] = 0xf1000718;
+    words[6] = if masked { 0x54000180 } else { 0x54000160 };
+    let k = if masked { 10usize } else { 9usize };
+    if k < 9 || k > 10 { return None; }
+    if masked {
+        words[7] = if wide { 0x92401909 } else { 0x92401509 };
+        words[8] = if p.prefix { 0x384016ca } else { 0x384016aa };
+        words[9] = 0x38296aea;
+    } else {
+        words[7] = 0x384016a9;
+        words[8] = 0x38286ae9;
+    }
+    words[k] = 0x91000508;
+    words[k+1] = if wide { 0xf102011f } else { 0xf101011f };
+    words[k+2] = if masked { 0x54ffff21 } else { 0x54ffff41 };
+    words[k+3] = 0x910003e0;
+    words[k+4] = if wide { 0x910103e1 } else { 0x910083e1 };
+    words[k+6] = 0xd2800008;
+    words[k+7] = if masked { 0x17fffff4 } else { 0x17fffff5 };
+    if i+k+8 > code.len()/4 { return None; }
+    for j in 0usize..k+8 {
+        if i >= 128 || j >= 18 || k > 10 { return None; }
+        let w = load32(&code,4*(i+j));
+        if j == k+5 {
+            if call(p.base,i+j,w)? != p.compress { return None; }
+        } else if w != words[j] { return None; }
+    }
+    Some(i+k+8)
+}
+
+// Require the complete pre-state of the byte induction, including the
+// unmodified low limb and descriptor data. Nonempty calls clobber every
+// temporary that could have been changed by BL or the loop.
+fn transition(s: &mut State, p: &Plan, empty: bool, fits: bool) -> Option<()> {
+    if s.post || !fits || (p.width != 64 && p.width != 128) { return None; }
+    let offset = if p.width == 128 { 8usize } else { 0usize };
+    let len = p.width*3/2;
+    let count = if p.prefix { 3u64 } else { 2u64 };
+    let data = if p.prefix { 22usize } else { 21usize };
+    let low = if p.prefix { 21usize } else { 22usize };
+    if !same(s.regs[19],4,0) || !same(s.regs[20],2,count) ||
+       !same(reg(&s,data)?,2,1) || !same(reg(&s,low)?,2,100+((offset+len)/8) as u64) ||
+       (p.prefix && (!s.extent || !same(s.regs[2],2,3))) { return None; }
+    if s.sp > 512 || len > 512-s.sp || offset > 8 { return None; }
+    for j in 0usize..len/8 {
+        if j >= 24 || s.sp > 512 || offset > 8 { return None; }
+        let input = read(&s.stack,s.sp+j*8)?;
+        if !same(input,2,100+(offset/8+j) as u64) { return None; }
+    }
+    if !empty {
+        let start = s.sp;
+        if start > 512 || len > 512-start { return None; }
+        let ok = symbols(&mut s.stack[start..start+len],8,200);
+        if !ok { return None; }
+        for j in 0usize..32 {
+            if j >= 32 { return None; }
+            s.vecs[j] = [0u64;16];
+            if j < 19 || j == data || j == 23 || j == 24 || j == 30 {
+                s.regs[j] = Value { kind: 0, value: 0 };
+            }
+        }
+    }
+    s.post = true;
+    s.flags = 0;
+    Some(())
+}
+
+fn returned(s: &State, p: &Plan, empty: bool, carry: bool, fits: bool) -> Option<()> {
+    if s.sp != 512 || !s.guard_ok || s.post != fits || p.prefix != s.extent ||
+       (p.width != 64 && p.width != 128) { return None; }
+    let ret = if p.prefix && fits { 1u64 } else { 0u64 };
+    if !same(s.regs[0],1,ret) { return None; }
+    for i in 19usize..31 {
+        if i >= 32 || !same(s.regs[i],2,i as u64) { return None; }
+    }
+    let start = if p.width == 128 { 1usize } else { 0usize };
+    let low = if p.width == 128 { 25usize } else { 12usize };
+    // Expected words come from the original state, the loop post-state
+    // or the count equations. No observation supplies its own expectation.
+    for i in 0usize..s.size/8 {
+        if i >= 27 || low > 25 { return None; }
+        let mut id = 100+i as u64;
+        if fits {
+            if !empty && i >= start && i < low { id = 200+(i-start) as u64; }
+            if i == low { id = 5; }
+            if i == low+1 && carry { id = 6; }
+        }
+        let word = read(&s.ctx,i*8)?;
+        if !same(word,2,id) { return None; }
+    }
+    Some(())
+}
+
+fn step(s: &mut State, p: &Plan, i: usize, w: u32, last: usize, carry: bool, fits: bool) -> Option<usize> {
+    if i >= 128 || p.base > u64::MAX-512 { return None; }
+    let d = (w&31) as usize;
+    let n = ((w>>5)&31) as usize;
+    let m = ((w>>16)&31) as usize;
+    let op = w&0xffc00000;
+    let delta = ((w>>10)&4095) as i64;
+    if d >= 32 { return None; }
+    if p.prefix && w == 0x54000069 {
+        if s.flags != 1 || s.extent { return None; }
+        s.extent = true;
+        if fits { return Some(i+3); }
+    } else if p.prefix && (w>>26) == 5 {
+        let dest = relative(i as u64,(w&0x3ffffff) as u64,26,0)?;
+        return Some(dest as usize);
+    } else if w == 0x91000529 {
+        if p.width != 128 || !same(reg(&s,n)?,2,126) { return None; }
+        s.regs[d] = symbol(6);
+    } else if op == 0x91000000 || op == 0xd1000000 {
+        if delta < 0 || delta > 4095 { return None; }
+        let off = if op == 0x91000000 { delta } else { -delta };
+        let ptr = base(&s,n,off)?;
+        if d == 31 {
+            if ptr.kind != 3 || ptr.value > 512 || ptr.value%16 != 0 { return None; }
+            s.sp = ptr.value as usize;
+        } else { s.regs[d] = ptr; }
+    } else if (w&0xffe0ffe0) == 0xaa0003e0 {
+        if d == 31 { return None; }
+        let v = reg(&s,m)?;
+        s.regs[d] = v;
+    } else if (w&0x9f000000) == 0x90000000 {
+        if d == 31 { return None; }
+        let page = (p.base+4*(i as u64)) & 0xfffffffffffff000;
+        let bits = (((w>>5)&0x7ffff)<<2) | ((w>>29)&3);
+        let addr = relative(page,bits as u64,21,12)?;
+        s.regs[d] = Value { kind: 1, value: addr };
+    } else if w == 0x8b1402c8 || w == 0xab1402c8 || w == 0xab1402a8 {
+        let low = if p.width == 128 { 125u64 } else { 112u64 };
+        let count = if p.prefix { 3u64 } else { 2u64 };
+        if !same(reg(&s,n)?,2,low) || !same(reg(&s,m)?,2,count) { return None; }
+        s.regs[d] = symbol(5);
+        if (w&0x20000000) != 0 { s.flags = if carry { 2u8 } else { 3u8 }; }
+    } else if w == 0x54000083 {
+        if s.flags == 3 { return Some(i+4); }
+        if s.flags != 2 { return None; }
+    } else if (w&0xffe0fc1f) == 0xeb00001f {
+        let a = reg(&s,n)?;
+        let b = reg(&s,m)?;
+        if p.prefix && same(a,2,3) && same(b,2,2) { s.flags = 1; }
+        else if same(a,2,4) && same(b,2,4) { s.flags = 4; }
+        else { return None; }
+    } else if (w&0xff00001f) == 0x54000001 {
+        let dest = relative(i as u64,((w>>5)&0x7ffff) as u64,19,0)?;
+        if s.flags != 4 || dest != last as u64 { return None; }
+        s.guard_ok = true;
+    } else if w == 0x52800000 || w == 0x52800020 {
+        s.regs[0] = Value { kind: 1, value: ((w>>5)&1) as u64 };
+    } else { memory(&mut s,w,d,n,p.guard,fits)?; }
+    Some(i+1)
+}
+
+fn run(code: &[u8], p: &Plan, empty: bool, carry: bool, fits: bool, covered: &mut [bool;128]) -> Option<()> {
+    if code.len() < 8 || code.len() > 512 || code.len()%4 != 0 { return None; }
+    let last = code.len()/4 - 1;
+    let size = if p.width == 128 { 216usize } else { 104usize };
+    let mut s = State {
+        regs: [Value { kind: 0, value: 0 };32], vecs: [[0u64;16];32],
+        stack: [0u64;512], ctx: [0u64;216], sp: 512, size: size,
+        post: false, extent: false, flags: 0, guard_ok: false,
+    };
+    if size > 216 { return None; }
+    let ok = symbols(&mut s.ctx[0..size],8,100);
+    if !ok { return None; }
+    s.regs[0] = Value { kind: 4, value: 0 };
+    s.regs[1] = Value { kind: 5, value: 0 };
+    if p.prefix { s.regs[2] = symbol(3); }
+    s.regs[31] = Value { kind: 1, value: 0 };
+    for r in 19usize..31 {
+        if r >= 32 { return None; }
+        s.regs[r] = symbol(r as u64);
+    }
+    let mut visited = [false;128];
+    let mut i = 0usize;
+    for attempt in 0usize..128 {
+        if i >= 128 || i >= last || visited[i] { return None; }
+        visited[i] = true;
+        covered[i] = true;
+        let w = load32(&code,i*4);
+        if w == 0xd65f03c0 { return returned(&s,&p,empty,carry,fits); }
+        if w == 0xb4000234 || w == 0xb4000254 || w == 0xb4000242 {
+            let next = loop_code(&code,&p,i)?;
+            if next > last || next <= i { return None; }
+            for j in i+1..next {
+                if j >= 128 || visited[j] { return None; }
+                visited[j] = true;
+                covered[j] = true;
+            }
+            transition(&mut s,&p,empty,fits)?;
+            i = next;
+        } else { i = step(&mut s,&p,i,w,last,carry,fits)?; }
+    }
+    None
+}
+
+// These controls exercise the same execution path as the positive case.
+// Require an unambiguous site before changing any instruction.
+fn refused(code: &[u8], p: &Plan, original: u32, changed: u32) -> bool {
+    let mut copy = [0u8;512];
+    let mut found = false;
+    if code.len() > 512 { return false; }
+    for i in 0usize..code.len()/4 {
+        if i >= 128 { return false; }
+        let mut w = load32(&code,4*i);
+        if w == original {
+            if found { return false; }
+            found = true;
+            w = changed;
+        }
+        let ok = std::little_endian::store32(&mut copy,4*i,w);
+        if !ok { return false; }
+    }
+    let mut seen = [false;128];
+    if !found || code.len() > 512 { return false; }
+    let trial = run(&copy[0..code.len()],&p,false,false,true,&mut seen);
+    match trial { Some(_) => false, None => true, }
+}
+
+pub fn verify(code: &[u8], p: &Plan) -> Option<usize> {
+    if code.len() < 8 || code.len() > 512 || code.len()%4 != 0 || p.base%4 != 0 ||
+       (p.width != 64 && p.width != 128) || (p.prefix && p.width != 128) { return None; }
+    let last = code.len()/4 - 1;
+    if last >= 128 || call(p.base,last,load32(&code,4*last))? != p.failure { return None; }
+    let mut covered = [false;128];
+    run(&code,&p,true,false,true,&mut covered)?;
+    run(&code,&p,false,false,true,&mut covered)?;
+    run(&code,&p,false,true,true,&mut covered)?;
+    if p.prefix {
+        run(&code,&p,true,false,false,&mut covered)?;
+        if !refused(&code,&p,0x54000069,0x54000063) ||
+           !refused(&code,&p,0x384016ca,0x384016aa) ||
+           !refused(&code,&p,0x52800020,0x52800000) { return None; }
+    }
+    for i in 0usize..last {
+        if i >= 128 || !covered[i] { return None; }
+    }
+    Some(last)
+}

@@ -1367,6 +1367,7 @@ fn list_fact(prefix: &[u8], line: &[u8], goal: &[u8], profile: u64, dst: &mut Ve
     let x: usize = name_end(&line, 0);
     if x == 0 { return false; }
     let splice: bool = matches(&line, x, b" = (Makoto.V2.list_splice ");
+    if profile == 2 && splice { return false; }
     if !splice && !matches(&line, x, b" = (Makoto.Seq.update ") { return false; }
     if line.len() - x < 22 { return false; }
     let mut y: usize = x + 22;
@@ -1385,7 +1386,10 @@ fn list_fact(prefix: &[u8], line: &[u8], goal: &[u8], profile: u64, dst: &mut Ve
         value = next + 1;
     }
     let mut stop: usize = name_end(&line, value);
-    if profile >= 8 && !splice && value < line.len() && line[value] == 40 {
+    if (profile == 2 || profile >= 8) && !splice && value < line.len() && line[value] == 40 {
+        // A standalone update may store a literal instead of a local.
+        // Keep the existing 0..64 bound, without permitting length terms.
+        if profile == 2 && (value + 1 >= line.len() || !q_digit(line[value + 1])) { return false; }
         stop = atom_end(&line, value);
         if stop <= value || endpoint(&line[value..stop]) > 64 { return false; }
     }
@@ -2734,6 +2738,9 @@ pub fn prove_intervals(s: &[u8], defs: &[u8], profile: u64) -> bool {
 fn interval_goal(s: &[u8], defs: &[u8], profile: u64) -> bool uses alloc {
     if s.len() == 0 || s.len() > 262143 || defs.len() > 1048576 { return false; }
     let end: usize = find_text(&s, 0, b"\n  ");
+    // The standalone selector only instantiates complete update premises.
+    // list_fact independently proves the lower and upper bounds first.
+    if profile == 2 && (end >= s.len() || find_text(&s, 0, b" = (Makoto.Seq.update ") == s.len()) { return false; }
     if end >= s.len() { return (profile >= 11 && (vector_concat(&s) || closed_sequences(&s, &defs))) || empty_interval(&s, &defs) || (profile >= 8 && range_example(&s)) || (profile >= 9 && (expanded_goal(&s, &defs, b"", 0) || fold_example(&s, &defs))); }
     let mut prefix: Vec<u8> = vec_new();
     if !append_bytes(&mut prefix, &s[0..end + 3]) { return false; }
@@ -2767,7 +2774,7 @@ fn interval_goal(s: &[u8], defs: &[u8], profile: u64) -> bool uses alloc {
         if paired_steps(&s, p, &prefix) || stepped_bound(&s, p, &prefix)
             || (quantified_at(&s[p..s.len()]) == 0 && sampled(&s, &mut instance) && establish_statement(&instance)) { return true; }
     }
-    if sum_bound(&prefix, &s[p..s.len()]) || (profile >= 7 && countdown(&prefix, &s[p..s.len()])) { return true; }
+    if (profile != 2 && sum_bound(&prefix, &s[p..s.len()])) || (profile >= 7 && countdown(&prefix, &s[p..s.len()])) { return true; }
     let mut scale: Vec<u8> = vec_new();
     let times: usize = find_text(&s, p, b" : Int) * ");
     if times < s.len() {
@@ -2795,7 +2802,7 @@ fn interval_goal(s: &[u8], defs: &[u8], profile: u64) -> bool uses alloc {
         let b: usize = atom_end(&prefix, i);
         if a <= i || b <= a || b > prefix.len() || prefix.len() - b < 7 { return false; }
         let mut fact: Vec<u8> = vec_new();
-        if distribute(&prefix[a..b - 1], &scale, &mut fact) || list_fact(&prefix, &prefix[a..b - 1], &s[p..s.len()], profile, &mut fact)
+        if (profile != 2 && distribute(&prefix[a..b - 1], &scale, &mut fact)) || list_fact(&prefix, &prefix[a..b - 1], &s[p..s.len()], profile, &mut fact)
             || (profile >= 8 && (transfer(&prefix[a..b - 1], &s[p..s.len()], &prefix, &mut fact)
                 || guarded_scale(&prefix[a..b - 1], &scale, &mut fact))) {
             added += 1;
@@ -2817,6 +2824,7 @@ fn interval_goal(s: &[u8], defs: &[u8], profile: u64) -> bool uses alloc {
         }
         pos += 1;
     }
+    if profile == 2 && added == 0 { return false; }
     if profile >= 9 && fold_goal(&s, p, &defs, &out) { return true; }
     return append_bytes(&mut out, &s[p..s.len()]) && establish_statement(&out);
 }

@@ -65,3 +65,28 @@ done
 jq -c '.observations+=.observations' input > edited
 reject advance edited 'invalid Lean module observations'
 echo 'Checked Lean import order, source roots, collisions, archive equality and stale objects.'
+
+[ "${MODULE_IDENTITY_CHECK_LEAN:-0}" = 1 ] || exit 0
+export MAKOTO_MODULE_IDENTITY="$exe"
+mkdir 'archive with spaces' deps
+printf '%s\n' 'def witness : Nat := 42' >deps/Leaf.lean
+printf '%s\n' 'import Leaf' 'example : witness = 42 := rfl' >'archive with spaces/Root.lean'
+LEAN_PATH="$PWD/deps" lean -j1 -R deps -o deps/Leaf.olean deps/Leaf.lean
+LEAN_PATH="$PWD/deps" lean -j1 -R 'archive with spaces' -o 'archive with spaces/Root.olean' 'archive with spaces/Root.lean'
+observe() {
+    bash "$here/resolve.sh" -I 'archive with spaces' -I deps -- 'archive with spaces/Root.olean'
+}
+observe >archive
+jq -e 'keys == ["Leaf","Root"]' archive >/dev/null
+for file in deps/Leaf 'archive with spaces/Root'; do
+    source_hash=$(shasum -a 256 "$file.lean" | cut -d' ' -f1)
+    object_hash=$(shasum -a 256 "$file.olean" | cut -d' ' -f1)
+    jq -e --arg name "${file##*/}" --arg src "$source_hash" --arg obj "$object_hash" \
+        '.[$name] == {source_sha256: $src, object_sha256: $obj}' archive >/dev/null
+done
+mv deps/Leaf.lean deps/other
+if observe >partial 2>error || [ -s partial ] || ! grep -q 'missing checked Lean text' error; then
+    echo "expected an incomplete module archive to fail" >&2
+    exit 1
+fi
+echo 'Verified both source and object digests using Lean, and refused a missing dependency source.'

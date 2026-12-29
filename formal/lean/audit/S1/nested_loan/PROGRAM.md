@@ -1,6 +1,6 @@
 # Discharging AllGoals for two nested-loan programs
 
-This [companion audit](../nested_loans.py) extends the
+This [companion audit](../nested_loans.sh) extends the
 [nested-path audit](../NESTED-LOANS.md) to all three user-defined bodies
 of two checked Core programs. It derives `S1.AllGoals` and uses
 [`S1.sound`](../Soundness.lean) to prove safety, termination and the
@@ -9,7 +9,7 @@ reproducible.
 
 ## Reproduction
 
-Use a frozen source tree, Python 3.12, the locked offline Rust
+Use a frozen source tree, Bash, jq, the locked offline Rust
 dependencies, Lean 4.30.0 and its matching `leanchecker`. From the root
 of that tree on Apple ARM64 run
 
@@ -23,7 +23,7 @@ export PATH="$CARGO_TARGET_DIR/release:$PATH"
 export ELAN_TOOLCHAIN="$(cat formal/lean/lean-toolchain)"
 tool="$CARGO_TARGET_DIR/release/kamotsu"
 shasum -a 256 "$tool"
-python3.12 -B formal/lean/audit/S1/nested_loans.py --program --release --jobs 2 --kamotsu "$tool"
+bash formal/lean/audit/S1/nested_loans.sh --program --release --jobs 2 --kamotsu "$tool"
 ```
 
 The pinned run used compiler SHA-256

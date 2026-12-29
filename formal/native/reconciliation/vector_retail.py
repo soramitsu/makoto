@@ -35,44 +35,18 @@ LEDGER = SP-32-176
 
 
 def fixture():
-    # The distribution, seed and column order come from the pinned
-    # selfcheck.rs and main.rs. Compute all prefixes with Python integers.
-    state = SEED
-
-    def draw():
-        nonlocal state
-        state ^= state >> 12
-        state ^= (state << 25) & MASK
-        state ^= state >> 27
-        return (state*0x2545f4914f6cdd1d) & MASK
-
-    totals = [0]*7
-    columns = [bytearray(ce.ROWS*size) for size in ce.STRIDE]
-    prefixes = [batch.serialize(totals)]
-    for i in range(ce.ROWS):
-        if draw() % 5 == 0:
-            s = (100, 200, 300, 500, 1000)[draw() % 5]
-            c = draw() % s if draw() % 10 == 0 else s
-            k, n, f = 0, 0, 4
-            totals[0] += 1
-            totals[1] += s
-            totals[2] += c
-            totals[3] += s-c
-        else:
-            n = 1 + draw() % 3
-            s = c = 0 if draw() % 3 == 0 else n*10
-            k, f = 1, 11
-            totals[4] += 1
-            totals[5] += n
-            totals[6] += c
-        columns[0][i] = k
-        columns[7][i] = f
-        for j, v in enumerate((s, c, s-c, n, n, c if k else 0), 1):
-            struct.pack_into("<Q", columns[j], i*8, v)
-        if (i+1) % ce.WIDTH == 0 or i+1 == ce.ROWS:
-            prefixes.append(batch.serialize(totals))
-    check(tuple(totals) == EXPECTED and len(prefixes) == 17, "different retail fixture")
-    return tuple(map(bytes, columns)), prefixes
+    """Use independent native generation of all columns and prefix ledgers."""
+    data = batch.isa.arm.run_checker(batch.CHECKER, ["retail"], [])
+    check(len(data) == 50_000_000 + 17*96, "different retail fixture")
+    columns = []
+    pos = 0
+    for size in ce.STRIDE:
+        stop = pos + ce.ROWS*size
+        columns.append(data[pos:stop])
+        pos = stop
+    prefixes = [data[at:at+96] for at in range(pos, len(data), 96)]
+    check(len(prefixes) == 17 and prefixes[-1] == batch.serialize(EXPECTED), "different retail fixture")
+    return tuple(columns), prefixes
 
 
 def execute(data, columns, prefixes, counter, reject):

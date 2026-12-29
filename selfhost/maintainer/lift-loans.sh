@@ -51,8 +51,8 @@ done
 printf '%s\n' 'fn write() { data[index()] = convert(&mut x) as u64; }' > "$out/place.mkt"
 "$out/lift-loans" < "$out/place.mkt" > "$out/kept"
 cmp "$out/place.mkt" "$out/kept"
-# The verifier includes a module larger than one MiB.
-dd if=/dev/zero bs=65536 count=32 2>/dev/null | tr '\000' ' ' > "$out/full"
+# The verifier includes a module larger than two MiB.
+dd if=/dev/zero bs=65536 count=64 2>/dev/null | tr '\000' ' ' > "$out/full"
 "$out/lift-loans" < "$out/full" > "$out/kept"
 cmp "$out/full" "$out/kept"
 printf ' ' >> "$out/full"

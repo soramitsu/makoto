@@ -47,6 +47,23 @@ and again under its negation together with the right disjunct.
 The unchanged arithmetic kernel checks the full reconstructed matrix
 for each grounded branch and the signed row `[-1]` for every other leaf.
 
+The `class-split` pair records `symbols::type_code_in#s554.postcondition.7`.
+Its eight selectors consume fifteen rows. In `makoto-boolean-cases/6`
+the first leaf regenerates eight arithmetic class matrices. The remaining
+seven congruence leaves each consume one row. Level 43 refuses this
+certificate. Level 44 checks it and rejects changes to the premise,
+selector, row count or weights. The `byte`, `disjunction`, `slice-pair`,
+`slice-decimal` and `closed-scalar` pairs exercise the other profile
+boundaries with the same private test entry point.
+
+The `repeated` and `computed-list` pairs exercise
+`makoto-closed-context/3` and `makoto-computed-data/2` at level 45.
+The checker can read a repeated unsigned literal after checking its
+length and index. It must establish the original closed proposition
+before accepting the constant contradiction. Level 44 leaves both
+pairs open. The tests change the expressions and the certificates
+independently, including an empty list and extra weight rows.
+
 An unsupported shape, incomplete specialization or exhausted budget
 earns no additional replay count. A malformed envelope, mismatched
 matrix or invalid weight on a recognized proof fails the check. Decoded

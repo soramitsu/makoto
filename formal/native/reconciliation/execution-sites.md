@@ -118,7 +118,7 @@ are part of the scalar family.
 outer Sail and repaired C gate, the getter, the call to `ConditionHolds`,
 the false return, and the nesting of the execution calls inside the
 true block. It maps 39 local names and two labels bijectively for
-the [condition interpreter](condition_body.py). [EntryCondition](EntryCondition.lean)
+the [condition interpreter](condition_programs/src/main.mkt). [EntryCondition](EntryCondition.lean)
 uses the four-bit stored condition and NZCV at the read. It makes no
 claim that fetch produced the architecturally intended condition.
 There are 1,022 such decoders, 433 targets and 5,547 arguments across
@@ -155,7 +155,8 @@ d=formal/native/reconciliation
 packet="$base/qualification-sail-20261221"
 arm="$base/qualification-dispatch-20261221/arm64"
 prior="$base/qualification-retry-20261221"
-python3.12 -OBS "$d/register_objects.py" --packet "$packet" --arm "$arm" \
+export KAMOTSU="$PWD/target/release/kamotsu"
+sh "$d/register_objects.sh" --packet "$packet" --arm "$arm" \
   --gmp "$gmp" --out "$work/objects"
 native=(--object "$work/objects/fixed/armv9.o" --gmp "$gmp")
 common=(--packet "$packet" --arm "$arm" --root "$prior" --lean-bin "$leanbin")

@@ -1,0 +1,120 @@
+use std::bit_fields::relative;
+use std::byte_writer::writer;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::decimal::digits;
+use std::file_args::read_argument;
+use std::json::item;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_string::encode;
+use std::json_text::compact;
+use std::little_endian::load32;
+use std::little_endian::load64;
+use std::sha256::hex;
+use std::template::render;
+
+struct Text { start: u64, offset: u64, length: u64 }
+
+// Translate only ranges wholly inside the immutable file-backed segment.
+fn locate(t: &Text, addr: u64, size: u64, file_size: usize) -> Option<usize> {
+    if addr < t.start || size > t.length || addr-t.start > t.length-size { return None; }
+    if t.offset > file_size as u64 || t.length > (file_size as u64)-t.offset { return None; }
+    let displacement = addr-t.start;
+    if displacement > u64::MAX-t.offset { return None; }
+    Some((t.offset+displacement) as usize)
+}
+
+// The ADRP addresses the page containing the instruction at word 13.
+// The immediate of ADD selects the 16-word table within that page.
+fn address(base: u64, code: &[u8]) -> Option<u64> {
+    if code.len() != 136 || base > u64::MAX-136 { return None; }
+    let page = load32(&code,52) as u64;
+    let add = load32(&code,56) as u64;
+    if (page & 0x9f00001f) != 0x9000000c || (add & 0xffc003ff) != 0x9100018c { return None; }
+    let pc = base+52;
+    let delta = (((page >> 5)&0x7ffff) << 2) | ((page >> 29)&3);
+    let aligned = relative(pc-pc%4096,delta,21,12)?;
+    let low = (add >> 10)&4095;
+    if low > u64::MAX-aligned { return None; }
+    Some(aligned+low)
+}
+
+fn instructions(code: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if code.len() != 136 { return None; }
+    let mut out = writer();
+    for i in 0usize..34 {
+        if i > 0 { put(&mut out,b", "); }
+        number(&mut out,load32(&code,4*i) as u64);
+    }
+    finish(out)
+}
+
+fn values(table: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if table.len() != 128 { return None; }
+    let mut out = writer();
+    for i in 0usize..16 {
+        if i > 0 { put(&mut out,b", "); }
+        number(&mut out,load64(&table,8*i));
+    }
+    finish(out)
+}
+
+fn digest(data: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let text = hex(&data);
+    copy(&text)
+}
+
+fn packet(base: u64, addr: u64, code: &[u8], image: &[u8], core: &[u8], table: &[u8])
+    -> Option<Vec<u8>> uses alloc,env,fs
+{
+    if code.len() != 136 || base > u64::MAX-136 || addr > u64::MAX-128 { return None; }
+    let bound = load32(&code,28) ^ 1u32;
+    let frozen = load32(&code,100) ^ 1024u32;
+    let args = [read_argument(5,1048576)?,read_argument(6,1048576)?,read_argument(7,1048576)?,
+                instructions(&code)?,digits(addr)?,digits(base)?,values(&table)?,
+                digits(bound as u64)?,digits(frozen as u64)?];
+    let model = read_argument(8,1048576)?;
+    let source = render(&model,&args)?;
+    let facts = [digest(&image)?,digest(&core)?,digits(base)?,digest(&code)?,digits(addr)?,
+                 digest(&table)?,digest(&source)?,digits(base+28)?,digits(base+100)?,digits(addr+120)?];
+    let receipt = read_argument(9,1048576)?;
+    let report = render(&receipt,&facts)?;
+    let quoted = encode(&source)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    put(&mut out,&quoted);
+    put(&mut out,b",");
+    put(&mut out,&report);
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs {
+    let raw = read_argument(1,4096)?;
+    let d = compact(&raw)?;
+    let layout = array_offsets(&d,0)?;
+    if layout.len() != 4 { return None; }
+    let base = unsigned(&d,item(&d,0,0))?;
+    let t = Text { start:unsigned(&d,item(&d,0,1))?, offset:unsigned(&d,item(&d,0,2))?,
+                   length:unsigned(&d,item(&d,0,3))? };
+    let code = read_argument(2,4096)?;
+    let image = read_argument(3,67108864)?;
+    let core = read_argument(4,16777216)?;
+    let at = locate(&t,base,136,image.len())?;
+    if at > 67108864 || at+136 > image.len() || !equal(&code,&image[at..at+136]) { return None; }
+    let addr = address(base,&code)?;
+    let start = locate(&t,addr,128,image.len())?;
+    if start > 67108864 || start+128 > image.len() { return None; }
+    packet(base,addr,&code,&image,&core,&image[start..start+128])
+}
+
+fn main() -> u8 uses env,fs,alloc,io {
+    match run() {
+        Some(bytes) => { print_bytes(&bytes); 0 },
+        None => { eprint_bytes(b"invalid linked CRC range\n"); 1 },
+    }
+}

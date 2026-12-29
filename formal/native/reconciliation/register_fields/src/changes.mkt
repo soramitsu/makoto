@@ -1,0 +1,87 @@
+use layout::Field;
+use std::bytes::equal;
+use std::byte_pattern::all;
+use std::byte_pattern::Hit;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+
+fn accepts(pattern: &[u8], body: &[u8], unfold: bool) -> bool uses alloc {
+    if !unfold { return code::matches(&pattern,&body); }
+    match offset::fold(&body) {
+        Some(raw) => code::matches(&pattern,&raw),
+        None => false,
+    }
+}
+
+fn flipped(body: &[u8], hit: &Hit) -> Option<Vec<u8>> uses alloc {
+    if hit.captures.len() != 1 || hit.end > body.len() || hit.end <= hit.start || hit.end-hit.start <= 9 { return None; }
+    let pos = std::decimal::parse_u64(&hit.captures[0])?;
+    let bad = std::decimal::digits(pos ^ 1)?;
+    std::source_text::replace_span(&body,hit.start+8,hit.end-1,&bad)
+}
+
+// A textual prefix replacement could also change a longer temporary.
+fn collapse(body: &[u8], first: &[u8], second: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    let mut at = 0usize;
+    while at < body.len()
+        invariant at <= body.len()
+        decreases body.len()-at
+    {
+        let word = match std::byte_fields::identifier(&body,at) {
+            Some(token) => token,
+            None => { break; },
+        };
+        if word.end <= at || word.end > body.len() || word.start > word.end || word.start < at { return None; }
+        if equal(&body[word.start..word.end],&second) {
+            put(&mut out,&body[at..word.start]);
+            put(&mut out,&first);
+        } else { put(&mut out,&body[at..word.end]); }
+        at = word.end;
+    }
+    put(&mut out,&body[at..body.len()]);
+    finish(out)
+}
+
+pub fn validate(f: &Field, body: &[u8], control: bool) -> Option<bool> {
+    if body.len() == 0 { return None; }
+    let unfold = control && equal(&f.key,b"z_update_DBGOSLSR_Type_OSLM");
+    let template = code::template(&f)?;
+    if !accepts(&template,&body,unfold) { return None; }
+    let offsets = all(&body,b"INT64_C(@d@)")?;
+    let mut first = offsets.len();
+    let mut last = offsets.len();
+    for i in 0usize..offsets.len() {
+        if i >= offsets.len() { return None; }
+        let at = offsets[i].start;
+        if at > body.len() { return None; }
+        if at > 0 && body[at-1] == 85 { continue; }
+        if first == offsets.len() { first = i; }
+        last = i;
+    }
+    if last >= offsets.len() || first >= offsets.len() { return None; }
+    let bad = flipped(&body,&offsets[last])?;
+    if accepts(&template,&bad,unfold) { return None; }
+    if unfold {
+        let unused = flipped(&body,&offsets[first])?;
+        if accepts(&template,&unused,true) { return None; }
+    }
+    let scratch = all(&body,b"RECREATE(@w@)(&zghz3@d@);")?;
+    if scratch.len() == 0 { return Some(false); }
+    let names = all(&body,b"RECREATE(sail_int)(&@w@);")?;
+    if names.len() < 2 || names[0].captures.len() != 1 || names[1].captures.len() != 1 { return None; }
+    let alias = collapse(&body,&names[0].captures[0],&names[1].captures[0])?;
+    if accepts(&template,&alias,unfold) { return None; }
+    Some(true)
+}
+pub fn check(rows: &[Field], bodies: &[u8]) -> Option<Vec<u8>> {
+    let index = std::json_object::index(&bodies,0)?;
+    if rows.len() == 0 || rows.len() != index.keys.len() { return None; }
+    for i in 0usize..rows.len() {
+        let pos = std::json_object::get(&index,&rows[i].key)?;
+        let body = std::json_value::string(&bodies,pos)?;
+        let checked = validate(&rows[i],&body,rows.len() == 1959)?;
+    }
+    std::bytes::copy(b"ok")
+}

@@ -6,7 +6,7 @@ From `formal/lean`, with Kamotsu from this checkout available, run
 lake build Makoto.V2 Makoto.Proof.Seq Makoto.Proof.Termination
 lake env bash audit/NativeProof/text_contracts.sh --kvstore
 lake env bash audit/NativeProof/kvstore_decrease.sh --release
-python3 -B audit/NativeProof/kvstore_controls.py
+bash audit/NativeProof/kvstore_controls.sh
 ```
 
 The first audit builds the Rust observer and the Makoto binder in a
@@ -24,7 +24,7 @@ leanchecker replays it. The controls change the ordered inventory,
 propositions, theorem slots and axiom checks, then restore the exact
 original bytes.
 
-The [coverage driver](../linked_library_coverage.py) uses the same binder
+The [coverage driver](../linked_library_coverage.sh) uses the same binder
 for the text, collections and kvstore modules when given `--prove-all`.
 
 ## Store descent and return statements

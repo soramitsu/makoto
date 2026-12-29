@@ -5,10 +5,11 @@ import json
 import re
 import sys
 
-from dispatch_formals import encode
+from dispatch_audit import DecoderSignatures
 import operand_proofs as proof
 from open_operands import abi, check, dims, read
 
+encode = DecoderSignatures.encode
 REPORT = "40cd78e10f0ab03c3768a409df5501ba06f633701a408e3940c8f0fba0800316"
 ROWS = proof.HERE/"effect_flow/Rows.lean.in"
 IMPORTS = "import EffectRows\nopen NiuePay.EffectGraph"

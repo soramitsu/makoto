@@ -1,0 +1,216 @@
+mod machine;
+mod cases;
+mod encoder;
+use std::file_args::read_argument;
+use std::bytes::equal;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::json::field;
+use std::json::item;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::same_encoded;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_members::object;
+use std::json_order::sorted_ascii;
+use std::file_args::path_argument;
+
+fn path(root: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match std::path::join(&root,&name) { Ok(p) => Some(p), Err(_) => None, }
+}
+
+fn read(root: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let p = path(&root,&name)?;
+    match std::file_snapshot::read(&p,134217728) { Ok(data) => Some(data), Err(_) => None, }
+}
+
+fn json(root: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let data = read(&root,&name)?;
+    sorted_ascii(&data)
+}
+
+fn digest(root: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let p = path(&root,&name)?;
+    match std::file_snapshot::digest(&p,1073741824) { Ok(s) => copy(&s.hash), Err(_) => None, }
+}
+
+fn check_mutations(work: &[u8], image: &[u8], code: &[u8], edits: &[u8], create: bool) -> Option<()> uses alloc,fs {
+    // Use the exact text range returned by the Mach-O reader. There must be
+    // only one copy, including the instruction padding.
+    if !std::source_text::unique(&image,&code) { return None; }
+    let start = std::bytes::find(&image,&code,0);
+    if start >= image.len() || code.len() > image.len()-start { return None; }
+    let rows = array_offsets(&edits,0)?;
+    if rows.len() != 5 { return None; }
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        let name = string(&edits,item(&edits,row,0))?;
+        let word = unsigned(&edits,item(&edits,row,1))?;
+        let value = unsigned(&edits,item(&edits,row,2))?;
+        if word >= (code.len()/4) as u64 || value > 4294967295 { return None; }
+        let index = word as usize;
+        if index >= code.len()/4 || index > (usize::MAX-start)/4 { return None; }
+        let mut data = copy(&image)?;
+        let at = start+index*4;
+        let ok = std::little_endian::store32(&mut data,at,value as u32);
+        if !ok { return None; }
+        let file = concat(&name,b".dylib")?;
+        if create {
+            let dest = path(&work,&file)?;
+            match std::fs::write_new(&dest,&data) { Ok(_) => {}, Err(_) => { return None; }, }
+        } else {
+            let previous = read(&work,&file)?;
+            if !equal(&previous,&data) { return None; }
+        }
+    }
+    Some(())
+}
+
+fn request(stage: &[u8], work: &[u8], jobs: u64, create: bool) -> Option<Vec<u8>> uses alloc,fs {
+    if jobs < 1 || jobs > 32 { return None; }
+    let core = read(&stage,b"library.core.json")?;
+    let identity = encoder::reviewed(&core)?;
+    let image = read(&stage,b"libnorito_string.dylib")?;
+    let hash = std::sha256::hex(&image);
+    let symbols = json(&work,b"code")?;
+    let exported = json(&work,b"export")?;
+    let rows = array_offsets(&symbols,0)?;
+    if rows.len() != 1 { return None; }
+    let pc = item(&symbols,rows[0],0);
+    if unsigned(&symbols,pc)? != unsigned(&exported,0)? { return None; }
+    let encoded = string(&symbols,item(&symbols,rows[0],1))?;
+    let code = std::hex::decode(&encoded)?;
+    let controls = machine::controls(&code)?;
+    check_mutations(&work,&image,&code,&controls,create)?;
+    let tasks = cases::tasks()?;
+    let mut out: Vec<u8> = vec_new();
+    let count = std::decimal::digits(jobs)?;
+    add(&mut out,b"jobs",&count,false)?;
+    add(&mut out,b"image_sha256",&hash,true)?;
+    add(&mut out,b"canonical_core",&identity,true)?;
+    add_value(&mut out,b"entry_address",&symbols,pc)?;
+    add(&mut out,b"controls",&controls,false)?;
+    add(&mut out,b"tasks",&tasks,false)?;
+    object(&out)
+}
+
+fn partitions(stage: &[u8], obs: &[u8], plan: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let frame = path(&stage,b"frame")?;
+    let tasks = array_offsets(&plan,field(&plan,0,b"tasks"))?;
+    let groups = field(&obs,0,b"counts");
+    let counts = member_offsets(&obs,groups)?;
+    if tasks.len() != 32 || counts.len() != tasks.len() { return None; }
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..tasks.len() {
+        if i >= tasks.len() { return None; }
+        let name = string(&plan,item(&plan,tasks[i],0))?;
+        let dir = path(&frame,&name)?;
+        let src = digest(&dir,b"FrameCandidate.lean")?;
+        let cnf = digest(&dir,b"problem.cnf")?;
+        let lrat = digest(&dir,b"refutation.lrat")?;
+        let at = field(&obs,groups,&name);
+        let steps = field(&obs,at,b"caller_instructions");
+        let crc = field(&obs,at,b"crc_calls");
+        let zero = field(&obs,at,b"darwin_bzero_calls");
+        let n = unsigned(&obs,steps)?;
+        if n == 0 || unsigned(&obs,crc)? > n || unsigned(&obs,zero)? > n { return None; }
+        let mut row: Vec<u8> = vec_new();
+        add_value(&mut row,b"caller_instructions",&obs,steps)?;
+        add_value(&mut row,b"crc_calls",&obs,crc)?;
+        add_value(&mut row,b"darwin_bzero_calls",&obs,zero)?;
+        add(&mut row,b"obligation_sha256",&src,true)?;
+        add(&mut row,b"cnf_sha256",&cnf,true)?;
+        add(&mut row,b"lrat_sha256",&lrat,true)?;
+        let record = object(&row)?;
+        add(&mut out,&name,&record,false)?;
+    }
+    object(&out)
+}
+
+fn report(stage: &[u8], work: &[u8], name: &[u8], plan: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let previous = json(&work,b"request")?;
+    if !equal(&plan,&previous) || !std::bytes::starts_with(&name,b"proofs-") { return None; }
+    let obs = json(&work,b"observations")?;
+    let hashes = field(&plan,0,b"image_sha256");
+    let prefix = field(&obs,0,b"preflight");
+    let checksum = field(&obs,0,b"crc64");
+    let termination = field(&obs,0,b"crc64_progress");
+    if !same_encoded(&plan,hashes,&obs,field(&obs,prefix,b"image_sha256"))
+        || !same_encoded(&plan,hashes,&obs,field(&obs,checksum,b"image_sha256"))
+        || !same_encoded(&plan,hashes,&obs,field(&obs,termination,b"image_sha256"))
+        || !same_encoded(&plan,field(&plan,0,b"entry_address"),&obs,field(&obs,prefix,b"entry")) { return None; }
+    let changes = array_offsets(&plan,field(&plan,0,b"controls"))?;
+    let rejected = array_offsets(&obs,field(&obs,0,b"rejected"))?;
+    if changes.len() != rejected.len() { return None; }
+    for i in 0usize..changes.len() {
+        if i >= changes.len() || i >= rejected.len()
+            || !same_encoded(&plan,item(&plan,changes[i],0),&obs,rejected[i]) { return None; }
+    }
+    let paths = partitions(&stage,&obs,&plan)?;
+    let mut data: Vec<u8> = vec_new();
+    add(&mut data,b"proof_directory",&name,true)?;
+    add_value(&mut data,b"image_sha256",&plan,hashes)?;
+    add_value(&mut data,b"canonical_core",&plan,field(&plan,0,b"canonical_core"))?;
+    add(&mut data,b"symbol",b"_makoto_13norito_string_7strings_encode",true)?;
+    add_value(&mut data,b"entry_address",&plan,field(&plan,0,b"entry_address"))?;
+    add_value(&mut data,b"preflight",&obs,prefix)?;
+    add(&mut data,b"partitions",&paths,false)?;
+    add_value(&mut data,b"crc64",&obs,checksum)?;
+    add_value(&mut data,b"crc64_progress",&obs,termination)?;
+    add_value(&mut data,b"rejected_mutations",&obs,field(&obs,0,b"rejected"))?;
+    add(&mut data,b"domain",b"initialized disjoint Darwin ABI loans, a valid Text, immutable descriptors and borrowed input",true)?;
+    add(&mut data,b"runtime_assumptions",b"[\"Darwin memcpy copies its disjoint ranges and returns\",\"Darwin bzero zeroes its range and returns\"]",false)?;
+    add(&mut data,b"property",b"bad alignment, capacity or stored length returns zero before writing; otherwise a 16-byte schema writes the compact frame and returns its size, and a rejected schema writes only the compact length and text before returning zero",true)?;
+    add(&mut data,b"proof_scope",b"strings::encode and its linked checksum helper on the modeled ARM64 subset",true)?;
+    add(&mut data,b"complete_native_codegen",b"false",false)?;
+    let doc = object(&data)?;
+    let pretty = std::json_text::indented(&doc,2)?;
+    concat(&pretty,b"\n")
+}
+
+fn run() -> Option<Vec<u8>> uses env, fs, alloc {
+    let mut mode = [0u8;16];
+    let mut extra = [0u8;1];
+    let len = os_arg(1, &mut mode);
+    if len <= 0 { return None; }
+    if equal(&mode[0..len as usize], b"tasks") {
+        let end = os_arg(2, &mut extra);
+        if end != -2 { return None; }
+        return cases::tasks();
+    }
+    let create = equal(&mode[0..len as usize],b"request");
+    if create || equal(&mode[0..len as usize],b"report") {
+        let end = os_arg(5,&mut extra);
+        if end != -2 { return None; }
+        let stage = path_argument(2)?;
+        let work = path_argument(3)?;
+        let raw = path_argument(4)?;
+        let jobs = std::decimal::canonical_u64(&raw)?;
+        let plan = request(&stage,&work,jobs,create)?;
+        if create { return Some(plan); }
+        let name = std::path::file_name(&stage)?;
+        return report(&stage,&work,&name,&plan);
+    }
+    let end = os_arg(3, &mut extra);
+    if end != -2 { return None; }
+    let data = read_argument(2, 134217728)?;
+    if equal(&mode[0..len as usize], b"descriptor") { return cases::descriptor(&data); }
+    if equal(&mode[0..len as usize], b"refusal") { return cases::refusal(&data); }
+    if equal(&mode[0..len as usize], b"abi") { return encoder::abi(&data); }
+    if equal(&mode[0..len as usize], b"reviewed") { return encoder::reviewed(&data); }
+    if equal(&mode[0..len as usize], b"decode") { return machine::decode(&data); }
+    if equal(&mode[0..len as usize], b"controls") { return machine::controls(&data); }
+    if equal(&mode[0..len as usize], b"partition") { return cases::partition(&data); }
+    None
+}
+
+fn main() -> u8 uses env, fs, alloc, io {
+    match run() {
+        Some(value) => { print_bytes(&value); 0 },
+        None => { eprint_bytes(b"invalid public frame observation\n"); 1 },
+    }
+}

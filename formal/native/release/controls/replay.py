@@ -9,8 +9,7 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1]))
 from core_binding import encoded, run_checker
-from flow import PIN, linkage
-from macho import Image, require
+from macho import Image, PIN, linkage, require
 from norito import sha, write_json
 from release import checksum_domains as checksum
 from release.acyclic_progress import compile_module
@@ -78,8 +77,8 @@ def check_crc(image, core, out):
 
 def check_witnesses(group, image, core, edits, out, core_data):
     from core_verify import equivalence
-    from release.frame_primitives import project
-    from release.scalar_progress import obligation
+    from release.header_writer import primitive_projection
+    from release.link_slot_memory import scalar_obligation
 
     pairs, reports = [], {}
     for case, site, _, addr, original, altered in edits:
@@ -87,12 +86,12 @@ def check_witnesses(group, image, core, edits, out, core_data):
         name = case['caller'].split('::')[1]
         if group == 'progress':
             for label, changed, bound, expected in case['tests']:
-                source, _ = obligation(image, core, fid, addr, altered if changed else original,
+                source, _ = scalar_obligation(image, core, fid, addr, altered if changed else original,
                                        bound=bound, witness=(case['values'], expected))
                 checksum.lean(out/label, 'ProgressWitness', source)
             print('Two-byte store accepted on the original and rejected on the one-instruction budget and self-branch')
         elif group == 'frame':
-            pairs.append([project(image, core, core['fns'][fid], addr, body, label+'_'+name)
+            pairs.append([primitive_projection(image, core, core['fns'][fid], addr, body, label+'_'+name)
                           for body, label in ((original, 'original'), (altered, 'changed'))])
             reports[name] = dict(pc=site['pc'], original=site['before'], replacement=site['after'],
                                  arguments=case['arguments'])
@@ -115,7 +114,7 @@ def check_witnesses(group, image, core, edits, out, core_data):
 
 
 def container(image, core, caller, addr, data):
-    from release import array_read_progress, normal_effects
+    from release import link_slot_memory, normal_effects
     from release import span_writer_result, string_results
     from utf8 import Routine
 
@@ -130,9 +129,9 @@ def container(image, core, caller, addr, data):
         normal_effects.reader_cases(caller.split('::')[1], addr, data, targets['payload::get_prefix'],
                                     targets['simdutf8::valid_utf8'], control=True)
     elif caller == 'payload::read_array':
-        array_read_progress.read_paths(r)
+        link_slot_memory.array_plan(r, 'read')
     elif caller == 'payload::write_array':
-        array_read_progress.write_paths(r)
+        link_slot_memory.array_plan(r, 'write')
     elif caller == 'text::write':
         span_writer_result.copy_tail(r, True, linkage(image)[0])
     else:
@@ -140,33 +139,33 @@ def container(image, core, caller, addr, data):
 
 
 def memory(image, core, mutant, caller, fid, out):
-    from release import fields, memory_domains as domains, span_writer_result
-    import text_copy
+    from release import link_slot_memory, sha_stream_bounds, span_writer_result
     from utf8 import Routine
 
     imports, _ = linkage(image)
     entry = mutant.core_entries(core)[fid]
     r = Routine(*entry)
     if caller == 'payload::finish_field':
-        fields.lift(r, imports)
+        link_slot_memory.field_lemmas(r, imports)
     elif caller == 'payload::copy_bytes':
-        text_copy.trace(r.words, r.base, imports, True, True)
+        link_slot_memory.copy_trace(entry[1], r.base, imports, True, True)
     elif caller == 'payload::put_span':
         span_writer_result.copy_tail(r, False, imports)
     elif caller == 'text::write':
-        goal = domains.bulk_path(r, True, True, 0x224)
+        goal = link_slot_memory.bulk_path(r, True, True, 0x224)
         module = out/'IncorrectMemoryDomain.lean'
         module.write_text((HERE.parent/'memory_domains.lean.inc').read_text()+'\n'+goal+'\n')
-        proc = subprocess.run(['lean', module], cwd=text_copy.FORMAL, stdout=subprocess.PIPE,
+        proc = subprocess.run(['lean', module], cwd=PIN, stdout=subprocess.PIPE,
                               stderr=subprocess.STDOUT, text=True)
         if proc.returncode != 0:
             raise ValueError(proc.stdout)
     elif caller == 'sha2::clear_tail':
-        domains.clear_tail(r, 64, 32)
+        run_checker("release/copy_paths", ["clear"], [encoded([64, 32]), entry[1]])
     elif caller == 'sha512::finalize':
         idx, = (i for i, f in enumerate(core['fns']) if f['name'] == {'module': 'sha512', 'name': 'compress'})
         compressor = image.core_entries(core)[idx][0]
-        domains.finalizer(mutant, imports, entry, compressor, 128, entry[0]+0xd8)
+        rows = sha_stream_bounds.padding_calls(mutant, imports, entry, compressor, 128)
+        run_checker("release/copy_paths", ["finalize"], [encoded([128, entry[0]+0xd8, rows])])
     else:
         raise RuntimeError('unknown memory lift')
 
@@ -252,8 +251,9 @@ def setup_words(group, image, core, release):
 
     from utf8 import Routine
     if group == 'length_write':
-        from length_write import core_binding, prove, text_write, trace_routine, wrapper
-        ids = core_binding(core)
+        from native_suite import bind_writer, width_partition_lemmas, writer_proof
+        ids = bind_writer(core)
+        widths = encoded(width_partition_lemmas())
     else:
         ids = {(f['name']['module'], f['name']['name']): i for i, f in enumerate(core['fns'])}
     entries = image.core_entries(core)
@@ -262,15 +262,15 @@ def setup_words(group, image, core, release):
         return entries[ids[module, name]][0]
 
     if group == 'length_read':
-        from length_read import get_prefix, wrapper
+        from native_suite import prefix_check
         decoder = address('payload', 'get_prefix')
         fixed = address('payload', 'read_word')
 
         def observe_reader(mutant, idx, tmp):
             changed = mutant.core_entries(core)
             try:
-                get_prefix(Routine(*changed[ids['payload', 'get_prefix']]), fixed)
-                wrapper(Routine(*changed[ids['payload', 'read_count']]), decoder, True)
+                prefix_check("--decode", Routine(*changed[ids['payload', 'get_prefix']]), fixed)
+                prefix_check("--dense", Routine(*changed[ids['payload', 'read_count']]), decoder)
             except (ValueError, KeyError) as exc:
                 return str(exc)
             return None
@@ -282,15 +282,21 @@ def setup_words(group, image, core, release):
 
         def observe_writer(mutant, idx, tmp):
             changed = mutant.core_entries(core)
+            def check(module, name, mode):
+                r = Routine(*changed[ids[module, name]])
+                data = dict(base=r.base, code=r.words, target=prefix, copy=address('text', 'copy'),
+                            label='boundary' if idx == 18 else 'mut')
+                inputs = [encoded(data)] + ([widths] if mode == 'trace' else [])
+                return json.loads(run_checker('length_write', [mode], inputs))
+
             if idx == 18:
                 # Equality is absent from the sampled traces. Require the
                 # traces to pass and Lean to reject the universal bound.
-                lemmas = []
-                trace_routine(Routine(*changed[ids['payload', 'put_prefix']]), 'boundary', lemmas)
+                _, lemmas = check('payload', 'put_prefix', 'trace')
                 path = tmp / 'lean-rejection.log'
                 try:
                     with path.open('w') as log:
-                        prove(lemmas, tmp / 'proof', log)
+                        writer_proof(lemmas, tmp / 'proof', log)
                 except subprocess.CalledProcessError:
                     message = path.read_text()
                     if 'omega could not prove' not in message:
@@ -298,9 +304,9 @@ def setup_words(group, image, core, release):
                     return 'omega could not prove'
                 return None
             try:
-                trace_routine(Routine(*changed[ids['payload', 'put_prefix']]), 'mut', [])
-                wrapper(Routine(*changed[ids['payload', 'write_length']]), prefix, False)
-                text_write(Routine(*changed[ids['text', 'write']]), prefix, address('text', 'copy'))
+                check('payload', 'put_prefix', 'trace')
+                check('payload', 'write_length', 'wrapper')
+                check('text', 'write', 'text')
             except (ValueError, KeyError) as exc:
                 return str(exc)
             return None
@@ -308,22 +314,21 @@ def setup_words(group, image, core, release):
         return observe_writer
 
     if group == 'text_object':
-        from crc16 import VerificationError
-        from flow import linkage
-        from text_object import assign, constructor, release_assign
+        from macho import linkage
+        from native_suite import text_assignment, text_layout
 
         def observe_text(mutant, idx, tmp):
             changed = mutant.core_entries(core)
             imports, probes = linkage(mutant)
             try:
-                constructor(Routine(*changed[ids['text', 'empty']]), mutant, imports, probes, {})
+                text_layout(Routine(*changed[ids['text', 'empty']]), mutant, imports, probes)
                 routine = Routine(*changed[ids['text', 'assign']])
                 valid = address('simdutf8', 'valid_utf8')
                 if release:
-                    release_assign(routine, valid, imports, {})
+                    text_assignment(routine, valid, imports=imports)
                 else:
-                    assign(routine, valid, address('text', 'copy'), {})
-            except VerificationError as exc:
+                    text_assignment(routine, valid, copy=address('text', 'copy'))
+            except ValueError as exc:
                 return str(exc)
             return None
 

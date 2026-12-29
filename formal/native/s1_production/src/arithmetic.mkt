@@ -1,0 +1,135 @@
+use std::bytes::equal;
+use std::bytes::copy;
+use std::json_members::add;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::decimal::digits;
+use std::template::render_one;
+use std::source_text::replace_unique;
+
+fn prepare_sum(i: u64, src: &[u8], specification: &[u8], folder: &[u8]) -> Option<()> uses alloc,fs {
+    let expr = if i == 1 { copy(b"y + x")? } else if i == 2 { copy(b"x + x")? } else { copy(b"x + y")? };
+    let bound = if i == 3 { copy(b"4294967296")? } else { copy(b"4294967295")? };
+    let source = replace_unique(&src,b"x + y",&expr)?;
+    let contract = replace_unique(&specification,b"4294967295",&bound)?;
+    files::save(&folder,b"main.mkt",&source)?;
+    files::save(&folder,b"main.spec.mkt",&contract)?;
+    if i == 2 {
+        return files::save(&folder,b"opens",b"[\"main::add#s0.overflow.1\",\"main::add#s1.postcondition.1\"]");
+    }
+    if i == 3 {
+        return files::save(&folder,b"opens",b"[\"main::add#s0.overflow.1\"]");
+    }
+    files::save(&folder,b"opens",b"[]")
+}
+
+pub fn prepare(kind: &[u8], index: u64, src: &[u8], specification: &[u8], folder: &[u8]) -> Option<()> {
+    if folder.len() == 0 || index > 3 { return None; }
+    if index == 0 {
+        if !equal(&kind,b"addition") && !equal(&kind,b"scalar") && !equal(&kind,b"flow") { return None; }
+        files::save(&folder,b"main.mkt",&src)?;
+        files::save(&folder,b"main.spec.mkt",&specification)?;
+        return files::save(&folder,b"opens",b"[]");
+    }
+    if equal(&kind,b"addition") { return prepare_sum(index,&src,&specification,&folder); }
+    if !equal(&kind,b"scalar") || index != 1 { return None; }
+    let source = replace_unique(&src,b"a + b + c",b"a + b + b")?;
+    files::save(&folder,b"main.mkt",&source)?;
+    files::save(&folder,b"main.spec.mkt",&specification)?;
+    files::save(&folder,b"opens",b"[\"main::combine#s1.overflow.1\",\"main::combine#s2.postcondition.1\"]")
+}
+
+pub fn change(kind: &[u8], raw: &[u8]) -> Option<Vec<u8>> {
+    if !equal(&kind,b"extra") && !equal(&kind,b"altered") { return None; }
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"mode",&kind,true)?;
+    add(&mut fields,b"raw",&raw,true)?;
+    files::packet(&fields)
+}
+
+fn observed(folder: &[u8], index: u64) -> Option<Vec<u8>> uses alloc,fs {
+    let n = digits(index)?;
+    let core_file = render_one(b"@0@/core.json",&n)?;
+    let inventory_file = render_one(b"@0@/inventory.json",&n)?;
+    let raw = files::load(&folder,&core_file)?;
+    let info = files::load(&folder,&inventory_file)?;
+    let syntax = core_tree::tree(&raw)?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"info",&info,false)?;
+    add(&mut fields,b"raw",&raw,true)?;
+    add(&mut fields,b"tree",&syntax,true)?;
+    files::packet(&fields)
+}
+
+pub fn cases(kind: &[u8], controls: bool, folder: &[u8], templates: &[u8])
+    -> Option<Vec<u8>>
+{
+    if folder.len() == 0 { return None; }
+    let mut fields: Vec<u8> = vec_new();
+    let mut count = 1u64;
+    if equal(&kind,b"addition") {
+        if controls {
+            count = 4;
+            let extra = files::load(&folder,b"extra")?;
+            let altered = files::load(&folder,b"altered")?;
+            let first = core_tree::tree(&extra)?;
+            let second = core_tree::tree(&altered)?;
+            add(&mut fields,b"extra",&first,true)?;
+            add(&mut fields,b"altered",&second,true)?;
+        }
+    } else if equal(&kind,b"scalar") {
+        if controls { count = 2; }
+    } else if !equal(&kind,b"flow") { return None; }
+    let mut w = writer();
+    put(&mut w,b"[");
+    for i in 0u64..count {
+        if i != 0 { put(&mut w,b","); }
+        let data = observed(&folder,i)?;
+        put(&mut w,&data);
+    }
+    put(&mut w,b"]");
+    let all = finish(w)?;
+    add(&mut fields,b"cases",&all,false)?;
+    add(&mut fields,b"mode",&kind,true)?;
+    add(&mut fields,b"templates",&templates,false)?;
+    let request = files::packet(&fields)?;
+    let doc = std::json_order::sorted_utf8(&request)?;
+    if doc.len() == 0 { return None; }
+    Some(doc)
+}
+
+pub fn loans(records: &[u8], folder: &[u8]) -> Option<Vec<u8>> {
+    if folder.len() == 0 { return None; }
+    let mut pos = 0usize;
+    let mut accepted = 0usize;
+    let mut w = writer();
+    for i in 0usize..729 {
+        let line = std::byte_fields::line(&records,pos)?;
+        if line.start > line.end || line.end > records.len() { return None; }
+        let verdict = copy(&records[line.start..line.end])?;
+        if equal(&verdict,b"ok") {
+            if accepted >= 729 { return None; }
+            accepted += 1;
+        } else if !equal(&verdict,b"E0652") { return None; }
+        let start = line.next;
+        pos = start;
+        for j in 0usize..3 {
+            let body = std::byte_fields::line(&records,pos)?;
+            if body.next <= pos { return None; }
+            pos = body.next;
+        }
+        if start >= pos || pos > records.len() { return None; }
+        let n = digits(i as u64)?;
+        let name = render_one(b"probe-@0@.mkt",&n)?;
+        files::save(&folder,&name,&records[start..pos])?;
+        put(&mut w,&name);
+        put(&mut w,b" ");
+        put(&mut w,&verdict);
+        put(&mut w,b"\n");
+    }
+    if pos != records.len() || accepted != 402 { return None; }
+    let plan = finish(w)?;
+    if plan.len() == 0 { return None; }
+    Some(plan)
+}

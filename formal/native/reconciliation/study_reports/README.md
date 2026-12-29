@@ -1,13 +1,16 @@
 # Replaying the comparison studies
 
 Use a Kamotsu built from this checkout. The standalone checks use jq.
-The Python tests exercise the archive host and need no solver or emulator.
+The [native timing fixtures](../grouped_reports/src/study.mkt) also
+exercise the independent benchmark gate through the archive host.
+Those controls need no solver or emulator.
 
 ```sh
 export KAMOTSU="$(command -v kamotsu)"
 d=formal/native/reconciliation
 sh "$d/study_reports/test.sh"
-python3.12 -BS "$d/vector_verify_tests.py" Study
+sh "$d/grouped_reports/test.sh"
+python3.12 -BS "$d/qualify_collected.py" --controls
 ```
 
 With the original measurement tree, choose a new directory per command.

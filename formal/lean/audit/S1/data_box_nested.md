@@ -32,7 +32,7 @@ behavior. The existing validator and external contract assumptions
 ## Reproduce
 
 Use Lean 4.30.0 and a built `target/release/makotoc`. From the repository
-root, set `S1_CACHE` to a matching successful [data_package.py](data_package.md)
+root, set `S1_CACHE` to a matching successful [data_package.sh](data_package.md)
 proof directory, or let the first command build one.
 
 ~~~sh
@@ -41,7 +41,7 @@ audit="$PWD/formal/lean/audit/S1"
 work=$(mktemp -d)
 if [ -z "${S1_CACHE:-}" ]; then
   S1_CACHE="$work/cache"
-  python3 -B "$audit/data_package.py" --work "$S1_CACHE" --jobs 2
+  sh "$audit/data_package.sh" --work "$S1_CACHE" --jobs 2
 fi
 sh "$audit/service.sh" data_box_nested --checked "$S1_CACHE" \
   --compiler "$PWD/target/release/makotoc" --work "$work/nested"

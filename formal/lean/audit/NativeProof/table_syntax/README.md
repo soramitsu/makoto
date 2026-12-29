@@ -13,7 +13,7 @@ The [expression reader](src/expr.mkt) preserves control flow, calls,
 operands and explicit casts. The [unit reader](src/main.mkt) also records
 each byte load, function signature and the declaration and body indices.
 The host uses these indices to select the original syntax trees for the
-[interpreter](../local_c_preservation.py). The typed pass retains
+[interpreter](../local_c_preservation.sh). The typed pass retains
 lvalue conversions and the operand types of the three read wrappers.
 Volatile and atomic loads fail this projection.
 
@@ -40,8 +40,8 @@ run the live audit with a history directory containing `process.c`,
 commands with `--sanitize` for the instrumented build.
 
 ```sh
-python3 -B local_memory_sites.py --history "$history" --controls
-python3 -B local_memory_sites.py --history "$history" --controls --readback
+bash local_memory_sites.sh --history "$history" --controls
+bash local_memory_sites.sh --history "$history" --controls --readback
 ```
 
 Each variant exercises the seven clock mutations in both translation

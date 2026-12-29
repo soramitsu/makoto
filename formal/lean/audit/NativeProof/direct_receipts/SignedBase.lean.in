@@ -1,0 +1,37 @@
+import audit.NativeProof.Axioms
+import audit.NativeProof.DirectClosureBase
+open NativeProof EvidenceReplay EvidenceWire DirectClosureReceipt DirectClosureBase
+namespace SignedBase
+def before : Bytes := @BEFORE@
+def afterBase : Bytes := @AFTER@
+def beforePrefix : Bytes := @LEFT@
+def afterPrefix : Bytes := @RIGHT@
+theorem originalPrefix : leading before = beforePrefix := by decide +kernel
+theorem replacementPrefix : leading afterBase = afterPrefix := by decide +kernel
+theorem equalWidths : (leading afterBase).length = (leading before).length := by
+  rw [originalPrefix, replacementPrefix]
+  decide
+def expected (id : String) (digest : Bytes) : Expected := ⟨EvidenceSource.profile,before,id,digest⟩
+def targetBytes (bs : Bytes) : Bytes := afterPrefix ++ bs.drop beforePrefix.length
+
+theorem packed_transfer (id : String) (digest bytes : Bytes)
+    (packed : canonical (certificate (expected id digest)) = some bytes) :
+    canonical (certificate {expected id digest with base := afterBase}) = some (targetBytes bytes) := by
+  have transfer := canonical_other (expected id digest) afterBase bytes equalWidths packed
+  simpa only [replaceBase, expected, originalPrefix, replacementPrefix, targetBytes] using transfer
+
+theorem receipt_transfer (backend : Matrix → Weights → Bool) (ps : List Form) (g : Form) (w : Nat)
+    (id : String) (digest bytes : Bytes) (dg : digest.length = 32)
+    (packed : canonical (certificate (expected id digest)) = some bytes)
+    (ok : replayWith backend ps g w (expected id digest) bytes = some ()) :
+    replayWith backend ps g w {expected id digest with base := afterBase} (targetBytes bytes) = some () := by
+  have transfer := replay_other backend ps g w (expected id digest) afterBase bytes
+    (by change before.length = 32; decide) dg (by decide) equalWidths packed ok
+  simpa only [replaceBase, expected, originalPrefix, replacementPrefix, targetBytes] using transfer
+
+run_cmd checkNativeProofAxioms `SignedBase.originalPrefix
+run_cmd checkNativeProofAxioms `SignedBase.replacementPrefix
+run_cmd checkNativeProofAxioms `SignedBase.equalWidths
+run_cmd checkNativeProofAxioms `SignedBase.packed_transfer
+run_cmd checkNativeProofAxioms `SignedBase.receipt_transfer
+end SignedBase

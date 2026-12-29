@@ -1,0 +1,125 @@
+use std::byte_writer::writer;
+use std::byte_writer::Writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::json_value::member_offsets;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_object::index;
+use std::json_object::get;
+
+fn height(plan: &[u8], position: usize) -> Option<usize> uses alloc {
+    let args = array_offsets(&plan,position)?;
+    if args.len() != 4 { return None; }
+    let steps = unsigned(&plan,args[0])?;
+    if steps < 1 || steps > 3 { return None; }
+    Some(12 + steps as usize)
+}
+
+fn row(out: &mut Writer, data: &[u8], plan: &[u8], fields: &[usize]) -> Option<()> uses alloc {
+    let mut offset = 0usize;
+    put(&mut out,b"{");
+    for i in 0usize..fields.len() {
+        let token = std::byte_fields::word(&data,offset)?;
+        if !std::decimal::is_canonical_integer(&data[token.start..token.end]) { return None; }
+        if i != 0 { put(&mut out,b","); }
+        put_json(&mut out,&plan,fields[i])?;
+        put(&mut out,b":");
+        put(&mut out,&data[token.start..token.end]);
+        offset = token.end;
+    }
+    match std::byte_fields::word(&data,offset) { Some(_) => { return None; }, None => {}, }
+    put(&mut out,b"}");
+    Some(())
+}
+
+fn trace(out: &mut Writer, data: &[u8], plan: &[u8], fields: &[usize], count: usize)
+    -> Option<()> uses alloc
+{
+    put(&mut out,b"[");
+    let mut cursor = 0usize;
+    for i in 0usize..count {
+        let record = std::byte_fields::line(&data,cursor)?;
+        if i != 0 { put(&mut out,b","); }
+        row(&mut out,&data[record.start..record.end],&plan,&fields)?;
+        cursor = record.next;
+    }
+    if cursor != data.len() { return None; }
+    put(&mut out,b"]");
+    Some(())
+}
+
+pub fn decode(plan: &[u8], traces: &[u8]) -> Option<Vec<u8>> {
+    let root = index(&plan,0)?;
+    let cases = member_offsets(&plan,get(&root,b"cases")?)?;
+    let fields = array_offsets(&plan,get(&root,b"fields")?)?;
+    let runs = array_offsets(&traces,0)?;
+    if cases.len() != 14 || runs.len() != 14 || fields.len() != 55 { return None; }
+    let mut out = writer();
+    put(&mut out,b"{");
+    for i in 0usize..14 {
+        if i >= cases.len() || i >= runs.len() { return None; }
+        let expected = height(&plan,cases[i].value)?;
+        let bytes = string(&traces,runs[i])?;
+        if i != 0 { put(&mut out,b","); }
+        put_json(&mut out,&plan,cases[i].key)?;
+        put(&mut out,b":");
+        trace(&mut out,&bytes,&plan,&fields,expected)?;
+    }
+    put(&mut out,b"}");
+    let data = finish(out)?;
+    if data.len() <= 2 { return None; }
+    Some(data)
+}
+
+pub fn profile(plan: &[u8], hashes: &[u8]) -> Option<Vec<u8>> {
+    let root = index(&plan,0)?;
+    let cases = member_offsets(&plan,get(&root,b"cases")?)?;
+    let fields = array_offsets(&plan,get(&root,b"fields")?)?;
+    let pins = member_offsets(&plan,get(&root,b"profiles")?)?;
+    let parts = array_offsets(&hashes,0)?;
+    if cases.len() != 14 || fields.len() != 55 || pins.len() != 3 || parts.len() != 3 { return None; }
+    for i in 0usize..parts.len() {
+        if i >= parts.len() { return None; }
+        let value = string(&hashes,parts[i])?;
+        if value.len() != 64 || !std::hex::is_lowercase(&value) { return None; }
+    }
+    let mut steps = 0usize;
+    for i in 0usize..cases.len() {
+        if i >= cases.len() { return None; }
+        let states = height(&plan,cases[i].value)?;
+        if steps > 300 || states == 0 || states > 15 { return None; }
+        steps += states-1;
+    }
+    let mut out = writer();
+    if parts.len() != 3 { return None; }
+    put(&mut out,b"{\"source\":");
+    put_json(&mut out,&hashes,parts[0])?;
+    put(&mut out,b",\"object\":");
+    put_json(&mut out,&hashes,parts[1])?;
+    put(&mut out,b",\"trace\":");
+    put_json(&mut out,&hashes,parts[2])?;
+    put(&mut out,b",\"profiles\":[");
+    let mut found = false;
+    for i in 0usize..pins.len() {
+        if i >= pins.len() || parts.len() != 3 { return None; }
+        if std::json_value::same_encoded(&plan,pins[i].value,&hashes,parts[2]) {
+            if found { put(&mut out,b","); }
+            put_json(&mut out,&plan,pins[i].key)?;
+            found = true;
+        }
+    }
+    put(&mut out,b"],\"trials\":");
+    number(&mut out,cases.len() as u64);
+    put(&mut out,b",\"fields\":");
+    number(&mut out,fields.len() as u64);
+    put(&mut out,b",\"steps\":");
+    number(&mut out,steps as u64);
+    put(&mut out,b"}");
+    let data = finish(out)?;
+    if data.len() <= 2 { return None; }
+    Some(data)
+}

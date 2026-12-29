@@ -265,7 +265,8 @@ def attach_relocated(summary, prefix, relocated):
 
 def run(output, label, script, *args):
     # Separate process for each solver context. Never import evidence as code.
-    cmd = [sys.executable, "-OB", HERE / script, *args]
+    runner = ["sh"] if script.endswith(".sh") else [sys.executable, "-OB"]
+    cmd = [*runner, HERE / script, *args]
     result = subprocess.run(cmd, stdout=subprocess.PIPE, check=True)
     report = json.loads(result.stdout)
     write(output / (label + ".json"), report)
@@ -288,7 +289,7 @@ def qualify(evidence, tools, lean_bin, output, sail=None):
                   "--solver-timeout", "600", "--require-faster")
     timings = measurements(evidence, proof)
     write(output / "measurements.json", timings)
-    controls = run(output, "controls", "linked_controls.py", "--image", image,
+    controls = run(output, "controls", "linked_controls.sh", "--image", image,
                    "--proof", proof, "--lean-bin", lean_bin)
     steps = run(output, "steps", "isa_crosscheck.py", "--image", image, "--mutations")
     paths = run(output, "paths", "isa_crosscheck_paths.py", "--image", image,
@@ -367,7 +368,47 @@ def grouped(evidence, output=None, *, replicas=False, study=None):
     return report
 
 
+def study_controls():
+    """Observe the production timing reader and the independent benchmark gate."""
+    checker = "reconciliation/grouped_reports"
+    trials = verify.run_checker(checker, ["requests"], [verify.encoded(PLAN)])
+    rows = []
+    identity = None
+    for action, trial, images in json.loads(trials):
+        blocks = trial["blocks"]
+        try:
+            if action == "gate":
+                # JSON has no NaN or infinity. Decode only the two ratios
+                # inspected by the original benchmark for each clock.
+                for record in blocks.values():
+                    for clock in ("wall", "cpu"):
+                        metric = record["diagnostic"][clock]
+                        for key in ("rust_first", "makoto_first"):
+                            metric[key] = float(metric[key])
+                rows.append(blocked.consistent(trial))
+            elif action == "failures":
+                rows.append(len(failures(blocks)))
+            elif action == "changed":
+                rows.append([failures(blocks), blocked.consistent(trial)])
+            else:
+                report = validate(trial, images=images)
+                if action == "orders":
+                    identity = report["identity"]
+                    order = report["execution_order"]
+                    rows.append([order["wall"]["rust_first"]["passed"], order["cpu"]["makoto_first"]["passed"]])
+                elif action == "identity":
+                    rows.append(identity is not None and report["identity"] != identity)
+                else:
+                    rows.append(report["misses"])
+        except ValueError as error:
+            rows.append(str(error))
+    return verify.run_checker(checker, ["check"], [verify.encoded(rows)]).decode()
+
+
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--controls"]:
+        print(study_controls())
+        raise SystemExit
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--consistency", action="store_true", help="replay all five collected studies")

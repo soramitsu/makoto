@@ -1,0 +1,195 @@
+// The independent negative controls use the same bytes as the release
+// path. Refuse a missing mutation site or a change that would be a no-op.
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::concat;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::integer128;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::json_edit::replace_value;
+use std::source_text::replace_unique;
+use std::source_text::replace_span;
+
+fn weight(data: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let first = item(&data,field(&data,0,b"weights"),0);
+    let rows = array_offsets(&data,first)?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let value = std::json_value::signed128(&data,rows[i])?;
+        if value == i128::MAX { return None; }
+        if value != 0 {
+            let mut out = writer();
+            integer128(&mut out,value+1);
+            let n = finish(out)?;
+            return replace_value(&data,rows[i],&n);
+        }
+    }
+    None
+}
+
+fn source(data: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let entries = array_offsets(&data,0)?;
+    let zero = b"\"0000000000000000000000000000000000000000000000000000000000000000\"";
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let key = item(&data,entries[i],0);
+        if is_value(&data,key,b"\"crates/ukehi/src/symex.rs\"") {
+            return replace_value(&data,item(&data,entries[i],1),&zero);
+        }
+    }
+    None
+}
+
+fn modified(data: &[u8], label: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if equal(&label,b"OtherOrder") {
+        let mixed = field(&data,0,b"mixedSource");
+        return std::json_array::reverse(&data,field(&data,mixed,b"hyps"));
+    }
+    if equal(&label,b"OtherStatement") {
+        let at = field(&data,0,b"statement");
+        let raw = string(&data,at)?;
+        let changed = std::source_text::replace_first(&raw,b"≤",b"<")?;
+        let escaped = std::json_string::encode(&changed)?;
+        return replace_value(&data,at,&escaped);
+    }
+    if equal(&label,b"OtherRow") {
+        let branch = item(&data,field(&data,0,b"branches"),0);
+        let at = item(&data,item(&data,branch,0),0);
+        let text = string(&data,at)?;
+        let n = std::decimal::canonical_i128(&text)?;
+        if n == i128::MAX { return None; }
+        let mut out = writer();
+        put(&mut out,b"\"");
+        integer128(&mut out,n+1);
+        put(&mut out,b"\"");
+        let changed = finish(out)?;
+        return replace_value(&data,at,&changed);
+    }
+    if equal(&label,b"OtherSource") { return source(&data); }
+    if equal(&label,b"OtherCore") || equal(&label,b"OtherKernel") {
+        return replace_value(&data,field(&data,0,b"package"),b"\"other\"");
+    }
+    if equal(&label,b"Assumption") {
+        let first = item(&data,field(&data,0,b"obligations"),0);
+        return replace_value(&data,field(&data,first,b"axioms"),b"[\"assumed\"]");
+    }
+    // The release comparison reverses a row. The VM control increments
+    // one nonzero weight and requires that particular proof to be refused.
+    if equal(&label,b"ReverseWeight") {
+        return std::json_array::reverse(&data,item(&data,field(&data,0,b"weights"),0));
+    }
+    if equal(&label,b"OtherWeight") { return weight(&data); }
+    None
+}
+
+fn term(raw: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut pos = 0usize;
+    for i in 0usize..4usize {
+        let row = std::byte_fields::line(&raw,pos)?;
+        if i == 3 {
+            let text = replace_unique(&raw[row.start..row.end],b"(le i0 v12)",b"(lt i0 v12)")?;
+            return replace_span(&raw,row.start,row.end,&text);
+        }
+        pos = row.next;
+    }
+    None
+}
+
+pub fn alter(raw: &[u8], label: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() == 0 || label.len() == 0 { return None; }
+    if equal(&label,b"OtherTerm") { return term(&raw); }
+    if equal(&label,b"LongerFile") { return concat(&raw,b"\n"); }
+    let data = std::json_object::checked(&raw)?;
+    let changed = modified(&data,&label)?;
+    if equal(&data,&changed) { return None; }
+    std::json_order::sorted_utf8(&changed)
+}
+
+pub fn flip(raw: &[u8], plan: &[u8], label: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() == 0 { return None; }
+    let tag = string(&plan,field(&plan,field(&plan,0,b"files"),&label))?;
+    if !std::source_text::unique(&raw,&tag) { return None; }
+    let start = find(&raw,&tag,0);
+    if start >= raw.len() || tag.len() >= raw.len()-start { return None; }
+    let at = start+tag.len()+1;
+    if at >= raw.len() { return None; }
+    let index = find(b"0123456789abcdef",&raw[at..at+1],0);
+    if index >= 16 { return None; }
+    let digits = b"1032547698badcfe";
+    replace_span(&raw,at,at+1,&digits[index..index+1])
+}
+
+// Only modules between the mutation and the intended failing theorem
+// are rebuilt. Each set comes from a separate import-graph traversal.
+pub fn path(plan: &[u8], affected: &[u8], required: &[u8]) -> Option<Vec<u8>> {
+    if required.len() == 0 || affected.len() == 0 { return None; }
+    let names = array_offsets(&plan,field(&plan,0,b"modules"))?;
+    let mut out = writer();
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let name = string(&plan,names[i])?;
+        if std::byte_fields::contains_line(&affected,&name) && std::byte_fields::contains_line(&required,&name) {
+            put(&mut out,&name);
+            put(&mut out,b"\n");
+        }
+    }
+    let route = finish(out)?;
+    if route.len() == 0 { return None; }
+    Some(route)
+}
+
+pub fn schedule(controls: &[u8], answers: bool) -> Option<Vec<u8>> {
+    if controls.len() == 0 { return None; }
+    let cases = std::json_value::member_offsets(&controls,item(&controls,0,0))?;
+    let mut out = writer();
+    for i in 0usize..cases.len() {
+        if i >= cases.len() { return None; }
+        let label = string(&controls,cases[i].key)?;
+        let at = cases[i].value;
+        let first = string(&controls,item(&controls,at,0))?;
+        let last = string(&controls,item(&controls,at,3))?;
+        let theorem = string(&controls,item(&controls,at,4))?;
+        if !std::lean_tokens::identifier(&label,false) || !std::lean_tokens::identifier(&first,false) ||
+            !std::lean_tokens::identifier(&last,false) || !std::lean_tokens::identifier(&theorem,true) {
+            return None;
+        }
+        if answers {
+            put(&mut out,&theorem);
+            put(&mut out,b" rejected ");
+            put(&mut out,&label);
+        } else {
+            put(&mut out,&label);
+            put(&mut out,b" ");
+            put(&mut out,&first);
+            put(&mut out,b" ");
+            put(&mut out,&last);
+        }
+        put(&mut out,b"\n");
+    }
+    if cases.len() != 33 { return None; }
+    finish(out)
+}
+
+pub fn differences(want: &[u8], log: &[u8]) -> Option<Vec<u8>> {
+    if want.len() == 0 { return None; }
+    let mut out = writer();
+    let mut pos = 0usize;
+    while pos < log.len() decreases log.len()-pos {
+        let row = std::byte_fields::line(&log,pos)?;
+        if !std::bytes::starts_with(&log[row.start..row.end],b"  ") &&
+            !std::byte_fields::contains_line(&want,&log[row.start..row.end]) {
+            put(&mut out,&log[row.start..row.end]);
+            put(&mut out,b"\n");
+        }
+        pos = row.next;
+    }
+    let lines = finish(out)?;
+    if lines.len() == 0 { return None; }
+    std::json_lines::strings(&lines)
+}

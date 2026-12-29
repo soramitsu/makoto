@@ -1,0 +1,505 @@
+use scalar::scalar_maps;
+use std::bit_fields::relative;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::byte_writer::take;
+use std::byte_writer::number;
+use std::decimal::digits;
+use std::file_args::read_argument;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json_string::encode;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::boolean;
+use std::little_endian::load32;
+use std::statistics::sort_u64;
+use std::template::render;
+use std::template::render_one;
+
+fn entry(d: &[u8], row: usize, index: usize) -> Option<u64> {
+    unsigned(&d,item(&d,row,index))
+}
+
+fn address(n: u64) -> Option<usize> {
+    if n > 16384 { return None; }
+    Some(n as usize)
+}
+
+fn word(code: &[u8], p: usize) -> Option<u64> {
+    if p >= 16384 || 4*p+4 > code.len() { return None; }
+    Some(load32(&code,4*p) as u64)
+}
+
+fn label(out: &mut Writer, prefix: &[u8], pc: usize) uses alloc {
+    put(&mut out,&prefix);
+    number(&mut out,pc as u64);
+}
+
+// For a non-branch only the fallthrough is present. A jump's two
+// destinations coincide. A conditional branch has both destinations.
+fn branch(code: &[u8], p: usize) -> Option<[usize;2]> {
+    if p >= 16384 { return None; }
+    let w = word(&code,p)?;
+    let pc = p as u64;
+    if w&0x7c000000 == 0x14000000 {
+        let dst = address(relative(pc,w&0x3ffffff,26,0)?)?;
+        let next = if w >> 26 == 5 { dst } else { p+1 };
+        return Some([dst,next]);
+    }
+    if w&0xff000010 == 0x54000000 || w&0x7e000000 == 0x34000000 {
+        return Some([address(relative(pc,(w>>5)&0x7ffff,19,0)?)?,p+1]);
+    }
+    if w&0x7e000000 == 0x36000000 {
+        return Some([address(relative(pc,(w>>5)&0x3fff,14,0)?)?,p+1]);
+    }
+    Some([usize::MAX,p+1])
+}
+
+struct Block {
+    at: usize,
+    end: usize,
+    first: usize,
+    second: usize,
+    conditional: bool,
+    offset: u64,
+    width: u64,
+    advance: u64,
+    credit: u64,
+}
+
+fn partition(code: &[u8], first: usize, stop: usize) -> Option<Vec<Block>> uses alloc {
+    if first >= stop || stop > 16384 || stop > code.len()/4 { return None; }
+    let mut leader: Vec<bool> = vec_new();
+    for p in 0usize..stop+1 {
+        let room = vec_try_reserve(&mut leader,1);
+        if !room { return None; }
+        vec_push(&mut leader,p==first || p==stop);
+    }
+    for p in first..stop {
+        let dest = branch(&code,p)?[0];
+        if dest == usize::MAX { continue; }
+        if dest < first || dest > stop || dest >= leader.len() { return None; }
+        leader[dest] = true;
+        if p >= 16384 || p+1 >= leader.len() { return None; }
+        leader[p+1] = true;
+    }
+    let mut blocks: Vec<Block> = vec_new();
+    let mut prev = first;
+    for p in first+1..stop+1 {
+        if p == 0 || p >= leader.len() { return None; }
+        if !leader[p] { continue; }
+        let kids = branch(&code,p-1)?;
+        let dst = if kids[0] == usize::MAX { p } else { kids[0] };
+        let conditional = kids[0] != usize::MAX && word(&code,p-1)?>>26 != 5;
+        let room = vec_try_reserve(&mut blocks,1);
+        if !room { return None; }
+        vec_push(&mut blocks,Block { at:prev,end:p,first:dst,second:kids[1],conditional:conditional,
+                                    offset:0,width:0,advance:0,credit:u64::MAX });
+        prev = p;
+    }
+    Some(blocks)
+}
+
+// A block may have processed bytes in front of its physical cursor.
+// Propagate that credit in bytes. Every path to a PC must agree, even
+// at a back edge. Both read and write projections use this invariant.
+fn credits(blocks: &mut [Block], stop: usize) -> Option<()> uses alloc {
+    if blocks.len() == 0 || blocks.len() > 16384 { return None; }
+    let mut todo: Vec<usize> = vec_new();
+    let room = vec_try_reserve(&mut todo,1);
+    if !room { return None; }
+    vec_push(&mut todo,0);
+    blocks[0].credit = 0;
+    let mut exit = false;
+    for i in 0usize..blocks.len() {
+        if i >= todo.len() { return None; }
+        let p = todo[i];
+        if p >= blocks.len() { return None; }
+        let credit = blocks[p].credit;
+        let width = blocks[p].width;
+        let moved = blocks[p].advance;
+        if width > 0 && credit != blocks[p].offset { return None; }
+        if credit > u64::MAX-width || credit+width < moved { return None; }
+        let after = credit+width-moved;
+        if after == u64::MAX { return None; }
+        let kids = [blocks[p].first,blocks[p].second];
+        for k in 0usize..2usize {
+            if k >= 2 { return None; }
+            let dest = kids[k];
+            if dest == stop {
+                if after != 0 { return None; }
+                exit = true;
+                continue;
+            }
+            let mut matched = false;
+            for j in 0usize..blocks.len() {
+                if j >= blocks.len() { return None; }
+                if blocks[j].at != dest { continue; }
+                matched = true;
+                if blocks[j].credit == u64::MAX {
+                    let ready = vec_try_reserve(&mut todo,1);
+                    if !ready { return None; }
+                    vec_push(&mut todo,j);
+                    blocks[j].credit = after;
+                } else if blocks[j].credit != after { return None; }
+                break;
+            }
+            if !matched { return None; }
+        }
+    }
+    if !exit || todo.len() != blocks.len() { return None; }
+    Some(())
+}
+
+fn instructions(code: &[u8], start: usize, end: usize, index: usize, mask: u64)
+    -> Option<Vec<u8>> uses alloc
+{
+    if start >= end || end > 16384 { return None; }
+    let mut out = writer();
+    for i in start..end {
+        if i != start { put(&mut out,b","); }
+        let w = word(&code,i)?;
+        number(&mut out,if i == index { w^mask } else { w });
+    }
+    finish(out)
+}
+
+fn transfer(out: &mut Writer, d: &[u8], row: usize, block: &mut Block, code: &[u8])
+    -> Option<()> uses alloc
+{
+    let lo = block.at;
+    let hi = block.end;
+    if entry(&d,row,0)? != lo as u64 || entry(&d,row,1)? != hi as u64 { return None; }
+    if hi == 0 || lo >= hi || hi > 16384 { return None; }
+    let last = word(&code,hi-1)?;
+    let target = branch(&code,hi-1)?[0];
+    let mut linked = false;
+    let ops = array_offsets(&d,item(&d,row,2))?;
+    if ops.len() > hi-lo { return None; }
+    let mut stores = writer();
+    let mut moved = 0u64;
+    let mut covered = 0u64;
+    let mut start = 0u64;
+    for j in 0usize..ops.len() {
+        if j >= ops.len() || moved > 4294967296 || covered > 4294967296 || start > 4294967296 { return None; }
+        let op = ops[j];
+        let kind = item(&d,op,0);
+        if is_value(&d,kind,b"\"branch\"") {
+            if j >= 16384 || j+1 != ops.len() || last&0xff000010 != 0x54000000
+                || entry(&d,op,1)? != last&15 || entry(&d,op,2)? != target as u64 { return None; }
+            linked = true;
+        } else if is_value(&d,kind,b"\"jump\"") {
+            if j >= 16384 || j+1 != ops.len() || last>>26 != 5 || entry(&d,op,1)? != target as u64 {
+                return None;
+            }
+            linked = true;
+        } else if is_value(&d,kind,b"\"advance\"") {
+            let n = entry(&d,op,1)?;
+            if n > 4095 { return None; }
+            moved += n;
+        } else if is_value(&d,kind,b"\"store\"") {
+            let p = entry(&d,op,1)?;
+            let off = entry(&d,op,2)?;
+            let width = entry(&d,op,3)?;
+            let post = entry(&d,op,4)?;
+            if p < lo as u64 || p >= hi as u64 || off > 65536 || width == 0 || width > 32 || post > 16 {
+                return None;
+            }
+            if covered == 0 { start = moved+off; } else { put(&mut stores,b","); }
+            if start > 8589934592 || moved+off != start+covered { return None; }
+            put(&mut stores,b"(");
+            number(&mut stores,p);
+            put(&mut stores,b",");
+            number(&mut stores,moved+off);
+            put(&mut stores,b",");
+            number(&mut stores,width);
+            put(&mut stores,b")");
+            covered += width;
+            moved += post;
+        } else if !is_value(&d,kind,b"\"forget\"") && !is_value(&d,kind,b"\"tmpSub\"")
+            && !is_value(&d,kind,b"\"consume\"") && !is_value(&d,kind,b"\"fromTemp\"")
+            && !is_value(&d,kind,b"\"cmpLeft\"") && !is_value(&d,kind,b"\"cmpTemp\"") {
+            return None;
+        }
+    }
+    if linked != (target != usize::MAX) { return None; }
+    block.advance = moved;
+    block.offset = start;
+    block.width = covered;
+    let raw = instructions(&code,lo,hi,hi,0)?;
+    let events = finish(stores)?;
+    label(&mut out,b"  | ",lo);
+    put(&mut out,b" => some ([");
+    put(&mut out,&raw);
+    put(&mut out,b"],⟨");
+    number(&mut out,moved);
+    put(&mut out,b",[");
+    put(&mut out,&events);
+    put(&mut out,b"]⟩)\n");
+    Some(())
+}
+
+fn copy(d: &[u8], code: &[u8], first: usize, stop: usize, blocks: &mut [Block]) -> Option<Vec<u8>>
+    uses alloc,env,fs
+{
+    let groups = array_offsets(&d,field(&d,0,b"groups"))?;
+    if groups.len() != blocks.len() { return None; }
+    let mut body = writer();
+    for i in 0usize..blocks.len() {
+        if i >= groups.len() || i >= blocks.len() { return None; }
+        transfer(&mut body,&d,groups[i],&mut blocks[i],&code)?;
+    }
+    credits(&mut blocks,stop)?;
+    let mut facts = writer();
+    let mut proofs = writer();
+    let mut alternatives = writer();
+    let mut cases = writer();
+    let mut uses_at = writer();
+    let block_template = read_argument(5,65536)?;
+    for i in 0usize..blocks.len() {
+        if i >= blocks.len() { return None; }
+        let p = blocks[i].at;
+        if blocks[i].credit != 0 {
+            label(&mut facts,b"  | ",p);
+            put(&mut facts,b" => ");
+            number(&mut facts,blocks[i].credit);
+            put(&mut facts,b"\n");
+        }
+        let args = [digits(p as u64)?,digits(blocks[i].end as u64)?];
+        let local = render(&block_template,&args)?;
+        put(&mut proofs,&local);
+        if i > 0 {
+            put(&mut alternatives,b" ∨ ");
+            put(&mut cases,b" | ");
+        }
+        label(&mut alternatives,b"p = ",p);
+        put(&mut cases,b"rfl");
+        put(&mut uses_at,b"  · simp only [code,CrcVector.body,Option.some.injEq,Prod.mk.injEq] at src dst\n");
+        label(&mut uses_at,b"    rcases src with ⟨rfl,rfl⟩; rcases dst with ⟨rfl,rfl⟩; exact raw",p);
+        put(&mut uses_at,b"\n");
+    }
+    let fields = [finish(facts)?,finish(body)?,finish(proofs)?,finish(alternatives)?,
+                  finish(cases)?,finish(uses_at)?,digits(first as u64)?,digits(stop as u64)?];
+    let model = read_argument(4,65536)?;
+    render(&model,&fields)
+}
+
+struct Changes { tests: Writer, sites: Writer, seen: [bool;4], count: usize }
+
+fn change(m: &mut Changes, code: &[u8], block: &Block, i: usize,
+          id: usize, name: &[u8], mask: u64) -> Option<()> uses alloc {
+    if id >= 4 { return None; }
+    if m.seen[id] { return Some(()); }
+    m.seen[id] = true;
+    if m.count != 0 { put(&mut m.sites,b","); }
+    if m.count >= 4 { return None; }
+    m.count += 1;
+    put(&mut m.sites,b"{\"name\":\"");
+    put(&mut m.sites,&name);
+    label(&mut m.sites,b"\",\"pc_index\":",i);
+    put(&mut m.sites,b"}");
+    let raw = instructions(&code,block.at,block.end,i,mask)?;
+    put(&mut m.tests,b"theorem ");
+    put(&mut m.tests,&name);
+    label(&mut m.tests,b" : transfer ",block.at);
+    put(&mut m.tests,b" [");
+    put(&mut m.tests,&raw);
+    label(&mut m.tests,b"] ≠ some ((CrcBytes.code ",block.at);
+    put(&mut m.tests,b").get!).2 := by decide +kernel\n");
+    Some(())
+}
+
+fn mutations(blocks: &[Block], code: &[u8]) -> Option<[Vec<u8>;2]> uses alloc,env,fs {
+    let mut m = Changes { tests:writer(),sites:writer(),seen:[false;4],count:0 };
+    for j in 0usize..blocks.len() {
+        if j >= blocks.len() { return None; }
+        let lo = blocks[j].at;
+        let hi = blocks[j].end;
+        if lo >= hi { return None; }
+        for i in lo..hi {
+            if j >= blocks.len() { return None; }
+            let w = word(&code,i)?;
+            let op = w&0xffc00000;
+            if op == 0x3d800000 {
+                change(&mut m,&code,&blocks[j],i,0,b"wrongSourceQ",1)?;
+                change(&mut m,&code,&blocks[j],i,1,b"wrongDestinationOffset",1024)?;
+            }
+            if op == 0xad000000 {
+                change(&mut m,&code,&blocks[j],i,2,b"wrongSecondSourceQ",1024)?;
+            }
+            if op == 0x91000000 && w&1023 == 330 {
+                change(&mut m,&code,&blocks[j],i,3,b"mismatchedCursors",1024)?;
+            }
+        }
+    }
+    if m.count != 4 { return None; }
+    let model = read_argument(9,65536)?;
+    let tests = take(&mut m.tests)?;
+    let sites = take(&mut m.sites)?;
+    Some([render_one(&model,&tests)?,sites])
+}
+
+// Recover Q loads independently of the write schedule. A pair reads
+// two lanes. Post-index loads read before advancing the source cursor.
+fn reads(code: &[u8], block: &mut Block, expected: usize) -> Option<()> uses alloc {
+    let mut moved = 0u64;
+    let mut lanes: Vec<u64> = vec_new();
+    let first = block.at;
+    let end = block.end;
+    if first >= end || expected > 16 { return None; }
+    for p in first..end {
+        if moved > 4294967296 { return None; }
+        let w = word(&code,p)?;
+        let hi = w&0xffc00000;
+        let pair = hi == 0xad400000 || hi == 0xacc00000;
+        let post = hi == 0x3cc00000 || hi == 0xacc00000;
+        if pair || post || hi == 0x3dc00000 {
+            if (w>>5)&31 != 10 { return None; }
+            let amount = if pair { ((w>>15)&127)*16 } else { ((w>>10)&4095)*16 };
+            let offset = if post { moved } else { moved+amount };
+            let count = if pair { 2usize } else { 1usize };
+            for i in 0usize..count {
+                let room = vec_try_reserve(&mut lanes,1);
+                if i >= 2 || !room || offset > 8589934592 { return None; }
+                vec_push(&mut lanes,offset+16*(i as u64));
+            }
+            if post {
+                let step = if pair { amount } else { (w>>12)&511 };
+                moved += step;
+            }
+        } else if hi == 0x91000000 && w&1023 == 330 {
+            moved += (w>>10)&4095;
+        }
+    }
+    if expected != lanes.len() { return None; }
+    sort_u64(&mut lanes);
+    if lanes.len() != 0 {
+        let lo = lanes[0];
+        for i in 0usize..lanes.len() {
+            if i >= 16 || i >= lanes.len() || lo > 8589934592 || lanes[i] != lo+16*(i as u64) {
+                return None;
+            }
+        }
+        block.offset = lo;
+    }
+    block.width = 16*(expected as u64);
+    block.advance = moved;
+    Some(())
+}
+
+enum Action { Hold, Load, Merge, Absorb }
+
+fn lane_phase(out: &mut Writer, code: &[u8], d: &[u8], layout: usize, mini: &[usize], finals: &[usize])
+    -> Option<[usize;2]> uses alloc
+{
+    let copying = boolean(&d,item(&d,layout,0))?;
+    let first = address(entry(&d,layout,1)?)?;
+    let init = address(entry(&d,layout,2)?)?;
+    let body = address(entry(&d,layout,3)?)?;
+    let merge = address(entry(&d,layout,4)?)?;
+    let leave = address(entry(&d,layout,5)?)?;
+    if first > 16384 || init > 16384 || body > 16384 || merge > 16384 { return None; }
+    let wide = first+init+body;
+    if wide == 0 || wide >= leave { return None; }
+    let back = branch(&code,wide-1)?[0];
+    if back < first || back >= wide { return None; }
+    let mut stop = 0usize;
+    for i in 0usize..finals.len() {
+        if i >= finals.len() { return None; }
+        let p = address(entry(&d,finals[i],0)?)?;
+        if p > leave {
+            let size = address(entry(&d,finals[i],1)?)?;
+            if p > 16384 || size > 16384 { return None; }
+            stop = p+size;
+            break;
+        }
+    }
+    let mut blocks = partition(&code,first,stop)?;
+    for i in 0usize..blocks.len() {
+        if i >= blocks.len() || wide > 49152 || merge > 16384 { return None; }
+        let pc = blocks[i].at;
+        let mut action = Action::Hold;
+        let mut n = 0usize;
+        if i == 1 { action = Action::Load; n = 7; }
+        if i == 2 { action = Action::Load; n = 8; }
+        if pc == wide { action = Action::Merge; n = 8; }
+        if pc == wide+merge+3 { action = Action::Absorb; n = 8; }
+        if pc == back { action = Action::Absorb; n = 16; }
+        for j in 0usize..mini.len() {
+            if j >= mini.len() { return None; }
+            let row = mini[j];
+            if boolean(&d,item(&d,row,0))? != copying { continue; }
+            let absorb = boolean(&d,item(&d,row,1))?;
+            let entry_pc = address(entry(&d,row,2)?)?;
+            let count = address(entry(&d,row,3)?)?;
+            if entry_pc > 16384 || count == 0 || count > 16 { return None; }
+            let delta = if absorb && count == 1 { 1usize } else { 0usize };
+            if pc == entry_pc+delta {
+                action = if absorb { Action::Absorb } else { Action::Merge };
+                n = count;
+            }
+        }
+        label(&mut out,b"  | ",pc);
+        put(&mut out,b" => some (");
+        let needed = match action {
+            Action::Load => { label(&mut out,b".load ",n); n },
+            Action::Absorb => { label(&mut out,b".absorb ",n); n },
+            Action::Merge => { label(&mut out,b".merge ",n); 0usize },
+            Action::Hold => { put(&mut out,b".hold"); 0usize },
+        };
+        if i >= blocks.len() { return None; }
+        label(&mut out,b",[",blocks[i].first);
+        if blocks[i].conditional {
+            label(&mut out,b",",blocks[i].second);
+        }
+        put(&mut out,b"])\n");
+        reads(&code,&mut blocks[i],needed)?;
+    }
+    credits(&mut blocks,stop)?;
+    Some([first,stop])
+}
+
+fn lanes(code: &[u8], d: &[u8], first: usize, stop: usize) -> Option<Vec<u8>> uses alloc,env,fs {
+    let layouts = array_offsets(&d,field(&d,0,b"blocks"))?;
+    let mini = array_offsets(&d,field(&d,0,b"mini"))?;
+    let finals = array_offsets(&d,field(&d,0,b"finals"))?;
+    if layouts.len() != 2 { return None; }
+    let mut limits = [0usize;4];
+    let mut out = writer();
+    for i in 0usize..2usize {
+        if i >= layouts.len() { return None; }
+        let bounds = lane_phase(&mut out,&code,&d,layouts[i],&mini,&finals)?;
+        let slot = if boolean(&d,item(&d,layouts[i],0))? { 0usize } else { 2usize };
+        if slot >= 3 || limits[slot+1] != 0 { return None; }
+        limits[slot] = bounds[0];
+        limits[slot+1] = bounds[1];
+    }
+    if limits[0] != first || limits[1] != stop || limits[3] == 0 { return None; }
+    let args = [finish(out)?,digits(limits[0] as u64)?,digits(limits[1] as u64)?,
+                digits(limits[2] as u64)?,digits(limits[3] as u64)?];
+    let model = read_argument(8,65536)?;
+    render(&model,&args)
+}
+
+pub fn memory_goals(code: &[u8], d: &[u8]) -> Option<Vec<u8>> {
+    if code.len() == 0 || code.len() > 65536 || code.len()%4 != 0 { return None; }
+    let first = address(unsigned(&d,field(&d,0,b"first"))?)?;
+    let stop = address(unsigned(&d,field(&d,0,b"stop"))?)?;
+    let mut blocks = partition(&code,first,stop)?;
+    let vector = copy(&d,&code,first,stop,&mut blocks)?;
+    let changes = mutations(&blocks,&code)?;
+    let byte_model = read_argument(6,65536)?;
+    let reg_model = read_argument(7,65536)?;
+    let maps = scalar_maps(&d,code.len(),&byte_model,&reg_model)?;
+    let schedule = lanes(&code,&d,first,stop)?;
+    let sites = render_one(b"[@0@]",&changes[1])?;
+    let fields = [encode(&vector)?,encode(&maps[0])?,encode(&maps[1])?,encode(&schedule)?,
+                  encode(&changes[0])?,sites];
+    let packet = render(b"[@0@,@1@,@2@,@3@,@4@,@5@]",&fields)?;
+    if packet.len() == 0 { return None; }
+    Some(packet)
+}

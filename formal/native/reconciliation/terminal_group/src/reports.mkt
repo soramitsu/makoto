@@ -1,0 +1,123 @@
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::byte_fields::text_line;
+use std::json_object::index;
+use std::json_object::get;
+use std::json_value::string;
+use std::json::item;
+
+// These reports fix both order and multiplicity of every printed axiom.
+fn claim(line: &[u8], key: &[u8], kind: usize) -> Option<()> uses alloc {
+    let prefix = if kind == 0 { std::bytes::copy(b"'NiuePay.TopControl.Terminal.")? }
+                 else if kind == 1 { std::bytes::copy(b"'NiuePay.Dispatch.Boot.")? }
+                 else { std::bytes::copy(b"'NiuePay.TopControl.Retry.")? };
+    let expected = std::template::render_two(b"@0@@1@' ",&prefix,&key)?;
+    if expected.len() >= line.len() || !starts_with(&line,&expected) { return None; }
+    let body = std::bytes::copy(&line[expected.len()..line.len()])?;
+    if kind == 0 && equal(&body,b"does not depend on any axioms") { return Some(()); }
+    if kind == 2 {
+        if !equal(&body,b"depends on axioms: [propext]") { return None; }
+    } else if !equal(&body,b"depends on axioms: [propext, Classical.choice, Quot.sound]") { return None; }
+    Some(())
+}
+
+fn module(log: &[u8], keys: &[u8]) -> Option<()> uses alloc {
+    let lines = std::unicode::trim(&log)?;
+    let mut p = 0usize;
+    let mut q = 0usize;
+    while p < keys.len()
+        decreases keys.len()-p
+    {
+        let name = std::byte_fields::word(&keys,p)?;
+        let row = text_line(&lines,q)?;
+        claim(&lines[row.start..row.end],&keys[name.start..name.end],0)?;
+        p = name.next;
+        q = row.next;
+    }
+    if q != lines.len() { return None; }
+    Some(())
+}
+
+pub fn step(logs: &[u8]) -> Option<Vec<u8>> {
+    let map = index(&logs,0)?;
+    if map.keys.len() != 2 { return None; }
+    let left = string(&logs,get(&map,b"TerminalStep")?)?;
+    let right = string(&logs,get(&map,b"TerminalProgram")?)?;
+    module(&left,b"exits body restrict")?;
+    module(&right,b"predicates sizes step")?;
+    std::bytes::copy(b"ok")
+}
+
+fn request(text: &[u8], retry: bool) -> Option<Vec<u8>> uses alloc {
+    let tag = b"#print axioms ";
+    if text.len() <= tag.len() || !starts_with(&text,&tag) { return Some(vec_new()); }
+    if retry {
+        let id = match std::byte_fields::identifier(&text,tag.len()) {
+            Some(s) => s,
+            None => { return Some(vec_new()); },
+        };
+        if id.start != tag.len() || id.end != text.len() { return Some(vec_new()); }
+        return std::bytes::copy(&text[id.start..id.end]);
+    }
+    let key = std::unicode::trim_end(&text)?;
+    let mut start = key.len();
+    while start > 0 && key[start-1] != 32 && key[start-1] != 9
+        invariant start <= key.len()
+        decreases start
+    {
+        start -= 1;
+    }
+    std::bytes::copy(&key[start..key.len()])
+}
+
+pub fn validate(source: &[u8], report: &[u8], retry: bool) -> Option<Vec<u8>> {
+    let lines = if retry { std::bytes::copy(&report)? } else { std::unicode::trim(&report)? };
+    let kind = if retry { 2usize } else { 1usize };
+    let wanted = if retry { 30usize } else { 48usize };
+    let mut p = 0usize;
+    let mut q = 0usize;
+    let mut seen = 0usize;
+    while p < source.len()
+        decreases source.len()-p
+    {
+        let line = if retry { std::byte_fields::line(&source,p)? } else { text_line(&source,p)? };
+        let key = request(&source[line.start..line.end],retry)?;
+        p = line.next;
+        if key.len() == 0 { continue; }
+        let row = text_line(&lines,q)?;
+        claim(&lines[row.start..row.end],&key,kind)?;
+        q = row.next;
+        if seen >= wanted { return None; }
+        seen += 1;
+    }
+    if q != lines.len() || seen != wanted { return None; }
+    std::bytes::copy(b"ok")
+}
+
+fn files(inputs: &[u8], pos: usize, pins: usize, hashed: bool) -> Option<usize> uses alloc {
+    let names = index(&inputs,pos)?;
+    let values = index(&inputs,pins)?;
+    if names.keys.len() != values.keys.len() { return None; }
+    for i in 0usize..names.keys.len() {
+        if i >= names.keys.len() { return None; }
+        let a = names.keys[i].start;
+        let b = names.keys[i].end;
+        if a > b || b > names.names.len() { return None; }
+        let at = get(&values,&names.names[a..b])?;
+        if hashed {
+            let digest = string(&inputs,at)?;
+            let text = string(&inputs,names.keys[i].value)?;
+            let actual = std::sha256::hex(&text);
+            if !equal(&digest,&actual) { return None; }
+        }
+    }
+    Some(names.keys.len())
+}
+
+pub fn closure(inputs: &[u8]) -> Option<Vec<u8>> {
+    let leaves = files(&inputs,item(&inputs,0,0),item(&inputs,0,1),true)?;
+    let bindings = files(&inputs,item(&inputs,0,2),item(&inputs,0,3),true)?;
+    let total = files(&inputs,item(&inputs,0,4),item(&inputs,0,5),false)?;
+    if leaves != 2 || bindings != 47 || total != 136 { return None; }
+    std::bytes::copy(b"ok")
+}

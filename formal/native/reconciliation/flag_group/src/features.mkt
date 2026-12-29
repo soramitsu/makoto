@@ -1,0 +1,229 @@
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::ends_with;
+use std::bytes::starts_with;
+use std::byte_pool::pool;
+use std::byte_pool::Pool;
+use std::byte_pool::size;
+use std::byte_pool::entry;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::json_members::add;
+use std::json_members::object;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::template::render_one;
+use std::source_text::unique;
+
+fn word(c: u8) -> bool {
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+}
+
+fn references(text: &[u8]) -> bool {
+    let key = b"FeatureImpl";
+    let mut pos = 0usize;
+    let mut count = 0usize;
+    while pos < text.len()
+        decreases text.len()-pos
+    {
+        let i = find(&text,&key,pos);
+        if i == text.len() { break; }
+        if i < pos || i >= text.len() || text.len()-i < key.len() { return false; }
+        pos = i+key.len();
+        if i > 0 && word(text[i-1]) { continue; }
+        if pos < text.len() && word(text[pos]) { continue; }
+        if count >= 264 { return false; }
+        count += 1;
+    }
+    count == 264
+}
+
+fn enumeration(text: &[u8]) -> Option<Pool> uses alloc {
+    if !unique(&text,b"enum Feature = {\n") { return None; }
+    let block = std::source_text::braced_definition(&text,b"enum Feature",b"= {")?;
+    let values = std::byte_pattern::all(&block,b"FEAT_@w@")?;
+    if values.len() != 258 { return None; }
+    let mut names = pool();
+    let mut out = writer();
+    put(&mut out,b"enum Feature = {\n");
+    for i in 0usize..values.len() {
+        if i >= values.len() { return None; }
+        let a = values[i].start;
+        let b = values[i].end;
+        if a >= b || b > block.len() { return None; }
+        let id = intern(&mut names,&block[a..b])?;
+        if id != i { return None; }
+        if i > 0 { put(&mut out,b",\n"); }
+        put(&mut out,b"  ");
+        put(&mut out,&block[a..b]);
+    }
+    put(&mut out,b"\n}");
+    let expected = finish(out)?;
+    if !equal(&expected,&block) { return None; }
+    Some(names)
+}
+
+fn assignments(text: &[u8], names: &Pool) -> Option<()> uses alloc {
+    if !unique(&text,b"register FeatureImpl : vector(259, bool)\n") || !references(&text) { return None; }
+    let init = sail::first(&text,b"InitFeatureImpl")?;
+    let read = sail::first(&text,b"IsFeatureImplemented")?;
+    if !equal(&read,b"function IsFeatureImplemented feat = {\n    return(FeatureImpl[num_of_Feature(feat)])\n}") { return None; }
+    let mut out = writer();
+    let mut cleared = writer();
+    put(&mut out,b"function InitFeatureImpl () = {\n");
+    for i in 0usize..258usize {
+        let key = entry(&names,i)?;
+        let stmt = render_one(b"    FeatureImpl[num_of_Feature(@0@)] = @0@_IMPLEMENTED;\n",&key)?;
+        put(&mut out,&stmt);
+        if i >= 4 && i < 8 {
+            let index = std::decimal::digits((i-4) as u64)?;
+            let expected = render_one(b"FEAT_AA64EL@0@",&index)?;
+            if !equal(&expected,&key) { return None; }
+            let reset = render_one(b"        FeatureImpl[num_of_Feature(@0@)] = false;",&key)?;
+            if i > 4 { put(&mut cleared,b"\n"); }
+            put(&mut cleared,&reset);
+        }
+    }
+    put(&mut out,b"    return()\n}");
+    let expected = finish(out)?;
+    let reset = finish(cleared)?;
+    if !equal(&expected,&init) || !unique(&text,&reset) { return None; }
+    Some(())
+}
+
+fn registers(text: &[u8], names: &Pool) -> Option<Vec<u8>> uses alloc {
+    let hits = std::byte_pattern::all(&text,b"register FEAT_@w@ : bool = @w@")?;
+    let mut entries: Vec<u8> = vec_new();
+    let mut j = 0usize;
+    for i in 0usize..hits.len() {
+        if i >= hits.len() { return None; }
+        let a = hits[i].start;
+        let b = hits[i].end;
+        if a >= b || b > text.len() || hits[i].captures.len() != 2 { return None; }
+        if (a > 0 && text[a-1] != 10) || (b < text.len() && text[b] != 10) { continue; }
+        let value = copy(&hits[i].captures[1])?;
+        if !equal(&value,b"true") && !equal(&value,b"false") { continue; }
+        if !ends_with(&hits[i].captures[0],b"_IMPLEMENTED") { continue; }
+        let name = entry(&names,j)?;
+        let want = std::template::render_two(b"register @0@_IMPLEMENTED : bool = @1@",&name,&value)?;
+        if j >= 258 || !equal(&text[a..b],&want) { return None; }
+        add(&mut entries,&name,&value,true)?;
+        j += 1;
+    }
+    if j != 258 { return None; }
+    object(&entries)
+}
+
+fn aliases(text: &[u8], names: &Pool) -> Option<Vec<u8>> uses alloc {
+    let hits = std::byte_pattern::all(&text,b"function @w@ () = {\n    return(IsFeatureImplemented(FEAT_@w@))\n}")?;
+    let mut wrappers: Vec<u8> = vec_new();
+    let mut selected = pool();
+    let mut j = 0usize;
+    for i in 0usize..hits.len() {
+        if i >= hits.len() || hits[i].captures.len() != 2 { return None; }
+        let a = hits[i].start;
+        if a > text.len() { return None; }
+        if a > 0 && text[a-1] != 10 { continue; }
+        let key = std::bytes::concat(b"FEAT_",&hits[i].captures[1])?;
+        let slot = locate(&names,&key)?;
+        let n = intern(&mut selected,&key)?;
+        let value = std::decimal::digits(slot as u64)?;
+        add(&mut wrappers,&hits[i].captures[0],&value,false)?;
+        if j >= 168 { return None; }
+        j += 1;
+    }
+    if j != 168 || size(&selected) != 158 { return None; }
+    object(&wrappers)
+}
+
+pub fn source(text: &[u8]) -> Option<Vec<u8>> {
+    let names = enumeration(&text)?;
+    assignments(&text,&names)?;
+    let defaults = registers(&text,&names)?;
+    let queries = aliases(&text,&names)?;
+    let mut out = writer();
+    put(&mut out,b"[[");
+    for i in 0usize..258usize {
+        let key = entry(&names,i)?;
+        if i > 0 { put(&mut out,b","); }
+        let value = std::json_string::encode_ascii(&key)?;
+        put(&mut out,&value);
+    }
+    put(&mut out,b"],");
+    put(&mut out,&defaults);
+    put(&mut out,b",");
+    put(&mut out,&queries);
+    put(&mut out,b"]");
+    let report = finish(out)?;
+    if report.len() < 5 { return None; }
+    Some(report)
+}
+
+pub fn bank(doc: &[u8]) -> Option<Bank> {
+    let items = array_offsets(&doc,0)?;
+    if items.len() != 3 { return None; }
+    let values = array_offsets(&doc,items[0])?;
+    let reg = std::json_object::index(&doc,items[1])?;
+    let queries = std::json_value::member_offsets(&doc,items[2])?;
+    if values.len() != 258 || reg.keys.len() != 258 || queries.len() != 168 { return None; }
+    let mut names = pool();
+    let mut labels: Vec<Vec<u8>> = vec_new();
+    let mut wrappers: Vec<Vec<u8>> = vec_new();
+    let mut defaults: Vec<bool> = vec_new();
+    let mut slots: Vec<usize> = vec_new();
+    for i in 0usize..258usize {
+        if i >= values.len() { return None; }
+        let name = string(&doc,values[i])?;
+        let ident = std::byte_fields::identifier(&name,0)?;
+        if ident.start != 0 || ident.end != name.len() || !starts_with(&name,b"FEAT_") { return None; }
+        let id = intern(&mut names,&name)?;
+        if id != i { return None; }
+        let value = string(&doc,std::json_object::get(&reg,&name)?)?;
+        if !equal(&value,b"true") && !equal(&value,b"false") { return None; }
+        let added = vec_try_reserve(&mut defaults,1);
+        if !added { return None; }
+        let initial = equal(&value,b"true");
+        vec_push(&mut defaults,initial);
+        let room = vec_try_reserve(&mut labels,1);
+        if !room { return None; }
+        vec_push(&mut labels,name);
+    }
+    for j in 0usize..168usize {
+        if j >= queries.len() { return None; }
+        let name = string(&doc,queries[j].key)?;
+        let ident = std::byte_fields::identifier(&name,0)?;
+        if ident.start != 0 || ident.end != name.len() { return None; }
+        let room = vec_try_reserve(&mut wrappers,1);
+        if !room { return None; }
+        vec_push(&mut wrappers,name);
+        let idx = unsigned(&doc,queries[j].value)?;
+        if idx >= 258 { return None; }
+        let added = vec_try_reserve(&mut slots,1);
+        if !added { return None; }
+        vec_push(&mut slots,idx as usize);
+    }
+    if doc.len() == 0 || labels.len() != 258 || wrappers.len() != 168 || defaults.len() != 258 || slots.len() != 168 { return None; }
+    Some(Bank { names:labels,wrappers:wrappers,defaults:defaults,slots:slots })
+}
+
+pub fn current(text: &[u8], doc: &[u8]) -> bool {
+    match check(&text,&doc) {
+        Some(_) => text.len() > 0 && doc.len() > 0,
+        None => false,
+    }
+}
+
+fn check(text: &[u8], doc: &[u8]) -> Option<()> uses alloc {
+    let b = bank(&doc)?;
+    if b.names.len() != 258 { return None; }
+    let key = copy(&b.names[233])?;
+    let body = sail::first(&text,b"CurrentVL_read")?;
+    if !equal(&key,b"FEAT_SME") ||
+       !equal(&body,b"function CurrentVL_read () = {\n    let 'SVL = CurrentSVL_read();\n    return(if HaveSME() & PSTATE.SM == 0b1 then SVL else CurrentNSVL_read())\n}") { return None; }
+    Some(())
+}

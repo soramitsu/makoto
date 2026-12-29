@@ -1,0 +1,148 @@
+use std::bytes::copy;
+use std::bytes::equal;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_value::string;
+use std::json_value::same;
+use std::json_value::unsigned;
+use std::little_endian::load32;
+use std::sha256::hex;
+
+// The two proof inventories intersect at the 14 leaf writers. Readers
+// occur only in coverage and the other six writers only in the store audit.
+fn inventory() -> Option<Vec<u8>> uses alloc {
+    let common = b"\"encoder::write_word\",\"encoder::write_signed\",\"encoder::write_nonzero\",\"payload::write_word\",\"payload::write_signed\",\"payload::write_nonzero\",\"payload::put_le\",\"payload::put_prefix\",\"encoder::write_tag\",\"encoder::write_count\",\"encoder::write_length\",\"payload::write_tag\",\"payload::write_count\",\"payload::write_length\"";
+    let mut out = writer();
+    put(&mut out,b"{\"leaves\":[");
+    put(&mut out,&common);
+    put(&mut out,b",\"payload::read_word\",\"payload::read_signed\",\"payload::read_nonzero\",\"payload::get_le\",\"payload::get_prefix\",\"payload::read_tag\"],\"writers\":[");
+    put(&mut out,&common);
+    put(&mut out,b",\"frame::write_word\",\"payload::write_wide\",\"payload::write_char\",\"encoder::write_char\",\"payload::write_bool\",\"encoder::write_bool\"]}");
+    finish(out)
+}
+
+// STRB W9,[X8,X1] addresses the output at the cursor. Switch the index
+// to W2's register so the negative proof uses the incoming Boolean.
+pub fn mutate(code: &[u8]) -> Option<Vec<u8>> {
+    if code.len() == 0 || code.len()%4 != 0 || code.len() > 67108864 { return None; }
+    let mut offset = code.len();
+    for i in 0usize..(code.len()/4) {
+        if i >= 16777216 { return None; }
+        if load32(&code,4*i) == 0x38216909 {
+            if offset != code.len() { return None; }
+            offset = 4*i;
+        }
+    }
+    if offset >= code.len() { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    number(&mut out,offset as u64);
+    put(&mut out,b",\"0x38216909\",\"0x38226909\"]");
+    finish(out)
+}
+
+fn accepts(entries: &[u8], pos: usize, wanted: &[u8]) -> Option<bool> uses alloc {
+    let names = array_offsets(&entries,pos)?;
+    for i in 0usize..names.len() { if i >= names.len() { return None; }
+        let name = string(&entries,names[i])?;
+        if equal(&name,&wanted) { return Some(true); }
+    }
+    Some(false)
+}
+
+fn digest(out: &mut Writer, raw: &[u8]) uses alloc {
+    let value = hex(&raw);
+    put(&mut out,b"\"");
+    put(&mut out,&value);
+    put(&mut out,b"\"");
+}
+
+// Regenerate the physical proof only after agreeing with the earlier
+// store projection and both Lean source files byte for byte.
+pub fn rebind(d: &[u8], bounds: &[u8], spill: &[u8]) -> Option<Vec<u8>> {
+    if d.len() == 0 || bounds.len() == 0 || spill.len() == 0 { return None; }
+    let previousRow = field(&d,0,b"saved");
+    let current = field(&d,0,b"observed");
+    let facts = member_offsets(&d,current)?;
+    if facts.len() == 0 { return None; }
+    for i in 0usize..facts.len() { if i >= facts.len() { return None; }
+        let key = string(&d,facts[i].key)?;
+        if !same(&d,facts[i].value,field(&d,previousRow,&key)) { return None; }
+    }
+    let theorem = hex(&bounds);
+    let saved = string(&d,field(&d,previousRow,b"source_sha256"))?;
+    if !equal(&saved,&theorem) { return None; }
+    let preserved = hex(&spill);
+    let previous = string(&d,field(&d,previousRow,b"saved_bytes_sha256"))?;
+    if !equal(&previous,&preserved) { return None; }
+    copy(b"true")
+}
+
+fn progress(out: &mut Writer) uses alloc {
+    put(&mut out,b",\"domain\":\"typed ABI and regenerated Core preconditions; each returning path includes all modeled memory bounds\"");
+    put(&mut out,b",\"method\":\"symbolic instruction execution, kernel-checked coverage of bounded RET paths and independent RUP replay\"");
+    put(&mut out,b",\"units\":\"linked instructions from entry through RET; all qualified entries are leaves\"");
+}
+
+pub fn receipt(mode: &[u8], d: &[u8], image: &[u8], source: &[u8]) -> Option<Vec<u8>> {
+    if mode.len() == 0 { return None; }
+    if equal(&mode,b"--catalog") { return inventory(); }
+    if !equal(&mode,b"--report") { return None; }
+    if d.len() == 0 || image.len() == 0 { return None; }
+    let mode = field(&d,0,b"kind");
+    let leaves = is_value(&d,mode,b"\"progress\"");
+    let slots = is_value(&d,mode,b"\"slots\"");
+    let physical = is_value(&d,mode,b"\"physical\"");
+    if !leaves && !slots && !physical { return None; }
+    let entries = field(&d,0,b"entries");
+    let facts = member_offsets(&d,entries)?;
+    let catalogue = inventory()?;
+    let names = if leaves { field(&catalogue,0,b"leaves") } else { field(&catalogue,0,b"writers") };
+    if facts.len() == 0 || facts.len() > 20 || (leaves && facts.len() != 20) { return None; }
+    for i in 0usize..facts.len() { if i >= facts.len() { return None; }
+        let key = string(&d,facts[i].key)?;
+        if !accepts(&catalogue,names,&key)? { return None; }
+    }
+    let mut out = writer();
+    put(&mut out,b"{\"image_sha256\":");
+    digest(&mut out,&image);
+    if physical {
+        let saved = std::json_object::checked(&source)?;
+        let actual = string(&saved,field(&saved,0,b"image_sha256"))?;
+        let img = hex(&image);
+        if !equal(&img,&actual) { return None; }
+        let before = member_offsets(&saved,field(&saved,0,b"entries"))?;
+        if before.len() != facts.len() { return None; }
+        for i in 0usize..before.len() { if i >= before.len() { return None; }
+            let key = string(&saved,before[i].key)?;
+            if field(&d,entries,&key) >= d.len() { return None; }
+        }
+        put(&mut out,b",\"source_receipt_sha256\":");
+        digest(&mut out,&source);
+        put(&mut out,b",\"model_sha256\":");
+        put_json(&mut out,&d,field(&d,0,b"model"))?;
+        put(&mut out,b",\"common_sha256\":");
+        put_json(&mut out,&d,field(&d,0,b"common"))?;
+        put(&mut out,b",\"proofs\":");
+    } else {
+        if slots {
+            if source.len() == 0 { return None; }
+            put(&mut out,b",\"core_sha256\":");
+            digest(&mut out,&source);
+            put(&mut out,b",\"store_mutation\":");
+            put_json(&mut out,&d,field(&d,0,b"control"))?;
+        } else { progress(&mut out); }
+        put(&mut out,b",\"entries\":");
+    }
+    put_json(&mut out,&d,entries)?;
+    put(&mut out,b"}");
+    finish(out)
+}

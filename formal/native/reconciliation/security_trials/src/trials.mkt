@@ -1,0 +1,154 @@
+use std::bytes::equal;
+use std::json::field;
+use std::json::item;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::byte_writer::writer;
+use std::byte_writer::Writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+
+// Physical snapshot i follows the independent C driver. Bits 4 to 7
+// select any AArch64 implementation. EL2 uses SCR.NS or secure EL2.
+pub fn fact(i: u64, name: &[u8]) -> Option<u64> {
+    if i >= 4096 { return None; }
+    if equal(&name,b"pstate") { return Some(i % 4); }
+    let sel2 = (i >> 3) & 1;
+    let ns = (i >> 9) & 1;
+    let legacy = (i >> 11) & 1;
+    let generic = if i & 240 == 0 { legacy } else { ns };
+    if equal(&name,b"rme") { return Some((i >> 2) & 1); }
+    if equal(&name,b"sel2") { return Some(sel2); }
+    if equal(&name,b"nse") { return Some((i >> 8) & 1); }
+    if equal(&name,b"ns") { return Some(ns); }
+    if equal(&name,b"legacy") { return Some(legacy); }
+    if equal(&name,b"generic") { return Some(generic); }
+    if equal(&name,b"enabled") { return Some(generic | (sel2 & ((i >> 10) & 1))); }
+    None
+}
+
+// A path has at most 24 observations. Each node starts with the test
+// name and has a branch for each of its two or four possible answers.
+pub fn evaluate(tree: &[u8], root: usize, i: u64) -> Option<Vec<u8>> {
+    if i >= 4096 || root >= tree.len() { return None; }
+    let mut pos = root;
+    for depth in 0usize..25usize {
+        if pos >= tree.len() { return None; }
+        if tree[pos] == 34 { return string(&tree,pos); }
+        if tree[pos] != 91 || depth == 24 { return None; }
+        let key = string(&tree,item(&tree,pos,0))?;
+        let length = if equal(&key,b"pstate") { 5usize } else { 3usize };
+        if std::json::count(&tree,pos)? != length { return None; }
+        let answer = fact(i,&key)?;
+        if answer > 3 { return None; }
+        pos = item(&tree,pos,1+(answer as usize));
+    }
+    None
+}
+
+fn mode(data: &[u8], root: usize, i: u64) -> Option<u64> uses alloc {
+    let name = evaluate(&data,root,i)?;
+    if equal(&name,b"mode64") { return Some(0); }
+    if equal(&name,b"mode32") { return Some(1); }
+    None
+}
+
+fn prefix(out: &mut Writer, i: u64, two: u64, three: u64) -> Option<()> uses alloc {
+    let facts = [i,two,three,fact(i,b"generic")?,fact(i,b"enabled")?];
+    for j in 0usize..5usize {
+        number(&mut out,facts[j]);
+        put(&mut out,b" ");
+    }
+    Some(())
+}
+
+fn diagnostic(data: &[u8], locations: usize, name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let label = string(&data,field(&data,locations,&name))?;
+    std::template::render_one(b"Assertion failed: @0@\n",&label)
+}
+
+fn process(actual: &[u8], pos: usize, output: &[u8], err: &[u8]) -> Option<()> uses alloc {
+    if std::json::count(&actual,pos)? != 3 { return None; }
+    let status = unsigned(&actual,item(&actual,pos,0))?;
+    let stdout = string(&actual,item(&actual,pos,1))?;
+    let stderr = string(&actual,item(&actual,pos,2))?;
+    if !equal(&stdout,&output) || !equal(&stderr,&err) { return None; }
+    if status != (if err.len() == 0 { 0u64 } else { 1u64 }) { return None; }
+    Some(())
+}
+
+// Planning returns just the indices at which to start a fresh process.
+// Replay regenerates each stdout segment and its exact diagnostic before
+// accepting the transcript. A failed call leaves no partial report.
+pub fn schedule(data: &[u8], actual: &[u8], plan: bool) -> Option<Vec<u8>> {
+    let sail = field(&data,0,b"sail");
+    let two = field(&data,sail,b"el2");
+    let three = field(&data,sail,b"el3");
+    let state = field(&data,sail,b"current");
+    let loc = field(&data,0,b"locations");
+    let invalid = diagnostic(&data,loc,b"Unreachable")?;
+    let disabled = diagnostic(&data,loc,b"SecurityStateAtEL")?;
+    let labels = b"nonsecure root realm secure invalidTag disabled";
+    let mut counts = [0u64,0,0,0,0,0];
+    let mut steps = writer();
+    put(&mut steps,b"[0");
+    let mut transcript = writer();
+    let mut segment = writer();
+    let offsets = std::json_value::array_offsets(&actual,0)?;
+    let mut run = 0usize;
+    for i in 0u64..4096u64 {
+        prefix(&mut segment,i,mode(&data,two,i)?,mode(&data,three,i)?)?;
+        let label = evaluate(&data,state,i)?;
+        let mut index = 6usize;
+        let mut offset = 0usize;
+        for j in 0usize..6usize {
+            let term = std::byte_fields::word(&labels,offset)?;
+            offset = term.next;
+            if equal(&label,&labels[term.start..term.end]) { index = j; }
+        }
+        if index >= 6 || counts[index] >= 4096 { return None; }
+        counts[index] += 1;
+        if index < 4 {
+            number(&mut segment,index as u64);
+            put(&mut segment,b"\n");
+            if i < 4095 { continue; }
+        }
+        let output = finish(segment)?;
+        segment = writer();
+        let err = if index == 4 { std::bytes::copy(&invalid)? }
+                  else if index == 5 { std::bytes::copy(&disabled)? }
+                  else { std::bytes::copy(b"")? };
+        if !plan {
+            if run >= offsets.len() { return None; }
+            process(&actual,offsets[run],&output,&err)?;
+            run += 1;
+            put(&mut transcript,&output);
+            put(&mut transcript,&err);
+        }
+        if i < 4095 {
+            put(&mut steps,b",");
+            number(&mut steps,i+1);
+        }
+    }
+    let mut tally: Vec<u8> = vec_new();
+    for k in 0usize..6usize {
+        if counts[k] == 0 { return None; }
+        let n = std::decimal::digits(counts[k])?;
+        let term = std::byte_fields::column(&labels,k,32)?;
+        std::json_members::add(&mut tally,&labels[term.start..term.end],&n,false)?;
+    }
+    if run != offsets.len() { return None; }
+    if plan {
+        put(&mut steps,b"]");
+        let list = finish(steps)?;
+        if list.len() < 3 { return None; }
+        return Some(list);
+    }
+    let results = std::json_members::object(&tally)?;
+    let bytes = finish(transcript)?;
+    let digest = std::sha256::hex(&bytes);
+    let summary = std::template::render_two(b"{\"cases\":4096,\"results\":@0@,\"transcript_sha256\":\"@1@\"}",&results,&digest)?;
+    if summary.len() < 3 { return None; }
+    Some(summary)
+}

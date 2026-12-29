@@ -1,15 +1,99 @@
 """Expose the Makoto image reader's checked byte ranges to proof workers."""
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 import json
+import os
 from pathlib import Path
 import struct
+import subprocess
+import tempfile
 
 if __package__:
-    from .core_binding import encoded, run_checker
+    from .core_binding import checker_path, encoded, run_checker
 else:
-    from core_binding import encoded, run_checker
+    from core_binding import checker_path, encoded, run_checker
+
+
+HERE = Path(__file__).resolve().parent
+PIN = HERE.parent / "lean"
+
+
+def signed(value, width):
+    return value - (1 << width) if value >> (width - 1) else value
+
+
+def words(data):
+    return [word for (word,) in struct.iter_unpack("<I", data)]
+
+
+def bound_pointer(pc, adrp, ldr):
+    request = dict(pc=pc, code=[adrp, ldr], reg=16)
+    return int(run_checker("text_object", ["got"], [encoded(request)]))
+
+
+def linkage(image):
+    table = json.loads(run_checker("image", ["linkage"], [image.data]))
+    return dict(table["imports"]), set(table["probes"])
+
+
+def annotate(start, insns, entries, imports, probes):
+    """Transport one linked or deliberately mutated routine to the stack checker."""
+    request = dict(start=start, starts=sorted(entries), imports=sorted(imports.items()), probes=sorted(probes))
+    code = struct.pack(f"<{len(insns)}I", *insns)
+    depths, counts = json.loads(run_checker("linked_flow", ["one"], [encoded(request), code]))
+    return depths, Counter(counts)
+
+
+def literal(items, convert=str):
+    return "#[" + ",".join(map(convert, items)) + "]"
+
+
+def check_compression(image, core, out):
+    return _check_linked("compression", image, core, out, b"invalid compression code")
+
+
+def check_padding(image, core, out):
+    return _check_linked("padding_effects", image, core, out, b"invalid SHA padding")
+
+
+def check_initial(image, core, out):
+    return _check_linked("initial_effects", image, core, out, b"invalid SHA constructor")
+
+
+def check_update(image, core, out):
+    return _check_linked("update_effects", image, core, out, b"invalid SHA update")
+
+
+def _check_linked(package, image, core, out, rejection):
+    """Run the native linked checker on the caller's exact in-memory inputs."""
+    env = dict(os.environ, MAKOTO_IMAGE_READER=str(checker_path("image")))
+    env["MAKOTO_" + package.upper()] = str(checker_path(package))
+    if package == "update_effects":
+        env["MAKOTO_CORE_TABLES"] = str(checker_path("core_tables"))
+    with tempfile.TemporaryDirectory(prefix=package + "-view-") as work:
+        binary, program = Path(work) / "image", Path(work) / "core"
+        binary.write_bytes(image.data)
+        program.write_bytes(encoded(core))
+        replay = subprocess.run(["sh", HERE / package / "check.sh", binary, program, out],
+                                capture_output=True, env=env)
+        if replay.returncode == 1 and rejection in replay.stderr:
+            raise ValueError(replay.stderr.decode().splitlines()[0])
+        replay.check_returncode()
+        return json.loads(replay.stdout)
+
+
+def check_flow(image, build):
+    """Publish the native Flow report only after the Lean batches pass."""
+    env = dict(os.environ, MAKOTO_IMAGE_READER=str(checker_path("image")),
+               MAKOTO_LINKED_FLOW=str(checker_path("linked_flow")))
+    with tempfile.TemporaryDirectory(prefix="flow-view-") as work:
+        output = Path(work) / "report.json"
+        subprocess.run(["sh", HERE / "flow.sh", "--image", image, "--output", output, "--build", build],
+                       check=True, env=env)
+        report = json.loads(output.read_bytes())
+    report["imports"] = {int(pc): name for pc, name in report["imports"].items()}
+    return report
 
 
 def require(condition, reason):

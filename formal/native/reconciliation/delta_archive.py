@@ -2,7 +2,7 @@
 """Check the retained maintenance delta study offline.
 
 Use this reader from a trusted checkout. All archive files are data. Fresh
-certificate replay and Lean checking are separate operations in delta_run.py
+certificate replay and Lean checking are separate operations in carry_run.py --variant delta
 and delta_verify.py.
 """
 import argparse
@@ -12,10 +12,10 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 if __package__:
-    from . import count_archive, delta_run, delta_verify, room_archive
+    from . import count_archive, carry_run, delta_verify, room_archive
 else:
     import count_archive
-    import delta_run
+    import carry_run
     import delta_verify
     import room_archive
 
@@ -28,7 +28,7 @@ import seed_checks
 import seed_timing
 
 expect, require = delta_verify.expect, delta_verify.require
-verify, load, digest = delta_run.verify, room_archive.load, mixes.digest
+verify, load, digest = delta_verify.verify, room_archive.load, mixes.digest
 RELINK = "dd1c8f5901e0f8a6afc883d978d335f0722c6508d8b89238382c7f5d9dfe6267"
 CONTROLS = "05d1641fa167d85179c0b0b149c246eefdf1a23614687620983dffe9bba6088e"
 RESULTS = "c84899f0747b2d476aea65e913c4e02cfba1b3bed6b12621fec783ea87f994f3"
@@ -49,7 +49,7 @@ def source_record(root):
            [354 * 4, 144])
     fixture = delta.fixture(run)
     locked = len(verify.inventory(run / "package/target/release")) + 1
-    expect("locked files", locked, delta_run.TOTAL + 3)
+    expect("locked files", locked, carry_run.RELEASES["delta"]["total"] + 3)
     manifests = delta_verify.MANIFESTS
     record = load(root / "replay.json")
     expect("replay record", record, {
@@ -61,7 +61,7 @@ def source_record(root):
         "rebuild": {
             "object_sha256": fixture.obj, "function_sha256": verify.digest(raw),
             "image_sha256": fixture.image, "entry": hex(address),
-            "wrapper_call": verify.wrapper.lift(run / "measure")["call"],
+            "wrapper_call": verify.arm.adapter(run / "measure")["call"],
             "sections": len(image.sections), "text_bytes": image.text.size,
             "rebuild_sha256": RELINK, "whole_file_identical": fixture.image == RELINK,
         },
@@ -139,10 +139,10 @@ def check(root, independent=False):
     # the supplied checksums. Documentation and reader copies may evolve.
     evidence = {key: value for key, value in verify.inventory(root).items()
                 if key not in ("README.md", "SHA256SUMS") and not key.startswith("reproduce/")}
-    expect("retained evidence", verify.digest(delta_run.source.canonical(evidence)), RESULTS)
+    expect("retained evidence", verify.digest(verify.source.canonical(evidence)), RESULTS)
     return {
         "files": files, "source": source_record(root),
-        "mutations": count_archive.check_controls(root, 54, delta_run.CORE, delta_run.TOTAL, CONTROLS),
+        "mutations": count_archive.check_controls(root, 54, carry_run.RELEASES["delta"]["core"], carry_run.RELEASES["delta"]["total"], CONTROLS),
         "proof": proof(root), "correctness": correctness(root, independent),
         "measurements": measurements(root),
     }
@@ -154,4 +154,3 @@ if __name__ == "__main__":
     parser.add_argument("--independent", action="store_true", help="regenerate 21 million input rows")
     args = parser.parse_args()
     print(json.dumps(check(args.archive, args.independent), indent=2, sort_keys=True))
-

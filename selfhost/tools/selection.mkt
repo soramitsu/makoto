@@ -45,13 +45,50 @@ pub fn frame_premises(m: &[u64], goal: &mut [u64; 1026], reads: bool) -> bool {
 }
 
 fn choose_premises(m: &[u64], goal: &mut [u64; 1026], keep: usize) -> bool {
-    if m.len() != 65535 || goal[0] > 1024 || keep > 64 { return false; }
+    if goal[0] > 1024 { return false; }
+    let mut selected: [u64; 1026] = [0; 1026];
+    if !rank_premises(&m, &goal, keep, &mut selected) || selected[0] > 64 { return false; }
+    let end = selected[0] as usize + 2;
+    let mut i: usize = 0;
+    while i < end
+        decreases end - i
+    {
+        goal[i] = selected[i];
+        i += 1;
+    }
+    return goal[0] <= keep as u64;
+}
+
+// Sparse selection follows simplification. Flattening hypotheses can
+// exceed the ordinary 1,024-slot context even for a valid source goal.
+pub fn sparse_premises(m: &[u64], goal: &[u64], selected: &mut [u64; 1026]) -> bool {
+    if m.len() != 65535 || goal.len() != 4098 || goal[0] > 4096 { return false; }
+    if goal[0] > 14 { return rank_premises(&m, &goal, 14, &mut selected); }
+    let end = goal[0] as usize + 2;
+    let mut i: usize = 0;
+    while i < end
+        decreases end - i
+    {
+        selected[i] = goal[i];
+        i += 1;
+    }
+    return selected[0] <= 14;
+}
+
+// Each variable dimension uses radix 1,025. Only the final ordinal
+// needs a larger radix. Ordering and the eight-row batch are unchanged.
+fn rank_premises(m: &[u64], goal: &[u64], keep: usize, selected: &mut [u64; 1026]) -> bool {
+    if m.len() != 65535 || keep > 64 { return false; }
+    if goal.len() != 1026 && goal.len() != 4098 { return false; }
+    if goal[0] > 4096 || goal[0] as usize + 2 > goal.len() { return false; }
+    selected[1] = goal[1];
     let mut d: [u64; 65535] = [0; 65535];
     let mut active: [u64; 1025] = [0; 1025];
-    let mut chosen: [u64; 1025] = [0; 1025];
+    let mut chosen: [u64; 4097] = [0; 4097];
     let total = goal[0] as usize;
     d[0] = 131072;
     d[2] = 1030;
+    if total > 1024 { d[2] = 4102; }
     let mut i: usize = 0;
     while i <= total
         decreases total + 1 - i
@@ -114,7 +151,7 @@ fn choose_premises(m: &[u64], goal: &mut [u64; 1026], keep: usize) -> bool {
                         }
                     }
                     if priority > 3 || overlap > 1024 || end < start || end - start > 1024 { return false; }
-                    let mut key = ((priority * 1025 + overlap) * 1025 + (1024 - (end - start) as u64)) * 1025 + i as u64;
+                    let mut key = ((priority * 1025 + overlap) * 1025 + (1024 - (end - start) as u64)) * 4097 + i as u64;
                     let mut j: usize = 0;
                     while j < 8 && j < left
                         decreases 8 - j
@@ -135,7 +172,7 @@ fn choose_premises(m: &[u64], goal: &mut [u64; 1026], keep: usize) -> bool {
         while j < 8 && left > 0 && top[j] != 0
             decreases 8 - j
         {
-            let row = (top[j] % 1025) as usize;
+            let row = (top[j] % 4097) as usize;
             if row == 0 || row > total { return false; }
             chosen[row] = 1;
             let mut h = d[row + 3] as usize;
@@ -159,11 +196,11 @@ fn choose_premises(m: &[u64], goal: &mut [u64; 1026], keep: usize) -> bool {
     {
         if chosen[i] > 0 {
             if n > 1023 { return false; }
-            goal[n + 2] = goal[i + 1];
+            selected[n + 2] = goal[i + 1];
             n += 1;
         }
         i += 1;
     }
-    goal[0] = n as u64;
-    return goal[0] <= keep as u64;
+    selected[0] = n as u64;
+    return selected[0] <= keep as u64;
 }

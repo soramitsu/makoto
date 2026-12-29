@@ -33,6 +33,8 @@ for family in values loans slices vectors; do
     reject plan "$family" "$tmp/missing"
 done
 reject plan other "$plan"
+jq 'del(.loans.proofs.ConstantType)' "$plan" > "$tmp/missing"
+reject plan loans "$tmp/missing"
 
 count=0
 while read -r family label first last altered candidate; do
@@ -48,12 +50,12 @@ while read -r family label first last altered candidate; do
     [ "$(digest "$tmp/changed")" = "$altered" ] || { echo "Changed source: $family $label" >&2;exit 1; }
     count=$((count+1))
 done < "$here/sources.txt"
-[ "$count" = 69 ]
+[ "$count" = 70 ]
 cat "$validator" "$validator" > "$tmp/twice"
 reject validator loans "$plan" HalfLoan "$tmp/twice"
 reject proof loans "$plan" KeptLoan "$validator"
 reject candidate loans "$plan" KeptLoan "$validator"
-echo 'Matched 49 changed Lean sources and target intervals, and 20 changed Rust validators.'
+echo 'Matched 50 changed Lean sources and target intervals, and 20 changed Rust validators.'
 
 # These small records use the original selectors but include irrelevant
 # functions and instructions. The optional second pass uses Rust outputs.

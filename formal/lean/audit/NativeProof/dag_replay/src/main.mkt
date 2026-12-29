@@ -1,0 +1,207 @@
+mod terms;
+mod matrices;
+mod gates;
+mod congruence;
+mod transfer;
+
+use std::bytes::concat;
+use std::bytes::equal;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::decimal::digits;
+use std::file_args::path_argument;
+use std::json::field;
+use std::json::count;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+
+fn path(root: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match std::path::join(&root,&name) { Ok(p) => Some(p), Err(_) => None, }
+}
+
+fn read(root: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let file = path(&root,&name)?;
+    match std::fs::read(&file,268435456) { Ok(data) => Some(data), Err(_) => None, }
+}
+
+fn save(root: &[u8], name: &[u8], body: &[u8]) -> Option<()> uses alloc,fs {
+    let file = path(&root,&name)?;
+    match std::fs::write_new(&file,&body) { Ok(_) => Some(()), Err(_) => None, }
+}
+
+fn stage(root: &[u8], d: &[u8]) -> Option<Vec<u8>> uses env,fs,alloc {
+    let expected = path_argument(3)?;
+    let selector = path_argument(4)?;
+    let id = string(&d,field(&d,0,b"id"))?;
+    let actual = string(&d,field(&d,0,b"selector"))?;
+    if !equal(&expected,&id) || (!equal(&selector,b"-") && !equal(&selector,&actual)) { return None; }
+    let kernel = field(&d,0,b"kernel");
+    let limit = std::json::end(&d,kernel);
+    if kernel >= limit || limit > d.len() { return None; }
+    let frame = concat(&d[kernel..limit],b"\n")?;
+    save(&root,b"frame",&frame)?;
+    let definitions = string(&d,field(&d,0,b"definitions"))?;
+    let pkg = path(&root,b"MakotoPkg")?;
+    save(&pkg,b"Defs.lean",&definitions)?;
+    let n = count(&d,field(&d,0,b"branches"))?;
+    if n != count(&d,field(&d,0,b"calls"))? || n != count(&d,field(&d,0,b"weights"))? { return None; }
+    for i in 0usize..n {
+        let k = digits(i as u64)?;
+        let name = concat(b"rows-",&k)?;
+        let data = matrices::request(&d,i)?;
+        save(&root,&name,&data)?;
+    }
+    digits(n as u64)
+}
+
+fn index(ids: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    digits(unsigned(&ids,field(&ids,0,&name))?)
+}
+
+fn declarations(root: &[u8]) -> Option<Vec<u8>> uses alloc,env,fs {
+    let model = path(&root,b"model")?;
+    let ids = read(&model,b"ids.json")?;
+    let decl = read(&model,b"Matched.lean")?;
+    let template = std::file_args::read_argument(4,16777216)?;
+    let slots = [index(&ids,b"add_at")?,index(&ids,b"add_product")?,index(&ids,b"greater")?,index(&ids,b"contradiction")?];
+    let helpers = std::template::render(&template,&slots)?;
+    let joined = std::template::render_two(b"@0@\n@1@",&decl,&helpers)?;
+    save(&root,b"Matched.lean",&joined)?;
+    index(&ids,b"contradiction")
+}
+
+fn control(root: &[u8], name: &[u8], prefix: &[u8], header: &[u8], text: &[u8]) -> Option<()> uses alloc,fs {
+    if text.len() == 0 { return None; }
+    let mut out = writer();
+    put(&mut out,&prefix);
+    put(&mut out,&header);
+    put(&mut out,&text);
+    let data = finish(out)?;
+    save(&root,&name,&data)
+}
+
+fn arithmetic(root: &[u8], d: &[u8], entry: &[u8], header: &[u8], template: &[u8], controls: bool) -> Option<()> uses alloc,fs {
+    let mut out = writer();
+    put(&mut out,b"import Matched\n");
+    put(&mut out,&header);
+    let n = count(&d,field(&d,0,b"branches"))?;
+    if controls && n == 0 { return None; }
+    for i in 0usize..n {
+        let k = digits(i as u64)?;
+        let name = concat(b"call-",&k)?;
+        let raw = read(&root,&name)?;
+        let request = std::byte_fields::line(&raw,0)?;
+        let call = std::json_order::sorted_utf8(&raw[request.start..request.end])?;
+        let item = matrices::accepted(&d,i,&call,&entry,&template)?;
+        put(&mut out,b"\n");
+        put(&mut out,&item);
+        if controls && i == 0 {
+            let change = matrices::wrong_weights(&call,&entry)?;
+            control(&root,b"WrongWeights.lean",b"import Matched\n",&header,&change)?;
+        }
+    }
+    let assembled = finish(out)?;
+    save(&root,b"Matrices.lean",&assembled)
+}
+
+fn offset(d: &[u8], graph: usize, branches: &[usize], start: usize) -> Option<usize> uses alloc {
+    let local = array_offsets(&d,field(&d,graph,b"branches"))?;
+    if start > branches.len() || local.len() > branches.len()-start { return None; }
+    for j in 0usize..local.len() {
+        if j >= local.len() || start > usize::MAX-j || start+j >= branches.len() { return None; }
+        if !std::json_value::same(&d,local[j],branches[start+j]) { return None; }
+    }
+    if start > usize::MAX-local.len() { return None; }
+    Some(start+local.len())
+}
+
+fn checked(root: &[u8], d: &[u8], header: &[u8], controls: bool) -> Option<()> uses alloc,fs {
+    let mut out = writer();
+    put(&mut out,b"import Matrices\nimport MakotoPkg.Defs\n");
+    put(&mut out,&header);
+    let branches = array_offsets(&d,field(&d,0,b"branches"))?;
+    let dags = array_offsets(&d,field(&d,0,b"dags"))?;
+    let classes = array_offsets(&d,field(&d,0,b"classes"))?;
+    if controls && dags.len() == 0 && classes.len() == 0 { return None; }
+    let mut base = 0usize;
+    for i in 0usize..dags.len() {
+        if i >= dags.len() { return None; }
+        let graph = dags[i];
+        let next = offset(&d,graph,&branches,base)?;
+        let item = gates::build(&d,graph,i,base)?;
+        put(&mut out,b"\n");
+        put(&mut out,&item.theorem);
+        if controls && i == 0 {
+            control(&root,b"DroppedBranch.lean",b"import Matched\n",&header,&item.changed)?;
+        }
+        base = next;
+    }
+    for i in 0usize..classes.len() {
+        if i >= classes.len() { return None; }
+        let graph = classes[i];
+        let next = offset(&d,graph,&branches,base)?;
+        let item = congruence::build(&d,graph,i,base)?;
+        put(&mut out,b"\n");
+        put(&mut out,&item.theorem);
+        if controls && i == 0 && dags.len() == 0 {
+            control(&root,b"WrongClass.lean",b"import MakotoPkg.Defs\n",&header,&item.changed)?;
+        }
+        base = next;
+    }
+    if base != branches.len() && (dags.len() != 0 ||
+        !std::json::is_value(&d,field(&d,0,b"branches"),b"[[[\"-1\"]]]")) { return None; }
+    let bridge = read(&root,b"bridge")?;
+    let source = transfer::source(&d,&bridge)?;
+    put(&mut out,b"\n");
+    put(&mut out,&source);
+    let assembled = finish(out)?;
+    save(&root,b"Checked.lean",&assembled)
+}
+
+fn generate(root: &[u8], d: &[u8], controls: bool) -> Option<Vec<u8>> uses alloc,env,fs {
+    let templates = path_argument(3)?;
+    let entry = declarations(&root)?;
+    let header = read(&templates,b"Header.lean.in")?;
+    let template = read(&templates,b"Matrix.lean.in")?;
+    arithmetic(&root,&d,&entry,&header,&template,controls)?;
+    checked(&root,&d,&header,controls)?;
+    let id = string(&d,field(&d,0,b"id"))?;
+    let selector = string(&d,field(&d,0,b"selector"))?;
+    let mut out = writer();
+    put(&mut out,b"Replayed ");
+    put(&mut out,&id);
+    put(&mut out,b" (");
+    put(&mut out,&selector);
+    put(&mut out,b"), ");
+    number(&mut out,count(&d,field(&d,0,b"dags"))? as u64);
+    put(&mut out,b" Boolean DAGs, ");
+    number(&mut out,count(&d,field(&d,0,b"classes"))? as u64);
+    put(&mut out,b" congruence DAGs, ");
+    number(&mut out,count(&d,field(&d,0,b"branches"))? as u64);
+    put(&mut out,b" checked matrices");
+    if controls { put(&mut out,b" and three rejected controls"); }
+    put(&mut out,b".\n");
+    finish(out)
+}
+
+fn run() -> Option<Vec<u8>> uses env,fs,alloc {
+    let command = path_argument(1)?;
+    let root = path_argument(2)?;
+    let raw = read(&root,b"trace.json")?;
+    let d = std::json_order::sorted_utf8(&raw)?;
+    if equal(&command,b"stage") { return stage(&root,&d); }
+    if equal(&command,b"generate") || equal(&command,b"controls") {
+        return generate(&root,&d,equal(&command,b"controls"));
+    }
+    None
+}
+
+fn main() -> u8 uses env,fs,alloc,io {
+    match run() {
+        Some(text) => { print_bytes(&text); 0 },
+        None => { eprint_bytes(b"Invalid lowering graph, source transfer, observed invocation or evidence\n"); 1 },
+    }
+}

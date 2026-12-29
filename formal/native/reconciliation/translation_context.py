@@ -9,10 +9,10 @@ from itertools import product
 import re
 
 if __package__:
-    from . import decode_syntax as syntax, regenerated_census as census
+    from . import decode_syntax as syntax, regenerated_tokens as census
 else:
     import decode_syntax as syntax
-    import regenerated_census as census
+    import regenerated_tokens as census
 
 check = census.check
 SELECT = "TranslationRegime"

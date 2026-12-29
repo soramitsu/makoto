@@ -457,6 +457,7 @@ end
 
 /-- Which binder of the generator a variable is. -/
 inductive Role where
+  | window (site : Nat)
   | version (l k : Nat) | exit (site : Nat) | reply (site : Nat) | final (site j : Nat) | result | logical (i : Nat) (name : String)
   deriving DecidableEq
 

@@ -1,0 +1,253 @@
+// Compare the two complete packet contexts before checking the exact
+// differences between the ten baseline trials and the eleven repaired ones.
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::bytes::ends_with;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::file_snapshot::read;
+use std::file_snapshot::digest;
+use std::fs::write_new;
+use std::json_object::Index;
+use std::json_object::index;
+use std::json_object::get;
+use std::json_order::sorted_ascii;
+use std::json_text::indented;
+use std::json_value::same_encoded;
+use std::json_value::string;
+use std::path::join;
+use std::sha256::hex;
+use std::source_text::replace_first;
+use std::source_text::replace_all;
+
+struct Probe {
+    meta: Vec<u8>,
+    root: Index,
+    files: Index,
+    trace: Vec<u8>,
+}
+
+fn path(folder: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match join(&folder,&name) {
+        Ok(full) => Some(full),
+        Err(_) => None,
+    }
+}
+
+fn file(folder: &[u8], name: &[u8]) -> Option<Vec<u8>> uses fs, alloc {
+    let full = path(&folder,&name)?;
+    match read(&full,67108864) {
+        Ok(data) => Some(data),
+        Err(_) => None,
+    }
+}
+
+fn member(folder: &[u8], name: &[u8], expected: &[u8]) -> Option<()> uses fs, alloc {
+    if name.len() == 0 || equal(&name,b".") || equal(&name,b"..") ||
+       find(&name,b"/",0) < name.len() || find(&name,b"\\",0) < name.len() ||
+       find(&name,b"\0",0) < name.len() { return None; }
+    let full = path(&folder,&name)?;
+    let obs = match digest(&full,u64::MAX) {
+        Ok(d) => d,
+        Err(_) => { return None; },
+    };
+    if !equal(&obs.hash,&expected) { return None; }
+    Some(())
+}
+
+fn load(folder: &[u8], corrected: bool) -> Option<Probe> uses alloc, fs {
+    let input = file(&folder,b"report.json")?;
+    let doc = sorted_ascii(&input)?;
+    let root = index(&doc,0)?;
+    let model = string(&doc,get(&root,b"model")?)?;
+    if !equal(&model,b"ab457ba8338739e152a52cc057c2b1f256776736fba93196a8bc6d40ac839748") {
+        return None;
+    }
+    match get(&root,b"corrected") {
+        Some(at) => {
+            if !corrected { return None; }
+            let record = index(&doc,at)?;
+            let hash = string(&doc,get(&record,b"sha256")?)?;
+            if !equal(&hash,b"dfca2f7acb0fdc5a834a1008ea01697594e09b8db6a576d56fbb6d264025e887") {
+                return None;
+            }
+        },
+        None => { if corrected { return None; } },
+    }
+    let files = index(&doc,get(&root,b"files")?)?;
+    for i in 0usize..files.keys.len() {
+        if i >= files.keys.len() { return None; }
+        let start = files.keys[i].start;
+        let end = files.keys[i].end;
+        if start >= end || end > files.names.len() { return None; }
+        let expected = string(&doc,files.keys[i].value)?;
+        member(&folder,&files.names[start..end],&expected)?;
+    }
+    let trace = file(&folder,b"native.txt")?;
+    let native = index(&doc,get(&root,b"native")?)?;
+    let expected = string(&doc,get(&native,b"trace")?)?;
+    let hash = hex(&trace);
+    if !equal(&expected,&hash) { return None; }
+    Some(Probe { meta:doc, root:root, files:files, trace:trace })
+}
+
+fn common(a: &Probe, b: &Probe, key: &[u8], member: bool) -> Option<()> {
+    let left = if member { get(&a.files,&key)? } else { get(&a.root,&key)? };
+    let right = if member { get(&b.files,&key)? } else { get(&b.root,&key)? };
+    if !same_encoded(&a.meta,left,&b.meta,right) { return None; }
+    Some(())
+}
+
+fn context(a: &Probe, b: &Probe) -> Option<()> {
+    common(&a,&b,b"sources",false)?;
+    common(&a,&b,b"instructions",false)?;
+    common(&a,&b,b"model",false)?;
+    common(&a,&b,b"controls",false)?;
+    common(&a,&b,b"predicates",false)?;
+    common(&a,&b,b"trees.json",true)?;
+    common(&a,&b,b"bindings.json",true)?;
+    common(&a,&b,b"spans.json",true)?;
+    common(&a,&b,b"TopWrappers.lean",true)?;
+    common(&a,&b,b"TopControl.lean",true)?;
+    common(&a,&b,b"TopPaths.lean",true)?;
+    common(&a,&b,b"top_probe.h",true)?;
+    common(&a,&b,b"top_native.py",true)?;
+    common(&a,&b,b"controls.json",true)
+}
+
+fn boundaries(data: &[u8], count: usize) -> Option<[usize;12]> uses alloc {
+    if count > 11 { return None; }
+    let mut cuts = [0usize;12];
+    let mut pos = 0usize;
+    for i in 0usize..count {
+        if i >= 11 || pos >= data.len() || data.len()-pos < 6 { return None; }
+        let mut out = writer();
+        put(&mut out,b"begin ");
+        number(&mut out,i as u64);
+        put(&mut out,b" ");
+        let label = finish(out)?;
+        if !starts_with(&data[pos..data.len()],&label) { return None; }
+        cuts[i] = pos;
+        pos = find(&data,b"begin ",pos+6);
+    }
+    if pos != data.len() { return None; }
+    cuts[count] = pos;
+    Some(cuts)
+}
+
+// Keep the events from trial 7. The narrow instruction advances two bytes.
+fn thumb(row: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if find(&row,b"event __DecodeT16 4096 4660\n",0) >= row.len() ||
+       !ends_with(&row,b"end 4100 -1\n") { return None; }
+    replace_all(&row,b"end 4100 -1\n",b"end 4098 -1\n")
+}
+
+// The injected SError takes the first A64 decode attempt from trial 1
+// and the observed handler through cycle end from trial 4.
+fn interrupt(decode: &[u8], handler: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let end = find(&decode,b"event PMUEvent 8\n",0);
+    if end >= decode.len() ||
+       !ends_with(&decode[0..end],b"attempt -1 0 3735928559 14 10\n") { return None; }
+    let head = replace_first(&decode[0..end],b"begin 1 ",b"begin 10 ")?;
+    let marker = b"event TakePendingInterrupts 0 1 1 1 1 1 1\n";
+    let cut = find(&handler,&marker,0);
+    if cut >= handler.len() || marker.len() > handler.len()-cut { return None; }
+    let start = cut+marker.len();
+    if !starts_with(&handler[start..handler.len()],b"event UsingAArch32\nevent AArch64_TakePhysicalSErrorException 1\n") {
+        return None;
+    }
+    concat(&head,&handler[start..handler.len()])
+}
+
+fn expected(raw: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let b = boundaries(&raw,10)?;
+    if b[1] > b[2] || b[2] > raw.len() || b[4] > b[5] || b[5] > raw.len() ||
+       b[7] > b[8] || b[8] > raw.len() { return None; }
+    let narrow = thumb(&raw[b[7]..b[8]])?;
+    let last = interrupt(&raw[b[1]..b[2]],&raw[b[4]..b[5]])?;
+    let mut out = writer();
+    put(&mut out,&raw[0..b[7]]);
+    put(&mut out,&narrow);
+    put(&mut out,&raw[b[8]..raw.len()]);
+    put(&mut out,&last);
+    finish(out)
+}
+
+fn compare(want: &[u8], actual: &[u8]) -> bool {
+    equal(&want,&actual)
+}
+
+fn controls(want: &[u8], actual: &[u8]) -> Option<()> uses alloc {
+    let cuts = boundaries(&actual,11)?;
+    let p = cuts[10];
+    if p >= actual.len() { return None; }
+    let wrong = replace_all(&actual,b"end 4098 -1",b"end 4100 -1")?;
+    if compare(&want,&wrong) { return None; }
+    let tail = replace_all(&actual[p..actual.len()],b"Exception 1",b"Exception 0")?;
+    let payload = concat(&actual[0..p],&tail)?;
+    if compare(&want,&payload) { return None; }
+    let extra = replace_first(&actual[p..actual.len()],b"event UsingAArch32",
+                             b"event SPEPostExecution\nevent UsingAArch32")?;
+    let post = concat(&actual[0..p],&extra)?;
+    if compare(&want,&post) { return None; }
+    let missing = replace_first(&actual,b"event __EndCycle\n",b"")?;
+    if compare(&want,&missing) { return None; }
+    let retry = replace_first(&actual,b"attempt 221 ",b"attempt 222 ")?;
+    if compare(&want,&retry) { return None; }
+    Some(())
+}
+
+fn report(raw: &[u8], corrected: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let want = expected(&raw)?;
+    if !compare(&want,&corrected) { return None; }
+    controls(&want,&corrected)?;
+    let first = hex(&raw);
+    let last = hex(&corrected);
+    let mut out = writer();
+    put(&mut out,b"{\"raw\":\"");
+    put(&mut out,&first);
+    put(&mut out,b"\",\"corrected\":\"");
+    put(&mut out,&last);
+    put(&mut out,b"\",\"common_cases\":10,\"unchanged_cases\":9,\"trial_7_final_pc\":[4100,4098],");
+    put(&mut out,b"\"trial_10\":\"pending SError routed directly to physical handler\",");
+    put(&mut out,b"\"rejected\":[\"wrong PC\",\"wrong payload\",\"extra post hook\",\"missing cycle\",\"different retry\"]}");
+    let json = finish(out)?;
+    let text = indented(&json,2)?;
+    concat(&text,b"\n")
+}
+
+fn argument(i: usize) -> Option<Vec<u8>> uses env, alloc {
+    let mut buf = [0u8;4096];
+    let n = os_arg(i,&mut buf);
+    if n <= 0 { return None; }
+    copy(&buf[0..n as usize])
+}
+
+fn run() -> Option<()> uses env, fs, alloc {
+    let original = argument(1)?;
+    let repaired = argument(2)?;
+    let dest = argument(3)?;
+    let a = load(&original,false)?;
+    let b = load(&repaired,true)?;
+    context(&a,&b)?;
+    let text = report(&a.trace,&b.trace)?;
+    match write_new(&dest,&text) {
+        Ok(_) => Some(()),
+        Err(_) => None,
+    }
+}
+
+fn main() -> u8 uses env, fs, alloc, io {
+    match run() {
+        Some(_) => {
+            print_bytes(b"Nine trials unchanged, T16 advance corrected, SError trial matched, five controls rejected.\n");
+            0
+        },
+        None => { eprint_bytes(b"invalid wrapper packet, trace comparison or output\n"); 1 },
+    }
+}

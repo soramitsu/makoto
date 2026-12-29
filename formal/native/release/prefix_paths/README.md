@@ -13,6 +13,9 @@ live words and the Core binding from the supplied proof inputs.
 * `audit` projects the fixed-width load expression, checks the result
   and stack bytes on four return paths, and executes all 2,560 compact
   digit cases. It compares them with the expected decoder transitions.
+* `signed` produces the same action and instruction offsets. It adds
+  the [axiom check](../../core_axioms.lean.inc) for the fixed-width
+  theorem, which must use exactly one reflected bit-vector proof.
 * `flow` rebuilds every successor, checks all eight combinations of the
   three entry guards and verifies the four byte-index comparisons. It
   requires the resulting 110 reachable words to match the lift.

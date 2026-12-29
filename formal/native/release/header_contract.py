@@ -6,17 +6,19 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 from core_expr import Terms, boolean, num, typename
-from core_binding import replay
-from flow import PIN, words
-from macho import Image, require
-from norito import sha, write_json
-from release import streaming_header
-from release.acyclic_progress import compile_module
-from release.streaming_range_contract import DEFS_SHA256
+from core_binding import encoded, replay, run_checker
+from macho import Image, PIN, require, words
+from norito import bind_source, sha, write_json
+from release import link_slot_memory_header
+from release.acyclic_progress import compile_module, execution_bounds
+
+# The streaming header and CRC API share the signed Norito definition set.
+DEFS_SHA256 = "6e9d53c01d6d85d41fc01834bb5a5c752784ba2ef9ee2ba154c4f70ca084dce2"
 
 
 def observed(image, entries):
@@ -29,8 +31,8 @@ def observed(image, entries):
     coverage = boolean(False)
     visited = set()
     guards = {}
-    for sample, maximum in streaming_header.bounded_cases():
-        trace = streaming_header.Bounded(image, ids, terms, sample, maximum)
+    for sample, maximum in link_slot_memory_header.bounded_cases():
+        trace = link_slot_memory_header.Bounded(image, ids, terms, sample, maximum)
         guard, _, _ = trace.result(symbol)
         visited.update(trace.seen)
         stores = tuple(trace.result_bytes[ix].term for ix in range(32))
@@ -181,23 +183,21 @@ def inputs(imagefile,corefile,artifact,ofuda,definitions):
         require(selected, 'missing source postcondition for '+n)
         by_entry[n]=selected
     image,core=Image(imagefile),json.loads(canonical)
-    entries,bound=streaming_header.binding(image,core)
+    entries,bound=link_slot_memory_header.binding(image,core)
     return image,core,entries,dict(image_sha256=sha(image.data),core_sha256=sha(model),core=cert['core'],
                                    ofuda=digest('ofuda',ofuda.read_bytes()),definitions=cert['definitions'],
                                    source_sha256=sha(defs),checked_core_clauses=bound,postconditions=by_entry)
 
 
 def run(imagefile,corefile,artifact,ofuda,definitions,stage,source_replay):
-    from release import control_bounds
-    from release.composition_source import bind_source
     image,core,entries,binding=inputs(imagefile,corefile,artifact,ofuda,definitions)
     def signed_identity():
         return bind_source(image,corefile.read_bytes(),artifact.read_bytes(),ofuda.read_bytes(),source_replay.read_bytes())
     signed = signed_identity()
     stage=stage.resolve(); stage.mkdir(parents=True,exist_ok=True)
     # Recompute the reached native words, linked read helper, scope and wrapper tail transfer.
-    bounds=stage/'bounds'; native=stage/'header'; control_bounds.prove(image,core,bounds)
-    old=streaming_header.run(image,core,native,bounds)
+    bounds=stage/'bounds'; native=stage/'header'; execution_bounds(image,core,bounds)
+    old=link_slot_memory_header.streaming(image,core,native,bounds)
     distinct=native_check(image,entries,stage)
     defs=stage/'MakotoPkg/Defs.lean'; defs.parent.mkdir(exist_ok=True); defs.write_bytes(definitions.read_bytes())
     lib=PIN/'.lake/build/lib/lean'; search=[stage,native,bounds,lib]
@@ -221,12 +221,116 @@ def run(imagefile,corefile,artifact,ofuda,definitions,stage,source_replay):
     return report
 
 
+def range_evidence(image, core):
+    """Check the linked bytes and independently bind the immutable table read."""
+    fid = json.loads(run_checker("release/frame_checks", ["range-entry"], [encoded(core)]))
+    base, raw = image.core_entries(core)[fid]
+    segment = image._segment_named("__TEXT")
+    layout = [base, segment[1], segment[3], segment[4]]
+    routine = json.dumps(core["fns"][fid], sort_keys=True).encode()
+    templates = [HERE / (name + ".lean.inc") for name in
+                 ("streaming_range", "streaming_range_loop", "streaming_range_entry", "streaming_crc/Range")]
+    templates.append(HERE / "streaming_crc/Report.json.in")
+    packet = run_checker("release/streaming_crc", [], [encoded(layout), raw, image.data, routine], trailing=templates)
+    source, report = json.loads(packet)
+    require(report["image_sha256"] == sha(image.data) and report["core_routine_sha256"] == sha(routine)
+            and report["start"] == base and report["function_sha256"] == sha(raw)
+            and report["table_sha256"] == sha(image.read(report["table"], 128))
+            and report["source_sha256"] == sha(source.encode()), "CRC range evidence changed")
+    return source, report
+
+
+def linked_range(image, core, out):
+    out = Path(out).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    source, report = range_evidence(image, core)
+    digest = compile_module(out, "StreamingRange", source, [out, PIN / ".lake/build/lib/lean"])
+    require(digest == report["source_sha256"], "native range proof changed during replay")
+    write_json(out / "streaming-range.json", report)
+    return report
+
+
+def range_inputs(imagefile, corefile, defsfile, native):
+    core = corefile.read_bytes()
+    source, expected = range_evidence(Image(imagefile), json.loads(core))
+    facts = dict(core=sha(core), definitions=sha(defsfile.read_bytes()), expected=expected,
+                 report=json.loads((native/'streaming-range.json').read_bytes()))
+    return json.loads(run_checker('release/frame_checks', ['range-source'], [
+        encoded(facts), source.encode(), (native/'StreamingRange.lean').read_bytes()]))
+
+
+def range_source(imagefile, corefile, defsfile, native, out):
+    """Check every module afresh and record the exact source and object digests."""
+    imagefile,corefile,defsfile,native,out = (Path(p).resolve() for p in (imagefile,corefile,defsfile,native,out))
+    hashes = range_inputs(imagefile,corefile,defsfile,native)
+    out.mkdir(parents=True,exist_ok=True)
+    library = PIN/".lake/build/lib/lean"
+    with tempfile.TemporaryDirectory(dir=out) as temporary:
+        work = Path(temporary)
+        env = dict(os.environ, LEAN_PATH=os.pathsep.join(map(str,(work,library))))
+        objects = {}
+        logs = []
+
+        def compile_one(name, source, options=()):
+            stem = work.joinpath(*name.split("."))
+            stem.parent.mkdir(parents=True,exist_ok=True)
+            file = stem.with_suffix(".lean")
+            file.write_bytes(source.read_bytes())
+            obj = stem.with_suffix(".olean")
+            result = subprocess.run(["lean","-DwarningAsError=true",*options,"-R",work,"-o",obj,file],
+                                    cwd=PIN,env=env,capture_output=True,text=True)
+            if result.returncode:
+                raise ValueError(result.stdout+result.stderr)
+            logs.append(result.stdout+result.stderr)
+            subprocess.run(["leanchecker",name],cwd=PIN,env=env,check=True)
+            objects[name] = sha(obj.read_bytes())
+
+        compile_one("MakotoPkg.Defs",defsfile,("-DautoImplicit=false", "-Dlinter.unusedVariables=false", "-DmaxRecDepth=4096"))
+        contract = PIN/"audit/Norito/Crc64Contract.lean"
+        compile_one("audit.Norito.Crc64Contract",contract)
+        compile_one("StreamingRange",native/"StreamingRange.lean")
+        bridge = HERE/"streaming_range_contract.lean.inc"
+        compile_one("StreamingContract",bridge)
+        require(range_inputs(imagefile,corefile,defsfile,native) == hashes, "CRC bridge inputs changed during replay")
+        report = dict(hashes, bridge_source_sha256=sha(bridge.read_bytes()),
+                      crc_contract_source_sha256=sha(contract.read_bytes()), replayed_modules=objects)
+        # Retain the full import closure generated here, including its exact
+        # package definitions. Publish the receipt after moving the proof files.
+        for file in sorted(work.rglob("*")):
+            if file.is_file():
+                dest = out/file.relative_to(work)
+                dest.parent.mkdir(exist_ok=True,parents=True)
+                file.replace(dest)
+        (out/"source-bridge.log").write_text("".join(logs))
+        write_json(out/"source-bridge.json",report)
+        return report
+
+
+if __name__ == "__main__" and sys.argv[1:2] == ["--range"]:
+    cli = argparse.ArgumentParser(prog="streaming_range_contract.sh", description="Replay the signed seeded CRC range.")
+    cli.add_argument("--range-only", action="store_true", help="generate and replay the linked loop proof")
+    for key in ("image","core","out"):
+        cli.add_argument("--"+key,required=True,type=Path)
+    for key in ("defs","native"):
+        cli.add_argument("--"+key,type=Path)
+    args = cli.parse_args(sys.argv[2:])
+    if args.range_only:
+        if args.defs or args.native:
+            cli.error("--range-only does not consume --defs or --native")
+        result = linked_range(Image(args.image), json.loads(args.core.read_bytes()), args.out)
+        print(result["exact_linked_instruction_count"])
+    else:
+        if not args.defs or not args.native:
+            cli.error("the signed source bridge requires --defs and --native")
+        print(range_source(args.image,args.core,args.defs,args.native,args.out)["theorem"])
+    sys.exit(0)
+
+
 if __name__=='__main__':
     parser=argparse.ArgumentParser(description=__doc__)
     for name in ('image','core','artifact','ofuda','definitions','source_replay','out'):
         parser.add_argument(name,type=Path)
     args=parser.parse_args()
-    import tempfile
     args.out.mkdir(parents=True,exist_ok=True)
     with tempfile.TemporaryDirectory(dir=args.out,prefix='.checking-') as tmp:
         stage=Path(tmp)/'proofs'

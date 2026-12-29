@@ -12,6 +12,9 @@ if [ -z "${S1_SERVICE_DRIVER:-}" ]; then
 fi
 case $S1_SERVICE_DRIVER in /*) ;; *) S1_SERVICE_DRIVER=$PWD/$S1_SERVICE_DRIVER;; esac
 export S1_SERVICE_DRIVER
+if [ -z "${S1_CONTRACTS:-}" ]; then S1_CONTRACTS=$(sh "$here/../service_build.sh" s1_contracts "$tmp"); fi
+case $S1_CONTRACTS in /*) ;; *) S1_CONTRACTS=$PWD/$S1_CONTRACTS;; esac
+export S1_CONTRACTS
 driver=$S1_SERVICE_DRIVER
 cd "$here/.."
 

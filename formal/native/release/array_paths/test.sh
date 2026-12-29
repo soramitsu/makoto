@@ -24,6 +24,32 @@ reject() {
     fi
 }
 
+# Interleave unrelated names and constructors. The indices address the
+# original Core table, while the bound fragments keep declaration order.
+jq -nc '
+  def fn($m; $n): {name:{module:$m,name:$n}};
+  def payload($n): fn("payload";$n);
+  {fns:[payload("put_le"),fn("unrelated";"read_array"),payload("read_array"),
+        fn("encoder";"write_array"),payload("array_stride"),payload("get_le"),payload("write_array")],
+   types:[{Struct:fn("encoder";"Writer")},{Enum:payload("Layout")},{Enum:payload("Other")},
+          {Enum:payload("Option")}]}' > "$temp/core"
+for family in reader writer encoder; do
+    "$bin" "$family-core" "$temp/core" > "$temp/$family-core"
+    jq -cj '.[3]' "$temp/$family-core" > "$temp/fragment"
+    jq -e --arg hash "$(digest "$temp/fragment")" '.[2]==$hash' "$temp/$family-core" >/dev/null
+    for edit in '.fns+=.fns' '.fns=[]'; do
+        jq -c "$edit" "$temp/core" > "$temp/edit"
+        reject "$family-core" "$edit"
+    done
+done
+jq -es '
+  def ids: [.[0],.[1],(.[3][0]|map(.name.name)),(.[3][1]|map((.Struct//.Enum).name.name))];
+  (.[0] | ids)==[2,null,["read_array","array_stride","get_le"],["Layout","Option"]] and
+  (.[1] | ids)==[6,null,["put_le","array_stride","write_array"],["Layout","Option"]] and
+  (.[2] | ids)==[3,6,["put_le","read_array","write_array","array_stride","get_le","write_array"],
+                         ["Writer","Layout","Option"]]' \
+    "$temp/reader-core" "$temp/writer-core" "$temp/encoder-core" >/dev/null
+
 xxd -r -p "$here/writer.hex" > "$temp/body"
 test "$(digest "$temp/body")" = e7dbaf2268a25ea2f49a65c14fbb2f65f8030005852d85f7d2028a69d2862659
 "$bin" rows "$temp/body" > "$temp/rows"
@@ -38,6 +64,17 @@ progress() {
 }
 progress "$temp/body" "$here/metadata.json" > "$temp/progress"
 test "$(digest "$temp/progress")" = a5179bbcc067b36b978b2b7152d50e6f05e16129bef8246fb82585d020611b22
+bound_writer() {
+    "$bin" bound-writer "$temp/body" "$1" "$here/../array_write_progress.lean.inc" \
+        "$here/../array_write_progress_machine.lean.inc" "$here/completion.lean.inc"
+}
+jq '.lanes=[[1,0,0,0,0,0,0,0,null],[1,null],[null]]' "$here/metadata.json" > "$temp/lanes"
+bound_writer "$temp/lanes" > "$temp/bound"
+cmp "$temp/progress" "$temp/bound"
+jq '.lanes[0][1]=1' "$temp/lanes" > "$temp/edit"
+if bound_writer "$temp/edit" > "$temp/out" 2> "$temp/error"; then exit 1; fi
+test ! -s "$temp/out"
+grep -qx 'unexpected header layout' "$temp/error"
 sed 's/d1f5d3b/01f5d3b/' "$here/metadata.json" > "$temp/changed"
 if progress "$temp/body" "$temp/changed" > "$temp/out" 2> "$temp/error"; then exit 1; fi
 test ! -s "$temp/out"
@@ -163,6 +200,17 @@ if [ "${ARRAY_CHECK_LEAN:-0}" = 1 ]; then
             "$here/../encoder_array_progress.lean.inc" "$here/encoder.lean.inc"
     }
     encoder wrapper body ArrayWriteProgress.olean > result
+    bound_encoder() {
+        "$bin" bound-encoder wrapper "$1" body child ArrayWriteProgress.lean ArrayWriteProgress.olean \
+            "$here/../encoder_array_progress.lean.inc" "$here/encoder.lean.inc"
+    }
+    jq '.core_bound="83ac69ce81e0be6f01663dbf629bf87024839cd4809749a2c49efe5760f60155"' \
+        "$here/encoder.json" > bound.json
+    bound_encoder bound.json > bound
+    cmp result bound
+    if bound_encoder "$here/encoder.json" > out 2> error; then exit 1; fi
+    test ! -s out
+    grep -qx 'array writer, stride or header writer Core changed' error
     # Hash the full report before jq can round the 70-bit instruction bound.
     test "$(digest result)" = 7d17d8dd3874c41bcbc1671d6221b3b24621bbaac06d6e1e6fad4fc88cde096b
     jq -jr '.[0]' result > EncoderArray.lean

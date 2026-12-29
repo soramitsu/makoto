@@ -23,9 +23,14 @@ Cycles outside those cuts, uncovered instructions, invalid destinations
 and changes to the vector summary prevent generation.
 
 [The catalog](catalog.json) records the ordered module names, namespaces
-and printed axioms. The [control host](../linked_controls.py) compares
-the positive files with regenerated sources before asking Lean to reject
-each change in [changes.json](changes.json) for its specific diagnostic.
+and printed axioms. Run the [control launcher](../linked_controls.sh) with
+`--image FILE --proof DIR --lean-bin DIR` after the direct proof build.
+Use only the freshly built local proof directory for Lean imports. The
+launcher needs `timeout` or `gtimeout` and gives each Lean process 600 seconds.
+The [Makoto checker](src/controls.mkt) reads the unique unpatched function
+from the image reader, checks all 11 positive files and stages the 16
+edits in [changes.json](changes.json). It checks the originals again before
+reporting. Every edit requires exit status 1, an error and its own diagnostic.
 The [release procedure](../README.md) requires the corresponding archive,
 linked image and trusted Lean installation. The independent caller reader,
 kernel replay and leanchecker remain necessary for the linked result.

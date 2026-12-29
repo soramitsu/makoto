@@ -7,6 +7,7 @@ mod digest;
 use files::argument;
 use files::argument_absent;
 use files::read_file;
+use files::put_decimal;
 use files::append_bytes;
 use files::bytes_equal;
 use digest::digest_append;
@@ -102,10 +103,47 @@ fn add_id(dst: &mut Vec<u8>, id: &[u8]) -> bool uses alloc {
     return true;
 }
 
+// Compare against export-groups-v1 without keeping a second archive.
+// The observer alone determines how many bytes to read. A length from
+// the candidate cannot select the next group or size an allocation.
+fn matches(fd: i64, expected: &[u8]) -> bool uses fs {
+    let mut buffer: [u8; 16384] = [0; 16384];
+    let mut pos: usize = 0;
+    while pos < expected.len()
+        invariant pos <= expected.len()
+        decreases expected.len() - pos
+    {
+        let left = expected.len() - pos;
+        let mut want = left;
+        if want > 16384 { want = 16384; }
+        let read = os_read(fd, &mut buffer, 0, want);
+        if read <= 0 || read > 16384 { return false; }
+        let n = read as usize;
+        if n == 0 || n > left || n > 16384 { return false; }
+        if !bytes_equal(&buffer[0..n], &expected[pos..pos+n]) { return false; }
+        pos += n;
+    }
+    return true;
+}
+
+fn compare_block(fd: i64, name: &[u8], block: &[u8]) -> bool uses io, fs, alloc {
+    if fd == 0 { return true; }
+    let mut size: Vec<u8> = vec_new();
+    let written = put_decimal(&mut size, block.len() as u64);
+    if !written { return false; }
+    if !matches(fd, &size) || !matches(fd, b"\n") || !matches(fd, &block) {
+        eprint_bytes(b"Inventory mismatch in ");
+        eprint_bytes(&name);
+        eprint_bytes(b"\n");
+        return false;
+    }
+    return true;
+}
+
 // The first identifier of each group has already been read. Save just
 // that identifier for the next group and release the full statement
 // buffer when returning. Return 0 for failure, 1 for end, 2 for more.
-fn group(keys: &mut Vec<u8>, start: usize, totals: &mut [usize; 1], hashes: &mut Vec<u8>) -> usize uses io, alloc {
+fn group(fd: i64, keys: &mut Vec<u8>, start: usize, totals: &mut [usize; 1], hashes: &mut Vec<u8>) -> usize uses io, fs, alloc {
     if start >= keys.len() { return 0; }
     let mut name: Vec<u8> = vec_new();
     let mut block: Vec<u8> = vec_new();
@@ -127,7 +165,7 @@ fn group(keys: &mut Vec<u8>, start: usize, totals: &mut [usize; 1], hashes: &mut
         if sep == 93 {
             if byte() != 125 || byte() != 256 { return 0; }
             let last = digest_append(&block, &mut hashes);
-            if !last { return 0; }
+            if !last || !compare_block(fd, &name, &block) { return 0; }
             return 1;
         }
         let mut id: Vec<u8> = vec_new();
@@ -142,7 +180,7 @@ fn group(keys: &mut Vec<u8>, start: usize, totals: &mut [usize; 1], hashes: &mut
             let queued = append_bytes(&mut keys, &id);
             if !queued { return 0; }
             let saved = digest_append(&block, &mut hashes);
-            if !saved { return 0; }
+            if !saved || !compare_block(fd, &name, &block) { return 0; }
             return 2;
         }
         let extended = add_id(&mut block, &id);
@@ -152,16 +190,9 @@ fn group(keys: &mut Vec<u8>, start: usize, totals: &mut [usize; 1], hashes: &mut
     return 0;
 }
 
-fn main() -> u8 uses io, fs, env, alloc {
-    let mut path: Vec<u8> = vec_new();
-    let mut source: Vec<u8> = vec_new();
+fn inventory(fd: i64, source: &[u8], hashes: &mut Vec<u8>, totals: &mut [usize; 1]) -> u8 uses io, fs, alloc {
     let mut defs: Vec<u8> = vec_new();
     let mut keys: Vec<u8> = vec_new();
-    let mut hashes: Vec<u8> = vec_new();
-    let arg = argument(1, &mut path);
-    if !arg || !argument_absent(2) { return 2; }
-    let loaded = read_file(&path, &mut source);
-    if !loaded || source.len() == 0 { return 2; }
     if !expect(b"{\"definitions\":") { return 1; }
     let definitions = field(&mut defs, 16777216);
     if !definitions || defs.len() <= 1 || !expect(b",\"selected\":null,\"selections\":null,\"statements\":[[") { return 1; }
@@ -169,28 +200,65 @@ fn main() -> u8 uses io, fs, env, alloc {
     if !first { return 1; }
     let source_hash = digest_append(&source, &mut hashes);
     if !source_hash { return 1; }
+    if fd != 0 && (!matches(fd, &hashes) || !matches(fd, b"\n")) {
+        eprint_bytes(b"Inventory mismatch in source digest\n");
+        return 1;
+    }
+    if !compare_block(fd, b"definitions", &defs) { return 1; }
     let defs_hash = digest_append(&defs, &mut hashes);
     if !defs_hash { return 1; }
-    let mut totals: [usize; 1] = [0; 1];
     let mut start: usize = 0;
     let mut remaining: usize = 262144;
     while remaining > 0
         decreases remaining
     {
         let next_key = keys.len();
-        let status = group(&mut keys, start, &mut totals, &mut hashes);
+        let status = group(fd, &mut keys, start, &mut totals, &mut hashes);
         if status == 0 { return 1; }
         if status == 1 {
-            if hashes.len() > 16777216 || totals[0] == 0 { return 1; }
-            print_str("makoto-inventory-stream/1 ");
-            print_uint(totals[0] as u64);
-            print_str(" sha256:");
-            print_digest(&hashes);
-            print_str("\n");
+            if fd != 0 {
+                let mut extra: [u8; 1] = [0; 1];
+                let end = os_read(fd, &mut extra, 0, 1);
+                if end != 0 {
+                    eprint_bytes(b"Expected end of inventory\n");
+                    return 1;
+                }
+            }
             return 0;
         }
         start = next_key;
         remaining -= 1;
     }
     return 1;
+}
+
+fn main() -> u8 uses io, fs, env, alloc {
+    let mut path: Vec<u8> = vec_new();
+    let mut source: Vec<u8> = vec_new();
+    let arg = argument(1, &mut path);
+    if !arg { return 2; }
+    let loaded = read_file(&path, &mut source);
+    if !loaded || source.len() == 0 { return 2; }
+    let mut fd: i64 = 0;
+    if !argument_absent(2) {
+        let mut mode: Vec<u8> = vec_new();
+        let mut stream: Vec<u8> = vec_new();
+        let flag = argument(2, &mut mode);
+        let file = argument(3, &mut stream);
+        if !flag || !file || !bytes_equal(&mode, b"--compare-groups") || !argument_absent(4) { return 2; }
+        fd = os_open(&stream, stream.len(), 0);
+        if fd <= 0 { return 2; }
+    }
+    let mut hashes: Vec<u8> = vec_new();
+    let mut totals: [usize; 1] = [0; 1];
+    let status = inventory(fd, &source, &mut hashes, &mut totals);
+    if fd != 0 && os_close(fd) != 0 { return 1; }
+    if status != 0 { return status; }
+    if hashes.len() > 16777216 || totals[0] == 0 { return 1; }
+    print_str("makoto-inventory-stream/1 ");
+    print_uint(totals[0] as u64);
+    print_str(" sha256:");
+    print_digest(&hashes);
+    print_str("\n");
+    return 0;
 }

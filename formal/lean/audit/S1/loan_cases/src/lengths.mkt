@@ -1,0 +1,258 @@
+// Instantiate the length selector and its two direct-refusal controls
+// from the release inventory. All arithmetic inputs come from the named
+// evidence file. The fixed Lean templates contain no sample witnesses.
+use std::bytes::equal;
+use std::bytes::find;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::take;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::byte_writer::decimal_bytes;
+use std::byte_writer::hex_bytes;
+use std::source_text::replace_unique;
+use std::source_text::replace_exact;
+use std::source_text::replace_all;
+use std::json::field;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_text::compact;
+
+fn path(base: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match std::path::join(&base,&name) {
+        Ok(p) => Some(p), Err(_) => None,
+    }
+}
+
+fn read(base: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let file = path(&base,&name)?;
+    match std::fs::read(&file,16777216) {
+        Ok(data) => Some(data), Err(_) => None,
+    }
+}
+
+fn digest(doc: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc {
+    let tag = string(&doc,pos)?;
+    if tag.len() != 71 || find(&tag,b"sha256:",0) != 0 { return None; }
+    let bytes = std::hex::decode(&tag[7..71])?;
+    if bytes.len() != 32 { return None; }
+    Some(bytes)
+}
+
+fn header(base: &[u8], models: &[u8], name: &[u8], raw: &[u8], forward: bool)
+    -> Option<Vec<u8>> uses alloc,fs
+{
+    let template = read(&models,b"Header.lean.in")?;
+    let defs = read(&base,b"definitions.txt")?;
+    let mut out = writer();
+    number(&mut out,raw.len() as u64);
+    let count = take(&mut out)?;
+    hex_bytes(&mut out,&raw,true);
+    let data = finish(out)?;
+    let tree = core_tree::tree(&raw)?;
+    let a = replace_unique(&template,b"@definitions@",&defs)?;
+    let b = replace_unique(&a,b"@count@",&count)?;
+    let c = replace_unique(&b,b"@bytes@",&data)?;
+    let d = replace_unique(&c,b"@tree@",&tree)?;
+    if forward {
+        let e = replace_unique(&d,b"@title@",b"ForwardExample")?;
+        return replace_unique(&e,b"@import@",b"LoanForwardProgram");
+    }
+    let e = replace_unique(&d,b"@title@",&name)?;
+    replace_unique(&e,b"@import@",b"LoanLengthsControl")
+}
+
+fn weights(cert: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&cert,field(&cert,0,b"weights"))?;
+    if rows.len() == 0 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if i > 0 { put(&mut out,b", "); }
+        let row = array_offsets(&cert,rows[i])?;
+        if row.len() == 0 { return None; }
+        put(&mut out,b"[");
+        for j in 0usize..row.len() {
+            if j >= row.len() { return None; }
+            if j != 0 { put(&mut out,b", "); }
+            number(&mut out,unsigned(&cert,row[j])?);
+        }
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn material(models: &[u8], cert: &[u8], data: &[u8], direct: bool) -> Option<Vec<u8>> uses alloc,fs {
+    if !is_value(&cert,field(&cert,0,b"profile"),b"\"makoto-linear/4\"") { return None; }
+    let template = if direct { read(&models,b"Direct.lean.in")? } else { read(&models,b"Granted.lean.in")? };
+    let mut out = writer();
+    let base = digest(&cert,field(&cert,0,b"base"))?;
+    decimal_bytes(&mut out,&base,true);
+    let base_text = take(&mut out)?;
+    let claim = digest(&cert,field(&cert,0,b"goal"))?;
+    decimal_bytes(&mut out,&claim,true);
+    let claim_text = take(&mut out)?;
+    decimal_bytes(&mut out,&data,true);
+    let file = finish(out)?;
+    let a = replace_unique(&template,b"@base@",&base_text)?;
+    let b = replace_unique(&a,b"@digest@",&claim_text)?;
+    let c = replace_unique(&b,b"@data@",&file)?;
+    if !direct { return Some(c); }
+    let matrix = weights(&cert)?;
+    replace_unique(&c,b"@weights@",&matrix)
+}
+
+struct Inputs {
+    doc: Vec<u8>,
+    published: Vec<u8>,
+    goals: Vec<usize>,
+    entries: Vec<usize>,
+    folder: Vec<u8>,
+}
+
+fn inventory(base: &[u8], raw: &[u8], count: usize) -> Option<Inputs> uses alloc,fs {
+    let source = read(&base,b"inventory.json")?;
+    let doc = compact(&source)?;
+    let manifest = read(&base,b"arith.ofuda")?;
+    let published = compact(&manifest)?;
+    let key = summary::tagged(b"core",&raw)?;
+    let a = string(&doc,field(&doc,0,b"core"))?;
+    let b = string(&published,field(&published,0,b"core"))?;
+    if !equal(&a,&b) || !equal(&a,&key) { return None; }
+    let goals = array_offsets(&doc,field(&doc,0,b"goals"))?;
+    let entries = array_offsets(&published,field(&published,0,b"obligations"))?;
+    if goals.len() != count || entries.len() != count { return None; }
+    let folder = path(&base,b"arith.evidence")?;
+    Some(Inputs { doc: doc, published: published, goals: goals, entries: entries, folder: folder })
+}
+
+fn ticket(inputs: &Inputs, models: &[u8], pos: usize, merged: bool, alias: bool, direct: bool)
+    -> Option<Vec<u8>> uses alloc,fs
+{
+    if pos == 0 || pos > inputs.goals.len() || pos > inputs.entries.len() { return None; }
+    let goal = inputs.goals[pos-1];
+    let data = summary::evidence(&inputs.doc,goal,&inputs.published,inputs.entries[pos-1],&inputs.folder)?;
+    let cert = compact(&data)?;
+    let id = string(&cert,field(&cert,0,b"id"))?;
+    let want = string(&inputs.doc,field(&inputs.doc,goal,b"id"))?;
+    let claim = string(&cert,field(&cert,0,b"goal"))?;
+    let expected = string(&inputs.doc,field(&inputs.doc,goal,b"digest"))?;
+    if !equal(&id,&want) || !equal(&claim,&expected) { return None; }
+    let route = field(&cert,0,b"translation");
+    if direct {
+        if !is_value(&cert,route,b"\"direct\"") { return None; }
+    } else {
+        if !is_value(&cert,field(&cert,0,b"weights"),b"[[1]]") { return None; }
+        if alias {
+            if !is_value(&cert,route,b"\"congruence\"") { return None; }
+        } else if !is_value(&cert,route,b"\"bounds\"") { return None; }
+    }
+    let template = if merged {
+        let common = read(&models,b"Ticket.lean.in")?;
+        replace_exact(&common,b"Index@index@",b"Link.Combined",3)?
+    } else {
+        let dir = path(&models,b"lengths")?;
+        material(&dir,&cert,&data,direct)?
+    };
+    let mut out = writer();
+    number(&mut out,pos as u64);
+    let n = finish(out)?;
+    let numbered = replace_all(&template,b"@i@",&n)?;
+    summary::proof_text(&inputs.doc,goal,&numbered,alias,direct)
+}
+
+fn plug(src: &[u8], inputs: &Inputs, i: usize, merged: bool) -> Option<Vec<u8>> uses alloc {
+    if i == 0 || i > inputs.goals.len() { return None; }
+    let args = summary::arguments(&inputs.doc,inputs.goals[i-1])?;
+    let mut out = writer();
+    put(&mut out,b"@args");
+    number(&mut out,i as u64);
+    put(&mut out,b"@");
+    let key = finish(out)?;
+    let count = if merged { 2usize } else { 1usize };
+    replace_exact(&src,&key,&args,count)
+}
+
+fn linked(base: &[u8], cases: &[u8], dir: &[u8], raw: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let inputs = inventory(&base,&raw,24)?;
+    let mut source = read(&dir,b"Merged.lean.in")?;
+    let selected = [4usize,5,7,11,12,13,14];
+    let mut proofs = writer();
+    for i in 0usize..7 {
+        if i >= 7 { return None; }
+        let k = selected[i];
+        let text = ticket(&inputs,&cases,k,true,k == 12 || k == 13,false)?;
+        put(&mut proofs,&text);
+        source = plug(&source,&inputs,k,true)?;
+    }
+    let papers = finish(proofs)?;
+    let tree = core_tree::tree(&raw)?;
+    let a = replace_unique(&source,b"@tickets@",&papers)?;
+    replace_unique(&a,b"@tree@",&tree)
+}
+
+pub fn generate(name: &[u8], base: &[u8], cases: &[u8]) -> Option<Vec<u8>> {
+    if name.len() == 0 || base.len() == 0 || cases.len() == 0 { return None; }
+    let single = equal(&name,b"Single");
+    let flat = equal(&name,b"Flat");
+    let forward = equal(&name,b"Forward");
+    let merged = equal(&name,b"Merged");
+    if !single && !flat && !forward && !merged && !equal(&name,b"Deep") && !equal(&name,b"Pair") { return None; }
+    let raw = read(&base,b"core.json")?;
+    let dir = path(&cases,b"lengths")?;
+    if merged { return linked(&base,&cases,&dir,&raw); }
+    let count = if single { 1usize } else { 3usize };
+    let inputs = inventory(&base,&raw,count)?;
+    let start = header(&base,&dir,&name,&raw,forward)?;
+    if forward {
+        let a = ticket(&inputs,&cases,1,false,false,false)?;
+        let b = ticket(&inputs,&cases,2,false,false,false)?;
+        let c = ticket(&inputs,&cases,3,false,true,false)?;
+        return summary::forwarding(&start,&a,&b,&c);
+    }
+    let mut tail = if single { read(&dir,b"Single.lean.in")? }
+        else if flat { read(&dir,b"Denied.lean.in")? } else { read(&dir,b"Triple.lean.in")? };
+    let mut out = writer();
+    put(&mut out,&start);
+    for i in 0usize..count {
+        if i >= 3 { return None; }
+        let text = ticket(&inputs,&cases,i+1,false,false,flat && i != 0)?;
+        put(&mut out,&text);
+        tail = plug(&tail,&inputs,i+1,false)?;
+    }
+    let last = replace_unique(&tail,b"@title@",&name)?;
+    put(&mut out,&last);
+    finish(out)
+}
+
+fn edit(out: &mut std::byte_writer::Writer, src: &[u8], old_text: &[u8], replacement: &[u8], id: &[u8])
+    -> Option<()> uses alloc
+{
+    let altered = replace_unique(&src,&old_text,&replacement)?;
+    let body = std::json_string::encode(&altered)?;
+    put(&mut out,b"[");
+    put(&mut out,&body);
+    put(&mut out,b",\"");
+    put(&mut out,&id);
+    put(&mut out,b"\"]");
+    Some(())
+}
+
+pub fn edits(src: &[u8], name: &[u8]) -> Option<Vec<u8>> {
+    if src.len() == 0 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[[");
+    if equal(&name,b"Single") {
+        edit(&mut out,&src,b"values[256]",b"values[257]",b"main::set#s0.bounds.1")?;
+    } else if equal(&name,b"Forward") {
+        edit(&mut out,&src,b"d.left.data[10]",b"d.left.data[11]",b"main::left#s0.bounds.1")?;
+        put(&mut out,b",");
+        edit(&mut out,&src,b"d.left.data[2]",b"d.left.data[11]",b"main::swap#s1.bounds.1")?;
+    } else { return None; }
+    put(&mut out,b"],[]]");
+    finish(out)
+}

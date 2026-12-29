@@ -1,0 +1,529 @@
+// Read the register helpers directly from the selected source intervals.
+// Only identical structural wrappers may be elided by the projection.
+mod routine;
+mod execute;
+use execute::evaluate;
+use routine::routine;
+use std::template::captures;
+use std::template::render_one;
+use std::template::render_two;
+use std::template::render_three;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::bytes::starts_with;
+use std::bytes::ends_with;
+use std::bytes::equal;
+use std::bytes::find;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::file_args::read_argument;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::size;
+use std::byte_pool::entry;
+use std::byte_pool::ordered;
+use std::json::end;
+use std::json::field;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_object::unique_names;
+use std::json_object::index;
+use std::json_value::unsigned;
+use std::json_text::compact;
+use std::json_string::encode_ascii;
+use std::source_text::words;
+
+fn data(n: usize) -> Option<Vec<u8>> uses fs,env,alloc {
+    let source = read_argument(n,33554432)?;
+    let doc = compact(&source)?;
+    if !unique_names(&doc) { return None; }
+    Some(doc)
+}
+
+fn get(doc: &[u8], key: &[u8]) -> Option<Vec<u8>> uses alloc {
+    string(&doc,field(&doc,0,&key))
+}
+
+fn flat(doc: &[u8], key: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let source = get(&doc,&key)?;
+    words(&source)
+}
+
+fn quote(out: &mut Writer, value: &[u8]) -> Option<()> uses alloc {
+    let text = encode_ascii(&value)?;
+    put(&mut out,&text);
+    Some(())
+}
+
+fn pair(out: &mut Writer, key: &[u8], value: &[u8], comma: bool) -> Option<()> uses alloc {
+    if comma { put(&mut out,b","); }
+    quote(&mut out,&key)?;
+    put(&mut out,b":");
+    quote(&mut out,&value)
+}
+
+fn declarations(c: bool) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    for i in 0u64..31u64 {
+        if c {
+            if i > 0 { put(&mut out,b"\n\n"); }
+            put(&mut out,b"// register R");
+            number(&mut out,i);
+            put(&mut out,b"\nuint64_t zR");
+            number(&mut out,i);
+            put(&mut out,b";");
+        } else {
+            if i > 0 { put(&mut out,b" "); }
+            put(&mut out,b"register R");
+            number(&mut out,i);
+            put(&mut out,b" : bits(64)");
+        }
+    }
+    finish(out)
+}
+
+fn wrappers(parts: &[u8], rules: &[u8]) -> Option<()> uses alloc {
+    let rows = array_offsets(&rules,0)?;
+    if rows.len() != 20 { return None; }
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = array_offsets(&rules,rows[i])?;
+        if row.len() != 2 { return None; }
+        let key = string(&rules,row[0])?;
+        let expected = string(&rules,row[1])?;
+        let found = flat(&parts,&key)?;
+        if !equal(&found,&expected) { return None; }
+    }
+    let registers = flat(&parts,b"registers")?;
+    let expected = declarations(false)?;
+    if !equal(&registers,&expected) { return None; }
+    let globals = get(&parts,b"cRegisters")?;
+    let generated = declarations(true)?;
+    if !equal(&globals,&generated) { return None; }
+    Some(())
+}
+
+fn natural(token: &[u8]) -> bool {
+    if token.len() == 0 || (token.len() > 1 && token[0] == 48) { return false; }
+    for i in 0usize..token.len() {
+        if i >= token.len() || token[i] < 48 || token[i] > 57 { return false; }
+    }
+    true
+}
+
+fn mapping(out: &mut Writer, from: &[u8], to: &[u8], comma: bool) -> Option<()> uses alloc {
+    if !natural(&to) { return None; }
+    if comma { put(&mut out,b","); }
+    if equal(&from,b"_") { put(&mut out,b"(none,"); }
+    else {
+        if !natural(&from) { return None; }
+        put(&mut out,b"(some ");
+        put(&mut out,&from);
+        put(&mut out,b",");
+    }
+    put(&mut out,&to);
+    put(&mut out,b")");
+    Some(())
+}
+
+fn sail_map(text: &[u8], write: bool) -> Option<Vec<u8>> uses alloc {
+    let header = if write {
+        copy(b"val write_gpr : forall 'n, 0 <= 'n <= 30. (int('n), bits(64)) -> unit effect {wreg} function write_gpr(n, v) = { match n { ")?
+    } else {
+        copy(b"val read_gpr : forall 'n, 0 <= 'n <= 30. int('n) -> bits(64) effect {rreg} function read_gpr(n) = { match n { ")?
+    };
+    if !starts_with(&text,&header) || !ends_with(&text,b" } }") || text.len() < 4 { return None; }
+    let end = text.len()-4;
+    let mut pos = header.len();
+    if pos >= end { return None; }
+    let pat = if write { copy(b"@0@ => R@1@ = v")? } else { copy(b"@0@ => R@1@")? };
+    let mut out = writer();
+    put(&mut out,b"[");
+    while pos < end decreases end-pos {
+        if end > text.len() { return None; }
+        let next = find(&text[0..end],b", ",pos);
+        if next <= pos || next > end { return None; }
+        let row = captures(&text[pos..next],&pat)?;
+        if row.len() != 2 { return None; }
+        mapping(&mut out,&row[0],&row[1],pos > header.len())?;
+        if next == end { break; }
+        if end-next <= 2 { return None; }
+        pos = next+2;
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+// Check all 31 generated guard-and-fallthrough arms. Capture the guard
+// and target independently, including the unguarded final assignment.
+fn c_map_header(write: bool) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    let first = if write { 960u64 } else { 890u64 };
+    if write {
+        put(&mut out,b"unit zwrite_gpr(int64_t, uint64_t); unit zwrite_gpr(int64_t zn, uint64_t zv) { __label__ ");
+    } else {
+        put(&mut out,b"uint64_t zread_gpr(int64_t); uint64_t zread_gpr(int64_t zn) { __label__ ");
+    }
+    for i in 0u64..31u64 {
+        put(&mut out,b"case_");
+        number(&mut out,first+i);
+        put(&mut out,b", ");
+    }
+    if write {
+        put(&mut out,b"finish_match_959, end_function_991, end_block_exception_992; unit zcbz3188; ");
+    } else {
+        put(&mut out,b"finish_match_889, end_function_921, end_block_exception_922; uint64_t zcbz3186; ");
+    }
+    put(&mut out,b"/* Case with num_cases: 31 */ ");
+    finish(out)
+}
+
+fn c_arm(i: u64, write: bool, label: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if i > 30 { return None; }
+    let mut pat = writer();
+    put(&mut pat,b"{ ");
+    if i < 30 {
+        let mut key = writer();
+        if i == 0 { put(&mut key,b"zp0z3"); }
+        else {
+            put(&mut key,b"zuz3");
+            number(&mut key,if write { 57+i } else { i-1 });
+        }
+        let local = finish(key)?;
+        let mut flag = writer();
+        put(&mut flag,b"zgsz");
+        number(&mut flag,if write { 3838+i } else { 3774+i });
+        let cond = finish(flag)?;
+        let code = render_three(b"int64_t @0@; @0@ = zn; bool @1@; @1@ = (@0@ == INT64_C(@@0@@)); if (!(@1@)) { goto @2@; } ",&local,&cond,&label)?;
+        put(&mut pat,&code);
+    }
+    if write { put(&mut pat,b"zR"); }
+    else { put(&mut pat,b"zcbz3186 = zR"); }
+    if i == 30 { put(&mut pat,b"@0@"); }
+    else { put(&mut pat,b"@1@"); }
+    if write { put(&mut pat,b" = zv; zcbz3188 = UNIT; goto finish_match_959; }"); }
+    else { put(&mut pat,b"; goto finish_match_889; }"); }
+    finish(pat)
+}
+
+fn c_map(text: &[u8], write: bool) -> Option<Vec<u8>> uses alloc {
+    let header = c_map_header(write)?;
+    if !starts_with(&text,&header) { return None; }
+    let first = if write { 960u64 } else { 890u64 };
+    let mut out = writer();
+    put(&mut out,b"[");
+    let mut pos = header.len();
+    for i in 0u64..31u64 {
+        let mut case_name = writer();
+        put(&mut case_name,b"case_");
+        number(&mut case_name,first+i);
+        let label = finish(case_name)?;
+        let marker = render_one(b" @0@: ; ",&label)?;
+        let next = find(&text,&marker,pos);
+        if pos >= next || next >= text.len() || marker.len() > text.len()-next { return None; }
+        let pat = c_arm(i,write,&label)?;
+        let row = captures(&text[pos..next],&pat)?;
+        if i == 30 {
+            if row.len() != 1 { return None; }
+            mapping(&mut out,b"_",&row[0],true)?;
+        } else {
+            if row.len() != 2 { return None; }
+            mapping(&mut out,&row[0],&row[1],i > 0)?;
+        }
+        pos = next+marker.len();
+    }
+    if pos > text.len() { return None; }
+    if write {
+        if !equal(&text[pos..text.len()],b"sail_match_failure(\"write_gpr\"); finish_match_959: ; end_function_991: ; return zcbz3188; end_block_exception_992: ; return UNIT; }") { return None; }
+    } else {
+        if !equal(&text[pos..text.len()],b"sail_match_failure(\"read_gpr\"); finish_match_889: ; end_function_921: ; return zcbz3186; end_block_exception_922: ; return UINT64_C(0xdeadc0de); }") { return None; }
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+// Preserve the order and grouping of the extracted guards. Predicates
+// associate to the right, with conjunction binding more tightly.
+fn lit(text: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if !natural(&text) { return None; }
+    render_one(b"(.lit @0@)",&text)
+}
+
+fn index_expr(text: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if equal(&text,b"n") || equal(&text,b"part") || equal(&text,b"width") {
+        return concat(b".",&text);
+    }
+    lit(&text)
+}
+
+fn predicate(text: &[u8], fuel: usize) -> Option<Vec<u8>> uses alloc decreases fuel {
+    if fuel == 0 { return None; }
+    let either = find(&text,b" | ",0);
+    let pos = if either < text.len() { either } else { find(&text,b" & ",0) };
+    if pos < text.len() {
+        if text.len()-pos <= 3 { return None; }
+        let left = predicate(&text[0..pos],fuel-1)?;
+        let right = predicate(&text[pos+3..text.len()],fuel-1)?;
+        if either == pos { return render_two(b"(.either @0@ @1@)",&left,&right); }
+        return render_two(b"(.both @0@ @1@)",&left,&right);
+    }
+    let parts = captures(&text,b"@0@ @1@ @2@")?;
+    if parts.len() != 3 { return None; }
+    let left = index_expr(&parts[0])?;
+    let right = lit(&parts[2])?;
+    if equal(&parts[1],b">=") { return render_two(b"(.le @1@ @0@)",&left,&right); }
+    if equal(&parts[1],b"<=") { return render_two(b"(.le @0@ @1@)",&left,&right); }
+    if equal(&parts[1],b"<") { return render_two(b"(.lt @0@ @1@)",&left,&right); }
+    if equal(&parts[1],b"==") { return render_two(b"(.eq @0@ @1@)",&left,&right); }
+    if equal(&parts[1],b"!=") { return render_two(b"(.ne @0@ @1@)",&left,&right); }
+    None
+}
+
+fn widths(text: &[u8], fuel: usize) -> Option<Vec<u8>> uses alloc decreases fuel {
+    if fuel == 0 { return None; }
+    let p = find(&text,b", ",0);
+    if p > text.len() { return None; }
+    let width = lit(&text[0..p])?;
+    let exact = render_one(b"(.eq .width @0@)",&width)?;
+    if p == text.len() { return Some(exact); }
+    if text.len()-p <= 2 { return None; }
+    let rest = widths(&text[p+2..text.len()],fuel-1)?;
+    render_two(b"(.either @0@ @1@)",&exact,&rest)
+}
+
+fn vector_part(text: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let args = captures(&text,b"if @0@ then { assert(@1@); assert(constraint('width in {@2@})); return(V_read(n, width)) } else { assert(@3@); let vreg : bits(128) = V_read(n, @4@); return(vreg[width * @5@ - 1 .. width]) } }")?;
+    if args.len() != 6 { return None; }
+    let guard = predicate(&args[0],128)?;
+    let bound = predicate(&args[1],128)?;
+    let allowed = widths(&args[2],128)?;
+    let high = predicate(&args[3],128)?;
+    let bits = lit(&args[4])?;
+    let factor = lit(&args[5])?;
+    let first = render_two(b"(.check @0@ (.check @1@ (.result (.getV .n .width))))",&bound,&allowed)?;
+    let second = render_three(b"(.check @0@ (.result (.slice (.getV .n @1@) (.sub (.mul .width @2@) (.lit 1)) .width)))",&high,&bits,&factor)?;
+    render_three(b"(.branch @0@ @1@ @2@)",&guard,&first,&second)
+}
+
+fn action(name: &[u8], body: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if equal(&name,b"X_read") {
+        let args = captures(&body,b"if @0@ then { return(_R(n)[width - @1@ .. 0]) } else { return(Zeros(width)) } }")?;
+        if args.len() != 2 { return None; }
+        let guard = predicate(&args[0],128)?;
+        let sub = lit(&args[1])?;
+        return render_two(b"(.branch @0@ (.result (.slice (.getR .n) (.sub .width @1@) (.lit 0))) (.result (.zeros .width)))",&guard,&sub);
+    }
+    if equal(&name,b"X_set") {
+        let args = captures(&body,b"if @0@ then { _R(n) = ZeroExtend(value_name, @1@) }; return() }")?;
+        if args.len() != 2 { return None; }
+        let guard = predicate(&args[0],128)?;
+        let width = lit(&args[1])?;
+        return render_two(b"(.branch @0@ (.setR .n (.extend .value @1@)) .skip)",&guard,&width);
+    }
+    if equal(&name,b"V_read") {
+        let args = captures(&body,b"return(_Z[n][width - @0@ .. 0]) }")?;
+        if args.len() != 1 { return None; }
+        let sub = lit(&args[0])?;
+        return render_one(b"(.result (.slice (.getZ .n) (.sub .width @0@) (.lit 0)))",&sub);
+    }
+    if equal(&name,b"Vpart_read") { return vector_part(&body); }
+    if !equal(&name,b"V_set") { return None; }
+    let args = captures(&body,b"let 'vlen = if IsSVEEnabled(PSTATE.EL) then VL else @0@; if ConstrainUnpredictableBool(Unpredictable_SVEZEROUPPER) then { _Z[n] = ZeroExtend(value_name, MAX_VL) } else { _Z[n][vlen - 1 .. 0] = ZeroExtend(value_name, vlen) } }")?;
+    if args.len() != 1 { return None; }
+    let fallback = lit(&args[0])?;
+    return render_one(b"(.branch .clear (.setZ .n (.extend .value (.lit 2048))) (.setZ .n (.updateLow (.getZ .n) (.sub (.sve .vl @0@) (.lit 1)) (.lit 0) (.extend .value (.sve .vl @0@)))))",&fallback);
+}
+
+fn sail_body(text: &[u8], name: &[u8], header: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if !starts_with(&text,&header) || header.len() >= text.len() { return None; }
+    let args = captures(&text[header.len()..text.len()],b"assert(@0@); assert(@1@); @2@")?;
+    if args.len() != 3 { return None; }
+    let first = predicate(&args[0],128)?;
+    let second = predicate(&args[1],128)?;
+    let body = action(&name,&args[2])?;
+    render_three(b"(.check @0@ (.check @1@ @2@))",&first,&second,&body)
+}
+
+fn lean_key(i: usize) -> Option<Vec<u8>> uses alloc {
+    if i == 0 { return copy(b"xRead"); }
+    if i == 1 { return copy(b"xSet"); }
+    if i == 2 { return copy(b"vRead"); }
+    if i == 3 { return copy(b"vPart"); }
+    if i == 4 { return copy(b"vSet"); }
+    None
+}
+
+fn sail_model(parts: &[u8], specs: &[u8], out: &mut Writer) -> Option<()> uses alloc {
+    let read = flat(&parts,b"read_gpr")?;
+    let reads = sail_map(&read,false)?;
+    let write = flat(&parts,b"write_gpr")?;
+    let writes = sail_map(&write,true)?;
+    put(&mut out,b"{");
+    pair(&mut out,b"read",&reads,false)?;
+    pair(&mut out,b"write",&writes,true)?;
+    let rules = array_offsets(&specs,0)?;
+    if rules.len() != 5 { return None; }
+    for i in 0usize..rules.len() {
+        if i >= rules.len() { return None; }
+        let row = array_offsets(&specs,rules[i])?;
+        if row.len() != 5 { return None; }
+        let name = string(&specs,row[0])?;
+        let head = string(&specs,row[1])?;
+        let source = flat(&parts,&name)?;
+        let body = sail_body(&source,&name,&head)?;
+        let key = lean_key(i)?;
+        pair(&mut out,&key,&body,true)?;
+    }
+    put(&mut out,b"}");
+    Some(())
+}
+
+// The direct probe is an independent C oracle. Check all of its counters
+// and system observations before publishing the optional replay result.
+fn observation(doc: &[u8], key: &[u8], expected: u64) -> Option<()> {
+    let value = unsigned(&doc,field(&doc,0,&key))?;
+    if value != expected { return None; }
+    Some(())
+}
+
+fn probe(doc: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let fields = index(&doc,0)?;
+    if fields.keys.len() != 11 { return None; }
+    observation(&doc,b"max_vl",2048)?;
+    observation(&doc,b"current_vl",128)?;
+    observation(&doc,b"enabled",0)?;
+    observation(&doc,b"sve",1)?;
+    observation(&doc,b"sme",1)?;
+    observation(&doc,b"X_read",128)?;
+    observation(&doc,b"X_set",64)?;
+    observation(&doc,b"V_read",160)?;
+    observation(&doc,b"Vpart_read",192)?;
+    observation(&doc,b"V_set",160)?;
+    observation(&doc,b"synthetic_bit128",1)?;
+    concat(&doc,b"\n")
+}
+
+fn ownership(names: &[Vec<u8>], all: &mut Pool, out: &mut Writer) -> Option<()> uses alloc {
+    let mut local = pool();
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let n = size(&all);
+        let id = intern(&mut all,&names[i])?;
+        if n != id { return None; }
+        let key = intern(&mut local,&names[i])?;
+    }
+    let sorted = ordered(&local)?;
+    put(&mut out,b"[");
+    for i in 0usize..sorted.len() {
+        if i >= sorted.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        let name = entry(&local,sorted[i])?;
+        quote(&mut out,&name)?;
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn generated(parts: &[u8], specs: &[u8], out: &mut Writer) -> Option<Vec<u8>> uses alloc {
+    let c_read = flat(&parts,b"zread_gpr")?;
+    let c_write = flat(&parts,b"zwrite_gpr")?;
+    let c_reads = c_map(&c_read,false)?;
+    let c_writes = c_map(&c_write,true)?;
+    put(&mut out,b"{");
+    pair(&mut out,b"read",&c_reads,false)?;
+    pair(&mut out,b"write",&c_writes,true)?;
+    let mut global = pool();
+    let mut owners = writer();
+    put(&mut owners,b"{");
+    let rules = array_offsets(&specs,0)?;
+    if rules.len() != 5 { return None; }
+    for i in 0usize..rules.len() {
+        if i >= rules.len() { return None; }
+        let row = array_offsets(&specs,rules[i])?;
+        if row.len() != 5 { return None; }
+        let name = string(&specs,row[0])?;
+        let proto = string(&specs,row[2])?;
+        let ret = string(&specs,row[3])?;
+        let head = string(&specs,row[4])?;
+        let key = concat(b"z",&name)?;
+        let text = get(&parts,&key)?;
+        let proc = routine(&text,&name,&proto,&ret,&head)?;
+        let value = evaluate(&proc,&name)?;
+        let label = lean_key(i)?;
+        pair(&mut out,&label,&value,true)?;
+        if i > 0 { put(&mut owners,b","); }
+        quote(&mut owners,&name)?;
+        put(&mut owners,b":");
+        ownership(&proc.names,&mut global,&mut owners)?;
+    }
+    put(&mut owners,b"}");
+    put(&mut out,b"}");
+    finish(owners)
+}
+
+fn model(parts: &[u8], rules: &[u8], specs: &[u8], full: bool) -> Option<Vec<u8>> uses alloc {
+    wrappers(&parts,&rules)?;
+    let mut out = writer();
+    if full { put(&mut out,b"["); }
+    put(&mut out,b"{\"sail\":");
+    sail_model(&parts,&specs,&mut out)?;
+    put(&mut out,b",\"generated\":");
+    let owned = generated(&parts,&specs,&mut out)?;
+    put(&mut out,b"}");
+    if full {
+        put(&mut out,b",");
+        put(&mut out,&owned);
+        put(&mut out,b"]\n");
+    }
+    finish(out)
+}
+
+// Keep structural refusals distinct from changed computations. The
+// body_programs checker validates which case may return each outcome.
+fn mutations(parts: &[u8], rules: &[u8], specs: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let cases = array_offsets(&parts,0)?;
+    if cases.len() != 33 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..cases.len() {
+        if i >= cases.len() { return None; }
+        let at = cases[i];
+        let stop = end(&parts,at);
+        if at >= stop || stop > parts.len() || parts[at] != 123 { return None; }
+        if i > 0 { put(&mut out,b","); }
+        match model(&parts[at..stop],&rules,&specs,false) {
+            Some(value) => { put(&mut out,&value); },
+            None => { put(&mut out,b"null"); },
+        }
+    }
+    put(&mut out,b"]\n");
+    finish(out)
+}
+
+fn run() -> Option<Vec<u8>> uses fs,env,alloc {
+    let mut command = [0u8;24];
+    let n = os_arg(1,&mut command);
+    if n < 1 { return None; }
+    let parts = data(2)?;
+    if equal(&command[0..n as usize],b"probe") { return probe(&parts); }
+    let rules = data(3)?;
+    let specs = data(4)?;
+    if equal(&command[0..n as usize],b"project") {
+        return model(&parts,&rules,&specs,true);
+    }
+    if equal(&command[0..n as usize],b"controls") {
+        return mutations(&parts,&rules,&specs);
+    }
+    None
+}
+
+fn main() -> u8 uses env,fs,io,alloc {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid register helper or register map\n"); 1 },
+    }
+}

@@ -68,6 +68,9 @@ and a fresh work directory for each measurement. Both builds check
 The reader recomputes all results, verifies both text sections and
 rejects duplicate timing blocks. Run from the repository root.
 
+Repeat replay uses the [Makoto clock checks](../../../../formal/native/reconciliation/payment_links/src/timing.mkt).
+Use a `kamotsu` built from this checkout on `PATH` or set `KAMOTSU` to its path.
+
 ```sh
 b=crates/makoto-cgen/benchmarks/reconciliation
 run=target/services-02/niuepay-leading

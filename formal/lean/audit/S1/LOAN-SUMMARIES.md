@@ -102,8 +102,8 @@ Use a Kamotsu built from this checkout to compile the reader, or set
 `S1_LOAN_DRIVER` to the absolute path of a matching `s1_loan_cases` binary.
 
 ```sh
-audit=formal/lean/audit/S1/loan_lengths.py
-python3.12 -OBS "$audit" --summaries --bundle "$prior" --artifacts "$artifacts" \
+audit=formal/lean/audit/S1/loan_lengths.sh
+bash "$audit" --summaries --bundle "$prior" --artifacts "$artifacts" \
   --check-report "$artifacts/summaries/report.json"
 ```
 
@@ -113,7 +113,7 @@ leanchecker on the search path.
 
 ```sh
 work="$(mktemp -d)"
-nice -n 14 python3.12 -OBS "$audit" --summaries --bundle "$prior" --artifacts "$artifacts" \
+nice -n 14 bash "$audit" --summaries --bundle "$prior" --artifacts "$artifacts" \
   --report "$work/report.json" --emit "$work/sources"
 cmp "$work/report.json" "$artifacts/summaries/report.json"
 ```

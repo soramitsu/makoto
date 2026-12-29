@@ -110,6 +110,23 @@ example section(b"---", b"-", b"-") admits Some([45]);
 example section(b"abc", b"b", b"a") admits None;
 example section(b"ab", b"", b"b") forbids Some([97]);
 
+/// Like section, with exactly one nonoverlapping occurrence of each
+/// delimiter in the complete input. Include the first delimiter only.
+pub fn unique_section(text: &[u8], first: &[u8], limit: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result {
+        Some(out) => first.len() > 0 && limit.len() > 0 && first.len() <= out.len() && out.len() < text.len(),
+        None => true,
+    };
+
+example unique_section(b"x[ab]cd", b"[", b"]") admits Some([91, 97, 98]);
+example unique_section(b"aBEGINEND", b"BEGIN", b"END") admits Some([66,69,71,73,78]);
+example unique_section(b"[a[b]", b"[", b"]") admits None;
+example unique_section(b"][ab]", b"[", b"]") admits None;
+example unique_section(b"[ab", b"[", b"]") admits None;
+example unique_section(b"]ab[", b"[", b"]") admits None;
+example unique_section(b"ab", b"", b"b") forbids Some([97]);
+
 /// Replace all nonoverlapping matches only when their count is exactly
 /// expected. Refuse an empty pattern, a count mismatch or allocation failure.
 pub fn replace_exact(text: &[u8], before: &[u8], after: &[u8], expected: usize) -> Option<Vec<u8>>
@@ -208,3 +225,41 @@ example lower_camel_case(b"a_") admits None;
 example lower_camel_case(b"Bad") admits None;
 example lower_camel_case(b"2a") admits None;
 example lower_camel_case(b"") forbids Some([]);
+
+/// Compare token sequences, skipping ASCII whitespace between tokens.
+/// A token is a run of ASCII letters, digits and underscores, the longest
+/// matching operator from a whitespace-separated list, or one other byte.
+/// Quotes and comments have no special meaning. Use a language lexer when
+/// spaces inside a string or compound comments are significant.
+pub fn same_tokens(left: &[u8], right: &[u8], operators: &[u8]) -> bool
+    ensures left.len() == 0 && right.len() == 0 ==> result;
+
+example same_tokens(b" x_1=> y\n", b"x_1 =>y", b"== => != ..") == true;
+example same_tokens(b"x_1", b"x_ 1", b"") == false;
+example same_tokens(b"a==b", b"a= =b", b"==") == false;
+example same_tokens(b"a==b", b"a= =b", b"") == true;
+example same_tokens(b"a>>=v", b"a >> = v", b"> >> >>=") == false;
+example same_tokens(b"a..b", b"a. .b", b"..") == false;
+example same_tokens(b"  ", b"\r\n", b"") == true;
+example same_tokens(b"a", b"a b", b"") == false;
+example same_tokens(b"a b", b"a", b"") == false;
+example same_tokens(b"", b"", b"==") forbids false;
+
+/// Extract the first column-zero definition with a one-line header
+/// consisting of prefix, a nonempty middle, and opening ending in "{"
+/// followed by LF. Return through the next column-zero "}", inclusive.
+/// This recognizes a generated layout without interpreting comments or
+/// nested braces. Neither delimiter may be empty or contain an LF.
+pub fn braced_definition(text: &[u8], prefix: &[u8], opening: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(v) => v.len() > 0 && v.len() <= text.len(), None => true, };
+
+example braced_definition(b"f x {\n}\n",b"f ",b" {") admits Some([102,32,120,32,123,10,125]);
+example braced_definition(b" f x{\nf y{\n }\n};",b"f ",b"{") admits Some([102,32,121,123,10,32,125,10,125]);
+example braced_definition(b"f{\n}",b"f",b"{") admits None;
+example braced_definition(b"fx {\n }",b"f",b" {") admits None;
+example braced_definition(b"fx {\n}",b"",b" {") admits None;
+example braced_definition(b"fx {\n}",b"f",b"") admits None;
+example braced_definition(b"fx =\n}",b"f",b" =") admits None;
+example braced_definition(b"fx\n{\n}",b"f",b"\n{") admits None;
+example braced_definition(b"fx {\n}",b"f",b" {") forbids Some([]);

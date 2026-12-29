@@ -1,0 +1,51 @@
+import Lean
+import FilesReleased
+import FilesControls
+open Lean
+run_cmd do
+  let env := (← getEnv).setExporting false
+  let allowed := #[`propext, `Quot.sound, `Classical.choice]
+  let mut checked : Array Name := #[]
+  for mod in #[`FilesKernel, `FilesReleased, `FilesControls] do
+    let some i := env.getModuleIdx? mod | throwError "missing module {mod}"
+    let some data := env.header.moduleData[i]? | throwError "missing declarations for {mod}"
+    let before := checked.size
+    for decl in data.constants do
+      match decl with
+      | .axiomInfo a => throwError "unexpected assumption {a.name} in {mod}"
+      | .thmInfo t =>
+        for dep in ← collectAxioms t.name do
+          unless allowed.contains dep do throwError "{t.name} depends on {dep}"
+        checked := checked.push t.name
+      | _ => pure ()
+    if checked.size == before then throwError "no theorems in {mod}"
+  for key in #[`Makoto.S1.Files.nonzero,
+               `Makoto.S1.Files.count,
+               `Makoto.S1.Files.nonpositive,
+               `Makoto.S1.Files.envLower,
+               `Makoto.S1.Files.returnedLength,
+               `Makoto.S1.Files.readFrame,
+               `Makoto.S1.Files.fromReply,
+               `Makoto.S1.Files.readIff,
+               `Makoto.S1.Files.possible,
+               `Makoto.S1.Files.Controls.alternatives,
+               `Makoto.S1.Files.Controls.outsideWindow,
+               `Makoto.S1.Files.Controls.refused,
+               `Makoto.S1.Files.Released.expected,
+               `Makoto.S1.Files.Released.temporary,
+               `Makoto.S1.Files.Released.writeStatus,
+               `Makoto.S1.Files.Released.readStatus,
+               `Makoto.S1.Files.Released.firstIndex,
+               `Makoto.S1.Files.Released.lastIndex,
+               `Makoto.S1.Files.Released.protectedBytes,
+               `Makoto.S1.Files.Released.closeStatus,
+               `Makoto.S1.Files.Released.middleIndex,
+               `Makoto.S1.Files.Released.argumentSize,
+               `Makoto.S1.Files.Released.environmentSize,
+               `Makoto.S1.Files.Released.sleepStatus,
+               `Makoto.S1.Files.Released.byte37,
+               `Makoto.S1.Files.Released.expected37,
+               `Makoto.S1.Files.Released.byte7,
+               `Makoto.S1.Files.Released.unexpected7] do
+    unless checked.contains key do throwError "missing conclusion {key}"
+  logInfo m!"Audited {checked.size} theorem declarations."

@@ -10,14 +10,12 @@ from copy import copy
 from hashlib import sha256
 import json
 from pathlib import Path
-import re
 
 if __package__:
-    from . import boundary_image, boundary_storage as storage, lifetime_machine
+    from . import boundary_image, boundary_storage as storage
 else:
     import boundary_image
     import boundary_storage as storage
-    import lifetime_machine
 
 code, require = storage.code, storage.require
 BASE, SUFFIX, _ = storage.FUNCTIONS["drop"]
@@ -28,14 +26,14 @@ TRAMPOLINE = "43900a13a561b0a0ca9a705e224259f1abe3031d281fe2503a3d4a4068352e9d"
 FAILURE = "837c2d363b59d56ed98c5ab60ed819f21b63fbbc23a0b1db932f953a1c3b81f0"
 
 
-def _lean(source, name, words):
-    """Require the literal List Nat in the checked local source."""
-    prefix = "def " + name + " : List Nat := "
-    require(source.count(prefix) == 1, "ambiguous Lean words " + name)
-    body = source.split(prefix)[1].split("\n\n", 1)[0]
-    require(re.fullmatch(r"\[\s*0x[0-9a-f]{8}(?:,\s*0x[0-9a-f]{8})*\]", body) is not None,
-            "unexpected Lean syntax " + name)
-    require([int(x, 16) for x in body[1:-1].split(",")] == words, "different Lean words " + name)
+def _lean(source, name, words, *, controls_for=None):
+    """Check a literal list without elaborating or executing the Lean source."""
+    mode = "literal-controls" if controls_for else "literal"
+    request = json.dumps([controls_for or "", name, words], separators=(",", ":")).encode("ascii")
+    data = boundary_image.arm.run_checker("reconciliation/acquire_words", [mode],
+                                         [source.encode("utf-8"), request])
+    if controls_for:
+        return json.loads(data)
 
 
 def _clean(image, start, size):
@@ -135,6 +133,11 @@ def _binding(image, table):
     return entry, binder, {"free": stub_bits, "binder": binder_bits}
 
 
+def _execution(record, mode):
+    data = json.dumps(record, separators=(",", ":"), allow_nan=False).encode("ascii")
+    return json.loads(boundary_image.arm.run_checker("reconciliation/lifetime_words", [mode], [data]))
+
+
 def check(path):
     image = boundary_image.arm.Image(path)
     start, words = code._code(image, SUFFIX)
@@ -154,7 +157,7 @@ def check(path):
     record = {"entry": BASE, "symbol": SYMBOL, "words": words, "sha256": body, "sites": sites,
               "blocks": _blocks(words), "free": {**entry, "sha256": trampoline, "symbol": "_free"},
               "failure": failure, "binder": binder, "rejected_bits": bits}
-    record["execution"] = lifetime_machine.check(record)
+    record["execution"] = _execution(record, "summary")
     return record
 
 
@@ -180,10 +183,7 @@ def controls(path):
                                 ("LifetimeFailureImage", "words", record["failure"]["words"]),
                                 ("LifetimeFailureFrame", "prologue", record["failure"]["prologue"])):
         source = Path(__file__).with_name(module + ".lean").read_text()
-        for i in range(len(words)):
-            altered = words.copy()
-            altered[i] ^= 1
-            reject(f"Lean {module}.{name} {i}", lambda: _lean(source, name, altered), "different Lean words")
+        labels.extend(_lean(source, name, words, controls_for=module))
 
     for attr in ("patches", "bindings", "rebases"):
         bad = copy(image)
@@ -212,7 +212,7 @@ def controls(path):
     entries = bytearray(table)
     entries[entry["binding_offset"]] ^= 1
     reject("wrong binding bytes", lambda: _binding(image, entries), "wrong lazy binding")
-    return labels + lifetime_machine.controls(record)
+    return labels + _execution(record, "controls")
 
 
 if __name__ == "__main__":

@@ -1,0 +1,118 @@
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::bytes::occurrences;
+use std::byte_fields::line;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::byte_pool::pool;
+use std::byte_pool::size;
+use std::byte_pool::intern;
+use std::byte_pool::entry;
+use std::byte_pattern::search;
+use std::json_members::add;
+use std::json_members::ordered_object;
+use std::template::render_one;
+use std::template::render_two;
+use decoder::location;
+use patterns::selector;
+
+fn scope(start: &[u8], end: &[u8], group: &[u8]) -> Option<()> uses alloc {
+    let width = if equal(&group,b"T16") { std::bytes::copy(b"16")? } else { std::bytes::copy(b"32")? };
+    let ty = render_two(b"val __Decode@0@ : (int, bits(@1@)) -> unit\n",&group,&width)?;
+    let opened = render_one(b"scattered function __Decode@0@\n",&group)?;
+    let closed = render_one(b"end __Decode@0@\n",&group)?;
+    if find(&start,&ty,0) == start.len() || find(&start,&opened,0) == start.len() ||
+       find(&end,&closed,0) == end.len() { return None; }
+    Some(())
+}
+
+fn misses(start: &[u8], end: &[u8], groups: &mut std::byte_pool::Pool) -> Option<Vec<u8>> uses alloc {
+    let mut p = find(&end,b"function clause ",0);
+    let mut members: Vec<u8> = vec_new();
+    let tail = b"throw (Error_Undefined())";
+    while p < end.len()
+        decreases end.len()-p
+    {
+        let row = line(&end,p)?;
+        if row.next <= p || row.next > end.len() || row.end < p || row.end > end.len() { return None; }
+        let a = p;
+        let b = row.end;
+        p = row.next;
+        if a == b { continue; }
+        if starts_with(&end[a..b],b"end ") { break; }
+        let hit = search(&end[a..b],b"function clause __Decode@w@(_, _) = throw (Error_Undefined())",0)?;
+        if hit.start != 0 || hit.end != b-a || hit.captures.len() != 1 || tail.len() > b-a { return None; }
+        let n = size(&groups);
+        let index = intern(&mut groups,&hit.captures[0])?;
+        if n != index || n >= 19 { return None; }
+        scope(&start,&end,&hit.captures[0])?;
+        let loc = location(b"src/decode_end.sail",&end,0,b-tail.len(),&tail)?;
+        add(&mut members,&hit.captures[0],&loc,true)?;
+    }
+    if size(&groups) != 19 { return None; }
+    ordered_object(&members)
+}
+
+fn routes(end: &[u8], key: &[u8], groups: &std::byte_pool::Pool) -> Option<Vec<u8>> uses alloc {
+    let head = render_one(b"function clause __Decode@0@(pc, opcode) =\n  match opcode {\n",&key)?;
+    let start = find(&end,&head,0);
+    if start >= end.len() || head.len() > end.len()-start { return None; }
+    let mut p = start+head.len();
+    let stop = find(&end,b"\n  }",p);
+    if stop <= p || stop >= end.len() { return None; }
+    let mut used = pool();
+    let mut out = writer();
+    put(&mut out,b"[");
+    let prefix = std::bytes::concat(&key,b"_")?;
+    while p < stop
+        invariant stop < end.len()
+        decreases stop-p
+    {
+        let row = line(&end,p)?;
+        let a = p;
+        let b = row.end;
+        if a >= b || b > stop || b-a <= 2 || !starts_with(&end[a..b],b"  ") { return None; }
+        let arm = search(&end[a..b],b" => __Decode@w@(pc, opcode),",2)?;
+        if arm.start <= 2 || arm.end != b-a || arm.captures.len() != 1 || arm.start >= b-a ||
+           !starts_with(&arm.captures[0],&prefix) || arm.captures[0].len() <= prefix.len() { return None; }
+        let target = std::byte_pool::locate(&groups,&arm.captures[0])?;
+        let n = size(&used);
+        let id = intern(&mut used,&arm.captures[0])?;
+        if id != n || target >= size(&groups) { return None; }
+        let tests = selector(&end[a+2..a+arm.start])?;
+        if n != 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        put(&mut out,&tests);
+        put(&mut out,b",\"");
+        put(&mut out,&arm.captures[0]);
+        put(&mut out,b"\"]");
+        if b == stop { break; }
+        if row.next <= p || row.next >= stop { return None; }
+        p = row.next;
+    }
+    for i in 0usize..size(&groups) {
+        let name = entry(&groups,i)?;
+        if starts_with(&name,&key) {
+            let id = std::byte_pool::locate(&used,&name)?;
+            if id >= size(&used) { return None; }
+        }
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+pub fn declarations(start: &[u8], end: &[u8]) -> Option<Vec<u8>> {
+    if occurrences(&end,b"__Decode") != 59 || occurrences(&start,b"__Decode") != 42 ||
+       find(&start,b"register SEE : int\n",0) == start.len() { return None; }
+    let mut groups = pool();
+    let missing = misses(&start,&end,&mut groups)?;
+    scope(&start,&end,b"A64")?;
+    scope(&start,&end,b"A32")?;
+    let a64 = routes(&end,b"A64",&groups)?;
+    let a32 = routes(&end,b"A32",&groups)?;
+    let data = std::template::render_three(b"[@0@,{\"A64\":@1@,\"A32\":@2@}]",&missing,&a64,&a32)?;
+    if data.len() <= 2 { return None; }
+    Some(data)
+}

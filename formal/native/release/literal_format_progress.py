@@ -9,16 +9,16 @@ import sys
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0,str(HERE.parent))
 from core_expr import Terms, boolean, typename
-from flow import linkage, literal, signed, words
+from macho import linkage, literal, signed, words
 from core_binding import audit_module, encoded, run_checker
-from literal_cache import Cache, Cached, conjoin
-from literal_io import Literal, Sample, bind
+from literal_io import Cache, Cached, Literal, Sample, bind, conjoin
 from macho import Image, require
 from norito import sha, write_json
 from prepared_frame import Stack, Word, lit
 from release.acyclic_progress import compile_module, get_report, scan_claims
 from release.checksum_domains import Sites, lean
-from release.frame_seal_progress import bindings, sequence
+from release.frame_seal_progress import sequence
+from release.header_writer import projection
 
 
 class Trace(Cached):
@@ -94,7 +94,7 @@ def path_claim(image,core,out,bits,crc):
                     f'namespace {ns}', 'set_option linter.unusedVariables false', 'set_option linter.unusedSimpArgs false', 'set_option maxRecDepth 65536',
                     'set_option maxHeartbeats 6400000']
     def decl(name,ty,expr):
-        return f'def {name} {binders} : {ty} :=\n'+bindings(terms,expr)
+        return f'def {name} {binders} : {ty} :=\n' + projection('bindings', terms, [[expr]])
     declarations += ["abbrev W := BitVec 64",
         'theorem copyDecision (out cap src len off : W) (outOK : out ≤ 0xffffffffffffffff-cap)',
         '    (srcOK : src ≤ 0xffffffffffffffff-len)',

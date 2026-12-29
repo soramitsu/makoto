@@ -11,8 +11,8 @@ history containing `process.c`, `table_cases.json` and `payload_owners.json`.
 
 ```sh
 bash plain_search/test.sh "$history"
-python3 -B arena_capture.py --plain --history "$history"
-python3 -B arena_capture.py --plain --history "$history" --sanitize
+bash arena_capture.sh --plain --history "$history"
+bash arena_capture.sh --plain --history "$history" --sanitize
 ```
 
 Without a history argument the smoke test still checks the slab and

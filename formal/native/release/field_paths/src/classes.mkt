@@ -322,14 +322,7 @@ pub fn generate(d: &[u8], pc: u64, end: u64, previous: &[u8], checked: usize) ->
     for i in 0usize..48 {
         if i >= rows.len() { return None; }
         let row = rows[i];
-        let c = classification(i)?;
-        if count(&d, row)? != 5 || unsigned(&d, item(&d, row, 0))? != c.layout
-            || unsigned(&d, item(&d, row, 1))? != c.width { return None; }
-        let region = string(&d, item(&d, row, 2))?;
-        let mut key = writer();
-        kind(&mut key, c.region);
-        let wanted = finish(key)?;
-        if !equal(&region, &wanted) { return None; }
+        let c = checked_case(&d, i, row, 5)?;
         let cost = unsigned(&d, item(&d, row, 3))?;
         if cost == 0 || cost > 4096 { return None; }
         let name = label(&c)?;
@@ -353,4 +346,84 @@ pub fn generate(d: &[u8], pc: u64, end: u64, previous: &[u8], checked: usize) ->
         put(&mut out, b"end FieldProgress\n#print axioms FieldProgress.layout1_width10_fit\n");
     }
     Some(Cases { source: finish(out)?, counts: finish(counts)?, paths: size(&paths), cap: cap })
+}
+
+fn checked_case(d: &[u8], i: usize, row: usize, columns: usize) -> Option<Case> uses alloc {
+    let c = classification(i)?;
+    if count(&d, row)? != columns || unsigned(&d, item(&d, row, 0))? != c.layout
+        || unsigned(&d, item(&d, row, 1))? != c.width { return None; }
+    let region = string(&d, item(&d, row, 2))?;
+    let mut key = writer();
+    kind(&mut key, c.region);
+    let wanted = finish(key)?;
+    if !equal(&region, &wanted) { return None; }
+    Some(c)
+}
+
+pub fn catalog(start: usize, end: usize) -> Option<Vec<u8>> {
+    if start > end || end > 48 { return None; }
+    let mut out = writer();
+    put(&mut out, b"[");
+    for i in start..end {
+        let c = classification(i)?;
+        if i > start { put(&mut out, b","); }
+        put(&mut out, b"[");
+        number(&mut out, c.layout);
+        put(&mut out, b",");
+        number(&mut out, c.width);
+        put(&mut out, b",\"");
+        kind(&mut out, c.region);
+        put(&mut out, b"\",");
+        let mut params = writer();
+        assumptions(&mut params, &c)?;
+        let binders = finish(params)?;
+        if binders.len() == 0 { return None; }
+        let text = std::json_string::encode(&binders[1..binders.len()])?;
+        put(&mut out, &text);
+        put(&mut out, b"]");
+    }
+    put(&mut out, b"]");
+    finish(out)
+}
+
+pub fn guards(doc: &[u8]) -> Option<Vec<u8>> {
+    if doc.len() == 0 { return None; }
+    let rows = array_offsets(&doc, 0)?;
+    if rows.len() != 48 { return None; }
+    let mut out = writer();
+    let mut paths = pool();
+    put(&mut out, b"[");
+    for i in 0usize..48 {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        let c = checked_case(&doc, i, row, 4)?;
+        let pos = item(&doc, row, 3);
+        let mut body = writer();
+        assumptions(&mut body, &c)?;
+        put(&mut body, b" :\n    ");
+        let terms = count(&doc, pos)?;
+        if terms == 0 || terms > 2048 { return None; }
+        let conditions = std::json_array::join_strings(&doc, pos, b" ∧\n    ")?;
+        put(&mut body, &conditions);
+        put(&mut body, b" := by\n  repeat' constructor\n  all_goals omega\n");
+        let statement = finish(body)?;
+        let before = size(&paths);
+        let id = intern(&mut paths, &statement)?;
+        if before == id {
+            let mut theorem_text = writer();
+            put(&mut theorem_text, b"theorem field_");
+            number(&mut theorem_text, c.layout);
+            put(&mut theorem_text, b"_");
+            number(&mut theorem_text, c.width);
+            put(&mut theorem_text, b"_");
+            kind(&mut theorem_text, c.region);
+            put(&mut theorem_text, &statement);
+            let source = finish(theorem_text)?;
+            let encoded = std::json_string::encode(&source)?;
+            if id > 0 { put(&mut out, b","); }
+            put(&mut out, &encoded);
+        }
+    }
+    put(&mut out, b"]");
+    finish(out)
 }

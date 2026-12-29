@@ -1,0 +1,158 @@
+use facts::guard;
+use std::byte_fields::Span;
+use std::byte_fields::contains_word;
+use std::byte_fields::identifier;
+use std::bytes::append;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::rust_tokens::scan;
+use std::rust_tokens::same;
+use std::rust_tokens::find_sequence;
+use std::rust_tokens::unique_body;
+use std::template::render_one;
+use std::template::render_two;
+
+fn lower_name(word: &[u8]) -> bool {
+    if word.len() == 0 || (word[0] != 95 && (word[0] < 97 || word[0] > 122)) { return false; }
+    match identifier(&word,0) { Some(s) => s.start == 0 && s.end == word.len(), None => false, }
+}
+
+fn binding(word: &[u8]) -> bool {
+    lower_name(&word) && !contains_word(b"_ if ref mut true false return match let",&word)
+}
+
+fn starts(text: &[u8], pattern: &[u8]) -> bool {
+    match find_sequence(&text,&pattern,0) {
+        Some(s) => same(&text[0..s.start],b""),
+        None => false,
+    }
+}
+
+fn before_call(text: &[u8]) -> Option<()> {
+    let mut start = 0usize;
+    let mut p = 0usize;
+    while p < text.len()
+        invariant start <= p && p <= text.len()
+        decreases text.len()-p
+    {
+        let tok = scan(&text,p)?;
+        if equal(&text[tok.start..tok.end],b"return")
+            && !starts(&text[tok.next..text.len()],b"Ok(false)") && !starts(&text[tok.next..text.len()],b"Err(") {
+            return None;
+        }
+        if equal(&text[tok.start..tok.end],b"Ok") && !starts(&text[tok.next..text.len()],b"(false)") { return None; }
+        if equal(&text[tok.start..tok.end],b"!") && lower_name(&text[start..p]) && !equal(&text[start..p],b"format") {
+            let arg = scan(&text,tok.next)?;
+            if contains_word(b"( [ {",&text[arg.start..arg.end]) { return None; }
+        }
+        start = tok.start;
+        p = tok.next;
+    }
+    Some(())
+}
+
+// Capture just one complete token. No extra code is admitted in a
+// pattern, argument or error message.
+fn capture(text: &[u8], head: &[u8], tail: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let start = find_sequence(&text,&head,0)?;
+    if !same(&text[0..start.start],b"") { return None; }
+    let word = scan(&text,start.end)?;
+    if word.start == word.end || !same(&text[word.end..text.len()],&tail) { return None; }
+    copy(&text[word.start..word.end])
+}
+
+fn pattern(text: &[u8]) -> Option<[Vec<u8>;2]> uses alloc {
+    if same(&text,b"Outcome::Returned(_)") { return Some([copy(b"(.returned _)")?,vec_new()]); }
+    if same(&text,b"Outcome::Fault(_)") { return Some([copy(b".fault")?,vec_new()]); }
+    if same(&text,b"Outcome::ResourceLimit(_)") { return Some([copy(b".limit")?,vec_new()]); }
+    if same(&text,b"Outcome::Inconclusive(_)") { return Some([copy(b".inconclusive")?,vec_new()]); }
+    let first = scan(&text,0)?;
+    if same(&text[first.end..text.len()],b"") {
+        if same(&text,b"_") { return Some([copy(b"_")?,vec_new()]); }
+        if !binding(&text[first.start..first.end]) { return None; }
+        return Some([copy(b"_")?,copy(&text[first.start..first.end])?]);
+    }
+    let bound = capture(&text,b"Outcome::Returned(Value::Bool(",b"))")?;
+    if contains_word(b"true false",&bound) {
+        return Some([render_one(b"(.returned (.bool @0@))",&bound)?,vec_new()]);
+    }
+    if !binding(&bound) { return None; }
+    Some([copy(b"(.returned (.bool @0@))")?,bound])
+}
+
+fn literal(text: &[u8], head: &[u8], tail: &[u8]) -> bool uses alloc {
+    match capture(&text,&head,&tail) {
+        Some(t) => t.len() > 0 && t[0] == 34,
+        None => false,
+    }
+}
+
+fn arm(left: &[u8], right: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let parts = pattern(&left)?;
+    let mut used = false;
+    let mut value: Vec<u8> = vec_new();
+    if starts(&right,b"Ok(") {
+        let negate = starts(&right,b"Ok(!");
+        let x = if negate { capture(&right,b"Ok(!",b")")? } else { capture(&right,b"Ok(",b")")? };
+        used = equal(&x,&parts[1]);
+        if !used && !contains_word(b"true false",&x) { return None; }
+        let name = if used { copy(b"b")? } else { x };
+        value = if negate { render_one(b".ok (!@0@)",&name)? } else { render_one(b".ok @0@",&name)? };
+    } else {
+        if !literal(&right,b"Err(format!(",b"))") && !literal(&right,b"Err(",b".into())")
+            && !literal(&right,b"Err(",b".to_string())") { return None; }
+        value = copy(b".error ()")?;
+    }
+    let shape = if parts[1].len() == 0 || equal(&parts[0],b"_") { copy(&parts[0])? }
+        else if used { render_one(&parts[0],b"b")? } else { render_one(&parts[0],b"_")? };
+    render_two(b"  | @0@ => @1@",&shape,&value)
+}
+
+// No supported arm has a comma or arrow inside it except as part of
+// a literal. The Rust scanner skips comments and keeps literals intact.
+pub fn arms(text: &[u8]) -> Option<Vec<u8>> {
+    if text.len() == 0 { return None; }
+    let mut out: Vec<u8> = vec_new();
+    let mut p = 0usize;
+    while p < text.len()
+        decreases text.len()-p
+    {
+        let first = scan(&text,p)?;
+        if first.start == text.len() { break; }
+        let split = find_sequence(&text,b"=>",p)?;
+        let comma = match find_sequence(&text,b",",split.next) {
+            Some(s) => s,
+            None => Span { start:text.len(), end:text.len(), next:text.len() },
+        };
+        if split.start < p || split.next > comma.start || comma.start > text.len()
+            || comma.next <= p || comma.next > text.len() { return None; }
+        let line = arm(&text[p..split.start],&text[split.next..comma.start])?;
+        if out.len() > 0 {
+            let put = append(&mut out,b"\n");
+            if !put { return None; }
+        }
+        let ok = append(&mut out,&line);
+        if !ok { return None; }
+        p = comma.next;
+    }
+    if out.len() == 0 { return None; }
+    Some(out)
+}
+
+pub fn extract(kernel: &[u8], guards: &[u8], template: &[u8]) -> Option<Vec<u8>> {
+    if kernel.len() == 0 { return None; }
+    let sig = b"pub(super) fn check(rows: &[Vec<i128>], weights: &[u64]) -> Result<bool, String> {";
+    let body = unique_body(&kernel,&sig)?;
+    let text = copy(&kernel[body.start..body.end])?;
+    let invoke = guard(&guards,b"@@invoke\n")?;
+    let call = find_sequence(&text,b"let kernel = kernel()?;",0)?;
+    match find_sequence(&text,b"let kernel = kernel()?;",call.next) {
+        Some(_) => { return None; }, None => {},
+    }
+    let tail = unique_body(&text,&invoke)?;
+    let variant = unique_body(&text,b"match run.outcome {")?;
+    if tail.start != variant.start || !same(&text[variant.next..text.len()],b"") { return None; }
+    before_call(&text[0..call.start])?;
+    let rules = arms(&text[variant.start..variant.end])?;
+    render_one(&template,&rules)
+}

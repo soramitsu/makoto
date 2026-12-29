@@ -108,14 +108,14 @@ the pinned compiler for all frontend and release verdicts.
 
 From the repository root, set `evidence` to the directory containing
 this archive's `boxes/` and the preceding `s1/` OpenLoans packet.
-The offline comparison uses Python 3.12 and a Kamotsu built from this
+The offline comparison uses Kamotsu built from this
 checkout for the [sample and audit drivers](open_cases/README.md).
 It reconstructs the source and evidence inventories and compares the
 pinned report without Lean.
 
 ```sh
 check_open_boxes() {
-  python3.12 -OBS formal/lean/audit/S1/combined.py --stage boxes \
+  bash formal/lean/audit/S1/combined.sh --stage boxes \
     --bundle target/services-02/qualification-sail-20261221/s1 \
     --parent target/services-02/qualification-inner-20261221/s1 \
     --loans "$evidence/s1" "$@"
@@ -139,15 +139,15 @@ cmp "$work/checked/report.json" "$evidence/boxes/report.json"
 ```
 
 To repeat the production controls and byte comparisons use the frozen
-executables pinned by [loan_counter.py](loan_counter.py). Each fixture
+executables pinned by [the release checks](open_cases/src/actions.mkt). Each fixture
 was built, verified, rebuilt with its lock and verified again using
 the unreviewed native release mode, with Lean and elan hidden.
 
 ```sh
-python3.12 -OBS formal/lean/audit/S1/open_loans_release.py --family boxes \
+bash formal/lean/audit/S1/open_loans_release.sh --family boxes \
   --kamotsu "$kamotsu" --observer "$observer" --out "$work/releases"
 diff -qr "$work/releases" "$evidence/boxes/releases"
-python3.12 -OBS formal/lean/audit/S1/open_loans_release.py --family boxes \
+bash formal/lean/audit/S1/open_loans_release.sh --family boxes \
   --kamotsu "$kamotsu" --releases "$work/releases"
 ```
 

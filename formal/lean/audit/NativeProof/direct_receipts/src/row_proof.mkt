@@ -1,0 +1,151 @@
+use std::bytes::copy;
+use std::bytes::concat;
+use std::byte_writer::put;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::decimal::digits;
+use std::json::field;
+use std::json_value::string;
+use std::template::render_one;
+use std::template::render_two;
+use std::template::render_three;
+use std::template::render_named;
+
+fn coordinates(columns: &[Vec<u8>]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..columns.len() {
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,&columns[i]);
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+struct Hypothesis {
+    premise: Vec<u8>,
+    argument: Vec<u8>,
+}
+
+fn hypothesis(f: &source_form::Form, root: usize, claim: usize) -> Option<Hypothesis> uses alloc {
+    if root > claim { return None; }
+    if root == claim {
+        return Some(Hypothesis { premise:render_one(b"(h : \xc2\xac (@0@))",&f.claim)?, argument:copy(b"denied")? });
+    }
+    if root >= f.retained.len() {
+        // Sequence lengths are nonnegative without an extra hypothesis.
+        return Some(Hypothesis { premise:vec_new(), argument:vec_new() });
+    }
+    let i = f.retained[root];
+    if i >= f.premises.len() { return None; }
+    let name = digits((i+1) as u64)?;
+    Some(Hypothesis { premise:render_one(b"(h : @0@)",&f.premises[i])?, argument:concat(b"h",&name)? })
+}
+
+fn port(f: &source_form::Form, d: &[u8], entry: &row_source::Entry, label: &[u8],
+    h: &Hypothesis, coords: &[u8], template: &[u8]) -> Option<Vec<u8>> uses alloc
+{
+    let mut steps = writer();
+    put(&mut steps,b"first | assumption | omega");
+    if std::bytes::find(&h.premise,b"Makoto.Seq.update",0) < h.premise.len() {
+        put(&mut steps,b" | (subst_vars <;> simp only [Makoto.Seq.len_update] <;> omega)");
+    }
+    put(&mut steps,b" | (simp_all [Makoto.Seq.len] <;> omega) | grind");
+    let keys = [copy(b"SIDE")?,copy(b"VARIABLES")?,copy(b"PREMISE")?,copy(b"ROW")?,copy(b"COORDS")?,copy(b"EXPR")?,copy(b"TACTICS")?];
+    let values = [copy(&label)?,copy(&f.signature)?,copy(&h.premise)?,copy(&entry.row)?,copy(&coords)?,
+        source_form::row(&d,entry.offset,&f.columns)?,finish(steps)?];
+    render_named(&template,&keys,&values)
+}
+
+fn call(label: &[u8], args: &[u8], witness: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"(");
+    put(&mut out,&label);
+    put(&mut out,b"Port");
+    if args.len() != 0 { put(&mut out,b" "); put(&mut out,&args); }
+    if witness.len() != 0 { put(&mut out,b" "); put(&mut out,&witness); }
+    put(&mut out,b")");
+    finish(out)
+}
+
+struct Justification {
+    name: Vec<u8>,
+    accepted: Vec<u8>,
+    ports: Vec<u8>,
+    conclusion: Vec<u8>,
+}
+
+fn justify(f: &source_form::Form, d: &[u8], shape: &row_source::Shape, pair: bool, i: usize,
+    port_template: &[u8]) -> Option<Justification> uses alloc
+{
+    let coords = coordinates(&f.columns)?;
+    let mut declarations = writer();
+    let mut chosen = writer();
+    let mut cases = writer();
+    let mut calls = writer();
+    put(&mut chosen,b"[");
+    for j in 0usize..shape.entries.len() {
+        if j >= shape.entries.len() { return None; }
+        let label = if pair {
+            if j == 0 { copy(b"left")? } else { copy(b"right")? }
+        } else {
+            let n = digits(j as u64)?;
+            concat(b"row",&n)?
+        };
+        let h = hypothesis(&f,shape.entries[j].root,shape.claim)?;
+        let source = port(&f,&d,&shape.entries[j],&label,&h,&coords,&port_template)?;
+        if j > 0 {
+            put(&mut declarations,b"\n");
+            put(&mut chosen,b",");
+            put(&mut cases,b" | ");
+            if pair { put(&mut calls,b" "); }
+        }
+        put(&mut declarations,&source);
+        let arg = call(&label,&f.args,&h.argument)?;
+        if !pair { put(&mut calls,b"\n  \xc2\xb7 exact "); }
+        put(&mut calls,&arg);
+        put(&mut cases,b"rfl");
+        put(&mut chosen,b"(");
+        put(&mut chosen,&shape.entries[j].weight);
+        put(&mut chosen,b",");
+        put(&mut chosen,&shape.entries[j].row);
+        put(&mut chosen,b")");
+    }
+    let index = digits(i as u64)?;
+    let steps = finish(calls)?;
+    if pair {
+        if shape.entries.len() != 2 { return None; }
+        let accepted = render_two(b"theorem accepted : readPair e bytes m = some (@0@,@1@) :=\n  verified _ _ _ ws _ _ rfl rfl packed (by decide) (by decide)",
+            &shape.entries[0].row,&shape.entries[1].row)?;
+        let conclusion = render_two(b"exact checked _ _ _ _ _ accepted @0@ @1@",&coords,&steps)?;
+        return Some(Justification { name:concat(b"Pair",&index)?, accepted:accepted, ports:finish(declarations)?, conclusion:conclusion });
+    }
+    put(&mut chosen,b"]");
+    let selected = finish(chosen)?;
+    let width = digits(f.columns.len() as u64)?;
+    let split = finish(cases)?;
+    let accepted = render_two(b"private def selected : DirectWeightedReceipt.Selected := @0@\ntheorem accepted : DirectWeightedReceipt.readWeighted e bytes @1@ m = some selected :=\n  DirectWeightedReceipt.verified _ _ _ _ ws selected rfl rfl packed (by decide) (by decide) (by decide)",
+        &selected,&width)?;
+    let conclusion = render_three(b"apply DirectWeightedReceipt.checked _ _ _ _ _ accepted @0@ rfl\n  intro p member\n  simp only [selected,List.mem_cons,List.not_mem_nil,or_false] at member\n  rcases member with @1@@2@",
+        &coords,&split,&steps)?;
+    Some(Justification { name:concat(b"Weighted",&index)?, accepted:accepted, ports:finish(declarations)?, conclusion:conclusion })
+}
+
+pub fn render(archive: &[u8], s: &[u8], d: &[u8], row: &corpus::Direct, shape: &row_source::Shape,
+    pair: bool, i: usize, template: &[u8], port_template: &[u8]) -> Option<Vec<u8>>
+{
+    if shape.entries.len() < 2 { return None; }
+    let f = source_form::source(&s,row.goal,&d,row.graph)?;
+    let j = justify(&f,&d,&shape,pair,i,&port_template)?;
+    let id = string(&archive,field(&archive,row.ob,b"id"))?;
+    let base = string(&archive,field(&archive,0,b"base"))?;
+    let digest = string(&archive,field(&archive,row.ob,b"goal"))?;
+    let keys = [copy(b"NAME")?,copy(b"BASE")?,copy(b"ID")?,copy(b"DIGEST")?,copy(b"MATRIX")?,copy(b"BYTES")?,
+        copy(b"WEIGHTS")?,copy(b"ACCEPTED")?,copy(b"PORTS")?,copy(b"PRINTED")?,copy(b"INTRO")?,copy(b"CONCLUSION")?];
+    let values = [copy(&j.name)?,released::digest(&base)?,std::json_string::encode(&id)?,released::digest(&digest)?,
+        copy(&shape.matrix)?,released::literal(&row.data,false)?,copy(&shape.weights)?,copy(&j.accepted)?,copy(&j.ports)?,
+        copy(&f.original)?,copy(&f.intro)?,copy(&j.conclusion)?];
+    let text = render_named(&template,&keys,&values)?;
+    if text.len() == 0 { return None; }
+    Some(text)
+}

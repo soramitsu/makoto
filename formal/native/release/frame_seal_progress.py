@@ -1,29 +1,175 @@
 """Compose every native return path of the public frame reader and writers with its actual header, word and CRC callees."""
 
 import argparse
-from itertools import product
 import json
 from pathlib import Path
-import re
 import sys
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 import frame_read
 import frame_closed
-import field_marks
 from frame_closed import scalar
 from utf8 import Routine
 import frame_write
+import header_write
 from core_expr import Terms, boolean, typename
 from core_binding import replay as replay_lrat, audit_module, encoded, run_checker
-from flow import linkage, signed, words
-from prepared_frame import Stack, Word
+from macho import linkage, signed, words
+from prepared_frame import Stack, Word, lit
 from macho import Image, require
 from norito import sha, write_json
 from release.acyclic_progress import compile_module, get_report, scan_claims
 from release.checksum_domains import HELPER, Sites, Reader, Writer, cases, lean
-from release.frame_domains import Handoffs
+from release.link_slot_memory_header import Bounded, binding as bounded_binding, bounded_cases
+
+
+class Handoffs(Sites):
+    def call(self, dest):
+        if self.externals.get(dest) == "_bzero":
+            require(isinstance(self,Header), "unexpected public frame zero fill")
+            offset = lit(40)
+            self.eq(self.reg[0], self.op(self.out,"+",offset))
+            self.eq(self.reg[1], self.op(self.start,"-",offset))
+            for cond in (self.op(offset,"<=",self.start), self.op(self.start,"<=",self.cap)):
+                self.goals.append(cond.term)
+            self.memory[self.current_pc] = dest
+        name = self.names.get(dest)
+        if name in {"write_header", "write_word", "inspect_header", "inspect_header_bounded", "read_word"}:
+            regs = [0] if name in {"write_word", "read_word"} else [0, 1]
+            slots = []
+            for r in regs:
+                ptr = self.reg[r]
+                if isinstance(ptr, Stack):
+                    slots.append((ptr.offset, 16))
+                else:
+                    # The caller may forward its original immutable descriptor.
+                    require(isinstance(self, frame_read.Reader), "untracked external descriptor")
+                    self.eq(ptr, self.schema_desc if r == 1 else self.in_desc)
+            if name in {"inspect_header", "inspect_header_bounded"}:
+                result = self.reg[8]
+                require(isinstance(result, Stack), "header result not in the private frame")
+                slots.append((result.offset, 32))
+            for offset, size in slots:
+                require(self.sp.offset <= offset and offset + size <= 0 and offset % 8 == 0,
+                        "unaligned or incomplete private descriptor")
+            for index, (off, size) in enumerate(slots):
+                require(all(off+size <= other or other+n <= off for other,n in slots[index+1:]),
+                        "overlapping private ABI records")
+            if name in {"write_word", "read_word"}:
+                at = self.reg[1]
+                self.goals.extend((self.op(at, "<=", self.cap).term,
+                                   self.op(lit(8), "<=", self.op(self.cap, "-", at)).term))
+            expected = name, -self.sp.offset, tuple(slots)
+            require(self.sites.setdefault(self.current_pc, expected) == expected, "ambiguous frame at call")
+        super().call(dest)
+
+
+class Header(Handoffs, header_write.Header):
+    pass
+
+
+class DomainReader(Handoffs, frame_read.Reader):
+    pass
+
+
+class BoundedReader(Handoffs, Bounded):
+    pass
+
+
+class DomainWriter(Handoffs, frame_write.PathProof):
+    pass
+
+
+def inspection_cases():
+    s = frame_read.Sample
+    return [s(), s(cap=0), s(schema_len=8), s(size=100000000),
+            *(s(bad=i) for i in (0,1,2,3,4,22)), *(s(mismatch=i) for i in range(16)),
+            *(s(minor=m, flags=f) for m,f in [(0,1),(0,2),(1,0),(1,2),(2,0)])]
+
+
+def public_domains(image, core, out, previous=None):
+    """Check the public frame transfers and all six caller-domain proofs."""
+    out = out.resolve()
+    previous = previous.resolve() if previous else None
+    imports, _ = linkage(image)
+    public = {pc: core["fns"][i]["name"]["name"] for i,(pc,_) in image.core_entries(core).items()
+              if core["fns"][i]["name"]["module"] == "frame"}
+    data = dict(entries=sorted(public.items()), imports=sorted(imports.items()), wrapper=0, bodies=[])
+    code = bytearray()
+    inspection = "inspect_header"
+    if "inspect_header_bounded" in public.values():
+        inspection = "inspect_header_bounded"
+        entries, _ = bounded_binding(image, core)
+        _, _, wrapper = entries["inspect_header"]
+        data["wrapper"] = len(wrapper)
+        code.extend(wrapper)
+    statements, groups = [], []
+    for name in ("write_header",inspection,"seal_frame","open_frame","write_frame"):
+        sites, memory, path_words = {}, {}, set()
+        if name == "write_header":
+            symbol, callee = header_write.bind(image,core)
+            for padded in (False,True):
+                state = Header(image,callee,imports,padded)
+                state.sites, state.names, state.memory, state.externals = sites, public, memory, imports
+                statements.append(state.claim(symbol))
+                groups.append((name,"padded" if padded else "plain"))
+                path_words.update(state.seen)
+        else:
+            reader = name in {"open_frame", inspection}
+            symbols, ids = (frame_read if reader else frame_write).bind(image, core)
+            cover, claims = boolean(False), boolean(True)
+            terms = Terms()
+            if name == "inspect_header_bounded":
+                states = (BoundedReader(image, ids, terms, sample, maximum) for sample,maximum in bounded_cases())
+            else:
+                samples = inspection_cases() if name == "inspect_header" else cases(name)
+                states = ((DomainReader if reader else DomainWriter)(image, ids, terms, name, sample) for sample in samples)
+            for state in states:
+                state.sites, state.names, state.memory, state.externals = sites, public, memory, imports
+                if reader:
+                    selected, holds, domain = state.result(symbols[name])
+                else:
+                    selected, holds = state.result(symbols[name])
+                    domain = state.conjunction(item.term for item in state.domain)
+                path_words.update(state.seen)
+                cover = terms.either(cover, selected)
+                claims = terms.both(claims, terms.either(terms.no(selected), holds))
+            prop = terms.either(terms.no(domain), terms.both(cover, claims))
+            tactic = "bv_decide (config := {binaryProofs := false, trimProofs := false, timeout := 600})"
+            statements.append(terms.theorem("calls", prop, tactic))
+            groups.append((name,"calls"))
+        start, = (addr for addr, fn in public.items() if fn == name)
+        symbol, body = image.function(start)
+        code.extend(body)
+        data["bodies"].append(dict(name=name, start=start, size=len(body),
+                                   sites=[[pc,*site] for pc,site in sorted(sites.items())],
+                                   memory=sorted(memory.items()),
+                                   seen=sorted(i for sym,i in path_words if sym == symbol)))
+    pkg = HERE/"frame_paths"
+    templates = [pkg/"Forwarded.lean.inc", HERE/"streaming_header.lean.inc",
+                 pkg/"Calls.lean.inc", HERE.parent/"core_axioms.lean.inc"]
+    forward,modules,rows,import_rows = json.loads(run_checker("release/frame_paths",["handoff"],
+        [encoded(data), code, encoded(statements)], trailing=templates))
+    require(bool(forward) == bool(data["wrapper"]), "missing default header proof")
+    if forward:
+        lean(out/"default-header", "Flow", (HERE.parent/"Flow.lean").read_text())
+        lean(out/"default-header", "ForwardedHeader", forward)
+    for (name,group),source in zip(groups,modules,strict=True):
+        chunk = out/name/group
+        if name == "write_frame":
+            audit_module(chunk, "SliceDistance")
+        if name == "open_frame":
+            audit_module(chunk, "FramePadding")
+        lean(chunk, "FrameCalls", source, sat=True, previous=previous/name/group if previous else None)
+    for row in rows:
+        if "frame_bytes" in row and "forwarded_registers" not in row:
+            row["private_records"] = tuple(map(tuple,row["private_records"]))
+    mutations = header_write.mutations(image, core)
+    result = {"mutation_controls": mutations, "image_sha256": sha(image.data), "domain": "valid disjoint caller loans and private Darwin stack",
+              "sites": rows, "memory_imports": import_rows}
+    write_json(out/"domains.json",result)
+    return result
 
 
 class FrameWriter(Handoffs, Writer):
@@ -53,17 +199,6 @@ class FrameWriter(Handoffs, Writer):
     def call(self, dest):
         self.transfers.append((self.visited[-1], dest))
         return super().call(dest)
-
-
-def bindings(terms, expr):
-    """Retain just the SSA values contributing to this exported expression."""
-    needed = set(re.findall(r'\bv\d+\b', expr))
-    body = []
-    for value, rhs in reversed(terms.lines):
-        if value.name in needed:
-            needed.update(re.findall(r'\bv\d+\b', rhs))
-            body.append(f'  let {value.name} : {typename(value.width)} := {rhs}')
-    return '\n'.join([*reversed(body), '  '+expr])
 
 
 def sequence(items):
@@ -113,101 +248,22 @@ def run(image, core, out, header, control, crc, *, name='seal_frame', replay=Non
                 'header guard source or LRAT evidence changed')
         replay_lrat(folder / 'problem.cnf', folder / 'refutation.lrat')
     deps = [out,header,header/'Plain',header/'Padded',control,crc]
-    args, bind = ' '.join(t.vars), t.binders()
-    extra, ex = '(hdr schemaHdr : BitVec 64) (schemaValue : BitVec 128)', 'hdr schemaHdr schemaValue'
-    bind_all, args_all = bind+' '+extra, args+' '+ex
-    header_args = f'hdr schemaHdr out schema schemaValue cap layout (offset {args}) (size {args})'
-    prefix = ['import HeaderGuardsPlain','import HeaderGuardsPadded','import Lean','import Std.Tactic.BVDecide',
-              f'namespace {paths_module}','set_option linter.unusedVariables false','set_option maxRecDepth 65536',
-              'set_option maxHeartbeats 4000000']
-    def definition(name, typ, expr):
-        return f'def {name} {bind} : {typ} :=\n'+bindings(t,expr)
-
-    defs = [definition('valid','Bool',domain),definition('offset','BitVec 64',offset),definition('size','BitVec 64',size)]
-    prefixes, evidence, branches = [], [], []
-    records = []
-    for i,(fixed,(decision,facts,calls,steps)) in enumerate(paths.items()):
-        actual = sequence(f'({pc},{v})' for pc,v in decision)
-        chosen = sequence(f'({pc},{str(b).lower()})' for pc,b in fixed)
-        targets = sequence(f'({pc},{dest})' for pc,dest in calls)
-        defs += [definition(f'guards{i}','List (Nat × Bool)',actual),
-                 f'def fixed{i} : List (Nat × Bool) := {chosen}',
-                 definition(f'facts{i}','Bool',facts)]
-        reached = any(dst == ids['write_header'] for _,dst in calls)
-        condition = f'(guards{i} {args} = fixed{i} ∧ facts{i} {args} = true'
-        if reached:
-            condition += f' ∧ (HeaderGuardsPlain.valid {header_args} = true ∨ HeaderGuardsPadded.valid {header_args} = true)'
-        branches.append(condition+')')
-        prefixes += [f'guards{i}',f'fixed{i}',f'facts{i}']
-        evidence.append((i,calls,targets,steps,reached))
-        records.append({'caller_steps':steps,'guards':list(fixed),'calls':list(calls)})
-    disjunction = ' ∨\n  '.join(branches)
-    simple = ','.join(['valid','offset','size',*prefixes,'HeaderGuardsPlain.valid','HeaderGuardsPadded.valid'])
-    stmt = [f'theorem partition {bind_all} (h : valid {args} = true) :\n  {disjunction} := by',
-            *([f'  have distance := Norito.SliceDistance.word_distance out cap src srcLen (offset {args}) n'] if copy else []),
-            f'  simp only [{simple}, List.cons.injEq, Prod.mk.injEq, eq_self, true_and, and_true] at *',
-            '  bv_decide (config := {binaryProofs := false, trimProofs := false, timeout := 600})',
-            f'end {paths_module}',f'namespace {paths_module}.Audit',(HERE.parent/'core_axioms.lean.inc').read_text(),f'run_cmd checkCoreAxioms `{paths_module}.partition true',f'end {paths_module}.Audit']
+    data = dict(name=name,start=start,domain=domain,offset=offset,size=size,
+                args=' '.join(t.vars),bind=t.binders(),
+                lines=[(x.name,typename(x.width),rhs) for x,rhs in t.lines],
+                targets=sorted((addr,k) for k,addr in ids.items() if k in ('crc','write_header','write_word')),
+                paths=[[fixed,*row] for fixed,row in paths.items()])
+    models = [HERE/'frame_paths'/(part+'.lean.inc') for part in ('Partition','NativeWriter','Done','ApplyHeader')]
+    models.extend([HERE.parent/'core_axioms.lean.inc',HERE/'frame_seal_progress.lean.inc'])
+    partition,source,records = json.loads(run_checker('release/frame_paths',['writers'],[encoded(data),raw],trailing=models))
+    for record in records:
+        record['guards'] = list(map(tuple,record['guards']))
+        record['calls'] = list(map(tuple,record['calls']))
     loans = out/'arguments'
     if copy:
         audit_module(loans,'SliceDistance')
-        prefix.insert(0,'import audit.Norito.SliceDistance')
-    lean(loans,paths_module,'\n'.join(prefix+defs+stmt)+'\n',sat=True,paths=deps,previous=replay.resolve() if replay else None)
-    sites = sorted({call for _,calls,*_ in evidence for call in calls})
-    kinds = {addr:k for k,addr in ids.items() if k in ('crc','write_header','write_word')}
-    require(len(sites)==3 and {dst for _,dst in sites} == kinds.keys(), 'incomplete seal frame call set')
-    src = [f'import {paths_module}','import Crc64Progress','import HeaderProgress','import Lean',
-           f'namespace {module}',f'open {paths_module}','set_option linter.unusedVariables false',
-           'set_option maxRecDepth 65536','set_option maxHeartbeats 0',
-           (HERE/'frame_seal_progress.lean.inc').read_text(),
-           f'def start := {start}', f'def raw : Array Nat := #{words(raw)}',
-           f'def env : Norito.Native.Flow.Env := ⟨#{sorted(kinds)},#[],#[],#[]⟩',
-           f'def Child {bind_all} (site : Nat × Nat) : Prop :=']
-    for pc,dest in sites:
-        prop = {'crc':'propositionOf Norito.Release.Crc64Progress.helperReturns',
-                'write_header':'HeaderDone '+header_args,'write_word':'HeaderProgress.WordReturns'}[kinds[dest]]
-        src += [f'  if site = ({pc},{dest}) then {prop} else']
-    src += ['  False']
-    constructors = []
-    for i,calls,targets,steps,reached in evidence:
-        constructors.append(f'  | p{i} (walk : trace env start raw {steps} start (guards{i} {args}) = some {targets})\n'
-                            f'      (abi : facts{i} {args} = true) (children : ∀ site ∈ ({targets} : List (Nat × Nat)), Child {args_all} site) : Done {args_all}')
-        src += [f'theorem fixedWalk{i} : trace env start raw {steps} start fixed{i} = some {targets} := by decide +kernel']
-    src += [f'inductive Done {bind_all} : Prop where',*constructors,
-            f'theorem nativeReturns {bind_all} (h : valid {args} = true) : Done {args_all} := by',
-            f'  rcases partition {args_all} h with '+' | '.join(['path']*len(evidence))]
-    for i,calls,targets,steps,reached in evidence:
-        src += [f'  · obtain ⟨walk,abi'+(',header⟩' if reached else '⟩')+' := path',
-                f'    apply Done.p{i} (by simpa only [walk] using fixedWalk{i}) abi','    intro site mem']
-        if not calls:
-            src += ['    simp at mem']
-            continue
-        src += ['    simp only [List.mem_cons,List.not_mem_nil,or_false] at mem',
-                '    rcases mem with '+' | '.join(['rfl']*len(calls))]
-        for pc,dst in calls:
-            src += ['    · simp only [Child, Prod.mk.injEq, Nat.reduceEqDiff, and_self, if_true, if_false]']
-            if kinds[dst]=='crc':
-                src += ['      exact Norito.Release.Crc64Progress.helperReturns']
-            elif kinds[dst]=='write_word':
-                src += ['      exact HeaderProgress.calleeReturns']
-            else:
-                src += ['      rcases header with hp | hp']
-                for label,side in [('Plain','inl'),('Padded','inr')]:
-                    src += [f'      · obtain ⟨run,word⟩ := HeaderProgress.{label}.entryReturns {header_args} hp',
-                            f'        exact ⟨_,_,_,Or.{side} run,word⟩']
-    pc,dst = next(s for s in sites if kinds[s[1]]=='crc')
-    i,_,_,steps,_ = next(x for x in evidence if (pc,dst) in x[1])
-    src += [f'theorem crcSelfEdgeRejected : trace env start (raw.set! {(pc-start)//4} 0x14000000) {steps} start fixed{i} = none := by decide +kernel',
-            f'end {module}',f'open {paths_module}.Audit','open Lean in','run_cmd do',
-            '  let mut deps := #[`propext,`Quot.sound,`Classical.choice]',
-            f'  for n in [``{paths_module}.partition,``HeaderGuardsPlain.guards,``HeaderGuardsPadded.guards] do',
-            '    checkCoreAxioms n true',
-            '    deps := deps ++ (← collectAxioms n)',
-            f'  for ax in ← collectAxioms ``{module}.nativeReturns do',
-            '    unless deps.contains ax do throwError "unexpected axiom {ax}"',
-            f'  checkCoreAxioms ``{module}.crcSelfEdgeRejected false',
-            f'#print axioms {module}.nativeReturns']
-    proof = compile_module(out,module,'\n'.join(src)+'\n',[*deps,loans])
+    lean(loans,paths_module,partition,sat=True,paths=deps,previous=replay.resolve() if replay else None)
+    proof = compile_module(out,module,source,[*deps,loans])
     result = {'image_sha256':digest,'entry':'frame::'+name,'pc':start,'theorem':module+'.nativeReturns',
               'paths':records,'proof_sha256':proof,'partition_sha256':sha((loans/(paths_module+'.lean')).read_bytes()),
               'domain':'valid disjoint Darwin loans, legal Layout, private stack, returning libc and AArch64 PMULL'}
@@ -299,6 +355,71 @@ class Caller(Sites, frame_closed.Fixture):
         super().call(destination)  # checks writable overlap, scalar domains and public prefix constraints
         row = (depth,slots)
         require(self.observed.setdefault(site, row)==row, "inconsistent fixture ABI at repeated call")
+
+
+class GuardOverlap(ValueError):
+    """The caller or a callee can write a byte of the saved guard."""
+
+
+class GuardedCaller(Caller):
+    """Observe both actual stores and complete writable callee loans."""
+
+    def __init__(self, image, ids, site):
+        super().__init__(image, ids)
+        self.site = site
+        self.spill = site["fp_offset"] - site["frameDepth"]
+        self.observed = {}
+        self.footprints = []
+        self.callsites = []
+        self.in_call = False
+        self.saved_guard = False
+
+    def record(self, offset, size, kind):
+        require(self.sp.offset <= offset <= offset + size <= 0, "write lies outside the live private frame")
+        if size and offset < self.spill + 8 and self.spill < offset + size:
+            raise GuardOverlap(f"{kind} at {self.current_pc:#x}: [{offset},{offset+size}) intersects "
+                               f"guard [{self.spill},{self.spill+8})")
+        self.footprints.append(dict(pc=self.current_pc, kind=kind, below_sp=-offset, size=size))
+
+    def access(self, addr, size, value=None):
+        if value is not None:
+            pc = self.current_pc
+            if pc == self.site["save"] + 12:
+                require(isinstance(addr, Stack) and addr.offset == self.spill and size == 8 and value == self.canary,
+                        "fixture stored another word at the canary site")
+                self.saved_guard = True
+            elif self.site["save"] + 12 < pc <= self.site["branch"]:
+                require(self.saved_guard and isinstance(addr, Stack), "unbound post-save write")
+                if not self.in_call:
+                    self.record(addr.offset, size, "caller store")
+        return super().access(addr, size, value)
+
+    def call(self, target):
+        callee = self.ids.get(target)
+        require(self.sp.offset == -self.site["allocation"], "callee has a different incoming stack bound")
+        require(self.saved_guard, "fixture called before preserving its canary")
+        if callee == "crc":
+            require(scalar(self.get(0)) == 0, "CRC helper needs a writable destination")
+            # Keep even a zero-length caller loan. The helper may still
+            # use its private stack below the caller's incoming SP.
+            bounds = None
+            self.record(self.sp.offset, 0, "callee crc (private stack only)")
+        elif callee in ("inspect_header", "inspect_header_bounded"):
+            slot = self.get(8)
+            require(isinstance(slot, Stack), "unexpected Header return buffer")
+            bounds = (slot.offset, 32)
+        elif callee in ("write_word", "write_header", "write_frame"):
+            bounds = self.descriptor(0)
+        else:
+            raise ValueError("unknown writable effect")
+        if bounds:
+            self.record(*bounds, "callee " + callee)
+        self.callsites.append(dict(pc=self.current_pc, target=target, callee=callee, writable=bounds))
+        self.in_call = True
+        try:
+            super().call(target)
+        finally:
+            self.in_call = False
 
 
 def fixture_domains(imagefile, corefile, out, previous=None):
@@ -412,7 +533,8 @@ def fixtures(image, core, out, writer, header, control, crc):
 def encoder_seal(image, core, out, seal, header, control, crc):
     out, seal, header, control, crc = (p.resolve() for p in (out,seal,header,control,crc))
     out.mkdir(parents=True, exist_ok=True)
-    field_marks.bind(core)
+    from native_suite import bind_buffers, caller_cases
+    bind_buffers("fields", core)
     entries = {'::'.join(core['fns'][i]['name'][key] for key in ('module','name')): Routine(*row)
                for i,row in image.core_entries(core).items()}
     encoder, child = entries['encoder::seal'], entries['frame::seal_frame']
@@ -421,10 +543,7 @@ def encoder_seal(image, core, out, seal, header, control, crc):
     require(proof['pc'] == child.base and proof['proof_sha256'] == sha((seal/'SealFrame.lean').read_bytes())
             and proof['partition_sha256'] == sha((seal/'arguments/SealPaths.lean').read_bytes()),
             'seal wrapper callee proof changed')
-    for inputs in product(range(3),range(2),range(2),range(2),range(2)):
-        path = field_marks.Marker('seal',*inputs)
-        path.exec(encoder,child.base)
-        path.verify()
+    caller_cases(encoder, "encoder", "seal", child.base)
     templates = [HERE/'frame_paths/Encoder.lean.inc', HERE/'encoder_seal_machine.lean.inc',
                  HERE/'encoder_seal_progress.lean.inc']
     data = dict(start=encoder.base, target=child.base, seen=sorted(encoder.seen))
@@ -442,16 +561,21 @@ if __name__ == '__main__':
     cli = argparse.ArgumentParser(description=__doc__)
     for k in ('image','core','out'):
         cli.add_argument(k,type=Path)
-    cli.add_argument('archives',nargs='*',type=Path,help='[HEADER] CONTROL CRC except for domains')
-    cli.add_argument('--entry',choices=('seal_frame','write_frame','open_frame','fixtures','encoder','domains'),
+    cli.add_argument('archives',nargs='*',type=Path,help='[HEADER] CONTROL CRC except for domains and public')
+    cli.add_argument('--entry',choices=('seal_frame','write_frame','open_frame','fixtures','encoder','domains','public'),
                      default='seal_frame')
     cli.add_argument('--frame-proof',type=Path,help='write_frame archive for fixtures or seal_frame archive for encoder')
     cli.add_argument('--replay-arguments',type=Path)
-    cli.add_argument('--replay',type=Path,help='previous fixture-domains.json for domains')
+    cli.add_argument('--replay',type=Path,help='previous fixture-domains.json for domains, or previous proof directory for public')
     a = cli.parse_args()
-    if a.entry != 'domains' and a.replay:
-        cli.error('--replay applies to domains')
-    if a.entry == 'domains':
+    if a.entry not in ('public','domains') and a.replay:
+        cli.error('--replay applies to domains and public')
+    if a.entry == 'public':
+        if a.archives or a.frame_proof or a.replay_arguments:
+            cli.error('public expects IMAGE CORE OUT and optionally --replay DIR')
+        report = public_domains(Image(a.image),json.loads(a.core.read_bytes()),a.out,a.replay)
+        print('Verified public frame call domains:',len(report['sites']))
+    elif a.entry == 'domains':
         if a.archives or a.frame_proof or a.replay_arguments:
             cli.error('domains expects IMAGE CORE OUT and optionally --replay REPORT')
         report = fixture_domains(a.image,a.core,a.out,a.replay)

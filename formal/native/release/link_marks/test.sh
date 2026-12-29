@@ -168,6 +168,88 @@ reject changed origins levels "$claim" --stores "$physical" "$flags"
 reject store_code origins levels "$claim" --stores "$physical" empty
 reject store_code origins levels "$claim" --stores "$physical"
 
+
+# Exercise the endpoint proposal independently of Lean. The synthetic
+# decoder rows below stand in only for the constructor text. With Lean
+# available, replace them with its actual decoding and check all bytes.
+program="$here/ShaProgram.lean.inc"
+parts="$here/ShaPart.lean.inc"
+complete="$here/ShaProof.lean.inc"
+mutation="$here/ShaMutation.lean.inc"
+receipt="$here/ShaStore.json.in"
+for module in sha2 sha512; do
+    if [ "$module" = sha2 ]; then
+        start=1576; words=130; steps=2945; batches=12; rejected=2028
+    else
+        start=7176; words=123; steps=4801; batches=20; rejected=7600
+    fi
+    echo "{\"module\":\"$module\",\"start\":$start}" > "$module.meta"
+    xxd -r -p "$here/$module.hex" > "$module.code"
+    "$tool" --sha-lean "$module.code" "$here/ShaDecode.lean.inc" > "$module.lean"
+    awk -v n="$words" 'BEGIN{for(i=0;i<n;i++) print "{ change := .forget [], control := .ret, store := none }"}' > rows
+    "$tool" --sha-cut "$module.code" "$module.meta" rows "$program" "$parts" "$complete" "$mutation" "$receipt" > packet
+    jq -e --argjson n "$steps" --argjson b "$batches" --argjson pc "$rejected" \
+        '(.[2]|length)==$b and .[6].steps==$n and .[6].rejected_state_store_pc==$pc' packet >/dev/null
+    jq -jr '.[1]' packet | sed -n '/^def cut/,$p' > "$module.cuts"
+    jq -jr '.[2][][1],.[4]' packet > "$module.checks"
+    jq -jr '.[5]' packet > "$module.control"
+    # Missing RET, a forward conditional branch and a missing decoder row.
+    for edit in 's/c0035fd6/1f2003d5/' 's/21fcff54/21000054/'; do
+        sed "$edit" "$here/$module.hex" | xxd -r -p > changed
+        reject --sha-cut changed "$module.meta" rows "$program" "$parts" "$complete" "$mutation" "$receipt"
+    done
+    sed '1d' rows > short
+    reject --sha-cut "$module.code" "$module.meta" short "$program" "$parts" "$complete" "$mutation" "$receipt"
+    jq '.start+=1' "$module.meta" > unaligned
+    reject --sha-cut "$module.code" unaligned rows "$program" "$parts" "$complete" "$mutation" "$receipt"
+done
+"$tool" --sha-cell sha2.control sha512.control "$here/ShaCells.lean.inc" > ShaMutationBytes.lean
+shasum -a 256 -c <<'SUMS'
+608430a781be2179dcdef8e354d715c4a41b72dcf7813b1a8912ddd08840d837  sha2.lean
+2423ee669a677cd8adec9c4ec477eb22421bf8c6d7f963d11137de460cce94c8  sha512.lean
+6ceafcdf62626c62fc7f033a1923b22618642a77a1aed3ac7ed3a38661729656  sha2.cuts
+8cbcd23c3f866f7ebd6aadbfa8f7bcdfb2f697a9d897741f59e15e967031f840  sha512.cuts
+268fd28de02013083caecacaecfdc40f5c3b271323390680b420712e881b88cd  sha2.checks
+1c9df53ca29e4f788929d90039ce986d74fd7c61cab739979da99a8e145addc3  sha512.checks
+51a710972e81e08ef8d10c88d7b35220ac4a86fa0625171d824976b088b0d39f  ShaMutationBytes.lean
+SUMS
+echo 'Matched 218 SHA checkpoints, 32 batches, two changed stores and eight refusals.'
+
+# The complete CRC copy routine and the 96 independent scalar traces
+# share one set of addresses. Preserve the exact block and path order.
+xxd -r -p "$here/crc.hex" > crc.code
+echo '{"first":235,"stop":592}' > vector
+set -- "$here/CrcVector.lean.inc" "$here/CrcBlock.lean.inc"
+"$tool" --crc-vec crc.code vector "$@" > vector.json
+jq -j '.[0]' vector.json > CrcCopyVector.lean
+jq -cS '.[2]' vector.json > blocks
+jq -e '(.[1]|length)==38 and (.[2]|length)==19' vector.json >/dev/null
+# Change the first vector store's base register from X11 to X10.
+cp crc.code changed
+echo 4501803d | xxd -r -p | dd conv=notrunc of=changed bs=4 seek=238 2>/dev/null
+reject --crc-vec changed vector "$@"
+for edit in '.stop=567' '.first=236' '.stop=985'; do
+    jq "$edit" vector > changed
+    reject --crc-vec crc.code changed "$@"
+done
+jq '{start:41784,traces:.}' "$here/crc-paths.json" > scalar
+"$tool" --crc-edge crc.code scalar "$here/CrcEdges.lean.inc" > scalar.json
+jq -j '.[0]' scalar.json > CrcCopyEdges.lean
+jq -cS '.[2]' scalar.json > cases
+jq -e '(.[1]|length)==14 and (.[2]|length)==96' scalar.json >/dev/null
+for edit in '.traces|=.[1:]' '.traces[0]=.traces[1]' '.traces[0].events=.traces[49].events' \
+            '.traces[49].events[0][1]+=1' '.traces[49].events[0][4]+=1'; do
+    jq "$edit" scalar > changed
+    reject --crc-edge crc.code changed "$here/CrcEdges.lean.inc"
+done
+shasum -a 256 -c <<'SUMS'
+4c29c6da3378b969fd6e72e5a5f8edb6d8a1fd3a42290af0ca42c8c0c095410e  CrcCopyVector.lean
+52e363efb8448a3c35360a41756912808659c3e1b2c2a61d94943a8756712556  CrcCopyEdges.lean
+90133e9f1ed638dd88b25e8a4f18081455e9ee1904fa9fa8077b9e8c6297c0b8  blocks
+3e1481227f36045661e24ea7ea239a817c5869a34a71b41ec41390a85d97eabe  cases
+SUMS
+echo 'Matched 19 CRC vector blocks, 96 scalar traces and nine refusals.'
+
 if [ "${LINK_MARKS_CHECK_LEAN:-0}" = 1 ]; then
     cp "$here/../../Flow.lean" Flow.lean
     cp "$here/../link_register.lean.inc" LinkRegister.lean
@@ -189,5 +271,24 @@ if [ "${LINK_MARKS_CHECK_LEAN:-0}" = 1 ]; then
         lean -j1 -DwarningAsError=true -R . -o "$name.olean" "$name.lean"
         leanchecker "$name"
     done
+    cp "$here/../link_slot_memory_crc.lean.inc" CrcCopySlotModel.lean
+    for name in CrcCopySlotModel CrcCopyVector CrcCopyEdges; do
+        lean -j1 -DwarningAsError=true -R . -o "$name.olean" "$name.lean"
+        leanchecker "$name"
+    done
+    cp "$here/../FixedRounds.lean.inc" FixedRounds.lean
+    cp "$here/../link_slot_memory_sha.lean.inc" ShaSlot.lean
+    for name in FixedRounds ShaSlot ShaMutationBytes; do
+        lean -j1 -DwarningAsError=true -R . -o "$name.olean" "$name.lean"
+        leanchecker "$name"
+    done
+    for module in sha2 sha512; do
+        lean -j1 -DwarningAsError=true --run "$module.lean" > rows
+        "$tool" --sha-cut "$module.code" "$module.meta" rows "$program" "$parts" "$complete" "$mutation" "$receipt" > "$module.packet"
+    done
+    shasum -a 256 -c <<'SUMS'
+c4ea2b42847cd6527e375902d9301a570da42420caa72c3fbd73827f769a4ac3  sha2.packet
+771d0e7e9de0ab0e5fc08349793c1a961147078b331bdd59c03c86f1a6b44766  sha512.packet
+SUMS
 fi
 echo 'Verified return-address, stack-store, indirect-store, finite-alias and call-extent projections and their controls.'

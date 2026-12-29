@@ -1,0 +1,119 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::json::field;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::bytes::find;
+
+fn name(data: &[u8], at: usize) -> Option<Vec<u8>> uses alloc {
+    let s = string(&data,at)?;
+    let id = std::byte_fields::identifier(&s,0)?;
+    if id.start != 0 || id.end != s.len() { return None; }
+    Some(s)
+}
+
+fn handler(out: &mut Writer, data: &[u8], at: usize) -> Option<()> uses alloc {
+    let tag = unsigned(&data,field(&data,at,b"tag"))?;
+    let target = name(&data,field(&data,at,b"target"))?;
+    let args = array_offsets(&data,field(&data,at,b"fields"))?;
+    put(&mut out,b"static unit ");
+    put(&mut out,&target);
+    put(&mut out,b"(");
+    if args.len() == 0 { put(&mut out,b"unit u"); }
+    for i in 0usize..args.len() {
+        if i > 0 { put(&mut out,b", "); }
+        put(&mut out,b"uint64_t a");
+        number(&mut out,i as u64);
+    }
+    put(&mut out,b") {\n  if (selected || have_exception || mpz_cmp_ui(zSEE, ");
+    number(&mut out,tag);
+    put(&mut out,b")) abort();\n  selected = ");
+    number(&mut out,tag);
+    put(&mut out,b";\n  printf(\"%d\", selected);\n  ");
+    for i in 0usize..args.len() {
+        put(&mut out,b"printf(\" %\" PRIu64, a");
+        number(&mut out,i as u64);
+        put(&mut out,b");");
+    }
+    put(&mut out,b"\n  if (inject) {\n    zError_ReservedEncoding(current_exception, UNIT);\n");
+    put(&mut out,b"    have_exception = true;\n  }\n  return UNIT;\n}\n");
+    Some(())
+}
+
+fn driver(out: &mut Writer, active: &[Vec<u8>]) uses alloc {
+    put(&mut out,b"\nint main(void) {\n  struct zexception pending;\n  sail_string site;\n");
+    put(&mut out,b"  current_exception = &pending;\n  throw_location = &site;\n");
+    put(&mut out,b"  CREATE(zexception)(current_exception);\n  CREATE(sail_string)(throw_location);\n");
+    put(&mut out,b"  CREATE(sail_int)(&zSEE);\n  sail_int pc;\n  CREATE(sail_int)(&pc);\n");
+    put(&mut out,b"  mpz_set_str(pc, \"-147573952589676412929\", 10);\n\n");
+    for i in 0usize..active.len() {
+        put(&mut out,b"  startup_z__Decode");
+        put(&mut out,&active[i]);
+        put(&mut out,b"();\n");
+    }
+    put(&mut out,b"\n  int entry;\n  uint64_t w;\n  char see[128];\n");
+    put(&mut out,b"  while (scanf(\"%d %\" SCNu64 \" %127s %d\", &entry, &w, see, &inject) == 4) {\n");
+    put(&mut out,b"    if (mpz_set_str(zSEE, see, 10)) abort();\n    have_exception = false;\n");
+    put(&mut out,b"    selected = 0;\n    switch (entry) {\n\n");
+    put(&mut out,b"      case 0: if (z__DecodeA64(pc, w) != UNIT) abort(); break;\n");
+    put(&mut out,b"      case 1: if (z__DecodeA32(pc, w) != UNIT) abort(); break;\n");
+    put(&mut out,b"      case 2: if (z__DecodeT32(pc, w) != UNIT) abort(); break;\n");
+    put(&mut out,b"      case 3: if (z__DecodeT16(pc, w) != UNIT) abort(); break;\n");
+    put(&mut out,b"\n      default: abort();\n    }\n    if (!selected) {\n");
+    put(&mut out,b"      if (!have_exception) abort();\n");
+    put(&mut out,b"      if (pending.kind == Kind_zError_ConstrainedUnpredictable) printf(\"C\");\n");
+    put(&mut out,b"      else if (pending.kind == Kind_zError_Undefined) printf(\"U\");\n");
+    put(&mut out,b"      else abort();\n      printf(\" %s\", site);\n");
+    put(&mut out,b"    } else if (have_exception != inject || (inject && pending.kind != Kind_zError_ReservedEncoding)) {\n");
+    put(&mut out,b"      abort();\n    }\n    gmp_printf(\" %Zd\\n\", zSEE);\n  }\n  if (!feof(stdin)) abort();\n\n");
+    let mut i = active.len();
+    while i > 0
+        invariant i <= active.len()
+        decreases i
+    {
+        i -= 1;
+        put(&mut out,b"  finish_z__Decode");
+        put(&mut out,&active[i]);
+        put(&mut out,b"();\n");
+    }
+    put(&mut out,b"  KILL(sail_int)(&pc);\n  KILL(sail_int)(&zSEE);\n");
+    put(&mut out,b"  KILL(sail_string)(throw_location);\n  KILL(zexception)(current_exception);\n  return 0;\n}\n");
+}
+
+pub fn generate(data: &[u8], model: &[u8], regions: &[u8]) -> Option<Vec<u8>> {
+    let start = find(&model,b"// union exception\n",0);
+    let stop = find(&model,b"// union arm_acc_type\n",0);
+    if start >= stop || stop >= model.len() { return None; }
+    let mut out = writer();
+    put(&mut out,b"#include \"sail.h\"\n#include <inttypes.h>\n#include <stdio.h>\n#include <stdlib.h>\n");
+    put(&mut out,&model[start..stop]);
+    put(&mut out,b"\nsail_int zSEE;\nstatic int selected, inject;\n\n");
+    let groups = member_offsets(&data,0)?;
+    let mut active: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..groups.len() {
+        if i >= groups.len() { return None; }
+        let key = name(&data,groups[i].key)?;
+        let rows = array_offsets(&data,groups[i].value)?;
+        if rows.len() == 0 { continue; }
+        let room = vec_try_reserve(&mut active,1);
+        if !room { return None; }
+        vec_push(&mut active,key);
+        for j in 0usize..rows.len() {
+            if j >= rows.len() { return None; }
+            handler(&mut out,&data,rows[j])?;
+        }
+    }
+    if regions.len() != 0 {
+        put(&mut out,&regions);
+        put(&mut out,b"\n");
+    }
+    driver(&mut out,&active);
+    let raw = finish(out)?;
+    if raw.len() == 0 { return None; }
+    Some(raw)
+}

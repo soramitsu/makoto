@@ -1,0 +1,106 @@
+use std::bytes::equal;
+use std::bytes::find;
+use std::byte_fields::identifier;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json_value::array_offsets;
+use std::json_value::boolean;
+use std::json_value::string;
+use std::json_value::unsigned128;
+
+fn plain(text: &[u8]) -> Option<()> {
+    let id = identifier(&text,0)?;
+    if id.start != 0 || id.end != text.len() || text.len() == 0 || (text[0] >= 48 && text[0] <= 57) {
+        return None;
+    }
+    Some(())
+}
+
+fn carriers(doc: &[u8], pos: usize, form: &[u8]) -> Option<Vec<bool>> uses alloc {
+    let args = array_offsets(&doc,pos)?;
+    let marked = equal(&form,b"marked");
+    let shortest = equal(&form,b"shortest");
+    if marked { if args.len() != 6 { return None; } }
+    else if shortest { if args.len() != 3 { return None; } }
+    else if equal(&form,b"power") { if args.len() != 2 { return None; } }
+    else if !equal(&form,b"width") || args.len() != 1 { return None; }
+    let mut lists: Vec<bool> = vec_new();
+    for i in 0usize..args.len() {
+        if i >= args.len() { return None; }
+        let list = boolean(&doc,args[i])?;
+        if list != ((marked || shortest) && i == 0) { return None; }
+        let room = vec_try_reserve(&mut lists,1);
+        if !room { return None; }
+        vec_push(&mut lists,list);
+    }
+    Some(lists)
+}
+
+fn entry(doc: &[u8], pos: usize) -> Option<Entry> uses alloc {
+    let namespace = string(&doc,field(&doc,pos,b"module"))?;
+    let name = string(&doc,field(&doc,pos,b"name"))?;
+    plain(&namespace)?;
+    plain(&name)?;
+    let form = string(&doc,field(&doc,pos,b"form"))?;
+    let lists = carriers(&doc,field(&doc,pos,b"lists"),&form)?;
+    let base = unsigned128(&doc,field(&doc,pos,b"radix"))?;
+    let mut digits = writer();
+    std::byte_writer::number128(&mut digits,base);
+    let radix = finish(digits)?;
+    let body = string(&doc,field(&doc,pos,b"body"))?;
+    let indices = array_offsets(&doc,field(&doc,pos,b"guards"))?;
+    let mut guards: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..indices.len() {
+        if i >= indices.len() { return None; }
+        let item = string(&doc,indices[i])?;
+        let room = vec_try_reserve(&mut guards,1);
+        if !room || item.len() == 0 { return None; }
+        vec_push(&mut guards,item);
+    }
+    Some(Entry { namespace:namespace, name:name, form:form, radix:radix, lists:lists, guards:guards, body:body })
+}
+
+pub fn read(raw: &[u8]) -> Option<Vec<Entry>> {
+    if raw.len() == 0 { return None; }
+    let doc = std::json_text::compact(&raw)?;
+    if !std::json_object::unique_names(&doc) { return None; }
+    let entries = array_offsets(&doc,0)?;
+    let mut rows: Vec<Entry> = vec_new();
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let item = entry(&doc,entries[i])?;
+        let room = vec_try_reserve(&mut rows,1);
+        if !room { return None; }
+        vec_push(&mut rows,item);
+    }
+    if rows.len() == 0 { return None; }
+    Some(rows)
+}
+
+pub fn rebase(body: &[u8], offset: usize, count: usize) -> Option<Vec<u8>> {
+    if body.len() == 0 { return None; }
+    let prefix = b"(.other ";
+    let mut out = writer();
+    let mut pos = 0usize;
+    while pos < body.len()
+        decreases body.len()-pos
+    {
+        let start = find(&body,&prefix,pos);
+        if start < pos || start > body.len() { return None; }
+        put(&mut out,&body[pos..start]);
+        if start == body.len() { break; }
+        if prefix.len() > body.len()-start { return None; }
+        let end = find(&body,b")",start+prefix.len());
+        if end <= start || end <= start+prefix.len() || end >= body.len() { return None; }
+        let n = std::decimal::canonical_u64(&body[start+prefix.len()..end])?;
+        if n >= count as u64 || n > u64::MAX-(offset as u64) { return None; }
+        put(&mut out,&prefix);
+        number(&mut out,(offset as u64)+n);
+        put(&mut out,b")");
+        pos = end+1;
+    }
+    finish(out)
+}

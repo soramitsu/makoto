@@ -89,7 +89,7 @@ done <<'BAD'
 enum H { X(u8) } fn main(){}
 #[derive(Copy)] enum H { X(u128) } fn main(){}
 #[derive(Copy)] enum H { X(i128) } fn main(){}
-#[derive(Copy)] enum H { X(usize,u8) } fn main(){}
+#[derive(Copy)] enum H { X(usize,u64) } fn main(){}
 #[derive(Copy)] enum H { X(u8), X(bool) } fn main(){}
 #[derive(Copy)] enum H { X() } fn main(){}
 #[derive(Copy)] enum H { X(Vec<u8>) } fn main(){}

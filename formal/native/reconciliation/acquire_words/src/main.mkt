@@ -1,0 +1,218 @@
+mod literals;
+mod qualified;
+use literals::check;
+use literals::address;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::concat;
+use std::bytes::find;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::decimal::digits;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::json::field;
+use std::json::item;
+use std::json::end;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::sha256::hex;
+use std::source_text::replace_span;
+
+fn values(data: &[u8], pos: usize) -> Option<Vec<u64>> uses alloc {
+    let rows = array_offsets(&data,pos)?;
+    let mut words: Vec<u64> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let word = unsigned(&data,rows[i])?;
+        let space = vec_try_reserve(&mut words,1);
+        if !space { return None; }
+        vec_push(&mut words,word);
+    }
+    Some(words)
+}
+
+fn ok(diagnostic: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    if diagnostic.len() != 0 {
+        eprint_bytes(&diagnostic);
+        eprint_bytes(b"\n");
+        return None;
+    }
+    copy(b"true")
+}
+
+// Compare a lifetime literal independently of the Lean elaborator. When
+// requested, flip one low bit in each expected word and repeat the check.
+fn literal(source: &[u8], args: &[u8], controls: bool) -> Option<Vec<u8>> uses alloc,io {
+    let module = string(&args,item(&args,0,0))?;
+    let name = string(&args,item(&args,0,1))?;
+    let mut words = values(&args,item(&args,0,2))?;
+    let problem = check(&source,&name,&words)?;
+    if problem.len() != 0 || !controls { return ok(&problem); }
+    let reason = concat(b"different Lean words ",&name)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..words.len() {
+        if i >= words.len() { return None; }
+        let original = words[i];
+        words[i] = original ^ 1;
+        let issue = check(&source,&name,&words)?;
+        words[i] = original;
+        if !equal(&issue,&reason) { return None; }
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"\"Lean ");
+        put(&mut out,&module);
+        put(&mut out,b".");
+        put(&mut out,&name);
+        put(&mut out,b" ");
+        number(&mut out,i as u64);
+        put(&mut out,b"\"");
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn entry(data: &[u8], key: &[u8], index: usize) -> usize {
+    item(&data,field(&data,0,&key),index)
+}
+
+fn bind(data: &[u8], image: &[u8], grow: &[u8], transfer: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let scratch = values(&data,entry(&data,b"scratch",1))?;
+    let reserve = values(&data,entry(&data,b"try_reserve_exact",1))?;
+    let finish = values(&data,entry(&data,b"finish_grow",1))?;
+    let a = check(&image,b"scratchWords",&scratch)?;
+    if a.len() > 0 { return Some(a); }
+    let b = check(&image,b"reserveWords",&reserve)?;
+    if b.len() > 0 { return Some(b); }
+    let c = check(&grow,b"finishWords",&finish)?;
+    if c.len() > 0 { return Some(c); }
+    if scratch.len() < 192 { return copy(b"different Lean words copyWords"); }
+    let d = check(&transfer,b"copyWords",&scratch[174..192])?;
+    if d.len() > 0 { return Some(d); }
+
+    let start = unsigned(&data,entry(&data,b"scratch",0))?;
+    let reserve_base = unsigned(&data,entry(&data,b"try_reserve_exact",0))?;
+    let grow_base = unsigned(&data,entry(&data,b"finish_grow",0))?;
+    let malloc = unsigned(&data,entry(&data,b"_malloc",0))?;
+    let s = address(&image,b"scratchBase",start)?;
+    if s.len() > 0 { return Some(s); }
+    let r = address(&image,b"reserveBase",reserve_base)?;
+    if r.len() > 0 { return Some(r); }
+    let g = address(&image,b"growBase",grow_base)?;
+    if g.len() > 0 { return Some(g); }
+    let f = address(&grow,b"finishBase",grow_base)?;
+    if f.len() > 0 { return Some(f); }
+    address(&grow,b"mallocBase",malloc)
+}
+
+fn report(raw: &[u8], expected: &[u8], digest: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if !equal(&raw,&expected) { return copy(b"different acquisition report"); }
+    let actual = hex(&raw);
+    if !equal(&actual,&digest) { return copy(b"unqualified acquisition report"); }
+    copy(b"")
+}
+
+struct Sources {
+    image: Vec<u8>,
+    grow: Vec<u8>,
+    transfer: Vec<u8>,
+}
+
+fn edit(data: &[u8], src: &Sources, key: &[u8], index: Option<usize>, reason: &[u8])
+    -> Option<()> uses alloc
+{
+    let mut pos = 0usize;
+    let mut value = 0u64;
+    match index {
+        Some(i) => {
+            pos = item(&data,entry(&data,&key,1),i);
+            let original = unsigned(&data,pos)?;
+            value = original ^ 1;
+        },
+        None => {
+            pos = entry(&data,&key,0);
+            let original = unsigned(&data,pos)?;
+            if original > u64::MAX-4 { return None; }
+            value = original+4;
+        },
+    }
+    let replacement = digits(value)?;
+    let altered = replace_span(&data,pos,end(&data,pos),&replacement)?;
+    let failure = bind(&altered,&src.image,&src.grow,&src.transfer)?;
+    if !equal(&failure,&reason) { return None; }
+    Some(())
+}
+
+fn tests(data: &[u8], src: &Sources, digest: &[u8]) -> Option<Vec<u8>> uses alloc {
+    edit(&data,&src,b"scratch",Some(149),b"different Lean words scratchWords")?;
+    edit(&data,&src,b"try_reserve_exact",Some(24),b"different Lean words reserveWords")?;
+    edit(&data,&src,b"finish_grow",Some(70),b"different Lean words finishWords")?;
+    edit(&data,&src,b"scratch",None,b"different linked address scratchBase")?;
+    edit(&data,&src,b"try_reserve_exact",None,b"different linked address reserveBase")?;
+    edit(&data,&src,b"finish_grow",None,b"different linked address growBase")?;
+    edit(&data,&src,b"_malloc",None,b"different linked address mallocBase")?;
+    let pos = find(&src.transfer,b"0x3cc883e0",0);
+    if pos >= src.transfer.len() || pos > usize::MAX-10 { return None; }
+    let changed = replace_span(&src.transfer,pos,pos+10,b"0x3cc883e1")?;
+    let issue = bind(&data,&src.image,&src.grow,&changed)?;
+    if !equal(&issue,b"different Lean words copyWords") { return None; }
+
+    // Changing both the retained and regenerated report must still fail
+    // the independent release pin.
+    let bad = b"{\n  \"modules\": {\n    \"AcquireProgram\": {\n      \"sha256\": {\n        \"olean\": \"0000000000000000000000000000000000000000000000000000000000000000\"\n      }\n    }\n  }\n}\n";
+    let first = report(b"{}\n",&bad,&digest)?;
+    let second = report(&bad,&bad,&digest)?;
+    if !equal(&first,b"different acquisition report") ||
+       !equal(&second,b"unqualified acquisition report") { return None; }
+    copy(b"{\"image_changes\":8,\"report_controls\":2}")
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let mode = path_argument(1)?;
+    let raw = read_argument(2,67108864)?;
+    if equal(&mode,b"report") {
+        let expected = read_argument(3,67108864)?;
+        let digest = read_argument(4,64)?;
+        let reason = report(&raw,&expected,&digest)?;
+        return ok(&reason);
+    }
+    if equal(&mode,b"literal") || equal(&mode,b"literal-controls") {
+        let input = read_argument(3,1048576)?;
+        let args = compact(&input)?;
+        return literal(&raw,&args,equal(&mode,b"literal-controls"));
+    }
+    let data = compact(&raw)?;
+    if equal(&mode,b"pin") { return qualified::pin(&data); }
+    if equal(&mode,b"totals") {
+        let inventory = read_argument(3,67108864)?;
+        let files = compact(&inventory)?;
+        return qualified::totals(&data,&files);
+    }
+    if equal(&mode,b"assemble") {
+        let layout = read_argument(3,1048576)?;
+        let rows = compact(&layout)?;
+        let cases = read_argument(4,1048576)?;
+        let paths = read_argument(5,67108864)?;
+        return qualified::assemble(&data,&rows,&cases,&paths);
+    }
+    let image = read_argument(3,1048576)?;
+    let grow = read_argument(4,1048576)?;
+    let transfer = read_argument(5,1048576)?;
+    let issue = bind(&data,&image,&grow,&transfer)?;
+    if issue.len() > 0 || equal(&mode,b"bind") { return ok(&issue); }
+    if !equal(&mode,b"tests") { return None; }
+    let digest = read_argument(6,64)?;
+    let src = Sources { image:image, grow:grow, transfer:transfer };
+    tests(&data,&src,&digest)
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(out) => { print_bytes(&out); print_bytes(b"\n"); 0 },
+        None => 1,
+    }
+}

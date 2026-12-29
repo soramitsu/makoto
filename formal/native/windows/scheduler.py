@@ -11,12 +11,16 @@ import shutil
 import subprocess
 import tempfile
 
-import pe
 import receipt
 import refine
-from pe import MACHINES, require
-from sdk_abi import WINDOWS
 from core_binding import encoded, run_checker
+
+WINDOWS = Path(__file__).resolve().parents[3] / "crates/makoto-cgen/src/recipe/windows"
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
 
 
 def expectations(mode, *inputs, **fields):
@@ -37,7 +41,7 @@ def kernel32(arch):
     # The host architecture matters even when Python itself runs under emulation.
     if not api.IsWow64Process2(ctypes.c_void_p(-1), ctypes.byref(process), ctypes.byref(native)):
         raise ctypes.WinError(ctypes.get_last_error())
-    if native.value != pe.MACHINES[arch]:
+    if native.value != receipt.MACHINES[arch]:
         raise ValueError(f"{arch} is not the native Windows architecture")
     return api
 
@@ -92,7 +96,7 @@ def check_native(arch, directory):
     for name, count in refine.FIXTURES.items():
         binary = directory / f"{name}.exe"
         image = binary.read_bytes()
-        pe.parse(image, arch)
+        receipt.parse_image(image, arch)
         raw = (directory / f"{name}.ofuda").read_bytes()
         verdict = json.loads((directory / f"{name}.json").read_bytes())
         _, build = receipt.bind(name, count, arch, image, raw, verdict)
@@ -251,7 +255,7 @@ if __name__ == "__main__":
     parser.add_argument("mode", choices=("probe", "clocks", "machine", "native-io"), nargs="?", default="probe",
                         help="run the scheduler probe (default), check a COFF object, or probe local executables")
     parser.add_argument("--inputs", type=Path, help="trusted local export from check-windows-release.py")
-    parser.add_argument("--architecture", choices=MACHINES, required=True)
+    parser.add_argument("--architecture", choices=receipt.MACHINES, required=True)
     parser.add_argument("--clang", type=Path, default=Path("C:/Program Files/LLVM/bin/clang.exe"))
     options = parser.parse_args()
     if (options.mode == "native-io") != bool(options.inputs):

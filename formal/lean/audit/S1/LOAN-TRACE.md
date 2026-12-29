@@ -90,7 +90,7 @@ per program failed the byte checks.
 
 ## Reproduction
 
-Use Lean and `leanchecker` 4.30.0 on `PATH`, Python 3.12 and Kamotsu
+Use Lean and `leanchecker` 4.30.0 on `PATH`, Bash and Kamotsu
 from this checkout. The [native generator](loan_cases/src/stages.mkt)
 reads [the trace plan](loan_cases/trace.json) to write the assumption and
 dependency checks. Set `packet` to the extracted
@@ -105,7 +105,7 @@ s1=formal/lean/audit/S1
 work=$(mktemp -d)
 if [ "$(uname)" = Darwin ]; then ulimit -S -s 32768; fi
 run_trace_audit() {
-  python3.12 -OB "$s1/loan_trace.py" --bundle "$packet/s1" \
+  bash "$s1/loan_trace.sh" --bundle "$packet/s1" \
     --combined "$artifacts/combined" --nested "$artifacts/nested" \
     --rebase "$artifacts/rebase/observed.json.gz" --weights "$artifacts/weights/observed.json.gz" \
     --trace "$artifacts/rust.json" --nested-trace "$artifacts/nested-rust.json" "$@"

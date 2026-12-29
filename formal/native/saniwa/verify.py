@@ -11,7 +11,7 @@ import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from macho import require
-from norito import PACKAGE, ROOT, digest, parse_source_verification, sha, snapshot_source
+from norito import bind_source, parse_source_verification, sha
 
 
 HERE = Path(__file__).resolve().parent
@@ -48,37 +48,10 @@ def scalar_observations(family, image, core, entries):
     return dict(entries=rows, required=sorted(required), leaves=leaves, rotations=rotations)
 
 
-def span_observations(family, image, core, entries):
-    """Execute every layout and caller state, retaining the actual Core forwarding statements."""
-    from core_binding import binding_digest
-    from flow import linkage
-    from release.encoder_span_result import NAMES, rows, source_call
-    from release.span_writer_result import lift
-    from span_calls import bind
-
-    ids = bind(core)
-    advance = core["fns"][ids["encoder", "advance"]]
-    state, = (f for f in core["spec_fns"] if f["name"] == {"module": "encoder", "name": "write_state"})
-    update = binding_digest(core, [advance, state], source_locations=False)
-    target = ids["payload", "put_span"]
-    pc, body = entries[target]
-    if family != "spans":
-        imports, _ = linkage(image)
-        lift(pc, body, imports)
-    observed = {}
-    for name in NAMES:
-        entry = entries[ids["encoder", name]]
-        wrapper = core["fns"][ids["payload", name]]
-        observed[name.removeprefix("write_")] = dict(
-            address=entry[0], length=source_call(core, ids, name),
-            wrapper=[stmt["kind"] for stmt in wrapper["body"]], rows=rows(name, entry, pc))
-    return dict(entries=observed, target=target, update=update)
-
-
 def guard_observations(image, core, entries):
     """Supply the independently lifted stack locations and actual instruction words."""
-    from flow import annotate, linkage, words
-    from release.guards import expected_guarded_entries, guard_site
+    from macho import annotate, linkage, words
+    from release.failure_flow import expected_guarded_entries, guard_site
 
     starts = set(image.starts)
     imports, probes = linkage(image)
@@ -98,31 +71,6 @@ def guard_observations(image, core, entries):
                              failure=guard["failure"], spill=guard["fp_offset"] % 2**64))
     return dict(required=sorted(expected_guarded_entries(set(names.values()))), terminal=terminal,
                 slot=slot, entries=rows)
-
-
-def observe_padding(image, core, entries):
-    """Supply raw words and independent Core effects, including every suffix start."""
-    from flow import linkage, words
-    from sha_padding import core_effect, shape
-    imports, _ = linkage(image)
-    bzero, = (addr for addr, symbol in imports.items() if symbol == "_bzero")
-    rows = []
-    for fid, (pc, raw) in entries.items():
-        fn = core["fns"][fid]
-        module, name = (fn["name"][k] for k in ("module", "name"))
-        if module not in ("sha2", "sha512") or name not in ("clear_tail", "write_length"):
-            continue
-        size = shape(fn)
-        params = len(fn["params"]) - 1
-        initial = list(range(1, size + 1))
-        if name == "clear_tail":
-            effects = [core_effect(fn, initial, [start]) for start in range(size + 1)]
-        else:
-            lanes = [tuple(size + 1 + 8 * k + j for j in range(8)) for k in range(params)]
-            effects = core_effect(fn, initial, lanes)
-        rows.append(dict(module=module, name=name, pc=pc, code=words(raw), size=size,
-                         params=params, requires=fn["requires"], effects=effects))
-    return dict(bzero=bzero, rows=rows)
 
 
 def loop_goals(imagefile, corefile):
@@ -169,8 +117,7 @@ def counterexamples(family, imagefile, corefile, out):
     """Feed actual changed images back through the independent interpreters and Lean."""
     from core_binding import encoded, run_checker
     from core_verify import equivalence
-    from flow import linkage
-    from macho import Image
+    from macho import Image, linkage
     from norito import write_json
     from release.acyclic_progress import compile_module
 
@@ -272,14 +219,36 @@ def counterexamples(family, imagefile, corefile, out):
 
 
 def portable_goals(family, imagefile, corefile):
-    from core_binding import encoded, run_checker
+    from core_binding import checker_path, encoded, run_checker
     from macho import Image
+
+    if family == "padding":
+        env = dict(os.environ, MAKOTO_IMAGE_READER=str(checker_path("image")),
+                   MAKOTO_PADDING_EFFECTS=str(checker_path("padding_effects")),
+                   MAKOTO_PADDING_GOALS=str(checker_path("padding_goals")))
+        proc = subprocess.run(["sh", HERE.parent / "padding_effects/check.sh", "--emit", imagefile, corefile],
+                              env=env, capture_output=True)
+        if proc.returncode or not proc.stdout:
+            raise ValueError(proc.stderr.decode().strip() or "invalid padding observations")
+        return json.loads(proc.stdout)
+
+    if family in ("spans", "span-transfer", "bridge"):
+        # Reuse the checked executables across the release and its controls.
+        tools = ("image", "core_tables", "checked_calls", "saniwa/span_bridge", "release/span_paths",
+                 "release/writer_source", "release/writer_trace", "portable_goals")
+        env = os.environ.copy()
+        for package in tools:
+            name = "IMAGE_READER" if package == "image" else package.split("/")[-1].upper()
+            env["MAKOTO_" + name] = str(checker_path(package))
+        proc = subprocess.run(["bash", HERE / "span_goals.sh", family, imagefile, corefile],
+                              env=env, capture_output=True)
+        if proc.returncode or not proc.stdout:
+            raise ValueError(proc.stderr.decode().strip() or "invalid span observations")
+        return proc.stdout.decode() if family == "bridge" else json.loads(proc.stdout)
 
     core = json.loads(corefile.read_bytes())
     image = Image(imagefile)
     entries = image.core_entries(core)
-    if family == "padding":
-        return json.loads(run_checker("padding_goals", [], [encoded(observe_padding(image, core, entries))]))
     if family == "tails":
         rows = [[fid, pc, *image._ranges[pc]] for fid, (pc, _) in entries.items()]
         return json.loads(run_checker("tail_goals", [], [image.data, encoded(core), encoded(rows)]))
@@ -289,65 +258,34 @@ def portable_goals(family, imagefile, corefile):
     elif family in ("scalar", "widths", "crc-step"):
         observations = scalar_observations(family, image, core, entries)
         files = ["equivalent"]
-    elif family in ("spans", "span-transfer", "bridge"):
-        observations = span_observations(family, image, core, entries)
-        files = ["span_decision"] if family == "spans" else ["span_claim", "span_native", "span_source"]
-        if family == "bridge":
-            files += ["span_theorem", "span_transfer", "span_transfer_bridge"]
     else:
         raise ValueError("unknown portable goal family")
     templates = {}
     for key in files:
         text = (HERE / (key + ".lean.inc")).read_text()
-        templates[key] = text if key in ("span_theorem", "span_transfer_bridge") else text.rstrip()
+        templates[key] = text.rstrip()
     data = encoded(dict(family=family, templates=templates, **observations))
     result = run_checker("portable_goals", [], [data])
-    return result.decode() if family == "bridge" else json.loads(result)
+    return json.loads(result)
 
 
 def native_evidence(image, core, ofuda, work, previous=None, *, guards=False, widths=False, loops=False, padding=False, tails=False, spans=False, span_transfer=False, crc_step=False):
     """Use only after the matching capability-free source certificate has passed replay."""
-    families = [label for enabled, label in ((guards, "-guards"), (widths, "-widths"), (loops, "-loops"), (padding, "-padding"), (tails, "-tails"), (spans, "-spans"), (span_transfer, "-span-transfer"), (crc_step, "-crc-step")) if enabled]
+    from core_binding import checker_path
+
+    choices = ((guards, "guards"), (widths, "widths"), (loops, "loops"), (padding, "padding"),
+               (tails, "tails"), (spans, "spans"), (span_transfer, "span-transfer"), (crc_step, "crc-step"))
+    families = [name for enabled, name in choices if enabled]
     require(len(families) <= 1, "choose one Saniwa evidence family")
-    mode = ("replay" if previous is not None else "produce") + "".join(families)
-    work.mkdir()
-    bundle = work / "native.a2.json"
+    family = families[0] if families else "scalar"
+    reader = checker_path("saniwa/evidence_bundle")
+    command = ["sh", HERE / "native_evidence.sh", family, image, core, ofuda, work]
     if previous is not None:
-        shutil.copyfile(previous, bundle)
-    with tempfile.TemporaryDirectory(dir=work) as base, (work / "saniwa.log").open("wb") as log:
-        result = subprocess.run(
-            [
-                "cargo",
-                "run",
-                "--release",
-                "--locked",
-                "-q",
-                "-p",
-                "saniwa",
-                "--example",
-                "norito_native",
-                "--",
-                mode,
-                image,
-                core,
-                ofuda,
-                base,
-                bundle,
-            ],
-            cwd=ROOT,
-            stdout=log,
-            stderr=subprocess.STDOUT,
-        )
+        command.append(previous)
+    result = subprocess.run(command, capture_output=True, env=dict(os.environ, MAKOTO_EVIDENCE_BUNDLE=str(reader)))
     if result.returncode:
-        raise ValueError((work / "saniwa.log").read_text(errors="replace")[-4000:])
-    data = json.loads(bundle.read_bytes())
-    return bundle, {
-        "image_sha256": data["image_sha256"],
-        "core_sha256": data["core_sha256"],
-        "source_certificate": data["source_certificate"],
-        "entries": sorted(data["evidence"]),
-        "bundle_sha256": sha(bundle.read_bytes()),
-    }
+        raise ValueError(result.stderr.decode("utf-8", "replace"))
+    return work / "native.a2.json", json.loads(result.stdout)
 
 
 SCALAR_CHECKS = "saniwa/scalar_checks"
@@ -414,11 +352,11 @@ SPAN_CHECKS = "saniwa/span_checks"
 
 
 def _span_images(image, core, ids, mode):
-    from release.encoder_span_result import NAMES
+    from release.span_writer_result import WRAPPERS
 
     entries = image.core_entries(core)
     table = {}
-    for module, names in (("encoder", NAMES), ("payload", ("put_span", "put_prefix"))):
+    for module, names in (("encoder", WRAPPERS), ("payload", ("put_span", "put_prefix"))):
         for name in names:
             pc = entries[ids[module, name]][0]
             table[name] = [pc, *image._ranges[pc]]
@@ -445,11 +383,10 @@ def exchanged_spans(image, core, ofuda, evidence, stage, *, transfer=False):
 def span_controls(imagefile, artifact, ofuda, bundle, replay, stage):
     """Replay changed goals with the ordinary lifter, Lean and Saniwa."""
     from core_binding import encoded, run_checker
-    from flow import PIN
-    from macho import Image
+    from macho import Image, PIN
     from release.acyclic_progress import compile_module
-    from release.encoder_span_result import rows
-    from span_calls import bind
+    from release.span_writer_result import rows
+    from release.span_writer_result import bind
 
     image = Image(imagefile)
     core = json.loads(artifact.read_bytes())
@@ -488,7 +425,7 @@ def span_controls(imagefile, artifact, ofuda, bundle, replay, stage):
 
 def transfer_controls(imagefile, artifact, stage):
     from macho import Image
-    from span_calls import bind
+    from release.span_writer_result import bind
     from utf8 import VerificationError
 
     image = Image(imagefile)
@@ -515,7 +452,6 @@ def replay_spans(public_file, writer_file, evidence, out):
     from core_binding import encoded, run_checker
     from macho import Image
     from norito import write_json
-    from release.composition_source import bind_source
     from release.string_results import archived
 
     public, public_dir = archived(public_file)
@@ -545,13 +481,12 @@ def replay_spans(public_file, writer_file, evidence, out):
 def replay_transfers(args, stage):
     """Obtain fresh source, callee and bridge verdicts for the Makoto receipt."""
     from core_binding import check_archive, encoded, objects, run_checker
-    from flow import PIN
-    from macho import Image
+    from macho import Image, PIN
     from norito import write_json
     from release.acyclic_progress import compile_module
     from release.span_writer_result import run as prove_callee
     from release.string_results import archived
-    from span_calls import bind
+    from release.span_writer_result import bind
 
     public, archive = archived(args.public)
     image, artifact, ofuda = (archive / "inputs" / key for key in ("image", "artifact", "ofuda"))
@@ -596,49 +531,6 @@ def replay_transfers(args, stage):
     return json.loads(run_checker(SPAN_CHECKS, ["summary"], [
         encoded(observations), bundle.read_bytes(), args.public.read_bytes(), receipt.read_bytes(),
     ]))
-
-
-def run(args):
-    with tempfile.TemporaryDirectory(prefix="norito-saniwa-") as directory:
-        work = Path(directory)
-        image = work / "library.dylib"
-        ofuda, core = snapshot_source(work / "source", args.ofuda, args.core)
-        shutil.copyfile(args.image, image)
-        core.write_bytes(core.read_bytes().removesuffix(b"\n"))
-        cert = json.loads(ofuda.read_bytes())
-        require(
-            cert["package"]["name"] == "norito"
-            and cert["package"]["kind"] == "lib"
-            and cert["core"] == digest("core", core.read_bytes())
-            and cert["summary"]["total"] == cert["summary"]["proved"]
-            and not cert["assumptions"]
-            and not any(cert["capabilities"].values()),
-            "requires the matching proved, capability-free Norito source certificate",
-        )
-        # Fresh source replay authenticates the claimed source closure and totality.
-        subprocess.run(
-            [args.kamotsu.resolve(), "--package", args.package.resolve(), "verify", ofuda, core, *args.review_flags],
-            cwd=ROOT,
-            check=True,
-            env=dict(os.environ, KAMOTSU_JOBS=os.getenv("KAMOTSU_JOBS", "10")),
-        )
-        bundle, result = native_evidence(
-            image, core, ofuda, work / "native", args.evidence if args.mode == "replay" else None,
-            guards=args.guards, widths=args.widths, loops=args.loops, padding=args.padding, tails=args.tails, spans=args.spans,
-            crc_step=args.crc_step,
-        )
-        if args.mode == "produce":
-            args.evidence.parent.mkdir(parents=True, exist_ok=True)
-            with tempfile.NamedTemporaryFile(dir=args.evidence.parent, delete=False) as tmp:
-                path = Path(tmp.name)
-                try:
-                    with bundle.open("rb") as src:
-                        shutil.copyfileobj(src, tmp)
-                    tmp.close()
-                    path.replace(args.evidence)
-                finally:
-                    path.unlink(missing_ok=True)
-        print(f"Accepted {len(result['entries'])} native A2 objects for {result['source_certificate']}")
 
 
 if __name__ == "__main__":
@@ -691,18 +583,5 @@ if __name__ == "__main__":
     if len(sys.argv) == 5 and sys.argv[1] == "--emit":
         print(json.dumps(portable_goals(sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]))))
         sys.exit(0)
-    p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("mode", choices=["produce", "replay"])
-    for key in ("image", "core", "ofuda", "evidence"):
-        p.add_argument("--" + key, type=Path, required=True)
-    families = p.add_mutually_exclusive_group()
-    families.add_argument("--crc-step", action="store_true", help="check the signed streaming CRC byte update")
-    families.add_argument("--spans", action="store_true", help="check the stateful field and byte writer callers")
-    families.add_argument("--tails", action="store_true", help="prove linked tail-call arguments and destinations against Core")
-    families.add_argument("--padding", action="store_true", help="prove the signed SHA padding helpers")
-    families.add_argument("--widths", action="store_true", help="prove full release width and frame alignment entries")
-    families.add_argument("--loops", action="store_true", help="prove the inlined release length-counter transitions and termination")
-    families.add_argument("--guards", action="store_true", help="check the release epilogue and fatal branch propositions")
-    p.add_argument("--kamotsu", type=Path, default=ROOT / "target/release/kamotsu")
-    p.add_argument("--package", type=Path, default=PACKAGE, help="source checkout whose Ofuda is replayed")
-    run(parse_source_verification(p))
+    # Compatibility with older invocations of the public release command.
+    os.execvp("sh", ["sh", str(HERE / "verify.sh"), *sys.argv[1:]])

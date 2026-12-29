@@ -24,7 +24,7 @@ proof, branch matrix or release manifest.
   merges the two inner exits with a fresh integer tag.
 * [Emission](CounterGoalEmit.lean) adds the prelude and the type
   declarations regenerated from Core to compute each goal identity.
-  The [driver](counter_goals.py) compares the resulting definitions,
+  The [Makoto driver](../../../native/s1_counter_proof) compares the resulting definitions,
   every syntax node, binders, carrier types, ordered statements,
   classes, IDs, digests, selectors and preparation flags against the
   archived production data. This includes every prior premise.
@@ -38,7 +38,7 @@ ordinal, the decoded certificate agrees with the generated selector
 and preparation. The replay refutes the supplied signed rows under all
 integer assignments of the recorded width. Only numeric matrices are
 external to this theorem. The driver computes them with
-[counter_matrices.py](counter_matrices.py) from the generated statement,
+[the independent Makoto reader](../../../native/s1_counter_matrix/src/reader.mkt) from the generated statement,
 class and selector before comparing all signed entries with the
 production observations.
 
@@ -70,7 +70,8 @@ only the newly generated goal texts are substituted.
 
 ## Reproduce
 
-Use the archive comparison from the repository root to recompute
+Set `KAMOTSU` to a compiler built from this checkout. Use the archive
+comparison from the repository root to recompute
 the dependencies, check all archived statements and proof sources
 and independently lower the signed matrices again. This command
 does not run Lean.
@@ -87,7 +88,7 @@ set -- --bundle "$e/qualification-sail-20261221/s1" \
   --aggregates "$e/qualification-concrete-20261222/core" \
   --recognized "$e/qualification-retry-20261221/recognized-release" \
   --counters "$e/qualification-concrete-20261222/core-counters"
-python3.12 -OBS formal/lean/audit/S1/counter_goals.py "$@" \
+bash formal/lean/audit/S1/counter_goals.sh "$@" \
   --archive "$e/qualification-closure-20261222/core-goals"
 ```
 
@@ -103,7 +104,7 @@ tree. The regenerated inventories for matrix replay are in
 
 ```sh
 work=$(mktemp -d)
-python3.12 -OBS formal/lean/audit/S1/counter_goals.py "$@" \
+bash formal/lean/audit/S1/counter_goals.sh "$@" \
   --jobs 2 --work "$work/replay"
 ```
 

@@ -1,0 +1,141 @@
+// The two release profiles share the restart reader. Snapshot recordings
+// always keep their original kind, including at a segment boundary.
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::json_members::add;
+use std::decimal::digits;
+use std::sha256::hex;
+use std::little_endian::load64;
+
+fn fail(message: &[u8]) -> Option<Vec<u8>> uses io
+    ensures result == None
+{
+    eprint_bytes(&message);
+    eprint_bytes(b"\n");
+    None
+}
+
+// Retain every taken sample verbatim. On fallthrough correct only the
+// three low kind bits, carrying the most recent branch across restarts.
+fn merge(sizes: &[u8], raw: &[u8], recent: bool, comparing: bool) -> Option<Vec<u8>> uses alloc,io {
+    if sizes.len()%8 != 0 { return fail(b"truncated stream lengths"); }
+    let mut merged: Vec<u8> = vec_new();
+    let space = vec_try_reserve(&mut merged,raw.len());
+    if !space { return None; }
+    let opening = if recent { 11u8 } else { 8u8 };
+    let mut last = opening;
+    let mut pos = 0usize;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..sizes.len()/8 {
+        if i >= sizes.len()/8 { return None; }
+        let start = 8*i;
+        if start > sizes.len() || sizes.len()-start < 8 { return None; }
+        let n = load64(&sizes,start) as usize;
+        if n == 0 || pos >= raw.len() || raw[pos] != opening {
+            if comparing { return fail(b"wrong process opening"); }
+            return fail(b"wrong restart byte");
+        }
+        if n > raw.len()-pos { return fail(b"truncated branch samples"); }
+        let end = pos+n;
+        let mut changed = 0u64;
+        for p in pos+1..end {
+            if p >= raw.len() { return None; }
+            let sample = raw[p];
+            let mut event = sample;
+            if recent && (sample & 8) == 0 {
+                let kind = last & 7;
+                let carry = if kind == 3 { 4u8 } else { kind };
+                event = (sample & 248) | carry;
+            }
+            if sample != event {
+                if changed == u64::MAX { return None; }
+                changed += 1;
+            }
+            let room = vec_try_reserve(&mut merged,1);
+            if !room { return None; }
+            vec_push(&mut merged,event);
+            last = event;
+        }
+        if i > 0 { put(&mut out,b","); }
+        number(&mut out,changed);
+        pos = end;
+    }
+    if pos != raw.len() { return fail(b"trailing branch samples"); }
+    put(&mut out,b"]\n");
+    let reset = [opening];
+    put(&mut out,&reset);
+    put(&mut out,&merged);
+    finish(out)
+}
+
+pub fn stitch(sizes: &[u8], raw: &[u8]) -> Option<Vec<u8>> {
+    if sizes.len()%8 != 0 { return fail(b"truncated stream lengths"); }
+    merge(&sizes,&raw,true,false)
+}
+
+fn count(out: &mut Vec<u8>, key: &[u8], value: u64) -> Option<()> uses alloc {
+    let text = digits(value)?;
+    add(&mut out,&key,&text,false)
+}
+
+pub fn aligned(sizes: &[u8], raw: &[u8], live: &[u8], recent: bool) -> Option<Vec<u8>> {
+    if sizes.len() == 0 { return fail(b"wrong process opening"); }
+    let merged = merge(&sizes,&raw,recent,true)?;
+    let cut = std::bytes::find(&merged,b"\n",0);
+    if cut >= merged.len() || live.len() == 0 || !equal(&merged[cut+1..merged.len()],&live) {
+        return fail(b"continuous and segmented branch samples disagree");
+    }
+    let mut counts = [0u64;5];
+    for i in 0usize..live.len() {
+        if i >= live.len() { return None; }
+        let kind = (live[i] & 7) as usize;
+        if kind >= 5 { return fail(b"unrecognized branch kind"); }
+        if counts[kind] == u64::MAX { return None; }
+        counts[kind] += 1;
+    }
+    let mut kinds: Vec<u8> = vec_new();
+    count(&mut kinds,b"DIRCALL",counts[0])?;
+    count(&mut kinds,b"DIR",counts[1])?;
+    count(&mut kinds,b"RET",counts[2])?;
+    count(&mut kinds,b"RESET",counts[3])?;
+    count(&mut kinds,b"UNKNOWN",counts[4])?;
+    let mut stats: Vec<u8> = vec_new();
+    let histogram = std::json_members::object(&kinds)?;
+    let live_hash = hex(&live);
+    let raw_hash = hex(&raw);
+    add(&mut stats,b"continuous_kind_samples",&histogram,false)?;
+    add(&mut stats,b"continuous_sha256",&live_hash,true)?;
+    add(&mut stats,b"segmented_sha256",&raw_hash,true)?;
+    count(&mut stats,b"continuous_samples",live.len() as u64)?;
+    count(&mut stats,b"segmented_samples",raw.len() as u64)?;
+    if sizes.len() < 8 || live.len() == 0 || cut >= merged.len() { return None; }
+    count(&mut stats,b"repeated_openings",(sizes.len()/8-1) as u64)?;
+    count(&mut stats,b"first",live[0] as u64)?;
+    count(&mut stats,b"last",live[live.len()-1] as u64)?;
+    add(&mut stats,b"changed_fallthroughs",&merged[0..cut],false)?;
+    std::json_members::object(&stats)
+}
+
+pub fn difference(prior: &[u8], current: &[u8]) -> Option<u64> {
+    if prior.len() != current.len() {
+        eprint_bytes(b"different branch flags\n");
+        return None;
+    }
+    let mut changed = 0u64;
+    for i in 0usize..prior.len() {
+        if i >= prior.len() || i >= current.len() { return None; }
+        if (prior[i] & 248) != (current[i] & 248) {
+            eprint_bytes(b"different branch flags\n");
+            return None;
+        }
+        if prior[i] != current[i] {
+            if changed == u64::MAX { return None; }
+            changed += 1;
+        }
+    }
+    Some(changed)
+}

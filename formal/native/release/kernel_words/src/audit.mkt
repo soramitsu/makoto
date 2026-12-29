@@ -1,0 +1,301 @@
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::size;
+use std::byte_pool::ordered;
+use std::byte_pool::locate;
+use std::byte_pool::entry;
+use std::byte_pool::intern;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::bytes::concat;
+use std::json::field;
+use std::json_value::string;
+use std::json_value::encoded;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_value::same;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_members::ordered_object;
+use std::sha256::hex;
+use std::source_text::words;
+use std::source_text::section;
+use std::source_text::unique;
+use std::source_text::replace_unique;
+use std::template::render_one;
+
+fn theorem_map() -> Option<Vec<u8>> uses alloc {
+    let mut data: Vec<u8> = vec_new();
+    add(&mut data,b"FrameWordRange",b"FrameWordRange.normal",true)?;
+    add(&mut data,b"HeaderStoreWordBits",b"HeaderStoreWordBits.assembled",true)?;
+    add(&mut data,b"HeaderWordStore",b"HeaderWordStore.normal",true)?;
+    add(&mut data,b"NativeOffset",b"Norito.Release.FramePrimitives.offsetCorrect",true)?;
+    add(&mut data,b"Utf8FullWord",b"Norito.Release.Utf8Pack.full",true)?;
+    ordered_object(&data)
+}
+
+pub fn replace(name: &[u8], original: &[u8], term: &[u8]) -> Option<Vec<u8>> {
+    if name.len() == 0 || original.len() == 0 || term.len() == 0 ||
+        equal(&name,b"HeaderWordStore") || equal(&name,b"FrameWordRange") { return None; }
+    let table = theorem_map()?;
+    let theorem = string(&table,field(&table,0,&name))?;
+    let dot = std::source_text::find_last(&theorem,b".");
+    if dot >= theorem.len() { return None; }
+    let head = render_one(b"theorem @0@ (",&theorem[dot+1..theorem.len()])?;
+    let prior = section(&original,&head,b":= by")?;
+    let new = section(&term,&head,b":= by")?;
+    let lhs = words(&prior)?;
+    let rhs = words(&new)?;
+    if !equal(&lhs,&rhs) { return None; }
+    let module = render_one(b"namespace @0@.Audit",&name)?;
+    let offset = find(&original,&module,0);
+    if !unique(&original,&module) || offset >= original.len() { return None; }
+    let permissive = render_one(b"checkCoreAxioms `@0@ true",&theorem)?;
+    let strict = render_one(b"checkCoreAxioms `@0@ false",&theorem)?;
+    let suffix = replace_unique(&original[offset..original.len()],&permissive,&strict)?;
+    let body = concat(&term,b"\n")?;
+    concat(&body,&suffix)
+}
+
+fn inventory(log: &[u8], theorem: &[u8]) -> Option<Pool> uses alloc {
+    let label = render_one(b"'@0@' depends on axioms:",&theorem)?;
+    if !unique(&log,&label) { return None; }
+    let text = section(&log,&label,b"]")?;
+    let closed = concat(&text,b"]")?;
+    let line = words(&closed)?;
+    let row = std::lean_reports::axiom_line(&line)?;
+    let mut names = pool();
+    for i in 0usize..row.dependencies.len() {
+        if i >= row.dependencies.len() { return None; }
+        let first = row.dependencies[i].start;
+        let last = row.dependencies[i].end;
+        if last <= first || last > line.len() { return None; }
+        let id = intern(&mut names,&line[first..last])?;
+    }
+    Some(names)
+}
+
+fn quote(out: &mut Writer, text: &[u8]) -> Option<()> uses alloc {
+    let s = std::json_string::encode(&text)?;
+    put(&mut out,&s);
+    Some(())
+}
+
+fn sorted(names: &Pool) -> Option<Vec<u8>> uses alloc {
+    let ids = ordered(&names)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..ids.len() {
+        if i >= ids.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        let name = entry(&names,ids[i])?;
+        quote(&mut out,&name)?;
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn check_axioms(report: &mut Vec<u8>, doc: &[u8], endpoint: &[u8], targets: &[u8]) -> Option<()> uses alloc {
+    let a = string(&doc,field(&doc,0,b"before_log"))?;
+    let b = string(&doc,field(&doc,0,b"after_log"))?;
+    let prior = inventory(&a,&endpoint)?;
+    let current = inventory(&b,&endpoint)?;
+    let mut remaining = pool();
+    let mut removed = pool();
+    for i in 0usize..size(&current) {
+        let name = entry(&current,i)?;
+        let known = locate(&prior,&name)?;
+        if !equal(&name,b"propext") && !equal(&name,b"Classical.choice") && !equal(&name,b"Quot.sound") {
+            let id = intern(&mut remaining,&name)?;
+        }
+    }
+    if size(&current) < 3 || size(&current)-3 != size(&remaining) { return None; }
+    for i in 0usize..size(&prior) {
+        let name = entry(&prior,i)?;
+        if locate(&current,&name) == None {
+            let id = intern(&mut removed,&name)?;
+        }
+    }
+    let goals = member_offsets(&targets,0)?;
+    if size(&removed) != 5 || goals.len() != size(&removed) { return None; }
+    for i in 0usize..goals.len() {
+        if i >= goals.len() { return None; }
+        let theorem = string(&targets,goals[i].value)?;
+        let prefix = concat(&theorem,b"._native.bv_decide.ax_")?;
+        let mut seen = false;
+        for j in 0usize..size(&removed) {
+            let name = entry(&removed,j)?;
+            if starts_with(&name,&prefix) {
+                if seen { return None; }
+                seen = true;
+            }
+        }
+        if !seen { return None; }
+    }
+    let dropped = sorted(&removed)?;
+    let left = sorted(&remaining)?;
+    add(&mut report,b"removed_axioms",&dropped,false)?;
+    add(&mut report,b"remaining_reflections",&left,false)?;
+    add(&mut report,b"standard_axioms",b"[\"Classical.choice\",\"Quot.sound\",\"propext\"]",false)
+}
+
+// Edge direction is imported module -> importer. Build this graph from
+// Lean's independent --deps observations, including unaffected vertices.
+struct Selection {
+    changed: Pool,
+    jobs: Vec<u8>,
+}
+
+fn recipe(name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if equal(&name,b"FrameWordRange") { return std::bytes::copy(b"frame_word_range_kernel"); }
+    if equal(&name,b"HeaderWordStore") { return std::bytes::copy(b"header_word_store_kernel"); }
+    if equal(&name,b"HeaderStoreWordBits") { return std::bytes::copy(b"header_collect_kernel"); }
+    if equal(&name,b"NativeOffset") { return std::bytes::copy(b"native_offset_kernel"); }
+    if equal(&name,b"Utf8FullWord") { return std::bytes::copy(b"utf8_fullword_kernel"); }
+    if equal(&name,b"WrittenPadded") || equal(&name,b"WrittenPlain") { return std::bytes::copy(b"refute"); }
+    std::bytes::copy(b"import")
+}
+
+fn schedule(doc: &[u8], entries: usize, targets: &[u8]) -> Option<Selection> uses alloc {
+    let modules = member_offsets(&doc,entries)?;
+    let graph = field(&doc,0,b"graph");
+    let rows = member_offsets(&doc,graph)?;
+    if rows.len() != modules.len() { return None; }
+    let mut names = pool();
+    for i in 0usize..modules.len() {
+        if i >= modules.len() || i >= rows.len() { return None; }
+        let name = string(&doc,modules[i].key)?;
+        let label = string(&doc,rows[i].key)?;
+        let id = intern(&mut names,&name)?;
+        if !equal(&name,&label) || !std::lean_tokens::identifier(&name,true) || id != i {
+            return None;
+        }
+    }
+    let mut edges: Vec<[usize;2]> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let imports = array_offsets(&doc,rows[i].value)?;
+        for j in 0usize..imports.len() {
+            if j >= imports.len() { return None; }
+            let name = string(&doc,imports[j])?;
+            let dep = locate(&names,&name)?;
+            let room = vec_try_reserve(&mut edges,1);
+            if !room { return None; }
+            vec_push(&mut edges,[dep,i]);
+        }
+    }
+    let roots = member_offsets(&targets,0)?;
+    let mut ids: Vec<usize> = vec_new();
+    for i in 0usize..roots.len() {
+        if i >= roots.len() { return None; }
+        let name = string(&targets,roots[i].key)?;
+        let root = locate(&names,&name)?;
+        let ok = vec_try_reserve(&mut ids,1);
+        if !ok { return None; }
+        vec_push(&mut ids,root);
+    }
+    let affected = std::graph::preorder(modules.len(),&edges,&ids)?;
+    let order = std::graph::topological(modules.len(),&edges)?;
+    let mut changed = pool();
+    for i in 0usize..affected.len() {
+        if i >= affected.len() { return None; }
+        let name = entry(&names,affected[i])?;
+        let id = intern(&mut changed,&name)?;
+    }
+    let endpoint = locate(&changed,b"PreparedCrcMachine")?;
+    let mut jobs = writer();
+    put(&mut jobs,b"[");
+    let mut first = true;
+    for i in 0usize..order.len() {
+        if i >= order.len() { return None; }
+        let name = entry(&names,order[i])?;
+        if locate(&changed,&name) != None {
+            let kind = recipe(&name)?;
+            if !first { put(&mut jobs,b","); }
+            first = false;
+            put(&mut jobs,b"[");
+            quote(&mut jobs,&name)?;
+            put(&mut jobs,b",");
+            quote(&mut jobs,&kind)?;
+            put(&mut jobs,b"]");
+        }
+    }
+    put(&mut jobs,b"]");
+    Some(Selection { changed:changed, jobs:finish(jobs)? })
+}
+
+fn compare(doc: &[u8], before: usize, after: usize, targets: &[u8], changed: &Pool) -> Option<()> uses alloc {
+    let a = member_offsets(&doc,before)?;
+    let b = member_offsets(&doc,after)?;
+    if a.len() != b.len() { return None; }
+    let refutations = field(&doc,0,b"refutations");
+    let certs = member_offsets(&doc,refutations)?;
+    if certs.len() != 2 { return None; }
+    for i in 0usize..a.len() {
+        if i >= a.len() || i >= b.len() { return None; }
+        let name = string(&doc,a[i].key)?;
+        let current = string(&doc,b[i].key)?;
+        if !equal(&name,&current) { return None; }
+        if field(&targets,0,&name) >= targets.len() {
+            let old_src = field(&doc,a[i].value,b"source_sha256");
+            let new_src = field(&doc,b[i].value,b"source_sha256");
+            if !same(&doc,old_src,new_src) { return None; }
+            if locate(&changed,&name) == None && !same(&doc,a[i].value,b[i].value) { return None; }
+            if equal(&name,b"WrittenPadded") || equal(&name,b"WrittenPlain") {
+                let cert = field(&doc,refutations,&name);
+                if !same(&doc,field(&doc,cert,b"source"),new_src) { return None; }
+            }
+        }
+    }
+    Some(())
+}
+
+pub fn qualify(data: &[u8], image: &[u8], phase: u8) -> Option<Vec<u8>> {
+    if data.len() == 0 || image.len() == 0 { return None; }
+    let doc = std::json_order::sorted_utf8(&data)?;
+    let pins = field(&doc,0,b"pins");
+    let receipt = field(&doc,0,b"receipt");
+    let signed = field(&doc,receipt,b"signed");
+    let image_hash = hex(&image);
+    let expected = string(&doc,field(&doc,pins,b"image"))?;
+    if !equal(&image_hash,&expected) ||
+        !same(&doc,field(&doc,pins,b"image"),field(&doc,receipt,b"image_sha256")) ||
+        !same(&doc,field(&doc,pins,b"core"),field(&doc,signed,b"signed_core_sha256")) ||
+        !same(&doc,field(&doc,pins,b"certificate"),field(&doc,signed,b"ofuda")) { return None; }
+    if phase == 0 { return std::bytes::copy(b"ok"); }
+    if phase > 2 { return None; }
+    let before = field(&doc,0,b"objects");
+    let objects = encoded(&doc,before)?;
+    let closure = hex(&objects);
+    if !equal(&closure,b"1138788db1036b7b23bbaab55c7724a5424e48b6cf760481bff774cc2db32e05") ||
+        !same(&doc,before,field(&doc,receipt,b"compiled_modules")) { return None; }
+    let endpoint = b"Norito.Release.PreparedCrcMachine.fromInput";
+    let targets = theorem_map()?;
+    let plan = schedule(&doc,before,&targets)?;
+    let mut data: Vec<u8> = vec_new();
+    if phase == 1 {
+        let inspect = render_one(b"import PreparedCrcMachine\n#print axioms @0@\n",&endpoint)?;
+        add(&mut data,b"inspect",&inspect,true)?;
+        add(&mut data,b"jobs",&plan.jobs,false)?;
+        return ordered_object(&data);
+    }
+    let after = field(&doc,0,b"after");
+    compare(&doc,before,after,&targets,&plan.changed)?;
+    check_axioms(&mut data,&doc,&endpoint,&targets)?;
+    let names = sorted(&plan.changed)?;
+    add(&mut data,b"theorem",&endpoint,true)?;
+    add(&mut data,b"image_sha256",&image_hash,true)?;
+    add_value(&mut data,b"signed",&doc,signed)?;
+    add(&mut data,b"original_closure",&closure,true)?;
+    add_value(&mut data,b"compiled_modules",&doc,after)?;
+    add(&mut data,b"rebuilt_modules",&names,false)?;
+    add_value(&mut data,b"proof_directory",&doc,field(&doc,0,b"directory"))?;
+    add(&mut data,b"replaced",&targets,false)?;
+    add_value(&mut data,b"checked_refutations",&doc,field(&doc,0,b"refutations"))?;
+    ordered_object(&data)
+}

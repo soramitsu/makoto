@@ -1,3 +1,4 @@
+mod audit;
 use std::little_endian::store32;
 use std::source_text::replace_all;
 use std::sha256::hex;
@@ -301,19 +302,126 @@ fn verify_axioms(out: &mut Buffer, header: bool, log: &[u8]) -> Option<bool>
     put(&mut out, b"ok\n");
     Some(true)
 }
+fn packed(data: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if data.len() < 2 || data[0] != 123 || data[data.len()-1] != 125 { return None; }
+    std::bytes::copy(&data[1..data.len()-1])
+}
+
+fn hash_value(doc: &[u8], row: usize, name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let h = text(&doc,field(&doc,row,&name))?;
+    if h.len() != 64 { return None; }
+    for i in 0usize..h.len() {
+        if i >= h.len() || !((h[i] >= 48 && h[i] <= 57) || (h[i] >= 97 && h[i] <= 102)) { return None; }
+    }
+    Some(h)
+}
+
+fn emit_word(header: bool, data: &[u8], source: &[u8], code: &[u8], object: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if !pinned(header,&source) || object.len() == 0 { return None; }
+    let instruction = store_site(&code)?;
+    let doc = std::json_order::sorted_utf8(&data)?;
+    let base = std::json_value::encoded(&doc,field(&doc,0,b"binding"))?;
+    let mut report = packed(&base)?;
+    let modules = field(&doc,0,b"modules");
+    let changed = std::json_value::encoded(&doc,field(&doc,0,b"mutation"))?;
+    let mut mutation = packed(&changed)?;
+    let archive_hash = hex(&source);
+    let words_hash = hex(&code);
+    let object_hash = hex(&object);
+    std::json_members::add(&mut report,b"archived_source_sha256",&archive_hash,true)?;
+    std::json_members::add(&mut report,b"word_function_sha256",&words_hash,true)?;
+    std::json_members::add(&mut report,b"olean_sha256",&object_hash,true)?;
+    let code_name = if header { std::bytes::copy(b"HeaderWordStore")? } else { std::bytes::copy(b"FrameWordRange")? };
+    let src = hash_value(&doc,modules,&code_name)?;
+    let intf = std::bytes::concat(&code_name,b"Interface")?;
+    let compared = hash_value(&doc,modules,&intf)?;
+    let bad = std::bytes::concat(b"Changed",&code_name)?;
+    let diagnostic = hash_value(&doc,modules,&bad)?;
+    let bounds = std::bytes::concat(&code_name,b"Boundaries")?;
+    let tests = hash_value(&doc,modules,&bounds)?;
+    std::json_members::add(&mut report,b"source_sha256",&src,true)?;
+    std::json_members::add(&mut report,b"interface_comparison_sha256",&compared,true)?;
+    std::json_members::add(&mut mutation,b"counterexample_source_sha256",&diagnostic,true)?;
+    let edit = std::json_members::ordered_object(&mutation)?;
+    std::json_members::add(&mut report,b"mutation",&edit,false)?;
+    if header {
+        let reference = hash_value(&doc,modules,b"ArchivedHeaderWordStore")?;
+        std::json_members::add(&mut report,b"archived_module_comparison_sha256",&reference,true)?;
+        std::json_members::add(&mut report,b"boundaries_sha256",&tests,true)?;
+    } else {
+        std::json_members::add(&mut report,b"boundary_source_sha256",&tests,true)?;
+    }
+    std::json_members::ordered_object(&report)
+}
+
 fn dispatch(out: &mut Buffer) -> Option<bool>
     uses io, env, fs, alloc
 {
     let mut cmd = [0u8; 16];
-    let mut mode = [0u8; 16];
+    let mut mode = [0u8; 4096];
     let count = os_arg(1, &mut cmd);
     let n = os_arg(2, &mut mode);
     if n <= 0 || count <= 0 {
         return None;
     }
+    let plan = equal(&cmd[0..count as usize],b"plan");
+    let complete = equal(&cmd[0..count as usize],b"complete");
+    let identity = equal(&cmd[0..count as usize],b"identity");
+    if identity || plan || complete {
+        let mut tail = [0u8;1];
+        let last = os_arg(4,&mut tail);
+        if last != -2 { return None; }
+        let data = input(2)?;
+        let image = input(3)?;
+        let phase = if identity { 0u8 } else if plan { 1u8 } else { 2u8 };
+        let output = audit::qualify(&data,&image,phase)?;
+        put(&mut out,&output);
+        return Some(true);
+    }
+    if equal(&cmd[0..count as usize],b"rewrite") {
+        let mut tail = [0u8;1];
+        let last = os_arg(5,&mut tail);
+        if last != -2 { return None; }
+        let original = input(3)?;
+        let term = input(4)?;
+        let name = std::bytes::copy(&mode[0..n as usize])?;
+        if equal(&name,b"FrameWordRange") || equal(&name,b"HeaderWordStore") {
+            replacement(&mut out,equal(&name,b"HeaderWordStore"),&original,&term)?;
+        } else if term.len() == 0 {
+            put(&mut out,&original);
+        } else {
+            let output = audit::replace(&name,&original,&term)?;
+            put(&mut out,&output);
+        }
+        if find(&out.data,b"  bv_decide ",0) < out.data.len() { return None; }
+        return Some(true);
+    }
     let header = equal(&mode[0..n as usize], b"header");
     if !header && !equal(&mode[0..n as usize], b"frame") {
         return None;
+    }
+    if equal(&cmd[0..count as usize],b"report") {
+        let mut tail = [0u8;1];
+        let last = os_arg(7,&mut tail);
+        if last != -2 { return None; }
+        let data = input(3)?;
+        let source = input(4)?;
+        let code = input(5)?;
+        let object = input(6)?;
+        let record = emit_word(header,&data,&source,&code,&object)?;
+        put(&mut out,&record);
+        return Some(true);
+    }
+    if equal(&cmd[0..count as usize],b"project") {
+        let mut tail = [0u8;1];
+        let last = os_arg(6,&mut tail);
+        if last != -2 { return None; }
+        let source = input(3)?;
+        let projection = input(4)?;
+        if !equal(&source,&projection) { return None; }
+        let template = input(5)?;
+        replacement(&mut out,header,&source,&template)?;
+        return Some(true);
     }
     let gate = equal(&cmd[0..count as usize], b"bind");
     let patch = equal(&cmd[0..count as usize], b"mutate");

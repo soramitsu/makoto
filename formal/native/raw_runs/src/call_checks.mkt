@@ -1,0 +1,143 @@
+use std::bytes::copy;
+use std::byte_fields::contains_word;
+use std::byte_fields::line;
+use std::byte_fields::word;
+use std::byte_pool::pool;
+use std::byte_pool::ordered;
+use std::byte_pool::entry;
+use std::byte_pool::intern;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::decimal::canonical_u64;
+use std::frequency::Entry;
+use std::frequency::frequency;
+use std::frequency::record;
+use std::template::captures;
+
+fn observed(text: &[u8], name: &[u8]) -> Option<bool> uses alloc {
+    if !starts_with(&text,&name) || name.len() >= text.len() { return None; }
+    let tail = copy(&text[name.len()..text.len()])?;
+    // A changed index can also change function acceptance. Continue to
+    // the row-level diagnostic, which must independently match this case.
+    if starts_with(&tail,b" function ") { return Some(false); }
+    if equal(&tail,b" has another record") { return Some(true); }
+    if starts_with(&tail,b" Ukehi emits ") { return Some(find(&tail,b", Lean needs ",0) < tail.len()); }
+    let fields = captures(&tail,b" group @0@ row @1@: Rust @2@, Lean @3@")?;
+    if fields.len() != 4 { return None; }
+    let group = canonical_u64(&fields[0])?;
+    let row = canonical_u64(&fields[1])?;
+    Some(true)
+}
+
+pub fn record_failure(log: &[u8], label: &[u8], case_name: &[u8]) -> Option<Vec<u8>> {
+    if log.len() == 0 || label.len() == 0 || case_name.len() == 0 { return None; }
+    let prefix = concat(b"case_",&case_name)?;
+    let name = concat(&prefix,b".accepted")?;
+    let mut pos = 0usize;
+    while pos < log.len() decreases log.len()-pos {
+        let span = line(&log,pos)?;
+        let start = find(&log[span.start..span.end],&name,0);
+        if start < span.end-span.start {
+            let index = span.start+start;
+            if observed(&log[index..span.end],&name)? {
+                let mut out = writer();
+                put(&mut out,b"Comparison rejected ");
+                put(&mut out,&label);
+                put(&mut out,b": ");
+                put(&mut out,&log[index..span.end]);
+                put(&mut out,b"\n");
+                return finish(out);
+            }
+        }
+        pos = span.next;
+    }
+    None
+}
+
+fn function(text: &[u8], names: &[u8], found: &mut Vec<Entry>) -> Option<()> uses alloc {
+    let fields = captures(&text,b"case_@0@.accepted function @1@ accepted by Rust only: ")?;
+    if fields.len() != 2 { return None; }
+    let number_id = canonical_u64(&fields[1])?;
+    if !contains_word(&names,&fields[0]) { return None; }
+    record(&mut found,&fields[0])?;
+    Some(())
+}
+
+fn invalid_group(text: &[u8]) -> Option<bool> uses alloc {
+    let fields = captures(&text,b"@0@.accepted group @1@ accepted by Rust: @2@ returns @3@ faults @4@ limits @5@ invalid @6@ unmet @7@ internal")?;
+    if fields.len() != 8 { return None; }
+    let amount = canonical_u64(&fields[5])?;
+    for i in 1usize..8usize {
+        if i >= fields.len() { return None; }
+        let n = canonical_u64(&fields[i])?;
+    }
+    Some(amount > 0)
+}
+
+pub fn validator_failure(log: &[u8], label: &[u8], cases: &[u8]) -> Option<Vec<u8>> {
+    if log.len() == 0 || label.len() == 0 || cases.len() == 0 { return None; }
+    let mut found: Vec<Entry> = vec_new();
+    let mut identities: Vec<Entry> = vec_new();
+    let mut broken = pool();
+    let mut invalid: Vec<usize> = vec_new();
+    let mut pos = 0usize;
+    let mut complete = false;
+    while pos < log.len() decreases log.len()-pos {
+        let row = line(&log,pos)?;
+        let text = copy(&log[row.start..row.end])?;
+        if complete { return None; }
+        if equal(&text,b"Finished.") {
+            complete = true;
+        } else if find(&text,b" only",0) < text.len() {
+            function(&text,&cases,&mut found)?;
+            let count = record(&mut identities,&text)?;
+            if count != 1 { return None; }
+        } else if find(&text,b" by Rust",0) < text.len() {
+            if invalid_group(&text)? {
+                let stop = find(&text,b".accepted",0);
+                if stop >= text.len() { return None; }
+                let id = intern(&mut broken,&text[0..stop])?;
+                let room = vec_try_reserve(&mut invalid,1);
+                if !room { return None; }
+                vec_push(&mut invalid,id);
+            }
+        }
+        pos = row.next;
+    }
+    if !complete || invalid.len() == 0 { return None; }
+    let mut p = 0usize;
+    while p < cases.len() decreases cases.len()-p {
+        let key = word(&cases,p)?;
+        if frequency(&found,&cases[key.start..key.end]) == 0 { return None; }
+        p = key.next;
+    }
+    let mut out = writer();
+    put(&mut out,b"Changed validator ");
+    put(&mut out,&label);
+    put(&mut out,b": Rust alone accepts ");
+    number(&mut out,identities.len() as u64);
+    put(&mut out,b" functions. Ill-formed runs in ");
+    let order = ordered(&broken)?;
+    let mut first = true;
+    for i in 0usize..order.len() {
+        if i >= order.len() { return None; }
+        let id = order[i];
+        let key = entry(&broken,id)?;
+        for j in 0usize..invalid.len() {
+            if j >= invalid.len() { return None; }
+            if invalid[j] == id {
+                if !first { put(&mut out,b", "); }
+                put(&mut out,&key);
+                first = false;
+            }
+        }
+    }
+    put(&mut out,b".\n");
+    finish(out)
+}

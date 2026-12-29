@@ -1,0 +1,41 @@
+import Lean
+import CoreVCNativeControls
+import CoreVCNativeIdentityControls
+import CoreVCNativeIdentified
+open Lean
+run_cmd do
+  let env := (← getEnv).setExporting false
+  let allowed := #[`propext, `Quot.sound, `Classical.choice]
+  let mut checked : Array Name := #[]
+  for mod in #[`CoreVCNativeLower, `CoreVCNativeJobs, `CoreVCNativeVerifier, `CoreVCNativeBytes, `CoreVCNativeReader, `CoreVCNativeControls, `CoreVCNativePacket, `CoreVCNativeAuto, `CoreVCNativeOutcomes, `CoreVCNativeAutomatic, `CoreVCNativeLedger, `CoreVCNativePublished, `CoreVCNativePackaging, `CoreVCNativeRelease, `CoreVCNativeSHA, `CoreVCNativeIdentity, `CoreVCNativeIdentityControls, `CoreVCNativeIdentified] do
+    let some i := env.getModuleIdx? mod | throwError "missing module {mod}"
+    let some data := env.header.moduleData[i]? | throwError "missing declarations for {mod}"
+    let before := checked.size
+    for decl in data.constants do
+      match decl with
+      | .axiomInfo a => throwError "unexpected assumption {a.name} in {mod}"
+      | .thmInfo t =>
+        for dep in ← collectAxioms t.name do
+          unless allowed.contains dep do throwError "{t.name} depends on {dep}"
+        checked := checked.push t.name
+      | _ => pure ()
+    if checked.size == before then throwError "no theorems in {mod}"
+  for key in #[`Makoto.S1.CoreVC.Native.Verify.checked,
+               `Makoto.S1.CoreVC.Native.Example.Verified.accepts_packet,
+               `Makoto.S1.CoreVC.Native.Example.Verified.correct,
+               `Makoto.S1.CoreVC.Native.Auto.total,
+               `Makoto.S1.CoreVC.Native.Published.sound,
+               `Makoto.S1.CoreVC.Native.Published.file_order,
+               `Makoto.S1.CoreVC.Native.Identity.sound,
+               `Makoto.S1.CoreVC.Native.Identity.evidence,
+               `Makoto.S1.CoreVC.Native.Identity.total,
+               `Makoto.S1.CoreVC.Native.Identity.goal_at,
+               `Makoto.S1.CoreVC.Native.Identity.wrong_core,
+               `Makoto.S1.CoreVC.Native.Identity.wrong_file,
+               `Makoto.S1.CoreVC.Native.Identity.wrong_prelude,
+               `Makoto.S1.CoreVC.Native.Example.Verified.original_text,
+               `Makoto.S1.CoreVC.Native.Example.Verified.ordered_base,
+               `Makoto.S1.CoreVC.Native.Example.Verified.authenticated,
+               `Makoto.S1.CoreVC.Native.Example.Verified.authenticated_correct] do
+    unless checked.contains key do throwError "missing conclusion {key}"
+  logInfo m!"Audited {checked.size} theorem declarations."

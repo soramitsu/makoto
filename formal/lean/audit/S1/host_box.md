@@ -45,8 +45,8 @@ interleavings. The following extension handles vector reservations.
 
 Use Lean 4.30.0, a built `target/release/makotoc`, and trusted matching
 objects. Set `S1_CACHE` to the output directory of a successful
-[data_package.py](data_package.md) replay and `HOST_CACHE` to the
-`proof` subdirectory of [windows_host.py](windows_host.py)'s work tree.
+[data_package.sh](data_package.md) replay and `HOST_CACHE` to the
+`proof` subdirectory of [windows_host.sh](windows_host.sh)'s work tree.
 Run from the repository root.
 
 ~~~sh

@@ -1,0 +1,462 @@
+use std::little_endian::load64;
+use std::byte_writer::length;
+use std::byte_fields::word;
+use std::decimal::parse_u64;
+use std::source_text::replace_unique;
+use std::source_text::replace_exact;
+use std::utf8::valid;
+use std::sha256::hex;
+use std::byte_fields::column;
+use std::byte_writer::finish;
+use std::byte_writer::hex_bytes;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::writer;
+use std::byte_writer::Writer;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::json_value::array_offsets;
+use std::json_value::boolean;
+use std::json_value::signed;
+use std::json_value::string;
+use std::json_value::unsigned;
+
+fn fail(message: &[u8]) -> Option<Vec<u8>> uses io
+    ensures result == None
+{
+    eprint_bytes(&message);
+    eprint_bytes(b"\n");
+    None
+}
+
+// Each replacement is local to a pinned source or to the uniquely
+// identified byte primitives in the already authenticated runtime.
+fn hook(text: &[u8], marker: &[u8], replacement: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    match replace_unique(&text,&marker,&replacement) {
+        Some(text_out) => Some(text_out),
+        None => {
+            eprint_bytes(b"unexpected observer source: ");
+            fail(&marker)
+        },
+    }
+}
+
+fn control(text: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    hook(&text,b"hook",b"never")
+}
+
+fn segmented(runtime: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let digest = hex(&runtime);
+    if !equal(&digest,b"ecdfcbfcf674f5c85af4b16e08beb9764af8e1304876e9c958def296ed7bd73c") {
+        return fail(b"changed Sail runtime");
+    }
+    let reads = replace_unique(&runtime,b"uint64_t read_mem(uint64_t address)\n{",
+        b"uint64_t read_mem(uint64_t address)\n{\n  extern void trace_access(uint64_t, bool);\n  trace_access(address, false);")?;
+    replace_unique(&reads,b"void write_mem(uint64_t address, uint64_t byte)\n{",
+        b"void write_mem(uint64_t address, uint64_t byte)\n{\n  extern void trace_access(uint64_t, bool);\n  trace_access(address, true);")
+}
+
+fn adapter(text: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let a = hook(&text,b"#include <string.h>",
+        b"#include <string.h>\n#include \"sail_heap.h\"\n#include \"step_stream.h\"")?;
+    let b = replace_exact(&a,b"*z_Z.data[r].bits",b"step_vector(r)",3)?;
+    let c = hook(&b,b"    boot();",b"    sail_heap_install();\n    boot();")?;
+    let d = hook(&c,b"    initialize();",b"    initialize();\n    sail_heap_open();\n    step_open();")?;
+    let e = hook(&d,b"        zstep_model(UNIT);",
+        b"        step_start();\n        zstep_model(UNIT);\n        sail_heap_step();\n        step_save();")?;
+    hook(&e,b"    model_fini();",b"    step_close();\n    sail_heap_close();\n    model_fini();")
+}
+
+fn observed(runtime: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    if !valid(&runtime) || find(&runtime,b"\x00",0) != runtime.len() {
+        return fail(b"invalid observer runtime");
+    }
+    let a = hook(&runtime,b"void write_mem(uint64_t address, uint64_t byte)",
+        b"extern uint64_t step_byte(uint64_t, uint64_t, bool);\nvoid write_mem(uint64_t address, uint64_t byte)")?;
+    let b = hook(&a,b"  trace_access(address, true);",
+        b"  trace_access(address, true);\n  step_byte(address, byte, true);")?;
+    let c = hook(&b,b"return (uint64_t) current->mem[offset];",
+        b"return step_byte(address, current->mem[offset], false);")?;
+    hook(&c,b"return 0x00;\n}\n\nunit write_tag_bool",
+        b"return step_byte(address, 0, false);\n}\n\nunit write_tag_bool")
+}
+
+// The caller has no proposed checkpoint input. Finish both texts before
+// publishing either one, with one NUL separator outside both C sources.
+fn instrument(header: &[u8], model: &[u8], trace: &[u8], runtime: &[u8])
+    -> Option<Vec<u8>> uses alloc,io {
+    let a = hex(&header);
+    let b = hex(&model);
+    let c = hex(&trace);
+    if !equal(&a,b"69c30023f42df30ea2dc4464d68ebbaa06281aef2200915b40776f07cf031dae") {
+        return fail(b"changed observer vector_continuous.h");
+    }
+    if !equal(&b,b"c50ff8af5cc1263b7157d8cb05e4157419c914093966e54917d9c92a59619ba8") {
+        return fail(b"changed observer vector_sail.c");
+    }
+    if !equal(&c,b"d62369f2f4740f281a79bece878ebcb6db4e9b9aa2b2ecc2bab92492f5d07ba3") {
+        return fail(b"changed observer vector_trace.h");
+    }
+    let driver = adapter(&header)?;
+    let bytes = observed(&runtime)?;
+    let mut out = writer();
+    put(&mut out,&driver);
+    put(&mut out,b"\x00");
+    put(&mut out,&bytes);
+    finish(out)
+}
+
+// Only the first 4,992 state bytes participate. Reconstruct all packet
+// boundaries from the untrusted count and the independent PC file size.
+fn history() -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let mut data = writer();
+    for i in 0usize..33 {
+        if i >= 33 { return None; }
+        let state = read_argument(2+2*i,4000000)?;
+        let pc = read_argument(3+2*i,8000000)?;
+        if state.len() < 4992 || pc.len() == 0 || pc.len()%4 != 0 ||
+            load64(&state,8) != (pc.len()/4) as u64 {
+            return fail(b"invalid replay boundary");
+        }
+        put(&mut data,&state[8..16]);
+        put(&mut data,&pc);
+        put(&mut data,&state[16..4992]);
+        if length(&data)? > 80444388 { return fail(b"wrong history size"); }
+    }
+    if length(&data)? != 80444388 { return fail(b"wrong history size"); }
+    finish(data)
+}
+
+// The independent executable prints PC, reads, writes, table bytes,
+// changed slots and input bytes. It must consume the entire stream.
+fn totals(text: &[u8], size: u64) -> Option<u64> uses alloc {
+    let mut start = 0usize;
+    let mut row = [0u64;6];
+    for i in 0usize..6 {
+        if i >= 6 { return None; }
+        let field = word(&text,start)?;
+        row[i] = parse_u64(&text[field.start..field.end])?;
+        start = field.end;
+    }
+    match word(&text,start) { Some(_) => { return None; }, None => {}, }
+    if row[0] != 13958643712 || row[1] != 50923864 || row[2] != 418392 ||
+       row[3] != 217952040 || row[4] == 0 || row[4] > 1946787963 || row[5] != size {
+        return None;
+    }
+    Some(row[4])
+}
+
+fn publication() -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let text = read_argument(2,4096)?;
+    let bytes = read_argument(3,64)?;
+    let size = parse_u64(&bytes)?;
+    let changes = match totals(&text,size) {
+        Some(n) => n,
+        None => { return fail(b"wrong step totals"); },
+    };
+    let data = read_argument(4,96)?;
+    let expected = read_argument(5,4096)?;
+    let mut encoded = writer();
+    hex_bytes(&mut encoded,&data,false);
+    let actual = finish(encoded)?;
+    if data.len() != 96 || !equal(&actual,&expected) { return fail(b"wrong publication"); }
+    let schedule = read_argument(6,80444388)?;
+    if schedule.len() != 80444388 { return fail(b"wrong history size"); }
+    let hash = hex(&schedule);
+    let mut out = writer();
+    put(&mut out,b"{\"steps\":20069979,\"pc\":13958643712,\"fetches\":80279916,\"reads\":50923864,");
+    put(&mut out,b"\"writes\":418392,\"table_bytes\":217952040,\"changed_slots\":");
+    number(&mut out,changes);
+    put(&mut out,b",\"result\":\"");
+    put(&mut out,&actual);
+    put(&mut out,b"\",\"schedule_sha256\":\"");
+    put(&mut out,&hash);
+    put(&mut out,b"\",\"instruction_bytes\":");
+    number(&mut out,size);
+    put(&mut out,b"}");
+    finish(out)
+}
+
+// Each trial keeps all bytes before a complete instruction and changes
+// just that instruction. A truncation at the very end needs no write.
+struct Trial { kind: usize, index: usize, limit: usize, offset: usize, value: u8 }
+struct Plan { rows: Vec<Trial>, seen: [bool;20], invalid: bool }
+
+fn remember(plan: &mut Plan, kind: usize, index: usize, limit: usize, offset: usize, value: u8) -> Option<()> uses alloc {
+    if kind >= 20 || offset > limit { return None; }
+    if plan.seen[kind] { return Some(()); }
+    let ready = vec_try_reserve(&mut plan.rows,1);
+    if !ready { return None; }
+    vec_push(&mut plan.rows,Trial { kind: kind, index: index, limit: limit, offset: offset, value: value });
+    plan.seen[kind] = true;
+    Some(())
+}
+
+fn change(plan: &mut Plan, raw: &[u8], kind: usize, index: usize, limit: usize, offset: usize) -> Option<()> uses alloc {
+    if kind >= 20 { return None; }
+    if plan.seen[kind] { return Some(()); }
+    if offset >= limit || offset >= raw.len() { plan.invalid = true; return Some(()); }
+    let value = raw[offset] ^ 1u8;
+    remember(&mut plan,kind,index,limit,offset,value)
+}
+
+fn records(raw: &[u8], plan: &mut Plan) -> Option<usize> uses alloc {
+    if raw.len() > 65536 { return None; }
+    let mut index = 0usize;
+    let mut p = 0usize;
+    while p < raw.len() decreases raw.len()-p {
+        if p > 65536 || raw.len()-p < 16 { return Some(index); }
+        let first = p+16+(raw[p+12] as usize);
+        let data = raw[p+13] as usize;
+        let registers = first+9*data;
+        let count = raw[p+15] as usize;
+        let end = registers+9*count;
+        if end > raw.len() { return Some(index); }
+        if index == 0 {
+            let offsets = [0usize,8,16,24,29];
+            for i in 0usize..5 {
+                change(&mut plan,&raw,i,index,end,offsets[i])?;
+            }
+        }
+        if data > 0 {
+            let base = if raw[p+14] == 0 { 5usize } else { 10usize };
+            change(&mut plan,&raw,base,index,end,first+8)?;
+            change(&mut plan,&raw,base+1,index,end,first)?;
+            change(&mut plan,&raw,base+2,index,end,p+14)?;
+            change(&mut plan,&raw,base+3,index,end,p+28)?;
+            change(&mut plan,&raw,base+4,index,end,first-1)?;
+        }
+        if count >= 2 && !plan.seen[15] {
+            if registers >= raw.len() || end < 9 || raw[p+15] == 0 { return None; }
+            remember(&mut plan,15,index,end,registers+9,raw[registers])?;
+            remember(&mut plan,16,index,end-9,p+15,raw[p+15]-1)?;
+            remember(&mut plan,17,index,end-1,end-1,0)?;
+        }
+        for j in 0usize..count {
+            if j >= 255 { return None; }
+            let pos = registers+9*j;
+            if pos >= raw.len() { return None; }
+            let slot = raw[pos];
+            if slot == 32 { change(&mut plan,&raw,18,index,end,pos+8)?; }
+            if slot >= 34 && slot%2 == 0 { change(&mut plan,&raw,19,index,end,pos+8)?; }
+        }
+        if end <= p || end > raw.len() || index >= 65536 { return None; }
+        p = end;
+        index += 1;
+    }
+    Some(index)
+}
+
+fn label(kind: usize) -> Option<Vec<u8>> uses alloc {
+    let names = b"next|word|root|fetch|register|read|read_address|read_direction|read_walk|read_order|write|write_address|write_direction|write_walk|write_order|duplicate|omitted|short|flags|high";
+    let span = column(&names,kind,124)?;
+    copy(&names[span.start..span.end])
+}
+
+fn reason(kind: usize) -> Option<Vec<u8>> uses alloc {
+    if kind == 0 { return copy(b"next PC"); }
+    if kind == 1 { return copy(b"fetched word"); }
+    if kind == 17 { return copy(b"bad record bounds"); }
+    if kind == 4 || kind >= 15 { return copy(b"register delta"); }
+    copy(b"byte events")
+}
+
+fn damaged(raw: &[u8], rows: &[Trial]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = label(rows[i].kind)?;
+        let message = reason(rows[i].kind)?;
+        put(&mut out,&name);
+        put(&mut out,b"\t");
+        number(&mut out,rows[i].index as u64);
+        put(&mut out,b"\t");
+        put(&mut out,&message);
+        put(&mut out,b"\t");
+        let end = rows[i].limit;
+        if end > raw.len() { return None; }
+        let mut bytes = copy(&raw[0..end])?;
+        let offset = rows[i].offset;
+        if offset < bytes.len() { bytes[offset] = rows[i].value; }
+        hex_bytes(&mut out,&bytes,false);
+        put(&mut out,b"\n");
+    }
+    finish(out)
+}
+
+fn refused(doc: &[u8], pos: usize, index: usize, message: &[u8]) -> Option<bool> uses alloc {
+    let fields = array_offsets(&doc,pos)?;
+    if fields.len() != 3 || signed(&doc,fields[0])? <= 0 || boolean(&doc,fields[2])? {
+        return Some(false);
+    }
+    let log = string(&doc,fields[1])?;
+    let mut text = writer();
+    put(&mut text,b"step ");
+    number(&mut text,index as u64);
+    put(&mut text,b" PC ");
+    let step = finish(text)?;
+    let mut reason = writer();
+    put(&mut reason,b": ");
+    put(&mut reason,&message);
+    let failure = finish(reason)?;
+    Some(find(&log,&step,0) < log.len() && find(&log,&failure,0) < log.len())
+}
+
+// Regenerate step and reason from the original stream. Only a positive
+// exit code and no published result can count as a successful refusal.
+fn verdicts(rows: &[Trial], doc: &[u8], intermediate: bool) -> Option<Vec<u8>> uses alloc,io {
+    let offsets = array_offsets(&doc,0)?;
+    if offsets.len() == 0 || offsets.len() > rows.len() || (!intermediate && offsets.len() != rows.len()) {
+        return fail(b"wrong replay verdict count");
+    }
+    let mut out = writer();
+    put(&mut out,b"{");
+    for i in 0usize..offsets.len() {
+        if i >= rows.len() || i >= offsets.len() { return None; }
+        let name = label(rows[i].kind)?;
+        let message = reason(rows[i].kind)?;
+        if !refused(&doc,offsets[i],rows[i].index,&message)? {
+            let mut text = writer();
+            put(&mut text,b"unexpected verdict: ");
+            put(&mut text,&name);
+            let error = finish(text)?;
+            return fail(&error);
+        }
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"\"");
+        put(&mut out,&name);
+        put(&mut out,b"\":{\"step\":");
+        number(&mut out,rows[i].index as u64);
+        put(&mut out,b",\"reason\":\"");
+        put(&mut out,&message);
+        put(&mut out,b"\"}");
+    }
+    put(&mut out,b"}");
+    if intermediate { return copy(b"pending\n"); }
+    finish(out)
+}
+
+fn replay(mode: &[u8]) -> Option<Vec<u8>> uses alloc,fs,env,io {
+    let raw = read_argument(2,65536)?;
+    let mut plan = Plan { rows: vec_new(), seen: [false;20], invalid: false };
+    let count = records(&raw,&mut plan)?;
+    if count < 100 { return fail(b"missing record prefix"); }
+    if plan.invalid { return fail(b"mutation outside record"); }
+    if plan.rows.len() != 20 { return fail(b"incomplete mutation coverage"); }
+    if equal(&mode,b"damaged") { return damaged(&raw,&plan.rows); }
+    let doc = read_argument(3,16777216)?;
+    verdicts(&plan.rows,&doc,equal(&mode,b"pending"))
+}
+
+fn stimuli() -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[[\"fifo\",\"link\",\"empty\",\"large\"],[\"\",\"hook hook\"],");
+    put(&mut out,b"[[],[\"runtime\"],[\"archive\",\"gmp\"]],");
+    put(&mut out,b"[[12,11],[13,33],[14,2],[15,98]]]");
+    finish(out)
+}
+
+fn errors(doc: &[u8], pos: usize, required: &[u8], count: usize) -> Option<bool> uses alloc {
+    let offsets = array_offsets(&doc,pos)?;
+    if offsets.len() != count { return Some(false); }
+    for i in 0usize..count {
+        if i >= offsets.len() { return None; }
+        let reason = column(&required,i,124)?;
+        let value = match string(&doc,offsets[i]) {
+            Some(message) => message, None => { return Some(false); },
+        };
+        if find(&value,&required[reason.start..reason.end],0) == value.len() { return Some(false); }
+    }
+    Some(true)
+}
+
+fn archive(doc: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let fields = array_offsets(&doc,0)?;
+    if fields.len() != 4 { return fail(b"invalid snapshot summary"); }
+    let data = string(&doc,fields[1])?;
+    let actual = string(&doc,fields[2])?;
+    let pin = hex(b" ");
+    if unsigned(&doc,fields[0])? != 105 || !equal(&data,b"a") || !equal(&actual,&pin) {
+        return fail(b"different private snapshot");
+    }
+    let mut out = writer();
+    put(&mut out,b"FileExistsError|unexpected proof data|unexpected proof data|OSError|OSError|");
+    put(&mut out,b"invalid instructions|invalid instructions|invalid instructions|invalid instructions|");
+    put(&mut out,b"changed control|changed observer|unexpected observer|unexpected observer|");
+    put(&mut out,b"either|either|either|boundary|prefix|PC extent|truncated packet|past end|oversized caller piece");
+    let reasons = finish(out)?;
+    if !errors(&doc,fields[3],&reasons,22)? { return fail(b"unexpected archive control verdict"); }
+    copy(b"Checked 105 private files and rejected 22 archive and packet changes.\n")
+}
+
+fn callers(doc: &[u8], original: &[u8], restored: &[u8], tail: &[u8], final_piece: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let fields = array_offsets(&doc,0)?;
+    if fields.len() != 4 { return fail(b"invalid caller summary"); }
+    if unsigned(&doc,fields[0])? != 96 || original.len() != 8260 || !equal(&original,&restored) {
+        return fail(b"different entry records");
+    }
+    if !errors(&doc,fields[1],b"length|length|bounds|bounds|bounds|bounds",6)? {
+        return fail(b"unexpected entry control verdict");
+    }
+    let total = unsigned(&doc,fields[3])?;
+    let pieces = array_offsets(&doc,fields[2])?;
+    if pieces.len() != 17 { return fail(b"wrong caller piece count"); }
+    for i in 0usize..17 {
+        if i >= pieces.len() { return None; }
+        let pair = array_offsets(&doc,pieces[i])?;
+        if pair.len() != 2 || unsigned(&doc,pair[0])? != (2*i) as u64 {
+            return fail(b"wrong caller piece order");
+        }
+        let position = unsigned(&doc,pair[1])?;
+        if (i == 0 && position != 0) || (i == 16 && position != 20069945) {
+            return fail(b"wrong caller position");
+        }
+    }
+    if total != 107714 || tail.len() == 0 || !equal(&tail,&final_piece) {
+        return fail(b"different caller bytes");
+    }
+    copy(b"Checked 96 entry records and 17 caller pieces across 107714 bytes.\n")
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"history") { return history(); }
+    if equal(&mode,b"publication") { return publication(); }
+    if equal(&mode,b"segmented") {
+        let source = read_argument(2,1048576)?;
+        return segmented(&source);
+    }
+    if equal(&mode,b"hook") {
+        let text = read_argument(2,65536)?;
+        return control(&text);
+    }
+    if equal(&mode,b"instrument") {
+        let header = read_argument(2,1048576)?;
+        let model = read_argument(3,1048576)?;
+        let trace = read_argument(4,1048576)?;
+        let runtime = read_argument(5,1048576)?;
+        return instrument(&header,&model,&trace,&runtime);
+    }
+    if equal(&mode,b"damaged") || equal(&mode,b"verdicts") || equal(&mode,b"pending") { return replay(&mode); }
+    if equal(&mode,b"stimuli") { return stimuli(); }
+    if equal(&mode,b"archive") {
+        let summary = read_argument(2,65536)?;
+        return archive(&summary);
+    }
+    if equal(&mode,b"callers") {
+        let summary = read_argument(2,65536)?;
+        let original = read_argument(3,131072)?;
+        let restored = read_argument(4,131072)?;
+        let tail = read_argument(5,131072)?;
+        let last = read_argument(6,131072)?;
+        return callers(&summary,&original,&restored,&tail,&last);
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() { Some(out) => { print_bytes(&out); 0 }, None => 1, }
+}

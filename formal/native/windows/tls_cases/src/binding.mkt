@@ -1,0 +1,67 @@
+use std::byte_fields::text_line;
+use std::byte_fields::word;
+use std::byte_fields::normalize_newlines;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::size;
+use std::bytes::equal;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::bytes::starts_with;
+use std::hex::is_lowercase;
+use std::makoto_digest::v1;
+use std::source_text::section;
+
+fn row(data: &[u8]) -> Option<(Vec<u8>,Vec<u8>)> uses alloc {
+    let key = word(&data,0)?;
+    let value = word(&data,key.end)?;
+    match word(&data,value.end) {
+        Some(_) => { return None; },
+        None => {},
+    }
+    let label = copy(&data[key.start..key.end])?;
+    let pin = copy(&data[value.start..value.end])?;
+    Some((label,pin))
+}
+
+pub fn object(arm: bool, lock: &[u8], source: &[u8], header: &[u8]) -> Option<Vec<u8>> {
+    if lock.len() == 0 { return None; }
+    for i in 0usize..lock.len() {
+        if lock[i] > 127 { return None; }
+    }
+    let first = text_line(&lock,0)?;
+    let target = text_line(&lock,first.next)?;
+    if !equal(&lock[first.start..first.end],b"makoto.windows-provider.v1") { return None; }
+    if arm {
+        if !equal(&lock[target.start..target.end],b"aarch64-pc-windows-msvc") { return None; }
+    } else if !equal(&lock[target.start..target.end],b"x86_64-pc-windows-msvc") { return None; }
+    let source_id = v1(b"tool",&source)?;
+    let header_id = v1(b"tool",&header)?;
+    let mut keys = pool();
+    let mut found_c = false;
+    let mut found_h = false;
+    let mut obj: Vec<u8> = vec_new();
+    let mut at = target.next;
+    while at < lock.len() decreases lock.len()-at {
+        let line = text_line(&lock,at)?;
+        let pair = row(&lock[line.start..line.end])?;
+        at = line.next;
+        let next = size(&keys);
+        let id = intern(&mut keys,&pair.0)?;
+        if id != next { return None; }
+        if equal(&pair.0,b"tls.c") { found_c = equal(&pair.1,&source_id); }
+        if equal(&pair.0,b"tls.h") { found_h = equal(&pair.1,&header_id); }
+        if equal(&pair.0,b"lib/tls.obj") { obj = copy(&pair.1)?; }
+    }
+    if !found_c || !found_h || obj.len() != 71 || !starts_with(&obj,b"sha256:") ||
+        !is_lowercase(&obj[7..71]) { return None; }
+    Some(obj)
+}
+
+pub fn layout(c: &[u8]) -> Option<Vec<u8>> {
+    if c.len() == 0 { return None; }
+    for i in 0usize..c.len() { if c[i] > 127 { return None; } }
+    let source = normalize_newlines(&c)?;
+    let body = section(&source,b"struct mk_tls {",b"};")?;
+    concat(&body,b"};\n")
+}

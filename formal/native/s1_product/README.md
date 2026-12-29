@@ -1,6 +1,6 @@
 # Product receipt proofs
 
-The [S1 process host](../../lean/audit/S1/product_bounds.py) binds all
+The [S1 process host](../../lean/audit/S1/product_bounds.sh) binds all
 18 production goals to a proof report or verified release, checks
 the pinned Core of the arithmetic kernel and calls this package. See
 the [reproduction commands](../../lean/audit/S1/data_cert.md#replay-all-18-product-receipts)
@@ -28,3 +28,17 @@ pkg=$(mktemp -d)
 cp -R formal/native/s1_product/src formal/native/s1_product/Kamotsu.toml "$pkg/"
 target/release/kamotsu --package "$pkg" test --native
 ```
+
+## Direct certificate instance
+
+The [certificate replay](../../lean/audit/S1/data_cert.sh) uses the
+same independent matrix and statement rendering for the ten obligations
+of `steps`. The typed Core renderer preserves function, binder and local
+numbers. The two proof modules cover the first six and remaining four
+groups of checker calls. The evidence module packs the original receipt
+bytes so Lean can compare them with its canonical encoding. Generated
+comments retain the original producer name to preserve the published
+source digests.
+
+Run `bash formal/native/s1_product/test.sh` to exercise the renderer
+and its malformed-input checks in a disposable directory.

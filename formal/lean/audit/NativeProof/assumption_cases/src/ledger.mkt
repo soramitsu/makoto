@@ -1,0 +1,177 @@
+use std::byte_fields::identifier;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::decimal::digits;
+use std::json::end;
+use std::json::field;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::source_text::unique;
+use std::template::render;
+use std::template::render_one;
+use std::template::render_two;
+use std::template::render_three;
+
+pub fn code(text: &[u8], name: &[u8]) -> Option<Vec<u8>> {
+    let variant = equal(&name,b"Generics");
+    let head = if variant { copy(b"Generics => \"E")? } else { render_one(b"pub const @0@: &str = \"",&name)? };
+    if !unique(&text,&head) { return None; }
+    let at = find(&text,&head,0);
+    if at >= text.len() || head.len() > text.len()-at || head.len() == 0 { return None; }
+    let skip = at+head.len();
+    if skip == 0 { return None; }
+    let p = if variant { skip-1 } else { skip };
+    if p >= text.len() || text.len()-p < 7 || (text[p] != 69 && text[p] != 75) { return None; }
+    for i in 1usize..5usize {
+        if text[p+i] < 48 || text[p+i] > 57 { return None; }
+    }
+    if text[p+5] != 34 || text[p+6] != (if variant { 44u8 } else { 59u8 }) { return None; }
+    let found = copy(&text[p..p+5])?;
+    if found.len() != 5 { return None; }
+    Some(found)
+}
+
+pub fn position(source: &[u8], offset: usize) -> Option<[u64;2]> {
+    let p = std::diagnostics::position(&source,offset)?;
+    let line = p[0] as u64;
+    let previous = p[1] as u64;
+    if previous == u64::MAX || line == 0 { return None; }
+    Some([line,previous+1])
+}
+
+fn span(file: &[u8], line: u64, column: u64) -> Option<Vec<u8>> uses alloc {
+    let a = digits(line)?;
+    let b = digits(column)?;
+    render_three(b"@0@:@1@:@2@",&file,&a,&b)
+}
+
+fn member(data: &[u8], pos: usize, name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    string(&data,field(&data,pos,&name))
+}
+
+fn once(rows: &[Vec<u8>], key: &[u8]) -> bool {
+    let mut seen = false;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return false; }
+        if equal(&rows[i],&key) {
+            if seen { return false; }
+            seen = true;
+        }
+    }
+    seen
+}
+
+fn insert(rows: &mut Vec<Vec<u8>>, value: Vec<u8>) -> bool uses alloc {
+    let room = vec_try_reserve(&mut rows,1);
+    if !room { return false; }
+    vec_push(&mut rows,value);
+    true
+}
+
+fn present(id: &[u8]) -> bool uses alloc {
+    let text = match std::utf8::scalars(&id) { Some(v) => v, None => { return false; }, };
+    for i in 0usize..text.len() {
+        if i >= text.len() { return false; }
+        if !std::unicode::whitespace(text[i]) { return true; }
+    }
+    false
+}
+
+pub fn sites(source: &[u8], entries: &[u8]) -> Option<usize> {
+    let rows = array_offsets(&entries,0)?;
+    if rows.len() > source.len() { return None; }
+    let mut ids: Vec<Vec<u8>> = vec_new();
+    let mut seen: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        let id = member(&entries,row,b"id")?;
+        if !present(&id) || once(&ids,&id) { return None; }
+        let ok = insert(&mut ids,id);
+        if !ok { return None; }
+        let kind = member(&entries,row,b"kind")?;
+        let label = member(&entries,row,b"span")?;
+        let key = render_two(b"@0@ @1@",&kind,&label)?;
+        let put = insert(&mut seen,key);
+        if !put { return None; }
+    }
+    let mut p = 0usize;
+    let mut n = 0usize;
+    while p < source.len()
+        decreases source.len()-p
+    {
+        let word = match identifier(&source,p) { Some(s) => s, None => { break; }, };
+        if equal(&source[word.start..word.end],b"assume") || equal(&source[word.start..word.end],b"a\x78iom") {
+            let pos = position(&source,word.start)?;
+            let label = span(b"src/main.mkt",pos[0],pos[1])?;
+            let key = render_two(b"@0@ @1@",&source[word.start..word.end],&label)?;
+            if !once(&seen,&key) || n >= rows.len() { return None; }
+            n += 1;
+        }
+        p = word.next;
+    }
+    if n != rows.len() || n > source.len() { return None; }
+    Some(n)
+}
+
+fn diagnostic(data: &[u8], row: usize) -> Option<Vec<u8>> uses alloc {
+    if !is_value(&data,field(&data,row,b"severity"),b"\"error\"") { return None; }
+    let loc = field(&data,row,b"location");
+    let file = member(&data,loc,b"file")?;
+    let line = unsigned(&data,field(&data,loc,b"line"))?;
+    let column = unsigned(&data,field(&data,loc,b"column"))?;
+    let label = span(&file,line,column)?;
+    let message = member(&data,row,b"message")?;
+    render_two(b"@0@ @1@",&label,&message)
+}
+
+pub fn matches(data: &[u8], entries: &[u8], code_name: &[u8]) -> Option<()> {
+    if data.len() == 0 { return None; }
+    let rows = array_offsets(&data,0)?;
+    let mut errors: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        if is_value(&data,field(&data,row,b"kind"),b"\"diagnostic\"") {
+            let number = member(&data,row,b"code")?;
+            if equal(&number,&code_name) {
+                let text = diagnostic(&data,row)?;
+                let ok = insert(&mut errors,text);
+                if !ok { return None; }
+            }
+        }
+    }
+    let items = array_offsets(&entries,0)?;
+    if items.len() != errors.len() { return None; }
+    for i in 0usize..items.len() {
+        if i >= items.len() { return None; }
+        let k = items[i];
+        let fields = [member(&entries,k,b"span")?,member(&entries,k,b"kind")?,member(&entries,k,b"id")?,member(&entries,k,b"statement")?];
+        let key = render(b"@0@ assumption ledger: @1@ \x60@2@\x60: @3@",&fields)?;
+        if !once(&errors,&key) { return None; }
+    }
+    Some(())
+}
+
+pub fn audited(data: &[u8], code_name: &[u8]) -> Option<Vec<u8>> {
+    if data.len() == 0 { return None; }
+    let rows = array_offsets(&data,0)?;
+    let mut hit = data.len();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        if is_value(&data,field(&data,row,b"kind"),b"\"audit\"") {
+            if hit < data.len() { return None; }
+            hit = field(&data,row,b"ledger");
+            if hit >= data.len() { return None; }
+        }
+    }
+    let stop = end(&data,hit);
+    if hit >= stop || stop > data.len() { return None; }
+    let entries = copy(&data[hit..stop])?;
+    matches(&data,&entries,&code_name)?;
+    Some(entries)
+}

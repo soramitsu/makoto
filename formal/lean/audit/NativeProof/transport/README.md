@@ -29,14 +29,14 @@ checks the corresponding Lean files if present, and uses jq to construct
 seven invalid inputs. It only writes to a temporary directory.
 
 To generate a new history and run the full proof chain, choose a fresh
-directory after building the Lean modules. The existing C harness and
-independent reference interpreters still use Python.
+directory after building the Lean modules. The native driver runs the
+C harness and checks the generated proof inputs with Lean and leanchecker.
 
 ```sh
-lake env python3 -B audit/NativeProof/kvstore_controls.py --lean --export-history DIR
+lake env bash audit/NativeProof/kvstore_controls.sh --lean --export-history DIR
 ```
 
-The [capture adapter](../arena_capture.py) stages raw outputs once for
+The [capture adapter](../arena_capture.sh) stages raw outputs once for
 the [transfer driver](../capture_proofs.sh). The
 [payload driver](../payload_audit.sh) stages the exact independently
 validated byte strings. Both invoke [transport.sh](../transport.sh).

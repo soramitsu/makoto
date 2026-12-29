@@ -1,0 +1,155 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::sha256::hex;
+use vectors::literals;
+
+fn pair(out: &mut Writer, requests: bool, command: &[u8], answer: &[u8]) uses alloc {
+    put(&mut out,b",");
+    if requests { put(&mut out,&command); }
+    else { put(&mut out,&answer); }
+}
+
+// Replay both encodings against the original decoded effect. Each
+// concrete observation includes the trial that exposed the difference.
+fn edit(out: &mut Writer, mode: u8, first: bool, name: &[u8], pc: u64, before: u32, after: u32,
+        trial: u64, what: &[u8]) uses alloc {
+    if !first { put(&mut out,b","); }
+    if mode == 2 {
+        put(&mut out,b"[\"");
+        put(&mut out,&name);
+        put(&mut out,b"\",");
+        number(&mut out,pc);
+        put(&mut out,b",");
+        number(&mut out,before as u64);
+        put(&mut out,b",");
+        number(&mut out,after as u64);
+        put(&mut out,b",\"");
+        put(&mut out,&what);
+        put(&mut out,b"\"]");
+        return;
+    }
+    if mode == 0 {
+        for i in 0usize..2usize {
+            if i == 1 { put(&mut out,b","); }
+            put(&mut out,b"[\"run\",\"");
+            put(&mut out,&name);
+            put(&mut out,b"\",");
+            number(&mut out,pc);
+            put(&mut out,b",");
+            number(&mut out,before as u64);
+            put(&mut out,b",");
+            number(&mut out,if i == 0 { before as u64 } else { after as u64 });
+            put(&mut out,b"]");
+        }
+    } else {
+        put(&mut out,b"null,\"Difference: ");
+        put(&mut out,&name);
+        put(&mut out,b" trial ");
+        number(&mut out,trial);
+        put(&mut out,b": ");
+        put(&mut out,&what);
+        put(&mut out,b" mismatch\"");
+    }
+    if !equal(&name,b"batch") { return; }
+    if mode == 0 {
+        for i in 0usize..2usize {
+            put(&mut out,b",[\"symbolic\",");
+            number(&mut out,pc);
+            put(&mut out,b",");
+            number(&mut out,before as u64);
+            put(&mut out,b",");
+            number(&mut out,if i == 0 { before as u64 } else { after as u64 });
+            // Register values are fresh symbols, only their types matter.
+            if pc == 24 { put(&mut out,b",0,[],[],false]"); }
+            else {
+                put(&mut out,b",84,[11,16,17,25],[0,1,2,14,15],");
+                if pc == 172 { put(&mut out,b"true]"); }
+                else { put(&mut out,b"false]"); }
+            }
+        }
+    } else {
+        put(&mut out,b",null,\"Difference: batch[");
+        number(&mut out,pc);
+        put(&mut out,b"]: symbolic effects differ\"");
+    }
+}
+
+fn shifts(out: &mut Writer, requests: bool, value: u8) -> Option<()> uses alloc {
+    for i in 0usize..5usize {
+        let shift = if i <= 1 { 0usize } else if i == 2 { 7usize } else if i == 3 { 8usize } else { 12usize };
+        put(&mut out,b",");
+        if requests {
+            if i == 0 { put(&mut out,b"[\"extend\","); }
+            else { put(&mut out,b"[\"shift\","); }
+            number(&mut out,value as u64);
+            put(&mut out,b",");
+            number(&mut out,if i == 0 { 56 } else { shift as u64 });
+            put(&mut out,b"]");
+        } else {
+            let byte = value as u64;
+            let n = if i == 0 && byte >= 128 { 0xffffffffffffff00 | byte }
+                    else { byte << (shift as u32) };
+            let bits = literals(n,if i == 0 { 64 } else { 8 })?;
+            put(&mut out,&bits);
+        }
+    }
+    Some(())
+}
+
+pub fn column(mode: u8) -> Option<Vec<u8>> {
+    if mode > 2 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    edit(&mut out,mode,true,b"closure",19,0x94003630,0x94003631,0,b"pc");
+    edit(&mut out,mode,false,b"closure",267,0xa900266a,0xa900266b,8,b"data memory");
+    edit(&mut out,mode,false,b"adapter",1,0x54000082,0x54000083,0,b"pc");
+    edit(&mut out,mode,false,b"adapter",10,0xf940090a,0xf9400d0a,0,b"access trace");
+    edit(&mut out,mode,false,b"adapter",74,0x910283ff,0x9102c3ff,0,b"sp");
+    edit(&mut out,mode,false,b"batch",24,0x6db63bef,0x6db6bbef,0,b"access trace");
+    edit(&mut out,mode,false,b"batch",85,0xf8687a99,0xf8686a99,1,b"access trace");
+    edit(&mut out,mode,false,b"batch",92,0x350068d1,0xb50068d1,3,b"pc");
+    edit(&mut out,mode,false,b"batch",93,0xeb100331,0xcb100331,0,b"nzcv");
+    edit(&mut out,mode,false,b"batch",166,0xa9000c1e,0xa9000c1f,1,b"data memory");
+    edit(&mut out,mode,false,b"batch",172,0x4ddfc100,0x4d40c100,0,b"x8");
+    edit(&mut out,mode,false,b"batch",174,0x6e017800,0x6e017000,1,b"q0");
+    edit(&mut out,mode,false,b"batch",179,0x6f08a422,0x2f08a422,8,b"q2");
+    let requests = mode == 0;
+    if mode != 2 {
+        let bad = b"\"unrecognized chain image\"";
+        pair(&mut out,requests,b"[\"image\",0]",&bad);
+        pair(&mut out,requests,b"[\"image\",540673]",&bad);
+        pair(&mut out,requests,b"[\"decode\",3]",b"\"partial disassembly\"");
+        pair(&mut out,requests,b"[\"unrecorded\",84,0]",b"\"unexpected live memory cells\"");
+        shifts(&mut out,requests,0)?;
+        shifts(&mut out,requests,1)?;
+        shifts(&mut out,requests,127)?;
+        shifts(&mut out,requests,128)?;
+        shifts(&mut out,requests,255)?;
+        pair(&mut out,requests,b"[\"symbolic_shift\"]",b"\"nonconstant shift\"");
+        pair(&mut out,requests,b"[\"selector\",256,false]",b"null");
+        pair(&mut out,requests,b"[\"selector\",255,false]",b"\"missing selector term\"");
+        pair(&mut out,requests,b"[\"selector\",256,true]",b"\"wrong selector contribution\"");
+        let cert = b"3 0 1 2 0\n";
+        if requests { put(&mut out,b",[\"proof\",false,\"3 0 1 2 0\\n\"]"); }
+        else {
+            let cnf_hash = hex(b"p cnf 1 2\n1 0\n-1 0\n");
+            let cert_hash = hex(&cert);
+            put(&mut out,b",[\"");
+            put(&mut out,&cnf_hash);
+            put(&mut out,b"\",\"");
+            put(&mut out,&cert_hash);
+            put(&mut out,b"\"]");
+        }
+        pair(&mut out,requests,b"[\"proof\",true,\"3 0 1 2 0\\n\"]",b"\"wrong formula\"");
+        pair(&mut out,requests,b"[\"proof\",false,\"\"]",
+            b"\"proof contains no empty clause\\ninvalid DIMACS or RUP evidence\"");
+    }
+    put(&mut out,b"]");
+    let data = finish(out)?;
+    if data.len() == 0 { return None; }
+    Some(data)
+}

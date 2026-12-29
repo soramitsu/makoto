@@ -115,10 +115,9 @@ tables and compares the validator with a model of ownership at joins.
 
 ## Reproduce
 
-Use the pinned Rust and Lean versions from the repository, Python 3.11 or
-newer and the native Linux release tools from the `s1-proofs`
-job. Run from the repository root in a frozen source tree with its own
-Cargo target directory.
+Use the pinned Rust and Lean versions from the repository, Bash, jq and
+the native Linux release tools from the `s1-proofs` job. Run from the
+repository root in a frozen source tree with its own Cargo target directory.
 
 ```sh
 export RUSTUP_TOOLCHAIN=1.94.1 KAMOTSU_EVIDENCE_CACHE=off LEAN_NUM_THREADS=2
@@ -126,13 +125,22 @@ cargo fetch --locked
 cargo build --release --locked --offline -p kamotsu
 export KAMOTSU="$PWD/target/release/kamotsu"
 bash formal/lean/tests/check_tokens.sh
-python3 -B formal/lean/audit/S1/check.py --release --controls --kamotsu target/release/kamotsu
+bash formal/lean/audit/S1/check.sh --release --controls --kamotsu target/release/kamotsu
 ```
 
 `--release` selects the Rust build for the observer. Without `--kamotsu`,
 the command still observes the compiler and runs the Lean checks, but skips
 native releases. Without `--controls`, it observes the 141 original programs
 and skips their source mutations.
+
+The [Makoto production driver](../../../native/s1_production/README.md)
+validates each observation and assembles the Lean modules. It combines
+the [fixed proofs](render/fixtures/Replay.json) with generated case plans,
+checks the eight compiler goldens against their pins and writes the final
+assumption audit. The ordinary plan checks 3,335 conclusions, or 3,881
+with controls. With `--jobs 1` Lean follows the declared order. Larger
+values bound the number of concurrent Lean and leanchecker pairs. Each
+group waits until every local dependency has passed both checks.
 
 The [input generator](inputs/src/main.mkt) builds 100 of these programs
 and their 145 source edits across 19 array, branch and loop families.
@@ -162,8 +170,9 @@ source edits across 13 families, including Array, Cross and Multi from the
 batch above. It generates the signed programs and their models from the
 same decimal bounds, checks source edit sites and binds concrete samples
 to observed goals. [Lean templates](render/templates) supply the proof
-scripts. The [observer host](production.py) still runs the Rust observer,
-projects the original terms and checks releases. With controls on or off,
+scripts. The [production driver](../../../native/s1_production/README.md)
+checks Rust observations, projects the ordered goals and checks releases.
+With controls on or off,
 the 77 files including two support modules matched the original generators
 byte for byte. Run `formal/lean/audit/S1/render/test.sh` to check the ten
 additional family plans, source generation, edits and malformed samples.
@@ -325,7 +334,7 @@ separately.
 With the prerequisites above, select the heap proof and its controls alone.
 
 ```sh
-python3 -B formal/lean/audit/S1/check.py --release --jobs 3 --heap-only \
+bash formal/lean/audit/S1/check.sh --release --jobs 3 --heap-only \
   --kamotsu target/release/kamotsu
 ```
 
@@ -388,7 +397,7 @@ This is a separate replay from the main audit and `--heap-only`. Use
 the same toolchain and observer prerequisites as for the direct calls.
 
 ```sh
-python3 -B formal/lean/audit/S1/check.py --reserve-storage --release --jobs 1 \
+bash formal/lean/audit/S1/check.sh --reserve-storage --release --jobs 1 \
   --kamotsu target/release/kamotsu
 ```
 
@@ -838,7 +847,7 @@ The Makoto matrix checker uses `KAMOTSU` or the `kamotsu` on PATH.
 
 ```sh
 export RUSTUP_TOOLCHAIN=1.94.1 LEAN_NUM_THREADS=2 CARGO_INCREMENTAL=0
-python3 -B formal/lean/audit/S1/check.py --release --drops-only
+bash formal/lean/audit/S1/check.sh --release --drops-only
 cargo test --locked --offline -p makoto-validate
 ```
 
@@ -1781,9 +1790,9 @@ check the original file example and the three Echo counter functions.
 The corresponding semantic lemmas cover the read window and both
 assignments to ordered counters.
 
-[The combined audit](real_goals.md#direct-coverage-of-the-remaining-windows-questions)
-accounts for each Windows rules v2 question by ID, including direct
-proofs for all 199 that the general generator omitted. The
+[The combined audit](real_goals.md#direct-proofs-of-every-windows-rules-v2-question)
+requires a direct proof for each of the 419 Windows rules v2 questions,
+including the 199 that the ordinary generator omitted. The
 [constructor rule](real_goals.md#ordered-counter-constructors) proves a
 separate validity and execution equivalence for ordered records.
 

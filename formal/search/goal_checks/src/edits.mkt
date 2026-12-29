@@ -1,0 +1,222 @@
+use std::bytes::copy;
+use std::bytes::starts_with;
+use std::byte_writer::writer;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::source_text::replace_unique;
+use std::source_text::replace_all;
+
+// Only a private Cargo workspace receives these substitutions. A defect
+// is active there only when its own number is selected.
+struct Edit { key: Vec<u8>, file: Vec<u8>, before: Vec<u8>, after: Vec<u8> }
+
+fn edit(key: &[u8], file: &[u8], before: &[u8], after: &[u8]) -> Option<Edit> uses alloc {
+    let k = copy(&key)?;
+    let f = copy(&file)?;
+    let a = copy(&before)?;
+    let b = copy(&after)?;
+    Some(Edit { key:k, file:f, before:a, after:b })
+}
+
+fn selected(id: usize) -> Option<Edit> uses alloc {
+    if id == 1 {
+        return edit(b"equality",b"crates/kamotsu/src/native_proof/lower.rs",
+                    b"let le = self.nonnegative(neg);",
+                    b"let le = if PLANTED { ge } else { self.nonnegative(neg) };");
+    }
+    if id == 2 {
+        return edit(b"strict-quotient",b"crates/kamotsu/src/native_proof/division.rs",
+                    b"            le(product.clone(), n.clone()),",
+                    b"            if PLANTED { lt(product.clone(), n.clone()) } else { le(product.clone(), n.clone()) },");
+    }
+    if id == 3 {
+        return edit(b"remainder-sign",b"crates/kamotsu/src/native_proof/truncation.rs",
+                    b"add(imp(le(int(0), x.clone()), le(int(0), r.clone())));",
+                    b"add(if PLANTED { le(int(0), r.clone()) } else { imp(le(int(0), x.clone()), le(int(0), r.clone())) });");
+    }
+    if id == 4 {
+        return edit(b"signed-full-mask",b"crates/kamotsu/src/native_proof/masks.rs",
+                    b"&& (!sign || m < modulus / 2) =>",
+                    b"&& (PLANTED || !sign || m < modulus / 2) =>");
+    }
+    if id == 5 {
+        return edit(b"or-of-bounds",b"crates/kamotsu/src/native_proof/ranges.rs",
+                    b"a.hi.zip(b.hi).map(|(x, y)| x.max(y))",
+                    b"a.hi.zip(b.hi).map(|(x, y)| if PLANTED { x.min(y) } else { x.max(y) })");
+    }
+    if id == 6 {
+        return edit(b"read-after-update",b"crates/kamotsu/src/native_proof/ranges.rs",
+                    b"old.hull(self.bounds(v, d + 1))",
+                    b"{ let new = self.bounds(v, d + 1); if PLANTED { new } else { old.hull(new) } }");
+    }
+    if id == 7 {
+        return edit(b"spread-write",b"crates/kamotsu/src/native_proof/reads.rs",
+                    b"self.relation(Op::Eq, at.clone(), i.clone()),\n                self.in_bounds(base, at),",
+                    b"self.relation(if PLANTED { Op::Le } else { Op::Eq }, at.clone(), i.clone()),\n                self.in_bounds(base, at),");
+    }
+    if id == 8 {
+        return edit(b"dropped-offset",b"crates/kamotsu/src/native_proof/reads.rs",
+                    b"let at = infix(Op::Add, start, i.clone());",
+                    b"let at = if PLANTED { i.clone() } else { infix(Op::Add, start, i.clone()) };");
+    }
+    if id == 9 {
+        return edit(b"strict-order",b"crates/kamotsu/src/native_proof/congruence/order.rs",
+                    b"Op::Lt | Op::Gt => (at_most(b, a, -1), at_most(a, b, 0)),",
+                    b"Op::Lt | Op::Gt => (at_most(b, a, if PLANTED { 0 } else { -1 }), at_most(a, b, 0)),");
+    }
+    if id == 10 {
+        return edit(b"lost-payload",b"crates/kamotsu/src/native_proof/options.rs",
+                    b"imp(tag_is_true(&a.tag), eq(a.value, b.value)),",
+                    b"if PLANTED { Term::True } else { imp(tag_is_true(&a.tag), eq(a.value, b.value)) },");
+    }
+    if id == 11 {
+        return edit(b"wrapped-word",b"crates/kamotsu/src/native_proof/words.rs",
+                    b"self.fact(imp(within(&x, lo, hi), eq(result.clone(), x)));",
+                    b"self.fact(if PLANTED { eq(result.clone(), x) } else { imp(within(&x, lo, hi), eq(result.clone(), x)) });");
+    }
+    if id == 12 {
+        return edit(b"wide-remainder",b"crates/kamotsu/src/native_proof/discrete.rs",
+                    b"le(int(lo), (**n).clone()),",
+                    b"le(int(if PLANTED { lo - 1 } else { lo }), (**n).clone()),");
+    }
+    if id == 13 {
+        return edit(b"zero-divisor",b"crates/kamotsu/src/native_proof/integers.rs",
+                    b"let pos = lt(int(0), d.as_ref().clone());",
+                    b"let pos = if PLANTED { le(int(0), d.as_ref().clone()) } else { lt(int(0), d.as_ref().clone()) };");
+    }
+    if id == 14 {
+        return edit(b"merged-cells",b"crates/kamotsu/src/native_proof/frames/cells.rs",
+                    b"if let Some(first) = groups.iter().find(|o| o.list == s && o.sum == key) {",
+                    b"if let Some(first) = groups.iter().find(|o| PLANTED && o.list == s && o.index != i) {\n            graph.add(first.read.clone(), read.clone(), vec![])?;\n        }\n        if let Some(first) = groups.iter().find(|o| o.list == s && o.sum == key) {");
+    }
+    if id == 15 {
+        return edit(b"unbounded-write",b"crates/kamotsu/src/native_proof/frames/observations.rs",
+                    b"bounds.claim = and(le(int(0), k.clone()), lt(k.clone(), seq_len(s.clone())));",
+                    b"let end = seq_len(s.clone());\n            bounds.claim = and(le(int(0), k.clone()), if PLANTED { le(k.clone(), end) } else { lt(k.clone(), end) });");
+    }
+    if id == 16 {
+        return edit(b"write-in-slice",b"crates/kamotsu/src/native_proof/frames.rs",
+                    b"ukehi::term::le(b.clone(), i.clone()),",
+                    b"ukehi::term::le(if PLANTED { a.clone() } else { b.clone() }, i.clone()),");
+    }
+    if id == 17 {
+        return edit(b"unequal-lengths",b"crates/kamotsu/src/native_proof/frames.rs",
+                    b"pending.push((eq(n, seq_len(*b)), false, false));",
+                    b"if !PLANTED { pending.push((eq(n, seq_len(*b)), false, false)); }");
+    }
+    if id == 18 {
+        return edit(b"long-slice",b"crates/kamotsu/src/native_proof/frames/accepted.rs",
+                    b"ukehi::term::le(b.clone(), ukehi::term::seq_len(base)),",
+                    b"if PLANTED { Term::True } else { ukehi::term::le(b.clone(), ukehi::term::seq_len(base)) },");
+    }
+    if id == 19 {
+        return edit(b"empty-interval",b"crates/kamotsu/src/native_proof/instantiate.rs",
+                    b"imp(ukehi::term::le(*end.clone(), *start.clone()), term.clone())",
+                    b"if PLANTED { term.clone() } else { imp(ukehi::term::le(*end.clone(), *start.clone()), term.clone()) }");
+    }
+    if id == 20 {
+        return edit(b"sum-after-write",b"crates/kamotsu/src/native_proof/sums.rs",
+                    b"let value = infix(Op::Add, infix(Op::Sub, old, cell), v.clone());",
+                    b"let value = infix(Op::Add, if PLANTED { old } else { infix(Op::Sub, old, cell) }, v.clone());");
+    }
+    if id == 21 {
+        return edit(b"missing-none",b"crates/kamotsu/src/native_proof/cases.rs",
+                    b"let none = eq(b.bv.var(), Term::NoneLit((**c).clone()));",
+                    b"let none = if PLANTED { Term::False } else { eq(b.bv.var(), Term::NoneLit((**c).clone())) };");
+    }
+    if id == 22 {
+        return edit(b"missing-case",b"crates/kamotsu/src/native_proof/finite.rs",
+                    b"(infix(Op::Ge, Term::Var(x), int(end)), None),",
+                    b"(infix(if PLANTED { Op::Gt } else { Op::Ge }, Term::Var(x), int(end)), None),");
+    }
+    if id == 23 {
+        return edit(b"missing-else",b"crates/kamotsu/src/native_proof/conditionals.rs",
+                    b"and(not(condition), eq(value.var(), no)),",
+                    b"if PLANTED { Term::False } else { and(not(condition), eq(value.var(), no)) },");
+    }
+    if id == 24 {
+        return edit(b"packed-range",b"crates/kamotsu/src/native_proof/packed.rs",
+                    b"le(word.clone(), int(modulus - 1))),",
+                    b"le(word.clone(), int(if PLANTED { modulus - 2 } else { modulus - 1 }))),");
+    }
+    if id == 25 {
+        return edit(b"prefix-length",b"crates/kamotsu/src/native_proof/prefix_fold.rs",
+                    b"imp(in_range, eq(seq_len(now.clone()), end.clone())),",
+                    b"if PLANTED { eq(seq_len(now.clone()), end.clone()) } else { imp(in_range, eq(seq_len(now.clone()), end.clone())) },");
+    }
+    if id == 26 {
+        return edit(b"function-maximum",b"crates/kamotsu/src/native_proof/function_bounds.rs",
+                    b"and(le(int(l), call.clone()), le(call.clone(), int(h)))",
+                    b"and(le(int(l), call.clone()), le(call.clone(), int(if PLANTED { h - 1 } else { h })))");
+    }
+    if id == 27 {
+        return edit(b"interval-order",b"crates/ukehi/src/ground/interval.rs",
+                    b"Op::Lt => (h < u, l >= v),",
+                    b"Op::Lt => (if PLANTED { h <= u } else { h < u }, l >= v),");
+    }
+    if id == 28 {
+        return edit(b"context-order",b"crates/ukehi/src/ground/context.rs",
+                    b"Op::Lt => (lt(h, u), le(v, l)),",
+                    b"Op::Lt => (if PLANTED { le(h, u) } else { lt(h, u) }, le(v, l)),");
+    }
+    if id == 29 {
+        return edit(b"repeated-identity",b"crates/kamotsu/src/native_proof/mod.rs",
+                    b"if goal.repeats_identity() {",
+                    b"if !PLANTED && goal.repeats_identity() {");
+    }
+    if id == 30 {
+        return edit(b"short-slice",b"crates/ukehi/src/ground.rs",
+                    b"V::List(c.clone(), Arc::from(&xs[lo..hi]))",
+                    b"V::List(c.clone(), Arc::from(&xs[lo..if PLANTED && hi > lo { hi - 1 } else { hi }]))");
+    }
+    if id == 31 {
+        return edit(b"induction-domain",b"crates/ukehi/src/equations/induction.rs",
+                    b"if guard.is_true() { p } else { imp(guard, p) },",
+                    b"if PLANTED || guard.is_true() { p } else { imp(guard, p) },");
+    }
+    None
+}
+
+pub fn name(id: usize) -> Option<Vec<u8>> {
+    if id < 1 || id > 31 { return None; }
+    let site = selected(id)?;
+    copy(&site.key)
+}
+
+pub fn plan(count: usize) -> Option<Vec<u8>> {
+    let mut out = writer();
+    if count > 31 { return None; }
+    for id in 1usize..count+1 {
+        let site = selected(id)?;
+        number(&mut out,id as u64);
+        put(&mut out,b" ");
+        put(&mut out,&site.key);
+        put(&mut out,b" ");
+        put(&mut out,&site.file);
+        put(&mut out,b"\n");
+    }
+    let text = finish(out)?;
+    if count > 0 && text.len() == 0 { return None; }
+    Some(text)
+}
+
+pub fn patch(id: usize, text: &[u8]) -> Option<Vec<u8>> {
+    if id > 31 { return None; }
+    let raw = std::byte_fields::normalize_newlines(&text)?;
+    if id == 0 {
+        let first = replace_unique(&raw,b"\nfn normalize(mut g: Goal)",b"\npub(super) fn normalize(mut g: Goal)")?;
+        return replace_unique(&first,b"\nfn expand(step: Step, g: &Goal, defs: &DefinitionBodies)",
+                                     b"\npub(super) fn expand(step: Step, g: &Goal, defs: &DefinitionBodies)");
+    }
+    let site = selected(id)?;
+    let mut out = writer();
+    if starts_with(&site.file,b"crates/ukehi/src/") { put(&mut out,b"crate"); }
+    else { put(&mut out,b"ukehi"); }
+    put(&mut out,b"::planted(");
+    number(&mut out,id as u64);
+    put(&mut out,b")");
+    let call = finish(out)?;
+    let replacement = replace_all(&site.after,b"PLANTED",&call)?;
+    replace_unique(&raw,&site.before,&replacement)
+}

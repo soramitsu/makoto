@@ -11,8 +11,8 @@ Run from NativeProof with a Kamotsu built from the current checkout.
 
 ```sh
 bash transfer_records/test.sh "$history"
-python3 -B arena_capture.py --transfer --history "$history"
-python3 -B arena_capture.py --transfer --history "$history" --sanitize
+bash arena_capture.sh --transfer --history "$history"
+bash arena_capture.sh --transfer --history "$history" --sanitize
 ```
 
 Without the history the smoke test checks framing, integer limits,

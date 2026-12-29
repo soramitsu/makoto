@@ -1,0 +1,97 @@
+use audit::release;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::occurrences;
+use std::json::field;
+use std::json_array::reverse;
+use std::json_edit::replace_value;
+use std::json_edit::remove_item;
+use service::goal;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::makoto_digest::v1;
+use std::source_text::replace_unique;
+use std::template::render_two;
+
+fn matches(doc: &[u8], pos: usize, key: &[u8], expected: &[u8]) -> Option<()> uses alloc {
+    let actual = string(&doc,field(&doc,pos,&key))?;
+    if !equal(&actual,&expected) { return None; }
+    Some(())
+}
+
+// Keep the complete printed type, including names and line breaks.
+// audit::release already requires the v2 rules for Gate.
+fn statement(rows: &[u8], text: &[u8], head: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if occurrences(&text,&head) != 1 { return None; }
+    let pos = find(&text,&head,0);
+    if pos >= text.len() || head.len() > text.len()-pos { return None; }
+    let start = pos+head.len();
+    let stop = find(&text,b" := by\n",start);
+    if start >= stop || stop >= text.len() { return None; }
+    goal(&rows,&text[start..stop])
+}
+
+fn check(core: &[u8], rows: &[u8], ofuda: &[u8], prelude: &[u8], text: &[u8])
+    -> Option<Vec<u8>> uses alloc {
+    if !release(b"gate",&rows,&ofuda) { return None; }
+    let id = v1(b"core",&core)?;
+    let source = v1(b"prelude",&prelude)?;
+    matches(&rows,0,b"name",b"gate")?;
+    matches(&rows,0,b"core",&id)?;
+    matches(&rows,0,b"prelude",&source)?;
+    let left = statement(&rows,&text,b"\ntheorem site6 :\n")?;
+    let right = statement(&rows,&text,b"\ntheorem site13 :\n")?;
+    let entries = array_offsets(&rows,field(&rows,0,b"goals"))?;
+    let mut count = 0usize;
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let row = entries[i];
+        let item = string(&rows,field(&rows,row,b"item"))?;
+        if equal(&item,b"main::draw") {
+            matches(&rows,row,b"class",b"bounds")?;
+            matches(&rows,row,b"kind",b"function")?;
+            if count == 0 {
+                matches(&rows,row,b"id",b"main::draw#s6.bounds.1")?;
+                matches(&rows,row,b"goal",&left)?;
+            } else if count == 1 {
+                matches(&rows,row,b"id",b"main::draw#s13.bounds.1")?;
+                matches(&rows,row,b"goal",&right)?;
+            } else { return None; }
+            count += 1;
+        }
+    }
+    if count != 2 { return None; }
+    render_two(b"gate main::draw @0@ @1@\n",&left,&right)
+}
+
+fn refused(core: &[u8], rows: &[u8], ofuda: &[u8], prelude: &[u8], text: &[u8]) -> bool uses alloc {
+    match check(&core,&rows,&ofuda,&prelude,&text) { Some(_) => false, None => true, }
+}
+
+pub fn bind(core: &[u8], transcript: &[u8], archive: &[u8], prelude: &[u8], text: &[u8], controls: bool)
+    -> Option<Vec<u8>> {
+    if core.len() == 0 || text.len() == 0 || prelude.len() == 0 { return None; }
+    let rows = compact(&transcript)?;
+    let doc = compact(&archive)?;
+    let result_text = check(&core,&rows,&doc,&prelude,&text)?;
+    if !controls { return Some(result_text); }
+    let extra = concat(&core,b"\n")?;
+    let version = replace_value(&rows,field(&rows,0,b"rules"),b"1")?;
+    let reversed = reverse(&rows,field(&rows,0,b"goals"))?;
+    let assumed = replace_value(&doc,field(&doc,0,b"assumptions"),b"[\"host\"]")?;
+    let position = field(&doc,0,b"obligations");
+    let obligations = array_offsets(&doc,position)?;
+    if obligations.len() == 0 { return None; }
+    let short = remove_item(&doc,position,obligations.len()-1)?;
+    let first = replace_unique(&text,b"(0 : Int) < (Makoto.Seq.len x2_b) := by",
+        b"(0 : Int) ≤ (Makoto.Seq.len x2_b) := by")?;
+    let second = replace_unique(&text,b"(0 : Int) < (Makoto.Seq.len x3_b) := by",
+        b"(0 : Int) ≤ (Makoto.Seq.len x3_b) := by")?;
+    if !refused(&extra,&rows,&doc,&prelude,&text) || !refused(&core,&version,&doc,&prelude,&text)
+        || !refused(&core,&reversed,&doc,&prelude,&text) || !refused(&core,&rows,&assumed,&prelude,&text)
+        || !refused(&core,&rows,&short,&prelude,&text) || !refused(&core,&rows,&doc,&prelude,&first)
+        || !refused(&core,&rows,&doc,&prelude,&second) { return None; }
+    concat(b"Refused 7 changes to the binding.\n",&result_text)
+}

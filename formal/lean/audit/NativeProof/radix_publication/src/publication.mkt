@@ -1,0 +1,159 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::template::render;
+use std::template::render_two;
+use std::bytes::copy;
+
+fn value(out: &mut Writer, list: bool, i: usize) uses alloc {
+    if list { put(&mut out,b"\xcf\x81.seqs "); } else { put(&mut out,b"\xcf\x81.ints "); }
+    number(&mut out,i as u64);
+}
+
+fn call(out: &mut Writer, item: &Entry, head: &[u8], src: &[u8], result_tag: &[u8], swap: bool)
+        -> Option<()> uses alloc {
+    put(&mut out,b"  | ");
+    put(&mut out,&head);
+    put(&mut out,b", [");
+    for i in 0usize..item.lists.len() {
+        if i >= item.lists.len() { return None; }
+        if i != 0 { put(&mut out,b", "); }
+        if item.lists[i] { put(&mut out,b".ls x"); } else { put(&mut out,b".z x"); }
+        number(&mut out,i as u64);
+    }
+    put(&mut out,b"] => .");
+    put(&mut out,&result_tag);
+    put(&mut out,b" (");
+    put(&mut out,&src);
+    for i in 0usize..item.lists.len() {
+        if i >= item.lists.len() { return None; }
+        put(&mut out,b" x");
+        let j = if swap { item.lists.len()-1-i } else { i };
+        number(&mut out,j as u64);
+    }
+    put(&mut out,b")\n");
+    Some(())
+}
+
+fn guards(out: &mut Writer, item: &Entry, offset: usize, alter: bool) -> Option<()> uses alloc {
+    for j in 0usize..item.guards.len() {
+        if j >= item.guards.len() || offset > usize::MAX-j { return None; }
+        put(&mut out,b"  | ");
+        number(&mut out,(offset+j) as u64);
+        put(&mut out,b" =>\n");
+        for i in 0usize..item.lists.len() {
+            if i >= item.lists.len() { return None; }
+            put(&mut out,b"    let arg");
+            number(&mut out,i as u64);
+            put(&mut out,b" := ");
+            value(&mut out,item.lists[i],i);
+            put(&mut out,b"\n");
+        }
+        put(&mut out,b"    .p (");
+        if alter && j == 0 { put(&mut out,b"False"); }
+        else {
+            if j >= item.guards.len() { return None; }
+            put(&mut out,&item.guards[j]);
+        }
+        put(&mut out,b")\n");
+    }
+    Some(())
+}
+
+fn selection(item: &Entry, head: &[u8], src: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if equal(&item.form,b"power") {
+        return render_two(b"theorem computed (r : Int) (h : 0 < r) (n : Nat) : @0@ r n = r^n :=\n  power_decl world @1@ 0 1 body (by decide) recognized publication r h n",&src,&head);
+    }
+    if equal(&item.form,b"width") {
+        return render_two(b"def selected : SelectedWidth world @0@ :=\n  \xe2\x9f\xa8@1@,0,body,recognized,publication\xe2\x9f\xa9",&item.radix,&head);
+    }
+    if equal(&item.form,b"shortest") {
+        return render_two(b"def selected : SelectedShortest world @0@ :=\n  \xe2\x9f\xa8@1@,0,1,2,by decide,body,recognized,publication\xe2\x9f\xa9",&item.radix,&head);
+    }
+    if !equal(&item.form,b"marked") { return None; }
+    std::template::render_one(b"def selected : SelectedMarked world :=\n  \xe2\x9f\xa8@0@,0,1,2,3,4,5,by decide,body,recognized,publication\xe2\x9f\xa9",&head)
+}
+
+fn parameters(item: &Entry) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..item.lists.len() {
+        if i >= item.lists.len() { return None; }
+        if i > 0 { put(&mut out,b", "); }
+        put(&mut out,b"(");
+        number(&mut out,i as u64);
+        if item.lists[i] { put(&mut out,b", .list)"); }
+        else { put(&mut out,b", .int)"); }
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn arguments(item: &Entry) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    for i in 0usize..item.lists.len() {
+        if i >= item.lists.len() { return None; }
+        if i > 0 { put(&mut out,b" "); }
+        put(&mut out,b"(");
+        value(&mut out,item.lists[i],i);
+        put(&mut out,b")");
+    }
+    finish(out)
+}
+
+fn declaration(item: &Entry, id: &[u8], head: &[u8], src: &[u8], tag: &[u8], offset: usize)
+               -> Option<Vec<u8>> uses alloc {
+    let body = observed::rebase(&item.body,offset,item.guards.len())?;
+    let kind = if equal(&item.form,b"width") || equal(&item.form,b"shortest") {
+        render_two(b"(.@0@ @1@)",&item.form,&item.radix)?
+    } else { std::bytes::concat(b".",&item.form)? };
+    let truth = if equal(&tag,b"p") { copy(b"prop")? } else { copy(b"int")? };
+    let fields = [copy(&id)?,body,copy(&head)?,parameters(&item)?,truth,kind,copy(&tag)?,copy(&src)?,
+                  arguments(&item)?,selection(&item,&head,&src)?];
+    render(b"namespace D@0@\ndef body : E := @1@\ntheorem recognized : recognize @2@ @3@ .@4@ body = some @5@ := by decide\ntheorem publication : Publishes world @2@ @3@ body := by\n  intro \xcf\x81\n  change V.@6@ (@7@ @8@) = eval world \xcf\x81 body\n  rw [@7@.eq_1]\n  simp [body, eval, interp, world, calls, guards, ite_prop, ite_int]\n  all_goals repeat' first | split | apply congrArg V.p | apply congrArg V.z\n  all_goals simp_all <;> grind\n@9@\nend D@0@\n\n",&fields)
+}
+
+fn theorem_names(out: &mut Writer, id: &[u8], power: bool) -> Option<()> uses alloc {
+    let suffix = if power { copy(b"computed")? } else { copy(b"selected")? };
+    let fields = render_two(b"\x60NativeProof.PublishedRadix.D@0@.recognized,\x60NativeProof.PublishedRadix.D@0@.publication,\x60NativeProof.PublishedRadix.D@0@.@1@",&id,&suffix)?;
+    put(&mut out,&fields);
+    Some(())
+}
+
+pub fn generate(rows: &[Entry], swap: bool, alter: bool) -> Option<Vec<u8>> {
+    if rows.len() == 0 { return None; }
+    let mut calls = writer();
+    let mut checks = writer();
+    let mut proofs = writer();
+    let mut names = writer();
+    let mut offset = 0usize;
+    let mut swapped = false;
+    let mut changed = false;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let id = std::decimal::digits(i as u64)?;
+        let src = render_two(b"MakotoPkg.m_@0@.sf_@1@",&rows[i].namespace,&rows[i].name)?;
+        let head = render_two(b"(\"@0@\", \"@1@\")",&rows[i].namespace,&rows[i].name)?;
+        let power = equal(&rows[i].form,b"power");
+        let marked = equal(&rows[i].form,b"marked");
+        let truth = marked || equal(&rows[i].form,b"shortest");
+        let tag = if truth { copy(b"p")? } else { copy(b"z")? };
+        call(&mut calls,&rows[i],&head,&src,&tag,swap && power)?;
+        if swap && power { swapped = true; }
+        let update = alter && !changed && marked && rows[i].guards.len() > 0;
+        guards(&mut checks,&rows[i],offset,update)?;
+        if update { changed = true; }
+        let text = declaration(&rows[i],&id,&head,&src,&tag,offset)?;
+        put(&mut proofs,&text);
+        if i > 0 { put(&mut names,b","); }
+        theorem_names(&mut names,&id,power)?;
+        if offset > usize::MAX-rows[i].guards.len() { return None; }
+        offset = offset+rows[i].guards.len();
+    }
+    if (swap && !swapped) || (alter && !changed) { return None; }
+    let fields = [finish(calls)?,finish(checks)?,finish(proofs)?,finish(names)?];
+    render(b"import audit.NativeProof.RadixDeclaration\nimport MakotoPkg.Defs\nimport Lean\n\nnamespace NativeProof.PublishedRadix\nopen RadixSyntax\nset_option maxRecDepth 4096\nset_option linter.unusedSimpArgs false\nset_option linter.unusedVariables false\n\nnoncomputable def calls : Head \xe2\x86\x92 List V \xe2\x86\x92 V\n@0@  | _, _ => .z 0\n\nnoncomputable def guards (n : Nat) (\xcf\x81 : Env) : V := match n with\n@1@  | _ => .p False\n\nnoncomputable def world : World := \xe2\x9f\xa8calls,guards\xe2\x9f\xa9\n\n@2@open Lean in\nrun_cmd\n  for n in [@3@] do\n    for a in \xe2\x86\x90 collectAxioms n do\n      unless #[\x60propext,\x60Classical.choice,\x60Quot.sound].contains a do\n        throwError \"Unexpected assumption {a} in {n}\"\nend NativeProof.PublishedRadix\n",&fields)
+}

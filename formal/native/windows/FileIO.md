@@ -10,7 +10,7 @@ use `x86_64` or `aarch64` as appropriate.
 $arch = "x86_64"
 cargo build --locked -p makotoc -p kamotsu
 $env:KAMOTSU = (Resolve-Path target/debug/kamotsu.exe).Path
-python -B formal/native/windows/sdk_abi.py --architecture $arch
+& ./formal/native/windows/sdk_cases/run.ps1 -Architecture $arch
 python -B formal/native/windows/scheduler.py --architecture $arch
 cargo test --release --locked -p makoto-cgen --lib windows_services -- --include-ignored
 ```
@@ -21,7 +21,7 @@ the [full suite](README.md#reproduce-locally) or the focused checks below.
 
 ```sh
 cargo build --locked -p kamotsu
-KAMOTSU="$PWD/target/debug/kamotsu" python3 -B -m unittest discover -s formal/native/windows -p scheduler_machine_tests.py
+KAMOTSU="$PWD/target/debug/kamotsu" SCHEDULER_LEAN=required sh formal/native/windows/scheduler_cases/test.sh
 ```
 
 ## Opening without links
@@ -133,7 +133,7 @@ The probe [terminates its own process](https://learn.microsoft.com/en-us/windows
 after each of these eight steps. The [parent](scheduler.py) reopens
 the files and checks the names, exact bytes and file identity. Two
 further cases force a file flush and a directory flush to fail with
-read-only handles. The [audit](scheduler_machine_tests.py) checks all ten expected
+read-only handles. The [audit](scheduler_cases/README.md) checks all ten expected
 observations against the Lean model. Controls reject premature publication,
 modified bytes, a separate copy under the final name and a normal exit.
 

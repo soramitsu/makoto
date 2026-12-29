@@ -1,0 +1,125 @@
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::signed_decimal::parse_integer;
+use std::signed_decimal::format_integer;
+
+pub fn add(parts: &mut Vec<Vec<u8>>, text: Vec<u8>) -> Option<()> {
+    let ok = vec_try_reserve(&mut parts,1);
+    if !ok { return None; }
+    vec_push(&mut parts,text);
+    if parts.len() == 0 { return None; }
+    Some(())
+}
+
+pub fn goal(d: &[u8], pos: usize) -> Option<Goal> {
+    if pos >= d.len() { return None; }
+    let binders = array_offsets(&d,field(&d,pos,b"binders"))?;
+    let hyps = array_offsets(&d,field(&d,pos,b"hyps"))?;
+    let mut names: Vec<Vec<u8>> = vec_new();
+    let mut types: Vec<Vec<u8>> = vec_new();
+    let mut premises: Vec<Vec<u8>> = vec_new();
+    let mut intro = writer();
+    let mut variables = writer();
+    for i in 0usize..binders.len() {
+        if i >= binders.len() { return None; }
+        let pair = array_offsets(&d,binders[i])?;
+        if pair.len() != 2 { return None; }
+        let name = string(&d,pair[0])?;
+        let ty = string(&d,pair[1])?;
+        if !std::lean_tokens::identifier(&name,false) { return None; }
+        if i != 0 { put(&mut variables,b" "); put(&mut intro,b" "); }
+        put(&mut variables,b"(");
+        put(&mut variables,&name);
+        put(&mut variables,b" : ");
+        put(&mut variables,&ty);
+        put(&mut variables,b")");
+        put(&mut intro,&name);
+        add(&mut names,name)?;
+        add(&mut types,ty)?;
+    }
+    for i in 0usize..hyps.len() {
+        if i >= hyps.len() { return None; }
+        if i != 0 || binders.len() != 0 { put(&mut intro,b" "); }
+        put(&mut intro,b"h");
+        number(&mut intro,(i+1) as u64);
+        let text = string(&d,hyps[i])?;
+        add(&mut premises,text)?;
+    }
+    Some(Goal { names:names, types:types, variables:finish(variables)?, intro:finish(intro)?,
+        premises:premises, claim:string(&d,field(&d,pos,b"claim"))?,
+        statement:string(&d,field(&d,pos,b"statement"))? })
+}
+
+pub fn row(d: &[u8], pos: usize) -> Option<Vec<BigInt>> {
+    let cells = array_offsets(&d,pos)?;
+    let mut xs: Vec<BigInt> = vec_new();
+    for i in 0usize..cells.len() {
+        if i >= cells.len() { return None; }
+        let c = string(&d,cells[i])?;
+        if !std::decimal::is_canonical_integer(&c) { return None; }
+        let n = parse_integer(&c)?;
+        let ok = vec_try_reserve(&mut xs,1);
+        if !ok { return None; }
+        vec_push(&mut xs,n);
+    }
+    if xs.len() == 0 { return None; }
+    Some(xs)
+}
+
+pub fn nonnegative(d: &[u8], pos: usize, columns: &[Vec<u8>]) -> Option<Vec<u8>> {
+    if pos >= d.len() { return None; }
+    let xs = row(&d,pos)?;
+    if xs.len() == 0 || xs.len()-1 != columns.len() { return None; }
+    let mut out = writer();
+    put(&mut out,b"0 \xe2\x89\xa4 ((");
+    let constant = format_integer(xs[0])?;
+    put(&mut out,&constant);
+    put(&mut out,b" : Int) + ");
+    for i in 0usize..columns.len() {
+        if i >= columns.len() || i+1 >= xs.len() { return None; }
+        let n = format_integer(xs[i+1])?;
+        put(&mut out,b"((");
+        put(&mut out,&n);
+        put(&mut out,b" : Int)*(");
+        put(&mut out,&columns[i]);
+        put(&mut out,b") + ");
+    }
+    put(&mut out,b"(0 : Int))");
+    for j in 0usize..columns.len() { put(&mut out,b")"); }
+    finish(out)
+}
+
+pub fn invoke(name: &[u8], arguments: &[Vec<u8>]) -> Option<Vec<u8>> {
+    if name.len() == 0 { return None; }
+    let mut out = writer();
+    put(&mut out,b"(");
+    put(&mut out,&name);
+    put(&mut out,b" ");
+    for i in 0usize..arguments.len() {
+        if i >= arguments.len() { return None; }
+        if i != 0 { put(&mut out,b" "); }
+        put(&mut out,b"(");
+        put(&mut out,&arguments[i]);
+        put(&mut out,b")");
+    }
+    put(&mut out,b")");
+    finish(out)
+}
+
+pub fn conjunction(parts: &[Vec<u8>]) -> Option<Vec<u8>> {
+    if parts.len() == 0 { return None; }
+    let mut out = writer();
+    for i in 0usize..parts.len() {
+        if i >= parts.len() { return None; }
+        if i != 0 { put(&mut out,b","); }
+        if i+1 != parts.len() { put(&mut out,b"\xe2\x9f\xa8"); }
+        put(&mut out,&parts[i]);
+    }
+    for i in 1usize..parts.len() { put(&mut out,b"\xe2\x9f\xa9"); }
+    finish(out)
+}

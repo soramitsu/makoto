@@ -1,0 +1,114 @@
+mod llvm;
+mod imports;
+mod observations;
+use llvm::decode;
+use imports::policy;
+use imports::source;
+use imports::services;
+use observations::expressions;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::bytes::equal;
+use std::byte_writer::writer;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+
+fn arity(n: usize) -> bool uses env requires n < usize::MAX {
+    let mut buf = [0u8;1];
+    let end = os_arg(n+1,&mut buf);
+    end == -2
+}
+
+fn emit(header: &[u8], items: &[Vec<u8>], functions: &[Vec<u8>]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,&header);
+    for i in 0usize..items.len() {
+        if i >= items.len() { return None; }
+        put(&mut out,b"const unsigned long long mk_abi_");
+        number(&mut out,i as u64);
+        put(&mut out,b" = (unsigned long long)(");
+        put(&mut out,&items[i]);
+        put(&mut out,b");\n");
+    }
+    // Force Clang to lower the signatures even for unused imports.
+    put(&mut out,b"void *mk_abi_imports[] = {");
+    for i in 0usize..functions.len() {
+        if i >= functions.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"(void *)&");
+        put(&mut out,&functions[i]);
+    }
+    put(&mut out,b"};\n");
+    finish(out)
+}
+
+fn compare(arch: &[u8], labels: &[Vec<u8>], functions: &[Vec<u8>]) -> Option<Vec<u8>>
+    uses env, fs, alloc, io
+{
+    let local = read_argument(5,33554432)?;
+    let sdk = read_argument(6,33554432)?;
+    let left = decode(&local,&arch,&functions)?;
+    let right = decode(&sdk,&arch,&functions)?;
+    let mut mismatch = false;
+    for i in 0usize..left.len() {
+        if i >= left.len() || i >= right.len() { return None; }
+        if !equal(&left[i],&right[i]) {
+            if i < labels.len() { eprint_bytes(&labels[i]); }
+            else {
+                let j = i-labels.len();
+                if j >= functions.len() { return None; }
+                eprint_bytes(&functions[j]);
+            }
+            eprint_bytes(b": services ");
+            eprint_bytes(&left[i]);
+            eprint_bytes(b", SDK ");
+            eprint_bytes(&right[i]);
+            eprint_bytes(b"\n");
+            mismatch = true;
+        }
+    }
+    if mismatch { return None; }
+    let mut out = writer();
+    put(&mut out,&arch);
+    put(&mut out,b" Windows SDK matches ");
+    number(&mut out,functions.len() as u64);
+    put(&mut out,b" import signatures and ");
+    number(&mut out,labels.len() as u64);
+    put(&mut out,b" ABI observations\n");
+    finish(out)
+}
+
+fn run() -> Option<Vec<u8>> uses env, fs, alloc, io {
+    let mode = path_argument(1)?;
+    let dir = path_argument(2)?;
+    if equal(&mode,b"policy") && arity(2) {
+        policy(&dir)?;
+        return Some(vec_new());
+    }
+    let data = path_argument(3)?;
+    let table = source(&data,b"abi.tsv")?;
+    let sources = [source(&dir,b"services.c")?,source(&dir,b"fs.h")?,
+                   source(&dir,b"net.h")?,source(&dir,b"scheduler.h")?];
+    let functions = services(&dir,&sources)?;
+    if functions.len() != 76 { return None; }
+    let local = equal(&mode,b"local");
+    let items = expressions(&table,&sources,!local)?;
+    if local && arity(3) { return emit(b"#include <services.c>\n",&items,&functions); }
+    if equal(&mode,b"sdk") && arity(3) {
+        let header = source(&data,b"sdk.h")?;
+        return emit(&header,&items,&functions);
+    }
+    if equal(&mode,b"compare") && arity(6) {
+        let arch = path_argument(4)?;
+        return compare(&arch,&items,&functions);
+    }
+    None
+}
+
+fn main() -> u8 uses env, fs, io, alloc {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"Windows SDK ABI check failed: invalid imports, observations or LLVM probes\n"); 1 },
+    }
+}

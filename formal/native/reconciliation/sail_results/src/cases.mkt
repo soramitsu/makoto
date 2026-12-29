@@ -1,0 +1,90 @@
+use std::bytes::equal;
+use std::bytes::concat;
+use std::bytes::repeat;
+use std::little_endian::store64;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::hex_bytes;
+use std::byte_writer::finish;
+use std::sha256::hex;
+
+// Build the expected write and the synthetic response independently of
+// the Python stream transport. Q31 has both its low and highest bits set.
+fn packet(response: bool) -> Option<Vec<u8>> uses alloc {
+    let mut data = repeat(0,if response { 800usize } else { 848usize })?;
+    let header = if response { [0x5341494cu64,1,4294967300,0,0] }
+                 else { [4294967296u64,0,1,1,1] };
+    let words = if response { 3usize } else { 5usize };
+    for i in 0usize..words {
+        if i >= 5 { return None; }
+        let stored = store64(&mut data,8*i,header[i]);
+        if !stored { return None; }
+    }
+    let indexes = [0usize,30,31,32,95,96];
+    let values = [7u64,4294967360,8589934848,0xa0000000,10,0x8000000000000000];
+    for i in 0usize..6usize {
+        let at = indexes[i];
+        if at > 96 || words > 5 { return None; }
+        let stored = store64(&mut data,8*(words+at),values[i]);
+        if !stored { return None; }
+    }
+    if !response {
+        let spans = [8589934592u64,3,8589934592,3];
+        for i in 0usize..4usize {
+            let stored = store64(&mut data,816+8*i,spans[i]);
+            if !stored { return None; }
+        }
+    }
+    concat(&data,b"xyz")
+}
+
+fn item(out: &mut Writer, requests: bool, request: &[u8], answer: &[u8]) uses alloc {
+    put(&mut out,b",");
+    if requests { put(&mut out,&request); }
+    else { put(&mut out,&answer); }
+}
+
+pub fn column(mode: &[u8]) -> Option<Vec<u8>> {
+    let requests = equal(&mode,b"requests");
+    if !requests && !equal(&mode,b"check") { return None; }
+    let mut out = writer();
+    let wire = packet(requests)?;
+    if requests {
+        put(&mut out,b"[[\"packet\",4294967296,8589934592,\"");
+        hex_bytes(&mut out,&wire,false);
+        put(&mut out,b"\",");
+    } else { put(&mut out,b"[[1,4294967300,"); }
+    put(&mut out,b"{\"nzcv\":2684354560,\"q31\":170141183460469231731687303715884105738,\"sp\":8589934848,\"x0\":7,\"x30\":4294967360}");
+    if requests { put(&mut out,b"]"); }
+    else {
+        let digest = hex(&wire);
+        put(&mut out,b",\"78797a\",\"");
+        put(&mut out,&digest);
+        put(&mut out,b"\"]");
+    }
+    item(&mut out,requests,b"[\"snapshot\"]",b"[\"wrong Arm emulator snapshot\",false]");
+    item(&mut out,requests,b"[\"reply\",[]]",b"\"Sail stopped at entry 0x4\"");
+    item(&mut out,requests,b"[\"reply\",[1396787532,2,12]]",b"\"invalid Sail response\"");
+    item(&mut out,requests,b"[\"reply\",[0,1,8]]",b"\"invalid Sail response\"");
+    item(&mut out,requests,b"[\"register\",{\"x31\":0}]",b"\"invalid Sail register inputs\"");
+    item(&mut out,requests,b"[\"register\",{\"nzcv\":2}]",b"\"invalid Sail register inputs\"");
+    item(&mut out,requests,b"[\"register\",{\"pc\":12}]",b"\"invalid Sail register inputs\"");
+    item(&mut out,requests,b"[\"upper\",\"591c612e\",\"q25\",127]",
+         b"[true,\"BSL bsl at 0x100000000, trial 0: q25 got 170141183460469231731687303715884105728, expected 0x0\"]");
+    item(&mut out,requests,b"[\"cases\"]",
+         b"[12,{\"empty\":[0,0],\"error-1\":[0,1],\"error-2\":[0,2],\"error-3\":[0,3],\"error-4\":[0,4],\"error-5\":[0,5],\"error-6\":[0,6],\"error-7\":[0,7],\"group\":[256,0],\"mixed-after-group\":[294,1],\"overflow-after-group\":[257,5],\"suffix\":[257,0]}]");
+    item(&mut out,requests,b"[\"stops\",3,4112,4]",b"[[1,2,3],\"missed caller boundary 0x1010\"]");
+    item(&mut out,requests,b"[\"boundary\",null]",b"null");
+    item(&mut out,requests,b"[\"boundary\",\"x0\"]",b"\"different retail caller x0\"");
+    item(&mut out,requests,b"[\"boundary\",\"x30\"]",b"\"different retail caller x30\"");
+    item(&mut out,requests,b"[\"boundary\",\"q31\"]",b"\"different retail caller q31\"");
+    item(&mut out,requests,b"[\"boundary\",\"pc\"]",b"\"different retail caller pc\"");
+    item(&mut out,requests,b"[\"boundary\",\"sp\"]",b"\"different retail caller sp\"");
+    item(&mut out,requests,b"[\"boundary\",\"nzcv\"]",b"\"different retail caller nzcv\"");
+    item(&mut out,requests,b"[\"boundary\",\"memory\"]",b"\"different retail bytes at object 0\"");
+    put(&mut out,b"]");
+    let data = finish(out)?;
+    if data.len() < 3 { return None; }
+    Some(data)
+}

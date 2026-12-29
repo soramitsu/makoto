@@ -19,16 +19,34 @@ def _checker(package, *, binary=None):
     # Proof workers may need hundreds of bindings. Build once per process,
     # from local checker sources only, outside both checkout and evidence.
     root = Path(__file__).resolve().parent
-    source = (root / package).resolve()
-    if root not in source.parents:
-        raise ValueError("expected a checker under formal/native")
+    if package == "s1_claims":
+        if os.environ.get("S1_CLAIMS_DRIVER"):
+            return Path(os.environ["S1_CLAIMS_DRIVER"]).resolve(strict=True)
+        source = root.parent / "lean/audit/S1/claims"
+        binary = "s1_claims"
+    elif package == "receipt_identity":
+        source = root.parent / "lean/audit/NativeProof/receipt_identity"
+    else:
+        source = (root / package).resolve()
+        if root not in source.parents:
+            raise ValueError("expected a checker under formal/native")
     name = source.name if binary is None else binary
     if not name or name != Path(name).name or name in (".", ".."):
         raise ValueError("expected a package executable name")
     work = tempfile.TemporaryDirectory(prefix=source.name + "-")
     atexit.register(work.cleanup)
     stage = Path(work.name)
-    if source == root / "windows/core_sources":
+    if source in (root / "s1_contracts", root / "s1_counter", root / "s1_borrow",
+                  root / "s1_comparison", root / "s1_data"):
+        # Preserve the native ZIP and source-pin readers' relative dependencies.
+        dependency = "toml_v1" if source.name in ("s1_comparison", "s1_data") else "flate2"
+        library = root.parents[1] / "libraries" / dependency
+        target = stage / "libraries" / dependency
+        shutil.copytree(library / "src", target / "src")
+        shutil.copy2(library / "Kamotsu.toml", target)
+        stage = stage / "formal/native" / source.name
+        stage.mkdir(parents=True)
+    elif source == root / "windows/core_sources":
         # Mirror the relative dependency inside the disposable work tree.
         # Only checkout sources participate. Evidence cannot supply a path.
         library = stage / "core_tree"
@@ -36,6 +54,23 @@ def _checker(package, *, binary=None):
         shutil.copy2(root / "core_tree/Kamotsu.toml", library)
         stage = stage / "windows/core_sources"
         stage.mkdir(parents=True)
+    elif source in (root / "frame_obligations", root / "frame_trace"):
+        dependencies = ["frame_distance"]
+        if source.name == "frame_trace":
+            dependencies.extend(["word_terms", "frame_machine"])
+        for dependency in dependencies:
+            library = stage / dependency
+            shutil.copytree(root / dependency / "src", library / "src")
+            shutil.copy2(root / dependency / "Kamotsu.toml", library)
+        stage = stage / source.name
+        stage.mkdir()
+    elif source == root / "release/literal_machine":
+        for dependency in ("word_terms", "frame_machine", "release/term_bindings"):
+            library = stage / dependency
+            shutil.copytree(root / dependency / "src", library / "src")
+            shutil.copy2(root / dependency / "Kamotsu.toml", library)
+        stage = stage / "release/literal_machine"
+        stage.mkdir()
     elif source in (root / "release/slot_claims", root / "release/frame_paths"):
         library = stage / "term_bindings"
         shutil.copytree(root / "release/term_bindings/src", library / "src")
@@ -75,9 +110,14 @@ def replay(cnf, proof):
         raise ValueError(checked.stderr.strip() or "native RUP checker failed")
 
 
-def run_checker(package, args, inputs, *, trailing=(), binary=None):
+def checker_path(package, *, binary=None):
+    """Reuse the same checked executable for in-memory and file-based jobs."""
     with _build:
-        checker = _checker(package) if binary is None else _checker(package, binary=binary)
+        return _checker(package) if binary is None else _checker(package, binary=binary)
+
+
+def run_checker(package, args, inputs, *, trailing=(), binary=None):
+    checker = checker_path(package, binary=binary)
     with tempfile.TemporaryDirectory(prefix="core-inputs-") as temp:
         paths = []
         for i, data in enumerate(inputs):
@@ -104,6 +144,81 @@ def qualified_calls(core, value, *, source_locations=True):
 
 def binding_digest(core, fragment, *, source_locations=True):
     return core_check("digest" if source_locations else "digest-no-spans", core, fragment).decode()
+
+
+def formatter_cache(core):
+    return run_checker("release/literal_machine", ["symbol"], [encoded([fn["name"] for fn in core["fns"]])]).decode()
+
+
+def frame_replay(mode, image, core, out):
+    """Use the standalone linked-frame observer on in-memory suite inputs."""
+    with tempfile.TemporaryDirectory(prefix="frame-replay-") as temp:
+        binary, program = Path(temp) / "image", Path(temp) / "core"
+        binary.write_bytes(image.data)
+        program.write_bytes(encoded(core))
+        env = os.environ.copy()
+        for package in ("image", "core_tables", "frame_trace", "frame_obligations"):
+            key = "IMAGE_READER" if package == "image" else package.upper()
+            env["MAKOTO_" + key] = str(checker_path(package))
+
+        def entry(name, folder):
+            args = ["sh", HERE / "frame_trace.sh", binary, program, "--entry", name, "--output", folder]
+            return json.loads(subprocess.check_output(args, env=env))
+
+        if mode == "header":
+            return entry("write_header", out)
+        if mode == "write":
+            names = ("seal_frame", "write_frame")
+        elif mode == "read":
+            bounded = any(f["name"] == {"module": "frame", "name": "inspect_header_bounded"} for f in core["fns"])
+            names = ("open_frame",) if bounded else ("inspect_header", "open_frame")
+        else:
+            raise ValueError("unknown frame entry group")
+        return [entry(name, out / name) for name in names]
+
+
+def literal_replay(mode, image, core, out, *dependencies, replay=None, vector=None, scalar=None):
+    """Pass in-memory suite inputs to the standalone native replay commands."""
+    with tempfile.TemporaryDirectory(prefix="literal-replay-") as temp:
+        binary, program = Path(temp) / "image", Path(temp) / "core"
+        binary.write_bytes(image.data)
+        program.write_bytes(core.read_bytes() if isinstance(core, Path) else encoded(core))
+        packages = ["image", "core_tables", "release/literal_machine"]
+        if mode in ("public", "cache"):
+            packages.append("frame_obligations")
+        if mode in ("format", "parse"):
+            packages.append("release/fixture_progress")
+        if mode in ("format", "slots"):
+            packages.append("release/term_projection")
+        if mode == "parse":
+            packages.extend(["release/progress_audit", "release/parse_paths"])
+        if mode == "slots":
+            packages.append("release/slot_claims")
+        if mode == "domains":
+            packages.append("release/literal_loans")
+        env = os.environ.copy()
+        for package in packages:
+            key = "IMAGE_READER" if package == "image" else Path(package).name.upper()
+            env["MAKOTO_" + key] = str(checker_path(package))
+        if mode in ("public", "cache"):
+            def entry(label, folder):
+                args = ["sh", HERE / "literal_io.sh", binary, program, "--entry", label, "--output", folder]
+                return json.loads(subprocess.check_output(args, env=env))
+
+            if mode == "cache":
+                return entry(mode, out)
+            return [entry(label, out / label) for label in ("parse", "format")]
+        receipt = {"parse": "literal-parse-progress", "format": "literal-format-progress",
+                   "slots": "link-slot-literal", "domains": "domains"}[mode]
+        args = ["sh", HERE / "release/literal_format_progress.sh"]
+        if mode != "format":
+            args.append("--" + mode)
+        args.extend([binary, program, out, *dependencies])
+        for option, value in (("replay", replay), ("vector", vector), ("scalar", scalar)):
+            if value is not None:
+                args.extend(["--" + option, value])
+        subprocess.run(args, env=env, stdout=subprocess.DEVNULL, check=True)
+        return json.loads((out / (receipt + ".json")).read_bytes())
 
 
 HERE = Path(__file__).resolve().parent
@@ -150,41 +265,17 @@ def _module_check(mode, data):
 
 
 def closure(seeds, paths, *, artifact_roots):
-    """Follow Makoto's requests for Lean import resolutions and exact source/object pairs."""
-    from flow import PIN
-    from norito import sha
-    lib = (PIN/'.lake/build/lib/lean').resolve()
-    builtin = Path(subprocess.check_output(['lean','--print-prefix'], cwd=PIN, text=True).strip())/'lib/lean'
-    paths = [p.resolve() for p in paths]
-    env = dict(os.environ, LEAN_PATH=os.pathsep.join(map(str,paths)))
-    task = dict(library=lib.as_posix(), project=PIN.resolve().as_posix(), builtins=builtin.resolve().as_posix(),
-                roots=sorted({p.as_posix() for p in paths} | {p.resolve().as_posix() for p in artifact_roots}),
-                seeds=[p.resolve().as_posix() for p in seeds], observations=[])
-
-    def deps(src):
-        text = subprocess.check_output(['lean','--deps',str(src)], cwd=PIN, env=env, text=True)
-        result = []
-        for dep in text.splitlines():
-            path = Path(dep)
-            if not path.is_absolute() or path.suffix != '.olean':
-                raise ValueError('unexpected Lean import resolution: '+dep)
-            result.append(path.resolve().as_posix())
-        return result
-
-    with tempfile.TemporaryDirectory(prefix='norito-imports-') as tmp:
-        probe = Path(tmp)/'Imports.lean'
-        probe.write_bytes(_module_check('probe',task))
-        task['imports'] = deps(probe)
-    while True:
-        action = json.loads(_module_check('advance',task))
-        if 'archive' in action:
-            return action['archive']
-        obj, src, name = action['read']
-        if not Path(obj).is_file():
-            raise ValueError('unbound compiled import '+obj)
-        if not Path(src).is_file():
-            raise ValueError('missing checked Lean text for '+name)
-        task['observations'].append([obj,sha(Path(src).read_bytes()),sha(Path(obj).read_bytes()),deps(src)])
+    """Ask the native archive checker for the transitive source/object inventory."""
+    reader = checker_path("release/module_identity")
+    result = subprocess.run(
+        ["bash", HERE / "release/module_identity/resolve.sh",
+         *(arg for path in paths for arg in ("-I", path)),
+         *(arg for path in artifact_roots for arg in ("--root", path)), "--", *seeds],
+        env=dict(os.environ, MAKOTO_MODULE_IDENTITY=str(reader)), capture_output=True,
+    )
+    if result.returncode:
+        raise ValueError(result.stderr.decode().strip() or "invalid Lean module observations")
+    return json.loads(result.stdout)
 
 
 def assert_objects(expected, actual):
@@ -194,7 +285,7 @@ def assert_objects(expected, actual):
 @lru_cache(maxsize=None)
 def recompile_support(name, source_hash, object_hash):
     """Compile each project support module from its recorded source with Lake's setup."""
-    from flow import PIN
+    from macho import PIN
     from norito import sha
     rel = Path(*name.split('.'))
     src = (PIN/rel).with_suffix('.lean')
@@ -251,7 +342,7 @@ def stale_archive_control(directory, paths):
 def module_identity_sources():
     """Return archive checker inputs for gates that record their verification sources."""
     package = HERE/'release/module_identity'
-    return [package/'Kamotsu.toml', *sorted((package/'src').glob('*.mkt'))]
+    return [package/'Kamotsu.toml', package/'resolve.sh', *sorted((package/'src').glob('*.mkt'))]
 
 
 def binding_controls():

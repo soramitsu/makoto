@@ -1,0 +1,227 @@
+use std::bytes::equal;
+use std::bytes::copy;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::json::item;
+use std::json_value::member_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::encoded;
+use std::json_object::Index;
+use std::json_object::get;
+use std::template::render_one;
+
+fn boundary(text: &[u8], at: usize) -> bool {
+    if at == 0 { return true; }
+    if at > text.len() { return false; }
+    let c = text[at-1];
+    !(c == 95 || (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122))
+}
+
+struct Calls {
+    name: Vec<u8>,
+    count: usize,
+}
+
+fn references(text: &[u8], sail: bool) -> Option<Calls> uses alloc {
+    let pattern = if sail { copy(b"execute_@w@@s@(")? } else { copy(b"zexecute_@w@@s@(")? };
+    let hits = std::byte_pattern::all(&text,&pattern)?;
+    let mut name: Vec<u8> = vec_new();
+    let mut count = 0usize;
+    for i in 0usize..hits.len() {
+        if i >= hits.len() { return None; }
+        let a = hits[i].start;
+        if !boundary(&text,a) { continue; }
+        let id = std::byte_fields::identifier(&text,a)?;
+        if id.start != a || a > id.end { return None; }
+        if count == 0 { name = copy(&text[a..id.end])?; }
+        else if !equal(&name,&text[a..id.end]) { return None; }
+        if count == usize::MAX { return None; }
+        count += 1;
+    }
+    Some(Calls { name:name,count:count })
+}
+
+fn insert(key: &[u8]) -> bool {
+    equal(&key,b"zdecode_ins_advsimd_elt_aarch64_instrs_vector_transfer_vector_insert")
+}
+
+// Only four element sizes survive the explicit size <= 3 test. Each
+// case has a 64-bit and a 128-bit source with that same element size.
+fn sizes(text: &[u8], name: &[u8], sail: bool) -> Option<()> uses alloc {
+    let pattern = if sail {
+        render_one(b"@0@(d, dst_index, @@d@@, @@d@@, n, src_index)",&name)?
+    } else {
+        render_one(b"@0@(zd, zghz3@@d@@, INT64_C(@@d@@), INT64_C(@@d@@), zn, zghz3@@d@@)",&name)?
+    };
+    let values = std::byte_pattern::all(&text,&pattern)?;
+    let count = if sail { 12usize } else { 8usize };
+    if values.len() != count { return None; }
+    let widths = [8u64,16u64,32u64,64u64,128u64,256u64];
+    for i in 0usize..values.len() {
+        if i >= values.len() || i/2 >= 6 { return None; }
+        let j = if sail { 0usize } else { 1usize };
+        if j+1 >= values[i].captures.len() { return None; }
+        let element = std::decimal::canonical_u64(&values[i].captures[j])?;
+        let width = std::decimal::canonical_u64(&values[i].captures[j+1])?;
+        let expected = if i%2 == 0 { 64u64 } else { 128u64 };
+        if element != widths[i/2] || width != expected { return None; }
+    }
+    Some(())
+}
+
+struct Edge {
+    op: Vec<u8>,
+    target: Vec<u8>,
+    before: usize,
+    after: usize,
+}
+
+fn calls(key: &[u8], source: &[u8], code: &[u8]) -> Option<Edge> uses alloc {
+    let sail = references(&source,true)?;
+    let c = references(&code,false)?;
+    if sail.count == 0 { return None; }
+    let target = sail::encode(&sail.name)?;
+    if c.count == 0 {
+        if sail.count != 1 { return None; }
+    } else {
+        if !equal(&target,&c.name) { return None; }
+        if insert(&key) {
+            let guard = b"if size > 3 then {\n        throw(Error_Undefined())\n    };";
+            let width = b"let 'esize = (8 << size);";
+            if sail.count != 12 || c.count != 8 || find(&source,&guard,0) == source.len() ||
+               find(&source,&width,0) == source.len() { return None; }
+            sizes(&source,&sail.name,true)?;
+            sizes(&code,&target,false)?;
+        } else if c.count != sail.count { return None; }
+    }
+    Some(Edge { op:copy(&sail.name)?,target:target,before:sail.count,after:c.count })
+}
+
+fn record(row: &Edge) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[\"");
+    put(&mut out,&row.target);
+    put(&mut out,b"\",");
+    number(&mut out,row.before as u64);
+    put(&mut out,b",");
+    number(&mut out,row.after as u64);
+    put(&mut out,b"]");
+    finish(out)
+}
+
+pub fn direct(key: &[u8], source: &[u8], code: &[u8]) -> Option<Vec<u8>> {
+    let row = calls(&key,&source,&code)?;
+    let doc = record(&row)?;
+    if doc.len() <= 2 { return None; }
+    Some(doc)
+}
+
+fn missing(table: &Index, name: &[u8]) -> bool {
+    match get(&table,&name) { Some(_) => false, None => true, }
+}
+
+fn inventory(table: &Index, targets: &std::byte_pool::Pool) -> bool {
+    if std::byte_pool::size(&targets) != 2573 { return false; }
+    let mut seen = 0usize;
+    for i in 0usize..table.keys.len() {
+        if i >= table.keys.len() { return false; }
+        let a = table.keys[i].start;
+        let b = table.keys[i].end;
+        if a > b || b > table.names.len() { return false; }
+        if !starts_with(&table.names[a..b],b"zexecute_") { continue; }
+        match locate(&targets,&table.names[a..b]) {
+            None => { return false; },
+            Some(_) => {},
+        }
+        if seen >= 2573 { return false; }
+        seen += 1;
+    }
+    seen == 2573
+}
+
+fn refused(samples: &[Vec<u8>], before: &[u8], after: &[u8]) -> bool uses alloc {
+    for i in 0usize..samples.len() {
+        if i >= samples.len() { return false; }
+        if find(&samples[i],&before,0) < samples[i].len() {
+            return leaf::rejects(&samples[i],&before,&after);
+        }
+    }
+    false
+}
+
+fn controls(samples: &[Vec<u8>]) -> bool uses alloc {
+    refused(&samples,b"zConditionPassed(",b"zInITBlock(") &&
+    refused(&samples,b"if (have_exception)",b"if (!have_exception)") &&
+    refused(&samples,b"UINT64_C(0xE)",b"UINT64_C(0xF)") &&
+    refused(&samples,b"UINT64_C(0xF)",b"UINT64_C(0xE)") &&
+    refused(&samples,b"zError_Unpredictable(",b"zError_Undefined(") &&
+    refused(&samples,b"zHaveFeatCLRBHB(",b"zHaveSelfHostedTrace(") &&
+    refused(&samples,b"zHaveSBExt(",b"zConditionPassed(") &&
+    refused(&samples,b"zInITBlock(",b"zConditionPassed(") &&
+    refused(&samples,b"have_exception = true",b"have_exception = false") &&
+    refused(&samples,b"return UNIT;",b"return zEndOfInstruction(UNIT);")
+}
+
+pub fn observe(declarations: &[u8], signatures: &[u8], full: &[u8], model: &[u8]) -> Option<Vec<u8>> {
+    let rows = member_offsets(&declarations,item(&declarations,0,0))?;
+    let helpers = std::json_object::index(&declarations,item(&declarations,0,1))?;
+    let sig = std::json_object::index(&signatures,0)?;
+    if rows.len() != 3939 || sig.keys.len() != rows.len() { return None; }
+    let spans = index::definitions(&model)?;
+    let definitions = std::json_object::index(&spans,0)?;
+    let mut targets = pool();
+    let mut leaves = pool();
+    let mut found_insert = false;
+    let mut samples: Vec<Vec<u8>> = vec_new();
+    let mut refs: Vec<u8> = vec_new();
+    let mut erased: Vec<u8> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let key = string(&declarations,rows[i].key)?;
+        let at = rows[i].value;
+        let source = string(&declarations,item(&declarations,at,0))?;
+        let params = get(&sig,&key)?;
+        let pair = get(&definitions,&key)?;
+        let a = unsigned(&spans,item(&spans,pair,0))?;
+        let b = unsigned(&spans,item(&spans,pair,1))?;
+        if a > b || b > model.len() as u64 { return None; }
+        let lo = a as usize;
+        let hi = b as usize;
+        if lo > hi || hi > model.len() { return None; }
+        let row = calls(&key,&source,&model[lo..hi])?;
+        let entry = record(&row)?;
+        std::json_members::add(&mut refs,&key,&entry,false)?;
+        if insert(&key) { found_insert = true; }
+        if row.after != 0 {
+            let id = intern(&mut targets,&row.target)?;
+            if id >= 2573 { return None; }
+            continue;
+        }
+        if !missing(&definitions,&row.target) { return None; }
+        let code = copy(&model[lo..hi])?;
+        let file = string(&declarations,item(&declarations,at,1))?;
+        let line = unsigned(&declarations,item(&declarations,at,2))?;
+        let decl = encoded(&signatures,params)?;
+        let expr = string(&declarations,get(&helpers,&row.op)?)?;
+        let body = leaf::terminal(&key,&row.op,&expr,&full,&source,&file,line,&decl,&code)?;
+        std::json_members::add(&mut erased,&key,&body,false)?;
+        let id = intern(&mut leaves,&row.op)?;
+        if id >= 15 { return None; }
+        let ok = vec_try_reserve(&mut samples,1);
+        if !ok { return None; }
+        vec_push(&mut samples,code);
+    }
+    if samples.len() != 30 || !found_insert || std::byte_pool::size(&leaves) != 15 ||
+       !inventory(&definitions,&targets) || !controls(&samples) { return None; }
+    let doc = std::template::render_two(b"[{@0@},{@1@}]",&refs,&erased)?;
+    if doc.len() <= 2 { return None; }
+    Some(doc)
+}

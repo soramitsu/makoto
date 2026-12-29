@@ -1,0 +1,282 @@
+/// Decode an array of unsigned decimal bytes at a value offset in a
+/// validated compact JSON document. Reject non-integers and overflow.
+pub fn octets(doc: &[u8], pos: usize) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result {
+        Some(out) => pos < doc.len() && out.len() <= doc.len() - pos,
+        None => true,
+    };
+
+example octets(b"[]",0) admits Some([]);
+example octets(b"{\"n\":[0,127,255]}",5) admits Some([0,127,255]);
+example octets(b"[255,0]",0) admits Some([255,0]);
+example octets(b"[-1]",0) admits None;
+example octets(b"[256]",0) admits None;
+example octets(b"[1.0]",0) admits None;
+example octets(b"[true]",0) admits None;
+example octets(b"[\"9\"]",0) admits None;
+example octets(b"[[]]",0) admits None;
+example octets(b"[]",2) forbids Some([]);
+
+/// Reverse the immediate elements of one array in a validated compact
+/// JSON document. Use a byte offset as returned by json::field or
+/// json::item. Preserve nested arrays, token spelling and all surrounding
+/// bytes. Reject non-array values, missing offsets and positions in strings.
+pub fn reverse(doc: &[u8], pos: usize) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result {
+        Some(out) => pos < doc.len() && out.len() == doc.len(),
+        None => true,
+    };
+
+example reverse(b"[]", 0) admits Some([91,93]);
+example reverse(b"[42]", 0) admits Some([91,52,50,93]);
+example reverse(b"[10,2,3]", 0) admits Some([91,51,44,50,44,49,48,93]);
+example reverse(b"{\"a\":[1,2]}", 5) admits Some([123,34,97,34,58,91,50,44,49,93,125]);
+example reverse(b"[0,[1,2],3]", 0) admits Some([91,51,44,91,49,44,50,93,44,48,93]);
+example reverse(b"[0,[1,2],3]", 3) admits Some([91,48,44,91,50,44,49,93,44,51,93]);
+example reverse(b"[\"x,y\",1]", 0) admits Some([91,49,44,34,120,44,121,34,93]);
+example reverse(b"[\"\\u0061\",1]", 0) admits Some([91,49,44,34,92,117,48,48,54,49,34,93]);
+example reverse(b"{}", 0) admits None;
+example reverse(b"[1,2]", 1) admits None;
+example reverse(b"\"[1,2]\"", 1) admits None;
+example reverse(b"[]", 2) admits None;
+example reverse(b"[1,]", 0) admits None;
+example reverse(b"", 0) forbids Some([]);
+
+/// Index the objects in a validated compact JSON array by a string field.
+/// Look up the original object offsets with json_object::get. Field names
+/// and values use decoded UTF-8, so equivalent escapes cannot hide a
+/// duplicate. Reject repeated member names, absent fields, nonstring keys
+/// and repeated key values. Keep the indexed document unchanged.
+pub fn index_by_string(doc: &[u8], pos: usize, key: &[u8]) -> Option<std::json_object::Index>
+    uses alloc
+    ensures match result {
+        Some(table) => pos < doc.len() && table.keys.len() < doc.len(),
+        None => true,
+    };
+
+example index_by_string(b"[]",0,b"id") admits Some(std::json_object::Index { names:[], keys:[] });
+example index_by_string(b"[{\"id\":\"b\"},{\"id\":\"a\"}]",0,b"id") admits Some(std::json_object::Index {
+    names:[98,97], keys:[std::byte_index::Key { start:1, end:2, value:12 },std::byte_index::Key { start:0, end:1, value:1 }] });
+example index_by_string(b"[{\"i\\u0064\":\"x\"}]",0,b"id") admits Some(std::json_object::Index {
+    names:[120], keys:[std::byte_index::Key { start:0, end:1, value:1 }] });
+example index_by_string(b"[{\"id\":\"x\"},{\"id\":\"\\u0078\"}]",0,b"id") admits None;
+example index_by_string(b"[{\"id\":\"x\",\"id\":\"y\"}]",0,b"id") admits None;
+example index_by_string(b"[{\"name\":\"x\"}]",0,b"id") admits None;
+example index_by_string(b"[{\"id\":0}]",0,b"id") admits None;
+example index_by_string(b"[null]",0,b"id") admits None;
+example index_by_string(b"[]",2,b"id") forbids Some(std::json_object::Index { names:[], keys:[] });
+
+/// Join the decoded UTF-8 strings in an array at a byte offset in a
+/// validated compact JSON document. A separator is inserted only between
+/// elements. Empty arrays yield empty bytes. Reject non-string elements.
+pub fn join_strings(doc: &[u8], pos: usize, separator: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(_) => pos < doc.len(), None => true, };
+
+example join_strings(b"[]",0,b"/") admits Some([]);
+example join_strings(b"[\"\", \"a\"]",0,b"|") admits None;
+example join_strings(b"[\"\",\"a\",\"\"]",0,b"|") admits Some([124,97,124]);
+example join_strings(b"[\"a,b\",\"\\u96ea\"]",0,b"::") admits Some([97,44,98,58,58,233,155,170]);
+example join_strings(b"{\"x\":[\"a\",\"b\"]}",5,b"") admits Some([97,98]);
+example join_strings(b"[\"foo\",null]",0,b",") admits None;
+example join_strings(b"[[\"x\"]]",0,b",") admits None;
+example join_strings(b"{}",0,b"/") admits None;
+example join_strings(b"[\"x\"]",5,b"-") forbids Some([]);
+
+/// Select elements from a validated compact JSON array using an equally
+/// long array of integer tokens 0 or 1. Keep the original spelling and
+/// order of the selected values. The result is a standalone array, even
+/// if the input arrays are nested in larger documents.
+pub fn select_mask(doc: &[u8], pos: usize, mask: &[u8], offset: usize) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result {
+        Some(v) => pos < doc.len() && offset < mask.len() && v.len() >= 2 && v.len() <= doc.len()-pos,
+        None => true,
+    };
+
+example select_mask(b"[1,2,3]",0,b"[1,0,1]",0) admits Some([91,49,44,51,93]);
+example select_mask(b"[[1,[3]]]",1,b"{\"x\":[0,1]}",5) admits Some([91,91,51,93,93]);
+example select_mask(b"[\"a\",[]]",0,b"[0,0]",0) admits Some([91,93]);
+example select_mask(b"[]",0,b"[]",0) admits Some([91,93]);
+example select_mask(b"[1]",0,b"[]",0) admits None;
+example select_mask(b"[]",0,b"[1]",0) admits None;
+example select_mask(b"[1,2]",0,b"[1,2]",0) admits None;
+example select_mask(b"[{}]",0,b"[true]",0) admits None;
+example select_mask(b"[[1]]",0,b"[1.0]",0) admits None;
+example select_mask(b"[]",2,b"[]",0) forbids Some([91,93]);
+
+/// Extract the half-open range start..stop as a standalone array.
+/// The input is a validated compact JSON document with an array at pos.
+/// Preserve embedded objects, number spellings and string escapes.
+/// Reject reversed bounds and endpoints beyond the original length.
+pub fn subarray(doc: &[u8], pos: usize, start: usize, stop: usize) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result {
+        Some(data) => start <= stop && pos < doc.len() && data.len() >= 2 && data.len() <= doc.len()-pos,
+        None => true,
+    };
+
+example subarray(b"[]",0,0,0) admits Some([91,93]);
+example subarray(b"[1,2]",0,2,2) admits Some([91,93]);
+example subarray(b"[0,[1,2],3]",0,1,2) admits Some([91,91,49,44,50,93,93]);
+example subarray(b"{\"x\":[1,-0,1e9]}",5,1,3) admits Some([91,45,48,44,49,101,57,93]);
+example subarray(b"[\"\\u0061\",{}]",0,0,2) admits Some([91,34,92,117,48,48,54,49,34,44,123,125,93]);
+example subarray(b"[1]",0,1,2) admits None;
+example subarray(b"{}",0,0,0) admits None;
+example subarray(b"[]",0,1,0) forbids Some([91,93]);
+example subarray(b"",0,0,0) forbids Some([]);
+
+/// Transpose an array of equal-length arrays at pos in a validated compact
+/// JSON document. Preserve the spelling of each value and return a standalone
+/// array. Empty input and zero-width rows yield an empty array. Reject unequal
+/// lengths so combining columns cannot silently discard entries.
+pub fn transpose(doc: &[u8], pos: usize) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result {
+        Some(data) => pos < doc.len() && data.len() >= 2,
+        None => true,
+    };
+
+example transpose(b"[]",0) admits Some([91,93]);
+example transpose(b"[[],[]]",0) admits Some([91,93]);
+example transpose(b"[[1,2],[3,4]]",0) admits Some([91,91,49,44,51,93,44,91,50,44,52,93,93]);
+example transpose(b"[[1,2,3]]",0) admits Some([91,91,49,93,44,91,50,93,44,91,51,93,93]);
+example transpose(b"{\"a\":[[-0],[\"\\u0061\"],[[2]]]}",5) admits Some([91,91,45,48,44,34,92,117,48,48,54,49,34,44,91,50,93,93,93]);
+example transpose(b"[[1],[]]",0) admits None;
+example transpose(b"[[],[1]]",0) admits None;
+example transpose(b"[{},[]]",0) admits None;
+example transpose(b"null",0) admits None;
+example transpose(b"[]",2) forbids Some([91,93]);
+
+/// In a validated compact document, locate the sole array element whose
+/// string field named key decodes to value. Other field values may repeat.
+/// Reject ambiguous member names, missing fields and non-string fields.
+pub fn unique_by_string(doc: &[u8], pos: usize, key: &[u8], value: &[u8])
+    -> Option<usize> uses alloc
+    ensures match result { Some(row) => pos < row && row < doc.len(), None => true, };
+
+example unique_by_string(b"[{\"k\":\"a\"},{\"k\":\"a\"},{\"k\":\"b\"}]",0,b"k",b"b") admits Some(21);
+example unique_by_string(b"{\"x\":[{\"\\u006b\":\"\\u0061\"}]}",5,b"k",b"a") admits Some(6);
+example unique_by_string(b"[{\"k\":\"a\"},{\"k\":\"\\u0061\"}]",0,b"k",b"a") admits None;
+example unique_by_string(b"[{\"k\":\"a\",\"k\":\"b\"}]",0,b"k",b"a") admits None;
+example unique_by_string(b"[{\"k\":\"a\"},{}]",0,b"k",b"a") admits None;
+example unique_by_string(b"[{\"k\":1}]",0,b"k",b"1") admits None;
+example unique_by_string(b"[{\"k\":\"a\"}]",0,b"k",b"b") admits None;
+example unique_by_string(b"[]",0,b"k",b"") forbids Some(0);
+
+/// Match an ordered array of diagnostic messages in a validated compact
+/// JSON document. Each decoded string must contain the corresponding
+/// nonempty byte pattern. Separate patterns with the specified byte.
+/// An empty pattern list matches only an empty array. Missing, extra,
+/// empty or nonstring entries cannot satisfy a required pattern.
+pub fn messages_contain(doc: &[u8], pos: usize, patterns: &[u8], delimiter: u8) -> Option<bool>
+    uses alloc
+    ensures match result {
+        Some(_) => pos < doc.len(),
+        None => true,
+    };
+
+example messages_contain(b"[]",0,b"",124) admits Some(true);
+example messages_contain(b"[]",0,b"x",124) admits Some(false);
+example messages_contain(b"[\"x\"]",0,b"",124) admits Some(false);
+example messages_contain(b"[\"left\",\"right\"]",0,b"eft|rig",124) admits Some(true);
+example messages_contain(b"[\"left\",\"right\"]",0,b"rig|eft",124) admits Some(false);
+example messages_contain(b"[\"a\",\"b\"]",0,b"a",124) admits Some(false);
+example messages_contain(b"[\"a\"]",0,b"a|b",124) admits Some(false);
+example messages_contain(b"[\"a\"]",0,b"a|",124) admits Some(false);
+example messages_contain(b"[\"a\",\"b\"]",0,b"|b",124) admits Some(false);
+example messages_contain(b"[\"a\",\"b\",\"c\"]",0,b"a||c",124) admits Some(false);
+example messages_contain(b"[\"a\",null]",0,b"a|b",124) admits Some(false);
+example messages_contain(b"[\"\"]",0,b"x",124) admits Some(false);
+example messages_contain(b"{\"m\":[\"a\\u0062\",\"c\"]}",5,b"ab,c",44) admits Some(true);
+example messages_contain(b"[\"a|b\"]",0,b"a|b",44) admits Some(true);
+example messages_contain(b"{}",0,b"",124) admits None;
+example messages_contain(b"[]",2,b"x",124) forbids Some(true);
+
+/// Concatenate two complete JSON arrays. Validate both inputs and remove
+/// whitespace outside strings. Preserve nested values, duplicate elements,
+/// string escapes and number spellings in their original order.
+pub fn concat(left: &[u8], right: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result {
+        Some(out) => left.len() >= 2 && right.len() >= 2 && out.len() >= 2,
+        None => true,
+    };
+
+example concat(b"[]",b"[]") admits Some([91,93]);
+example concat(b" [ ] ",b"[1]") admits Some([91,49,93]);
+example concat(b"[ 2 ]",b"[]") admits Some([91,50,93]);
+example concat(b"[1, 1]",b"[[]]") admits Some([91,49,44,49,44,91,93,93]);
+example concat(b"[\"\\u0061\"]",b"[-0, 1e9]") admits Some([91,34,92,117,48,48,54,49,34,44,45,48,44,49,101,57,93]);
+example concat(b"[\"a b\"]",b"[{}]") admits Some([91,34,97,32,98,34,44,123,125,93]);
+example concat(b"{}",b"[]") admits None;
+example concat(b"[]",b"[1] [2]") admits None;
+example concat(b"[1,]",b"[]") admits None;
+example concat(b"",b"[]") forbids Some([91,93]);
+
+/// Return object offsets in ascending order of the selected decimal string
+/// field in a validated compact JSON array. Keys must be unique canonical
+/// unsigned 64-bit integers, including after string escape decoding.
+pub fn order_by_decimal(doc: &[u8], pos: usize, key: &[u8]) -> Option<Vec<usize>>
+    uses alloc
+    ensures match result {
+        Some(rows) => pos < doc.len() && rows.len() < doc.len(),
+        None => true,
+    };
+
+example order_by_decimal(b"[]",0,b"k") admits Some([]);
+example order_by_decimal(b"[{\"k\":\"10\"},{\"k\":\"2\"},{\"k\":\"0\"}]",0,b"k") admits Some([22,12,1]);
+example order_by_decimal(b"[{\"k\":\"18446744073709551615\"},{\"k\":\"9\"}]",0,b"k") admits Some([30,1]);
+example order_by_decimal(b"{\"n\":[{\"k\":\"10\"},{\"k\":\"\\u0031\"}]}",5,b"k") admits Some([17,6]);
+example order_by_decimal(b"[{\"k\":\"1\"},{\"k\":\"\\u0031\"}]",0,b"k") admits None;
+example order_by_decimal(b"[{\"k\":\"18446744073709551616\"}]",0,b"k") admits None;
+example order_by_decimal(b"[{\"k\":\"01\"}]",0,b"k") admits None;
+example order_by_decimal(b"[{\"k\":\"-1\"}]",0,b"k") admits None;
+example order_by_decimal(b"[{\"k\":1}]",0,b"k") admits None;
+example order_by_decimal(b"[{}]",0,b"k") admits None;
+example order_by_decimal(b"[]",2,b"k") forbids Some([]);
+
+/// Return object offsets sorted by a unique unsigned 64-bit JSON number
+/// field. Inputs are validated compact JSON. The field must be a canonical
+/// integer literal. Use order_by_decimal for decimal strings.
+pub fn order_by_unsigned(doc: &[u8], pos: usize, key: &[u8]) -> Option<Vec<usize>>
+    uses alloc
+    ensures match result {
+        Some(rows) => pos < doc.len() && rows.len() < doc.len(),
+        None => true,
+    };
+
+example order_by_unsigned(b"[]",0,b"k") admits Some([]);
+example order_by_unsigned(b"[{\"k\":10},{\"k\":2},{\"k\":0}]",0,b"k") admits Some([18,10,1]);
+example order_by_unsigned(b"[{\"k\":18446744073709551615},{\"k\":9}]",0,b"k") admits Some([28,1]);
+example order_by_unsigned(b"{\"n\":[{\"k\":10},{\"k\":2}]}",5,b"k") admits Some([15,6]);
+example order_by_unsigned(b"[{\"k\":1},{\"k\":1}]",0,b"k") admits None;
+example order_by_unsigned(b"[{\"k\":\"1\"}]",0,b"k") admits None;
+example order_by_unsigned(b"[{\"k\":18446744073709551616}]",0,b"k") admits None;
+example order_by_unsigned(b"[{\"k\":-1}]",0,b"k") admits None;
+example order_by_unsigned(b"[{\"k\":1.0}]",0,b"k") admits None;
+example order_by_unsigned(b"[{\"k\":1e1}]",0,b"k") admits None;
+example order_by_unsigned(b"[{}]",0,b"k") admits None;
+example order_by_unsigned(b"[]",2,b"k") forbids Some([]);
+
+/// Return a compact array of strings in Unicode scalar order. Supply a
+/// value offset in a validated compact JSON document. When unique is
+/// true, reject equal decoded strings. Otherwise retain every occurrence.
+pub fn sorted_strings(doc: &[u8], pos: usize, unique: bool) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result {
+        Some(out) => pos < doc.len() && out.len() >= 2,
+        None => true,
+    };
+
+example sorted_strings(b"[]",0,true) admits Some([91,93]);
+example sorted_strings(b"[\"b\",\"a\",\"\"]",0,true) admits Some([91,34,34,44,34,97,34,44,34,98,34,93]);
+example sorted_strings(b"{\"s\":[\"b\",\"\\u0061\"]}",5,false) admits Some([91,34,97,34,44,34,98,34,93]);
+example sorted_strings(b"[\"a\",\"\\u0061\"]",0,false) admits Some([91,34,97,34,44,34,97,34,93]);
+example sorted_strings(b"[\"a\",\"\\u0061\"]",0,true) admits None;
+example sorted_strings(b"[\"\",\"x\",\"\"]",0,true) admits None;
+example sorted_strings(b"[true]",0,false) admits None;
+example sorted_strings(b"{}",0,true) admits None;
+example sorted_strings(b"[]",2,false) forbids Some([91,93]);

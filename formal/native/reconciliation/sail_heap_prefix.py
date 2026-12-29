@@ -1,19 +1,23 @@
 """Check all reported allocation and guard lifetimes in the 96-step retail entry.
 
 Only use --build with a trusted local build. An archived run is read as
-bounded data. The guard dictionary is an encoding of the entire wire log.
+bounded data. The guard dictionary encodes the entire wire log. Use
+--controls with MAKOTO_TEST_PREFIX_RUN for archive mutations and, optionally,
+MAKOTO_TEST_PREFIX_LEAN and MAKOTO_TEST_LEAN_BIN for kernel checks.
 """
 import argparse
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
-from struct import iter_unpack, pack
+from struct import iter_unpack, pack, unpack_from
+import sys
+from tempfile import TemporaryDirectory
 
 if __package__:
-    from . import sail_heap_transient as transient, sail_entry
+    from . import sail_heap_transient as transient
 else:
     import sail_heap_transient as transient
-    import sail_entry
 
 epoch, cert, heap = transient.epoch, transient.cert, transient.heap
 read, check = transient.read, transient.check
@@ -87,10 +91,11 @@ def read_wire(run):
         blobs[name] = blob
     cuts = list(iter_unpack("<5Q", blobs["cuts.bin"]))
     pcs = [0x100174000+offset for offset, in iter_unpack("<I", blobs["0/pc.bin"])]
-    packets = sail_entry.buffers(blobs["instructions.bin"])
+    packets = json.loads(heap.run_checker("reconciliation/entry_pieces", ["buffers"], [blobs["instructions.bin"]]))
     previous = 0
-    for (start, model, end, pc, word), (_, packet), here, after in zip(
+    for (start, model, end, pc, word), (_, literal), here, after in zip(
             cuts, packets, pcs, pcs[1:]+[0x1001b89d0], strict=True):
+        packet = int(literal, 16)
         check(pc == here and (packet >> 64) % 2**32 == word and packet % 2**64 == after,
               "new PC or fetch")
         check(start == previous and start < model and end == model+64, "different model or observer span")
@@ -147,43 +152,18 @@ def replay(before, after, events, cuts):
 
 
 def compress(events, cuts):
-    """Keep all callbacks plus the first and last occurrence of each guard.
-    Each remaining run is a tree of ordered guard references. An interior
-    node carries the intersection of its children's validity intervals.
-    The Lean proof checks all nodes and every use of such a tree.
-    """
-    first = {}
-    last = {}
-    forced = set()
-    for i, e in enumerate(events):
-        first.setdefault(e, i)
-        last[e] = i
-        if e[0] not in (transient.VECTOR, transient.HEADER):
-            forced.add(i)
-    for start, model, end, *_ in cuts:
-        forced.update((start, model, end-1))
-    anchors = sorted(forced | set(first.values()) | set(last.values()))
-    index = {k: i for i, k in enumerate(anchors)}
-    nodes, numbers = [], {}
-
-    def tree(lo, hi):
-        n = hi-lo
-        if n == 1:
-            e = events[lo]
-            row = (1, index[first[e]], index[last[e]], 0, 0)
-        else:
-            mid = (lo+hi)//2
-            a, b = tree(lo, mid), tree(mid, hi)
-            row = (n, max(nodes[a][1], nodes[b][1]), min(nodes[a][2], nodes[b][2]), a, b)
-        if row not in numbers:
-            numbers[row] = len(nodes)
-            nodes.append(row)
-        return numbers[row]
-
-    chunks = []
-    for i, j in zip(anchors, anchors[1:]+[len(events)], strict=True):
-        chunks.append((i, tree(i+1, j)+1 if i+1 < j else 0))
-    return anchors, index, nodes, chunks
+    """Number the original guard runs in Makoto. Expand independently below."""
+    raw = b"".join(pack("<9Q", *event, *((0,)*(9-len(event)))) for event in events)
+    spans = b"".join(pack("<5Q", *cut) for cut in cuts)
+    wire = transient.guards("compress", raw, spans)
+    count, = unpack_from("<Q", wire)
+    stop = 8+count*16
+    check(count <= len(events) and stop <= len(wire) and (len(wire)-stop)%40 == 0,
+          "invalid guard dictionary layout")
+    chunks = list(iter_unpack("<2Q", wire[8:stop]))
+    nodes = list(iter_unpack("<5Q", wire[stop:]))
+    anchors = [offset for offset, _ in chunks]
+    return anchors, {k: i for i, k in enumerate(anchors)}, nodes, chunks
 
 
 def expand(events, anchors, nodes, chunks):
@@ -313,9 +293,52 @@ def qualify(run, output, lean_bin):
     return cert.check_sources(sources, prints, report, output, lean_bin)
 
 
+def controls():
+    events = [(tag,) for tag in (4, 2, 0, 2, 4, 3, 3, 1, 2, 4)]
+    anchors, _, nodes, chunks = compress(events, [])
+
+    def expanded():
+        return bytes(e[0] for e in expand(events, anchors, nodes, chunks))
+
+    normal = expanded()
+    n, lo, hi, a, b = nodes[-1]
+    nodes[-1] = (n, lo, hi, b, a)
+    print(transient.guards("roundtrip", bytes(anchors), normal, expanded()).decode(), end="")
+
+    path = os.environ.get("MAKOTO_TEST_PREFIX_RUN")
+    if path:
+        archive = Path(path)
+        old, new, cuts, before, after, events, _ = parse(archive)
+        lives, touched, report = replay(before, after, events, cuts)
+        _, _, dictionary = render(lives, touched, events, cuts, old, new)
+        counts = [report[k] for k in ("events", "heap_transient", "resizes")]
+        counts.extend(dictionary[k] for k in ("anchors", "nodes", "repeated"))
+        with TemporaryDirectory() as tmp:
+            scratch = Path(tmp)
+            (scratch/"0").mkdir()
+            for name in (*PINNED, "cuts.bin", "heap-counts.bin"):
+                (scratch/name).write_bytes((archive/name).read_bytes())
+
+            def change_file(name):
+                target = scratch/name
+                raw = target.read_bytes()
+                target.write_bytes(raw[:-1]+bytes([raw[-1] ^ 1]))
+                try:
+                    read_wire(scratch)
+                finally:
+                    target.write_bytes(raw)
+
+            transient.observe("prefix", events, before, after,
+                              lambda b, a, e: replay(b, a, e, cuts), counts, change_file=change_file)
+    transient.checked_kernel("PREFIX", "HeapPrefixControls")
+
+
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--controls"]:
+        controls()
+        raise SystemExit
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--build", type=Path, help="trusted local step_capture build")
+    parser.add_argument("--build", type=Path, help="trusted local step_replay build")
     parser.add_argument("--request", type=Path)
     parser.add_argument("--run", type=Path, required=True, help="new if capturing, existing if replaying")
     parser.add_argument("--gmp", type=Path, default=heap.GMP)

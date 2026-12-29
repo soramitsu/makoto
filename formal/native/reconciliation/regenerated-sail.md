@@ -9,7 +9,7 @@ Sail 0.19.0 compiled all the default Arm v9.4-A sources at
 The packet includes this exact file alongside the upstream notices in
 `toolchain/arm-v9.4-a`. The [archived model](branch-helpers.md) was
 generated for a different revision. The newer model writes the branch
-type on both the hint and reset paths. The [native probes](regenerated_probe.py)
+type on both the hint and reset paths. The [native probes](branch_trials/probe.c)
 confirmed agreement with the newer rule on 1,308 cases. The archived
 model differed on all 633 taken cases.
 
@@ -22,7 +22,7 @@ The newer run starts at `RESET` and ends at `RET`. The older model
 records `DIRCALL` at both endpoints. This is a counterexample to
 full branch-state equality across revisions.
 
-The [inventory](regenerated_census.py) indexes 14,632 old and
+The [Makoto inventory](compiler_views/src/inventory.mkt) indexes 14,632 old and
 15,373 new C definitions with names beginning with `z`. Of 14,630
 common names, three differ only in presentation and 10,327 match after
 consistent local renaming within a function. The other 4,300 have
@@ -40,6 +40,14 @@ the results before applying any semantic reader.
 | Branch profile | 11 | 4 | 7 |
 | Helpers | 30 | 14 | 16 |
 | System | 3 | 1 | 2 |
+
+The [inventory test](compiler_views/test.sh) exercises selection,
+whole-model classification, renaming and failed captures. Build Kamotsu
+from this checkout and run `sh "$d/compiler_views/test.sh"`.
+The [host bindings](regenerated_tokens.py) pass complete function bytes
+to Makoto. The reader uses `std::c_tokens::numbered_pairs` to track each
+name's first use. The helper reader then checks the renamed body against
+the original tokens, preserving comments and spacing in the rewrite.
 
 The [handler reader](regenerated_handlers.py) independently rebuilt the
 inputs of the instruction proofs from the new C. Both handler runs
@@ -132,15 +140,33 @@ opam switch create arm ocaml-base-compiler.5.2.1 -y
 opam switch import --switch=arm "$packet/toolchain/arm.export" -y
 op="$OPAMROOT/arm"
 build="$work/build"
-python3.12 -OBS "$d/regenerate_sail.py" --arm "$new" \
+export KAMOTSU="$PWD/target/release/kamotsu"
+sh "$d/regenerate_sail.sh" --arm "$new" \
   --release "$releases/sail-0.19.tbz" --sail "$op/bin/sail" \
   --plugins "$op/share/libsail/plugins" --z3 "$solver" --out "$build"
 c="$build/arm-v9.4-a/c/armv9.c"
 ```
 
-[The build script](regenerate_sail.py) requires a new destination.
-It checks the 22 ordered inputs and the Makefile,
-stages 123 library files from the release, and checks the resulting
+[The build script](regenerate_sail.sh) requires a new destination,
+`realpath`, `bzip2`, and Kamotsu built from this checkout. It launches
+the caller's compiler and solver. The [Arm reader](arm_sources/src/main.mkt)
+expands the two pinned Makefile recipes without running make. The
+[generation reader](sail_generation/src/main.mkt) checks the selected
+command, versions, tool hashes and staged library. It reconstructs the
+input report after the build and compares it to the original bytes before
+publishing the model identity. Set `ARM_SOURCES` and `SAIL_GENERATION`
+to absolute paths of the matching readers to reuse prebuilt binaries.
+
+[The Makoto library reader](sail_library/src/main.mkt) checks the
+compressed bytes before invoking `bzip2` on a private copy. It checks
+the decompressed identity and reads the regular files under
+`sail-0.19/lib/` with `std::ustar`. To repeat just the staging check,
+run `MAKOTO_SAIL019="$releases/sail-0.19.tbz" sh "$d/sail_library/test.sh"`
+with Kamotsu from this checkout. Set `SAIL_LIBRARY` to the absolute path
+of a previously built reader to reuse it across invocations.
+
+The build checks the 22 ordered inputs and the Makefile, stages 123 library
+files from the release, and checks the resulting
 compiler library path. This run placed all ten shipped plugins on the search
 path because the Arm sources contain options for other backends. Loading
 only the C plugin failed on `-lem_extern_type`. The compiler sees a new
@@ -158,7 +184,9 @@ Use Kamotsu built from this checkout. The [Makoto reader](recorder_checks/src/ma
 checks the boot and dispatch imports, tokenizes each branch enumeration
 and the recorder, and regenerates the Lean witness from the saved tokens.
 The [proof inventory](recorder_checks/proofs.json) lists the declarations
-and expected axiom groups for the callback modules.
+and expected axiom groups for the callback modules. Projection and
+replay invoke the checker through the [token reader](regenerated_tokens.py).
+Replay checks the digest of the 23-entry inventory.
 
 Set `bundle` to the `qualification-field-20261220` directory inside
 `base.zip`. The following commands read the complete generated C and
@@ -178,14 +206,23 @@ export KAMOTSU="$PWD/target/release/kamotsu"
 python3.12 -OBS "$d/regenerated_replay.py" --bundle "$bundle" \
   --lean-bin "$leanbin" --jobs 4 \
   --observations "$work/projection/observations.json" --out "$work/replay"
+sh "$d/branch_readback/test.sh"
 MAKOTO_TEST_REGENERATED="$work/replay" MAKOTO_TEST_SAIL_C="$c" \
-  "$py" -OB "$d/regenerated_tests.py" -v
+  "$py" -OB "$d/regenerated_tokens.py" --controls
 python3.12 -OBS "$d/regenerated_binding.py" --controls \
   --old-base "$old/src/v8_base.sail" --new-base "$new/src/v8_base.sail" \
   --archive "$work/archived.c" --model "$c"
-MAKOTO_ARM94="$new" MAKOTO_SAIL019="$releases/sail-0.19.tbz" \
-  python3.12 -OBS "$d/regenerate_sail_tests.py" -v
+export MAKOTO_ARM94="$new" MAKOTO_ARM94_OLD="$old"
+export MAKOTO_SAIL019="$releases/sail-0.19.tbz"
+for package in arm_sources sail_library sail_generation
+do
+  sh "$d/$package/test.sh"
+done
 ```
+
+The last three commands check staging, both compiler argument lists and
+the reports using a small test executable. The actual compiler and
+model comparison run separately in the build above.
 
 Without `--trusted-objects`, the replay rebuilds every dependency and
 extension and calls `leanchecker` on each. A cache containing both
@@ -197,14 +234,18 @@ bindings and proof logs. Run the commands above for fresh proof checks.
 To run the concrete reset and branch tests separately, point `gmp` at
 the directory containing `include` and `lib`. The optional
 `--trusted-object` argument reuses a local compilation accompanied by
-the identical `armv9.c`. Omit it to compile from source.
+the identical `armv9.c`. Omit it to compile from source. The
+[Makoto reader](branch_trials/src/main.mkt) constructs the binary input
+and checks the observations from the independent probe. Supply `--old`
+with the compressed baseline and its matching runtime to check the
+earlier model.
 
 ```sh
-"$py" -OB "$d/regenerated_probe.py" --bundle "$bundle" --model "$c" \
+"$py" -OB "$d/regenerated_run.py" --branch-probe --bundle "$bundle" --model "$c" \
   --runtime "$build/lib" --gmp "$gmp" --out "$work/probe-new.json"
 ```
 
-Run the [callback fixture](regenerated_callbacks.py) with both the
+Run the [callback fixture](regenerated_callbacks.sh) with both the
 decompressed snapshot and the freshly generated translation unit. It
 uses the same branch enum and byte observer headers as the native
 runs. The fixture supplies synthetic register and byte inputs. A
@@ -212,9 +253,10 @@ separate reference encoder compares the opening bank, instruction
 records and branch stream byte for byte.
 
 ```sh
-"$py" -OB "$d/regenerated_callbacks.py" --model "$c" --gmp "$gmp" \
+CALLBACK_GMP="$gmp" sh "$d/callback_checks/test.sh"
+sh "$d/regenerated_callbacks.sh" --model "$c" --gmp "$gmp" \
   --out "$work/callbacks-new.json"
-"$py" -OB "$d/regenerated_callbacks.py" --model "$work/archived.c" \
+sh "$d/regenerated_callbacks.sh" --model "$work/archived.c" \
   --gmp "$gmp" --out "$work/callbacks-old.json"
 ```
 
@@ -233,6 +275,10 @@ observation digest is
 The 18 replay tests and six staging controls passed.
 
 ## What the proof checks
+
+The [Makoto token reader](branch_readback/README.md) extracts labels
+from the generated branches and renders `BranchObservations.lean`.
+The two Lean grammars check the token lists independently.
 
 [The statement export](regenerated_program.py) gives
 [BranchProgram](BranchProgram.lean) a separate flattened program from

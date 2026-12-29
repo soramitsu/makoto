@@ -1,0 +1,97 @@
+use common::number_at;
+use common::digest;
+use std::bit_fields::relative;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::decimal::digits;
+use std::hex::is_lowercase;
+use std::json::field;
+use std::json::end;
+use std::json_string::encode;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::little_endian::load32;
+use std::template::render;
+use std::template::render_one;
+
+fn object(d: &[u8], pos: usize, open: bool) -> Option<Vec<u8>> uses alloc {
+    let stop = end(&d,pos);
+    if pos >= stop || stop > d.len() || d[pos] != 123 || d[stop-1] != 125 { return None; }
+    if open { return copy(&d[pos..stop-1]); }
+    copy(&d[pos..stop])
+}
+
+fn site(d: &[u8], row: usize, word: u64, entries: usize, template: &[u8], details: &[u8],
+        source: &mut Writer, sites: &mut Writer) -> Option<()> uses alloc {
+    let target = number_at(&d,row,b"compressor")?;
+    let bl = number_at(&d,row,b"compressor_pc")?;
+    if word >> 26 != 37 || relative(bl,word&0x3ffffff,26,2)? != target { return None; }
+    let small = field(&d,entries,b"sha2::compress");
+    let large = field(&d,entries,b"sha512::compress");
+    let wide = number_at(&d,large,b"pc")? == target;
+    if (number_at(&d,small,b"pc")? == target) == wide { return None; }
+    let callee = if wide { large } else { small };
+    let cost = number_at(&d,callee,b"instructions_including_ret")?;
+    let mode = string(&d,field(&d,row,b"mode"))?;
+    let down = equal(&mode,b"countdown");
+    if !down && !equal(&mode,b"countup") { return None; }
+    let pc = number_at(&d,row,b"byte_phase_entry_pc")?;
+    let first = if down { 2u64 } else { 3u64 };
+    if pc < 4*first || cost == u64::MAX { return None; }
+    let start = pc-4*first;
+    if bl < start || (bl-start)%4 != 0 { return None; }
+    let params = if down { copy(b"(live : 0 < n) (fits : n < W)")? } else {
+        let limit = digits(number_at(&d,row,b"exclusive_limit")?)?;
+        render_one(b"(live : n < @0@)",&limit)?
+    };
+    let caller = string(&d,field(&d,row,b"max_caller_instructions"))?;
+    let expected = if down { copy(b"13*n+11")? } else {
+        let limit = digits(number_at(&d,row,b"exclusive_limit")?)?;
+        render_one(b"14*(@0@-n)+11",&limit)?
+    };
+    if !equal(&caller,&expected) { return None; }
+    let args = [digits(start)?,digits((bl-start)/4)?,digits(word)?,digits(bl)?,digits(target)?,params,
+                if wide { copy(b"CompressorSha512")? } else { copy(b"CompressorSha2")? },
+                copy(&caller)?,digits(cost)?,digits(first)?,if down { copy(b" fits")? } else { copy(b"")? }];
+    let text = render(&template,&args)?;
+    put(&mut source,&text);
+    let facts = [object(&d,row,true)?,if wide { copy(b"sha512::compress")? } else { copy(b"sha2::compress")? },
+                 digits(cost)?,caller,digits(cost+1)?];
+    let record = render(&details,&facts)?;
+    put(&mut sites,&record);
+    Some(())
+}
+
+pub fn stream(d: &[u8], code: &[u8], model: &[u8], template: &[u8], receipt: &[u8],
+              details: &[u8]) -> Option<Vec<u8>> {
+    if code.len() == 0 || code.len()%4 != 0 { return None; }
+    let entries = field(&d,0,b"entries");
+    let rows = array_offsets(&d,field(&d,0,b"sites"))?;
+    if rows.len() != code.len()/4 { return None; }
+    let mut source = writer();
+    let mut sites = writer();
+    put(&mut source,b"import StreamBounds\nimport ShaStreamLoops\nimport CompressorSha2\nimport CompressorSha512\n");
+    put(&mut source,b"open Norito.Native.ShaStream Norito.Native.StreamBounds\nset_option maxRecDepth 65536\n");
+    for i in 0usize..rows.len() {
+        if i >= 16777216 || i*4+4 > code.len() || i >= rows.len() { return None; }
+        if i > 0 { put(&mut sites,b","); }
+        site(&d,rows[i],load32(&code,i*4) as u64,entries,&template,&details,&mut source,&mut sites)?;
+    }
+    let image = string(&d,field(&d,0,b"image_sha256"))?;
+    if image.len() != 64 || !is_lowercase(&image) { return None; }
+    let text = finish(source)?;
+    let fields = [image,object(&d,entries,false)?,finish(sites)?,digest(&text)?,digest(&model)?];
+    let report = render(&receipt,&fields)?;
+    let quoted = encode(&text)?;
+    let mut packet = writer();
+    put(&mut packet,b"[");
+    put(&mut packet,&quoted);
+    put(&mut packet,b",");
+    put(&mut packet,&report);
+    put(&mut packet,b"]");
+    finish(packet)
+}

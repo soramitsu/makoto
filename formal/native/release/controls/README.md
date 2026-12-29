@@ -58,3 +58,13 @@ and Text controls hit incompatible original instructions. The former
 drivers counted some of these as rejections. Both UTF-8 modes stop in
 the original validator, as before. Reproduction of these five complete
 runs needs their original linked layouts.
+
+For the memory cases, use [the Darwin memory check](../copy_paths/README.md#darwin-memory-domains)
+on the unmodified library first. The original control inventory checks
+absolute branch encodings. The retained `2b1150f4` image stops at
+`0x87e0`, and the `7d46fe7a` image stops at `0x8b40`. For the former
+image, an isolated comparison updated only the two original BL words
+in the local case data to 2483030929 and 2483030561. All six rejections
+then matched, including the altered Text source register rejected by
+Lean and the wrong padding address rejected by the Makoto checker.
+The checked-in inventory still requires its original layout.

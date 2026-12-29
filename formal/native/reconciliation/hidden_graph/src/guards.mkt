@@ -1,0 +1,130 @@
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::string;
+
+fn fail(reason: &[u8]) -> Option<[u64;2]> uses io
+    ensures result == None
+{
+    eprint_bytes(&reason);
+    eprint_bytes(b"\n");
+    None
+}
+
+fn literal(width: u64, shift: u64, value: u64) -> Option<[u64;2]> {
+    if width == 0 || width > 32 || shift > 32-width || value > 0xffffffff { return None; }
+    let limit = 1u64 <<% (width as u32);
+    if value >= limit || limit == 0 || limit > 0x100000000 || shift > 31 { return None; }
+    let mask = limit-1;
+    Some([mask <<% (shift as u32),value <<% (shift as u32)])
+}
+
+struct Local {
+    width: u64,
+    shift: u64,
+    known: bool,
+    test: [u64;2],
+}
+
+// Symbol zero is the extracted opcode. Slice definitions and Boolean
+// predicates have separate namespaces in the generated clauses.
+fn clause(d: &[u8], pos: usize) -> Option<[u64;2]> uses alloc,io {
+    let fields = array_offsets(&d,pos)?;
+    if fields.len() != 3 { return None; }
+    let tag = unsigned(&d,fields[0])?;
+    let count = unsigned(&d,fields[1])?;
+    let rows = array_offsets(&d,fields[2])?;
+    if count == 0 { return fail(b"missing opcode extraction"); }
+    if count > 65535 { return None; }
+    let mut locals: Vec<Local> = vec_new();
+    for i in 0u64..count {
+        let width = if i == 0 { 32u64 } else { 0u64 };
+        let ok = vec_try_reserve(&mut locals,1);
+        if !ok { return None; }
+        vec_push(&mut locals,Local { width: width, shift: 0, known: false, test: [0,0] });
+    }
+    let mut stack: Vec<[u64;2]> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let op = array_offsets(&d,rows[i])?;
+        if op.len() == 2 && unsigned(&d,op[0])? == 9 {
+            let line = string(&d,op[1])?;
+            eprint_bytes(b"unrecognized C decoder condition ");
+            return fail(&line);
+        }
+        if op.len() != 5 { return None; }
+        let kind = unsigned(&d,op[0])?;
+        let a = unsigned(&d,op[1])? as usize;
+        let b = unsigned(&d,op[2])? as usize;
+        let value = unsigned(&d,op[3])?;
+        let shift = unsigned(&d,op[4])?;
+        if a >= locals.len() || b >= locals.len() { return None; }
+        if kind == 1 {
+            if b != 0 || value == 0 || value > 32 || shift > 32-value {
+                return fail(b"wrong C opcode slice");
+            }
+            locals[a].width = value;
+            locals[a].shift = shift;
+        } else if kind == 2 {
+            if locals[b].width == 0 { return fail(b"wrong opcode comparison"); }
+            let test = match literal(locals[b].width,locals[b].shift,value) {
+                Some(bits) => bits, None => { return fail(b"invalid decoder literal"); },
+            };
+            locals[a].test = test;
+            locals[a].known = true;
+        } else if kind == 3 {
+            if !locals[a].known { return fail(b"unknown short circuit"); }
+            let ok = vec_try_reserve(&mut stack,1);
+            if !ok { return None; }
+            vec_push(&mut stack,locals[a].test);
+        } else if kind == 4 {
+            if !locals[a].known || stack.len() == 0 { return fail(b"unmatched short circuit"); }
+            let last = stack.len()-1;
+            let left = vec_remove(&mut stack,last);
+            let right = locals[a].test;
+            if (left[0] & right[0]) != 0 { return fail(b"overlapping comparisons"); }
+            locals[a].test = [left[0] | right[0],left[1] | right[1]];
+        } else if kind == 5 {
+            if !locals[b].known { return fail(b"unknown predicate"); }
+            let test = locals[b].test;
+            locals[a].test = test;
+            locals[a].known = true;
+        } else if kind == 6 {
+            // The SEE ordering test contributes no necessary literal.
+            locals[a].test = [0,0];
+            locals[a].known = true;
+        } else if kind == 7 {
+            if stack.len() != 0 { return fail(b"unterminated guard"); }
+            if !locals[a].known || i+1 != rows.len() { return fail(b"missing decoder condition"); }
+            return Some(locals[a].test);
+        } else if kind == 8 {
+            // Only the extra predicate of clause 661 may narrow the
+            // already-required outer comparison.
+            if tag != 661 || stack.len() != 1 || i+1 != rows.len() { return fail(b"unrecognized extra guard"); }
+            return Some(stack[0]);
+        } else { return None; }
+    }
+    fail(b"missing decoder condition")
+}
+
+pub fn analyze(d: &[u8]) -> Option<Vec<u8>> {
+    if d.len() < 2 { return None; }
+    let clauses = array_offsets(&d,0)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..clauses.len() {
+        if i >= clauses.len() { return None; }
+        let bits = clause(&d,clauses[i])?;
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        number(&mut out,bits[0]);
+        put(&mut out,b",");
+        number(&mut out,bits[1]);
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    finish(out)
+}

@@ -1,0 +1,81 @@
+// Diagnostic comparisons shared by fresh and archived stages.
+use std::json::field;
+use std::json::item;
+use std::json_value::array_offsets;
+use std::json_value::encoded;
+use std::json_value::string;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+
+pub fn first(data: &[u8], hashes: bool) -> Option<Vec<u8>> {
+    if data.len() == 0 { return None; }
+    let values = array_offsets(&data,0)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..values.len() {
+        if i >= values.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        if hashes {
+            let raw = string(&data,values[i])?;
+            let key = std::sha256::hex(&raw);
+            put(&mut out,b"\"");
+            put(&mut out,&key);
+            put(&mut out,b"\"");
+        } else {
+            let key = encoded(&data,item(&data,values[i],0))?;
+            put(&mut out,&key);
+        }
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+pub fn alter(record: &[u8], i: usize) -> Option<Vec<u8>> {
+    if i >= 6 || record.len() == 0 { return None; }
+    let inputs = field(&record,0,b"inputs");
+    let reports = field(&record,0,b"reports");
+    let invalid = b"\"0000000000000000000000000000000000000000000000000000000000000000\"";
+    if i == 0 { return std::json_edit::replace_value(&record,field(&record,inputs,b"AxiomCheck"),&invalid); }
+    if i == 1 { return std::json_edit::replace_value(&record,field(&record,inputs,b"LoanFrameLayout"),&invalid); }
+    if i == 2 { return std::json_edit::remove_member(&record,reports,b"LoanInnerControls"); }
+    if i == 3 { return std::json_edit::set_member(&record,reports,b"additional",b"[]"); }
+    let key = if i == 4 { std::bytes::copy(b"BorrowCertLinked")? } else { std::bytes::copy(b"LoanFrameTyped")? };
+    std::json_edit::replace_value(&record,field(&record,reports,&key),b"[\"altered output\"]")
+}
+
+pub fn groups(data: &[u8], keys: &[u8]) -> Option<Vec<u8>> {
+    if data.len() == 0 { return None; }
+    let modules = std::json_members::sorted_keys(&keys)?;
+    let names = array_offsets(&modules,0)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    let mut any = false;
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let name = string(&modules,names[i])?;
+        let rows = array_offsets(&data,field(&data,0,&name))?;
+        for j in 0usize..rows.len() {
+            if j >= rows.len() { return None; }
+            if any { put(&mut out,b","); }
+            let line = encoded(&data,rows[j])?;
+            put(&mut out,&line);
+            any = true;
+        }
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+pub fn digest_list(a: &[u8], b: &[u8]) -> Option<Vec<u8>> {
+    if a.len() == 0 || b.len() == 0 { return None; }
+    let first = std::makoto_digest::v1(b"ofuda",&a)?;
+    let second = std::makoto_digest::v1(b"ofuda",&b)?;
+    let mut out = writer();
+    put(&mut out,b"[\"");
+    put(&mut out,&first);
+    put(&mut out,b"\",\"");
+    put(&mut out,&second);
+    put(&mut out,b"\"]");
+    finish(out)
+}

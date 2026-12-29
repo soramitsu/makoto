@@ -1167,6 +1167,35 @@ fn one_bit_retries_flat_cells_near_thirds_and_edges() {
 }
 
 #[test]
+fn one_bit_stops_a_flat_retry_after_two_distinct_brackets() {
+    let step = 1u64 << (32 - 11);
+    // The first interval flips both probes. They reveal only one
+    // pair. Continue to the second interval before stopping the retry.
+    let xs = [
+        201 * step + step / 4,
+        201 * step + 3 * step / 4,
+        421 * step + 10 * step / 16,
+        421 * step + 12 * step / 16,
+    ];
+    for axis in 0..2 {
+        let mut seen = std::collections::HashSet::new();
+        let mut attempts = 0;
+        bit::probe(&[32; 2], QUERY_LIMIT, false, |row| {
+            let x = row[axis];
+            seen.insert(x);
+            attempts += 1;
+            let bit = xs.iter().fold(false, |v, &t| v ^ (x < t));
+            Ok(Some((feedback::Trace::from_bit(Some(bit)), false)))
+        })
+        .unwrap();
+        for x in xs {
+            assert!(seen.contains(&x) && seen.contains(&(x - 1)));
+        }
+        assert!(attempts < 10_000, "{attempts}");
+    }
+}
+
+#[test]
 fn one_bit_bisects_the_eighth_next_to_the_midpoint_after_an_early_retry() {
     // The second pair contains the 9/16 cut but neither neighbor at
     // 1/2 or 4/7. The first pair appears after one flat sweep.
@@ -1244,12 +1273,31 @@ fn one_bit_staggers_short_and_deep_cuts_in_reflected_cells() {
     // The other pair fits tightly around a nonbinary or staggered cut.
     // Reflect the outer guards to check both sides of each block.
     for (depth, phase, part, divisor) in [
+        (7, 0, 3, 32),
+        (7, 1, 205, 512),
+        (7, 3, 51, 256),
+        (7, 5, 5, 16),
+        (7, 5, 11, 32),
+        (7, 5, 51, 256),
+        (7, 2, 23, 256),
+        (7, 2, 9, 64),
+        (7, 2, 7, 32),
+        (7, 2, 7, 16),
+        (7, 2, 15, 32),
+        (7, 2, 443, 512),
+        (7, 3, 3, 64),
+        (7, 3, 1, 16),
+        (7, 4, 57, 128),
         (7, 6, 3, 64),
         (7, 7, 7, 64),
         (7, 4, 205, 512),
         (7, 7, 41, 256),
         (8, 6, 47, 128),
         (8, 2, 11, 64),
+        (8, 4, 31, 32),
+        (8, 1, 25, 64),
+        (8, 5, 9, 32),
+        (8, 5, 31, 128),
         (9, 0, 5, 64),
         (9, 3, 3, 64),
         (9, 1, 43, 128),
@@ -1257,6 +1305,7 @@ fn one_bit_staggers_short_and_deep_cuts_in_reflected_cells() {
         (10, 5, 1, 48),
         (10, 2, 2, 5),
         (10, 1, 1, 8),
+        (10, 0, 5, 12),
     ] {
         for width in [32, 64] {
             let grid = 1u64 << (width - depth);
@@ -1282,6 +1331,24 @@ fn one_bit_staggers_short_and_deep_cuts_in_reflected_cells() {
                 let points = std::array::from_fn(|i| [0x1734_0011 + i as u64 * 0x2000_0000, ys[i]]);
                 check_four_one_bit_guards(width, points, limit);
             }
+        }
+    }
+}
+
+#[test]
+fn one_bit_checks_the_outer_quarter_after_the_last_flat_pass() {
+    // Neither pair crosses a binary grid line. The first straddles
+    // the flat cut near 1/3 and the second straddles 13/16.
+    for width in [32, 64] {
+        let step = 1u64 << (width - 11);
+        let a = 201 * step + 10 * step / 32;
+        let b = 1207 * step + 13 * step / 16;
+        let d = step / 256;
+        let targets = [a - d, a + d, b - d, b + d];
+        let max = u64::MAX >> (64 - width);
+        for ys in [targets, targets.map(|y| max - y)] {
+            let points = std::array::from_fn(|i| [0x1734_0011 + i as u64 * 0x2000_0000, ys[i]]);
+            check_four_one_bit_guards(width, points, 20_480);
         }
     }
 }
@@ -1426,6 +1493,34 @@ fn one_bit_brackets_the_quarter_without_losing_the_nearby_tenth() {
 }
 
 #[test]
+fn one_bit_splits_narrow_pairs_across_a_shared_block() {
+    for width in [32, 64] {
+        let step = 1u64 << (width - 7);
+        let max = u64::MAX >> (64 - width);
+        // One cut from each changed part of a block. At 64 bits the
+        // numerator for 205/256 needs more than a word before division.
+        for (cell, p, q) in [
+            (48, 7u128, 12),
+            (48, 7, 8),
+            (48, 2, 3),
+            (54, 1, 16),
+            (54, 31, 64),
+            (50, 9, 16),
+            (50, 3, 4),
+            (54, 5, 6),
+            (54, 63, 64),
+            (52, 6, 25),
+            (52, 205, 256),
+        ] {
+            let cut = cell * step + (u128::from(step) * p / q) as u64;
+            let ys = [cut - step / 1024, cut + step / 1024, 91 * step + 5];
+            check_inner_budget(width, ys, 1_792);
+            check_inner_budget(width, ys.map(|y| max - y), 1_792);
+        }
+    }
+}
+
+#[test]
 fn one_bit_splits_narrow_pairs_next_to_an_inner_grid_line() {
     let step = 1u64 << (64 - 7);
     // Probing the grid line must keep the three-tenths cut in the
@@ -1440,7 +1535,39 @@ fn one_bit_splits_narrow_pairs_next_to_an_inner_grid_line() {
 
 #[test]
 fn one_bit_stops_on_well_separated_inner_changes() {
-    check_inner_budget(32, [0x1256_7711, 0x5a22_12cd, 0xb136_8821], 512);
+    check_inner_budget(32, [0x1256_7711, 0x5a22_12cd, 0xb136_8821], 192);
+}
+
+#[test]
+fn one_bit_resumes_outer_search_before_refining_a_single_inner_change() {
+    let step = 1u64 << (32 - 7);
+    // The two close guards straddle a 1/128 cut but share a 1/32
+    // interval. Only the distant singleton is visible initially.
+    let xs = [70 * step + 13, 101 * step - 7, 101 * step + 11];
+    let ys = [11 * step + 5, 50 * step + 11, 91 * step + 5];
+    for axis in 0..2 {
+        for cached in [None, Some(69 * step), Some(70 * step + step / 2)] {
+            let mut seen = std::collections::HashSet::new();
+            let mut found = 0;
+            bit::probe(&[32; 2], QUERY_LIMIT, false, |row| {
+                assert!(seen.insert([row[0], row[1]]));
+                let (a, b) = (row[axis], row[1 - axis]);
+                let mut parity = false;
+                let mut wrong = false;
+                for (x, y) in xs.into_iter().zip(ys) {
+                    parity ^= (a < x) ^ (a == x && b < y);
+                    wrong |= (a, b) == (x, y);
+                }
+                found += usize::from(wrong);
+                // A cached quarter or bisection point may lack a bit.
+                let bit = (Some(a) != cached).then_some(parity);
+                Ok(Some((feedback::Trace::from_bit(bit), wrong)))
+            })
+            .unwrap();
+            assert_eq!(found, 3);
+            assert!(seen.len() <= 512, "{}", seen.len());
+        }
+    }
 }
 
 #[test]
@@ -1650,6 +1777,23 @@ fn one_bit_fills_the_word_edges_on_flat_and_boundary_changes() {
 }
 
 #[test]
+fn one_bit_follows_nested_guards_near_either_word_edge() {
+    // Three outer changes share one sparse edge interval. After
+    // resolving it, check the opposite end of the inner field too.
+    for flip_x in [false, true] {
+        for flip_y in [false, true] {
+            let points = [[6, 11], [10, 22], [14, 62]].map(|[x, y]| {
+                [
+                    if flip_x { u64::MAX - x } else { x },
+                    if flip_y { u64::MAX - y } else { y },
+                ]
+            });
+            check_boundary_pair(points, 200, 3);
+        }
+    }
+}
+
+#[test]
 fn one_bit_resolves_three_edge_changes_before_interior_refinement() {
     let mut seen = std::collections::HashSet::new();
     bit::probe(&[32], QUERY_LIMIT, false, |r| {
@@ -1721,9 +1865,129 @@ fn one_bit_checks_flat_midpoints_before_filling_edges() {
 }
 
 #[test]
+fn one_bit_bisects_four_inner_guards_from_their_endpoints() {
+    for width in [16, 32, 64] {
+        let max = u64::MAX >> (64 - width);
+        let step = 1u64 << (width - 3);
+        let xs = [1, 3, 5, 7].map(|i| i * step + 17);
+        let ys = [4, 2, 6, 1].map(|i| i * step + 3);
+        for cached in [false, true] {
+            let mut seen = std::collections::HashSet::new();
+            let mut inner = 0;
+            bit::probe(&[width; 2], QUERY_LIMIT, false, |row| {
+                let (x, y) = (row[0], row[1]);
+                assert!(seen.insert((x, y)));
+                let mut bit = false;
+                let mut hit = false;
+                for (&a, &b) in xs.iter().zip(&ys) {
+                    bit ^= x < a;
+                    if x == a {
+                        bit ^= y < b;
+                        hit = y == b;
+                    }
+                }
+                // All root sweeps hold one field at the same background.
+                let nested = x != max / 7 && y != max / 7;
+                inner += usize::from(nested);
+                let missing = cached && nested && (y == 0 || y == max);
+                Ok(Some((
+                    feedback::Trace::from_bit((!missing).then_some(bit)),
+                    hit,
+                )))
+            })
+            .unwrap();
+            for (&a, &b) in xs.iter().zip(&ys) {
+                assert!(seen.contains(&(a, b)) && seen.contains(&(a, b - 1)));
+            }
+            // Each real guard and its neighbor need two endpoints.
+            // Missing bits cost at most one more attempt per endpoint.
+            let overhead = if cached { 8 } else { 4 };
+            assert!(inner <= 4 * (width as usize + overhead), "{inner}");
+        }
+    }
+}
+
+#[test]
+fn one_bit_subdivides_the_observed_gap_with_label_only_rows() {
+    for width in [16, 32, 64] {
+        let step = 1u64 << (width - 7);
+        let unit = step / 512;
+        let start = 82 * step;
+        // The next available endpoint after 410 moves from 476 to
+        // 488 when the cached row at 476 has a label alone.
+        // A missing midpoint instead needs an adjacent split.
+        for (missing, midpoint) in [(0, 443), (476, 449), (443, 443)] {
+            let center = start + midpoint * unit;
+            let radius = 4 * unit;
+            let xs = [
+                12 * step + 3,
+                31 * step + 7,
+                center - radius,
+                center + radius,
+            ];
+            let mut seen = std::collections::HashSet::new();
+            bit::probe(&[width], QUERY_LIMIT, false, |row| {
+                let x = row[0];
+                let cached = missing != 0 && x == start + missing * unit;
+                assert!(seen.insert(x) || cached);
+                let parity = xs.iter().fold(false, |b, &y| b ^ (x < y));
+                Ok(Some((
+                    feedback::Trace::from_bit((!cached).then_some(parity)),
+                    false,
+                )))
+            })
+            .unwrap();
+            assert!(seen.contains(&(start + 476 * unit)));
+            assert!(seen.contains(&center));
+            if missing == 443 {
+                assert!(seen.contains(&(center - 1)));
+            }
+            for x in xs {
+                assert!(
+                    seen.contains(&x) && seen.contains(&(x - 1)),
+                    "{width} {missing} {x}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn one_bit_refines_thirds_on_retry_and_behind_a_shared_guard() {
+    for width in [32, 64] {
+        let step = 1u64 << (width - 11);
+        let root = 16 * step;
+        let pivot = (1u64 << (width - 2)) + root / 2;
+        let max = u64::MAX >> (64 - width);
+        for (a, b, center) in [
+            (
+                pivot - root / 8,
+                pivot + root / 8,
+                1202 * step + step * 37 / 128,
+            ),
+            (
+                201 * step + step / 4,
+                201 * step + step * 3 / 8,
+                1201 * step + step * 25 / 32,
+            ),
+        ] {
+            let targets = [a, b, center - step / 4096, center + step / 4096];
+            for ys in [targets, targets.map(|y| max - y)] {
+                let points = std::array::from_fn(|i| [0x1734_0011 + i as u64 * 0x2000_0000, ys[i]]);
+                check_four_one_bit_guards(width, points, 34_816);
+            }
+        }
+        let cut = 52 * root + root * 27 / 80;
+        let ys = [cut - root / 1024, cut + root / 1024, 91 * root + 5];
+        check_inner_budget(width, ys, 1_984);
+        check_inner_budget(width, ys.map(|y| max - y), 1_984);
+    }
+}
+
+#[test]
 fn one_bit_limits_the_fine_grid_when_both_changes_are_visible() {
-    check_pair_budget(32, [0x2812_3456, 0x93ab_cdef], 2_256);
-    check_pair_budget(16, [0x2812, 0x93ab], 2_256);
+    check_pair_budget(32, [0x2812_3456, 0x93ab_cdef], 2_048);
+    check_pair_budget(16, [0x2812, 0x93ab], 2_048);
 }
 
 #[test]
@@ -1769,8 +2033,8 @@ fn check_pair_budget(width: u32, points: [u64; 2], max_attempts: usize) {
     if max_attempts > 4096 {
         assert!(counts[3] > 4096);
     } else {
-        // Four cuts per root cell remain optional. Skip intervals
-        // containing visible changes and the sampled word edges.
+        // Two optional landmarks per cell and up to 256 gap splits.
+        // Word edges and visible changes can save some attempts.
         assert!((504..=512).contains(&(counts[3] - counts[0])));
     }
     assert_eq!(counts[2] == counts[3], max_attempts <= 12_000);

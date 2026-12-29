@@ -1,0 +1,80 @@
+use std::bytes::equal;
+use std::bytes::copy;
+use std::bytes::find;
+use std::template::render_one;
+use std::sha256::hex;
+use std::json_members::add;
+use std::json_members::object;
+use matching::ordered;
+use matching::values;
+
+pub fn definition(text: &[u8], prefix: &[u8]) -> Option<Vec<u8>> {
+    if prefix.len() == 0 { return None; }
+    let i = find(&text,&prefix,0);
+    let j = find(&text,b"\n}",i);
+    if i >= j || j >= text.len() || text.len()-j < 2 { return None; }
+    let data = copy(&text[i..j+2])?;
+    if data.len() < 2 { return None; }
+    Some(data)
+}
+
+pub fn dispatch(name: &[u8], sail: &[u8], body: &[u8]) -> bool {
+    if sail.len() == 0 || body.len() == 0 { return false; }
+    if equal(&name,b"FPUnpack__1") {
+        return ordered(&sail,b"fpcr[AHP] = 0b0;\nFPUnpackBase(fpval, fpcr, fpexc)") &&
+            ordered(&body,b"INT64_C(26)\nINT64_C(26)\nUINT64_C(0b0)\nvector_update_subrange_lbits(\nzFPUnpackBase(&@w@, zfpval, @w@, zfpexc)");
+    }
+    if equal(&name,b"FPUnpackBase") {
+        return ordered(&sail,b"isbfloat16 : bool = false;\nFPUnpackBase__1(fpval, fpcr, fpexc, isbfloat16)") &&
+            ordered(&body,b"zisbfloat16 = false;\nzFPUnpackBase__1(&@w@, zfpval, zfpcr, zfpexc, zisbfloat16)");
+    }
+    equal(&name,b"SatQ") && ordered(&sail,b"if is_unsigned then\nUnsignedSatQ(i, N)\nSignedSatQ(i, N)") &&
+        ordered(&body,b"if (zis_unsigned)\nzUnsignedSatQ(&@w@, zi, zN)\nzSignedSatQ(&@w@, zi, zN)")
+}
+
+pub fn events(sail: &[u8], body: &[u8]) -> Option<Vec<u8>> {
+    let indices = values(&sail,b"FPExc_@w@ => {@s@cumul = @d@",false)?;
+    if !equal(&indices,b"[[\"InvalidOp\",\"0\"],[\"DivideByZero\",\"1\"],[\"Overflow\",\"2\"],[\"Underflow\",\"3\"],[\"Inexact\",\"4\"],[\"InputDenorm\",\"7\"]]") { return None; }
+    let names = values(&body,b"zFPExc_@w@ != zexcept",true)?;
+    let sticky = values(&body,b"zcumul = INT64_C(@d@);",true)?;
+    if !equal(&names,b"[\"InvalidOp\",\"DivideByZero\",\"Overflow\",\"Underflow\",\"Inexact\"]") ||
+        !equal(&sticky,b"[\"0\",\"0\",\"1\",\"2\",\"3\",\"4\",\"7\"]") { return None; }
+    if !ordered(&body,b"zcumulshadow@w@ + INT64_C(8)\n>> zenable\nzHaveSME(UNIT)\nzPSTATE.zSM\nzIsFullA64Enabled(UNIT)\nzaccumulated_exceptions = UINT64_C(0x00)\nupdate_lbits(\nzUsingAArch32(UNIT)\nzis_aseshadow@w@ = false;\nzAArch64_FPTrappedException(zis_aseshadow@w@, zaccumulated_exceptions)\nif (have_exception)\nzFPSR.zbits;\nupdate_lbits(\nzFPSR.zbits =") { return None; }
+    let data = render_one(b"{\"indices\":@0@,\"selected\":{\"accumulated\":0,\"is_ase\":false,\"unknown3\":0}}",&indices)?;
+    if data.len() <= 2 { return None; }
+    Some(data)
+}
+
+pub fn trap(sail: &[u8], body: &[u8]) -> bool {
+    if sail.len() == 0 || body.len() == 0 { return false; }
+    ordered(&sail,b"except.syndrome[23] = Bit(0b1)\nexcept.syndrome[10 .. 8] = __UNKNOWN_bits(3)\naccumulated_exceptions[7]\naccumulated_exceptions[4 .. 0]\nThisInstrAddr(64)\nAArch64_TakeException(PSTATE.EL\nAArch64_TakeException(EL2\nAArch64_TakeException(EL1") &&
+    ordered(&body,b"zExceptionSyndrome(\nINT64_C(23)\nupdate_lbits(\nINT64_C(23)\nupdate_lbits(\nUINT64_C(0b000), UINT64_C(3)\nzaccumulated_exceptions >> INT64_C(7)\nzEL2Enabled(UNIT)\nz_get_HCR_EL2_Type_TGE\nzThisInstrAddr(\nzvect_offset = INT64_C(0);\nzAArch64_TakeException(@w@,\nzAArch64_TakeException(zEL2,\nzAArch64_TakeException(zEL1,")
+}
+
+fn routine(out: &mut Vec<u8>, text: &[u8], name: &[u8], patterns: &[u8]) -> Option<()> uses alloc {
+    let start = render_one(b" @0@(",&name)?;
+    let body = definition(&text,&start)?;
+    if !ordered(&body,&patterns) { return None; }
+    let digest = hex(&body);
+    add(&mut out,&name,&digest,true)
+}
+
+pub fn runtime(text: &[u8]) -> Option<Vec<u8>> {
+    let mut out: Vec<u8> = vec_new();
+    routine(&mut out,&text,b"real_power",b"int64_t exp_si = mpz_get_si(exp);\nmpz_set_ui(mpq_numref(*rop), 1)\nmpz_set_ui(mpq_denref(*rop), 1)\nmpq_set(b, base)\npexp = llabs(exp_si)\nwhile (pexp != 0)\nif (pexp & 1)\nmpq_mul(*rop, *rop, b)\npexp -= 1\nmpq_mul(b, b, b)\npexp >>= 1\nif (exp_si < 0)\nmpq_inv(*rop, *rop)")?;
+    routine(&mut out,&text,b"round_down",b"mpz_fdiv_q(*rop, mpq_numref(op), mpq_denref(op))")?;
+    routine(&mut out,&text,b"get_slice_int",b"mpz_set_ui(*rop->bits, 0ul)\ni = 0; i < len; i++\nmpz_tstbit(n, i + start)) mpz_setbit(*rop->bits, i)")?;
+    routine(&mut out,&text,b"update_lbits",b"if (bit == UINT64_C(0))\nmpz_clrbit(*rop->bits, n)\nmpz_setbit(*rop->bits, n)")?;
+    routine(&mut out,&text,b"to_real",b"mpq_set_z(*rop, op)\nmpq_canonicalize(*rop)")?;
+    routine(&mut out,&text,b"pow2",b"mpz_init_set_ui(base, 2ul)\nmpz_pow_ui(*rop, base, exp_ui)")?;
+    routine(&mut out,&text,b"gt_real",b"mpq_cmp(op1, op2) > 0")?;
+    routine(&mut out,&text,b"EQUAL(real)",b"mpq_cmp(op1, op2) == 0")?;
+    routine(&mut out,&text,b"neg_real",b"mpq_neg(*rop, op)")?;
+    routine(&mut out,&text,b"CONVERT_OF(real, sail_string)",b"gmp_sscanf\nmpz_ui_pow_ui\nmpq_canonicalize\nmpq_add(*rop, *rop, sail_lib_tmp_real)")?;
+    routine(&mut out,&text,b"mult_real",b"mpq_mul(*rop, op1, op2)")?;
+    routine(&mut out,&text,b"add_real",b"mpq_add(*rop, op1, op2)")?;
+    routine(&mut out,&text,b"sub_real",b"mpq_sub(*rop, op1, op2)")?;
+    let data = object(&out)?;
+    if data.len() <= 2 { return None; }
+    Some(data)
+}

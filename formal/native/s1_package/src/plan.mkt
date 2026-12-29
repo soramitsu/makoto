@@ -1,0 +1,271 @@
+use std::lean_tokens::module_path;
+use std::byte_fields::line;
+use std::byte_fields::word;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::entry;
+use std::byte_pool::size;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::bytes::find;
+use std::json_value::string;
+use std::json_object::Index;
+use std::json_object::get;
+use std::graph::batches;
+
+struct Graph {
+    nodes: Pool,
+    edges: Vec<[usize;2]>,
+}
+
+fn all_names() -> Index uses alloc {
+    Index { names:vec_new(), keys:vec_new() }
+}
+
+fn imports(g: &mut Graph, target: usize, row: &[u8], local: &Index) -> Option<()> uses alloc {
+    if !starts_with(&row,b"import ") { return Some(()); }
+    let mut pos = 7usize;
+    while pos < row.len() decreases row.len()-pos {
+        let s = match word(&row,pos) { Some(v) => v, None => { break; }, };
+        pos = s.next;
+        let stop = find(&row[s.start..s.end],b".",0);
+        if stop > s.end-s.start { return None; }
+        let end = s.start+stop;
+        if end > row.len() || s.start > end { return None; }
+        if equal(&row[s.start..end],b"Init") || equal(&row[s.start..end],b"Std") ||
+            equal(&row[s.start..end],b"Lean") { continue; }
+        // An incremental stage is checked against previously replayed
+        // parent objects. Only schedule the modules in this stage.
+        if local.keys.len() > 0 {
+            match get(&local,&row[s.start..s.end]) { Some(_) => {}, None => { continue; } }
+        }
+        let added = intern(&mut g.nodes,&row[s.start..s.end]);
+        let source = added?;
+        let room = vec_try_reserve(&mut g.edges,1);
+        if !room { return None; }
+        vec_push(&mut g.edges,[source,target]);
+    }
+    Some(())
+}
+
+fn module(g: &mut Graph, name: &[u8], source: &[u8], local: &Index) -> Option<()> uses alloc {
+    let _path = module_path(&name)?;
+    let added = intern(&mut g.nodes,&name);
+    let target = added?;
+    let mut pos = 0usize;
+    while pos < source.len() decreases source.len()-pos {
+        let s = line(&source,pos)?;
+        imports(&mut g,target,&source[s.start..s.end],&local)?;
+        pos = s.next;
+    }
+    Some(())
+}
+
+fn graph(doc: &[u8], modules: &Index, local: &Index) -> Option<Graph> uses alloc {
+    if modules.keys.len() == 0 || doc.len() == 0 { return None; }
+    let mut g = Graph { nodes:pool(), edges:vec_new() };
+    // Insertion order includes prerequisites at their first mention.
+    // Processing definitions in sorted order keeps the schedule stable.
+    for i in 0usize..modules.keys.len() {
+        let start = modules.keys[i].start;
+        let end = modules.keys[i].end;
+        if start >= end || end > modules.names.len() { return None; }
+        let text = string(&doc,modules.keys[i].value)?;
+        module(&mut g,&modules.names[start..end],&text,&local)?;
+    }
+    if size(&g.nodes) != modules.keys.len() { return None; }
+    Some(g)
+}
+
+fn traversal(doc: &[u8], modules: &std::json_object::Index, changed: &[u8], imports_first: bool)
+    -> Option<Vec<u8>> uses alloc
+{
+    if modules.keys.len() == 0 || doc.len() == 0 { return None; }
+    let all = all_names();
+    let g = graph(&doc,&modules,&all)?;
+    walk(&g,&changed,imports_first,false,false)
+}
+
+fn walk(g: &Graph, changed: &[u8], imports_first: bool, paths: bool, preorder: bool)
+    -> Option<Vec<u8>> uses alloc
+{
+    let n = size(&g.nodes);
+    let _valid = batches(n,&g.edges)?;
+    let mut roots: Vec<usize> = vec_new();
+    let mut pos = 0usize;
+    while pos < changed.len() decreases changed.len()-pos {
+        let span = line(&changed,pos)?;
+        let id = std::byte_pool::locate(&g.nodes,&changed[span.start..span.end])?;
+        let room = vec_try_reserve(&mut roots,1);
+        if !room { return None; }
+        vec_push(&mut roots,id);
+        pos = span.next;
+    }
+    let order = if imports_first {
+        // The graph stores import -> importer for the parallel scheduler.
+        // Walk importer -> import in declaration order for serial replay.
+        let mut imports: Vec<[usize;2]> = vec_new();
+        for j in 0usize..g.edges.len() {
+            if j >= g.edges.len() { return None; }
+            let room = vec_try_reserve(&mut imports,1);
+            if !room { return None; }
+            vec_push(&mut imports,[g.edges[j][1],g.edges[j][0]]);
+        }
+        if preorder { std::graph::preorder(n,&imports,&roots)? }
+        else { std::graph::postorder(n,&imports,&roots)? }
+    } else { std::graph::preorder(n,&g.edges,&roots)? };
+    let mut out = writer();
+    for i in 0usize..order.len() {
+        if i >= order.len() { return None; }
+        let name = entry(&g.nodes,order[i])?;
+        put(&mut out,&name);
+        if paths {
+            let file = module_path(&name)?;
+            put(&mut out,b" ");
+            put(&mut out,&file);
+        }
+        put(&mut out,b"\n");
+    }
+    finish(out)
+}
+
+fn join(folder: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match std::path::join(&folder,&name) { Ok(path) => Some(path), Err(_) => None, }
+}
+
+// A generated module in the caller's private tree takes precedence.
+// Missing modules come exclusively from S1, Lean or the fixed support files.
+fn materialize(s1: &[u8], tree: &[u8], name: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let rel = module_path(&name)?;
+    let file = join(&tree,&rel)?;
+    match std::file_snapshot::read(&file,67108864) {
+        Ok(text) => { return Some(text); },
+        Err(e) => { if e != -2 { return None; } },
+    }
+    let directory = if equal(&name,b"CoreJson") || equal(&name,b"AxiomCheck") {
+        join(&s1,b"../NativeProof")?
+    } else if equal(&name,b"CoreBytes") {
+        join(&s1,b"../../../native/windows")?
+    } else if find(&name,b".",0) < name.len() {
+        join(&s1,b"../..")?
+    } else { std::bytes::copy(&s1)? };
+    let original = join(&directory,&rel)?;
+    let text = match std::file_snapshot::read(&original,67108864) {
+        Ok(data) => data, Err(_) => { return None; },
+    };
+    let last = std::source_text::find_last(&rel,b"/");
+    if last < rel.len() {
+        let parent = join(&tree,&rel[0..last])?;
+        match std::fs::create_dir_all(&parent) { Ok(_) => {}, Err(_) => { return None; }, }
+    }
+    match std::fs::write_new(&file,&text) { Ok(_) => Some(text), Err(_) => None, }
+}
+
+fn seed(roots: &[u8]) -> Option<Graph> uses alloc {
+    let mut g = Graph { nodes:pool(), edges:vec_new() };
+    let mut pos = 0usize;
+    while pos < roots.len() decreases roots.len()-pos {
+        let span = line(&roots,pos)?;
+        let id = intern(&mut g.nodes,&roots[span.start..span.end]);
+        id?;
+        pos = span.next;
+    }
+    Some(g)
+}
+
+pub fn collect(s1: &[u8], tree: &[u8], roots: &[u8], layered: bool) -> Option<Vec<u8>> {
+    if s1.len() == 0 || tree.len() == 0 || roots.len() == 0 { return None; }
+    let mut g = seed(&roots)?;
+    let all = all_names();
+    // Interning imports extends the queue. Each name is read once, then
+    // the checked graph determines the original depth-first replay order.
+    for i in 0usize..65536usize {
+        if i >= size(&g.nodes) { break; }
+        let name = entry(&g.nodes,i)?;
+        let text = materialize(&s1,&tree,&name)?;
+        if !std::utf8::valid(&text) { return None; }
+        let parsed = module(&mut g,&name,&text,&all);
+        parsed?;
+    }
+    if size(&g.nodes) > 65536 { return None; }
+    if layered { return waves(&g); }
+    walk(&g,&roots,true,true,false)
+}
+
+pub fn closure(doc: &[u8], modules: &Index, roots: &[u8]) -> Option<Vec<u8>> {
+    if doc.len() == 0 || modules.keys.len() == 0 || roots.len() == 0 { return None; }
+    let mut g = seed(&roots)?;
+    let all = all_names();
+    for i in 0usize..modules.keys.len() {
+        if i >= size(&g.nodes) { break; }
+        let name = entry(&g.nodes,i)?;
+        let pos = get(&modules,&name)?;
+        let text = string(&doc,pos)?;
+        module(&mut g,&name,&text,&all)?;
+    }
+    if size(&g.nodes) > modules.keys.len() { return None; }
+    walk(&g,&roots,true,false,true)
+}
+
+pub fn dependencies(source: &[u8]) -> Option<Vec<u8>> {
+    if source.len() == 0 { return Some(vec_new()); }
+    if !std::utf8::valid(&source) { return None; }
+    let mut g = Graph { nodes:pool(), edges:vec_new() };
+    let all = all_names();
+    module(&mut g,b"Source",&source,&all)?;
+    let mut out = writer();
+    for i in 0usize..g.edges.len() {
+        if i >= g.edges.len() { return None; }
+        let name = entry(&g.nodes,g.edges[i][0])?;
+        put(&mut out,&name);
+        put(&mut out,b"\n");
+    }
+    let names = finish(out)?;
+    if names.len() > source.len() { return None; }
+    Some(names)
+}
+
+pub fn incremental(doc: &[u8], modules: &Index) -> Option<Vec<u8>> {
+    if modules.keys.len() == 0 || doc.len() == 0 { return None; }
+    let g = graph(&doc,&modules,&modules)?;
+    waves(&g)
+}
+
+pub fn affected(doc: &[u8], modules: &std::json_object::Index, changed: &[u8]) -> Option<Vec<u8>> {
+    if modules.keys.len() == 0 || doc.len() == 0 { return None; }
+    traversal(&doc,&modules,&changed,false)
+}
+
+pub fn postorder(doc: &[u8], modules: &std::json_object::Index, roots: &[u8]) -> Option<Vec<u8>> {
+    if modules.keys.len() == 0 || doc.len() == 0 || roots.len() == 0 { return None; }
+    traversal(&doc,&modules,&roots,true)
+}
+
+pub fn schedule(doc: &[u8], modules: &std::json_object::Index) -> Option<Vec<u8>> {
+    if modules.keys.len() == 0 || doc.len() == 0 { return None; }
+    let all = all_names();
+    let g = graph(&doc,&modules,&all)?;
+    waves(&g)
+}
+
+fn waves(g: &Graph) -> Option<Vec<u8>> uses alloc {
+    let order = batches(size(&g.nodes),&g.edges)?;
+    let mut out = writer();
+    let mut last = 0usize;
+    for i in 0usize..order.len() {
+        if i >= order.len() { return None; }
+        let wave = order[i][0];
+        let name = entry(&g.nodes,order[i][1])?;
+        if i != 0 {
+            if wave == last { put(&mut out,b" "); } else { put(&mut out,b"\n"); }
+        }
+        put(&mut out,&name);
+        last = wave;
+    }
+    put(&mut out,b"\n");
+    finish(out)
+}

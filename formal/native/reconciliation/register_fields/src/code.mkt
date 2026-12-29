@@ -1,0 +1,160 @@
+use layout::Field;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::template::render_one;
+use std::template::render_two;
+use std::template::render_three;
+use std::decimal::digits;
+
+fn span(p: [u64;2]) -> Option<u64> {
+    if p[0] >= 128 || p[1] > p[0] { return None; }
+    Some(p[0]-p[1]+1)
+}
+
+fn limits(out: &mut Writer, p: [u64;2], i: u64) -> Option<()> uses alloc {
+    if i > 9 { return None; }
+    for j in 0usize..2usize {
+        let id = digits(i+(j as u64))?;
+        let pos = digits(p[j])?;
+        let init = render_two(b"RECREATE(sail_int)(&zghz3@0@); CONVERT_OF(sail_int,mach_int)(&zghz3@0@,INT64_C(@1@));",&id,&pos)?;
+        put(&mut out,&init);
+    }
+    Some(())
+}
+
+pub fn bits(v: &[u8], n: u64, m: u64) -> Option<Vec<u8>> {
+    let width = digits(n)?;
+    let offset = digits(m)?;
+    let expr = render_three(b"(safe_rshift(UINT64_MAX,64-@0@) & (@1@ >> INT64_C(@2@)))",&width,&v,&offset)?;
+    if n == 0 || n > 64 || m >= 64 || expr.len() < v.len() { return None; }
+    Some(expr)
+}
+
+fn getter(out: &mut Writer, f: &Field) -> Option<()> uses alloc {
+    if f.parts.len() != 1 && f.parts.len() != 2 { return None; }
+    let top = f.parts[0];
+    let head = render_two(b"uint64_t @0@(struct @1@ zv) {",&f.key,&f.tag)?;
+    put(&mut out,&head);
+    put(&mut out,b"__label__ end_function_1,end_block_exception_2; uint64_t zcbz31;");
+    if f.width == 128 {
+        if f.parts.len() != 1 { return None; }
+        put(&mut out,b"RECREATE(lbits)(&zghz31); COPY(lbits)(&zghz31,zv.zbits); {");
+        limits(&mut out,top,2)?;
+        put(&mut out,b"RECREATE(lbits)(&zghz34); vector_subrange_lbits(&zghz34,zghz31,zghz32,zghz33);");
+        put(&mut out,b"zcbz31=CONVERT_OF(fbits,lbits)(zghz34,true); }");
+    } else if f.parts.len() == 1 {
+        let piece = bits(b"zgaz31",span(top)?,top[1])?;
+        put(&mut out,b"uint64_t zgaz31; zgaz31=zv.zbits; zcbz31=");
+        put(&mut out,&piece);
+        put(&mut out,b";");
+    } else {
+        let bottom = f.parts[1];
+        let first = bits(b"zgaz31",span(top)?,top[1])?;
+        let second = bits(b"zgaz32",span(bottom)?,bottom[1])?;
+        put(&mut out,b"uint64_t zgaz33; { uint64_t zgaz31; zgaz31=zv.zbits; zgaz33=");
+        put(&mut out,&first);
+        put(&mut out,b"; } uint64_t zgaz34; { uint64_t zgaz32; zgaz32=zv.zbits; zgaz34=");
+        put(&mut out,&second);
+        put(&mut out,b"; } zcbz31=(zgaz33 << ");
+        number(&mut out,span(bottom)?);
+        put(&mut out,b") | zgaz34;");
+    }
+    put(&mut out,b"end_function_1:; return zcbz31; end_block_exception_2:; return UINT64_C(0xdeadc0de); }");
+    Some(())
+}
+
+fn store(out: &mut Writer, width: u64, p: [u64;2], i: u64, arg: &[u8], data: &[u8], dst: &[u8]) -> Option<()> uses alloc {
+    if i != 2 && i != 7 { return None; }
+    let a = digits(i)?;
+    let d = digits(i+3)?;
+    let e = digits(i+4)?;
+    let n = digits(width)?;
+    let m = digits(span(p)?)?;
+    let start = render_three(b"{ RECREATE(lbits)(&zghz3@0@); CONVERT_OF(lbits,fbits)(&zghz3@0@,@1@,UINT64_C(@2@),true);",&a,&data,&n)?;
+    let slice = render_three(b"RECREATE(lbits)(&zghz3@0@); CONVERT_OF(lbits,fbits)(&zghz3@0@,@1@,UINT64_C(@2@),true);",&d,&arg,&m)?;
+    let init = render_one(b"RECREATE(lbits)(&zghz3@0@);",&e)?;
+    let ret = render_two(b"@0@=CONVERT_OF(fbits,lbits)(zghz3@1@,true); }",&dst,&e)?;
+    put(&mut out,&start);
+    limits(&mut out,p,i+1)?;
+    put(&mut out,&slice);
+    put(&mut out,&init);
+    put(&mut out,b"vector_update_subrange_lbits(&zghz3");
+    put(&mut out,&e);
+    for j in 0u64..4u64 {
+        put(&mut out,b",zghz3");
+        number(&mut out,i+j);
+    }
+    put(&mut out,b");");
+    put(&mut out,&ret);
+    Some(())
+}
+
+fn wide(out: &mut Writer, f: &Field, top: [u64;2]) -> Option<()> uses alloc {
+    let head = render_two(b"void @0@(struct @1@ *zcbz31, struct @1@ zv,uint64_t zx) {",&f.key,&f.tag)?;
+    put(&mut out,&head);
+    put(&mut out,b"__label__ end_function_1,end_block_exception_2,end_function_3;");
+    put(&mut out,b"RECREATE(lbits)(&zghz31); { RECREATE(lbits)(&zghz33); COPY(lbits)(&zghz33,zv.zbits); {");
+    limits(&mut out,top,4)?;
+    put(&mut out,b"RECREATE(lbits)(&zghz36); CONVERT_OF(lbits,fbits)(&zghz36,zx,UINT64_C(");
+    number(&mut out,span(top)?);
+    put(&mut out,b"),true); vector_update_subrange_lbits(&zghz31,zghz33,zghz34,zghz35,zghz36); } }");
+    let body = render_one(b"RECREATE(@0@)(&zghz32); COPY(@0@)(&zghz32,zv); COPY(lbits)(&((&zghz32)->zbits),zghz31); COPY(@0@)((*(&zcbz31)),zghz32);",&f.tag)?;
+    put(&mut out,&body);
+    put(&mut out,b"end_function_1:; goto end_function_3; end_block_exception_2:; goto end_function_3; end_function_3:; }");
+    Some(())
+}
+
+fn setter(out: &mut Writer, f: &Field) -> Option<()> uses alloc {
+    if f.parts.len() != 1 && f.parts.len() != 2 { return None; }
+    let top = f.parts[0];
+    if f.width == 128 {
+        if f.parts.len() != 1 { return None; }
+        return wide(&mut out,&f,top);
+    }
+    let head = render_two(b"struct @1@ @0@(struct @1@ zv,uint64_t zx) { __label__ end_function_1,end_block_exception_2; struct @1@ zghz31; uint64_t zgaz35; {",&f.key,&f.tag)?;
+    put(&mut out,&head);
+    let left = b"uint64_t zgaz31; zgaz31=zv.zbits;";
+    if f.parts.len() == 1 {
+        put(&mut out,&left);
+        store(&mut out,f.width,top,2,b"zx",b"zgaz31",b"zgaz35")?;
+    } else {
+        let bottom = f.parts[1];
+        let high = bits(b"zx",span(top)?,span(bottom)?)?;
+        let low = bits(b"zx",span(bottom)?,0)?;
+        put(&mut out,b"uint64_t zgaz33; {");
+        put(&mut out,&left);
+        put(&mut out,b"uint64_t zgaz32; zgaz32=");
+        put(&mut out,&high);
+        put(&mut out,b";");
+        store(&mut out,f.width,top,2,b"zgaz32",b"zgaz31",b"zgaz33")?;
+        put(&mut out,b"} uint64_t zgaz34; zgaz34=");
+        put(&mut out,&low);
+        put(&mut out,b";");
+        store(&mut out,f.width,bottom,7,b"zgaz34",b"zgaz33",b"zgaz35")?;
+    }
+    put(&mut out,b"} zghz31=zv; zghz31.zbits=zgaz35; end_function_1:; return zghz31; end_block_exception_2:;");
+    let tail = render_one(b"struct @0@ zcbz31={.zbits=UINT64_C(0xdeadc0de)}; return zcbz31; }",&f.tag)?;
+    put(&mut out,&tail);
+    Some(())
+}
+
+pub fn template(f: &Field) -> Option<Vec<u8>> {
+    let mut out = writer();
+    if f.setter { setter(&mut out,&f)?; }
+    else { getter(&mut out,&f)?; }
+    let expected = finish(out)?;
+    if expected.len() == 0 { return None; }
+    Some(expected)
+}
+
+pub fn matches(expected: &[u8], actual: &[u8]) -> bool {
+    let families = b"zcbz3 zgsz3 zgaz3 zghz3 zuz3 case_ cleanup_ end_cleanup_ end_function_ end_block_exception_ finish_match_ for_start_ for_end_ loop_start_ loop_end_";
+    if expected.len() == 0 || actual.len() == 0 { return false; }
+    match std::c_tokens::numbered_bindings(&expected,&actual,&families) {
+        Some(_) => true,
+        None => false,
+    }
+}

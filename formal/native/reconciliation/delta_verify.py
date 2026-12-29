@@ -10,20 +10,20 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 if __package__:
-    from . import count_verify, delta_checked, delta_columns, delta_core, delta_row, delta_run
+    from . import count_verify, delta_checked, delta_columns, delta_core, delta_row, carry_run
 else:
     import count_verify
     import delta_checked
     import delta_columns
     import delta_core
     import delta_row
-    import delta_run
+    import carry_run
 
 import delta
 import mixes
 
 HERE = Path(__file__).resolve().parent
-verify, expect, require = delta_run.verify, delta_run.expect, delta_run.verify.require
+verify, expect, require = count_verify.verify, count_verify.expect, count_verify.require
 MANIFESTS = {
     "run": "68298d71ee374b2caab39110fe529c951b9d70de00628c3858196216f8d623de",
     "count-run": "e7f6a5ba3f610795f842d41e04800fcb233eb31e89c9fb751bda79a98ef2f327",
@@ -51,14 +51,14 @@ PRINTS = {
 
 def source(root):
     for name, total, fixture in (("run", 844, mixes.rebuilt_fixture),
-                                 ("count-run", delta_run.count.TOTAL, mixes.count_fixture),
-                                 ("delta-run", delta_run.TOTAL, delta.fixture)):
+                                 ("count-run", carry_run.RELEASES["count"]["total"], mixes.count_fixture),
+                                 ("delta-run", carry_run.RELEASES["delta"]["total"], delta.fixture)):
         base = root / name
         expect(name + " manifest", mixes.digest(base / "manifest.json"), MANIFESTS[name])
         verify.inputs(base, root / "tools", expected_obligations=total)
         mixes.check_inputs(base, fixture(base))
     with TemporaryDirectory(prefix="delta-source-") as tmp:
-        return delta_run.project(root / "delta-run/package", root / "run",
+        return carry_run.project("delta", root / "delta-run/package", root / "run",
                                  Path(tmp) / "expected", root / "count-run")
 
 
@@ -122,4 +122,3 @@ if __name__ == "__main__":
     result = build(args.archive, args.output, args.lean_bin)
     print("Modules checked", len(result["modules"]))
     print("Dependency reports", sum(len(m["theorems"]) for m in result["modules"].values()))
-

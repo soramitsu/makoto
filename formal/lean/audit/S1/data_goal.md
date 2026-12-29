@@ -103,7 +103,24 @@ The [ledger sum proof](data_lemma_sum.md) supplies a separate construction
 for a program whose only specification function has the recognized recursive
 sum body. [SumLaw.follows](DataLemmaSum.lean) proves `Follows` for the
 whole program. [Laws.existsMeaning](DataLawRoutes.lean) combines this
-case with the check for acyclic definitions.
+case with other checks for a whole table of definitions.
+
+[Countdown.follows](DataCountdown.lean) constructs a meaning for
+declarations in dependency order. A body can use earlier definitions
+through the supported expressions. A two-argument integer function
+may also test whether its second input is at most zero, use earlier
+definitions in the base case and call itself with the second input
+minus one in the other branch. The first argument of a recursive call
+must use only earlier definitions. The step permits binary expressions
+and conditionals containing these calls.
+
+The construction orders calls first by declaration index, then by the
+natural part of the second argument. The proof of `body` rules out
+observing the placeholder used for other calls. `unique` shows that
+any two following meanings agree on both values and truth at every
+declared index and every argument list, including missing arguments
+and negative counters. The check reasons about equations. It does
+not validate signatures, preconditions or source termination clauses.
 
 The [Norito payload proofs](data_lemma_digits.md) derive three call-site
 laws for every meaning satisfying `Follows`. They also give a local
@@ -568,7 +585,7 @@ against Ukehi and separately records the static check and a bounded run of
 `Calls.enter`. Run it from the repository root with a matching compiler.
 
 ```sh
-python3 -B formal/lean/audit/S1/real_goals.py --work /path/to/new/folder \
+sh formal/lean/audit/S1/real_goals.sh --work /path/to/new/folder \
   --suite acceptance --makotoc target/release/makotoc --print-controls
 ```
 
@@ -743,30 +760,42 @@ and not proved.
 
 ## Reproduction
 
-Lean 4.30.0 and `leanchecker` must be on the path. The following commands
-reproduce the original pinned packet in a checkout matching its source
-digests. The real package comparison above has its own driver.
+Use a Kamotsu built from this checkout. A fresh replay needs the offline
+Cargo dependencies, Lean 4.30.0 and `leanchecker`. The
+[Makoto driver](../../../native/raw_runs/src/obligations.mkt) inventories
+the canonical Core and ordered obligations. It checks the Lean results
+and assembles the complete report. The shell starts the independent
+compilers. The real package comparison above has its own driver.
 
 ```sh
 cd formal/lean/audit/S1
-python3.12 -B data_goal.py --work /path/to/new/folder --jobs 2
-python3.12 -B data_goal.py --archive /path/to/new/folder
+sh data_goal.sh --snapshot --work /path/to/new/folder --jobs 2
+sh data_goal.sh --snapshot --archive /path/to/new/folder
 ```
+
+The explicit `--snapshot` exports revision `7013f4fc`. Its 428,769-byte
+report has SHA-256
+`2b9d4705dc622b5453d5c3aaa07124360e875c5e013e5210b7c2d53f2fa72311`.
+It covers 87 Lean modules, 85 altered proofs and 38 changed generators.
+Omit `--snapshot` for the original published digest and pass
+`--sources ROOT` for its matching source tree. Current sources have three
+additional imports and two more controls in the
+[updated plan](../../../native/raw_runs/current/goals.plan). They cannot
+validate a report from before those changes.
 
 `--work` builds the harness in a copy of the source tree, replays all modules
 with `leanchecker`, audits their assumptions, runs the comparison and all
 controls. `--archive` needs neither Rust nor Lean. It checks the report digest,
-the current sources and every recorded observation.
+the selected sources and every recorded observation.
 
 The report records the sources of `makoto-base`, `makoto-core`,
 `makoto-validate` and `ukehi`, all manifests and the two Lean files of Makoto
-that the obligations use. A change
-to one of them makes the archive check fail.
+that the obligations use. A change to one of them makes the archive check fail.
 
 The console, input and workspace extensions change the source digests of the call and goal
 packets and of downstream packets that import those modules. Preserve
 historical reports with their matching revisions. For each family of
-`data_call.py` (`--family values`, `loans`, `slices` or `vectors`), and for
-`data_goal.py` and `data_cert.py`, a new pin requires a full `--work` run,
-review of the new report and controls, and replay with `--archive`. A
-`different report` failure at the digest check is not a successful replay.
+`data_call.sh` (`--family values`, `loans`, `slices` or `vectors`), and for
+`data_goal.sh` and `data_cert.sh`, a new pin requires a full `--work` run,
+review of the new report and controls, and replay with `--archive`. A digest
+mismatch fails the replay.

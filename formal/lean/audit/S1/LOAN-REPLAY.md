@@ -1,7 +1,7 @@
 # Resumed recognizer replay
 
 The [Makoto reader](loan_cases/src/resumed.mkt) checks a single
-interrupted run of the [Core recognizer](loan_recognize.py). The host
+interrupted run of the [Core recognizer](loan_recognize.sh). The host
 supplies regenerated sources, a second independent import scan, historical
 producer hashes and the retained records. Build Kamotsu from this
 checkout. Set `KAMOTSU` to its absolute path or `S1_LOAN_DRIVER` to an
@@ -10,8 +10,8 @@ set `bundle` to the Sail qualification's `s1` directory and `dispatch`
 to the dispatch qualification's `s1` directory.
 
 ```sh
-reader=formal/lean/audit/S1/loan_recognize.py
-python3.12 -OBS "$reader" --replay --bundle "$bundle" --dispatch "$dispatch" \
+reader=formal/lean/audit/S1/loan_recognize.sh
+bash "$reader" --replay --bundle "$bundle" --dispatch "$dispatch" \
   --archive "$out"
 ```
 
@@ -61,7 +61,7 @@ After the resumption and independent rechecks have finished, keep
 output directory.
 
 ```sh
-python3.12 -OBS "$reader" --replay --bundle "$bundle" --dispatch "$dispatch" \
+bash "$reader" --replay --bundle "$bundle" --dispatch "$dispatch" \
   --work "$work" --out "$out"
 ```
 

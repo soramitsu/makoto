@@ -144,17 +144,23 @@ for the same source revision.
 ```sh
 cargo build --locked -p makotoc -p kamotsu
 export KAMOTSU="$PWD/target/debug/kamotsu"
-python3 -B formal/native/windows/reader.py x86_64 --bound 2 --jobs 3 \
+python3 -B formal/native/windows/refine.py reader x86_64 --bound 2 --jobs 3 \
   --inputs target/windows-reader --makotoc target/debug/makotoc --unsigned \
   --output target/windows-proofs/x86_64/reader
 ```
 
-The [Makoto planner](reader_plans/src/main.mkt) checks proposed byte paths
+The [Makoto planner](reader_plans/src/plan.mkt) checks proposed byte paths
 for depth, duplicate nodes and missing prefixes. It emits leaf batches,
 then joins their ranges and the singleton branches in byte order. Lean
 checks EOF at each branch and the coverage of all 256 next bytes.
 The [archive tests](core_link_tests.py) also check empty plans, reordered
 paths and branches at the first and last byte.
+The [native archive checker](reader_plans/src/main.mkt) requires a complete
+ordered batch transcript. It regenerates the 83 Lean sources and checks
+them and the toolchain pin before publishing a fresh archive. Run
+`sh formal/native/windows/reader_plans/test.sh` for portable controls
+using a simulated transcript. The host runs the compiler, Lean and
+leanchecker for the release check above.
 
 The [escape fixture](fixtures/escape/src/main.mkt) reads a second byte
 only after byte 125. The check binds fresh Core to the verified release,

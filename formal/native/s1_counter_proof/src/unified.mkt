@@ -1,0 +1,190 @@
+use storage::read;
+use storage::document;
+use storage::digest;
+use storage::sorted;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::size;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::concat;
+use std::frequency::Entry;
+use std::frequency::record;
+use std::frequency::frequency;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_value::string;
+use std::json_value::same_encoded;
+use std::json_value::unsigned;
+use std::json_pointer::resolve;
+
+// Check the two distinct release identifiers and the shared payload
+// census before comparing the four disjoint routes with the VM.
+pub fn census(inputs: &[u8]) -> Option<Vec<u8>> {
+    let packages = member_offsets(&inputs,field(&inputs,0,b"packages"))?;
+    if packages.len() != 37 { return None; }
+    let mut cores = pool();
+    let mut ofudas = pool();
+    let mut payloads = pool();
+    let mut routes: Vec<Entry> = vec_new();
+    let mut result_fields: Vec<u8> = vec_new();
+    for i in 0usize..packages.len() {
+        if i >= packages.len() { return None; }
+        let name = string(&inputs,packages[i].key)?;
+        let pos = packages[i].value;
+        let core = string(&inputs,field(&inputs,pos,b"core"))?;
+        let ofuda = string(&inputs,field(&inputs,pos,b"ofuda"))?;
+        let core_id = intern(&mut cores,&core)?;
+        let ofuda_id = intern(&mut ofudas,&ofuda)?;
+        if core_id != i || ofuda_id != i { return None; }
+        let files = member_offsets(&inputs,field(&inputs,pos,b"payloads"))?;
+        for j in 0usize..files.len() {
+            if j >= files.len() { return None; }
+            let value = string(&inputs,files[j].value)?;
+            intern(&mut payloads,&value)?;
+        }
+        let accepted = std::json_value::boolean(&inputs,field(&inputs,pos,b"accepted"))?;
+        let route = if accepted { string(&inputs,field(&inputs,pos,b"route"))? }
+                    else { std::bytes::copy(b"mixed")? };
+        record(&mut routes,&route)?;
+        let receipts = unsigned(&inputs,field(&inputs,pos,b"receipts"))?;
+        let functions = unsigned(&inputs,field(&inputs,pos,b"functions"))?;
+        let mut w = writer();
+        put(&mut w,&route);
+        put(&mut w,b" ");
+        number(&mut w,receipts);
+        put(&mut w,b" ");
+        number(&mut w,functions);
+        put(&mut w,b" 4 rejected edits");
+        let line = finish(w)?;
+        add(&mut result_fields,&name,&line,true)?;
+    }
+    if size(&payloads) != 245 || frequency(&routes,b"scalar") != 12 ||
+        frequency(&routes,b"ownership") != 17 || frequency(&routes,b"aggregate") != 5 ||
+        frequency(&routes,b"mixed") != 3 { return None; }
+    sorted(&result_fields)
+}
+
+fn pinned(folder: &[u8], pin: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let raw = read(&folder,b"report.json")?;
+    let hash = std::sha256::hex(&raw);
+    if !equal(&hash,&pin) { return None; }
+    let doc = std::json_object::checked(&raw)?;
+    std::json_order::sorted_utf8(&doc)
+}
+
+fn matrix_sources(folder: &[u8], checked_proof: &[u8], script: &[u8], parent: &[u8],
+                  goal_pin: &[u8]) -> Option<()> uses fs,alloc {
+    let sources = document(&folder,b"matrix-sources")?;
+    let expected = resolve(&parent,0,b"/inputs/sources")?;
+    let prior = string(&parent,resolve(&parent,0,b"/inputs/goals")?)?;
+    let audit = string(&sources,field(&sources,0,b"audit"))?;
+    let hash = std::sha256::hex(&script);
+    if !same_encoded(&parent,expected,&sources,0) || !equal(&goal_pin,&prior) ||
+        !equal(&audit,&hash) { return None; }
+    let keys = member_offsets(&checked_proof,0)?;
+    if keys.len() != 4 { return None; }
+    for i in 0usize..keys.len() {
+        if i >= keys.len() { return None; }
+        let name = string(&checked_proof,keys[i].key)?;
+        if equal(&name,b"Unified") { continue; }
+        let file = concat(&name,b".lean")?;
+        let original = string(&sources,field(&sources,0,&file))?;
+        let current = string(&checked_proof,keys[i].value)?;
+        if !equal(&original,&current) { return None; }
+    }
+    Some(())
+}
+
+pub fn inputs(plans: &[u8], folder: &[u8], aggregate: &[u8],
+              matrix_plan: &[u8], matrices: &[u8]) -> Option<Vec<u8>> {
+    let a = document(&plans,b"aggregate.json")?;
+    let g = document(&plans,b"counter_goals.json")?;
+    let a_pin = string(&a,field(&a,0,b"pin"))?;
+    let g_pin = string(&g,field(&g,0,b"pin"))?;
+    let m_pin = string(&matrix_plan,field(&matrix_plan,0,b"matrices"))?;
+    if a_pin.len() != 64 || g_pin.len() != 64 || m_pin.len() != 64 { return None; }
+    let parent = pinned(&aggregate,&a_pin)?;
+    let checked_matrices = pinned(&matrices,&m_pin)?;
+    let imports = document(&folder,b"imports")?;
+    let checked_proof = document(&folder,b"proof-digests")?;
+    let audit = read(&folder,b"audit")?;
+    let matrix = read(&folder,b"matrix-audit")?;
+    let vm = read(&folder,b"UnifiedVM.lean")?;
+    let scan = read(&folder,b"scan")?;
+    matrix_sources(&folder,&checked_proof,&matrix,&checked_matrices,&g_pin)?;
+    let mut scripts: Vec<u8> = vec_new();
+    digest(&mut scripts,b"vm",&vm)?;
+    digest(&mut scripts,b"audit",&audit)?;
+    digest(&mut scripts,b"matrixAudit",&matrix)?;
+    digest(&mut scripts,b"dependencies",&scan)?;
+    let script_map = sorted(&scripts)?;
+    let mut pins = writer();
+    put(&mut pins,b"[\"");
+    put(&mut pins,&a_pin);
+    put(&mut pins,b"\",\"");
+    put(&mut pins,&g_pin);
+    put(&mut pins,b"\",\"");
+    put(&mut pins,&m_pin);
+    put(&mut pins,b"\"]");
+    let prior = finish(pins)?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"prior",&prior,false)?;
+    add(&mut fields,b"imports",&imports,false)?;
+    add(&mut fields,b"proof",&checked_proof,false)?;
+    add(&mut fields,b"scripts",&script_map,false)?;
+    add_value(&mut fields,b"packages",&parent,resolve(&parent,0,b"/inputs/packages")?)?;
+    let info = sorted(&fields)?;
+    census(&info)?;
+    Some(info)
+}
+
+// Preserve insertion order across the process boundary. A repeated key
+// may not mask a missing VM verdict, even when the verdicts are equal.
+pub fn folders(doc: &[u8]) -> Option<Vec<u8>> {
+    let entries = array_offsets(&doc,0)?;
+    if entries.len() != 37 { return None; }
+    let mut names = pool();
+    let mut out = writer();
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let pos = entries[i];
+        if count(&doc,pos)? != 2 { return None; }
+        let name = string(&doc,item(&doc,pos,0))?;
+        let path = string(&doc,item(&doc,pos,1))?;
+        let uid = intern(&mut names,&name)?;
+        if uid != i || path.len() == 0 ||
+            find(&path,b"\n",0) < path.len() || find(&path,b"\r",0) < path.len() ||
+            find(&path,b"\x00",0) < path.len() { return None; }
+        put(&mut out,&path);
+        put(&mut out,b"\n");
+    }
+    let bytes = finish(out)?;
+    if bytes.len() < 37 { return None; }
+    Some(bytes)
+}
+
+pub fn verdicts(folder: &[u8], lines: &[u8]) -> Option<Vec<u8>> {
+    let doc = document(&folder,b"folders")?;
+    folders(&doc)?;
+    let entries = array_offsets(&doc,0)?;
+    let observations = array_offsets(&lines,0)?;
+    if entries.len() != observations.len() { return None; }
+    let mut fields: Vec<u8> = vec_new();
+    for i in 0usize..entries.len() {
+        if i >= entries.len() || i >= observations.len() { return None; }
+        let name = string(&doc,item(&doc,entries[i],0))?;
+        let line = string(&lines,observations[i])?;
+        add(&mut fields,&name,&line,true)?;
+    }
+    sorted(&fields)
+}

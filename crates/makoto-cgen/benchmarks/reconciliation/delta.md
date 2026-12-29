@@ -160,7 +160,7 @@ This study ended after the chains. There were no additional seed runs.
 It retained all 3,840 new pairs. Across the three studies the total
 is 18,840 distinct pairs, counting the shared 120-pair primary once.
 
-The [independent reader](../../../../formal/native/reconciliation/caller_consistency.py)
+The [independent reader](../../../../formal/native/reconciliation/caller_consistency/src/main.mkt)
 uses the raw clocks and exact rational medians on the same 16
 comparisons for each control in all three studies. This common subset
 has 11,520 pairs. The earlier 15 extra seed comparisons per control
@@ -203,7 +203,7 @@ audit=formal/native/reconciliation
 bench=crates/makoto-cgen/benchmarks/reconciliation
 python3.12 -OB "$audit/caller_prefix.py" --scope chains \
   --previous "$v/arm" --campaign "$v/chains"
-python3.12 -OB "$audit/caller_consistency.py" --archive "$v"
+KAMOTSU="$PWD/target/release/kamotsu" sh "$audit/caller_consistency.sh" --archive "$v"
 python3.12 -OB "$bench/delta_runs.py" "$v/arm/validation/delta-run" \
   --replay "$v/chains/study" --require-faster
 ```

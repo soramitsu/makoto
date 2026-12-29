@@ -1,0 +1,41 @@
+import CoreVCStructuredAuthenticated
+import CoreVCMixedStructuredTrace
+
+namespace Makoto.S1.CoreVC.Native.Example.StructuredRun
+open Bridge
+set_option autoImplicit false
+set_option maxRecDepth 131072
+set_option maxHeartbeats 100000000
+
+def caller := (prog.fns[6]?).get (by core_refl)
+def code := caller.body.getD []
+theorem start : prog.entry = some 6 := by core_refl
+theorem at_entry : prog.fns[6]? = some caller := by core_refl
+theorem program : caller.body = some code := by core_refl
+
+abbrev Snapshot := List (Option Int) × List (Nat × List Int × Int)
+def snapshot (out : State × List Entry.Event) : Snapshot :=
+  ((List.range caller.locals.length).map out.1,
+    out.2.map fun call => (call.target,call.args,call.value))
+
+def expected : Snapshot := (@0@,@1@)
+def observedRun := Structured.record (Calls.Mixed.direct prog 32 12) caller 12 32 code.dropLast (initial [])
+
+theorem measured : observedRun.map snapshot = some expected := by core_refl
+
+theorem concrete :
+    ∃ s es, snapshot (s,es) = expected ∧ Structured.Answers prog es ∧
+      (∀ t, MixedEntry.Finishes prog caller code t ↔ t = s) ∧
+      (∀ t ys, Structured.Trace prog caller code t ys ↔ t = s ∧ ys = es) := by
+  obtain ⟨⟨s,es⟩,recorded,done⟩ := Option.map_eq_some_iff.mp measured
+  have visit : Structured.Trace prog caller code s es := ⟨32,12,.inr recorded⟩
+  obtain ⟨_,_,_,_,answers,_,_,only,unique⟩ := entire.2.2 6 caller code start at_entry program
+  obtain ⟨rfl,rfl⟩ := (unique _ _).mp visit
+  exact ⟨s,es,done,answers,only,unique⟩
+
+theorem whole : FullTrace.Complete prog := ((FullTrace.whole accepted).2 prog projected).2.2
+
+#print axioms measured
+#print axioms concrete
+#print axioms whole
+end Makoto.S1.CoreVC.Native.Example.StructuredRun

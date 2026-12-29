@@ -831,10 +831,14 @@ once all four slots are full can miss a fifth defect.
 The learner varies one field at a time and bisects intervals where the bit
 changes. It tries both sides of a transition when probing the next field
 so it can reach a second test behind a short-circuit guard. On words
-of at least 16 bits it starts with eight intervals and samples the first
-and last 64 values sparsely. With one or two changes, it refines to
-16, 32, 64 and then 128 intervals. If a change lies entirely within one
-end, it fills both ends after the 32-way check. If a change only
+of at least 16 bits it starts with eight intervals and samples offsets
+0, 1 and 63 from either end. A change inside one end triggers checks at
+offsets 15, 31 and 47 there. With one or two changes, it refines to
+16, 32, 64 and then 128 intervals. If a midpoint reveals an extra
+pair on a field that already showed a change, the learner stops
+that pass and bisects the visible changes. If a change lies entirely
+within one end, it fills that end first after the 32-way check. It fills the
+other end if fewer than three changes remain visible. If a change only
 touches an edge, it fills both ends after the 128-way check. Once
 three changes are visible it skips further filling and bisects.
 If every field looks flat and the sweep finds no new label
@@ -843,15 +847,42 @@ remain flat, it repeats at 32 intervals before filling the edges.
 A pair can cancel between samples on a field
 that stays coarse because a different field showed a change.
 
+With two fields, no earlier disagreement and the full 4,096 ordinary
+attempts available, the learner can postpone part of the outer sweep.
+If just one interior interval changes at 32 intervals, it samples the
+three quarter points there first. If one change remains, it bisects
+and probes the inner field. Three fresh label disagreements leave
+room for at most one more point, so it can skip the other 93 outer
+cuts under the four-point repair limit. A lone inner change sends it
+back to the outer grid before finer inner probes. It also returns if
+the inner search finishes with fewer than three new disagreements.
+It reuses the completed interval and any saved inner samples.
+
+When a fixed wide field is within 65 positions of a word boundary,
+the next field may have a guard close to an edge too. If a changing
+interval crosses 65 or the maximum minus 65, the learner tries that
+split first. This leaves just 64 positions between the split and the
+sample at 1 or the maximum minus 1. If the split was previously
+queried for a label alone, bisection still searches the full interval.
+
 If the initial 128-way sweeps show no changes, the learner adds
 midpoints on each word of at least 16 bits.
 It reuses earlier answers through a 2,048-way grid. If all fields still
 look flat, it probes 5/16 and 11/16 of the way across each interval.
 Within each block of eight intervals, the higher cut moves to 15/16
-in the first interval and the lower cut to 1/16 in the last. In each
-group of four blocks, the first block uses 3/32 for its lower edge
+in the first interval and the lower cut to 1/16 in the last. In the
+second interval the higher cut moves to 25/32 and in the seventh the
+lower cut moves to 7/32. In each group of four blocks, the first
+block uses 3/32 for its lower edge
 cut and the last block uses 29/32 for its higher edge cut.
 These cuts can separate pairs that agree at every midpoint.
+During a retry, an opposite bit inside an interval with matching
+endpoints reveals at least two changes. Once this happens in two
+distinct intervals on the same field, the learner stops adding cuts
+and bisects. Two probes inside the same interval count only once.
+After four changes appear on a retry, the learner follows the guards
+it found and skips the remaining flat fields. Unrelated comparisons
+can trigger this shortcut even if another field still hides a pair.
 If a flat sweep finds a new label disagreement, the learner
 stops retrying and checks for a range or isolated point. A disagreement
 found before the sweep does not suppress the retries. If that earlier
@@ -860,32 +891,60 @@ tries one more midpoint in each interval whose endpoint bits agree.
 
 When a field shows exactly two changes, the learner looks for another
 pair between matching bits. One opposite bit starts two more bisections.
-If both changes were visible from the start, the learner splits each
-of the 128 intervals into eighths. It splits each eighth once and
-shares eight additional cuts across each block of eight intervals.
-These cuts cluster near the ends or near two fifths and three fifths.
-Each interval has eight to ten planned cuts, averaging nine. The
-positions repeat every eight intervals with mirrored spacing. If the first
-pair appeared only after a retry, it can spend up to 15 more probes
-per 2,048-way interval on that field. The first retry that exposes
-a pair determines where those probes go. Once another pair appears,
-the learner can stop subdividing and bisect the changes it found.
+If both changes appear on the initial 128-way sweep, the learner
+divides each interval into quarters. Within a block of eight intervals
+it places 60 additional probes, reflecting the positions in the second
+half. The first four intervals get 6, 7, 10 and 7 probes respectively.
+The optional allowance covers two more probes per interval and up to
+256 splits when the full grid is available.
+
+The learner puts gaps wider than an eighth of the original interval
+with matching endpoint bits into a priority queue. It splits the widest
+gap first. If the midpoint has a cached label alone, it tries the two
+neighbors in turn, charging each attempt. A matching bit splits the
+gap into two smaller candidates. An opposite bit ends the search for
+a pair. Bisection can reuse all the sampled bits, including those that
+agreed. For example, probes at 410/512 and 476/512 lead to a split
+at 443/512. If the second probe lacks a bit and the next usable one
+is at 488/512, the split moves to 449/512.
+
+If a pair first appears during a retry, the learner can spend up to
+15 finer probes per interval of the 2,048-way grid. On the first
+retry it uses the last two passes to inspect the gaps around the
+thirds. In the middle two intervals of each block of four it splits
+an equal-ended gap three eighths of the way in from the side nearer
+the interval boundary. The other two intervals keep the rounded
+thirds. If the first pair appears only on the last, nonbinary retry,
+each interval already has two extra samples. The learner then uses
+at most seven further passes. These limits leave room to bisect.
 
 One outer equality can hide several inner comparisons. The learner
-starts with eight intervals on each side of a lone outer change, or
-four when there are several outer changes to follow. If a single
-inner change persists behind a lone outer guard, the learner refines
-to 128 intervals. It probes 15% of the way across even intervals
-and 85% across odd ones, counting from zero. It then tries fifths,
-moving the 80% cut to 25/32 in even intervals and the 20% cut to
-7/32 in odd ones. In intervals numbered 2 and 5 in each block of
-eight, it moves the first and third fifths to 1/4 and 29/48 before
-mirroring the odd interval. In the first interval of each block,
-23/32 and 25/32 bracket three quarters. In the last, 7/32 and
-9/32 bracket one quarter. If a single change remains, it checks 1/128 in
-even intervals and 127/128 in odd ones. Finally it tries tenths,
-staggering the central cut in alternating intervals. An opposite bit
-between matching endpoints lets the learner stop the pass and bisect.
+starts with eight intervals on each side of a lone outer change.
+With several outer changes it normally starts with four intervals.
+There is a shortcut for two fields when one shows exactly four
+changes and the other stays flat. The learner assumes one point per
+guard, matching the four-point repair limit. For a fixed value away
+from the edges and a remaining field of at least 16 bits, it tests
+the endpoints and bisects if the bits differ. For a cached endpoint
+without a bit it tries the adjacent value. This can miss a pair if
+some of the four changes came from unrelated comparisons.
+
+If a single inner change persists behind a lone outer guard, the
+learner refines to 128 intervals. It first tries a cut near 3/5
+across every even interval and near 2/5 across every odd one,
+counting from zero. It then tries other cuts near fifths,
+quarters, edges and tenths. The spacing
+repeats every eight intervals. For example, the first interval
+uses 7/12 instead of 3/5 and brackets three quarters with 23/32
+and 25/32. The last interval reflects these positions. The middle
+two intervals add a cut at 51/256 or 205/256. The seventh checks
+1/16 and 31/64. The second checks their reflections, 15/16 and
+33/64. The third and sixth intervals include both quarters and
+a cut at 9/16 and 7/16 respectively. They give up one cut apiece
+so the middle two intervals can subdivide a remaining gap around
+a third, using the same three-eighths split as the first outer retry.
+An opposite bit between matching endpoints lets the learner stop
+the pass and bisect.
 
 The search reserves up to 4,096 attempts for ordinary sweeps, bisection
 and follow-up. It allows up to 512 extra attempts on the short path.
@@ -893,7 +952,7 @@ After cancellation the last flat retries and the finer search share
 up to 30,720 extra attempts. All draw from the same teacher call limit.
 The search supports up to six non-boolean fields and can still miss
 closely spaced changes. Only disagreements in the ordinary labels can
-trigger corrections. See the [parity benchmarks](learn-adaptive.md#shared-guard-at-seed-65042).
+trigger corrections. See the [parity benchmarks](learn-adaptive.md#adaptive-interval-subdivision).
 
 In Rust, `induction::learn_with_bit` calls the teacher with the input row
 and a boolean request flag. Return `Ok((label, Some(bit)))` when asked

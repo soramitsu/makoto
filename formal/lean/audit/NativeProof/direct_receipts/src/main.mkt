@@ -1,0 +1,130 @@
+mod row_proof;
+mod row_source;
+mod transfer;
+mod batches;
+mod closure_proof;
+mod closure_forms;
+mod source_form;
+mod claim_edits;
+mod corpus;
+mod selection;
+mod ports;
+mod released;
+mod branch_rows;
+mod branch;
+use std::file_args::read_argument;
+use std::file_args::path_argument;
+
+fn save(root: &[u8], name: &[u8], data: &[u8]) -> Option<()> uses fs,alloc {
+    let file = match std::path::join(&root,&name) { Ok(p) => p, Err(_) => { return None; }, };
+    match std::fs::write_new(&file,&data) { Ok(_) => Some(()), Err(_) => None, }
+}
+
+fn edits() -> Option<()> uses alloc,env,fs {
+    let raw = read_argument(2,1073741824)?;
+    let indices = read_argument(3,16777216)?;
+    let printed = read_argument(4,1073741824)?;
+    let root = path_argument(5)?;
+    let syntax = std::json_text::compact(&raw)?;
+    let changes = claim_edits::inventories(&syntax,&indices,&printed)?;
+    save(&root,b"first-edit.json",&changes.first)?;
+    save(&root,b"selected-edits.json",&changes.selected)
+}
+
+fn closure(mode: &[u8]) -> Option<()> uses alloc,env,fs,io {
+    let raw = read_argument(2,1073741824)?;
+    let directory = path_argument(3)?;
+    let inventory = read_argument(4,1073741824)?;
+    let records = read_argument(5,1073741824)?;
+    let root = path_argument(6)?;
+    let archive = std::json_text::compact(&raw)?;
+    let syntax = std::json_text::compact(&inventory)?;
+    let graphs = released::graphs(&records)?;
+    if std::bytes::equal(&mode,b"pair") || std::bytes::equal(&mode,b"sum") {
+        let templates = path_argument(7)?;
+        let report = batches::rows(&archive,&directory,&syntax,&graphs,std::bytes::equal(&mode,b"pair"),&templates,&root)?;
+        print_bytes(&report);
+        return Some(());
+    }
+    let selected = corpus::collect(&archive,&directory,&syntax,&graphs)?;
+    if std::bytes::equal(&mode,b"plan") {
+        let queries = claim_edits::requests(&syntax,&selected.cases)?;
+        save(&root,b"inventory.json",&selected.inventory)?;
+        save(&root,b"edits.jsonl",&queries.input)?;
+        return save(&root,b"positions.json",&queries.indices);
+    }
+    let templates = path_argument(7)?;
+    let report = batches::emit(&archive,&syntax,&graphs.data,&selected,std::bytes::equal(&mode,b"widths"),&templates,&root)?;
+    print_bytes(&report);
+    Some(())
+}
+
+fn transfer_releases() -> Option<()> uses alloc,env,fs,io {
+    let left = read_argument(2,1073741824)?;
+    let from_dir = path_argument(3)?;
+    let right = read_argument(4,1073741824)?;
+    let to_dir = path_argument(5)?;
+    let fst = read_argument(6,1073741824)?;
+    let snd = read_argument(7,1073741824)?;
+    let template = read_argument(8,16777216)?;
+    let root = path_argument(9)?;
+    let first = released::graphs(&fst)?;
+    let second = released::graphs(&snd)?;
+    let t = transfer::compare(&left,&right,&first,&second,&from_dir,&to_dir,&template)?;
+    save(&root,b"SignedBase.lean",&t.module)?;
+    let a = std::sha256::hex(&left);
+    let b = std::sha256::hex(&right);
+    let values = [std::bytes::copy(&a)?,std::bytes::copy(&b)?,
+        std::decimal::digits(t.obligations as u64)?,std::decimal::digits(t.direct as u64)?,
+        std::decimal::digits(t.fallback as u64)?,std::decimal::digits(t.width as u64)?];
+    let report = std::template::render(
+        b"@0@ to @1@: @2@ ordered source identities and byte replacements, @3@ identical direct graphs, @4@ canonical fallbacks. Two @5@-byte prefix equalities, the specialized transfer theorems and four negative controls passed.\n",
+        &values)?;
+    print_bytes(&report);
+    Some(())
+}
+
+fn run() -> Option<()> uses alloc,env,fs,io {
+    let mode = path_argument(1)?;
+    if std::bytes::equal(&mode,b"transfer") { return transfer_releases(); }
+    if std::bytes::equal(&mode,b"edits") { return edits(); }
+    if std::bytes::equal(&mode,b"pair") || std::bytes::equal(&mode,b"sum")
+        || std::bytes::equal(&mode,b"plan") || std::bytes::equal(&mode,b"quick") || std::bytes::equal(&mode,b"widths") {
+        return closure(&mode);
+    }
+    if std::bytes::equal(&mode,b"ports") {
+        let input = read_argument(2,1073741824)?;
+        let out = selection::candidate(&input)?;
+        print_bytes(&out);
+        return Some(());
+    }
+    if !std::bytes::equal(&mode,b"branch") { return None; }
+    let raw = read_argument(2,1073741824)?;
+    let directory = path_argument(3)?;
+    let inventory = read_argument(4,1073741824)?;
+    let records = read_argument(5,1073741824)?;
+    let kernel = read_argument(6,1048576)?;
+    let template = read_argument(7,16777216)?;
+    let root = path_argument(8)?;
+    let archive = std::json_text::compact(&raw)?;
+    let syntax = std::json_text::compact(&inventory)?;
+    let defs = std::json_value::string(&syntax,std::json::field(&syntax,0,b"definitions"))?;
+    let graphs = released::graphs(&records)?;
+    let source = branch::load_words(&archive,&directory,&syntax,&graphs,&kernel,&template)?;
+    save(&root,b"SignedDefs.lean",&defs)?;
+    save(&root,b"SignedBranch.lean",&source.module)?;
+    let digest = std::sha256::hex(&raw);
+    print_bytes(b"sha2::load_words#d.spec_wf.1: ");
+    print_bytes(&source.address);
+    print_bytes(b"; Ofuda sha256:");
+    print_bytes(&digest);
+    print_bytes(b"\nChecked exact bytes, both native Core verdicts, complete source cover, original proposition and two refusals.\n");
+    Some(())
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(_) => 0,
+        None => { eprint_bytes(b"Direct graph, syntax, receipt or source row correspondence failed\n"); 1 },
+    }
+}

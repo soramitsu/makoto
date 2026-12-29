@@ -1,0 +1,58 @@
+mod edits;
+mod cases;
+use std::file_args::read_argument;
+use std::file_args::path_argument;
+use std::bytes::equal;
+use std::hex::decode_spaced;
+use std::sha256::hex;
+
+// Omitted entry words are zeroes. These public subranges are fixtures,
+// never alternate pins for a production Mach-O or a retained body.
+fn fixture(suite: &[u8], text: &[u8]) -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let code = decode_spaced(&text)?;
+    let hash = hex(&code);
+    if equal(&suite,b"entry") {
+        if !equal(&hash,b"b37b3b39a69a3bc89632aed38d17db41e5d9db6b9f2aacb64a7e68d9dbd50182") { return None; }
+    } else if equal(&suite,b"scalar") {
+        if !equal(&hash,b"b6315dd6c85376487c69e72c19c8afd27b56913ada5fc45c052e6670c7e765fd") { return None; }
+    } else if equal(&suite,b"step") {
+        let source = read_argument(4,65536)?;
+        let header = hex(&source);
+        if !equal(&header,b"4e714664b367140fc5dfa92df2ad18bfb73405fcb6c6ddda42a8c436dc8aefad") {
+            eprint_bytes(b"different vector source\n");
+            return None;
+        }
+        if code.len() != 832 || !equal(&hash,b"6ff045437b6a82f66b28579545781b722d7208000a67117c71d7992599e3716b") { return None; }
+        let inner = hex(&code[168..792]);
+        if !equal(&inner,b"7bbe862323e7e9799c2473526af75d938fb33f58d8b296b6c99ca80cac4ee2ab") { return None; }
+    } else { return None; }
+    Some(code)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let mode = path_argument(1)?;
+    let suite = path_argument(2)?;
+    if equal(&mode,b"requests") { return cases::column(&suite,true); }
+    let data = read_argument(3,65536)?;
+    if equal(&mode,b"fixture") { return fixture(&suite,&data); }
+    if equal(&mode,b"edits") { return edits::plan(&suite,&data); }
+    if equal(&mode,b"rejections") {
+        match edits::check(&suite,&data) {
+            Some(out) => { return Some(out); },
+            None => { eprint_bytes(b"unexpected vector rejection\n"); return None; },
+        }
+    }
+    if equal(&mode,b"check") {
+        let expected = cases::column(&suite,false)?;
+        if !equal(&expected,&data) {
+            eprint_bytes(b"unexpected vector path observation\n");
+            return None;
+        }
+        return Some(data);
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() { Some(output) => { print_bytes(&output); 0 }, None => 1, }
+}

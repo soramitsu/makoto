@@ -1,0 +1,133 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json_value::same;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::boolean;
+
+fn expand(out: &mut Writer, d: &[u8], nodes: &[usize], id: usize, fuel: usize)
+    -> Option<()> uses alloc decreases fuel
+{
+    if fuel == 0 || id >= nodes.len() { return None; }
+    let args = array_offsets(&d,nodes[id])?;
+    if args.len() < 2 { return None; }
+    if is_value(&d,args[0],b"\"constant\"") {
+        if args.len() != 2 { return None; }
+        boolean(&d,args[1])?;
+        put_json(&mut out,&d,nodes[id])?;
+    } else if is_value(&d,args[0],b"\"atom\"") {
+        if args.len() != 2 { return None; }
+        let row = rows::decode(&d,args[1])?;
+        let data = rows::encode(&row)?;
+        put(&mut out,b"[\"atom\",");
+        put(&mut out,&data);
+        put(&mut out,b"]");
+    } else if is_value(&d,args[0],b"\"and\"") {
+        if args.len() != 3 { return None; }
+        put(&mut out,b"[\"and\",");
+        expand(&mut out,&d,&nodes,unsigned(&d,args[1])? as usize,fuel-1)?;
+        put(&mut out,b",");
+        expand(&mut out,&d,&nodes,unsigned(&d,args[2])? as usize,fuel-1)?;
+        put(&mut out,b"]");
+    } else { return None; }
+    Some(())
+}
+
+pub fn tree(d: &[u8], nodes: &[usize], id: usize) -> Option<Vec<u8>> {
+    if id >= nodes.len() { return None; }
+    let mut out = writer();
+    // Bound shared subtrees by the same depth as the Lean comparator.
+    expand(&mut out,&d,&nodes,id,8)?;
+    finish(out)
+}
+
+fn append(items: &mut Vec<usize>, value: usize) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut items,1);
+    if !room { return None; }
+    vec_push(&mut items,value);
+    Some(())
+}
+
+fn agrees(d: &[u8], left: usize, right: usize) -> bool {
+    left < d.len() && right < d.len() && same(&d,left,right)
+}
+
+fn index(d: &[u8], root: usize, count: usize, premise: bool) -> Option<usize> uses alloc {
+    let args = array_offsets(&d,root)?;
+    if args.len() != 2 { return None; }
+    let positive = boolean(&d,args[1])?;
+    if premise && !positive { return None; }
+    let id = unsigned(&d,args[0])? as usize;
+    if id >= count { return None; }
+    Some(id)
+}
+
+pub fn project(d: &[u8]) -> Option<Graph> {
+    if d.len() == 0 { return None; }
+    let goal = item(&d,0,0);
+    let trace = item(&d,0,1);
+    let graph = field(&d,trace,b"graph");
+    let projection = field(&d,graph,b"columns");
+    let included = field(&d,graph,b"included");
+    if !agrees(&d,field(&d,goal,b"id"),field(&d,trace,b"id"))
+        || !agrees(&d,field(&d,goal,b"evidence"),field(&d,trace,b"evidence"))
+        || !agrees(&d,field(&d,goal,b"columns"),projection)
+        || !agrees(&d,field(&d,goal,b"supportedPremises"),included) { return None; }
+
+    let declarations = field(&d,goal,b"binders");
+    let binders = array_offsets(&d,declarations)?;
+    let positions = array_offsets(&d,projection)?;
+    let mut columns: Vec<usize> = vec_new();
+    for i in 0usize..positions.len() {
+        if i >= positions.len() { return None; }
+        let p = unsigned(&d,positions[i])? as usize;
+        if p >= binders.len() { return None; }
+        append(&mut columns,p)?;
+    }
+
+    let nodes = array_offsets(&d,field(&d,graph,b"nodes"))?;
+    let observed = array_offsets(&d,field(&d,graph,b"roots"))?;
+    let mask = array_offsets(&d,included)?;
+    let premises = array_offsets(&d,field(&d,goal,b"premises"))?;
+    if premises.len() != mask.len() || observed.len() == 0 { return None; }
+    let mut terms: Vec<usize> = vec_new();
+    let mut roots: Vec<usize> = vec_new();
+    append(&mut terms,field(&d,goal,b"claim"))?;
+    for i in 0usize..mask.len() {
+        if i >= mask.len() || i >= premises.len() { return None; }
+        if boolean(&d,mask[i])? { append(&mut terms,premises[i])?; }
+    }
+    if terms.len() == 0 || terms.len() > observed.len() { return None; }
+    let last = observed.len()-1;
+    append(&mut roots,index(&d,observed[last],nodes.len(),false)?)?;
+    // Rust stores the kept premises in reverse source order, followed
+    // by generated length facts and then the claim.
+    let kept = terms.len()-1;
+    for i in 0usize..kept {
+        if i >= kept || kept > observed.len() { return None; }
+        append(&mut roots,index(&d,observed[kept-i-1],nodes.len(),true)?)?;
+    }
+    let mut facts: Vec<Vec<BigInt>> = vec_new();
+    for i in kept..last {
+        if i >= observed.len() { return None; }
+        let id = index(&d,observed[i],nodes.len(),true)?;
+        if id >= nodes.len() { return None; }
+        if is_value(&d,item(&d,nodes[id],0),b"\"atom\"") {
+            let row = rows::decode(&d,item(&d,nodes[id],1))?;
+            let room = vec_try_reserve(&mut facts,1);
+            if !room { return None; }
+            vec_push(&mut facts,row);
+        } else {
+            tree(&d,&nodes,id)?;
+        }
+    }
+    if terms.len() == 0 || terms.len() != roots.len() { return None; }
+    Some(Graph { declarations:declarations, projection:projection, binders:binders, columns:columns,
+        nodes:nodes, terms:terms, roots:roots, facts:facts })
+}

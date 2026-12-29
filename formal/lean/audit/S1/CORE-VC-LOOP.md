@@ -34,16 +34,16 @@ is assumed.
 
 ## Reproduce
 
-Use Python 3.11 or later, the repository Rust toolchain, Lean 4.30.0
+Use Bash, jq, the repository Rust toolchain, Lean 4.30.0
 and matching `leanchecker`. Run in a frozen checkout with the offline
 Cargo dependencies available and an immutable matching compiler.
 
 ```sh
-python3 -OB formal/lean/audit/S1/core_vc.py --loop --release --jobs 2 \
+bash formal/lean/audit/S1/core_vc.sh --loop --release --jobs 2 \
   --kamotsu target/release/kamotsu --report /tmp/core-vc-loop.json
 ```
 
-The [audit driver](core_vc.py) replays 40 modules before auditing
+The [audit driver](core_vc.sh) replays 40 modules before auditing
 the transitive assumptions of 69 conclusions. It runs `leanchecker`
 for each module and the final audit, permitting only `propext`,
 `Classical.choice` and `Quot.sound`. The optional JSON report records

@@ -1,0 +1,144 @@
+use std::bytes::copy;
+use std::bytes::equal;
+use std::decimal::digits;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json::count;
+use std::json_value::same;
+use std::json_value::string;
+use std::template::render_one;
+use std::template::render_two;
+use std::template::render_three;
+
+pub fn literal(d: &[u8], ty: usize, value: usize) -> Option<Vec<u8>> {
+    if ty >= d.len() { return None; }
+    let text = string(&d,value)?;
+    if !std::decimal::is_canonical_integer(&text) { return None; }
+    if !is_value(&d,ty,b"\"MathInt\"") {
+        let tag = types::split(&d,ty)?;
+        if !equal(&tag.tag,b"Int") { return None; }
+        let word = string(&d,tag.value)?;
+        let range = types::limits(&word)?;
+        let n = std::decimal::canonical_i128(&text)?;
+        if n < range.low as i128 || n > range.high as i128 { return None; }
+    }
+    render_one(b"(@0@ : Int)",&text)
+}
+
+fn comparison(op: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if equal(&op,b"Eq") { return copy(b"="); }
+    if equal(&op,b"Ne") { return copy(b"\xe2\x89\xa0"); }
+    if equal(&op,b"Lt") { return copy(b"<"); }
+    if equal(&op,b"Le") { return copy(b"\xe2\x89\xa4"); }
+    if equal(&op,b"Gt") { return copy(b">"); }
+    if equal(&op,b"Ge") { return copy(b"\xe2\x89\xa5"); }
+    None
+}
+
+fn arithmetic(op: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if equal(&op,b"Add") { return copy(b"+"); }
+    if equal(&op,b"Sub") { return copy(b"-"); }
+    if equal(&op,b"Mul") { return copy(b"*"); }
+    if equal(&op,b"Div") { return copy(b"/"); }
+    if equal(&op,b"Mod") { return copy(b"%"); }
+    None
+}
+
+pub fn binary(d: &[u8], ty: usize, p: usize, a: &[u8], b: &[u8], recursive: bool, body: bool)
+    -> Option<Vec<u8>>
+{
+    if ty >= d.len() || count(&d,p)? != 3 { return None; }
+    let op = string(&d,item(&d,p,0))?;
+    let lhs = field(&d,item(&d,p,1),b"ty");
+    let rhs = field(&d,item(&d,p,2),b"ty");
+    if !same(&d,lhs,rhs) { return None; }
+    if is_value(&d,ty,b"\"MathInt\"") {
+        if !same(&d,lhs,ty) { return None; }
+        let key = arithmetic(&op)?;
+        return render_three(b"(@0@ @1@ @2@)",&a,&key,&b);
+    }
+    if !is_value(&d,ty,b"\"Bool\"") { return None; }
+    if same(&d,lhs,ty) {
+        if equal(&op,b"And") {
+            if recursive && body { return render_two(b"(if @0@ then @1@ else False)",&a,&b); }
+            return render_two(b"(@0@ \xe2\x88\xa7 @1@)",&a,&b);
+        }
+        if equal(&op,b"Or") {
+            if recursive && body { return render_two(b"(if @0@ then True else @1@)",&a,&b); }
+            return render_two(b"(@0@ \xe2\x88\xa8 @1@)",&a,&b);
+        }
+        if recursive { return None; }
+        if equal(&op,b"Eq") || equal(&op,b"Iff") { return render_two(b"(@0@ \xe2\x86\x94 @1@)",&a,&b); }
+        if equal(&op,b"Ne") { return render_two(b"(\xc2\xac (@0@ \xe2\x86\x94 @1@))",&a,&b); }
+        if equal(&op,b"Implies") { return render_two(b"(@0@ \xe2\x86\x92 @1@)",&a,&b); }
+        return None;
+    }
+    let k = types::split(&d,lhs)?;
+    if !equal(&k.tag,b"MathInt") && !equal(&k.tag,b"Int")
+        && (recursive || (!equal(&op,b"Eq") && !equal(&op,b"Ne"))) { return None; }
+    let key = comparison(&op)?;
+    render_three(b"(@0@ @1@ @2@)",&a,&key,&b)
+}
+
+fn power(d: &[u8], node: usize, bits: u64, expr: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let p = field(&d,field(&d,node,b"kind"),b"Int");
+    if p < d.len() {
+        let text = string(&d,p)?;
+        let n = std::decimal::canonical_u64(&text)?;
+        if n < bits && n < 64 {
+            let v = digits(1u64 <<% (n as u32))?;
+            return render_one(b"(@0@ : Int)",&v);
+        }
+    }
+    render_one(b"(Makoto.pow2 @0@)",&expr)
+}
+
+pub fn machine(d: &[u8], ty: usize, p: usize, a: &[u8], b: &[u8], recursive: bool)
+    -> Option<Vec<u8>>
+{
+    if ty >= d.len() || count(&d,p)? != 3 { return None; }
+    let op = string(&d,item(&d,p,0))?;
+    let word = string(&d,item(&d,p,1))?;
+    let k = types::split(&d,ty)?;
+    if !equal(&k.tag,b"Int") || !same(&d,k.value,item(&d,p,1)) { return None; }
+    let range = types::limits(&word)?;
+    if range.low != 0 { return None; }
+    let native = equal(&word,b"Usize");
+    if native && (recursive || (!equal(&op,b"Cast") && !equal(&op,b"BitAnd") && !equal(&op,b"AddWrap")
+        && !equal(&op,b"SubWrap") && !equal(&op,b"MulWrap"))) { return None; }
+    let args = item(&d,p,2);
+    let lhs = field(&d,item(&d,args,0),b"ty");
+    let rhs = field(&d,item(&d,args,1),b"ty");
+    let cast = equal(&op,b"Cast") || equal(&op,b"CastWrap");
+    if cast {
+        if !is_value(&d,lhs,b"\"MathInt\"") { return None; }
+    } else if !same(&d,lhs,ty) { return None; }
+    let unary = cast || equal(&op,b"BitNot");
+    if count(&d,args)? != (if unary { 1usize } else { 2usize }) { return None; }
+    if equal(&op,b"Cast") { return copy(&a); }
+    if equal(&op,b"BitNot") {
+        let hi = digits(range.high)?;
+        return render_two(b"((@0@ : Int) - @1@)",&hi,&a);
+    }
+    let mut out = std::byte_writer::writer();
+    std::byte_writer::number128(&mut out,(range.high as u128)+1);
+    let modulus = std::byte_writer::finish(out)?;
+    if equal(&op,b"CastWrap") { return render_two(b"(@0@ % (@1@ : Int))",&a,&modulus); }
+    if equal(&op,b"Shr") || equal(&op,b"Shl") || equal(&op,b"ShlWrap") {
+        if !is_value(&d,rhs,b"{\"Int\":\"U32\"}") { return None; }
+        let factor = power(&d,item(&d,args,1),range.bits,&b)?;
+        if equal(&op,b"Shr") { return render_two(b"(@0@ / @1@)",&a,&factor); }
+        if equal(&op,b"Shl") { return render_two(b"(@0@ * @1@)",&a,&factor); }
+        return render_three(b"((@0@ * @1@) % (@2@ : Int))",&a,&factor,&modulus);
+    }
+    if !same(&d,rhs,ty) { return None; }
+    if equal(&op,b"AddWrap") { return render_three(b"((@0@ + @1@) % (@2@ : Int))",&a,&b,&modulus); }
+    if !recursive && equal(&op,b"SubWrap") { return render_three(b"((@0@ - @1@) % (@2@ : Int))",&a,&b,&modulus); }
+    if !recursive && equal(&op,b"MulWrap") { return render_three(b"((@0@ * @1@) % (@2@ : Int))",&a,&b,&modulus); }
+    let width = digits(range.bits)?;
+    if equal(&op,b"BitAnd") { return render_three(b"(Makoto.band @0@ false @1@ @2@)",&width,&a,&b); }
+    if equal(&op,b"BitOr") { return render_three(b"(Makoto.bor @0@ false @1@ @2@)",&width,&a,&b); }
+    if equal(&op,b"BitXor") { return render_three(b"(Makoto.bxor @0@ false @1@ @2@)",&width,&a,&b); }
+    None
+}

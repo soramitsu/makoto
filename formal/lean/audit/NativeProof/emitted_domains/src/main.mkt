@@ -1,0 +1,131 @@
+mod types;
+mod nodes;
+mod operators;
+mod expression;
+mod project;
+mod core_edits;
+mod scoped;
+mod edits;
+mod released;
+use std::bytes::equal;
+mod declarations;
+mod obligations;
+mod guarded;
+mod corpus;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::json_text::compact;
+use std::json_value::string;
+use std::json::field;
+use std::source_text::replace_unique;
+
+fn save(root: &[u8], name: &[u8], bytes: &[u8]) -> Option<()> uses alloc,fs {
+    let p = match std::path::join(&root,&name) { Ok(v) => v, Err(_) => { return None; }, };
+    match std::fs::write_new(&p,&bytes) { Ok(_) => Some(()), Err(_) => None, }
+}
+
+fn equations(root: &[u8], data: &[u8], inventory: &[u8], defs: &[u8], template: &[u8],
+    edits: &[u8], recursive: bool) -> Option<()> uses env,fs,io,alloc
+{
+    let table = types::index(&data)?;
+    let unit = if recursive {
+        let section = read_argument(9,16777216)?;
+        let decls = declarations::inventory(&defs)?;
+        let goals = obligations::collect(&inventory,&decls)?;
+        let base = corpus::render(&section,&decls,&goals,b"",true)?;
+        project::recursive(&data,&table,&decls,&base,&template)?
+    } else {
+        project::ordinary(&data,&table,&defs,&template)?
+    };
+    let controls = if recursive { core_edits::recursive(&data,&table,&edits)? }
+        else { core_edits::ordinary(&data,&table,&edits)? };
+    let count = std::decimal::digits(unit.count as u64)?;
+    let related = std::decimal::digits(unit.dependencies as u64)?;
+    let rows = std::json::count(&inventory,field(&inventory,0,b"statements"))?;
+    let total = std::decimal::digits(rows as u64)?;
+    save(&root,b"SignedDefs.lean",&defs)?;
+    if recursive {
+        save(&root,b"CoreRecursions.lean",&unit.text)?;
+        save(&root,b"CoreRecursionEdits.lean",&controls)?;
+        let line = std::template::render_three(b"Checked @0@ complete Core equations and @1@ guarded recursive sites in @2@ signed goals, including each original termination statement. ",&count,&related,&total)?;
+        print_bytes(&line);
+        print_bytes(b"Six false comparisons and three altered slot, field or width cases were distinguished.\n");
+    } else {
+        save(&root,b"NonrecursiveCore.lean",&unit.text)?;
+        save(&root,b"NonrecursiveChanges.lean",&controls)?;
+        let line = std::template::render_three(b"Checked @0@ nonrecursive equations, including all @1@ nonrecursive dependencies of recursive functions. Three changed return values were distinguished on the @2@-obligation release.\n",&count,&related,&total)?;
+        print_bytes(&line);
+    }
+    Some(())
+}
+
+fn run() -> Option<()> uses env,fs,io,alloc {
+    let mode = path_argument(1)?;
+    let raw = read_argument(2,1073741824)?;
+    let inventory = compact(&raw)?;
+    let signed = read_argument(3,1073741824)?;
+    let definitions = string(&inventory,field(&inventory,0,b"definitions"))?;
+    let template = read_argument(4,16777216)?;
+    let root = path_argument(5)?;
+    if !equal(&mode,b"recursive") {
+        let controls = read_argument(6,16777216)?;
+        let data = read_argument(7,1073741824)?;
+        let name = path_argument(8)?;
+        if !std::makoto_artifact::matches_core(&signed,&name,&data) {
+            eprint_bytes(b"Released Core must be canonical and match its Ofuda artifact\n");
+            return None;
+        }
+        if equal(&mode,b"recursive-core") || equal(&mode,b"ordinary-core") {
+            return equations(&root,&data,&inventory,&definitions,&template,&controls,equal(&mode,b"recursive-core"));
+        }
+        let word = equal(&mode,b"word");
+        if !word && !equal(&mode,b"quotients") { return None; }
+        let decls = declarations::inventory(&definitions)?;
+        let unit = released::derive(&data,&inventory,&decls,&template,&controls,word)?;
+        save(&root,b"SignedDefs.lean",&definitions)?;
+        if word {
+            save(&root,b"ScopedWordRelease.lean",&unit.source)?;
+            save(&root,b"ScopedWordEdits.lean",&unit.controls)?;
+        } else {
+            save(&root,b"QuotientRelease.lean",&unit.source)?;
+            save(&root,b"QuotientEdits.lean",&unit.controls)?;
+        }
+        print_bytes(&unit.report);
+        return Some(());
+    }
+    let decls = declarations::inventory(&definitions)?;
+    let doc = compact(&signed)?;
+    let base = string(&doc,field(&doc,0,b"base"))?;
+    if decls.len() == 0 { return None; }
+    let goals = obligations::collect(&inventory,&decls)?;
+    let report = obligations::report(&base,&decls,&goals)?;
+    let source = corpus::render(&template,&decls,&goals,b"",false)?;
+    let words = corpus::render(&template,&decls,&goals,b"m_sha2.sf_load_words",false)?;
+    let operand = replace_unique(&words,b"invoke \xe2\x9f\xa8x0_block,(x0_n - (1 : Int))\xe2\x9f\xa9",b"invoke \xe2\x9f\xa8x0_block,x0_n\xe2\x9f\xa9")?;
+    let domain = replace_unique(&words,b"invoke \xe2\x9f\xa8x0_block,(x0_n - (1 : Int))\xe2\x9f\xa9",b"invoke \xe2\x9f\xa8[],(x0_n - (1 : Int))\xe2\x9f\xa9")?;
+    let groups = corpus::render(&template,&decls,&goals,b"m_payload.sf_groups",false)?;
+    let changed = replace_unique(&groups,b"else ((1 : Int) +",b"else ((2 : Int) +")?;
+    let fallback = replace_unique(&groups,b"else (0 : Int)\nnoncomputable def emitted",b"else (1 : Int)\nnoncomputable def emitted")?;
+    save(&root,b"inventory.json",&report)?;
+    save(&root,b"Defs.lean",&definitions)?;
+    save(&root,b"RecursiveCorpus.lean",&source)?;
+    save(&root,b"WrongOperand.lean",&operand)?;
+    save(&root,b"WrongDomain.lean",&domain)?;
+    save(&root,b"WrongReturn.lean",&changed)?;
+    save(&root,b"WrongDefault.lean",&fallback)?;
+    let a = std::decimal::digits(decls.len() as u64)?;
+    let b = std::decimal::digits(goals.sites as u64)?;
+    let c = std::decimal::digits(goals.total as u64)?;
+    let line = std::template::render_three(b"Checked all @0@ recursive declarations and @1@ recursive sites against the @2@-goal release. ",&a,&b,&c)?;
+    print_bytes(&line);
+    print_bytes(b"Each site preserves its source domain and strictly decreases its rank. Checked total return equations, defaults and the released termination statements. ");
+    print_bytes(b"Refused a nondecreasing call, an invalid callee domain, a changed recursive return and a changed default.\n");
+    Some(())
+}
+
+fn main() -> u8 uses env,fs,io,alloc {
+    match run() {
+        Some(_) => 0,
+        None => { eprint_bytes(b"Signed declaration, recursive operand or obligation extraction failed\n"); 1 },
+    }
+}

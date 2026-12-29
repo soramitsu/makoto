@@ -7,15 +7,12 @@ from tempfile import TemporaryDirectory
 
 import dispatch_audit as audit
 import dispatch_c
-import dispatch_checks
-import dispatch_proof
-import dispatch_source
 from open_operands import dims
 import integrated_policy
 import operand_proofs as proof
-import terminal_calls
+import terminal_boot
 
-check,read,digest = terminal_calls.check,terminal_calls.read,terminal_calls.digest
+check,read,digest = terminal_boot.check,terminal_boot.read,terminal_boot.digest
 HERE = Path(__file__).resolve().parent
 REPORT = "eb8a3f07e1e32502d317c45af0c3967af8415f882f1f3c281e08974ad8e953ec"
 
@@ -90,10 +87,10 @@ FALSE = [
 ]
 
 def inputs(packet, arm, integrated):
-    files,old,doc = terminal_calls.inputs(packet,arm)
+    files,old,doc = terminal_boot.call_inputs(packet,arm)
     folder = arm/"compiler/terminal"
-    report = json.loads(read(folder/"report.json",1<<20,terminal_calls.PIN))
-    terminal_calls.validate(report["results"])
+    report = json.loads(read(folder/"report.json",1<<20,terminal_boot.CALLS))
+    terminal_boot.native("call-claims",report["results"])
     check(dict(**doc,results=report["results"]) == report and
           read(folder/"TerminalProgram.lean",1<<20) == files["TerminalProgram"].encode(),
           "different terminal packet")
@@ -106,11 +103,11 @@ def inputs(packet, arm, integrated):
     old.update(record["logs"])
     check(len(files)==230 and files.keys()==old.keys(),"different base proof closure")
     model,_,_,rules = integrated_policy.inputs(packet,arm)
-    src = dispatch_source.read(packet/"inputs/new/arm-v9.4-a")
+    src = dispatch_c.read_source(packet/"inputs/new/arm-v9.4-a")
     gen = dispatch_c.read(model)
-    stats = dispatch_checks.compare(src,gen)
-    fresh = dispatch_proof.modules(src,gen)
-    fresh["DispatchClassification"] = dispatch_proof.classification(src[0])
+    stats = audit.paired("compare",src,gen)
+    fresh = audit.paired("modules",src,gen)
+    fresh["DispatchClassification"] = audit.classification(src[0])
     for k in ("SailFields","Dispatch","DispatchExceptions"):
         fresh[k] = (HERE/(k+".lean")).read_text()
     check(len(fresh)==70 and all(files[k]==v for k,v in fresh.items()),"changed dispatch model")
@@ -119,7 +116,7 @@ def inputs(packet, arm, integrated):
         name = "SemanticsDecode"+suffix
         new[name] = (HERE/(name+".lean")).read_text()
     check(len(new)==19,"wrong composed proof count")
-    summary = dict(terminal=terminal_calls.PIN,integrated=proof.STAGES["policy"]["report"],
+    summary = dict(terminal=terminal_boot.CALLS,integrated=proof.STAGES["policy"]["report"],
         policy_model=integrated_policy.MODEL,policy_replies=rules,groups=stats["groups"],
         clauses=3939,terminals=30,inner=3909,it_preconditions=24,calls=11235,targets=2573,
         raw_dispatch_modules=len(fresh),parents={k:digest(v.encode()) for k,v in files.items()})

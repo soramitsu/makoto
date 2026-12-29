@@ -32,39 +32,47 @@ END = BOTTOM+6*PAGE
 EMPTY = (0,)*7
 
 
-def serialize(t):
-    words = []
-    for i, x in enumerate(t):
-        if i not in (0, 4):
-            words.append(x >> 64)
-        words.append(x & MASK)
-    return struct.pack("<12Q", *words)
+CHECKER = "reconciliation/vector_trials"
+ROW = struct.Struct("<B6QB")
 
 
 def reference(rows, start, lengths):
-    if len(rows) > 65535 or any(n != len(rows) for n in lengths):
-        return 0, 7, serialize(start)
-    t = start
-    for i, (k, s, c, w, n, ac, af, f) in enumerate(rows):
-        if c+w != s:
-            return i, 1, serialize(t)
-        if k == 0:
-            if n or f & 7 != 4:
-                return i, 2, serialize(t)
-            delta = (1, s, c, w, 0, 0, 0)
-        elif k == 1:
-            if not n or w or ac != n or af != c or f & 15 != 11:
-                return i, 3, serialize(t)
-            delta = (0, 0, 0, 0, 1, n, c)
-        else:
-            return i, 6, serialize(t)
-        new = tuple(x+y for x, y in zip(t, delta, strict=True))
-        if max(new[0], new[4]) > MASK:
-            return i, 4, serialize(t)
-        if max(new) > WIDE:
-            return i, 5, serialize(t)
-        t = new
-    return len(rows), 0, serialize(t)
+    """Marshal the observed rows to the independent native scalar model."""
+    check(len(start) == 7 and len(lengths) == 8, "invalid grouped reference inputs")
+    header = b"".join(v.to_bytes(16, "little") for v in start) + struct.pack("<8Q", *lengths)
+    # The length check precedes row decoding and applies above 65,535.
+    body = b"".join(ROW.pack(*row) for row in rows[:65536])
+    wire = isa.arm.run_checker(CHECKER, ["reference"], [header + body])
+    return struct.unpack("<II96s", wire)
+
+
+def serialize(totals):
+    return reference([], totals, [0]*8)[2]
+
+
+def recorded(mode):
+    """Read the native corpus in its original trial order."""
+    wire = isa.arm.run_checker(CHECKER, [mode], [])
+    pos = 0
+    while pos < len(wire):
+        end = wire.index(b"\n", pos)
+        label = wire[pos:end].decode("ascii")
+        pos = end + 1
+        count, mismatch = struct.unpack_from("<II", wire, pos)
+        check(count <= 65536 and mismatch <= 8, "invalid grouped trial shape")
+        pos += 8
+        opening = tuple(int.from_bytes(wire[j:j+16], "little") for j in range(pos, pos+112, 16))
+        pos += 112
+        end = pos + ROW.size*count
+        rows = list(ROW.iter_unpack(wire[pos:end]))
+        answer = struct.unpack_from("<II96s", wire, end)
+        pos = end + 104
+        yield label, rows, opening, -1 if mismatch == 8 else mismatch, answer
+
+
+def cases():
+    for _, rows, opening, mismatch, _ in recorded("corpus"):
+        yield rows, opening, mismatch
 
 
 class Machine:
@@ -119,40 +127,6 @@ class Machine:
         return expected[1]
 
 
-def cases():
-    maint = (0, MASK, MASK-1, 1, 0, MASK, MASK, 252)
-    pay = (1, MASK, MASK, 0, MASK, MASK, MASK, 251)
-    base = [maint, pay, pay, maint, pay, maint, maint, pay]
-    rows = base*160
-    for n in (0, 1, 7, 8, 255, 256, 257, 511, 512, 513, 767, 768, 769, 1024, 1279):
-        yield rows[:n], EMPTY, -1
-    for n in (255, 256, 513):
-        for j in range(8):
-            yield rows[:n], EMPTY, j
-    bad = [(255, 0, 1, 0, 0, 0, 0, 0), (*maint[:-1], 0), (*pay[:-1], 0),
-           (1, 1, 1, 0, 0, 0, 1, 11), (1, 1, 1, 0, 1, 2, 1, 11),
-           (1, 1, 1, 0, 1, 1, 2, 11), (2, 0, 0, 0, 1, 1, 0, 11)]
-    for i in (*range(8), 255, 256, 257, *range(504, 512), 512, 767, 768):
-        for invalid in bad:
-            case = rows[:769]
-            case[i] = invalid
-            yield case, EMPTY, -1
-    # Each lane can make an otherwise admissible group overflow. The
-    # starting values give exactly i accepted rows before the failing row.
-    for field, delta in enumerate((1, MASK, MASK-1, 1, 1, MASK, MASK)):
-        for i in (0, 7, 255, 256, 257, 511, 512):
-            start = list(EMPTY)
-            start[field] = (MASK if field in (0, 4) else WIDE)-i*delta
-            yield [maint if field < 4 else pay]*769, tuple(start), -1
-    for invalid in (bad[0], bad[-1]):
-        # Force the long selector and scalar publication after a valid group.
-        case = rows[:]
-        case[294] = invalid
-        yield case, EMPTY, -1
-    yield base*8192, EMPTY, -1
-    yield (base*8192)[:-1], EMPTY, -1
-
-
 def audit(image, kind):
     digest, bodies = isa.regions(image, kind)
     machine = Machine(bodies)
@@ -170,4 +144,3 @@ if __name__ == "__main__":
     parser.add_argument("--image", type=Path, required=True)
     parser.add_argument("--kind", choices=isa.vector_entry.PINS, required=True)
     print(json.dumps(audit(**vars(parser.parse_args())), indent=2))
-

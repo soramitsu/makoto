@@ -23,16 +23,34 @@ common=(--arm "$arm" --model "$model" --lean-bin "$lean_bin")
 native=(--native-runtime "$lib" --gmp "$gmp" --clang /usr/bin/clang)
 python3 -BO top_control.py "${common[@]}" "${native[@]}" --output "$work/raw"
 python3 -BO top_control.py "${common[@]}" "${native[@]}" --corrected --output "$work/corrected"
-python3 -BO top_compare.py --raw "$work/raw" --corrected "$work/corrected" \
+export KAMOTSU="$PWD/../../../target/release/kamotsu"
+sh top_compare.sh --raw "$work/raw" --corrected "$work/corrected" \
   --output "$work/comparison.json"
 ```
 
 Omit the native arguments for the source and proof checks alone. To replay archived observations without compiling C, supply `--native-trace PATH/native.txt` in place of the native arguments, preserving the choice of `--corrected`. This mode checks the observations against the extracted interpreter. It cannot establish who produced the trace. The standalone depth check can also be repeated against the five pinned Lean input files.
 
 ```bash
-python3 -BO top_depth.py --corrected "$work/corrected" \
+sh top_depth.sh --corrected "$work/corrected" \
   --lean-bin "$lean_bin" --output "$work/depth"
 ```
+
+The [Makoto depth checker](wrapper_depth/src/main.mkt) verifies the five
+module digests and emits the commands and theorem queries. The launcher
+invokes the local Lean tools and captures their output. The checker then
+verifies all ten ordered axiom reports. The two wrapper readers and the
+standalone checker share [the module hashes and theorem order](top_depth.json).
+The historical archive checks authenticate the original reader bytes,
+compare both lists in order and check the changes to the two imports
+against the current reader sources. They never execute archived scripts.
+
+Run `sh wrapper_depth/test.sh` with Kamotsu and jq for a fixture replay.
+It checks the command log and theorem dependencies without invoking Lean.
+In the full port comparison, the two generated modules were reconstructed
+from the pinned Sail sources and matched the original module digests.
+The Lean 4.30 run matched the original 13-command log and
+`report.json` (SHA-256
+`85fecf77ade78f3d50f2e63ae17505539b441bdfb6235b1eacafaa3d12154d76`).
 
 The corrected packet records `correction.patch`. To inspect the actual derived file, use a fresh directory and verify its digest against the second row above.
 
@@ -86,4 +104,4 @@ The correction requires exact anchors, checks the reverse edit and digest, and r
 
 The shared trials cover wraparound, a taken branch, SEE retry and repeated SEE, A64 and A32 SError handling, uncaught propagation, T16, T32 and A32. Nine trials have identical bytes. The T16 final PC changes from 4100 to 4098 at entry PC 4096. The extra derived trial injects SError from the decoder and observes the physical handler with payload one, no post hook, and unchanged PC. Only the corrected model runs that explicit pending-fault probe.
 
-`TopProbe.lean` rechecks captured events and outcomes by reduction. `lean.json` records Lean and leanchecker runs, the axiom inventory and required negative proof failures. The harness rejects 34 source and C mutations after authentication. It also requires Lean to reject a changed A64 callee and a false captured SError argument. [`top_compare.py`](top_compare.py) verifies paired packet member digests and reconstructed trace bytes, and rejects five trace changes. The reports retain the emission and instrumentation identities separately.
+`TopProbe.lean` rechecks captured events and outcomes by reduction. `lean.json` records Lean and leanchecker runs, the axiom inventory and required negative proof failures. The harness rejects 34 source and C mutations after authentication. It also requires Lean to reject a changed A64 callee and a false captured SError argument. [`top_compare.sh`](top_compare.sh) verifies paired packet member digests and reconstructed trace bytes, and rejects five trace changes. The reports retain the emission and instrumentation identities separately.

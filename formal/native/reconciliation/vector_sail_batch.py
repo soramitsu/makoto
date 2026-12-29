@@ -29,36 +29,9 @@ REQUIRED = {
 
 
 def cases(extended):
-    """Use the original corpus, trimming seven first-row failures for speed.
-
-    Extended mode retains the complete original trials as well.
-    """
-    early = set()
-    for i, (rows, opening, mismatch) in enumerate(execution.cases()):
-        n = len(rows)
-        label = {0: "empty", 256: "group", 257: "suffix"}.get(n)
-        if mismatch != -1:
-            label = None
-            if mismatch == 7 and n == 255:
-                yield "error-7", rows[:1], opening, mismatch
-        elif n in (769, 1280):
-            index, code, _ = execution.reference(rows, opening, [n]*8)
-            if index == 0 and 1 <= code <= 6 and code not in early:
-                early.add(code)
-                yield f"error-{code}", rows[:1], opening, mismatch
-            if n == 769 and index == 257 and code == 5 and opening[1]:
-                label = "overflow-after-group"
-            if n == 1280 and index == 294 and code == 1:
-                # One accepted group, then exactly 1024 rows in the suffix.
-                # The failed second group has enough transitions to choose
-                # the mixed scalar loop, which must publish 38 more rows.
-                kinds = [r[0] for r in rows[256:513]]
-                check(sum(a != b for a, b in zip(kinds, kinds[1:])) >= 96, "missing mixed sample")
-                label = "mixed-after-group"
-        if label or extended:
-            yield label or f"corpus-{i}", rows, opening, mismatch
-        if not extended and label == "mixed-after-group":
-            return
+    """Read the required short trials or the full corpus with seven additional one-row failures."""
+    for label, rows, opening, mismatch, _ in execution.recorded("extended" if extended else "sail"):
+        yield label, rows, opening, mismatch
 
 
 def execute(machine, bodies, label, rows, opening, mismatch, limit):

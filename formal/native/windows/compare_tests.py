@@ -17,8 +17,6 @@ import compare_targets
 import core_link
 import diagnostic_schedules
 import scheduler
-import pe
-import provenance
 import receipt
 import refine
 import write_schedules
@@ -44,7 +42,7 @@ def hashes(files):
 def report(arch, signed=False):
     origin = {"unsigned": True}
     if signed:
-        origin = provenance.identity(arch, 123, 2, "a" * 64)
+        origin = receipt.producer_identity(arch, 123, 2, "a" * 64)
         origin["manifest_sha256"] = hashlib.sha256(arch.encode()).hexdigest()
     entries = {}
     steps = 20 if arch == "x86_64" else 30
@@ -108,7 +106,7 @@ class ComparisonTests(unittest.TestCase):
                 with self.subTest(bad=bad), self.assertRaises(ValueError):
                     compare_targets.check_program(path, "aarch64", artifact)
 
-    @patch("refine.pe.parse")
+    @patch("refine.receipt.parse_image")
     def test_entry_proof_requires_the_claimed_observation_and_theorem(self, parse):
         binary = b"synthetic PE"
         entry = dict(artifact=receipt.digest("artifact", binary), stdout_hex="41", exit_status=0)
@@ -480,8 +478,8 @@ def lean_controls():
     for arch in PE_TARGETS:
         for extra in IMPORT_SETS:
             image = pe_fixtures()[arch][f"imports_{len(extra)}"]
-            result = pe.parse(image, arch)
-            loaded.append(refine.loaded_image(result))
+            result = receipt.parse_image(image, arch)
+            loaded.append({k: result[k] for k in ("entry", "code", "pointers", "data")})
     data = encoded(dict(prelude=refine.PRELUDE, loaded=loaded))
     return run_checker("windows/pe_cases", [], [data]).decode()
 
@@ -490,11 +488,11 @@ class PETests(unittest.TestCase):
     def test_initialized_bytes_and_loader_slots(self):
         for arch in PE_TARGETS:
             image = pe_fixtures()[arch]["imports_0"]
-            loaded = pe.parse(image, arch)
-            self.assertEqual(loaded.entry, PE_BASE + 0x1000)
-            self.assertEqual(loaded.code, (loaded.entry, image[512:516]))
-            self.assertEqual(loaded.data[0], (PE_BASE + 0x2000, image[1024:1432]))
-            self.assertEqual(loaded.pointers, {
+            loaded = receipt.parse_image(image, arch)
+            self.assertEqual(loaded["entry"], PE_BASE + 0x1000)
+            self.assertEqual((loaded["code"], bytes.fromhex(loaded["bytes"])), (loaded["entry"], image[512:516]))
+            self.assertEqual(loaded["data"][0], [PE_BASE + 0x2000, image[1024:1432].hex()])
+            self.assertEqual(dict(loaded["pointers"]), {
                 PE_BASE + 0x2000: PE_BASE + 0x3000, PE_BASE + 0x2080: "ExitProcess",
                 PE_BASE + 0x2088: "GetStdHandle", PE_BASE + 0x2090: "WriteFile",
             })
@@ -502,11 +500,11 @@ class PETests(unittest.TestCase):
     def test_complete_input_and_workspace_imports(self):
         for arch in PE_TARGETS:
             for extra in IMPORT_SETS[1:]:
-                loaded = pe.parse(pe_fixtures()[arch][f"imports_{len(extra)}"], arch)
+                loaded = receipt.parse_image(pe_fixtures()[arch][f"imports_{len(extra)}"], arch)
                 for index, name in enumerate(extra):
-                    self.assertEqual(loaded.pointers[PE_BASE + 0x2098 + index * 8], name)
+                    self.assertEqual(dict(loaded["pointers"])[PE_BASE + 0x2098 + index * 8], name)
                 if "ReadFile" in extra:
-                    self.assertEqual(loaded.pointers[PE_BASE + 0x2008], PE_BASE + 0x3008)
+                    self.assertEqual(dict(loaded["pointers"])[PE_BASE + 0x2008], PE_BASE + 0x3008)
 
     def test_reject_malformed_layout_and_loader_writes(self):
         valid = {f"imports_{len(extra)}" for extra in IMPORT_SETS}
@@ -515,7 +513,7 @@ class PETests(unittest.TestCase):
             self.assertEqual(len(cases.keys() - valid), 28)
             for label in sorted(cases.keys() - valid):
                 with self.subTest(arch=arch, mutation=label), self.assertRaises(ValueError):
-                    pe.parse(cases[label], arch)
+                    receipt.parse_image(cases[label], arch)
 
     @unittest.skipUnless(shutil.which("lean") and shutil.which("leanchecker"), "Lean toolchain unavailable")
     def test_lean_loader(self):
@@ -531,7 +529,7 @@ class PETests(unittest.TestCase):
             for arch in PE_TARGETS:
                 with self.subTest(arch=arch):
                     binary = images_for(arch)["pair"]
-                    image = pe.parse(binary, arch)
+                    image = receipt.parse_image(binary, arch)
                     source = ("import Lean\nimport PE\n" + refine.PRELUDE
                               + refine.program(arch, binary))
                     # Replace the fixture's RET with an unsupported instruction.
@@ -549,7 +547,7 @@ theorem changed_code : edited ≠ some parsed := by
 """
                     refine.compile_module(directory, "Loaded", source + refine.parsed_image(arch, image) + control)
                     # Move only the proposed entry. The raw file is unchanged.
-                    image.entry += 4
+                    image["entry"] += 4
                     with self.assertRaisesRegex(ValueError, "declaration type mismatch, 'parsed_eq'"):
                         refine.compile_module(directory, "Moved", source + refine.parsed_image(arch, image))
 
@@ -650,7 +648,7 @@ class NativeIOTests(unittest.TestCase):
         runs = diagnostic_check(responses=self.cases())
         for error, changed in runs:
             with (self.subTest(error=error, changed=changed), tempfile.TemporaryDirectory() as tmp,
-                  patch("scheduler.kernel32"), patch("scheduler.pe.parse"),
+                  patch("scheduler.kernel32"), patch("scheduler.receipt.parse_image"),
                   patch("scheduler.receipt.bind") as bind, patch("scheduler.observe") as observe,
                   redirect_stdout(io.StringIO())):
                 directory = Path(tmp)

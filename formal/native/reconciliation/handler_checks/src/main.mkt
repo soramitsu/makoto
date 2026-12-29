@@ -1,0 +1,60 @@
+mod controls;
+mod transfers;
+mod imports;
+mod trace;
+mod schedule;
+mod table;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::decimal::argument;
+use std::bytes::copy;
+use std::bytes::equal;
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let mode = path_argument(1)?;
+    let requests = equal(&mode,b"requests");
+    if requests || equal(&mode,b"check") {
+        let suite = path_argument(2)?;
+        let extra = equal(&suite,b"stack");
+        if !extra && !equal(&suite,b"audit") { return None; }
+        let cases = controls::cases(requests,extra)?;
+        if requests { return Some(cases); }
+        let observed = read_argument(3,65536)?;
+        if !equal(&observed,&cases) {
+            eprint_bytes(b"unexpected handler rejection\n");
+            return None;
+        }
+        return Some(cases);
+    }
+    if equal(&mode,b"transfers") { return transfers::plan(4096); }
+    if equal(&mode,b"inventory") {
+        let modules = read_argument(2,65536)?;
+        if imports::check(&modules,3) { return copy(b"true"); }
+        return None;
+    }
+    if equal(&mode,b"bind") {
+        let image = read_argument(2,0x84000)?;
+        let observations = read_argument(3,65536)?;
+        return trace::bind(&image,&observations);
+    }
+    if equal(&mode,b"fixture") { return schedule::fixture(0x460a4); }
+    if equal(&mode,b"row") {
+        let pc = argument(2,0xffffffff)?;
+        let image = read_argument(3,0x84000)?;
+        return table::row(&image,pc as usize);
+    }
+    if equal(&mode,b"rows") {
+        let image = read_argument(2,0x84000)?;
+        return table::rows(&image);
+    }
+    if equal(&mode,b"table") {
+        let image = read_argument(2,0x84000)?;
+        let source = read_argument(3,1048576)?;
+        if table::check(&image,&source) { return copy(b"true"); }
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() { Some(output) => { print_bytes(&output); 0 }, None => 1, }
+}

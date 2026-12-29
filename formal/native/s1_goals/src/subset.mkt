@@ -1,0 +1,188 @@
+// The probe reports counts and Core slots. Reconstruct the selected
+// functions from Ukehi, then project the goals in their release order.
+use std::byte_fields::word;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_pool::size;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::decimal::canonical_u64;
+use std::json::field;
+use std::json_object::unique_names;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+
+fn scalar(name: &[u8]) -> u64
+    ensures result <= 13
+{
+    if equal(&name,b"gate") { return 2; }
+    if equal(&name,b"files") { return 1; }
+    if equal(&name,b"tls") { return 13; }
+    0
+}
+
+fn selected(name: &[u8], slot: u64) -> bool {
+    if equal(&name,b"gate") { return slot == 7 || slot == 8; }
+    if equal(&name,b"files") || equal(&name,b"tls") { return slot == 5; }
+    if equal(&name,b"echo") {
+        return slot == 6 || slot == 11 || slot == 12 || slot == 17 || slot == 19 || slot == 20;
+    }
+    !equal(&name,b"crypto")
+}
+
+fn expected(name: &[u8], bodies: u64) -> u64 {
+    if equal(&name,b"gate") { return 2; }
+    if equal(&name,b"files") || equal(&name,b"tls") { return 1; }
+    if equal(&name,b"echo") { return 6; }
+    if equal(&name,b"crypto") { return 0; }
+    bodies
+}
+
+fn unique(keys: &mut Pool, key: &[u8]) -> Option<()> uses alloc {
+    let index = size(&keys);
+    let actual = intern(&mut keys,&key)?;
+    if key.len() == 0 || actual != index { return None; }
+    Some(())
+}
+
+fn choices(name: &[u8], doc: &[u8], bodies: &[usize], line: &[u8], start: usize,
+           out: &mut Writer) -> Option<Pool> uses alloc {
+    let mut ids = pool();
+    let mut chosen = pool();
+    let mut previous = 0u64;
+    let mut cursor = start;
+    let mut names = writer();
+    put(&mut out,b",\"slots\":[");
+    for i in 0usize..bodies.len() {
+        if i >= bodies.len() { return None; }
+        let slot = unsigned(&doc,field(&doc,bodies[i],b"id"))?;
+        if i > 0 && slot <= previous { return None; }
+        previous = slot;
+        let at = field(&doc,bodies[i],b"name");
+        let label = string(&doc,at)?;
+        unique(&mut ids,&label)?;
+        if selected(&name,slot) {
+            let part = word(&line,cursor)?;
+            if canonical_u64(&line[part.start..part.end])? != slot { return None; }
+            cursor = part.next;
+            if size(&chosen) > 0 {
+                put(&mut out,b",");
+                put(&mut names,b",");
+            }
+            unique(&mut chosen,&label)?;
+            number(&mut out,slot);
+            put_json(&mut names,&doc,at)?;
+        }
+    }
+    match word(&line,cursor) { Some(_) => { return None; }, None => {}, }
+    let values = finish(names)?;
+    put(&mut out,b"],\"functions\":[");
+    put(&mut out,&values);
+    put(&mut out,b"]");
+    Some(chosen)
+}
+
+fn obligations(doc: &[u8], chosen: &Pool, out: &mut Writer) -> Option<Pool> uses alloc {
+    let mut ids = pool();
+    let mut all = pool();
+    let goals = array_offsets(&doc,field(&doc,0,b"goals"))?;
+    put(&mut out,b",\"released_ids\":[");
+    for i in 0usize..goals.len() {
+        if i >= goals.len() { return None; }
+        let pos = goals[i];
+        let owner = string(&doc,field(&doc,pos,b"item"))?;
+        let kind = string(&doc,field(&doc,pos,b"kind"))?;
+        let at = field(&doc,pos,b"id");
+        let id = string(&doc,at)?;
+        unique(&mut all,&id)?;
+        if equal(&kind,b"function") {
+            match locate(&chosen,&owner) {
+                Some(_) => {
+                    if size(&ids) > 0 { put(&mut out,b","); }
+                    unique(&mut ids,&id)?;
+                    put_json(&mut out,&doc,at)?;
+                },
+                None => {},
+            }
+        }
+    }
+    put(&mut out,b"]");
+    Some(ids)
+}
+
+// The independently checked inventory also contains unselected functions.
+// Every selected ID must appear exactly once and in the same order.
+fn in_order(ids: &Pool, raw: &[u8]) -> Option<()> uses alloc {
+    let doc = compact(&raw)?;
+    let matches = array_offsets(&doc,0)?;
+    let mut seen = 0usize;
+    for i in 0usize..matches.len() {
+        if i >= matches.len() { return None; }
+        let key = string(&doc,matches[i])?;
+        match locate(&ids,&key) {
+            Some(index) => {
+                if index != seen || seen == usize::MAX { return None; }
+                seen += 1;
+            },
+            None => {},
+        }
+    }
+    if seen != size(&ids) { return None; }
+    Some(())
+}
+
+pub fn subset(name: &[u8], line: &[u8], transcript: &[u8], matched: &[u8]) -> Option<Vec<u8>> {
+    let pkg = word(&line,0)?;
+    if !equal(&line[pkg.start..pkg.end],&name) { return None; }
+    let mut next = pkg.next;
+    // Kept, total, generated, additional laws, finite, refused, mutations, modeled.
+    let mut values = [0u64;8];
+    for i in 0usize..8usize {
+        let part = word(&line,next)?;
+        values[i] = canonical_u64(&line[part.start..part.end])?;
+        next = part.next;
+    }
+    let doc = compact(&transcript)?;
+    if !unique_names(&doc) { return None; }
+    let bodies = array_offsets(&doc,field(&doc,0,b"bodies"))?;
+    let kept = expected(&name,bodies.len() as u64);
+    let scalar_goals = scalar(&name);
+    if values[0] != kept || values[4] != kept || values[1] != (bodies.len() as u64)
+        || kept > values[1] || values[5] != values[1]-kept || values[7] != 1
+        || values[3] > values[2] || values[6] != 5*scalar_goals
+        || (scalar_goals > 0 && (values[2] != scalar_goals || values[3] != 0)) { return None; }
+    let mut out = writer();
+    let at = field(&doc,0,b"core");
+    let core = string(&doc,at)?;
+    if core.len() == 0 { return None; }
+    put(&mut out,b"{\"core\":");
+    put_json(&mut out,&doc,at)?;
+    let chosen = choices(&name,&doc,&bodies,&line,next,&mut out)?;
+    if (size(&chosen) as u64) != kept { return None; }
+    let ids = obligations(&doc,&chosen,&mut out)?;
+    if values[3] > values[2] || (size(&ids) as u64) != values[2]-values[3] { return None; }
+    in_order(&ids,&matched)?;
+    put(&mut out,b",\"additional\":");
+    number(&mut out,values[3]);
+    put(&mut out,b",\"bodies\":");
+    number(&mut out,values[1]);
+    put(&mut out,b",\"refused\":");
+    number(&mut out,values[5]);
+    put(&mut out,b",\"scalar_certified\":");
+    if scalar_goals > 0 { put(&mut out,b"true"); } else { put(&mut out,b"false"); }
+    put(&mut out,b",\"mutations\":");
+    number(&mut out,values[6]);
+    put(&mut out,b"}");
+    let data = finish(out)?;
+    if data.len() == 0 { return None; }
+    Some(data)
+}

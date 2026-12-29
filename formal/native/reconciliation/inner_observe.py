@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 import re
 
-import feature_bank as features
+import terminal_boot as features
 import inner_paths
 from inner_paths import pred,stream,exits,abi,dims,check,proof,ep
 from open_operands import read
@@ -39,7 +39,7 @@ def source(expr):
 
 
 def mops(base,code):
-    definition = features.flag.first("CheckMOPSEnabled",base)
+    definition = features.sail_function("CheckMOPSEnabled",base)
     raw = definition.split("\n",1)[1].removesuffix("\n}")
     tests = re.findall(r"^    if (.+) then \{$",raw,re.M)
     check(len(tests)==3 and raw=="".join(
@@ -116,7 +116,8 @@ def tables(args):
     files = {k:read(tree/k,12<<20,h).decode() for k,h in abi.source.pin.arm(tree,"new")[0]["inputs"]}
     text = "\n".join(files.values())
     model = read(args.arm/"compiler/fixed/arm-v9.4-a/c/armv9.c",512<<20,abi.dec.MODEL)
-    names,_,wrappers,_,_ = features.check_bodies(text,model)
+    inventory,_ = features.feature_bodies(text.encode(),model)
+    names,_,wrappers = json.loads(inventory)
     keys = [k for k in r["oracles"] if k.startswith("state.zHave")]
     check(len(keys)==71 and wrappers["HaveSME"]==233,"feature inventory")
     aliases = {k:wrappers[k[7:]] for k in keys}

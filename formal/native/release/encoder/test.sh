@@ -199,6 +199,9 @@ echo stale > wrong
 reject archive expected 'reference report'
 # Recompute the digest here to reach the independent directory/claim checks.
 cp expected pinned
+printf '%s' '{"proof_directory":"proofs-test","nested":{"a":1,"\u0061":2}}' > wrong
+printf '%s' "$(sha < wrong)" > expected
+reject archive prior 'reference report'
 jq '.proof_directory = "../other"' prior > wrong
 printf '%s' "$(sha < wrong)" > expected
 reject archive prior 'proof directory'

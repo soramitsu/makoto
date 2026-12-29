@@ -1,0 +1,72 @@
+use word_terms::terms;
+use word_terms::lit;
+use word_terms::num;
+use word_terms::boolean;
+use word_terms::var;
+use word_terms::op;
+use word_terms::bind;
+use word_terms::choose;
+use word_terms::same;
+use word_terms::address;
+use word_terms::resize;
+use word_terms::extend;
+use word_terms::inv;
+use word_terms::conjoin;
+use word_terms::theorem;
+use word_terms::variables;
+use word_terms::lines;
+use word_terms::widths;
+
+fn check() -> Option<Vec<u8>> uses alloc {
+    let mut t = terms();
+    let x = var(&mut t,b"x",64,5)?;
+    let y = var(&mut t,b"y",64,7)?;
+    let z = var(&mut t,b"z",8,255)?;
+    let prior = op(&mut t,x,b"+",y)?;
+    let other = var(&mut t,b"x",64,8)?;
+    let later = op(&mut t,other,b"+",y)?;
+    if !same(prior,later) || prior.sample != 12 || later.sample != 15 { return None; }
+    let doubled = op(&mut t,prior,b"+",prior)?;
+    let less = op(&mut t,doubled,b"-",x)?;
+    let sum = op(&mut t,less,b"+",lit(3))?;
+    let canonical = address(&mut t,sum)?;
+    if canonical.sample != 22 { return None; }
+    let eq = op(&mut t,sum,b"==",canonical)?;
+    let high = extend(&mut t,z,128,true)?;
+    let low = resize(&mut t,high,8)?;
+    let suffix = op(&mut t,low,b"==",z)?;
+    let within = op(&mut t,z,b"<",num(9,8))?;
+    let neg = inv(&mut t,within)?;
+    let either = choose(&mut t,neg,eq,suffix)?;
+    let facts = [either,eq,suffix,eq];
+    let valid = conjoin(&mut t,&facts,true,false)?;
+    if valid.sample != 1 { return None; }
+    let full = extend(&mut t,num(255,8),128,true)?;
+    let beyond = op(&mut t,full,b">>>",num(128,128))?;
+    if full.literal != u64::MAX || full.high != u64::MAX || beyond.literal != 0 { return None; }
+    let short = op(&mut t,num(3,8),b"<<<",num(8,8))?;
+    if short.literal != 0 { return None; }
+    let invalid = var(&mut t,b"x",8,1);
+    match invalid { Some(_) => { return None; }, None => {}, }
+    let mismatch = op(&mut t,x,b"==",z);
+    match mismatch { Some(_) => { return None; }, None => {}, }
+    let unknown = op(&mut t,x,b"?",y);
+    match unknown { Some(_) => { return None; }, None => {}, }
+    let wrong = choose(&mut t,x,boolean(true),boolean(false));
+    match wrong { Some(_) => { return None; }, None => {}, }
+    let aliases = bind(&mut t,b"0",8,0)?;
+    let wide = bind(&mut t,b"0",64,0)?;
+    if aliases.id == wide.id { return None; }
+    let vars = variables(&t)?;
+    let typed = lines(&t)?;
+    let bits = widths(&t)?;
+    if vars.len() == 0 || typed.len() <= bits.len() || bits.len() == 0 { return None; }
+    theorem(&t,b"wordTest",valid,b"bv_decide")
+}
+
+fn main() -> u8 uses alloc, io {
+    match check() {
+        Some(text) => { print_bytes(&text); 0 },
+        None => { eprint_bytes(b"word term comparison failed\n"); 1 },
+    }
+}

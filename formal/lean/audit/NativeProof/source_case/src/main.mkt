@@ -1,0 +1,152 @@
+// The interpreter, released witness and regenerated proposition are three
+// separate inputs. Generate all three source theorems over the same rows.
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::file_args::read_argument;
+use std::file_args::path_argument;
+use std::json::is_value;
+use std::json::field;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::template::render;
+
+fn document(raw: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let d = std::json_text::compact(&raw)?;
+    if !std::json_object::unique_names(&d) { return None; }
+    Some(d)
+}
+
+fn read(root: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let path = match std::path::join(&root,&name) { Ok(p) => p, Err(_) => { return None; }, };
+    match std::fs::read(&path,16777216) { Ok(v) => Some(v), Err(_) => None, }
+}
+
+fn save(root: &[u8], name: &[u8], data: &[u8]) -> Option<()> uses alloc,fs {
+    let path = match std::path::join(&root,&name) { Ok(p) => p, Err(_) => { return None; }, };
+    match std::fs::write_new(&path,&data) { Ok(_) => Some(()), Err(_) => None, }
+}
+
+fn slot(ids: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    std::decimal::digits(unsigned(&ids,field(&ids,0,&name))?)
+}
+
+fn numerals(d: &[u8], pos: usize, witness: bool) -> Option<Vec<u8>> uses alloc {
+    let items = array_offsets(&d,pos)?;
+    if witness && items.len() != 3 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..items.len() {
+        if i >= items.len() { return None; }
+        let w = unsigned(&d,items[i])?;
+        if witness && w >= 9223372036854775808 { return None; }
+        if i != 0 { put(&mut out,b", "); }
+        number(&mut out,w);
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn statement(text: &[u8], goal: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let marker = std::template::render_one(b"  generated goal MakotoPkg.Goals.G1 (digest @0@):",&goal)?;
+    let mut out = writer();
+    let mut found = false;
+    let mut empty = true;
+    let mut cursor = 0usize;
+    while cursor < text.len()
+        decreases text.len()-cursor
+    {
+        let s = std::byte_fields::line(&text,cursor)?;
+        let row = std::bytes::copy(&text[s.start..s.end])?;
+        cursor = s.next;
+        if !found {
+            found = equal(&row,&marker);
+        } else {
+            if starts_with(&row,b"  status:") && !empty { return finish(out); }
+            if row.len() < 4 || !starts_with(&row,b"    ") { return None; }
+            if !empty { put(&mut out,b"\n"); }
+            put(&mut out,&row[4..row.len()]);
+            empty = false;
+        }
+    }
+    None
+}
+
+fn matrix(root: &[u8]) -> Option<Vec<u8>> uses env,alloc,fs {
+    let coefficient = path_argument(3)?;
+    if !equal(&coefficient,b"2") && !equal(&coefficient,b"1099511627776") { return None; }
+    let raw = read_argument(4,16777216)?;
+    let d = document(&raw)?;
+    let dir = path_argument(5)?;
+    let requests = array_offsets(&d,field(&d,0,b"obligations"))?;
+    if requests.len() != 1 { return None; }
+    let obligation = requests[0];
+    let id = string(&d,field(&d,obligation,b"id"))?;
+    if !equal(&id,b"balance::lower#d.lemma.1") { return None; }
+    let goal = string(&d,field(&d,obligation,b"goal"))?;
+    let profile = string(&d,field(&d,field(&d,0,b"toolchain"),b"saniwa_profile"))?;
+    if !equal(&profile,b"makoto-linear/1") && !equal(&profile,b"makoto-linear/2") &&
+        !equal(&profile,b"makoto-linear/3") { return None; }
+    let digest = string(&d,field(&d,obligation,b"evidence"))?;
+    let bytes = std::makoto_digest::load_v1(b"evidence",&dir,&digest,16777216)?;
+    let evidence = document(&bytes)?;
+    let observed_id = string(&evidence,field(&evidence,0,b"id"))?;
+    let observed_goal = string(&evidence,field(&evidence,0,b"goal"))?;
+    let observed_profile = string(&evidence,field(&evidence,0,b"profile"))?;
+    if !equal(&id,&observed_id) || !equal(&goal,&observed_goal) || !equal(&profile,&observed_profile)
+        || !is_value(&evidence,field(&evidence,0,b"translation"),b"\"direct\"") { return None; }
+    let weights = array_offsets(&evidence,field(&evidence,0,b"weights"))?;
+    if weights.len() != 1 { return None; }
+    let witness = numerals(&evidence,weights[0],true)?;
+    let text = read(&root,b"explain")?;
+    let prop = statement(&text,&goal)?;
+    save(&root,b"statement",&prop)?;
+    save(&root,b"weights",&witness)?;
+    save(&root,b"coefficient",&coefficient)?;
+    std::template::render_two(b"{\"rows\":[[-1,-1,0],[0,@0@,1],[0,1,-1]],\"weights\":@1@}\n",&coefficient,&witness)
+}
+
+fn render_proof(root: &[u8]) -> Option<Vec<u8>> uses alloc,env,fs {
+    let raw = read(&root,b"report")?;
+    let report = document(&raw)?;
+    if !is_value(&report,field(&report,0,b"ok"),b"true") { return None; }
+    let input = read(&root,b"call")?;
+    let call = document(&input)?;
+    if !is_value(&call,field(&call,0,b"op"),b"\"contradiction\"") ||
+        unsigned(&call,field(&call,0,b"columns"))? != 3 { return None; }
+    let slots = read(&root,b"ids.json")?;
+    let ids = document(&slots)?;
+    let functions = [slot(&ids,b"add_at")?,slot(&ids,b"add_product")?,slot(&ids,b"greater")?,slot(&ids,b"contradiction")?];
+    let body = read_argument(3,16777216)?;
+    let source = read_argument(4,16777216)?;
+    let helpers = render(&body,&functions)?;
+    let values = [numerals(&call,field(&call,0,b"cells"),false)?,numerals(&call,field(&call,0,b"weights"),false)?,
+        read(&root,b"statement")?,read(&root,b"coefficient")?,slot(&ids,b"contradiction")?,read(&root,b"weights")?];
+    let lemmas = render(&source,&values)?;
+    let declaration = read(&root,b"Matched.lean")?;
+    let mut out = writer();
+    put(&mut out,&declaration);
+    put(&mut out,b"\n");
+    put(&mut out,&helpers);
+    put(&mut out,&lemmas);
+    finish(out)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs {
+    let mode = path_argument(1)?;
+    let root = path_argument(2)?;
+    if equal(&mode,b"matrix") { return matrix(&root); }
+    if equal(&mode,b"proof") { return render_proof(&root); }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(output) => { print_bytes(&output); 0 },
+        None => { eprint_bytes(b"Invalid lower-bound receipt, interpreter result or regenerated goal\n"); 1 },
+    }
+}

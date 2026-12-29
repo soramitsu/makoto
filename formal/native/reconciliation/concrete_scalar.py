@@ -9,7 +9,6 @@ import re
 from tempfile import TemporaryDirectory
 import subprocess
 
-import concrete_scalar_projection as projection
 import concrete_scalar_trials as trials
 import concrete_scalar_helpers as helpers
 import concrete_scalar_bank as bank
@@ -59,6 +58,11 @@ def readback(sig,text,c,names,writes):
     return json.loads(serialized(terms))
 
 
+def lean_rows(targets, programs):
+    rows = [[name, params, programs[name]] for name, params in targets.items()]
+    return proof.run_checker("reconciliation/scalar_rows", [], [serialized(rows)]).decode()
+
+
 def candidates(a):
     model,lib,_,_ = policy.inputs(a.packet,a.arm)
     spans = abi.census.index(model)
@@ -101,7 +105,7 @@ def candidates(a):
     for k,v in counts.items():
         index[k]["events"] = v
     modules = {k:(proof.HERE/(k+".lean")).read_text() for k in MODULES}
-    modules["ConcreteScalarRows"] = projection.lean(params,shared)
+    modules["ConcreteScalarRows"] = lean_rows(params,shared)
     runner = (proof.HERE/"ConcreteScalarRunner.lean").read_bytes()
     if a.archive:
         result = read(a.archive/"outputs.bin",16<<20)

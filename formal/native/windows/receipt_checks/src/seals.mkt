@@ -1,0 +1,92 @@
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::bytes::ends_with;
+use std::json::field;
+use std::json_order::sorted_ascii;
+use std::json_string::encode;
+use std::json_value::same_encoded;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::makoto_digest::v1;
+
+pub fn records(files: &[Specification]) -> Option<Vec<u8>> {
+    let mut sources = writer();
+    let mut interfaces = writer();
+    put(&mut sources,b"[");
+    put(&mut interfaces,b"[");
+    let mut names = std::byte_pool::pool();
+    for j in 0usize..files.len() {
+        if j >= files.len() { return None; }
+        let index = std::byte_pool::intern(&mut names,&files[j].path)?;
+        if index != j { return None; }
+    }
+    let order = std::byte_pool::ordered(&names)?;
+    for i in 0usize..order.len() {
+        if i >= order.len() || order[i] >= files.len() { return None; }
+        let k = order[i];
+        let path = copy(&files[k].path)?;
+        if path.len() <= 13 || !starts_with(&path,b"src/") || !ends_with(&path,b".spec.mkt") { return None; }
+        let module = encode(&path[4..path.len()-9])?;
+        let quoted = encode(&path)?;
+        let pin = v1(b"source",&files[k].data)?;
+        // The reviewed Windows interfaces have no cross-module specification dependencies.
+        let mut body = writer();
+        put(&mut body,b"{\"edition\":\"2027\",\"spec\":\"");
+        put(&mut body,&pin);
+        put(&mut body,b"\",\"uses\":[]}");
+        let raw = finish(body)?;
+        let seal = v1(b"interface",&raw)?;
+        if i > 0 {
+            put(&mut sources,b",");
+            put(&mut interfaces,b",");
+        }
+        put(&mut sources,b"{\"digest\":\"");
+        put(&mut sources,&pin);
+        put(&mut sources,b"\",\"path\":");
+        put(&mut sources,&quoted);
+        put(&mut sources,b",\"role\":\"spec\"}");
+        put(&mut interfaces,b"{\"digest\":\"");
+        put(&mut interfaces,&seal);
+        put(&mut interfaces,b"\",\"module\":");
+        put(&mut interfaces,&module);
+        put(&mut interfaces,b"}");
+    }
+    put(&mut interfaces,b"],");
+    let prefix = finish(interfaces)?;
+    let suffix = finish(sources)?;
+    let mut both = writer();
+    put(&mut both,b"{\"interfaces\":");
+    put(&mut both,&prefix);
+    put(&mut both,b"\"sources\":");
+    put(&mut both,&suffix);
+    put(&mut both,b"]}");
+    let text = finish(both)?;
+    let sorted = sorted_ascii(&text)?;
+    if sorted.len() < 2 { return None; }
+    Some(sorted)
+}
+
+pub fn matches(doc: &[u8], expected: &[u8]) -> Option<()> {
+    if doc.len() == 0 || expected.len() == 0 || !same_encoded(&doc,field(&doc,0,b"interfaces"),&expected,field(&expected,0,b"interfaces")) {
+        return None;
+    }
+    let paths = array_offsets(&expected,field(&expected,0,b"sources"))?;
+    let files = array_offsets(&doc,field(&doc,field(&doc,0,b"sources"),b"files"))?;
+    let mut matched = 0usize;
+    for i in 0usize..files.len() {
+        if i >= files.len() { return None; }
+        let p = files[i];
+        let role = string(&doc,field(&doc,p,b"role"))?;
+        let path = string(&doc,field(&doc,p,b"path"))?;
+        if equal(&role,b"spec") || ends_with(&path,b".spec.mkt") {
+            if matched >= paths.len() || !same_encoded(&doc,p,&expected,paths[matched]) { return None; }
+            matched += 1;
+        }
+    }
+    if matched == 0 || matched != paths.len() { return None; }
+    Some(())
+}

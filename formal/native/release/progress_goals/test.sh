@@ -91,3 +91,37 @@ done
 printf '[35553]\n' > "$temp/change"
 reject prefix "$temp/change" "$temp/code" "$@"
 echo "Compact prefix ranks and five controls passed"
+
+# One cyclic routine and one caller of it. Calls to the same instruction
+# as the return address pay for both visits, while a conditional branch
+# takes the maximum. Also include a tail transfer, a stack probe and both
+# returning and nonreturning imports.
+cat > "$temp/layout" <<'JSON'
+{"entries":[4096,4104,4116,4120,4124,4132,4136,4140],"imports":[8192,8204],"probes":[4140],"stops":[8204]}
+JSON
+xxd -r -p > "$temp/code" <<'HEX'
+02000094c0035fd6410000541f2003d5c0035fd601000094c0035fd602000094c0035fd600000014f8ffff1700023fd6f4030094f6030094c0035fd6
+HEX
+set -- "$here/Bounds.lean.inc" "$temp/code"
+"$bin" transitive "$temp/layout" "$temp/code" "$@" > "$temp/check"
+expected=227084391ea28fb10248e392d9648e817d02cf72662001eb0dbedd3e402d4deb
+test "$(tail -n +2 "$temp/check" | digest)" = "$expected"
+head -1 "$temp/check" | jq -e --arg hash "$expected"     '.proof_sha256==$hash and .instructions_in_proof==11 and
+     .costs==[[4096,5],[4104,3],[4116,3],[4120,1],[4136,4],[4140,3]]' >/dev/null
+"$bin" local "$temp/layout" "$temp/code" "$@" > "$temp/check"
+expected=8887980ef31fe5e428fdb3d8352b064eb3de851e7d5b86939bea866fb609cc2c
+test "$(tail -n +2 "$temp/check" | digest)" = "$expected"
+head -1 "$temp/check" | jq -e --arg hash "$expected"     '.proof_sha256==$hash and .instructions_in_proof==13 and
+     .costs==[[4096,2],[4104,3],[4116,2],[4120,1],[4124,2],[4136,1],[4140,3]]' >/dev/null
+for change in '.entries[1]+=1' 'del(.entries[1])' '.entries[2]=4104' '.imports=[]'               '.probes=[]' '.probes=[4144]' '.stops=[8196]'; do
+    jq "$change" "$temp/layout" > "$temp/change"
+    reject local "$temp/change" "$temp/code" "$@"
+    reject transitive "$temp/change" "$temp/code" "$@"
+done
+printf '{"entries":[4096],"imports":[],"stops":[],"probes":[]}' > "$temp/one"
+for word in 00000014 1f2003d5 01000094 0000; do
+    echo "$word" | xxd -r -p > "$temp/change"
+    reject local "$temp/one" "$temp/change" "$@"
+    reject transitive "$temp/one" "$temp/change" "$@"
+done
+echo "Local and transitive bounds and cyclic exclusions passed"

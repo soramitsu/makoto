@@ -83,7 +83,7 @@ fixture() (
 )
 live() {
     if [[ -n $history ]]; then
-        python3 -B "$here/local_guard_capture.py" --history "$history" --submission-controls \
+        bash "$here/local_guard_capture.sh" --history "$history" --submission-controls \
             ${swaps[@]+"${swaps[@]}"} "$@"
     fi
 }

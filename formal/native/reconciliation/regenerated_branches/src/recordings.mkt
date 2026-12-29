@@ -1,0 +1,158 @@
+use std::bytes::copy;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::json::field;
+use std::json_value::unsigned;
+use std::json_value::boolean;
+use std::json_value::string;
+use std::json_value::member_offsets;
+use std::json_value::array_offsets;
+use std::sha256::hex;
+
+fn join(dir: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match std::path::join(&dir,&name) { Ok(p) => Some(p), Err(_) => None, }
+}
+
+fn fail(message: &[u8]) -> Option<Vec<u8>> uses io ensures result == None {
+    eprint_bytes(&message);
+    eprint_bytes(b"\n");
+    None
+}
+
+pub fn abi() -> Option<Vec<u8>> {
+    let pins = copy(b"{\"arm_snapshot.h\":\"73b15020d99bb38adebabc22c286dc2da873772a36c0774d7322bc3f9aeb6679\",\"kind.h\":\"0b8e648f32dc61769c44562696289a116b240f2bc3bdf192cb5592e3ae7723f9\"}")?;
+    if pins.len() == 0 { return None; }
+    Some(pins)
+}
+
+pub fn canonical(doc: &[u8]) -> Option<Vec<u8>> {
+    if doc.len() == 0 { return None; }
+    let sorted = std::json_order::sorted_ascii(&doc)?;
+    let text = std::json_text::indented(&sorted,2)?;
+    concat(&text,b"\n")
+}
+
+pub fn saved(path: &[u8], expected: &[u8]) -> Option<Vec<u8>> {
+    if path.len() == 0 { return None; }
+    let bytes = match std::file_snapshot::read(&path,1048576) {
+        Ok(v) => v, Err(_) => { return fail(b"missing result"); },
+    };
+    let text = canonical(&expected)?;
+    if !equal(&bytes,&text) { return fail(b"changed result"); }
+    let hash = hex(&bytes);
+    copy(&hash)
+}
+
+fn digest(doc: &[u8], pos: usize) -> bool uses alloc {
+    match string(&doc,pos) {
+        Some(s) => s.len() == 64 && std::hex::is_lowercase(&s),
+        None => false,
+    }
+}
+
+fn match_inputs(build: &[u8], inputs: usize, expected: &[u8], pos: usize,
+                category: &[u8], runtime: bool, recent: bool) -> Option<()> uses alloc,io {
+    let keys = member_offsets(&expected,pos)?;
+    for i in 0usize..keys.len() {
+        if i >= keys.len() { return None; }
+        let key = string(&expected,keys[i].key)?;
+        let at = field(&build,inputs,&key);
+        // The recorder wraps the two byte accessors in the runtime.
+        let pin = if runtime && equal(&key,b"rts.c") {
+            if recent { copy(b"4bf1d8f96b60c5fc4503a3f7bb8708d7f1df87495d74726cbeb132510d5d37f4")? }
+            else { copy(b"994c5db781336f86786ded76c9fe728b4d52b7bfd9577e1f39c6704584fceaba")? }
+        } else { string(&expected,keys[i].value)? };
+        if at >= build.len() { eprint_bytes(b"different compiled files\n"); return None; }
+        let value = string(&build,at)?;
+        if !equal(&value,&pin) {
+            eprint_bytes(&category);
+            eprint_bytes(&key);
+            eprint_bytes(b"\n");
+            return None;
+        }
+    }
+    Some(())
+}
+
+pub fn provenance(folder: &[u8], row: &[u8], observer: &[u8]) -> Option<Vec<u8>> {
+    if folder.len() == 0 { return None; }
+    let path = join(&folder,b"build.json")?;
+    let data = match std::file_snapshot::read(&path,1048576) {
+        Ok(v) => v, Err(_) => { return fail(b"missing build record"); },
+    };
+    let build = std::json_object::checked(&data)?;
+    let text = canonical(&build)?;
+    let fields = member_offsets(&build,0)?;
+    let inputs = field(&build,0,b"inputs");
+    let obj = field(&build,0,b"object_sha256");
+    let exe = field(&build,0,b"executable_sha256");
+    if !equal(&data,&text) || fields.len() != 3 || inputs >= build.len() ||
+       obj >= build.len() || exe >= build.len() { return fail(b"wrong build record"); }
+    let runtime = field(&row,0,b"runtime_sources");
+    let libs = member_offsets(&row,runtime)?;
+    let headers = member_offsets(&observer,0)?;
+    let files = member_offsets(&build,inputs)?;
+    if libs.len() > 1048576 || headers.len() > 1048576 || files.len() != libs.len()+headers.len()+3 {
+        return fail(b"different compiled files");
+    }
+    if !digest(&build,obj) || !digest(&build,exe) { return fail(b"bad build digest"); }
+    for i in 0usize..files.len() {
+        if i >= files.len() || !digest(&build,files[i].value) { return fail(b"bad build digest"); }
+    }
+    let model = field(&build,inputs,b"armv9.c");
+    if model >= build.len() { return fail(b"different compiled files"); }
+    if !std::json_value::same_encoded(&build,model,&row,field(&row,0,b"model_sha256")) {
+        return fail(b"different model");
+    }
+    let profile = string(&row,field(&row,0,b"profile"))?;
+    let recent = equal(&profile,b"regenerated");
+    if !recent && !equal(&profile,b"snapshot") { return fail(b"unknown branch profile"); }
+    let types = abi()?;
+    match_inputs(&build,inputs,&types,0,b"different ABI ",false,recent)?;
+    match_inputs(&build,inputs,&row,runtime,b"different runtime ",true,recent)?;
+    match_inputs(&build,inputs,&observer,0,b"different observer ",false,recent)?;
+    Some(build)
+}
+
+fn piece(root: &[u8], row: &[u8], pos: usize, live: bool) -> Option<Vec<u8>> uses alloc,io,fs {
+    let dir = if live { copy(&root)? } else {
+        let indices = array_offsets(&row,field(&row,pos,b"segments"))?;
+        if indices.len() != 1 { return fail(b"wrong segment list"); }
+        let name = std::decimal::digits(unsigned(&row,indices[0])?)?;
+        join(&root,&name)?
+    };
+    let path = join(&dir,b"branches.bin")?;
+    let steps = unsigned(&row,field(&row,pos,b"steps"))?;
+    if steps > 20069979 { return fail(b"invalid input branches.bin"); }
+    let size = (steps as usize)+1;
+    let bytes = match std::file_snapshot::read(&path,size) {
+        Ok(v) => v, Err(_) => { return fail(b"invalid input branches.bin"); },
+    };
+    let expected = string(&row,field(&row,pos,b"branch_sha256"))?;
+    let hash = hex(&bytes);
+    if bytes.len() != size || !equal(&expected,&hash) { return fail(b"different input branches.bin"); }
+    Some(bytes)
+}
+
+pub fn capture(root: &[u8], row: &[u8]) -> Option<Capture> {
+    if root.len() == 0 { return None; }
+    let observations = array_offsets(&row,field(&row,0,b"observations"))?;
+    let live = boolean(&row,field(&row,0,b"uninterrupted"))?;
+    if observations.len() > 33 || observations.len() == 0 || (live && observations.len() != 1) {
+        eprint_bytes(b"wrong branch record count\n");
+        return None;
+    }
+    let mut raw: Vec<u8> = vec_new();
+    let mut sizes: Vec<u8> = vec_new();
+    for i in 0usize..observations.len() {
+        if i >= observations.len() { return None; }
+        let part = piece(&root,&row,observations[i],live)?;
+        if raw.len() > 20070012 || part.len() > 20070012-raw.len() { return None; }
+        let word = [part.len() as u64];
+        let stored = std::little_endian::append_words64(&mut sizes,&word);
+        if !stored { return None; }
+        let pushed = std::bytes::append(&mut raw,&part);
+        if !pushed { return None; }
+    }
+    Some(Capture { sizes: sizes, raw: raw })
+}

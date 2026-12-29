@@ -1,0 +1,75 @@
+// Each model stores a whole code section as a natural and an explicit
+// length. Preserve leading zero bytes when unpacking it for the COFF reader.
+use std::byte_fields::line;
+use std::byte_fields::digit_run;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::hex_bytes;
+use std::byte_writer::finish;
+
+fn unpack(row: &[u8], offset: usize) -> Option<Vec<u8>> uses alloc {
+    let n = digit_run(&row,offset,10)?;
+    if offset >= n.end || n.end > row.len() || row.len()-n.end < 6 { return None; }
+    let width = std::decimal::parse_u64(&row[offset..n.end])?;
+    if width == 0 || width > 65536 || !equal(&row[n.end..n.end+4],b", 0x") { return None; }
+    let tail = row.len()-1;
+    if row[tail] != 41 { return None; }
+    let digits = std::bytes::copy(&row[n.end+4..tail])?;
+    if !std::hex::is_lowercase(&digits) { return None; }
+    let num = std::hex::parse_uint(&digits)?;
+    std::big_bits::to_le_bytes(num,width as usize)
+}
+
+fn prefix(slot: usize) -> Option<Vec<u8>> uses alloc {
+    let flag = if slot >= 4 { std::bytes::copy(b"  | true")? } else { std::bytes::copy(b"  | false")? };
+    if slot%4 == 0 { return std::bytes::concat(&flag,b", .steady => ("); }
+    if slot%4 == 1 { return std::bytes::concat(&flag,b", .ms => ("); }
+    if slot%4 == 2 { return std::bytes::concat(&flag,b", .seconds => ("); }
+    std::bytes::concat(&flag,b" => (")
+}
+
+fn section(source: &[u8], slot: usize) -> Option<Vec<u8>> uses alloc {
+    let tag = prefix(slot)?;
+    let mut pos = 0usize;
+    let mut found = false;
+    let mut cases = 0usize;
+    let mut data: Vec<u8> = vec_new();
+    while pos < source.len()
+        invariant pos <= source.len()
+        decreases source.len()-pos
+    {
+        let r = line(&source,pos)?;
+        if r.start > r.end || r.end > source.len() || r.next <= pos || r.next > source.len() { return None; }
+        if starts_with(&source[r.start..r.end],b"  | true") ||
+           starts_with(&source[r.start..r.end],b"  | false") {
+            if cases >= 6 { return None; }
+            cases += 1;
+        }
+        if starts_with(&source[r.start..r.end],&tag) {
+            if found { return None; }
+            data = unpack(&source[r.start..r.end],tag.len())?;
+            found = true;
+        }
+        pos = r.next;
+    }
+    let wanted = if slot%4 == 3 { 2usize } else { 6usize };
+    if found && cases == wanted { Some(data) } else { None }
+}
+
+pub fn extract(clocks: &[u8], scheduler: &[u8]) -> Option<Vec<u8>> {
+    if clocks.len() == 0 || scheduler.len() == 0 { return None; }
+    let mut out = writer();
+    for i in 0usize..8 {
+        if i == 0 { put(&mut out,b"{\"x86_64\":["); }
+        else if i == 4 { put(&mut out,b"],\"aarch64\":["); }
+        else { put(&mut out,b","); }
+        let bytes = if i%4 == 3 { section(&scheduler,i)? } else { section(&clocks,i)? };
+        put(&mut out,b"\"");
+        hex_bytes(&mut out,&bytes,false);
+        put(&mut out,b"\"");
+    }
+    put(&mut out,b"]}");
+    finish(out)
+}

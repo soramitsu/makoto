@@ -9,7 +9,7 @@ receipts use `makoto-linear/4-field-slice/1` and the direct selector.
 ## Reproduction
 
 Use an immutable source copy, Rust 1.94.1 with the locked dependencies,
-Python 3.12 and Lean 4.30.0 with its matching `leanchecker`. Run from the
+jq and Lean 4.30.0 with its matching `leanchecker`. Run from the
 repository root on Apple ARM64. Use a fresh Cargo target per checkout.
 
 ```sh
@@ -24,7 +24,7 @@ lake env bash audit/NativeProof/check_modules.sh
 cd ../..
 audit=formal/lean/audit/NativeProof
 bash "$audit/lowering.sh" field_slice --mutations
-python3.12 -B "$audit/field_slice_receipt.py" --output "$CARGO_TARGET_DIR/field-audit"
+bash "$audit/field_slice_receipt.sh" --output "$CARGO_TARGET_DIR/field-audit"
 bash "$audit/evidence_read.sh" \
   --ofuda "$CARGO_TARGET_DIR/field-audit/locked/target/release/arith.ofuda"
 bash "$audit/evidence_wire.sh" --controls \
@@ -70,7 +70,7 @@ temporary storage.
 4. [The receipt proof](FieldSliceReceipt.lean) uses the typed reader,
    profile selector, canonical encoder, signed row packing and
    [the checker execution theorem](MixedReceipt.lean). The
-   [driver](field_slice_receipt.py) checks the exact pinned Copy
+   [driver](field_slice_receipt.sh) checks the exact pinned Copy
    inventory before using its statements. It compares the prepared
    claim, all sixteen hypotheses, binders, retained premise positions,
    signed matrices and host calls with the compiler's own replay

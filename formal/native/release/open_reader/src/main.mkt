@@ -1,0 +1,453 @@
+// Bind the signed public frame reader to the deployed CRC implementation.
+// A plan names exactly the source files, objects and SAT witnesses to replay.
+use std::bytes::copy;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::bytes::ends_with;
+use std::file_args::path_argument;
+use std::json::field;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_members::object;
+use std::json_order::sorted_ascii;
+use std::json_pointer::resolve;
+use std::json_value::encoded;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::member_offsets;
+use std::json_value::same_encoded;
+use std::sha256::hex;
+use std::source_text::replace_unique;
+use std::template::render_two;
+
+fn path(dir: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match std::path::join(&dir,&name) { Ok(p) => Some(p), Err(_) => None, }
+}
+
+fn read(dir: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let p = path(&dir,&name)?;
+    match std::file_snapshot::read(&p,134217728) { Ok(data) => Some(data), Err(_) => None, }
+}
+
+fn digest(p: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    match std::file_snapshot::digest(&p,1073741824) { Ok(s) => copy(&s.hash), Err(_) => None, }
+}
+
+fn receipt(dir: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let raw = read(&dir,&name)?;
+    sorted_ascii(&raw)
+}
+
+fn text(doc: &[u8], pointer: &[u8]) -> Option<Vec<u8>> uses alloc {
+    string(&doc,resolve(&doc,0,&pointer)?)
+}
+
+fn matches(doc: &[u8], pointer: &[u8], expected: &[u8]) -> Option<()> uses alloc {
+    let v = text(&doc,&pointer)?;
+    if !equal(&v,&expected) { return None; }
+    Some(())
+}
+
+fn same(doc: &[u8], key: &[u8], other: &[u8], target: &[u8]) -> Option<()> uses alloc {
+    if !same_encoded(&doc,resolve(&doc,0,&key)?,&other,resolve(&other,0,&target)?) { return None; }
+    Some(())
+}
+
+fn generation(name: &[u8]) -> bool {
+    starts_with(&name,b"proofs-") && find(&name,b"/",0) >= name.len() && find(&name,b"\x00",0) >= name.len()
+        && find(&name,b"\n",0) >= name.len() && find(&name,b"\r",0) >= name.len()
+}
+
+fn archive(frame: bool, parent: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let outer = receipt(&parent,&name)?;
+    let at = field(&outer,0,b"proof_directory");
+    let folder = if at >= outer.len() && !frame { copy(b".")? } else { string(&outer,at)? };
+    if !generation(&folder) && (frame || !equal(&folder,b".")) { return None; }
+    let dir = path(&parent,&folder)?;
+    let inner = if frame { receipt(&dir,b"frame-contracts.json")? } else { receipt(&dir,&name)? };
+    if frame {
+        let value = encoded(&outer,at)?;
+        let patched = std::json_edit::set_member(&inner,0,b"proof_directory",&value)?;
+        let updated = sorted_ascii(&patched)?;
+        if !equal(&updated,&outer) { return None; }
+    } else if !equal(&inner,&outer) { return None; }
+    Some(folder)
+}
+
+fn identity(frame: &[u8], work: &[u8], image: &[u8], source: &[u8], full: &[u8], obs: &[u8]) -> Option<()> uses alloc,fs {
+    matches(&full,b"/helper",b"Norito.Release.CrcFullRead.fromCall")?;
+    matches(&full,b"/every_return",b"Norito.Release.CrcFullRead.refines")?;
+    let baseline = path(&frame,b"inputs/image")?;
+    let original = digest(&baseline)?;
+    let actual = digest(&image)?;
+    let pkg = receipt(&work,b"packaging")?;
+    matches(&full,b"/image_sha256",&actual)?;
+    matches(&obs,b"/identity/image_sha256",&actual)?;
+    matches(&source,b"/image_sha256",&original)?;
+    matches(&full,b"/packaging/reference_image_sha256",&original)?;
+    same(&pkg,b"/uuid",&full,b"/packaging/uuid")?;
+    same(&source,b"/core",&obs,b"/identity/core")?;
+    same(&source,b"/ofuda",&obs,b"/identity/ofuda")?;
+    same(&source,b"/definitions",&obs,b"/identity/definitions")?;
+    same(&source,b"/source",&obs,b"/signed")?;
+    same(&full,b"/signed",&obs,b"/signed")?;
+    let helper = read(&work,b"helper")?;
+    let checksum = hex(&helper);
+    matches(&full,b"/helper_sha256",&checksum)?;
+    same(&obs,b"/call/callee",&obs,b"/helper")?;
+    if unsigned(&obs,resolve(&obs,0,b"/call/bl")?)? != 0x94001677 { return None; }
+    Some(())
+}
+
+fn prerequisite(source: &[u8], frame: &[u8], name: &[u8], key: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let raw = read(&frame,&name)?;
+    let checksum = hex(&raw);
+    matches(&source,&key,&checksum)?;
+    let doc = sorted_ascii(&raw)?;
+    same(&doc,b"/core",&source,b"/core")?;
+    same(&doc,b"/image_sha256",&source,b"/image_sha256")?;
+    same(&doc,b"/ofuda",&source,b"/ofuda")?;
+    Some(doc)
+}
+
+// A support module has separate source and object trees. Every other
+// module lives beside its Lean file in the selected frame generation.
+fn module_file(files: &mut Vec<u8>, name: &[u8], dir: &[u8], expected: &[u8], pin: &[u8]) -> Option<()> uses alloc,fs {
+    let support = equal(&name,b"audit.Norito.FramePadding");
+    let stem = if support { copy(b"audit/Norito/FramePadding")? } else { copy(&name)? };
+    let source = concat(&stem,b".lean")?;
+    let compiled = concat(&stem,b".olean")?;
+    let actual = if support { read(&pin,&source)? } else { read(&dir,&source)? };
+    if !equal(&expected,&actual) { return None; }
+    let checksum = hex(&actual);
+    let obj = path(&dir,&compiled)?;
+    let code = digest(&obj)?;
+    let id = render_two(b"{\"source_sha256\":\"@0@\",\"object_sha256\":\"@1@\"}",&checksum,&code)?;
+    let mut attrs: Vec<u8> = vec_new();
+    add(&mut attrs,b"identity",&id,false)?;
+    add(&mut attrs,b"folder",&dir,true)?;
+    let row = object(&attrs)?;
+    add(&mut files,&name,&row,false)
+}
+
+fn signed_file(files: &mut Vec<u8>, name: &[u8], dir: &[u8], expected: &[u8], header: &[u8], key: &[u8]) -> Option<()> uses alloc,fs {
+    let checksum = hex(&expected);
+    matches(&header,&key,&checksum)?;
+    module_file(&mut files,&name,&dir,&expected,b"")
+}
+
+fn stream_words(stream: &[u8], obs: &[u8], name: &[u8], key: &[u8]) -> Option<()> uses alloc {
+    let values = encoded(&obs,resolve(&obs,0,&key)?)?;
+    let words = std::json_text::spaced(&values)?;
+    let declaration = render_two(b"def @0@ : Array Nat := #@1@\n",&name,&words)?;
+    if find(&stream,&declaration,0) >= stream.len() { return None; }
+    Some(())
+}
+
+fn progress(files: &mut Vec<u8>, header: &[u8], here: &[u8], source: &[u8], work: &[u8], obs: &[u8]) -> Option<()> uses alloc,fs {
+    let bounds = path(&header,b"bounds")?;
+    let inner = path(&header,b"header")?;
+    let limits = receipt(&bounds,b"bounds.json")?;
+    let trace = receipt(&inner,b"streaming-header.json")?;
+    same(&limits,b"/image_sha256",&source,b"/image_sha256")?;
+    same(&trace,b"/image_sha256",&source,b"/image_sha256")?;
+    let control = read(&here,b"ControlBounds.lean.inc")?;
+    module_file(&mut files,b"ControlBounds",&bounds,&control,b"")?;
+    let transitive = read(&bounds,b"Transitive.lean")?;
+    let expected = read(&work,b"declarations")?;
+    let mut start = 0usize;
+    for i in 0usize..3usize {
+        let span = std::byte_fields::line(&expected,start)?;
+        if start >= span.next || span.next > expected.len() || find(&transitive,&expected[start..span.next],0) >= transitive.len() { return None; }
+        start = span.next;
+    }
+    if start != expected.len() { return None; }
+    signed_file(&mut files,b"Transitive",&bounds,&transitive,&limits,b"/transitive/source_sha256")?;
+    let stream = read(&inner,b"StreamingHeader.lean")?;
+    let fragment = read(&here,b"streaming_header.lean.inc")?;
+    if find(&stream,&fragment,0) >= stream.len() { return None; }
+    stream_words(&stream,&obs,b"wrapper",b"/headers/inspect_header/1")?;
+    stream_words(&stream,&obs,b"header",b"/headers/inspect_header_bounded/1")?;
+    stream_words(&stream,&obs,b"readWordCode",b"/headers/read_word/1")?;
+    signed_file(&mut files,b"StreamingHeader",&inner,&stream,&trace,b"/source_sha256")
+}
+
+fn reader(files: &mut Vec<u8>, frame: &[u8], work: &[u8], here: &[u8], opened: &[u8], native: &[u8]) -> Option<()> uses alloc,fs {
+    let root = path(&frame,b"frame-reader")?;
+    let observed = path(&root,b"observed")?;
+    let calls = path(&root,b"calls")?;
+    let linked = path(&frame,b"native-frame")?;
+    let post = read(&work,b"openPost")?;
+    let checksum = hex(&post);
+    matches(&opened,b"/open_post_sha256",&checksum)?;
+    let pattern = read(&here,b"frame_open_source.lean.inc")?;
+    let text = replace_unique(&pattern,b"SIGNED_POST",&post)?;
+    let output = read(&work,b"FrameOpenObserved")?;
+    let code = read(&work,b"FrameOpenCalls")?;
+    let link = read(&here,b"frame_open_link.lean.inc")?;
+    let memory = read(&here,b"frame_open_memory.lean.inc")?;
+    let crc = read(&here,b"frame_open_crc.lean.inc")?;
+    module_file(&mut files,b"FrameOpenObserved",&observed,&output,b"")?;
+    module_file(&mut files,b"FrameOpenCalls",&calls,&code,b"")?;
+    module_file(&mut files,b"FrameOpenSource",&root,&text,b"")?;
+    module_file(&mut files,b"FrameOpenLink",&root,&link,b"")?;
+    module_file(&mut files,b"FrameOpenMemory",&root,&memory,b"")?;
+    signed_file(&mut files,b"FrameOpenChecksum",&linked,&crc,&native,b"/modules/FrameOpenChecksum")?;
+    let obj = path(&linked,b"FrameOpenChecksum.olean")?;
+    let compiled = digest(&obj)?;
+    matches(&native,b"/module_sha256/FrameOpenChecksum",&compiled)
+}
+
+fn headers(files: &mut Vec<u8>, folder: &[u8], work: &[u8], here: &[u8], header: &[u8], obs: &[u8]) -> Option<()> uses alloc,fs {
+    let observed = read(&work,b"HeaderObserved")?;
+    let contracts = read(&work,b"HeaderContracts")?;
+    let template = read(&here,b"header_link.lean.inc")?;
+    let wrapper = encoded(&obs,resolve(&obs,0,b"/headers/inspect_header/0")?)?;
+    let pc = encoded(&obs,resolve(&obs,0,b"/headers/inspect_header_bounded/0")?)?;
+    let partly = replace_unique(&template,b"WRAPPER_PC",&wrapper)?;
+    let link = replace_unique(&partly,b"HEADER_PC",&pc)?;
+    signed_file(&mut files,b"HeaderObserved",&folder,&observed,&header,b"/projection_sha256")?;
+    signed_file(&mut files,b"HeaderLink",&folder,&link,&header,b"/source_native_join_sha256")?;
+    signed_file(&mut files,b"HeaderContracts",&folder,&contracts,&header,b"/generated_postconditions_sha256")
+}
+
+fn witness(out: &mut Vec<u8>, files: &[u8], name: &[u8], cnf: &[u8], lrat: &[u8]) -> Option<()> uses alloc,fs {
+    let row = field(&files,0,&name);
+    let root = string(&files,field(&files,row,b"folder"))?;
+    let problem = path(&root,b"problem.cnf")?;
+    let trace = path(&root,b"refutation.lrat")?;
+    let p = digest(&problem)?;
+    let q = digest(&trace)?;
+    if !equal(&cnf,&p) || !equal(&lrat,&q) { return None; }
+    let assertion = render_two(b"{\"cnf\":\"@0@\",\"lrat\":\"@1@\"}",&p,&q)?;
+    add(&mut out,&name,&assertion,false)
+}
+
+fn assertions(files: &[u8], opened: &[u8], header: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let mut out: Vec<u8> = vec_new();
+    let rows = member_offsets(&opened,field(&opened,0,b"modules"))?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = string(&opened,rows[i].key)?;
+        let at = rows[i].value;
+        let obj = field(&files,0,&name);
+        let id = field(&files,obj,b"identity");
+        if !same_encoded(&opened,field(&opened,at,b"source"),&files,field(&files,id,b"source_sha256")) { return None; }
+        let check = field(&opened,at,b"cnf");
+        if check < opened.len() {
+            let cnf = string(&opened,check)?;
+            let lrat = string(&opened,field(&opened,at,b"lrat"))?;
+            witness(&mut out,&files,&name,&cnf,&lrat)?;
+        }
+    }
+    let dimacs = text(&header,b"/dimacs_sha256")?;
+    let lrat = text(&header,b"/lrat_sha256")?;
+    witness(&mut out,&files,b"HeaderObserved",&dimacs,&lrat)?;
+    object(&out)
+}
+
+fn plan(frame: &[u8], work: &[u8], here: &[u8], pin: &[u8], image: &[u8], full: &[u8], obs: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let source = receipt(&frame,b"frame-contracts.json")?;
+    identity(&frame,&work,&image,&source,&full,&obs)?;
+    let opened = prerequisite(&source,&frame,b"frame-reader/open-frame-source.json",b"/receipts/opened")?;
+    let header = prerequisite(&source,&frame,b"header/header-source.json",b"/receipts/headers")?;
+    let native = prerequisite(&source,&frame,b"native-frame/frame-success-crc.json",b"/receipts/native_frame")?;
+    same(&opened,b"/signed_headers_sha256",&source,b"/receipts/headers")?;
+    same(&opened,b"/crc_caller_sha256",&source,b"/receipts/native_frame")?;
+    same(&opened,b"/theorem",&source,b"/entries/frame::open_frame")?;
+    matches(&opened,b"/theorem",b"Norito.Release.FrameOpen.physical")?;
+    same(&opened,b"/native",&obs,b"/native")?;
+    let mut out: Vec<u8> = vec_new();
+    reader(&mut out,&frame,&work,&here,&opened,&native)?;
+    let folder = path(&frame,b"header")?;
+    headers(&mut out,&folder,&work,&here,&header,&obs)?;
+    progress(&mut out,&folder,&here,&source,&work,&obs)?;
+    let support = path(&pin,b".lake/build/lib/lean")?;
+    let padding = read(&pin,b"audit/Norito/FramePadding.lean")?;
+    module_file(&mut out,b"audit.Norito.FramePadding",&support,&padding,&pin)?;
+    let files = object(&out)?;
+    let proofs = assertions(&files,&opened,&header)?;
+    render_two(b"{\"assertions\":@0@,\"files\":@1@}",&proofs,&files)
+}
+
+fn listed(out: &mut Vec<u8>, here: &[u8], name: &[u8]) -> Option<()> uses alloc,fs {
+    let p = path(&here,&name)?;
+    let hash = digest(&p)?;
+    add(&mut out,&name,&hash,true)
+}
+
+fn package(out: &mut Vec<u8>, here: &[u8], dir: &[u8]) -> Option<()> uses alloc,fs {
+    let manifest = path(&dir,b"Kamotsu.toml")?;
+    listed(&mut out,&here,&manifest)?;
+    let src = path(&dir,b"src")?;
+    let folder = path(&here,&src)?;
+    let names = std::file_tree::files(&folder,16384,64)?;
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        if ends_with(&names[i],b".mkt") {
+            let name = path(&src,&names[i])?;
+            listed(&mut out,&here,&name)?;
+        }
+    }
+    Some(())
+}
+
+fn sources(here: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let mut out: Vec<u8> = vec_new();
+    package(&mut out,&here,b"module_identity")?;
+    package(&mut out,&here,b"term_projection")?;
+    package(&mut out,&here,b"entry_archive")?;
+    package(&mut out,&here,b"progress_audit")?;
+    package(&mut out,&here,b"open_reader")?;
+    let folder = path(&here,b"term_projection")?;
+    let names = match std::directory::names(&folder,16384) { Ok(list) => list, Err(_) => { return None; }, };
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        if starts_with(&names[i],b"open_") && ends_with(&names[i],b".lean.inc") {
+            let name = path(b"term_projection",&names[i])?;
+            listed(&mut out,&here,&name)?;
+        }
+    }
+    let binding = path(&here,b"../core_binding.py")?;
+    let hash = digest(&binding)?;
+    add(&mut out,b"core_binding.py",&hash,true)?;
+    listed(&mut out,&here,b"module_identity/resolve.sh")?;
+    listed(&mut out,&here,b"acyclic_progress.py")?;
+    listed(&mut out,&here,b"checksum_domains.py")?;
+    listed(&mut out,&here,b"header_writer.py")?;
+    listed(&mut out,&here,b"frame_success_imports.py")?;
+    listed(&mut out,&here,b"frame_open_physical.sh")?;
+    listed(&mut out,&here,b"frame_open_physical.lean.inc")?;
+    object(&out)
+}
+
+fn closure(resolved: &[u8]) -> Option<()> uses alloc {
+    let modules = resolve(&resolved,0,b"/modules")?;
+    let bound = resolve(&resolved,0,b"/bound")?;
+    if field(&resolved,modules,b"CrcFullRead") >= resolved.len() || field(&resolved,modules,b"FrameOpenMemory") >= resolved.len()
+        || field(&resolved,modules,b"HeaderObserved") >= resolved.len() || field(&resolved,modules,b"FrameOpenCalls") >= resolved.len()
+        || field(&resolved,modules,b"CrcWideResult") >= resolved.len() || field(&resolved,modules,b"OpenPhysical") >= resolved.len()
+        || field(&resolved,modules,b"OpenRegisters") >= resolved.len() { return None; }
+    let rows = member_offsets(&resolved,modules)?;
+    let identities = std::json_object::index(&resolved,bound)?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = string(&resolved,rows[i].key)?;
+        if equal(&name,b"OpenPhysical") || equal(&name,b"OpenRegisters") { continue; }
+        let original = std::json_object::get(&identities,&name)?;
+        if !same_encoded(&resolved,rows[i].value,&resolved,original) { return None; }
+    }
+    Some(())
+}
+
+// Cross-check the two modules produced locally against the same files that
+// will be published. Imported modules are compared with the pre-replay set.
+fn produced(resolved: &[u8], stage: &[u8], here: &[u8], work: &[u8]) -> Option<()> uses alloc,fs {
+    let code = read(&stage,b"OpenPhysical.lean")?;
+    let expected = read(&here,b"frame_open_physical.lean.inc")?;
+    let projected = read(&work,b"OpenRegisters")?;
+    let registers = read(&stage,b"registers/OpenRegisters.lean")?;
+    if !equal(&code,&expected) || !equal(&registers,&projected) { return None; }
+    let source_hash = hex(&code);
+    let projection_hash = hex(&registers);
+    matches(&resolved,b"/modules/OpenPhysical/source_sha256",&source_hash)?;
+    matches(&resolved,b"/modules/OpenRegisters/source_sha256",&projection_hash)?;
+    matches(&resolved,b"/sat/source",&projection_hash)?;
+    let linked = path(&stage,b"OpenPhysical.olean")?;
+    let contract = path(&stage,b"registers/OpenRegisters.olean")?;
+    let cnf = path(&stage,b"registers/problem.cnf")?;
+    let lrat = path(&stage,b"registers/refutation.lrat")?;
+    let linked_hash = digest(&linked)?;
+    let contract_hash = digest(&contract)?;
+    let problem_hash = digest(&cnf)?;
+    let trace_hash = digest(&lrat)?;
+    matches(&resolved,b"/modules/OpenPhysical/object_sha256",&linked_hash)?;
+    matches(&resolved,b"/modules/OpenRegisters/object_sha256",&contract_hash)?;
+    matches(&resolved,b"/sat/cnf",&problem_hash)?;
+    matches(&resolved,b"/sat/lrat",&trace_hash)
+}
+
+fn report(here: &[u8], work: &[u8], expected: &[u8], stage: &[u8], obs: &[u8], full: &[u8]) -> Option<Vec<u8>> uses alloc,fs,env {
+    let name = std::path::file_name(&stage)?;
+    let plan = receipt(&work,b"plan")?;
+    if !equal(&plan,&expected) || !generation(&name) { return None; }
+    let resolved = receipt(&work,b"resolved")?;
+    closure(&resolved)?;
+    produced(&resolved,&stage,&here,&work)?;
+    let src = sources(&here)?;
+    let files = encoded(&plan,field(&plan,0,b"files"))?;
+    let names = std::json_members::sorted_keys(&files)?;
+    let checks = encoded(&plan,field(&plan,0,b"assertions"))?;
+    let sat = encoded(&resolved,field(&resolved,0,b"sat"))?;
+    let proofs = std::json_edit::set_member(&checks,0,b"OpenRegisters",&sat)?;
+    let top = path_argument(8)?;
+    let frame_id = digest(&top)?;
+    let crc = path_argument(7)?;
+    let crc_id = digest(&crc)?;
+    let mut out: Vec<u8> = vec_new();
+    add(&mut out,b"proof_directory",&name,true)?;
+    add(&mut out,b"entry",b"frame::open_frame",true)?;
+    add(&mut out,b"theorem",b"Norito.Release.OpenPhysical.returned",true)?;
+    add(&mut out,b"existence",b"Norito.Release.OpenPhysical.terminates",true)?;
+    add(&mut out,b"registers",b"Norito.Release.OpenPhysical.registers",true)?;
+    add_value(&mut out,b"signed",&obs,field(&obs,0,b"signed"))?;
+    add_value(&mut out,b"image_sha256",&full,field(&full,0,b"image_sha256"))?;
+    add_value(&mut out,b"reference_image_sha256",&full,resolve(&full,0,b"/packaging/reference_image_sha256")?)?;
+    add_value(&mut out,b"helper_sha256",&full,field(&full,0,b"helper_sha256"))?;
+    add_value(&mut out,b"crc_table_sha256",&full,field(&full,0,b"crc_table_sha256"))?;
+    add(&mut out,b"frame_receipt_sha256",&frame_id,true)?;
+    add(&mut out,b"full_crc_receipt_sha256",&crc_id,true)?;
+    add(&mut out,b"verifier_sources",&src,false)?;
+    add_value(&mut out,b"call",&obs,field(&obs,0,b"call"))?;
+    add_value(&mut out,b"stack_bytes",&obs,field(&obs,0,b"stack_bytes"))?;
+    add_value(&mut out,b"native",&obs,field(&obs,0,b"native"))?;
+    add_value(&mut out,b"compiled_modules",&resolved,field(&resolved,0,b"modules"))?;
+    add(&mut out,b"recompiled_reader",&names,false)?;
+    add(&mut out,b"assertions",&proofs,false)?;
+    add_value(&mut out,b"mutation_controls",&obs,field(&obs,0,b"mutation_controls"))?;
+    add(&mut out,b"domain",b"Valid initialized immutable nonwrapping slice descriptors, disjoint 24-byte result, mapped private stack, normal Darwin ARM64 execution. Caller and bounded-header private scratch is abstracted. For any scratch contents the CRC reads the original input and every return gives the signed Option.",true)?;
+    let doc = object(&out)?;
+    let pretty = std::json_text::indented(&doc,2)?;
+    concat(&pretty,b"\n")
+}
+
+fn end(idx: usize) -> bool uses env {
+    let mut extra = [0u8;1];
+    let n = os_arg(idx,&mut extra);
+    n == -2
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"archive") && end(5) {
+        let kind = path_argument(2)?;
+        let dir = path_argument(3)?;
+        let name = path_argument(4)?;
+        if !equal(&kind,b"frame") && !equal(&kind,b"crc") { return None; }
+        return archive(equal(&kind,b"frame"),&dir,&name);
+    }
+    let work = path_argument(2)?;
+    let frame = path_argument(3)?;
+    let here = path_argument(4)?;
+    let pin = path_argument(5)?;
+    let image = path_argument(6)?;
+    let raw = std::file_args::read_argument(7,134217728)?;
+    let full = sorted_ascii(&raw)?;
+    let obs = receipt(&work,b"observations")?;
+    let expected = plan(&frame,&work,&here,&pin,&image,&full,&obs)?;
+    if equal(&mode,b"plan") && end(8) { return Some(expected); }
+    if equal(&mode,b"report") && end(10) {
+        let stage = path_argument(9)?;
+        return report(&here,&work,&expected,&stage,&obs,&full);
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(bytes) => { print_bytes(&bytes); 0 },
+        None => { eprint_bytes(b"frame reader: different source, machine inputs, reader module or replay evidence\n"); 1 },
+    }
+}

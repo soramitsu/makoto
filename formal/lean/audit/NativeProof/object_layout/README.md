@@ -34,8 +34,8 @@ From `formal/lean` with a Kamotsu built from this checkout, run
 ```sh
 a=audit/NativeProof
 bash "$a/object_layout/test.sh"
-python3 -B "$a/local_c_preservation.py" --history history
-python3 -B "$a/local_c_preservation.py" --history history --sanitize --reverse --reuse
+bash "$a/local_c_preservation.sh" --history history
+bash "$a/local_c_preservation.sh" --history history --sanitize --reverse --reuse
 ```
 
 The first command checks a small declaration fixture and the exact

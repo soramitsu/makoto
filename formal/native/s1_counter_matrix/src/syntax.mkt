@@ -1,0 +1,468 @@
+// Read only the original statement. This parser does not consult an
+// inventory's tree, translations, row data, weights or selectors.
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::bytes::ends_with;
+use std::bytes::find;
+use std::byte_fields::digit_run;
+use std::byte_fields::identifier;
+use std::byte_fields::line;
+use std::byte_pool::Pool;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+
+struct Env {
+    names: Pool,
+    types: Vec<Ty>,
+    local: Vec<usize>,
+}
+
+fn initial(c: u8) -> bool {
+    (65 <= c && c <= 90) || (97 <= c && c <= 122) || c == 95
+}
+
+fn carrier(word: &[u8]) -> Option<Ty> {
+    if equal(&word,b"Int") { return Some(Ty::Int); }
+    if equal(&word,b"Bool") { return Some(Ty::Bool); }
+    if equal(&word,b"List Int") { return Some(Ty::Integers); }
+    if equal(&word,b"MakotoPkg.m_main.T_Pair") { return Some(Ty::Pair); }
+    if equal(&word,b"List MakotoPkg.m_main.T_Pair") { return Some(Ty::Pairs); }
+    None
+}
+
+fn binders(text: &[u8]) -> Option<Env> uses alloc {
+    if !starts_with(&text,b"∀ (") || !ends_with(&text,b"),") { return None; }
+    let mut env = Env { names:std::byte_pool::pool(), types:vec_new(), local:vec_new() };
+    let mut pos = 3usize;
+    while pos < text.len() decreases text.len()-pos {
+        if text.len()-pos == 1 && text[pos] == 44 { return Some(env); }
+        if text.len()-pos < 2 || !starts_with(&text[pos..text.len()],b" (") { return None; }
+        let key = identifier(&text,pos+2)?;
+        if key.start != pos+2 || key.start >= key.end || key.end > text.len() || !initial(text[key.start]) ||
+            text.len()-key.end < 4 ||
+            !starts_with(&text[key.end..text.len()],b" : ") { return None; }
+        if std::byte_fields::contains_word(b"true false decide with",&text[key.start..key.end]) { return None; }
+        let n = intern(&mut env.names,&text[key.start..key.end]);
+        if n? != env.types.len() { return None; }
+        let start = key.end+3;
+        let stop = find(&text,b")",start);
+        if stop <= start || stop >= text.len() || stop <= pos { return None; }
+        let ty = carrier(&text[start..stop])?;
+        let room = vec_try_reserve(&mut env.types,1);
+        if !room { return None; }
+        vec_push(&mut env.types,ty);
+        pos = stop+1;
+    }
+    None
+}
+
+struct Reader {
+    tokens: Vec<Vec<u8>>,
+    pos: usize,
+}
+
+fn token(text: &[u8]) -> Option<usize> {
+    if text.len() == 0 { return None; }
+    if starts_with(&text,b":=") { return Some(2); }
+    let n = if starts_with(&text,b"Makoto.Seq.len") || starts_with(&text,b"Makoto.Seq.get") { 14usize }
+        else if starts_with(&text,b"Makoto.Seq.update") { 17usize }
+        else if starts_with(&text,b"Makoto.V2.list_slice") { 20usize }
+        else { 0usize };
+    if n > 0 {
+        if n < text.len() && (initial(text[n]) || (48 <= text[n] && text[n] <= 57)) { return None; }
+        return Some(n);
+    }
+    if initial(text[0]) {
+        let name = identifier(&text,0)?;
+        return Some(name.end);
+    }
+    match digit_run(&text,0,10) { Some(s) => { return Some(s.end); }, None => {}, }
+    if text[0] < 128 { return Some(1); }
+    if text[0] < 224 { return Some(2); }
+    if text[0] < 240 { return Some(3); }
+    Some(4)
+}
+
+fn tokenize(text: &[u8]) -> Option<Reader> uses alloc {
+    let mut pos = 0usize;
+    let mut tokens: Vec<Vec<u8>> = vec_new();
+    while pos < text.len() decreases text.len()-pos {
+        let n = token(&text[pos..text.len()])?;
+        if n == 0 || n > text.len()-pos { return None; }
+        let c = text[pos];
+        let mut skip = (c >= 9 && c <= 13) || (c >= 28 && c <= 32);
+        if c >= 128 {
+            let codes = std::utf8::scalars(&text[pos..pos+n])?;
+            if codes.len() != 1 { return None; }
+            skip = std::unicode::whitespace(codes[0]);
+        }
+        if !skip {
+            let value = copy(&text[pos..pos+n])?;
+            let room = vec_try_reserve(&mut tokens,1);
+            if !room { return None; }
+            vec_push(&mut tokens,value);
+        }
+        pos += n;
+    }
+    Some(Reader { tokens:tokens, pos:0 })
+}
+
+fn next(r: &Reader, target: &[u8]) -> bool {
+    r.pos < r.tokens.len() && equal(&r.tokens[r.pos],&target)
+}
+
+fn eat(r: &mut Reader, target: &[u8]) -> Option<()> {
+    if r.pos >= r.tokens.len() || !next(&r,&target) { return None; }
+    r.pos += 1;
+    Some(())
+}
+
+fn take(r: &mut Reader) -> Option<Vec<u8>> uses alloc {
+    if r.pos >= r.tokens.len() { return None; }
+    let word = copy(&r.tokens[r.pos])?;
+    r.pos += 1;
+    Some(word)
+}
+
+fn add(t: &mut Tree, op: Op, ty: Ty, a: usize, b: usize, c: usize) -> Option<usize> uses alloc {
+    let node = Node { op:op, ty:ty, a:a, b:b, c:c };
+    for i in 0usize..t.nodes.len() {
+        if i >= t.nodes.len() { return None; }
+        if t.nodes[i] == node { return Some(i); }
+    }
+    let n = t.nodes.len();
+    let room = vec_try_reserve(&mut t.nodes,1);
+    if !room { return None; }
+    vec_push(&mut t.nodes,node);
+    Some(n)
+}
+
+fn literal(t: &mut Tree, value: BigInt) -> Option<usize> uses alloc {
+    for i in 0usize..t.numbers.len() {
+        if i >= t.numbers.len() { return None; }
+        if t.numbers[i] == value { return add(&mut t,Op::Int,Ty::Int,i,0,0); }
+    }
+    let n = t.numbers.len();
+    let room = vec_try_reserve(&mut t.numbers,1);
+    if !room { return None; }
+    vec_push(&mut t.numbers,value);
+    add(&mut t,Op::Int,Ty::Int,n,0,0)
+}
+
+fn variable(t: &mut Tree, env: &Env, name: &[u8]) -> Option<usize> uses alloc {
+    let n = locate(&env.names,&name)?;
+    if n < env.types.len() { return add(&mut t,Op::Var,env.types[n],n,0,0); }
+    for i in 0usize..env.local.len() {
+        if i >= env.local.len() { return None; }
+        if env.local[i] == n { return add(&mut t,Op::Var,Ty::Int,n,0,0); }
+    }
+    None
+}
+
+fn field(t: &mut Tree, a: usize, name: &[u8], value: Option<usize>) -> Option<usize> uses alloc {
+    let slot = if equal(&name,b"f_left") { 0usize } else if equal(&name,b"f_right") { 1usize }
+        else if equal(&name,b"f_flag") { 2usize } else if equal(&name,b"f_bytes") { 3usize }
+        else { return None; };
+    let record = if slot < 2 { Ty::Pair } else { Ty::Cell };
+    let element = if slot < 2 { Ty::Cell } else if slot == 2 { Ty::Int } else { Ty::Integers };
+    if a >= t.nodes.len() || t.nodes[a].ty != record { return None; }
+    match value {
+        None => add(&mut t,Op::Field,element,a,slot,0),
+        Some(c) => {
+            if c >= t.nodes.len() || t.nodes[c].ty != element { return None; }
+            add(&mut t,Op::With,record,a,slot,c)
+        },
+    }
+}
+
+fn binary(t: &mut Tree, op: Op, a: usize, b: usize) -> Option<usize> uses alloc {
+    if a >= t.nodes.len() || b >= t.nodes.len() || t.nodes[a].ty != t.nodes[b].ty { return None; }
+    let ty = t.nodes[a].ty;
+    if op == Op::Eq || op == Op::Ne {
+        if ty == Ty::Prop { return None; }
+    } else if op == Op::And || op == Op::Or || op == Op::Implies {
+        if ty != Ty::Prop { return None; }
+    } else if ty != Ty::Int { return None; }
+    let output = if op == Op::Plus || op == Op::Minus { Ty::Int } else { Ty::Prop };
+    add(&mut t,op,output,a,b,0)
+}
+
+fn infix(word: &[u8]) -> Option<Op> {
+    if equal(&word,b"+") { return Some(Op::Plus); }
+    if equal(&word,b"-") { return Some(Op::Minus); }
+    if equal(&word,b"=") { return Some(Op::Eq); }
+    if equal(&word,b"≠") { return Some(Op::Ne); }
+    if equal(&word,b"≤") { return Some(Op::Le); }
+    if equal(&word,b"<") { return Some(Op::Lt); }
+    if equal(&word,b">") { return Some(Op::Gt); }
+    if equal(&word,b"∧") { return Some(Op::And); }
+    if equal(&word,b"∨") { return Some(Op::Or); }
+    if equal(&word,b"→") { return Some(Op::Implies); }
+    None
+}
+
+fn introduce(env: &mut Env, name: &[u8]) -> Option<usize> uses alloc {
+    if name.len() < 2 || name[0] != 119 { return None; }
+    let digits = digit_run(&name,1,10)?;
+    if digits.end != name.len() { return None; }
+    let key = intern(&mut env.names,&name);
+    let n = key?;
+    if n < env.types.len() { return None; }
+    for i in 0usize..env.local.len() {
+        if i >= env.local.len() || env.local[i] == n { return None; }
+    }
+    let room = vec_try_reserve(&mut env.local,1);
+    if !room { return None; }
+    vec_push(&mut env.local,n);
+    Some(n)
+}
+
+fn application(t: &mut Tree, name: &[u8], a: usize, b: usize, c: usize) -> Option<usize> uses alloc {
+    if a >= t.nodes.len() { return None; }
+    let ty = t.nodes[a].ty;
+    if equal(&name,b"decide") {
+        if ty != Ty::Prop { return None; }
+        return add(&mut t,Op::Decide,Ty::Bool,a,0,0);
+    }
+    let elem = if ty == Ty::Integers { Ty::Int } else if ty == Ty::Pairs { Ty::Pair }
+        else { return None; };
+    if equal(&name,b"Makoto.Seq.len") { return add(&mut t,Op::Length,Ty::Int,a,0,0); }
+    if b >= t.nodes.len() || t.nodes[b].ty != Ty::Int { return None; }
+    if equal(&name,b"Makoto.Seq.get") { return add(&mut t,Op::Get,elem,a,b,0); }
+    let op = if equal(&name,b"Makoto.Seq.update") { Op::Update } else { Op::Slice };
+    let want = if op == Op::Update { elem } else { Ty::Int };
+    if c >= t.nodes.len() || t.nodes[c].ty != want { return None; }
+    add(&mut t,op,ty,a,b,c)
+}
+
+// An argument is atomic. Only an enclosing expression may consume
+// an infix operator or introduce a scoped integer quantifier.
+fn expr(r: &mut Reader, t: &mut Tree, env: &mut Env, atom: bool, depth: usize)
+    -> Option<usize> uses alloc decreases depth {
+    if depth == 0 { return None; }
+    let word = take(&mut r)?;
+    if !atom && equal(&word,b"∀") {
+        let name = take(&mut r)?;
+        let n = introduce(&mut env,&name)?;
+        eat(&mut r,b":")?;
+        eat(&mut r,b"Int")?;
+        eat(&mut r,b",")?;
+        let body = expr(&mut r,&mut t,&mut env,false,depth-1)?;
+        if body >= t.nodes.len() || t.nodes[body].ty != Ty::Prop || env.local.len() == 0 { return None; }
+        let last = env.local.len()-1;
+        let end = vec_remove(&mut env.local,last);
+        if end != n { return None; }
+        return add(&mut t,Op::All,Ty::Prop,n,body,0);
+    }
+    let mut at = 0usize;
+    if equal(&word,b"(") {
+        if r.pos >= r.tokens.len() { return None; }
+        let numeric = match digit_run(&r.tokens[r.pos],0,10) { Some(_) => true, None => false, };
+        if numeric {
+            let digits = take(&mut r)?;
+            let n = std::signed_decimal::parse_integer(&digits)?;
+            eat(&mut r,b":")?;
+            eat(&mut r,b"Int")?;
+            at = literal(&mut t,n)?;
+        } else {
+            at = expr(&mut r,&mut t,&mut env,false,depth-1)?;
+        }
+        eat(&mut r,b")")?;
+    } else if equal(&word,b"{") {
+        let record = expr(&mut r,&mut t,&mut env,true,depth-1)?;
+        eat(&mut r,b"with")?;
+        let name = take(&mut r)?;
+        eat(&mut r,b":=")?;
+        let value = expr(&mut r,&mut t,&mut env,false,depth-1)?;
+        eat(&mut r,b"}")?;
+        at = field(&mut t,record,&name,Some(value))?;
+    } else if starts_with(&word,b"Makoto.") || equal(&word,b"decide") {
+        let a = expr(&mut r,&mut t,&mut env,true,depth-1)?;
+        let many = equal(&word,b"Makoto.Seq.update") || equal(&word,b"Makoto.V2.list_slice");
+        let b = if many || equal(&word,b"Makoto.Seq.get") {
+            expr(&mut r,&mut t,&mut env,true,depth-1)?
+        } else { 0usize };
+        let c = if many { expr(&mut r,&mut t,&mut env,true,depth-1)? } else { 0usize };
+        at = application(&mut t,&word,a,b,c)?;
+    } else if equal(&word,b"true") || equal(&word,b"false") {
+        let value = if equal(&word,b"true") { 1usize } else { 0usize };
+        at = add(&mut t,Op::Bool,Ty::Bool,value,0,0)?;
+    } else {
+        at = variable(&mut t,&env,&word)?;
+    }
+    let mut left = r.tokens.len();
+    while next(&r,b".") decreases left {
+        if left == 0 { return None; }
+        left -= 1;
+        eat(&mut r,b".")?;
+        let name = take(&mut r)?;
+        at = field(&mut t,at,&name,None)?;
+    }
+    if !atom && r.pos < r.tokens.len() {
+        match infix(&r.tokens[r.pos]) {
+            Some(op) => {
+                if r.pos >= r.tokens.len() { return None; }
+                r.pos += 1;
+                let rhs = expr(&mut r,&mut t,&mut env,true,depth-1)?;
+                return binary(&mut t,op,at,rhs);
+            },
+            None => {},
+        }
+    }
+    Some(at)
+}
+
+fn proposition(t: &mut Tree, env: &mut Env, text: &[u8]) -> Option<usize> uses alloc {
+    let mut r = tokenize(&text)?;
+    let at = expr(&mut r,&mut t,&mut env,false,256)?;
+    if r.pos != r.tokens.len() || at >= t.nodes.len() || t.nodes[at].ty != Ty::Prop { return None; }
+    Some(at)
+}
+
+pub fn parse(text: &[u8]) -> Option<Tree> {
+    let first = line(&text,0)?;
+    if first.end > text.len() || first.next >= text.len() { return None; }
+    let mut env = binders(&text[0..first.end])?;
+    let mut t = Tree { binders:env.types.len(), numbers:vec_new(), nodes:vec_new(),
+                       hypotheses:vec_new(), claim:0, prepared:false };
+    let mut pos = first.next;
+    while pos < text.len() decreases text.len()-pos {
+        let s = line(&text,pos)?;
+        if s.end < pos || s.end > text.len() || s.next <= pos || s.next > text.len() { return None; }
+        if s.next == text.len() {
+            let k = proposition(&mut t,&mut env,&text[pos..s.end])?;
+            t.claim = k;
+            if t.binders == 0 || t.claim >= t.nodes.len() { return None; }
+            return Some(t);
+        }
+        if s.end-pos < 14 || !starts_with(&text[pos..s.end],b"  (h") ||
+            !ends_with(&text[pos..s.end],b") →") { return None; }
+        let d = digit_run(&text,pos+4,10)?;
+        if d.end < pos+4 || d.end > s.end-8 || !starts_with(&text[d.end..s.end],b" : ") { return None; }
+        let index = std::decimal::canonical_u64(&text[pos+4..d.end])?;
+        if index == 0 || index-1 != t.hypotheses.len() as u64 { return None; }
+        let k = proposition(&mut t,&mut env,&text[d.end+3..s.end-5])?;
+        let room = vec_try_reserve(&mut t.hypotheses,1);
+        if !room { return None; }
+        vec_push(&mut t.hypotheses,k);
+        pos = s.next;
+    }
+    None
+}
+
+// Only positive conjuncts are available for length and alias proofs.
+fn facts(nodes: &[Node], at: usize, out: &mut Vec<usize>, depth: usize) -> Option<()> uses alloc decreases depth {
+    if depth == 0 || at >= nodes.len() { return None; }
+    let f = nodes[at];
+    if f.op == Op::And {
+        facts(&nodes,f.a,&mut out,depth-1)?;
+        facts(&nodes,f.b,&mut out,depth-1)?;
+    } else if f.op == Op::Eq {
+        let room = vec_try_reserve(&mut out,1);
+        if !room { return None; }
+        vec_push(&mut out,at);
+    }
+    Some(())
+}
+
+fn alias(t: &mut Tree, eqs: &[usize], seq: usize) -> Option<usize> uses alloc {
+    let mut fields: Vec<usize> = vec_new();
+    let mut root = seq;
+    while root < t.nodes.len() && t.nodes[root].op == Op::Field decreases root {
+        let node = t.nodes[root];
+        if node.a >= root { return None; }
+        let room = vec_try_reserve(&mut fields,1);
+        if !room { return None; }
+        vec_push(&mut fields,root);
+        root = node.a;
+    }
+    if fields.len() == 0 || root >= t.nodes.len() || t.nodes[root].op != Op::Var { return None; }
+    for i in 0usize..eqs.len() {
+        if i >= eqs.len() || eqs[i] >= t.nodes.len() { return None; }
+        let f = t.nodes[eqs[i]];
+        if f.a == root && f.b < t.nodes.len() && t.nodes[f.b].op == Op::Var {
+            let mut key = f.b;
+            let mut left = fields.len();
+            while left > 0 decreases left {
+                left -= 1;
+                if left >= fields.len() || fields[left] >= t.nodes.len() { return None; }
+                let projection = t.nodes[fields[left]];
+                key = add(&mut t,Op::Field,projection.ty,key,projection.b,0)?;
+            }
+            return Some(key);
+        }
+    }
+    None
+}
+
+fn length(t: &mut Tree, seq: usize, substitute: bool) -> Option<usize> uses alloc {
+    let mut eqs: Vec<usize> = vec_new();
+    for i in 0usize..t.hypotheses.len() {
+        if i >= t.hypotheses.len() { return None; }
+        facts(&t.nodes,t.hypotheses[i],&mut eqs,256)?;
+    }
+    let key = if substitute { alias(&mut t,&eqs,seq)? } else { seq };
+    for i in 0usize..eqs.len() {
+        if i >= eqs.len() || eqs[i] >= t.nodes.len() { return None; }
+        let f = t.nodes[eqs[i]];
+        if f.a >= t.nodes.len() || f.b >= t.nodes.len() { return None; }
+        let lhs = t.nodes[f.a];
+        if lhs.op == Op::Length && lhs.a == key && t.nodes[f.b].op == Op::Int { return Some(f.b); }
+    }
+    None
+}
+
+fn number(t: &Tree, at: usize) -> Option<BigInt> {
+    if at >= t.nodes.len() || t.nodes[at].op != Op::Int || t.nodes[at].a >= t.numbers.len() { return None; }
+    Some(t.numbers[t.nodes[at].a])
+}
+
+fn bound(t: &mut Tree, goal: Node, substitute: bool) -> Option<Vec<u8>> uses alloc {
+    if goal.op != Op::Lt && goal.op != Op::Le { return None; }
+    if goal.b >= t.nodes.len() || t.nodes[goal.b].op != Op::Length { return None; }
+    let seq = t.nodes[goal.b].a;
+    let idx = number(&t,goal.a)?;
+    let at = length(&mut t,seq,substitute)?;
+    let size = number(&t,at)?;
+    let strict = goal.op == Op::Lt;
+    if idx > size || (strict && idx == size) { return None; }
+    let mut out = copy(b"[")?;
+    let a = std::signed_decimal::format_integer(idx)?;
+    let b = std::signed_decimal::format_integer(size)?;
+    let first = std::bytes::append(&mut out,&a);
+    let second = std::bytes::append(&mut out,b",");
+    let third = std::bytes::append(&mut out,&b);
+    let last = if strict { std::bytes::append(&mut out,b",true]") } else { std::bytes::append(&mut out,b",false]") };
+    if !first || !second || !third || !last { return None; }
+    Some(out)
+}
+
+pub fn prepare(t: &mut Tree, selector: &[u8]) -> Option<Vec<u8>> {
+    if t.claim >= t.nodes.len() { return None; }
+    let goal = t.nodes[t.claim];
+    let substitute = equal(&selector,b"congruence");
+    if substitute || equal(&selector,b"bounds") {
+        let proof_bytes = bound(&mut t,goal,substitute)?;
+        if t.claim >= t.nodes.len() { return None; }
+        return Some(proof_bytes);
+    }
+    if !equal(&selector,b"direct") { return None; }
+    if goal.op == Op::Gt && goal.a < t.nodes.len() && goal.b < t.nodes.len() {
+        let lhs = t.nodes[goal.a];
+        if lhs.op == Op::Length && lhs.a < t.nodes.len() && t.nodes[lhs.a].op == Op::Slice &&
+            t.nodes[goal.b].op == Op::Int && number(&t,goal.b)? == 0 {
+            let slice = t.nodes[lhs.a];
+            let limit = length(&mut t,slice.a,false)?;
+            let low = binary(&mut t,Op::Le,goal.b,slice.b)?;
+            let order = binary(&mut t,Op::Lt,slice.b,slice.c)?;
+            let high = binary(&mut t,Op::Le,slice.c,limit)?;
+            let tail = binary(&mut t,Op::And,order,high)?;
+            let prepared = binary(&mut t,Op::And,low,tail)?;
+            t.claim = prepared;
+            t.prepared = true;
+        }
+    }
+    if t.claim >= t.nodes.len() { return None; }
+    Some(vec_new())
+}

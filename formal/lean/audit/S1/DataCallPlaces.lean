@@ -25,7 +25,7 @@ def suits (shared : Bool) (a t : Ty) : Bool :=
 /-- One argument. Loans are judged in the state `pre` before the call. An
     exclusive loan leaves a hole in the running state `st`. A loan to a slice
     is one of elements. -/
-def lendAt (st : St) (k : Nat) (m : ParamMode) (t : Ty) : Arg → Option (List (Nat × Place × Ty) × St)
+def lendAtWith (constants : Bool) (st : St) (k : Nat) (m : ParamMode) (t : Ty) : Arg → Option (List (Nat × Place × Ty) × St)
   | .Value o => do
     let (a,u) ← operand p f st o
     guard (m = .Value ∧ a = t)
@@ -34,20 +34,28 @@ def lendAt (st : St) (k : Nat) (m : ParamMode) (t : Ty) : Arg → Option (List (
     let a ← spot p f pre q
     guard (m = .Ref ∧ pre.ready q ∧ suits p true a t)
     return ([],st)
+  | .Const i => do
+    guard (constants ∧ m = .Ref ∧ t = .Slice (.Int .U8))
+    let _ ← Constant.bytes p i
+    return ([],st)
   | .Mut q => do
     let a ← spot p f pre q
     guard (m = .RefMut ∧ writable f q.localId ∧ pre.ready q ∧ suits p false a t)
     return ([(k,q,t)],← st.gap q (sliced p t) (plain p a || !sliced p t))
   | _ => none
 
-def lendMany : St → Nat → List Param → List Arg → Option (List (Nat × Place × Ty) × St)
+abbrev lendAt := lendAtWith p f pre false
+
+def lendManyWith (constants : Bool) : St → Nat → List Param → List Arg → Option (List (Nat × Place × Ty) × St)
   | st,_,[],[] => some ([],st)
   | st,k,q::qs,a::as => do
     let d ← h.locals[k]?
-    let (x,u) ← lendAt p f pre st k q.mode d.ty a
-    let (xs,w) ← lendMany u (k+1) qs as
+    let (x,u) ← lendAtWith p f pre constants st k q.mode d.ty a
+    let (xs,w) ← lendManyWith constants u (k+1) qs as
     return (x++xs,w)
   | _,_,_,_ => none
+
+abbrev lendMany := lendManyWith p f h pre false
 
 /-- Every lent place receives a complete value of the type of its parameter. -/
 def refill : List (Nat × Place × Ty) → St → Option St
@@ -57,12 +65,15 @@ def refill : List (Nat × Place × Ty) → St → Option St
     refill r (← st.fill q (plain p t && plain p a) (sliced p t))
 
 /-- Checked places of any mode. -/
-def places : Rule := fun p f st g args => do
+def placesWith (constants : Bool) : Rule := fun p f st g args => do
   guard (settled args)
-  let (xs,u) ← lendMany p f g st st 0 g.params args
+  let (xs,u) ← lendManyWith p f g st constants st 0 g.params args
   refill p f st xs u
 
-variable {p f h pre} {st u w : St} {s t : Store} {k l root : Nat} {qs : List Param} {as : List Arg} {a : Arg}
+/-- The original checker does not admit constant arguments. -/
+abbrev places : Rule := placesWith false
+
+variable {constants : Bool} {p f h pre} {st u w : St} {s t : Store} {k l root : Nat} {qs : List Param} {as : List Arg} {a : Arg}
 variable {ty e : Ty} {o : Operand} {v x y new : Value} {m : ParamMode} {xs : List (Nat × Place × Ty)} {q r : Place}
 variable {pi rho path : List Nat} {z : Zone} {n : Option Nat} {S : Nat → Nat}
 
@@ -485,37 +496,43 @@ theorem operandFrame {e : Bool} (ok : readOperand s o = some (v,t)) (shown : ∀
 
 /-- What one argument gives to the callee. The holes of `u` are those of `st`
     and the place that the argument has for itself. -/
-theorem lentPlace (models : Models p f st s) (ok : lendAt p f pre st k m ty a = some (xs,u))
+theorem lentPlace (models : Models p f st s) (ok : lendAtWith p f pre constants st k m ty a = some (xs,u))
     (shown : ∀ x ∈ tasks (sliced p ty) a, Shown b s x)
     (types : ∀ q t a', spot p f pre q = some a' → Suits p a' t → pre.ready q = true → Has p false t (glance b q (sliced p t))) :
     ∃ v looks back t, pass p (sliced p ty) s k m a = some (v,looks,back,t) ∧ Models p f u t ∧ Has p false ty v ∧
       looks.map (·.1) = (if m = .Ref then [k] else []) ∧ back.map (·.1) = (if m = .RefMut then [k] else []) ∧
       back = xs.map (fun x => (x.1,some x.2.1)) ∧ Frame b (tasks (sliced p ty) a) s t ∧
-      (∀ j loan, (j,loan) ∈ looks → ∃ q, loan = some q ∧ j = k ∧ (q,false,sliced p ty) ∈ tasks (sliced p ty) a ∧
+      (∀ j q, (j,some q) ∈ looks → j = k ∧ (q,false,sliced p ty) ∈ tasks (sliced p ty) a ∧
         Sees t q (sliced p ty) (zone b q (sliced p ty)) v) ∧
       (∀ j q t', (j,q,t') ∈ xs → t' = ty ∧ j = k ∧ (q,true,sliced p ty) ∈ tasks (sliced p ty) a ∧
         (∃ a', spot p f pre q = some a' ∧ Suits p a' ty) ∧
         Sees t q (sliced p ty) (zone b q (sliced p ty)) (blank q (sliced p ty) v)) := by
   cases a with
   | Value o =>
-    simp only [lendAt,Option.bind_eq_bind,Option.bind_eq_some_iff,Static.guarded,Option.pure_def,Option.some.injEq,
+    simp only [lendAtWith,Option.bind_eq_bind,Option.bind_eq_some_iff,Static.guarded,Option.pure_def,Option.some.injEq,
       Prod.mk.injEq,Prod.exists] at ok
     obtain ⟨_,_,read,_,⟨rfl,rfl⟩,rfl,rfl⟩ := ok
     obtain ⟨v,t,eq,good,models⟩ := operandOk models read
     exact ⟨v,[],[],t,by simp [pass,eq],models,good,by simp,by simp,rfl,operandFrame eq shown,by simp,by simp⟩
   | Shared q =>
-    simp only [lendAt,Option.bind_eq_bind,Option.bind_eq_some_iff,Static.guarded,Option.pure_def,Option.some.injEq,
+    simp only [lendAtWith,Option.bind_eq_bind,Option.bind_eq_some_iff,Static.guarded,Option.pure_def,Option.some.injEq,
       Prod.mk.injEq] at ok
     obtain ⟨a',place,_,⟨rfl,safe,suit⟩,rfl,rfl⟩ := ok
     have good := types q ty a' place (suited suit) safe
     have sees := shown (q,false,sliced p ty) (by simp [tasks])
     refine ⟨_,[(k,some q)],[],s,by simp only [pass,viewsAt sees (hasLive good)]; rfl,models,good,by simp,by simp,rfl,.refl,?_,by simp⟩
     intro j q' inside
-    simp only [List.mem_singleton,Prod.mk.injEq] at inside
+    simp only [List.mem_singleton,Prod.mk.injEq,Option.some.injEq] at inside
     obtain ⟨rfl,rfl⟩ := inside
-    exact ⟨q,rfl,rfl,by simp [tasks],sees⟩
+    exact ⟨rfl,by simp [tasks],sees⟩
+  | Const i =>
+    simp only [lendAtWith,Option.bind_eq_bind,Option.bind_eq_some_iff,Static.guarded,Option.pure_def,
+      Option.some.injEq,Prod.mk.injEq] at ok
+    obtain ⟨_,⟨_,rfl,rfl⟩,bs,bytes,rfl,rfl⟩ := ok
+    exact ⟨Constant.value bs,[(k,none)],[],s,by simp [pass,sliced,strip,guard,bytes],models,
+      Constant.typed bytes,rfl,rfl,rfl,.refl,by simp,by simp⟩
   | Mut q =>
-    simp only [lendAt,Option.bind_eq_bind,Option.bind_eq_some_iff,Static.guarded,Option.pure_def,Option.some.injEq,
+    simp only [lendAtWith,Option.bind_eq_bind,Option.bind_eq_some_iff,Static.guarded,Option.pure_def,Option.some.injEq,
       Prod.mk.injEq] at ok
     obtain ⟨a',place,_,⟨rfl,_,safe,suit⟩,_,gap,rfl,rfl⟩ := ok
     have good := types q ty a' place (suited suit) safe
@@ -527,10 +544,10 @@ theorem lentPlace (models : Models p f st s) (ok : lendAt p f pre st k m ty a = 
     simp only [List.mem_singleton,Prod.mk.injEq] at inside
     obtain ⟨rfl,rfl,rfl⟩ := inside
     exact ⟨rfl,rfl,by simp [tasks],⟨a',place,suited suit⟩,sees'⟩
-  | _ => simp [lendAt] at ok
+  | _ => simp [lendAtWith] at ok
 
 /-- What all arguments give, and what is left in the caller. -/
-theorem lentPlaces (models : Models p f st s) (ok : lendMany p f h pre st k qs as = some (xs,u))
+theorem lentPlaces (models : Models p f st s) (ok : lendManyWith p f h pre constants st k qs as = some (xs,u))
     (shown : ∀ x ∈ tasksOf (elems p h) k as, Shown b s x)
     (types : ∀ q t a', spot p f pre q = some a' → Suits p a' t → pre.ready q = true → Has p false t (glance b q (sliced p t)))
     (free : ∀ x ∈ tasksOf (elems p h) k as, x.2.1 = true → ∀ y ∈ tasksOf (elems p h) k as, mentions x.1.localId y.1.proj = false)
@@ -539,7 +556,7 @@ theorem lentPlaces (models : Models p f st s) (ok : lendMany p f h pre st k qs a
       looks.map (·.1) = params .Ref k qs ∧ back.map (·.1) = params .RefMut k qs ∧
       back = xs.map (fun x => (x.1,some x.2.1)) ∧ Frame b (tasksOf (elems p h) k as) s t ∧
       (∀ (i : Nat) v d, vs[i]? = some v → h.locals[k+i]? = some d → Has p false d.ty v) ∧
-      (∀ j loan, (j,loan) ∈ looks → ∃ q i v, loan = some q ∧ j = k+i ∧ vs[i]? = some v ∧ v.live = true ∧
+      (∀ j q, (j,some q) ∈ looks → ∃ i v, j = k+i ∧ vs[i]? = some v ∧ v.live = true ∧
         Sees t q (elems p h j) (zone b q (elems p h j)) v) ∧
       (xs.Pairwise fun x y => Clear b (x.2.1,true,sliced p x.2.2) (y.2.1,true,sliced p y.2.2)) ∧
       (∀ j q t', (j,q,t') ∈ xs → (q,true,sliced p t') ∈ tasksOf (elems p h) k as ∧
@@ -548,14 +565,14 @@ theorem lentPlaces (models : Models p f st s) (ok : lendMany p f h pre st k qs a
           Sees t q (sliced p t') (zone b q (sliced p t')) (blank q (sliced p t') v)) := by
   induction qs generalizing st s k as xs with
   | nil =>
-    cases as <;> simp only [lendMany,Option.some.injEq,Prod.mk.injEq,reduceCtorEq] at ok
+    cases as <;> simp only [lendManyWith,Option.some.injEq,Prod.mk.injEq,reduceCtorEq] at ok
     obtain ⟨rfl,rfl⟩ := ok
     exact ⟨[],[],[],s,rfl,models,rfl,rfl,rfl,.refl,by simp,by simp,by simp,by simp⟩
   | cons q qs ih =>
     cases as with
-    | nil => simp [lendMany] at ok
+    | nil => simp [lendManyWith] at ok
     | cons a as =>
-      simp only [lendMany,Option.bind_eq_bind,Option.bind_eq_some_iff,Option.pure_def,Option.some.injEq,
+      simp only [lendManyWith,Option.bind_eq_bind,Option.bind_eq_some_iff,Option.pure_def,Option.some.injEq,
         Prod.mk.injEq,Prod.exists] at ok
       obtain ⟨d,decl,x,mid,one,ys,_,rest,rfl,rfl⟩ := ok
       have flag := elemsAt (p := p) decl
@@ -583,11 +600,11 @@ theorem lentPlaces (models : Models p f st s) (ok : lendMany p f h pre st k qs a
         | succ i => exact types' i w e (by simpa using here) (by rw [← decl']; congr 1; omega)
       · intro j q' inside
         rcases List.mem_append.mp inside with inside | inside
-        · obtain ⟨q,rfl,rfl,mine,sees⟩ := saw1 j q' inside
+        · obtain ⟨rfl,mine,sees⟩ := saw1 j q' inside
           rw [flag]
-          exact ⟨q,0,v,rfl,rfl,rfl,hasLive good,still _ mine v sees⟩
-        · obtain ⟨q,i,w,rfl,rfl,here,live,sees⟩ := saw2 j q' inside
-          exact ⟨q,i+1,w,rfl,by omega,by simpa using here,live,sees⟩
+          exact ⟨0,v,rfl,rfl,hasLive good,still _ mine v sees⟩
+        · obtain ⟨i,w,rfl,here,live,sees⟩ := saw2 j q' inside
+          exact ⟨i+1,w,by omega,by simpa using here,live,sees⟩
       · rw [List.pairwise_append]
         refine ⟨?_,sep2,?_⟩
         · cases x with
@@ -653,16 +670,16 @@ theorem refilled {views : List Nat} {outs : List (Option Place × Value)} (model
       simp [restore,far,guard,done,more]
 
 /-- A loan was judged in the state before the call, and an operand has a slot. -/
-theorem judged (ok : lendMany p f h pre st k qs as = some (xs,u)) : ∀ x ∈ tasksOf (elems p h) k as,
+theorem judged (ok : lendManyWith p f h pre constants st k qs as = some (xs,u)) : ∀ x ∈ tasksOf (elems p h) k as,
     (x.1.proj = [] ∧ x.2.2 = false ∧ ∃ d, f.locals[x.1.localId]? = some d) ∨
     ∃ a t, spot p f pre x.1 = some a ∧ Suits p a t ∧ x.2.2 = sliced p t ∧ pre.ready x.1 = true := by
   induction qs generalizing st k as xs with
-  | nil => cases as <;> simp [lendMany,tasksOf] at ok ⊢
+  | nil => cases as <;> simp [lendManyWith,tasksOf] at ok ⊢
   | cons q qs ih =>
     cases as with
-    | nil => simp [lendMany] at ok
+    | nil => simp [lendManyWith] at ok
     | cons a as =>
-      simp only [lendMany,Option.bind_eq_bind,Option.bind_eq_some_iff,Option.pure_def,Option.some.injEq,
+      simp only [lendManyWith,Option.bind_eq_bind,Option.bind_eq_some_iff,Option.pure_def,Option.some.injEq,
         Prod.mk.injEq,Prod.exists] at ok
       obtain ⟨d,decl,x,mid,one,ys,_,rest,rfl,rfl⟩ := ok
       intro z inside
@@ -671,18 +688,18 @@ theorem judged (ok : lendMany p f h pre st k qs as = some (xs,u)) : ∀ x ∈ ta
       cases a with
       | Value o =>
         cases o <;> simp only [tasks,List.mem_singleton,List.not_mem_nil] at inside <;> subst inside <;>
-          simp only [lendAt,operand,Option.bind_eq_bind,Option.bind_eq_some_iff] at one
+          simp only [lendAtWith,operand,Option.bind_eq_bind,Option.bind_eq_some_iff] at one
         · obtain ⟨_,⟨d,decl,_⟩,_⟩ := one
           exact .inl ⟨rfl,rfl,d,decl⟩
         · obtain ⟨_,⟨d,decl,_⟩,_⟩ := one
           exact .inl ⟨rfl,rfl,d,decl⟩
       | Shared q =>
-        simp only [lendAt,Option.bind_eq_bind,Option.bind_eq_some_iff,Static.guarded] at one
+        simp only [lendAtWith,Option.bind_eq_bind,Option.bind_eq_some_iff,Static.guarded] at one
         obtain ⟨a,types,_,⟨_,safe,suit⟩,_⟩ := one
         simp only [tasks,List.mem_singleton] at inside; subst inside
         exact .inr ⟨a,d.ty,types,suited suit,rfl,safe⟩
       | Mut q =>
-        simp only [lendAt,Option.bind_eq_bind,Option.bind_eq_some_iff,Static.guarded] at one
+        simp only [lendAtWith,Option.bind_eq_bind,Option.bind_eq_some_iff,Static.guarded] at one
         obtain ⟨a,types,_,⟨_,_,safe,suit⟩,_⟩ := one
         simp only [tasks,List.mem_singleton] at inside; subst inside
         exact .inr ⟨a,d.ty,types,suited suit,rfl,safe⟩
@@ -706,11 +723,11 @@ theorem dueIff {g : Func} {args : List Arg} : due p g s args = true ↔ Sound p 
   exact and_congr_right fun _ => ⟨fun h op vs looks back t is given => h op is _ given,
     fun h op is x given => h op x.1 x.2.1 x.2.2.1 x.2.2.2 is given⟩
 
-theorem placesLend : Lends places Sound where
+theorem placesWithLend (constants : Bool) : Lends (placesWith constants) Sound where
   asks _ _ duty := duty.2
   ok := by
     intro p f g st u s args ty _ models sig ok far ⟨apart,_⟩
-    simp only [places,Option.bind_eq_bind,Option.bind_eq_some_iff,Static.guarded,Prod.exists] at ok
+    simp only [placesWith,Option.bind_eq_bind,Option.bind_eq_some_iff,Static.guarded,Prod.exists] at ok
     obtain ⟨_,safe,xs,mid,given,home⟩ := ok
     simp only [settled,Bool.and_eq_true,decide_eq_true_eq,List.all_eq_true,Bool.or_eq_true,
       Bool.not_eq_eq_eq_not,Bool.not_true] at safe
@@ -751,9 +768,12 @@ theorem placesLend : Lends places Sound where
     refine ⟨vs,looks,back,t,lent,?_,looks',back',fun i v d here decl => types i v d here (by simpa using decl),
       shaped ty models,?_⟩
     · refine List.all_eq_true.mpr fun ⟨j,q⟩ inside => ?_
-      obtain ⟨q,i,v,rfl,rfl,here,live,sees⟩ := saw j q inside
-      simp only [decide_eq_true_eq,viewsAt sees live]
-      rw [← here,Nat.zero_add]
+      cases q with
+      | none => rfl
+      | some q =>
+        obtain ⟨i,v,rfl,here,live,sees⟩ := saw j q inside
+        simp only [decide_eq_true_eq,viewsAt sees live]
+        rw [← here,Nat.zero_add]
     · intro outs ⟨keys,fine⟩
       refine refilled (pre := st) (S := sizes vs) models home (by rw [keys,eq,List.map_map]; rfl) sep (fun x i => ?_)
         (fun i j q t' x here there => ?_) fun j q t' i => ?_
@@ -767,6 +787,8 @@ theorem placesLend : Lends places Sound where
       · obtain ⟨_,types,_,i,v,rfl,here,sees⟩ := own j q t' i
         exact ⟨types,v,by simp [sizes,here],sees⟩
 
+theorem placesLend : Lends places Sound := placesWithLend false
+
 /-- Whether an operation has a precondition. -/
 def demands : HeapOp → Bool
   | .VecPush | .VecInsert | .VecRemove | .VecSwapRemove | .VecExtendFromSlice | .SliceSwap => true
@@ -777,23 +799,27 @@ theorem undemanding {op : HeapOp} {vs : List Value} (none : demands op = false) 
 
 /-- Loans of whole locals and of parts that no index separates, and only
     operations without a precondition. -/
-def sure : Rule := fun p f st g args => do
+def sureWith (constants : Bool) : Rule := fun p f st g args => do
   guard ((duties args).isEmpty ∧ !(opOf g).any demands)
-  places p f st g args
+  placesWith constants p f st g args
+
+abbrev sure : Rule := sureWith false
 
 /-- Then nothing is left to prove. -/
-theorem sureLend : Lends sure fun _ _ _ _ _ => True where
+theorem sureWithLend (constants : Bool) : Lends (sureWith constants) fun _ _ _ _ _ => True where
   asks := by
     intro p f g st u s args _ ok _ op vs looks back t is _
-    simp only [sure,Option.bind_eq_bind,Option.bind_eq_some_iff,Static.guarded] at ok
+    simp only [sureWith,Option.bind_eq_bind,Option.bind_eq_some_iff,Static.guarded] at ok
     obtain ⟨_,⟨_,free⟩,_⟩ := ok
     exact undemanding (by simpa [is] using free)
   ok := by
     intro p f g st u s args ty own models sig ok far _
-    simp only [sure,Option.bind_eq_bind,Option.bind_eq_some_iff,Static.guarded,List.isEmpty_iff] at ok
+    simp only [sureWith,Option.bind_eq_bind,Option.bind_eq_some_iff,Static.guarded,List.isEmpty_iff] at ok
     obtain ⟨_,⟨none,free⟩,ok⟩ := ok
-    exact placesLend.ok ty own models sig ok far ⟨fun c inside => (by rw [none] at inside; cases inside),
+    exact (placesWithLend constants).ok ty own models sig ok far ⟨fun c inside => (by rw [none] at inside; cases inside),
       fun op vs looks back t is _ => undemanding (by simpa [is] using free)⟩
+
+theorem sureLend : Lends sure fun _ _ _ _ _ => True := sureWithLend false
 
 /-- Calls with values and loans of places, from package bytes. The obligation
     is about every call that a run reaches. -/
@@ -815,6 +841,8 @@ theorem sureFromBytes {bytes : List UInt8} {fid n : Nat} {args : List Value} {b 
       why ∈ [Fault.bounds,.overflow,.divZero,.shift,.variant,.unreachable,.limit] :=
   fromBytes read sureLend ok index body good fun _ _ _ => noDuty
 
+#print axioms placesWithLend
+#print axioms sureWithLend
 #print axioms placesLend
 #print axioms dueIff
 #print axioms sureLend

@@ -1,0 +1,89 @@
+use std::byte_fields::line;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::entry;
+use std::byte_pool::ordered;
+use std::bytes::copy;
+use std::json_members::add;
+use std::json_members::object;
+use std::path::file_name;
+
+// Sort paths component by component. Prefix components come first even
+// when a sibling has punctuation before '/' in byte order.
+pub fn ordered_paths(raw: &[u8]) -> Option<Vec<Vec<u8>>> {
+    let mut keys = pool();
+    let mut pos = 0usize;
+    while pos < raw.len()
+        invariant pos <= raw.len()
+        decreases raw.len()-pos
+    {
+        let row = line(&raw,pos)?;
+        if row.end <= pos || row.end > raw.len() || row.next <= pos || row.next > raw.len() { return None; }
+        let mut name = copy(&raw[pos..row.end])?;
+        for i in 0usize..name.len() {
+            if i >= name.len() || name[i] == 0 { return None; }
+            if name[i] == 47 { name[i] = 0; }
+        }
+        let idx = intern(&mut keys,&name)?;
+        pos = row.next;
+    }
+    let order = ordered(&keys)?;
+    let mut files: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..order.len() {
+        if i >= order.len() { return None; }
+        let mut name = entry(&keys,order[i])?;
+        for j in 0usize..name.len() {
+            if j >= name.len() { return None; }
+            if name[j] == 0 { name[j] = 47; }
+        }
+        let room = vec_try_reserve(&mut files,1);
+        if !room { return None; }
+        vec_push(&mut files,name);
+    }
+    if files.len() > raw.len() || (raw.len() > 0 && files.len() == 0) { return None; }
+    Some(files)
+}
+
+pub fn hashes(files: &[u8], basename: bool, limit: u64) -> Option<Vec<u8>> {
+    let mut members: Vec<u8> = vec_new();
+    let mut at = 0usize;
+    while at < files.len()
+        invariant at <= files.len()
+        decreases files.len()-at
+    {
+        let row = line(&files,at)?;
+        if row.next <= at || row.next > files.len() || row.end <= at || row.end > files.len() { return None; }
+        let name = if basename { file_name(&files[at..row.end])? } else { copy(&files[at..row.end])? };
+        let stamp = std::file_snapshot::digest(&files[at..row.end],limit);
+        match stamp {
+            Ok(digest) => {
+                let written = add(&mut members,&name,&digest.hash,true)?;
+            },
+            Err(_) => { return None; },
+        }
+        at = row.next;
+    }
+    let doc = object(&members)?;
+    if files.len() > 0 && doc.len() <= 2 { return None; }
+    Some(doc)
+}
+
+pub fn tree(root: &[u8], entries: usize, depth: usize, bytes_per_file: u64) -> Option<Vec<u8>> {
+    let files = std::file_tree::files(&root,entries,depth)?;
+    let mut members: Vec<u8> = vec_new();
+    for i in 0usize..files.len() {
+        if i >= files.len() { return None; }
+        let path = match std::path::join(&root,&files[i]) {
+            Ok(path) => path,
+            Err(_) => { return None; },
+        };
+        let stamp = std::file_snapshot::digest(&path,bytes_per_file);
+        match stamp {
+            Ok(data) => { add(&mut members,&files[i],&data.hash,true)?; },
+            Err(_) => { return None; },
+        }
+    }
+    let doc = object(&members)?;
+    if files.len() > 0 && doc.len() <= 2 { return None; }
+    Some(doc)
+}

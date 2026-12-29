@@ -163,16 +163,24 @@ and `leanchecker` on the path.
 ```sh
 cd formal/lean/audit/S1
 sh data_cases/check.sh
-python3.12 -B data_call.py --family values --work /path/to/new/folder --jobs 1
-python3.12 -B data_call.py --family values --archive /path/to/new/folder
+sh data_call.sh --snapshot --family values --work /path/to/new/folder --jobs 1
+sh data_call.sh --snapshot --family values --archive /path/to/new/folder
 ```
+
+The [native replay](../../../native/raw_runs/src/packets.mkt) checks
+the original logs and constructs the complete report. `--snapshot`
+exports the sources from `99ee3e40` and the control plan from `64e4720f`.
+The values report has SHA-256
+`419af83f78556adff99f24c66eb34962ab8ef8983451c3c2b9bd773b62837782`.
+For the published archive omit `--snapshot` and supply its matching
+source tree with `--sources ROOT`. The two digests are checked separately.
 
 `--work` builds the harness in a copy of the source tree, replays all modules
 with `leanchecker`, audits their assumptions and runs the comparisons and all
 controls. `--archive` needs neither Rust nor Lean. It checks the report digest,
-the current sources and every recorded observation.
+the selected sources and every recorded observation.
 
-The focused fixture `sh data_cases/check.sh` compares 49 Lean edits, 20
+The focused fixture `sh data_cases/check.sh` compares 50 Lean edits, 20
 validator edits and 16 observation edits with independently recorded
 outputs for all four families. It also checks three altered invariant
 certificates and rejects misplaced diagnostics. To check freshly emitted

@@ -1,0 +1,83 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::number128;
+use std::byte_writer::finish;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::signed128;
+use std::json::field;
+
+fn coefficient(cells: &mut Writer, wire: &mut Writer, x: i128) uses alloc {
+    let m = std::integer::unsigned_abs_i128(x);
+    let lo = m % 18446744073709551616u128;
+    let hi = m / 18446744073709551616u128;
+    number(&mut cells,if x < 0 { 1u64 } else { 0u64 });
+    put(&mut cells,b",");
+    number128(&mut cells,lo);
+    put(&mut cells,b",");
+    number128(&mut cells,hi);
+    put(&mut wire,b"\xe2\x9f\xa8");
+    if x < 0 { put(&mut wire,b"true, "); } else { put(&mut wire,b"false, "); }
+    number128(&mut wire,lo);
+    put(&mut wire,b", ");
+    number128(&mut wire,hi);
+    put(&mut wire,b"\xe2\x9f\xa9");
+}
+
+pub fn matrix(raw: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() == 0 { return None; }
+    let d = std::json_text::compact(&raw)?;
+    if !std::json_object::unique_names(&d) { return None; }
+    let rows = array_offsets(&d,field(&d,0,b"rows"))?;
+    let weights = array_offsets(&d,field(&d,0,b"weights"))?;
+    if rows.len() == 0 || rows.len() != weights.len() { return None; }
+    let cols = array_offsets(&d,rows[0])?;
+    let width = cols.len();
+    if width == 0 || rows.len() > 65536 / width { return None; }
+    let mut out = writer();
+    let mut cells = writer();
+    let mut wire = writer();
+    put(&mut out,b"{\"op\":\"contradiction\",\"weights\":[");
+    put(&mut wire,b"[");
+    let mut any = false;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() || i >= weights.len() { return None; }
+        let row = array_offsets(&d,rows[i])?;
+        let w = unsigned(&d,weights[i])?;
+        if w >= 9223372036854775808 || row.len() != width { return None; }
+        if w != 0 {
+            if any { put(&mut out,b","); put(&mut wire,b", "); put(&mut cells,b","); }
+            number(&mut out,w);
+            put(&mut wire,b"(");
+            number(&mut wire,w);
+            put(&mut wire,b", fun j => ([");
+            any = true;
+        }
+        for j in 0usize..row.len() {
+            if j >= row.len() { return None; }
+            let x = signed128(&d,row[j])?;
+            if w != 0 {
+                if j != 0 { put(&mut cells,b","); put(&mut wire,b", "); }
+                coefficient(&mut cells,&mut wire,x);
+            }
+        }
+        if w != 0 { put(&mut wire,b"] : List Cell)[j]?.getD \xe2\x9f\xa8false,0,0\xe2\x9f\xa9)"); }
+    }
+    put(&mut wire,b"]");
+    let model = finish(wire)?;
+    let data = finish(cells)?;
+    put(&mut out,b"],\"columns\":");
+    number(&mut out,width as u64);
+    put(&mut out,b",\"cells\":[");
+    put(&mut out,&data);
+    put(&mut out,b"]}\n(!(");
+    put(&mut out,&model);
+    put(&mut out,b" : Wire).isEmpty && limbCheck ");
+    put(&mut out,&model);
+    put(&mut out,b" ");
+    number(&mut out,(width-1) as u64);
+    put(&mut out,b")\n");
+    finish(out)
+}

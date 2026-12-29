@@ -1,0 +1,214 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::concat;
+use std::decimal::digits;
+use std::json::field;
+use std::json_value::boolean;
+use std::template::render_one;
+use std::template::render_two;
+use std::template::render_three;
+use std::template::render_named;
+use std::source_text::replace_unique;
+
+pub fn signature(d: &[u8], t: &Table, fn_data: &Projection) -> Option<Signature> {
+    if fn_data.ret >= d.len() { return None; }
+    let mut params = writer();
+    let mut args = writer();
+    if fn_data.recursive { put(&mut args,b"\xe2\x9f\xa8"); }
+    for i in 0usize..fn_data.params.len() {
+        if i >= fn_data.params.len() { return None; }
+        let ty = types::carrier(&d,&t,fn_data.params[i].ty,false)?;
+        let pair = render_two(b"(@0@ : @1@)",&fn_data.params[i].name,&ty)?;
+        if i > 0 {
+            put(&mut params,b" ");
+            if fn_data.recursive { put(&mut args,b","); } else { put(&mut args,b" "); }
+        }
+        put(&mut params,&pair);
+        put(&mut args,&fn_data.params[i].name);
+    }
+    if fn_data.recursive { put(&mut args,b"\xe2\x9f\xa9"); }
+    let ret = types::carrier(&d,&t,fn_data.ret,true)?;
+    Some(Signature { binders:finish(params)?, args:finish(args)?, ret:ret })
+}
+
+fn scoped(p: &Projection, path: usize, initial: Vec<u8>, operand: bool) -> Option<Vec<u8>> uses alloc {
+    let mut link = path;
+    let mut goal = initial;
+    while link > 0
+        decreases link
+    {
+        if link > p.paths.len() { return None; }
+        let i = link-1;
+        let kind = p.paths[i].kind;
+        if kind == 1 {
+            goal = render_two(b"(@0@; @1@)",&p.paths[i].term,&goal)?;
+        } else if !operand {
+            if kind == 0 { goal = render_two(b"((@0@) \xe2\x86\x92 @1@)",&p.paths[i].term,&goal)?; }
+            else if kind == 2 { goal = render_two(b"(\xe2\x88\x80 @0@, @1@)",&p.paths[i].term,&goal)?; }
+            else { return None; }
+        }
+        if p.paths[i].parent >= link { return None; }
+        link = p.paths[i].parent;
+    }
+    Some(goal)
+}
+
+pub fn argument(p: &Projection) -> Option<Vec<u8>> {
+    if p.sites.len() != 1 { return None; }
+    scoped(&p,p.sites[0].path,copy(&p.sites[0].arguments)?,true)
+}
+
+fn prepare(out: &mut Writer, decl: &Declaration, ordinal: usize) -> Option<()> uses alloc {
+    if equal(&decl.name,b"m_simdutf8.sf_scan") {
+        put(&mut out,b"  obtain \xe2\x9f\xa8wordLo,wordHi\xe2\x9f\xa9 : 0 \xe2\x89\xa4 MakotoPkg.m_simdutf8.sf_full_word p0 p1 \xe2\x88\xa7\n");
+        put(&mut out,b"        MakotoPkg.m_simdutf8.sf_full_word p0 p1 \xe2\x89\xa4 18446744073709551615 :=\n");
+        put(&mut out,b"    \xe2\x9f\xa8Makoto.Word.le_bor (n := 64) (s := false) (by decide), Makoto.Word.bor_le (n := 64) (s := false) (by decide)\xe2\x9f\xa9\n");
+    } else if equal(&decl.name,b"m_simdutf8.sf_walk") && ordinal == 2 {
+        put(&mut out,b"  have upper : (p1 + 1) + MakotoPkg.m_simdutf8.sf_trailing (Makoto.Seq.get p0 p1) \xe2\x89\xa4 p2 := by\n");
+        put(&mut out,b"    by_cases yes : (p1 + 1) + MakotoPkg.m_simdutf8.sf_trailing (Makoto.Seq.get p0 p1) \xe2\x89\xa4 p2\n");
+        put(&mut out,b"    \xc2\xb7 exact yes\n    \xc2\xb7 simp [yes] at *\n");
+    }
+    if equal(&decl.name,b"m_literal.sf_crc") {
+        put(&mut out,b"  exact \xe2\x9f\xa8prefix_domain p0 (fun x => 0 \xe2\x89\xa4 x \xe2\x88\xa7 x \xe2\x89\xa4 255) entry,\n");
+        put(&mut out,b"    Source.prefix_descent _ (by have := Makoto.Seq.len_nonneg p0; omega)\xe2\x9f\xa9\n");
+    } else {
+        let pat = guarded::pattern(&decl.domain,false)?;
+        put(&mut out,b"  rcases entry with ");
+        put(&mut out,&pat);
+        put(&mut out,b"\n  repeat' (first | assumption | apply And.intro | omega)\n");
+    }
+    Some(())
+}
+
+fn theorem(out: &mut Writer, decl: &Declaration, sig: &Signature, p: &Projection, i: usize)
+    -> Option<()> uses alloc
+{
+    if i >= p.sites.len() { return None; }
+    let target = render_two(b"(sourceDomain @0@ \xe2\x88\xa7 sourceRank @0@ < sourceRank @1@)",&p.sites[i].arguments,&sig.args)?;
+    let goal = scoped(&p,p.sites[i].path,target,false)?;
+    let ordinal = digits((i+1) as u64)?;
+    let head = render_three(b"\ntheorem raw_call_@0@ @1@ (entry : sourceDomain @2@) :\n    ",&ordinal,&sig.binders,&sig.args)?;
+    put(&mut out,&head);
+    put(&mut out,&goal);
+    put(&mut out,b" := by\n  classical\n  dsimp only [sourceDomain,sourceRank] at *\n  repeat' intro\n");
+    prepare(&mut out,&decl,i+1)
+}
+
+fn audit(out: &mut Writer, names: &[u8]) uses alloc {
+    put(&mut out,b"open Lean in\nrun_cmd\n  for name in [");
+    put(&mut out,&names);
+    put(&mut out,b"] do\n    for ax in \xe2\x86\x90 collectAxioms name do\n");
+    put(&mut out,b"      unless #[\x60propext,\x60Classical.choice,\x60Quot.sound].contains ax do\n");
+    put(&mut out,b"        throwError \"Unexpected assumption {ax} in {name}\"\n");
+}
+
+fn correspondence(out: &mut Writer, d: &[u8], t: &Table, decl: &Declaration, p: &Projection, template: &[u8])
+    -> Option<()> uses alloc
+{
+    let sig = signature(&d,&t,&p)?;
+    if !equal(&sig.ret,&decl.result_kind) || p.params.len() != decl.params.len() || p.sites.len() != decl.calls.len() { return None; }
+    for i in 0usize..p.params.len() {
+        if i >= p.params.len() || i >= decl.params.len() { return None; }
+        let actual = types::carrier(&d,&t,p.params[i].ty,false)?;
+        if !equal(&actual,&decl.params[i].kind) { return None; }
+    }
+    let tag = replace_unique(&decl.name,b".",b"_")?;
+    let default_value = types::fallback(&d,&t,p.ret)?;
+    let mut calls = writer();
+    let mut checked = writer();
+    let names = render_one(b"\x60@0@.guard_corresponds, \x60@0@.rank_corresponds, \x60@0@.source_checked, \x60@0@.source_equation, \x60@0@.source_unique",&tag)?;
+    put(&mut checked,&names);
+    for i in 0usize..p.sites.len() {
+        theorem(&mut calls,&decl,&sig,&p,i)?;
+        let number = digits((i+1) as u64)?;
+        let name = render_two(b", \x60@0@.raw_call_@1@",&tag,&number)?;
+        put(&mut checked,&name);
+    }
+    let keys = [copy(b"TAG")?,copy(b"ARGS")?,copy(b"GUARD")?,copy(b"RANK")?,copy(b"RESULT")?,
+        copy(b"BODY")?,copy(b"DEFAULT")?,copy(b"SITES")?];
+    let values = [tag,copy(&sig.args)?,copy(&p.guard)?,copy(&p.rank)?,copy(&sig.ret)?,
+        copy(&p.value)?,default_value,finish(calls)?];
+    let text = render_named(&template,&keys,&values)?;
+    let list = finish(checked)?;
+    put(&mut out,b"\n");
+    put(&mut out,&text);
+    put(&mut out,b"\n");
+    audit(&mut out,&list);
+    Some(())
+}
+
+fn emitted(declared: &[Declaration], name: &[u8]) -> Option<usize> uses alloc {
+    for i in 0usize..declared.len() {
+        if i < declared.len() && equal(&declared[i].name,&name) { return Some(i); }
+    }
+    None
+}
+
+pub fn recursive(d: &[u8], t: &Table, declared: &[Declaration], qualified: &[u8], template: &[u8])
+    -> Option<Unit>
+{
+    if declared.len() == 0 { return None; }
+    let mut out = writer();
+    put(&mut out,&qualified);
+    let mut count = 0usize;
+    let mut sites = 0usize;
+    for i in 0usize..t.functions.len() {
+        if i >= t.functions.len() { return None; }
+        if boolean(&d,field(&d,t.functions[i],b"recursive"))? {
+            let p = expression::project(&d,&t,i)?;
+            let j = emitted(&declared,&p.name)?;
+            if j >= declared.len() || nodes::select(&d,&t,&p.name)? != i { return None; }
+            correspondence(&mut out,&d,&t,&declared[j],&p,&template)?;
+            if count == usize::MAX || sites > usize::MAX-p.sites.len() { return None; }
+            count += 1;
+            sites += p.sites.len();
+        }
+    }
+    if count != declared.len() { return None; }
+    Some(Unit { text:finish(out)?, count:count, dependencies:sites })
+}
+
+fn equation(template: &[u8], p: &Projection, sig: &Signature, tag: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let rules = if p.proposition_if { copy(b",propChoice")? } else { copy(b"")? };
+    let keys = [copy(b"TAG")?,copy(b"PARAMS")?,copy(b"RESULT")?,copy(b"BODY")?,copy(b"NAME")?,copy(b"ARGS")?,copy(b"RULES")?];
+    let values = [copy(&tag)?,copy(&sig.binders)?,copy(&sig.ret)?,copy(&p.value)?,copy(&p.name)?,copy(&sig.args)?,rules];
+    render_named(&template,&keys,&values)
+}
+
+pub fn ordinary(d: &[u8], t: &Table, defs: &[u8], template: &[u8]) -> Option<Unit> {
+    if !nodes::complete(&d,&t,&defs) { return None; }
+    let mut out = writer();
+    let mut checked = writer();
+    put(&mut out,b"import SignedDefs\nimport Lean\nset_option maxRecDepth 64000\nset_option maxHeartbeats 2000000\n");
+    put(&mut out,b"attribute [local instance 5] Classical.propDecidable\n");
+    put(&mut out,b"private theorem propChoice (c x y : Prop) [Decidable c] :\n");
+    put(&mut out,b"    (if c then x else y) = ((c \xe2\x86\x92 x) \xe2\x88\xa7 (\xc2\xac c \xe2\x86\x92 y)) := by\n  by_cases hit : c <;> simp [hit]\n");
+    let mut count = 0usize;
+    for i in 0usize..t.functions.len() {
+        if i >= t.functions.len() { return None; }
+        if !boolean(&d,field(&d,t.functions[i],b"recursive"))? {
+            let p = expression::project(&d,&t,i)?;
+            let sig = signature(&d,&t,&p)?;
+            let tag = replace_unique(&p.name,b".",b"_")?;
+            let source = equation(&template,&p,&sig,&tag)?;
+            if count > 0 {
+                put(&mut out,b"\n");
+                put(&mut checked,b", ");
+            }
+            put(&mut out,&source);
+            let name = render_one(b"\x60@0@.equation",&tag)?;
+            put(&mut checked,&name);
+            if count == usize::MAX { return None; }
+            count += 1;
+        }
+    }
+    let names = finish(checked)?;
+    audit(&mut out,&names);
+    let reached = nodes::dependencies(&d,&t)?;
+    if reached > t.functions.len() { return None; }
+    Some(Unit { text:finish(out)?, count:count, dependencies:reached })
+}

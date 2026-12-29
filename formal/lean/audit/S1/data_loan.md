@@ -52,6 +52,13 @@ contracts, and this packet does not prove that these hold in the reached store.
 
 ## Theorems
 
+`placesWithLend` and `sureWithLend` now take a flag for shared byte
+constants. The existing rules `places` and `sure` keep it disabled.
+The host stack enables it for calls that can mix byte constants with
+exclusive loans. A constant must be a checked byte array passed to a
+shared byte slice. It adds no caller location to the loans restored on
+return.
+
 * `placesLend`: the rule `places` is lawful with the obligation `Disjoint`.
 * `placesFromBytes`: for package bytes that decode to `p` with
   `accepts places p = true`, an entry function with value parameters,
@@ -150,10 +157,10 @@ validator, the interpreter or Ukehi.
 
 ## Controls
 
-* Fifteen changes to the machine, the checker or a statement must fail at a
-  named theorem. They include a loan that stays with the caller, a write-back
-  that is skipped, a pair of equal places, an index read from a lent local, and
-  the theorem without its obligation.
+* Sixteen changes to the machine, the checker or a statement must fail at a
+  named theorem. They include a loan that stays with the caller, a skipped
+  write-back, equal places, an index read from a lent local, a byte constant
+  accepted as a slice of 16-bit integers, and a missing proof obligation.
 * Four changes to the Rust validator make it accept directed programs with an
   ill-formed run. The comparison must report each of them. The changes remove the
   conflict rule, keep the variant facts after an exclusive loan, lend a place with
@@ -179,9 +186,21 @@ and `leanchecker` on the path.
 
 ```sh
 cd formal/lean/audit/S1
-python3.12 -B data_call.py --family loans --work /path/to/new/folder --jobs 1
-python3.12 -B data_call.py --family loans --archive /path/to/new/folder
+sh data_call.sh --snapshot --family loans --work /path/to/new/folder --jobs 1
+sh data_call.sh --snapshot --family loans --archive /path/to/new/folder
 ```
+
+The [native replay](../../../native/raw_runs/src/packets.mkt) checks
+the original logs and constructs the complete report. `--snapshot`
+exports the sources from `99ee3e40` and the control plan from `64e4720f`.
+The loans report has SHA-256
+`f81cf35a43da8acd3e22122dfd0b7e40f739774aa74432a5b2541d4c08769dd8`.
+For the published archive omit `--snapshot` and supply its matching
+source tree with `--sources ROOT`. The two digests are checked separately.
 
 `--work` replays all modules, also those of `data_call`, and runs the comparisons
 and all controls. `--archive` needs neither Rust nor Lean.
+
+The historical report digest applies to its original source and controls.
+The current proof controls include the new byte-constant test. See the
+[replay requirements](data_goal.md) before replacing a report digest.

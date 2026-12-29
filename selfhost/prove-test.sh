@@ -51,8 +51,13 @@ check scaled '2,2,2\n1,1,1,0,0,2,0\n1,0,0,0,1,1,0\n0,1\n1,1\n' '[[2,1]]'
 check affine '3,3,3\n1,1,1,0,0,2,0,0,3,0\n1,0,0,0,1,1,0,0,0,0\n1,0,0,0,0,0,0,1,1,0\n2,1\n1,1\n0,1\n' '[[1,2,3]]'
 # The same constraints permit equality when the right hand side is zero.
 check affine-feasible '3,3,3\n1,0,0,0,0,2,0,0,3,0\n1,0,0,0,1,1,0,0,0,0\n1,0,0,0,0,0,0,1,1,0\n2,1\n1,1\n0,1\n'
-# Refuse a nonconstant coefficient outside the bounded proposal workspace.
-check unsupported '2,2,2\n1,1,1,0,0,2147483648,0\n1,0,0,0,1,1,0\n0,1\n1,1\n'
+# The affine search accepts 48-bit coefficient magnitudes. Replay the
+# old 31-bit boundary and the largest representable multiplier, then
+# check the first out-of-range value and a feasible neighboring system.
+check wide '2,2,2\n1,1,1,0,0,2147483648,0\n1,0,0,0,1,1,0\n0,1\n1,1\n' '[[2147483648,1]]'
+check maximum '2,2,2\n1,1,1,0,0,281474976710655,0\n1,0,0,0,1,1,0\n0,1\n1,1\n' '[[281474976710655,1]]'
+check unsupported '2,2,2\n1,1,1,0,0,281474976710656,0\n1,0,0,0,1,1,0\n0,1\n1,1\n'
+check maximum-feasible '2,2,2\n1,0,0,0,0,281474976710655,0\n1,0,0,0,1,1,0\n0,1\n1,1\n'
 # Opposing 16-by-16 products exceed the 256 live rows available to
 # ordinary elimination. Equal projections may share one derivation.
 # A tighter row must survive the first projection.

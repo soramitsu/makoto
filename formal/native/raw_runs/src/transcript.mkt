@@ -1,0 +1,97 @@
+use std::byte_fields::word;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::decimal::canonical_u64;
+use std::decimal::digits;
+use std::frequency::Entry;
+use std::frequency::record;
+use std::json::field;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+
+fn diagnostic(text: &[u8]) -> bool {
+    if !starts_with(&text,b" refused by ") { return false; }
+    let k = find(&text,b", Lean alone: ",0);
+    if k <= 12 || k >= text.len() || text.len()-k <= 14 { return false; }
+    for i in 12usize..k {
+        if i >= text.len() { return false; }
+        let c = text[i];
+        if c != 69 && c != 32 && (c < 48 || c > 57) { return false; }
+    }
+    for i in k+14..text.len() {
+        if i >= text.len() { return false; }
+        let c = text[i];
+        if c != 95 && c != 32 && (c < 97 || c > 122) { return false; }
+    }
+    true
+}
+
+fn total(totals: &mut [u64;7], text: &[u8]) -> Option<()> {
+    let names = b"returns faults limits ticks retired returned controls";
+    let mut pos = 0usize;
+    let mut next = 0usize;
+    for i in 0usize..7usize {
+        if i >= 7 { return None; }
+        let name = word(&names,next)?;
+        let n = word(&text,pos)?;
+        let label = word(&text,n.end)?;
+        if !equal(&names[name.start..name.end],&text[label.start..label.end]) { return None; }
+        let amount = canonical_u64(&text[n.start..n.end])?;
+        if amount > u64::MAX-totals[i] { return None; }
+        totals[i] += amount;
+        next = name.next;
+        pos = label.next;
+    }
+    if pos != text.len() { return None; }
+    Some(())
+}
+
+pub fn validate(stats: &[u8], rows: &[u8]) -> Option<u64> {
+    if stats.len() == 0 || rows.len() == 0 { return None; }
+    let lines = array_offsets(&rows,0)?;
+    if lines.len() < 2 { return None; }
+    let files = field(&stats,0,b"files");
+    let kinds = field(&stats,0,b"kinds");
+    let programs = unsigned(&stats,field(&stats,0,b"programs"))?;
+    let refused = unsigned(&stats,field(&stats,0,b"refused"))?;
+    let runs = unsigned(&stats,field(&stats,0,b"runs"))?;
+    let ticks = unsigned(&stats,field(&stats,0,b"ticks"))?;
+    let returns = unsigned(&stats,field(&stats,kinds,b"return"))?;
+    let limits = unsigned(&stats,field(&stats,kinds,b"limit"))?;
+    let count = digits(runs)?;
+    let summary = concat(b"Matched ",&count)?;
+    let expected = concat(&summary,b" executions.")?;
+    let last = string(&rows,lines[lines.len()-1])?;
+    if !equal(&last,&expected) { return None; }
+    let mut seen: Vec<Entry> = vec_new();
+    let mut totals = [0u64;7];
+    let mut accepted = 0u64;
+    let mut rejected = 0u64;
+    for i in 0usize..lines.len()-1 {
+        if i >= lines.len() { return None; }
+        let text = string(&rows,lines[i])?;
+        let key = word(&text,0)?;
+        let name = record(&mut seen,&text[key.start..key.end])?;
+        if name != 1 { return None; }
+        let no = starts_with(&text[key.start..key.end],b"no_");
+        let file = if no { concat(&text[key.start..key.end],b".refused")? }
+            else { concat(&text[key.start..key.end],b".runs")? };
+        if field(&stats,files,&file) >= stats.len() { return None; }
+        if no {
+            if !diagnostic(&text[key.end..text.len()]) || rejected == u64::MAX { return None; }
+            rejected += 1;
+        } else {
+            total(&mut totals,&text[key.end..text.len()])?;
+            if accepted == u64::MAX { return None; }
+            accepted += 1;
+        }
+    }
+    if programs != accepted || refused != rejected || totals[0] != returns || totals[2] != limits ||
+        totals[3] != ticks || returns > runs || limits > runs-returns || totals[1] != runs-returns-limits {
+        return None;
+    }
+    Some(totals[6])
+}

@@ -30,13 +30,13 @@ derives validity from checked scalar evidence within its supported fragment.
 
 ## Reproduce
 
-Use the pinned Lean 4.30.0 compiler and `leanchecker`, Python 3.11 or
-later and the repository Rust toolchain. Run in a frozen source tree
+Use the pinned Lean 4.30.0 compiler and `leanchecker`, Bash, jq and the
+repository Rust toolchain. Run in a frozen source tree
 with a dedicated Cargo target directory. With an immutable, matching
 release compiler, run the following command from the repository root.
 
 ```sh
-python3 -OB formal/lean/audit/S1/core_vc.py --release --controls --jobs 2 \
+bash formal/lean/audit/S1/core_vc.sh --release --controls --jobs 2 \
   --kamotsu target/release/kamotsu --report /tmp/core-vc.json
 ```
 
@@ -141,10 +141,10 @@ conclusion and permits only `propext`, `Quot.sound` and `Classical.choice`.
 
 ## Every integer width
 
-Run the [supplementary check](core_vc.py) separately.
+Run the [supplementary check](core_vc.sh) separately.
 
 ```sh
-python3 -OB formal/lean/audit/S1/core_vc.py --widths --release --jobs 2 \
+bash formal/lean/audit/S1/core_vc.sh --widths --release --jobs 2 \
   --kamotsu target/release/kamotsu --report /tmp/core-vc-widths.json
 ```
 

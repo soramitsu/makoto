@@ -45,10 +45,11 @@ source checkout.
 
 ```sh
 work=$(mktemp -d)
+export KAMOTSU="${KAMOTSU:-kamotsu}"
 python3.12 -OB "$bundle/check_results.py"
-nice -n 12 python3.12 -OB formal/lean/audit/S1/corevc_entry.py \
+nice -n 12 sh formal/lean/audit/S1/corevc_entry.sh \
   --bundle "$bundle" --jobs 2 --report "$work/entry.json"
-python3.12 -OB formal/lean/audit/S1/corevc_entry.py \
+sh formal/lean/audit/S1/corevc_entry.sh \
   --bundle "$bundle" --check-report "$work/entry.json"
 ```
 

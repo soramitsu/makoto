@@ -1,3 +1,10 @@
+mod transfer;
+mod archive;
+use archive::mutate;
+use archive::rebind;
+use archive::receipt;
+mod progress;
+use progress::obligation;
 mod scalar;
 use scalar::project;
 use scalar::control;
@@ -339,6 +346,47 @@ fn generate(d: &[u8], code: &[u8], models: &Models) -> Option<Vec<u8>> uses allo
 }
 
 fn run(mode: &[u8]) -> Option<Vec<u8>> uses env, fs, alloc {
+    if equal(&mode,b"--pinned") || equal(&mode,b"--match") { return transfer::replay(&mode); }
+    if equal(&mode,b"--cache") {
+        let mut extra = [0u8;1];
+        let last = os_arg(4,&mut extra);
+        if last != -2 { return None; }
+        let raw = read_argument(2,67108864)?;
+        let doc = std::json_object::checked(&raw)?;
+        let code = read_argument(3,67108864)?;
+        return cache::project(&doc,&code);
+    }
+    if equal(&mode,b"--catalog") {
+        let mut extra = [0u8;1];
+        let last = os_arg(2,&mut extra); if last != -2 { return None; }
+        return receipt(&mode,b"",b"",b"");
+    }
+    if equal(&mode,b"--mutate") {
+        let mut extra = [0u8;1];
+        let last = os_arg(3,&mut extra); if last != -2 { return None; }
+        let code = read_argument(2,67108864)?;
+        return mutate(&code);
+    }
+    if equal(&mode,b"--report") || equal(&mode,b"--rebind") {
+        let mut extra = [0u8;1];
+        let last = os_arg(5,&mut extra);
+        if last != -2 { return None; }
+        let raw = read_argument(2,67108864)?;
+        let doc = std::json_object::checked(&raw)?;
+        let first = read_argument(3,67108864)?;
+        let second = read_argument(4,67108864)?;
+        if equal(&mode,b"--rebind") { return rebind(&doc,&first,&second); }
+        return receipt(&mode,&doc,&first,&second);
+    }
+    if equal(&mode,b"--finish") {
+        let mut extra = [0u8;1];
+        let last = os_arg(4,&mut extra);
+        if last != -2 { return None; }
+        let raw = read_argument(2,67108864)?;
+        let doc = compact(&raw)?;
+        let code = read_argument(3,67108864)?;
+        return obligation(&doc,&code);
+    }
     if equal(&mode,b"--scalar") || equal(&mode,b"--control") {
         let mut extra = [0u8;1];
         let data = read_argument(2,67108864)?;
@@ -382,12 +430,16 @@ fn main() -> u8 uses env, fs, alloc, io {
     let mut mode = [0u8;10];
     let width = os_arg(1,&mut mode);
     let mut n = 0usize;
-    if width == 8 || width == 9 { n = width as usize; }
+    if width == 7 || width == 8 || width == 9 { n = width as usize; }
     if n > 10 { return 1; }
     match run(&mode[0..n]) {
         Some(data) => { print_bytes(&data); 0 },
         None => {
-            if equal(&mode[0..n],b"--scalar") || equal(&mode[0..n],b"--control") {
+            if equal(&mode[0..n],b"--pinned") || equal(&mode[0..n],b"--match") {
+                eprint_bytes(b"unrecognized scalar proof archive, changed machine bytes or stale obligation\n");
+            } else if equal(&mode[0..n],b"--finish") || equal(&mode[0..n],b"--catalog") || equal(&mode[0..n],b"--report") {
+                eprint_bytes(b"invalid scalar progress observations\n");
+            } else if equal(&mode[0..n],b"--mutate") || equal(&mode[0..n],b"--rebind") || equal(&mode[0..n],b"--scalar") || equal(&mode[0..n],b"--control") {
                 eprint_bytes(b"invalid scalar store observations\n");
             } else { eprint_bytes(b"invalid formatter observations\n"); }
             1

@@ -221,52 +221,95 @@ def run_link(prog, evidence, kind, *, extended_steps=False, extended_batches=Fal
     return report
 
 
+RESULTS = "reconciliation/sail_results"
+
+
 def summary(reports):
-    check(set(reports) == {"chain", "slices"}, "missing linked driver")
-    checks = []
-    for kind, report in reports.items():
-        check(report["images"] == [r[kind] for r in qualify_collected.IMAGES], "wrong image set")
-        single = report["individual"]
-        batches = report["batches"]
-        check(single["words"] == 1949 and single["regions"]["batch"]["sha256"] ==
-              qualify_collected.blocked.BUILD.batch[kind] and batches["hashes"] ==
-              {k: v["sha256"] for k, v in single["regions"].items()}, "inconsistent trial regions")
-        trials = batches["trials"]
-        check(len(trials) == batches["cases"] == (253 if batches["extended"] else 12) and
-              sum(row["steps"] for row in trials) == batches["steps"] and
-              {t["name"]: (t["accepted"], t["status"]) for t in trials
-               if t["name"] in vector_sail_batch.REQUIRED} == vector_sail_batch.REQUIRED,
-              "incomplete batch execution")
-        checks.append(single)
-        if kind == "chain":
-            checks.append(report["caller"])
-            check([(report[k]["initial"], report[k]["final"], report[k]["steps"])
-                   for k in ("resolver", "diagnostic")] == [(0, 1, 6116), ((1 << 64)-1, 0, 6120)],
-                  "missing Sail counter decisions")
-    check(reports["chain"]["batches"]["trials"] == reports["slices"]["batches"]["trials"],
-          "different batch results")
-    repetitions = checks[0]["trials"]
-    check(repetitions in (1, 16) and sum(c["words"] for c in checks) == 4377,
-          "incomplete Sail replay")
-    for item in checks:
-        regions = list(item["regions"].values())
-        check(item["trials"] == repetitions and item["seed"] == vector_sail_steps.cross.SEED and
-              item["registers_per_step"] == len(REGS) and
-              item["words"] == sum(r["words"] for r in regions) and
-              item["steps"] == repetitions*item["words"] and
-              all(r["steps"] == r["words"]*repetitions for r in regions),
-              "incomplete single-step replay")
-    branches = sum(v["conditional_branches"] for c in checks for v in c["regions"].values())
-    covered = sum(v["both_outcomes"] for c in checks for v in c["regions"].values())
-    check(branches == 327 and covered == (327 if repetitions == 16 else 0), "missing branch coverage")
-    return dict(model_sha256=MODEL, snapshot_sha256=SNAPSHOT, runtime=RUNTIME,
-                source="f7e11ae2622b099bfe5211aa7c37e38b9a653afb",
-                conditional_sites=branches, both_outcomes=covered,
-                single_steps=sum(c["steps"] for c in checks),
-                whole_calls=sum(r["batches"]["cases"] for r in reports.values()),
-                call_steps=sum(r["batches"]["steps"] for r in reports.values()),
-                refusal_steps=sum(reports["chain"][k]["steps"] for k in ("diagnostic", "resolver")),
-                links=reports)
+    from core_binding import encoded, run_checker
+    counts = json.loads(run_checker(RESULTS, ["summary"], [encoded(reports)]))
+    return dict(counts, links=reports)
+
+
+def observe(action, *args):
+    """Exercise the independent stream transport and local instruction models."""
+    from io import BytesIO
+    from types import SimpleNamespace
+    if __package__:
+        from . import vector_sail_retail as retail
+    else:
+        import vector_sail_retail as retail
+
+    if action == "snapshot":
+        with TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            path = folder / "snapshot"
+            path.write_bytes(b"wrong")
+            try:
+                prepare(path, folder, folder)
+            except ValueError as error:
+                return [str(error), (folder / "armv9.c").exists()]
+    if action == "packet":
+        pc, data, reply, before = args
+        proc = SimpleNamespace(stdin=BytesIO(), stdout=BytesIO(bytes.fromhex(reply)))
+        n, after, output = Machine(proc).run(pc, 0, 1, before, [(data, b"xyz")], [(data, 3)])
+        payload, = output
+        return [n, after["pc"], {k: after[k] for k in before}, payload.hex(),
+                sha256(proc.stdin.getvalue()).hexdigest()]
+    if action == "reply":
+        proc = SimpleNamespace(stdin=BytesIO(), stdout=BytesIO(pack(*args[0])))
+        return Machine(proc).run(4, 0, 1, {}, [], [])
+    if action == "register":
+        return Machine(None).run(4, 0, 1, args[0], [], [])
+    if action == "upper":
+        code, key, bit = args
+        steps = vector_sail_steps
+        effect, = vector_isa.decode({"case": (1 << 32, bytes.fromhex(code))})["case"]
+        trial = next(steps.cross.trials(steps.cross.SEED))
+        _, expected, _, _, data, _, _ = steps._prepare(effect, 0, trial)
+        low = expected[key] < 1 << 64
+        expected[key] |= 1 << bit
+        wrong = SimpleNamespace(run=lambda *args: (1, expected, data))
+        try:
+            steps._step(wrong, effect, 0, trial, "BSL")
+        except steps.cross.Difference as error:
+            return [low, str(error)]
+    if action == "cases":
+        trials = list(vector_sail_batch.cases(False))
+        reference = vector_sail_batch.execution.reference
+        return [len(trials), {name: reference(values, opening,
+                              [len(values)+int(i == bad) for i in range(8)])[:2]
+                              for name, values, opening, bad in trials}]
+    if action == "stops":
+        cpu = retail.uc.Uc(retail.uc.UC_ARCH_ARM64, retail.uc.UC_MODE_ARM)
+        cpu.mem_map(0x1000, 4096)
+        cpu.mem_write(0x1000, bytes.fromhex("00040091 ffffff17"))
+        values = []
+        for _ in range(args[0]):
+            retail.run_until(cpu, 0x1000, 0x1004, 8)
+            values.append(cpu.reg_read(retail.regs["x0"]))
+            retail.run_until(cpu, 0x1004, 0x1000, 8)
+        try:
+            retail.run_until(cpu, 0x1000, args[1], args[2])
+        except ValueError as error:
+            return [values, str(error)]
+    if action == "boundary":
+        key, = args
+        state = dict.fromkeys(retail.regs, 0)
+        if key is None or key == "memory":
+            return retail.boundary(state, state, [b"abc"], [b"abd" if key else b"abc"])
+        return retail.boundary(state, dict(state, **{key: 1}), [], [])
+    raise ValueError("unknown Sail observation")
+
+
+def exercise():
+    from core_binding import encoded, run_checker
+    rows = []
+    for request in json.loads(run_checker(RESULTS, ["requests"], [])):
+        try:
+            rows.append(observe(*request))
+        except ValueError as error:
+            rows.append(str(error))
+    return run_checker(RESULTS, ["check"], [encoded(rows)]).decode()
 
 
 def retail_run(prog, evidence):
@@ -300,6 +343,9 @@ def qualify(evidence, snapshot, runtime, gmp, extended_steps=False, extended_bat
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--controls"]:
+        print(exercise())
+        raise SystemExit
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ("snapshot", "runtime", "gmp", "evidence"):
         parser.add_argument("--"+key, type=Path, required=True)

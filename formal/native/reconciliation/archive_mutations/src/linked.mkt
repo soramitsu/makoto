@@ -1,0 +1,81 @@
+use std::json_text::compact;
+use std::json::field;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::little_endian::load32;
+use std::bytes::copy;
+use std::bytes::find;
+use std::bytes::concat;
+use edits::record;
+
+fn changed(raw: &[u8], at: usize) -> Option<Vec<u8>> uses alloc {
+    if at >= raw.len() { return None; }
+    let mut data = copy(&raw)?;
+    if at >= data.len() { return None; }
+    data[at] = raw[at]^1;
+    Some(data)
+}
+
+pub fn uuid(raw: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() < 56 { return None; }
+    let count = load32(&raw,16) as usize;
+    let mut pos = 32usize;
+    for i in 0usize..count {
+        if pos > raw.len()-8 { return None; }
+        let code = load32(&raw,pos);
+        let size = load32(&raw,pos+4) as usize;
+        if size < 8 || size > raw.len()-pos { return None; }
+        if code == 0x1b && size == 24 {
+            let data = changed(&raw,pos+8)?;
+            if data.len() != raw.len() { return None; }
+            return Some(data);
+        }
+        pos += size;
+    }
+    None
+}
+
+fn number(doc: &[u8], name: &[u8]) -> Option<usize> {
+    let value = unsigned(&doc,field(&doc,0,&name))?;
+    if value > usize::MAX as u64 { return None; }
+    Some(value as usize)
+}
+
+fn position(doc: &[u8], name: &[u8]) -> Option<usize> {
+    let base = number(&doc,b"addr")?;
+    let offset = number(&doc,b"offset")?;
+    let address = number(&doc,&name)?;
+    if address < base || address-base > usize::MAX-offset { return None; }
+    Some(offset+(address-base))
+}
+
+fn symbol(raw: &[u8], doc: &[u8], name: &[u8]) -> Option<usize> uses alloc {
+    let start = number(&doc,b"symbols")?;
+    let token = string(&doc,field(&doc,0,&name))?;
+    if token.len() == 0 { return None; }
+    let terminated = concat(&token,b"\x00")?;
+    let pos = find(&raw,&terminated,start);
+    if pos >= raw.len() || token.len() >= raw.len()-pos { return None; }
+    Some(pos+token.len()-1)
+}
+
+fn flip(out: &mut Vec<u8>, raw: &[u8], pos: usize, label: &[u8], reason: &[u8]) -> Option<()> uses alloc {
+    let data = changed(&raw,pos)?;
+    record(&mut out,b"measure",&label,&reason,&data)
+}
+
+pub fn images(out: &mut Vec<u8>, image: &[u8], layout: &[u8]) -> Option<()> {
+    if image.len() == 0 || layout.len() == 0 { return None; }
+    let doc = compact(&layout)?;
+    let entry = position(&doc,b"entry")?;
+    let constants = number(&doc,b"constants")?;
+    let batch = symbol(&image,&doc,b"batch")?;
+    let adapter = symbol(&image,&doc,b"wrapper")?;
+    let call = position(&doc,b"call")?;
+    flip(&mut out,&image,0,b"header",b"expected a linked arm64")?;
+    flip(&mut out,&image,entry,b"entry",b"changed section __text")?;
+    flip(&mut out,&image,constants,b"constants",b"changed section __const")?;
+    flip(&mut out,&image,batch,b"batch symbol",b"missing or ambiguous symbol")?;
+    flip(&mut out,&image,adapter,b"adapter symbol",b"missing Rust batch wrapper")?;
+    flip(&mut out,&image,call,b"wrapper call",b"changed section __text")
+}

@@ -10,7 +10,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 from core_binding import audit_module, encoded, run_checker, verify_frame as verify
 from core_expr import Terms, boolean, num, typename
-from flow import linkage, words
+from macho import linkage, words
 from frame_write import PathProof, Sample, bind as bind_frame, generate as frame_paths
 from header_write import Header, bind
 from macho import Image, require

@@ -1,0 +1,768 @@
+// EchoRowSyntax supplies candidates. Recover the interpretation and the
+// row proof from the original statement. Lean compares the candidate
+// constructors with the generated terms before applying these proofs.
+use std::byte_fields::digit_run;
+use std::byte_fields::line;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_pool::size;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::take;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::bytes::ends_with;
+use std::decimal::canonical_u64;
+use std::file_args::read_argument;
+use std::file_args::path_argument;
+use std::json::field;
+use std::json_string::encode;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::json_text::compact;
+use std::json_object::unique_names;
+use std::unicode::trim;
+
+struct Carrier {
+    lean: Vec<u8>,
+    image: Vec<u8>,
+    fit: Vec<u8>,
+    option: bool,
+}
+
+fn kind(lean: &[u8], image: &[u8], fit: &[u8], option: bool) -> Option<Carrier> uses alloc {
+    Some(Carrier { lean:copy(&lean)?, image:copy(&image)?, fit:copy(&fit)?, option:option })
+}
+
+fn carrier(ty: &[u8]) -> Option<Carrier> uses alloc {
+    if equal(&ty,b"(.Slice (.Int .U8))") { return kind(b"List Int",b"imageList",b"fitList",false); }
+    if equal(&ty,b"(.Option (.Int .U16))") { return kind(b"Option Int",b"imageOption",b"fitOption",true); }
+    if equal(&ty,b".Bool") { return kind(b"Bool",b"Image.bool",b"fitBool",false); }
+    if equal(&ty,b".MathInt") { return kind(b"Int",b"Image.int",b"fitMath",false); }
+    if equal(&ty,b"(.Int .U8)") || equal(&ty,b"(.Int .U16)") || equal(&ty,b"(.Int .U32)")
+        || equal(&ty,b"(.Int .U64)") || equal(&ty,b"(.Int .Usize)") {
+        return kind(b"Int",b"Image.int",b"fitInt",false);
+    }
+    None
+}
+
+struct Binding {
+    id: Vec<u8>,
+    ty: Vec<u8>,
+    tag: Carrier,
+}
+
+struct Row {
+    slots: Pool,
+    bindings: Vec<Binding>,
+    terms: Vec<Vec<u8>>,
+    next: usize,
+}
+
+fn bind(row: &mut Row, value: &[u8]) -> Option<()> uses alloc {
+    let split = find(&value,b" ",0);
+    if split >= value.len() { return None; }
+    canonical_u64(&value[0..split])?;
+    let added = intern(&mut row.slots,&value[0..split]);
+    if added? != row.bindings.len() { return None; }
+    let ty = copy(&value[split+1..value.len()])?;
+    let data = Binding { id:copy(&value[0..split])?, tag:carrier(&ty)?, ty:ty };
+    let room = vec_try_reserve(&mut row.bindings,1);
+    if !room { return None; }
+    vec_push(&mut row.bindings,data);
+    Some(())
+}
+
+fn word(c: u8) -> bool {
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95
+}
+
+fn term(text: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if text.len() == 0 { return None; }
+    for i in 0usize..text.len() {
+        let c = text[i];
+        if c != 32 && c != 40 && c != 41 && c != 46 && (!word(c) || c == 95) { return None; }
+    }
+    copy(&text)
+}
+
+fn read_row(data: &[u8], at: usize) -> Option<Row> uses alloc {
+    let mut row = Row { slots:pool(), bindings:vec_new(), terms:vec_new(), next:0 };
+    let mut pos = at;
+    while pos < data.len() decreases data.len()-pos {
+        let s = line(&data,pos)?;
+        if s.start > s.end || s.end > data.len() || s.end-s.start < 3 || data[s.start+1] != 32 { return None; }
+        let tag = data[s.start];
+        if tag == 118 {
+            let ok = bind(&mut row,&data[s.start+2..s.end]);
+            ok?;
+        } else {
+            if tag != 104 && tag != 99 { return None; }
+            let item = term(&data[s.start+2..s.end])?;
+            let room = vec_try_reserve(&mut row.terms,1);
+            if !room { return None; }
+            vec_push(&mut row.terms,item);
+            if tag == 99 {
+                row.next = s.next;
+                return Some(row);
+            }
+        }
+        pos = s.next;
+    }
+    None
+}
+
+fn next_word(text: &[u8], start: usize) -> usize
+    requires start <= text.len()
+    ensures start <= result && result <= text.len()
+{
+    let mut end = start;
+    while end < text.len()
+        invariant start <= end && end <= text.len()
+        decreases text.len()-end
+    {
+        if !word(text[end]) { break; }
+        end += 1;
+    }
+    end
+}
+
+// Pair parameter names in the emitted binder order with the explicit
+// Core slot numbers. A positional index need not equal a slot.
+fn params(text: &[u8], row: &Row) -> Option<Pool> uses alloc {
+    let mut names = pool();
+    let mut pos = 0usize;
+    while pos < text.len() decreases text.len()-pos {
+        let open = find(&text,b"(",pos);
+        if open >= text.len() { break; }
+        let start = open+1;
+        pos = start;
+        let end = next_word(&text,start);
+        if end <= start || end > text.len() || text.len()-end < 3 || !equal(&text[end..end+3],b" : ") { continue; }
+        let stop = find(&text,b")",end+3);
+        if stop >= text.len() || stop <= end+3 { return None; }
+        let n = size(&names);
+        if n >= row.bindings.len() || !equal(&text[end+3..stop],&row.bindings[n].tag.lean) { return None; }
+        let id = intern(&mut names,&text[start..end]);
+        if id? != n { return None; }
+        pos = stop+1;
+    }
+    if size(&names) != row.bindings.len() { return None; }
+    Some(names)
+}
+
+fn rename(text: &[u8], row: &Row, names: &Pool) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    let mut pos = 0usize;
+    let mut start = 0usize;
+    while pos < text.len() decreases text.len()-pos {
+        let end = next_word(&text,pos);
+        if end == pos { pos += 1; continue; }
+        match locate(&names,&text[pos..end]) {
+            Some(i) => {
+                if start > pos || i >= row.bindings.len() { return None; }
+                put(&mut out,&text[start..pos]);
+                put(&mut out,b"v");
+                put(&mut out,&row.bindings[i].id);
+                start = end;
+            },
+            None => {},
+        }
+        pos = end;
+    }
+    if start > text.len() { return None; }
+    put(&mut out,&text[start..text.len()]);
+    finish(out)
+}
+
+fn proposition(raw: &[u8], index: usize, claim: bool) -> Option<Vec<u8>> uses alloc {
+    if claim { return trim(&raw); }
+    let mut head = writer();
+    put(&mut head,b"  (h");
+    number(&mut head,index as u64);
+    put(&mut head,b" : ");
+    let prefix = finish(head)?;
+    if !starts_with(&raw,&prefix) || !ends_with(&raw,b") \xe2\x86\x92") { return None; }
+    if raw.len() < 5 || prefix.len() > raw.len()-5 { return None; }
+    trim(&raw[prefix.len()..raw.len()-5])
+}
+
+
+// Number each distinct (candidate term, renamed proposition) pair once.
+// The theorem arguments follow the order of first free uses in the term.
+struct Book {
+    ids: Pool,
+    applications: Vec<Vec<u8>>,
+    facts: Writer,
+}
+
+fn free_slots(code: &[u8], row: &Row) -> Option<Vec<usize>> uses alloc {
+    let mut ids = pool();
+    let mut slots: Vec<usize> = vec_new();
+    let mut pos = 0usize;
+    while pos < code.len() decreases code.len()-pos {
+        let open = find(&code,b"(.free ",pos);
+        if open >= code.len() { break; }
+        if code.len()-open < 7 { return None; }
+        let s = digit_run(&code,open+7,10)?;
+        if s.end >= code.len() || code[s.end] != 32 { return None; }
+        let k = locate(&row.slots,&code[s.start..s.end])?;
+        let id = intern(&mut ids,&code[s.start..s.end]);
+        if id? == slots.len() {
+            let room = vec_try_reserve(&mut slots,1);
+            if !room { return None; }
+            vec_push(&mut slots,k);
+        }
+        pos = s.end;
+    }
+    Some(slots)
+}
+
+fn equations(args: &mut Writer, eqs: &mut Writer, refs: &mut Writer, b: &Binding) uses alloc {
+    put(&mut args,b" {v");
+    put(&mut args,&b.id);
+    put(&mut args,b" : ");
+    put(&mut args,&b.tag.lean);
+    put(&mut args,b"} (e");
+    put(&mut args,&b.id);
+    put(&mut args,b" : \xcf\x81 (.free ");
+    put(&mut args,&b.id);
+    put(&mut args,b" ");
+    put(&mut args,&b.ty);
+    put(&mut args,b") = ");
+    put(&mut args,&b.tag.image);
+    put(&mut args,b" v");
+    put(&mut args,&b.id);
+    put(&mut args,b")");
+    put(&mut eqs,b"e");
+    put(&mut eqs,&b.id);
+    put(&mut refs,b" e");
+    put(&mut refs,&b.id);
+}
+
+fn simplify(out: &mut Writer, k: usize, eqs: &[u8]) uses alloc {
+    put(&mut out,b"\n  simp only [form");
+    number(&mut out,k as u64);
+    put(&mut out,b",");
+    put(&mut out,&eqs);
+    put(&mut out,b",Term.holdsEq,Term.holdsAnd,Term.holdsLe,Term.holdsLt,Term.holdsGt,\n");
+    put(&mut out,b"      Term.holdsNot,Term.holdsOr,Term.holdsImp,Term.holdsApp,Term.valApp,Term.valVar,\n");
+    put(&mut out,b"      Term.valInt,Term.valLen,Term.valGet,Term.valSet,imageSet,listEq,Term.valBin,Term.valTest,Term.valCons,Term.valNil,\n");
+    put(&mut out,b"      Term.valNode,holdsAllInt,holdsAllMath,withFree,withBound,judgedEq,Image.numInt,\n");
+    put(&mut out,b"      Image.childrenNode,intEq,boolEq,optionEq,optionSome,optionNone,len,get,numeric,Term.holdsNe,ne_eq]");
+}
+
+fn interpret(out: &mut Writer, k: usize, code: &[u8], goal: &[u8], row: &Row)
+    -> Option<Vec<u8>> uses alloc
+{
+    let slots = free_slots(&code,&row)?;
+    let mut refs = writer();
+    let mut eqs = writer();
+    put(&mut out,b"\n\ndef form");
+    number(&mut out,k as u64);
+    put(&mut out,b" : Term := ");
+    put(&mut out,&code);
+    put(&mut out,b"\ntheorem meaning");
+    number(&mut out,k as u64);
+    put(&mut out,b" (p : Program) (\xcf\x81 : Valuation)");
+    put(&mut refs,b"(meaning");
+    number(&mut refs,k as u64);
+    put(&mut refs,b" p \xcf\x81");
+    for j in 0usize..slots.len() {
+        if j >= slots.len() { return None; }
+        let n = slots[j];
+        if n >= row.bindings.len() { return None; }
+        if j != 0 { put(&mut eqs,b","); }
+        equations(&mut out,&mut eqs,&mut refs,&row.bindings[n]);
+    }
+    // The first premise establishes the byte domain. Only a term that
+    // calls a released specification may appeal to the exact model.
+    let app = find(&code,b".app ",0) < code.len();
+    let pick = starts_with(&code,b"(.pick ");
+    if app {
+        put(&mut out,b" [m : Meaning] (model : EchoModel.Exact m) (bounds : EchoParse.Bytes v0)");
+        put(&mut refs,b" model bounds");
+    } else { put(&mut out,b" [Meaning]"); }
+    put(&mut refs,b")");
+    put(&mut out,b" :\n    form");
+    number(&mut out,k as u64);
+    put(&mut out,b".holds p \xcf\x81 \xe2\x86\x94 (");
+    if pick && app {
+        if slots.len() == 0 { return None; }
+        let first = slots[0];
+        if first >= row.bindings.len() { return None; }
+        put(&mut out,b"WindowsValues.returned v0 v");
+        put(&mut out,&row.bindings[first].id);
+        put(&mut out,b") := by\n  exact resultClause (p := p) e0 e");
+        put(&mut out,&row.bindings[first].id);
+        put(&mut out,b" bounds model");
+    } else {
+        if pick { return None; }
+        put(&mut out,&goal);
+        put(&mut out,b") := by");
+        if app {
+            put(&mut out,b"\n  have dec : \xe2\x88\x80 i : Int, Meaning.value 0 [imageList v0,.int i] =");
+            put(&mut out,b"\n      .int (sf_decimal v0 i) := (model v0 bounds).1");
+            put(&mut out,b"\n  have port : Meaning.truth 1 [imageList v0] \xe2\x86\x94 sf_valid_port v0 := (model v0 bounds).2");
+            if slots.len() > 0 { put(&mut eqs,b","); }
+            put(&mut eqs,b"dec,port");
+        }
+        let all_eqs = finish(eqs)?;
+        simplify(&mut out,k,&all_eqs);
+    }
+    finish(refs)
+}
+
+fn remember(book: &mut Book, code: &[u8], statement: &[u8], row: &Row) -> Option<usize> uses alloc {
+    let prefix = concat(&code,b"\0")?;
+    let key = concat(&prefix,&statement)?;
+    let added = intern(&mut book.ids,&key);
+    let k = added?;
+    if k == book.applications.len() {
+        let invocation = interpret(&mut book.facts,k,&code,&statement,&row);
+        let text = invocation?;
+        let room = vec_try_reserve(&mut book.applications,1);
+        if !room { return None; }
+        vec_push(&mut book.applications,text);
+    }
+    Some(k)
+}
+
+fn align(row: &Row, raw: &[u8], book: &mut Book) -> Option<Vec<usize>> uses alloc {
+    let first = line(&raw,0)?;
+    let ids = params(&raw[first.start..first.end],&row)?;
+    let mut pos = first.next;
+    let mut forms: Vec<usize> = vec_new();
+    for i in 0usize..row.terms.len() {
+        if i >= row.terms.len() || i == usize::MAX { return None; }
+        let s = line(&raw,pos)?;
+        let text = proposition(&raw[s.start..s.end],i+1,i+1 == row.terms.len())?;
+        let renamed = rename(&text,&row,&ids)?;
+        let id = remember(&mut book,&row.terms[i],&renamed,&row);
+        let k = id?;
+        let room = vec_try_reserve(&mut forms,1);
+        if !room { return None; }
+        vec_push(&mut forms,k);
+        pos = s.next;
+    }
+    if pos != raw.len() { return None; }
+    Some(forms)
+}
+
+
+fn numbered(out: &mut Writer, prefix: &[u8], i: usize) uses alloc {
+    put(&mut out,&prefix);
+    number(&mut out,i as u64);
+}
+
+fn indexed(out: &mut Writer, prefix: &[u8], list: &[usize]) uses alloc {
+    for i in 0usize..list.len() {
+        if i > 0 { put(&mut out,b","); }
+        numbered(&mut out,&prefix,list[i]);
+    }
+}
+
+fn prove(row: &Row, forms: &[usize], book: &Book, i: usize, suffix: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    let mut args = writer();
+    let mut premise = writer();
+    let mut fit = writer();
+    let mut result_id: Vec<u8> = vec_new();
+    numbered(&mut out,b"def row",i);
+    put(&mut out,b" : Row := \xe2\x9f\xa8[");
+    for j in 0usize..row.bindings.len() {
+        if j >= row.bindings.len() { return None; }
+        let id = copy(&row.bindings[j].id)?;
+        if j != 0 {
+            put(&mut out,b",");
+            put(&mut args,b" ");
+            put(&mut premise,b" ");
+        }
+        put(&mut out,b"(");
+        put(&mut out,&id);
+        put(&mut out,b",");
+        put(&mut out,&row.bindings[j].ty);
+        put(&mut out,b")");
+        put(&mut args,b"v");
+        put(&mut args,&id);
+        put(&mut premise,b"x");
+        put(&mut premise,&id);
+        put(&mut fit,b"\n  obtain \xe2\x9f\xa8v");
+        put(&mut fit,&id);
+        put(&mut fit,b",e");
+        put(&mut fit,&id);
+        put(&mut fit,b"\xe2\x9f\xa9 := ");
+        put(&mut fit,&row.bindings[j].tag.fit);
+        put(&mut fit,b" x");
+        put(&mut fit,&id);
+        if row.bindings[j].tag.option {
+            if result_id.len() != 0 { return None; }
+            result_id = copy(&id)?;
+        }
+    }
+    if forms.len() < 2 { return None; }
+    let last = forms.len()-1;
+    put(&mut out,b"],[");
+    indexed(&mut out,b"form",&forms[0..last]);
+    numbered(&mut out,b"],form",forms[last]);
+    numbered(&mut out,b"\xe2\x9f\xa9\ntheorem proven",i);
+    numbered(&mut out,b" : Proven row",i);
+    put(&mut out,b" := by\n  intro p m model \xcf\x81 ");
+    let premises = finish(premise)?;
+    put(&mut out,&premises);
+    let mut bounds = false;
+    for j in 0usize..forms.len() {
+        let k = forms[j];
+        if k >= book.applications.len() { return None; }
+        if find(&book.applications[k],b"bounds",0) < book.applications[k].len() { bounds = true; }
+        if j != 0 { numbered(&mut out,b" h",j); }
+    }
+    let equations_text = finish(fit)?;
+    put(&mut out,&equations_text);
+    if last >= forms.len() || forms.len() == 0 { return None; }
+    let first = forms[0];
+    let conclusion = forms[last];
+    if first >= book.applications.len() || conclusion >= book.applications.len() { return None; }
+    put(&mut out,b"\n  have first := ");
+    put(&mut out,&book.applications[first]);
+    put(&mut out,b".mp h1");
+    if bounds { put(&mut out,b"\n  have bounds : EchoParse.Bytes v0 := first.2.2"); }
+    put(&mut out,b"\n  apply ");
+    put(&mut out,&book.applications[conclusion]);
+    put(&mut out,b".mpr\n  ");
+    if result_id.len() != 0 { put(&mut out,b"have answer :="); }
+    else { put(&mut out,b"exact"); }
+    put(&mut out,b" WindowsValues");
+    put(&mut out,&suffix);
+    numbered(&mut out,b".claim",i);
+    put(&mut out,b" ");
+    let vars = finish(args)?;
+    put(&mut out,&vars);
+    put(&mut out,b" first");
+    for j in 1usize..last {
+        if j >= forms.len() || j == usize::MAX { return None; }
+        let k = forms[j];
+        if k >= book.applications.len() { return None; }
+        put(&mut out,b"\n    (");
+        put(&mut out,&book.applications[k]);
+        numbered(&mut out,b".mp h",j+1);
+        put(&mut out,b")");
+    }
+    // A dependent match in the last two hypotheses of the return
+    // clauses reduces by splitting on the Option result.
+    if result_id.len() != 0 {
+        put(&mut out,b"\n  cases v");
+        put(&mut out,&result_id);
+        put(&mut out,b" <;> exact answer");
+    }
+    finish(out)
+}
+
+
+struct Family {
+    prefix: Vec<u8>,
+    suffix: Vec<u8>,
+    batches: Vec<u8>,
+    checked: Vec<u8>,
+    owner: Vec<u8>,
+    slot: usize,
+    count: usize,
+}
+
+fn family(name: &[u8]) -> Option<Family> uses alloc {
+    if equal(&name,b"Parse") {
+        return Some(Family { prefix:copy(b"EchoRow")?, suffix:copy(b"")?, batches:copy(b"EchoRows")?,
+            checked:copy(b"EchoRowsChecked")?, owner:copy(b"echo::parse_port")?, slot:17, count:40 });
+    }
+    if equal(&name,b"Shift") {
+        return Some(Family { prefix:copy(b"EchoShift")?, suffix:copy(b".Shift")?, batches:copy(b"EchoShiftRows")?,
+            checked:copy(b"EchoShiftChecked")?, owner:copy(b"main::shift")?, slot:6, count:27 });
+    }
+    if equal(&name,b"Frame") {
+        return Some(Family { prefix:copy(b"EchoFrame")?, suffix:copy(b".Frame")?, batches:copy(b"EchoFrameRows")?,
+            checked:copy(b"EchoFrameChecked")?, owner:copy(b"lines::frame")?, slot:20, count:33 });
+    }
+    None
+}
+
+fn prologue(out: &mut Writer, f: &Family) uses alloc {
+    put(&mut out,b"namespace Makoto.S1.Raw.Full.Goal.EchoRows");
+    put(&mut out,&f.suffix);
+    put(&mut out,b"\nopen Schema MakotoPkg.m_echo\nset_option autoImplicit false\n");
+    put(&mut out,b"set_option maxRecDepth 8192\nset_option maxHeartbeats 6000000\n");
+    put(&mut out,b"set_option linter.unusedSimpArgs false\n");
+}
+
+fn close_scope(out: &mut Writer, f: &Family) uses alloc {
+    put(&mut out,b"\nend Makoto.S1.Raw.Full.Goal.EchoRows");
+    put(&mut out,&f.suffix);
+    put(&mut out,b"\n");
+}
+
+fn module_text(out: &mut Writer, name: &[u8], source: &[u8]) -> Option<()> uses alloc {
+    let label = encode(&name)?;
+    let data = encode(&source)?;
+    put(&mut out,&label);
+    put(&mut out,b":");
+    put(&mut out,&data);
+    Some(())
+}
+
+fn conclusion(out: &mut Writer, f: &Family) uses alloc {
+    if f.suffix.len() > 0 { put(&mut out,b"import EchoSelectedRows\n"); }
+    prologue(&mut out,&f);
+    put(&mut out,b"\ndef allRows : List Row := [");
+    for i in 0usize..f.count {
+        if i > 0 { put(&mut out,b","); }
+        numbered(&mut out,b"row",i);
+    }
+    put(&mut out,b"]\n\ntheorem complete : \xe2\x88\x80 r \xe2\x88\x88 allRows, Proven r := by\n");
+    put(&mut out,b"  simp only [allRows,List.forall_mem_cons]\n  exact \xe2\x9f\xa8");
+    for j in 0usize..f.count {
+        numbered(&mut out,b"proven",j);
+        put(&mut out,b",");
+    }
+    put(&mut out,b"fun _ h => False.elim (List.not_mem_nil h)\xe2\x9f\xa9\n\n");
+    put(&mut out,b"theorem certified {bs : List UInt8} ");
+    if f.suffix.len() > 0 {
+        numbered(&mut out,b"(ok : verifySelected allRows bs ",f.slot);
+        numbered(&mut out,b" = true) :\n    Executable bs ",f.slot);
+        put(&mut out,b" allRows := executable complete ok");
+    } else {
+        put(&mut out,b"{i : Nat} (ok : verify allRows bs i = true) :\n    Correct bs i := total complete ok");
+    }
+    put(&mut out,b"\n\n#print axioms certified");
+    close_scope(&mut out,&f);
+}
+
+fn modules(f: &Family, facts: &[u8], proofs: &[Vec<u8>]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    let mut imports = writer();
+    put(&mut out,b"{");
+    let meanings = concat(&f.prefix,b"Meanings")?;
+    let start = module_text(&mut out,&meanings,&facts);
+    start?;
+    let mut pos = 0usize;
+    while pos < proofs.len() decreases proofs.len()-pos {
+        let mut label = writer();
+        numbered(&mut label,&f.batches,pos);
+        let name = finish(label)?;
+        put(&mut imports,b"import ");
+        put(&mut imports,&name);
+        put(&mut imports,b"\n");
+        let mut source = writer();
+        put(&mut source,b"import ");
+        put(&mut source,&meanings);
+        put(&mut source,b"\nimport ");
+        put(&mut source,&f.prefix);
+        put(&mut source,b"Claims\nimport EchoRowBridge\n");
+        prologue(&mut source,&f);
+        let mut stop = proofs.len();
+        if stop-pos > 5 { stop = pos+5; }
+        if stop <= pos || stop > proofs.len() { return None; }
+        for i in pos..stop {
+            if i >= proofs.len() { return None; }
+            if i != pos { put(&mut source,b"\n\n"); }
+            put(&mut source,&proofs[i]);
+        }
+        close_scope(&mut source,&f);
+        let data = finish(source)?;
+        put(&mut out,b",");
+        let ok = module_text(&mut out,&name,&data);
+        ok?;
+        pos = stop;
+    }
+    conclusion(&mut imports,&f);
+    let final_text = finish(imports)?;
+    put(&mut out,b",");
+    let done = module_text(&mut out,&f.checked,&final_text);
+    done?;
+    put(&mut out,b"}");
+    finish(out)
+}
+
+fn generate(f: &Family, syntax: &[u8], raw: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let doc = compact(&raw)?;
+    if !unique_names(&doc) { return None; }
+    let rows = array_offsets(&doc,0)?;
+    if rows.len() != f.count { return None; }
+    let mut book = Book { ids:pool(), applications:vec_new(), facts:writer() };
+    put(&mut book.facts,b"import EchoRowFacts\n\n");
+    prologue(&mut book.facts,&f);
+    let mut proofs: Vec<Vec<u8>> = vec_new();
+    let mut pos = 0usize;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let index = rows[i];
+        let owner = string(&doc,field(&doc,index,b"item"))?;
+        if !equal(&owner,&f.owner) { return None; }
+        let source = string(&doc,field(&doc,index,b"raw"))?;
+        let row = read_row(&syntax,pos)?;
+        if row.next <= pos || row.next > syntax.len() { return None; }
+        pos = row.next;
+        let found = align(&row,&source,&mut book);
+        let forms = found?;
+        let body = prove(&row,&forms,&book,i,&f.suffix)?;
+        let room = vec_try_reserve(&mut proofs,1);
+        if !room { return None; }
+        vec_push(&mut proofs,body);
+    }
+    if pos != syntax.len() { return None; }
+    put(&mut book.facts,b"\n");
+    close_scope(&mut book.facts,&f);
+    let all_facts = take(&mut book.facts);
+    let facts = all_facts?;
+    modules(&f,&facts,&proofs)
+}
+
+fn table(out: &mut Writer, name: &[u8], doc: &[u8], offsets: &[usize]) -> Option<()> uses alloc {
+    let f = family(&name)?;
+    put(&mut out,b"{\"name\":\"");
+    put(&mut out,&name);
+    put(&mut out,b"\",\"module\":\"");
+    put(&mut out,&f.prefix);
+    put(&mut out,b"Claims\",\"suffix\":\"");
+    put(&mut out,&f.suffix);
+    numbered(&mut out,b"\",\"slot\":",f.slot);
+    put(&mut out,b",\"rows\":[");
+    let mut count = 0usize;
+    for i in 0usize..offsets.len() {
+        let pos = offsets[i];
+        let owner = string(&doc,field(&doc,pos,b"item"))?;
+        if equal(&owner,&f.owner) {
+            if count >= f.count || count == usize::MAX { return None; }
+            if count > 0 { put(&mut out,b","); }
+            let item = put_json(&mut out,&doc,pos);
+            item?;
+            count += 1;
+        }
+    }
+    if count != f.count { return None; }
+    put(&mut out,b"]}");
+    Some(())
+}
+
+fn claim_ids(doc: &[u8]) -> Option<Vec<usize>> uses alloc {
+    let items = array_offsets(&doc,0)?;
+    if items.len() != 233 { return None; }
+    let mut seen = pool();
+    for i in 0usize..items.len() {
+        if i >= items.len() { return None; }
+        let id = string(&doc,field(&doc,items[i],b"id"))?;
+        let k = intern(&mut seen,&id);
+        if k? != i { return None; }
+    }
+    Some(items)
+}
+
+// RealGoals records matched function IDs in body order. Ukehi also
+// enumerates example and specification goals. Compare just the two
+// function sets, checking the full released order independently.
+fn inventory(raw: &[u8], transcript: &[u8], matched: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let doc = compact(&raw)?;
+    let production = compact(&transcript)?;
+    let seen = compact(&matched)?;
+    if !unique_names(&doc) || !unique_names(&production) { return None; }
+    let bodies = array_offsets(&production,field(&production,0,b"bodies"))?;
+    let goals = array_offsets(&production,field(&production,0,b"goals"))?;
+    let claims = claim_ids(&doc)?;
+    let ids = array_offsets(&seen,0)?;
+    if bodies.len() != 16 || goals.len() != claims.len() || ids.len() != 189 { return None; }
+    let mut functions = pool();
+    for i in 0usize..goals.len() {
+        if i >= goals.len() || i >= claims.len() { return None; }
+        let id = string(&doc,field(&doc,claims[i],b"id"))?;
+        let role = string(&doc,field(&doc,claims[i],b"kind"))?;
+        let key = string(&production,field(&production,goals[i],b"id"))?;
+        let tag = string(&production,field(&production,goals[i],b"kind"))?;
+        if !equal(&key,&id) || !equal(&tag,&role) { return None; }
+        if equal(&role,b"function") {
+            let k = intern(&mut functions,&id);
+            k?;
+        }
+    }
+    if size(&functions) != ids.len() { return None; }
+    let mut checked = pool();
+    for i in 0usize..ids.len() {
+        if i >= ids.len() { return None; }
+        let id = string(&seen,ids[i])?;
+        locate(&functions,&id)?;
+        let k = intern(&mut checked,&id);
+        if k? != i { return None; }
+    }
+    copy(b"ok")
+}
+
+// The complete audit and later host proofs regenerate exactly the
+// same modules. The environment-reader proof needs only the parser.
+fn plan(job: &[u8], raw: &[u8], manifest: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let model = equal(&job,b"echo-model");
+    let all = equal(&job,b"echo-rows");
+    if !model && !all && !equal(&job,b"ports") { return None; }
+    let config = compact(&manifest)?;
+    let doc = compact(&raw)?;
+    if !unique_names(&doc) || !unique_names(&config) { return None; }
+    let items = claim_ids(&doc)?;
+    let mut out = writer();
+    put(&mut out,b"{\"proof\":");
+    let saved = put_json(&mut out,&config,field(&config,0,&job));
+    saved?;
+    put(&mut out,b",\"tables\":[");
+    if !model {
+        let parser = table(&mut out,b"Parse",&doc,&items);
+        parser?;
+        if all {
+            put(&mut out,b",");
+            let shift = table(&mut out,b"Shift",&doc,&items);
+            shift?;
+            put(&mut out,b",");
+            let frame = table(&mut out,b"Frame",&doc,&items);
+            frame?;
+        }
+    }
+    put(&mut out,b"]}");
+    finish(out)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc, fs, env {
+    let mut excess = [0u8;1];
+    let name = path_argument(1)?;
+    if equal(&name,b"inventory") {
+        let extra = os_arg(5,&mut excess);
+        if extra != -2 { return None; }
+        let claims = read_argument(2,16777216)?;
+        let transcript = read_argument(3,16777216)?;
+        let matched = read_argument(4,16777216)?;
+        return inventory(&claims,&transcript,&matched);
+    }
+    if equal(&name,b"plan") {
+        let extra = os_arg(5,&mut excess);
+        if extra != -2 { return None; }
+        let job = path_argument(2)?;
+        let claims = read_argument(3,16777216)?;
+        let plans = read_argument(4,1048576)?;
+        return plan(&job,&claims,&plans);
+    }
+    let code = os_arg(4,&mut excess);
+    if code != -2 { return None; }
+    let f = family(&name)?;
+    let syntax = read_argument(2,16777216)?;
+    let rows = read_argument(3,16777216)?;
+    generate(&f,&syntax,&rows)
+}
+
+fn main() -> u8 uses alloc, fs, env, io {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"Invalid Echo row syntax, binder, carrier or released context\n"); 1 },
+    }
+}

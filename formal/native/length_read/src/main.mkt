@@ -1,0 +1,467 @@
+// Check individual AArch64 digit blocks over arbitrary earlier payload
+// bits and each possible next octet, independently of the release decoder.
+use std::bit_fields::relative;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::byte_writer::hexadecimal;
+use std::bytes::equal;
+use std::json::field;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_object::checked;
+use std::file_args::read_argument;
+use std::template::render_one;
+
+const FAIL: u8 = 0;
+const DONE: u8 = 1;
+const MORE: u8 = 2;
+const ZERO: u8 = 255;
+const ONE: u8 = 254;
+const ABSENT: u32 = 256;
+
+struct Code { base: u64, target: u64, words: [u32;4096], count: usize }
+struct Cut { action: u8, next: usize, bits: [u8;64] }
+
+fn routine(d: &[u8], pos: usize, target: u64) -> Option<Code> uses alloc {
+    let base = unsigned(&d,field(&d,pos,b"base"))?;
+    if base%4 != 0 || target%4 != 0 || base > u64::MAX-16384 { return None; }
+    let offsets = array_offsets(&d,field(&d,pos,b"code"))?;
+    let count = offsets.len();
+    if count == 0 || count > 4096 { return None; }
+    let mut words = [0u32;4096];
+    for i in 0usize..count {
+        if i >= 4096 || i >= offsets.len() { return None; }
+        let word = unsigned(&d,offsets[i])?;
+        if word > 0xffffffff { return None; }
+        words[i] = word as u32;
+    }
+    Some(Code {base:base,target:target,words:words,count:count})
+}
+
+fn get(r: &Code, seen: &mut [u8], pc: usize) -> Option<u32> {
+    let i = pc/4;
+    if pc%4 != 0 || i >= seen.len() || i >= 4096 || i >= r.count { return None; }
+    seen[i] = 1;
+    Some(r.words[i])
+}
+
+fn fixed(r: &Code, seen: &mut [u8], pc: usize, expected: &[u32], err: &mut Writer) -> Option<()> uses alloc {
+    if pc > 16384 || expected.len() > 32 { return None; }
+    for i in 0usize..expected.len() {
+        if i >= 32 || i >= expected.len() { return None; }
+        let offset = pc+4*i;
+        let w = get(&r,&mut seen,offset)?;
+        if w != expected[i] {
+            put(&mut err,b"unexpected instruction at +0x");
+            hexadecimal(&mut err,offset as u64,0);
+            return None;
+        }
+    }
+    Some(())
+}
+
+fn call(r: &Code, seen: &mut [u8], pc: usize) -> Option<u64> {
+    if pc > 16384 || r.base > u64::MAX-16384 { return None; }
+    let w = get(&r,&mut seen,pc)?;
+    if w>>26 != 37 { return None; }
+    relative(r.base+(pc as u64),(w&0x03ffffff) as u64,26,2)
+}
+
+fn wrapper(r: &Code, dense: bool, err: &mut Writer) -> Option<Vec<u8>> uses alloc {
+    let mut seen = [0u8;12];
+    let start = [0xd10083ffu32,0xa9017bfd,0x910043fd,0x3dc00000,0x3d8003e0];
+    fixed(&r,&mut seen,0,&start,&mut err)?;
+    let mode = if dense { [0x7100087fu32,0x1a9f17e3] } else { [0x7100007fu32,0x1a9f07e3] };
+    fixed(&r,&mut seen,20,&mode,&mut err)?;
+    let private = [0x910003e0u32];
+    fixed(&r,&mut seen,28,&private,&mut err)?;
+    let dest = call(&r,&mut seen,32)?;
+    if dest != r.target {
+        put(&mut err,b"unproved wrapper target");
+        return None;
+    }
+    let restore = [0xa9417bfdu32,0x910083ff,0xd65f03c0];
+    fixed(&r,&mut seen,36,&restore,&mut err)?;
+    let mut out = writer();
+    put(&mut out,b"12");
+    finish(out)
+}
+
+fn start(r: &Code, seen: &mut [u8], err: &mut Writer) -> Option<()> uses alloc {
+    // Retain the caller's (data, length) descriptor in a private frame.
+    // Initial out-of-bounds and empty intervals fail before any byte load.
+    let head = [0xd10083ffu32,0xa9017bfd,0x910043fd,0x3dc00000,0x3d8003e0,0x340002a3,
+                0xeb02003f,0x540005a8,0xf94007e9,0xeb09005f,0x54000548,0xeb02003f,0x54000502,0xf94003eb];
+    fixed(&r,&mut seen,0,&head,&mut err)?;
+    let args = [0x910003e0u32,0x52800103];
+    fixed(&r,&mut seen,0x68,&args,&mut err)?;
+    let dest = call(&r,&mut seen,0x70)?;
+    if dest != r.target {
+        put(&mut err,b"wrong fixed-width decoder");
+        return None;
+    }
+    let restore = [0xa9417bfdu32,0x910083ff,0xd65f03c0];
+    fixed(&r,&mut seen,0x74,&restore,&mut err)?;
+    Some(())
+}
+
+// Labels 0..79 name physical bits of the caller's ten input bytes.
+// Each previous digit contributes only its low seven bits.
+fn accumulator(i: usize) -> Option<[u8;64]> {
+    if i > 9 { return None; }
+    let mut bits = [ZERO;64];
+    for j in 0usize..7*i {
+        if j >= 64 { return None; }
+        bits[j] = (8*(j/7)+j%7) as u8;
+    }
+    Some(bits)
+}
+
+fn concrete(label: u8, i: usize, byte: u32) -> Option<u8> {
+    if i > 9 { return None; }
+    let n = label as usize;
+    if n < 8*i || n >= 8*i+8 { return Some(label); }
+    let bit = n-8*i;
+    if bit >= 8 { return None; }
+    Some(if ((byte>>(bit as u32))&1) == 0 { ZERO } else { ONE })
+}
+
+fn check_bits(bits: &[u8], i: usize, byte: u32) -> Option<bool> {
+    if i > 9 || byte > 255 || bits.len() != 64 { return None; }
+    for j in 0usize..64usize {
+        if j >= bits.len() || j >= 64 { return None; }
+        let expected = if j < 7*(i+1) { (8*(j/7)+j%7) as u8 } else { ZERO };
+        if concrete(bits[j],i,byte)? != concrete(expected,i,byte)? { return Some(false); }
+    }
+    Some(true)
+}
+
+fn branch(pc: usize, immediate: u32, width: u32) -> Option<usize> {
+    let offset = relative(pc as u64,immediate as u64,width,2)?;
+    if offset >= 16384 { return None; }
+    Some(offset as usize)
+}
+
+fn digit(r: &Code, seen: &mut [u8], entry: usize, i: usize, byte: u32, err: &mut Writer)
+    -> Option<Cut> uses alloc
+{
+    if i > 9 || byte > ABSENT { return None; }
+    let mut pc = entry;
+    let mut loaded = false;
+    let mut bits = accumulator(i)?;
+    let mut offset = i as u32;
+    let mut scalar = [ABSENT;32];
+    let mut has_base = true;
+    let mut z: Option<bool> = None;
+    for step in 0usize..42usize {
+        if pc >= 16384 { return None; }
+        let w = get(&r,&mut seen,pc)?;
+        if pc == 0x48 {
+            // The hidden result contains the success tag, zero padding,
+            // decoded value and next position. The pair store uses X9:X10.
+            let success = [0xb900051fu32,0xb800111f,0x5280002b,0x3900010b,0xa900a909,
+                           0xa9417bfd,0x910083ff,0xd65f03c0];
+            fixed(&r,&mut seen,pc,&success,&mut err)?;
+            if !loaded || offset != (i+1) as u32 {
+                put(&mut err,b"wrong success cursor");
+                return None;
+            }
+            return Some(Cut {action:DONE,next:0,bits:bits});
+        }
+        if pc == 0xd0 {
+            let failure = [0xa9007d1fu32,0xf900091f,0xa9417bfd,0x910083ff,0xd65f03c0];
+            fixed(&r,&mut seen,pc,&failure,&mut err)?;
+            return Some(Cut {action:FAIL,next:0,bits:bits});
+        }
+        let d = (w&31) as usize;
+        if d >= 32 { return None; }
+        let mut next = pc+4;
+        if w == 0xeb02015f {
+            // CMP X10,X2 introduces the next block. Its two successors
+            // will be checked at this same PC with a fresh byte or EOF.
+            if loaded {
+                if offset != (i+1) as u32 || !has_base {
+                    put(&mut err,b"wrong live registers at next digit");
+                    return None;
+                }
+                return Some(Cut {action:MORE,next:pc,bits:bits});
+            }
+            if offset != i as u32 {
+                put(&mut err,b"incorrect initial digit cursor");
+                return None;
+            }
+            z = Some(byte == ABSENT);
+        } else if (w&0xff000010) == 0x54000000 {
+            let cond = w&15;
+            if cond > 1 || z == None {
+                put(&mut err,b"unexpected condition flags");
+                return None;
+            }
+            if z != Some(cond == 1) { next = branch(pc,(w>>5)&0x7ffff,19)?; }
+        } else if (w&0xffe0fc00) == 0x38606800 {
+            let m = (w>>16)&31;
+            if (d != 10 && d != 12) || ((w>>5)&31) != 11 || !has_base || byte == ABSENT || loaded {
+                put(&mut err,b"invalid byte load or clobbered source pointer");
+                return None;
+            }
+            if !(m == 1 && i == 0) && !(m == 10 && offset == i as u32) {
+                put(&mut err,b"wrong input byte index");
+                return None;
+            }
+            scalar[d] = byte;
+            if d == 10 { offset = 4096; }
+            loaded = true;
+        } else if w == 0x92401989 {
+            if !loaded || scalar[12] == ABSENT {
+                put(&mut err,b"uninitialized masked byte");
+                return None;
+            }
+            bits = [ZERO;64];
+            for j in 0usize..7usize { bits[j] = (8*i+j) as u8; }
+        } else if w == 0x9240198b {
+            if scalar[12] == ABSENT { return None; }
+            scalar[11] = scalar[12]&127;
+            has_base = false;
+        } else if (w&0xffc003ff) == 0xb3400189 {
+            // BFM inserts the low bytes at the non-wrapping bit offset.
+            let rot = ((w>>16)&63) as usize;
+            let top = ((w>>10)&63) as usize;
+            if rot > 63 || top > 63 { return None; }
+            let shift = (64-rot)%64;
+            if !loaded || scalar[12] == ABSENT || top >= rot || top >= 8 || shift+top >= 64 {
+                put(&mut err,b"unmodeled BFM: requires a low byte inserted into the accumulator");
+                return None;
+            }
+            for j in 0usize..top+1 {
+                if shift+j >= 64 { return None; }
+                bits[shift+j] = (8*i+j) as u8;
+            }
+        } else if (w&0xffc003ff) == 0x9100002a {
+            offset = (w>>10)&4095;
+            scalar[10] = ABSENT;
+        } else if (w&0x7e000000) == 0x36000000 {
+            let bit = ((w>>31)<<5)|((w>>19)&31);
+            if scalar[d] == ABSENT || bit >= 64 { return None; }
+            if (((scalar[d] as u64)>>bit)&1) == (((w>>24)&1) as u64) {
+                next = branch(pc,(w>>5)&0x3fff,14)?;
+            }
+        } else if (w&0xfe000000) == 0x34000000 {
+            if scalar[d] == ABSENT { return None; }
+            if (scalar[d] != 0) == (((w>>24)&1) != 0) { next = branch(pc,(w>>5)&0x7ffff,19)?; }
+        } else if (w&0xffc003ff) == 0x7100015f {
+            if scalar[10] == ABSENT { return None; }
+            z = Some(scalar[10] == ((w>>10)&4095));
+        } else if w == 0xb2410129 {
+            bits[63] = ONE;
+        } else if w>>26 == 5 {
+            next = branch(pc,w&0x3ffffff,26)?;
+        } else {
+            put(&mut err,b"unexpected decoder word ");
+            hexadecimal(&mut err,w as u64,8);
+            put(&mut err,b" at +");
+            hexadecimal(&mut err,pc as u64,0);
+            return None;
+        }
+        pc = next;
+    }
+    put(&mut err,b"cycle in unrolled prefix digit");
+    None
+}
+
+fn source_action(i: usize, byte: u32) -> u8 {
+    if i == 9 { return if byte == 1 { DONE } else { FAIL }; }
+    if byte >= 128 { return MORE; }
+    if i > 0 && byte == 0 { FAIL } else { DONE }
+}
+
+fn action_name(out: &mut Writer, action: u8) uses alloc {
+    if action == FAIL { put(&mut out,b"fail"); }
+    else if action == DONE { put(&mut out,b"done"); }
+    else { put(&mut out,b"more"); }
+}
+
+fn decode(r: &Code, err: &mut Writer) -> Option<Vec<u8>> uses alloc {
+    let mut seen = [0u8;4096];
+    start(&r,&mut seen,&mut err)?;
+    let mut entry = 0x38usize;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..10usize {
+        if i > 0 {
+            put(&mut out,b",");
+            let trunc = digit(&r,&mut seen,entry,i,ABSENT,&mut err)?;
+            if trunc.action != FAIL {
+                put(&mut err,b"truncated prefix succeeded");
+                return None;
+            }
+        }
+        put(&mut out,b"[");
+        let mut successor: Option<usize> = None;
+        for byte in 0u32..256u32 {
+            let cut = digit(&r,&mut seen,entry,i,byte,&mut err)?;
+            if cut.action != source_action(i,byte) {
+                put(&mut err,b"incorrect digit decision at ");
+                number(&mut err,i as u64);
+                put(&mut err,b", ");
+                number(&mut err,byte as u64);
+                return None;
+            }
+            if cut.action != FAIL && !check_bits(&cut.bits,i,byte)? {
+                put(&mut err,b"decoder did not preserve earlier bits and insert exactly this source digit");
+                return None;
+            }
+            if cut.action == MORE {
+                if successor != None && successor != Some(cut.next) {
+                    put(&mut err,b"ambiguous or missing continuation");
+                    return None;
+                }
+                successor = Some(cut.next);
+            }
+            if byte > 0 { put(&mut out,b","); }
+            put(&mut out,b"\"");
+            action_name(&mut out,cut.action);
+            put(&mut out,b"\"");
+        }
+        if (successor == None) != (i == 9) {
+            put(&mut err,b"ambiguous or missing continuation");
+            return None;
+        }
+        if i < 9 { entry = successor?; }
+        put(&mut out,b"]");
+    }
+    for i in 0usize..r.count {
+        if i >= 4096 || seen[i] == 0 {
+            put(&mut err,b"uninterpreted bytes in prefix decoder");
+            return None;
+        }
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn action_at(d: &[u8], at: usize) -> Option<u8> {
+    if is_value(&d,at,b"\"fail\"") { return Some(FAIL); }
+    if is_value(&d,at,b"\"done\"") { return Some(DONE); }
+    if is_value(&d,at,b"\"more\"") { return Some(MORE); }
+    None
+}
+
+// Emit the table both interpreters actually observed, including wrong
+// decisions. Lean compares it with its own source transition definition.
+fn theorem(d: &[u8], template: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&d,0)?;
+    if rows.len() != 10 { return None; }
+    let mut body = writer();
+    for i in 0usize..10usize {
+        if i >= rows.len() { return None; }
+        let cells = array_offsets(&d,rows[i])?;
+        if cells.len() != 256 { return None; }
+        if i > 0 { put(&mut body,b"\n"); }
+        put(&mut body,b"  | ");
+        number(&mut body,i as u64);
+        put(&mut body,b" => ");
+        let mut current = action_at(&d,cells[0])?;
+        for j in 1usize..256usize {
+            if j >= cells.len() { return None; }
+            let next = action_at(&d,cells[j])?;
+            if current != next {
+                put(&mut body,b"if b < ");
+                number(&mut body,j as u64);
+                put(&mut body,b" then .");
+                action_name(&mut body,current);
+                put(&mut body,b" else ");
+                current = next;
+            }
+        }
+        put(&mut body,b".");
+        action_name(&mut body,current);
+    }
+    let clauses = finish(body)?;
+    render_one(&template,&clauses)
+}
+
+// Core tables selected these four bodies from the retained ABI table.
+// The digest binds their Core definitions and data layouts. Derive each
+// machine target from that selection, never from an argument to the proof.
+fn linked(d: &[u8], template: &[u8], cli: bool, err: &mut Writer) -> Option<Vec<u8>> uses alloc {
+    if !is_value(&d,field(&d,0,b"digest"),b"\"81ef8da6af39cae9bf3da9445cd1499f7aa0c2a5cf2efe85f0226b7c2496cde4\"") {
+        put(&mut err,b"Core prefix readers or data types changed");
+        return None;
+    }
+    let entries = field(&d,0,b"entries");
+    let callee = field(&d,entries,b"payload::read_word");
+    let read_word = unsigned(&d,field(&d,callee,b"base"))?;
+    let r = routine(&d,field(&d,entries,b"payload::get_prefix"),read_word)?;
+    let rows = decode(&r,&mut err)?;
+    let length = routine(&d,field(&d,entries,b"payload::read_length"),r.base)?;
+    let count = routine(&d,field(&d,entries,b"payload::read_count"),r.base)?;
+    let plain = wrapper(&length,false,&mut err)?;
+    let dense = wrapper(&count,true,&mut err)?;
+    let source = theorem(&rows,&template)?;
+    let mut out = writer();
+    if cli { put(&mut out,b"{'payload::get_prefix': "); }
+    else { put(&mut out,b"{\"payload::get_prefix\":"); }
+    number(&mut out,r.count as u64);
+    if cli { put(&mut out,b", 'payload::read_length': "); }
+    else { put(&mut out,b",\"payload::read_length\":"); }
+    put(&mut out,&plain);
+    if cli { put(&mut out,b", 'payload::read_count': "); }
+    else { put(&mut out,b",\"payload::read_count\":"); }
+    put(&mut out,&dense);
+    put(&mut out,b"}\n");
+    put(&mut out,&source);
+    finish(out)
+}
+
+fn run(err: &mut Writer) -> Option<Vec<u8>> uses alloc, env, fs {
+    let mut mode = [0u8;16];
+    let n = os_arg(1,&mut mode);
+    if n < 1 || n > 16 { return None; }
+    let len = n as usize;
+    if len > 16 { return None; }
+    let mut extra = [0u8;1];
+    let tail = os_arg(4,&mut extra);
+    if tail != -2 { return None; }
+    let raw = read_argument(2,1048576)?;
+    let d = checked(&raw)?;
+    let cli = equal(&mode[0..len],b"--cli");
+    if cli || equal(&mode[0..len],b"--linked") {
+        let template = read_argument(3,1048576)?;
+        return linked(&d,&template,cli,&mut err);
+    }
+    if equal(&mode[0..len],b"--theorem") {
+        let template = read_argument(3,1048576)?;
+        return theorem(&d,&template);
+    }
+    let third = os_arg(3,&mut extra);
+    if third != -2 { return None; }
+    let target = unsigned(&d,field(&d,0,b"target"))?;
+    let r = routine(&d,0,target)?;
+    if equal(&mode[0..len],b"--decode") { return decode(&r,&mut err); }
+    if equal(&mode[0..len],b"--wrapper") { return wrapper(&r,false,&mut err); }
+    if equal(&mode[0..len],b"--dense") { return wrapper(&r,true,&mut err); }
+    None
+}
+
+fn main() -> u8 uses alloc, env, fs, io {
+    let mut err = writer();
+    let outcome = run(&mut err);
+    match outcome {
+        Some(data) => { print_bytes(&data); 0 },
+        None => {
+            match finish(err) {
+                Some(reason) => {
+                    if reason.len() > 0 { eprint_bytes(&reason); }
+                    else { eprint_bytes(b"invalid prefix reader packet"); }
+                },
+                None => { eprint_bytes(b"invalid prefix reader packet"); },
+            }
+            eprint_bytes(b"\n");
+            1
+        },
+    }
+}

@@ -1,0 +1,290 @@
+use layout::body;
+// Decode branch targets even on the cold paths. The inputs to this
+// walk are the comparison outcomes, never a precomputed list of PCs.
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::byte_writer::decimal_bytes;
+use std::byte_writer::decimal_words_le;
+use std::bytes::equal;
+use std::bytes::copy;
+use std::json::item;
+use std::json::field;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::little_endian::load32;
+use std::little_endian::store32;
+
+const ENTRY: u64 = 0x10000701c;
+const CALLER: u64 = 0x100000cb8;
+const INVALID: usize = 144;
+const ABSENCE: usize = 145;
+const DESTINATION: usize = 146;
+const SHAPE: usize = 147;
+
+fn store(col:usize) -> usize {
+    if col < 5 { return 13+9*col; }
+    if col == 5 { return 61; }
+    if col == 6 { return 72; }
+    132
+}
+
+fn grow(col:usize) -> usize {
+    if col < 7 { return 98+3*col; }
+    141
+}
+
+// Sign extend the encoded word displacement before adding the PC.
+fn relative(pc:u32, word:u32, direct:bool) -> u32 {
+    let sign = if direct { 0x2000000u32 } else { 0x40000u32 };
+    let n = if direct { word & 0x3ffffff } else { (word >> 5) & 0x7ffff };
+    pc +% ((n ^ sign) -% sign)
+}
+
+fn path(raw:&[u8], mode:usize, full:usize, visits:&mut [u8;143]) -> usize {
+    let mut used = [false;143];
+    let mut pc = 0usize;
+    let mut column = 0usize;
+    for step in 0usize..143usize {
+        if pc >= 143 || used[pc] { return INVALID; }
+        used[pc] = true;
+        visits[pc] = visits[pc] +% 1;
+        let w = load32(&raw,4*pc);
+        if w == 0xd65f03c0 || w >> 26 == 0x25 {
+            if w == 0xd65f03c0 {
+                if full != 8 || column != 8 { return SHAPE; }
+            } else {
+                if full >= 8 || pc != grow(full) { return SHAPE; }
+                let target = 0x701cu32 +% (4 *% relative(pc as u32,w,true));
+                let expected = if full == 0 || full == 7 { 0x3a0f4u32 } else { 0x39d40u32 };
+                if target != expected { return DESTINATION; }
+            }
+            for i in 0usize..8usize {
+                let s = store(i);
+                if s > 140 || used[s] != (i < full) || used[s+2] != (i < full) { return SHAPE; }
+            }
+            if step >= 143 { return INVALID; }
+            return step+1;
+        }
+        if w >> 26 == 5 {
+            pc = relative(pc as u32,w,true) as usize;
+            continue;
+        }
+        let mut take = false;
+        if (w & 0xff000010) == 0x54000000 {
+            if (w & 15) == 0 {
+                if column >= 8 || pc+2 != store(column) { return SHAPE; }
+                take = column == full;
+                column += 1;
+            } else {
+                if (w & 15) != 1 || (pc != 79 && pc != 83) { return SHAPE; }
+                take = (pc == 79 && mode == 1) || (pc == 83 && mode == 2);
+            }
+        } else if (w & 0x7e000000) == 0x34000000 {
+            if (w & 0xff00001f) != 0x34000015 || pc != 75 { return ABSENCE; }
+            take = mode == 0;
+        }
+        pc = if take { relative(pc as u32,w,false) as usize } else { pc+1 };
+    }
+    INVALID
+}
+
+fn paths(raw:&[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut normal = [0u8;143];
+    let mut stopped = [0u8;143];
+    let mut success = writer();
+    let mut full = writer();
+    let expected = [94usize,99,103,108,108];
+    let lengths = [14usize,23,32,41,50,62,73,0];
+    for mode in 0usize..5usize {
+        if mode >= 5 { return None; }
+        let name = match mode {
+            0 => copy(b"absent")?, 1 => copy(b"account")?, 2 => copy(b"month")?,
+            3 => copy(b"revision")?, _ => copy(b"match")?,
+        };
+        let length = path(&raw,mode,8,&mut normal);
+        if length != expected[mode] || length < 7 { return None; }
+        if mode != 0 { put(&mut success,b","); put(&mut full,b","); }
+        put(&mut success,b"\""); put(&mut success,&name); put(&mut success,b"\":");
+        number(&mut success,length as u64);
+        put(&mut full,b"\""); put(&mut full,&name); put(&mut full,b"\":[");
+        for col in 0usize..8usize {
+            if col >= 8 { return None; }
+            let cut = path(&raw,mode,col,&mut stopped);
+            let target = if col < 7 { lengths[col] } else { length-7 };
+            if cut != target { return None; }
+            if col != 0 { put(&mut full,b","); }
+            number(&mut full,cut as u64);
+        }
+        put(&mut full,b"]");
+    }
+    let completed = finish(success)?;
+    let interrupted = finish(full)?;
+    let mut out = writer();
+    put(&mut out,b"{\"success\":{"); put(&mut out,&completed);
+    put(&mut out,b"},\"full\":{"); put(&mut out,&interrupted);
+    put(&mut out,b"},\"success_visits\":"); decimal_bytes(&mut out,&normal,false);
+    put(&mut out,b",\"full_visits\":"); decimal_bytes(&mut out,&stopped,false);
+    put(&mut out,b",\"unvisited\":[");
+    let mut seen = 0usize;
+    let mut omitted = 0usize;
+    for i in 0usize..143usize {
+        if i >= 143 || seen >= 143 || omitted >= 143 { return None; }
+        if normal[i] != 0 { seen += 1; }
+        if normal[i] == 0 && stopped[i] == 0 {
+            if omitted != 0 { put(&mut out,b","); }
+            number(&mut out,i as u64);
+            omitted += 1;
+        }
+    }
+    if seen != 115 || omitted != 12 { return None; }
+    put(&mut out,b"],\"success_words\":"); number(&mut out,seen as u64);
+    put(&mut out,b",\"combined_words\":"); number(&mut out,(143-omitted) as u64);
+    put(&mut out,b"}");
+    finish(out)
+}
+
+fn link(raw:&[u8]) -> usize {
+    if raw.len() != 1160 { return 1; }
+    let resets = [86usize,87,89,90,91,92,97,98];
+    for i in 0usize..8usize {
+        if i >= 8 || resets[i] >= 290 { return 1; }
+        let word = load32(&raw,4*resets[i]);
+        if (word & 0xffc003ff) != 0xf90003ff { return 2; }
+        if ((word >> 10) & 4095) != (30 + 3*i) as u32 { return 3; }
+    }
+    if load32(&raw,4*185) != 0x910383e0 || load32(&raw,4*186) != 0x910683e1 { return 4; }
+    let call = load32(&raw,4*187);
+    if call >> 26 != 0x25 || relative(187,call,true) != (0x701c-0xcb8)/4 { return 5; }
+    let test = load32(&raw,4*189);
+    if load32(&raw,4*188) != 0xf1000739 || (test & 0xff00001f) != 0x54000001 ||
+       relative(189,test,false) != 101 { return 6; }
+    0
+}
+
+fn fields(raw:&[u8]) -> Option<Vec<u8>> uses alloc {
+    let pcs = [7usize,16,25,34,43,52,53,64,76,77,80,81,84,85,86,87,123,125];
+    let names = b"[\"kind\",\"scheduled\",\"collected\",\"waived\",\"count\",\"assessment\",\"assessed_count\",\"assessed_fee\",\"assessment_account\",\"account\",\"assessment_month\",\"month\",\"assessment_revision\",\"revision\",\"hash\",\"effective\",\"hash\",\"effective\"]";
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..18usize {
+        if i >= 18 || pcs[i] >= 143 { return None; }
+        let w = load32(&raw,pcs[i]*4);
+        let width = 1u64 <<% (w >> 30);
+        let offset = ((w >> 10) & 4095) as u64 * width;
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,b"{\"pc\":"); number(&mut out,pcs[i] as u64);
+        put(&mut out,b",\"name\":"); std::byte_writer::put_json(&mut out,&names,item(&names,0,i))?;
+        put(&mut out,b",\"offset\":"); number(&mut out,offset);
+        put(&mut out,b",\"size\":"); number(&mut out,width);
+        put(&mut out,b"}");
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+
+fn reject_helper(data:&[u8]) -> Option<()> {
+    match pusher::verify(&data) { Some(_) => None, None => Some(()), }
+}
+
+fn controls(selected:&[u8], caller:&[u8], helper:&[u8]) -> Option<Vec<u8>> uses alloc {
+    if helper.len() != 572 || caller.len() != 1160 { return None; }
+    reject_helper(&helper[0..568])?;
+    let extra = std::bytes::concat(&helper,b"\0\0\0\0")?;
+    reject_helper(&extra)?;
+    let pc = [1usize,7,55,90,118,138];
+    let bit = [15u32,10,12,5,16,0];
+    for i in 0usize..6usize {
+        if i >= 6 || pc[i] >= 143 { return None; }
+        let mut candidate = copy(&helper)?;
+        let changed = load32(&helper,4*pc[i]) ^ (1u32 <<% bit[i]);
+        let ok = store32(&mut candidate,4*pc[i],changed);
+        if !ok { return None; }
+        reject_helper(&candidate)?;
+    }
+    if link(&caller[0..1156]) != 1 { return None; }
+    let sites = [86usize,87,98,185,186,187,187,188,189];
+    let flips = [0u32,5,10,10,10,31,0,10,5];
+    let errors = [2usize,2,3,4,4,5,5,6,6];
+    for i in 0usize..9usize {
+        if i >= 9 || sites[i] >= 290 { return None; }
+        let mut candidate = copy(&caller)?;
+        let changed = load32(&caller,4*sites[i]) ^ (1u32 <<% flips[i]);
+        let ok = store32(&mut candidate,4*sites[i],changed);
+        if !ok || link(&candidate) != errors[i] { return None; }
+    }
+    // Enter the walker directly so the whole-function check cannot
+    // mask acceptance of a wrong conditional branch or growth target.
+    let points = [94usize,79,75,98];
+    let edits = [0x14000000u32,load32(&helper,4*79) +% 32,
+        load32(&helper,4*75) ^ 0x1000000,load32(&helper,4*98) ^ 1];
+    for i in 0usize..4usize {
+        if i >= 4 || points[i] >= 143 { return None; }
+        let mut candidate = copy(&helper)?;
+        let ok = store32(&mut candidate,4*points[i],edits[i]);
+        if !ok { return None; }
+        let mut seen = [0u8;143];
+        let mode = if i == 1 { 1usize } else { 4usize };
+        let full = if i == 3 { 0usize } else { 8usize };
+        let status = path(&candidate,mode,full,&mut seen);
+        if (i == 0 && status != INVALID) || (i == 1 && (status == 99 || status > 143)) ||
+           (i == 2 && status != ABSENCE) || (i == 3 && status != DESTINATION) { return None; }
+        match paths(&candidate) { Some(_) => { return None; }, None => (), }
+    }
+    let fixes = [ENTRY-4,ENTRY+568,CALLER+748];
+    for i in 0usize..3usize {
+        if i >= 3 { return None; }
+        let mut out = writer();
+        put(&mut out,b"[["); number(&mut out,fixes[i]); put(&mut out,b"]]");
+        let patch = finish(out)?;
+        let addr = if i == 2 { CALLER } else { ENTRY };
+        let which = if i == 2 { 0usize } else { 1usize };
+        match body(&selected,which,addr,&patch) { Some(_) => { return None; }, None => (), }
+    }
+    copy(b"[\"short helper\",\"trailing helper word\",\"save displacement\",\"kind read\",\"assessment select\",\"revision weight\",\"cold copy\",\"restore register\",\"short caller\",\"reset source\",\"reset base\",\"last length\",\"header pointer\",\"input pointer\",\"lost link\",\"wrong target\",\"countdown\",\"wrong loop target\",\"branch to self\",\"comparison skip\",\"inverted absence\",\"shifted growth call\",\"overlapping entry fixup\",\"last word fixup\",\"caller BL fixup\"]")
+}
+
+pub fn report(selected:&[u8], index:&[u8], tests:bool) -> Option<Vec<u8>> {
+    if selected.len() == 0 || index.len() == 0 { return None; }
+    let patches = std::json_value::encoded(&index,field(&index,0,b"patches"))?;
+    let caller = body(&selected,0,CALLER,&patches)?;
+    let helper = body(&selected,1,ENTRY,&patches)?;
+    let byte = body(&selected,2,0x10003a0f4,&patches)?;
+    let wide = body(&selected,3,0x100039d40,&patches)?;
+    let digest = std::sha256::hex(&caller);
+    if link(&caller) != 0 || !equal(&digest,b"036ed627376d0d4352f39304117927beca4c7212ad4aedd443e2a23cbcc83809") { return None; }
+    let bits = pusher::verify(&helper)?;
+    let record = fields(&helper)?;
+    let walks = paths(&helper)?;
+    let mut out = writer();
+    put(&mut out,b"{\"start\":"); number(&mut out,ENTRY);
+    put(&mut out,b",\"words\":"); decimal_words_le(&mut out,&helper,false);
+    put(&mut out,b",\"rejected_bits\":"); number(&mut out,bits);
+    put(&mut out,b",\"fields\":"); put(&mut out,&record);
+    put(&mut out,b",\"pushes\":[");
+    for col in 0usize..8usize {
+        if col != 0 { put(&mut out,b","); }
+        put(&mut out,b"{\"column\":"); number(&mut out,col as u64);
+        put(&mut out,b",\"store\":"); number(&mut out,store(col) as u64);
+        put(&mut out,b",\"grow\":"); number(&mut out,grow(col) as u64);
+        if col == 6 { put(&mut out,b",\"cold_store\":118"); }
+        put(&mut out,b"}");
+    }
+    put(&mut out,b"],\"growth\":{\"grow_byte\":4295205108,\"grow_word\":4295204160}");
+    put(&mut out,b",\"caller\":{\"start\":"); number(&mut out,CALLER);
+    put(&mut out,b",\"reset_pcs\":[86,87,89,90,91,92,97,98],\"length_offsets\":[240,264,288,312,336,360,384,408]");
+    put(&mut out,b",\"headers\":224,\"receipt\":416,\"call\":187,\"target\":"); number(&mut out,ENTRY);
+    put(&mut out,b",\"return_address\":"); number(&mut out,CALLER+752);
+    put(&mut out,b"},\"paths\":"); put(&mut out,&walks);
+    if tests {
+        let labels = controls(&selected,&caller,&helper)?;
+        put(&mut out,b",\"controls\":"); put(&mut out,&labels);
+    }
+    put(&mut out,b"}");
+    let data = finish(out)?;
+    let sorted = std::json_file::ordered(&data,false)?;
+    std::json_text::indented(&sorted,2)
+}

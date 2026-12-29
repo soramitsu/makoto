@@ -1,0 +1,152 @@
+use sources::location;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::boolean;
+
+pub fn origin(file: usize, start: usize) -> Option<u64> {
+    if file >= 4294967296 || start >= 4294967296 { return None; }
+    Some((file as u64) * 4294967296 + (start as u64))
+}
+
+fn mark(out: &mut Writer, sites: &mut Vec<[usize;3]>, doc: &[u8], p: usize) -> Option<()> uses alloc {
+    let loc = location(&doc,p)?;
+    let id = origin(loc[0],loc[1])?;
+    number(&mut out,id);
+    let ok = vec_try_reserve(&mut sites,1);
+    if !ok { return None; }
+    vec_push(&mut sites,loc);
+    Some(())
+}
+
+fn flag(out: &mut Writer, doc: &[u8], p: usize) -> Option<()> uses alloc {
+    if boolean(&doc,p)? { put(&mut out,b"true"); } else { put(&mut out,b"false"); }
+    Some(())
+}
+
+// levels counts list wrappers: zero for a node, one for a block, two
+// for case arms. The proof context determines the legal constructors.
+// Only fixed tags, booleans and checked naturals enter the Lean source.
+fn visit(out: &mut Writer, sites: &mut Vec<[usize;3]>, doc: &[u8], p: usize,
+         in_proof: bool, levels: usize, depth: usize) -> Option<()> uses alloc decreases depth {
+    if depth == 0 { return None; }
+    let parts = array_offsets(&doc,p)?;
+    if levels > 0 {
+        put(&mut out,b"[");
+        for i in 0usize..parts.len() {
+            if i >= parts.len() || depth == 0 || levels == 0 { return None; }
+            if i > 0 { put(&mut out,b", "); }
+            visit(&mut out,&mut sites,&doc,parts[i],in_proof,levels-1,depth-1)?;
+        }
+        put(&mut out,b"]");
+        return Some(());
+    }
+    if parts.len() == 0 { return None; }
+    let tag = string(&doc,parts[0])?;
+    if equal(&tag,b"assume") {
+        if parts.len() != 2 { return None; }
+        put(&mut out,b"(.assume ");
+        mark(&mut out,&mut sites,&doc,parts[1])?;
+        put(&mut out,b")");
+    } else if equal(&tag,b"assertion") {
+        if parts.len() != 2 { return None; }
+        if is_value(&doc,parts[1],b"null") {
+            if in_proof { put(&mut out,b".assertion"); } else { put(&mut out,b"(.assertion none)"); }
+        } else {
+            let body = array_offsets(&doc,parts[1])?;
+            if body.len() != 2 { return None; }
+            if in_proof { put(&mut out,b"(.byBlock "); } else { put(&mut out,b"(.assertion (some ("); }
+            flag(&mut out,&doc,body[0])?;
+            if in_proof { put(&mut out,b" "); } else { put(&mut out,b", "); }
+            visit(&mut out,&mut sites,&doc,body[1],true,1,depth-1)?;
+            if in_proof { put(&mut out,b")"); } else { put(&mut out,b")))"); }
+        }
+    } else if in_proof && (equal(&tag,b"binding") || equal(&tag,b"call")) {
+        if parts.len() != 1 { return None; }
+        put(&mut out,b".");
+        put(&mut out,&tag);
+    } else if !in_proof && (equal(&tag,b"block") || equal(&tag,b"operands") || equal(&tag,b"proof")) {
+        if parts.len() != 2 { return None; }
+        put(&mut out,b"(.");
+        put(&mut out,&tag);
+        put(&mut out,b" ");
+        visit(&mut out,&mut sites,&doc,parts[1],equal(&tag,b"proof"),1,depth-1)?;
+        put(&mut out,b")");
+    } else if !in_proof && equal(&tag,b"shortCircuit") {
+        if parts.len() != 4 { return None; }
+        put(&mut out,b"(.shortCircuit ");
+        flag(&mut out,&doc,parts[1])?;
+        put(&mut out,b" ");
+        visit(&mut out,&mut sites,&doc,parts[2],false,0,depth-1)?;
+        put(&mut out,b" ");
+        visit(&mut out,&mut sites,&doc,parts[3],false,0,depth-1)?;
+        put(&mut out,b")");
+    } else {
+        let branch = equal(&tag,b"branch");
+        let arms = equal(&tag,b"cases");
+        if !branch && !arms && (in_proof || !equal(&tag,b"loop")) { return None; }
+        put(&mut out,b"(.");
+        put(&mut out,&tag);
+        let body = if in_proof { 1usize } else { 2usize };
+        if parts.len() != body + (if branch { 2usize } else { 1usize }) { return None; }
+        if !in_proof {
+            if parts.len() < 2 { return None; }
+            put(&mut out,b" ");
+            visit(&mut out,&mut sites,&doc,parts[1],false,0,depth-1)?;
+        }
+        if body >= parts.len() { return None; }
+        put(&mut out,b" ");
+        visit(&mut out,&mut sites,&doc,parts[body],in_proof,if arms { 2usize } else { 1usize },depth-1)?;
+        if branch {
+            if parts.len()-body < 2 { return None; }
+            put(&mut out,b" ");
+            visit(&mut out,&mut sites,&doc,parts[body+1],in_proof,1,depth-1)?;
+        }
+        put(&mut out,b")");
+    }
+    Some(())
+}
+
+pub fn project(doc: &[u8], decls: &[Decl]) -> Option<Syntax> {
+    let mut out = writer();
+    let mut sites: Vec<Vec<[usize;3]>> = vec_new();
+    put(&mut out,b"[");
+    for i in 0usize..decls.len() {
+        if i >= decls.len() { return None; }
+        if i > 0 { put(&mut out,b", "); }
+        let mut local: Vec<[usize;3]> = vec_new();
+        let p = decls[i].body;
+        if equal(&decls[i].tag,b"other") {
+            put(&mut out,b".other");
+        } else if equal(&decls[i].tag,b"axiomDecl") {
+            put(&mut out,b"(.axiomDecl ");
+            mark(&mut out,&mut local,&doc,p)?;
+            put(&mut out,b")");
+        } else {
+            let in_proof = equal(&decls[i].tag,b"lemma");
+            if in_proof {
+                put(&mut out,b"(.lemma ");
+                number(&mut out,i as u64);
+                put(&mut out,b" ");
+            } else {
+                if !equal(&decls[i].tag,b"function") { return None; }
+                put(&mut out,b"(.function ");
+            }
+            visit(&mut out,&mut local,&doc,p,in_proof,1,128)?;
+            put(&mut out,b")");
+        }
+        let room = vec_try_reserve(&mut sites,1);
+        if !room { return None; }
+        vec_push(&mut sites,local);
+    }
+    put(&mut out,b"]");
+    let text = finish(out)?;
+    if sites.len() != decls.len() || text.len() < 2 { return None; }
+    Some(Syntax { text:text,sites:sites })
+}

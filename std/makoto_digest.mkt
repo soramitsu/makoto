@@ -3,14 +3,35 @@ use std::bytes::concat;
 use std::bytes::find;
 use std::sha256::hex;
 
-pub fn v1(kind: &[u8], data: &[u8]) -> Option<Vec<u8>> {
+pub fn frame_v1(kind: &[u8], data: &[u8]) -> Option<Vec<u8>> {
     if kind.len() == 0 || find(&kind, b"\0", 0) < kind.len() { return None; }
     let mut framed = concat(b"makoto.", &kind)?;
     let tagged = append(&mut framed, b".v1\0");
     if !tagged { return None; }
     let full = append(&mut framed, &data);
     if !full { return None; }
-    if framed.len() as u64 > 2305843009213693951 { return None; }
+    if framed.len() < 12 || framed.len() as u64 > 2305843009213693951 { return None; }
+    Some(framed)
+}
+
+pub fn v1(kind: &[u8], data: &[u8]) -> Option<Vec<u8>> {
+    let framed = frame_v1(&kind, &data)?;
     let digest = hex(&framed);
     concat(b"sha256:", &digest)
+}
+
+pub fn key(digest: &[u8]) -> Option<Vec<u8>> {
+    if digest.len() != 71 || !std::bytes::starts_with(&digest,b"sha256:")
+        || !std::hex::is_lowercase(&digest[7..71]) { return None; }
+    std::bytes::copy(&digest[7..71])
+}
+
+pub fn load_v1(kind: &[u8], directory: &[u8], digest: &[u8], limit: usize) -> Option<Vec<u8>> {
+    if directory.len() == 0 || kind.len() == 0 || find(&kind,b"\0",0) < kind.len() { return None; }
+    let filename = key(&digest)?;
+    let path = match std::path::join(&directory,&filename) { Ok(p) => p, Err(_) => { return None; }, };
+    let data = match std::fs::read(&path,limit) { Ok(d) => d, Err(_) => { return None; }, };
+    let actual = v1(&kind,&data)?;
+    if !std::bytes::equal(&digest,&actual) { return None; }
+    Some(data)
 }

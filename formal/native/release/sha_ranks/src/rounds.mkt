@@ -1,0 +1,124 @@
+use common::number_at;
+use common::digest;
+use common::words;
+use std::bit_fields::sign_extend;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::copy;
+use std::decimal::digits;
+use std::hex::is_lowercase;
+use std::json::field;
+use std::json_string::encode;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::little_endian::load32;
+use std::template::render;
+
+fn identity(name: &[u8]) -> Option<u64> {
+    if equal(&name,b"sha2") { return Some(1); }
+    if equal(&name,b"sha512") { return Some(2); }
+    None
+}
+
+// The round counts propose an execution length. FixedRounds independently
+// checks the abstract execution of the complete instruction array.
+fn count(code: &[u8], wide: bool) -> Option<[u64;3]> {
+    if code.len() == 0 || code.len()%4 != 0 || code.len() > 1048576 { return None; }
+    let rounds = if wide { [128u64,64,80] } else { [48u64,64,0] };
+    let mut index = 0usize;
+    let mut total = (code.len()/4) as u64;
+    let mut first = 0u64;
+    let mut change = 0u64;
+    for i in 0usize..code.len()/4 {
+        if i >= 262144 || i*4+4 > code.len() { return None; }
+        let w = load32(&code,i*4) as u64;
+        if (w & 0xff00001f) == 0x54000001 {
+            let disp = sign_extend((w >> 5)&524287,19)?;
+            if disp >= 0 || disp < -262144 || index >= 3 { return None; }
+            let n = rounds[index];
+            if index == 0 { first = i as u64; change = w & 0xff00001f; }
+            let span = (1-disp) as u64;
+            if span > 262145 { return None; }
+            // The straight-line count already pays for the first traversal.
+            let extra = match n {
+                48 => 47*span, 64 => 63*span, 80 => 79*span, 128 => 127*span,
+                _ => { return None; },
+            };
+            if extra > u64::MAX-total { return None; }
+            total = total + extra;
+            index = index+1;
+        }
+    }
+    if index != (if wide { 3usize } else { 2usize }) { return None; }
+    Some([total,first,change])
+}
+
+fn compressor(name: &[u8], pc: u64, code: &[u8], template: &[u8], details: &[u8],
+              jobs: &mut Writer, entries: &mut Writer) -> Option<()> uses alloc {
+    let wide = identity(&name)? == 2;
+    let module = if wide { copy(b"CompressorSha512")? } else { copy(b"CompressorSha2")? };
+    let stats = count(&code,wide)?;
+    if pc > u64::MAX-1048576 || stats[1] >= 262144 || pc%4 != 0 { return None; }
+    let args = [copy(&module)?,words(&code,code.len(),0)?,digits(stats[0])?,
+                words(&code,stats[1] as usize,stats[2])?,digits(stats[1])?];
+    let source = render(&template,&args)?;
+    let fields = [copy(&name)?,digits(pc)?,digits((code.len()/4) as u64)?,digits(stats[0])?,
+                  digest(&code)?,digest(&source)?,digits(pc+4*stats[1])?];
+    let row = render(&details,&fields)?;
+    put(&mut entries,&row);
+    let quoted = encode(&source)?;
+    put(&mut jobs,b"[\"");
+    put(&mut jobs,&module);
+    put(&mut jobs,b"\",");
+    put(&mut jobs,&quoted);
+    put(&mut jobs,b"]");
+    Some(())
+}
+
+pub fn rounds(d: &[u8], code: &[u8], model: &[u8], template: &[u8], receipt: &[u8], details: &[u8])
+    -> Option<Vec<u8>>
+{
+    if code.len() == 0 { return None; }
+    let expected = array_offsets(&d,field(&d,0,b"modules"))?;
+    let units = array_offsets(&d,field(&d,0,b"units"))?;
+    let mut required = 0u64;
+    for i in 0usize..expected.len() {
+        if i >= expected.len() { return None; }
+        let name = string(&d,expected[i])?;
+        required = required | identity(&name)?;
+    }
+    if required == 0 { return None; }
+    let mut visited = 0u64;
+    let mut at = 0usize;
+    let mut entries = writer();
+    let mut jobs = writer();
+    put(&mut jobs,b"[[");
+    for i in 0usize..units.len() {
+        if i >= units.len() { return None; }
+        let row = units[i];
+        let name = string(&d,field(&d,row,b"name"))?;
+        let bit = identity(&name)?;
+        if (visited&bit) != 0 { return None; }
+        visited = visited|bit;
+        let size = number_at(&d,row,b"size")?;
+        let pc = number_at(&d,row,b"pc")?;
+        if size > 1048576 || at > 2097152 { return None; }
+        let stop = at+(size as usize);
+        if stop > code.len() || stop < at { return None; }
+        if i > 0 { put(&mut jobs,b","); put(&mut entries,b","); }
+        compressor(&name,pc,&code[at..stop],&template,&details,&mut jobs,&mut entries)?;
+        at = stop;
+    }
+    if at != code.len() || visited != required { return None; }
+    let image = string(&d,field(&d,0,b"image_sha256"))?;
+    if image.len() != 64 || !is_lowercase(&image) { return None; }
+    let facts = [image,finish(entries)?,digest(&model)?];
+    let report = render(&receipt,&facts)?;
+    put(&mut jobs,b"],");
+    put(&mut jobs,&report);
+    put(&mut jobs,b"]");
+    finish(jobs)
+}

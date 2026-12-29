@@ -1,0 +1,346 @@
+// Each observation is [entry, declaration, fingerprint, byte offset,
+// length, [[source site, diagnostic PC], ...]]. The words below come
+// from the same read-only snapshot as the linked diagnostic decoder.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::put_json;
+use std::byte_writer::decimal_words_le;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::decimal::digits;
+use std::json::field;
+use std::json::item;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::json_string::encode;
+use std::little_endian::load32;
+
+fn at(d: &[u8], p: usize, i: usize) -> Option<u64> {
+    unsigned(&d,item(&d,p,i))
+}
+
+fn function(d: &[u8], name: &[u8]) -> usize {
+    field(&d,field(&d,0,b"functions"),&name)
+}
+
+fn stub(d: &[u8], name: &[u8]) -> Option<u64> {
+    unsigned(&d,field(&d,field(&d,0,b"symbols"),&name))
+}
+
+pub fn review(plan: &[u8], d: &[u8], inventory: &[u8]) -> Option<()> {
+    if inventory.len() == 0 { return None; }
+    let rows = array_offsets(&inventory,0)?;
+    let routines = member_offsets(&d,field(&d,0,b"functions"))?;
+    for i in 0usize..routines.len() {
+        if i >= routines.len() { return None; }
+        let row = routines[i].value;
+        let fid = at(&d,row,1)? as usize;
+        if fid >= rows.len() { return None; }
+        let key = string(&d,routines[i].key)?;
+        let name = string(&inventory,item(&inventory,rows[fid],0))?;
+        if equal(&key,b"private literal::format") {
+            if !equal(&name,b"literal::format") || !std::json::is_value(&d,item(&d,row,2),b"null") { return None; }
+        } else {
+            if !equal(&key,&name) { return None; }
+            let hash = string(&inventory,item(&inventory,rows[fid],2))?;
+            let observed = string(&d,item(&d,row,2))?;
+            if !equal(&hash,&observed) { return None; }
+        }
+    }
+    let pairs = member_offsets(&plan,field(&plan,0,b"fingerprints"))?;
+    if pairs.len() != 25 { return None; }
+    for i in 0usize..pairs.len() {
+        if i >= pairs.len() { return None; }
+        let name = string(&plan,pairs[i].key)?;
+        let want = string(&plan,pairs[i].value)?;
+        let found = string(&d,item(&d,function(&d,&name),2))?;
+        if !equal(&want,&found) {
+            eprint_bytes(b"changed checked fault source: ");
+            eprint_bytes(&name);
+            eprint_bytes(b"\n");
+            return None;
+        }
+    }
+    Some(())
+}
+
+fn sites(plan: &[u8], rule: usize, d: &[u8], row: usize, entry: u64, size: usize)
+    -> Option<Vec<u64>> uses alloc
+{
+    let keys = array_offsets(&plan,field(&plan,rule,b"source_sites"))?;
+    let points = array_offsets(&d,item(&d,row,5))?;
+    if keys.len() != points.len() || size < 40 { return None; }
+    let mut pcs: Vec<u64> = vec_new();
+    let mut last = entry;
+    for i in 0usize..points.len() {
+        if i >= keys.len() || i >= points.len() { return None; }
+        let site = string(&d,item(&d,points[i],0))?;
+        let expected = string(&plan,keys[i])?;
+        let pc = at(&d,points[i],1)?;
+        if !equal(&site,&expected) || pc < last || pc < entry || pc%4 != 0 ||
+            pc-entry > (size-40) as u64 || pc > u64::MAX-40 { return None; }
+        let ok = vec_try_reserve(&mut pcs,1);
+        if !ok { return None; }
+        vec_push(&mut pcs,pc);
+        last = pc+40;
+    }
+    Some(pcs)
+}
+
+fn add(args: &mut Vec<Vec<u8>>, value: Vec<u8>) -> Option<()> uses alloc {
+    let ok = vec_try_reserve(&mut args,1);
+    if !ok { return None; }
+    vec_push(&mut args,value);
+    Some(())
+}
+
+fn word_range(w: &mut Writer, code: &[u8], start: usize, stop: usize) -> Option<()> uses alloc {
+    if start > stop || stop > code.len() || start%4 != 0 || stop%4 != 0 { return None; }
+    put(&mut w,b" ");
+    decimal_words_le(&mut w,&code[start..stop],true);
+    Some(())
+}
+
+fn wide(code: &[u8], entry: u64, pcs: &[u64], write: bool) -> Option<Vec<u8>> uses alloc {
+    let mut body = copy(&code)?;
+    if write {
+        if pcs.len() != 3 || entry > u64::MAX-368 || pcs[0] != entry+196 ||
+            pcs[1] != entry+328 || pcs[2] != entry+368 { return None; }
+    } else {
+        if pcs.len() != 2 || entry > u64::MAX-352 || pcs[0] != entry+312 ||
+            pcs[1] != entry+352 { return None; }
+    }
+    for i in 0usize..pcs.len() {
+        if i >= pcs.len() || pcs[i] < entry { return None; }
+        let a = (pcs[i]-entry) as usize;
+        if a > body.len() || body.len()-a < 40 { return None; }
+        for j in 0usize..40 {
+            if a > body.len() || j >= body.len()-a { return None; }
+            body[a+j] = 0;
+        }
+    }
+    let mut out = writer();
+    decimal_words_le(&mut out,&body,true);
+    finish(out)
+}
+
+// Resolve the literal load of the closed map fixture inside __TEXT.
+// The remaining two bytes are materialized by a MOVZ.
+fn address(code: &[u8], entry: u64) -> Option<u64> {
+    if code.len() < 36 || entry > 0xffffffff { return None; }
+    let adrp = load32(&code,16);
+    let load = load32(&code,20);
+    let bits = ((adrp/32)%524288)*4 + (adrp/536870912)%4;
+    let delta = if bits >= 1048576 { bits as i64 - 2097152 } else { bits as i64 };
+    if delta < -1048576 || delta >= 1048576 { return None; }
+    let pc = entry as i64+16;
+    let addr = pc - pc%4096 + 4096*delta + 8*((load/1024)%4096) as i64;
+    if addr < 0 { return None; }
+    Some(addr as u64)
+}
+
+fn literal(core: &[u8], fid: u64) -> Option<[u8;6]> uses alloc {
+    let f = item(&core,field(&core,0,b"fns"),fid as usize);
+    let node = item(&core,field(&core,f,b"body"),0);
+    let assign = field(&core,field(&core,node,b"kind"),b"Let");
+    let values = array_offsets(&core,field(&core,field(&core,assign,b"rv"),b"Array"))?;
+    if values.len() != 6 { return None; }
+    let mut out = [0u8;6];
+    for i in 0usize..6 {
+        if i >= values.len() { return None; }
+        let k = field(&core,field(&core,values[i],b"Const"),b"Int");
+        let text = string(&core,field(&core,k,b"value"))?;
+        let n = std::decimal::parse_u64(&text)?;
+        if n > 255 { return None; }
+        out[i] = n as u8;
+    }
+    Some(out)
+}
+
+fn loaded(image: &[u8], layout: &[u8], addr: u64) -> Option<u32> uses alloc {
+    let segments = array_offsets(&layout,field(&layout,0,b"segments"))?;
+    let mut word = 0u32;
+    let mut seen = false;
+    for i in 0usize..segments.len() {
+        if i >= segments.len() { return None; }
+        let row = segments[i];
+        let name = at(&layout,row,0)? as usize;
+        if name > image.len() || image.len()-name < 16 { return None; }
+        if !equal(&image[name..name+7],b"__TEXT\0") { continue; }
+        if seen { return None; }
+        let base = at(&layout,row,1)?;
+        let off = at(&layout,row,3)?;
+        let size = at(&layout,row,4)?;
+        if addr < base || size < 4 || addr-base > size-4 { return None; }
+        if off > image.len() as u64 || addr-base > image.len() as u64-off { return None; }
+        let start = (off+(addr-base)) as usize;
+        if start > image.len() || image.len()-start < 4 { return None; }
+        word = load32(&image,start);
+        seen = true;
+    }
+    if !seen { return None; }
+    Some(word)
+}
+
+fn map_route(args: &mut Vec<Vec<u8>>, core: &[u8], image: &[u8], layout: &[u8], d: &[u8],
+             row: usize, code: &[u8], entry: u64, dest: u64) -> Option<()> uses alloc {
+    if code.len() < 460 || entry > u64::MAX-340 { return None; }
+    let addr = address(&code,entry)?;
+    let bytes = literal(&core,at(&d,row,1)?)?;
+    let pair = bytes[4] as u32 + 256*(bytes[5] as u32);
+    if pair > 65535 || loaded(&image,&layout,addr)? != load32(&bytes,0)
+        || load32(&code,32) != 0x52800008 + pair*32 { return None; }
+    let callee = at(&d,function(&d,b"collections::next_entry"),0)?;
+    let mut expr = writer();
+    put(&mut expr,b"mapRoute ");
+    number(&mut expr,entry);
+    put(&mut expr,b" ");
+    number(&mut expr,addr);
+    put(&mut expr,b" ");
+    number(&mut expr,callee);
+    word_range(&mut expr,&code,0,116)?;
+    word_range(&mut expr,&code,240,256)?;
+    word_range(&mut expr,&code,280,292)?;
+    word_range(&mut expr,&code,416,460)?;
+    add(&mut args,finish(expr)?)?;
+    add(&mut args,digits(entry+340)?)?;
+    add(&mut args,digits(dest)?)?;
+    add(&mut args,digits(bytes[0] as u64)?)
+}
+
+fn other_route(args: &mut Vec<Vec<u8>>, index: usize, d: &[u8], code: &[u8], entry: u64,
+               pcs: &[u64]) -> Option<()> uses alloc {
+    if pcs.len() == 0 || pcs[0] < entry { return None; }
+    let flag = if index == 1 || index == 2 { copy(b"true")? } else { copy(b"false")? };
+    if index == 2 || index == 3 {
+        let full = wide(&code,entry,&pcs,index == 2)?;
+        add(&mut args,full)?;
+        return add(&mut args,flag);
+    }
+    let mut expr = writer();
+    if index < 2 {
+        put(&mut expr,b"beginGuard ");
+        put(&mut expr,&flag);
+        put(&mut expr,b" ");
+    } else if index == 4 { put(&mut expr,b"wordRoutes "); }
+    else if index == 5 { put(&mut expr,b"copyRoutes "); }
+    else if index == 6 { put(&mut expr,b"bytesRoutes "); }
+    else if index == 7 { put(&mut expr,b"arrayRoutes "); }
+    else if index == 8 { put(&mut expr,b"writeRoutes "); }
+    else { return None; }
+    number(&mut expr,entry);
+    if index == 5 || index == 6 {
+        let memcpy = stub(&d,b"_memcpy")?;
+        let memmove = stub(&d,b"_memmove")?;
+        put(&mut expr,b" ");
+        number(&mut expr,memcpy);
+        put(&mut expr,b" ");
+        number(&mut expr,memmove);
+    }
+    let stop = (pcs[0]-entry) as usize;
+    word_range(&mut expr,&code,0,stop)?;
+    if index == 7 || index == 8 {
+        if stop > code.len() || code.len()-stop < 40 || pcs.len() < 2 || pcs[1] < entry { return None; }
+        word_range(&mut expr,&code,stop+40,(pcs[1]-entry) as usize)?;
+        let mut next = pcs[1];
+        for i in 1usize..pcs.len() {
+            if i >= pcs.len() || pcs[i] != next || next > u64::MAX-40 { return None; }
+            next += 40;
+        }
+        if next < entry || next-entry != code.len() as u64 { return None; }
+    }
+    add(&mut args,finish(expr)?)?;
+    if index < 2 {
+        add(&mut args,digits(pcs[0])?)?;
+        return add(&mut args,flag);
+    }
+    if index == 5 {
+        if pcs.len() != 2 { return None; }
+        add(&mut args,digits(pcs[1])?)?;
+        return add(&mut args,digits(pcs[0])?);
+    }
+    if index >= 7 {
+        let mut jumps = writer();
+        put(&mut jumps,b"[");
+        for i in 0usize..pcs.len() {
+            if i >= pcs.len() { return None; }
+            if i > 0 { put(&mut jumps,b", "); }
+            number(&mut jumps,pcs[i]);
+        }
+        put(&mut jumps,b"]");
+        return add(&mut args,finish(jumps)?);
+    }
+    for i in 0usize..pcs.len() {
+        if i >= pcs.len() { return None; }
+        add(&mut args,digits(pcs[i])?)?;
+    }
+    Some(())
+}
+
+fn emit(out: &mut Writer, plan: &[u8], rule: usize, pcs: &[u64], label: &[u8], lean: &[u8])
+    -> Option<()> uses alloc {
+    put(&mut out,b"{\"caller\":");
+    put_json(&mut out,&plan,field(&plan,rule,b"caller"))?;
+    put(&mut out,b",\"source_sites\":");
+    put_json(&mut out,&plan,field(&plan,rule,b"source_sites"))?;
+    put(&mut out,b",\"domain\":");
+    put_json(&mut out,&plan,field(&plan,rule,b"domain"))?;
+    put(&mut out,b",\"diagnostic_pcs\":[");
+    for i in 0usize..pcs.len() {
+        if i >= pcs.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        number(&mut out,pcs[i]);
+    }
+    let claim = encode(&label)?;
+    let code = encode(&lean)?;
+    put(&mut out,b"],\"theorem\":");
+    put(&mut out,&claim);
+    put(&mut out,b",\"lean\":");
+    put(&mut out,&code);
+    put(&mut out,b"}");
+    Some(())
+}
+
+pub fn generate(core: &[u8], d: &[u8], raw: &[u8], image: &[u8], layout: &[u8], plan: &[u8], templates: &[u8])
+    -> Option<Vec<u8>> {
+    if core.len() == 0 || image.len() == 0 || raw.len() == 0 { return None; }
+    let entries = array_offsets(&plan,field(&plan,0,b"entries"))?;
+    if entries.len() != 10 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let rule = entries[i];
+        let name = string(&plan,field(&plan,rule,b"caller"))?;
+        let kind = string(&plan,field(&plan,rule,b"theorem"))?;
+        let row = function(&d,&name);
+        let pc = at(&d,row,0)?;
+        let start = at(&d,row,3)? as usize;
+        let size = at(&d,row,4)? as usize;
+        if start > raw.len() || size > raw.len()-start || pc%4 != 0 || size%4 != 0 { return None; }
+        let pcs = sites(&plan,rule,&d,row,pc,size)?;
+        if pcs.len() == 0 { return None; }
+        let mut args: Vec<Vec<u8>> = vec_new();
+        let entry = digits(pc)?;
+        let label = concat(&kind,&entry)?;
+        add(&mut args,entry)?;
+        add(&mut args,copy(&label)?)?;
+        if i == 9 {
+            map_route(&mut args,&core,&image,&layout,&d,row,&raw[start..start+size],pc,pcs[0])?;
+        } else {
+            other_route(&mut args,i,&d,&raw[start..start+size],pc,&pcs)?;
+        }
+        let template = string(&templates,field(&templates,0,&kind))?;
+        let lean = std::template::render(&template,&args)?;
+        if i > 0 { put(&mut out,b","); }
+        emit(&mut out,&plan,rule,&pcs,&label,&lean)?;
+    }
+    put(&mut out,b"]");
+    finish(out)
+}

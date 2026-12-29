@@ -15,7 +15,7 @@ import struct
 from core_expr import Terms, boolean, num
 from crc16 import logic_mask
 from crc64_edges import POLY
-from flow import signed
+from macho import signed
 from core_binding import FORMAL
 from macho import Image, require
 from prepared_frame import FramePath, MASK, Stack, Word, lit

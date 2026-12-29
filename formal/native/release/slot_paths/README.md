@@ -24,7 +24,7 @@ well. The image commands regenerate the observations, including the
 separate ABI and instruction checks. Use a direct proof from the same image.
 
 `slot_paths cases` supplies the 576 combinations for the independent
-[caller interpreter](../../span_calls.py). `slot_paths tags OBS MODEL THEOREM`
+[caller interpreter](../../checked_calls/src/machine.mkt). `slot_paths tags OBS MODEL THEOREM`
 checks the visited instructions and the list of stores for each case
 against the actual indexed stores in each body.
 

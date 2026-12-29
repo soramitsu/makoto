@@ -1,0 +1,207 @@
+use std::bit_fields::relative;
+use std::little_endian::load32;
+
+pub fn word(code: &[u8], p: usize) -> Option<u64> {
+    if p >= 16384 || 4*p+4 > code.len() { return None; }
+    Some(load32(&code,4*p) as u64)
+}
+
+// For B/BL, B.cond, CBZ/CBNZ and TBZ/TBNZ the immediate gives a
+// displacement in words from the branch. No branch is usize::MAX.
+fn target(code: &[u8], pc: usize) -> Option<usize> {
+    let w = word(&code,pc)?;
+    let base = pc as u64;
+    if w&0x7c000000 == 0x14000000 {
+        return Some(relative(base,w&0x3ffffff,26,0)? as usize);
+    }
+    if w&0xff000010 == 0x54000000 || w&0x7e000000 == 0x34000000 {
+        return Some(relative(base,(w>>5)&0x7ffff,19,0)? as usize);
+    }
+    if w&0x7e000000 == 0x36000000 {
+        return Some(relative(base,(w>>5)&0x3fff,14,0)? as usize);
+    }
+    Some(usize::MAX)
+}
+
+fn stride(code: &[u8], body: usize, last: usize, copy: bool) -> Option<Stride> {
+    let size = code.len()/4;
+    if size > 16384 || body < 12 || body >= last || last >= 16384 { return None; }
+    let start = body-12;
+    let mut init = usize::MAX;
+    for i in 0usize..start {
+        if word(&code,i)?&0xfffffc00 == 0xf101c000 { init = i; }
+    }
+    if init >= start { return None; }
+    let mut exits = [0usize;2];
+    let mut count = 0usize;
+    for i in init..start {
+        if word(&code,i)?&0xff00001f == 0x54000003 {
+            let to = target(&code,i)?;
+            if to <= last || to >= size || to < init || count >= 2 { return None; }
+            exits[count] = to-init;
+            count += 1;
+        }
+    }
+    if count != 2 { return None; }
+    let merge = last+1;
+    let residual = merge+42;
+    let back = residual+3;
+    if back >= size { return None; }
+    let stop = target(&code,residual+1)?;
+    let mut tail = usize::MAX;
+    for i in back..size {
+        if target(&code,i)? == back {
+            tail = i;
+            break;
+        }
+    }
+    if tail >= 16384 || stop <= tail || stop >= size || stop <= residual { return None; }
+    for i in 0usize..size {
+        let to = target(&code,i)?;
+        if to > init && to <= last && (i != last || to != body) { return None; }
+        if to > merge && to <= tail && (i != tail || to != back) { return None; }
+        let indirect = word(&code,i)?&0xfffffc1f;
+        if indirect == 0xd61f0000 || indirect == 0xd63f0000 { return None; }
+    }
+    let bridge = target(&code,tail+1)?;
+    if tail < init { return None; }
+    if bridge <= tail+1 || bridge >= size || bridge != stop || exits[1] != tail+2-init {
+        return None;
+    }
+    Some(Stride { copy:copy,first:init,body:start,merge:merge,residual:residual,end:tail+1,
+                  short:exits[0],short_init:exits[1],skip:stop-residual,bridge_end:bridge })
+}
+
+// The short initializer rejoins at the first merge. Each pair contains
+// its guarded merge, then the optional absorption of the next 4, 2 or 1 lanes.
+fn small_groups(code: &[u8], wide: &Stride, rows: &mut Vec<Small>) -> Option<()> uses alloc {
+    let size = code.len()/4;
+    if size == 0 || size > 16384 || wide.end >= 16384 || wide.first >= 16384 || wide.short >= 16384 {
+        return None;
+    }
+    let mut start = wide.bridge_end;
+    let mut entries = [usize::MAX;11];
+    entries[0] = wide.end+1;
+    let counts = [4usize,2usize,1usize];
+    for group in 0usize..3usize {
+        if group >= 3 || start >= 16384 { return None; }
+        let n = counts[group];
+        let mut guard = usize::MAX;
+        for i in start..start+85 {
+            if i >= 16469 || i+1 >= size { break; }
+            if word(&code,i+1)?&0xff000010 == 0x54000000 {
+                guard = i;
+                break;
+            }
+        }
+        if guard >= 16384 || guard <= start { return None; }
+        let absorb = guard+2;
+        let next = target(&code,guard+1)?;
+        let tail = if n == 1 || wide.copy { 3usize } else if n == 4 { 2usize } else { 1usize };
+        if next >= size || next <= guard || next <= tail || next-tail <= absorb { return None; }
+        let ready = vec_try_reserve(&mut rows,1);
+        if !ready { return None; }
+        vec_push(&mut rows,Small {copy:wide.copy,absorb:false,lanes:n,
+                 first:start,control:guard,end:absorb,guard:next-guard});
+        let second = vec_try_reserve(&mut rows,1);
+        if !second { return None; }
+        vec_push(&mut rows,Small {copy:wide.copy,absorb:true,lanes:n,
+                 first:absorb,control:next-tail,end:next,guard:0});
+        entries[3*group+1] = start;
+        entries[3*group+2] = guard;
+        entries[3*group+3] = absorb;
+        if n == 1 {
+            if guard != wide.first+wide.short { return None; }
+            entries[10] = absorb+1;
+        }
+        start = next;
+    }
+    for i in 0usize..size {
+        let to = target(&code,i)?;
+        if to > wide.end && to < start {
+            let mut found = false;
+            for j in 0usize..11usize {
+                if j >= 11 { return None; }
+                if entries[j] == to { found = true; }
+            }
+            if !found { return None; }
+        }
+    }
+    Some(())
+}
+
+fn reductions(code: &[u8]) -> Option<Vec<Reduction>> uses alloc {
+    let size = code.len()/4;
+    if size > 16384 { return None; }
+    let mut rows: Vec<Reduction> = vec_new();
+    let mut base = 0usize;
+    let mut fold = 0usize;
+    let mut barrett = 0usize;
+    for p in 0usize..size {
+        if p >= 16384 || rows.len() > 5 || base > 1 || fold > 2 || barrett > 2 { return None; }
+        let w = word(&code,p)?;
+        let mut first = p;
+        let mut end = p+8;
+        let mut kind = Kind::Base;
+        if w == 0xd28c7aa9 {
+            base += 1;
+        } else if w == 0xd28be80c {
+            fold += 1;
+            end = p+4;
+            kind = Kind::Fold;
+        } else if w == 0x4e180421 {
+            if p < 2 { return None; }
+            barrett += 1;
+            first = p-2;
+            end = p+10;
+            kind = Kind::Barrett;
+        } else { continue; }
+        if end > size { return None; }
+        for i in 0usize..size {
+            let to = target(&code,i)?;
+            if first < to && to < end { return None; }
+        }
+        let ready = vec_try_reserve(&mut rows,1);
+        if !ready { return None; }
+        vec_push(&mut rows,Reduction {kind:kind,first:first,end:end});
+    }
+    if base != 1 || fold != 2 || barrett != 2 { return None; }
+    Some(rows)
+}
+
+pub fn discover(code: &[u8]) -> Option<Schedule> {
+    if code.len() == 0 || code.len() > 65536 || code.len()%4 != 0 { return None; }
+    let mut strides: Vec<Stride> = vec_new();
+    let mut small: Vec<Small> = vec_new();
+    let mut copy_seen = false;
+    let mut read_seen = false;
+    for p in 0usize..code.len()/4 {
+        if word(&code,p)?&0xff00001f != 0x54000008 { continue; }
+        let body = target(&code,p)?;
+        if body < 12 || body >= p { continue; }
+        // Discovery only. Lean decodes every word in the proposed block.
+        let mut products = 0usize;
+        let mut copy = false;
+        for i in body..p {
+            let op = word(&code,i)?;
+            if products >= 16384 { return None; }
+            if op&0xbfe0fc00 == 0x0ee0e000 { products += 1; }
+            if op&0xffc00000 == 0xad000000 { copy = true; }
+        }
+        if products < 28 { continue; }
+        if copy {
+            if copy_seen { return None; }
+            copy_seen = true;
+        } else {
+            if read_seen { return None; }
+            read_seen = true;
+        }
+        let block = stride(&code,body,p,copy)?;
+        small_groups(&code,&block,&mut small)?;
+        let ready = vec_try_reserve(&mut strides,1);
+        if !ready { return None; }
+        vec_push(&mut strides,block);
+    }
+    if !copy_seen || !read_seen { return None; }
+    Some(Schedule {strides:strides,small:small,reductions:reductions(&code)?})
+}

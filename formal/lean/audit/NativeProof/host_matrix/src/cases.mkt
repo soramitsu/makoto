@@ -1,0 +1,101 @@
+use std::bytes::copy;
+use std::byte_fields::column;
+use std::byte_fields::line;
+use std::byte_fields::separated;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::number128;
+use std::byte_writer::finish;
+use std::bytes::occurrences;
+use std::decimal::canonical_u64;
+use std::decimal::canonical_i128;
+use std::integer::unsigned_abs_i128;
+
+fn fields(out: &mut Writer, row: &[u8], initial: bool) -> Option<()> uses alloc {
+    let mut pos = 0usize;
+    while pos < row.len()
+        decreases row.len() - pos
+    {
+        let part = separated(&row,pos,44)?;
+        let value = canonical_i128(&row[pos..part.end])?;
+        let magnitude = unsigned_abs_i128(value);
+        if !initial || pos != 0 { put(&mut out,b","); }
+        if value < 0 { put(&mut out,b"1,"); } else { put(&mut out,b"0,"); }
+        number128(&mut out,magnitude % 18446744073709551616u128);
+        put(&mut out,b",");
+        number128(&mut out,magnitude / 18446744073709551616u128);
+        if part.next <= pos { return None; }
+        pos = part.next;
+    }
+    Some(())
+}
+
+fn width(text: &[u8]) -> Option<usize> {
+    if text.len() == 0 { return Some(0); }
+    let n = occurrences(&text,b",");
+    if n == usize::MAX { return None; }
+    Some(n+1)
+}
+
+fn invoke(out: &mut Writer, rows: usize, data: &[u8], weights: &[u8]) -> Option<()> uses alloc {
+    if rows == 0 || rows != width(&weights)? { put(&mut out,b"reject\n"); return Some(()); }
+    let first = separated(&data,0,59)?;
+    let cols = width(&data[0..first.end])?;
+    if cols == 0 { put(&mut out,b"reject\n"); return Some(()); }
+    let mut selected = writer();
+    let mut cells = writer();
+    let mut empty = true;
+    let mut row = 0usize;
+    let mut index = 0usize;
+    for i in 0usize..rows {
+        let part = separated(&data,row,59)?;
+        let item = separated(&weights,index,44)?;
+        let weight = canonical_u64(&weights[index..item.end])?;
+        if width(&data[row..part.end])? != cols {
+            put(&mut out,b"reject\n");
+            return Some(());
+        }
+        if weight != 0 {
+            if !empty { put(&mut selected,b","); }
+            number(&mut selected,weight);
+            fields(&mut cells,&data[row..part.end],empty)?;
+            empty = false;
+        }
+        row = part.next;
+        index = item.next;
+    }
+    if row != data.len() || index != weights.len() { return None; }
+    if rows > 65536usize/cols { put(&mut out,b"limit\n"); return Some(()); }
+    let chosen = finish(selected)?;
+    let encoded = finish(cells)?;
+    number(&mut out,cols as u64);
+    put(&mut out,b"/");
+    put(&mut out,&chosen);
+    put(&mut out,b"/");
+    put(&mut out,&encoded);
+    put(&mut out,b"\n");
+    Some(())
+}
+
+pub fn expected(input: &[u8]) -> Option<Vec<u8>> {
+    if input.len() == 0 { return None; }
+    let mut out = writer();
+    let mut pos = 0usize;
+    while pos < input.len()
+        decreases input.len() - pos
+    {
+        let row = line(&input,pos)?;
+        let record = copy(&input[pos..row.end])?;
+        if occurrences(&record,b"/") != 2 { return None; }
+        let n = column(&record,0,47)?;
+        let data = column(&record,1,47)?;
+        let weights = column(&record,2,47)?;
+        let count = canonical_u64(&record[n.start..n.end])?;
+        if count > record.len() as u64 { return None; }
+        invoke(&mut out,count as usize,&record[data.start..data.end],&record[weights.start..weights.end])?;
+        pos = row.next;
+    }
+    finish(out)
+}

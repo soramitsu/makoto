@@ -1,0 +1,222 @@
+// Consume the symbolic interpreter's raw observations. Replay all integer
+// conditions at the call, including the exact Boolean fed back into the
+// machine before its next instruction.
+use std::bit_fields::relative;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::json::count;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json_value::boolean;
+use std::json_value::unsigned;
+use std::little_endian::load32;
+
+fn n(out: &mut Writer, prefix: &[u8], x: u64) uses alloc {
+    put(&mut out,&prefix);
+    number(&mut out,x);
+}
+
+fn read(doc: &[u8], key: &[u8]) -> Option<u64> {
+    unsigned(&doc,field(&doc,0,&key))
+}
+
+fn target(pc: u64, word: u64) -> Option<u64> {
+    if word >> 26 != 37 { return None; }
+    relative(pc,word & 0x03ffffff,26,2)
+}
+
+fn unique(code: &[u8], word: u64) -> Option<usize> {
+    let mut found = code.len();
+    if code.len()%4 != 0 || code.len() > 1048576 { return None; }
+    for i in 0usize..code.len()/4 {
+        if i >= 262144 { return None; }
+        if load32(&code,i*4) as u64 == word {
+            if found != code.len() { return None; }
+            found = i*4;
+        }
+    }
+    if found == code.len() { return None; }
+    Some(found)
+}
+
+fn setup(d: &[u8], raw: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let w = field(&d,0,b"writer");
+    let v = field(&d,0,b"validator");
+    let s = field(&d,0,b"short");
+    let types = field(&d,0,b"types");
+    if !is_value(&d,field(&d,w,b"modes"),b"[\"RefMut\",\"Value\",\"Value\",\"Ref\"]") ||
+        count(&d,field(&d,w,b"requires"))? != 0 || count(&d,field(&d,w,b"effects"))? != 0 ||
+        count(&d,types)? != 4 ||
+        !is_value(&d,item(&d,types,0),b"{\"Slice\":{\"Int\":\"U8\"}}") ||
+        !is_value(&d,item(&d,types,1),b"{\"Int\":\"Usize\"}") ||
+        field(&d,item(&d,types,2),b"Enum") >= d.len() || read(&d,b"size")? != 65544 { return None; }
+    if !is_value(&d,field(&d,v,b"modes"),b"[\"Ref\",\"Value\",\"Value\"]") ||
+        !is_value(&d,field(&d,v,b"ret"),b"\"Bool\"") || count(&d,field(&d,v,b"effects"))? != 0 ||
+        count(&d,field(&d,s,b"modes"))? != 0 || count(&d,field(&d,s,b"effects"))? != 0 ||
+        count(&d,field(&d,s,b"requires"))? != 0 || !is_value(&d,field(&d,s,b"ret"),b"\"Unit\"") { return None; }
+    let base = read(&d,b"base")?;
+    let i = unique(&raw,0xeb0b011f)?;
+    if base > u64::MAX-1048576 || i > 1048556 || i+20 > raw.len() ||
+        load32(&raw,i+4) != 0x54000088 || load32(&raw,i+8) != 0x9100a3e0 ||
+        load32(&raw,i+12) != 0x8b010102 { return None; }
+    let guard = base+(i as u64);
+    let pc = guard+16;
+    let word = load32(&raw,i+16) as u64;
+    let utf = read(&d,b"utf")?;
+    if target(pc,word)? != utf || unique(&raw,word)? != i+16 { return None; }
+    let mut out = writer();
+    n(&mut out,b"{\"compare\":",0xeb0b011f);
+    n(&mut out,b",\"word\":",word);
+    n(&mut out,b",\"site\":{\"pc\":",pc);
+    n(&mut out,b",\"target\":",utf);
+    put(&mut out,b",\"caller\":\"payload::byte_and_string_payloads\",\"callee\":\"simdutf8::valid_utf8\",\"outcome\":\"unreachable\"");
+    n(&mut out,b",\"guard_pc\":",guard);
+    put(&mut out,b"}}");
+    finish(out)
+}
+
+fn loan(d: &[u8], code: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let base = read(&d,b"base")?;
+    let dest = read(&d,b"dest")?;
+    let pc = read(&d,b"pc")?;
+    let word = read(&d,b"word")?;
+    let frame = read(&d,b"frame")?;
+    if frame != 131200 || target(pc,word)? != dest || pc < base || pc-base >= code.len() as u64 ||
+        (pc-base)%4 != 0 || load32(&code,(pc-base) as usize) as u64 != word { return None; }
+    let data = read(&d,b"data")?;
+    let len = read(&d,b"bytes")?;
+    let start = read(&d,b"start")?;
+    let descriptor = read(&d,b"descriptor")?;
+    if data > frame || len > frame-data || descriptor > frame-16 { return None; }
+    let mut out = writer();
+    n(&mut out,b"{\"pc\":",pc);
+    n(&mut out,b",\"target\":",dest);
+    put(&mut out,b",\"caller\":\"text::owns_validated_bytes_and_preserves_failures\",\"outcome\":\"domain\"");
+    n(&mut out,b",\"descriptor\":",descriptor);
+    n(&mut out,b",\"data\":",data);
+    n(&mut out,b",\"bytes\":",len);
+    n(&mut out,b",\"start\":",start);
+    n(&mut out,b",\"frame\":",frame);
+    if dest == read(&d,b"utf")? {
+        let end = read(&d,b"arg")?;
+        if start > end || end > len {
+            eprint_bytes(b"invalid validator bounds\n");
+            return None;
+        }
+        let octets = field(&d,0,b"octets");
+        if end-start != 2 || count(&d,octets)? != 2 || unsigned(&d,item(&d,octets,0))? != 195 { return None; }
+        let last = unsigned(&d,item(&d,octets,1))?;
+        if last != 169 && last != 0 { return None; }
+        n(&mut out,b",\"callee\":\"simdutf8::valid_utf8\",\"end\":",end);
+        put(&mut out,b",\"octets\":");
+        put_json(&mut out,&d,octets)?;
+        if last == 169 { put(&mut out,b",\"returns\":true"); }
+        else { put(&mut out,b",\"returns\":false"); }
+    } else if dest == read(&d,b"write")? {
+        let obj = read(&d,b"text")?;
+        if obj > frame-65544 { return None; }
+        if !boolean(&d,field(&d,0,b"initialized"))? {
+            eprint_bytes(b"uninitialized Text storage\n");
+            return None;
+        }
+        if read(&d,b"used")? != 2 || !is_value(&d,field(&d,0,b"octets"),b"[195,169]") ||
+            !boolean(&d,field(&d,0,b"output"))? { return None; }
+        n(&mut out,b",\"callee\":\"text::write\",\"text\":",obj);
+        n(&mut out,b",\"text_bytes\":65544,\"used\":2,\"layout\":",read(&d,b"arg")?);
+    } else { return None; }
+    put(&mut out,b"}");
+    finish(out)
+}
+
+fn two(d: &[u8], left: usize, right: usize) -> Option<u64> {
+    let a = unsigned(&d,field(&d,left,b"pc"))?;
+    let b = unsigned(&d,field(&d,right,b"pc"))?;
+    if a == b { return None; }
+    Some(if a < b { a } else { b })
+}
+
+fn edit(out: &mut Writer, image: &[u8], addr: u64, offset: u64, pc: u64,
+        expect: u64, change: u64, reason: &[u8]) -> Option<()> uses alloc {
+    if pc < addr || offset > image.len() as u64 || pc-addr >= (image.len() as u64)-offset ||
+        offset > u64::MAX-(pc-addr) { return None; }
+    let index = (offset+(pc-addr)) as usize;
+    if load32(&image,index) as u64 != expect { return None; }
+    n(&mut out,b"{\"pc\":",pc);
+    n(&mut out,b",\"offset\":",index as u64);
+    n(&mut out,b",\"word\":",change);
+    put(&mut out,b",\"reason\":\"");
+    put(&mut out,&reason);
+    put(&mut out,b"\"}");
+    Some(())
+}
+
+fn edits(d: &[u8], image: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let report = field(&d,0,b"report");
+    let rows = field(&d,report,b"sites");
+    if count(&d,rows)? != 5 { return None; }
+    let first = two(&d,item(&d,rows,0),item(&d,rows,1))?;
+    let write = two(&d,item(&d,rows,2),item(&d,rows,3))?;
+    let short = unsigned(&d,field(&d,item(&d,rows,4),b"guard_pc"))?;
+    if first < 48 || write < 12 || short > u64::MAX-4 { return None; }
+    let addr = read(&d,b"addr")?;
+    let offset = read(&d,b"offset")?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    edit(&mut out,&image,addr,offset,first-48,0x529fffe2,0x529fffc2,b"unexpected instruction at +0xac")?;
+    put(&mut out,b",");
+    edit(&mut out,&image,addr,offset,first-4,0x52800042,0x52800062,b"invalid validator bounds")?;
+    put(&mut out,b",");
+    edit(&mut out,&image,addr,offset,write-12,0x910103e3,0x9100c3e3,b"uninitialized Text storage")?;
+    put(&mut out,b",");
+    edit(&mut out,&image,addr,offset,short+4,0x54000088,0x54000089,b"inverted guard reaches the previously infeasible call")?;
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn complete(d: &[u8], image: &[u8], source: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let cases = edits(&d,&image)?;
+    let actual = field(&d,0,b"diagnostics");
+    if count(&d,actual)? != 3 || read(&d,b"visited")? == 0 || source.len() == 0 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..4 {
+        let row = item(&cases,0,i);
+        let reason = field(&cases,row,b"reason");
+        if i < 3 {
+            let why = std::json_value::string(&cases,reason)?;
+            let message = std::json_value::string(&d,item(&d,actual,i))?;
+            if std::bytes::find(&message,&why,0) >= message.len() { return None; }
+        }
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"{\"pc\":");
+        put_json(&mut out,&cases,field(&cases,row,b"pc"))?;
+        put(&mut out,b",\"reason\":");
+        put_json(&mut out,&cases,reason)?;
+        put(&mut out,b"}");
+    }
+    put(&mut out,b"]");
+    let controls = finish(out)?;
+    let image_hash = std::sha256::hex(&image);
+    let source_hash = std::sha256::hex(&source);
+    let members = std::json_members::select_fields(&d,field(&d,0,b"report"),b"[\"sites\",\"memory_sites\",\"domain\",\"uses\"]")?;
+    if members.len() < 2 { return None; }
+    let mut data = std::bytes::copy(&members[1..members.len()-1])?;
+    std::json_members::add(&mut data,b"image_sha256",&image_hash,true)?;
+    std::json_members::add(&mut data,b"source_sha256",&source_hash,true)?;
+    std::json_members::add(&mut data,b"controls",&controls,false)?;
+    std::json_members::ordered_object(&data)
+}
+
+pub fn observe(mode: &[u8], d: &[u8], raw: &[u8], source: &[u8]) -> Option<Vec<u8>> {
+    if d.len() == 0 || raw.len() == 0 { return None; }
+    if std::bytes::equal(&mode,b"--setup") { return setup(&d,&raw); }
+    if std::bytes::equal(&mode,b"--loan") { return loan(&d,&raw); }
+    if std::bytes::equal(&mode,b"--edits") { return edits(&d,&raw); }
+    if std::bytes::equal(&mode,b"--final") { return complete(&d,&raw,&source); }
+    None
+}

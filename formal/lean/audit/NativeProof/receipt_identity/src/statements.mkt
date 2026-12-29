@@ -1,0 +1,131 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_text::compact;
+use std::json_text::from_lines;
+use std::json_order::sorted_utf8;
+
+fn syntax(out: &mut Writer, d: &[u8], rows: &[usize], columns: usize) -> Option<()> uses alloc {
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let p = rows[i];
+        if count(&d,p)? != columns { return None; }
+        if columns == 2 {
+            put_json(&mut out,&d,item(&d,p,0))?;
+        } else {
+            put(&mut out,b"[");
+            put_json(&mut out,&d,item(&d,p,1))?;
+            put(&mut out,b",");
+            put_json(&mut out,&d,item(&d,p,2))?;
+            put(&mut out,b",");
+            put_json(&mut out,&d,item(&d,p,3))?;
+            put(&mut out,b"]");
+        }
+        put(&mut out,b"\n");
+    }
+    Some(())
+}
+
+pub fn inputs(kind: &[u8], doc: &[u8]) -> Option<Vec<u8>> {
+    if doc.len() == 0 || kind.len() == 0 { return None; }
+    let d = compact(&doc)?;
+    let mut out = writer();
+    if equal(&kind,b"cases") {
+        let rows = array_offsets(&d,0)?;
+        syntax(&mut out,&d,&rows,2)?;
+    } else if equal(&kind,b"inventory") || equal(&kind,b"rust") {
+        let rows = array_offsets(&d,field(&d,0,b"goals"))?;
+        syntax(&mut out,&d,&rows,6)?;
+        if equal(&kind,b"rust") {
+            let negatives = array_offsets(&d,field(&d,0,b"unbound"))?;
+            syntax(&mut out,&d,&negatives,4)?;
+        }
+    } else { return None; }
+    finish(out)
+}
+
+fn same(d: &[u8], p: usize, other: &[u8], q: usize) -> Option<bool> uses alloc {
+    if std::json_value::same_encoded(&d,p,&other,q) { return Some(true); }
+    let stop = std::json::end(&d,p);
+    let last = std::json::end(&other,q);
+    if p >= stop || stop > d.len() || q >= last || last > other.len() { return None; }
+    let want = sorted_utf8(&d[p..stop])?;
+    let actual = sorted_utf8(&other[q..last])?;
+    Some(equal(&want,&actual))
+}
+
+fn controls(d: &[u8], printed: &[u8], output: &[usize]) -> Option<()> uses alloc {
+    let cases = array_offsets(&d,0)?;
+    if cases.len() != output.len() || cases.len() == 0 { return None; }
+    for i in 0usize..cases.len() {
+        if i >= cases.len() || i >= output.len() || count(&d,cases[i])? != 2 { return None; }
+        let want = item(&d,cases[i],1);
+        if is_value(&d,want,b"null") {
+            if field(&printed,output[i],b"error") >= printed.len() { return None; }
+        } else if !same(&d,want,&printed,output[i])? { return None; }
+    }
+    Some(())
+}
+
+fn unbound(d: &[u8], printed: &[u8], output: &[usize], first: usize) -> Option<usize> uses alloc {
+    let cases = array_offsets(&d,field(&d,0,b"unbound"))?;
+    if first > output.len() || cases.len() != output.len()-first || cases.len() == 0 { return None; }
+    for i in first..output.len() {
+        if i >= output.len() || !same(&printed,output[i],b"{\"error\":\"invalid Ukehi unbound occurrence\"}",0)? { return None; }
+    }
+    Some(cases.len())
+}
+
+pub fn compare(kind: &[u8], doc: &[u8], lines: &[u8]) -> Option<Comparison> {
+    if doc.len() == 0 || kind.len() == 0 { return None; }
+    let d = compact(&doc)?;
+    // Split on ASCII record boundaries only. U+2028 and U+2029 may be
+    // part of a statement or a binder spelling inside a JSON string.
+    let printed = from_lines(&lines)?;
+    let output = array_offsets(&printed,0)?;
+    if equal(&kind,b"cases") {
+        controls(&d,&printed,&output)?;
+        return Some(Comparison { accepted:output.len(), unbound:0, inventory:vec_new() });
+    }
+    let goals = array_offsets(&d,field(&d,0,b"goals"))?;
+    let audit = equal(&kind,b"audit");
+    let mut refused = 0usize;
+    if equal(&kind,b"rust") {
+        if goals.len() == 0 { return None; }
+        refused = unbound(&d,&printed,&output,goals.len())?;
+    } else if (!audit && !equal(&kind,b"replay")) || goals.len() != output.len() { return None; }
+    let mut out = writer();
+    if audit {
+        put(&mut out,b"{\"definitions\":");
+        put_json(&mut out,&d,field(&d,0,b"definitions"))?;
+        put(&mut out,b",\"statements\":[");
+    }
+    for i in 0usize..goals.len() {
+        if i >= goals.len() || i >= output.len() { return None; }
+        let row = goals[i];
+        let answer = output[i];
+        if count(&d,row)? != 6 || count(&printed,answer)? != 2 { return None; }
+        let text = item(&printed,answer,0);
+        let names = item(&printed,answer,1);
+        if !same(&d,item(&d,row,4),&printed,text)? || !same(&d,item(&d,row,5),&printed,names)? { return None; }
+        if audit {
+            if i > 0 { put(&mut out,b","); }
+            put(&mut out,b"[");
+            put_json(&mut out,&d,item(&d,row,0))?;
+            put(&mut out,b",");
+            put_json(&mut out,&printed,text)?;
+            put(&mut out,b"]");
+        }
+    }
+    if audit { put(&mut out,b"]}"); }
+    let inventory = finish(out)?;
+    Some(Comparison { accepted:goals.len(), unbound:refused, inventory:inventory })
+}

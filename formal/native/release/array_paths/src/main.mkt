@@ -1,4 +1,6 @@
 mod trace;
+mod selection;
+use selection::select;
 use trace::project;
 use trace::Arms;
 use trace::generate;
@@ -79,9 +81,13 @@ fn image_digest(image: &[u8]) -> Option<()> {
     Some(())
 }
 
-fn progress(code: &[u8], error: &mut [u8;1]) -> Option<Vec<u8>> uses env, fs, alloc {
+fn progress(code: &[u8], bound: bool, error: &mut [u8;1]) -> Option<Vec<u8>> uses env, fs, alloc {
     let input = read_argument(3, 1024)?;
     let doc = compact(&input)?;
+    if bound && !is_value(&doc, field(&doc, 0, b"lanes"), b"[[1,0,0,0,0,0,0,0,null],[1,null],[null]]") {
+        error[0] = READER_LANES;
+        return None;
+    }
     let pc = unsigned(&doc, field(&doc, 0, b"pc"))?;
     let core = string(&doc, field(&doc, 0, b"core_bound"))?;
     let image = string(&doc, field(&doc, 0, b"image_sha256"))?;
@@ -182,9 +188,14 @@ fn payload(image: &[u8], target: u64, error: &mut [u8;1]) -> Option<Vec<u8>> use
     Some(required)
 }
 
-fn encoder(code: &[u8], error: &mut [u8;1]) -> Option<Vec<u8>> uses env, fs, alloc {
+fn encoder(code: &[u8], bound: bool, error: &mut [u8;1]) -> Option<Vec<u8>> uses env, fs, alloc {
     let request = read_argument(3, 4096)?;
     let d = compact(&request)?;
+    if bound && !is_value(&d, field(&d, 0, b"core_bound"),
+        b"\"83ac69ce81e0be6f01663dbf629bf87024839cd4809749a2c49efe5760f60155\"") {
+        error[0] = CORE_CHANGED;
+        return None;
+    }
     let pc = unsigned(&d, field(&d, 0, b"pc"))?;
     let target = unsigned(&d, field(&d, 0, b"target"))?;
     let image = string(&d, field(&d, 0, b"image_sha256"))?;
@@ -628,6 +639,14 @@ fn run(error: &mut [u8;1]) -> Option<Vec<u8>> uses env, fs, alloc {
     let mut extra = [0u8;1];
     let n = os_arg(1, &mut mode);
     if n <= 0 { return None; }
+    let read = equal(&mode[0..n as usize], b"reader-core");
+    let encoder_core = equal(&mode[0..n as usize], b"encoder-core");
+    if read || encoder_core || equal(&mode[0..n as usize], b"writer-core") {
+        let trailing = os_arg(3, &mut extra);
+        if trailing != -2 { return None; }
+        let raw = read_argument(2, 67108864)?;
+        return select(&raw, read, encoder_core);
+    }
     if equal(&mode[0..n as usize], b"slots") {
         let trailing = os_arg(6, &mut extra);
         if trailing != -2 { return None; }
@@ -639,17 +658,19 @@ fn run(error: &mut [u8;1]) -> Option<Vec<u8>> uses env, fs, alloc {
         let body = read_argument(2, 65536)?;
         return reader(&body, &mut error);
     }
-    if equal(&mode[0..n as usize], b"encoder") {
+    let caller = equal(&mode[0..n as usize], b"bound-encoder");
+    if caller || equal(&mode[0..n as usize], b"encoder") {
         let trailing = os_arg(10, &mut extra);
         if trailing != -2 { return None; }
         let body = read_argument(2, 65536)?;
-        return encoder(&body, &mut error);
+        return encoder(&body, caller, &mut error);
     }
-    if equal(&mode[0..n as usize], b"progress") {
+    let bound = equal(&mode[0..n as usize], b"bound-writer");
+    if bound || equal(&mode[0..n as usize], b"progress") {
         let trailing = os_arg(7, &mut extra);
         if trailing != -2 { return None; }
         let body = read_argument(2, 612)?;
-        let bundle = progress(&body, &mut error);
+        let bundle = progress(&body, bound, &mut error);
         return bundle;
     }
     let rest = os_arg(3, &mut extra);

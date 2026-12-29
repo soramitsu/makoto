@@ -1,0 +1,145 @@
+use std::bytes::copy;
+use std::bytes::equal;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::json::count;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::signed_decimal::parse_integer;
+use std::integer_vector::complement_nonnegative;
+
+fn empty() -> Shape uses alloc {
+    Shape { matrix:vec_new(), weights:vec_new(), entries:vec_new(), claim:0 }
+}
+
+fn vector(d: &[u8], p: usize) -> Option<Vec<BigInt>> uses alloc {
+    let xs = array_offsets(&d,p)?;
+    if xs.len() == 0 { return None; }
+    let mut row: Vec<BigInt> = vec_new();
+    for i in 0usize..xs.len() {
+        if i >= xs.len() { return None; }
+        let text = string(&d,xs[i])?;
+        if !std::decimal::is_canonical_integer(&text) { return None; }
+        let n = parse_integer(&text)?;
+        let ok = vec_try_reserve(&mut row,1);
+        if !ok { return None; }
+        vec_push(&mut row,n);
+    }
+    Some(row)
+}
+
+fn literal(d: &[u8], p: usize) -> Option<Vec<u8>> uses alloc {
+    let xs = array_offsets(&d,p)?;
+    if xs.len() == 0 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..xs.len() {
+        if i >= xs.len() { return None; }
+        let n = string(&d,xs[i])?;
+        if !std::decimal::is_canonical_integer(&n) { return None; }
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,&n);
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+struct Fact {
+    vector: Vec<BigInt>,
+    origin: usize,
+}
+
+fn facts(d: &[u8], graph: &ports::Graph) -> Option<Vec<Fact>> uses alloc {
+    let origins = ports::origins(&graph)?;
+    let mut found: Vec<Fact> = vec_new();
+    for j in 0usize..graph.nodes.len() {
+        if j >= graph.nodes.len() || j >= origins.len() { return None; }
+        if equal(&graph.nodes[j].op,b"atom") {
+            let row = vector(&d,graph.nodes[j].row)?;
+            let negative = origins[j].negative;
+            if negative < graph.roots.len() {
+                let inverse = complement_nonnegative(&row)?;
+                let ok = vec_try_reserve(&mut found,1);
+                if !ok { return None; }
+                vec_push(&mut found,Fact { vector:inverse, origin:negative });
+            }
+            let positive = origins[j].positive;
+            if positive < graph.roots.len() {
+                let ok = vec_try_reserve(&mut found,1);
+                if !ok { return None; }
+                vec_push(&mut found,Fact { vector:row, origin:positive });
+            }
+        }
+    }
+    Some(found)
+}
+
+fn origin(entries: &[Fact], row: &[BigInt], missing: usize) -> usize {
+    let mut first = missing;
+    for i in 0usize..entries.len() {
+        if entries[i].origin < first && std::integer_vector::equal(&entries[i].vector,&row) {
+            first = entries[i].origin;
+        }
+    }
+    first
+}
+
+fn raw(d: &[u8], p: usize) -> Option<Vec<u8>> uses alloc {
+    let end = std::json::end(&d,p);
+    if p >= end || end > d.len() { return None; }
+    copy(&d[p..end])
+}
+
+pub fn select(d: &[u8], g: usize, certificate: &[u8], pair: bool) -> Option<Shape> {
+    if g >= d.len() { return None; }
+    let branches = field(&d,g,b"branches");
+    if count(&d,branches)? != 1 { return Some(empty()); }
+    let matrix = array_offsets(&d,item(&d,branches,0))?;
+    let cert = std::json_text::compact(&certificate)?;
+    let ws = field(&cert,0,b"weights");
+    if count(&cert,ws)? != 1 { return None; }
+    let p = item(&cert,ws,0);
+    let weights = array_offsets(&cert,p)?;
+    if weights.len() != matrix.len() { return None; }
+    let mut nonzero = 0usize;
+    let mut units = true;
+    for i in 0usize..weights.len() {
+        if i >= weights.len() { return None; }
+        if !is_value(&cert,weights[i],b"0") {
+            let w = raw(&cert,weights[i])?;
+            if !std::decimal::is_canonical_positive(&w) || nonzero == usize::MAX { return None; }
+            nonzero += 1;
+            if !equal(&w,b"1") { units = false; }
+        }
+    }
+    if nonzero < 2 || pair != (nonzero == 2 && units) { return Some(empty()); }
+    let graph = ports::read(&d,g)?;
+    if graph.roots.len() == 0 { return None; }
+    let claim = graph.roots.len()-1;
+    let available = facts(&d,&graph)?;
+    let mut entries: Vec<Entry> = vec_new();
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..matrix.len() {
+        if i >= weights.len() || i >= matrix.len() { return None; }
+        let at = matrix[i];
+        let text = literal(&d,at)?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,&text);
+        if !is_value(&cert,weights[i],b"0") {
+            let row = vector(&d,at)?;
+            let j = origin(&available,&row,graph.roots.len());
+            if j >= graph.roots.len() { return Some(empty()); }
+            let w = raw(&cert,weights[i])?;
+            let ok = vec_try_reserve(&mut entries,1);
+            if !ok { return None; }
+            vec_push(&mut entries,Entry { row:text, weight:w, offset:at, root:j });
+        }
+    }
+    put(&mut out,b"]");
+    Some(Shape { entries:entries, matrix:finish(out)?, weights:raw(&cert,p)?, claim:claim })
+}

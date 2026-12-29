@@ -1,0 +1,88 @@
+mod cases;
+mod lift;
+use cases::expected;
+use lift::generate;
+use lift::harness;
+use std::file_args::read_argument;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::occurrences;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::decimal::digits;
+use std::fs::read;
+use std::json_text::compact;
+use std::path::join;
+
+fn arg(index: usize) -> Option<Vec<u8>> uses env,alloc {
+    let mut data = [0u8;4096];
+    let n = os_arg(index,&mut data);
+    if n <= 0 { return None; }
+    copy(&data[0..n as usize])
+}
+
+fn observed(dir: &[u8], mode: usize) -> Option<Vec<u8>> uses fs,alloc {
+    let name = digits(mode as u64)?;
+    let path = match join(&dir,&name) { Ok(path) => path, Err(_) => { return None; }, };
+    match read(&path,16777216) { Ok(data) => Some(data), Err(_) => None, }
+}
+
+fn run() -> Option<Vec<u8>> uses env,fs,alloc {
+    let mode = arg(1)?;
+    if equal(&mode,b"input") { return corpus(); }
+    let source = read_argument(2,16777216)?;
+    if equal(&mode,b"expected") { return expected(&source); }
+    if equal(&mode,b"observed") {
+        let input = corpus()?;
+        if !equal(&source,&input) { return None; }
+        let rows = expected(&input)?;
+        let dir = arg(3)?;
+        for i in 0usize..7usize {
+            let actual = observed(&dir,i)?;
+            if occurrences(&actual,b"\n") != 8 || equal(&rows,&actual) != (i == 0) { return None; }
+        }
+        return copy(b"Rust signed calls checked on 8 inputs; all 6 source mutations distinguished\n");
+    }
+    let template = read_argument(3,1048576)?;
+    let lean = read_argument(4,1048576)?;
+    if equal(&mode,b"source") { return generate(&source,&template,&lean); }
+    if equal(&mode,b"harness") {
+        let changes = read_argument(5,1048576)?;
+        let edits = compact(&changes)?;
+        let observer = read_argument(6,1048576)?;
+        return harness(&source,&template,&lean,&edits,&observer);
+    }
+    None
+}
+
+fn main() -> u8 uses env,fs,alloc,io {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"unexpected host matrix source, encoding or observation\n"); 1 },
+    }
+}
+
+// Keep the large boundary rows generated. A zero weight still counts
+// toward the allocation limit, even though it contributes no cells.
+fn boundary(out: &mut Writer, size: usize) uses alloc {
+    put(&mut out,b"\n1/");
+    for i in 0usize..size {
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"0");
+    }
+    put(&mut out,b"/0");
+}
+
+fn corpus() -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"0//\n1//1\n2/1;2,3/0,1\n1/1/\n2/0;17/0,0\n");
+    put(&mut out,b"3/-170141183460469231731687303715884105728,170141183460469231731687303715884105727,0;");
+    put(&mut out,b"8,-11,7;4722366482869645213737,-1267650600228229401496703205389,1/18446744073709551615,0,7");
+    boundary(&mut out,65536);
+    boundary(&mut out,65537);
+    let data = finish(out)?;
+    if data.len() < 262144 { return None; }
+    Some(data)
+}

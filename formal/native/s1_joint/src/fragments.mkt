@@ -1,0 +1,189 @@
+// Ordered interfaces between the independent loan fragment generator
+// and the 27- and 29-obligation proof readers.
+use std::bytes::concat;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::json::field;
+use std::json::count;
+use std::json::item;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_members::object;
+use std::json_value::encoded;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::json_string::encode;
+use std::source_text::replace_unique;
+use storage::indexed;
+use storage::save;
+use storage::read;
+use storage::document;
+
+fn edit(out: &mut Writer, src: &[u8], before: &[u8], after: &[u8], goal: &[u8]) -> Option<()> uses alloc {
+    let changed = replace_unique(&src,&before,&after)?;
+    let text = encode(&changed)?;
+    put(&mut out,b"[");
+    put(&mut out,&text);
+    put(&mut out,b",\"");
+    put(&mut out,&goal);
+    put(&mut out,b"\"]");
+    Some(())
+}
+
+pub fn release_edits(src: &[u8]) -> Option<Vec<u8>> {
+    if src.len() == 0 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[[");
+    edit(&mut out,&src,b"p.right.bytes[1] =",b"p.right.bytes[6] =",b"main::relay#s7.bounds.1")?;
+    put(&mut out,b",");
+    edit(&mut out,&src,b"x as int > 0",b"x as int > 1",b"main::count#s5.precondition.1")?;
+    put(&mut out,b",");
+    edit(&mut out,&src,b"&p[0]",b"&p[1]",b"main::dispatch#s2.disjoint.1")?;
+    put(&mut out,b"],[]]");
+    finish(out)
+}
+
+fn cut(plan: &[u8], goals: &[u8], i: usize, longer: bool) -> Option<Vec<u8>> uses alloc {
+    if i == 0 || i > 29 { return None; }
+    let n = std::decimal::digits(i as u64)?;
+    let name = concat(b"Goal",&n)?;
+    let row = item(&goals,0,i-1);
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"name",&name,true)?;
+    add(&mut fields,b"kind",b"goal",true)?;
+    add_value(&mut fields,b"key",&goals,field(&goals,row,b"digest"))?;
+    add(&mut fields,b"shared",b"",true)?;
+    if longer {
+        let pair = field(&plan,field(&plan,0,b"cuts"),&n);
+        add_value(&mut fields,b"blocks",&plan,item(&plan,pair,0))?;
+        add_value(&mut fields,b"halfway",&plan,item(&plan,pair,1))?;
+    } else {
+        add(&mut fields,b"blocks",b"68",false)?;
+        add_value(&mut fields,b"halfway",&plan,field(&plan,0,b"mid"))?;
+    }
+    object(&fields)
+}
+
+fn positions(plan: &[u8], longer: bool) -> Option<Vec<u8>> uses alloc {
+    if !longer { return std::bytes::copy(b"[\"18\",\"19\"]"); }
+    let cuts = encoded(&plan,field(&plan,0,b"cuts"))?;
+    let keys = std::json_members::sorted_keys(&cuts)?;
+    if count(&keys,0)? != 8 { return None; }
+    Some(keys)
+}
+
+pub fn requests(job: &[u8], plan: &[u8], longer: bool) -> Option<Vec<u8>> {
+    if job.len() == 0 { return None; }
+    let goals = document(&job,b"goals",true)?;
+    let manifest = document(&job,b"manifest",true)?;
+    let expected = if longer { 29usize } else { 27usize };
+    if count(&goals,0)? != expected ||
+       count(&manifest,field(&manifest,0,b"obligations"))? != expected { return None; }
+    let keys = positions(&plan,longer)?;
+    let rows = array_offsets(&keys,0)?;
+    let mut out = writer();
+    for j in 0usize..rows.len() {
+        if j >= rows.len() { return None; }
+        let digits = string(&keys,rows[j])?;
+        let n = std::json_value::unsigned(&digits,0)?;
+        if n < 17 || n > 29 { return None; }
+        let request = cut(&plan,&goals,n as usize,longer)?;
+        let name = indexed(n as usize,b".split")?;
+        save(&job,&name,&request)?;
+        put(&mut out,&digits);
+        put(&mut out,b"\n");
+    }
+    finish(out)
+}
+
+fn pairs(plan: &[u8], data: &[u8], longer: bool) -> Option<Vec<u8>> uses alloc {
+    let order = b"[\"LoanRebaseFiles\",\"LoanRebaseSuffix\",\"LoanRebaseInputs\",\"LoanRebaseTags0\",\"LoanRebaseTags1\",\"LoanRebaseTags2\",\"LoanRebaseTags3\",\"LoanRebaseOfuda\",\"LoanRebaseCore\"]";
+    let names = if longer { std::bytes::copy(&order)? } else {
+        std::json_array::subarray(&plan,field(&plan,0,b"modules"),4,24)?
+    };
+    let keys = array_offsets(&names,0)?;
+    if keys.len() != count(&data,0)? { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..keys.len() {
+        if i >= keys.len() { return None; }
+        let source = string(&names,keys[i])?;
+        let name = if longer { std::bytes::copy(&source)? } else { replace_unique(&source,b"LoanNested",b"LoanRebase")? };
+        let code = encoded(&data,field(&data,0,&name))?;
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,b"[\"");
+        put(&mut out,&name);
+        put(&mut out,b"\",");
+        put(&mut out,&code);
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+pub fn fragments(job: &[u8], plan: &[u8], longer: bool) -> Option<Vec<u8>> {
+    if job.len() == 0 { return None; }
+    let basic = document(&job,b"fragments",false)?;
+    let code = pairs(&plan,&basic,longer)?;
+    let proofs = document(&job,b"goals.proof",false)?;
+    let keys = positions(&plan,longer)?;
+    let rows = array_offsets(&keys,0)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for j in 0usize..rows.len() {
+        if j >= rows.len() { return None; }
+        let digits = string(&keys,rows[j])?;
+        let n = std::json_value::unsigned(&digits,0)?;
+        if n < 17 || n > 29 { return None; }
+        let fragment = indexed(n as usize,b".part")?;
+        let raw = read(&job,&fragment)?;
+        let text = encode(&raw)?;
+        if j != 0 { put(&mut out,b","); }
+        if longer {
+            let name = concat(b"LoanRebaseGoal",&digits)?;
+            let goal = encoded(&proofs,field(&proofs,0,&name))?;
+            put(&mut out,b"[");
+            number(&mut out,n);
+            put(&mut out,b",");
+            put(&mut out,&goal);
+            put(&mut out,b",");
+        }
+        put(&mut out,&text);
+        if longer { put(&mut out,b"]"); }
+    }
+    put(&mut out,b"]");
+    let parts = finish(out)?;
+    let mut fields: Vec<u8> = vec_new();
+    if longer {
+        let ledger = read(&job,b"ledger.proof")?;
+        add(&mut fields,b"ledger",&ledger,true)?;
+        add(&mut fields,b"basic",&code,false)?;
+        add(&mut fields,b"cuts",&parts,false)?;
+        add(&mut fields,b"goals",b"29",false)?;
+        add(&mut fields,b"obligations",b"29",false)?;
+    } else {
+        add(&mut fields,b"modules",&code,false)?;
+        add(&mut fields,b"split",&parts,false)?;
+        add(&mut fields,b"goals",b"27",false)?;
+        add(&mut fields,b"obligations",b"27",false)?;
+    }
+    object(&fields)
+}
+
+pub fn suffix(prefix: &[u8], data: &[u8]) -> Option<Vec<u8>> {
+    if prefix.len() == 0 { return None; }
+    let items = array_offsets(&data,0)?;
+    if items.len() != 11 && items.len() != 13 { return None; }
+    let mut fields: Vec<u8> = vec_new();
+    for i in 0usize..items.len() {
+        if i >= items.len() || i > 12 { return None; }
+        let n = std::decimal::digits(17+i as u64)?;
+        let name = concat(&prefix,&n)?;
+        let text = string(&data,items[i])?;
+        add(&mut fields,&name,&text,true)?;
+    }
+    object(&fields)
+}

@@ -1,0 +1,179 @@
+use inputs::load;
+use inputs::save;
+use std::byte_fields::digit_run;
+use std::byte_fields::line;
+use std::byte_fields::word;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::decimal::canonical_u64;
+use std::decimal::digits;
+use std::directory::names;
+use std::json::end;
+use std::json::field;
+use std::json_lines::strings;
+use std::json_members::add;
+use std::json_members::object;
+use std::sha256::hex;
+use std::source_text::find_last;
+use std::source_text::replace_span;
+use std::unicode::trim;
+
+fn tick(row: &[u8], families: &[u8]) -> Option<usize> {
+    if row.len() < 3 || row[1] != 32 { return None; }
+    let i = find(&families,&row[0..1],0);
+    if i >= families.len() { return None; }
+    Some(i)
+}
+
+pub fn observations(rust: &[u8], lean: &[u8]) -> Option<Vec<u8>> {
+    if rust.len() == 0 || rust.len() != lean.len() || !equal(&rust,&lean) { return None; }
+    let families = b"sphaklr";
+    let mut counts = [0u64;7];
+    let mut cursor = 0usize;
+    while cursor < lean.len() decreases lean.len()-cursor {
+        let s = line(&lean,cursor)?;
+        let i = tick(&lean[s.start..s.end],&families)?;
+        if i >= 7 || counts[i] == u64::MAX { return None; }
+        if counts[i] == 0 {
+            let last = find_last(&lean[s.start..s.end],b" ");
+            if last >= s.end-s.start { return None; }
+            let edit = replace_span(&lean,s.start+last+1,s.end,b"987654321")?;
+            if equal(&rust,&edit) { return None; }
+        }
+        let n = counts[i] + 1;
+        counts[i] = n;
+        cursor = s.next;
+    }
+    let expected = [5000u64,420,2550,625,256,256,256];
+    let mut fields: Vec<u8> = vec_new();
+    for i in 0usize..7usize {
+        if i >= families.len() || counts[i] != expected[i] { return None; }
+        let value = digits(counts[i])?;
+        add(&mut fields,&families[i..i+1],&value,false)?;
+    }
+    object(&fields)
+}
+
+// False.lean is a pinned input. Every error must be a failed decision
+// at one of its eight example lines, in order.
+fn rejected(log: &[u8]) -> bool {
+    let prefix = b"False.lean:";
+    let mut cursor = 0usize;
+    let mut next = 6u64;
+    let mut reasons = 0u64;
+    while cursor < log.len() decreases log.len()-cursor {
+        let s = match line(&log,cursor) { Some(row) => row, None => { return false; }, };
+        if starts_with(&log[s.start..s.end],&prefix) {
+            if prefix.len() > s.end-s.start { return false; }
+            let a = s.start+prefix.len();
+            let b = match digit_run(&log,a,10) { Some(v) => v.end, None => { return false; }, };
+            if b >= s.end || log[b] != 58 { return false; }
+            let c = match digit_run(&log,b+1,10) { Some(v) => v.end, None => { return false; }, };
+            if c <= b+1 || c > s.end || !starts_with(&log[c..s.end],b": error") { return false; }
+            if a > b || b > log.len() { return false; }
+            match canonical_u64(&log[a..b]) {
+                Some(k) => { if k != next || k > 13 { return false; } },
+                None => { return false; },
+            }
+            if next > 13 { return false; }
+            next += 1;
+        }
+        if equal(&log[s.start..s.end],b"is false") {
+            if reasons >= 8 { return false; }
+            reasons += 1;
+        }
+        cursor = s.next;
+    }
+    next == 14 && reasons == 8
+}
+
+pub fn checked(proof_dir: &[u8]) -> Option<Vec<u8>> {
+    if proof_dir.len() == 0 { return None; }
+    let modules = b"Tasks CoreJson CoreBytes SchemaSyntax Schema RawControl RawStep RawSimulation RawProgress RawRun RawPackage Cooperative CooperativeSchedule CooperativeLife CooperativeCells CooperativeNetwork CooperativeCore CooperativeShared CooperativeBytes";
+    let mut logs: Vec<u8> = vec_new();
+    let mut cursor = 0usize;
+    while cursor < modules.len() decreases modules.len()-cursor {
+        let s = word(&modules,cursor)?;
+        let file = concat(&modules[s.start..s.end],b".log")?;
+        let log = load(&proof_dir,&file)?;
+        if find(&log,b"sorryAx",0) < log.len() || find(&log,b"ofReduceBool",0) < log.len() {
+            return None;
+        }
+        let lines = strings(&log)?;
+        add(&mut logs,&modules[s.start..s.end],&lines,false)?;
+        cursor = s.next;
+    }
+    let all = object(&logs)?;
+    let result_text = load(&proof_dir,b"Audit.log")?;
+    let audit = trim(&result_text)?;
+    let controls = load(&proof_dir,b"False.log")?;
+    if !equal(&audit,b"Audited 460 theorem declarations.") || !rejected(&controls) { return None; }
+    let mut data: Vec<u8> = vec_new();
+    add(&mut data,b"audit",&audit,true)?;
+    add(&mut data,b"logs",&all,false)?;
+    add(&mut data,b"rejected",b"[6,7,8,9,10,11,12,13]",false)?;
+    object(&data)
+}
+
+fn token(doc: &[u8], key: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let start = field(&doc,0,&key);
+    let stop = end(&doc,start);
+    if start >= stop || stop > doc.len() { return None; }
+    copy(&doc[start..stop])
+}
+
+fn report(folder: &[u8], inputs: &[u8], evidence: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let production = token(&inputs,b"production")?;
+    let sources = token(&inputs,b"sources")?;
+    let rust = load(&folder,b"rust.txt")?;
+    let lean = load(&folder,b"lean.txt")?;
+    let counts = observations(&rust,&lean)?;
+    let mut hashes: Vec<u8> = vec_new();
+    let interp = load(&folder,b"interpreter.json")?;
+    let core = load(&folder,b"tasks.json")?;
+    let a = hex(&rust);
+    let b = hex(&lean);
+    let c = hex(&interp);
+    let d = hex(&core);
+    add(&mut hashes,b"rust.txt",&a,true)?;
+    add(&mut hashes,b"lean.txt",&b,true)?;
+    add(&mut hashes,b"interpreter.json",&c,true)?;
+    add(&mut hashes,b"tasks.json",&d,true)?;
+    let files = object(&hashes)?;
+    let mut data: Vec<u8> = vec_new();
+    add(&mut data,b"sources",&sources,false)?;
+    add(&mut data,b"production",&production,false)?;
+    add(&mut data,b"counts",&counts,false)?;
+    add(&mut data,b"files",&files,false)?;
+    add(&mut data,b"checked",&evidence,false)?;
+    add(&mut data,b"mutations",b"[\"a\",\"h\",\"k\",\"l\",\"p\",\"r\",\"s\"]",false)?;
+    object(&data)
+}
+
+fn pinned(data: &[u8]) -> bool uses alloc {
+    let digest = hex(&data);
+    equal(&digest,b"1c66bcda0a811e410d256bea434e25aacbd2fceabbd557f63fbd2ad77bfd24a5")
+}
+
+pub fn verify(folder: &[u8], inputs: &[u8], compiler: &[u8]) -> Option<Vec<u8>> {
+    if folder.len() == 0 || inputs.len() == 0 { return None; }
+    let entries = match names(&folder,5) { Ok(v) => v, Err(_) => { return None; }, };
+    if compiler.len() == 0 {
+        if entries.len() != 5 { return None; }
+        let saved = load(&folder,b"report.json")?;
+        if !pinned(&saved) { return None; }
+        let evidence = token(&saved,b"checked")?;
+        let current = report(&folder,&inputs,&evidence)?;
+        if !equal(&saved,&current) { return None; }
+        Some(current)
+    } else {
+        if entries.len() != 4 { return None; }
+        let current = report(&folder,&inputs,&compiler)?;
+        if !pinned(&current) { return None; }
+        save(&folder,b"report.json",&current)?;
+        Some(current)
+    }
+}

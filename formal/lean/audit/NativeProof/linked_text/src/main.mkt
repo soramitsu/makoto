@@ -1,6 +1,10 @@
 // Bind each original String and store statement under the actual package's
 // declarations. Never select a subset before checking the whole inventory.
 mod store;
+mod library;
+use std::byte_pool::pool;
+use std::byte_pool::size;
+use std::byte_pool::intern;
 use store::selected;
 use store::replay;
 use store::rejected;
@@ -82,13 +86,14 @@ fn original(rows: &[u8]) -> bool uses alloc {
 
 // The producer writes TSV and NUL-terminated multi-line statements in
 // parallel. Match the full ID, class and raw proposition on later lookups.
-fn inventory(rows: &[u8], statements: &[u8], prefix: &[u8], standalone: bool,
+fn inventory(rows: &[u8], statements: &[u8], prefix: &[u8], standalone: bool, all: bool,
              err: &mut [u8; 1]) -> Option<Vec<u8>> uses alloc {
     err[0] = 3;
+    if !std::utf8::valid(&rows) { return None; }
     if standalone && !original(&rows) { return None; }
     if find(&rows, b"\0", 0) != rows.len() { return None; }
     let mut out = writer();
-    let mut ids: Vec<u8> = vec_new();
+    let mut ids = pool();
     let mut p = 0usize;
     let mut q = 0usize;
     while p < rows.len()
@@ -100,10 +105,9 @@ fn inventory(rows: &[u8], statements: &[u8], prefix: &[u8], standalone: bool,
         if a <= p || a >= s.end { return None; }
         let b = find(&rows, b"\t", a + 1);
         if b <= a + 1 || b >= s.end || s.end - b != 72 { return None; }
-        let key = join(b"\0", &rows[p..a], b"\t")?;
-        if find(&ids, &key, 0) < ids.len() { return None; }
-        let ok = append(&mut ids, &key);
-        if !ok { return None; }
+        let count = size(&ids);
+        let id = intern(&mut ids,&rows[p..a])?;
+        if id != count { return None; }
         err[0] = 4;
         let end = find(&statements, b"\0", q);
         if q > end || end >= statements.len() { return None; }
@@ -112,7 +116,7 @@ fn inventory(rows: &[u8], statements: &[u8], prefix: &[u8], standalone: bool,
         let body = join(&prefix, &quoted, b"}")?;
         let goal = tagged(b"goal", &body)?;
         if !equal(&goal, &rows[b + 1..s.end]) { return None; }
-        if standalone || find(&rows[p..a], b"string::", 0) == 0 {
+        if all || standalone || find(&rows[p..a], b"string::", 0) == 0 {
             put(&mut out, b"\0");
             put(&mut out, &rows[p..b + 1]);
             put(&mut out, &statements[q..end]);
@@ -259,7 +263,7 @@ fn proofs(package: &[u8], directory: usize, err: &mut [u8; 1]) -> Option<Proofs>
     let prefix = goal_prefix(&defs, &prelude)?;
     let ids = load(directory, b"/inventory.tsv")?;
     let data = load(directory, b"/statements")?;
-    let rows = inventory(&ids, &data, &prefix, equal(&package, b"makoto_text"), &mut err)?;
+    let rows = inventory(&ids, &data, &prefix, equal(&package, b"makoto_text"), false, &mut err)?;
     let mut out = Assembly { seen: vec_new(), checks: writer(), ordered: writer() };
     for i in 0usize..6usize {
         let template = if i == 0 { load(5, b"/TextContracts.lean.inc")? }
@@ -482,10 +486,7 @@ fn store_checks(mode: &[u8], err: &mut [u8; 1]) -> Option<Vec<u8>> uses alloc,en
         if !pin(b"kvstore",&digest) { return None; }
         return Some(defs);
     }
-    let manifest = load(6,b"")?;
-    let review = hex(&manifest);
-    if !equal(&review,b"963a5ad4b57b4632fc32dcf6aceca0dda3428a3fb93118197fb35a85ff10ccf9") { return None; }
-    let pins = compact(&manifest)?;
+    let pins = review(6)?;
     let raw = load(3,b"/inventory.tsv")?;
     let scope = selected(&raw,&pins,&mut err)?;
     if equal(&mode,b"store-inventory") { return Some(scope); }
@@ -547,6 +548,13 @@ fn store_checks(mode: &[u8], err: &mut [u8; 1]) -> Option<Vec<u8>> uses alloc,en
 
 fn run(package: &[u8], mode: &[u8], err: &mut [u8; 1]) -> Option<Vec<u8>> uses alloc, fs, env {
     if equal(&package,b"kvstore") && starts_with(&mode,b"store-") { return store_checks(&mode,&mut err); }
+    if equal(&package,b"kvstore") && (equal(&mode,b"prior") || equal(&mode,b"scope")) {
+        return partition(&mode,&mut err);
+    }
+    if equal(&mode,b"compare") || equal(&mode,b"operations") || equal(&mode,b"ranges")
+        || equal(&mode,b"helpers") || equal(&mode,b"lemmas") {
+        return linked(&package,&mode,&mut err);
+    }
     if equal(&mode, b"inventory") && equal(&package, b"makoto_text") {
         err[0] = 3;
         let rows = load(3, b"/inventory.tsv")?;
@@ -577,19 +585,27 @@ fn main() -> u8 uses alloc, fs, env, io {
     match done {
         Some(data) => { print_bytes(&data); 0 },
         None => {
-            if err[0] == 12 { eprint_bytes(b"review the changed kvstore module inventory\n"); }
+            if err[0] == 19 { eprint_bytes(b"review the changed makoto_collections inventory\n"); }
+            else if err[0] == 20 { eprint_bytes(b"changed library IDs, classes or statements\n"); }
+            else if err[0] == 21 { eprint_bytes(b"unknown, changed or overlapping proof selection\n"); }
+            else if err[0] == 22 && equal(&mode[0..m as usize],b"operations") { eprint_bytes(b"missing store proof\n"); }
+            else if err[0] == 22 { eprint_bytes(b"missing collection proof\n"); }
+            else if err[0] == 12 { eprint_bytes(b"review the changed kvstore module inventory\n"); }
             else if err[0] == 13 { eprint_bytes(b"review the changed main module inventory\n"); }
             else if err[0] == 14 { eprint_bytes(b"review the changed collections::collections::HashMap<string::String,Vec<u8>> module inventory\n"); }
             else if err[0] == 15 { eprint_bytes(b"unknown or repeated store obligation\n"); }
             else if err[0] == 16 { eprint_bytes(b"review the changed store statement or return obligations\n"); }
             else if err[0] == 17 { eprint_bytes(b"missing store proof\n"); }
             else if err[0] == 18 { eprint_bytes(b"invalid store manifest, replay edge or omega rejection\n"); }
-            else if err[0] == 6 && starts_with(&mode[0..m as usize],b"store-") { eprint_bytes(b"block comments, string literals and section parameters are unsupported\n"); }
+            else if err[0] == 6 { eprint_bytes(b"block comments, string literals and section parameters are unsupported\n"); }
             else if err[0] == 2 { eprint_bytes(b"review the changed package declarations\n"); }
             else if err[0] == 3 { eprint_bytes(b"review the changed text inventory\n"); }
             else if err[0] == 4 { eprint_bytes(b"incorrect statement count\n"); }
             else if err[0] == 5 { eprint_bytes(b"incorrect goal digest\n"); }
-            else if err[0] == 6 { eprint_bytes(b"unsupported template syntax\n"); }
+            else if err[0] == 7 && equal(&mode[0..m as usize],b"operations") { eprint_bytes(b"unknown or repeated store obligation\n"); }
+            else if err[0] == 7 && (equal(&mode[0..m as usize],b"helpers") || equal(&mode[0..m as usize],b"lemmas")) {
+                eprint_bytes(b"unknown or repeated collection obligation\n");
+            }
             else if err[0] == 7 { eprint_bytes(b"unknown or repeated text obligation\n"); }
             else if err[0] == 8 { eprint_bytes(b"missing unique theorem type\n"); }
             else if err[0] == 9 { eprint_bytes(b"missing checkNativeProofAxioms\n"); }
@@ -599,4 +615,127 @@ fn main() -> u8 uses alloc, fs, env, io {
             err[0]
         },
     }
+}
+
+// Shared by the coverage comparison and the independently checked theorem
+// families. Verify every row before selecting any helper or lemma.
+struct Archive {
+    defs: Vec<u8>,
+    records: Vec<u8>,
+}
+
+fn archive(package: &[u8], directory: usize, err: &mut [u8; 1]) -> Option<Archive> uses alloc,fs,env {
+    err[0] = 2;
+    let defs = load(directory,b"/Defs.lean")?;
+    let digest = hex(&defs);
+    if !pin(&package,&digest) { return None; }
+    let prelude = load(4,b"")?;
+    let prefix = goal_prefix(&defs,&prelude)?;
+    let ids = load(directory,b"/inventory.tsv")?;
+    let statements = load(directory,b"/statements")?;
+    err[0] = 19;
+    if equal(&package,b"makoto_collections") {
+        let order = hex(&ids);
+        if !equal(&order,b"e64ea8c4c7d462a02227d34aa7bb8413313922a3b052ac12c448693bd5c3809f") { return None; }
+    }
+    let rows = inventory(&ids,&statements,&prefix,false,true,&mut err)?;
+    Some(Archive { defs: defs, records: rows })
+}
+
+fn review(i: usize) -> Option<Vec<u8>> uses alloc,fs,env {
+    let manifest = load(i,b"")?;
+    let digest = hex(&manifest);
+    if !equal(&digest,b"963a5ad4b57b4632fc32dcf6aceca0dda3428a3fb93118197fb35a85ff10ccf9") { return None; }
+    compact(&manifest)
+}
+
+fn partition(mode: &[u8], err: &mut [u8; 1]) -> Option<Vec<u8>> uses alloc,fs,env {
+    err[0] = 18;
+    if equal(&mode,b"prior") {
+        let manifest = review(3)?;
+        return library::prior(&manifest);
+    }
+    let raw = load(3,b"/inventory.tsv")?;
+    let manifest = review(4)?;
+    let parts = selected(&raw,&manifest,&mut err)?;
+    err[0] = 21;
+    let helpers = load(5,b"")?;
+    let lemmas = load(6,b"")?;
+    library::scope(&raw,&manifest,&parts,&helpers,&lemmas)
+}
+
+// Insert into a single set of pending slots across all templates in a
+// family. A slot cannot consume a goal from a different family.
+fn family(out: &mut Writer, records: &[u8], parts: &[u8], operations: bool,
+          err: &mut [u8; 1]) -> Option<()> uses alloc,fs,env {
+    let mut state = Assembly { seen: vec_new(), checks: writer(), ordered: writer() };
+    let mut i = 0usize;
+    while i < parts.len()
+        decreases parts.len() - i
+    {
+        let s = line(&parts,i)?;
+        let path = if operations { join(b"/Store",&parts[i..s.end],b".lean.inc")? }
+            else { join(b"/Collection",&parts[i..s.end],b".lean.inc")? };
+        let source = load(5,&path)?;
+        if i > 0 { put(&mut state.checks,b"\n"); }
+        render(&source,&records,&mut state,&mut err)?;
+        i = s.next;
+    }
+    err[0] = 22;
+    let data = mem_replace(&mut state.ordered,writer());
+    let ordered = finish(data)?;
+    if records.len() == 0 || ordered.len() != records.len() { return None; }
+    let text = mem_replace(&mut state.checks,writer());
+    let checks = finish(text)?;
+    put(&mut out,&checks);
+    Some(())
+}
+
+fn linked(package: &[u8], mode: &[u8], err: &mut [u8; 1]) -> Option<Vec<u8>> uses alloc,fs,env {
+    let store = equal(&package,b"kvstore");
+    if !store && !equal(&package,b"makoto_collections") { return None; }
+    let observed = archive(&package,3,&mut err)?;
+    if equal(&mode,b"compare") {
+        let source = if store { archive(b"makoto_collections",5,&mut err)? }
+            else { archive(b"makoto_text",5,&mut err)? };
+        err[0] = 20;
+        return library::compare(&source.records,&observed.records,store);
+    }
+    err[0] = 21;
+    let ids = load(6,b"")?;
+    let mut out = writer();
+    put(&mut out,b"import Makoto.V2\nimport Makoto.Proof.Seq\nimport audit.NativeProof.AxiomCheck\n");
+    put(&mut out,&observed.defs);
+    put(&mut out,b"\n");
+    if equal(&mode,b"operations") && !store {
+        let lemmas = load(7,b"")?;
+        let names = join(&ids,b"",&lemmas)?;
+        let remaining = library::select(&observed.records,&names,true)?;
+        let parts = b"Table\nLookup\nChains\nExamples\nWrites\nReturns\nLaws\nMapView\nMapGet\nMapInsert\nMapDelete";
+        family(&mut out,&remaining,&parts,true,&mut err)?;
+        return finish(out);
+    }
+    let rows = library::select(&observed.records,&ids,false)?;
+    if equal(&mode,b"ranges") {
+        // The range renderer expands each slot independently. First check
+        // the grammar, uniqueness and executed axiom check of its template.
+        let template = load(5,b"/CollectionTableRange.lean.inc")?;
+        let mut check = writer();
+        bind(&mut check,&template,b"\0bounds\tlemma\t@bounds@",&mut err)?;
+        let body = finish(check)?;
+        if !equal(&body,&template) || rows.len() == 0 { return None; }
+        return concat(&rows[1..rows.len()],b"\0");
+    }
+    if equal(&mode,b"helpers") {
+        family(&mut out,&rows,b"Definitions\nSearch\nAppend\nReplace",false,&mut err)?;
+    } else if equal(&mode,b"lemmas") {
+        let ranges = load(7,b"")?;
+        let stop = find(&ranges,b"\0",0);
+        if stop >= ranges.len() { return None; }
+        let explicit = library::select(&rows,&ranges[0..stop],false)?;
+        put(&mut out,&ranges[stop+1..ranges.len()]);
+        let parts = b"ValidityLemmas\nLookupLemmas\nPushLemmas\nReplaceLemmas\nEraseLemmas\nPrefixLemmas\nTableSearch\nTableEqual\nTablePush\nTableReplace\nTableErase";
+        family(&mut out,&explicit,&parts,false,&mut err)?;
+    } else { return None; }
+    finish(out)
 }

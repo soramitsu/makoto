@@ -1,0 +1,301 @@
+use std::byte_fields::contains_word;
+use std::byte_writer::finish;
+use std::byte_writer::hexadecimal;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::writer;
+use std::byte_writer::Writer;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::json_array::messages_contain;
+use std::json_string::encode;
+use std::json_value::array_offsets;
+use std::json_value::same_encoded;
+use std::json_value::string;
+use std::json_value::unsigned;
+
+fn fail(message: &[u8]) -> Option<Vec<u8>> uses io
+    ensures result == None
+{
+    eprint_bytes(&message);
+    eprint_bytes(b"\n");
+    None
+}
+
+struct Table { data: Vec<u8>, count: u64 }
+
+// Keep both physical encodings for Lean. Only the control comparison
+// converts C (mask shift, opcode shift) to Sail (start, width).
+fn arguments(out: &mut Writer, doc: &[u8], pos: usize, convert: bool) -> Option<u64> uses alloc {
+    let values = array_offsets(&doc,pos)?;
+    put(&mut out,b"[");
+    for i in 0usize..values.len() {
+        if i >= values.len() { return None; }
+        let pair = array_offsets(&doc,values[i])?;
+        if pair.len() != 2 { return None; }
+        let x = unsigned(&doc,pair[0])?;
+        let y = unsigned(&doc,pair[1])?;
+        if i > 0 { put(&mut out,b", "); }
+        put(&mut out,b"(");
+        if convert {
+            if x > 64 { return None; }
+            number(&mut out,y);
+            put(&mut out,b", ");
+            number(&mut out,64-x);
+        } else {
+            number(&mut out,x);
+            put(&mut out,b", ");
+            number(&mut out,y);
+        }
+        put(&mut out,b")");
+    }
+    put(&mut out,b"]");
+    Some(values.len() as u64)
+}
+
+fn clauses(doc: &[u8], pos: usize, convert: bool) -> Option<Table> uses alloc {
+    let rows = array_offsets(&doc,pos)?;
+    let mut out = writer();
+    let mut count = 0u64;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let fields = array_offsets(&doc,rows[i])?;
+        if fields.len() != 4 { return None; }
+        if i > 0 { put(&mut out,b",\n   "); }
+        put(&mut out,b"⟨");
+        let tag = unsigned(&doc,fields[0])?;
+        let mask = unsigned(&doc,fields[1])?;
+        let value = unsigned(&doc,fields[2])?;
+        number(&mut out,tag);
+        put(&mut out,b",0x");
+        hexadecimal(&mut out,mask,0);
+        put(&mut out,b",0x");
+        hexadecimal(&mut out,value,0);
+        put(&mut out,b",");
+        let n = arguments(&mut out,&doc,fields[3],convert)?;
+        if n > u64::MAX-count { return None; }
+        count += n;
+        put(&mut out,b"⟩");
+    }
+    let data = finish(out)?;
+    Some(Table { data: data, count: count })
+}
+
+fn render(group: &[u8], doc: &[u8], ordered: bool) -> Option<Vec<u8>> uses alloc,io {
+    let groups = b"Reserved DataProcImm BranchExcSys LoadStore DataProcReg DataProcFPSIMD";
+    if !contains_word(&groups,&group) { return fail(b"unknown decoder group"); }
+    let fields = array_offsets(&doc,0)?;
+    if fields.len() != 2 { return fail(b"expected two decoder tables"); }
+    let sail = clauses(&doc,fields[0],false)?;
+    let generated = clauses(&doc,fields[1],ordered)?;
+    let mut out = writer();
+    if ordered {
+        if !equal(&sail.data,&generated.data) { return fail(b"different ordered decoder arguments"); }
+        number(&mut out,sail.count);
+        return finish(out);
+    }
+    put(&mut out,b"import SailFields\nnamespace NiuePay.Sail");
+    put(&mut out,&group);
+    put(&mut out,b"\nopen SailFields\nset_option maxRecDepth 32768\nset_option maxHeartbeats 12000000\n");
+    put(&mut out,b"def source : List Clause :=\n  [");
+    put(&mut out,&sail.data);
+    put(&mut out,b"]\ndef compiled : List Clause :=\n  [");
+    put(&mut out,&generated.data);
+    put(&mut out,b"]\ntheorem checked : agrees source compiled = true := by decide +kernel\n");
+    put(&mut out,b"theorem arguments (word see : Nat) (allow : Nat → Bool) :\n");
+    put(&mut out,b"    dispatch extract compiled word see allow = dispatch slice source word see allow :=\n");
+    put(&mut out,b"  translated checked word see allow\n#print axioms checked\n#print axioms arguments\nend NiuePay.Sail");
+    put(&mut out,&group);
+    put(&mut out,b"\n");
+    finish(out)
+}
+
+struct Plan { entries: Writer, reasons: Writer, count: usize, names: Vec<Vec<u8>> }
+
+// The observer extracts generated temporary and label names from the
+// selected C clause. Fill the eight numbered slots without interpreting
+// any of those names as further directives.
+fn substitute(pattern: &[u8], names: &[Vec<u8>]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    let mut p = 0usize;
+    while p < pattern.len() decreases pattern.len()-p {
+        if pattern[p] == 36 {
+            if pattern.len()-p < 2 { return None; }
+            let digit = pattern[p+1];
+            if digit < 48 || digit > 55 { return None; }
+            let index = (digit-48) as usize;
+            if index >= names.len() { return None; }
+            put(&mut out,&names[index]);
+            p += 2;
+        } else {
+            put(&mut out,&pattern[p..p+1]);
+            p += 1;
+        }
+    }
+    finish(out)
+}
+
+fn add(plan: &mut Plan, reader: &[u8], tag: u64, action: &[u8], old_text: &[u8], new_text: &[u8], verdict: &[u8]) -> Option<()> uses alloc {
+    if plan.count >= 55 { return None; }
+    if plan.count > 0 {
+        put(&mut plan.entries,b",");
+        put(&mut plan.reasons,b"|");
+    }
+    let before = substitute(&old_text,&plan.names)?;
+    let after = substitute(&new_text,&plan.names)?;
+    if before.len() == 0 || equal(&before,&after) { return None; }
+    let old_value = encode(&before)?;
+    let new_value = encode(&after)?;
+    put(&mut plan.entries,b"[\"");
+    put(&mut plan.entries,&reader);
+    put(&mut plan.entries,b"\",");
+    number(&mut plan.entries,tag);
+    put(&mut plan.entries,b",\"");
+    put(&mut plan.entries,&action);
+    put(&mut plan.entries,b"\",");
+    put(&mut plan.entries,&old_value);
+    put(&mut plan.entries,b",");
+    put(&mut plan.entries,&new_value);
+    put(&mut plan.entries,b"]");
+    put(&mut plan.reasons,&verdict);
+    plan.count += 1;
+    Some(())
+}
+
+fn sail_edits(plan: &mut Plan) -> Option<()> uses alloc {
+    let branch = b"decode_b_cond_aarch64_instrs_branch_conditional_cond(cond, imm19)";
+    add(&mut plan,b"source",69,b"unique",&branch,b"decode_b_cond_aarch64_instrs_branch_conditional_cond(imm19, cond)",b"accepted different row")?;
+    add(&mut plan,b"source",69,b"unique",&branch,b"decode_b_cond_aarch64_instrs_branch_conditional_cond(cond, cond)",b"unused or duplicate")?;
+    add(&mut plan,b"source",69,b"unique",&branch,b"let cond = 0b0000;\n    decode_b_cond_aarch64_instrs_branch_conditional_cond(cond, imm19)",b"Sail clause body 69")?;
+    add(&mut plan,b"source",69,b"unique",&branch,b"SEE = 0;\n    decode_b_cond_aarch64_instrs_branch_conditional_cond(cond, imm19)",b"Sail clause body 69")?;
+    add(&mut plan,b"source",26,b"unique",b"decode_addg_aarch64_instrs_integer_tags_mcaddtag(Xd, Xn, uimm4, op3, uimm6)",b"let Xd = Xn;\n        decode_addg_aarch64_instrs_integer_tags_mcaddtag(Xd, Xn, uimm4, op3, uimm6)",b"Sail clause body 26")?;
+    add(&mut plan,b"source",0,b"first",b"if [__opcode[14]] != 0b0 |",b"if true |",b"Sail exception predicate")?;
+    Some(())
+}
+
+fn bindings(plan: &mut Plan) -> Option<()> uses alloc {
+    add(&mut plan,b"binding",69,b"unique",b"zcond, zimm19",b"zimm19, zcond",b"accepted different row")?;
+    add(&mut plan,b"binding",69,b"unique",b"64 - 19",b"64 - 18",b"accepted different row")?;
+    add(&mut plan,b"binding",69,b"unique",b">> INT64_C(5)",b">> INT64_C(4)",b"accepted different row")?;
+    add(&mut plan,b"binding",69,b"all",b"zcond, zimm19",b"zcond, zcond",b"ValueError:")?;
+    add(&mut plan,b"binding",69,b"all",b"INT64_C(69)",b"INT64_C(68)",b"ValueError:")?;
+    add(&mut plan,b"binding",69,b"all",b"uint64_t zimm19;",b"uint8_t zimm19;",b"ValueError:")?;
+    add(&mut plan,b"binding",69,b"all",b"uint64_t zimm19;",b"zcond += 1; uint64_t zimm19;",b"ValueError:")?;
+    add(&mut plan,b"binding",69,b"all",b"zimm19 = ",b"zimm19 = 0; zimm19 = ",b"ValueError:")?;
+    add(&mut plan,b"binding",69,b"first",b"INT64_C(69)",b"INT64_C(68)",b"comparison")?;
+    Some(())
+}
+
+fn dispatch(plan: &mut Plan) -> Option<()> uses alloc {
+    let failed = b"ValueError:";
+    add(&mut plan,b"clause",69,b"unique",b">> INT64_C(24)",b">> INT64_C(024)",b"octal C decoder literal")?;
+    add(&mut plan,b"throws",67,b"unique",b"64 - 26",b"64 - 026",b"octal C decoder literal")?;
+    add(&mut plan,b"dispatch",69,b"unique",b"goto $5;",b"goto $7;",&failed)?;
+    add(&mut plan,b"dispatch",69,b"unique",b"goto $5;",b"",&failed)?;
+    add(&mut plan,b"dispatch",69,b"unique",b"if (!($1))",b"if (!($0))",&failed)?;
+    add(&mut plan,b"dispatch",69,b"unique",b"$1 = $2;",b"$1 = $0;",&failed)?;
+    add(&mut plan,b"dispatch",69,b"unique",b"$2 = false;",b"$2 = true;",&failed)?;
+    add(&mut plan,b"dispatch",69,b"unique",b"uint64_t $3;",b"bool $3;",&failed)?;
+    add(&mut plan,b"dispatch",69,b"unique",b"bool $0;",b"bool $0; return UNIT;",&failed)?;
+    add(&mut plan,b"clause",69,b"all",b"goto $4;",b"goto $5;",&failed)?;
+    add(&mut plan,b"throws",67,b"all",b"goto $6;",b"goto $4;",&failed)?;
+    add(&mut plan,b"dispatch",69,b"unique",b"zError_Undefined(",b"zError_ConstrainedUnpredictable(",&failed)?;
+    add(&mut plan,b"dispatch",69,b"unique",b"zmergez3var.ztup1 = ",b"zmergez3var.ztup1 = 0 * ",&failed)?;
+    Some(())
+}
+
+fn branch(plan: &mut Plan, tag: u64, old_text: &[u8], new_text: &[u8]) -> Option<()> uses alloc {
+    add(&mut plan,b"generated",tag,b"unique",&old_text,&new_text,b"ValueError:")
+}
+
+fn relative(plan: &mut Plan) -> Option<()> uses alloc {
+    branch(&mut plan,69,b"<< 2",b"<< 1")?;
+    branch(&mut plan,69,b"UINT64_C(21)",b"UINT64_C(20)")?;
+    branch(&mut plan,69,b"INT64_C(64)",b"INT64_C(32)")?;
+    branch(&mut plan,69,b"sign_extend(",b"zero_extend(")?;
+    branch(&mut plan,69,b"zcondition = zcond;",b"zcondition = 0;")?;
+    branch(&mut plan,69,b"zcondition = zcond;",b"zcondition = zcond; zoffset += 4;")?;
+    branch(&mut plan,69,b"zcondition = zcond;",b"return UNIT; zcondition = zcond;")?;
+    branch(&mut plan,69,b"uint64_t zoffset;",b"uint8_t zoffset;")?;
+    branch(&mut plan,69,b"uint64_t zoffset;",b"zimm19 = 0; uint64_t zoffset;")?;
+    branch(&mut plan,69,b"zcondition, zoffset",b"zoffset, zcondition")?;
+    add(&mut plan,b"relative",69,b"all",b"@ 0b00",b"@ 0b01",b"Sail offset")?;
+    branch(&mut plan,67,b"zBranchType_DIRCALL",b"zBranchType_DIR")?;
+    branch(&mut plan,68,b"zop == UINT64_C(0b1)",b"zop == UINT64_C(0b0)")?;
+    branch(&mut plan,68,b"if (have_exception)",b"if (!have_exception)")?;
+    branch(&mut plan,117,b"zRt, UINT64_C(5)",b"zRt, UINT64_C(4)")?;
+    branch(&mut plan,117,b"zop == UINT64_C(0b0)",b"zop == UINT64_C(0b1)")?;
+    branch(&mut plan,118,b"zsf == UINT64_C(0b1)",b"zop == UINT64_C(0b1)")?;
+    branch(&mut plan,118,b"INT64_C(32)",b"INT64_C(64)")?;
+    branch(&mut plan,1009,b"zb5 << 5",b"zb5 << 4")?;
+    branch(&mut plan,1009,b"zbit_val = zop;",b"zbit_val = zb5;")?;
+    branch(&mut plan,1009,b"uint64_t zb40, uint64_t zop",b"uint64_t zop, uint64_t zb40")?;
+    let refused = b"ValueError:";
+    add(&mut plan,b"relative",67,b"unique",b"BranchType_DIRCALL",b"BranchType_DIR",&refused)?;
+    add(&mut plan,b"relative",68,b"unique",b"(imm26, op)",b"(op, imm26)",&refused)?;
+    add(&mut plan,b"relative",69,b"unique",b"bits(4) = cond;",b"bits(4) = 0b0000;",&refused)?;
+    add(&mut plan,b"relative",117,b"unique",b"UInt(Rt)",b"UInt(sf)",&refused)?;
+    add(&mut plan,b"relative",118,b"unique",b"op == 0b0",b"op == 0b1",&refused)?;
+    add(&mut plan,b"relative",1009,b"unique",b"b5 @ b40",b"b40 @ b5",&refused)?;
+    Some(())
+}
+
+fn controls(context: &[u8], responses: &[u8], check: bool) -> Option<Vec<u8>> uses alloc,io {
+    let offsets = array_offsets(&context,0)?;
+    if offsets.len() != 8 { return fail(b"incomplete C decoder context"); }
+    let mut names: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..8 {
+        if i >= offsets.len() { return None; }
+        let name = string(&context,offsets[i])?;
+        let ready = vec_try_reserve(&mut names,1);
+        if !ready || name.len() == 0 { return None; }
+        vec_push(&mut names,name);
+    }
+    let mut plan = Plan { entries: writer(), reasons: writer(), count: 0, names: names };
+    put(&mut plan.entries,b"[");
+    sail_edits(&mut plan)?;
+    bindings(&mut plan)?;
+    dispatch(&mut plan)?;
+    relative(&mut plan)?;
+    put(&mut plan.entries,b"]");
+    if plan.count != 55 { return fail(b"incomplete decoder edits"); }
+    if !check { return std::byte_writer::take(&mut plan.entries); }
+    let fields = array_offsets(&responses,0)?;
+    if fields.len() != 3 { return fail(b"bad control summary"); }
+    let replies = fields[2];
+    if unsigned(&responses,fields[0])? != 5761 ||
+       !same_encoded(&responses,fields[1],b"[[60,0],[45,5]]",0) {
+        return fail(b"different decoder argument count or branch binding");
+    }
+    // The 37 exception clauses and case 661 require extra predicates.
+    // A single ordinary return cannot cover the complete inventory.
+    for i in 0usize..38 { put(&mut plan.reasons,b"|extra predicate"); }
+    put(&mut plan.reasons,b"|inventory");
+    let required = std::byte_writer::take(&mut plan.reasons)?;
+    if !messages_contain(&responses,replies,&required,124)? {
+        return fail(b"unexpected decoder control verdict");
+    }
+    copy(b"Checked 5761 ordered arguments, 55 changed decoder fragments and 39 inventory refusals.\n")
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"table") || equal(&mode,b"ordered") {
+        let group = path_argument(2)?;
+        let data = read_argument(3,16777216)?;
+        return render(&group,&data,equal(&mode,b"ordered"));
+    }
+    let context = read_argument(2,65536)?;
+    if equal(&mode,b"edits") { return controls(&context,b"",false); }
+    if equal(&mode,b"controls") {
+        let data = read_argument(3,1048576)?;
+        return controls(&context,&data,true);
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() { Some(out) => { print_bytes(&out); 0 }, None => 1, }
+}

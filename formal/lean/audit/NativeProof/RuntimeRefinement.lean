@@ -9,8 +9,8 @@ model.
 the transported arguments and an observed result. It is not assumed to be a function: a real
 execution may depend on the platform, on scheduling, on whether the interpreter thread could
 be started, or on any history. `Host` is `kernel::check` over those results: the transport is
-the extracted `build` (`host_matrix.py`), and the outcome conversion `verdict` is generated
-from the final `match run.outcome` by `runtime_refinement.py`. `Refines` is the property the
+the extracted `build` (`host_matrix.sh`), and the outcome conversion `verdict` is generated
+from the final `match run.outcome` by `runtime_refinement.sh`. `Refines` is the property the
 real calls must have. It constrains only results `Returned(Bool(true))`; the empty relation
 satisfies it, so it says nothing about whether a real call accepts.
 
@@ -18,10 +18,10 @@ satisfies it, so it says nothing about whether a real call accepts.
 erased-program equations of the audited checker and a width-compatible integer assignment,
 every result `Ok(true)` refutes that assignment for the original signed rows. For the fixed
 audited program the four equations are the existing generated theorems `programErasure`
-(`core_types.py`) with `exactMatrix`, `exactAdder`, `exactProduct` and `exactComparator`
-(`core_witness.py`), and `inMemory` (`core_memory.py`) identifies the in-memory program.
+(`kernel_model/src/model.mkt`) with `exactMatrix`, `exactAdder`, `exactProduct` and `exactComparator`
+(`core_witness.sh`), and `inMemory` (`core_memory.sh`) identifies the in-memory program.
 
-`runtime_refinement.py` checks only these source facts: the exact `Interpreter` fields; that
+`runtime_refinement.sh` checks only these source facts: the exact `Interpreter` fields; that
 the constants cache is accessed only for checking constants and invalidating the cache
 when limits change, and that
 `Interpreter` is constructed only by the reviewed initializer; the exact initializer of a

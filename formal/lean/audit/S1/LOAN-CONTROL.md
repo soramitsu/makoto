@@ -99,7 +99,7 @@ of the complete history, final frame, cursor and result under every
 permitted permutation. It also compares all finite prefixes and every
 evaluation bound.
 
-The [nested receipt audit](loan_nested_sparse.py) reads all 27 files
+The [nested receipt audit](loan_nested_sparse.sh) reads all 27 files
 and checks the first 16 transfers against their original borrower
 formulas and observations. Lean replays the remaining 11 scalar files
 on the observed signed matrices and confirms all 16 calls to the
@@ -124,7 +124,7 @@ cases, run `sh formal/lean/audit/S1/loan_cases/check.sh`. This uses a
 synthetic receipt independently of the archived proof closure.
 
 Use the extracted `prior` and `packet` from [the counter guide](LOAN-COUNTER.md).
-The following data checks need Python 3.12 and Kamotsu built from this checkout. For full rechecking replace
+The following data checks need Bash and Kamotsu built from this checkout. For full rechecking replace
 each `--archive` directory with `--out` and a fresh directory, and put
 Lean 4.30.0 and leanchecker on the path. Repeated `--trusted DIR`
 arguments enable incremental proofs with matching proof sources.
@@ -132,12 +132,12 @@ arguments enable incremental proofs with matching proof sources.
 ```sh
 x=formal/lean/audit/S1
 s="$packet/s1"
-python3.12 -OBS "$x/loan_counter_final.py" --stage control --bundle "$prior/s1" \
+bash "$x/loan_counter_final.sh" --stage control --bundle "$prior/s1" \
   --combined "$s/combined" --trace "$s/rust.json" --archive "$s/control"
-python3.12 -OBS "$x/loan_counter_final.py" --stage nested --bundle "$prior/s1" \
+bash "$x/loan_counter_final.sh" --stage nested --bundle "$prior/s1" \
   --combined "$s/combined" --nested "$s/nested" \
   --trace "$s/nested-rust.json" --archive "$s/nested-proof"
-python3.12 -OBS "$x/loan_nested_sparse.py" --stage claims --bundle "$prior/s1" \
+bash "$x/loan_nested_sparse.sh" --stage claims --bundle "$prior/s1" \
   --nested "$s/nested" --observed "$s/nested-observed.json.gz" --archive "$s/nested-claims"
 ```
 
@@ -146,7 +146,7 @@ set `work` to a new directory and use the same compiler and observer as
 the first release.
 
 ```sh
-python3.12 -OB "$x/loan_counter_final.py" --stage nested --release --kamotsu "$compiler" \
+bash "$x/loan_counter_final.sh" --stage nested --release --kamotsu "$compiler" \
   --observer "$observer" --nested "$work/nested" --trace "$work/nested-rust.json"
 diff -qr "$work/nested" "$s/nested"
 cmp "$work/nested-rust.json" "$s/nested-rust.json"

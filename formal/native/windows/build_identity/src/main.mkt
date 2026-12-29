@@ -1,4 +1,4 @@
-// The host lists regular files and runs gh. Check the producer and
+// The host runs gh. Check the producer and
 // regenerate the subject from the file bytes. A predicate's invocation
 // field is not a substitute for the identity on the verified certificate.
 use std::byte_writer::Writer;
@@ -154,7 +154,88 @@ fn check(d: &[u8], body: &[u8], signed: &[u8]) -> Option<Vec<u8>> uses alloc, io
     None
 }
 
+// Capture the hosted identity once. Keep the original environment private,
+// including credentials unrelated to this workflow.
+fn variable(env: &std::env::Snapshot, fields: &mut Vec<u8>, key: &[u8], name: &[u8]) -> Option<()> uses alloc {
+    let value = env.value(&name,usize::MAX)?;
+    let added = std::json_members::add(&mut fields,&key,&value,true);
+    added
+}
+
+fn runner(env: &std::env::Snapshot, fields: &mut Vec<u8>, name: &[u8]) -> Option<()> uses alloc {
+    let added = variable(&env,&mut fields,&name,&name);
+    added
+}
+
+fn hosted(arch: &[u8]) -> Option<Vec<u8>> uses alloc, env {
+    let env = match std::env::snapshot() {
+        Ok(data) => data,
+        Err(_) => { return None; },
+    };
+    let mut fields: Vec<u8> = vec_new();
+    runner(&env,&mut fields,b"GITHUB_WORKFLOW_REF")?;
+    runner(&env,&mut fields,b"GITHUB_EVENT_NAME")?;
+    runner(&env,&mut fields,b"RUNNER_ENVIRONMENT")?;
+    runner(&env,&mut fields,b"RUNNER_OS")?;
+    runner(&env,&mut fields,b"RUNNER_ARCH")?;
+    let context = std::json_members::object(&fields)?;
+    let mut request: Vec<u8> = vec_new();
+    std::json_members::add(&mut request,b"arch",&arch,true)?;
+    std::json_members::add(&mut request,b"environment",&context,false)?;
+    variable(&env,&mut request,b"run_id",b"GITHUB_RUN_ID")?;
+    variable(&env,&mut request,b"attempt",b"GITHUB_RUN_ATTEMPT")?;
+    variable(&env,&mut request,b"commit",b"GITHUB_SHA")?;
+    std::json_members::object(&request)
+}
+
+// The upload contains only regular files at its root. Include every
+// entry in the type checks, even the old manifest when regenerating.
+fn directory(request: &[u8], root: &[u8], create: bool) -> Option<Vec<u8>> uses alloc, fs, io {
+    if !create && (count(&request,0)? != 5 ||
+        !is_value(&request,field(&request,0,b"repository"),b"\"soramitsu/makoto\"")) { return None; }
+    let mut out = writer();
+    build(&mut out,&request,0,create)?;
+    put(&mut out,b",\"schema\":\"makoto.windows.inputs.v1\",\"sha256\":");
+    let all = match std::file_manifest::tree(&root,usize::MAX,0,u64::MAX) {
+        Some(files) => files,
+        None => { eprint_bytes(b"unexpected entry in Windows inputs\n"); return None; },
+    };
+    let name = b"provenance.json";
+    if field(&all,0,&name) < all.len() {
+        if create { eprint_bytes(b"Windows manifest already exists\n"); return None; }
+        let files = std::json_edit::remove_member(&all,0,&name)?;
+        if count(&files,0)? == 0 { return None; }
+        put(&mut out,&files);
+    } else {
+        if count(&all,0)? == 0 { return None; }
+        put(&mut out,&all);
+    }
+    put(&mut out,b"}");
+    let raw = finish(out)?;
+    let body = sorted_ascii(&raw)?;
+    if create {
+        let path = match std::path::join(&root,&name) {
+            Ok(path) => path,
+            Err(_) => { return None; },
+        };
+        match std::fs::write_new(&path,&body) {
+            Ok(_) => {},
+            Err(_) => { return None; },
+        }
+    }
+    Some(body)
+}
+
 fn run(mode: &[u8]) -> Option<Vec<u8>> uses env, fs, alloc, io {
+    if equal(&mode,b"create") {
+        let arch = std::file_args::path_argument(2)?;
+        let root = std::file_args::path_argument(3)?;
+        let mut extra = [0u8;1];
+        let excess = os_arg(4,&mut extra);
+        if excess != -2 { return None; }
+        let request = hosted(&arch)?;
+        return directory(&request,&root,true);
+    }
     let metadata = read_argument(2,16777216)?;
     let d = sorted_ascii(&metadata)?;
     if equal(&mode,b"identity") || equal(&mode,b"producer") {
@@ -162,6 +243,10 @@ fn run(mode: &[u8]) -> Option<Vec<u8>> uses env, fs, alloc, io {
         build(&mut out,&d,0,equal(&mode,b"producer"))?;
         put(&mut out,b"}");
         return finish(out);
+    }
+    if equal(&mode,b"directory") {
+        let root = std::file_args::path_argument(3)?;
+        return directory(&d,&root,false);
     }
     if equal(&mode,b"manifest") { return manifest(&d); }
     let body = read_argument(3,usize::MAX)?;

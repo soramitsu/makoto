@@ -1,0 +1,168 @@
+use std::bytes::copy;
+use std::bytes::equal;
+use std::decimal::digits;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json::is_value;
+use std::json_value::unsigned;
+use std::json_edit::replace_value;
+use std::template::render_one;
+use std::template::render_two;
+use std::template::render_three;
+use std::template::render_named;
+
+fn payload(d: &[u8], node: usize, kind: &[u8]) -> usize {
+    field(&d,field(&d,node,b"kind"),&kind)
+}
+
+fn self_call(d: &[u8], nodes: &[usize], i: usize) -> Option<usize> uses alloc {
+    let mut pos = d.len();
+    for j in 0usize..nodes.len() {
+        if j >= nodes.len() { return None; }
+        let call = payload(&d,nodes[j],b"Call");
+        if call < d.len() && unsigned(&d,item(&d,call,0))? as usize == i {
+            if pos < d.len() { return None; }
+            pos = call;
+        }
+    }
+    if pos >= d.len() { return None; }
+    Some(pos)
+}
+
+fn operation(d: &[u8], nodes: &[usize], machine: bool) -> Option<usize> uses alloc {
+    for i in 0usize..nodes.len() {
+        if i >= nodes.len() { return None; }
+        if machine {
+            let p = payload(&d,nodes[i],b"Machine");
+            if is_value(&d,item(&d,p,0),b"\"BitOr\"") { return Some(p); }
+        } else {
+            let p = payload(&d,nodes[i],b"Field");
+            if p < d.len() { return Some(p); }
+        }
+    }
+    None
+}
+
+fn alter(d: &[u8], t: &Table, i: usize, change: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if i >= t.functions.len() { return None; }
+    let f = t.functions[i];
+    let nodes = nodes::expressions(&d,field(&d,f,b"body"))?;
+    let call = self_call(&d,&nodes,i)?;
+    if equal(&change,b"callee") {
+        let other = nodes::select(&d,&t,b"m_sha2.sf_expand")?;
+        let name = digits(other as u64)?;
+        return replace_value(&d,item(&d,call,0),&name);
+    }
+    if equal(&change,b"field") {
+        let access = operation(&d,&nodes,false)?;
+        return replace_value(&d,item(&d,access,1),b"-1");
+    }
+    if equal(&change,b"width") || equal(&change,b"bitAnd") {
+        let op = operation(&d,&nodes,true)?;
+        if equal(&change,b"width") { return replace_value(&d,item(&d,op,1),b"\"U64\""); }
+        return replace_value(&d,item(&d,op,0),b"\"BitAnd\"");
+    }
+    let args = item(&d,call,1);
+    if equal(&change,b"divisor") {
+        let division = payload(&d,item(&d,args,0),b"Binary");
+        let divisor = field(&d,item(&d,division,2),b"kind");
+        if !is_value(&d,divisor,b"{\"Int\":\"128\"}") { return None; }
+        return replace_value(&d,divisor,b"{\"Int\":\"64\"}");
+    }
+    let params = field(&d,f,b"params");
+    let size = count(&d,args)?;
+    if size == 0 || size != count(&d,params)? { return None; }
+    let j = if equal(&change,b"nondecreasing") { size-1 } else if equal(&change,b"wholeList") { 0usize } else { return None; };
+    let slot = digits(unsigned(&d,item(&d,params,j))?)?;
+    let local = render_one(b"{\"Local\":@0@}",&slot)?;
+    replace_value(&d,field(&d,item(&d,args,j),b"kind"),&local)
+}
+
+fn rank(d: &[u8], t: &Table, name: &[u8], variation: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let i = nodes::select(&d,&t,&name)?;
+    let before = expression::project(&d,&t,i)?;
+    let sig = project::signature(&d,&t,&before)?;
+    let original = project::argument(&before)?;
+    let changed = alter(&d,&t,i,&variation)?;
+    let table = types::index(&changed)?;
+    let after = expression::project(&changed,&table,i)?;
+    let edited = project::argument(&after)?;
+    let fields = [copy(&sig.args)?,original,copy(&variation)?,edited];
+    std::template::render(b"def original : Args \xe2\x86\x92 Args | @0@ => @1@\ndef @2@ : Args \xe2\x86\x92 Args | @0@ => @3@",&fields)
+}
+
+fn refusals(d: &[u8], t: &Table, words: usize) -> Option<()> uses alloc {
+    let other = alter(&d,&t,words,b"callee")?;
+    let other_t = types::index(&other)?;
+    let changed = expression::project(&other,&other_t,words)?;
+    // The edited callee has the same signature but is no longer a
+    // recursive site. Refusal must be due to this lost occurrence.
+    if changed.sites.len() != 0 { return None; }
+    let wide = alter(&d,&t,words,b"width")?;
+    let wide_t = types::index(&wide)?;
+    if !expression::rejects(&wide,&wide_t,words,true) { return None; }
+    let owner = nodes::select(&d,&t,b"m_sha2.sf_absorb")?;
+    let invalid = alter(&d,&t,owner,b"field")?;
+    let invalid_t = types::index(&invalid)?;
+    if !expression::rejects(&invalid,&invalid_t,owner,false) { return None; }
+    Some(())
+}
+
+pub fn recursive(d: &[u8], t: &Table, template: &[u8]) -> Option<Vec<u8>> {
+    if t.functions.len() == 0 { return None; }
+    let scalar = rank(&d,&t,b"m_sha2.sf_load_words",b"nondecreasing")?;
+    let interval = rank(&d,&t,b"m_frame.sf_checksum",b"nondecreasing")?;
+    let prefix = rank(&d,&t,b"m_literal.sf_crc",b"wholeList")?;
+    let quotient = rank(&d,&t,b"m_payload.sf_groups",b"divisor")?;
+    let i = nodes::select(&d,&t,b"m_sha2.sf_load_words")?;
+    let original = expression::project(&d,&t,i)?;
+    let changed = alter(&d,&t,i,b"bitAnd")?;
+    let updated = types::index(&changed)?;
+    let edited = expression::project(&changed,&updated,i)?;
+    let block = types::domain(b"{\"Array\":[{\"Int\":\"U8\"},64]}",&t,0,b"xs")?;
+    let short = types::domain(b"{\"Array\":[{\"Int\":\"U8\"},63]}",&t,0,b"xs")?;
+    refusals(&d,&t,i)?;
+    let names = [copy(b"SCALAR")?,copy(b"INTERVAL")?,copy(b"PREFIX")?,copy(b"QUOTIENT")?,
+        copy(b"ORIGINAL")?,copy(b"CHANGED")?,copy(b"BLOCK")?,copy(b"SHORT")?];
+    let values = [scalar,interval,prefix,quotient,copy(&original.value)?,copy(&edited.value)?,block,short];
+    render_named(&template,&names,&values)
+}
+
+fn changed_body(d: &[u8], t: &Table, name: &[u8], before: &[u8], after: &[u8], boundary: bool)
+    -> Option<Vec<u8>> uses alloc
+{
+    let i = nodes::select(&d,&t,&name)?;
+    if i >= t.functions.len() { return None; }
+    let nodes = nodes::expressions(&d,field(&d,t.functions[i],b"body"))?;
+    let mut target = d.len();
+    for j in 0usize..nodes.len() {
+        if j >= nodes.len() { return None; }
+        let mut at = nodes[j];
+        if boundary {
+            let branch = payload(&d,at,b"Binary");
+            at = if is_value(&d,item(&d,branch,0),b"\"Lt\"") { item(&d,branch,2) } else { d.len() };
+        }
+        let value = payload(&d,at,b"Int");
+        if is_value(&d,value,&before) {
+            if target != d.len() { return None; }
+            target = value;
+        }
+    }
+    if target >= d.len() { return None; }
+    let changed = replace_value(&d,target,&after)?;
+    let table = types::index(&changed)?;
+    let eq = expression::project(&changed,&table,i)?;
+    let sig = project::signature(&changed,&table,&eq)?;
+    render_three(b"noncomputable def changed @0@ : @1@ := by\n  classical\n  exact @2@",&sig.binders,&sig.ret,&eq.value)
+}
+
+pub fn ordinary(d: &[u8], t: &Table, template: &[u8]) -> Option<Vec<u8>> {
+    if t.functions.len() == 0 { return None; }
+    let boundary = changed_body(&d,&t,b"m_simdutf8.sf_second_ok",b"\"160\"",b"\"161\"",true)?;
+    let algorithm = changed_body(&d,&t,b"m_sha512.sf_width",b"\"48\"",b"\"47\"",false)?;
+    let layout = changed_body(&d,&t,b"m_payload.sf_stride_of",b"\"9\"",b"\"8\"",false)?;
+    let names = [copy(b"BOUNDARY")?,copy(b"ALGORITHM")?,copy(b"LAYOUT")?];
+    let values = [boundary,algorithm,layout];
+    render_named(&template,&names,&values)
+}

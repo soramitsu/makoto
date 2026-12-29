@@ -1,0 +1,280 @@
+use lower::Graph;
+use lower::Gate;
+use std::integer_vector::complement_nonnegative;
+
+const UNKNOWN: u8 = 0;
+const NO: u8 = 1;
+const YES: u8 = 2;
+
+struct Branch {
+    known: Vec<u8>,
+    conflict: bool,
+    pending: Vec<usize>,
+    choices: Vec<usize>,
+    cursor: usize,
+    atoms: Vec<usize>,
+}
+
+fn truth(x: bool) -> u8 {
+    if x { YES } else { NO }
+}
+
+fn push(v: &mut Vec<usize>, i: usize) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut v,1);
+    if !room { return None; }
+    vec_push(&mut v,i);
+    Some(())
+}
+
+fn assign(s: &mut Branch, i: usize, value: u8) -> Option<()> uses alloc {
+    if i >= s.known.len() || value == UNKNOWN { return None; }
+    if s.conflict || s.known[i] == value { return Some(()); }
+    if s.known[i] != UNKNOWN {
+        s.conflict = true;
+        return Some(());
+    }
+    s.known[i] = value;
+    push(&mut s.pending,i)
+}
+
+fn propagate(s: &mut Branch, g: &Graph, i: usize) -> Option<()> uses alloc {
+    if i >= g.nodes.len() || i >= s.known.len() { return None; }
+    let op = g.nodes[i].op;
+    if op == Gate::Atom || op == Gate::Constant { return Some(()); }
+    let p = s.known[i];
+    let a = g.nodes[i].a;
+    if a >= s.known.len() { return None; }
+    let x = s.known[a];
+    if op == Gate::Not {
+        if p != UNKNOWN { return assign(&mut s,a,truth(p == NO)); }
+        if x != UNKNOWN { return assign(&mut s,i,truth(x == NO)); }
+        return Some(());
+    }
+    let b = g.nodes[i].b;
+    if b >= s.known.len() { return None; }
+    let y = s.known[b];
+    if op == Gate::Iff {
+        if x != UNKNOWN && y != UNKNOWN { return assign(&mut s,i,truth(x == y)); }
+        if p == UNKNOWN { return Some(()); }
+        if x != UNKNOWN { return assign(&mut s,b,truth(p == x)); }
+        if y != UNKNOWN { return assign(&mut s,a,truth(p == y)); }
+    } else {
+        let decided = truth(op == Gate::Or);
+        if x == decided || y == decided { return assign(&mut s,i,decided); }
+        if x != UNKNOWN && y != UNKNOWN { return assign(&mut s,i,truth(decided == NO)); }
+        if p == UNKNOWN { return Some(()); }
+        if p != decided {
+            assign(&mut s,a,p)?;
+            return assign(&mut s,b,p);
+        }
+        if x != UNKNOWN { return assign(&mut s,b,p); }
+        if y != UNKNOWN { return assign(&mut s,a,p); }
+    }
+    push(&mut s.choices,i)
+}
+
+fn signed(s: &Branch, g: &Graph, i: usize) -> Option<Vec<BigInt>> uses alloc {
+    if i >= g.nodes.len() || g.nodes[i].op != Gate::Atom ||
+        i >= s.known.len() || s.known[i] == UNKNOWN { return None; }
+    if s.known[i] == YES { return std::integer_vector::scale(&g.nodes[i].row,1); }
+    complement_nonnegative(&g.nodes[i].row)
+}
+
+// An opposing coefficient vector closes this prefix precisely when
+// the constants sum to a negative value. Keep the final row as well.
+fn opposed(s: &Branch, g: &Graph, i: usize) -> Option<bool> uses alloc {
+    let row = signed(&s,&g,i)?;
+    if row.len() == 0 { return None; }
+    for j in 0usize..s.atoms.len() {
+        if j >= s.atoms.len() { return None; }
+        let prior = signed(&s,&g,s.atoms[j])?;
+        if prior.len() != row.len() || prior.len() == 0 { return None; }
+        if row[0]+prior[0] >= 0 { continue; }
+        let mut opposite = true;
+        for k in 1usize..row.len() {
+            if k >= row.len() || k >= prior.len() { return None; }
+            if row[k]+prior[k] != 0 { opposite = false; break; }
+        }
+        if opposite { return Some(true); }
+    }
+    Some(false)
+}
+
+struct Arc {
+    start: usize,
+    stop: usize,
+    weight: BigInt,
+}
+
+fn cycle(s: &Branch, g: &Graph) -> Option<bool> uses alloc {
+    let mut arcs: Vec<Arc> = vec_new();
+    for i in 0usize..s.atoms.len() {
+        if i >= s.atoms.len() { return None; }
+        let row = signed(&s,&g,s.atoms[i])?;
+        if row.len() == 0 { return None; }
+        let weight = row[0];
+        let mut pos = 0usize;
+        let mut neg = 0usize;
+        let mut difference = true;
+        for j in 1usize..row.len() {
+            if j >= row.len() { return None; }
+            if row[j] == 0 { continue; }
+            if row[j] == 1 && pos == 0 { pos = j; }
+            else if row[j] == -1 && neg == 0 { neg = j; }
+            else { difference = false; break; }
+        }
+        if difference {
+            let room = vec_try_reserve(&mut arcs,1);
+            if !room { return None; }
+            vec_push(&mut arcs,Arc { start:pos, stop:neg, weight:weight });
+        }
+    }
+    if g.width == usize::MAX { return None; }
+    let mut distance: Vec<BigInt> = vec_new();
+    for j in 0usize..g.width+1 {
+        let room = vec_try_reserve(&mut distance,1);
+        if !room { return None; }
+        vec_push(&mut distance,0BigInt);
+    }
+    for pass in 0usize..distance.len() {
+        let mut changed = false;
+        for j in 0usize..arcs.len() {
+            if j >= arcs.len() { return None; }
+            let a = arcs[j].start;
+            let b = arcs[j].stop;
+            if a >= distance.len() || b >= distance.len() { return None; }
+            let shorter = distance[a]+arcs[j].weight;
+            if shorter < distance[b] {
+                distance[b] = shorter;
+                changed = true;
+            }
+        }
+        if !changed { return Some(false); }
+    }
+    Some(true)
+}
+
+fn clone_ids(src: &[usize]) -> Option<Vec<usize>> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    for i in 0usize..src.len() {
+        if i >= src.len() { return None; }
+        push(&mut out,src[i])?;
+    }
+    Some(out)
+}
+
+fn child(s: &Branch, a: usize, sign: u8) -> Option<Branch> uses alloc {
+    let mut branch = Branch { known:std::bytes::copy(&s.known)?, conflict:false, pending:vec_new(),
+                              choices:clone_ids(&s.choices)?, cursor:s.cursor, atoms:clone_ids(&s.atoms)? };
+    assign(&mut branch,a,sign)?;
+    Some(branch)
+}
+
+fn emit(c: &mut Cases, s: &Branch, g: &Graph) -> Option<()> uses alloc {
+    let mut rows: Vec<Vec<BigInt>> = vec_new();
+    for j in 0usize..s.atoms.len() {
+        if j >= s.atoms.len() { return None; }
+        let row = signed(&s,&g,s.atoms[j])?;
+        let room = vec_try_reserve(&mut rows,1);
+        if !room { return None; }
+        vec_push(&mut rows,row);
+    }
+    let room = vec_try_reserve(&mut c.rows,1);
+    if !room { return None; }
+    vec_push(&mut c.rows,rows);
+    Some(())
+}
+
+// A contradictory Boolean assignment leaves no counterexample. Numeric
+// contradictions and negative cycles retain the prefix to be certified.
+fn explore(s: &mut Branch, c: &mut Cases, g: &Graph, depth: usize) -> Option<()> uses alloc decreases depth {
+    if depth == 0 { return None; }
+    let mut fuel = g.nodes.len();
+    while s.pending.len() > 0 decreases fuel {
+        if s.conflict { return Some(()); }
+        if fuel == 0 { return None; }
+        fuel -= 1;
+        let last = s.pending.len()-1;
+        let i = vec_remove(&mut s.pending,last);
+        if i >= g.nodes.len() { return None; }
+        if g.nodes[i].op == Gate::Atom {
+            let stop = opposed(&s,&g,i)?;
+            push(&mut s.atoms,i)?;
+            if stop { return emit(&mut c,&s,&g); }
+        }
+        propagate(&mut s,&g,i)?;
+        // Interning gives a stable topological numbering, so a scan in
+        // node order reproduces the insertion order of the parent lists.
+        for j in 0usize..g.nodes.len() {
+            if s.conflict { return Some(()); }
+            if j >= g.nodes.len() { return None; }
+            let op = g.nodes[j].op;
+            if op == Gate::Constant || op == Gate::Atom { continue; }
+            if g.nodes[j].a == i || (op != Gate::Not && g.nodes[j].b == i) {
+                propagate(&mut s,&g,j)?;
+            }
+        }
+    }
+    if s.conflict { return Some(()); }
+    while s.cursor < s.choices.len() decreases s.choices.len()-s.cursor {
+        let i = s.choices[s.cursor];
+        s.cursor += 1;
+        if i >= g.nodes.len() { return None; }
+        let a = g.nodes[i].a;
+        let b = g.nodes[i].b;
+        if a >= s.known.len() || b >= s.known.len() { return None; }
+        if s.known[a] != UNKNOWN || s.known[b] != UNKNOWN { continue; }
+        if c.forks == usize::MAX { return None; }
+        c.forks += 1;
+        if cycle(&s,&g)? {
+            let n = c.forks;
+            push(&mut c.cycles,n)?;
+            return emit(&mut c,&s,&g);
+        }
+        let positive = g.nodes[i].op != Gate::And;
+        let mut first = child(&s,a,truth(positive))?;
+        explore(&mut first,&mut c,&g,depth-1)?;
+        let mut second = child(&s,a,truth(!positive))?;
+        return explore(&mut second,&mut c,&g,depth-1);
+    }
+    emit(&mut c,&s,&g)
+}
+
+fn contradiction(c: &mut Cases, width: usize) -> Option<()> uses alloc {
+    if width == usize::MAX { return None; }
+    let mut row: Vec<BigInt> = vec_new();
+    for i in 0usize..width+1 {
+        let room = vec_try_reserve(&mut row,1);
+        if !room { return None; }
+        vec_push(&mut row,if i == 0 { -1BigInt } else { 0BigInt });
+    }
+    let mut branch: Vec<Vec<BigInt>> = vec_new();
+    let room = vec_try_reserve(&mut branch,1);
+    if !room { return None; }
+    vec_push(&mut branch,row);
+    let reserve = vec_try_reserve(&mut c.rows,1);
+    if !reserve { return None; }
+    vec_push(&mut c.rows,branch);
+    Some(())
+}
+
+pub fn enumerate(g: &Graph) -> Option<Cases> {
+    let mut s = Branch { known:std::bytes::repeat(UNKNOWN,g.nodes.len())?, conflict:false,
+                         pending:vec_new(), choices:vec_new(), cursor:0, atoms:vec_new() };
+    for i in 0usize..g.nodes.len() {
+        if i >= g.nodes.len() { return None; }
+        if g.nodes[i].op == Gate::Constant {
+            assign(&mut s,i,truth(g.nodes[i].a != 0))?;
+        }
+    }
+    for i in 0usize..g.premises.len() {
+        if i >= g.premises.len() { return None; }
+        assign(&mut s,g.premises[i],YES)?;
+    }
+    assign(&mut s,g.claim,NO)?;
+    let mut c = Cases { rows:vec_new(), forks:0, cycles:vec_new() };
+    explore(&mut s,&mut c,&g,256)?;
+    if c.rows.len() == 0 { contradiction(&mut c,g.width)?; }
+    if c.rows.len() == 0 { return None; }
+    Some(c)
+}

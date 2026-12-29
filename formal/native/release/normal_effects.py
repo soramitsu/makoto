@@ -16,17 +16,13 @@ sys.path.insert(0, str(HERE.parent))
 from core_binding import encoded, run_checker
 from core_verify import RELEASE_ENCODER, SELECTED
 from crc16 import run as check_crc16
-from crc64_machine import check as check_crc64
-from flow import PIN, linkage, words
-from macho import Image, proof_inventory, require
+from crc64_edges import check_machine as check_crc64
+from macho import Image, PIN, linkage, proof_inventory, require, words
 from norito import digest, sha, write_json
-from release import fields
-from release.acyclic_progress import compile_module
-from release.crc64_progress import check_span as crc_wrapper
-from text_copy import run as check_copy
-from text_object import run as check_text
-from utf8 import run as check_utf8
-from utf8_core import check as source_utf8
+from native_suite import copy_proof, field_proof, proof_sources, text_object
+from release.acyclic_progress import compile_module, execution_bounds
+from release.checksum_domains import check_span as crc_wrapper
+from utf8 import run as check_utf8, source_utf8
 
 FAMILIES = ('core', 'encoder', 'crc64', 'crc16', 'text', 'sha', 'frames', 'literals', 'fields', 'containers', 'closed')
 
@@ -58,7 +54,8 @@ def check_encoder(imagefile, corefile, out, replay=None):
 
 
 def check_sha(image, core, out):
-    import sha_compress, sha_digest, sha_final, sha_initial, sha_padding, sha_test_entries, sha_update
+    from macho import check_compression, check_initial, check_padding, check_update
+    import sha_digest, sha_final, sha_test_entries
 
     rows = []
     def validate(functions):
@@ -66,8 +63,10 @@ def check_sha(image, core, out):
                         "rows": [{"name": r["name"], "requires_entries": r.get("requires_entries", [])}
                                  for r in rows]})
 
-    for lift in (sha_padding, sha_initial, sha_compress, sha_update, sha_final, sha_digest):
-        rows.extend(lift.run(image, core, out / lift.__name__.replace("_", "-")))
+    for name, lift in (("sha-padding", check_padding), ("sha-initial", check_initial),
+                       ("sha-compress", check_compression), ("sha-update", check_update),
+                       ("sha-final", sha_final.run), ("sha-digest", sha_digest.run)):
+        rows.extend(lift(image, core, out / name))
         validate([r["name"] for r in rows])
     rows.extend(sha_test_entries.run(image, core, out / "sha-tests", {r["name"] for r in rows}))
     validate(list(map(qualified, core["fns"])))
@@ -75,21 +74,22 @@ def check_sha(image, core, out):
 
 
 def check_frames(image, core, out, *, imagefile, corefile, definitions):
-    import header_write, frame_write, frame_read, frame_closed
-    from release import control_bounds, streaming_header, streaming_range, streaming_range_contract
+    from core_binding import frame_replay
+    import frame_read, frame_closed
+    from release import header_contract, link_slot_memory_header
 
-    rows = [header_write.run(image, core, out / "header"),
-            *frame_write.run(image, core, out / "write"),
+    rows = [frame_replay("header", image, core, out / "header"),
+            *frame_replay("write", image, core, out / "write"),
             *frame_read.run(image, core, out / "read"),
             *frame_closed.run(image, core, out / "closed")]
     functions = list(map(qualified, core["fns"]))
     images = []
     if "frame::inspect_header_bounded" in functions:
         require(all((imagefile, corefile, definitions)), "streaming source bridge needs the exact release inputs")
-        control_bounds.prove(image, core, out / "bounds")
-        checked = streaming_header.run(image, core, out / "bounded", out / "bounds")
-        crc = streaming_range.run(image, core, out / "range")
-        bridge = streaming_range_contract.run(imagefile, corefile, definitions, out / "range", out / "range-source")
+        execution_bounds(image, core, out / "bounds")
+        checked = link_slot_memory_header.streaming(image, core, out / "bounded", out / "bounds")
+        crc = header_contract.linked_range(image, core, out / "range")
+        bridge = header_contract.range_source(imagefile, corefile, definitions, out / "range", out / "range-source")
         images = [r["image_sha256"] for r in (checked, crc, bridge)]
         rows.extend([
             {"name": "frame::inspect_header", "reachable_words": 2,
@@ -107,14 +107,15 @@ def check_frames(image, core, out, *, imagefile, corefile, definitions):
 
 
 def check_literals(image, core, out):
-    import core_closed, literal_cache, literal_io
+    import core_closed
+    from core_binding import literal_replay
     from package_closed import PackageCalls, reject_bad_loans
 
     class WithCache(PackageCalls):
         helper_total = True
 
-    operations = literal_io.run(image, core, out / "public")
-    helper = literal_cache.run(image, core, out / "cache")
+    operations = literal_replay("public", image, core, out / "public")
+    helper = literal_replay("cache", image, core, out / "cache")
     names = [r["name"] for r in operations]
     fixtures = compose("fixtures", [qualified(f) for f in core["fns"] if f["test"]])
     closed = core_closed.run(image, core, out / "closed", set(names) | {"literal::prefix_crc"},
@@ -130,108 +131,42 @@ def check_literals(image, core, out):
     return rows
 
 
-class TracePC:
-    """Expose the instruction about to execute to a caller observation."""
-    def __init__(self, routine):
-        self.routine = routine
-        self.base = routine.base
-        self.pc = None
-
-    def get(self, pc):
-        self.pc = pc
-        return self.routine.get(pc)
-
-
 def writer_domains(image, core):
-    """Capture ABI facts before the independent callers apply each callee."""
-    from itertools import product
-    import arrays
-    import field_marks
-    import span_calls
-    from collection_calls import Ptr
-    from text_object import SIZE
+    """Replay every pre-call register observation through the loan checker."""
+    from native_suite import bind_buffers, bind_text
+    from release.span_writer_result import bind
     from utf8 import Routine
 
-    class Scalar(span_calls.Caller):
-        def branch_link(self, address, target):
-            require(address == target and not self.events, 'incorrect text or wide target')
-            self.events.append('forward')
-            self.x = {i: v for i, v in self.x.items() if 19 <= i <= 29 or i == 31}
-            self.x.update({0: self.ok, 1: 'final' if self.ok else 0, 30: 'continuation'})
-            self.cmp, self.q = None, {}
-
-        def verify(self):
-            require(self.events == ([] if self.failed else ['forward']), 'missing or extraneous delegation')
-
-    for evaluator in (span_calls, arrays, field_marks):
-        evaluator.bind(core)
+    bind(core)
+    bind_buffers("array", core)
+    bind_buffers("fields", core)
     entries = {qualified(core['fns'][i]): pair for i, pair in image.core_entries(core).items()}
     targets = {name: base for name, (base, _) in entries.items()}
     spans = dict(put=targets['payload::put_span'], get=targets['payload::get_prefix'],
                  utf=targets['simdutf8::valid_utf8'])
-    observed, seen = {}, {}
-
-    def register(state, index):
-        x = state.x.get(index)
-        if not isinstance(x, Ptr):
-            return x
-        off = x.off + state.frame if x.area == 'stack' else x.off
-        origin = None
-        if x.area in ('stack', 'desc', 'srcDesc', 'schemaDesc'):
-            data = state.read(x, 16)
-            for name in ('desc', 'srcDesc', 'schemaDesc'):
-                if name in state.sizes and data == state.read(Ptr(name), 16):
-                    origin = name
-                    break
-        return [x.area, off, origin]
-
-    def capture(address, expected):
-        row = [caller, trace.base + trace.pc, address, state.frame,
-               *(register(state, i) for i in range(4)), getattr(state, 'tagged', False),
-               getattr(state, 'room', None), list(getattr(state, 'events', ())), state.layout]
-        observed[encoded(row)] = row
-        delegate(address, expected)
-
-    def facts():
-        return dict(targets=[[addr, name] for name, addr in targets.items()],
-                    observed=list(observed.values()), text_bytes=SIZE)
-
+    delegates = {'seal': 'frame::seal_frame', 'finish_field': 'payload::finish_field',
+                 'write_text': 'text::write', 'write_array': 'payload::write_array',
+                 'write_wide': 'payload::write_wide'}
+    facts = dict(targets=[[addr, name] for name, addr in targets.items()], observed=[], text_bytes=bind_text(core))
+    seen = {}
     plan = json.loads(run_checker('release/writer_domains', ['plan'], []))
     for module, name, axes in plan:
         caller = module + '::' + name
-        trace = TracePC(Routine(*entries[caller]))
-        for args in product(*axes):
-            if name in ('seal', 'finish_field'):
-                state = field_marks.Marker(name, *args)
-                dest = targets['frame::seal_frame' if name == 'seal' else 'payload::finish_field']
-            elif name in ('write_array', 'write_text', 'write_wide'):
-                cls = arrays.ArrayCaller if name == 'write_array' else Scalar
-                state = cls(module, name, *args)
-                dest = targets['text::write' if name == 'write_text' else 'payload::'+name]
-                if name == 'write_wide':
-                    state.x.update({2: 'low', 3: 'high'})
-                elif name == 'write_text':
-                    state.x[2] = Ptr('text')
-            else:
-                state, dest = span_calls.Caller(module, name, *args), spans
-            delegate = state.branch_link
-            state.branch_link = capture
-            try:
-                state.exec(trace, dest)
-                state.verify()
-            except (ValueError, KeyError, TypeError):
-                # If a pre-call loan also failed, report that earlier failure.
-                if observed:
-                    run_checker('release/writer_domains', ['loans'], [encoded(facts())])
-                raise
-            finally:
-                del state.branch_link
-        seen[caller] = len(trace.routine.seen)
+        r = Routine(*entries[caller])
+        target = targets[delegates[name]] if name in delegates else spans
+        packet = dict(module=module, name=name, base=r.base, code=r.words, target=target, axes=axes)
+        rows, reached, valid = json.loads(run_checker('checked_calls', ['loans'], [encoded(packet)]))
+        facts['observed'].extend(rows)
+        if not valid:
+            if facts['observed']:
+                run_checker('release/writer_domains', ['loans'], [encoded(facts)])
+            raise ValueError('invalid writer caller ' + caller)
+        seen[caller] = len(reached)
     routines, raw = [], bytearray()
     for name in sorted(seen, key=targets.get):
         raw.extend(entries[name][1])
         routines.append([name, targets[name], len(raw), seen[name]])
-    doc = dict(facts(), routines=routines)
+    doc = dict(facts, routines=routines)
     return json.loads(run_checker('release/writer_domains', ['prove'], [encoded(doc), raw],
                                   trailing=[HERE/'forward_domains.lean.inc']))
 
@@ -271,18 +206,6 @@ class Domains:
         self.observations.extend([name, *row] for row in observations)
         return records, seen, axes
 
-    def feed(self, name, routine):
-        """Serve the original theorem generator in its exact case order."""
-        records, seen, _ = self.project('payload::' + name)
-        routine.seen.update(seen)
-        return iter(records)
-
-    @staticmethod
-    def outcome(records, args):
-        row = next(records, None)
-        require(row is not None and row[:-1] == list(args), 'reader proof case order changed')
-        return row[-1]
-
     def prove(self, out, replay=None):
         from release.checksum_domains import lean
 
@@ -298,83 +221,49 @@ class Domains:
 
 
 def check_collections(image, core, out, available, domains):
-    from collection_calls import kernel, prove
-    from core_binding import binding_digest
+    from native_suite import checked_module, select_calls
 
     require('payload::get_prefix' in available, 'missing release get_prefix callee proof')
-    mods = {'collections': {*READERS[1:6], 'can_advance'},
-            'payload': {'get_span', 'read_bytes', 'read_field', 'read_length', 'read_count'}}
-    fns = [f for f in core['fns'] if f['name']['name'] in mods.get(f['name']['module'], set())]
-    types = [t for t in core['types'] if any(t.get(k, {}).get('name', {}).get('name') in
-             ('Entries', 'Entry', 'Span', 'Word', 'Layout', 'Option') for k in ('Struct', 'Enum'))]
-    require(binding_digest(core, [fns, types]) == '2f198d40f7ddd20bfa8006b9849e775df5c6e79ad4088faa784bb4cc19886e2a',
-            'Core collection operations or data types changed')
-    rows, kernels = {}, []
+    selected = select_calls('collection', core)
+    rows, projections = {}, {}
     for name in READERS[:8]:
-        payload = name in mods['payload']
+        payload = name in ('get_span', 'read_bytes', 'read_field')
         full = ('payload::' if payload else 'collections::') + name
         records, seen, axes = domains.project(full)
-        kernels.append(kernel(name, axes, records, 'get_span' if payload else name))
+        projections[name] = dict(axes=axes, records=records)
         rows[full] = len(seen)
-    prove(out, kernels)
+    source = run_checker('checked_calls', ['project'], [selected, encoded(projections)])
+    checked_module(out, 'CollectionCases', source, 'Collections')
     return rows
 
 
 def check_tags(image, core, out, available, domains):
-    import tagged_read
+    from native_suite import tagged_read
 
     require('payload::get_prefix' in available, 'release tagged readers require the release prefix proof')
-    records = {}
-
-    def observe(routine, target, args):
-        name = args[0]
-        if name not in records:
-            records[name] = domains.feed(name, routine)
-        return domains.outcome(records[name], args[1:])
-
-    rows = tagged_read.run(image, core, out, observe, 'get_prefix')
-    require(all(next(it, None) is None for it in records.values()), 'unused tagged result')
-    return rows
+    return tagged_read(image, core, out, domains)
 
 
 def check_spans(image, core, out, available, domains):
-    from itertools import product
-    import encoder_calls
-    from length_write import prove
-    import span_calls
+    from native_suite import select_calls, span_wrappers, writer_proof
+    from release.span_writer_result import encoder_rows
     from utf8 import Routine
 
     needed = {'payload::get_prefix', 'payload::put_span', 'simdutf8::valid_utf8', 'text::write'}
     require(needed <= available, 'missing release span or text callee: ' + str(needed-available))
-    span_calls.bind(core)
-    encoder_calls.bind(core)
-    records = None
-
-    def observe(module, name, args, routine, targets):
-        nonlocal records
-        if name != 'read_string':
-            return span_calls.checked_case(module, name, args, routine, targets)
-        if records is None:
-            records = domains.feed(name, routine)
-        return domains.outcome(records, args)
-
-    def routine(module, name):
-        return Routine(*domains.entries[module+'::'+name])
-
-    rows = span_calls.wrappers(routine, out/'spans', observe, 'get_prefix')
-    require(records is not None and next(records, None) is None, 'unused string result')
-    r = routine('encoder', 'write_text')
-    target = routine('text', 'write').base
-    axes = product(range(3), range(2), range(2), range(2), range(2))
-    values = bytes(encoder_calls.trace(r, 'write_text', target, *args) for args in axes)
-    require(len(r.seen) == len(r.words), 'uninterpreted text writer forwarding instruction')
-    prove([run_checker('release/reader_calls', ['text'], [values]).decode()], out/'text-forwarding')
-    rows['encoder::write_text'] = len(r.seen)
+    selected = select_calls('span', core, image)
+    run_checker('checked_calls', ['encoders'], [select_calls('encoder', core, image)])
+    rows = span_wrappers(selected, out/'spans', domains.project('payload::read_string'))
+    r = Routine(*domains.entries['encoder::write_text'])
+    target = domains.entries['text::write'][0]
+    values = bytes(encoder_rows(r, 'write_text', target))
+    writer_proof([run_checker('release/reader_calls', ['text'], [values]).decode()], out/'text-forwarding')
+    rows['encoder::write_text'] = len(r.words)
     return rows
 
 
 def check_containers(image, core, out, available, replay_domains=None):
-    from release import array_read_progress, span_writer_result, string_results
+    from release import link_slot_memory, span_writer_result, string_results
     domains = Domains(image, core)
     entries = [(qualified(core["fns"][i]), pc, raw) for i, (pc, raw) in image.core_entries(core).items()]
     stubs, _ = linkage(image)
@@ -390,7 +279,7 @@ def check_containers(image, core, out, available, replay_domains=None):
     for folder, lift, extra in (
         ("writers", span_writer_result.check_prefix_writers, ()),
         ("readers", string_results.check_prefix_containers, ()),
-        ("bulk", span_writer_result.check_bulk, ()), ("arrays", array_read_progress.check_containers, ()),
+        ("bulk", span_writer_result.check_bulk, ()), ("arrays", link_slot_memory.array_containers, ()),
         ("collections", check_collections, dependent),
         ("tags", check_tags, dependent), ("spans", check_spans, dependent),
     ):
@@ -425,8 +314,8 @@ def check_text_entries(image, core, stage):
     for full_source in (False, True):
         destination = stage / ("payload-copy" if full_source else "text-copy")
         destination.mkdir()
-        entries.append(check_copy(image, core, destination, full_source=full_source))
-    for name, count in check_text(image, core, stage / "text-object", release=True).items():
+        entries.append(copy_proof(image, core, destination, full_source=full_source))
+    for name, count in text_object(image, core, stage / "text-object", release=True).items():
         entries.append({"name": name, "reachable_words": count,
                         "requires_entries": ["simdutf8::valid_utf8"] if name == "text::assign" else []})
     return entries
@@ -469,7 +358,7 @@ def leaf_producers(image, core, stage, imagefile, corefile, definitions):
         'frames': lambda: check_frames(image, core, stage/'frames', imagefile=imagefile,
                                      corefile=corefile, definitions=definitions),
         'literals': lambda: check_literals(image, core, stage/'literals'),
-        'fields': lambda: fields.run(image, core, stage/'fields'),
+        'fields': lambda: field_proof(imagefile, corefile, stage/'fields', 'effects'),
     }
 
 
@@ -509,7 +398,6 @@ def adapter(image, stage):
 
 
 def index(imagefile, corefile, stage, groups, *, compare=None):
-    from release.verify import verification_sources
     image = Image(imagefile)
     source = corefile.read_bytes()
     core = json.loads(source)
@@ -530,7 +418,7 @@ def index(imagefile, corefile, stage, groups, *, compare=None):
             'an entry depends on an unchecked helper')
     write_json(stage/'entry-proofs.json',evidence)
     write_json(stage/'linked-callees.json',callees)
-    rules = verification_sources()
+    rules = proof_sources("release")
     write_json(stage/'verification-sources.json',rules)
     report = dict(image_sha256=sha(image.data),core_sha256=sha(source),
                   core=digest('core',source.removesuffix(b'\n')),core_entries=len(evidence),
@@ -605,10 +493,9 @@ def compare_replay(image, corefile, reportfile, groups):
 
 
 def run(imagefile, corefile, definitions, stage, previous=None):
-    from release.verify import verification_sources
     imagefile,corefile,definitions,stage = (p.resolve() for p in (imagefile,corefile,definitions,stage))
     stage.mkdir(parents=True,exist_ok=True)
-    rules = verification_sources()
+    rules = proof_sources("release")
     core = json.loads(corefile.read_bytes())
     image = Image(imagefile)
     source, linked = sha(corefile.read_bytes()), sha(image.data)
@@ -632,8 +519,64 @@ def run(imagefile, corefile, definitions, stage, previous=None):
     for key,rows in groups.items():
         write_json(stage/key/'entries.json',dict(checker=key,entries=rows,core_sha256=source,image_sha256=linked))
     require(sha(imagefile.read_bytes()) == linked and sha(corefile.read_bytes()) == source,'native inputs changed')
-    require(rules == verification_sources(), 'proof rules changed during native effect verification')
+    require(rules == proof_sources("release"), 'proof rules changed during native effect verification')
     return index(imagefile,corefile,stage,groups,compare=previous)
+
+
+def release_observers(work, previous, scalar_replay, encoder_replay):
+    """Run the remaining effect and mutation observers for the native release driver."""
+    from saniwa.verify import SPAN_DOMAIN, counterexamples, span_controls
+
+    stage = work / "proofs"
+    imagefile, corefile = stage / "build/library.dylib", stage / "build/library.core.json"
+    artifact, ofuda = stage / "source/norito.core", stage / "source/norito.ofuda"
+    archive = proof_directory(previous, json.loads(previous.read_bytes())) if previous else None
+    image, core = Image(imagefile), json.loads(corefile.read_bytes())
+    def read(name):
+        return json.loads((work / (name + ".json")).read_bytes())
+
+    with witnesses_from(archive):
+        if archive:
+            scalar_replay = scalar_replay or archive / "core/core-results.json"
+            encoder_replay = encoder_replay or archive / "encoder/core-results.json"
+        with (stage / "scalar.log").open("wb") as log:
+            scalar = check_scalar(imagefile, corefile, stage / "scalar", scalar_replay, log)
+        encoder = check_encoder(imagefile, corefile, stage / "encoder", encoder_replay)
+        helper = check_crc64(imagefile, "_mk_crc64_xz_copy", True)
+        wrapper = crc_wrapper(image, core, helper, stage / "crc64-wrapper")
+        progress = execution_bounds(image, core, stage / "progress", mode="widths")
+        def changes(family, folder):
+            return counterexamples(family, imagefile, artifact, stage / (folder + "-mutations"))
+
+        guard = changes("guards", "guard")
+        controls = {"scalar_entries": changes("entry", "entry"), "widths_and_loops": changes("widths", "width"),
+                    "tails": changes("tails", "tail"), "padding": changes("padding", "padding")}
+        controls["spans"] = span_controls(imagefile, artifact, ofuda, stage / "saniwa-spans/native.a2.json",
+                                          read("spans"), stage / "span-mutations")
+        groups = {"core": scalar["entries"], "encoder": encoder["entries"],
+                  "saniwa-a2": read("portable"), "crc64": [wrapper]}
+        for name, produce in leaf_producers(image, core, stage, imagefile, corefile, stage / "PackageDefs.lean").items():
+            groups[name] = produce()
+        dependent_groups(image, core, stage, groups, archive / "containers/reader-domains/domains.json" if archive else None)
+        if previous:
+            compare_replay(image, corefile, previous, groups)
+        evidence, callees = proof_inventory(image, core, groups)
+        generated = generated_routines(image, core, helper, read("scalar"), groups["literals"])
+        write_json(stage / "entry-proofs.json", evidence)
+        write_json(stage / "linked-callees.json", callees)
+        for name, value in (("generated", generated), ("helper", helper), ("wrapper", wrapper), ("progress", progress),
+                            ("guard-changes", guard), ("mutations", controls), ("span-domain", SPAN_DOMAIN), ("selected", sorted(SELECTED))):
+            write_json(work / (name + ".json"), value)
+
+
+if __name__ == "__main__" and sys.argv[1:2] == ["--release-observers"]:
+    cli = argparse.ArgumentParser(description=release_observers.__doc__)
+    cli.add_argument("--release-observers", type=Path, required=True)
+    for flag in ("--replay", "--replay-scalar", "--replay-encoder"):
+        cli.add_argument(flag, type=Path)
+    args = cli.parse_args()
+    release_observers(args.release_observers, args.replay, args.replay_scalar, args.replay_encoder)
+    sys.exit(0)
 
 
 if __name__ == '__main__':

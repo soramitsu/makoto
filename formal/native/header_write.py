@@ -9,8 +9,7 @@ from pathlib import Path
 
 from core_binding import binding_digest, verify_frame as verify_obligation
 from core_expr import Terms, boolean
-from flow import linkage, signed
-from macho import require
+from macho import linkage, require, signed
 from prepared_frame import MASK, FramePath, Stack, Word, lit
 
 

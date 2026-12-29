@@ -13,17 +13,17 @@ from hashlib import sha256
 import json
 from pathlib import Path
 import struct
+import sys
 from tempfile import TemporaryDirectory
 
 import z3 as z
 
 if __package__:
-    from . import arm, driver, handler_binding as handler, image_integrity as integrity
+    from . import arm, handler_binding as handler, image_integrity as integrity
     from . import isa_caller as caller, isa_memory as mem, isa_relocated as relocated
     from . import isa_runtime as rt, path_evidence, vector_step
 else:
     import arm
-    import driver
     import handler_binding as handler
     import image_integrity as integrity
     import isa_caller as caller
@@ -33,31 +33,18 @@ else:
     import path_evidence
     import vector_step
 
+from core_binding import encoded, run_checker
+
 check, BASE = mem.check, rt.BASE
 CLOSURE, ADAPTER, BATCH, THUNK = caller.CLOSURE, caller.ADAPTER, mem.BATCH, rt.THUNK
 SHIFT = 0xf00
 PANIC = caller.PANIC + SHIFT
 CLOSURE_BL = CLOSURE + 280*4
-# SHA-256 of each unmodified region in image_integrity.PRIMARY, in fetch order.
-DIGESTS = {
-    "closure": "5dfa17216e9bafd1263743d121675b1995fbacb8e36c058eb35703136955fa73",
-    "adapter": "c077971cd52228f443ff1305a20ee05e044cbf8ad66f1279e7e21e0385f3c693",
-    "thunk": "5673c9bdf738332aebc72841da66b80c41d66bec7bb604def5a5dee6966b8570",
-    "handler": handler.EXPECTED["sha256"],
-    "counter": "81e046bc169cc10d6d77a20e4f2526233ef8433da4c10ef8d60b965d143902fd",
-}
+CHECKS = "reconciliation/vector_checks"
 REGIONS = {"closure": tuple(range(CLOSURE, CLOSURE+281*4, 4)),
            "adapter": tuple(range(ADAPTER, ADAPTER+77*4, 4)),
            "thunk": tuple(range(THUNK, THUNK+40, 4)),
            "handler": handler.PC, "counter": relocated.PC}
-# Every ADRP and unshifted ADD, including unchanged pairs. PC and target
-# here are byte offsets in the original image.
-PAGES = {
-    0x45b88: (1, 0x5c0b0), 0x45b90: (6, 0x5c228), 0x45fe4: (8, 0x4d439),
-    0x45ffc: (9, 0x13b10), 0x46008: (8, 0x13b30), 0x46020: (0, 0x50985),
-    0x408e8: (1, 0x5d570), 0x214bc: (9, 0x60cd0), 0x214dc: (0, 0x60c00),
-    0x2190c: (9, 0x21c30), 0x2191c: (9, 0x13b30), 0x21928: (1, 0x5197d),
-}
 STRINGS = {
     0x4d439: b"==",
     0x501c5: b"main.rs\0",
@@ -70,44 +57,8 @@ def _move(offset):
     return offset + SHIFT if 0x45b78 <= offset <= 0x460a4 or offset in STRINGS else offset
 
 
-def _pair(pc, reg, target):
-    pages = (target >> 12) - (pc >> 12)
-    check(-(1 << 20) <= pages < (1 << 20), "page displacement")
-    return (0x90000000 | ((pages & 3) << 29) | (((pages >> 2) & 0x7ffff) << 5) | reg,
-            0x91000000 | ((target & 4095) << 10) | (reg << 5) | reg)
-
-
-def _branch(pc, op, dst):
-    check((dst-pc) % 4 == 0 and -(1 << 27) <= dst-pc < 1 << 27, "branch displacement")
-    return (0x94000000 if op == "bl" else 0x14000000) | (((dst-pc)//4) & 0x3ffffff)
-
-
 def _canonical(data):
-    """Reconstruct only the primary words whose displacement can differ."""
-    pairs = {}
-    for pc, (reg, dst) in PAGES.items():
-        expected = _pair(_move(pc), reg, _move(dst))
-        check(struct.unpack_from("<2I", data, _move(pc)) == expected, f"address pair {pc:#x}")
-        pairs[pc], pairs[pc+4] = _pair(pc, reg, dst)
-    for pc, (op, dst) in {**handler.EDGES, CLOSURE_BL: ("bl", caller.PANIC)}.items():
-        if op not in ("b", "bl"):
-            continue
-        expected = _branch(_move(pc), op, _move(dst))
-        check(struct.unpack_from("<I", data, _move(pc))[0] == expected, f"branch {pc:#x}")
-        pairs[pc] = _branch(pc, op, dst)
-
-    changed = []
-    for name, pcs in REGIONS.items():
-        digest = sha256()
-        for original in pcs:
-            pc = _move(original)
-            raw = data[pc:pc+4]
-            before = struct.pack("<I", pairs[original]) if original in pairs else raw
-            if raw != before:
-                changed.append(pc)
-            digest.update(before)
-        check(digest.hexdigest() == DIGESTS[name], "different "+name)
-    return changed
+    return json.loads(run_checker(CHECKS, ["canonical"], [data]))
 
 
 def _constants(image):
@@ -238,7 +189,7 @@ class _Caller(caller.Caller):
 def _callers(data):
     raw = {name: data[pcs[0]:pcs[-1]+4] for name, pcs in REGIONS.items()
            if name in ("closure", "adapter")}
-    sites = driver.read(struct.unpack("<281I", raw["closure"]), CLOSURE, ADAPTER, PANIC)
+    sites = arm.timing_calls(raw["closure"], CLOSURE, ADAPTER, PANIC)
     code = {name: mem.decode(body, REGIONS[name][0]) for name, body in raw.items()}
     result = _Caller(**code).run()
     check(len(rt.thunk(data)) == 10, "outer thunk")
@@ -260,28 +211,8 @@ def _layout(accesses, depth):
     entered after the adapter has returned, preserving only the closure
     and thunk above it. All writable objects are exclusive.
     """
-    check(depth == 448+160+480, "wrong batch depth")
-    ledger, outer = depth+160, depth+160+176+32
-    frames = ((0, 640), (640, depth), (depth, ledger), (ledger, outer-32), (outer-32, outer))
-    check(outer == 1456 and all(0 <= a < b <= outer and (a | b) % 16 == 0 for a, b in frames)
-          and ledger >= 608 and outer-ledger+608 == 816, "frame nesting")
-    slots = set()
-    for owner, _, kind, at, size, write in accesses:
-        check(owner in ("closure", "adapter") and type(write) is bool and size in (1, 8, 16)
-              and at % size == 0, "caller access shape")
-        if kind == "stack":
-            low, high = frames[2 if owner == "adapter" else 3]
-            check(low <= depth+at and depth+at+size <= high, "caller frame escape")
-        elif kind == "output":
-            check(owner == "closure" and write and size == 8 and at not in slots, "tuple write")
-            slots.add(at)
-        elif kind == "capture":
-            # The outer pointer's contents were copied to outer-24 by the thunk.
-            check(owner == "closure" and not write and (at, size) == (0, 8), "capture read")
-        else:
-            check(kind == "header" and owner == "adapter" and not write and size == 8 and
-                  0 <= at <= 184 and at % 24 in (8, 16), "column header read")
-    check(slots == set(range(0, 96, 8)), "tuple transfer")
+    outer, panic, depth = json.loads(run_checker(CHECKS, ["layout"], [encoded(accesses)],
+                                                trailing=[str(depth)]))
     sizes = dict(image=(0x84000, 16384), stack=(outer, 16), output=(96, 8),
                  capture=(8, 8), header=(192, 8))
     sizes.update({f"column{j}": (1000000*w, w) for j, w in enumerate(mem.STRIDE)})
@@ -320,10 +251,10 @@ def _layout(accesses, depth):
                          z.Or(start < base, start % stride != 0, p < start,
                               p+stride > base+1000000*stride, p+stride > 1 << 64)))
     sp = bases["stack"]+outer
-    bad.append(z.Or(sp % 16 != 0, sp < outer, sp >= 1 << 64, sp-816 < bases["stack"]))
+    bad.append(z.Or(sp % 16 != 0, sp < outer, sp >= 1 << 64, sp-panic < bases["stack"]))
     solver.add(z.Or(*bad))
     check(solver.check() == z.unsat and len(pairs) == 33, "aliased or wrapping caller layout")
-    return dict(stack_bytes=outer, panic_bytes=816, batch_bytes=depth, separated_pairs=len(pairs))
+    return dict(stack_bytes=outer, panic_bytes=panic, batch_bytes=depth, separated_pairs=len(pairs))
 
 
 def _bind(image, batch):
@@ -430,10 +361,69 @@ def audit(image: Path, kind: str, *, mutations=False):
                 rejected=rejected)
 
 
+class Reader:
+    """Observe Makoto requests on the original sparse grouped chain."""
+
+    def __init__(self):
+        import gzip
+        if __package__:
+            from . import vector_caller_isa as vi
+        else:
+            import vector_caller_isa as vi
+        fixture = Path(__file__).with_name("vector_checks") / "fixtures/caller.gz"
+        self.data = gzip.decompress(fixture.read_bytes())
+        self.sl = vi.sl
+        self.model = vi.sl.Model()
+        self.entry = _handler(self.data)
+        self.driver = _callers(self.data)
+
+    def observe(self, op, *args):
+        accesses = self.driver["accesses"]
+        if op == "callers":
+            layout = _layout(accesses, 1088)
+            calls = self.driver["calls"]
+            return [self.driver[key] for key in ("words", "guard_paths", "failure_edges", "success")] + [
+                len(calls), calls[-1], len(accesses), *layout.values()]
+        if op == "depth":
+            return _layout(accesses, args[0])
+        if op == "outer":
+            return _layout([*accesses, ("adapter", args[0], "stack", args[1], 8, True)], 1088)
+        if op == "boundary":
+            return _counter(self.data, self.entry)
+        if op == "input":
+            with TemporaryDirectory() as tmp:
+                path = Path(tmp) / "measure"
+                path.write_bytes(bytes(args[0]))
+                return audit(path, args[1])
+        pc, mask = args
+        raw = self.data[pc:pc+4]
+        word = (int.from_bytes(raw, "little") ^ mask).to_bytes(4, "little")
+        if op == "sleigh":
+            effect = rt.instruction(self.data, pc)
+            self.sl.compare(self.model, raw, effect)
+            try:
+                self.sl.compare(self.model, word, effect)
+            except self.sl.Difference:
+                return "Difference"
+            return None
+        changed = self.data[:pc] + word + self.data[pc+4:]
+        if op == "counter":
+            return _counter(changed, self.entry)
+        if op == "handler":
+            return _handler(changed)
+        raise ValueError("unknown caller control")
+
+
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--controls"]:
+        if __package__:
+            from .vector_control import exercise
+        else:
+            from vector_control import exercise
+        print(exercise("caller", Reader().observe))
+        raise SystemExit
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--image", type=Path, required=True)
     parser.add_argument("--kind", choices=["chain"], required=True)
     parser.add_argument("--mutations", action="store_true")
     print(json.dumps(audit(**vars(parser.parse_args())), indent=2))
-

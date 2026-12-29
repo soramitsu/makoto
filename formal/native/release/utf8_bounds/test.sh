@@ -67,6 +67,71 @@ for key in vector.start vector.scale vector.scalar_entry vector.tail_copy \
     reject complete ".$key += 1"
 done
 echo 'Matched 18 generated Lean modules and four reports. Rejected 29 instruction changes and eight stale report fields.'
+# Exercise the ordered archive plan without compiling Lean or opening a
+# historical release. Check digests against the actual projected sources.
+digest() { shasum -a 256 | cut -d ' ' -f1; }
+reject_archive() {
+    if "$bin" archive "$@" >partial 2>error || [ -s partial ]; then
+        echo 'Unexpected archive acceptance' >&2
+        exit 1
+    fi
+}
+printf 'linked fixture' >image
+id=$(digest <image)
+printf '{"phase":"vector","semantics":{"simdutf8::valid_utf8":7}}' >obs
+"$bin" archive obs vector image "$here/../../Flow.lean" >public
+jq -jr '.[0]' vector >expected
+jq -e --arg id "$id" --arg proof "$(digest <expected)" '
+   .filename=="utf8-progress.json" and .report.image_sha256==$id and .report.source_sha256==$proof and
+   .report.body_semantics["simdutf8::valid_utf8"]==7 and ([.modules[][0]]==["Flow","Utf8Progress"])' public >/dev/null
+jq -jer '.modules[1][1]' public >archived
+cmp archived expected
+scalar_model="$here/../utf8_progress_scalar.lean.inc"
+printf '{"phase":"scalar"}' >obs
+"$bin" archive obs scalar image "$scalar_model" >short
+jq -e --arg id "$id" --arg model "$(digest <"$scalar_model")" '
+   .report.image_sha256==$id and .report.model_sha256==$model and (.modules|length)==11 and
+   (.report.certificate_modules_sha256|length)==9' short >/dev/null
+for i in 1 2 3 4 5 6 7 8 9; do
+    name=$(jq -er ".modules[$i][0]" short)
+    jq -jr ".[$((i-1))]" scalar >part
+    jq -jer ".modules[$i][1]" short >actual
+    cmp part actual
+    jq -e --arg k "$name.lean" --arg digest "$(digest <part)" '
+        .report.certificate_modules_sha256[$k]==$digest' short >/dev/null
+done
+jq -cn --slurpfile vector public --slurpfile scalar short '
+    {phase:"complete",vector:$vector[0].report,scalar:$scalar[0].report}' >obs
+"$bin" archive obs complete image >joined
+jq -e '.modules[0][0]=="Utf8Complete" and .filename=="utf8-complete.json"' joined >/dev/null
+for edit in '.scalar.image_sha256="stale"' '.vector.image_sha256="stale"'; do
+    jq "$edit" obs >damaged
+    reject_archive damaged complete image
+done
+reject_archive obs scalar image
+jq -cn --slurpfile public joined '
+    {phase:"words",public:$public[0].report,reference:$public[0].report.start,semantics:{"simdutf8::utf8_words":17}}' >obs
+dd if=/dev/zero of=body bs=4 count="$(jq -er '.[-1].words' words)" 2>/dev/null
+model="$here/../utf8_words.lean.inc"
+"$bin" archive obs words image "$model" body archived "$scalar_model" "$scalar_model" expected >scanner
+jq -e --arg digest "$(digest <body)" '
+    .filename=="utf8-words-progress.json" and .report.machine_sha256==$digest and
+    .report.reachable_semantics_words==17 and (.modules|length)==7' scanner >/dev/null
+reject_archive obs words image "$model" body archived "$model" "$scalar_model" expected
+reject_archive obs words image "$model" body body "$scalar_model" "$scalar_model" expected
+reject_archive obs words image "$model" expected archived "$scalar_model" "$scalar_model" expected
+jq '.reference+=4' obs >damaged
+reject_archive damaged words image "$model" body archived "$scalar_model" "$scalar_model" expected
+printf '{"phase":"imports","semantics":{"text::copy":1}}' >obs
+printf '["import Flow\\n",{"memory_sites":[],"internal_sites":[]}]' >calls
+printf '{}' >core
+"$bin" archive obs calls image core >text
+jq -e --arg digest "$(digest <core)" '
+   .modules[0][0]=="TextImportCandidate" and .report.core_structural_sha256==$digest and
+   .report.scoped_text["text::copy"]==1 and (.report.hypotheses|length)==2' text >/dev/null
+reject_archive obs calls image /dev/null
+reject_archive obs calls image core core
+echo 'Checked all five archive plans and nine rejections.'
 
 if [ "${UTF8_BOUNDS_CHECK_LEAN:-0}" = 1 ]; then
     cp "$here/../../Flow.lean" Flow.lean

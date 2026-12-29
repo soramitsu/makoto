@@ -8,6 +8,7 @@ Capstone decoding, these instruction semantics, the transcription of blocked.h
 and Z3 are trusted. This is a local equivalence check, not an ISA model.
 """
 import argparse
+import sys
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -432,42 +433,92 @@ def _replay(fragment):
                 step_bytes=m.loaded_bytes, accumulators=len(ACC))
 
 
+PATHS = "reconciliation/vector_paths"
 
-# Check deliberately changed instructions below the digest gate. A timeout,
-# crash, or a different failing assertion cannot qualify as a rejected control.
-_CHANGES = {
-    "flag-mask-constant": (76, 1 << 5, "initial group v"),
-    "ledger-spill": (74, 1 << 15, "stack access at 74"),
-    "skip-group": (96, 1, "branch at 96"),
-    "descriptor": (101, 1 << 5, "address of c descriptor"),
-    "load-displacement": (118, 1 << 15, "row address at 118.0"),
-    "widen-half": (141, 1 << 30, "accumulator v24"),
-    "carry-direction": (145, 1 << 29, "accumulator v18"),
-    "payment-width": (253, 1 << 30, "unsupported lane operation"),
-    "row-increment": (254, 1 << 10, "next step x"),
-    "loop-target": (269, 1 << 5, "branch at 269"),
-    "bad-upper-half": (273, 1 << 30, "group rejection"),
-    "reject-condition": (277, 1, "branch at 277"),
-    "payment-reduction": (278, 1 << 5, "accepted group x"),
-}
+
+def path_edits(suite, code, observe):
+    """Submit independent solver outcomes, including which edits were reached."""
+    from core_binding import encoded, run_checker
+    rows = []
+    for key, root, pc, changed in json.loads(run_checker(PATHS, ["edits", suite], [code])):
+        reached, reason = observe(root, pc, changed.to_bytes(4, "little"))
+        rows.append([key, reached, reason])
+    checked = run_checker(PATHS, ["rejections", suite], [encoded(rows)])
+    return {key: reason for key, _, reason in json.loads(checked)}
 
 
 def controls(fragment):
-    rejected = {}
-    for name, (pc, delta, expected) in _CHANGES.items():
-        changed = bytearray(fragment)
-        at = 4*(pc-72)
-        word = int.from_bytes(changed[at:at+4], "little")
-        changed[at:at+4] = (word ^ delta).to_bytes(4, "little")
+    def replay(_, pc, word):
+        pos = (pc-72)*4
         try:
-            _replay(bytes(changed))
+            _replay(fragment[:pos] + word + fragment[pos+4:])
         except ValueError as exc:
-            require(str(exc) in {expected, expected+": counterexample check sat"},
-                    f"{name}: unexpected rejection {exc}")
-            rejected[name] = str(exc)
-        else:
-            raise ValueError(f"accepted {name} mutation")
-    return rejected
+            return True, str(exc)
+        return True, None
+
+    return path_edits("step", fragment, replay)
+
+
+def path_cases(suite, observe):
+    """Read native requests and supply Capstone, Z3 and file observations."""
+    from core_binding import encoded, run_checker
+    raw = None
+    if suite != "retained":
+        inputs = [(Path(__file__).with_name("vector_paths") / "fixtures" / (suite + ".hex")).read_bytes()]
+        if suite == "step":
+            inputs.append(path_evidence.read_regular(HEADER, 0x10000, "invalid vector source"))
+        raw = run_checker(PATHS, ["fixture", suite], inputs)
+    rows = []
+    for request in json.loads(run_checker(PATHS, ["requests", suite], [])):
+        try:
+            rows.append(observe(raw, *request))
+        except ValueError as exc:
+            rows.append(str(exc))
+    return run_checker(PATHS, ["check", suite], [encoded(rows)]).decode()
+
+
+class StepObserver:
+    def __call__(self, raw, action, *args):
+        from unittest.mock import patch
+        if action == "mutations":
+            errors = controls(raw)
+            return [len(errors), sum(reason.endswith(" sat") for reason in errors.values())]
+        if action == "coverage":
+            values = _replay(raw)
+            return [values[k] for k in ("words", "inner_words", "group_rows", "step_rows",
+                                         "iterations", "step_loads", "step_register_reads",
+                                         "step_bytes", "accumulators")]
+        if action == "short":
+            return _replay(raw[:-args[0]])
+        if action == "long":
+            return _replay(raw + bytes(args[0]))
+        if action == "word":
+            return _replay(args[0].to_bytes(4, "little") + raw[4:])
+        if action == "unknown":
+            with patch.object(z, "SolverFor") as solver:
+                solver.return_value.check.return_value = z.unknown
+                return _replay(raw)
+        if action in ("handoff", "slot", "register"):
+            if action == "handoff":
+                first, second, length, output = args
+                self.inputs = ([_bv(first+i) for i in range(8)], [_bv(second+i) for i in range(12)],
+                               _bv(length), _bv(output))
+            regs, slots = _initial(*self.inputs)
+            if action == "register":
+                regs[f"x{args[0]}"] += 1
+            if action == "slot":
+                slots[args[0]] += 1
+            verdict = z.simplify(entry72(regs, slots, *self.inputs))
+            return True if z.is_true(verdict) else False if z.is_false(verdict) else None
+        if action in ("source", "large", "driver"):
+            with TemporaryDirectory() as tmp:
+                file = Path(tmp) / "measure"
+                file.write_bytes(bytes(args[1]) if action == "large" else raw)
+                if action == "source":
+                    with patch.dict(globals(), HEADER=file):
+                        return audit(file, args[0])
+                return audit(file, args[0])
+        raise ValueError("unknown step request")
 
 
 def audit(image: Path, kind: str, *, mutations=False):
@@ -493,6 +544,9 @@ def audit(image: Path, kind: str, *, mutations=False):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--controls"]:
+        print(path_cases("step", StepObserver()))
+        raise SystemExit
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--image", type=Path, required=True)
     parser.add_argument("--kind", choices=BATCH_SHA, required=True)

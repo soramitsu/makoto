@@ -15,8 +15,6 @@ import tempfile
 
 import approval
 import core_link
-import pe
-import provenance
 import receipt
 
 
@@ -55,15 +53,10 @@ def program(arch, binary, name="program"):
     return entry_source("program", arch=arch, image=binary.hex(), name=name)
 
 
-def loaded_image(image):
-    # Preserve pointer insertion order, as in the Lean loader's slot list.
-    return dict(entry=image.entry, code=image.code[0], pointers=list(image.pointers.items()),
-                data=[[va, data.hex()] for va, data in image.data])
-
-
 def parsed_image(arch, image):
-    proposal = dict(loaded_image(image), arch=arch, bytes=image.code[1].hex())
-    return run_checker("windows/pe_cases", [], [encoded(proposal)]).decode()
+    if image["arch"] != arch:
+        raise ValueError("wrong proposed PE architecture")
+    return run_checker("windows/pe_cases", [], [encoded(image)]).decode()
 
 
 def observation(output, status, error=b"", live=()):
@@ -89,7 +82,7 @@ def proof(arch, binary, scenarios, name):
 
 def entry_proof(arch, binary, name, output, status, mutations):
     """Render the same entry theorems for proof production and archive comparison."""
-    image = pe.parse(binary, arch)
+    image = receipt.parse_image(binary, arch)
     scenarios = list(cases(name, output, status))
     code = proof(arch, binary, scenarios, name)
     if name in ("pair", "octet"):
@@ -234,11 +227,11 @@ def binding_controls(arch, binary, raw, verdict):
 
 def controls(arch, binary, output, status):
     # Exercise the machine layer directly, past the receipt's digest check.
-    image = pe.parse(binary, arch)
-    base, text = image.code
+    image = receipt.parse_image(binary, arch)
+    base, text = image["code"], bytes.fromhex(image["bytes"])
     if binary.count(text) != 1 or binary.count(b"true ") != 1:
         raise ValueError("ambiguous transfer control location")
-    entry = binary.index(text) + image.entry - base
+    entry = binary.index(text) + image["entry"] - base
     trap = bytes.fromhex("000020d4" if arch == "aarch64" else "cc")
     stopped = binary[:entry] + trap + binary[entry + len(trap):]
     literal = binary.replace(b"true ", b"True ")
@@ -294,7 +287,7 @@ def reference(kamotsu, name, core):
 def check_inventory(inputs, unsigned):
     expected = {f"{name}.{suffix}" for name in FIXTURES for suffix in ("exe", "ofuda", "json")}
     if not unsigned:
-        expected.add(provenance.MANIFEST)
+        expected.add(receipt.MANIFEST)
     files = list(inputs.iterdir())
     if {p.name for p in files} != expected or any(p.is_symlink() or not p.is_file() for p in files):
         raise ValueError("unexpected Windows input inventory for the selected provenance mode")
@@ -302,7 +295,7 @@ def check_inventory(inputs, unsigned):
 
 def check_producer(args, inputs, arch):
     check_inventory(inputs, args.unsigned)
-    return {"unsigned": True} if args.unsigned else provenance.verify(
+    return {"unsigned": True} if args.unsigned else receipt.verify_inputs(
         inputs, arch, args.run_id, args.attempt, args.commit)
 
 
@@ -380,7 +373,7 @@ def compare_statuses(reference, actual):
 def pair_sweep(argv):
     """Exercise the compiled Lean model on every input of length zero, one or two."""
     parser = argparse.ArgumentParser(prog="refine.py pair-sweep", description=pair_sweep.__doc__)
-    parser.add_argument("arch", choices=pe.MACHINES)
+    parser.add_argument("arch", choices=receipt.MACHINES)
     parser.add_argument("binary", type=Path, help="pair.exe from the Windows gate")
     parser.add_argument("--report", type=Path, help="require the artifact digest in this refinement report")
     parser.add_argument("--core-runner", type=Path, help="check all ten entries with the local windows_pair_audit")
@@ -394,7 +387,7 @@ def pair_sweep(argv):
     if args.statuses and not args.core_runner:
         parser.error("--statuses requires --core-runner")
     binary = args.binary.read_bytes()
-    pe.parse(binary, args.arch)
+    receipt.parse_image(binary, args.arch)
     generated = run_checker("windows/pair_checks", [], [args.arch.encode(), binary, PRELUDE.encode()])
     artifact, source = generated.decode().split("\n", 1)
     reference = None
@@ -506,30 +499,141 @@ def contracts(argv):
     parser.add_argument("--inputs", type=Path, required=True)
     parser.add_argument("--proofs", type=Path, required=True, help="refinement archive containing core/")
     parser.add_argument("--mutations", action="store_true", help="also check rejection of changed contracts")
-    provenance.add_arguments(parser)
+    receipt.add_producer_arguments(parser)
     args = parser.parse_args(argv)
-    provenance.check_arguments(parser, args)
+    receipt.check_producer_arguments(parser, args)
     entries = contract_entries(args)
     with tempfile.TemporaryDirectory(prefix="windows-contracts-") as tmp:
         replay_contracts(Path(tmp), args.proofs, entries, mutations=args.mutations)
 
 
+READER = "windows/reader_plans"
+
+
+def reader_input(arch, image, raw, bound):
+    receipt.parse_image(image, arch)
+    return entry_source("reader", arch=arch, image=image.hex(), core=raw.hex(), bound=bound,
+                        term=core_link.source_program(raw), tree=core_link.tree(json.loads(raw)))
+
+
+def reader_binding(inputs, arch, *, signed=False):
+    run_checker(READER, ["signed" if signed else "inputs", inputs], [])
+    image = (inputs / "escape.exe").read_bytes()
+    ofuda = (inputs / "escape.ofuda").read_bytes()
+    verdict = approval.parse((inputs / "escape.json").read_bytes())
+    core, toolchain = receipt.bind("escape", 5, arch, image, ofuda, verdict)
+    request = encoded(dict(core=core, toolchain=toolchain, verdict=verdict))
+    return image, json.loads(run_checker(READER, ["entry"], [request, ofuda]))
+
+
+def reader_archive(directory, arch, image, raw, entry, origin, *, toolchain=None, output=None):
+    # Regenerate the input declaration from the verified bytes on both paths.
+    request = encoded(dict(arch=arch, entry=entry, origin=origin, toolchain=toolchain))
+    inputs = [request, raw, image, reader_input(arch, image, raw, 2).encode()]
+    paths = [HERE, directory]
+    if output is not None:
+        return run_checker(READER, ["publish"], inputs, trailing=[*paths, output])
+    return run_checker(READER, ["check"], inputs, trailing=paths)
+
+
+def check_reader_archive(directory, inputs, arch, origin, toolchain):
+    image, entry = reader_binding(inputs, arch, signed=origin != {"unsigned": True})
+    raw = run_checker(READER, ["core", directory], [])
+    digest = reader_archive(directory, arch, image, raw, entry, origin, toolchain=toolchain)
+    return raw, entry["goals"], digest.decode()
+
+
+def reader_proofs(paths, bound):
+    request = encoded(dict(paths=paths, bound=bound))
+    modules = json.loads(run_checker(READER, ["plan"], [request]))
+    return modules["parts"], modules["proof"]
+
+
+def replay_reader(directory, arch, image, raw, bound, jobs, controls=False):
+    code = reader_input(arch, image, raw, bound)
+    prepare_toolchain(directory)
+    for module in json.loads(run_checker(READER, ["model"], [])):
+        if compile_module(directory, module, module_path(module).read_text(encoding="utf-8")):
+            raise ValueError(f"unexpected output from {module}")
+    log = compile_module(directory, "ReaderInput", code)
+    transcript = dict(log=log, bound=bound)
+    plan = json.loads(run_checker(READER, ["discover"], [encoded(transcript)]))
+    parts = plan["parts"]
+    if controls:
+        source = (HERE / "reader_plans/ReaderControls.lean.in").read_text(encoding="utf-8")
+        if compile_module(directory, "ReaderControls", source):
+            raise ValueError("unexpected reader controls output")
+
+    def check(name):
+        return compile_module(directory, name.capitalize(), parts[name])
+
+    transcript["batches"] = []
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        for i, lines in enumerate(pool.map(check, parts), 1):
+            transcript["batches"].append(lines)
+            if i % 8 == 0:
+                print(f"{arch} checked {i}/{len(parts)} reader batches", flush=True)
+    transcript["conclusion"] = compile_module(directory, "ReaderProof", plan["proof"])
+    branches = int(run_checker(READER, ["verify"], [encoded(transcript)]))
+    print(f"{arch} reader translation checked for all byte streams, at most {bound} reads, "
+          f"{branches} branches, {len(parts)} batches", flush=True)
+
+
+def reader(argv):
+    parser = argparse.ArgumentParser(description="Check a Windows byte-reader translation against verified Core.")
+    parser.add_argument("arch", choices=receipt.MACHINES)
+    parser.add_argument("--bound", type=int, required=True, help="maximum number of read attempts, including EOF")
+    parser.add_argument("--jobs", type=int, default=2)
+    parser.add_argument("--inputs", type=Path, help="local escape regression export")
+    parser.add_argument("--makotoc", type=Path, help="fresh compiler for the regression")
+    parser.add_argument("--core", type=Path, help="canonical Core of a proof-admitted reader")
+    parser.add_argument("--image", type=Path, help="complete PE to compare with --core")
+    parser.add_argument("--output", type=Path, help="archive the checked two-read regression in a new directory")
+    receipt.add_producer_arguments(parser)
+    args = parser.parse_args(argv)
+    receipt.check_producer_arguments(parser, args)
+    if args.output and (not args.inputs or args.bound != 2 or args.output.exists()):
+        parser.error("the regression archive requires --inputs, --bound 2 and a new output directory")
+    if args.bound < 0 or args.jobs < 1:
+        parser.error("require nonnegative --bound and positive --jobs")
+    if args.inputs and args.makotoc and not (args.image or args.core):
+        signed = args.run_id is not None
+        origin = (receipt.verify_inputs(args.inputs, args.arch, args.run_id, args.attempt, args.commit)
+                  if signed else {"unsigned": True})
+        image, entry = reader_binding(args.inputs, args.arch, signed=signed)
+        package = HERE / "fixtures/escape"
+        raw = subprocess.check_output([args.makotoc.resolve(), "emit-core", package], cwd=package,
+                                      env=dict(os.environ, PATH="", KAMOTSU_EVIDENCE_CACHE="off"),
+                                      stdin=subprocess.DEVNULL).removesuffix(b"\n")
+        run_checker(READER, ["regression"], [encoded(dict(entry=entry)), raw])
+    elif args.image and args.core and not (args.inputs or args.makotoc):
+        image, raw = args.image.read_bytes(), args.core.read_bytes().removesuffix(b"\n")
+    else:
+        parser.error("supply either --inputs and --makotoc or --image and --core")
+    with tempfile.TemporaryDirectory(prefix="windows-reader-") as tmp:
+        replay_reader(Path(tmp), args.arch, image, raw, args.bound, args.jobs, controls=bool(args.inputs))
+        if args.output:
+            reader_archive(Path(tmp), args.arch, image, raw, entry, origin, output=args.output)
+
+
 def main():
+    if sys.argv[1:2] == ["reader"]:
+        return reader(sys.argv[2:])
     if sys.argv[1:2] == ["contracts"]:
         return contracts(sys.argv[2:])
     if sys.argv[1:2] == ["pair-sweep"]:
         return pair_sweep(sys.argv[2:])
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("arch", choices=pe.MACHINES)
+    parser.add_argument("arch", choices=receipt.MACHINES)
     parser.add_argument("--inputs", type=Path, required=True, help="Windows gate --proof-inputs directory")
     parser.add_argument("--kamotsu", type=Path, required=True, help="local interpreter for this checkout")
     parser.add_argument("--makotoc", type=Path, help="checked Core exporter (default: next to kamotsu)")
     parser.add_argument("--output", type=Path, required=True, help="new directory for checked Lean sources and report")
     parser.add_argument("--mutations", action="store_true")
     parser.add_argument("--jobs", type=int, default=2, help="concurrent Lean proofs")
-    provenance.add_arguments(parser)
+    receipt.add_producer_arguments(parser)
     args = parser.parse_args()
-    provenance.check_arguments(parser, args)
+    receipt.check_producer_arguments(parser, args)
     if args.makotoc is None:
         args.makotoc = args.kamotsu.with_name("makotoc" + args.kamotsu.suffix)
     if args.jobs < 1 or args.output.exists():

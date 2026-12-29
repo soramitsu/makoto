@@ -105,3 +105,45 @@ example overlay(b"{\"a\":1,\"\\u0061\":2}",b"{}") admits None;
 example overlay(b"{}",b"{\"x\":{\"i\":1,\"i\":2}}") admits None;
 example overlay(b"{}",b"{") admits None;
 example overlay(b"",b"{}") forbids Some([]);
+
+/// Merge two JSON objects without overwriting a conflicting entry.
+/// Match decoded keys. A shared key must have byte-identical values
+/// after removing whitespace outside strings. Escape spellings, object
+/// member order and numeric tokens in those values are significant.
+/// Retain the key spelling and position from the first occurrence.
+/// Reject malformed inputs and duplicate keys within either document.
+pub fn union(left: &[u8], right: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(_) => left.len() > 0 && right.len() > 0, None => true, };
+
+example union(b"{}",b"{}") admits Some([123,125]);
+example union(b"{\"b\":2}",b"{\"a\":1}") admits Some([123,34,98,34,58,50,44,34,97,34,58,49,125]);
+example union(b"{\"x\":[ 0 ]}",b"{\"\\u0078\":[0]}") admits Some([123,34,120,34,58,91,48,93,125]);
+example union(b"{\"x\":0}",b"{\"x\":1}") admits None;
+example union(b"{\"x\":1}",b"{\"x\":1.0}") admits None;
+example union(b"{\"x\":\"a\"}",b"{\"x\":\"\\u0061\"}") admits None;
+example union(b"{\"x\":0,\"x\":0}",b"{}") admits None;
+example union(b"{}",b"{\"k\":{\"a\":1,\"\\u0061\":1}}") admits None;
+example union(b"[]",b"{}") admits None;
+example union(b"{}",b"") forbids Some([]);
+
+/// Set a member of an object in validated compact JSON. Match the decoded
+/// name, preserving its spelling and position when present. Otherwise
+/// append it as the last field. Reject duplicate keys in the selected
+/// object, invalid UTF-8 names and replacements other than one JSON value.
+pub fn set_member(doc: &[u8], pos: usize, name: &[u8], replacement: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(_) => pos < doc.len(), None => true, };
+
+example set_member(b"{}",0,b"x",b" 3 ") admits Some([123,34,120,34,58,51,125]);
+example set_member(b"{\"a\":0}",0,b"b",b"1") admits Some([123,34,97,34,58,48,44,34,98,34,58,49,125]);
+example set_member(b"[{\"a\":1}]",1,b"a",b"[]") admits Some([91,123,34,97,34,58,91,93,125,93]);
+example set_member(b"{\"\\u0061\":1}",0,b"a",b"2") admits Some([123,34,92,117,48,48,54,49,34,58,50,125]);
+example set_member(b"{}",0,b"\"",b"0") admits Some([123,34,92,34,34,58,48,125]);
+example set_member(b"{\"a\":1,\"\\u0061\":2}",0,b"a",b"1") admits None;
+example set_member(b"[]",0,b"a",b"1") admits None;
+example set_member(b"{}",1,b"a",b"1") admits None;
+example set_member(b"{}",0,b"a",b"1,2") admits None;
+example set_member(b"\"{}\"",1,b"a",b"1") admits None;
+example set_member(b"{}",0,[255],b"1") admits None;
+example set_member(b"{}",2,b"x",b"0") forbids Some([]);

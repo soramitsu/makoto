@@ -20,5 +20,5 @@ plans and instruction offsets unchanged.
 To replay the progress proofs with the matching linked image and Core,
 use the repository Lean toolchain on PATH.
 
-    python3 -B formal/native/release/array_read_progress.py --image "$image" --core "$core" --out "$out/reader"
-    python3 -B formal/native/release/array_read_progress.py --write --image "$image" --core "$core" --out "$out/writer"
+    sh formal/native/release/array_read_progress.sh --image "$image" --core "$core" --out "$out/reader"
+    sh formal/native/release/array_read_progress.sh --write --image "$image" --core "$core" --out "$out/writer"

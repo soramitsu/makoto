@@ -11,7 +11,7 @@ Core has 17,510 bytes. The Ofuda has 9,916 bytes and the 24 witnesses
 occupy 7,242 bytes. The release had no assumptions and no open goals.
 The same frozen toolchain independently verified the release and reproduced
 its artifacts in a locked build with the evidence cache off and Lean
-absent from the tool path. The [producer](loan_counter.py) authenticates
+absent from the tool path. The [producer](loan_counter.sh) authenticates
 all 34 files. It also checks refusal of an overlapping loan, a store
 at byte six, a stronger callee precondition and a corrupted witness.
 
@@ -118,17 +118,17 @@ theorems check that each tree encodes to the published bytes. See the
 and the locked rebuild of the checker itself.
 
 Set `prior` to the extracted Sail packet, `packet` to the dispatch
-packet, `py` to Python 3.12, `work` to an empty directory, and put
+packet, `work` to an empty directory, and put
 Lean 4.30.0 and `leanchecker` on the path for the kernel runs.
 
 ```sh
 x=formal/lean/audit/S1
 s="$packet/s1"
-"$py" -OB "$x/loan_counter.py" "$s/combined" --trace "$s/rust.json"
-"$py" -OB "$x/loan_counter_final.py" --literal "$s/combined" > "$work/LoanCounterLiteral.lean"
-"$py" -OB "$x/loan_counter_final.py" --stage direct --bundle "$prior/s1" --combined "$s/combined" \
+bash "$x/loan_counter.sh" "$s/combined" --trace "$s/rust.json"
+bash "$x/loan_counter_final.sh" --literal "$s/combined" > "$work/LoanCounterLiteral.lean"
+bash "$x/loan_counter_final.sh" --stage direct --bundle "$prior/s1" --combined "$s/combined" \
   --trace "$s/rust.json" --archive "$s/loop"
-"$py" -OB "$x/loan_counter_final.py" --bundle "$prior/s1" --combined "$s/combined" \
+bash "$x/loan_counter_final.sh" --bundle "$prior/s1" --combined "$s/combined" \
   --rebase "$s/rebase/observed.json.gz" --weights "$s/weights/observed.json.gz" \
   --archive "$s/final"
 ```
@@ -137,13 +137,13 @@ The commands above check recorded data. To build the proof closure
 from source and independently run Rust, use fresh outputs.
 
 ```sh
-"$py" -OB "$x/loan_counter.py" "$s/combined" --interpreter --trace "$work/rust.json"
+bash "$x/loan_counter.sh" "$s/combined" --interpreter --trace "$work/rust.json"
 cmp "$work/rust.json" "$s/rust.json"
-"$py" -OB "$x/loan_counter_final.py" --stage goals --bundle "$prior/s1" \
+bash "$x/loan_counter_final.sh" --stage goals --bundle "$prior/s1" \
   --combined "$s/combined" --out "$work/goals"
-"$py" -OB "$x/loan_counter_final.py" --stage direct --bundle "$prior/s1" --combined "$s/combined" \
+bash "$x/loan_counter_final.sh" --stage direct --bundle "$prior/s1" --combined "$s/combined" \
   --trace "$work/rust.json" --out "$work/direct"
-"$py" -OB "$x/loan_counter_final.py" --bundle "$prior/s1" --combined "$s/combined" \
+bash "$x/loan_counter_final.sh" --bundle "$prior/s1" --combined "$s/combined" \
   --rebase "$s/rebase/observed.json.gz" --weights "$s/weights/observed.json.gz" \
   --out "$work/final"
 ```
@@ -159,7 +159,7 @@ To reproduce the release and source controls as well, use the pinned
 `--kamotsu` and `--observer` tools with a fresh release path.
 
 ```sh
-"$py" -OB "$x/loan_counter.py" "$work/release" --kamotsu "$compiler" \
+bash "$x/loan_counter.sh" "$work/release" --kamotsu "$compiler" \
   --observer "$observer" --interpreter --trace "$work/fresh.json"
 diff -qr "$work/release" "$s/combined"
 ```

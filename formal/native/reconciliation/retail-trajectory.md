@@ -23,9 +23,15 @@ export KAMOTSU="$PWD/target/release/kamotsu"
 d=formal/native/reconciliation
 python3.12 -B "$d/trajectory.py" --bundle "$bundle/trajectory.json" \
   --lean-bin "$LEAN_BIN" --jobs 3 --handlers
+sh "$d/trajectory_checks/test.sh"
 LEAN_BIN="$LEAN_BIN" MAKOTO_TEST_TRAJECTORY="$bundle/trajectory.json" \
-  python3.12 -OB "$d/trajectory_tests.py"
+  python3.12 -OB "$d/trajectory.py" --controls
 ```
+
+The [Makoto checks](trajectory_checks/README.md) authenticate the
+complete checkpoint stream before extracting any register state.
+They also check the pinned report digests, seven theorem names and
+axiom lists and the ordered results of the archive controls.
 
 The [reader](trajectory.py) accepts the pinned 141,285,442-byte source
 bundle with SHA-256

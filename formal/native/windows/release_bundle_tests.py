@@ -12,10 +12,8 @@ import zipfile
 
 import approval
 from approval_tests import credentials, environment, policy, reviewer
-import provenance
 import receipt
 import release_bundle as bundle
-import tls_trace
 
 
 def encode(data):
@@ -48,7 +46,7 @@ class ReleaseBundleTests(unittest.TestCase):
         for filename in ("signatures.json", "provider-signatures.json"):
             key, self.signers[filename] = reviewer()
             (self.root / filename).write_bytes(encode(dict(reviewer=key, approvals={})))
-        pins = [f"{name} {receipt.digest('tool', (tls_trace.WINDOWS / name).read_bytes())}"
+        pins = [f"{name} {receipt.digest('tool', (bundle.WINDOWS / name).read_bytes())}"
                 for name in ("tls.c", "tls.h")]
         self.provider = "\n".join(["makoto.windows-provider.v1", "aarch64-pc-windows-msvc",
                                     *pins, "lib/tls.obj " + receipt.digest("tool", b"object")]).encode()
@@ -203,18 +201,21 @@ class ReleaseBundleTests(unittest.TestCase):
         files = {name: self.fixture(name) for name in ("crypto", "tls")}
         for name, entries in files.items():
             (directory / (name + ".zip")).write_bytes(pack(entries))
-        tls = tls_trace.report("aarch64", self.provider, tls_trace.expected())
-        (directory / tls_trace.REPORT).write_bytes(encode(tls))
+        traces = receipt.run_checker("windows/tls_cases", ["expected"], [])
+        tls = dict(arch="aarch64", object=receipt.digest("tool", b"object"),
+                   provider=receipt.digest("tool", self.provider), schema="makoto.windows.tls-traces.v1",
+                   traces=traces.decode("ascii"))
+        (directory / bundle.TLS_REPORT).write_bytes(encode(tls))
         inputs = credentials(entries["subject.json"] for entries in files.values())
         self.enterContext(patch.dict(os.environ, environment(*inputs)))
         self.enterContext(redirect_stdout(io.StringIO()))
         records = {name: approval.record(name, entries["subject.json"], inputs) for name, entries in files.items()}
         marker = directory / approval.MARKER
         marker.write_bytes(encode(records))
-        build = provenance.identity("aarch64", 123, 1, "a" * 40)
-        manifest = provenance.manifest(directory, build)
+        build = receipt.producer_identity("aarch64", 123, 1, "a" * 40)
+        manifest = receipt.manifest(directory, build)
         self.assertIn(approval.MARKER, json.loads(manifest)["sha256"])
-        (directory / provenance.MANIFEST).write_bytes(manifest)
+        (directory / receipt.MANIFEST).write_bytes(manifest)
 
         def check(signed=True, operator=True):
             bundle.check_group(directory, "aarch64", "provider", signed=signed, operator=operator)
@@ -242,7 +243,7 @@ class ReleaseBundleTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "different provider"):
             check()
         (directory / "crypto.zip").write_bytes(pack(files["crypto"]))
-        (directory / tls_trace.REPORT).write_bytes(encode(dict(tls, object="other")))
+        (directory / bundle.TLS_REPORT).write_bytes(encode(dict(tls, object="other")))
         with self.assertRaisesRegex(ValueError, "TLS trace"):
             check()
         marker.unlink()

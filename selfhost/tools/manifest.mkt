@@ -180,6 +180,7 @@ fn manifest_key(s: &[u8], p: usize, table: usize) -> usize {
         if manifest_is(&s, p, b"name") { return 1; }
         if manifest_is(&s, p, b"version") { return 2; }
         if manifest_is(&s, p, b"edition") { return 4; }
+        if manifest_is(&s, p, b"strict_dependencies") { return 67108864; }
     } else if table == 2 {
         if manifest_is(&s, p, b"makoto") { return 8; }
         if manifest_is(&s, p, b"proof_profile") { return 16; }
@@ -322,6 +323,21 @@ fn manifest_local(s: &[u8], p: usize) -> usize {
     return value + 1;
 }
 
+// Validate the whole second field, including its closing quote. A
+// prefix such as "public " must never authorize an exposure.
+fn manifest_visibility(s: &[u8], comma: usize) -> usize {
+    if comma >= s.len() || s[comma] != 44 { return s.len(); }
+    let field = manifest_skip(&s, comma + 1, false);
+    if !manifest_is(&s, field, b"visibility") { return s.len(); }
+    let eq = manifest_skip(&s, manifest_end(&s, field), false);
+    if eq >= s.len() || s[eq] != 61 { return s.len(); }
+    let quote = manifest_skip(&s, eq + 1, false);
+    let stop = manifest_quote(&s, quote);
+    if stop <= quote || stop >= s.len() || !manifest_is(&s, quote + 1, b"public") { return s.len(); }
+    if manifest_end(&s, quote + 1) != stop { return s.len(); }
+    return manifest_skip(&s, stop + 1, false);
+}
+
 // One parser for validation and lookups. Each query sees the same grammar,
 // including trailing bytes and duplicate declarations after the requested key.
 fn manifest_read(s: &[u8], query: usize, index: usize) -> usize {
@@ -345,6 +361,8 @@ fn manifest_read(s: &[u8], query: usize, index: usize) -> usize {
     let mut recipe: usize = s.len();
     let mut grant: usize = s.len();
     let mut extended: bool = false;
+    let mut strict: bool = false;
+    let mut all_public = true;
     let mut deps: [u64; 128] = [0; 128];
     let mut paths: [u64; 128] = [0; 128];
     let mut count: usize = 0;
@@ -377,7 +395,10 @@ fn manifest_read(s: &[u8], query: usize, index: usize) -> usize {
                 count = count + 1;
                 let path_end: usize = manifest_end(&s, path);
                 if path_end >= s.len() { return s.len(); }
-                let brace: usize = manifest_skip(&s, path_end + 1, false);
+                let mut brace: usize = manifest_skip(&s, path_end + 1, false);
+                if brace < s.len() && s[brace] == 44 {
+                    brace = manifest_visibility(&s, brace);
+                } else { all_public = false; }
                 if brace >= s.len() || s[brace] != 125 { return s.len(); }
                 p = brace + 1;
             } else {
@@ -405,7 +426,9 @@ fn manifest_read(s: &[u8], query: usize, index: usize) -> usize {
                 } else if table == 4 || key >= 8192 {
                     let enabled: bool = manifest_is(&s, value, b"true");
                     if !enabled && !manifest_is(&s, value, b"false") { return s.len(); }
-                    if table == 4 {
+                    if key == 67108864 {
+                        strict = enabled;
+                    } else if table == 4 {
                         // Even an explicit false entry uses the 0.2
                         // capability grammar unless the key is io.
                         if key != 32 { extended = true; }
@@ -441,6 +464,9 @@ fn manifest_read(s: &[u8], query: usize, index: usize) -> usize {
     // Require explicit library sources and all five recipe fields.
     if (tables & 64) != 0 && (modules == s.len() || (keys & 65011712) != 65011712) { return s.len(); }
     if (tables & 16) != 0 && modules == s.len() { return s.len(); }
+    // The resolver also checks the direct declarations against the
+    // complete graph. One private edge rules out the public library path.
+    if strict && ((tables & 16) != 0 && !all_public || (tables & 64) != 0) { return s.len(); }
     if manifest_is(&s, tool, b"0.1.0") && extended { return s.len(); }
     if manifest_seen(&s, &deps, count, name) { return s.len(); }
     if query == 0 { return name; }
@@ -449,6 +475,14 @@ fn manifest_read(s: &[u8], query: usize, index: usize) -> usize {
     if query == 5 { return count; }
     if query == 6 { return tool; }
     if query == 7 { return recipe; }
+    if query == 8 {
+        if strict { return name; }
+        return s.len();
+    }
+    if query == 9 {
+        if count != 0 && all_public { return name; }
+        return s.len();
+    }
     if index >= count || index >= 128 { return s.len(); }
     if query == 2 { return deps[index] as usize; }
     return paths[index] as usize;
@@ -458,6 +492,16 @@ pub fn manifest_name(s: &[u8]) -> usize {
     let offset: usize = manifest_read(&s, 0, 0);
     if offset > s.len() { return s.len(); }
     return offset;
+}
+
+pub fn manifest_strict(s: &[u8]) -> bool {
+    return manifest_read(&s, 8, 0) < s.len();
+}
+
+pub fn manifest_public_edges(s: &[u8]) -> bool {
+    // Even the visibility field alone needs 19 bytes with no spaces.
+    if s.len() < 19 { return false; }
+    return manifest_read(&s, 9, 0) < s.len();
 }
 
 pub fn manifest_valid(s: &[u8]) -> bool {

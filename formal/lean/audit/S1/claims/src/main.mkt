@@ -1,5 +1,17 @@
+mod proof_job;
+mod file_replay;
 // Supplemental proofs are generated from the original, already bound
 // claims. Keep their coverage separate from the general generator.
+mod ports;
+use ports::boundaries;
+use ports::declaration;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::entry;
+use std::byte_pool::size;
+use std::json_value::array_offsets;
+use std::bytes::copy;
 use std::bytes::append;
 use std::bytes::append_decimal;
 use std::bytes::equal;
@@ -10,6 +22,8 @@ use std::json::end;
 use std::json::field;
 use std::json::is_value;
 use std::json::item;
+use std::json_order::sorted_ascii;
+use std::json_value::same;
 use std::json_string::decode;
 use std::json_string::encode;
 use std::json_text::compact;
@@ -198,9 +212,9 @@ fn truth(out: &mut Vec<u8>, flag: bool) -> Option<bool> uses alloc {
     add(&mut out, b"false")
 }
 
-// A proof may overlap a general match. Each list, and the union of
-// general bodies with declarations, must contain distinct identifiers.
-fn account(s: &[u8]) -> Option<bool> uses alloc, io {
+// Every question needs a direct proof, even when the general generator
+// matches it. Each inventory must contain distinct identifiers.
+fn account(s: &[u8]) -> Option<Vec<u8>> uses alloc {
     let mut general: Vec<u8> = vec_new();
     let mut direct: Vec<u8> = vec_new();
     let mut all: Vec<u8> = vec_new();
@@ -215,15 +229,15 @@ fn account(s: &[u8]) -> Option<bool> uses alloc, io {
         if s[p] == 93 {
             subset(&general, &all)?;
             subset(&direct, &all)?;
-            print_str("["); print_bytes(&out); print_str("]\n");
-            return Some(true);
+            let first = std::bytes::concat(b"[",&out)?;
+            return std::bytes::concat(&first,b"]");
         }
         let id = key(&s, p, b"id")?;
         let digest = key(&s, p, b"goal")?;
         remember(&mut all, &id)?;
         let matched = member(&general, &id);
         let proved = member(&direct, &id);
-        if !matched && !proved { return None; }
+        if !proved { return None; }
         let quoted = encode(&id)?;
         let goal = encode(&digest)?;
         separate(&mut out, b",", b"{\"id\":")?;
@@ -696,13 +710,427 @@ fn files(cfg: &[u8], s: &[u8]) -> Option<bool> uses alloc, io {
     Some(true)
 }
 
+// Supplemental Gate and Echo obligations. Bind the templates to the
+// original owner and site, then prove just the complement of prior work.
+fn site_body(cfg: &[u8], group: &[u8], site: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let choices = array_offsets(&cfg,field(&cfg,0,&group))?;
+    for i in 0usize..choices.len() {
+        if i >= choices.len() { return None; }
+        let pair = array_offsets(&cfg,choices[i])?;
+        if pair.len() != 2 { return None; }
+        let allowed = array_offsets(&cfg,pair[0])?;
+        for j in 0usize..allowed.len() {
+            if j >= allowed.len() { return None; }
+            let name = string(&cfg,allowed[j])?;
+            if equal(&name,&site) {
+                if pair.len() != 2 { return None; }
+                return string(&cfg,pair[1]);
+            }
+        }
+    }
+    key(&cfg,0,b"arithmetic")
+}
+
+fn value_tactic(cfg: &[u8], owner: &[u8], site: &[u8], steps: &[u8], gate: bool, example_row: bool)
+    -> Option<Vec<u8>> uses alloc
+{
+    if gate {
+        if equal(&owner,b"selection::accepts") { return copy(b"intros; subst_vars; simp"); }
+        return copy(b"decide");
+    }
+    if example_row {
+        let port = equal(&owner,b"echo::@example5") || equal(&owner,b"echo::@example6");
+        if port && equal(&site,b"d.example.2") { return copy(b"simp [portValue,portCorrect]"); }
+        if port || begins(&owner,b"lines::") { return key(&cfg,0,b"lineExample"); }
+        return copy(b"first | decide | simp [Makoto.Seq.len] <;> omega");
+    }
+    if equal(&owner,b"main::parses_ports") || equal(&owner,b"echo::port_boundaries") { return copy(&steps); }
+    if equal(&owner,b"echo::parse_port") { return site_body(&cfg,b"parse",&site); }
+    if equal(&owner,b"lines::frame") { return site_body(&cfg,b"frame",&site); }
+    if equal(&owner,b"main::shifting_keeps_the_next_line_and_partial_tail") {
+        if equal(&site,b"s2.assert.1") || equal(&site,b"s4.assert.1") {
+            return site_body(&cfg,b"tail",&site);
+        }
+        return site_body(&cfg,b"shift",&site);
+    }
+    if equal(&owner,b"main::shift") { return site_body(&cfg,b"shift",&site); }
+    key(&cfg,0,b"arithmetic")
+}
+
+struct Values {
+    literals: Pool,
+    claims: Vec<u8>,
+    ids: Vec<u8>,
+    count: usize,
+    gate: bool,
+    direct: bool,
+}
+
+fn value_statement(s: &[u8], pos: usize, cfg: &[u8], id: &[u8], state: &mut Values) -> Option<()> uses alloc {
+    let owner = key(&s,pos,b"item")?;
+    let kind = key(&s,pos,b"kind")?;
+    let claim = key(&s,pos,b"raw")?;
+    let split = owner.len();
+    if split >= id.len() || id[split] != 35 || id.len()-split < 2 || !equal(&owner,&id[0..split]) { return None; }
+    let example_row = equal(&kind,b"example");
+    let calls = boundaries(&claim)?;
+    for i in 0usize..calls.literals.len() {
+        if i >= calls.literals.len() { return None; }
+        let slot = intern(&mut state.literals,&calls.literals[i]);
+        slot?;
+    }
+    let body = value_tactic(&cfg,&owner,&id[split+1..id.len()],&calls.steps,state.gate,example_row)?;
+    let indented = replace_all(&body,b"\n",b"\n  ")?;
+    if !state.direct {
+        add(&mut state.claims,b"\n-- ")?;
+        add(&mut state.claims,&id)?;
+        add(&mut state.claims,b"\n")?;
+    }
+    add(&mut state.claims,b"theorem claim")?;
+    let index = state.count;
+    digits(&mut state.claims,index)?;
+    add(&mut state.claims,b" :\n")?;
+    add(&mut state.claims,&claim)?;
+    add(&mut state.claims,b" := by\n")?;
+    if !state.gate && !example_row { intro(&claim,&mut state.claims)?; }
+    add(&mut state.claims,b"  ")?;
+    add(&mut state.claims,&indented)?;
+    add(&mut state.claims,b"\n")?;
+    emit(&mut state.ids,&id)?;
+    if index == usize::MAX { return None; }
+    state.count = index+1;
+    Some(())
+}
+
+fn value_source(cfg: &[u8], state: &Values, suffix: &[u8]) -> Option<()> uses alloc, io {
+    let mut source: Vec<u8> = vec_new();
+    let mut targets: Vec<u8> = vec_new();
+    if state.gate {
+        add(&mut source,b"import MakotoPkg.Defs\n")?;
+    } else {
+        add(&mut source,b"import EchoValues\nopen MakotoPkg.m_echo\n")?;
+    }
+    add(&mut source,b"namespace Makoto.S1.WindowsValues")?;
+    add(&mut source,&suffix)?;
+    add(&mut source,b"\nset_option autoImplicit false\nset_option linter.unusedVariables false\n")?;
+    add(&mut source,b"set_option maxHeartbeats 2000000\nset_option linter.unusedSimpArgs false\n")?;
+    let n = size(&state.literals);
+    if state.direct {
+        if n != 0 { return None; }
+    } else if state.gate {
+        if state.count != 6 || n != 0 { return None; }
+    } else if state.count != 159 || n != 20 { return None; }
+    for i in 0usize..n {
+        let literal = entry(&state.literals,i)?;
+        let decl = declaration(&cfg,&literal)?;
+        emit(&mut targets,&decl.name)?;
+        add(&mut source,b"\n")?;
+        add(&mut source,&decl.source)?;
+    }
+    for i in 0usize..state.count {
+        let mut name = copy(b"claim")?;
+        digits(&mut name,i)?;
+        emit(&mut targets,&name)?;
+    }
+    add(&mut source,&state.claims)?;
+    if !state.direct { add(&mut source,b"\n")?; }
+    add(&mut source,b"end Makoto.S1.WindowsValues")?;
+    add(&mut source,&suffix)?;
+    add(&mut source,b"\n")?;
+    let value = encode(&source)?;
+    print_str("{\"source\":"); print_bytes(&value);
+    print_str(",\"targets\":["); print_bytes(&targets);
+    print_str("],\"ids\":["); print_bytes(&state.ids); print_str("]}\n");
+    Some(())
+}
+
+fn values(cfg: &[u8], s: &[u8], direct: bool) -> Option<bool> uses alloc, io {
+    let package = key(&s,0,b"package")?;
+    let gate = equal(&package,b"gate");
+    if !gate && !equal(&package,b"echo") { return None; }
+    if direct != (field(&s,0,b"suffix") < s.len()) { return None; }
+    let mut suffix: Vec<u8> = vec_new();
+    let mut prior: Vec<u8> = vec_new();
+    if direct {
+        suffix = key(&s,0,b"suffix")?;
+        if gate || (suffix.len() != 0 && !equal(&suffix,b".Shift") && !equal(&suffix,b".Frame")) { return None; }
+    } else {
+        collect(&s,b"prior",&mut prior)?;
+    }
+    let mut state = Values { literals:pool(), claims:vec_new(), ids:vec_new(), count:0, gate:gate, direct:direct };
+    let mut seen: Vec<u8> = vec_new();
+    let offsets = array_offsets(&s,field(&s,0,b"rows"))?;
+    for i in 0usize..offsets.len() {
+        if i >= offsets.len() { return None; }
+        let pos = offsets[i];
+        let id = key(&s,pos,b"id")?;
+        remember(&mut seen,&id)?;
+        if member(&prior,&id) { continue; }
+        let result_row = value_statement(&s,pos,&cfg,&id,&mut state);
+        result_row?;
+    }
+    subset(&prior,&seen)?;
+    value_source(&cfg,&state,&suffix)?;
+    Some(true)
+}
+
+// Compare canonical JSON values, preserving the order of observed IDs.
+// A null report carries no mode. A false mode is a recorded decision.
+fn comparison(raw: &[u8]) -> Option<Vec<u8>> uses alloc, io {
+    let doc = sorted_ascii(&raw)?;
+    let report = field(&doc,0,b"report");
+    if is_value(&doc,report,b"null") { return copy(b"null"); }
+    let mode = field(&doc,report,b"host_questions");
+    let active = is_value(&doc,mode,b"true");
+    if (!active && !is_value(&doc,mode,b"false"))
+        || !is_value(&doc,field(&doc,report,b"declarations"),b"true") {
+        eprint_bytes(b"invalid comparison mode\n");
+        return None;
+    }
+    let name = key(&doc,0,b"name")?;
+    let packages = field(&doc,report,b"packages");
+    let supplied = field(&doc,packages,&name);
+    let current = field(&doc,0,b"compared");
+    if !matches(&doc,supplied,current,b"core")
+        || !matches(&doc,supplied,current,b"matched_ids")
+        || !matches(&doc,supplied,current,b"declaration_ids")
+        || !matches(&doc,supplied,current,b"refused")
+        || !matches(&doc,supplied,current,b"accepted") {
+        eprint_bytes(b"stale comparison\n");
+        return None;
+    }
+    if active { return copy(b"true"); }
+    copy(b"false")
+}
+
+fn matches(doc: &[u8], old_row: usize, new_row: usize, name: &[u8]) -> bool {
+    same(&doc,field(&doc,old_row,&name),field(&doc,new_row,&name))
+}
+
+// Compare every service against the same report. Keep its mode separate
+// from direct proof coverage, including when no comparison was supplied.
+struct Totals {
+    build: Vec<u8>,
+    mode: Vec<u8>,
+    seen: usize,
+    missing: usize,
+    packages: Vec<u8>,
+    log: Vec<u8>,
+}
+
+fn capture(dir: &[u8], name: &[u8], ext: &[u8]) -> Option<Vec<u8>> uses alloc, fs, io {
+    let file = std::bytes::concat(&name,&ext)?;
+    let path = match std::path::join(&dir,&file) { Ok(v) => v, Err(_) => { return None; }, };
+    let input_data = get(&path)?;
+    let data = compact(&input_data)?;
+    if !std::json_object::unique_names(&data) { return None; }
+    Some(data)
+}
+
+fn version(doc: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let target = key(&doc,field(&doc,0,b"codegen"),b"target")?;
+    let build = key(&doc,field(&doc,0,b"toolchain"),b"build")?;
+    if target.len() == 0 || build.len() == 0 { return None; }
+    let mut entries: Vec<u8> = vec_new();
+    emit(&mut entries,&target)?;
+    emit(&mut entries,&build)?;
+    let start = std::bytes::concat(b"[",&entries)?;
+    std::bytes::concat(&start,b"]")
+}
+
+fn transfer(out: &mut Vec<u8>, name: &[u8], doc: &[u8], label: &[u8]) -> Option<()> uses alloc {
+    let value = token(&doc,field(&doc,0,&label))?;
+    std::json_members::add(&mut out,&name,&value,false)
+}
+
+fn checked_mode(name: &[u8], compared: &[u8], report: &[u8]) -> Option<Vec<u8>> uses alloc, io {
+    let mut request: Vec<u8> = vec_new();
+    std::json_members::add(&mut request,b"name",&name,true)?;
+    std::json_members::add(&mut request,b"report",&report,false)?;
+    std::json_members::add(&mut request,b"compared",&compared,false)?;
+    let data = std::json_members::object(&request)?;
+    comparison(&data)
+}
+
+fn service_record(t: &mut Totals, dir: &[u8], name: &[u8], report: &[u8]) -> Option<()> uses fs, alloc, io {
+    let rows = capture(&dir,&name,b".ukehi")?;
+    let doc = capture(&dir,&name,b".ofuda")?;
+    let compared = capture(&dir,&name,b".cmp")?;
+    let ids = capture(&dir,&name,b".ids")?;
+    let build = version(&doc)?;
+    let mode = checked_mode(&name,&compared,&report)?;
+    if t.build.len() == 0 {
+        t.build = build;
+        t.mode = mode;
+    } else if !equal(&t.build,&build) || !equal(&t.mode,&mode) { return None; }
+    let core = key(&doc,0,b"core")?;
+    let recorded = key(&rows,0,b"name")?;
+    let first = key(&rows,0,b"core")?;
+    let second = key(&compared,0,b"core")?;
+    if !equal(&recorded,&name) || !equal(&core,&first) || !equal(&core,&second) { return None; }
+
+    let mut payload: Vec<u8> = vec_new();
+    transfer(&mut payload,b"rows",&rows,b"goals")?;
+    transfer(&mut payload,b"matched_ids",&compared,b"matched_ids")?;
+    transfer(&mut payload,b"declaration_ids",&compared,b"declaration_ids")?;
+    std::json_members::add(&mut payload,b"direct",&ids,false)?;
+    let input_doc = std::json_members::object(&payload)?;
+    let questions = account(&input_doc)?;
+    let entries = array_offsets(&questions,0)?;
+    let count = entries.len();
+    if count == 0 || t.seen > usize::MAX-count { return None; }
+    let mut gaps = 0usize;
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        if is_value(&questions,field(&questions,entries[i],b"general"),b"false") {
+            if gaps == usize::MAX { return None; }
+            gaps += 1;
+        }
+    }
+    if t.missing > usize::MAX-gaps { return None; }
+    t.missing += gaps;
+    t.seen += count;
+    let mut result_row: Vec<u8> = vec_new();
+    transfer(&mut result_row,b"core",&doc,b"core")?;
+    transfer(&mut result_row,b"base",&doc,b"base")?;
+    std::json_members::add(&mut result_row,b"questions",&questions,false)?;
+    transfer(&mut result_row,b"refused",&compared,b"refused")?;
+    transfer(&mut result_row,b"accepted",&compared,b"accepted")?;
+    let row = std::json_members::ordered_object(&result_row)?;
+    std::json_members::add(&mut t.packages,&name,&row,false)?;
+    add(&mut t.log,&name)?;
+    add(&mut t.log,b" covered ")?;
+    digits(&mut t.log,gaps)?;
+    add(&mut t.log,b" generator omissions in ")?;
+    digits(&mut t.log,count)?;
+    add(&mut t.log,b" direct proofs.\n")?;
+    Some(())
+}
+
+fn coverage(dir: &[u8], raw: &[u8], path: &[u8]) -> Option<Vec<u8>> uses fs, alloc, io {
+    let report = compact(&raw)?;
+    if !std::json_object::unique_names(&report) { return None; }
+    let mut t = Totals { build:vec_new(), mode:vec_new(), seen:0, missing:0, packages:vec_new(), log:vec_new() };
+    service_record(&mut t,&dir,b"gate",&report)?;
+    service_record(&mut t,&dir,b"files",&report)?;
+    service_record(&mut t,&dir,b"echo",&report)?;
+    service_record(&mut t,&dir,b"crypto",&report)?;
+    service_record(&mut t,&dir,b"tls",&report)?;
+    let packages = std::json_members::ordered_object(&t.packages)?;
+    let mut fields: Vec<u8> = vec_new();
+    std::json_members::add(&mut fields,b"compiler",&t.build,false)?;
+    std::json_members::add(&mut fields,b"host_questions",&t.mode,false)?;
+    std::json_members::add(&mut fields,b"packages",&packages,false)?;
+    let ascii = std::json_members::ordered_object(&fields)?;
+    let formatted = std::json_text::indented(&ascii,2)?;
+    let data = std::bytes::concat(&formatted,b"\n")?;
+    if equal(&t.mode,b"true") { add(&mut t.log,b"Host")?; }
+    else if equal(&t.mode,b"false") { add(&mut t.log,b"Ordinary")?; }
+    else { add(&mut t.log,b"Supplied")?; }
+    let seen = t.seen;
+    let gaps = t.missing;
+    if gaps > seen { return None; }
+    add(&mut t.log,b" comparison ")?;
+    digits(&mut t.log,seen-gaps)?;
+    add(&mut t.log,b"/")?;
+    digits(&mut t.log,seen)?;
+    add(&mut t.log,b". Direct proofs ")?;
+    digits(&mut t.log,seen)?;
+    add(&mut t.log,b"/")?;
+    digits(&mut t.log,seen)?;
+    add(&mut t.log,b", covering ")?;
+    digits(&mut t.log,gaps)?;
+    add(&mut t.log,b" generator omissions.\n")?;
+    let output = copy(&t.log)?;
+    match std::fs::write_new(&path,&data) { Ok(_) => {}, Err(_) => { return None; }, }
+    Some(output)
+}
+
 fn run() -> Option<bool> uses env, fs, alloc, io {
     let mode = argument(1)?;
     let raw = input(2)?;
+    if equal(&mode,b"coverage") {
+        let dir = argument(3)?;
+        let path = argument(4)?;
+        let log = coverage(&dir,&raw,&path)?;
+        print_bytes(&log);
+        return Some(true);
+    }
+    if equal(&mode,b"printer") {
+        if !unique(&raw,b"fn carrier(") || !unique(&raw,b"fn check(") { return None; }
+        let text = std::source_text::section(&raw,b"fn carrier(",b"fn check(")?;
+        print_bytes(&text);
+        return Some(true);
+    }
+    if equal(&mode,b"job-request") || equal(&mode,b"job-values") {
+        let observed = input(3)?;
+        let prior = if equal(&mode,b"job-values") { input(4)? } else { vec_new() };
+        let request = proof_job::request(&raw,&observed,&prior)?;
+        print_bytes(&request);
+        return Some(true);
+    }
+    if equal(&mode,b"job-stage") {
+        let dir = argument(3)?;
+        let kind = argument(4)?;
+        let exact = input(5)?;
+        let ids = proof_job::stage(&dir,&kind,&raw,&exact)?;
+        print_bytes(&ids);
+        return Some(true);
+    }
+    if equal(&mode,b"job-parents") {
+        let names = proof_job::parents(&raw)?;
+        print_bytes(&names);
+        print_str("\n");
+        return Some(true);
+    }
+    if equal(&mode,b"job-combine") {
+        let second = input(3)?;
+        let joined = proof_job::combine(&raw,&second)?;
+        print_bytes(&joined);
+        return Some(true);
+    }
+    if equal(&mode,b"files-input") {
+        let rows = input(3)?;
+        let packet = input(4)?;
+        let prelude = input(5)?;
+        let v2 = input(6)?;
+        let source = input(7)?;
+        let request = file_replay::payload(&raw,&rows,&packet,&prelude,&v2,&source)?;
+        print_bytes(&request);
+        return Some(true);
+    }
+    if equal(&mode,b"files-field") || equal(&mode,b"files-change") {
+        let name = argument(3)?;
+        let output = if equal(&mode,b"files-field") { file_replay::extract(&name,&raw)? }
+                     else { file_replay::change(&name,&raw)? };
+        print_bytes(&output);
+        return Some(true);
+    }
+    if equal(&mode,b"files-weaken") {
+        let source = input(3)?;
+        let n = argument(4)?;
+        let altered = file_replay::weaken(&raw,&source,&n)?;
+        print_bytes(&altered);
+        return Some(true);
+    }
+    if equal(&mode,b"comparison") {
+        let verdict = comparison(&raw)?;
+        print_bytes(&verdict); print_str("\n");
+        return Some(true);
+    }
     let payload = document(&raw)?;
-    if equal(&mode, b"account") { return account(&payload); }
+    if equal(&mode,b"account") {
+        let rows = account(&payload)?;
+        print_bytes(&rows); print_str("\n");
+        return Some(true);
+    }
     let config = input(3)?;
     let plans = document(&config)?;
+    let direct = equal(&mode,b"value_rows");
+    if direct || equal(&mode,b"values") {
+        let cfg = token(&plans,field(&plans,0,b"values"))?;
+        return values(&cfg,&payload,direct);
+    }
     let cfg = token(&plans, field(&plans, 0, &mode))?;
     if equal(&mode, b"files") { return files(&cfg, &payload); }
     render(&mode, &cfg, &payload)

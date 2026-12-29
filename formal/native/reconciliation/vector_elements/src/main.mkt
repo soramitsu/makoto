@@ -1,0 +1,62 @@
+mod packets;
+mod decoders;
+mod shape;
+mod inventory;
+mod patterns;
+mod elements;
+use std::bytes::equal;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+
+fn json(i: usize) -> Option<Vec<u8>> uses alloc,env,fs {
+    let text = read_argument(i,16777216)?;
+    std::json_object::checked(&text)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"plan") {
+        let phase = path_argument(2)?;
+        return packets::plan(&phase);
+    }
+    if equal(&mode,b"packed-proof") || equal(&mode,b"decoder-proof") {
+        let data = json(2)?;
+        let generated = json(3)?;
+        let changed = json(4)?;
+        let library = read_argument(5,1048576)?;
+        return packets::assemble(equal(&mode,b"decoder-proof"),&data,&generated,&changed,&library);
+    }
+    if equal(&mode,b"forms") || equal(&mode,b"words") {
+        let data = json(2)?;
+        let template = read_argument(3,65536)?;
+        if equal(&mode,b"forms") { return inventory::forms(&data,&template); }
+        return inventory::words(&data,&template);
+    }
+    if equal(&mode,b"runtime") {
+        let library = read_argument(2,1048576)?;
+        if !decoders::runtime(&library) { return None; }
+        return std::bytes::copy(b"ok");
+    }
+    if equal(&mode,b"decoders") {
+        let bindings = json(2)?;
+        let source = read_argument(3,16777216)?;
+        let base = read_argument(4,16777216)?;
+        let config = read_argument(5,16777216)?;
+        let bodies = json(6)?;
+        return decoders::bind(&bindings,&source,&base,&config,&bodies);
+    }
+    if equal(&mode,b"elements") {
+        let source = read_argument(2,1048576)?;
+        let generated = json(3)?;
+        let library = read_argument(4,1048576)?;
+        return elements::extract(&source,&generated,&library);
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid conversion source, binding or inventory\n"); 1 },
+    }
+}

@@ -1,0 +1,340 @@
+use std::byte_writer::take;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::number128;
+use std::byte_writer::finish;
+use std::bytes::concat;
+use std::json_order::sorted_ascii;
+use std::json_string::encode_ascii;
+use std::json_text::indented;
+use std::sha256::hex;
+
+const LIMIT: u64 = 65535;
+
+#[derive(Copy)]
+struct Case {
+    n: u64,
+    lo: u64,
+    hi: u64,
+    extra: u64,
+    fault: u64,
+    at: u64,
+    field: usize,
+}
+
+fn simple(n: u64, lo: u64, hi: u64, extra: u64, fault: u64) -> Case {
+    Case { n:n, lo:lo, hi:hi, extra:extra, fault:fault, at:0, field:7 }
+}
+
+fn schedule(i: usize) -> Option<Case> {
+    if i == 0 { return Some(simple(3,0,3,7,0)); }
+    if i <= 28 {
+        let lengths = [0u64,1,2,3,7,8,15,16,31,32,255,256,65534,LIMIT];
+        let j = (i-1)/2;
+        if j >= 14 { return None; }
+        let n = lengths[j];
+        return Some(simple(n,0,n,if i%2 == 1 { 0u64 } else { 9u64 },0));
+    }
+    if i < 40 {
+        return match i {
+            29 => Some(simple(7,1,6,0,0)),
+            30 => Some(simple(7,3,3,0,0)),
+            31 => Some(simple(7,7,7,0,0)),
+            32 => Some(simple(LIMIT,LIMIT,LIMIT,0,0)),
+            33 => Some(simple(65536,1,65536,0,0)),
+            34 => Some(simple(65536,LIMIT,65536,0,0)),
+            35 => Some(simple(3,2,1,3,7)),
+            36 => Some(simple(3,0,4,3,7)),
+            37 => Some(simple(3,4,4,3,7)),
+            38 => Some(simple(3,u64::MAX,u64::MAX,3,7)),
+            _ => Some(simple(65536,0,65536,3,7)),
+        };
+    }
+    // One short header per lane, then three refusal ranges. Test both
+    // row kinds at the first, interior and final selected positions.
+    if i < 48 { return Some(simple(7,0,6,5,8+(i-40) as u64)); }
+    if i >= 165 { return None; }
+    let lo = if 87 <= i && i < 126 { 1u64 } else { 0u64 };
+    let hi = if i < 126 { lo+17 } else { LIMIT };
+    let positions = [lo,lo+1,lo+6,lo+7,hi-2,hi-1];
+    let mut j = (i-48)%39;
+    for p in 0usize..6usize {
+        let at = positions[p];
+        let even = at%2 == 0;
+        let choices = if even { 7usize } else { 6usize };
+        if j >= choices { j -= choices; continue; }
+        let mut field = 7usize;
+        let mut fault = 1u64;
+        if j == 1 { fault = 2+at%2; }
+        if j == 2 { fault = 6; }
+        if j >= 3 {
+            field = if even { j-3 } else { j+1 };
+            fault = if field == 0 || field == 4 { 4u64 } else { 5u64 };
+        }
+        return Some(Case { n:hi, lo:lo, hi:hi, extra:3, fault:fault, at:at, field:field });
+    }
+    None
+}
+
+struct Stats {
+    calls: u64,
+    codes: [u64;8],
+    accepted: u64,
+    reserved: u64,
+    tail: u64,
+}
+
+fn empty() -> Stats {
+    Stats { calls:0, codes:[0u64;8], accepted:0, reserved:0, tail:0 }
+}
+
+fn add(stats: &mut Stats, code: usize, accepted: u64, reserved: u64, tail: u64) -> Option<()> {
+    if code >= 8 || stats.calls >= 352 || stats.codes[code] >= 352 ||
+       accepted > u64::MAX-stats.accepted || reserved > u64::MAX-stats.reserved ||
+       tail > u64::MAX-stats.tail { return None; }
+    stats.calls += 1;
+    stats.codes[code] += 1;
+    stats.accepted += accepted;
+    stats.reserved += reserved;
+    stats.tail += tail;
+    Some(())
+}
+
+fn storage(out: &mut Writer, stats: &Stats) uses alloc {
+    put(&mut out,b",\"reserved_bytes\":");
+    number(&mut out,stats.reserved);
+    put(&mut out,b",\"tail_bytes\":");
+    number(&mut out,stats.tail);
+    put(&mut out,b",\"outcomes_by_code\":[");
+    for i in 0usize..8usize {
+        if i > 0 { put(&mut out,b","); }
+        number(&mut out,stats.codes[i]);
+    }
+    put(&mut out,b"]");
+}
+
+fn summary(out: &mut Writer, stats: &Stats, n: u64, edited: u64) -> Option<()> uses alloc {
+    if edited > 165 { return None; }
+    put(&mut out,b"{\"cases\":");
+    number(&mut out,n);
+    put(&mut out,b",\"calls\":");
+    number(&mut out,stats.calls);
+    put(&mut out,b",\"accepted\":");
+    number(&mut out,stats.accepted);
+    put(&mut out,b",\"continuation_edits\":");
+    number(&mut out,15*edited);
+    storage(&mut out,&stats);
+    put(&mut out,b"}");
+    Some(())
+}
+
+// Count odd indices by subtracting prefix counts. Even indices
+// contribute maintenance amounts, odd indices payments.
+fn delta(lo: u64, stop: u64) -> Option<[u128;7]> {
+    if stop < lo || stop/2 < lo/2 { return None; }
+    let payments = stop/2-lo/2;
+    if stop-lo < payments { return None; }
+    let m = (stop-lo-payments) as u128;
+    let p = payments as u128;
+    Some([m,5*m,2*m,3*m,p,11*p,7*p])
+}
+
+fn totals(initial: [u128;7], addend: [u128;7]) -> Option<[u128;7]> {
+    let mut values = initial;
+    for i in 0usize..7usize {
+        if addend[i] > u128::MAX-initial[i] { return None; }
+        values[i] = initial[i]+addend[i];
+    }
+    Some(values)
+}
+
+fn next(out: &mut Writer, word: u64) uses alloc {
+    put(&mut out,b" ");
+    number(&mut out,word);
+}
+
+fn answer(out: &mut Writer, i: u64, kind: u64, lo: u64, hi: u64,
+          accepted: u64, code: u64, reserved: u64, sums: [u128;7]) uses alloc {
+    number(&mut out,i);
+    next(&mut out,kind);
+    next(&mut out,lo);
+    next(&mut out,hi);
+    next(&mut out,accepted);
+    next(&mut out,code);
+    next(&mut out,reserved);
+    for k in 0usize..7usize {
+        if k != 0 && k != 4 { next(&mut out,(sums[k] >> 64) as u64); }
+        next(&mut out,(sums[k] % 18446744073709551616u128) as u64);
+    }
+    put(&mut out,b"\n");
+}
+
+fn record(out: &mut Writer, c: Case, code: u64, accepted: u64, reserved: u64, tail: u64,
+          sums: [u128;7]) uses alloc {
+    put(&mut out,b"{\"len\":");
+    number(&mut out,c.n);
+    put(&mut out,b",\"lo\":");
+    number(&mut out,c.lo);
+    put(&mut out,b",\"hi\":");
+    number(&mut out,c.hi);
+    put(&mut out,b",\"extra\":");
+    number(&mut out,c.extra);
+    put(&mut out,b",\"fault\":");
+    number(&mut out,c.fault);
+    put(&mut out,b",\"position\":");
+    if code == 0 || code == 7 { put(&mut out,b"null"); } else { number(&mut out,c.at); }
+    put(&mut out,b",\"overflow_field\":");
+    if c.field == 7 { put(&mut out,b"null"); } else { number(&mut out,c.field as u64); }
+    put(&mut out,b",\"accepted\":");
+    number(&mut out,accepted);
+    put(&mut out,b",\"code\":");
+    number(&mut out,code);
+    put(&mut out,b",\"reserved_bytes\":");
+    number(&mut out,reserved);
+    put(&mut out,b",\"tail_bytes\":");
+    number(&mut out,tail);
+    put(&mut out,b",\"sums\":[");
+    for j in 0usize..7usize {
+        if j > 0 { put(&mut out,b","); }
+        number128(&mut out,sums[j]);
+    }
+    put(&mut out,b"]}");
+}
+
+struct Work {
+    input: Writer, output: Writer, report: Writer,
+    initial: Stats, splits: Stats, retries: Stats, all: Stats,
+}
+
+fn run_case(work: &mut Work, c: Case, index: u64) -> Option<()> uses alloc {
+    if index >= 165 || c.n > 65536 || c.extra > 9 || c.fault > 15 { return None; }
+    let widths = [1u64,8,8,8,8,8,8,1];
+    let mut reserved = 0u64;
+    for lane in 0usize..8usize {
+        let spare = if c.extra > 0 { c.extra+lane as u64 } else { 0u64 };
+        let capacity = c.n+spare;
+        let bytes = if widths[lane] == 1 { capacity } else { capacity*8 };
+        if bytes > u64::MAX-reserved { return None; }
+        reserved += bytes;
+    }
+    let short = if c.fault >= 8 { widths[(c.fault-8) as usize] } else { 0u64 };
+    if 50*c.n < short { return None; }
+    let live = 50*c.n-short;
+    if reserved < live { return None; }
+    let tail = reserved-live;
+    let code = if c.fault < 7 { c.fault } else { 7u64 };
+    let stop = if code == 7 { c.lo } else if code == 0 { c.hi } else { c.at };
+    if stop < c.lo { return None; }
+    let accepted = stop-c.lo;
+    let max = u64::MAX as u128;
+    let mut opening = [1u128,max,2*max,3*max,4,5*max,6*max];
+    let change = delta(c.lo,stop)?;
+    if c.field < 7 {
+        let upper = if c.field == 0 || c.field == 4 { max } else { u128::MAX };
+        if change[c.field] > upper { return None; }
+        opening[c.field] = upper-change[c.field];
+    }
+    let sums = totals(opening,change)?;
+    number(&mut work.input,c.n);
+    next(&mut work.input,c.lo);
+    next(&mut work.input,c.hi);
+    next(&mut work.input,c.extra);
+    next(&mut work.input,c.fault);
+    next(&mut work.input,c.at);
+    next(&mut work.input,(index+1)*%0xd1b54a32d192ed03);
+    for k in 0usize..7usize {
+        put(&mut work.input,b" ");
+        number128(&mut work.input,opening[k]);
+    }
+    put(&mut work.input,b"\n");
+    if index > 0 { put(&mut work.report,b","); }
+    record(&mut work.report,c,code,accepted,reserved,tail,sums);
+    answer(&mut work.output,index,0,c.lo,c.hi,accepted,code,reserved,sums);
+    add(&mut work.initial,code as usize,accepted,reserved,tail)?;
+    add(&mut work.all,code as usize,accepted,reserved,tail)?;
+    if index == 0 { put(&mut work.output,b"controls 115 675\n"); }
+    if code == 7 { return Some(()); }
+    if code > 0 {
+        if stop != c.at || stop >= c.hi { return None; }
+        answer(&mut work.output,index,3,stop,c.hi,0,code,reserved,sums);
+        add(&mut work.retries,code as usize,0,reserved,tail)?;
+        add(&mut work.all,code as usize,0,reserved,tail)?;
+    } else {
+        let half = accepted/2;
+        if half > accepted || half > u64::MAX-c.lo { return None; }
+        let mid = c.lo+half;
+        let mid_ledger = totals(opening,delta(c.lo,mid)?)?;
+        answer(&mut work.output,index,1,c.lo,mid,half,0,reserved,mid_ledger);
+        answer(&mut work.output,index,2,mid,c.hi,accepted-half,0,reserved,sums);
+        add(&mut work.splits,0,half,reserved,tail)?;
+        add(&mut work.splits,0,accepted-half,reserved,tail)?;
+        add(&mut work.all,0,half,reserved,tail)?;
+        add(&mut work.all,0,accepted-half,reserved,tail)?;
+    }
+    put(&mut work.output,b"continuation ");
+    number(&mut work.output,index);
+    put(&mut work.output,b" 15\n");
+    Some(())
+}
+
+fn generate(mode: u8) -> Option<Vec<u8>> uses alloc {
+    let mut work = Work {
+        input:writer(), output:writer(), report:writer(),
+        initial:empty(), splits:empty(), retries:empty(), all:empty(),
+    };
+    put(&mut work.report,b"{\"cases\":[");
+    for i in 0usize..165usize {
+        let c = schedule(i)?;
+        run_case(&mut work,c,i as u64)?;
+    }
+    let stdin_bytes = take(&mut work.input);
+    let stdin = stdin_bytes?;
+    let stdout_bytes = take(&mut work.output);
+    let stdout = stdout_bytes?;
+    if mode == 1 { return Some(stdin); }
+    if mode == 2 { return Some(stdout); }
+    let input_hash = hex(&stdin);
+    let output_hash = hex(&stdout);
+    let n = work.retries.calls;
+    let k = work.splits.calls/2;
+    if n > 165 || k > 165 { return None; }
+    put(&mut work.report,b"],\"retries\":");
+    summary(&mut work.report,&work.retries,n,n)?;
+    put(&mut work.report,b",\"splits\":");
+    summary(&mut work.report,&work.splits,k,k)?;
+    put(&mut work.report,b",\"all_calls\":");
+    summary(&mut work.report,&work.all,work.initial.calls,n+k)?;
+    storage(&mut work.report,&work.initial);
+    put(&mut work.report,b",\"stdin_sha256\":\"");
+    put(&mut work.report,&input_hash);
+    put(&mut work.report,b"\",\"stdout_sha256\":\"");
+    put(&mut work.report,&output_hash);
+    put(&mut work.report,b"\"}");
+    let doc_bytes = take(&mut work.report);
+    let doc = doc_bytes?;
+    let ordered = sorted_ascii(&doc)?;
+    if mode == 3 {
+        let pretty = indented(&ordered,2)?;
+        return concat(&pretty,b"\n");
+    }
+    let input_text = encode_ascii(&stdin)?;
+    let output_text = encode_ascii(&stdout)?;
+    let mut bundle = writer();
+    put(&mut bundle,b"{\"stdin\":");
+    put(&mut bundle,&input_text);
+    put(&mut bundle,b",\"stdout\":");
+    put(&mut bundle,&output_text);
+    put(&mut bundle,b",\"report\":");
+    put(&mut bundle,&ordered);
+    put(&mut bundle,b"}\n");
+    finish(bundle)
+}
+
+pub fn prepare(mode: u8) -> Option<Vec<u8>> {
+    if mode > 3 { return None; }
+    let data = generate(mode)?;
+    if data.len() == 0 { return None; }
+    Some(data)
+}

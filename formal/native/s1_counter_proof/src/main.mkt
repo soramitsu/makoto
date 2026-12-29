@@ -1,0 +1,145 @@
+mod storage;
+mod goals;
+mod reports;
+mod projection;
+mod unified;
+mod aggregate;
+mod ownership;
+mod census;
+use std::file_args::read_argument;
+use std::file_args::path_argument;
+use std::bytes::equal;
+
+fn run() -> Option<Vec<u8>> uses env,fs,alloc {
+    let action = path_argument(1)?;
+    if equal(&action,b"assemble") {
+        let raw = read_argument(2,524288)?;
+        let plan = std::json_object::checked(&raw)?;
+        let here = path_argument(3)?;
+        let pool = read_argument(4,67108864)?;
+        let folder = path_argument(5)?;
+        return projection::assemble(&plan,&here,&pool,&folder);
+    }
+    if equal(&action,b"partition") {
+        let folder = path_argument(2)?;
+        return projection::partition(&folder);
+    }
+    if equal(&action,b"counter") || equal(&action,b"counter_goals") {
+        let folder = path_argument(2)?;
+        let raw = read_argument(3,524288)?;
+        let parent = std::json_object::checked(&raw)?;
+        let pin = std::json_value::string(&parent,std::json::field(&parent,0,b"pin"))?;
+        return projection::inputs(&folder,&pin,equal(&action,b"counter_goals"));
+    }
+    if equal(&action,b"verify") || equal(&action,b"body") {
+        let raw = read_argument(2,524288)?;
+        let plan = std::json_object::checked(&raw)?;
+        let folder = path_argument(3)?;
+        if equal(&action,b"verify") {
+            let bytes = read_argument(4,67108864)?;
+            return reports::verify(&plan,&folder,&bytes);
+        }
+        let logs = path_argument(4)?;
+        return reports::body(&plan,&folder,&logs);
+    }
+    if equal(&action,b"mutable_sources") {
+        let folder = path_argument(2)?;
+        let names = read_argument(3,524288)?;
+        return ownership::mutable_sources(&folder,&names);
+    }
+    if equal(&action,b"ownership_body") {
+        let folder = path_argument(2)?;
+        let logs = path_argument(3)?;
+        return ownership::body(&folder,&logs);
+    }
+    if equal(&action,b"listing") || equal(&action,b"ownership") {
+        let raw = read_argument(2,524288)?;
+        let plan = std::json_object::checked(&raw)?;
+        let folder = path_argument(3)?;
+        let bytes = read_argument(4,524288)?;
+        let data = std::json_object::checked(&bytes)?;
+        if equal(&action,b"ownership") {
+            let pin = std::json_value::string(&data,std::json::field(&data,0,b"pin"))?;
+            return ownership::inputs(&plan,&folder,&pin);
+        }
+        let bundle = path_argument(5)?;
+        let loans = path_argument(6)?;
+        let boxes = path_argument(7)?;
+        let releases = path_argument(8)?;
+        return ownership::listing(&plan,&data,&folder,&bundle,&loans,&boxes,&releases);
+    }
+    if equal(&action,b"census") || equal(&action,b"parent") {
+        let raw = read_argument(2,524288)?;
+        let plan = std::json_object::checked(&raw)?;
+        let folder = path_argument(3)?;
+        if equal(&action,b"parent") { return census::parent(&plan,&folder); }
+        let fixtures = path_argument(4)?;
+        let dispatch = path_argument(5)?;
+        return ownership::census(&plan,&folder,&fixtures,&dispatch);
+    }
+    if equal(&action,b"census_report") || equal(&action,b"census_replay") {
+        let folder = path_argument(2)?;
+        return census::report(&folder,equal(&action,b"census_replay"));
+    }
+    if equal(&action,b"append_folders") {
+        let first = read_argument(2,524288)?;
+        let second = read_argument(3,524288)?;
+        return std::json_array::concat(&first,&second);
+    }
+    if equal(&action,b"merge") {
+        let first = read_argument(2,67108864)?;
+        let second = read_argument(3,67108864)?;
+        let left = std::json_order::sorted_utf8(&first)?;
+        let right = std::json_order::sorted_utf8(&second)?;
+        let merged = std::json_edit::union(&left,&right)?;
+        return std::json_order::sorted_utf8(&merged);
+    }
+    if equal(&action,b"aggregate") {
+        let folder = path_argument(2)?;
+        let plans = path_argument(3)?;
+        return aggregate::inputs(&folder,&plans);
+    }
+    if equal(&action,b"inventory") {
+        let raw = read_argument(2,524288)?;
+        let paths = std::json_object::checked(&raw)?;
+        return aggregate::inventory(&paths);
+    }
+    if equal(&action,b"samples") || equal(&action,b"complete") {
+        let folder = path_argument(2)?;
+        let tree = path_argument(3)?;
+        return aggregate::samples(&folder,&tree,equal(&action,b"complete"));
+    }
+    if equal(&action,b"unified") {
+        let plans = path_argument(2)?;
+        let folder = path_argument(3)?;
+        let aggregate = path_argument(4)?;
+        let raw = read_argument(5,524288)?;
+        let matrix_plan = std::json_object::checked(&raw)?;
+        let matrices = path_argument(6)?;
+        return unified::inputs(&plans,&folder,&aggregate,&matrix_plan,&matrices);
+    }
+    if equal(&action,b"folders") {
+        let raw = read_argument(2,524288)?;
+        let doc = std::json_object::checked(&raw)?;
+        return unified::folders(&doc);
+    }
+    if equal(&action,b"files") {
+        let packet = read_argument(2,67108864)?;
+        return std::json_value::encoded(&packet,std::json::field(&packet,0,b"files"));
+    }
+    if equal(&action,b"compare") {
+        let dispatch = path_argument(2)?;
+        let generated = path_argument(3)?;
+        let inputs = path_argument(4)?;
+        let output = path_argument(5)?;
+        return goals::compare(&dispatch,&generated,&inputs,&output);
+    }
+    None
+}
+
+fn main() -> u8 uses env,fs,alloc,io {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"Invalid counter proof input, evidence or replay\n"); 1 },
+    }
+}

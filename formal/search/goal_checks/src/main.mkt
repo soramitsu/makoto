@@ -1,0 +1,799 @@
+mod edits;
+use std::frequency::Entry;
+use std::frequency::frequency;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::entry;
+use std::byte_pool::intern;
+use std::byte_pool::ordered;
+use std::json_members::add;
+use std::json_members::object;
+use std::json_value::member_offsets;
+use std::json_string::encode;
+use std::byte_writer::put_json;
+use std::byte_fields::line;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::integer;
+use std::byte_writer::finish;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::bytes::ends_with;
+use std::decimal::digits;
+use std::decimal::argument;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::file_manifest::ordered_paths;
+use std::json::field;
+use std::json::item;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::template::render_two;
+
+fn last(i: usize) -> bool uses env {
+    let mut extra = [0u8;1];
+    let n = os_arg(i,&mut extra);
+    n == -2
+}
+
+fn signed(i: usize) -> Option<i64> uses env,alloc {
+    let raw = path_argument(i)?;
+    std::decimal::parse_i64(&raw)
+}
+
+fn source(name: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let result_text = std::fs::read(&name,134217728);
+    let text = match result_text { Ok(data) => data, Err(_) => { return None; }, };
+    if !std::utf8::valid(&text) { return None; }
+    std::byte_fields::normalize_newlines(&text)
+}
+
+fn save(name: &[u8], text: &[u8]) -> Option<()> uses fs {
+    let saved = std::fs::write_new(&name,&text);
+    match saved { Ok(_) => Some(()), Err(_) => None, }
+}
+
+fn path(dir: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match std::path::join(&dir,&name) { Ok(p) => Some(p), Err(_) => None, }
+}
+
+// One seed label is used for the four independently generated programs.
+// Width includes the minus sign. Do not negate the minimum signed seed.
+fn seeds(first: i64, end: i64) -> Option<()> uses alloc,io {
+    let mut i = first;
+    while i < end
+        decreases (end as i128)-(i as i128)
+    {
+        let n = if i < 0 { 0u64 -% (i as% u64) } else { i as u64 };
+        let text = digits(n)?;
+        let width = if i < 0 { 4usize } else { 5usize };
+        let mut out = writer();
+        integer(&mut out,i);
+        put(&mut out,b" ");
+        if i < 0 { put(&mut out,b"-"); }
+        if text.len() < width {
+            for j in text.len()..width { put(&mut out,b"0"); }
+        }
+        put(&mut out,&text);
+        let row = finish(out)?;
+        print_bytes(&row);
+        println();
+        i += 1;
+    }
+    Some(())
+}
+
+fn function(text: &[u8]) -> bool {
+    if find(&text,b"{{",0) != text.len() { return false; }
+    let mut start = true;
+    for i in 0usize..text.len() {
+        if i >= text.len() { return false; }
+        let c = text[i];
+        if c == 10 { start = true; continue; }
+        if !start || c == 32 || (c >= 9 && c <= 13) || (c >= 28 && c <= 31) { continue; }
+        start = false;
+        let size = if starts_with(&text[i..text.len()],b"pub fn ") { 7usize }
+                   else if starts_with(&text[i..text.len()],b"fn ") { 3usize }
+                   else { 0usize };
+        if size == 0 || size >= text.len()-i { continue; }
+        let x = text[i+size];
+        if (x >= 65 && x <= 90) || (x >= 97 && x <= 122) ||
+           (x >= 48 && x <= 57) || x == 95 || x >= 128 { return true; }
+    }
+    false
+}
+
+fn write_sample(out: &[u8], label: &[u8], text: &[u8]) -> Option<()> uses fs,alloc {
+    if label.len() == 0 || find(&label,b"/",0) < label.len() { return None; }
+    let file = concat(&label,b".mkt")?;
+    let dest = path(&out,&file)?;
+    save(&dest,&text)
+}
+
+// Preserve the ordinal among all one-hash raw strings, including strings
+// which are skipped because they contain no function or use format braces.
+fn rust(out: &[u8], prefix: &[u8], name: &[u8], text: &[u8]) -> Option<()> uses fs,alloc {
+    if name.len() <= 3 || !ends_with(&name,b".rs") { return None; }
+    let flat = std::source_text::replace_all(&name[0..name.len()-3],b"/",b"-")?;
+    let stem = concat(&prefix,&flat)?;
+    let mut at = 0usize;
+    let mut n = 0usize;
+    while at < text.len()
+        invariant at <= text.len() && n <= at
+        decreases text.len()-at
+    {
+        let begin = find(&text,b"r#\"",at);
+        if begin < at || begin > text.len() || text.len()-begin < 3 { break; }
+        let a = begin+3;
+        let b = find(&text,b"\"#",a);
+        if b < a || b > text.len() || text.len()-b < 2 { break; }
+        if function(&text[a..b]) {
+            let index = digits(n as u64)?;
+            let label = if n < 10 { render_two(b"@0@-0@1@",&stem,&index)? }
+                        else { render_two(b"@0@-@1@",&stem,&index)? };
+            let ok = write_sample(&out,&label,&text[a..b])?;
+        }
+        at = b+2;
+        n += 1;
+    }
+    Some(())
+}
+
+fn sample(out: &[u8], file: &[u8]) -> Option<()> uses fs,alloc {
+    let text = source(&file)?;
+    if equal(&file,b"formal/search/boundary_goals.mkt") {
+        return write_sample(&out,b"target-boundaries",&text);
+    }
+    if starts_with(&file,b"formal/search/targets/") {
+        let stem = std::path::file_stem(&file)?;
+        let label = concat(b"target-",&stem)?;
+        return write_sample(&out,&label,&text);
+    }
+    let a = b"crates/kamotsu/src/native_proof/";
+    let b = b"crates/ukehi/src/";
+    let c = b"crates/kamotsu/tests/";
+    let start = if starts_with(&file,&a) { a.len() } else if starts_with(&file,&b) { b.len() }
+                else if starts_with(&file,&c) { c.len() } else { return None; };
+    if start >= file.len() { return None; }
+    if starts_with(&file,&c) { return rust(&out,b"tests-",&file[start..file.len()],&text); }
+    rust(&out,b"rules-",&file[start..file.len()],&text)
+}
+
+fn samples(list: &[u8], out: &[u8]) -> Option<()> uses fs,alloc {
+    let files = ordered_paths(&list)?;
+    for i in 0usize..files.len() {
+        if i >= files.len() { return None; }
+        let done = sample(&out,&files[i])?;
+    }
+    Some(())
+}
+
+fn compact(index: usize) -> Option<Vec<u8>> uses env,fs,alloc {
+    let raw = read_argument(index,268435456)?;
+    std::json_object::checked(&raw)
+}
+
+fn records(index: usize) -> Option<Vec<u8>> uses env,fs,alloc {
+    let raw = read_argument(index,268435456)?;
+    let doc = std::json_text::from_lines(&raw)?;
+    if !std::json_object::unique_names(&doc) { return None; }
+    Some(doc)
+}
+
+fn counts(entries: &[Entry]) -> Option<Vec<u8>> uses alloc {
+    let mut members: Vec<u8> = vec_new();
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let text = digits(entries[i].count)?;
+        let ok = add(&mut members,&entries[i].key,&text,false)?;
+    }
+    object(&members)
+}
+
+fn kind(name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if ends_with(&name,b".v1.json") || ends_with(&name,b".v2.json") { return copy(b"packages"); }
+    if !ends_with(&name,b".mkt") { return None; }
+    let end = find(&name,b"-",0);
+    if end == 0 || end >= name.len() { return None; }
+    copy(&name[0..end])
+}
+
+fn inventory(files: &[Vec<u8>]) -> Option<Vec<u8>> uses alloc {
+    let mut totals: Vec<Entry> = vec_new();
+    for i in 0usize..files.len() {
+        if i >= files.len() { return None; }
+        let label = kind(&files[i])?;
+        let ok = std::frequency::record(&mut totals,&label)?;
+    }
+    counts(&totals)
+}
+
+fn identity() -> Option<u8> uses env,fs,alloc,io {
+    let first = signed(2)?;
+    let end = signed(3)?;
+    let changes = argument(4,u64::MAX)?;
+    let tries = argument(5,u64::MAX)?;
+    let most = argument(6,u64::MAX)?;
+    let hides = argument(7,1)?;
+    let attempts = argument(8,u64::MAX)?;
+    let sources = read_argument(9,16777216)?;
+    let core = read_argument(10,16777216)?;
+    let harness = path_argument(11)?;
+    let names = read_argument(12,16777216)?;
+    if most == 0 { return None; }
+    let files = ordered_paths(&names)?;
+    let programs = inventory(&files)?;
+    let hashes = std::file_manifest::hashes(&sources,false,4294967296)?;
+    let packages = std::file_manifest::hashes(&core,true,4294967296)?;
+    let measured = std::file_snapshot::digest(&harness,4294967296);
+    let digest = match measured { Ok(d) => d, Err(_) => { return None; }, };
+    let mut out = writer();
+    put(&mut out,b"{\"schema\":\"makoto.goals.v0\",\"seeds\":[");
+    integer(&mut out,first);
+    put(&mut out,b",");
+    integer(&mut out,end);
+    put(&mut out,b"],\"changes\":");
+    number(&mut out,changes);
+    put(&mut out,b",\"tries\":");
+    number(&mut out,tries);
+    put(&mut out,b",\"most\":");
+    number(&mut out,most);
+    put(&mut out,b",\"hides\":");
+    if hides == 1 { put(&mut out,b"true"); } else { put(&mut out,b"false"); }
+    put(&mut out,b",\"attack\":");
+    number(&mut out,attempts);
+    put(&mut out,b",\"sources\":");
+    put(&mut out,&hashes);
+    put(&mut out,b",\"core\":");
+    put(&mut out,&packages);
+    put(&mut out,b",\"harness\":\"");
+    put(&mut out,&digest.hash);
+    put(&mut out,b"\",\"programs\":");
+    put(&mut out,&programs);
+    put(&mut out,b"}");
+    let doc = finish(out)?;
+    print_bytes(&doc);
+    Some(0)
+}
+
+// Entries for a single package occur in several parts. Keep the worker
+// order within a group, and sort groups by the decoded file name.
+struct Groups {
+    names: Pool,
+    parts: Vec<Vec<usize>>,
+    order: Vec<usize>,
+}
+
+fn append_index(rows: &mut Vec<usize>, pos: usize) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut rows,1);
+    if !room || rows.len() >= vec_capacity(&rows) { return None; }
+    vec_push(&mut rows,pos);
+    Some(())
+}
+
+fn groups(doc: &[u8]) -> Option<Groups> uses alloc {
+    let offsets = array_offsets(&doc,0)?;
+    let mut parts: Vec<Vec<usize>> = vec_new();
+    let mut names = pool();
+    for i in 0usize..offsets.len() {
+        if i >= offsets.len() { return None; }
+        let pos = offsets[i];
+        let file = string(&doc,field(&doc,pos,b"file"))?;
+        let id = intern(&mut names,&file)?;
+        if id == parts.len() {
+            let room = vec_try_reserve(&mut parts,1);
+            if !room { return None; }
+            let empty: Vec<usize> = vec_new();
+            vec_push(&mut parts,empty);
+        }
+        if id >= parts.len() { return None; }
+        let done = append_index(&mut parts[id],pos)?;
+    }
+    let order = ordered(&names)?;
+    if order.len() != parts.len() { return None; }
+    Some(Groups { names:names, parts:parts, order:order })
+}
+
+fn check_parts(doc: &[u8], g: &Groups, files: &[Vec<u8>], codes: &[u8], workers: u64) -> Option<bool> uses alloc,io {
+    let statuses = array_offsets(&codes,0)?;
+    let mut good = statuses.len() as u64 == workers && workers > 0;
+    for i in 0usize..statuses.len() {
+        if i >= statuses.len() { return None; }
+        let code = std::json_value::signed(&codes,statuses[i])?;
+        if code != 0 { good = false; }
+    }
+    let mut expected = 0u64;
+    for i in 0usize..files.len() {
+        if i >= files.len() { return None; }
+        let n = if ends_with(&files[i],b".json") { workers } else { 1u64 };
+        if expected > u64::MAX-n { return None; }
+        expected += n;
+        if i >= g.order.len() { good = false; continue; }
+        let j = g.order[i];
+        let file = entry(&g.names,j)?;
+        if j >= g.parts.len() || !equal(&files[i],&file) || g.parts[j].len() as u64 != n { good = false; }
+    }
+    let rows = array_offsets(&doc,0)?;
+    if good && rows.len() as u64 == expected && g.order.len() == files.len() { return Some(true); }
+    let exits = std::json_text::spaced(&codes)?;
+    let mut out = writer();
+    put(&mut out,b"INCOMPLETE: ");
+    number(&mut out,rows.len() as u64);
+    put(&mut out,b" of ");
+    number(&mut out,expected);
+    put(&mut out,b" lines; exits ");
+    put(&mut out,&exits);
+    put(&mut out,b"\n");
+    let text = finish(out)?;
+    eprint_bytes(&text);
+    Some(false)
+}
+
+fn harness(records: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&records,0)?;
+    let mut path: Vec<u8> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let p = rows[i];
+        let at = field(&records,p,b"executable");
+        if at >= records.len() || records[at] == 110 { continue; }
+        let target = field(&records,p,b"target");
+        let name = string(&records,field(&records,target,b"name"))?;
+        if equal(&name,b"goal_claims") {
+            if path.len() != 0 { return None; }
+            path = string(&records,at)?;
+            if path.len() == 0 || find(&path,b"\n",0) != path.len() || find(&path,b"\x00",0) != path.len() { return None; }
+        }
+    }
+    if path.len() == 0 { return None; }
+    Some(path)
+}
+
+struct Tally {
+    totals: Vec<Entry>,
+    accepted: Vec<Entry>,
+    rejected: Vec<Entry>,
+    proved: Vec<Entry>,
+    reached: [u64;31],
+}
+
+fn accumulate(out: &mut Vec<Entry>, doc: &[u8], pos: usize) -> Option<()> uses alloc {
+    let keys = member_offsets(&doc,pos)?;
+    for j in 0usize..keys.len() {
+        if j >= keys.len() { return None; }
+        let key = string(&doc,keys[j].key)?;
+        let amount = unsigned(&doc,keys[j].value)?;
+        let n = std::frequency::add(&mut out,&key,amount)?;
+    }
+    Some(())
+}
+
+fn optional(doc: &[u8], pos: usize, key: &[u8]) -> Option<u64> {
+    let at = field(&doc,pos,&key);
+    if at == doc.len() { return Some(0); }
+    unsigned(&doc,at)
+}
+
+fn total(t: &mut Tally, doc: &[u8], p: usize) -> Option<bool> uses alloc {
+    let goals = unsigned(&doc,field(&doc,p,b"goals"))?;
+    let a = std::frequency::add(&mut t.totals,b"goals",goals)?;
+    let amount0 = unsigned(&doc,field(&doc,p,b"changed"))?;
+    let n0 = std::frequency::add(&mut t.totals,b"changed",amount0)?;
+    let amount1 = unsigned(&doc,field(&doc,p,b"satisfied"))?;
+    let n1 = std::frequency::add(&mut t.totals,b"satisfied",amount1)?;
+    let amount2 = unsigned(&doc,field(&doc,p,b"false"))?;
+    let n2 = std::frequency::add(&mut t.totals,b"false",amount2)?;
+    let amount3 = unsigned(&doc,field(&doc,p,b"attempts"))?;
+    let n3 = std::frequency::add(&mut t.totals,b"translations tried",amount3)?;
+    let amount4 = optional(&doc,p,b"submitted")?;
+    let n4 = std::frequency::add(&mut t.totals,b"certificates submitted",amount4)?;
+    let amount5 = optional(&doc,p,b"proved_by_attack")?;
+    let n5 = std::frequency::add(&mut t.totals,b"true goals that the attack proves",amount5)?;
+    let amount6 = optional(&doc,p,b"open_and_false")?;
+    let n6 = std::frequency::add(&mut t.totals,b"false goals of the programs themselves",amount6)?;
+    let accepted = accumulate(&mut t.accepted,&doc,field(&doc,p,b"accepted"))?;
+    let rejected = accumulate(&mut t.rejected,&doc,field(&doc,p,b"false_by_rule"))?;
+    let proved = accumulate(&mut t.proved,&doc,field(&doc,p,b"attack"))?;
+    let reached = member_offsets(&doc,field(&doc,p,b"reached"))?;
+    for i in 0usize..reached.len() {
+        if i >= reached.len() { return None; }
+        let key = string(&doc,reached[i].key)?;
+        let id = std::decimal::canonical_u64(&key)?;
+        let n = unsigned(&doc,reached[i].value)?;
+        if id == 0 || id > 31 { return None; }
+        let j = (id-1) as usize;
+        if j >= 31 || t.reached[j] > u64::MAX - n { return None; }
+        t.reached[j] += n;
+    }
+    Some(goals != 0)
+}
+
+fn locations(reached: &[u64;31]) -> Option<Vec<u8>> uses alloc {
+    let mut members: Vec<u8> = vec_new();
+    for i in 0usize..31 {
+        let key = edits::name(i+1)?;
+        let count = digits(reached[i])?;
+        let done = add(&mut members,&key,&count,false)?;
+    }
+    object(&members)
+}
+
+fn summary(t: &Tally, n: usize) -> Option<()> uses alloc,io {
+    let goals = frequency(&t.totals,b"goals");
+    let open = frequency(&t.accepted,b"open");
+    if open > goals { return None; }
+    let mut out = writer();
+    number(&mut out,goals);
+    put(&mut out,b" goals of ");
+    number(&mut out,frequency(&t.totals,b"programs with goals"));
+    put(&mut out,b" programs, ");
+    number(&mut out,goals-open);
+    put(&mut out,b" accepted; ");
+    number(&mut out,frequency(&t.totals,b"changed"));
+    put(&mut out,b" versions tried, ");
+    number(&mut out,frequency(&t.totals,b"satisfied"));
+    put(&mut out,b" with satisfied hypotheses, ");
+    number(&mut out,frequency(&t.totals,b"false"));
+    put(&mut out,b" false; ");
+    number(&mut out,frequency(&t.totals,b"translations tried"));
+    put(&mut out,b" translations and ");
+    number(&mut out,frequency(&t.totals,b"certificates submitted"));
+    put(&mut out,b" certificates tried; ");
+    number(&mut out,n as u64);
+    put(&mut out,b" findings\n");
+    let message = finish(out)?;
+    print_bytes(&message);
+    Some(())
+}
+
+fn details(doc: &[u8], rows: &[usize]) -> Option<()> uses alloc,io {
+    for i in 0usize..rows.len() {
+        if i >= 10 { break; }
+        if i >= rows.len() { return None; }
+        let p = rows[i];
+        let file = string(&doc,field(&doc,p,b"file"))?;
+        let goal = string(&doc,field(&doc,p,b"goal"))?;
+        let why = string(&doc,field(&doc,p,b"why"))?;
+        let n = unsigned(&doc,field(&doc,p,b"change"))?;
+        print_str("  ");
+        print_bytes(&file);
+        print_str(" ");
+        print_bytes(&goal);
+        print_str(" change ");
+        print_uint(n);
+        print_str(": ");
+        print_bytes(&why);
+        println();
+    }
+    Some(())
+}
+
+// A panic is itself a finding on the ordinary pass. On a control pass
+// only an explicit acceptance counts as evidence for that control.
+fn hits(doc: &[u8], g: &Groups, control: bool) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[");
+    let mut any = false;
+    for i in 0usize..g.order.len() {
+        if i >= g.order.len() { return None; }
+        let j = g.order[i];
+        let file = entry(&g.names,j)?;
+        let key = encode(&file)?;
+        if j >= g.parts.len() { return None; }
+        for k in 0usize..g.parts[j].len() {
+            if j >= g.parts.len() || k >= g.parts[j].len() { return None; }
+            let rows = array_offsets(&doc,field(&doc,g.parts[j][k],b"found"))?;
+            for n in 0usize..rows.len() {
+                if n >= rows.len() { return None; }
+                let a = rows[n];
+                let why = string(&doc,field(&doc,a,b"why"))?;
+                if control && equal(&why,b"panic") { continue; }
+                if field(&doc,a,b"file") != doc.len() { return None; }
+                let end = std::json::end(&doc,a);
+                if a >= end || end > doc.len() || doc[a] != 123 { return None; }
+                if any { put(&mut out,b","); }
+                put(&mut out,b"{\"file\":");
+                put(&mut out,&key);
+                put(&mut out,b",");
+                put(&mut out,&doc[a+1..end]);
+                any = true;
+                if control {
+                    put(&mut out,b"]");
+                    return finish(out);
+                }
+            }
+        }
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn ordinary(meta: &[u8], doc: &[u8], g: &Groups) -> Option<Vec<u8>> uses alloc,io {
+    let mut t = Tally {totals:vec_new(), accepted:vec_new(), rejected:vec_new(), proved:vec_new(), reached:[0u64;31]};
+    let mut programs = 0u64;
+    for i in 0usize..g.parts.len() {
+        if i >= g.parts.len() { return None; }
+        let mut active = false;
+        for j in 0usize..g.parts[i].len() {
+            if i >= g.parts.len() || j >= g.parts[i].len() { return None; }
+            let some = total(&mut t,&doc,g.parts[i][j])?;
+            if some { active = true; }
+        }
+        if active {
+            if programs == u64::MAX { return None; }
+            programs += 1;
+        }
+    }
+    let ok = std::frequency::add(&mut t.totals,b"programs with goals",programs)?;
+    let found = hits(&doc,&g,false)?;
+    let offsets = array_offsets(&found,0)?;
+    let printed = summary(&t,offsets.len())?;
+    let listed = details(&found,&offsets)?;
+    let mut members: Vec<u8> = vec_new();
+    let item0 = counts(&t.totals)?;
+    let saved0 = add(&mut members,b"counts",&item0,false)?;
+    let item1 = counts(&t.accepted)?;
+    let saved1 = add(&mut members,b"accepted_by",&item1,false)?;
+    let item2 = counts(&t.rejected)?;
+    let saved2 = add(&mut members,b"false_by",&item2,false)?;
+    let item3 = counts(&t.proved)?;
+    let saved3 = add(&mut members,b"attack_accepted",&item3,false)?;
+    let item4 = locations(&t.reached)?;
+    let saved4 = add(&mut members,b"reached",&item4,false)?;
+    let item5 = found;
+    let saved5 = add(&mut members,b"findings",&item5,false)?;
+    let extra = object(&members)?;
+    std::json_edit::overlay(&meta,&extra)
+}
+
+// Retain all (rules, goal index) pairs for one site, in the original
+// order within each part. A package can contribute to several parts.
+fn selected(doc: &[u8], id: usize) -> Option<Vec<u8>> uses alloc {
+    let g = groups(&doc)?;
+    let key = digits(id as u64)?;
+    let mut members: Vec<u8> = vec_new();
+    for i in 0usize..g.order.len() {
+        if i >= g.order.len() { return None; }
+        let j = g.order[i];
+        if j >= g.parts.len() { return None; }
+        let mut pairs = writer();
+        let mut any = false;
+        let mut present = false;
+        put(&mut pairs,b"[");
+        for k in 0usize..g.parts[j].len() {
+            if j >= g.parts.len() || k >= g.parts[j].len() { return None; }
+            let map = field(&doc,g.parts[j][k],b"where");
+            if map >= doc.len() || doc[map] != 123 { return None; }
+            let at = field(&doc,map,&key);
+            if at == doc.len() { continue; }
+            present = true;
+            let rows = array_offsets(&doc,at)?;
+            for m in 0usize..rows.len() {
+                if m >= rows.len() { return None; }
+                let row = rows[m];
+                let parts = array_offsets(&doc,row)?;
+                if parts.len() != 2 { return None; }
+                let rule = unsigned(&doc,parts[0])?;
+                let index = unsigned(&doc,parts[1])?;
+                if rule != 1 && rule != 2 { return None; }
+                if any { put(&mut pairs,b","); }
+                let ok = put_json(&mut pairs,&doc,row)?;
+                any = true;
+            }
+        }
+        if !present { continue; }
+        put(&mut pairs,b"]");
+        let list = finish(pairs)?;
+        let file = entry(&g.names,j)?;
+        let done = add(&mut members,&file,&list,false)?;
+    }
+    let result_doc = object(&members)?;
+    std::json_text::spaced(&result_doc)
+}
+
+fn number_selected(only: &[u8]) -> Option<u64> uses alloc {
+    let groups = member_offsets(&only,0)?;
+    let mut n = 0u64;
+    for i in 0usize..groups.len() {
+        if i >= groups.len() { return None; }
+        let a = array_offsets(&only,groups[i].value)?;
+        let count = a.len() as u64;
+        if count > u64::MAX-n { return None; }
+        n += count;
+    }
+    Some(n)
+}
+
+fn reached(doc: &[u8], id: usize) -> Option<u64> uses alloc {
+    let key = digits(id as u64)?;
+    let rows = array_offsets(&doc,0)?;
+    let mut n = 0u64;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let map = field(&doc,rows[i],b"reached");
+        if map >= doc.len() || doc[map] != 123 { return None; }
+        let got = optional(&doc,map,&key)?;
+        if got > u64::MAX-n { return None; }
+        n += got;
+    }
+    Some(n)
+}
+
+fn control(id: usize, only: &[u8], doc: &[u8], codes: &[u8], jobs: u64, target: &[u8]) -> Option<u8> uses alloc,io,fs {
+    let key = edits::name(id)?;
+    let goals = number_selected(&only)?;
+    let g = groups(&doc)?;
+    let first = hits(&doc,&g,true)?;
+    let there = reached(&doc,id)?;
+    let found = !equal(&first,b"[]");
+    print_bytes(&key);
+    if found {
+        let pos = item(&first,0,0);
+        let file = string(&first,field(&first,pos,b"file"))?;
+        let goal = string(&first,field(&first,pos,b"goal"))?;
+        let why = string(&first,field(&first,pos,b"why"))?;
+        print_str(": found, ");
+        print_uint(there);
+        print_str(" false goals there: ");
+        print_bytes(&file);
+        print_str(" ");
+        print_bytes(&goal);
+        print_str(", ");
+        print_bytes(&why);
+        println();
+    } else {
+        print_str(": NOT found, ");
+        print_uint(there);
+        print_str(" false goals there from ");
+        print_uint(goals);
+        print_str(" goals\n");
+    }
+    let statuses = array_offsets(&codes,0)?;
+    if jobs == 0 || statuses.len() as u64 != jobs { return None; }
+    for i in 0usize..statuses.len() {
+        if i >= statuses.len() { return None; }
+        let code = std::json_value::signed(&codes,statuses[i])?;
+        if code != 0 {
+            let exits = std::json_text::spaced(&codes)?;
+            eprint_bytes(&key);
+            eprint_bytes(b": exits ");
+            eprint_bytes(&exits);
+            eprint_bytes(b"\n");
+            return Some(1);
+        }
+    }
+    let mut out = writer();
+    let quoted = encode(&key)?;
+    put(&mut out,b"[");
+    put(&mut out,&quoted);
+    put(&mut out,b",{\"found\":");
+    if found { put(&mut out,b"true"); } else { put(&mut out,b"false"); }
+    put(&mut out,b",\"goals\":");
+    number(&mut out,goals);
+    put(&mut out,b",\"false_goals_there\":");
+    number(&mut out,there);
+    put(&mut out,b",\"first\":");
+    put(&mut out,&first);
+    put(&mut out,b"}]\n");
+    let packet = finish(out)?;
+    let done = save(&target,&packet)?;
+    Some(0)
+}
+
+fn publish(plain: &[u8], trials: &[u8], selected_count: u64, more: u64, target: &[u8]) -> Option<u8> uses alloc,fs {
+    let findings = array_offsets(&plain,field(&plain,0,b"findings"))?;
+    let rows = array_offsets(&trials,0)?;
+    if rows.len() as u64 != selected_count { return None; }
+    let mut controls: Vec<u8> = vec_new();
+    let mut failed = findings.len() != 0;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let pos = rows[i];
+        let name = string(&trials,item(&trials,pos,0))?;
+        let report = item(&trials,pos,1);
+        let found = std::json_value::boolean(&trials,field(&trials,report,b"found"))?;
+        if !found { failed = true; }
+        let ok = std::json_members::add_value(&mut controls,&name,&trials,report)?;
+    }
+    let full = if rows.len() != 0 {
+        let checks = object(&controls)?;
+        let count = digits(more)?;
+        let patch = render_two(b"{\"more\":@0@,\"controls\":@1@}",&count,&checks)?;
+        std::json_edit::overlay(&plain,&patch)?
+    } else { copy(&plain)? };
+    let sorted = std::json_order::sorted_ascii(&full)?;
+    let pretty = std::json_text::indented(&sorted,1)?;
+    let text = concat(&pretty,b"\n")?;
+    let done = save(&target,&text)?;
+    if failed { return Some(1); }
+    Some(0)
+}
+
+fn run() -> Option<u8> uses fs,env,alloc,io {
+    let cmd = path_argument(1)?;
+    if equal(&cmd,b"identity") && last(13) { return identity(); }
+    if equal(&cmd,b"plain") && last(8) {
+        let meta = compact(2)?;
+        let doc = records(3)?;
+        let names = read_argument(4,16777216)?;
+        let codes = records(5)?;
+        let jobs = argument(6,4294967295)?;
+        let dest = path_argument(7)?;
+        let files = ordered_paths(&names)?;
+        let g = groups(&doc)?;
+        let report = ordinary(&meta,&doc,&g)?;
+        let complete = check_parts(&doc,&g,&files,&codes,jobs)?;
+        if !complete { return Some(1); }
+        let done = save(&dest,&report)?;
+        return Some(0);
+    }
+    if equal(&cmd,b"select") && last(4) {
+        let doc = records(2)?;
+        let id = argument(3,31)?;
+        if id == 0 { return None; }
+        let text = selected(&doc,id as usize)?;
+        print_bytes(&text);
+        return Some(0);
+    }
+    if equal(&cmd,b"control") && last(8) {
+        let id = argument(2,31)?;
+        let only = compact(3)?;
+        let doc = records(4)?;
+        let codes = records(5)?;
+        let jobs = argument(6,4294967295)?;
+        let dest = path_argument(7)?;
+        return control(id as usize,&only,&doc,&codes,jobs,&dest);
+    }
+    if equal(&cmd,b"report") && last(7) {
+        let plain = compact(2)?;
+        let trials = records(3)?;
+        let n = argument(4,31)?;
+        let more = argument(5,u64::MAX)?;
+        let target = path_argument(6)?;
+        return publish(&plain,&trials,n,more,&target);
+    }
+    if equal(&cmd,b"harness") && last(3) {
+        let doc = records(2)?;
+        let file = harness(&doc)?;
+        print_bytes(&file);
+        return Some(0);
+    }
+    if equal(&cmd,b"plan") && last(2) {
+        let text = edits::plan(31)?;
+        print_bytes(&text);
+        return Some(0);
+    }
+    if equal(&cmd,b"patch") && last(4) {
+        let id = argument(2,31)?;
+        let text = read_argument(3,16777216)?;
+        let changed = edits::patch(id as usize,&text)?;
+        print_bytes(&changed);
+        return Some(0);
+    }
+    if equal(&cmd,b"seeds") && last(4) {
+        let first = signed(2)?;
+        let end = signed(3)?;
+        let done = seeds(first,end)?;
+        return Some(0);
+    }
+    if equal(&cmd,b"samples") && last(4) {
+        let list = read_argument(2,16777216)?;
+        let folder = path_argument(3)?;
+        let done = samples(&list,&folder)?;
+        return Some(0);
+    }
+    None
+}
+
+fn main() -> u8 uses fs,env,alloc,io {
+    match run() {
+        Some(code) => code,
+        None => { eprint_bytes(b"invalid goal search input or incomplete observer report\n"); 2 },
+    }
+}

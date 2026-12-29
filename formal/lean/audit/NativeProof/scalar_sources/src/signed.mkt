@@ -1,0 +1,140 @@
+use std::byte_writer::put;
+use std::byte_writer::writer;
+use std::byte_writer::decimal_bytes;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::json::field;
+use std::json::is_value;
+use std::json::item;
+use std::json::count;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+
+pub fn array(data: &[u8]) -> Option<Vec<u8>> {
+    let mut out = writer();
+    decimal_bytes(&mut out,&data,true);
+    let rendered = finish(out)?;
+    if rendered.len() < 2 { return None; }
+    Some(rendered)
+}
+
+pub fn digest(id: &[u8]) -> Option<Vec<u8>> {
+    let key = std::makoto_digest::key(&id)?;
+    let bytes = std::hex::decode(&key)?;
+    array(&bytes)
+}
+
+pub fn read(archive: &[u8], ob: usize, directory: &[u8]) -> Option<Certificate> {
+    if ob >= archive.len() { return None; }
+    let address = string(&archive,field(&archive,ob,b"evidence"))?;
+    let data = std::makoto_digest::load_v1(b"evidence",&directory,&address,1073741824)?;
+    if data.len() == 0 { return None; }
+    let d = std::json_text::compact(&data)?;
+    let selector = string(&d,field(&d,0,b"translation"))?;
+    let weight = is_value(&d,field(&d,0,b"weights"),b"[[1]]");
+    Some(Certificate { data:data, bounds:equal(&selector,b"bounds"), contextual:equal(&selector,b"contextual"), unit_weight:weight })
+}
+
+pub fn receipt(archive: &[u8], ob: usize, inventory: &[u8], row: usize,
+    source: usize, data: &[u8]) -> Option<Receipt>
+{
+    if source >= inventory.len() || count(&inventory,row)? != 2 { return None; }
+    let goal = string(&archive,field(&archive,ob,b"id"))?;
+    let label = string(&inventory,item(&inventory,row,0))?;
+    let statement = string(&inventory,item(&inventory,row,1))?;
+    let actual = string(&inventory,field(&inventory,source,b"statement"))?;
+    if !equal(&goal,&label) || !equal(&statement,&actual) { return None; }
+    let base = string(&archive,field(&archive,0,b"base"))?;
+    let hash = string(&archive,field(&archive,ob,b"goal"))?;
+    let name = std::json_string::encode_ascii(&goal)?;
+    Some(Receipt { source:source, name:name, statement:statement, base:digest(&base)?,
+        digest:digest(&hash)?, bytes:array(&data)? })
+}
+
+pub fn selected(archive: &[u8], inventory: &[u8], directory: &[u8], goal: &[u8]) -> Option<Receipt> {
+    let obligations = array_offsets(&archive,field(&archive,0,b"obligations"))?;
+    let rows = array_offsets(&inventory,field(&inventory,0,b"statements"))?;
+    if obligations.len() != rows.len() { return None; }
+    let mut found = rows.len();
+    for i in 0usize..obligations.len() {
+        if i >= obligations.len() { return None; }
+        let id = string(&archive,field(&archive,obligations[i],b"id"))?;
+        if equal(&id,&goal) {
+            if found != rows.len() { return None; }
+            found = i;
+        }
+    }
+    if found >= rows.len() || found >= obligations.len() { return None; }
+    let source = field(&inventory,0,b"selected");
+    let ob = obligations[found];
+    let certificate = read(&archive,ob,&directory)?;
+    if !certificate.bounds || !certificate.unit_weight { return None; }
+    receipt(&archive,ob,&inventory,rows[found],source,&certificate.data)
+}
+
+pub fn binders(d: &[u8], source: usize, names: &[Vec<u8>], carriers: &[Vec<u8>], count: u64)
+    -> Option<Vec<scalar::Binder>>
+{
+    if source >= d.len() { return None; }
+    let declarations = array_offsets(&d,field(&d,source,b"binders"))?;
+    let labels = array_offsets(&d,field(&d,source,b"names"))?;
+    let spellings = array_offsets(&d,field(&d,source,b"spellings"))?;
+    if names.len() != carriers.len() || names.len() != declarations.len()
+        || names.len() != labels.len() || names.len() != spellings.len()
+        || unsigned(&d,field(&d,source,b"premises"))? != count { return None; }
+    let mut out: Vec<scalar::Binder> = vec_new();
+    for i in 0usize..names.len() {
+        if i >= names.len() || i >= carriers.len() || i >= declarations.len()
+            || i >= labels.len() || i >= spellings.len() { return None; }
+        let p = declarations[i];
+        if std::json::count(&d,p)? != 2 { return None; }
+        let id = unsigned(&d,item(&d,p,0))?;
+        let carrier = string(&d,item(&d,p,1))?;
+        let name = string(&d,labels[i])?;
+        let spelling = string(&d,spellings[i])?;
+        if !equal(&carrier,&carriers[i]) || !equal(&name,&names[i]) || !equal(&name,&spelling) { return None; }
+        for j in 0usize..out.len() {
+            if j >= out.len() || out[j].id == id { return None; }
+        }
+        let room = vec_try_reserve(&mut out,1);
+        if !room { return None; }
+        vec_push(&mut out,scalar::Binder { id:id, name:name });
+    }
+    if out.len() != names.len() { return None; }
+    Some(out)
+}
+
+fn requested(cert: &Certificate, mode: &[u8], name: &[u8]) -> bool {
+    if equal(&mode,b"--targets") { return cert.bounds; }
+    if !cert.contextual { return false; }
+    if equal(&mode,b"--writer-targets") {
+        return std::bytes::starts_with(&name,b"encoder::write_")
+            && std::bytes::find(&name,b".postcondition.",0) < name.len();
+    }
+    equal(&mode,b"--closed-targets") && std::bytes::find(&name,b"::@example",0) < name.len()
+}
+
+pub fn targets(archive: &[u8], directory: &[u8], mode: &[u8]) -> Option<Vec<u8>> {
+    let obligations = array_offsets(&archive,field(&archive,0,b"obligations"))?;
+    let mut out = writer();
+    let mut first = true;
+    put(&mut out,b"[");
+    for i in 0usize..obligations.len() {
+        if i >= obligations.len() { return None; }
+        let ob = obligations[i];
+        let cert = read(&archive,ob,&directory)?;
+        let name = string(&archive,field(&archive,ob,b"id"))?;
+        if requested(&cert,&mode,&name) {
+            let quoted = std::json_string::encode_ascii(&name)?;
+            if !first { put(&mut out,b", "); }
+            put(&mut out,&quoted);
+            first = false;
+        }
+    }
+    put(&mut out,b"]");
+    let data = finish(out)?;
+    if data.len() < 2 { return None; }
+    Some(data)
+}

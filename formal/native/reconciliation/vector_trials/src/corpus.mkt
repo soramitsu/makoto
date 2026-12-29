@@ -1,0 +1,200 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::repeat;
+use std::little_endian::store32;
+use std::little_endian::store64;
+use std::little_endian::store_uint;
+use ledger::Reply;
+
+const MAX: u64 = u64::MAX;
+const MAINT: [u64;8] = [0,MAX,MAX-1,1,0,MAX,MAX,252];
+const PAY: [u64;8] = [1,MAX,MAX,0,MAX,MAX,MAX,251];
+
+fn invalid(which: usize) -> [u64;8] {
+    if which == 0 { return [255,0,1,0,0,0,0,0]; }
+    if which == 1 { return [0,MAX,MAX-1,1,0,MAX,MAX,0]; }
+    if which == 2 { return [1,MAX,MAX,0,MAX,MAX,MAX,0]; }
+    if which == 3 { return [1,1,1,0,0,0,1,11]; }
+    if which == 4 { return [1,1,1,0,1,2,1,11]; }
+    if which == 5 { return [1,1,1,0,1,1,2,11]; }
+    return [2,0,0,0,1,1,0,11];
+}
+
+struct Trial {
+    count: usize,
+    mismatch: usize,
+    opening: [u128;7],
+    field: usize,
+    index: usize,
+    invalid: usize,
+}
+
+fn trial(i: usize) -> Option<Trial> {
+    let mut t = Trial { count:769, mismatch:8, opening:[0u128;7], field:7,
+                        index:65536, invalid:0 };
+    if i < 15 {
+        let lengths = [0usize,1,7,8,255,256,257,511,512,513,767,768,769,1024,1279];
+        t.count = lengths[i];
+    } else if i < 39 {
+        let lengths = [255usize,256,513];
+        let group = (i-15)/8;
+        if group >= 3 { return None; }
+        t.count = lengths[group];
+        t.mismatch = (i-15)%8;
+    } else if i < 193 {
+        let positions = [0usize,1,2,3,4,5,6,7,255,256,257,504,505,506,507,508,509,510,511,512,767,768];
+        let j = (i-39)/7;
+        if j >= 22 { return None; }
+        t.index = positions[j];
+        t.invalid = (i-39)%7;
+    } else if i < 242 {
+        // Give the selected lane exactly n more successful additions.
+        let lengths = [0u128,7,255,256,257,511,512];
+        let increments = [1u64,MAX,MAX-1,1,1,MAX,MAX];
+        let j = (i-193)/7;
+        if j >= 7 { return None; }
+        t.field = j;
+        let n = lengths[(i-193)%7];
+        if n > 512 { return None; }
+        let spare = n*(increments[j] as u128);
+        let limit = if j == 0 || j == 4 { MAX as u128 } else { u128::MAX };
+        if spare > limit { return None; }
+        t.opening[j] = limit-spare;
+    } else if i < 244 {
+        t.count = 1280;
+        t.index = 294;
+        if i == 243 { t.invalid = 6; }
+    } else {
+        t.count = if i == 244 { 65536usize } else { 65535usize };
+    }
+    Some(t)
+}
+
+fn make_rows(t: &Trial) -> Option<Vec<u8>> uses alloc {
+    if t.count > 65536 { return None; }
+    let mut data = repeat(0,50*t.count)?;
+    let pay = [false,true,true,false,true,false,false,true];
+    for i in 0usize..t.count {
+        if i >= 65536 { return None; }
+        let row = if i == t.index { invalid(t.invalid) }
+                  else if t.field < 4 { MAINT }
+                  else if t.field < 7 || pay[i%8] { PAY }
+                  else { MAINT };
+        let offset = 50*i;
+        if offset+50 > data.len() || row[0] > 255 || row[7] > 255 { return None; }
+        data[offset] = row[0] as u8;
+        if offset+49 >= data.len() { return None; }
+        data[offset+49] = row[7] as u8;
+        for j in 1usize..7usize {
+            let saved = store64(&mut data,offset+1+8*(j-1),row[j]);
+            if !saved { return None; }
+        }
+    }
+    Some(data)
+}
+
+fn replay(rows: &[u8], start: &[u128;7], mismatch: bool) -> Option<Reply> {
+    let answer = ledger::run(&rows,&start,mismatch)?;
+    if answer.code == 7 {
+        if answer.accepted != 0 || answer.ledger != ledger::publish(&start)? { return None; }
+    } else {
+        let n = answer.accepted;
+        if n > 65535 || 50*n > rows.len() { return None; }
+        let accepted = ledger::run(&rows[0..50*n],&start,false)?;
+        if accepted.code != 0 || accepted.accepted != n || accepted.ledger != answer.ledger {
+            return None;
+        }
+    }
+    Some(answer)
+}
+
+fn record(out: &mut Writer, t: &Trial, rows: &[u8], answer: &Reply) -> Option<()> uses alloc {
+    if rows.len()%50 != 0 || rows.len() > 3276800 || t.mismatch > 8 || answer.accepted > 65535 {
+        return None;
+    }
+    let mut header = [0u8;120];
+    let a = store32(&mut header,0,(rows.len()/50) as u32);
+    let b = store32(&mut header,4,t.mismatch as u32);
+    if !a || !b { return None; }
+    for i in 0usize..7usize {
+        let written = store_uint(&mut header,8+16*i,16,t.opening[i]);
+        if !written { return None; }
+    }
+    let mut reply = [0u8;8];
+    let c = store32(&mut reply,0,answer.accepted as u32);
+    let d = store32(&mut reply,4,answer.code);
+    if !c || !d { return None; }
+    put(&mut out,b"\n");
+    put(&mut out,&header);
+    put(&mut out,&rows);
+    put(&mut out,&reply);
+    put(&mut out,&answer.ledger);
+    Some(())
+}
+
+// Preserve each full original case in extended mode. Add a one-row
+// witness for each failure code in both Sail modes.
+fn select(out: &mut Writer, seen: &mut [bool;8], t: &Trial, rows: &[u8],
+          answer: &Reply, i: usize, extended: bool) -> Option<()> uses alloc {
+    let n = t.count;
+    let code = answer.code as usize;
+    if code > 7 { return None; }
+    let short = if t.mismatch < 8 { t.mismatch == 7 && n == 255 }
+                else { (n == 769 || n == 1280) && answer.accepted == 0 &&
+                       code > 0 && code <= 6 && !seen[code] };
+    if short {
+        if rows.len() < 50 { return None; }
+        seen[code] = true;
+        let early = replay(&rows[0..50],&t.opening,t.mismatch < 8)?;
+        if early.code != answer.code { return None; }
+        put(&mut out,b"error-");
+        number(&mut out,code as u64);
+        record(&mut out,&t,&rows[0..50],&early)?;
+    }
+    if t.mismatch == 8 && n == 0 { put(&mut out,b"empty"); }
+    else if t.mismatch == 8 && n == 256 { put(&mut out,b"group"); }
+    else if t.mismatch == 8 && n == 257 { put(&mut out,b"suffix"); }
+    else if n == 769 && answer.accepted == 257 && code == 5 && t.opening[1] > 0 {
+        put(&mut out,b"overflow-after-group");
+    } else if n == 1280 && answer.accepted == 294 && code == 1 {
+        if rows.len() < 50*513 { return None; }
+        let mut transitions = 0usize;
+        for k in 256usize..512usize {
+            if rows[50*k] != rows[50*(k+1)] {
+                if transitions >= 256 { return None; }
+                transitions += 1;
+            }
+        }
+        if transitions < 96 { return None; }
+        put(&mut out,b"mixed-after-group");
+    } else if extended {
+        put(&mut out,b"corpus-");
+        number(&mut out,i as u64);
+    } else { return Some(()); }
+    record(&mut out,&t,&rows,&answer)
+}
+
+pub fn cases(mode: u8) -> Option<Vec<u8>> {
+    if mode >= 3 { return None; }
+    let mut out = writer();
+    let mut short = [false;8];
+    let mut all = [false;8];
+    for i in 0usize..246usize {
+        let t = trial(i)?;
+        let rows = make_rows(&t)?;
+        let answer = replay(&rows,&t.opening,t.mismatch < 8)?;
+        if answer.code > 7 { return None; }
+        all[answer.code as usize] = true;
+        if mode == 0 { record(&mut out,&t,&rows,&answer)?; }
+        else { select(&mut out,&mut short,&t,&rows,&answer,i,mode == 2)?; }
+    }
+    for code in 0usize..8usize {
+        if !all[code] || (mode > 0 && code != 0 && !short[code]) { return None; }
+    }
+    let data = finish(out)?;
+    if data.len() == 0 { return None; }
+    Some(data)
+}

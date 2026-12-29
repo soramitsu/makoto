@@ -1,0 +1,138 @@
+use std::bytes::equal;
+use std::bytes::ends_with;
+use std::decimal::canonical_u64;
+use std::fixed_width::bounds;
+use std::fixed_width::convert;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json_value::string;
+use std::json_value::boolean;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::signed_decimal::parse_integer;
+use std::signed_decimal::format_integer;
+
+fn width(ty: &[u8]) -> Option<u32> {
+    if equal(&ty,b"Usize") { return Some(64); }
+    if ty.len() < 2 || (ty[0] != 73 && ty[0] != 85) { return None; }
+    let bits = canonical_u64(&ty[1..ty.len()])?;
+    if bits == 8 || bits == 16 || bits == 32 || bits == 64 || bits == 128 {
+        return Some(bits as u32);
+    }
+    None
+}
+
+fn narrow(n: BigInt, bits: u32, signed: bool, wrapping: bool) -> Answer {
+    match convert(n,bits,signed,wrapping) {
+        Some(x) => Answer::Integer(x),
+        None => Answer::Overflow,
+    }
+}
+
+pub fn arithmetic(op: &[u8], ty: &[u8], a: BigInt, b: BigInt, wrapping: bool) -> Option<Answer> {
+    if ty.len() < 2 { return None; }
+    let bits = width(&ty)?;
+    let signed = ty[0] == 73;
+    if equal(&op,b"cast") { return Some(narrow(a,bits,signed,wrapping)); }
+    if equal(&op,b"const") { return Some(Answer::Integer(a)); }
+    if equal(&op,b"neg") {
+        if !signed { return None; }
+        return Some(narrow(-a,bits,signed,false));
+    }
+    if equal(&op,b"bitnot") { return Some(narrow(-1-a,bits,signed,true)); }
+    if equal(&op,b"shl") || equal(&op,b"shlwrap") || equal(&op,b"shr") {
+        if b < 0 || b >= bits as BigInt { return Some(Answer::Shift); }
+        if b > 127 { return None; }
+        let count = b as u32;
+        if equal(&op,b"shr") { return Some(Answer::Integer(a >> count)); }
+        return Some(narrow(a << count,bits,signed,equal(&op,b"shlwrap")));
+    }
+    if equal(&op,b"div") || equal(&op,b"rem") {
+        let range = bounds(bits,signed)?;
+        if b == 0 || (signed && a == range[0] && b == -1) { return Some(Answer::Division); }
+        let q = a/b;
+        if equal(&op,b"div") { return Some(Answer::Integer(q)); }
+        return Some(Answer::Integer(a-q*b));
+    }
+    if equal(&op,b"eq") { return Some(Answer::Truth(a == b)); }
+    if equal(&op,b"ne") { return Some(Answer::Truth(a != b)); }
+    if equal(&op,b"le") { return Some(Answer::Truth(a <= b)); }
+    if equal(&op,b"lt") { return Some(Answer::Truth(a < b)); }
+    if equal(&op,b"ge") { return Some(Answer::Truth(a >= b)); }
+    if equal(&op,b"gt") { return Some(Answer::Truth(a > b)); }
+    let value = if equal(&op,b"add") || equal(&op,b"addwrap") { a+b }
+        else if equal(&op,b"sub") || equal(&op,b"subwrap") { a-b }
+        else if equal(&op,b"mul") || equal(&op,b"mulwrap") { a*b }
+        else if equal(&op,b"bitand") { a & b }
+        else if equal(&op,b"bitor") { a | b }
+        else if equal(&op,b"bitxor") { a ^ b }
+        else { return None; };
+    Some(narrow(value,bits,signed,ends_with(&op,b"wrap")))
+}
+
+fn argument(doc: &[u8], pos: usize) -> Option<BigInt> uses alloc {
+    let v = array_offsets(&doc,pos)?;
+    if v.len() != 3 || !is_value(&doc,v[0],b"2") { return None; }
+    let text = string(&doc,v[1])?;
+    parse_integer(&text)
+}
+
+fn matches(want: Answer, ty: &[u8], site: u64, doc: &[u8], pos: usize, kind: &[u8])
+    -> Option<bool> uses alloc {
+    let returned = equal(&kind,b"return");
+    match want {
+        Answer::Overflow => Some(equal(&kind,b"overflow") && unsigned(&doc,pos)? == site),
+        Answer::Shift => Some(equal(&kind,b"shift") && unsigned(&doc,pos)? == site),
+        Answer::Division => Some(equal(&kind,b"div_zero") && unsigned(&doc,pos)? == site),
+        Answer::Truth(flag) => {
+            if !returned { return Some(false); }
+            let a = array_offsets(&doc,pos)?;
+            Some(a.len() == 2 && is_value(&doc,a[0],b"1") && boolean(&doc,a[1])? == flag)
+        },
+        Answer::Integer(n) => {
+            if !returned { return Some(false); }
+            let a = array_offsets(&doc,pos)?;
+            if a.len() != 3 || !is_value(&doc,a[0],b"2") { return Some(false); }
+            let value = string(&doc,a[1])?;
+            let tag = string(&doc,a[2])?;
+            let text = format_integer(n)?;
+            Some(equal(&text,&value) && equal(&tag,&ty))
+        },
+    }
+}
+
+pub fn agrees(op: &[u8], core: &[u8], function: usize, doc: &[u8], row: &[usize], kind: &[u8])
+    -> Option<bool> {
+    if row.len() != 5 { return None; }
+    let args = array_offsets(&doc,row[0])?;
+    let stmt = item(&core,field(&core,function,b"body"),0);
+    let site = unsigned(&core,field(&core,stmt,b"site"))?;
+    let forms = field(&core,stmt,b"kind");
+    if equal(&op,b"const") {
+        if args.len() != 0 { return None; }
+        let ty = string(&core,field(&core,field(&core,function,b"ret"),b"Int"))?;
+        let value = field(&core,field(&core,forms,b"Return"),b"value");
+        let int_val = field(&core,field(&core,value,b"Const"),b"Int");
+        let text = string(&core,field(&core,int_val,b"value"))?;
+        let n = parse_integer(&text)?;
+        return matches(Answer::Integer(n),&ty,site,&doc,row[2],&kind);
+    }
+    if args.len() == 0 { return None; }
+    let a = argument(&doc,args[0])?;
+    if equal(&op,b"cast") {
+        if args.len() != 1 { return None; }
+        let rv = field(&core,field(&core,forms,b"Let"),b"rv");
+        let cast = field(&core,rv,b"Cast");
+        let target = string(&core,field(&core,cast,b"to"))?;
+        let wrapping = boolean(&core,field(&core,cast,b"wrapping"))?;
+        let want = arithmetic(&op,&target,a,0,wrapping)?;
+        return matches(want,&target,site,&doc,row[2],&kind);
+    }
+    let ty = string(&doc,item(&doc,args[0],2))?;
+    let unary = equal(&op,b"neg") || equal(&op,b"bitnot");
+    if (unary && args.len() != 1) || (!unary && args.len() != 2) { return None; }
+    let b = if args.len() == 2 { argument(&doc,args[1])? } else { 0BigInt };
+    let answer = arithmetic(&op,&ty,a,b,false)?;
+    matches(answer,&ty,site,&doc,row[2],&kind)
+}

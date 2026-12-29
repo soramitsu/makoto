@@ -72,10 +72,12 @@ fixture=../niue-payments/niue-makoto/money/reconciliation
 python3.12 -OB "$bench/room.py" --checkout "$fixture" room-package
 python3.12 -OB "$bench/run.py" room-package --tools "$TOOLS" \
   --thread-cpu --samples 120 --mutations --archive room-run
-python3.12 -OB "$audit/room_run.py" --archive room-run --tools "$TOOLS" \
+python3.12 -OB "$audit/carry_run.py" --variant room --archive room-run --tools "$TOOLS" \
   --base batch-run --payment pay-run --output replay.json
-python3.12 -OB "$audit/room_tests.py" --archive room-run --tools "$TOOLS" \
+python3.12 -OB "$audit/room_archive.py" --controls --archive room-run --tools "$TOOLS" \
   --base batch-run --payment pay-run --output projection-controls.json
+python3.12 -OB "$audit/room_archive.py" --inputs --archive room-run --tools "$TOOLS" \
+  --base batch-run --carry carry-run --payment pay-run
 python3.12 -OB "$audit/room_verify.py" --archive room-run --tools "$TOOLS" \
   --base batch-run --carry carry-run --payment pay-run \
   --lean-bin "$LEAN_BIN" --output room-proof
@@ -152,7 +154,7 @@ The offline reader checks all 240 trials and rejects duplicate data.
 ```sh
 python3.12 -OB "$bench/room_chain.py" room-run --out chain
 python3.12 -OB "$bench/room_chain.py" room-run --replay chain --require-faster
-python3.12 -OB "$audit/chain_tests.py" room-run chain
+python3.12 -OB "$audit/room_archive.py" --archive room-run --chain chain
 ```
 
 ### Workloads with each slice reset
@@ -193,12 +195,12 @@ Both specialized Rust controls also matched 9,437,184 original validation
 decisions and passed all 17,867,493 regression checks. A deliberately
 altered reference failed the preflight in each case.
 
-The [projection controls](../../../../formal/native/reconciliation/room_tests.py)
+The [projection controls](../../../../formal/native/reconciliation/archive_mutations/src/main.mkt)
 rejected 21 changes to the guard, carry, remaining count, contract,
 receipts, generated code and reference implementations. These checks
 complement the native verifier and the independent machine audit.
 All 38 changed Makoto programs were rejected. A further [seven archive
-changes](../../../../formal/native/reconciliation/input_tests.py) were
+changes](../../../../formal/native/reconciliation/archive_mutations/src/bindings.mkt) were
 detected even with updated manifest hashes. These include changed
 evidence bytes and incorrectly assigned evidence.
 

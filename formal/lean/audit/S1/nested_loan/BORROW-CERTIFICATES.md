@@ -23,17 +23,19 @@ audit. Set `bundle` to the published directory containing `s1/nested`,
 
 ```sh
 here=formal/lean/audit/S1/nested_loan
-python3.12 -OB "$here/borrow_certificate.py" --bundle "$bundle"
+bash "$here/borrow_certificate.sh" --bundle "$bundle"
 ```
 
-This default check runs offline using Python 3.12 and this source checkout.
+This default check runs offline. Build Kamotsu from this checkout. The
+[native reader](../../../../native/s1_borrow/README.md) checks the archived
+bytes and reconstructs the proof requests. The adapter uses Bash and jq.
 The [Makoto renderer](observer/src/certificates.mkt) receives the observed
 Core, raw certificate bytes, statements and host calls. It emits the
 kernel and four witness groups, the exact signed rows, six pairs of Core
 and receipt modules and the audit of 393 conclusions. It checks the raw
 certificate bytes against their decoded fields before emitting the
 receipt proofs. Set `KAMOTSU` to a matching build from this checkout or
-`S1_LOAN_OBSERVER` to a prebuilt `s1_loans` binary. The Python host calls
+`S1_LOAN_OBSERVER` to a prebuilt `s1_loans` binary. The adapter calls
 the independent Core declaration and projected hypothesis printers.
 
 The [Makoto observer](observer/src/observations.mkt) computes release
@@ -43,14 +45,14 @@ It reconstructs each certificate from the recorded goal, selector and
 weights. It checks binder order, the original hypotheses, direct lowering
 graphs and matrix dimensions. The independent receipt, field-slice and
 signed-matrix readers still check the original declarations, prepared
-goals and host calls. The host runs the compiler and trace harness,
-decodes TOML and gzip, and submits all six re-tagged witnesses to the
-independent verifier during a new production run.
+goals and host calls. The Makoto readers decode TOML and gzip.
+The adapter runs the compiler and trace harness and submits all six
+re-tagged witnesses to the independent verifier during a new production run.
 
 The [Makoto replay planner](observer/src/replay.mkt) follows the reviewed
 Lean imports, preserves first-visit order, and checks each log for missing,
-repeated or premature module checks. For a fresh replay it computes ready
-batches with `std::graph::batches`. The host writes each source once and
+repeated or premature module checks. For a fresh replay `s1_package`
+schedules ready batches and writes every source once. The adapter
 runs Lean and `leanchecker` on a complete batch before starting the next.
 Run `sh "$here/observer/check.sh" "$bundle"` on a bundle with
 `borrow-indices.json` to exercise import, scheduling and log mutations.
@@ -68,7 +70,7 @@ the tool path. This uses a fresh proof directory. Each worker uses one
 Lean thread.
 
 ```sh
-python3.12 -OB "$here/borrow_certificate.py" --bundle "$bundle" --replay --jobs 2
+bash "$here/borrow_certificate.sh" --bundle "$bundle" --replay --jobs 2
 ```
 
 For a complete production qualification, set `tool` to the frozen
@@ -80,7 +82,7 @@ output path and the same source checkout and Lean installation.
 
 ```sh
 tmp="$(mktemp -d)"
-python3.12 -OB "$here/borrow_certificate.py" --bundle "$bundle" \
+bash "$here/borrow_certificate.sh" --bundle "$bundle" \
   --kamotsu "$tool" --harness "$observer" --jobs 2 --save "$tmp/certificate" \
   --save-tags "$tmp/certificate-tags"
 ```
@@ -166,7 +168,7 @@ the witness payload. This covers 28,782 bytes including the domain
 frames. The resulting lowercase hexadecimal string must equal the
 Ofuda label with its `sha256:` prefix.
 
-The [host](borrow_certificate.py) passes the exact bytes in Ofuda order
+The [proof generator](../../../../native/s1_borrow/src/render.mkt) passes the exact bytes in Ofuda order
 to the Makoto observer. It recomputes every domain-separated hash and
 emits twelve groups of eight proofs, the catalogue and its audit. Use a
 Kamotsu built from this checkout, or set `S1_LOAN_OBSERVER` to the absolute
@@ -189,7 +191,7 @@ also replays the underlying proof modules.
 
 ```sh
 tmp="$(mktemp -d)"
-python3.12 -OB "$here/borrow_certificate.py" --bundle "$bundle" \
+bash "$here/borrow_certificate.sh" --bundle "$bundle" \
   --save-tags "$tmp/certificate-tags" --jobs 2
 ```
 

@@ -1,0 +1,247 @@
+mod plan;
+use std::lean_tokens::module_path;
+use plan::schedule;
+use std::byte_fields::line;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::file_args::read_argument;
+use std::file_args::path_argument;
+use std::json_members::add;
+use std::json_members::object;
+use std::json_object::Index;
+use std::json_object::index;
+use std::json_text::compact;
+use std::json_value::string;
+use std::json_lines::strings;
+use std::sha256::hex;
+
+fn join(dir: &[u8], file: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match std::path::join(&dir,&file) { Ok(p) => Some(p), Err(_) => None, }
+}
+
+fn read(dir: &[u8], file: &[u8]) -> Option<Vec<u8>> uses fs, alloc {
+    let path = join(&dir,&file)?;
+    match std::file_snapshot::read(&path,67108864) { Ok(bytes) => Some(bytes), Err(_) => None, }
+}
+
+fn stage(tree: &[u8], name: &[u8], source: &[u8]) -> Option<()> uses fs, alloc {
+    let file = module_path(&name)?;
+    let at = std::source_text::find_last(&file,b"/");
+    if at < file.len() {
+        let dir = join(&tree,&file[0..at])?;
+        match std::fs::create_dir_all(&dir) { Ok(_) => {}, Err(_) => { return None; }, }
+    }
+    let path = join(&tree,&file)?;
+    match std::fs::write_new(&path,&source) { Ok(_) => Some(()), Err(_) => None, }
+}
+
+fn prepare(doc: &[u8], modules: &Index, tree: &[u8], incremental: bool) -> Option<Vec<u8>> uses fs, alloc {
+    let layers = if incremental { plan::incremental(&doc,&modules)? } else { schedule(&doc,&modules)? };
+    for i in 0usize..modules.keys.len() {
+        let a = modules.keys[i].start;
+        let b = modules.keys[i].end;
+        if a >= b || b > modules.names.len() { return None; }
+        let source = string(&doc,modules.keys[i].value)?;
+        stage(&tree,&modules.names[a..b],&source)?;
+    }
+    Some(layers)
+}
+
+fn digests(doc: &[u8], members: &Index) -> Option<Vec<u8>> uses alloc {
+    let mut fields: Vec<u8> = vec_new();
+    for i in 0usize..members.keys.len() {
+        let a = members.keys[i].start;
+        let b = members.keys[i].end;
+        if a >= b || b > members.names.len() { return None; }
+        let data = string(&doc,members.keys[i].value)?;
+        let hash = hex(&data);
+        add(&mut fields,&members.names[a..b],&hash,true)?;
+    }
+    object(&fields)
+}
+
+// Mixed and structured reports contain several distinct versions of
+// generated modules. Only one table can be imported into a Lean tree.
+fn parent(doc: &[u8], tree: &[u8], table: &[u8]) -> Option<Vec<u8>> uses fs, alloc {
+    module_path(&table)?;
+    if equal(&table,b"shared") { return None; }
+    let modules = index(&doc,std::json::field(&doc,0,b"sources"))?;
+    let prefix = concat(&table,b"/")?;
+    let mut found = false;
+    let mut fields: Vec<u8> = vec_new();
+    for i in 0usize..modules.keys.len() {
+        if i >= modules.keys.len() { return None; }
+        let a = modules.keys[i].start;
+        let b = modules.keys[i].end;
+        if a >= b || b > modules.names.len() { return None; }
+        let local = starts_with(&modules.names[a..b],&prefix);
+        if !local && !starts_with(&modules.names[a..b],b"shared/") { continue; }
+        found = found || local;
+        let owner = if local { copy(&table)? } else { copy(b"shared")? };
+        let dir = join(&tree,&owner)?;
+        if owner.len() >= b-a { return None; }
+        let start = a + owner.len() + 1;
+        if start >= b || b > modules.names.len() { return None; }
+        let file = module_path(&modules.names[start..b])?;
+        let data = read(&dir,&file)?;
+        let pin = string(&doc,modules.keys[i].value)?;
+        let actual = hex(&data);
+        if !equal(&pin,&actual) || !std::utf8::valid(&data) { return None; }
+        add(&mut fields,&modules.names[start..b],&data,true)?;
+    }
+    if !found { return None; }
+    let sources = object(&fields)?;
+    // Also reject a shared name shadowed by the selected table.
+    index(&sources,0)?;
+    Some(sources)
+}
+
+fn audit(logs: &[u8]) -> Option<Vec<u8>> uses alloc, fs {
+    let data = read(&logs,b"audit")?;
+    let s = line(&data,0)?;
+    if s.next != data.len() || !starts_with(&data[s.start..s.end],b"Audited ") { return None; }
+    strings(&data)
+}
+
+fn transfer(logs: &[u8], tree: &[u8]) -> Option<Vec<u8>> uses fs, alloc {
+    let raw = read(&logs,b"transfer")?;
+    let doc = compact(&raw)?;
+    if equal(&doc,b"null") { return Some(doc); }
+    let vm = read(&tree,b"DataPackageFilesVM.lean")?;
+    let hash = hex(&vm);
+    let observed = read(&logs,b"transfer-run")?;
+    let rows = strings(&observed)?;
+    if !equal(&rows,b"[\"transfer 10 20 8 8\"]") { return None; }
+    if doc.len() < 3 || doc[0] != 123 || doc[doc.len()-1] != 125 { return None; }
+    let mut members = copy(&doc[1..doc.len()-1])?;
+    add(&mut members,b"vm",&hash,true)?;
+    add(&mut members,b"observed",&rows,false)?;
+    object(&members)
+}
+
+fn optional_inputs(fields: &mut Vec<u8>, logs: &[u8], tree: &[u8]) -> Option<()> uses fs, alloc {
+    let octet = read(&logs,b"octet")?;
+    let binding = compact(&octet)?;
+    add(&mut fields,b"octet",&binding,false)?;
+    let escape = read(&logs,b"escape")?;
+    if escape.len() == 0 {
+        add(&mut fields,b"escape",b"null",false)?;
+    } else {
+        let s = line(&escape,0)?;
+        if s.next != escape.len() { return None; }
+        let _key = std::makoto_digest::key(&escape[s.start..s.end])?;
+        add(&mut fields,b"escape",&escape[s.start..s.end],true)?;
+    }
+    let observed = transfer(&logs,&tree)?;
+    add(&mut fields,b"transfer",&observed,false)?;
+    Some(())
+}
+
+fn report(doc: &[u8], modules: &Index, tree: &[u8], logs: &[u8], prefix: &[u8], incremental: bool)
+    -> Option<Vec<u8>> uses fs, alloc
+{
+    if incremental { plan::incremental(&doc,&modules)?; } else { schedule(&doc,&modules)?; }
+    let mut hashes: Vec<u8> = vec_new();
+    let mut replay: Vec<u8> = vec_new();
+    for i in 0usize..modules.keys.len() {
+        let a = modules.keys[i].start;
+        let b = modules.keys[i].end;
+        if a >= b || b > modules.names.len() { return None; }
+        let file = module_path(&modules.names[a..b])?;
+        let expected = string(&doc,modules.keys[i].value)?;
+        let actual = read(&tree,&file)?;
+        if !equal(&expected,&actual) { return None; }
+        let digest = hex(&actual);
+        add(&mut hashes,&modules.names[a..b],&digest,true)?;
+        if !starts_with(&modules.names[a..b],&prefix) { continue; }
+        let log = concat(&modules.names[a..b],b".log")?;
+        let text = read(&logs,&log)?;
+        let rows = strings(&text)?;
+        add(&mut replay,&modules.names[a..b],&rows,false)?;
+    }
+    let inputs = object(&hashes)?;
+    let checked = object(&replay)?;
+    if incremental { return Some(checked); }
+    let results = audit(&logs)?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"inputs",&inputs,false)?;
+    add(&mut fields,b"replay",&checked,false)?;
+    add(&mut fields,b"audit",&results,false)?;
+    if prefix.len() == 0 { optional_inputs(&mut fields,&logs,&tree)?; }
+    let output = object(&fields)?;
+    let pretty = std::json_text::indented(&output,2)?;
+    concat(&pretty,b"\n")
+}
+
+fn run() -> Option<Vec<u8>> uses fs, env, alloc {
+    let mut unused = [0u8;1];
+    let mode = path_argument(1)?;
+    let raw = read_argument(2,67108864)?;
+    if equal(&mode,b"imports") {
+        let extra = os_arg(3,&mut unused);
+        if extra != -2 { return None; }
+        return plan::dependencies(&raw);
+    }
+    if equal(&mode,b"collect") || equal(&mode,b"layers") {
+        let extra = os_arg(5,&mut unused);
+        if extra != -2 { return None; }
+        let s1 = path_argument(3)?;
+        let tree = path_argument(4)?;
+        return plan::collect(&s1,&tree,&raw,equal(&mode,b"layers"));
+    }
+    let doc = compact(&raw)?;
+    if equal(&mode,b"encode") {
+        let extra = os_arg(3,&mut unused);
+        if extra != -2 { return None; }
+        let sorted = std::json_order::sorted_ascii(&doc)?;
+        let pretty = std::json_text::indented(&sorted,2)?;
+        return concat(&pretty,b"\n");
+    }
+    let modules = index(&doc,0)?;
+    if equal(&mode,b"digests") {
+        let extra = os_arg(3,&mut unused);
+        if extra != -2 { return None; }
+        return digests(&doc,&modules);
+    }
+    if equal(&mode,b"affected") || equal(&mode,b"postorder") || equal(&mode,b"closure") {
+        let extra = os_arg(4,&mut unused);
+        if extra != -2 { return None; }
+        let changed = read_argument(3,67108864)?;
+        if equal(&mode,b"closure") { return plan::closure(&doc,&modules,&changed); }
+        if equal(&mode,b"postorder") { return plan::postorder(&doc,&modules,&changed); }
+        return plan::affected(&doc,&modules,&changed);
+    }
+    let tree = path_argument(3)?;
+    if equal(&mode,b"parent") {
+        let extra = os_arg(5,&mut unused);
+        if extra != -2 { return None; }
+        let table = path_argument(4)?;
+        return parent(&doc,&tree,&table);
+    }
+    if equal(&mode,b"stage") || equal(&mode,b"incremental") {
+        let extra = os_arg(4,&mut unused);
+        if extra != -2 { return None; }
+        return prepare(&doc,&modules,&tree,equal(&mode,b"incremental"));
+    }
+    if equal(&mode,b"audit") {
+        let extra = os_arg(6,&mut unused);
+        if extra != -2 { return None; }
+        let logs = path_argument(4)?;
+        let prefix = path_argument(5)?;
+        return report(&doc,&modules,&tree,&logs,&prefix,false);
+    }
+    let extra = os_arg(5,&mut unused);
+    let incremental = equal(&mode,b"transcript");
+    if extra != -2 || (!equal(&mode,b"report") && !incremental) { return None; }
+    let logs = path_argument(4)?;
+    report(&doc,&modules,&tree,&logs,b"",incremental)
+}
+
+fn main() -> u8 uses alloc, io, env, fs {
+    match run() {
+        Some(bytes) => { print_bytes(&bytes); 0 },
+        None => { eprint_bytes(b"Invalid package dependency, changed module, log or VM result\n"); 1 },
+    }
+}

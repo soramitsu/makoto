@@ -46,7 +46,7 @@ fn named(doc: &[u8], expr: usize, op: &[u8]) -> bool {
     is_value(&doc,item(&doc,expr,0),&op)
 }
 
-fn tagged(domain: &[u8], raw: &[u8]) -> Option<Vec<u8>> uses alloc {
+pub fn tagged(domain: &[u8], raw: &[u8]) -> Option<Vec<u8>> {
     let mut out = writer();
     put(&mut out,b"makoto.");
     put(&mut out,&domain);
@@ -56,7 +56,9 @@ fn tagged(domain: &[u8], raw: &[u8]) -> Option<Vec<u8>> uses alloc {
     let digest = hex(&framed);
     put(&mut out,b"sha256:");
     put(&mut out,&digest);
-    finish(out)
+    let key = finish(out)?;
+    if key.len() != 71 { return None; }
+    Some(key)
 }
 
 // Resolve facts through positive conjunctions only. Preserve their
@@ -132,8 +134,18 @@ fn root(doc: &[u8], expr: usize) -> Option<Selector> uses alloc {
     Some(Selector { root: id as usize, pos: p, labels: finish(labels)? })
 }
 
+// The denied direct receipts retain the same length argument. They
+// stop at refusal and have no positive rewrite or source theorem.
+fn positive(template: &[u8], key: &[u8], data: &[u8], direct: bool) -> Option<Vec<u8>> uses alloc {
+    if direct {
+        if find(&template,&key,0) != template.len() { return None; }
+        return std::bytes::copy(&template);
+    }
+    replace_unique(&template,&key,&data)
+}
+
 fn length(doc: &[u8], expr: usize, selector: &Selector, facts: &[Fact],
-          alias: bool, template: &[u8]) -> Option<Vec<u8>> uses alloc
+          alias: bool, template: &[u8], direct: bool) -> Option<Vec<u8>> uses alloc
 {
     let p = selector.pos;
     let last = end(&doc,p);
@@ -169,11 +181,11 @@ fn length(doc: &[u8], expr: usize, selector: &Selector, facts: &[Fact],
     let id = digits(selector.root)?;
     let a = replace_unique(&template,b"@root@",&id)?;
     let b = replace_unique(&a,b"@via@",&via_list)?;
-    let c = replace_unique(&b,b"@rewrite@",&rewrite)?;
+    let c = positive(&b,b"@rewrite@",&rewrite,direct)?;
     let d = replace_unique(&c,b"@names@",&selector.labels)?;
     let e = replace_all(&d,b"@width@",&width)?;
-    if alias { return replace_unique(&e,b"@route@",b"congruence"); }
-    replace_unique(&e,b"@route@",b"bounds")
+    if alias { return positive(&e,b"@route@",b"congruence",direct); }
+    positive(&e,b"@route@",b"bounds",direct)
 }
 
 fn syntax(doc: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc {
@@ -182,24 +194,25 @@ fn syntax(doc: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc {
     tree(&doc[pos..stop])
 }
 
-fn cap(doc: &[u8], expr: usize, template: &[u8]) -> Option<Vec<u8>> uses alloc {
+fn cap(doc: &[u8], expr: usize, template: &[u8], direct: bool) -> Option<Vec<u8>> uses alloc {
     let bound = item(&doc,expr,1);
     if !named(&doc,bound,b"\"int\"") || count(&doc,expr)? != 3 { return None; }
     let high = string(&doc,item(&doc,bound,1))?;
     let bounded = canonical_u64(&high)?;
     let a = replace_all(&template,b"@high@",&high)?;
     if named(&doc,expr,b"\"lt\"") {
-        let b = replace_unique(&a,b"@op@",b"<")?;
+        let b = positive(&a,b"@op@",b"<",direct)?;
         let c = replace_unique(&b,b"@strict@",b"true")?;
-        return replace_unique(&c,b"@cast@",b"Int.ofNat_lt.mpr");
+        return positive(&c,b"@cast@",b"Int.ofNat_lt.mpr",direct);
     }
     if !named(&doc,expr,b"\"le\"") { return None; }
-    let b = replace_unique(&a,b"@op@",b"\xe2\x89\xa4")?;
+    let b = positive(&a,b"@op@",b"\xe2\x89\xa4",direct)?;
     let c = replace_unique(&b,b"@strict@",b"false")?;
-    replace_unique(&c,b"@cast@",b"Int.ofNat_le.mpr")
+    positive(&c,b"@cast@",b"Int.ofNat_le.mpr",direct)
 }
 
-fn proof_text(doc: &[u8], g: usize, template: &[u8], alias: bool) -> Option<Vec<u8>> uses alloc {
+pub fn proof_text(doc: &[u8], g: usize, template: &[u8], alias: bool, direct: bool) -> Option<Vec<u8>> {
+    if g >= doc.len() || template.len() == 0 { return None; }
     let binders = array_offsets(&doc,field(&doc,g,b"binders"))?;
     let hyps = array_offsets(&doc,field(&doc,g,b"hyps"))?;
     let claim = field(&doc,g,b"claim");
@@ -247,20 +260,21 @@ fn proof_text(doc: &[u8], g: usize, template: &[u8], alias: bool) -> Option<Vec<
     let introductions = finish(intro)?;
     let conclusion = syntax(&doc,claim)?;
     let statement = string(&doc,field(&doc,g,b"statement"))?;
-    let a = length(&doc,expr,&selector,&facts,alias,&template)?;
-    let b = cap(&doc,claim,&a)?;
+    let a = length(&doc,expr,&selector,&facts,alias,&template,direct)?;
+    let b = cap(&doc,claim,&a,direct)?;
     let c = replace_all(&b,b"@name@",&quoted)?;
     let d = replace_all(&c,b"@label@",&key)?;
     let e = replace_unique(&d,b"@binders@",&names)?;
     let f = replace_unique(&e,b"@hyps@",&terms)?;
     let h = replace_unique(&f,b"@claim@",&conclusion)?;
-    let j = replace_unique(&h,b"@intro@",&introductions)?;
-    replace_unique(&j,b"@statement@",&statement)
+    let j = positive(&h,b"@intro@",&introductions,direct)?;
+    positive(&j,b"@statement@",&statement,direct)
 }
 
-fn receipt(doc: &[u8], goal: usize, manifest: &[u8], entry: usize, folder: &[u8])
-    -> Option<bool> uses alloc, fs
+pub fn evidence(doc: &[u8], goal: usize, manifest: &[u8], entry: usize, folder: &[u8])
+    -> Option<Vec<u8>>
 {
+    if goal >= doc.len() || entry >= manifest.len() { return None; }
     let id = string(&doc,field(&doc,goal,b"id"))?;
     let expected = string(&manifest,field(&manifest,entry,b"id"))?;
     let claim = string(&doc,field(&doc,goal,b"digest"))?;
@@ -282,6 +296,28 @@ fn receipt(doc: &[u8], goal: usize, manifest: &[u8], entry: usize, folder: &[u8]
     };
     let digest = tagged(b"evidence",&contents)?;
     if !equal(&digest,&key) { return None; }
+    Some(contents)
+}
+
+pub fn arguments(doc: &[u8], g: usize) -> Option<Vec<u8>> {
+    if g >= doc.len() { return None; }
+    let expr = item(&doc,field(&doc,g,b"claim"),2);
+    let selector = root(&doc,expr)?;
+    let name = string(&doc,item(&doc,field(&doc,g,b"binders"),selector.root))?;
+    let label = string(&doc,field(&doc,g,b"id"))?;
+    let a = encode(&label)?;
+    let b = encode(&name)?;
+    let mut out = writer();
+    put(&mut out,&a);
+    put(&mut out,b" ");
+    put(&mut out,&b);
+    finish(out)
+}
+
+fn receipt(doc: &[u8], goal: usize, manifest: &[u8], entry: usize, folder: &[u8])
+    -> Option<bool> uses alloc, fs
+{
+    let contents = evidence(&doc,goal,&manifest,entry,&folder)?;
     let cert = compact(&contents)?;
     if !is_value(&cert,field(&cert,0,b"weights"),b"[[1]]") { return None; }
     let route = field(&cert,0,b"translation");
@@ -312,7 +348,7 @@ pub fn summary(index: &[u8], raw: &[u8], inventory: &[u8], manifest: &[u8], fold
         let alias = receipt(&info,goal,&published,entries[n-1],&folder)?;
         let position = digits(n)?;
         let model = replace_all(&ticket,b"@i@",&position)?;
-        let text = proof_text(&info,goal,&model,alias)?;
+        let text = proof_text(&info,goal,&model,alias,false)?;
         put(&mut out,&text);
     }
     let papers = finish(out)?;

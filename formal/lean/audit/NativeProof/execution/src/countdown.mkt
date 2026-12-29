@@ -1,0 +1,179 @@
+use std::bytes::copy;
+use std::bytes::equal;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json::is_value;
+use std::json_pointer::resolve;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::template::render_one;
+use std::template::render_two;
+use std::template::render_three;
+
+fn relation(op: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if equal(&op,b"Eq") { return copy(b"equal"); }
+    if equal(&op,b"Ne") { return copy(b"unequal"); }
+    if equal(&op,b"Le") || equal(&op,b"Lt") || equal(&op,b"Ge") || equal(&op,b"Gt") {
+        return std::bytes::ascii_lowercase(&op);
+    }
+    None
+}
+
+fn literal(d: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc {
+    let text = string(&d,pos)?;
+    let n = unsigned(&text,0)?;
+    if n > 4294967295u64 || !std::decimal::is_canonical_integer(&text) { return None; }
+    render_one(b"(.lit @0@)",&text)
+}
+
+// Only slots 0 and 1 are source variables. Slot 3 is a copy of
+// the assignment's source, available after the body load.
+fn local(i: u64, entry: bool, loaded: Option<u64>) -> Option<Vec<u8>> uses alloc {
+    if i == 0 { return copy(b"(.lift 0)"); }
+    if !entry && i == 1 { return copy(b"(.lift 1)"); }
+    if i == 3 {
+        let index = loaded?;
+        if index == 0 { return copy(b"(.lift 0)"); }
+        if index == 1 { return copy(b"(.lift 1)"); }
+    }
+    None
+}
+
+fn operand(d: &[u8], pos: usize, entry: bool, loaded: Option<u64>) -> Option<Vec<u8>> uses alloc {
+    if count(&d,pos)? != 1 { return None; }
+    let slot = field(&d,pos,b"Copy");
+    if slot < d.len() { return local(unsigned(&d,slot)?,entry,loaded); }
+    let constant = resolve(&d,pos,b"/Const/Int")?;
+    if !is_value(&d,field(&d,constant,b"ty"),b"\"U32\"") { return None; }
+    literal(&d,field(&d,constant,b"value"))
+}
+
+fn value(d: &[u8], pos: usize, fuel: usize) -> Option<Vec<u8>> uses alloc decreases fuel {
+    if fuel == 0 { return None; }
+    let ty = field(&d,pos,b"ty");
+    let kind = field(&d,pos,b"kind");
+    if count(&d,kind)? != 1 { return None; }
+    if is_value(&d,ty,b"\"MathInt\"") { return value(&d,field(&d,kind,b"Lift"),fuel-1); }
+    if !is_value(&d,ty,b"{\"Int\":\"U32\"}") { return None; }
+    let slot = field(&d,kind,b"Local");
+    if slot < d.len() { return local(unsigned(&d,slot)?,false,None); }
+    literal(&d,field(&d,kind,b"Int"))
+}
+
+fn predicate(d: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc {
+    if !is_value(&d,field(&d,pos,b"ty"),b"\"Bool\"") { return None; }
+    let binary = resolve(&d,pos,b"/kind/Binary")?;
+    if count(&d,binary)? != 3 { return None; }
+    let name = string(&d,item(&d,binary,0))?;
+    let op = relation(&name)?;
+    let a = value(&d,item(&d,binary,1),d.len())?;
+    let b = value(&d,item(&d,binary,2),d.len())?;
+    render_three(b"\xe2\x9f\xa8.@0@,@1@,@2@\xe2\x9f\xa9",&op,&a,&b)
+}
+
+fn guard(d: &[u8], c: usize) -> Option<Vec<u8>> uses alloc {
+    if count(&d,field(&d,c,b"head"))? != 1 || !is_value(&d,field(&d,c,b"cond"),b"{\"Copy\":2}") { return None; }
+    let head = resolve(&d,c,b"/head/0/kind/Let")?;
+    if unsigned(&d,field(&d,head,b"dst"))? != 2 { return None; }
+    let binary = resolve(&d,head,b"/rv/Binary")?;
+    let name = string(&d,field(&d,binary,b"op"))?;
+    let op = relation(&name)?;
+    let a = operand(&d,field(&d,binary,b"lhs"),false,None)?;
+    let b = operand(&d,field(&d,binary,b"rhs"),false,None)?;
+    render_three(b"\xe2\x9f\xa8.@0@,@1@,@2@\xe2\x9f\xa9",&op,&a,&b)
+}
+
+fn update(d: &[u8], c: usize) -> Option<Vec<u8>> uses alloc {
+    let body = field(&d,c,b"body");
+    if count(&d,body)? != 3 { return None; }
+    let read = resolve(&d,body,b"/0/kind/Let")?;
+    let loaded = resolve(&d,read,b"/rv/Load")?;
+    let slot = unsigned(&d,field(&d,loaded,b"local"))?;
+    if unsigned(&d,field(&d,read,b"dst"))? != 3 || slot > 1
+        || !is_value(&d,field(&d,loaded,b"proj"),b"[]") { return None; }
+    let change = resolve(&d,body,b"/1/kind/Let")?;
+    let assign = resolve(&d,body,b"/2/kind/Assign")?;
+    if unsigned(&d,field(&d,change,b"dst"))? != 4 ||
+        !is_value(&d,assign,b"{\"place\":{\"local\":1,\"proj\":[]},\"src\":{\"Copy\":4}}") { return None; }
+    let binary = resolve(&d,change,b"/rv/Binary")?;
+    let name = string(&d,field(&d,binary,b"op"))?;
+    if !equal(&name,b"Add") && !equal(&name,b"Sub") && !equal(&name,b"Mul") { return None; }
+    let op = std::bytes::ascii_lowercase(&name)?;
+    let a = operand(&d,field(&d,binary,b"lhs"),false,Some(slot))?;
+    let b = operand(&d,field(&d,binary,b"rhs"),false,Some(slot))?;
+    render_three(b"(.binary .@0@ @1@ @2@)",&op,&a,&b)
+}
+
+fn code(d: &[u8], body: usize) -> Option<Vec<u8>> uses alloc {
+    let init = resolve(&d,body,b"/0/kind/Let")?;
+    if unsigned(&d,field(&d,init,b"dst"))? != 1 { return None; }
+    let initial = operand(&d,resolve(&d,init,b"/rv/Use")?,true,None)?;
+    let c = resolve(&d,body,b"/1/kind/While")?;
+    let invariants = field(&d,c,b"invariants");
+    let measures = field(&d,c,b"decreases");
+    let last = resolve(&d,body,b"/2/kind/Ghost/Assert")?;
+    if count(&d,invariants)? != 1 || count(&d,measures)? != 1 ||
+        !is_value(&d,resolve(&d,invariants,b"/0/origin")?,b"\"Inline\"")
+        || !is_value(&d,field(&d,last,b"hint"),b"\"Auto\"") { return None; }
+    let pre = predicate(&d,resolve(&d,invariants,b"/0/prop")?)?;
+    let measure = value(&d,item(&d,measures,0),d.len())?;
+    let post = predicate(&d,field(&d,last,b"prop"))?;
+    let parts = [initial,guard(&d,c)?,update(&d,c)?,pre,measure,post];
+    std::template::render(b"\xe2\x9f\xa8@0@,@1@,@2@,@3@,@4@,@5@\xe2\x9f\xa9",&parts)
+}
+
+fn theorem(d: &[u8], stmt: usize, kind: &[u8], name: &[u8], inv: &[u8], entries: &[usize])
+    -> Option<Vec<u8>> uses alloc
+{
+    let id = projection::site(&d,stmt,b"countdown",&kind)?;
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let pair = entries[i];
+        if count(&inv,pair)? != 2 { return None; }
+        let key = string(&inv,item(&inv,pair,0))?;
+        if equal(&id,&key) {
+            let text = string(&inv,item(&inv,pair,1))?;
+            return render_two(b"theorem @0@ : @1@ := by\n  intros\n  first | omega | (subst_vars; simp_all <;> omega)",&name,&text);
+        }
+    }
+    None
+}
+
+pub fn module(d: &[u8], inventory: &[u8], template: &[u8]) -> Option<Vec<u8>> {
+    let body = projection::body(&d,true)?;
+    let program = code(&d,body)?;
+    let head = item(&d,body,1);
+    let update_site = resolve(&d,head,b"/kind/While/body/1")?;
+    let assertion = item(&d,body,2);
+    let entries = array_offsets(&inventory,field(&inventory,0,b"statements"))?;
+    if entries.len() != 5 { return None; }
+    let lemmas = [
+        theorem(&d,head,b"invariant_entry",b"entry",&inventory,&entries)?,
+        theorem(&d,head,b"invariant_preserved",b"preserved",&inventory,&entries)?,
+        theorem(&d,head,b"termination",b"descent",&inventory,&entries)?,
+        theorem(&d,update_site,b"overflow",b"overflow",&inventory,&entries)?,
+        theorem(&d,assertion,b"assert",b"assertion",&inventory,&entries)?,
+    ];
+    let goals = std::bytes::join(&lemmas,b"\n\n")?;
+    let statements = copy(b"[.letv,.loop [.letv] [.letv,.letv,.assign],.ghost .assertion,.ret]")?;
+    let keys = [copy(b"CODE")?,copy(b"STMTS")?,copy(b"GOALS")?];
+    let values = [program,statements,goals];
+    let out = std::template::render_named(&template,&keys,&values)?;
+    if out.len() == 0 { return None; }
+    Some(out)
+}
+
+pub fn mutate(d: &[u8], change: &[u8]) -> Option<Vec<u8>> {
+    if d.len() == 0 { return None; }
+    let body = projection::body(&d,true)?;
+    if !equal(&change,b"Guard") && !equal(&change,b"Assertion") { return None; }
+    let pos = if equal(&change,b"Guard") {
+        resolve(&d,body,b"/1/kind/While/head/0/kind/Let/rv/Binary/rhs/Const/Int/value")?
+    } else {
+        resolve(&d,body,b"/2/kind/Ghost/Assert/prop/kind/Binary/2/kind/Int")?
+    };
+    if !is_value(&d,pos,b"\"0\"") { return None; }
+    std::json_edit::replace_value(&d,pos,b"\"1\"")
+}

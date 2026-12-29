@@ -8,7 +8,6 @@ independent RUP checker must validate every refutation.
 """
 from hashlib import sha256
 from pathlib import Path
-from tempfile import TemporaryDirectory
 import z3 as z
 
 if __package__:
@@ -36,33 +35,8 @@ def certify(expr, folder, solver, replay=False):
 
 
 def controls(expr, original):
-    """Exercise formula binding, completion and propagation on disposable copies."""
-    cnf = Circuit().dimacs(expr)
-    cert = path_evidence.snapshot(original, cnf)
-    prefix, _, end = cert.rstrip().rpartition(b"\n")
-    require(end.split()[1:2] == [b"0"], "expected final empty clause")
-    fake = end.split()[0] + b" 0 0\n"
-    rejected = []
-    with TemporaryDirectory(prefix="adaptive-corrupt-") as work:
-        root = Path(work)
-        for name, problem, proof_bytes, message in [
-            ("changed formula", cnf.replace(b"\n1 0\n", b"\n-1 0\n", 1), cert,
-             "wrong formula"),
-            ("empty proof", cnf, b"", "proof contains no empty clause"),
-            ("truncated proof", cnf, prefix, "proof contains no empty clause"),
-            ("missing hints", cnf, fake, "clause has no conflict"),
-            ("missing hints (native)", cnf, b"\n" * (1024 * 1024) + fake, "no RUP conflict"),
-        ]:
-            (root / "problem.cnf").write_bytes(problem)
-            (root / "refutation.lrat").write_bytes(proof_bytes)
-            try:
-                certify(expr, root, None, replay=True)
-            except ValueError as e:
-                require(message in str(e), f"unexpected rejection for {name}: {e}")
-                rejected.append(name)
-                continue
-            raise ValueError("accepted " + name)
-    return rejected
+    """Regenerate the formula independently for every path control."""
+    return path_evidence.controls(lambda: Circuit().dimacs(expr), original)
 
 
 def audit(raw, folder, solver=None, mutations=False):

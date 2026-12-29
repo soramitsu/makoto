@@ -1,0 +1,54 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::json::field;
+use std::json::count;
+use std::json_value::string;
+use std::json_text::compact;
+
+fn disagreement(out: &mut Writer, doc: &[u8], label: &[u8], reference: &[u8],
+                signature: &[u8], args: &[u8]) -> Option<()> uses alloc {
+    let tree = string(&doc,field(&doc,0,&label))?;
+    if tree.len() == 0 { return None; }
+    put(&mut out,b"\nprivate def changed_");
+    put(&mut out,&label);
+    put(&mut out,&signature);
+    put(&mut out,b" :=\n  ");
+    put(&mut out,&tree);
+    put(&mut out,b"\ntheorem reject_");
+    put(&mut out,&label);
+    put(&mut out,b" : changed_");
+    put(&mut out,&label);
+    put(&mut out,b" ");
+    put(&mut out,&args);
+    put(&mut out,b" \xe2\x89\xa0 ");
+    put(&mut out,&reference);
+    put(&mut out,b" ");
+    put(&mut out,&args);
+    put(&mut out,b" := by decide +kernel\n");
+    Some(())
+}
+
+pub fn render(trees: &[u8], header: &[u8]) -> Option<Vec<u8>> {
+    if trees.len() == 0 || header.len() == 0 { return None; }
+    let doc = compact(&trees)?;
+    if count(&doc,0)? != 8 { return None; }
+    let mut out = writer();
+    put(&mut out,&header);
+    let add = b" (hi lo v : Word) : Option (Option (Word \xc3\x97 Word))";
+    let row = b" (t : Totals) (r : Row) : Option (Totals \xc3\x97 Nat)";
+    let entry = b" (n : Lengths) (t : Totals) : Option (Exit Totals)";
+    let step = b" (n : Lengths) (i : Word) (caller t : Totals) (r : Row) : Option (Exit Totals)";
+    disagreement(&mut out,&doc,b"carryBoundary",b"coreAdd",&add,b"0 top 0")?;
+    disagreement(&mut out,&doc,b"increment",b"coreAdd",&add,b"0 top 1")?;
+    disagreement(&mut out,&doc,b"scheduled",b"coreRecord",&row,b"zero maint")?;
+    disagreement(&mut out,&doc,b"overflow",b"coreRecord",&row,b"{ zero with sh := top, sl := top } maint")?;
+    disagreement(&mut out,&doc,b"lengthCap",b"coreEntry",&entry,b"big zero")?;
+    disagreement(&mut out,&doc,b"loopGuard",b"coreIteration",&step,b"good 0 zero zero maint")?;
+    disagreement(&mut out,&doc,b"columnOrder",b"coreIteration",&step,b"good 0 zero zero maint")?;
+    disagreement(&mut out,&doc,b"failureStatus",b"coreIteration",&step,
+                 b"good 0 zero zero { maint with k := 2 }")?;
+    put(&mut out,b"end CoreControls\n");
+    finish(out)
+}

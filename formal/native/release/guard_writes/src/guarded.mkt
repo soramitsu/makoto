@@ -1,0 +1,267 @@
+use std::bit_fields::sign_extend;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::integer;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::decimal::digits;
+use std::file_args::read_argument;
+use std::json::field;
+use std::json_value::array_offsets;
+use std::json_value::boolean;
+use std::json_value::signed;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_string::encode;
+use std::json_text::compact;
+use std::little_endian::load32;
+use std::template::render;
+use std::template::render_one;
+
+struct Frame {
+    start: u64, store: u64, load: u64, fp: i64, delta: i64, slot: i64
+}
+
+struct Loan {
+    pc: u64, dest: u64, depth: u64, state: i64, block: i64, width: u64
+}
+
+fn value(d: &[u8], row: usize, key: &[u8]) -> Option<u64> {
+    unsigned(&d,field(&d,row,&key))
+}
+
+fn decimal(n: i64) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    integer(&mut out,n);
+    finish(out)
+}
+
+fn frame(d: &[u8], code: &[u8]) -> Option<Frame> {
+    let site = field(&d,0,b"site");
+    let start = value(&d,site,b"start")?;
+    let depth = value(&d,site,b"frameDepth")?;
+    let delta = signed(&d,field(&d,site,b"fp_offset"))?;
+    let rev = boolean(&d,field(&d,site,b"reversed_loads"))?;
+    let save = value(&d,site,b"save")?;
+    let check = value(&d,site,b"checkAt")?;
+    if code.len() == 0 || code.len()%4 != 0 || code.len() > 1048576 || start > u64::MAX-1048576
+        || save > u64::MAX-12 || check > u64::MAX-12 || depth > 1048576 || delta >= 0 || delta < -4095 { return None; }
+    let store = save+12;
+    let load = if rev { check+12 } else { check };
+    if start%4 != 0 || save < start || save%4 != 0 || check%4 != 0 || store >= load || load >= start+(code.len() as u64) { return None; }
+    let fp = -(depth as i64);
+    Some(Frame {start:start,store:store,load:load,fp:fp,delta:delta,slot:fp+delta})
+}
+
+fn loan(d: &[u8], row: usize, f: &Frame) -> Option<Loan> {
+    let pc = value(&d,row,b"pc")?;
+    let dest = value(&d,row,b"target")?;
+    let depth = value(&d,row,b"caller_stack_bytes")?;
+    let state = signed(&d,field(&d,row,b"state_offset_from_entry_sp"))?;
+    let block = signed(&d,field(&d,row,b"block_offset_from_entry_sp"))?;
+    let width = value(&d,row,b"block_bytes")?;
+    if width != 64 && width != 128 { return None; }
+    if pc <= f.store || pc >= f.load || pc%4 != 0 || dest%4 != 0 || depth > 1048576
+        || value(&d,row,b"state_bytes")? != width/2 || state < -1048576 || block < -1048576
+        || state >= 0 || block >= 0 { return None; }
+    Some(Loan {pc:pc,dest:dest,depth:depth,state:state,block:block,width:width})
+}
+
+fn clause(source: &mut Writer, template: &[u8], args: &[Vec<u8>]) -> Option<()> uses alloc {
+    let text = render(&template,&args)?;
+    put(&mut source,&text);
+    put(&mut source,b"\n");
+    Some(())
+}
+
+fn call(source: &mut Writer, sites: &mut Writer, f: &Frame, c: &Loan, name: &[u8], callee: &[u8],
+        theorem: &[u8], receipt: &[u8]) -> Option<()> uses alloc {
+    let args = [digits(c.pc)?,digits(c.dest)?,digits(f.store)?,digits(f.load)?,digits(c.width/2)?,digits(c.width)?,
+                decimal(f.fp)?,decimal(c.state)?,decimal(c.block)?,decimal(f.slot)?];
+    clause(&mut source,&theorem,&args)?;
+    let fields = [encode(&name)?,encode(&callee)?,digits(c.pc)?,digits(c.dest)?,digits(c.depth)?,digits(c.width/2)?,
+                  digits(c.width)?,decimal(c.state)?,decimal(c.block)?,digits(f.store)?,digits(f.load)?,decimal(f.slot)?];
+    let site = render(&receipt,&fields)?;
+    put(&mut sites,&site);
+    Some(())
+}
+
+fn overlap(source: &mut Writer, code: &[u8], f: &Frame, c: &Loan) -> Option<Vec<u8>> uses alloc,env,fs {
+    // Alter only the first argument. The proof requires that both
+    // argument ranges still satisfy the ordinary compressor contract.
+    if f.delta >= 0 || f.delta < -4095 || f.slot < -4096 || f.slot > 0 || c.pc < 8 || c.pc-8 < f.start { return None; }
+    let at = ((c.pc-8)-f.start) as usize;
+    if at > 1048576 || at+4 > code.len() { return None; }
+    let original = load32(&code,at);
+    let changed = 0xd1000000u64 | (((-f.delta) as u64) << 10) | (29 << 5);
+    let theorem = read_argument(5,65536)?;
+    let args = [digits(c.pc)?,digits(changed)?,digits(c.dest)?,decimal(f.slot)?,decimal(c.block)?,decimal(4096+f.slot)?];
+    clause(&mut source,&theorem,&args)?;
+    let receipt = read_argument(12,65536)?;
+    let fields = [digits(c.pc-8)?,digits(changed)?,digits(c.pc)?,decimal(f.slot)?,digits(original as u64)?];
+    render(&receipt,&fields)
+}
+
+struct Cursor { setup: u64, mask: u64, store: u64, mov: u64, word: u64 }
+
+fn cursor(code: &[u8], f: &Frame, width: u64, prefix: bool) -> Option<Cursor> {
+    // X23 is the stack block, X19 the context. X9 indexes the block.
+    let mut index = code.len();
+    let mut setup = code.len();
+    let mut mov = code.len();
+    for i in 0usize..code.len()/4 {
+        if i >= 262144 || i*4+4 > code.len() { return None; }
+        let w = load32(&code,4*i);
+        if w == 0x38296aea {
+            if index != code.len() { return None; }
+            index = i;
+        }
+        if index != code.len() { continue; }
+        if (w&0xffc003ff) == 0x910003f7 {
+            if setup != code.len() { return None; }
+            setup = i;
+        }
+        if w == 0xaa0003f3 {
+            if mov != code.len() { return None; }
+            mov = i;
+        }
+    }
+    if index >= 262144 || index < 2 || 4*index+4 > code.len() || setup >= index || mov >= index
+        || f.start > u64::MAX-1048576 { return None; }
+    let mask = load32(&code,4*index-8);
+    let src = load32(&code,4*index-4);
+    let expected = if width == 64 { 0x92401509u32 } else if width == 128 { 0x92401909u32 } else { return None; };
+    let input = if prefix { 0x384016cau32 } else { 0x384016aau32 };
+    if mask != expected || src != input { return None; }
+    let pc = f.start+4*(index as u64);
+    if pc < 8 { return None; }
+    Some(Cursor {setup:f.start+4*(setup as u64),mask:pc-8,store:pc,mov:f.start+4*(mov as u64),word:mask as u64})
+}
+
+struct Write { offset: i64, size: u64 }
+
+fn memory(w: u64) -> Option<Write> {
+    if (w&0xffc003e0) == 0xad000260 {
+        let delta = sign_extend((w >> 15)&127,7)?;
+        if delta < -64 || delta > 63 { return None; }
+        return Some(Write {offset:16*delta,size:32});
+    }
+    if (w&0xffe00fe0) == 0x3c800260 {
+        return Some(Write {offset:sign_extend((w >> 12)&511,9)?,size:16});
+    }
+    if (w&0xffc003e0) == 0xf9000260 {
+        let distance = (w >> 10)&4095;
+        return Some(Write {offset:(distance as i64)*8,size:8});
+    }
+    None
+}
+
+fn context(source: &mut Writer, code: &[u8], f: &Frame, c: &Loan, x: &Cursor, cap: u64)
+    -> Option<Vec<u8>> uses env,fs,alloc {
+    let theorem = read_argument(8,65536)?;
+    let inventory = read_argument(9,65536)?;
+    let mut count = 0usize;
+    let mut facts = writer();
+    let mut pcs = writer();
+    let mut comma = false;
+    for i in 0usize..code.len()/4 {
+        if i >= 262144 || i*4+4 > code.len() || f.start > u64::MAX-1048576 { return None; }
+        let pc = f.start+4*(i as u64);
+        let written = memory(load32(&code,i*4) as u64);
+        if pc != x.store {
+            let op = match written { Some(w) => w, None => { continue; }, };
+            let args = [digits(pc)?,digits(cap)?,digits(c.depth)?,digits(x.mov)?,digits(f.store)?,digits(f.load)?,
+                        decimal(f.fp)?,decimal(op.offset)?,digits(op.size)?,decimal(f.slot)?];
+            clause(&mut source,&theorem,&args)?;
+            let fields = [digits(pc)?,decimal(op.offset)?,digits(op.size)?];
+            let row = render(b"{\"pc\":@0@,\"ctx_offset\":@1@,\"size\":@2@}",&fields)?;
+            if count > 0 { put(&mut facts,b","); }
+            if count >= 14 { return None; }
+            put(&mut facts,&row);
+            count = count+1;
+        }
+        if comma { put(&mut pcs,b", "); }
+        comma = true;
+        number(&mut pcs,pc);
+    }
+    if count != 4 && count != 14 { return None; }
+    let list = finish(pcs)?;
+    let indices = render_one(b"[@0@]",&list)?;
+    let statement = render_one(&inventory,&indices)?;
+    put(&mut source,&statement);
+    put(&mut source,b"\n");
+    finish(facts)
+}
+
+fn update(source: &mut Writer, code: &[u8], f: &Frame, c: &Loan, name: &[u8], prefix: bool)
+    -> Option<Vec<u8>> uses env,fs,alloc {
+    let x = cursor(&code,&f,c.width,prefix)?;
+    let cap = if c.width == 64 { 104u64 } else { 216u64 };
+    let exponent = if c.width == 64 { 6u64 } else { 7u64 };
+    let indexed = read_argument(6,65536)?;
+    let args = [digits(x.setup)?,digits(x.mask)?,digits(x.store)?,digits(f.store)?,digits(f.load)?,
+                decimal(f.fp)?,decimal(c.block)?,digits(c.width)?,decimal(f.slot)?,digits(exponent)?];
+    clause(&mut source,&indexed,&args)?;
+    // Increase the mask by one bit. The first byte of the saved
+    // guard must be reachable in the resulting larger window.
+    if x.word > 4294967295 || c.width > 128 || c.block < -1048576 || c.block > 0
+        || f.slot < -4096 || f.slot > 0 || f.slot < c.block { return None; }
+    let changed = x.word+1024;
+    let witness = f.slot-c.block;
+    let wider = read_argument(7,65536)?;
+    let control = [digits(x.setup)?,digits(changed)?,digits(x.store)?,decimal(c.block)?,digits(2*c.width)?,
+                   decimal(witness)?,decimal(f.slot)?,decimal(4096+f.slot)?];
+    clause(&mut source,&wider,&control)?;
+    let facts = context(&mut source,&code,&f,&c,&x,cap)?;
+    let receipt = read_argument(11,65536)?;
+    let fields = [encode(&name)?,digits(x.store)?,digits(x.mask)?,digits(x.setup)?,decimal(c.block)?,digits(c.width)?,
+                  digits(x.mov)?,digits(cap)?,facts,digits(x.word)?,digits(changed)?,decimal(witness)?,decimal(f.slot)?];
+    render(&receipt,&fields)
+}
+
+pub fn updates(meta: &[u8], code: &[u8]) -> Option<Vec<u8>> {
+    if code.len() == 0 { return None; }
+    let d = compact(&meta)?;
+    let f = frame(&d,&code)?;
+    let rows = array_offsets(&d,field(&d,0,b"rows"))?;
+    if rows.len() == 0 { return None; }
+    let name = string(&d,field(&d,rows[0],b"caller"))?;
+    let prefix = equal(&name,b"sha512::update_prefix");
+    let small = equal(&name,b"sha2::update");
+    let stream = small || prefix || equal(&name,b"sha512::update");
+    if stream && rows.len() != 1 { return None; }
+    let theorem = read_argument(4,65536)?;
+    let receipt = read_argument(10,65536)?;
+    let mut source = writer();
+    let mut sites = writer();
+    let mut summary = copy(b"null")?;
+    let mut mutation = copy(b"null")?;
+    put(&mut source,b"import ShaLoansAt");
+    number(&mut source,f.start);
+    put(&mut source,b"\nimport GuardShaModel\nopen Norito.Native.ShaLoans Norito.Release.GuardSha\nset_option maxRecDepth 524288\nset_option maxHeartbeats 0\n");
+    let mut previous = 0u64;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        let caller = string(&d,field(&d,row,b"caller"))?;
+        let callee = string(&d,field(&d,row,b"callee"))?;
+        let c = loan(&d,row,&f)?;
+        if !equal(&caller,&name) || c.pc <= previous { return None; }
+        previous = c.pc;
+        if i > 0 { put(&mut sites,b","); }
+        call(&mut source,&mut sites,&f,&c,&name,&callee,&theorem,&receipt)?;
+        if stream {
+            if small != (c.width == 64) { return None; }
+            summary = update(&mut source,&code,&f,&c,&name,prefix)?;
+            if small { mutation = overlap(&mut source,&code,&f,&c)?; }
+        }
+    }
+    let text = finish(source)?;
+    let fields = [encode(&text)?,finish(sites)?,summary,mutation];
+    let packet = render(b"[@0@,[@1@],@2@,@3@]",&fields)?;
+    if packet.len() == 0 { return None; }
+    Some(packet)
+}

@@ -40,6 +40,21 @@ fn read_snapshot() -> Result<(), AllocError> uses env, alloc {
     let status6: i64 = vars.get(b"X\0Y", &mut out);
     assert status6 == -22;
     assert out[0] == 97 && out[1] == 61;
+    let full = vars.value(b"K", 3);
+    match full {
+        Some(bytes) => {
+            assert bytes.len() == 3;
+            assert bytes[0] == 97 && bytes[1] == 61 && bytes[2] == 98;
+        }, None => { assert false; }
+    }
+    let short = vars.value(b"K", 2);
+    match short { Some(_) => { assert false; }, None => {} }
+    let empty = vars.value(b"Z", 0);
+    match empty { Some(bytes) => { assert bytes.len() == 0; }, None => { assert false; } }
+    let absent = vars.value(b"MISS", 0);
+    match absent { Some(_) => { assert false; }, None => {} }
+    let invalid = vars.value(b"X=Y", 4);
+    match invalid { Some(_) => { assert false; }, None => {} }
     Ok(())
 }
 fn main() uses env, alloc, time {
@@ -60,13 +75,32 @@ EOF
 "$driver" locked "$tmp" "$tmp/pin" > "$tmp/input"
 "$driver" build-locked "$tmp" "$tmp/pin" > "$tmp/normal.c"
 "$checked" < "$tmp/input" > "$tmp/checked.c"
-[ "$(grep -c '^m_bool admitted=1;' "$tmp/checked.c")" = 4 ]
+"$driver" build-checked-locked "$tmp" "$tmp/pin" > "$tmp/driver.c"
+cmp "$tmp/driver.c" "$tmp/checked.c"
+# Ten snapshot examples and 59 declarations from std::bytes.
+[ "$(grep -c '^example Snapshot::value(' "$tmp/input")" = 6 ]
+[ "$(grep -c '^m_bool admitted=1;' "$tmp/checked.c")" = 69 ]
+compile() {
+    if [ "${SANITIZE:-0}" = 1 ]; then
+        set -- -fsanitize=address,undefined -fno-sanitize-recover=all "$@"
+    fi
+    "${CC:-cc}" -std=c11 -Werror=return-type -Werror=incompatible-pointer-types "$@"
+}
 for mode in normal checked; do
-    "${CC:-cc}" -std=c11 -Werror=return-type "$tmp/$mode.c" -o "$tmp/program"
+    compile "$tmp/$mode.c" -o "$tmp/program"
     env -i PATH=/usr/bin:/bin K=a=b Z= "$tmp/program"
 done
-"${CC:-cc}" -std=c11 -Werror=return-type -DMAKOTO_TEST "$tmp/checked.c" -o "$tmp/test"
+compile -DMAKOTO_TEST -DMAKOTO_REQUIRE_ALL_EXAMPLES "$tmp/checked.c" -o "$tmp/test"
 env -i PATH=/usr/bin:/bin "$tmp/test"
+for edit in 's/2) admits Some(/2) forbids Some(/' 's/1) forbids Some(/1) admits Some(/'; do
+    sed "/^example Snapshot::value(/$edit" "$tmp/input" > "$tmp/invalid"
+    if cmp -s "$tmp/input" "$tmp/invalid"; then exit 1; fi
+    "$checked" < "$tmp/invalid" > "$tmp/inverted.c"
+    compile -DMAKOTO_TEST -DMAKOTO_REQUIRE_ALL_EXAMPLES "$tmp/inverted.c" -o "$tmp/test"
+    code=0
+    env -i PATH=/usr/bin:/bin "$tmp/test" > "$tmp/rejected" 2>&1 || code=$?
+    [ "$code" = 101 ] && grep -q 'Makoto runtime check failed' "$tmp/rejected" || exit 1
+done
 for edit in 's/uses env, alloc {/uses alloc {/' 's/uses env, alloc, time {/uses env, alloc {/' 's/pub fn get(/fn get(/' 's/let mut out/let out/' 's/vec_env_copy(\&mut data)/vec_env_copy(\&data)/'; do
     sed "$edit" "$tmp/input" > "$tmp/invalid"
     if cmp -s "$tmp/input" "$tmp/invalid"; then exit 1; fi

@@ -39,7 +39,8 @@ sed '/^pub fn ex_int(/,$d' "$here/tools/examples.spec.mkt" > "$pkg/src/examples.
     echo 'use witness::witness_unsigned;'
     sed -n '/^fn arc_at(/,/^fn arc_stops(/p' "$here/tools/derive.mkt" | sed '$d'
     sed -n '/^fn arc_find(/,/^}/p; /^fn arc_named_decl(/,/^}/p; /^fn arc_pred_text(/,/^}/p' "$here/tools/derive.mkt"
-    sed -n '/^fn arc_store_header(/,/^}/p; /^fn arc_store_width(/,/^}/p; /^fn profile_number(/,/^}/p' "$here/tools/derive.mkt"
+    sed -n '/^fn arc_store_header(/,/^}/p; /^fn arc_store_width(/,/^}/p' "$here/tools/derive.mkt"
+    sed -n '/^pub fn profile_number(/,/^}/p' "$here/tools/renderer.mkt" | sed 's/^pub fn /fn /'
     echo 'fn main() {}'
 } > "$work/group"
 "$lift" < "$work/group" > "$pkg/src/main.mkt"

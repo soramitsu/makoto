@@ -1,6 +1,6 @@
 # Linked diagnostic proof generation
 
-[The diagnostic audit](../faults/verify.py) matches the image's messages
+[The diagnostic audit](../faults/verify.sh) matches the image's messages
 against certified Core spans. Its adapter sends the linked function table,
 machine bytes and decoded prefix decisions to [Makoto](src/main.mkt).
 Keep the production and release verifiers on their respective source

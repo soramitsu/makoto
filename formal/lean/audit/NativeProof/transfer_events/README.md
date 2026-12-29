@@ -20,8 +20,8 @@ this checkout.
 
 ```sh
 bash transfer_events/test.sh "$history"
-python3 -B arena_capture.py --transfer --history "$history"
-python3 -B arena_capture.py --transfer --history "$history" --sanitize
+bash arena_capture.sh --transfer --history "$history"
+bash arena_capture.sh --transfer --history "$history" --sanitize
 bash capture_proofs/test.sh "$history"
 ```
 

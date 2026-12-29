@@ -1,0 +1,154 @@
+mod frames;
+mod decode;
+mod controls;
+mod projection;
+use projection::family;
+use std::byte_writer::hexadecimal;
+use std::source_text::replace_all;
+use std::sha256::hex;
+use std::json_string::encode;
+use std::json_text::compact;
+use controls::changed;
+use controls::classify;
+use decode::read;
+use decode::Link;
+use decode::Schedule;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::bytes::equal;
+use std::decimal::argument;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::little_endian::load32;
+
+fn calls(out: &mut Writer, schedule: &Schedule) uses alloc {
+    put(&mut out,b"[");
+    for i in 0usize..16usize {
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        number(&mut out,schedule.calls[i].site as u64);
+        put(&mut out,b",");
+        number(&mut out,schedule.calls[i].lo as u64);
+        put(&mut out,b",");
+        number(&mut out,schedule.calls[i].hi as u64);
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+}
+
+fn ranges(out: &mut Writer, schedule: &Schedule) uses alloc {
+    for i in 0usize..16usize {
+        if i > 0 { put(&mut out,b", "); }
+        put(&mut out,b"(");
+        number(&mut out,schedule.calls[i].lo as u64);
+        put(&mut out,b", ");
+        number(&mut out,schedule.calls[i].hi as u64);
+        put(&mut out,b")");
+    }
+}
+
+fn lift(raw: &[u8], words: &[u32], link: &Link, schedule: &Schedule, edits: bool)
+    -> Option<Vec<u8>> uses alloc,env,fs,io
+{
+    let template = read_argument(6,1048576)?;
+    let depth = argument(7,u64::MAX-336)?;
+    let mut intervals = writer();
+    ranges(&mut intervals,&schedule);
+    let calls_text = finish(intervals)?;
+    let code = replace_all(&template,b"@RANGES@",&calls_text)?;
+    let mut source = writer();
+    put(&mut source,&code);
+    let mut out = writer();
+    put(&mut out,b"{\"report\":{\"instructions\":281,\"timed_entry\":\"0x");
+    hexadecimal(&mut out,link.base,1);
+    put(&mut out,b"\",\"wrapper\":\"0x");
+    hexadecimal(&mut out,link.adapter,1);
+    put(&mut out,b"\",\"calls\":");
+    calls(&mut out,&schedule);
+    put(&mut out,b",\"stack_bytes\":176,\"return_order\":[\"sl\",\"sh\",\"cl\",\"ch\",\"wl\",\"wh\",\"ql\",\"qh\",\"m\",\"p\",\"pl\",\"ph\"],\"sha256\":\"");
+    let digest = hex(&raw);
+    put(&mut out,&digest);
+    put(&mut out,b"\",\"requires\":[\"x0 points to the captured Columns reference and x8 to the 96-byte result\",");
+    put(&mut out,b"\"Observed Rust tuple layout, disjoint writable result and aligned private stack\",\"");
+    if depth > u64::MAX-336 { return None; }
+    number(&mut out,336+depth);
+    put(&mut out,b" writable stack bytes including adapter and batch, nonreturning assertion\"]");
+    if edits {
+        let gap = changed(&words,&link)?;
+        put(&mut out,b",\"rejected_changes\":");
+        number(&mut out,gap.rejected as u64);
+        put(&mut out,b",\"gap_controls\":1");
+        put(&mut source,b"\nopen NiuePay.Batch in\nexample : covers [");
+        ranges(&mut source,&gap.schedule);
+        put(&mut source,b"] 0 1000000 = false := by simp [covers]\n");
+    }
+    let text = finish(source)?;
+    let quoted = encode(&text)?;
+    put(&mut out,b"},\"source\":");
+    put(&mut out,&quoted);
+    put(&mut out,b"}");
+    finish(out)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let mode = path_argument(1)?;
+    let raw = read_argument(2,1048576)?;
+    if equal(&mode,b"frame") || equal(&mode,b"batch-frame") ||
+       equal(&mode,b"grouped-frame") || equal(&mode,b"frame-edits") {
+        return frames::inspect(&mode,&raw);
+    }
+    if equal(&mode,b"family") {
+        let info = read_argument(3,1048576)?;
+        let template = read_argument(4,1048576)?;
+        let doc = compact(&info)?;
+        return family(&raw,&doc,&template);
+    }
+    if raw.len() != 1124 { eprint_bytes(b"unexpected timing closure extent\n"); return None; }
+    let base = argument(3,u64::MAX)?;
+    let adapter = argument(4,u64::MAX)?;
+    let panic = argument(5,u64::MAX)?;
+    let link = Link { base:base, adapter:adapter, panic:panic };
+    let mut words = [0u32;281];
+    for i in 0usize..281usize { words[i] = load32(&raw,4*i); }
+    if equal(&mode,b"changes") {
+        let gap = changed(&words,&link)?;
+        let mut out = writer();
+        put(&mut out,b"[");
+        number(&mut out,gap.rejected as u64);
+        put(&mut out,b",");
+        calls(&mut out,&gap.schedule);
+        put(&mut out,b"]");
+        return finish(out);
+    }
+    if equal(&mode,b"controls") {
+        let tested = classify(&words,&link)?;
+        let mut out = writer();
+        put(&mut out,b"[[");
+        for i in 0usize..281usize {
+            if i != 0 { put(&mut out,b","); }
+            if i >= tested.alternate.len() { return None; }
+            number(&mut out,tested.alternate[i] as u64);
+        }
+        put(&mut out,b"],");
+        put(&mut out,&tested.summary);
+        put(&mut out,b"]");
+        return finish(out);
+    }
+    let schedule = read(&words,&link,false)?;
+    if equal(&mode,b"lift") || equal(&mode,b"lift-controls") {
+        return lift(&raw,&words,&link,&schedule,equal(&mode,b"lift-controls"));
+    }
+    if equal(&mode,b"read") {
+        let mut out = writer();
+        calls(&mut out,&schedule);
+        return finish(out);
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() { Some(data) => { print_bytes(&data); 0 }, None => 1, }
+}

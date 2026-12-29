@@ -6,6 +6,7 @@ enters Lean. Run after a fresh step replay in the same qualification.
 """
 from collections import Counter
 from hashlib import sha256
+import json
 import re
 from pathlib import Path
 
@@ -255,20 +256,13 @@ def generated_tables(model, spans, calls, extra, *, sail019=False):
     return tables
 
 
+CHECKER = "reconciliation/decoder_controls"
+encoded, run_checker = vector_hidden.encoded, vector_hidden.run_checker
+
+
 def render_table(group, sail, generated):
-    """Literal tables use Slice(start,width) and C (mask shift,opcode shift)."""
-    name = "Sail"+group
-    lines = ["import SailFields", "namespace NiuePay."+name, "open SailFields",
-             "set_option maxRecDepth 32768", "set_option maxHeartbeats 12000000"]
-    for key, rows in (("source", sail), ("compiled", generated)):
-        values = [f"⟨{i},{hex(m)},{hex(v)},{args}⟩" for i, m, v, args in rows]
-        lines.append(f"def {key} : List Clause :=\n  ["+",\n   ".join(values)+"]")
-    lines += ["theorem checked : agrees source compiled = true := by decide +kernel",
-              "theorem arguments (word see : Nat) (allow : Nat → Bool) :",
-              "    dispatch extract compiled word see allow = dispatch slice source word see allow :=",
-              "  translated checked word see allow",
-              "#print axioms checked", "#print axioms arguments", "end NiuePay."+name]
-    return ("\n".join(lines)+"\n").encode()
+    """Keep the two physical argument lists separate for Lean to compare."""
+    return run_checker(CHECKER, ["table", group], [encoded([sail, generated])])
 
 
 def project(snapshot, sail):
@@ -455,3 +449,102 @@ def proof_inputs(snapshot, sail, sites):
         inputs[name] = (HERE/(name+".lean")).read_bytes()
         prints[name] = (name, targets)
     return inputs, prints, report
+
+
+def controls(sail, snapshot):
+    """Observe the live Sail and generated C readers on the proposed edits."""
+    raw = read_regular(sail, 3 << 20, "bad Sail input")
+    check(sha256(raw).hexdigest() == isa_sail.SHA256, "wrong Sail revision")
+    source = raw.decode()
+    model = hidden_dispatch.model(snapshot)
+    spans = vector_hidden.boundaries(model)
+    tables, names, extra = source_tables(source)
+    generated = generated_tables(model, spans, names, extra)
+    count = sum(int(run_checker(CHECKER, ["ordered", group], [encoded([rows, generated[group]])]))
+                for group, rows in tables.items())
+    check_offsets(source, model, spans, names)
+
+    group = "BranchExcSys"
+    lo, hi = spans[b"z__DecodeA64_BranchExcSys"]
+    decoder = model[lo:hi].decode()
+    cases = list(generated_cases(decoder, group))
+    clause, successor, finish, exception, result = cases[5]
+    check([i for i, (body, *_) in enumerate(cases) if "&zSEE, INT64_C(69)" in body] == [5],
+          "wrong conditional branch case")
+    throws, = (c for c, *_ in cases if "&zSEE, INT64_C(67)" in c)
+    literal = re.findall(r"if \((z\w+)\) \{", clause)[-1]
+    tested, = re.findall(r"if \(!\((z\w+)\)\)", clause)
+    actual = re.search(r"(\w+) = lt\(zSEE,", clause)[1]
+    sliced = vector_hidden.SLICE.search(clause)[1]
+    context = encoded([literal, tested, actual, sliced, finish, successor, exception, cases[6][1]])
+
+    def read_binding(body):
+        call = re.search(r"= (zdecode_\w+)\(([^()]*)\);", body)
+        return generated_row(body, call, 69, False, successor, finish, exception, result)
+
+    row = read_binding(clause)
+    branches = {}
+    for name, (_, tag) in names.items():
+        if tag in RELATIVE:
+            start = source.index("\nfunction "+name[1:].replace("zz", "z")+" (")
+            lo, hi = spans[name.encode()]
+            branches[tag] = source[start:source.index("\n}", start)], model[lo:hi].decode()
+
+    replies = []
+
+    def observe(reader, *args, baseline=None):
+        try:
+            observation = reader(*args)
+        except ValueError as error:
+            replies.append("ValueError: "+str(error))
+        else:
+            changed = baseline is not None and observation != baseline
+            replies.append("accepted different row" if changed else None)
+
+    def read_source(text):
+        return source_tables(text)[0][group]
+
+    def change(text, action, old, new):
+        check(old in text and old != new, "missing decoder edit")
+        if action == "unique":
+            check(text.count(old) == 1, "ambiguous decoder edit")
+        return text.replace(old, new, 1 if action == "first" else -1)
+
+    for target, tag, *edit in json.loads(run_checker(CHECKER, ["edits"], [context])):
+        if target == "source":
+            observe(read_source, change(source, *edit), baseline=tables[group])
+        elif target == "binding":
+            observe(read_binding, change(clause, *edit), baseline=row)
+        elif target in ("clause", "throws", "dispatch"):
+            part = {"clause": clause, "throws": throws, "dispatch": decoder}[target]
+            modified = change(part, *edit)
+            body = modified if target == "dispatch" else change(decoder, "unique", part, modified)
+            observe(generated_group, body, group, names, extra)
+        elif target in ("relative", "generated"):
+            original, compiled = branches[tag]
+            if target == "relative":
+                original = change(original, *edit)
+            else:
+                compiled = change(compiled, *edit)
+            observe(check_offset, original, compiled, tag)
+        else:
+            raise ValueError("unknown decoder reader")
+
+    for tag in (661, *sorted(extra)):
+        word, = (v for rows in tables.values() for t, _, v, _ in rows if t == tag)
+        observe(inventory, tables, extra, [(0, word)])
+    observe(inventory, tables, extra, [(0, 0xd65f03c0)])
+    answers = encoded([count, row[-1], replies])
+    print(run_checker(CHECKER, ["controls"], [context, answers]).decode(), end="")
+
+
+if __name__ == "__main__":
+    import argparse
+    import os
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--controls", action="store_true", required=True)
+    parser.parse_args()
+    if not os.environ.get("MAKOTO_TEST_SAIL_SOURCE") or not os.environ.get("MAKOTO_TEST_SAIL_SNAPSHOT"):
+        parser.error("set MAKOTO_TEST_SAIL_SOURCE and MAKOTO_TEST_SAIL_SNAPSHOT")
+    controls(Path(os.environ["MAKOTO_TEST_SAIL_SOURCE"]), Path(os.environ["MAKOTO_TEST_SAIL_SNAPSHOT"]))

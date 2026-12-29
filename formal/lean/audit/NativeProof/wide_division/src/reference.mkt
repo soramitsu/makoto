@@ -1,0 +1,153 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::c_tokens::octal_bytes;
+use std::decimal::digits;
+use std::template::render;
+use std::template::render_one;
+use std::template::render_two;
+use std::template::render_three;
+
+const RADIX: u64 = 32;
+const WORD: u64 = 64;
+const BITS: u64 = 128;
+const START: u64 = 16;
+const CORRECTIONS: usize = 2;
+
+fn steps() -> Option<Vec<u8>> uses alloc {
+    let mut term = copy(b"(w, s)")?;
+    let mut n = START;
+    while n > 0
+        decreases n
+    {
+        let size = digits(n)?;
+        term = render_two(b"shiftStep @0@ (@1@)",&size,&term)?;
+        let next = n / 2;
+        if next >= n { return None; }
+        n = next;
+    }
+    Some(term)
+}
+
+fn corrections(lean: bool) -> Option<Vec<u8>> uses alloc {
+    let mut term = if lean { copy(b"(e, residual r d e)")? } else { copy(b"")? };
+    let sign = digits(BITS-1)?;
+    let line = render_one(b"if (r >> @0@) { --digit; r += d; }",&sign)?;
+    for i in 0usize..CORRECTIONS {
+        if lean { term = render_one(b"correct d (@0@)",&term)?; }
+        else if i == 0 { term = copy(&line)?; }
+        else { term = render_two(b"@0@ @1@",&term,&line)?; }
+    }
+    Some(term)
+}
+
+pub fn model(template: &[u8], lean: bool) -> Option<Vec<u8>> {
+    if template.len() == 0 { return None; }
+    let normalization = if lean { steps()? } else { digits(START)? };
+    let values = [digits(RADIX)?,digits(WORD)?,digits(BITS)?,digits(WORD+RADIX)?,digits(BITS-1)?,
+                  normalization,corrections(lean)?];
+    render(&template,&values)
+}
+
+fn carrier() -> Option<Vec<u8>> uses alloc {
+    let bits = digits(BITS)?;
+    render_one(b"mk_u@0@",&bits)
+}
+
+pub fn probe() -> Option<Vec<u8>> {
+    let ty = carrier()?;
+    let signature = render_one(b"static uint8_t mk_fn5(@0@ v0, @0@ v1)",&ty)?;
+    if signature.len() == 0 { return None; }
+    Some(signature)
+}
+
+fn operation(rem: bool) -> Option<Vec<u8>> uses alloc {
+    if rem { copy(b"rem") } else { copy(b"div") }
+}
+
+pub fn route(mode: usize) -> Option<Vec<u8>> {
+    if mode != 1 && mode != 2 { return None; }
+    let rem = mode == 2;
+    let symbol = if rem { copy(b"%")? } else { copy(b"/")? };
+    let prefix = if rem { copy(b"a - b * ")? } else { copy(b"")? };
+    let args = [carrier()?,operation(rem)?,digits(WORD)?,symbol,prefix];
+    let route = render(b"\nstatic inline @0@ mk_w_@1@(@0@ a, @0@ b, int is_signed) {\n    if (b == 0) return 0;\n    if (!((a | b) >> @2@)) return (uint@2@_t)a @3@ (uint@2@_t)b;\n    return @4@mk_w_quotient(a, b, is_signed);\n}\n",&args)?;
+    if route.len() == 0 { return None; }
+    Some(route)
+}
+
+pub fn helpers(template: &[u8], mode: usize, checked: bool) -> Option<Vec<u8>> {
+    if mode > 3 { return None; }
+    let fields = [digits(BITS)?,carrier()?,digits(BITS/8)?,probe()?];
+    let prefix = render(b"typedef unsigned __int@0@ @1@;\n_Static_assert(sizeof(@1@) == @2@ && sizeof(__int@0@) == @2@, \"@0@-bit integer widths\");\n@3@;\nstatic uint8_t mk_fn6(void);\n",&fields)?;
+    let mut out = writer();
+    put(&mut out,&prefix);
+    if mode != 0 {
+        if checked {
+            put(&mut out,b"static _Noreturn void mk_checked_fault(const char *message, size_t length, int status) {\n    (void)fwrite(message, 1, length, stderr);\n    exit(status);\n}\n");
+        }
+        let body = model(&template,false)?;
+        put(&mut out,&body);
+        if mode != 2 { let div = route(1)?; put(&mut out,&div); }
+        if mode != 1 { let rem = route(2)?; put(&mut out,&rem); }
+    }
+    finish(out)
+}
+
+fn guard(out: &mut Writer, index: usize, a: &[u8], b: &[u8], signed: bool) -> Option<()> uses alloc {
+    if index > 1 { return None; }
+    put(&mut out,b"if ((");
+    put(&mut out,&b);
+    put(&mut out,b" == 0");
+    if signed {
+        let args = [copy(&a)?,copy(&b)?,carrier()?,digits(BITS-1)?];
+        let overflow = render(b" || (@0@ == ((@2@)1 << @3@) && @1@ == ~(@2@)0)",&args)?;
+        put(&mut out,&overflow);
+    }
+    let start = 37u64+9*(index as u64);
+    let site = digits(index as u64)?;
+    let lo = digits(start)?;
+    let hi = digits(start+5)?;
+    let message = render_three(b"main::probe#s@0@.div_zero.1 src/main.mkt:@1@..@2@\n",&site,&lo,&hi)?;
+    let literal = octal_bytes(&message)?;
+    put(&mut out,b")) {\nmk_checked_fault(\"");
+    put(&mut out,&literal);
+    put(&mut out,b"\", ");
+    number(&mut out,message.len() as u64);
+    put(&mut out,b", 103);\n}\n");
+    Some(())
+}
+
+pub fn caller(mode: usize, signed: bool, checked: bool) -> Option<Vec<u8>> {
+    if mode > 3 { return None; }
+    let count = if mode == 0 { 0usize } else if mode == 3 { 2usize } else { 1usize };
+    let value = digits((count+2) as u64)?;
+    let ty = carrier()?;
+    let a = render_one(b"((@0@)(v0))",&ty)?;
+    let b = render_one(b"((@0@)(v1))",&ty)?;
+    let header = probe()?;
+    let mut out = writer();
+    put(&mut out,&header);
+    put(&mut out,b" {\n(void)&v0;\n(void)&v1;\n");
+    for i in 0usize..count+1 {
+        if i == count { put(&mut out,b"uint8_t"); } else { put(&mut out,&ty); }
+        let n = digits((i+2) as u64)?;
+        let line = render_one(b" v@0@;\n(void)&v@0@;\n",&n)?;
+        put(&mut out,&line);
+    }
+    for i in 0usize..count {
+        if checked { guard(&mut out,i,&a,&b,signed)?; }
+        let flag = if signed { copy(b"1")? } else { copy(b"0")? };
+        let args = [digits((i+2) as u64)?,operation(mode == 2 || i == 1)?,copy(&a)?,copy(&b)?,flag];
+        let line = render(b"v@0@ = mk_w_@1@(@2@, @3@, @4@);\n",&args)?;
+        put(&mut out,&line);
+    }
+    let lhs = if count == 0 { copy(b"0")? } else { copy(b"2")? };
+    let rhs = if count == 0 { copy(b"1")? } else if count == 1 { copy(b"0")? } else { copy(b"3")? };
+    let last = render_three(b"v@0@ = ((v@1@) == (v@2@));\nreturn v@0@;\n}",&value,&lhs,&rhs)?;
+    put(&mut out,&last);
+    finish(out)
+}

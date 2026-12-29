@@ -1,20 +1,24 @@
 # Linked UTF-8 instruction bounds
 
-The [driver](../utf8_progress.py) binds the Core, linked functions and
-Darwin memcpy import. It keeps the [separate interpreter](../../utf8.py)
-for the scalar and SIMD semantics, including the concrete inputs for the
-changed branches. Makoto builds the rank tables and renders 18 Lean
-modules. The pinned Lean decoders check the proposed rows against the
-linked words. Each theorem also goes through `leanchecker`.
+The [driver](../utf8_progress.sh) runs the [independent interpreter](../../utf8.py)
+for scalar and SIMD semantics, including concrete inputs for the changed
+branches. Makoto builds the rank tables and renders 18 Lean modules.
+The [archive checker](src/archive.mkt) selects the module order, hashes
+the original proof sources and records the linked image in every report.
+It checks the public validator's receipt, vector decoder and scalar model
+before compiling a private scanner. The [Text import proof](../text_calls/README.md)
+uses the same archive checker and binds its report to the observed Core.
+The pinned Lean decoders check the proposed rows against the linked words.
+Each theorem also goes through `leanchecker`.
 
 Use a Kamotsu built from this checkout and the Lean toolchain pinned by
 `formal/lean`. From the repository root run
 
 ```sh
 UTF8_BOUNDS_CHECK_LEAN=1 formal/native/release/utf8_bounds/test.sh
-python3 -B formal/native/release/utf8_progress.py --mode complete \
+sh formal/native/release/utf8_progress.sh --mode complete \
     --image "$IMAGE" --core "$CORE" --out "$PUBLIC"
-python3 -B formal/native/release/utf8_progress.py --mode words \
+sh formal/native/release/utf8_progress.sh --mode words \
     --image "$IMAGE" --core "$CORE" --utf8 "$PUBLIC" --out "$PRIVATE"
 ```
 
@@ -50,3 +54,7 @@ proof sources and report fields, rejects 29 instruction changes and
 eight stale report fields, and can replay all the generated modules.
 The image commands also run the independent interpreter and bind the
 reports to the actual image and proof files.
+
+The local fixture also checks the ordered modules and receipt links for
+all five modes. It compares every scalar certificate digest with its exact
+source and rejects nine inconsistent archives or argument lists.

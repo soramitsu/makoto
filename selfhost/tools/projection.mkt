@@ -1,3 +1,5 @@
+use reduce::reduce_constants;
+use files::bytes_equal;
 use statement::statement_tree;
 use statement::list_item;
 
@@ -202,12 +204,17 @@ fn resolve(a: &[u64], ctx: &[u64], child: usize) -> usize {
     return a[child + 3] as usize;
 }
 
-fn project_source(cases: bool, s: &[u8], m: &mut [u64; 65535], ctx: &mut [u64; 65535], goal: &mut [u64; 1026]) -> bool {
+fn project_source(cases: bool, candidate: usize, s: &[u8], m: &mut [u64; 65535], ctx: &mut [u64; 65535], goal: &mut [u64; 1026]) -> bool {
     if s.len() == 0 || s.len() > 262143 { return false; }
     let mut a: [u64; 65535] = [0; 65535];
     let root = statement_tree(&s, &mut a);
     if root == 0 || root > 65529 || a[2] > 6150 || a[0] > 65535 { return false; }
     if !order(&s, &mut a) { return false; }
+    if candidate != 0 {
+        let interned = candidate_literals(&s, &mut a);
+        if !interned { return false; }
+        if candidate == 2 { reduce_constants(&s, &mut a); }
+    }
     m[0] = 4;
     let mut i: usize = 6;
     while i <= root
@@ -246,6 +253,12 @@ fn project_source(cases: bool, s: &[u8], m: &mut [u64; 65535], ctx: &mut [u64; 6
             }
         }
         let raw = make(&mut m, &mut ctx, op, x, y);
+        // A list occupies one term. split_literals accounts for its
+        // integer children separately in the candidate class budget.
+        if candidate != 0 && (op == 6 || op == 28) {
+            if raw == 0 || raw > 65531 { return false; }
+            m[raw + 3] = 1;
+        }
         let mut p = raw;
         if cases { p = simplify(&mut m, &mut ctx, raw); }
         if p == 0 { return false; }
@@ -351,12 +364,12 @@ fn ordered_context(limit: u64, opening: bool, s: &[u8], m: &mut [u64; 65535], ct
 }
 
 pub fn normalize_cases(s: &[u8], m: &mut [u64; 65535], ctx: &mut [u64; 65535], goal: &mut [u64; 1026]) -> bool {
-    let valid = project_source(true, &s, &mut m, &mut ctx, &mut goal);
+    let valid = project_source(true, 0, &s, &mut m, &mut ctx, &mut goal);
     return valid && goal[0] > 96;
 }
 
 pub fn boolean_source(s: &[u8], m: &mut [u64; 65535], ctx: &mut [u64; 65535], goal: &mut [u64; 1026]) -> bool {
-    return project_source(true, &s, &mut m, &mut ctx, &mut goal);
+    return project_source(true, 0, &s, &mut m, &mut ctx, &mut goal);
 }
 
 pub fn introduce(s: &[u8], m: &mut [u64; 65535], ctx: &mut [u64; 65535], source: &[u64], out: &mut [u64; 1026]) -> bool {
@@ -366,12 +379,50 @@ pub fn introduce(s: &[u8], m: &mut [u64; 65535], ctx: &mut [u64; 65535], source:
 // The focused profile keeps the original syntax for the first selection.
 // Its three context passes use only left-variable definitions.
 pub fn focus_source(s: &[u8], m: &mut [u64; 65535], ctx: &mut [u64; 65535], goal: &mut [u64; 1026]) -> bool {
-    return project_source(false, &s, &mut m, &mut ctx, &mut goal);
+    return project_source(false, 0, &s, &mut m, &mut ctx, &mut goal);
 }
 
 pub fn focus_context(s: &[u8], m: &mut [u64; 65535], ctx: &mut [u64; 65535], source: &[u64], out: &mut [u64; 1026]) -> bool {
     out[0] = 0;
     return ordered_context(1024, false, &s, &mut m, &mut ctx, &source, &mut out);
+}
+
+// Split one original premise at a time under the same ordered facts.
+// Preserve every resulting conjunct until dependency selection.
+pub fn sparse_context(s: &[u8], m: &mut [u64; 65535], ctx: &mut [u64; 65535], source: &[u64], out: &mut [u64; 4098]) -> bool {
+    if source.len() != 1026 || source[0] > 1024 || source[1] > 65531 { return false; }
+    let mut i: usize = 0;
+    while i <= 1024
+        decreases 1025 - i
+    {
+        ctx[i] = 0;
+        i += 1;
+    }
+    m[1] = 32768;
+    let mut batch: [u64; 1026] = [0; 1026];
+    out[0] = 0;
+    i = 0;
+    while i < source[0] as usize
+        decreases source[0] as usize - i
+    {
+        batch[0] = 0;
+        if !split(&s, &mut m, &mut ctx, &mut batch, source[2 + i] as usize, 128) { return false; }
+        if batch[0] > 1024 { return false; }
+        let mut j: usize = 0;
+        while j < batch[0] as usize
+            decreases batch[0] as usize - j
+        {
+            if out[0] >= 4096 { return false; }
+            out[out[0] as usize + 2] = batch[2 + j];
+            out[0] += 1;
+            j += 1;
+        }
+        i += 1;
+    }
+    let rewritten = rewrite(&s, &mut m, &mut ctx, source[1] as usize, 128);
+    if rewritten == 0 { return false; }
+    out[1] = rewritten as u64;
+    return out[0] <= 4096;
 }
 
 pub fn focus_make(m: &mut [u64; 65535], ctx: &mut [u64; 65535], op: u64, l: u64, r: u64) -> usize {
@@ -420,7 +471,7 @@ pub fn case_rewrite(logical: bool, m: &mut [u64; 65535], ctx: &mut [u64; 65535],
 // under the same outer-binder, occurrence and copy-size checks. Keep both
 // arms in the interned pair throughout rewriting and premise selection.
 pub fn prefix_source(s: &[u8], m: &mut [u64; 65535], ctx: &mut [u64; 65535], goal: &mut [u64; 1026]) -> bool {
-    if !project_source(false, &s, &mut m, &mut ctx, &mut goal) { return false; }
+    if !project_source(false, 0, &s, &mut m, &mut ctx, &mut goal) { return false; }
     m[2] = 0;
     return case_scan(false, true, &mut m, &mut ctx, &mut goal, 0);
 }
@@ -531,8 +582,21 @@ fn tree_literals(m: &[u64], ctx: &mut [u64; 65535], p: usize, depth: usize) -> b
     return true;
 }
 
-pub fn tree_case(m: &mut [u64; 65535], ctx: &mut [u64; 65535], g: &mut [u64; 1026]) -> bool {
+pub fn tree_case(fields: bool, m: &mut [u64; 65535], ctx: &mut [u64; 65535], g: &mut [u64; 1026]) -> bool {
     if g[0] > 1024 || g[1] < 4 || g[1] > 65531 || m[2] == 0 || m[2] > 1024 { return false; }
+    // The general case normalizer may copy projected vector fields.
+    // Restore the binder count before focused selection or lowering.
+    let binders = m[2];
+    if fields { m[2] = 0; }
+    let ok = tree_normalize(&mut m, &mut ctx, &mut g);
+    m[2] = binders;
+    return ok;
+}
+
+fn tree_normalize(m: &mut [u64; 65535], ctx: &mut [u64; 65535], g: &mut [u64; 1026]) -> bool
+    requires g[0] <= 1024
+    ensures result ==> g[1] >= 4 && g[1] <= 65531
+{
     let count = g[0] as usize;
     if !case_scan(false, false, &mut m, &mut ctx, &mut g, 0) { return false; }
     let mut fuel: usize = 3;
@@ -564,4 +628,64 @@ pub fn tree_case(m: &mut [u64; 65535], ctx: &mut [u64; 65535], g: &mut [u64; 102
         if !case_scan(false, false, &mut m, &mut ctx, &mut g, 0) { return false; }
     }
     return g[1] >= 4 && g[1] <= 65531;
+}
+
+// The source grammar gives each list occurrence its own byte span.
+// Use one representative for structurally identical literal lists before
+// interning their parent terms, as in the production congruence arena.
+fn candidate_literals(s: &[u8], a: &mut [u64; 65535]) -> bool {
+    let end = a[0] as usize;
+    if end > 65535 { return false; }
+    let mut first: [u64; 4096] = [0; 4096];
+    let mut n: usize = 0;
+    let mut budget: usize = 1048576;
+    let mut i: usize = 6;
+    while i < end
+        invariant n <= 4096
+        decreases end - i
+    {
+        if i > 65529 { return false; }
+        if a[i] == 6 || a[i] == 28 {
+            let lo = a[i + 1] as usize;
+            let hi = a[i + 2] as usize;
+            if lo >= hi || hi > s.len() { return false; }
+            let mut j: usize = 0;
+            let mut found: bool = false;
+            while j < n && !found
+                decreases n - j
+            {
+                let p = first[j] as usize;
+                if p > 65529 || budget == 0 { return false; }
+                budget -= 1;
+                let start = a[p + 1] as usize;
+                let stop = a[p + 2] as usize;
+                if start >= stop || stop > s.len() { return false; }
+                if stop - start == hi - lo {
+                    if budget < hi - lo { return false; }
+                    budget -= hi - lo;
+                    if bytes_equal(&s[lo..hi], &s[start..stop]) {
+                        a[i + 1] = a[p + 1];
+                        a[i + 2] = a[p + 2];
+                        found = true;
+                    }
+                }
+                j += 1;
+            }
+            if !found {
+                if n == 4096 { return false; }
+                first[n] = i as u64;
+                n += 1;
+            }
+        }
+        i += 6;
+    }
+    return true;
+}
+
+// Proposals use the original spelling of each inequality. Only the
+// division-free integer rule evaluates closed subterms before replay.
+pub fn candidate_source(ordered: bool, s: &[u8], m: &mut [u64; 65535], ctx: &mut [u64; 65535], goal: &mut [u64; 1026]) -> bool {
+    let mut mode: usize = 1;
+    if ordered { mode = 2; }
+    return project_source(false, mode, &s, &mut m, &mut ctx, &mut goal);
 }

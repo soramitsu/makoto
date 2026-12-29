@@ -1,0 +1,167 @@
+use std::byte_pattern::all;
+use std::byte_pattern::search;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::occurrences;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::template::render_one;
+use std::template::render_two;
+use std::template::render_three;
+use std::json_members::add;
+use std::json_members::object;
+use std::sha256::hex;
+use matching::ordered;
+use matching::first;
+use matching::values;
+
+fn direction(i: usize, name: &[u8], test: &[u8]) -> bool {
+    if i == 0 { return equal(&name,b"TIEEVEN") && equal(&test,b"error > 0.5 | error == 0.5 & [int_result[0]] == 0b1"); }
+    if i == 1 { return equal(&name,b"POSINF") && equal(&test,b"error != 0.0"); }
+    if i == 2 { return equal(&name,b"NEGINF") && equal(&test,b"false"); }
+    if i == 3 { return equal(&name,b"ZERO") && equal(&test,b"error != 0.0 & int_result < 0"); }
+    i == 4 && equal(&name,b"TIEAWAY") && equal(&test,b"error > 0.5 | error == 0.5 & int_result >= 0")
+}
+
+fn sign(segment: &[u8], integer: &[u8], gate: &[u8], away: bool) -> Option<()> uses alloc {
+    let rule = if away {
+        render_one(b"@@w@@ = gteq(@0@, @@w@@);",&integer)?
+    } else {
+        render_one(b"@@w@@ = lt(@0@, @@w@@);",&integer)?
+    };
+    let hit = search(&segment,&rule,0)?;
+    if hit.captures.len() != 2 { return None; }
+    let zero = render_one(b"(&@0@, INT64_C(0));",&hit.captures[1])?;
+    if find(&segment,&zero,0) >= segment.len() { return None; }
+    if !away {
+        let steps = render_two(b"if (@0@)\n@1@ = lt\nzround_up = @1@;",&gate,&hit.captures[0])?;
+        if !ordered(&segment,&steps) { return None; }
+    }
+    Some(())
+}
+
+fn branch(segment: &[u8], mode: usize, integer: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if occurrences(&segment,b"zround_up = ") != 1 { return None; }
+    let pattern = b"@w@ = @w@(zerror, @w@);";
+    let gates = all(&segment,&pattern)?;
+    let tie = mode == 0 || mode == 4;
+    let count = if tie { 2usize } else if mode == 2 { 0usize } else { 1usize };
+    if gates.len() != count { return None; }
+    for i in 0usize..gates.len() {
+        if i >= gates.len() || gates[i].captures.len() != 3 { return None; }
+        let op = copy(&gates[i].captures[1])?;
+        if tie {
+            if i == 0 && !equal(&op,b"gt_real") { return None; }
+            if i == 1 && !equal(&op,b"eq_real") { return None; }
+        } else if !equal(&op,b"zneq_anyzIrzK") { return None; }
+        let amount = if tie { b"0.5" } else { b"0.0" };
+        let stmt = render_two(b"CONVERT_OF(real, sail_string)(&@0@, \"@1@\");",&gates[i].captures[2],&amount)?;
+        if find(&segment,&stmt,0) >= segment.len() { return None; }
+    }
+    if tie {
+        if gates.len() != 2 || gates[0].captures.len() != 3 || gates[1].captures.len() != 3 { return None; }
+        let start = render_one(b"if (@0@) {@@s@@@@w@@ = true;@@s@@} else {",&gates[0].captures[0])?;
+        let dst = first(&segment,&start)?;
+        let steps = render_two(b"if (@0@) {\n@1@ = @@w@@;\nzround_up = @1@;",&gates[1].captures[0],&dst)?;
+        if !ordered(&segment,&steps) { return None; }
+    }
+    if mode == 0 {
+        let steps = render_one(b"INT64_C(0));\nzinteger_access(@0@, @@w@@);\nupdate_fbits(@@w@@, INT64_C(0), @@w@@);\n== UINT64_C(0b1)",&integer)?;
+        if !ordered(&segment,&steps) { return None; }
+    }
+    if mode == 1 && find(&segment,b"zround_up = zneq_anyzIrzK",0) >= segment.len() { return None; }
+    if mode == 2 && find(&segment,b"zround_up = false;",0) >= segment.len() { return None; }
+    if mode == 3 || mode == 4 {
+        if gates.len() == 0 || gates[0].captures.len() != 3 { return None; }
+        sign(&segment,&integer,&gates[0].captures[0],mode == 4)?;
+    }
+    values(&segment,&pattern,false)
+}
+
+fn join(segment: &[u8], prior: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let exits = all(&segment,b"goto finish_match_@d@;")?;
+    let mut name = copy(&prior)?;
+    for i in 0usize..exits.len() {
+        if i >= exits.len() || exits[i].captures.len() != 1 { return None; }
+        if name.len() == 0 { name = copy(&exits[i].captures[0])?; }
+        else if !equal(&name,&exits[i].captures[0]) { return None; }
+    }
+    Some(name)
+}
+
+fn branches(sail: &[u8], body: &[u8], integer: &[u8], copied: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let directions = all(&sail,b"FPRounding_@w@ => {\n@s@round_up = @l@")?;
+    let cases = all(&body,b"if ((zFPRounding_@w@ != zrounding)) goto @w@;")?;
+    if directions.len() != 5 || cases.len() != 5 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    let mut exit: Vec<u8> = vec_new();
+    for i in 0usize..5 {
+        if i >= directions.len() || i >= cases.len() || directions[i].captures.len() != 2 || cases[i].captures.len() != 2 { return None; }
+        let mode = copy(&directions[i].captures[0])?;
+        let test = copy(&directions[i].captures[1])?;
+        if !direction(i,&mode,&test) || !equal(&cases[i].captures[0],&mode) { return None; }
+        let label = render_one(b"\n  @0@:",&cases[i].captures[1])?;
+        let p = cases[i].end;
+        let end = find(&body,&label,p);
+        if end <= p || end >= body.len() { return None; }
+        exit = join(&body[p..end],&exit)?;
+        let gates = branch(&body[p..end],i,&integer)?;
+        let digest = hex(&body[p..end]);
+        let mut fields: Vec<u8> = vec_new();
+        add(&mut fields,b"mode",&mode,true)?;
+        add(&mut fields,b"test",&test,true)?;
+        add(&mut fields,b"gates",&gates,false)?;
+        add(&mut fields,b"body",&digest,true)?;
+        let row = object(&fields)?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,&row);
+    }
+    put(&mut out,b"]");
+    if exit.len() == 0 { return None; }
+    let mut order = writer();
+    put(&mut order,b"zHaveAltFP(UNIT)\nzUsingAArch32(UNIT)\nz_get_FPCRType_AH(zfpcr)\nzfpexc = not(zaltfp);\n");
+    put(&mut order,b"zFPUnpack__1(&@w@, zop, zfpcr, zfpexc);\nif (have_exception)\n");
+    put(&mut order,b"eq_zFPType(zfptype, zFPType_SNaN)\neq_zFPType(zfptype, zFPType_QNaN)\n");
+    put(&mut order,b"zFPProcessException(zFPExc_InvalidOp, zfpcr);\nif (have_exception)\n");
+    put(&mut order,b"real_power(\nround_down(\nsub_real(\n");
+    let path = render_three(b"finish_match_@0@: ;\nif (zround_up)\nadd_int(&@1@, @1@,\nzSatQ(&@@w@@, @2@, @@w@@, zis_unsigned);\n",&exit,&integer,&copied)?;
+    put(&mut order,&path);
+    put(&mut order,b"if (zoverflow)\nzFPProcessException(zFPExc_InvalidOp, zfpcr);\nif (have_exception)\n");
+    put(&mut order,b"zneq_anyzIrzK(zerror,\nzFPProcessException(zFPExc_Inexact, zfpcr);\nif (have_exception)");
+    let steps = finish(order)?;
+    let events = values(&sail,b"FPProcessException(FPExc_@w@, fpcr)",true)?;
+    if !ordered(&body,&steps) || !equal(&events,b"[\"InvalidOp\",\"InvalidOp\",\"Inexact\"]") ||
+        occurrences(&body,b"zFPProcessException(") != 3 { return None; }
+    finish(out)
+}
+
+pub fn check(sail: &[u8], body: &[u8]) -> Option<Vec<u8>> {
+    let a = first(&sail,b"let value_name : real = @*@;")?;
+    let b = first(&sail,b"int_result : int = @*@;")?;
+    let c = first(&sail,b"let error : real = @*@;")?;
+    let scale = expression::parse(&a)?;
+    let floor = expression::parse(&b)?;
+    let error = expression::parse(&c)?;
+    if !equal(&scale,b"[\"mul\",\"value_name\",[\"pow\",\"2.0\",\"fbits\"]]") ||
+        !equal(&floor,b"[\"floor\",\"value_name\"]") ||
+        !equal(&error,b"[\"sub\",\"value_name\",[\"real\",\"int_result\"]]") { return None; }
+    let rows = assignments::read(&body)?;
+    if rows.len() != 8 || !equal(&rows[2].value,&scale) { return None; }
+    let q = render_one(b"[\"floor\",@0@]",&scale)?;
+    let rem = render_two(b"[\"sub\",@0@,[\"real\",@1@]]",&scale,&q)?;
+    let inc = render_one(b"[\"add\",@0@,1]",&q)?;
+    if !equal(&rows[3].value,&q) || !equal(&rows[5].value,&rem) || !equal(&rows[5].destination,b"zerror") ||
+        !equal(&rows[3].destination,&rows[6].destination) || !equal(&rows[6].value,&inc) || !equal(&rows[7].value,&inc) { return None; }
+    let controls = branches(&sail,&body,&rows[3].destination,&rows[7].destination)?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"scale",&scale,false)?;
+    add(&mut fields,b"floor",&q,false)?;
+    add(&mut fields,b"error",&rem,false)?;
+    add(&mut fields,b"rounding",&controls,false)?;
+    let data = object(&fields)?;
+    if data.len() <= 2 { return None; }
+    Some(data)
+}

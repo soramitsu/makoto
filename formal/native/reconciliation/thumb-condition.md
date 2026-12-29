@@ -20,6 +20,14 @@ The branch-taken result therefore agrees with the fetched default in both source
 
 ## Reproduce
 
+Use a Kamotsu built from this checkout. The [Makoto clause reader](dispatch_clauses/README.md)
+recovers all 85 T16 rows from the original source before checking the
+3,584 branch encodings against the C reader. Newly generated evidence
+includes the clause reader, the [reset reader](thumb_trials/src/main.mkt)
+and the launcher. The [archive check](thumb_condition_archive.py)
+authenticates the original readers in the historical packet and checks
+the revised readers and both native packages against separate hashes.
+
 Use the pinned unmodified 0.19 emission whose SHA-256 is ab457ba8338739e152a52cc057c2b1f256776736fba93196a8bc6d40ac839748. Set arm to the source directory containing src and c, lib to the Sail runtime, gmp to the GMP prefix, lean_bin to Lean 4.30.0's executable directory and work to private scratch. Run from formal/native/reconciliation or the evidence directory.
 
 ~~~bash

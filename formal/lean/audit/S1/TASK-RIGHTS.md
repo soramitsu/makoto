@@ -7,13 +7,13 @@ compiler.
 
 ```sh
 export RUSTUP_TOOLCHAIN=1.94.1 CARGO_INCREMENTAL=0 LEAN_NUM_THREADS=2
-python3 -B formal/lean/audit/S1/check.py --task-rights --release --jobs 1 \
+bash formal/lean/audit/S1/check.sh --task-rights --release --jobs 1 \
   --kamotsu target/release/kamotsu
 ```
 
 The [Makoto generator](render/src/worker.mkt) checks the original and edited
 Core identities, declaration bytes and worker inventory against the
-[fixture](render/fixtures/Worker.json). The [host](production.py) supplies
+[fixture](render/fixtures/Worker.json). The [host](production.sh) supplies
 the Rust observations and independent Core trees and invokes the compiler
 and verifier with the worker package's allocation and thread capabilities.
 

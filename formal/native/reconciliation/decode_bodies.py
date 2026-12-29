@@ -5,6 +5,8 @@ Replay needs Python 3.10+, Kamotsu, the three source bundles and Lean.
 With --sail and --snapshot, regenerate the extension and compare the
 normal effect traces of the 35 reached execution routines as well.
 The symbolic audit is separate from the kernel replay.
+Use --reader-controls to check decoder observations and --primitive-controls
+to check the runtime helpers scoped to the no-fold experiment.
 """
 import argparse
 from collections import Counter
@@ -12,6 +14,7 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 
 if __package__:
@@ -169,11 +172,6 @@ def observe(base, sail, snapshot, *, effect_files=None, controls=False):
         import carry_body
         import execute_bodies
         import sail_correspondence as sc
-    if effect_files is not None:
-        if __package__:
-            from . import condition_body
-        else:
-            import condition_body
     modules, _, tables, additional = sc.project(snapshot, sail)
     # The trajectory rejects Reserved at classification. Inventory also
     # checks every word against its mask before selection.
@@ -206,11 +204,48 @@ def observe(base, sail, snapshot, *, effect_files=None, controls=False):
     report["requests"] = requests
     reached_effects(report, routines, requests, effect_files)
     if effect_files is not None:
-        source, generated = condition_body.inputs(sail, snapshot)
-        effect_files["ConditionObserved"] = condition_body.observed(source, generated)
+        source, generated = condition_inputs(sail, snapshot)
+        effect_files["ConditionObserved"] = condition_observed(source, generated)
         if controls:
-            condition_body.declaration_controls(generated)
+            condition_declarations(generated)
     return canonical(files), canonical(report), (bodies, routines, tables, requests)
+
+
+def condition_spec(name):
+    return read(HERE/"condition_programs"/name, 1 << 20, "missing condition specification")
+
+
+def condition(mode, *inputs):
+    return trajectory.run_checker("reconciliation/condition_programs", [mode], inputs)
+
+
+def condition_inputs(sail, snapshot):
+    if __package__:
+        from . import sail_correspondence as sc
+    else:
+        import sail_correspondence as sc
+    base = read(sail.with_name("v8_base.sail"), 2 << 20, "bad Sail base")
+    check(digest(base) == sc.BASE, "changed Sail base")
+    return json.loads(condition("inputs", base, sc.hidden_dispatch.model(snapshot)))
+
+
+def condition_steps(generated):
+    normalized = condition("c-source", generated.encode()).decode()
+    return decode_syntax.parse(normalized, True)[2]
+
+
+def condition_declarations(generated):
+    steps = condition_steps(generated)
+    types = condition_spec("locals.json")
+    condition("declarations", canonical(steps), types)
+    print(f"Rejected {len(json.loads(types))} changed ConditionHolds local types.")
+
+
+def condition_observed(source, generated):
+    edits = condition_spec("edits.json")
+    payload = condition("syntax", canonical([source, generated]), edits)
+    trees = [decode_syntax.parse(raw, c)[2] for c, raw in json.loads(payload)]
+    return condition("observed", canonical(trees), condition_spec("locals.json"), edits).decode()
 
 
 def effect_check(mode, data, *inputs):
@@ -325,7 +360,92 @@ def verify(reports, base):
         check(expected in extra[mod].splitlines(), "missing theorem "+name)
 
 
+def reader_controls():
+    """Run the native decoder plan through the published reader and optional Lean."""
+    import os
+    from unittest.mock import patch
+
+    def reject(test, *args):
+        try:
+            test(*args)
+        except ValueError as error:
+            return str(error)
+        return ""
+
+    fixture = HERE/"reader_checks"/"fixtures"/"inputs.json"
+    plan = nofold_helpers.native("reader-plan", fixture.read_bytes())
+    inputs, args, locals_, edits, reserved, term, malformed, negative, markers = json.loads(plan)
+    sail, c, fields, example = inputs
+    pairs = [compare_paths(sail, c, fields, values) for values in args]
+    arguments = [(row[0], row[3]) for pair in pairs for row in pair]
+    errors = [reject(condition_declarations, src) for src in locals_]
+    errors += [reject(compare_paths, sail, src, fields, values) for src, values in edits]
+    errors += [reject(compare_paths, sail, c, fields, reserved), reject(lean_term, term)]
+    x, y = map(formula, pairs[1])
+    requests = [(8, 0, 69, args[1], 2, [2, 4])]
+    binding = {69: (2, [x], [y])}
+    check_bindings(binding, requests)
+    errors.append(reject(check_bindings, {69: (2, [x], [y, y])}, requests))
+    errors.append(reject(check_bindings, {69: (2, [((), 3, x[2]), x], [y])}, requests))
+    with patch.object(json, "loads", side_effect=AssertionError("parsed changed input")):
+        for src in malformed:
+            errors.extend((reject(checked, src.encode()), reject(with_effects, {}, src.encode())))
+
+    file_checks = []
+    with TemporaryDirectory() as tmp:
+        name = Path(tmp)/"source"
+        for kind in ("large", "symlink", "fifo"):
+            if kind == "large":
+                with name.open("xb") as file:
+                    file.truncate((1 << 20)+1)
+            elif kind == "symlink":
+                name.symlink_to(__file__)
+            else:
+                os.mkfifo(name)
+            file_checks.append(bool(reject(read, name, 1 << 20, "bad file")))
+            name.unlink()
+
+    kernel = archive = None
+    if os.environ.get("LEAN_BIN"):
+        lean = Path(os.environ["LEAN_BIN"]).resolve()
+        files = {key: (HERE/(key+".lean")).read_text() for key in
+                 ("BodyPrimitives", "SailFields", "EffectLemmas", "EffectLogic", "ConditionCode")}
+        files.update(render_decoders(binding))
+        files["BodyExample"] = example
+        kernel = []
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()/"proof"
+            trajectory.replay(files, root, lean, 2, stack=65536, progress=None)
+            for claim in negative:
+                (root/"Changed.lean").write_text(
+                    "import BodyFunctions\nopen NiuePay.Body\nexample : "+claim+" := by decide +kernel\n")
+                proc = subprocess.run([lean/"lean", "-j1", "Changed.lean"], cwd=root,
+                                      env=dict(os.environ, LEAN_PATH=str(root)),
+                                      text=True, capture_output=True)
+                kernel.append((proc.returncode, proc.stdout+proc.stderr))
+
+    if os.environ.get("MAKOTO_TEST_CORRESPONDENCE"):
+        folder = Path(os.environ["MAKOTO_TEST_CORRESPONDENCE"])
+        raw, effects = ((folder/name).read_bytes() for name in ("bodies.json", "effects.json"))
+        base = trajectory.with_handlers(trajectory.checked((folder/"trajectory.json").read_bytes()))
+        joined = with_effects(assemble(base, raw), effects)
+        changes = []
+        for i, marker in markers:
+            source = (raw, effects)[i]
+            at = source.index(marker.encode())
+            changed = source[:at]+b"Z"+source[at+1:]
+            changes.append(reject(with_effects, {}, changed) if i else reject(checked, changed))
+        archive = len(joined), changes, reject(assemble, {"BodyPlan": ""}, raw)
+
+    data = canonical([arguments, errors, file_checks, kernel, archive])
+    print(nofold_helpers.native("reader", data).decode(), end="")
+
+
 def main():
+    if sys.argv[1:] == ["--primitive-controls"]:
+        return nofold_helpers.observe()
+    if sys.argv[1:] == ["--reader-controls"]:
+        return reader_controls()
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--bundle", type=Path, required=True, help="pinned trajectory.json")
     p.add_argument("--bodies", type=Path, required=True, help="body sources, output with --sail")

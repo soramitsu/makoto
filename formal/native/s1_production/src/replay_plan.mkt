@@ -1,0 +1,388 @@
+use std::bytes::equal;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::byte_fields::line;
+use std::byte_fields::word;
+use std::json::field;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_members::add;
+use std::json_members::add_value;
+
+pub fn reserve(replay: &[u8], model: &[u8], reservation: &[u8]) -> Option<Vec<u8>> {
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"model",&model,false)?;
+    add(&mut fields,b"reservation",&reservation,false)?;
+    add_value(&mut fields,b"support",&replay,field(&replay,0,b"support"))?;
+    files::packet(&fields)
+}
+
+fn emit(w: &mut Writer, name: &[u8]) -> Option<()> uses alloc {
+    if !lean_jobs::qualified(&name) { return None; }
+    put(&mut w,&name);
+    put(&mut w,b"\n");
+    Some(())
+}
+
+fn rows(w: &mut Writer, object: &[u8], key: &[u8]) -> Option<()> uses alloc {
+    let entries = array_offsets(&object,field(&object,0,&key))?;
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let name = string(&object,entries[i])?;
+        emit(&mut w,&name)?;
+    }
+    Some(())
+}
+
+fn rendered(w: &mut Writer, folder: &[u8], file: &[u8], key: &[u8], reservation: bool)
+    -> Option<()> uses alloc,fs
+{
+    let data = files::load(&folder,&file)?;
+    let mut position = 0usize;
+    while position < data.len()
+        decreases data.len()-position
+    {
+        let span = line(&data,position)?;
+        if span.start >= span.end || span.end > data.len() || span.next <= position { return None; }
+        position = span.next;
+        let entry = copy(&data[span.start..span.end])?;
+        let first = word(&entry,0)?;
+        let second = word(&entry,first.next)?;
+        if first.start >= first.end || first.end > entry.len() ||
+            second.start >= second.end || second.end != entry.len() { return None; }
+        let tag = copy(&entry[first.start..first.end])?;
+        let known = if reservation { std::byte_fields::contains_word(b"support modules owners imports claims",&tag) }
+                    else { std::byte_fields::contains_word(b"MODULES NAMES CONTROLS",&tag) };
+        if !known { return None; }
+        if equal(&tag,&key) { emit(&mut w,&entry[second.start..second.end])?; }
+    }
+    Some(())
+}
+
+fn families(w: &mut Writer, folder: &[u8], model: &[u8], key: &[u8]) -> Option<()> uses alloc,fs {
+    let order = b"Extended Tuple Mutable Control Projection Linear Dynamic Array Cross Multi Chain Forest Grid Nest Weighted SignedScale Interleave SignedSlice Dispatch Blend DualSlice DualMix SplitMix FrameLoop SignedTree WideMix MultiFrame ScatterMix Woven";
+    let standalone = b"Extended Tuple Mutable Control Projection Linear Dynamic SignedScale SignedSlice DualSlice";
+    let mut next = 0usize;
+    while next < order.len()
+        decreases order.len()-next
+    {
+        let span = word(&order,next)?;
+        if span.start >= span.end || span.end > order.len() || span.next <= next { return None; }
+        let name = copy(&order[span.start..span.end])?;
+        next = span.next;
+        if equal(&name,b"FrameLoop") {
+            if equal(&key,b"NAMES") {
+                rows(&mut w,&model,b"drop_names")?;
+                rows(&mut w,&model,b"heap_names")?;
+            }
+            if equal(&key,b"CONTROLS") { rows(&mut w,&model,b"heap_controls")?; }
+        }
+        if std::byte_fields::contains_word(&standalone,&name) {
+            let path = concat(&name,b".rows")?;
+            rendered(&mut w,&folder,&path,&key,false)?;
+        } else {
+            let path = std::template::render_one(b"families/@0@.plan",&name)?;
+            let contents = files::load(&folder,&path)?;
+            let plan = std::json_object::checked(&contents)?;
+            rows(&mut w,&plan,&key)?;
+        }
+    }
+    Some(())
+}
+
+fn save(folder: &[u8], file: &[u8], out: Writer) -> Option<()> uses alloc,fs {
+    let bytes = finish(out)?;
+    files::save(&folder,&file,&bytes)
+}
+
+fn claims(w: &mut Writer, folder: &[u8], replay: &[u8], model: &[u8], controls: bool) -> Option<()> uses fs,alloc {
+    rows(&mut w,&replay,b"checked")?;
+    rows(&mut w,&model,b"accumulator")?;
+    families(&mut w,&folder,&model,b"NAMES")?;
+    rows(&mut w,&replay,b"remaining")?;
+    if controls {
+        rows(&mut w,&replay,b"controls")?;
+        rows(&mut w,&model,b"flow_controls")?;
+        rows(&mut w,&model,b"accumulator_controls")?;
+        families(&mut w,&folder,&model,b"CONTROLS")?;
+    }
+    Some(())
+}
+
+pub fn stage(mode: &[u8], replay: &[u8], model: &[u8], folder: &[u8]) -> Option<Vec<u8>> {
+    if folder.len() == 0 { return None; }
+    let mut support = writer();
+    let mut modules = writer();
+    let mut owners = writer();
+    let mut imports = writer();
+    let mut names = writer();
+    let mut generated = writer();
+    if equal(&mode,b"heap") {
+        rows(&mut support,&replay,b"support")?;
+        put(&mut modules,b"Control\nRules\nSoundness\nHeap\nAllocations\nSchemaSyntax\nSchema\n");
+        rows(&mut modules,&model,b"heap_modules")?;
+        put(&mut imports,b"AxiomCheck\nHeapCalls\n");
+        rows(&mut names,&model,b"heap_names")?;
+        rows(&mut names,&model,b"heap_controls")?;
+    } else if equal(&mode,b"drops") {
+        put(&mut support,b"Makoto.Prelude\nAxiomCheck\n");
+        put(&mut modules,b"Control\nRules\nSoundness\nWords\nValues\nLoans\nProjectedFields\n");
+        rows(&mut modules,&model,b"drop_modules")?;
+        put(&mut imports,b"AxiomCheck\nDropRounds\nDropFrames\nDropLinear\n");
+        rows(&mut names,&model,b"drop_names")?;
+    } else if equal(&mode,b"worker") {
+        let data = files::load(&folder,b"worker.json")?;
+        let config = std::json_object::checked(&data)?;
+        rows(&mut support,&config,b"support")?;
+        rows(&mut modules,&config,b"modules")?;
+        put(&mut imports,b"AxiomCheck\nTaskControls\nTaskVariants\n");
+        rows(&mut names,&config,b"targets")?;
+    } else if equal(&mode,b"reserve") {
+        rendered(&mut support,&folder,b"reserve.rows",b"support",true)?;
+        rendered(&mut modules,&folder,b"reserve.rows",b"modules",true)?;
+        rendered(&mut owners,&folder,b"reserve.rows",b"owners",true)?;
+        rendered(&mut imports,&folder,b"reserve.rows",b"imports",true)?;
+        rendered(&mut names,&folder,b"reserve.rows",b"claims",true)?;
+    } else {
+        let controls = equal(&mode,b"controls");
+        if !controls && !equal(&mode,b"plain") { return None; }
+        rows(&mut support,&replay,b"support")?;
+        rows(&mut modules,&replay,b"modules")?;
+        rows(&mut modules,&model,b"drop_modules")?;
+        rows(&mut modules,&model,b"heap_modules")?;
+        families(&mut generated,&folder,&model,b"MODULES")?;
+        claims(&mut names,&folder,&replay,&model,controls)?;
+        rows(&mut imports,&replay,b"imports")?;
+        families(&mut imports,&folder,&model,b"MODULES")?;
+        if controls { put(&mut imports,b"FlowControls\nMutations\n"); }
+        else { put(&mut imports,b"FlowObserved\nRelease\n"); }
+    }
+    let summary = stage_audit(&folder,names,imports)?;
+    save(&folder,b"support",support)?;
+    save(&folder,b"modules",modules)?;
+    save(&folder,b"owners",owners)?;
+    save(&folder,b"generated",generated)?;
+    if summary.len() == 0 { return None; }
+    Some(summary)
+}
+
+fn stage_audit(folder: &[u8], names: Writer, imports: Writer) -> Option<Vec<u8>> uses alloc,fs {
+    let targets = finish(names)?;
+    let used = finish(imports)?;
+    let context = lean_jobs::audit(&used,&targets)?;
+    files::save(&folder,b"claims",&targets)?;
+    files::save(&folder,b"imports",&used)?;
+    files::save(&folder,b"Audit.lean",&context)?;
+    let mut summary = writer();
+    put(&mut summary,b"Replayed all modules and audited the assumptions of ");
+    number(&mut summary,std::bytes::occurrences(&targets,b"\n") as u64);
+    put(&mut summary,b" conclusions.\n");
+    let out = finish(summary)?;
+    if out.len() == 0 { return None; }
+    Some(out)
+}
+
+fn core_case(folder: &[u8], cases: &mut Writer, generated: &mut Writer, name: &[u8],
+             prefix: &[u8], suffix: &[u8], opens: &[u8]) -> Option<()> uses alloc,fs {
+    if !lean_jobs::qualified(&name) { return None; }
+    let module = concat(&prefix,&suffix)?;
+    let file = concat(&name,b".opens")?;
+    files::save(&folder,&file,&opens)?;
+    put(&mut cases,&name);
+    put(&mut cases,b" ");
+    emit(&mut cases,&module)?;
+    emit(&mut generated,&module)
+}
+
+fn core_cases(folder: &[u8], fixture: &[u8], controls: bool, widths: bool)
+    -> Option<Vec<u8>> uses alloc,fs
+{
+    let mut generated = writer();
+    let mut cases = writer();
+    let prefix = string(&fixture,field(&fixture,0,b"module"))?;
+    let primary = string(&fixture,field(&fixture,0,b"main"))?;
+    if !lean_jobs::qualified(&prefix) { return None; }
+    if widths {
+        core_case(&folder,&mut cases,&mut generated,&primary,&prefix,b"Data",b"[]")?;
+    } else {
+        core_case(&folder,&mut cases,&mut generated,&primary,&prefix,b"Observed",b"[]")?;
+        if controls {
+            let edits = array_offsets(&fixture,field(&fixture,0,b"controls"))?;
+            for i in 0usize..edits.len() {
+                if i >= edits.len() { return None; }
+                let name = string(&fixture,field(&fixture,edits[i],b"name"))?;
+                let error = string(&fixture,field(&fixture,edits[i],b"error"))?;
+                let value = std::json_string::encode(&error)?;
+                let failed = std::template::render_one(b"[@0@]",&value)?;
+                core_case(&folder,&mut cases,&mut generated,&name,&prefix,&name,&failed)?;
+            }
+        }
+        let statements = concat(&prefix,b"Statements")?;
+        emit(&mut generated,&statements)?;
+        files::save(&folder,b"statements",&statements)?;
+    }
+    save(&folder,b"cases",cases)?;
+    finish(generated)
+}
+
+pub fn core(folder: &[u8], family: &[u8], controls: bool, config: &[u8], replay: &[u8], plan: &[u8])
+    -> Option<Vec<u8>>
+{
+    if folder.len() == 0 || !std::byte_fields::contains_word(b"sample calls loop rec widths",&family) {
+        return None;
+    }
+    let fixture = files::value(&config,field(&config,0,&family))?;
+    let count = std::json_value::unsigned(&plan,field(&plan,0,b"count"))?;
+    if count == 0 || count > 65536 { return None; }
+    let digits = std::decimal::digits(count)?;
+    files::save(&folder,b"count",&digits)?;
+    let mut support = writer();
+    let mut modules = writer();
+    let mut examples = writer();
+    let mut names = writer();
+    let mut imports = writer();
+    rows(&mut support,&replay,b"support")?;
+    rows(&mut modules,&config,b"common")?;
+    rows(&mut modules,&fixture,b"modules")?;
+    rows(&mut examples,&fixture,b"example")?;
+    rows(&mut names,&plan,b"conclusions")?;
+    let generated = core_cases(&folder,&fixture,controls,equal(&family,b"widths"))?;
+    put(&mut imports,b"AxiomCheck\n");
+    if equal(&family,b"sample") {
+        put(&mut imports,&generated);
+        if controls { put(&mut examples,b"CoreVCFaults\n"); }
+    }
+    let extra = finish(examples)?;
+    put(&mut imports,&extra);
+    let summary = stage_audit(&folder,names,imports)?;
+    save(&folder,b"support",support)?;
+    save(&folder,b"modules",modules)?;
+    files::save(&folder,b"generated",&generated)?;
+    files::save(&folder,b"examples",&extra)?;
+    if summary.len() == 0 { return None; }
+    Some(summary)
+}
+
+fn loan_modules(modules: &mut Writer, regions: &[u8], config: &[u8], borrow: bool) -> Option<()> uses alloc {
+    let rows = array_offsets(&regions,field(&regions,0,b"modules"))?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = string(&regions,rows[i])?;
+        if !equal(&name,b"LoanControls") && !equal(&name,b"LoanExample") { emit(&mut modules,&name)?; }
+    }
+    let extra = array_offsets(&config,field(&config,0,b"modules"))?;
+    for i in 0usize..extra.len() {
+        if i >= extra.len() { return None; }
+        let name = string(&config,extra[i])?;
+        if !borrow || !equal(&name,b"NestedLoanControls") { emit(&mut modules,&name)?; }
+    }
+    if borrow { put(&mut modules,b"MixedTrace\n"); }
+    Some(())
+}
+
+pub fn nested(folder: &[u8], mode: &[u8], config: &[u8], replay: &[u8], pins: &[u8], regions: &[u8])
+    -> Option<Vec<u8>>
+{
+    if folder.len() == 0 || !std::byte_fields::contains_word(b"plain program regions",&mode) { return None; }
+    let mut support = writer();
+    let mut modules = writer();
+    let mut generated = writer();
+    let mut imports = writer();
+    let mut names = writer();
+    let regional = equal(&mode,b"regions");
+    let program = equal(&mode,b"program");
+    rows(&mut support,&replay,b"support")?;
+    if regional {
+        rows(&mut modules,&regions,b"modules")?;
+        rows(&mut names,&regions,b"names")?;
+        put(&mut generated,b"LoanObserved\nLoanClaims\n");
+        put(&mut imports,b"AxiomCheck\nLoanControls\nLoanObserved\nLoanClaims\n");
+    } else {
+        put(&mut support,b"Makoto.Proof.Termination\n");
+        loan_modules(&mut modules,&regions,&config,false)?;
+        let targets = nested::claims(&config,&pins,program)?;
+        put(&mut names,&targets);
+        if program {
+            put(&mut generated,b"NestedLoanClaims\n");
+            rows(&mut generated,&config,b"bridges")?;
+            put(&mut generated,b"NestedLoanProgramObserved\n");
+            put(&mut imports,b"AxiomCheck\nNestedLoanControls\nNestedLoanProgramObserved\n");
+            let mut bridges = writer();
+            rows(&mut bridges,&config,b"bridges")?;
+            save(&folder,b"bridges",bridges)?;
+        } else {
+            put(&mut generated,b"NestedLoanObserved\nNestedLoanClaims\n");
+            put(&mut imports,b"AxiomCheck\nNestedLoanCall\nNestedLoanControls\nNestedLoanObserved\nNestedLoanClaims\n");
+        }
+    }
+    let summary = stage_audit(&folder,names,imports)?;
+    let cases = nested::queue(&folder,&config,&pins,&regions,regional)?;
+    files::save(&folder,b"cases",&cases)?;
+    save(&folder,b"support",support)?;
+    save(&folder,b"modules",modules)?;
+    save(&folder,b"generated",generated)?;
+    if summary.len() == 0 { return None; }
+    Some(summary)
+}
+
+fn borrow_names(names: &mut Writer, plan: &[u8], field_name: &[u8], prefix: &[u8]) -> Option<()> uses alloc {
+    let labels = array_offsets(&plan,field(&plan,0,&field_name))?;
+    for i in 0usize..labels.len() {
+        if i >= labels.len() { return None; }
+        let name = string(&plan,labels[i])?;
+        put(&mut names,b"Loans.Nested.Borrow.");
+        put(&mut names,&prefix);
+        emit(&mut names,&name)?;
+    }
+    Some(())
+}
+
+pub fn borrow(folder: &[u8], mode: &[u8], config: &[u8], proofs: &[u8], pins: &[u8], regions: &[u8])
+    -> Option<Vec<u8>>
+{
+    if folder.len() == 0 || !std::byte_fields::contains_word(b"chain sequence gate",&mode) { return None; }
+    let plan = files::value(&proofs,field(&proofs,0,&mode))?;
+    let batch = array_offsets(&plan,field(&plan,0,b"modules"))?;
+    if batch.len() == 0 { return None; }
+    let root = string(&plan,batch[batch.len()-1])?;
+    let mut support = writer();
+    let mut modules = writer();
+    let mut generated = writer();
+    let mut imports = writer();
+    let mut names = writer();
+    put(&mut support,b"AxiomCheck\nMakoto.Prelude\nCoreJson\nCoreBytes\n");
+    if equal(&mode,b"gate") { put(&mut support,b"Makoto.Proof.Termination\nMakoto.V2\n"); }
+    loan_modules(&mut modules,&regions,&config,true)?;
+    rows(&mut generated,&plan,b"modules")?;
+    put(&mut imports,b"AxiomCheck\n");
+    emit(&mut imports,&root)?;
+    if equal(&mode,b"chain") {
+        borrow_names(&mut names,&plan,b"general",b"")?;
+        borrow_names(&mut names,&plan,b"examples",b"Example.")?;
+    } else {
+        borrow_names(&mut names,&plan,b"general",b"Sequence.")?;
+        if equal(&mode,b"gate") { borrow_names(&mut names,&plan,b"examples",b"Sequence.")?; }
+        else { borrow_names(&mut names,&plan,b"examples",b"Sequence.Demo.")?; }
+    }
+    let summary = stage_audit(&folder,names,imports)?;
+    let declarations = files::load(&folder,b"claims")?;
+    let labels = std::json_lines::strings(&declarations)?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"root",&root,true)?;
+    add(&mut fields,b"names",&labels,false)?;
+    let independent = std::json_members::object(&fields)?;
+    files::save(&folder,b"audit.json",&independent)?;
+    let cases = nested::queue(&folder,&plan,&pins,&regions,false)?;
+    files::save(&folder,b"cases",&cases)?;
+    files::save(&folder,b"plan",&plan)?;
+    save(&folder,b"support",support)?;
+    save(&folder,b"modules",modules)?;
+    save(&folder,b"generated",generated)?;
+    if summary.len() == 0 { return None; }
+    Some(summary)
+}

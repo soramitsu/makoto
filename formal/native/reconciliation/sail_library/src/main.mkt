@@ -1,0 +1,197 @@
+// Stage files only from authenticated Sail inputs. The shell provides
+// bzip2, fresh directories and the external compiler invocation.
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::file_args::path_argument;
+use std::file_snapshot::read;
+use std::file_snapshot::digest;
+use std::fs::write_new;
+use std::fs::create_dir_all;
+use std::json_order::sorted_ascii;
+use std::json_string::encode_ascii;
+use std::path::join;
+use std::sha256::hex;
+use std::ustar::entry;
+use std::ustar::finished;
+
+fn archive() -> [u8;64] {
+    b"5458e69ac0a5d9f52738d1946509c501897f5487accb9610b1f20c30305d23e0"
+}
+
+fn path(root: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match join(&root,&name) {
+        Ok(p) => Some(p),
+        Err(_) => None,
+    }
+}
+
+fn pinned(file: &[u8], limit: usize, expected: &[u8]) -> Option<Vec<u8>> uses fs, alloc {
+    let data = match read(&file,limit) {
+        Ok(data) => data,
+        Err(_) => { return None; },
+    };
+    let sha = hex(&data);
+    if !equal(&sha,&expected) { return None; }
+    Some(data)
+}
+
+fn save(file: &[u8], data: &[u8]) -> Option<()> uses fs {
+    match write_new(&file,&data) {
+        Ok(_) => Some(()),
+        Err(_) => None,
+    }
+}
+
+fn library_file(root: &[u8], name: &[u8], data: &[u8]) -> Option<()> uses fs, alloc {
+    if data.len() > 4194304 { return None; }
+    let dest = path(&root,&name)?;
+    let mut last = 0usize;
+    for i in 0usize..dest.len() {
+        if dest[i] == 47 { last = i; }
+    }
+    if last == 0 || last >= dest.len() { return None; }
+    match create_dir_all(&dest[0..last]) {
+        Ok(_) => {},
+        Err(_) => { return None; },
+    }
+    save(&dest,&data)
+}
+
+fn library(file: &[u8], root: &[u8]) -> Option<Vec<u8>> uses fs, alloc {
+    let data = pinned(&file,55176192,b"7ae56b950c903d9e50c9ec63f645c29147475e27bdbe75a283872d0819188174")?;
+    let prefix = b"sail-0.19/lib/";
+    let mut at = 0usize;
+    let mut count = 0usize;
+    let mut translation = false;
+    let mut w = writer();
+    put(&mut w,b"{\"version\":\"0.19\",\"commit\":\"7ac8131a08d46be253625755d5a985be6920e876\",\"archive\":\"");
+    let pin = archive();
+    put(&mut w,&pin);
+    put(&mut w,b"\",\"library\":{");
+    while at < data.len()
+        decreases data.len()-at
+    {
+        if finished(&data,at) {
+            if count != 123 || !translation { return None; }
+            put(&mut w,b"}}");
+            let text = finish(w)?;
+            return sorted_ascii(&text);
+        }
+        let item = entry(&data,at)?;
+        at = item.next;
+        if item.directory || !starts_with(&item.name,&prefix) { continue; }
+        let n = item.name.len();
+        if n <= prefix.len() || count >= 123 { return None; }
+        let key = encode_ascii(&item.name[prefix.len()..n])?;
+        if equal(&item.name[prefix.len()..n],b"concurrency_interface/translation.sail") {
+            translation = true;
+        }
+        library_file(&root,&item.name[prefix.len()..n],&data[item.start..item.end])?;
+        let hash = hex(&data[item.start..item.end]);
+        if count > 0 { put(&mut w,b","); }
+        put(&mut w,&key);
+        put(&mut w,b":\"");
+        put(&mut w,&hash);
+        put(&mut w,b"\"");
+        count += 1;
+    }
+    None
+}
+
+fn copy_header(src: &[u8], dest: &[u8], name: &[u8], pin: &[u8]) -> Option<()> uses fs, alloc {
+    let from = path(&src,&name)?;
+    let to = path(&dest,&name)?;
+    let data = pinned(&from,1048576,&pin)?;
+    save(&to,&data)
+}
+
+struct Build {
+    model: [u8;64],
+    object: [u8;64],
+}
+
+fn build(kind: &[u8]) -> Option<Build> {
+    if equal(&kind,b"fixed") {
+        return Some(Build {
+            model:b"296a03192944291f21b8619ef83c49e3a71a9bd6b17910c5a5c58c46a4d08b76",
+            object:b"4d9c8abf10047b6a29c4700923148894e3dee86cac7553cfd4782e8a5d600e23",
+        });
+    }
+    if equal(&kind,b"no-fold") {
+        return Some(Build {
+            model:b"8663cfdfca7511dd98a635fe9d22a352c9ecd1a119ab4d77892419a225f39f5f",
+            object:b"b20c7bcfd236821e0c78f1775b07f945020c8ede6dd0050e6b513d9cbc5f14dc",
+        });
+    }
+    if equal(&kind,b"stock") {
+        return Some(Build {
+            model:b"ab457ba8338739e152a52cc057c2b1f256776736fba93196a8bc6d40ac839748",
+            object:b"52a08918ca7be01d4b5d84300778d276e74c75b5e55900aa24976f8e76798d60",
+        });
+    }
+    None
+}
+
+fn stage(inputs: &Build, lib: &[u8], model: &[u8], dest: &[u8]) -> Option<()> uses fs, alloc {
+    copy_header(&lib,&dest,b"cJSON.h",b"fda63720ffad1d007802f62204831018d167084c26e2ce08ad36f11529a90682")?;
+    copy_header(&lib,&dest,b"sail_config.h",b"785fcaedea02c71cda98d00b228cdba937b7ced104169ba32cc22f2a95a99197")?;
+    copy_header(&lib,&dest,b"elf.h",b"b9fa7bbb0320f020caf9dfb3120a1ef7f77af1398dc10f67cf2ce9379d7b982d")?;
+    copy_header(&lib,&dest,b"rts.h",b"d04b6923628ebf4f7667ede697434411b2de0b766b23ab3dca5936fed3608bd7")?;
+    copy_header(&lib,&dest,b"sail.h",b"59fe021abb80ec89b166001569e13f00fee5d5db0619f028ce946b5520144b46")?;
+    copy_header(&lib,&dest,b"sail_failure.h",b"6efe77b0649475421578068a22b40807af896281233e12a0a02c9061b3bdaaf4")?;
+    let source = pinned(&model,536870912,&inputs.model)?;
+    let file = path(&dest,b"armv9.c")?;
+    save(&file,&source)
+}
+
+fn run(mode: &[u8]) -> Option<()> uses fs, alloc, env, io {
+    let a = path_argument(2)?;
+    let b = path_argument(3)?;
+    if equal(&mode,b"authenticate") {
+        let pin = archive();
+        let data = pinned(&a,33554432,&pin)?;
+        return save(&b,&data);
+    }
+    if equal(&mode,b"library") {
+        let report = library(&a,&b)?;
+        print_bytes(&report);
+        return Some(());
+    }
+    let inputs = build(&a)?;
+    if equal(&mode,b"stage") {
+        let source = path_argument(4)?;
+        let dest = path_argument(5)?;
+        return stage(&inputs,&b,&source,&dest);
+    }
+    if !equal(&mode,b"verify") { return None; }
+    let obs = match digest(&b,u64::MAX) {
+        Ok(d) => d,
+        Err(_) => { return None; },
+    };
+    if !equal(&obs.hash,&inputs.object) {
+        eprint_bytes(b"different ");
+        eprint_bytes(&a);
+        eprint_bytes(b" object ");
+        eprint_bytes(&obs.hash);
+        eprint_bytes(b"\n");
+        return None;
+    }
+    print_bytes(&a);
+    print_bytes(b" ");
+    print_bytes(&obs.hash);
+    print_bytes(b"\n");
+    Some(())
+}
+
+fn main() -> u8 uses fs, alloc, env, io {
+    let mut mode = [0u8;32];
+    let n = os_arg(1,&mut mode);
+    if n <= 0 { return 2; }
+    match run(&mode[0..n as usize]) {
+        Some(_) => 0,
+        None => { eprint_bytes(b"different bytes or invalid Sail build input\n"); 1 },
+    }
+}

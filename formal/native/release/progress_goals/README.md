@@ -1,7 +1,7 @@
 # Release progress obligations
 
 The Makoto generator emits a one-line JSON report followed by the exact Lean
-source it hashes. The [control bounds host](../control_bounds.py) binds the
+source it hashes. The [execution-bounds checker](../progress_audit/README.md) binds the
 observations to the linked image and checks both digests. It publishes a
 report only after Lean and leanchecker accept the source.
 
@@ -11,8 +11,8 @@ shasum. The image checks also need the Lean toolchain.
 
 ```sh
 sh formal/native/release/progress_goals/test.sh
-python3 -B formal/native/release/control_bounds.py --mode widths --image "$image" --core "$core" --out "$work/widths"
-python3 -B formal/native/release/control_bounds.py --mode empty --image "$image" --core "$core" --out "$work/empty"
+sh formal/native/release/control_bounds.sh --mode widths --image "$image" --core "$core" --out "$work/widths"
+sh formal/native/release/control_bounds.sh --mode empty --image "$image" --core "$core" --out "$work/empty"
 ```
 
 The fixtures preserve the original three width routines and Text constructor
@@ -40,7 +40,35 @@ standalone replay against a corresponding image, Core and fresh bounds.
 
 ```sh
 release=formal/native/release
-python3 -B "$release/control_bounds.py" --image "$image" --core "$core" --out "$work/bounds"
+sh "$release/control_bounds.sh" --image "$image" --core "$core" --out "$work/bounds"
 python3 -B "$release/acyclic_progress.py" --prefix-only --image "$image" --core "$core" \
     --control "$work/bounds" --out "$work/prefix"
 ```
+
+## Finite execution bounds
+
+The `local` and `transitive` modes decode every instruction in the supplied
+text section. They use `std::graph::finite_costs` to exclude cycles and any
+entry that can reach a cycle. They then keep only the instructions reached
+from a finite entry. A conditional branch takes the larger successor cost.
+An internal call in a transitive proof pays for both the callee and the
+continuation, even when they point to the same instruction. Local proofs
+charge one instruction for a returning call and end at a tail transfer.
+
+Lean checks the balanced table against its instruction decoder, the
+entry costs and a self-branch counterexample. The frame-open observer
+reconstructs the transitive table independently from the image with a
+[separate decoder and fixed-point traversal](../progress_audit/src/reference.mkt).
+
+```sh
+sh formal/native/release/control_bounds.sh --image "$image" --core "$core" --out "$work/bounds"
+sh formal/native/release/control_bounds.sh --image "$image" --core "$core" --out "$work/replay" --replay "$work/bounds/bounds.json"
+```
+
+On the image with SHA-256
+`2b1150f4de4057b829f617219b8e24a08ff7dfcab16d70d21ad49e19c3a84e89`,
+the local proof uses 4,633 instruction rows for 99 entries, including 98
+Core functions. The transitive proof uses 1,264 rows for 46 entries,
+including 45 Core functions. Both generated sources and compiled Lean
+modules matched the independent originals byte for byte. The report also
+fingerprints the Makoto generator and its template.

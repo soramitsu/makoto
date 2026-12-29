@@ -1,0 +1,365 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::bytes::copy;
+use std::bytes::repeat;
+use std::bytes::equal;
+use std::file_args::read_argument;
+use std::json::count;
+use std::json::field;
+use std::json::is_value;
+use std::json::item;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::boolean;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::sha256::hex;
+
+fn entry(d: &[u8], row: usize, column: usize) -> Option<u64> {
+    unsigned(&d,item(&d,row,column))
+}
+
+fn named(d: &[u8], key: &[u8]) -> Option<u64> {
+    unsigned(&d,field(&d,0,&key))
+}
+
+fn write(out: &mut Writer, label: &[u8], value: u64) uses alloc {
+    put(&mut out,&label);
+    number(&mut out,value);
+}
+
+struct Bounds {
+    first: u64,
+    stop: u64,
+    physical: u64,
+    exits: u64,
+}
+
+// Rows originate in crc64_machine's decoder. Only the copy arm precedes
+// the first Barrett reduction. The later arm reads without storing.
+fn bounds(d: &[u8], words: u64) -> Option<Bounds> uses alloc {
+    let wide = array_offsets(&d,item(&d,0,0))?;
+    let exits = array_offsets(&d,item(&d,0,1))?;
+    let small = array_offsets(&d,item(&d,0,2))?;
+    if wide.len() != 2 || small.len() == 0 || small.len() as u64 > words || words > 16384 { return None; }
+    let mut first = 0u64;
+    let mut stop = 0u64;
+    let mut after = 0u64;
+    for i in 0usize..2 {
+        if i >= wide.len() { return None; }
+        let row = wide[i];
+        if boolean(&d,item(&d,row,0))? != (i == 0) { return None; }
+        let start = entry(&d,row,1)?;
+        let end = entry(&d,row,5)?;
+        if start >= end || end > words { return None; }
+        if i == 0 {
+            first = start;
+            after = end;
+        } else if start <= after { return None; }
+    }
+    let mut n = 0u64;
+    for j in 0usize..exits.len() {
+        if j >= exits.len() { return None; }
+        let row = exits[j];
+        if !is_value(&d,item(&d,row,0),b"\"barrett\"") { continue; }
+        let start = entry(&d,row,1)?;
+        let end = entry(&d,row,2)?;
+        if start <= after || start >= end || end > words || n >= 2 { return None; }
+        if n == 0 { stop = end; }
+        n = n+1;
+        after = end;
+    }
+    if n != 2 || stop <= first { return None; }
+    let size = small.len() as u64;
+    if size > 16384 { return None; }
+    Some(Bounds{first:first,stop:stop,physical:6+size,exits:n})
+}
+
+fn window(out: &mut Writer, b: &Bounds) uses alloc {
+    write(&mut out,b"\"first\":",b.first);
+    write(&mut out,b",\"stop\":",b.stop);
+}
+
+// The lane decoder consumes the original skip distance and reduction
+// ordinal. The byte transfer proof consumes the exclusive end and width.
+fn tables(out: &mut Writer, d: &[u8], words: u64, lanes: bool) -> Option<()> uses alloc {
+    let wide = array_offsets(&d,item(&d,0,0))?;
+    let exits = array_offsets(&d,item(&d,0,1))?;
+    let small = array_offsets(&d,item(&d,0,2))?;
+    put(&mut out,b"\"blocks\":[");
+    for i in 0usize..wide.len() {
+        if i >= wide.len() { return None; }
+        if i != 0 { put(&mut out,b","); }
+        let row = wide[i];
+        put(&mut out,b"[");
+        put_json(&mut out,&d,item(&d,row,0))?;
+        let mut prev = entry(&d,row,1)?;
+        write(&mut out,b",",prev);
+        for k in 2usize..5 {
+            let end = entry(&d,row,k)?;
+            if end <= prev || end >= words { return None; }
+            write(&mut out,b",",end-prev);
+            prev = end;
+        }
+        if prev >= entry(&d,row,5)? { return None; }
+        write(&mut out,b",",entry(&d,row,if lanes { 8 } else { 5 })?);
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"],\"mini\":[");
+    for i in 0usize..small.len() {
+        if i >= small.len() { return None; }
+        let row = small[i];
+        let width = entry(&d,row,2)?;
+        let pc = entry(&d,row,3)?;
+        if pc >= words || (width != 4 && width != 2 && width != 1) { return None; }
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        put_json(&mut out,&d,item(&d,row,0))?;
+        put(&mut out,b",");
+        put_json(&mut out,&d,item(&d,row,1))?;
+        write(&mut out,b",",pc);
+        write(&mut out,b",",width);
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"],\"finals\":[");
+    let mut comma = false;
+    for i in 0usize..exits.len() {
+        if i >= exits.len() { return None; }
+        let row = exits[i];
+        if !is_value(&d,item(&d,row,0),b"\"barrett\"") { continue; }
+        let start = entry(&d,row,1)?;
+        let end = entry(&d,row,2)?;
+        if start >= end { return None; }
+        if comma { put(&mut out,b","); }
+        comma = true;
+        write(&mut out,b"[",if lanes { i as u64 } else { start });
+        write(&mut out,b",",if lanes { start } else { end-start });
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+pub fn projections(code: &[u8], layout: &[u8]) -> Option<Vec<u8>> {
+    if code.len() == 0 || code.len()%4 != 0 || code.len() > 65536 { return None; }
+    let words = (code.len()/4) as u64;
+    let b = bounds(&layout,words)?;
+    let mut out = writer();
+    put(&mut out,b"{\"window\":{");
+    window(&mut out,&b);
+    put(&mut out,b"},\"lanes\":{");
+    tables(&mut out,&layout,words,true)?;
+    put(&mut out,b"},\"memory\":{");
+    window(&mut out,&b);
+    put(&mut out,b",");
+    tables(&mut out,&layout,words,false)?;
+    put(&mut out,b"}}");
+    finish(out)
+}
+
+fn file(i: usize) -> Option<Vec<u8>> uses env,fs,alloc {
+    read_argument(i,67108864)
+}
+
+fn json(i: usize) -> Option<Vec<u8>> uses env,fs,alloc {
+    let raw = file(i)?;
+    compact(&raw)
+}
+
+fn hash(out: &mut Writer, label: &[u8], bytes: &[u8]) uses alloc {
+    put(&mut out,&label);
+    let digest = hex(&bytes);
+    put(&mut out,&digest);
+    put(&mut out,b"\"");
+}
+
+fn trace(stores: &mut [u8], packet: &[u8], b: &Bounds, vector: bool) -> Option<u64> uses alloc {
+    let rows = array_offsets(&packet,item(&packet,0,1))?;
+    if rows.len() == 0 { return None; }
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let pc = unsigned(&packet,rows[i])?;
+        if pc >= stores.len() as u64 || (pc >= b.first && pc < b.stop) != vector { return None; }
+        let k = pc as usize;
+        if k >= stores.len() || stores[k] != 0 { return None; }
+        stores[k] = 1;
+    }
+    Some(rows.len() as u64)
+}
+
+// The symbolic observer supplies the independent set of indirect stores.
+// The two native decoders must partition that set, with no duplicates.
+fn footprint(out: &mut Writer, d: &[u8], b: &Bounds, words: usize) -> Option<()> uses env,fs,alloc {
+    let vector = json(6)?;
+    let scalar = json(7)?;
+    let model = file(8)?;
+    let mut stores = repeat(0,words)?;
+    let v = trace(&mut stores,&vector,&b,true)?;
+    let s = trace(&mut stores,&scalar,&b,false)?;
+    let sites = array_offsets(&d,field(&d,0,b"stores"))?;
+    let address = named(&d,b"address")?;
+    write(&mut out,b",\"start\":",address);
+    put(&mut out,b",\"indirect_store_pcs\":[");
+    let mut index = 0usize;
+    for i in 0usize..stores.len() {
+        if i >= stores.len() { return None; }
+        if stores[i] == 0 { continue; }
+        if index >= sites.len() || unsigned(&d,sites[index])? != i as u64 { return None; }
+        if index > 0 { put(&mut out,b","); }
+        if i >= 16384 || address > u64::MAX-4*i as u64 { return None; }
+        number(&mut out,address+4*i as u64);
+        index = index+1;
+    }
+    if index != sites.len() { return None; }
+    let groups = array_offsets(&vector,item(&vector,0,2))?;
+    let mut next = b.first;
+    for i in 0usize..groups.len() {
+        if i >= groups.len() { return None; }
+        let row = groups[i];
+        if entry(&vector,row,0)? != next { return None; }
+        let end = entry(&vector,row,1)?;
+        if end <= next { return None; }
+        next = end;
+    }
+    let paths = item(&scalar,0,2);
+    if next != b.stop || b.stop <= b.first || count(&scalar,paths)? != 96 { return None; }
+    write(&mut out,b"],\"vector_stores\":",v);
+    write(&mut out,b",\"scalar_stores\":",s);
+    write(&mut out,b",\"vector_instructions\":",b.stop-b.first);
+    write(&mut out,b",\"vector_blocks\":",groups.len() as u64);
+    put(&mut out,b",\"scalar_classes\":96,\"scalar_paths\":");
+    put_json(&mut out,&scalar,paths)?;
+    let vector_source = string(&vector,item(&vector,0,0))?;
+    let scalar_source = string(&scalar,item(&scalar,0,0))?;
+    if model.len() == 0 || vector_source.len() == 0 || scalar_source.len() == 0 { return None; }
+    hash(&mut out,b",\"theorems\":{\"CrcCopySlotModel\":\"",&model);
+    hash(&mut out,b",\"CrcCopyVector\":\"",&vector_source);
+    hash(&mut out,b",\"CrcCopyEdges\":\"",&scalar_source);
+    put(&mut out,b"},\"domain\":\"Stable nonwrapping source; non-null writable destination disjoint from the saved word when copying; PMULL and Darwin AArch64.\"}");
+    Some(())
+}
+
+// The host passes source and object files in dependency order. Reread
+// them before publication and bind the sources to the Lean check results.
+fn module_name(i: usize) -> Option<Vec<u8>> uses alloc {
+    if i == 0 { return copy(b"CrcCopyMemory"); }
+    if i == 1 { return copy(b"CrcCopyBytes"); }
+    if i == 2 { return copy(b"CrcScalarBytes"); }
+    if i == 3 { return copy(b"CrcAffine"); }
+    if i == 4 { return copy(b"CrcEdgeRegs"); }
+    if i == 5 { return copy(b"CrcLaneStep"); }
+    if i == 6 { return copy(b"CrcLaneImage"); }
+    if i == 7 { return copy(b"CrcLaneDecode"); }
+    if i == 8 { return copy(b"CrcCopyResult"); }
+    if i == 9 { return copy(b"CrcStoreMutants"); }
+    None
+}
+
+fn modules(out: &mut Writer, d: &[u8], objects: bool) -> Option<()> uses env,fs,alloc {
+    let table = field(&d,0,b"modules");
+    if count(&d,table)? != 10 { return None; }
+    if objects { put(&mut out,b",\"module_sha256\":{"); }
+    else { put(&mut out,b",\"modules\":{"); }
+    for i in 0usize..10 {
+        let key = module_name(i)?;
+        let bytes = file(if objects { 22+i } else { 12+i })?;
+        if bytes.len() == 0 { return None; }
+        let digest = hex(&bytes);
+        if !objects {
+            let expected = string(&d,field(&d,table,&key))?;
+            if !equal(&expected,&digest) { return None; }
+        }
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,b"\"");
+        put(&mut out,&key);
+        put(&mut out,b"\":\"");
+        put(&mut out,&digest);
+        put(&mut out,b"\"");
+    }
+    put(&mut out,b"}");
+    Some(())
+}
+
+fn header(out: &mut Writer, image: &[u8], words: usize) uses alloc {
+    hash(&mut out,b"{\"image_sha256\":\"",&image);
+    write(&mut out,b",\"symbol\":\"_mk_crc64_xz_copy\",\"function_words\":",words as u64);
+}
+
+fn compose(out: &mut Writer, image: &[u8], d: &[u8], b: &Bounds, words: usize, report: &[u8])
+    -> Option<()> uses env,fs,alloc
+{
+    if words > 16384 { return None; }
+    let prior = file(9)?;
+    if !equal(&prior,&report) { return None; }
+    let helper = json(10)?;
+    let changed = json(11)?;
+    let address = named(&d,b"address")?;
+    let id = string(&helper,field(&helper,0,b"image_sha256"))?;
+    let digest = hex(&image);
+    if !equal(&id,&digest) || !is_value(&helper,field(&helper,0,b"symbol"),b"\"_mk_crc64_xz_copy\"") ||
+       named(&helper,b"whole_routine_words")? != words as u64 ||
+       named(&helper,b"function_bytes")? != 4*words as u64 ||
+       named(&helper,b"function_start")? != address { return None; }
+    let mutations = named(&helper,b"mutation_checks")?;
+    if mutations == 0 { return None; }
+    let rows = array_offsets(&changed,0)?;
+    if rows.len() != 4 { return None; }
+    for i in 0usize..4 {
+        if i >= rows.len() { return None; }
+        let pc = unsigned(&changed,field(&changed,rows[i],b"pc_index"))?;
+        let key = field(&changed,rows[i],b"name");
+        if pc < b.first || pc >= b.stop ||
+           (i == 0 && !is_value(&changed,key,b"\"wrongSourceQ\"")) ||
+           (i == 1 && !is_value(&changed,key,b"\"wrongDestinationOffset\"")) ||
+           (i == 2 && !is_value(&changed,key,b"\"mismatchedCursors\"")) ||
+           (i == 3 && !is_value(&changed,key,b"\"wrongSecondSourceQ\"")) { return None; }
+    }
+    let groups = named(&report,b"vector_blocks")?;
+    if groups > 16384 { return None; }
+    header(&mut out,&image,words);
+    write(&mut out,b",\"address\":",address);
+    modules(&mut out,&d,false)?;
+    modules(&mut out,&d,true)?;
+    let object = file(32)?;
+    if object.len() == 0 { return None; }
+    hash(&mut out,b",\"machine_sha256\":\"",&object);
+    write(&mut out,b",\"physical_lane_blocks\":",b.physical);
+    write(&mut out,b",\"barrett_exits\":",b.exits);
+    write(&mut out,b",\"scalar_classes\":",named(&report,b"scalar_classes")?);
+    write(&mut out,b",\"vector_blocks\":",2*groups);
+    write(&mut out,b",\"vector_stores\":",named(&report,b"vector_stores")?);
+    write(&mut out,b",\"scalar_stores\":",named(&report,b"scalar_stores")?);
+    write(&mut out,b",\"machine_mutations\":",mutations);
+    put(&mut out,b",\"copy_mutations\":");
+    put(&mut out,&changed);
+    put(&mut out,b",\"theorem\":\"CrcCopyResult.returned\",\"semantics\":\"Partial correctness of a normally returning block-projected Darwin AArch64 PMULL helper run. The independent Python observer supplies scalar bit forms. Makoto reconstructs the vector phase boundaries and the read and write schedules. Lean checks the extracted scalar maps, local instruction contracts, memory origins and composed trace.\"}");
+    Some(())
+}
+
+pub fn receipt(code: &[u8], layout: &[u8], complete: bool) -> Option<Vec<u8>> {
+    if code.len() == 0 || code.len()%4 != 0 || code.len() > 65536 { return None; }
+    let mut extra = [0u8;1];
+    let more = os_arg(if complete { 33 } else { 9 },&mut extra);
+    if more != -2 { return None; }
+    let words = code.len()/4;
+    let b = bounds(&layout,words as u64)?;
+    let image = file(4)?;
+    let d = json(5)?;
+    let offset = named(&d,b"offset")?;
+    if offset > image.len() as u64 { return None; }
+    let p = offset as usize;
+    if p > image.len() || code.len() > image.len()-p { return None; }
+    if !equal(&code,&image[p..p+code.len()]) { return None; }
+    let mut out = writer();
+    header(&mut out,&image,words);
+    footprint(&mut out,&d,&b,words)?;
+    let report = finish(out)?;
+    if !complete { return Some(report); }
+    let mut full = writer();
+    compose(&mut full,&image,&d,&b,words,&report)?;
+    finish(full)
+}

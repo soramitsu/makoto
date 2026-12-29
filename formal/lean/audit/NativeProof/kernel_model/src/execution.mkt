@@ -1,0 +1,240 @@
+use std::bytes::copy;
+use std::bytes::equal;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::decimal::digits;
+use std::json::field;
+use std::json::count;
+use std::json::only_member;
+use std::json::is_value;
+use std::json_value::string;
+use std::json_value::boolean;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::template::render_one;
+use std::template::render_two;
+use std::template::render_three;
+
+fn number(d: &[u8], p: usize) -> Option<Vec<u8>> uses alloc {
+    digits(unsigned(&d,p)?)
+}
+
+fn operand(d: &[u8], p: usize, typed: bool) -> Option<Vec<u8>> uses alloc {
+    let tagged = only_member(&d,p)?;
+    if is_value(&d,tagged.key,b"\"Copy\"") {
+        let slot = number(&d,tagged.value)?;
+        return render_one(b"(.copy @0@)",&slot);
+    }
+    if !is_value(&d,tagged.key,b"\"Const\"") { return None; }
+    let k = only_member(&d,tagged.value)?;
+    if is_value(&d,k.key,b"\"Bool\"") {
+        let value = if boolean(&d,k.value)? { copy(b"true")? } else { copy(b"false")? };
+        if typed { return render_one(b"(.bool @0@)",&value); }
+        return render_one(b"(.const (.flag @0@))",&value);
+    }
+    if !is_value(&d,k.key,b"\"Int\"") || count(&d,k.value)? != 2 { return None; }
+    let ty = string(&d,field(&d,k.value,b"ty"))?;
+    let text = string(&d,field(&d,k.value,b"value"))?;
+    let n = std::decimal::canonical_u64(&text)?;
+    let tag = if equal(&ty,b"U32") && n <= 4294967295 { copy(b".shift")? }
+        else if equal(&ty,b"Usize") { copy(b".size")? }
+        else if equal(&ty,b"U64") { copy(b".word")? }
+        else { return None; };
+    if typed { return render_two(b"(.number @0@ @1@)",&tag,&text); }
+    render_one(b"(.const (.word @0@))",&text)
+}
+
+fn place(d: &[u8], p: usize) -> Option<Vec<u8>> uses alloc {
+    if count(&d,p)? != 2 { return None; }
+    let local = number(&d,field(&d,p,b"local"))?;
+    let columns = array_offsets(&d,field(&d,p,b"proj"))?;
+    if columns.len() == 0 { return render_one(b"\xe2\x9f\xa8@0@, none\xe2\x9f\xa9",&local); }
+    if columns.len() != 1 || count(&d,columns[0])? != 1 { return None; }
+    let index = number(&d,field(&d,columns[0],b"Index"))?;
+    render_two(b"\xe2\x9f\xa8@0@, some @1@\xe2\x9f\xa9",&local,&index)
+}
+
+fn operator(op: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if equal(&op,b"BitAnd") { return copy(b"mask"); }
+    if equal(&op,b"Add") || equal(&op,b"Sub") || equal(&op,b"Mul") || equal(&op,b"Div")
+        || equal(&op,b"Shr") || equal(&op,b"Eq") || equal(&op,b"Ne") || equal(&op,b"Lt")
+        || equal(&op,b"Le") || equal(&op,b"Gt") { return std::bytes::ascii_lowercase(&op); }
+    None
+}
+
+fn expr(d: &[u8], pos: usize, typed: bool) -> Option<Vec<u8>> uses alloc {
+    let m = only_member(&d,pos)?;
+    let tag = string(&d,m.key)?;
+    let x = m.value;
+    if equal(&tag,b"Use") {
+        let v = operand(&d,x,typed)?;
+        return render_one(b"(.use @0@)",&v);
+    }
+    if equal(&tag,b"Len") || equal(&tag,b"Load") {
+        let p = place(&d,x)?;
+        if equal(&tag,b"Len") { return render_one(b"(.len @0@)",&p); }
+        return render_one(b"(.load @0@)",&p);
+    }
+    if equal(&tag,b"Array") {
+        let entries = array_offsets(&d,x)?;
+        let mut out = writer();
+        for i in 0usize..entries.len() {
+            if i >= entries.len() { return None; }
+            let atom = operand(&d,entries[i],typed)?;
+            if i > 0 { put(&mut out,b", "); }
+            put(&mut out,&atom);
+        }
+        let items = finish(out)?;
+        return render_one(b"(.array [@0@])",&items);
+    }
+    if equal(&tag,b"Binary") && count(&d,x)? == 3 {
+        let op = string(&d,field(&d,x,b"op"))?;
+        let symbol = operator(&op)?;
+        let lhs = operand(&d,field(&d,x,b"lhs"),typed)?;
+        let rhs = operand(&d,field(&d,x,b"rhs"),typed)?;
+        return render_three(b"(.binary .@0@ @1@ @2@)",&symbol,&lhs,&rhs);
+    }
+    if count(&d,x)? != 2 { return None; }
+    if equal(&tag,b"Unary") && is_value(&d,field(&d,x,b"op"),b"\"Not\"") {
+        let value = operand(&d,field(&d,x,b"arg"),typed)?;
+        return render_one(b"(.neg @0@)",&value);
+    }
+    if equal(&tag,b"Repeat") {
+        let value = operand(&d,field(&d,x,b"elem"),typed)?;
+        let len = number(&d,field(&d,x,b"len"))?;
+        return render_two(b"(.repeat @0@ @1@)",&value,&len);
+    }
+    None
+}
+
+fn argument(d: &[u8], at: usize, mode: u8, typed: bool) -> Option<Vec<u8>> uses alloc {
+    let value = only_member(&d,at)?;
+    if mode == 0 && is_value(&d,value.key,b"\"Value\"") {
+        let atom = operand(&d,value.value,typed)?;
+        return render_one(b"(.value @0@)",&atom);
+    }
+    if count(&d,value.value)? != 2 || !is_value(&d,field(&d,value.value,b"proj"),b"[]") { return None; }
+    let slot = number(&d,field(&d,value.value,b"local"))?;
+    if mode == 1 && is_value(&d,value.key,b"\"Shared\"") { return render_one(b"(.shared @0@)",&slot); }
+    if mode == 2 && is_value(&d,value.key,b"\"Mut\"") { return render_one(b"(.mutable @0@)",&slot); }
+    None
+}
+
+fn call(d: &[u8], functions: &[usize], p: usize, typed: bool) -> Option<Vec<u8>> uses alloc {
+    let callee = field(&d,p,b"callee");
+    if count(&d,p)? != 4 || count(&d,callee)? != 1 || !is_value(&d,field(&d,p,b"ghost_args"),b"[]") { return None; }
+    let i = unsigned(&d,field(&d,callee,b"Fn"))? as usize;
+    if i >= functions.len() { return None; }
+    let modes = abi::arguments(&d,functions[i])?;
+    let args = array_offsets(&d,field(&d,p,b"args"))?;
+    if args.len() != modes.len() { return None; }
+    let mut out = writer();
+    for j in 0usize..args.len() {
+        if j >= args.len() || j >= modes.len() { return None; }
+        let value = argument(&d,args[j],modes[j],typed)?;
+        if j > 0 { put(&mut out,b", "); }
+        put(&mut out,&value);
+    }
+    let values = finish(out)?;
+    let dst = number(&d,field(&d,p,b"dst"))?;
+    let id = digits(i as u64)?;
+    render_three(b"(.call @0@ @1@ [@2@])",&dst,&id,&values)
+}
+
+fn simple(d: &[u8], functions: &[usize], tag: &[u8], p: usize, typed: bool) -> Option<Vec<u8>> uses alloc {
+    if equal(&tag,b"Call") { return call(&d,&functions,p,typed); }
+    let n = count(&d,p)?;
+    if equal(&tag,b"Let") && n == 2 {
+        let dst = number(&d,field(&d,p,b"dst"))?;
+        let v = expr(&d,field(&d,p,b"rv"),typed)?;
+        return render_two(b"(.letv @0@ @1@)",&dst,&v);
+    }
+    if equal(&tag,b"Assign") && n == 2 {
+        let target = place(&d,field(&d,p,b"place"))?;
+        let atom = operand(&d,field(&d,p,b"src"),typed)?;
+        return render_two(b"(.assign @0@ @1@)",&target,&atom);
+    }
+    if equal(&tag,b"BoundsCheck") && n == 3 {
+        let dst = number(&d,field(&d,p,b"dst"))?;
+        let i = operand(&d,field(&d,p,b"index"),typed)?;
+        let target = place(&d,field(&d,p,b"place"))?;
+        return render_three(b"(.bounds @0@ @1@ @2@)",&dst,&i,&target);
+    }
+    if equal(&tag,b"Return") && n == 1 {
+        let v = operand(&d,field(&d,p,b"value"),typed)?;
+        return render_one(b"(.ret @0@)",&v);
+    }
+    None
+}
+
+fn translate(d: &[u8], functions: &[usize], pos: usize, typed: bool, fuel: usize)
+    -> Option<Vec<u8>> uses alloc decreases fuel
+{
+    if fuel == 0 { return None; }
+    let entries = array_offsets(&d,pos)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    let keys = [copy(b"kind")?,copy(b"span")?,copy(b"site")?];
+    let loops = [copy(b"head")?,copy(b"cond")?,copy(b"body")?,copy(b"invariants")?,copy(b"decreases")?];
+    for i in 0usize..entries.len() {
+        if i >= entries.len() || !abi::fields(&d,entries[i],&keys) { return None; }
+        let kind = only_member(&d,field(&d,entries[i],b"kind"))?;
+        let tag = string(&d,kind.key)?;
+        let x = kind.value;
+        let line = if equal(&tag,b"If") && count(&d,x)? == 3 {
+            let test = operand(&d,field(&d,x,b"cond"),typed)?;
+            let yes = translate(&d,&functions,field(&d,x,b"then_block"),typed,fuel-1)?;
+            let no = translate(&d,&functions,field(&d,x,b"else_block"),typed,fuel-1)?;
+            render_three(b"(.branch @0@ @1@ @2@)",&test,&yes,&no)?
+        } else if equal(&tag,b"While") && abi::fields(&d,x,&loops) {
+            let head = translate(&d,&functions,field(&d,x,b"head"),typed,fuel-1)?;
+            let test = operand(&d,field(&d,x,b"cond"),typed)?;
+            let body = translate(&d,&functions,field(&d,x,b"body"),typed,fuel-1)?;
+            render_three(b"(.loop @0@ @1@ @2@)",&head,&test,&body)?
+        } else { simple(&d,&functions,&tag,x,typed)? };
+        if i > 0 { put(&mut out,b", "); }
+        put(&mut out,&line);
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+pub fn block(d: &[u8], functions: &[usize], pos: usize, typed: bool) -> Option<Vec<u8>> {
+    if pos >= d.len() { return None; }
+    translate(&d,&functions,pos,typed,513)
+}
+
+fn word_ordinal(d: &[u8], pos: usize, fuel: usize) -> Option<usize> uses alloc decreases fuel {
+    if fuel == 0 || pos >= d.len() { return None; }
+    if d[pos] == 91 {
+        let children = array_offsets(&d,pos)?;
+        for i in 0usize..children.len() {
+            if i >= children.len() { return None; }
+            let found = word_ordinal(&d,children[i],fuel-1)?;
+            if found < d.len() { return Some(found); }
+        }
+    } else if d[pos] == 123 {
+        let node = field(&d,pos,b"Binary");
+        let op = field(&d,node,b"op");
+        if is_value(&d,op,b"\"Eq\"") || is_value(&d,op,b"\"Ne\"") {
+            let k = field(&d,field(&d,node,b"rhs"),b"Const");
+            let tag = field(&d,field(&d,k,b"Int"),b"ty");
+            if is_value(&d,tag,b"\"U64\"") { return Some(tag); }
+        }
+        let pairs = std::json_value::member_offsets(&d,pos)?;
+        for i in 0usize..pairs.len() {
+            if i >= pairs.len() { return None; }
+            let found = word_ordinal(&d,pairs[i].value,fuel-1)?;
+            if found < d.len() { return Some(found); }
+        }
+    }
+    Some(d.len())
+}
+
+pub fn alter_tag(d: &[u8], pos: usize) -> Option<Vec<u8>> {
+    if pos >= d.len() { return None; }
+    let tag = word_ordinal(&d,pos,513)?;
+    if tag >= d.len() { return None; }
+    std::json_edit::replace_value(&d,tag,b"\"Usize\"")
+}

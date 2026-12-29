@@ -1,0 +1,68 @@
+mod proofs;
+mod audit;
+mod leaf;
+mod sail;
+mod index;
+use std::file_args::read_argument;
+use std::bytes::equal;
+
+fn document(n: usize) -> Option<Vec<u8>> uses alloc,env,fs {
+    let bytes = read_argument(n,16777216)?;
+    std::json_object::checked(&bytes)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs {
+    let mode = std::file_args::path_argument(1)?;
+    if equal(&mode,b"index") {
+        let code = read_argument(2,536870912)?;
+        return index::definitions(&code);
+    }
+    if equal(&mode,b"sources") {
+        let names = document(2)?;
+        let interface = read_argument(3,12582912)?;
+        let library = read_argument(4,1048576)?;
+        let files = std::json_value::array_offsets(&names,0)?;
+        if files.len() > 64 { return None; }
+        let mut texts: Vec<Vec<u8>> = vec_new();
+        for i in 0usize..files.len() {
+            let bytes = read_argument(i+5,12582912)?;
+            let room = vec_try_reserve(&mut texts,1);
+            if !room { return None; }
+            vec_push(&mut texts,bytes);
+        }
+        return sail::sources(&names,&texts,&interface,&library);
+    }
+    if equal(&mode,b"observe") {
+        let declarations = document(2)?;
+        let signatures = document(3)?;
+        let full = read_argument(4,33554432)?;
+        let model = read_argument(5,536870912)?;
+        return audit::observe(&declarations,&signatures,&full,&model);
+    }
+    if equal(&mode,b"direct") {
+        let key = read_argument(2,1024)?;
+        let source = read_argument(3,1048576)?;
+        let code = read_argument(4,1048576)?;
+        return audit::direct(&key,&source,&code);
+    }
+    if equal(&mode,b"cases") {
+        let short = document(2)?;
+        return proofs::cases(&short);
+    }
+    if equal(&mode,b"report") {
+        let edges = document(2)?;
+        let leaves = read_argument(3,1048576)?;
+        let logs = document(4)?;
+        let model = read_argument(5,536870912)?;
+        let signatures = read_argument(6,2097152)?;
+        return proofs::report(&edges,&leaves,&logs,&model,&signatures);
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(out) => { print_bytes(&out); 0 },
+        None => { eprint_bytes(b"invalid decoder edges\n"); 1 },
+    }
+}

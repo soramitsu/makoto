@@ -1,17 +1,17 @@
 """Check optimized digest and schema-hash callers, including their inlined stream loops."""
 
 import argparse
-from core_binding import binding_digest
+from dataclasses import asdict, dataclass
+from core_binding import binding_digest, encoded, run_checker
 import json
 import os
 from pathlib import Path
 import subprocess
 
-from flow import linkage, signed
-from macho import Image, require
-from sha_bytes import Machine, Ptr, OtherLength, plus
-from sha_final import bytes_le, symbolic
-from sha_initial import initial
+from macho import Image, linkage, require, signed, words
+from sha_bytes import Machine, Ptr, OtherLength, plus, scalar
+from sha_final import GuardWrites, bytes_le, symbolic
+from sha_test_entries import Test
 
 FORMAL = Path(__file__).resolve().parents[1] / "lean"
 
@@ -37,7 +37,8 @@ class Digest(Machine):
             for g in core["fns"]
             if g["name"] == {"module": "sha512" if self.wide else "sha2", "name": "new"}
         )
-        self.iv = initial(core, self.iv_fn, tag if self.wide else None)
+        request = {"fn": self.iv_fn, "types": core["types"], "tag": tag if self.wide else 0}
+        self.iv = run_checker("initial_effects", ["source"], [encoded(request)])
         self.state0 = list(self.iv[8:72] if self.wide else self.iv[:32])
         self.domain = []
         for st in f["body"]:
@@ -257,6 +258,232 @@ class Digest(Machine):
             r[d] = int(not self.cc(w >> 12 & 15))
         else:
             return super().special(w, pc, r)
+
+
+def stack_argument(word, depth, fp):
+    """Decode a stack operand independently of the Makoto loan generator."""
+    base = {31: -depth, 29: fp}[(word >> 5) & 31]
+    distance = (word >> 10) & 4095
+    return base - distance if word & (1 << 30) else base + distance
+
+
+class GuardedDigest(GuardWrites, Digest):
+    def cut(self, base, code, pc):
+        self.pc = base + 4*pc
+        if code[pc] & 0xff000000 != 0xb4000000:
+            return super().cut(base, code, pc)
+        require(self.saved and not self.loaded and self.sp == -self.depth, "loop outside protected frame")
+        self.abstract = []
+        try:
+            stop = super().cut(base, code, pc)
+            require(stop is not None and self.masked, "digest requires bounded masked block index")
+            call = stop - 3
+            require(call >= 8 and code[call] >> 26 == 37 and
+                    base + 4*(call + signed(code[call] % 2**26, 26)) == self.compressor,
+                    "wrong loop compressor")
+            require(code[call-8] in (0x92401509, 0x92401909) and code[call-6] & 0xffe0fc1f == 0x3820680a,
+                    "indexed byte store is not guarded by the checked mask")
+            fp = -self.guard["frameDepth"]
+            state = Ptr("stack", stack_argument(code[call-2], self.depth, fp))
+            block = Ptr("stack", stack_argument(code[call-1], self.depth, fp))
+            sizes = [(state, self.width // 2), (block, self.width)]
+            actual = [(Ptr(p.region, p.offset+i), 1) for p, n in sizes for i in range(n)] if not self.empty else []
+            require(actual == self.abstract, "summary writes differ from complete compressor/block loans")
+            if not self.empty:
+                self.record(base + 4*call, state, self.width // 2, "stream compressor")
+                self.record(base + 4*(call-6), block, self.width, "indexed stream byte")
+            self.loop_mask = (base + 4*(call-8), code[call-8], base + 4*(call-6), code[call-6], block.offset)
+            return stop
+        finally:
+            self.abstract = None
+
+    def call(self, target):
+        require(self.saved and not self.loaded and self.sp == -self.depth and target == self.finalizer,
+                "unguarded digest finalizer")
+        p = self.destination if self.wide else self.reg[8]
+        n = (len(self.original) if self.good else 0) if self.wide else 32
+        if n:
+            self.record(self.pc, p, n, "finalizer")
+        else:
+            self.record(self.pc, Ptr("stack", -self.depth), 0, "finalizer private stack only")
+        self.abstract = []
+        try:
+            super().call(target)
+            require(self.abstract == [(Ptr(p.region, p.offset+i), 1) for i in range(n)], "callee output domain changed")
+        finally:
+            self.abstract = None
+
+
+def guarded_digest(image, imports, site, raw, core, fn, compressor, finalizer, depth, tag, empty, good, above, events):
+    d = GuardedDigest(image, imports, site, depth, events)
+    d.init_case(core, fn, tag, empty, good)
+    d.out_above = above
+    d.compressor = compressor
+    d.finalizer = finalizer
+    if not good:
+        d.regions["out"] = 0
+    d.run(site["start"], raw)
+    require(d.saved and d.loaded and d.loop and d.finished, "incomplete wrapper control paths")
+    d.regions["out"] = len(d.original)
+    if d.name == "schema_hash":
+        result = bytes_le(d.reg[0], 8) + bytes_le(d.reg[1], 8)
+    else:
+        result = d.bytes_at(d.destination, len(d.original))
+    require(result == (d.finishbytes[:len(d.original)] if good else d.original), "wrapper changed source output")
+    if d.wide:
+        require(d.reg[0] == int(good), "incorrect success bit")
+    return d.loop_mask, len(d.original)
+
+
+SHA_TARGETS = {"sha2::finalize", "sha2::digest", "sha2::digest224",
+               "sha512::finalize", "sha512::digest", "sha256::schema_hash"}
+
+
+@dataclass(frozen=True)
+class ObservedLoan:
+    role: str
+    region: str
+    offset: int
+    size: int | str
+    align: int
+    mutable: bool
+
+
+class ObserveLoans:
+    def cut(self, addr, code, index):
+        self.pc = addr + index*4
+        return super().cut(addr, code, index)
+
+    def call(self, target):
+        name = self.names.get(target)
+        if name in SHA_TARGETS:
+            expected, owner = self.incoming[self.pc]
+            require(target == expected and owner == self.caller, "unbound SHA call")
+            self.observed.append(observe_loans(self, name))
+        return super().call(target)
+
+
+class DomainFixture(ObserveLoans, Test):
+    pass
+
+
+class DomainDigest(ObserveLoans, Digest):
+    pass
+
+
+def observe_loans(machine, name):
+    """Snapshot the arguments before the symbolic callee changes its caller’s memory."""
+    loans = []
+    wide = name.startswith("sha512::")
+
+    def span(role, pointer, size, align=1, mutable=False):
+        require(isinstance(pointer, Ptr) and pointer.region in ("stack", "out"),
+                "unmodeled SHA call loan")
+        region, offset = pointer.region, pointer.offset
+        loans.append(ObservedLoan(role, region, offset, size, align, mutable))
+
+    def slice_arg(role, descriptor, mutable=False):
+        span(role + " descriptor", descriptor, 16, 8, mutable)
+        pointer = machine.io(descriptor, 8)
+        length = machine.io(plus(descriptor, 8), 8)
+        if isinstance(length, OtherLength):
+            require(isinstance(machine, DomainDigest) and length == machine.cap
+                    and pointer == machine.destination and mutable, "unrelated symbolic output capacity")
+            size = "cap"
+        else:
+            size = scalar(length)
+        span(role, pointer, size, mutable=mutable)
+        return size
+
+    tag = None
+    cap = None
+    if name.endswith("::finalize"):
+        ctx = machine.reg[0]
+        span("context", ctx, 216 if wide else 104, 8)
+        if wide:
+            tag = scalar(machine.io(ctx, 4))
+            cap = slice_arg("output", machine.reg[1], True)
+        else:
+            span("output", machine.reg[8], 32, mutable=True)
+    else:
+        slice_arg("input", machine.reg[1 if wide else 0])
+        if wide:
+            tag = scalar(machine.reg[0])
+            cap = slice_arg("output", machine.reg[2], True)
+        elif name != "sha256::schema_hash":
+            span("output", machine.reg[8], 28 if name == "sha2::digest224" else 32, mutable=True)
+    if wide:
+        require(tag in range(4), "invalid SHA tag")
+    external = [x for x in loans if x.region == "out"]
+    if external:
+        require(isinstance(machine, DomainDigest) and len(external) == 1
+                and external[0].mutable and external[0].offset == 0 and
+                external[0].size == ("cap" if wide and not machine.good else len(machine.original)),
+                "private callee changed the caller's output loan")
+    return (machine.pc, machine.sp, name, tag, cap, tuple(loans))
+
+
+def observe_sha_domains(image, core):
+    """Run the independent symbolic caller model and return the live arguments at each BL."""
+    from itertools import product
+
+    imports, _ = linkage(image)
+    entries = image.core_entries(core)
+    names = {addr: "::".join(core["fns"][i]["name"][k] for k in ("module", "name"))
+             for i, (addr, _) in entries.items()}
+    by_name = {name: addr for addr, name in names.items()}
+    incoming = {}
+    for addr in image.starts:
+        code = words(image._function_bytes(addr))
+        for i, w in enumerate(code):
+            if w & 0x7c000000 != 0x14000000:
+                continue
+            target = addr + 4*(i + signed(w % 2**26, 26))
+            if names.get(target) in SHA_TARGETS and (w >> 31 or not addr <= target < addr+4*len(code)):
+                require(w >> 31, "uncertified tail into SHA finalizer or digest")
+                incoming[addr+4*i] = target, names[addr]
+
+    records = []
+
+    def execute(machine, name, addr, data):
+        machine.caller, machine.names = name, names
+        machine.incoming, machine.observed = incoming, records
+        machine.run(addr, data)
+
+    callers = {caller for _, caller in incoming.values()}
+    for i, (addr, data) in entries.items():
+        name = names[addr]
+        if name not in callers:
+            continue
+        f = core["fns"][i]
+        if f["test"]:
+            require(not f["params"] and f["ret"] == "Unit" and not f["effects"] and not f["requires"],
+                    "uncertified SHA fixture inputs")
+            machine = DomainFixture(image, imports, names)
+            execute(machine, name, addr, data)
+            require(machine.reg[0] == 0, "fixture did not return Unit")
+        else:
+            require(name in SHA_TARGETS, "missing production caller proof")
+            wide = name == "sha512::digest"
+            base = "sha512" if wide else "sha2"
+            tags = range(4 if wide else 1)
+            widths = (False, True) if wide else (True,)
+            placements = (False, True) if name == "sha2::digest224" else (False,)
+            for tag, empty, good, above in product(tags, (False, True), widths, placements):
+                machine = DomainDigest(image, imports)
+                machine.init_case(core, f, tag, empty, good)
+                machine.out_above = above
+                machine.compressor = by_name[base + "::compress"]
+                machine.finalizer = by_name[base + "::finalize"]
+                if not good:
+                    machine.regions["out"] = 0
+                execute(machine, name, addr, data)
+                require(machine.loop and machine.finished, "missing live production path")
+    require({r[0] for r in records} == incoming.keys() and len(incoming) == 26,
+            "not every SHA finalizer/digest call executed")
+    observed = [[pc, low, name, tag, cap, [asdict(span) for span in loans]]
+                for pc, low, name, tag, cap, loans in dict.fromkeys(records)]
+    return observed, incoming, names
 
 
 def run(img, core, out):

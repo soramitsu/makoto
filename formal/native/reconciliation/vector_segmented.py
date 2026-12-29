@@ -9,23 +9,23 @@ checks its consistency, not that the recorded model execution occurred.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
-from struct import unpack_from
+from struct import pack, unpack
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 
 if __package__:
-    from . import vector_sail as sail, vector_segments as seg, vector_footprint as footprint
-    from . import vector_schedule as schedule, vector_verify
+    from . import vector_sail as sail, vector_segments as seg
+    from . import vector_verify
 else:
     import vector_sail as sail
     import vector_segments as seg
-    import vector_footprint as footprint
-    import vector_schedule as schedule
     import vector_verify
 
 HERE = Path(__file__).resolve().parent
@@ -63,16 +63,8 @@ def write(path, row):
 
 
 def instrument(runtime):
-    """Add read-only observations at the pinned C runtime byte primitives."""
-    check(digest(runtime) == sail.LIB["rts.c"], "changed Sail runtime")
-    source = runtime.decode()
-    for sig, writing in (("uint64_t read_mem(uint64_t address)", "false"),
-                         ("void write_mem(uint64_t address, uint64_t byte)", "true")):
-        key = sig+"\n{"
-        check(source.count(key) == 1, "different Sail byte primitive")
-        source = source.replace(key, key+"\n  extern void trace_access(uint64_t, bool);\n"
-                                f"  trace_access(address, {writing});")
-    return source.encode()
+    """Authenticate the runtime and instrument its byte primitives in Makoto."""
+    return run_checker("reconciliation/step_controls", ["segmented"], [runtime])
 
 
 def prepare(work, snapshot, runtime):
@@ -91,7 +83,7 @@ class Trial:
     states: list
     plan: dict
     pcs: list
-    observer: footprint.Observer
+    observer: seg.Observer
 
     def spans(self, i):
         return seg.install(i, self.states[i], self.live, self.columns)
@@ -111,12 +103,22 @@ def propose(evidence):
     check(sys.byteorder == "little", "little-endian host required")
     images, _, data = sail.inputs(evidence, "chain")
     live, columns, prefixes = seg.fixtures(data)
-    pcs = []
-    plan = schedule.audit(data, columns=columns, observe=lambda _, b: pcs.append(b))
+    sizes = (1, 8, 8, 8, 8, 8, 8, 1)
+    check(len(columns) == 8 and all(type(col) is bytes and len(col) == width*1_000_000
+                                   for col, width in zip(columns, sizes, strict=True)), "different retail input")
+    raw = run_checker("reconciliation/retail_schedule", ["raw-input"], [data, b"".join(columns)])
+    report, _, offsets = raw.partition(b"\n")
+    plan, pcs, pos = json.loads(report), [], 0
+    for phase in plan["segments"]:
+        end = pos + 4*phase["steps"]
+        check(end <= len(offsets), "short trace")
+        pcs.append(offsets[pos:end])
+        pos = end
+    check(pos == len(offsets), "trailing trace")
     check(plan["prefixes"] == [p.hex() for p in prefixes] and
           plan["image_sha256"] == images[0] and plan["base"] == seg.BASE and
           len(plan["segments"]) == len(pcs) == N, "wrong schedule")
-    observer = footprint.Observer()
+    observer = seg.Observer()
     states = seg.candidates(live, columns, prefixes, observer)
     check(len(states) == N+1 and len(observer.records) == N and states[0] == seg.opening(),
           "incomplete retail candidates")
@@ -131,27 +133,25 @@ def run(prog, folder, request):
         subprocess.run([prog], input=request, stdout=out, check=True, cwd=folder)
 
 
+FOOTPRINT = "reconciliation/memory_footprint"
+COLUMNS = ("kind", "scheduled", "collected", "waived", "payments", "assessed_count", "assessed_fee", "flags")
+
+
 def response(payload, spans):
-    check(len(payload) == 800+sum(len(b) for _, b in spans), "wrong state packet size")
-    marker, count, pc = unpack_from("<3Q", payload)
-    check(marker == 0x5341494c and 0 < count <= LIMIT, "wrong state packet")
-    regs = dict(zip(sail.SCALAR, unpack_from("<33Q", payload, 24), strict=True))
-    check(not regs["nzcv"] & ~0xf0000000, "malformed NZCV")
-    off = 24+8*len(sail.SCALAR)
-    for q in sail.Q:
-        regs[q] = int.from_bytes(payload[off:off+16], "little")
-        off += 16
-    regs["pc"] = pc
-    memory = []
-    for i, (_, original) in enumerate(spans):
-        cell = payload[off:off+len(original)]
-        if i < 2:
-            memory.append(cell)
-        else:
-            check(cell == original, f"changed object {i}")
-        off += len(original)
-    check(off == len(payload), "trailing Sail data")
-    return count, seg.State(regs, *memory)
+    """Decode the native checker result in the register order of the C adapter."""
+    sizes = [len(data) for _, data in spans]
+    initial = pack(f"<{1+len(spans)}Q", len(spans), *sizes)+b"".join(data for _, data in spans)
+    fields, stack, result = json.loads(run_checker(FOOTPRINT, ["response"], [payload, initial]))
+    registers = dict(zip(["pc"]+sail.SCALAR+sail.Q, fields[1:], strict=True))
+    return fields[0], seg.State(registers, bytes.fromhex(stack), bytes.fromhex(result))
+
+
+def _observation(index, observed):
+    counts, masks = observed
+    check(0 <= index <= 32 and len(counts) == len(masks), "wrong footprint shape")
+    rows = b"".join(pack("<QQQ", read, write, len(mask))
+                    for (read, write), mask in zip(counts, masks, strict=True))
+    return pack("<QQ", index, len(counts))+rows+b"".join(masks)
 
 
 def validate(trial, i, out, pcs, memory):
@@ -165,9 +165,9 @@ def validate(trial, i, out, pcs, memory):
     check(got.registers == want.registers, f"register mismatch {i}")
     check(got.stack == want.stack and got.result == want.result, f"memory mismatch {i}")
     seg.post(i, before, got, trial.prefixes)
-    observed = trial.observer.records[i]
-    footprint.contract(i, observed, trial.columns[0])
-    accesses = footprint.compare(memory, observed, pcs, index=i, image=trial.live[2][1])
+    observed = _observation(i, trial.observer.records[i])
+    run_checker(FOOTPRINT, ["contract"], [observed, trial.columns[0]])
+    accesses = json.loads(run_checker(FOOTPRINT, ["compare"], [observed, trial.live[2][1], pcs, memory]))
     return dict(index=i, trace=step, entry=before.identity(), exit=got.identity(),
                 request_sha256=digest(trial.request(i)), response_sha256=digest(out), memory=accesses)
 
@@ -195,7 +195,7 @@ def verify(trial, archive):
     tail = sum(item["trace"].get("suffix", 0) for item in parts)
     check(groups*256+tail == seg.ce.ROWS and len(trial.prefixes) == 17, "wrong receipt partition")
     objects = [o for item in parts for o in item["memory"]["objects"].values()]
-    columns = [item["memory"]["objects"][k] for item in parts[1::2] for k in footprint.OBJECTS[5:]]
+    columns = [item["memory"]["objects"][k] for item in parts[1::2] for k in COLUMNS]
     check(all(o["writes"] == 0 for o in columns) and
           parts[-1]["memory"]["objects"]["result"]["written_extent"] == 96,
           "wrong publication or column writes")
@@ -306,7 +306,118 @@ def qualify(evidence, output, snapshot, runtime, gmp, jobs, archive, lean_bin):
     return report(output, result, mode, source, lean)
 
 
+def _observed(f, *args):
+    try:
+        f(*args)
+    except ValueError as error:
+        return str(error)
+    return ""
+
+
+def _source_controls():
+    """Exercise the real file reader, Python value boundary and Unicorn hooks."""
+    with TemporaryDirectory() as tmp:
+        folder = Path(tmp)/"archive"
+        folder.mkdir()
+        for name in SIZES:
+            (folder/name).write_bytes(name.encode())
+        roles = [b.decode() for b in read_segment(folder)]
+        (folder/"pc.bin").unlink()
+        (folder/"pc.bin").symlink_to(folder/"out")
+        errors = [_observed(read_segment, folder)]
+    errors.extend([_observed(instrument, b"void write_mem(uint64_t address, uint64_t byte)\n{"),
+                   _observed(qualify, None, None, Path("snapshot"), None, None, 1, Path("archive"), None),
+                   _observed(qualify, None, None, None, None, None, 1, None, None)])
+    first = seg.opening()
+    for name, bad in (("x31", 0), ("q31", 1 << 128), ("x18", False),
+                      ("sp", 1 << 64), ("nzcv", 1), ("pc", -1)):
+        errors.append(_observed(snapshot, replace(first, registers={**first.registers, name: bad})))
+    errors.append(_observed(snapshot, replace(first, result=first.result[1:])))
+    errors.append(_observed(snapshot, replace(first, stack=first.stack+b"\0")))
+    errors.append(_observed(render_checkpoints, {"segments": []}, [first]))
+    ledger = pack("<12Q", *range(12))
+    last = replace(first, registers={**first.registers, "pc": seg.ce.RETURN}, result=seg.publication(ledger))
+    seg.post(32, first, last, [ledger]*17)
+    errors.append(_observed(seg.post, 31, first, last, [ledger]*17))
+    errors.append(_observed(seg.post, 32, first, replace(last, result=ledger), [ledger]*17))
+
+    obs = seg.Observer()
+    spans = [(seg.STACK, bytes(8)), (seg.ce.RESULT, bytes(96)), (seg.ce.CAPTURE, bytes(8)),
+             (seg.ce.HEADER, bytes(192)), (seg.BASE, bytes(8))]
+    stopped = []
+    cpu = SimpleNamespace(emu_stop=lambda: stopped.append(True))
+    read_mode, write_mode = seg.uc.UC_MEM_READ, seg.uc.UC_MEM_WRITE
+    obs.begin(0, spans)
+    obs.access(cpu, write_mode, seg.STACK+2, 3, 0, None)
+    obs.access(cpu, read_mode, seg.STACK+4, 4, 0, None)
+    obs.end()
+    counts, masks = obs.records[0]
+    obs.begin(1, spans+[(p, bytes(8)) for p in seg.ce.BASES])
+    for p in seg.ce.BASES:
+        obs.access(cpu, read_mode, p, 8, 0, None)
+    obs.end()
+    for mode, addr in ((read_mode, seg.STACK+1), (write_mode, seg.ce.CAPTURE), (write_mode, seg.ce.RESULT),
+                       (read_mode, seg.BASE), (read_mode, seg.ce.HEADER-1)):
+        obs.begin(2, spans)
+        obs.access(cpu, mode, addr, 8, 0, None)
+        errors.append(_observed(obs.end))
+    values = [roles, snapshot(first), list(unpack("<12Q", last.result)), counts[0], masks[0].hex(),
+              [mask.hex() for mask in obs.records[1][1][5:]], len(stopped)]
+    return int(run_checker(FOOTPRINT, ["observations"], [encoded(values), encoded(errors)]))
+
+
+def _archive_controls(evidence, archive):
+    trial = propose(evidence)
+    packet = read_segment(archive/"31")
+    validate(trial, 31, *packet)
+    files, prefix_offsets, register_names = json.loads(run_checker(FOOTPRINT, ["plan"], []))
+    errors = []
+    for index, edits in enumerate(files):
+        for offset, mask in edits:
+            changed = list(packet)
+            raw = bytearray(changed[index])
+            raw[offset] ^= mask
+            changed[index] = bytes(raw)
+            errors.append(_observed(validate, trial, 31, *changed))
+
+    plan, states = trial.plan, trial.states
+    prefixes = plan["prefixes"]
+    proof = (HERE/"RetailPrefixes.lean").read_bytes()
+    check_records(proof, prefixes)
+    for offset in prefix_offsets:
+        edited = bytearray.fromhex(prefixes[7])
+        edited[offset] ^= 1
+        errors.append(_observed(check_records, proof, [*prefixes[:7], edited.hex(), *prefixes[8:]]))
+    render_checkpoints(plan, states)
+    steps = [dict(s) for s in plan["segments"]]
+    steps[0]["steps"] -= 1
+    steps[1]["steps"] += 1
+    errors.append(_observed(render_checkpoints, dict(plan, segments=steps), states))
+    for key in register_names:
+        regs = dict(states[1].registers)
+        regs[key] ^= 1
+        changed = [states[0], replace(states[1], registers=regs), *states[2:]]
+        errors.append(_observed(render_checkpoints, plan, changed))
+    return int(run_checker(FOOTPRINT, ["recorded"], [encoded(errors)]))
+
+
+def _controls():
+    parser = argparse.ArgumentParser(description="Observe source, frame and optional archive mutations")
+    parser.add_argument("--controls", action="store_true", required=True)
+    parser.add_argument("--evidence", type=Path, default=HERE.parents[2]/"target/services-02")
+    parser.add_argument("--archive", type=Path)
+    args = parser.parse_args()
+    archive = args.archive or os.environ.get("MAKOTO_SAIL_SEGMENTS")
+    result = dict(rejected=_source_controls())
+    if archive:
+        result["archive_rejected"] = _archive_controls(args.evidence, Path(archive))
+    print(json.dumps(result, indent=2))
+
+
 if __name__ == "__main__":
+    if "--controls" in sys.argv[1:]:
+        _controls()
+        sys.exit(0)
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ("evidence", "output", "snapshot", "runtime", "gmp", "archive"):
         parser.add_argument("--"+key, type=Path, required=key in ("evidence", "output"))

@@ -1,0 +1,396 @@
+mod formatter;
+mod walk;
+mod context;
+mod site;
+mod stack;
+
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::byte_writer::decimal_words_le;
+use std::bytes::concat;
+use std::decimal::digits;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json::is_value;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::json_string::encode;
+use std::json_members::add;
+use std::file_args::read_argument;
+use std::template::Bindings;
+use std::template::bind;
+use std::template::render_named;
+use std::template::render_one;
+use std::template::render_two;
+use std::sha256::hex;
+
+fn value(doc: &[u8], row: usize, key: &[u8]) -> Option<u64> {
+    unsigned(&doc,field(&doc,row,&key))
+}
+
+fn list(doc: &[u8], key: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let pos = field(&doc,0,&key);
+    let items = array_offsets(&doc,pos)?;
+    let mut out = writer();
+    put(&mut out,b"#");
+    put_json(&mut out,&doc,pos)?;
+    finish(out)
+}
+
+fn config(doc: &[u8], starts: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    let imports = list(&doc,b"imports")?;
+    let exits = list(&doc,b"exits")?;
+    let probes = list(&doc,b"probes")?;
+    put(&mut out,&starts);
+    put(&mut out,b",");
+    put(&mut out,&imports);
+    put(&mut out,b",");
+    put(&mut out,&exits);
+    put(&mut out,b",");
+    put(&mut out,&probes);
+    finish(out)
+}
+
+fn decimal(fields: &mut Bindings, name: &[u8], n: u64) -> Option<()> uses alloc {
+    let value = digits(n)?;
+    bind(&mut fields,&name,&value)
+}
+
+fn visit(fields: &mut Bindings, doc: &[u8]) -> Option<()> uses alloc {
+    let mut declarations = writer();
+    let mut children = writer();
+    let mut visits = writer();
+    let mut cases = writer();
+    let mut proofs = writer();
+    let rows = array_offsets(&doc,0)?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        let source = site::declaration(&doc,row)?;
+        put(&mut declarations,&source);
+        let pc = digits(value(&doc,row,b"pc")?)?;
+        let dst = digits(value(&doc,row,b"target")?)?;
+        let step = render_two(b"(@0@,@1@)",&pc,&dst)?;
+        let child = render_two(b"  | @0@ => At@1@ sp\n",&step,&pc)?;
+        let close = render_one(b"  · exact child@0@ _ room\n",&pc)?;
+        put(&mut children,&child);
+        put(&mut proofs,&close);
+        if i > 0 {
+            put(&mut visits,b",");
+            put(&mut cases,b" | ");
+        }
+        put(&mut visits,&step);
+        put(&mut cases,b"rfl");
+    }
+    let code = finish(declarations)?;
+    let pattern = finish(children)?;
+    let order = finish(visits)?;
+    let branches = finish(cases)?;
+    let terms = finish(proofs)?;
+    bind(&mut fields,b"declarations",&code)?;
+    bind(&mut fields,b"children",&pattern)?;
+    bind(&mut fields,b"visits",&order)?;
+    bind(&mut fields,b"cases",&branches)?;
+    bind(&mut fields,b"proofs",&terms)
+}
+
+struct Templates {
+    source: Vec<u8>,
+    walk: Vec<u8>,
+    cfg: Vec<u8>,
+}
+
+fn bind_guard(fields: &mut Bindings, g: &context::Guard) -> Option<()> uses alloc {
+    if g.next < 4 { return None; }
+    bind(&mut fields,b"guard_model",&g.model)?;
+    bind(&mut fields,b"guard_theorem",&g.theorem)?;
+    bind(&mut fields,b"binders",&g.binders)?;
+    bind(&mut fields,b"observes",&g.observes)?;
+    decimal(&mut fields,b"guard_branch",g.next-4)?;
+    decimal(&mut fields,b"guard_next",g.next)?;
+    decimal(&mut fields,b"guard_fail",g.fail)?;
+    Some(())
+}
+
+fn generate(t: &Templates, g: &context::Guard, fid: u64, pc: u64, mutation: u64, depth: u64,
+            code: &[u8], calls: &[u8], format: bool) -> Option<Vec<u8>> uses alloc {
+    let mut words = writer();
+    decimal_words_le(&mut words,&code,true);
+    let machine = finish(words)?;
+    let names: Vec<Vec<u8>> = vec_new();
+    let values: Vec<Vec<u8>> = vec_new();
+    let mut fields = Bindings { names:names, values:values };
+    if format {
+        bind(&mut fields,b"formatter_import",b"import FormatProgress\n")?;
+        bind(&mut fields,b"formatter_axioms",b" ++ (← collectAxioms ``FormatProgress.helperReturns)")?;
+    } else {
+        bind(&mut fields,b"formatter_import",b"")?;
+        bind(&mut fields,b"formatter_axioms",b"")?;
+    }
+    if g.next < 4 || mutation < pc || (mutation-pc)%4 != 0 || mutation-pc >= code.len() as u64 { return None; }
+    bind_guard(&mut fields,&g)?;
+    decimal(&mut fields,b"fid",fid)?;
+    decimal(&mut fields,b"pc",pc)?;
+    decimal(&mut fields,b"mutation",(mutation-pc)/4)?;
+    decimal(&mut fields,b"depth",depth)?;
+    decimal(&mut fields,b"length",(code.len()/4) as u64)?;
+    bind(&mut fields,b"code",&machine)?;
+    bind(&mut fields,b"cfg",&t.cfg)?;
+    bind(&mut fields,b"walk",&t.walk)?;
+    visit(&mut fields,&calls)?;
+    render_named(&t.source,&fields.names,&fields.values)
+}
+
+fn entry(ctx: &context::Inputs, t: &Templates, doc: &[u8], row: usize, code: &[u8], format: bool,
+         entries: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc,fs {
+    let name_at = field(&doc,row,b"name");
+    if !is_value(&doc,field(&doc,name_at,b"module"),b"\"literal\"") ||
+        !is_value(&doc,field(&doc,row,b"ret"),b"\"Unit\"") ||
+        count(&doc,field(&doc,row,b"params"))? != 0 ||
+        count(&doc,field(&doc,row,b"requires"))? != 0 ||
+        count(&doc,field(&doc,row,b"effects"))? != 0 ||
+        value(&doc,row,b"paths")? == 0 || value(&doc,row,b"excluded")? != 0 { return None; }
+    let label = string(&doc,field(&doc,name_at,b"name"))?;
+    let name = concat(b"literal::",&label)?;
+    let fid = value(&doc,row,b"fid")?;
+    let pc = value(&doc,row,b"start")?;
+    let g = context::guard(&ctx,&name,pc)?;
+    let calls = stack::calls(&doc,field(&doc,row,b"frames"))?;
+    let depth = context::certify(&ctx,&name,&calls)?;
+    let mutation = value(&calls,item(&calls,0,0),b"pc")?;
+    let src = generate(&t,&g,fid,pc,mutation,depth,&code,&calls,format)?;
+    let id = digits(fid)?;
+    let module = concat(b"LiteralFixture",&id)?;
+    let claim = concat(&module,b".nativeReturns")?;
+    let machine_hash = hex(&code);
+    let proof_hash = hex(&src);
+    let address = digits(pc)?;
+    let edit = digits(mutation)?;
+    if g.next < 4 { return None; }
+    let branch = digits(g.next-4)?;
+    let mut data: Vec<u8> = vec_new();
+    add(&mut data,b"pc",&address,false)?;
+    add(&mut data,b"machine_sha256",&machine_hash,true)?;
+    add(&mut data,b"proof_sha256",&proof_hash,true)?;
+    add(&mut data,b"theorem",&claim,true)?;
+    add(&mut data,b"calls",&calls,false)?;
+    add(&mut data,b"mutation_pc",&edit,false)?;
+    add(&mut data,b"guard_branch",&branch,false)?;
+    let receipt = std::json_members::object(&data)?;
+    add(&mut entries,&name,&receipt,false)?;
+    let module_json = encode(&module)?;
+    let src_json = encode(&src)?;
+    render_two(b"[@0@,@1@]",&module_json,&src_json)
+}
+
+fn uses_formatter(doc: &[u8], row: usize) -> Option<bool> uses alloc {
+    let frames = array_offsets(&doc,field(&doc,row,b"frames"))?;
+    for i in 0usize..frames.len() {
+        if i >= frames.len() { return None; }
+        if std::json_value::boolean(&doc,field(&doc,frames[i],b"cache"))? { return Some(true); }
+    }
+    Some(false)
+}
+
+fn limit(n: u128) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    std::byte_writer::number128(&mut out,n);
+    finish(out)
+}
+
+fn checked_calls(d: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&d,field(&d,0,b"sites"))?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    let mut first = true;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let pos = rows[i];
+        let caller = string(&d,field(&d,pos,b"caller"))?;
+        if std::bytes::equal(&caller,&name) {
+            if !first { put(&mut out,b","); }
+            first = false;
+            put_json(&mut out,&d,pos)?;
+        }
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn handoff(d: &[u8], pos: usize, cap: u128, utf: u64, write: u64,
+           predicates: &mut std::byte_writer::Writer, children: &mut std::byte_writer::Writer)
+            -> Option<walk::Visit> uses alloc {
+    let pc = value(&d,pos,b"pc")?;
+    let target = value(&d,pos,b"target")?;
+    let callee = field(&d,pos,b"callee");
+    let validation = is_value(&d,callee,b"\"simdutf8::valid_utf8\"");
+    if validation {
+        if target != utf || value(&d,pos,b"start")? != 0 || value(&d,pos,b"end")? != 2 ||
+            value(&d,pos,b"bytes")? != 2 { return None; }
+    } else if !is_value(&d,callee,b"\"text::write\"") || target != write || cap == 0 ||
+        value(&d,pos,b"used")? != 2 || value(&d,pos,b"layout")? != 1 { return None; }
+    let budget = if validation { 580u128 } else { cap };
+    let addr = digits(pc)?;
+    let dest = digits(target)?;
+    let bound = limit(budget)?;
+    let header = std::template::render_three(b"  if p = @0@ ∧ dest = @1@ ∧ cap = @2@ then (discharged (@@site@0@) ∧ ",&addr,&dest,&bound)?;
+    let claim = std::template::render_three(b"theorem child@0@ : Child @0@ @1@ @2@ := by\n",&addr,&dest,&bound)?;
+    put(&mut predicates,&header);
+    put(&mut children,&claim);
+    put(&mut children,b"  simp only [Child, Nat.reduceEqDiff, eq_self, and_self, and_false, false_and, if_true, if_false]\n");
+    if validation {
+        let pred = render_two(b"discharged (@@utf@0@) ∧ ∀ pick fresh bytes, ∃ q n r, entry 0 2 2 = some q ∧ Run decodedTable nativeCost 84 pick fresh bytes q (entryCount 0 2 2) n r ∧ 19+n ≤ @1@) else\n",&addr,&bound)?;
+        let body = render_one(b"  refine ⟨@@site@0@,@@utf@0@,?_⟩\n  intro pick fresh bytes\n  exact validatorTerminates 0 2 2 (by decide) pick fresh bytes\n",&addr)?;
+        put(&mut predicates,&pred);
+        put(&mut children,&body);
+    } else {
+        let pred = render_two(b"BulkEntries.FinishAt @0@ @1@) else\n",&dest,&bound)?;
+        let body = std::template::render_three(b"  exact ⟨@@site@0@,BulkEntries.named @1@ @2@ (by decide +kernel)⟩\n",&addr,&dest,&bound)?;
+        put(&mut predicates,&pred);
+        put(&mut children,&body);
+    }
+    Some(walk::Visit { pc:pc, target:target, budget:budget })
+}
+
+fn children(fields: &mut Bindings, d: &[u8], cap: u128, utf: u64, write: u64) -> Option<Vec<walk::Visit>> uses alloc {
+    let rows = std::json_array::order_by_unsigned(&d,0,b"pc")?;
+    if rows.len() != 4 { return None; }
+    let mut predicates = writer();
+    let mut children = writer();
+    let mut calls: Vec<walk::Visit> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let site = handoff(&d,rows[i],cap,utf,write,&mut predicates,&mut children)?;
+        let room = vec_try_reserve(&mut calls,1);
+        if !room { return None; }
+        vec_push(&mut calls,site);
+    }
+    let conditions = finish(predicates)?;
+    let theorems = finish(children)?;
+    bind(&mut fields,b"predicates",&conditions)?;
+    bind(&mut fields,b"children",&theorems)?;
+    Some(calls)
+}
+
+fn text_run() -> Option<Vec<u8>> uses alloc,env,fs {
+    let data = read_argument(2,16777216)?;
+    let doc = std::json_order::sorted_utf8(&data)?;
+    let raw = read_argument(3,1048576)?;
+    let image = read_argument(4,134217728)?;
+    let hash = hex(&image);
+    let name = b"text::owns_validated_bytes_and_preserves_failures";
+    let base = value(&doc,0,b"start")?;
+    let utf = value(&doc,0,b"utf")?;
+    let write = value(&doc,0,b"write")?;
+    if raw.len()%4 != 0 || utf == write || base > u64::MAX-112 { return None; }
+    let ctx = context::text(&hash,&name,base,utf,write)?;
+    let calls = checked_calls(&ctx.loans,&name)?;
+    let names: Vec<Vec<u8>> = vec_new();
+    let values: Vec<Vec<u8>> = vec_new();
+    let mut fields = Bindings { names:names, values:values };
+    let cap = std::json_value::unsigned128(&ctx.limit,0)?;
+    let visits = children(&mut fields,&calls,cap,utf,write)?;
+    let nodes = walk::compose(&doc,raw.len()/4,base,ctx.guard.next,ctx.guard.fail,&visits)?;
+    let mut words = writer();
+    decimal_words_le(&mut words,&raw,true);
+    let machine = finish(words)?;
+    let first = digits(if utf < write { utf } else { write })?;
+    let second = digits(if utf < write { write } else { utf })?;
+    let starts = render_two(b"#[@0@,@1@]",&first,&second)?;
+    let cfg = config(&doc,&starts)?;
+    let walk = read_argument(9,1048576)?;
+    let template = read_argument(10,1048576)?;
+    bind_guard(&mut fields,&ctx.guard)?;
+    decimal(&mut fields,b"pc",base)?;
+    bind(&mut fields,b"code",&machine)?;
+    bind(&mut fields,b"cfg",&cfg)?;
+    bind(&mut fields,b"walk",&walk)?;
+    bind(&mut fields,b"nodes",&nodes.source)?;
+    bind(&mut fields,b"bound",&nodes.limit)?;
+    let src = render_named(&template,&fields.names,&fields.values)?;
+    let proof_hash = hex(&src);
+    let machine_hash = hex(&raw);
+    let pc = digits(base)?;
+    let edit = digits(base+112)?;
+    let mutation = render_one(b"{\"pc\":@0@,\"replacement\":2969567562}",&edit)?;
+    let mut report: Vec<u8> = vec_new();
+    add(&mut report,b"entry",&name,true)?;
+    add(&mut report,b"pc",&pc,false)?;
+    add(&mut report,b"image_sha256",&hash,true)?;
+    add(&mut report,b"proof_sha256",&proof_hash,true)?;
+    add(&mut report,b"machine_sha256",&machine_hash,true)?;
+    add(&mut report,b"whole_instruction_bound",&nodes.limit,false)?;
+    add(&mut report,b"initialization_instructions",b"7163",false)?;
+    add(&mut report,b"calls",&calls,false)?;
+    add(&mut report,b"guard",&ctx.normal,false)?;
+    add(&mut report,b"mutation",&mutation,false)?;
+    add(&mut report,b"theorem",b"TextFixtureProgress.nativeReturns",true)?;
+    add(&mut report,b"domain",b"Private 131200-byte frame and callee stacks, stable Darwin canary, valid Darwin probe and memcpy semantics.",true)?;
+    let info = std::json_members::ordered_object(&report)?;
+    let encoded = encode(&src)?;
+    render_two(b"[@0@,@1@]",&info,&encoded)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,io,fs {
+    let mut mode = [0u8;8];
+    let n = os_arg(1,&mut mode);
+    if n == 6 && std::bytes::equal(&mode[0..6],b"--text") { return text_run(); }
+    let format_mode = n == 8 && std::bytes::equal(&mode,b"--format");
+    let parse_mode = n == 7 && std::bytes::equal(&mode[0..7],b"--parse");
+    let check_mode = n == 7 && std::bytes::equal(&mode[0..7],b"--check");
+    if format_mode || parse_mode || check_mode {
+        let data = read_argument(2,16777216)?;
+        let doc = std::json_order::sorted_utf8(&data)?;
+        let image = read_argument(3,134217728)?;
+        let hash = hex(&image);
+        context::callees(&hash,value(&doc,0,b"utf")?,value(&doc,0,b"crc")?)?;
+        if check_mode { return std::bytes::copy(&hash); }
+        if format_mode { return formatter::progress(&doc,&hash); }
+        return formatter::parser(&doc,&hash);
+    }
+    let data = read_argument(1,16777216)?;
+    let doc = std::json_order::sorted_utf8(&data)?;
+    let bodies = read_argument(2,16777216)?;
+    let image = read_argument(3,134217728)?;
+    let hash = hex(&image);
+    let ctx = context::load(&hash)?;
+    let starts = list(&doc,b"starts")?;
+    let t = Templates { source:read_argument(10,1048576)?, walk:read_argument(9,1048576)?, cfg:config(&doc,&starts)? };
+    let rows = array_offsets(&doc,field(&doc,0,b"entries"))?;
+    if rows.len() != 3 { return None; }
+    let mut entries: Vec<u8> = vec_new();
+    let mut modules = writer();
+    // Compile the fixtures that need only the parser first.
+    for pass in 0usize..2 {
+        let mut start = 0usize;
+        for i in 0usize..rows.len() {
+            if i >= rows.len() { return None; }
+            let row = rows[i];
+            let end = value(&doc,row,b"end")? as usize;
+            if end <= start || end > bodies.len() || (end-start)%4 != 0 { return None; }
+            let format = uses_formatter(&doc,row)?;
+            if format == (pass == 1) {
+                if entries.len() > 0 { put(&mut modules,b","); }
+                let pair = entry(&ctx,&t,&doc,row,&bodies[start..end],format,&mut entries)?;
+                put(&mut modules,&pair);
+            }
+            start = end;
+        }
+        if start != bodies.len() { return None; }
+    }
+    let rows_json = std::json_members::ordered_object(&entries)?;
+    let sources = finish(modules)?;
+    std::template::render_three(b"[{\"entries\":@0@,\"image_sha256\":\"@1@\",\"domain\":\"Private aligned stack and callee stacks, stable Darwin guard.\"},[@2@]]",&rows_json,&hash,&sources)
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid fixture observations or proof inputs\n"); 1 },
+    }
+}

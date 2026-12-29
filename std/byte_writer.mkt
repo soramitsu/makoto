@@ -2,14 +2,27 @@ use std::json::end;
 use std::bytes::append;
 use std::bytes::append_decimal;
 use std::hex::append_padded_u64;
+use std::little_endian::load32;
 
 pub fn writer() -> Writer {
     Writer { data: vec_new(), ok: true }
 }
 
+pub fn length(out: &Writer) -> Option<usize> {
+    if !out.ok { return None; }
+    Some(out.data.len())
+}
+
 pub fn put(out: &mut Writer, text: &[u8]) {
     if out.ok {
         let done = append(&mut out.data, &text);
+        out.ok = done;
+    }
+}
+
+pub fn words64_le(out: &mut Writer, words: &[u64]) {
+    if out.ok {
+        let done = std::little_endian::append_words64(&mut out.data,&words);
         out.ok = done;
     }
 }
@@ -62,6 +75,56 @@ pub fn decimal_bytes(out: &mut Writer, data: &[u8], spaced: bool) {
         }
         number(&mut out, data[i] as u64);
         if !out.ok { return; }
+    }
+    put(&mut out, b"]");
+}
+
+pub fn decimal_chunks(out: &mut Writer, data: &[u8], width: usize, spaced: bool) {
+    if !out.ok { return; }
+    if width == 0 { out.ok = false; return; }
+    put(&mut out,b"[");
+    let mut pos = 0usize;
+    while pos < data.len()
+        decreases data.len()-pos
+    {
+        let mut stop = data.len();
+        if width < data.len()-pos { stop = pos+width; }
+        if pos > 0 {
+            if spaced { put(&mut out,b", "); } else { put(&mut out,b","); }
+        }
+        decimal_bytes(&mut out,&data[pos..stop],spaced);
+        if !out.ok { return; }
+        pos = stop;
+    }
+    put(&mut out,b"]");
+}
+
+pub fn decimal_words_le(out: &mut Writer, data: &[u8], spaced: bool) {
+    if !out.ok { return; }
+    if data.len() % 4 != 0 {
+        out.ok = false;
+        return;
+    }
+    let start = out.data.len();
+    put(&mut out, b"[");
+    if !out.ok { return; }
+    let mut i = 0usize;
+    while i < data.len()
+        invariant i <= data.len()
+        invariant out.ok && out.data.len() > start
+        decreases data.len() - i
+    {
+        if data.len() - i < 4 {
+            out.ok = false;
+            return;
+        }
+        if i > 0 {
+            if spaced { put(&mut out, b", "); }
+            else { put(&mut out, b","); }
+        }
+        number(&mut out, load32(&data, i) as u64);
+        if !out.ok { return; }
+        i += 4;
     }
     put(&mut out, b"]");
 }
@@ -129,5 +192,14 @@ pub fn integer(out: &mut Writer, n: i64) {
         number(&mut out,0u64 -% (n as% u64));
     } else {
         number(&mut out,n as u64);
+    }
+}
+
+pub fn integer128(out: &mut Writer, n: i128) {
+    if n < 0 {
+        put(&mut out,b"-");
+        number128(&mut out,0u128 -% (n as% u128));
+    } else {
+        number128(&mut out,n as u128);
     }
 }

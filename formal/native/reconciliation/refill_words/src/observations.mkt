@@ -1,0 +1,106 @@
+// The retained archive projection is rebuilt from the observations. The
+// caller independently checks the packed interpreter inputs and compares
+// any supplied fresh replay with the original bytes.
+use std::json::field;
+use std::json::count;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_members::object;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+
+fn value(doc:&[u8], at:usize, name:&[u8]) -> Option<u64> {
+    unsigned(&doc,field(&doc,at,&name))
+}
+
+fn visits(doc:&[u8], at:usize, paths:&[u8]) -> Option<()> uses alloc {
+    let successes = field(&paths,0,b"success");
+    let absent = value(&paths,successes,b"absent")?;
+    let matched = value(&paths,successes,b"match")?;
+    let decisions = field(&doc,at,b"decisions");
+    let maintenance = value(&doc,decisions,b"maintenance")?;
+    let payment = value(&doc,decisions,b"payment")?;
+    let total = value(&doc,at,b"instructions")?;
+    if absent > 143 || matched > 143 { return None; }
+    let expected = absent as u128 * maintenance as u128 + matched as u128 * payment as u128;
+    if expected != total as u128 { return None; }
+    let counts = array_offsets(&doc,field(&doc,at,b"visits"))?;
+    if counts.len() != 143 { return None; }
+    let mut sum = 0u64;
+    for j in 0usize..counts.len() {
+        if j >= counts.len() { return None; }
+        let n = unsigned(&doc,counts[j])?;
+        if n > u64::MAX-sum { return None; }
+        sum += n;
+    }
+    if sum != total { return None; }
+    Some(())
+}
+
+fn push_fields(fields:&mut Vec<u8>, doc:&[u8], prior:&[u8], paths:&[u8]) -> Option<()> uses alloc,io {
+    let agreement = comparison::compare_push(&doc,&prior,false)?;
+    let n = push::visit_controls(&doc,&paths)?;
+    if !equal(&agreement,b"true") || !equal(&n,b"286") { return None; }
+    let synthetic = field(&doc,0,b"synthetic");
+    if value(&doc,synthetic,b"success")? != 160 || value(&doc,synthetic,b"full")? != 80 ||
+       value(&doc,synthetic,b"success_words")? != 115 || value(&doc,synthetic,b"combined_words")? != 131 ||
+       !std::json::is_value(&doc,field(&doc,synthetic,b"full_by_column"),b"[10,10,10,10,10,10,10,10]") ||
+       value(&doc,0,b"instructions")? != 105203052 || value(&doc,0,b"rows")? != 1000000 ||
+       value(&doc,0,b"visited_words")? != 113 || value(&doc,0,b"live_bytes")? != 50000000 ||
+       count(&doc,field(&doc,0,b"execution_edits"))? != 42 { return None; }
+    add_value(&mut fields,b"retail_words",&doc,field(&doc,0,b"visited_words"))?;
+    add_value(&mut fields,b"successes",&doc,field(&doc,synthetic,b"success"))?;
+    add_value(&mut fields,b"growth_stops",&doc,field(&doc,synthetic,b"full"))?;
+    visits(&doc,0,&paths)
+}
+
+pub fn project(report:&[u8], prior:&[u8], comparison_data:&[u8], pushing:bool, fresh:bool)
+    -> Option<Vec<u8>>
+{
+    if report.len() == 0 { return None; }
+    let doc = std::json_file::ordered(&report,false)?;
+    let pretty = std::json_text::indented(&doc,2)?;
+    let canonical = std::bytes::concat(&pretty,b"\n")?;
+    if !equal(&canonical,&report) { return None; }
+    let mut fields: Vec<u8> = vec_new();
+    let other = std::json_text::compact(&comparison_data)?;
+    let labels = if pushing {
+        push_fields(&mut fields,&doc,&prior,&other)?;
+        audit::validate(&doc,true,true)?
+    } else {
+        add_value(&mut fields,b"draws",&doc,field(&doc,0,b"draws"))?;
+        add_value(&mut fields,b"final_state",&doc,field(&doc,0,b"final_state"))?;
+        add_value(&mut fields,b"decisions",&doc,field(&doc,0,b"decisions"))?;
+        audit::compare(&doc,&prior,&other,false)?
+    };
+    let n = if pushing { 22usize } else { 18usize };
+    if count(&labels,0)? != n { return None; }
+    add(&mut fields,b"changed_fields",&labels,false)?;
+    add_value(&mut fields,b"execution_edits",&doc,field(&doc,0,b"execution_edits"))?;
+    add_value(&mut fields,b"rows",&doc,field(&doc,0,b"rows"))?;
+    add_value(&mut fields,b"sums",&doc,field(&doc,0,b"sums"))?;
+    add_value(&mut fields,b"live_bytes",&doc,field(&doc,0,b"live_bytes"))?;
+    add_value(&mut fields,b"instructions_per_pattern",&doc,field(&doc,0,b"instructions"))?;
+    add_value(&mut fields,b"patterns",&doc,field(&doc,0,b"scratch_patterns"))?;
+    let edges = array_offsets(&doc,field(&doc,0,b"edge_cases"))?;
+    let mut list = writer();
+    put(&mut list,b"[");
+    for i in 0usize..edges.len() {
+        if i >= edges.len() { return None; }
+        if pushing { visits(&doc,edges[i],&other)?; }
+        if i != 0 { put(&mut list,b","); }
+        let rows = value(&doc,edges[i],b"rows")?;
+        number(&mut list,rows);
+    }
+    put(&mut list,b"]");
+    let sizes = finish(list)?;
+    add(&mut fields,b"edge_rows",&sizes,false)?;
+    if fresh { add(&mut fields,b"fresh_match",b"true",false)?; }
+    else { add(&mut fields,b"fresh_match",b"false",false)?; }
+    object(&fields)
+}

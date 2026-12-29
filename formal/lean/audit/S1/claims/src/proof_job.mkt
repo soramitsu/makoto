@@ -1,0 +1,182 @@
+use std::bytes::concat;
+use std::bytes::equal;
+use std::byte_fields::identifier;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::fs::write_new;
+use std::json::field;
+use std::json_array::join_strings;
+use std::json_members::add;
+use std::json_members::object;
+use std::json_object::unique_names;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_value::string;
+use std::path::join;
+
+fn checked(raw: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let doc = compact(&raw)?;
+    if !unique_names(&doc) { return None; }
+    Some(doc)
+}
+
+pub fn request(rows: &[u8], observed: &[u8], prior: &[u8]) -> Option<Vec<u8>> {
+    if rows.len() == 0 || observed.len() == 0 { return None; }
+    let claims = checked(&rows)?;
+    let input = checked(&observed)?;
+    let entries = array_offsets(&claims,0)?;
+    if entries.len() == 0 { return None; }
+    let mut fields: Vec<u8> = vec_new();
+    if prior.len() == 0 {
+        let core = string(&input,field(&input,0,b"core"))?;
+        add(&mut fields,b"core",&core,true)?;
+    } else {
+        let name = string(&input,field(&input,0,b"name"))?;
+        if !equal(&name,b"echo") && !equal(&name,b"gate") { return None; }
+        let ids = checked(&prior)?;
+        let names = join_strings(&ids,0,b" ")?;
+        if names.len() == 0 { return None; }
+        add(&mut fields,b"package",&name,true)?;
+        add(&mut fields,b"prior",&ids,false)?;
+    }
+    add(&mut fields,b"rows",&claims,false)?;
+    object(&fields)
+}
+
+pub fn combine(first: &[u8], second: &[u8]) -> Option<Vec<u8>> {
+    let left = checked(&first)?;
+    let right = checked(&second)?;
+    let a = array_offsets(&left,0)?;
+    let b = array_offsets(&right,0)?;
+    if a.len() == 0 || b.len() == 0 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..a.len() {
+        if i >= a.len() { return None; }
+        let id = string(&left,a[i])?;
+        if id.len() == 0 { return None; }
+        if i > 0 { put(&mut out,b","); }
+        put_json(&mut out,&left,a[i])?;
+    }
+    for i in 0usize..b.len() {
+        if i >= b.len() { return None; }
+        let id = string(&right,b[i])?;
+        if id.len() == 0 { return None; }
+        put(&mut out,b",");
+        put_json(&mut out,&right,b[i])?;
+    }
+    put(&mut out,b"]");
+    let bytes = finish(out)?;
+    if bytes.len() < 9 { return None; }
+    Some(bytes)
+}
+
+fn name_ok(name: &[u8]) -> bool {
+    match identifier(&name,0) {
+        Some(s) => s.start == 0 && s.end == name.len(),
+        None => false,
+    }
+}
+
+fn save(dir: &[u8], name: &[u8], data: &[u8]) -> Option<()> uses alloc, fs {
+    let dest = match join(&dir,&name) { Ok(path) => path, Err(_) => { return None; }, };
+    match write_new(&dest,&data) { Ok(_) => Some(()), Err(_) => None, }
+}
+
+fn generated(dir: &[u8], data: &[u8], modules: &[u8]) -> Option<Vec<u8>> uses fs, alloc {
+    let items = member_offsets(&data,field(&data,0,b"generated"))?;
+    if items.len() == 0 { return None; }
+    let mut out = writer();
+    put(&mut out,&modules);
+    for i in 0usize..items.len() {
+        if i >= items.len() { return None; }
+        let name = string(&data,items[i].key)?;
+        let text = string(&data,items[i].value)?;
+        if !name_ok(&name) || text.len() == 0 { return None; }
+        let file = concat(&name,b".lean")?;
+        save(&dir,&file,&text)?;
+        if i > 0 || modules.len() > 0 { put(&mut out,b" "); }
+        put(&mut out,&name);
+    }
+    finish(out)
+}
+
+fn direct(dir: &[u8], data: &[u8]) -> Option<()> uses fs, alloc {
+    let support = field(&data,0,b"support");
+    let entries = array_offsets(&data,support)?;
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let name = string(&data,entries[i])?;
+        if !name_ok(&name) { return None; }
+    }
+    let existing = join_strings(&data,support,b" ")?;
+    let modules = generated(&dir,&data,&existing)?;
+    let extra = join_strings(&data,field(&data,0,b"extra"),b" ")?;
+    let roots = join_strings(&data,field(&data,0,b"roots"),b" ")?;
+    let targets = join_strings(&data,field(&data,0,b"targets"),b" ")?;
+    if roots.len() == 0 || targets.len() == 0 { return None; }
+    save(&dir,b"support",&existing)?;
+    save(&dir,b"modules",&modules)?;
+    save(&dir,b"extra",&extra)?;
+    save(&dir,b"roots",&roots)?;
+    save(&dir,b"targets",&targets)
+}
+
+fn values(dir: &[u8], data: &[u8], echo: bool) -> Option<()> uses fs, alloc {
+    let text = string(&data,field(&data,0,b"source"))?;
+    let names = join_strings(&data,field(&data,0,b"targets"),b" Makoto.S1.WindowsValues.")?;
+    if text.len() == 0 || names.len() == 0 { return None; }
+    let mut targets = writer();
+    put(&mut targets,b"Makoto.S1.WindowsValues.");
+    put(&mut targets,&names);
+    if echo {
+        put(&mut targets,b" Makoto.S1.WindowsValues.updated Makoto.S1.WindowsValues.usedBytes");
+        put(&mut targets,b" Makoto.S1.WindowsValues.portValue Makoto.S1.WindowsValues.portCorrect");
+        save(&dir,b"support",b"EchoValues")?;
+        save(&dir,b"modules",b"EchoValues WindowsValues")?;
+    } else {
+        save(&dir,b"support",b"")?;
+        save(&dir,b"modules",b"WindowsValues")?;
+    }
+    let list = finish(targets)?;
+    save(&dir,b"WindowsValues.lean",&text)?;
+    save(&dir,b"extra",b"")?;
+    save(&dir,b"roots",b"WindowsValues")?;
+    save(&dir,b"targets",&list)
+}
+
+pub fn stage(dir: &[u8], mode: &[u8], plan: &[u8], statements: &[u8]) -> Option<Vec<u8>> {
+    if dir.len() == 0 || plan.len() == 0 { return None; }
+    let data = checked(&plan)?;
+    let exact = checked(&statements)?;
+    let defs = string(&exact,field(&exact,0,b"definitions"))?;
+    if equal(&mode,b"echo-base") {
+        direct(&dir,&data)?;
+        save(&dir,b"Defs.lean",&defs)?;
+        return std::bytes::copy(b"ok");
+    }
+    let pos = field(&data,0,b"ids");
+    let names = join_strings(&data,pos,b" ")?;
+    if names.len() == 0 { return None; }
+    let mut ids = writer();
+    put_json(&mut ids,&data,pos)?;
+    let raw = finish(ids)?;
+    if equal(&mode,b"direct") {
+        direct(&dir,&data)?;
+    } else {
+        let echo = equal(&mode,b"echo");
+        if !echo && !equal(&mode,b"gate") { return None; }
+        values(&dir,&data,echo)?;
+    }
+    save(&dir,b"Defs.lean",&defs)?;
+    Some(raw)
+}
+
+pub fn parents(raw: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() == 0 { return None; }
+    let doc = checked(&raw)?;
+    join_strings(&doc,0,b"\n")
+}

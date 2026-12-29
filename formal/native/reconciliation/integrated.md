@@ -151,6 +151,11 @@ arm_check float_trials --lean-bin "$leanbin" --gmp "$gmp" --build "$work/joint" 
 
 ## Uninterrupted retail execution
 
+Use Kamotsu built from this checkout. The [Makoto checker](retail_views/README.md)
+rebuilds the two manifests and reports, checks the stream inventory and
+hashes, and verifies the counters from the independent runner. Run its
+portable fixture with `sh "$d/retail_views/test.sh"`.
+
 Use the earlier retail evidence tree at `$q/niuepay-machine` and set `py`
 to the interpreter with the retail dependencies. Each invocation checks
 the source ledger, boot image and prior run. The continuous recorder
@@ -160,11 +165,11 @@ compares each packet, the 33 checkpoint responses, PC traces, memory
 events, branch samples, control bytes, initial register bank and result.
 
 ```sh
-"$py" -OB "$d/integrated_retail.py" --evidence "$q" --build "$work/joint" \
+"$py" -OB "$d/integrated_runner.py" --retail --evidence "$q" --build "$work/joint" \
   --gmp "$gmp" --out "$work/retail"
-"$py" -OB "$d/integrated_retail.py" --evidence "$q" --build "$work/selected" \
+"$py" -OB "$d/integrated_runner.py" --retail --evidence "$q" --build "$work/selected" \
   --policy --gmp "$gmp" --out "$work/policy-retail"
-python3.12 -OBS "$d/integrated_observations.py" --packet "$packet" \
+python3.12 -OBS "$d/integrated_runner.py" --observations --packet "$packet" \
   --records "$work" --out "$work/observations"
 ```
 
@@ -173,7 +178,15 @@ packet bytes. Both ended at `0x340000000` with branch type `RET`.
 For a full replay from the separate recordings, use the first two
 commands with `--archive` in place of `--out` and omit `--build` and
 `--gmp`. Keep `--policy` for the second run. This still requires the
-earlier retail tree and Python environment.
+earlier retail tree and Python environment. To check the archived
+observation manifests alone, run
+
+```sh
+python3.12 -OBS "$d/integrated_runner.py" --observations --packet "$packet" \
+  --archive "$archive/retail"
+```
+
+Add `--records "$records"` to compare both private recording directories.
 
 ## Independent instruction replay
 

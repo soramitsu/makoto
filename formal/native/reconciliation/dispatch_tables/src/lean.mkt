@@ -1,0 +1,316 @@
+use std::bytes::equal;
+use std::bytes::concat;
+use std::byte_fields::identifier;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::decimal::digits;
+use std::json::field;
+use std::json::item;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::boolean;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_members::add;
+use std::json_members::ordered_object;
+use std::template::render_one;
+use std::template::render_two;
+use std::template::render_three;
+
+fn prelude(out: &mut Writer) uses alloc {
+    put(&mut out,b"\nnamespace NiuePay.Dispatch\nset_option autoImplicit false\n");
+    put(&mut out,b"set_option maxRecDepth 65536\nset_option maxHeartbeats 3000000\n\n");
+}
+
+fn names(doc: &[u8], root: usize, active: bool) -> Option<Vec<Vec<u8>>> uses alloc {
+    let members = member_offsets(&doc,root)?;
+    let mut names: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..members.len() {
+        if i >= members.len() { return None; }
+        let key = string(&doc,members[i].key)?;
+        let token = identifier(&key,0)?;
+        if token.start != 0 || token.end != key.len() { return None; }
+        if active && std::json::is_value(&doc,members[i].value,b"[]") { continue; }
+        let room = vec_try_reserve(&mut names,1);
+        if !room { return None; }
+        vec_push(&mut names,key);
+    }
+    Some(names)
+}
+
+fn sequence(out: &mut Writer, keys: &[Vec<u8>], prefix: &[u8], suffix: &[u8], separator: &[u8]) uses alloc {
+    for i in 0usize..keys.len() {
+        if i >= keys.len() { return; }
+        if i > 0 { put(&mut out,&separator); }
+        put(&mut out,&prefix);
+        put(&mut out,&keys[i]);
+        put(&mut out,&suffix);
+    }
+}
+
+pub fn classification(tables: &[u8]) -> Option<Vec<u8>> {
+    let tags = inventory::forced(&tables,0)?;
+    let active = names(&tables,0,true)?;
+    let mut out = writer();
+    put(&mut out,b"import DispatchExceptions\n");
+    sequence(&mut out,&active,b"import Dispatch",b"\n",b"");
+    prelude(&mut out);
+    put(&mut out,b"def forcedTags : List Nat := ");
+    put(&mut out,&tags);
+    put(&mut out,b"\ndef allGroups : List (List Row) := [");
+    sequence(&mut out,&active,b"source",b"",b",");
+    put(&mut out,b"]\n");
+    for i in 0usize..active.len() {
+        if i >= active.len() { return None; }
+        let line = render_one(b"theorem fixed@0@ : source@0@.all (classified forcedTags) = true := by decide +kernel\n",&active[i])?;
+        put(&mut out,&line);
+    }
+    put(&mut out,b"theorem checked : allGroups.all (fun rs => rs.all (classified forcedTags)) = true := by\n");
+    put(&mut out,b"  simp only [allGroups,List.all_cons,List.all_nil,Bool.and_true,");
+    sequence(&mut out,&active,b"fixed",b"",b",");
+    put(&mut out,b"]\ntheorem fixedExceptions (rs : List Row) (table : rs ∈ allGroups) (r : Row) (mem : r ∈ rs)\n");
+    put(&mut out,b"    (w : Nat) (see : Int) (hit : eligible false w see r = true) :\n");
+    put(&mut out,b"    r.invalid.any (bad false w) = forcedTags.contains r.tag :=\n");
+    put(&mut out,b"  classification (List.all_eq_true.mp (List.all_eq_true.mp checked rs table) r mem) w see hit\n\n");
+    put(&mut out,b"#print axioms fixedExceptions\nend NiuePay.Dispatch\n");
+    let data = finish(out)?;
+    if data.len() == 0 { return None; }
+    Some(data)
+}
+
+fn tuples(out: &mut Writer, doc: &[u8], pos: usize, width: usize) -> Option<()> uses alloc {
+    let offsets = array_offsets(&doc,pos)?;
+    put(&mut out,b"[");
+    for i in 0usize..offsets.len() {
+        if i >= offsets.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        let fields = array_offsets(&doc,offsets[i])?;
+        if fields.len() != width { return None; }
+        put(&mut out,b"(");
+        for j in 0usize..fields.len() {
+            if j >= fields.len() { return None; }
+            if j > 0 { put(&mut out,b","); }
+            let n = unsigned(&doc,fields[j])?;
+            number(&mut out,n);
+        }
+        put(&mut out,b")");
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn quoted(out: &mut Writer, doc: &[u8], pos: usize) -> Option<()> uses alloc {
+    if pos >= doc.len() || doc[pos] != 34 { return None; }
+    put_json(&mut out,&doc,pos)
+}
+
+fn row(out: &mut Writer, doc: &[u8], pos: usize) -> Option<()> uses alloc {
+    let tag = unsigned(&doc,field(&doc,pos,b"tag"))?;
+    let nested = boolean(&doc,field(&doc,pos,b"nested"))?;
+    put(&mut out,b"⟨");
+    number(&mut out,tag);
+    put(&mut out,b",");
+    tuples(&mut out,&doc,field(&doc,pos,b"need"),3)?;
+    put(&mut out,b",");
+    tuples(&mut out,&doc,field(&doc,pos,b"avoid"),3)?;
+    if nested { put(&mut out,b",true,"); } else { put(&mut out,b",false,"); }
+    tuples(&mut out,&doc,field(&doc,pos,b"invalid"),2)?;
+    put(&mut out,b",");
+    quoted(&mut out,&doc,field(&doc,pos,b"target"))?;
+    put(&mut out,b",");
+    tuples(&mut out,&doc,field(&doc,pos,b"fields"),2)?;
+    put(&mut out,b",");
+    quoted(&mut out,&doc,field(&doc,pos,b"location"))?;
+    put(&mut out,b"⟩");
+    Some(())
+}
+
+fn arms(out: &mut Writer, doc: &[u8], name: &[u8], side: &[u8]) -> Option<()> uses alloc {
+    let routes = item(&doc,0,2);
+    let rows = array_offsets(&doc,field(&doc,routes,&name))?;
+    let head = render_two(b"def @0@@1@ : List Arm := [",&side,&name)?;
+    put(&mut out,&head);
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let pos = rows[i];
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"(");
+        tuples(&mut out,&doc,item(&doc,pos,0),3)?;
+        put(&mut out,b",");
+        quoted(&mut out,&doc,item(&doc,pos,1))?;
+        put(&mut out,b")");
+    }
+    put(&mut out,b"]\n");
+    Some(())
+}
+
+fn selector(source: &[u8], generated: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"import Dispatch\n");
+    prelude(&mut out);
+    arms(&mut out,&source,&name,b"source")?;
+    arms(&mut out,&generated,&name,b"emitted")?;
+    let start = render_one(b"\ntheorem select@0@ (w : Nat) :\n    route true emitted@0@ w = route false source@0@ w ∧\n    (route false source@0@ w).isSome = true := by\n",&name)?;
+    put(&mut out,&start);
+    put(&mut out,b"  rw [route_eq _ _ (by decide +kernel)]\n");
+    let simp = render_one(b"  simp [route,convert,emitted@0@,source@0@,fixTest,change,hits,field,SailFields.slice,\n",&name)?;
+    put(&mut out,&simp);
+    put(&mut out,b"    List.find?_cons]\n  repeat' first | exact ⟨rfl, rfl⟩ | split\n  all_goals simp_all <;> omega\n\n");
+    let last = render_one(b"#print axioms select@0@\nend NiuePay.Dispatch\n",&name)?;
+    put(&mut out,&last);
+    finish(out)
+}
+
+fn rows(out: &mut Writer, doc: &[u8], offsets: &[usize], start: usize, stop: usize,
+        side: &[u8], name: &[u8]) -> Option<()> uses alloc {
+    let head = render_two(b"def @0@@1@ : List Row := [\n  ",&side,&name)?;
+    put(&mut out,&head);
+    if start > stop || stop > offsets.len() { return None; }
+    for i in start..stop {
+        if i >= offsets.len() { return None; }
+        if i > start { put(&mut out,b",\n  "); }
+        row(&mut out,&doc,offsets[i])?;
+    }
+    put(&mut out,b"]\n");
+    Some(())
+}
+
+fn chunk(source: &[u8], generated: &[u8], a: &[usize], b: &[usize],
+         name: &[u8], width: &[u8], start: usize, stop: usize) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"import Dispatch\n");
+    prelude(&mut out);
+    rows(&mut out,&source,&a,start,stop,b"source",&name)?;
+    rows(&mut out,&generated,&b,start,stop,b"emitted",&name)?;
+    let lines = render_two(b"theorem same@0@ : Same source@0@ emitted@0@ :=\n  translated (n := @1@) (by decide +kernel)\n#print axioms same@0@\nend NiuePay.Dispatch\n",&name,&width)?;
+    put(&mut out,&lines);
+    finish(out)
+}
+
+fn assembled(name: &[u8], pieces: &[Vec<u8>]) -> Option<Vec<u8>> uses alloc {
+    if pieces.len() == 0 { return None; }
+    let mut out = writer();
+    sequence(&mut out,&pieces,b"import Dispatch",b"\n",b"");
+    prelude(&mut out);
+    let a = render_one(b"def source@0@ := ",&name)?;
+    let b = render_one(b"\ndef emitted@0@ := ",&name)?;
+    let theorem = render_one(b"\ntheorem same@0@ : Same source@0@ emitted@0@ := ",&name)?;
+    put(&mut out,&a);
+    sequence(&mut out,&pieces,b"source",b"",b" ++ ");
+    put(&mut out,&b);
+    sequence(&mut out,&pieces,b"emitted",b"",b" ++ ");
+    put(&mut out,&theorem);
+    for i in 1usize..pieces.len() { put(&mut out,b"append ("); }
+    sequence(&mut out,&pieces,b"same",b"",b") ");
+    let tail = render_one(b"\n#print axioms same@0@\nend NiuePay.Dispatch\n",&name)?;
+    put(&mut out,&tail);
+    finish(out)
+}
+
+fn group(parts: &mut Vec<u8>, source: &[u8], generated: &[u8], name: &[u8]) -> Option<()> uses alloc {
+    let a = array_offsets(&source,field(&source,item(&source,0,0),&name))?;
+    let b = array_offsets(&generated,field(&generated,item(&generated,0,0),&name))?;
+    if a.len() != b.len() || a.len() > 3939 { return None; }
+    let width = if equal(&name,b"T16") { b"16" } else { b"32" };
+    let count = if a.len() == 0 { 1usize } else { (a.len()+127)/128 };
+    let mut pieces: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..count {
+        if i >= 32 { return None; }
+        let at = 128*i;
+        let stop = if at+128 > a.len() { a.len() } else { at+128 };
+        if at > stop { return None; }
+        let ordinal = digits(i as u64)?;
+        let piece = render_two(b"@0@Part@1@",&name,&ordinal)?;
+        let section = chunk(&source,&generated,&a,&b,&piece,&width,at,stop)?;
+        let key = concat(b"Dispatch",&piece)?;
+        add(&mut parts,&key,&section,true)?;
+        let room = vec_try_reserve(&mut pieces,1);
+        if !room { return None; }
+        vec_push(&mut pieces,piece);
+    }
+    let joined = assembled(&name,&pieces)?;
+    let key = concat(b"Dispatch",&name)?;
+    add(&mut parts,&key,&joined,true)
+}
+
+fn dispatch(out: &mut Writer, doc: &[u8], keys: &[Vec<u8>], side: &[u8], flag: &[u8]) -> Option<()> uses alloc {
+    let start = render_one(b"def @0@Group (g : String) (w : Nat) (see : Int) : Outcome :=\n",&side)?;
+    put(&mut out,&start);
+    let misses = item(&doc,0,1);
+    for i in 0usize..keys.len() {
+        if i >= keys.len() { return None; }
+        let call = render_three(b"  if g = \"@0@\" then dispatch @1@ @2@@0@ ",&keys[i],&flag,&side)?;
+        put(&mut out,&call);
+        quoted(&mut out,&doc,field(&doc,misses,&keys[i]))?;
+        put(&mut out,b" w see else\n");
+    }
+    put(&mut out,b"  (see, .undefined \"\")\n\n");
+    Some(())
+}
+
+fn program(source: &[u8], generated: &[u8], groups: &[Vec<u8>], routes: &[Vec<u8>]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    sequence(&mut out,&groups,b"import Dispatch",b"\n",b"");
+    sequence(&mut out,&routes,b"import Dispatch",b"\n",b"");
+    prelude(&mut out);
+    dispatch(&mut out,&source,&groups,b"source",b"false")?;
+    dispatch(&mut out,&generated,&groups,b"emitted",b"true")?;
+    put(&mut out,b"theorem groups (g : String) (w : Nat) (see : Int) :\n");
+    put(&mut out,b"    emittedGroup g w see = sourceGroup g w see := by\n  simp only [emittedGroup,sourceGroup,dispatch,");
+    sequence(&mut out,&groups,b"same",b" w see",b",\n    ");
+    put(&mut out,b"]\n\ndef select (c : Bool) (isa : String) (w : Nat) : Option String :=\n");
+    put(&mut out,b"  if isa = \"A64\" then route c (if c then emittedA64 else sourceA64) w\n");
+    put(&mut out,b"  else if isa = \"A32\" then route c (if c then emittedA32 else sourceA32) w\n");
+    put(&mut out,b"  else if isa = \"T16\" ∨ isa = \"T32\" then some isa else none\n\n");
+    put(&mut out,b"def decode (c : Bool) (isa : String) (w : Nat) (see : Int) : Outcome :=\n");
+    put(&mut out,b"  match select c isa w with\n  | none => (see, .undefined \"\")\n");
+    put(&mut out,b"  | some g => if c then emittedGroup g w see else sourceGroup g w see\n\n");
+    put(&mut out,b"theorem decode_eq (isa : String) (w : Nat) (see : Int) :\n");
+    put(&mut out,b"    decode true isa w see = decode false isa w see := by\n");
+    put(&mut out,b"  have hs : select true isa w = select false isa w := by\n");
+    put(&mut out,b"    simp only [select,Bool.false_eq_true,if_false,if_true,(selectA32 w).1,(selectA64 w).1]\n");
+    put(&mut out,b"  unfold decode\n  rw [hs]\n  cases select false isa w with\n");
+    put(&mut out,b"  | none => rfl\n  | some g => exact groups g w see\n\n");
+    put(&mut out,b"#print axioms groups\n#print axioms decode_eq\nend NiuePay.Dispatch\n");
+    finish(out)
+}
+
+pub fn modules(source: &[u8], generated: &[u8]) -> Option<Vec<u8>> {
+    let groups = names(&source,item(&source,0,0),false)?;
+    let routes = names(&source,item(&source,0,2),false)?;
+    let cgroups = member_offsets(&generated,item(&generated,0,0))?;
+    let croutes = member_offsets(&generated,item(&generated,0,2))?;
+    if groups.len() != cgroups.len() || routes.len() != croutes.len() { return None; }
+    let misses = item(&source,0,1);
+    let other = item(&generated,0,1);
+    let a = member_offsets(&source,misses)?;
+    let b = member_offsets(&generated,other)?;
+    if a.len() != b.len() { return None; }
+    for i in 0usize..a.len() {
+        if i >= a.len() { return None; }
+        let key = string(&source,a[i].key)?;
+        let original = string(&source,a[i].value)?;
+        let emitted = string(&generated,field(&generated,other,&key))?;
+        if !equal(&original,&emitted) { return None; }
+    }
+    let mut parts: Vec<u8> = vec_new();
+    for j in 0usize..routes.len() {
+        if j >= routes.len() { return None; }
+        let key = concat(b"Dispatch",&routes[j])?;
+        let data = selector(&source,&generated,&routes[j])?;
+        add(&mut parts,&key,&data,true)?;
+    }
+    for k in 0usize..groups.len() {
+        if k >= groups.len() { return None; }
+        group(&mut parts,&source,&generated,&groups[k])?;
+    }
+    let full = program(&source,&generated,&groups,&routes)?;
+    add(&mut parts,b"DispatchProgram",&full,true)?;
+    let data = ordered_object(&parts)?;
+    if data.len() <= 2 { return None; }
+    Some(data)
+}

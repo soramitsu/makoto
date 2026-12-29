@@ -64,4 +64,34 @@ grep -q 'PC expansion mismatch at segment 32' log
 printf '\000' | dd of=pc0 bs=1 count=1 conv=notrunc 2>/dev/null
 refuse source image calls "$@"
 grep -q 'PC expansion mismatch at segment 0' log
-echo 'Matched 33 retail segments, 971 PCs, twelve ranges and five code pages.'
+
+# The final 255 (or 79) kinds of each batch come from the independent
+# seed generator. They select the full production offset stream, while
+# the linked bytes remain a separately pinned, data-only fixture.
+gzip -dc "$here/../retail_schedule/fixtures/control.gz" >control
+refuse report control calls "$@"
+grep -q 'wrong retail image' log
+i=0
+while read -r line; do
+    offset=$((65535*i+65280))
+    if [ "$i" = 15 ]; then offset=$((65535*i+16896)); fi
+    printf '%s' "$line" | xxd -r -p | dd of=kinds bs=1 seek="$offset" conv=notrunc 2>/dev/null
+    i=$((i+1))
+done <"$here/fixtures/suffixes.hex"
+test "$i" = 16
+i=0
+while [ "$i" -lt 33 ]; do
+    "$bin" sample "$i" calls kinds >"pc$i"
+    i=$((i+1))
+done
+"$bin" fixture-report control calls "$@" >bundle
+head -n 1 bundle | jq -jcS . >report
+test "$(shasum -a 256 report | cut -d' ' -f1)" = be9f70223b000118385d8a674b2ccb74e4737f82a133af3a07b8b0bfaae2ba35
+test "$(tail -n +2 bundle | shasum -a 256 | cut -d' ' -f1)" = 2ba4acc462d49cd28ab91e266fb4ebab7c5fa88bd387604a649198e7c98a9fa4
+# An internally consistent alternative expansion must still fail the
+# independent trace digest, even when every offset reconstructs.
+dd if=/dev/zero of=kinds bs=1 seek=65280 count=255 conv=notrunc 2>/dev/null
+"$bin" sample 1 calls kinds >pc1
+refuse fixture-report control calls "$@"
+grep -q 'wrong retail trace' log
+echo 'Matched 33 retail segments, 971 PCs, twelve ranges, five pages and the complete trace report.'

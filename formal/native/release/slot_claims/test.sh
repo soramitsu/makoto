@@ -129,3 +129,166 @@ for change in '.changed.memory=false' '.original.extra=["x"]' '.pc=20' \
     reject_scalar control changed tinycode
 done
 echo 'Checked scalar declarations, physical widths, store coverage and Boolean controls.'
+
+# The source observer interns expressions before dropping unused terms.
+# v2 and v3 are reused. v4 is dead. Equal lengths are grouped in traversal
+# order before balancing the three unequal buckets.
+"$exe" --catalog > catalog
+jq -e '(.leaves | unique | length)==20 and (.writers | unique | length)==20 and
+       (.leaves - .writers | length)==6 and (.writers | index("payload::write_bool")) != null' catalog >/dev/null
+cat > returns <<'RETURNS'
+{"pc":16,"callees":[],"domain":"v0","bound":null,"returns":[[7,"v1"],[2,"v0"],[3,"false"],[7,"v0"],[7,"v0"]],
+ "excluded":["loop"],"binders":"(x : BitVec 8) (initialBytes : BitVec 64 → BitVec 8)",
+ "vars":["x"],"memory":true,"extra":[],"witness":null,
+ "lines":[["v0","Bool","decide (x < 4)"],["v1","Bool","decide (x == 2)"],["v2","Bool","v1 || v0"],
+          ["v3","Bool","!v0"],["v4","BitVec 8","x + 1"]]}
+RETURNS
+printf '01000014c0035fd6' | xxd -r -p > leaf
+"$exe" --finish returns leaf > result
+jq -e '.[1] == {
+    pc:16,instruction_bound_including_ret:7,finite_return_paths_lifted:5,path_lengths:[2,3,7],
+    unreturned_paths_excluded_by_coverage:["loop"],internal_callees:[],
+    machine_sha256:"8260e6ee3a78da22e3766a5067bcaf17328db809c21f18dbea646802bd7fb997",
+    proof_sha256:"03b290e1808cac03f6bde5b8819bf95c406adfd6bcb14a8d89cdf4f6afa8645f"
+}' result >/dev/null
+jq -j '.[0]' result > ScalarProgress.lean
+echo '03b290e1808cac03f6bde5b8819bf95c406adfd6bcb14a8d89cdf4f6afa8645f  ScalarProgress.lean' | shasum -a 256 -c -
+jq -c '.witness=[{x:2},true] | .callees=null' returns > witness
+"$exe" --finish witness leaf > yes
+jq -e '(.[1]|has("proof_sha256")|not) and
+       (.[0]|contains("theorem concreteWitness :   covered 2 (fun _ => 0)"))' yes >/dev/null
+jq -c '.bound=1 | .witness[1]=false' witness > small
+"$exe" --finish small leaf > no
+jq -e '.[1].instruction_bound_including_ret==1 and
+       (.[0]|contains("theorem concreteWitness : ¬ covered 2 (fun _ => 0)"))' no >/dev/null
+
+reject_claim() {
+    if "$exe" "$@" > partial 2> diagnostic || [ -s partial ] || ! grep -q 'invalid scalar' diagnostic; then
+        echo "expected refusal for $*" >&2
+        exit 1
+    fi
+}
+for change in '.returns=[]' '.returns[0][0]=0' '.memory=false' '.extra=["second"]' \
+              '.lines[0][2]="v3"' '.lines[1][0]="v4"' '.lines[1][2]=.lines[0][2]' \
+              '.vars=["y"]' '.witness[0].y=2' '.witness[1]=0' '.bound=-1' '.domain="v81"'; do
+    jq -c "$change" witness > changed
+    reject_claim --finish changed leaf
+done
+# BL, BLR, branch beyond end, branch before start and truncated word.
+for bytes in 00000094 00003fd6 01000014 ffffff17 0000; do
+    printf '%s' "$bytes" | xxd -r -p > bad
+    reject_claim --finish returns bad
+done
+reject_claim --finish returns leaf leaf
+printf 'c0035fd609692138' | xxd -r -p > store
+"$exe" --mutate store | jq -e '.==[4,"0x38216909","0x38226909"]' >/dev/null
+cat store store > twice
+reject_claim --mutate twice
+reject_claim --mutate leaf
+
+# Physical replay requires the exact regenerated store events and both
+# earlier Lean artifacts. The report links the unchanged prior receipt.
+jq -cn --arg bounds "$(shasum -a 256 returns | cut -d' ' -f1)" \
+       --arg spill "$(shasum -a 256 witness | cut -d' ' -f1)" \
+       '{observed:{start:16,store_pcs:[20]},
+         saved:{start:16,store_pcs:[20],source_sha256:$bounds,saved_bytes_sha256:$spill}}' > saved
+"$exe" --rebind saved returns witness | jq -e '.==true' >/dev/null
+reject_claim --rebind saved changed witness
+reject_claim --rebind saved returns changed
+jq -c '.observed.store_pcs=[]' saved > changed
+reject_claim --rebind changed returns witness
+
+jq -c '{kind:"slots",entries:{"payload::write_bool":.saved},control:{pc:20}}' saved > proof
+"$exe" --report proof leaf returns > slots
+jq -c '{kind:"physical",model:"M",common:"C",entries:{"payload::write_bool":"P"}}' proof > physical
+"$exe" --report physical leaf slots > applied
+jq -e --arg source "$(shasum -a 256 slots | cut -d' ' -f1)" \
+    '.source_receipt_sha256==$source and .proofs["payload::write_bool"]=="P"' applied >/dev/null
+reject_claim --report physical store slots
+for change in '.entries={"frame::write_word":"P"}' '.entries={"other":"P"}' '.entries={}' \
+              '.kind="progress"' 'del(.model)' '.kind="unknown"'; do
+    jq -c "$change" physical > changed
+    reject_claim --report changed leaf slots
+done
+echo 'Checked scalar return budgets, two concrete witnesses and receipt binding. Rejected 30 changes.'
+
+# Private formatter. The four altered load/store sites must be found in
+# the actual instruction stream. The host executes each emitted change.
+: > empty
+printf '%s' '68004039800600398802003980044039' | xxd -r -p > cached
+echo '{"mode":"plan"}' > plan
+"$exe" --cache plan cached | jq -e '
+    (.samples|length)==9 and .states==[[0,0],[1,0],[0,1],[1,1]] and
+    .controls==[[0,960496744,{},[0,0]],[4,956301952,{},[0,0]],
+    [8,956301992,{},[0,0]],[12,960495744,{"body_utf":0},[1,1]]]' >/dev/null
+reject_cache() {
+    if "$exe" --cache "$@" > partial 2> diagnostic || [ -s partial ] ||
+       ! grep -q 'invalid formatter' diagnostic; then
+        echo 'expected private formatter rejection' >&2
+        exit 1
+    fi
+}
+for n in 0 4 8 12; do
+    cp cached bad
+    printf '\000' | dd of=bad bs=1 seek="$n" conv=notrunc 2>/dev/null
+    reject_cache plan bad
+done
+echo '{"mode":"updates","cap":11,"tag":2,"body":3,"tag_utf":1,"ready":[0,0],"writes":[[0,1],[0,0],[1,1],[1,0]]}' > updates
+check_cache() {
+    jq -c "$1" updates > request
+    "$exe" --cache request empty | jq -e ".==$2" >/dev/null
+}
+check_cache '.' '[0,1]'
+check_cache '.ready=[0,1]|.writes|=.[0:2]' '[0]'
+check_cache '.ready=[1,0]|.writes|=.[2:4]' '[1]'
+check_cache '.ready=[1,1]|.writes=[]' '[]'
+check_cache '.tag_utf=0|.writes|=.[0:2]' '[0]'
+check_cache '.cap=10|.writes=[]' '[]'
+for change in '.writes|=reverse' '.writes|=.[0:2]' '.writes[0][1]=0' '.writes+=.writes' \
+              '.cap=5' '.cap=6' '.cap=10' '.tag_utf=0' '.tag_utf=2' '.ready=[2,0]' '.ready=[1,0]'; do
+    jq -c "$change" updates > request
+    reject_cache request empty
+done
+echo '{"mode":"cancel","base":{"domain":["v0"],"guards":["v9","v8","v9","v10"],"goals":["v2"]},
+      "helper":{"domain":["v0"],"guards":["v4","v8"],"goals":["v3","v2","v3"]}}' > cancel
+"$exe" --cache cancel empty | jq -e '.==[["v10","v9"],["v4"],["v3"]]' >/dev/null
+jq '.helper.domain=[]' cancel > request
+reject_cache request empty
+
+jq -cn '{mode:"theorem",paths:[range(0;9)|"v"+tostring],cases:36,binders:"(x : Bool)",
+         claim:"v1",lines:[["v0","Bool","!x"],["v1","Bool","v0 || x"],["v2","Bool","false"]]}' > theorem
+"$exe" --cache theorem empty > body
+cat > expected <<'PROOF'
+theorem cacheEquivalent (x : Bool) :
+  let v0 : Bool := !x
+  let v1 : Bool := v0 || x
+  v1 = true := by
+  bv_decide (config := {binaryProofs := false, trimProofs := false})
+PROOF
+cmp expected body
+for change in '.cases=35' '.paths[0]="v1"' '.claim="v10"'; do
+    jq -c "$change" theorem > request
+    reject_cache request empty
+done
+echo '{"mode":"report","symbol":"formatter","seen":100,"mutations":4}' > report
+"$exe" --cache report empty | jq -e '.cache_states==4 and .public_shape_classes==9 and .mutation_checks==4' >/dev/null
+jq '.mutations=3' report > request
+reject_cache request empty
+echo 'Checked cache visits, store order, shared guards and theorem text. Rejected 20 changes.'
+
+# An ordinary archive, even with an accurate inventory of names, cannot
+# replace the independently replayed scalar report.
+mkdir suspect
+"$exe" --catalog | jq '{entries:(.leaves | map({key:.,value:{}}) | from_entries)}' > suspect/scalar-progress.json
+reject_transfer() {
+    if "$exe" "$@" > partial 2> diagnostic || [ -s partial ] ||
+       ! grep -q 'unrecognized scalar proof archive' diagnostic; then
+        echo "accepted a substituted scalar reference with $1" >&2
+        exit 1
+    fi
+}
+reject_transfer --pinned suspect
+reject_transfer --match suspect .
+rm suspect/scalar-progress.json
+reject_transfer --pinned suspect
+echo 'Rejected missing and substituted scalar archives.'

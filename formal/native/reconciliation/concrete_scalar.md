@@ -11,6 +11,10 @@ the previous target list, so it excludes families qualified separately.
 
 ## Reproduce
 
+Use Kamotsu built from this checkout. The [Makoto renderer](scalar_rows/README.md)
+translates the jointly checked programs into Lean. Exercise it without an
+archive using `sh formal/native/reconciliation/scalar_rows/test.sh`.
+
 From the repository root with the packets unpacked, run
 
 ```sh

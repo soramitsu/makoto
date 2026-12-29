@@ -14,7 +14,7 @@ instruction counts in `u128`.
 
 The independent [Lean model](../BulkProgress.lean.inc) checks instruction
 decoding, the descent argument and the bound for every loop. The
-[driver](../control_bounds.py) checks the image and source hashes,
+[execution-bounds driver](../progress_audit/README.md) checks the image and source hashes,
 compiles the four Lean modules, replays them with `leanchecker` and
 publishes `bulk-progress.json`. The result assumes valid memory, stack
 and returning Darwin copy calls.
@@ -23,7 +23,7 @@ Run from the repository root with the current Kamotsu and Lean 4.30.
 
 ```sh
 BULK_CHECK_LEAN=1 formal/native/release/bulk_paths/test.sh
-python3 -B formal/native/release/control_bounds.py --mode bulk \
+sh formal/native/release/control_bounds.sh --mode bulk \
     --image "$IMAGE" --core "$CORE" --out "$OUT"
 ```
 

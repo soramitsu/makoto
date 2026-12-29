@@ -148,18 +148,26 @@ faulted on the false assertion and ran four longer Core variants with
 
 ## Reproduction
 
-Use Python 3.12 at the repository root. Set `evidence` to the
+From the repository root, set `KAMOTSU` to a compiler built from this
+checkout. Set `evidence` to the
 directory containing this audit's `s1/report.json`. The offline
 comparison reconstructs the parent sources, scripts and evidence
 inventory. It does not run Lean.
 
 ```sh
 check_open_core() {
-  python3.12 -OBS formal/lean/audit/S1/open_core.py \
+  bash formal/lean/audit/S1/open_core.sh \
     --bundle target/services-02/qualification-sail-20261221/s1 "$@"
 }
 check_open_core --archive "$evidence/s1"
 ```
+
+The [proof plan](loan_cases/open_core.json) lists the 19 new modules,
+65 required theorems and six dependency scans. The Makoto driver
+reconstructs the mixed parent tree, checks the source hashes, selects
+the transitive imports, and binds the VM arguments to the sorted
+evidence files. The Combined audit adds `--export-sources NEW_FILE`
+to obtain just the checked parent and proof sources.
 
 For a fresh rebuild use Lean 4.30.0 and `leanchecker` on `PATH`.
 The default builds the 240 parent modules and all new modules.

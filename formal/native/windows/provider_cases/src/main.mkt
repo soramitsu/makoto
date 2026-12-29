@@ -1,0 +1,227 @@
+// Form independent test programs for the Lean models of the Windows provider.
+mod scalar;
+mod source;
+use source::guard;
+use source::permutation;
+use source::probe;
+use source::chacha;
+mod argon;
+mod windows;
+use windows::adapter;
+use windows::admitted;
+use std::little_endian::load32;
+use argon::examples;
+use scalar::release;
+use scalar::order;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::copy;
+use std::file_args::read_argument;
+use std::file_args::path_argument;
+use std::hex::decode;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json::end;
+use std::json_text::compact;
+use std::little_endian::load64;
+use std::sha256::hex;
+
+fn vector(doc: &[u8], row: usize, key: &[u8], length: usize) -> Option<Vec<u8>> uses alloc {
+    let start = field(&doc,row,&key);
+    let stop = end(&doc,start);
+    if start >= doc.len() || doc[start] != 34 || stop <= start+1 || stop > doc.len() { return None; }
+    let data = decode(&doc[start+1..stop-1])?;
+    if data.len() != length { return None; }
+    Some(data)
+}
+
+fn scalars(out: &mut Writer, bytes: &[u8]) uses alloc {
+    put(&mut out,b"\xe2\x9f\xa8");
+    for i in 0usize..4 {
+        if i > 0 { put(&mut out,b", "); }
+        number(&mut out,load64(&bytes,i*8));
+    }
+    put(&mut out,b"\xe2\x9f\xa9");
+}
+
+fn scalar_case(out: &mut Writer, value: &[u8], limit: &[u8]) -> Option<()> uses alloc {
+    if value.len() != 32 || limit.len() != 32 { return None; }
+    // Later bytes carry more weight. Equality never counts as strictly below.
+    let mut less = false;
+    let mut nonzero = false;
+    for i in 0usize..32 {
+        if value[i] != 0 { nonzero = true; }
+        if value[i] != limit[i] { less = value[i] < limit[i]; }
+    }
+    for i in 0usize..2 {
+        if i == 0 { put(&mut out,b"#guard x64 "); }
+        else { put(&mut out,b"#guard arm64 "); }
+        scalars(&mut out,&value);
+        put(&mut out,b" ");
+        scalars(&mut out,&limit);
+        if less && nonzero { put(&mut out,b" == 1\n"); }
+        else { put(&mut out,b" == 0\n"); }
+    }
+    Some(())
+}
+
+fn scalar_cases(model: &[u8], doc: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let rows = field(&doc,0,b"bls");
+    if count(&doc,rows)? != 4 { return None; }
+    let mut out = writer();
+    put(&mut out,&model);
+    put(&mut out,b"\nopen Windows.BlsScalar\n");
+    let limit = order();
+    let mut near = order();
+    let mut value = [0u8;32];
+    scalar_case(&mut out,&value,&limit)?;
+    value[0] = 1;
+    scalar_case(&mut out,&value,&limit)?;
+    scalar_case(&mut out,&limit,&limit)?;
+    near[0] = 2;
+    scalar_case(&mut out,&near,&limit)?;
+    let maximum = [255u8;32];
+    scalar_case(&mut out,&maximum,&limit)?;
+    near[0] = 0;
+    let mut boundary = false;
+    for j in 0usize..4 {
+        let bytes = vector(&doc,item(&doc,rows,j),b"scalar",32)?;
+        if equal(&bytes,&near) { boundary = true; }
+        scalar_case(&mut out,&bytes,&limit)?;
+    }
+    if !boundary { return None; }
+    put(&mut out,b"#print axioms Windows.BlsScalar.opposite\n#print axioms Windows.BlsScalar.same\n#print axioms Windows.BlsScalar.nonzero\n");
+    put(&mut out,b"#print axioms Windows.BlsScalar.borrow\n#print axioms Windows.BlsScalar.x64_correct\n#print axioms Windows.BlsScalar.arm64_correct\n");
+    finish(out)
+}
+
+fn block(out: &mut Writer, bytes: &[u8]) -> Option<()> uses alloc {
+    if bytes.len() != 64 { return None; }
+    put(&mut out,b"\xe2\x9f\xa8");
+    for i in 0usize..16 {
+        if i > 0 { put(&mut out,b", "); }
+        if i%4 == 0 { put(&mut out,b"\xe2\x9f\xa8"); }
+        number(&mut out,load32(&bytes,i*4) as u64);
+        if i%4 == 3 { put(&mut out,b"\xe2\x9f\xa9"); }
+    }
+    put(&mut out,b"\xe2\x9f\xa9");
+    Some(())
+}
+
+fn stream(model: &[u8], doc: &[u8], log: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let windows = admitted(&log)?;
+    let rows = field(&doc,0,b"chacha");
+    if count(&doc,rows)? != 12 { return None; }
+    let mut out = writer();
+    put(&mut out,&model);
+    put(&mut out,b"\nopen Windows.ChaCha\n");
+    for i in 0usize..12 {
+        let row = item(&doc,rows,i);
+        let key = vector(&doc,row,b"key",32)?;
+        let nonce = vector(&doc,row,b"nonce",12)?;
+        let blocks = vector(&doc,row,b"blocks",128)?;
+        if blocks.len() != 128 { return None; }
+        for j in 0usize..2 {
+            let mut start = writer();
+            put(&mut start,b"expand 32-byte k");
+            put(&mut start,&key);
+            let counter = [j as u8,0,0,0];
+            put(&mut start,&counter);
+            put(&mut start,&nonce);
+            let initial = finish(start)?;
+            put(&mut out,b"#guard Spec.block ");
+            block(&mut out,&initial)?;
+            put(&mut out,b" == ");
+            if blocks.len() < j*64+64 { return None; }
+            block(&mut out,&blocks[j*64..j*64+64])?;
+            put(&mut out,b"\n");
+        }
+    }
+    put(&mut out,b"local instance (e : Bool) (k n a l d u c : Nat) : Decidable (admitted e k n a l d u c) := by unfold admitted; infer_instance\n");
+    put(&mut out,&windows);
+    put(&mut out,b"#print axioms Windows.ChaCha.add_correct\n#print axioms Windows.ChaCha.quarter_correct\n#print axioms Windows.ChaCha.schedule_correct\n");
+    put(&mut out,b"#print axioms Windows.ChaCha.rounds_correct\n#print axioms Windows.ChaCha.block_correct\n#print axioms Windows.ChaCha.byte_correct\n#print axioms Windows.ChaCha.windows\n");
+    finish(out)
+}
+
+fn arity(n: usize) -> bool uses env requires n < usize::MAX {
+    let mut extra = [0u8;1];
+    let last = os_arg(n+1,&mut extra);
+    last == -2
+}
+
+fn vectors(at: usize) -> Option<Vec<u8>> uses env, fs, alloc {
+    let bytes = read_argument(at,1048576)?;
+    let hash = hex(&bytes);
+    if !equal(&hash,b"3d7cd8c0dd431f2b31d02878f0271743f75ec6e1c95efec527b8ffd435ba4d2a") { return None; }
+    compact(&bytes)
+}
+
+fn run() -> Option<Vec<u8>> uses env, fs, alloc {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"order") && arity(1) { let bytes = order(); return copy(&bytes); }
+    if equal(&mode,b"release") && arity(3) {
+        let arch = path_argument(2)?;
+        let arm = equal(&arch,b"aarch64");
+        if !arm && !equal(&arch,b"x86_64") { return None; }
+        let image = read_argument(3,268435456)?;
+        return release(arm,&image);
+    }
+    if equal(&mode,b"host") && arity(2) {
+        let src = read_argument(2,1048576)?;
+        return guard(&src);
+    }
+    if equal(&mode,b"schedule") && arity(3) {
+        let macros = read_argument(2,1048576)?;
+        let model = read_argument(3,1048576)?;
+        return permutation(&macros,&model);
+    }
+    if equal(&mode,b"rounds") && arity(4) {
+        let src = read_argument(2,1048576)?;
+        let model = read_argument(3,1048576)?;
+        let host = read_argument(4,1048576)?;
+        let program = adapter(&host)?;
+        if program.len() == 0 { return None; }
+        return chacha(&src,&model);
+    }
+    if equal(&mode,b"probe") && arity(5) {
+        let src = read_argument(2,1048576)?;
+        let model = read_argument(3,1048576)?;
+        let host = read_argument(4,1048576)?;
+        let template = read_argument(5,1048576)?;
+        let program = probe(&src,&model,&host,&template)?;
+        return examples(&program,false);
+    }
+    if equal(&mode,b"guard") && arity(2) {
+        let host = read_argument(2,1048576)?;
+        return adapter(&host);
+    }
+    if equal(&mode,b"chacha") && arity(4) {
+        let model = read_argument(2,1048576)?;
+        let doc = vectors(3)?;
+        let log = read_argument(4,65536)?;
+        return stream(&model,&doc,&log);
+    }
+    if equal(&mode,b"argon") && arity(2) {
+        let model = read_argument(2,1048576)?;
+        return examples(&model,true);
+    }
+    if equal(&mode,b"scalar") && arity(3) {
+        let model = read_argument(2,1048576)?;
+        let doc = vectors(3)?;
+        return scalar_cases(&model,&doc);
+    }
+    None
+}
+
+fn main() -> u8 uses env, fs, io, alloc {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"Invalid Windows model, source, image or observed result\n"); 1 },
+    }
+}

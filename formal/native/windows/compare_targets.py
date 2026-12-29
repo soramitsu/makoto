@@ -6,14 +6,15 @@ import json
 from pathlib import Path
 import re
 import shutil
+import sys
 import tempfile
 
 import approval
 import core_link
 import diagnostic_schedules
-import provenance
 import receipt
 import refine
+import release_bundle
 import write_schedules
 from core_binding import encoded, run_checker
 
@@ -86,7 +87,7 @@ def build_id(arch, origin):
     # manifests must come from the same invocation of the workflow.
     if origin == {"unsigned": True} and origin["unsigned"] is True:
         return None
-    build = provenance.identity(arch, origin["run_id"], origin["attempt"], origin["commit"])
+    build = receipt.producer_identity(arch, origin["run_id"], origin["attempt"], origin["commit"])
     if (origin != dict(build, manifest_sha256=origin["manifest_sha256"])
             or not re.fullmatch("[0-9a-f]{64}", origin["manifest_sha256"])):
         raise ValueError(f"unexpected producer identity for {arch}")
@@ -312,13 +313,94 @@ def check_archive(directory, arch, report, digest, cores):
     return check_core(directory, report, cores), schedules
 
 
+QUALIFICATION = "windows/qualification"
+REPORT = "windows-qualification.json"
+
+
+def proof_claims(inputs, proofs, origins):
+    """Submit only the conclusions of the already checked proof archives."""
+    if refine.FIXTURES != {k: release_bundle.COUNTS[k] for k in release_bundle.CONSOLE}:
+        raise ValueError("Windows proof inventory differs from the reviewed console releases")
+    claims, reports = {}, {}
+    cores = None
+    for arch, origin in origins.items():
+        directory = proofs / arch
+        report, digest = read_report(directory)
+        if report["architecture"] != arch or report["provenance"] != origin:
+            raise ValueError(f"wrong Windows proof producer for {arch}")
+        refine.check_inventory(inputs / arch, origin == {"unsigned": True})
+        check_bindings(inputs / arch, arch, report)
+        cores, schedules = check_archive(directory, arch, report, digest, cores)
+        observations = {"entries": (report, digest), **schedules}
+        claims[arch] = json.loads(run_checker(QUALIFICATION, ["proofs"], [encoded(observations)]))
+        reports[arch] = report
+    check_pair(reports["x86_64"], reports["aarch64"])
+    return claims
+
+
+def reader_claims(root, proofs, origins):
+    observations, cores = {}, {}
+    for arch, origin in origins.items():
+        report, _ = read_report(proofs / arch)
+        cores[arch], goals, digest = refine.check_reader_archive(
+            proofs / arch / "reader", root / arch, arch, origin, report["entries"]["octet"]["toolchain"])
+        observations[arch] = (goals, digest)
+    return json.loads(run_checker(QUALIFICATION, ["reader"],
+                                  [encoded(observations), cores["x86_64"], cores["aarch64"]]))
+
+
+def qualification(root, run_id, attempt, commit, *, proofs, unsigned=False, operator=False,
+                  delegated=None, output=None):
+    if unsigned and (operator or delegated is not None or output is not None):
+        raise ValueError("external approvals and publication require attestation")
+    if delegated is not None:
+        approval.check_delegation(delegated)
+    manifests, sources, origins, readers = release_bundle.qualification_inputs(
+        root, (run_id, attempt, commit), unsigned, operator)
+    observations = dict(run_id=run_id, attempt=attempt, commit=commit, unsigned=unsigned,
+                        operator=operator, delegated_review=delegated, manifests=manifests,
+                        sources=sources, counts=release_bundle.COUNTS,
+                        proofs=proof_claims(root / "inputs", proofs, origins),
+                        reader=reader_claims(root / "reader", proofs, readers))
+    return run_checker(QUALIFICATION, ["publish" if output else "report"], [encoded(observations)],
+                       trailing=[output] if output else [])
+
+
+def qualify(argv):
+    parser = argparse.ArgumentParser(description="Compare signed releases and both checked proof archives.")
+    parser.add_argument("--inputs", type=Path, required=True)
+    parser.add_argument("--proofs", type=Path, required=True)
+    parser.add_argument("--operator-env", action="store_true")
+    parser.add_argument("--delegated-review", help="externally approved SHA-256 of the contributor review scope")
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--output", type=Path, help="write a report for isolated signing")
+    action.add_argument("--verify", type=Path, help="require a matching signed qualification file")
+    receipt.add_producer_arguments(parser)
+    args = parser.parse_args(argv)
+    receipt.check_producer_arguments(parser, args)
+    if args.unsigned and (args.output or args.verify or args.operator_env or args.delegated_review is not None):
+        parser.error("unsigned comparisons cannot produce or verify a qualification")
+    if args.verify and args.verify.name != REPORT:
+        parser.error(f"expected {REPORT}")
+    body = qualification(args.inputs, args.run_id, args.attempt, args.commit, proofs=args.proofs,
+                         unsigned=args.unsigned, operator=args.operator_env,
+                         delegated=args.delegated_review, output=args.output)
+    if args.verify:
+        receipt.verify_attestation(args.verify, body, args.run_id, args.attempt, args.commit)
+    report = json.loads(body)
+    print(f"Both targets agree on {len(report['entries'])} {report['review']} reviews, {report['goals']} goals "
+          f"and {len(release_bundle.CONSOLE)} certified console translations plus the unreviewed reader regression")
+
+
 def main():
+    if sys.argv[1:2] == ["--qualify"]:
+        return qualify(sys.argv[2:])
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("reports", type=Path, help="directory with x86_64 and aarch64 proof subdirectories")
     parser.add_argument("--inputs", type=Path, help="recheck the two Windows gate exports under this directory")
-    provenance.add_arguments(parser)
+    receipt.add_producer_arguments(parser)
     args = parser.parse_args()
-    provenance.check_arguments(parser, args)
+    receipt.check_producer_arguments(parser, args)
     reports = []
     cores = None
     for arch in ("x86_64", "aarch64"):

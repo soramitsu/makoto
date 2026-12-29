@@ -1,3 +1,21 @@
+mod commands;
+mod signature;
+use commands::commands;
+use signature::inspect_signature;
+use signature::Signature;
+use std::bytes::copy;
+use std::bytes::find;
+use std::json_object::checked;
+use std::json_value::string;
+use std::big_endian::store_uint;
+use std::byte_index::Key;
+use std::byte_index::sort;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::hex_bytes;
+use std::byte_writer::finish;
+use std::json_string::encode_ascii;
 // Read final, unslid AArch64 instructions and constants. All string and
 // code ranges in the index refer to the same immutable input buffer.
 use std::bytes::equal;
@@ -1150,10 +1168,299 @@ fn linked(d: &[u8], x: &Image) -> Option<bool>
     Some(true)
 }
 
-fn inspect(d: &[u8], mode: &[u8]) -> Option<bool>
-    uses io, env, alloc, fs
+// Canonical projection consumed by the independent proof transfer checker.
+// Resolve names and file ranges against this same immutable image. Nothing
+// is printed until every referenced symbol, section and patch was checked.
+fn json_text(out: &mut Writer, d: &[u8], start: usize, stop: usize) -> Option<()> uses alloc {
+    if start > stop || stop > d.len() { return None; }
+    let text = encode_ascii(&d[start..stop])?;
+    put(&mut out, &text);
+    Some(())
+}
+
+fn json_name(out: &mut Writer, d: &[u8], start: usize) -> Option<()> uses alloc {
+    if start > d.len() || d.len() - start < 16 { return None; }
+    json_text(&mut out, &d, start, nul(&d, start, start + 16))
+}
+
+fn decimal(out: &mut Writer, value: u64) uses alloc {
+    std::byte_writer::number(&mut out, value);
+}
+
+fn next_uint(out: &mut Writer, value: u64) uses alloc {
+    put(&mut out, b",");
+    decimal(&mut out, value);
+}
+
+fn named_segment(d: &[u8], x: &Image, name: &[u8]) -> Option<usize> {
+    let mut found = x.segments.len();
+    for i in 0usize..x.segments.len() {
+        if named(&d, x.segments[i].name, &name) {
+            if found != x.segments.len() { return None; }
+            found = i;
+        }
+    }
+    if found == x.segments.len() { None } else { Some(found) }
+}
+
+fn crc_table(d: &[u8], x: &Image) -> Option<u64> {
+    let mut found = false;
+    let mut addr = 0u64;
+    for i in 0usize..x.symbols.len() {
+        let a = x.symbols[i].start;
+        let b = x.symbols[i].stop;
+        if a <= b && b <= d.len() && equal(&d[a..b], b"_mk_crc64_byte") {
+            if found { return None; }
+            addr = x.symbols[i].addr;
+            found = true;
+        }
+    }
+    if found { Some(addr) } else { None }
+}
+
+// Match a complete symbol, or an explicitly marked suffix of a mangled
+// symbol. A second matching name or alias at the entry is ambiguous.
+fn code_address(d: &[u8], x: &Image, key: &[u8]) -> Option<u64> {
+    if key.len() == 0 { return None; }
+    let suffix = key[0] == 42;
+    if suffix && key.len() == 1 { return None; }
+    let mut seen = false;
+    let mut addr = 0u64;
+    for i in 0usize..x.symbols.len() {
+        if i >= x.symbols.len() || key.len() == 0 { return None; }
+        let a = x.symbols[i].start;
+        let b = x.symbols[i].stop;
+        if a > b || b > d.len() { return None; }
+        let hit = if suffix { std::bytes::ends_with(&d[a..b],&key[1..key.len()]) }
+                  else { equal(&d[a..b],&key) };
+        if hit {
+            if seen || x.symbols[i].section != x.text { return None; }
+            addr = x.symbols[i].addr;
+            seen = true;
+        }
+    }
+    if !seen || addr%4 != 0 { return None; }
+    let mut found = false;
+    for i in 0usize..x.symbols.len() {
+        if i >= x.symbols.len() { return None; }
+        if x.symbols[i].addr == addr && x.symbols[i].section == x.text {
+            if found { return None; }
+            found = true;
+        }
+    }
+    Some(addr)
+}
+
+// Loader fixups write eight bytes. Include writes beginning before the
+// function if any part would overlap a returned instruction.
+fn checked_code(out: &mut Writer, d: &[u8], x: &Image, addr: u64) -> Option<()> uses alloc {
+    for i in 0usize..x.starts.len() {
+        if i >= x.starts.len() { return None; }
+        if x.starts[i] != addr { continue; }
+        let span = function_bytes(&x,i)?;
+        let offset = span[0] as usize;
+        let size = span[1] as usize;
+        if size == 0 || size%4 != 0 || offset > d.len() || size > d.len()-offset { return None; }
+        for j in 0usize..x.patches.len() {
+            if j >= x.patches.len() || overlaps(addr,span[1],x.patches[j].loc,8) { return None; }
+        }
+        put(&mut out,b"[");
+        decimal(&mut out,addr);
+        put(&mut out,b",\"");
+        if offset > d.len() || size > d.len()-offset { return None; }
+        hex_bytes(&mut out,&d[offset..offset+size],false);
+        put(&mut out,b"\"]");
+        return Some(());
+    }
+    None
+}
+
+fn selected_code(d: &[u8], x: &Image, requests: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let doc = compact(&requests)?;
+    let items = std::json_value::array_offsets(&doc,0)?;
+    if items.len() == 0 || items.len() > x.starts.len() { return None; }
+    let mut seen: Vec<u64> = vec_new();
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..items.len() {
+        if i >= items.len() { return None; }
+        let key = string(&doc,items[i])?;
+        let addr = code_address(&d,&x,&key)?;
+        for j in 0usize..seen.len() {
+            if j >= seen.len() || seen[j] == addr { return None; }
+        }
+        let space = vec_try_reserve(&mut seen,1);
+        if !space { return None; }
+        vec_push(&mut seen,addr);
+        if i != 0 { put(&mut out,b","); }
+        checked_code(&mut out,&d,&x,addr)?;
+    }
+    put(&mut out,b"]\n");
+    finish(out)
+}
+
+fn observed_code(out: &mut Writer, d: &[u8], x: &Image, name: &[u8]) -> Option<()> uses alloc {
+    let addr = symbol(&d, &x, &name, x.text)?;
+    for i in 0usize..x.starts.len() {
+        if x.starts[i] == addr {
+            let span = function_bytes(&x, i)?;
+            let start = span[0] as usize;
+            let count = span[1] as usize;
+            if start > d.len() || d.len() - start < count { return None; }
+            put(&mut out, b"[");
+            decimal(&mut out, addr);
+            put(&mut out, b",\"");
+            hex_bytes(&mut out, &d[start..start + count], false);
+            put(&mut out, b"\"]");
+            return Some(());
+        }
+    }
+    None
+}
+
+// Sort by unslid address. The loader can rebase a location that also has
+// a binding. Count that location once in the union and once in each list.
+fn patch_order(x: &Image) -> Option<Vec<Key>> uses alloc {
+    let mut keys: Vec<Key> = vec_new();
+    let mut bytes: Vec<u8> = vec_new();
+    for i in 0usize..x.patches.len() {
+        let mut data = [0u8;8];
+        let ok = store_uint(&mut data, 0, 8, x.patches[i].loc as u128);
+        if !ok { return None; }
+        let start = bytes.len();
+        let ok = append(&mut bytes, &data);
+        if !ok { return None; }
+        let stop = bytes.len();
+        let ok = vec_try_reserve(&mut keys, 1);
+        if !ok { return None; }
+        vec_push(&mut keys, Key {start: start, end: stop, value: i});
+    }
+    let ok = sort(&bytes, &mut keys);
+    if !ok { return None; }
+    Some(keys)
+}
+
+fn patch_list(out: &mut Writer, d: &[u8], x: &Image, order: &[Key], bindings: bool, all: bool)
+    -> Option<()> uses alloc
 {
-    let mut x = Image {
+    put(&mut out, b"[");
+    let mut first = true;
+    let mut last = 0u64;
+    for i in 0usize..order.len() {
+        let j = order[i].value;
+        if j >= x.patches.len() { return None; }
+        let loc = x.patches[j].loc;
+        if (all || x.patches[j].bind == bindings) && (first || loc != last) {
+            if !first { put(&mut out, b","); }
+            first = false;
+            last = loc;
+            if bindings {
+                put(&mut out, b"[");
+                decimal(&mut out, loc);
+                put(&mut out, b",");
+                json_text(&mut out, &d, x.patches[j].start, x.patches[j].stop)?;
+                put(&mut out, b",");
+                if x.patches[j].has_ordinal {
+                    if x.patches[j].negative && x.patches[j].ordinal != 0 { put(&mut out, b"-"); }
+                    decimal(&mut out, x.patches[j].ordinal);
+                } else { put(&mut out, b"null"); }
+                next_uint(&mut out, x.patches[j].addend);
+                put(&mut out, b"]");
+            } else { decimal(&mut out, loc); }
+        }
+    }
+    put(&mut out, b"]");
+    Some(())
+}
+
+fn transfer_model(d: &[u8], x: &Image) -> Option<Vec<u8>> uses alloc {
+    let text = named_segment(&d, &x, b"__TEXT")?;
+    let link = named_segment(&d, &x, b"__LINKEDIT")?;
+    if text >= x.segments.len() || link >= x.segments.len() || x.text >= x.sections.len()
+        || x.exports > x.limit || x.limit > d.len() { return None; }
+    let table = crc_table(&d, &x)?;
+    let order = patch_order(&x)?;
+    let mut out = writer();
+    put(&mut out, b"{\"bindings\":");
+    patch_list(&mut out, &d, &x, &order, true, false)?;
+    put(&mut out, b",\"crc_table\":");
+    decimal(&mut out, table);
+    put(&mut out, b",\"data_in_code\":[");
+    for i in 0usize..x.literals.len() {
+        if i != 0 { put(&mut out, b","); }
+        put(&mut out, b"[");
+        decimal(&mut out, x.literals[i][0]);
+        next_uint(&mut out, x.literals[i][1]);
+        put(&mut out, b"]");
+    }
+    put(&mut out, b"],\"dylibs\":[");
+    for i in 0usize..x.libraries.len() {
+        if i != 0 { put(&mut out, b","); }
+        json_text(&mut out, &d, x.libraries[i][0], x.libraries[i][1])?;
+    }
+    put(&mut out, b"],\"entries\":{\"_makoto_encode_prepared\":");
+    observed_code(&mut out, &d, &x, b"_makoto_encode_prepared")?;
+    put(&mut out, b",\"_mk_crc64_update\":");
+    observed_code(&mut out, &d, &x, b"_mk_crc64_update")?;
+    put(&mut out, b"},\"exports\":\"");
+    hex_bytes(&mut out, &d[x.exports..x.limit], false);
+    put(&mut out, b"\",\"link_offset\":");
+    decimal(&mut out, x.segments[link].file);
+    put(&mut out, b",\"link_size\":");
+    decimal(&mut out, x.segments[link].bytes);
+    put(&mut out, b",\"patches\":");
+    patch_list(&mut out, &d, &x, &order, false, true)?;
+    put(&mut out, b",\"rebases\":");
+    patch_list(&mut out, &d, &x, &order, false, false)?;
+    put(&mut out, b",\"sections\":[");
+    for i in 0usize..x.sections.len() {
+        let seg = x.sections[i].segment;
+        if seg >= x.segments.len() { return None; }
+        if i != 0 { put(&mut out, b","); }
+        put(&mut out, b"{\"addr\":");
+        decimal(&mut out, x.sections[i].addr);
+        if x.sections[i].backed { put(&mut out, b",\"backed\":true"); }
+        else { put(&mut out, b",\"backed\":false"); }
+        put(&mut out, b",\"name\":");
+        json_name(&mut out, &d, x.sections[i].name)?;
+        put(&mut out, b",\"offset\":");
+        decimal(&mut out, x.sections[i].file);
+        put(&mut out, b",\"segment\":");
+        json_name(&mut out, &d, x.segments[seg].name)?;
+        put(&mut out, b",\"size\":");
+        decimal(&mut out, x.sections[i].size);
+        put(&mut out, b"}");
+    }
+    put(&mut out, b"],\"segments\":[");
+    for i in 0usize..x.segments.len() {
+        if i != 0 { put(&mut out, b","); }
+        put(&mut out, b"[");
+        json_name(&mut out, &d, x.segments[i].name)?;
+        next_uint(&mut out, x.segments[i].addr);
+        next_uint(&mut out, x.segments[i].size);
+        next_uint(&mut out, x.segments[i].file);
+        next_uint(&mut out, x.segments[i].bytes);
+        next_uint(&mut out, x.segments[i].maximum as u64);
+        next_uint(&mut out, x.segments[i].prot as u64);
+        put(&mut out, b"]");
+    }
+    put(&mut out, b"],\"starts\":[");
+    for i in 0usize..x.starts.len() {
+        if i != 0 { put(&mut out, b","); }
+        decimal(&mut out, x.starts[i]);
+    }
+    put(&mut out, b"],\"text_address\":");
+    decimal(&mut out, x.segments[text].addr);
+    put(&mut out, b",\"text_offset\":");
+    decimal(&mut out, x.segments[text].file);
+    put(&mut out, b",\"text_size\":");
+    decimal(&mut out, x.sections[x.text].size);
+    put(&mut out, b"}");
+    finish(out)
+}
+
+fn blank_image() -> Image {
+    Image {
         segments: vec_new(),
         sections: vec_new(),
         commands: vec_new(),
@@ -1166,13 +1473,518 @@ fn inspect(d: &[u8], mode: &[u8]) -> Option<bool>
         base: 0,
         exports: 0,
         limit: 0,
-    };
-    let layout = equal(&mode, b"layout");
-    let valid_header = header(&d, &mut x, layout);
-    valid_header?;
+    }
+}
+
+// Compare the independently decoded views as well as the raw bytes. This
+// covers indirect offsets into the header or signature, which lie outside
+// the identical interval. Section records themselves are loader commands.
+fn same_range(a: &[u8], p: usize, q: usize, b: &[u8], s: usize, t: usize) -> bool {
+    p <= q && q <= a.len() && s <= t && t <= b.len() && equal(&a[p..q], &b[s..t])
+}
+
+fn same_symbols(a: &[u8], x: &Image, b: &[u8], y: &Image) -> bool {
+    if x.sections.len() != y.sections.len() || x.starts.len() != y.starts.len()
+        || x.symbols.len() != y.symbols.len() { return false; }
+    for i in 0usize..x.starts.len() {
+        if i >= y.starts.len() || x.starts[i] != y.starts[i] { return false; }
+    }
+    for i in 0usize..x.symbols.len() {
+        if i >= y.symbols.len() || x.symbols[i].addr != y.symbols[i].addr
+            || x.symbols[i].section != y.symbols[i].section
+            || !same_range(&a, x.symbols[i].start, x.symbols[i].stop,
+                           &b, y.symbols[i].start, y.symbols[i].stop) { return false; }
+    }
+    true
+}
+
+fn same_literal(a: &[u64;2], b: &[u64;2]) -> bool {
+    a[0] == b[0] && a[1] == b[1]
+}
+
+fn same_fixups(a: &[u8], x: &Image, b: &[u8], y: &Image) -> bool {
+    if x.patches.len() != y.patches.len() || x.literals.len() != y.literals.len()
+        || x.libraries.len() != y.libraries.len()
+        || !same_range(&a, x.exports, x.limit, &b, y.exports, y.limit) { return false; }
+    for i in 0usize..x.literals.len() {
+    }
+    for i in 0usize..x.libraries.len() {
+        if i >= y.libraries.len() || !same_range(&a, x.libraries[i][0], x.libraries[i][1],
+            &b, y.libraries[i][0], y.libraries[i][1]) { return false; }
+    }
+    for i in 0usize..x.patches.len() {
+        if i >= y.patches.len() || x.patches[i].loc != y.patches[i].loc
+            || x.patches[i].bind != y.patches[i].bind { return false; }
+        if x.patches[i].bind && (x.patches[i].has_ordinal != y.patches[i].has_ordinal
+            || x.patches[i].ordinal != y.patches[i].ordinal
+            || x.patches[i].negative != y.patches[i].negative
+            || x.patches[i].addend != y.patches[i].addend
+            || !same_range(&a, x.patches[i].start, x.patches[i].stop,
+                           &b, y.patches[i].start, y.patches[i].stop)) { return false; }
+    }
+    true
+}
+
+fn signature_offset(d: &[u8], x: &Image) -> Option<usize> {
+    let at = one(&x.commands, 0x1d, 16)?;
+    if at > d.len() || d.len() - at < 16 || load32(&d, at + 4) != 16 { return None; }
+    let region = blob(&d, at + 8)?;
+    let link = named_segment(&d, &x, b"__LINKEDIT")?;
+    if link >= x.segments.len() || region[0] >= region[1] || region[1] != d.len()
+        || x.segments[link].file > region[0] as u64 || x.segments[link].file > d.len() as u64
+        || x.segments[link].bytes != d.len() as u64 - x.segments[link].file { return None; }
+    Some(region[0])
+}
+
+fn signature_profile(d: &[u8], x: &Image, offset: usize) -> Option<Signature> uses alloc {
+    let text = named_segment(&d, &x, b"__TEXT")?;
+    if text >= x.segments.len() || x.text >= x.sections.len() { return None; }
+    inspect_signature(&d, offset, x.sections[x.text].size, x.segments[text].bytes)
+}
+
+fn quoted_hash(out: &mut Writer, d: &[u8]) uses alloc {
+    let hash = hex(&d);
+    put(&mut out, b"\"");
+    put(&mut out, &hash);
+    put(&mut out, b"\"");
+}
+
+fn loader_bindings(out: &mut Writer, d: &[u8], x: &Image) -> Option<()> uses alloc {
+    let order = patch_order(&x)?;
+    let mut has_last = false;
+    let mut last = 0u64;
+    let mut fixups = 0u64;
+    let mut rebases = 0u64;
+    let mut bound = false;
+    let mut rebased = false;
+    let mut first = true;
+    put(&mut out, b"\"bindings\":[");
+    for i in 0usize..order.len() {
+        if i >= order.len() { return None; }
+        let j = order[i].value;
+        if j >= x.patches.len() { return None; }
+        if !has_last || x.patches[j].loc != last {
+            has_last = true;
+            last = x.patches[j].loc;
+            if fixups == u64::MAX { return None; }
+            fixups += 1;
+            bound = false;
+            rebased = false;
+        }
+        if !x.patches[j].bind {
+            if !rebased {
+                if rebases == u64::MAX { return None; }
+                rebases += 1;
+                rebased = true;
+            }
+        } else if !bound {
+            bound = true;
+            if !first { put(&mut out, b","); }
+            first = false;
+            put(&mut out, b"{\"addend\":");
+            decimal(&mut out, x.patches[j].addend);
+            put(&mut out, b",\"address\":");
+            decimal(&mut out, x.patches[j].loc);
+            put(&mut out, b",\"library_ordinal\":");
+            if x.patches[j].has_ordinal {
+                if x.patches[j].negative && x.patches[j].ordinal != 0 { put(&mut out, b"-"); }
+                decimal(&mut out, x.patches[j].ordinal);
+            } else { put(&mut out, b"null"); }
+            put(&mut out, b",\"symbol\":");
+            json_text(&mut out, &d, x.patches[j].start, x.patches[j].stop)?;
+            put(&mut out, b"}");
+        }
+    }
+    put(&mut out, b"],\"fixups\":");
+    decimal(&mut out, fixups);
+    put(&mut out, b",\"rebases\":");
+    decimal(&mut out, rebases);
+    put(&mut out, b",\"shared_libraries\":[");
+    for i in 0usize..x.libraries.len() {
+        if i > 0 { put(&mut out, b","); }
+        json_text(&mut out, &d, x.libraries[i][0], x.libraries[i][1])?;
+    }
+    put(&mut out, b"]");
+    Some(())
+}
+
+fn loader_sections(out: &mut Writer, d: &[u8], x: &Image, other: &[u8], start: usize)
+    -> Option<Vec<u8>> uses alloc
+{
+    let mut code = 0u64;
+    let mut init = writer();
+    let mut first = true;
+    put(&mut out, b",\"sections\":[");
+    for i in 0usize..x.sections.len() {
+        let seg = x.sections[i].segment;
+        let name = x.sections[i].name;
+        if seg >= x.segments.len() { return None; }
+        let segment_name = x.segments[seg].name;
+        if named(&d, segment_name, b"__TEXT") && (named(&d, name, b"__text")
+            || named(&d, name, b"__stubs") || named(&d, name, b"__stub_helper")) {
+            if x.sections[i].size > u64::MAX - code { return None; }
+            code += x.sections[i].size;
+        }
+        if named(&d, name, b"__mod_init_func") || named(&d, name, b"__mod_term_func")
+            || named(&d, name, b"__init_offsets") {
+            if !first { put(&mut init, b","); }
+            first = false;
+            json_name(&mut init, &d, name)?;
+        }
+        if i > 0 { put(&mut out, b","); }
+        put(&mut out, b"{\"address\":");
+        decimal(&mut out, x.sections[i].addr);
+        put(&mut out, b",\"name\":");
+        json_name(&mut out, &d, name)?;
+        put(&mut out, b",\"segment\":");
+        json_name(&mut out, &d, segment_name)?;
+        put(&mut out, b",\"offset\":");
+        decimal(&mut out, x.sections[i].file);
+        put(&mut out, b",\"size\":");
+        decimal(&mut out, x.sections[i].size);
+        if x.sections[i].backed {
+            let off = x.sections[i].file as usize;
+            let n = x.sections[i].size as usize;
+            if (n != 0 && off < start) || off > d.len() || n > d.len() - off { return None; }
+            if !same_range(&d, off, off+n, &other, off, off+n) {
+                if segment_name > d.len() || d.len() - segment_name < 16
+                    || name > d.len() || d.len() - name < 16 { return None; }
+                let a = nul(&d, segment_name, segment_name+16);
+                let b = nul(&d, name, name+16);
+                if a < segment_name || a > d.len() || b < name || b > d.len() { return None; }
+                let mut reason = writer();
+                put(&mut reason, b"changed section bytes in ");
+                put(&mut reason, &d[segment_name..a]);
+                put(&mut reason, b",");
+                put(&mut reason, &d[name..b]);
+                return finish(reason);
+            }
+            put(&mut out, b",\"file_backed\":true,\"sha256\":");
+            quoted_hash(&mut out, &d[off..off+n]);
+        } else { put(&mut out, b",\"file_backed\":false"); }
+        put(&mut out, b"}");
+    }
+    let initializers = finish(init)?;
+    put(&mut out, b"],\"initializer_sections\":[");
+    put(&mut out, &initializers);
+    put(&mut out, b"],\"identical_instruction_and_stub_bytes\":");
+    decimal(&mut out, code);
+    Some(vec_new())
+}
+
+// A successful result is an object. Rejections exercised by the controls
+// return their specific reason. A malformed input never produces a report.
+fn comparison(a: &[u8], x: &Image, b: &[u8], y: &Image) -> Option<Vec<u8>> uses alloc {
+    let ac = commands(&a, false)?;
+    let bc = commands(&b, true)?;
+    let prior = 32usize + load32(&a, 20) as usize;
+    let start = 32usize + load32(&b, 20) as usize;
+    if !same_range(&a, 0, 16, &b, 0, 16) || !same_range(&a, 24, 32, &b, 24, 32)
+        || start != prior + 24 { return copy(b"changed Mach-O ABI or header shape"); }
+    let stop = signature_offset(&a, &x)?;
+    if stop != signature_offset(&b, &y)? || !equal(&ac.ordered, &bc.ordered)
+        || !same_symbols(&a, &x, &b, &y) { return None; }
+    if !same_fixups(&a, &x, &b, &y) {
+        return copy(b"changed dynamic bindings, fixups, exports or instruction ranges");
+    }
+    if start > a.len() || !zeros(&a[0..start], prior) { return None; }
+    let mut out = writer();
+    put(&mut out, b"{");
+    loader_bindings(&mut out, &a, &x)?;
+    let reason = loader_sections(&mut out, &a, &x, &b, start)?;
+    if reason.len() > 0 { return Some(reason); }
+    if start > stop || stop > a.len() || !same_range(&a, start, stop, &b, start, stop) {
+        return None;
+    }
+    let sa = signature_profile(&a, &x, stop)?;
+    let sb = signature_profile(&b, &y, stop)?;
+    if !sa.valid_pages || !sb.valid_pages { return copy(b"invalid signed page"); }
+    let build = one(&y.commands, 0x32, 20)?;
+    if build > b.len() || b.len() - build < 20 { return None; }
+    put(&mut out, b",\"code_signatures\":[");
+    put(&mut out, &sa.profile);
+    put(&mut out, b",");
+    put(&mut out, &sb.profile);
+    put(&mut out, b"],\"cpu_subtype\":");
+    decimal(&mut out, load32(&b, 8) as u64);
+    put(&mut out, b",\"cpu_type\":");
+    decimal(&mut out, load32(&b, 4) as u64);
+    put(&mut out, b",\"entry_load_commands\":");
+    put(&mut out, &bc.entries);
+    put(&mut out, b",\"function_starts\":");
+    decimal(&mut out, x.starts.len() as u64);
+    put(&mut out, b",\"identical_file_interval\":[");
+    decimal(&mut out, start as u64);
+    next_uint(&mut out, stop as u64);
+    put(&mut out, b"],\"identical_file_interval_sha256\":");
+    quoted_hash(&mut out, &a[start..stop]);
+    put(&mut out, b",\"image_sha256\":");
+    quoted_hash(&mut out, &b);
+    put(&mut out, b",\"loader_commands_sha256\":");
+    quoted_hash(&mut out, &bc.ordered);
+    put(&mut out, b",\"mach_header_flags\":");
+    decimal(&mut out, load32(&b, 24) as u64);
+    put(&mut out, b",\"metadata\":\"LC_UUID and its header counters, __LINKEDIT file length, LC_CODE_SIGNATURE length, and the independently verified ad-hoc signature. All segment virtual addresses, page protections and platform commands agree. Each image has its own SHA-256 and CodeDirectory.\"");
+    put(&mut out, b",\"minimum_os_packed\":");
+    decimal(&mut out, load32(&b, build + 12) as u64);
+    put(&mut out, b",\"platform\":");
+    decimal(&mut out, load32(&b, build + 8) as u64);
+    put(&mut out, b",\"reference_image_sha256\":");
+    quoted_hash(&mut out, &a);
+    put(&mut out, b",\"sdk_packed\":");
+    decimal(&mut out, load32(&b, build + 16) as u64);
+    put(&mut out, b",\"symbols\":");
+    decimal(&mut out, x.symbols.len() as u64);
+    put(&mut out, b",\"uuid\":\"");
+    put(&mut out, &bc.identity);
+    put(&mut out, b"\"}");
+    finish(out)
+}
+
+fn decoded(d: &[u8]) -> Option<Image> uses alloc {
+    let mut y = blank_image();
+    let h = header(&d, &mut y, false);
+    h?;
+    let patches = classic(&d, &mut y);
+    patches?;
+    let starts = functions(&d, &mut y);
+    starts?;
+    let names = symbols(&d, &mut y);
+    names?;
+    Some(y)
+}
+
+fn section_offset(d: &[u8], x: &Image, seg: &[u8], name: &[u8]) -> Option<usize> {
+    let i = section(&d, &x, &seg, &name)?;
+    if i >= x.sections.len() || !x.sections[i].backed || x.sections[i].size == 0 { return None; }
+    Some(x.sections[i].file as usize)
+}
+
+// Only the original staged candidate is ever passed to dyld. Each control
+// re-parses a fresh in-memory copy and must reach its particular rejection.
+fn rejection(out: &mut Writer, a: &[u8], x: &Image, b: &[u8], p: usize,
+             binding: bool, key: &[u8], expected: &[u8]) -> Option<()> uses alloc {
+    let token = b"_memset\x00";
+    let mut changed = copy(&b)?;
+    if p >= changed.len() { return None; }
+    if binding {
+        if changed.len() - p < 8 { return None; }
+        for i in 0usize..8 {
+            if p+i >= changed.len() { return None; }
+            changed[p+i] = token[i];
+        }
+    } else { changed[p] = changed[p] ^ 1; }
+    let y = decoded(&changed)?;
+    let reason = comparison(&a, &x, &changed, &y)?;
+    if !equal(&reason, &expected) { return None; }
+    put(&mut out, &key);
+    put(&mut out, b":\"");
+    put(&mut out, &reason);
+    put(&mut out, b"\"");
+    Some(())
+}
+
+fn mutation_controls(out: &mut Writer, a: &[u8], x: &Image, b: &[u8], y: &Image)
+    -> Option<()> uses alloc
+{
+    let instruction = section_offset(&b, &y, b"__TEXT", b"__text")?;
+    let constant = section_offset(&b, &y, b"__TEXT", b"__const")?;
+    let data = section_offset(&b, &y, b"__DATA_CONST", b"__const")?;
+    let dyld = one(&y.commands, 0x80000022, 40)?;
+    if dyld > b.len() || b.len() - dyld < 40 { return None; }
+    let lazy = blob(&b, dyld + 32)?;
+    if lazy[0] > lazy[1] || lazy[1] > b.len() { return None; }
+    let pos = find(&b[0..lazy[1]], b"_memcpy\x00", lazy[0]);
+    if pos >= lazy[1] { return None; }
+    let stop = signature_offset(&b, &y)?;
+    let sig = signature_profile(&b, &y, stop)?;
+    if !sig.valid_pages { return None; }
+    put(&mut out, b",\"mutation_controls\":{");
+    rejection(&mut out, &a, &x, &b, instruction, false, b"\"instruction\"",
+        b"changed section bytes in __TEXT,__text")?;
+    rejection(&mut out, &a, &x, &b, constant, false, b",\"constant\"",
+        b"changed section bytes in __TEXT,__const")?;
+    rejection(&mut out, &a, &x, &b, data, false, b",\"relocated_data\"",
+        b"changed section bytes in __DATA_CONST,__const")?;
+    rejection(&mut out, &a, &x, &b, pos, true, b",\"call_binding\"",
+        b"changed dynamic bindings, fixups, exports or instruction ranges")?;
+    rejection(&mut out, &a, &x, &b, 27, false, b",\"header_flags\"",
+        b"changed Mach-O ABI or header shape")?;
+    rejection(&mut out, &a, &x, &b, sig.first_hash, false, b",\"codesign_page_hash\"",
+        b"invalid signed page")?;
+    put(&mut out, b"}");
+    Some(())
+}
+
+fn anchored(a: &[u8], receipt: &[u8]) -> Option<()> uses env, alloc {
+    let mut expected = [0u8;65];
+    let n = os_arg(5, &mut expected);
+    let hash = hex(&receipt);
+    if n != 64 || !equal(&expected[0..64], &hash) { return None; }
+    let doc = checked(&receipt)?;
+    let mut at = field(&doc, 0, b"image_sha256");
+    if at == doc.len() {
+        at = field(&doc, field(&doc, 0, b"build"), b"image_sha256");
+    }
+    let original = string(&doc, at)?;
+    let actual = hex(&a);
+    if !equal(&actual, &original) { return None; }
+    Some(())
+}
+
+fn load_compare(a: &[u8], x: &Image, controls: bool) -> Option<bool> uses io, env, alloc, fs {
+    let b = input(3)?;
+    let y = decoded(&b)?;
+    let report = comparison(&a, &x, &b, &y)?;
+    if report.len() < 2 || report[0] != 123 {
+        eprint_bytes(&report);
+        eprint_bytes(b"\n");
+        return None;
+    }
+    if controls {
+        let receipt = input(4)?;
+        anchored(&a, &receipt)?;
+        let mut out = writer();
+        put(&mut out, &report[0..report.len()-1]);
+        put(&mut out, b",\"reference_receipt_sha256\":");
+        quoted_hash(&mut out, &receipt);
+        mutation_controls(&mut out, &a, &x, &b, &y)?;
+        put(&mut out, b"}");
+        let bytes = finish(out)?;
+        print_bytes(&bytes);
+    } else { print_bytes(&report); }
+    Some(true)
+}
+// Report the same checked byte ranges used by index, keyed by retained
+// function ID. Resolve all of them before publishing any output.
+fn entry_ranges(x: &Image, rows: &[[u64;2]]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let addr = rows[i][1];
+        let mut seen = false;
+        for j in 0usize..x.starts.len() {
+            if j >= x.starts.len() { return None; }
+            if x.starts[j] != addr { continue; }
+            if seen { return None; }
+            let range = function_bytes(&x,j)?;
+            if i > 0 { put(&mut out,b","); }
+            put(&mut out,b"[");
+            decimal(&mut out,rows[i][0]);
+            next_uint(&mut out,addr);
+            next_uint(&mut out,range[0]);
+            next_uint(&mut out,range[1]);
+            put(&mut out,b"]");
+            seen = true;
+        }
+        if !seen { return None; }
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+// Resolve ADRP X16, LDR X16 and the following branch against the actual
+// loader binding. A stack probe is an indirect call, not an import stub.
+fn external(d: &[u8], x: &Image, pc: u64, offset: usize, probe: bool)
+    -> Option<Vec<u8>> uses alloc
+{
+    if offset > d.len() || d.len() - offset < 12 { return None; }
+    let page = load32(&d,offset);
+    let load = load32(&d,offset+4);
+    let branch = load32(&d,offset+8);
+    if page & 0x9f00001f != 0x90000010 || load & 0xffc003ff != 0xf9400210 ||
+        branch != (if probe { 0xd63f0200u32 } else { 0xd61f0200u32 }) { return None; }
+    let disp = ((page >> 5 & 0x7ffff) <<% 2) | (page >> 29 & 3);
+    let base = std::bit_fields::relative(pc & 0xfffffffffffff000,disp as u64,21,12)?;
+    let delta = ((load >> 10 & 4095) as u64) * 8;
+    if base > u64::MAX-delta { return None; }
+    let address = base+delta;
+    // Lazy slots can have both a rebase and a symbol binding. Only the
+    // latter establishes the import, as in the exported binding table.
+    for i in 0usize..x.patches.len() {
+        if x.patches[i].loc != address || !x.patches[i].bind { continue; }
+        if !x.patches[i].has_ordinal || x.patches[i].negative ||
+           x.patches[i].ordinal != 1 || x.patches[i].addend != 0 { return None; }
+        let start = x.patches[i].start;
+        let stop = x.patches[i].stop;
+        if start > stop || stop > d.len() { return None; }
+        let name = copy(&d[start..stop])?;
+        if probe {
+            if !equal(&name,b"___chkstk_darwin") { return None; }
+        } else if !equal(&name,b"_exit") && !equal(&name,b"___stack_chk_fail") &&
+                  !equal(&name,b"_memcpy") && !equal(&name,b"_memmove") &&
+                  !equal(&name,b"_bzero") && !equal(&name,b"_fwrite") { return None; }
+        return Some(name);
+    }
+    None
+}
+
+fn linkage(d: &[u8], x: &Image) -> Option<Vec<u8>> uses alloc {
+    if x.libraries.len() != 1 { return None; }
+    let lo = x.libraries[0][0];
+    let hi = x.libraries[0][1];
+    if lo > hi || hi > d.len() || !equal(&d[lo..hi],b"/usr/lib/libSystem.B.dylib") { return None; }
+    let seg = named_segment(&d,&x,b"__TEXT")?;
+    let k = section(&d,&x,b"__TEXT",b"__stubs")?;
+    if seg >= x.segments.len() || k >= x.sections.len() { return None; }
+    let start = x.sections[k].addr;
+    let n = x.sections[k].size;
+    if n%12 != 0 || start > u64::MAX-n || start < x.segments[seg].addr { return None; }
+    let rel = start-x.segments[seg].addr;
+    if !fits(x.segments[seg].bytes,rel,n) || rel > u64::MAX-x.segments[seg].file { return None; }
+    let offset = x.segments[seg].file+rel;
+    if !fits(d.len() as u64,offset,n) { return None; }
+    let mut out = writer();
+    put(&mut out,b"{\"imports\":[");
+    for i in 0u64..n/12 {
+        if i > u64::MAX/12 { return None; }
+        let step = i*12;
+        if step > u64::MAX-start || step > u64::MAX-offset { return None; }
+        let name = external(&d,&x,start+step,(offset+step) as usize,false)?;
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        decimal(&mut out,start+step);
+        put(&mut out,b",\"");
+        put(&mut out,&name);
+        put(&mut out,b"\"]");
+    }
+    put(&mut out,b"],\"probes\":[");
+    let mut first = true;
+    for i in 0usize..x.starts.len() {
+        if i >= x.starts.len() { return None; }
+        let bounds = function_bytes(&x,i)?;
+        let pos = bounds[0];
+        let length = bounds[1];
+        let entry = x.starts[i];
+        if length%4 != 0 || !fits(d.len() as u64,pos,length) { return None; }
+        for j in 0u64..length/4 {
+            if j > u64::MAX/4 { return None; }
+            let step = j*4;
+            if step > u64::MAX-pos || step > u64::MAX-entry { return None; }
+            let at = (pos+step) as usize;
+            if load32(&d,at) != 0xd63f0200 { continue; }
+            let pc = entry+step;
+            if step < 8 || at < 8 || pc < 8 { return None; }
+            let checked_probe = external(&d,&x,pc-8,at-8,true)?;
+            if !first { put(&mut out,b","); }
+            decimal(&mut out,pc);
+            first = false;
+        }
+    }
+    put(&mut out,b"]}");
+    finish(out)
+}
+
+fn inspect(d: &[u8], mode: &[u8]) -> Option<bool>
+    uses io, env, alloc, fs
+{
     // A layout query for a chained-fixup executable makes no assertion
     // about the loader's patches, bindings, or Core entry pointers.
-    if layout {
+    if equal(&mode, b"layout") {
+        let mut x = blank_image();
+        let valid_header = header(&d, &mut x, true);
+        valid_header?;
         if load32(&d, 12) != 2 {
             return None;
         }
@@ -1183,14 +1995,19 @@ fn inspect(d: &[u8], mode: &[u8]) -> Option<bool>
         index(&x, load64(&d, main_cmd + 8));
         return Some(true);
     }
-    let valid_patches = classic(&d, &mut x);
-    valid_patches?;
-    let valid_functions = functions(&d, &mut x);
-    valid_functions?;
-    let valid_symbols = symbols(&d, &mut x);
-    valid_symbols?;
+    let x = decoded(&d)?;
     if equal(&mode, b"index") {
         index(&x, 0);
+    } else if equal(&mode, b"code") {
+        let keys = input(3)?;
+        let data = selected_code(&d,&x,&keys)?;
+        print_bytes(&data);
+    } else if equal(&mode, b"linkage") {
+        let data = linkage(&d,&x)?;
+        print_bytes(&data);
+    } else if equal(&mode, b"model") {
+        let data = transfer_model(&d, &x)?;
+        print_bytes(&data);
     } else if equal(&mode, b"export") {
         let mut name = [0u8; 4096];
         let n = os_arg(3, &mut name);
@@ -1200,12 +2017,21 @@ fn inspect(d: &[u8], mode: &[u8]) -> Option<bool>
         let addr = exported(&d, &x, &name[0..n as usize])?;
         print_uint(addr);
         print_str("\n");
-    } else if equal(&mode, b"entries") {
+    } else if equal(&mode, b"entries") || equal(&mode, b"ranges") {
         let bytes = input(3)?;
         let core = compact(&bytes)?;
         let rows = entries(&d, &x, &core)?;
-        pairs(&rows);
+        if equal(&mode, b"ranges") {
+            let table = entry_ranges(&x,&rows)?;
+            print_bytes(&table);
+        } else {
+            pairs(&rows);
+        }
         print_str("\n");
+    } else if equal(&mode, b"loader") {
+        return load_compare(&d, &x, true);
+    } else if equal(&mode, b"compare") {
+        return load_compare(&d, &x, false);
     } else if equal(&mode, b"linked") {
         return linked(&d, &x);
     } else {
@@ -1222,9 +2048,12 @@ fn main() -> u8
     if n <= 0 {
         return 2;
     }
-    let third = equal(&cmd[0..n as usize], b"export") || equal(&cmd[0..n as usize], b"entries");
+    let third = equal(&cmd[0..n as usize], b"export") || equal(&cmd[0..n as usize], b"entries")
+        || equal(&cmd[0..n as usize], b"compare") || equal(&cmd[0..n as usize], b"ranges")
+        || equal(&cmd[0..n as usize], b"code");
     let mut extra = [0u8; 1];
-    let last: usize = if equal(&cmd[0..n as usize], b"linked") { 6 } else if third { 4 } else { 3 };
+    let last: usize = if equal(&cmd[0..n as usize], b"linked")
+        || equal(&cmd[0..n as usize], b"loader") { 6 } else if third { 4 } else { 3 };
     let more = os_arg(last, &mut extra);
     if more != -2 {
         return 2;

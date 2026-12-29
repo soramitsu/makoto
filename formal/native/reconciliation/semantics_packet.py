@@ -36,8 +36,8 @@ def regressions(root):
     frozen(r,REGRESSION)
     frozen(root/"loop","b81382c0d10f7cdd4ac330d2837cd7f5f50e921b92e0e18b5e51bcafa437e79c")
     native = dispatch.S1.parent/"NativeProof"
-    dispatch.run(native/"loop_cut.py")
-    dispatch.run(native/"loop_initialization.py","--archive",root/"loop/masks")
+    dispatch.run(native/"loop_cut.sh")
+    dispatch.run(native/"loop_initialization.sh","--archive",root/"loop/masks")
     check(read(root/"loop/loop.log",1<<20).count(b"Mutation rejected by LoopCut:")==41,
           "loop control count")
     frozen(root/"drop-review",REVIEW)
@@ -58,8 +58,9 @@ def regressions(root):
         read(ROOT/name,32<<20,h)
     check(len(inputs)==1449,"frozen source count")
     check(read(r/"before.sha256",1024)==read(r/"after.sha256",1024),"changed test compiler")
-    check(read(r/"post_repair.py",1<<20)==read(dispatch.S1/"cooperative_repair.py",1<<20),
-          "post-repair observer")
+    # This archived file records the original observer. Check its bytes
+    # without depending on an installed Python copy of the old driver.
+    read(r/"post_repair.py", 1 << 20, "25f2813f15d62bf12097b869da520b0123bb7fe61412734695a2bd5aec11c1f6")
     post = read(r/"post_repair.log",1<<20).decode()
     check("Matched 9363 " in post and digest(read(root/"tasks/lean.txt",1<<20)) in post,
           "different scheduler log")
@@ -177,8 +178,13 @@ def checks(stage, paths, jobs):
                 regressions(root)
             else:
                 path = Path(tool)
-                check(path.parent in (HERE, dispatch.S1) and path.suffix == ".py",
-                      "expected a local audit")
+                local = path.parent in (HERE, dispatch.S1) and path.suffix == ".py"
+                launcher = path.parent == dispatch.S1 and path.name in {
+                    "cooperative_tasks.sh", "data_prefix.sh", "frame_replay.sh",
+                    "raw_semantics.sh", "raw_data.sh", "open_core.sh", "counter_matrices.sh",
+                    "counter.sh", "counter_goals.sh", "unified.sh", "aggregate.sh", "combined.sh",
+                }
+                check(local or launcher, "expected a local audit")
                 dispatch.run(path, *args)
 
     with ThreadPoolExecutor(max_workers=jobs) as pool:

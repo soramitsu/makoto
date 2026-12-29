@@ -8,7 +8,7 @@ import struct
 from tempfile import TemporaryDirectory
 
 import effect_graph as graph
-import feature_trials as native
+import terminal_boot as native
 import operand_proofs as proof
 from open_operands import abi,base,check,dims,read
 

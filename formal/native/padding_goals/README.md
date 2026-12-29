@@ -4,13 +4,13 @@ Run from the repository root with the matching Kamotsu and Lean toolchains
 on the executable path. Supply the linked image and its matching Core file.
 
 ```sh
-python3 -B formal/native/saniwa/verify.py --emit padding "$IMAGE" "$CORE"
+sh formal/native/padding_effects/check.sh --emit "$IMAGE" "$CORE"
 python3 -B formal/native/saniwa/verify.py --controls padding "$IMAGE" "$CORE" "$OUT"
 ```
 
-The [observation adapter](../saniwa/verify.py) obtains the unique
+The [observation host](../padding_effects/check.sh) obtains the unique
 imported zeroing function and the linked instruction words. It runs the
-independent [Core interpreter](../sha_padding.py) with distinct labels for
+independent [Core interpreter](../padding_effects/src/source.mkt) with distinct labels for
 the initial bytes and register lanes. For tail clearing it supplies every
 start from zero through the block size, including the empty suffix.
 

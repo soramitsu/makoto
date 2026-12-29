@@ -1,0 +1,83 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bit_fields::sign_extend;
+use vectors::literals;
+
+fn effect(out: &mut Writer, requests: bool, word: u32, patch: &[u8]) uses alloc {
+    put(&mut out,b",");
+    if requests {
+        put(&mut out,b"[\"effect\",");
+        number(&mut out,word as u64);
+        put(&mut out,b",");
+        put(&mut out,&patch);
+        put(&mut out,b"]");
+    } else if std::bytes::equal(&patch,b"[]") { put(&mut out,b"null"); }
+    else { put(&mut out,b"\"Difference: different effects at 0x1000\""); }
+}
+
+fn boolean(out: &mut Writer, yes: bool) uses alloc {
+    if yes { put(&mut out,b"[1],"); }
+    else { put(&mut out,b"[-1],"); }
+}
+
+// Compute expected signed comparisons, Boolean XOR, byte product and
+// four repeated little-endian bytes without using Z3 or circuit gates.
+fn circuit(out: &mut Writer, requests: bool, left: u8, right: u8) -> Option<()> uses alloc {
+    let a = left as u64;
+    let b = right as u64;
+    if requests {
+        put(&mut out,b",[\"bits\",");
+        number(&mut out,a);
+        put(&mut out,b",");
+        number(&mut out,b);
+    } else {
+        let x = sign_extend(a,8)?;
+        let y = sign_extend(b,8)?;
+        let product = literals(a*b,8)?;
+        let repeated = literals(a*0x01010101,32)?;
+        put(&mut out,b",[");
+        boolean(&mut out,x < y);
+        boolean(&mut out,x > y);
+        boolean(&mut out,(a == 1) != (b == 2));
+        put(&mut out,&product);
+        put(&mut out,b",");
+        put(&mut out,&repeated);
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+pub fn column(requests: bool, limit: usize) -> Option<Vec<u8>> {
+    let mut out = writer();
+    if requests {
+        put(&mut out,b"[[\"arithmetic\",\"INT_SCARRY\",127,1],[\"arithmetic\",\"INT_SBORROW\",128,1],");
+        put(&mut out,b"[\"arithmetic\",\"UNKNOWN\",0,0]");
+    } else { put(&mut out,b"[1,1,\"unmodeled p-code operation UNKNOWN\""); }
+    let ok = b"[]";
+    effect(&mut out,requests,0xeb100331,&ok);
+    effect(&mut out,requests,0xeb100331,b"[\"xor\",\"nzcv\",0]");
+    effect(&mut out,requests,0xeb100331,b"[\"xor\",\"nzcv\",1]");
+    effect(&mut out,requests,0xeb100331,b"[\"xor\",\"nzcv\",2]");
+    effect(&mut out,requests,0xeb100331,b"[\"xor\",\"nzcv\",3]");
+    effect(&mut out,requests,0xeb100331,b"[\"replace\",\"x18\",0]");
+    effect(&mut out,requests,0xa9000c1e,&ok);
+    effect(&mut out,requests,0xa9000c1e,b"[\"reverse\"]");
+    effect(&mut out,requests,0x54000082,&ok);
+    effect(&mut out,requests,0x54000082,b"[\"replace\",\"pc\",4100]");
+    effect(&mut out,requests,0x6f08a422,&ok);
+    effect(&mut out,requests,0x6f08a422,b"[\"xor\",\"q2\",127]");
+    let xs = [0u8,1,23,127,128,233,255];
+    let ys = [0u8,1,2,127,128,255];
+    for i in 0usize..7usize {
+        for j in 0usize..6usize {
+            circuit(&mut out,requests,xs[i],ys[j])?;
+        }
+    }
+    put(&mut out,b"]");
+    let data = finish(out)?;
+    if data.len() == 0 || data.len() > limit { return None; }
+    Some(data)
+}

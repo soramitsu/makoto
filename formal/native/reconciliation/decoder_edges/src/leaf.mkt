@@ -1,0 +1,247 @@
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::bytes::ends_with;
+use std::bytes::find;
+use std::bytes::copy;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::template::render_one;
+use std::template::render_two;
+use std::template::render_three;
+use std::json_value::array_offsets;
+use std::json_value::string;
+
+fn identity(expr: &[u8], full: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if equal(&expr,b"()") { return copy(b"pure"); }
+    let clear = equal(&expr,b"ClearExclusiveLocal(ProcessorID())");
+    let mut call = writer();
+    if clear {
+        if find(&full,b"\nfunction ProcessorID() = 0\n",0) == full.len() { return None; }
+        put(&mut call,b"ClearExclusiveLocal processorid");
+    } else {
+        let name = std::byte_fields::identifier(&expr,0)?;
+        if name.start != 0 || !equal(&expr[name.end..expr.len()],b"()") { return None; }
+        put(&mut call,&expr[0..name.end]);
+        put(&mut call,b" ()");
+    }
+    let key = finish(call)?;
+    let isb = equal(&expr,b"InstructionSynchronizationBarrier()");
+    if isb || equal(&expr,b"SpeculationBarrier()") {
+        let tag = if isb { copy(b"ISB")? } else { copy(b"SB")? };
+        let definition = render_two(b"function @0@ = {\n    sail_barrier(Barrier_@1@())\n}",&key,&tag)?;
+        if find(&full,&definition,0) == full.len() { return None; }
+        if isb { return copy(b"isb"); }
+        return copy(b"sb");
+    }
+    let definition = render_one(b"function @0@ = {\n    return()\n}",&key)?;
+    if find(&full,&definition,0) == full.len() { return None; }
+    if clear { return copy(b"clear"); }
+    copy(b"stub")
+}
+
+struct Shape {
+    wrapper: bool,
+    tests: Vec<u8>,
+    guards: Writer,
+    condition: bool,
+}
+
+fn consume(plan: &mut Shape, text: &[u8], pos: usize, token: &[u8], name: &[u8], id: u8)
+        -> Option<usize> uses alloc {
+    if pos > text.len() { return None; }
+    if !starts_with(&text[pos..text.len()],&token) { return Some(pos); }
+    if token.len() > text.len()-pos { return None; }
+    if plan.tests.len() != 0 { put(&mut plan.guards,b","); }
+    put(&mut plan.guards,b"\"");
+    put(&mut plan.guards,&name);
+    put(&mut plan.guards,b"\"");
+    if id == 0 || id == 3 { plan.condition = true; }
+    let ok = vec_try_reserve(&mut plan.tests,1);
+    if !ok { return None; }
+    vec_push(&mut plan.tests,id);
+    Some(pos+token.len())
+}
+
+fn shape(source: &[u8], op: &[u8]) -> Option<Shape> uses alloc {
+    let first = find(&source,b" = {\n",0);
+    if first >= source.len() || source.len()-first < 6 || source[source.len()-1] != 125 { return None; }
+    let spaced = std::source_text::words(&source[first+5..source.len()-1])?;
+    let text = std::source_text::replace_all(&spaced,b" ",b"")?;
+    let wrap = b"ifConditionPassed()then{";
+    let conditional = starts_with(&text,&wrap);
+    let mut p = 0usize;
+    let mut end = text.len();
+    if conditional {
+        if end < 4 || !ends_with(&text,b"};()") { return None; }
+        end -= 4;
+        p = wrap.len();
+    }
+    let mut plan = Shape { wrapper:conditional, tests:vec_new(), guards:writer(), condition:false };
+    p = consume(&mut plan,&text,p,b"assert(cond!=0b1111);",b"assertCond",0)?;
+    p = consume(&mut plan,&text,p,b"ifnot_bool(HaveSelfHostedTrace())then{EndOfInstruction()};",b"trace",1)?;
+    p = consume(&mut plan,&text,p,b"ifnot_bool(HaveFeatCLRBHB())then{EndOfInstruction()};",b"clrbhb",2)?;
+    p = consume(&mut plan,&text,p,b"ifcond!=0b1110then{throw(Error_Unpredictable())};",b"cond",3)?;
+    p = consume(&mut plan,&text,p,b"ifInITBlock()then{throw(Error_Unpredictable())};",b"inside",4)?;
+    p = consume(&mut plan,&text,p,b"ifnot_bool(HaveSBExt())then{throw(Error_Undefined())};",b"sb",5)?;
+    p = consume(&mut plan,&text,p,b"throw(Error_Undefined());",b"udf",6)?;
+    let expected = render_one(b"@0@()",&op)?;
+    if p > end || !equal(&text[p..end],&expected) { return None; }
+    Some(plan)
+}
+
+fn location(source: &[u8], file: &[u8], first: u64, token: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut p = 0usize;
+    let mut ordinal = first;
+    let mut site = writer();
+    let mut found = false;
+    while p < source.len()
+        decreases source.len()-p
+    {
+        let line = std::byte_fields::line(&source,p)?;
+        p = line.next;
+        let mut end = line.end;
+        if end > line.start && source[end-1] == 59 { end -= 1; }
+        if end < line.start { return None; }
+        let column = find(&source[line.start..end],&token,0);
+        if column < end-line.start {
+            if found { return None; }
+            found = true;
+            put(&mut site,b"\"");
+            put(&mut site,&file);
+            put(&mut site,b":");
+            number(&mut site,ordinal);
+            put(&mut site,b".");
+            let col = if equal(&token,b"assert") { end-line.start-1 } else { column };
+            number(&mut site,col as u64);
+            put(&mut site,b"-");
+            number(&mut site,ordinal);
+            put(&mut site,b".");
+            number(&mut site,(end-line.start) as u64);
+            put(&mut site,b"\"");
+        }
+        if ordinal == u64::MAX { return None; }
+        ordinal += 1;
+    }
+    if !found { return None; }
+    finish(site)
+}
+
+fn parameters(out: &mut Writer, data: &[u8], condition: bool) -> Option<()> uses alloc {
+    let params = array_offsets(&data,0)?;
+    if params.len() == 0 { put(&mut out,b"unit zgsz31"); }
+    let mut present = false;
+    for i in 0usize..params.len() {
+        if i >= params.len() { return None; }
+        let row = array_offsets(&data,params[i])?;
+        if row.len() != 3 { return None; }
+        if std::json::is_value(&data,params[i],b"[\"cond\",\"zcond\",4]") { present = true; }
+        let key = string(&data,row[1])?;
+        let id = std::byte_fields::identifier(&key,0)?;
+        if id.start != 0 || id.end != key.len() { return None; }
+        if i > 0 { put(&mut out,b", "); }
+        put(&mut out,b"uint64_t ");
+        put(&mut out,&key);
+    }
+    if condition && !present { return None; }
+    Some(())
+}
+
+fn predicate(id: u8, suffix: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let feature = if id == 1 { copy(b"HaveSelfHostedTrace")? }
+                  else if id == 2 { copy(b"HaveFeatCLRBHB")? } else { copy(b"HaveSBExt")? };
+    if id == 3 { return render_one(b"zgaz31@0@=(zcond!=UINT64_C(0xE));",&suffix); }
+    if id == 4 { return render_one(b"zgaz31@0@=zInITBlock(UNIT);",&suffix); }
+    render_two(b"{ bool zgaz32@0@;zgaz32@0@=z@1@(UNIT);zgaz31@0@=not(zgaz32@0@); }",&suffix,&feature)
+}
+
+// Numbers in the template are private to this comparison. The binding
+// check enforces a bijection within each temporary or label family.
+fn statement(out: &mut Writer, id: u8, i: usize, source: &[u8], file: &[u8], start: u64)
+        -> Option<()> uses alloc {
+    let n = std::decimal::digits(i as u64)?;
+    if id == 0 {
+        let site = location(&source,&file,start,b"assert")?;
+        let text = render_two(b"{bool zgaz31@0@;zgaz31@0@=(zcond!=UINT64_C(0xF));unit zgsz33@0@;zgsz33@0@=sail_assert(zgaz31@0@,@1@);}",&n,&site)?;
+        put(&mut out,&text);
+        return Some(());
+    }
+    put(&mut out,b"{");
+    if id != 6 {
+        let expr = predicate(id,&n)?;
+        let head = render_two(b"bool zgaz31@0@; @1@ unit zgsz33@0@; if(zgaz31@0@){",&n,&expr)?;
+        put(&mut out,&head);
+    }
+    if id == 1 || id == 2 {
+        let text = render_one(b"{zgsz33@0@=zEndOfInstruction(UNIT); if(have_exception){goto end_block_exception_2;} }",&n)?;
+        put(&mut out,&text);
+    } else {
+        let tag = if id == 5 || id == 6 { copy(b"Undefined")? } else { copy(b"Unpredictable")? };
+        let site = location(&source,&file,start,b"throw(")?;
+        let init = render_two(b"struct zexception zgaz34@0@;CREATE(zexception)(&zgaz34@0@);zError_@1@(&zgaz34@0@,UNIT);",&n,&tag)?;
+        let raise = render_two(b"COPY(zexception)(current_exception,zgaz34@0@);have_exception=true;COPY(sail_string)(throw_location,@1@);",&n,&site)?;
+        let drop = render_one(b"KILL(zexception)(&zgaz34@0@);",&n)?;
+        put(&mut out,&init);
+        put(&mut out,&raise);
+        put(&mut out,&drop);
+        put(&mut out,b"goto end_block_exception_2;");
+        if id == 6 {
+            let decl = render_one(b"unit zgsz33@0@;",&n)?;
+            put(&mut out,&decl);
+        }
+        put(&mut out,&drop);
+    }
+    if id != 6 {
+        let close = render_one(b"}else{zgsz33@0@=UNIT;}",&n)?;
+        put(&mut out,&close);
+    }
+    put(&mut out,b"}");
+    Some(())
+}
+
+fn matches(expected: &[u8], actual: &[u8]) -> bool uses alloc {
+    let names = b"zcbz3 zgsz3 zgaz3 zghz3 zuz3 case_ cleanup_ end_cleanup_ end_function_ end_block_exception_ finish_match_ for_start_ for_end_ loop_start_ loop_end_";
+    match std::c_tokens::numbered_bindings(&expected,&actual,&names) {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+pub fn terminal(name: &[u8], op: &[u8], expr: &[u8], full: &[u8], source: &[u8], file: &[u8],
+                start: u64, params: &[u8], code: &[u8]) -> Option<Vec<u8>> {
+    let leaf = identity(&expr,&full)?;
+    let mut plan = shape(&source,&op)?;
+    let mut out = writer();
+    put(&mut out,b"unit ");
+    put(&mut out,&name);
+    put(&mut out,b"(");
+    parameters(&mut out,&params,plan.condition)?;
+    put(&mut out,b") { __label__ end_function_1,end_block_exception_2; unit zcbz31;");
+    if plan.wrapper {
+        put(&mut out,b"{ bool zgaz31; zgaz31=zConditionPassed(UNIT); unit zgsz32; if(zgaz31){");
+    }
+    for i in 0usize..plan.tests.len() {
+        if i >= plan.tests.len() { return None; }
+        statement(&mut out,plan.tests[i],i,&source,&file,start)?;
+    }
+    if plan.wrapper { put(&mut out,b"zgsz32=UNIT; }else{zgsz32=UNIT;} }"); }
+    put(&mut out,b"zcbz31=UNIT; end_function_1:; return zcbz31; end_block_exception_2:; return UNIT;}");
+    let expected = finish(out)?;
+    if !matches(&expected,&code) { return None; }
+    let test = if plan.wrapper { copy(b"true")? } else { copy(b"false")? };
+    let guards = std::byte_writer::take(&mut plan.guards)?;
+    let head = render_three(b"{\"conditional\":@0@,\"guards\":[@1@],\"leaf\":\"@2@\",",&test,&guards,&leaf)?;
+    let doc = render_two(b"@0@\"source\":\"@1@\"}",&head,&op)?;
+    if doc.len() <= 2 { return None; }
+    Some(doc)
+}
+
+pub fn rejects(code: &[u8], before: &[u8], after: &[u8]) -> bool {
+    if before.len() == 0 { return false; }
+    match std::source_text::replace_first(&code,&before,&after) {
+        Some(changed) => !matches(&code,&changed),
+        None => false,
+    }
+}

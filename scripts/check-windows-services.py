@@ -12,6 +12,7 @@ import tempfile
 import time
 
 from echo_clients import exercise
+from service_releases import audit_delivery
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -51,13 +52,7 @@ def prepare(tmp):
     source = (GATE / "files.mkt").read_text(encoding="utf-8")
     assert source.count("fn main()") == 1 and source.count("b[1] == 37") == 1
     source = source.replace("fn main()", "fn files()").replace("b[1] == 37", "expected(b[1])")
-    (pkg / "src/main.spec.mkt").write_text("""/// Accept only the byte written at offset zero.
-pub fn expected(byte: u8) -> bool
-    ensures result == (byte == 37);
-
-example expected(37) == true;
-example expected(7) != true;
-""", encoding="utf-8", newline="\n")
+    shutil.copyfile(ROOT / "scripts/windows-reviews/files.spec.mkt", pkg / "src/main.spec.mkt")
     (pkg / "src/main.mkt").write_text("""pub fn expected(byte: u8) -> bool {
     byte == 37
 }
@@ -200,8 +195,7 @@ def qualify(tool, arch, tmp, name, count, observer=None):
         assert verdict["artifact"] == release["artifact"] == digest("artifact", image)
         assert verdict["ofuda"] == release["ofuda"] == digest("ofuda", raw)
         if name == "echo" and observer and baseline is None:
-            subprocess.run([sys.executable, "-B", ROOT / "formal/lean/audit/NativeProof/echo_delivery.py",
-                            "--observer", observer, "--package", package, "--ofuda", cert], check=True)
+            audit_delivery(tool, observer, package, cert)
         execute(name, binary, env)
 
         files = {p.relative_to(directory): p.read_bytes() for p in directory.rglob("*") if p.is_file()}

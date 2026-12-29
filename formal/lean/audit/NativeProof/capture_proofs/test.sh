@@ -41,7 +41,7 @@ reject_edit() {
 
 mkdir "$work/plain" "$work/transfer" "$work/models" "$work/marker"
 cd "$work/models"
-python3 -B "$here/../arena_capture.py" --history "$history" --stage-models .
+bash "$here/../arena_capture.sh" --history "$history" --stage-models .
 bash "$here/../capture_proofs.sh" --sources > modules
 cat "$here/models.txt" "$here/direct.txt" | cmp - modules
 while read -r module; do test -s "$module.evidence"; done < modules
@@ -72,11 +72,11 @@ grep -Fxq 'changed portable arena trace' diagnostic
 echo "Generated 399 source modules. Rejected a repeated marker and a truncated export."
 
 cd "$work/plain"
-python3 -B "$here/../arena_capture.py" --history "$history" --plain --stage-proofs .
+bash "$here/../arena_capture.sh" --history "$history" --plain --stage-proofs .
 bash "$here/../capture_proofs.sh" --plain > modules
 check_list 2
 cd "$work/transfer"
-python3 -B "$here/../arena_capture.py" --history "$history" --stage-proofs .
+bash "$here/../arena_capture.sh" --history "$history" --stage-proofs .
 bash "$here/../capture_proofs.sh" --transfer > modules
 check_list 47
 reject_edit missing

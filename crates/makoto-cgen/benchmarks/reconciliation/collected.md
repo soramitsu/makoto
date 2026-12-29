@@ -82,6 +82,9 @@ The following checks both retained timed links, inputs, selector
 boundaries, integer snapshots and all 36 elapsed blocks. It rejects
 a repeated timing block and exits 2 on a performance miss.
 
+Repeat replay uses the [Makoto clock checks](../../../../formal/native/reconciliation/payment_links/src/timing.mkt).
+Use a `kamotsu` built from this checkout on `PATH` or set `KAMOTSU` to its path.
+
 ```sh
 b=crates/makoto-cgen/benchmarks/reconciliation
 e=target/services-02

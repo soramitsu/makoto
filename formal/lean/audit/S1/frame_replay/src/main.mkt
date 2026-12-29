@@ -1,0 +1,64 @@
+mod graph;
+mod inventory;
+mod records;
+use std::file_args::read_argument;
+use std::sha256::hex;
+use std::bytes::equal;
+use std::decimal::digits;
+use std::file_args::path_argument;
+
+fn plan(root: &[u8]) -> Option<()> uses alloc,fs,io {
+    let modules = graph::closure(&root)?;
+    for level in 0usize..43usize {
+        for k in 0usize..modules.len() {
+            if k >= modules.len() { return None; }
+            if modules[k].level == level {
+                let rank = digits(level as u64)?;
+                print_bytes(&rank);
+                print_bytes(b" ");
+                print_bytes(&modules[k].name);
+                print_bytes(b"\n");
+            }
+        }
+    }
+    Some(())
+}
+
+fn run() -> Option<()> uses alloc,fs,env,io {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"identify") || equal(&mode,b"digest") {
+        let raw = read_argument(2,4194304)?;
+        let sum = hex(&raw);
+        if equal(&mode,b"digest") { print_bytes(&sum); print_bytes(b"\n"); return Some(()); }
+        if equal(&sum,b"ec933f3323306b8f5da0094b3832aec4dbf6976c78e2a4ab39455b15cd44da99") {
+            print_bytes(b"historical\n");
+            return Some(());
+        }
+        let pin = read_argument(3,65)?;
+        if pin.len() != 65 || pin[64] != 10 || !equal(&sum,&pin[0..64]) { return None; }
+        print_bytes(b"current\n");
+        return Some(());
+    }
+    let root = path_argument(2)?;
+    if equal(&mode,b"plan") { return plan(&root); }
+    let modules = graph::closure(&root)?;
+    let data = if equal(&mode,b"capture") {
+        let dest = path_argument(3)?;
+        inventory::inputs(&root,&dest,&modules,false)?
+    } else if equal(&mode,b"inputs") || equal(&mode,b"history") {
+        inventory::inputs(&root,b"",&modules,equal(&mode,b"history"))?
+    } else {
+        let logs = path_argument(3)?;
+        if equal(&mode,b"proof") { records::proof_record(&root,&logs,&modules)? }
+        else {
+            if !equal(&mode,b"historical") && !equal(&mode,b"current") { return None; }
+            records::report(&root,&logs,&modules,equal(&mode,b"historical"))?
+        }
+    };
+    print_bytes(&data);
+    Some(())
+}
+
+fn main() -> u8 uses alloc,fs,env,io {
+    match run() { Some(_) => 0, None => { eprint_bytes(b"refused frame replay inputs, report digest or logs\n"); 1 }, }
+}

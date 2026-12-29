@@ -11,11 +11,11 @@ bash direct_controls/test.sh "$history"
 ```
 
 For the full proof run, supply the exported Lean history for the same
-revision. The [driver](../local_c_direct.py) rebuilds the dependencies
+revision. The [driver](../local_c_direct.sh) rebuilds the dependencies
 from source before checking the 60 live modules.
 
 ```sh
-python3 -B local_c_direct.py --history "$history" --jobs 4 --controls
+bash local_c_direct.sh --history "$history" --jobs 4 --controls
 ```
 
 The [native checker](src/main.mkt) reads the

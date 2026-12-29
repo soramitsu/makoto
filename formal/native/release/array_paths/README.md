@@ -11,31 +11,37 @@ result for arbitrary admitted inputs.
 
 | Mode | Result |
 | --- | --- |
+| `reader-core CORE`, `writer-core CORE`, `encoder-core CORE` | Entry and callee indices, fragment digest and ordered Core declarations for the binding checker |
 | `rows BODY` | Twenty instruction traces, destinations and effect lemmas |
 | `stores BODY` | Store definitions and instruction indices for the stack slot proof |
 | `compact BODY` | Compact nonfinal item, used to check the out-of-bounds control |
 | `progress BODY METADATA MODEL MACHINE COMPLETION` | Full Lean module and progress report, after checking the writer code and Core digests |
+| `bound-writer` with the same arguments | Also checks all three header plans supplied by the separate container lift |
 | `encoder WRAPPER METADATA BODY REPORT SOURCE OBJECT MODEL COMPLETION` | Lean module and report for the encoder call to the replayed writer |
+| `bound-encoder` with the same arguments | Also checks the full array Core binding, including the Writer type |
 | `reader BODY METADATA MODEL MACHINE COMPLETION` | All 76 reader instructions, header layout, Lean module and progress report |
 | `slots READ WRITE METADATA MODEL` | Reached and unreachable indirect stores in both routines, their progress identities and the Lean proof of separation |
 
 The checker limits a row to 100 steps, 10 data accesses and 512 distinct
 scalar terms of at most 8,192 bytes each. A rejected path emits no partial
-output. The progress driver obtains the entry from the image's Core ABI
-table, resolves the Core function references, checks the separate
-container plan, compiles the Lean module, replays it with `leanchecker`
-and adds the two proof digests to the receipt.
+output. The [selector](src/selection.mkt) receives the complete,
+key-sorted Core and keeps the original declaration order. The
+[host](../link_slot_memory.py) looks up the selected indices in the
+image’s Core ABI table and supplies the qualified binding digest and
+container plan. It uses `reader`, `bound-writer` and `bound-encoder`
+for the signed runs, compiles the generated Lean module, replays it with
+`leanchecker` and adds both proof digests to the receipt.
 
 From the repository root, use the current checkout's Kamotsu and Lean 4.30.
 The fixture script accepts an optional prebuilt checker path.
 
 ```sh
 ARRAY_CHECK_LEAN=1 formal/native/release/array_paths/test.sh
-python3 -B formal/native/release/array_read_progress.py --write \
+sh formal/native/release/array_read_progress.sh --write \
     --image "$IMAGE" --core "$CORE" --out "$OUT"
-python3 -B formal/native/release/array_read_progress.py --encoder "$OUT" \
+sh formal/native/release/array_read_progress.sh --encoder "$OUT" \
     --image "$IMAGE" --core "$CORE" --out "$ENCODER_OUT"
-python3 -B formal/native/release/array_read_progress.py \
+sh formal/native/release/array_read_progress.sh \
     --image "$IMAGE" --core "$CORE" --out "$READER_OUT"
 python3 -B formal/native/release/link_slot_memory.py --array-slots "$CORE" "$IMAGE" "$SLOTS"
 ```

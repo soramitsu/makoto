@@ -1,0 +1,293 @@
+// A rotation changes only the expected base. Compare serialized
+// evidence and the complete ordered trace before projecting any rows.
+use std::bytes::equal;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json::count;
+use std::json::item;
+use std::json_value::encoded;
+use std::json_value::array_offsets;
+use std::json_value::same_encoded;
+use std::json_value::string;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_members::object;
+use std::json_members::select_fields;
+use std::json_edit::replace_value;
+use std::json_array::subarray;
+use std::makoto_digest::load_v1;
+use std::sha256::hex;
+use storage::document;
+use storage::read;
+use storage::save;
+use storage::path;
+use storage::indexed;
+
+fn pair(before: &[u8], after: &[u8], original: &[u8], current: &[u8], base: &[u8], i: usize)
+    -> Option<Vec<u8>> uses alloc,fs
+{
+    let a = item(&before,field(&before,0,b"obligations"),i);
+    let b = item(&after,field(&after,0,b"obligations"),i);
+    let first = encoded(&before,a)?;
+    let second = encoded(&after,b)?;
+    let key = encoded(&second,field(&second,0,b"evidence"))?;
+    let replaced = replace_value(&first,field(&first,0,b"evidence"),&key)?;
+    if !equal(&replaced,&second) { return None; }
+    let k0 = string(&first,field(&first,0,b"evidence"))?;
+    let k1 = string(&second,field(&second,0,b"evidence"))?;
+    let prior = load_v1(b"evidence",&original,&k0,4194304)?;
+    let actual = load_v1(b"evidence",&current,&k1,4194304)?;
+    let next = replace_value(&prior,field(&prior,0,b"base"),&base)?;
+    if !equal(&next,&actual) { return None; }
+    Some(actual)
+}
+
+fn captured(prev: &[u8], next: &[u8], base: &[u8], i: usize) -> Option<Vec<u8>> uses alloc {
+    let a = encoded(&prev,item(&prev,0,i))?;
+    let b = encoded(&next,item(&next,0,i))?;
+    let pos = field(&a,field(&a,0,b"expected"),b"base");
+    let changed = replace_value(&a,pos,&base)?;
+    if !equal(&b,&changed) { return None; }
+    Some(b)
+}
+
+fn emit(job: &[u8], i: usize, goal: &[u8], data: &[u8], base: &[u8], slot: &[u8], definitions: &[u8])
+    -> Option<()> uses alloc,fs
+{
+    let observed = select_fields(&data,0,b"[\"goal\",\"id\",\"digest\",\"definitions\",\"statement\",\"expected\",\"selector\",\"branches\",\"calls\",\"dags\",\"weights\"]")?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"base",&base,false)?;
+    add(&mut fields,b"slot",&slot,false)?;
+    add(&mut fields,b"goal",&goal,false)?;
+    add(&mut fields,b"trace",&observed,false)?;
+    add(&mut fields,b"definitions",&definitions,true)?;
+    let packet = object(&fields)?;
+    let wire = std::json_order::sorted_utf8(&packet)?;
+    let name = indexed(i,b".packet")?;
+    save(&job,&name,&wire)?;
+    let name = indexed(i,b".goal")?;
+    save(&job,&name,&goal)?;
+    let name = indexed(i,b".trace")?;
+    save(&job,&name,&data)
+}
+
+pub fn prepare(job: &[u8], prior: &[u8], release: &[u8], plan: &[u8]) -> Option<Vec<u8>> {
+    if job.len() == 0 || prior.len() == 0 || release.len() == 0 { return None; }
+    let original = path(&prior,b"certificate/observed/Index1")?;
+    let previous = document(&original,b"arith.ofuda",true)?;
+    let manifest = document(&release,b"arith.ofuda",true)?;
+    let tool = field(&previous,0,b"toolchain");
+    let types = field(&previous,0,b"definitions");
+    if !same_encoded(&previous,tool,&manifest,field(&manifest,0,b"toolchain")) ||
+       !same_encoded(&previous,types,&manifest,field(&manifest,0,b"definitions")) ||
+       same_encoded(&previous,field(&previous,0,b"base"),&manifest,field(&manifest,0,b"base")) { return None; }
+    let source = document(&prior,b"s1/nested-indices/Index1.inventory.json",true)?;
+    let inventory = document(&release,b"inventory.json",true)?;
+    let goals = encoded(&inventory,field(&inventory,0,b"goals"))?;
+    let total = count(&goals,0)?;
+    if total != 24 && total != 27 && total != 29 { return None; }
+    let prefix = subarray(&goals,0,0,16)?;
+    if !same_encoded(&source,field(&source,0,b"goals"),&prefix,0) { return None; }
+    let defs = read(&release,b"definitions.txt")?;
+    let reference = read(&job,b"definitions")?;
+    if !equal(&defs,&reference) { return None; }
+    let initial = document(&job,b"initial",false)?;
+    let observed = document(&job,b"observed",false)?;
+    let n = count(&observed,0)?;
+    if count(&initial,0)? != 16 || count(&previous,field(&previous,0,b"obligations"))? != 16 ||
+        count(&manifest,field(&manifest,0,b"obligations"))? != total ||
+        n != 16 && (total == 24 || n != total) { return None; }
+    let traces = subarray(&observed,0,0,16)?;
+    let old_evidence = path(&original,b"arith.evidence")?;
+    let evidence = path(&release,b"arith.evidence")?;
+    let base = encoded(&manifest,field(&manifest,0,b"base"))?;
+    let slots = field(&plan,0,b"receipts");
+    for i in 0usize..16usize {
+        let slot = encoded(&plan,item(&plan,slots,i))?;
+        let goal = encoded(&goals,item(&goals,0,i))?;
+        let data = captured(&initial,&traces,&base,i)?;
+        let witness = pair(&previous,&manifest,&old_evidence,&evidence,&base,i)?;
+        let name = indexed(i,b".receipt")?;
+        save(&job,&name,&witness)?;
+        emit(&job,i,&goal,&data,&base,&slot,&defs)?;
+    }
+    let base_id = string(&base,0)?;
+    save(&job,b"base",&base_id)?;
+    save(&job,b"goals",&goals)?;
+    save(&job,b"initial-ofuda",&previous)?;
+    save(&job,b"manifest",&manifest)?;
+    let core = read(&release,b"core.json")?;
+    save(&job,b"core",&core)?;
+    Some(traces)
+}
+
+fn summary(rows: &[u8], row: usize, first: &[u8], second: &[u8], i: usize)
+    -> Option<Vec<u8>> uses alloc
+{
+    let cert = field(&rows,row,b"cert");
+    let goal = field(&rows,row,b"goal");
+    let calls = encoded(&rows,field(&rows,row,b"calls"))?;
+    let signed = encoded(&rows,field(&rows,row,b"matrices"))?;
+    let weights = encoded(&rows,field(&rows,cert,b"weights"))?;
+    let statement = string(&rows,field(&rows,goal,b"statement"))?;
+    let bytes = string(&rows,field(&rows,row,b"data"))?;
+    let ms = array_offsets(&signed,0)?;
+    let mut n = 0usize;
+    for j in 0usize..ms.len() {
+        if j >= ms.len() { return None; }
+        let m = count(&signed,ms[j])?;
+        if m > usize::MAX-n { return None; }
+        n += m;
+    }
+    let a = item(&first,field(&first,0,b"obligations"),i);
+    let b = item(&second,field(&second,0,b"obligations"),i);
+    let size = std::decimal::digits(bytes.len() as u64/2)?;
+    let branches = std::decimal::digits(ms.len() as u64)?;
+    let cells = std::decimal::digits(n as u64)?;
+    let source = hex(&statement);
+    let signed_key = hex(&signed);
+    let calls_key = hex(&calls);
+    let weights_key = hex(&weights);
+    let mut fields: Vec<u8> = vec_new();
+    add_value(&mut fields,b"id",&rows,field(&rows,goal,b"id"))?;
+    add_value(&mut fields,b"goal",&rows,field(&rows,goal,b"digest"))?;
+    add(&mut fields,b"source",&source,true)?;
+    add_value(&mut fields,b"old",&first,field(&first,a,b"evidence"))?;
+    add_value(&mut fields,b"new",&second,field(&second,b,b"evidence"))?;
+    add(&mut fields,b"bytes",&size,false)?;
+    add_value(&mut fields,b"profile",&rows,field(&rows,cert,b"profile"))?;
+    add_value(&mut fields,b"selector",&rows,field(&rows,cert,b"translation"))?;
+    let preparation = field(&rows,cert,b"prepared");
+    if preparation < rows.len() {
+        add_value(&mut fields,b"prepared",&rows,preparation)?;
+    } else { add(&mut fields,b"prepared",b"false",false)?; }
+    add(&mut fields,b"branches",&branches,false)?;
+    add(&mut fields,b"signed_rows",&cells,false)?;
+    add(&mut fields,b"signed",&signed_key,true)?;
+    add(&mut fields,b"calls",&calls_key,true)?;
+    add(&mut fields,b"weights",&weights_key,true)?;
+    object(&fields)
+}
+
+pub fn report(job: &[u8], plan: &[u8]) -> Option<Vec<u8>> {
+    if job.len() == 0 || plan.len() == 0 { return None; }
+    let first = document(&job,b"initial-ofuda",true)?;
+    let second = document(&job,b"manifest",true)?;
+    let assembled = document(&job,b"assembled",true)?;
+    let traces = document(&job,b"traces",true)?;
+    let release = document(&job,b"release",false)?;
+    let rows = encoded(&assembled,field(&assembled,0,b"rows"))?;
+    let list = array_offsets(&rows,0)?;
+    if list.len() != 16 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..16usize {
+        if i >= list.len() { return None; }
+        let record = summary(&rows,list[i],&first,&second,i)?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,&record);
+    }
+    put(&mut out,b"]");
+    let table = finish(out)?;
+    let original = std::makoto_digest::v1(b"ofuda",&first)?;
+    let digest = hex(&traces);
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"release",&release,false)?;
+    add(&mut fields,b"rows",&table,false)?;
+    add(&mut fields,b"old",&original,true)?;
+    add(&mut fields,b"traces",&digest,true)?;
+    add_value(&mut fields,b"old_base",&first,field(&first,0,b"base"))?;
+    add_value(&mut fields,b"new_base",&second,field(&second,0,b"base"))?;
+    add_value(&mut fields,b"harness",&plan,field(&plan,0,b"harness"))?;
+    save(&job,b"rows",&rows)?;
+    object(&fields)
+}
+
+// Apply each mutation to the same packet consumed by the independent
+// observer. A changed call is a matrix control, checked after the observer.
+fn edit(doc: &[u8], pointer: &[u8], value: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let pos = std::json_pointer::resolve(&doc,0,&pointer)?;
+    let next = replace_value(&doc,pos,&value)?;
+    if equal(&doc,&next) { return None; }
+    Some(next)
+}
+
+pub fn controls(job: &[u8]) -> Option<Vec<u8>> {
+    if job.len() == 0 { return None; }
+    let first = document(&job,b"initial-ofuda",true)?;
+    let base = encoded(&first,field(&first,0,b"base"))?;
+    let first = document(&job,b"0.receipt",true)?;
+    let stale = edit(&first,b"/base",&base)?;
+    save(&job,b"stale-base",&stale)?;
+    let packet = document(&job,b"7.packet",true)?;
+    let claim = edit(&packet,b"/trace/goal/claim",b"\"False\"")?;
+    save(&job,b"changed-claim",&claim)?;
+    let receipt = document(&job,b"7.receipt",true)?;
+    let weight = edit(&receipt,b"/weights/0/0",b"2")?;
+    save(&job,b"changed-weight",&weight)?;
+    let signed = edit(&packet,b"/trace/branches/0/0/0",b"\"1\"")?;
+    save(&job,b"changed-sign",&signed)?;
+    let calls = edit(&packet,b"/trace/calls/0/cells/0",b"0")?;
+    let trace = field(&calls,0,b"trace");
+    let host = encoded(&calls,item(&calls,field(&calls,trace,b"calls"),0))?;
+    save(&job,b"changed-call",&host)?;
+    let receipt = document(&job,b"8.receipt",true)?;
+    let profile = edit(&receipt,b"/profile",b"\"makoto-linear/4\"")?;
+    save(&job,b"wrong-profile",&profile)?;
+    let receipt = document(&job,b"9.receipt",true)?;
+    let prepared = std::json_edit::remove_member(&receipt,0,b"prepared")?;
+    save(&job,b"wrong-preparation",&prepared)?;
+    let receipt = document(&job,b"11.receipt",true)?;
+    let selector = edit(&receipt,b"/translation",b"\"bounds\"")?;
+    save(&job,b"wrong-selector",&selector)?;
+    let receipt = document(&job,b"14.receipt",true)?;
+    let last = document(&job,b"15.receipt",true)?;
+    let wrong = std::json_edit::overlay(&last,&receipt)?;
+    save(&job,b"wrong-file",&wrong)?;
+    std::bytes::concat(b"[\"stale-base\",\"changed-claim\",\"changed-weight\",\"changed-sign\",\"changed-call\",",b"\"wrong-profile\",\"wrong-preparation\",\"wrong-selector\",\"wrong-file\"]")
+}
+
+fn projection(doc: &[u8], field_name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let positions = array_offsets(&doc,field(&doc,0,b"obligations"))?;
+    if positions.len() != 24 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..24usize {
+        if i >= positions.len() { return None; }
+        let value = encoded(&doc,field(&doc,positions[i],&field_name))?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,&value);
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+pub fn production(job: &[u8], release: &[u8]) -> Option<Vec<u8>> {
+    if job.len() == 0 || release.len() == 0 { return None; }
+    let base = document(&job,b"report",true)?;
+    let control = document(&job,b"controls",true)?;
+    if count(&control,0)? != 9 { return None; }
+    let manifest = document(&job,b"manifest",true)?;
+    let names = projection(&manifest,b"id")?;
+    let goals = projection(&manifest,b"goal")?;
+    let evidence = projection(&manifest,b"evidence")?;
+    let files = b"[\"main.mkt\",\"main.spec.mkt\",\"inventory.json\",\"core.json\",\"arith.ofuda\",\"Kamotsu.toml\",\"Kamotsu.lock\",\"definitions.txt\"]";
+    let mut digests: Vec<u8> = vec_new();
+    for i in 0usize..8usize {
+        let name = string(&files,item(&files,0,i))?;
+        let data = read(&release,&name)?;
+        let key = hex(&data);
+        add(&mut digests,&name,&key,true)?;
+    }
+    let program = object(&digests)?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"controls",&control,false)?;
+    add(&mut fields,b"program",&program,false)?;
+    add(&mut fields,b"names",&names,false)?;
+    add(&mut fields,b"all_goals",&goals,false)?;
+    add(&mut fields,b"all_evidence",&evidence,false)?;
+    let additional = object(&fields)?;
+    std::json_edit::union(&base,&additional)
+}

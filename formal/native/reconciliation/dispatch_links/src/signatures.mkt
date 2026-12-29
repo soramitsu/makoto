@@ -1,0 +1,182 @@
+use std::bytes::concat;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::member_offsets;
+use std::json_value::array_offsets;
+use std::json_members::add;
+use std::json_members::ordered_object;
+use std::json_object::Index;
+use std::template::render_one;
+use std::template::render_two;
+
+fn identifier(doc: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc {
+    let text = string(&doc,pos)?;
+    let span = std::byte_fields::identifier(&text,0)?;
+    if span.start != 0 || span.end != text.len() { return None; }
+    Some(text)
+}
+
+fn prelude(out: &mut Writer) uses alloc {
+    put(&mut out,b"\nnamespace NiuePay.Dispatch.Binding\nset_option autoImplicit false\n");
+    put(&mut out,b"set_option maxRecDepth 65536\nset_option maxHeartbeats 8000000\n\n");
+}
+
+fn signature(out: &mut Writer, entries: &[u8], index: &Index, target: &[u8]) -> Option<()> uses alloc {
+    let at = std::json_object::get(&index,&target)?;
+    let parameters = array_offsets(&entries,at)?;
+    put(&mut out,b"⟨\"");
+    put(&mut out,&target);
+    put(&mut out,b"\",[");
+    for j in 0usize..parameters.len() {
+        if j >= parameters.len() { return None; }
+        let parts = array_offsets(&entries,parameters[j])?;
+        if parts.len() != 3 { return None; }
+        let s = identifier(&entries,parts[0])?;
+        let c = identifier(&entries,parts[1])?;
+        let width = unsigned(&entries,parts[2])?;
+        if j > 0 { put(&mut out,b","); }
+        put(&mut out,b"⟨\"");
+        put(&mut out,&s);
+        put(&mut out,b"\",\"");
+        put(&mut out,&c);
+        put(&mut out,b"\",");
+        number(&mut out,width);
+        put(&mut out,b"⟩");
+    }
+    put(&mut out,b"]⟩");
+    Some(())
+}
+
+struct Program {
+    files: Vec<u8>,
+    imports: Writer,
+    rows: Writer,
+    catalog: Writer,
+    branches: Writer,
+    targets: std::byte_pool::Pool,
+}
+
+fn chunk(program: &mut Program, tables: &[u8], entries: &[u8], index: &Index,
+         name: &[u8], rows: &[usize]) -> Option<()> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"import DispatchBindings\nimport Dispatch");
+    put(&mut out,&name);
+    put(&mut out,b"\n");
+    prelude(&mut out);
+    put(&mut out,b"def signatures");
+    put(&mut out,&name);
+    put(&mut out,b" : List Signature := [\n  ");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if i > 0 { put(&mut out,b",\n  "); }
+        let target = identifier(&tables,std::json::field(&tables,rows[i],b"target"))?;
+        let slot = intern(&mut program.targets,&target)?;
+        if slot >= index.keys.len() { return None; }
+        signature(&mut out,&entries,&index,&target)?;
+    }
+    let claim = render_one(b"]\n\ntheorem ready@0@ : Covers source@0@ signatures@0@ :=\n  covers (by decide +kernel)\n\n#print axioms ready@0@\nend NiuePay.Dispatch.Binding\n",&name)?;
+    put(&mut out,&claim);
+    let raw = finish(out)?;
+    let key = concat(b"Bind",&name)?;
+    add(&mut program.files,&key,&raw,true)?;
+    put(&mut program.imports,b"import ");
+    put(&mut program.imports,&key);
+    put(&mut program.imports,b"\n");
+    Some(())
+}
+
+fn group(program: &mut Program, tables: &[u8], entries: &[u8], index: &Index,
+         name: &[u8], at: usize) -> Option<()> uses alloc {
+    let rows = array_offsets(&tables,at)?;
+    let pieces = if rows.len() == 0 { 1usize } else { 1+(rows.len()-1)/128 };
+    let mut expression = writer();
+    put(&mut program.rows,b"def list");
+    put(&mut program.rows,&name);
+    put(&mut program.rows,b" := ");
+    for j in 1usize..pieces { put(&mut expression,b"(join "); }
+    for j in 0usize..pieces {
+        if j > usize::MAX/128 { return None; }
+        let p = j*128;
+        if p > rows.len() { return None; }
+        let q = if rows.len()-p > 128 { p+128 } else { rows.len() };
+        if q < p || q > rows.len() { return None; }
+        let ordinal = std::decimal::digits(j as u64)?;
+        let section = render_two(b"@0@Part@1@",&name,&ordinal)?;
+        chunk(&mut program,&tables,&entries,&index,&section,&rows[p..q])?;
+        if j > 0 {
+            put(&mut expression,b" ");
+            put(&mut program.rows,b" ++ ");
+        }
+        put(&mut program.rows,b"signatures");
+        put(&mut program.rows,&section);
+        put(&mut expression,b"ready");
+        put(&mut expression,&section);
+        if j > 0 { put(&mut expression,b")"); }
+    }
+    let term = finish(expression)?;
+    let claim = render_two(b"\ntheorem rows@0@ : Covers source@0@ list@0@ := @1@\n",&name,&term)?;
+    put(&mut program.rows,&claim);
+    let line = render_one(b"  if g = \"@0@\" then list@0@ else\n",&name)?;
+    put(&mut program.catalog,&line);
+    let refine = render_one(b"  refine byBranch (group rows@0@ _ _ _) ?_\n",&name)?;
+    put(&mut program.branches,&refine);
+    Some(())
+}
+
+fn combined(program: &mut Program) -> Option<Vec<u8>> uses alloc {
+    let imports = std::byte_writer::take(&mut program.imports)?;
+    let rows = std::byte_writer::take(&mut program.rows)?;
+    let catalog = std::byte_writer::take(&mut program.catalog)?;
+    let branches = std::byte_writer::take(&mut program.branches)?;
+    let mut out = writer();
+    put(&mut out,&imports);
+    put(&mut out,b"import DispatchProgram\n");
+    prelude(&mut out);
+    put(&mut out,&rows);
+    put(&mut out,b"\ndef catalog (g : String) : List Signature :=\n");
+    put(&mut out,&catalog);
+    put(&mut out,b"  []\n\nprivate theorem byBranch {p : Prop} [Decidable p] {a b : List Signature} {x y : Outcome}\n");
+    put(&mut out,b"    (l : Good a x) (r : Good b y) : Good (if p then a else b) (if p then x else y) := by\n");
+    put(&mut out,b"  by_cases t : p\n  · rw [if_pos t,if_pos t]\n    exact l\n");
+    put(&mut out,b"  · rw [if_neg t,if_neg t]\n    exact r\n\n");
+    put(&mut out,b"theorem selected (g : String) (w : Nat) (see : Int) :\n");
+    put(&mut out,b"    Good (catalog g) (sourceGroup g w see) := by\n  unfold catalog sourceGroup\n");
+    put(&mut out,&branches);
+    put(&mut out,b"  exact miss _ _ _\n\ndef candidates (isa : String) (w : Nat) : List Signature :=\n");
+    put(&mut out,b"  match select false isa w with\n  | some g => catalog g\n  | none => []\n\n");
+    put(&mut out,b"theorem prepared (c : Bool) (isa : String) (w : Nat) (see : Int) :\n");
+    put(&mut out,b"    Good (candidates isa w) (decode c isa w see) := by\n");
+    put(&mut out,b"  have h : decode c isa w see = decode false isa w see := by\n");
+    put(&mut out,b"    cases c with\n    | false => rfl\n    | true => exact decode_eq _ _ _\n");
+    put(&mut out,b"  rw [h]\n  unfold candidates decode\n  cases select false isa w with\n");
+    put(&mut out,b"  | none => exact miss _ _ _\n  | some g => exact selected g w see\n");
+    put(&mut out,b"\n#print axioms selected\n#print axioms prepared\n\nend NiuePay.Dispatch.Binding\n");
+    finish(out)
+}
+
+pub fn make(tables: &[u8], entries: &[u8], base: &[u8], step: &[u8]) -> Option<Vec<u8>> {
+    let groups = member_offsets(&tables,0)?;
+    let index = std::json_object::index(&entries,0)?;
+    let mut program = Program { files:vec_new(), imports:writer(), rows:writer(),
+                                catalog:writer(), branches:writer(), targets:pool() };
+    add(&mut program.files,b"DispatchBindings",&base,true)?;
+    for i in 0usize..groups.len() {
+        if i >= groups.len() { return None; }
+        let key = identifier(&tables,groups[i].key)?;
+        group(&mut program,&tables,&entries,&index,&key,groups[i].value)?;
+    }
+    if std::byte_pool::size(&program.targets) != index.keys.len() { return None; }
+    let all = combined(&mut program)?;
+    add(&mut program.files,b"BindingProgram",&all,true)?;
+    add(&mut program.files,b"BindingStep",&step,true)?;
+    let out = ordered_object(&program.files)?;
+    if out.len() <= 2 { return None; }
+    Some(out)
+}

@@ -19,6 +19,8 @@ use manifest::manifest_module;
 use manifest::manifest_name;
 use manifest::manifest_path;
 use manifest::manifest_valid;
+use manifest::manifest_strict;
+use manifest::manifest_public_edges;
 
 fn show(s: &[u8], p: usize) uses io {
     let end: usize = manifest_end(&s, p);
@@ -32,9 +34,11 @@ fn report(s: &[u8]) -> u8 uses io {
         assert manifest_module(&s, 0) == s.len();
         assert manifest_dep(&s, 0) == s.len() && manifest_path(&s, 0) == s.len();
         assert !manifest_cap(&s, b"io");
+        assert !manifest_strict(&s);
         return 1;
     }
     show(&s, manifest_name(&s));
+    if manifest_strict(&s) { print_str(" strict"); }
     if manifest_cap(&s, b"io") { print_str(" io"); }
     if manifest_cap(&s, b"alloc") { print_str(" alloc"); }
     if manifest_cap(&s, b"fs") { print_str(" fs"); }
@@ -65,6 +69,7 @@ fn report(s: &[u8]) -> u8 uses io {
     }
     assert manifest_path(&s, j) == s.len() && manifest_dep(&s, j) == s.len();
     assert manifest_dep_count(&s) == j;
+    if manifest_public_edges(&s) { print_str(" public"); }
     println();
     return 0;
 }
@@ -118,6 +123,55 @@ edition = "2027"
 makoto = "0.2.0"'
 
 accept 'makoto_seed io alloc' < "$here/Kamotsu.toml"
+strict=$(printf '%s\n' "$base" | sed '/^name =/a\
+strict_dependencies = true
+')
+printf '%s\n' "$strict" | accept 'app strict'
+accept 'app strict dep=dep' <<TOML
+$strict
+[dependencies]
+dep = { path = "dep" }
+TOML
+printf '%s\n' "$strict" | sed 's/strict_dependencies = true/strict_dependencies = false/' | accept 'app'
+accept 'app strict +helper' <<TOML
+$strict
+[library]
+modules = ['helper']
+TOML
+reject "$strict
+[library]
+modules = ['helper']
+[dependencies]
+dep = { path = 'dep' }"
+accept 'app strict dep=dep public' <<TOML
+$strict
+[dependencies]
+dep = { path = 'dep', visibility = 'public' }
+TOML
+accept 'app strict +helper dep=dep other=other public' <<TOML
+$strict
+[library]
+modules = ['helper']
+[dependencies]
+dep = { path = 'dep', visibility = 'public' }
+other = {path="other",visibility="public"}
+TOML
+accept 'app strict dep=dep other=other' <<TOML
+$strict
+[dependencies]
+dep = { path = 'dep', visibility = 'public' }
+other = { path = 'other' }
+TOML
+for suffix in "visibility = 'public '" "visibility = 'publicx'" "visibility = true" \
+    "visibility = 'public', visibility = 'public'" "visible = 'public'" "visibility = 'public',"; do
+    reject "$strict
+[dependencies]
+dep = { path = 'dep', $suffix }"
+done
+reject "$strict
+[dependencies]
+dep = { path = 'first' }
+dep = { path = 'second' }"
 printf '%s' "$base" | accept 'app'
 printf '%s\n' "$base" | awk '{printf "%s\r\n", $0}' | accept 'app'
 accept 'app locale=../../../niue-payments/niue-makoto/locale' <<TOML

@@ -1,0 +1,225 @@
+// Compare data only. The caller regenerates four observations from the
+// pinned schedule, emulator input and instruction packets before invoking
+// this checker. A row copied from the archive cannot replace an observation.
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::bytes::equal;
+use std::bytes::copy;
+use std::json::field;
+use std::json::item;
+use std::json::end;
+use std::json_value::array_offsets;
+use std::json_value::same_encoded;
+use std::json_value::unsigned;
+use std::json_value::boolean;
+use std::json_value::string;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_members::object;
+use std::json_edit::remove_member;
+use std::little_endian::load64;
+use recordings::Capture;
+
+fn join(dir: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match std::path::join(&dir,&name) { Ok(p) => Some(p), Err(_) => None, }
+}
+
+fn value(doc: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc {
+    let stop = end(&doc,pos);
+    if pos >= stop || stop > doc.len() { return None; }
+    copy(&doc[pos..stop])
+}
+
+fn fail(message: &[u8]) -> Option<Vec<u8>> uses io ensures result == None {
+    eprint_bytes(&message);
+    eprint_bytes(b"\n");
+    None
+}
+
+fn visible(row: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let list = array_offsets(&row,field(&row,0,b"visible"))?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..list.len() {
+        if i >= list.len() { return None; }
+        let segment = value(&row,list[i])?;
+        // Only the segmented requests have a separate request digest.
+        let record = remove_member(&segment,0,b"request")?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,&record);
+    }
+    put(&mut out,b"]");
+    let events = finish(out)?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"visible",&events,false)?;
+    add_value(&mut fields,b"matched_packets",&row,field(&row,0,b"matched_packets"))?;
+    add_value(&mut fields,b"final_pc",&row,field(&row,0,b"final_pc"))?;
+    add_value(&mut fields,b"result",&row,field(&row,0,b"result"))?;
+    object(&fields)
+}
+
+struct Run {
+    record: Vec<u8>,
+    object_id: Vec<u8>,
+    common: Vec<u8>,
+    visible: Vec<u8>,
+    samples: Capture,
+}
+
+fn recording(folder: &[u8], row: &[u8], observer: &[u8], recent: bool, live: bool)
+    -> Option<Run> uses alloc,fs,io {
+    let path = join(&folder,b"report.json")?;
+    let report = recordings::saved(&path,&row)?;
+    let build = recordings::provenance(&folder,&row,&observer)?;
+    let data = recordings::canonical(&build)?;
+    let hash = std::sha256::hex(&data);
+    let inputs = value(&build,field(&build,0,b"inputs"))?;
+    let shared = remove_member(&inputs,0,b"vector_sail.c")?;
+    let common = if live { remove_member(&shared,0,b"vector_continuous.h")? } else { shared };
+    let object_id = string(&build,field(&build,0,b"object_sha256"))?;
+    let profile = string(&row,field(&row,0,b"profile"))?;
+    let mode = string(&row,field(&row,0,b"mode"))?;
+    if recent != equal(&profile,b"regenerated") || live != boolean(&row,field(&row,0,b"uninterrupted"))? ||
+       (live && !equal(&mode,b"continuous")) || (!live && !equal(&mode,b"segments")) ||
+       !boolean(&row,field(&row,0,b"full_schedule"))? ||
+       unsigned(&row,field(&row,0,b"steps"))? != 20069979 ||
+       unsigned(&row,field(&row,0,b"packet_bytes"))? != 1303714456 {
+        eprint_bytes(b"incomplete run\n");
+        return None;
+    }
+    let events = visible(&row)?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"build_sha256",&hash,true)?;
+    add(&mut fields,b"report_sha256",&report,true)?;
+    add_value(&mut fields,b"executable_sha256",&build,field(&build,0,b"executable_sha256"))?;
+    let record = object(&fields)?;
+    let root = join(&folder,b"run")?;
+    let samples = recordings::capture(&root,&row)?;
+    if (live && samples.raw.len() != 20069980) ||
+       (!live && (samples.sizes.len() != 264 || samples.raw.len() != 20070012)) {
+        eprint_bytes(b"incomplete branch recordings\n");
+        return None;
+    }
+    Some(Run { record: record, object_id: object_id, common: common, visible: events, samples: samples })
+}
+
+fn profile(segments: &Run, live: &Run, pieces: &[u8], row: &[u8], recent: bool)
+    -> Option<Vec<u8>> uses alloc,io {
+    if !equal(&segments.object_id,&live.object_id) || !equal(&segments.common,&live.common) {
+        return fail(b"different model object or shared observer inputs");
+    }
+    if !equal(&segments.visible,&live.visible) { return fail(b"different visible execution"); }
+    let aligned = alignment::aligned(&segments.samples.sizes,&segments.samples.raw,&live.samples.raw,recent)?;
+    let hash = field(&aligned,0,b"continuous_sha256");
+    let observation = item(&row,field(&row,0,b"observations"),0);
+    if !same_encoded(&aligned,hash,&row,field(&row,observation,b"branch_sha256")) {
+        return fail(b"changed continuous stream");
+    }
+    if recent {
+        let splice = field(&pieces,0,b"derived_splice");
+        if !same_encoded(&aligned,hash,&pieces,field(&pieces,splice,b"branch_sha256")) ||
+           !same_encoded(&aligned,field(&aligned,0,b"changed_fallthroughs"),
+                         &pieces,field(&pieces,splice,b"changed_fallthroughs")) {
+            return fail(b"different derived splice");
+        }
+    }
+    let mut recordings: Vec<u8> = vec_new();
+    add(&mut recordings,b"segments",&segments.record,false)?;
+    add(&mut recordings,b"continuous",&live.record,false)?;
+    let both = object(&recordings)?;
+    let mut fields: Vec<u8> = vec_new();
+    add_value(&mut fields,b"model_sha256",&row,field(&row,0,b"model_sha256"))?;
+    add(&mut fields,b"object_sha256",&live.object_id,true)?;
+    add(&mut fields,b"recordings",&both,false)?;
+    let metadata = object(&fields)?;
+    std::json_edit::overlay(&metadata,&aligned)
+}
+
+// Equality of the length vectors is the strict per-segment zip. The
+// continuous comparison has different boundaries and is checked separately.
+fn deltas(prior: &Capture, current: &Capture, out: &mut Vec<u8>) -> Option<()> uses alloc,io {
+    if !equal(&prior.sizes,&current.sizes) || prior.sizes.len()%8 != 0 {
+        eprint_bytes(b"different branch flags\n");
+        return None;
+    }
+    let mut total = 0u64;
+    let mut list = writer();
+    let mut start = 0usize;
+    put(&mut list,b"[");
+    for i in 0usize..prior.sizes.len()/8 {
+        if i >= prior.sizes.len()/8 { return None; }
+        let offset = 8*i;
+        if offset > prior.sizes.len() || prior.sizes.len()-offset < 8 { return None; }
+        let n = load64(&prior.sizes,offset) as usize;
+        if start > prior.raw.len() || n > prior.raw.len()-start { return None; }
+        let stop = start+n;
+        if start > stop || stop > prior.raw.len() || stop > current.raw.len() { return None; }
+        let count = alignment::difference(&prior.raw[start..stop],&current.raw[start..stop])?;
+        if count > u64::MAX-total { return None; }
+        total += count;
+        if i > 0 { put(&mut list,b","); }
+        number(&mut list,count);
+        start = stop;
+    }
+    if start != prior.raw.len() || start != current.raw.len() { return None; }
+    put(&mut list,b"]");
+    let counts = finish(list)?;
+    let digits = std::decimal::digits(total)?;
+    add(&mut out,b"differing_kinds_by_segment",&counts,false)?;
+    add(&mut out,b"differing_kinds_segmented",&digits,false)
+}
+
+pub fn compare(folder: &[u8], observations: &[u8]) -> Option<Vec<u8>> {
+    if folder.len() == 0 { return None; }
+    let data = std::json_object::checked(&observations)?;
+    let rows = array_offsets(&data,0)?;
+    if rows.len() != 7 { return fail(b"expected four replay reports and three source inputs"); }
+    let schedule = string(&data,rows[0])?;
+    if schedule.len() != 64 || !std::hex::is_lowercase(&schedule) { return fail(b"invalid schedule hash"); }
+    let segmented = value(&data,rows[1])?;
+    let continuous = value(&data,rows[2])?;
+    let first = value(&data,rows[3])?;
+    let second = value(&data,rows[4])?;
+    let third = value(&data,rows[5])?;
+    let last = value(&data,rows[6])?;
+    let one = join(&folder,b"snapshot-segments")?;
+    let two = join(&folder,b"snapshot-continuous")?;
+    let three = join(&folder,b"segments")?;
+    let four = join(&folder,b"continuous")?;
+    let prior = recording(&one,&first,&segmented,false,false)?;
+    let previous = recording(&two,&second,&continuous,false,true)?;
+    let snapshot = profile(&prior,&previous,&first,&second,false)?;
+    let current = recording(&three,&third,&segmented,true,false)?;
+    let live = recording(&four,&last,&continuous,true,true)?;
+    if !equal(&prior.visible,&current.visible) {
+        return fail(b"different visible execution");
+    }
+    let regenerated = profile(&current,&live,&third,&last,true)?;
+    let mut out: Vec<u8> = vec_new();
+    deltas(&prior.samples,&current.samples,&mut out)?;
+    let delta = alignment::difference(&previous.samples.raw,&live.samples.raw)?;
+    let observation = item(&last,field(&last,0,b"observations"),0);
+    if delta != unsigned(&last,field(&last,observation,b"differences_from_snapshot"))? {
+        return fail(b"unexpected number of differing branch kinds");
+    }
+    let digits = std::decimal::digits(delta)?;
+    let abi = recordings::abi()?;
+    add(&mut out,b"steps",b"20069979",false)?;
+    add(&mut out,b"packet_bytes",b"1303714456",false)?;
+    add(&mut out,b"instruction_sha256",b"365bb50d3349777e42fa3f2c55e4c2510e9e90604680e1ef13b5c2563db6fd27",true)?;
+    add(&mut out,b"pc_schedule_sha256",&schedule,true)?;
+    add(&mut out,b"reference_sha256",b"def1dc60e92ac77e6f5ddc23687cd6d5e4e20e8e9d28f689477fe593ea584d50",true)?;
+    add(&mut out,b"proof_sha256",b"3d242f8c4c4a35fb6ca42c0a7af5235ff359845e628f7e53bf3c6005bfe221cd",true)?;
+    add(&mut out,b"abi",&abi,false)?;
+    add_value(&mut out,b"result",&last,field(&last,0,b"result"))?;
+    add_value(&mut out,b"final_pc",&last,field(&last,0,b"final_pc"))?;
+    add_value(&mut out,b"observations",&last,field(&last,0,b"observation_sources"))?;
+    add_value(&mut out,b"taken_transfers",&last,field(&last,observation,b"taken"))?;
+    add(&mut out,b"differing_kinds_continuous",&digits,false)?;
+    add(&mut out,b"differing_flag_bits",b"0",false)?;
+    add(&mut out,b"snapshot",&snapshot,false)?;
+    add(&mut out,b"regenerated",&regenerated,false)?;
+    object(&out)
+}

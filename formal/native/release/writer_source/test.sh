@@ -24,6 +24,64 @@ reject() {
     test ! -s "$temp/rejected"
 }
 
+# Restore Core ordinals independently of the selector. The result must
+# keep the original clauses and field order, excluding observer rows.
+jq -S '
+  . as $saved |
+  {advance:.advance,
+   requests:[.jobs|to_entries[]|{name:.value.name,encoder:.key,payload:.value.payload}],
+   core:{spec_fns:[.specs[]|{name:.}],types:[{Struct:{name:{module:"encoder",name:"Writer"},
+         fields:[.writers[0][]|{name:.}]}}],fns:[]}} |
+  .core.fns[.advance]={name:{module:"encoder",name:"advance"}} |
+  reduce .requests[] as $r (.;
+    .core.fns[$r.encoder]=($saved.jobs[$r.encoder] + {name:{module:"encoder",name:$r.name}}) |
+    if $r.payload then .core.fns[$r.payload]={name:{module:"payload",name:$r.name}} else . end)
+' "$here/calls.json" > "$temp/core"
+"$bin" select "$temp/core" | jq -S . > "$temp/picked"
+jq -S 'del(.jobs[].rows)' "$here/calls.json" > "$temp/expected"
+cmp "$temp/expected" "$temp/picked"
+for change in '.advance=0' '.requests[0].payload=114' '.requests[2].encoder=3' \
+              '.core.fns[1].name.module="other"' '.core.types+=.core.types' \
+              'del(.core.fns[0].ensures)' 'del(.core.fns[3].body)' '.core.spec_fns=[]|del(.core.types)'; do
+    jq -S "$change" "$temp/core" > "$temp/change"
+    reject select "$temp/change"
+done
+
+# The regenerated span proof may use a different directory. The three
+# byte-slice String receipts must agree down to their last byte.
+printf '%s' '{"string":false,"span":{"id":1},"nested":{"proof_directory":"span","id":1}}' > "$temp/file"
+test "$("$bin" archive "$temp/file")" = true
+jq '.nested.id=2' "$temp/file" > "$temp/change"
+reject archive "$temp/change"
+printf '%s' '{"string":true,"copies":["aa","bb","cc"],"published":["aa","bb","cc"]}' > "$temp/file"
+test "$("$bin" archive "$temp/file")" = true
+jq '.copies[1]+="0a"' "$temp/file" > "$temp/change"
+reject archive "$temp/change"
+
+jq -S '{
+    entries:(.jobs|map({key:.name,value:{base:16,code:"01020304",controls:["control"],rows:.rows}})|from_entries),
+    hashes:["p","s","c"],after:["p","s","c"],utf:20,target:24,theorem:"verified",control:"changed"
+}' "$here/calls.json" > "$temp/observed"
+"$bin" report-text "$temp/observed" | jq -e '.machine_words==1 and .discriminant_cases==24 and
+    .callee==24 and .machine_sha256=="9f64a747e1b97f131fabb6b447296c9b6f0201e79fb3c5356e6c77e89b6a806a"' >/dev/null
+"$bin" report-string "$temp/observed" | jq -e '.machine_words==1 and .discriminant_cases==48 and
+    .native_callees=={"simdutf8::valid_utf8":20,"payload::put_span":24} and .span_receipt_sha256=="s"' >/dev/null
+"$bin" report-span "$temp/observed" | jq -e --slurpfile saved "$here/calls.json" '
+    .entries["encoder::write_field"].instruction_words==1 and .signed_control_sha256=="changed" and
+    .observed_rows==($saved[0].jobs[0].rows+$saved[0].jobs[1].rows)' >/dev/null
+for mode in span string; do
+    jq '.after[0]="changed"' "$temp/observed" > "$temp/change"
+    reject "report-$mode" "$temp/change"
+done
+for pair in text:write_text string:write_string span:write_field span:write_bytes; do
+    # The field name is a jq variable.
+    # shellcheck disable=SC2016
+    for edit in 'del(.entries[$k].rows[0])' '.entries[$k].code="0102"' '.entries[$k].base=1'; do
+        jq --arg k "${pair#*:}" "$edit" "$temp/observed" > "$temp/change"
+        reject "report-${pair%:*}" "$temp/change"
+    done
+done
+
 # Keep the signed rows separate from the interpreter under test. The
 # fixtures pin all six original Lean modules, including the control proofs.
 for kind in span text string; do

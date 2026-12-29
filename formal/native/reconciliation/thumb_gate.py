@@ -3,7 +3,6 @@ import re
 from dataclasses import asdict
 
 import dispatch_c
-import dispatch_source
 from decode_syntax import flatten, require
 from top_control import PROCS, Trees, lower, source
 from top_reader import ControlReader
@@ -64,8 +63,8 @@ def source_gate(fetch, base, instr):
 
 
 def dispatch(instr, emitted):
-    rows = [dispatch_source.clause("src/instrs32.sail", instr, m)[1]
-            for m in dispatch_source.HEAD.finditer(instr) if m[1] == "T16"]
+    raw = dispatch_c.sail(["group","T16","src/instrs32.sail"],[instr.encode()])
+    rows = dispatch_c.source_rows(raw)
     c, _ = dispatch_c.Reader("T16", emitted.encode()).read()
     require(len(rows) == len(c) == 85, "T16 dispatch size")
 

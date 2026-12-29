@@ -1,0 +1,69 @@
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::json_object::index;
+use std::json_object::get;
+use std::json_value::string;
+use std::sha256::hex;
+
+pub fn mode(op: &[u8], family: &[u8]) -> Option<Vec<u8>> {
+    if !equal(&op,b"produce") && !equal(&op,b"replay") { return None; }
+    let mut out = writer();
+    put(&mut out,&op);
+    if !equal(&family,b"scalar") {
+        if !equal(&family,b"guards") && !equal(&family,b"widths") && !equal(&family,b"loops")
+            && !equal(&family,b"padding") && !equal(&family,b"tails") && !equal(&family,b"spans")
+            && !equal(&family,b"span-transfer") && !equal(&family,b"crc-step") { return None; }
+        put(&mut out,b"-");
+        put(&mut out,&family);
+    }
+    let name = finish(out)?;
+    if name.len() < 6 { return None; }
+    Some(name)
+}
+
+pub fn summary(raw: &[u8], image: &[u8], core: &[u8], ofuda: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() == 0 { return None; }
+    let d = std::json_text::compact(&raw)?;
+    let root = index(&d,0)?;
+    let expected_image = string(&d,get(&root,b"image_sha256")?)?;
+    let expected_core = string(&d,get(&root,b"core_sha256")?)?;
+    let expected_cert = string(&d,get(&root,b"source_certificate")?)?;
+    let library = hex(&image);
+    let program = hex(&core);
+    let tagged = concat(b"makoto.ofuda.v1\0",&ofuda)?;
+    let digest = hex(&tagged);
+    let cert = concat(b"sha256:",&digest)?;
+    if !equal(&library,&expected_image) || !equal(&program,&expected_core)
+        || !equal(&cert,&expected_cert) { return None; }
+
+    // Use the decoded byte order of entry names. Leave each Saniwa
+    // string opaque and hash the original bundle including whitespace.
+    let entries = index(&d,get(&root,b"evidence")?)?;
+    if entries.keys.len() == 0 { return None; }
+    let mut out = writer();
+    put(&mut out,b"{\"image_sha256\":\"");
+    put(&mut out,&library);
+    put(&mut out,b"\",\"core_sha256\":\"");
+    put(&mut out,&program);
+    put(&mut out,b"\",\"source_certificate\":\"");
+    put(&mut out,&cert);
+    put(&mut out,b"\",\"entries\":[");
+    for i in 0usize..entries.keys.len() {
+        if i >= entries.keys.len() { return None; }
+        let a = entries.keys[i].start;
+        let b = entries.keys[i].end;
+        let p = entries.keys[i].value;
+        if a >= b || b > entries.names.len() || p >= d.len() || d[p] != 34 { return None; }
+        let name = std::json_string::encode(&entries.names[a..b])?;
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,&name);
+    }
+    let checksum = hex(&raw);
+    put(&mut out,b"],\"bundle_sha256\":\"");
+    put(&mut out,&checksum);
+    put(&mut out,b"\"}");
+    finish(out)
+}

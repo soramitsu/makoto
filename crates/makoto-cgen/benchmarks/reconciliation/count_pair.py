@@ -17,8 +17,6 @@ import subprocess
 
 import mixes
 import paired_stats
-import driver
-import wrapper
 
 
 SAMPLES = 120
@@ -92,15 +90,15 @@ def links(path, order, bodies):
     image = mixes.arm.Image(path)
     addresses, trace, records = [], [], {}
     for name, symbol, adapter, flag, expected in [
-        ("count", "_" + SYMBOL, wrapper.WRAPPER, 1, bodies[0]),
+        ("count", "_" + SYMBOL, mixes.arm.WRAPPER, 1, bodies[0]),
         ("grouped", "_grouped_" + SYMBOL, "_4main6corpus3ffi13grouped_batch", 0, bodies[1]),
     ]:
         target, raw = image.symbol(symbol)
         require(raw == expected and image.function(target) == (symbol, raw), "changed " + name)
         addresses.append(target)
-        entry, binding_bytes = driver.unique(image, adapter)
-        wrapper.project(entry, target, binding_bytes)
-        start, loop = driver.unique(image, f"_4main6corpus5batchKb{flag}_EB4_")
+        entry, binding_bytes = mixes.arm.unique(image, adapter)
+        mixes.arm.adapter_project(entry, target, binding_bytes)
+        start, loop = mixes.arm.unique(image, f"_4main6corpus5batchKb{flag}_EB4_")
         require(sha256(loop).hexdigest() == LOOPS[name], "changed " + name + " timing loop")
         for base, data in [(target, raw), (entry, binding_bytes), (start, loop)]:
             require(not any(base - 8 < p < base + len(data) for p in image.patches),

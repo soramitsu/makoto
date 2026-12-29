@@ -1,0 +1,196 @@
+use events::traces;
+use files::tally;
+use files::capture;
+use files::store;
+use std::byte_fields::word;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::concat;
+use std::decimal::digits;
+use std::directory::names;
+use std::frequency::Entry;
+use std::frequency::record;
+use std::json::field;
+use std::json::is_value;
+use std::json::only_member;
+use std::json_members::object;
+use std::json_members::add;
+use std::json_order::sorted_utf8;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::json_lines::strings;
+
+struct Site {
+    fid: u64,
+    site: u64,
+    tag: Vec<u8>,
+}
+
+fn locate(sites: &[Site], fid: u64, site: u64) -> usize {
+    for i in 0usize..sites.len() {
+        if i < sites.len() && sites[i].fid == fid && sites[i].site == site { return i; }
+    }
+    sites.len()
+}
+
+fn push(blocks: &mut Vec<usize>, pos: usize) -> Option<()> uses alloc {
+    let ok = vec_try_reserve(&mut blocks,1);
+    if !ok { return None; }
+    vec_push(&mut blocks,pos);
+    Some(())
+}
+
+fn nested(core: &[u8], kind: usize, blocks: &mut Vec<usize>) -> Option<Vec<u8>> uses alloc {
+    if kind >= core.len() { return None; }
+    if core[kind] == 34 { return string(&core,kind); }
+    let row = only_member(&core,kind)?;
+    let tag = string(&core,row.key)?;
+    if equal(&tag,b"While") {
+        push(&mut blocks,field(&core,row.value,b"head"))?;
+        push(&mut blocks,field(&core,row.value,b"body"))?;
+    } else if equal(&tag,b"If") {
+        push(&mut blocks,field(&core,row.value,b"then_block"))?;
+        push(&mut blocks,field(&core,row.value,b"else_block"))?;
+    } else if equal(&tag,b"Switch") {
+        let arms = array_offsets(&core,field(&core,row.value,b"arms"))?;
+        for i in 0usize..arms.len() {
+            if i >= arms.len() { return None; }
+            push(&mut blocks,field(&core,arms[i],b"body"))?;
+        }
+    }
+    Some(tag)
+}
+
+// Visit nested blocks iteratively. A block is a distinct JSON value
+// inside its parent, so their number cannot exceed the byte length.
+fn index(core: &[u8]) -> Option<Vec<Site>> uses alloc {
+    let canonical = sorted_utf8(&core)?;
+    if !equal(&core,&canonical) { return None; }
+    let fns = array_offsets(&core,field(&core,0,b"fns"))?;
+    let mut sites: Vec<Site> = vec_new();
+    for i in 0usize..fns.len() {
+        if i >= fns.len() { return None; }
+        let mut blocks: Vec<usize> = vec_new();
+        let body = field(&core,fns[i],b"body");
+        if !is_value(&core,body,b"null") { push(&mut blocks,body)?; }
+        let mut b = 0usize;
+        while b < blocks.len() && b < core.len() decreases core.len()-b {
+            let statements = array_offsets(&core,blocks[b])?;
+            b += 1;
+            for j in 0usize..statements.len() {
+                if j >= statements.len() { return None; }
+                let site = unsigned(&core,field(&core,statements[j],b"site"))?;
+                if locate(&sites,i as u64,site) < sites.len() { return None; }
+                let tag = nested(&core,field(&core,statements[j],b"kind"),&mut blocks)?;
+                let ok = vec_try_reserve(&mut sites,1);
+                if !ok { return None; }
+                vec_push(&mut sites,Site { fid:i as u64,site:site,tag:tag });
+            }
+        }
+        if b != blocks.len() { return None; }
+    }
+    Some(sites)
+}
+
+struct Stats {
+    positions: u64,
+    outcomes: Vec<Entry>,
+    instructions: Vec<Entry>,
+    phases: Vec<Entry>,
+    marks: Vec<Entry>,
+}
+
+fn step(stats: &mut Stats, sites: &[Site], runs: &[u8], pos: usize, outcome: u64)
+    -> Option<()> uses alloc {
+    let row = array_offsets(&runs,pos)?;
+    if row.len() != 8 || stats.positions == u64::MAX { return None; }
+    stats.positions += 1;
+    let mode = unsigned(&runs,row[3])?;
+    let mark = unsigned(&runs,row[6])?;
+    let label = digits(mark)?;
+    let phase = digits(mode)?;
+    record(&mut stats.marks,&label)?;
+    record(&mut stats.phases,&phase)?;
+    if mode == 0 && mark != 8 && mark != 9 && (mark != 11 || outcome == 1) {
+        let fid = unsigned(&runs,row[1])?;
+        let site = unsigned(&runs,row[5])?;
+        let k = locate(&sites,fid,site);
+        if k >= sites.len() { return None; }
+        record(&mut stats.instructions,&sites[k].tag)?;
+    }
+    Some(())
+}
+
+fn measure(stats: &mut Stats, core: &[u8], runs: &[u8]) -> Option<()> uses alloc {
+    let sites = index(&core)?;
+    let cases = array_offsets(&runs,0)?;
+    if cases.len() != 4 { return None; }
+    for i in 0usize..cases.len() {
+        if i >= cases.len() { return None; }
+        let row = array_offsets(&runs,cases[i])?;
+        if row.len() != 5 { return None; }
+        let outcome = unsigned(&runs,row[2])?;
+        if outcome == 0 { record(&mut stats.outcomes,b"return")? } else if outcome == 1 { record(&mut stats.outcomes,b"unreachable")? }
+                    else if outcome == 2 { record(&mut stats.outcomes,b"stepLimit")? } else if outcome == 3 { record(&mut stats.outcomes,b"callLimit")? }
+                    else { return None; };
+        let steps = array_offsets(&runs,row[4])?;
+        for j in 0usize..steps.len() {
+            if j >= steps.len() { return None; }
+            step(&mut stats,&sites,&runs,steps[j],outcome)?;
+        }
+    }
+    Some(())
+}
+
+pub fn coverage(folder: &[u8], fresh: bool) -> Option<Vec<u8>> {
+    if folder.len() == 0 { return None; }
+    let files = match names(&folder,25) { Ok(v) => v, Err(_) => { return None; }, };
+    let needed = if fresh { 13usize } else { 25usize };
+    if files.len() != needed { return None; }
+    let cases = b"aggregates binary_search factorial faults loop_exits nest owned_values shared_value tagged_union threads transfer trap";
+    let mut stats = Stats { positions:0,outcomes:vec_new(),instructions:vec_new(),phases:vec_new(),marks:vec_new() };
+    let mut hashes: Vec<u8> = vec_new();
+    let raw = capture(&folder,b"rust.txt",&mut hashes)?;
+    let mut pos = 0usize;
+    let mut lines = writer();
+    while pos < cases.len() decreases cases.len()-pos {
+        let s = word(&cases,pos)?;
+        let program = concat(&cases[s.start..s.end],b".json")?;
+        let file = concat(&cases[s.start..s.end],b".runs")?;
+        let core = capture(&folder,&program,&mut hashes)?;
+        let runs = traces(&raw,&cases[s.start..s.end])?;
+        if fresh { store(&folder,&file,&runs)?; }
+        let actual = capture(&folder,&file,&mut hashes)?;
+        if !equal(&runs,&actual) { return None; }
+        let before = stats.positions;
+        measure(&mut stats,&core,&runs)?;
+        if stats.positions < before { return None; }
+        put(&mut lines,&cases[s.start..s.end]);
+        put(&mut lines,b" 4 runs ");
+        number(&mut lines,stats.positions-before);
+        put(&mut lines,b" positions 16 refused edits\n");
+        pos = s.next;
+    }
+    if stats.outcomes.len() != 4 || stats.instructions.len() != 17 { return None; }
+    let text = finish(lines)?;
+    let ordered = strings(&text)?;
+    let manifest = object(&hashes)?;
+    let positions = digits(stats.positions)?;
+    let outcomes = tally(&stats.outcomes)?;
+    let phases = tally(&stats.phases)?;
+    let marks = tally(&stats.marks)?;
+    let instructions = tally(&stats.instructions)?;
+    let mut data: Vec<u8> = vec_new();
+    add(&mut data,b"files",&manifest,false)?;
+    add(&mut data,b"ordered",&ordered,false)?;
+    add(&mut data,b"positions",&positions,false)?;
+    add(&mut data,b"instructions",&instructions,false)?;
+    add(&mut data,b"outcomes",&outcomes,false)?;
+    add(&mut data,b"phases",&phases,false)?;
+    add(&mut data,b"marks",&marks,false)?;
+    object(&data)
+}

@@ -1,6 +1,6 @@
 # S1 goal comparison on release programs
 
-[real_goals.py](real_goals.py) observes the same canonical Core with
+[real_goals.sh](real_goals.sh) observes the same canonical Core with
 [DataGoalGen](DataGoalGen.lean) and production Ukehi. The
 [Makoto checker](../../../native/s1_goals/README.md) extends the
 [generated comparison](data_goal.md) to existing packages. The report
@@ -10,7 +10,7 @@ on any generated list stops the run.
 
 ## Reproduce
 
-Use a frozen checkout on Linux or WSL with Python 3.12, Lean 4.30.0,
+Use a frozen checkout on macOS, Linux or WSL with Lean 4.30.0,
 `leanchecker`, Rust and the locked Cargo dependencies available offline.
 Run from the repository root. Each `--work` directory must be new.
 
@@ -22,14 +22,17 @@ pkg=$(mktemp -d)
 cp -R formal/native/s1_goals/src formal/native/s1_goals/Kamotsu.toml "$pkg/"
 "$KAMOTSU" --package "$pkg" build
 "$pkg/target/debug/s1_goals" --controls formal/native/s1_goals/controls.json
-python3 -B "$audit/real_goals.py" --work /tmp/s1-acceptance \
+sh "$audit/real_goals.sh" --work /tmp/s1-acceptance \
   --suite acceptance --makotoc target/release/makotoc --print-controls --declarations --require-all
 ```
 
 The standalone controls check six accepted reports or release verdicts
-and 38 refusals. They need neither observer. For the full run, the Python
-host builds the checker once in a temporary directory, invokes both
-observers and writes their transcripts and the combined report. Set
+and 38 refusals. They need neither observer. The full command builds
+the [native comparison driver](../../../native/s1_comparison/README.md)
+and its checkers in a temporary directory. The shell runs Cargo and Lean.
+Makoto binds their source bytes, compares transcripts and constructs the
+combined report. The separate library export command below and the
+remaining host-call audit use Python 3.12. Set
 `KAMOTSU` to the compiler from this checkout for all commands below.
 
 To compare the nine programs from the earlier archive, export the pinned
@@ -39,7 +42,7 @@ Core emission. This uses the library package, never `examples/norito`.
 
 ```sh
 python3 -B libraries/checkout.py --export-release norito /tmp/s1-pins
-python3 -B "$audit/real_goals.py" --work /tmp/s1-archive \
+sh "$audit/real_goals.sh" --work /tmp/s1-archive \
   --suite archive --makotoc target/release/makotoc --libraries /tmp/s1-pins \
   --print-controls --declarations --require-all
 ```
@@ -52,7 +55,7 @@ containing `<package>.ofuda` for the ten console packages and for `escape`.
 Omit both input options to run without a release packet.
 
 ```sh
-python3 -B "$audit/real_goals.py" --work /tmp/s1-windows \
+sh "$audit/real_goals.sh" --work /tmp/s1-windows \
   --suite windows-reader --makotoc target/release/makotoc --print-controls --declarations --require-all \
   --windows-inputs "$CONSOLE_INPUTS" --reader-inputs "$READER_INPUTS"
 ```
@@ -66,7 +69,7 @@ measurement and currently reports refusals. Add `--require-all` to
 make those refusals fail the command.
 
 ```sh
-python3 -B "$audit/real_goals.py" --work /tmp/s1-releases \
+sh "$audit/real_goals.sh" --work /tmp/s1-releases \
   --suite windows-release --makotoc target/release/makotoc --print-controls --declarations \
   --reviewed "$REVIEWED" --provider "$PROVIDER"
 ```
@@ -157,6 +160,10 @@ ordered V1 identities for all 433 obligations. The 168 declaration
 questions comprise 108 examples, 40 lemma questions and 20 specification
 questions. The static and call order checks accepted every package.
 The interpretation check succeeded on all eleven Windows programs.
+It also succeeds on all five rules v2 releases. The [countdown
+proof](DataCountdown.lean) supplies the model for Echo's decimal
+recurrence and the port predicate that calls it. This result is
+independent of the whole-program static check.
 It remains open for the complete SHA-2 and Norito libraries. All five
 Windows and three Norito call laws matched the derivations. Matching a
 transcript alone proves neither goal validity nor execution safety.
@@ -180,13 +187,13 @@ each refused function with its obligation count. It keeps failures of
 the static check in a separate list. The guarded assertion at site 28
 of `echo::parse_port` accounts for the change from 602 to 642 questions.
 Borrowed byte-array constants add six assertions in `main::parses_ports`
-and `echo::port_boundaries`. The new total is 648. The runtime observer
+and `echo::port_boundaries`. The ordinary total is 648. The [host extension](#generating-questions-for-host-calls) brings this to 847. The runtime observer
 checks the 21 arguments in order and the expected parse results for 20
 constants. Ghost assertions are erased during execution. Their comparison
 is a separate check.
 
 Run the input controls using the proof directory produced by
-[data_package.py](data_package.md). These include all byte values,
+[data_package.sh](data_package.md). These include all byte values,
 end of file and checks of the next unread response. The
 [scratch controls](scratch.md) also exercise invalid call shapes.
 
@@ -207,17 +214,20 @@ refuses. They remain outside the 648 matches in the table.
 
 ```sh
 audit=formal/lean/audit/S1
-python3 -B "$audit/gate.py" --inputs /tmp/s1-releases/inputs \
+sh "$audit/gate.sh" --inputs /tmp/s1-releases/inputs \
   --gate "$REVIEWED/gate.zip" --work /tmp/s1-gate
 LEAN_PATH=/tmp/s1-package lean -j1 -s131072 -DwarningAsError=true \
   --run "$audit/GateInputs.lean" /tmp/s1-releases/inputs/gate.json
 ```
 
-[The driver](gate.py) checks the Core and prelude digests, empty assumptions,
+[The driver](gate.sh) checks the Core and prelude digests, empty assumptions,
 rules number and ordered inventory against the archive. It recomputes both
 goal digests from the exact theorem statements in [GateReleased](GateReleased.lean)
 using the release definitions digest. It refuses seven changes to this
-binding. The Python extraction and hashing are part of this comparison.
+binding. The [archive reader](../../../native/s1_contracts) extracts the
+single `gate.ofuda` member. The [Makoto checker](../../../native/s1_goals/src/draw.mkt)
+hashes the exact types before replay and again from the compiled source
+tree. Use a Kamotsu built from this checkout.
 Lean checks all 18 hypotheses at site 6 and all 34 at site 13 as part of
 the propositions. The proofs use only the length, assignment and exit
 facts isolated in [GateBounds](GateBounds.lean). [Nine counterexamples](GateControls.lean)
@@ -247,19 +257,19 @@ theorem for rules v2 remain open.
 
 ## Windows host call sites
 
-Run this comparison after `data_package.py` and `real_goals.py --suite
+Run this comparison after `data_package.sh` and `real_goals.sh --suite
 windows-release`. Use the same reviewed releases, provider archives and
 compiler build throughout.
 
 ```sh
 audit=formal/lean/audit/S1
 export KAMOTSU="$PWD/target/release/kamotsu"
-python3 -B "$audit/windows_host.py" --work /tmp/s1-host \
+sh "$audit/windows_host.sh" --work /tmp/s1-host \
   --inputs /tmp/s1-releases/inputs --checked /tmp/s1-package \
   --reviewed "$REVIEWED" --provider "$PROVIDER"
 ```
 
-The [driver](windows_host.py) observes the 52 host records in a disposable
+The [driver](windows_host.sh) observes the 52 host records in a disposable
 Rust build. Use Kamotsu built from this checkout for the
 [Makoto generator](inventory/hosts/src/main.mkt). It compares the records
 with the standard declarations and the built-in wipe rule and supplies
@@ -272,7 +282,7 @@ from source. The Core observer reuses the trusted decoder objects from
 
 The regular S1 run also builds the generated host table, signature checks
 and gate proofs. From the repository root, run
-`python3 -B formal/lean/audit/S1/check.py --release --controls --jobs 2`.
+`bash formal/lean/audit/S1/check.sh --release --controls --jobs 2`.
 The released goal digests and exact Windows call inventory require the
 separate archive commands above.
 
@@ -282,8 +292,8 @@ returns a signed status and changes the effect history by exactly the
 declared effects. An error result can also incur this charge. The caller
 supplies the initial buffer, start, count and observation arguments.
 
-[HostInputs](HostInputs.lean) checks the five decoded programs. The Python
-and Lean visitors compare the same ordered declaration and call inventory
+[HostInputs](HostInputs.lean) checks the five decoded programs. The [Makoto visitor](../../../native/s1_sites/src/main.mkt)
+and Lean visitor compare the same ordered declaration and call inventory
 in `sites.txt`. Each statement occurs once, including the insides of
 branches, loop heads and bodies. This counts sites independently of how
 often they execute.
@@ -383,9 +393,9 @@ Pass fresh work directories to these commands. Put `kamotsu` and
 
 ```sh
 audit=formal/lean/audit/S1
-python3 -B "$audit/windows_claims.py" --part files --work /tmp/s1-files \
+sh "$audit/files.sh" --work /tmp/s1-files \
   --inputs /tmp/s1-releases/inputs --reviewed "$REVIEWED"
-python3 -B "$audit/windows_claims.py" --part stats --work /tmp/s1-stats \
+sh "$audit/windows_claims.sh" --part stats --work /tmp/s1-stats \
   --inputs /tmp/s1-releases/inputs --checked /tmp/s1-package --reviewed "$REVIEWED"
 ```
 
@@ -395,14 +405,18 @@ characterizes the one-byte read at offset one. For input `[7,7,7]`
 the model permits exactly `[7,b,7]` for a byte `b` and a signed status
 from −4095 to 1. In particular an error can change the middle byte.
 The [planner](claims/src/main.mkt) extracts each exact statement and
-checks the ordered identities. The [host](windows_claims.py) checks the
-evidence and rechecks each proof at the statement used for hashing.
+checks the ordered identities. The [Files driver](files.sh) passes the
+literal statements and the original evidence bytes to the independent
+[receipt checker](../NativeProof/receipt_identity/README.md). It then
+replays each proof at the exact statement used for hashing.
 It audited 41 theorem declarations and refused 25 changes.
 
 For `echo`, the disposable Rust observer can also save the actual emitted
 definitions and original statements alongside its comparison rows.
-[The release check](released_claims.py) regenerates the ordered base,
-checks all 233 goal and evidence identities and compiles the emitted
+[The statement checker](../../../native/s1_goals/src/service.mkt)
+regenerates the ordered base. The
+[receipt checker](../NativeProof/receipt_identity/README.md)
+checks all 233 goal and evidence identities. The [driver](windows_claims.sh) compiles the emitted
 definitions. It checks the source of each reused Lean dependency
 against the trusted package audit. [The Stats planner](claims/src/main.mkt)
 uses the original types to prove all 21 obligations in `empty_stats`,
@@ -426,10 +440,10 @@ The identity checks do not replay the native witnesses. General generation,
 execution of arbitrary programs, provider behavior and the S1 implication
 still require proofs.
 
-## Direct coverage of the remaining Windows questions
+## Direct proofs of every Windows rules v2 question
 
-Run the [combined audit](windows_claims.py) with the output of
-`real_goals.py --suite windows-release --declarations`. It requires the
+Run the [combined audit](windows_claims.sh) with the output of
+`real_goals.sh --suite windows-release --declarations`. It requires the
 five `.json` and `.json.lean-observation` pairs, the corresponding reviewed
 releases, and a trusted package audit directory. It builds the Rust
 observer once, checks the ordered release identities and evidence,
@@ -438,33 +452,52 @@ replayed by `leanchecker` and checked for unexpected dependencies.
 
 ```sh
 audit=formal/lean/audit/S1
-python3 -B "$audit/windows_claims.py" --work /tmp/s1-claims \
+sh "$audit/windows_claims.sh" --work /tmp/s1-claims \
   --inputs /tmp/s1-releases/inputs --checked /tmp/s1-package \
   --reviewed "$REVIEWED" --provider "$PROVIDER"
 sh "$audit/claims/check.sh" --observed /tmp/s1-claims
 ```
 
-The last command compares every generated proof and audit target with
-the original output hashes. Run it without `--observed` to exercise
+The last command compares the Makoto planner's declarations and audit
+targets with the original output hashes. Run it without `--observed` to exercise
 the coverage and refusal controls without the Windows archives. To
 replay the TLS proof alone, supply `--part tls` and a fresh work path
-to `windows_claims.py` with the same inputs.
+to `windows_claims.sh` with the same inputs.
 
 | Program | Questions | General matches | Direct proofs | Direct only |
 | --- | ---: | ---: | ---: | ---: |
-| gate | 8 | 6 | 2 | 2 |
+| gate | 8 | 6 | 8 | 2 |
 | files | 16 | 5 | 16 | 11 |
-| echo | 233 | 159 | 74 | 74 |
+| echo | 233 | 159 | 233 | 74 |
 | crypto | 43 | 17 | 43 | 26 |
 | tls | 119 | 33 | 119 | 86 |
-| Total | 419 | 220 | 254 | 199 |
+| Total | 419 | 220 | 419 | 199 |
 
-The general column compares generated terms. The direct column proves
-original propositions using the published context. A question can be in
-both columns. The audit records both flags for each ID and goal digest in
+The general column shows the ordinary comparison. Using the
+[host extension](#generating-questions-for-host-calls) instead gives
+419 matches and zero direct-only questions on the same inputs. The
+direct column proves the original propositions in the published
+context. Each question must have a direct proof in either run.
+
+The audit records both flags for each ID and goal digest in
 `coverage.json`, along with every refused body, including those with no
-questions. Duplicate, missing and additional IDs fail the check.
-The runs refused 7 gate, 25 file, 86 Echo, 49 crypto and 125 TLS changes.
+questions. The `general` flag describes the supplied comparison. The
+top-level `host_questions` flag identifies its mode after checking the
+Core, matched IDs, refused bodies and static verdict against the report.
+If a report is supplied, it must include a Boolean `host_questions` and
+enable `declarations`. Without a report, the mode is `null`. Duplicate,
+missing and additional IDs fail the check.
+
+The runs passed 19 Gate, 25 Files, 251 Echo, 49 Crypto and 125 TLS
+rejection checks. Separate proof modules repeat some context checks.
+
+[The value proofs](claims/src/main.mkt) cover six Gate statements and
+159 Echo statements, including 40 Echo package examples. For each
+of the 20 distinct literal inputs, the proof checks the option result
+against the declared digit, length and decimal conditions. The buffer
+shift uses a [single-cell update rule](EchoValues.lean) and the
+preserved suffix. The line scanner uses the branch conditions and
+the prefix without a newline.
 
 Alongside the gate, file and counter proofs, [Echo guards](EchoGuards.lean)
 justify the digit window and slice used in the send and receive paths.
@@ -474,6 +507,101 @@ checks, credential lengths, port casts, and the five decimal weights.
 These proofs use the declared host contracts. They do not establish actual
 provider behavior, replay the native proof witnesses or discharge the
 implication from valid goals to correct execution of arbitrary Core.
+
+## Echo specification equations
+
+[EchoModel.sound](EchoModel.lean) connects a successful canonical
+decode to a unique represented program. Its two specification
+functions have a following meaning. Every such meaning agrees with
+the [decimal recurrence](EchoDecimal.lean) at every integer index and
+the [port predicate](EchoPort.lean) on every list of bytes. For
+decimal this includes indices outside the sequence. Agreement on
+the declared functions for *all* arguments follows from the general
+countdown proof. Equality to the emitted definitions uses the byte
+domain.
+
+Use the checked package directory and regenerated statement directory
+from the direct Windows proofs.
+
+```sh
+sh "$audit/host_call_audit.sh" echo-model --work /tmp/s1-echo-model \
+  --claims /tmp/s1-complete-claims --reviewed "$REVIEWED" --checked /tmp/s1-countdown
+```
+
+The [driver](host_call_audit.sh) binds the canonical Core, definitions,
+prelude and all 233 statements to the reviewed Echo archive. It
+replays the emitted definitions and the proof modules, then runs
+the decision procedure on the actual bytes. The kernel checks the
+implication for arbitrary accepted inputs. The concrete decision
+uses the evaluator. Ten changes to the arithmetic, constants, bounds
+and digit quantifier retained a model. The exact check rejected all
+ten. The result concerns the specification table. Connecting each
+executable body to its contract is a separate step.
+
+## Parser correctness from its obligations
+
+The same command checks [the result clause](EchoParse.lean) and
+[the parser theorem](EchoParseBytes.lean). It takes the body, fields
+and generated obligations from the represented program. At the
+reviewed slot 17, the parser has a shared byte slice parameter and
+an optional unsigned 16-bit result.
+
+To check the parser locally, [the projection](EchoParseRun.lean)
+keeps all function slots and clears both bodies and intrinsic labels
+on unrelated functions. Keeping an intrinsic could accidentally enable
+a builtin. The comparison requires the exact same generated obligations
+in both programs, in order, including all binder roles and hypotheses.
+The [type table proof](DataGoalExtend.lean) preserves their meaning
+under a fixed interpretation. [Successful executions](DataCallExtend.lean)
+transfer to the original program with the same oracle, budget and
+complete answer. This argument only transfers successes.
+
+Given validity of the original parser obligations, [the composed
+theorem](EchoParseOriginal.lean) proves a successful return on every
+byte list shorter than 2^64 with sufficient depth, steps and fuel. It
+establishes the original postcondition, the released port predicate
+and the result range. The probe checked 40 matching obligations and
+268 inputs in each program, including all single bytes and both sides
+of 65535. A change to the assumed slice limit kept all 40 rows and
+failed the comparison. This stage does not infer semantic validity
+from the count or from agreement of the printed statements.
+
+## Discharging the parser obligations
+
+```sh
+sh "$audit/host_call_audit.sh" echo-rows --work /tmp/s1-echo-rows \
+  --claims /tmp/s1-complete-claims --reviewed "$REVIEWED" --checked /tmp/s1-countdown
+sh formal/native/s1_echo_rows/test.sh
+```
+
+The [driver](../../../native/s1_echo_rows/) takes the 40 original parser propositions
+from the checked 233-statement packet and builds their direct proofs.
+[Candidate syntax](EchoRowSyntax.lean) comes from the parser in slot
+17. Lean checks each implication on the actual carriers, including
+the byte domain required by the two specification functions. Binder
+IDs come from the generated obligations and can skip numbers. The
+[carrier lemmas](EchoRowFacts.lean) handle quantified integers, Option
+payloads and byte lookups. One proof can serve repeated hypotheses.
+
+The generated `EchoRowsChecked.certified` theorem has just one premise,
+`verify allRows bs i = true`. The [check](EchoRowBridge.lean)
+compares every binder ID and type, hypothesis and conclusion in order
+with the obligations computed for the original function. These are
+all the fields read by `Obligation.Valid`. The separate projection
+check compares full rows, including sites and binder roles.
+
+For accepted bytes there is a unique represented program and at
+least one interpretation following the definitions. Every such
+interpretation makes all parser obligations valid. For every input
+byte slice shorter than 2^64 and every input stream the parser
+terminates given sufficient depth, steps and fuel. Its typed result
+satisfies the original postcondition and the released port predicate.
+Lean checks this implication and the proof table in the kernel.
+The [probe](EchoRowProbe.lean) uses the evaluator for the concrete
+Windows decision. It rejects seven table edits. A changed length
+guard keeps 40 obligations but rejects the valid port `1`. The
+original table fails on the altered Core. This result covers the
+parser and leaves the other Echo bodies and scheduling open.
 
 ## Ordered counter constructors
 
@@ -738,7 +866,22 @@ nonzero write. Both executions permit exhaustion of the step or fuel
 budget. They use one induction over replies and distinguish the two
 return paths at the last activation.
 
-The expanded replay audited 224 theorem declarations. The window machine ran
+[The fixed stream criterion](GateFixedResult.lean) quantifies over a
+single adaptive reply source before choosing any budgets. At each
+request it samples that source using the actual live buffer. At the
+two depths above, either function can return exactly when a finite
+prefix reaches a successful nonzero write. For every such prefix there
+is a common bound on steps and fuel. Both functions return at all
+larger budgets, consuming exactly that prefix and charging the same
+random effects. If no such prefix exists, every finite run of either
+function stops at the limit.
+
+[The controls](GateFixedCases.lean) give a stream of errors, a stream
+of successful zeros and, for every natural number, that many zero writes
+followed by 255 and an arbitrary unused suffix. The result imposes no
+fairness or timing condition on Windows.
+
+The expanded replay audited 254 theorem declarations. The window machine ran
 all 255 successful bytes twice, once immediately and once after two
 errors interleaved with two zero writes. It checked both the caller
 and draw on each input. Five runs with insufficient
@@ -760,8 +903,8 @@ sh formal/lean/audit/S1/service/check.sh
 
 [GateBundle](GateBundle.lean) binds the entry and draw results to
 the same canonical bytes as every other executable body and all
-examples. Both draw and the entry have a return witness for each
-admitted returning prefix and a safety result for every host stream.
+examples. The checked package carries the fixed stream criterion
+alongside the safety results for all streams and the return witnesses.
 For the two remaining bodies [DataScalarReplay](DataScalarReplay.lean)
 regenerates the ordinary questions. It proves closed scalar claims
 and Boolean equivalences when the exact comparison is present in
@@ -771,7 +914,7 @@ The example checker reads both signs from Core. It requires the
 positive outcome to satisfy the contract and the negative one to
 violate it.
 
-This replay audited 35 theorem declarations. The probe checked
+This replay audited 36 theorem declarations. The probe checked
 two false goals separately and rejected ten altered inputs. The
 corpus visitor compared every accepted row with the original ordered
 Ukehi identifiers and text. The scalar rule checked three of 74
@@ -1182,3 +1325,1647 @@ The isolated replay audited 163 declarations. Nineteen schedules
 covered both spawn outcomes and worker orders, with six stale negative
 samples. Five boundary checks passed. The probe rejected 21 altered
 instructions or declarations and a trailing byte.
+
+
+## Echo wait loop and cooperative wakeups
+
+```sh
+sh formal/lean/audit/S1/host_call_audit.sh echo-wake --work /tmp/s1-echo-wake \
+  --inputs /tmp/s1-releases/inputs --reviewed "$REVIEWED" \
+  --pending /tmp/s1-echo-pending/proof
+```
+
+[The wait loop](EchoWake.lean) refines the earlier unconstrained
+wakeups from the point where the parent reaches a poll. The entry
+permit may be set or clear. Posting, parking with the infinite deadline
+and resuming agree with the cooperative metadata operations. The
+[parent and worker actions](EchoWakeSteps.lean) project to task steps
+except for the suspension itself, which leaves the pool unchanged.
+A negative sample leaves at least one uncounted worker. If a worker
+counts before the branch, it still owes a notification. If it also
+signals, the parent holds a permit or a wakeup. An additional signal
+may coalesce with a permit or set a permit after wakeup.
+
+[The progress proof](EchoWakeProgress.lean) maintains this alternative
+until the parent returns. From a blocked state, one or two selected
+actions suffice to wake the parent. [The bound](EchoWakeBound.lean)
+covers every enabled schedule, including choices to run other workers.
+Give workers three remaining actions at service, two at notification,
+one at retirement and zero thereafter. If the sum is W, the wait loop
+including the final return takes at most 8W + 4 transitions from a
+poll with a clear permit, or 8W + 7 with a stored permit. Every move
+decreases the budget, including another notification after delivery.
+
+[The released theorem](EchoWakeExit.lean) uses the decoded Windows
+entry and any reachable poll in the completion projection. It requires
+no fairness condition. It counts projected actions, with service
+represented by its completion step. This leaves the socket work,
+reaching the first poll, full scheduler correspondence, memory
+reclamation and native thread liveness outside the result.
+
+The replay audited 233 declarations. With a limit of two, the probe
+enumerated 78,724 schedules from zero, one or two workers and both
+permit values. It checked 2,306 blocked and 5,420 awakened prefixes.
+The longest path took 20 actions including return. A trailing byte
+was refused.
+
+
+## Generating questions for host calls
+
+Use the frozen Windows and pinned archive inputs prepared above.
+With a trusted package build from the same sources, add
+`--lean-cache /tmp/s1-package` to both Python commands. Rebuild
+old caches after changes to the term or binder types.
+
+```sh
+audit=formal/lean/audit/S1
+sh "$audit/real_goals.sh" --work /tmp/s1-window-questions \
+  --cores /tmp/s1-releases/inputs --suite windows-release \
+  --host-questions --print-controls --declarations --require-all \
+  --reviewed "$REVIEWED" --provider "$PROVIDER"
+LEAN_PATH=/tmp/s1-window-questions/lean lean -s131072 -M6800 \
+  -DwarningAsError=true --run "$audit/HostQuestionProbe.lean" \
+  /tmp/s1-releases/inputs/gate.json /tmp/s1-releases/inputs/files.json /tmp/s1-releases/inputs/echo.json /tmp/s1-releases/inputs/crypto.json
+sh "$audit/real_goals.sh" --work /tmp/s1-window-archive \
+  --cores /tmp/s1-archive/inputs --suite archive \
+  --host-questions --print-controls --declarations --require-all
+```
+
+[The extra generator](HostQuestions.lean) first tries the ordinary
+rules. The `retains` theorem preserves every complete list from that
+pass. For refused bodies the second walk checks direct host signatures,
+caller effects and symbolic arguments. Whole mutable byte buffers
+introduce a final referent followed by a fresh window binder, before
+allocating the new versions of the caller's locals. Console byte
+output from a shared local or checked range preserves the symbolic state. This
+does not account for observable output or flushing.
+
+[The window translator](HostQuestionWindow.lean) checks the rendered
+frame before introducing the witness. It checks both endpoints,
+both outside slices, preservation of the buffer length and the failure
+case. The [splice term](DataGoalTerm.lean) takes a prefix of the
+original bytes, appends the written bytes and restores the suffix.
+[The semantic proof](HostQuestionFacts.lean) checks the quantified byte
+ranges, length, splice and invalid-window implications.
+[The status rule](HostQuestionStatus.lean) checks the rendered first
+clause against the operation's response shape. For supported shapes
+it proves the exact signed error or success condition, including the
+bounds from a count operand or final buffer length. [The generator
+proof](HostQuestionSound.lean) now derives all five window facts
+from the host contract and matching arguments, buffers and result.
+It also checks the single clause of a call without a write window.
+This leaves the full caller simulation open.
+
+| Windows rules v2 package | Bodies matched | Questions matched | Additional questions |
+| --- | ---: | ---: | ---: |
+| Gate | 4/4 | 8/8 | 2 |
+| Files | 3/3 | 16/16 | 11 |
+| Echo | 16/16 | 233/233 | 74 |
+| Crypto | 4/4 | 43/43 | 26 |
+| TLS | 5/5 | 119/119 | 86 |
+| All fifteen releases including the console packages | 74/74 | 847/847 | 199 |
+
+The full comparison preserved every previously matched ID. The new
+bodies are Gate's `draw`, Files' `files` and `main`, Echo's `send_all`
+plus the two settings readers, three Crypto bodies, four TLS bodies, four counter bodies and the
+three task bodies.
+Every supported body matches Ukehi's complete
+ordered list. Both modes matched all 213 bodies and 3,788 questions
+from the seven acceptance fixtures, SHA-2 and pinned library Norito.
+The static verdict is independent. All five rules v2 packages still
+fail the ordinary package check.
+
+[The range extension](HostQuestionRange.lean) emits two bounds questions
+in order, then allocates the checked versions. It admits a shared byte
+range only with the lower bound's unsigned range fact, the ordered pair
+and the end bound on that version of the buffer. The slice term uses the
+signed difference in `Makoto.V2.list_slice`. The proof connects valid
+incoming questions to both comparisons and the stored facts to the bytes
+and exact length.
+
+[The transition](HostQuestionRangeStep.lean) starts from a related,
+typed state and valid obligations. For a whole local and nonmoving
+operands it excludes named faults and installs both endpoint versions
+on success. [The loan proof](HostQuestionRangeUse.lean) requires a
+live byte array and a declared slice parameter. It derives the exact
+slice, length, checked view and argument read from the resulting
+state. It does not prove reachability of the input state or handle
+moving endpoints.
+
+[Fixed-size writes](HostQuestionFixed.lean) check the status range,
+write window and success implication. The private Core projection
+carries the input tuple. The generator reserves distinct slots after
+the program's specification table and prints the six recognized host
+symbols only in the optional mode. The two counted inputs in the
+Windows package retain both the prefix and its count. A projection in
+a renamed intrinsic module or a variable-length output is outside
+this fragment.
+
+[The proof](HostQuestionFixedFacts.lean) derives all six hypotheses
+for an admitted reply with matching arguments, buffers and status,
+assuming the reserved symbol denotes the corresponding host observation.
+A negative status imposes no equality with that symbol. The comparison
+does not establish the provider implementation or a property of the
+cryptographic algorithms.
+
+[Ordered counters](PairQuestions.lean) use the recognized refined
+record and counter contracts after both previous walks refuse. The
+constructor, exclusive counter update, forwarding closure and test
+each use their decoded sites. The two field assignments ask for the
+invariant under the new value equation, before assuming it. The
+printer numbers refinements separately from ordinary postconditions.
+[The proof](PairQuestionFacts.lean) relates the emitted clauses to
+the callee's two mathematical minima and the test assertions to the
+independent specification reader, given the represented values.
+
+```sh
+LEAN_PATH=/tmp/s1-window-questions/lean lean -s131072 -M6800 -DwarningAsError=true \
+  --run "$audit/PairQuestionProbe.lean" /tmp/s1-releases/inputs/echo.json
+```
+
+[Task and lock calls](ThreadQuestions.lean) project runtime handles to
+unit and check the signatures, effects, operands and slot transfers.
+The lock site introduces separate incoming and outgoing counter values.
+The incoming invariant is a question. The outgoing invariant comes
+from the callback contract. [The proof](ThreadQuestionFacts.lean)
+links the question to the acquired value, checks the lock frame and
+accounts for the consumed captures and fresh task result. This leaves
+the implementation of the contract, runtime ownership and arbitrary
+interleavings open.
+
+```sh
+LEAN_PATH=/tmp/s1-window-questions/lean lean -s131072 -M6800 -DwarningAsError=true \
+  --run "$audit/ThreadQuestionProbe.lean" /tmp/s1-releases/inputs/echo.json
+```
+
+[Constructor calls](ThreadConstructorFacts.lean) execute the decoded
+counter constructor and install its actual result under both fresh
+names. Given a typed valuation and valid prior facts below the fresh
+index, the new facts hold exactly when the returned value satisfies
+the refinement and every interpreted result clause. The shape check
+alone does not establish this. [The controls](ThreadConstructorCases.lean)
+include a reversed pair, a wrong postcondition and six malformed calls.
+
+```sh
+export LEAN_PATH=/tmp/s1-window-questions/lean
+inputs=/tmp/s1-releases/inputs
+lean -j1 -s131072 -M6800 -DwarningAsError=true --run "$audit/HostQuestionProbe.lean" \
+  --status "$inputs/gate.json" "$inputs/files.json" "$inputs/echo.json" \
+  "$inputs/crypto.json" "$inputs/tls.json"
+lean -j1 -s131072 -M6800 -DwarningAsError=true --run "$audit/HostQuestionRangeProbe.lean" \
+  "$inputs/tls.json" "$inputs/echo.json" "$inputs/crypto.json"
+lean -j1 -s131072 -M6800 -DwarningAsError=true --run "$audit/ThreadConstructorProbe.lean" \
+  "$inputs/echo.json"
+```
+
+The status probe checks 36 declarations, 22 without a write window,
+and rejects 66 changes. The range probe uses synthetic typed stores
+at all 18 actual sites. It checks 52 loans and 364 refusals. Both
+isolated Echo calls produced four facts each. The four altered
+constructor verdicts failed.
+
+The theorem audit checked 1,232 declarations. [The controls](HostQuestionChecks.lean)
+cover four endpoint forms and 18 refusals. The released input probe
+rejected 17 changed declarations and two missing caller effects.
+Both settings readers refused eleven edits each, including stale
+versions, missing checks, swapped endpoints and a mutable loan.
+All three fixed-size operations refused ten changed clauses and
+six changed projections each. The transfer checks rejected three
+print edits. The counter probe checks 23 ordered questions and
+refuses 13 body edits and three uses of an incomplete contract.
+The task probe checks 20 questions from `serve_connection`, one
+from `main` and a closure with an empty list. It refuses three missing
+effects, six changed signatures and four altered transfers.
+
+## Scalar host replies and continuations
+
+For a generated call with no output buffer, [the step proof](HostScalarStep.lean)
+assumes a related caller store, a successful operand and signature check,
+and a completed step. [Input correspondence](HostScalarInputs.lean)
+supplies the transfer count for Write and Send from the actual operands.
+The status and the new version of the destination consume two names.
+The resulting valuation agrees at every old name and models the generated
+successor. With one symbolic slot per declared local, the proof also
+identifies the term installed at the destination.
+
+[The continuation theorem](HostScalarWP.lean) gives both directions
+for arbitrary saved callers and every admitted response from the
+checked host transition. It requires a typed machine state, successful
+preparation and the symbolic statement. It leaves reachability,
+preparation from a static invariant and external completion open.
+
+Use a fresh host comparison directory from the Windows release run.
+
+```sh
+mkdir /tmp/s1-scalar-probe
+export LEAN_PATH=/tmp/s1-scalar-probe:/tmp/s1-task/lean
+lean -j1 -s131072 -M6800 -DwarningAsError=true \
+  -o /tmp/s1-scalar-probe/HostLiveInputs.olean "$audit/HostLiveInputs.lean"
+inputs=/tmp/s1-task/inputs
+lean -j1 -s131072 -M6800 -DwarningAsError=true --run "$audit/HostScalarProbe.lean" \
+  "$inputs/files.json" "$inputs/echo.json" "$inputs/tls.json"
+```
+
+The probe uses the decoded statements with synthetic typed stores.
+All 36 scalar sites matched. Six use transfer counts and four take
+checked ranges. The probe checks the generated status, version, facts
+and destination, and the concrete return of an admitted negative status.
+It rejects altered declarations, destinations, effects, out-of-range
+replies, extra bytes and missing range evidence.
+
+## Completed host calls with writable buffers
+
+Use the same Lean directory and inputs as in [the scalar
+probe](#scalar-host-replies-and-continuations) after compiling the
+host comparison with the current sources.
+
+```sh
+for test in HostBufferProbe HostFixedModelProbe
+do
+  lean -j1 -s131072 -M6800 -DwarningAsError=true --run "$audit/$test.lean" \
+    "$inputs/gate.json" "$inputs/files.json" "$inputs/echo.json" \
+    "$inputs/tls.json" "$inputs/crypto.json"
+done
+```
+
+[The combined rule](HostSymbolicWP.lean) derives its cases from the
+actual statement and successful preparation. For any admitted reply,
+the successor models the returned store and agrees with the prior
+valuation below the fresh names. [A write](HostBufferStep.lean)
+uses five names and preserves the buffer length. With one symbolic
+slot per local, the destination and buffer terms denote the returned
+status and the complete updated bytes. The continuation equivalence
+holds with an arbitrary stack of saved callers.
+
+[Fixed lengths](HostFixedStep.lean) require the reserved observation
+slots to agree with the chosen provider. [The model
+construction](HostFixedFollows.lean) extends an interpretation after
+the last specification declaration. It preserves both truth and
+value equations under the table dependency check. This proves
+consistency for each supplied observation function. It leaves the
+implementation of that function outside the proof.
+
+The buffer probe uses synthetic stores for the decoded statements.
+It tries two replies per site for 13 whole buffers, four offsets,
+one counted write and three fixed outputs. There was no stat window
+in this corpus. It rejected 414 edits to contracts, arguments,
+tickets, stores and replies. All five tables passed the model check,
+and 70 out-of-table references failed, including unreachable ones.
+
+## Selected bodies in the original Core
+
+Use the full Windows `real_goals.sh` comparison with `--host-questions`
+and `--declarations`. Keep the Core, Ukehi transcript and Lean observation
+side by side. Use a trusted `data_package.sh` build from the same sources.
+
+```sh
+sh "$audit/host_call_audit.sh" subset --work /tmp/s1-subsets \
+  --checked /tmp/s1-countdown --inputs /tmp/s1-task/inputs \
+  --reviewed "$REVIEWED" --provider "$PROVIDER"
+sh formal/native/s1_goals/test.sh
+```
+
+[The selection check](DataSubsetCheck.lean) keeps the chosen functions
+at their original indices. It hides each other executable body and its
+intrinsic tag, leaving existing declarations intact. The smaller program
+must pass the ordinary static and dependency checks. The slice bound and
+each complete ordered obligation list must agree with the original.
+[Layout preservation](DataSpecExtend.lean) transports the contracts.
+[The execution theorem](DataSubsetProof.lean) then transfers success to
+the unmodified program for all admissible inputs satisfying preconditions
+and all streams, given sufficient depth, steps and fuel. It assumes valid
+goals for the selected functions. Unselected bodies need no validity proof.
+
+[The certificate rule](DataSubsetCert.lean) takes a sound row checker.
+It checks every generated obligation, rejects an empty selection and
+requires each named slot to hold a terminating body. Its conclusion
+includes a unique decoded program, existence of a meaning and correctness
+for every interpretation following the specifications. The [scalar
+checker](DataSubsetScalar.lean) proves the arithmetic assertion, reflected
+byte comparisons and all branches of the signed credential length check.
+It checks the complete syntax of individual rows. Enumeration comes from
+the original generator. The executable evaluates the acceptance test on
+the release bytes outside the kernel.
+
+[The driver](../../../native/s1_goals/src/subset.mkt) checks each reviewed archive against the
+transcripts and saves the selected slots and ordered obligation IDs in
+`subsets.json`. Shrinking the selection is an untrusted search. Reinstating
+any one omitted body fails, which does not establish maximality. The empty
+Crypto selection contributes no coverage.
+
+| Rules v2 program | Selected body indices | Release questions | Scalar checker |
+| --- | --- | ---: | ---: |
+| Gate | 7, 8 | 2 | 2 |
+| Files | 5 | 1 | 1 |
+| Echo | 6, 11, 12, 17, 19, 20 | 115 | 0 |
+| Crypto | none | 0 | 0 |
+| TLS | 5 | 13 | 13 |
+
+The [combined Echo check](#six-echo-functions-in-one-program) now
+discharges the entire Echo selection alongside the scalar checker
+for Gate, Files and TLS.
+
+## Static preparation of Windows host calls
+
+Use a trusted Windows `real_goals.sh` comparison with `--host-questions`
+and `--declarations` from the same sources. The [driver](host_call_audit.sh)
+checks the five reviewed archives, reruns the transcript comparisons,
+and checks each imported source before reusing its compiled dependency.
+
+```sh
+sh "$audit/host_call_audit.sh" host-static --work /tmp/s1-host-static \
+  --questions /tmp/s1-task --reviewed "$REVIEWED" --provider "$PROVIDER"
+```
+
+[The frame](HostStaticSite.lean) tracks the active declaration, read-only
+views, machine shape, static model and types of outstanding index tickets.
+Initial stores have no tickets. [Ordinary statements](HostTicketTypes.lean)
+maintain the index type. A typed store on its own can contain an extra
+stale ticket. [The destination proof](HostTicketClear.lean) excludes such
+tickets at signed status and byte output slots. [A reply](HostStaticWrite.lean)
+updates the initialization and ownership facts and preserves all index
+checks, including when bytes change.
+
+[The static rule](HostStaticSequence.lean) handles arbitrary sequences
+of accepted local instructions and host calls as a prefix of the actual
+driver. It permits named language faults such as overflow during a cast.
+[The symbolic rule](HostStaticWP.lean) gives a continuation equivalence
+at a single host call and a sufficient continuation for any host-only
+prefix. It needs a related symbolic state, a generated block and a
+meaning agreeing with the selected observations. Both proofs allow
+saved callers and an arbitrary suffix.
+
+The [Gate setup](HostRandomModel.lean) derives its first store from the
+parameterless initialization and a repeated byte. All other site probes
+use typed test stores. The four ranged TLS statements use their actual
+preceding casts and range checks. The combined probe repeats each call
+twice under the declared shared views. Marking any status or buffer
+as shared must fail both static and dynamic checks.
+
+## Static safety from function entry
+
+Repeat [the static host run](#static-preparation-of-windows-host-calls)
+in a fresh work directory. [The function checker](HostStaticFlow.lean)
+starts at the declared parameters. It checks ordinary instructions,
+assignments through exclusive parameters, host calls, branches, loops,
+loop exits and returns. Direct calls to other bodies remain outside
+this pass. Only the checked entry has to pass.
+
+[The driver proof](HostFlowBytes.lean) applies to every admissible
+argument list, positive depth, budget, input stream, observation
+function and admitted reply tape. All reached states satisfy the
+invariant. A successful run gives the ordinary control replay, final
+type and ownership checks and a valid history. A rejection identifies
+the reached site, the tick count and the cause. Above the initial
+control rank, the step budget is the only possible limit. This safety
+result still permits named language faults. It does not establish
+contract satisfaction, termination or availability of a host reply.
+
+The single-frame [coverage check](HostStaticFlowProbe.lean) accepts
+11 of the 32 rules v2 bodies. Only two of those functions contain
+host statements. Both tests start directly at the original function.
+Neither needs an edited program, a live network or a real signing key.
+
+* [Echo](HostFlowSend.lean) executes nine send loops with 17 replies,
+  including short writes, zero progress and errors. It checks the
+  final caller-owned progress record and every recorded send. A
+  maximal initial attempts count reaches overflow at site 7, tick 9.
+* [Crypto](HostFlowInvoke.lean) executes 24 calls with two synthetic
+  observations. It checks the exact request, output and untouched tail,
+  the next tape element, effects, return and limits. These observations
+  test conformance to the host interface only.
+
+## Safety across calls
+
+The [selection check](HostFlowSelection.lean) takes a list of function
+indices from one decoded program. [The entry theorem](HostFlowBytes.lean)
+applies to every member. Each ordinary call must point to a checked
+member. The list may contain cycles. Search for the list is outside
+the proof.
+
+[Call entry](HostStackCall.lean) checks value arguments, constants and
+shared views. It checks that the caller can accept every allowed result
+at its destination. [Return](HostStackReturn.lean) resumes that caller
+with its tickets and the retirement records from the child.
+[Control transfer](HostStackTransfer.lean) keeps the raw and data stacks
+in step. A depth rejection is possible only at a fetched direct call to
+a member of the selection, with no space for the next frame. In the
+single-frame case there is no such target.
+
+Run [the static host audit](#static-preparation-of-windows-host-calls)
+in a new directory. At `ce7ce78c` the [closed selections](HostStackProbe.lean)
+covered 19 of 32 service bodies, 10 of 57 host sites, 27 ordinary calls
+and two console sites. The current probe checks the exact caller and callee at
+each site and tries every excluded body individually.
+
+* [Gate and Files](HostStackInvoke.lean) run seven depth-two cases.
+  At depth one the five paths that need another frame stop at the call.
+  The other two return before the call. These runs check the original
+  suspended and resumed stores and the precise limits.
+* [Gate main](HostConsoleGate.lean) uses three synthetic Random streams.
+  Each run returns zero. The two reached console operations project
+  `nonzero` followed by LF. The model does not assert physical delivery,
+  sink capacity or absence of I/O failures.
+
+## Exclusive loans, console bytes and stack depth
+
+Repeat the [static check](#static-preparation-of-windows-host-calls)
+with `--jobs 4` in a new directory after replaying the Windows host
+questions. Rebuild dependencies after a change to the call machine.
+[The stack proof](HostFlowState.lean) records the original argument
+sizes, the types of the saved tickets and the outstanding loans in
+each caller. On a successful return [the restoration theorem](HostFlowDrive.lean)
+recovers the entry length of every exclusive slice. This allows its
+contents to change. [The loan rule](DataCallPlaces.lean) can also
+pass a byte array constant to a shared slice without creating a
+write-back location. The ordinary rules keep the flag disabled.
+
+[The console rule](HostConsoleRule.lean) checks the declaration,
+I/O effect and shared view before projecting bytes. The event uses
+the actual values read from that view, including its range bounds.
+[The console probes](HostConsoleReadyProbe.lean) exercise 23 events
+across the five programs, including all ten byte views and five ranges.
+Physical output and provider behavior remain outside the model.
+
+The [closed selections](HostStackProbe.lean) now cover 29 of 32
+functions, 51 of 57 host sites, 48 direct calls between program
+bodies and 21 console sites. Gate, Files, TLS and Crypto are complete
+for this check. Echo contributes 13 of 16 bodies.
+[The loan probe](HostLoanInvoke.lean) checks the returned bytes after
+two Echo shifts and the restoration of three 4,096-byte credentials
+through nested TLS calls using synthetic replies.
+
+[The depth theorem](HostFlowCeiling.lean) applies at every depth at
+least as large as the checked bound. With driver fuel above the
+initial rank, a limit requires an exhausted step budget. Named faults
+remain possible. [The scan](HostDepthSelectionProbe.lean) proves
+sufficient depths of one, two, three and four frames for 11, 11, 5
+and 2 entries respectively. The two deepest entries are TLS and Crypto
+main. A smaller scan can fail even if a particular input takes a
+shorter path. The scan rejects a recursive Gate variant accepted by
+the local checks.
+
+## From local contract checks to execution
+
+Repeat the [static host check](#static-preparation-of-windows-host-calls)
+after a fresh Windows question replay. [The local rule](HostFlowDuties.lean)
+uses the selection invariant and the actual next instruction. It asks
+for an invariant at entry and a proof for every admitted reply at each
+step. The invariant cannot depend on the tape. A named fault needs to
+be ruled out. A running transition must preserve the invariant and
+a returning transition must establish the postcondition.
+
+[The selection theorem](HostFlowContracts.lean) handles all positive
+depths for safety. For required termination, give a depth scan and
+a uniform tick bound `t` for each entry, argument list, input stream,
+observation and initial world. The bound must work for all reply tapes
+and all larger control budgets. The proof derives sufficient driver
+fuel `10*t + 4`. The package theorem additionally requires coverage
+of every executable body, including uncalled ones. Its specification
+still needs a connection to the released source clauses.
+
+[The wrapper rule](HostFlowWrapper.lean) discharges both policies for
+one checked host call followed by a copy of its status as the return
+value. It recovers the exact request, permitted reply, store update,
+signed result, effects and buffer frame. The two instructions need
+one frame and two ticks. The generic driver bound is 24 and need
+not be minimal.
+
+[The Crypto application](HostFlowPrefix.lean) reads the precondition
+and four postconditions of `sign_prefix` from the decoded function.
+The result holds for all four legal input slices, even for messages
+shorter than the required three bytes. It quantifies over all input
+streams, observation functions, worlds and admitted replies. It says
+nothing about how the provider computes a signature. The
+[probe](HostWrapperProbe.lean) rejects 13 changes to the wrapper or
+callee and nine to declarations or clauses.
+
+## Echo worker handles
+
+After the Windows comparison with host questions, run
+`sh "$audit/host_call_audit.sh" echo-transfer --jobs 4 --work /tmp/s1-workers --questions /tmp/s1-task --reviewed "$REVIEWED" --provider "$PROVIDER"`.
+The replay rechecks the Core bytes, the ordered questions and their
+identities in the reviewed release after running the probes.
+
+* [Allocation](EchoAllocationSwitch.lean) evaluates the moves and
+  optional bindings at sites 12–24 from a zero Stats record, free
+  temporaries and supplied constructor handles. Refusing the second
+  allocation drops the first handle.
+* [Spawn](EchoSpawn.lean) starts with the live mutex and counter,
+  a socket, a limit and a matching registry. It runs both clones and
+  moves, preserving the parent's handles. The scheduler grants only
+  the parent a fresh worker right on success. Both possible control
+  choices [resume at site 55](EchoSpawnStart.lean).
+* [Dispatch](EchoDetach.lean) moves the optional task through the
+  two switches. Failure leaves an allocation error and the incoming
+  permissions. Success restores the original local frame and rights.
+  [Detaching](HostDetach.lean) leaves the worker in the pool, removing
+  its exclusive right from every live stack. The local calculation
+  projects the caller through these instructions. The scheduler step
+  in the theorem is the spawn.
+* [The closure](EchoClosure.lean) copies two scalars and moves both
+  handles from slot 14's activation to the service at function 7.
+  The first control transition needs at least one tick and two frames.
+  [Every returning path](EchoFixedBytes.lean) through the checked
+  activation releases exactly the two protected slots. The path
+  relation resumes nested calls at their saved continuations.
+  It does not require their termination.
+
+These are local projections. They do not establish that an arbitrary
+main run reaches the assumed states, that the entire service executes
+on the data machine or that the deployed scheduler refines the model.
+They leave the closed stack selection at 29 of 32 functions.
+
+## Repeated Echo launches
+
+Run the [worker audit](#echo-worker-handles) in a new directory.
+[The iteration theorem](EchoTransfer.lean) applies to any finite
+sequence of visits with signed 64-bit sockets and worker identifiers
+absent from the caller's existing permissions. The setup proof starts
+with a zero Stats argument, free temporaries and supplied cell
+identities. After two granted allocations, supplying the scalar
+loop inputs and incoming rights gives the required ready state.
+
+Each projected visit clones the handles, consumes the reply through
+both switches and returns the parent permissions unchanged. The
+ordered output contains one worker per grant. Each worker passes its
+captured handles into the service. Any returning service path drops
+each of them once. On the parent side only the new socket and the
+allocation error scratch slot may differ before the final two drops.
+
+[The probe](EchoTransferProbe.lean) runs eight visits including
+consecutive refusals. It also tests collisions with prior worker
+rights, unavailable temporaries, a missing permission and a socket
+outside the input range. Scalar work between visits, freshness across
+the entire pool and the choice of scheduler outcomes are separate
+from this iteration proof.
+
+## From host questions to a returned status
+
+Run the host static audit on the Windows question output in a fresh
+directory. [The implication](HostFlowGoals.lean) starts with the
+canonical bytes and a successful one-slot selection. The code must
+call a supported host operation and return a copy of the destination.
+The checker regenerates the same ordered list as HostQuestions.goals.
+For any meaning that interprets host symbols by the supplied observations,
+validity of that list implies execution satisfies the original contract.
+
+The proof takes typed admissible arguments satisfying the entry clauses,
+including the slice bounds. It relates the post-call symbolic store and
+the saved arguments to the actual exclusive outputs, old values and
+returned status. It covers every world and reply tape at positive depth.
+Safety allows budget exhaustion. Totality requires two steps and at
+least 24 units of driver fuel. Arbitrary base meanings extend to every
+observation, so a proof for all meanings needs no choice of host symbols.
+
+[The window checker](HostWindowRows.lean) separately proves eight rules
+for arbitrary layouts. It checks every required premise by membership,
+then matches the whole conclusion. On the reviewed Crypto program the
+rules establish four index checks and four return clauses at slot 7.
+[The probe](HostWindowProbe.lean) changes the bytes, layouts, premises,
+conclusions and decoded contract clauses. This proves the wrapper against
+the modeled operation. The operation's implementation and caller
+correctness remain separate proof obligations.
+
+## Six Echo functions in one program
+
+Repeat the Echo row audit with the reviewed Echo archive, its complete
+claims and a clean proof directory. The [driver](../../../native/s1_echo_rows/) checks
+233 release statements, regenerates candidate syntax and calls the
+[combined checker](EchoSelection.lean). Passing this byte check implies
+a unique program, a model of its definitions, validity of all 115
+selected obligations and correctness under every such model. It uses
+the ordinary program with the original calls and function indices.
+
+| Slot | Body | Questions | Proof |
+| ---: | --- | ---: | --- |
+| 6 | shift | 27 | [Semantic rows](EchoSelectedRows.lean) |
+| 11 | parses_ports | 1 | [Literal port calls](EchoPortAssertions.lean) |
+| 12 | two shifts | 9 | [Quantified byte transfers](EchoPair.lean) |
+| 17 | parse_port | 40 | [Parser and decimal interpretation](EchoRowBridge.lean) |
+| 19 | port_boundaries | 5 | [Literal port calls](EchoPortAssertions.lean) |
+| 20 | frame | 33 | [Semantic rows](EchoSelectedRows.lean) |
+
+The shift and frame tables use the same interpretation proof as the
+parser, with byte replacement and disequality included. The port rules
+use both result copies, the option type and the complete postcondition.
+The shift caller instantiates a quantified read at each retained index
+and uses the returned slice length and copy facts for array bounds.
+The second shift uses the first assertion as a hypothesis.
+
+[The joint probe](EchoSubsetProbe.lean) rejects an unclosed call,
+two changed offsets with the same question count, nine false claims
+and 27 missing premises. Separate probes exercise [the frame delimiter](EchoFrameProbe.lean),
+[shift offsets](EchoShiftProbe.lean), [port boundaries](EchoPortAssertionsProbe.lean)
+and [parser rows](EchoRowProbe.lean). The evaluator runs the concrete
+byte decision. Lean checks the implication for any successful decision.
+The remaining ten Echo bodies include the worker and host control flow.
+
+## Sequences of host calls
+
+Rerun the Windows host static audit in a fresh directory. The
+[sequence theorem](HostFlowSequence.lean) accepts a nonempty sequence
+of marked direct host calls and a return that copies the last status.
+It checks the static selection, the depth scan and the unprojected
+generator path. The [suffix proof](HostFlowGoals.lean) initializes the
+preconditions once, keeps each entry value below the fresh variable
+limit and advances the symbolic state on every admitted reply. It
+retains the final values of all exclusive parameters.
+
+For any admissible arguments meeting the preconditions, validity
+of all ordered questions implies the decoded postconditions for
+every admitted tape at positive depth. Safety permits exhausted
+budgets. For totality a body of length n including the return
+requires n steps and 10n + 4 fuel. The result includes the exact
+tick count. The byte checker can supply validity from the window
+rules for every interpretation.
+
+[The probe](HostSequenceProbe.lean) first checks the eight original
+Crypto rows. It then constructs four longer test programs keeping
+only the status range clause. Each final call receives a different
+status from earlier calls. The probe checks the result, body length,
+buffer, ticks, exhaustion points, stale result aliases, wrong
+instructions and a false clause. These test programs do not increase
+the number of released bodies covered. Branches, loops and ordinary
+calls need more than this straight-line rule.
+
+## Typed Echo entries
+
+Rerun the same Echo row audit after the full Windows claim check.
+[The combined theorem](EchoTyped.lean) takes a successful byte
+decision and supplies the preconditions, model and row proofs for
+the same six functions. The execution results hold for every input
+stream, with sufficient depth, steps and driver fuel. Input byte
+sequences have length below 2^64. The concrete byte decision runs in
+the evaluator.
+
+* [The parser](EchoPortLiteral.lean) returns the computed decimal
+  port for one to five digits representing 1 through 65535, and
+  no port otherwise.
+* [The frame reader](EchoFrameTyped.lean) preserves the input. It
+  returns the position just after the first LF within the limit. If
+  none occurs there, it returns the maximum unsigned word when the
+  limit has been reached and zero otherwise.
+* [The shift](EchoShiftTyped.lean) takes offsets k ≤ used ≤ length.
+  The returned buffer has the same length and contains the old
+  bytes from k through used − 1 as its prefix. No conclusion is
+  drawn about later bytes.
+* [The three example callers](EchoTestEntries.lean) return Unit with
+  no arguments and reject extra arguments at positive depth. The
+  check uses their indices, modules, test flags and signatures.
+
+[The combined probe](EchoTypedProbe.lean) executes framing and shifting
+on two complete lines followed by an unfinished tail. Seven port cases
+include the largest allowed port and its successor. It also removes
+each selected body in turn and supplies noncanonical bytes. The
+other probes check the declarations, contracts and execution limits
+of each entry. The server loop, sockets, workers and scheduler are
+outside this six-function result.
+
+## Local instructions between host calls
+
+Repeat the two full Windows and archive comparisons before running
+the host static audit. The [local proof](HostFlowLocal.lean) uses
+the same [data lemma](DataGoalFlow.lean) for either mode of the
+termination check. It covers supported local bindings, assignments,
+drops, index checks, variant checks and ghost instructions. The
+[ordinary step](HostFlowOrdinary.lean) preserves the caller's view
+check. The symbolic state excludes named faults and supplies the
+remaining goals after each successful instruction. The static
+flow theorem independently excludes invalid execution.
+
+[Return handling](HostFlowKept.lean) takes exclusive parameter
+liveness from the checked final state, including when the operand
+moves a local. [The contract proof](HostFlowGoals.lean) uses the final
+store and the original arguments. [The local row rules](HostLocalRules.lean)
+read literal assignments, count the actual list elements and check
+option presence. They complement the eight window rules.
+
+[The mixed probe](HostLocalProbe.lean) adds an assignment, a ghost
+assertion and array and option checks between two calls in a test
+program. It checks four generated questions and tries scalar and
+array copies, a constant and a unit return. It refuses a changed
+index, wrong option tag and false assertion with the same row count,
+plus a move and a drop of a copyable value, a parameter write and
+a mutable index destination. These variations do not establish any
+additional released body.
+
+## Conditional returns and byte ranges
+
+Repeat the Windows host static audit. [Conditional entry](HostArmAction.lean)
+reads the actual Boolean operand. [Branch selection](HostArmSuffix.lean)
+carries the observed fact into the chosen arm. Both arms must return
+for the terminal rule. [The timing proof](HostFlowTiming.lean) bounds
+the final tick count by the shortest and longest paths. A single
+straight-line path still has an exact count.
+
+A [local range](HostFlowOrdinary.lean) can use nonmoving endpoints
+and a whole byte local. On success it introduces both endpoint
+versions. The checker compares literal endpoints with each other
+and with the number of actual array elements. Different status
+assignments can use different window layouts. Every accepted row
+must have a proof from one of them.
+
+[The branch probe](HostArmProbe.lean) uses a test derivative of the
+Crypto wrapper. A negative status returns immediately. Otherwise the
+function builds an array, checks its range and calls the host again.
+Each layout alone leaves a branch unproved. Swapping the endpoints or
+extending the range beyond the array is refused even though generation
+still succeeds and the question count stays at four.
+
+## Branches that resume their caller
+
+The Windows host static audit also checks [nested branches](HostJoinProbe.lean)
+that finish with a shared host call and return. The [pending block](HostPending.lean)
+records the obligations required when control falls through. The outermost
+block cannot fall through. [Each step](HostPendingHead.lean) preserves the
+incoming valuation on the existing variables. At a branch the [observed
+test](HostArmJoin.lean) selects the matching symbolic state for the join.
+
+When an empty block [resumes its parent](HostFlowResume.lean), the driver
+consumes fuel without spending a statement tick. A return discards the
+saved continuations. Timing counts the caller's remaining work exactly
+on paths that reach it. The probe makes one branch enter a nested
+conditional with empty arms and the other check an array range. Both
+paths must report the second host result. The test rejects a reference
+to the earlier result, two false ranges and a dropped return.
+
+## Switching on a host result
+
+The [actual selected case](HostSwitchAction.lean) determines the
+pattern test and any payload bindings in the [symbolic proof](HostSwitchJoin.lean).
+The [timing rule](HostCaseTiming.lean) includes the saved caller
+only for arms that finish normally. The [option probe](HostSwitchProbe.lean)
+returns a bound payload on one path. The other continues to a second
+call. It checks both paths, insufficient ticks and fuel, an invalid
+binding, a missing arm and two false byte ranges.
+
+The [Echo guard checker](HostGuardRows.lean) also runs on the released
+program. It proves the cast and both slice bounds in each caller from
+the two short-circuit tests and the unchanged length of the host buffer.
+The fourth row in slot 9 widens a port number. The checker matches
+the actual terms at their assigned versions. [Removing any necessary
+hypothesis](HostGuardProbe.lean) makes the corresponding check fail.
+This establishes the seven rows independently of execution of the
+call to the local parser.
+
+## Borrowing a range for an ordinary callee
+
+The Windows host static audit now separates [ordinary direct calls](HostBorrow.lean)
+from marked operations. The closed sequence checker still refuses them.
+A [single step](HostFlowSequence.lean) can expose the exact callee, saved
+continuation, loan and pending symbolic questions. The [call rule](HostLoanJoin.lean)
+computes the callee's precondition from the checked slice and uses its
+postcondition when control returns.
+
+The [leaf proof](HostLeafLogic.lean) runs the ordinary logic in the
+active frame. [Entry](HostDirectStep.lean) suspends the caller with
+one immutable slice. [Child steps](HostLeafRun.lean) preserve the world
+and restore the caller's frame on return.
+
+[The execution probe](HostLoanProbe.lean) runs the two released Echo
+environment readers using simulated replies. It checks the requested
+names, initial output, borrowed parser input, optional result, read count
+and fallback values. Tests include successful parses, rejected strings,
+early defaults, one-short steps, fuel, depth and invalid host replies.
+
+## Total execution of the Echo readers
+
+[The reader audit](host_call_audit.sh) checks the same Echo Core from the
+Windows statement and host audits. It rebuilds the released definitions
+and all 40 parser row proofs against the same data semantics as the
+host caller. [One byte check](HostPortRows.lean) establishes the two
+static caller selections, three plus four caller rows, and the shared
+parser's declaration and obligations. The parser uses the two original
+specification equations. [Extending the meaning](HostPortRun.lean) at
+the reserved host slots leaves both equations intact.
+
+[The caller proof](HostBorrowFlow.lean) suspends the remaining work while
+the ordinary parser has the borrowed range. It applies the parser's
+postcondition on return. The two [nullary entries](HostPortTyped.lean)
+need no incoming arguments or preconditions. On a successful run their
+values meet the declared integer ranges. At positive depth with an
+arbitrary budget the only permitted rejection is a limit.
+
+For total execution, [the leaf bound](HostLeafBound.lean) is independent
+of the caller clock and suspended frames. A [finite cover](HostByteBound.lean)
+of bounded byte slices gives [one bound](HostUniformBytes.lean) for all
+eligible parser inputs. [Caller timing](HostTimedChecks.lean) reserves
+that much for each statement still on the longest path. A call can
+return unused steps. [The final theorem](HostPortTotal.lean) proves the
+existence of a step budget S for each reader, interpretation and
+observation function. With depth at least two, at least S steps and at
+least 10 × S + 4 fuel, every admitted reply tape returns a U16 for
+`listen_port` or a U64 for `connection_limit`. The bound is existential.
+
+The original callers have no explicit postconditions. Which number a
+particular environment value selects is tested by [the execution
+probe](HostLoanProbe.lean). The theorem establishes termination,
+runtime correctness and the return type. Thread scheduling, general
+user calls and the other Echo bodies require separate proofs.
+
+## Total execution of the Echo sender
+
+[The loop rule](HostLoopJoin.lean) connects actual entry, guard and
+back edges to the invariant and generated questions. The [ranked
+case](HostLoopRank.lean) checks the difference of two lifted usize
+locals. Charging the nonnegative old value plus one also covers a
+last decrease to a negative value. Each normal back edge reduces
+the remaining allowance. A failed send can return immediately.
+
+[The control invariant](HostLoopLive.lean) records the questions and
+time reserved for each saved block. [The clock](HostLoopTiming.lean)
+counts loop entry and every guard attempt, including the final one.
+[The implication](HostLoopContracts.lean) covers both limited runs and
+total execution under sufficient steps and fuel. This rule applies to
+the checked shapes without a break or continue transfer.
+
+[The sender checker](HostSendLoop.lean) binds this rule to all 23
+generated questions. [The term checks](HostSendTerms.lean) and
+[their proofs](HostSendProof.lean) use the actual progress record,
+host status, array length and facts at each version. Four invariant
+entry and four preservation checks, one termination condition,
+four overflow conditions and five postconditions at each exit are
+required. The theorem assumes admissible inputs meeting the two
+preconditions and extends the interpretation for host observations.
+It covers all admitted replies in the host semantics at depth one or
+greater. Its conservative step bound is 16 × (2^64 + 1) + 4 natural
+number ticks. This exceeds a 64-bit counter. Operational tests still
+use ordinary budgets and check both exits and limits. The caller and
+other tasks remain separate.
+
+## Total execution of the Files entry
+
+[The Files audit](host_call_audit.sh) reads the Core checked against the
+release and matches all eight questions from `files` and the single
+comparison in `expected`. [The row proof](HostFilesRules.lean) uses
+the actual status, byte window and preserved values. A changed read
+offset or comparison literal leaves the row counts intact and fails
+[verification](HostFilesProbe.lean).
+
+[The shared call rule](HostTimedEdges.lean) reserves time for a callee
+at each call site. [Value transfer](HostValueJoin.lean) starts with
+the operand's actual read and saved store. [The callee check](HostValueTiming.lean)
+establishes a cost of two instructions for this helper. The caller's
+bound covers every admitted reply, including paths where the helper
+is skipped.
+
+[The byte theorem](HostFilesRun.lean) handles entry 6 with no arguments
+or preconditions. At positive depth only budget limits are permitted
+as rejections. Depth two, 96 steps and 964 driver fuel suffice on
+the reviewed program. The result is an in-range U8. The caller has
+no explicit postcondition that fixes the result to a particular code.
+[The execution probe](HostFilesInvoke.lean) checks the exact value for
+all 256 supplied bytes and six bypasses with simulated host replies.
+It checks the Core file operations without opening an operating system
+file. Entry 7 and its console effects remain separate.
+
+### Total execution of the TLS credential reader
+
+After the Windows host comparison and sender audit run
+`sh "$audit/host_call_audit.sh" tls --jobs 4 --work /tmp/s1-host-tls --static /tmp/s1-host-send --questions /tmp/s1-task --reviewed "$REVIEWED" --provider "$PROVIDER"`.
+
+[The byte theorem](HostCredentialRun.lean) decodes the reviewed program
+and verifies the declaration, contract and budget of `credential`.
+For every key and output byte slice with lengths below 2^64, every
+admitted environment reply and every initial world, the returned
+slice retains its original capacity. The I64 result is either -22 or
+a nonnegative count at most that capacity. Depth two, 65 steps and
+654 driver fuel suffice. At positive depth with smaller budgets the
+only permitted rejection is a limit.
+
+[The paired argument rule](HostValuePair.lean) evaluates the status
+and capacity in order. [The branch bound](HostTreeBound.lean) reserves
+12 steps for `credential_size`. [The proof of the caller row](HostTlsRows.lean)
+uses the helper's actual postconditions and its 13 scalar questions.
+[The entry proof](HostEntryStore.lean) connects the typed store at
+return to the original loan. [The contract interpreter](HostCredentialTyped.lean)
+reads the source expression against that store.
+
+[The row controls](HostTlsProbe.lean) exercise all five required
+premises, a false claim, the wrong buffer and two same-count edits.
+[The execution controls](HostCredentialInvoke.lean) use simulated
+environment replies. They also reject altered declarations and trailing
+bytes. This result covers the reader and its helper. It leaves the
+upgrade handshake, server loop and TLS entry point open.
+
+## All three Windows Files bodies and both examples
+
+After the Windows host question comparison run
+
+```sh
+sh "$audit/host_call_audit.sh" host-static --jobs 4 --work /tmp/s1-files-static \
+  --questions /tmp/s1-task --reviewed "$REVIEWED" --provider "$PROVIDER"
+sh "$audit/host_call_audit.sh" files --jobs 4 --work /tmp/s1-files-all \
+  --static /tmp/s1-files-static --questions /tmp/s1-task \
+  --reviewed "$REVIEWED" --provider "$PROVIDER"
+```
+
+[One certificate](HostFilesRelease.lean) checks the canonical Core.
+[The function table](HostFilesCover.lean) requires exactly the three
+executable bodies below. The [source proof](HostFilesSource.lean)
+establishes the preconditions for all admissible inputs and recovers
+the decoded result clauses for every interpretation. [The package
+theorem](HostFilesWhole.lean) proves `Machine.VC.whole` with the actual
+interpreter and a uniform bound chosen before the input oracle, host
+observations, world and reply tape.
+
+| Slot | Function | Body questions | Depth | Steps | Driver fuel |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 5 | `expected` | 1 | 1 | 2 | 24 |
+| 6 | `files` | 8 | 2 | 96 | 964 |
+| 7 | `main` | 3 | 3 | 3,298 | 32,984 |
+
+The step and fuel bounds suffice for every admitted reply. They
+reserve a callee allowance at every possible statement. At any
+positive depth with smaller budgets the only permitted rejection is
+a limit. [The nested call proof](HostNestedChecks.lean) suspends the
+entry, issues host requests inside `files`, passes the actual byte to
+`expected`, and restores both callers. [Console steps](HostFlowConsole.lean)
+check projected output events. The machine does not store a transcript
+of stdout.
+
+[The comparison](HostFilesExpected.lean) returns true exactly for 37.
+[The two examples](HostFilesExamples.lean) supply the remaining four
+questions, in declaration order. The first permits true for 37 and
+the second forbids true for 7. Both are checked against actual calls.
+The two nullary functions have empty ensures lists. Their machine
+results are in-range U8 values. The specification does not determine
+individual exit codes or file-system effects.
+
+[The entry probe](HostFilesMainInvoke.lean) simulates 19 paths covering
+exit codes 0 through 5, 116 host replies and 68 console events. Separate
+controls check the signatures, three generated entry assertions, two
+examples, call targets and arguments, and a trailing byte. This replay
+does not exercise the physical Windows file system.
+
+## Two exclusive calls in Windows Crypto sign
+
+After the Windows comparison and static replay, run
+`sh "$audit/host_call_audit.sh" sign --jobs 4 --work /tmp/s1-host-sign --static /tmp/s1-files-static --questions /tmp/s1-task --reviewed "$REVIEWED" --provider "$PROVIDER"`.
+
+[The program check](HostSignRun.lean) proves the source contract and
+the precise alternatives 0 or 3 for `sign`. This is a U8 result under
+every admitted host reply. Depth two, 57 steps and 574 driver fuel
+suffice. Smaller budgets at positive depth can stop at a limit.
+[The rows](HostSignRows.lean) are the original 13 questions in the
+caller and eight in `sign_prefix`. The caller uses the same helper at
+both sites, first with a 95-byte destination and then with 97 bytes.
+
+[The loan rule](HostMutableJoin.lean) treats the two shared locals,
+constant and exclusive output as actual arguments.
+[Entry](HostMutableEnter.lean) saves the caller after reading them.
+[The host action](HostLentAction.lean) establishes the wrapper's
+postconditions and [preserves borrowed lengths](HostLentLengths.lean).
+[Return](HostLoanReturn.lean) restores the referents and writes the
+status. [The caller](HostLentChecks.lean) continues in the updated
+host world. The short destination remains unchanged. The longer
+destination keeps its last byte outside the 96-byte prefix.
+
+[The probe](HostSignInvoke.lean) checks six synthetic executions
+including both console projections on success. The proof assumes
+the declared host relation. It covers caller behavior and buffer
+handling. The host implementation and the cryptographic operation
+itself are outside this theorem.
+
+### Whole Windows Crypto program
+
+[The program checker](HostCryptoRun.lean) reads one Core and binds its
+four bodies to their generated questions. The checks include the entry
+instruction even though both walks of `main` return no questions. Its
+callee must be `vectors` in slot 5. [The table](HostCryptoCover.lean)
+rules out any unaccounted body. The program proof quantifies over every
+admissible input meeting the original preconditions and over the host
+observations and starting world. It proves the original source promises
+at return. Small budgets permit the model's limit outcome.
+
+| Slot | Body | Questions | Sufficient depth | Steps | Fuel |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 8 | `main` | 0 | 4 | 1,974 | 19,744 |
+| 5 | `vectors` | 5 | 3 | 986 | 9,864 |
+| 6 | `sign` | 13 | 2 | 57 | 574 |
+| 7 | `sign_prefix` | 8 | 1 | 2 | 24 |
+
+[The call proof](HostNestedBody.lean) retains the suspended stack across
+host events. [The loan rule](HostNestedBorrow.lean) allows `sign` to
+lend its own buffer while two callers wait. [Return](HostNestedApply.lean)
+resumes the saved continuation in the new host world. The original
+[contracts](HostSignWrapper.lean) are independent of the extra symbols
+used to give the host observations meaning.
+
+The [six examples](HostCryptoExamples.lean) supply 14 further questions.
+These check the specified and excluded outcomes, including unchanged
+output where required. They do not select the actual host reply. The
+[three private specification declarations](HostCryptoSpecs.lean) each
+project their first input and inherit its byte range. Together these
+give 26 + 14 + 3 = 43 checked questions. The proof assumes admitted host
+behavior and does not verify any cryptographic implementation.
+
+### Files and Crypto with allocation
+
+[The common transfer](HostSourceReserve.lean) uses the finite step
+budget to bound fresh names. It applies the existing allocator extension
+at the driver's fuel threshold. Every ordinary body must be separate
+from the allocator declarations. [Files](HostFilesReserve.lean) and
+[Crypto](HostCryptoReserve.lean) both derive this fact from the checked
+body table. The byte theorems establish `HostReserve.VC.Package.AllGoals`
+and `Correct` for every initial cursor, preserving the source promises.
+These two programs do not exercise arbitrary allocating user code or
+task interleavings.
+
+## Whole Windows TLS program
+
+[The release proof](HostTlsRelease.lean) checks the ordered questions
+of the five decoded functions and [all ten examples](HostTlsExamples.lean).
+[The body table](HostTlsCover.lean) requires the declared signatures and
+contracts, the TLS entry and no additional bodies. The [whole-program
+theorem](HostTlsWhole.lean) checks the source preconditions and promises
+under every interpretation and every admitted host observation. The
+following budgets suffice for returns. They include the longest allowed
+callee at each instruction, so they can exceed the cost of a real run.
+
+| Slot | Function | Body questions | Depth | Steps | Driver fuel |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 5 | `credential_size` | 13 | 1 | 9 | 94 |
+| 6 | `credential` | 1 | 2 | 65 | 654 |
+| 7 | `upgrade` | 17 | 3 | 648 | 6,484 |
+| 8 | `serve` | 31 | 3 | 1,692 | 16,924 |
+| 9 | `main` | 37 | 4 | 243,792 | 2,437,924 |
+
+The [size proof](HostTlsSize.lean) establishes equality of the two
+symbolic walks for its branches. [Credential entry](HostReaderEnter.lean)
+keeps the caller's destination while the host writes to it. The
+[reader](HostReaderStep.lean) carries the type and length of the output
+through two local assignments and the [nested call](HostNestedPair.lean).
+A nested reader needs 17 steps. The independent entry proof for slot 6
+uses the more conservative bound of 65.
+
+The main function [passes](HostTlsJoin.lean) either the mode alone
+or two values and a shared range. [The continuation](HostSharedRoot.lean)
+covers both calls. [The allocation proof](HostTlsReserve.lean) lifts all
+five functions to the finite allocator model for any initial cursor.
+The [entry trials](HostTlsMainInvoke.lean) use synthetic replies, including
+both full call chains and an invalid port. The proofs make no claim about
+the implementation of a TLS protocol or the behavior of a peer.
+
+## Whole Windows Gate program
+
+[The byte theorem](HostGateWhole.lean) ties the ordered questions and
+all four execution proofs to the same decoded program. Slot 5 (`draw`)
+has two bounds questions. Slot 6 (`main`) has no generated questions.
+[The two finite functions](HostGateHelpers.lean) have one assertion
+and one postcondition. [Two examples](HostGateExamples.lean) account
+for the other four questions. The [table](HostGateCover.lean) admits
+divergence only for the random loop and the entry.
+
+The original [execution proof](GateEntryEvery.lean) applies at depth
+two for `draw` and three for `main`. To use it at any positive depth,
+[the simulation](HostCapacityDrive.lean) pairs runs that agree on
+live and saved frames. The reference run has a checked stack bound.
+[Matching actions](HostCapacityEffect.lean) preserve the world and
+the remaining host tape. Changing depth can cause an earlier resource
+stop at a call. [The control proof](HostCapacityControl.lean) shows
+that successful transitions at both depths agree. This transport
+requires the checked absence of heap operations and byte-input
+declarations and applies to empty postconditions. It allows any
+input oracle and does not assume eventual success of the random source.
+
+[The capacity trials](HostGateCapacityProbe.lean) supply an error
+with a nonzero byte, a successful zero and a successful 251. They
+check that the first two cannot end the loop. A never-hitting stream
+still exhausts the budget. The [allocation transfer](HostGateReserve.lean)
+retains the same distinction between finite and potentially divergent
+bodies for every allocation cursor.
+
+## Echo counter questions
+
+[The counter checker](EchoStatsRows.lean) uses the generated obligations
+in their original order. It covers two questions in the forwarding
+closure, three constructor questions, ten updates and eight checks
+in the regression body. The worker closure has an empty projected
+question list. Each nonempty row is valid under every interpretation.
+The test [changes premises, binders and source bodies](EchoStatsProbe.lean).
+These checks concern the counter logic. Interleaved worker execution
+needs separate evidence.
+
+## All Windows Echo questions
+
+[The combined certificate](EchoProgramRelease.lean) uses one canonical
+program and one interpretation of its recursive specifications. It
+supplies an interpretation and proves the result for every interpretation
+satisfying those equations. The [body inventory](EchoProgramTable.lean)
+requires the original slots and counts, including slot 14 with no rows.
+It tries the ordinary and host walks before the paired counter walk.
+
+| Generator or group | Function questions |
+| --- | ---: |
+| Six typed byte functions and tests | 115 |
+| Environment readers | 7 |
+| Ranked sender | 23 |
+| Counter record and related bodies | 23 |
+| [Worker](HostEchoServeRows.lean) and [listener](HostEchoMain.lean) | 21 |
+| Total | 189 |
+
+The two specifications contribute four obligations.
+[Fourteen declared examples](EchoDeclarations.lean) contribute 40 more,
+including before and after refinements. A negative example still needs
+valid arguments and preconditions. Its proposed outcome must fail the
+conjunction of the postconditions.
+
+The [driver](host_call_audit.sh) binds all original statement identities,
+checks the ordered transcript, rebuilds the generated proof tables and
+checks the shared imports of earlier replays. The theorem concerns
+the questions produced by the independent generator. It also retains
+the earlier execution results for the typed calls, readers and sender,
+and the launch and worker entry results on projected visits. Executing
+the listener and workers together requires a further argument.
+
+## Echo counter execution and lock resumption
+
+[The joint certificate](EchoBoundaries.lean) keeps the Echo release
+questions, [counter entry proofs](EchoStatsRun.lean), worker lock
+step and listener counter sites on one decoded program.
+
+* The constructor at 15 returns the zero pair at depth one with three
+  steps and three fuel units. The update at 16 accepts every admissible
+  triple at depth one with 24 of each. It saturates the received count
+  and clamps the sent count to the new received count. The proof checks
+  the four final claims against the actual returned store.
+* [The worker step](HostEchoLockStep.lean) starts at site 47 with live
+  word arguments in a typed store, a positive mutex handle and a valid
+  counter pair. It derives the two loans, executes the callback at 13
+  and the update at 16, publishes the exact result and resumes with both
+  handles. The callback needs depth two, 26 steps and 26 fuel units.
+* [The listener](HostEchoShutdown.lean) executes initialization and
+  sites 45 through 49. Its accepted count saturates. For histories
+  aligned on fewer than 2^64 attempts from a zero completion cell, the
+  shutdown decision after a fired poll is true exactly when no task is
+  waiting to complete. The wrap test demonstrates why the bound matters.
+
+The proof at the lock requires its input store. The counter proof
+requires non-counter actions to preserve the accepted slot between
+updates. Reaching these states from the full server and establishing
+which tasks run remain separate obligations.
+
+## Echo network call projection
+
+[The network theorem](EchoWorkerNetwork.lean) uses the worker's
+4,096-byte zero buffer and one million round limit. It checks the
+inner loop body and selected outer instructions against the decoded
+program. Its projection executes each frame and shift through the
+ordinary call engine. It executes each send through the host engine
+and gives the next send the actual returned world and reply stream.
+
+The [typed sender](HostEchoSendTyped.lean) returns at most the requested
+length, and the exclusive progress record acknowledges exactly that
+count. The [drain proof](EchoDrainSafe.lean) accounts for a short
+write before stopping. Every complete write removes a nonempty prefix.
+When another receive is possible, the live suffix has no line feed,
+has room for input and concatenates with the acknowledged prefix to
+recover the original bytes. [The receive proof](EchoReceive.lean)
+adds only the visible bytes even if the host replaces the whole suffix.
+
+[Across rounds](EchoNetwork.lean), the concatenation of prefixes
+selected by acknowledged counts is a prefix of the input. This is
+accounting in a projection over admitted responses. It establishes
+neither delivery by a remote peer nor the execution of every caller
+instruction. The per-call time bounds are independent of the limit on
+receive rounds. The lock, actual worker frames and scheduler still need
+to be connected to these calls.
+
+## Echo receive, close and interleaved counters
+
+[The service check](EchoWorkerService.lean) identifies the worker at
+slot 7 across the receiver, the loop and the closing code. It equates
+the listener and worker completion tables. The [receiver](EchoReceiveCode.lean)
+uses the original arithmetic and host instructions at sites 10 through
+19. At a ready worker frame, the nonpositive branch leaves the live
+prefix alone. The [positive branch](EchoWorkerDispatch.lean) supplies
+the exact next reply stream and window to the call projection.
+
+[The closing proof](EchoCloseRun.lean) starts with a typed store at
+site 50. It handles every admitted close result and both notification
+branches, including release of the two shared handles. With an active
+worker in the completion model, the zero-parent branch still records
+completion. The notifying branch makes the wake transition.
+
+[The counter test](EchoStatsTestRun.lean) executes the constructor and
+four real record updates. It extracts the eleven resumed caller frames
+and checks the eight generated claims there. [Local trace replay](HostLocalReplayEntry.lean)
+transports that execution to arbitrary input, world and reply stream.
+
+### What the ordering condition establishes
+
+A message split across receives can produce an update with more bytes
+acknowledged than received. [The prefix proof](EchoWorkerOrder.lean)
+tracks previously received bytes that are still available. Every merge
+that preserves each worker's order respects that bound at every prefix.
+Starting at zero, [the original callback](EchoWorkerTally.lean) therefore
+returns the global sums with each capped at the largest unsigned 64-bit
+value. [The two totals](EchoWorkerPublish.lean) are independent of how
+two such streams are merged.
+
+[The mixed trace proof](EchoWorkerMixed.lean) permits unrelated task
+steps between updates. It derives preservation for operations on other
+cells and for allocation at a distinct id. Each recorded update must
+match the capture and dispatch of the actual lock action. Matching all
+source runs to those ordered records remains open, as does reaching the
+receiver, lock and close without the respective store premises.
+
+## Echo worker entry and frame loop
+
+[Startup](EchoStartHandoff.lean) recovers the actual scalar arguments and
+both handles from the closure, installs the initial buffer and reaches the
+first receive. [Subsequent visits](EchoStartRun.lean) test the round limit
+and remaining space before starting another receive.
+
+[The inner loop](EchoInnerCheck.lean) starts at site 23 with live inputs,
+a nonnegative byte count and room for the next call. It checks sites
+24 through 46 on the same worker as the receive and close proofs.
+[Each iteration](EchoInnerLoop.lean) tests the guard, passes the live
+prefix to the frame scanner and either leaves the loop or starts a send.
+A [return invariant](HostReturnSlots.lean) preserves the caller's loan
+information and proves that returned mutable arguments have their declared
+types. [The sender proof](EchoWorkerRestore.lean) uses it to put the
+actual progress record back in slot 26. Its count agrees with the return
+value. The short path increments the total and sets the stop flag. After
+a full write, [shift](EchoWritebackCall.lean) returns the suffix and the
+loop recurs on a strictly shorter prefix.
+
+The final store carries the returned array, its live length, the exact
+number of bytes sent plus the initial count and the stop flag. It retains
+the socket, round number and received count. The proof threads each send's
+remaining replies and world to the next send. The traces use separate
+callee executions and budgets. Connecting them to a single nested machine
+run with a continuous input oracle is still open.
+
+## Echo worker from entry through close
+
+[The check](EchoTurnSite.lean) identifies one worker body and its outer
+loop in the closure, receive, inner loop, callback and closing proofs.
+It checks the two range destinations against the function declarations.
+[The outer invariant](EchoTurnReady.lean) relates the actual array and
+round count to the network projection. Tickets must refer to index
+locals. [Local trace preservation](EchoInnerPaths.lean) keeps the
+receive and close destinations available across every inner visit.
+
+[Every positive receive](EchoTurnCycle.lean) executes the request and
+counter resets, then uses the exact sends and shifts of that batch.
+The store after the inner loop has the received and acknowledged counts
+of the same record that appears in the network history. Its [lock
+request](EchoWorkerCapture.lean) borrows those words. With the cursor
+at site 47, a valid acquired cell and sufficient callback budget, [the
+update](EchoWorkerPublishStep.lean) publishes the exact result and resumes
+on the same worker frame. No readiness assumption for the two arguments
+is required.
+
+[The outer induction](EchoTurnRoute.lean) connects consecutive stores
+and reply streams. It covers exhausting the round limit, filling the
+buffer, receiving a nonpositive status and stopping after an inner
+iteration. [The close path](EchoCloseLiveRun.lean) requires the live
+socket, parent and free destinations. It works even when an unused
+temporary is stale. [The worker theorem](EchoTurnRun.lean) starts at
+the zeroed buffer, produces those live inputs at every exit, consumes
+the next close reply and proves exact counter replay for its records.
+
+This is a composition of local machine traces and separate call,
+lock and control proofs. It assumes the scheduler supplies a valid
+cell at acquisition and the old atomic word at completion. Establishing
+one continuous nested execution in the scheduler remains open.
+
+## Echo listener and worker handoff
+
+[The parent proof](EchoParentRun.lean) checks entry at slot 10,
+both configuration reads, the loopback listen call, error reporting,
+the counter constructor and both shared allocations. It uses the
+supplied allocation oracle. On success, the listener chooses the wake
+identifier from the configured limit and the scheduler's current task,
+seeds its count at zero and issues the first accept. The [round
+rule](EchoParentRound.lean) also covers later counts through the
+unsigned 64-bit ceiling.
+
+[An accept error](EchoParentBridge.lean) leaves the count unchanged.
+The host contract makes every successful socket strictly positive.
+The accept updates the count before the fork. The [spawn
+proof](EchoParentSpawn.lean) reads the socket and parent identifier
+from those very slots, checks the two cell handles, and accounts for
+both refusal and detachment. [A scheduler grant](EchoParentWorker.lean)
+gives the closure its arguments and enters the worker with the same
+two handles. The fork rule assumes the dispatch, pool and rights
+invariants and a firing step.
+
+[The joint theorem](EchoParentRoute.lean) fixes the same decoded
+program and worker for both sides. The handler on a granted child
+uses the accepted socket and parent identifier through the bounded
+receive history and close. Its host state and budgets are supplied
+when the child is scheduled. The independent reader and constructor
+executions and the model of shared allocation still need to be related
+to a single nested execution. The proof does not establish a global
+schedule or termination of an unbounded listener.
+
+## Echo workers and scheduled records
+
+[The ordered stream](EchoWorkerStream.lean) retains the live store at
+each lock and the task id assigned to the worker. The [observation
+check](EchoWorkerObserve.lean) reads the two borrowed words through
+the original instruction. It tests the selected task and compares
+the actual cell and counts with the expected record. Every worker
+stream from the fork proof passes this check. Merging streams while
+retaining each worker's order preserves the byte accounting.
+
+[The schedule proof](EchoWorkerPlan.lean) takes a live dispatch at
+each selected worker store. The continuation must work for any successful
+outcome. The proof establishes that such an outcome exists. It runs the
+decoded callback and proves the sum at each update with the two counts
+capped at the largest unsigned 64-bit value. Starting at zero, the
+schedule reaches a pool satisfying its final predicate with exactly
+the expected mutex value. Unrelated actions may occur between updates
+if they leave the cell alone.
+
+Supplying a schedule that reaches each dispatch is still required.
+The result does not impose fairness, connect separate task models
+automatically or certify arbitrary task programs.
+
+## Allocation across ordinary calls
+
+[The edge check](HostHeapStaticCheck.lean) reads a direct call and its
+two-instruction child body. Given a typed frame, a synchronized stack,
+a fresh identity and sufficient budget, [the driver](HostHeapCallDrive.lean)
+runs the call, the box operation and the return. The caller resumes
+three ticks later with its original host stream and saved frames.
+The child consumes exactly one allocation answer. The checked response
+records the new owner on success or retirement of the moved payload on
+refusal. The returned frame satisfies the caller's static postcondition,
+including ticket types and the original slice lengths.
+
+[The whole entry](HostHeapCallWhole.lean) checks the case in which
+the caller next allocates another box and returns. It starts with
+decoded Core and admissible inputs. Depth two, five steps and five
+units of interpreter fuel suffice for every allocation stream. The
+conclusion includes a successful mixed run, two oracle answers,
+control simulation and exact accounting of issued identities. The
+compiled example passes the first result into the second allocation.
+
+[The vector step](HostHeapStaticVecDrive.lean) covers a whole mutable
+vector root with a suspended stack. It returns the exact capacity,
+storage identity, Boolean and allocation stream position. It assumes
+that the input vector has a storage identity exactly when its capacity
+is positive. Static value typing alone does not establish that fact.
+The proof preserves this relation where it held before the step.
+General propagation through arbitrary programs and a connection to
+production obligations remain open.
+
+[The sequence proof](HostHeapSeriesWhole.lean) checks a straight-line
+block ending in a return. Each earlier instruction is either a box
+operation or a call to a checked helper that boxes and returns.
+[Induction on the block](HostHeapSeriesRun.lean) establishes execution
+from the actual instruction window, including restoration of the
+caller between adjacent calls. The entry needs depth two and the
+computed number of ticks and fuel units. Each direct operation and
+the final return cost one each. Each helper costs three. For every
+admissible input and every stream, the result has exactly the measured
+history length. The allocation stream advances once per non-return
+instruction of the caller. The host world and reply stream are unchanged.
+
+[The vector constructor proof](HostHeapVecFresh.lean) establishes the
+storage invariant for a vector created by the program. It follows the
+empty value through its move into a mutable local and the first fallible
+reservation. This removes the storage premise for this sequence. The
+premise remains for arbitrary external vectors.
+
+## Shared allocation and the last alias
+
+[The table invariant](SharedHeapTable.lean) associates each shared
+cell with its payload and the local slots that hold its handles.
+These slots are distinct and vacant in the ordinary store. Count the
+cell and its payload owners once, independently of how many aliases
+exist. [The clone and release rules](SharedHeapAlias.lean) preserve
+this accounting through any release order. The last release retires
+the cell and then the payload owners.
+
+[The decoded example](SharedHeapCertified.lean) takes a boxed signed
+64-bit integer. Allocation refusal retires the moved owner. A grant
+enters the optional branch, clones the handle, moves it into another
+local and drops both handles. In either case the cursor advances
+once. The proof checks the instructions in the supplied bytes and
+the ordinary return and finish checks. It applies to every in-range
+integer and any distinct owner and nonempty fresh stock.
+[Entry preparation](SharedHeapPrepared.lean) connects the initial
+store to the argument checker.
+
+This separate table covers one frame. General shared projections,
+transfer between frames and concurrent ownership still need a proof
+in the combined machine.
+
+[The reference count proof](SharedHeapCounts.lean) relates active
+slots to cell multiplicities. [The frame rule](SharedHeapFrames.lean)
+handles suspension and return when ordinary and external inventories
+start disjoint. [The scheduling proof](SharedHeapSchedule.lean)
+counts both running and finished tasks. A completed worker can own
+a result until join transfers it. The proof follows a finite trace
+of scheduler steps paired with local changes in the ownership table.
+[The spawn rule](SharedHeapSpawn.lean) covers a captured alias and
+cleanup on refusal. The local correspondence is still a premise for
+arbitrary Core dispatchers.
+
+### Shared owners under the scheduler
+
+[The local obligations](SharedHeapDispatch.lean) describe the before
+and after multiplicities for each action. They cover both spawn
+outcomes, completed worker slots, join, permitted host answers,
+cell creation and extraction, successful lock callbacks and atomic
+responses. [The trace proof](SharedHeapReachable.lean) derives the
+ownership trace from those local rules and scheduler validity. Every
+running prefix has an aligned ownership table. With handle discipline
+and responsive hosts it can step. A local decreasing budget also
+bounds all enabled schedules.
+
+[The forwarding program](SharedHeapForward.lean) proves these rules
+for every depth and starting reference list drawn from a valid
+table. Each grant moves the entire list to a fresh worker. The
+caller retains only a join right. A refusal returns the list
+locally. Each completion retains its owners until join. Every
+schedule returns the original list within `3 * depth + 1` transitions.
+This is a scheduler program. Applying it to arbitrary decoded
+instructions still requires their local transfer proofs. The view
+counts owners in frames and completed slots, with no independent
+owners hidden in host or cell values.
+
+## Package checks for boxes and vectors
+
+[The step comparison](HostHeapStepBudget.lean) applies to every
+full engine. At fixed depth a shorter allowance either stops at a
+limit or gives the identical outcome, including its histories.
+[One sufficient step budget](HostHeapLarger.lean) that guarantees
+return therefore gives safety below it and a required return at and
+above it. The fuel cutoff handles the different lengths of initial
+stock. A safety check that permits exhaustion cannot by itself
+establish a sufficient bound.
+
+[The box package check](HostHeapSeriesPackage.lean) covers all
+executable functions. Direct allocations need depth one. A helper
+call requires depth two. [At depth one](HostHeapShallow.lean) the
+first such call stops at a limit after executing the direct prefix.
+[The vector extension](HostHeapVecPackage.lean) allows functions to
+use the box check or track a fresh local vector, including moves,
+repeated fallible reservations and whole-local drops. The proof
+starts at ordinary argument admissibility and derives the storage
+invariant from creation. It tracks at most one such vector at a time.
+The two automatic byte checks require empty source contracts on
+executable bodies. The separate table theorems allow source clauses
+with a proof for all typed results and admissible final slice lengths.
+
+[External vector arguments](HostHeapVecArguments.lean) require
+additional checks on names and capacity, including nested values.
+[The two-instruction reserve proof](HostHeapVecConditions.lean)
+establishes the actual bit, elements, capacity, backing name,
+retired owners, cursor and unchanged world for either answer.
+The fixture has no explicit source postcondition. The stronger
+contract is proved separately.
+
+## Comparing depth and steps in the mixed machine
+
+[The budget proof](HostHeapDepthPackage.lean) gives a necessary and
+sufficient condition for the original mixed package judgment. It
+requires bodyless host, box allocation and vector reservation
+declarations. It places no syntactic ceiling on ordinary calls.
+For each admissible entry, source precondition and input stream,
+a terminating function needs one positive-depth budget that gives
+a required return for all initial worlds, observations, replies and
+allocation choices. The budget may depend on the input. For a
+function permitted to diverge, it suffices to check safety at each
+positive equal pair of step and depth bounds.
+
+[Depth transfer](HostHeapDepthProof.lean) keeps the active frame,
+suspended callers, console input, world, allocator cursor and stock
+in agreement. It changes only the remaining room. A deeper stack
+preserves a required return. A shallower stack preserves safety and
+can refuse a call. The proof uses synchronization between the raw
+control stack and live data frames. [The entry theorem](HostHeapDepthEntry.lean)
+combines this with the step comparison and fuel cutoff. The source
+postcondition cannot inspect stack room or unused stock.
+
+[The integer check](HostHeapKeepPackage.lean) also accepts source
+equalities between the result and a by-value integer parameter.
+The proof follows the actual returned copy after fallible allocation,
+moves and drops that leave this parameter alone. An accepted function
+can have multiple such clauses. The check retains the source
+preconditions. It does not infer an arbitrary relation between a
+returned allocation and its payload.
+
+## Scheduler selections and the Echo worker pool
+
+[The selection rule](TaskSelection.lean) checks one proposed task
+and its supplied choices. Continuing steps correspond exactly to
+permitted successful selections. [The finite replay](TaskSelectionProgress.lean)
+extends the correspondence to reachability between running pools.
+The host predicate and lock callback still constrain supplied answers.
+The proof treats the terminal entry return separately.
+
+[The Echo parent](EchoParentChoice.lean) admits either fork outcome.
+[The worker script](EchoWorkerChoice.lean) derives lock transitions
+from live dispatches and captured word values. [The joint trace](EchoPoolRun.lean)
+uses one pool from the granted fork through the closure handoff and
+the worker's record callbacks. It keeps the parent right and unrelated
+tasks and cells. It derives the new task id and saturated counts.
+
+The pool starts with valid permissions and a live parent at the fork.
+The trace uses the worker's proved stream to represent its network
+activity. It stops before detach and shutdown. This does not establish
+fairness or every concurrent execution of the service.
+
+## Completing a scheduled pair of source calls
+
+[The call rule](HostTaskSource.lean) applies to two entries of the
+same checked program. Each gets its own input, world and allocation
+stock. A completed call delivers its original postcondition, a
+nondecreasing allocation cursor and distinct owners. A refused spawn
+omits the worker. A grant suspends the parent at join if necessary.
+An input with a smaller budget can report a limit.
+
+[The completion theorem](HostTaskCompletion.lean) converts each
+permitted transition of this driver into a scheduling decision.
+After any list of supplied decisions there exists an executable
+continuation that exits. The prefix's completed transitions plus
+the length of the continuation are bounded by the sum of the two
+fuel allowances plus ten. Disabled decisions count zero. The proof
+gives the source postconditions without a limit outcome for two
+terminating functions with sufficient resources. It also covers the
+released Gate driver with its own result predicates.
+
+This is an existence result after any finite prefix. A stream that
+always selects blocked or absent tasks can still make no progress.
+The driver forks independent calls. It does not implement the full
+shared service runtime.
+
+### Last worker and listener shutdown
+
+[The shutdown proof](EchoPoolTerminal.lean) extends the joint trace
+in the case of one pending completion. The worker closes the stream,
+updates the counter and returns before the parent detaches it. The
+parent reaches its target count, closes the listener and returns
+`U8 0`. [The scheduler projection](EchoPoolTail.lean) treats the
+notifications as acknowledged host actions. [The source checks](EchoPoolListener.lean)
+tie the parent branch and the last close to the decoded entry.
+
+This is one reachable exit. The proof needs a granted fork with
+parent id 1, a live worker and sufficient budgets, a well-typed
+counter whose next value is nonzero, a matching poll state and
+an available result slot. It does not show that every scheduling
+order or every network history leads to shutdown.
+
+## Contracts of complete Windows packages
+
+[The package checker](WindowsContracts.lean) accepts Core bytes and a
+hint selecting a derivation. The byte decoder fixes the program. Each
+accepted result has at least one interpretation of the specification
+functions. For every such interpretation and starting allocation cursor,
+the checker implies the depth and step conditions, all the package
+obligations and the source contracts. Its scheduling theorem uses the
+independent pair driver above, including the sufficient resources
+result for terminating functions.
+
+[The replay](host_call_audit.sh) binds each input to the reviewed
+x64 Windows transcript and Core from one compiler build. It requires
+the names of accepted and refused programs to match its inventory.
+It can reuse the service imports of an earlier trusted run via
+`--services` after checking each source against the current tree.
+A fresh run rebuilds these modules. The supplied parent proof directory
+and any reused compiled imports must be trusted.
+
+* Gate, Files, Crypto and TLS use their whole-program host derivations.
+* Transfer uses 20 function receipts. The Octet route uses the checked
+  constant package and compares its Core and two boundary receipts.
+* [Mask](HostFiniteMaskDecl.lean) checks the XOR interpretation, both
+  generated call laws and the separate declaration and example goals.
+* [Pair and Fill](HostPair.lean) match each regenerated claim with a
+  Lean proof that uses a sufficient subset of the original premises.
+  The [example evaluator](HostArrayExamples.lean) checks both signs of
+  closed array examples and requires exhaustive bounded quantification.
+  The evaluation limits are 128 levels and 64 indices.
+
+These are independent source derivations for the supported routes.
+They do not establish that the Rust receipt replay or interpreter
+implements the Lean semantics. The heap route requires the checked
+preservation fragment. In particular it refuses Echo, whose worker
+traces have separate proofs.
+
+### Specification functions and declarations
+
+[The certificate](HostDeclared.lean) requires a model and proves
+both declaration validity and the package contracts for every model
+satisfying the decoded definitions. [Codec](HostCodecDecl.lean) checks
+both round trips. [The word equations](HostCodecWords.lean) connect
+masking and combining the two bytes to remainder and division.
+[DivRem](HostFiniteDivDecl.lean) covers signed division and remainder
+with both defined and undefined results. [Workspace](HostWorkspaceRelease.lean)
+checks recursive byte updates with its own model. Each of these
+routes checks the specification, lemma and example questions apart
+from the regenerated body table.
+
+[Search](HostSearchRelease.lean) checks the sortedness interpretation,
+loop and callers as well as the declarations. [Ledger](HostLedgerProof.lean)
+checks its transfer and sum laws and the claims at the call sites.
+The driver checks the original body count for every accepted table.
+[The staging tests](../../../native/s1_contracts/test.sh) exercise receipt
+ownership, ordering, file identity and mixed-build refusals.

@@ -1,0 +1,116 @@
+// Enumerate the package driver's carried modules in their stable ID order.
+// Count actual proposal tokens in a linked stream, ignoring comments and
+// literal contents. Repeated modules across clients count once per client.
+mod files;
+mod lex;
+mod standard;
+use files::argument;
+use files::argument_absent;
+use files::bytes_equal;
+use files::read_file;
+use lex::at;
+use lex::end;
+use lex::ident;
+use lex::next;
+use lex::skip;
+use standard::carried_file;
+use standard::carried_id;
+
+fn public_item(s: &[u8]) -> usize {
+    let mut p = skip(&s, 0);
+    while p < s.len()
+        decreases s.len() - p
+    {
+        let kind = next(&s, p);
+        if at(&s, p, b"pub") && (at(&s, kind, b"fn") || at(&s, kind, b"enum")
+            || at(&s, kind, b"struct") || at(&s, kind, b"type") || at(&s, kind, b"const")) {
+            let item = next(&s, kind);
+            if ident(&s, item) { return item; }
+        }
+        if kind <= p { return s.len(); }
+        p = kind;
+    }
+    s.len()
+}
+
+fn client(index: usize, name: &[u8]) -> bool uses io, alloc {
+    if name.len() == 0 || carried_id(&name) != index { return false; }
+    // Prefer the public API in the companion, including declarations
+    // such as HashMap whose implementation is provided by the compiler.
+    for part in 1..3 {
+        let mut s: Vec<u8> = vec_new();
+        let ok = carried_file(index, 3 - part, &mut s);
+        if !ok { return false; }
+        let p = public_item(&s);
+        if p < s.len() {
+            let stop = end(&s, p);
+            if stop <= p || stop > s.len() { return false; }
+            print_bytes(&name);
+            print_str(" ");
+            print_bytes(&s[p..stop]);
+            print_str("\n");
+            return true;
+        }
+    }
+    false
+}
+
+fn clients() -> bool uses io, alloc {
+    let mut finished = false;
+    // Fail on a gap in the table. The implementation and ID lookup
+    // must agree on every entry including those after a missing slot.
+    for index in 1..129 {
+        let mut name: Vec<u8> = vec_new();
+        let present = carried_file(index, 0, &mut name);
+        if present {
+            if finished || !client(index, &name) {
+                eprint_bytes(b"Cannot import carried module ");
+                eprint_bytes(&name);
+                eprint_bytes(b"\n");
+                return false;
+            }
+        } else {
+            if index == 1 { return false; }
+            finished = true;
+        }
+    }
+    true
+}
+
+fn count(s: &[u8]) -> bool uses io {
+    let mut p = skip(&s, 0);
+    let mut n: usize = 0;
+    while p < s.len()
+        decreases s.len() - p
+    {
+        let after = next(&s, p);
+        if after <= p { return false; }
+        if at(&s, p, b"example") {
+            // Trait examples also have primitive receivers, as in
+            // u64::cmp. A primitive is a reserved token.
+            let sep = next(&s, after);
+            if !ident(&s, after) && !(at(&s, sep, b"::") && ident(&s, next(&s, sep))) { return false; }
+            n += 1;
+        }
+        p = after;
+    }
+    print_uint(n as u64);
+    print_str("\n");
+    true
+}
+
+fn main() -> u8 uses env, fs, io, alloc {
+    let mut mode: Vec<u8> = vec_new();
+    let mut path: Vec<u8> = vec_new();
+    if !argument(1, &mut mode) { return 2; }
+    if bytes_equal(&mode, b"list") && argument_absent(2) {
+        if clients() { return 0; }
+        return 1;
+    }
+    if bytes_equal(&mode, b"count") && argument(2, &mut path) && argument_absent(3) {
+        let mut input: Vec<u8> = vec_new();
+        if !read_file(&path, &mut input) || input.len() == 0 || !count(&input) { return 1; }
+        return 0;
+    }
+    2
+}

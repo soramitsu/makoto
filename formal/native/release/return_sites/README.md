@@ -9,8 +9,10 @@ formal/native/release/return_sites.sh pairs IMAGE OUT
 formal/native/release/return_sites.sh stores IMAGE OUT
 formal/native/release/return_sites.sh links IMAGE OUT
 formal/native/release/return_sites.sh frames IMAGE LINK_REGISTER_DIR OUT
+formal/native/release/return_sites.sh physical IMAGE REGISTERS PAIRS FRAMES GUARDS OUT
 formal/native/release/return_sites.sh loans SLOTS_DIR PROGRESS_DIR GUARDS_DIR
 formal/native/release/return_sites/test.sh [SIGNED_IMAGE]
+formal/native/release/return_replay/test.sh
 ```
 
 The [Makoto generator](src/main.mkt) reads raw instruction bytes from the
@@ -41,10 +43,12 @@ The [link-register and frame-pointer generator](../link_marks/) supplies
 the `links` stage and the direct stack-word checks. Pass the output of
 `links` as `LINK_REGISTER_DIR` to `frames`.
 
-[The replay host](../physical_returns.py) collects the prerequisites, invokes
-the generator, runs Lean and leanchecker on the modules, and writes the
-reports. Generating a module alone does not qualify the linked image. The
-normal-execution, stack and ABI assumptions remain in the reports and
+The [Makoto controller](../return_replay/) checks the prerequisites and
+assembles the reports. The [stage runner](../return_sites.sh) invokes the
+checkers, runs Lean and leanchecker on the modules, and publishes the
+report after all modules pass. Generating a module alone does not qualify
+the linked image. The normal-execution, stack and ABI assumptions remain
+in the reports and
 [physical return model](../physical_returns.lean.inc).
 
 The standalone test covers synthetic instruction pairs, positive and

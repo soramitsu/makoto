@@ -1,0 +1,75 @@
+/// Classify one complete function. Identical bytes, token-only changes,
+/// consistent per-family renumbering, and all other edits are distinct.
+pub fn category(left: &[u8], right: &[u8]) -> usize uses alloc
+    ensures result < 4;
+
+example category(b"0",b"0") == 0;
+example category(b"zfoo()",b" zfoo( )") == 1;
+example category(b"zcbz31++",b"zcbz33 ++") == 2;
+example category(b"case_1:;",b"case_7:;") == 2;
+example category(b"zvarshadowz35",b"zvarshadowz312") == 2;
+example category(b"zcbz31+zcbz32",b"zcbz31+zcbz31") == 3;
+example category(b"zcbz31+zcbz31",b"zcbz31+zcbz32") == 3;
+example category(b"zcbz31",b"zghz32") == 3;
+example category(b"0",b"1") == 3;
+example category(b"0",b"1") != 4;
+
+/// Compare every common z-prefixed C definition. Selected names are
+/// required in both emissions and belong to at most one group.
+pub fn compare(prior: &[u8], current: &[u8], bindings: &[u8], dispatch: bool, complete: bool) -> Option<Vec<u8>> uses alloc
+    ensures match result { Some(data) => data.len() > 2, None => true, };
+
+example compare(b"",b"",b"[]",true,true) admits None;
+example compare(b"",b"",b"{}",true,true) forbids Some([]);
+
+/// Return a map from generated identifiers to half-open source ranges.
+pub fn index(code: &[u8]) -> Option<Vec<u8>> uses alloc
+    ensures match result { Some(doc) => doc.len() >= 2, None => true, };
+
+example index(b"") admits Some([123,125]);
+example index(b"int zf() {\n") admits None;
+example index(b"") forbids Some([]);
+
+/// Return only the changed names after checking the complete bijection.
+pub fn mapping(left: &[u8], right: &[u8]) -> Option<Vec<u8>> uses alloc
+    ensures match result { Some(doc) => doc.len() >= 2, None => true, };
+
+example mapping(b"zcbz31",b" zcbz31") admits Some([123,125]);
+example mapping(b"zcbz31+zcbz32",b"zcbz31+zcbz31") admits None;
+example mapping(b"zcbz31",b"zcbz31") forbids Some([]);
+
+/// Return LF followed by one LF-terminated token per line. LF is illegal
+/// within tokens in the authenticated C dialect. Preserve all other bytes.
+pub fn tokens(code: &[u8]) -> Option<Vec<u8>> uses alloc
+    ensures match result { Some(data) => data.len() > 0, None => true, };
+
+example tokens(b"x/**/+1") admits Some([10,120,10,43,10,49,10]);
+example tokens(b"/*") admits None;
+example tokens(b"/* only */") forbids Some([]);
+
+/// Derive the groups of definitions selected by a source-level trace.
+/// Require exact agreement between reached decoder names and table calls.
+pub fn targets(doc: &[u8]) -> Option<Vec<u8>> uses alloc
+    ensures match result { Some(data) => data.len() >= 2, None => true, };
+
+example targets(b"{}") admits None;
+example targets(b"[]") forbids Some([]);
+
+/// Classify a generated name family change, capture or inconsistent
+/// renaming for diagnostics. Return None for other token differences.
+pub fn conflict(left: &[u8], right: &[u8]) -> Option<u8> uses alloc
+    ensures match result { Some(reason) => reason >= 1 && reason <= 3, None => true, };
+
+example conflict(b"case_1",b"cleanup_1") == Some(1);
+example conflict(b"case_1+case_2",b"case_1+case_1") == Some(2);
+example conflict(b"case_1+case_1",b"case_1+case_2") == Some(3);
+example conflict(b"a",b"b") == None;
+example conflict(b"1",b"2") != Some(4);
+
+/// Apply a name map at token boundaries, preserving comments and spacing.
+pub fn rename(code: &[u8], names: &[u8]) -> Option<Vec<u8>> uses alloc
+    ensures match result { Some(_) => names.len() >= 2, None => true, };
+
+example rename(b" x/*x*/",b"{\"x\":\"y\"}") admits Some([32,121,47,42,120,42,47]);
+example rename(b"x",b"{\"x\":\"a b\"}") admits None;
+example rename(b"x",b"") forbids Some([]);

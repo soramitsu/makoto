@@ -9,8 +9,8 @@ before elaborating any text. Never import a supplied object file.
 import argparse
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
-import re
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -62,19 +62,13 @@ def proposals(mode, *inputs):
 
 
 def closure(files, root=ROOT):
-    """The dependency graph is closed over the prior pinned sources and Lean."""
-    needed = {}
-    todo = [root]
-    while todo:
-        key = todo.pop()
-        if key in needed:
-            continue
-        check(key in files, "missing trajectory module "+key)
-        source = files[key]
-        needed[key] = source
-        todo.extend(name for name in re.findall(r"^import ([\w.]+)$", source, re.M)
-                    if name not in {"Std", "Lean.Elab.Tactic.Basic"})
-    return needed
+    """Select the reachable source modules in import traversal order."""
+    try:
+        names = json.loads(run_checker("reconciliation/dispatch_tables",
+                                       ["closure",root],[encoded(files)]))
+    except ValueError as exc:
+        raise ValueError("missing trajectory module in "+root) from exc
+    return {name:files[name] for name in names}
 
 
 def assemble(base, boot, stream, states):
@@ -95,17 +89,16 @@ def assemble(base, boot, stream, states):
     return used
 
 
+CHECKER = "reconciliation/trajectory_checks"
+
+
 def checkpoints(run):
-    """Authenticate complete captures, retain only the machine state used by the proof."""
-    hasher = sha256()
-    states = []
-    for i, size in enumerate([542544, 3819294]*15 + [542544, 1391294, 542544]):
-        raw = read_regular(run/str(i)/"out", size, "bad checkpoint")
-        check(len(raw) == size, "wrong checkpoint length")
-        hasher.update(raw)
-        states.append(raw[16:4992])
-    check(hasher.hexdigest() == CHECKPOINTS, "changed checkpoint data")
-    return states
+    """Read regular files and release the 33 states after whole-capture authentication."""
+    sizes = map(int, run_checker(CHECKER, ["sizes"], []).split())
+    captures = (read_regular(run/str(i)/"out", size, "bad checkpoint") for i, size in enumerate(sizes))
+    data = run_checker(CHECKER, ["checkpoints", CHECKPOINTS], captures)
+    check(len(data) == 33*4976, "wrong checkpoint selection")
+    return [data[p:p+4976] for p in range(0, len(data), 4976)]
 
 
 def export(prior, measure, run):
@@ -147,20 +140,9 @@ def with_handlers(files):
 def verify(reports, handlers=False):
     if handlers:
         extension = {name: output for name, output in reports.items() if name in HANDLER_MODULES}
-        check(digest(canonical(extension)) == HANDLER_REPORTS, "changed handler proof reports")
-        for name in ("faithful", "everyStep", "retail"):
-            check(f"'NiuePay.SailDirect.{name}' depends on axioms: [propext, Classical.choice, Quot.sound]"
-                  in extension["SailDirect"].splitlines(), "missing handler conclusion or changed axioms")
+        run_checker(CHECKER, ["handlers", HANDLER_REPORTS], [canonical(extension)])
         reports = {name: output for name, output in reports.items() if name not in HANDLER_MODULES}
-    check(digest(canonical(reports)) == REPORTS, "changed proof dependency reports")
-    for module, ns, names in (
-        ("RetailTrajectory", "RetailTrajectory", ("agreement", "byteAgreement")),
-        (ROOT, "Flat", ("retail", "everyStep")),
-    ):
-        for name in names:
-            conclusion = f"'NiuePay.Trajectory.{ns}.{name}'"
-            check(conclusion + " depends on axioms: [propext, Classical.choice, Quot.sound]"
-                  in reports[module].splitlines(), "missing conclusion or changed axioms for "+name)
+    run_checker(CHECKER, ["reports", REPORTS], [canonical(reports)])
 
 
 def progress(name, count, total):
@@ -232,5 +214,107 @@ def main():
         print("Verified projected handlers at all 971 sites and byte confinement for loads and stores.")
 
 
+def controls():
+    """Exercise the actual readers and assemblers using Makoto control proposals."""
+    from unittest.mock import patch
+
+    observer = sys.modules[__name__]
+    inputs, kinds, (selected, edits), modes = json.loads(run_checker(CHECKER, ["stimuli"], []))
+    replies = []
+
+    def record(operation, *args, **kwargs):
+        try:
+            operation(*args, **kwargs)
+        except ValueError as error:
+            replies.append(str(error))
+        else:
+            replies.append(None)
+
+    with patch.object(json, "loads", side_effect=AssertionError("parsed untrusted input")):
+        for raw in inputs:
+            record(checked, raw.encode())
+
+    with TemporaryDirectory() as tmp, patch.object(subprocess, "check_output",
+                                                   side_effect=AssertionError("launched Lean")):
+        path = Path(tmp)/"data"
+        for kind in kinds:
+            if kind == "large":
+                with path.open("wb") as out:
+                    out.truncate(MAX_SOURCE+1)
+            elif kind == "link":
+                path.symlink_to(__file__)
+            elif kind == "fifo":
+                os.mkfifo(path)
+            elif kind == "directory":
+                path.mkdir()
+            else:
+                path.write_bytes(b"{}")
+            with patch.object(sys, "argv", ["trajectory.py", "--bundle", str(path), "--lean-bin", tmp]):
+                record(main)
+            path.rmdir() if kind == "directory" else path.unlink()
+
+    sizes = [542544, 3819294]*15 + [542544, 1391294, 542544]
+    empty = {n: bytes(n) for n in set(sizes)}
+    hasher = sha256()
+    for size in sizes:
+        hasher.update(empty[size])
+
+    def read(path, size, _):
+        data = empty[size]
+        if path == Path(str(selected))/"out" and edit is not None:
+            if edit == "short":
+                return data[:-1]
+            return data[:edit]+b"X"+data[edit+1:]
+        return data
+
+    with patch.object(observer, "read_regular", read), patch.object(observer, "CHECKPOINTS", hasher.hexdigest()):
+        edit = None
+        records = checkpoints(Path("."))
+        for edit in edits:
+            record(checkpoints, Path("."))
+
+    handlers = list(handler_sources())
+    with patch.object(observer, "read_regular", return_value=b"def unused := 1"):
+        record(with_handlers, {})
+    record(with_handlers, {"SailDirect": ""})
+    record(verify, {}, handlers=True)
+    with patch.object(observer, "run_checker", side_effect=AssertionError("unauthenticated input")):
+        record(assemble, {}, b"", b"", [])
+        raw = bytes(50542768)
+        record(assemble, {}, raw, b"", [])
+        with patch.object(observer, "BOOT", digest(raw)):
+            record(assemble, {}, raw, b"", [])
+    record(closure, {ROOT: "import Unchecked\n"})
+    record(verify, {ROOT: "no axioms"})
+    for mode in modes:
+        with patch.object(observer, "run_checker", return_value=b"M\nimport Std\n"):
+            record(list, proposals(mode, b""))
+    identities = encoded([handlers, HANDLER_MODULES, list(map(len, records))])
+    print(run_checker(CHECKER, ["controls"], [encoded(replies), identities, b"".join(records)]).decode(), end="")
+
+    if os.environ.get("LEAN_BIN"):
+        tool = Path(os.environ["LEAN_BIN"]).resolve()/"lean"
+        with TemporaryDirectory(prefix="wrong-specialization-") as tmp:
+            code = (LOCAL/"TrajectoryRefl.lean").read_bytes()
+            (Path(tmp)/"Broken.lean").write_bytes(run_checker(CHECKER, ["broken"], [code]))
+            result = subprocess.run([tool, "-j1", "Broken.lean"], capture_output=True, cwd=tmp,
+                                    env=dict(os.environ, LEAN_PATH=tmp, LEAN_NUM_THREADS="1"))
+            answer = run_checker(CHECKER, ["rejection", str(result.returncode)], [result.stdout+result.stderr])
+            print(answer.decode(), end="")
+
+    if os.environ.get("MAKOTO_TEST_TRAJECTORY"):
+        raw = Path(os.environ["MAKOTO_TEST_TRAJECTORY"]).read_bytes()
+        files = checked(raw)
+        local = all(files[p.stem] == p.read_text() for p in LOCAL.glob("Trajectory*.lean"))
+        status = encoded([closure(files) == files, len(with_handlers(files)), canonical(files) == raw,
+                          local, list(files)])
+        data = [raw, status, files["RetailTrajectory"].encode(), files[ROOT].encode()]
+        offsets = run_checker(CHECKER, ["closed"], data)
+        replies.clear()
+        for pos in map(int, offsets.split()):
+            record(checked, raw[:pos]+b"X"+raw[pos+1:])
+        print(run_checker(CHECKER, ["changed"], [encoded(replies)]).decode(), end="")
+
+
 if __name__ == "__main__":
-    main()
+    controls() if sys.argv[1:] == ["--controls"] else main()

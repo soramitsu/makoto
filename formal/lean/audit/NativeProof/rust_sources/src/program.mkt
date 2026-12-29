@@ -1,0 +1,445 @@
+use lexical::at;
+use lexical::contains;
+use lexical::prefix;
+use lexical::tokens;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::concat;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::bytes::ends_with;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::template::captures;
+use std::template::render_one;
+use std::template::render_two;
+use std::template::render_three;
+use writes::bind;
+use writes::has;
+
+struct Line {
+    indent: usize,
+    text: Vec<u8>,
+}
+
+struct Loops {
+    names: Vec<Vec<u8>>,
+    definitions: Vec<Vec<u8>>,
+}
+
+struct Loop {
+    name: Vec<u8>,
+    source: Vec<u8>,
+    counter: Vec<u8>,
+    element: Vec<u8>,
+    list: Vec<u8>,
+    env: Variant,
+}
+
+fn append(values: &mut Vec<Vec<u8>>, text: &[u8]) -> Option<()> uses alloc {
+    let value = copy(&text)?;
+    let room = vec_try_reserve(&mut values,1);
+    if !room { return None; }
+    vec_push(&mut values,value);
+    Some(())
+}
+
+fn lines(d: &[u8]) -> Option<Vec<Line>> uses alloc {
+    let mut out: Vec<Line> = vec_new();
+    let mut p = 0usize;
+    while p < d.len()
+        decreases d.len()-p
+    {
+        let s = std::byte_fields::line(&d,p)?;
+        if s.start > s.end || s.end > d.len() || s.next <= p { return None; }
+        let text = std::unicode::trim(&d[s.start..s.end])?;
+        if text.len() > 0 && !starts_with(&text,b"//") {
+            let at = find(&d,&text,s.start);
+            if at < s.start || at >= s.end { return None; }
+            let room = vec_try_reserve(&mut out,1);
+            if !room { return None; }
+            vec_push(&mut out,Line { indent:at-s.start, text:text });
+        }
+        p = s.next;
+    }
+    Some(out)
+}
+
+fn nested(rows: &[Line], first: usize) -> Option<usize> {
+    if first >= rows.len() { return None; }
+    for i in first+1..rows.len() {
+        if first >= rows.len() || i >= rows.len() { return None; }
+        if rows[i].indent == rows[first].indent && starts_with(&rows[i].text,b"}") { return Some(i); }
+    }
+    None
+}
+
+fn local(env: &Variant) -> Option<Variant> uses alloc {
+    let mut fresh = Variant { name:copy(&env.name)?, fields:vec_new(), types:vec_new() };
+    for i in 0usize..env.fields.len() {
+        if i >= env.fields.len() || i >= env.types.len() { return None; }
+        bind(&mut fresh,&env.fields[i],&env.types[i])?;
+    }
+    Some(fresh)
+}
+
+fn checked(statements: &[Vec<u8>]) -> bool {
+    let capture = b"let r \xe2\x86\x90 capture ";
+    for i in 0usize..statements.len() {
+        if i >= statements.len() { return false; }
+        if starts_with(&statements[i],&capture) {
+            if statements.len()-i < 3 || !starts_with(&statements[i+1],b"close ")
+                || !at(&statements,i+2,b"propagate r") { return false; }
+        } else if at(&statements,i,b"propagate r") {
+            if i < 2 || !starts_with(&statements[i-2],&capture) { return false; }
+        }
+    }
+    true
+}
+
+fn branch(statements: &[Vec<u8>]) -> Option<Vec<u8>> uses alloc {
+    if statements.len() == 0 { return None; }
+    let mut out = writer();
+    put(&mut out,b"(");
+    for i in 0usize..statements.len() {
+        if i >= statements.len() || starts_with(&statements[i],b"let ") || starts_with(&statements[i],b"if ")
+            || find(&statements[i],b"\n",0) < statements[i].len() { return None; }
+        if i > 0 { put(&mut out,b" *> "); }
+        put(&mut out,&statements[i]);
+    }
+    put(&mut out,b")");
+    finish(out)
+}
+
+fn pattern(header: &[u8], env: &mut Variant) -> Option<Vec<u8>> uses alloc {
+    if equal(&header,b"Pat::Some(Some(b)) => {") {
+        bind(&mut env,b"b",b"Bv")?;
+        return copy(b".Some (some b)");
+    }
+    if equal(&header,b"Pat::Some(None) => {") { return copy(b".Some none"); }
+    if equal(&header,b"Pat::None => {") { return copy(b".None"); }
+    if equal(&header,b"Pat::Wild => {") { return copy(b".Wild"); }
+    if equal(&header,b"Pat::Ctor { module, ty, variant } => {") {
+        bind(&mut env,b"module",b"String")?;
+        bind(&mut env,b"ty",b"String")?;
+        bind(&mut env,b"variant",b"String")?;
+        return copy(b".Ctor module ty variant");
+    }
+    None
+}
+
+fn loop_header(line: &[u8]) -> Option<Vec<Vec<u8>>> uses alloc {
+    if starts_with(&line,b"for (") {
+        if ends_with(&line,b".iter().enumerate() {") {
+            match captures(&line,b"for (@0@, (@1@, @2@)) in @3@.iter().enumerate() {") {
+                Some(v) => { return Some(v); },
+                None => {},
+            }
+            return captures(&line,b"for (@0@, @1@) in @2@.iter().enumerate() {");
+        }
+        return captures(&line,b"for (@0@, @1@) in @2@ {");
+    }
+    captures(&line,b"for @0@ in @1@ {")
+}
+
+fn iteration(line: &[u8], env: &Variant, loops: &Loops) -> Option<Loop> uses alloc {
+    let groups = loop_header(&line)?;
+    if groups.len() < 2 { return None; }
+    let last = groups.len()-1;
+    let source = copy(&groups[last])?;
+    let mut scope = Variant { name:copy(&env.name)?, fields:vec_new(), types:vec_new() };
+    let indexed = ends_with(&line,b".iter().enumerate() {");
+    let first = if indexed { 1usize } else { 0usize };
+    let counter = if indexed { copy(&groups[0])? } else { copy(b"")? };
+    if indexed { bind(&mut scope,&counter,b"usize")?; }
+    if first >= last || last >= groups.len() { return None; }
+    let mut element = copy(&groups[first])?;
+    let mut list = copy(b"List Term")?;
+    if last-first == 1 && has(&env,&source,b"Vec<Term>") {
+        bind(&mut scope,&groups[first],b"Term")?;
+    } else if last-first == 2 {
+        if has(&env,&source,b"Vec<(Pat, Term)>") {
+            bind(&mut scope,&groups[first],b"Pat")?;
+            list = copy(b"List (Pat \xc3\x97 Term)")?;
+        } else if has(&env,&source,b"Vec<(String, Term)>") {
+            bind(&mut scope,&groups[first],b"String")?;
+            list = copy(b"List (String \xc3\x97 Term)")?;
+        } else { return None; }
+        bind(&mut scope,&groups[first+1],b"Term")?;
+        element = render_two(b"(@0@, @1@)",&groups[first],&groups[first+1])?;
+    } else { return None; }
+    let mut name = concat(b"for",&env.name)?;
+    if contains(&loops.names,&name) {
+        let id = std::decimal::digits(loops.names.len() as u64)?;
+        name = concat(&name,&id)?;
+    }
+    Some(Loop { name:name, source:source, counter:counter, element:element, list:list, env:scope })
+}
+
+fn indented(out: &mut Writer, statements: &[Vec<u8>]) -> Option<()> uses alloc {
+    for i in 0usize..statements.len() {
+        if i >= statements.len() { return None; }
+        put(&mut out,b"    ");
+        put(&mut out,&statements[i]);
+        put(&mut out,b"\n");
+    }
+    Some(())
+}
+
+fn helper(loops: &mut Loops, plan: &Loop, statements: &[Vec<u8>]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"def ");
+    put(&mut out,&plan.name);
+    if plan.counter.len() > 0 {
+        let counter = render_one(b" (@0@ : Nat)",&plan.counter)?;
+        put(&mut out,&counter);
+    }
+    let signature = render_two(b" (xs : @0@) : PM Unit := match xs with\n  | [] => pure ()\n  | @1@ :: rest => do\n",
+        &plan.list,&plan.element)?;
+    put(&mut out,&signature);
+    indented(&mut out,&statements)?;
+    put(&mut out,b"    ");
+    put(&mut out,&plan.name);
+    if plan.counter.len() > 0 {
+        let step = render_one(b" (@0@ + 1)",&plan.counter)?;
+        put(&mut out,&step);
+    }
+    put(&mut out,b" rest\ntermination_by structural xs\n");
+    let text = finish(out)?;
+    append(&mut loops.names,&plan.name)?;
+    append(&mut loops.definitions,&text)?;
+    if plan.counter.len() > 0 { return render_two(b"@0@ 0 @1@",&plan.name,&plan.source); }
+    render_two(b"@0@ @1@",&plan.name,&plan.source)
+}
+
+fn count(d: &[u8]) -> bool {
+    match std::byte_fields::digit_run(&d,0,10) { Some(s) => s.end == d.len(), None => false, }
+}
+
+// A local scope is copied for branches. Loop bodies see only their
+// parameters, just as in the separate recursive definitions in Lean.
+fn statements(rows: &[Line], env: &mut Variant, variants: &[Variant], delimiters: &[Vec<u8>],
+    loops: &mut Loops, fuel: usize) -> Option<Vec<Vec<u8>>> uses alloc decreases fuel {
+    if fuel == 0 { return None; }
+    let mut out: Vec<Vec<u8>> = vec_new();
+    let mut p = 0usize;
+    while p < rows.len()
+        decreases rows.len()-p
+    {
+        let line = copy(&rows[p].text)?;
+        let mut next = p+1;
+        if !ends_with(&line,b"{") {
+            let stmt = writes::simple(&line,&mut env,&variants,&delimiters)?;
+            append(&mut out,&stmt)?;
+        } else {
+            let close = nested(&rows,p)?;
+            if p >= close || close >= rows.len() { return None; }
+            next = close+1;
+            let end = copy(&rows[close].text)?;
+            if starts_with(&line,b"for ") && equal(&end,b"}") {
+                let mut plan = iteration(&line,&env,&loops)?;
+                let body = statements(&rows[p+1..close],&mut plan.env,&variants,&delimiters,&mut loops,fuel-1)?;
+                let call = helper(&mut loops,&plan,&body)?;
+                append(&mut out,&call)?;
+            } else if starts_with(&line,b"if ") && equal(&end,b"} else {") {
+                let test = captures(&line,b"if @0@.is_empty() {")?;
+                if test.len() != 1 || !patterns::procedure(&test[0]) { return None; }
+                let other = nested(&rows,close)?;
+                if close >= other || other >= rows.len() || !equal(&rows[other].text,b"}") { return None; }
+                let mut a = local(&env)?;
+                let mut b = local(&env)?;
+                let yes = statements(&rows[p+1..close],&mut a,&variants,&delimiters,&mut loops,fuel-1)?;
+                let no = statements(&rows[close+1..other],&mut b,&variants,&delimiters,&mut loops,fuel-1)?;
+                let left = branch(&yes)?;
+                let right = branch(&no)?;
+                let stmt = render_three(b"(if @0@.isEmpty then @1@ else @2@)",&test[0],&left,&right)?;
+                append(&mut out,&stmt)?;
+                next = other+1;
+            } else if starts_with(&line,b"if ") && equal(&end,b"}") {
+                let test = captures(&line,b"if @0@ > 0 {")?;
+                if test.len() != 1 || !has(&env,&test[0],b"usize") { return None; }
+                let mut a = local(&env)?;
+                let body = statements(&rows[p+1..close],&mut a,&variants,&delimiters,&mut loops,fuel-1)?;
+                let yes = branch(&body)?;
+                let stmt = render_two(b"(if @0@ > 0 then @1@ else pure ())",&test[0],&yes)?;
+                append(&mut out,&stmt)?;
+            } else if starts_with(&line,b"let ") && equal(&end,b"};") {
+                let test = captures(&line,b"let @0@ = match @1@ {")?;
+                if test.len() != 2 || !has(&env,&test[1],b"Pat") { return None; }
+                let header = render_two(b"let @0@ \xe2\x86\x90 match @1@ with",&test[0],&test[1])?;
+                append(&mut out,&header)?;
+                let mut q = p+1;
+                while q < close
+                    decreases close-q
+                {
+                    let z = nested(&rows,q)?;
+                    if q >= rows.len() || q+1 >= z || z >= close || z >= rows.len()
+                        || !equal(&rows[z].text,b"}") || !count(&rows[z-1].text) { return None; }
+                    let mut scope = local(&env)?;
+                    let pat = pattern(&rows[q].text,&mut scope)?;
+                    let arm = render_one(b"  | @0@ => do",&pat)?;
+                    append(&mut out,&arm)?;
+                    let body = statements(&rows[q+1..z-1],&mut scope,&variants,&delimiters,&mut loops,fuel-1)?;
+                    for j in 0usize..body.len() {
+                        if j >= body.len() { return None; }
+                        let step = concat(b"    ",&body[j])?;
+                        append(&mut out,&step)?;
+                    }
+                    let result_line = concat(b"    pure ",&rows[z-1].text)?;
+                    append(&mut out,&result_line)?;
+                    q = z+1;
+                }
+                if test.len() != 2 { return None; }
+                bind(&mut env,&test[0],b"usize")?;
+            } else { return None; }
+        }
+        if next <= p { return None; }
+        p = next;
+    }
+    if !checked(&out) { return None; }
+    Some(out)
+}
+
+// Tuple arguments bind by position. Record arguments may arrive in any
+// order, but the Lean constructor takes them in declaration order.
+fn bindings(t: &[Vec<u8>], v: &Variant) -> Option<Variant> uses alloc {
+    let mut env = Variant { name:copy(&v.name)?, fields:vec_new(), types:vec_new() };
+    if v.types.len() == 0 {
+        if t.len() > 0 { return None; }
+        return Some(env);
+    }
+    let record = v.fields.len() > 0;
+    if record && (v.fields.len() != v.types.len() || !at(&t,0,b"{")) { return None; }
+    if !record && !at(&t,0,b"(") { return None; }
+    let mut p = 1usize;
+    for i in 0usize..v.types.len() {
+        if i >= v.types.len() || p >= t.len() || t.len()-p < 2 { return None; }
+        if record {
+            if i >= v.fields.len() || !contains(&t,&v.fields[i]) { return None; }
+            bind(&mut env,&v.fields[i],&v.types[i])?;
+        } else {
+            if contains(&env.fields,&t[p]) { return None; }
+            bind(&mut env,&t[p],&v.types[i])?;
+        }
+        if i+1 < v.types.len() && !at(&t,p+1,b",") { return None; }
+        p += 2;
+    }
+    if p != t.len() || p == 0 { return None; }
+    if record && !at(&t,p-1,b"}") || !record && !at(&t,p-1,b")") { return None; }
+    Some(env)
+}
+
+fn compatible(left: &Variant, right: &Variant) -> bool {
+    if left.fields.len() != right.fields.len() || left.types.len() != right.types.len() { return false; }
+    for i in 0usize..left.fields.len() {
+        if i >= left.fields.len() || i >= left.types.len() || !at(&right.fields,i,&left.fields[i])
+            || !at(&right.types,i,&left.types[i]) { return false; }
+    }
+    true
+}
+
+fn one(t: &[Vec<u8>], p: usize, variants: &[Variant], seen: &mut Vec<Vec<u8>>, out: &mut Writer,
+    env: &mut Variant) -> Option<usize> uses alloc {
+    let key = prefix(&t,p,b"Term::")?;
+    if key <= p || key >= t.len() || contains(&seen,&t[key]) { return None; }
+    let i = definitions::locate(&variants,&t[key])?;
+    append(&mut seen,&t[key])?;
+    let mut stop = key+1;
+    while stop < t.len() && !at(&t,stop,b"|")
+        decreases t.len()-stop
+    { stop += 1; }
+    if stop <= key || stop > t.len() || i >= variants.len() { return None; }
+    let bound = bindings(&t[key+1..stop],&variants[i])?;
+    if p == 0 {
+        put(&mut out,b"  | .");
+        env.name = copy(&bound.name)?;
+        for k in 0usize..bound.fields.len() {
+            if k >= bound.fields.len() || k >= bound.types.len() { return None; }
+            bind(&mut env,&bound.fields[k],&bound.types[k])?;
+        }
+    } else {
+        if !compatible(&env,&bound) { return None; }
+        put(&mut out,b" | .");
+    }
+    put(&mut out,&bound.name);
+    for j in 0usize..bound.fields.len() {
+        if j >= bound.fields.len() { return None; }
+        put(&mut out,b" ");
+        put(&mut out,&bound.fields[j]);
+    }
+    let next = if stop == t.len() { stop } else if stop < t.len() && stop+1 < t.len() { stop+1 } else { return None; };
+    Some(next)
+}
+
+fn alternatives(left: &[u8], variants: &[Variant], seen: &mut Vec<Vec<u8>>, out: &mut Writer)
+    -> Option<Variant> uses alloc {
+    let t = tokens(&left,false)?;
+    if t.len() == 0 { return None; }
+    let mut env = Variant { name:vec_new(), fields:vec_new(), types:vec_new() };
+    let mut p = 0usize;
+    while p < t.len()
+        decreases t.len()-p
+    {
+        let next = one(&t,p,&variants,&mut seen,&mut out,&mut env)?;
+        if next <= p { return None; }
+        p = next;
+    }
+    put(&mut out,b" => do\n");
+    Some(env)
+}
+
+pub fn render(d: &[u8], variants: &[Variant], delimiters: &[Vec<u8>]) -> Option<Vec<u8>> {
+    if d.len() == 0 || delimiters.len() != 2 { return None; }
+    let body = definitions::body(&d,b"pub fn term(&mut self, t: &Term) -> Result<(), PrintError> {",true)?;
+    let rows = lines(&body)?;
+    let n = rows.len();
+    if n < 4 || !equal(&rows[0].text,b"match t {") || !equal(&rows[n-2].text,b"}")
+        || !equal(&rows[n-1].text,b"Ok(())") { return None; }
+    let mut loops = Loops { names:vec_new(), definitions:vec_new() };
+    let mut seen: Vec<Vec<u8>> = vec_new();
+    let mut out = writer();
+    put(&mut out,b"mutual\ndef term (t : Term) : PM Unit := match t with\n");
+    let mut i = 1usize;
+    while i < n-2
+        decreases n-2-i
+    {
+        if i >= rows.len() { return None; }
+        let line = copy(&rows[i].text)?;
+        let arrow = find(&line,b" => ",0);
+        if arrow >= line.len() || line.len()-arrow <= 4 { return None; }
+        let mut env = alternatives(&line[0..arrow],&variants,&mut seen,&mut out)?;
+        let rest = copy(&line[arrow+4..line.len()])?;
+        if equal(&rest,b"{") {
+            let stop = nested(&rows,i)?;
+            if stop <= i || stop >= n-2 || stop >= rows.len() || !equal(&rows[stop].text,b"}") { return None; }
+            let stmts = statements(&rows[i+1..stop],&mut env,&variants,&delimiters,&mut loops,stop-i)?;
+            if stmts.len() == 0 { return None; }
+            indented(&mut out,&stmts)?;
+            i = stop+1;
+        } else {
+            if rest.len() == 0 || !ends_with(&rest,b",") { return None; }
+            let statement = concat(&rest[0..rest.len()-1],b";")?;
+            let mut single: Vec<Line> = vec_new();
+            let room = vec_try_reserve(&mut single,1);
+            if !room { return None; }
+            vec_push(&mut single,Line { indent:0,text:statement });
+            let stmts = statements(&single,&mut env,&variants,&delimiters,&mut loops,1)?;
+            indented(&mut out,&stmts)?;
+            i += 1;
+        }
+    }
+    if seen.len() != variants.len() { return None; }
+    put(&mut out,b"termination_by structural t\n");
+    for j in 0usize..loops.definitions.len() {
+        if j >= loops.definitions.len() { return None; }
+        put(&mut out,&loops.definitions[j]);
+    }
+    put(&mut out,b"end\n\n/-- \x60Printer::atomic\x60; the arms above use this body in place of each call. -/\ndef printAtomic (t : Term) : PM Unit :=\n");
+    if delimiters.len() != 2 { return None; }
+    let atomic = render_two(b"  if isAtomic t then term t else push @0@ *> term t *> push @1@\n\nend NativeProof.StatementTermSource\n",
+        &delimiters[0],&delimiters[1])?;
+    put(&mut out,&atomic);
+    finish(out)
+}

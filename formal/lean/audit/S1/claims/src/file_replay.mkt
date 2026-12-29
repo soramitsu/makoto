@@ -1,0 +1,113 @@
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::decimal::canonical_u64;
+use std::json::field;
+use std::json::item;
+use std::json_array::reverse;
+use std::json_edit::remove_item;
+use std::json_edit::replace_value;
+use std::json_members::add;
+use std::json_members::object;
+use std::json_object::unique_names;
+use std::json_string::encode;
+use std::json_text::compact;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::makoto_digest::key;
+use std::source_text::replace_unique;
+
+fn checked(raw: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let doc = compact(&raw)?;
+    if !unique_names(&doc) { return None; }
+    Some(doc)
+}
+
+pub fn payload(core: &[u8], observed: &[u8], manifest: &[u8], prelude: &[u8], v2: &[u8], source: &[u8])
+    -> Option<Vec<u8>> {
+    if core.len() == 0 || source.len() == 0 { return None; }
+    let rows = checked(&observed)?;
+    let release = checked(&manifest)?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"core",&core,true)?;
+    add(&mut fields,b"observed",&rows,false)?;
+    add(&mut fields,b"ofuda",&release,false)?;
+    add(&mut fields,b"prelude",&prelude,true)?;
+    add(&mut fields,b"v2",&v2,true)?;
+    add(&mut fields,b"source",&source,true)?;
+    object(&fields)
+}
+
+pub fn change(kind: &[u8], data: &[u8]) -> Option<Vec<u8>> {
+    if data.len() == 0 || kind.len() == 0 { return None; }
+    if equal(&kind,b"newline") { return concat(&data,b"\n"); }
+    if equal(&kind,b"space") { return concat(&data,b" "); }
+    let doc = checked(&data)?;
+    if equal(&kind,b"rules") {
+        return replace_value(&doc,field(&doc,0,b"rules"),b"1");
+    }
+    if equal(&kind,b"order") {
+        return reverse(&doc,field(&doc,0,b"goals"));
+    }
+    if equal(&kind,b"assumptions") {
+        return replace_value(&doc,field(&doc,0,b"assumptions"),b"[\"extra\"]");
+    }
+    if equal(&kind,b"short") {
+        let pos = field(&doc,0,b"obligations");
+        let entries = array_offsets(&doc,pos)?;
+        if entries.len() != 16 { return None; }
+        return remove_item(&doc,pos,15);
+    }
+    if equal(&kind,b"base") {
+        let id = string(&doc,field(&doc,0,b"core"))?;
+        let value = encode(&id)?;
+        return replace_value(&doc,field(&doc,0,b"base"),&value);
+    }
+    None
+}
+
+pub fn weaken(plan: &[u8], source: &[u8], index: &[u8]) -> Option<Vec<u8>> {
+    if source.len() == 0 || plan.len() == 0 { return None; }
+    let n = canonical_u64(&index)?;
+    if n >= 16 { return None; }
+    let doc = checked(&plan)?;
+    let row = item(&doc,field(&doc,0,b"statements"),n as usize);
+    let typ = string(&doc,item(&doc,row,1))?;
+    let marker = concat(&typ,b" := by\n")?;
+    let altered = concat(&typ,b" ∧ False := by\n")?;
+    replace_unique(&source,&marker,&altered)
+}
+
+pub fn extract(kind: &[u8], data: &[u8]) -> Option<Vec<u8>> {
+    if kind.len() == 0 || data.len() == 0 { return None; }
+    let doc = checked(&data)?;
+    if equal(&kind,b"key") {
+        let first = item(&doc,field(&doc,0,b"obligations"),0);
+        let digest = string(&doc,field(&doc,first,b"evidence"))?;
+        return key(&digest);
+    }
+    if equal(&kind,b"base") {
+        let digest = string(&doc,field(&doc,0,b"base"))?;
+        let valid = key(&digest)?;
+        return Some(digest);
+    }
+    if equal(&kind,b"audit") { return string(&doc,field(&doc,0,b"audit_tail")); }
+    if !equal(&kind,b"ids") { return None; }
+    let pairs = array_offsets(&doc,field(&doc,0,b"statements"))?;
+    if pairs.len() != 16 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..pairs.len() {
+        if i >= pairs.len() { return None; }
+        let pos = item(&doc,pairs[i],0);
+        let name = string(&doc,pos)?;
+        if name.len() == 0 { return None; }
+        if i > 0 { put(&mut out,b","); }
+        put_json(&mut out,&doc,pos)?;
+    }
+    put(&mut out,b"]");
+    finish(out)
+}

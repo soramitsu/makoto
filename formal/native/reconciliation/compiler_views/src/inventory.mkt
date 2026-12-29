@@ -1,0 +1,503 @@
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::size;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_pool::entry;
+use std::byte_pool::ordered;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_value::string;
+
+fn prefixes(text: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"case_ cleanup_ end_cleanup_ end_function_ end_block_exception_ finish_match_ for_start_ for_end_ loop_start_ loop_end_ zcbz3 zgsz3 zgaz3 zghz3 zuz3");
+    // The source variable in a shadow name is itself part of its family.
+    if std::bytes::find(&text,b"shadowz3",0) < text.len() {
+        let mut i = 0usize;
+        let mut seen = pool();
+        while i < text.len()
+            decreases text.len()-i
+        {
+            let s = std::c_tokens::next(&text,i)?;
+            if s.start == s.end { break; }
+            if s.end <= i || s.start >= s.end || s.end > text.len() { return None; }
+            i = s.end;
+            if text[s.start] != 122 { continue; }
+            let mut p = s.end;
+            while p > s.start && p <= text.len() && text[p-1] >= 48 && text[p-1] <= 57
+                decreases p
+            { p -= 1; }
+            // Include the last '3' from the z3 introducer.
+            if p >= s.end || p <= s.start || p >= text.len() || s.end-p < 2 ||
+               p-s.start < 9 || text[p] != 51 ||
+               !std::bytes::ends_with(&text[s.start..p],b"shadowz") { continue; }
+            let next = size(&seen);
+            let id = intern(&mut seen,&text[s.start..p+1])?;
+            if id == next {
+                put(&mut out,b" ");
+                put(&mut out,&text[s.start..p+1]);
+            }
+        }
+    }
+    finish(out)
+}
+
+fn compare_tokens(a: &[u8], b: &[u8]) -> Option<usize> uses alloc {
+    let left = std::c_tokens::canonical(&a)?;
+    let right = std::c_tokens::canonical(&b)?;
+    if equal(&left,&right) { return Some(1); }
+    let families = prefixes(&a)?;
+    let count = std::c_tokens::numbered_bindings(&a,&b,&families)?;
+    if count == 0 { return None; }
+    Some(2)
+}
+
+pub fn category(left: &[u8], right: &[u8]) -> usize {
+    if equal(&left,&right) { return 0; }
+    match compare_tokens(&left,&right) {
+        Some(n) => { if n < 3 { n } else { 3 } },
+        None => 3,
+    }
+}
+
+struct Catalog {
+    names: Pool,
+    spans: Vec<[usize;4]>,
+    order: Vec<usize>,
+}
+
+fn scan(code: &[u8]) -> Option<Catalog> uses alloc {
+    let mut names = pool();
+    let spans = std::c_tokens::definition_spans(&code,b"z")?;
+    for i in 0usize..spans.len() {
+        if i >= spans.len() { return None; }
+        let s = spans[i];
+        let a = s[0];
+        let b = s[1];
+        if a >= b || b > code.len() { return None; }
+        let id = intern(&mut names,&code[a..b])?;
+        if id != i { return None; }
+    }
+    let order = ordered(&names)?;
+    Some(Catalog { names:names, spans:spans, order:order })
+}
+
+fn label(out: &mut Writer, code: usize) uses alloc {
+    if code == 0 { put(&mut out,b"\"identical\""); }
+    else if code == 1 { put(&mut out,b"\"lexical\""); }
+    else if code == 2 { put(&mut out,b"\"renumbered\""); }
+    else { put(&mut out,b"\"other\""); }
+}
+
+fn summary(out: &mut Writer, counts: &[usize;4]) uses alloc {
+    put(&mut out,b"{");
+    let mut any = false;
+    for i in 0usize..4 {
+        if counts[i] == 0 { continue; }
+        if any { put(&mut out,b","); }
+        any = true;
+        label(&mut out,i);
+        put(&mut out,b":");
+        number(&mut out,counts[i] as u64);
+    }
+    put(&mut out,b"}");
+}
+
+fn difference(out: &mut Writer, source: &Catalog, other: &Catalog) -> Option<()> uses alloc {
+    put(&mut out,b"[");
+    let mut any = false;
+    for j in 0usize..source.order.len() {
+        if j >= source.order.len() { return None; }
+        let key = entry(&source.names,source.order[j])?;
+        if locate(&other.names,&key) != None { continue; }
+        if any { put(&mut out,b","); }
+        any = true;
+        put(&mut out,b"\"");
+        put(&mut out,&key);
+        put(&mut out,b"\"");
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn classify(a: &[u8], b: &[u8], left: &Catalog, right: &Catalog, complete: bool, selected: &Pool) -> Option<Vec<usize>> uses alloc {
+    let mut tags: Vec<usize> = vec_new();
+    for i in 0usize..left.spans.len() {
+        if i >= left.spans.len() { return None; }
+        let key = entry(&left.names,i)?;
+        let mut tag = 4usize;
+        let target = if complete || locate(&selected,&key) != None { locate(&right.names,&key) } else { None };
+        match target {
+            Some(j) => {
+                if j >= right.spans.len() { return None; }
+                let x = left.spans[i];
+                let y = right.spans[j];
+                let p = x[2];
+                let q = x[3];
+                let r = y[2];
+                let s = y[3];
+                if p > q || q > a.len() || r > s || s > b.len() { return None; }
+                tag = category(&a[p..q],&b[r..s]);
+            },
+            None => {},
+        }
+        let room = vec_try_reserve(&mut tags,1);
+        if !room { return None; }
+        vec_push(&mut tags,tag);
+    }
+    Some(tags)
+}
+
+fn increase(counts: &mut [usize;4], tag: usize) -> Option<()> {
+    if tag >= 4 || counts[tag] == usize::MAX { return None; }
+    counts[tag] += 1;
+    Some(())
+}
+
+fn select(key: &[u8], names: &Pool, tags: &[usize], seen: &mut Pool, counts: &mut [usize;4])
+    -> Option<()> uses alloc
+{
+    let i = locate(&names,&key)?;
+    if i >= tags.len() { return None; }
+    let next = size(&seen);
+    let id = intern(&mut seen,&key)?;
+    if id != next { return None; }
+    increase(&mut counts,tags[i])
+}
+
+fn requested(doc: &[u8]) -> Option<Pool> uses alloc {
+    let sections = member_offsets(&doc,0)?;
+    let mut choices = pool();
+    for i in 0usize..sections.len() {
+        if i >= sections.len() { return None; }
+        let keys = array_offsets(&doc,sections[i].value)?;
+        for j in 0usize..keys.len() {
+            if j >= keys.len() { return None; }
+            let key = string(&doc,keys[j])?;
+            intern(&mut choices,&key)?;
+        }
+    }
+    Some(choices)
+}
+
+fn groups(out: &mut Writer, doc: &[u8], names: &Pool, tags: &[usize], dispatch: bool)
+    -> Option<()> uses alloc
+{
+    let mut seen = pool();
+    let sections = member_offsets(&doc,0)?;
+    put(&mut out,b"{");
+    if dispatch {
+        let mut calls = [0usize;4];
+        for i in 0usize..tags.len() {
+            let key = entry(&names,i)?;
+            if starts_with(&key,b"z__Decode") && !starts_with(&key,b"z__DecodeExecute") {
+                select(&key,&names,&tags,&mut seen,&mut calls)?;
+            }
+        }
+        put(&mut out,b"\"dispatch\":");
+        summary(&mut out,&calls);
+    }
+    for i in 0usize..sections.len() {
+        if i >= sections.len() { return None; }
+        let name = string(&doc,sections[i].key)?;
+        if dispatch && equal(&name,b"dispatch") { return None; }
+        if dispatch || i > 0 { put(&mut out,b","); }
+        put_json(&mut out,&doc,sections[i].key)?;
+        put(&mut out,b":");
+        let mut counts = [0usize;4];
+        if dispatch {
+            let entries = member_offsets(&doc,sections[i].value)?;
+            for j in 0usize..entries.len() {
+                if j >= entries.len() { return None; }
+                let args = array_offsets(&doc,entries[j].value)?;
+                if args.len() == 0 { return None; }
+                let key = string(&doc,args[0])?;
+                select(&key,&names,&tags,&mut seen,&mut counts)?;
+            }
+        } else {
+            let keys = array_offsets(&doc,sections[i].value)?;
+            for j in 0usize..keys.len() {
+                if j >= keys.len() { return None; }
+                let key = string(&doc,keys[j])?;
+                select(&key,&names,&tags,&mut seen,&mut counts)?;
+            }
+        }
+        summary(&mut out,&counts);
+    }
+    put(&mut out,b"}");
+    Some(())
+}
+
+pub fn compare(prior: &[u8], current: &[u8], bindings: &[u8], dispatch: bool, complete: bool)
+    -> Option<Vec<u8>> {
+    let left = scan(&prior)?;
+    let right = scan(&current)?;
+    if dispatch && !complete { return None; }
+    let subset = if complete { pool() } else { requested(&bindings)? };
+    let tags = classify(&prior,&current,&left,&right,complete,&subset)?;
+    let mut out = writer();
+    put(&mut out,b"{\"old\":");
+    number(&mut out,size(&left.names) as u64);
+    put(&mut out,b",\"fresh\":");
+    number(&mut out,size(&right.names) as u64);
+    put(&mut out,b",\"removed\":");
+    difference(&mut out,&left,&right)?;
+    put(&mut out,b",\"added\":");
+    difference(&mut out,&right,&left)?;
+    put(&mut out,b",\"groups\":");
+    groups(&mut out,&bindings,&left.names,&tags,dispatch)?;
+    put(&mut out,b",\"definitions\":{");
+    let mut totals = [0usize;4];
+    let mut any = false;
+    for j in 0usize..left.order.len() {
+        if j >= left.order.len() { return None; }
+        let i = left.order[j];
+        if i >= tags.len() { return None; }
+        if tags[i] == 4 { continue; }
+        let key = entry(&left.names,i)?;
+        increase(&mut totals,tags[i])?;
+        if any { put(&mut out,b","); }
+        any = true;
+        put(&mut out,b"\"");
+        put(&mut out,&key);
+        put(&mut out,b"\":");
+        label(&mut out,tags[i]);
+    }
+    put(&mut out,b"},\"totals\":");
+    summary(&mut out,&totals);
+    put(&mut out,b"}");
+    let bytes = finish(out)?;
+    if bytes.len() <= 2 { return None; }
+    Some(bytes)
+}
+
+pub fn index(code: &[u8]) -> Option<Vec<u8>> {
+    let entries = std::c_tokens::definition_spans(&code,b"z")?;
+    let mut out = writer();
+    put(&mut out,b"{");
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let row = entries[i];
+        let a = row[0];
+        let b = row[1];
+        if a >= b || b > code.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"\"");
+        put(&mut out,&code[a..b]);
+        put(&mut out,b"\":[");
+        number(&mut out,row[2] as u64);
+        put(&mut out,b",");
+        number(&mut out,row[3] as u64);
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"}");
+    let data = finish(out)?;
+    if data.len() < 2 { return None; }
+    Some(data)
+}
+
+pub fn mapping(left: &[u8], right: &[u8]) -> Option<Vec<u8>> {
+    let families = prefixes(&left)?;
+    let pairs = std::c_tokens::numbered_pairs(&left,&right,&families)?;
+    let mut out = writer();
+    put(&mut out,b"{");
+    let mut any = false;
+    for i in 0usize..pairs.len() {
+        if i >= pairs.len() { return None; }
+        let e = pairs[i];
+        let a = e[0];
+        let b = e[1];
+        let c = e[2];
+        let d = e[3];
+        if a >= b || b > left.len() || c >= d || d > right.len() { return None; }
+        if equal(&left[a..b],&right[c..d]) { continue; }
+        if any { put(&mut out,b","); }
+        any = true;
+        put(&mut out,b"\"");
+        put(&mut out,&left[a..b]);
+        put(&mut out,b"\":\"");
+        put(&mut out,&right[c..d]);
+        put(&mut out,b"\"");
+    }
+    put(&mut out,b"}");
+    let data = finish(out)?;
+    if data.len() < 2 { return None; }
+    Some(data)
+}
+
+pub fn tokens(code: &[u8]) -> Option<Vec<u8>> {
+    let mut out = writer();
+    put(&mut out,b"\n");
+    let mut p = 0usize;
+    while p < code.len()
+        decreases code.len()-p
+    {
+        let item = std::c_tokens::next(&code,p)?;
+        if item.start == item.end { break; }
+        put(&mut out,&code[item.start..item.end]);
+        put(&mut out,b"\n");
+        p = item.next;
+    }
+    let data = finish(out)?;
+    if data.len() == 0 { return None; }
+    Some(data)
+}
+
+// Prefix a Sail name only after escaping each literal z. C names already
+// obtained from source table calls have undergone this encoding.
+fn decoded(doc: &[u8], pos: usize, unique: bool) -> Option<Vec<u8>> uses alloc {
+    let values = member_offsets(&doc,pos)?;
+    let mut names = pool();
+    let mut out = writer();
+    put(&mut out,b"[");
+    let mut any = false;
+    for i in 0usize..values.len() {
+        if i >= values.len() { return None; }
+        let text = string(&doc,values[i].value)?;
+        let escaped = std::source_text::replace_all(&text,b"z",b"zz")?;
+        let symbol = std::bytes::concat(b"z",&escaped)?;
+        if unique {
+            let next = size(&names);
+            let id = intern(&mut names,&symbol)?;
+            if id != next { continue; }
+        }
+        if any { put(&mut out,b","); }
+        any = true;
+        let quoted = std::json_string::encode_ascii(&symbol)?;
+        put(&mut out,&quoted);
+    }
+    put(&mut out,b"]");
+    let data = finish(out)?;
+    std::json_array::sorted_strings(&data,0,unique)
+}
+
+fn reached_calls(doc: &[u8], pos: usize, decoder: usize) -> Option<Vec<u8>> uses alloc {
+    let tags = std::json_object::index(&doc,decoder)?;
+    let rows = member_offsets(&doc,pos)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    let mut any = false;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let fields = array_offsets(&doc,rows[i].value)?;
+        if fields.len() != 2 { return None; }
+        let tag = std::json_value::encoded(&doc,fields[1])?;
+        if std::json_object::get(&tags,&tag) == None { continue; }
+        if any { put(&mut out,b","); }
+        any = true;
+        put_json(&mut out,&doc,rows[i].key)?;
+    }
+    put(&mut out,b"]");
+    let data = finish(out)?;
+    std::json_array::sorted_strings(&data,0,true)
+}
+
+fn expanded(doc: &[u8], pos: usize, prefix: &[u8], tail: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let entries = array_offsets(&doc,pos)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        let text = string(&doc,entries[i])?;
+        let key = std::bytes::concat(&prefix,&text)?;
+        let quoted = std::json_string::encode_ascii(&key)?;
+        put(&mut out,&quoted);
+    }
+    if entries.len() > 0 && tail.len() > 0 { put(&mut out,b","); }
+    put(&mut out,&tail);
+    put(&mut out,b"]");
+    finish(out)
+}
+
+pub fn targets(doc: &[u8]) -> Option<Vec<u8>> {
+    let input = std::json_object::index(&doc,0)?;
+    let reached = std::json_object::index(&doc,std::json_object::get(&input,b"reached")?)?;
+    let decoder = std::json_object::get(&reached,b"decoder")?;
+    let calls = reached_calls(&doc,std::json_object::get(&input,b"calls")?,decoder)?;
+    let names = decoded(&doc,decoder,true)?;
+    if !equal(&calls,&names) { return None; }
+    let execution = decoded(&doc,std::json_object::get(&reached,b"execution")?,false)?;
+    let tables = expanded(&doc,std::json_object::get(&input,b"groups")?,b"z__DecodeA64_",b"")?;
+    let profiles = expanded(&doc,std::json_object::get(&input,b"profiles")?,b"z",
+        b"\"zBRBEBranch\",\"zSPEBranch\",\"zSPEBranch__1\"")?;
+    let helpers = expanded(&doc,std::json_object::get(&input,b"helpers")?,b"z",b"\"zExtend\"")?;
+    let mut fields: Vec<u8> = vec_new();
+    std::json_members::add(&mut fields,b"tables",&tables,false)?;
+    std::json_members::add(&mut fields,b"decoders",&names,false)?;
+    std::json_members::add(&mut fields,b"instructions",&execution,false)?;
+    std::json_members::add(&mut fields,b"profiles",&profiles,false)?;
+    std::json_members::add(&mut fields,b"helpers",&helpers,false)?;
+    std::json_members::add(&mut fields,b"system",b"[\"zstep_model\",\"z__TryDecodeExecute\",\"zAArch64_TranslateAddress\"]",false)?;
+    std::json_members::object(&fields)
+}
+
+// Classify the first conflict only after the full comparison has failed.
+// These distinctions are inspected by the helper mutation tests.
+pub fn conflict(left: &[u8], right: &[u8]) -> Option<u8> {
+    let families = prefixes(&left)?;
+    let mut seen = pool();
+    let mut used = pool();
+    let mut i = 0usize;
+    let mut j = 0usize;
+    while i < left.len()
+        decreases left.len()-i
+    {
+        let a = std::c_tokens::next(&left,i)?;
+        if a.start == a.end { break; }
+        let b = std::c_tokens::next(&right,j)?;
+        if b.start == b.end { return None; }
+        let x = std::bytes::copy(&left[a.start..a.end])?;
+        let y = std::bytes::copy(&right[b.start..b.end])?;
+        i = a.next;
+        j = b.next;
+        let numbered = std::c_tokens::numbered_bindings(&x,&x,&families)?;
+        if numbered == 0 {
+            if !equal(&x,&y) { return None; }
+            continue;
+        }
+        if std::c_tokens::numbered_bindings(&x,&y,&families) == None { return Some(1); }
+        let old_count = size(&seen);
+        let expected = intern(&mut seen,&x)?;
+        let actual = intern(&mut used,&y)?;
+        if expected != actual {
+            if expected == old_count { return Some(2); }
+            return Some(3);
+        }
+    }
+    None
+}
+
+pub fn rename(code: &[u8], names: &[u8]) -> Option<Vec<u8>> {
+    if names.len() < 2 { return None; }
+    let changes = std::json_object::index(&names,0)?;
+    let mut out = writer();
+    let mut i = 0usize;
+    while i < code.len()
+        decreases code.len()-i
+    {
+        let item = std::c_tokens::next(&code,i)?;
+        put(&mut out,&code[i..item.start]);
+        if item.start == item.end { break; }
+        match std::json_object::get(&changes,&code[item.start..item.end]) {
+            Some(pos) => {
+                let key = string(&names,pos)?;
+                let symbol = std::byte_fields::identifier(&key,0)?;
+                if symbol.start != 0 || symbol.end != key.len() { return None; }
+                put(&mut out,&key);
+            },
+            None => { put(&mut out,&code[item.start..item.end]); },
+        }
+        i = item.next;
+    }
+    finish(out)
+}

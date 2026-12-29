@@ -1,0 +1,227 @@
+use std::bytes::equal;
+use std::bytes::append;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::integer;
+use std::byte_writer::finish;
+use std::byte_writer::Writer;
+use std::json::field;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::signed;
+use std::json_value::boolean;
+use std::json_object::index;
+use std::json_object::get;
+use std::byte_index::Key;
+use std::byte_index::sort_unique;
+use std::decimal::digits;
+use std::sha256::hex;
+use std::source_text::replace_unique;
+
+fn natural(doc: &[u8], pos: usize, key: &[u8]) -> Option<u64> {
+    unsigned(&doc,field(&doc,pos,&key))
+}
+
+fn truth(out: &mut Writer, value: bool) uses alloc {
+    if value { put(&mut out,b"true"); }
+    else { put(&mut out,b"false"); }
+}
+
+pub fn forms(doc: &[u8], template: &[u8]) -> Option<Vec<u8>> {
+    let digest = hex(&template);
+    if !equal(&digest,b"ee45521482d7dfeb03b8c5cf090dc2502f32e3a2ee5c3a91965abac990262e9e") { return None; }
+    let items = array_offsets(&doc,0)?;
+    if items.len() != 96 { return None; }
+    let mut out = writer();
+    for i in 0usize..items.len() {
+        if i >= items.len() { return None; }
+        let pos = items[i];
+        if i != 0 { put(&mut out,b",\n"); }
+        put(&mut out,b"  ⟨");
+        number(&mut out,natural(&doc,pos,b"word")?);
+        put(&mut out,b",");
+        number(&mut out,natural(&doc,pos,b"tag")?);
+        put(&mut out,b",");
+        number(&mut out,natural(&doc,pos,b"width")?);
+        put(&mut out,b",");
+        number(&mut out,natural(&doc,pos,b"count")?);
+        put(&mut out,b",");
+        truth(&mut out,boolean(&doc,field(&doc,pos,b"to_float"))?);
+        put(&mut out,b",");
+        truth(&mut out,boolean(&doc,field(&doc,pos,b"unsigned"))?);
+        put(&mut out,b",");
+        integer(&mut out,signed(&doc,field(&doc,pos,b"mode"))?);
+        put(&mut out,b"⟩");
+    }
+    let body = finish(out)?;
+    let text = replace_unique(&template,b"#FORMS",&body)?;
+    if text.len() < template.len() { return None; }
+    Some(text)
+}
+
+struct Site {
+    pos: usize,
+    tag: u64,
+    mask: u64,
+    base: u64,
+    need: u64,
+    count: u64,
+}
+
+fn sites(doc: &[u8]) -> Option<Vec<Site>> uses alloc {
+    let bindings = array_offsets(&doc,field(&doc,0,b"bindings"))?;
+    let mut out: Vec<Site> = vec_new();
+    let mut prior = 0u64;
+    for i in 0usize..bindings.len() {
+        if i >= bindings.len() { return None; }
+        let pos = bindings[i];
+        let target = string(&doc,field(&doc,pos,b"execute"))?;
+        if shape::family(&target) == 3 { continue; }
+        let tag = natural(&doc,pos,b"tag")?;
+        if tag <= prior { return None; }
+        prior = tag;
+        let mask = natural(&doc,pos,b"mask")?;
+        let base = natural(&doc,pos,b"base")?;
+        if (mask & 1023) != 0 || mask > 4294967295 || (base & mask) != base { return None; }
+        // The low ten bits name the two registers. Every remaining
+        // unmasked bit doubles the number of required representatives.
+        let mut count = 1u64;
+        for bit in 10u32..32u32 {
+            if ((mask >> bit) & 1) == 0 {
+                if count > 108 { return None; }
+                count = count*2;
+            }
+        }
+        let room = vec_try_reserve(&mut out,1);
+        if !room { return None; }
+        vec_push(&mut out,Site { pos:pos,tag:tag,mask:mask,base:base,need:count,count:0 });
+    }
+    if out.len() != 48 { return None; }
+    Some(out)
+}
+
+struct Candidate {
+    word: u64,
+    pos: usize,
+    binding: usize,
+    valid: bool,
+}
+
+fn record(sites: &mut [Site], word: u64, tag: u64) -> Option<usize> {
+    for i in 0usize..sites.len() {
+        if i >= sites.len() { return None; }
+        if sites[i].tag == tag {
+            if (word & sites[i].mask) != sites[i].base || sites[i].count >= 108 { return None; }
+            sites[i].count += 1;
+            return Some(sites[i].pos);
+        }
+    }
+    None
+}
+
+fn admitted(out: &mut Writer, doc: &[u8], pos: usize) -> Option<()> uses alloc {
+    let width = natural(&doc,pos,b"width")?;
+    let count = natural(&doc,pos,b"count")?;
+    let mode = signed(&doc,field(&doc,pos,b"mode"))?;
+    if count == 0 || count > 8 { return None; }
+    let total = if width == 16 { count*16 }
+                else if width == 32 { count*32 }
+                else if width == 64 { count*64 }
+                else { return None; };
+    if total > 128 { return None; }
+    put(&mut out,b"some ⟨");
+    number(&mut out,width);
+    put(&mut out,b",");
+    number(&mut out,total);
+    put(&mut out,b",");
+    number(&mut out,count);
+    put(&mut out,b"⟩,");
+    if mode >= 0 {
+        put(&mut out,b"some ");
+        integer(&mut out,mode);
+    } else { put(&mut out,b"none"); }
+    put(&mut out,b",");
+    truth(&mut out,boolean(&doc,field(&doc,pos,b"unsigned"))?);
+    Some(())
+}
+
+fn emit(out: &mut Writer, doc: &[u8], c: &Candidate) -> Option<()> uses alloc {
+    let shape = shape::prototype(&doc,c.binding)?;
+    let label = shape::label(shape.family)?;
+    put(&mut out,b"  ⟨");
+    number(&mut out,natural(&doc,c.binding,b"tag")?);
+    put(&mut out,b",");
+    number(&mut out,c.word >> 10);
+    put(&mut out,b",⟨.");
+    put(&mut out,&label);
+    put(&mut out,b",");
+    truth(&mut out,shape.half);
+    put(&mut out,b",");
+    truth(&mut out,shape.scalar);
+    put(&mut out,b"⟩,");
+    if c.valid { admitted(&mut out,&doc,c.pos)?; }
+    else { put(&mut out,b"none,none,false"); }
+    put(&mut out,b"⟩");
+    Some(())
+}
+
+pub fn words(doc: &[u8], template: &[u8]) -> Option<Vec<u8>> {
+    let digest = hex(&template);
+    if !equal(&digest,b"5c24fee9029397b535429f3365a42dee67cbd260f6ea6f03a053c0a37a06e101") { return None; }
+    let mut active = sites(&doc)?;
+    let tags = index(&doc,field(&doc,0,b"tags"))?;
+    let accepted = array_offsets(&doc,field(&doc,0,b"forms"))?;
+    let omitted = array_offsets(&doc,field(&doc,0,b"rejected"))?;
+    if accepted.len() != 96 || omitted.len() != 12 { return None; }
+    let mut order: Vec<Key> = vec_new();
+    let mut text: Vec<u8> = vec_new();
+    let mut items: Vec<Candidate> = vec_new();
+    for i in 0usize..108usize {
+        let valid = i < 96;
+        let mut pos = 0usize;
+        if valid {
+            if i >= accepted.len() { return None; }
+            pos = accepted[i];
+        } else {
+            if i < 96 || i-96 >= omitted.len() { return None; }
+            pos = omitted[i-96];
+        }
+        let word = if valid { natural(&doc,pos,b"word")? } else { unsigned(&doc,pos)? };
+        if word > 4294967295 || (word & 1023) != 32 { return None; }
+        let name = digits(word)?;
+        let tag = unsigned(&doc,get(&tags,&name)?)?;
+        if valid && natural(&doc,pos,b"tag")? != tag { return None; }
+        let p = record(&mut active,word,tag)?;
+        // Sort and reject duplicate high fields in one pass over the keys.
+        let mut key = [0u8;4];
+        let saved = std::big_endian::store_uint(&mut key,0,4,(word >> 10) as u128);
+        let start = text.len();
+        let added = append(&mut text,&key);
+        if !saved || !added { return None; }
+        let ready = vec_try_reserve(&mut order,1);
+        if !ready { return None; }
+        vec_push(&mut order,Key { start:start,end:text.len(),value:i });
+        let room = vec_try_reserve(&mut items,1);
+        if !room { return None; }
+        vec_push(&mut items,Candidate { word:word,pos:pos,binding:p,valid:valid });
+    }
+    for i in 0usize..active.len() {
+        if i >= active.len() || active[i].count != active[i].need { return None; }
+    }
+    let distinct = sort_unique(&text,&mut order);
+    if !distinct || order.len() != 108 { return None; }
+    let mut out = writer();
+    for i in 0usize..order.len() {
+        if i >= order.len() { return None; }
+        let k = order[i].value;
+        if k >= items.len() { return None; }
+        if i != 0 { put(&mut out,b",\n"); }
+        emit(&mut out,&doc,&items[k])?;
+    }
+    let body = finish(out)?;
+    let source = replace_unique(&template,b"#PATTERNS",&body)?;
+    if source.len() < template.len() { return None; }
+    Some(source)
+}

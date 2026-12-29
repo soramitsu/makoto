@@ -1,0 +1,179 @@
+use fixture::Fixture;
+use verify::Object;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::json::field;
+use std::json::item;
+use std::json_edit::replace_value;
+use std::json_edit::swap_values;
+use std::json_edit::overlay;
+use std::json_order::sorted_utf8;
+use std::json_string::encode;
+use std::template::render_one;
+
+fn value(doc: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc {
+    let stop = std::json::end(&doc,pos);
+    if pos >= stop || stop > doc.len() { return None; }
+    copy(&doc[pos..stop])
+}
+
+fn ob(doc: &[u8], i: usize, name: &[u8]) -> usize {
+    field(&doc,item(&doc,field(&doc,0,b"obligations"),i),&name)
+}
+
+fn swap(doc: &[u8], list: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let pos = field(&doc,0,&list);
+    swap_values(&doc,item(&doc,pos,0),item(&doc,pos,1))
+}
+
+fn expect(doc: &[u8], source: &[u8], objects: &[Object], prelude: &[u8], accept: bool)
+    -> Option<()> uses alloc,fs {
+    match verify::check(&doc,&source,&prelude,b"",&objects) {
+        Some(report) => { if accept && report.count == 2 { return Some(()); } },
+        None => { if !accept { return Some(()); } },
+    }
+    None
+}
+
+fn refused(f: &Fixture, prelude: &[u8], doc: &[u8]) -> Option<()> uses alloc,fs {
+    expect(&doc,&f.source,&f.objects,&prelude,false)
+}
+
+fn altered(f: &Fixture, prelude: &[u8], pos: usize, new_value: &[u8]) -> Option<()> uses alloc,fs {
+    let changed = replace_value(&f.doc,pos,&new_value)?;
+    refused(&f,&prelude,&changed)
+}
+
+// Update the content address after changing a certificate. The check
+// must reject a wrong embedded identity even when the digest is correct.
+fn rehash(f: &Fixture, prelude: &[u8], cert: &[u8], accept: bool) -> Option<()> uses alloc,fs {
+    if f.objects.len() != 2 { return None; }
+    let data = sorted_utf8(&cert)?;
+    let address = std::makoto_digest::v1(b"evidence",&data)?;
+    let key = std::makoto_digest::key(&address)?;
+    let quoted = encode(&address)?;
+    let doc = replace_value(&f.doc,ob(&f.doc,0,b"evidence"),&quoted)?;
+    let mut objects: Vec<Object> = vec_new();
+    let room = vec_try_reserve(&mut objects,1);
+    if !room { return None; }
+    vec_push(&mut objects,Object { key:key, data:data });
+    let second = Object { key:copy(&f.objects[1].key)?, data:copy(&f.objects[1].data)? };
+    let slot = vec_try_reserve(&mut objects,1);
+    if !slot { return None; }
+    vec_push(&mut objects,second);
+    expect(&doc,&f.source,&objects,&prelude,accept)
+}
+
+fn certificate(f: &Fixture, prelude: &[u8], cert: &[u8], key: &[u8], replacement: &[u8])
+    -> Option<()> uses alloc,fs {
+    let changed = replace_value(&cert,field(&cert,0,&key),&replacement)?;
+    rehash(&f,&prelude,&changed,false)
+}
+
+fn legacy(prior: &Fixture, prelude: &[u8]) -> Option<()> uses alloc,fs {
+    if prior.objects.len() != 2 { return None; }
+    let source = replace_value(&prior.source,field(&prior.source,0,b"definitions"),b"\"def f := 2\\n\"")?;
+    expect(&prior.doc,&source,&prior.objects,&prelude,false)?;
+    let reordered = swap(&prior.source,b"statements")?;
+    expect(&prior.doc,&reordered,&prior.objects,&prelude,false)?;
+    let list = field(&prior.source,0,b"statements");
+    let original = value(&prior.source,item(&prior.source,list,0))?;
+    let duplicate = replace_value(&prior.source,item(&prior.source,list,1),&original)?;
+    expect(&prior.doc,&duplicate,&prior.objects,&prelude,false)?;
+    let reversed = swap(&prior.doc,b"obligations")?;
+    refused(&prior,&prelude,&reversed)?;
+    let first_goal = value(&prior.doc,ob(&prior.doc,0,b"goal"))?;
+    altered(&prior,&prelude,field(&prior.doc,0,b"base"),&first_goal)?;
+    let second_goal = value(&prior.doc,ob(&prior.doc,1,b"goal"))?;
+    certificate(&prior,&prelude,&prior.objects[0].data,b"goal",&second_goal)?;
+    let mut changed: Vec<Object> = vec_new();
+    for i in 0usize..prior.objects.len() {
+        if i >= prior.objects.len() { return None; }
+        let entry = Object { key:copy(&prior.objects[i].key)?, data:concat(&prior.objects[i].data,b" ")? };
+        let room = vec_try_reserve(&mut changed,1);
+        if !room { return None; }
+        vec_push(&mut changed,entry);
+    }
+    expect(&prior.doc,&prior.source,&changed,&prelude,false)
+}
+
+fn changes(f: &Fixture, prior: &Fixture, prelude: &[u8]) -> Option<usize> uses alloc,fs {
+    let tc = field(&f.doc,0,b"toolchain");
+    let legacy_tc = field(&prior.doc,0,b"toolchain");
+    let new_config = value(&f.doc,tc)?;
+    let prior_config = value(&prior.doc,legacy_tc)?;
+    altered(&prior,&prelude,legacy_tc,&new_config)?;
+    altered(&f,&prelude,tc,&prior_config)?;
+    let reordered = swap(&f.source,b"statements")?;
+    expect(&f.doc,&reordered,&f.objects,&prelude,false)?;
+    let changed = replace_value(&f.source,field(&f.source,0,b"definitions"),b"\"def f := 1\\n \"")?;
+    expect(&f.doc,&changed,&f.objects,&prelude,false)?;
+    let reversed = swap(&f.doc,b"obligations")?;
+    refused(&f,&prelude,&reversed)?;
+    let d = value(&f.doc,field(&f.doc,0,b"definitions"))?;
+    let kernel = field(&f.doc,tc,b"kernel");
+    altered(&f,&prelude,field(&f.doc,tc,b"ukehi_rules"),b"1")?;
+    altered(&f,&prelude,field(&f.doc,tc,b"ukehi_rules"),b"2.0")?;
+    altered(&f,&prelude,field(&f.doc,tc,b"saniwa_profile"),b"\"makoto-linear/3\"")?;
+    altered(&f,&prelude,field(&f.doc,tc,b"saniwa_profile"),b"\"makoto-linear/5\"")?;
+    altered(&f,&prelude,field(&f.doc,tc,b"makoto"),b"\"0.1.0\"")?;
+    altered(&f,&prelude,field(&f.doc,tc,b"portfolio"),b"\"linear-elimination/3\"")?;
+    altered(&f,&prelude,field(&f.doc,tc,b"prelude"),&d)?;
+    altered(&f,&prelude,field(&f.doc,kernel,b"version"),b"\"3\"")?;
+    altered(&f,&prelude,field(&f.doc,kernel,b"build"),&d)?;
+    Some(14)
+}
+
+fn mismatched(f: &Fixture, prior: &Fixture, prelude: &[u8], cert: &[u8]) -> Option<usize> uses alloc,fs {
+    let base = value(&prior.doc,field(&prior.doc,0,b"base"))?;
+    let goal = value(&prior.doc,ob(&prior.doc,0,b"goal"))?;
+    let other = value(&f.doc,ob(&f.doc,1,b"id"))?;
+    certificate(&f,&prelude,&cert,b"profile",b"\"makoto-linear/3\"")?;
+    certificate(&f,&prelude,&cert,b"base",&base)?;
+    certificate(&f,&prelude,&cert,b"goal",&goal)?;
+    certificate(&f,&prelude,&cert,b"id",&other)?;
+    Some(4)
+}
+
+fn specialized(f: &Fixture, prior: &Fixture, prelude: &[u8], profile: &[u8]) -> Option<usize> uses alloc,fs {
+    if f.objects.len() != 2 || prior.objects.len() != 2 { return None; }
+    let quoted = encode(&profile)?;
+    let cert = replace_value(&f.objects[0].data,field(&f.objects[0].data,0,b"profile"),&quoted)?;
+    rehash(&f,&prelude,&cert,true)?;
+    let tc = field(&f.doc,0,b"toolchain");
+    altered(&f,&prelude,field(&f.doc,tc,b"saniwa_profile"),&quoted)?;
+    let patch = render_one(b"{\"profile\":@0@,\"prepared\":true}",&quoted)?;
+    let foreign = overlay(&prior.objects[0].data,&patch)?;
+    rehash(&prior,&prelude,&foreign,false)?;
+    let unmarked = std::json_edit::remove_member(&cert,0,b"prepared")?;
+    rehash(&f,&prelude,&unmarked,false)?;
+    certificate(&f,&prelude,&cert,b"prepared",b"false")?;
+    certificate(&f,&prelude,&cert,b"prepared",b"1")?;
+    let unknown = render_one(b"\"@0@0\"",&profile)?;
+    certificate(&f,&prelude,&cert,b"profile",&unknown)?;
+    let n = mismatched(&f,&prior,&prelude,&cert)?;
+    if n != 4 { return None; }
+    Some(6+n)
+}
+
+pub fn run(prelude: &[u8], lean: &[u8]) -> Option<usize> {
+    if lean.len() == 0 || !fixture::framing(&lean) { return None; }
+    let prior = fixture::seed(&prelude,1)?;
+    expect(&prior.doc,&prior.source,&prior.objects,&prelude,true)?;
+    legacy(&prior,&prelude)?;
+    let f = fixture::seed(&prelude,2)?;
+    expect(&f.doc,&f.source,&f.objects,&prelude,true)?;
+    if f.objects.len() != 2 { return None; }
+    let general = changes(&f,&prior,&prelude)?;
+    let n = mismatched(&f,&prior,&prelude,&f.objects[0].data)?;
+    if n != 4 || general != 14 { return None; }
+    let mut total = general+n;
+    for i in 0usize..28usize {
+        let profile = profiles::prepared(i)?;
+        let count = specialized(&f,&prior,&prelude,&profile)?;
+        if count != 10 || total >= 298 { return None; }
+        total += count;
+    }
+    if total != 298 { return None; }
+    Some(total)
+}

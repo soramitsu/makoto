@@ -1,0 +1,213 @@
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::decimal_bytes;
+use std::byte_writer::finish;
+use std::bytes::repeat;
+use std::bytes::equal;
+use std::bytes::copy;
+use std::sha256::hex;
+use std::json::field;
+use std::json::count;
+use std::json::item;
+use std::json_value::unsigned;
+use std::little_endian::store32;
+use std::little_endian::store64;
+
+fn encode(out: &mut [u8], machine: &[u8], key: &[u8], n: usize, start: usize, wide: bool) -> bool {
+    let pos = field(&machine,0,&key);
+    if n > 143 || start > 452 || count(&machine,pos) != Some(n) { return false; }
+    for i in 0usize..n {
+        let x = match unsigned(&machine,item(&machine,pos,i)) {
+            Some(value) => value, None => { return false; },
+        };
+        if wide {
+            let ok = store64(&mut out,start+i*8,x);
+            if !ok { return false; }
+        } else {
+            if x > 0xffffffff { return false; }
+            let ok = store32(&mut out,start+i*4,x as u32);
+            if !ok { return false; }
+        }
+    }
+    true
+}
+
+fn pinned(input: &[u8], push: bool) -> bool uses io {
+    let code = hex(&input);
+    if push {
+        if equal(&code,b"fa5563c8856877fa0a17eb9dcb5336cff50a92a49a44c4955b8a2419d1c8204f") { return true; }
+        eprint_bytes(b"changed push input\n");
+        return false;
+    }
+    if equal(&code,b"3a75f45f04fb114feade641f7daeceed84072340ea32319eb2bdd264a6eba5a2") { return true; }
+    eprint_bytes(b"changed generator input\n");
+    false
+}
+
+pub fn pack(machine: &[u8], source: &[u8], push: bool) -> Option<Vec<u8>> {
+    if machine.len() == 0 { return None; }
+    if push {
+        let mut binary = repeat(0,572)?;
+        let ok = encode(&mut binary,&machine,b"words",143,0,false);
+        if !ok || unsigned(&machine,field(&machine,0,b"start")) != Some(0x10000701c) {
+            eprint_bytes(b"invalid push input\n");
+            return None;
+        }
+        if binary.len() != 572 || !pinned(&binary,true) { return None; }
+        let hash = hex(&source);
+        if !equal(&hash,b"88dac781e72b3a2fdafbf0574471435adfe1666f6e47683d17251a8dedeb99c1") {
+            eprint_bytes(b"changed local push interpreter\n");
+            return None;
+        }
+        return Some(binary);
+    }
+    let mut data = repeat(0,548)?;
+    let setup = encode(&mut data,&machine,b"setup",29,0,false);
+    if !setup { eprint_bytes(b"invalid setup\n"); return None; }
+    let body = encode(&mut data,&machine,b"body",84,116,false);
+    if !body { eprint_bytes(b"invalid body\n"); return None; }
+    let table = encode(&mut data,&machine,b"table",12,452,true);
+    if !table { eprint_bytes(b"invalid table\n"); return None; }
+    if data.len() != 548 || !pinned(&data,false) { return None; }
+    let hash = hex(&source);
+    if !equal(&hash,b"aea58c625de1fc034457b656ed7d6a1573c4ac806358f1abf7dec475969688a3") {
+        eprint_bytes(b"changed local generator interpreter\n");
+        return None;
+    }
+    Some(data)
+}
+
+fn word(i: usize) -> usize {
+    if 53 <= i && i < 82 { return 4*(i-53); }
+    if 101 <= i && i < 185 { return 116+4*(i-101); }
+    548
+}
+
+fn lane(i: usize) -> usize {
+    if i < 12 { return 452+8*i; }
+    548
+}
+
+// Keep the input edit and its expected first mismatch together. Position
+// is a byte offset into the packed image, before applying bit / 8.
+fn edit(input: &[u8], name: &[u8], pos: usize, bit: u32, why: &[u8])
+    -> Option<Vec<u8>> uses alloc
+{
+    let mut out = writer();
+    if input.len() == 0 {
+        put(&mut out,b"\"");
+        put(&mut out,&name);
+        put(&mut out,b"\":\"");
+        put(&mut out,&why);
+        put(&mut out,b"\"");
+        return finish(out);
+    }
+    if pos >= 572 || bit >= 64 { return None; }
+    let at = pos+(bit/8) as usize;
+    let mut data = copy(&input)?;
+    if at >= data.len() { return None; }
+    data[at] = data[at] ^ (1u8 <<% (bit%8));
+    put(&mut out,b"[\"");
+    put(&mut out,&name);
+    put(&mut out,b"\",\"");
+    put(&mut out,&why);
+    put(&mut out,b"\",");
+    decimal_bytes(&mut out,&data,false);
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn generator_edit(input: &[u8], i: usize) -> Option<Vec<u8>> uses alloc {
+    match i {
+        0 => edit(&input,b"multiplier",word(53),5,b"slot at row 0"),
+        1 => edit(&input,b"hash pointer",word(57),10,b"store footprint at row 0"),
+        2 => edit(&input,b"inverse",word(59),5,b"store footprint at row 5"),
+        3 => edit(&input,b"setup stack",word(63),10,b"store overlap"),
+        4 => edit(&input,b"revision",word(70),5,b"slot at row 0"),
+        5 => edit(&input,b"shift",word(101),10,b"state at row 0"),
+        6 => edit(&input,b"dispatch",word(108),0,b"store footprint at row 0"),
+        7 => edit(&input,b"count residue",word(114),10,b"slot at row 0"),
+        8 => edit(&input,b"payment hash",word(123),5,b"slot at row 0"),
+        9 => edit(&input,b"hash store",word(124),12,b"store footprint at row 0"),
+        10 => edit(&input,b"payment tag",word(126),5,b"slot at row 0"),
+        11 => edit(&input,b"flag overlap",word(127),10,b"store overlap"),
+        12 => edit(&input,b"zero select",word(133),12,b"slot at row 0"),
+        13 => edit(&input,b"payment skip",word(142),8,b"escaped pc"),
+        14 => edit(&input,b"price base",word(154),10,b"slot at row 6"),
+        15 => edit(&input,b"tariff index",word(152),10,b"tariff index"),
+        16 => edit(&input,b"rotate",word(161),10,b"state at row 48"),
+        17 => edit(&input,b"waiver select",word(166),0,b"state at row 6"),
+        18 => edit(&input,b"net amount",word(173),10,b"slot at row 48"),
+        19 => edit(&input,b"maintenance state",word(158),10,b"state at row 6"),
+        20 => edit(&input,b"absent stale",word(184),10,b"store footprint at row 6"),
+        21 => edit(&input,b"effective",lane(11),0,b"slot at row 6"),
+        22 => edit(&input,b"account",lane(0),0,b"slot at row 0"),
+        23 => edit(&input,b"tariff",lane(6),0,b"tariff at row 6"),
+        24 => edit(&input,b"revision table",lane(2),0,b"slot at row 0"),
+        _ => None,
+    }
+}
+
+fn push_edit(input: &[u8], i: usize) -> Option<Vec<u8>> uses alloc {
+    match i {
+        0 => edit(&input,b"stack allocation",4*0,15,b"save range"),
+        1 => edit(&input,b"callee save",4*1,0,b"register restore"),
+        2 => edit(&input,b"kind field",4*7,10,b"repeated receipt read"),
+        3 => edit(&input,b"kind length",4*8,10,b"payload address"),
+        4 => edit(&input,b"capacity",4*9,10,b"full column"),
+        5 => edit(&input,b"length compare",4*10,5,b"full column"),
+        6 => edit(&input,b"first guard",4*11,0,b"wrong exit"),
+        7 => edit(&input,b"kind pointer",4*12,10,b"payload address"),
+        8 => edit(&input,b"indexed byte",4*13,16,b"payload address"),
+        9 => edit(&input,b"increment",4*14,10,b"length step"),
+        10 => edit(&input,b"commit",4*15,10,b"length address"),
+        11 => edit(&input,b"scheduled source",4*16,10,b"receipt footprint"),
+        12 => edit(&input,b"indexed word",4*22,0,b"column 1"),
+        13 => edit(&input,b"assessment tag",4*52,10,b"unknown receipt field"),
+        14 => edit(&input,b"assessment quantity",4*53,10,b"repeated receipt read"),
+        15 => edit(&input,b"absent tag",4*54,10,b"column 5"),
+        16 => edit(&input,b"count select",4*55,12,b"column 5"),
+        17 => edit(&input,b"count commit",4*63,10,b"length address"),
+        18 => edit(&input,b"fee select",4*66,12,b"column 6"),
+        19 => edit(&input,b"fee commit",4*74,10,b"length address"),
+        20 => edit(&input,b"assessment branch",4*75,24,b"receipt footprint"),
+        21 => edit(&input,b"account branch",4*79,0,b"receipt footprint"),
+        22 => edit(&input,b"month branch",4*83,0,b"receipt footprint"),
+        23 => edit(&input,b"hash field",4*86,10,b"repeated receipt read"),
+        24 => edit(&input,b"effective shift",4*88,10,b"column 7"),
+        25 => edit(&input,b"revision compare",4*89,5,b"column 7"),
+        26 => edit(&input,b"revision select",4*91,12,b"column 7"),
+        27 => edit(&input,b"presence mask",4*93,16,b"column 7"),
+        28 => edit(&input,b"flag jump",4*94,0,b"column 7"),
+        29 => edit(&input,b"mismatch mask",4*95,5,b"column 7"),
+        30 => edit(&input,b"first growth",4*98,0,b"growth target"),
+        31 => edit(&input,b"word growth argument",4*100,10,b"growth argument"),
+        32 => edit(&input,b"word growth",4*101,1,b"growth target"),
+        33 => edit(&input,b"fee growth",4*116,0,b"growth target"),
+        34 => edit(&input,b"missing mask",4*122,5,b"column 7"),
+        35 => edit(&input,b"effective field",4*125,10,b"unknown receipt field"),
+        36 => edit(&input,b"last guard",4*130,0,b"wrong exit"),
+        37 => edit(&input,b"flags store",4*132,0,b"column 7"),
+        38 => edit(&input,b"frame pop",4*138,15,b"frame restore"),
+        39 => edit(&input,b"return",4*139,5,b"return target"),
+        40 => edit(&input,b"last growth argument",4*140,10,b"growth argument"),
+        41 => edit(&input,b"last growth",4*141,0,b"growth target"),
+        _ => None,
+    }
+}
+
+pub fn execution_edits(input: &[u8], push: bool) -> Option<Vec<u8>> {
+    let bytes = if push { 572usize } else { 548usize };
+    if input.len() != 0 && (input.len() != bytes || !pinned(&input,push)) { return None; }
+    let mut out = writer();
+    if input.len() == 0 { put(&mut out,b"{"); } else { put(&mut out,b"["); }
+    let count = if push { 42usize } else { 25usize };
+    for i in 0usize..count {
+        let record = if push { push_edit(&input,i) } else { generator_edit(&input,i) };
+        let entry = record?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,&entry);
+    }
+    if input.len() == 0 { put(&mut out,b"}"); } else { put(&mut out,b"]"); }
+    finish(out)
+}

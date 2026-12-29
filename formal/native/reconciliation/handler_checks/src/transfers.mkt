@@ -1,0 +1,84 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::integer;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+
+// Keep pointer and literal operands distinct through relocation. Only
+// image addresses move with the link. Saved registers and the aligned
+// handler stack pointer remain free variables of the symbolic replay.
+#[derive(Copy)]
+enum Operand {
+    Literal(i64), Stack(i64), Image(i64), Saved(i64), Absent,
+}
+
+fn value(out: &mut Writer, op: Operand) uses alloc {
+    let n = match op {
+        Operand::Literal(x) => { put(&mut out,b",[0,"); x },
+        Operand::Stack(x) => { put(&mut out,b",[1,"); x },
+        Operand::Image(x) => { put(&mut out,b",[2,"); x },
+        Operand::Saved(x) => { put(&mut out,b",[3,"); x },
+        Operand::Absent => { return; },
+    };
+    integer(&mut out,n);
+    put(&mut out,b"]");
+}
+
+fn transfer(out: &mut Writer, pc: u64, at: i64, size: u64, a: Operand, b: Operand) uses alloc {
+    if pc != 0x45b7c && pc != 0x40de8 { put(&mut out,b","); }
+    put(&mut out,b"[");
+    number(&mut out,pc);
+    put(&mut out,b",");
+    integer(&mut out,at);
+    put(&mut out,b",");
+    number(&mut out,size);
+    value(&mut out,a);
+    value(&mut out,b);
+    put(&mut out,b"]");
+}
+
+pub fn plan(limit: usize) -> Option<Vec<u8>> {
+    let mut out = writer();
+    put(&mut out,b"[[");
+    transfer(&mut out,0x45b7c,-16,8,Operand::Saved(29),Operand::Image(0x34e4));
+    transfer(&mut out,0x45b84,-32,8,Operand::Stack(96),Operand::Stack(112));
+    transfer(&mut out,0x45fd4,-48,8,Operand::Stack(-16),Operand::Image(0x45b9c));
+    transfer(&mut out,0x45fdc,-176,8,Operand::Stack(-32),Operand::Image(0x5c0b0));
+    transfer(&mut out,0x45fe0,-160,8,Operand::Stack(-24),Operand::Image(0x5c0b0));
+    transfer(&mut out,0x45ff0,-144,8,Operand::Image(0x4d439),Operand::Literal(2));
+    transfer(&mut out,0x46004,-112,8,Operand::Stack(-144),Operand::Image(0x13b10));
+    transfer(&mut out,0x46014,-96,8,Operand::Stack(-176),Operand::Image(0x13b30));
+    transfer(&mut out,0x4601c,-80,8,Operand::Stack(-160),Operand::Image(0x13b30));
+    transfer(&mut out,0x46080,-192,8,Operand::Stack(-48),Operand::Image(0x4607c));
+    transfer(&mut out,0x46088,-232,8,Operand::Image(0x50985),Operand::Stack(-112));
+    transfer(&mut out,0x46090,-216,8,Operand::Stack(-232),Operand::Image(0x5c228));
+    transfer(&mut out,0x46098,-200,2,Operand::Literal(1),Operand::Absent);
+    transfer(&mut out,0x40de0,-256,8,Operand::Stack(-192),Operand::Image(0x460a4));
+    transfer(&mut out,0x40dec,-280,8,Operand::Stack(-232),Operand::Image(0x5c228));
+    transfer(&mut out,0x40df0,-264,8,Operand::Stack(-216),Operand::Absent);
+    transfer(&mut out,0x408a8,-304,8,Operand::Stack(-256),Operand::Image(0x40dfc));
+    transfer(&mut out,0x408b8,-336,8,Operand::Saved(20),Operand::Saved(19));
+    transfer(&mut out,0x408bc,-320,8,Operand::Stack(-304),Operand::Image(0x408b4));
+    transfer(&mut out,0x408d4,-344,8,Operand::Stack(-280),Operand::Absent);
+    transfer(&mut out,0x408d8,-368,8,Operand::Literal(-1),Operand::Absent);
+    transfer(&mut out,0x214ac,-384,8,Operand::Stack(-320),Operand::Image(0x408f8));
+    transfer(&mut out,0x214b4,-600,8,Operand::Stack(-368),Operand::Image(0x5d570));
+    transfer(&mut out,0x214b8,-584,8,Operand::Image(0x5c228),Operand::Absent);
+    for i in 0usize..5usize {
+        let pair = i as i64;
+        transfer(&mut out,0x21498+4*(i as u64),-464+16*pair,8,
+                 Operand::Saved(28-2*pair),Operand::Saved(27-2*pair));
+    }
+    put(&mut out,b"],[");
+    transfer(&mut out,0x40de8,-216,8,Operand::Stack(-232),Operand::Image(0x5c228));
+    transfer(&mut out,0x408c4,-280,8,Operand::Stack(-232),Operand::Absent);
+    transfer(&mut out,0x408c8,-224,8,Operand::Stack(-112),Operand::Absent);
+    transfer(&mut out,0x408dc,-272,8,Operand::Image(0x5c228),Operand::Stack(-216));
+    transfer(&mut out,0x408e0,-200,1,Operand::Literal(1),Operand::Absent);
+    transfer(&mut out,0x408e4,-199,1,Operand::Literal(0),Operand::Absent);
+    put(&mut out,b"]]");
+    let bytes = finish(out)?;
+    if bytes.len() == 0 || bytes.len() > limit { return None; }
+    Some(bytes)
+}

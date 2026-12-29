@@ -58,16 +58,10 @@ def primary(base):
 def check_frames(path, size):
     """Require a whole-image match, even when the stack instructions are intact."""
     raw = mixes.arm.linked(path)
-    require(mixes.arm.batch_frame(raw) == size, "unexpected private stack bound")
-    for i in range(0, len(raw), 4):
-        changed = bytearray(raw)
-        changed[i] ^= 1
-        try:
-            mixes.arm.batch_frame(changed)
-        except ValueError:
-            continue
-        raise ValueError(f"accepted changed adaptive instruction {i // 4}")
-    return len(raw) // 4
+    actual, changes = mixes.arm.frame_controls(raw)
+    require(actual == size, "unexpected private stack bound")
+    require(changes * 4 == len(raw), "incomplete adaptive frame controls")
+    return changes
 
 
 def selector(base, out, kernel):

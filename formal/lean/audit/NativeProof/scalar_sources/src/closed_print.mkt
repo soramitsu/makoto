@@ -1,0 +1,84 @@
+use std::byte_writer::put;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::decimal::digits;
+use std::template::render_named;
+use std::template::render_one;
+use std::template::render_two;
+use closed_cases::Collection;
+
+fn matrix(template: &[u8], width: u64) -> Option<Vec<u8>> uses alloc {
+    if width == 0 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[-1");
+    for i in 1u64..width { put(&mut out,b", 0"); }
+    put(&mut out,b"]");
+    let keys = [copy(b"WIDTH")?,copy(b"ROW")?];
+    let values = [digits(width)?,finish(out)?];
+    render_named(&template,&keys,&values)
+}
+
+pub fn data(batch: &Collection, kernel: &[u8], templates: &Templates) -> Option<Vec<u8>> {
+    if batch.cases.len() == 0 { return None; }
+    let keys = [copy(b"KERNEL")?,copy(b"BASE")?];
+    let values = [copy(&kernel)?,copy(&batch.cases[0].receipt.base)?];
+    let header = render_named(&templates.data,&keys,&values)?;
+    let mut out = writer();
+    put(&mut out,&header);
+    for i in 0usize..batch.widths.len() {
+        if i >= batch.widths.len() { return None; }
+        let result_text = matrix(&templates.matrix,batch.widths[i])?;
+        put(&mut out,&result_text);
+    }
+    finish(out)
+}
+
+fn render(c: &closed_cases::Case, templates: &Templates, i: usize, control: bool, tactics: &[u8])
+    -> Option<Vec<u8>> uses alloc
+{
+    let keys = [copy(b"INDEX")?,copy(b"NAME")?,copy(b"DIGEST")?,copy(b"DATA")?,
+        copy(b"WIDTH")?,copy(b"STATEMENT")?,copy(b"PROOF")?];
+    let id = digits(i as u64)?;
+    let values = [copy(&id)?,copy(&c.receipt.name)?,copy(&c.receipt.digest)?,copy(&c.receipt.bytes)?,
+        digits(c.width)?,copy(&c.receipt.statement)?,copy(&tactics)?];
+    let mut out = writer();
+    let body = render_named(&templates.one,&keys,&values)?;
+    put(&mut out,&body);
+    if control {
+        let fields = [copy(b"WIDTH")?,copy(b"STATEMENT")?];
+        let args = [digits(c.width)?,copy(&c.receipt.statement)?];
+        let edits = render_named(&templates.controls,&fields,&args)?;
+        put(&mut out,&edits);
+    }
+    let closing = render_one(b"end Closed@0@\n",&id)?;
+    put(&mut out,&closing);
+    finish(out)
+}
+
+pub fn examples(batch: &Collection, defs: &[u8], templates: &Templates) -> Option<Vec<Vec<u8>>> {
+    let keys = closed_defs::declarations(&defs)?;
+    let mut bodies: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..batch.cases.len() {
+        if i >= batch.cases.len() { return None; }
+        let tactics = closed_defs::tactics(&batch.cases[i].name,&batch.cases[i].receipt.statement,&defs,&keys)?;
+        let source = render(&batch.cases[i],&templates,i,i == batch.control,&tactics)?;
+        let room = vec_try_reserve(&mut bodies,1);
+        if !room { return None; }
+        vec_push(&mut bodies,source);
+    }
+    if bodies.len() != batch.cases.len() { return None; }
+    Some(bodies)
+}
+
+pub fn edits(d: &[u8], defs: &[u8], batch: &Collection) -> Option<Edits> {
+    if batch.control >= batch.cases.len() { return None; }
+    let changed = closed_defs::changed(&defs)?;
+    let definition = std::json_string::encode(&changed)?;
+    let first = std::json_edit::replace_value(&d,std::json::field(&d,0,b"definitions"),&definition)?;
+    let negated = render_one(b"\xc2\xac (@0@)",&batch.cases[batch.control].receipt.statement)?;
+    let statement = std::json_string::encode(&negated)?;
+    let second = std::json_edit::replace_value(&d,batch.statement,&statement)?;
+    let source = render_two(b"@0@\ntheorem replaced_definition : @1@ := fun h => h\n",&changed,&negated)?;
+    Some(Edits { module:source, changed_definition:first, changed_statement:second })
+}

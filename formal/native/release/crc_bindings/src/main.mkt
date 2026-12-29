@@ -1,3 +1,10 @@
+mod scalar;
+mod memory;
+mod receipts;
+use receipts::projections;
+use receipts::receipt;
+use memory::memory_goals;
+use scalar::column_rows;
 use std::sha256::hex;
 use std::little_endian::load32;
 use std::json::field;
@@ -689,6 +696,43 @@ fn dispatch(out: &mut Buffer) -> Option<bool>
         return None;
     }
     let mut extra = [0u8; 1];
+    if equal(&mode[0..n as usize], b"columns") {
+        let more = os_arg(4, &mut extra);
+        if more != -2 { return None; }
+        let raw = input(2)?;
+        let paths = compact(&raw)?;
+        let bits = input(3)?;
+        let packet = column_rows(&paths,&bits)?;
+        put(&mut out,&packet);
+        return Some(true);
+    }
+    let plan = equal(&mode[0..n as usize], b"layout");
+    let full = equal(&mode[0..n as usize], b"compose");
+    if plan || full || equal(&mode[0..n as usize], b"footprint") {
+        let code = input(2)?;
+        let raw = input(3)?;
+        let layout = compact(&raw)?;
+        if plan {
+            let more = os_arg(4, &mut extra);
+            if more != -2 { return None; }
+            let packet = projections(&code,&layout)?;
+            put(&mut out,&packet);
+        } else {
+            let packet = receipt(&code,&layout,full)?;
+            put(&mut out,&packet);
+        }
+        return Some(true);
+    }
+    if equal(&mode[0..n as usize], b"memory") {
+        let more = os_arg(10, &mut extra);
+        if more != -2 { return None; }
+        let code = input(2)?;
+        let raw = input(3)?;
+        let data = compact(&raw)?;
+        let packet = memory_goals(&code, &data)?;
+        put(&mut out, &packet);
+        return Some(true);
+    }
     let physical = equal(&mode[0..n as usize], b"lanes");
     let more = os_arg(if physical { 5 } else { 6 }, &mut extra);
     if more != -2 {

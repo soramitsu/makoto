@@ -5,13 +5,13 @@ as the [memory projection](../memory_walk/README.md). Run both passes
 together from NativeProof with a Kamotsu built from this checkout.
 
 ```sh
-python3 -B local_memory_sites.py --history "$history" --controls
-python3 -B local_memory_sites.py --history "$history" --controls --readback
+bash local_memory_sites.sh --history "$history" --controls
+bash local_memory_sites.sh --history "$history" --controls --readback
 ```
 
 The history contains `process.c`, `arena.json`, `table_cases.json` and
 `payload_owners.json`. Repeat both commands with `--sanitize`.
-The [host](../local_memory_sites.py) keeps the original and observed C in
+The [host](../local_memory_sites.sh) keeps the original and observed C in
 separate directories. It invokes Clang on the exact sources and restores
 each edited file before trying the next mutation. It never executes an
 altered translation unit.

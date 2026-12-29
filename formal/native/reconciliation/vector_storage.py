@@ -3,7 +3,7 @@
 
 Derive static roots from generated declarations and common symbols. Use
 the model object's relocation records to identify reference sites, and
-decode the actual linked instructions at those sites. No toolchain, model
+decode the linked instructions with the model_storage checker. No model
 execution, debugging information or disassembler is needed for replay.
 
 This checks named static storage and direct references only. A vector or
@@ -14,18 +14,24 @@ the check. The source graph can retain uncompiled edges by construction.
 import argparse
 from collections import Counter
 import gzip
+from functools import lru_cache
 from hashlib import sha256
 import json
 from pathlib import Path
 import re
-from struct import iter_unpack, unpack_from
+from struct import Struct, iter_unpack, pack, unpack_from
 import sys
+from tempfile import TemporaryDirectory
 from typing import NamedTuple
 
 if __package__:
     from .path_evidence import check, read_regular
 else:
     from path_evidence import check, read_regular
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from core_binding import encoded, run_checker
+sys.path.pop(0)
 
 MODEL = "d65d3d2747bfc627b2b20051b6383aa250cdf836fc1eda3b45113348c001fefa"
 SNAPSHOT = "44b10531cb18ebbaebf8ac63f1b7a2f73950e693aeef874f216e759f31463d6e"
@@ -48,13 +54,18 @@ def pinned(path, limit, digests, label):
     return data, digest
 
 
+CHECKER = "reconciliation/model_storage"
+TARGET = Struct("<QQQIIII")
+
+
+@lru_cache(maxsize=2048)
+def _layout(fields):
+    payload = b"".join(pack("<QQ", width, alignment) for width, alignment in fields)
+    return tuple(json.loads(run_checker(CHECKER, ["layout"], [payload])))
+
+
 def record(fields):
-    """Size and alignment of an unpacked C structure."""
-    total, alignment = 0, 1
-    for width, align in fields:
-        total += (-total) % align + width
-        alignment = max(alignment, align)
-    return total + (-total) % alignment, alignment
+    return _layout(tuple(fields))
 
 
 def declarations(src, registers):
@@ -206,16 +217,16 @@ def common_layout(obj, layouts):
 
 
 def disjoint(symbols, addresses, base, size):
-    check(symbols.keys() <= addresses.keys(), "missing common symbol")
-    end = base
-    for address, name in sorted((addresses[n], n) for n in symbols):
-        width, alignment = symbols[name]
-        check(width > 0 and address % alignment == 0, "misaligned common symbol "+name)
-        check(end <= address and address+width <= base+size, "overlapping or out-of-range common symbol "+name)
-        end = address+width
-    min_addr = min(addresses[n] for n in symbols)
-    for name in addresses.keys()-symbols.keys():
-        check(addresses[name] < min_addr, "unexpected symbol in model storage")
+    missing = len(symbols.keys() - addresses.keys())
+    data = bytearray(pack("<QQQQ", base, size, len(symbols), missing))
+    if not missing:
+        for address, name in sorted((addresses[n], n) for n in symbols):
+            key = name.encode("utf-8", "surrogateescape")
+            data.extend(pack("<QQQQ", address, *symbols[name], len(key)))
+            data.extend(key)
+        for name in addresses.keys() - symbols.keys():
+            data.extend(pack("<Q", addresses[name]))
+    run_checker(CHECKER, ["ranges"], [data])
 
 
 def linked_image(link, sizes, labels, starts, text_size):
@@ -255,48 +266,25 @@ def linked_image(link, sizes, labels, starts, text_size):
     return common, addresses, code, len(intervals)
 
 
-def unpack_edges(rows):
-    for chunk in rows:
-        n = int(chunk, 16)
-        while n:
-            yield n & 65535, (n >> 16) & 65535
-            n >>= 32
-
-
 def graph_coverage(report, uses, calls):
     graph = report["graph"]
-    ordinary, gated = (set(unpack_edges(graph[key])) for key in ("ordinary", "gated"))
-    refs = set()
-    for i, packed in enumerate(graph["refs"]):
-        n = int(packed, 16)
-        while n:
-            refs.add((n & 65535, i))
-            n >>= 16
-    check(uses <= refs, "compiled register reference absent from C graph")
-    check(calls <= ordinary | gated, "compiled direct call absent from C graph")
-    for bit, key in ((1, "support"), (2, "support_all")):
-        check({i for f, i in uses if f & bit} <= set(report[key]), "compiled reference outside support")
-    return dict(register_edges=len(uses), extra_graph_references=len(refs-uses),
-                generated_edges=len(calls), extra_graph_calls=len((ordinary | gated)-calls),
-                gated_edges=len(calls & gated))
+    source = encoded([graph["ordinary"], graph["gated"], graph["refs"],
+                      report["support"], report["support_all"]])
+
+    def project(edges):
+        return b"".join(pack("<HH", *edge) for edge in edges)
+
+    return json.loads(run_checker(CHECKER, ["graph"], [source, project(uses), project(calls)]))
 
 
 def branch_target(pc, word):
-    check(word >> 26 == 0b100101, "expected BL")
-    return pc + 4*(((word & 0x03ffffff) ^ 0x02000000)-0x02000000)
+    data = TARGET.pack(0, pc, 0, 0, 0, word, 0)
+    return int(run_checker(CHECKER, ["target"], [data]))
 
 
 def address_target(pc, obj_page, obj_load, page, offset, indirect):
-    """Validate a GOT pair before and after ARM64 linker relaxation."""
-    reg = obj_page & 31
-    check(reg != 31 and obj_page == 0x90000000 | reg and obj_load == 0xf9400000 | reg << 5 | reg,
-          "expected unrelocated ADRP/LDR")
-    check(page & 0x9f00001f == obj_page, "changed ADRP destination")
-    expected = (0xf9400000 if indirect else 0x91000000) | reg << 5 | reg
-    check(offset & 0xffc003ff == expected, "wrong page register, opcode or shift")
-    imm = ((page >> 5 & 0x7ffff) << 2) | (page >> 29 & 3)
-    high = ((imm ^ 0x100000)-0x100000) << 12
-    return (pc & ~4095) + high + ((offset >> 10) & 4095)*(8 if indirect else 1)
+    data = TARGET.pack(1+int(indirect), pc, 0, obj_page, obj_load, page, offset)
+    return int(run_checker(CHECKER, ["target"], [data]))
 
 
 def relocation_check(obj, link, labels, starts, common, addresses, code, report):
@@ -324,6 +312,22 @@ def relocation_check(obj, link, labels, starts, common, addresses, code, report)
     caller = labels[start]
     bias = addresses[caller]-start
     stack_calls = set()
+    targets = bytearray()
+
+    def flush():
+        if targets:
+            run_checker(CHECKER, ["targets"], [targets])
+            targets.clear()
+
+    def add(kind, at, target, original, load, page, offset):
+        if target is None:
+            flush()
+            raise ValueError(("wrong linked branch target", "wrong linked static address",
+                              "wrong linked GOT address")[kind])
+        targets.extend(TARGET.pack(kind, at, target, original, load, page, offset))
+        if len(targets) >= 32768 * TARGET.size:
+            flush()
+
     # Complete relocation tag byte including pcrel, length and external bits.
     for pc, info in obj.relocations(section):
         tag = info >> 24
@@ -347,7 +351,7 @@ def relocation_check(obj, link, labels, starts, common, addresses, code, report)
             check((seg == 1 or (typ, seg, size) == (1, 0, 0)) and raw[i] == 0x94000000,
                   "unexpected call target or branch addend")
             target = addresses.get(name) if seg == 1 or name in addresses else stubs.get(name)
-            check(branch_target(bias+pc, actual[i]) == target, "wrong linked branch target")
+            add(0, bias+pc, target, raw[i], 0, actual[i], 0)
             branches += 1
             if name in names:
                 if caller in names:
@@ -360,12 +364,11 @@ def relocation_check(obj, link, labels, starts, common, addresses, code, report)
         elif tag == 0x5d:  # ARM64_RELOC_GOT_LOAD_PAGE21
             check((typ, seg) == (1, 0), "unexpected GOT symbol")
             check(pc+4 < end, "pair spans functions")
-            target = address_target(bias+pc, raw[i], raw[i+1], actual[i], actual[i+1], not size)
+            target = common.get(name) if size else got.get(name)
+            add(1 if size else 2, bias+pc, target, raw[i], raw[i+1], actual[i], actual[i+1])
             if size:
-                check(target == common.get(name), "wrong linked static address")
                 static += 1
             else:
-                check(target == got.get(name), "wrong linked GOT address")
                 imported += 1
                 if name == "___chkstk_darwin":
                     check(raw[i] & 31 == 16 and actual[i+2] == 0xd63f0200, "wrong stack check")
@@ -380,6 +383,7 @@ def relocation_check(obj, link, labels, starts, common, addresses, code, report)
         else:
             check(tag in (0x3d, 0x4c) and seg in (2, 3, 6) and name not in regs and name not in names,
                   "unclassified code reference")
+    flush()
     check(pending is None and (static, imported, branches) == (824_063, 225, 1_426_406),
           "incomplete relocation scan")
     check(patched.cast("B") == code, "changed instructions outside relocations")
@@ -437,11 +441,74 @@ def audit(model, object_file, support, links):
                 scope="static roots and direct references, excluding pointees, runtime and execution semantics")
 
 
+def _observed(function, *args):
+    try:
+        function(*args)
+    except ValueError as error:
+        return str(error)
+    return ""
+
+
+def storage_controls(object_file=None, links=(), support=None, model=None):
+    """Observe changes after the input pins. Mutations stay in private memory."""
+    with TemporaryDirectory(prefix="sail-storage-") as folder:
+        path = Path(folder)/"changed"
+        path.write_bytes(b"changed")
+        pins = [_observed(pinned, path, 1024, digests, "input") for digests in
+                (LINKS, SUPPORT, (MODEL, SNAPSHOT), (OBJECT,))]
+    count = int(run_checker(CHECKER, ["pins"], [encoded(pins)]))
+    check(model is None, "model is not a control input")
+    if not (object_file or links or support):
+        return dict(rejected_pins=count)
+    check(object_file and support and links and len(links) == 1, "expected object, link and support")
+    obj = Mach(pinned(object_file, 80_000_000, (OBJECT,), "model object")[0], 1)
+    data, digest = pinned(links[0], 53_000_000, LINKS, "linked model")
+    link = Mach(data, 2)
+    report = json.loads(pinned(support, 2_000_000, SUPPORT, "hidden register report")[0])
+    starts, labels = function_ranges(obj)
+    sizes = common_layout(obj, {})
+    common, addresses, code, bodies = linked_image(link, sizes, labels, starts, obj.sections[1].size)
+    section = link.sections[10]
+    width, align, skew, sites = json.loads(run_checker(CHECKER, ["plan"], []))
+    observed = [_observed(common_layout, obj, {"_zPSTATE": (width, align)})]
+    for changed in (dict(common, _zSP_EL0=common["_zPSTATE"]), dict(common, _zR0=common["_zR0"]+skew)):
+        observed.append(_observed(disjoint, sizes, changed, section.address, section.size))
+
+    # Retain the first branch and the first reference to a register in
+    # descending relocation order. Always restore the linked code.
+    regs = {"_z"+name.replace("z", "zz") for name in report["registers"]}
+    actual = code.cast("I")
+    todo = {tag: (step, mask) for tag, step, mask in sites}
+    results = {}
+    for pc, info in obj.relocations(obj.sections[1]):
+        tag = info >> 24
+        if tag not in todo or (tag == 0x5d and obj.symbols[info & 0xffffff][0] not in regs):
+            continue
+        step, mask = todo.pop(tag)
+        index = pc//4 + step
+        actual[index] ^= mask
+        try:
+            results[tag] = _observed(relocation_check, obj, link, labels, starts, common, addresses, code, report)
+        finally:
+            actual[index] ^= mask
+        if not todo:
+            break
+    ordered = observed + [results[tag] for tag, _, _ in sites if tag in results]
+    run_checker(CHECKER, ["linked"], [encoded(ordered)])
+    return dict(link=digest, bodies=bodies, rejected=observed + list(results.values()))
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--model", type=Path, required=True, help="pinned armv9.c or compressed snapshot")
-    parser.add_argument("--object", type=Path, required=True, dest="object_file")
-    parser.add_argument("--support", type=Path, required=True, help="support.json or registers.json")
-    parser.add_argument("--link", type=Path, required=True, action="append", dest="links")
-    print(json.dumps(audit(**vars(parser.parse_args())), sort_keys=True, indent=2))
-
+    parser.add_argument("--controls", action="store_true", help="check pins, optionally mutate one pinned link")
+    parser.add_argument("--model", type=Path, help="pinned armv9.c or compressed snapshot")
+    parser.add_argument("--object", type=Path, dest="object_file")
+    parser.add_argument("--support", type=Path, help="support.json or registers.json")
+    parser.add_argument("--link", type=Path, action="append", dest="links")
+    args = vars(parser.parse_args())
+    if args.pop("controls"):
+        print(json.dumps(storage_controls(**args), indent=2))
+    else:
+        if not all(args.values()):
+            parser.error("expected --object, --support, --model and at least one --link")
+        print(json.dumps(audit(**args), sort_keys=True, indent=2))

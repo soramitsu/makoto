@@ -1,5 +1,5 @@
 # Generated package manifests and task edits captured independently from
-# the four box and vector samples and the compiler-observed worker cases.
+# the heap samples and the compiler-observed worker cases.
 while read -r name expected; do
     "$driver" manifest "$name" > "$tmp/manifest"
     [ "$(digest "$tmp/manifest")" = "$expected" ]
@@ -8,6 +8,10 @@ box b45ecc8cec67bfe8056e00f6d7a017311824f268404c2c845699e429ff5f305a
 boxmixed ada5f7118cb7418842192c302f219ffb901e0db35f2398085e28da16311ff3a8
 mixedreserve 84672e31f69995c0365aaeeb8843b94510da8f4de6e51212ffeb812532bef7db
 heapchecks 65ae149983dadf69f045ebad41a58e771727b0312bceae34800e0f8473cee959
+callchain f9d6c32cc1d5781c387c392adc45b98b68845fa51ba9662e1fc5ccc1f9b2b490
+vchain 5902be1fe33b8784bd4c7b05f98c6642f3322a9312a3e2fe9334b30dc094949f
+contractbox 398625e03dcd3e84e603b7fb943067117599e4e5655cd3baf32de3cf0418e442
+sharedheap 45f49509e7b58f6222675d49f7ca749d30805848b3a9b264298c487a7d5f10bd
 CASES
 reject "$driver" manifest unknown
 while read -r name expected; do
@@ -22,7 +26,7 @@ Fallback 22e88c30ea6e1340c245777f0f8eec0893d2dff9d8b47632322acd9202ef4b28
 CASES
 reject "$driver" worker Worker "$tmp/echo.json" "$tmp/echo.ukehi"
 "$driver" printer stats_consumer > "$tmp/printer"
-[ "$(digest "$tmp/printer")" = ed2a55438269a1578b04654dc6f396b62fc67a1b221fc6f7e8477777917e7a57 ]
+[ "$(digest "$tmp/printer")" = 832cb06ea4a3b846e9e78c54cf237aa28122d3c064887b70e7f1bb66b22fad66 ]
 
 # Preserve the difference between one valid prefix and a complete body.
 cat > "$tmp/stems" <<'CASES'

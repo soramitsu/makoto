@@ -1,0 +1,179 @@
+use projection::Routine;
+use projection::routines;
+use std::bytes::equal;
+use std::bytes::occurrences;
+use std::byte_index::Key;
+use std::byte_index::sort;
+use std::json::field;
+use std::json::item;
+use std::json::end;
+use std::json_object::checked;
+use std::json_order::sorted_ascii;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::unsigned128;
+use std::json_value::array_offsets;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::number128;
+use std::byte_writer::finish;
+use std::sha256::hex;
+
+pub fn checked_goal(image: &[u8], header: &[u8], source: &[u8], widths: bool) -> Option<Vec<u8>> {
+    if image.len() == 0 || source.len() == 0 { return None; }
+    let data = checked(&header)?;
+    let key = if widths { field(&data,0,b"obligation_sha256") } else { field(&data,0,b"proof_sha256") };
+    let digest = string(&data,key)?;
+    let identity = string(&data,field(&data,0,b"image_sha256"))?;
+    let program = hex(&image);
+    let lean = hex(&source);
+    if !equal(&digest,&lean) || !equal(&identity,&program) { return None; }
+    Some(data)
+}
+
+fn imports(out: &mut Writer, d: &[u8]) -> Option<()> uses alloc {
+    let rows = array_offsets(&d,field(&d,0,b"imports"))?;
+    let mut keys: Vec<Key> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let start = item(&d,rows[i],1);
+        let stop = end(&d,start);
+        if start >= d.len() || d[start] != 34 || stop > d.len() || stop <= start { return None; }
+        let ok = vec_try_reserve(&mut keys,1);
+        if !ok { return None; }
+        vec_push(&mut keys,Key { start:start,end:stop,value:start });
+    }
+    let valid = sort(&d,&mut keys);
+    if !valid { return None; }
+    put(&mut out,b",\"darwin_imports\":[");
+    for i in 0usize..keys.len() {
+        if i >= keys.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        put_json(&mut out,&d,keys[i].value)?;
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+// The original observer requires a unique text symbol even when the
+// report ultimately displays the qualified Core name for that address.
+fn label(out: &mut Writer, d: &[u8], functions: &[usize], symbols: &[usize],
+         retained: &[Routine], pc: u64) -> Option<bool> uses alloc {
+    let mut pos = d.len();
+    for i in 0usize..functions.len() {
+        if i >= functions.len() { return None; }
+        if unsigned(&d,item(&d,functions[i],0))? == pc {
+            if pos != d.len() { return None; }
+            pos = functions[i];
+        }
+    }
+    if pos >= d.len() { return None; }
+    let file = unsigned(&d,item(&d,pos,1))?;
+    let size = unsigned(&d,item(&d,pos,2))?;
+    let mut name = d.len();
+    for i in 0usize..symbols.len() {
+        if i >= symbols.len() { return None; }
+        let s = symbols[i];
+        if unsigned(&d,item(&d,s,1))? == file && unsigned(&d,item(&d,s,2))? == size {
+            if name != d.len() { return None; }
+            name = item(&d,s,0);
+        }
+    }
+    if name >= d.len() || d[name] != 34 { return None; }
+    for i in 0usize..retained.len() {
+        if i >= retained.len() { return None; }
+        if retained[i].pc == pc {
+            if retained[i].from as u64 != file || retained[i].stop < retained[i].from
+                || (retained[i].stop-retained[i].from) as u64 != size { return None; }
+            put(&mut out,&retained[i].name);
+            return Some(true);
+        }
+    }
+    put_json(&mut out,&d,name)?;
+    Some(false)
+}
+
+fn bound(out: &mut Writer, d: &[u8], rows: &[Routine], data: &[u8], source: &[u8], local: bool)
+    -> Option<()> uses alloc
+{
+    let starts = array_offsets(&d,field(&d,0,b"functions"))?;
+    let symbols = array_offsets(&d,field(&d,0,b"symbols"))?;
+    let count = unsigned(&data,field(&data,0,b"instructions_in_proof"))?;
+    let costs = array_offsets(&data,field(&data,0,b"costs"))?;
+    if count == 0 || costs.len() == 0 || count != occurrences(&source,b"(.node ") as u64 { return None; }
+    if local {
+        if occurrences(&source,b"theorem ranked : check env true imageTable = true") != 1 { return None; }
+    } else if occurrences(&source,b"theorem ranked : check env false imageTable = true") != 1 { return None; }
+    let mut entries = writer();
+    put(&mut entries,b"def entryBounds : List (Nat × Nat) := [");
+    put(&mut out,b"{\"instructions_in_proof\":");
+    number(&mut out,count);
+    put(&mut out,b",\"entry_bounds\":{");
+    let mut cores = 0usize;
+    let mut previous = 0u64;
+    for i in 0usize..costs.len() {
+        if i >= costs.len() { return None; }
+        let pc = unsigned(&data,item(&data,costs[i],0))?;
+        let cost = unsigned128(&data,item(&data,costs[i],1))?;
+        if (i > 0 && pc <= previous) || cost == 0 { return None; }
+        previous = pc;
+        if i != 0 {
+            put(&mut entries,b",");
+            put(&mut out,b",");
+        }
+        put(&mut entries,b"(");
+        number(&mut entries,pc);
+        put(&mut entries,b",");
+        number128(&mut entries,cost);
+        put(&mut entries,b")");
+        let retained = label(&mut out,&d,&starts,&symbols,&rows,pc)?;
+        if retained {
+            if cores >= costs.len() { return None; }
+            cores += 1;
+        }
+        put(&mut out,b":");
+        number128(&mut out,cost);
+    }
+    put(&mut entries,b"]\n");
+    let declaration = finish(entries)?;
+    if occurrences(&source,&declaration) != 1 { return None; }
+    put(&mut out,b"},\"core_entries\":");
+    number(&mut out,cores as u64);
+    put(&mut out,b",\"source_sha256\":");
+    put_json(&mut out,&data,field(&data,0,b"proof_sha256"))?;
+    put(&mut out,b"}");
+    Some(())
+}
+
+pub fn assemble(view: &[u8], image: &[u8], core: &[u8], before: &[u8], after: &[u8],
+                first: &[u8], first_source: &[u8], second: &[u8], second_source: &[u8])
+    -> Option<Vec<u8>>
+{
+    if image.len() == 0 || core.len() == 0 || !equal(&before,&after) { return None; }
+    let sources = checked(&before)?;
+    if sources.len() < 3 || sources[0] != 123 { return None; }
+    let d = checked(&view)?;
+    let rows = routines(&d,image.len())?;
+    let transitive = checked_goal(&image,&first,&first_source,false)?;
+    let local = checked_goal(&image,&second,&second_source,false)?;
+    let mut out = writer();
+    put(&mut out,b"{\"image_sha256\":");
+    put_json(&mut out,&transitive,field(&transitive,0,b"image_sha256"))?;
+    put(&mut out,b",\"core_identity\":\"");
+    let identity = hex(&core);
+    put(&mut out,&identity);
+    put(&mut out,b"\",\"verification_sources\":");
+    put(&mut out,&sources);
+    imports(&mut out,&d)?;
+    put(&mut out,b",\"units\":\"linked instructions including RET\",\"domain\":\"normal ARM64 instruction execution, valid return addresses, stable Darwin ABI and returning library calls except declared termination\"");
+    put(&mut out,b",\"transitive\":");
+    bound(&mut out,&d,&rows,&transitive,&first_source,false)?;
+    put(&mut out,b",\"local\":");
+    bound(&mut out,&d,&rows,&local,&second_source,true)?;
+    put(&mut out,b"}");
+    let full = finish(out)?;
+    sorted_ascii(&full)
+}

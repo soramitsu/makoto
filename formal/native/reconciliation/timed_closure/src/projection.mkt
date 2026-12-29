@@ -1,0 +1,155 @@
+use controls::classify;
+use decode::Link;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::hexadecimal;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::json::field;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::same;
+use std::json_string::encode;
+use std::little_endian::load32;
+use std::source_text::replace_unique;
+
+fn substitute(source: &[u8], key: &[u8], value: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    match replace_unique(&source,&key,&value) {
+        Some(v) => Some(v),
+        None => {
+            eprint_bytes(b"expected placeholder ");
+            eprint_bytes(&key);
+            eprint_bytes(b"\n");
+            None
+        },
+    }
+}
+
+fn literal(out: &mut Writer, n: u64) uses alloc {
+    put(&mut out,b"0x");
+    hexadecimal(&mut out,n,1);
+}
+
+fn value(n: u64) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    literal(&mut out,n);
+    finish(out)
+}
+
+fn values(out: &mut Writer, bytes: &[u8]) uses alloc {
+    for i in 0usize..bytes.len() {
+        if i > 0 { put(&mut out,b", "); }
+        number(&mut out,bytes[i] as u64);
+    }
+}
+
+fn words(data: &[u32]) -> Option<Vec<u8>> uses alloc {
+    if data.len() != 281 { return None; }
+    let mut out = writer();
+    for i in 0usize..281usize {
+        if i >= data.len() { return None; }
+        if i > 0 { put(&mut out,b", "); }
+        literal(&mut out,data[i] as u64);
+    }
+    finish(out)
+}
+
+fn common(doc: &[u8], a: usize, b: usize, name: &[u8]) -> Option<()> uses io {
+    let left = field(&doc,a,&name);
+    let right = field(&doc,b,&name);
+    if left >= doc.len() || right >= doc.len() || !same(&doc,left,right) {
+        eprint_bytes(b"different caller ");
+        eprint_bytes(&name);
+        eprint_bytes(b"\n");
+        return None;
+    }
+    Some(())
+}
+
+struct Members {
+    family: Vec<u8>,
+    targets: Vec<u8>,
+}
+
+fn members(images: &[u8], doc: &[u8], rows: &[usize]) -> Option<Members> uses alloc,io {
+    if images.len() != 6744 || rows.len() != 6 { return None; }
+    let current = rows[5];
+    let mut group = writer();
+    let mut targets = writer();
+    for i in 0usize..6usize {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        common(&doc,row,current,b"start")?;
+        common(&doc,row,current,b"adapter")?;
+        common(&doc,row,current,b"surround")?;
+        common(&doc,row,current,b"calls")?;
+        let start = 1124*i;
+        if start > 5620 || images.len() != 6744 { return None; }
+        if !equal(&images[start..start+1120],&images[5620..6740]) {
+            eprint_bytes(b"different caller before assertion BL\n");
+            return None;
+        }
+        let panic = unsigned(&doc,field(&doc,row,b"panic"))?;
+        let bl = unsigned(&doc,field(&doc,row,b"bl"))?;
+        let batch = unsigned(&doc,field(&doc,row,b"batch"))?;
+        if i > 0 {
+            put(&mut group,b",\n  ");
+            put(&mut targets,b", ");
+        }
+        put(&mut group,b"(bytes.take 1120 ++ [");
+        values(&mut group,&images[start+1120..start+1124]);
+        put(&mut group,b"], ");
+        literal(&mut group,panic);
+        put(&mut group,b")");
+        put(&mut targets,b"(");
+        literal(&mut targets,bl);
+        put(&mut targets,b", ");
+        literal(&mut targets,batch);
+        put(&mut targets,b")");
+    }
+    let text = finish(group)?;
+    let calls = finish(targets)?;
+    Some(Members { family:text, targets:calls })
+}
+
+pub fn family(images: &[u8], doc: &[u8], template: &[u8]) -> Option<Vec<u8>> {
+    if images.len() != 6744 || doc.len() == 0 { return None; }
+    let rows = array_offsets(&doc,0)?;
+    if rows.len() != 6 { return None; }
+    let group = members(&images,&doc,&rows)?;
+    let row = rows[5];
+    let first = unsigned(&doc,field(&doc,row,b"start"))?;
+    let adapter = unsigned(&doc,field(&doc,row,b"adapter"))?;
+    let panic = unsigned(&doc,field(&doc,row,b"panic"))?;
+    let link = Link { base:first, adapter:adapter, panic:panic };
+    let mut code = [0u32;281];
+    for i in 0usize..281usize {
+        code[i] = load32(&images,5620+4*i);
+    }
+    let changes = classify(&code,&link)?;
+    let mut data = writer();
+    values(&mut data,&images[5620..6744]);
+    let raw = finish(data)?;
+    let start = value(first)?;
+    let failure = value(panic)?;
+    let image = words(&code)?;
+    let other = words(&changes.alternate)?;
+    let a = substitute(&template,b"@FIRST@",&start)?;
+    let b = substitute(&a,b"@PANIC@",&failure)?;
+    let c = substitute(&b,b"@BYTES@",&raw)?;
+    let d = substitute(&c,b"@WORDS@",&image)?;
+    let e = substitute(&d,b"@FAMILY@",&group.family)?;
+    let f = substitute(&e,b"@EDITS@",&changes.examples)?;
+    let g = substitute(&f,b"@TARGETS@",&group.targets)?;
+    let text = substitute(&g,b"@ALTERNATE@",&other)?;
+    let source = encode(&text)?;
+    let mut out = writer();
+    put(&mut out,b"{\"source\":");
+    put(&mut out,&source);
+    put(&mut out,b",\"controls\":");
+    put(&mut out,&changes.summary);
+    put(&mut out,b"}");
+    finish(out)
+}

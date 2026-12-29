@@ -23,12 +23,13 @@ sed -n '/^pub fn witness_unsigned(/,/^}/p' "$here/tools/witness.mkt" > "$pkg/src
 sed -n '/^pub fn witness_unsigned(/,/^example witness_unsigned.*forbids 0;/p' "$here/tools/witness.spec.mkt" > "$pkg/src/witness.spec.mkt"
 sed '/^\/\/ A stream of many/,$d' "$here/tools/statement.mkt" > "$pkg/src/statement.mkt"
 sed '/^pub fn read_statements/,/^example read_statements.*forbids/d' "$here/tools/statement.spec.mkt" > "$pkg/src/statement.spec.mkt"
+cp "$here/tools/reduce.mkt" "$here/tools/reduce.spec.mkt" "$pkg/src/"
 for name in lower projection ranges selection; do
     "$lift" < "$here/tools/$name.mkt" > "$pkg/src/$name.mkt"
     cp "$here/tools/$name.spec.mkt" "$pkg/src/"
 done
 {
-    for name in files lower projection ranges selection statement witness; do
+    for name in files lower projection ranges reduce selection statement witness; do
         echo "mod $name;"
     done
     echo 'fn main() {}'
@@ -40,11 +41,11 @@ if command -v sha256sum >/dev/null 2>&1; then
 else
     hash=$(shasum -a 256 < "$work/archive")
 fi
-test "${hash%% *}" = 3485a2be0c0d211dc5db81ead8111d51c1bcddb3db5dc3de64aff56a371cb72e
-# Commit each of the 78 nonempty function groups, followed by the 76
-# obligations contributed by all 38 public examples as a final group.
+test "${hash%% *}" = 4b2d51edc982050ea445911d2fb6816f33a9a81d21a3bb53e25193c67b8868df
+# Commit each of the 95 nonempty function groups, followed by the 104
+# obligations contributed by all 52 public examples as a final group.
 "$bin/makoto-derive" replay-stream "$work/source" > "$work/stream"
-echo 'makoto-stream-replay/1 2368 sha256:e0ff95cdb40aadc38385776d097fb7b4802bec3a390fce6b03dd173c2617ae89' | cmp - "$work/stream"
+echo 'makoto-stream-replay/1 2832 sha256:6f6c6f44965f3bd0817763fa031d7a1d0fe79d2363f58f9b544552699ef906da' | cmp - "$work/stream"
 
 reject() {
     mode=$1
@@ -64,8 +65,8 @@ reject inventory-full projection::make '/invariant k < 32749$/d'
 reject inventory-full projection::case_term '/if bit > 1 { return 0; }/d'
 reject replay-stream ranges::bounds_only '/if key == 0 || key > 65529 { return false; }/d'
 reject replay-stream ranges::cover_reads '/^    if table.len() != 49143 || xs == 0/s/ || length == 0//'
-reject replay-stream selection::choose_premises '/if left >= before { return false; }/d'
-reject replay-stream selection::choose_premises '/if marked > 1 || overlap >= 1024 { return false; }/d'
+reject replay-stream selection::rank_premises '/if left >= before { return false; }/d'
+reject replay-stream selection::rank_premises '/if marked > 1 || overlap >= 1024 { return false; }/d'
 reject inventory-full ranges::@example2 '/^example bounds_only(/s/forbids true/forbids false/'
 reject inventory-full selection::@example4 '/^example frame_premises(/s/forbids false/forbids true/'
 
@@ -168,4 +169,4 @@ for tool in makoto-seed makoto-checked; do
     "${CC:-cc}" "$@" "$work/run.c" -o "$work/program"
     "$work/program"
 done
-echo 'Matched both 2368-goal inventories, rejected ten mutations and ran twelve assertions in both modes.'
+echo 'Matched both 2832-goal inventories, rejected ten mutations and ran twelve assertions in both modes.'

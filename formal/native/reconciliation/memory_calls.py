@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Replay normal Sail/C memory projections over the pinned retail correspondence.
 Use --sail and --snapshot to rebuild the projection and exercise changed inputs.
+Use --controls and --memory to exercise the archived evidence without Lean.
 Use --extension instead to replay the pinned source bundle without Z3.
 """
 import argparse
 import json
 import os
 from pathlib import Path
-import re
+import sys
 import subprocess
 
 if __package__:
@@ -25,18 +26,7 @@ ORDER = tuple("MemoryCalls"+name for name in (
 GENERATED = {"MemoryCallsObserved", "MemoryCallsPartRows", "MemoryCallsControls", "MemoryCallsOffsets"}
 EXTENSION = "4932246fa3add5e14032eec75c146e42d31763be49114c1b0e0a75d0d49f0fcb"
 REPORTS = "2d2ca0731af677e1b70aad0eac01b0b8f2e2d9b5d902387711e1a8630a82c4f4"
-EXPECTED = {
-    "Bound": "tables bound",
-    "Proof": "committed",
-    "UXTX": "table agrees reached",
-    "Alignment": "aligned lowBits sameBlock schedule scheduleAt",
-    "Parts": "collectEq replies scatterEq confined",
-    "Lower": "equivalent complete covered details installEq drove",
-    "Sites": "destinationOrder exactCalls sites",
-    "Run": "localStep simulation trajectory everyStep retail",
-    "Controls": "reject_repeatAddress reject_reverseLittle reject_reverseBig reject_badWriteback "
-                "reject_swappedDest reject_lostOffset unitBoundary",
-}
+CHECKER = "reconciliation/memory_reports"
 
 
 def dependencies(archive):
@@ -135,21 +125,60 @@ def warm(lean, dest, files, objects):
 
 
 def verify(reports):
-    check(set(reports) == set(ORDER), "incomplete extension reports")
-    totals = {}
-    for key, log in reports.items():
-        totals[key] = []
-        for line in log.splitlines():
-            match = re.fullmatch(r"'NiuePay\.MemoryCalls\.(?:Parts\.|Controls\.|UXTX\.)?(\w+)' "
-                                 r"(?:does not depend on any axioms|depends on axioms: \[([^]]+)\])", line)
-            check(match, "unexpected Lean output "+key+": "+line[:120])
-            if match[2]:
-                check(set(match[2].split(", ")) <= {"propext", "Quot.sound", "Classical.choice"},
-                      "unexpected dependency for "+match[1])
-            totals[key].append(match[1])
-    for mod, names in EXPECTED.items():
-        check(set(names.split()) <= set(totals["MemoryCalls"+mod]), "missing theorem in "+mod)
-    return sum(map(len, totals.values()))
+    return int(trajectory.run_checker(CHECKER, ["verify"], [canonical(reports)]))
+
+
+def controls():
+    """Observe the native edit plan against the authenticated archive and file cache."""
+    from tempfile import TemporaryDirectory
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--controls", action="store_true", required=True)
+    parser.add_argument("--archive", type=Path, required=True, help="prior correspondence directory")
+    parser.add_argument("--memory", type=Path, required=True, help="memory extension evidence directory")
+    args = parser.parse_args()
+    _, deps = dependencies(args.archive)
+    raw = read(args.memory/"memory-calls.json", 1 << 20, "bad memory extension")
+    files = extension(raw, deps)
+    evidence = read(args.memory/"memory-reports.json", 1 << 20, "bad memory reports")
+    check(digest(evidence) == REPORTS, "different extension reports")
+    reports = json.loads(evidence)
+    observations = [len(deps | files), verify(reports)]
+
+    def observe(test, *inputs):
+        try:
+            test(*inputs)
+        except ValueError as error:
+            observations.append(str(error))
+        else:
+            observations.append("")
+
+    observe(extension, raw+b" ", deps)
+    edits = json.loads(trajectory.run_checker(CHECKER, ["plan"], []))
+
+    def edit(table, change):
+        key, before, after = change
+        value = table[key].replace(before, after, 1)
+        check(value != table[key], "missing mutation target "+key)
+        return table | {key: value}
+
+    for change in edits[:3]:
+        observe(extension, canonical(edit(files, change)), deps)
+    observe(extension, raw, deps | {"MemoryCalls": "import Std\n"})
+    prior_name = "ConditionCoverage"
+    observe(extension, raw, {k: v for k, v in deps.items() if k != prior_name})
+    with TemporaryDirectory(prefix="memory-control-") as tmp:
+        folder = Path(tmp)
+        source = folder/(prior_name+".lean")
+        source.write_text("import Std\n")
+        observe(compare_sources, {prior_name: deps[prior_name]}, folder)
+        source.write_text(deps[prior_name], encoding="utf-8")
+        observe(compare_sources, {prior_name: deps[prior_name]}, folder)
+    key = "MemoryCallsRun"
+    observe(verify, {k: v for k, v in reports.items() if k != key})
+    for change in edits[3:]:
+        observe(verify, edit(reports, change))
+    observe(verify, reports | {key: reports[key]+"warning: extra output\n"})
+    print(trajectory.run_checker(CHECKER, ["controls"], [canonical(observations)]).decode(), end="")
 
 
 def main():
@@ -219,4 +248,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    controls() if "--controls" in sys.argv else main()

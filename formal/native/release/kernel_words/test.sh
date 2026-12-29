@@ -36,10 +36,51 @@ for mode in header frame; do
     reject axioms "$mode" code
     reject bind "$mode" code layout receipt
 done
-echo 'Word-store edit, stale image, ambiguous store and axiom checks passed.'
+# The public declaration may change whitespace, never its type or its
+# qualified name. Preserve the original audit and switch off reflection.
+cat > old.lean <<'LEAN'
+theorem offsetCorrect (off : Nat) : off = off := by
+  bv_decide (config := {timeout := 180})
+namespace NativeOffset.Audit
+run_cmd checkCoreAxioms `Norito.Release.FramePrimitives.offsetCorrect true
+end NativeOffset.Audit
+LEAN
+cat > term.lean <<'LEAN'
+theorem offsetCorrect (off : Nat) :
+    off = off := by
+  rfl
+LEAN
+"$check" rewrite NativeOffset old.lean term.lean > new.lean
+grep -qx 'run_cmd checkCoreAxioms `Norito.Release.FramePrimitives.offsetCorrect false' new.lean
+grep -qx '  rfl' new.lean
+sed 's/Nat/Int/' term.lean > bad.lean
+reject rewrite NativeOffset old.lean bad.lean
+sed 's/ true/ false/' old.lean > bad.lean
+reject rewrite NativeOffset bad.lean term.lean
+cat old.lean old.lean > bad.lean
+reject rewrite NativeOffset bad.lean term.lean
+reject rewrite Unrecognized old.lean term.lean
+: > empty
+reject rewrite Unrecognized old.lean empty
+jq -n --arg digest "$(digest code)" '
+    {pins:{image:$digest,core:"core",certificate:"receipt"},
+     receipt:{image_sha256:$digest,signed:{signed_core_sha256:"core",ofuda:"receipt"}}}' > observations
+"$check" identity observations code > accepted
+reject identity observations altered
+reject plan observations code
+reject complete observations code
+for change in '.pins.core="changed"' '.receipt.signed.ofuda="changed"' 'del(.receipt.image_sha256)'; do
+    jq "$change" observations > changed
+    reject identity changed code
+done
+echo 'Word-store edits, stale images, ambiguous stores, changed theorem types and axiom checks passed.'
 [ "$#" = 2 ] || exit 0
 "$check" replace header header "$here/../header_word_store_kernel.lean.inc" > fixed
 "$check" replace frame frame "$here/../frame_word_range_kernel.lean.inc" > variable
+"$check" project header header header "$here/../header_word_store_kernel.lean.inc" > observed
+cmp fixed observed
+reject project header header frame "$here/../header_word_store_kernel.lean.inc"
+reject project frame frame header "$here/../frame_word_range_kernel.lean.inc"
 [ "$(digest fixed)" = b0298aa6e00a2eba295873c70c56405f04d38aec9b30d9b0557c1071ffaee760 ]
 [ "$(digest variable)" = fa379a7c001b167dae6486349f2361cd30926ceec32fc856f4cdcf3ca6d8a634 ]
 "$check" interface header header "$here/HeaderWordStoreInterface.lean.inc" > original

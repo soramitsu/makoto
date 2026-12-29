@@ -1,0 +1,169 @@
+// The observer checks each replay transcript against its import graph.
+// Preserve insertion order within each stage for scheduling and separate
+// the stage numbers from names when closing the combined graph.
+use std::bytes::concat;
+use std::bytes::equal;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_value::encoded;
+use std::json_value::string;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_members::ordered_object;
+use std::lean_tokens::module_path;
+use storage::read;
+use storage::doc;
+use storage::save;
+use storage::path;
+
+fn append(fields: &mut Vec<u8>, dir: &[u8], name: &[u8]) -> Option<()> uses fs,alloc {
+    let file = module_path(&name)?;
+    let source = read(&dir,&file)?;
+    add(&mut fields,&name,&source,true)
+}
+
+fn hand(fields: &mut Vec<u8>, dir: &[u8], names: &[u8]) -> Option<()> uses alloc,fs {
+    let list = array_offsets(&names,0)?;
+    for i in 0usize..list.len() {
+        if i >= list.len() { return None; }
+        let name = string(&names,list[i])?;
+        append(&mut fields,&dir,&name)?;
+    }
+    Some(())
+}
+
+fn indexed(fields: &mut Vec<u8>, dir: &[u8], prefix: &[u8], seq: usize) -> Option<()> uses fs,alloc {
+    let digits = std::decimal::digits(seq as u64)?;
+    let name = concat(&prefix,&digits)?;
+    append(&mut fields,&dir,&name)
+}
+
+fn support(job: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let data = doc(&job,b"closure",false)?;
+    let pairs = array_offsets(&data,0)?;
+    let mut fields: Vec<u8> = vec_new();
+    for i in 0usize..pairs.len() {
+        if i >= pairs.len() { return None; }
+        let pair = array_offsets(&data,pairs[i])?;
+        if pair.len() != 2 { return None; }
+        let name = string(&data,pair[0])?;
+        add_value(&mut fields,&name,&data,pair[1])?;
+    }
+    ordered_object(&fields)
+}
+
+fn certificates(job: &[u8], dir: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let mut fields: Vec<u8> = vec_new();
+    append(&mut fields,&job,b"BorrowCertKernel")?;
+    hand(&mut fields,&dir,b"[\"BorrowCertReplay\",\"BorrowCertRows\",\"BorrowCertJudgment\",\"BorrowCertReuse\",\"BorrowCertControls\",\"BorrowCertFamily\"]")?;
+    for i in 0usize..4usize { indexed(&mut fields,&job,b"BorrowCertRun",i)?; }
+    append(&mut fields,&job,b"BorrowCertSigned")?;
+    for i in 0usize..6usize {
+        indexed(&mut fields,&job,b"BorrowCertCore",i)?;
+        indexed(&mut fields,&job,b"BorrowCertIndex",i)?;
+    }
+    let audit = doc(&job,b"proof-audit",false)?;
+    add_value(&mut fields,b"BorrowCertAudit",&audit,field(&audit,0,b"audit"))?;
+    let names = encoded(&audit,field(&audit,0,b"names"))?;
+    let end = names.len();
+    if end < 3 || names[end-1] != 93 { return None; }
+    let names = concat(&names[0..end-1],b",\"Makoto.S1.Loans.Nested.Borrow.Sequence.Certificates.Identity.linked\"]")?;
+    let list = array_offsets(&names,0)?;
+    let mut seen = std::byte_pool::pool();
+    for i in 0usize..list.len() {
+        if i >= list.len() { return None; }
+        let name = string(&names,list[i])?;
+        let slot = std::byte_pool::intern(&mut seen,&name)?;
+        if slot != i { return None; }
+    }
+    save(&job,b"names",&names)?;
+    ordered_object(&fields)
+}
+
+fn digests(s1: &[u8], dir: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let mut fields: Vec<u8> = vec_new();
+    append(&mut fields,&s1,b"CoreVCNativeSHA")?;
+    append(&mut fields,&dir,b"BorrowCertIdentity")?;
+    append(&mut fields,&dir,b"BorrowCertIdentityCheck")?;
+    add(&mut fields,b"BorrowCertIdentityAudit",b"import AxiomCheck\nimport BorrowCertIdentity\nrun_cmd checkNativeProofAxioms ``Makoto.S1.Loans.Nested.Borrow.Sequence.Certificates.Identity.linked\n",true)?;
+    ordered_object(&fields)
+}
+
+fn tags(job: &[u8], dir: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let packet = read(&job,b"tagged")?;
+    let data = std::json_order::compact_ascii(&packet)?;
+    let names = encoded(&data,field(&data,0,b"names"))?;
+    save(&job,b"tag-names",&names)?;
+    let mut fields: Vec<u8> = vec_new();
+    append(&mut fields,&dir,b"BorrowCertTags")?;
+    let list = member_offsets(&data,field(&data,0,b"modules"))?;
+    for i in 0usize..list.len() {
+        if i >= list.len() { return None; }
+        let name = string(&data,list[i].key)?;
+        add_value(&mut fields,&name,&data,list[i].value)?;
+    }
+    ordered_object(&fields)
+}
+
+pub fn proofs(job: &[u8], s1: &[u8], tagged: bool) -> Option<Vec<u8>> {
+    if job.len() == 0 || s1.len() == 0 { return None; }
+    let dir = path(&s1,b"nested_loan")?;
+    if tagged { return tags(&job,&dir); }
+    let base = support(&job)?;
+    save(&job,b"support",&base)?;
+    let cert = certificates(&job,&dir)?;
+    save(&job,b"certificates",&cert)?;
+    digests(&s1,&dir)
+}
+
+// Each line of the trusted stage list names a private module map. For
+// archive checks, hash the regenerated module bodies. During replay also
+// require byte-identical Lean files after their elaboration and replay.
+pub fn inventory(job: &[u8], list: &[u8], tree: &[u8], groups: bool) -> Option<Vec<u8>> {
+    if job.len() == 0 || list.len() == 0 { return None; }
+    let stages = std::json_lines::strings(&list)?;
+    let entries = array_offsets(&stages,0)?;
+    let mut fields: Vec<u8> = vec_new();
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let stage = string(&stages,entries[i])?;
+        let raw = read(&job,&stage)?;
+        let data = std::json_order::compact_ascii(&raw)?;
+        let rows = member_offsets(&data,0)?;
+        if rows.len() == 0 { return None; }
+        for j in 0usize..rows.len() {
+            if j >= rows.len() { return None; }
+            let name = string(&data,rows[j].key)?;
+            let file = module_path(&name)?;
+            if groups {
+                if i > 0 || j > 0 { put(&mut out,b","); }
+                put(&mut out,b"[");
+                put_json(&mut out,&data,rows[j].key)?;
+                put(&mut out,b",");
+                number(&mut out,i as u64);
+                put(&mut out,b",");
+                put_json(&mut out,&data,rows[j].value)?;
+                put(&mut out,b"]");
+            } else {
+                let source = string(&data,rows[j].value)?;
+                if tree.len() > 0 {
+                    let actual = read(&tree,&file)?;
+                    if !equal(&source,&actual) { return None; }
+                }
+                let hash = std::sha256::hex(&source);
+                add(&mut fields,&file,&hash,true)?;
+            }
+        }
+    }
+    if !groups { return std::json_members::object(&fields); }
+    put(&mut out,b"]");
+    finish(out)
+}

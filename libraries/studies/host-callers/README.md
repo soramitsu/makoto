@@ -664,7 +664,7 @@ do
         "$work/kamotsu" --package "$pkg" verify --unreviewed \
             --policy "$policy" "$artifact.ofuda" "$artifact"
     )
-    python3 -B formal/lean/audit/NativeProof/closed_test_receipt.py \
+    bash formal/lean/audit/NativeProof/closed_test_receipt.sh \
         --controls --ofuda "$artifact.ofuda"
 done
 ```

@@ -1,0 +1,67 @@
+use std::bytes::equal;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::csv::field;
+use std::csv::value;
+use std::csv::encode;
+
+pub fn record(data: &[u8], start: usize) -> Option<Record> {
+    if start >= data.len() { return None; }
+    let mut fields: Vec<Vec<u8>> = vec_new();
+    let mut pos = start;
+    while pos < data.len()
+        invariant start <= pos && pos <= data.len()
+        decreases data.len()-pos
+    {
+        let cell = field(&data,pos)?;
+        let last = cell.last;
+        let next = cell.next;
+        if next <= pos || next > data.len() { return None; }
+        let text = value(&data,cell)?;
+        let room = vec_try_reserve(&mut fields,1);
+        if !room { return None; }
+        vec_push(&mut fields,text);
+        if last {
+            let row = Record { fields:fields, next:next };
+            if row.fields.len() == 0 || row.next <= start || row.next > data.len() { return None; }
+            return Some(row);
+        }
+        pos = next;
+    }
+    // The final comma was consumed as a delimiter. Include its empty field.
+    let room = vec_try_reserve(&mut fields,1);
+    if !room { return None; }
+    vec_push(&mut fields,vec_new());
+    let row = Record { fields:fields, next:pos };
+    if row.fields.len() == 0 || row.next <= start || row.next > data.len() { return None; }
+    Some(row)
+}
+
+pub fn position(header: &Record, name: &[u8]) -> Option<usize> {
+    let mut pos = header.fields.len();
+    for i in 0usize..header.fields.len() {
+        if i >= header.fields.len() { return None; }
+        if equal(&header.fields[i],&name) { pos = i; }
+    }
+    if pos >= header.fields.len() { return None; }
+    Some(pos)
+}
+
+pub fn line(fields: &[Vec<u8>]) -> Option<Vec<u8>> {
+    if fields.len() == 0 { return None; }
+    let mut out = writer();
+    for i in 0usize..fields.len() {
+        if i != 0 { put(&mut out,b","); }
+        if fields.len() == 1 && fields[i].len() == 0 {
+            put(&mut out,b"\"\"");
+        } else {
+            let encoded = encode(&fields[i])?;
+            put(&mut out,&encoded);
+        }
+    }
+    put(&mut out,b"\n");
+    let row = finish(out)?;
+    if row.len() == 0 { return None; }
+    Some(row)
+}
