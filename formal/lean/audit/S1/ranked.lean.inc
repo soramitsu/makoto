@@ -5,6 +5,9 @@ import DataRankedResidualCases
 import DataRankedBytes
 import DataRankedDigitCases
 import DataRankedFiniteCases
+import DataRankedAbsorbCases
+import DataRankedBindingCases
+import DataRankedIntervalCases
 import DataRankedPrefixPackage
 
 open Lean
@@ -23,7 +26,13 @@ run_cmd do
     `DataRankedClosed, `DataRankedDigitCases,
     `DataRankedFinite, `DataRankedFiniteIndex, `DataRankedCursor, `DataRankedMachine,
     `DataRankedFrame, `DataRankedLiteral, `DataRankedFiniteRows, `DataRankedFiniteFill,
-    `DataRankedFinitePackage, `DataRankedFiniteCases]
+    `DataRankedFinitePackage, `DataRankedFiniteCases,
+    `DataRankedAbsorb, `DataRankedAbsorbRead, `DataRankedAbsorbEquation,
+    `DataRankedAbsorbModel, `DataRankedAbsorbFill, `DataRankedAbsorbCases,
+    `DataRankedBinding, `DataRankedBindingCases,
+    `DataRankedTrajectory, `DataRankedHelper, `DataRankedInterval, `DataRankedIntervalEquation,
+    `DataRankedIntervalModel, `DataRankedIntervalAgreement, `DataRankedSupply,
+    `DataRankedIntervalFill, `DataRankedIntervalCases]
   for m in modules do
     let some i := env.getModuleIdx? m | throwError "missing module {m}"
     let some data := env.header.moduleData[i]? | throwError "missing declarations for {m}"
@@ -64,7 +73,19 @@ run_cmd do
              `FiniteChain.equation3, `FiniteChain.equation2, `FiniteChain.supplied,
              `FiniteChain.frameAgreement, `FiniteChain.literalAgreement, `FiniteChain.solved,
              `FiniteChain.existsMeaning, `FiniteChain.completion, `FiniteChain.modeled, `FiniteChain.correct,
-             `Controls.Finite.accepted, `Controls.Finite.modeled, `Controls.Finite.refused] do
+             `Controls.Finite.accepted, `Controls.Finite.modeled, `Controls.Finite.refused,
+             `Absorb.below, `Absorb.solves, `Absorb.forced, `Absorb.advances,
+             `Absorb.equation, `Absorb.agree, `Absorb.supplied,
+             `Absorb.existsMeaning, `Absorb.modeled, `Absorb.correct,
+             `Controls.Absorbing.complete, `Controls.Absorbing.equations, `Controls.Absorbing.bad,
+             `markedSmaller, `lowered, `extendLimits, `Scope.letBound,
+             `Controls.Bindings.namedCalls, `Controls.Bindings.refused,
+             `FiniteChain.extendsPath, `FiniteChain.Link.solvesBody,
+             `Helpers.firstAgrees, `Helpers.supplied, `Helpers.bounded, `Helpers.forced,
+             `Interval.bounded, `Interval.equation, `Interval.supplied, `Interval.agree,
+             `Supply.merge, `Supply.modeled, `Supply.correct,
+             `Interval.existsMeaning, `Interval.modeled, `Interval.correct,
+             `Controls.Endpoints.complete, `Controls.Endpoints.equations, `Controls.Endpoints.refused] do
     unless checked.contains (`Makoto.S1.Raw.Full.Goal.Ranked ++ k) do
       throwError "missing ranked specification theorem {k}"
   logInfo m!"Audited {checked.size} theorem declarations in {modules.size} ranked specification modules."

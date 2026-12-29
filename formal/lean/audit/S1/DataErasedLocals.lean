@@ -39,9 +39,10 @@ def prove (p : Program) (f : Func) (entry : List (Option Term)) (go : Walk)
       let n := σ.scope.base
       guard (t.low n)
       guard (σ.binders.all fun x => decide (x.role ≠ .version dst 0))
-      let out ← Snapshot.capture p f dst value n (List.replicate f.locals.length 0) σ
+      let out ← Snapshot.capture p f entry x.site dst value n (List.replicate f.locals.length 0) σ
       let next ← out.next
-      prove p f entry go site t steps next
+      let rest ← prove p f entry go site t steps next
+      return out.goals ++ rest
     | _ =>
       if steps.isEmpty then finalize p f entry go site t [x] σ
       else
@@ -71,13 +72,13 @@ theorem proved (ih : Proved p f go)
   | cons x rest more =>
     simp only [prove] at ok
     split at ok
-    · simp only [Option.bind_eq_bind,Option.bind_eq_some_iff,Static.guarded] at ok
-      obtain ⟨_,old,_,_,out,made,next,at',done⟩ := ok
+    · simp only [Option.bind_eq_bind,Option.bind_eq_some_iff,Static.guarded,Option.pure_def,Option.some.injEq] at ok
+      obtain ⟨_,old,_,_,out,made,next,at',_,done,rfl⟩ := ok
       obtain ⟨_,τ,eq,u,agree,after⟩ :=
         Snapshot.learn made (Nat.le_refl _) (show Models p f ℓ σ.scope.base ρ σ s from ⟨ρ,.refl,h⟩)
       rw [at'] at eq
       cases eq
-      exact (Term.sameHolds old agree).mpr (more done sound after)
+      exact (Term.sameHolds old agree).mpr (more done sound.right after)
     · split at ok
       · exact finalized ih ok sound h
       simp only [Option.bind_eq_bind,Option.bind_eq_some_iff,Option.pure_def,Option.some.injEq] at ok

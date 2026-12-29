@@ -35658,7 +35658,7 @@ bash formal/lean/audit/S1/ranked.sh --work "$work/ranked" --jobs 2
 ```
 
 The [replay](../formal/lean/audit/S1/data_package.md#ranked-specification-equations)
-checked 1,145 theorem declarations in thirty-nine modules over 214 prerequisites.
+checked 1,636 theorem declarations in fifty-six modules over 214 prerequisites.
 The [model](../formal/lean/audit/S1/DataRankedMeaning.lean) gives all
 declared specification functions a unique meaning on every argument
 list. The [scanner](../formal/lean/audit/S1/DataRankedScan.lean)
@@ -35669,7 +35669,11 @@ The [traversal](../formal/lean/audit/S1/DataRankedVisit.lean)
 also checks nested calls under binders, patterns, machine operations,
 old values and function arguments. A [mixed expression](../formal/lean/audit/S1/DataRankedNested.lean)
 passed. Three hidden failures to decrease and an unsupported result
-placeholder failed.
+placeholder failed. The [binding proof](../formal/lean/audit/S1/DataRankedBinding.lean)
+tracks strictly smaller local values through `let` expressions and
+slice endpoints. Four [binding checks](../formal/lean/audit/S1/DataRankedBindingCases.lean)
+passed and seven changes failed. This covers the named endpoint in
+Norito's `literal::crc` given the answers for `literal::bits`.
 
 Run the [inventory](../formal/lean/audit/S1/DataRankedProbe.lean) on
 the fifteen canonical Windows inputs from the countdown audit.
@@ -35721,7 +35725,7 @@ LEAN_PATH="$work/ranked/lean" lean -j1 -s131072 -M4200 -DwarningAsError=true \
 | Library | Solved given remaining answers | Independent among solved | Remaining |
 | --- | --- | --- | --- |
 | SHA-2 | 17/30 | 8 | 13 |
-| Norito | 63/86 | 47 | 23 |
+| Norito | 64/86 | 47 | 22 |
 
 Norito includes all 30 SHA-2 equations. The [rank proof](../formal/lean/audit/S1/DataRankedMeasure.lean)
 allows division by an integer literal greater than one. It handles
@@ -35732,7 +35736,7 @@ negative offsets and widths. Once the read offset passes the input,
 all remaining digits are zero. [Uniqueness](../formal/lean/audit/S1/DataRankedRadix.lean)
 follows from strict descent on any nonzero difference between answers.
 [Adding these equations](../formal/lean/audit/S1/DataRankedCompletion.lean)
-raises Norito coverage from 61 to 63 determined rows and from 36 to
+raises Norito coverage from 62 to 64 determined rows and from 36 to
 47 independent rows. Two digit equations and their caller passed.
 Eight [changes](../formal/lean/audit/S1/DataRankedDigitCases.lean) failed.
 
@@ -35742,17 +35746,35 @@ inverse for a recursive step. The [machine checks](../formal/lean/audit/S1/DataR
 recognized `frame::word` and `literal::bits`. All solutions agree
 at nonnegative integer indices. Choosing solutions for those two
 supplies a [joint interpretation](../formal/lean/audit/S1/DataRankedFiniteFill.lean)
-on **65/86 Norito equations** given values on the other 21. The table
+on **66/86 Norito equations** given values on the other 20. The table
 above counts rows uniquely determined by the remaining answers.
 The two new solutions make no uniqueness claim below zero. A
 [two-row table](../formal/lean/audit/S1/DataRankedFiniteCases.lean)
 passed the full interpretation check. Eight changes failed.
 
+The [product and conjunction checks](../formal/lean/audit/S1/DataRankedAbsorbRead.lean)
+also recognized `payload::capacity` and `payload::digits`. The proof
+uses zero and false respectively at negative indices. All solutions
+agree for nonnegative integer indices. [Combining the checks](../formal/lean/audit/S1/DataRankedAbsorbFill.lean)
+gives a solution on **68/86 Norito equations** for any answers on the
+other 18. Two [countdowns](../formal/lean/audit/S1/DataRankedAbsorbCases.lean)
+passed and eight changes failed.
+
+The [interval proof](../formal/lean/audit/S1/DataRankedIntervalModel.lean)
+also covers `frame::checksum` and `frame::continued`. A finite range
+for the [two helper layers](../formal/lean/audit/S1/DataRankedHelper.lean)
+gives a solution even on reversed endpoints. [All solutions agree](../formal/lean/audit/S1/DataRankedIntervalAgreement.lean)
+on ordered integer endpoints. Both arities passed in a [four-row
+table](../formal/lean/audit/S1/DataRankedIntervalCases.lean) and
+eight changes failed. The [combined check](../formal/lean/audit/S1/DataRankedIntervalFill.lean)
+supplies a joint solution on **70/86 Norito equations** given the
+other 16 answers.
+
 Fresh Core matched the archived bytes after the compiler replayed
 661 and 2,810 obligations respectively. The [reader](../formal/lean/audit/S1/DataRankedBytes.lean)
 agrees with `decodeAt` at every split depth and rejected both inputs
 with a trailing newline. The inventory leaves the other recursions,
-including `literal::crc` and `payload::capacity`, open.
+including `simdutf8::scan` and `simdutf8::walk`, open.
 
 The [package theorem](../formal/lean/audit/S1/DataRankedPackage.lean)
 derives correctness for every such interpretation when all generated
@@ -37672,8 +37694,8 @@ allows equal levels on calls and lock callbacks. Both check targets
 and effects. The [pricing rule](../formal/lean/audit/S1/HostTaskAllowance.lean)
 reserves enough for a new worker even if it starts at tick zero.
 
-The kernel replay checked 1,329 declarations and 227 named conclusions
-in 86 modules. Strict descent passed 251 edges in 14 Windows packages.
+The kernel replay checked 1,869 declarations and 345 named conclusions
+in 116 modules. Strict descent passed 251 edges in 14 Windows packages.
 It refused recursive `workspace` and two inserted cycles in Echo.
 The spawn check passed all 255 edges in all 15 packages and both
 same-task cycles. It rejected direct and indirect spawn cycles.
@@ -37759,6 +37781,24 @@ reached both replies after each first launch outcome. Two workers
 entered their decoded calls and 47 stale or short launches failed.
 These finite paths leave arbitrary repetitions, clock exhaustion
 after handoff and correspondence with all source goals open.
+
+The same command checks [scheduler limits and repeated launches](../formal/lean/audit/S1/real_goals.md#scheduler-limits-and-repeated-echo-launches).
+Both original Echo branches reached a scheduler fault in ten selections.
+[The extension](../formal/lean/audit/S1/HostTaskGrowthTables.lean)
+replayed all four second replies from the decoded entry. It continued
+two premature limits from 84 to 88 ticks, retained two spent states
+and refused 16 changed tables and an altered Core. A further parent
+selection still faults at the true deadline. This refutes full mixed
+coverage for those specific drivers.
+
+[The round theorem](../formal/lean/audit/S1/HostTaskRoundEntry.lean)
+establishes the exact live worker range after any accepted finite
+sequence of parent rounds. [Two five-round replays](../formal/lean/audit/S1/HostTaskRoundProbe.lean)
+checked five grants and five denials in all, including consecutive
+denials. The controls refused incorrect retry counts, short clocks,
+a missing counter, ten inconsistent clocks, ten stale worker IDs and
+altered bytes. Progress for arbitrary worker interleavings, saturated
+poll counts and all host tapes remains open.
 
 #### Erased assertions and lemma calls
 
@@ -38186,16 +38226,32 @@ non-minimal values, 13 errors with an unchanged cursor and 372 resource
 limits. It rejected eight contract edits and two changes to the result
 layout.
 
-The audit checked 2,644 theorem declarations. The production printer and
-the Lean generator agreed on 544 ordered body questions, including
-297 for prost, 40 for Echo, 11 for `amount::digit_count`
+[The subrange rule](../formal/lean/audit/S1/DataErasedSubrange.lean)
+captures an immutable slice of an integer buffer. Its endpoint
+obligations enter the ordinary list of questions before later
+proofs can use the snapshot. In the [amount formatter](../examples/0.2/amount/src/amount.mkt)
+the last write is at `w + 2`. [The bound proof](../formal/lean/audit/S1/DataErasedLastIndex.lean)
+uses that checked index, the write and length preservation to prove
+that the snapshot ending at `w + 3` fits. It leaves 103 of the 104
+questions in the three-function table explicit, including the
+separately checked `digit_count` questions.
+
+[The probe](../formal/lean/audit/S1/DataErasedSubrangeProbe.lean)
+compared 46 formatter and 27 writer questions and counted 14 added
+laws. It matched 18 returns through the largest unsigned 128-bit
+input, checked the formatted bytes and untouched suffix, matched
+54 resource limits and rejected 14 changes to the program or proof.
+
+The audit checked 2,657 theorem declarations. The production printer and
+the Lean generator agreed on 617 ordered body questions, including
+297 for prost, 40 for Echo, 84 for the three amount functions
 and 196 across the 21 fixtures. The probes checked seven further
 branch sites, 24 scalar goals, four executions and 22 rejected edits.
 [The runtime probe](../formal/lean/audit/S1/DataErasedRuntimeProbe.lean)
 checked 196 returns, 1,316 budget limits and 75 digit counts. It
 rejected 14 edits that still decoded. The compiler replayed 1,408
 prost, 502 amount and 210 fixture obligations. Further work includes
-bindings with definedness conditions, more general argument substitution,
+general sequence expressions, more general argument substitution,
 other pattern bindings and packages with dynamic loan obligations.
 
 ### Remaining source-soundness work

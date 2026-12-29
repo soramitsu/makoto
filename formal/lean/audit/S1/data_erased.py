@@ -21,6 +21,7 @@ PROOFS = (
     "DataErasedDemand",
     "DataErasedTransfer",
     "DataErasedReserved",
+    "DataErasedLastIndex",
 )
 PARENTS = ("DataBytes", "DataGoalReturn", "DataCallPlaces", "DataGoalMeaning")
 TARGETS = (
@@ -251,6 +252,12 @@ TARGETS = (
     "Interleaved.Table.Reserved.precondition",
     "Interleaved.Table.Reserved.verified",
     "Interleaved.Table.Reserved.executes",
+    "Subrange.fits",
+    "Subrange.learned",
+    "Subrange.unchanged",
+    "Subrange.fitsAfterWrite",
+    "Subrange.valid",
+    "Subrange.complete",
     "Snapshot.asSlice",
     "Snapshot.copied",
     "Snapshot.learn",
@@ -874,6 +881,7 @@ def production(
         (expression, ["5", "6"]),
         (prost, ["20"]),
         (prost, ["7", "8", "23", "30", "31"]),
+        (amount, ["10", "16"]),
     ]:
         rows.extend(
             subprocess.check_output(
@@ -1007,6 +1015,12 @@ def check(args):
         execute(tree, "DataErasedDecimalProbe.lean", amount) == [digits],
         "decimal width verification changed",
     )
+    parts = execute(tree, "DataErasedSubrangeProbe.lean", amount)
+    prefix = (
+        "73 format and writer goals, 14 added laws, 1 subrange bound proved, "
+        "18 matched returns, 54 matched limits and 14 rejected edits"
+    )
+    require(parts and parts[-1] == prefix, "subrange verification changed")
     forall = execute(
         tree,
         "DataErasedForallProbe.lean",
@@ -1131,21 +1145,23 @@ def check(args):
         + transfer[:-1]
         + writers[:-1]
         + callees[:-1]
+        + parts[:-1]
         == expected
-        and len(expected) == 595,
+        and len(expected) == 670,
         "ordered Ukehi obligations changed",
     )
     require(
         all(p.read_bytes() == data for p, data in files.items()), "changed Core bytes"
     )
     print(
-        "544 Ukehi rows matched, 7 additional nested sites, 24 scalar goals proved, "
+        "617 Ukehi rows matched, 7 additional nested sites, 24 scalar goals proved, "
         "4 executions and 22 rejected edits"
     )
     print(summary)
     print(paired)
     print(signed)
     print(digits)
+    print(prefix)
     print(assertions)
     print(restored)
     print(safety)

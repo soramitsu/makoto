@@ -1,4 +1,4 @@
-import DataErasedBinding
+import DataErasedSubrange
 
 /-! Immutable snapshots of bounded integer arrays. Their logical image
     has the same list of elements as a slice. The executable store keeps
@@ -28,14 +28,18 @@ def array (p : Program) (f : Func) (n : Nat) (vers : List Nat)
   let ws ← told p (.Seq t) a
   return (x,a.eq v :: ws)
 
-def capture (p : Program) (f : Func) (dst : Nat) (value : Spec)
+def capture (p : Program) (f : Func) (entry : List (Option Term)) (site dst : Nat) (value : Spec)
     (n : Nat) (vers : List Nat) (σ : Sym) : Option Out := do
   guard (σ.low n)
+  let duties ← (if (Subrange.source value).isSome then
+      defined p (Binding.environment f entry σ) σ.scope value
+    else some [])
   let binding := if (source value).isSome then array p f n vers σ.cur dst value
+    else if (Subrange.source value).isSome then Subrange.bind p f n vers σ entry dst value
     else if Binding.supported value.ty then Binding.bind p f n vers σ dst value
     else Ghost.bind p f n vers σ.cur dst value
   let (x,ws) ← binding
-  return ⟨some ⟨σ.binders ++ [x],σ.facts ++ ws,σ.cur⟩,[],[],1,vers.set dst 1⟩
+  return ⟨some ⟨σ.binders ++ [x],σ.facts ++ ws,σ.cur⟩,[],σ.duties (some site) duties,1,vers.set dst 1⟩
 
 variable {p : Program} {f : Func} {dst n N site : Nat} {value : Spec} {span : Span}
     {σ : Sym} {o : Out} {vers : List Nat} {s : Store} {ℓ : Nat → Nat} {ρ : Valuation}
@@ -69,16 +73,18 @@ theorem copied {x : Var} {ws : List Term} (ok : array p f n vers σ.cur dst valu
     simpa [ρ'] using Term.sameVal (p := p) (Sym.lowAt old read) same
   · exact Ghost.elements known rfl (by simpa [ρ'] using good) w inside
 
-theorem learn (ok : capture p f dst value n vers σ = some o)
+theorem learn {entry : List (Option Term)} (ok : capture p f entry site dst value n vers σ = some o)
     (le : N ≤ n) (h : Models p f ℓ N ρ σ s) :
     o.exits = [] ∧ ∃ τ, o.next = some τ ∧ Models p f ℓ N ρ τ s := by
   obtain ⟨u,agree,h⟩ := h
   simp only [capture,Option.bind_eq_bind,Option.bind_eq_some_iff,Static.guarded,Option.pure_def,
     Option.some.injEq] at ok
-  obtain ⟨_,low,⟨x,ws⟩,made,rfl⟩ := ok
+  obtain ⟨_,low,_,_,⟨x,ws⟩,made,rfl⟩ := ok
   have extended : ∃ u', Agree n u u' ∧ Holds p f ℓ u' ⟨σ.binders ++ [x],σ.facts ++ ws,σ.cur⟩ s := by
     split at made
     · exact copied made low h
+    split at made
+    · exact Subrange.learned made low h
     split at made
     · exact Binding.learned made low h
     · exact Ghost.sound made low h
@@ -87,7 +93,7 @@ theorem learn (ok : capture p f dst value n vers σ = some o)
 
 theorem step {entry : List (Option Term)} {Q : Store → Value → Prop}
     {L : Logic p f Q} {ini : Nat → Image} :
-    Steps L entry ini ⟨.Ghost (.Let dst value),site,span⟩ (capture p f dst value) := by
+    Steps L entry ini ⟨.Ghost (.Let dst value),site,span⟩ (capture p f entry site dst value) := by
   intro c vers σ o N ρ ℓ ok _ base w next found n s stack h lands
   obtain ⟨_,τ,eq,now⟩ := learn ok base.le h
   refine instruct found (fun _ _ _ _ eq => by cases eq) ?_ ?_ ?_

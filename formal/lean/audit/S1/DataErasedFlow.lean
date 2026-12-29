@@ -16,7 +16,7 @@ def leaf (p : Program) (f : Func) (entry : List (Option Term)) (fuel : Nat)
   | .Ghost k@(.If ..) | .Ghost k@(.AssertBy ..) | .Ghost k@(.AssertForall ..)
   | .Ghost k@(.Match ..) | .Ghost k@(.Assert ..) | .Ghost k@(.LemmaCall ..) =>
     action p f entry fuel x.site k
-  | .Ghost (.Let dst v) => Snapshot.capture p f dst v
+  | .Ghost (.Let dst v) => Snapshot.capture p f entry x.site dst v
   | _ => Goal.stmt p f entry x
 
 def iteration (p : Program) (f : Func) (entry : List (Option Term)) (site : Nat)

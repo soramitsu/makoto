@@ -79,6 +79,31 @@ reject probe task-levels HostTaskCoverageWindowsProbe bad
 sed 's/47 stale/46 stale/' issued >bad
 reject probe task-levels HostTaskEchoIssuedProbe bad
 reject probe task-levels HostTaskEchoIssuedProbe windows
+printf '%s\n' 'Echo mixed coverage found both parent faults after 10 selections and refused 4 invalid traces or packets.' >excluded
+"$bin" probe task-levels HostTaskCoverageLimitProbe excluded >result
+test "$(cat result)" = ok
+sed 's/10 selections/9 selections/' excluded >bad
+reject probe task-levels HostTaskCoverageLimitProbe bad
+printf '%s\n' 'Echo replayed 4 second replies from Core, extended 2 premature limits to tick 88 and preserved 2 spent states. Refused altered bytes and 2 stale budgets.' >growth
+"$bin" probe task-levels HostTaskGrowthProbe growth >result
+test "$(cat result)" = ok
+sed 's/2 premature/1 premature/' growth >bad
+reject probe task-levels HostTaskGrowthProbe bad
+printf '%s\n' 'Echo checked 10 launches and 2 five-round traces from Core. Refused 10 inconsistent clocks and 10 stale task ids.' >cycles
+"$bin" probe task-levels HostTaskCycleProbe cycles >result
+test "$(cat result)" = ok
+sed 's/10 launches/9 launches/' cycles >bad
+reject probe task-levels HostTaskCycleProbe bad
+printf '%s\n' 'Echo verified two five-round schedules, 5 live workers and 5 denials. Refused wrong retry counts, short clocks, missing cells and changed bytes.' >tested
+"$bin" probe task-levels HostTaskRoundProbe tested >result
+test "$(cat result)" = ok
+sed 's/5 live/4 live/' tested >bad
+reject probe task-levels HostTaskRoundProbe bad
+printf '%s\n' 'Echo checked 4 exact reply tables at tick 88 and refused 16 altered results, ids, cursors or workers plus changed Core.' >tables
+"$bin" probe task-levels HostTaskGrowthTablesProbe tables >result
+test "$(cat result)" = ok
+sed 's/16 altered/15 altered/' tables >bad
+reject probe task-levels HostTaskGrowthTablesProbe bad
 printf 'Echo rounds completed at ticks 27, 106 and 300 in both orders.\nEcho rounds checked split input, wraparound and 36 refused continuations.\nEcho worker rights: 6 complete releases, 12 occupied slots and 12 wrong handles refused.\nEcho worker ownership matched 26 prefixes and detected 18 edited task tables.\nEcho interleaving checked 13 parent conversions, 26 cutoffs and 3 resumed completions.\nEcho worker replay refused 5 live selections at zero budget or after a counter update.\nEcho deadlines checked 4 launch limits, 6 caller return limits and 6 exact seven-tick endings.\n' >rounds
 "$bin" probe echo-worker-clock HostCellContinuousRoundsProbe rounds >result
 test "$(cat result)" = ok

@@ -74,6 +74,12 @@ a positive rank. Dividing the integer or length by a literal greater
 than one also decreases it. A slice can drop a positive number of elements
 at the front or put its upper endpoint strictly below the old length.
 The proof includes endpoints clipped to the available sequence.
+[A named value](DataRankedBinding.lean) can supply the decreasing
+argument or the upper endpoint of a slice. The check remembers a
+strict bound only where positivity already holds. Each new binding
+replaces the fact for its name. Pattern arms and quantifiers discard
+all saved facts before checking their bodies. The [controls](DataRankedBindingCases.lean)
+cover reuse, nested bindings, shadowing and invalid endpoints.
 
 The [guard check](DataRankedGuard.lean) establishes positivity by an
 integer comparison or a sequence length test against zero. Either arm
@@ -236,6 +242,48 @@ some choice of solutions and remaining values also satisfies the
 remaining equations in that completion. [The package check](DataRankedFinitePackage.lean)
 requires every equation covered. [Two equations](DataRankedFiniteCases.lean)
 passed and eight changes failed.
+
+### Product and conjunction countdowns
+
+For a product, zero is unchanged by multiplication with any integer.
+For a conjunction, false is unchanged by conjunction with either truth
+value. [These fixed answers](DataRankedAbsorb.lean) give solutions
+at negative indices even if the other arguments change at each call.
+The [recognizer](DataRankedAbsorbRead.lean) checks the parameter lookup
+on the recursive call, the unit decrement, the test at zero and
+the absence of further calls. [The argument](DataRankedAbsorbEquation.lean)
+handles truth judgments and ordinary values separately. All solutions
+agree at nonnegative integer indices.
+
+[The interpretation](DataRankedAbsorbModel.lean) covers all recognized
+rows simultaneously. [The package check](DataRankedAbsorbFill.lean)
+then covers the remaining finite, digit and ranked functions.
+Two [countdowns](DataRankedAbsorbCases.lean) with different parameter
+positions passed. Eight changes to targets, arguments, nested calls or
+the remaining set failed.
+
+### Recursion over integer intervals
+
+If the last two arguments are equal, the equation returns its
+initial value. Otherwise the last argument decreases, even if it
+is already smaller than the preceding argument. A [trajectory](DataRankedTrajectory.lean)
+through the finite results of a step supplies answers at every
+integer. To evaluate zero, apply the original step to the chosen
+answer at minus one. The test for equality stays in the step.
+
+The [helper check](DataRankedHelper.lean) accepts a closed U64
+bitwise XOR and its callers returning a U64 complement. The proof
+bounds both helper layers on all arguments. The [interval reader](DataRankedInterval.lean)
+and [equation proof](DataRankedIntervalEquation.lean) check the
+original arguments in each recursive call and the helper application.
+[The model](DataRankedIntervalModel.lean) solves both arities. On
+ordered integer endpoints [every interpretation agrees](DataRankedIntervalAgreement.lean)
+by induction on the difference.
+
+[Composition](DataRankedSupply.lean) supplies this model before
+solving the previous families. [Interval.verifyAt](DataRankedIntervalFill.lean)
+requires the entire definition table covered. A [four-row table](DataRankedIntervalCases.lean)
+passed, including both helper layers and both arities. Eight changes failed.
 
 ## Results
 

@@ -1,7 +1,7 @@
 import DataErasedVerify
 
 /-! For static flow only, give a proof-only conditional, local proof,
-    universal assertion, assumption, scalar binding or array snapshot one ghost tick.
+    universal assertion, assumption, scalar binding or sequence snapshot one ghost tick.
     Descend through conditionals, loops, and switch arms. The original
     instructions still generate their own goals and snapshot checks. -/
 namespace Makoto.S1.Raw.Full.Goal.Erased.Interleaved
@@ -24,7 +24,7 @@ def slotOf : Stmt → Stmt
   | ⟨.Ghost (.Match ..),site,span⟩ =>
     ⟨.Ghost (.Assert ⟨.Bool true,.Bool,span⟩ .Auto),site,span⟩
   | ⟨.Ghost (.Let dst v),site,span⟩ =>
-    let k := if (Snapshot.source v).isSome || Binding.supported v.ty then
+    let k := if (Snapshot.source v).isSome || (Subrange.source v).isSome || Binding.supported v.ty then
         GhostKind.Assert ⟨.Bool true,.Bool,span⟩ .Auto
       else .Let dst v
     ⟨.Ghost k,site,span⟩

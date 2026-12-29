@@ -1,4 +1,4 @@
-import DataRankedMeasure
+import DataRankedBinding
 
 /-! Check calls by looking up the callee's selected parameter in
     the actual argument list. The caller and callee need not use the
@@ -24,12 +24,12 @@ def Plan.rank (u : Plan) (p : Program) : Order :=
 def prior (p : Program) (u : Plan) (i j : Nat) : Bool :=
   decide (j < p.specFns.length ∧ u.level j < u.level i)
 
-def descends (p : Program) (u : Plan) (i j : Nat) (args : List Spec) : Bool :=
+def descends (p : Program) (u : Plan) (i j : Nat) (small : Nat → Bool) (args : List Spec) : Bool :=
   u.level j == u.level i &&
-    (p.specFns[j]?).any fun g => ((g.params.zip args).lookup (u.key j)).any (decrement (u.key i))
+    (p.specFns[j]?).any fun g => ((g.params.zip args).lookup (u.key j)).any (lowers (u.key i) small)
 
 variable {p : Program} {u : Plan} {M N : Meaning} {i j : Nat} {xs : List Image}
-    {v : View} {args : List Spec} {e : Spec} {key : Nat}
+    {v : View} {small : Nat → Bool} {args : List Spec} {e : Spec} {key : Nat}
 
 theorem Agree.priorSame (h : Agree p (u.rank p) M N i xs) : Same M N (prior p u i) := by
   intro j yes
@@ -53,7 +53,8 @@ theorem lookup (keys : List Nat) (ok : (keys.zip args).lookup key = some e) :
       · simp [List.lookup_cons,beq_eq_false_iff_ne.mpr eq] at ok
         simp [means,List.lookup_cons,beq_eq_false_iff_ne.mpr eq,ih ok]
 
-theorem earlier (ok : descends p u i j args = true) (pos : 0 < size (v.cur (u.key i)))
+theorem earlier (ok : descends p u i j small args = true) (pos : 0 < size (v.cur (u.key i)))
+    (limits : Limits v (u.key i) small)
     (ranked : (u.rank p).measure i xs = size (v.cur (u.key i))) :
     Earlier p (u.rank p) j (@means M p v args) i xs := by
   simp only [descends,Bool.and_eq_true,beq_iff_eq,Option.any_eq_true] at ok
@@ -61,14 +62,15 @@ theorem earlier (ok : descends p u i j args = true) (pos : 0 < size (v.cur (u.ke
   refine ⟨(List.getElem?_eq_some_iff.mp callee).choose,.inr ⟨level,?_⟩⟩
   rw [ranked]
   simp only [Plan.rank,callee,View.given,lookup _ found,Option.getD_some]
-  exact decreases dec pos
+  exact lowered dec pos limits
 
 theorem Agree.descending (h : Agree p (u.rank p) M N i xs)
     (values : @means M p v args = @means N p v args)
-    (ok : descends p u i j args = true) (pos : 0 < size (v.cur (u.key i)))
+    (ok : descends p u i j small args = true) (pos : 0 < size (v.cur (u.key i)))
+    (limits : Limits v (u.key i) small)
     (ranked : (u.rank p).measure i xs = size (v.cur (u.key i))) (ty : Ty) (sp : Span) :
     @mean M p v ⟨.Call j args,ty,sp⟩ = @mean N p v ⟨.Call j args,ty,sp⟩ := by
-  have small := h _ _ (earlier (M := N) ok pos ranked)
+  have small := h _ _ (earlier (M := N) ok pos limits ranked)
   simp only [mean,values,small.1,small.2]
 
 #print axioms earlier

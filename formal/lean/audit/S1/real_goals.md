@@ -3749,6 +3749,16 @@ checked slots and preserves the original code and contracts.
 15 limits and rejected 16 edits. Six altered programs regenerated
 all questions but failed release replay.
 
+[The subrange proof](DataErasedSubrange.lean) takes a snapshot of an
+integer buffer and emits the required endpoint checks. In the
+[amount formatter](../../../../examples/0.2/amount/src/amount.mkt),
+[the index proof](DataErasedLastIndex.lean) discharges the bound at
+site 23 from the preceding write. It leaves 103 other questions in
+the table. [The probe](DataErasedSubrangeProbe.lean) compared 73
+ordinary questions and counted 14 added laws for the formatter and
+writer. It matched 18 returns and 54 resource limits and rejected
+14 changed inputs, including changed endpoints and missing premises.
+
 [The fixed-width writer proof](DataErasedLittleVerify.lean) covers
 prost slots 20 and 21 on the original bytes. It checks the
 [source contracts](DataErasedLittleContract.lean) and the
@@ -4093,6 +4103,45 @@ the parent. A new task takes the next free ID and the other live
 tasks keep their entries. This result needs the reached frame, the
 separation condition and the decoded launch and worker checks. It
 does not supply package goals for every possible schedule.
+
+### Scheduler limits and repeated Echo launches
+
+[The failure rule](HostTaskCoverageFault.lean) starts from a real
+handoff. If any reachable selection faults, the corresponding call
+and package checks fail. [At the original clock](HostTaskCoverageExcluded.lean)
+the parent reaches a limit after ten selections on both branches.
+The result concerns this driver and this budget.
+
+[The extension rule](HostTaskGrowthEntry.lean) preserves every mixed
+path ending outside a limit, including every other fault. The
+[accept step](HostTaskGrowthAccept.lean) follows a nonempty ordinary
+path from tick 38 to a launch. At tick 64 the descriptor-aware
+[drivers](HostTaskGrowthFlow.lean) share one pool. After two launches
+the grant-first path stops at 84 with four ticks available. The
+refusal-first path stops at 88 with no remaining steps. The [new
+check](HostTaskGrowthBudget.lean) requires a real cycle transition to
+replace a premature cutoff. [The table theorem](HostTaskGrowthTables.lean)
+keeps the same worker roster and shared cells. At 84 it consumes the
+second reply. At 88 it retains the exact pool. The next parent turn
+hits a genuine limit, so even this longer trace cannot supply the
+all-budget scheduler proof.
+
+[Round replay](HostTaskRoundEntry.lean) handles any finite accepted
+sequence of parent selections. Each pair supplies a launch decision
+and a proposed number of missed accepts. The checker tests the poll
+value, clock, host history and fresh task index against the decoded
+frame before and after each round. The [accounting rule](HostTaskCycleClock.lean)
+requires an unsaturated poll counter. With k prior launches, d denials
+and e missed accepts the clock is 57 + 22k + 4d + 10e and the history
+has 4 + k + d + e entries. The next free task is 2 + k − d.
+
+The [pool proof](HostTaskRoundRun.lean) retains each earlier worker,
+adds exactly one new worker on a grant and leaves every index beyond
+the new cursor empty when started from entry. The [counter rule](HostTaskCycleCharge.lean)
+permits reuse of an old copied scalar only after checking its other
+copy and both ownership slots. A failed check gives no execution
+theorem. This result covers the parent selections. It leaves arbitrary
+interleaving, poll saturation and the full service invariant open.
 
 ## Package checks for boxes and vectors
 
