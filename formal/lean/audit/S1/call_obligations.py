@@ -59,6 +59,12 @@ MODULES = (
     "DataCallCapacityWire",
     "DataCallCapacityRun",
     "DataCallCapacityLimits",
+    "DataCallLocalLoans",
+    "DataCallLocalReached",
+    "DataCallLocalRows",
+    "DataCallLocalContexts",
+    "DataCallLocalHole",
+    "DataCallLocalBytes",
 )
 ROOTS = [
     "DataCallContextBytes",
@@ -70,8 +76,16 @@ ROOTS = [
     "ValidatorBridgeSpecCases",
     "ValidatorBridgePlaceCases",
     "DataCallCapacityLimits",
+    "DataCallLocalBytes",
 ]
 CONCLUSIONS = {
+    "Raw.Full.Calls.Separation.Local": (
+        "spotted ready reached exactRows atCall owes obliged fromBytes"
+    ),
+    "Raw.Full.Calls.Separation.Local.Hole": (
+        "accepted admissible valid uninitialized describes prepared first second locate "
+        "preserve decoded exchanged certified"
+    ),
     "Raw.Full.Calls.Separation.Generic.Capacity": (
         "capacityRecord pushRecord accepted Input.admissible begins decoded measure queried "
         "compare test checkedRoom lendVector applied restored pushed unchanged returned preserve "

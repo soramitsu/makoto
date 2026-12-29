@@ -1618,6 +1618,14 @@ preconditions at every reached call. See [the slice examples](data_vec.md)
 for two different treatments of equal indices. The remaining obligation
 is to derive the context invariant for arbitrary callers.
 
+[The localized rule](DataCallLocalContexts.lean) only needs a symbolic
+context when a reached call has separation duties. [The index proof](DataCallLocalReached.lean)
+recovers the concrete indices and range endpoints from the static
+invariant and the reached instruction. [The example](DataCallLocalHole.lean)
+establishes the simulation despite an unrelated empty slot, and proves
+the earlier global initialization premise false. Calls with no
+separation duties still require their heap clauses.
+
 [The capacity probe](DataCallCapacityProbe.lean) exercises a guarded
 push on constructed Core. For each of six lengths it tries a full
 vector, one spare slot and maximum capacity with two byte values.

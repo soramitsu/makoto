@@ -18973,7 +18973,7 @@ python3 -B "$audit/validator_bridge.py" --checked /tmp/s1-call-obligations \
   --work /tmp/s1-validator-bridge
 ```
 
-The audit checked 3,267 theorem declarations. [The graph probe](../formal/lean/audit/S1/ValidatorBridgeProbe.lean)
+The audit checked 3,749 theorem declarations. [The graph probe](../formal/lean/audit/S1/ValidatorBridgeProbe.lean)
 covered 202 functions and 162 edges across 15 Windows packages. It
 rejected all 161 edits that introduced a reverse edge between distinct
 functions. [The stack proof](../formal/lean/audit/S1/ValidatorBridgeStack.lean)
@@ -18990,6 +18990,16 @@ one. The safety theorem permits any step limit, depth and driver fuel.
 Removing the row breaks the check. Giving both indices the same value
 regenerates a false row. The remaining work includes deriving contexts
 from arbitrary callers, including loops and nested loans.
+
+[The localized proof](../formal/lean/audit/S1/DataCallLocalRows.lean)
+derives the index reads used by the separation rows at the current call
+from the checked places and their tickets. An unrelated symbolic index
+can be empty. [The regression](../formal/lean/audit/S1/DataCallLocalBytes.lean)
+decodes 1,975 bytes of constructed Core. Slot 3 is symbolically 42
+but is empty in the actual store. The two-element exchange succeeds,
+and the general initialization premise of the earlier theorem is false.
+The proof still needs a caller invariant, binder types, facts and heap
+preconditions.
 
 [The parameterized program](../formal/lean/audit/S1/DataCallGenericRun.lean)
 accepts any byte slice of length below 2^64 and any distinct pair of
