@@ -1,4 +1,4 @@
-import HostCellEntryRelease
+import HostCellEntryExact
 
 open Makoto.S1 Raw Full HostLive StaticFlow CellStep Constructor
 open HostReserve.VC.Package.Echo.Parent (grant inputsAt)
@@ -14,6 +14,18 @@ private def staged (p : Schema.Program) (o : Heap.Oracle) : IO Unit := do
   let some f := p.fns[10]? | bad "function"
   let some c := Raw.beginAt Raw.machine p 10 | bad "initial control"
   let some t := Calls.prepare p f [] | bad "arguments"
+  let bound := HostReserve.VC.Bound.threshold a.budget
+  unless bound == 644 do bad "control rank"
+  for fuel in [0,1,16,31] do
+    let short := Entry.refuel a fuel
+    if (Entry.enter p short).isSome then bad "premature handoff"
+    let .rejected .limit .. := HostReserve.enter p short | bad "short result"
+  for fuel in [32,33,bound,bound+1] do
+    let longer := Entry.refuel a fuel
+    let some q := Entry.enter p longer | bad "missing handoff"
+    unless q.data.next == 0 && q.data.stock.length == fuel &&
+        q.ctrl.ticks == 28 && q.data.host.world.history.length == 3 &&
+        Raw.Full.place Raw.machine q.ctrl.live.stack == 12 do bad "changed stock or state"
   let mut phase := Entry.origin a f c t
   for _ in [:32] do
     let .core (n+1) z u := phase | bad "early handoff"
@@ -70,3 +82,4 @@ def main (args : List String) : IO Unit := do
   for k in [:4] do
     staged p (fun i => if i == 0 then k % 2 == 1 else decide (k ≥ 2))
   IO.println "Staged entry checked 4 schedules, including 3 clean exits and 1 resource limit."
+  IO.println "Constructor fuel checked 16 short limits and 16 handoffs at or beyond 32."

@@ -33,10 +33,13 @@ reject probe echo-dispatch HostCellContinuousRoundsProbe rounds
 sed 's/106/105/' rounds >bad
 reject probe echo-worker-clock HostCellContinuousRoundsProbe bad
 printf '%s\n' 'Constructor entry: 8 handoffs, 8 ordinary refusals and 8 rejected changes.' \
-    'Staged entry checked 4 schedules, including 3 clean exits and 1 resource limit.' >constructor
+    'Staged entry checked 4 schedules, including 3 clean exits and 1 resource limit.' \
+    'Constructor fuel checked 16 short limits and 16 handoffs at or beyond 32.' >constructor
 "$bin" probe echo-worker-clock HostCellEntryProbe constructor >result
 test "$(cat result)" = ok
 sed 's/3 clean exits/4 clean exits/' constructor >bad
+reject probe echo-worker-clock HostCellEntryProbe bad
+sed 's/beyond 32/beyond 31/' constructor >bad
 reject probe echo-worker-clock HostCellEntryProbe bad
 for entry in 0 1 2 3; do
     echo "Echo entry $entry switched after 32 transitions at tick 28."

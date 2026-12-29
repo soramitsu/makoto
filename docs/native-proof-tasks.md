@@ -34177,7 +34177,7 @@ sh "$audit/host_call_audit.sh" echo-worker-clock --jobs 3 --work /tmp/s1-echo-cl
   --claims /tmp/s1-complete-claims --reviewed "$REVIEWED"
 ```
 
-The audit checked 1,139 declarations, 208 named conclusions and seven
+The audit checked 1,195 declarations, 222 named conclusions and seven
 probes on the original schema. On the reviewed
 64-tick allowance, [the lower bound](../formal/lean/audit/S1/HostCellMinimumProgram.lean)
 covers every admitted positive first receive containing a newline.
@@ -34268,6 +34268,19 @@ limit. A denial returns 2. The probe played four allocation schedules
 with a failing fallback, checked cleanup on all three returns and
 observed the limit on both grants. This leaves arbitrary parent inputs,
 budgets and the general task rules open.
+
+[The search bound](../formal/lean/audit/S1/HostCellEntryLeast.lean)
+works for arbitrary decoded requests. A search at the initial control
+rank plus one succeeds exactly when some amount of evaluator fuel can
+reach a constructor. Any success fixes a least fuel. Shorter runs stop
+with the ordinary resource limit. Additional fuel appends unused names
+without changing the handoff's other fields.
+[The exact Echo count](../formal/lean/audit/S1/HostCellEntryExact.lean)
+proves that 31 ordinary steps and one switch suffice and are necessary
+under the reviewed parent request for every allocation oracle. The
+probe checked fuel 0, 1, 16, 31, 32, 33, 644 and 645 under all four
+allocation combinations, with 16 limits and 16 handoffs. Fuel counts
+evaluator steps. The program clock reads 28 at the handoff.
 
 #### Erased assertions and lemma calls
 

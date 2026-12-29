@@ -3362,6 +3362,10 @@ with the generic constructor decoder. It checks agreement on the full
 task and cell tables before continuing the service proof. Under the
 reviewed parent request this gives the same 45-transition bound for
 any worker tape and either answer at each wrapper.
+[The fuel proof](HostCellEntryExact.lean) establishes the least fuel
+of 32 for every allocation oracle. [The bound](HostCellEntryLeast.lean)
+also applies to arbitrary searches. Extending a successful search
+preserves the node except for an unused suffix of fresh identities.
 
 ## Package checks for boxes and vectors
 
