@@ -34665,8 +34665,9 @@ questions. All eleven programs passed the static, call order and
 interpretation checks. Five extra call-site laws have separate derivations.
 The seven programs and both libraries together matched 2,610 function
 questions across 213 bodies. The library runs recognized all three
-additional Norito call-site laws. A model of every definition in each
-linked library remains open.
+additional Norito call-site laws. The separate [ranked equation
+inventory](#ranked-recursive-specification-equations) supplies a
+model for every definition in each linked library.
 
 These comparisons measure the generated questions. Proof of each answer
 is separate. The [product replay](../formal/lean/audit/S1/data_cert.md#replay-all-18-product-receipts)
@@ -35647,8 +35648,9 @@ now reports **15/15 Windows models and 7/9 archive models**. It kept
 all 847 Windows and 3,788 archive question identities in order, with
 74/74 and 213/213 bodies in the extended comparison. The ordinary
 Windows comparison still matches 54/74 bodies and 648/847 questions.
-All five Windows rules v2 static checks, models of the full SHA-2 and
-Norito tables and the general execution theorem remain open.
+The independent ranked inventory below now supplies both library
+models. All five Windows rules v2 static checks and the general
+execution theorem remain open.
 
 #### Ranked recursive specification equations
 
@@ -35658,7 +35660,7 @@ bash formal/lean/audit/S1/ranked.sh --work "$work/ranked" --jobs 2
 ```
 
 The [replay](../formal/lean/audit/S1/data_package.md#ranked-specification-equations)
-checked 2,323 theorem declarations in seventy-one modules over 214 prerequisites.
+checked 2,711 theorem declarations in eighty-two modules over 214 prerequisites.
 The [model](../formal/lean/audit/S1/DataRankedMeaning.lean) gives all
 declared specification functions a unique meaning on every argument
 list. The [scanner](../formal/lean/audit/S1/DataRankedScan.lean)
@@ -35724,8 +35726,8 @@ LEAN_PATH="$work/ranked/lean" lean -j1 -s131072 -M4200 -DwarningAsError=true \
 
 | Library | Determined by the other answers | Independent among determined | After choosing solutions | Remaining |
 | --- | --- | --- | --- | --- |
-| SHA-2 | 17/30 | 8 | 26/30 | 4 |
-| Norito | 64/86 | 47 | 82/86 | 4 |
+| SHA-2 | 17/30 | 8 | 30/30 | 0 |
+| Norito | 64/86 | 47 | 86/86 | 0 |
 
 Norito includes all 30 SHA-2 equations. The [rank proof](../formal/lean/audit/S1/DataRankedMeasure.lean)
 allows division by an integer literal greater than one. It handles
@@ -35789,14 +35791,29 @@ array below the stopping point. [Sequential composition](../formal/lean/audit/S1
 handles earlier helpers and preserves the answers at skipped rows.
 This gives [joint interpretations](../formal/lean/audit/S1/DataRankedSequentialFill.lean)
 for **26/30 SHA-2 equations** and **82/86 Norito equations** given
-the four still open in each table. The [three-row control](../formal/lean/audit/S1/DataRankedSequentialCases.lean)
+the four answers deferred at this stage in each table. The [three-row control](../formal/lean/audit/S1/DataRankedSequentialCases.lean)
 passed and nine changes failed.
+
+A [finite invariant on negative indices](../formal/lean/audit/S1/DataRankedInvariant.lean)
+supplies the last four equations. The [vector proof](../formal/lean/audit/S1/DataRankedVectorModel.lean)
+handles `rounds` in both modules. The [record proof](../formal/lean/audit/S1/DataRankedRecordModel.lean)
+handles `absorb`, using each earlier helper equation to bound
+the vector result. [Ordered composition](../formal/lean/audit/S1/DataRankedOrdered.lean)
+therefore gives a joint model on **30/30 SHA-2 and 86/86 Norito
+specification declarations** without assuming values for any row.
+The [four-row control](../formal/lean/audit/S1/DataRankedOrderedCases.lean)
+passed and nine changes failed. For this extension the replay
+reused 71 source-matched modules and their 214 checked prerequisites,
+ran Lean and `leanchecker` on 11 new modules and audited dependencies
+on axioms across all 82 modules.
 
 Fresh Core matched the archived bytes after the compiler replayed
 661 and 2,810 obligations respectively. The [reader](../formal/lean/audit/S1/DataRankedBytes.lean)
 agrees with `decodeAt` at every split depth and rejected both inputs
-with a trailing newline. The inventory leaves `rounds` and `absorb`
-in each of `sha2` and `sha512` open.
+with a trailing newline. The executable inventory checks the
+model construction on these two inputs. Uniqueness on arbitrary
+arguments remains open for some rows. The [ordered package theorem](../formal/lean/audit/S1/DataRankedOrderedPackage.lean)
+uses this model to discharge the interpretation premise.
 
 The [package theorem](../formal/lean/audit/S1/DataRankedPackage.lean)
 derives correctness for every such interpretation when all generated
@@ -37716,8 +37733,8 @@ allows equal levels on calls and lock callbacks. Both check targets
 and effects. The [pricing rule](../formal/lean/audit/S1/HostTaskAllowance.lean)
 reserves enough for a new worker even if it starts at tick zero.
 
-The kernel replay checked 2,148 declarations and 417 named conclusions
-in 131 modules. Strict descent passed 251 edges in 14 Windows packages.
+The kernel replay checked 2,430 declarations and 478 named conclusions
+in 146 modules. Strict descent passed 251 edges in 14 Windows packages.
 It refused recursive `workspace` and two inserted cycles in Echo.
 The spawn check passed all 255 edges in all 15 packages and both
 same-task cycles. It rejected direct and indirect spawn cycles.
@@ -37829,9 +37846,20 @@ selecting an unissued ID, changing the retry count or adding a byte
 failed. The initializer check rejected a working constructor changed
 from zero to one. Both a denied launch and a worker update wrapped at
 2^64. [The counter proof](../formal/lean/audit/S1/HostTaskRoundBill.lean)
-covers every running suffix after checked initialization. Worker
-inventory across interruptions inside a parent round and scheduling
-progress under arbitrary inputs remain open.
+covers every running suffix after checked initialization. The
+[issuer proof](../formal/lean/audit/S1/HostTaskRoundIssuer.lean)
+extends worker inventory to arbitrary running suffixes on that driver.
+The 16-selection probe interrupted three rounds. Only the parent issued
+workers, and both workers retained their mutex until return.
+
+The same command checks [Echo interruptions and lock execution](../formal/lean/audit/S1/real_goals.md#echo-interruptions-and-lock-execution).
+With a separate worker budget, one byte of input reached the lock,
+atomic increment and return at budgets of 106 and 700 steps. The
+64-step control stopped. The checks cover saturation and reject
+absent or mistyped cells, worker grants, repeated returns and changed
+bytes. The statistics proof covers all running continuations after a
+checked constructor on this driver. Completion for arbitrary budgets,
+scheduling progress and full mixed source coverage remain open.
 
 #### Erased assertions and lemma calls
 
@@ -38308,7 +38336,26 @@ quantifiers, nine changed definitions and eight declaration edits.
 This result covers the three selected bodies. The remaining amount
 functions, including the parser, need separate proofs.
 
-The audit checked 3,157 theorem declarations. The production printer and
+[The execution theorem for every budget](../formal/lean/audit/S1/DataErasedTableFailures.lean)
+relates the full program, a selected table of bodies and the projected
+table at the same entry. It needs a lawful call rule, a checked table,
+valid obligations and admissible inputs satisfying the projected
+preconditions. Success preserves the result, history and advice.
+Exhaustion preserves the exact fault, site and tick count.
+[The underlying refusal proof](../formal/lean/audit/S1/DataErasedLimits.lean)
+also transfers other faults except `invalid`. A missing callee in the
+selected table can itself cause that fault.
+
+[The formatter proof](../formal/lean/audit/S1/DataErasedCurrencyLimits.lean)
+accepts the original capacity choice of at least 40 bytes or enough
+room for the exact result. It and [the public varint proofs](../formal/lean/audit/S1/DataErasedVarintLimits.lean)
+establish the public guarantees on every successful entry. For these
+admitted inputs the only possible refusal is a resource limit.
+[The probe](../formal/lean/audit/S1/DataErasedFailureProbe.lean)
+compared three traces, 453 resource shortfalls and two bounds errors
+on undersized buffers. It rejected a table missing a reachable callee.
+
+The audit checked 3,180 theorem declarations. The production printer and
 the Lean generator agreed on 617 ordered body questions, including
 297 for prost, 40 for Echo, 84 for the three amount functions
 and 196 across the 21 fixtures. The probes checked seven further

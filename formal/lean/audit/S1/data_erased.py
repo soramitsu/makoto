@@ -21,7 +21,8 @@ PROOFS = (
     "DataErasedDemand",
     "DataErasedTransfer",
     "DataErasedReserved",
-    "DataErasedCurrencyBytes",
+    "DataErasedCurrencyLimits",
+    "DataErasedVarintLimits",
 )
 PARENTS = ("DataBytes", "DataGoalReturn", "DataCallPlaces", "DataGoalMeaning")
 TARGETS = (
@@ -272,6 +273,15 @@ TARGETS = (
     "Currency.unchanged",
     "Currency.returned",
     "Currency.fromBytes",
+    "Currency.capacityExact",
+    "Currency.anyBudget",
+    "Currency.total",
+    "Interleaved.Table.sameOutcome",
+    "Interleaved.Table.everyBudget",
+    "Interleaved.Table.fromBytesAt",
+    "Varint.Public.anyBudget",
+    "Varint.Public.anyPut",
+    "Varint.Public.anyRead",
     "Currency.numeral",
     "Currency.ready",
     "Currency.emitted",
@@ -575,6 +585,11 @@ def replay(tree, proof, jobs):
         logs / "targets",
         [
             *("Makoto.S1.Raw.Full.Goal.Erased." + name for name in TARGETS),
+            "Makoto.S1.Raw.Full.Calls.Extend.rejectedCall",
+            "Makoto.S1.Raw.Full.Calls.Extend.rejectedStatement",
+            "Makoto.S1.Raw.Full.Calls.Extend.rejectedEffect",
+            "Makoto.S1.Raw.Full.Calls.Extend.rejectedRun",
+            "Makoto.S1.Raw.Full.Calls.Extend.rejectedEntry",
             "Makoto.S1.Raw.Full.Calls.Extend.reachLimit",
             "Makoto.S1.Raw.Full.Calls.Extend.performLimit",
             "Makoto.S1.Raw.Full.Calls.Extend.executeLimit",
@@ -1107,6 +1122,14 @@ def check(args):
         "9 changed definitions and 8 changed declarations rejected"
     )
     require(parts[-2:] == [prefix, money], "amount verification changed")
+    limits = (
+        "3 returns, 453 resource failures, 2 bounds errors "
+        "and 1 invalid projection checked"
+    )
+    require(
+        execute(tree, "DataErasedFailureProbe.lean", amount, prost) == [limits],
+        "projection failure agreement changed",
+    )
     forall = execute(
         tree,
         "DataErasedForallProbe.lean",
@@ -1249,6 +1272,7 @@ def check(args):
     print(digits)
     print(prefix)
     print(money)
+    print(limits)
     print(assertions)
     print(restored)
     print(safety)

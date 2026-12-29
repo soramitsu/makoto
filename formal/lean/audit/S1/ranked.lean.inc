@@ -10,6 +10,7 @@ import DataRankedBindingCases
 import DataRankedIntervalCases
 import DataRankedBooleanCases
 import DataRankedSequentialCases
+import DataRankedOrderedCases
 import DataRankedPrefixPackage
 
 open Lean
@@ -38,7 +39,10 @@ run_cmd do
     `DataRankedPadded, `DataRankedPaddedModel, `DataRankedPositive, `DataRankedLeast,
     `DataRankedBooleanModel, `DataRankedBooleanFill, `DataRankedBooleanPrefix,
     `DataRankedBooleanCases, `DataRankedCountdown, `DataRankedPosition, `DataRankedWrite,
-    `DataRankedArray, `DataRankedSequential, `DataRankedSequentialFill, `DataRankedSequentialCases]
+    `DataRankedArray, `DataRankedSequential, `DataRankedSequentialFill, `DataRankedSequentialCases,
+    `DataRankedInvariant, `DataRankedVectors, `DataRankedVectorRead, `DataRankedIteration,
+    `DataRankedVectorModel, `DataRankedRecord, `DataRankedRecordBody, `DataRankedRecordModel,
+    `DataRankedOrdered, `DataRankedOrderedPackage, `DataRankedOrderedCases]
   for m in modules do
     let some i := env.getModuleIdx? m | throwError "missing module {m}"
     let some data := env.header.moduleData[i]? | throwError "missing declarations for {m}"
@@ -105,7 +109,15 @@ run_cmd do
              `Countdown.step, `Countdown.equation, `Countdown.admits, `Countdown.agree,
              `Sequential.step, `Sequential.fill, `Sequential.sound, `Sequential.joined,
              `Sequential.solve, `Sequential.modeled, `Sequential.correct,
-             `Controls.Writes.complete, `Controls.Writes.equations, `Controls.Writes.refused] do
+             `Controls.Writes.complete, `Controls.Writes.equations, `Controls.Writes.refused,
+             `Countdown.Invariant.finite, `Countdown.Invariant.path, `Countdown.Invariant.solves,
+             `Vectors.entry, `Vectors.build, `Vectors.retrieve, `Vectors.add32, `Vectors.add64,
+             `Vectors.member, `Vectors.bind, `Vectors.bounded,
+             `Iteration.equation, `Iteration.works, `Iteration.admits, `Iteration.solve,
+             `Records.available, `Records.output, `Records.writes,
+             `Records.bounded, `Records.selected, `Records.closed, `Records.works,
+             `Ordered.step, `Ordered.install, `Ordered.modeled, `Ordered.correct,
+             `Controls.Ordered.complete, `Controls.Ordered.equations, `Controls.Ordered.refused] do
     unless checked.contains (`Makoto.S1.Raw.Full.Goal.Ranked ++ k) do
       throwError "missing ranked specification theorem {k}"
   logInfo m!"Audited {checked.size} theorem declarations in {modules.size} ranked specification modules."

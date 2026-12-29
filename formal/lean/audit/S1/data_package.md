@@ -333,6 +333,33 @@ requires complete coverage to supply a full model. The [three-row
 control](DataRankedSequentialCases.lean) exercised direct writes,
 chained writes and both kinds of stopping point. Nine changes failed.
 
+### Fixed-length vectors and records
+
+A [finite invariant](DataRankedInvariant.lean) on the negative
+tail suffices. At each negative step the original operation maps
+the preceding set into the current one. Pick a trajectory through
+the nonempty finite sets. The result follows the original body at
+every index, including malformed arguments and nonnegative positions.
+
+[Fixed-length vectors](DataRankedVectors.lean) of machine words and
+the out-of-bounds defaults form a finite set. [Track reads](DataRankedVectorRead.lean)
+from a previous vector and wrapped sums through let bindings. The
+[iteration proof](DataRankedIteration.lean) uses the actual call
+arguments to establish the [vector model](DataRankedVectorModel.lean).
+The [record layouts](DataRankedRecord.lean) keep fields from the
+original argument, the vector and an empty scratch array. The
+[step](DataRankedRecordBody.lean) either retains the vector or calls
+an earlier helper. The checked helper body returns a vector in
+the same finite set at every argument. Its defining equation
+[supplies this fact](DataRankedRecordModel.lean) to the record step.
+
+[Interpret the prefix in order](DataRankedOrdered.lean), preserving
+earlier equations through each extension. A complete check supplies
+a model without any prescribed answers. The [package implication](DataRankedOrderedPackage.lean)
+still requires the call, layering and generated proof checks.
+The [four-row control](DataRankedOrderedCases.lean) covers the
+helper, vector recurrence and both record layouts. Nine changes failed.
+
 ## Results
 
 | Check | What the result establishes |

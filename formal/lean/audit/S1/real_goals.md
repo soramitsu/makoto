@@ -164,7 +164,10 @@ It also succeeds on all five rules v2 releases. The [countdown
 proof](DataCountdown.lean) supplies the model for Echo's decimal
 recurrence and the port predicate that calls it. This result is
 independent of the whole-program static check.
-It remains open for the complete SHA-2 and Norito libraries. All five
+The separate [ranked equation inventory](../../../../docs/native-proof-tasks.md#ranked-recursive-specification-equations)
+checks the full SHA-2 and Norito tables. It supplies models for
+30/30 and 86/86 declarations respectively, independently of the
+observer's `modeled` field. All five
 Windows and three Norito call laws matched the derivations. Matching a
 transcript alone proves neither goal validity nor execution safety.
 
@@ -3821,6 +3824,16 @@ on a failed read. [The composition](DataErasedVarintPublicRoundtrip.lean)
 shows that either mode recovers every written `u64` at an arbitrary
 offset with arbitrary surrounding bytes. [The probe](DataErasedVarintPublicProbe.lean)
 also checks truncated, overflowing and non-minimal inputs.
+
+[The projection theorem](DataErasedTableFailures.lean) compares every
+budget and fuel value for a checked entry with valid obligations and
+inputs. It preserves the successful result and trace or the exact
+resource failure. [The formatter](DataErasedCurrencyLimits.lean) and
+[the varint reader and writer](DataErasedVarintLimits.lean) derive
+the entry conditions from their public inputs. [The probe](DataErasedFailureProbe.lean)
+matched three returns, 453 resource shortfalls and two bounds errors
+and rejected one table with a hidden reachable body.
+
 General proof-local bindings, other named patterns and arbitrary
 specification functions also remain open.
 
@@ -4191,6 +4204,36 @@ launch attempts and a separate mixed schedule with 15 cuts. They
 also test wraparound, a nonzero constructor and missing or mistyped
 cells. These results do not establish progress or fault freedom for
 all schedules, resource limits or host inputs.
+
+### Echo interruptions and lock execution
+
+For the original driver the [issuer proof](HostTaskRoundIssuer.lean)
+follows every running suffix after the initial handoff and setup.
+Workers may interrupt a parent round at any selection. Every issued
+worker can be traced to a grant by task 1. The grant starts slot 14
+with the captured socket, mutex 1 and atomic 2. Each live worker
+retains its mutex marker, cannot grant or join and keeps its index
+after return. The [interruption probe](HostTaskRoundSuffixProbe.lean)
+selects both workers within three interrupted rounds.
+
+[Worker provisioning](HostTaskRoundProvision.lean) gives the worker
+its own step and depth limits. It checks the socket entry and runs
+the closure call with the original host tape. The previous 64-step
+worker path stops when the first read yields a byte. With 106 steps
+and four frames, the same input reaches the callback, adds to the
+counter and returns. [Lock selection](HostTaskRoundLockPay.lean)
+reads the current payload and invokes the decoded callback to obtain
+the replacement value and the actual number of ticks.
+
+[The statistics theorem](HostTaskRoundLockRelease.lean) starts at
+the first constructor and applies to any running continuation of
+this driver. Received and sent counts never decrease. Both fit in
+64 bits and sent never exceeds received. Every update records the
+selected thread and the actual callback evidence. No fault can arise
+from the checked lock on a valid first cell. A missing action,
+invalid handle or insufficient budget can still prevent completion.
+The original issuer theorem and the provisioned lock theorem have
+different driver premises.
 
 ## Package checks for boxes and vectors
 

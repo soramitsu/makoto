@@ -79,6 +79,16 @@ reject probe task-levels HostTaskCoverageWindowsProbe bad
 sed 's/47 stale/46 stale/' issued >bad
 reject probe task-levels HostTaskEchoIssuedProbe bad
 reject probe task-levels HostTaskEchoIssuedProbe windows
+printf '%s\n' 'Echo tracked 16 selections across 3 interrupted rounds. Only the parent launched workers. Both workers kept a mutex until return. Refused missing mutex, wrong issuer, unissued and completed tasks.' >suffix
+"$bin" probe task-levels HostTaskRoundSuffixProbe suffix >result
+test "$(cat result)" = ok
+sed 's/16 selections/15 selections/' suffix >bad
+reject probe task-levels HostTaskRoundSuffixProbe bad
+printf '%s\n' 'Echo replayed the lock at 106 and 700 steps, checked saturation and stopped at 64. Refused missing or mistyped cells, a worker grant, a repeated return and changed bytes.' >locks
+"$bin" probe task-levels HostTaskRoundLockProbe locks >result
+test "$(cat result)" = ok
+sed 's/106 and/105 and/' locks >bad
+reject probe task-levels HostTaskRoundLockProbe bad
 printf '%s\n' 'Echo interleaved 6 moves of workers 2 and 3 through both returns. Refused parent, absent and done rows, spawn, join, missing host answer and missing counter.' >worker
 "$bin" probe task-levels HostTaskRoundWorkerProbe worker >result
 test "$(cat result)" = ok
