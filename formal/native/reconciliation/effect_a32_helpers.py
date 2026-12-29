@@ -4,7 +4,7 @@ import re
 
 import execution_helpers_paths as lang
 import operand_proofs as proof
-from open_operands import check
+from execution_dimensions import check
 
 KINDS = ("LSL","LSR","ASR","ROR","RRX")
 SHIFTS = ("Shift","Shift_C",*(x+"_C" for x in KINDS))

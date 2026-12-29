@@ -16,6 +16,7 @@ fi
 cd "$tmp"
 cat > fixture.c <<'C'
 extern int puts(const char *);
+const unsigned char mk_test_table[] = {0x5a,0,0x80,0x11};
 __attribute__((noinline)) int mk_fn0(void) { return 42; }
 __attribute__((noinline)) int mk_fn2(void) { return puts("fixture"); }
 int (*const makoto_core_entries[])(void) = {mk_fn0, 0, mk_fn2};
@@ -47,9 +48,30 @@ for file in fixture fixture.dylib; do
         map(.[0:2]) == [[0,$a],[2,$b]] and
         all(.[]; .[1:] as $tuple | ($tuple|length)==3 and
              ($idx[0].functions | any(. == $tuple)))' ranges.json >/dev/null
+    echo '[["_mk_test_table",4]]' > request
+    "$check" constants "$file" request > table
+    jq -e --argjson addr "$(symbol _mk_test_table)" '.==[[$addr,"5a008011"]]' table >/dev/null
+    for invalid in '[]' '[["_mk_test_table",0]]' '[["_mk_test_table",18446744073709551615]]' \
+            '[["_mk_fn0",4]]' '[["_mk_test_table",1],["_missing",1]]' '[["_makoto_core_entries",4]]'; do
+        echo "$invalid" > request
+        reject constants "$file" request
+    done
     reject export "$file" _missing
     echo '["*mk_fn2","_mk_fn0"]' > selectors
     "$check" code "$file" selectors > bodies
+    # Request fragments in reverse entry order, including an unaligned
+    # slice. The raw result must be a single concatenation with no framing.
+    a=$(symbol _mk_fn2)
+    b=$(symbol _mk_fn0)
+    printf '[[%s,4],[%s,3]]\n' "$a" "$((b+1))" > spans
+    "$check" text "$file" spans > observed
+    jq -r '.[0][1][0:8] + .[1][1][2:8]' bodies | xxd -r -p > expected
+    cmp expected observed
+    for bad in '[]' '{}' '[null]' "[[$a,0]]" "[[$a,4,0]]" "[[$a,-1]]" \
+            "[[$a,4],[$a,18446744073709551615]]" "[[$a,4],[$(symbol _makoto_core_entries),1]]"; do
+        echo "$bad" > spans
+        reject text "$file" spans
+    done
     for name in _mk_fn2 _mk_fn0; do
         addr=$(symbol "$name")
         offset=$(jq -r --argjson a "$addr" '.functions[] | select(.[0]==$a) | .[1]' index.json)

@@ -5,9 +5,9 @@ import sys
 import json
 
 import effect_graph as graph
-import effect_runtime
 import operand_proofs as proof
-from open_operands import abi, check, dims, read
+import execution_dimensions as dims
+from execution_dimensions import abi, check, read
 
 REPORT = "6705454ae2f4665eb483e510ddca46a32682d2f78fec52513e5dbc54323262b8"
 IMPORTS = "import EffectRangeRows\nopen NiuePay.EffectRanges"
@@ -123,7 +123,7 @@ def collect(sigs,targets,c,names,writes,labels,sites):
 
 def main():
     a = proof.options(__doc__,["packet","arm","inner","values","runtime"])
-    _,r = dims.pinned(a.runtime,effect_runtime.REPORT)
+    _,r = dims.pinned(a.runtime,graph.RUNTIME_REPORT)
     _,v = dims.pinned(a.values,graph.VALUE_REPORT)
     _,join = dims.pinned(a.inner/"join",proof.JOIN_REPORT)
     targets = json.loads(v["targets.json"])
@@ -133,7 +133,7 @@ def main():
     _,c,names,writes,_ = graph.parse(sigs,texts,bodies)
     tables = collect(sigs,targets,c,names,writes,labels,json.loads(join["sites.json"]))
     visits = sum(map(len,tables["operands"].values()))
-    report = dict(values=graph.VALUE_REPORT,runtime=effect_runtime.REPORT,join=proof.JOIN_REPORT,
+    report = dict(values=graph.VALUE_REPORT,runtime=graph.RUNTIME_REPORT,join=proof.JOIN_REPORT,
                   targets=len(tables["operands"]),visits=visits,patterns=len(tables["patterns"]),
                   missing=len(tables["missing"]),producerPositions=len(tables["formals"]))
     print(report,flush=True)

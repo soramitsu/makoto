@@ -1,0 +1,133 @@
+// Only the five named measured inputs and the separately pinned local
+// observer may enter the build. Never copy a module tree from a run.
+use std::bytes::copy;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json_value::string;
+use std::json_value::unsigned;
+
+fn identities() -> Option<Vec<u8>> uses alloc {
+    copy(b"[\"main.rs\",\"selfcheck.rs\",\"oracles.rs\",\"timing.rs\",\"kernel.c\"]")
+}
+
+fn matches(name:&[u8], data:&[u8], pins:&[u8]) -> Option<bool> uses alloc {
+    let mut pos = field(&pins,field(&pins,0,b"sources"),&name);
+    if equal(&name,b"kernel.o") { pos = field(&pins,0,b"kernel_object_sha256"); }
+    if equal(&name,b"capture_probe.rs") { pos = field(&pins,0,b"probe_sha256"); }
+    let key = string(&pins,pos)?;
+    let sum = std::sha256::hex(&data);
+    Some(equal(&sum,&key))
+}
+
+fn check(name:&[u8], data:&[u8], pins:&[u8]) -> Option<()> uses alloc,io {
+    if matches(&name,&data,&pins)? { return Some(()); }
+    if equal(&name,b"kernel.o") { eprint_bytes(b"capture probe different freshly built object\n"); }
+    else if equal(&name,b"capture_probe.rs") { eprint_bytes(b"capture probe local Rust observer changed\n"); }
+    else {
+        eprint_bytes(b"capture probe different ");
+        eprint_bytes(&name);
+        eprint_bytes(b"\n");
+    }
+    None
+}
+
+pub fn pinned(name:&[u8], data:&[u8]) -> Option<Vec<u8>> {
+    if name.len() == 0 { return None; }
+    let pins = model::replay(3,b"")?;
+    check(&name,&data,&pins)?;
+    copy(b"true")
+}
+
+fn path(root:&[u8], name:&[u8]) -> Option<Vec<u8>> uses alloc {
+    match std::path::join(&root,&name) { Ok(p) => Some(p), Err(_) => None, }
+}
+
+pub fn snapshot(root:&[u8], dest:&[u8], controls:bool) -> Option<Vec<u8>> {
+    if root.len() == 0 { return None; }
+    let pins = model::replay(3,b"")?;
+    let names = identities()?;
+    for i in 0usize..5usize {
+        let name = string(&names,item(&names,0,i))?;
+        let from = path(&root,&name)?;
+        let data = match std::file_snapshot::read(&from,16777216) {
+            Ok(d) => d,
+            Err(_) => {
+                eprint_bytes(b"capture probe missing or indirect ");
+                eprint_bytes(&name); eprint_bytes(b"\n"); return None;
+            },
+        };
+        check(&name,&data,&pins)?;
+        if controls {
+            let edited = concat(&data,b" ")?;
+            if matches(&name,&edited,&pins)? { return None; }
+        }
+        if dest.len() != 0 {
+            let to = path(&dest,&name)?;
+            match std::fs::write_new(&to,&data) { Ok(_) => (), Err(_) => { return None; }, }
+        }
+    }
+    Some(names)
+}
+
+pub fn compiler(version:&[u8]) -> Option<Vec<u8>> {
+    if version.len() == 0 { return None; }
+    let pins = model::replay(3,b"")?;
+    let rustc = string(&pins,field(&pins,0,b"rustc"))?;
+    let target = string(&pins,field(&pins,0,b"host"))?;
+    let host = concat(b"host: ",&target)?;
+    let mut at = 0usize;
+    let mut seen = false;
+    while at < version.len() decreases version.len()-at {
+        let row = std::byte_fields::line(&version,at)?;
+        if row.start > row.end || row.end > version.len() || row.next <= at { return None; }
+        if at == 0 && !equal(&version[row.start..row.end],&rustc) { return None; }
+        if equal(&version[row.start..row.end],&host) { seen = true; }
+        at = row.next;
+    }
+    if !seen { return None; }
+    copy(b"true")
+}
+
+pub fn flags(rust:bool) -> Option<Vec<u8>> {
+    let pins = model::replay(3,b"")?;
+    let at = if rust { field(&pins,0,b"flags") } else { field(&pins,0,b"cc_flags") };
+    let rows = std::json_array::join_strings(&pins,at,b"\n")?;
+    let data = concat(&rows,b"\n")?;
+    if data.len() <= 1 { return None; }
+    Some(data)
+}
+
+pub fn summary(raw:&[u8], controls:bool, labels:bool) -> Option<Vec<u8>> {
+    if raw.len() == 0 || labels && !controls { return None; }
+    let changes = audit::validate(&raw,controls)?;
+    let doc = std::json_file::ordered(&raw,false)?;
+    let pretty = std::json_text::indented(&doc,2)?;
+    let full = concat(&pretty,b"\n")?;
+    if !equal(&full,&raw) { return None; }
+    let names = identities()?;
+    let cases = unsigned(&doc,field(&doc,field(&doc,0,b"edges"),b"rows"))?;
+    let rows = unsigned(&doc,field(&doc,field(&doc,0,b"retail"),b"rows"))?;
+    let defects = field(&doc,0,b"defects");
+    let refused = count(&doc,field(&doc,defects,b"refusals"))?;
+    let noops = count(&doc,field(&doc,defects,b"noops"))?;
+    let mut out = writer();
+    put(&mut out,b"Checked "); number(&mut out,cases);
+    put(&mut out,b" edge cases and "); number(&mut out,rows);
+    put(&mut out,b" retail rows\nChecked "); number(&mut out,refused as u64);
+    put(&mut out,b" defects with retries and "); number(&mut out,noops as u64);
+    put(&mut out,b" unchanged payments\n");
+    if controls {
+        let all = std::json_array::concat(&changes,&names)?;
+        if labels { return Some(all); }
+        put(&mut out,b"Rejected "); number(&mut out,count(&all,0)? as u64);
+        put(&mut out,b" mutations\n");
+    }
+    finish(out)
+}

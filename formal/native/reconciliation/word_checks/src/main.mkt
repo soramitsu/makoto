@@ -1113,11 +1113,93 @@ fn widths(doc: &[u8], template: &[u8]) -> Option<Vec<u8>> uses alloc {
     take(&mut output.traces)
 }
 
+// Keep the small independent fixtures usable without allowing a partial
+// table to qualify as a complete runtime or width report.
+fn insert_json(out: &mut Writer, doc: &[u8], pos: usize) -> Option<()> uses alloc {
+    let stop = end(&doc,pos);
+    if pos >= stop || stop > doc.len() { return None; }
+    put(&mut out,&doc[pos..stop]);
+    Some(())
+}
+
+fn report_runtime(out: &mut Writer, data: &[u8], rows: &[usize], zeros: &[u8])
+    -> Option<()> uses alloc
+{
+    if rows.len() != 4 { return None; }
+    let masks = array_offsets(&data,rows[1])?;
+    let named = std::json_value::unsigned(&data,field(&data,rows[3],b"named"))?;
+    let typed = std::json_value::unsigned(&data,field(&data,rows[3],b"typed"))?;
+    if masks.len() != 353 || named != 4346 || typed != 2249 { return None; }
+    choices(&zeros)?;
+    put(&mut out,b"[{\"masks\":");
+    number(&mut out,masks.len() as u64);
+    put(&mut out,b",\"cutoff\":");
+    insert_json(&mut out,&data,rows[0])?;
+    put(&mut out,b",\"counts\":");
+    insert_json(&mut out,&data,rows[3])?;
+    put(&mut out,b",\"mutations\":");
+    number(&mut out,typed+2);
+    put(&mut out,b"},{\"masks\":");
+    insert_json(&mut out,&data,rows[1])?;
+    put(&mut out,b",\"conversions\":");
+    insert_json(&mut out,&data,rows[2])?;
+    put(&mut out,b",\"zero\":");
+    insert_json(&mut out,&zeros,item(&zeros,0,1))?;
+    put(&mut out,b"}]");
+    Some(())
+}
+
+fn report_widths(out: &mut Writer, data: &[u8], rows: &[usize]) -> Option<()> uses alloc {
+    if rows.len() != 5 { return None; }
+    let traces = std::json_value::member_offsets(&data,rows[0])?;
+    let conversions = std::json_value::unsigned(&data,rows[4])?;
+    let guarded = std::json_value::unsigned(&data,field(&data,rows[3],b"guarded"))?;
+    if conversions != 4582 || guarded != 2 { return None; }
+    put(&mut out,b"[{\"targets\":");
+    number(&mut out,traces.len() as u64);
+    put(&mut out,b",\"conversions\":");
+    number(&mut out,conversions);
+    put(&mut out,b",\"producers\":");
+    insert_json(&mut out,&data,rows[3])?;
+    put(&mut out,b"},{\"records\":");
+    insert_json(&mut out,&data,rows[0])?;
+    put(&mut out,b",\"contracts\":");
+    insert_json(&mut out,&data,rows[1])?;
+    put(&mut out,b",\"fields\":");
+    insert_json(&mut out,&data,rows[2])?;
+    put(&mut out,b"}]");
+    Some(())
+}
+
+fn report(data: &[u8], runtime: bool) -> Option<Vec<u8>> uses alloc,fs,env {
+    let split = find(&data,b"\n",0);
+    if split >= data.len() { return None; }
+    let rows = array_offsets(&data[0..split],0)?;
+    let mut out = writer();
+    if runtime {
+        let raw = read_argument(4,16*1024*1024)?;
+        let zeros = compact(&raw)?;
+        report_runtime(&mut out,&data[0..split],&rows,&zeros)?;
+    } else {
+        report_widths(&mut out,&data[0..split],&rows)?;
+    }
+    put(&mut out,&data[split..data.len()]);
+    finish(out)
+}
+
 fn run(mode: &[u8]) -> Option<Vec<u8>> uses alloc,fs,env {
     let bytes = read_argument(2,256*1024*1024)?;
     let doc = compact(&bytes)?;
     if equal(&mode,b"choices") { return choices(&doc); }
     let template = read_argument(3,65536)?;
+    if equal(&mode,b"runtime-report") {
+        let data = runtime(&doc,&template)?;
+        return report(&data,true);
+    }
+    if equal(&mode,b"widths-report") {
+        let data = widths(&doc,&template)?;
+        return report(&data,false);
+    }
     if equal(&mode,b"runtime") { return runtime(&doc,&template); }
     if equal(&mode,b"widths") { return widths(&doc,&template); }
     None

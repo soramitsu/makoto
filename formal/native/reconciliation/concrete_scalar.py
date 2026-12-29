@@ -16,7 +16,8 @@ import effect_graph as graph
 import effect_mops as mops
 import integrated_policy as policy
 import operand_proofs as proof
-from open_operands import abi,check,dims,read
+import execution_dimensions as dims
+from execution_dimensions import abi, check, read
 from operand_proofs import digest,serialized
 
 

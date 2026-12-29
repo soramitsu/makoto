@@ -15,13 +15,12 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 from core_binding import encoded, run_checker
 from core_verify import RELEASE_ENCODER, SELECTED
-from crc16 import run as check_crc16
-from crc64_edges import check_machine as check_crc64
+from core_binding import crc16 as check_crc16, crc64_replay as check_crc64
 from macho import Image, PIN, linkage, proof_inventory, require, words
 from norito import digest, sha, write_json
 from native_suite import copy_proof, field_proof, proof_sources, text_object
 from release.acyclic_progress import compile_module, execution_bounds
-from release.checksum_domains import check_span as crc_wrapper
+from core_binding import crc_span as crc_wrapper
 from utf8 import run as check_utf8, source_utf8
 
 FAMILIES = ('core', 'encoder', 'crc64', 'crc16', 'text', 'sha', 'frames', 'literals', 'fields', 'containers', 'closed')
@@ -54,8 +53,7 @@ def check_encoder(imagefile, corefile, out, replay=None):
 
 
 def check_sha(image, core, out):
-    from macho import check_compression, check_initial, check_padding, check_update
-    import sha_digest, sha_final, sha_test_entries
+    from macho import check_compression, check_digest, check_final, check_initial, check_padding, check_sha_tests, check_update
 
     rows = []
     def validate(functions):
@@ -65,29 +63,29 @@ def check_sha(image, core, out):
 
     for name, lift in (("sha-padding", check_padding), ("sha-initial", check_initial),
                        ("sha-compress", check_compression), ("sha-update", check_update),
-                       ("sha-final", sha_final.run), ("sha-digest", sha_digest.run)):
+                       ("sha-final", check_final), ("sha-digest", check_digest)):
         rows.extend(lift(image, core, out / name))
         validate([r["name"] for r in rows])
-    rows.extend(sha_test_entries.run(image, core, out / "sha-tests", {r["name"] for r in rows}))
+    rows.extend(check_sha_tests(image, core, out / "sha-tests", {r["name"] for r in rows}))
     validate(list(map(qualified, core["fns"])))
     return rows
 
 
 def check_frames(image, core, out, *, imagefile, corefile, definitions):
     from core_binding import frame_replay
-    import frame_read, frame_closed
-    from release import header_contract, link_slot_memory_header
+    from release import header_contract
+    from core_binding import header_replay
 
     rows = [frame_replay("header", image, core, out / "header"),
             *frame_replay("write", image, core, out / "write"),
-            *frame_read.run(image, core, out / "read"),
-            *frame_closed.run(image, core, out / "closed")]
+            *frame_replay("read", image, core, out / "read"),
+            *frame_replay("closed", image, core, out / "closed")]
     functions = list(map(qualified, core["fns"]))
     images = []
     if "frame::inspect_header_bounded" in functions:
         require(all((imagefile, corefile, definitions)), "streaming source bridge needs the exact release inputs")
         execution_bounds(image, core, out / "bounds")
-        checked = link_slot_memory_header.streaming(image, core, out / "bounded", out / "bounds")
+        checked = header_replay("streaming", image, core, out / "bounded", out / "bounds")
         crc = header_contract.linked_range(image, core, out / "range")
         bridge = header_contract.range_source(imagefile, corefile, definitions, out / "range", out / "range-source")
         images = [r["image_sha256"] for r in (checked, crc, bridge)]
@@ -131,46 +129,6 @@ def check_literals(image, core, out):
     return rows
 
 
-def writer_domains(image, core):
-    """Replay every pre-call register observation through the loan checker."""
-    from native_suite import bind_buffers, bind_text
-    from release.span_writer_result import bind
-    from utf8 import Routine
-
-    bind(core)
-    bind_buffers("array", core)
-    bind_buffers("fields", core)
-    entries = {qualified(core['fns'][i]): pair for i, pair in image.core_entries(core).items()}
-    targets = {name: base for name, (base, _) in entries.items()}
-    spans = dict(put=targets['payload::put_span'], get=targets['payload::get_prefix'],
-                 utf=targets['simdutf8::valid_utf8'])
-    delegates = {'seal': 'frame::seal_frame', 'finish_field': 'payload::finish_field',
-                 'write_text': 'text::write', 'write_array': 'payload::write_array',
-                 'write_wide': 'payload::write_wide'}
-    facts = dict(targets=[[addr, name] for name, addr in targets.items()], observed=[], text_bytes=bind_text(core))
-    seen = {}
-    plan = json.loads(run_checker('release/writer_domains', ['plan'], []))
-    for module, name, axes in plan:
-        caller = module + '::' + name
-        r = Routine(*entries[caller])
-        target = targets[delegates[name]] if name in delegates else spans
-        packet = dict(module=module, name=name, base=r.base, code=r.words, target=target, axes=axes)
-        rows, reached, valid = json.loads(run_checker('checked_calls', ['loans'], [encoded(packet)]))
-        facts['observed'].extend(rows)
-        if not valid:
-            if facts['observed']:
-                run_checker('release/writer_domains', ['loans'], [encoded(facts)])
-            raise ValueError('invalid writer caller ' + caller)
-        seen[caller] = len(reached)
-    routines, raw = [], bytearray()
-    for name in sorted(seen, key=targets.get):
-        raw.extend(entries[name][1])
-        routines.append([name, targets[name], len(raw), seen[name]])
-    doc = dict(facts, routines=routines)
-    return json.loads(run_checker('release/writer_domains', ['prove'], [encoded(doc), raw],
-                                  trailing=[HERE/'forward_domains.lean.inc']))
-
-
 # The order is the kind index in reader_calls. Each native projection returns
 # all result rows, visited PCs, distinct pre-call histories and collection axes.
 READERS = ('get_span', 'next_element', 'next_entry', 'open_entries', 'open_map', 'open_sequence',
@@ -207,7 +165,7 @@ class Domains:
         return records, seen, axes
 
     def prove(self, out, replay=None):
-        from release.checksum_domains import lean
+        from core_binding import release_lean as lean
 
         doc = dict(image=self.image_hash, core=self.core_hash, routines=self.routines,
                    observed=self.observations)

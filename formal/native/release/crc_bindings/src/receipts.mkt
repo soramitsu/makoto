@@ -336,7 +336,7 @@ fn compose(out: &mut Writer, image: &[u8], d: &[u8], b: &Bounds, words: usize, r
     write(&mut out,b",\"machine_mutations\":",mutations);
     put(&mut out,b",\"copy_mutations\":");
     put(&mut out,&changed);
-    put(&mut out,b",\"theorem\":\"CrcCopyResult.returned\",\"semantics\":\"Partial correctness of a normally returning block-projected Darwin AArch64 PMULL helper run. The independent Python observer supplies scalar bit forms. Makoto reconstructs the vector phase boundaries and the read and write schedules. Lean checks the extracted scalar maps, local instruction contracts, memory origins and composed trace.\"}");
+    put(&mut out,b",\"theorem\":\"CrcCopyResult.returned\",\"semantics\":\"Partial correctness of a normally returning block-projected Darwin AArch64 PMULL helper run. The independent Makoto observer supplies scalar bit forms. Makoto reconstructs the vector phase boundaries and the read and write schedules. Lean checks the extracted scalar maps, local instruction contracts, memory origins and composed trace.\"}");
     Some(())
 }
 
@@ -362,4 +362,172 @@ pub fn receipt(code: &[u8], layout: &[u8], complete: bool) -> Option<Vec<u8>> {
     let mut full = writer();
     compose(&mut full,&image,&d,&b,words,&report)?;
     finish(full)
+}
+
+// This independent inventory only identifies potential non-stack stores.
+// The separately observed stores must partition it at exactly these PCs.
+fn indirect(word:u32) -> bool {
+    let base = (word>>5)&31;
+    if base == 29 || base == 31 { return false; }
+    let group = (word>>25)&15;
+    if group != 4 && group != 6 && group != 12 && group != 14 { return false; }
+    if word&0x3a000000 == 0x28000000 { return word&0x400000 == 0; }
+    if word&0x3b000000 != 0x39000000 && word&0x3b000000 != 0x38000000 { return false; }
+    if word&0x4000000 != 0 { return word&0x400000 == 0; }
+    word&0xc00000 == 0
+}
+
+fn inventory(code:&[u8],index:&[u8],meta:&[u8]) -> Option<Vec<u8>> uses alloc {
+    if code.len() == 0 || code.len()%4 != 0 || code.len() > 65536 ||
+       !is_value(&meta,field(&meta,0,b"symbol"),b"\"_mk_crc64_xz_copy\"") { return None; }
+    let address = named(&meta,b"start")?;
+    let rows = array_offsets(&index,field(&index,0,b"functions"))?;
+    let mut offset = u64::MAX;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        if entry(&index,row,0)? != address { continue; }
+        if count(&index,row)? != 3 || offset != u64::MAX ||
+           entry(&index,row,2)? != code.len() as u64 { return None; }
+        offset = entry(&index,row,1)?;
+    }
+    if offset == u64::MAX || offset%4 != 0 || address%4 != 0 { return None; }
+    let mut out = writer();
+    write(&mut out,b"{\"address\":",address);
+    write(&mut out,b",\"offset\":",offset);
+    put(&mut out,b",\"stores\":[");
+    let mut comma = false;
+    for i in 0usize..code.len()/4 {
+        if i >= 16384 || 4*i+4 > code.len() { return None; }
+        if indirect(std::little_endian::load32(&code,4*i)) {
+            if comma { put(&mut out,b","); }
+            number(&mut out,i as u64);
+            comma = true;
+        }
+    }
+    put(&mut out,b"]}");
+    finish(out)
+}
+
+fn assemble(plan:&[u8],vector:&[u8],footprint_row:&[u8],forms:&[u8]) -> Option<Vec<u8>> uses alloc {
+    let memory = std::json_value::encoded(&plan,field(&plan,0,b"memory"))?;
+    let mut fields:Vec<u8> = vec_new();
+    std::json_members::add_value(&mut fields,b"start",&footprint_row,field(&footprint_row,0,b"start"))?;
+    std::json_members::add_value(&mut fields,b"groups",&vector,item(&vector,0,2))?;
+    std::json_members::add_value(&mut fields,b"paths",&footprint_row,field(&footprint_row,0,b"scalar_paths"))?;
+    std::json_members::add_value(&mut fields,b"forms",&forms,0)?;
+    let observed = std::json_members::object(&fields)?;
+    std::json_edit::disjoint_union(&memory,&observed)
+}
+
+fn checked_modules(d:&[u8]) -> Option<Vec<u8>> uses alloc,env,fs {
+    let mut fields:Vec<u8> = vec_new();
+    for i in 0usize..10 {
+        let key = module_name(i)?;
+        let source = file(i+3)?;
+        if source.len() == 0 { return None; }
+        let digest = hex(&source);
+        std::json_members::add(&mut fields,&key,&digest,true)?;
+    }
+    let hashes = std::json_members::object(&fields)?;
+    std::json_edit::set_member(&d,0,b"modules",&hashes)
+}
+
+fn verify_footprint(d:&[u8]) -> Option<Vec<u8>> uses alloc,env,fs {
+    let expected = field(&d,0,b"theorems");
+    if count(&d,expected)? != 3 { return None; }
+    for i in 0usize..3 {
+        let mut key = copy(b"CrcCopySlotModel")?;
+        if i == 1 { key = copy(b"CrcCopyVector")?; }
+        if i == 2 { key = copy(b"CrcCopyEdges")?; }
+        let source = file(i+3)?;
+        let digest = hex(&source);
+        let recorded = string(&d,field(&d,expected,&key))?;
+        if source.len() == 0 || !equal(&digest,&recorded) { return None; }
+    }
+    formatted(&d)
+}
+
+fn formatted(d:&[u8]) -> Option<Vec<u8>> uses alloc {
+    let ordered = std::json_order::sorted_ascii(&d)?;
+    let pretty = std::json_text::indented(&ordered,2)?;
+    let mut out = writer();
+    put(&mut out,&pretty);
+    put(&mut out,b"\n");
+    finish(out)
+}
+
+fn prefix_report() -> Option<Vec<u8>> uses env,fs,alloc {
+    let record = json(2)?;
+    let source = file(3)?;
+    let image = file(4)?;
+    let core = file(5)?;
+    let requested = string(&record,field(&record,0,b"obligation_sha256"))?;
+    let checked = hex(&source);
+    if !equal(&checked,&requested) || source.len() == 0 || image.len() == 0 { return None; }
+    // This historical identity uses spaces after commas and colons
+    // and sorts keys in every Core object, including nested terms.
+    let ordered = std::json_order::sorted_ascii(&core)?;
+    let canonical = std::json_text::spaced(&ordered)?;
+    let identity = hex(&canonical);
+    let digest = hex(&image);
+    let mut fields:Vec<u8> = vec_new();
+    std::json_members::add(&mut fields,b"image_sha256",&digest,true)?;
+    std::json_members::add(&mut fields,b"core_identity",&identity,true)?;
+    let binding = std::json_members::object(&fields)?;
+    let bound = std::json_edit::disjoint_union(&record,&binding)?;
+    let report = formatted(&bound)?;
+    let mut extra = [0u8;1];
+    let archived = os_arg(6,&mut extra);
+    let end = os_arg(8,&mut extra);
+    if end != -2 { return None; }
+    if archived != -2 {
+        let saved = json(6)?;
+        let previous = formatted(&saved)?;
+        let theorem = file(7)?;
+        if !equal(&report,&previous) || !equal(&source,&theorem) { return None; }
+    }
+    Some(report)
+}
+
+pub fn prepare(mode:&[u8]) -> Option<Vec<u8>> {
+    if mode.len() == 0 { return None; }
+    let mut extra = [0u8;1];
+    if equal(&mode,b"prefix-report") { return prefix_report(); }
+    if equal(&mode,b"inventory") {
+        let more = os_arg(5,&mut extra);
+        if more != -2 { return None; }
+        let code = file(2)?;
+        let index = json(3)?;
+        let meta = json(4)?;
+        return inventory(&code,&index,&meta);
+    }
+    if equal(&mode,b"assemble") {
+        let more = os_arg(6,&mut extra);
+        if more != -2 { return None; }
+        let plan = json(2)?;
+        let vector = json(3)?;
+        let report = json(4)?;
+        let forms = json(5)?;
+        return assemble(&plan,&vector,&report,&forms);
+    }
+    if equal(&mode,b"modules") {
+        let more = os_arg(13,&mut extra);
+        if more != -2 { return None; }
+        let d = json(2)?;
+        return checked_modules(&d);
+    }
+    if equal(&mode,b"copy-report") {
+        let more = os_arg(6,&mut extra);
+        if more != -2 { return None; }
+        let d = json(2)?;
+        return verify_footprint(&d);
+    }
+    if equal(&mode,b"format") {
+        let more = os_arg(3,&mut extra);
+        if more != -2 { return None; }
+        let d = json(2)?;
+        return formatted(&d);
+    }
+    None
 }

@@ -275,3 +275,127 @@ pub fn selected(doc: &[u8], sites: &[u8], bodies: &[u8]) -> Option<Vec<u8>> {
     if text.len() < 7 { return None; }
     Some(text)
 }
+
+fn family(op: &[u8]) -> usize {
+    if starts_with(&op,b"sm3") { return 1; }
+    if starts_with(&op,b"sm4") { return 2; }
+    if starts_with(&op,b"bf") { return 3; }
+    if equal(&op,b"smmla") || equal(&op,b"ummla") || equal(&op,b"usmmla") ||
+       equal(&op,b"usdot") || equal(&op,b"sudot") { return 4; }
+    0
+}
+
+fn extensions(counts: &[u64;5]) -> Option<Vec<u8>> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    if counts[0] != 0 { numeric(&mut out,b"native",counts[0])?; }
+    if counts[1] != 0 { numeric(&mut out,b"sm3",counts[1])?; }
+    if counts[2] != 0 { numeric(&mut out,b"sm4",counts[2])?; }
+    if counts[3] != 0 { numeric(&mut out,b"bf16",counts[3])?; }
+    if counts[4] != 0 { numeric(&mut out,b"i8mm",counts[4])?; }
+    std::json_members::object(&out)
+}
+
+fn add_insert(word: u64) -> Option<u64> {
+    let imm = (word >> 16) & 31;
+    let step = imm & (0u64 -% imm);
+    let size = if step == 1 { 0u32 } else if step == 2 { 1u32 } else if step == 4 { 2u32 }
+               else if step == 8 { 3u32 } else { return None; };
+    let wide = ((word >> 14) & 1) as% u32;
+    let offset = (size << 1) | wide;
+    if offset >= 8 { return None; }
+    Some(1u64 <<% offset)
+}
+
+pub fn coverage(bindings: &[u8], accepted: &[u8], count: u64) -> Option<Vec<u8>> {
+    let rows = array_offsets(&bindings,0)?;
+    let words = array_offsets(&accepted,0)?;
+    if words.len() == 0 || words.len() as u64 > count || count == 0 { return None; }
+    let mut known = [false;2048];
+    let mut inserts = [false;2048];
+    let mut group = [0usize;2048];
+    let mut observed = [false;2048];
+    let mut all = pool();
+    let mut used = pool();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let tag = unsigned(&bindings,field(&bindings,rows[i],b"tag"))?;
+        let key = string(&bindings,field(&bindings,rows[i],b"k"))?;
+        let target = string(&bindings,field(&bindings,rows[i],b"execute"))?;
+        if tag >= 2048 || known[tag as usize] { return None; }
+        known[tag as usize] = true;
+        group[tag as usize] = family(&key);
+        inserts[tag as usize] = equal(&target,b"zexecute_aarch64_instrs_vector_transfer_vector_insert");
+        let index = intern(&mut all,&target)?;
+    }
+    let mut changed = 0u64;
+    let mut counts = [0u64;5];
+    let mut seen = pool();
+    for i in 0usize..words.len() {
+        if i >= words.len() { return None; }
+        let word = unsigned(&accepted,item(&accepted,words[i],0))?;
+        let tag = unsigned(&accepted,item(&accepted,words[i],1))?;
+        if word > 0xffffffff || tag >= 2048 || !known[tag as usize] { return None; }
+        let name = digits(word)?;
+        let slot = intern(&mut seen,&name)?;
+        if slot != i { return None; }
+        let kind = group[tag as usize];
+        if kind >= 5 || counts[kind] == u64::MAX { return None; }
+        counts[kind] += 1;
+        observed[tag as usize] = true;
+        if inserts[tag as usize] { changed = changed | add_insert(word)?; }
+    }
+    if changed != 255 { return None; }
+    let mut calls = 0u64;
+    let mut positions = 0u64;
+    let mut reached = 0u64;
+    let mut live_calls = 0u64;
+    let mut live_positions = 0u64;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let tag = unsigned(&bindings,field(&bindings,rows[i],b"tag"))?;
+        if tag >= 2048 || observed[tag as usize] == shadow(tag) { return None; }
+        let n = unsigned(&bindings,field(&bindings,rows[i],b"calls"))?;
+        let m = unsigned(&bindings,field(&bindings,rows[i],b"positions"))?;
+        if n > u64::MAX-calls || m > u64::MAX-positions { return None; }
+        calls += n;
+        positions += m;
+        if observed[tag as usize] {
+            if reached == u64::MAX || n > u64::MAX-live_calls || m > u64::MAX-live_positions { return None; }
+            reached += 1;
+            live_calls += n;
+            live_positions += m;
+            let target = string(&bindings,field(&bindings,rows[i],b"execute"))?;
+            let slot = intern(&mut used,&target)?;
+        }
+    }
+    if size(&used) != size(&all) { return None; }
+    let mut fields: Vec<u8> = vec_new();
+    numeric(&mut fields,b"targets",size(&all) as u64)?;
+    numeric(&mut fields,b"decoders",rows.len() as u64)?;
+    numeric(&mut fields,b"reached_decoders",reached)?;
+    numeric(&mut fields,b"selectors",count)?;
+    numeric(&mut fields,b"accepted",words.len() as u64)?;
+    numeric(&mut fields,b"calls",calls)?;
+    numeric(&mut fields,b"positions",positions)?;
+    numeric(&mut fields,b"reached_calls",live_calls)?;
+    numeric(&mut fields,b"reached_positions",live_positions)?;
+    let extra = extensions(&counts)?;
+    add(&mut fields,b"extensions",&extra,false)?;
+    let report = std::json_members::object(&fields)?;
+    let order = std::byte_pool::ordered(&all)?;
+    let mut out = writer();
+    put(&mut out,b"[[");
+    for i in 0usize..order.len() {
+        if i >= order.len() { return None; }
+        let target = std::byte_pool::entry(&all,order[i])?;
+        let text = std::json_string::encode(&target)?;
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,&text);
+    }
+    put(&mut out,b"],");
+    put(&mut out,&report);
+    put(&mut out,b"]");
+    let doc = finish(out)?;
+    if doc.len() == 0 { return None; }
+    Some(doc)
+}

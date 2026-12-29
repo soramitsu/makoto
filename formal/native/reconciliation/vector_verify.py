@@ -89,14 +89,10 @@ def helper_source(evidence):
 
 def sources_for(evidence):
     package = evidence/"niuepay-machine/collected/package"
-    core = delta.delta_core
-    program, digest = core.room.carry_core.read(package)
+    program, digest = delta.count_core.room.carry_core.read(package)
     require(digest == "sha256:1ec79b56f10693b39244fbd30f0a8d396d02d0e4b9c0302f62f265a7e15cd1e4",
             "changed reconciliation Core")
-    patterns = core.patterns()
-    sizes = [core.check_function(program, fid, patterns[fid]) for fid in (core.source.ADD, core.source.ONE)]
-    require(sizes == [16, 131], "changed checked helpers")
-    text = delta.delta_checked.render(delta.delta_checked.project(program)).encode()
+    text = delta.checked_module(program)
     require(sha256(text).hexdigest() == "4cea55c5f52fe746f2119749b94e9374b111a8708ca8f2c79cd94289cfbb0df0",
             "different checked Core expressions")
     generated = {"DeltaChecked": text, "BlockedWords": helper_source(evidence)}

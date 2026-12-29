@@ -105,13 +105,16 @@ omits unused exception record fields.
 
 ## Native checks per build
 
-[The new trials](closure_vector_trials.py) use the same entire object
+[The Makoto trials](simd_trials/src/main.mkt) use the same entire object
 observer and reset sequence as the [earlier trials](integrated-float-trials.md).
 They compare every observed byte with the independently prepared
 expected trace. A failing lane must preserve the destination and the
 effects of earlier completed lanes. In the invalid cases after lane
 zero, a preceding exact input of 1.5 raises sticky inexact before the
 trap. The implementation must also preserve the preexisting QC bit.
+Run `sh formal/native/reconciliation/simd_trials/test.sh` for the
+standalone control and exception fixtures. The [driver](closure_vector.py)
+checks both linked observers against the generated pages in order.
 
 | Suite | Programs | Steps | Snapshots |
 | --- | ---: | ---: | ---: |

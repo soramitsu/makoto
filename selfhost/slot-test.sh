@@ -60,6 +60,11 @@ fn main() uses alloc {
     a[1] = x;
     let bad = vec_try_reserve(&mut a, usize::MAX);
     assert !bad && a.len() == 3 && a[1] == 22;
+    let mut words: Vec<u32> = vec_new();
+    let room = vec_try_reserve(&mut words, 1);
+    assert room;
+    vec_push(&mut words, 1u32);
+    assert words[0] == 1u32;
     let mut b: Vec<usize> = vec_new();
     let count = vec_try_reserve(&mut b, 3);
     assert count;
@@ -127,6 +132,7 @@ trap_case slots 's/old(v).len() + 3/old(v).len() + 4/'
 trap_case slots 's/result\[2\] == n/result[2] != n/'
 trap_case slots 's/vec_try_reserve(&mut v, 3)/vec_try_reserve(\&mut v, 2)/'
 trap_case slots 's/vec_try_reserve(&mut b, 3)/vec_try_reserve(\&mut b, 2)/'
+trap_case slots 's/vec_try_reserve(&mut words, 1)/vec_try_reserve(\&mut words, 0)/'
 trap_case slots 's/let x = a\[0\]/let x = a[3]/'
 trap_case slots 's/a\[1\] = x/a[3] = x/'
 trap_case slots 's/v\[1\.\.2\]/v[1..4]/'
@@ -142,7 +148,7 @@ while read -r source; do
     done
 done <<'BAD'
 fn main(){ let mut v:Vec<usize> = vec_new(); }
-fn main() uses alloc { let mut v:Vec<u32> = vec_new(); }
+fn main() uses alloc { let mut v:Vec<u32> = vec_new(); vec_push(&mut v, 1u64); }
 fn main() uses alloc { let mut v:Vec<usize> = vec_new(); let x=v; }
 fn main() uses alloc { let mut v:Vec<usize> = vec_new(); let x:Vec<usize> = v; }
 fn main() uses alloc { let mut v:Vec<usize> = vec_new(); v=vec_new(); }
@@ -185,4 +191,4 @@ mod a; fn main(){} #file a pub fn f(){} #spec a pub fn f(,);
 mod a; fn main(){} #file a pub fn f(x:u8,){} #spec a pub fn f(x:usize);
 mod a; fn main(){} #file a pub fn f(x:u8,y:u8){} #spec a pub fn f(x:u8,);
 BAD
-echo 'Vec<usize>, scalar u128 loans and vector slices passed 10 traps and 43 refusals.'
+echo 'Vec<usize>, scalar u128 loans and vector slices passed 11 traps and 43 refusals.'

@@ -15,7 +15,8 @@ import dispatch_audit as audit
 import effect_graph
 import integrated_policy as policy
 import operand_proofs as proof
-from open_operands import abi, check, dims, read
+import execution_dimensions as dims
+from execution_dimensions import abi, check, read
 
 TARGET = "zexecute_aarch64_instrs_float_convert_int"
 GROUP = "A64_DataProcFPSIMD"

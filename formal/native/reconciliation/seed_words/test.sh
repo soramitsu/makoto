@@ -44,6 +44,19 @@ printf '\000' | dd of="$dir/copy" bs=1 seek=532 conv=notrunc 2>/dev/null
 reject "wrong generator literals" edits "$dir/copy"
 "$bin" edits "$dir/words" >"$dir/changes"
 test "$(digest "$dir/changes")" = 7d2797f81b5384d09b627ca134fa60dcc8c1a24e33e2730f06c0a1bfdc956c2a
+reject "wrong generator image" measure "$dir/words"
+i=0
+while test "$i" -lt 17; do
+    "$bin" edit "$dir/words" "$i" >"$dir/changed"
+    jq -r --argjson i "$i" '.[$i][2][]' "$dir/changes" >"$dir/expected"
+    od -An -v -tu1 "$dir/changed" | awk '{for(i=1;i<=NF;i++)print $i}' >"$dir/got"
+    cmp "$dir/expected" "$dir/got"
+    i=$((i+1))
+done
+printf 'output cursor\n' >"$dir/fault"
+test "$("$bin" diagnostic "$dir/words" 13 "$dir/fault" "$dir/sample")" = true
+if "$bin" diagnostic "$dir/words" 14 "$dir/fault" "$dir/sample"; then exit 1; fi
+if "$bin" mismatch "$dir/words" 0 "$dir/sample" "$dir/sample"; then exit 1; fi
 
 "$bin" sample "$dir/sample" | grep -qx true
 test "$("$bin" difference "$dir/sample" "$dir/sample")" = null
@@ -54,10 +67,18 @@ test "$("$bin" difference "$dir/sample" "$dir/bad")" = 63
 printf '\377' | dd of="$dir/bad" bs=1 seek=1162 conv=notrunc 2>/dev/null
 reject "receipt bytes at row 6" sample "$dir/bad"
 test "$("$bin" difference "$dir/sample" "$dir/bad")" = 6
+test "$("$bin" mismatch "$dir/words" 10 "$dir/bad" "$dir/sample")" = true
+if "$bin" mismatch "$dir/words" 5 "$dir/bad" "$dir/sample"; then exit 1; fi
 
 "$bin" report >"$dir/report"
 cmp "$dir/report" "$here/report.json"
 "$bin" check "$dir/report" | grep -qx true
+"$bin" summary-controls "$dir/report" >"$dir/summary"
+grep -qx 'Checked 1000000 receipts and states, 60340253 instructions, 17 instruction and table edits' "$dir/summary"
+grep -qx 'Rejected 19 report changes' "$dir/summary"
+cp "$dir/report" "$dir/extra"
+printf ' ' >>"$dir/extra"
+if "$bin" summary "$dir/extra"; then exit 1; fi
 test "$("$bin" controls "$dir/report")" = \
     '["code_sha256","cursor","decisions","draws","execution_edits","exit","final_state","image_sha256","instructions","interpreter_sha256","receipts_sha256","remaining","rows","seed","stack_sha256","states_sha256","sums","visits","words"]'
 sed 's/"remaining": 0/"remaining": false/' "$dir/report" >"$dir/bad"

@@ -11,7 +11,7 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
-from core_binding import assert_objects, closure, replay
+from core_binding import assert_objects, closure, replay, run_checker, CRC_HELPER, crc_read_sources, frame_observation
 from macho import PIN, require
 from norito import bind_source, sha, write_json
 from release.header_writer import actions, admission, parts_source
@@ -113,7 +113,7 @@ def materialize(frame, root, expected_prepared):
 
 
 def sources_and_assertions(frame, reports, image, core, compiled, origins):
-    from crc64_edges import copy_projection
+    from core_binding import encoded, run_checker
     from release.header_writer import primitive_modules
     native, crc = reports['native_frame'], reports['native_crc']
     expected, objects, assertions = {}, dict(native['module_sha256']), {}
@@ -147,7 +147,11 @@ def sources_and_assertions(frame, reports, image, core, compiled, origins):
     assertions['FrameWordRange'] = (word['cnf'],word['lrat'])
     primitive, _ = primitive_modules(image, core)
     _, data = image.symbol('_mk_crc64_xz_copy')
-    _, _, packet = copy_projection(data)
+    layout = run_checker('crc64_machine', ['layout'], [data])
+    plan = json.loads(run_checker('release/crc_bindings', ['layout'], [data, layout]))
+    templates = Path(__file__).resolve().parent / 'link_marks'
+    packet = run_checker('release/link_marks', ['--crc-vec'], [data, encoded(plan['window'])],
+                         trailing=[templates/'CrcVector.lean.inc', templates/'CrcBlock.lean.inc'])
     vector, _, _ = json.loads(packet)
     generated = {
         'FramePrimitiveProjection':primitive['FramePrimitiveProjection'],
@@ -377,9 +381,8 @@ def prepared_assign(assignment_file, prepared_file, frame_file, out):
 
 def crc_imports(phase, bound, compiled):
     from core_binding import encoded
-    from release.checksum_domains import crc_packet
 
-    pair = crc_packet('imports', encoded(dict(phase=phase, bound=bound, compiled=compiled)))
+    pair = run_checker('release/crc_schedule', ['imports'], [encoded(dict(phase=phase, bound=bound, compiled=compiled))])
     assert_objects(*json.loads(pair))
 
 
@@ -388,7 +391,6 @@ def crc_reader(phase, image, frame, out, **files):
     from core_binding import encoded
     from macho import Image
     from release.acyclic_progress import compile_module
-    from release.checksum_domains import HELPER, crc_packet, read_sources
 
     binary = Image(image)
     parent, root = validated_imports(frame)
@@ -400,10 +402,10 @@ def crc_reader(phase, image, frame, out, **files):
         facts[label+'_pin'] = sha(path.read_bytes())
     if phase == 'suffix':
         facts['table_pin'] = sha(binary.read(binary.address('_mk_crc64_byte'), 2048))
-    packet = crc_packet('bind', binary.symbol(HELPER)[1], encoded(facts),
-                        (HERE/'crc_schedule/contracts.json').read_bytes(), binary.data)
+    packet = run_checker('release/crc_schedule', ['bind'], [
+        binary.symbol(CRC_HELPER)[1], encoded(facts), (HERE/'crc_schedule/contracts.json').read_bytes(), binary.data])
     report = json.loads(packet)
-    models = read_sources(binary, phase)
+    models = crc_read_sources(binary, phase)
     report.update(models['detail'])
     out.mkdir(parents=True, exist_ok=True)
     stage = Path(tempfile.mkdtemp(prefix='proofs-', dir=out.resolve()))
@@ -460,7 +462,6 @@ def crc_writer(phase, inputs, prepared, frame, out, loadable_image=None, **files
     from macho import Image
     from norito import compare_loader
     from release.acyclic_progress import compile_module
-    from release.checksum_domains import HELPER, call_controls, call_projection, crc_packet, read_sources
     from release.header_writer import render
 
     receipts, roots, pins = {}, {}, {}
@@ -484,8 +485,8 @@ def crc_writer(phase, inputs, prepared, frame, out, loadable_image=None, **files
         validated_imports(frame, paths=search)
         name, source = actions(image, core, 'seal_frame')
         require((roots['frame']/(name+'.lean')).read_text() == source, 'different CRC caller predicates')
-        projection, call = call_projection(image, core, reader=False)
-        controls = call_controls(image, core, family='writer', site=call['pc'])
+        projection, call = frame_observation(image, core, 'crc-writer')
+        controls = frame_observation(image, core, 'writer-controls', call['pc'])
         search.insert(0, stage)
         endpoint, filename = 'PreparedCrcCall', 'prepared-crc-call.json'
         proof = compile_module(stage, endpoint, projection, search)
@@ -498,14 +499,14 @@ def crc_writer(phase, inputs, prepared, frame, out, loadable_image=None, **files
             facts['packaging'] = compare_loader(reference, loadable_image, files['caller'], pins['caller'], comparison)
             facts['comparison'] = sha(comparison.read_bytes())
             image = Image(loadable_image)
-        projection, call = call_projection(image, core, reader=False)
-        target, body = image.symbol(HELPER)
+        projection, call = frame_observation(image, core, 'crc-writer')
+        target, body = image.symbol(CRC_HELPER)
         facts.update(call=call, target=target, table=sha(image.read(image.address('_mk_crc64_byte'), 2048)))
         template = (HERE/'prepared_crc_machine.lean.inc').read_bytes()
-        packet = crc_packet('machine', body, encoded(facts), template, image.data)
+        packet = run_checker('release/crc_schedule', ['machine'], [body, encoded(facts), template, image.data])
         result, source = packet.split(b'\n', 1)
         report = json.loads(result)
-        for owner, name, expected in read_sources(image, phase, projection)["modules"]:
+        for owner, name, expected in crc_read_sources(image, phase, projection)["modules"]:
             require((roots[owner]/(name+".lean")).read_text() == expected, "different CRC import "+name)
         bound = merge_imports(stage/'imports', dependencies)
         search = [stage, stage/'imports', LIB]
@@ -555,17 +556,17 @@ def observe_reader(frame, imagefile, work):
     """Expose independent interpreter projections for the physical reader checker."""
     from core_binding import encoded, run_checker
     from macho import words
-    from release import checksum_domains as crc, header_contract as header
+    from release import header_contract as header
     from release.acyclic_progress import linked_environment
 
     inputs = frame / 'inputs'
     image, core, entries, identity = bind_inputs(imagefile, *(inputs / k for k in ('core', 'artifact', 'ofuda', 'definitions')))
     signed = bind_source(image, *((inputs / k).read_bytes() for k in ('core', 'artifact', 'ofuda', 'source-replay.jsonl')))
     fn, = (fn for fn in core['fns'] if fn['name'] == {'module': 'frame', 'name': 'open_frame'})
-    observed, paths = crc.open_result(image, core)
-    registers, call = crc.call_projection(image, core, reader=True)
-    projections = dict(FrameOpenObserved=observed, FrameOpenCalls=crc.checksum_calls(image, core),
-                       HeaderObserved=header.native_module(image, entries)[0],
+    observed, paths = frame_observation(image, core, 'open-result')
+    registers, call = frame_observation(image, core, 'crc-reader')
+    projections = dict(FrameOpenObserved=observed, FrameOpenCalls=frame_observation(image, core, 'open-calls'),
+                       HeaderObserved=header.native_module(image, core)[0],
                        HeaderContracts=header.public_contracts(core, entries),
                        OpenRegisters=registers, openPost=header.postcondition(core, fn, 'openPost'))
     for name, text in projections.items():
@@ -579,8 +580,8 @@ def observe_reader(frame, imagefile, work):
     headers = {key: [entries[key][1], words(entries[key][2])]
                for key in ('inspect_header', 'inspect_header_bounded', 'read_word')}
     write_json(work / 'observations', dict(identity=identity, signed=signed, native=paths, headers=headers,
-               helper=helper, call=call, stack_bytes=crc.header_stack(image, entries),
-               mutation_controls={k: crc.call_controls(image, core, family=f)
+               helper=helper, call=call, stack_bytes=frame_observation(image, core, 'open-stack'),
+               mutation_controls={k: frame_observation(image, core, f+'-controls')
                                   for k, f in [('caller', 'reader'), ('result', 'comparison')]}))
 
 

@@ -2,7 +2,7 @@
 import re
 
 import execution_helpers_paths as hp
-from open_operands import check
+from execution_dimensions import check
 
 BOTH = ("DecodeImmShift","ConstrainUnpredictable","FPPointFive","FPOne","FPTwo",
         "FPRoundingMode","FPDecodeRounding","FPCR_read","FPSCR_read","__get_FPCR",

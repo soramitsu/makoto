@@ -1,0 +1,277 @@
+// The Mach-O reader checks suffix uniqueness, instruction alignment,
+// exact function extents and all eight-byte patch overlaps for each body.
+use std::bytes::equal;
+use std::json::item;
+use std::json::count;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_members::add;
+use std::json_members::object;
+use std::decimal::digits;
+
+const BASE: u64 = 0x100000000;
+
+fn entry(table:&[u8], i:usize, offset:u64) -> Option<Vec<u8>> uses alloc {
+    let row = item(&table,0,i);
+    if offset >= 0x100000 || count(&table,row)? != 2 { return None; }
+    let address = unsigned(&table,item(&table,row,0))?;
+    if address != BASE+offset { return None; }
+    let code = string(&table,item(&table,row,1))?;
+    let bytes = std::hex::decode(&code)?;
+    if bytes.len() == 0 || bytes.len()%4 != 0 { return None; }
+    Some(bytes)
+}
+
+fn retry_sites() -> Option<Vec<u8>> uses alloc {
+    // Global word ordinals within check_case. The instruction at each
+    // selected site belongs to a range checked by the assembler.
+    let mut out = std::byte_writer::writer();
+    std::byte_writer::put(&mut out,b"{\"suffix_length\":593,\"start_index\":656,\"stride\":160,\"status_compare\":710,\"accepted_zero\":713,\"unchanged_word_compares\":[");
+    for i in 0u64..12u64 {
+        if i >= 12 { return None; }
+        if i != 0 { std::byte_writer::put(&mut out,b","); }
+        std::byte_writer::number(&mut out,716+4*i);
+    }
+    std::byte_writer::put(&mut out,b"]}");
+    std::byte_writer::finish(out)
+}
+
+pub fn retry(table:&[u8]) -> Option<Vec<u8>> {
+    if table.len() == 0 || count(&table,0)? != 15 { return None; }
+    let targets = [0x1f1cu64,0x755c,0x2d7c,0x39ba0,0x39be8,0x39c30,0x39c50,0x3a1dc,
+                   0x3a214,0x3a304,0x3a384,0x3a45c,0x7258,0x701c,0x180c];
+    let raw = entry(&table,0,targets[0])?;
+    for i in 1usize..15usize {
+        if i >= 15 { return None; }
+        let body = entry(&table,i,targets[i])?;
+    }
+    let fragments = pattern::fragments(&raw)?;
+    // This digest covers the opaque oracle and landing pads as well.
+    let digest = std::sha256::hex(&raw);
+    if !equal(&digest,b"e1290cd08cdcbf17f440bf0c9dc035ae8b8de38563250d31f9a8e77c9d3e48db") { return None; }
+    let first = digits(BASE+0x1f1c)?;
+    let adapter = digits(BASE+0x755c)?;
+    let sites = retry_sites()?;
+    let mut out:Vec<u8> = vec_new();
+    add(&mut out,b"sha256",&digest,true)?;
+    add(&mut out,b"start",&first,false)?;
+    add(&mut out,b"adapter",&adapter,false)?;
+    add(&mut out,b"word_count",b"920",false)?;
+    add(&mut out,b"retry",&sites,false)?;
+    let fields = object(&out)?;
+    std::json_members::overlay(&fragments,&fields)
+}
+
+fn words(raw:&[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = std::byte_writer::writer();
+    std::byte_writer::decimal_words_le(&mut out,&raw,false);
+    std::byte_writer::finish(out)
+}
+
+// boundary_bindings checks all 143 push instructions including the
+// cold path. Read widths and offsets back from those selected loads.
+fn fields(raw:&[u8]) -> Option<Vec<u8>> uses alloc {
+    if raw.len() != 572 { return None; }
+    let labels = b"[\"kind\",\"scheduled\",\"collected\",\"waived\",\"count\",\"assessment\",\"assessed_count\",\"assessed_fee\",\"assessment_account\",\"account\",\"assessment_month\",\"month\",\"assessment_revision\",\"revision\",\"hash\",\"effective\",\"hash\",\"effective\"]";
+    let pcs = [7usize,16,25,34,43,52,53,64,76,77,80,81,84,85,86,87,123,125];
+    let mut out = std::byte_writer::writer();
+    std::byte_writer::put(&mut out,b"[");
+    for i in 0usize..18usize {
+        if i >= 18 || pcs[i] >= 143 { return None; }
+        let pc = pcs[i];
+        let op = std::little_endian::load32(&raw,4*pc);
+        let size = match op >> 22 {
+            0xe5 => 1u32,
+            0x2e5 => 4u32,
+            0x3e5 => 8u32,
+            _ => { return None; },
+        };
+        let offset = ((op >> 10) & 4095)*size;
+        let base = if i == 0 { 1u32 } else { 20u32 };
+        if std::arm64_encoding::memory(op & 31,base,offset,size,true)? != op { return None; }
+        if i != 0 { std::byte_writer::put(&mut out,b","); }
+        std::byte_writer::put(&mut out,b"{\"name\":");
+        std::byte_writer::put_json(&mut out,&labels,item(&labels,0,i))?;
+        std::byte_writer::put(&mut out,b",\"offset\":"); std::byte_writer::number(&mut out,offset as u64);
+        std::byte_writer::put(&mut out,b",\"size\":"); std::byte_writer::number(&mut out,size as u64);
+        std::byte_writer::put(&mut out,b",\"pc\":"); std::byte_writer::number(&mut out,pc as u64);
+        std::byte_writer::put(&mut out,b"}");
+    }
+    std::byte_writer::put(&mut out,b"]");
+    std::byte_writer::finish(out)
+}
+
+fn pushes(raw:&[u8]) -> Option<Vec<u8>> uses alloc {
+    let hash = std::sha256::hex(&raw);
+    if !equal(&hash,b"fa5563c8856877fa0a17eb9dcb5336cff50a92a49a44c4955b8a2419d1c8204f") { return None; }
+    let stores = [13usize,22,31,40,49,61,72,132];
+    let mut out = std::byte_writer::writer();
+    std::byte_writer::put(&mut out,b"[");
+    for i in 0usize..8usize {
+        if i >= 8 { return None; }
+        let grow = if i == 7 { 141usize } else { 98+3*i };
+        let target = if i == 0 || i == 7 { 0x3a0f4u64 } else { 0x39d40u64 };
+        let call = std::arm64_encoding::branch(0x701c+4*(grow as u64),target,true)?;
+        if std::little_endian::load32(&raw,4*grow) != call { return None; }
+        if i != 0 { std::byte_writer::put(&mut out,b","); }
+        std::byte_writer::put(&mut out,b"{\"column\":"); std::byte_writer::number(&mut out,i as u64);
+        std::byte_writer::put(&mut out,b",\"grow\":"); std::byte_writer::number(&mut out,grow as u64);
+        std::byte_writer::put(&mut out,b",\"store\":"); std::byte_writer::number(&mut out,stores[i] as u64);
+        if i == 6 { std::byte_writer::put(&mut out,b",\"cold_store\":118"); }
+        std::byte_writer::put(&mut out,b"}");
+    }
+    std::byte_writer::put(&mut out,b"]");
+    let sites = std::byte_writer::finish(out)?;
+    let loads = fields(&raw)?;
+    let mut data:Vec<u8> = vec_new();
+    add(&mut data,b"fields",&loads,false)?;
+    add(&mut data,b"pushes",&sites,false)?;
+    object(&data)
+}
+
+pub fn storage(table:&[u8], layout:&[u8]) -> Option<Vec<u8>> {
+    if table.len() == 0 || layout.len() == 0 || count(&table,0)? != 8 { return None; }
+    let starts = [0x7258u64,0x180c,0x701c,0x1ab0,0x39da8];
+    let keys = b"[\"scratch\",\"drop\",\"push_row\",\"try_reserve_exact\",\"finish_grow\"]";
+    let functions = std::json::field(&layout,0,b"functions");
+    let mut counts:Vec<u8> = vec_new();
+    let mut items:Vec<u8> = vec_new();
+    for i in 0usize..5usize {
+        if i >= 5 || starts[i] > 0x40000 { return None; }
+        let body = entry(&table,i+1,starts[i])?;
+        let key = string(&keys,item(&keys,0,i))?;
+        let row = std::json::field(&layout,functions,&key);
+        let address = BASE+starts[i];
+        let code = words(&body)?;
+        if unsigned(&layout,std::json::field(&layout,row,b"start"))? != address ||
+           !std::json::is_value(&layout,std::json::field(&layout,row,b"words"),&code) { return None; }
+        let details = if i == 2 { pushes(&body)? } else { pattern::storage(&body,address)? };
+        let base = std::json_value::encoded(&layout,row)?;
+        let record = std::json_members::overlay(&base,&details)?;
+        add(&mut items,&key,&record,false)?;
+        if body.len() > 1024 { return None; }
+        let bits = digits(8*(body.len() as u64))?;
+        add(&mut counts,&key,&bits,false)?;
+    }
+    let names = b"[\"_free\",\"_malloc\",\"_memcpy\",\"_posix_memalign\",\"_realloc\",\"binder\"]";
+    let imports = std::json::field(&layout,0,b"imports");
+    if count(&layout,imports)? != 5 { return None; }
+    for i in 0usize..6usize {
+        let key = string(&names,item(&names,0,i))?;
+        let root = if i == 5 { 0usize } else { imports };
+        let row = std::json::field(&layout,root,&key);
+        let n = count(&layout,std::json::field(&layout,row,b"words"))?;
+        if i == 5 {
+            if n != 6 { return None; }
+        } else if n != 3 || count(&layout,std::json::field(&layout,row,b"helper_words"))? != 2 {
+            return None;
+        }
+        // Each independent import matcher rejects all 192 bit changes.
+        add(&mut counts,&key,b"192",false)?;
+    }
+    let byte = entry(&table,6,0x3a0f4)?;
+    let word = entry(&table,7,0x39d40)?;
+    let checked = object(&counts)?;
+    let functions_doc = object(&items)?;
+    let mut out:Vec<u8> = vec_new();
+    add(&mut out,b"functions",&functions_doc,false)?;
+    add(&mut out,b"rejected_bits",&checked,false)?;
+    add(&mut out,b"growth_targets",b"{\"byte\":4295205108,\"word\":4295204160}",false)?;
+    let fields = object(&out)?;
+    let bindings = std::json_members::select_fields(&layout,0,b"[\"binder\",\"imports\"]")?;
+    std::json_members::overlay(&fields,&bindings)
+}
+
+fn selected(doc:&[u8], i:usize, size:usize) -> Option<Vec<u8>> uses alloc {
+    let row = item(&doc,0,i);
+    let address = unsigned(&doc,item(&doc,row,0))?;
+    if address%4 != 0 { return None; }
+    let encoded = string(&doc,item(&doc,row,1))?;
+    let raw = std::hex::decode(&encoded)?;
+    if raw.len() != size { return None; }
+    Some(raw)
+}
+
+pub fn kernel(code:&[u8], prior:&[u8]) -> Option<Vec<u8>> {
+    if code.len() == 0 || prior.len() == 0 || count(&code,0)? != 3 || count(&prior,0)? != 2 { return None; }
+    let adapter = entry(&code,1,0x755c)?;
+    let raw = entry(&code,2,0x39618)?;
+    if adapter.len() != 308 || raw.len() != 1416 { return None; }
+    let mut original = selected(&prior,0,308)?;
+    let target = selected(&prior,1,1416)?;
+    // Only the direct BL to record_batch can change across the relink.
+    let call = std::arm64_encoding::branch(0x755c+4*71,0x39618,true)?;
+    let ok = std::little_endian::store32(&mut original,4*71,call);
+    if !ok || !equal(&adapter,&original) || !equal(&raw,&target) { return None; }
+    Some(raw)
+}
+
+fn value(doc:&[u8], row:usize, i:usize) -> Option<u64> {
+    unsigned(&doc,item(&doc,row,i))
+}
+
+fn label(raw:&[u8], pos:u64) -> Option<Vec<u8>> uses alloc {
+    let offset = pos as usize;
+    if offset > raw.len() || raw.len()-offset < 16 { return None; }
+    let name = std::bytes::copy(&raw[offset..offset+16])?;
+    let n = std::bytes::find(&name,b"\0",0);
+    if n > name.len() { return None; }
+    std::json_string::encode(&name[0..n])
+}
+
+pub fn sections(doc:&[u8], raw:&[u8]) -> Option<Vec<u8>> {
+    if doc.len() == 0 || raw.len() == 0 { return None; }
+    let segments = std::json::field(&doc,0,b"segments");
+    let rows = std::json_value::array_offsets(&doc,std::json::field(&doc,0,b"sections"))?;
+    let mut out = std::byte_writer::writer();
+    std::byte_writer::put(&mut out,b"[");
+    let mut seen = 0usize;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        let size = value(&doc,row,3)? as usize;
+        if value(&doc,row,5)? != 1 || size == 0 { continue; }
+        let offset = value(&doc,row,4)? as usize;
+        if seen >= 14 || offset > raw.len() || size > raw.len()-offset { return None; }
+        let id = value(&doc,row,0)? as usize;
+        let source = item(&doc,segments,id);
+        let group = label(&raw,value(&doc,source,0)?)?;
+        let name = label(&raw,value(&doc,row,1)?)?;
+        let digest = std::sha256::hex(&raw[offset..offset+size]);
+        if seen != 0 { std::byte_writer::put(&mut out,b","); }
+        seen += 1;
+        std::byte_writer::put(&mut out,b"[");
+        std::byte_writer::put(&mut out,&group); std::byte_writer::put(&mut out,b",");
+        std::byte_writer::put(&mut out,&name); std::byte_writer::put(&mut out,b",");
+        std::byte_writer::number(&mut out,value(&doc,row,2)?); std::byte_writer::put(&mut out,b",");
+        std::byte_writer::number(&mut out,size as u64);
+        std::byte_writer::put(&mut out,b",\""); std::byte_writer::put(&mut out,&digest);
+        std::byte_writer::put(&mut out,b"\"]");
+    }
+    if seen != 14 { return None; }
+    std::byte_writer::put(&mut out,b"]");
+    std::byte_writer::finish(out)
+}
+
+pub fn report(code:&[u8], prior:&[u8], storage:&[u8], retry:&[u8], sections:&[u8], frame:u64) -> Option<Vec<u8>> {
+    if code.len() == 0 || frame != 144 || count(&sections,0)? != 14 { return None; }
+    let caller = entry(&code,0,0xcb8)?;
+    let adapter = entry(&code,1,0x755c)?;
+    let batch = kernel(&code,&prior)?;
+    let main = pattern::caller(&caller)?;
+    let mut body:Vec<u8> = vec_new();
+    let c = words(&caller)?;
+    let a = words(&adapter)?;
+    let k = words(&batch)?;
+    add(&mut body,b"caller",&c,false)?;
+    add(&mut body,b"adapter",&a,false)?;
+    add(&mut body,b"kernel",&k,false)?;
+    let all = object(&body)?;
+    let mut data:Vec<u8> = vec_new();
+    add(&mut data,b"storage",&storage,false)?;
+    add(&mut data,b"retry",&retry,false)?;
+    add(&mut data,b"sections",&sections,false)?;
+    let details = object(&data)?;
+    let machine = std::json_members::overlay(&main,&details)?;
+    std::template::render_two(b"[@0@,@1@]",&all,&machine)
+}

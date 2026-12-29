@@ -78,3 +78,51 @@ for edit in '.checksum_and_alignment.visited+=[4120]' '.checksum_and_alignment.v
     jq "$edit" trace >bad
     reject domains image layout core bad "$header"
 done
+
+# Bind the same report to the two frame interpreters' production formats.
+# The SAT files here stand in for independently checked CNF/LRAT pairs.
+jq '{functions}' layout > index
+jq '.entries | map(.+[0,4])' layout > ranges
+echo '[[4108,"00000014"]]' > body
+"$check" layout index ranges body > linked
+"$check" inventory image linked core > linked-sites
+cmp sites linked-sites
+mkdir inputs
+for name in seal_frame write_frame open_frame; do
+    folder=inputs/proof/$name
+    mkdir -p "$folder"
+    "$check" "$name" goal audit > "$folder/CrcLoan.lean"
+    jq -n --rawfile goal goal --slurpfile sites sites --arg name "$name" \
+        '[$goal,7,($sites[0][$name]|map(.[0]))]' > "inputs/$name"
+    printf 'problem' > "$folder/problem.cnf"
+    printf 'refutation' > "$folder/refutation.lrat"
+done
+jq '[{fid:4,start:4116,seen:[0],crc:.checksum_and_alignment.calls,unit:.checksum_and_alignment.claim},
+     {fid:5,start:4124,seen:[0],crc:.rejects_malformed_frames.calls,unit:.rejects_malformed_frames.claim}]' \
+    trace > inputs/fixtures
+jq --arg problem "$(printf problem | digest)" --arg proof "$(printf refutation | digest)" \
+   '(.seal_frame,.write_frame,.open_frame) |= (.cnf=$problem | .lrat=$proof)' trace > observed
+"$check" domains image layout core observed "$header" > oracle
+"$check" linked image linked core inputs "$header" audit > replay
+cmp oracle replay
+head -n 1 replay > record
+"$check" archive record > saved
+"$check" archive record saved > checked
+cmp saved checked
+jq '.target+=4' saved > bad
+reject archive record bad
+cp inputs/seal_frame original
+for edit in '.[2]=[]' '.[2]+=[4100]' '.[0]+=" "' '.[1]=0'; do
+    jq "$edit" original > inputs/seal_frame
+    reject linked image linked core inputs "$header" audit
+done
+mv original inputs/seal_frame
+cp inputs/fixtures original
+for edit in '.[0].start+=4' '.[0].seen=[1]' '.[1].seen=[2]' '.+=[.[0]]'; do
+    jq "$edit" original > inputs/fixtures
+    reject linked image linked core inputs "$header" audit
+done
+mv original inputs/fixtures
+echo >> inputs/proof/open_frame/CrcLoan.lean
+reject linked image linked core inputs "$header" audit
+echo 'Matched linked and independent CRC domain packets and rejected ten changed inputs.'

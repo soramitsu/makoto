@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 
 import dispatch_audit as audit
 import dispatch_c
-from open_operands import dims
+import execution_dimensions as dims
 import integrated_policy
 import operand_proofs as proof
 import terminal_boot

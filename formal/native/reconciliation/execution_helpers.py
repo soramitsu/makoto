@@ -9,12 +9,12 @@ import re
 from tempfile import TemporaryDirectory
 
 import execution_helpers_paths as path
-import execution_helpers_trials as native
-import open_operands as opened
+import operand_proofs as proof
+import execution_dimensions as dims
 import terminal_boot as bank
 
-abi, base, dims = opened.abi, opened.base, opened.dims
-check, read, trace = opened.check, opened.read, base.operand
+abi, base = dims.abi, dims.parent
+check, read, trace = dims.check, dims.read, base.operand
 HERE = Path(__file__).resolve().parent
 REPORT = "fb95ae6a851769363ae340701c954ffc148f21227e7a77e099f52ccdf69d1d6d"
 TAG = {"reg_shift":"regShift","decode_shift":"shift","reg_extend":"regExtend",
@@ -246,7 +246,7 @@ def fixed_width(text,raw):
 
 
 def inputs(packet,arm,root):
-    rows = [r for r in opened.read_open(arm,root) if opened.family(r[6][0]) == "helpers"]
+    rows = [r[:8] for r in dims.open_positions(arm,root) if r[8] == "helpers"]
     check(len(rows) == 372 and len({r[0] for r in rows}) == 236,"wrong helper set")
     _,files = dims.pinned(arm/"compiler/execution-formals",abi.REPORT)
     signatures = json.loads(files["signatures.json"])
@@ -495,15 +495,15 @@ def main():
     files = {k:(HERE/(k+".lean")).read_text() for k in ["ExecutionOperands","ExecutionHelpers"]}
     check(files["ExecutionOperands"].encode() == old["ExecutionOperands.lean"],"changed base proof")
     files["HelperRows"] = table(rows,rules,orders,enum,imm)
-    harness = native.harness(model)
-    expected = native.expected(orders,enum,imm)
+    harness = proof.trial_driver("helpers",model,bank.reset.abi(model))
+    expected = proof.run_checker("reconciliation/operand_trials",["wires"],
+                                 [proof.serialized([orders,enum,imm])])
     if a.archive:
         prior = json.loads(read(a.archive/"report.json",1<<20,REPORT))
         logs,program = prior["logs"],prior["executable"]
         observed = read(a.archive/"observed.bin",1<<20)
     else:
-        observed,program = native.driver.run(a.packet,a.object,a.gmp.resolve(),
-                                              a.clang.resolve(),harness,b"")
+        observed,program = bank.run(a.packet,a.object,a.gmp.resolve(),a.clang.resolve(),harness,b"")
         with TemporaryDirectory() as tmp:
             logs = base.dispatch_audit.replay(files,Path(tmp)/"proof",a.lean_bin.resolve(),1)
     check(expected == observed,"wrong native helper observation")
@@ -516,7 +516,7 @@ def main():
                  "projection.json":canonical([orders,enum,imm])})
     report = dict(model=abi.dec.MODEL,operands=base.REPORT,signatures=abi.REPORT,
                   dimensions=dims.REPORT,bindings=abi.dec.REPORT,features=bank.FEATURES,
-                  object=native.driver.OBJECT,executable=program,runtime=digest(canonical(runtime)),
+                  object=bank.OBJECT,executable=program,runtime=digest(canonical(runtime)),
                   bodies=digest(canonical([sail,c])),counts=counts,
                   decoders=len(decoders),calls=len({(k,i) for k,i,_ in positions}),
                   deterministic=len(fixed),choices=len(choices),positions=len(positions),

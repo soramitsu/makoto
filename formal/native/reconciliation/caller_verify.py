@@ -19,45 +19,7 @@ else:
 HERE = Path(__file__).resolve().parent
 require, expect, verify = arm.require, arm.expect, arm.verify
 base, closure = arm.base, arm.closure_verify
-D = "A64.Deferred."
-PRINTS = {
-    "Instructions": ("Batch", ""),
-    "Decode": ("A64", ""),
-    "Machine": ("A64", ""),
-    "Wrapper": ("Batch", "wrapperGuard validRange.addresses"),
-    "Timed": ("Batch", ""),
-    "ColumnMemory": ("A64.ColumnMemory", "selectedRow indexedTransfer afterWrites afterStore"),
-    "RecordMemory": ("A64.RecordMemory", "inputLoad orderedWriteback acceptedStore acceptedPair finishReadback"),
-    "ByteBatch": ("A64.ColumnMemory", "byteMachine_eq byteMachine_afterWrites byteMachine_wrapper"),
-    "DescriptorMemory": ("A64.DescriptorMemory", "Columns.read prepare outsideFrame readback Descriptors.decode "
-                         "backingAfter stable stackArgument descriptorLoads adapterTransfer locations"),
-    "AdapterExit": ("A64.AdapterExit", "restore adapterReturn"),
-    "AdapterGuard": ("A64.AdapterGuard", "guardResult guardedTransfer guardedReturn"),
-    "AdapterCall": ("A64.AdapterCall", "signedExact relocate endian binding linkedCall inputs singleBit"),
-    "ClosureFrame": ("A64.ClosureFrame", "spBounds stableStep outsideFrame initial observe restore result"),
-    "ClosureCalls": ("A64.ClosureCalls", "ranges linked arguments lowByte checked rejected firstFailure stop"),
-    "ClosureMemory": ("A64.ClosureMemory", "splitStack separation backing Header.keep Header.store launch"),
-}
-SHARED = tuple(PRINTS)
-PRINTS.update({
-    "DeferredRecord": (D + "Record", "stored opening image"),
-    "DeferredView": (D + "View480", "selected Private.prior splitStack launch"),
-    "DeferredKeep": (D + "Keep", "header backing"),
-    "DeferredSlots": (D + "Slots", "outside readback"),
-    "DeferredPath": (D + "Path", "schedule bindings chunksEq counterEq tested"),
-    "DeferredPreserve": (D + "Preserve", "adapter untouched restored returned reached"),
-    "DeferredReturn": (D + "Returning", "returned restored"),
-    "DeferredHandoff": (D + "Handoff", "one"),
-    "DeferredSend": (D + "Send", "advance transfer"),
-    "DeferredSequence": (D + "Sequence", "iterate start"),
-    "DeferredPrefix": (D + "Prefix", "flatten refused"),
-    "DeferredTrace": (D + "Trace", "stopped"),
-    "DeferredVerdict": (D + "Verdict", "verdict iffValid"),
-    "DeferredFailure": (D + "Failure", "firstInvalid"),
-    "DeferredImage": (D + "Image", "endian bound counters outcome iffValid refused firstInvalid Controls.missedRow Controls.widths"),
-})
-
-
+PRINTS = base.module_plan("caller")
 CHECKER = "reconciliation/caller_checks"
 
 
@@ -119,22 +81,7 @@ def generate(root):
 
 
 def report(out, modules, caller, previous):
-    expect("batch modules", sorted(previous["modules"]), sorted(arm.PRINTS))
-    expect("bound caller", caller["image"], previous["machine"]["plan"]["closure"])
-    expect("body digest", previous["machine"]["body_sha256"], arm.BODY)
-    checked = {}
-    for name, source in modules.items():
-        require((out / (name + ".lean")).read_bytes() == source, name + " source differs")
-        checked[name] = {
-            "sha256": {ext: base.mixes.digest(out / (name + "." + ext))
-                       for ext in ("lean", "olean", "log")},
-            "theorems": base.count_verify.checked(name, out, prints=PRINTS),
-        }
-    return {
-        "lean": previous["lean"], "batch_sha256": base.mixes.digest(out / "deferred-report.json"),
-        "manifest_sha256": previous["manifest_sha256"], "core": previous["core"],
-        "caller": caller, "modules": checked,
-    }
+    return base.derivation("caller", out, modules, previous["lean"], prior=previous, caller=caller)
 
 
 def build(root, out, lean_bin, objdump=None):

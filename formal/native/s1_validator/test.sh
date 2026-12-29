@@ -1,0 +1,93 @@
+#!/bin/sh
+# Fixed graph and type rows keep the transport test independent of Lean.
+set -eu
+export LC_ALL=C
+here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+trap 'exit 1' HUP INT TERM
+case $# in
+    0) cp -R "$here/src" "$here/Kamotsu.toml" "$tmp/"
+       "${KAMOTSU:-kamotsu}" --package "$tmp" build >&2
+       bin=$tmp/target/debug/s1_validator ;;
+    1) case "$1" in /*) bin=$1 ;; *) bin=$PWD/$1 ;; esac ;;
+    *) echo 'usage: test.sh [CHECKER]' >&2; exit 2 ;;
+esac
+cd "$tmp"
+refuse() {
+    status=0
+    "$bin" "$@" >partial 2>error || status=$?
+    if [ "$status" != 1 ] || [ -s partial ] || [ ! -s error ]; then
+        echo "expected ordinary refusal for $*" >&2
+        exit 1
+    fi
+}
+mkdir core
+while read -r package count; do
+    echo "$package"
+    jq -cn --arg name "$package" --argjson count "$count" \
+        '{package:$name,fns:[range($count)|{}]}' >"core/$package.json"
+done <"$here/fixture/packages" >names
+gzip -dc "$here/fixture/declarations.gz" >declarations
+cp "$here/fixture/edges" edges
+"$bin" rows core names edges declarations >./rows
+i=0
+while [ "$i" -lt 14 ]; do
+    "$bin" control rows "$i" >"control$i"
+    i=$((i+1))
+done
+shasum -a 256 -c "$here/fixture/reference.sha256"
+refuse control rows 14
+refuse control rows 0 extra
+sed 's/^function mask 5 7 /function mask 5 /' rows >bad
+refuse control bad 0
+grep -q 'unexpected original edge' error
+sed 's/^function mask 7$/function mask 7 5/' rows >bad
+refuse control bad 1
+sed '/^function mask 5 /d' rows >bad
+refuse control bad 0
+sed '1d' edges >bad
+refuse rows core names bad declarations
+sed '2s/5 4/5 7/' edges >bad
+refuse rows core names bad declarations
+grep -q 'repeated or unordered' error
+sed '1s/5 7/5 2/' edges >bad
+refuse rows core names bad declarations
+sed '1s/5 7/20 7/' edges >bad
+refuse rows core names bad declarations
+sed '1s/5 7/5 20/' edges >bad
+refuse rows core names bad declarations
+sed '1s/lemma/other/' declarations >bad
+refuse rows core names edges bad
+sed '2s/spec/lemma/' declarations >bad
+refuse rows core names edges bad
+sed '1d' declarations >bad
+refuse rows core names edges bad
+sed '1s/$/ 2 2/' declarations >bad
+refuse rows core names edges bad
+sed '1s/$/ 1 2/' declarations >bad
+refuse rows core names edges bad
+sed '1s/mask/codec/' core/mask.json >bad
+mv bad core/mask.json
+refuse rows core names edges declarations
+grep -q 'mismatched package name' error
+# Changes to non-Rust source data and optional build scripts count too.
+mkdir sources
+touch sources/Cargo.lock sources/Cargo.toml
+for name in makoto-base makoto-core makoto-validate; do
+    dir=sources/crates/$name
+    mkdir -p "$dir/src/nested"
+    touch "$dir/Cargo.toml" "$dir/src/lib.rs" "$dir/src/nested/table"
+done
+"$bin" sources sources >baseline
+dir=sources/crates/makoto-validate
+echo changed >"$dir/src/nested/table"
+"$bin" sources sources >observed
+if cmp -s baseline observed; then exit 1; fi
+: >"$dir/src/nested/table"
+touch "$dir/build.rs"
+"$bin" sources sources >observed
+if cmp -s baseline observed; then exit 1; fi
+rm sources/Cargo.lock
+refuse sources sources
+echo 'Matched 1,036 declaration rows and 14 ordered edits. Checked malformed graphs and source changes.'

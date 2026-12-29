@@ -4,6 +4,7 @@
 // order and carries each address, byte count, Core flag and code bytes.
 mod calls;
 mod projection;
+mod summary;
 use calls::frontier;
 use projection::prepare;
 use projection::report;
@@ -423,7 +424,7 @@ fn emit(rows: &[usize], paths: &[u8], count: usize) -> bool
     true
 }
 
-fn process(data: &[u8], code: &[u8], linked: bool) -> u8
+fn process(data: &[u8], code: &[u8], linked: bool, details: &[u8], image: &[u8], artifact: &[u8]) -> u8
     uses alloc, io
 {
     let mut t = Table {
@@ -456,7 +457,15 @@ fn process(data: &[u8], code: &[u8], linked: bool) -> u8
     if linked {
         if t.count > 4096 { return 1; }
         match report(&data, &t.names[0..t.count], &rows, &paths) {
-            Some(out) => { print_bytes(&out); return 0; },
+            Some(out) => {
+                if details.len() == 0 { print_bytes(&out); return 0; }
+                let hash = hex(&image);
+                match summary::coverage(&data, &code, &t.names[0..t.count], &t.ids[0..t.count],
+                                        &t.starts[0..t.count], &out, &details, &hash, &artifact) {
+                    Some(value) => { print_bytes(&value); return 0; },
+                    None => { eprint_bytes(b"invalid linked coverage inputs\n"); return 1; },
+                }
+            },
             None => { eprint_bytes(b"invalid linked proof groups\n"); return 1; },
         }
     }
@@ -470,7 +479,9 @@ fn main() -> u8
     let mut mode = [0u8; 16];
     let n = os_arg(1, &mut mode);
     let linked = n == 6 && equal(&mode[0..6], b"linked");
-    if linked {
+    let coverage = n == 8 && equal(&mode[0..8], b"coverage");
+    let suite = n == 5 && equal(&mode[0..5], b"suite");
+    if linked || coverage || suite {
         let raw = input(2);
         let image = input(3);
         // All names in the compact checker use the same JSON spelling,
@@ -479,15 +490,36 @@ fn main() -> u8
             Some(d) => d,
             None => { return 2; },
         };
+        let mut details: Vec<u8> = vec_new();
+        let mut artifact: Vec<u8> = vec_new();
+        if coverage || suite {
+            let raw_details = input(4);
+            details = match sorted_ascii(&raw_details) {
+                Some(d) => d,
+                None => { return 2; },
+            };
+            let flags = std::json::count(&details,field(&details,0,b"flags"));
+            let functions = std::json::count(&doc,field(&doc,0,b"fns"));
+            if flags != functions { return 1; }
+            let mut extra = [0u8;1];
+            let mut next = 5usize;
+            if suite {
+                artifact = input(5);
+                if artifact.len() == 0 { return 2; }
+                next = 6;
+            }
+            let last = os_arg(next,&mut extra);
+            if last != -2 { return 2; }
+        }
         match prepare(&doc, &image) {
-            Some(inputs) => process(&inputs.data, &inputs.code, true),
+            Some(inputs) => process(&inputs.data, &inputs.code, true, &details, &image, &artifact),
             None => { eprint_bytes(b"incomplete native entry table\n"); 1 },
         }
     } else {
         let raw = input(1);
         let code = input(2);
         match compact(&raw) {
-            Some(doc) => process(&doc, &code, false),
+            Some(doc) => process(&doc, &code, false, b"", b"", b""),
             None => 2,
         }
     }

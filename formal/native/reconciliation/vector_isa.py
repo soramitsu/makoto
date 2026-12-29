@@ -26,7 +26,7 @@ else:
     import vector_entry
 
 check, const, lane, resize = spec.check, spec.const, spec.lane, spec.resize
-cross, sail, path_evidence = sl.cross, sl.isa_sail, sl.path_evidence
+cross, path_evidence = sl.cross, sl.path_evidence
 
 
 class Effects(spec.Effects):
@@ -237,7 +237,7 @@ def decode(bodies):
 
 
 SPELLINGS = {
-    **sail.SPELLINGS, 9: "sbcs", 13: "sub", 45: "bic", 47: "orr mov", 55: "orr mov",
+    **cross.spellings(), 9: "sbcs", 13: "sub", 45: "bic", 47: "orr mov", 55: "orr mov",
     69: "b.eq b.hi b.hs b.lo b.ne b.ls", 88: "bsl", 89: "eor", 130: "cmeq", 140: "cmtst",
     146: "cmhi", 665: "ldr", 691: "msub", 763: "uaddlv", 766: "uaddw uaddw2",
     782: "udiv", 844: "umaxv", 1010: "tbz", 1022: "mov umov",
@@ -249,23 +249,17 @@ VSET = {258: ("bsl", 25, 64), 260: ("bsl", 19, 64), 278: ("uaddlv", 5, 16)}
 def encodings(path, effects):
     source = path_evidence.read_regular(path, 3*1024*1024, "invalid Sail file")
     base = path_evidence.read_regular(path.with_name("v8_base.sail"), 8*1024*1024, "invalid base")
-    check(sha256(source).hexdigest() == sail.SHA256 and sha256(base).hexdigest() == BASE_SHA,
+    check(sha256(source).hexdigest() == cross.SAIL_SHA256 and sha256(base).hexdigest() == BASE_SHA,
           "unexpected Arm model")
-    clauses = sail.patterns(source.decode())
     counts, overlaps = Counter(), Counter()
     found = {}
     for name, ops in effects.items():
-        for i, effect in enumerate(ops):
-            word = int.from_bytes(effect.ins.bytes, "little")
-            hits = [c for c in clauses if word & c[0] == c[1]]
-            ids = tuple(r[2] for r in hits)
-            check(ids and 661 not in ids and (len(ids) == 1 or ids in (
-                (83, 770), (83, 84, 772), (485, 487))), "ambiguous Sail instruction")
-            fields = sail.extract(hits[0], word, spellings=SPELLINGS)
+        decoded = cross.sail_decode(source, "vector", ops, SPELLINGS)
+        for i, (effect, (matches, fields)) in enumerate(zip(ops, decoded, strict=True)):
+            ids = tuple(matches)
             tag = ids[0]
-            check(effect.ins.mnemonic in SPELLINGS[tag].split(), "different Sail decode")
             if tag == 205:
-                sail.ext(effect, fields)
+                cross.compare_ext(effect, fields)
             if tag in (88, 763):
                 check(name == "batch" and fields["Q"] == 0, "unexpected destination width")
                 if tag == 763:
@@ -275,7 +269,7 @@ def encodings(path, effects):
             if len(ids) > 1:
                 overlaps[str(ids)] += 1
     check(found == VSET and counts.total() == 1949 and counts[205] == 16, "incomplete Sail checks")
-    return dict(commit=sail.COMMIT, sha256=sail.SHA256, base_sha256=BASE_SHA,
+    return dict(commit=cross.SAIL_COMMIT, sha256=cross.SAIL_SHA256, base_sha256=BASE_SHA,
                 masks=dict(counts), overlaps=dict(overlaps), v_set=found)
 
 

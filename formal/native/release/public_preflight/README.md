@@ -21,6 +21,11 @@ Text fields used by the checker. The fixture checks the symbolic operations,
 branch costs, Core selectors, receipt and theorem envelope. It does not
 run the Core functions or prove the generated proposition.
 
+The prepared-frame observer also uses `mask WORD`, where `WORD` is a file
+containing an unsigned decimal ARM64 instruction. It decodes the logical
+immediate with [the standard library](../../../../std/arm64_encoding.spec.mkt).
+The caller checks the AND or ORR opcode. Reserved encodings are rejected.
+
 ## Replay with the real library
 
 Build the library using [the public example](../../../../examples/norito/native_string/README.md).

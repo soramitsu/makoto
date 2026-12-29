@@ -17,13 +17,12 @@ from tempfile import TemporaryDirectory
 import z3 as z
 
 if __package__:
-    from . import arm, image_integrity as integrity, isa_runtime as rt, isa_sail as sail
+    from . import arm, image_integrity as integrity, isa_runtime as rt
     from . import isa_sleigh as sl, path_evidence, vector_caller as vc
 else:
     import arm
     import image_integrity as integrity
     import isa_runtime as rt
-    import isa_sail as sail
     import isa_sleigh as sl
     import path_evidence
     import vector_caller as vc
@@ -50,20 +49,13 @@ def decode(data):
 
 def encodings(path, regions):
     raw = path_evidence.read_regular(path, 3*1024*1024, "invalid Sail file")
-    check(sha256(raw).hexdigest() == sail.SHA256, "wrong Sail revision")
-    clauses = sail.patterns(raw.decode())
-    names = {**sail.SPELLINGS, 525: "ldadd", 90: "blr"}
+    check(sha256(raw).hexdigest() == rt.cross.SAIL_SHA256, "wrong Sail revision")
+    names = {**rt.cross.spellings(), 525: "ldadd", 90: "blr"}
     counts, overlaps, counter = Counter(), Counter(), Counter()
     for name, ops in regions.items():
-        for op in ops:
-            word = int.from_bytes(op.ins.bytes, "little")
-            hits = [r for r in clauses if word & r[0] == r[1]]
-            ids = tuple(h[2] for h in hits)
-            check(ids and 661 not in ids and (len(ids) == 1 or ids == (83, 84, 772)),
-                  f"ambiguous Sail instruction at {op.ins.address:#x}")
+        for matches, values in rt.cross.sail_decode(raw, "caller", ops, names):
+            ids = tuple(matches)
             tag = ids[0]
-            values = sail.extract(hits[0], word, spellings=names)
-            check(op.ins.mnemonic in names[tag].split(), "Sail family mismatch")
             if tag == 525:
                 check(values == dict(Rt=9, Rn=9, opc=0, Rs=10, R=0, A=0, size=3),
                       "wrong atomic fields")
@@ -76,7 +68,7 @@ def encodings(path, regions):
             counts[tag] += 1
     check(counter == vc.relocated.MASKS and counts[525] == counts[90] == 1 and
           counts.total() == 479, "wrong caller encoding inventory")
-    return dict(commit=sail.COMMIT, sha256=sail.SHA256, clauses=len(clauses),
+    return dict(commit=rt.cross.SAIL_COMMIT, sha256=rt.cross.SAIL_SHA256, clauses=rt.cross.SAIL_CLAUSES,
                 masks={str(k): v for k, v in sorted(counts.items())}, overlaps=dict(overlaps))
 
 

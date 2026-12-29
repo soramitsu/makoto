@@ -147,9 +147,44 @@ fn run(samples: bool) -> Option<()> uses io,env,fs,alloc {
     Some(())
 }
 
+// The digest replay needs Core's initial bytes without making any
+// assumption about the code emitted for the independent constructors.
+fn baselines(core: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let fns = array_offsets(&core,field(&core,0,b"fns"))?;
+    let types = array_offsets(&core,field(&core,0,b"types"))?;
+    let mut out = writer();
+    for k in 0usize..2 {
+        let mut found = false;
+        for i in 0usize..fns.len() {
+            if i >= fns.len() { return None; }
+            let f = fns[i];
+            if family(&core,f) != k { continue; }
+            if found { return None; }
+            found = true;
+            let count = source::tags(&core,f,&types)?;
+            if (k == 0 && count != 1) || (k == 1 && count != 4) { return None; }
+            for tag in 0usize..count {
+                let bytes = source::initial(&core,f,&types,tag)?;
+                if bytes.len() != (if k == 0 { 104usize } else { 216usize }) { return None; }
+                put(&mut out,&bytes);
+            }
+        }
+        if !found { return None; }
+    }
+    finish(out)
+}
+
 fn dispatch() -> Option<()> uses io,env,fs,alloc {
     let mode = std::file_args::path_argument(1)?;
     let mut buf = [0u8;1];
+    if equal(&mode,b"baselines") {
+        let extra = os_arg(3,&mut buf);
+        if extra != -2 { return None; }
+        let core = doc(2)?;
+        let bytes = baselines(&core)?;
+        print_bytes(&bytes);
+        return Some(());
+    }
     if equal(&mode,b"source") {
         let extra = os_arg(3,&mut buf);
         if extra != -2 { return None; }

@@ -450,6 +450,14 @@ fn sweep(
             'level: for i in 0..(1u64 << (level - 1)) {
                 let parts = if level == LAST_RETRY {
                     &flat_cuts(i)[..]
+                } else if short && level == SHORT_DEPTH {
+                    // Shift a quarter cut by 1/32 towards the center
+                    // of the second cell, and reflect in the seventh.
+                    match i % 16 {
+                        2 => &[18][..],
+                        13 => &[14][..],
+                        _ => &[16][..],
+                    }
                 } else {
                     &[16][..]
                 };
@@ -690,14 +698,16 @@ fn subdivide(
     let step = 1u64 << (width - ROOT_DEPTH);
     let max = u64::MAX >> (64 - width);
     // Positions in 512ths of a cell. The second half of each block
-    // reflects the first. Quarter boundaries are already present.
-    // Each block spends 60 ordinary cuts and two optional cuts per
-    // cell, leaving up to 256 optional splits for the widest gaps.
+    // reflects the first. The coarse sweep has already put three
+    // cuts in each cell. Use 58 ordinary and 22 optional landmarks
+    // per block, leaving 160 optional splits across all 16 blocks.
+    // In the third cell, split the gap between 72 and 112 at 92.
+    // In the fourth, keep the 232 cut and its earlier midpoint at 196.
     const ANCHORS: [&[u64]; 4] = [
         &[64, 352, 168, 430, 96, 48, 456, 488],
         &[64, 448, 205, 320, 24, 488, 336, 224, 288],
-        &[72, 192, 410, 336, 112, 476, 224, 352, 16, 46, 240, 488],
-        &[102, 416, 160, 307, 32, 480, 232, 24, 284],
+        &[72, 192, 410, 336, 112, 476, 224, 352, 16, 46, 92, 240, 488],
+        &[102, 416, 160, 307, 32, 480, 232, 196, 24, 284],
     ];
     let mut left = extra.min(512);
     for optional in [false, true] {
@@ -705,7 +715,8 @@ fn subdivide(
         for cell in 0..1u64 << ROOT_DEPTH {
             let lane = cell % 8;
             let parts = ANCHORS[lane.min(7 - lane) as usize];
-            let (base, tail) = parts.split_at(parts.len() - 2);
+            let tail_len = if matches!(lane, 0 | 7) { 2 } else { 3 };
+            let (base, tail) = parts.split_at(parts.len() - tail_len);
             for &p in if optional { tail } else { base } {
                 let part = if lane < 4 { p } else { 512 - p };
                 let x = cell * step + part * (step / 512);
@@ -736,10 +747,21 @@ fn subdivide(
             return Ok(true);
         }
     }
+    // The quarter shift and the extra cut near the edge leave
+    // different spacings. Give the second and fourth cells and
+    // their reflections a slightly wider stopping distance.
+    let needs_split = |lo, span| {
+        let threshold = match lo / step % 8 {
+            1 | 6 => step * 5 / 32,
+            3 | 4 => step * 9 / 64,
+            _ => step / 8,
+        };
+        span > threshold
+    };
     let mut gaps = std::collections::BinaryHeap::new();
     for ab in cuts.windows(2) {
         let [(lo, b), (hi, end)] = [ab[0], ab[1]];
-        if b == end && hi - lo > step / 8 {
+        if b == end && needs_split(lo, hi - lo) {
             gaps.push((hi - lo, lo, b));
         }
     }
@@ -766,7 +788,7 @@ fn subdivide(
                 break 'split;
             }
             for (s, start) in [(x - lo, lo), (span - (x - lo), x)] {
-                if s > step / 8 {
+                if needs_split(start, s) {
                     gaps.push((s, start, b));
                 }
             }
@@ -798,7 +820,7 @@ fn reveal_pair(
     let offsets = if single {
         vec![([1; 8], 2)]
     } else {
-        pair_offsets(depth)
+        pair_offsets(depth, step)
     };
     // On the first retry, spend the final two passes on the gaps
     // around the thirds. Keep rounded thirds in the two outer cells
@@ -861,7 +883,7 @@ fn reveal_pair(
 
 // Use blocks of eight cells so the two ends can be sampled differently
 // while reflecting each lower cut at the other end of the block.
-fn pair_offsets(depth: u32) -> Vec<([u64; 8], u64)> {
+fn pair_offsets(depth: u32, step: u64) -> Vec<([u64; 8], u64)> {
     let fixed = |p, q| ([p; 8], q);
     let cycle = |[a, b, c, d]: [u64; 4], q| ([a, b, c, d, a, b, c, d], q);
     let alternating = |a, b, q| cycle([a, b, a, b], q);
@@ -888,7 +910,10 @@ fn pair_offsets(depth: u32) -> Vec<([u64; 8], u64)> {
             fixed(1, 4),
             fixed(3, 20),
             cycle([5, 4, 4, 3], 64),
-            fixed(3, 16),
+            // In the cell with the 11/25 cut, probe just below
+            // the midpoint. Keep a full step between the two cuts
+            // on 16-bit inputs. The next pass reflects this one.
+            cycle([12, 12, if step == 32 { 30 } else { 31 }, 12], 64),
         ]
     } else if depth == ACTIVE_DEPTH - 1 {
         // Alternate which side of a block reaches half as far from
@@ -959,7 +984,9 @@ fn pair_offsets(depth: u32) -> Vec<([u64; 8], u64)> {
         // supplement the eighths. Stop after filling the coarse gaps.
         parts.truncate(7);
     } else if !first_retry {
-        parts.extend([fixed(2, 7), fixed(5, 7)]);
+        // The quarters are already covered. Alternate the final
+        // split on either side of the midpoint in a single pass.
+        parts.push(alternating(2, 5, 7));
     }
     parts
 }

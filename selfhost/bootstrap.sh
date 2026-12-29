@@ -113,7 +113,7 @@ done
 "$here/transition-test.sh" "$work/makoto-checked"
 sh "$here/strict-dependencies-test.sh" "$work/makoto-package"
 sh "$here/composite-proposals-test.sh" "$work/makoto-checked"
-for suite in quad-view conditional-chain local-byte-row guard-right insert-row qualified; do
+for suite in array-rows quad-view conditional-chain local-byte-row guard-right insert-row qualified; do
     sh "$here/$suite-test.sh" "$work/makoto-seed" "$work/makoto-checked"
 done
 "$here/module-graph-test.sh" "$work/makoto-seed" "$work/makoto-checked"

@@ -36,7 +36,7 @@ def reader(mode, *inputs):
 
 def sections(sail, snapshot, stubs_sha=None):
     decoder = read_regular(sail, 3 << 20, "bad Sail decoder")
-    check(sha256(decoder).hexdigest() == sail_correspondence.isa_sail.SHA256,
+    check(sha256(decoder).hexdigest() == sail_correspondence.SAIL_SHA256,
           "different Sail decoder")
     base = read_regular(sail.with_name("v8_base.sail"), 2 << 20, "bad Sail base")
     prelude = read_regular(sail.with_name("prelude.sail"), 1 << 20, "bad Sail prelude")

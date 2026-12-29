@@ -1,5 +1,12 @@
 // Keep the decoder's outer predicate separate from the operand program.
 // All offsets refer to compact JSON in the corresponding pinned file.
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_pool::size;
+use std::byte_writer::put_json;
+use std::json_object::Index;
 use std::byte_writer::Writer;
 use std::byte_writer::writer;
 use std::byte_writer::put;
@@ -60,14 +67,14 @@ fn rows(i: usize) -> Option<Rows> uses env, fs, alloc {
     Some(Rows { data: data, starts: starts })
 }
 
-fn check_forms(forms: &Rows) -> Option<()> {
-    if forms.starts.len() <= 22 { return None; }
+fn check_forms(forms: &Rows, marker: &[u8], target: usize) -> Option<()> {
+    if forms.starts.len() <= target { return None; }
     for i in 0usize..forms.starts.len() {
         if i >= forms.starts.len() { return None; }
         let a = forms.starts[i];
         let b = end(&forms.data, a);
         if a >= b || b > forms.data.len() { return None; }
-        if (find(&forms.data[a..b], b"in_it", 0) < b-a) != (i == 22) { return None; }
+        if (find(&forms.data[a..b], &marker, 0) < b-a) != (i == target) { return None; }
     }
     Some(())
 }
@@ -271,12 +278,261 @@ fn render(out: &mut Output, template: &[u8]) -> Option<Vec<u8>> uses alloc {
     finish(text)
 }
 
+// The two helper interfaces cover disjoint subsets of the write
+// arguments. The pool keys are complete compact [decoder,call,slot]
+// records, including all three coordinates.
+fn coordinates(doc: &[u8], pos: usize, size: usize) -> Option<Vec<u8>> uses alloc {
+    if count(&doc,pos)? != size || size < 3 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..3usize {
+        if i > 0 { put(&mut out,b","); }
+        put_json(&mut out,&doc,item(&doc,pos,i))?;
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn positions(doc: &[u8], expected: usize) -> Option<Pool> uses alloc {
+    let rows = array_offsets(&doc,0)?;
+    let mut keys = pool();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let key = coordinates(&doc,rows[i],3)?;
+        intern(&mut keys,&key)?;
+    }
+    if size(&keys) != expected { return None; }
+    Some(keys)
+}
+
+fn contains(keys: &Pool, key: &[u8]) -> bool {
+    match locate(&keys,&key) { Some(_) => true, None => false, }
+}
+
+fn local_uses(doc: &[u8], expected_doc: &[u8]) -> Option<()> uses alloc {
+    let locals = array_offsets(&doc,0)?;
+    let mut actual = writer();
+    let mut n = 0usize;
+    put(&mut actual,b"[");
+    for i in 0usize..locals.len() {
+        if i >= locals.len() { return None; }
+        let key = coordinates(&doc,locals[i],6)?;
+        let helpers = item(&doc,locals[i],5);
+        if count(&doc,helpers)? == 0 { continue; }
+        if !std::json::is_value(&doc,helpers,b"[\"ConditionPassed\"]") || n >= 46 { return None; }
+        if n > 0 { put(&mut actual,b","); }
+        n += 1;
+        put(&mut actual,&key);
+    }
+    if n != 46 { return None; }
+    put(&mut actual,b"]");
+    let reads = finish(actual)?;
+    let expected = std::json_value::encoded(&expected_doc,field(&expected_doc,0,b"locals"))?;
+    if !std::json_array::same_multiset(&reads,&expected)? { return None; }
+    Some(())
+}
+
+struct Replies {
+    carry: Pool,
+    table: Pool,
+}
+
+fn write_uses(doc: &[u8], expected_doc: &[u8], calls: &[u8], keys: &Index, programs: &Rows,
+              replies: &Replies) -> Option<()> uses alloc
+{
+    let rows = array_offsets(&doc,0)?;
+    let expected = array_offsets(&expected_doc,field(&expected_doc,0,b"bindings"))?;
+    if expected.len() != 811 { return None; }
+    let mut n = 0usize;
+    let mut seen = pool();
+    for r in 0usize..rows.len() {
+        if r >= rows.len() { return None; }
+        let pos = rows[r];
+        let key = coordinates(&doc,pos,8)?;
+        let name = string(&doc,item(&doc,pos,0))?;
+        let i = unsigned(&doc,item(&doc,pos,1))?;
+        let j = unsigned(&doc,item(&doc,pos,2))?;
+        let trace = unsigned(&doc,item(&doc,pos,5))?;
+        let list = get(&keys,&name)?;
+        let id = unsigned(&calls,item(&calls,list,i as usize))? as usize;
+        if id >= programs.starts.len() { return None; }
+        let atoms = item(&programs.data,programs.starts[id],1);
+        let atom = string(&programs.data,item(&programs.data,atoms,j as usize))?;
+        let spelling = std::decimal::digits(trace)?;
+        if atom.len() < 2 || atom[0] != 119 || !equal(&atom[1..atom.len()],&spelling) { return None; }
+        let helpers = array_offsets(&doc,item(&doc,pos,6))?;
+        let mut gated = false;
+        let mut needed = false;
+        let mut carry = false;
+        for h in 0usize..helpers.len() {
+            if h >= helpers.len() { return None; }
+            let helper = string(&doc,helpers[h])?;
+            if equal(&helper,b"ConditionPassed") { gated = true; }
+            else {
+                needed = true;
+                if equal(&helper,b"carry") { carry = true; }
+            }
+        }
+        if needed {
+            if carry != contains(&replies.carry,&key) || carry == contains(&replies.table,&key) {
+                return None;
+            }
+            intern(&mut seen,&key)?;
+        }
+        if gated {
+            if n >= expected.len() || !std::json::is_value(&expected_doc,expected[n],&key) { return None; }
+            n += 1;
+        }
+    }
+    // The checks above establish one and only one interface per need.
+    // Equal cardinality then accounts for both interfaces in full.
+    if n != expected.len() || size(&seen) != 584 { return None; }
+    Some(())
+}
+
+struct Entries {
+    rows: Writer,
+    counts: [usize;6],
+    n: usize,
+    vectors: usize,
+    gated: usize,
+}
+
+fn kind(out: &mut Writer, category: usize) uses alloc {
+    if category == 0 { put(&mut out,b"\"carry\""); }
+    else if category == 1 { put(&mut out,b"\"table\""); }
+    else { put(&mut out,b"\"vector\""); }
+}
+
+fn boolean_text(out: &mut Writer, flag: bool) uses alloc {
+    if flag { put(&mut out,b"true"); } else { put(&mut out,b"false"); }
+}
+
+fn collect_call(out: &mut Entries, programs: &Rows, replies: &Replies, decoder: &[u8],
+                i: usize, id: usize, gate: bool) -> Option<()> uses alloc
+{
+    if id >= programs.starts.len() { return None; }
+    let start = programs.starts[id];
+    if count(&programs.data,start)? != 2 { return None; }
+    let formulas = array_offsets(&programs.data,item(&programs.data,start,1))?;
+    if gate {
+        if out.gated >= 1078 { return None; }
+        out.gated += 1;
+    }
+    for j in 0usize..formulas.len() {
+        if j >= formulas.len() { return None; }
+        let mut position = writer();
+        label(&mut position,&decoder,i);
+        number(&mut position,j as u64);
+        put(&mut position,b"]");
+        let key = finish(position)?;
+        let mut category = 0usize;
+        if std::json::is_value(&programs.data,formulas[j],b"\"s109\"") {
+            if out.vectors >= 5 { return None; }
+            out.vectors += 1;
+            category = 2;
+        } else if contains(&replies.table,&key) {
+            category = 1;
+        } else if !contains(&replies.carry,&key) { continue; }
+        if out.n >= 589 || category > 2 { return None; }
+        let slot = category*2 + (if gate { 1usize } else { 0usize });
+        if slot >= 6 || out.counts[slot] >= 589 { return None; }
+        out.counts[slot] += 1;
+        if out.n != 0 { put(&mut out.rows,b","); }
+        out.n += 1;
+        label(&mut out.rows,&decoder,i);
+        number(&mut out.rows,j as u64);
+        put(&mut out.rows,b",");
+        number(&mut out.rows,id as u64);
+        put(&mut out.rows,b",");
+        put_json(&mut out.rows,&programs.data,formulas[j])?;
+        put(&mut out.rows,b",");
+        kind(&mut out.rows,category);
+        put(&mut out.rows,b",");
+        boolean_text(&mut out.rows,gate);
+        put(&mut out.rows,b"]");
+    }
+    Some(())
+}
+
+fn entries(order: &[u8], programs: &Rows, gates: &[u8], sites: &[u8], replies: &Replies)
+    -> Option<Vec<u8>> uses alloc
+{
+    let keys = index(&order,0)?;
+    let expected = index(&sites,0)?;
+    let flags = index(&gates,0)?;
+    if keys.keys.len() != expected.keys.len() { return None; }
+    let mut out = Entries { rows: writer(), counts: [0,0,0,0,0,0], n: 0, vectors: 0, gated: 0 };
+    put(&mut out.rows,b"[[");
+    let mut at = 1usize;
+    let mut matched = 0usize;
+    for k in 0usize..keys.keys.len() {
+        let m = member(&order,at)?;
+        let name = string(&order,m.key)?;
+        get(&expected,&name)?;
+        let gate = match get(&flags,&name) { Some(_) => true, None => false };
+        if gate {
+            if matched >= flags.keys.len() { return None; }
+            matched += 1;
+        }
+        let decoder = std::json_value::encoded(&order,m.key)?;
+        let ids = array_offsets(&order,m.value)?;
+        for i in 0usize..ids.len() {
+            if i >= ids.len() { return None; }
+            let id = unsigned(&order,ids[i])?;
+            collect_call(&mut out,&programs,&replies,&decoder,i,id as usize,gate)?;
+        }
+        at = m.next;
+    }
+    if matched != flags.keys.len() || out.vectors != 5 || out.n != 589 || out.gated != 1078 {
+        return None;
+    }
+    put(&mut out.rows,b"],[");
+    let mut first = true;
+    for i in 0usize..6usize {
+        if out.counts[i] == 0 { continue; }
+        if !first { put(&mut out.rows,b","); }
+        first = false;
+        put(&mut out.rows,b"[");
+        kind(&mut out.rows,i/2);
+        put(&mut out.rows,b",");
+        boolean_text(&mut out.rows,i%2 == 1);
+        put(&mut out.rows,b",");
+        number(&mut out.rows,out.counts[i] as u64);
+        put(&mut out.rows,b"]");
+    }
+    put(&mut out.rows,b"]]\n");
+    take(&mut out.rows)
+}
+
+fn entry_coverage() -> Option<Vec<u8>> uses env, fs, alloc {
+    let calls = input(2)?;
+    let programs = rows(3)?;
+    let gates = input(4)?;
+    let forms = rows(5)?;
+    check_forms(&forms,b"simd_imm",109)?;
+    let sites = input(6)?;
+    let uses_doc = input(7)?;
+    let bindings = input(8)?;
+    let locals = input(9)?;
+    let carry = input(10)?;
+    let table = input(11)?;
+    let replies = Replies { carry: positions(&carry,34)?, table: positions(&table,550)? };
+    let keys = index(&calls,0)?;
+    local_uses(&locals,&uses_doc)?;
+    write_uses(&bindings,&uses_doc,&calls,&keys,&programs,&replies)?;
+    entries(&calls,&programs,&gates,&sites,&replies)
+}
+
 fn run() -> Option<Vec<u8>> uses env, fs, alloc {
+    let mut mode = [0u8;8];
+    let n = os_arg(1,&mut mode);
+    if n == 7 && equal(&mode[0..7],b"--entry") { return entry_coverage(); }
     let order = input(1)?;
     let t = Tables { programs: rows(2)?, locations: rows(3)?, traces: rows(4)? };
     let gates = input(5)?;
     let forms = rows(6)?;
-    let ok = check_forms(&forms)?;
+    let ok = check_forms(&forms,b"in_it",22)?;
     let sites = input(7)?;
     let template = read_argument(8, 1024*1024)?;
     let mut out = collect(&t, &order, &sites, &gates)?;

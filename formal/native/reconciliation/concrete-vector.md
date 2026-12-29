@@ -18,9 +18,11 @@ are identical in both models.
 Run from the repository root with a Kamotsu built from this checkout.
 The [trial generator](simd_trials/src/main.mkt) emits the setup instructions,
 exception states, all 111 words of each snapshot and the observer sources.
-The [adapter](concrete_vector_cases.py) passes raw register values and
-answers from the independent arithmetic oracles. The standalone test
-checks the four initial frames and both trap paths without a Sail build.
+The [driver](concrete_vector.py) supplies the authenticated selector
+table, captured registers and independent extension results. The
+[standalone test](simd_trials/test.sh) checks four initial frames,
+96 legal conversion forms, 12 reserved encodings, both trap paths
+and the first and last pages of each binary16 sweep without a Sail build.
 
 ```sh
 d=formal/native/reconciliation
@@ -118,8 +120,9 @@ the saved syndrome, PC and status at EL3.
 
 ## Conversion loops
 
-[The integer reference](concrete_vector_convert.py) evaluates signed
-and unsigned lanes and combines the FPSR flags. The first family has
+[The lane evaluator](simd_trials/src/lanes.mkt) uses
+[integer arithmetic](../../../std/binary_conversion.mkt) to convert each
+signed or unsigned lane and combine the FPSR flags. The first family has
 32 decoder call sites. The two adjacent families add 16.
 
 | Handler suffix | Call sites | Legal forms | Invalid forms |

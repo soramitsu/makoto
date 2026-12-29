@@ -1,2 +1,1006 @@
+mod digest;
+mod fixtures;
 mod machine;
-fn main() {}
+use std::json::field;
+use std::json::is_value;
+use std::json::item;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_matrix::unsigned_row;
+use std::bytes::equal;
+use std::file_args::read_argument;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::byte_writer::integer;
+use std::byte_writer::put;
+fn zero_import(link: &[u8]) -> Option<u64> uses alloc {
+    let entries = array_offsets(&link,field(&link,0,b"imports"))?;
+    let mut found = false;
+    let mut addr = 0u64;
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let p = entries[i];
+        if is_value(&link,item(&link,p,1),b"\"_bzero\"") {
+            if found { return None; }
+            addr = unsigned(&link,item(&link,p,0))?;
+            found = true;
+        }
+    }
+    if !found { return None; }
+    Some(addr)
+}
+
+fn locate(image: &[u8], index: &[u8], link: &[u8]) -> Option<machine::Image> uses alloc {
+    let libs = array_offsets(&index,field(&index,0,b"dylibs"))?;
+    if libs.len() == 0 { return None; }
+    let lib = unsigned_row(&index,libs[0],2)?;
+    if lib.len() != 2 { return None; }
+    let a = lib[0] as usize;
+    let b = lib[1] as usize;
+    if b > image.len() || a > b || !equal(&image[a..b],b"/usr/lib/libSystem.B.dylib") { return None; }
+    let segs = array_offsets(&index,field(&index,0,b"segments"))?;
+    let mut view = machine::Image { bzero: zero_import(&link)?, base: 0, pos: 0, size: 0, guard: 0 };
+    for i in 0usize..segs.len() {
+        if i >= segs.len() { return None; }
+        let seg = unsigned_row(&index,segs[i],7)?;
+        if seg.len() != 7 { return None; }
+        let name = seg[0] as usize;
+        if name > image.len() || image.len()-name < 16 { return None; }
+        if !equal(&image[name..name+7],b"__TEXT\0") { continue; }
+        if view.size != 0 || seg[4] == 0 || seg[4] > seg[2] || seg[5] != 5 || seg[6] != 5 { return None; }
+        view.base = seg[1];
+        view.pos = seg[3] as usize;
+        view.size = seg[4] as usize;
+    }
+    let fixups = array_offsets(&index,field(&index,0,b"patches"))?;
+    let mut found = false;
+    for i in 0usize..fixups.len() {
+        if i >= fixups.len() { return None; }
+        let at = fixups[i];
+        let cells = array_offsets(&index,at)?;
+        if cells.len() == 1 { continue; }
+        let patch = unsigned_row(&index,at,5)?;
+        if patch.len() != 5 { return None; }
+        let lo = patch[1] as usize;
+        let hi = patch[2] as usize;
+        if hi > image.len() || lo > hi { return None; }
+        if !equal(&image[lo..hi],b"___stack_chk_guard") { continue; }
+        if found || patch[3] != 1 || patch[4] != 0 { return None; }
+        found = true;
+        view.guard = patch[0];
+    }
+    if !found || view.size == 0 || view.pos > image.len() || view.size > image.len()-view.pos { return None; }
+    Some(view)
+}
+
+fn doc(index: usize) -> Option<Vec<u8>> uses env,fs,alloc {
+    let raw = read_argument(index,67108864)?;
+    std::json_order::sorted_ascii(&raw)
+}
+
+// Keep execution order for the progress witness and sort the guard's
+// union of dynamic write ranges by instruction, kind, region and span.
+
+struct Events { rows: [[u64;5];512], count: usize }
+
+fn order(a: &[u64;5], b: &[u64;6]) -> i32 {
+    for k in 0usize..5 {
+        if a[k] < b[k] { return -1; }
+        if a[k] > b[k] { return 1; }
+    }
+    0
+}
+
+fn include(events: &mut Events, row: &[u64;6]) -> Option<()> {
+    let n = events.count;
+    if n > 512 { return None; }
+    let mut i = n;
+    for j in 0usize..n {
+        if j >= 512 { return None; }
+        let cmp = order(&events.rows[j],&row);
+        if cmp == 0 { return Some(()); }
+        if cmp > 0 { i = j; break; }
+    }
+    if n >= 512 || i > n { return None; }
+    for j in i..n {
+        if j >= n || n >= 512 || j < i { return None; }
+        let k = n-(j-i);
+        if k == 0 || k >= 512 { return None; }
+        events.rows[k] = events.rows[k-1];
+    }
+    events.rows[i] = [row[0],row[1],row[2],row[3],row[4]];
+    events.count = n+1;
+    Some(())
+}
+
+fn event_list(out: &mut Writer, events: &Events, digest: bool) -> Option<()> uses alloc {
+    put(&mut out,b"[");
+    for i in 0usize..events.count {
+        if i >= 512 { return None; }
+        let r = events.rows[i];
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        number(&mut out,r[0]);
+        if digest && r[1] == 0 { put(&mut out,b",\"finalizer\""); }
+        else if digest && r[1] == 1 { put(&mut out,b",\"finalizer private stack only\""); }
+        else if digest && r[1] == 3 { put(&mut out,b",\"indexed stream byte\""); }
+        else if digest && r[1] == 4 { put(&mut out,b",\"stream compressor\""); }
+        else if r[1] == 0 { put(&mut out,b",\"bzero\""); }
+        else if r[1] == 1 { put(&mut out,b",\"compress\""); }
+        else if r[1] == 2 { put(&mut out,b",\"store\""); }
+        else { return None; }
+        if r[3] > 4096 { return None; }
+        if r[2] == 1 {
+            put(&mut out,b",\"stack\",");
+            integer(&mut out,(r[3] as i64)-4096);
+        } else if r[2] == 3 {
+            put(&mut out,b",\"out\",");
+            number(&mut out,r[3]);
+        } else { return None; }
+        put(&mut out,b",");
+        number(&mut out,r[4]);
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn trace(out: &mut Writer, obs: &machine::Observation) -> Option<()> uses alloc {
+    put(&mut out,b"[[");
+    for i in 0usize..obs.steps {
+        if i >= 1200 { return None; }
+        if i != 0 { put(&mut out,b","); }
+        number(&mut out,obs.instructions[i] as u64);
+    }
+    put(&mut out,b"],");
+    number(&mut out,obs.compressed as u64);
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn zeros(out: &mut Writer, obs: &machine::Observation, tag: usize, valid: bool, residue: usize) -> Option<()> uses alloc {
+    put(&mut out,b"[");
+    number(&mut out,tag as u64);
+    if valid { put(&mut out,b",true,"); } else { put(&mut out,b",false,"); }
+    number(&mut out,residue as u64);
+    put(&mut out,b",[");
+    let mut any = false;
+    for i in 0usize..obs.count {
+        if i >= 256 { return None; }
+        let r = obs.events[i];
+        if r[1] != 0 { continue; }
+        if r[2] != 1 || r[5] > 4096 || r[3] < r[5] { return None; }
+        if any { put(&mut out,b","); }
+        any = true;
+        put(&mut out,b"[");
+        number(&mut out,r[0]);
+        put(&mut out,b",");
+        number(&mut out,4096-r[5]);
+        put(&mut out,b",");
+        number(&mut out,r[3]-r[5]);
+        put(&mut out,b",");
+        number(&mut out,r[4]);
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]]");
+    Some(())
+}
+
+fn overlap(out: &mut Writer, obs: &machine::Observation) -> Option<()> uses alloc {
+    if !obs.overlap || obs.count == 0 || obs.count > 256 || obs.slot > 4088 { return None; }
+    let r = obs.events[obs.count-1];
+    if r[1] != 0 || r[2] != 1 || r[3] > 4096 || r[4] > 4096 { return None; }
+    put(&mut out,b"bzero at 0x");
+    let mut bytes = [0u8;8];
+    let ok = std::little_endian::store64(&mut bytes,0,r[0]);
+    if !ok { return None; }
+    std::byte_writer::hex_integer(&mut out,&bytes,true);
+    put(&mut out,b": [");
+    integer(&mut out,(r[3] as i64)-4096);
+    put(&mut out,b",");
+    integer(&mut out,(r[3] as i64)+(r[4] as i64)-4096);
+    put(&mut out,b") intersects guard [");
+    integer(&mut out,(obs.slot as i64)-4096);
+    put(&mut out,b",");
+    integer(&mut out,(obs.slot as i64)-4088);
+    put(&mut out,b")");
+    Some(())
+}
+
+fn collect(events: &mut Events, failed: &mut Events, obs: &machine::Observation, valid: bool) -> Option<()> {
+    for i in 0usize..obs.count {
+        if i >= 256 { return None; }
+        let row = obs.events[i];
+        include(&mut events,&row)?;
+        if !valid { include(&mut failed,&row)?; }
+    }
+    Some(())
+}
+
+// 0 is the complete comparison, 1 the path list, 2 the padding calls,
+// 3 the live guard writes and 4 the changed zeroing span.
+fn cases(out: &mut Writer, image: &[u8], view: &machine::Image, code: &[u8], e: &machine::Entry,
+         mode: usize, g: &machine::Guard) -> Option<usize> uses alloc,io {
+    if (e.width != 64 && e.width != 128) || code.len() < 8 || code.len() > 1024 || code.len()%4 != 0 { return None; }
+    if mode == 4 {
+        if e.width < 9 { return None; }
+        let obs = machine::final_case(&image,&view,&code,&e,0,e.width-9,true,&g)?;
+        overlap(&mut out,&obs)?;
+        return Some(0);
+    }
+    let tags = if e.width == 128 { 4usize } else { 1usize };
+    if mode == 3 { put(&mut out,b"{\"cases\":["); }
+    else if mode != 0 { put(&mut out,b"["); }
+    let mut seen = [false;256];
+    let mut first = true;
+    for tag in 0usize..tags {
+        let mut events = Events { rows: [[0u64;5];512], count: 0 };
+        let mut failed = Events { rows: [[0u64;5];512], count: 0 };
+        for pass in 0usize..2 {
+            let valid = pass != 0;
+            if !valid && e.width == 64 { continue; }
+            let attempts = if valid || mode == 3 { e.width } else { 1usize };
+            for residue in 0usize..attempts {
+                let obs = machine::final_case(&image,&view,&code,&e,tag,residue,valid,&g)?;
+                if obs.overlap { return None; }
+                for i in 0usize..obs.steps {
+                    if i >= 1200 { return None; }
+                    let j = obs.instructions[i];
+                    if j >= 256 { return None; }
+                    seen[j] = true;
+                }
+                if mode == 0 && valid {
+                    if !first { put(&mut out,b", "); }
+                    first = false;
+                    number(&mut out,obs.observed as u64);
+                }
+                if mode == 3 { collect(&mut events,&mut failed,&obs,valid)?; }
+                if mode == 1 || mode == 2 {
+                    if !first { put(&mut out,b","); }
+                    first = false;
+                    if mode == 1 { trace(&mut out,&obs)?; }
+                    else { zeros(&mut out,&obs,tag,valid,residue)?; }
+                }
+            }
+        }
+        if mode == 3 {
+            if tag != 0 { put(&mut out,b","); }
+            put(&mut out,b"{\"events\":");
+            event_list(&mut out,&events,false)?;
+            put(&mut out,b",\"failed\":");
+            event_list(&mut out,&failed,false)?;
+            put(&mut out,b",\"tag\":");
+            number(&mut out,tag as u64);
+            put(&mut out,b"}");
+        }
+    }
+    if mode == 3 { put(&mut out,b"],\"seen\":["); }
+    let mut total = 0usize;
+    for i in 0usize..256 {
+        if i >= 256 || total >= 256 { return None; }
+        if seen[i] {
+            if mode == 3 {
+                if total != 0 { put(&mut out,b","); }
+                number(&mut out,i as u64);
+            }
+            total = total+1;
+        }
+    }
+    if mode == 3 { put(&mut out,b"]}"); }
+    else if mode != 0 { put(&mut out,b"]"); }
+    if mode == 0 && (total >= 256 || total+1 != code.len()/4) { return None; }
+    Some(total)
+}
+
+fn guard(d: &[u8], enabled: bool) -> Option<machine::Guard> {
+    if !enabled { return Some(machine::Guard { enabled: false, slot: 0, save: 0, check: 0 }); }
+    let site = field(&d,0,b"site");
+    let save = unsigned(&d,field(&d,site,b"save"))?;
+    let check = unsigned(&d,field(&d,site,b"checkAt"))?;
+    let rev = std::json_value::boolean(&d,field(&d,site,b"reversed_loads"))?;
+    let fp = std::json_value::signed(&d,field(&d,site,b"fp_offset"))?;
+    let depth = unsigned(&d,field(&d,site,b"frameDepth"))?;
+    if save > u64::MAX-12 || check > u64::MAX-12 || fp < -4096 || fp > 4096 || depth > 4096 { return None; }
+    let pos = 4096+fp-(depth as i64);
+    if pos < 0 || pos > 4088 { return None; }
+    let reload = if rev { check+12 } else { check };
+    Some(machine::Guard { enabled: true, slot: pos as usize, save: save+12, check: reload })
+}
+
+fn observe(mode: usize) -> Option<()> uses io,alloc,env,fs {
+    let mut buf = [0u8;1];
+    let extra = os_arg(7,&mut buf);
+    if extra != -2 { return None; }
+    let image = read_argument(2,67108864)?;
+    let idx = doc(3)?;
+    let link = doc(4)?;
+    let view = locate(&image,&idx,&link)?;
+    let d = doc(5)?;
+    let code = read_argument(6,1024)?;
+    let start = unsigned(&d,field(&d,0,b"start"))?;
+    let compressor = unsigned(&d,field(&d,0,b"compress"))?;
+    let width = unsigned(&d,field(&d,0,b"width"))? as usize;
+    let e = machine::Entry { pc: start, compressor: compressor, width: width, zero_only: mode == 2 };
+    let g = guard(&d,mode == 3 || mode == 4)?;
+    let mut out = writer();
+    let covered = cases(&mut out,&image,&view,&code,&e,mode,&g)?;
+    if covered == 0 && mode != 4 { return None; }
+    let bytes = finish(out)?;
+    print_bytes(&bytes);
+    Some(())
+}
+
+
+// Slots 0,1 are the two finalizers, 2,3 their respective compressors.
+fn final_role(d: &[u8], f: usize) -> usize {
+    let name = field(&d,f,b"name");
+    let owner = field(&d,name,b"module");
+    let wide = is_value(&d,owner,b"\"sha512\"");
+    if !wide && !is_value(&d,owner,b"\"sha2\"") { return 4; }
+    let label = field(&d,name,b"name");
+    if is_value(&d,label,b"\"finalize\"") { return if wide { 1 } else { 0 }; }
+    if is_value(&d,label,b"\"compress\"") { return if wide { 3 } else { 2 }; }
+    4
+}
+
+fn final_ids(d: &[u8], fns: &[usize]) -> Option<[usize;4]> {
+    let mut ids = [fns.len();4];
+    for i in 0usize..fns.len() {
+        if i >= fns.len() { return None; }
+        let k = final_role(&d,fns[i]);
+        if k >= 4 { continue; }
+        if ids[k] != fns.len() { return None; }
+        ids[k] = i;
+    }
+    for k in 0usize..4 {
+        if k >= 4 || ids[k] >= fns.len() { return None; }
+    }
+    Some(ids)
+}
+
+fn final_fragment() -> Option<()> uses io,fs,alloc,env {
+    let mut buf = [0u8;1];
+    let extra = os_arg(3,&mut buf);
+    if extra != -2 { return None; }
+    let d = doc(2)?;
+    let fns = array_offsets(&d,field(&d,0,b"fns"))?;
+    let ids = final_ids(&d,&fns)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    let mut any = false;
+    for i in 0usize..fns.len() {
+        if i != ids[0] && i != ids[1] { continue; }
+        if i >= fns.len() { return None; }
+        if any { put(&mut out,b","); }
+        std::byte_writer::put_json(&mut out,&d,fns[i])?;
+        any = true;
+    }
+    put(&mut out,b"]");
+    let raw = finish(out)?;
+    print_bytes(&raw);
+    Some(())
+}
+
+fn entry(ranges: &[u8], ids: &[usize], fid: usize, limit: usize) -> Option<[u64;3]> uses alloc {
+    let mut row = [0u64;3];
+    for i in 0usize..ids.len() {
+        if i >= ids.len() { return None; }
+        let r = unsigned_row(&ranges,ids[i],4)?;
+        if r.len() != 4 { return None; }
+        if r[0] != fid as u64 { continue; }
+        if row[2] != 0 || r[3] == 0 || r[2] > limit as u64 || r[3] > (limit as u64)-r[2] { return None; }
+        row = [r[1],r[2],r[3]];
+    }
+    if row[2] == 0 { return None; }
+    Some(row)
+}
+
+fn final_report(out: &mut Writer, wide: bool, seen: usize, count: usize) uses alloc {
+    put(&mut out,b"{\"name\": \"");
+    if wide { put(&mut out,b"sha512"); } else { put(&mut out,b"sha2"); }
+    put(&mut out,b"::finalize\", \"reachable_words\": ");
+    number(&mut out,seen as u64);
+    put(&mut out,b", \"residue_and_algorithm_cases\": ");
+    number(&mut out,count as u64);
+    put(&mut out,b", \"requires_entries\": [\"");
+    if wide { put(&mut out,b"sha512"); } else { put(&mut out,b"sha2"); }
+    put(&mut out,b"::compress\"], \"domain\": \"arbitrary valid SHA context and disjoint output; includes wrong output widths\"}");
+}
+
+fn final_compare() -> Option<()> uses io,fs,alloc,env {
+    let mut buf = [0u8;1];
+    let extra = os_arg(8,&mut buf);
+    if extra != -2 { return None; }
+    let image = read_argument(2,67108864)?;
+    let idx = doc(3)?;
+    let link = doc(4)?;
+    let view = locate(&image,&idx,&link)?;
+    let d = doc(5)?;
+    let ranges = doc(6)?;
+    let digest = read_argument(7,128)?;
+    if !equal(&digest,b"5a9a9efb7c13e78bdb74e68285f4d85023bc480040aed4ec726c0310aa9a1fba") {
+        eprint_bytes(b"review source finalizer and padding\n");
+        return None;
+    }
+    let fns = array_offsets(&d,field(&d,0,b"fns"))?;
+    let ids = final_ids(&d,&fns)?;
+    let rows = array_offsets(&ranges,0)?;
+    let g = guard(b"",false)?;
+    let mut report = writer();
+    let mut lean = writer();
+    put(&mut report,b"[");
+    put(&mut lean,b"import Std\nset_option maxRecDepth 3000\n");
+    let mut any = false;
+    for i in 0usize..fns.len() {
+        if i != ids[0] && i != ids[1] { continue; }
+        let wide = i == ids[1];
+        let callee = if wide { ids[3] } else { ids[2] };
+        let target = entry(&ranges,&rows,callee,image.len())?;
+        let row = entry(&ranges,&rows,i,image.len())?;
+        let start = row[1] as usize;
+        let len = row[2] as usize;
+        if start > image.len() || len > image.len()-start { return None; }
+        let e = machine::Entry { pc: row[0], compressor: target[0], zero_only: false, width: if wide { 128 } else { 64 } };
+        put(&mut lean,b"theorem finalize");
+        number(&mut lean,i as u64);
+        put(&mut lean,b" (effects : Nat → List Bool) : ([");
+        let observed = cases(&mut lean,&image,&view,&image[start..start+len],&e,0,&g)?;
+        put(&mut lean,b"] : List Nat).map effects = ([");
+        let count = if wide { 512usize } else { 64usize };
+        for j in 0usize..count {
+            if j != 0 { put(&mut lean,b", "); }
+            number(&mut lean,j as u64);
+        }
+        put(&mut lean,b"] : List Nat).map effects := rfl\n");
+        if any { put(&mut report,b", "); }
+        any = true;
+        final_report(&mut report,wide,observed,count);
+    }
+    put(&mut report,b"]\n");
+    let head = finish(report)?;
+    let source = finish(lean)?;
+    print_bytes(&head);
+    print_bytes(&source);
+    Some(())
+}
+
+
+// Bind the actual branch targets to Core declarations. The available
+// list is supplied by the caller after it has proved the callee effects.
+fn routine(d: &[u8], f: usize) -> usize {
+    let name = field(&d,f,b"name");
+    let owner = field(&d,name,b"module");
+    let label = field(&d,name,b"name");
+    if is_value(&d,owner,b"\"sha2\"") {
+        if is_value(&d,label,b"\"compress\"") { return 0; }
+        if is_value(&d,label,b"\"digest\"") { return 1; }
+        if is_value(&d,label,b"\"digest224\"") { return 2; }
+        if is_value(&d,label,b"\"finalize\"") { return 3; }
+        if is_value(&d,label,b"\"known_answers_and_padding\"") { return 8; }
+        if is_value(&d,label,b"\"incremental_across_blocks\"") { return 9; }
+        if is_value(&d,label,b"\"sha224_known_answer\"") { return 10; }
+    }
+    if is_value(&d,owner,b"\"sha512\"") {
+        if is_value(&d,label,b"\"compress\"") { return 5; }
+        if is_value(&d,label,b"\"digest\"") { return 6; }
+        if is_value(&d,label,b"\"finalize\"") { return 7; }
+        if is_value(&d,label,b"\"widths_and_padding\"") { return 11; }
+        if is_value(&d,label,b"\"split_message_and_bad_width\"") { return 12; }
+        if is_value(&d,label,b"\"update_prefix_respects_extent_and_preserves_state_on_refusal\"") { return 14; }
+        if is_value(&d,label,b"\"update_prefix\"") { return 15; }
+    }
+    if is_value(&d,owner,b"\"sha256\"") {
+        if is_value(&d,label,b"\"schema_hash\"") { return 4; }
+        if is_value(&d,label,b"\"schema_digest_block_boundaries\"") { return 13; }
+    }
+    16
+}
+
+fn functions(d: &[u8], functions: &[usize], ranges: &[u8], rows: &[usize], limit: usize)
+    -> Option<[u64;8]> uses alloc {
+    let mut addrs = [u64::MAX;8];
+    for i in 0usize..functions.len() {
+        if i >= functions.len() { return None; }
+        let r = routine(&d,functions[i]);
+        if r >= 8 { continue; }
+        if addrs[r] != u64::MAX { return None; }
+        let row = entry(&ranges,&rows,i,limit)?;
+        addrs[r] = row[0];
+    }
+    Some(addrs)
+}
+
+fn fixture_observe(mode: usize) -> Option<()> uses env,io,fs,alloc {
+    let mut buf = [0u8;1];
+    let extra = os_arg(9,&mut buf);
+    if extra != -2 { return None; }
+    let image = read_argument(2,67108864)?;
+    let idx = doc(3)?;
+    let link = doc(4)?;
+    let view = locate(&image,&idx,&link)?;
+    let d = doc(5)?;
+    let ranges = doc(6)?;
+    let inputs = doc(7)?;
+    let code = read_argument(8,4096)?;
+    let fns = array_offsets(&d,field(&d,0,b"fns"))?;
+    let rows = array_offsets(&ranges,0)?;
+    let targets = functions(&d,&fns,&ranges,&rows,image.len())?;
+    let fid = unsigned(&inputs,field(&inputs,0,b"fid"))? as usize;
+    let depth = unsigned(&inputs,field(&inputs,0,b"depth"))? as usize;
+    let start = unsigned(&inputs,field(&inputs,0,b"start"))?;
+    let row = entry(&ranges,&rows,fid,image.len())?;
+    if fid >= fns.len() || start != row[0] || row[2] != code.len() as u64 || depth > 4096 { return None; }
+    let role = routine(&d,fns[fid]);
+    if role < 8 || role > 14 { return None; }
+    let g = guard(&inputs,mode == 2 || mode == 3)?;
+    let caller = machine::Caller { pc: start, targets: targets, depth: depth, guard: g };
+    let data = fixtures::observe(&image,&view,&code,&caller,mode)?;
+    print_bytes(&data);
+    Some(())
+}
+
+
+fn approved(d: &[u8]) -> Option<[bool;8]> uses alloc {
+    let rows = array_offsets(&d,0)?;
+    let mut permit = [false;8];
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let p = rows[i];
+        if is_value(&d,p,b"\"sha2::compress\"") { permit[0] = true; }
+        if is_value(&d,p,b"\"sha2::digest\"") { permit[1] = true; }
+        if is_value(&d,p,b"\"sha2::digest224\"") { permit[2] = true; }
+        if is_value(&d,p,b"\"sha2::finalize\"") { permit[3] = true; }
+        if is_value(&d,p,b"\"sha256::schema_hash\"") { permit[4] = true; }
+        if is_value(&d,p,b"\"sha512::compress\"") { permit[5] = true; }
+        if is_value(&d,p,b"\"sha512::digest\"") { permit[6] = true; }
+        if is_value(&d,p,b"\"sha512::finalize\"") { permit[7] = true; }
+    }
+    Some(permit)
+}
+
+fn sha_module(d: &[u8], f: usize) -> bool {
+    let m = field(&d,field(&d,f,b"name"),b"module");
+    is_value(&d,m,b"\"sha2\"") || is_value(&d,m,b"\"sha512\"") || is_value(&d,m,b"\"sha256\"")
+}
+
+fn fixture_compare() -> Option<()> uses io,fs,alloc,env {
+    let mut buf = [0u8;1];
+    let extra = os_arg(8,&mut buf);
+    if extra != -2 { return None; }
+    let image = read_argument(2,67108864)?;
+    let idx = doc(3)?;
+    let link = doc(4)?;
+    let view = locate(&image,&idx,&link)?;
+    let d = doc(5)?;
+    let ranges = doc(6)?;
+    let available = doc(7)?;
+    let allowed = approved(&available)?;
+    let fns = array_offsets(&d,field(&d,0,b"fns"))?;
+    let rows = array_offsets(&ranges,0)?;
+    let targets = functions(&d,&fns,&ranges,&rows,image.len())?;
+    let mut done = [false;16];
+    let mut first = true;
+    let mut report = writer();
+    let mut lean = writer();
+    put(&mut report,b"[");
+    put(&mut lean,b"import PrivateWrites\nopen Norito.Native.PrivateWrites\nset_option maxRecDepth 32000\nset_option maxHeartbeats 2000000\n");
+    for i in 0usize..fns.len() {
+        if i >= fns.len() { return None; }
+        let f = fns[i];
+        if !sha_module(&d,f) { continue; }
+        let r = routine(&d,f);
+        if r == 15 { done[15] = true; }
+        if !std::json_value::boolean(&d,field(&d,f,b"test"))? { continue; }
+        if r < 8 || r > 14 || done[r] || !closed(&d,f) {
+            eprint_bytes(b"missing, open or unknown SHA test\n");
+            return None;
+        }
+        done[r] = true;
+        let row = entry(&ranges,&rows,i,image.len())?;
+        let offset = row[1] as usize;
+        let n = row[2] as usize;
+        if offset > image.len() || n > image.len()-offset { return None; }
+        let g = guard(b"",false)?;
+        let caller = machine::Caller { pc: row[0], targets: targets, depth: 0, guard: g };
+        let packet = fixtures::prove_entry(&image,&view,&image[offset..offset+n],&caller,i as u64,r,&allowed)?;
+        if !first { put(&mut report,b", "); }
+        first = false;
+        put(&mut report,&packet.row);
+        put(&mut lean,&packet.lean);
+    }
+    for i in 8usize..14 { if !done[i] { return None; } }
+    if done[14] != done[15] { return None; }
+    put(&mut report,b"]\n");
+    let head = finish(report)?;
+    let source = finish(lean)?;
+    print_bytes(&head);
+    print_bytes(&source);
+    Some(())
+}
+
+
+fn digest_role(role: usize) -> bool {
+    role == 1 || role == 2 || role == 4 || role == 6
+}
+
+fn digest_fragment() -> Option<()> uses io,alloc,env,fs {
+    let mut buf = [0u8;1];
+    let extra = os_arg(3,&mut buf);
+    if extra != -2 { return None; }
+    let d = doc(2)?;
+    let fns = array_offsets(&d,field(&d,0,b"fns"))?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    let mut any = false;
+    for i in 0usize..fns.len() {
+        if i >= fns.len() { return None; }
+        if !digest_role(routine(&d,fns[i])) { continue; }
+        if any { put(&mut out,b","); }
+        any = true;
+        std::byte_writer::put_json(&mut out,&d,fns[i])?;
+    }
+    put(&mut out,b"]");
+    let raw = finish(out)?;
+    print_bytes(&raw);
+    Some(())
+}
+
+fn digest_compare() -> Option<()> uses env,io,fs,alloc {
+    let mut buf = [0u8;1];
+    let extra = os_arg(9,&mut buf);
+    if extra != -2 { return None; }
+    let image = read_argument(2,67108864)?;
+    let idx = doc(3)?;
+    let link = doc(4)?;
+    let view = locate(&image,&idx,&link)?;
+    let d = doc(5)?;
+    let ranges = doc(6)?;
+    let initial = read_argument(7,968)?;
+    let pin = read_argument(8,128)?;
+    if !equal(&pin,b"6efa932bc5aa819f198a0bc2ba6930b348a988f6cf4a9a8ae5b38606963267b9") {
+        eprint_bytes(b"review signed digest composition\n");
+        return None;
+    }
+    let fns = array_offsets(&d,field(&d,0,b"fns"))?;
+    let rows = array_offsets(&ranges,0)?;
+    let targets = functions(&d,&fns,&ranges,&rows,image.len())?;
+    let mut done = [false;8];
+    let mut first = true;
+    let mut report = writer();
+    let mut lean = writer();
+    put(&mut report,b"[");
+    put(&mut lean,b"import ShaUpdate\nimport Std\n");
+    for i in 0usize..fns.len() {
+        if i >= fns.len() { return None; }
+        let r = routine(&d,fns[i]);
+        if !digest_role(r) { continue; }
+        if r >= 8 || done[r] { return None; }
+        done[r] = true;
+        let compressor = if r == 6 { targets[5] } else { targets[0] };
+        let finalizer = if r == 6 { targets[7] } else { targets[3] };
+        let row = entry(&ranges,&rows,i,image.len())?;
+        let offset = row[1] as usize;
+        let n = row[2] as usize;
+        if offset > image.len() || n > image.len()-offset { return None; }
+        let packet = digest::prove_entry(&image,&view,&image[offset..offset+n],&d,&initial,fns[i],i as u64,r,
+                                         row[0],compressor,finalizer)?;
+        if !first { put(&mut report,b", "); }
+        first = false;
+        put(&mut report,&packet.row);
+        put(&mut lean,&packet.lean);
+    }
+    if !done[1] || !done[2] || !done[4] || !done[6] { return None; }
+    put(&mut report,b"]\n");
+    let head = finish(report)?;
+    let source = finish(lean)?;
+    print_bytes(&head);
+    print_bytes(&source);
+    Some(())
+}
+
+
+fn digest_overlap(out: &mut Writer, t: &machine::DigestTrace) -> Option<()> uses alloc {
+    let n = t.log.count;
+    if !t.log.overlap || n == 0 || n > 256 || t.log.slot > 4088 { return None; }
+    let r = t.log.events[n-1];
+    if r[1] != 0 || r[2] != 1 || r[0] != t.call[0] || r[4] != 32 { return None; }
+    let mut bytes = [0u8;8];
+    let ok = std::little_endian::store64(&mut bytes,0,r[0]);
+    if !ok { return None; }
+    put(&mut out,b"finalizer at 0x");
+    std::byte_writer::hex_integer(&mut out,&bytes,true);
+    put(&mut out,b" overlaps guard [");
+    integer(&mut out,(t.log.slot as i64)-4096);
+    put(&mut out,b",");
+    integer(&mut out,(t.log.slot as i64)-4088);
+    put(&mut out,b")");
+    Some(())
+}
+
+fn guard_row(out: &mut Writer, events: &Events, tag: usize, good: bool, mask: &[u64;5], capacity: usize)
+    -> Option<()> uses alloc {
+    put(&mut out,b"{\"capacity\":");
+    number(&mut out,capacity as u64);
+    put(&mut out,b",\"events\":");
+    event_list(&mut out,&events,true)?;
+    put(&mut out,b",\"good\":");
+    if good { put(&mut out,b"true"); } else { put(&mut out,b"false"); }
+    put(&mut out,b",\"mask\":[");
+    for i in 0usize..4 {
+        if i != 0 { put(&mut out,b","); }
+        number(&mut out,mask[i]);
+    }
+    if mask[4] > 4096 { return None; }
+    put(&mut out,b",");
+    integer(&mut out,(mask[4] as i64)-4096);
+    put(&mut out,b"],\"tag\":");
+    number(&mut out,tag as u64);
+    put(&mut out,b"}");
+    Some(())
+}
+
+fn digest_guard(control: bool) -> Option<()> uses fs,env,io,alloc {
+    let mut buf = [0u8;1];
+    let extra = os_arg(10,&mut buf);
+    if extra != -2 { return None; }
+    let image = read_argument(2,67108864)?;
+    let idx = doc(3)?;
+    let link = doc(4)?;
+    let view = locate(&image,&idx,&link)?;
+    let core = doc(5)?;
+    let ranges = doc(6)?;
+    let initial = read_argument(7,968)?;
+    let inputs = doc(8)?;
+    let code = read_argument(9,1024)?;
+    let fns = array_offsets(&core,field(&core,0,b"fns"))?;
+    let rows = array_offsets(&ranges,0)?;
+    let targets = functions(&core,&fns,&ranges,&rows,image.len())?;
+    let fid = unsigned(&inputs,field(&inputs,0,b"fid"))? as usize;
+    let depth = unsigned(&inputs,field(&inputs,0,b"depth"))? as usize;
+    let pc = unsigned(&inputs,field(&inputs,0,b"start"))?;
+    let frame = unsigned(&inputs,field(&inputs,field(&inputs,0,b"site"),b"frameDepth"))? as usize;
+    let row = entry(&ranges,&rows,fid,image.len())?;
+    if fid >= fns.len() || pc != row[0] || row[2] != code.len() as u64 || depth > 4096 { return None; }
+    let f = fns[fid];
+    let r = routine(&core,f);
+    if !digest_role(r) || (control && r != 1) { return None; }
+    let wide = r == 6;
+    let compressor = if wide { targets[5] } else { targets[0] };
+    let finish_pc = if wide { targets[7] } else { targets[3] };
+    let mut out = writer();
+    if !control { put(&mut out,b"{\"cases\":["); }
+    let kinds = if wide { 8usize } else { 1usize };
+    for k in 0usize..kinds {
+        let tag = k/2;
+        let good = k%2 == 0;
+        let mut events = Events { rows: [[0u64;5];512], count: 0 };
+        let mut mask = [0u64;5];
+        let mut capacity = 0usize;
+        let source = digest::material(&core,f,r,tag,&initial)?;
+        let n = if wide { 192usize } else { 96usize };
+        let cases = if control { 1usize } else if r == 2 { 4usize } else { 2usize };
+        for i in 0usize..cases {
+            let g = guard(&inputs,true)?;
+            let e = machine::Digest {
+                pc: pc, compressor: compressor, finish: finish_pc, role: r, tag: tag,
+                empty: control || (if r == 2 { i >= 2 } else { i != 0 }), good: good,
+                above: r == 2 && i%2 == 1, domains: false, depth: depth, frame: frame, guard: g,
+            };
+            if n > 192 { return None; }
+            let t = match machine::digest_run(&image,&view,&code,&source[0..n],&e) {
+                Ok(x) => x, Err(_) => { return None; },
+            };
+            if control { digest_overlap(&mut out,&t)?; }
+            else {
+                if t.log.overlap || !t.masked { return None; }
+                for j in 0usize..t.log.count {
+                    if j >= 256 { return None; }
+                    let ev = t.log.events[j];
+                    include(&mut events,&ev)?;
+                }
+                if i != 0 {
+                    if capacity != t.length { return None; }
+                    for j in 0usize..5 { if mask[j] != t.mask[j] { return None; } }
+                }
+                mask = t.mask;
+                capacity = t.length;
+            }
+        }
+        if !control {
+            if k != 0 { put(&mut out,b","); }
+            guard_row(&mut out,&events,tag,good,&mask,capacity)?;
+        }
+    }
+    if !control { put(&mut out,b"],\"seen\":[]}"); }
+    let raw = finish(out)?;
+    print_bytes(&raw);
+    Some(())
+}
+
+// Enumerate directly from all function bodies, including callers with no
+// Core binding. Only a local, non-linking jump can be ignored at a target.
+fn incoming(image: &[u8], index: &[u8], targets: &[u64;8]) -> Option<[[u64;3];26]> uses alloc,io {
+    let offsets = array_offsets(&index,field(&index,0,b"functions"))?;
+    let mut calls = [[0u64;3];26];
+    let mut n = 0usize;
+    let mut last = 0u64;
+    for i in 0usize..offsets.len() {
+        if i >= offsets.len() { return None; }
+        let row = unsigned_row(&index,offsets[i],3)?;
+        if row.len() != 3 { return None; }
+        let pc = row[0];
+        let pos = row[1] as usize;
+        let len = row[2] as usize;
+        if len == 0 || len%4 != 0 || pc%4 != 0 || pc < last || pos > image.len() ||
+           len > image.len()-pos || pc > u64::MAX-row[2] { return None; }
+        last = pc+row[2];
+        for j in 0usize..len/4 {
+            if j >= len/4 || j > usize::MAX/4 || 4*j > len || pos > image.len() ||
+               len > image.len()-pos || len-4*j < 4 || pc > u64::MAX-((4*j) as u64) { return None; }
+            let w = std::little_endian::load32(&image,pos+4*j);
+            if (w&0x7c000000) != 0x14000000 { continue; }
+            let site = pc+((4*j) as u64);
+            let dst = std::bit_fields::relative(site,(w&0x3ffffff) as u64,26,2)?;
+            if dst != targets[1] && dst != targets[2] && dst != targets[3] &&
+               dst != targets[4] && dst != targets[6] && dst != targets[7] { continue; }
+            if (w>>31) == 0 {
+                if dst >= pc && dst < last { continue; }
+                eprint_bytes(b"uncertified tail into SHA finalizer or digest\n");
+                return None;
+            }
+            if n >= 26 { return None; }
+            calls[n] = [site,dst,pc];
+            n = n+1;
+        }
+    }
+    if n != 26 { return None; }
+    Some(calls)
+}
+
+fn closed(d: &[u8], f: usize) -> bool {
+    is_value(&d,field(&d,f,b"params"),b"[]") && is_value(&d,field(&d,f,b"ret"),b"\"Unit\"") &&
+    is_value(&d,field(&d,f,b"effects"),b"[]") && is_value(&d,field(&d,f,b"requires"),b"[]")
+}
+
+fn loan_rows(image: &[u8], view: &machine::Image, code: &[u8], caller: &machine::Caller,
+             core: &[u8], f: usize, initial: &[u8]) -> Option<Vec<u8>> uses io,alloc {
+    let role = routine(&core,f);
+    if std::json_value::boolean(&core,field(&core,f,b"test"))? {
+        if !closed(&core,f) {
+            eprint_bytes(b"uncertified SHA fixture inputs\n");
+            return None;
+        }
+        return fixtures::observe(&image,&view,&code,&caller,1);
+    }
+    if !digest_role(role) {
+        eprint_bytes(b"missing production caller proof\n");
+        return None;
+    }
+    fixtures::digest_loans(&image,&view,&code,&caller,&core,f,role,&initial)
+}
+
+fn binds(d: &[u8], pos: usize, address: u64, targets: &[u64;8]) -> bool {
+    if address == targets[1] { return is_value(&d,pos,b"\"sha2::digest\""); }
+    if address == targets[2] { return is_value(&d,pos,b"\"sha2::digest224\""); }
+    if address == targets[3] { return is_value(&d,pos,b"\"sha2::finalize\""); }
+    if address == targets[4] { return is_value(&d,pos,b"\"sha256::schema_hash\""); }
+    if address == targets[6] { return is_value(&d,pos,b"\"sha512::digest\""); }
+    if address == targets[7] { return is_value(&d,pos,b"\"sha512::finalize\""); }
+    false
+}
+
+// Preserve first-visit order. One BL may be visited with several widths,
+// placements and capacities. Its caller and destination must never vary.
+fn register(data: &[u8], calls: &[[u64;3];26], caller: &machine::Caller, seen: &mut [bool;26],
+            records: &mut std::byte_pool::Pool) -> Option<()> uses alloc {
+    let rows = array_offsets(&data,0)?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let p = rows[i];
+        let pc = unsigned(&data,item(&data,p,0))?;
+        let mut found = false;
+        for j in 0usize..26 {
+            if calls[j][0] != pc { continue; }
+            if found || calls[j][2] != caller.pc || !binds(&data,item(&data,p,2),calls[j][1],&caller.targets) { return None; }
+            found = true;
+            seen[j] = true;
+        }
+        let stop = std::json::end(&data,p);
+        if !found || p >= stop || stop > data.len() { return None; }
+        let id = std::byte_pool::intern(&mut records,&data[p..stop])?;
+    }
+    Some(())
+}
+
+fn digest_domains() -> Option<()> uses env,io,fs,alloc {
+    let mut buf = [0u8;1];
+    let extra = os_arg(8,&mut buf);
+    if extra != -2 { return None; }
+    let image = read_argument(2,67108864)?;
+    let idx = doc(3)?;
+    let link = doc(4)?;
+    let view = locate(&image,&idx,&link)?;
+    let core = doc(5)?;
+    let ranges = doc(6)?;
+    let initial = read_argument(7,968)?;
+    let fns = array_offsets(&core,field(&core,0,b"fns"))?;
+    let rows = array_offsets(&ranges,0)?;
+    let targets = functions(&core,&fns,&ranges,&rows,image.len())?;
+    for i in 0usize..8 { if targets[i] == u64::MAX { return None; } }
+    let calls = incoming(&image,&idx,&targets)?;
+    let mut seen = [false;26];
+    let mut records = std::byte_pool::pool();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = unsigned_row(&ranges,rows[i],4)?;
+        if row.len() != 4 { return None; }
+        let mut wanted = false;
+        for j in 0usize..26 { if row[1] == calls[j][2] { wanted = true; } }
+        if !wanted { continue; }
+        let fid = row[0] as usize;
+        let pos = row[2] as usize;
+        let n = row[3] as usize;
+        if fid >= fns.len() || pos > image.len() || n > image.len()-pos { return None; }
+        let caller = machine::Caller {
+            pc: row[1], targets: targets, depth: 0,
+            guard: machine::Guard { enabled: false, slot: 0, save: 0, check: 0 },
+        };
+        let data = loan_rows(&image,&view,&image[pos..pos+n],&caller,&core,fns[fid],&initial)?;
+        register(&data,&calls,&caller,&mut seen,&mut records)?;
+    }
+    let mut out = writer();
+    put(&mut out,b"[[");
+    for i in 0usize..std::byte_pool::size(&records) {
+        let row = std::byte_pool::entry(&records,i)?;
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,&row);
+    }
+    put(&mut out,b"],[");
+    for i in 0usize..26 {
+        if !seen[i] {
+            eprint_bytes(b"not every SHA finalizer/digest call executed\n");
+            return None;
+        }
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        for j in 0usize..3 {
+            if j != 0 { put(&mut out,b","); }
+            number(&mut out,calls[i][j]);
+        }
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]]");
+    let packet = finish(out)?;
+    print_bytes(&packet);
+    Some(())
+}
+
+fn dispatch() -> Option<()> uses io,alloc,env,fs {
+    let mode = std::file_args::path_argument(1)?;
+    if equal(&mode,b"digest-domains") { return digest_domains(); }
+    if equal(&mode,b"digest-guard") { return digest_guard(false); }
+    if equal(&mode,b"digest-overlap") { return digest_guard(true); }
+    if equal(&mode,b"digest-fragment") { return digest_fragment(); }
+    if equal(&mode,b"digest-compare") { return digest_compare(); }
+    if equal(&mode,b"fixture-compare") { return fixture_compare(); }
+    if equal(&mode,b"fixture-loans") { return fixture_observe(1); }
+    if equal(&mode,b"fixture-guard") { return fixture_observe(2); }
+    if equal(&mode,b"fixture-overlap") { return fixture_observe(3); }
+    if equal(&mode,b"fixture-writes") { return fixture_observe(0); }
+    if equal(&mode,b"final-fragment") { return final_fragment(); }
+    if equal(&mode,b"final-compare") { return final_compare(); }
+    if equal(&mode,b"final-trace") { return observe(1); }
+    if equal(&mode,b"final-zero") { return observe(2); }
+    if equal(&mode,b"final-guard") { return observe(3); }
+    if equal(&mode,b"final-overlap") { return observe(4); }
+    None
+}
+
+fn main() -> u8 uses io,alloc,env,fs {
+    match dispatch() {
+        Some(_) => 0,
+        None => { eprint_bytes(b"invalid SHA wrapper or incomplete observations\n"); 1 },
+    }
+}

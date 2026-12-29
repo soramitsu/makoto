@@ -11,15 +11,16 @@ import re
 from pathlib import Path
 
 if __package__:
-    from . import hidden_dispatch, isa_sail, vector_hidden
+    from . import hidden_dispatch, isa_crosscheck as cross, vector_hidden
     from .path_evidence import check, read_regular
 else:
     import hidden_dispatch
-    import isa_sail
+    import isa_crosscheck as cross
     import vector_hidden
     from path_evidence import check, read_regular
 
 HERE = Path(__file__).resolve().parent
+SAIL_SHA256 = cross.SAIL_SHA256
 GROUPS = {"Reserved": 1, "DataProcImm": 23, "BranchExcSys": 69, "LoadStore": 295,
           "DataProcReg": 73, "DataProcFPSIMD": 575}
 BRANCHES = (67, 68, 69, 94, 117, 118, 1009)
@@ -48,7 +49,8 @@ def source_tables(text):
     calls = {}
     extra = set()
     pieces = text.split("function clause __DecodeA64_")[1:]
-    for piece, (mask, value, tag, fields, names) in zip(pieces, isa_sail.patterns(text), strict=True):
+    table = cross.sail_query("table", text.encode())
+    for piece, (mask, value, tag, fields, names) in zip(pieces, table, strict=True):
         group = piece.split(" ", 1)[0]
         body = piece.split(f"SEE < {tag}) = {{", 1)[1].split("\n}", 1)[0]
         call = re.findall(r"^\s*decode_(\w+)\(([\w, ]*)\)$", body, re.M)
@@ -268,7 +270,7 @@ def render_table(group, sail, generated):
 def project(snapshot, sail):
     text = read_regular(sail, 3 << 20, "bad Sail source")
     base = read_regular(sail.with_name("v8_base.sail"), 2 << 20, "bad Sail base")
-    check(sha256(text).hexdigest() == isa_sail.SHA256 and sha256(base).hexdigest() == BASE,
+    check(sha256(text).hexdigest() == SAIL_SHA256 and sha256(base).hexdigest() == BASE,
           "wrong Sail source pair")
     model = hidden_dispatch.model(snapshot)
     source, calls, extra = source_tables(text.decode())
@@ -435,7 +437,7 @@ def proof_inputs(snapshot, sail, sites):
     observer = sha256(read_regular(HERE/"step_stream.h", 8192, "bad observer")).hexdigest()
     check(observer == "14cddd2dffc7799508741f706a002439cb05c19c00bf735ec5f916b1b4a44b32",
           "review the modified step observer")
-    report.update(observer_sha256=observer, sail_sha256=isa_sail.SHA256, base_sha256=BASE,
+    report.update(observer_sha256=observer, sail_sha256=SAIL_SHA256, base_sha256=BASE,
                   model_sha256=vector_hidden.vector_sail.MODEL,
                   scope="projected argument tables, branch effects, control path and packet recovery")
     for name, targets in (
@@ -454,7 +456,7 @@ def proof_inputs(snapshot, sail, sites):
 def controls(sail, snapshot):
     """Observe the live Sail and generated C readers on the proposed edits."""
     raw = read_regular(sail, 3 << 20, "bad Sail input")
-    check(sha256(raw).hexdigest() == isa_sail.SHA256, "wrong Sail revision")
+    check(sha256(raw).hexdigest() == SAIL_SHA256, "wrong Sail revision")
     source = raw.decode()
     model = hidden_dispatch.model(snapshot)
     spans = vector_hidden.boundaries(model)

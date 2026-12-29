@@ -65,17 +65,93 @@ def check_update(image, core, out):
     return _check_linked("update_effects", image, core, out, b"invalid SHA update")
 
 
-def _check_linked(package, image, core, out, rejection):
+def check_final(image, core, out):
+    return _check_linked("sha_wrappers", image, core, out, b"invalid SHA wrapper")
+
+
+def observe_final(image, mode, entry, compressor, width, imports, site=None):
+    """Keep the caller's program, symbol bindings and any changed instructions together."""
+    start, code = entry
+    index = run_checker("image", ["index"], [image.data])
+    link = encoded(dict(imports=sorted(imports.items())))
+    request = encoded(dict(start=start, compress=compressor, width=width, site=site))
+    return run_checker("sha_wrappers", ["final-" + mode], [image.data, index, link, request, code])
+
+
+def check_digest(image, core, out):
+    return _check_linked("sha_wrappers", image, core, out, b"invalid SHA wrapper", digest=True)
+
+
+SHA_TARGETS = {"sha2::finalize", "sha2::digest", "sha2::digest224",
+               "sha512::finalize", "sha512::digest", "sha256::schema_hash"}
+
+
+def _digest_inputs(image, core, imports):
+    program = encoded(core)
+    index = run_checker("image", ["index"], [image.data])
+    link = encoded(dict(imports=sorted(imports.items())))
+    ranges = run_checker("image", ["ranges"], [image.data, program])
+    initial = run_checker("initial_effects", ["baselines"], [program])
+    return [image.data, index, link, program, ranges, initial]
+
+
+def observe_digest(image, core, mode, fid, start, code, imports, site, depth):
+    inputs = _digest_inputs(image, core, imports)
+    request = encoded(dict(fid=fid, start=start, site=site, depth=depth))
+    return run_checker("sha_wrappers", ["digest-" + mode], [*inputs, request, code])
+
+
+def observe_sha_domains(image, core):
+    imports, _ = linkage(image)
+    inputs = _digest_inputs(image, core, imports)
+    try:
+        rows, edges = json.loads(run_checker("sha_wrappers", ["digest-domains"], inputs))
+    except ValueError as err:
+        raise ValueError(str(err).splitlines()[0]) from err
+    names = {pc: "::".join(core["fns"][fid]["name"][k] for k in ("module", "name"))
+             for fid, pc, _, _ in json.loads(inputs[4])}
+    incoming = {pc: (target, names[caller]) for pc, target, caller in edges}
+    return rows, incoming, names
+
+
+def check_sha_tests(image, core, out, available):
+    return _check_linked("sha_wrappers", image, core, out, b"invalid SHA wrapper", available=available)
+
+
+def observe_fixture(image, core, mode, fid, start, code, imports, *, site=None, depth=0):
+    """Observe one caller, including an optional edited body at the same address."""
+    program = encoded(core)
+    index = run_checker("image", ["index"], [image.data])
+    link = encoded(dict(imports=sorted(imports.items())))
+    ranges = run_checker("image", ["ranges"], [image.data, program])
+    request = encoded(dict(fid=fid, start=start, site=site, depth=depth))
+    try:
+        return run_checker("sha_wrappers", ["fixture-" + mode],
+                           [image.data, index, link, program, ranges, request, code])
+    except ValueError as err:
+        # The domain controls require the exact failed argument check.
+        raise ValueError(str(err).splitlines()[0]) from err
+
+
+def _check_linked(package, image, core, out, rejection, *, available=None, digest=False):
     """Run the native linked checker on the caller's exact in-memory inputs."""
     env = dict(os.environ, MAKOTO_IMAGE_READER=str(checker_path("image")))
     env["MAKOTO_" + package.upper()] = str(checker_path(package))
-    if package == "update_effects":
+    if package in ("update_effects", "sha_wrappers"):
         env["MAKOTO_CORE_TABLES"] = str(checker_path("core_tables"))
     with tempfile.TemporaryDirectory(prefix=package + "-view-") as work:
         binary, program = Path(work) / "image", Path(work) / "core"
         binary.write_bytes(image.data)
         program.write_bytes(encoded(core))
-        replay = subprocess.run(["sh", HERE / package / "check.sh", binary, program, out],
+        args = [binary, program]
+        if digest:
+            env["MAKOTO_INITIAL_EFFECTS"] = str(checker_path("initial_effects"))
+            args = ["--digest", binary, program]
+        if available is not None:
+            approvals = Path(work) / "available"
+            approvals.write_bytes(encoded(sorted(available)))
+            args = ["--tests", binary, program, approvals]
+        replay = subprocess.run(["sh", HERE / package / "check.sh", *args, out],
                                 capture_output=True, env=env)
         if replay.returncode == 1 and rejection in replay.stderr:
             raise ValueError(replay.stderr.decode().splitlines()[0])
@@ -220,6 +296,11 @@ class Image:
             "entries": [[i, pc, *self._ranges[pc]] for i, pc in self._entry_addresses(core)],
         }
 
+    def text_symbols(self):
+        """Keep aliases at the same address so the helper checker can reject them."""
+        return [[pc, name] for name, rows in self._symbols.items() if len(rows) == 1
+                for pc, section in rows if section == self.text]
+
     def instruction_symbols(self):
         """Expose unique text symbols with file-backed function ranges."""
         return [[name, *self._ranges[pc]] for name, rows in self._symbols.items()
@@ -241,7 +322,7 @@ class Image:
             index += 1
 
 
-def proof_inventory(image, core, results):
+def inventory_packet(image, core, results):
     """Pass the image reader's index and checker observations to Makoto."""
     inputs = {
         "functions": image._functions,
@@ -250,5 +331,10 @@ def proof_inventory(image, core, results):
         "labels": list(results),
         "groups": [list(rows) for rows in results.values()],
     }
-    evidence, calls = json.loads(run_checker("inventory", ["linked"], [encoded(inputs), image.data]))
+    return encoded(inputs)
+
+
+def proof_inventory(image, core, results):
+    packet = inventory_packet(image, core, results)
+    evidence, calls = json.loads(run_checker("inventory", ["linked"], [packet, image.data]))
     return evidence, calls

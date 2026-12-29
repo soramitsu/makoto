@@ -3,7 +3,8 @@ import re
 
 import execution_writes_paths as paths
 import execution_writes_values as values
-from inner_stream import ep,abi,check
+from execution_writes_paths import ep
+from execution_dimensions import abi,check
 
 def fold(op,args):
     if op in ("or","and"):

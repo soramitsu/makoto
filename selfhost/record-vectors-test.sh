@@ -23,6 +23,7 @@ reject() {
 cat > "$work/main.mkt" <<'MKT'
 #[derive(Copy)] struct Cell { n: usize, flag: bool }
 #[derive(Copy)] struct Other { n: usize, flag: bool }
+struct Table { rows: Vec<Cell> }
 fn add(a: &mut Vec<Cell>, x: Cell) -> bool uses alloc {
     if !vec_try_reserve(&mut a, 1) { return false; }
     vec_push(&mut a, x);
@@ -67,6 +68,10 @@ fn main() uses alloc {
     touch(&mut cells, &extra);
     assert total(&cells[0..1]) == 3;
     assert total(&cells) == 12;
+    let table = Table { rows: cells };
+    assert table.rows.len() == 2;
+    let last = table.rows[1];
+    assert last.n == 9;
 }
 MKT
 trap_case() {
@@ -111,5 +116,6 @@ reject 's/fn main() uses alloc/fn main()/'
 reject 's/bool uses alloc/bool/'
 reject 's/fn main()/fn bad(a: Vec<Cell>) {} fn main()/'
 reject 's/fn main()/fn bad(a: \&mut [Cell]) -> \&[Cell] { \&a } fn main()/'
-reject 's/fn main()/struct Invalid { rows: Vec<Cell> } fn main()/'
-printf 'Copy record vectors, slices, mutation, five runtime traps and 26 refusals passed.\n'
+reject 's/^struct Table/#[derive(Copy)] struct Table/'
+reject 's/let last =/let moved = cells[0]; let last =/'
+printf 'Copy record vectors, slices, mutation, five runtime traps and 27 refusals passed.\n'

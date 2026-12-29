@@ -10,6 +10,9 @@ use std::byte_writer::put;
 use std::byte_writer::finish;
 use std::byte_writer::number;
 use std::json::field;
+use std::json::item;
+use std::json_value::string;
+use std::byte_writer::put_json;
 use std::json::is_value;
 use std::json::end;
 use std::json_text::compact;
@@ -268,6 +271,207 @@ fn plan() -> Option<Vec<u8>> uses alloc {
     finish(out)
 }
 
+// Keep every retained name as a potential direct branch target. Only
+// the sixteen public writers in the audited plan supply interpreter jobs.
+fn declared(core: &[u8], ranges: &[u8], targets: &mut Writer) -> Option<Vec<u8>> uses alloc {
+    let fns = array_offsets(&core,field(&core,0,b"fns"))?;
+    let rows = array_offsets(&ranges,0)?;
+    let mut entries: Vec<u8> = vec_new();
+    put(&mut targets,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        let id = unsigned(&ranges,item(&ranges,row,0))?;
+        if id >= fns.len() as u64 { return None; }
+        let label = field(&core,fns[id as usize],b"name");
+        let module_name = string(&core,field(&core,label,b"module"))?;
+        let routine = string(&core,field(&core,label,b"name"))?;
+        let full = std::template::render_two(b"@0@::@1@",&module_name,&routine)?;
+        std::json_members::add_value(&mut entries,&full,&ranges,row)?;
+        if i != 0 { put(&mut targets,b","); }
+        put(&mut targets,b"[");
+        number(&mut targets,unsigned(&ranges,item(&ranges,row,1))?);
+        put(&mut targets,b",");
+        let quoted = encode(&full)?;
+        put(&mut targets,&quoted);
+        put(&mut targets,b"]");
+    }
+    put(&mut targets,b"]");
+    std::json_members::object(&entries)
+}
+
+fn pc(table: &[u8], name: &[u8]) -> Option<u64> {
+    unsigned(&table,item(&table,field(&table,0,&name),1))
+}
+
+fn delegate(out: &mut Writer, table: &[u8], name: &[u8]) -> Option<()> uses alloc {
+    if equal(&name,b"seal") { number(&mut out,pc(&table,b"frame::seal_frame")?); }
+    else if equal(&name,b"finish_field") { number(&mut out,pc(&table,b"payload::finish_field")?); }
+    else if equal(&name,b"write_text") { number(&mut out,pc(&table,b"text::write")?); }
+    else if equal(&name,b"write_array") { number(&mut out,pc(&table,b"payload::write_array")?); }
+    else if equal(&name,b"write_wide") { number(&mut out,pc(&table,b"payload::write_wide")?); }
+    else {
+        put(&mut out,b"{\"put\":");
+        number(&mut out,pc(&table,b"payload::put_span")?);
+        put(&mut out,b",\"get\":");
+        number(&mut out,pc(&table,b"payload::get_prefix")?);
+        put(&mut out,b",\"utf\":");
+        number(&mut out,pc(&table,b"simdutf8::valid_utf8")?);
+        put(&mut out,b"}");
+    }
+    Some(())
+}
+
+fn requests(image: &[u8], core: &[u8], ranges: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut labels = writer();
+    let table = declared(&core,&ranges,&mut labels)?;
+    let targets = finish(labels)?;
+    let jobs = plan()?;
+    let rows = array_offsets(&jobs,0)?;
+    if rows.len() != 16 { return None; }
+    let mut out = writer();
+    put(&mut out,b"{\"targets\":");
+    put(&mut out,&targets);
+    put(&mut out,b",\"tasks\":[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        let module_name = string(&jobs,item(&jobs,row,0))?;
+        let routine = string(&jobs,item(&jobs,row,1))?;
+        let full = std::template::render_two(b"@0@::@1@",&module_name,&routine)?;
+        let entry = field(&table,0,&full);
+        let base = unsigned(&table,item(&table,entry,1))?;
+        let offset = unsigned(&table,item(&table,entry,2))? as usize;
+        let size = unsigned(&table,item(&table,entry,3))? as usize;
+        if base%4 != 0 || size == 0 || size%4 != 0 || offset > image.len() ||
+           size > image.len()-offset { return None; }
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,b"{\"module\":");
+        token(&mut out,&jobs,item(&jobs,row,0))?;
+        put(&mut out,b",\"name\":");
+        token(&mut out,&jobs,item(&jobs,row,1))?;
+        put(&mut out,b",\"base\":");
+        number(&mut out,base);
+        put(&mut out,b",\"code\":");
+        std::byte_writer::decimal_words_le(&mut out,&image[offset..offset+size],false);
+        put(&mut out,b",\"target\":");
+        delegate(&mut out,&table,&routine)?;
+        put(&mut out,b",\"axes\":");
+        put_json(&mut out,&jobs,item(&jobs,row,2))?;
+        put(&mut out,b"}");
+    }
+    put(&mut out,b"]}");
+    finish(out)
+}
+
+// The CPU observations stay in traversal order. Only the independent
+// sweep of direct branches needs the instruction ranges in address order.
+fn bodies(out: &mut Writer, tasks: &[u8], executions: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let jobs = array_offsets(&tasks,field(&tasks,0,b"tasks"))?;
+    let rows = array_offsets(&executions,0)?;
+    if jobs.len() != 16 || rows.len() != 16 { return None; }
+    let mut raw: Vec<u8> = vec_new();
+    let mut prior = 0u64;
+    put(&mut out,b"[");
+    for step in 0usize..16 {
+        let mut least = u64::MAX;
+        let mut index = jobs.len();
+        for j in 0usize..jobs.len() {
+            if j >= jobs.len() { return None; }
+            let base = unsigned(&tasks,field(&tasks,jobs[j],b"base"))?;
+            if base >= prior && base < least { index = j; least = base; }
+        }
+        if index >= jobs.len() || index >= rows.len() || least >= 0x100000000 { return None; }
+        prior = least+1;
+        let job = jobs[index];
+        let module_name = string(&tasks,field(&tasks,job,b"module"))?;
+        let routine = string(&tasks,field(&tasks,job,b"name"))?;
+        let full = std::template::render_two(b"@0@::@1@",&module_name,&routine)?;
+        let label = encode(&full)?;
+        let code = std::json_array::little_endian_words(&tasks,field(&tasks,job,b"code"),4)?;
+        let ok = std::bytes::append(&mut raw,&code);
+        if !ok { return None; }
+        let visited = std::json::count(&executions,item(&executions,rows[index],1))?;
+        if step > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        put(&mut out,&label);
+        put(&mut out,b",");
+        number(&mut out,least);
+        put(&mut out,b",");
+        number(&mut out,raw.len() as u64);
+        put(&mut out,b",");
+        number(&mut out,visited as u64);
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    Some(raw)
+}
+
+fn linked(tasks: &[u8], executions: &[u8], width: &[u8], header: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let rows = array_offsets(&executions,0)?;
+    if rows.len() != 16 { return None; }
+    let mut out = writer();
+    put(&mut out,b"{\"targets\":");
+    put_json(&mut out,&tasks,field(&tasks,0,b"targets"))?;
+    put(&mut out,b",\"text_bytes\":");
+    number(&mut out,unsigned(&width,0)?);
+    put(&mut out,b",\"routines\":");
+    let raw = bodies(&mut out,&tasks,&executions)?;
+    put(&mut out,b",\"observed\":[");
+    let mut started = false;
+    let mut incomplete = rows.len();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        let calls = array_offsets(&executions,item(&executions,row,0))?;
+        for j in 0usize..calls.len() {
+            if j >= calls.len() { return None; }
+            if started { put(&mut out,b","); }
+            put_json(&mut out,&executions,calls[j])?;
+            started = true;
+        }
+        if !is_value(&executions,item(&executions,row,2),b"true") { incomplete = i; break; }
+    }
+    put(&mut out,b"]}");
+    let facts = finish(out)?;
+    // Run loan checks on a partial trace before reporting an incomplete
+    // caller. A broken handoff must retain the specific rejection reason.
+    let loans = collect(&facts)?;
+    if incomplete < rows.len() {
+        let job = item(&tasks,field(&tasks,0,b"tasks"),incomplete);
+        let ns = string(&tasks,field(&tasks,job,b"module"))?;
+        let name = string(&tasks,field(&tasks,job,b"name"))?;
+        let diagnostic = std::template::render_two(b"invalid writer caller @0@::@1@\n",&ns,&name)?;
+        eprint_bytes(&diagnostic);
+        return None;
+    }
+    project(&facts,&loans,&raw,&header)
+}
+
+// The archived report binds both original files. No caller can supply
+// replacement sites, assumptions or digests during a replay.
+fn archive(image: &[u8], core: &[u8], packet: &[u8]) -> Option<Vec<u8>> uses alloc,env,fs {
+    let mut extra = [0u8;1];
+    let more = os_arg(6,&mut extra);
+    if more != -2 { return None; }
+    let digest = std::sha256::hex(&image);
+    let identity = std::sha256::hex(&core);
+    let mut fields: Vec<u8> = vec_new();
+    std::json_members::add(&mut fields,b"image_sha256",&digest,true)?;
+    std::json_members::add(&mut fields,b"core_sha256",&identity,true)?;
+    std::json_members::add_value(&mut fields,b"sites",&packet,item(&packet,0,0))?;
+    std::json_members::add(&mut fields,b"assumptions",b"[\"valid caller-owned initialized buffers and typed ABI values\",\"exclusive writable output and Writer disjoint from all readable loans\",\"aligned incoming descriptors and private nonwrapping disjoint stack\"]",false)?;
+    let report = std::json_members::object(&fields)?;
+    let replay = os_arg(5,&mut extra);
+    if replay != -2 {
+        let saved = read_argument(5,16777216)?;
+        let previous = std::json_order::sorted_ascii(&saved)?;
+        if !equal(&report,&previous) { return None; }
+    }
+    let text = std::json_text::indented(&report,2)?;
+    std::bytes::concat(&text,b"\n")
+}
+
 fn run() -> Option<Vec<u8>> uses env, fs, alloc, io {
     let mut arg = [0u8;16];
     let n = os_arg(1, &mut arg);
@@ -278,8 +482,35 @@ fn run() -> Option<Vec<u8>> uses env, fs, alloc, io {
         if second != -2 { return None; }
         return plan();
     }
+    if equal(&arg[0..n as usize],b"archive") {
+        let image = read_argument(2,67108864)?;
+        let program = read_argument(3,67108864)?;
+        let raw = read_argument(4,16777216)?;
+        let packet = compact(&raw)?;
+        return archive(&image,&program,&packet);
+    }
+    if equal(&arg[0..n as usize],b"requests") {
+        let more = os_arg(5,&mut extra);
+        if more != -2 { return None; }
+        let image = read_argument(2,67108864)?;
+        let program = read_argument(3,67108864)?;
+        let core = compact(&program)?;
+        let metadata = read_argument(4,16777216)?;
+        let ranges = compact(&metadata)?;
+        return requests(&image,&core,&ranges);
+    }
     let raw = read_argument(2, 16777216)?;
     let d = compact(&raw)?;
+    if equal(&arg[0..n as usize],b"linked") {
+        let more = os_arg(6,&mut extra);
+        if more != -2 { return None; }
+        let observed = read_argument(3,67108864)?;
+        let executions = compact(&observed)?;
+        let value = read_argument(4,64)?;
+        let width = compact(&value)?;
+        let header = read_argument(5,65536)?;
+        return linked(&d,&executions,&width,&header);
+    }
     let loans = collect(&d)?;
     if equal(&arg[0..n as usize], b"loans") {
         let third = os_arg(3, &mut extra);

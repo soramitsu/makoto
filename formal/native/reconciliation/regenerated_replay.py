@@ -111,7 +111,7 @@ def checked_proof(bundle, folder, expected):
     """
     raw = read(folder/"observations.json", 2 << 20, "missing saved observations")
     check(digest(raw) == expected, "different saved observation")
-    _, full, memory, helpers, _ = operands.branch_replay.inputs(bundle)
+    _, full, memory, helpers, _ = operands.branch_helpers.replay_inputs(bundle)
     deps = full | memory | helpers
     src = extension(bundle, deps, json.loads(raw))
     reports = json.loads(read(folder/"reports.json", 1 << 20, "missing proof ledger"))
@@ -135,8 +135,8 @@ def replay(args, record):
     lean = args.lean_bin.resolve(strict=True)
     check(subprocess.check_output([lean/"lean", "--version"], text=True).startswith(
         "Lean (version 4.30.0,"), "requires Lean 4.30.0")
-    branch = operands.branch_replay
-    base, full, memory, helpers, pinned = branch.inputs(args.bundle)
+    branch = operands.branch_helpers
+    base, full, memory, helpers, pinned = branch.replay_inputs(args.bundle)
     deps = full | memory | helpers
     src = extension(args.bundle, deps, record)
     with TemporaryDirectory(prefix="sail-recheck-") as tmp:
@@ -152,7 +152,7 @@ def replay(args, record):
                                                        stack=262144, progress=bodies.trajectory.progress)
             bodies.verify({key: entire[key] for key in full}, base)
             prior = {key: entire[key] for key in helpers}
-            branch.helpers.verify_extension(prior, {key: entire[key] for key in memory})
+            branch.verify_extension(prior, {key: entire[key] for key in memory})
             check(prior == pinned["reports"], "different branch reports")
             reports = {key: entire[key] for key in src}
     total = verify(reports)

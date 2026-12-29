@@ -1,0 +1,150 @@
+// Tie the generator to the allocation edge, the 28-word column setup
+// and the sixteen receipt stores already checked for the same image.
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::byte_writer::decimal_words_le;
+use std::bytes::equal;
+use std::bytes::copy;
+use std::json::item;
+use std::json::field;
+use std::json::is_value;
+use std::json_value::unsigned;
+use std::little_endian::load32;
+use std::little_endian::load64;
+use std::bit_fields::relative;
+
+const START: u64 = 0x1000037a0;
+const END: u64 = 0x1000039b4;
+const TABLE: u64 = 0x10004a6d0;
+
+fn literals(data:&[u8]) -> bool {
+    if data.len() != 48 { return false; }
+    let expected = [7u64,1793530800000,100,200,300,500];
+    for i in 0usize..6usize {
+        if i >= 6 || load64(&data,8*i) != expected[i] { return false; }
+    }
+    true
+}
+
+fn table(data:&[u8], controls:bool) -> Option<u64> uses alloc {
+    if data.len() != 48 || !literals(&data) { return None; }
+    let mut changed = copy(&data)?;
+    for i in 0usize..48usize {
+        for bit in 0u32..8u32 {
+            if bit >= 8 || i >= data.len() || i >= changed.len() { return None; }
+            changed[i] = data[i] ^ (1u8 <<% bit);
+            if literals(&changed) { return None; }
+        }
+        if i >= data.len() || i >= changed.len() { return None; }
+        changed[i] = data[i];
+    }
+    if controls {
+        let tail = std::bytes::concat(&data[32..48],&data[16..32])?;
+        let swapped = std::bytes::concat(&data[0..16],&tail)?;
+        if literals(&data[0..40]) || literals(&swapped) { return None; }
+    }
+    Some(384)
+}
+
+// Recover branch destinations, loaded vector addresses and draw registers
+// from the input bytes after checking every operand against the model.
+fn transfers(raw:&[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    let branches = [36usize,89,96,116,117,132];
+    let kinds = b"[\"b\",\"eq\",\"hi\",\"hi\",\"cbz_x6\",\"b\"]";
+    put(&mut out,b"\"branches\":[");
+    for i in 0usize..6usize {
+        if i >= 6 || branches[i] >= 133 { return None; }
+        let offset = 4*branches[i];
+        let pc = START+(offset as u64);
+        let w = load32(&raw,offset);
+        let target = if w >> 26 == 5 { relative(pc,(w & 0x3ffffff) as u64,26,2) }
+                    else { relative(pc,((w >> 5) & 0x7ffff) as u64,19,2) };
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,b"["); number(&mut out,pc);
+        put(&mut out,b","); put_json(&mut out,&kinds,item(&kinds,0,i))?;
+        put(&mut out,b","); number(&mut out,target?); put(&mut out,b"]");
+    }
+    let draws = [39usize,48,90,99,108,118];
+    put(&mut out,b"],\"draws\":[");
+    for i in 0usize..6usize {
+        if i >= 6 || draws[i] > 129 { return None; }
+        let offset = 4*draws[i];
+        let w = load32(&raw,offset+12);
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,b"["); number(&mut out,START+(offset as u64));
+        put(&mut out,b","); number(&mut out,(w & 31) as u64); put(&mut out,b"]");
+    }
+    let loads = [16usize,18,28];
+    put(&mut out,b"],\"vector_loads\":[");
+    for i in 0usize..3usize {
+        if i >= 3 || loads[i] > 131 { return None; }
+        let offset = 4*loads[i];
+        let address = START+(offset as u64);
+        let adrp = load32(&raw,offset);
+        let ldr = load32(&raw,offset+4);
+        let imm = (((adrp >> 5) & 0x7ffff) <<% 2) | ((adrp >> 29) & 3);
+        let page = relative(address & 0xfffffffffffff000,imm as u64,21,12)?;
+        let pos = (((ldr >> 10) & 4095) as u64)*16;
+        if page > u64::MAX-pos { return None; }
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,b"["); number(&mut out,address);
+        put(&mut out,b","); number(&mut out,(ldr & 31) as u64);
+        put(&mut out,b","); number(&mut out,page+pos); put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+pub fn read(capture:&[u8], code:&[u8], doc:&[u8], image:&[u8], controls:bool) -> Option<Vec<u8>> {
+    if image.len() == 0 || capture.len() == 0 { return None; }
+    let pin = std::json_value::string(&capture,field(&capture,field(&capture,0,b"files"),b"measure"))?;
+    let digest = std::sha256::hex(&image);
+    if !equal(&pin,&digest) { return None; }
+    let entry = layout::address(&code,6)?;
+    let main = field(&capture,0,b"main");
+    if entry != 0x100003650 || entry != unsigned(&capture,field(&capture,main,b"start"))? { return None; }
+    let body = layout::body(&code,&doc,6,1564)?;
+    if body.len() != 6256 || load32(&body,332) != 0xb4009160 { return None; }
+    let setup = field(&capture,main,b"setup");
+    if std::json::count(&capture,setup)? != 28 { return None; }
+    for i in 0usize..28usize {
+        if i >= 28 || load32(&body,868+4*i) as u64 != unsigned(&capture,item(&capture,setup,i))? {
+            return None;
+        }
+    }
+    if body.len() < 868 { return None; }
+    let stores = arm::stores(&body[620..696])?;
+    if !is_value(&capture,field(&capture,field(&capture,0,b"receipts"),b"stores"),&stores) { return None; }
+    let raw = copy(&body[336..868])?;
+    let bits = arm::seed(&raw,controls)?;
+    let values = layout::vectors(&doc,&image,controls)?;
+    let data_bits = table(&values,controls)?;
+    let edges = transfers(&raw)?;
+    let mut out = writer();
+    put(&mut out,b"{\"start\":"); number(&mut out,START);
+    put(&mut out,b",\"end\":"); number(&mut out,END);
+    put(&mut out,b",\"table_address\":"); number(&mut out,TABLE);
+    put(&mut out,b",\"table\":[");
+    for i in 0usize..6usize {
+        if i >= 6 { return None; }
+        if i != 0 { put(&mut out,b","); }
+        number(&mut out,load64(&values,8*i));
+    }
+    put(&mut out,b"],\"words\":"); decimal_words_le(&mut out,&raw,false);
+    put(&mut out,b",\"image_sha256\":\""); put(&mut out,&digest);
+    put(&mut out,b"\",\"seed\":"); number(&mut out,0x0123456789abcdef);
+    put(&mut out,b",\"multiplier\":"); number(&mut out,0x2545f4914f6cdd1d);
+    put(&mut out,b",\"rejected_bits\":"); number(&mut out,bits);
+    put(&mut out,b",\"rejected_data_bits\":"); number(&mut out,data_bits);
+    put(&mut out,b",\"stores\":"); put(&mut out,&stores);
+    put(&mut out,b","); put(&mut out,&edges);
+    if controls {
+        put(&mut out,b",\"controls\":[\"truncated loop\",\"extra loop word\",\"short table\",\"swapped tariffs\",\"equivalent mask alias\",\"seed high halfword\",\"wrong constant page\",\"payment using divisor five\",\"stale payment fee\",\"swapped receipt amount\",\"skip the waiver draw\",\"wrong zero-divisor target\",\"unbacked vectors\",\"last vector cut short\",\"overlapping fixup\",\"last vector fixup\"]");
+    }
+    put(&mut out,b"}");
+    finish(out)
+}

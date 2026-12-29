@@ -1,0 +1,173 @@
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::json::item;
+use std::json::field;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::boolean;
+
+fn opcode(name: &[u8], mode: u8, positive: bool) -> bool {
+    if mode == 5 {
+        return if positive { equal(&name,b"ucvtf") } else { equal(&name,b"scvtf") };
+    }
+    if name.len() != 6 || mode > 4 || !equal(&name[0..4],b"fcvt") { return false; }
+    let suffix = b"npmza";
+    name[4] == suffix[mode as usize] && name[5] == (if positive { 117u8 } else { 115u8 })
+}
+
+pub fn classify(doc: &[u8]) -> Option<Vec<u8>> {
+    if doc.len() == 0 { return None; }
+    let rows = array_offsets(&doc,0)?;
+    let mut seen = [false;1024];
+    let mut count = 0usize;
+    let mut tags = 0usize;
+    let mut invalid = 0usize;
+    let mut out = writer();
+    let mut misses = writer();
+    put(&mut out,b"[[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        let target = string(&doc,item(&doc,row,4))?;
+        let into = equal(&target,b"zexecute_aarch64_instrs_vector_arithmetic_unary_fp16_conv_int_sisd");
+        let tie = equal(&target,b"zexecute_aarch64_instrs_vector_arithmetic_unary_fp16_conv_float_tieaway_sisd");
+        if !into && !tie && !equal(&target,b"zexecute_aarch64_instrs_vector_arithmetic_unary_fp16_conv_float_bulk_sisd") {
+            continue;
+        }
+        let w = unsigned(&doc,item(&doc,row,0))?;
+        let tag = unsigned(&doc,item(&doc,row,1))?;
+        let name = string(&doc,item(&doc,row,2))?;
+        let inner = string(&doc,item(&doc,row,3))?;
+        if tag >= 1024 || w > 0xffffffff { return None; }
+        let half = std::bytes::find(&inner,b"_fp16_conv_",0) < inner.len();
+        let width = if half { 16u64 } else if (w & 0x400000) == 0 { 32u64 } else { 64u64 };
+        let scalar = std::bytes::ends_with(&inner,b"_sisd");
+        if width == 0 { return None; }
+        let lanes = if scalar { 1u64 } else if (w & 0x40000000) != 0 { 128/width } else { 64/width };
+        if !scalar && lanes == 1 {
+            if invalid >= 12 { return None; }
+            if invalid != 0 { put(&mut misses,b","); }
+            number(&mut misses,w);
+            invalid += 1;
+            continue;
+        }
+        let mode = if into { 5u8 } else if tie { 4u8 } else { (((w >> 11) & 2) | ((w >> 23) & 1)) as% u8 };
+        let positive = (w & 0x20000000) != 0;
+        if (w & 1023) != 32 || !opcode(&name,mode,positive) || count >= 96 || tags >= 49 { return None; }
+        if !seen[tag as usize] { seen[tag as usize] = true; tags += 1; }
+        if count != 0 { put(&mut out,b","); }
+        count += 1;
+        put(&mut out,b"{\"word\":"); number(&mut out,w);
+        put(&mut out,b",\"tag\":"); number(&mut out,tag);
+        put(&mut out,b",\"width\":"); number(&mut out,width);
+        put(&mut out,b",\"count\":"); number(&mut out,lanes);
+        put(&mut out,b",\"to_float\":");
+        if into { put(&mut out,b"true"); } else { put(&mut out,b"false"); }
+        put(&mut out,b",\"unsigned\":");
+        if positive { put(&mut out,b"true"); } else { put(&mut out,b"false"); }
+        put(&mut out,b",\"mode\":");
+        if into { put(&mut out,b"-1"); } else { number(&mut out,mode as u64); }
+        put(&mut out,b"}");
+    }
+    if invalid != 12 || tags != 48 || count != 96 { return None; }
+    let rejected = finish(misses)?;
+    put(&mut out,b"],[");
+    put(&mut out,&rejected);
+    put(&mut out,b"]]");
+    let result_bytes = finish(out)?;
+    if result_bytes.len() == 0 { return None; }
+    Some(result_bytes)
+}
+
+fn valid(width: u32, lanes: usize) -> bool {
+    if width == 16 { return lanes == 1 || lanes == 4 || lanes == 8; }
+    if width == 32 { return lanes == 1 || lanes == 2 || lanes == 4; }
+    width == 64 && (lanes == 1 || lanes == 2)
+}
+
+pub fn read(doc: &[u8], fixed: bool) -> Option<Vec<Form>> {
+    let rows = array_offsets(&doc,0)?;
+    if (fixed && rows.len() != 80) || (!fixed && rows.len() != 96) { return None; }
+    let mut forms: Vec<Form> = vec_new();
+    let mut seen = [false;1024];
+    let mut tags = 0usize;
+    let mut floats = 0usize;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() || floats >= 17 || tags >= 49 { return None; }
+        let row = rows[i];
+        let word = unsigned(&doc,field(&doc,row,b"word"))?;
+        let tag = unsigned(&doc,field(&doc,row,b"tag"))?;
+        let width = unsigned(&doc,field(&doc,row,b"width"))?;
+        let lanes = unsigned(&doc,field(&doc,row,b"count"))?;
+        let mode = std::json_value::signed(&doc,field(&doc,row,b"mode"))?;
+        let positive = boolean(&doc,field(&doc,row,b"unsigned"))?;
+        let into = boolean(&doc,field(&doc,row,b"to_float"))?;
+        if width > 64 || lanes > 8 || word > 0xffffffff || tag >= 1024 ||
+           (word & 1023) != 32 || ((word & 0x20000000) != 0) != positive ||
+           mode < -1 || mode > 4 || into != (mode == -1) || !valid(width as u32,lanes as usize) { return None; }
+        if !seen[tag as usize] { seen[tag as usize] = true; tags += 1; }
+        if into { floats += 1; }
+        for j in 0usize..forms.len() {
+            if j >= forms.len() || forms[j].word == word as u32 { return None; }
+        }
+        let f = Form { word:word as u32, tag:tag, width:width as u32, count:lanes as usize,
+                       unsigned:positive, mode:if into { 5u8 } else { mode as% u8 } };
+        let reserved = vec_try_reserve(&mut forms,1);
+        if !reserved { return None; }
+        vec_push(&mut forms,f);
+    }
+    if fixed && (tags != 40 || floats != 0 || forms.len() != 80) { return None; }
+    if !fixed && (tags != 48 || floats != 16 || forms.len() != 96) { return None; }
+    Some(forms)
+}
+
+fn lane(f: &Form, bits: u64, control: u64) -> Option<[u64;2]> {
+    let w = f.width;
+    let result_bits = if f.mode == 5 {
+        let rounding = ((control >> 22) & 3) as% u8;
+        std::binary_conversion::from_integer(bits,w,f.unsigned,w,rounding)?
+    } else {
+        // FZ16 is separate. AH disables FZ, while FIZ by itself flushes
+        // without raising the input-denormal exception.
+        let tiny = if w == 16 { bits & 0x7fff } else if w == 32 { bits & 0x7fffffff }
+                   else { bits & 0x7fffffffffffffff };
+        let threshold = if w == 16 { 1024u64 } else if w == 32 { 8388608u64 } else { 4503599627370496u64 };
+        let flush = if w == 16 { (control & 0x80000) != 0 } else { (control & 0x1000002) == 0x1000000 };
+        if tiny < threshold && (flush || (w != 16 && (control & 1) != 0)) {
+            let flags = if w != 16 && tiny != 0 && flush { 128u64 } else { 0u64 };
+            return Some([0,flags]);
+        }
+        std::binary_conversion::to_integer(bits,w,w,f.unsigned,f.mode)?
+    };
+    let status = if result_bits.invalid { 1u64 } else if result_bits.overflow { 20u64 }
+                 else if result_bits.inexact { 16u64 } else { 0u64 };
+    Some([result_bits.bits,status])
+}
+
+pub fn convert(form: &Form, source: [u64;2], dest: [u64;2], control: u64) -> Option<[u64;3]> {
+    let w = form.width;
+    if w == 0 || w > 64 || form.count == 0 || form.count > 8 || !valid(w,form.count) { return None; }
+    let mask = u64::MAX >> (64-w);
+    let merge = form.count == 1 && (control & 4) != 0;
+    let mut output = [0u64;3];
+    if merge {
+        output[0] = dest[0] & !mask;
+        output[1] = dest[1];
+    }
+    for i in 0usize..form.count {
+        if i >= 8 { return None; }
+        let offset = (i as u32) *% w;
+        let index = (offset / 64) as usize;
+        let shift = offset % 64;
+        if index >= 2 || shift >= 64 { return None; }
+        let bits = (source[index] >> shift) & mask;
+        let part = lane(&form,bits,control)?;
+        output[index] = output[index] | (part[0] <<% shift);
+        output[2] = output[2] | part[1];
+    }
+    Some(output)
+}

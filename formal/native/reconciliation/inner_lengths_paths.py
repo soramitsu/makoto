@@ -1,7 +1,7 @@
 """Paired lexical and control-flow readers for multi-call decoder selectors."""
 from collections import Counter
 import re
-from open_operands import abi,check
+from execution_dimensions import abi, check
 import execution_writes_paths as paths
 
 LEVEL = {"VL":"unit","SVL":"unit","esize":"assert","fltsize":"assert","idxdsize":"assert"}
@@ -302,9 +302,9 @@ def size_trace(text,rd,key,fields,at):
 
 def insert_keys(text,rd,fields):
     import execution_writes_values as val
-    import scalar_guards
+    import operand_proofs as proof
     check(fields["zimm4"]==[11,4] and fields["zimm5"]==[16,5],"insert fields")
-    _,_,evidence = scalar_guards.code_guard("imm5",text,rd.code)
+    _,_,evidence = proof.scalar_guard("imm5",text,rd.code)
     ctx = val.Context(text,rd.code,fields,{})
     check(ctx.sail.expression("size")==("lowest",("id","imm5")) and
           ctx.sail.expression("esize")==("shl",("lit","8"),("id","size")),

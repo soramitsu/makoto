@@ -1275,12 +1275,16 @@ fn one_bit_staggers_short_and_deep_cuts_in_reflected_cells() {
     for (depth, phase, part, divisor) in [
         (7, 0, 3, 32),
         (7, 1, 205, 512),
+        (7, 1, 9, 32),
         (7, 3, 51, 256),
+        (7, 3, 49, 128),
+        (7, 3, 29, 64),
         (7, 5, 5, 16),
         (7, 5, 11, 32),
         (7, 5, 51, 256),
         (7, 2, 23, 256),
         (7, 2, 9, 64),
+        (7, 2, 23, 128),
         (7, 2, 7, 32),
         (7, 2, 7, 16),
         (7, 2, 15, 32),
@@ -1302,6 +1306,7 @@ fn one_bit_staggers_short_and_deep_cuts_in_reflected_cells() {
         (9, 3, 3, 64),
         (9, 1, 43, 128),
         (9, 6, 11, 25),
+        (9, 6, 31, 64),
         (10, 5, 1, 48),
         (10, 2, 2, 5),
         (10, 1, 1, 8),
@@ -1315,6 +1320,10 @@ fn one_bit_staggers_short_and_deep_cuts_in_reflected_cells() {
             } else if depth == 8 {
                 // The cut near 3/16 comes after both center probes.
                 (1200, 1u64 << (width - 11), grid / 4, 30_720)
+            } else if depth == 9 && part == 31 {
+                // The probe just below the midpoint follows both
+                // probes near 7/16, on the twelfth or thirteenth pass.
+                (1200, 1u64 << (width - 11), grid / 4, 29_184)
             } else {
                 (1200, 1u64 << (width - 11), grid / 4, 26_624)
             };
@@ -1986,8 +1995,8 @@ fn one_bit_refines_thirds_on_retry_and_behind_a_shared_guard() {
 
 #[test]
 fn one_bit_limits_the_fine_grid_when_both_changes_are_visible() {
-    check_pair_budget(32, [0x2812_3456, 0x93ab_cdef], 2_048);
-    check_pair_budget(16, [0x2812, 0x93ab], 2_048);
+    check_pair_budget(32, [0x2812_3456, 0x93ab_cdef], 2_016);
+    check_pair_budget(16, [0x2812, 0x93ab], 1_984);
 }
 
 #[test]
@@ -1998,6 +2007,9 @@ fn one_bit_cancelled_pair_keeps_the_bisection_reserve() {
 #[test]
 fn one_bit_fine_grid_uses_distinct_cuts_on_short_words() {
     check_pair_budget(16, [0x2812, 0x29ab], 34_816);
+    // After two flat grids, rounding the 31/64 cut to half a
+    // 32-value cell would repeat the midpoint.
+    check_pair_budget(16, [0x2812, 0x2895], 34_816);
     // Reach the final flat retry. Reusing its cuts during the fine
     // sweep would repeat an input even with rounding to 16 bits.
     let mut seen = std::collections::HashSet::new();
@@ -2033,7 +2045,7 @@ fn check_pair_budget(width: u32, points: [u64; 2], max_attempts: usize) {
     if max_attempts > 4096 {
         assert!(counts[3] > 4096);
     } else {
-        // Two optional landmarks per cell and up to 256 gap splits.
+        // 352 optional landmarks and up to 160 gap splits.
         // Word edges and visible changes can save some attempts.
         assert!((504..=512).contains(&(counts[3] - counts[0])));
     }

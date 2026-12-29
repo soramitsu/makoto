@@ -605,7 +605,7 @@ fn observe(out: &mut Writer, name: &[u8], s: &State, a: &Case, mem: &[u64], pc: 
     Some(())
 }
 
-fn execute_word(s: &mut State, a: &Case, mem: &mut [u64], w: u32, pc: u64) -> Option<()> {
+fn execute_word(s: &mut State, a: &Case, mem: &mut [u64], w: u32, pc: u64, unsafe_tag: &mut bool) -> Option<()> {
     let d = (w&31) as usize;
     let n = ((w>>5)&31) as usize;
     let m = ((w>>16)&31) as usize;
@@ -623,7 +623,12 @@ fn execute_word(s: &mut State, a: &Case, mem: &mut [u64], w: u32, pc: u64) -> Op
         let ptr = base(&s,n)?;
         if d == 31 { return None; }
         if ptr == POS && a.kind >= 10 && !marker(&a) {
-            if a.rel != 0 || imm != 1 { return None; }
+            if a.rel != 0 || imm != 1 {
+                // No callee event exists yet. Preserve the cause of this
+                // rejection for the independent writer-domain observer.
+                unsafe_tag = tagged(&a);
+                return None;
+            }
             s.x[d] = Word::Symbol(AFTER_TAG);
         } else {
             if ptr < TOP-4096 || ptr > TOP+4096 || imm >= 4096 { return None; }
@@ -697,7 +702,8 @@ fn execute_word(s: &mut State, a: &Case, mem: &mut [u64], w: u32, pc: u64) -> Op
     Some(())
 }
 
-fn interpret(r: &Routine, kind: usize, args: &[u64;8], seen: &mut [u8], out: &mut Writer, name: &[u8], tags: bool)
+fn interpret(r: &Routine, kind: usize, args: &[u64;8], seen: &mut [u8], out: &mut Writer, name: &[u8],
+             tags: bool, unsafe_tag: &mut bool)
     -> Option<u64> uses alloc
     ensures match result { Some(_) => r.count > 0 && r.count <= 512 && seen.len() >= r.count,
                            None => true, }
@@ -749,7 +755,7 @@ fn interpret(r: &Routine, kind: usize, args: &[u64;8], seen: &mut [u8], out: &mu
                    (r.words[at+1]&0xff00001f) != 0x54000002 { return None; }
                 seen[at+1] = 1;
             }
-            execute_word(&mut s,&a,&mut mem,w,r.base+pc)?;
+            execute_word(&mut s,&a,&mut mem,w,r.base+pc,&mut unsafe_tag)?;
         }
         if s.x[31] != Word::Bits(0) || s.x[18] != Word::Invalid { return None; }
         pc = next;
@@ -759,8 +765,8 @@ fn interpret(r: &Routine, kind: usize, args: &[u64;8], seen: &mut [u8], out: &mu
 
 pub fn execute(r: &Routine, kind: usize, args: &[u64;8], seen: &mut [u8]) -> Option<u64> {
     let mut out = writer();
-    let row = interpret(&r,kind,&args,&mut seen,&mut out,b"",false);
-    row
+    let mut unsafe_tag = false;
+    interpret(&r,kind,&args,&mut seen,&mut out,b"",false,&mut unsafe_tag)
 }
 
 pub fn capture(r: &Routine, kind: usize, args: &[u64;8], seen: &mut [u8], name: &[u8], tags: bool, data: &mut [u8])
@@ -769,10 +775,14 @@ pub fn capture(r: &Routine, kind: usize, args: &[u64;8], seen: &mut [u8], name: 
     if kind < 10 || kind > 26 || name.len() == 0 { return None; }
     let mut out = writer();
     put(&mut out,b"{\"events\":[");
-    let result_code = interpret(&r,kind,&args,&mut seen,&mut out,&name,tags);
+    let mut unsafe_tag = false;
+    let result_code = interpret(&r,kind,&args,&mut seen,&mut out,&name,tags,&mut unsafe_tag);
     match result_code {
         Some(_) => { put(&mut out,b"],\"ok\":true}"); },
-        None => { put(&mut out,b"],\"ok\":false}"); },
+        None => {
+            if unsafe_tag { put(&mut out,b"],\"ok\":false,\"unsafeTag\":true}"); }
+            else { put(&mut out,b"],\"ok\":false}"); }
+        },
     }
     let bytes = finish(out)?;
     let n = bytes.len();

@@ -13,9 +13,8 @@ import sys
 import tempfile
 
 if __package__:
-    from . import adapter_call, count_core, carry_run, grouped_verify as audit
+    from . import count_core, carry_run, grouped_verify as audit
 else:
-    import adapter_call
     import count_core
     import carry_run
     import grouped_verify as audit
@@ -25,7 +24,7 @@ import mixes
 HERE = Path(__file__).resolve().parent
 expect, require, verify = audit.expect, audit.require, audit.verify
 PRINTS = {
-    "AdapterCall": ("A64.AdapterCall", " ".join(adapter_call.TARGETS)),
+    "AdapterCall": ("A64.AdapterCall", " ".join(audit.CALL_PLAN["targets"])),
     "CountCore": ("Batch", "countRoomRecordEq countCoreFastEq countCoreMachineEq countCoreBatch"),
     "CountMachine": ("A64.Count", "endian llvmInventory fastRegisters headRoundTrip entryEq "
                      "liftedFast liftedSlow"),
@@ -41,19 +40,7 @@ PRINTS = {
 
 def checked(name, out, *, prints=PRINTS):
     ns, targets = prints[name]
-    # Lean 4.30 splits the full list for long qualified theorem names.
-    # Accept exactly that spelling, retaining the original log for hashing.
-    wrapped = "depends on axioms: [propext,\n Classical.choice,\n Quot.sound]"
-    report = (out / (name + ".log")).read_text()
-    lines = report.replace(wrapped, wrapped.replace("\n", "")).splitlines()
-    allowed = ("does not depend on any axioms", "depends on axioms: [propext]",
-               "depends on axioms: [propext, Quot.sound]",
-               "depends on axioms: [propext, Classical.choice, Quot.sound]")
-    expect(name + " output count", len(lines), len(targets.split()))
-    for target, line in zip(targets.split(), lines):
-        prefix = f"'NiuePay.{ns}.{target}' "
-        require(line.startswith(prefix) and line[len(prefix):] in allowed, "unexpected dependencies " + line)
-    return lines
+    return audit.dependencies(out / (name + ".log"), ns, targets.split())
 
 
 COUNT_BODY = "1e3ec42918302897c0de240cc068e0180907b79e66deb7f875d41d879dc0fee9"
@@ -107,10 +94,10 @@ def generate(root, prev, out, objdump=None, *, saved=None):
     prior = previous / "measure"
     linked = verify.arm.adapter_link(image)
     require(linked == verify.arm.adapter_link(prior), "different adapter bytes or addresses")
-    for name, digest in adapter_call.IMAGES.items():
+    for name, digest in audit.CALL_PLAN["images"].items():
         expect("prior image", mixes.digest(root / name / "measure"), digest)
-    call = adapter_call.generate(image, out, {"address": hex(linked[1]),
-                                              "image_sha256": mixes.digest(image)})
+    call = audit.generate_call(image, out, {"address": hex(linked[1]),
+                                            "image_sha256": mixes.digest(image)})
     expect("batch address", call["batch"], meta["grouped"]["entry"]["address"])
     expect("adapter", audit.check_adapter(image, prev), meta["grouped"]["adapter"])
     report = {"manifest_sha256": mixes.digest(primary / "manifest.json"), "core": core,

@@ -14,13 +14,12 @@ import struct
 import z3 as z
 
 if __package__:
-    from . import image_integrity, isa_runtime as rt, isa_sail as sail, isa_sleigh as sl
+    from . import image_integrity, isa_runtime as rt, isa_sleigh as sl
     from . import handler_binding, path_evidence, residual_verify
 else:
     import handler_binding
     import image_integrity
     import isa_runtime as rt
-    import isa_sail as sail
     import isa_sleigh as sl
     import path_evidence
     import residual_verify
@@ -139,17 +138,10 @@ def prove(data, sites, out, lean_bin):
 
 def fields(path, ops):
     raw = path_evidence.read_regular(path, 3*1024*1024, "invalid Sail file")
-    check(sha256(raw).hexdigest() == sail.SHA256, "wrong Sail revision")
-    clauses = sail.patterns(raw.decode())
-    names = {**sail.SPELLINGS, 525: "ldadd", 90: "blr"}
+    check(sha256(raw).hexdigest() == rt.cross.SAIL_SHA256, "wrong Sail revision")
+    names = {**rt.cross.spellings(), 525: "ldadd", 90: "blr"}
     tags = Counter()
-    for op in ops:
-        word = int.from_bytes(op.ins.bytes, "little")
-        hits = [c for c in clauses if word & c[0] == c[1]]
-        check(len(hits) == 1, "ambiguous counter opcode")
-        tag = hits[0][2]
-        parts = sail.extract(hits[0], word, spellings=names)
-        check(op.ins.mnemonic in names[tag].split(), "wrong counter opcode")
+    for (tag,), parts in rt.cross.sail_decode(raw, "counter", ops, names):
         if tag == 525:
             check(parts == dict(Rt=9, Rn=9, opc=0, Rs=10, R=0, A=0, size=3),
                   "unrecognized atomic fields")
@@ -296,7 +288,7 @@ def inspect(data, sail_path, proof, cadical=None, mutations=False):
                        handler=handler,
                        batch_sha256=sha256(regions["batch"]).hexdigest(),
                        extension=dict(pcode=pcode, local_paths=paths, words=len(ops),
-                                      first_masks=masks, sail=sail.SHA256, sla=sl.SLA,
+                                      first_masks=masks, sail=rt.cross.SAIL_SHA256, sla=sl.SLA,
                                       certificate=receipt, rejected=rejected),
                        boundaries=BOUNDARIES.copy())
 

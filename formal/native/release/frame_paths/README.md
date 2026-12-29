@@ -25,7 +25,7 @@ release=formal/native/release
 sh "$release/frame_paths/test.sh"
 sh "$release/control_bounds.sh" --image "$IMAGE" --core "$CORE" --out "$work/bounds"
 sh "$release/crc64_progress.sh" --image "$IMAGE" --core "$CORE" --out "$work/crc64"
-python3 -B "$release/link_slot_memory_header.py" --progress "$work/bounds" \
+sh "$release/link_slot_memory_header.sh" --progress "$work/bounds" \
     "$IMAGE" "$CORE" "$work/header"
 for name in write_frame seal_frame
 do
@@ -67,12 +67,12 @@ The [reader renderer](src/bounded.mkt) checks the instruction coverage,
 the two calls to the word reader at byte offsets 23 and 31 and the
 default wrapper target. It selects the live symbolic assignments and
 generates the refinement and linked progress modules. The
-[observer](../link_slot_memory_header.py) checks the Core layout and
+[observer](../../frame_trace/src/main.mkt) checks the Core layout and
 records the returned tag at the exact size limit for both the inclusive
 comparison and its strict control.
 
 ```sh
-python3 -B "$release/link_slot_memory_header.py" --streaming "$work/bounds" \
+sh "$release/link_slot_memory_header.sh" --streaming "$work/bounds" \
     "$IMAGE" "$CORE" "$work/streaming"
 ```
 

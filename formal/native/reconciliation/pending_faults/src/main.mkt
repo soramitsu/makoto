@@ -1,3 +1,5 @@
+use std::json_members::add;
+use std::json_members::object;
 use std::byte_fields::column;
 use std::byte_fields::line;
 use std::byte_fields::Span;
@@ -60,6 +62,198 @@ fn marked(raw: &[u8], anchors: &[u8]) -> Option<Vec<u8>> uses alloc,io {
     match replace_unique(&raw,&expected,&inserted) {
         Some(value) => Some(value), None => fail(b"wrong unmatched exit site"),
     }
+}
+
+// Keep the original dispatch-stream order for the reset experiments. Only
+// an initial SEE and a constrained response select a concrete trial.
+fn probe(request: &[u8], response: &[u8], out: &mut Vec<u8>) -> Option<u8> uses alloc {
+    let mut args = [0i128;4];
+    let mut offset = 0usize;
+    for i in 0usize..4 {
+        if i >= 4 { return None; }
+        let part = word(&request,offset)?;
+        args[i] = parse_i128(&request[part.start..part.end])?;
+        offset = part.end;
+    }
+    match word(&request,offset) { Some(_) => { return None; }, None => {}, }
+    if args[2] != -1 || !starts_with(&response,b"C ") { return Some(0); }
+    if (args[0] != 1 && args[0] != 2) || args[3] != 0 || args[1] < 0 || args[1] > 4294967295 {
+        return None;
+    }
+    let location = word(&response,2)?;
+    let last = word(&response,location.end)?;
+    let tag = parse_u64(&response[last.start..last.end])?;
+    match word(&response,last.end) { Some(_) => { return None; }, None => {}, }
+    let thumb = args[0] == 2;
+    let isa = if thumb { copy(b"T32")? } else { copy(b"A32")? };
+    let op = args[1] as u64;
+    let mut key = writer();
+    put(&mut key,&isa);
+    put(&mut key,b"-");
+    std::byte_writer::hexadecimal(&mut key,op,8);
+    let name = finish(key)?;
+    let mut ram = writer();
+    if thumb { put(&mut ram,b"[1,1,"); } else { put(&mut ram,b"[1,0,"); }
+    number(&mut ram,if thumb { op/65536 } else { op%65536 });
+    put(&mut ram,b",");
+    number(&mut ram,if thumb { op%65536 } else { op/65536 });
+    put(&mut ram,b"]");
+    let cells = finish(ram)?;
+    let mut data: Vec<u8> = vec_new();
+    let value = digits(op)?;
+    let code = digits(tag)?;
+    add(&mut data,b"isa",&isa,true)?;
+    add(&mut data,b"word",&value,false)?;
+    add(&mut data,b"tag",&code,false)?;
+    add(&mut data,b"location",&response[location.start..location.end],true)?;
+    add(&mut data,b"ram",&cells,false)?;
+    let row = object(&data)?;
+    add(&mut out,&name,&row,false)?;
+    if thumb { Some(2) } else { Some(1) }
+}
+
+fn select(requests: &[u8], responses: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut cases: Vec<u8> = vec_new();
+    let mut q = 0usize;
+    let mut r = 0usize;
+    let mut arm = 0usize;
+    let mut thumb = 0usize;
+    while q < requests.len()
+        decreases requests.len()-q
+    {
+        let left = line(&requests,q)?;
+        let right = line(&responses,r)?;
+        if left.next <= q || right.next <= r || arm > 17 || thumb > 6 { return None; }
+        let op = probe(&requests[left.start..left.end],&responses[right.start..right.end],&mut cases)?;
+        if op == 1 { arm += 1; }
+        if op == 2 { thumb += 1; }
+        q = left.next;
+        r = right.next;
+    }
+    if arm != 17 || thumb != 6 || r != responses.len() { return None; }
+    std::json_members::ordered_object(&cases)
+}
+
+// Expose the exception layout from the fixed translation unit to the
+// observer. Never execute a C observer supplied by the archive itself.
+fn fixed(code: &[u8], header: &[u8], driver: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let start = find(&code,b"enum kind_zexception {",0);
+    let row = find(&code,b"struct zexception {",start);
+    let stop = find(&code,b"\n};",row);
+    if start >= row || row >= stop || stop > code.len() || code.len()-stop < 3 ||
+        find(&code,b"struct zexception *current_exception = NULL;",0) >= code.len() { return None; }
+    let before = b"    if (have_exception)\n        return 4;";
+    let mut text = writer();
+    put(&mut text,b"    if (!have_exception || current_exception->kind != Kind_zError_ConstrainedUnpredictable)\n");
+    put(&mut text,b"        return 4;\n    gmp_printf(\"escaped constrained %llu %u %llu %Zd\\n\",\n");
+    put(&mut text,b"               (unsigned long long)z_PC, (unsigned)z__ThisInstrEnc,\n");
+    put(&mut text,b"               (unsigned long long)z__ThisInstr, zSEE);\n    return 0;");
+    let after = finish(text)?;
+    let changed = replace_unique(&driver,&before,&after)?;
+    let mut out = writer();
+    put(&mut out,&header);
+    put(&mut out,&code[start..stop+3]);
+    put(&mut out,b"\nextern struct zexception *current_exception;\n\x00");
+    put(&mut out,&changed);
+    finish(out)
+}
+
+fn bound(doc: &[u8], key: &[u8], data: &[u8]) -> Option<()> uses alloc {
+    let info = index(&doc,0)?;
+    let expected = string(&doc,get(&info,&key)?)?;
+    let actual = std::sha256::hex(&data);
+    if !equal(&expected,&actual) { return None; }
+    Some(())
+}
+
+fn bind_builds(stopped: &[u8], repaired: &[u8], build: &[u8], sources: &[u8], header: &[u8], driver: &[u8])
+    -> Option<()> uses alloc {
+    let prior = index(&stopped,0)?;
+    let fixed_info = index(&repaired,0)?;
+    let native = index(&build,0)?;
+    let compiled = index(&build,get(&native,b"inputs")?)?;
+    let pins = index(&sources,0)?;
+    let model = get(&fixed_info,b"model")?;
+    if !same_encoded(&stopped,get(&prior,b"model")?,&sources,get(&pins,b"marked")?) ||
+       !same_encoded(&stopped,get(&prior,b"inputs")?,&sources,get(&pins,b"runtime")?) ||
+       !same_encoded(&repaired,model,&sources,get(&pins,b"model")?) ||
+       !same_encoded(&repaired,model,&build,get(&compiled,b"armv9.c")?) ||
+       !same_encoded(&repaired,get(&fixed_info,b"object")?,&build,get(&native,b"object_sha256")?) {
+        return None;
+    }
+    bound(&repaired,b"header",&header)?;
+    bound(&repaired,b"driver",&driver)
+}
+
+fn hash_file(out: &mut Vec<u8>, name: &[u8], data: &[u8]) -> Option<()> uses alloc {
+    let pin = std::sha256::hex(&data);
+    add(&mut out,&name,&pin,true)
+}
+
+fn inventory(cases: &[u8]) -> Option<usize> uses alloc {
+    let rows = index(&cases,0)?;
+    if rows.keys.len() != 23 { return None; }
+    let mut tags = std::byte_pool::pool();
+    let mut arm = 0usize;
+    for i in 0usize..rows.keys.len() {
+        if i >= rows.keys.len() || arm > 23 { return None; }
+        let row = index(&cases,rows.keys[i].value)?;
+        let isa = get(&row,b"isa")?;
+        if is_value(&cases,isa,b"\"A32\"") { arm += 1; }
+        else if !is_value(&cases,isa,b"\"T32\"") { return None; }
+        let tag = digits(unsigned(&cases,get(&row,b"tag")?)?)?;
+        let ordinal = std::byte_pool::intern(&mut tags,&tag)?;
+    }
+    if arm != 17 { return None; }
+    Some(std::byte_pool::size(&tags))
+}
+
+// Compare the same snapshots whose bytes are hashed in the report.
+// A paired audit always requires a repaired trace for every case.
+fn qualify(cases: &[u8]) -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let traces = read_argument(3,8388608)?;
+    let exits = read_argument(4,8388608)?;
+    let original = read_argument(5,1048576)?;
+    let before = sorted_ascii(&traces)?;
+    let after = sorted_ascii(&exits)?;
+    let baseline = sorted_ascii(&original)?;
+    if equal(&after,b"null") { return fail(b"wrong exit set"); }
+    let count = compare(&cases,&before,&after,&baseline)?;
+    let tags = digits(inventory(&cases)? as u64)?;
+    let body = render(&cases)?;
+    if occurrences(&body,b"#print axioms") != 24 { return None; }
+    let stopped = input(6)?;
+    let repaired = input(7)?;
+    let build = input(8)?;
+    let sources = input(9)?;
+    let header = read_argument(10,1048576)?;
+    let driver = read_argument(11,1048576)?;
+    bind_builds(&stopped,&repaired,&build,&sources,&header,&driver)?;
+    let theory = read_argument(12,1048576)?;
+    let machine = read_argument(13,1048576)?;
+    let mut files: Vec<u8> = vec_new();
+    hash_file(&mut files,b"DispatchPending.lean",&theory)?;
+    hash_file(&mut files,b"thumb_machine.c",&machine)?;
+    let inputs = object(&files)?;
+    let pins = index(&sources,0)?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"cases",&count,false)?;
+    add(&mut fields,b"encodings",b"{\"A32\":17,\"T32\":6}",false)?;
+    add(&mut fields,b"tags",&tags,false)?;
+    add(&mut fields,b"stopped",&stopped,false)?;
+    add(&mut fields,b"escaped",&repaired,false)?;
+    add(&mut fields,b"inputs",&inputs,false)?;
+    std::json_members::add_value(&mut fields,b"sites",&sources,get(&pins,b"sites")?)?;
+    hash_file(&mut fields,b"proof",&body)?;
+    hash_file(&mut fields,b"original",&original)?;
+    hash_file(&mut fields,b"traces",&traces)?;
+    hash_file(&mut fields,b"exits",&exits)?;
+    let report = object(&fields)?;
+    let mut out = writer();
+    put(&mut out,&report);
+    put(&mut out,b"\x00");
+    put(&mut out,&body);
+    finish(out)
 }
 
 fn fields() -> Option<Vec<u8>> uses alloc {
@@ -398,6 +592,21 @@ fn input(i: usize) -> Option<Vec<u8>> uses alloc,env,fs {
 
 fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
     let mode = path_argument(1)?;
+    if equal(&mode,b"select") {
+        let req = read_argument(2,16777216)?;
+        let res = read_argument(3,16777216)?;
+        return select(&req,&res);
+    }
+    if equal(&mode,b"fixed") {
+        let code = read_argument(2,536870912)?;
+        let header = read_argument(3,1048576)?;
+        let source = read_argument(4,1048576)?;
+        return fixed(&code,&header,&source);
+    }
+    if equal(&mode,b"qualify") {
+        let cases = input(2)?;
+        return qualify(&cases);
+    }
     if equal(&mode,b"mark") {
         let raw = read_argument(2,536870912)?;
         let anchors = input(3)?;

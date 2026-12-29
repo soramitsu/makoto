@@ -211,6 +211,17 @@ jq '.stack' "$trace" > "$temp/stack"
 "$bin" open-result "$temp/observed" > "$temp/c"
 "$bin" open-calls "$temp/calls" > "$temp/d"
 "$bin" open-stack "$temp/stack" > "$temp/e"
+jq '{ids:{"frame::inspect_header_bounded":71},entries:{
+    "frame::inspect_header_bounded":{code:(.seen|map(0))},
+    "frame::read_word":{base:.read_word,code:.code}}}' "$temp/stack" > "$temp/bounded"
+jq '{seen:(.seen|map(.[1])),calls:[.read_word]}' "$temp/stack" > "$temp/execution"
+"$bin" linked-stack "$temp/bounded" "$temp/execution" > "$temp/stack-result"
+cmp "$temp/e" "$temp/stack-result"
+for edit in '.seen[0]=1' '.seen|=.[1:]' '.calls=[]'; do
+    jq "$edit" "$temp/execution" > "$temp/bad"
+    if "$bin" linked-stack "$temp/bounded" "$temp/bad" > "$temp/partial" 2>/dev/null ||
+       [ -s "$temp/partial" ]; then exit 1; fi
+done
 head -n1 "$temp/a" | jq -e '. == {bl:2483033935,pc:17916,target:41784,distinct_path_guards:6}' >/dev/null
 head -n1 "$temp/b" | jq -e '. == {bl:2483033719,pc:18780,callee:41784,caller_stack:-96,selected_guards:10}' >/dev/null
 head -n1 "$temp/c" | jq -e '. == {address:18552,instructions:83,paths:35}' >/dev/null
@@ -244,6 +255,23 @@ for family in writer reader comparison; do
     jq --arg family "$family" '.controls.reader + .controls[$family]' "$trace" > "$temp/controls"
     "$bin" crc-controls "$temp/controls" > "$temp/edits"
     "$bin" crc-rejections "$temp/controls" > "$temp/report"
+    jq '{entries:{"frame::seal_frame":{base,code},"frame::open_frame":{base,code}}}' \
+        "$temp/controls" > "$temp/selection"
+    jq '{family,site:(.base+12)}' "$temp/controls" > "$temp/request"
+    jq '.errors' "$temp/controls" > "$temp/errors"
+    "$bin" linked-controls "$temp/selection" "$temp/request" > "$temp/probes"
+    jq -e --slurpfile expected "$temp/edits" '.edits==$expected[0]' "$temp/probes" >/dev/null
+    if [ "$family" = comparison ]; then
+        echo '[0,{"mutation_checks":6}]' > "$temp/header-report"
+        "$bin" linked-controls "$temp/selection" "$temp/request" "$temp/errors" "$temp/header-report" > "$temp/replied"
+        jq -e --slurpfile expected "$temp/report" \
+            '.crc_comparisons==$expected[0] and .header_padding_and_output==6' "$temp/replied" >/dev/null
+    else
+        "$bin" linked-controls "$temp/selection" "$temp/request" "$temp/errors" > "$temp/replied"
+        cmp "$temp/report" "$temp/replied"
+    fi
+    if "$bin" linked-controls "$temp/probes" "$temp/request" > "$temp/partial" 2>/dev/null ||
+       [ -s "$temp/partial" ]; then exit 1; fi
     case "$family" in
         writer)
             jq -e '.source.pc==17904 and .branch.replacement==335544321 and length==4' "$temp/report" >/dev/null

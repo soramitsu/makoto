@@ -33,3 +33,27 @@ while read -r name edit; do
     mv original "$name"
 done < "$here/edits.txt"
 echo "Matched 11,235 ordered sites, 4,821 gate/program pairs and 24 IT reads"
+
+# The original entry checker supplied the digest. Exercise the full
+# families separately from the site fixture, including duplicate locals.
+jq -cnf "$here/entry.jq" > corpus
+for name in calls programs gates forms sites uses bindings locals carry replies; do
+    jq -c ".$name" corpus > "$name"
+done
+check_entry() {
+    "$checker" --entry calls programs gates forms sites uses bindings locals carry replies
+}
+check_entry > actual
+test "$(shasum -a 256 actual | cut -d' ' -f1)" = 409d77d80a635f59962e09142b9f5cb40d711008cc7139d06e936168c709978b
+while read -r name edit; do
+    mv "$name" original
+    jq -c "$edit" original > "$name"
+    if check_entry > refused 2> reason; then
+        echo "accepted $name $edit" >&2
+        exit 1
+    fi
+    test ! -s refused
+    grep -qx 'invalid ordered sites' reason
+    mv original "$name"
+done < "$here/entry-edits.txt"
+echo "Matched 584 write arguments, 5 vector reads, 1,078 conditional calls and 46 local reads"

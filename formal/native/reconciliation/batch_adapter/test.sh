@@ -37,6 +37,18 @@ check() {
     head -n 1 "$tmp/payload" | cmp - "$here/fixtures/$key-call.json"
     tail -n +2 "$tmp/payload" >"$tmp/proof"
     test "$(shasum -a 256 "$tmp/proof" | cut -c1-64)" = "$hash"
+    # Use the raw fixture as the image snapshot for the binding checks.
+    pin=$(shasum -a 256 "$raw" | cut -c1-64)
+    test "$("$bin" pinned "$pin" "$raw")" = "$pin"
+    reject 'different pinned image' pinned "$pin" "$tmp/proof"
+    jq -c --arg pin "$pin" '{address:.batch,image_sha256:$pin}' "$here/fixtures/$key-call.json" >"$tmp/entry"
+    "$bin" call-entry "$start" "$target" "$raw" "$raw" "$tmp/entry" "$template" | cmp - "$tmp/payload"
+    reject 'disconnected batch entry' call-entry "$start" "$target" "$raw" "$tmp/proof" "$tmp/entry" "$template"
+    reject 'disconnected batch entry' call-entry "$start" "$((target+4))" "$raw" "$raw" "$tmp/entry" "$template"
+    jq -nc --arg pin "$pin" '{adapter:$pin}' >"$tmp/manifest"
+    test "$("$bin" sources "$tmp/manifest" "$tmp")" = ok
+    "$bin" wrapper "$start" "$target" "$raw" "$here/../Wrapper.lean.in" >"$tmp/wrapper"
+    test "$(shasum -a 256 "$tmp/wrapper" | cut -c1-64)" = cb619be4fd520b7716eb9c9297b08533a5b80f69fa2c44574aebbfe9ea86da84
     reject 'adapter instruction 71 expected BL' project "$start" "$((target+4))" "$raw"
     reject 'BL target out of range' project "$start" "$((target+1))" "$raw"
     reject 'unexpected adapter extent or call' call "$start" "$((target+4))" "$raw" "$template"
@@ -50,7 +62,27 @@ check() {
         printf '\000\000\000\000' | dd of="$tmp/edit" bs=4 seek="${site%:*}" conv=notrunc 2>/dev/null
         reject "${site#*:} linked words changed" spans "$tmp/edit" "$@"
     done
+    cp "$tmp/edit" "$raw"
+    reject 'changed source' sources "$tmp/manifest" "$tmp"
 }
 check after 4294968064 4294968372 33db0c1de05dfc10d77884ebc3ec436bf45110b0aa8bef0df3a6e947f91664fb
 check before 4294968068 4294968064 bab274d48c3c887ec7c8b6dafa41ad2d07bd19686bfc61612603c04317ded340
-echo 'Checked both BL directions, 4,928 bit changes, guard, descriptors, return and Lean source.'
+jq -c '[.targets[] | "NiuePay.A64.AdapterCall." + .]' "$here/call.json" >"$tmp/names"
+jq -r '.[] | "\u0027\(.)\u0027 depends on axioms: [propext]"' "$tmp/names" >"$tmp/log"
+expected=$(jq -Rsc 'split("\n")[:-1]' "$tmp/log")
+for mode in call-axioms axioms; do
+    test "$("$bin" "$mode" "$tmp/names" "$tmp/log")" = "$expected"
+    sed '1s/propext/sorryAx/' "$tmp/log" >"$tmp/incorrect"
+    reject 'unexpected dependencies' "$mode" "$tmp/names" "$tmp/incorrect"
+    sed '1d' "$tmp/log" >"$tmp/incorrect"
+    reject 'unexpected dependencies' "$mode" "$tmp/names" "$tmp/incorrect"
+    cat "$tmp/log" "$tmp/log" >"$tmp/incorrect"
+    reject 'unexpected dependencies' "$mode" "$tmp/names" "$tmp/incorrect"
+done
+jq -r '.[] | "\u0027\(.)\u0027 does not depend on any axioms"' "$tmp/names" >"$tmp/empty"
+jq -r '.[] | "\u0027\(.)\u0027 depends on axioms: [propext,\n Classical.choice,\n Quot.sound]"' "$tmp/names" >"$tmp/wrapped"
+for format in empty wrapped; do
+    reject 'unexpected dependencies' call-axioms "$tmp/names" "$tmp/$format"
+    "$bin" axioms "$tmp/names" "$tmp/$format" | jq -e 'length==10' >/dev/null
+done
+echo 'Checked both BL directions, 4,928 bit changes, guard, descriptors, return, entry and ten Lean dependencies.'

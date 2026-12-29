@@ -2,6 +2,7 @@
 import argparse
 from collections import Counter, defaultdict
 import gzip
+import json
 from pathlib import Path
 import re
 import struct
@@ -10,6 +11,7 @@ from tempfile import TemporaryDirectory
 import zlib
 
 import integrated_policy as policy
+import operand_proofs as proof
 from operand_proofs import read, check, digest, serialized
 
 MODULES = {
@@ -334,14 +336,69 @@ def obtain(a,folder):
     return mods
 
 
+ABI_REPORT = "9c5b0aee1f450be5873bd48d0c5317caec5900cd8aa0945728e08d062ff90568"
+FLOW_REPORT = "ddcfb3743a13fc3447a3a067c015b8f0730b772e2e11328091b024fc236ca342"
+ABI_OUTPUT = b"tags 128\n"
+PLAN = proof.HERE/"semantics_records/cases.json"
+
+
+def record(mode,*inputs,args=()):
+    return proof.run_checker("reconciliation/semantics_records",[mode,*args],
+                             [v if isinstance(v,bytes) else serialized(v) for v in inputs])
+
+
+def abi_driver(model,root):
+    raw = restore(root/"ir/armv9.ll.gz")
+    check(digest(raw)==MODULES["armv9.ll"],"different LLVM module")
+    return record("driver",model,raw,read(proof.HERE/"SemanticsABI.lean",1<<20),
+                  read(proof.HERE/"semantics_abi.c",1<<20))
+
+
+def run_abi(a):
+    import semantics_link as link
+    import semantics_pending as pending
+    model,files,_,_ = policy.inputs(a.packet,a.arm)
+    source = abi_driver(model,a.semantics)
+    parents = link.component_logs(a.semantics)
+    module = read(proof.HERE/"SemanticsABI.lean",1<<20)
+    if a.out:
+        check(a.gmp and a.build and a.lean_bin,"need native toolchain")
+        obj = policy.verify_folder(a.build,model,files)
+        modules,parents = link.closure(a,parents)
+        controls = json.loads(record("plan",args=(PLAN,)))["abi"]
+        with TemporaryDirectory() as tmp:
+            folder,lean = Path(tmp).resolve(),a.lean_bin.resolve()
+            exe = policy.build.link(folder,a.gmp,source,obj,files,policy=True)
+            check(subprocess.check_output([exe],cwd=folder)==ABI_OUTPUT,"exception tag round trip")
+            logs = link.audit.replay(modules,folder/"proof",lean,a.jobs)
+            log = json.loads(record("abi-logs",logs,parents))
+            proof.reject(folder/"proof",lean,controls["imports"],controls["controls"])
+    else:
+        log = json.loads(read(a.archive/"report.json",1<<20,ABI_REPORT))["logs"]
+    meta = dict(link=link.REPORT,pending=pending.REPORT,ir=REPORT,logs=log,
+                audited=proof.validate({"SemanticsABI":module.decode()},log))
+    report = record("abi",meta,module,source,args=(PLAN,))
+    proof.publish(a,ABI_REPORT,{"SemanticsABI.lean":module,"trial.c":source,
+                                "native.txt":ABI_OUTPUT,"report.json":report})
+    print("Matched all 8 constructor tags, 128 payload transfers and the byte-level wrapper result.")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for key in ("packet","arm","build","gmp"):
+    parser.add_argument("--abi",action="store_true")
+    parser.add_argument("--jobs",type=int,choices=range(1,6),default=3)
+    for key in ("packet","arm","build","gmp","lean-bin","semantics","integrated"):
         parser.add_argument("--"+key,type=Path,required=key in ("arm","packet"))
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--out",type=Path)
     mode.add_argument("--archive",type=Path)
     a = parser.parse_args()
+    if a.abi:
+        if not (a.semantics and a.integrated):
+            parser.error("--abi requires --semantics and --integrated")
+        return run_abi(a)
+    if a.semantics or a.integrated or a.lean_bin:
+        parser.error("use --semantics, --integrated and --lean-bin with --abi")
     with TemporaryDirectory() as tmp:
         modules = obtain(a,Path(tmp))
     data,report = extract(modules)

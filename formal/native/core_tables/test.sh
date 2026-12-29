@@ -120,6 +120,32 @@ short=$("$check" digest-no-spans selected part)
 "$check" select selected without | jq -e --arg hash "$short" '.digest==$hash' >/dev/null
 jq -c '.omit_spans="true"' query > bad
 reject select selected bad
+jq -c '.raw_digest=true' query > numeric
+raw=$(jq -cjS . part | shasum -a 256 | cut -d' ' -f1)
+"$check" select selected numeric | jq -e --arg raw "$raw" --arg hash "$digest" \
+    '.raw_digest==$raw and .digest==$hash and $raw!=$hash' >/dev/null
+jq -c '.raw_digest=1' query > bad
+reject select selected bad
+# A combined signed contract binds executable and specification calls.
+jq -c '.types=[] | .specifications=["s::g"]' query > combined
+jq -cS '{fns:[.fns[0]],spec_fns:.spec_fns}' selected > one
+both=$("$check" digest selected one)
+"$check" select selected combined ranges image | jq -e --arg hash "$both" \
+    '.digest==$hash and (.entries|length)==2 and (.ids|has("s::g")|not)' >/dev/null
+jq -c '.specification_module="s"' combined > full
+"$check" select selected full | jq -e --arg hash "$both" '.digest==$hash' >/dev/null
+jq -c '.spec_fns += [.spec_fns[0] | .name.name="unused"]' selected > extra
+reject select extra full
+"$check" select extra combined | jq -e --arg hash "$both" '.digest==$hash' >/dev/null
+for change in '.specification_module="m"' '.specification_module=null' 'del(.specifications)'; do
+    jq -c "$change" full > bad
+    reject select selected bad
+done
+for change in '.types=["T"]' '.structure={"name":"T","module":"m"}' '.specifications=[]' \
+        '.specifications=["m::f"]' '.specifications+=.specifications'; do
+    jq -c "$change" combined > bad
+    reject select selected bad
+done
 jq -c '.types=[] | .structure={"name":"T","module":"m"}' query > scoped
 jq -cS '{fns:[.fns[0]],type:.types[0]}' selected > one
 one_hash=$("$check" digest selected one)

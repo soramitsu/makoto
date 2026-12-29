@@ -1,0 +1,130 @@
+use std::bytes::equal;
+use std::bytes::concat;
+use std::json::field;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_string::encode;
+use std::byte_writer::put;
+use std::source_text::replace_unique;
+use std::source_text::section;
+use translate::adaptive;
+
+fn parameter(doc: &[u8], param: usize, local: usize, i: usize, column: usize) -> bool {
+    let mode = field(&doc,param,b"mode");
+    let ty = field(&doc,local,b"ty");
+    if !is_value(&doc,field(&doc,local,b"mutable"),b"false")
+        || !is_value(&doc,field(&doc,local,b"ghost"),b"false") { return false; }
+    if column == 0 {
+        return i == 0 && is_value(&doc,mode,b"\"RefMut\"") && is_value(&doc,ty,b"{\"Struct\":1}");
+    }
+    if !is_value(&doc,mode,b"\"Value\"") { return false; }
+    if column == 1 || column == 8 { return is_value(&doc,ty,b"{\"Int\":\"U8\"}"); }
+    if column == 9 { return is_value(&doc,ty,b"{\"Int\":\"Usize\"}"); }
+    if column == 10 { return is_value(&doc,ty,b"\"Bool\""); }
+    column < 8 && is_value(&doc,ty,b"{\"Int\":\"U64\"}")
+}
+
+fn helper(doc: &[u8], fns: &[usize], fid: usize, name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if fid >= fns.len() || fid < 18 || fid > 21 { return None; }
+    let identity = std::template::render_one(b"{\"module\":\"reconciliation\",\"name\":\"@0@\"}",&name)?;
+    for i in 0usize..fns.len() {
+        if is_value(&doc,field(&doc,fns[i],b"name"),&identity) != (i == fid) { return None; }
+    }
+    let p = fns[fid];
+    let params = array_offsets(&doc,field(&doc,p,b"params"))?;
+    let locals = array_offsets(&doc,field(&doc,p,b"locals"))?;
+    let conditions = array_offsets(&doc,field(&doc,p,b"requires"))?;
+    let n = if fid == 18 { 6usize } else if fid == 19 { 2usize } else if fid == 20 { 10usize } else { 11usize };
+    if params.len() != n || locals.len() < n { return None; }
+    for i in 0usize..n {
+        if i >= params.len() || i >= locals.len() || i > 10 { return None; }
+        let col = if fid == 18 { i+3 } else if fid == 19 { if i == 0 { 5usize } else { 8usize } } else { i };
+        let fields = member_offsets(&doc,params[i])?;
+        if fields.len() != 2 || unsigned(&doc,field(&doc,params[i],b"local"))? != i as u64
+            || !parameter(&doc,params[i],locals[i],i,col) { return None; }
+    }
+    if !is_value(&doc,field(&doc,p,b"public"),b"false")
+        || !is_value(&doc,field(&doc,p,b"test"),b"false")
+        || !is_value(&doc,field(&doc,p,b"intrinsic"),b"null")
+        || !is_value(&doc,field(&doc,p,b"effects"),b"[]")
+        || !is_value(&doc,field(&doc,p,b"decreases"),b"[]") { return None; }
+    let ret = field(&doc,p,b"ret");
+    if fid < 20 {
+        if conditions.len() != 0 || !is_value(&doc,ret,b"\"Bool\"") { return None; }
+    } else {
+        if conditions.len() != 2 || !is_value(&doc,ret,b"{\"Int\":\"U8\"}") { return None; }
+    }
+    adaptive(&doc,p,fid)
+}
+
+pub fn terms(doc: &[u8]) -> Option<Vec<u8>> {
+    let fns = array_offsets(&doc,field(&doc,0,b"fns"))?;
+    let pay = helper(&doc,&fns,18,b"valid_payment")?;
+    let maint = helper(&doc,&fns,19,b"valid_maintenance")?;
+    let mixed = helper(&doc,&fns,20,b"record_mixed")?;
+    let regular = helper(&doc,&fns,21,b"record_room")?;
+    let mut members = std::byte_writer::writer();
+    let a = encode(&maint)?;
+    let b = encode(&mixed)?;
+    let c = encode(&pay)?;
+    let d = encode(&regular)?;
+    put(&mut members,b"{\"MAINT\":");
+    put(&mut members,&a);
+    put(&mut members,b",\"MIXED\":");
+    put(&mut members,&b);
+    put(&mut members,b",\"PAY\":");
+    put(&mut members,&c);
+    put(&mut members,b",\"REGULAR\":");
+    put(&mut members,&d);
+    put(&mut members,b"}");
+    let out = std::byte_writer::finish(members)?;
+    if out.len() == 0 { return None; }
+    Some(out)
+}
+
+fn term(doc: &[u8], variant: &[u8], role: &[u8]) -> Option<Vec<u8>> uses alloc {
+    string(&doc,field(&doc,field(&doc,0,&variant),&role))
+}
+
+fn fill(doc: &[u8], source: &[u8], variant: &[u8], role: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let value = term(&doc,&variant,&role)?;
+    let key = std::template::render_two(b"@@@0@@1@@@",&variant,&role)?;
+    replace_unique(&source,&key,&value)
+}
+
+fn common(doc: &[u8], one: &[u8], two: &[u8], role: &[u8]) -> Option<()> uses alloc {
+    let a = term(&doc,&one,&role)?;
+    let b = term(&doc,&two,&role)?;
+    if !equal(&a,&b) { return None; }
+    Some(())
+}
+
+pub fn generate(doc: &[u8], template: &[u8], original: &[u8]) -> Option<Vec<u8>> {
+    let entries = member_offsets(&doc,0)?;
+    if entries.len() != 4 || template.len() == 0 { return None; }
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let variant = string(&doc,entries[i].key)?;
+        common(&doc,&variant,b"residual",b"PAY")?;
+        common(&doc,&variant,b"residual",b"MAINT")?;
+    }
+    common(&doc,b"adaptive",b"valid-first",b"MIXED")?;
+    common(&doc,b"payment-first",b"residual",b"REGULAR")?;
+    let a = fill(&doc,&template,b"residual",b"REGULAR")?;
+    let b = fill(&doc,&a,b"residual",b"MIXED")?;
+    let c = fill(&doc,&b,b"residual",b"MAINT")?;
+    let d = fill(&doc,&c,b"residual",b"PAY")?;
+    let e = fill(&doc,&d,b"payment-first",b"MIXED")?;
+    let f = fill(&doc,&e,b"valid-first",b"REGULAR")?;
+    let g = fill(&doc,&f,b"valid-first",b"MIXED")?;
+    let h = fill(&doc,&g,b"adaptive",b"REGULAR")?;
+    let first = section(&original,b"private theorem fitsOne",b"theorem addEq")?;
+    let second = section(&original,b"private theorem within",b"theorem rowEq")?;
+    let proof_text = concat(&first,&second)?;
+    let out = replace_unique(&h,b"@ORIGINAL_PROOF@",&proof_text)?;
+    if out.len() == 0 { return None; }
+    Some(out)
+}

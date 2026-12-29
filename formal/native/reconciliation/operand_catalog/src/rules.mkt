@@ -1,0 +1,201 @@
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::size;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::byte_writer::take;
+use std::bytes::equal;
+use std::json::count;
+use std::json::item;
+use std::json::is_value;
+use std::json_array::subarray;
+use std::json_array::same_multiset;
+use std::json_value::encoded;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_edit::replace_value;
+use std::json_edit::swap_values;
+use std::json_edit::remove_item;
+
+// The first two parent proofs retain their own instance order. The helper
+// positions instead follow the decoder traversal exactly.
+struct List {
+    rows: Writer,
+    started: bool,
+}
+
+fn empty() -> List uses alloc {
+    List { rows:writer(),started:false }
+}
+
+fn push(out: &mut List, key: &[u8]) uses alloc {
+    if out.started { put(&mut out.rows,b","); }
+    else { out.started = true; put(&mut out.rows,b"["); }
+    put(&mut out.rows,&key);
+}
+
+fn compare(out: &mut List, doc: &[u8], pos: usize, ordered: bool) -> Option<()> uses alloc {
+    if !out.started { put(&mut out.rows,b"["); }
+    put(&mut out.rows,b"]");
+    let expected = take(&mut out.rows)?;
+    let actual = encoded(&doc,pos)?;
+    if ordered {
+        if !equal(&expected,&actual) { return None; }
+    } else if !same_multiset(&expected,&actual)? { return None; }
+    Some(())
+}
+
+fn inventory(doc: &[u8], fields: &[usize]) -> Option<()> uses alloc {
+    if fields.len() != 9 { return None; }
+    let rows = array_offsets(&doc,fields[0])?;
+    if rows.len() != 5848 { return None; }
+    let mut scalar = empty();
+    let mut writes = empty();
+    let mut helpers = empty();
+    let mut choices = empty();
+    let mut fixed = empty();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let pos = rows[i];
+        if count(&doc,pos)? != 9 { return None; }
+        let coord = subarray(&doc,pos,0,3)?;
+        let kind = item(&doc,pos,8);
+        if is_value(&doc,kind,b"\"scalar\"") { push(&mut scalar,&coord); }
+        else if is_value(&doc,kind,b"\"writes\"") { push(&mut writes,&coord); }
+        else if is_value(&doc,kind,b"\"helpers\"") {
+            push(&mut helpers,&coord);
+            let op = item(&doc,item(&doc,pos,6),0);
+            if is_value(&doc,op,b"\"undefined\"") || is_value(&doc,op,b"\"undefined_enum\"") {
+                push(&mut choices,&coord);
+            } else { push(&mut fixed,&coord); }
+        } else { return None; }
+    }
+    compare(&mut scalar,&doc,fields[1],false)?;
+    compare(&mut writes,&doc,fields[2],false)?;
+    compare(&mut helpers,&doc,fields[3],true)?;
+    compare(&mut choices,&doc,fields[4],false)?;
+    compare(&mut fixed,&doc,fields[5],false)
+}
+
+fn rule(out: &mut Writer, doc: &[u8], coord: usize, tag: &[u8], id: u64) -> Option<()> uses alloc {
+    if count(&doc,coord)? != 3 { return None; }
+    put(&mut out,b"[");
+    for i in 0usize..3usize {
+        put_json(&mut out,&doc,item(&doc,coord,i))?;
+        put(&mut out,b",");
+    }
+    put(&mut out,b"\"");
+    put(&mut out,&tag);
+    number(&mut out,id);
+    put(&mut out,b"\"]");
+    Some(())
+}
+
+fn instances(out: &mut Writer, doc: &[u8], positions: usize, records: usize,
+             tag: &[u8], slot: usize) -> Option<()> uses alloc {
+    let coords = array_offsets(&doc,positions)?;
+    let rows = array_offsets(&doc,records)?;
+    if coords.len() != rows.len() { return None; }
+    for i in 0usize..rows.len() {
+        if i >= rows.len() || i >= coords.len() { return None; }
+        let key = subarray(&doc,rows[i],0,3)?;
+        if !is_value(&doc,coords[i],&key) { return None; }
+        let id = unsigned(&doc,item(&doc,rows[i],slot))?;
+        put(&mut out,b",");
+        rule(&mut out,&doc,coords[i],&tag,id)?;
+    }
+    Some(())
+}
+
+fn positions(doc: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let fields = array_offsets(&doc,0)?;
+    if fields.len() != 9 { return None; }
+    inventory(&doc,&fields)?;
+    let read_input = encoded(&doc,fields[8])?;
+    let reads = reads::validate(&read_input)?;
+    let coords = array_offsets(&doc,fields[3])?;
+    let rules = array_offsets(&doc,fields[6])?;
+    if coords.len() != rules.len() { return None; }
+    let mut names = pool();
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..rules.len() {
+        if i >= coords.len() || i >= rules.len() { return None; }
+        let value = encoded(&doc,rules[i])?;
+        let id = intern(&mut names,&value)?;
+        if i > 0 { put(&mut out,b","); }
+        rule(&mut out,&doc,coords[i],b"h",id as u64)?;
+    }
+    if fields.len() != 9 || size(&names) != 26 { return None; }
+    instances(&mut out,&doc,fields[1],item(&doc,fields[8],0),b"s",3)?;
+    instances(&mut out,&doc,fields[2],fields[7],b"w",5)?;
+    put(&mut out,b"]");
+    let keys = finish(out)?;
+    let unique = std::json_array::index_by_prefix(&keys,0,3)?;
+    if unique.keys.len() != 5848 { return None; }
+    let mut result_rows = writer();
+    put(&mut result_rows,b"[");
+    put(&mut result_rows,&keys);
+    put(&mut result_rows,b",");
+    put_json(&mut result_rows,&reads,0)?;
+    put(&mut result_rows,b"]");
+    finish(result_rows)
+}
+
+fn refused(doc: &[u8], changed: &[u8]) -> Option<()> uses alloc {
+    if equal(&doc,&changed) { return None; }
+    match positions(&changed) {
+        Some(_) => None,
+        None => Some(()),
+    }
+}
+
+fn controls(doc: &[u8]) -> Option<()> uses alloc {
+    for i in 1usize..4usize {
+        let coords = item(&doc,0,i);
+        let a = item(&doc,coords,0);
+        let b = item(&doc,coords,1);
+        let second = encoded(&doc,b)?;
+        let repeated = replace_value(&doc,a,&second)?;
+        refused(&doc,&repeated)?;
+        let swapped = swap_values(&doc,a,b)?;
+        refused(&doc,&swapped)?;
+    }
+    let prefixes = array_offsets(&doc,item(&doc,item(&doc,0,8),3))?;
+    let mut changed = false;
+    for i in 0usize..prefixes.len() {
+        if i >= prefixes.len() { return None; }
+        let row = prefixes[i];
+        let n = item(&doc,row,3);
+        let total = item(&doc,row,4);
+        if unsigned(&doc,n)? < unsigned(&doc,total)? {
+            let width = encoded(&doc,total)?;
+            let late = replace_value(&doc,n,&width)?;
+            refused(&doc,&late)?;
+            let skipped = remove_item(&doc,item(&doc,row,6),0)?;
+            refused(&doc,&skipped)?;
+            changed = true;
+            break;
+        }
+    }
+    if !changed { return None; }
+    let choice = item(&doc,item(&doc,0,4),0);
+    let fixed = encoded(&doc,item(&doc,item(&doc,0,5),0))?;
+    let unrestricted = replace_value(&doc,choice,&fixed)?;
+    refused(&doc,&unrestricted)
+}
+
+pub fn resolve(doc: &[u8]) -> Option<Vec<u8>> {
+    if doc.len() == 0 { return None; }
+    let data = positions(&doc)?;
+    controls(&doc)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    put(&mut out,&data);
+    put(&mut out,b",[\"scalar duplicate\",\"scalar swap\",\"writes duplicate\",\"writes swap\",\"helpers duplicate\",\"helpers swap\",\"late read\",\"skipped use\",\"unrestricted choice\"]]\n");
+    finish(out)
+}

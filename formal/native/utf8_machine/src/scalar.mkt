@@ -1,0 +1,255 @@
+// The three scalar cutpoints admit different live inputs. A missing
+// register cannot be read, and an input pointer is never an integer.
+// PCs use byte offsets in the checked layout, even on the relocated copy.
+use std::arm64_encoding::logical_mask;
+use std::arm64_flags::arithmetic;
+use std::arm64_flags::condition;
+use std::bit_fields::sign_extend;
+use std::bit_fields::relative;
+use std::byte_writer::Writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+
+#[derive(Copy)]
+struct Value {
+    kind:u8, // 0 unavailable, 1 unsigned integer, 2 byte offset
+    bits:u64,
+}
+
+fn integer(n:u64) -> Value { Value { kind:1,bits:n } }
+fn cursor(n:u64) -> Value { Value { kind:2,bits:n } }
+
+fn number_of(v:Value) -> Option<u64> {
+    if v.kind != 1 { return None; }
+    Some(v.bits)
+}
+
+fn at(v:Value,n:u64) -> bool { v.kind == 2 && v.bits == n }
+
+struct Cpu {
+    x:[Value;32],
+    flags:u64,
+}
+
+fn initial() -> Cpu {
+    let mut x = [Value { kind:0,bits:0 };32];
+    x[0] = integer(1);
+    x[8] = integer(1);
+    Cpu { x:x,flags:16 }
+}
+
+fn byte(ptr:Value,data:&[u8]) -> Option<u8> {
+    if ptr.kind != 2 || ptr.bits >= data.len() as u64 { return None; }
+    Some(data[ptr.bits as usize])
+}
+
+fn test(flags:u64,cc:u32) -> Option<bool> {
+    if cc != 1 && cc != 3 && cc != 8 && cc != 9 && cc != 10 { return None; }
+    condition(flags,cc)
+}
+
+fn step(s:&mut Cpu,w:u32,pc:u64,data:&[u8]) -> Option<u64> {
+    if pc > 0x408 { return None; }
+    let d = (w & 31) as usize;
+    let n = ((w>>5) & 31) as usize;
+    let m = ((w>>16) & 31) as usize;
+    if d >= 32 || n >= 32 || m >= 32 { return None; }
+    let imm = ((w>>10)&4095) as u64;
+    let op = w & 0xffc00000;
+    let a = s.x[n];
+    let b = s.x[m];
+    if (w & 0xffe00c00) == 0x38c00400 {
+        if d == n || d == 31 || n == 31 { return None; }
+        let raw = byte(a,&data)?;
+        let val = sign_extend(raw as u64,8)?;
+        s.x[d] = integer((val as% u32) as u64);
+        s.x[n] = cursor(relative(a.bits,((w>>12)&511) as u64,9,0)?);
+    } else if op == 0x39400000 {
+        if imm != 0 || d == 31 { return None; }
+        s.x[d] = integer(byte(a,&data)? as u64);
+    } else if op == 0xd1000000 || op == 0x51000000 {
+        if d == 31 { return None; }
+        let v = arithmetic(number_of(a)?,imm,w>>31 != 0,true);
+        s.x[d] = integer(v[0]);
+    } else if op == 0x31000000 || op == 0x71000000 || op == 0xf1000000 || (w&0xffe0fc00) == 0xeb000000 {
+        let rhs = if (w&0xffe0fc00) == 0xeb000000 { number_of(b)? } else { imm };
+        let v = arithmetic(number_of(a)?,rhs,w>>31 != 0,op != 0x31000000);
+        s.flags = v[1];
+        if d != 31 { s.x[d] = integer(v[0]); }
+    } else if (w&0xff800000) == 0x12000000 {
+        s.x[d] = integer(number_of(a)? & logical_mask(w)?);
+    } else if (w&0xff000010) == 0x54000000 {
+        if test(s.flags,w&15)? { return relative(pc,((w>>5)&0x7ffff) as u64,19,2); }
+    } else if (w&0xff000000) == 0x36000000 {
+        let bit = (w>>19)&31;
+        if bit >= 32 { return None; }
+        if ((number_of(s.x[d])? >> bit)&1) == 0 { return relative(pc,((w>>5)&0x3fff) as u64,14,2); }
+    } else if (w&0xffe00c00) == 0x9a800400 {
+        if test(s.flags,(w>>12)&15)? {
+            if a.kind == 0 { return None; }
+            s.x[d] = a;
+        } else {
+            s.x[d] = integer(number_of(b)? +% 1);
+        }
+    } else if (w&0xffe0ffff) == 0xaa0003ea || (w&0xffe0ffff) == 0xaa0003ec {
+        if b.kind == 0 { return None; }
+        s.x[d] = b;
+    } else if (w&0xfc000000) == 0x14000000 {
+        return relative(pc,(w&0x3ffffff) as u64,26,2);
+    } else { return None; }
+    Some(pc+4)
+}
+
+fn run(s:&mut Cpu,code:&[u32],seen:&mut [bool],start:u64,input:u8) -> Option<u64> {
+    let data = [input];
+    let mut pc = start;
+    for i in 0usize..32 {
+        if pc < 0x368 || pc >= 0x40c || pc%4 != 0 { return None; }
+        let ix = ((pc-0x360)/4) as usize;
+        if ix >= code.len() || ix >= seen.len() { return None; }
+        seen[ix] = true;
+        pc = step(&mut s,code[ix],pc,&data)?;
+        for reg in 19usize..32 {
+            if s.x[reg].kind != 0 { return None; }
+        }
+        if pc == 0x418 || (start == 0x368 && (pc == 0x364 || pc == 0x39c)) ||
+            (start == 0x39c && pc == 0x3f4) || (start == 0x3f4 && (pc == 0x3f4 || pc == 0x360)) {
+            if number_of(s.x[0])? != 1 || number_of(s.x[8])? != 1 { return None; }
+            return Some(pc);
+        }
+    }
+    None
+}
+
+fn suffix(lead:u64) -> u64 {
+    if lead < 0xe0 { return 1; }
+    if lead < 0xf0 { return 2; }
+    3
+}
+
+fn observed(v:Value) -> u8 {
+    if v.kind != 1 || v.bits >= 255 { return 255; }
+    v.bits as u8
+}
+
+fn advanced(v:Value) -> u8 { if at(v,1) { 1 } else { 0 } }
+
+fn leads(code:&[u32],seen:&mut [bool],rows:&mut Writer) -> Option<()> uses alloc {
+    for n in 1u64..16u64 {
+        for b in 0u64..256u64 {
+            let mut s = initial();
+            s.x[1] = cursor(0);
+            s.x[2] = integer(n);
+            let target = run(&mut s,&code,&mut seen,0x368,b as u8)?;
+            let need = suffix(b);
+            let ascii = b < 128;
+            let valid = b >= 0xc2 && b <= 0xf4 && need < n;
+            let expected = if ascii { 0x364u64 } else if valid { 0x39cu64 } else { 0x418u64 };
+            if target != expected { return None; }
+            if target != 0x418 {
+                let used = if target == 0x39c { need } else { 0u64 };
+                if used >= n || !at(s.x[1],1) || number_of(s.x[2])? != n-1-used { return None; }
+                if target == 0x39c && (number_of(s.x[9])? != need || number_of(s.x[10])? != b) { return None; }
+            }
+            let row = [target as% u8,(target>>8) as% u8,advanced(s.x[1]),observed(s.x[2]),observed(s.x[9])];
+            put(&mut rows,&row);
+        }
+    }
+    Some(())
+}
+
+fn second(code:&[u32],seen:&mut [bool],rows:&mut Writer) -> Option<()> uses alloc {
+    // Deliberately supply no remaining count. New dependencies must fail.
+    for lead in 0xc2u64..0xf5u64 {
+        let need = suffix(lead);
+        for b in 0u64..256u64 {
+            let mut s = initial();
+            s.x[1] = cursor(0);
+            s.x[9] = integer(need);
+            s.x[10] = integer(lead);
+            let target = run(&mut s,&code,&mut seen,0x39c,b as u8)?;
+            let reject = (lead == 0xe0 && b < 0xa0) || (lead == 0xed && b >= 0xa0) ||
+                         (lead == 0xf0 && b < 0x90) || (lead == 0xf4 && b >= 0x90);
+            if (target == 0x3f4) == reject || s.x[2].kind != 0 || !at(s.x[1],0) || number_of(s.x[9])? != need {
+                return None;
+            }
+            if !reject && (!at(s.x[10],0) || number_of(s.x[12])? != need) { return None; }
+            let row = [target as% u8,(target>>8) as% u8];
+            put(&mut rows,&row);
+        }
+    }
+    Some(())
+}
+
+fn continuation(code:&[u32],seen:&mut [bool],rows:&mut Writer) -> Option<()> uses alloc {
+    for n in 1u64..4u64 {
+        for b in 0u64..256u64 {
+            let mut s = initial();
+            s.x[10] = cursor(0);
+            s.x[12] = integer(n);
+            let target = run(&mut s,&code,&mut seen,0x3f4,b as u8)?;
+            let ok = b >= 0x80 && b < 0xc0;
+            let expected = if !ok { 0x418u64 } else if n > 1 { 0x3f4u64 } else { 0x360u64 };
+            if target != expected || s.x[1].kind != 0 || s.x[2].kind != 0 || s.x[9].kind != 0 { return None; }
+            if ok && (!at(s.x[10],1) || number_of(s.x[12])? != n-1) { return None; }
+            let row = [target as% u8,(target>>8) as% u8,advanced(s.x[10]),observed(s.x[12])];
+            put(&mut rows,&row);
+        }
+    }
+    Some(())
+}
+
+pub fn cases(code:&[u32]) -> Option<Vec<u8>> {
+    let mut rows = std::byte_writer::writer();
+    if code.len() != 43 || code[0] != 0x8b090021 || code[1] != 0xb4000542 { return None; }
+    let mut seen = [false;43];
+    leads(&code,&mut seen,&mut rows)?;
+    second(&code,&mut seen,&mut rows)?;
+    continuation(&code,&mut seen,&mut rows)?;
+    for i in 2usize..43 { if !seen[i] { return None; } }
+    std::byte_writer::finish(rows)
+}
+
+// One continuation byte is still due at the B.NE backedge. Replacing
+// its displacement by zero must leave the entire state unchanged.
+pub fn witness(code:&[u32],base:u64) -> Option<Vec<u8>> {
+    if code.len() != 43 || base > u64::MAX-0x40c || code[41] != 0x54ffff81 { return None; }
+    let data = [0xe1u8,0x80,0x80];
+    let mut s = initial();
+    s.x[1] = cursor(0);
+    s.x[2] = integer(3);
+    let mut pc = 0x368u64;
+    for i in 0u64..60u64 {
+        if pc < 0x360 || pc >= 0x40c || pc%4 != 0 { return None; }
+        let ix = ((pc-0x360)/4) as usize;
+        if ix >= 43 { return None; }
+        if ix == 41 {
+            if number_of(s.x[12])? != 1 || s.flags >= 16 || s.flags&4 != 0 { return None; }
+            let before = s.x;
+            let flags = s.flags;
+            let changed = code[ix]&0xff00001f;
+            let next = step(&mut s,changed,pc,&data)?;
+            if next != pc || s.flags != flags { return None; }
+            for j in 0usize..32 {
+                if s.x[j].kind != before[j].kind || s.x[j].bits != before[j].bits { return None; }
+            }
+            let mut out = std::byte_writer::writer();
+            put(&mut out,b"{\"pc\":");
+            number(&mut out,base+0x40c);
+            put(&mut out,b",\"original\":");
+            number(&mut out,code[ix] as u64);
+            put(&mut out,b",\"replacement\":");
+            number(&mut out,changed as u64);
+            put(&mut out,b",\"bytes\":\"e18080\",\"prefix_instructions\":");
+            number(&mut out,i);
+            put(&mut out,b",\"remaining\":");
+            number(&mut out,number_of(s.x[2])?);
+            put(&mut out,b",\"need\":");
+            number(&mut out,number_of(s.x[9])?);
+            put(&mut out,b",\"left\":1}");
+            return std::byte_writer::finish(out);
+        }
+        pc = step(&mut s,code[ix],pc,&data)?;
+    }
+    None
+}

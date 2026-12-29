@@ -1,0 +1,144 @@
+use std::byte_fields::digit_run;
+use std::byte_fields::line;
+use std::byte_fields::text_line;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::decimal::canonical_u64;
+use std::hex::decode_le;
+use std::hex::is_lowercase;
+use std::json::field;
+use std::json::is_value;
+use std::json_string::encode;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+
+// The length is separate from the numeral in Lean. Decode every pair,
+// including leading zero pairs, before checking the released artifact.
+fn literal(row: &[u8], arm: bool) -> Option<Vec<u8>> uses alloc {
+    let start = if arm {
+        if !starts_with(&row,b"def program := loadPE true ") { return None; }
+        27usize
+    } else {
+        if !starts_with(&row,b"def program := loadPE false ") { return None; }
+        28usize
+    };
+    let digits = digit_run(&row,start,10)?;
+    let size = canonical_u64(&row[start..digits.end])?;
+    let i = digits.end;
+    if row.len()-i < 3 || !starts_with(&row[i..row.len()],b" 0x") { return None; }
+    if !is_lowercase(&row[i+3..row.len()]) { return None; }
+    let bytes = decode_le(&row[i+3..row.len()])?;
+    if bytes.len() as u64 != size { return None; }
+    Some(bytes)
+}
+
+pub fn program(request: &[u8], source: &[u8]) -> Option<Vec<u8>> {
+    if source.len() == 0 || !std::utf8::valid(&source) { return None; }
+    let arch = field(&request,0,b"arch");
+    let arm = is_value(&request,arch,b"\"aarch64\"");
+    if !arm && !is_value(&request,arch,b"\"x86_64\"") { return None; }
+    let pin = string(&request,field(&request,0,b"artifact"))?;
+    let mut found = source.len();
+    let mut pos = 0usize;
+    while pos < source.len()
+        decreases source.len()-pos
+    {
+        let row = text_line(&source,pos)?;
+        if starts_with(&source[pos..row.end],b"def program ") {
+            if found != source.len() { return None; }
+            found = pos;
+        }
+        pos = row.next;
+    }
+    let row = text_line(&source,found)?;
+    let image = literal(&source[row.start..row.end],arm)?;
+    let digest = std::makoto_digest::v1(b"artifact",&image)?;
+    if !equal(&pin,&digest) { return None; }
+    Some(image)
+}
+
+// Read only the literal right-hand sides. The caller regenerates the
+// entire module, which also checks all imports, declarations and lookups.
+pub fn frames(source: &[u8], size: u64) -> Option<Vec<u8>> {
+    if size == 0 || !std::utf8::valid(&source) { return None; }
+    let mut pos = 0usize;
+    let mut out = writer();
+    let mut seen = 0u64;
+    put(&mut out,b"[");
+    while pos < source.len()
+        decreases source.len()-pos
+    {
+        let row = line(&source,pos)?;
+        if starts_with(&source[pos..row.end],b"def frame") && row.end-pos > 9
+            && source[pos+9] >= 48 && source[pos+9] <= 57 {
+            let digits = digit_run(&source,pos+9,10)?;
+            let id = canonical_u64(&source[pos+9..digits.end])?;
+            let i = digits.end;
+            if id != seen || seen >= size || i > row.end || row.end-i <= 4
+                || !starts_with(&source[i..row.end],b" := ") { return None; }
+            let value = encode(&source[i+4..row.end])?;
+            if seen != 0 { put(&mut out,b","); }
+            put(&mut out,&value);
+            seen += 1;
+        }
+        pos = row.next;
+    }
+    if seen != size { return None; }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn batch(out: &mut Writer, raw: &[u8], size: u64, first: u64, limit: u64) -> Option<u64> uses alloc {
+    for i in 0usize..raw.len() {
+        let c = raw[i];
+        if c != 91 && c != 93 && c != 44 && c != 32 && (c < 48 || c > 57) { return None; }
+    }
+    let data = compact(&raw)?;
+    let rows = array_offsets(&data,0)?;
+    if rows.len() == 0 { return None; }
+    let mut seen = first;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() || seen >= limit { return None; }
+        let row = rows[i];
+        let targets = array_offsets(&data,row)?;
+        for j in 0usize..targets.len() {
+            if j >= targets.len() || unsigned(&data,targets[j])? >= size { return None; }
+        }
+        if seen != 0 { put(&mut out,b","); }
+        put_json(&mut out,&data,row)?;
+        seen += 1;
+    }
+    Some(seen)
+}
+
+// Keep duplicate targets and empty response lists. A module may contain
+// several consecutive proof batches and the last module may be shorter.
+pub fn responses(source: &[u8], size: u64, start: u64, width: u64) -> Option<Vec<u8>> {
+    if start >= size || width == 0 { return None; }
+    let limit = if size-start < width { size-start } else { width };
+    let mut out = writer();
+    put(&mut out,b"[");
+    let mut seen = 0u64;
+    let mut pos = 0usize;
+    while pos < source.len()
+        decreases source.len()-pos
+    {
+        let i = find(&source,b"(rows := ",pos);
+        if i == source.len() { break; }
+        let j = find(&source,b")",i+9);
+        if j == source.len() || j < i+9 { return None; }
+        seen = batch(&mut out,&source[i+9..j],size,seen,limit)?;
+        pos = j+1;
+    }
+    if seen != limit { return None; }
+    put(&mut out,b"]");
+    finish(out)
+}

@@ -4,13 +4,16 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-import closure_vector_trials as trials
+import itertools
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 import concrete_vector as vector
 import integrated_build as build
 import integrated_float_trials as trial
 import integrated_policy as policy
 import operand_proofs as proof
-from open_operands import abi,check,dims,read
+import execution_dimensions as dims
+from execution_dimensions import abi, check, read
 
 REPORT = "bd1286c269ea12e1ac80ac22eb725d53a3f1eba55a0a0b2254e812deb6bc95b1"
 FALSE = ["generated .nearestEven (-7) 2 = (-3,true)",
@@ -34,6 +37,35 @@ NAMES = ("ConcreteVector","ConcreteVectorBits","ConcreteVectorDecode","Integrate
          "ClosureVectorEffects","ClosureVectorConvert")
 
 
+def execute(forms, binaries, *, jobs=3):
+    """Compare the two observers against the same native expected snapshots."""
+    data = proof.serialized(forms)
+    stream = itertools.chain(vector.packets("controls", data), vector.packets("exceptions", data))
+    counts, index, raw = {}, [], bytearray()
+
+    def verify(job):
+        name, code, expect, lane = job
+        words = trial.words(code)
+        for binary in binaries:
+            observed = trial.invoke(binary, words)
+            try:
+                trial.compare(expect, observed, code)
+            except ValueError as error:
+                raise ValueError(f"{name} lane={lane} word={code[-1]:08x} {error}") from error
+        return name, words, proof.digest(expect), lane
+
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        while batch := list(itertools.islice(stream, 64)):
+            for name, words, pin, lane in pool.map(verify, batch):
+                count = counts.setdefault(name, Counter())
+                count["programs"] += 1
+                count["steps"] += len(words)//4-1
+                count["snapshots"] += len(words)//4
+                index.append((name, len(raw), len(words), pin, lane))
+                raw.extend(words)
+    return counts, index, bytes(raw)
+
+
 def references(concrete,model,spans,files):
     _,native = dims.pinned(concrete/"vector",vector.REPORT)
     _,packed = dims.pinned(concrete/"vector-bits",vector.proof_plan("elements")["pin"])
@@ -42,7 +74,7 @@ def references(concrete,model,spans,files):
         check(decoder[key+".lean"]==files[key].encode(),"changed decoder proof")
     check(packed["ConcreteVectorBits.lean"]==decoder["ConcreteVectorBits.lean"],"changed bits")
     check(native["ConcreteVector.lean"]==decoder["ConcreteVector.lean"],"changed loop")
-    target = set(vector.select.CONVERTERS[:2])
+    target = set(vector.CONVERTERS[:2])
     for row in json.loads(native["arithmetic.json"]):
         if row["target"] in target:
             body = model[spans[row["target"]]]
@@ -56,8 +88,8 @@ def references(concrete,model,spans,files):
             body = model[spans[row["inner"]]]
             check(proof.digest(body)==row["generated"],"different decoder")
             index[row["tag"]] = row["inner"]
-    forms = [trials.convert.Form(**r) for r in json.loads(native["forms.json"]) if not r["to_float"]]
-    check({f.tag for f in forms}==set(index),"wrong form inventory")
+    forms = [r for r in json.loads(native["forms.json"]) if not r["to_float"]]
+    check({f["tag"] for f in forms}==set(index),"wrong form inventory")
     return forms,index
 
 
@@ -81,8 +113,8 @@ def source_bindings(inputs, model, spans, changed, alternate, runtime):
     checker = "reconciliation/vector_fixed"
     names = json.loads(proof.run_checker(checker, ["functions"], []))
     return json.loads(proof.run_checker(checker, ["bind"], [
-        vector.select.definitions(model, spans, names),
-        vector.select.definitions(changed, alternate, names),
+        vector.definitions(model, spans, names),
+        vector.definitions(changed, alternate, names),
         runtime, inputs["v8_base"], inputs["prelude"], inputs["stubs"], inputs["impdefs"]]))
 
 
@@ -116,13 +148,13 @@ def main():
     check((forms,index)==references(a.concrete,changed,alt,files),"policy changed caller")
     with TemporaryDirectory() as tmp:
         executables_here = executables(a,Path(tmp).resolve(),model,changed,lib,source)
-        counts,traces,raw = trials.execute(forms,executables_here)
+        counts,traces,raw = execute(forms,executables_here)
     totals = {k:sum(row[k] for row in counts.values()) for k in ("steps","programs","snapshots")}
     print("FPToFixed",len(index),"sites",len(forms),"forms per build",totals,flush=True)
     report = dict(models=[build.REPORT,policy.REPORT],links=trial.LINKS,
                   parents=[vector.REPORT,vector.proof_plan("elements")["pin"],vector.proof_plan("decoders")["pin"],trial.REPORT],
                   totals=totals,counts=counts,sites=len(index),legal=len(forms),mutations=len(bindings["controls"]),
-                  oracle=proof.digest((proof.HERE/"closure_vector_trials.py").read_bytes()))
+                  oracle=trial.recorded_oracles()["closure_vector_trials"])
     tables = dict(primitives=bindings,sites=index,traces=traces)
     blobs = {"programs.bin":raw,"driver.c":source}
     proof.seal(a,REPORT,files,tables,report,IMPORTS,FALSE,blobs)

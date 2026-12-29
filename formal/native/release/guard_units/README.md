@@ -8,7 +8,7 @@ alongside the image identity. The claim retains the frame, callee and
 ABI assumptions in the report.
 
 For the six closed SHA and schema fixtures, the independent
-[register interpreter](../../sha_test_entries.py) observes the base,
+[register interpreter](../../sha_wrappers/src/machine.mkt) observes the base,
 index and actual writes of each reached store and records the writable
 arguments at calls. The [Makoto generator](src/closed.mkt) checks those
 observations against the linked instruction inventory, identifies

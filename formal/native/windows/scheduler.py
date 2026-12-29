@@ -6,7 +6,6 @@ import ctypes
 import json
 import os
 from pathlib import Path
-import re
 import shutil
 import subprocess
 import tempfile
@@ -197,39 +196,9 @@ def check(clang, arch):
     print("NTFS publication passed eight abrupt termination points and two flush failures")
 
 
-CLOCKS = {"steady": "mk_os_steady_ms", "ms": "mk_os_unix_ms", "seconds": "mk_os_unix_seconds"}
-
-
-def clock_sections(arch):
-    """Read the length and packed bytes from the six cases of the Lean definition."""
-    source = Path(__file__).with_name("ClockMachine.lean").read_text(encoding="utf-8")
-    rows = re.findall(r"^  \| (true|false), \.(\w+) => \((\d+), (0x[0-9a-f]+)\)$", source, re.M)
-    expected = {(arm, name) for arm in ("true", "false") for name in CLOCKS}
-    require(len(rows) == len(expected) and {(arm, name) for arm, name, _, _ in rows} == expected,
-            "missing or unexpected clock section")
-    selected = {name: int(value, 16).to_bytes(int(length), "little")
-                for arm, name, length, value in rows if (arm == "true") == (arch == "aarch64")}
-    return {symbol: selected[name] for name, symbol in CLOCKS.items()}
-
-
-def yield_section(arch):
-    source = Path(__file__).with_name("SchedulerMachine.lean").read_text(encoding="utf-8")
-    arm = str(arch == "aarch64").lower()
-    rows = re.findall(rf"^  \| {arm} => \((\d+), (0x[0-9a-f]+)\)$", source, re.M)
-    require(len(rows) == 1, "missing or ambiguous Lean code section")
-    length, value = rows[0]
-    return int(value, 16).to_bytes(int(length), "little")
-
-
 def compile_object(clang, arch):
-    recipe = WINDOWS.with_suffix(".rs").read_text(encoding="utf-8")
-
-    def flags(name):
-        match = re.search(rf"const {name}: &\[&str\] = &\[([^\]]+)\];", recipe)
-        require(match and re.fullmatch(r'(?:\s*"[^"]+",)+\s*', match[1]), f"expected literal {name}")
-        return re.findall(r'"([^"]+)"', match[1])
-
-    march = "armv8-a" if arch == "aarch64" else "x86-64"
+    recipe = WINDOWS.with_suffix(".rs").read_bytes()
+    flags = json.loads(run_checker("windows/scheduler_cases", ["recipe"], [recipe], trailing=[arch]))
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         shutil.copytree(WINDOWS / "include", root / "include")
@@ -237,15 +206,15 @@ def compile_object(clang, arch):
         for header in ("fs.h", "net.h", "scheduler.h"):
             shutil.copyfile(WINDOWS / header, root / "include" / header)
         shutil.copyfile(WINDOWS / "services.c", root / "services.c")
-        subprocess.run([clang, *flags("COMMON_CLANG"), "-target", f"{arch}-pc-windows-msvc",
-                        f"-march={march}", *flags("C_FLAGS"), "-MD", "-MF", "services.d", "-MT",
-                        "program.o", "-c", "services.c", "-o", "services.obj"], cwd=root, check=True, timeout=60)
+        subprocess.run([clang, *flags], cwd=root, check=True, timeout=60)
         return (root / "services.obj").read_bytes()
 
 
 def check_object(mode, arch, data):
     # These bytes come from the Lean model, independently of the checked object.
-    sections = list(clock_sections(arch).values()) if mode == "clocks" else [yield_section(arch)]
+    models = [Path(__file__).with_name(name + ".lean").read_bytes() for name in ("ClockMachine", "SchedulerMachine")]
+    slots = json.loads(run_checker("windows/scheduler_cases", ["sections"], models))[arch]
+    sections = [bytes.fromhex(value) for value in (slots[:3] if mode == "clocks" else slots[3:])]
     result = run_checker("windows/coff_checks", [], [mode.encode(), arch.encode(), data, *sections])
     return int(result)
 
@@ -270,7 +239,7 @@ if __name__ == "__main__":
         else:
             count = check_object(options.mode, arch, compile_object(clang, arch))
             if options.mode == "clocks":
-                require(count == len(CLOCKS), "missing clock functions")
+                require(count == 3, "missing clock functions")
                 print(f"{arch} matched all three service clock functions and both Windows imports")
             else:
                 print(f"{arch} matched mk_rt_yield, worker storage and all relocations, rejected {count} edits")

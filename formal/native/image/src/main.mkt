@@ -1275,6 +1275,91 @@ fn checked_code(out: &mut Writer, d: &[u8], x: &Image, addr: u64) -> Option<()> 
     None
 }
 
+// A probe may need a fragment of a function and a separate constant
+// table. Resolve every [unslid address, byte count] in the single
+// immutable __TEXT segment before returning any of the requested bytes.
+fn immutable_segment(d: &[u8], x: &Image) -> Option<usize> {
+    if x.text >= x.sections.len() { return None; }
+    let s = x.sections[x.text].segment;
+    if s >= x.segments.len() || !named(&d,x.segments[s].name,b"__TEXT") { return None; }
+    for i in 0usize..x.segments.len() {
+        if i >= x.segments.len() || (i != s && named(&d,x.segments[i].name,b"__TEXT")) { return None; }
+    }
+    Some(s)
+}
+
+fn text_span(d: &[u8], x: &Image, s: usize, address: u64, size: u64) -> Option<usize> {
+    if s >= x.segments.len() || size == 0 { return None; }
+    let offset = std::byte_ranges::translate(x.segments[s].addr,x.segments[s].file,
+        x.segments[s].bytes,address,size,d.len())?;
+    for j in 0usize..x.patches.len() {
+        if j >= x.patches.len() || std::byte_ranges::intersects(address,size,x.patches[j].loc,8) {
+            return None;
+        }
+    }
+    Some(offset)
+}
+
+fn selected_text(d: &[u8], x: &Image, requests: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let s = immutable_segment(&d,&x)?;
+    let doc = compact(&requests)?;
+    let rows = std::json_value::array_offsets(&doc,0)?;
+    if rows.len() == 0 { return None; }
+    let mut out = writer();
+    let mut room = d.len();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() || s >= x.segments.len() { return None; }
+        let pair = std::json_value::array_offsets(&doc,rows[i])?;
+        if pair.len() != 2 { return None; }
+        let address = std::json_value::unsigned(&doc,pair[0])?;
+        let size = std::json_value::unsigned(&doc,pair[1])?;
+        let offset = text_span(&d,&x,s,address,size)?;
+        let n = size as usize;
+        if n > room { return None; }
+        room -= n;
+        if offset > d.len() || n > d.len()-offset { return None; }
+        put(&mut out,&d[offset..offset+n]);
+    }
+    finish(out)
+}
+
+// Resolve each [symbol, byte count] in __TEXT,__const. Require both the
+// segment and the section to map the same file bytes before emitting them.
+fn constants(d: &[u8], x: &Image, requests: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let s = immutable_segment(&d,&x)?;
+    let sec = section(&d,&x,b"__TEXT",b"__const")?;
+    if sec >= x.sections.len() || x.sections[sec].segment != s || !x.sections[sec].backed { return None; }
+    let doc = compact(&requests)?;
+    let rows = std::json_value::array_offsets(&doc,0)?;
+    if rows.len() == 0 || rows.len() > x.symbols.len() { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    let mut room = d.len();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() || sec >= x.sections.len() { return None; }
+        let pair = std::json_value::array_offsets(&doc,rows[i])?;
+        if pair.len() != 2 { return None; }
+        let key = string(&doc,pair[0])?;
+        let size = std::json_value::unsigned(&doc,pair[1])?;
+        let addr = symbol(&d,&x,&key,sec)?;
+        let offset = text_span(&d,&x,s,addr,size)?;
+        let file = std::byte_ranges::translate(x.sections[sec].addr,x.sections[sec].file,
+            x.sections[sec].size,addr,size,d.len())?;
+        let n = size as usize;
+        if file != offset || n > room { return None; }
+        room -= n;
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        decimal(&mut out,addr);
+        put(&mut out,b",\"");
+        if offset > d.len() || n > d.len()-offset { return None; }
+        hex_bytes(&mut out,&d[offset..offset+n],false);
+        put(&mut out,b"\"]");
+    }
+    put(&mut out,b"]\n");
+    finish(out)
+}
+
 fn selected_code(d: &[u8], x: &Image, requests: &[u8]) -> Option<Vec<u8>> uses alloc {
     let doc = compact(&requests)?;
     let items = std::json_value::array_offsets(&doc,0)?;
@@ -2002,6 +2087,14 @@ fn inspect(d: &[u8], mode: &[u8]) -> Option<bool>
         let keys = input(3)?;
         let data = selected_code(&d,&x,&keys)?;
         print_bytes(&data);
+    } else if equal(&mode, b"constants") {
+        let requests = input(3)?;
+        let data = constants(&d,&x,&requests)?;
+        print_bytes(&data);
+    } else if equal(&mode, b"text") {
+        let requests = input(3)?;
+        let data = selected_text(&d,&x,&requests)?;
+        print_bytes(&data);
     } else if equal(&mode, b"linkage") {
         let data = linkage(&d,&x)?;
         print_bytes(&data);
@@ -2050,7 +2143,8 @@ fn main() -> u8
     }
     let third = equal(&cmd[0..n as usize], b"export") || equal(&cmd[0..n as usize], b"entries")
         || equal(&cmd[0..n as usize], b"compare") || equal(&cmd[0..n as usize], b"ranges")
-        || equal(&cmd[0..n as usize], b"code");
+        || equal(&cmd[0..n as usize], b"constants")
+        || equal(&cmd[0..n as usize], b"code") || equal(&cmd[0..n as usize], b"text");
     let mut extra = [0u8; 1];
     let last: usize = if equal(&cmd[0..n as usize], b"linked")
         || equal(&cmd[0..n as usize], b"loader") { 6 } else if third { 4 } else { 3 };

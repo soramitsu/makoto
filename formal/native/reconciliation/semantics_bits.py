@@ -9,7 +9,6 @@ from tempfile import TemporaryDirectory
 
 import operand_proofs as proof
 import semantics_ir as ir
-import semantics_flow as control
 from operand_proofs import HERE, read, digest, check
 
 MODULES = ["SemanticsFlow","SemanticsPointers","IntegratedShift","IntegratedShiftCall",
@@ -226,7 +225,7 @@ def main():
     mode.add_argument("--out",type=Path)
     mode.add_argument("--archive",type=Path)
     a = p.parse_args()
-    read(a.flow/"report.json",1<<20,control.REPORT)
+    read(a.flow/"report.json",1<<20,ir.FLOW_REPORT)
     model,files,_,_ = ir.policy.inputs(a.packet,a.arm)
     stats,table = inspect(a.ir)
     changed,patch = repair(files["sail.c"])
@@ -238,7 +237,7 @@ def main():
             native(Path(tmp).resolve(),a.gmp,driver,files,obj,changed)
     print(len(table),"bit primitive calls",len(stats["forwarding"]["closure"]),"result handlers",flush=True)
     modules = {k:read(HERE/(k+".lean"),1<<20).decode() for k in MODULES}
-    report = dict(parent=control.REPORT,ir=ir.REPORT,model=ir.policy.MODEL,object=ir.policy.OBJECT,
+    report = dict(parent=ir.FLOW_REPORT,ir=ir.REPORT,model=ir.policy.MODEL,object=ir.policy.OBJECT,
                   before=digest(files["sail.c"]),after=digest(changed))
     proof.seal(a,REPORT,modules,{"sites":table,"pointers":stats},report,IMPORTS,CONTROLS,
                {"update.patch":patch,"trial.c":driver,"original.txt":OUTPUT[0],"candidate.txt":OUTPUT[1]})

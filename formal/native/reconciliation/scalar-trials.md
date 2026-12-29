@@ -1,8 +1,8 @@
 # Scalar helper trials
 
-[The trial reader](scalar_trials.py) calls the original helper symbols
+[The trial reader](operand_trials/README.md) calls the original helper symbols
 in the complete repaired Arm object. It rechecks the source functions,
-C bodies and negative controls in [scalar_guards.py](scalar_guards.py),
+C bodies and negative controls in [the scalar guard reader](scalar_forms/src/guards.mkt),
 the instruction set selection, PSTATE widths, AA64EL slot order and
 runtime hashes. One process initializes the model and calls
 `z__InitSystem` before these checks.
@@ -46,9 +46,9 @@ qualification containing `feature-bank`, and the exact repaired
 
 ```sh
 ulimit -S -s 65520
-python3.12 -OBS scalar_trials.py --packet "$packet" --arm "$arm" --root "$root" \
+python3.12 -OBS operand_proofs.py --run-trials --packet "$packet" --arm "$arm" --root "$root" \
     --object "$object" --gmp /opt/homebrew/opt/gmp --lean-bin "$leanbin" --out "$out"
-python3.12 -OBS scalar_trials.py --packet "$packet" --arm "$arm" --root "$root" \
+python3.12 -OBS operand_proofs.py --run-trials --packet "$packet" --arm "$arm" --root "$root" \
     --archive "$out"
 ```
 

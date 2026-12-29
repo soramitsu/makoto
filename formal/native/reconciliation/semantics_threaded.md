@@ -106,3 +106,7 @@ This rebuilds and kernel-checks the 293 earlier modules first. Pass
 Such a run writes no report. `--archive FOLDER --bodies FOLDER` checks a
 recorded run without Lean. Twenty-one changed definitions or statements and
 four changed compiled functions must fail at the named theorem.
+
+The [Makoto reader](semantics_records/README.md) checks the active driver
+hashes before accepting either the issued or current identities in a
+stored report. Fresh reports use the current identities.

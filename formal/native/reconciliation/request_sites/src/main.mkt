@@ -1,0 +1,277 @@
+// The packet reader supplies each decoded event and its paired source and
+// generated location. Preserve event ordinals even when names repeat.
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_pool::entry;
+use std::byte_pool::size;
+use std::byte_writer::Writer;
+use std::byte_writer::put;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::ends_with;
+use std::byte_fields::split_ranges;
+use std::json::item;
+use std::json::count;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::json_value::same;
+use std::json_value::encoded;
+use std::file_args::read_argument;
+use std::source_text::replace_unique;
+
+fn word(s: &[u8]) -> bool {
+    if s.len() == 0 { return false; }
+    for i in 0usize..s.len() {
+        let b = s[i];
+        if b != 95 && (b < 48 || b > 57) && (b < 65 || b > 90) && (b < 97 || b > 122) {
+            return false;
+        }
+    }
+    true
+}
+
+fn parameters(text: &[u8], kind: &[u8], generated: bool) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    if generated { put(&mut out,b"z"); }
+    put(&mut out,&kind);
+    put(&mut out,b"(");
+    let prefix = finish(out)?;
+    let call = find(&text,&prefix,0);
+    if call >= text.len() || prefix.len() > text.len()-call { return None; }
+    let start = call+prefix.len();
+    if equal(&kind,b"CheckMOPSEnabled") {
+        if generated {
+            if start > text.len() || !std::bytes::starts_with(&text[start..text.len()],b"UNIT);") {
+                return None;
+            }
+        } else if call != 0 || start >= text.len() || text[start] != 41 || start+1 != text.len() {
+            return None;
+        }
+        return Some(vec_new());
+    }
+    let mut stop = std::source_text::find_last(&text,b")");
+    if generated {
+        if text.len() < 2 || !ends_with(&text,b");") { return None; }
+        stop = text.len()-2;
+    }
+    if start >= stop || stop >= text.len() { return None; }
+    std::bytes::copy(&text[start..stop])
+}
+
+fn arguments(out: &mut Writer, text: &[u8], kind: &[u8], generated: bool, parsed: bool)
+    -> Option<usize> uses alloc
+{
+    let params = parameters(&text,&kind,generated)?;
+    put(&mut out,b",[");
+    let mut arity = 0usize;
+    if params.len() != 0 {
+        let mask = equal(&kind,b"DecodeBitMasks");
+        let parts = split_ranges(&params,b", ")?;
+        for i in 0usize..parts.len() {
+            if i >= parts.len() { return None; }
+            let lo = parts[i].start;
+            let hi = parts[i].end;
+            if lo >= hi || hi > params.len() { return None; }
+            if i == 0 && generated && mask {
+                if hi-lo < 3 || !std::bytes::starts_with(&params[lo..hi],b"&z") ||
+                   !word(&params[lo+2..hi]) { return None; }
+                continue;
+            }
+            if arity >= 196 { return None; }
+            if arity > 0 { put(&mut out,b","); }
+            arity += 1;
+            if parsed && equal(&params[lo..hi],b"UInt(0x18)") {
+                if !equal(&kind,b"AArch64_SystemAccessTrap") { return None; }
+                put(&mut out,b"\"24\"");
+            } else {
+                let value = std::json_string::encode(&params[lo..hi])?;
+                put(&mut out,&value);
+            }
+        }
+        if mask && arity != 5 { return None; }
+    }
+    put(&mut out,b"]");
+    Some(arity)
+}
+
+struct Requests {
+    out: Writer,
+    count: usize,
+    args: usize,
+}
+
+fn position(r: &mut Requests, d: &[u8], key: usize, event: usize, aligned: &[usize])
+    -> Option<()> uses alloc
+{
+    let action = item(&d,event,3);
+    if !is_value(&d,item(&d,action,0),b"\"helper\"") { return Some(()); }
+    let name = item(&d,action,1);
+    let kind = string(&d,name)?;
+    let ordinal = unsigned(&d,item(&d,action,2))? as usize;
+    if ordinal >= aligned.len() || r.count >= 88 { return None; }
+    let pair = aligned[ordinal];
+    let a = item(&d,pair,0);
+    let b = item(&d,pair,1);
+    if count(&d,pair)? != 2 || count(&d,a)? != 3 || count(&d,b)? != 3 ||
+       !same(&d,name,item(&d,a,0)) || !same(&d,name,item(&d,b,0)) ||
+       !same(&d,item(&d,event,0),item(&d,a,2)) || !same(&d,item(&d,event,1),item(&d,b,2)) {
+        return None;
+    }
+    let sail = string(&d,item(&d,a,1))?;
+    let code = string(&d,item(&d,b,1))?;
+    if r.count > 0 { put(&mut r.out,b","); }
+    r.count += 1;
+    put(&mut r.out,b"[");
+    put_json(&mut r.out,&d,key)?;
+    put(&mut r.out,b",");
+    put_json(&mut r.out,&d,name)?;
+    put(&mut r.out,b",");
+    number(&mut r.out,ordinal as u64);
+    let n = arguments(&mut r.out,&sail,&kind,false,false)?;
+    let m = arguments(&mut r.out,&code,&kind,true,false)?;
+    let parsed = arguments(&mut r.out,&sail,&kind,false,true)?;
+    if n != m || n != parsed || n > 196 || r.args > 196 { return None; }
+    r.args += n;
+    for j in 0usize..2 {
+        put(&mut r.out,b",");
+        put_json(&mut r.out,&d,item(&d,event,j))?;
+    }
+    put(&mut r.out,b"]");
+    Some(())
+}
+
+fn select(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let decoders = array_offsets(&d,0)?;
+    let mut r = Requests { out:writer(), count:0, args:0 };
+    put(&mut r.out,b"[");
+    for i in 0usize..decoders.len() {
+        if i >= decoders.len() { return None; }
+        let row = decoders[i];
+        let key = item(&d,row,0);
+        let events = array_offsets(&d,item(&d,row,1))?;
+        let aligned = array_offsets(&d,item(&d,row,2))?;
+        for j in 0usize..events.len() {
+            if j >= events.len() { return None; }
+            position(&mut r,&d,key,events[j],&aligned)?;
+        }
+    }
+    if r.count != 88 || r.args != 196 { return None; }
+    put(&mut r.out,b"]\n");
+    let data = std::byte_writer::take(&mut r.out)?;
+    let unique = std::json_array::index_by_prefix(&data,0,3)?;
+    if unique.keys.len() != 88 { return None; }
+    Some(data)
+}
+
+struct Table {
+    names: Pool,
+    decoders: Pool,
+    counts: [usize;88],
+    args: usize,
+    sites: Writer,
+}
+
+fn site(table: &mut Table, d: &[u8], p: usize, refs: &Pool) -> Option<()> uses alloc {
+    if count(&d,p)? != 6 { return None; }
+    let name = string(&d,item(&d,p,1))?;
+    let decoder = string(&d,item(&d,p,0))?;
+    if !word(&name) || !word(&decoder) { return None; }
+    let n = intern(&mut table.names,&name)?;
+    let key = intern(&mut table.decoders,&decoder)?;
+    if n >= 88 || table.counts[n] >= 88 { return None; }
+    table.counts[n] += 1;
+    put(&mut table.sites,b"  \xe2\x9f\xa8");
+    for j in 0usize..2 {
+        put_json(&mut table.sites,&d,item(&d,p,j))?;
+        put(&mut table.sites,b",");
+    }
+    number(&mut table.sites,unsigned(&d,item(&d,p,2))?);
+    put(&mut table.sites,b",[");
+    let terms = array_offsets(&d,item(&d,p,5))?;
+    if count(&d,item(&d,p,3))? != terms.len() || count(&d,item(&d,p,4))? != terms.len() ||
+       terms.len() > 196 || table.args > 196 { return None; }
+    table.args += terms.len();
+    for j in 0usize..terms.len() {
+        if j >= terms.len() { return None; }
+        let value = encoded(&d,terms[j])?;
+        let id = locate(&refs,&value)?;
+        if j > 0 { put(&mut table.sites,b","); }
+        put(&mut table.sites,b"e");
+        number(&mut table.sites,id as u64);
+    }
+    put(&mut table.sites,b"]\xe2\x9f\xa9");
+    Some(())
+}
+
+fn module(d: &[u8], defs: &[u8], template: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let data = item(&d,0,0);
+    let rows = array_offsets(&d,data)?;
+    let unique = std::json_array::index_by_prefix(&d,data,3)?;
+    if rows.len() != 88 || unique.keys.len() != 88 { return None; }
+    let values = array_offsets(&d,item(&d,0,1))?;
+    let mut refs = pool();
+    for i in 0usize..values.len() {
+        if i >= values.len() { return None; }
+        let value = encoded(&d,values[i])?;
+        let id = intern(&mut refs,&value)?;
+        if id != i { return None; }
+    }
+    let mut table = Table { names:pool(), decoders:pool(), counts:[0usize;88], args:0, sites:writer() };
+    put(&mut table.sites,b"def sites : List Site := [\n");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if i > 0 { put(&mut table.sites,b",\n"); }
+        site(&mut table,&d,rows[i],&refs)?;
+    }
+    if table.args != 196 { return None; }
+    put(&mut table.sites,b"]");
+    let sites = std::byte_writer::take(&mut table.sites)?;
+    let header = replace_unique(&template,b"@definitions@",&defs)?;
+    let lean = replace_unique(&header,b"@sites@",&sites)?;
+    let mut out = writer();
+    put(&mut out,b"{\"counts\":{");
+    for i in 0usize..size(&table.names) {
+        if i >= 88 { return None; }
+        let key = entry(&table.names,i)?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"\"");
+        put(&mut out,&key);
+        put(&mut out,b"\":");
+        number(&mut out,table.counts[i] as u64);
+    }
+    put(&mut out,b"},\"decoders\":");
+    number(&mut out,size(&table.decoders) as u64);
+    put(&mut out,b"}\n");
+    put(&mut out,&lean);
+    finish(out)
+}
+
+fn run() -> Option<Vec<u8>> uses env,fs,alloc {
+    let mut arg = [0u8;32];
+    let n = os_arg(1,&mut arg);
+    if n <= 0 { return None; }
+    let raw = read_argument(2,64*1024*1024)?;
+    let d = std::json_text::compact(&raw)?;
+    if equal(&arg[0..n as usize],b"select") { return select(&d); }
+    if equal(&arg[0..n as usize],b"render") {
+        let defs = read_argument(3,1024*1024)?;
+        let template = read_argument(4,1024*1024)?;
+        return module(&d,&defs,&template);
+    }
+    None
+}
+
+fn main() -> u8 uses env,fs,alloc,io {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid request sites\n"); 1 },
+    }
+}

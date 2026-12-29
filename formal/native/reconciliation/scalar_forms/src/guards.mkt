@@ -1,0 +1,223 @@
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::bytes::ends_with;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::source_text::unique;
+use std::source_text::words;
+use std::source_text::find_last;
+use std::source_text::replace_all;
+use std::source_text::replace_unique;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::json::item;
+use std::json::count;
+use std::json::field;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+
+fn quote(out: &mut Writer, text: &[u8]) -> Option<()> uses alloc {
+    let encoded = std::json_string::encode(&text)?;
+    put(&mut out,&encoded);
+    Some(())
+}
+
+fn wrap(first: &[u8], middle: &[u8], last: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,&first);
+    put(&mut out,&middle);
+    put(&mut out,&last);
+    finish(out)
+}
+
+fn digits(text: &[u8], location: bool) -> bool {
+    if text.len() == 0 { return false; }
+    for i in 0usize..text.len() {
+        let c = text[i];
+        if (c < 48 || c > 57) && (!location || (c != 45 && c != 46)) { return false; }
+    }
+    true
+}
+
+fn sail_error(sail: &[u8], condition: &[u8], low: bool) -> Option<Vec<u8>> uses alloc {
+    let stop = find(&sail,b"execute_",0);
+    if stop >= sail.len() { return None; }
+    let prefix = wrap(b"if ",&condition,b" then {")?;
+    if !unique(&sail[0..stop],&prefix) { return None; }
+    let start = find(&sail,&prefix,0);
+    if start >= stop { return None; }
+    if low {
+        let kept = std::byte_fields::trim_ascii(&sail[0..start]);
+        if kept.end > sail.len() ||
+           !ends_with(&sail[0..kept.end],b"let 'size = LowestSetBit(imm5);") { return None; }
+    }
+    let end = find(&sail,b"}",start);
+    if end >= stop || end >= sail.len() || start > end { return None; }
+    let body = words(&sail[start..end+1])?;
+    if body.len() < 3 || prefix.len() > body.len()-3 { return None; }
+    copy(&body[prefix.len()+1..body.len()-2])
+}
+
+fn exception(error: &[u8], alias: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if equal(&error,b"throw(Error_Undefined())") {
+        return copy(b"zError_Undefined(&zgaz32,UNIT);");
+    }
+    let see = wrap(b"throw(Error_See(\"",&alias,b"\"))")?;
+    if alias.len() == 0 || !equal(&error,&see) { return None; }
+    wrap(b"zError_See(&zgaz32,\"",&alias,b"\");")
+}
+
+fn location(body: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let lead = b"COPY(sail_string)(throw_location, ";
+    if !unique(&body,&lead) { return None; }
+    let begin = find(&body,&lead,0);
+    if begin > body.len() || lead.len() > body.len()-begin { return None; }
+    let start = begin+lead.len();
+    let stop = find(&body,b"\");",start);
+    let pattern = b"\"src/instrs64.sail:";
+    if stop >= body.len() || start > stop || pattern.len() >= stop-start { return None; }
+    if !starts_with(&body[start..stop],&pattern) &&
+       !starts_with(&body[start..stop],b"\"src/instrs32.sail:") { return None; }
+    if !digits(&body[start+pattern.len()..stop],true) { return None; }
+    copy(&body[start..stop+1])
+}
+
+fn target(code: &[u8], mark: &[u8], first: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let stop = find(&code,b"zexecute_",0);
+    let test = find(&code,&mark,0);
+    if stop >= code.len() || test >= stop { return None; }
+    let start = find_last(&code[0..test],&first);
+    let last = b" = UNIT;  }";
+    let limit = find(&code,&last,test);
+    if start >= test || limit > stop || last.len() > stop-limit { return None; }
+    let body = copy(&code[start..limit+last.len()])?;
+    let jump = b"goto end_block_exception_";
+    if !unique(&body,&jump) { return None; }
+    let begin = find(&body,&jump,0);
+    if begin > body.len() || jump.len() > body.len()-begin { return None; }
+    let tail = begin+jump.len();
+    let end = find(&body,b";",tail);
+    if end >= body.len() || tail > end || !digits(&body[tail..end],false) { return None; }
+    let exit = wrap(b"end_block_exception_",&body[tail..end],b": ;\n\n  return UNIT;\n}")?;
+    if !ends_with(&code,&exit) { return None; }
+    Some(body)
+}
+
+pub fn branch(d: &[u8], templates: &[u8]) -> Option<Vec<u8>> {
+    if d.len() == 0 || templates.len() == 0 || count(&d,0)? != 4 { return None; }
+    let gate = string(&d,item(&d,0,0))?;
+    let sail = string(&d,item(&d,0,1))?;
+    let code = string(&d,item(&d,0,2))?;
+    let controls = std::json_value::boolean(&d,item(&d,0,3))?;
+    let plan = field(&templates,field(&templates,0,b"gates"),&gate);
+    let condition = string(&templates,item(&templates,plan,0))?;
+    let mark = string(&templates,item(&templates,plan,1))?;
+    let first = string(&templates,item(&templates,plan,2))?;
+    let initial = string(&templates,item(&templates,plan,3))?;
+    let alias = string(&templates,item(&templates,plan,4))?;
+    let low = equal(&gate,b"imm5");
+    let error = sail_error(&sail,&condition,low)?;
+    let thrown = exception(&error,&alias)?;
+    let actual = target(&code,&mark,&first)?;
+    let place = location(&actual)?;
+    let suffix = string(&templates,field(&templates,0,b"suffix"))?;
+    let call = replace_unique(&suffix,b"@exception@",&thrown)?;
+    let rest = replace_unique(&call,b"@location@",&place)?;
+    let expected = concat(&initial,&rest)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    quote(&mut out,&error)?;
+    put(&mut out,b",");
+    quote(&mut out,&expected)?;
+    put(&mut out,b",");
+    quote(&mut out,&actual)?;
+    if controls {
+        let edited = replace_all(&sail,&condition,b"false")?;
+        match sail_error(&edited,&condition,low) {
+            Some(_) => { return None; },
+            None => (),
+        }
+        let wrong = replace_all(&actual,b"have_exception = true;",b"have_exception = false;")?;
+        put(&mut out,b",");
+        quote(&mut out,&wrong)?;
+    }
+    put(&mut out,b"]\n");
+    finish(out)
+}
+
+// The optional compiler label follows the initializer. Only a numeric
+// suffix and the empty statement are allowed before the closing brace.
+fn initializer(code: &[u8], token: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if !unique(&code,&token) { return None; }
+    let at = find(&code,&token,0);
+    if at >= code.len() { return None; }
+    let begin = find_last(&code[0..at],b"\n\n");
+    let end = find(&code,b"\n}",at);
+    if begin >= at || end >= code.len() || end <= at { return None; }
+    let block = copy(&code[begin..end])?;
+    let label = b"\nlet_end_";
+    let last = find_last(&block,&label);
+    if last < block.len() && ends_with(&block,b": ;") && block.len() >= 3 &&
+       last+label.len() <= block.len()-3 && digits(&block[last+label.len()..block.len()-3],false) {
+        return copy(&block[0..last]);
+    }
+    Some(block)
+}
+
+pub fn helpers(sail: &[u8], code: &[u8], spans: &[u8], templates: &[u8]) -> Option<Vec<u8>> {
+    if sail.len() == 0 || code.len() == 0 { return None; }
+    let constants = array_offsets(&templates,field(&templates,0,b"constants"))?;
+    let terms = array_offsets(&templates,field(&templates,0,b"sail"))?;
+    let names = array_offsets(&templates,field(&templates,0,b"helpers"))?;
+    if constants.len() != 4 || terms.len() != 4 || names.len() != 4 { return None; }
+    let enumeration = string(&templates,field(&templates,0,b"enum"))?;
+    if find(&code,&enumeration,0) >= code.len() { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..constants.len() {
+        if i >= constants.len() || i >= terms.len() { return None; }
+        let p = constants[i];
+        let decl = string(&templates,item(&templates,p,0))?;
+        let token = string(&templates,item(&templates,p,1))?;
+        let global = string(&templates,item(&templates,p,2))?;
+        let source = string(&templates,terms[i])?;
+        if !unique(&sail,&decl) || find(&code,&global,0) >= code.len() ||
+           find(&sail,&source,0) >= sail.len() { return None; }
+        let block = initializer(&code,&token)?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"[\"\",");
+        put_json(&mut out,&templates,item(&templates,p,3))?;
+        put(&mut out,b",");
+        quote(&mut out,&block)?;
+        put(&mut out,b"]");
+    }
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let p = names[i];
+        let name = string(&templates,item(&templates,p,0))?;
+        let span = field(&spans,0,&name);
+        let lo = unsigned(&spans,item(&spans,span,0))? as usize;
+        let hi = unsigned(&spans,item(&spans,span,1))? as usize;
+        if lo >= hi || hi > code.len() { return None; }
+        let needle = string(&templates,item(&templates,p,2))?;
+        let replacement = string(&templates,item(&templates,p,3))?;
+        if find(&code[lo..hi],&needle,0) >= hi-lo { return None; }
+        let changed = replace_all(&code[lo..hi],&needle,&replacement)?;
+        put(&mut out,b",[");
+        quote(&mut out,&name)?;
+        put(&mut out,b",");
+        put_json(&mut out,&templates,item(&templates,p,1))?;
+        put(&mut out,b",");
+        quote(&mut out,&code[lo..hi])?;
+        put(&mut out,b",");
+        quote(&mut out,&changed)?;
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]\n");
+    finish(out)
+}

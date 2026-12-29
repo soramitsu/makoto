@@ -2,7 +2,7 @@
 from copy import deepcopy
 
 import effect_mops as mops
-from open_operands import check
+from execution_dimensions import check
 
 KINDS = ["cpy","cpyf","set","setg"]
 PROLOGUE = ["==",["arg",4],"zMOPSStage_Prologue"]

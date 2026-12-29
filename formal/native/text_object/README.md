@@ -11,7 +11,7 @@ sh formal/native/release/controls.sh text_object "$release" "$core" --release
 ```
 
 The driver snapshots the image and Core. It first runs the independent
-[UTF-8 interpreter](../utf8.py) and [slice lift](../text_copy.sh). The
+[UTF-8 interpreter](../utf8.sh) and [slice lift](../text_copy.sh). The
 [selection](core.json) identifies the two methods and the qualified
 `text::Text` structure. The pinned Core digest uses the same
 `{"fns":[...],"type":...}` fragment as the independent source check.

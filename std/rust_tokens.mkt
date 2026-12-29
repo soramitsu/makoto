@@ -329,3 +329,39 @@ pub fn mask(text: &[u8], literals: bool) -> Option<Vec<u8>> {
     }
     Some(out)
 }
+
+pub fn literal_string_slice(text: &[u8], signature: &[u8]) -> Option<Vec<Vec<u8>>> {
+    let hit = sequence(&text,&signature,0,true)?;
+    if hit.start >= hit.end || hit.end > text.len() || text[hit.end-1] != 91
+        || !equal(&text[hit.start..hit.end],&signature) { return None; }
+    let mut out: Vec<Vec<u8>> = vec_new();
+    let mut pos = hit.end;
+    while pos < text.len()
+        decreases text.len()-pos
+    {
+        let c = text[pos];
+        if c == 32 || (9 <= c && c <= 13) {
+            pos += 1;
+            continue;
+        }
+        if c == 93 {
+            if text.len()-pos < 2 || text[pos+1] != 59 || out.len() == 0 { return None; }
+            return Some(out);
+        }
+        if c != 34 { return None; }
+        let end = find(&text,b"\"",pos+1);
+        if end <= pos+1 || end > text.len() || text.len()-end < 2 || text[end+1] != 44 { return None; }
+        for i in pos+1..end {
+            if i >= text.len() { return None; }
+            let byte = text[i];
+            if byte < 32 || byte == 92 || byte == 93 { return None; }
+        }
+        let value = std::bytes::copy(&text[pos+1..end])?;
+        let ready = vec_try_reserve(&mut out,1);
+        if !ready { return None; }
+        vec_push(&mut out,value);
+        if end > text.len() || text.len()-end < 2 || end <= pos { return None; }
+        pos = end+2;
+    }
+    None
+}

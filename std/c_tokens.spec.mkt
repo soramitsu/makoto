@@ -188,3 +188,41 @@ example definition_spans(b"unit zf() {\n}\nunit zf() {\n}\n",b"z") admits None;
 example definition_spans(b"unit zf() {\nunit zg() {\n}\n}\n",b"z") admits None;
 example definition_spans(b"unit zf() {\n}",b"z") admits None;
 example definition_spans(b"",b"z") forbids Some([[0,0,0,0]]);
+
+/// Return the half-open definition ranges in the requested order using
+/// the same generated C grammar and prefix filter as definition_spans.
+/// Names are distinct and separated by single spaces. A missing definition
+/// fails the selection. An empty selection still checks the whole source.
+pub fn selected_definitions(code: &[u8], prefix: &[u8], names: &[u8]) -> Option<Vec<[usize;2]>>
+    uses alloc
+    ensures match result { Some(rows) => rows.len() <= names.len() && rows.len() <= code.len(), None => true, };
+
+example selected_definitions(b"int f() {\n}\nint g() {\n}\n",b"",b"g f") admits Some([[12,23],[0,11]]);
+example selected_definitions(b"int f() {\n}\nint g() {\n}\n",b"",b"g") admits Some([[12,23]]);
+example selected_definitions(b"unit zf()\n{\n}\n",b"z",b"zf") admits Some([[0,13]]);
+example selected_definitions(b"unit zf()\n{\n}\n",b"z",b"") admits Some([]);
+example selected_definitions(b"unit zf()\n{\n}\n",b"x",b"zf") admits None;
+example selected_definitions(b"unit zf()\n{\n}\n",b"z",b"zf zg") admits None;
+example selected_definitions(b"unit zf()\n{\n}\n",b"z",b"zf zf") admits None;
+example selected_definitions(b"unit zf()\n{\n}\n",b"z",b"zf ") admits None;
+example selected_definitions(b"unit zf()\n{\n}\n",b"z",b" zf") admits None;
+example selected_definitions(b"unit zf() {\n}\nunit zf() {\n}\n",b"z",b"") admits None;
+example selected_definitions(b"int f() {\n}\n",b"",b"f") forbids Some([[0,11],[0,11]]);
+
+/// Half-open word spans immediately followed by a left parenthesis in
+/// the token stream from next. Includes keywords, casts with a leading
+/// word, macros and repeated names, in source order. No name resolution
+/// is attempted. Reject the ambiguous token patterns `)(*` and
+/// `(*word)(`, invalid tokens and allocation failures. These two
+/// patterns are not a general check for indirect calls.
+pub fn application_words(text: &[u8]) -> Option<Vec<[usize;2]>> uses alloc
+    ensures match result { Some(v) => v.len() <= text.len(), None => true, };
+
+example application_words(b"if (foo(a)) foo (b);") admits Some([[0,2],[4,7],[12,15]]);
+example application_words(b"COPY(t)(&x, f());") admits Some([[0,4],[12,13]]);
+example application_words(b"f/*g()*/(\"h()\");") admits Some([[0,1]]);
+example application_words(b"// test()\nx + y") admits Some([]);
+example application_words(b"(*p)(x)") admits None;
+example application_words(b"f() ( /*x*/ *v )") admits None;
+example application_words(b"/*") admits None;
+example application_words(b"") forbids Some([[0,1]]);

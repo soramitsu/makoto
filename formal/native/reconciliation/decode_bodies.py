@@ -179,7 +179,7 @@ def observe(base, sail, snapshot, *, effect_files=None, controls=False):
     for key, text in modules.items():
         check(base[key].encode() == text, "trajectory uses different table "+key)
     source = read(sail, 3 << 20, "missing Sail source")
-    check(digest(source) == sc.isa_sail.SHA256, "changed Sail definitions")
+    check(digest(source) == sc.SAIL_SHA256, "changed Sail definitions")
     text = source.decode()
     sites = [(int(a, 16), int(b, 16)) for a, b in re.findall(
         r"\((0x\w+), (0x\w+)\)", base["HiddenRegisters"].split("def sites :", 1)[1])]

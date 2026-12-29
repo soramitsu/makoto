@@ -13,7 +13,10 @@ includes the preceding one and prints sorted JSON mapping repository
 paths to SHA-256 digests. The package selector includes `Kamotsu.toml`
 and all nested `src/**/*.mkt` files. Locks, evidence and compiled
 objects stay outside the inventory. The individual template and runner
-selections live alongside the package names in the source.
+selections live alongside the package names in the source. The checked
+inventory includes both checksum observers and the UTF-8 machine, their
+entry selections and linked drivers. The release inventory adds the linked
+CRC memory driver and proof templates. Portable test data is excluded.
 
 Change the corresponding selector when a proof moves into another
 package or starts relying on a new template. The test checks the three

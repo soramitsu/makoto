@@ -11,20 +11,29 @@ include paths that may be unreachable.
 | [Base](execution-operands.md) | 68,406 | Direct fields, constants, slices, conversions, elementary tests |
 | [Dimensions](execution-dimensions.md) | 195 | SME length and element size |
 | [Last writes](execution-writes.md) | 2,810 | Predicates and the active store at each use |
-| [Scalar expressions](execution_scalar.py) | 2,666 | Typed arithmetic, aliases, bits, comparisons, replication |
+| [Scalar expressions](scalar_forms/README.md) | 2,666 | Typed arithmetic, aliases, bits, comparisons, replication |
 | [Dedicated helpers](execution-helpers.md) | 372 | 270 deterministic results and 102 specified choices |
 | Total | **74,449** | **11,235 complete rows** |
 
 The last three families fill the previous 5,848 open positions in 2,901
-calls to 711 targets. [The inventory](open_operands.py) reads the earlier
+calls to 711 targets. [The inventory](operand_inventory/src/main.mkt) reads the earlier
 `other` coordinates, subtracts the dimension proofs and retains the decoder,
-zero-based call ordinal and zero-based position. [Composition](execution_closure.py)
+zero-based call ordinal and zero-based position. [Composition](operand_catalog/README.md)
 checks the three coordinate lists against that complement. Repeated
 programs remain separate in the call index. The 4,651 earlier row shapes
 yield 4,817 distinct programs including local read histories. Pairing the
 program with the outer condition yields 4,821 distinct combinations.
 The generated `OrderedSites.lean` checks all 11,235 indices against the
 actual program count and counts 1,078 conditional sites.
+
+Before constructing the ordered table, the [entry checker](ordered_sites/src/main.mkt)
+matches 34 carry replies and 550 table replies to disjoint write positions.
+It checks the order of the 811 conditional bindings and compares all 46
+local reads with their multiplicities. The five vector reads must select
+the unique scalar shape containing `simd_imm`. The [fixture](ordered_sites/entry.jq)
+uses two decoders to exercise both gate states for all three families.
+Run `sh formal/native/reconciliation/ordered_sites/test.sh` for the
+independent table digests and changed-input checks.
 
 ## Precise statement
 
@@ -76,7 +85,7 @@ index used in the two-alternative expression is zero even if the
 eventual argument sees a later store. The coverage checks compare
 multiplicity as well as names and arguments.
 
-[The renderer](scalar_terms.py) makes 201 typed expressions for 1,875
+[The renderer](scalar_forms/src/render.mkt) makes 201 typed expressions for 1,875
 calls in 1,261 decoders. Each expression pairs a source value with a
 partial target operation and proves that the latter returns that value.
 The [integer rules](ScalarValues.lean) check narrowing, positive divisors,
@@ -84,7 +93,7 @@ signed subtraction and shifts. The [word rules](ScalarWords.lean)
 relate slices, masks, bit packing, the descending sign-fill loop and
 repeated concatenation to `BitVec` operations. The [scan proof](ScalarScan.lean)
 covers every four-bit and five-bit argument including zero.
-[The guard reader](scalar_guards.py) checks 40 throwing branches against
+[The guard reader](scalar_forms/src/guards.mkt) checks 40 throwing branches against
 the generated exception exit. The [domain proof](ScalarChecked.lean)
 connects passing and rejection to the narrow input domain.
 
@@ -165,19 +174,19 @@ check_operands() {
   shift 2
   python3.12 -OBS "$d/$script.py" "${common[@]}" --out "$work/$output" "$@"
 }
-check_operands scalar execution_scalar
+check_operands scalar operand_proofs --run-scalar
 check_operands writes execution_writes
 check_operands helpers execution_helpers "${native[@]}"
-check_operands trials scalar_trials "${native[@]}"
+check_operands trials operand_proofs --run-trials "${native[@]}"
 check_operands condition execution_condition --writes "$work/writes" "${native[@]}"
 check_operands carry execution_carry --writes "$work/writes" "${native[@]}"
 check_operands replies execution_replies --writes "$work/writes"
-check_operands arithmetic execution_write_arithmetic \
+check_operands arithmetic operand_proofs --run-arithmetic \
   --writes "$work/writes" --replies "$work/replies"
 families=(--scalar "$work/scalar" --writes "$work/writes")
-check_operands closure execution_closure "${families[@]}" --helpers "$work/helpers"
+check_operands closure operand_proofs --run-closure "${families[@]}" --helpers "$work/helpers"
 parts=(--closure "$work/closure" --condition "$work/condition" "${families[@]}")
-check_operands entry execution_entry "${parts[@]}" \
+check_operands entry operand_proofs --run-entry "${parts[@]}" \
   --carry "$work/carry" --replies "$work/replies"
 check_operands sites operand_proofs --run-sites "${parts[@]}" --entry "$work/entry"
 ```

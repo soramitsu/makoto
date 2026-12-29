@@ -10,7 +10,6 @@ import shutil
 import subprocess
 import tempfile
 
-import core_link
 import receipt
 import refine
 from core_binding import encoded, run_checker
@@ -148,26 +147,24 @@ def prove_core(directory, programs):
     for module, code in (("CoreWriter", source("CoreWriter")), ("WriterPrograms", programs)):
         if refine.compile_module(directory, module, code):
             raise ValueError(f"unexpected Core proof output for {module}")
-    results = core_link.theorems(True)
-    for name, title in results.items():
+    results = receipt.core_plan(True)["theorems"]
+    for name in results:
         log = refine.compile_module(directory, name.capitalize() + "Source", core_theorem(name))
-        if log != [refine.axioms(title)]:
-            raise ValueError(f"unexpected Core proof dependencies for {name}")
+        receipt.check_proof_log("core", name, log)
     return results
 
 
 def prove_releases(directory, archive, entries, *, writers):
-    for module in core_link.release_modules(writers):
+    plan = receipt.core_plan(writers)
+    for module in plan["modules"]:
         if refine.compile_module(directory, module, source(module)):
             raise ValueError(f"unexpected release module output for {module}")
-    results = core_link.release_theorems(writers)
-    for name, title in results.items():
-        raw = core_link.read_core(archive, entries, name)
-        proof = core_link.release_proof(name, raw)
+    results = plan["release"]
+    for name in results:
+        raw = receipt.read_core(archive, entries, name)
+        proof = receipt.proof_source("release", name, raw)
         log = refine.compile_module(directory, name.capitalize() + "Release", proof)
-        expected = [name + "_contract_checked", title, name + "_validated", name + "_certified"]
-        if log != list(map(refine.axioms, expected)):
-            raise ValueError(f"unexpected release proof dependencies for {name}")
+        receipt.check_proof_log("release", name, log)
     refine.contract_controls(directory, archive, entries, writers=writers)
     return results
 
@@ -176,7 +173,7 @@ def run(args, directory):
     raw_report = args.report.read_bytes()
     report = json.loads(raw_report)
     inputs = load_inputs(args.inputs, args.arch, report)
-    programs = core_link.programs(args.report.parent, report["entries"], writers=True)
+    programs = receipt.core_programs(args.report.parent, report["entries"], writers=True)
     refine.prepare_toolchain(directory)
     tool = compile_generator(directory, inputs, args.arch)
 
@@ -203,7 +200,7 @@ def run(args, directory):
     core_theorems = prove_core(directory, programs)
     releases = prove_releases(directory, args.report.parent, report["entries"], writers=True)
     return dict(architecture=args.arch, entries=entries, core_theorems=core_theorems,
-                release_theorems=releases, contract_theorems=core_link.contract_theorems(True),
+                release_theorems=releases, contract_theorems=receipt.core_plan(True)["contract"],
                 report_sha256=hashlib.sha256(raw_report).hexdigest(),
                 source_sha256={p.name: hashlib.sha256(p.read_bytes()).hexdigest()
                                for p in sorted(directory.glob("*.lean"))})

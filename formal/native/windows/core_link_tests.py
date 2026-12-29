@@ -9,11 +9,21 @@ import unittest
 from unittest.mock import patch
 
 import compare_targets
-import core_link
 import diagnostic_schedules
 import receipt
 import refine
 import write_schedules
+from core_binding import encoded, run_checker
+
+
+def spec_literal(files):
+    request = encoded(dict(mode="spec", files=receipt.spec_rows(files)))
+    return run_checker(receipt.CORE_SOURCES, [], [request]).decode()
+
+
+def tree(value):
+    raw = json.dumps(value, separators=(",", ":"), allow_nan=False).encode()
+    return run_checker(receipt.CORE_SOURCES, [], [encoded(dict(mode="tree")), raw]).decode()
 
 
 class CoreLinkTests(unittest.TestCase):
@@ -21,71 +31,71 @@ class CoreLinkTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.directory = Path(tmp.name)
-        self.raw = b'{"entry":0,"fns":[]}'
-        self.entries = {name: {"core": receipt.digest("core", self.raw)} for name in core_link.FIXTURES}
+        self.raw = Path(__file__).with_name("projection").joinpath("example.json").read_bytes().removesuffix(b"\n")
+        self.names = receipt.core_plan(False)["names"] + receipt.core_plan(True)["names"]
+        self.entries = {name: {"core": receipt.digest("core", self.raw)} for name in self.names}
 
-    @patch("core_link.subprocess.run")
+    @patch("refine.emit_core")
     def test_checked_export_disables_cache_and_rechecks_identity(self, run):
-        run.return_value = subprocess.CompletedProcess([], 0, stdout=self.raw + b"\n")
-        core_link.export(Path("makotoc"), self.directory, self.entries)
-        for name, invocation in zip(core_link.FIXTURES, run.call_args_list, strict=True):
+        run.return_value = self.raw + b"\n"
+        refine.export_core(Path("makotoc"), self.directory, self.entries)
+        for name, invocation in zip(self.names, run.call_args_list, strict=True):
             self.assertEqual(invocation.args[0][1], "emit-core")
             self.assertEqual(invocation.args[0][2].name, name)
-            self.assertTrue(invocation.kwargs["check"])
+            self.assertEqual(invocation.kwargs["cwd"], invocation.args[0][2])
+            self.assertEqual(invocation.kwargs["stdin"], subprocess.DEVNULL)
             self.assertEqual(invocation.kwargs["env"]["KAMOTSU_EVIDENCE_CACHE"], "off")
             self.assertEqual(invocation.kwargs["env"]["PATH"], "")
             self.assertEqual((self.directory / "core" / f"{name}.json").read_bytes(), self.raw)
         other = self.directory / "other"
         other.mkdir()
-        run.return_value.stdout = b"{}\n"
+        run.return_value = b"{}\n"
         with self.assertRaisesRegex(ValueError, "differs"):
-            core_link.export(Path("makotoc"), other, self.entries)
+            refine.export_core(Path("makotoc"), other, self.entries)
 
-    @patch("core_link.source_program", return_value="⟨[], 0⟩")
-    @patch("core_link.writer_program", return_value="⟨[], 0⟩")
-    def test_archive_reconstructs_terms_from_all_releases(self, writer, translate):
+    def test_archive_reconstructs_terms_from_all_releases(self):
         core = self.directory / "core"
         core.mkdir()
         for name in self.entries:
             (core / f"{name}.json").write_bytes(self.raw)
         proof = self.directory / "diagnostics/CorePrograms.lean"
         proof.parent.mkdir()
-        expected = core_link.programs(self.directory, self.entries)
-        self.assertEqual(translate.call_count, 3)
+        expected = receipt.core_programs(self.directory, self.entries)
+        self.assertEqual(expected.count(".ret (.lit 7)"), 3)
         refine.write_module(proof.parent, "CorePrograms", expected)
         writes = self.directory / "writes"
         writes.mkdir()
-        terms = core_link.programs(self.directory, self.entries, writers=True)
-        self.assertEqual(writer.call_count, 7)
+        terms = receipt.core_programs(self.directory, self.entries, writers=True)
+        self.assertEqual(terms.count(".ret (.num 7)"), 7)
         refine.write_module(writes, "WriterPrograms", terms)
-        for name in core_link.WRITERS:
+        for name in receipt.core_plan(True)["names"]:
             refine.write_module(writes, name.capitalize() + "Source", write_schedules.core_theorem(name))
         for name in self.entries:
-            root = writes if name in core_link.WRITERS else proof.parent
+            root = writes if name in receipt.core_plan(True)["names"] else proof.parent
             path = root / f"{name.capitalize()}Release.lean"
-            path.write_bytes(core_link.release_proof(name, self.raw).encode())
+            path.write_bytes(receipt.proof_source("release", name, self.raw).encode())
         report = dict(entries=self.entries)
         peer = compare_targets.check_core(self.directory, report)
-        self.assertEqual(peer, {name: self.raw for name in core_link.FIXTURES})
+        self.assertEqual(peer, {name: self.raw for name in self.names})
         self.assertEqual(compare_targets.check_core(self.directory, report, peer), peer)
-        for name in core_link.FIXTURES:
+        for name in self.names:
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, name + " Core bytes"):
                 compare_targets.check_core(self.directory, report, {**peer, name: self.raw + b" "})
-        self.assertEqual(set(core_link.FIXTURES), set(refine.FIXTURES))
-        self.assertEqual(set(core_link.WRITERS), set(write_schedules.CHUNKS))
+        self.assertEqual(set(self.names), set(refine.FIXTURES))
+        self.assertEqual(set(receipt.core_plan(True)["names"]), set(write_schedules.CHUNKS))
         path = writes / "LedgerSource.lean"
         path.write_bytes(write_schedules.core_theorem("fill").encode())
         with self.assertRaisesRegex(ValueError, "theorem for ledger"):
             compare_targets.check_core(self.directory, report)
         path.write_bytes(write_schedules.core_theorem("ledger").encode())
         for name in ("ledger", "pair"):
-            root = writes if name in core_link.WRITERS else proof.parent
+            root = writes if name in receipt.core_plan(True)["names"] else proof.parent
             path = root / f"{name.capitalize()}Release.lean"
             original = path.read_bytes()
             specs = receipt.specifications(name)
-            literal = core_link.spec_literal(specs).encode()
+            literal = spec_literal(specs).encode()
             self.assertEqual(original.count(literal), 1)
-            altered = core_link.spec_literal({k: v + b"\n" for k, v in specs.items()}).encode()
+            altered = spec_literal({k: v + b"\n" for k, v in specs.items()}).encode()
             for changed in (original.replace(b"0x7d", b"0x7e"), original.replace(b".nat 0", b".nat 1"),
                             original.replace(b".RefinesEntry", b".Agrees"), original.replace(b".refinement", b""),
                             original.replace(b"decode j", b"decode tree"), original.replace(b"by decide +kernel", b"by sorry"),
@@ -108,7 +118,7 @@ class CoreLinkTests(unittest.TestCase):
         with patch("receipt.specifications", side_effect=lambda n: changed if n == "codec" else read_specs(n)):
             with self.assertRaisesRegex(ValueError, "theorem for codec"):
                 compare_targets.check_core(self.directory, report)
-        proof.write_bytes(expected.replace("⟨[], 0⟩", "⟨[], 1⟩", 1).encode())
+        proof.write_bytes(expected.replace(".lit 7", ".lit 8", 1).encode())
         with self.assertRaisesRegex(ValueError, "Lean source terms"):
             compare_targets.check_core(self.directory, report)
         (core / "pair.json").write_bytes(self.raw + b"!")
@@ -120,19 +130,19 @@ class CoreLinkTests(unittest.TestCase):
 
     def test_specification_literal_preserves_every_byte_in_path_order(self):
         files = {"src/b.spec.mkt": b"x\r\n\n", "src/a.spec.mkt": "π".encode()}
-        self.assertEqual(core_link.spec_literal(files),
+        self.assertEqual(spec_literal(files),
                          '[("src/a.spec.mkt", [[207, 128]]), ("src/b.spec.mkt", [[120, 13], [], []])]')
         for changed in (b"x\n\n", b"x\r\n", b"x\r\n\n ", b"x\r\n\n\n"):
             with self.subTest(change=changed):
-                self.assertNotEqual(core_link.spec_literal(files),
-                                    core_link.spec_literal({**files, "src/b.spec.mkt": changed}))
+                self.assertNotEqual(spec_literal(files),
+                                    spec_literal({**files, "src/b.spec.mkt": changed}))
 
     def test_json_witness_uses_only_supported_values(self):
-        self.assertEqual(core_link.tree({"x": [True, False, 0, None, "-7"]}),
+        self.assertEqual(tree({"x": [True, False, 0, None, "-7"]}),
                          '.obj [("x", .arr [.bool true, .bool false, .nat 0, .nil, .str "-7"])]')
         for invalid in (-1, 10**20, 1.0, "\n", "©", "\\", '"', {'"': 0}, ["\\"]):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
-                core_link.tree(invalid)
+                tree(invalid)
 
     @patch("refine.reject_contract")
     def test_contract_controls_change_only_the_specification(self, reject):
@@ -168,7 +178,7 @@ class CoreLinkTests(unittest.TestCase):
             refine.contract_controls(self.directory, self.directory, self.entries, writers=True)
         self.assertEqual(reject.call_count, 5)
 
-    @patch("refine.subprocess.run")
+    @patch("refine.check_mutation")
     def test_mutations_must_fail_at_the_intended_kernel_equality(self, run):
         message = "error: (kernel) declaration type mismatch, projectCore"
         run.return_value = subprocess.CompletedProcess([], 1, stdout=message, stderr="")
@@ -202,7 +212,7 @@ class CoreLinkTests(unittest.TestCase):
         for name in self.entries:
             (core / f"{name}.json").write_bytes(self.raw)
         for writers in (False, True):
-            releases = core_link.release_theorems(writers)
+            releases = receipt.core_plan(writers)["release"]
             targets = {name.capitalize() + "Release": name for name in releases}
             suffixes = ("_contract_checked", "_release", "_validated", "_certified")
             expected = {name: [name + suffix for suffix in suffixes] for name in releases}
@@ -236,14 +246,14 @@ class CoreLinkTests(unittest.TestCase):
 
     @patch("refine.compile_module")
     def test_missing_or_unchecked_conclusion_leaves_result_open(self, compile_module):
-        for name in core_link.FIXTURES:
-            writers = name in core_link.WRITERS
+        for name in self.names:
+            writers = name in receipt.core_plan(True)["names"]
             driver = write_schedules if writers else diagnostic_schedules
             for bad in ([], [refine.axioms("wrong")], [f"'{name}_core' depends on axioms: [sorryAx]"]):
                 def compile_one(directory, module, code):
                     if module == name.capitalize() + "Source":
                         return bad
-                    for item, title in core_link.theorems(writers).items():
+                    for item, title in receipt.core_plan(writers)["theorems"].items():
                         if module == item.capitalize() + "Source":
                             return [refine.axioms(title)]
                     return []
@@ -255,27 +265,13 @@ class CoreLinkTests(unittest.TestCase):
 class ProjectionTests(unittest.TestCase):
     """Run each fixed program through the same canonical byte boundary as a release."""
 
-    def check_cases(self, fragment, translate, total, successes):
-        data = Path(__file__).with_name("projection_cases") / (fragment + "-cases.json")
-        cases = json.loads(core_link.run_checker("windows/projection_cases", [], [data.read_bytes()]))
-        self.assertEqual(len(cases), total)
-        self.assertEqual(sum(term is not None for _, _, term, _ in cases), successes)
-        for index, (name, program, term, reason) in enumerate(cases):
-            with self.subTest(program=name, case=index):
-                raw = program.encode()
-                if term is None:
-                    with self.assertRaises(ValueError) as error:
-                        translate(raw)
-                    if reason:
-                        self.assertRegex(str(error.exception), reason)
-                else:
-                    self.assertEqual(translate(raw), term)
-
-    def test_byte_and_buffer_projection(self):
-        self.check_cases("reader", core_link.source_program, 88, 10)
-
-    def test_writer_projection(self):
-        self.check_cases("writer", core_link.writer_program, 63, 7)
+    def test_projection_controls(self):
+        for model, expected in (("reader", b"10 accepted of 88 projections\n"),
+                                ("writer", b"7 accepted of 63 projections\n")):
+            data = Path(__file__).with_name("projection_cases") / (model + "-cases.json")
+            cases = run_checker("windows/projection_cases", [], [data.read_bytes()])
+            with self.subTest(model=model):
+                self.assertEqual(run_checker(receipt.PROJECTION, ["--controls", model], [cases]), expected)
 
 
 class ReaderTests(unittest.TestCase):
@@ -297,7 +293,7 @@ class ReaderTests(unittest.TestCase):
         self.enterContext(patch.object(refine, "reader_input", return_value="-- reader inputs"))
         self.enterContext(patch.object(refine, "reader_binding", return_value=(image, entry)))
         # Construct the producer directory independently of archive verification.
-        modules = (*refine.MODEL, *core_link.DECODERS, "CoreSource", "DecodeSource",
+        modules = (*refine.MODEL, "CoreJson", "CoreBytes", "DecodeCommon", "CoreSource", "DecodeSource",
                    "CoreRefinement", "SourceRefinement", "Reader")
         for module in modules:
             (check / f"{module}.lean").write_bytes(refine.module_path(module).read_bytes())

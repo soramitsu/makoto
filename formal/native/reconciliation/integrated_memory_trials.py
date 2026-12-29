@@ -3,7 +3,7 @@ from collections import Counter
 from dataclasses import dataclass
 import struct
 
-from open_operands import check
+from execution_dimensions import check
 
 
 BOUNDARY = 1 << 56

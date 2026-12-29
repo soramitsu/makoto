@@ -4,7 +4,7 @@ import re
 import subprocess
 
 from concrete_trace import Schema, name, emit
-from open_operands import check, read
+from execution_dimensions import check, read
 import integrated_policy as policy
 
 MODES = [0,1,2,4,5,6,8,9,12,13]

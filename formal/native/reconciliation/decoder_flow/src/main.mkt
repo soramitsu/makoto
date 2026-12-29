@@ -1,0 +1,582 @@
+// Resolve the physical forward C graph independently of the lexical
+// predicate stack. A variable is the statement number of one branch.
+use std::bdd::Diagram;
+use std::bdd::diagram;
+use std::bdd::branch;
+use std::bdd::negate;
+use std::bdd::meet;
+use std::bdd::join;
+use std::bdd::evaluate;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::bytes::ends_with;
+use std::json::item;
+use std::json::is_value;
+use std::json::count;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::json_value::same;
+use std::json_value::boolean;
+use std::json_value::array_offsets;
+
+// Build every three-variable function from its truth table. IDs should
+// agree after each operation with the corresponding bitwise table.
+fn function(d: &mut Diagram, mask: usize) -> Option<usize> uses alloc {
+    let mut layer = [0usize;8];
+    let mut bits = mask;
+    for i in 0usize..8 {
+        layer[i] = bits % 2;
+        bits = bits / 2;
+    }
+    let mut width = 4usize;
+    for k in 0usize..3 {
+        for i in 0usize..width {
+            if i >= 4 { return None; }
+            let value = branch(&mut d,2-k,layer[i*2],layer[i*2+1])?;
+            layer[i] = value;
+        }
+        width = width / 2;
+    }
+    Some(layer[0])
+}
+
+fn tables() -> Option<Vec<u8>> uses alloc {
+    let mut d = diagram();
+    let mut ids = [0usize;256];
+    for m in 0usize..256 {
+        let k = function(&mut d,m)?;
+        ids[m] = k;
+        let mut bits = m;
+        for j in 0usize..8 {
+            let assignment = [j >= 4,j % 4 >= 2,j % 2 == 1];
+            if evaluate(&d,k,&assignment)? != (bits % 2 == 1) { return None; }
+            bits = bits / 2;
+        }
+    }
+    if std::bdd::count(&d) != 254 { return None; }
+    for a in 0usize..256 {
+        let n = negate(&mut d,ids[a])?;
+        if n != ids[255-a] { return None; }
+        for b in 0usize..256 {
+            let both = meet(&mut d,ids[a],ids[b])?;
+            let either = join(&mut d,ids[a],ids[b])?;
+            let x = a & b;
+            let y = a | b;
+            if x >= 256 || y >= 256 || both != ids[x] || either != ids[y] { return None; }
+        }
+    }
+    let unordered = branch(&mut d,0,ids[1],0);
+    let unknown = meet(&mut d,256,0);
+    if unordered != None || unknown != None || std::bdd::count(&d) != 254 { return None; }
+    copy(b"Matched 256 truth tables, 2048 assignments and 65536 pairs.\n")
+}
+
+fn filled(n: usize, value: usize) -> Option<Vec<usize>> uses alloc {
+    let mut result_ids: Vec<usize> = vec_new();
+    let reserved = vec_try_reserve(&mut result_ids,n);
+    if !reserved { return None; }
+    for i in 0usize..n {
+        let room = vec_try_reserve(&mut result_ids,1);
+        if !room { return None; }
+        vec_push(&mut result_ids,value);
+    }
+    Some(result_ids)
+}
+
+struct Blocks {
+    names: Pool,
+    labels: Vec<usize>,
+    jumps: Vec<usize>,
+}
+
+fn label(b: &mut Blocks, key: &[u8], n: usize) -> Option<()> uses alloc {
+    let id = intern(&mut b.names,&key)?;
+    if key.len() == 0 || id != b.labels.len() { return None; }
+    let room = vec_try_reserve(&mut b.labels,1);
+    if !room { return None; }
+    vec_push(&mut b.labels,n);
+    Some(())
+}
+
+fn target(b: &Blocks, key: &[u8]) -> Option<usize> {
+    let i = locate(&b.names,&key)?;
+    if i >= b.labels.len() { return None; }
+    Some(b.labels[i])
+}
+
+fn blocks(lines: &[Vec<u8>]) -> Option<Blocks> uses alloc {
+    let mut b = Blocks { names:pool(), labels:vec_new(), jumps:filled(lines.len(),0)? };
+    let mut stack = filled(lines.len(),0)?;
+    let mut ends = filled(lines.len(),0)?;
+    let mut depth = 0usize;
+    for n in 0usize..lines.len() {
+        if n >= lines.len() { return None; }
+        if ends_with(&lines[n],b"{") {
+            if depth >= stack.len() { return None; }
+            stack[depth] = n;
+            depth += 1;
+        } else if equal(&lines[n],b"}") {
+            if depth == 0 || depth-1 >= stack.len() { return None; }
+            depth -= 1;
+            let open = stack[depth];
+            if open >= ends.len() { return None; }
+            ends[open] = n;
+        } else if ends_with(&lines[n],b": ;") {
+            let limit = lines[n].len();
+            if limit < 3 { return None; }
+            label(&mut b,&lines[n][0..limit-3],n)?;
+        }
+    }
+    if depth != 0 { return None; }
+    for i in 0usize..lines.len() {
+        if i >= lines.len() || i >= ends.len() { return None; }
+        if !starts_with(&lines[i],b"if (") { continue; }
+        let n = ends[i];
+        if n <= i || n >= lines.len() || n+1 >= lines.len() || i >= b.jumps.len() {
+            return None;
+        }
+        if equal(&lines[n+1],b"else {") {
+            if n+1 >= ends.len() { return None; }
+            let close = ends[n+1];
+            if close <= n+1 || close >= lines.len() { return None; }
+            b.jumps[i] = n+2;
+            if n >= b.jumps.len() { return None; }
+            b.jumps[n] = close+1;
+        } else {
+            b.jumps[i] = n+1;
+        }
+    }
+    Some(b)
+}
+
+fn cube(b: &mut Diagram, d: &[u8], guard: usize, flip: bool) -> Option<usize> uses alloc {
+    let tests = array_offsets(&d,guard)?;
+    let mut out = 1usize;
+    for step in 0usize..tests.len() {
+        if step >= tests.len() { return None; }
+        let p = tests[tests.len()-1-step];
+        let i = unsigned(&d,item(&d,p,1))? as usize;
+        let side = boolean(&d,item(&d,p,2))? != flip;
+        let lo = if side { 0usize } else { 1usize };
+        let term = branch(&mut b,i,lo,1-lo)?;
+        out = meet(&mut b,out,term)?;
+    }
+    Some(out)
+}
+
+// Statistics retain the packet's sparse counter spelling.
+struct Run {
+    b: Diagram,
+    reach: Vec<usize>,
+    active: usize,
+    pending: usize,
+    called: usize,
+    normal: usize,
+    exceptional: usize,
+    stats: [usize;8],
+    rows: Writer,
+}
+
+fn add(run: &mut Run, i: usize) -> Option<()> {
+    if i >= 8 || run.stats[i] == usize::MAX { return None; }
+    run.stats[i] += 1;
+    Some(())
+}
+
+fn send(run: &mut Run, n: usize, dest: usize, paths: usize) -> Option<()> uses alloc {
+    if dest <= n || dest >= run.reach.len() { return None; }
+    let previous = run.reach[dest];
+    let repeated = meet(&mut run.b,previous,paths)?;
+    if repeated != 0 { return None; }
+    let reached = join(&mut run.b,previous,paths)?;
+    if dest >= run.reach.len() { return None; }
+    run.reach[dest] = reached;
+    Some(())
+}
+
+fn pending(run: &mut Run, paths: usize) -> Option<()> uses alloc {
+    let already = run.pending;
+    let current = run.active;
+    let some = join(&mut run.b,already,paths)?;
+    let other = negate(&mut run.b,paths)?;
+    let rest = meet(&mut run.b,current,other)?;
+    run.pending = some;
+    run.active = rest;
+    Some(())
+}
+
+fn event(run: &mut Run, d: &[u8], e: usize, n: usize, r: usize, opposite: bool)
+    -> Option<()> uses alloc
+{
+    let name = item(&d,item(&d,e,0),0);
+    let flip = opposite && run.stats[2] == 0;
+    let lexical = cube(&mut run.b,&d,item(&d,e,1),flip)?;
+    let active = run.active;
+    let expected = meet(&mut run.b,active,lexical)?;
+    if r != expected { return None; }
+    let called = run.called;
+    let post = meet(&mut run.b,called,r)?;
+    if post != 0 { return None; }
+    if is_value(&d,name,b"\"Undefined\"") || is_value(&d,name,b"\"Unpredictable\"") ||
+       is_value(&d,name,b"\"See\"") { pending(&mut run,r)?; }
+    if is_value(&d,name,b"\"call\"") {
+        let seen = join(&mut run.b,called,r)?;
+        run.called = seen;
+    }
+    if run.stats[2] != 0 { put(&mut run.rows,b","); }
+    add(&mut run,2)?;
+    put(&mut run.rows,b"[");
+    number(&mut run.rows,n as u64);
+    put(&mut run.rows,b",");
+    put_json(&mut run.rows,&d,name)?;
+    put(&mut run.rows,b",");
+    number(&mut run.rows,r as u64);
+    put(&mut run.rows,b",");
+    number(&mut run.rows,lexical as u64);
+    put(&mut run.rows,b",");
+    let rest = run.active;
+    number(&mut run.rows,rest as u64);
+    put(&mut run.rows,b"]");
+    Some(())
+}
+
+fn returned(run: &mut Run, line: &[u8], r: usize) -> Option<()> uses alloc {
+    add(&mut run,5)?;
+    let raised = equal(&line,b"return UNIT;");
+    if !raised {
+        let captures = std::byte_pattern::full_match(&line,b"return z@w@;")?;
+        if captures.len() != 1 { return None; }
+    }
+    let previous = if raised { run.exceptional } else { run.normal };
+    let overlap = meet(&mut run.b,previous,r)?;
+    if overlap != 0 { return None; }
+    let combined = join(&mut run.b,previous,r)?;
+    if raised { run.exceptional = combined; } else { run.normal = combined; }
+    Some(())
+}
+
+fn conditional(run: &mut Run, line: &[u8], labels: &Blocks, n: usize, r: usize)
+    -> Option<()> uses alloc
+{
+    if n >= labels.jumps.len() { return None; }
+    let test = branch(&mut run.b,n,0,1)?;
+    let yes = meet(&mut run.b,r,test)?;
+    let flipped = branch(&mut run.b,n,1,0)?;
+    let no = meet(&mut run.b,r,flipped)?;
+    if equal(&line,b"if (have_exception) {") {
+        add(&mut run,1)?;
+        pending(&mut run,yes)?;
+    }
+    let mut other = labels.jumps[n];
+    if other == 0 {
+        if !starts_with(&line,b"@unless ") { return None; }
+        let at = std::source_text::find_last(&line,b" ");
+        if at >= line.len() { return None; }
+        other = target(&labels,&line[at+1..line.len()])?;
+    }
+    send(&mut run,n,n+1,yes)?;
+    send(&mut run,n,other,no)?;
+    add(&mut run,0)?;
+    Some(())
+}
+
+fn step(run: &mut Run, line: &[u8], labels: &Blocks, n: usize, r: usize) -> Option<()> uses alloc {
+    if n >= labels.jumps.len() { return None; }
+    if starts_with(&line,b"return ") { returned(&mut run,&line,r)?; }
+    else if starts_with(&line,b"sail_match_failure(") {
+        if r != 0 { return None; }
+        add(&mut run,7)?;
+    } else if starts_with(&line,b"if (") || starts_with(&line,b"@unless ") {
+        conditional(&mut run,&line,&labels,n,r)?;
+    } else if starts_with(&line,b"goto ") {
+        if line.len() < 7 || !ends_with(&line,b";") { return None; }
+        let dest = target(&labels,&line[5..line.len()-1])?;
+        add(&mut run,3)?;
+        send(&mut run,n,dest,r)?;
+    } else if labels.jumps[n] > 0 {
+        if !equal(&line,b"}") { return None; }
+        send(&mut run,n,labels.jumps[n],r)?;
+    } else {
+        send(&mut run,n,n+1,r)?;
+    }
+    Some(())
+}
+
+fn graph(lines: &[Vec<u8>], d: &[u8], sites: &[usize], flip: bool) -> Option<Run> uses alloc {
+    if lines.len() == usize::MAX || sites.len() != lines.len() { return None; }
+    let labels = blocks(&lines)?;
+    let mut run = Run {
+        b:diagram(), reach:filled(lines.len()+1,0)?, active:1, pending:0,
+        called:0, normal:0, exceptional:0, stats:[0usize;8], rows:writer()
+    };
+    if run.reach.len() == 0 { return None; }
+    run.reach[0] = 1;
+    for n in 0usize..lines.len() {
+        if n >= run.reach.len() || n >= lines.len() || n >= sites.len() { return None; }
+        let r = run.reach[n];
+        if sites[n] != 0 { event(&mut run,&d,sites[n],n,r,flip)?; }
+        step(&mut run,&lines[n],&labels,n,r)?;
+    }
+    let active = run.active;
+    let other = negate(&mut run.b,active)?;
+    if lines.len() >= run.reach.len() || run.reach[lines.len()] != 0 ||
+       run.normal != run.active || run.exceptional != run.pending || run.pending != other {
+        return None;
+    }
+    let nodes = std::bdd::count(&run.b);
+    if nodes > usize::MAX-2 { return None; }
+    run.stats[4] = nodes+2;
+    run.stats[6] = lines.len();
+    Some(run)
+}
+
+fn events(d: &[u8], pos: usize, n: usize) -> Option<Vec<usize>> uses alloc {
+    let offsets = array_offsets(&d,pos)?;
+    let mut sites = filled(n,0)?;
+    for i in 0usize..offsets.len() {
+        if i >= offsets.len() { return None; }
+        let e = offsets[i];
+        let line = unsigned(&d,item(&d,e,2))? as usize;
+        if line >= sites.len() || sites[line] != 0 { return None; }
+        sites[line] = e;
+    }
+    Some(sites)
+}
+
+fn action(d: &[u8], name: usize, effect: usize) -> bool {
+    let kind = item(&d,effect,0);
+    if is_value(&d,kind,b"\"failed\"") { return is_value(&d,name,b"\"Unreachable\""); }
+    if is_value(&d,kind,b"\"compatible\"") { return is_value(&d,name,b"\"SetBTypeCompatible\""); }
+    if is_value(&d,kind,b"\"require\"") { return is_value(&d,name,b"\"assert\""); }
+    if !is_value(&d,kind,b"\"error\"") && !is_value(&d,kind,b"\"helper\"") { return false; }
+    let value = item(&d,effect,1);
+    if is_value(&d,value,b"\"ExceptionTaken\"") {
+        return is_value(&d,name,b"\"EndOfInstruction\"");
+    }
+    same(&d,name,value)
+}
+
+fn projected(d: &[u8], record: usize, sites: &[usize]) -> Option<()> uses alloc {
+    let events = array_offsets(&d,item(&d,record,2))?;
+    let mut used = filled(sites.len(),0)?;
+    for i in 0usize..events.len() {
+        if i >= events.len() { return None; }
+        let e = events[i];
+        let ix = unsigned(&d,item(&d,e,1))? as usize;
+        if ix >= sites.len() || sites[ix] == 0 || ix >= used.len() || used[ix] != 0 { return None; }
+        let name = item(&d,item(&d,sites[ix],0),0);
+        if !action(&d,name,item(&d,e,3)) { return None; }
+        used[ix] = 1;
+    }
+    let mut calls = 0usize;
+    let mut asserts = 0usize;
+    for n in 0usize..sites.len() {
+        if n >= sites.len() || n >= used.len() { return None; }
+        if sites[n] == 0 || used[n] != 0 { continue; }
+        let name = item(&d,item(&d,sites[n],0),0);
+        if is_value(&d,name,b"\"call\"") {
+            if calls == usize::MAX { return None; }
+            calls += 1;
+        } else if is_value(&d,name,b"\"assert\"") {
+            if asserts == usize::MAX { return None; }
+            asserts += 1;
+        } else { return None; }
+    }
+    if unsigned(&d,item(&d,record,1))? != calls as u64 || count(&d,item(&d,record,3))? > asserts {
+        return None;
+    }
+    Some(())
+}
+
+fn statistics(out: &mut Writer, stats: [usize;8]) uses alloc {
+    put(&mut out,b"{");
+    let mut first = true;
+    for i in 0usize..8 {
+        if stats[i] == 0 { continue; }
+        if !first { put(&mut out,b","); }
+        first = false;
+        if i == 0 { put(&mut out,b"\"branches\":"); }
+        if i == 1 { put(&mut out,b"\"checks\":"); }
+        if i == 2 { put(&mut out,b"\"effects\":"); }
+        if i == 3 { put(&mut out,b"\"gotos\":"); }
+        if i == 4 { put(&mut out,b"\"nodes\":"); }
+        if i == 5 { put(&mut out,b"\"returns\":"); }
+        if i == 6 { put(&mut out,b"\"statements\":"); }
+        if i == 7 { put(&mut out,b"\"unreachable\":"); }
+        number(&mut out,stats[i] as u64);
+    }
+    put(&mut out,b"}");
+}
+
+fn digest(b: &Diagram) -> Option<[u8;64]> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[[4294967296,0,0],[4294967296,1,1]");
+    let n = std::bdd::count(&b);
+    if n > usize::MAX-2 { return None; }
+    for k in 0usize..n {
+        if k > usize::MAX-2 { return None; }
+        let row = std::bdd::node(&b,k+2)?;
+        put(&mut out,b",[");
+        for j in 0usize..3 {
+            if j > 0 { put(&mut out,b","); }
+            number(&mut out,row[j] as u64);
+        }
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]\n");
+    let text = finish(out)?;
+    Some(std::sha256::hex(&text))
+}
+
+// For the six controls keep the original lexical path map while changing
+// only the physical edge or, in the last case, only the first lexical guard.
+fn first(lines: &[Vec<u8>], prefix: &[u8]) -> Option<usize> {
+    for i in 0usize..lines.len() {
+        if starts_with(&lines[i],&prefix) { return Some(i); }
+    }
+    None
+}
+
+fn decode(d: &[u8], pos: usize) -> Option<Vec<Vec<u8>>> uses alloc {
+    let offsets = array_offsets(&d,pos)?;
+    let mut lines: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..offsets.len() {
+        if i >= offsets.len() { return None; }
+        let line = string(&d,offsets[i])?;
+        let room = vec_try_reserve(&mut lines,1);
+        if !room { return None; }
+        vec_push(&mut lines,line);
+    }
+    Some(lines)
+}
+
+fn change(lines: &mut Vec<Vec<u8>>, edit: usize) -> Option<()> uses alloc {
+    if edit == 0 || edit == 2 {
+        let bad = if edit == 0 { first(&lines,b"sail_match_failure(")? }
+                  else { first(&lines,b"goto end_block_exception_")? };
+        let distance = if edit == 0 { 3usize } else { 0usize };
+        if bad < distance || bad >= lines.len() { return None; }
+        lines[bad-distance] = copy(b";")?;
+    } else if edit == 1 {
+        let bad = first(&lines,b"sail_match_failure(")?;
+        if bad < 3 || bad >= lines.len() { return None; }
+        let end = lines[bad-1].len();
+        if end < 3 { return None; }
+        let mut out = writer();
+        put(&mut out,b"goto ");
+        put(&mut out,&lines[bad-1][0..end-3]);
+        put(&mut out,b";");
+        lines[bad-3] = finish(out)?;
+    } else if edit == 3 {
+        let i = first(&lines,b"if (have_exception) {")?;
+        if i >= lines.len() { return None; }
+        lines[i] = copy(b"if (zother) {")?;
+    } else if edit == 4 {
+        let i = first(&lines,b"return UNIT;")?;
+        if i >= lines.len() { return None; }
+        lines[i] = copy(b"return zret;")?;
+    }
+    Some(())
+}
+
+fn controls(d: &[u8], pos: usize, sites: &[usize]) -> Option<()> uses alloc {
+    for edit in 0usize..6 {
+        let mut lines = decode(&d,pos)?;
+        change(&mut lines,edit)?;
+        match graph(&lines,&d,&sites,edit == 5) {
+            Some(_) => { return None; },
+            None => {},
+        }
+    }
+    Some(())
+}
+
+struct Audit {
+    table: Writer,
+    totals: [usize;8],
+    exercises: bool,
+}
+
+fn record(a: &mut Audit, d: &[u8], p: usize, raw: bool) -> Option<()> uses alloc {
+    let fields = array_offsets(&d,p)?;
+    if fields.len() != 6 { return None; }
+    let lines = decode(&d,fields[1])?;
+    let sites = events(&d,fields[2],lines.len())?;
+    let mut run = graph(&lines,&d,&sites,false)?;
+    if !raw {
+        let code = string(&d,fields[5])?;
+        if !same(&d,fields[0],fields[3]) || run.stats[5] != 2 ||
+           run.stats[7] != std::bytes::occurrences(&code,b"sail_match_failure(") { return None; }
+        projected(&d,fields[4],&sites)?;
+        if is_value(&d,fields[0],b"\"zdecode_ABS_Z_P_Z__\"") {
+            if a.exercises { return None; }
+            controls(&d,fields[1],&sites)?;
+            a.exercises = true;
+        }
+    }
+    for i in 0usize..8 {
+        if a.totals[i] > usize::MAX-run.stats[i] { return None; }
+        a.totals[i] += run.stats[i];
+    }
+    let nodes = digest(&run.b)?;
+    let rows = std::byte_writer::take(&mut run.rows)?;
+    put(&mut a.table,b"[");
+    statistics(&mut a.table,run.stats);
+    put(&mut a.table,b",[");
+    put(&mut a.table,&rows);
+    put(&mut a.table,b"],\"");
+    put(&mut a.table,&nodes);
+    put(&mut a.table,b"\"]");
+    Some(())
+}
+
+fn batch(d: &[u8], raw: bool, complete: bool) -> Option<Vec<u8>> uses alloc {
+    let entries = array_offsets(&d,0)?;
+    let mut a = Audit { table:writer(), totals:[0usize;8], exercises:false };
+    put(&mut a.table,b"[[");
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        if i > 0 { put(&mut a.table,b","); }
+        record(&mut a,&d,entries[i],raw)?;
+    }
+    if complete && (!a.exercises || a.totals[2] != 18716 || a.totals[7] != 20180 ||
+                    a.totals[1] != 11338) { return None; }
+    put(&mut a.table,b"],");
+    let totals = a.totals;
+    statistics(&mut a.table,totals);
+    if a.exercises {
+        put(&mut a.table,b",[\"fall through\",\"wrong jump\",\"lost exception\",\"lost check\",\"other failure\",\"opposite lexical paths\"]");
+    } else { put(&mut a.table,b",[]"); }
+    put(&mut a.table,b"]\n");
+    let output = std::byte_writer::take(&mut a.table)?;
+    Some(output)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs {
+    let mode = std::file_args::path_argument(1)?;
+    if equal(&mode,b"tables") { return tables(); }
+    let raw = equal(&mode,b"graph");
+    let complete = equal(&mode,b"audit");
+    if !raw && !complete && !equal(&mode,b"batch") { return None; }
+    let input = std::file_args::read_argument(2,256*1024*1024)?;
+    let d = std::json_text::compact(&input)?;
+    batch(&d,raw,complete)
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid decoder flow\n"); 1 },
+    }
+}

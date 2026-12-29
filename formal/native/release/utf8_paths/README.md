@@ -25,8 +25,9 @@ omitting source locations, type annotations and unrelated declarations.
   modules using the [signed Core clauses](../signed/README.md).
   [The machine fixture](assign.hex) contains all 87 instruction words.
 * `samples` specifies the scalar cutpoints, live registers and inputs.
-  The [independent interpreter](../../utf8.py) executes each group for every
-  possible byte.
+  The [independent interpreter](../../utf8_machine/src/scalar.mkt) executes
+  every byte at each cutpoint and records the observed target and live
+  registers. The pinned sample list checks the order of those rows.
 * `rows` checks the cursor and remaining count, compares all three
   continuation lengths, and renders the observed intervals and SIMD
   tables as Lean. The 17,664 scalar observations include 3,840 lead

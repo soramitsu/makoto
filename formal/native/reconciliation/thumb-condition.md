@@ -24,9 +24,9 @@ Use a Kamotsu built from this checkout. The [Makoto clause reader](dispatch_clau
 recovers all 85 T16 rows from the original source before checking the
 3,584 branch encodings against the C reader. Newly generated evidence
 includes the clause reader, the [reset reader](thumb_trials/src/main.mkt)
-and the launcher. The [archive check](thumb_condition_archive.py)
+and the launcher. The [archive check](wrapper_records/README.md)
 authenticates the original readers in the historical packet and checks
-the revised readers and both native packages against separate hashes.
+the revised readers and native packages against separate hashes.
 
 Use the pinned unmodified 0.19 emission whose SHA-256 is ab457ba8338739e152a52cc057c2b1f256776736fba93196a8bc6d40ac839748. Set arm to the source directory containing src and c, lib to the Sail runtime, gmp to the GMP prefix, lean_bin to Lean 4.30.0's executable directory and work to private scratch. Run from formal/native/reconciliation or the evidence directory.
 
@@ -41,14 +41,15 @@ The default compiles a fresh model. The optional --object argument accepts a tru
 The recorded qualification used a fresh compilation. Its object matched the earlier build byte for byte. To audit the distributed receipt without recompiling, run from the reconciliation source directory with packet set to the unpacked Sail qualification and evidence pointing to the condition receipt.
 
 ~~~bash
-python3 -OBS thumb_condition_archive.py --packet "$packet" --archive "$evidence"
+sh wrapper_records/test.sh
+python3 -OBS dispatch_archive.py "$packet" --condition "$evidence"
 ~~~
 
 The archive audit pins report SHA-256 17725f185e75c6b107f038fbf706765039c3c93b6001756fcef12098bd8f5e37. It checks the recorded files and regenerates the Lean inputs from the authenticated source, generated model and observations.
 
 ## Additional compiler variants
 
-The patched compiler and the stock compiler with constant folding disabled both reproduced the complete 224-row file byte for byte. This gives 672 reset trials across the original and two additional builds. The additional builds call zAArch32_CurrentCond explicitly. The [matrix reader](thumb_matrix.py) follows that getter to z__currentCond before rechecking the predicates. For the no-fold build it also checks the generated zZeros helper. The model object for each variant is the one recorded in its native build.json.
+The patched compiler and the stock compiler with constant folding disabled both reproduced the complete 224-row file byte for byte. This gives 672 reset trials across the original and two additional builds. The additional builds call zAArch32_CurrentCond explicitly. The [matrix host](terminal_boot.py) follows that getter to z__currentCond before rechecking the predicates. For the no-fold build it also checks the generated zZeros helper. The model object for each variant is the one recorded in its native build.json.
 
 | Build | Condition report SHA-256 |
 |---|---|
@@ -59,11 +60,11 @@ For an archive replay, set arm64 to the enclosing Arm qualification directory. F
 
 ~~~bash
 for profile in fixed no-fold; do
-  python3 -OBS thumb_matrix.py --packet "$packet" --condition "$arm64/thumb/condition" \
+  python3 -OBS terminal_boot.py --matrix --packet "$packet" --condition "$arm64/thumb/condition" \
     --profile "$profile" --archive "$arm64/compiler/$profile"
 done
-python3 -OBS thumb_matrix.py --packet "$packet" --condition "$arm64/thumb/condition" \
-  --profile fixed --native "$native" --gmp "$gmp" --output "$work/fixed-condition"
+python3 -OBS terminal_boot.py --matrix --packet "$packet" --condition "$arm64/thumb/condition" \
+  --profile fixed --native "$native" --gmp "$gmp" --out "$work/fixed-condition"
 ~~~
 
 ## Coverage and limits

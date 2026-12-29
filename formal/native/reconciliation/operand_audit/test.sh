@@ -5,10 +5,15 @@ set -eu
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-cp -R "$here/Kamotsu.toml" "$here/src" "$tmp/"
+if [ "${1:-}" = --checker ]; then
+    checker=$(CDPATH='' cd -- "$(dirname "$2")" && pwd)/$(basename "$2")
+    shift 2
+else
+    cp -R "$here/Kamotsu.toml" "$here/src" "$tmp/"
+    "${KAMOTSU:-kamotsu}" --package "$tmp" build >&2
+    checker=$tmp/target/debug/operand_audit
+fi
 cd "$tmp"
-"${KAMOTSU:-kamotsu}" --package "$tmp" build >&2
-checker=./target/debug/operand_audit
 reject() {
     if "$checker" "$@" > out 2> error || [ -s out ]; then
         echo "unexpected verdict for $*" >&2
@@ -56,14 +61,14 @@ echo 'Checked names, order, allowed dependencies and false-claim locations.'
 # Shared declarations can be inherited twice only with the same digest.
 pin=$(printf 'source' | shasum -a 256 | cut -d ' ' -f 1)
 printf 'Shared %s\nShared %s\n\nLocal %s\n' "$pin" "$pin" "$pin" > rows
-printf 'realized' > stage
-[ "$("$checker" combine stage rows)" = 101 ]
-printf 'chain' > stage
-[ "$("$checker" combine stage rows)" = 101 ]
-sed '2s/ .*/ 0000000000000000000000000000000000000000000000000000000000000000/' rows > bad
-reject combine stage bad
-sed 's/Local/Shared/' rows > bad
-reject combine stage bad
+for name in realized chain completion entry closure; do
+    printf '%s' "$name" > stage
+    [ "$("$checker" combine stage rows)" = 101 ]
+    sed '2s/ .*/ 0000000000000000000000000000000000000000000000000000000000000000/' rows > bad
+    reject combine stage bad
+    sed 's/Local/Shared/' rows > bad
+    reject combine stage bad
+done
 printf 'execution' > stage
 reject combine stage rows
 

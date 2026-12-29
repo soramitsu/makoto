@@ -1,0 +1,346 @@
+// A word, a natural and a Boolean have distinct Lean constructors. The
+// generator checks operand kinds. Lean infers and verifies widths and bounds.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::json::item;
+use std::json::count;
+use std::json::is_value;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::decimal::parse_u64;
+
+struct Term {
+    kind: u8, // n (110), w (119), b (98)
+    text: Vec<u8>,
+}
+
+fn expect(out: &mut Writer, t: &Term, kind: u8) -> Option<()> uses alloc {
+    if t.kind != kind { return None; }
+    put(&mut out,b"(");
+    put(&mut out,&t.text);
+    put(&mut out,b")");
+    Some(())
+}
+
+fn literal(d: &[u8], p: usize) -> Option<u64> uses alloc {
+    if !is_value(&d,item(&d,p,0),b"\"lit\"") || count(&d,p)? != 2 { return None; }
+    let digits = string(&d,item(&d,p,1))?;
+    parse_u64(&digits)
+}
+
+fn decide(out: &mut Writer) uses alloc { put(&mut out,b" (by decide)"); }
+
+fn numeral(out: &mut Writer, n: u64) uses alloc {
+    put(&mut out,b" ");
+    number(&mut out,n);
+}
+
+fn name_ok(name: &[u8]) -> bool {
+    if name.len() == 0 { return false; }
+    for i in 0usize..name.len() {
+        let c = name[i];
+        if c != 95 && (c < 48 || c > 57) && (c < 65 || c > 90) && (c < 97 || c > 122) {
+            return false;
+        }
+    }
+    true
+}
+
+fn leaf(d: &[u8], p: usize, op: &[u8], n: usize) -> Option<Term> uses alloc {
+    let mut out = writer();
+    let mut kind = 110u8;
+    let a = item(&d,p,1);
+    if equal(&op,b"field") && n == 3 {
+        kind = 119;
+        put(&mut out,b"field e");
+        numeral(&mut out,unsigned(&d,a)?);
+        numeral(&mut out,unsigned(&d,item(&d,p,2))?);
+        decide(&mut out);
+    } else if equal(&op,b"lit") && n == 2 {
+        let digits = string(&d,a)?;
+        if starts_with(&digits,b"0b") {
+            if digits.len() < 3 { return None; }
+            kind = 119;
+            put(&mut out,b"bits");
+            numeral(&mut out,(digits.len()-2) as u64);
+            numeral(&mut out,std::bit_text::parse_u64(&digits[2..digits.len()])?);
+            decide(&mut out);
+        } else {
+            put(&mut out,b"num");
+            numeral(&mut out,parse_u64(&digits)?);
+        }
+    } else if equal(&op,b"bits_zero") && n == 2 {
+        kind = 119;
+        put(&mut out,b"bits");
+        numeral(&mut out,unsigned(&d,a)?);
+        put(&mut out,b" 0 (by decide)");
+    } else if equal(&op,b"bool") && n == 2 {
+        kind = 98;
+        if is_value(&d,a,b"\"true\"") { put(&mut out,b"literal true"); }
+        else if is_value(&d,a,b"\"false\"") { put(&mut out,b"literal false"); }
+        else { return None; }
+    } else if equal(&op,b"mem") && n == 2 {
+        put(&mut out,b"num");
+        numeral(&mut out,unsigned(&d,a)?);
+    } else if equal(&op,b"init") && n == 2 && is_value(&d,a,b"\"MemOp_LOAD\"") {
+        put(&mut out,b"num 0");
+    } else if (equal(&op,b"highest") || equal(&op,b"lowest")) && n == 2 {
+        put(&mut out,&op);
+        put(&mut out,b" e allowed");
+    } else if equal(&op,b"in_it") && n == 1 {
+        kind = 98;
+        put(&mut out,b"inIT e");
+    } else { return None; }
+    Some(Term { kind:kind, text:finish(out)? })
+}
+
+fn compare(out: &mut Writer, term: &Term) -> Option<()> uses alloc {
+    if term.kind == 110 { return expect(&mut out,&term,110); }
+    put(&mut out,b"(unsigned ");
+    expect(&mut out,&term,119)?;
+    put(&mut out,b" (by decide))");
+    Some(())
+}
+
+fn pair(op: &[u8], left: &Term, right: &Term) -> Option<Term> uses alloc {
+    let mut out = writer();
+    let mut kind = 110u8;
+    let mut first = 110u8;
+    let mut second = 110u8;
+    let mut bound = true;
+    if equal(&op,b"eq") || equal(&op,b"ne") {
+        if left.kind != right.kind { return None; }
+        if equal(&op,b"eq") { put(&mut out,b"compareNat true "); }
+        else { put(&mut out,b"compareNat false "); }
+        compare(&mut out,&left)?;
+        put(&mut out,b" ");
+        compare(&mut out,&right)?;
+        return Some(Term { kind:98, text:finish(out)? });
+    } else if equal(&op,b"add") { put(&mut out,b"plus "); }
+    else if equal(&op,b"mul") { put(&mut out,b"product "); }
+    else if equal(&op,b"shl") { put(&mut out,b"scale "); }
+    else if equal(&op,b"mod") { put(&mut out,b"remainder "); }
+    else if equal(&op,b"div") { put(&mut out,b"quotient "); }
+    else if equal(&op,b"and") || equal(&op,b"or") {
+        if equal(&op,b"and") { put(&mut out,b"conj "); } else { put(&mut out,b"disj "); }
+        kind = 98; first = 98; second = 98; bound = false;
+    } else {
+        kind = 119; first = 119;
+        if equal(&op,b"concat") { put(&mut out,b"join "); second = 119; }
+        else if equal(&op,b"xor") { put(&mut out,b"bitXor "); second = 119; bound = false; }
+        else if equal(&op,b"dynamic_bit") { put(&mut out,b"bitAt "); }
+        else if equal(&op,b"lsl") { put(&mut out,b"logical "); }
+        else { return None; }
+    }
+    expect(&mut out,&left,first)?;
+    put(&mut out,b" ");
+    expect(&mut out,&right,second)?;
+    if bound { decide(&mut out); }
+    Some(Term { kind:kind, text:finish(out)? })
+}
+
+fn term(d: &[u8], p: usize, guard: u8, depth: usize) -> Option<Term>
+    uses alloc decreases depth
+{
+    if depth == 0 { return None; }
+    let op = string(&d,item(&d,p,0))?;
+    let n = count(&d,p)?;
+    if n == 0 { return None; }
+    let a = item(&d,p,1);
+    let b = item(&d,p,2);
+    let c = item(&d,p,3);
+    let mut out = writer();
+    let mut kind = 119u8;
+    if equal(&op,b"pick") {
+        if n < 4 { return None; }
+        let name = string(&d,a)?;
+        if !name_ok(&name) { return None; }
+        let last = term(&d,item(&d,p,n-1),guard,depth-1)?;
+        kind = last.kind;
+        // Emit nested selections in source order and close from the last value.
+        for j in 0usize..n-3 {
+            if kind == 110 { put(&mut out,b"(select "); }
+            else { put(&mut out,b"(choose "); }
+            put(&mut out,b"((e.active \"");
+            put(&mut out,&name);
+            put(&mut out,b"\"");
+            numeral(&mut out,(n-3) as u64);
+            put(&mut out,b").val == ");
+            number(&mut out,j as u64);
+            put(&mut out,b") ");
+            let value = term(&d,item(&d,p,j+2),guard,depth-1)?;
+            expect(&mut out,&value,kind)?;
+            put(&mut out,b" ");
+        }
+        expect(&mut out,&last,kind)?;
+        for j in 0usize..n-3 { put(&mut out,b")"); }
+    } else if equal(&op,b"unsigned") && n == 2 {
+        kind = 110;
+        if guard == 3 && is_value(&d,a,b"[\"field\",19,3]") {
+            put(&mut out,b"positive3 e allowed");
+        } else if is_value(&d,item(&d,a,0),b"\"slice\"") &&
+                  !is_value(&d,item(&d,item(&d,a,3),0),b"\"lit\"") {
+            let base = term(&d,item(&d,a,1),guard,depth-1)?;
+            let start = term(&d,item(&d,a,3),guard,depth-1)?;
+            put(&mut out,b"subrange ");
+            expect(&mut out,&base,119)?;
+            numeral(&mut out,literal(&d,item(&d,a,2))?);
+            put(&mut out,b" ");
+            expect(&mut out,&start,110)?;
+            decide(&mut out);
+        } else {
+            let value = term(&d,a,guard,depth-1)?;
+            put(&mut out,b"unsigned ");
+            expect(&mut out,&value,119)?;
+            decide(&mut out);
+        }
+    } else if equal(&op,b"slice") && n == 4 || equal(&op,b"bit") && n == 3 {
+        let base = term(&d,a,guard,depth-1)?;
+        put(&mut out,b"cut ");
+        expect(&mut out,&base,119)?;
+        if n == 4 {
+            let high = literal(&d,b)?;
+            let low = literal(&d,c)?;
+            if high < low || high-low == u64::MAX { return None; }
+            numeral(&mut out,low);
+            numeral(&mut out,high-low+1);
+        } else {
+            numeral(&mut out,unsigned(&d,b)?);
+            put(&mut out,b" 1");
+        }
+        decide(&mut out);
+    } else if n == 3 && (equal(&op,b"sign_extend") || equal(&op,b"zero_extend") ||
+                         equal(&op,b"add_bits")) {
+        if equal(&op,b"sign_extend") { put(&mut out,b"sign "); }
+        else if equal(&op,b"zero_extend") { put(&mut out,b"extend "); }
+        else { put(&mut out,b"bitAdd "); }
+        let value = term(&d,a,guard,depth-1)?;
+        expect(&mut out,&value,119)?;
+        numeral(&mut out,literal(&d,b)?);
+        decide(&mut out);
+    } else if n == 2 && (equal(&op,b"not_vec") || equal(&op,b"not")) ||
+              n == 3 && equal(&op,b"repeat") && is_value(&d,b,b"[\"lit\",\"2\"]") {
+        if equal(&op,b"not") { put(&mut out,b"negate "); kind = 98; }
+        else if equal(&op,b"not_vec") { put(&mut out,b"compl "); }
+        else { put(&mut out,b"twice "); }
+        let value = term(&d,a,guard,depth-1)?;
+        expect(&mut out,&value,kind)?;
+    } else if equal(&op,b"simd_imm") {
+        put(&mut out,b"simdRead e");
+        for j in 1usize..n {
+            let value = term(&d,item(&d,p,j),guard,depth-1)?;
+            put(&mut out,b" ");
+            expect(&mut out,&value,119)?;
+        }
+    } else if n == 3 && !equal(&op,b"field") {
+        let left = term(&d,a,guard,depth-1)?;
+        let right = term(&d,b,guard,depth-1)?;
+        return pair(&op,&left,&right);
+    } else {
+        return leaf(&d,p,&op,n);
+    }
+    Some(Term { kind:kind, text:finish(out)? })
+}
+
+fn program(out: &mut Writer, d: &[u8], row: usize, guard: u8) -> Option<()> uses alloc {
+    if count(&d,row)? != 3 { return None; }
+    let p = item(&d,row,0);
+    let ty = string(&d,item(&d,row,1))?;
+    let carrier = string(&d,item(&d,row,2))?;
+    let op = string(&d,item(&d,p,0))?;
+    let a = item(&d,p,1);
+    let b = item(&d,p,2);
+    put(&mut out,b"\xe2\x9f\xa8.");
+    if guard == 0 { put(&mut out,b"any"); }
+    else if guard == 1 { put(&mut out,b"immh"); }
+    else if guard == 2 { put(&mut out,b"imm5"); }
+    else if guard == 3 { put(&mut out,b"imm3H"); }
+    else { return None; }
+    put(&mut out,b", fun e allowed => ");
+    if equal(&carrier,b"int64_t") || equal(&carrier,b"sail_int") {
+        if equal(&op,b"sub") {
+            let left = term(&d,a,guard,128)?;
+            let right = term(&d,b,guard,128)?;
+            put(&mut out,b"difference ");
+            expect(&mut out,&left,110)?;
+            put(&mut out,b" ");
+            expect(&mut out,&right,110)?;
+        } else if equal(&op,b"mul") && is_value(&d,a,b"[\"lit\",\"-1\"]") {
+            let value = term(&d,b,guard,128)?;
+            put(&mut out,b"opposite ");
+            expect(&mut out,&value,110)?;
+        } else {
+            let value = term(&d,p,guard,128)?;
+            put(&mut out,b"number ");
+            expect(&mut out,&value,110)?;
+        }
+        decide(&mut out);
+    } else if equal(&carrier,b"bool") {
+        let value = term(&d,p,guard,128)?;
+        put(&mut out,b"flag ");
+        expect(&mut out,&value,98)?;
+    } else if equal(&carrier,b"uint64_t") {
+        if !starts_with(&ty,b"bits(") || ty.len() < 7 || ty[ty.len()-1] != 41 { return None; }
+        if parse_u64(&ty[5..ty.len()-1])? > 64 { return None; }
+        let value = term(&d,p,guard,128)?;
+        put(&mut out,b"packWord (w := ");
+        put(&mut out,&ty[5..ty.len()-1]);
+        put(&mut out,b") ");
+        expect(&mut out,&value,119)?;
+    } else {
+        if !equal(&ty,b"bits('datasize)") { return None; }
+        let mut pick = b;
+        if equal(&carrier,b"sbits") && equal(&op,b"zero_extend") {
+            put(&mut out,b"fill ");
+        } else if equal(&carrier,b"lbits") && equal(&op,b"repeat") &&
+                  is_value(&d,item(&d,b,0),b"\"div\"") {
+            pick = item(&d,b,1);
+            put(&mut out,b"copies ");
+        } else { return None; }
+        if !is_value(&d,item(&d,pick,0),b"\"pick\"") ||
+           !is_value(&d,item(&d,pick,1),b"\"datasize\"") { return None; }
+        let arg = term(&d,a,guard,128)?;
+        let amount = term(&d,b,guard,128)?;
+        expect(&mut out,&arg,119)?;
+        put(&mut out,b" ");
+        expect(&mut out,&amount,110)?;
+        decide(&mut out);
+    }
+    put(&mut out,b"\xe2\x9f\xa9\n");
+    Some(())
+}
+
+pub fn source(d: &[u8], gates: &[u8]) -> Option<Vec<u8>> {
+    if d.len() == 0 { return None; }
+    let rows = array_offsets(&d,0)?;
+    if rows.len() != gates.len() { return None; }
+    let mut out = writer();
+    put(&mut out,b"import ScalarScan\nnamespace NiuePay.Scalar.Corpus\n");
+    put(&mut out,b"set_option autoImplicit false\nset_option linter.unusedVariables false\n");
+    put(&mut out,b"set_option maxRecDepth 16384\nset_option maxHeartbeats 8000000\n");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() || i >= gates.len() { return None; }
+        put(&mut out,b"def shape");
+        number(&mut out,i as u64);
+        put(&mut out,b" : Shape := ");
+        program(&mut out,&d,rows[i],gates[i])?;
+    }
+    put(&mut out,b"def program : List Shape := [");
+    for i in 0usize..rows.len() {
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"shape");
+        number(&mut out,i as u64);
+    }
+    put(&mut out,b"]\ntheorem count : program.length = ");
+    number(&mut out,rows.len() as u64);
+    put(&mut out,b" := by rfl\ntheorem every (s : Shape) (_ : s \xe2\x88\x88 program) (e : Inputs) (ok : admissible e s.guard) :\n");
+    put(&mut out,b"    (s.run e ok).dst = some (s.run e ok).src := exact_value s e ok\n");
+    put(&mut out,b"#print axioms count\n#print axioms every\nend NiuePay.Scalar.Corpus\n");
+    finish(out)
+}

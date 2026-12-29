@@ -247,11 +247,11 @@ def main():
         if result["lean_bin"] is None:
             parser.error("--delta-archive requires --lean-bin")
         if __package__:
-            from . import adaptive_induction
+            from . import delta_verify
         else:
-            import adaptive_induction
+            import delta_verify
         with TemporaryDirectory(prefix="adaptive-induction-") as tmp, ThreadPoolExecutor(1) as pool:
-            future = pool.submit(adaptive_induction.build, delta, Path(tmp) / "proof", result["lean_bin"])
+            future = pool.submit(delta_verify.build_induction, delta, Path(tmp) / "proof", result["lean_bin"])
             report = qualify(**result)
             report["induction"] = future.result()
         report["shared_core"] = shared_core(result["machine"], delta, report["induction"]["delta_core"])

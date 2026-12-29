@@ -1,6 +1,6 @@
 # Integer ranges in guarded decoder writes
 
-[The arithmetic checker](execution_write_arithmetic.py) reopens the
+[The arithmetic checker](write_traces/src/ranges.mkt) reopens the
 [guarded writes](execution-writes.md) and the [helper reply
 proof](execution-replies.md). It checks representability of every
 alternative of every integer argument before the execution call,
@@ -59,16 +59,25 @@ not establish absence of undefined behavior in the entire C program.
 
 ## Reproduction
 
+Run `sh write_traces/test.sh` from this directory for a portable check
+with Kamotsu built from this checkout. The [controlled population](write_traces/ranges.jq)
+includes all three initializers, overlapping guards, repeated fields,
+three intermediate terms, helper replies and three signed shifts.
+The test checks the JSON tables and complete generated Lean source
+against the former generator and exercises 17 changed inputs. The
+profile of this fixture matches the totals above. The authenticated
+archive replay also checks the source locations and the Lean proofs.
+
 Use Lean 4.30.0 and the [write audit paths](execution-writes.md).
 Set `writes` and `replies` to the verified output directories of
 the two parent checks. Run the following commands from this directory
 with a new path for `out`.
 
 ```sh
-python3.12 -OBS execution_write_arithmetic.py --packet "$packet" \
+python3.12 -OBS operand_proofs.py --run-arithmetic --packet "$packet" \
   --arm "$arm" --root "$root" --writes "$writes" --replies "$replies" \
   --out "$out" --lean-bin "$leanbin"
-python3.12 -OBS execution_write_arithmetic.py --packet "$packet" \
+python3.12 -OBS operand_proofs.py --run-arithmetic --packet "$packet" \
   --arm "$arm" --root "$root" --writes "$writes" --replies "$replies" \
   --archive "$out"
 ```

@@ -6,7 +6,15 @@ From the repository root, with a compiler from this checkout, run
 SCHEDULER_LEAN=required sh formal/native/windows/scheduler_cases/test.sh
 ```
 
-The driver unpacks the code sections in the two Lean models and writes
+The production COFF checks and this test use the same two modes.
+`sections ClockMachine.lean SchedulerMachine.lean` unpacks both models
+without consulting the compiled object. `recipe windows.rs ARCH` prints
+the Clang argument vector for `aarch64` or `x86_64`. The
+[`literal_string_slice` reader](../../../../std/rust_tokens.spec.mkt)
+accepts the two named lists of simple literals and rejects duplicate
+signatures, escaped values and computed flags.
+
+The test unpacks the code sections in the two Lean models and writes
 the independent COFF fixtures and single edits to a fresh directory.
 It sends each case to the same object checker that reads the compiled
 services. It also runs the history checker on 59 valid traces and 924

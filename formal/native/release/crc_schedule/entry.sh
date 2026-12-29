@@ -78,6 +78,25 @@ jq -cn --slurpfile facts "$facts" '{phase:"entry",trace:$facts[0]}' >entry-view
 jq -jer '.modules[0][2]' emission >projected
 tail -n+2 packet >expected
 cmp expected projected
+# Use the combined reader output and verify the comparison applied to
+# each changed prologue whose scalar trace remains accepted.
+jq -c . "$facts" >combined
+cat forms >>combined
+echo '{"start":41784}' >entrypoint
+jq -nc '[[48264,("00"*2048)]]' >constants
+: >caller
+"$tool" linked helper entry combined constants "$here/.." caller entrypoint > linked-entry
+cmp emission linked-entry
+reject changed emission linked-entry
+jq '.detail.unique_reached_words=0' linked-entry >alternate
+reject changed emission alternate
+for change in '.modules[0][2]+=" "' '.detail.paths={}'; do
+    jq "$change" linked-entry >alternate
+    "$tool" changed emission alternate >/dev/null
+done
+reject linked helper entry forms constants "$here/.." caller entrypoint
+reject linked helper entry combined image "$here/.." caller entrypoint
+echo 'Matched the linked read entry. Refused unchanged projections and malformed trace and table inputs.'
 head -n1 packet | jq -c '.mutations[]' >edits
 while read -r row; do
     printf '%s' "$row" >request

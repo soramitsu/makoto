@@ -20,6 +20,16 @@ returns program indices and the Lean module in sealed order. Its keys
 include both trees, the mode and the size trace. A decoder's global
 offset belongs to its inventory entry.
 
+`ranges` reads the traces, argument bindings and shared expression
+table from `writes`. It enumerates initial and later alternatives,
+finds arithmetic even inside widths and guards, and emits one range
+lemma per selected expression. Its first output line contains the
+statistics, product tables and signed shift locations. The driver
+reads the C lines at those locations. `range-source` checks the
+three calls and the pinned runtime implementation. See the
+[integer range audit](../execution-write-arithmetic.md) for the
+archive commands and assumptions.
+
 From the repository root, use jq with exact integer literals and SHA-256
 support from `shasum`. The second command also requires Lean 4.30.0 and
 `leanchecker` on PATH.

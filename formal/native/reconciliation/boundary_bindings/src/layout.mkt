@@ -189,8 +189,11 @@ fn descriptor(r:Range, file:bool) -> Option<Vec<u8>> uses alloc {
     finish(out)
 }
 
+#[derive(Copy)]
+enum View { Reservation, Storage, Release }
+
 fn link(raw:&[u8], sections:Sections, name:&[u8], start:u64, slot:u64,
-        symbol:&[u8], table:&[u8], detail:bool, controls:bool) -> Option<Vec<u8>> uses alloc,io {
+        symbol:&[u8], table:&[u8], view:View, controls:bool) -> Option<Vec<u8>> uses alloc,io {
     let mut fields: Vec<u8> = vec_new();
     let pc = digits(start)?;
     let pointer = digits(slot)?;
@@ -223,21 +226,27 @@ fn link(raw:&[u8], sections:Sections, name:&[u8], start:u64, slot:u64,
     add(&mut fields,b"words",&code,false)?;
     add(&mut fields,b"helper",&target,false)?;
     let request = object(&fields)?;
-    let checked = stub(&request,&table,false)?;
+    let edits = controls && view == View::Storage;
+    let checked = stub(&request,&table,edits)?;
+    if edits {
+        if !equal(&checked,b"6") { return None; }
+    } else if !equal(&checked,b"192") { return None; }
     let short = words(&stub_bytes)?;
     let mut output: Vec<u8> = vec_new();
     add(&mut output,b"start",&pc,false)?;
     add(&mut output,b"words",&short,false)?;
     add(&mut output,b"helper",&target,false)?;
-    if detail {
-        if controls { imports::release_controls(&request,&table)?; }
-        if helper_bytes.len() != 12 || !equal(&checked,b"192") { return None; }
+    if view != View::Reservation {
+        if helper_bytes.len() != 12 { return None; }
         let head = words(&helper_bytes[0..8])?;
         let off = digits(load32(&helper_bytes,8) as u64)?;
-        let hash = std::sha256::hex(&stub_bytes);
-        if !equal(&hash,b"43900a13a561b0a0ca9a705e224259f1abe3031d281fe2503a3d4a4068352e9d") { return None; }
-        add(&mut output,b"sha256",&hash,true)?;
-        add(&mut output,b"symbol",&name,true)?;
+        if view == View::Release {
+            if controls { imports::release_controls(&request,&table)?; }
+            let hash = std::sha256::hex(&stub_bytes);
+            if !equal(&hash,b"43900a13a561b0a0ca9a705e224259f1abe3031d281fe2503a3d4a4068352e9d") { return None; }
+            add(&mut output,b"sha256",&hash,true)?;
+            add(&mut output,b"symbol",&name,true)?;
+        }
         add(&mut output,b"slot",&pointer,false)?;
         add(&mut output,b"helper_words",&head,false)?;
         add(&mut output,b"binding_offset",&off,false)?;
@@ -245,9 +254,13 @@ fn link(raw:&[u8], sections:Sections, name:&[u8], start:u64, slot:u64,
     object(&output)
 }
 
-fn inspect(raw:&[u8], doc:&[u8], rows:&[usize], sections:Sections) -> Option<Vec<u8>> uses alloc,io {
+fn inspect(raw:&[u8], doc:&[u8], rows:&[usize], sections:Sections, view:View, edits:bool)
+    -> Option<Vec<u8>> uses alloc,io {
     let metadata = resolver_input(&raw,&doc,&rows,sections.area,sections.helpers)?;
-    let verified = resolver(&metadata,false)?;
+    let verified = resolver(&metadata,edits)?;
+    if edits {
+        if !equal(&verified,b"2") { return None; }
+    } else if !equal(&verified,b"192") { return None; }
     let table = lazy_table(&raw)?;
     let mut out: Vec<u8> = vec_new();
     let starts = [0x10003e4ecu64,0x10003e51c,0x10003e534,0x10003e594,0x10003e648];
@@ -258,10 +271,16 @@ fn inspect(raw:&[u8], doc:&[u8], rows:&[usize], sections:Sections) -> Option<Vec
             3 => copy(b"_posix_memalign")?, _ => copy(b"_realloc")?,
         };
         let symbol = binding(&raw,&doc,&rows,slots[i],true)?;
-        let view = link(&raw,sections,&name,starts[i],slots[i],&symbol,&table,false,false)?;
-        add(&mut out,&name,&view,false)?;
+        let record = link(&raw,sections,&name,starts[i],slots[i],&symbol,&table,view,edits)?;
+        add(&mut out,&name,&record,false)?;
     }
-    object(&out)
+    let imports = object(&out)?;
+    if view != View::Storage { return Some(imports); }
+    let binder = std::json_members::select_fields(&metadata,0,b"[\"start\",\"words\"]")?;
+    let mut complete:Vec<u8> = vec_new();
+    add(&mut complete,b"binder",&binder,false)?;
+    add(&mut complete,b"imports",&imports,false)?;
+    object(&complete)
 }
 
 fn functions(selected:&[u8], raw:&[u8], area:Range) -> Option<Vec<u8>> uses alloc {
@@ -339,7 +358,7 @@ pub fn reservation(index:&[u8], selected:&[u8], image:&[u8]) -> Option<Vec<u8>> 
     let area = ranges.area;
     let helpers = ranges.helpers;
     let rows = array_offsets(&index,field(&index,0,b"patches"))?;
-    let imports = inspect(&image,&index,&rows,ranges)?;
+    let imports = inspect(&image,&index,&rows,ranges,View::Reservation,false)?;
     let mut output = functions(&selected,&image,area)?;
     let name = destructor(&image,&index)?;
     let base = digits(area.address)?;
@@ -475,7 +494,7 @@ pub fn allocator(index:&[u8], image:&[u8], tests:bool) -> Option<Vec<u8>> {
     let binder = std::json_members::select_fields(&resolver_doc,0,b"[\"start\",\"words\"]")?;
     let table = lazy_table(&image)?;
     let symbol = binding(&image,&index,&rows,0x100054100,true)?;
-    let stub_info = link(&image,ranges,b"_free",0x10003e4ec,0x100054100,&symbol,&table,true,tests)?;
+    let stub_info = link(&image,ranges,b"_free",0x10003e4ec,0x100054100,&symbol,&table,View::Release,tests)?;
     let address = unsigned(&stub_info,field(&stub_info,0,b"helper"))?;
     inspect_range(&index,ranges.area,0x10003e4ec,12,image.len(),tests)?;
     inspect_range(&index,ranges.area,address,12,image.len(),tests)?;
@@ -487,4 +506,31 @@ pub fn allocator(index:&[u8], image:&[u8], tests:bool) -> Option<Vec<u8>> {
     add(&mut fields,b"binder",&binder,false)?;
     add(&mut fields,b"symbol",&name,true)?;
     object(&fields)
+}
+
+// In the storage audit, include all five imports and the helper bodies.
+// The independent binder checks the target before each extraction.
+pub fn storage(index:&[u8], selected:&[u8], image:&[u8], edits:bool) -> Option<Vec<u8>> {
+    if index.len() == 0 || image.len() < 32 { return None; }
+    let ranges = mappings(&index,&image)?;
+    let rows = array_offsets(&index,field(&index,0,b"patches"))?;
+    let imports = inspect(&image,&index,&rows,ranges,View::Storage,edits)?;
+    let entries = functions(&selected,&image,ranges.area)?;
+    let patches = std::json_value::encoded(&index,field(&index,0,b"patches"))?;
+    let starts = [0x100007258u64,0x10000180c,0x10000701c,0x100001ab0,0x100039da8];
+    for i in 0usize..5usize {
+        if i >= 5 { return None; }
+        let code = body(&selected,i+1,starts[i],&patches)?;
+        if edits {
+            let mut w = writer();
+            put(&mut w,b"[["); number(&mut w,starts[i]); put(&mut w,b"]]");
+            let altered = finish(w)?;
+            match body(&selected,i+1,starts[i],&altered) {
+                Some(_) => { return None; }, None => (),
+            }
+        }
+    }
+    if edits { return digits(2+5*6+5); }
+    let functions = object(&entries)?;
+    std::json_members::overlay(&imports,&functions)
 }

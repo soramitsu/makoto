@@ -1,0 +1,150 @@
+use std::byte_writer::Writer;
+use std::byte_writer::words64_le;
+use std::bytes::equal;
+use std::bytes::concat;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::decimal::digits;
+use std::decimal::parse_u64;
+use std::little_endian::load64;
+use std::sha256::digest;
+
+fn has(target: &[u8], word: &[u8]) -> bool {
+    find(&target,&word,0) < target.len()
+}
+
+// Preserve the byte order of the historical generator. Each named draw
+// depends only on the target, one-byte trial index and exact label.
+fn draw(seed: &[u8;32], name: &[u8]) -> Option<u64> uses alloc {
+    let bytes = concat(&seed,&name)?;
+    let hash = digest(&bytes)?;
+    Some(load64(&hash,0))
+}
+
+fn registers(seed: &[u8;32], j: u64, a32: bool) -> Option<[u64;6]> uses alloc {
+    let count = if a32 { 15u64 } else { 32u64 };
+    let mut r = [draw(&seed,b"a")? % count,draw(&seed,b"d")? % count,
+                 draw(&seed,b"dHi")? % count,draw(&seed,b"dLo")? % count,
+                 draw(&seed,b"m")? % count,draw(&seed,b"n")? % count];
+    if j%5 == 0 { r[1] = r[5]; }
+    if j%5 == 1 { r[1] = r[4]; }
+    if j%5 == 2 { r[4] = r[5]; }
+    if r[3] == r[2] { r[3] = (r[2]+1)%count; }
+    if !a32 {
+        if j%7 == 0 { r[1] = 31; }
+        if j%7 == 1 { r[4] = 31; }
+        if j%7 == 2 { r[5] = 31; }
+    }
+    Some(r)
+}
+
+fn operand(p: &Param, seed: &[u8;32], target: &[u8], j: u64, r: &[u64;6], w: u64) -> Option<u64> uses alloc {
+    if w != 32 && w != 64 { return None; }
+    if equal(&p.ty,b"sbits") || equal(&p.ty,b"uint64_t") {
+        let mut width = w;
+        if equal(&p.ty,b"uint64_t") {
+            let size = p.source.len();
+            if size < 7 || !starts_with(&p.source,b"bits(") || p.source[size-1] != 41 { return None; }
+            width = parse_u64(&p.source[5..size-1])?;
+        }
+        if width > 128 { return None; }
+        let n = draw(&seed,&p.name)?;
+        if width >= 64 { return Some(n); }
+        return Some(n & ((1u64 << (width as u32)) - 1));
+    }
+    if equal(&p.name,b"a") { return Some(r[0]); }
+    if equal(&p.name,b"d") { return Some(r[1]); }
+    if equal(&p.name,b"dHi") { return Some(r[2]); }
+    if equal(&p.name,b"dLo") { return Some(r[3]); }
+    if equal(&p.name,b"m") { return Some(r[4]); }
+    if equal(&p.name,b"n") { return Some(r[5]); }
+    if equal(&p.name,b"datasize") { return Some(w); }
+    if equal(&p.name,b"destsize") { return Some(if has(&target,b"widening") { 64u64 } else { w }); }
+    if equal(&p.name,b"lsbit") { return Some(draw(&seed,b"lo")?%32); }
+    if equal(&p.name,b"msbit") {
+        let lo = draw(&seed,b"lo")?%32;
+        return Some(lo + draw(&seed,b"width")?%(32-lo));
+    }
+    if equal(&p.name,b"rotation") { return Some(8*(j%4)); }
+    if equal(&p.name,b"saturate_to") {
+        let offset = if has(&target,b"_SSAT") { 1u64 } else { 0u64 };
+        let bound = if has(&target,b"SAT16") { 16u64 } else { 32u64 };
+        return Some(offset + draw(&seed,b"sat")?%bound);
+    }
+    if equal(&p.name,b"shift_n") { return Some((j/2)%32 + j%2); }
+    if equal(&p.name,b"shift_t") { return Some(2*(j%2)); }
+    if equal(&p.name,b"tbform") { return Some(j%2); }
+    if equal(&p.name,b"shift_amount") { return Some(if j >= 8 { (j/8)%w } else { w-1 }); }
+    if equal(&p.name,b"shift_type") { return Some((j/2)%4); }
+    if equal(&p.name,b"shift") { return Some(draw(&seed,b"shift")?%5); }
+    if equal(&p.name,b"extend_type") { return Some((j/2)%8); }
+    if equal(&p.name,b"container_size") {
+        let count = if w == 32 { 2u64 } else { 3u64 };
+        return Some(16u64 << ((draw(&seed,b"container")?%count) as u32));
+    }
+    if equal(&p.name,b"opcode") {
+        let count = if has(&target,b"movewide") { 3u64 } else { 2u64 };
+        return Some((j/2)%count);
+    }
+    if equal(&p.name,b"op") { return Some((j/2)%3); }
+    if equal(&p.name,b"msb") { return Some(7+8*(j%2)); }
+    if equal(&p.name,b"pos") { return Some(16*(draw(&seed,b"pos")?%(w/16))); }
+    if equal(&p.name,b"r") || equal(&p.name,b"s") { return Some(draw(&seed,&p.name)?%w); }
+    if equal(&p.name,b"lsb") {
+        let limit = if has(&target,b"rmif") { 64u64 } else { w };
+        return Some(draw(&seed,b"lsb")?%limit);
+    }
+    if equal(&p.name,b"condition") { return Some(draw(&seed,b"cond")?%16); }
+    if equal(&p.ty,b"bool") { return Some(draw(&seed,&p.name)?%2); }
+    if equal(&p.name,b"imm") {
+        let value = draw(&seed,b"imm")?%256;
+        return Some(if equal(&p.ty,b"sail_int") { value -% 128 } else { value });
+    }
+    None
+}
+
+fn frame(target: &[u8], ordinal: usize, params: &[Param], index: usize) -> Option<[u64;44]> uses alloc {
+    if index >= 192 || params.len() > 9 { return None; }
+    let j = index as u64;
+    let suffix = [index as u8];
+    let key = concat(&target,&suffix)?;
+    let seed = digest(&key)?;
+    let a32 = starts_with(&target,b"zexecute_aarch32");
+    let pc = draw(&seed,b"pc")?;
+    let mut row = [0u64;44];
+    row[0] = ordinal as u64;
+    row[1] = if a32 { pc & 0xfffffffffffffffe } else { pc & 0xfffffffffffffffc };
+    row[2] = draw(&seed,b"sp")? & 0xfffffffffffffff0;
+    row[3] = if a32 { (draw(&seed,b"flags")? & 496) | (j%16) } else { j%16 };
+    for i in 0usize..31 {
+        let suffix = digits(i as u64)?;
+        let label = concat(b"x",&suffix)?;
+        row[4+i] = draw(&seed,&label)?;
+    }
+    let r = registers(&seed,j,a32)?;
+    let edges = [0u64,1,2,0x7f,0x80,0x7fff,0x8000,0x7fffffff,0x80000000,0xffffffff,
+                 0x7fffffffffffffff,0x8000000000000000,0xffffffffffffffff,0x7fff8000ffff0001,
+                 0x8080808080808080,0x5555555555555555,0xaaaaaaaaaaaaaaaa,0xff007f800001ffff];
+    if index < 54 {
+        let m = r[4] as usize;
+        let n = r[5] as usize;
+        if m < 31 { row[4+m] = edges[index%18]; }
+        if n < 31 { row[4+n] = edges[(index+index/18)%18]; }
+    }
+    let width = if a32 || has(&target,b"widening_32") { 32u64 }
+                else if has(&target,b"widening_64") || j%2 == 1 { 64u64 } else { 32u64 };
+    for i in 0usize..params.len() {
+        if i >= 9 { return None; }
+        row[35+i] = operand(&params[i],&seed,&target,j,&r,width)?;
+    }
+    Some(row)
+}
+
+pub fn inputs(target: &[u8], ordinal: usize, params: &[Param], out: &mut Writer) -> Option<()> {
+    if params.len() > 9 { return None; }
+    for j in 0usize..192 {
+        let request = frame(&target,ordinal,&params,j)?;
+        words64_le(&mut out,&request);
+    }
+    Some(())
+}

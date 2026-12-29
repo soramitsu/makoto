@@ -4,5 +4,101 @@ pub struct Image {
 }
 
 pub struct Entry {
-    pub pc: u64, pub compressor: u64, pub width: usize,
+    pub pc: u64, pub compressor: u64, pub width: usize, pub zero_only: bool,
 }
+
+pub struct Guard { pub enabled: bool, pub slot: usize, pub save: u64, pub check: u64 }
+
+pub struct Observation {
+    pub pc: u64,
+    pub instructions: [usize;1200],
+    pub steps: usize,
+    pub events: [[u64;6];256],
+    pub count: usize,
+    pub saved: bool,
+    pub loaded: bool,
+    pub slot: usize,
+    pub save: u64,
+    pub check: u64,
+    pub guarded: bool,
+    pub overlap: bool,
+    pub compressed: usize,
+    pub observed: usize,
+}
+
+/// Evaluate one residue. The observer reports a guard overlap only as
+/// a witness for the negative control. Reject any other failed execution.
+pub fn final_case(image: &[u8], view: &Image, code: &[u8], e: &Entry, tag: usize,
+                  residue: usize, valid: bool, guard: &Guard) -> Option<Observation>
+    uses alloc,io
+    ensures match result { Some(o) => residue < e.width && o.steps > 0 && o.steps <= 1200 && o.count <= 256, None => true, };
+example final_case(b"",Image { base: 0, pos: 0, size: 0, guard: 0, bzero: 0 },b"",Entry { pc: 0, compressor: 0, width: 64, zero_only: false },0,64,true,Guard { enabled: false, slot: 0, save: 0, check: 0 }) admits None;
+example final_case(b"",Image { base: 0, pos: 0, size: 0, guard: 0, bzero: 0 },b"",Entry { pc: 0, compressor: 0, width: 64, zero_only: false },0,64,true,Guard { enabled: false, slot: 0, save: 0, check: 0 }) forbids Some(Observation {
+    pc: 0, instructions: [0usize;1200], steps: 0, events: [[0u64;6];256],
+    count: 0, saved: false, loaded: false, slot: 0, save: 0, check: 0,
+    guarded: false, overlap: false, compressed: 0, observed: 0,
+});
+
+/// One executed call, with descriptor locations before the callee writes.
+#[derive(Copy)]
+pub struct Invocation {
+    pub pc: u64, pub target: u64, pub role: usize, pub sp: usize,
+    pub tag: usize, pub input_desc: u64, pub input: u64, pub size: usize,
+    pub output_desc: u64, pub output: u64, pub capacity: usize,
+    pub input_text: bool,
+}
+
+pub struct Fixture {
+    pub unit: u64, pub steps: usize, pub seen: [u8;512],
+    pub calls: Vec<Invocation>,
+    pub writes: Vec<[u64;3]>,
+    pub stores: Vec<[u64;7]>,
+    pub overlap: bool,
+}
+
+pub struct Caller {
+    pub pc: u64, pub targets: [u64;8], pub depth: usize, pub guard: Guard,
+}
+
+/// Execute from arbitrary saved registers and private bytes. A failure
+/// reports the stopping instruction index. A guard overlap preserves the prefix ending
+/// at the invalid call.
+pub fn fixture_run(image: &[u8], view: &Image, code: &[u8], caller: &Caller) -> Result<Fixture,usize>
+    uses alloc,io
+    ensures match result { Ok(f) => f.steps > 0 && f.steps <= 12000, Err(i) => i < 512, };
+example fixture_run(b"",Image { base: 0, pos: 0, size: 0, guard: 0, bzero: 0 },b"",Caller {
+    pc: 0, targets: [1,2,3,4,5,6,7,8], depth: 0, guard: Guard { enabled: false, slot: 0, save: 0, check: 0 }
+}) admits Err(0);
+example fixture_run(b"",Image { base: 0, pos: 0, size: 0, guard: 0, bzero: 0 },b"",Caller {
+    pc: 0, targets: [1,2,3,4,5,6,7,8], depth: 0, guard: Guard { enabled: false, slot: 0, save: 0, check: 0 }
+}) forbids Err(512);
+
+/// Inputs to the inlined stream loop and its one finalizer call.
+/// Roles follow the closed caller table. Only SHA-224 has two placements.
+pub struct Digest {
+    pub pc: u64, pub compressor: u64, pub finish: u64, pub role: usize,
+    pub tag: usize, pub empty: bool, pub good: bool, pub above: bool,
+    pub guard: Guard, pub depth: usize, pub frame: usize, pub domains: bool,
+}
+
+pub struct DigestTrace {
+    pub log: Observation,
+    pub seen: [bool;256],
+    pub masked: bool, pub mask: [u64;5],
+    pub call: [u64;6], pub length: usize,
+    pub actual: [u32;512], pub expected: [u32;512],
+}
+
+/// Check one streaming case and snapshot the finalizer's arguments before
+/// it writes. The error index is relative to the wrapper entry.
+pub fn digest_run(image: &[u8], view: &Image, code: &[u8], source: &[u8], e: &Digest) -> Result<DigestTrace,usize>
+    uses io
+    ensures match result { Ok(t) => t.length > 0 && t.length <= 64, Err(i) => i < 256, };
+example digest_run([], Image { base: 0, pos: 0, size: 0, guard: 0, bzero: 0 }, [], [], Digest {
+    pc: 0, compressor: 0, finish: 0, role: 1, tag: 0, empty: false, good: true, above: false,
+    guard: Guard { enabled: false, slot: 0, save: 0, check: 0 }, depth: 0, frame: 0, domains: false
+}) admits Err(0);
+example digest_run([], Image { base: 0, pos: 0, size: 0, guard: 0, bzero: 0 }, [], [], Digest {
+    pc: 0, compressor: 0, finish: 0, role: 4, tag: 0, empty: true, good: true, above: false,
+    guard: Guard { enabled: false, slot: 0, save: 0, check: 0 }, depth: 0, frame: 0, domains: false
+}) forbids Err(256);

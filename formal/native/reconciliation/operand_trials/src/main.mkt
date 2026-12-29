@@ -1,0 +1,58 @@
+mod scalar;
+mod wire;
+mod harness;
+use std::bytes::equal;
+use std::file_args::read_argument;
+use std::json_text::compact;
+
+fn run(mode: &[u8]) -> Option<Vec<u8>> uses alloc,env,fs {
+    let data = read_argument(2,1048576)?;
+    if equal(&mode,b"answers") { return scalar::answers(&data); }
+    if equal(&mode,b"wires") {
+        let doc = compact(&data)?;
+        return wire::expected(&doc);
+    }
+    if equal(&mode,b"scalar-c") || equal(&mode,b"helpers-c") {
+        let plan = compact(&data)?;
+        let model = read_argument(3,512*1024*1024)?;
+        let abi = read_argument(4,1048576)?;
+        let driver = read_argument(5,1048576)?;
+        if equal(&mode,b"helpers-c") { return harness::helpers(&plan,&model,&abi,&driver); }
+        let source = read_argument(6,64*1024*1024)?;
+        let features = read_argument(7,1048576)?;
+        let names = compact(&features)?;
+        return harness::scalar(&plan,&model,&abi,&driver,&source,&names);
+    }
+    None
+}
+
+fn compare() -> u8 uses alloc,env,fs,io {
+    let actual = match read_argument(2,1048576) {
+        Some(value) => value, None => { return 2; },
+    };
+    let expected = match read_argument(3,1048576) {
+        Some(value) => value, None => { return 2; },
+    };
+    match scalar::mismatch(&actual,&expected) {
+        None => { eprint_bytes(b"wrong trial size\n"); 1 },
+        Some(offset) => {
+            if offset == expected.len() { print_bytes(b"ok\n"); return 0; }
+            eprint_bytes(b"changed scalar observation ");
+            match std::decimal::digits((offset/8) as u64) {
+                Some(bytes) => { eprint_bytes(&bytes); eprint_bytes(b"\n"); 1 },
+                None => 2,
+            }
+        },
+    }
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    let mut mode = [0u8;32];
+    let size = os_arg(1,&mut mode);
+    if size <= 0 { return 2; }
+    if size == 7 && equal(&mode[0..7],b"compare") { return compare(); }
+    match run(&mode[0..size as usize]) {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid operand trial\n"); 1 },
+    }
+}

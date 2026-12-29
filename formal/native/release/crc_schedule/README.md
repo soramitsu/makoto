@@ -1,7 +1,7 @@
 # Read-only CRC64 calls
 
 The [native projection](src/entry.mkt) checks 32 scalar path traces
-from the [independent CPU](../../crc64_edges.py). Short inputs must restore
+from the [independent CPU](../../crc64_machine/src/edges.mkt). Short inputs must restore
 the four saved registers. Long inputs must reach the vector initializer.
 Each output bit has a packed row with a constant bit, 64 potential seed
 bits and 128 possible input bits. The checker excludes a free seed and
@@ -18,19 +18,23 @@ the observed call into the final theorem and checks the imported source
 and object hashes. The [proof host](../frame_success_imports.py) compiles
 the generated sources, replays each closure through the independent
 module reader and runs `leanchecker` before publishing the receipts.
-The [instruction observer](../checksum_domains.py) supplies the caller
-registers and reruns the separate scalar interpreter on edited words.
+The [linked driver](linked.sh) reads the caller projection, helper and
+table from one image snapshot. It reruns the scalar interpreter on each
+edited prologue. If the interpreter accepts a changed execution, the
+Makoto checker requires a change in the paths or generated modules.
 
 Run the local fixture with a Kamotsu built from this checkout. It pairs
 observed PCs and coefficient registers with synthetic rows that exercise
 both register widths. It checks eight edits to the linked helper and
-rejects 42 changes to inputs, receipts and import identities. The optional
+rejects 42 changes to inputs, receipts and import identities. Four more
+checks cover unchanged prologues and malformed linked traces and tables. The optional
 archive test requires the original signed ARM64 image named in
 [the test](test.sh).
 
 ```sh
 release=formal/native/release
 sh "$release/crc_schedule/entry.sh"
+sh "$release/crc_schedule/linked.sh" "$IMAGE" entry > "$work/entry.json"
 sh "$release/crc_schedule/test.sh" "$SIGNED_IMAGE"
 ```
 

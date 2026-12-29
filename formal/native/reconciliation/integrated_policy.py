@@ -7,7 +7,7 @@ import subprocess
 import re
 
 import integrated_build as build
-from open_operands import abi, check, read
+from execution_dimensions import abi, check, read
 from operand_proofs import digest, serialized
 
 MODEL = "74b5d1e22aca1a8baaeadbc633f640eac2c1a6bba1ddf7afcf3a1a37fca46014"

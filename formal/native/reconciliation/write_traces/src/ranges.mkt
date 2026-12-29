@@ -1,0 +1,441 @@
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_pool::size;
+use std::byte_pool::entry;
+use std::byte_pool::ordered;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::byte_writer::take;
+use std::json::item;
+use std::json::count;
+use std::json::is_value;
+use std::json_value::encoded;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_array::subarray;
+
+struct Inventory {
+    uses_table: Writer,
+    positions: Writer,
+    arithmetic: Writer,
+    terms: Pool,
+    selected: Pool,
+    sites: Pool,
+    integer: u64,
+    alternatives: u64,
+    any_op: u64,
+}
+
+fn key(out: &mut Writer, prefix: &[u8], i: usize) uses alloc {
+    put(&mut out,&prefix);
+    number(&mut out,i as u64);
+}
+
+fn kind(d: &[u8], p: usize) -> usize {
+    let first = item(&d,p,0);
+    if is_value(&d,first,b"\"sub\"") { return 0; }
+    if is_value(&d,first,b"\"mul\"") { return 1; }
+    if is_value(&d,first,b"\"div\"") { return 2; }
+    if is_value(&d,first,b"\"shl\"") { return 3; }
+    if is_value(&d,first,b"\"add\"") { return 4; }
+    if is_value(&d,first,b"\"signed\"") { return 5; }
+    6
+}
+
+// Arithmetic inside a guard or a width counts towards the position list
+// even if that position is not itself an integer.
+fn contains_op(d: &[u8], p: usize, depth: usize) -> Option<bool> uses alloc decreases depth {
+    if p >= d.len() || depth == 0 { return None; }
+    if d[p] != 91 { return Some(false); }
+    if kind(&d,p) < 6 { return Some(true); }
+    let parts = array_offsets(&d,p)?;
+    for i in 0usize..parts.len() {
+        if i >= parts.len() { return None; }
+        if contains_op(&d,parts[i],depth-1)? { return Some(true); }
+    }
+    Some(false)
+}
+
+fn append_offset(offsets: &mut Vec<usize>, offset: usize) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut offsets,1);
+    if !room { return None; }
+    vec_push(&mut offsets,offset);
+    Some(())
+}
+
+fn alternatives(d: &[u8], t: usize) -> Option<Vec<usize>> uses alloc {
+    let start = item(&d,t,2);
+    let tag = item(&d,start,0);
+    let n = count(&d,start)?;
+    if !(is_value(&d,tag,b"\"plain\"") && n == 2 ||
+         is_value(&d,tag,b"\"pair\"") && n == 4 ||
+         is_value(&d,tag,b"\"triple\"") && n == 6) { return None; }
+    let mut a: Vec<usize> = vec_new();
+    let later = array_offsets(&d,item(&d,t,3))?;
+    if later.len() > 4840 { return None; }
+    for j in 1usize..n {
+        if n == 2 || j == 2 || j >= n-2 {
+            append_offset(&mut a,item(&d,start,j))?;
+        }
+    }
+    for j in 0usize..later.len() {
+        if j >= later.len() || count(&d,later[j])? != 2 { return None; }
+        append_offset(&mut a,item(&d,later[j],1))?;
+    }
+    Some(a)
+}
+
+fn observe(inv: &mut Inventory, d: &[u8], pos: usize, t: usize) -> Option<()> uses alloc {
+    if count(&d,pos)? != 8 || count(&d,t)? != 4 { return None; }
+    let origin = subarray(&d,pos,0,3)?;
+    if contains_op(&d,t,132)? {
+        if inv.any_op >= 100000 { return None; }
+        if inv.any_op > 0 { put(&mut inv.arithmetic,b","); }
+        put(&mut inv.arithmetic,&origin);
+        inv.any_op += 1;
+    }
+    let integer = is_value(&d,item(&d,item(&d,t,1),0),b"\"integer\"");
+    let choices = alternatives(&d,t)?;
+    let marks = array_offsets(&d,item(&d,pos,7))?;
+    if choices.len() != marks.len() { return None; }
+    if integer {
+        if inv.integer >= 1378 || inv.alternatives > 4840 || choices.len() > 4840 { return None; }
+        if inv.integer > 0 {
+            put(&mut inv.uses_table,b",");
+            put(&mut inv.positions,b",");
+        }
+        inv.integer += 1;
+        inv.alternatives += choices.len() as u64;
+        put(&mut inv.positions,&origin);
+        if origin.len() == 0 { return None; }
+        put(&mut inv.uses_table,&origin[0..origin.len()-1]);
+        put(&mut inv.uses_table,b",");
+        put_json(&mut inv.uses_table,&d,item(&d,pos,5))?;
+        put(&mut inv.uses_table,b",[");
+    }
+    for j in 0usize..choices.len() {
+        if j >= choices.len() || j >= marks.len() { return None; }
+        let e = choices[j];
+        if integer {
+            let value = encoded(&d,e)?;
+            let id = locate(&inv.terms,&value)?;
+            let used = intern(&mut inv.selected,&value)?;
+            if j > 0 { put(&mut inv.uses_table,b","); }
+            key(&mut inv.uses_table,b"\"e",id);
+            put(&mut inv.uses_table,b"\"");
+        }
+        if kind(&d,e) == 3 && kind(&d,item(&d,e,1)) == 5 {
+            let mut shift = writer();
+            put(&mut shift,b"[");
+            put_json(&mut shift,&d,item(&d,pos,0))?;
+            put(&mut shift,b",");
+            number(&mut shift,unsigned(&d,item(&d,marks[j],1))?);
+            put(&mut shift,b"]");
+            let record = finish(shift)?;
+            let site = intern(&mut inv.sites,&record)?;
+        }
+    }
+    if integer { put(&mut inv.uses_table,b"]]"); }
+    Some(())
+}
+
+fn mark_fields(d: &[u8], p: usize, seen: &mut [u8], depth: usize)
+    -> Option<()> uses alloc decreases depth
+{
+    if p >= d.len() || depth == 0 { return None; }
+    if d[p] != 91 { return Some(()); }
+    if is_value(&d,item(&d,p,0),b"\"field\"") {
+        if count(&d,p)? != 3 { return None; }
+        let lo = unsigned(&d,item(&d,p,1))?;
+        let width = unsigned(&d,item(&d,p,2))?;
+        if lo >= 32 || width == 0 || width > 32 || lo+width > 32 { return None; }
+        let offset = (32*lo + width - 1) as usize;
+        if offset >= seen.len() { return None; }
+        seen[offset] = 1;
+    } else {
+        let children = array_offsets(&d,p)?;
+        for j in 0usize..children.len() {
+            if j >= children.len() { return None; }
+            mark_fields(&d,children[j],&mut seen,depth-1)?;
+        }
+    }
+    Some(())
+}
+
+// Numeric order of (lo,width), deduplicating repeated fields. Overlapping
+// non-identical fields remain independent variables in the stronger proof.
+fn variables(out: &mut Writer, d: &[u8], pos: usize) -> Option<u64> uses alloc {
+    let mut seen = [0u8;1024];
+    mark_fields(&d,pos,&mut seen,128)?;
+    let mut bits = 0usize;
+    put(&mut out,b"[");
+    for n in 0usize..1024 {
+        if seen[n] != 0 {
+            if bits > 0 { put(&mut out,b","); }
+            key(&mut out,b"[\"field\",",n/32);
+            key(&mut out,b",",n%32+1);
+            put(&mut out,b"]");
+            if bits > 55 { return None; }
+            bits += n%32+1;
+        }
+    }
+    put(&mut out,b"]");
+    if is_value(&d,item(&d,pos,0),b"\"reply\"") {
+        if count(&d,pos)? != 4 ||
+           !is_value(&d,item(&d,pos,1),b"\"second_shift_tuple\"") { return None; }
+        return Some(0);
+    }
+    if bits == 0 && !is_value(&d,item(&d,pos,0),b"\"num\"") || bits > 55 { return None; }
+    Some(1u64 <<% (bits as u32))
+}
+
+// Numbering must match the already checked ExecutionWritesRows writer.
+fn inventory(d: &[u8], expressions: &[usize]) -> Option<Inventory> uses alloc {
+    let mut inv = Inventory { uses_table:writer(), positions:writer(),
+        arithmetic:writer(), terms:pool(), selected:pool(), sites:pool(),
+        integer:0, alternatives:0, any_op:0 };
+    for i in 0usize..expressions.len() {
+        if i >= expressions.len() { return None; }
+        let term = encoded(&d,expressions[i])?;
+        let id = intern(&mut inv.terms,&term)?;
+        if id != i { return None; }
+    }
+    let traces = array_offsets(&d,item(&d,0,0))?;
+    let bindings = array_offsets(&d,item(&d,0,1))?;
+    for i in 0usize..bindings.len() {
+        if i >= bindings.len() { return None; }
+        let index = unsigned(&d,item(&d,bindings[i],5))? as usize;
+        if index >= traces.len() { return None; }
+        observe(&mut inv,&d,bindings[i],traces[index])?;
+    }
+    if inv.integer != 1378 || inv.alternatives != 4840 || size(&inv.sites) != 3 {
+        return None;
+    }
+    Some(inv)
+}
+
+fn summary(inv: &mut Inventory, counts: &[u64], cases: u64, terms: Writer)
+    -> Option<Vec<u8>> uses alloc
+{
+    let mut out = writer();
+    put(&mut out,b"[{\"positions\":1378,\"alternatives\":4840,\"arithmetic\":{");
+    let mut total = 0u64;
+    for i in 0usize..6 {
+        if i >= counts.len() || counts[i] > 26 || total > 26 { return None; }
+        if counts[i] > 0 {
+            if total > 0 { put(&mut out,b","); }
+            if i == 0 { put(&mut out,b"\"sub\":"); }
+            else if i == 1 { put(&mut out,b"\"mul\":"); }
+            else if i == 2 { put(&mut out,b"\"div\":"); }
+            else if i == 3 { put(&mut out,b"\"shl\":"); }
+            else if i == 4 { put(&mut out,b"\"add\":"); }
+            else { put(&mut out,b"\"signed\":"); }
+            number(&mut out,counts[i]);
+            total += counts[i];
+        }
+    }
+    if total != 26 { return None; }
+    key(&mut out,b"},\"values\":",size(&inv.selected));
+    put(&mut out,b",\"with_arithmetic\":");
+    number(&mut out,inv.any_op);
+    put(&mut out,b",\"proved\":93,\"cases\":");
+    number(&mut out,cases);
+    put(&mut out,b"},{\"uses\":[");
+    let uses_data = take(&mut inv.uses_table)?;
+    put(&mut out,&uses_data);
+    put(&mut out,b"],\"positions\":[");
+    let ints = take(&mut inv.positions)?;
+    put(&mut out,&ints);
+    put(&mut out,b"],\"arithmetic\":[");
+    let any = take(&mut inv.arithmetic)?;
+    put(&mut out,&any);
+    put(&mut out,b"],\"terms\":{");
+    let values = finish(terms)?;
+    put(&mut out,&values);
+    put(&mut out,b"}},[");
+    let order = ordered(&inv.sites)?;
+    for k in 0usize..order.len() {
+        if k >= order.len() { return None; }
+        if k > 0 { put(&mut out,b","); }
+        let site = entry(&inv.sites,order[k])?;
+        put(&mut out,&site);
+    }
+    put(&mut out,b"]]\n");
+    finish(out)
+}
+
+pub fn select(d: &[u8]) -> Option<Plan> {
+    if count(&d,0)? != 3 { return None; }
+    let expressions = array_offsets(&d,item(&d,0,2))?;
+    let mut inv = inventory(&d,&expressions)?;
+    let mut indices: Vec<usize> = vec_new();
+    let mut inline = writer();
+    let mut terms = writer();
+    let mut cases = 0u64;
+    let mut counts = [0u64;6];
+    put(&mut inline,b"[");
+    for i in 0usize..expressions.len() {
+        if i >= expressions.len() { return None; }
+        let p = expressions[i];
+        let op = kind(&d,p);
+        let term = encoded(&d,p)?;
+        let selected = match locate(&inv.selected,&term) { Some(_) => true, None => false, };
+        if op < 6 || selected {
+            if op < 6 {
+                if counts[op] >= 26 { return None; }
+                counts[op] += 1;
+            }
+            if indices.len() >= 93 { return None; }
+            if indices.len() > 0 { put(&mut inline,b","); put(&mut terms,b","); }
+            append_offset(&mut indices,i)?;
+            key(&mut terms,b"\"e",i);
+            put(&mut terms,b"\":");
+            put(&mut terms,&term);
+            put(&mut inline,b"[");
+            put(&mut inline,&term);
+            put(&mut inline,b",");
+            let additions = variables(&mut inline,&d,p)?;
+            if cases > 18446744073709551615u64-additions { return None; }
+            cases += additions;
+            put(&mut inline,b"]");
+        }
+    }
+    if indices.len() != 93 { return None; }
+    put(&mut inline,b"]");
+    let tables = summary(&mut inv,&counts,cases,terms)?;
+    Some(Plan { tables:tables, symbolic:finish(inline)?, indices:indices })
+}
+
+fn statements(d: &[u8]) -> Option<()> uses alloc {
+    if count(&d,0)? != 2 { return None; }
+    let runtime = string(&d,item(&d,0,0))?;
+    if std::bytes::find(&runtime,b"mpz_mul_2exp(*rop, op1, mpz_get_ui(op2));",0) >= runtime.len() {
+        return None;
+    }
+    let lines = array_offsets(&d,item(&d,0,1))?;
+    if lines.len() != 3 { return None; }
+    for i in 0usize..lines.len() {
+        if i >= lines.len() { return None; }
+        let line = string(&d,lines[i])?;
+        if !std::bytes::starts_with(&line,b"shl_int(") { return None; }
+    }
+    Some(())
+}
+
+pub fn shifts(d: &[u8]) -> bool {
+    if d.len() < 64 { return false; }
+    match statements(&d) { Some(_) => true, None => false, }
+}
+
+fn binding(out: &mut Writer, d: &[u8], vars: usize, term: &[u8]) -> Option<()> uses alloc {
+    put(&mut out,b"  have all : \xe2\x88\x80");
+    let mut applied = writer();
+    let fields = array_offsets(&d,vars)?;
+    for j in 0usize..fields.len() {
+        if j >= fields.len() { return None; }
+        let lo = unsigned(&d,item(&d,fields[j],1))?;
+        let width = unsigned(&d,item(&d,fields[j],2))?;
+        if width == 0 || width > 32 { return None; }
+        key(&mut out,b" (x",j);
+        put(&mut out,b" : Fin ");
+        number(&mut out,1u64 <<% (width as u32));
+        put(&mut out,b")");
+        put(&mut applied,b" \xe2\x9f\xa8");
+        for part in 0usize..2 {
+            put(&mut applied,b"(slice \xe2\x9f\xa8");
+            number(&mut applied,lo);
+            put(&mut applied,b",");
+            number(&mut applied,width);
+            put(&mut applied,b",by decide,by decide\xe2\x9f\xa9 s.word)");
+            if part == 0 { put(&mut applied,b".toNat, "); }
+            else { put(&mut applied,b".isLt\xe2\x9f\xa9"); }
+        }
+    }
+    put(&mut out,b", checked empty ");
+    put(&mut out,&term);
+    put(&mut out,b" = true := by decide\n  exact all");
+    let arguments = finish(applied)?;
+    put(&mut out,&arguments);
+    Some(())
+}
+
+fn range_lemma(out: &mut Writer, d: &[u8], pair: usize, term: &[u8], id: usize, reply: bool)
+    -> Option<()> uses alloc
+{
+    key(&mut out,b"theorem fits_e",id);
+    put(&mut out,b" (s : Frame)");
+    if reply { put(&mut out,b" (h : Amounts s)"); }
+    key(&mut out,b" : Narrow s e",id);
+    put(&mut out,b" := by\n  apply conversion\n");
+    let vars = item(&d,pair,1);
+    if reply {
+        key(&mut out,b"  simp only [checked,e",id);
+        put(&mut out,b",eval,Bool.and_true,List.take_succ_cons,List.take_zero]\n  exact h _ _");
+    } else if count(&d,vars)? == 0 {
+        key(&mut out,b"  exact (by decide : checked empty e",id);
+        put(&mut out,b" = true)");
+    } else {
+        binding(&mut out,&d,vars,&term)?;
+    }
+    key(&mut out,b"\n#print axioms fits_e",id);
+    put(&mut out,b"\n\n");
+    Some(())
+}
+
+pub fn proofs(p: &Plan, expressions: &[u8]) -> Option<Vec<u8>> {
+    if expressions.len() == 0 { return None; }
+    let rows = array_offsets(&p.symbolic,0)?;
+    let inline = array_offsets(&expressions,0)?;
+    if rows.len() != inline.len() || rows.len() != p.indices.len() { return None; }
+    let mut out = writer();
+    put(&mut out,&p.tables);
+    put(&mut out,b"import ExecutionWriteArithmetic\nnamespace NiuePay.ExecutionWriteArithmetic\n");
+    put(&mut out,b"open ExecutionOperands ExecutionWrites\nset_option autoImplicit false\n");
+    put(&mut out,b"set_option maxRecDepth 16384\nset_option maxHeartbeats 6000000\n\n");
+    let mut keys = writer();
+    let mut facts = writer();
+    for j in 0usize..rows.len() {
+        if j >= rows.len() || j >= inline.len() || j >= p.indices.len() { return None; }
+        let e = item(&p.symbolic,rows[j],0);
+        let reply = is_value(&p.symbolic,item(&p.symbolic,e,0),b"\"reply\"");
+        let term = string(&expressions,inline[j])?;
+        let id = p.indices[j];
+        range_lemma(&mut out,&p.symbolic,rows[j],&term,id,reply)?;
+        if j > 0 { put(&mut keys,b", "); put(&mut facts,b", "); }
+        key(&mut keys,b"e",id);
+        key(&mut facts,b"fits_e",id);
+        put(&mut facts,b" s");
+        if reply { put(&mut facts,b" h"); }
+    }
+    let terms = finish(keys)?;
+    let lemmas = finish(facts)?;
+    put(&mut out,b"def terms : List Expr := [");
+    put(&mut out,&terms);
+    put(&mut out,b"]\ndef safe (s : Frame) : List Expr \xe2\x86\x92 Prop\n");
+    put(&mut out,b"  | [] => True\n  | e::es => Narrow s e \xe2\x88\xa7 safe s es\n");
+    put(&mut out,b"theorem together (s : Frame) (h : Amounts s) : safe s terms :=\n  \xe2\x9f\xa8");
+    put(&mut out,&lemmas);
+    put(&mut out,b", trivial\xe2\x9f\xa9\n");
+    put(&mut out,b"theorem at_term (s : Frame) (e : Expr) (es : List Expr) (all : safe s es)\n");
+    put(&mut out,b"    (member : e \xe2\x88\x88 es) : Narrow s e := by\n  induction es with\n");
+    put(&mut out,b"  | nil => simp at member\n  | cons x xs ih =>\n    rw [safe] at all\n");
+    put(&mut out,b"    rcases List.mem_cons.mp member with rfl | later\n");
+    put(&mut out,b"    \xc2\xb7 exact all.1\n    \xc2\xb7 exact ih all.2 later\nopen ExecutionReplies\n");
+    put(&mut out,b"theorem every (e : Expr) (member : e \xe2\x88\x88 terms) (word : Nat) (passed : Bool) (fp : BitVec 64) :\n");
+    put(&mut out,b"    Narrow (frame fromC word passed fp 0) e :=\n");
+    put(&mut out,b"  at_term _ _ _ (together _ (supplied_amounts word passed fp)) member\n");
+    put(&mut out,b"theorem excessive : checked empty (.num (2^63)) = false := by decide\n");
+    put(&mut out,b"theorem bad_shift : checked empty (.bin .shl (.num 0) (.num 64)) = false := by decide\n");
+    put(&mut out,b"theorem zero_divisor : checked empty (.bin .div (.num 1) (.num 0)) = false := by decide\n");
+    put(&mut out,b"#print axioms together\n#print axioms at_term\n#print axioms every\n");
+    put(&mut out,b"#print axioms excessive\n#print axioms bad_shift\n#print axioms zero_divisor\n");
+    put(&mut out,b"end NiuePay.ExecutionWriteArithmetic\n");
+    finish(out)
+}

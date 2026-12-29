@@ -34,7 +34,7 @@ def copy_readers(out):
     shutil.copyfile(HERE/"top_depth.json",out/"top_depth.json")
     root = HERE if (HERE/"core_binding.py").is_file() else HERE.parent
     copy_reader(out)
-    for name in ("dispatch_clauses","compiler_views"):
+    for name in ("dispatch_clauses", "compiler_views", "arm_sources", "sail_generation"):
         package = Path("reconciliation")/name
         shutil.copytree(root/package/"src",out/package/"src")
         shutil.copyfile(root/package/"Kamotsu.toml",out/package/"Kamotsu.toml")

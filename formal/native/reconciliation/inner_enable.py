@@ -8,7 +8,8 @@ import inner_effects as effects
 import inner_enable_observed as observed
 import inner_enable_paths as paths
 import operand_proofs as proof
-from open_operands import abi,base,check,dims,read
+import execution_dimensions as dims
+from execution_dimensions import abi, parent as base, check, read
 
 REPORT = "2759e6913c361a0ef44bb8ddfda933c5b5fc97927974b87cffd7ef2b2770fab1"
 digest = proof.digest

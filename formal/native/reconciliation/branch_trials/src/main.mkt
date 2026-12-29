@@ -45,11 +45,108 @@ fn verify(doc: &[u8], current: bool) -> Option<Vec<u8>> uses alloc {
     std::bytes::copy(b"ok")
 }
 
+// Verify the complete, reviewed implementations used by the disabled
+// branch-recording and profiling paths. Do not hash unrelated helpers.
+fn helper(out: &mut std::byte_writer::Writer, lib: &[u8], head: &[u8]) -> Option<()> uses alloc {
+    if !std::source_text::unique(&lib,&head) { return None; }
+    let start = std::bytes::find(&lib,&head,0);
+    let stop = std::bytes::find(&lib,b"\n}",start);
+    if start >= stop || stop >= lib.len() || lib.len()-stop < 2 { return None; }
+    std::byte_writer::put(&mut out,&lib[start+1..stop+2]);
+    Some(())
+}
+
+fn bits(lib: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = std::byte_writer::writer();
+    helper(&mut out,&lib,b"\nvoid RECREATE(lbits)(")?;
+    std::byte_writer::put(&mut out,b"\n\n");
+    helper(&mut out,&lib,b"\nvoid RECREATE(sail_int)(")?;
+    std::byte_writer::put(&mut out,b"\n\n");
+    helper(&mut out,&lib,b"\nfbits safe_rshift(")?;
+    std::byte_writer::put(&mut out,b"\n\n");
+    helper(&mut out,&lib,b"\nvoid CONVERT_OF(lbits, fbits)(")?;
+    std::byte_writer::put(&mut out,b"\n\n");
+    helper(&mut out,&lib,b"\nvoid length_lbits(")?;
+    std::byte_writer::put(&mut out,b"\n\n");
+    helper(&mut out,&lib,b"\nvoid zeros(")?;
+    std::byte_writer::put(&mut out,b"\n\n");
+    helper(&mut out,&lib,b"\nbool eq_bits(")?;
+    let bodies = std::byte_writer::finish(out)?;
+    let pin = std::sha256::hex(&bodies);
+    if !equal(&pin,b"3509ba6f93518d5ae3a76eaecf585b40898b78ec9400cdf169d5f9aeea1d8d14") {
+        return None;
+    }
+    std::bytes::copy(b"ok")
+}
+
+fn registers(model: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if !std::source_text::unique(&model,b"struct zBRBFCR_EL1_Type {uint64_t zbits;};") ||
+       !std::source_text::unique(&model,b"struct zMDCR_EL3_Type {uint64_t zbits;};") ||
+       !std::source_text::unique(&model,b"struct zPMBLIMITR_EL1_Type {uint64_t zbits;};") ||
+       !std::source_text::unique(&model,b"struct zPMSIDR_EL1_Type {uint64_t zbits;};") {
+        return None;
+    }
+    enumeration(&model)
+}
+
+fn word(doc: &[u8], pos: usize) -> Option<u64> {
+    let value = std::json_value::signed128(&doc,pos)?;
+    if value < 0 || value > 18446744073709551615 { return None; }
+    Some(value as u64)
+}
+
+fn profile(doc: &[u8], pos: usize, current: bool) -> Option<()> uses alloc {
+    let rows = std::json_object::index(&doc,pos)?;
+    if rows.keys.len() != 6 { return None; }
+    let pause = word(&doc,std::json_object::get(&rows,b"BRBFCR_EL1")?)?;
+    let control = word(&doc,std::json_object::get(&rows,b"MDCR_EL3")?)?;
+    let limit = word(&doc,std::json_object::get(&rows,b"PMBLIMITR_EL1")?)?;
+    let ident = word(&doc,std::json_object::get(&rows,b"PMSIDR_EL1")?)?;
+    if (pause & 128) != 0 || (control & 12884901888) != 0 || (limit & 1) != 0 { return None; }
+    if !current && (pause != 0 || control != 268435456 || limit != 0 || ident != 16998479) {
+        return None;
+    }
+    let cases = std::json_value::encoded(&doc,std::json_object::get(&rows,b"cases")?)?;
+    let changes = std::json_value::encoded(&doc,std::json_object::get(&rows,b"changes")?)?;
+    if !equal(&cases,b"[320,768,768]") || !equal(&changes,b"[160,192,192]") { return None; }
+    Some(())
+}
+
+fn report(inputs: &[u8], raw: &[u8], current: bool) -> Option<Vec<u8>> uses alloc {
+    let doc = std::json_order::sorted_ascii(&raw)?;
+    let expected = std::json_order::sorted_ascii(&inputs)?;
+    let table = std::json_object::index(&doc,0)?;
+    let pins = std::json_object::index(&expected,0)?;
+    if table.keys.len() != 5 || pins.keys.len() != 2 { return None; }
+    let model = std::json_object::get(&table,b"model")?;
+    let files = std::json_object::get(&table,b"sources")?;
+    let model_pin = std::json_object::get(&pins,b"model")?;
+    let file_pins = std::json_object::get(&pins,b"sources")?;
+    if !std::json_value::same_encoded(&doc,model,&expected,model_pin) ||
+       !std::json_value::same_encoded(&doc,files,&expected,file_pins) { return None; }
+    let local_object = std::json_value::boolean(&doc,std::json_object::get(&table,b"trusted_object")?)?;
+    let object = std::json_value::string(&doc,std::json_object::get(&table,b"object")?)?;
+    if object.len() != 64 || !std::hex::is_lowercase(&object) { return None; }
+    profile(&doc,std::json_object::get(&table,b"observed")?,current)?;
+    std::bytes::copy(b"ok")
+}
+
 fn run() -> Option<Vec<u8>> uses alloc,env,fs {
     let mode = std::file_args::path_argument(1)?;
     let data = read_argument(2,536870912)?;
     if equal(&mode,b"aligned") { return aligned(&data); }
     if equal(&mode,b"enum") { return enumeration(&data); }
+    if equal(&mode,b"profile-runtime") { return bits(&data); }
+    if equal(&mode,b"profile-header") { return registers(&data); }
+    if equal(&mode,b"observed-current") || equal(&mode,b"observed-snapshot") {
+        let sorted = std::json_order::sorted_ascii(&data)?;
+        profile(&sorted,0,equal(&mode,b"observed-current"))?;
+        return Some(data);
+    }
+    if equal(&mode,b"profile-current") || equal(&mode,b"profile-snapshot") {
+        let raw = read_argument(3,1048576)?;
+        return report(&data,&raw,equal(&mode,b"profile-current"));
+    }
     let doc = std::json_text::compact(&data)?;
     if equal(&mode,b"current") || equal(&mode,b"snapshot") {
         return verify(&doc,equal(&mode,b"current"));

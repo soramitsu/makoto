@@ -7,12 +7,11 @@ import re
 
 import inner_replies as replies
 import operand_proofs as proof
-import scalar_guards
-import scalar_trials
 import thumb_gate
 import top_control as top
 import top_variant
-from open_operands import abi,dims,check,read
+import execution_dimensions as dims
+from execution_dimensions import abi, check, read
 
 REPORT = "f64506529eae7c962dbe36e6c44b203b6abc4a274251214c271fffcdda3bae1d"
 FALSE = ["encoding ⟨false,true,0⟩ false = 2",
@@ -136,18 +135,18 @@ def audit(a):
     _,raw = dims.pinned(a.replies,replies.REPORT)
     files = {k[:-5]:v.decode() for k,v in raw.items() if k.endswith(".lean")}
     parts = {"replies":json.loads(raw["covered.json"])}
-    parents = dict(replies=replies.REPORT,trials=scalar_trials.REPORT,paths=replies.paths.REPORT,
+    parents = dict(replies=replies.REPORT,trials=proof.STAGES["trials"]["report"],paths=replies.paths.REPORT,
                    guarded=proof.STAGES["guarded"]["report"],builtin=proof.STAGES["builtin"]["report"])
     for key,doc in (("paths","events"),("guarded","guards"),("builtin","covered")):
         _,other = dims.pinned(getattr(a,key),parents[key])
         check(all(files[n[:-5]].encode()==v for n,v in other.items() if n.endswith(".lean")),"parent")
         parts[key] = json.loads(other[doc+".json"])
     trial,td = dims.pinned(a.operands/"trials",parents["trials"])
-    expected,scans,runs,_ = scalar_trials.answers()
-    scalar_trials.compare(td["observed.bin"],expected)
-    for k,src in scalar_trials.modules(scans,runs).items():
+    expected,modules,_,_ = proof.scalar_answers()
+    proof.scalar_compare(td["observed.bin"],expected)
+    for k,src in modules.items():
         check(files.setdefault(k,src)==src and src.encode()==td[k+".lean"],"scan proof")
-    driver,ids = scalar_trials.harness(a.packet,a.arm,a.root)
+    driver,ids = proof.scalar_driver(a.packet,a.arm,a.root)
     check(ids==trial["bodies"] and driver==td["scalar.c"],"trial harness")
     _,bindings = dims.pinned(a.arm/"compiler/formals",abi.dec.REPORT)
     bound = json.loads(bindings["bindings.json"])
@@ -179,7 +178,7 @@ def audit(a):
             check(b["group"]=="A64_DataProcFPSIMD" and not row[5] and
                   b["slices"][abi.head(code,k)[0].split(", ").index("uint64_t zimm5")]==[16,5] and
                   code.count("zLowestSetBit(")==1 and parts["paths"][k][2][0][2]=="e2290","imm5")
-            scalar_guards.code_guard("imm5",s,code)
+            proof.scalar_guard("imm5",s,code)
         groups[k]=[b["group"],b["tag"],target]
     check(len(groups)==29 and len(selected)==36,"coverage")
     files["InnerPrimitive"] = (proof.HERE/"InnerPrimitive.lean").read_text()

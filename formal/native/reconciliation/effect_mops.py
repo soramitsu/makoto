@@ -10,7 +10,8 @@ from tempfile import TemporaryDirectory
 import effect_graph as graph
 import terminal_boot as native
 import operand_proofs as proof
-from open_operands import abi,base,check,dims,read
+import execution_dimensions as dims
+from execution_dimensions import abi, parent as base, check, read
 
 REPORT = "25036edcee6e11f3d6ce40733b5f9a7aa0a076f6d57802892346b98ca87f7d48"
 TARGETS = ["zexecute_aarch64_instrs_memory_mcpymset_"+x for x in ("cpy","cpyf","set","setg")]

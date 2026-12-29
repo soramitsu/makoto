@@ -1,0 +1,178 @@
+use std::byte_fields::word;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_pool::size;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::decimal::digits;
+use std::json::field;
+use std::json::is_value;
+use std::json_object::Index;
+use std::json_object::get;
+use std::json_object::index;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+
+fn title(name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut text = std::source_text::lower_camel_case(&name)?;
+    if text.len() == 0 || text[0] < 97 || text[0] > 122 { return None; }
+    text[0] = text[0]-32;
+    Some(text)
+}
+
+fn issue(message: &[u8], file: &[u8]) uses io {
+    eprint_bytes(&message);
+    eprint_bytes(&file);
+    eprint_bytes(b"\n");
+}
+
+fn need(seen: &mut Pool, hashes: &Index, name: &[u8]) -> Option<usize> uses alloc, io {
+    let file = concat(&name,b".lean")?;
+    let count = size(&seen);
+    let added = intern(&mut seen,&file)?;
+    if added != count { return None; }
+    match get(&hashes,&file) {
+        Some(pos) => Some(pos),
+        None => { issue(b"missing Windows proof module ",&file); None },
+    }
+}
+
+// The caller supplies the checkout root and the path of the shared
+// CoreJson source. Only identifier names from the model plan are joined.
+fn shared(seen: &mut Pool, hashes: &Index, doc: &[u8], root: &[u8], core: &[u8]) -> Option<()> uses fs, alloc, io {
+    let originals = array_offsets(&doc,field(&doc,0,b"shared"))?;
+    if originals.len() == 0 { return None; }
+    for i in 0usize..originals.len() {
+        if i >= originals.len() { return None; }
+        let name = string(&doc,originals[i])?;
+        let span = std::byte_fields::identifier(&name,0)?;
+        if span.start != 0 || span.end != name.len() { return None; }
+        let pos = need(&mut seen,&hashes,&name)?;
+        let pin = string(&doc,pos)?;
+        let file = concat(&name,b".lean")?;
+        let path = if equal(&name,b"CoreJson") { std::bytes::copy(&core)? }
+                   else { match std::path::join(&root,&file) { Ok(p) => p, Err(_) => { return None; }, } };
+        let actual = match std::file_snapshot::digest(&path,0x1fffffffffffffff) {
+            Ok(d) => d, Err(_) => { issue(b"missing module ",&file); return None; },
+        };
+        if !equal(&pin,&actual.hash) { issue(b"changed proof module ",&file); return None; }
+    }
+    Some(())
+}
+
+fn suffixes(seen: &mut Pool, hashes: &Index, base: &[u8], list: &[u8]) -> Option<()> uses alloc, io {
+    let mut pos = 0usize;
+    while pos < list.len()
+        decreases list.len()-pos
+    {
+        let suffix = word(&list,pos)?;
+        let name = concat(&base,&list[suffix.start..suffix.end])?;
+        need(&mut seen,&hashes,&name)?;
+        pos = suffix.next;
+    }
+    Some(())
+}
+
+// Check each part immediately. An untrusted frame count must never
+// determine the size of an allocation or an unchecked expansion.
+fn parts(seen: &mut Pool, hashes: &Index, base: &[u8], count: u64, step: u64) -> Option<()> uses alloc, io {
+    if step == 0 || count == 0 { return None; }
+    let mut start = 0u64;
+    while start < count
+        decreases count-start
+    {
+        let n = digits(start)?;
+        let name = concat(&base,&n)?;
+        need(&mut seen,&hashes,&name)?;
+        if step >= count-start { break; }
+        start += step;
+    }
+    Some(())
+}
+
+fn failure(seen: &mut Pool, hashes: &Index, prefix: &[u8], fatal: bool, count: u64, step: u64) -> Option<()> uses alloc, io {
+    suffixes(&mut seen,&hashes,&prefix,b"Parsed Terminals Stable Arrivals All")?;
+    let stable = concat(&prefix,b"StablePart")?;
+    parts(&mut seen,&hashes,&stable,count,step)?;
+    let paths = b"Eof Byte Handle Pipe";
+    let mut pos = 0usize;
+    while pos < paths.len()
+        decreases paths.len()-pos
+    {
+        let a = word(&paths,pos)?;
+        let name = concat(&prefix,&paths[a.start..a.end])?;
+        if fatal { suffixes(&mut seen,&hashes,&name,b"Fatal")?; }
+        else { suffixes(&mut seen,&hashes,&name,&paths)?; }
+        pos = a.next;
+    }
+    Some(())
+}
+
+fn schedule(seen: &mut Pool, hashes: &Index, doc: &[u8], writes: bool) -> Option<()> uses alloc, io {
+    if writes { suffixes(&mut seen,&hashes,b"",b"WriterMain WriterPrograms")?; }
+    else {
+        suffixes(&mut seen,&hashes,b"",b"DiagnosticMain WorkspaceAll OctetAll PairAll CorePrograms OctetReadParsed OctetReadFatal PairFirstReadParsed PairFirstReadFatal")?;
+    }
+    let step = unsigned(&doc,field(&doc,0,b"part"))?;
+    let cases = member_offsets(&doc,field(&doc,0,b"cases"))?;
+    for i in 0usize..cases.len() {
+        if i >= cases.len() { return None; }
+        let key = string(&doc,cases[i].key)?;
+        let name = title(&key)?;
+        if writes { suffixes(&mut seen,&hashes,&name,b"Data Graph Mixed Writes Source")?; }
+        else { suffixes(&mut seen,&hashes,&name,b"Data Result")?; }
+        let base = concat(&name,b"Part")?;
+        let count = match unsigned(&doc,cases[i].value) {
+            Some(n) => n,
+            None => { issue(b"invalid frame count for ",&base); return None; },
+        };
+        parts(&mut seen,&hashes,&base,count,step)?;
+        let fatal = equal(&key,b"pair_second_read");
+        if fatal || equal(&key,b"pair_first_alloc") || equal(&key,b"pair_second_alloc") {
+            failure(&mut seen,&hashes,&name,fatal,count,step)?;
+        }
+    }
+    Some(())
+}
+
+pub fn check(doc: &[u8], root: &[u8], core: &[u8]) -> Option<()> {
+    if root.len() == 0 || core.len() == 0 { return None; }
+    let hashes = index(&doc,field(&doc,0,b"hashes"))?;
+    let mut seen = pool();
+    shared(&mut seen,&hashes,&doc,&root,&core)?;
+    let kind = field(&doc,0,b"kind");
+    let entries = is_value(&doc,kind,b"\"entries\"");
+    let writes = is_value(&doc,kind,b"\"writes\"");
+    if !entries && !writes && !is_value(&doc,kind,b"\"diagnostics\"") { return None; }
+    let targets = array_offsets(&doc,field(&doc,0,b"targets"))?;
+    for i in 0usize..targets.len() {
+        if i >= targets.len() { return None; }
+        let target = string(&doc,targets[i])?;
+        let base = title(&target)?;
+        if entries { need(&mut seen,&hashes,&base)?; }
+        else { suffixes(&mut seen,&hashes,&base,b"Release")?; }
+    }
+    if entries {
+        suffixes(&mut seen,&hashes,b"",b"Stream OutputTests")?;
+        let width = unsigned(&doc,field(&doc,0,b"block"))?;
+        parts(&mut seen,&hashes,b"Bytes",256,width)?;
+    } else { schedule(&mut seen,&hashes,&doc,writes)?; }
+    if size(&seen) != hashes.keys.len() {
+        for i in 0usize..hashes.keys.len() {
+            if i >= hashes.keys.len() { return None; }
+            let start = hashes.keys[i].start;
+            let end = hashes.keys[i].end;
+            if start > end || end > hashes.names.len() { return None; }
+            if locate(&seen,&hashes.names[start..end]) == None {
+                issue(b"unexpected Windows proof module ",&hashes.names[start..end]);
+                return None;
+            }
+        }
+        return None;
+    }
+    Some(())
+}

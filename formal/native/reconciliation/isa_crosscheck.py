@@ -58,6 +58,47 @@ BANK = {
 }
 
 
+SAIL_COMMIT = "329d5009fe33afcf6fa2cda0e52c1c1ed3d8a1d8"
+SAIL_SHA256 = "f46630385fb146b2f74254566a16528ae2c26d41246fca84beeb49a8d35c7fc8"
+SAIL_CLAUSES = 1036
+
+
+def sail_query(mode, *inputs):
+    from core_binding import encoded, run_checker
+    data = [item if isinstance(item, bytes) else encoded(item) for item in inputs]
+    return json.loads(run_checker("reconciliation/sail_masks", [mode], data))
+
+
+def spellings():
+    path = Path(__file__).with_name("sail_masks") / "spellings.json"
+    return {int(tag): names for tag, names in json.loads(path.read_bytes()).items()}
+
+
+def sail_decode(source, scope, effects, aliases):
+    words = [[int.from_bytes(op.ins.bytes, "little"), op.ins.mnemonic] for op in effects]
+    return sail_query("decode", source, dict(scope=scope, words=words, spellings=aliases))
+
+
+def compare_ext(effect, fields):
+    # The independent bit-vector interpreter supplies the actual state.
+    dst, lanes = sail_query("ext", fields)
+    check(set(effect.changes) == {"pc", dst} and not effect.memory, "unexpected EXT state")
+    result = z.Concat(*(z.Extract(low+7, low, z.BitVec(reg, 128)) for reg, low in lanes))
+    solver = z.SolverFor("QF_BV")
+    solver.set(timeout=30000)
+    solver.add(result != effect.changes[dst])
+    check(solver.check() == z.unsat, "wrong EXT byte order")
+
+
+def compare_sail(path, regions):
+    raw = read_regular(path, 3*1024*1024, "invalid Sail file")
+    effects = [effect for ops in regions.values() for effect in ops]
+    report = sail_decode(raw, "base", effects, spellings())
+    for index, fields in report.pop("observations"):
+        compare_ext(effects[index], fields)
+    return report
+
+
 def image(path):
     return image_regions(read_regular(path, 0x84000, "unrecognized chain image"))
 

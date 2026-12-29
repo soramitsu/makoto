@@ -172,9 +172,98 @@ fn spans() -> Option<Vec<u8>> uses alloc,io,env,fs {
     finish(out)
 }
 
+
+// The standalone grouped proof requires all ten dependencies in order.
+// Subsequent count-first and paging proofs also admit the no-axioms
+// message and exactly the wrapped dependency list printed by Lean 4.30.
+fn accepted(line: &[u8], declaration: &[u8], standalone: bool) -> bool uses alloc {
+    std::lean_reports::matches_axioms(&line,&declaration,b"propext") ||
+    std::lean_reports::matches_axioms(&line,&declaration,b"propext, Quot.sound") ||
+    std::lean_reports::matches_axioms(&line,&declaration,b"propext, Classical.choice, Quot.sound") ||
+    (!standalone && std::lean_reports::matches_axioms(&line,&declaration,b""))
+}
+
+fn audit(standalone: bool) -> Option<Vec<u8>> uses alloc,env,fs {
+    let names = read_argument(2,1048576)?;
+    let plan = std::json_object::checked(&names)?;
+    let targets = std::json_value::array_offsets(&plan,0)?;
+    if standalone && targets.len() != 10 { return None; }
+    let raw = read_argument(3,33554432)?;
+    let log = if standalone { copy(&raw)? } else {
+        std::source_text::replace_all(&raw,
+            b"depends on axioms: [propext,\n Classical.choice,\n Quot.sound]",
+            b"depends on axioms: [propext, Classical.choice, Quot.sound]")?
+    };
+    let mut at = 0usize;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..targets.len() {
+        if i >= targets.len() { return None; }
+        let row = std::byte_fields::text_line(&log,at)?;
+        let a = row.start;
+        let b = row.end;
+        if a >= b || b > log.len() || row.next <= at { return None; }
+        let declaration = std::json_value::string(&plan,targets[i])?;
+        if !accepted(&log[a..b],&declaration,standalone) { return None; }
+        let encoded = std::json_string::encode(&log[a..b])?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,&encoded);
+        at = row.next;
+    }
+    if at != log.len() { return None; }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+// The entry observer and adapter extractor must describe the same image
+// and address, including during a replay on a later linked release.
+fn entry(target: u64) -> Option<()> uses alloc,env,fs {
+    let data = read_argument(5,536870912)?;
+    let raw = read_argument(6,16777216)?;
+    let doc = std::json_object::checked(&raw)?;
+    let fields = std::json_object::index(&doc,0)?;
+    let batch = std::json_value::string(&doc,std::json_object::get(&fields,b"address")?)?;
+    let image = std::json_value::string(&doc,std::json_object::get(&fields,b"image_sha256")?)?;
+    let expected = address(target)?;
+    let hash = hex(&data);
+    if !equal(&batch,&expected) || !equal(&image,&hash) { return None; }
+    Some(())
+}
+
+fn wrapper(raw: &[u8], start: u64, target: u64) -> Option<Vec<u8>> uses alloc,env,fs {
+    let template = read_argument(5,16777216)?;
+    let report = project(&raw,start,target)?;
+    let doc = std::json_object::checked(&report)?;
+    let fields = std::json_object::index(&doc,0)?;
+    let guard = std::json_value::string(&doc,std::json_object::get(&fields,b"expression")?)?;
+    replace_unique(&template,b"@GUARD@",&guard)
+}
+
 fn run() -> Option<Vec<u8>> uses alloc,fs,env,io {
     let mode = path_argument(1)?;
     if equal(&mode,b"spans") { return spans(); }
+    if equal(&mode,b"call-axioms") || equal(&mode,b"axioms") {
+        return match audit(equal(&mode,b"call-axioms")) {
+            Some(result_rows) => Some(result_rows),
+            None => { eprint_bytes(b"unexpected dependencies\n"); None },
+        };
+    }
+    if equal(&mode,b"pinned") {
+        let pin = path_argument(2)?;
+        let data = read_argument(3,536870912)?;
+        let hash = hex(&data);
+        if !equal(&pin,&hash) { eprint_bytes(b"different pinned image\n"); return None; }
+        return copy(&hash);
+    }
+    if equal(&mode,b"sources") {
+        let files = read_argument(2,1048576)?;
+        let dir = path_argument(3)?;
+        if !std::file_manifest::verify(&dir,&files,true,33554432) {
+            eprint_bytes(b"changed source\n");
+            return None;
+        }
+        return copy(b"ok");
+    }
     let start = argument(2,u64::MAX)?;
     let target = argument(3,u64::MAX)?;
     let raw = read_argument(4,1048576)?;
@@ -182,7 +271,16 @@ fn run() -> Option<Vec<u8>> uses alloc,fs,env,io {
         let template = read_argument(5,16777216)?;
         return call(&raw,start,target,&template);
     }
+    if equal(&mode,b"call-entry") {
+        if entry(target) == None {
+            eprint_bytes(b"disconnected batch entry\n");
+            return None;
+        }
+        let template = read_argument(7,16777216)?;
+        return call(&raw,start,target,&template);
+    }
     binding::check(&raw,start,target)?;
+    if equal(&mode,b"wrapper") { return wrapper(&raw,start,target); }
     if equal(&mode,b"project") { return project(&raw,start,target); }
     if equal(&mode,b"controls") {
         binding::controls(&raw,start,target)?;

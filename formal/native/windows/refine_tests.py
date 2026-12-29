@@ -16,10 +16,13 @@ import unittest
 from unittest.mock import patch
 
 import diagnostic_schedules
-import core_link
 import receipt
 import refine
 import write_schedules
+
+
+def observation(output, status, error=b"", live=()):
+    return f"⟨{list(output)}, {status}, {list(error)}, {list(live)}⟩"
 
 
 class RefinementTests(unittest.TestCase):
@@ -262,10 +265,10 @@ class RefinementTests(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertEqual(goals[name], (f"input := [{events}]", f"⟨[], {status}, [], []⟩"))
         self.assertEqual(goals["second_read_error"], (
-            "input := [.byte 12, .error 5]", refine.observation(b"", 1, b"read_byte: stdin read failed\n")))
+            "input := [.byte 12, .error 5]", observation(b"", 1, b"read_byte: stdin read failed\n")))
         self.assertEqual(goals["second_allocation_error"], (
             "input := [.eof, .eof], failAllocationAt := some 1",
-            refine.observation(b"", 1, b"scratch_bytes allocation failed\n", [4])))
+            observation(b"", 1, b"scratch_bytes allocation failed\n", [4])))
 
         log = [line for title, _, _ in scenarios for line in ("Except.ok 1", refine.axioms(title))]
         with self.assertRaises(ValueError):
@@ -421,7 +424,7 @@ class RefinementTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             refine.prepare_toolchain(Path(tmp))
             for module in (*refine.MODEL, "RuntimeTests", "ByteOrderTests", "ClockContracts", "CoreSource",
-                           *core_link.release_modules(False, programs=False), "CoreSourceTests", "Reader",
+                           *receipt.core_plan(False)["common"], "CoreSourceTests", "Reader",
                            *refine.READ_MODEL, "ReadTests",
                            "WriteTrace", "WriteGraph", "WriteIndexed",
                            *write_schedules.PROOF, "CoreWriter", "DecodeWriter", "WriterRefinement",

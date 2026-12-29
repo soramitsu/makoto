@@ -8,7 +8,7 @@ import inner_observe
 import inner_returns
 import integrated_policy as policy
 import operand_proofs as proof
-from open_operands import abi, check
+from execution_dimensions import abi, check
 
 REPORT = "ec8f9afe0b529858d1574614ab868170cf354173a502f4c5a478bc9d27e89a3a"
 CALL = re.compile(r"\b(z\w+) = zConstrainUnpredictable\(z(Unpredictable_\w+)\);")

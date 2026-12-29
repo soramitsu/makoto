@@ -11,7 +11,7 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
-from core_binding import encoded, run_checker, literal_replay
+from core_binding import encoded, run_checker, literal_replay, checksum_domains, forward_domains, release_lean
 from macho import PIN, linkage, signed, words
 from release.acyclic_progress import compile_module, execution_bounds
 from macho import Image, require
@@ -20,11 +20,11 @@ from native_suite import proof_sources, return_stage
 from package_closed import PackageCalls
 from utf8 import release_proof as utf8_release
 from release import (
-    checksum_domains, frame_seal_progress,
+    frame_seal_progress,
     sha_stream_bounds,
     failure_flow, link_slot_memory,
 )
-from release.normal_effects import check_containers, writer_domains
+from release.normal_effects import check_containers
 from norito import build as linked_build
 
 
@@ -504,24 +504,9 @@ def check_closed_calls(image, core, out):
                targets=[[pc, name, pc in image.starts] for pc, name in sorted(targets.items())],
                controls=reject_bad_loans(image, core, literals_only=True))
     report, source = json.loads(run_checker("release/closed_calls", [], [encoded(doc), code]))
-    checksum_domains.lean(out.resolve(), "FixtureDomains", source)
+    release_lean(out.resolve(), "FixtureDomains", source)
     report.update(image_sha256=sha(image.data), source_sha256=sha((out/"FixtureDomains.lean").read_bytes()))
     write_json(out/"domains.json", report)
-    return report
-
-
-def check_forward(imagefile, corefile, out, previous=None):
-    image = Image(imagefile)
-    raw = corefile.read_bytes()
-    sites, source = writer_domains(image, json.loads(raw))
-    checksum_domains.lean(out.resolve(), "ForwardDomains", source)
-    report = dict(image_sha256=sha(image.data), core_sha256=sha(raw), sites=sites,
-                  assumptions=["valid caller-owned initialized buffers and typed ABI values",
-                               "exclusive writable output and Writer disjoint from all readable loans",
-                               "aligned incoming descriptors and private nonwrapping disjoint stack"])
-    if previous is not None:
-        require(json.loads(previous.read_bytes()) == report, "stale writer argument-domain evidence")
-    write_json(out / "domains.json", report)
     return report
 
 
@@ -651,8 +636,8 @@ def run(args, stage):
             "readers": pool.submit(readers),
             "frame_fixtures": pool.submit(frame_seal_progress.fixture_domains, imagefile, corefile, stage / "frame-fixtures",
                                           replay / "frame-fixtures/fixture-domains.json" if replay else None),
-            "crc": pool.submit(checksum_domains.run, imagefile, corefile, stage / "crc", replay / "crc" if replay else None),
-            "forward": pool.submit(check_forward, imagefile, corefile, stage / "forward",
+            "crc": pool.submit(checksum_domains, imagefile, corefile, stage / "crc", replay / "crc" if replay else None),
+            "forward": pool.submit(forward_domains, imagefile, corefile, stage / "forward",
                                    replay / "forward/domains.json" if replay else None),
             "frame": pool.submit(frame_seal_progress.public_domains, image, core, stage / "frame", replay / "frame" if replay else None),
             "literal": pool.submit(literal_replay, "domains", image, core, stage / "literal",
@@ -785,7 +770,7 @@ if __name__ == "__main__":
     if args.forward:
         if not args.image or not args.core or args.review_flags:
             parser.error("--forward requires --image and --core and does not run source verification")
-        report = check_forward(args.image, args.core, args.out, args.replay)
+        report = forward_domains(args.image, args.core, args.out, args.replay)
         print("Verified writer call domains:", len(report["sites"]))
         sys.exit(0)
     if args.index_replays:

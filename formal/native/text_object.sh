@@ -34,7 +34,6 @@ mkdir -p -- "$out"
 out=$(CDPATH='' cd -- "$out" && pwd)
 set -- "$tmp/library" "$tmp/core"
 if [ "$mode" = optimized ]; then set -- "$@" --release; fi
-"${PYTHON:-python3}" -IB "$here/utf8.py" "$@" > "$tmp/utf8"
 build() {
     mkdir "$tmp/$1"
     cp -R "$here/$1/Kamotsu.toml" "$here/$1/src" "$tmp/$1/"
@@ -43,6 +42,7 @@ build() {
 }
 reader=${MAKOTO_IMAGE_READER:-$(build image)}
 tables=${MAKOTO_CORE_TABLES:-$(build core_tables)}
+MAKOTO_IMAGE_READER=$reader MAKOTO_CORE_TABLES=$tables sh "$here/utf8.sh" "$@" > "$tmp/utf8"
 object=${MAKOTO_TEXT_OBJECT:-$(build text_object)}
 MAKOTO_IMAGE_READER=$reader sh "$here/text_copy.sh" --image "$tmp/library" --core "$tmp/core" > "$tmp/copy"
 "$reader" ranges "$tmp/library" "$tmp/core" > "$tmp/ranges"

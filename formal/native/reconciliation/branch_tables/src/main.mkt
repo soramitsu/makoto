@@ -353,11 +353,61 @@ fn controls(doc: &[u8]) -> Option<Vec<u8>> uses alloc,io {
     copy(b"Checked 64 address routes, 96 conditional outcomes, five parser controls and 1308 archived cases.\n")
 }
 
+// Reconstruct the archive's branch layer from a source-matched
+// trajectory and memory extension. The control-only memory module is
+// intentionally outside BranchExecution's transitive imports.
+fn replay(doc: &[u8], project: &[u8], cases: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let data = index(&doc,0)?;
+    let inputs = index(&project,0)?;
+    let previous = get(&inputs,b"reports")?;
+    let trajectory = get(&inputs,b"trajectory")?;
+    let parent = index(&project,trajectory)?;
+    if parent.keys.len() != 809 || !same(&project,previous,trajectory) {
+        return fail(b"unexpected module list");
+    }
+    let archived = std::json_value::encoded(&doc,get(&data,b"sources")?)?;
+    let generated = std::json_value::encoded(&project,get(&inputs,b"sources")?)?;
+    if !equal(&archived,&generated) { return fail(b"changed branch module"); }
+    let checks = array_offsets(&doc,get(&data,b"controls")?)?;
+    if checks.len() != 15 || !is_value(&doc,checks[14],b"\"false-identity\"") {
+        return fail(b"missing negative controls");
+    }
+    let scenarios = array_offsets(&cases,0)?;
+    if scenarios.len() != 1308 { return fail(b"unexpected branch cases"); }
+    let all = get(&inputs,b"modules")?;
+    let names = index(&project,all)?;
+    if names.keys.len() != 827 || get(&names,b"MemoryCallsControls") == None {
+        return fail(b"combined dependency closure");
+    }
+    let remaining = std::json_edit::remove_member(&project,all,b"MemoryCallsControls")?;
+    let reduced = index(&remaining,0)?;
+    if !same(&remaining,get(&reduced,b"modules")?,get(&reduced,b"reachable")?) {
+        return fail(b"combined dependency closure");
+    }
+    copy(b"ok")
+}
+
+fn cold(doc: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let entries = array_offsets(&doc,0)?;
+    if entries.len() != 2 || !same(&doc,entries[0],entries[1]) {
+        return fail(b"changed proof reports");
+    }
+    copy(b"ok")
+}
+
 fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
     let mode = path_argument(1)?;
     if equal(&mode,b"plan") { return plan(); }
     let raw = read_argument(2,2097152)?;
     let doc = sorted_ascii(&raw)?;
+    if equal(&mode,b"replay") {
+        let facts = read_argument(3,2097152)?;
+        let project = sorted_ascii(&facts)?;
+        let rows = read_argument(4,2097152)?;
+        let cases = std::json_text::compact(&rows)?;
+        return replay(&doc,&project,&cases);
+    }
+    if equal(&mode,b"cold") { return cold(&doc); }
     if equal(&mode,b"challenge") { return challenge(&doc); }
     if equal(&mode,b"controls") { return controls(&doc); }
     if equal(&mode,b"models") { return render(&doc); }

@@ -82,7 +82,7 @@ sail="$work/instrs64.sail"
 "$py" -OB "$d/vector_verify.py" --evidence "$e" --output "$work/verify" \
   --sail "$sail" --proofs "$a/proofs" --lean-bin "$LEAN_BIN"
 "$py" -OB "$d/qualify_collected.py" --grouped --evidence "$e" --output "$work/studies"
-"$py" -OB "$d/vector_relink.py" --evidence "$e"
+"$py" -OB "$d/qualify_collected.py" --relink --evidence "$e"
 ```
 
 The first command regenerates Lean sources, checks them with Lean and

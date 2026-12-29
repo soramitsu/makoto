@@ -2,7 +2,7 @@
 import struct
 
 from integrated_float_reference import MASK
-from open_operands import check
+from execution_dimensions import check
 
 W = (1<<32)-1
 SBOX = bytes.fromhex(

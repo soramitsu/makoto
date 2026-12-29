@@ -2,6 +2,8 @@
 import argparse
 from collections import Counter
 import json
+import os
+import subprocess
 from pathlib import Path
 import re
 import struct
@@ -11,7 +13,6 @@ import dispatch_audit as audit
 import execution_dimensions as dims
 import operand_proofs as proof
 import semantics_decode as decode
-import semantics_flow as flow
 import semantics_ir as ir
 
 check,read,digest,serialized = proof.check,proof.read,proof.digest,proof.serialized
@@ -197,7 +198,7 @@ def project(folder,exits):
 
 def parents(folder,integrated):
     d,dm = dims.pinned(folder/"decode",decode.REPORT)
-    f,fm = dims.pinned(folder/"flow",flow.REPORT)
+    f,fm = dims.pinned(folder/"flow",ir.FLOW_REPORT)
     check(d["integrated"]==proof.STAGES["policy"]["report"] and f["parent"]==ir.REPORT and
           f["table"]==ir.FLOW,"mismatched parents")
     exits = read(integrated/"lookup/ExitIndex.lean",16<<20,d["parents"]["ExitIndex"]).decode()
@@ -219,21 +220,126 @@ def inputs(folder,integrated):
 def result(files,index_rows,stats,logs):
     data = {k+".lean":v.encode() for k,v in files.items()}
     data["index.json"] = serialized(index_rows)
-    report = dict(decode=decode.REPORT,flow=flow.REPORT,ir=ir.REPORT,table=ir.FLOW,
+    report = dict(decode=decode.REPORT,flow=ir.FLOW_REPORT,ir=ir.REPORT,table=ir.FLOW,
                   stats=stats,modules=290,negative=FALSE,logs=logs,
                   audited=proof.validate(files,logs),files={k:digest(v) for k,v in data.items()})
     data["report.json"] = serialized(report)
     return data
 
+REACHED_REPORT = "d5274ced48c5b8d48ee993d53de96ea3eedca73849db95003d6858895c828716"
+NAME = "SemanticsReached"
+
+
+def run_flow(a):
+    table = a.ir/"flow.bin"
+    expected = ir.record("flow",read(a.ir/"report.json",1<<20,ir.REPORT)).decode()
+    read(table,32<<20,ir.FLOW)
+    config = json.loads(ir.record("plan",args=(ir.PLAN,)))["flow"]
+    files = {k:read(HERE/(k+".lean"),1<<20).decode() for k in config["modules"]}
+    driver = read(HERE/"SemanticsCheck.lean",1<<20)
+    if a.out:
+        check(a.lean_bin,"missing --lean-bin")
+        lean = a.lean_bin.resolve()/"lean"
+        with TemporaryDirectory() as tmp:
+            env = dict(os.environ,LEAN_PATH=tmp,LEAN_NUM_THREADS="1")
+            def run(*args):
+                return subprocess.check_output([lean,"-j1","-DwarningAsError=true",*args],
+                                               cwd=tmp,env=env,text=True)
+            for k in config["modules"][:2]:
+                (Path(tmp)/(k+".lean")).write_text(files[k])
+                run("-o",k+".olean",k+".lean")
+            (Path(tmp)/"SemanticsCheck.lean").write_bytes(driver)
+            check(run("--run","SemanticsCheck.lean",table.resolve())==expected,"different flow check")
+    print("Flow accepted",expected.strip(),flush=True)
+    proof.seal(a,ir.FLOW_REPORT,files,{},dict(parent=ir.REPORT,table=ir.FLOW,output=expected),
+               config["imports"],config["controls"],{"SemanticsCheck.lean":driver})
+
+
+def component_logs(root):
+    import semantics_pending as pending
+    return {k:json.loads(read(root/k/"report.json",limit,h))["logs"]
+            for k,h,limit in (("link",REPORT,2<<20),("pending",pending.REPORT,1<<20))}
+
+
+def closure(a,components=None):
+    (base,previous,pins,_),added,_,_ = inputs(a.semantics,a.integrated)
+    old,expected,generated,_ = decode.inputs(a.packet,a.arm,a.integrated)
+    ir.record("parents",old,pins,base,generated)
+    files = old|base|added|{k:read(HERE/(k+".lean"),1<<20).decode()
+                           for k in ("SemanticsPending","SemanticsABI")}
+    return files,dict(components or {},expected=expected,previous=previous)
+
+
+def compare_reached(root,packet,arm,prior,logs):
+    components = component_logs(root)
+    components["abi"] = json.loads(read(root/"abi/report.json",2<<20,ir.ABI_REPORT))["logs"]
+    modules,expected,generated,_ = decode.inputs(packet,arm,prior)
+    base,previous,pins,_ = parents(root,prior)
+    ir.record("parents",modules,pins,base,generated)
+    source = read(HERE/(NAME+".lean"),1<<20)
+    audited = proof.validate({NAME:source.decode()},{NAME:logs[NAME]})
+    data = dict(components,expected=expected,previous=previous,identity=ir.ABI_REPORT,audited=audited)
+    return ir.record("reached",logs,data,source,args=(ir.PLAN,))
+
+
+def reject_reached(work,lean,plan):
+    source = read(HERE/(NAME+".lean"),1<<20)
+    for i,(name,_,_) in enumerate(plan["mutations"]):
+        header,body = ir.record("edit",source,args=(ir.PLAN,str(i))).split(b"\n",1)
+        (work/"Changed.lean").write_bytes(body)
+        failed = subprocess.run([lean/"lean","-j1","-s131072","Changed.lean"],cwd=work,
+            env=dict(os.environ,LEAN_PATH=str(work),LEAN_NUM_THREADS="1"),
+            stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
+        check(failed.returncode==1,"unexpected Lean exit for "+name)
+        ir.record("reject",failed.stdout.encode(),args=header.decode().split())
+        print("Rejected altered premise or behavior in",name,flush=True)
+
+
+def run_reached(a):
+    check(bool(a.lean_bin)==bool(a.out),"use --lean-bin with --out")
+    args = a.semantics,a.packet,a.arm,a.integrated
+    if a.archive:
+        raw = read(a.archive/"report.json",4<<20,REACHED_REPORT)
+        check(compare_reached(*args,json.loads(raw)["logs"])==raw,"changed joint proof report")
+        print("Matched 293 cold replay records, including 12 reached-call claims.",flush=True)
+        return
+    lean = a.lean_bin.resolve()
+    plan = json.loads(ir.record("plan",args=(ir.PLAN,)))
+    modules,_ = closure(a)
+    modules[NAME] = read(HERE/(NAME+".lean"),1<<20).decode()
+    with TemporaryDirectory() as tmp:
+        work = Path(tmp).resolve()/"proof"
+        raw = compare_reached(*args,audit.replay(modules,work,lean,a.jobs))
+        check(digest(raw)==REACHED_REPORT,"changed proof transcript")
+        proof.reject(work,lean,plan["abi"]["imports"],plan["abi"]["controls"])
+        reject_reached(work,lean,plan)
+    a.out.mkdir(parents=True,exist_ok=False)
+    (a.out/"report.json").write_bytes(raw)
+    print("Checked all 293 modules and rejected seven false claims and five changed proofs.")
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    for name in ("semantics","integrated","packet","arm","lean-bin"):
-        p.add_argument("--"+name,type=Path,required=name in ("semantics","integrated"))
+    stage = p.add_mutually_exclusive_group()
+    stage.add_argument("--flow",action="store_true")
+    stage.add_argument("--reached",action="store_true")
+    for name in ("semantics","integrated","packet","arm","lean-bin","ir"):
+        p.add_argument("--"+name,type=Path)
     mode = p.add_mutually_exclusive_group(required=True)
     mode.add_argument("--out",type=Path)
     mode.add_argument("--archive",type=Path)
     p.add_argument("--jobs",type=int,choices=range(1,6),default=3)
     a = p.parse_args()
+    if a.flow:
+        if not a.ir or any((a.packet,a.arm,a.semantics,a.integrated)):
+            p.error("--flow takes --ir and an optional --lean-bin")
+        return run_flow(a)
+    if not (a.semantics and a.integrated) or a.ir:
+        p.error("expected --semantics and --integrated")
+    if a.reached:
+        if not (a.packet and a.arm):
+            p.error("--reached requires --packet and --arm")
+        return run_reached(a)
     check(all(bool(x)==bool(a.out) for x in (a.packet,a.arm,a.lean_bin)),
           "use --packet, --arm and --lean-bin with --out only")
     (parent,logs0,pins,_),files,index_rows,stats = inputs(a.semantics,a.integrated)

@@ -186,7 +186,7 @@ continues to reject the extra primitives.
   sh compiler_views/test.sh
   "$py" -OB compiler_execution.py --controls --packet "$MAKOTO_PRIOR" --tests "$MAKOTO_READS"
   sh pending_faults/test.sh
-  "$py" -OB dispatch_pending.py --controls --packet "$MAKOTO_PRIOR" \
+  "$py" -OB dispatch_audit.py --reset-faults --controls --packet "$MAKOTO_PRIOR" \
     --reference "$MAKOTO_REFERENCE" --archive "$MAKOTO_PENDING"
   sh reader_checks/test.sh
   "$py" -OB decode_bodies.py --primitive-controls

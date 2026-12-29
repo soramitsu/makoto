@@ -31,14 +31,25 @@ jq '((keys + ["arm","base","work","s1"]) | map({key:.,value:("/job dir/"+.)})
 for stage in retry operands inner effects integrated concrete closure semantics; do
     jq --argjson jobs "$(jq ".[\"$stage\"].jobs" "$plan")" \
         '. + {jobs:$jobs,records:"/job dir/records"}' paths > parallel
-    "$checker" parents "$stage" "$plan" >> trace
+    "$checker" parents "$stage" "$plan" > trace
     for bindings in paths parallel; do
         "$checker" schedule "$stage" "$plan" "$here/$stage.json" "$bindings" >> trace
     done
+    # Check each stage independently so a recipe edit can be reviewed in isolation.
+    case "$stage" in
+        retry) matches trace 06fc352704f0c7ee52137c20342d602a7b492a3cffae62880409307d8ebfa13a ;;
+        operands) matches trace 76a8634dbd315c32652f2238045e0478aafdad73c80f3c3e2652e3b84e581c28 ;;
+        inner) matches trace 58ee8663a1bd1e7d7bbfd87d037f21a70103150be14d4054fb2207573b5087b8 ;;
+        effects) matches trace ab91c39dc96834331d7cd417e28c5dfd24555a747c809c2ebc247f4a93b35787 ;;
+        integrated) matches trace 6577fd1e1ae5fef75f0d8da2623201689d0ac31c586b3f9bd8800244b3e8800d ;;
+        concrete) matches trace 48c366f7f624fec173bd4076a7a7ce8c8903b2632d0410e2f920491205ad7a17 ;;
+        closure) matches trace 88aa367647c36252717865bd3ea73ca34665c39ff94dd0136fba7f690a2ff5c4 ;;
+        semantics) matches trace 31a400e0489cc7a1303eee38e1ddac8d1a03fd389cfb25e94038121b440024e0 ;;
+        *) exit 1 ;;
+    esac
     jq '.[0] |= .[1:]' "$here/$stage.json" > short
     refuse schedule "$stage" "$plan" short paths
 done
-matches trace 57f6b4b050200039804d4cd3393a5e793684fe3f9630f9dfebd132dd74111e2f
 jq '.jobs=3' paths > excess
 refuse schedule retry "$plan" "$here/retry.json" excess
 refuse parents unknown "$plan"

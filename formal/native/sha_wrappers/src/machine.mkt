@@ -15,7 +15,8 @@ use std::little_endian::load_uint;
 // Segment 0 is immutable text. 1 is the stack with empty SP at 4096,
 // 2..5 are the context, result and two descriptors. 6 is the guard
 // address, 7 the process guard value, 8 saved registers, 9 invalid LR,
-// 10 an excluded length and 11 an opaque input pointer.
+// 10 an excluded length, 11..12 the opaque input and its end, and
+// 13..14 positive and negative private/result distances.
 #[derive(Copy)]
 struct Address { region: usize, off: u64 }
 
@@ -185,21 +186,6 @@ fn init(s: &mut Cpu, region: usize, off: usize, bits: &[u32]) -> Option<()> {
 
 // A raw store and a writable loan are different observations. The latter
 // has one entry for the entire call, regardless of how it is simulated.
-struct Observation {
-    pc: u64,
-    instructions: [usize;1200],
-    steps: usize,
-    events: [[u64;6];256],
-    count: usize,
-    saved: bool,
-    loaded: bool,
-    slot: usize,
-    save: u64,
-    check: u64,
-    guarded: bool,
-    overlap: bool,
-}
-
 fn record(s: &Cpu, log: &mut Observation, kind: u64, a: Address, width: usize) -> Option<()> {
     if log.count >= 256 || s.sp > 4096 || (a.region != 1 && a.region != 3) { return None; }
     let pos = position(&s,a,width)?;
@@ -571,6 +557,8 @@ struct Final {
     valid: bool,
     length: usize,
     compressions: usize,
+    marker: usize,
+    checking: bool,
 }
 
 fn length(width: usize, tag: usize) -> Option<usize> {
@@ -678,10 +666,828 @@ fn compressor(s: &mut Cpu, f: &mut Final, width: usize, state: Address, input: A
         let pos = start+8*i;
         if pos > 40952 || identity(&s.cells[pos..pos+8])? != initial+(i as u32) { return None; }
     }
+    f.checking = true;
+    if f.compressions == 0 { f.marker = marker(&s,data,width)?; }
     block(&s,data,width,&f)?;
+    f.checking = false;
     let id = if f.compressions == 0 { 2000u32 } else { 2100u32 };
     labels(&mut s,1,state.off as usize,width/2,id)?;
     if f.compressions > 1 { return None; }
     f.compressions = f.compressions+1;
     Some(())
+}
+
+fn final_call(s: &mut Cpu, view: &Image, e: &Entry, f: &mut Final, log: &mut Observation, target: u64) -> Option<()> {
+    if s.sp%16 != 0 { return None; }
+    let p = address(&s.regs[0])?;
+    if target == view.bzero {
+        let n = value(&s,1)? as usize;
+        if n > 4096 || p.region != 1 { return None; }
+        record(&s,&mut log,0,p,n)?;
+        let pos = position(&s,p,n)?;
+        if pos > 40960 || n*8 > 40960-pos { return None; }
+        for i in pos..pos+n*8 { s.cells[i] = 1; }
+    } else {
+        if target != e.compressor { return None; }
+        let input = address(&s.regs[1])?;
+        record(&s,&mut log,1,p,e.width/2)?;
+        if e.zero_only {
+            // A changed span must reach the separate memory-domain
+            // checker. Observe calls without assuming correct padding.
+            let start = position(&s,p,e.width/2)?;
+            let data = position(&s,input,e.width)?;
+            if e.width > 128 || start > 40960 || data > 40960 ||
+               p.region != 1 || input.region != 1 || f.compressions >= 2 ||
+               (start+e.width*4 > data && data+e.width*8 > start) { return None; }
+            for i in 0usize..e.width*8 {
+                if i >= 1024 || data > 40960 || data+i >= 40960 || s.cells[data+i] == 0 { return None; }
+            }
+            let id = if f.compressions == 0 { 2000u32 } else { 2100u32 };
+            labels(&mut s,1,p.off as usize,e.width/2,id)?;
+            if f.compressions >= 2 { return None; }
+            f.compressions = f.compressions+1;
+        } else { compressor(&mut s,&mut f,e.width,p,input)?; }
+    }
+    clobber(&mut s)
+}
+
+fn final_output(s: &Cpu, e: &Entry, f: &Final) -> Option<()> {
+    let two = two_blocks(e.width,f.residue);
+    let required = if two { 2usize } else { 1usize };
+    if f.valid {
+        if f.compressions != required || (e.width == 128 && value(&s,0)? != 1) { return None; }
+    } else if f.compressions != 0 || value(&s,0)? != 0 { return None; }
+    let word = if e.width == 64 { 4usize } else { 8usize };
+    let source = if two { 2100u32 } else { 2000u32 };
+    for i in 0usize..f.length {
+        if i >= 64 || word < 1 || word > 8 || source > 2100 { return None; }
+        let pos = 34816+8*i;
+        let id = identity(&s.cells[pos..pos+8])?;
+        let lane = i%word;
+        if lane > i || lane >= word { return None; }
+        let j = (i-lane)+(word-1-lane);
+        if j >= 64 { return None; }
+        let expected = if f.valid { source+(j as u32) } else { 1400+(i as u32) };
+        if id != expected { return None; }
+    }
+    Some(())
+}
+
+fn instruction(s: &mut Cpu, image: &[u8], view: &Image, log: &mut Observation, i: usize, w: u32) -> Option<usize> {
+    if i >= 12000 { return None; }
+    if (w>>26) == 5 || (w&0xff000010) == 0x54000000 || (w&0x7e000000) == 0x34000000 {
+        return jump(&s,i,w);
+    }
+    if (w&0x3a000000) == 0x28000000 { pair(&mut s,&image,&view,&mut log,w)?; }
+    else if (w&0x3b000000) == 0x39000000 || (w&0x3b000000) == 0x38000000 {
+        single(&mut s,&image,&view,&mut log,w)?;
+    } else if (w&0x0e000000) == 0x0e000000 || (w&0xfffffc00) == 0x4d40cc00 ||
+              (w&0xfffffc00) == 0x4ddfcc00 || (w&0xffe0ffe0) == 0x2a2003e0 ||
+              (w&0xffe0fc00) == 0x9ac02400 {
+        vector(&mut s,&image,&view,w)?;
+    } else { integer(&mut s,log.pc,w)?; }
+    Some(i+1)
+}
+
+fn run_final(image: &[u8], view: &Image, code: &[u8], e: &Entry, f: &mut Final, log: &mut Observation)
+    -> Option<()>
+{
+    let mut s = Cpu {
+        regs: [[0u32;128];64], cells: [0u32;40960], sizes: [0usize;6],
+        sp: 4096, z: 0, c: 0, calls: 0, fixture: false,
+    };
+    setup(&mut s)?;
+    prepare_final(&mut s,e.width,&f)?;
+    let mut i = 0usize;
+    for k in 0usize..1200 {
+        if i >= code.len()/4 || i >= 1200 || k >= 1200 || e.pc > u64::MAX-4800 { return None; }
+        log.pc = e.pc+4*(i as u64);
+        log.instructions[k] = i;
+        log.steps = k+1;
+        let w = load32(&code,4*i);
+        if w == 0xd65f03c0 {
+            if log.guarded && (!log.saved || !log.loaded) { return None; }
+            restored(&s)?;
+            if e.zero_only { return Some(()); }
+            f.checking = true;
+            final_output(&s,&e,&f)?;
+            f.checking = false;
+            if f.valid { log.observed = class_id(&s,e.width,f.marker)?; }
+            return Some(());
+        }
+        if (w>>26) == 37 {
+            let addr = relative(log.pc,(w&0x3ffffff) as u64,26,2)?;
+            final_call(&mut s,&view,&e,&mut f,&mut log,addr)?;
+            i = i+1;
+        } else { i = instruction(&mut s,&image,&view,&mut log,i,w)?; }
+    }
+    None
+}
+
+pub fn final_case(image: &[u8], view: &Image, code: &[u8], e: &Entry, tag: usize,
+                  residue: usize, valid: bool, guard: &Guard) -> Option<Observation> {
+    if e.pc%4 != 0 || code.len() == 0 || code.len()%4 != 0 || code.len() > 4800 ||
+       residue >= e.width || (!valid && e.width != 128) { return None; }
+    let n = length(e.width,tag)?;
+    let mut f = Final { tag: tag, residue: residue, valid: valid, length: n, compressions: 0, marker: 128, checking: false };
+    let mut log = Observation {
+        pc: e.pc, instructions: [0usize;1200], steps: 0, events: [[0u64;6];256],
+        count: 0, saved: false, loaded: false, slot: guard.slot, save: guard.save,
+        check: guard.check, guarded: guard.enabled, overlap: false, compressed: 0, observed: 0,
+    };
+    let done = run_final(&image,&view,&code,&e,&mut f,&mut log);
+    match done {
+        None => {
+            if !log.overlap {
+                if f.checking {
+                    eprint_bytes(b"native SHA finalizer differs from Core padding, compression calls or digest\n");
+                    return None;
+                }
+                let pc = std::decimal::digits(log.pc)?;
+                eprint_bytes(b"finalizer stopped at ");
+                eprint_bytes(&pc);
+                eprint_bytes(b"\n");
+                return None;
+            }
+        },
+        Some(_) => (),
+    }
+    log.compressed = f.compressions;
+    if log.steps == 0 || log.steps > 1200 || log.count > 256 { return None; }
+    Some(log)
+}
+
+// The first concrete 0x80 after the arbitrary message prefix uniquely
+// identifies the residue. The four output lengths distinguish the tags.
+// Obtain both from the execution before numbering its effect class.
+fn marker(s: &Cpu, pos: usize, width: usize) -> Option<usize> {
+    for i in 0usize..width {
+        if pos > 40960 || i >= 128 { return None; }
+        let p = pos+8*i;
+        if p > 40952 { return None; }
+        match concrete(&s.cells[p..p+8]) {
+            Some(n) => { if n != 128 { return None; } return Some(i); },
+            None => (),
+        }
+    }
+    None
+}
+
+fn class_id(s: &Cpu, width: usize, residue: usize) -> Option<usize> {
+    let mut n = 0usize;
+    for i in 0usize..64 {
+        if i >= 64 { return None; }
+        let pos = 34816+8*i;
+        if s.cells[pos] == 0 { break; }
+        n = i+1;
+    }
+    if residue >= width || width > 128 { return None; }
+    if width == 64 && n == 32 { return Some(residue); }
+    if width != 128 { return None; }
+    if n == 48 { return Some(residue); }
+    if n == 64 { return Some(128+residue); }
+    if n == 28 { return Some(256+residue); }
+    if n == 32 { return Some(384+residue); }
+    None
+}
+
+// Closed test fixtures. Roles 0..3 are the small compressor, digest,
+// digest224 and finalizer, 4 is the schema hash, 5..7 are the wide
+// compressor, digest and finalizer. Only these eight entries are legal.
+fn loan(s: &Cpu, view: &Image, p: Address, n: usize, writable: bool) -> Option<()> {
+    if n > 65535 { return None; }
+    if p.region == 1 {
+        if n != 0 {
+            let pos = position(&s,p,n)?;
+            if pos > 32768 { return None; }
+        }
+    } else if p.region == 0 && !writable {
+        let pos = index(&view,p.off,n)?;
+        if pos < view.pos { return None; }
+    } else { return None; }
+    Some(())
+}
+
+struct Slice { data: Address, size: usize }
+
+fn descriptor(s: &mut Cpu, image: &[u8], view: &Image, p: Address, writable: bool) -> Option<Slice> uses io {
+    if p.region == 1 && (p.off < s.sp as u64 || p.off > 4080) {
+        eprint_bytes(b"stack bounds\n");
+        return None;
+    }
+    loan(&s,&view,p,16,false)?;
+    let v = read(&mut s,&image,&view,p,8)?;
+    let end = offset(p,8)?;
+    let len = read(&mut s,&image,&view,end,8)?;
+    let data = address(&v)?;
+    let n = concrete(&len)?;
+    if n > 65535 { return None; }
+    loan(&s,&view,data,n as usize,writable)?;
+    Some(Slice { data: data, size: n as usize })
+}
+
+fn separate(a: u64, n: usize, b: u64, m: usize) -> bool {
+    if n == 0 || m == 0 { return true; }
+    if a <= b { return (n as u64) <= b-a; }
+    (m as u64) <= a-b
+}
+
+fn inspect(s: &mut Cpu, image: &[u8], view: &Image, target: u64, pc: u64, role: usize) -> Option<Invocation> uses io {
+    if role >= 8 { return None; }
+    let mut c = Invocation {
+        pc: pc, target: target, role: role, sp: s.sp, tag: 0,
+        input_desc: 0, input: 0, size: 0, output_desc: 0, output: 0, capacity: 0, input_text: false,
+    };
+    let wide = role >= 5;
+    let compress = role == 0 || role == 5;
+    let finalizer = role == 3 || role == 7;
+    if compress || finalizer {
+        let p = address(&s.regs[if compress { 1usize } else { 0usize }])?;
+        if compress { c.size = if wide { 128usize } else { 64usize }; }
+        else { c.size = if wide { 216usize } else { 104usize }; }
+        loan(&s,&view,p,c.size,false)?;
+        c.input = p.off;
+        c.input_text = p.region == 0;
+        if role == 7 {
+            let v = read(&mut s,&image,&view,p,4)?;
+            let tag = concrete(&v)?;
+            if tag > 3 { return None; }
+            c.tag = tag as usize;
+        }
+    } else {
+        let desc = address(&s.regs[if wide { 1usize } else { 0usize }])?;
+        if desc.region != 1 { return None; }
+        let data = descriptor(&mut s,&image,&view,desc,false)?;
+        c.input_desc = desc.off;
+        c.size = data.size;
+        c.input = data.data.off;
+        c.input_text = data.data.region == 0;
+        if wide { c.tag = value(&s,0)? as usize; }
+    }
+    if c.tag >= 4 {
+        eprint_bytes(b"invalid SHA tag\n");
+        return None;
+    }
+    if role == 4 { return Some(c); }
+    if wide && !compress {
+        let desc = address(&s.regs[if finalizer { 1usize } else { 2usize }])?;
+        if desc.region != 1 { return None; }
+        let data = descriptor(&mut s,&image,&view,desc,true)?;
+        c.output_desc = desc.off;
+        c.capacity = data.size;
+        c.output = data.data.off;
+        if !separate(c.output,c.capacity,c.output_desc,16) {
+            eprint_bytes(b"overlapping SHA test loans\n");
+            return None;
+        }
+    } else {
+        let p = address(&s.regs[if compress { 0usize } else { 8usize }])?;
+        c.capacity = if role == 2 { 28usize } else if role == 5 { 64usize } else { 32usize };
+        loan(&s,&view,p,c.capacity,true)?;
+        c.output = p.off;
+    }
+    if (!c.input_text && !separate(c.output,c.capacity,c.input,c.size)) ||
+       (!compress && !finalizer && !separate(c.output,c.capacity,c.input_desc,16)) {
+        eprint_bytes(b"overlapping SHA test loans\n");
+        return None;
+    }
+    Some(c)
+}
+
+fn fixture_call(s: &mut Cpu, f: &mut Fixture, log: &mut Observation, c: Invocation) -> Option<()> uses alloc {
+    if s.calls >= 12000 || c.capacity > 65535 || c.role >= 8 { return None; }
+    let room = vec_try_reserve(&mut f.calls,1);
+    if !room { return None; }
+    vec_push(&mut f.calls,c);
+    if log.guarded && c.role != 4 {
+        record(&s,&mut log,1,Address { region: 1, off: c.output },c.capacity)?;
+    }
+    let wide_result = c.role == 6 || c.role == 7;
+    let mut good = c.role != 4;
+    if wide_result { good = c.capacity == length(128,c.tag)?; }
+    let id = 1000000u32+64*(s.calls as u32);
+    if good {
+        if c.capacity > 64 || c.output > 4096 { return None; }
+        labels(&mut s,1,c.output as usize,c.capacity,id)?;
+        for i in 0usize..c.capacity {
+            if i >= 64 || c.output > 4096 { return None; }
+            let room = vec_try_reserve(&mut f.writes,1);
+            if !room { return None; }
+            vec_push(&mut f.writes,[s.sp as u64,c.output+(i as u64),1]);
+        }
+    }
+    clobber(&mut s)?;
+    if c.role == 0 || c.role == 5 { s.regs[0] = constant(0); }
+    if wide_result { s.regs[0] = constant(if good { 1u128 } else { 0u128 }); }
+    if c.role == 4 {
+        s.regs[0] = symbol(id,64)?;
+        s.regs[1] = symbol(id+1,64)?;
+    }
+    Some(())
+}
+
+// Save the pre-index base and index, then gather the one or two stores
+// made by this instruction. Callee results are handled by fixture_call.
+fn before_store(s: &Cpu, log: &Observation, w: u32) -> Option<[u64;3]> {
+    let mut row = [0u64;3];
+    if !log.guarded || !log.saved || log.loaded || (w&0x400000) != 0 { return Some(row); }
+    let k = w&0x3b000000;
+    if (w&0x3a000000) != 0x28000000 && k != 0x39000000 && k != 0x38000000 { return Some(row); }
+    let p = base(&s,((w>>5)&31) as usize)?;
+    if p.region != 1 { return None; }
+    row[0] = 1;
+    row[1] = p.off;
+    if (w&0x3b200000) == 0x38200000 { row[2] = value(&s,((w>>16)&31) as usize)?; }
+    Some(row)
+}
+
+fn gather(f: &mut Fixture, log: &Observation, before: &[u64;3]) -> Option<()> uses alloc {
+    if log.count > 2 || (log.guarded && ((before[0] != 0) != (log.count > 0))) { return None; }
+    let mut step = [log.pc,before[1],before[2],0,0,0,0];
+    for j in 0usize..log.count {
+        if j >= 2 { return None; }
+        let r = log.events[j];
+        if r[2] != 1 || r[4] == 0 || r[4] > 16 { return None; }
+        let room = vec_try_reserve(&mut f.writes,1);
+        if !room { return None; }
+        vec_push(&mut f.writes,[r[5],r[3],r[4]]);
+        step[3+2*j] = r[3];
+        step[4+2*j] = r[4];
+    }
+    if before[0] != 0 {
+        let room = vec_try_reserve(&mut f.stores,1);
+        if !room { return None; }
+        vec_push(&mut f.stores,step);
+    }
+    Some(())
+}
+
+fn execute_fixture(image: &[u8], view: &Image, code: &[u8], caller: &Caller,
+                   f: &mut Fixture, log: &mut Observation) -> Option<()> uses alloc,io {
+    let mut s = Cpu {
+        regs: [[0u32;128];64], cells: [0u32;40960], sizes: [0usize;6],
+        sp: 4096, z: 0, c: 0, calls: 0, fixture: true,
+    };
+    setup(&mut s)?;
+    let mut i = 0usize;
+    for k in 0usize..12000 {
+        if i >= code.len()/4 || i >= 512 || k >= 12000 || caller.pc > u64::MAX-4096 { return None; }
+        log.pc = caller.pc+4*(i as u64);
+        log.count = 0;
+        f.seen[i] = 1;
+        f.steps = k+1;
+        let w = load32(&code,4*i);
+        if w == 0xd65f03c0 {
+            if log.guarded && (!log.saved || !log.loaded) { return None; }
+            restored(&s)?;
+            f.unit = value(&s,0)?;
+            return Some(());
+        }
+        if (w>>26) == 37 {
+            if log.guarded && (s.sp > 4096 || !log.saved || log.loaded || 4096-s.sp != caller.depth) { return None; }
+            let dst = relative(log.pc,(w&0x3ffffff) as u64,26,2)?;
+            let mut role = 8usize;
+            for r in 0usize..8 {
+                if r >= 8 { return None; }
+                if caller.targets[r] == dst {
+                    if role != 8 || dst == u64::MAX { return None; }
+                    role = r;
+                }
+            }
+            let c = inspect(&mut s,&image,&view,dst,log.pc,role)?;
+            fixture_call(&mut s,&mut f,&mut log,c)?;
+            i = i+1;
+        } else {
+            let before = before_store(&s,&log,w)?;
+            i = instruction(&mut s,&image,&view,&mut log,i,w)?;
+            gather(&mut f,&log,&before)?;
+        }
+    }
+    None
+}
+
+fn try_fixture(image: &[u8], view: &Image, code: &[u8], caller: &Caller, stopped: &mut usize) -> Option<Fixture> uses alloc,io {
+    if code.len() == 0 { return None; }
+    if caller.pc%4 != 0 || code.len()%4 != 0 || code.len() > 2048 { return None; }
+    let mut f = Fixture { unit: 0, steps: 0, seen: [0u8;512], calls: vec_new(), writes: vec_new(),
+                          stores: vec_new(), overlap: false };
+    let mut log = Observation {
+        pc: caller.pc, instructions: [0usize;1200], steps: 0, events: [[0u64;6];256],
+        count: 0, saved: false, loaded: false, slot: caller.guard.slot, save: caller.guard.save,
+        check: caller.guard.check, guarded: caller.guard.enabled, overlap: false, compressed: 0, observed: 0,
+    };
+    let done = execute_fixture(&image,&view,&code,&caller,&mut f,&mut log);
+    match done {
+        None => {
+            if !log.overlap || log.count != 1 || log.events[0][1] != 1 {
+                if log.pc >= caller.pc { stopped = ((log.pc-caller.pc)/4) as usize; }
+                return None;
+            }
+            f.overlap = true;
+        },
+        Some(_) => (),
+    }
+    if f.steps == 0 || f.steps > 12000 { return None; }
+    Some(f)
+}
+
+pub fn fixture_run(image: &[u8], view: &Image, code: &[u8], caller: &Caller) -> Result<Fixture,usize> {
+    let mut stopped = 0usize;
+    let attempt = try_fixture(&image,&view,&code,&caller,&mut stopped);
+    match attempt {
+        Some(f) => {
+            if f.steps == 0 || f.steps > 12000 { return Err(0); }
+            return Ok(f);
+        },
+        None => {
+            if stopped >= 512 { return Err(0); }
+            return Err(stopped);
+        },
+    }
+}
+
+// Digest clients keep the input pointer opaque: the loop is the only
+// allowed reader. Its countdown, indexed store and compressor arguments
+// are checked before the induction summary is applied.
+fn digest_length(e: &Digest) -> Option<usize> {
+    if e.role == 6 { return length(128,e.tag); }
+    if e.tag != 0 || !e.good { return None; }
+    if e.role == 1 { return Some(32); }
+    if e.role == 2 { return Some(28); }
+    if e.role == 4 { return Some(16); }
+    None
+}
+
+fn count_bits(e: &Digest, total: bool) -> Option<[u32;128]> {
+    let domain = e.role == 4 && total;
+    if e.empty { return Some(constant(if domain { 20u128 } else { 0u128 })); }
+    symbol(if domain { 2010u32 } else { 2000u32 },64)
+}
+
+fn prepare_digest(s: &mut Cpu, e: &Digest, n: usize) -> Option<()> {
+    if n == 0 || n > 64 { return None; }
+    s.sizes[3] = n;
+    labels(&mut s,3,0,n,2100)?;
+    if !e.good { s.sizes[3] = 0; }
+    s.sizes[4] = 16;
+    let source = pointer(11,0)?;
+    let count = count_bits(&e,false)?;
+    init(&mut s,4,0,&source[0..64])?;
+    init(&mut s,4,8,&count[0..64])?;
+    let output = pointer(3,0)?;
+    if e.role == 6 {
+        let capacity = if e.good { constant(n as u128) } else { pointer(10,n as u64)? };
+        s.sizes[5] = 16;
+        init(&mut s,5,0,&output[0..64])?;
+        init(&mut s,5,8,&capacity[0..64])?;
+        s.regs[0] = constant(e.tag as u128);
+        s.regs[1] = pointer(4,0)?;
+        s.regs[2] = pointer(5,0)?;
+    } else {
+        s.regs[0] = pointer(4,0)?;
+        s.regs[8] = output;
+    }
+    Some(())
+}
+
+fn check_region(s: &Cpu, a: Address, source: &[u8], id: u32) -> Option<()> {
+    let pos = position(&s,a,source.len())?;
+    if pos > 40960 || source.len() > 256 || id > 10000 { return None; }
+    for i in 0usize..source.len() {
+        if i >= 256 || i >= source.len() || pos > 40960 || id > 10000 { return None; }
+        let bits = if id == 0 { constant(source[i] as u128) } else { symbol(id+(i as u32),8)? };
+        let k = pos+8*i;
+        if k > 40952 || !equal_bits(&s.cells[k..k+8],&bits[0..8]) { return None; }
+    }
+    Some(())
+}
+
+fn setup_word(s: &mut Cpu, w: u32) -> Option<()> {
+    let op = w&0xffc00000;
+    if (w&31) == 31 { return None; }
+    if op != 0x91000000 && op != 0xd1000000 && (w&0xffe0ffe0) != 0xaa0003e0 &&
+       (w&0xffe00000) != 0x52800000 && (w&0xffe00000) != 0xd2800000 { return None; }
+    integer(&mut s,0,w)
+}
+
+fn argument(s: &Cpu, w: u32, d: u32) -> Option<Address> {
+    let op = w&0xffc00000;
+    let n = ((w>>5)&31) as usize;
+    if (op != 0x91000000 && op != 0xd1000000) || (n != 29 && n != 31) || (w&31) != d { return None; }
+    let k = ((w>>10)&4095) as i64;
+    offset(base(&s,n)?,if op == 0x91000000 { k } else { -k })
+}
+
+fn frame_argument(e: &Digest, w: u32) -> Option<u64> {
+    let depth = if ((w>>5)&31) == 31 { e.depth } else { e.frame };
+    if depth > 4096 { return None; }
+    let k = ((w>>10)&4095) as u64;
+    let at = (4096-depth) as u64;
+    if k > 4095 || at > 4096 { return None; }
+    if (w&0x40000000) == 0 { return Some(at+k); }
+    if k > at { return None; }
+    Some(at-k)
+}
+
+// Check the mask and both frame-relative operands independently of the
+// symbolic registers. A nonempty input borrows the complete state/block.
+fn stream_ranges(s: &Cpu, t: &mut DigestTrace, e: &Digest, code: &[u8], body: usize,
+                 state: Address, block: Address, width: usize) -> Option<()> {
+    if !t.log.guarded { return Some(()); }
+    if !t.log.saved || t.log.loaded || s.sp > 4096 || 4096-s.sp != e.depth || !t.masked ||
+       body > 244 || body+12 > code.len()/4 || e.pc > u64::MAX-1024 { return None; }
+    let a = frame_argument(&e,load32(&code,4*(body+7)))?;
+    let b = frame_argument(&e,load32(&code,4*(body+8)))?;
+    if state.off != a || block.off != b { return None; }
+    let call = e.pc+4*((body+9) as u64);
+    let store = e.pc+4*((body+3) as u64);
+    let mask = e.pc+4*((body+1) as u64);
+    t.mask = [mask,load32(&code,4*(body+1)) as u64,store,load32(&code,4*(body+3)) as u64,b];
+    if !e.empty {
+        t.log.pc = call;
+        record(&s,&mut t.log,4,state,width/2)?;
+        t.log.pc = store;
+        record(&s,&mut t.log,3,block,width)?;
+    }
+    Some(())
+}
+
+fn stream(s: &mut Cpu, t: &mut DigestTrace, e: &Digest, source: &[u8],
+          code: &[u8], pc: usize, w: u32) -> Option<usize> uses io {
+    if pc >= 256 || code.len() > 1024 || e.pc > u64::MAX-1024 { return None; }
+    let width = if e.role == 6 { 128usize } else { 64usize };
+    let count = count_bits(&e,false)?;
+    if !equal_bits(&s.regs[(w&31) as usize],&count) { return None; }
+    let stop = relative(pc as u64,((w>>5)&0x7ffff) as u64,19,0)? as usize;
+    if stop >= code.len()/4 || stop <= pc || stop >= 256 { return None; }
+    let saved = s.regs;
+    let mut h = 0usize;
+    if pc+1 > stop { return None; }
+    for j in pc+1..stop {
+        if j >= code.len()/4 || j >= 256 { return None; }
+        let word = load32(&code,4*j);
+        if word>>26 == 5 {
+            if word != 0x14000003 { return None; }
+            h = j+1;
+            break;
+        }
+        setup_word(&mut s,word)?;
+    }
+    if h == 0 || h > 244 || h+12 > code.len()/4 { return None; }
+    let dec = load32(&code,4*h);
+    let counter = (dec&31) as usize;
+    let mask = if width == 128 { 0x92401909u32 } else { 0x92401509u32 };
+    let masked = load32(&code,4*(h+2)) == mask;
+    t.masked = masked;
+    let body = if masked { h+1 } else { h };
+    if body > 244 || stop != body+12 || body+12 > code.len()/4 || counter < 19 || counter > 28 ||
+       dec != (0xf1000400 | ((counter as u32)<<5) | (counter as u32)) ||
+       !equal_bits(&s.regs[counter],&count) ||
+       load32(&code,4*(h+1)) != (if masked { 0x54000180u32 } else { 0x54000160u32 }) { return None; }
+    let read_byte = load32(&code,4*(body+2));
+    let write_byte = load32(&code,4*(body+3));
+    let byte = if masked { 10u32 } else { 9u32 };
+    let idx = if masked { 9u32 } else { 8u32 };
+    if (read_byte&0xfffffc1f) != (0x38401400|byte) || (write_byte&0xffe0fc1f) != (0x38206800|byte) ||
+       ((write_byte>>16)&31) != idx { return None; }
+    let src = ((read_byte>>5)&31) as usize;
+    let dst = ((write_byte>>5)&31) as usize;
+    if src < 19 || src > 28 || dst < 19 || dst > 28 || src == counter || dst == counter || src == dst { return None; }
+    let input = address(&s.regs[src])?;
+    if input.region != 11 || input.off != 0 { return None; }
+    let initial = if e.role == 4 { 20u64 } else { 0u64 };
+    if value(&s,8)? != initial || load32(&code,4*(body+4)) != 0x91000508 ||
+       load32(&code,4*(body+5)) != (0xf100011f|((width as u32)<<10)) ||
+       load32(&code,4*(body+6)) != (if masked { 0x54ffff21u32 } else { 0x54ffff41u32 }) {
+        eprint_bytes(b"incorrect block fill or compression threshold\n");
+        return None;
+    }
+    let state = argument(&s,load32(&code,4*(body+7)),0)?;
+    let block = argument(&s,load32(&code,4*(body+8)),1)?;
+    let bl = load32(&code,4*(body+9));
+    let pc_call = e.pc+4*((body+9) as u64);
+    let dest = address(&s.regs[dst])?;
+    if (bl>>26) != 37 || relative(pc_call,(bl&0x3ffffff) as u64,26,2)? != e.compressor ||
+       block.region != dest.region || block.off != dest.off {
+        eprint_bytes(b"compressor or block argument mismatch\n");
+        return None;
+    }
+    if load32(&code,4*(body+10)) != 0xd2800008 ||
+       load32(&code,4*(body+11)) != (if masked { 0x17fffff4u32 } else { 0x17fffff5u32 }) { return None; }
+    if state.region != 1 || block.region != 1 || !separate(state.off,width/2,block.off,width) ||
+       width > 128 || source.len() != width+width/2 { return None; }
+    check_region(&s,state,&source[0..width/2],0)?;
+    check_region(&s,block,&source[width/2..source.len()],0)?;
+    stream_ranges(&s,&mut t,&e,&code,body,state,block,width)?;
+    if e.empty { s.regs = saved; }
+    else {
+        labels(&mut s,1,state.off as usize,width/2,2200)?;
+        labels(&mut s,1,block.off as usize,width,2300)?;
+        clobber(&mut s)?;
+        s.regs[src] = pointer(12,0)?;
+        s.regs[counter] = constant(0);
+        if pc+1 > stop { return None; }
+        for j in pc+1..stop {
+            if j >= 256 { return None; }
+            t.seen[j] = true;
+        }
+    }
+    Some(stop)
+}
+
+// SHA-224's result copy compares address distances. The two legal
+// placements are disjoint. The only observation permitted of their
+// opaque positive distance is the unsigned comparison with 27.
+fn digest_special(s: &mut Cpu, e: &Digest, w: u32) -> Option<bool> {
+    let d = (w&31) as usize;
+    let n = ((w>>5)&31) as usize;
+    let m = ((w>>16)&31) as usize;
+    if d >= 32 || n >= 32 || m >= 32 { return None; }
+    let op = w&0xffe0fc00;
+    let cond = (w>>12)&15;
+    if op == 0xcb000000 || op == 0xeb000000 {
+        let a = address(&s.regs[n])?;
+        let b = address(&s.regs[m])?;
+        if a.region == 0 || b.region == 0 { return Some(false); }
+        let flags = op == 0xeb000000;
+        if a.region == b.region {
+            if flags {
+                s.z = if a.off == b.off { 2u8 } else { 1u8 };
+                s.c = if a.off >= b.off { 2u8 } else { 1u8 };
+            }
+            if d != 31 { s.regs[d] = constant((a.off -% b.off) as u128); }
+        } else {
+            if e.role != 2 || (a.region != 3 && b.region != 3) || (a.region != 1 && b.region != 1) { return None; }
+            let positive = (a.region == 3) == e.above;
+            if flags { s.z = 1; s.c = if positive { 2u8 } else { 1u8 }; }
+            if d != 31 { s.regs[d] = pointer(if positive { 13usize } else { 14usize },0)?; }
+        }
+    } else if (w&0xffe00c00) == 0x9a800000 {
+        let r = if condition(&s,cond)? { n } else { m };
+        if d == 31 || r >= 32 || s.regs[r][0] == 0 { return None; }
+        s.regs[d] = s.regs[r];
+    } else if (w&0xffff0fe0) == 0x1a9f07e0 {
+        if d == 31 { return None; }
+        let flag = condition(&s,cond)?;
+        s.regs[d] = constant(if flag { 0u128 } else { 1u128 });
+    } else if (w&0xfffffc1f) == 0xf1006c1f && e.role == 2 {
+        let p = address(&s.regs[n])?;
+        if p.region != 13 { return Some(false); }
+        s.c = 2;
+        s.z = 1;
+    } else if e.role == 4 && !e.empty && (w&0xffc00000) == 0x91000000 {
+        let len = count_bits(&e,false)?;
+        if !equal_bits(&s.regs[n],&len) { return Some(false); }
+        if ((w>>10)&4095) != 20 || d == 31 { return None; }
+        s.regs[d] = count_bits(&e,true)?;
+    } else { return Some(false); }
+    Some(true)
+}
+
+fn digest_call(s: &mut Cpu, t: &mut DigestTrace, e: &Digest, source: &[u8], image: &[u8],
+               view: &Image) -> Option<()> {
+    let wide = e.role == 6;
+    let width = if wide { 128usize } else { 64usize };
+    let skip = if wide { 8i64 } else { 0i64 };
+    let n = t.length;
+    if n > 64 || width > 128 || source.len() != width+width/2 { return None; }
+    let context = address(&s.regs[0])?;
+    if context.region != 1 { return None; }
+    let p = offset(context,skip)?;
+    let b = offset(p,(width/2) as i64)?;
+    let end = offset(b,width as i64)?;
+    check_region(&s,p,&source[0..width/2],if e.empty { 0u32 } else { 2200u32 })?;
+    check_region(&s,b,&source[width/2..source.len()],if e.empty { 0u32 } else { 2300u32 })?;
+    let total = read(&mut s,&image,&view,end,8)?;
+    let expected = count_bits(&e,true)?;
+    if !equal_bits(&total,&expected) { return None; }
+
+    let mut dest = Address { region: 3, off: 0 };
+    let mut descriptor = 0u64;
+    if wide {
+        let tag = read(&mut s,&image,&view,context,4)?;
+        let high = read(&mut s,&image,&view,offset(context,208)?,8)?;
+        if concrete(&tag)? != e.tag as u128 || concrete(&high)? != 0 { return None; }
+        let desc = address(&s.regs[1])?;
+        if desc.region != 1 { return None; }
+        descriptor = desc.off;
+        let addr = read(&mut s,&image,&view,desc,8)?;
+        let cap = read(&mut s,&image,&view,offset(desc,8)?,8)?;
+        let actual = address(&addr)?;
+        let wanted = if e.good { constant(n as u128) } else { pointer(10,n as u64)? };
+        if actual.region != 3 || actual.off != 0 || !equal_bits(&cap,&wanted) { return None; }
+    } else {
+        dest = address(&s.regs[8])?;
+        if dest.region != 1 && dest.region != 3 { return None; }
+        if e.domains && dest.region == 3 && (dest.off != 0 || n != 32) { return None; }
+    }
+    t.call = [t.log.pc,s.sp as u64,context.off,descriptor,dest.region as u64,dest.off];
+    let amount = if !e.good { 0usize } else if wide { n } else { 32usize };
+    if t.log.guarded {
+        if s.sp > 4096 || 4096-s.sp != e.depth { return None; }
+        if amount == 0 {
+            record(&s,&mut t.log,1,Address { region: 1, off: s.sp as u64 },0)?;
+        } else { record(&s,&mut t.log,0,dest,amount)?; }
+    }
+    if amount != 0 { labels(&mut s,dest.region,dest.off as usize,amount,2500)?; }
+    clobber(&mut s)?;
+    if wide { s.regs[0] = constant(if e.good { 1u128 } else { 0u128 }); }
+    Some(())
+}
+
+fn digest_output(s: &mut Cpu, t: &mut DigestTrace, e: &Digest) -> Option<()> {
+    if t.length > 64 || (t.log.guarded && (!t.log.saved || !t.log.loaded)) { return None; }
+    restored(&s)?;
+    if e.domains { return Some(()); }
+    if e.role == 6 && value(&s,0)? != (if e.good { 1u64 } else { 0u64 }) { return None; }
+    s.sizes[3] = t.length;
+    if e.role == 4 {
+        let lo = transfer(&mut t.actual,0,&s.regs[0],0,64);
+        let hi = transfer(&mut t.actual,64,&s.regs[1],0,64);
+        if !lo || !hi { return None; }
+    } else {
+        let pos = position(&s,Address { region: 3,off: 0 },t.length)?;
+        let ok = transfer(&mut t.actual,0,&s.cells,pos,t.length*8);
+        if !ok { return None; }
+    }
+    let id = if e.good { 2500u32 } else { 2100u32 };
+    for i in 0usize..t.length {
+        if i >= 64 || id > 2500 { return None; }
+        let byte = symbol(id+(i as u32),8)?;
+        let ok = transfer(&mut t.expected,8*i,&byte,0,8);
+        if !ok { return None; }
+    }
+    if t.length > 64 { return None; }
+    let used = t.length*8;
+    if t.log.guarded && !equal_bits(&t.actual[0..used],&t.expected[0..used]) { return None; }
+    Some(())
+}
+
+fn run_digest(image: &[u8], view: &Image, code: &[u8], source: &[u8], e: &Digest,
+              t: &mut DigestTrace, stopped: &mut usize) -> Option<()> uses io {
+    if code.len() < 4 || code.len()%4 != 0 || code.len() > 1024 || e.pc%4 != 0 ||
+       e.pc > u64::MAX-1024 || (e.above && e.role != 2) || (e.guard.enabled && e.domains) { return None; }
+    let mut s = Cpu {
+        regs: [[0u32;128];64], cells: [0u32;40960], sizes: [0usize;6],
+        sp: 4096, z: 0, c: 0, calls: 0, fixture: false,
+    };
+    setup(&mut s)?;
+    t.length = digest_length(&e)?;
+    prepare_digest(&mut s,&e,t.length)?;
+    let mut looped = false;
+    let mut finished = false;
+    let mut i = 0usize;
+    for k in 0usize..1200 {
+        if i >= 256 || i >= code.len()/4 || k >= 1200 || e.pc > u64::MAX-1024 { return None; }
+        stopped = i;
+        t.log.pc = e.pc+4*(i as u64);
+        t.seen[i] = true;
+        let w = load32(&code,4*i);
+        if w == 0xd65f03c0 {
+            if !looped || !finished { return None; }
+            return digest_output(&mut s,&mut t,&e);
+        }
+        if (w&0xff000000) == 0xb4000000 {
+            if looped { return None; }
+            i = stream(&mut s,&mut t,&e,&source,&code,i,w)?;
+            looped = true;
+        } else if (w>>26) == 37 {
+            let dst = relative(t.log.pc,(w&0x3ffffff) as u64,26,2)?;
+            if !looped || finished || dst != e.finish { return None; }
+            digest_call(&mut s,&mut t,&e,&source,&image,&view)?;
+            finished = true;
+            i = i+1;
+        } else {
+            let handled = digest_special(&mut s,&e,w)?;
+            if handled { i = i+1; continue; }
+            if (w&0x0e000000) == 0x0e000000 && w != 0x6f00e400 { return None; }
+            i = instruction(&mut s,&image,&view,&mut t.log,i,w)?;
+        }
+    }
+    None
+}
+
+pub fn digest_run(image: &[u8], view: &Image, code: &[u8], source: &[u8], e: &Digest) -> Result<DigestTrace,usize> {
+    let log = Observation {
+        pc: e.pc, instructions: [0usize;1200], steps: 0, events: [[0u64;6];256],
+        count: 0, saved: false, loaded: false, slot: e.guard.slot, save: e.guard.save,
+        check: e.guard.check, guarded: e.guard.enabled, overlap: false, compressed: 0, observed: 0,
+    };
+    let mut t = DigestTrace {
+        log: log, seen: [false;256], masked: false, mask: [0u64;5], call: [0u64;6],
+        length: 0, actual: [0u32;512], expected: [0u32;512],
+    };
+    let mut index = 0usize;
+    let done = run_digest(&image,&view,&code,&source,&e,&mut t,&mut index);
+    match done {
+        Some(_) => (),
+        None => {
+            if !t.log.overlap {
+                if index >= 256 { return Err(0); }
+                return Err(index);
+            }
+        },
+    }
+    if t.length == 0 || t.length > 64 { return Err(0); }
+    Ok(t)
 }

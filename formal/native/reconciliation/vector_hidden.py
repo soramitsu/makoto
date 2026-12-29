@@ -25,10 +25,10 @@ import sys
 from tempfile import TemporaryDirectory
 
 if __package__:
-    from . import isa_sail, vector_sail
+    from . import isa_crosscheck as cross, vector_sail
     from .path_evidence import check, read_regular
 else:
-    import isa_sail
+    import isa_crosscheck as cross
     import vector_sail
     from path_evidence import check, read_regular
 
@@ -205,7 +205,7 @@ def decoder_patterns(src, spans, edges):
 
 def selected_patterns(patterns, sail, sites):
     """Compare the 1036 ordinary A64 clauses to Sail and retain all overlaps."""
-    clauses = isa_sail.patterns(sail.decode())
+    clauses = cross.sail_query("table", sail)
     ordinary = set()
     for mask, value, tag, _, fns in clauses:
         check(len(fns) == 1, "ambiguous ordinary decode")
@@ -307,14 +307,14 @@ def audit(snapshot, sail, image, segments):
     src = gzip.decompress(data)
     check(sha256(src).hexdigest() == vector_sail.MODEL, "wrong generated C")
     source = read_regular(sail, 3 << 20, "invalid Sail decoder")
-    check(sha256(source).hexdigest() == isa_sail.SHA256, "wrong Sail decoder")
+    check(sha256(source).hexdigest() == cross.SAIL_SHA256, "wrong Sail decoder")
     code = read_regular(image, 1 << 20, "invalid measured link")
     sites = dispatch_sites(code, segments)
     result = analyze(src, source, sites)
     check(sha256(lean_source(result)).hexdigest() == REGISTERS_SHA and
           sha256(graph_source(result)).hexdigest() == GRAPH_SHA, "different hidden-state projection")
     return dict(result, snapshot=vector_sail.SNAPSHOT, model=vector_sail.MODEL,
-                sail=isa_sail.SHA256, image=sha256(code).hexdigest(), pc_sha256=TRACE,
+                sail=cross.SAIL_SHA256, image=sha256(code).hexdigest(), pc_sha256=TRACE,
                 scope="conservative source identifier closure under generated C reference assumptions")
 
 

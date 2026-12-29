@@ -4,7 +4,7 @@ import re
 
 from execution_helpers_paths import HelperReader
 from operand_proofs import helper_c
-from open_operands import check
+from execution_dimensions import check
 
 ROOT = "CheckSVEEnabled"
 SUB = ("EL2Enabled","IsInHost","EL3SDDUndef","EL3SDDUndefPriority")

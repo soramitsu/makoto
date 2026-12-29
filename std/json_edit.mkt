@@ -111,7 +111,8 @@ pub fn swap_values(doc: &[u8], a: usize, b: usize) -> Option<Vec<u8>> {
 
 // Visit each object in its original order. Keep the spelling of the
 // first key even if the patch spells that key using different escapes.
-fn members(out: &mut Vec<u8>, doc: &[u8], other: &[u8], table: &Index, base: bool, replace: bool)
+fn members(out: &mut Vec<u8>, doc: &[u8], other: &[u8], table: &Index,
+           base: bool, replace: bool, disjoint: bool)
     -> Option<()> uses alloc
 {
     let mut at = 1usize;
@@ -121,6 +122,7 @@ fn members(out: &mut Vec<u8>, doc: &[u8], other: &[u8], table: &Index, base: boo
         let m = member(&doc, at)?;
         let key = string(&doc, m.key)?;
         let replacement = get(&table, &key);
+        if disjoint && replacement != None { return None; }
         if base || replacement == None {
             if out.len() > 1 {
                 let comma = append(&mut out, b",");
@@ -144,7 +146,7 @@ fn members(out: &mut Vec<u8>, doc: &[u8], other: &[u8], table: &Index, base: boo
     Some(())
 }
 
-fn merge(doc: &[u8], patch: &[u8], replace: bool) -> Option<Vec<u8>> uses alloc {
+fn merge(doc: &[u8], patch: &[u8], replace: bool, disjoint: bool) -> Option<Vec<u8>> uses alloc {
     if doc.len() == 0 || patch.len() == 0 { return None; }
     let a = compact(&doc)?;
     let b = compact(&patch)?;
@@ -154,8 +156,8 @@ fn merge(doc: &[u8], patch: &[u8], replace: bool) -> Option<Vec<u8>> uses alloc 
     let mut out: Vec<u8> = vec_new();
     let start = append(&mut out, b"{");
     if !start { return None; }
-    members(&mut out, &a, &b, &right, true, replace)?;
-    members(&mut out, &b, &a, &left, false, replace)?;
+    members(&mut out, &a, &b, &right, true, replace, disjoint)?;
+    members(&mut out, &b, &a, &left, false, replace, disjoint)?;
     let closed = append(&mut out, b"}");
     if !closed { return None; }
     Some(out)
@@ -163,12 +165,17 @@ fn merge(doc: &[u8], patch: &[u8], replace: bool) -> Option<Vec<u8>> uses alloc 
 
 pub fn overlay(doc: &[u8], patch: &[u8]) -> Option<Vec<u8>> {
     if doc.len() == 0 || patch.len() == 0 { return None; }
-    merge(&doc, &patch, true)
+    merge(&doc, &patch, true, false)
 }
 
 pub fn union(left: &[u8], right: &[u8]) -> Option<Vec<u8>> {
     if left.len() == 0 || right.len() == 0 { return None; }
-    merge(&left, &right, false)
+    merge(&left, &right, false, false)
+}
+
+pub fn disjoint_union(left: &[u8], right: &[u8]) -> Option<Vec<u8>> {
+    if left.len() == 0 || right.len() == 0 { return None; }
+    merge(&left, &right, false, true)
 }
 
 pub fn set_member(doc: &[u8], pos: usize, name: &[u8], replacement: &[u8]) -> Option<Vec<u8>> {

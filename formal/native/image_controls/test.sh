@@ -239,3 +239,89 @@ jq '.entries[3][3]=4' layout > short
 refuse core short raw 9
 grep -q 'subsection not found in payload::read_char' err
 echo "Checked 21 Core verifier inputs and refused missing or out-of-range instructions."
+
+# Preserve the two distinct SHA layouts. The older one looks up text
+# symbols by their string-table spans and the release uses ABI slots.
+printf %s '_mk_fn6_mk_fn18_mk_fn12_mk_fn23_mk_fn20_mk_fn7_mk_fn144' > symbols
+dd if=/dev/zero bs=512 count=7 2>/dev/null >>symbols
+jq -n '{
+    text:1, symbols:([0,7,15,23,31,39,46,55] as $s |
+      [range(7) | [$s[.],$s[.+1],4096+512*.,1]]),
+    functions:[range(7) | [4096+512*.,55+512*.,512]]
+}' > old-index
+while read -r i id off word worker; do
+    cp symbols expected
+    patch_word expected $((55+512*id+off)) "$word"
+    "$bin" sha-checked old-index symbols "$i" >packet
+    head -n 1 packet | grep -Fxq "$worker"
+    tail -n +5 packet >candidate
+    cmp expected candidate
+done <<'OLD'
+0 0 76 00040000 initial
+1 1 64 00040000 initial
+2 2 200 00040000 compression
+3 2 368 20000000 compression
+4 3 264 00040000 compression
+5 3 408 20000000 compression
+6 4 220 00040000 final
+7 5 116 00040000 update
+8 6 184 00040000 digest
+OLD
+refuse sha-checked old-index symbols 9
+jq '.symbols += .symbols[0:1]' old-index >duplicate
+refuse sha-checked duplicate symbols 0
+jq '.symbols[0][3]=0' old-index >other
+refuse sha-checked other symbols 0
+jq '.functions[0][2]=76' old-index >short
+refuse sha-checked short symbols 0
+
+cat >sha-names <<'SHA'
+sha2::compress
+sha512::compress
+sha2::update
+sha512::finalize
+sha2::digest
+sha256::schema_hash
+sha256::schema_digest_block_boundaries
+SHA
+jq -Rn '[inputs]' <sha-names >approved
+jq '{fns:map(split("::") | {module:.[0],name:.[1]}),
+     entries:[range(7) | [.,(8192+256*.),256*.,256]]}
+    | .entries[0][1]=4696 | .entries[4][1]=4096' approved >layout
+dd if=/dev/zero of=release bs=256 count=7 2>/dev/null
+cat >sha-edits <<'EDITS'
+0 196 8e1d8c13 8e198c13 compression
+1 164 8e05cc93 8e0dcc93 compression
+2 104 09154092 09114092 update
+3 220 ffc201f1 ffc601f1 final
+4 136 74000094 75000094 digest
+5 188 1f0101f1 1f0501f1 digest
+6 244 00008052 20008052 tests
+EDITS
+while read -r i off original changed worker; do
+    patch_word release $((256*i+off)) "$original"
+    cp release expected
+    patch_word expected $((256*i+off)) "$changed"
+    "$bin" sha-release layout release "$i" >packet
+    head -n 4 packet >dispatch
+    head -n 1 dispatch | grep -Fxq "$worker"
+    test -n "$(sed -n '3p' dispatch)"
+    tail -n +5 packet >candidate
+    cmp expected candidate
+    refuse sha-release layout candidate "$i"
+    grep -q 'stale release SHA mutation site' err
+done <sha-edits
+tail -n 1 dispatch | jq -e --slurpfile list approved '.==$list[0]' >/dev/null
+refuse sha-release layout release 7
+refuse sha-release layout release 4 extra
+jq '.entries[4][3]=136' layout >short
+refuse sha-release short release 4
+# The second BL is valid only when the retained callee moves too.
+patch_word release 1160 dbfeff97
+refuse sha-release layout release 4
+jq '.entries[0][1]=3060' layout >moved
+"$bin" sha-release moved release 4 >packet
+patch_word release 1160 dafeff97
+tail -n +5 packet >candidate
+cmp release candidate
+echo "Checked nine symbol-based SHA edits, seven release edits, both compressor placements and stale inputs."

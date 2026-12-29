@@ -2,7 +2,7 @@
 import re
 
 import execution_helpers_paths as language
-from open_operands import check
+from execution_dimensions import check
 
 WIDTHS = (8,16,32,64)
 LENGTHS = (128,256,512,1024,2048)

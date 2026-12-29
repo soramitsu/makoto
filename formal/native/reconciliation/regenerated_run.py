@@ -3,7 +3,7 @@
 
 Compilation is local. All inputs to the model are computed from the pinned
 retail link and seed. Archive mode never executes a stored binary.
-Use --branch-probe to test reset and instruction cases in isolation.
+Use --branch-probe for reset and instruction cases, --branch-profile for guard effects.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -616,12 +616,7 @@ def observe():
     print(run_checker(CHECKER, ["controls"], [encoded([facts, replies])]).decode(), end="")
 
 
-def run_probe(work, model, raw, recent, runtime, gmp, trusted=None):
-    """Run the independent C observer on Makoto's authenticated request stream."""
-    source = pinned(HERE/"branch_trials"/"probe.c", 1 << 20,
-                    "78c597a07a5324ecc14721396f0b788767d17a19b97d8e999b0b8558ac59ff2b")
-    (work/"probe.c").write_bytes(source)
-    (work/"kind.h").write_bytes(run_checker("reconciliation/branch_trials", ["enum"], [model]))
+def probe_object(work, model, gmp, trusted):
     if trusted:
         path = trusted.resolve(strict=True)
         check(pinned(path.with_name("armv9.c"), 512 << 20, digest(model)) == model,
@@ -630,6 +625,15 @@ def run_probe(work, model, raw, recent, runtime, gmp, trusted=None):
     else:
         (work/"armv9.c").write_bytes(model)
         compile_model(work, gmp)
+
+
+def run_probe(work, model, raw, recent, runtime, gmp, trusted=None):
+    """Run the independent C observer on Makoto's authenticated request stream."""
+    source = pinned(HERE/"branch_trials"/"probe.c", 1 << 20,
+                    "78c597a07a5324ecc14721396f0b788767d17a19b97d8e999b0b8558ac59ff2b")
+    (work/"probe.c").write_bytes(source)
+    (work/"kind.h").write_bytes(run_checker("reconciliation/branch_trials", ["enum"], [model]))
+    probe_object(work, model, gmp, trusted)
     cmd = flags(gmp)+["-O2", "-DALIGNED="+str(int(recent)), "-o", "probe",
                       "probe.c", "armv9.o", *sorted(k for k in runtime if k.endswith(".c")),
                       "-L", str(gmp.resolve()/"lib"), "-lgmp", "-lz"]
@@ -641,24 +645,68 @@ def run_probe(work, model, raw, recent, runtime, gmp, trusted=None):
                 probe=digest(source), adapter=digest((work/"vector_sail.c").read_bytes()))
 
 
+def profile_trial(args, work, model, runtime):
+    package = "reconciliation/branch_trials"
+    mode = "snapshot" if args.old else "current"
+    files = {k:pinned(args.runtime/k,1<<20,pin) for k,pin in runtime.items()}
+    run_checker(package, ["profile-runtime"], [files["sail.c"]])
+    files["kind.h"] = run_checker(package, ["profile-header"], [model])
+    files["arm_snapshot.h"] = sail.header(model).encode()
+    for name in ("vector_sail.c","branch_profile_probe.c"):
+        files[name] = read(HERE/name,1<<20,"missing "+name)
+    inputs = dict(model=digest(model), sources={k:digest(v) for k,v in files.items()})
+    if args.check_report:
+        raw = read(args.check_report,1<<20,"bad report")
+        run_checker(package, ["profile-"+mode], [encoded(inputs),raw])
+        return json.loads(raw)
+    for name,data in files.items():
+        (work/name).write_bytes(data)
+    probe_object(work, model, args.gmp, args.trusted_object)
+    cmd = flags(args.gmp)+["-O2","-o","profile-probe","branch_profile_probe.c","armv9.o",
+        *sorted(k for k in runtime if k.endswith(".c")), "-L",str(args.gmp.resolve()/"lib"),"-lgmp","-lz"]
+    subprocess.run(cmd, check=True, cwd=work)
+    raw = subprocess.check_output([work/"profile-probe"], cwd=work)
+    out = json.loads(run_checker(package, ["observed-"+mode], [raw]))
+    return dict(inputs, observed=out, trusted_object=bool(args.trusted_object),
+                object=digest((work/"armv9.o").read_bytes()))
+
+
 def probe_cli():
+    parser = argparse.ArgumentParser(description="Check branch entry steps or the disabled profiling path.")
+    task = parser.add_mutually_exclusive_group(required=True)
+    task.add_argument("--branch-probe", action="store_true")
+    task.add_argument("--branch-profile", action="store_true")
+    for name in ("bundle","model","runtime","gmp","trusted-object"):
+        parser.add_argument("--"+name, required=name in ("model","runtime"), type=Path)
+    parser.add_argument("--old", action="store_true", help="read the compressed baseline snapshot")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--out", type=Path)
+    mode.add_argument("--check-report", type=Path)
+    args = parser.parse_args()
+    if args.out and (args.out.exists() or not args.gmp):
+        parser.error("provide --gmp and a new report path")
+    if args.check_report and args.trusted_object:
+        parser.error("object reuse only applies to a fresh run")
+    if args.branch_probe and (not args.bundle or not args.out):
+        parser.error("--branch-probe requires --bundle and --out")
+    if args.branch_profile and args.bundle:
+        parser.error("--bundle belongs to --branch-probe")
+    runtime = sail.LIB if args.old else NEW_RUNTIME
+    if args.branch_profile:
+        model = load_model(args.model, not args.old)
+        with TemporaryDirectory(prefix="profile-probe-") as tmp:
+            report = profile_trial(args, Path(tmp).resolve(), model, runtime)
+        if args.out:
+            whole.write(args.out, report)
+        print("Checked" if args.check_report else "Observed", report["observed"])
+        return
     if __package__:
         from . import branch_helpers
     else:
         import branch_helpers
-    parser = argparse.ArgumentParser(description="Check reset, 29 entry steps and 1,308 branch inputs.")
-    parser.add_argument("--branch-probe", action="store_true", required=True)
-    for name in ("bundle", "model", "runtime", "gmp", "out"):
-        parser.add_argument("--"+name, required=True, type=Path)
-    parser.add_argument("--old", action="store_true", help="read the compressed baseline snapshot")
-    parser.add_argument("--trusted-object", type=Path, help="reuse an explicitly trusted local compilation")
-    args = parser.parse_args()
-    if args.out.exists():
-        parser.error("choose a fresh report path")
     _, full, requests = branch_helpers.inputs(args.bundle)
     raw = branch_helpers.trials("requests", requests, full["SailPiece00"].encode())
     model = load_model(args.model, not args.old)
-    runtime = sail.LIB if args.old else NEW_RUNTIME
     with TemporaryDirectory(prefix="branch-probe-") as tmp:
         work = Path(tmp).resolve()
         for name, pin in runtime.items():
@@ -671,7 +719,7 @@ def probe_cli():
 
 
 def main():
-    if "--branch-probe" in sys.argv[1:]:
+    if "--branch-probe" in sys.argv[1:] or "--branch-profile" in sys.argv[1:]:
         probe_cli()
         return
     if sys.argv[1:2] == ["--compare"]:

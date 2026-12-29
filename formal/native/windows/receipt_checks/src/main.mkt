@@ -14,6 +14,7 @@ use std::bytes::starts_with;
 use std::bytes::ends_with;
 use std::file_args::read_argument;
 use std::json::field;
+use std::json_edit::replace_value;
 use std::json::count;
 use std::json::is_value;
 use std::json_object::index;
@@ -127,8 +128,7 @@ fn obligations(d: &[u8], doc: &[u8]) -> Option<()> uses alloc {
     Some(())
 }
 
-fn bind(d: &[u8], raw: &[u8], doc: &[u8]) -> Option<Vec<u8>> uses env, fs, alloc, io {
-    let image = read_argument(4,usize::MAX)?;
+fn bind(d: &[u8], raw: &[u8], doc: &[u8], image: &[u8]) -> Option<Vec<u8>> uses env, fs, alloc, io {
     let artifact = match verified(&d,&image,&raw) {
         Some(id) => id,
         None => {
@@ -156,6 +156,44 @@ fn bind(d: &[u8], raw: &[u8], doc: &[u8]) -> Option<Vec<u8>> uses env, fs, alloc
     put_json(&mut out,&doc,field(&doc,field(&doc,0,b"toolchain"),b"build"))?;
     put(&mut out,b"]");
     finish(out)
+}
+
+fn accepted(d: &[u8], image: &[u8], raw: &[u8]) -> bool uses alloc {
+    match verified(&d,&image,&raw) { Some(_) => true, None => false }
+}
+
+// Require an accepted baseline, then exercise the same gates used in bind.
+// In particular the edited obligation has a fresh Ofuda identifier and
+// must pass both the verifier-record check and the target check.
+fn controls(d: &[u8], raw: &[u8], doc: &[u8]) -> Option<Vec<u8>> uses env, fs, alloc, io {
+    let image = read_argument(4,usize::MAX)?;
+    let baseline = bind(&d,&raw,&doc,&image)?;
+    let artifact = verified(&d,&image,&raw)?;
+    let arch = field(&d,0,b"arch");
+    let other = if is_value(&d,arch,b"\"aarch64\"") {
+        replace_value(&d,arch,b"\"x86_64\"")?
+    } else { replace_value(&d,arch,b"\"aarch64\"")? };
+    if target(&other,&doc,&artifact,image.len()) != None { return None; }
+
+    let extended = concat(&image,b"!")?;
+    let damaged = concat(&raw,b"!")?;
+    if accepted(&d,&extended,&raw) || accepted(&d,&image,&damaged) { return None; }
+    let record = field(&d,0,b"verdict");
+    let id = field(&d,record,b"ofuda");
+    let original = std::json_value::encoded(&d,id)?;
+    let policy = replace_value(&d,field(&d,record,b"policy"),&original)?;
+    let refusal = replace_value(&d,field(&d,record,b"outcome"),b"\"refused\"")?;
+    if accepted(&policy,&image,&raw) || accepted(&refusal,&image,&raw) { return None; }
+
+    let first = std::json::item(&doc,field(&doc,0,b"obligations"),0);
+    let opened = replace_value(&doc,field(&doc,first,b"status"),b"\"open\"")?;
+    let digest = v1(b"ofuda",&opened)?;
+    let tag = std::json_string::encode(&digest)?;
+    let edited = replace_value(&d,id,&tag)?;
+    let key = verified(&edited,&image,&opened)?;
+    target(&edited,&opened,&key,image.len())?;
+    if obligations(&edited,&opened) != None { return None; }
+    Some(baseline)
 }
 
 // Read messages from the interpreter invocation that produced stdout.
@@ -204,7 +242,11 @@ fn run(mode: &[u8]) -> Option<Vec<u8>> uses io, env, fs, alloc {
     let bytes = read_argument(3,usize::MAX)?;
     if equal(&mode,b"reference") { return reference(&d,&bytes); }
     let doc = sorted_ascii(&bytes)?;
-    if equal(&mode,b"bind") { return bind(&d,&bytes,&doc); }
+    if equal(&mode,b"controls") { return controls(&d,&bytes,&doc); }
+    if equal(&mode,b"bind") {
+        let image = read_argument(4,usize::MAX)?;
+        return bind(&d,&bytes,&doc,&image);
+    }
     if equal(&mode,b"seals") {
         let expected = records(&d,4)?;
         if seals(&doc,&expected) == None {

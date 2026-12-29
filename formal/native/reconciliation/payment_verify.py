@@ -21,11 +21,11 @@ import struct
 from tempfile import TemporaryDirectory
 
 if __package__:
-    from . import adaptive_verify as base, adaptive_core, adaptive_induction, adaptive_lrat, linked_verify
+    from . import adaptive_verify as base, adaptive_core, delta_verify, adaptive_lrat, linked_verify
 else:
     import adaptive_verify as base
     import adaptive_core
-    import adaptive_induction
+    import delta_verify
     import adaptive_lrat
     import linked_verify
 
@@ -175,7 +175,7 @@ def audit(machine, study, previous, candidate, delta_archive, tools, lean_bin, *
         result["payment_first_comparison"] = compare_payment(payment_first, candidate)
     with TemporaryDirectory(prefix="payment-proof-") as tmp, ThreadPoolExecutor(3) as pool:
         if direct is None:
-            induction = pool.submit(adaptive_induction.build, delta_archive, Path(tmp) / "proof", lean_bin)
+            induction = pool.submit(delta_verify.build_induction, delta_archive, Path(tmp) / "proof", lean_bin)
         calling = pool.submit(caller_report, study, previous, old, candidate, new, lean_bin, name)
         replay = pool.submit(base.verify.replay, root.resolve(), tools.resolve(), Path(tmp), {})
         program = arm.linked(candidate / "chain/measure")

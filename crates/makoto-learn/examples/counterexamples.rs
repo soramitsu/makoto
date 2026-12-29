@@ -67,6 +67,9 @@
 //! `--fourteen-five` runs all controls on the five misses from those sets
 //! in build dab38c77. `--fifteen-holdout` and `--fifteen-validation` each
 //! compare parity and full orderings on 1,408 more teachers.
+//! `--fifteen-two` runs all controls on the two misses from those sets
+//! in build e2031a00. `--sixteen-holdout` and `--sixteen-validation` each
+//! compare parity and full orderings on 1,408 more teachers.
 use makoto_core::{FnId, IntTy, Program};
 use makoto_front::{check_package, Options};
 use makoto_interp::{Interpreter, Outcome, Run, Value};
@@ -179,6 +182,9 @@ enum Suite {
     FourteenFive,
     FifteenHoldout,
     FifteenValidation,
+    FifteenTwo,
+    SixteenHoldout,
+    SixteenValidation,
 }
 
 impl Suite {
@@ -225,6 +231,8 @@ impl Suite {
                 | Self::FourteenValidation
                 | Self::FifteenHoldout
                 | Self::FifteenValidation
+                | Self::SixteenHoldout
+                | Self::SixteenValidation
         )
     }
 }
@@ -682,6 +690,14 @@ fn multiple_cases(trial: &Trial<'_>, panel: &[[u64; 2]], streams: &mut [u64; 4],
                 .collect(),
         };
         // Select by panel ID only after advancing the fixture streams.
+        if trial.suite == Suite::FifteenTwo
+            && !matches!(
+                (case, w, trial.seed),
+                ("multi_wide", 32, 106017) | ("multi_wide", 64, 110061)
+            )
+        {
+            continue;
+        }
         if trial.suite == Suite::FourteenFive
             && !matches!(
                 (case, w, trial.seed),
@@ -1037,7 +1053,10 @@ fn main() {
         (Some(flag), None, None) if flag == "--fourteen-five" => (Suite::FourteenFive, true),
         (Some(flag), None, None) if flag == "--fifteen-holdout" => (Suite::FifteenHoldout, true),
         (Some(flag), None, None) if flag == "--fifteen-validation" => (Suite::FifteenValidation, true),
-        _ => panic!("usage: counterexamples [--multiple] [--bit] | --audit-labels | --fresh | --parity-case | --paired | --held | --cancellations | --stress | --stress-held | --close-pairs | --two | --tight | --tight-stress | --tight-held | --random-two | --extra | --blind | --three | --follow | --holdout | --new-three | --extended | --unseen | --holdout-three | --validation | --reserve | --shared-case | --guard-holdout | --guard-test | --guard-three | --trio-holdout | --trio-six | --six-holdout | --six-three | --next-holdout | --next-validation | --next-seven | --seven-holdout | --seven-validation | --seven-eight | --eight-holdout | --eight-validation | --eight-one | --nine-holdout | --nine-validation | --nine-six | --ten-holdout | --ten-validation | --ten-eight | --eleven-holdout | --eleven-validation | --eleven-five | --twelve-holdout | --twelve-validation | --twelve-five | --thirteen-holdout | --thirteen-validation | --thirteen-three | --fourteen-holdout | --fourteen-validation | --fourteen-five | --fifteen-holdout | --fifteen-validation"),
+        (Some(flag), None, None) if flag == "--fifteen-two" => (Suite::FifteenTwo, true),
+        (Some(flag), None, None) if flag == "--sixteen-holdout" => (Suite::SixteenHoldout, true),
+        (Some(flag), None, None) if flag == "--sixteen-validation" => (Suite::SixteenValidation, true),
+        _ => panic!("usage: counterexamples [--multiple] [--bit] | --audit-labels | --fresh | --parity-case | --paired | --held | --cancellations | --stress | --stress-held | --close-pairs | --two | --tight | --tight-stress | --tight-held | --random-two | --extra | --blind | --three | --follow | --holdout | --new-three | --extended | --unseen | --holdout-three | --validation | --reserve | --shared-case | --guard-holdout | --guard-test | --guard-three | --trio-holdout | --trio-six | --six-holdout | --six-three | --next-holdout | --next-validation | --next-seven | --seven-holdout | --seven-validation | --seven-eight | --eight-holdout | --eight-validation | --eight-one | --nine-holdout | --nine-validation | --nine-six | --ten-holdout | --ten-validation | --ten-eight | --eleven-holdout | --eleven-validation | --eleven-five | --twelve-holdout | --twelve-validation | --twelve-five | --thirteen-holdout | --thirteen-validation | --thirteen-three | --fourteen-holdout | --fourteen-validation | --fourteen-five | --fifteen-holdout | --fifteen-validation | --fifteen-two | --sixteen-holdout | --sixteen-validation"),
     };
     if suite == Suite::AuditLabels {
         println!("{}", labels::HEADER);
@@ -1097,7 +1116,10 @@ fn main() {
         | Suite::FourteenValidation
         | Suite::FourteenFive
         | Suite::FifteenHoldout
-        | Suite::FifteenValidation => replay(suite),
+        | Suite::FifteenValidation
+        | Suite::FifteenTwo
+        | Suite::SixteenHoldout
+        | Suite::SixteenValidation => replay(suite),
         _ => run_suite(suite, bit, suite),
     }
 }
@@ -1504,6 +1526,30 @@ fn replay(suite: Suite) {
                 0x03d8_525d_59aa_475f,
             ],
         ),
+        (
+            Suite::SixteenHoldout,
+            111000,
+            0x1d1c_4617_0b09_e0e2,
+            0xea58_4df8_5406_7194,
+            [
+                0xd5b6_d3b3_191e_af2d,
+                0x64db_35e5_d843_ec92,
+                0x8a44_5110_b04e_6c8e,
+                0x842a_7783_f399_0b9a,
+            ],
+        ),
+        (
+            Suite::SixteenValidation,
+            114000,
+            0x1ea6_f7cf_07bb_ce33,
+            0x9235_280a_0db3_e51a,
+            [
+                0xed46_fef3_eef2_08bd,
+                0x9672_6319_01ff_39ff,
+                0x2466_a2bf_bd19_4dfc,
+                0x9cff_1256_37c0_3fdb,
+            ],
+        ),
     ] {
         let selected = match suite {
             Suite::Three => matches!(batch, Suite::Extra | Suite::Blind),
@@ -1526,6 +1572,7 @@ fn replay(suite: Suite) {
             Suite::FourteenFive => {
                 matches!(batch, Suite::FourteenHoldout | Suite::FourteenValidation)
             }
+            Suite::FifteenTwo => matches!(batch, Suite::FifteenHoldout | Suite::FifteenValidation),
             _ => suite == batch,
         };
         if !selected {

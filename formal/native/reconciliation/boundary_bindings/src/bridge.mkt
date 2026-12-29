@@ -1,0 +1,254 @@
+// Static transfer and coverage inventory for the bounded relink. A
+// fragment may include cold instructions. Coverage here counts only
+// encodings, independently of the paths actually executed.
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::bytes::equal;
+use std::bytes::copy;
+use std::json::field;
+use std::json::item;
+use std::little_endian::load32;
+use std::little_endian::store32;
+
+const BASE: u64 = 0x100000cb8;
+const ADAPTER: u64 = 0x10000755c;
+const KERNEL: u64 = 0x100039618;
+
+fn start(i:usize) -> usize {
+    let a = [0usize,13,16,21,25,50,53,82,101,185,228,240,248];
+    if i >= 13 { return 290; }
+    a[i]
+}
+
+fn stop(i:usize) -> usize {
+    let a = [16usize,14,25,23,50,53,82,101,185,228,240,248,290];
+    if i >= 13 { return 290; }
+    a[i]
+}
+
+// Index 13 repeats the last range. Index 14 checks the original.
+fn coverage(change:usize) -> usize {
+    let mut counts = [0u8;290];
+    for i in 0usize..14usize {
+        if i == change && change < 13 { continue; }
+        if i == 13 && change != 13 { continue; }
+        let j = if i == 13 { 12usize } else { i };
+        let a = start(j);
+        let b = stop(j);
+        if a >= b || b > 290 { return 1; }
+        for k in a..b {
+            if k >= 290 || counts[k] >= 14 { return 1; }
+            counts[k] += 1;
+        }
+    }
+    let mut overlap = false;
+    for k in 0usize..290usize {
+        if k >= 290 || counts[k] == 0 { return 2; }
+        let expected = if k == 13 || k == 21 || k == 22 { 2u8 } else { 1u8 };
+        if counts[k] != expected { overlap = true; }
+    }
+    if overlap { 3 } else { 0 }
+}
+
+fn map() -> Option<Vec<u8>> uses alloc {
+    if coverage(14) != 0 { return None; }
+    let names = b"[\"BridgeInit\",\"PushCopy\",\"BoundaryImage\",\"PushCopy\",\"PushCopy\",\"BoundaryImage\",\"RefillImage\",\"BoundaryImage\",\"RefillImage\",\"BoundaryImage\",\"BridgeTuple\",\"BridgeExit\",\"BridgeEdges\"]";
+    let mut out = writer();
+    put(&mut out,b"{\"overlap\":[13,21,22],\"unique\":290,\"fragments\":[");
+    for i in 0usize..13usize {
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,b"["); number(&mut out,start(i) as u64);
+        put(&mut out,b","); number(&mut out,stop(i) as u64);
+        put(&mut out,b","); std::byte_writer::put_json(&mut out,&names,item(&names,0,i))?;
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]}");
+    finish(out)
+}
+
+fn call(pc:usize) -> u64 {
+    match pc {
+        20 => 0x100007258, 187 => 0x10000701c, 197 => ADAPTER, 219 => 0x10000180c,
+        252 => 0x10003a214, 258 => 0x100039c30, 264 => 0x10003a304, 268 => 0x10003a478,
+        279 => 0x10003a384, 282 => 0x10000180c, 284 => 0x10003e3f0, 287 => 0x10000180c,
+        289 => 0x10003e3f0, _ => 0,
+    }
+}
+
+fn exceptional(pc:usize) -> u32 {
+    match pc {
+        24 => 270, 167 => 266, 203 => 248, 214 => 259, 225 => 254, 227 => 254, _ => 0,
+    }
+}
+
+fn direct(pc:u32, word:u32) -> u32 {
+    let n = word & 0x3ffffff;
+    pc +% ((n ^ 0x2000000) -% 0x2000000)
+}
+
+fn branch(pc:u32, word:u32) -> Option<u32> {
+    if word >> 26 == 5 { return Some(direct(pc,word)); }
+    let kind = (word >> 25) & 0x3f;
+    if word >> 24 == 0x54 || kind == 0x1a {
+        let n = (word >> 5) & 0x7ffff;
+        return Some(pc +% ((n ^ 0x40000) -% 0x40000));
+    }
+    if kind == 0x1b {
+        let n = (word >> 5) & 0x3fff;
+        return Some(pc +% ((n ^ 0x2000) -% 0x2000));
+    }
+    None
+}
+
+fn reason(raw:&[u8]) -> usize {
+    if raw.len() != 1160 { return 1; }
+    let mut outside = false;
+    let mut terminal = false;
+    let mut edge = false;
+    for pc in 0usize..290usize {
+        if pc >= 290 { return 1; }
+        let word = load32(&raw,4*pc);
+        let destination = call(pc);
+        if word >> 26 == 0x25 {
+            if BASE +% (4 *% (direct(pc as u32,word) as u64)) != destination { return 2; }
+        } else if destination != 0 { return 2; }
+        if (word == 0xd65f03c0) != (pc == 247) ||
+           ((word & 0xffe0001f) == 0xd4200000) != (pc == 269) { terminal = true; }
+        let mut crossing = 0u32;
+        match branch(pc as u32,word) {
+            Some(dst) => {
+                if dst >= 290 { outside = true; }
+                if pc < 248 && dst >= 248 { crossing = dst; }
+            },
+            None => (),
+        }
+        if crossing != exceptional(pc) { edge = true; }
+    }
+    if outside { return 3; }
+    if terminal { return 4; }
+    if edge { return 5; }
+    let digest = std::sha256::hex(&raw);
+    if !equal(&digest,b"036ed627376d0d4352f39304117927beca4c7212ad4aedd443e2a23cbcc83809") { return 6; }
+    0
+}
+
+fn reject(raw:&[u8], pc:usize, bit:u32, expected:usize) -> Option<()> uses alloc {
+    if pc >= 290 || bit >= 32 { return None; }
+    let mut candidate = copy(&raw)?;
+    let word = load32(&raw,4*pc) ^ (1u32 <<% bit);
+    let ok = store32(&mut candidate,4*pc,word);
+    if !ok || reason(&candidate) != expected { return None; }
+    Some(())
+}
+
+fn changes(raw:&[u8]) -> Option<Vec<u8>> uses alloc {
+    let bits = [0u32,25,31];
+    let mut out = writer();
+    put(&mut out,b"[");
+    for pc in 0usize..290usize {
+        if call(pc) == 0 { continue; }
+        for i in 0usize..3usize {
+            if i >= 3 { return None; }
+            reject(&raw,pc,bits[i],2)?;
+            put(&mut out,b"\"call "); number(&mut out,pc as u64);
+            put(&mut out,b" bit "); number(&mut out,bits[i] as u64); put(&mut out,b"\",");
+        }
+    }
+    for pc in 0usize..248usize {
+        if exceptional(pc) == 0 { continue; }
+        reject(&raw,pc,5,5)?;
+        put(&mut out,b"\"branch "); number(&mut out,pc as u64); put(&mut out,b"\",");
+    }
+    reject(&raw,247,0,4)?;
+    reject(&raw,269,0,4)?;
+    put(&mut out,b"\"terminal 247\",\"terminal 269\",");
+    for i in 0usize..13usize {
+        let why = if i == 1 || i == 3 { 3usize } else { 2usize };
+        if coverage(i) != why { return None; }
+        put(&mut out,b"\"omit range "); number(&mut out,start(i) as u64);
+        put(&mut out,b".."); number(&mut out,stop(i) as u64); put(&mut out,b"\",");
+    }
+    if coverage(13) != 3 { return None; }
+    put(&mut out,b"\"duplicate range\"]");
+    finish(out)
+}
+
+fn inspect(raw:&[u8], tests:bool, normalized:&[u8]) -> Option<Vec<u8>> uses alloc {
+    if reason(&raw) != 0 { return None; }
+    let digest = std::sha256::hex(&raw);
+    let ranges = map()?;
+    let mut out = writer();
+    put(&mut out,b"{\"entry\":"); number(&mut out,BASE);
+    put(&mut out,b",\"sha256\":\""); put(&mut out,&digest);
+    put(&mut out,b"\",\"return\":247,\"trap\":269,\"coverage\":"); put(&mut out,&ranges);
+    let mut first = true;
+    put(&mut out,b",\"direct_calls\":[");
+    for pc in 0usize..290usize {
+        if pc >= 290 { return None; }
+        let word = load32(&raw,4*pc);
+        if word >> 26 != 0x25 { continue; }
+        if !first { put(&mut out,b","); }
+        first = false;
+        put(&mut out,b"["); number(&mut out,pc as u64);
+        put(&mut out,b","); number(&mut out,BASE +% (4 *% (direct(pc as u32,word) as u64)));
+        put(&mut out,b","); number(&mut out,BASE+4*((pc+1) as u64)); put(&mut out,b"]");
+    }
+    first = true;
+    put(&mut out,b"],\"branches\":[");
+    for pc in 0usize..290usize {
+        if pc >= 290 { return None; }
+        let word = load32(&raw,4*pc);
+        match branch(pc as u32,word) {
+            Some(dst) => {
+                if !first { put(&mut out,b","); }
+                first = false;
+                put(&mut out,b"["); number(&mut out,pc as u64);
+                put(&mut out,b","); number(&mut out,dst as u64); put(&mut out,b"]");
+            },
+            None => (),
+        }
+    }
+    put(&mut out,b"]");
+    if normalized.len() != 0 {
+        put(&mut out,b",\"normalized\":"); put(&mut out,&normalized);
+    }
+    if tests {
+        let labels = changes(&raw)?;
+        put(&mut out,b",\"controls\":"); put(&mut out,&labels);
+    }
+    put(&mut out,b"}");
+    let data = finish(out)?;
+    let sorted = std::json_file::ordered(&data,false)?;
+    std::json_text::indented(&sorted,2)
+}
+
+pub fn caller(raw:&[u8], tests:bool) -> Option<Vec<u8>> {
+    if raw.len() != 1160 { return None; }
+    inspect(&raw,tests,b"")
+}
+
+pub fn report(selected:&[u8], index:&[u8], tests:bool) -> Option<Vec<u8>> {
+    if selected.len() == 0 || index.len() == 0 { return None; }
+    let patches = std::json_value::encoded(&index,field(&index,0,b"patches"))?;
+    let raw = layout::body(&selected,0,BASE,&patches)?;
+    let mut adapter = layout::body(&selected,1,ADAPTER,&patches)?;
+    let kernel = layout::body(&selected,2,KERNEL,&patches)?;
+    if adapter.len() != 308 || kernel.len() != 1416 { return None; }
+    // Clear only the displacement of the unique call, and only after
+    // decoding it against the adapter and kernel in this relink.
+    let word = load32(&adapter,284);
+    if word >> 26 != 0x25 || ADAPTER +% (4 *% (direct(71,word) as u64)) != KERNEL { return None; }
+    let ok = store32(&mut adapter,284,0x94000000);
+    if !ok { return None; }
+    let a = std::sha256::hex(&adapter);
+    let k = std::sha256::hex(&kernel);
+    if !equal(&a,b"b95dd0779a65cafde124e8236b36805e091702b159bbcdc350ccd6c132101c0d") ||
+       !equal(&k,b"61b09af387cde41e7e63abfae5aa5bdc12e86409abc4313c2f09a13fead815c2") { return None; }
+    let mut out = writer();
+    put(&mut out,b"{\"adapter\":\""); put(&mut out,&a);
+    put(&mut out,b"\",\"kernel\":\""); put(&mut out,&k); put(&mut out,b"\"}");
+    let normalized = finish(out)?;
+    inspect(&raw,tests,&normalized)
+}

@@ -1,10 +1,84 @@
 """Lexical control dependence of every multiply assigned decoder operand."""
-from collections import defaultdict
+from collections import defaultdict, namedtuple
+import json
+from pathlib import Path
 import re
 
 import execution_provenance as ep
 
 check, encode = ep.check, ep.encode
+
+
+# A decoder keeps both original texts for the independent exit and
+# location checks. Only lexical path reconstruction uses the adapted pair.
+Decoder = namedtuple("Decoder","body code fields source target observed generated")
+
+
+def event_rows(mode,rows):
+    from operand_proofs import run_checker, serialized
+    rules = Path(__file__).with_name("inner_events")/"events.json"
+    return json.loads(run_checker("reconciliation/inner_events",[mode],
+                                  [serialized(rows),rules.read_bytes()]))
+
+
+def observations(texts):
+    marked = event_rows("mark",[normalize(text).splitlines() for text in texts])
+    calls = [source_paths(text)["#calls"] for text in marked]
+    tagged = event_rows("source",[[what for _,_,what in row] for row in calls])
+    return [[((kind,value),row[i][0],row[i][1]) for i,kind,value in group]
+            for row,group in zip(calls,tagged,strict=True)]
+
+
+def observed_c(flow,rows=None):
+    if rows is None:
+        rows, = event_rows("generated",[flow.lines])
+    return [((kind,value),flow.paths[i],i) for i,kind,value in rows]
+
+
+def decoder_corpus(args,*,source=True,target=True):
+    import execution_dimensions as dims
+    import operand_proofs as proof
+    abi = ep.abi
+    tree = args.packet/"inputs/new/arm-v9.4-a"
+    files = {k:dims.read(tree/k,12<<20,h).decode()
+             for k,h in abi.source.pin.arm(tree,"new")[0]["inputs"]}
+    _,bodies = abi.source_syntax(files)
+    shapes = abi.dec.read_source({k:files[k] for k in abi.source.INSTRUCTIONS})
+    info,raw = dims.pinned(args.arm/"compiler/execution-formals",abi.REPORT)
+    _,dispatch = dims.pinned(args.arm/"compiler/formals",abi.dec.REPORT)
+    _,closed = dims.pinned(args.operands/"sites",proof.SITE_REPORT)
+    sites = json.loads(raw["sites.json"])
+    bindings = json.loads(dispatch["bindings.json"])
+    order = json.loads(closed["labels.json"])
+    model = dims.read(args.arm/"compiler/fixed/arm-v9.4-a/c/armv9.c",512<<20,abi.dec.MODEL)
+    spans = abi.census.index(model)
+    rows,originals = [],{}
+    for k,r in sites.items():
+        name,actuals,body = bodies[k]
+        shape = shapes[k]
+        fields = dict(zip(map(abi.encode,shape.args),shape.slices,strict=True))
+        code = model[spans[k]].decode()
+        params,_ = abi.head(code,k)
+        rows.append([k,r["target"],r["calls"],r["pruned"],name,actuals,
+                     abi.dec.shape(shape.args),shape.pattern,list(fields),shape.slices,
+                     bindings[k]["slices"],params,abi.CALL.findall(code),body,code])
+        originals[k] = body,code,fields
+    adapted = event_rows("corpus",[rows,order])
+    del rows
+    result = {}
+    # Bound the size of the temporary C statement arrays independently
+    # of the number of decoders. Line indices are local to each function.
+    names = list(originals)
+    check(len(adapted)==len(names),"missing adapted decoder")
+    for i in range(0,len(names),128):
+        keys = names[i:i+128]
+        inputs = adapted[i:i+128]
+        targets = [originals[k][1] if c is None else c for k,(_,_,c) in zip(keys,inputs,strict=True)]
+        obs = observations([text for _,text,_ in inputs]) if source else [None]*len(keys)
+        gen = event_rows("generated",[prepare(c).splitlines() for c in targets]) if target else [None]*len(keys)
+        for k,(s,_,_),c,a,b in zip(keys,inputs,targets,obs,gen,strict=True):
+            result[k] = Decoder(*originals[k],s,c,a,b)
+    return result,info,files,model,spans
 
 
 def normalize(s):

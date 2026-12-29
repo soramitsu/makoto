@@ -12,7 +12,7 @@ from tempfile import TemporaryDirectory
 
 import dispatch_c
 from dispatch_c import read_source
-import regenerate_sail
+import sail_preflight
 import top_control
 import top_correction
 
@@ -20,6 +20,7 @@ HERE = Path(__file__).resolve().parent
 check, pin = dispatch_c.check, dispatch_c.pin
 MODEL = "ab457ba8338739e152a52cc057c2b1f256776736fba93196a8bc6d40ac839748"
 REPORT = "a167b4995bd866a06ffaf3565e002a376090b84dd0f39b94160a980b3d7521f0"
+VARIANT = "a4f86c4182cbf9f25dea2db3366d624ce68f0f59cc694ff5f5c266b652ac6cfc"
 LINKED = "e89e25ba6c81f84e4509a2e2fe9e7295ee0e148b0b9c93cc21f882edb8a9b74a"
 BINDINGS = "a16ab37549ca19a900dddfbcbe506eaa23628e65785da0fbba5cc0199183498b"
 FORMALS = "abd527e3a207b3ec5f12d48bada309f4259748971247875646b60fc309156c7d"
@@ -57,7 +58,7 @@ def probe_streams(src,checked):
 
 
 def run_probe(packet,work,gmp,model,src,gen):
-    lib = regenerate_sail.stage_library(packet/"inputs/releases/sail-0.19.tbz",work/"lib")
+    lib = sail_preflight.stage_library(packet/"inputs/releases/sail-0.19.tbz",work/"lib")
     trial("runtime",lib["library"])
     data = harness(model,gen[4],src[0])
     (work/"dispatch.c").write_bytes(data)
@@ -266,13 +267,11 @@ def verified(files, reports):
 
 
 def linked_modules(dispatch, wrappers, selection, pending):
-    import dispatch_pending
-    import top_variant_archive as variant
     return links(["sources",HERE,dispatch,wrappers,pending],
                  pin.read(dispatch/"report.json",2<<20,REPORT),
-                 pin.read(wrappers/"report.json",2<<20,variant.REPORT),
+                 pin.read(wrappers/"report.json",2<<20,VARIANT),
                  pin.read(selection,2<<20),
-                 pin.read(pending/"report.json",1<<20,dispatch_pending.PIN))
+                 pin.read(pending/"report.json",1<<20,PENDING))
 
 
 def binding_inputs(packet, arm, selection, formals):
@@ -329,9 +328,9 @@ RETAIL_OBSERVATIONS = "b416c483c5bf68ddc92130f0b8b872c1e3910c4ab6e10fb72a5a740f4
 
 
 def retail_inputs(bundle,packet,dispatch):
-    import branch_replay
+    import branch_helpers
     import trajectory
-    prior = trajectory.closure(branch_replay.inputs(bundle)[1],"BodyTrajectory")
+    prior = trajectory.closure(branch_helpers.replay_inputs(bundle)[1],"BodyTrajectory")
     report = json.loads(pin.read(dispatch/"report.json",1<<20,REPORT))
     files = {k:pin.read(dispatch/(k+".lean"),2<<20,h).decode() for k,h in report["modules"].items()}
     support = trajectory.closure(files,"DispatchProgram")
@@ -408,6 +407,114 @@ def record(model,src,gen,files,stats,reports,probe):
     return {**stats,"audited":verified(files,reports),"reports":reports,"probe":probe}
 
 
+PENDING = "e5d44c80ef33e94c9c7ca73eb166d5ae7c173b6cf514695f829638f325570743"
+
+
+def faults(mode, *inputs):
+    return invoke("pending_faults", [mode], *inputs)
+
+
+def fault_cases(packet):
+    source = read_source(packet / "inputs/new/arm-v9.4-a")
+    request, response, _ = probe_streams(source, set())
+    return json.loads(faults("select", request, response))
+
+
+def fault_models(args, reset):
+    # The C sources in an archive are never linked. Derive the patched
+    # observer and the original stop site from the two local models.
+    original = pin.read(args.packet / "toolchain/arm-v9.4-a/armv9.c", 512 << 20, MODEL)
+    anchors = pin.read(HERE / "pending_faults/anchors.json", 1 << 16)
+    check(json.loads(anchors)[0] == top_correction.RETHROW, "different rethrow block")
+    stopped = faults("mark", original, anchors)
+    machine = (HERE / "thumb_machine.c").read_bytes()
+    launch = (stopped, reset.abi(original).encode(), machine) if args.out else None
+    del original
+    model = args.model.read_bytes()
+    header, driver = faults("fixed", model, reset.abi(model).encode(), machine).split(b"\0")
+    inputs = dict(marked=digest(stopped), runtime=reset.NEW_RUNTIME, model=digest(model), sites=REPORT)
+    return launch, inputs, header, driver, machine
+
+
+def fault_run(args, reset, cases, folder, header, driver, stopped=None):
+    folder.mkdir()
+    (folder / "thumb_abi.h").write_bytes(header)
+    name = "thumb_machine.c" if stopped is not None else "escaped.c"
+    (folder / name).write_bytes(driver)
+    sail_preflight.stage_library(args.packet / "inputs/releases/sail-0.19.tbz", folder / "lib")
+    for filename, expected in reset.NEW_RUNTIME.items():
+        (folder / filename).write_bytes(reset.checked(folder / "lib" / filename, expected))
+    names = [name, "elf.c", "rts.c", "sail.c", "sail_failure.c", "sail_config.c", "cJSON.c"]
+    compiler, gmp = str(args.clang.resolve()), args.gmp.resolve()
+    flags = [compiler, "-O0", "-DHAVE_SETCONFIG", "-I", str(gmp / "include")]
+    if stopped is not None:
+        (folder / "armv9.c").write_bytes(stopped)
+        subprocess.run(flags + ["-w", "-Dmain=armv9main", "-c", "armv9.c"], cwd=folder, check=True)
+    obj = "armv9.o" if stopped is not None else args.object.resolve()
+    subprocess.run(flags + [*names, obj, "-L", str(gmp / "lib"), "-lgmp", "-lz", "-o", "machine"],
+                   cwd=folder, check=True)
+    traces = {}
+    for key, row in cases.items():
+        call = subprocess.run([folder / "machine", *map(str, row["ram"])], cwd=folder,
+                              capture_output=True, timeout=60)
+        status = 86 if stopped is not None else 0
+        check(not call.stderr and call.returncode == status, "wrong exception status " + key)
+        if stopped is not None:
+            print(key, call.returncode, call.stdout.splitlines()[-1][-100:], flush=True)
+            traces[key] = dict(row, stdout=call.stdout.decode())
+        else:
+            traces[key] = call.stdout.decode()
+    sha = sail_preflight.file_sha
+    program = sha(folder / "machine")
+    if stopped is not None:
+        version = subprocess.check_output([compiler, "--version"], text=True).splitlines()[0]
+        reset.write_json(folder / "traces.json", traces)
+        reset.write_json(folder / "build.json", dict(model=digest(stopped), inputs=reset.NEW_RUNTIME,
+                         compiler=version, object=sha(folder / "armv9.o"), program=program))
+    else:
+        reset.write_json(folder / "exits.json", traces)
+        reset.write_json(folder / "repaired.json", dict(model=sha(args.model), object=sha(obj),
+                         program=program, header=digest(header), driver=digest(driver)))
+
+
+def reset_faults(args):
+    import thumb_reset as reset
+    cases = fault_cases(args.packet)
+    if args.controls:
+        result = faults("challenge", cases, (args.archive / "traces.json").read_bytes(),
+                        (args.archive / "exits.json").read_bytes(), (args.reference / "original.json").read_bytes())
+        print(result.decode(), end="")
+        return
+    launch, inputs, header, driver, machine = fault_models(args, reset)
+    before = after = args.archive
+    if args.out:
+        work = args.work.resolve()
+        work.mkdir()
+        before, after = work / "stopped", work / "escaped"
+        stopped, base, observer = launch
+        fault_run(args, reset, cases, before, base, observer, stopped)
+        fault_run(args, reset, cases, after, header, driver)
+    files = {path.name: path.read_bytes() for path in
+             (before / "traces.json", before / "build.json", after / "exits.json", after / "repaired.json")}
+    baseline = pin.read(args.reference / "original.json", 1 << 20, reset.TRACE_PINS["original"])
+    report, body = faults("qualify", cases, files["traces.json"], files["exits.json"], baseline,
+                          files["build.json"], files["repaired.json"], args.build.read_bytes(), inputs,
+                          header, driver, (HERE / "DispatchPending.lean").read_bytes(), machine).split(b"\0")
+    result = json.loads(report)
+    if args.archive:
+        old = pin.read(args.archive / "report.json", 1 << 20, PENDING)
+        check(json.loads(old) == result and (args.archive / "PendingCases.lean").read_bytes() == body,
+              "wrong pending report")
+        print("Matched 23 reset paths through unmatched exceptions. No program execution.")
+    else:
+        args.out.mkdir()
+        for name, data in files.items():
+            (args.out / name).write_bytes(data)
+        (args.out / "PendingCases.lean").write_bytes(body)
+        reset.write_json(args.out / "report.json", result)
+        print(result["encodings"], result["tags"], sail_preflight.file_sha(args.out / "report.json"))
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     mode = p.add_mutually_exclusive_group()
@@ -415,6 +522,10 @@ def main():
     mode.add_argument("--signatures",action="store_true",help="audit Sail and C decoder signatures")
     mode.add_argument("--linked",action="store_true",help="link wrapper and pending proof inputs")
     mode.add_argument("--bindings",action="store_true",help="audit formal arguments for the linked proof")
+    mode.add_argument("--reset-faults",action="store_true",help="replay the unmatched instruction catch")
+    p.add_argument("--controls",action="store_true",help="check the archived reset fault mutations")
+    for field in ("reference", "build", "work", "clang", "object"):
+        p.add_argument("--"+field,type=Path)
     p.add_argument("original",type=Path,nargs="?")
     for name in ("packet","bundle","arm","model","formals","selection","dispatch","wrappers","pending"):
         p.add_argument("--"+name,type=Path)
@@ -426,6 +537,18 @@ def main():
     dest.add_argument("--out",type=Path, help="fresh proof and native run, in a new folder")
     dest.add_argument("--archive",type=Path, help="re-extract inputs and validate earlier data only")
     args = p.parse_args()
+    if args.reset_faults:
+        if args.original or not args.packet or not args.reference:
+            p.error("supply --packet and --reference for --reset-faults")
+        if args.controls and not args.archive:
+            p.error("--controls requires --archive")
+        if not args.controls and not (args.model and args.build):
+            p.error("supply --model and --build for reset faults")
+        if args.out and not (args.work and args.gmp and args.clang and args.object):
+            p.error("supply work, GMP, Clang and Arm object")
+        return reset_faults(args)
+    if args.controls or args.reference or args.work or args.clang or args.object or args.build:
+        p.error("these options require --reset-faults")
     if args.retail:
         if args.original or not args.bundle or not args.packet or not args.dispatch:
             p.error("supply --bundle --packet and --dispatch")

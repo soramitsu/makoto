@@ -106,7 +106,7 @@ Lean proof checks each block against the raw instructions, including the
 stores and the transition to the scalar tail with fewer than 16 bytes
 remaining. The queue refuses proposals requiring more than 65,536 visits.
 
-The independent [symbolic observer](../../crc64_edges.py) checks that every
+The independent [symbolic observer](../../crc64_machine/src/edges.mkt) checks that every
 scalar write uses the source byte forms at the corresponding offset. The
 [scalar pass](src/crc_edges.mkt) checks each reported instruction, decoded
 address and width against the minimum length for that path. It covers

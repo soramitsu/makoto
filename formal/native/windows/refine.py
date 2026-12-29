@@ -10,11 +10,11 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+from subprocess import check_output as emit_core, run as check_mutation
 import sys
 import tempfile
 
 import approval
-import core_link
 import receipt
 
 
@@ -59,10 +59,6 @@ def parsed_image(arch, image):
     return run_checker("windows/pe_cases", [], [encoded(image)]).decode()
 
 
-def observation(output, status, error=b"", live=()):
-    return f"⟨{list(output)}, {status}, {list(error)}, {list(live)}⟩"
-
-
 def pair_examples():
     for data, status, config in json.loads(entry_source("samples", pairs=PAIR_INPUTS)):
         yield bytes.fromhex(data), status, config
@@ -88,7 +84,8 @@ def entry_proof(arch, binary, name, output, status, mutations):
     if name in ("pair", "octet"):
         code = "import Lean\n" + code + parsed_image(arch, image)
     if mutations and name == "transfer":
-        code += controls(arch, binary, output, status)
+        code += entry_source("controls", arch=arch, image=binary.hex(), layout=image,
+                             output=output.hex(), status=status)
     return scenarios, code
 
 
@@ -149,15 +146,7 @@ def axioms(title):
 
 
 def check_entries(log, scenarios):
-    counts = {}
-    for title, _, _ in scenarios:
-        if len(log) < 2 or not log[0].startswith("Except.ok ") or log[1] != axioms(title):
-            raise ValueError(f"unexpected Windows dependencies or execution for {title}: {log}")
-        counts[title] = int(log[0].removeprefix("Except.ok "))
-        log = log[2:]
-    if log != ([axioms("pair_suffix")] if "pair_1122" in counts else []):
-        raise ValueError(f"unexpected Lean output: {log}")
-    return counts
+    return json.loads(entry_source("log", names=[row[0] for row in scenarios], log=log))
 
 
 def byte_block(start):
@@ -203,59 +192,6 @@ def read_inputs(directory, jobs):
     check("OctetContract")
 
 
-def binding_controls(arch, binary, raw, verdict):
-    # Recompute the Ofuda identity for the open obligation, so a stale
-    # digest alone cannot account for its rejection.
-    edited = json.loads(raw)
-    edited["obligations"][0]["status"] = "open"
-    changed = json.dumps(edited, sort_keys=True, separators=(",", ":")).encode()
-    other = "aarch64" if arch == "x86_64" else "x86_64"
-    for target, image, cert, record in [
-        (other, binary, raw, verdict),
-        (arch, binary + b"!", raw, verdict),
-        (arch, binary, raw + b"!", verdict),
-        (arch, binary, raw, dict(verdict, policy=verdict["ofuda"])),
-        (arch, binary, raw, dict(verdict, outcome="refused")),
-        (arch, binary, changed, dict(verdict, ofuda=receipt.digest("ofuda", changed))),
-    ]:
-        try:
-            receipt.bind("transfer", FIXTURES["transfer"], target, image, cert, record)
-        except ValueError:
-            continue
-        raise ValueError("admitted a changed release or verifier record")
-
-
-def controls(arch, binary, output, status):
-    # Exercise the machine layer directly, past the receipt's digest check.
-    image = receipt.parse_image(binary, arch)
-    base, text = image["code"], bytes.fromhex(image["bytes"])
-    if binary.count(text) != 1 or binary.count(b"true ") != 1:
-        raise ValueError("ambiguous transfer control location")
-    entry = binary.index(text) + image["entry"] - base
-    trap = bytes.fromhex("000020d4" if arch == "aarch64" else "cc")
-    stopped = binary[:entry] + trap + binary[entry + len(trap):]
-    literal = binary.replace(b"true ", b"True ")
-    changed = b"T" + output[1:]
-    if changed == output or literal == binary:
-        raise ValueError("ineffective transfer control")
-    other = "x86_64" if arch == "aarch64" else "aarch64"
-    return f"""
-#guard (program.bind fun p => run p 1 (initial p)).isNone
-#guard observe program {{}} != some {observation(output, status+1)}
-#guard observe program {{}} != some {observation(changed, status)}
-{program(other, binary, "wrongTarget")}
-#guard wrongTarget.isNone
-{program(arch, binary.replace(b"WriteFile", b"OtherFile"), "wrongAPI")}
-#guard wrongAPI.isNone
-{program(arch, binary[:-1], "truncated")}
-#guard truncated.isNone
-{program(arch, stopped, "trapped")}
-#guard trapped.isSome && (observe trapped {{}}).isNone
-{program(arch, literal, "edited")}
-#guard observe edited {{}} == some {observation(changed, status)}
-"""
-
-
 def output_controls(arch, inputs, entries):
     # Cover every output prefix and uniform chunk cap in all seven writers.
     rows = [(name, inputs[name].hex(), entries[name]["stdout_hex"])
@@ -266,22 +202,26 @@ def output_controls(arch, inputs, entries):
 def reference(kamotsu, name, core):
     source = HERE / "fixtures" if name in ("octet", "workspace", "pair") else ROOT / "examples"
     package = source / name
-    out, status = receipt.reference(kamotsu, package, core)
-    if name == "octet":
-        if (out, status) != (b"", 77):
-            raise ValueError("wrong reference EOF behavior")
-        for value in range(256):
-            result = receipt.reference(kamotsu, package, core, bytes([value]))
-            if result != (b"", (value + 1) % 256):
-                raise ValueError(f"wrong reference behavior on byte {value}")
-    elif name == "pair":
-        for data, expected, _ in pair_examples():
-            actual = receipt.reference(kamotsu, package, core, data) if data else (out, status)
-            if actual != (b"", expected):
-                raise ValueError(f"wrong reference behavior for pair input {data.hex()}")
-    elif status != (36 if name == "workspace" else 0):
-        raise ValueError("wrong reference exit status")
-    return out, status
+    inputs = json.loads(entry_source("inputs", name=name, pairs=PAIR_INPUTS, runs=[]))
+    runs = []
+    for data in inputs:
+        output, status = receipt.reference(kamotsu, package, core, bytes.fromhex(data))
+        runs.append((data, output.hex(), status))
+    entry_source("reference", name=name, pairs=PAIR_INPUTS, runs=runs)
+    return bytes.fromhex(runs[0][1]), runs[0][2]
+
+
+def export_core(makotoc, directory, entries):
+    root = directory / "core"
+    root.mkdir()
+    env = dict(os.environ, PATH="", KAMOTSU_EVIDENCE_CACHE="off")
+    for writers, parent in ((False, HERE / "fixtures"), (True, ROOT / "examples")):
+        for name in receipt.core_plan(writers)["names"]:
+            package = parent / name
+            emitted = emit_core([makotoc.resolve(), "emit-core", package], cwd=package,
+                                env=env, stdin=subprocess.DEVNULL)
+            raw = run_checker(receipt.PROJECTION, ["--emitted", name], [encoded(entries), emitted])
+            (root / f"{name}.json").write_bytes(raw)
 
 
 def check_inventory(inputs, unsigned):
@@ -310,11 +250,10 @@ def audit(args, directory, inputs):
         raw = (inputs / f"{name}.ofuda").read_bytes()
         binary = (inputs / f"{name}.exe").read_bytes()
         verdict = json.loads((inputs / f"{name}.json").read_bytes())
-        core, build = receipt.bind(name, count, args.arch, binary, raw, verdict)
+        core, build = receipt.bind(name, count, args.arch, binary, raw, verdict,
+                                   controls=args.mutations and name == "transfer")
         output, status = reference(args.kamotsu, name, core)
         scenarios, code = entry_proof(args.arch, binary, name, output, status, args.mutations)
-        if args.mutations and name == "transfer":
-            binding_controls(args.arch, binary, raw, verdict)
         steps = check_entries(compile_module(directory, name.capitalize(), code), scenarios)
         print(f"{args.arch} {name}: {steps}, {len(output)} bytes, exit {status}", flush=True)
         return name, dict(core=core, obligations=count, toolchain=build,
@@ -326,9 +265,9 @@ def audit(args, directory, inputs):
         entries = dict(workers.map(check_fixture, FIXTURES.items()))
     if len({entry["toolchain"] for entry in entries.values()}) != 1:
         raise ValueError("mixed toolchain builds in Windows release export")
-    core_link.export(args.makotoc, directory, entries)
-    core_link.programs(directory, entries)
-    core_link.programs(directory, entries, writers=True)
+    export_core(args.makotoc, directory, entries)
+    receipt.core_programs(directory, entries)
+    receipt.core_programs(directory, entries, writers=True)
     if args.mutations:
         binaries = {name: (inputs / f"{name}.exe").read_bytes() for name in FIXTURES}
         compile_module(directory, "OutputTests", output_controls(args.arch, binaries, entries))
@@ -438,13 +377,15 @@ def contract_entries(args):
 def reject_contract(directory, label, code, expected):
     # Require the kernel to reject this particular equality. A bad import,
     # timeout, parser error or an ineffective mutation is a failed control.
-    result = subprocess.run(["lean", "-s", "131072", "-j", "2", "--stdin"], input=code,
+    result = check_mutation(["lean", "-s", "131072", "-j", "2", "--stdin"], input=code,
                             cwd=directory, env=dict(os.environ, LEAN_PATH=str(directory)),
                             capture_output=True, encoding="utf-8", timeout=300)
-    if (result.returncode != 1 or result.stderr or result.stdout.count("error:") != 1
-            or "error: (kernel) declaration type mismatch" not in result.stdout
-            or expected not in result.stdout):
-        raise ValueError(f"failed {label} control: {result.stdout[:800]} {result.stderr[:300]}")
+    request = encoded(dict(mode="rejection", status=result.returncode, stdout=result.stdout,
+                           stderr=result.stderr, expected=expected))
+    try:
+        run_checker(receipt.CORE_SOURCES, [], [request])
+    except ValueError as error:
+        raise ValueError(f"failed {label} control: {result.stdout[:800]} {result.stderr[:300]}") from error
     print(f"rejected {label}", flush=True)
 
 
@@ -453,8 +394,8 @@ def contract_controls(directory, proofs, entries, *, writers):
     names = ("mask", "transfer") if writers else ("octet", "pair")
     request = dict(mode="mutations", writers=writers)
     if not writers:
-        request["files"] = core_link.file_rows(receipt.specifications("octet"))
-    inputs = [encoded(request), *(core_link.read_core(proofs, entries, name) for name in names)]
+        request["files"] = receipt.spec_rows(receipt.specifications("octet"))
+    inputs = [encoded(request), *(receipt.read_core(proofs, entries, name) for name in names)]
     rows = json.loads(run_checker("windows/core_sources", [], inputs))
     expected = ("projectCore",) * 2 if writers else ("read files", "projectCore", "projectCore")
     for (label, equality, code), required in zip(rows, expected, strict=True):
@@ -466,8 +407,8 @@ def contract_controls(directory, proofs, entries, *, writers):
 def replay_contracts(directory, proofs, entries, *, mutations=False):
     prepare_toolchain(directory)
     # Never run Lean code or load object files supplied by the archive.
-    generated = {"CorePrograms": core_link.programs(proofs, entries),
-                 "WriterPrograms": core_link.programs(proofs, entries, writers=True)}
+    generated = {"CorePrograms": receipt.core_programs(proofs, entries),
+                 "WriterPrograms": receipt.core_programs(proofs, entries, writers=True)}
     checked = {"Lean", "Std"}
 
     def prepare(module):
@@ -482,12 +423,11 @@ def replay_contracts(directory, proofs, entries, *, mutations=False):
 
     for writers in (False, True):
         prepare("WriterCorrect" if writers else "SourceCorrect")
-        for name in core_link.theorems(writers):
-            raw = core_link.read_core(proofs, entries, name)
-            proof = core_link.contract_proof(name, raw)
+        for name in receipt.core_plan(writers)["theorems"]:
+            raw = receipt.read_core(proofs, entries, name)
+            proof = receipt.proof_source("contract", name, raw)
             log = compile_module(directory, name.capitalize() + "Public", proof)
-            if log != [axioms(name + "_contract_checked")]:
-                raise ValueError(f"unexpected contract proof dependencies for {name}")
+            receipt.check_proof_log("contract", name, log)
             print(f"{name} public contracts checked", flush=True)
         if mutations:
             contract_controls(directory, proofs, entries, writers=writers)
@@ -513,7 +453,8 @@ READER = "windows/reader_plans"
 def reader_input(arch, image, raw, bound):
     receipt.parse_image(image, arch)
     return entry_source("reader", arch=arch, image=image.hex(), core=raw.hex(), bound=bound,
-                        term=core_link.source_program(raw), tree=core_link.tree(json.loads(raw)))
+                        term=run_checker(receipt.PROJECTION, [], [b"reader", raw]).decode(),
+                        tree=run_checker(receipt.CORE_SOURCES, [], [encoded(dict(mode="tree")), raw]).decode())
 
 
 def reader_binding(inputs, arch, *, signed=False):

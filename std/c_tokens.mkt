@@ -382,3 +382,83 @@ pub fn definition_spans(code: &[u8], prefix: &[u8]) -> Option<Vec<[usize;4]>> {
     if out.len() > code.len() { return None; }
     Some(out)
 }
+
+pub fn selected_definitions(code: &[u8], prefix: &[u8], names: &[u8]) -> Option<Vec<[usize;2]>> {
+    let spans = definition_spans(&code,&prefix)?;
+    let mut wanted = std::byte_pool::pool();
+    let mut result_rows: Vec<[usize;2]> = vec_new();
+    let mut at = 0usize;
+    while at < names.len()
+        decreases names.len()-at
+    {
+        let stop = find(&names,b" ",at);
+        if stop <= at || stop > names.len() { return None; }
+        let id = std::byte_pool::intern(&mut wanted,&names[at..stop])?;
+        if id != result_rows.len() { return None; }
+        let ok = vec_try_reserve(&mut result_rows,1);
+        if !ok { return None; }
+        vec_push(&mut result_rows,[0usize,0usize]);
+        if stop == names.len() { break; }
+        at = stop+1;
+        if at == names.len() { return None; }
+    }
+    let mut found = 0usize;
+    for i in 0usize..spans.len() {
+        if i >= spans.len() { return None; }
+        let span = spans[i];
+        let start = span[0];
+        let stop = span[1];
+        if stop <= start || stop > code.len() { return None; }
+        match std::byte_pool::locate(&wanted,&code[start..stop]) {
+            Some(j) => {
+                if j >= result_rows.len() || span[2] >= span[3] || span[3] > code.len() ||
+                   result_rows[j][1] != 0 || found >= result_rows.len() { return None; }
+                result_rows[j] = [span[2],span[3]];
+                found += 1;
+            },
+            None => {},
+        }
+    }
+    if found != result_rows.len() || found > names.len() || found > code.len() { return None; }
+    Some(result_rows)
+}
+
+// Token classes for the two pointer invocation patterns excluded by
+// application_words. Strings and unrelated punctuation break either run.
+fn application_token(c: u8) -> u8 {
+    if c == 40 { return 1; }
+    if c == 42 { return 2; }
+    if word(c) { return 3; }
+    if c == 41 { return 4; }
+    0
+}
+
+pub fn application_words(text: &[u8]) -> Option<Vec<[usize;2]>> {
+    let mut found: Vec<[usize;2]> = vec_new();
+    let mut previous = [0u8;4];
+    let mut last = [0usize;2];
+    let mut pos = 0usize;
+    while pos < text.len()
+        decreases text.len()-pos
+    {
+        let token = next(&text,pos)?;
+        if token.start >= token.end { break; }
+        let tag = application_token(text[token.start]);
+        if tag == 1 {
+            if previous[0] == 1 && previous[1] == 2 && previous[2] == 3 && previous[3] == 4 {
+                return None;
+            }
+            if previous[3] == 3 {
+                let room = vec_try_reserve(&mut found,1);
+                if !room { return None; }
+                vec_push(&mut found,last);
+            }
+        }
+        if tag == 2 && previous[2] == 4 && previous[3] == 1 { return None; }
+        previous = [previous[1],previous[2],previous[3],tag];
+        last = [token.start,token.end];
+        pos = token.end;
+    }
+    if found.len() > text.len() { return None; }
+    Some(found)
+}

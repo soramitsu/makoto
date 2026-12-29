@@ -87,3 +87,38 @@ pub fn tree(root: &[u8], entries: usize, depth: usize, bytes_per_file: u64) -> O
     if files.len() > 0 && doc.len() <= 2 { return None; }
     Some(doc)
 }
+
+pub fn verify(root: &[u8], manifest: &[u8], flat: bool, limit: u64) -> bool {
+    if root.len() == 0 { return false; }
+    let doc = match std::json_object::checked(&manifest) {
+        Some(value) => value,
+        None => { return false; },
+    };
+    let rows = match std::json_value::member_offsets(&doc,0) {
+        Some(list) => list,
+        None => { return false; },
+    };
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return false; }
+        let name = match std::json_value::string(&doc,rows[i].key) {
+            Some(path) => path,
+            None => { return false; },
+        };
+        if !std::path::is_normal_relative(&name) ||
+           (flat && std::bytes::find(&name,b"/",0) < name.len()) { return false; }
+        let expected = match std::json_value::string(&doc,rows[i].value) {
+            Some(hash) => hash,
+            None => { return false; },
+        };
+        if expected.len() != 64 { return false; }
+        let path = match std::path::join(&root,&name) {
+            Ok(path) => path,
+            Err(_) => { return false; },
+        };
+        match std::file_snapshot::digest(&path,limit) {
+            Ok(data) => { if !std::bytes::equal(&expected,&data.hash) { return false; } },
+            Err(_) => { return false; },
+        }
+    }
+    true
+}

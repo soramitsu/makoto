@@ -1,0 +1,72 @@
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::ends_with;
+use std::bytes::equal;
+use std::json::field;
+use std::json_object::checked;
+use std::json_object::get;
+use std::json_object::index;
+use std::json_value::string;
+
+fn join(root: &[u8], file: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match std::path::join(&root,&file) { Ok(path) => Some(path), Err(_) => None, }
+}
+
+fn read(root: &[u8], file: &[u8], limit: usize) -> Option<Vec<u8>> uses alloc, fs {
+    let path = join(&root,&file)?;
+    match std::file_snapshot::read(&path,limit) { Ok(data) => Some(data), Err(_) => None, }
+}
+
+// Obtain paths from the actual directory listing, never from untrusted
+// report keys. Hash only immediate Lean sources, including generated parts.
+fn matches(root: &[u8], doc: &[u8]) -> Option<()> uses alloc, fs {
+    let hashes = index(&doc,field(&doc,0,b"source_sha256"))?;
+    let files = match std::directory::names(&root,1048576) {
+        Ok(names) => names, Err(_) => { return None; },
+    };
+    let mut found = 0usize;
+    for i in 0usize..files.len() {
+        if i >= files.len() { return None; }
+        if !ends_with(&files[i],b".lean") { continue; }
+        let pos = get(&hashes,&files[i])?;
+        let expected = string(&doc,pos)?;
+        let path = join(&root,&files[i])?;
+        let actual = match std::file_snapshot::digest(&path,0x1fffffffffffffff) {
+            Ok(d) => d, Err(_) => { return None; },
+        };
+        if !equal(&expected,&actual.hash) || found >= hashes.keys.len() { return None; }
+        found += 1;
+    }
+    if found != hashes.keys.len() { return None; }
+    Some(())
+}
+
+pub fn load(root: &[u8], pin: &[u8]) -> Option<Vec<u8>> {
+    if root.len() == 0 || pin.len() == 0 { return None; }
+    let tool = read(&root,b"lean-toolchain",16384);
+    let valid = match tool { Some(data) => equal(&data,&pin), None => false, };
+    if !valid {
+        eprint_bytes(b"missing or wrong Lean toolchain\n");
+        return None;
+    }
+    let raw = read(&root,b"results.json",67108864)?;
+    let doc = match checked(&raw) {
+        Some(data) => data,
+        None => {
+            eprint_bytes(b"invalid JSON or duplicate key in results.json\n");
+            return None;
+        },
+    };
+    match matches(&root,&doc) {
+        Some(_) => {},
+        None => { eprint_bytes(b"changed or missing proof sources\n"); return None; },
+    }
+    // Schedule reports identify the exact bytes, including whitespace.
+    let digest = std::sha256::hex(&raw);
+    let mut out = writer();
+    put(&mut out,&digest);
+    put(&mut out,b"\n");
+    put(&mut out,&raw);
+    finish(out)
+}

@@ -198,6 +198,13 @@ with the previous parity sweep. The Rust example accepts
 Use `--two` and `--random-two` for the 320 two-exception controls.
 See [adaptive interval subdivision](../../docs/learn-adaptive.md#adaptive-interval-subdivision).
 
+Run `adaptive.py --fifteen-two --controls` to replay the misses on
+seeds 106017 and 110061. For the previous parity sweep add
+`--previous /path/to/e2031a00/kamotsu`. The Rust example accepts
+`--fifteen-two`, `--sixteen-holdout` and `--sixteen-validation`.
+See [shorter parity sweeps](../../docs/learn-adaptive.md#shorter-parity-sweeps)
+for the two-exception costs and fresh holdouts.
+
 ## Fit the same calibration two ways
 
 Run these commands from the repository root. The first uses only

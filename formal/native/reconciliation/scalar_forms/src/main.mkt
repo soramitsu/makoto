@@ -1,0 +1,353 @@
+mod guards;
+mod resolve;
+mod render;
+use std::byte_pool::pool;
+use std::byte_pool::Pool;
+use std::byte_pool::entry;
+use std::byte_pool::size;
+use std::byte_pool::intern;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::byte_writer::put_json;
+use std::json::item;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::encoded;
+use std::bytes::equal;
+
+struct Facts {
+    guard: u8,
+    ops: Pool,
+}
+
+fn inspect(f: &mut Facts, d: &[u8], p: usize, divisor: bool, depth: usize)
+    -> Option<()> uses alloc decreases depth
+{
+    if depth == 0 || p >= d.len() { return None; }
+    if d[p] != 91 { return Some(()); }
+    let op = string(&d,item(&d,p,0))?;
+    let id = intern(&mut f.ops,&op)?;
+    let mut gate = 0u8;
+    if equal(&op,b"highest") {
+        if !is_value(&d,item(&d,p,1),b"[\"field\",19,4]") { return None; }
+        gate = 1;
+    } else if equal(&op,b"lowest") {
+        if !is_value(&d,item(&d,p,1),b"[\"field\",16,5]") { return None; }
+        gate = 2;
+    } else if divisor && is_value(&d,p,b"[\"field\",19,3]") {
+        gate = 3;
+    }
+    if gate != 0 {
+        if f.guard != 0 && f.guard != gate { return None; }
+        f.guard = gate;
+    }
+    let parts = array_offsets(&d,p)?;
+    if parts.len() == 0 { return None; }
+    for i in 1usize..parts.len() {
+        if i >= parts.len() { return None; }
+        let denominator = divisor || (i == 2 && equal(&op,b"div"));
+        inspect(&mut f,&d,parts[i],denominator,depth-1)?;
+    }
+    Some(())
+}
+
+fn source(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&d,0)?;
+    let mut gates: Vec<u8> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let mut f = Facts { guard:0, ops:pool() };
+        inspect(&mut f,&d,item(&d,rows[i],0),false,128)?;
+        let space = vec_try_reserve(&mut gates,1);
+        if !space { return None; }
+        vec_push(&mut gates,f.guard);
+    }
+    render::source(&d,&gates)
+}
+
+struct Tally {
+    names: Pool,
+    counts: [usize;64],
+}
+
+fn empty() -> Tally uses alloc { Tally { names:pool(), counts:[0usize;64] } }
+
+fn increment(t: &mut Tally, name: &[u8]) -> Option<()> uses alloc {
+    let id = intern(&mut t.names,&name)?;
+    if id >= 64 || t.counts[id] >= 2666 { return None; }
+    t.counts[id] += 1;
+    Some(())
+}
+
+fn frequencies(out: &mut Writer, t: &Tally) -> Option<()> uses alloc {
+    put(&mut out,b"{");
+    for i in 0usize..size(&t.names) {
+        if i >= 64 { return None; }
+        if i > 0 { put(&mut out,b","); }
+        let name = entry(&t.names,i)?;
+        let label = std::json_string::encode(&name)?;
+        put(&mut out,&label);
+        put(&mut out,b":");
+        number(&mut out,t.counts[i] as u64);
+    }
+    put(&mut out,b"}");
+    Some(())
+}
+
+struct Book {
+    positions: Pool,
+    calls: Pool,
+    decoders: Pool,
+    shapes: Pool,
+    locals: Pool,
+    choices: Writer,
+    instances: Writer,
+    requests: Writer,
+    ops: Tally,
+    initial: Tally,
+    counts: [usize;4],
+    guards: usize,
+    chosen: usize,
+}
+
+fn choice(d: &[u8], row: usize) -> Option<Vec<u8>> uses alloc {
+    let expr = item(&d,row,4);
+    let ty = item(&d,row,5);
+    let carrier = item(&d,row,6);
+    if is_value(&d,carrier,b"\"bool\"") && is_value(&d,expr,b"[\"bool\",\"false\"]") {
+        return std::bytes::copy(b"false");
+    }
+    if !is_value(&d,carrier,b"\"uint64_t\"") { return None; }
+    if is_value(&d,ty,b"\"bits(1)\"") && is_value(&d,expr,b"[\"lit\",\"0b0\"]") {
+        return std::bytes::copy(b"zero1");
+    }
+    if is_value(&d,ty,b"\"bits(5)\"") && is_value(&d,expr,b"[\"bits_zero\",5]") {
+        return std::bytes::copy(b"zero5");
+    }
+    if is_value(&d,ty,b"\"bits(32)\"") && is_value(&d,expr,b"[\"bits_zero\",32]") {
+        return std::bytes::copy(b"zero32");
+    }
+    None
+}
+
+fn slot(d: &[u8], decoder: usize, row: usize) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[");
+    put_json(&mut out,&d,decoder)?;
+    for j in 0usize..2 {
+        put(&mut out,b",");
+        number(&mut out,unsigned(&d,item(&d,row,j))?);
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn gate_name(out: &mut Writer, gate: u8) uses alloc {
+    if gate == 1 { put(&mut out,b"\"immh\""); }
+    else if gate == 2 { put(&mut out,b"\"imm5\""); }
+    else if gate == 3 { put(&mut out,b"\"imm3H\""); }
+    else { put(&mut out,b"\"any\""); }
+}
+
+fn belongs(d: &[u8], fields: usize, gate: u8) -> bool {
+    if gate == 1 { return is_value(&d,std::json::field(&d,fields,b"immh"),b"[19,4]"); }
+    if gate == 2 { return is_value(&d,std::json::field(&d,fields,b"imm5"),b"[16,5]"); }
+    if gate == 3 { return is_value(&d,std::json::field(&d,fields,b"imm3H"),b"[19,3]"); }
+    false
+}
+
+fn prefix(out: &mut Writer, position: &[u8]) -> Option<()> uses alloc {
+    if position.len() == 0 { return None; }
+    put(&mut out,&position[0..position.len()-1]);
+    Some(())
+}
+
+fn record(b: &mut Book, d: &[u8], decoder: usize, row: usize) -> Option<u8> uses alloc {
+    let position = slot(&d,decoder,row)?;
+    let call = std::json_array::subarray(&position,0,0,2)?;
+    let index = size(&b.positions);
+    let ordinal = intern(&mut b.positions,&position)?;
+    if index >= 2666 || ordinal != index { return None; }
+    let call_id = intern(&mut b.calls,&call)?;
+    let mut f = Facts { guard:0, ops:pool() };
+    inspect(&mut f,&d,item(&d,row,4),false,128)?;
+    for i in 0usize..size(&f.ops) {
+        let op = entry(&f.ops,i)?;
+        increment(&mut b.ops,&op)?;
+    }
+    let gate = f.guard as usize;
+    if gate >= 4 || b.counts[gate] >= 2666 { return None; }
+    b.counts[gate] += 1;
+    if std::json_value::boolean(&d,item(&d,row,7))? {
+        let selection = choice(&d,row)?;
+        increment(&mut b.initial,&selection)?;
+        if b.chosen >= 23 { return None; }
+        if b.chosen != 0 { put(&mut b.choices,b","); }
+        b.chosen += 1;
+        prefix(&mut b.choices,&position)?;
+        put(&mut b.choices,b",\"");
+        put(&mut b.choices,&selection);
+        put(&mut b.choices,b"\"]");
+    }
+    let shape = std::json_array::subarray(&d,row,4,7)?;
+    let id = intern(&mut b.shapes,&shape)?;
+    if index > 0 { put(&mut b.instances,b","); }
+    prefix(&mut b.instances,&position)?;
+    put(&mut b.instances,b",");
+    number(&mut b.instances,id as u64);
+    put(&mut b.instances,b",");
+    gate_name(&mut b.instances,f.guard);
+    for j in 2usize..4 {
+        put(&mut b.instances,b",");
+        put_json(&mut b.instances,&d,item(&d,row,j))?;
+    }
+    put(&mut b.instances,b"]");
+    Some(f.guard)
+}
+
+fn visit(b: &mut Book, d: &[u8], p: usize) -> Option<()> uses alloc {
+    let key = item(&d,p,0);
+    let name = string(&d,key)?;
+    let n = size(&b.decoders);
+    let id = intern(&mut b.decoders,&name)?;
+    if id != n { return None; }
+    let locals = array_offsets(&d,item(&d,p,2))?;
+    for i in 0usize..locals.len() {
+        if i >= locals.len() { return None; }
+        let local = encoded(&d,locals[i])?;
+        let before = size(&b.locals);
+        let index = intern(&mut b.locals,&local)?;
+        if index != before { return None; }
+    }
+    let refs = array_offsets(&d,item(&d,p,3))?;
+    let mut guard = 0u8;
+    if refs.len() == 0 { return None; }
+    for i in 0usize..refs.len() {
+        if i >= refs.len() { return None; }
+        let gate = record(&mut b,&d,key,refs[i])?;
+        if gate != 0 {
+            if guard != 0 && guard != gate { return None; }
+            guard = gate;
+        }
+    }
+    if guard != 0 {
+        if b.guards >= 40 || !belongs(&d,item(&d,p,1),guard) { return None; }
+        if b.guards > 0 { put(&mut b.requests,b","); }
+        b.guards += 1;
+        put_json(&mut b.requests,&d,key)?;
+        put(&mut b.requests,b":");
+        gate_name(&mut b.requests,guard);
+    }
+    Some(())
+}
+
+fn list(p: &Pool, sorted: bool) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[");
+    let order = if sorted { std::byte_pool::ordered(&p)? } else { vec_new() };
+    for i in 0usize..size(&p) {
+        if i > 0 { put(&mut out,b","); }
+        let mut index = i;
+        if sorted {
+            if i >= order.len() { return None; }
+            index = order[i];
+        }
+        let bytes = entry(&p,index)?;
+        put(&mut out,&bytes);
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn assemble(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&d,0)?;
+    if rows.len() != 1261 { return None; }
+    let mut b = Book { positions:pool(), calls:pool(), decoders:pool(), shapes:pool(),
+        locals:pool(), choices:writer(), instances:writer(), requests:writer(),
+        ops:empty(), initial:empty(), counts:[0usize;4], guards:0, chosen:0 };
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        visit(&mut b,&d,rows[i])?;
+    }
+    if size(&b.positions) != 2666 || size(&b.shapes) != 201 || size(&b.locals) != 576 ||
+       b.guards != 40 || b.chosen != 23 || b.counts[0] != 2539 ||
+       b.counts[1] != 99 || b.counts[2] != 26 || b.counts[3] != 2 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[{\"positions\":2666,\"decoders\":1261,\"calls\":");
+    number(&mut out,size(&b.calls) as u64);
+    put(&mut out,b",\"shapes\":201,\"operations\":");
+    frequencies(&mut out,&b.ops)?;
+    put(&mut out,b",\"locals\":576,\"guard_sites\":40,\"gates\":{");
+    for i in 0usize..4 {
+        if i > 0 { put(&mut out,b","); }
+        gate_name(&mut out,i as u8);
+        put(&mut out,b":");
+        number(&mut out,b.counts[i] as u64);
+    }
+    put(&mut out,b"},\"initial_choices\":");
+    frequencies(&mut out,&b.initial)?;
+    put(&mut out,b"},{\"positions\":");
+    let positions = list(&b.positions,false)?;
+    put(&mut out,&positions);
+    put(&mut out,b",\"forms\":");
+    let forms = list(&b.shapes,false)?;
+    put(&mut out,&forms);
+    put(&mut out,b",\"instances\":[");
+    let instances = std::byte_writer::take(&mut b.instances)?;
+    put(&mut out,&instances);
+    put(&mut out,b"],\"choices\":[");
+    let choices = std::byte_writer::take(&mut b.choices)?;
+    put(&mut out,&choices);
+    put(&mut out,b"],\"locals\":");
+    let locals = list(&b.locals,true)?;
+    put(&mut out,&locals);
+    put(&mut out,b"},{");
+    let requests = std::byte_writer::take(&mut b.requests)?;
+    put(&mut out,&requests);
+    put(&mut out,b"}]\n");
+    let lean = source(&forms)?;
+    put(&mut out,&lean);
+    finish(out)
+}
+
+fn document(index: usize) -> Option<Vec<u8>> uses env,fs,alloc {
+    let raw = std::file_args::read_argument(index,64*1024*1024)?;
+    std::json_text::compact(&raw)
+}
+
+fn run() -> Option<Vec<u8>> uses env,fs,alloc {
+    let mut buffer = [0u8;32];
+    let n = os_arg(1,&mut buffer);
+    if n <= 0 { return None; }
+    if equal(&buffer[0..n as usize],b"helpers") {
+        let sail = std::file_args::read_argument(2,64*1024*1024)?;
+        let code = std::file_args::read_argument(3,512*1024*1024)?;
+        let spans = document(4)?;
+        let templates = document(5)?;
+        return guards::helpers(&sail,&code,&spans,&templates);
+    }
+    let doc = document(2)?;
+    if equal(&buffer[0..n as usize],b"guard") {
+        let templates = document(3)?;
+        return guards::branch(&doc,&templates);
+    }
+    if equal(&buffer[0..n as usize],b"render") { return source(&doc); }
+    if equal(&buffer[0..n as usize],b"catalog") {
+        let records = resolve::resolve(&doc)?;
+        return assemble(&records);
+    }
+    if equal(&buffer[0..n as usize],b"expand") { return resolve::resolve(&doc); }
+    None
+}
+
+fn main() -> u8 uses env,fs,alloc,io {
+    match run() {
+        Some(payload) => { print_bytes(&payload); 0 },
+        None => { eprint_bytes(b"invalid scalar forms\n"); 1 },
+    }
+}

@@ -1,0 +1,137 @@
+use std::json::field;
+use std::json::count;
+use std::json::item;
+use std::json::is_value;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::bit_fields::relative;
+
+fn named(core:&[u8],section:&[u8],name:&[u8]) -> Option<[usize;2]> uses alloc {
+    let rows = array_offsets(&core,field(&core,0,&section))?;
+    let mut record = [usize::MAX;2];
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let key = field(&core,rows[i],b"name");
+        if is_value(&core,field(&core,key,b"module"),b"\"frame\"") &&
+           is_value(&core,field(&core,key,b"name"),&name) {
+            if count(&core,key)? != 2 || record[0] != usize::MAX { return None; }
+            record = [i,rows[i]];
+        }
+    }
+    if record[0] == usize::MAX { return None; }
+    Some(record)
+}
+
+// Ignore the source spans on typed expression nodes only. The structure
+// of Eq(Result, checksum(View(0), Lift(1), Lift(2))) must still be exact.
+fn node(core:&[u8],pos:usize) -> usize {
+    if field(&core,pos,b"ty") < core.len() { return field(&core,pos,b"kind"); }
+    pos
+}
+
+fn unary(core:&[u8],pos:usize,key:&[u8]) -> Option<usize> {
+    let p = node(&core,pos);
+    if count(&core,p)? != 1 { return None; }
+    let value = field(&core,p,&key);
+    if value >= core.len() { return None; }
+    Some(value)
+}
+
+fn contract(core:&[u8]) -> Option<u64> uses alloc {
+    let binding = named(&core,b"fns",b"\"crc64_xz\"")?;
+    let spec_id = named(&core,b"spec_fns",b"\"checksum\"")?;
+    let params = field(&core,binding[1],b"params");
+    if count(&core,params)? != 3 || !is_value(&core,field(&core,binding[1],b"ret"),b"{\"Int\":\"U64\"}") {
+        return None;
+    }
+    let posts = field(&core,binding[1],b"ensures");
+    if count(&core,posts)? != 1 { return None; }
+    let prop = field(&core,item(&core,posts,0),b"prop");
+    let eq = unary(&core,prop,b"Binary")?;
+    if count(&core,eq)? != 3 || !is_value(&core,item(&core,eq,0),b"\"Eq\"") ||
+       !is_value(&core,node(&core,item(&core,eq,1)),b"\"Result\"") { return None; }
+    let call = unary(&core,item(&core,eq,2),b"Call")?;
+    if count(&core,call)? != 2 || unsigned(&core,item(&core,call,0))? != spec_id[0] as u64 { return None; }
+    let args = item(&core,call,1);
+    if count(&core,args)? != 3 { return None; }
+    for i in 0usize..3 {
+        let param = item(&core,params,i);
+        if count(&core,param)? != 2 || unsigned(&core,field(&core,param,b"local"))? != i as u64 { return None; }
+        let mode = field(&core,param,b"mode");
+        if i == 0 {
+            if !is_value(&core,mode,b"\"Ref\"") { return None; }
+        } else if !is_value(&core,mode,b"\"Value\"") { return None; }
+        let arg = item(&core,args,i);
+        let local = if i == 0 { unary(&core,arg,b"View")? } else { unary(&core,arg,b"Lift")? };
+        if unsigned(&core,unary(&core,local,b"Local")?)? != i as u64 { return None; }
+    }
+    Some(binding[0] as u64)
+}
+
+fn wrapper(words:&[u32],base:u64,target:u64) -> Option<usize> {
+    if words.len() < 8 || words.len() > 16384 || base > u64::MAX-65536 || base%4 != 0 { return None; }
+    let header = [0xa9bf7bfdu32,0x910003fd,0xaa0203e8,0xeb010042];
+    for i in 0usize..4 {
+        if words[i] != header[i] { return None; }
+    }
+    if words[4]&0xff00001f != 0x54000009 || words[7]&0xff00001f != 0x54000009 ||
+       words[5] != 0xa9402809 || words[6] != 0xeb0a011f { return None; }
+    let empty = relative(4,((words[4]>>5)&0x7ffff) as u64,19,0)? as usize;
+    let ok = relative(7,((words[7]>>5)&0x7ffff) as u64,19,0)? as usize;
+    if empty < 8 || ok < 8 || empty >= 16384 || ok >= 16384 ||
+       empty+3 > words.len() || ok+4 > words.len() { return None; }
+    if empty+3 > ok && ok+4 > empty { return None; }
+    if words[empty] != 0xd2800000 || words[empty+1] != 0xa8c17bfd ||
+       words[empty+2] != 0xd65f03c0 { return None; }
+    if words[ok] != 0x8b010121 || words[ok+1] != 0xd2800000 || words[ok+2] != 0xa8c17bfd ||
+       words[ok+3]&0xfc000000 != 0x14000000 { return None; }
+    let branch = base + 4*((ok+3) as u64);
+    if relative(branch,(words[ok+3]&0x3ffffff) as u64,26,2)? != target { return None; }
+    Some(ok)
+}
+
+pub fn validate(core:&[u8],selected:&[u8],helper:&[u8],image:&[u8],report:&[u8]) -> Option<Vec<u8>> {
+    if image.len() == 0 || count(&helper,0)? != 1 { return None; }
+    let row = item(&helper,0,0);
+    if count(&helper,row)? != 2 { return None; }
+    let callee = unsigned(&helper,item(&helper,row,0))?;
+    let text = string(&helper,item(&helper,row,1))?;
+    let code = std::hex::decode(&text)?;
+    let hash = std::sha256::hex(&image);
+    let digest = string(&report,field(&report,0,b"image_sha256"))?;
+    if !std::bytes::equal(&hash,&digest) ||
+       !is_value(&report,field(&report,0,b"symbol"),b"\"_mk_crc64_xz_copy\"") ||
+       unsigned(&report,field(&report,0,b"function_start"))? != callee ||
+       code.len() == 0 || code.len()%4 != 0 ||
+       unsigned(&report,field(&report,0,b"whole_routine_words"))? != (code.len()/4) as u64 { return None; }
+    let id = contract(&core)?;
+    if unsigned(&selected,field(&selected,field(&selected,0,b"ids"),b"frame::crc64_xz"))? != id { return None; }
+    let record = field(&selected,field(&selected,0,b"entries"),b"frame::crc64_xz");
+    let base = unsigned(&selected,field(&selected,record,b"base"))?;
+    let offsets = array_offsets(&selected,field(&selected,record,b"code"))?;
+    let mut words:Vec<u32> = vec_new();
+    for i in 0usize..offsets.len() {
+        if i >= offsets.len() { return None; }
+        let w = unsigned(&selected,offsets[i])?;
+        if w > 0xffffffff { return None; }
+        let room = vec_try_reserve(&mut words,1);
+        if !room { return None; }
+        vec_push(&mut words,w as u32);
+    }
+    let ok = wrapper(&words,base,callee)?;
+    if ok >= 16384 { return None; }
+    let sites = [3usize,4,5,ok,ok+3];
+    let masks = [32u32,1,1024,65536,1];
+    for i in 0usize..5 {
+        let at = sites[i];
+        if at >= words.len() { return None; }
+        words[at] = words[at]^masks[i];
+        match wrapper(&words,base,callee) {
+            Some(_) => { return None; },
+            None => {},
+        }
+        words[at] = words[at]^masks[i];
+    }
+    std::bytes::copy(b"{\"callee\":\"_mk_crc64_xz_copy\",\"domain\":\"valid slice descriptor, start <= end <= length; immutable, nonwrapping span\",\"mutation_checks\":5,\"name\":\"frame::crc64_xz\",\"reachable_words\":15}")
+}

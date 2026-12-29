@@ -125,3 +125,21 @@ printf ',[4294995996,"%s"],[4294974128,"%s"],[4295204264,"%s"],[4295205108,"%s"]
 "$bin" reservation "$index" "$dir/spans" "$dir/linked" >"$dir/layout"
 test "$(digest "$dir/layout")" = 34387220b410666842b345e5c58fe5176041115e6c0d9fcdeffdc4a15055dd10
 echo 'Matched the destructor, incoming calls and complete reservation layout.'
+"$bin" storage "$index" "$dir/spans" "$dir/linked" >"$dir/storage"
+test "$(digest "$dir/storage")" = b14b6af6a7385978e9689315c7c4d890f9963af949b3551abd53657b775d3cc1
+test "$("$bin" storage-controls "$index" "$dir/spans" "$dir/linked")" = 37
+echo 'Verified all five imported helpers, 32 metadata edits and five function fixups.'
+
+# The bounded caller can be checked independently of the deferred
+# kernel. The public bridge reader additionally requires both callees.
+dd if="$dir/linked" bs=1 skip=3256 count=1160 of="$dir/caller" 2>/dev/null
+"$bin" bridge-caller "$dir/caller" >"$dir/transfer"
+test "$(digest "$dir/transfer")" = e702590ac8a35cf51571891a81c664c2b697721369b275051bf930318cb137fc
+"$bin" bridge-caller-controls "$dir/caller" >"$dir/transfer"
+test "$(digest "$dir/transfer")" = 962d3091c4aa0d592516747e2719dfc9c0715f39c659501e7fa36ac42eb2934c
+printf '\000\000\000\224' | dd of="$dir/caller" bs=1 seek=788 conv=notrunc 2>/dev/null
+if "$bin" bridge-caller "$dir/caller" >"$dir/out"; then exit 1; fi
+test ! -s "$dir/out"
+if "$bin" bridge-report "$dir/spans" "$index" >"$dir/out"; then exit 1; fi
+test ! -s "$dir/out"
+echo 'Verified 13 direct calls, 19 branches, 290 covered caller words and 61 focused changes.'

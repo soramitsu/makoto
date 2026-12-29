@@ -10,7 +10,7 @@ import subprocess
 import integrated_build as build
 import runtime_repair as repair
 import semantics_choices as choices
-from open_operands import check, read
+from execution_dimensions import check, read
 
 HERE = Path(__file__).resolve().parent
 COUNT = 16000

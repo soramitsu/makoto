@@ -15,7 +15,7 @@ import integrated_memory_trials as trials
 import integrated_memory_resume as resume
 import integrated_policy as policy
 import operand_proofs as proof
-from open_operands import check
+from execution_dimensions import check
 
 
 REPORT = "23637ded2f86bdb23a3cade1365de324b950d738642f2a5a87c4e801d193bb21"

@@ -17,8 +17,10 @@ with the pinned Lean installation.
   updater includes five changes to the argument and frame assumptions.
 
 The host's `domains` mode checks calls to the finalizers, digests and
-schema hash. The [independent register and memory interpreter](../../sha_digest.py)
-records the argument values as the caller executes. Makoto builds the
+schema hash. The [independent register and memory interpreter](../../sha_wrappers/src/machine.mkt)
+records argument values as each caller executes. The [call scan](../../sha_wrappers/src/main.mkt)
+reads every function and requires the same sites, callers and destinations.
+The independent `sha_loans` checker builds the
 proofs and checks that the observed calls cover the linked image.
 
 * `abi` resolves the Core type indices, checks the two context layouts

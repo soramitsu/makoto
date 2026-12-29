@@ -1,0 +1,257 @@
+// Compare generated definitions across the fixed translation and both
+// joint builds, then bind the regenerated projections to the prior tables.
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::size;
+use std::byte_pool::entry;
+use std::byte_pool::ordered;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::json::count;
+use std::json::item;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_object::index;
+use std::json_object::get;
+use std::sha256::hex;
+
+fn doc(n: usize) -> Option<Vec<u8>> uses alloc,env,fs {
+    let raw = read_argument(n,134217728)?;
+    std::json_object::checked(&raw)
+}
+
+fn name(out: &mut Writer, key: &[u8], first: bool) -> Option<()> uses alloc {
+    let quoted = std::json_string::encode(&key)?;
+    if !first { put(&mut out,b","); }
+    put(&mut out,&quoted);
+    Some(())
+}
+
+// Source keys come from the checked execution signatures. The 64 earlier
+// count projections and the later value projections each use sorted names.
+fn catalog(headers: &[u8], calls: &[u8], texts: &[u8], fixed: &[u8], joint: &[u8], policy: &[u8])
+    -> Option<Vec<u8>> uses alloc
+{
+    let targets = index(&texts,0)?;
+    let labels = array_offsets(&calls,0)?;
+    let decoders = array_offsets(&headers,0)?;
+    if targets.keys.len() != 2573 || labels.len() != 11235 || decoders.len() != 3909 { return None; }
+    let mut keys = pool();
+    for i in 0usize..labels.len() {
+        if i >= labels.len() || count(&calls,labels[i])? != 3 { return None; }
+        let key = string(&calls,item(&calls,labels[i],2))?;
+        let target = get(&targets,&key)?;
+        let id = intern(&mut keys,&key)?;
+    }
+    if size(&keys) != targets.keys.len() { return None; }
+    let mut seen = pool();
+    for i in 0usize..decoders.len() {
+        if i >= decoders.len() { return None; }
+        let key = string(&headers,item(&headers,decoders[i],0))?;
+        let fresh = intern(&mut seen,&key)?;
+        if fresh != i { return None; }
+        let id = intern(&mut keys,&key)?;
+    }
+    let order = ordered(&keys)?;
+    let mut selection = writer();
+    for i in 0usize..order.len() {
+        if i >= order.len() { return None; }
+        let key = entry(&keys,order[i])?;
+        if key.len() == 0 || std::bytes::find(&key,b" ",0) != key.len() { return None; }
+        if i != 0 { put(&mut selection,b" "); }
+        put(&mut selection,&key);
+    }
+    let names = finish(selection)?;
+    let a = std::c_tokens::selected_definitions(&fixed,b"z",&names)?;
+    let b = std::c_tokens::selected_definitions(&joint,b"z",&names)?;
+    let c = std::c_tokens::selected_definitions(&policy,b"z",&names)?;
+    let mut hashes = writer();
+    let mut bodies = writer();
+    let mut earlier = writer();
+    let mut later = writer();
+    put(&mut hashes,b"{");
+    put(&mut bodies,b"{");
+    put(&mut earlier,b"[");
+    put(&mut later,b"[");
+    let mut prior = 0usize;
+    let mut values = 0usize;
+    for j in 0usize..order.len() {
+        if j >= order.len() || j >= a.len() || j >= b.len() || j >= c.len() { return None; }
+        let key = entry(&keys,order[j])?;
+        let left = a[j];
+        let mid = b[j];
+        let right = c[j];
+        let x = right[0];
+        let y = right[1];
+        if x >= y || y > policy.len() || left[0] >= left[1] || left[1] > fixed.len() ||
+           mid[0] >= mid[1] || mid[1] > joint.len() { return None; }
+        if !equal(&fixed[left[0]..left[1]],&policy[x..y]) ||
+           !equal(&joint[mid[0]..mid[1]],&policy[x..y]) { return None; }
+        let digest = hex(&policy[x..y]);
+        name(&mut hashes,&key,j == 0)?;
+        put(&mut hashes,b":\"");
+        put(&mut hashes,&digest);
+        put(&mut hashes,b"\"");
+        match get(&targets,&key) {
+            Some(pos) => {
+                let body = std::json_string::encode(&policy[x..y])?;
+                name(&mut bodies,&key,prior == 0 && values == 0)?;
+                put(&mut bodies,b":");
+                put(&mut bodies,&body);
+                let source = string(&texts,pos)?;
+                if std::bytes::find(&source,b"DecodePredCount(",0) < source.len() {
+                    name(&mut earlier,&key,prior == 0)?;
+                    if prior >= 64 { return None; }
+                    prior += 1;
+                } else {
+                    name(&mut later,&key,values == 0)?;
+                    if values >= 2509 { return None; }
+                    values += 1;
+                }
+            },
+            None => {},
+        }
+    }
+    if prior != 64 || values != 2509 { return None; }
+    put(&mut hashes,b"}\n[");
+    let text = finish(bodies)?;
+    let p = finish(earlier)?;
+    let q = finish(later)?;
+    put(&mut hashes,&text);
+    put(&mut hashes,b"},");
+    put(&mut hashes,&p);
+    put(&mut hashes,b"],");
+    put(&mut hashes,&q);
+    put(&mut hashes,b"]]\n");
+    finish(hashes)
+}
+
+// The archives contain compact, sorted JSON with exactly one trailing LF.
+// Preserve that byte comparison even when JSON normalization would hide a change.
+fn matches(data: &[u8], pos: usize, n: usize) -> Option<()> uses alloc,env,fs {
+    let stop = std::json::end(&data,pos);
+    let raw = read_argument(n,16777216)?;
+    if stop <= pos || stop > data.len() || raw.len() == 0 || raw[raw.len()-1] != 10 ||
+       !equal(&raw[0..raw.len()-1],&data[pos..stop]) { return None; }
+    Some(())
+}
+
+fn sites(calls: &[u8], graph: &[u8], targets: usize) -> Option<Vec<u8>> uses alloc {
+    let table = index(&graph,targets)?;
+    let labels = array_offsets(&calls,0)?;
+    if labels.len() != 11235 || table.keys.len() != 2573 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..labels.len() {
+        if i >= labels.len() || count(&calls,labels[i])? != 3 { return None; }
+        let key = string(&calls,item(&calls,labels[i],2))?;
+        let id = get(&table,&key)?;
+        if i > 0 { put(&mut out,b","); }
+        put_json(&mut out,&graph,id)?;
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn value_targets(pairs: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let rows = std::json_value::member_offsets(&pairs,0)?;
+    if rows.len() != 2509 { return None; }
+    let mut out = writer();
+    put(&mut out,b"{");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let pair = rows[i].value;
+        if count(&pairs,pair)? != 2 { return None; }
+        if i > 0 { put(&mut out,b","); }
+        put_json(&mut out,&pairs,rows[i].key)?;
+        put(&mut out,b":");
+        put_json(&mut out,&pairs,item(&pairs,pair,0))?;
+    }
+    put(&mut out,b"}");
+    finish(out)
+}
+
+fn report() -> Option<Vec<u8>> uses alloc,env,fs {
+    let parents = doc(2)?;
+    let hashes = read_argument(3,2097152)?;
+    let calls = doc(4)?;
+    let graph = doc(5)?;
+    let pairs = doc(6)?;
+    let values = doc(7)?;
+    let module = read_argument(8,16777216)?;
+    let g = array_offsets(&graph,0)?;
+    let v = array_offsets(&values,0)?;
+    if g.len() != 7 || v.len() != 5 { return None; }
+    let graphs = count(&graph,g[0])?;
+    let ids = sites(&calls,&graph,g[1])?;
+    let symbols = count(&values,v[0])?;
+    let actions = count(&values,v[1])?;
+    let terms = unsigned(&values,v[4])?;
+    if count(&graph,g[6])? != 64 ||
+       unsigned(&values,v[3])? != 1500 || count(&values,v[2])? != 11059 { return None; }
+    // Graphs, target index, reductions, pending checks, omitted operations,
+    // writes, and count rows come from the independent source readers.
+    for i in 0usize..7 {
+        if i >= g.len() { return None; }
+        matches(&graph,g[i],9+i)?;
+    }
+    matches(&ids,0,16)?;
+    let targets = value_targets(&pairs)?;
+    matches(&targets,0,17)?;
+    for i in 0usize..3 {
+        if i >= v.len() { return None; }
+        matches(&values,v[i],18+i)?;
+    }
+    let reference = read_argument(21,16777216)?;
+    if !equal(&module,&reference) { return None; }
+    let digest = hex(&hashes);
+    let mut out = writer();
+    put(&mut out,b"{\"decoders\":3909,\"targets\":2573,\"sites\":11235,\"graphs\":");
+    number(&mut out,graphs as u64);
+    put(&mut out,b",\"terms\":");
+    number(&mut out,terms);
+    put(&mut out,b",\"programs\":1500,\"symbols\":");
+    number(&mut out,symbols as u64);
+    put(&mut out,b",\"actions\":");
+    number(&mut out,actions as u64);
+    put(&mut out,b",\"earlier\":64,\"valuePairs\":2509,\"definitions\":\"");
+    put(&mut out,&digest);
+    put(&mut out,b"\"}");
+    let facts = finish(out)?;
+    let named = std::json_members::select_fields(&parents,0,
+        b"[\"build\",\"policy\",\"signatures\",\"labels\",\"graph\",\"values\",\"counts\"]")?;
+    let merged = std::json_edit::overlay(&named,&facts)?;
+    let sorted = std::json_order::sorted_ascii(&merged)?;
+    std::bytes::concat(&sorted,b"\n")
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"report") { return report(); }
+    if !equal(&mode,b"catalog") { return None; }
+    let headers = doc(2)?;
+    let labels = doc(3)?;
+    let texts = doc(4)?;
+    let policy = read_argument(7,536870912)?;
+    let expected = path_argument(8)?;
+    let pin = hex(&policy);
+    if !equal(&pin,&expected) { return None; }
+    let fixed = read_argument(5,536870912)?;
+    let joint = read_argument(6,536870912)?;
+    catalog(&headers,&labels,&texts,&fixed,&joint,&policy)
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid joint execution projection\n"); 1 },
+    }
+}

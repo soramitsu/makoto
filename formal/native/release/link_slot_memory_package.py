@@ -11,7 +11,7 @@ import sys
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 from core_binding import encoded, run_checker
-from crc64_edges import memory_proof
+from core_binding import crc64_memory
 from macho import PIN
 from core_binding import formatter_cache, literal_replay
 from macho import Image, require
@@ -20,7 +20,8 @@ from release.acyclic_progress import compile_module
 from release.guard_package import GROUPS
 from release.normal_effects import proof_directory
 from native_suite import return_stage
-from release import link_slot_memory, link_slot_memory_header
+from release import link_slot_memory
+from core_binding import header_replay
 
 
 def guard_archive(guards, image):
@@ -313,7 +314,7 @@ def run(imagefile, corefile, guards, out, *, release=None, progress=None):
 
     def registers():
         link_slot_memory.run(image, direct)
-        memory_proof(imagefile, direct, out/'crc-copy')
+        crc64_memory(imagefile, direct, out/'crc-copy')
         compressor_proofs(image, corefile, direct, out/'compressor-physical')
         link_slot_memory.tag_slots(image, corefile, direct, out/'tags')
         link_slot_memory.prefix_slots(image, corefile, direct, out/'prefixes')
@@ -322,10 +323,10 @@ def run(imagefile, corefile, guards, out, *, release=None, progress=None):
         link_slot_memory.aliases(image, direct, arguments, out/'aliases-complete')
 
     def symbolic():
-        link_slot_memory_header.run(image, corefile, out/'header')
-        link_slot_memory_header.run_result(image, corefile, out/'header-result-complete')
+        header_replay("slots", image, corefile, out/'header')
+        header_replay("result", image, corefile, out/'header-result-complete')
         link_slot_memory.copy_slots(image, corefile, out/'copies')
-        link_slot_memory_header.frame_slots(image, corefile, out/'frame-writer')
+        header_replay("frame", image, corefile, out/'frame-writer')
         literal_replay("slots", image, corefile, out/'literal')
         link_slot_memory.array_slots(image, corefile, out/'arrays')
         link_slot_memory.scalar_slots(image, corefile, out/'scalar-writers')

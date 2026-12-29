@@ -3550,10 +3550,152 @@ negative cases matched. Lean and leanchecker accepted 38 declarations and
 rejected 16 changed goals. The 48 decoder bodies used the prior checked
 templates because local generation differs from the historical pins.
 
-At this checkpoint 743 of the initial 1,098 Python files have been retired.
-All 355 remaining files parse. The Saniwa suite still has its symbolic
+At this checkpoint 794 of the initial 1,098 Python files have been retired.
+The merged S1 validator bridge adds one file. All 305 files at this checkpoint parse.
+The Saniwa suite still has its symbolic
 observers and part of the mutation driver. Its evidence bundles and
 independent replay launcher now run through Makoto.
+
+### Windows entry archives and linked observations
+
+```sh
+sh formal/native/windows/projection/test.sh
+sh formal/native/windows/core_sources/test.sh
+sh formal/native/reconciliation/word_checks/test.sh
+sh formal/native/reconciliation/operand_audit/test.sh
+sh formal/native/reconciliation/operand_inventory/test.sh
+sh formal/native/reconciliation/ordered_sites/test.sh
+sh formal/native/reconciliation/joint_projection/test.sh
+sh formal/native/reconciliation/joint_trials/test.sh
+```
+
+The Core [archive reader](../formal/native/windows/projection/src/main.mkt)
+reproduced all ten fresh `emit-core` outputs and the two Lean program
+modules. Both sets of ten contract and release proofs matched byte for
+byte. The fixed projections checked 17 terms and 134 refusals. Changes to
+the digest, file set, regular-file identity and JSON encoding failed.
+The standalone reader also rejects repeated digest keys, including
+alternative JSON escapes. The comparison used local Core exports.
+A linked Windows entry still needs the PE and Lean replay for its target.
+
+The transcript checker matched the earlier decisions on 460 positive and
+negative declaration logs and 14 kernel error controls. The
+`std::lean_reports::matches_axioms` helper compares the exact declaration
+and ordered list of dependencies. The reader and release drivers supply
+the expected names and axioms. With Lean 4.30.0 the ten regenerated
+public contracts passed. The kernel rejected five changes at the intended
+equalities, one specification spelling and four Core projections.
+The released checker accepted all fifteen corresponding transcripts.
+
+The joint projection compared 490,414 bytes of definitions and a 759-byte
+report on full-size generated observations. It rejected 20 changes. A
+separate run used a single local C listing for all three inputs, with
+14,632 functions and 6,482 selected definitions. The trial driver matched
+79 constraint replies and 78,156 A32 cases. The ordered operand checks
+used a controlled population of 5,848 positions, 195 dimensions and 2,976
+anonymous lookups. These checks leave replay against the original signed
+three-build archive open.
+
+### Linked Norito coverage and compiler helpers
+
+```sh
+sh formal/native/inventory/test.sh
+sh formal/native/crc64_machine/test.sh
+sh formal/native/release/crc_bindings/memory.sh
+```
+
+The [summary](../formal/native/inventory/src/summary.mkt) matched the
+earlier driver on the `7d46fe7a` image with 153 entries and 95 call edges.
+With zero, 68 and 153 checked entries there were respectively 95, 54
+and zero edges to open callees. Seven altered report inputs failed.
+Adding the formatter proof gave 1, 69 and 153 checked entries.
+All three reports matched, including five intrinsic slots and three
+compiler helpers. Both versions refused all 30 changes to helper
+identities, cache coverage and A2 or diagnostic bindings. The comparisons
+used actual linked bytes and Core with constructed proof and flow reports.
+They exercise report assembly and leave the signed proof replay separate.
+
+The CRC64 comparison checked both 47-control images. It matched 32 read
+paths, 96 store paths, 48 register maps and the 15-word wrapper. The
+linked memory replays agreed through `CrcCopyResult.returned`, with
+matching generated modules and objects. The fixtures rejected 42 edge
+and 50 memory changes. The report identifies its Makoto observer.
+
+### Windows archive comparison and service build arguments
+
+```sh
+sh formal/native/windows/report_checks/test.sh
+SCHEDULER_LEAN=required sh formal/native/windows/scheduler_cases/test.sh
+python3 -B -m unittest discover -s formal/native/windows -p compare_tests.py
+```
+
+The [module reader](../formal/native/windows/report_checks/src/module_set.mkt)
+matched the original in 466 comparisons. Expected module names for the
+two-part fixture are stored independently in `module-names.json`.
+The [archive reader](../formal/native/windows/report_checks/src/archive.mkt)
+matched 42 checks of the three directories, including changes to file
+identity, contents, inventory, toolchain and duplicate JSON members.
+The [literal reader](../formal/native/windows/report_checks/src/literals.mkt)
+matched 176 PE cases. The new `std::hex::decode_le` preserves leading
+zero pairs. Comparing generated Lean for both targets covered 28 tables
+with 1, 2, 6, 7, 36, 37 and 73 frames. Both versions rejected all
+384 altered cases. These tables use synthetic PE inputs.
+
+The [service recipe](../formal/native/windows/scheduler_cases/README.md)
+recovered both argument vectors and all eight Lean code sections.
+Six cross-compilations on macOS using Apple Clang 21, LLVM 21 and LLVM 22
+matched the earlier objects outside their timestamps. Both observers
+accepted all six clock comparisons and five scheduler comparisons.
+Both refused the LLVM 22 ARM64 scheduler section. Sixteen malformed
+flag inputs were refused. The supported Windows runs still require the
+pinned toolchain and the native scheduler and I/O probes.
+
+### S1 validator comparison and Windows transfer checks
+
+```sh
+sh formal/native/s1_validator/test.sh
+sh formal/native/windows/entry_sources/test.sh
+sh formal/native/windows/receipt_checks/test.sh
+sh formal/native/reconciliation/operand_trials/test.sh
+sh formal/native/reconciliation/scalar_forms/test.sh
+sh formal/native/reconciliation/simd_trials/test.sh
+```
+
+The [validator comparison](../formal/native/s1_validator/README.md)
+replayed four probes over a locally compiled closure of 245 parent
+modules and fifteen Core inputs. Both drivers produced identical edge
+and declaration files, 1,036 rows and the same independent Rust verdicts.
+They agreed on 3,798 function pairs and 5,028 type decisions. The observer
+detected six changed edges and eight changed type answers at their exact
+positions. Eleven malformed inputs failed both readers. The Makoto reader
+also rejects an out-of-range destination before invoking Rust. This run
+checks the bridge separately from the reviewed call-obligations build.
+
+A separate attempt to replay the length projection with a local combined
+fixture reached `LoanRebaseOfuda`. With the prover stack enlarged the
+kernel rejected both split checks. The local Ofuda began with
+`8915711e54a8` and differed from the [published combined
+receipt](../formal/lean/audit/S1/LOAN-COUNTER-REBASE.md). The pinned
+receipt and its matching parent bundle are still required for that replay.
+
+Eight PE fixtures spanning x86-64 and ARM64 yielded identical transfer
+controls. The log check matched 32 scenarios, rejected 145 changed
+transcripts and required canonical natural numbers in 60 further cases.
+The interpreter plan matched all 275 independently generated inputs and
+rejected 837 changed records or schedules. Both architectures rejected
+six binding changes apiece. The open-obligation control recomputes the
+Ofuda identity and checks that the edited verdict and target pass before
+requiring the obligation check to fail. These are portable comparisons.
+Execution on both Windows targets remains a separate qualification.
+
+The scalar and helper trials matched 31,857 and 34,353 binary records
+with 42 input changes. Six changed archives failed. Lean replay checked
+61 declarations for these trials and 66 for scalar forms with nine
+expected failures. The SIMD comparison covered 7,825 programs,
+2,530,890 instructions and 1,174 controls. It used a simulated older
+SIGILL profile for 180 BF16 and i8mm observations that differ locally.
+The comparison establishes packet reproduction under those inputs and
+leaves the historical hardware results unverified here.
 
 ### Release checks and independent goal generation
 
@@ -3569,10 +3711,10 @@ example agreed with the interpreter.
 
 | Package | Obligations | Examples |
 | --- | ---: | ---: |
-| `core_tables` | 4,014 | 800 |
+| `core_tables` | 4,214 | 840 |
 | `checked_calls` | 5,471 | 1,177 |
 | `checked_buffers` | 4,748 | 1,101 |
-| `vector_selectors` | 5,359 | 1,216 |
+| `vector_selectors` | 5,964 | 1,330 |
 | `vector_elements` | 5,798 | 1,310 |
 | `s1_package` | 5,427 | 1,186 |
 | `vector_fixed` | 5,202 | 1,141 |
@@ -3591,9 +3733,10 @@ example agreed with the interpreter.
 | `dispatch_clauses` | 5,178 | 1,180 |
 | `dispatch_links` | 5,029 | 1,114 |
 | `dispatch_formals` | 5,831 | 1,279 |
-| `image` | 4,605 | 751 |
+| `image` | 4,838 | 799 |
+| `frame_trace` | 5,777 | 1,031 |
 | `llvm_batch` | 4,571 | 987 |
-| `batch_adapter` | 3,749 | 882 |
+| `batch_adapter` | 6,581 | 1,502 |
 | `goal_transitions` | 4,982 | 1,133 |
 | `evidence_bundle` | 3,043 | 627 |
 | `projection` | 4,600 | 967 |
@@ -3610,11 +3753,11 @@ example agreed with the interpreter.
 | `fault_guards` | 4,423 | 827 |
 | `checked_diagnostics` | 5,200 | 1,179 |
 | `decoder_edges` | 5,713 | 1,259 |
-| `open_reader` | 4,984 | 1,150 |
+| `open_reader` | 5,664 | 1,291 |
 | `progress_index` | 4,136 | 856 |
 | `s1_loan_cases` | 6,516 | 1,110 |
 | `kernel_bundle` | 4,280 | 906 |
-| `proof_sources` | 4,375 | 971 |
+| `proof_sources` | 4,754 | 1,054 |
 | `qualification` | 5,489 | 1,269 |
 | `timed_closure` | 3,827 | 790 |
 | `text_object` | 3,377 | 766 |
@@ -3622,12 +3765,72 @@ example agreed with the interpreter.
 | `regenerated_branches` | 5,979 | 1,359 |
 | `text_copy` | 4,125 | 857 |
 | `length_write` | 3,333 | 696 |
+| `delta_rows` | 5,864 | 1,231 |
+| `inner_events` | 3,761 | 862 |
+| `release/writer_domains` | 5,989 | 1,376 |
+| `release/controls` | 5,693 | 1,353 |
+| `sail_generation` (hash and report modes) | 4,509 | 998 |
+| `sail_masks` | 5,230 | 1,183 |
+| `release/crc_rank` | 5,637 | 1,255 |
+| `release/crc_loans` | 4,869 | 1,040 |
+| `release/crc_schedule` | 5,953 | 1,290 |
+| `windows/scheduler_cases` | 5,745 | 1,358 |
+| `request_sites` | 4,812 | 1,139 |
+| `windows/report_checks` | 4,786 | 1,002 |
+| `windows/entry_sources` | 4,180 | 975 |
+| `windows/receipt_checks` (transfer controls) | 5,763 | 1,288 |
+| `operand_trials` | 4,817 | 1,126 |
+| `scalar_forms` | 5,194 | 1,174 |
+| `simd_trials` | 5,992 | 1,227 |
+| `utf8_machine` | 4,179 | 833 |
+| `release/public_preflight` | 3,690 | 780 |
+| `windows/core_sources` | 4,688 | 1,078 |
+| `release/crc_bindings` | 7,259 | 1,538 |
+| `reconciliation/operand_catalog` | 5,360 | 1,210 |
+| `reconciliation/joint_projection` | 5,719 | 1,293 |
+| `crc64_machine` | 5,340 | 998 |
+| `inventory` (entry coverage) | 3,713 | 671 |
+| `inventory` (including helpers and report bindings) | 4,788 | 919 |
+| `reconciliation/write_traces` | 5,040 | 1,141 |
+| `ccitt_machine` | 4,737 | 956 |
+| `reconciliation/semantics_records` | 5,379 | 1,240 |
+| `reconciliation/ordered_sites` | 4,800 | 1,120 |
+| `reconciliation/projection_inputs` | 5,959 | 1,352 |
+| `reconciliation/bounded_words` | 5,172 | 1,037 |
+| `windows/projection` | 4,439 | 918 |
+| `s1_validator` | 5,057 | 1,092 |
+| `reconciliation/joint_trials` | 4,861 | 1,093 |
+| `reconciliation/word_checks` | 5,233 | 1,148 |
+| `reconciliation/operand_audit` | 3,210 | 674 |
+| `reconciliation/operand_inventory` | 3,421 | 768 |
+| `reconciliation/wrapper_records` | 5,668 | 1,265 |
+| `reconciliation/capture_rows` | 5,683 | 1,226 |
+| `image_controls` | 5,381 | 1,199 |
+| `reconciliation/branch_tables` | 4,427 | 1,035 |
+| `sha_wrappers` | 6,179 | 1,060 |
+| `release/header_receipts` | 3,893 | 842 |
+| `frame_obligations` | 3,060 | 695 |
+| `frame_closed` | 5,348 | 1,040 |
+| `release/term_projection` | 6,656 | 1,498 |
+| `measured_code` | 7,277 | 1,574 |
+| `capture_rows` | 5,683 | 1,226 |
+| `release/literal_machine` | 6,318 | 1,210 |
+| `release/fixture_progress` | 7,052 | 1,533 |
+| `release/literal_loans` | 4,033 | 965 |
+| `release/slot_claims` | 6,288 | 1,317 |
+| `release/frame_paths` | 4,632 | 981 |
+| `seed_words` | 5,215 | 1,172 |
+| `update_effects` | 4,637 | 1,038 |
+| `reconciliation/pending_faults` | 5,232 | 1,176 |
+| `initial_effects` | 4,668 | 1,044 |
+| `retail_views` | 5,530 | 1,246 |
+| `refill_words` | 6,647 | 1,428 |
 | `runtime_reads` | 4,970 | 1,105 |
 | `step_controls` | 3,663 | 806 |
 | `acquire_words` | 5,347 | 1,210 |
 | `reservation_words` | 6,069 | 1,242 |
-| `boundary_bindings` | 5,333 | 1,211 |
-| `proof_series` | 5,917 | 1,267 |
+| `boundary_bindings` | 7,307 | 1,518 |
+| `proof_series` | 6,020 | 1,285 |
 | `scalar_rows` | 2,927 | 684 |
 | `padding_effects` | 3,886 | 844 |
 | `compression` | 4,654 | 883 |
@@ -3635,10 +3838,10 @@ example agreed with the interpreter.
 | `register_paths` | 5,512 | 1,219 |
 | `compiler_views` | 6,368 | 1,441 |
 | `s1_joint` | 7,267 | 1,583 |
-| `branch_trials` | 4,101 | 915 |
+| `branch_trials` | 4,747 | 1,019 |
 | `s1_borrow` | 7,887 | 1,494 |
 | `windows/qualification` | 5,429 | 1,242 |
-| `windows/reader_plans` | 5,370 | 1,174 |
+| `windows/reader_plans` | 5,682 | 1,251 |
 | `retail_trace` | 2,421 | 480 |
 | `retail_schedule` | 4,068 | 828 |
 | `security_trials` | 5,635 | 1,252 |
@@ -4469,6 +4672,73 @@ Controlled acquisition and reservation runs compared 19 paths, 41 edits,
 52 observations and 100 dependency reports. The checks included 4,576
 single-bit edits and 165 changed Lean inputs. The matching sealed lifetime
 archive and original relink remain outstanding.
+
+### Linked finalizer and digest replay
+
+```sh
+sh formal/native/sha_wrappers/test.sh
+sh formal/native/sha_wrappers/check.sh "$image" "$core" "$out"
+```
+
+The [wrapper checker](../formal/native/sha_wrappers/README.md)
+reproduced both finalizer reports, the generated Lean source and twelve
+path, zeroing and guard observations on `d9d7ac1d` and `2b1150f4`.
+The unsupported image `7d46fe7a` was rejected. For the pinned release
+the Lean object and the separate guard proof and report also matched.
+Both observers rejected 31 changed instructions. The padding control
+still exposes the changed zero lengths, and the shifted zero destination
+still identifies the overlap with the live eight-byte guard.
+
+For closed Unit tests, pass the already checked names as a JSON array
+to `sh formal/native/sha_wrappers/check.sh --tests "$image" "$core" "$available" "$out"`.
+On `2b1150f4` all seven entries matched, including 1,828 writes and
+28 invocations. Both drivers rejected the same 42 instruction changes.
+The two supported images matched on all 33 distinct domain observations
+at 26 incoming sites. For the pinned image the regenerated
+`ShaFixtureGuards` module, Lean objects, report and altered SHA-224
+overlap diagnosis matched byte for byte.
+
+Run `sh formal/native/sha_wrappers/check.sh --digest "$image" "$core" "$out"`
+to reproduce the four digest and schema entry reports. Both masked
+and unmasked releases matched the previous generated Lean bytes.
+The `7d46fe7a` input failed in both checkers. On `2b1150f4` the
+digest Lean object, four guard traces, guard control, incoming branch
+and domain modules, Lean objects and reports matched. The retained
+portable controls include 40 rejected instruction edits. Changes to
+the four failure calls after a normal return remain outside that
+path check. The domain run separately exercised three invalid fixture
+arguments and the in-bounds context alias rejected by Lean.
+
+The [SHA controls](../formal/native/image_controls/src/sha_cases.mkt)
+reproduced all seven rejection messages from
+`sh formal/native/sha_mutations.sh --release "$image" "$core"`
+on `2b1150f4` and rejected a stale word on `7d46fe7a`. Without
+`--release` all nine messages matched on a disposable copy with
+the older symbol, ABI and Core numbering. The original nine-site
+library is unavailable. This mode also checks the unmodified input.
+It stopped at the unsupported `d9d7ac1d` compression body where the
+old driver counted the unchanged failure as a successful rejection.
+
+### Dispatch, capture and frame observations
+
+```sh
+d=formal/native/reconciliation
+sh "$d/pending_faults/test.sh"
+sh "$d/seed_words/test.sh"
+sh "$d/capture_rows/test.sh"
+sh formal/native/frame_closed/test.sh
+```
+
+The dispatch observer reduced 164,361 probes to the same 23 ordered
+reset cases and 19 tags. The controlled archive comparison included
+92 rejections. The original 15,373-definition model was unavailable.
+The seed replay executed 60,340,253 instructions on a modeled linker
+fixture. The capture comparison matched 16 chunks and 50,000,000 live
+bytes, with 38 mutation labels and 29 paired negatives. Four missing
+source inputs were modeled in a separate build. The frame checker
+matched all seven closed cases, six guarded traces and the changed
+indirect result. Lean and leanchecker accepted both regenerated release
+modules. Their source and report bytes matched the earlier runs.
 
 ## Makoto bootstrap compiler
 
@@ -13469,37 +13739,1395 @@ and weights for successes newly admitted since level 45.
 | 47 | 131 | 13 | 150 |
 | 48 | 135 | 9 | 170 |
 | 49 | 138 | 6 | 185 |
+| 50 | 142 | 2 | 205 |
+| 51 | 144 | 0 | 215 |
 
-Level 49 preserved all earlier successes. S0 and the Makoto
-candidate matched on **23,365** statements of the reissuer, and
-S0 ran 615 examples. The first open families are the vector
-postcondition of `examples::ex_int`, the overflow and bounds checks
-of `branches::negative_row` and three polynomial branches in
-`branches::contradiction`. The targeted comparison does not
-establish complete source replay of the three archived releases.
+Level 50 closes the vector postcondition of `examples::ex_int`
+and the three polynomial branches in `branches::contradiction`.
+Level 51, `replay-complete-v14`, handles the remaining two frames
+in `branches::negative_row`. S0 and Makoto agreed on 23,710
+statements of the reissuer. S0 ran all 625 examples. None of the
+earlier successes reopened.
+
+These checks cover only the historical case and frame receipts.
+The complete original files of 15,633 receipts still fail. The
+first open claims are `binding::bind_selected#s362.postcondition.2`
+for claims, `main::regenerate#s28.termination.1` for regenerate and
+`main::audit_record#s171.bounds.2` for audit. The first two use
+abstract evidence and the third uses a control witness.
 
 ```sh
 (
     set -e
     export PATH=/usr/bin:/bin LC_ALL=C
     b=target/selfhost
-    p=$b/v322/replay338/v12/r
+    p=$b/v322/replay338/v14
     cmp "$p/producer-s0/independent" "$p/produced.stream"
-    "$b/v338/next/makoto-derive" source-groups-candidate-v1 "$p/next/producer" "$p/lifted.lock" \
-        | cmp - "$p/produced.stream"
     tmp=$(mktemp -d)
     trap 'rm -r "$tmp"' EXIT
     for name in claims regenerate audit; do
         x=$p/history/$name
         while read -r n kind id base old current; do
-            rc=0
-            "$p/next/makoto-reissue" verify "$base" "$x/$n.inv" "$x/$n.wire" > "$tmp/out" || rc=$?
-            test "$rc" = "$current"
-            if test "$rc" = 0; then printf '1\n' | cmp - "$tmp/out"; else test ! -s "$tmp/out"; fi
+            test "$current" = 0
+            "$p/next/makoto-reissue" verify "$base" "$x/$n.inv" "$x/$n.wire" > "$tmp/out"
+            printf '1\n' | cmp - "$tmp/out"
         done < "$x/after"
     done
-    awk '$6==0 {n++} $5==0 && $6!=0 {exit 1} END {print n, NR}' "$p"/history/*/after
-    awk '$5!=1 || $6!=0 {exit 1} END {print NR}' "$p/negative/ledger"
+    while read -r name n kind mutation status size; do
+        x=$p/history/$name
+        base=$(awk -v n="$n" '$1==n {print $4}' "$x/after")
+        wire=$p/negative/$name.$n.$mutation.bad
+        if test "$mutation" = base; then
+            wire=$x/$n.wire
+            base=sha256:0000000000000000000000000000000000000000000000000000000000000000
+        fi
+        rc=0
+        "$p/next/makoto-reissue" verify "$base" "$x/$n.inv" "$wire" > "$tmp/out" || rc=$?
+        test "$rc" = 1
+        test ! -s "$tmp/out"
+    done < "$p/negative/ledger"
+    wc -l "$p"/history/*/after "$p/negative/ledger"
+)
+```
+
+### Original archived witnesses at level 51 on 2026-12-29
+
+The full historical sweep used the v14 reissuer's `verify` command
+on the original v326 evidence. Its inputs were the ordered inventory
+and the witness bytes from each Ofuda, without search or fallback.
+The flat inventories matched the S0 observer. Recomputing the goal
+digests matched all 15,633 archived IDs and goals in order.
+
+| Package | Accepted originals | Open | Newly accepted since v329 |
+| --- | ---: | ---: | ---: |
+| claims | 4,270 / 4,323 | 53 | 13 |
+| regenerate | 5,400 / 5,456 | 56 | 17 |
+| audit | 5,762 / 5,854 | 92 | 24 |
+| Total | 15,432 / 15,633 | 201 | 54 |
+
+Each complete historical file failed with status 1 and no output.
+The accepted subsets also passed as contiguous files in original
+order. Comparing every ordinal to v329 found no regression. The
+201 open witnesses cover 95 distinct item IDs. They include 52
+arithmetic classes, 39 components, 36 trees, 24 control witnesses,
+16 abstract, 16 focused, six contextual, four sliced, three expanded,
+three lifted products, one computed and one integer relation.
+The first open IDs are listed above. Fresh grouped evidence has a
+separate measurement and cannot replace bytes in these receipts.
+
+```sh
+(
+    set -eu
+    export LC_ALL=C PATH=/usr/bin:/bin
+    b=target/selfhost
+    r=$b/v322/replay338
+    checker=$r/v14/next/makoto-reissue
+    shasum -a 256 -c "$r/v14/bin.sha"
+    tmp=$(mktemp -d)
+    trap 'rm -r "$tmp"' EXIT
+    for n in claims regenerate audit; do
+        x=$r/complete14/$n
+        shasum -a 256 -c "$x/digests"
+        cat "$x/closed" "$x/open" | sort -nk1 | cut -d' ' -f1-3 > "$tmp/seen"
+        cut -d' ' -f1-3 "$x/index" | cmp - "$tmp/seen"
+        base=$(jq -r .base "$b/v326/s0/$n/seed_$n.ofuda")
+        rc=0
+        "$checker" verify "$base" "$b/v326/$n.inventory" "$b/v329/v326/$n.receipts" \
+            > "$tmp/result" || rc=$?
+        test "$rc" = 1 && test ! -s "$tmp/result" || exit 1
+        y=$(cat "$x/positive-path")
+        "$checker" verify "$base" "$y/verified.inv" "$y/verified.wire" > "$tmp/result"
+        awk 'END {print NR}' "$x/closed" | cmp - "$tmp/result"
+        while read -r i kind id call; do
+            rc=0
+            "$checker" verify "$base" "$x/$i.inv" "$x/$i.wire" > "$tmp/result" || rc=$?
+            test "$rc" = 1 && test ! -s "$tmp/result" || exit 1
+        done < "$x/open"
+    done
+)
+```
+
+### Compiler sequence checks on 2026-12-29
+
+The `v357` compiler passed all **956** native examples. The checked
+build ran 1,051 examples from `file_manifest`, 806 from
+`json_members` and 1,101 from `lean_sources` under ASan and UBSan.
+It ran the combined filesystem and matrix test with the dotted
+filename. Its 14 assertions are separate from the module counts.
+The corrected length translation observes the fixed width of a
+slice without copying a move-only element.
+
+The `v358` compiler added writable signed ranges and leading
+signed-slice arguments in checked proposals. The range suite
+rejected eight invalid programs and trapped on five faults.
+The two `learn-feedback/many` clients reached 109 of 114 examples
+each. All five remaining refusals were proposals for `slot`
+with a `Pair` input and a numeric result. The next candidate,
+`v359`, recognizes exclusive signed slices in the array parser
+and keeps the verifier's statement size bound. The `v360` compiler
+also checks the record-input proposals. It ran all **114/114**
+examples in each of the two checked clients. Both `v359` and
+`v360` passed 956 S0 native tests and examples. S0 replayed 9,079
+obligations for each. Makoto regenerated 9,079 statements in each
+case with the same SHA-256
+`41f3396f3157748d830aacfb10a5a225b169fec17bfdeeebd93745e95c97bfd8`.
+The source locks and inputs differ. Full archive comparison is
+a separate check.
+
+```sh
+(
+    set -e
+    b=target/selfhost
+    q=$b/v357/checked-std
+    cat "$q/passed"
+    (cd "$q" && ./file_manifest && ./json_members && ./lean_sources && ./client)
+    SANITIZE=1 sh "$b/v360/signed-range-test.sh" "$b/v358/checked-tool"
+    for n in 359 360; do
+        p=$b/v$n
+        "$b/v338/next/makoto-derive" source-binary-candidate-v1 "$p/source" | cmp - "$p/derive.out"
+        grep -E 'proof replay accepted|agree with the interpreter,' "$p/s0.log"
+    done
+    cat "$b/v358/clients/count" "$b/v360/clients/count"
+    for name in learn-feedback_many learn-feedback_many_bench; do
+        "$b/v360/clients/$name.checked.bin"
+    done
+)
+```
+
+### Strict dependency scopes and the sequence constructor on 2026-12-29
+
+The isolated `v349/graphs` resolver carried the v346 standard table.
+It retained all 544 previously locked streams and resolved 18 more
+strict libraries and 25 more binaries. A consumer with an indirect
+owner checks the module names in its own sources against its direct
+dependencies. When a child declares a dependency absent from the
+consumer, the child must be strict. Type aliases are refused along
+that branch so they cannot expose the missing owner. The restriction
+survives both orders of a shared dependency.
+
+The follow-up under `graphs/seq` matched all 587 of those locked
+streams. The lexer reserves `Seq`. Checking the zero-argument
+`Seq::empty()` constructor explicitly resolved another three
+benchmarks under `examples/learn-tape`, namely `latent/bench`,
+`partial/bench` and `recover/bench`. The constructor fixture passed
+both locked build modes. Malformed calls, a shadowing module, an import
+and a hidden owner after the call were refused. Both candidates passed
+the strict, explicit dependency and parent path suites. The 590
+resolved roots and 37 refusals reproduce all original 627 identities.
+
+These are resolution measurements. The package driver was built from
+locked Makoto sources and its own locked source matched the original.
+A second C fixed point and regenerated source proofs for this change
+remain open. The first 43 additions and three tape clients all failed
+translation on both v354 and v358 in ordinary and checked modes.
+The 184 translations agree on each first diagnostic. See
+`results/first-open.tsv` for the per-client report.
+Eleven first diagnostics point to `maximal`, a lemma with several
+record sequence arguments. Nine point to the record-valued specification
+function `none() -> Model`. Five point to repeated array initializers.
+
+The full commands and immutable inputs are in `reproduce.md`,
+`seq/reproduce.md` and `clients.md` under the same scratch directory.
+
+```sh
+(
+    set -eu
+    export PATH=/usr/bin:/bin LC_ALL=C
+    b=$PWD/target/selfhost
+    p=$b/v349/graphs
+    s=$p/seq
+    sh "$s/selfhost/strict-dependencies-test.sh" "$s/bin/makoto-package"
+    cat "$p/results/matched" "$p/results/new" "$s/results/new" "$s/results/open" \
+        | sort | cmp - "$b/v341/corpus/actual"
+    wc -l "$p/results/matched" "$p/results/new" "$s/results/new" "$s/results/open"
+    for dir in "$p" "$s"; do
+        for run in r354 r358checked r358seed; do
+            shasum -a 256 -c "$dir/$run/compilers.sha"
+            wc -l "$dir/$run/pass" "$dir/$run/fail"
+        done
+    done
+)
+```
+
+### Compiler fixed point and proof-only record updates on 2026-12-29
+
+The v361 compiler input is the v360 source. The first compiler was
+built by an earlier compiler whose emitted signed slice runtime still
+lacked the mutable range operation. The next two generations produced
+identical 8,249,500-byte C files, SHA-256
+`e1f16b505d809b606afcad5f868c189c6ec96703a2d04d864398db32d592a98c`,
+and identical ARM64 executables. The binaries use the host C compiler
+and system libraries. No Cargo or Rust compiler was on this build path.
+
+Separately, the frozen S0 reference ran 956 native examples, replayed
+9,079 obligations, verified the unreviewed release and reproduced its
+executable, lock, Ofuda and evidence files under the locked build.
+The Ofuda ID was
+`85cfa7978196579d86c4042791d0b77b3bc7af85cd9ad1fe2da1bcb32e4007bf`.
+This release still uses the S0 trusted base. A full standalone replay
+against the original evidence remains a separate check.
+
+```sh
+(
+    set -eu
+    export LC_ALL=C PATH=/usr/bin:/bin
+    v=target/selfhost/v361
+    q=$v/qualify
+    w=$v/fixed
+    tmp=$(mktemp -d)
+    trap 'rm -r "$tmp"' EXIT
+    "$w/bin2/makoto-seed" < "$q/compiler-src.input" > "$tmp/g3.c"
+    cmp "$tmp/g3.c" "$w/g2.c"
+    cmp "$w/g2.c" "$w/g3.c"
+    cmp "$w/bin2/makoto-seed" "$w/bin3/makoto-seed"
+    shasum -a 256 -c "$q/bins.sha"
+    r=$q/compiler/target/release
+    s=$q/s0/compiler
+    test -f "$s/matched"
+    cmp "$q/compiler/Kamotsu.lock" "$s/Kamotsu.lock"
+    for name in makoto_seed makoto_seed.ofuda; do cmp "$r/$name" "$s/$name"; done
+    diff -qr "$r/makoto_seed.evidence" "$s/makoto_seed.evidence"
+)
+```
+
+In v364 a trailing ghost `Seq<Row>` accepts an immutable view of the
+same nominal Copy type. The compiler rejects executable reads of
+that formal. The separate v365 compiler checks equality of `u16`
+and `u32` slices against deep entry snapshots. Both compilers
+passed 9,091 reference obligations and 960 native examples. The
+snapshot test includes empty ranges and high-byte changes in the
+last element. A strengthened fixture specifying the input values
+and both exit states established all 24 reference obligations.
+
+The v366 checker for `rows.update(i, value)` validates the position
+even when a subsequent index reads another element. A projection
+selects a Copy value directly. A model call gets a separate copy in
+proof storage. The control package `v366/control-d` passed all 34
+reference obligations and both native examples. The compiler passed
+eight rejection controls and six runtime traps. The v366 source
+itself passed 9,105 S0 obligations, but independent regeneration
+exceeded the 32 MiB statement limit in `expr::type_expression`.
+
+The v370 refactor shares the operand and width checks of two fixed
+array comparisons and separates eligibility for a record update.
+The unchanged Makoto limit then admitted all 9,107 statements with
+digest `a377eedad560c29ec6a1ec1dbe80061204c91ca9502cab2d2734194d7c6b877f`.
+The S0 proof replay also accepted 9,107 obligations. For the frozen
+`symbolic_bits` client, the checked compiler emitted and executed
+37/37 proposals under ASan and UBSan, up from 22/37. The 15 newly
+checked proposals exercise a fixed word array result or an optional
+integer result on a read-only word slice.
+
+```sh
+(
+    set -eu
+    export PATH=/usr/bin:/bin LC_ALL=C SANITIZE=1
+    b=target/selfhost
+    x=$b/v366
+    for test in ghost-rows word-snapshot record-update; do
+        sh "$x/$test-test.sh" "$x/source-tool"
+    done
+    x=$b/v370
+    tmp=$(mktemp -d)
+    trap 'rm -r "$tmp"' EXIT
+    "$b/v338/next/makoto-derive" source-binary-candidate-v1 "$x/source" > "$tmp/inventory"
+    cmp "$x/derive.out" "$tmp/inventory"
+    "$x/checked-tool" < "$b/v371/symbolic_bits.input" > "$tmp/bits.c"
+    test "$(grep -c '^m_bool admitted=1;' "$tmp/bits.c")" = 37
+    cc -std=c11 -Werror=return-type -Werror=incompatible-pointer-types -pthread \
+        -fsanitize=address,undefined -fno-sanitize-recover=all \
+        -DMAKOTO_TEST -DMAKOTO_REQUIRE_ALL_EXAMPLES "$tmp/bits.c" -o "$tmp/bits"
+    "$tmp/bits"
+)
+```
+
+The isolated fixed-array branch extension in `v323/dag` checks a
+proof block before delivering the selected arm into the array.
+`SANITIZE=1 sh target/selfhost/v323/dag/dag-proof-test.sh target/selfhost/v323/dag/checked-tool`
+passed the original locked `learn-stack-dag` input, its 24 examples
+and the 64-level walk. A false assertion in either reached branch
+stopped the program. The separate v366 compiler still refuses that
+branch. These are candidate runs. The full language and library
+release gate is open.
+
+### Archived arithmetic witnesses at level 53 on 2026-12-29
+
+The v16 reissuer's verification entry point accepted 52 more original
+v326 receipts. All gains are in `arithmetic_classes`. The comparisons
+include every ordinal, family and ID from level 51. No previously
+accepted witness reopened. The targeted positive streams passed
+79, 101 and 129 records. The 475 targeted mutations all failed.
+Full files still fail with status 1 and empty output, including the
+ones whose good prefix had previously passed on its own.
+
+| Original evidence | Accepted | Open | Gains |
+| --- | ---: | ---: | ---: |
+| claims | 4,282 / 4,323 | 41 | 12 |
+| regenerate | 5,413 / 5,456 | 43 | 13 |
+| audit | 5,789 / 5,854 | 65 | 27 |
+| Total | 15,484 / 15,633 | 149 | 52 |
+
+The 149 open receipts cover 67 different IDs. There are 39 components,
+36 trees, 24 control, 16 abstract, 16 focused, six contextual, four
+sliced, three expanded, three lifted products, one computed and one
+integer relation. The first open records in package order are
+`binding::bind_selected#s362.postcondition.2` (abstract),
+`main::regenerate#s28.termination.1` (abstract) and
+`main::audit_record#s171.bounds.2` (control).
+
+```sh
+(
+    set -eu
+    export LC_ALL=C PATH=/usr/bin:/bin
+    b=target/selfhost
+    r=$b/v322/replay338
+    checker=$r/v16/r/next/makoto-reissue
+    shasum -a 256 -c "$r/v16/r/bin.sha"
+    tmp=$(mktemp -d)
+    trap 'rm -r "$tmp"' EXIT
+    for n in claims regenerate audit; do
+        x=$r/complete14/$n
+        y=$r/complete16/$n
+        shasum -a 256 -c "$x/digests"
+        cut -d' ' -f1-3 "$y/after" | cmp - "$x/observed"
+        base=$(jq -r .base "$b/v326/s0/$n/seed_$n.ofuda")
+        rc=0
+        "$checker" verify "$base" "$b/v326/$n.inventory" "$b/v329/v326/$n.receipts" \
+            > "$tmp/result" 2> "$tmp/error" || rc=$?
+        test "$rc" = 1
+        test ! -s "$tmp/result"
+        test ! -s "$tmp/error"
+        old=$(cat "$x/positive-path")
+        "$checker" verify "$base" "$old/verified.inv" "$old/verified.wire" > "$tmp/result"
+        awk 'END {print NR}' "$x/closed" | cmp - "$tmp/result"
+        awk '{print $1,$2,$3,0,0}' "$x/closed" > "$tmp/seen"
+        while read -r i kind id call; do
+            rc=0
+            "$checker" verify "$base" "$x/$i.inv" "$x/$i.wire" > "$tmp/result" 2> "$tmp/error" || rc=$?
+            test ! -s "$tmp/error"
+            case $rc in
+                0) printf '1\n' | cmp - "$tmp/result" ;;
+                1) test ! -s "$tmp/result" ;;
+                *) exit 1 ;;
+            esac
+            echo "$i $kind $id 1 $rc" >> "$tmp/seen"
+        done < "$x/open"
+        sort -nk1 "$tmp/seen" | cmp - "$y/after"
+    done
+    awk '$5 == 0 {ok++} $4 == 1 && $5 == 0 {gain++}
+        $4 == 0 && $5 == 1 {loss++}
+        END {print NR,ok,NR-ok,gain,loss+0}' "$r/complete16/"*/after | cmp - "$r/complete16/summary"
+)
+```
+
+### Locked imports and private local modules on 2026-12-29
+
+The v361 package driver reached its own fixed point. Both fixed
+compiler executables emitted 10,407,240 bytes of package C, SHA-256
+`306d6600f9a79caea4ff856f60a9fcac10dc3efce615ef853857e4712c4b6913`.
+Recompiling that output produced the identical driver. Its package
+source lock reproduced the full input.
+
+The v342 snapshot bootstrap later stopped in `standard-test.sh`.
+The frozen 98-module source table had 102 linked examples in the
+benchmark import, while the test expected 38. The independent
+`standard-closure.mkt` scanner counted each import stream. The
+checked builds emitted all 102 benchmark, 69 environment, 150 owned
+result, 12 string, 111 numeric, 614 mixed client and 13 network
+examples. All seven import scripts passed after the corrections.
+The four changed scripts now require all examples at runtime.
+These are the import suites, distinct from the seven native proof
+acceptance fixtures. The rest of the bootstrap is still under test.
+
+```sh
+(
+    set -eu
+    export LC_ALL=C PATH=/usr/bin:/bin SANITIZE=1
+    b=target/selfhost
+    v=$b/v361
+    q=$v/qualify
+    w=$v/fixed
+    tmp=$(mktemp -d)
+    trap 'rm -r "$tmp"' EXIT
+    "$w/bin3/makoto-seed" < "$q/package-src.input" > "$tmp/package.c"
+    cmp "$tmp/package.c" "$w/p2.c"
+    cmp "$w/p2.c" "$w/p3.c"
+    cmp "$w/driver" "$v/driver"
+    "$w/driver" locked "$q/package-src" "$q/package-src.lock" | cmp - "$q/package-src.input"
+    for name in standard environment owned-results string-import numeric-import standard-client net-import; do
+        sh "selfhost/$name-test.sh" "$b/v336/driver" "$b/v332/checked-tool"
+    done
+)
+```
+
+The strict binary resolver in v372 allows local modules when every
+dependency is direct. Each module has its own ledger of names that
+cannot cross the public boundary. Nonstandard paths at the root
+remain qualified. The standard and local strict suites passed,
+including seven forbidden exposures. The reference accepted all
+10,582 obligations and 1,029 native examples. The frozen graph
+comparison preserved every v367 input and admitted five more roots
+under `formal/native`, namely `s1_borrow`, `s1_comparison`, `s1_data`,
+`s1_production` and `s1_scalar`. Resolution reached 595/627 with 32
+refusals. The earlier v368 implementation incorrectly accepted a
+private import at the root. The strict dependency regression caught
+that before the v372 rerun.
+
+```sh
+(
+    set -eu
+    export LC_ALL=C PATH=/usr/bin:/bin
+    b=$PWD/target/selfhost
+    v=$b/v372
+    r=$v/retained
+    tmp=$(mktemp -d)
+    trap 'rm -r "$tmp"' EXIT
+    for suite in strict-dependencies strict-local; do
+        sh "$v/freeze/selfhost/$suite-test.sh" "$v/driver"
+    done
+    cat "$r/list" "$r/gain" "$r/open" | sort | cmp - "$b/v341/corpus/actual"
+    cd "$b/v349/graphs/snapshot"
+    while read -r root; do
+        "$b/v367/driver" lock "$root" > "$tmp/key"
+        "$b/v367/driver" locked "$root" "$tmp/key" > "$tmp/prior"
+        "$v/driver" locked "$root" "$tmp/key" > "$tmp/after"
+        cmp "$tmp/prior" "$tmp/after"
+    done < "$r/list"
+    while read -r root; do
+        "$v/driver" lock "$root" > "$tmp/key"
+        "$v/driver" locked "$root" "$tmp/key" > "$tmp/after"
+        "$v/driver" source "$root" | cmp - "$tmp/after"
+    done < "$r/gain"
+    while read -r root; do
+        for op in lock source; do
+            rc=0
+            "$v/driver" "$op" "$root" > "$tmp/out" 2> "$tmp/log" || rc=$?
+            test "$rc" = 1
+            test ! -s "$tmp/out"
+        done
+    done < "$r/open"
+)
+```
+
+The v374 compiler accepts a fresh `Option<Vec<Row>>` in a match
+initializer when success transfers the entire vector and failure
+returns. The encoded element must match the destination, including
+the distinction between Copy and move-only records. The latter
+case occurs in `file_manifest`. The older v371 compiler accepted the
+Copy case but rejected `json_value::member_offsets`. V374 passed all
+9,128 reference obligations and 965 native examples. Independent
+Makoto regeneration produced 9,128 statements with digest
+`b0614494148901e24d148ed322beb40f76b997306736117167549133a87af4fa`.
+Both compiler modes passed ten transfer refusals and the four
+unsigned range widths with six negative controls. The checked
+`file_manifest` client emitted 1,058 examples and ran under ASan
+and UBSan with all examples required.
+
+```sh
+(
+    set -eu
+    export LC_ALL=C PATH=/usr/bin:/bin SANITIZE=1
+    b=target/selfhost
+    x=$b/v374
+    tmp=$(mktemp -d)
+    trap 'rm -r "$tmp"' EXIT
+    for name in returned-rows word-loop; do
+        sh "$x/$name-test.sh" "$x/source-tool" "$x/checked-tool"
+    done
+    "$b/v338/next/makoto-derive" source-binary-candidate-v1 "$x/source" > "$tmp/pin"
+    cmp "$tmp/pin" "$x/derive.out"
+    "$x/checked-tool" < "$x/file_manifest.input" > "$tmp/client.c"
+    test "$(grep -c '^m_bool admitted=1;' "$tmp/client.c")" = 1058
+    cc -std=c11 -Werror=return-type -Werror=incompatible-pointer-types -pthread \
+        -fsanitize=address,undefined -fno-sanitize-recover=all \
+        -DMAKOTO_TEST -DMAKOTO_REQUIRE_ALL_EXAMPLES "$tmp/client.c" -o "$tmp/client"
+    "$tmp/client"
+)
+```
+
+The wider v342 regression run found a separate cleanup error, also
+present in v374. A proof snapshot of a borrowed or nested record
+and an array of owned byte buffers had the same internal code 99.
+`record-loan-test.sh` and `nested-snapshot-test.sh` both crashed
+after the generated program passed a record to `drop_array_rows`.
+The first correction in v380 left
+`storage::release#s5.termination.1` open in both proof engines.
+Until the corrected compiler and source pins qualify, this remains
+a release blocker.
+
+### Direct library dependencies in the Makoto resolver on 2026-12-29
+
+The v377 candidate accepts a strict library with both public and
+private direct suppliers. Its manifest reader records the visibility
+of the requested edge and still validates the entire manifest.
+The implementation can call a private supplier by its qualified
+name. The public signature, spec and proof cannot expose it.
+The restricted implementation rejects imports, aliases, inline
+public contracts and qualified public parameter types. The graph
+retains the alias restriction through diamonds. The manifest test
+now accepts the private declaration itself. The separate library
+test checks its use in source, including a visibility swap.
+
+The reference replayed 10,636/10,636 obligations. All 1,036 native
+examples agreed. The standalone verifier regenerated 10,636 statements
+with digest `3820366098aa52a426e8f286ec8f5c854eed106cc9ef407d37b7d83394a9cea2`.
+The new library passed both locked builds and nine refusal controls.
+The existing strict graph, strict local module, parent path and explicit
+module suites passed too.
+
+The first comparison used v372's previous standard source set.
+515 inputs matched and 80 old locks failed. With the same v375
+standard table on both sides, every one of the 595 prior inputs
+matched its lock and source bytes. Ten more roots resolved, the
+libraries and benchmarks of `learn-coupled`, `learn-feedback/periodic`,
+`learn-many`, `learn-multivariate` and `learn-nonlinear`. The frozen
+inventory now resolves 605/627. The 22 refusals include the
+`learn-function-table` benchmark, the two `learn-iterate` comparisons
+and the `learn-stack-arena` library. No rejected root emitted a source
+stream or lock. This is a resolution measurement. Translation, native
+execution and release qualification remain separate gates.
+
+```sh
+(
+    set -eu
+    export PATH=/usr/bin:/bin LC_ALL=C
+    b=$PWD/target/selfhost
+    v=$b/v377
+    h=$v/freeze/selfhost
+    old=$b/v375/driver
+    tmp=$(mktemp -d)
+    trap 'rm -r "$tmp"' EXIT
+    cmp "$b/v375/package/src/standard.mkt" "$v/package/src/standard.mkt"
+    sh "$h/manifest-test.sh" "$b/v374/source-tool"
+    for test in strict-library strict-dependencies strict-local parent; do
+        sh "$h/$test-test.sh" "$v/driver"
+    done
+    sh "$h/explicit-test.sh" "$b/v374/source-tool" "$v/driver"
+    "$b/v356/next/makoto-derive" source-binary-candidate-v1 "$v/package" > "$tmp/pin"
+    cmp "$tmp/pin" "$v/binary"
+    cd "$b/v349/graphs/snapshot"
+    r=$v/aligned
+    cat "$r/list" "$r/new" "$r/open" | sort | cmp - "$b/v341/corpus/actual"
+    while read -r root; do
+        "$old" lock "$root" > "$tmp/key"
+        "$old" locked "$root" "$tmp/key" > "$tmp/original"
+        "$v/driver" locked "$root" "$tmp/key" > "$tmp/input"
+        cmp "$tmp/original" "$tmp/input"
+    done < "$r/list"
+    while read -r root; do
+        rc=0
+        "$old" lock "$root" > "$tmp/key" 2> "$tmp/log" || rc=$?
+        test "$rc" = 1
+        test ! -s "$tmp/key"
+        "$v/driver" lock "$root" > "$tmp/key"
+        "$v/driver" locked "$root" "$tmp/key" > "$tmp/input"
+        "$v/driver" source "$root" | cmp - "$tmp/input"
+    done < "$r/new"
+    while read -r root; do
+        for op in lock source; do
+            rc=0
+            "$v/driver" "$op" "$root" > "$tmp/out" 2> "$tmp/log" || rc=$?
+            test "$rc" = 1
+            test ! -s "$tmp/out"
+        done
+    done < "$r/open"
+)
+```
+
+### Snapshot storage and compiler reproduction on 2026-12-29
+
+The compiler in v382 assigns a separate internal type to an inline
+proof record. Previously both a saved record and an owning byte-row
+array had type 99. The exit path called `drop_array_rows` on record
+bytes, which caused a crash in three suites. The release scan now
+consumes `ghost let` together so it cannot dispatch the same binding
+again as an ordinary local. Splitting the step out of the loop closed
+the termination goal left by v380.
+
+S0 replayed 8,983/8,983 obligations and all 943 native examples agreed.
+The independent Makoto statement digest was
+`854b4bb345456163776e36d98dd8897b92b951faa9eec725cd82258d942a11b7`.
+The observer stream and standalone locked replay agreed at
+`816449493fd0ee2167e19c6e7a10024abdfa7f0252682db944f46a49da793f5f`.
+The record, nested and borrowed snapshot suites passed both modes
+under address and undefined behavior sanitizers, including eight traps
+and 26 refusals across the three scripts. The owned array control
+passed its partial initialization cases and 11 refusals.
+
+The v384 candidate uses exactly v382's compiler source. The first
+generator came from v374 and supplied a newer runtime helper. The
+next two generations matched in both C and executable bytes. The
+current snapshot also rebuilt that same C directly. It measured
+8,082,869 bytes with SHA-256
+`4252bd49f5544fa24fa512b1d23dc75cfbcb900702ce995f11bec2f54e0de648`.
+This proves the compiler fixed point. The package, verifier and
+release comparisons are separate gates for replacing the snapshot.
+
+```sh
+(
+    set -eu
+    export PATH=/usr/bin:/bin LC_ALL=C SANITIZE=1 RAYON_NUM_THREADS=2
+    b=target/selfhost
+    x=$b/v382
+    v=$b/v384
+    f=$v/freeze/selfhost
+    tmp=$(mktemp -d)
+    trap 'rm -r "$tmp"' EXIT
+    cp -cR "$x/source" "$tmp/compiler"
+    "$v/qualify/bin/kamotsu" --package "$tmp/compiler" test --native
+    "$b/v338/next/makoto-derive" source-binary-candidate-v1 "$x/source" | cmp - "$x/derive.out"
+    "$b/v338/next/makoto-derive" verify-locked-v1 "$x/source" "$x/source.pin" "$v/independent/compiler.stream"
+    for suite in record-loan nested-snapshot record-snapshot array-rows slot slot-option record-vectors; do
+        sh "$f/$suite-test.sh" "$x/source-tool" "$x/checked-tool"
+    done
+    sh "$f/input.sh" "$f/src" compiler statements expr storage scan modules symbols tokens number emit lex > "$tmp/input"
+    cmp "$x/source.input" "$tmp/input"
+    gzip -dc "$f/seed.c.gz" > "$tmp/old.c"
+    cc -std=c11 -O1 "$tmp/old.c" -o "$tmp/old"
+    "$tmp/old" < "$tmp/input" > "$tmp/a.c"
+    mkdir "$tmp/a" "$tmp/b"
+    for n in a b; do
+        cc -std=c11 -O2 -Werror=return-type -Werror=incompatible-pointer-types "$tmp/$n.c" -o "$tmp/$n/makoto-seed"
+        "$tmp/$n/makoto-seed" < "$tmp/input" > "$tmp/b.out"
+        cmp "$tmp/a.c" "$tmp/b.out"
+        cp "$tmp/b.out" "$tmp/b.c"
+    done
+    cmp "$tmp/a/makoto-seed" "$tmp/b/makoto-seed"
+    cmp "$tmp/a.c" "$v/fixed/g2.c"
+)
+```
+
+The pre-fix bootstrap also expected refusal of three supported
+programs. A `Vec<u32>` now has an executable push and index test,
+a wrong-width rejection and a missing-capacity trap. A record can
+own a vector of Copy rows. Its test reads the moved rows and rejects
+both copying the owner and reading the moved variable. The optional
+vector test moves a fresh `Some(vec_new())` into a mutable local,
+checks its length and appends a signed value. It rejects a spurious
+constructor argument. The original snapshot passed all three
+revised suites with 43, 27 and 37 refusals respectively.
+
+### Historical tree witnesses at level 55 on 2026-12-29
+
+The v18 candidate verifies unprepared trees with a root premise split.
+It carries the premise choice through both subtrees. The source supplies
+the split and remaining paths. Interval facts come only from positive
+facts and conjunctions. A bounds leaf still has to establish the
+original comparison. The checker rejects unused rows and prepared
+envelopes. Decoding a prepared envelope earns no replay credit.
+
+The original range sweep left an overflow obligation open. The corrected
+`ranges::tree_ranges` checks the upper bound before multiplication.
+S0 replayed 24,177/24,177 obligations. All 638 examples and tests passed.
+The standalone producer source stream matched the independent export
+at `01e243458f53f9e57f36ac1452317509fa5b97bb00b04e0f8be54dfb9e13c4c6`.
+
+Each row below is a verified ordered subset of a v326 release. Each
+unfiltered release still returned status 1 with empty output.
+
+| Original release | Accepted | Open | Gains over level 53 | Reopened |
+| --- | ---: | ---: | ---: | ---: |
+| claims | 4,306/4,323 | 17 | 24 | 0 |
+| regenerate | 5,437/5,456 | 19 | 24 | 0 |
+| audit | 5,816/5,854 | 38 | 27 | 0 |
+| Total | 15,559/15,633 | 74 | 75 | 0 |
+
+Level 54 added 39 component witnesses. Level 55 added 36 trees, bringing
+the tree count to 38/38. All 936 negative checks failed closed,
+including seven mutations per tree. The remaining 74 witnesses span
+40 IDs, led by 24 control, 16 abstract and 16 focused cases. Independent
+integration into the complete source verifier and package release
+qualification remain open.
+
+```sh
+(
+    set -eu
+    export PATH=/usr/bin:/bin LC_ALL=C RAYON_NUM_THREADS=1
+    b=target/selfhost
+    r=$b/v322/replay338
+    c=$r/v18/r
+    tmp=$(mktemp -d)
+    trap 'rm -r "$tmp"' EXIT
+    shasum -a256 -c "$c/bin.sha"
+    sh "$c/rebuild.sh"
+    z=$(cat "$c/rebuilt")
+    "$b/v338/next/makoto-derive" source-groups-candidate-v1 "$z/producer" "$c/lifted.lock" > "$tmp/candidate"
+    cmp "$tmp/candidate" "$c/produced.stream"
+    DEST=$tmp/history sh "$c/archive.sh"
+    DEST=$tmp/history TRIAL=$tmp/negative sh "$c/negative.sh"
+    cmp "$tmp/history/summary" "$r/complete18/summary"
+    for pkg in claims regenerate audit; do
+        cmp "$tmp/history/$pkg/after" "$r/complete18/$pkg/after"
+    done
+)
+```
+
+### Root imports, proof helpers and multiline literals on 2026-12-29
+
+The v389 resolver distinguishes a primitive fixed array's length
+separator from a declaration terminator. In a private library the
+entire element and decimal length must be visible. A qualified element,
+private width or incomplete bracket still fails. A proof companion can
+start with a proof-local `spec fn`. The resolver preserves its proof
+frame. The first implementation, v387, left the loop decrease of
+`resolver::private_body` open at the native branch limit. The separate
+`private_next` helper in v389 closed it. The one-line standalone
+candidate on v387 did not suffice to qualify that version.
+
+The v388 compiler accepts literal newlines, tabs and CRLF. It escapes
+control bytes in generated C, keeps the two bytes of CRLF distinct,
+and rejects raw NUL and bare CR. Both compiler modes passed the byte
+oracle, including all 256 escaped values, UTF-8, decoded length limits
+and malformed inputs. This compiler incorporates the v385 snapshot and
+row fixes, integer operand widening, qualified proof predicate storage,
+nested record and row updates, and optional unsigned observations on
+`&[u64]`. Both modes passed 15 focused suite runs in total. The v390
+package driver emitted all 62 `symbolic_bytes` and 37 `symbolic_bits`
+proposals under sanitizers. The next blocker in the standard client
+run was propagation in `arm64_encoding::branch`.
+
+The v391 resolver checks import owners against the binary's local
+module prefix and the direct packages' declared modules. It keeps
+names imported from suppliers out of public local signatures and
+companions. Private helpers in the binary may have their own
+contracts. The strict local suite covers ten surface checks and
+five import failures. The mixed library suite covers 14 refusals.
+The graph test now builds the valid local and direct imports and
+a private modular helper. It rejects undeclared imports, late module
+declarations, public leakage, malformed manifests and changed pins.
+The parent and explicit module tests passed.
+
+| Frozen candidate | S0 obligations, all replayed | Native agreements | Independent statement SHA-256 |
+| --- | ---: | ---: | --- |
+| v385 compiler | 9,158 | 968/968 | `2a02697f2d9a3350951382345a06a667f81fd4ec1ef584ba3be6f7f0c146f1d8` |
+| v388 compiler | 9,190 | 977/977 | `e61dfd608b3baa0e42f7ec04843e9f9a33626b2daf2ab7c2383faf1ffc03dd5e` |
+| v389 package | 10,640 | 1,036/1,036 | `57f9c61ddcc29c91eee19a06a4639a454a1ed23a11626ab5e968f3fada3c8934` |
+| v390 package | 10,702 | 1,048/1,048 | `5d39e2e2b3eb2dd3608ddd3fb4366d5ef1088ace872e4e6be845ae45bdbbd3cf` |
+| v391 package | 10,706 | 1,048/1,048 | `6e635ce9226aa129269d3455de450e35fa8d87100fef1de858fba0baba44708a` |
+
+The same 627-root inventory moved from 605 to 608, 610 and then
+612 resolved roots. Every prior lock and source input matched at
+each step. The additions were the arena, noisy tape and its bench,
+the two NativeProof runtime clients, the formal ledger and the Windows
+Core source client. The remaining 15 include three root companions,
+the two stack route clients, the graph benchmark and prepared timings.
+Assembled separately using the launchers' shared `number` and `trial`
+modules, optimizer compare and COCO history resolve to 135,452 and
+87,006 bytes. They remain outside the 612. Resolving a package does
+not establish translation or proof coverage.
+
+```sh
+(
+    set -eu
+    export PATH=/usr/bin:/bin LC_ALL=C RAYON_NUM_THREADS=2 SANITIZE=1
+    b=$PWD/target/selfhost
+    tmp=$(mktemp -d)
+    trap 'rm -r "$tmp"' EXIT
+    for n in 385 388 389 390 391; do
+        v=$b/v$n
+        case $n in
+            385) pkg=source; key=derive.out; verifier=v338 ;;
+            388) pkg=source; key=derive; verifier=v338 ;;
+            *) pkg=package; key=binary; verifier=v356 ;;
+        esac
+        cp -cR "$v/$pkg" "$tmp/test$n"
+        "$b/v303/qualify/bin/kamotsu" --package "$tmp/test$n" test --native
+        "$b/$verifier/next/makoto-derive" source-binary-candidate-v1 "$v/$pkg" > "$tmp/key"
+        cmp "$tmp/key" "$v/$key"
+    done
+    x=$b/v388
+    sh "$x/literal-test.sh" "$x/source-tool" "$x/checked-tool"
+    for name in symbolic_bytes symbolic_bits; do
+        BIN=$b/v390/std-bin sh "$b/v390/freeze/selfhost/maintainer/standard-modules-test.sh" --discover "$name"
+    done
+    for name in strict-local strict-library strict-dependencies parent; do
+        sh "$v/freeze/selfhost/$name-test.sh" "$v/driver"
+    done
+    sh "$v/freeze/selfhost/explicit-test.sh" "$x/source-tool" "$v/driver"
+    cd "$b/v349/graphs/snapshot"
+    for pair in 377-389 389-390 390-391; do
+        old=$b/v${pair%-*}/driver
+        v=$b/v${pair#*-}
+        a=$v/aligned
+        cat "$a/list" "$a/new" "$a/open" | sort | cmp - "$b/v341/corpus/actual"
+        while read -r root; do
+            "$old" lock "$root" > "$tmp/key"
+            "$old" locked "$root" "$tmp/key" > "$tmp/old"
+            "$v/driver" locked "$root" "$tmp/key" > "$tmp/next"
+            cmp "$tmp/old" "$tmp/next"
+        done < "$a/list"
+        while read -r root; do
+            "$v/driver" lock "$root" > "$tmp/key"
+            "$v/driver" locked "$root" "$tmp/key" > "$tmp/next"
+            "$v/driver" source "$root" | cmp - "$tmp/next"
+        done < "$a/new"
+        while read -r root; do
+            for op in source lock; do
+                rc=0
+                "$v/driver" "$op" "$root" > "$tmp/out" 2> "$tmp/log" || rc=$?
+                test "$rc" = 1
+                test ! -s "$tmp/out"
+            done
+        done < "$a/open"
+    done
+)
+```
+
+### Returned words and complete module lists on 2026-12-29
+
+The v393 compiler lowers a propagated optional word on either side of
+an eager binary operation inside a returned `Some`. The left operand
+finishes first. A failed operand exits with cleanup before the next
+operation. A nested mutable call remains unsupported, consistent with
+S0's E0655. Both compiler modes printed `09094` in the order test,
+trapped on the two checked overflows, rejected ten invalid programs
+and passed the cast controls. Both locked builds with v394 checked
+179/179 `arm64_encoding`, 62/62 `symbolic_bytes` and 37/37
+`symbolic_bits` proposals under sanitizers. These are executable
+example counts. The verifier still needs separate source coverage
+for the word bodies and their contracts.
+
+The v395 binary resolver links whole standard modules such as
+`use std::csv;` in the root. It preserves comments and quoted bytes,
+keeps the binding out of other files and rejects collisions with local
+modules and imported items. Both builds passed eight refusals and a
+trivia-only pin mutation. The same 612 earlier locks and streams
+matched. Prepared timings raised the count to 613.
+
+The v396 resolver splits the opening list of `mod` and `use` declarations
+into two ordered lists. It records the original source in the lock.
+The strict local tests cover forward imports, reordered pins, identical
+generated C, ten private surface checks and nine import or declaration
+refusals. S1 loan cases and frame paths now resolve. Slot claims still
+needs public record fields in a local companion.
+
+Rechecking the previous 613 found 581 identical results, **31 stale
+locks spanning 77 omitted module bodies**, and one missing source
+closure. The old resolver stopped discovering modules at the first
+import. Each of the 77 individual module edits left the old lock
+unchanged and changed the new one. All 31 stale locks failed with
+empty output. The earlier resolver issued a lock for unassembled
+`studies` but its compiler stopped at `mod stats;`. The new resolver
+refuses the bare root and a copy supplied with just `stats`. Its
+launcher's `stats`, `number` and `trial` produce 134,831 bytes. Thus
+**614/627** resolve in the original inventory. Assembled `studies`,
+`compare` and `coco/history` stay outside the numerator.
+
+| Frozen candidate | S0 obligations, all replayed | Native agreements | Makoto candidate statement SHA-256 |
+| --- | ---: | ---: | --- |
+| v393 compiler | 9,192 | 977/977 | `3c64c8ec9d9e724df3a81c7dc5565ac2f074a5f37eb6cfbfd75bc63d5a103fd5` |
+| v394 package | 10,708 | 1,048/1,048 | `32c9192292477bdfe44ad2dfee369122ec1aafd8e95a1c2fba367ae0d7b3c9cb` |
+| v395 package | 10,737 | 1,048/1,048 | `8a9fdeaf51c3f0116b524cf2d45510326ca2b112713c0932115367f17f03e744` |
+| v396 package | 10,752 | 1,048/1,048 | `ae5e838b0821a71f27f0031e6d93ce7527e19133f12df288b4630db336bec1e8` |
+
+```sh
+(
+    set -eu
+    export PATH=/usr/bin:/bin LC_ALL=C RAYON_NUM_THREADS=2 SANITIZE=1
+    b=$PWD/target/selfhost
+    tmp=$(mktemp -d)
+    trap 'rm -r "$tmp"' EXIT
+    for n in 393 394 395 396; do
+        v=$b/v$n
+        if [ "$n" = 393 ]; then
+            pkg=source; key=derive; verifier=v338
+        else
+            pkg=package; key=binary; verifier=v356
+        fi
+        cp -cR "$v/$pkg" "$tmp/test$n"
+        "$b/v303/qualify/bin/kamotsu" --package "$tmp/test$n" test --native
+        "$b/$verifier/next/makoto-derive" source-binary-candidate-v1 "$v/$pkg" > "$tmp/key"
+        cmp "$tmp/key" "$v/$key"
+    done
+    x=$b/v393
+    sh "$x/return-word-test.sh" "$x/source-tool" "$x/checked-tool"
+    for name in arm64_encoding symbolic_bytes symbolic_bits; do
+        BIN=$b/v394/std-bin sh "$b/v394/freeze/selfhost/maintainer/standard-modules-test.sh" --discover "$name"
+    done
+    for name in standard-module strict-local strict-library strict-dependencies parent; do
+        sh "$v/freeze/selfhost/$name-test.sh" "$v/driver"
+    done
+    sh "$v/freeze/selfhost/explicit-test.sh" "$x/source-tool" "$v/driver"
+    cd "$b/v349/graphs/snapshot"
+    a=$v/aligned
+    cat "$a/resolved" "$a/unresolved" | sort | cmp - "$b/v341/corpus/actual"
+    while read -r root; do
+        "$v/driver" lock "$root" > "$tmp/pin"
+        "$v/driver" locked "$root" "$tmp/pin" > "$tmp/input"
+        "$v/driver" source "$root" | cmp - "$tmp/input"
+    done < "$a/resolved"
+    while read -r root mod; do
+        cp -cR "$root" "$tmp/client"
+        grep -Fqx "mod $mod;" "$root/src/main.mkt"
+        echo '// pin control' >> "$tmp/client/src/$mod.mkt"
+        for n in 395 396; do
+            "$b/v$n/driver" lock "$root" > "$tmp/old$n"
+            "$b/v$n/driver" lock "$tmp/client" > "$tmp/new$n"
+        done
+        cmp "$tmp/old395" "$tmp/new395"
+        if cmp -s "$tmp/old396" "$tmp/new396"; then exit 1; fi
+        rc=0
+        "$v/driver" locked "$root" "$tmp/old395" > "$tmp/out" 2> "$tmp/log" || rc=$?
+        test "$rc" = 1 && test ! -s "$tmp/out" || exit 1
+        rm -r "$tmp/client"
+    done < "$a/audit/edits"
+)
+```
+
+### Independent control comparisons at levels 56 and 57 on 2026-12-29
+
+The isolated v19 producer checks each unprepared comparison against
+the original control facts. It consumes every selected component and
+requires the final delimiter. S0 accepted 24,233 obligations and 647
+examples. The regenerated producer stream matched the independent
+digest `33005b8022d033ab843111a0e1ce9a06608a4df7743d02cc06d6ae1a56c043ca`.
+The ordered historical subsets gained 20 certificates with no losses
+and 1,094 negative controls failed closed.
+
+The checked v20 candidate uses `makoto-control-components/3`. For an
+unprepared pair of concrete encodings and bounds it propagates values
+only from complete equations with a variable on the left. This keeps
+the loop index symbolic in audit 851. Eight pairs of 95 and 93 rows
+and a separately checked bound match the released evidence. The
+candidate reproduced S0's 24,273 obligations at
+`f94aa5ae0a25f31e2dbe4f2a590c9abb3ea77316775b839516163c6b450c248a`.
+All 651 examples passed. All 1,141 refusal controls passed, including
+147 individual changes, 18 corruptions after valid prefixes and 40
+additional encoding mutations. The two checked patches apply in order
+after the corrected v18 stack. Only the checked v20 cases script
+distinguishes a decoded unsupported selector from malformed evidence.
+
+| v326 archive | Level 56 verified | Level 57 verified | Open | First open ordinal |
+| --- | ---: | ---: | ---: | ---: |
+| claims | 4,312 | 4,312 | 11 | 148 |
+| regenerate | 5,443 | 5,443 | 13 | 13 |
+| audit | 5,824 | 5,825 | 29 | 77 |
+| Total | 15,579 | 15,580 | 53 | |
+
+All three passing subsets replayed in order. All three original
+archives still returned status 1 with empty output. The 53 open
+certificates cover 31 IDs. Sixteen are abstract and sixteen focused.
+The first prepared control, `logic::arithmetic_edges#s254.overflow.1`,
+has 14 matrices above the current 128-row limit. This is an isolated
+producer result. Full verifier integration, seven acceptance fixtures,
+pinned Norito and release qualification are separate gates.
+
+```sh
+(
+    set -eu
+    export LC_ALL=C PATH=/usr/bin:/bin RAYON_NUM_THREADS=1
+    r=target/selfhost/v322/replay338
+    v=$r/v20
+    fresh=$(mktemp -d "$v/recheck.XXXXXXXX")
+    q=$fresh/run
+    STACK=$PWD/$fresh/stack sh "$v/checked/stack.sh"
+    DEST=$PWD/$q sh "$v/checked/prepare.sh"
+    DEST=$q sh "$v/build.sh"
+    DEST=$q sh "$v/control.sh"
+    BUILD=$q sh "$v/encoding.sh"
+    BUILD=$q sh "$r/v19/ordered.sh"
+    BUILD=$q TRIAL=$fresh/previous-negative sh "$r/v18/r/negative.sh"
+    BUILD=$q DEST=$fresh/history sh "$v/checked/archive.sh"
+    BUILD=$fresh/history DEST=$fresh/ledger sh "$v/checked/ledger.sh"
+    cmp "$fresh/history/summary" "$r/complete20/summary"
+)
+```
+
+### Locked root proofs and public record imports on 2026-12-29
+
+The v393 compiler pair with the v394 package driver ran **103/103**
+standard clients and **21,765/21,765** linked examples under address
+and undefined behavior sanitizers. Each client built twice from its
+locked input. Shared examples count once per importing client. The
+tracked seed's embedded table remains a separate snapshot.
+
+The v398 compiler adds type hints for nested expressions, empty
+ghost arguments, updates from entry snapshots and projected rows.
+Both modes passed nine focused suites and the ARM64 encoding client.
+The latter executes all 179 proposed examples. These results cover
+execution. The proof checker still needs independent coverage of the
+symbolic word bodies and their contracts.
+
+| Driver | Resolved roots | New inputs |
+| --- | ---: | --- |
+| v400 | 618 | Function-table bench, scaling trace, slot claims and S1 counter |
+| v401 | 620 | Stack routes bench and paths |
+| v403 | 621 | Iterate compare-wide |
+| v405 | 623 | Iterate discover bench and stack diagnostics calls/providers |
+| v409 | 624 | Iterate compare-blind |
+
+Every step preserved the preceding accepted source locks and exact
+resolved bytes. The v400 resolver distinguishes a local binding from
+a private helper and recognizes earlier siblings' exported records.
+The v401 resolver requires an enum import from the declaring sibling.
+The v403 resolver also recognizes private local proof declarations.
+The strict local tests exercise 26 surface checks and nine refusals.
+
+The v405 driver binds a binary's private lemmas in a reserved main
+frame. A sibling cannot call those lemmas. The root proof tests passed
+four locked builds, four false-assertion traps and twelve refusals.
+S0 rejected the false assertion in `main::lower`. The v409 driver
+also resolves a nonempty main interface. Both checkers rejected v407
+at `resolver::resolve#s271.bounds.2`. Checking the end of the root
+prefix on both paths closed that obligation. The first code generation
+failure for compare-blind is the `Reading` argument in `frequent`.
+The inventory measures resolution, independently of compilation.
+
+All **627** original roots are accounted for. The three remaining bare
+roots are the scaling launchers' `compare`, `coco/history` and `studies`.
+Assembled copies resolve to 135,452, 87,006 and 134,831 bytes. Requiring
+the missing sources prevents a lock from silently skipping a module.
+
+| Candidate | S0 obligations replayed | Native agreements | Independently generated statement SHA-256 |
+| --- | ---: | ---: | --- |
+| v398 compiler | 9,203 | 977 | `f6b6ab50ff499c47cc83ae3b9b0a6e11b721ef3cd442981b2342afad9cbf685a` |
+| v400 package | 10,761 | 1,048 | `138451dcea3572865ad3de49bc3ecbac3bbbb420a096b61afff782accc910d13` |
+| v401 package | 10,772 | 1,048 | `12c08aa65aaa23a6100fc18fe27bd78c7c1e497a0c2457f15b12ce8e27dae167` |
+| v402 package | 10,783 | 1,048 | `74b429701cbe54785fa14651284bc1b720fe41a9b0dead7b4c1501f572e75bc6` |
+| v403 package | 10,783 | 1,048 | `4b9e8906c72307f7550c43a535bdfe0a23e14376a19fe9a5d0300596ffee6f4d` |
+| v405 package | 10,797 | 1,048 | `4b7e3a3d3657c86ecae29864ad63f54563a4b557062e6ab2b5182b4ea002ba83` |
+| v409 package | 10,805 | 1,048 | `11dcd9cc0874a0078a868994e3ad65a55904fec1ff5baedb699dda0c5fa11844` |
+
+These are frozen development candidates. Regenerating the statement
+digest is distinct from replaying the original release evidence.
+
+```sh
+(
+    set -eu
+    export PATH=/usr/bin:/bin LC_ALL=C RAYON_NUM_THREADS=2
+    b=$PWD/target/selfhost
+    tmp=$(mktemp -d)
+    trap 'rm -r "$tmp"' EXIT
+    BIN=$b/v394/std-bin SANITIZE=1 sh "$b/v394/freeze/selfhost/maintainer/standard-modules-test.sh" --discover
+    for n in 398 400 401 402 403 405 409; do
+        r=$b/v$n
+        if [ "$n" = 398 ]; then
+            pkg=source; key=derive; verifier=v338
+        else
+            pkg=package; key=binary; verifier=v356
+        fi
+        cp -cR "$r/$pkg" "$tmp/case$n"
+        "$b/v303/qualify/bin/kamotsu" --package "$tmp/case$n" test --native
+        "$b/$verifier/next/makoto-derive" source-binary-candidate-v1 "$r/$pkg" > "$tmp/key"
+        cmp "$tmp/key" "$r/$key"
+    done
+    h=$r/freeze/selfhost
+    for name in root-proof scoped-enum standard-module strict-local strict-library strict-dependencies parent; do
+        sh "$h/$name-test.sh" "$r/driver"
+    done
+    sh "$h/explicit-test.sh" "$b/v398/source-tool" "$r/driver"
+    cd "$b/v349/graphs/snapshot"
+    a=$r/aligned
+    cat "$a/list" "$a/new" "$a/open" | sort | cmp - "$b/v341/corpus/actual"
+    cat "$a/list" "$a/new" > "$tmp/accepted"
+    while read -r pkg; do
+        "$r/driver" lock "$pkg" > "$tmp/pin"
+        "$r/driver" locked "$pkg" "$tmp/pin" > "$tmp/input"
+        "$r/driver" source "$pkg" | cmp - "$tmp/input"
+        if grep -Fxq "$pkg" "$a/list"; then
+            "$b/v405/driver" locked "$pkg" "$tmp/pin" | cmp - "$tmp/input"
+        fi
+    done < "$tmp/accepted"
+    while read -r pkg; do
+        for cmd in lock source; do
+            rc=0
+            "$r/driver" "$cmd" "$pkg" > "$tmp/out" 2> "$tmp/err" || rc=$?
+            test "$rc" = 1 && test ! -s "$tmp/out" || exit 1
+        done
+    done < "$a/open"
+    for name in compare history studies; do
+        "$r/driver" locked "$a/$name" "$a/$name/pin" | cmp - "$a/$name/input"
+    done
+)
+```
+
+### Updating the self-hosted compiler snapshot on 2026-12-29
+
+The v384 snapshot replaces the crashing proof-record representation
+in the experimental toolchain. Both successive compiler builds matched
+in C and executable bytes. The package manager likewise rebuilt its
+own C and executable and then regenerated the compiler. The qualified
+compiler C has 8,082,869 bytes and the driver C has 10,149,452 bytes.
+Authenticated source, ordered statement streams and verified locked
+rebuilds produced those same translations independently.
+
+| S0 release | Ofuda identity | Statements regenerated and established |
+| --- | --- | ---: |
+| Compiler | `dcf44a567ddbe96701abf6d16c81dd8322aa53fea12d730533e7ba3e0506d2b1` | 8,983 |
+| Package driver | `b5ec516f11b267157e3b97e9c6dfd2bf1d79a16826d0b0f911e262b41a4c3bf1` | 10,401 |
+
+Each unreviewed release passed S0 verification and a locked rebuild
+with the same frozen executable. Each original statement archive
+matched the Makoto inventory byte for byte. The driver archive
+required the 192 MiB reader, exceeding the earlier 128 MiB limit.
+The original evidence passed `replay-complete-v8` with zero witnesses
+accepted on decoding alone. The verifier itself matched the independent
+ordered digest for 105,685 statements and passed 1,956 S0 interpreter
+examples. That digest comparison does not establish full independent
+replay of the verifier's own release.
+
+The new compiler pair passed all 229 bootstrap suite invocations.
+The rebuilt verifier accepted transfer, fill, search, mask, codec,
+divrem and ledger, all 2,804 pinned Norito statements, and all 14
+original and reissued receipts. It left the false identity open and
+refused the altered receipts. The input and archive controls also
+refused a pinned false binary claim and oversized archives. These
+results cover the named fixtures and pinned sources. The production
+release toolchain remains in use.
+
+```sh
+(
+    set -eu
+    export PATH=/usr/bin:/bin LC_ALL=C
+    b=$PWD/target/selfhost
+    v=$b/v384
+    a=$v/stage
+    w=$v/next
+    q=$v/qualify
+    tmp=$(mktemp -d)
+    trap 'rm -r "$tmp"' EXIT
+    shasum -a256 -c "$q/bins.sha"
+    gzip -dc selfhost/seed.c.gz | cmp - "$v/fixed/g2.c"
+    "$w/makoto-package" locked selfhost "$a/compiler.seed.lock" | cmp - "$a/input"
+    for name in compiler package; do
+        if [ "$name" = compiler ]; then
+            pkg=$q/compiler; root=makoto_seed; c=$a/seed.c
+        else
+            pkg=$q/tool-build/package; root=seed_package; c=$a/tool-build/package.c
+        fi
+        artifact=$pkg/target/release/$root
+        pin=$(basename "$(readlink "$pkg/target/release")")
+        cmp "$artifact.ofuda" "$q/s0/$name/$root.ofuda"
+        cmp "$artifact" "$q/s0/$name/$root"
+        diff -qr "$artifact.evidence" "$q/s0/$name/$root.evidence"
+        cmp "$v/independent/$name.statements.bin" "$v/independent/$name.inv"
+        "$b/v338/next/makoto-derive" replay-complete-v8 "$artifact.ofuda" "$pin" "$artifact" "$artifact.evidence" "$pkg"
+        src=$q/$name-src
+        "$w/makoto-derive" source-binary-build-v1 "$src" "selfhost/source-pinned/$name.binary" > "$tmp/source.c"
+        "$w/makoto-derive" verify-stream-v1 "$src.input" "selfhost/source-pinned/$name.stream" --build > "$tmp/stream.c"
+        "$w/makoto-derive" verify-locked-v1 "$src" "$src.lock" "selfhost/source-pinned/$name.stream" --build > "$tmp/locked.c"
+        for method in source stream locked; do cmp "$tmp/$method.c" "$c"; done
+    done
+    sh selfhost/source-test.sh "$v/source-bin"
+    sh selfhost/source-archive-test.sh "$w/makoto-derive"
+    sh selfhost/complete-replay-test.sh "$w/makoto-derive" "$w/makoto-package" "$w/makoto-reissue"
+    sh selfhost/source-binary-test.sh "$w/makoto-derive"
+    sh selfhost/archive-test.sh "$w/makoto-seed" "$w/makoto-claims" "$w/makoto-derive"
+)
+```
+
+For a fresh toolchain run `PATH=/usr/bin:/bin sh selfhost/bootstrap.sh --snapshot`
+at the repository root. The longer comparison above additionally
+requires the frozen S0 releases and the matching independent reader.
+
+### Archived array observations and symbolic word bodies on 2026-12-29
+
+The isolated v21 replay checker accepted **15,596/15,633** original
+witnesses, 16 more than v20 with no losses by ordinal or obligation
+ID. The original unfiltered archives all failed closed with empty
+output. All 1,520 mutations were refused. The new observer permutes
+whole existing bounds and retains both guards on each instantiated
+index. The original projection length check and contract remain
+together. S0 replayed 24,364 obligations and passed 658 examples.
+The independent source inventory and candidate stream matched at
+`174580a7fe895ae125fdc6882749d999eab059df56792bad2d2dbc3e50c56a91`.
+
+| Archive | Accepted | First open statement |
+| --- | ---: | --- |
+| claims | 4,316/4,323 | `logic::class_slot#s5.postcondition.1` |
+| regenerate | 5,448/5,456 | `examples::out_byte#s8.postcondition.1` |
+| audit | 5,832/5,854 | `records::put_cell#s50.invariant_preserved.3` |
+
+The remaining 37 witnesses cover 23 IDs. The first open families
+include 16 focused, six contextual and four sliced witnesses. The
+rest comprise three each for control, expanded and lifted products
+plus one computed and one integer relation. This comparison uses
+the isolated checker. Its integration into the release verifier
+requires a new source pin, reissue and independent replay.
+
+```sh
+(
+    set -eu
+    export LC_ALL=C PATH=/usr/bin:/bin RAYON_NUM_THREADS=1
+    v=target/selfhost/v322/replay338/v21/r
+    fresh=$(mktemp -d "$v/recheck.XXXXXXXX")
+    q=$fresh/r
+    STACK=$PWD/$fresh/stack sh "$v/stack.sh"
+    DEST=$PWD/$q sh "$v/prepare.sh"
+    DEST=$q sh "$v/build.sh"
+    DEST=$q sh "$v/abstract.sh"
+    BUILD=$q sh "$v/ordered.sh"
+    BUILD=$q sh "$v/rejections.sh"
+    BUILD=$q sh "$v/previous.sh"
+    BUILD=$q DEST=$fresh/history sh "$v/archive.sh"
+    BUILD=$fresh/history DEST=$fresh/ledger sh "$v/ledger.sh"
+)
+```
+
+In v386 the fourth compact source renderer matched all 31 ordered
+`load_bits` statements including 14 for examples. S0 replayed 4,737
+obligations with 280 native agreements. The eighth renderer adds
+mutable word slices, old destination views and write bounds. S0
+replayed 4,792 obligations with 280 native agreements. The combined
+copy, load, store and symbol subset matched 156/156 records in
+425,373 bytes, SHA-256
+`52164db5f528d3f71752cec7ef99c311362f8a60d9089c394d17edcbbde9d5c7`.
+Eighteen source mutations matched the independent reader and fifteen
+malformed controls failed. The zero divisor and excessive shift still
+produce false statements. At this stage the `Word` enum in `load` and
+`store` blocks the full module. Matching a proposition is a translation
+test. Its proof remains a separate check.
+
+```sh
+(
+    cd target/selfhost/v386/verification
+    sh reproduce-fourth.sh && sh split-check.sh
+    sh reproduce-eighth.sh && sh mutable-controls.sh eighth-build
+)
+```
+
+### Binary contracts, signed sequence views and proof values on 2026-12-29
+
+The v422 package driver resolves `main.spec.mkt` alongside the binary
+root, including a directly imported public record. A private helper
+or a missing supplier remains inaccessible. The nine driver suites
+passed. The 623 existing locks from v405 still select identical bytes.
+The additional compare-blind input brings resolution to 624/627.
+The same three scaling launchers require their generated source sets.
+
+Both v423 compiler modes passed the eight focused suites below.
+Examples now cover integer-valued branches inside expressions, signed
+sequence updates and proof-only rows. For example, the row proposals
+exercise three valid proposals, 23 refusals and eight traps per mode.
+The earlier v411 sweep failed one of 280 invocations. The missing
+projection in `old(keys)@` also prevented compiling two JSON packages.
+Restoring entry views of index vectors passed `index-sequence` and
+both original JSON source locks on v420/v421. Both standalone and
+package builds produced identical C in each mode. Address and undefined
+behavior sanitizers passed all 119 and 291 linked examples respectively.
+
+| Frozen input | S0 obligations replayed | Native agreements | Regenerated statement SHA-256 |
+| --- | ---: | ---: | --- |
+| v422 package driver | 10,839 | 1,057 | `dc2c2c2aae108d85526741c355a61573ee98980a8e929dae60fc2ac5dccfdd75` |
+| v423 compiler | 9,253 | 986 | `5684150a40cccd8184801dae2edd30cd1807f7631fe0ea993c415cfb49878f8d` |
+
+The scalar and two signed-view model clients closed 12, 25 and 25
+obligations respectively. The companion length contract for the
+separate push probe still leaves `sample::push_slot#s6.postcondition.2`
+open in S0. Successful execution cannot discharge that contract.
+Original release evidence remains a separate check for both tools.
+
+```sh
+(
+    set -eu
+    export LC_ALL=C PATH=/usr/bin:/bin RAYON_NUM_THREADS=2
+    b=$PWD/target/selfhost
+    r=$b/v422
+    c=$b/v423
+    h=$r/freeze/selfhost
+    tmp=$(mktemp -d)
+    trap 'rm -r "$tmp"' EXIT
+    for name in root-proof root-contract scoped-enum standard-module strict-local strict-library strict-dependencies parent; do
+        sh "$h/$name-test.sh" "$r/driver"
+    done
+    sh "$h/explicit-test.sh" "$c/source-tool" "$r/driver"
+    for name in proof-values proof-row-proposals integer-branches entry-views nested-hints signed-range entry-update nested-update index-sequence; do
+        SANITIZE=1 sh "$h/$name-test.sh" "$c/source-tool" "$c/checked-tool"
+    done
+    for name in compiler package; do
+        if [ "$name" = compiler ]; then
+            src=$c/source; key=$c/derive; verifier=v338
+        else
+            src=$r/package; key=$r/binary; verifier=v356
+        fi
+        cp -cR "$src" "$tmp/$name"
+        "$b/v303/qualify/bin/kamotsu" --package "$tmp/$name" test --native
+        "$b/$verifier/next/makoto-derive" source-binary-candidate-v1 "$src" > "$tmp/key"
+        cmp "$tmp/key" "$key"
+    done
+    kit=$b/v154/kit-release/makoto-libraries
+    for name in json message; do
+        case $name in
+            json) root=norito_json ;;
+            message) root=norito_json/message ;;
+        esac
+        out=$b/v421/$name
+        for mode in source checked; do
+            if [ "$mode" = source ]; then cmd=build-locked; else cmd=build-checked-locked; fi
+            "$b/v421/$mode-tool" < "$out/input" > "$tmp/direct.c"
+            "$b/v420/driver" "$cmd" "$kit/libraries/$root" "$kit/locks/${root##*/}" > "$tmp/locked.c"
+            cmp "$tmp/direct.c" "$tmp/locked.c"
+            cc -std=c11 -fsanitize=address,undefined -fno-sanitize-recover=all -DMAKOTO_TEST -DMAKOTO_REQUIRE_ALL_EXAMPLES "$tmp/direct.c" -o "$tmp/check"
+            "$tmp/check"
+        done
+    done
+)
+```
+
+### Expanded quotients and enum statements on 2026-12-29
+
+The isolated `replay-complete-v22` checker established **15,599/15,633**
+original receipts. All three new successes are the expanded copies of
+`logic::class_slot#s5.postcondition.1`. No preceding success was lost.
+Level 59 adds the `makoto-observed-division/2` interpretation. One
+integer quotient with literal divisor at least two introduces a fresh
+quotient and both bounding inequalities. The implication's antecedent
+comes after those inequalities. The checker derives that order before
+reading any weights. The weighted sum in the six columns is
+`[-1, 0, 0, 0, 0, 0]`.
+
+| Historical stream | Replayed | First open ID |
+| --- | ---: | --- |
+| claims | 4,317/4,323 | `logic::arithmetic_edges#s254.overflow.1` |
+| regenerate | 5,449/5,456 | `examples::out_byte#s8.postcondition.1` |
+| audit | 5,833/5,854 | `records::put_cell#s50.invariant_preserved.3` |
+
+The remaining 34 receipts span 22 IDs. There are 16 focused, six
+contextual, four sliced, three control and three lifted products,
+one computed and one integer relation. Each full stream still failed
+without output. The exact ordered subsets passed, as did 1,559 archive
+refusals, 31 variant refusals and six legacy refusals. All 148 dispatch
+checks passed. S0 replayed 24,442 obligations with 661 interpreter
+examples. The Makoto source stream matched the independent digest
+`e2db42c64e8299121708c6627d0aa8c6c8b135c2560dbe7170193b9e2037c16e`.
+
+```sh
+(
+    set -eu
+    export LC_ALL=C PATH=/usr/bin:/bin RAYON_NUM_THREADS=1
+    v=target/selfhost/v322/replay338/v22/r
+    fresh=$(mktemp -d "$v/recheck.XXXXXXXX")
+    q=$fresh/r
+    STACK=$PWD/$fresh/stack sh "$v/stack.sh"
+    DEST=$PWD/$q sh "$v/prepare.sh"
+    DEST=$q sh "$v/build.sh"
+    DEST=$q sh "$v/expanded.sh"
+    for check in variants ordered legacy levels previous; do
+        BUILD=$q sh "$v/$check.sh"
+    done
+    BUILD=$q DEST=$fresh/history sh "$v/archive.sh"
+    BUILD=$fresh/history DEST=$fresh/ledger sh "$v/ledger.sh"
+    BUILD=$q HISTORY=$fresh/history LEDGER=$fresh/ledger sh "$v/validate.sh"
+)
+```
+
+The twelfth v386 source renderer generated all **276/276** ordered
+`symbolic_bytes` IDs and propositions in 797,415 bytes, SHA-256
+`b0f5837d7433fbce148bd630e07f34e6118bba10c153b2a6f289071295a65699`.
+A separate comparison of the enum definition prefix under the original
+owner brought the total to 798,164 bytes. S0 accepted 4,901 obligations
+and 287 native examples. Sixteen enum variants matched the independent
+reader. Twenty-two malformed or unsupported inputs were refused.
+The full module still needs successful source proof replay. The first
+open archive case is `symbolic_bytes::load#s18.postcondition.1`.
+
+```sh
+(
+    cd target/selfhost/v386/verification
+    sh reproduce-twelfth.sh
+    sh enum-controls.sh twelfth-build
+    sh mutable-controls.sh twelfth-build payload
+    cmp symbolic_bytes.ordered twelfth-build/symbolic_bytes.raw
 )
 ```
 
@@ -15403,7 +17031,7 @@ Fresh execution, compilation and kernel checking use the linked guides.
 | [Scalar FP decoding](../formal/native/reconciliation/IntegratedFloat.lean) | 14 decoders, 56 static calls, 40 reached sites, 1,056,768 argument and fault checks | Separate entry probe, recorded rounding and feature choices |
 | [Scalar FP execution](../formal/native/reconciliation/integrated-float-trials.md) | 6,381 programs and 2,789,767 instructions per object. All 65,536 binary16 patterns at 20 integer conversion forms matched | Exact integer reference and reset trials, other widths sampled |
 
-The [comparison](../formal/native/reconciliation/integrated_correspondence.py)
+The [comparison](../formal/native/reconciliation/joint_projection/src/main.mkt)
 regenerates the 933 graphs for 2,573 targets, 64 count bodies and 2,509
 value comparisons from the shared definitions. All 3,909 decoder
 definitions and all execution bodies match across the two builds and
@@ -15489,7 +17117,7 @@ older optimized translation still fails the reachable MOVS case.
   does the same for the 25 computed DUPQ and XAR calls. All 120
   single-loop calls now have the required operand proof.
 * [Word checks](../formal/native/reconciliation/word_checks/src/main.mkt)
-  cover 353 arithmetic and complement masks. The [width reader](../formal/native/reconciliation/effect_runtime.py)
+  cover 353 arithmetic and complement masks. The [width reader](../formal/native/reconciliation/effect_graph.py)
   invoked with `--run-widths`
   checks 4,582 explicit fixed-bit conversions in 1,610 targets. It uses
   local producer and primitive type contracts. Dynamic representations,
@@ -15694,7 +17322,7 @@ These are static argument counts. The unchanged optimization still has
   The 584 direct positions with nontrivial helper replies divide into
   [550 other replies](../formal/native/reconciliation/execution-replies.md)
   and [34 immediate and carry results](../formal/native/reconciliation/execution-carry.md).
-* [Scalar expressions](../formal/native/reconciliation/execution_scalar.py)
+* [Scalar expressions](../formal/native/reconciliation/scalar_forms/README.md)
   cover 2,666 positions with 201 typed forms. Forty throwing guards
   justify the bounds for 127 positions. The [native trials](../formal/native/reconciliation/scalar-trials.md)
   matched 31,857 observations. The [dedicated helper proof](../formal/native/reconciliation/execution-helpers.md)
@@ -16440,7 +18068,7 @@ run reused the checked dependency cache. Run the following from the
 root to rebuild all 827 modules from the archived sources.
 
 ```sh
-python3.12 -OB formal/native/reconciliation/branch_replay.py \
+python3.12 -OB formal/native/reconciliation/branch_helpers.py --replay \
   --bundle "$bundle" --lean-bin "$LEAN_BIN" --jobs 6
 ```
 
@@ -18980,7 +20608,7 @@ b=crates/makoto-cgen/benchmarks/reconciliation
 work=$(mktemp -d)
 "$py" -OB "$d/vector_verify.py" --evidence "$e" --output "$work/linked" \
   --lean-bin "$LEAN_BIN" --sail "$sail" --proofs "$e/niuepay-machine/vector/proofs"
-"$py" -OB "$d/vector_relink.py" --evidence "$e"
+"$py" -OB "$d/qualify_collected.py" --relink --evidence "$e"
 "$py" -OB "$d/qualify_collected.py" --grouped --evidence "$e" --output "$work/timing"
 "$py" -OB "$b/blocked.py" --evidence "$e" --sanitize
 ```
@@ -19131,7 +20759,7 @@ work=$(mktemp -d)
 
 The [SLEIGH comparison](../formal/native/reconciliation/isa_sleigh.py)
 checks 1,448 distinct instruction addresses, 9,023 p-code operations,
-1,575 local paths and 47 grouped RUP proofs. The [Sail comparison](../formal/native/reconciliation/isa_sail.py)
+1,575 local paths and 47 grouped RUP proofs. The [Sail comparison](../formal/native/reconciliation/sail_masks/README.md)
 checks the encoding patterns and fields, including the 16 EXT operations
 that require an explicit definition. The [runtime check](../formal/native/reconciliation/isa_runtime.py)
 adds ten caller instructions and 91 instructions of the assertion path.
@@ -29674,19 +31302,19 @@ prior="$v/bridge"
 base="$prior/push/refill/boundary/projection/seeded/capture/stack/caller/arm/validation"
 python3.12 -OB "$audit/lifetime_archive.py" --archive "$v"
 sh "$audit/lifetime_events/test.sh"
-python3.12 -OB "$audit/lifetime_probe.py" --archive "$v"
+bash "$audit/lifetime_probe.sh" --archive "$v"
 sh "$audit/boundary_words/test.sh"
-python3.12 -OB "$audit/boundary_probe.py" --run "$base/delta-run" --allocation
-python3.12 -OB "$audit/boundary_probe.py" --run "$base/delta-run" --output fresh-observed
+bash "$audit/boundary_probe.sh" --run "$base/delta-run" --allocation
+bash "$audit/boundary_probe.sh" --run "$base/delta-run" --output fresh-observed
 bash "$audit/refill_probe.sh" --image fresh-observed/project \
   --output fresh-generator.json --controls
 bash "$audit/push_probe.sh" --image fresh-observed/project \
   --output fresh-push.json --refill fresh-generator.json --controls
-python3.12 -OB "$audit/bridge_image.py" --image fresh-observed/project --controls
-python3.12 -OB "$audit/bridge_probe.py" --run "$base/delta-run" --output fresh-bridge.json --controls
+bash "$audit/bridge_image.sh" --image fresh-observed/project --controls
+bash "$audit/bridge_probe.sh" --run "$base/delta-run" --output fresh-bridge.json --controls
 sh "$audit/lifetime_words/test.sh"
-python3.12 -OB "$audit/lifetime_image.py" --image fresh-observed/project --controls
-python3.12 -OB "$audit/lifetime_probe.py" --run "$base/delta-run" --output fresh-drops.json --controls
+bash "$audit/lifetime_image.sh" --image fresh-observed/project --controls
+bash "$audit/lifetime_probe.sh" --run "$base/delta-run" --output fresh-drops.json --controls
 python3.12 -OB "$audit/projection_verify.py" --stage lifetime --archive "$prior" --image fresh-observed/project \
   --lean-bin "$LEAN_BIN" --output fresh-proof --jobs 4
 bash "$audit/lifetime_controls.sh" --archive "$v" \
@@ -29749,13 +31377,13 @@ base="$prior/refill/boundary/projection/seeded/capture/stack/caller/arm/validati
 python3.12 -OB "$audit/lifetime_archive.py" --stage bridge --archive "$v"
 sh "$audit/bridge_calls/test.sh"
 python3.12 -OB "$audit/lifetime_archive.py" --stage bridge --archive "$v" --controls
-python3.12 -OB "$audit/boundary_probe.py" --run "$base/delta-run" --output fresh-observed
+bash "$audit/boundary_probe.sh" --run "$base/delta-run" --output fresh-observed
 bash "$audit/refill_probe.sh" --image fresh-observed/project \
   --output fresh-generator.json --controls
 bash "$audit/push_probe.sh" --image fresh-observed/project \
   --output fresh-push.json --refill fresh-generator.json --controls
-python3.12 -OB "$audit/bridge_image.py" --image fresh-observed/project --controls
-python3.12 -OB "$audit/bridge_probe.py" --run "$base/delta-run" --output fresh-bridge.json --controls
+bash "$audit/bridge_image.sh" --image fresh-observed/project --controls
+bash "$audit/bridge_probe.sh" --run "$base/delta-run" --output fresh-bridge.json --controls
 python3.12 -OB "$audit/projection_verify.py" --stage bridge --archive "$prior" --image fresh-observed/project \
   --lean-bin "$LEAN_BIN" --output fresh-proof --jobs 4
 bash "$audit/lifetime_controls.sh" --stage bridge --archive "$v" \
@@ -29816,7 +31444,7 @@ base="$prior/boundary/projection/seeded/capture/stack/caller/arm/validation"
 python3.12 -OB "$audit/lifetime_archive.py" --stage push --archive "$v"
 sh "$audit/refill_words/test.sh"
 python3.12 -OB "$audit/lifetime_archive.py" --stage push --archive "$v" --controls
-python3.12 -OB "$audit/boundary_probe.py" --run "$base/delta-run" --output fresh-observed
+bash "$audit/boundary_probe.sh" --run "$base/delta-run" --output fresh-observed
 bash "$audit/refill_probe.sh" --image fresh-observed/project \
   --output fresh-generator.json --controls
 bash "$audit/push_image.sh" --image fresh-observed/project --controls
@@ -29879,7 +31507,7 @@ base="$prior/projection/seeded/capture/stack/caller/arm/validation"
 python3.12 -OB "$audit/lifetime_archive.py" --stage refill --archive "$v"
 sh "$audit/refill_words/test.sh"
 python3.12 -OB "$audit/lifetime_archive.py" --stage refill --archive "$v" --controls
-python3.12 -OB "$audit/boundary_probe.py" --run "$base/delta-run" --output fresh-observed
+bash "$audit/boundary_probe.sh" --run "$base/delta-run" --output fresh-observed
 bash "$audit/refill_image.sh" --image fresh-observed/project --controls
 bash "$audit/refill_probe.sh" --image fresh-observed/project \
   --output fresh-replay.json --controls
@@ -29941,7 +31569,7 @@ base="$prior/seeded/capture/stack/caller/arm/validation"
 python3.12 -OB "$audit/lifetime_archive.py" --stage boundary --archive "$v"
 sh "$audit/boundary_bindings/test.sh"
 python3.12 -OB "$audit/lifetime_archive.py" --stage boundary --archive "$v" --controls
-python3.12 -OB "$audit/boundary_probe.py" --run "$base/delta-run" --output fresh-observed
+bash "$audit/boundary_probe.sh" --run "$base/delta-run" --output fresh-observed
 python3.12 -OB "$audit/projection_verify.py" --stage boundary --archive "$prior" --image fresh-observed/project \
   --output fresh-proof --lean-bin "$LEAN_BIN" --jobs 4
 bash "$audit/lifetime_controls.sh" --stage boundary --archive "$v" \
@@ -30058,8 +31686,8 @@ run="$v/capture/stack/caller/arm/validation/delta-run"
 python3.12 -OB "$audit/lifetime_archive.py" --stage seed --archive "$v"
 sh "$audit/seed_words/test.sh"
 python3.12 -OB "$audit/lifetime_archive.py" --stage seed --archive "$v" --controls
-python3.12 -OB "$audit/seed_probe.py" --run "$run" --report "$v/probe.json" --independent --controls
-python3.12 -OB "$audit/seed_probe.py" --run "$run" --output new-seed.json
+bash "$audit/seed_probe.sh" --run "$run" --report "$v/probe.json" --independent --controls
+bash "$audit/seed_probe.sh" --run "$run" --output new-seed.json
 python3.12 -OB "$audit/projection_verify.py" --stage seed --archive "$v/capture" \
   --lean-bin "$LEAN_BIN" --output fresh-seed --jobs 4
 python3.12 -OB "$audit/lifetime_archive.py" --stage seed --archive "$v" --rebuilt fresh-seed --observed new-seed.json
@@ -30120,8 +31748,8 @@ audit=formal/native/reconciliation
 run="$v/stack/caller/arm/validation/delta-run"
 python3.12 -OB "$audit/lifetime_archive.py" --stage capture --archive "$v" --controls
 sh "$audit/capture_rows/test.sh"
-python3.12 -OB "$audit/capture_probe.py" --run "$run" --report "$v/probe.json" --independent --controls
-python3.12 -OB "$audit/capture_probe.py" --run "$run" --output new-probe.json
+bash "$audit/capture_probe.sh" --run "$run" --report "$v/probe.json" --independent --controls
+bash "$audit/capture_probe.sh" --run "$run" --output new-probe.json
 python3.12 -OB "$audit/projection_verify.py" --stage capture --archive "$v/stack" \
   --lean-bin "$LEAN_BIN" --output fresh-capture --jobs 4
 python3.12 -OB "$audit/lifetime_archive.py" --stage capture --archive "$v" --rebuilt fresh-capture --observed new-probe.json
@@ -32819,7 +34447,7 @@ Use the checked selections and the same reviewed inputs.
 sh "$audit/host_call_audit.sh" call-obligations --work /tmp/s1-call-obligations \
   --checked /tmp/s1-subsets --inputs /tmp/s1-task/inputs \
   --reviewed "$REVIEWED" --provider "$PROVIDER"
-python3 -B "$audit/validator_bridge.py" --checked /tmp/s1-call-obligations \
+sh "$audit/validator_bridge.sh" --checked /tmp/s1-call-obligations \
   --work /tmp/s1-validator-bridge
 ```
 

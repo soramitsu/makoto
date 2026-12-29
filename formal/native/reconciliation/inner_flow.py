@@ -6,9 +6,10 @@ from pathlib import Path
 import re
 
 import inner_paths as early
-import inner_stream as stream
+import execution_dimensions as dims
+import execution_writes_paths as paths
 import operand_proofs as proof
-from inner_stream import check,dims,paths
+from execution_dimensions import check
 
 
 class BDD:
@@ -114,7 +115,7 @@ def graph(flow,events):
             lexical = b.cube(a)
             check(r==b.meet(active,lexical),"other event path "+str((n,kind)))
             check(not b.meet(called,r),"post-execution effect")
-            if kind in stream.KINDS:
+            if kind in early.exits.KINDS:
                 pending = b.join(pending,r)
                 active = b.meet(active,b.inv(r))
             if kind=="call":
@@ -170,7 +171,7 @@ NEGATIVE = ["(true && false) = true","(!true) = true","(false || false) = true"]
 def edits(code):
     import copy
     flow = paths.Flow(code,{})
-    events = stream.observe_c(flow)
+    events = paths.observed_c(flow)
     graph(flow,events)
     controls = []
     lines = flow.lines
@@ -201,16 +202,16 @@ def edits(code):
 
 
 def run(args):
-    rs,_,_,_,_ = stream.corpus(args)
+    rs,_,_,_,_ = paths.decoder_corpus(args,source=False)
     _,data = dims.pinned(args.paths,early.REPORT)
     order = json.loads(data["events.json"])
     check(list(order)==list(rs),"decoder order")
     result,total = {},Counter()
-    for k,(_,code,_) in rs.items():
-        flow = paths.Flow(stream.adapt_c(k,code),{})
-        events = stream.observe_c(flow)
+    for k,decoder in rs.items():
+        flow = paths.Flow(decoder.target,{})
+        events = paths.observed_c(flow,decoder.generated)
         stats,rows,digest = graph(flow,events)
-        check(stats["returns"]==2 and stats["unreachable"]==code.count("sail_match_failure("),
+        check(stats["returns"]==2 and stats["unreachable"]==decoder.code.count("sail_match_failure("),
               "other control flow")
         _,copies,early_events,arms,_ = order[k]
         sites = {i:ty for i,ty,*_ in rows}
@@ -228,7 +229,7 @@ def run(args):
         result[k] = [stats,rows,digest]
     check(total["effects"]==18716 and total["unreachable"]==20180 and
           total["checks"]==11338,"flow coverage")
-    return result,dict(paths=early.REPORT,totals=total,controls=edits(rs["zdecode_ABS_Z_P_Z__"][1]))
+    return result,dict(paths=early.REPORT,totals=total,controls=edits(rs["zdecode_ABS_Z_P_Z__"].code))
 
 
 def main():

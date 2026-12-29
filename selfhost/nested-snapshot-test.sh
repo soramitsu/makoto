@@ -8,7 +8,7 @@ trap 'exit 1' HUP INT TERM
 fail() { printf 'Nested proof snapshots failed (%s)\n' "$1" >&2; exit 1; }
 build() {
     "$1" < "$2" > "$work/test.c" || fail "$2"
-    set -- -std=c11 -Werror=return-type -O1
+    set -- -std=c11 -Werror=return-type -Werror=incompatible-pointer-types -O1
     if [ "${SANITIZE:-0}" = 1 ]; then
         set -- "$@" -fsanitize=address,undefined -fno-sanitize-recover=all
     fi

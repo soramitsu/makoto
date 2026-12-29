@@ -1,0 +1,473 @@
+// Regenerate the archive checks from the independent readers' outputs.
+// The host authenticates the report bytes before supplying them here.
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::size;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::concat;
+use std::bytes::ends_with;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::file_manifest::verify;
+use std::json_members::add;
+use std::json_members::object;
+use std::json_members::overlay;
+use std::json_object::index;
+use std::json_object::get;
+use std::json_order::sorted_ascii;
+use std::json_value::string;
+use std::json_value::encoded;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_value::same_encoded;
+use std::sha256::hex;
+
+fn at(doc: &[u8], name: &[u8]) -> Option<usize> uses alloc {
+    let fields = index(&doc,0)?;
+    get(&fields,&name)
+}
+
+fn field(doc: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    encoded(&doc,at(&doc,&name)?)
+}
+
+fn path(root: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if !std::path::is_normal_relative(&name) { return None; }
+    match std::path::join(&root,&name) {
+        Ok(value) => Some(value),
+        Err(_) => None,
+    }
+}
+
+fn read(root: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let file = path(&root,&name)?;
+    match std::file_snapshot::read(&file,134217728) {
+        Ok(value) => Some(value),
+        Err(_) => None,
+    }
+}
+
+fn require_file(root: &[u8], name: &[u8], expected: &[u8]) -> Option<()> uses alloc,fs {
+    let raw = read(&root,&name)?;
+    if !equal(&raw,&expected) { return None; }
+    Some(())
+}
+
+fn require_json(root: &[u8], name: &[u8], expected: &[u8]) -> Option<()> uses alloc,fs {
+    let raw = read(&root,&name)?;
+    let doc = sorted_ascii(&raw)?;
+    if !equal(&doc,&expected) { return None; }
+    Some(())
+}
+
+fn check_fields(record: &[u8], expected: &[u8]) -> Option<()> uses alloc {
+    let fields = index(&record,0)?;
+    let rows = member_offsets(&expected,0)?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = string(&expected,rows[i].key)?;
+        if !same_encoded(&record,get(&fields,&name)?,&expected,rows[i].value) { return None; }
+    }
+    Some(())
+}
+
+// Authenticate both generations. Check for extra source names as well as
+// changed files so an unreviewed module cannot enter a replacement package.
+fn readers(archive: &[u8], local: &[u8], files: &[u8], plan: &[u8], kind: &[u8])
+    -> Option<()> uses alloc,fs
+{
+    let group = field(&plan,&kind)?;
+    let prior = field(&group,b"archived")?;
+    let current = field(&group,b"current")?;
+    check_fields(&files,&prior)?;
+    if !verify(&archive,&prior,true,16777216) || !verify(&local,&current,false,16777216) {
+        return None;
+    }
+    let allowed = index(&current,0)?;
+    let dirs = array_offsets(&group,at(&group,b"folders")?)?;
+    for i in 0usize..dirs.len() {
+        if i >= dirs.len() { return None; }
+        let dir = string(&group,dirs[i])?;
+        let root = path(&local,&dir)?;
+        let entries = std::file_tree::files(&root,256,0)?;
+        for j in 0usize..entries.len() {
+            if j >= entries.len() { return None; }
+            let name = path(&dir,&entries[j])?;
+            let approved = get(&allowed,&name)?;
+        }
+    }
+    Some(())
+}
+
+fn contains(group: &[u8], name: &[u8]) -> bool uses alloc {
+    match at(&group,&name) {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+// Unchanged drivers stay bound to the digest in the issued packet.
+// wrapper_depth separately checks the exact edit to top_control.py.
+fn unchanged(local: &[u8], files: &[u8], plan: &[u8], scripts: &[u8], audit: bool)
+    -> Option<()> uses alloc,fs
+{
+    let reset = field(&plan,b"reset")?;
+    let original = field(&reset,b"archived")?;
+    let kind = if audit { copy(b"audit")? } else { copy(b"dispatch")? };
+    let group = field(&plan,&kind)?;
+    let replaced = field(&group,b"archived")?;
+    let current = field(&group,b"current")?;
+    let known = index(&files,0)?;
+    let list = array_offsets(&scripts,0)?;
+    let mut pins: Vec<u8> = vec_new();
+    for i in 0usize..list.len() {
+        if i >= list.len() { return None; }
+        let name = string(&scripts,list[i])?;
+        let reader = !audit || ends_with(&name,b".py") || ends_with(&name,b".c") ||
+                     equal(&name,b"ThumbWidth.lean");
+        if reader && !equal(&name,b"top_control.py") && !contains(&original,&name) &&
+           !contains(&replaced,&name) && !contains(&current,&name) {
+            let pin = string(&files,get(&known,&name)?)?;
+            add(&mut pins,&name,&pin,true)?;
+        }
+    }
+    let manifest = object(&pins)?;
+    if !verify(&local,&manifest,true,16777216) { return None; }
+    Some(())
+}
+
+fn identities(mode: &[u8], archive: &[u8]) -> Option<()> uses alloc,fs,env {
+    let local = path_argument(3)?;
+    let raw = read_argument(4,65536)?;
+    let sha = hex(&raw);
+    if !equal(&sha,b"20378c73ed2daef9e0bae9eb9d10ca86a56c55ceceb9deeff4d6bfa236eebd34") {
+        return None;
+    }
+    let plan = sorted_ascii(&raw)?;
+    let saved = read_argument(5,2097152)?;
+    let files = sorted_ascii(&saved)?;
+    if equal(&mode,b"dispatch") {
+        return readers(&archive,&local,&files,&plan,b"dispatch");
+    }
+    readers(&archive,&local,&files,&plan,b"reset")?;
+    let audit = equal(&mode,b"audit");
+    if audit {
+        readers(&archive,&local,&files,&plan,b"audit")?;
+        let scripts = std::json_members::sorted_keys(&files)?;
+        return unchanged(&local,&files,&plan,&scripts,true);
+    }
+    if !equal(&mode,b"readers") { return None; }
+    readers(&archive,&local,&files,&plan,b"dispatch")?;
+    let script_list = read_argument(6,65536)?;
+    let scripts = sorted_ascii(&script_list)?;
+    unchanged(&local,&files,&plan,&scripts,false)
+}
+
+fn prepared(archive: &[u8], local: &[u8]) -> Option<()> uses alloc,fs {
+    let entries = std::file_tree::files(&local,256,0)?;
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let name = copy(&entries[i])?;
+        if !equal(&name,b"top_control.py") && !equal(&name,b"top_depth.json") &&
+           !equal(&name,b"top_variant.py") {
+            let original = read(&local,&name)?;
+            require_file(&archive,&name,&original)?;
+        }
+    }
+    Some(())
+}
+
+// The wrapper receipt binds fully qualified names in the printed order.
+// The historical condition receipt compares only the final component.
+fn theorems(archive: &[u8], ledger: &[u8], actual: &[u8], short: bool) -> Option<()> uses alloc,fs {
+    let keys = member_offsets(&ledger,at(&ledger,b"axioms")?)?;
+    let mut expected = pool();
+    for i in 0usize..keys.len() {
+        if i >= keys.len() { return None; }
+        let name = string(&ledger,keys[i].key)?;
+        let mut start = 0usize;
+        if short {
+            for j in 0usize..name.len() {
+                if j >= name.len() { return None; }
+                if name[j] == 46 { start = j+1; }
+            }
+        }
+        if start >= name.len() { return None; }
+        let id = intern(&mut expected,&name[start..name.len()])?;
+    }
+    let rows = array_offsets(&actual,at(&actual,b"claims")?)?;
+    let mut seen = pool();
+    let mut out = writer();
+    put(&mut out,b"import VariantProbe\nimport LiveProbe\n");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let suffix = string(&actual,rows[i])?;
+        let name = if short { copy(&suffix)? } else { concat(b"NiuePay.TopControl.",&suffix)? };
+        let known = std::byte_pool::locate(&expected,&name)?;
+        let id = intern(&mut seen,&name)?;
+        if !short {
+            put(&mut out,b"#print axioms ");
+            put(&mut out,&name);
+            put(&mut out,b"\n");
+        }
+    }
+    if size(&seen) != size(&expected) { return None; }
+    if !short {
+        let script = finish(out)?;
+        require_file(&archive,b"VariantAxioms.lean",&script)?;
+    }
+    Some(())
+}
+
+fn same_text(archive: &[u8], actual: &[u8], key: &[u8], file: &[u8]) -> Option<()> uses alloc,fs {
+    let text = string(&actual,at(&actual,&key)?)?;
+    require_file(&archive,&file,&text)
+}
+
+// Derive the digest table from the recovered function bodies. Variant
+// bundles also store a separate source file for each of these slices.
+fn slices(archive: &[u8], bodies: &[u8], ext: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let rows = member_offsets(&bodies,0)?;
+    let mut fields: Vec<u8> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = string(&bodies,rows[i].key)?;
+        let text = string(&bodies,rows[i].value)?;
+        if ext.len() != 0 {
+            let prefix = path(&ext,&name)?;
+            let suffix = concat(b".",&ext)?;
+            let file = concat(&prefix,&suffix)?;
+            require_file(&archive,&file,&text)?;
+        }
+        let hash = hex(&text);
+        add(&mut fields,&name,&hash,true)?;
+    }
+    object(&fields)
+}
+
+fn bind(archive: &[u8], actual: &[u8], key: &[u8], table: &[u8]) -> Option<()> uses alloc,fs {
+    let base = field(&actual,b"bindings")?;
+    let mut updated: Vec<u8> = vec_new();
+    add(&mut updated,&key,&table,false)?;
+    let changes = object(&updated)?;
+    let bindings = overlay(&base,&changes)?;
+    require_json(&archive,b"bindings.json",&bindings)
+}
+
+fn condition(archive: &[u8], report: &[u8], actual: &[u8]) -> Option<()> uses alloc,fs {
+    let native = field(&report,b"native")?;
+    let expected = field(&actual,b"native")?;
+    check_fields(&native,&expected)?;
+    let cached = std::json_value::boolean(&native,at(&native,b"trusted_cached_object")?)?;
+    if cached || !same_encoded(&report,at(&report,b"mutations")?,&actual,at(&actual,b"mutations")?) {
+        return None;
+    }
+    same_text(&archive,&actual,b"abi",b"thumb_abi.h")?;
+    let c = field(&actual,b"c")?;
+    let table = slices(&archive,&c,b"")?;
+    bind(&archive,&actual,b"C",&table)?;
+    same_text(&archive,&actual,b"setup",b"ConditionSetup.lean")?;
+    same_text(&archive,&actual,b"observed",b"ConditionObserved.lean")?;
+    let ledger = field(&report,b"proof")?;
+    theorems(&archive,&ledger,&actual,true)
+}
+
+fn negative(archive: &[u8], ledger: &[u8], actual: &[u8]) -> Option<()> uses alloc,fs {
+    let order = at(&actual,b"negative")?;
+    if !same_encoded(&ledger,at(&ledger,b"negative")?,&actual,order) { return None; }
+    let ids = array_offsets(&actual,order)?;
+    let modules = index(&actual,at(&actual,b"modules")?)?;
+    if modules.keys.len() != ids.len() { return None; }
+    let mut names = pool();
+    for i in 0usize..ids.len() {
+        if i >= ids.len() { return None; }
+        let name = string(&actual,ids[i])?;
+        let id = intern(&mut names,&name)?;
+        if id != i { return None; }
+        let claim = string(&actual,get(&modules,&name)?)?;
+        let file = concat(&name,b".lean")?;
+        require_file(&archive,&file,&claim)?;
+    }
+    Some(())
+}
+
+fn instrumentation(archive: &[u8], actual: &[u8]) -> Option<()> uses alloc,fs {
+    let raw = read(&archive,b"instrumentation.json")?;
+    let saved = sorted_ascii(&raw)?;
+    // The issued compile command is not replayed by this offline check.
+    let patches = std::json_edit::remove_member(&saved,0,b"compile")?;
+    let expected = field(&actual,b"patches")?;
+    if !equal(&patches,&expected) { return None; }
+    Some(())
+}
+
+fn variant(archive: &[u8], report: &[u8], actual: &[u8]) -> Option<()> uses alloc,fs {
+    let provenance = field(&actual,b"provenance")?;
+    check_fields(&report,&provenance)?;
+    let native = field(&report,b"native")?;
+    let expected = field(&actual,b"native")?;
+    check_fields(&native,&expected)?;
+    let sail = field(&actual,b"sail")?;
+    let c = field(&actual,b"c")?;
+    let sources = slices(&archive,&sail,b"sail")?;
+    let emitted = slices(&archive,&c,b"c")?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"sail",&sources,false)?;
+    add(&mut fields,b"c",&emitted,false)?;
+    let table = object(&fields)?;
+    bind(&archive,&actual,b"slices",&table)?;
+    let trees = field(&actual,b"trees")?;
+    let arithmetic = field(&actual,b"arithmetic")?;
+    let classes = field(&actual,b"classes")?;
+    let edits = field(&actual,b"edits")?;
+    require_json(&archive,b"trees.json",&trees)?;
+    require_json(&archive,b"arithmetic.json",&arithmetic)?;
+    require_json(&archive,b"classes.json",&classes)?;
+    require_json(&archive,b"controls.json",&edits)?;
+    let entries = member_offsets(&edits,0)?;
+    let count = std::json_value::unsigned(&report,at(&report,b"control_edits")?)?;
+    if entries.len() as u64 != count { return None; }
+    instrumentation(&archive,&actual)?;
+    same_text(&archive,&actual,b"emission",b"RuntimeEmission.lean")?;
+    same_text(&archive,&actual,b"probe",b"VariantProbe.lean")?;
+    same_text(&archive,&actual,b"live",b"LiveProbe.lean")?;
+    let ledger = field(&report,b"proof")?;
+    negative(&archive,&ledger,&actual)?;
+    theorems(&archive,&ledger,&actual,false)
+}
+
+
+// Compare the two alternative compiler profiles to the independent
+// condition receipt. Prefixes, object names and model bytes are supplied
+// by the local host. The prior file and manifest are checked separately.
+fn matrix_inputs(prior: &[u8], bindings: &[u8], rows: &[u8], actual: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let observations = string(&prior,at(&prior,b"observations")?)?;
+    let hash = hex(&rows);
+    let lines = std::bytes::occurrences(&rows,b"\n");
+    let count = if ends_with(&rows,b"\n") { lines } else {
+        if lines >= rows.len() { return None; }
+        lines + 1
+    };
+    if !equal(&hash,&observations) || count != 224 ||
+       std::json_value::unsigned(&prior,at(&prior,b"disagreements")?)? != 112 { return None; }
+    let selected = field(&actual,b"selection")?;
+    check_fields(&bindings,&selected)?;
+    let links = field(&bindings,b"fetch_links")?;
+    if !same_encoded(&links,at(&links,b"fromC")?,&actual,at(&actual,b"links")?) ||
+       !same_encoded(&actual,at(&actual,b"source")?,&actual,at(&actual,b"emitted")?) { return None; }
+    let files = field(&prior,b"files")?;
+    let claim = string(&files,at(&files,b"ConditionObserved.lean")?)?;
+    let text = string(&actual,at(&actual,b"certificate")?)?;
+    let digest = hex(&text);
+    if !equal(&digest,&claim) { return None; }
+    let c = field(&actual,b"c")?;
+    let helpers = field(&actual,b"helpers")?;
+    let table = slices(b"",&c,b"")?;
+    let more = slices(b"",&helpers,b"")?;
+    let mut out: Vec<u8> = vec_new();
+    add(&mut out,b"C",&table,false)?;
+    add(&mut out,b"helpers",&more,false)?;
+    add(&mut out,b"matched_proof_input",&claim,true)?;
+    add(&mut out,b"matched_condition_table",b"true",false)?;
+    add(&mut out,b"matched_dispatch",b"true",false)?;
+    add(&mut out,b"matched_fetch_links",b"true",false)?;
+    object(&out)
+}
+
+fn matrix() -> Option<Vec<u8>> uses alloc,fs,env {
+    let profile = path_argument(2)?;
+    if !equal(&profile,b"fixed") && !equal(&profile,b"no-fold") { return None; }
+    let issued = read_argument(3,4194304)?;
+    let prior = sorted_ascii(&issued)?;
+    let archived = read_argument(4,16777216)?;
+    let bindings = sorted_ascii(&archived)?;
+    let fresh = read_argument(5,16777216)?;
+    let actual = sorted_ascii(&fresh)?;
+    let compiled = read_argument(6,4194304)?;
+    let build = sorted_ascii(&compiled)?;
+    let rows = read_argument(7,1048576)?;
+    let abi = read_argument(8,1048576)?;
+    let model = read_argument(9,536870912)?;
+    let branch = b"enum zBranchType { zBranchType_DIRCALL, zBranchType_INDCALL, zBranchType_ERET, zBranchType_DBGEXIT, zBranchType_RET, zBranchType_DIR, ";
+    let enc = b"enum z__InstrEnc { z__A64, z__A32, z__T16, z__T32 };";
+    if std::bytes::find(&model,&branch,0) >= model.len() ||
+       std::bytes::find(&model,&enc,0) >= model.len() { return None; }
+    let sources = field(&build,b"inputs")?;
+    let identity = string(&sources,at(&sources,b"armv9.c")?)?;
+    let code = hex(&model);
+    if !equal(&identity,&code) { return None; }
+    let obj = string(&build,at(&build,b"object_sha256")?)?;
+    let data = matrix_inputs(&prior,&bindings,&rows,&actual)?;
+    let mut result_fields: Vec<u8> = vec_new();
+    add(&mut result_fields,b"profile",&profile,true)?;
+    add(&mut result_fields,b"source",&code,true)?;
+    add(&mut result_fields,b"object",&obj,true)?;
+    let stamp = hex(&compiled);
+    let baseline = hex(&issued);
+    let observed = hex(&rows);
+    let header = hex(&abi);
+    add(&mut result_fields,b"build",&stamp,true)?;
+    add(&mut result_fields,b"condition_reference",&baseline,true)?;
+    add(&mut result_fields,b"observations",&observed,true)?;
+    add(&mut result_fields,b"abi",&header,true)?;
+    add(&mut result_fields,b"resets",b"224",false)?;
+    add(&mut result_fields,b"taken",b"224",false)?;
+    add(&mut result_fields,b"encoded_false",b"112",false)?;
+    add(&mut result_fields,b"bindings",&data,false)?;
+    let result_doc = object(&result_fields)?;
+    let replica = read_argument(10,4194304)?;
+    let saved = sorted_ascii(&replica)?;
+    if equal(&saved,b"null") {
+        let runtime = field(&actual,b"runtime")?;
+        let runtime_object = string(&runtime,at(&runtime,b"object")?)?;
+        let runtime_model = string(&runtime,at(&runtime,b"model")?)?;
+        if !equal(&runtime_object,&obj) || !equal(&runtime_model,&code) { return None; }
+    } else {
+        let expected = string(&actual,at(&actual,b"abi")?)?;
+        if abi.len() == 0 || !equal(&abi,&expected) || !equal(&result_doc,&saved) { return None; }
+    }
+    Some(result_doc)
+}
+
+
+fn run() -> Option<()> uses alloc,env,fs {
+    let mode = path_argument(1)?;
+    let archive = path_argument(2)?;
+    if equal(&mode,b"prepared") {
+        let local = path_argument(3)?;
+        return prepared(&archive,&local);
+    }
+    if equal(&mode,b"dispatch") || equal(&mode,b"audit") || equal(&mode,b"readers") {
+        return identities(&mode,&archive);
+    }
+    let saved = read_argument(3,4194304)?;
+    let report = sorted_ascii(&saved)?;
+    if equal(&mode,b"flat") || equal(&mode,b"tree") {
+        let files = field(&report,b"files")?;
+        if !verify(&archive,&files,equal(&mode,b"flat"),536870912) { return None; }
+        return Some(());
+    }
+    let values = read_argument(4,134217728)?;
+    let actual = sorted_ascii(&values)?;
+    if equal(&mode,b"condition") { return condition(&archive,&report,&actual); }
+    if equal(&mode,b"variant") { return variant(&archive,&report,&actual); }
+    None
+}
+
+fn result_bytes() -> Option<Vec<u8>> uses alloc,env,fs {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"matrix") { return matrix(); }
+    run()?;
+    copy(b"ok")
+}
+
+fn main() -> u8 uses alloc,io,env,fs {
+    match result_bytes() {
+        Some(doc) => { print_bytes(&doc); print_bytes(b"\n"); 0 },
+        None => { eprint_bytes(b"invalid wrapper archive inputs\n"); 1 },
+    }
+}

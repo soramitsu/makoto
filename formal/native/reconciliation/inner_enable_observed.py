@@ -2,7 +2,7 @@
 import re
 
 import inner_enable_paths as paths
-from open_operands import abi,check
+from execution_dimensions import abi, check
 
 TAKE = "AArch64_TakeException"
 DEBUG = TAKE+"InDebugState"

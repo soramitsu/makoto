@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """Check the two pinned Arm C build inputs against local Sail source releases.
 
-Only the Python standard library is needed. Nothing is fetched, extracted
-to disk, built or executed from the inputs. The expected missing include
-is a finding of the audit. It is not permission to skip it during a build.
+Use Kamotsu built from this checkout. Inputs are read as data.
+The expected missing include is a finding of the audit.
 """
 import argparse
 from collections import Counter
@@ -16,6 +15,10 @@ import re
 import stat
 import sys
 import tarfile
+import subprocess
+import tempfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 # Arm revision, Makefile digest, digest of the ordered [path, sha256] pairs.
 ARM = {
@@ -55,33 +58,50 @@ def read(path, limit, pin=None):
     return data
 
 
-def recipe(makefile):
-    """Expand just the assignments used by these two default c/armv9.c targets."""
-    values = {"SAIL": "sail"}
+def _reader(package, *args):
+    tool = os.environ.get(package.upper())
+    if not tool:
+        from core_binding import checker_path
+        tool = checker_path("reconciliation/" + package)
+    result = subprocess.run([tool, *args], stdout=subprocess.PIPE)
+    check(result.returncode == 0, "invalid Sail input or destination")
+    return result.stdout
 
-    def expand(text):
-        result = re.sub(r"\$\((\w+)\)", lambda m: values[m[1]], text)
-        check("$" not in result, "unsupported Makefile reference")
-        return " ".join(result.split())
 
-    for key in ("DEVICES", "DEVICES_PATH", "VERBOSE_FLAG", "SAIL_SRCS", "SAIL_MAIN",
-                "SAIL_FLAGS", "SAIL_C_FLAGS"):
-        hits = re.findall(r"^"+key+r"[ \t]*=[ \t]*(.*)$", makefile, re.M)
-        if not hits and key == "VERBOSE_FLAG":
-            continue
-        check(len(hits) == 1, "unexpected definition "+key)
-        values[key] = expand(hits[0])
-    target = "c/armv9.c: $(SAIL_SRCS) $(SAIL_MAIN)\n"
-    check(makefile.count(target) == 1, "unexpected C target")
-    raw = makefile.split(target)[1].split("\n\n")[0].replace("\\\n", " ")
-    commands = [expand(line) for line in raw.splitlines()]
-    sources = (values["SAIL_SRCS"]+" "+values["SAIL_MAIN"]).split()
-    check(len(set(sources)) == len(sources) == 22 and
-          all(re.fullmatch(r"src/\w+\.sail", x) for x in sources), "unexpected C inputs")
-    command = "sail -dprofile -verbose 1 -memo_z3 -c -O -Oconstant_fold "+" ".join(sources)
-    check(commands in (["mkdir -p c", command+" > c/armv9.c.temp", "mv c/armv9.c.temp c/armv9.c"],
-                       ["mkdir -p c", command+" -o c/armv9"]), "unexpected C recipe")
-    return sources, commands
+def stage_library(archive, folder):
+    if archive.is_symlink():
+        raise OSError("linked Sail archive")
+    stage = Path(__file__).resolve().parent / "sail_library/stage.sh"
+    result = subprocess.run(["sh", stage, archive, folder], stdout=subprocess.PIPE)
+    check(result.returncode == 0, "different bytes for "+archive.name+" or staging failure")
+    return json.loads(result.stdout)
+
+
+def arm_info(directory, version, destination=None):
+    root = directory.parent if directory.name == "src" else directory
+    args = ("inspect", version, root) if destination is None else ("stage", version, root, destination)
+    info = json.loads(_reader("arm_sources", *args))
+    for key in ("inputs", "include_sites"):
+        info[key] = list(map(tuple, info[key]))
+    return info
+
+
+def arguments(arm, *, no_constant_fold=False):
+    mode = "no-fold" if no_constant_fold else "fixed"
+    return _reader("arm_sources", "recipe", mode, arm["commands"][1]).decode().split()
+
+
+def file_sha(path):
+    return _reader("sail_generation", "hash", path).decode()
+
+
+def write(path, obj):
+    from core_binding import encoded
+    # Order keys before integer indices become strings on the wire.
+    with tempfile.TemporaryDirectory(prefix="sail-report-") as folder:
+        data = Path(folder) / "ordered"
+        data.write_bytes(encoded(obj))
+        _reader("sail_generation", "report", data, path)
 
 
 def ordered_digest(rows):
@@ -158,35 +178,14 @@ def compare_helpers(left, right):
 
 
 def arm(directory, version):
-    revision, make_sha, ordered_sha = ARM[version]
+    # Recheck the specific files consumed by the independent span reader
+    # against the just-measured ordered inventory.
     root = directory.parent if directory.name == "src" else directory
-    files, commands = recipe(read(root/"Makefile", 1 << 16, make_sha).decode())
-    inputs, includes, parts = [], [], {}
-    for name in files:
-        data = read(root/name, 12 << 20)
-        inputs.append((name, sha256(data).hexdigest()))
-        for i, line in enumerate(data.splitlines(), 1):
-            if b"$include" in line:
-                m = re.fullmatch(rb"\$include <([\w/]+\.sail)>", line)
-                check(m, "unsupported include in "+name)
-                includes.append((name, i, m[1].decode()))
-        if name in SPAN_GROUPS:
-            parts[name] = data
-        if name == "src/instrs64.sail":
-            instructions = data
-        if name == "src/interface.sail":
-            interface = data
-    check_order(version, inputs)
-    direct = sorted({name for _, _, name in includes})
-    check(len(includes) == 17 and len(direct) == 15, "unexpected include inventory")
-    if version == "new":
-        check(("src/interface.sail", 45, TRANSLATION) in includes and
-              not re.search(rb"^\$(?:if|else)", b"\n".join(interface.splitlines()[:44]), re.M) and
-              all(b"instantiation sail_translation_"+suffix+b" with" in interface
-                  for suffix in (b"start", b"end")), "missing translation interface")
-    return dict(revision=revision, makefile_sha256=make_sha, commands=commands,
-                ordered_sha256=ordered_sha, inputs=inputs, include_sites=includes,
-                direct_includes=direct), instructions, parts
+    info = arm_info(directory, version)
+    pins = dict(info["inputs"])
+    instructions = read(root/"src/instrs64.sail", 12 << 20, pins["src/instrs64.sail"])
+    parts = {name: read(root/name, 12 << 20, pins[name]) for name in SPAN_GROUPS}
+    return info, instructions, parts
 
 
 def coverage(library, versions, version):

@@ -11,7 +11,7 @@ import subprocess
 
 import runtime_repair as repair
 import semantics_choices as choices
-from open_operands import check, read
+from execution_dimensions import check, read
 from operand_proofs import digest
 
 HERE = Path(__file__).resolve().parent

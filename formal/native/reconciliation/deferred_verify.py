@@ -22,35 +22,9 @@ else:
 
 HERE = Path(__file__).resolve().parent
 verify, require, expect = base.verify, base.require, base.expect
-NS = "A64.Deferred"
-PRINTS = {
-    "DeferredCode": (NS, "roundTrip endian llvmInventory codeEq"),
-    "DeferredSpec": (NS, ""),
-    "DeferredCPU": (NS, ""),
-    "DeferredFrame": (NS, "recover fastRoundTrip slowRoundTrip"),
-    "DeferredPublish": (NS, "bitEq incEq decrement successEq refusedEq"),
-    "DeferredEntry": (NS, "entryEq"),
-    "DeferredFast": (NS, "fastEq"),
-    "DeferredSlow": (NS, "slowEq"),
-    "DeferredLoop": (NS, "fastWalk slowWalk agreementRead agreement batch"),
-    "DeferredBytes": (NS + ".Bytes", "littleEndian afterWrites descriptorEq adjustedExact located "
-                      "cellEq indexedTransfer selectedRow lengthsEq pointersEq openingEq size "
-                      "malformed empty agreement batch"),
-    "DeferredStores": (NS + ".Stores", "sites bounded location writeEq storeStep preserve "
-                       "initial atLoop result"),
-    "DeferredStoreRun": (NS + ".StoreRun", "instruction returned"),
-    "DeferredControls": (NS + ".Controls", "originals counterEdit successCarryEdit refusalCarryEdit "
-                         "checkedOverflowEdit columnEdit descriptorEdit statusEdit restoreFault "
-                         "stackFault frameFault"),
-    "DeferredLinked": (NS + ".Linked", "start guarded checked agreement batch bytes chunks regroup retry"),
-    "RoomComplete": ("Batch", "validBatch"),
-    "DeferredPlan": (NS + ".Plan", "schedule tests returned valid million iffValid"),
-    "DeferredOutput": (NS + ".Output", "reached stored batch"),
-}
-
-
+PRINTS = base.module_plan("deferred")
 COUNT = 354
-BODY = "61b09af387cde41e7e63abfae5aa5bdc12e86409abc4313c2f09a13fead815c2"
+BODY = base.DERIVATIONS["body"]
 # Anchor LLVM operands as data too, even when no Lean process is run.
 OPERANDS = "00f1ce4720848787880eae36f034225c54f7974ba5ee36d848ede6d28a7a174f"
 CHECKER = "reconciliation/deferred_checks"
@@ -113,20 +87,7 @@ def generate(root, objdump=None, *, saved=None):
 
 
 def report(out, modules, machine, typed):
-    expect("typed modules", sorted(typed["modules"]), sorted(base.PRINTS))
-    checked = {}
-    for name, source in modules.items():
-        require((out / (name + ".lean")).read_bytes() == source, name + " source differs")
-        checked[name] = {
-            "sha256": {ext: base.mixes.digest(out / (name + "." + ext))
-                       for ext in ("lean", "olean", "log")},
-            "theorems": base.count_verify.checked(name, out, prints=PRINTS),
-        }
-    return {
-        "lean": typed["lean"], "typed_sha256": base.mixes.digest(out / "report.json"),
-        "manifest_sha256": typed["manifests"]["delta-run"], "core": typed["projection"]["core"],
-        "machine": machine, "modules": checked,
-    }
+    return base.derivation("deferred", out, modules, typed["lean"], prior=typed, machine=machine)
 
 
 def encoded(record):

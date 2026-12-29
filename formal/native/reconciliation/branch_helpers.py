@@ -237,18 +237,72 @@ def portable():
     print(native("controls", [tops, outcomes, events, missing, truncated, archive]).decode(), end="")
 
 
+BRANCHES = "036f49aa0b9d49d53930406a70b496b978c84c6548786d63b75fa657354be253"
+
+
+def replay_inputs(folder):
+    """Authenticate the projected branch sources against the earlier correspondence."""
+    base,full,requests = inputs(folder)
+    previous = json.loads(read(folder/"all-reports.json",8<<20,"bad reports"))
+    arm = folder/"arm64"
+    memory = memory_calls.extension(read(arm/"memory/memory-calls.json",2<<20,"bad memory input"),full)
+    prior = json.loads(read(arm/"memory/memory-reports.json",1<<20,"bad memory reports"))
+    raw = read(arm/"branches.json",1<<20,"missing branch report")
+    check(digest(raw)==BRANCHES,"changed branch report")
+    report = json.loads(raw)
+    verify_probe(report["probes"])
+    extra = verify_models(report["models"])
+    files = full|memory|extra
+    reachable = bodies.trajectory.closure(files,"BranchExecution")
+    parents = dict(trajectory=dict.fromkeys(full), reports=dict.fromkeys(previous), sources=extra,
+                   modules=dict.fromkeys(files), reachable=dict.fromkeys(reachable))
+    bodies.trajectory.run_checker("reconciliation/branch_tables",["replay"],
+                                  [raw,canonical(parents),trials("scenarios",requests)])
+    bodies.verify(previous,base)
+    verify_extension(report["reports"],prior)
+    return base,full,memory,extra,report
+
+
+def replay(args,lean):
+    base,full,memory,extra,report = replay_inputs(args.bundle)
+    print("Authenticated 827 source modules and their reports.",flush=True)
+    if args.sources_only:
+        print("Skipped kernel replay (--sources-only).")
+        return
+    args.controls = True
+    with TemporaryDirectory(prefix="branch-proof-") as temp:
+        logs = qualify(base,full,memory,extra,lean,args,Path(temp).resolve())
+    native("cold",[logs,report["reports"]])
+    print("Checked 27 branch conclusions, 48 memory conclusions and the false equality control.")
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    for name in ("old", "new", "snapshot", "bundle", "runtime", "gmp", "lean-bin", "out"):
-        p.add_argument("--"+name, type=Path, required=True)
+    p.add_argument("--replay",action="store_true",help="verify an archived branch projection")
+    p.add_argument("--sources-only",action="store_true",help="skip Lean with --replay")
+    p.add_argument("--bundle",type=Path,required=True)
+    p.add_argument("--lean-bin",type=Path)
+    build = ("old","new","snapshot","runtime","gmp","out","memory")
+    for name in build:
+        p.add_argument("--"+name,type=Path)
     p.add_argument("--jobs", type=int, default=1, choices=range(1, 21))
     p.add_argument("--controls", action="store_true")
-    p.add_argument("--memory", type=Path, required=True, help="pinned memory-calls.json")
     p.add_argument("--trusted-objects", type=Path, help="already checked local 809-module cache")
     args = p.parse_args()
+    if args.replay:
+        if args.controls or any(getattr(args,k) for k in build):
+            p.error("--replay takes a correspondence bundle and optional replay settings")
+    elif args.sources_only or not all(getattr(args,k) for k in build):
+        p.error("to rebuild supply "+", ".join("--"+k for k in build))
+    if args.sources_only:
+        return replay(args,None)
+    if not args.lean_bin:
+        p.error("supply --lean-bin for replay")
     lean = args.lean_bin.resolve(strict=True)
     check(subprocess.check_output([lean/"lean", "--version"], text=True).startswith(
         "Lean (version 4.30.0,"), "requires Lean 4.30.0")
+    if args.replay:
+        return replay(args,lean)
     base, full, requests = inputs(args.bundle)
     models, sections, pins = observe(args.old, args.new, args.snapshot)
     extra = verify_models(models)

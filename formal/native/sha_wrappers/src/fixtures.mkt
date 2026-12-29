@@ -1,0 +1,521 @@
+use machine::Fixture;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::integer;
+use std::byte_writer::finish;
+
+fn name(out: &mut Writer, r: usize) -> Option<()> uses alloc {
+    if r == 0 { put(&mut out,b"\"sha2::compress\""); return Some(()); }
+    if r == 1 { put(&mut out,b"\"sha2::digest\""); return Some(()); }
+    if r == 2 { put(&mut out,b"\"sha2::digest224\""); return Some(()); }
+    if r == 3 { put(&mut out,b"\"sha2::finalize\""); return Some(()); }
+    if r == 4 { put(&mut out,b"\"sha256::schema_hash\""); return Some(()); }
+    if r == 5 { put(&mut out,b"\"sha512::compress\""); return Some(()); }
+    if r == 6 { put(&mut out,b"\"sha512::digest\""); return Some(()); }
+    if r == 7 { put(&mut out,b"\"sha512::finalize\""); return Some(()); }
+    if r == 8 { put(&mut out,b"\"sha2::known_answers_and_padding\""); return Some(()); }
+    if r == 9 { put(&mut out,b"\"sha2::incremental_across_blocks\""); return Some(()); }
+    if r == 10 { put(&mut out,b"\"sha2::sha224_known_answer\""); return Some(()); }
+    if r == 11 { put(&mut out,b"\"sha512::widths_and_padding\""); return Some(()); }
+    if r == 12 { put(&mut out,b"\"sha512::split_message_and_bad_width\""); return Some(()); }
+    if r == 13 { put(&mut out,b"\"sha256::schema_digest_block_boundaries\""); return Some(()); }
+    if r == 14 { put(&mut out,b"\"sha512::update_prefix_respects_extent_and_preserves_state_on_refusal\""); return Some(()); }
+    if r == 15 { put(&mut out,b"\"sha512::update_prefix\""); return Some(()); }
+    None
+}
+
+fn stack(out: &mut Writer, v: u64) -> Option<()> uses alloc {
+    if v > 262143 { return None; }
+    integer(&mut out,(v as i64)-4096);
+    Some(())
+}
+
+fn span(out: &mut Writer, role: &[u8], pos: u64, size: usize, aligned: bool, writable: bool) -> Option<()> uses alloc {
+    put(&mut out,b"{\"align\":");
+    number(&mut out,if aligned { 8u64 } else { 1u64 });
+    put(&mut out,b",\"mutable\":");
+    if writable { put(&mut out,b"true"); } else { put(&mut out,b"false"); }
+    put(&mut out,b",\"offset\":");
+    stack(&mut out,pos)?;
+    put(&mut out,b",\"region\":\"stack\",\"role\":\"");
+    put(&mut out,&role);
+    put(&mut out,b"\",\"size\":");
+    number(&mut out,size as u64);
+    put(&mut out,b"}");
+    Some(())
+}
+
+fn loans(out: &mut Writer, f: &Fixture) -> Option<()> uses alloc {
+    put(&mut out,b"[");
+    let mut first = true;
+    for i in 0usize..f.calls.len() {
+        if i >= f.calls.len() { return None; }
+        let c = f.calls[i];
+        if c.role == 0 || c.role == 5 { continue; }
+        if c.input_text || c.role >= 8 { return None; }
+        if !first { put(&mut out,b","); }
+        first = false;
+        put(&mut out,b"[");
+        number(&mut out,c.pc);
+        put(&mut out,b",");
+        stack(&mut out,c.sp as u64)?;
+        put(&mut out,b",");
+        name(&mut out,c.role)?;
+        put(&mut out,b",");
+        if c.role >= 6 {
+            number(&mut out,c.tag as u64);
+            put(&mut out,b",");
+            number(&mut out,c.capacity as u64);
+        } else { put(&mut out,b"null,null"); }
+        put(&mut out,b",[");
+        if c.role == 3 || c.role == 7 {
+            span(&mut out,b"context",c.input,c.size,true,false)?;
+        } else {
+            span(&mut out,b"input descriptor",c.input_desc,16,true,false)?;
+            put(&mut out,b",");
+            span(&mut out,b"input",c.input,c.size,false,false)?;
+        }
+        if c.role >= 6 {
+            put(&mut out,b",");
+            span(&mut out,b"output descriptor",c.output_desc,16,true,true)?;
+        }
+        if c.role != 4 {
+            put(&mut out,b",");
+            span(&mut out,b"output",c.output,c.capacity,false,true)?;
+        }
+        put(&mut out,b"]]");
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn ordering(a: &[u64;7], b: &[u64;7]) -> i32 {
+    for i in 0usize..7 {
+        if a[i] < b[i] { return -1; }
+        if a[i] > b[i] { return 1; }
+    }
+    0
+}
+
+// Group each static site by distinct pre-index states and written spans.
+// A pair remains one dynamic instruction even though it writes twice.
+fn insert(rows: &mut Vec<[u64;7]>, row: [u64;7]) -> Option<()> uses alloc {
+    let n = rows.len();
+    if n > 12000 { return None; }
+    let mut pos = n;
+    for j in 0usize..n {
+        if j >= rows.len() { return None; }
+        let cmp = ordering(&rows[j],&row);
+        if cmp == 0 { return Some(()); }
+        if cmp > 0 { pos = j; break; }
+    }
+    let space = vec_try_reserve(&mut rows,1);
+    if !space { return None; }
+    vec_push(&mut rows,row);
+    if pos > n || pos >= rows.len() { return None; }
+    for j in pos..n {
+        if j >= n || j < pos { return None; }
+        let k = n-(j-pos);
+        if k == 0 || k >= rows.len() { return None; }
+        let prev = rows[k-1];
+        rows[k] = prev;
+    }
+    if pos >= rows.len() { return None; }
+    rows[pos] = row;
+    Some(())
+}
+
+fn store(out: &mut Writer, row: &[u64;7]) -> Option<()> uses alloc {
+    put(&mut out,b"[");
+    stack(&mut out,row[1])?;
+    put(&mut out,b",");
+    number(&mut out,row[2]);
+    put(&mut out,b",[[");
+    stack(&mut out,row[3])?;
+    put(&mut out,b",");
+    number(&mut out,row[4]);
+    if row[6] != 0 {
+        put(&mut out,b"],[");
+        stack(&mut out,row[5])?;
+        put(&mut out,b",");
+        number(&mut out,row[6]);
+    }
+    put(&mut out,b"]]]");
+    Some(())
+}
+
+fn call(out: &mut Writer, row: &[u64;7]) -> Option<()> uses alloc {
+    let role = row[2];
+    if role == 4 { put(&mut out,b"[]"); return Some(()); }
+    put(&mut out,b"[[\"");
+    if role == 0 || role == 5 { put(&mut out,b"X0 mutable compressor state"); }
+    else if role == 6 { put(&mut out,b"X2 mutable output slice"); }
+    else if role == 7 { put(&mut out,b"X1 mutable output slice"); }
+    else { put(&mut out,b"X8 indirect result"); }
+    put(&mut out,b"\",");
+    stack(&mut out,row[3])?;
+    put(&mut out,b",");
+    number(&mut out,row[4]);
+    put(&mut out,b"]]");
+    Some(())
+}
+
+fn sites(out: &mut Writer, rows: &[[u64;7]], calls: bool) -> Option<()> uses alloc {
+    put(&mut out,b"[");
+    let mut last = 0u64;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        if i == 0 || row[0] != last {
+            if i > 0 { put(&mut out,b"]],"); }
+            put(&mut out,b"[");
+            number(&mut out,row[0]);
+            if calls {
+                put(&mut out,b",");
+                number(&mut out,row[1]);
+                put(&mut out,b",");
+                name(&mut out,row[2] as usize)?;
+            }
+            put(&mut out,b",[");
+            last = row[0];
+        } else { put(&mut out,b","); }
+        if calls { call(&mut out,&row)?; }
+        else { store(&mut out,&row)?; }
+    }
+    if rows.len() != 0 { put(&mut out,b"]]"); }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn guarded(out: &mut Writer, f: &Fixture) -> Option<()> uses alloc {
+    if f.unit != 0 { return None; }
+    let mut calls: Vec<[u64;7]> = vec_new();
+    for i in 0usize..f.calls.len() {
+        if i >= f.calls.len() { return None; }
+        let c = f.calls[i];
+        insert(&mut calls,[c.pc,c.target,c.role as u64,c.output,c.capacity as u64,0,0])?;
+    }
+    let mut stores: Vec<[u64;7]> = vec_new();
+    for i in 0usize..f.stores.len() {
+        if i >= f.stores.len() { return None; }
+        insert(&mut stores,f.stores[i])?;
+    }
+    put(&mut out,b"{\"calls\":");
+    sites(&mut out,&calls,true)?;
+    put(&mut out,b",\"dynamic\":");
+    number(&mut out,f.stores.len() as u64);
+    put(&mut out,b",\"seen\":[");
+    let mut first = true;
+    for i in 0usize..512 {
+        if f.seen[i] == 0 { continue; }
+        if !first { put(&mut out,b","); }
+        first = false;
+        number(&mut out,i as u64);
+    }
+    put(&mut out,b"],\"stores\":");
+    sites(&mut out,&stores,false)?;
+    put(&mut out,b"}");
+    Some(())
+}
+
+fn overlap(out: &mut Writer, f: &Fixture, slot: usize) -> Option<()> uses alloc {
+    if !f.overlap || f.calls.len() == 0 || slot > 4088 { return None; }
+    let c = f.calls[f.calls.len()-1];
+    if c.role != 2 || c.capacity != 28 || c.output > 4068 { return None; }
+    put(&mut out,b"X8 indirect result at 0x");
+    let mut bytes = [0u8;8];
+    let ok = std::little_endian::store64(&mut bytes,0,c.pc);
+    if !ok { return None; }
+    std::byte_writer::hex_integer(&mut out,&bytes,true);
+    put(&mut out,b" crosses guard [");
+    stack(&mut out,slot as u64)?;
+    put(&mut out,b",");
+    stack(&mut out,(slot+8) as u64)?;
+    put(&mut out,b") with write [");
+    stack(&mut out,c.output)?;
+    put(&mut out,b",");
+    stack(&mut out,c.output+28)?;
+    put(&mut out,b")");
+    Some(())
+}
+
+fn execute(image: &[u8], view: &machine::Image, code: &[u8], caller: &machine::Caller)
+    -> Option<Fixture> uses alloc,io {
+    match machine::fixture_run(&image,&view,&code,&caller) {
+        Ok(f) => Some(f),
+        Err(index) => {
+            let digits = std::decimal::digits(index as u64)?;
+            eprint_bytes(b"closed SHA test stopped at instruction ");
+            eprint_bytes(&digits);
+            eprint_bytes(b"\n");
+            None
+        },
+    }
+}
+
+pub fn observe(image: &[u8], view: &machine::Image, code: &[u8], caller: &machine::Caller, mode: usize) -> Option<Vec<u8>> {
+    if mode > 3 || code.len() == 0 { return None; }
+    let f = execute(&image,&view,&code,&caller)?;
+    let mut out = writer();
+    if f.overlap != (mode == 3) { return None; }
+    if mode == 0 {
+        put(&mut out,b"{\"unit\":");
+        if f.unit == 0 { put(&mut out,b"true"); } else { put(&mut out,b"false"); }
+        put(&mut out,b",\"writes\":[");
+        for i in 0usize..f.writes.len() {
+            if i >= f.writes.len() { return None; }
+            if i != 0 { put(&mut out,b","); }
+            let r = f.writes[i];
+            if r[0] > 4096 || r[1] > 4096 { return None; }
+            put(&mut out,b"[");
+            integer(&mut out,(r[0] as i64)-4096);
+            put(&mut out,b",");
+            integer(&mut out,(r[1] as i64)-4096);
+            put(&mut out,b",");
+            number(&mut out,r[2]);
+            put(&mut out,b"]");
+        }
+        put(&mut out,b"]}");
+    } else if mode == 1 {
+        if f.unit != 0 { return None; }
+        loans(&mut out,&f)?;
+    } else if mode == 2 { guarded(&mut out,&f)?; }
+    else { overlap(&mut out,&f,caller.guard.slot)?; }
+    finish(out)
+}
+
+// Keep each literal small enough for kernel evaluation. The proof
+// combines only the checked chunks for this specific entry.
+fn chunk(out: &mut Writer, fid: u64, start: usize) uses alloc {
+    put(&mut out,b"writes");
+    number(&mut out,fid);
+    put(&mut out,b"_");
+    number(&mut out,start as u64);
+}
+
+fn parts(out: &mut Writer, fid: u64, writes: &[[u64;3]], bound: u64) -> Option<()> uses alloc {
+    let n = writes.len();
+    if n > 768000 { return None; }
+    let chunks = (n+19)/20;
+    for i in 0usize..chunks {
+        if i >= 38400 { return None; }
+        let start = i*20;
+        put(&mut out,b"def ");
+        chunk(&mut out,fid,start);
+        put(&mut out,b" : List Store := [");
+        for j in 0usize..20 {
+            if start > 768000 || j >= 20 { return None; }
+            if start+j >= writes.len() { break; }
+            let r = writes[start+j];
+            if j != 0 { put(&mut out,b", "); }
+            put(&mut out,b"(");
+            stack(&mut out,r[0])?;
+            put(&mut out,b", ");
+            stack(&mut out,r[1])?;
+            put(&mut out,b", ");
+            number(&mut out,r[2]);
+            put(&mut out,b")");
+        }
+        put(&mut out,b"]\ntheorem ");
+        chunk(&mut out,fid,start);
+        put(&mut out,b"_valid : ");
+        chunk(&mut out,fid,start);
+        put(&mut out,b".all (valid (");
+        stack(&mut out,bound)?;
+        put(&mut out,b")) = true := by decide +kernel\n");
+    }
+    put(&mut out,b"def writes");
+    number(&mut out,fid);
+    put(&mut out,b" : List Store := ");
+    if n == 0 { put(&mut out,b"[]"); }
+    for i in 0usize..chunks {
+        if i >= 38400 { return None; }
+        if i != 0 { put(&mut out,b" ++ "); }
+        chunk(&mut out,fid,20*i);
+    }
+    put(&mut out,b"\ntheorem valid");
+    number(&mut out,fid);
+    put(&mut out,b" : writes");
+    number(&mut out,fid);
+    put(&mut out,b".all (valid (");
+    stack(&mut out,bound)?;
+    put(&mut out,b")) = true := ");
+    if n == 0 { put(&mut out,b"rfl\n"); }
+    else {
+        put(&mut out,b"by simp only [writes");
+        number(&mut out,fid);
+        put(&mut out,b", List.all_append");
+        for i in 0usize..chunks {
+            if i >= 38400 { return None; }
+            put(&mut out,b", ");
+            chunk(&mut out,fid,20*i);
+            put(&mut out,b"_valid");
+        }
+        put(&mut out,b", Bool.and_self]\n");
+    }
+    Some(())
+}
+
+fn confinement(out: &mut Writer, fid: u64, bound: u64) -> Option<()> uses alloc {
+    put(&mut out,b"theorem test");
+    number(&mut out,fid);
+    put(&mut out,b"_confinement (i : Int) (ext : i < (");
+    stack(&mut out,bound)?;
+    put(&mut out,b") ∨ 0 ≤ i) (arbitrary mem : Int → UInt8) : (writes");
+    number(&mut out,fid);
+    put(&mut out,b".foldl (put arbitrary) mem) i = mem i := confined writes");
+    number(&mut out,fid);
+    put(&mut out,b" (");
+    stack(&mut out,bound)?;
+    put(&mut out,b") i valid");
+    number(&mut out,fid);
+    put(&mut out,b" ext arbitrary mem\n");
+    Some(())
+}
+
+fn prefix(out: &mut Writer, f: &Fixture, image: &[u8], view: &machine::Image, code: &[u8], caller: &machine::Caller)
+    -> Option<()> uses alloc,io {
+    if f.steps != 2 || f.calls.len() != 0 || f.writes.len() != 0 || code.len() != 8 { return None; }
+    let a = std::little_endian::load32(&code,0);
+    let b = std::little_endian::load32(&code,4);
+    put(&mut out,b"def prefixFixture : List Nat := [");
+    number(&mut out,a as u64);
+    put(&mut out,b", ");
+    number(&mut out,b as u64);
+    put(&mut out,b"]\ntheorem prefixFixtureUnit : prefixFixture = [0x52800000,0xd65f03c0] := by decide +kernel\n");
+    let mut changed = [32u8,0,128,82,0,0,0,0];
+    for i in 4usize..8 {
+        if i >= 8 || i >= code.len() { return None; }
+        changed[i] = code[i];
+    }
+    let control = execute(&image,&view,&changed,&caller)?;
+    if control.unit != 1 { return None; }
+    Some(())
+}
+
+fn report(out: &mut Writer, f: &Fixture, role: usize, allowed: &[bool;8]) -> Option<()> uses alloc,io {
+    let mut used = [false;8];
+    let mut count = 0u64;
+    for i in 0usize..512 {
+        if f.seen[i] != 0 {
+            if count >= 512 { return None; }
+            count = count+1;
+        }
+    }
+    for i in 0usize..f.calls.len() {
+        if i >= f.calls.len() { return None; }
+        let r = f.calls[i].role;
+        if r >= 8 { return None; }
+        used[r] = true;
+    }
+    put(&mut out,b"{\"name\": ");
+    name(&mut out,role)?;
+    put(&mut out,b", \"reachable_words\": ");
+    number(&mut out,count);
+    put(&mut out,b", \"executed_steps\": ");
+    number(&mut out,f.steps as u64);
+    put(&mut out,b", \"requires_entries\": [");
+    let mut first = true;
+    for i in 0usize..8 {
+        if !used[i] { continue; }
+        if !allowed[i] {
+            eprint_bytes(b"unproved closed test return or callee\n");
+            return None;
+        }
+        if !first { put(&mut out,b", "); }
+        first = false;
+        name(&mut out,i)?;
+    }
+    if f.unit != 0 {
+        eprint_bytes(b"unproved closed test return or callee\n");
+        return None;
+    }
+    put(&mut out,b"], \"domain\": \"closed, total unit entry; private nonwrapping stack, stable canary, valid callee loans\", \"proof\": \"symbolic private-state execution, conventional zero Unit ABI, certified source totality\"}");
+    Some(())
+}
+
+pub fn prove_entry(image: &[u8], view: &machine::Image, code: &[u8], caller: &machine::Caller,
+             fid: u64, role: usize, allowed: &[bool;8]) -> Option<Proof> {
+    if code.len() == 0 || caller.guard.enabled || role < 8 || role > 14 { return None; }
+    let f = execute(&image,&view,&code,&caller)?;
+    if f.overlap { return None; }
+    let mut data = writer();
+    report(&mut data,&f,role,&allowed)?;
+    let mut out = writer();
+    let mut bound = 4096u64;
+    for i in 0usize..f.writes.len() {
+        if i >= f.writes.len() { return None; }
+        let sp = f.writes[i][0];
+        if sp < bound { bound = sp; }
+    }
+    parts(&mut out,fid,&f.writes,bound)?;
+    if role == 14 { prefix(&mut out,&f,&image,&view,&code,&caller)?; }
+    confinement(&mut out,fid,bound)?;
+    let lean = finish(out)?;
+    let row = finish(data)?;
+    Some(Proof { row: row, lean: lean })
+}
+
+fn loan_capacity(out: &mut Writer, good: bool, size: usize) uses alloc {
+    if good { number(&mut out,size as u64); } else { put(&mut out,b"\"cap\""); }
+}
+
+fn digest_loan(out: &mut Writer, t: &machine::DigestTrace, e: &machine::Digest) -> Option<()> uses alloc {
+    let wide = e.role == 6;
+    let row = t.call;
+    put(&mut out,b"[");
+    number(&mut out,row[0]);
+    put(&mut out,b",");
+    stack(&mut out,row[1])?;
+    put(&mut out,b",");
+    name(&mut out,if wide { 7usize } else { 3usize })?;
+    put(&mut out,b",");
+    if wide {
+        number(&mut out,e.tag as u64);
+        put(&mut out,b",");
+        loan_capacity(&mut out,e.good,t.length);
+    } else { put(&mut out,b"null,null"); }
+    put(&mut out,b",[");
+    span(&mut out,b"context",row[2],if wide { 216usize } else { 104usize },true,false)?;
+    put(&mut out,b",");
+    if wide {
+        span(&mut out,b"output descriptor",row[3],16,true,true)?;
+        put(&mut out,b",");
+    }
+    if row[4] == 1 && !wide {
+        span(&mut out,b"output",row[5],32,false,true)?;
+    } else {
+        if row[4] != 3 || row[5] != 0 || (!wide && t.length != 32) { return None; }
+        put(&mut out,b"{\"align\":1,\"mutable\":true,\"offset\":0,\"region\":\"out\",\"role\":\"output\",\"size\":");
+        loan_capacity(&mut out,e.good,t.length);
+        put(&mut out,b"}");
+    }
+    put(&mut out,b"]]");
+    Some(())
+}
+
+pub fn digest_loans(image: &[u8], view: &machine::Image, code: &[u8], caller: &machine::Caller,
+                    core: &[u8], f: usize, role: usize, initial: &[u8]) -> Option<Vec<u8>> {
+    let cases = digest::count(role);
+    if cases == 0 || code.len() == 0 || initial.len() != 968 { return None; }
+    let wide = role == 6;
+    let compressor = if wide { caller.targets[5] } else { caller.targets[0] };
+    let finish_pc = if wide { caller.targets[7] } else { caller.targets[3] };
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..cases {
+        let e = digest::sample(role,i,caller.pc,compressor,finish_pc,true)?;
+        let source = digest::material(&core,f,role,e.tag,&initial)?;
+        let n = if wide { 192usize } else { 96usize };
+        if n > 192 { return None; }
+        let t = match machine::digest_run(&image,&view,&code,&source[0..n],&e) {
+            Ok(x) => x, Err(_) => { return None; },
+        };
+        if i != 0 { put(&mut out,b","); }
+        digest_loan(&mut out,&t,&e)?;
+    }
+    put(&mut out,b"]");
+    finish(out)
+}

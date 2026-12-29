@@ -11,7 +11,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0,str(HERE.parent))
 from macho import Image, require
 from norito import signed_clauses, PACKAGE, ROOT, digest, parse_source_verification, sha, write_json
-from crc64_edges import memory_proof
+from core_binding import crc64_memory
 from release import header_contract, header_writer, link_slot_memory
 
 
@@ -80,7 +80,7 @@ def writer_crc(frame, crc, out, caller=None):
 
 def reader_source(frame, out, caller=None):
     from release.acyclic_progress import compile_module
-    from release.checksum_domains import call_controls, checksum_calls, open_result
+    from core_binding import frame_observation
     from release.header_contract import inputs, postcondition
     from release.header_writer import PIN, render, sat_module
 
@@ -109,16 +109,16 @@ def reader_source(frame, out, caller=None):
            frame/'word',frame/'word/native',w,*(w/n for n in ('Plain','Padded','word','bits','seal_frame','write_frame',
            'physical/Plain','physical/Padded')),frame/'header',frame/'header/header',frame/'header/bounds',
            frame/'primitives',frame/'primitives/offset',frame/'primitives/crc',PIN/'.lake/build/lib/lean']
-    code,inventory=open_result(binary,core)
+    code,inventory=frame_observation(binary,core,'open-result')
     modules={'FrameOpenObserved':sat_module(out/'observed','FrameOpenObserved',code,paths)}
-    modules['FrameOpenCalls']=sat_module(out/'calls','FrameOpenCalls',checksum_calls(binary,core),paths)
+    modules['FrameOpenCalls']=sat_module(out/'calls','FrameOpenCalls',frame_observation(binary,core,'open-calls'),paths)
     fn=next(f for f in core['fns'] if f['name']=={'module':'frame','name':'open_frame'})
     post=postcondition(core,fn,'openPost')
     for name,kind in [('FrameOpenSource','source'),('FrameOpenLink','link'),('FrameOpenMemory','memory')]:
         text=(HERE/f'frame_open_{kind}.lean.inc').read_text().replace('SIGNED_POST',post)
         modules[name]={'source':compile_module(out,name,text,paths)}
     receipt.update(open_post_sha256=sha(post.encode()), native=inventory, modules=modules,
-                   mutations=call_controls(binary, core, family='comparison'))
+                   mutations=frame_observation(binary, core, 'comparison-controls'))
     write_json(out/'open-frame-source.json', receipt)
     return receipt
 
@@ -185,7 +185,7 @@ def attach_crc(stage, caller, cached=None):
     checksum = stage/'native'/'crc-copy'
     if cached is None:
         link_slot_memory.compile_model(direct)
-        memory_proof(stage/'inputs/image',direct,checksum)
+        crc64_memory(stage/'inputs/image',direct,checksum)
     else:
         shutil.copytree(cached,checksum)
         direct.mkdir(parents=True)

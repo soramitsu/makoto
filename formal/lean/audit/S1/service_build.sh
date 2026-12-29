@@ -6,7 +6,7 @@ root=$(CDPATH='' cd -- "$here/../../../.." && pwd)
 pkg=$2/formal/native/$1
 src=$root/formal/native/$1
 case "$1" in
-    s1_goals|s1_calls|s1_sites|s1_package|s1_transfer|s1_host|s1_archive|s1_echo_rows|s1_counter_matrix|s1_counter_proof|s1_product|s1_joint|raw_runs) ;;
+    s1_goals|s1_validator|s1_calls|s1_sites|s1_package|s1_transfer|s1_host|s1_archive|s1_echo_rows|s1_counter_matrix|s1_counter_proof|s1_product|s1_joint|raw_runs) ;;
     s1_scalar|s1_production)
         mkdir -p "$2/formal/native/core_tree"
         cp -R "$root/formal/native/core_tree/src" "$root/formal/native/core_tree/Kamotsu.toml" "$2/formal/native/core_tree/";;

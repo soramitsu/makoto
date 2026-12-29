@@ -12,7 +12,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from contextlib import nullcontext
 
-import regenerate_sail as gen
+import sail_preflight as gen
+from path_evidence import digest
 import thumb_reset
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -21,22 +22,22 @@ sys.path.pop(0)
 
 CHECKER = "reconciliation/compiler_inputs"
 
-check, digest = gen.pin.check, gen.digest
+check = gen.check
 SOURCE = "d380f1f1990f292ebc5477c9a2a55cdcf7c1c8fe6185a1f400cd1b02eefed96f"
 
 READS = "98e77c9cd278d1a351fbde92be11c3f637d77e7c4d3f560b0828b5e4f7c4b436"
 
 
 def evidence(packet, tests):
-    prior = gen.pin.read(packet/"toolchain/inputs.json", 1 << 20, SOURCE)
-    reports = gen.pin.read(tests/"report.json", 1 << 20, READS)
+    prior = gen.read(packet/"toolchain/inputs.json", 1 << 20, SOURCE)
+    reports = gen.read(tests/"report.json", 1 << 20, READS)
     return prior, reports, json.loads(prior)["arm"]
 
 
 def certify(packet, build, tests, profile):
     check(profile in ("fixed", "no-fold"), "unrecognized compiler profile")
     prior, reports, arm = evidence(packet, tests)
-    flags = gen.recipe(arm, no_constant_fold=profile == "no-fold")
+    flags = gen.arguments(arm, no_constant_fold=profile == "no-fold")
     identity = run_checker(CHECKER, ["verify", profile], [prior, reports, encoded(flags)],
                            trailing=[build])
     return build/"arm-v9.4-a/c/armv9.c", identity.decode("ascii")
@@ -49,7 +50,7 @@ def controls():
     parser.add_argument("--tests", type=Path, required=True)
     args = parser.parse_args()
     prior, reports, arm = evidence(args.packet, args.tests)
-    inputs = [prior, reports, encoded(gen.recipe(arm)), encoded(gen.recipe(arm, no_constant_fold=True))]
+    inputs = [prior, reports, encoded(gen.arguments(arm)), encoded(gen.arguments(arm, no_constant_fold=True))]
     print(run_checker(CHECKER, ["controls"], inputs).decode(), end="")
 
 

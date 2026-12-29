@@ -366,14 +366,12 @@ def closed_units(image, core, out):
 
 
 def add_frame_proofs(image, core, work, results):
-    from core_binding import encoded, run_checker
-    from frame_closed import run as closed_fixtures
     from functools import partial
-    from core_binding import literal_replay
+    from core_binding import encoded, frame_replay, literal_replay, run_checker
 
     available = {row["name"]: True for group in results.values() for row in group}
     plan = json.loads(run_checker("unit_proofs", ["frame"], [encoded(available)]))
-    drivers = {"frame-closed": closed_fixtures, "literal-io": partial(literal_replay, "public"),
+    drivers = {"frame-closed": partial(frame_replay, "closed"), "literal-io": partial(literal_replay, "public"),
                "literal-cache": partial(literal_replay, "cache")}
     for name in plan:
         rows = drivers[name](image, core, work / name)
@@ -391,17 +389,13 @@ def run(args, work, out, imagefile, image, core, source):
 
 def check_all(args, work, out, imagefile, image, core, source, pool):
     from core_closed import run as closed_core
-    from macho import check_update
-    from sha_final import run as sha_final
-    from sha_digest import run as sha_digest
-    from sha_test_entries import run as sha_tests
+    from macho import check_digest, check_final, check_update
+    from macho import check_sha_tests
     from macho import check_padding as padding
     from macho import check_initial as initial
     from macho import check_compression as compress
-    from crc16 import run as crc16
-    from crc64_edges import check_machine as crc64, wrapper as crc64_wrapper
+    from core_binding import crc16, crc64_replay as crc64, crc64_wrapper
     from core_binding import frame_replay
-    from frame_read import run as frame_read
     from macho import check_flow
     from prepared_frame import run as prepared_frame
     from prepared_frame import prepared_preflight as preflight
@@ -535,13 +529,13 @@ def check_all(args, work, out, imagefile, image, core, source, pool):
     results["sha-initial"] = initial(image, core, work / "sha-initial")
     results["sha-compress"] = compression_future.result()
     results["sha-update"] = check_update(image, core, work / "sha-update")
-    results["sha-final"] = sha_final(image, core, work / "sha-final")
-    results["sha-digest"] = sha_digest(image, core, work / "sha-digest")
+    results["sha-final"] = check_final(image, core, work / "sha-final")
+    results["sha-digest"] = check_digest(image, core, work / "sha-digest")
 
     def available():
         return {row["name"] for group in results.values() for row in group}
 
-    results["sha-tests"] = sha_tests(image, core, work / "sha-tests", available())
+    results["sha-tests"] = check_sha_tests(image, core, work / "sha-tests", available())
     flow = flow_future.result()
     blocks = crc64(imagefile, "_mk_crc64_xz_copy", True)
     results["crc64"] = [crc64_wrapper(image, core, blocks)]
@@ -560,7 +554,7 @@ def check_all(args, work, out, imagefile, image, core, source, pool):
         any(row["name"] == "frame::read_word" for row in results["core-arm64"]),
         "frame readers require the proved native read_word",
     )
-    results["frame-read"] = frame_read(image, core, work / "frame-read")
+    results["frame-read"] = frame_replay("read", image, core, work / "frame-read")
     results["closed-core"] = closed_core(image, core, work / "closed-core", available())
     blocks["source_correspondence"] = json.loads(command(
         [HERE / "crc64_contract.sh", "--package", PACKAGE], stdout=subprocess.PIPE
@@ -591,57 +585,13 @@ def check_all(args, work, out, imagefile, image, core, source, pool):
 
     add_frame_proofs(image, core, work, results)
     add_fixture_proofs(image, core, work, results)
-    report = summarize(core, image, results, source, flow, blocks, bench)
-
-    report["entry_adapter"] = entry_adapter(image, core, work / "entry-adapter")
-    formatter = next(row for row in results["literal-io"] if row["name"] == "literal::format")
-    require(formatter["cache_helper_total"], "private formatter cache contract is incomplete")
-    helper_proofs = {
-        blocks["symbol"]: "CRC64 copy and polynomial recurrence",
-        formatter["cache_helper"]["symbol"]: "literal validation cache on its admitted private state",
-        report["entry_adapter"]["symbol"]: "Darwin library Unit entry adapter",
-    }
-    concrete_addresses = {entry["address"] for entry in report["core_entries"]}
-    helpers = []
-    for address in sorted(set(image.starts) - concrete_addresses):
-        symbol, code = image.function(address)
-        require(symbol in helper_proofs, "uncovered compiler-generated routine " + symbol)
-        helpers.append(
-            {
-                "symbol": symbol,
-                "address": address,
-                "bytes": len(code),
-                "machine_sha256": sha(code),
-                "property": helper_proofs[symbol],
-            }
-        )
-    require(
-        {h["symbol"] for h in helpers} == helper_proofs.keys(), "helper proof refers to an absent routine"
-    )
-    report["compiler_generated_routines"] = helpers
-    report["all_core_entries_checked"] = all(row["normal_return"] for row in report["core_entries"])
+    adapter = entry_adapter(image, core, work / "entry-adapter")
     _, portable = a2_future.result()
-    require(
-        portable["image_sha256"] == report["image_sha256"]
-        and portable["source_certificate"] == report["source_certificate"]
-        and portable["core_sha256"] == sha(args.artifact.read_bytes()),
-        "Saniwa native witness inputs differ from the qualified inputs",
-    )
-    report["saniwa_native_a2"] = portable
     faults = check_diagnostics(imagefile, args.artifact, args.ofuda, work / "diagnostics")
-    require(
-        faults["image_sha256"] == report["image_sha256"]
-        and faults["core"] == report["core"]
-        and faults["source_certificate"] == source["source_certificate"],
-        "native diagnostic inputs differ",
-    )
+    report = summarize(core, image, results, source, flow, blocks, bench,
+                       artifact=args.artifact.read_bytes(), adapter=adapter, portable=portable,
+                       faults=faults, obligations=certificate["summary"])
     write_json(work / "diagnostics/diagnostics.json", faults)
-    report["fault_diagnostics"] = {k: v for k, v in faults.items() if k != "blocks"}
-    report["source_obligations"] = certificate["summary"]
-    report["unreachable_intrinsics"] = [
-        fn["name"]["name"] for fn in core["fns"] if fn["intrinsic"] is not None
-    ]
-    report["build"] = source
     require(proof_rules == proof_sources(), "proof rules changed during native verification")
     report["verification_sources_sha256"] = sha(json.dumps(proof_rules, sort_keys=True).encode())
     report["lean_version"] = command(

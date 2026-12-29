@@ -1,0 +1,72 @@
+
+static void write_word(uint64_t n) {
+    if (have_exception || fwrite(&n, sizeof n, 1, stdout) != 1) exit(11);
+}
+
+int main(void) {
+    model_init();
+    z__InitSystem(UNIT);
+    for (int i=0;i<4;i++) write_word(zDecodeRegShift(i));
+    for (int i=0;i<4;i++) write_word(zDecodeShift(i));
+    for (int i=0;i<8;i++) write_word(zDecodeRegExtend(i));
+    for (int i=0;i<4;i++) write_word(zFPDecodeRM(i));
+    for (int i=0;i<4;i++) write_word(zFPDecodeRounding(i));
+    write_word(zundefined_SRType(UNIT));
+    for (uint64_t i=0;i<4;i++) {
+        for (int j=0;j<66;j++) {
+            uint64_t mask = j == 64 ? 0 : j == 65 ? UINT64_MAX : UINT64_C(1) << j;
+            zFPCR.zbits = (mask & ~(UINT64_C(3) << 22)) | (i << 22);
+            write_word(zFPRoundingMode(zFPCR_read(UNIT)));
+        }
+    }
+    lbits x;
+    sail_int y;
+    CREATE(lbits)(&x);
+    CREATE(sail_int)(&y);
+    for (int i=0;i<256;i++) {
+        CONVERT_OF(lbits,fbits)(&x,i,8,true);
+        for (int u=0;u<2;u++) {
+            zasl_Int(&y,x,u != 0);
+            write_word((uint64_t)CONVERT_OF(mach_int,sail_int)(y));
+        }
+    }
+    KILL(sail_int)(&y);
+    KILL(lbits)(&x);
+    for (int c=0;c<2;c++) {
+        zPSTATE.zC = c;
+        for (int i=0;i<4096;i++) {
+            write_word(zA32ExpandImm(i));
+            write_word(zT32ExpandImm(i));
+        }
+    }
+    for (int n=16;n<=64;n*=2) {
+        for (int i=0;i<256;i++) {
+            sbits v = zVFPExpandImm(i,n);
+            if (v.len != n) return 12;
+            write_word(v.bits);
+        }
+    }
+    for (int a=0;a<2;a++) {
+        zPSTATE.znRW = a;
+        for (int op=0;op<2;op++) {
+            for (int cm=0;cm<16;cm++) {
+                for (int i=0;i<256;i++) {
+                    uint64_t value = zAdvSIMDExpandImm(op,cm,i);
+                    if (a && op && cm == 15) {
+                        if (!have_exception || !current_exception ||
+                            current_exception->kind != Kind_zError_ReservedEncoding) return 13;
+                        have_exception = false;
+                        write_word(0);
+                    } else write_word(value);
+                }
+            }
+        }
+    }
+    if (!zFeatureImpl.data || zFeatureImpl.len != 259) return 14;
+    for (int mask=0;mask<16;mask++) {
+        for (int i=0;i<4;i++) zFeatureImpl.data[4+i] = ((mask >> i) & 1) != 0;
+        write_word(zHaveAArch64(UNIT));
+    }
+    model_fini();
+    return fflush(stdout) != 0;
+}

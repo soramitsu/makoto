@@ -1,10 +1,14 @@
 """Check decoder exits and pending-exception transfers on the repaired translation."""
 from collections import Counter
+import json
 from pathlib import Path
 import re
 
-from inner_stream import abi,INSERT,corpus,paths,check,observe_source,KINDS,SPECIAL
+import execution_writes_paths as paths
+from execution_dimensions import abi,check
 import operand_proofs as proof
+
+INSERT,KINDS,SPECIAL = json.loads((proof.HERE/"inner_events/events.json").read_bytes())
 
 
 class Return:
@@ -127,8 +131,7 @@ def locations(files):
     return sites
 
 
-def live(k,s):
-    events = observe_source(k,s)
+def live(k,events):
     for j,((name,v),guard,_) in enumerate(events):
         dead = any(q=="HaveFP16Ext()" and not b for q,_,b in guard)
         if dead:
@@ -141,11 +144,11 @@ def live(k,s):
         yield name,v,dead
 
 
-def check_sites(k,s,code,r,where):
+def check_sites(k,events,code,r,where):
     active = []
     origins = iter(where)
     calls = []
-    for name,v,dead in live(k,s):
+    for name,v,dead in live(k,events):
         if name=="call" and not dead:
             calls.append(abi.encode(v.split("(")[0]))
         if name in KINDS or name=="assert":
@@ -226,12 +229,13 @@ def module(graph,steps):
 
 
 def qualify(args):
-    rs,_,files,model,spans = corpus(args)
+    rs,_,files,model,spans = paths.decoder_corpus(args,target=False)
     loc = locations(files)
     roots,allsteps,stats = set(),[],Counter()
     throws,helpers,byname = {},Counter(),{}
-    for k,(s,c,_) in rs.items():
-        steps,payloads,checked,count = check_sites(k,s,c,Return(c),loc[k])
+    for k,decoder in rs.items():
+        c = decoder.code
+        steps,payloads,checked,count = check_sites(k,decoder.observed,c,Return(c),loc[k])
         throws[k] = payloads
         helpers.update(checked)
         stats["assertions"] += count

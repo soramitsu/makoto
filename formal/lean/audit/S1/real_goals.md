@@ -1683,7 +1683,7 @@ Use the selection build above and the same fifteen Windows inputs.
 sh "$audit/host_call_audit.sh" call-obligations --work /tmp/s1-call-obligations \
   --checked /tmp/s1-subsets --inputs /tmp/s1-task/inputs \
   --reviewed "$REVIEWED" --provider "$PROVIDER"
-python3 -B "$audit/validator_bridge.py" --checked /tmp/s1-call-obligations \
+sh "$audit/validator_bridge.sh" --checked /tmp/s1-call-obligations \
   --work /tmp/s1-validator-bridge
 ```
 
@@ -1749,7 +1749,7 @@ arms and blocks. [The type traversal](ValidatorBridgeSpecClosure.lean)
 includes dependencies through cyclic type definitions. The package
 result still requires the call checker and the entire evidence table.
 
-[The Rust comparison](validator_bridge.py) builds with offline Cargo in
+[The Rust comparison](validator_bridge.sh) builds with offline Cargo in
 a temporary tree. It checks all 3,798 ordered function pairs, including
 202 self pairs, all seven lemma pairs, 16 specification rows and five
 type rows. The Windows examples have no predicate edges. The extra

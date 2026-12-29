@@ -6,8 +6,8 @@ import re
 
 import terminal_boot as features
 import inner_paths
-from inner_paths import pred,stream,exits,abi,dims,check,proof,ep
-from open_operands import read
+from inner_paths import pred,paths,exits,abi,dims,check,proof,ep
+from execution_dimensions import read
 
 REPORT = "0f107b676d518bfae5b357ccf6142c78948021ca053141c9118b1354ba71c7ef"
 FIELDS = [("HCR_EL2","TGE"),("HCR_EL2","E2H"),("HCRX_EL2","MSCEn"),
@@ -52,7 +52,7 @@ def mops(base,code):
     q = Flow(code,{})
     ctx = pred.Context(ep.Sail(raw),q,{},{})
     conditions = []
-    for i,((tag,arg),guard,_) in enumerate(stream.observe_c(q)[1:]):
+    for i,((tag,arg),guard,_) in enumerate(paths.observed_c(q)[1:]):
         (name,m,side), = guard
         a = source(tests[i])
         check((tag,arg)==("Undefined","") and side and q.pred(name,m)==a,"other guard "+name)

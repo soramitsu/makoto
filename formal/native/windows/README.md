@@ -82,10 +82,15 @@ The [cross-target host](compare_targets.py) runs an independent
 obligations, reference case counts, observations and scenario names.
 The checker compares write lengths and bytes with the parent output and
 binds each diagnostic case to the required triggers and conclusions.
-The host checks
-the exact inventory of generated modules, the pinned Lean version, the
-static proof sources against the checkout and all archived sources against
-their manifests. It reconstructs the generated modules from the PE literals,
+The [archive reader](report_checks/src/archive.mkt) checks the pinned
+Lean toolchain and every local Lean file against the manifest. It hashes
+the original report bytes. The [module check](report_checks/src/module_set.mkt)
+also checks each static source against the checkout and requires all the
+generated modules for the reported case and part counts. The
+[literal reader](report_checks/src/literals.mkt) recovers the complete PE
+bytes, frames and response rows. Run `sh formal/native/windows/report_checks/test.sh`
+from the repository root for the offline controls. The comparison
+reconstructs the generated modules from the PE literals,
 the archived Core bytes and the frame and successor witnesses. It checks
 each entry theorem and each table's ranges, response counts, joins, output
 chunks, failure triggers and control cases. It also compares all 65,793
@@ -422,10 +427,16 @@ transcripts, regenerates the two-read proof from the verified inputs and
 compares the full archive. Only Lean sources, the toolchain pin, the
 Core and the report may appear in the archive.
 
-[Core binding](core_link.py) removes the command's final
+[Core binding](projection/src/main.mkt) removes the command's final
 newline and requires the domain-separated digest of the canonical bytes to
 equal the verified Ofuda's Core identity. The entry archive retains these
 bytes in `core/<package>.json`. The two schedule jobs read the same archive.
+The projector supplies module and theorem names with `--plan reader` or
+`--plan writer`. Its `--programs MODEL ENTRIES CORE_DIR` command checks
+the ten-file inventory and the digest and encoding of each selected
+program before returning the corresponding Lean module. Run
+`sh projection/test.sh` from this directory to check both models,
+the byte-level bindings and their rejection cases.
 Each schedule report's `core_theorems` field identifies the evaluation
 results. Its `release_theorems` field names the byte-level entry results.
 The `contract_theorems` field names the combined [public contract and

@@ -14,7 +14,8 @@ import integrated_memory_resume as gate
 import integrated_policy as policy
 import integrated_proof_rows as loops
 import operand_proofs as proof
-from open_operands import abi, check, dims, read
+import execution_dimensions as dims
+from execution_dimensions import abi, check, read
 from operand_proofs import digest, serialized
 
 REPORT = "81f363d28cc9f2cfd7f16814d0529f034e890d30ae630998b564e2d72523cddc"

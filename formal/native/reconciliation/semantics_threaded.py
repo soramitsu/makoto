@@ -16,7 +16,7 @@ from tempfile import TemporaryDirectory
 
 import semantics_bodies
 import semantics_image as image
-import semantics_reached as reached
+import semantics_link as link
 from operand_proofs import HERE, check, digest, read, serialized, validate
 
 NEW = ("SemanticsFinite", "SemanticsBehaviors", "SemanticsThreaded", "SemanticsInstances", "SemanticsBodyDuty",
@@ -138,24 +138,28 @@ def recompile(proof, semantics):
         print("Rejected altered", function, "in", theorem, flush=True)
 
 
-def report(logs, folder):
+def report(logs, folder, recorded=None):
+    drivers = {"semantics_threaded.py": digest(read(Path(__file__), 1 << 20))}
+    if recorded is not None:
+        drivers = json.loads(link.ir.record("threaded", drivers, {"semantics_threaded.py": recorded},
+                                           args=(link.ir.PLAN,)))
     claims = validate({n: module(n) for n in NEW}, {n: logs[n] for n in NEW})
-    return serialized({"parent": reached.REPORT, "modules": {n: digest(module(n).encode()) for n in NEW},
+    return serialized({"parent": link.REACHED_REPORT, "modules": {n: digest(module(n).encode()) for n in NEW},
                        "logs": {n: logs[n] for n in NEW}, "claims": claims, "controls": [len(MUTATIONS), len(IMAGES)],
                        "bodies": digest(read(folder/"report.json", 1 << 20)),
-                       "driver": digest(read(Path(__file__), 1 << 20))})
+                       "driver": drivers["semantics_threaded.py"]})
 
 
 def closure(a, work, lean):
     inputs = a.semantics, a.packet, a.arm, a.integrated
-    (parents, _, _, _), added, _, _ = reached.abi.link.inputs(a.semantics, a.integrated)
-    old, _, _, _ = reached.abi.link.decode.inputs(a.packet, a.arm, a.integrated)
+    (parents, _, _, _), added, _, _ = link.inputs(a.semantics, a.integrated)
+    old, _, _, _ = link.decode.inputs(a.packet, a.arm, a.integrated)
     modules = old | parents | added | {n: read(HERE/(n+".lean"), 1 << 20).decode()
-                                      for n in ("SemanticsPending", "SemanticsABI", reached.NAME)}
+                                      for n in ("SemanticsPending", "SemanticsABI", link.NAME)}
     # leanchecker starts lean by name.
     os.environ["PATH"] = str(lean)+os.pathsep+os.environ.get("PATH", "")
-    logs = reached.abi.link.audit.replay(modules, work, lean, a.jobs)
-    check(digest(reached.compare(*inputs, logs)) == reached.REPORT, "changed proof transcript")
+    logs = link.audit.replay(modules, work, lean, a.jobs)
+    check(digest(link.compare_reached(*inputs, logs)) == link.REACHED_REPORT, "changed proof transcript")
     print("Rechecked all", len(logs), "parent modules.", flush=True)
 
 
@@ -174,7 +178,7 @@ def main():
     if a.archive:
         old = read(a.archive/"report.json", 1 << 20)
         value = json.loads(old)
-        check(report(value["logs"], a.bodies) == old, "changed report")
+        check(report(value["logs"], a.bodies, value["driver"]) == old, "changed report")
         print("Matched", value["claims"], "threaded proof records", digest(old))
         return
     check(a.lean_bin and a.semantics, "missing --lean-bin or --semantics")

@@ -1,0 +1,359 @@
+// Bind three routines to the canonical executable and specification
+// tables. The linked image reader supplies all instructions, immutable
+// data and import addresses. Every claimed instruction must be observed.
+mod lanes;
+mod scalar;
+use std::file_args::read_argument;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::json::field;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::bit_fields::relative;
+
+struct Routine {
+    base:u64,
+    code:Vec<u32>,
+    seen:[bool;512],
+}
+
+fn routine(doc:&[u8],name:&[u8]) -> Option<Routine> uses alloc {
+    let row = field(&doc,field(&doc,0,b"entries"),&name);
+    let base = unsigned(&doc,field(&doc,row,b"base"))?;
+    let slots = array_offsets(&doc,field(&doc,row,b"code"))?;
+    if base%4 != 0 || base > u64::MAX-2048 || slots.len() == 0 || slots.len() > 512 { return None; }
+    let mut code:Vec<u32> = vec_new();
+    for i in 0usize..slots.len() {
+        if i >= slots.len() { return None; }
+        let word = unsigned(&doc,slots[i])?;
+        if word > 0xffffffff { return None; }
+        let space = vec_try_reserve(&mut code,1);
+        if !space { return None; }
+        vec_push(&mut code,word as u32);
+    }
+    Some(Routine { base:base,code:code,seen:[false;512] })
+}
+
+fn get(r:&mut Routine,pc:usize) -> Option<u32> {
+    let ix = pc/4;
+    if pc%4 != 0 || ix >= r.code.len() || ix >= 512 { return None; }
+    r.seen[ix] = true;
+    Some(r.code[ix])
+}
+
+fn fixed(r:&mut Routine,pc:usize,expected:&[u32]) -> Option<()> {
+    if pc > 2048 { return None; }
+    for i in 0usize..expected.len() {
+        if i >= expected.len() || i >= 512 { return None; }
+        let observed = get(&mut r,pc+4*i)?;
+        if observed != expected[i] { return None; }
+    }
+    Some(())
+}
+
+fn block(r:&mut Routine,pc:usize,n:usize) -> Option<Vec<u32>> uses alloc {
+    if pc > 2048 || n > 512 { return None; }
+    let mut data:Vec<u32> = vec_new();
+    for i in 0usize..n {
+        let word = get(&mut r,pc+4*i)?;
+        let space = vec_try_reserve(&mut data,1);
+        if !space { return None; }
+        vec_push(&mut data,word);
+    }
+    Some(data)
+}
+
+fn coverage(r:&Routine,first:usize,vstart:usize,vend:usize,sstart:usize,send:usize) -> Option<u64> {
+    let mut count = 0u64;
+    for i in 0usize..512 {
+        let pc = i*4;
+        let required = pc < first || (vstart <= pc && pc < vend) || (sstart <= pc && pc < send);
+        if required != r.seen[i] { return None; }
+        if required {
+            if count >= 512 { return None; }
+            count += 1;
+        }
+    }
+    Some(count)
+}
+
+fn copy_import(doc:&[u8]) -> Option<u64> uses alloc {
+    let rows = array_offsets(&doc,field(&doc,0,b"imports"))?;
+    let mut address = u64::MAX;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let pair = array_offsets(&doc,rows[i])?;
+        if pair.len() != 2 { return None; }
+        let name = string(&doc,pair[1])?;
+        if equal(&name,b"_memcpy") {
+            if address != u64::MAX { return None; }
+            address = unsigned(&doc,pair[0])?;
+            if address%4 != 0 { return None; }
+        }
+    }
+    if address == u64::MAX { return None; }
+    Some(address)
+}
+
+fn call(r:&mut Routine,pc:usize,target:u64) -> Option<()> {
+    if r.base > u64::MAX-2048 || pc >= 2048 { return None; }
+    let site = r.base+(pc as u64);
+    let w = get(&mut r,pc)?;
+    if w>>26 != 37 || relative(site,(w&0x3ffffff) as u64,26,2)? != target { return None; }
+    Some(())
+}
+
+fn wrapper(r:&mut Routine,validator:u64) -> Option<()> {
+    if r.code.len() != 10 { return None; }
+    let entry = [0xd10083ffu32,0xa9017bfd,0x910043fd,0x3dc00000,0x3d8003e0,0x910003e0];
+    fixed(&mut r,0,&entry)?;
+    call(&mut r,24,validator)?;
+    let return_code = [0xa9417bfdu32,0x910083ff,0xd65f03c0];
+    fixed(&mut r,28,&return_code)
+}
+
+fn dispatch(r:&mut Routine,release:bool) -> Option<()> {
+    // FP/LR at SP+112. Both unsigned guards run again on the failed
+    // edge with unchanged operands, so that edge cannot fall through.
+    let checks = [0xd10203ffu32,0xa9077bfd,0x9101c3fd,0x3dc00000,0x3c9e03a0,
+                     0xf85e83a8,0xeb01005f,0x540000e3,0xeb08005f,0x540000a8,0xeb010042];
+    fixed(&mut r,0,&checks)?;
+    if release {
+        let optimized = [0x54000d61u32,0x52800020,0x140000f8,0x52800000,0xeb01005f,
+                           0x54001ea3,0xeb08005f,0x54001e68];
+        fixed(&mut r,0x2c,&optimized)?;
+    } else {
+        let guarded = [0x54000201u32,0x52800020,0x140000f6,0x52800000,0xeb01005f,
+                           0x54001e63,0xeb08005f,0x54001e28];
+        fixed(&mut r,0x2c,&guarded)?;
+    }
+    let v = if release { 0x16cusize } else { 0usize };
+    let start = [0xf85e03a8u32,0x8b010101,0xf101005f,0x540001a3];
+    fixed(&mut r,0x6c+v,&start)?;
+    let skip = [0x373801e8u32,0x91010021,0xd1010042,0xf101005f,0x54fffea2];
+    fixed(&mut r,0x98+v,&skip)?;
+    let branch = if release { 0x14000051u32 } else { 0x140000aa };
+    let paths = [0xf100405fu32,0x54000122,0xb4000082,0x52800028,0x52800020,branch,
+                          0x52800020,0xa9477bfd,0x910203ff,0xd65f03c0];
+    fixed(&mut r,0xac+v,&paths)
+}
+
+fn tail_call(r:&mut Routine,release:bool,memcpy:u64) -> Option<()> {
+    // Clear tail scratch at FP-16 and preserve the error, history and
+    // three table registers across the optional short memcpy.
+    let v = if release { 0x16cusize } else { 0usize };
+    let spill = [0xd1004042u32,0xf1003c5f,0x54fffd68,0x6f00e400,0x3c9f03a0,
+                           0xb4000142,0xd10043a0,0x3c9d03b0,0xad0147f2,0xad004ff4];
+    fixed(&mut r,v+0x150,&spill)?;
+    call(&mut r,v+0x178,memcpy)?;
+    let reload = [0xad404ff4u32,0xad4147f2,0x3cdd03b0,0x3cdf03a0];
+    fixed(&mut r,v+0x17c,&reload)?;
+    let verdict = [0x72001d1fu32,0x1a9f17e0,0xa9477bfd,0x910203ff,0xd65f03c0];
+    fixed(&mut r,v+0x1e8,&verdict)
+}
+
+fn scalar_end(r:&mut Routine,release:bool) -> Option<()> {
+    let s = if release { 8usize } else { 0usize };
+    let returns = [0xa9477bfdu32,0x910203ff,0xd65f03c0,0x52800000,0xa9477bfd,0x910203ff,0xd65f03c0];
+    fixed(&mut r,0x40c+s,&returns)
+}
+
+fn transition(r:&mut Routine,release:bool,tables:&[u8]) -> Option<Vec<u8>> uses alloc {
+    let v = if release { 0x16cusize } else { 0usize };
+    let s = if release { 8usize } else { 0usize };
+    if r.base > u64::MAX-2048 { return None; }
+    let origin = r.base+(v as u64)+0xd4;
+    let fast = block(&mut r,v+0x7c,7)?;
+    lanes::ascii(&fast,false,false)?;
+    let init = block(&mut r,v+0xd4,12)?;
+    let body = block(&mut r,v+0x104,19)?;
+    let tail = block(&mut r,v+0x18c,23)?;
+    let observed = lanes::classify(&init,origin,&body,&tail,&tables)?;
+    let code = block(&mut r,s+0x360,43)?;
+    let rows = scalar::cases(&code)?;
+    std::bytes::concat(&observed,&rows)
+}
+
+fn page(base:u64,pc:usize,w:u32) -> Option<u64> {
+    if base > u64::MAX-2048 || pc >= 2048 { return None; }
+    let address = base+(pc as u64);
+    let delta = (((w>>5)&0x7ffff)<<%2) | ((w>>29)&3);
+    relative(address & !4095u64,delta as u64,21,12)
+}
+
+fn correspondence(p:usize,release:bool) -> Option<usize> {
+    let v = if release { 0x16cusize } else { 0usize };
+    let s = if release { 8usize } else { 0usize };
+    let clone = if release { 0x164usize } else { 0usize };
+    let short = if release { 0x168usize } else { 0usize };
+    if p > 2048 || p%4 != 0 { return None; }
+    if p >= 0x74+v && p < 0xc4+v { return Some(0x168+clone+(p-(0x74+v))); }
+    if p >= 0xd4+v && p < 0x160+v { return Some(0x1b8+clone+(p-(0xd4+v))); }
+    if p >= 0x18c+v && p < 0x1f0+v { return Some(0x270+clone+(p-(0x18c+v))); }
+    if p >= 0x360+s && p < 0x40c+s { return Some(0x308+short+(p-(0x360+s))); }
+    if p == 0xc4+v { return Some(0x3d0+short); }
+    if p == 0x40c+s { return Some(if release { 0x3cusize } else { 0x40usize }); }
+    if p == 0x418+s { return Some(0x3b4+short); }
+    None
+}
+
+fn clone_word(source:&mut Routine,target:&mut Routine,p:usize,release:bool) -> Option<()> {
+    let q = correspondence(p,release)?;
+    let a = get(&mut source,p)?;
+    let b = get(&mut target,q)?;
+    if (a&0x9f000000) == 0x90000000 {
+        if (a&0x9f00001f) != (b&0x9f00001f) || page(source.base,p,a)? != page(target.base,q,b)? { return None; }
+        return Some(());
+    }
+    let mut width = 0u32;
+    let mut shift = 5u32;
+    if (a&0xff000010) == 0x54000000 || (a&0x7e000000) == 0x34000000 { width = 19; }
+    else if (a&0x7e000000) == 0x36000000 { width = 14; }
+    else if (a&0xfc000000) == 0x14000000 { width = 26; shift = 0; }
+    if width == 0 {
+        if a != b { return None; }
+        return Some(());
+    }
+    if width >= 32 || shift >= 32 { return None; }
+    let mask = ((1u32 <<% width) -% 1) <<% shift;
+    if (a & !mask) != (b & !mask) { return None; }
+    let edge = relative(p as u64,((a&mask)>>shift) as u64,width,2)?;
+    let other = relative(q as u64,((b&mask)>>shift) as u64,width,2)?;
+    if edge > 2048 || other > 2048 || correspondence(edge as usize,release)? != other as usize { return None; }
+    Some(())
+}
+
+fn scanner(source:&mut Routine,r:&mut Routine,memcpy:u64,release:bool) -> Option<u64> {
+    // Only the source precondition start <= end <= len excludes the
+    // private fallback. This entry has its own callee saves and frame.
+    let v = if release { 0x16cusize } else { 0usize };
+    let s = if release { 8usize } else { 0usize };
+    let clone = if release { 0x164usize } else { 0usize };
+    let short = if release { 0x168usize } else { 0usize };
+    let early = if release { 0x3cusize } else { 0x40usize };
+    let end = [0xa9497bfdu32,0xa9484ff4,0xa94757f6,0xa9465ff8,0x910283ff,0xd65f03c0];
+    let save = [0xd10283ffu32,0xa9065ff8,0xa90757f6,0xa9084ff4,0xa9097bfd,0x910243fd];
+    fixed(&mut r,0,&save)?;
+    if release {
+        let optimized = [0xaa0103f3u32,0xa9405815,0xeb010057,0x54000183,0xeb16005f,
+                            0x54000148,0xeb130042,0x540014a1,0x52800020];
+        fixed(&mut r,0x18,&optimized)?;
+        let add = [0x8b1302a1u32];
+        fixed(&mut r,0x2c8,&add)?;
+    } else {
+        let guarded = [0xaa0203f4u32,0xaa0103f3,0xa9405817,0xeb01005f,0x54000183,
+                            0xeb16029f,0x54000148,0xeb130282,0x54000961,0x52800020];
+        fixed(&mut r,0x18,&guarded)?;
+        let add = [0x8b1302e1u32];
+        fixed(&mut r,0x164,&add)?;
+    }
+    fixed(&mut r,early,&end)?;
+    for i in 0usize..20 { clone_word(&mut source,&mut r,0x74+v+4*i,release)?; }
+    for i in 0usize..35 { clone_word(&mut source,&mut r,0xd4+v+4*i,release)?; }
+    for i in 0usize..25 { clone_word(&mut source,&mut r,0x18c+v+4*i,release)?; }
+    for i in 0usize..43 { clone_word(&mut source,&mut r,0x360+s+4*i,release)?; }
+    let spill = [0x3c9c03a0u32,0xb4000142,0xd10103a0,0xad01c3f1,0xad00cbf3,0x3d8003f4];
+    fixed(&mut r,clone+0x244,&spill)?;
+    call(&mut r,clone+0x25c,memcpy)?;
+    let reload = [0xad404ff4u32,0xad4147f2,0x3dc013f0,0x3cdc03a0];
+    fixed(&mut r,clone+0x260,&reload)?;
+    fixed(&mut r,clone+0x2d4,&end)?;
+    let reject = [0x52800000u32];
+    fixed(&mut r,short+0x3b4,&reject)?;
+    fixed(&mut r,short+0x3b8,&end)?;
+    let accept = [0x52800020u32];
+    fixed(&mut r,short+0x3d0,&accept)?;
+    fixed(&mut r,short+0x3d4,&end)?;
+    coverage(&r,early+24,clone+0x164,clone+0x2ec,short+0x308,short+0x3ec)
+}
+
+fn high(data:&[u8],private:bool) -> Option<Vec<u8>> uses alloc {
+    if data.len() != 28 { return None; }
+    let mut code = [0u32;7];
+    for i in 0usize..7 { code[i] = std::little_endian::load32(&data,4*i); }
+    lanes::ascii(&code,true,private)?;
+    std::bytes::copy(b"true")
+}
+
+fn observe(mode:&[u8],doc:&[u8],argc:usize) -> Option<Vec<u8>> uses env,fs,alloc {
+    let pin = string(&doc,field(&doc,0,b"digest"))?;
+    if !equal(&pin,b"f1a203863aa54549d0efca374396e734323c859c057431ff9ec8f1bb1ff3c7e9") { return None; }
+    let mut r = routine(&doc,b"simdutf8::valid_utf8")?;
+    let checked = equal(&mode,b"checked") || equal(&mode,b"checked-text");
+    let release = !checked;
+    let v = if release { 0x16cusize } else { 0usize };
+    let s = if release { 8usize } else { 0usize };
+    if argc == 3 {
+        if equal(&mode,b"scalar") {
+            let code = block(&mut r,0x368,43)?;
+            let rows = scalar::cases(&code)?;
+            scalar_end(&mut r,true)?;
+            let guard = [0xb4000082u32,0x52800028,0x52800020,0x14000051,0x52800020,
+                                0xa9477bfd,0x910203ff,0xd65f03c0];
+            fixed(&mut r,0x220,&guard)?;
+            return scalar::witness(&code,r.base);
+        }
+        if !equal(&mode,b"checked-text") && !equal(&mode,b"release-text") { return None; }
+        let init = block(&mut r,v+0xd4,12)?;
+        if r.base > u64::MAX-2048 { return None; }
+        return lanes::requests(&init,r.base+(v as u64)+0xd4);
+    }
+    let links = read_argument(3,1048576)?;
+    let imports = compact(&links)?;
+    let memcpy = copy_import(&imports)?;
+    let mut private = routine(&doc,b"simdutf8::utf8_words")?;
+    if argc == 4 {
+        if !equal(&mode,b"words") { return None; }
+        let covered = scanner(&mut r,&mut private,memcpy,true)?;
+        return std::decimal::digits(covered);
+    }
+    if argc != 5 || (!equal(&mode,b"release") && !equal(&mode,b"checked") && !equal(&mode,b"rows")) { return None; }
+    let tables = read_argument(4,48)?;
+    let mut caller = routine(&doc,b"payload::valid_utf8")?;
+    wrapper(&mut caller,r.base)?;
+    dispatch(&mut r,release)?;
+    tail_call(&mut r,release,memcpy)?;
+    scalar_end(&mut r,release)?;
+    let rows = transition(&mut r,release,&tables)?;
+    let seen = coverage(&r,0x4c,0x6c+v,0x1fc+v,0x360+s,0x428+s)?;
+    let covered = scanner(&mut r,&mut private,memcpy,release)?;
+    if equal(&mode,b"rows") { return Some(rows); }
+    let mut out = writer();
+    put(&mut out,b"{\"simdutf8::valid_utf8\":");
+    number(&mut out,seen);
+    put(&mut out,b",\"payload::valid_utf8\":");
+    number(&mut out,caller.code.len() as u64);
+    put(&mut out,b",\"simdutf8::utf8_words\":");
+    number(&mut out,covered);
+    put(&mut out,b"}\n");
+    finish(out)
+}
+
+fn command() -> Option<Vec<u8>> uses env,fs,alloc {
+    let mut mode = [0u8;16];
+    let n = os_arg(1,&mut mode);
+    if n <= 0 || n > 16 { return None; }
+    let mut arg = [0u8;1];
+    let mut argc = 3usize;
+    for i in 3usize..6 {
+        let size = os_arg(i,&mut arg);
+        if size != -2 { argc = i+1; }
+    }
+    let input = read_argument(2,1048576)?;
+    if argc == 3 && equal(&mode[0..n as usize],b"high") { return high(&input,false); }
+    if argc == 3 && equal(&mode[0..n as usize],b"high-private") { return high(&input,true); }
+    let doc = compact(&input)?;
+    observe(&mode[0..n as usize],&doc,argc)
+}
+
+fn main() -> u8 uses env,fs,io,alloc {
+    match command() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid UTF-8 Core, linked word, table or transition\n"); 1 },
+    }
+}

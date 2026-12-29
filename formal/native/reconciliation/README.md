@@ -184,7 +184,7 @@ and bytes. A different register left unchanged by one model must still
 have its original value in the other. Scratch temporaries have to be
 defined before use. Unsupported p-code stops the run.
 
-The [Sail reader](isa_sail.py) pins [instrs64.sail](https://github.com/rems-project/sail-arm/blob/329d5009fe33afcf6fa2cda0e52c1c1ed3d8a1d8/arm-v9.4-a/src/instrs64.sail).
+The [Sail reader](sail_masks/README.md) pins [instrs64.sail](https://github.com/rems-project/sail-arm/blob/329d5009fe33afcf6fa2cda0e52c1c1ed3d8a1d8/arm-v9.4-a/src/instrs64.sail).
 It matches the 1,036 clause patterns in source order, reconstructs
 each word from fixed bits and fields and checks the mnemonic family.
 The two overlapping masks are recorded for MOVI and LD1R. SLEIGH
@@ -321,7 +321,7 @@ chain path. Its conclusion includes both the result in memory and the
 first refusal position when a batch fails.
 
 1. The frozen compiler verifies the unreviewed S0 receipt and regenerates
-   the released Core, C and lock. The [Core reader](adaptive_batch.py)
+   the released Core, C and lock. The [Core reader](delta_rows/README.md)
    matches the exact ordered bounds checks, reads, call operands and
    publication paths. Reuse of the residual row theorem requires
    identical reified row terms. The fast-row proof and all 60 path
@@ -564,8 +564,8 @@ stay inside each backing interval and that disjoint writes preserve the
 relation. Invalid shapes need no column data. The selector can look
 ahead of a refusal. Its 257 sample bytes are in range on the large path.
 
-The independent [batch check](adaptive_batch.py) deconstructs the Core
-of the four releases. It checks both loops, all sixteen bounds checks,
+The [batch check](adaptive_batch.py) uses the [Makoto projections](delta_rows/README.md)
+to deconstruct the Core of the four releases. It checks both loops, all sixteen bounds checks,
 the selector argument and the remaining count at the credit call.
 The projected row expressions include checked arithmetic and early
 returns. Lean establishes the five headroom conditions at every reached
@@ -706,10 +706,19 @@ Without `--tools` the reader checks identities but omits source replay
 and relinking. Without `--lean-bin` it omits caller proof replay. The
 `--delta-archive` option regenerates the independent induction in a
 temporary directory. To keep the Lean sources, logs and objects, run
-`adaptive_induction.py --archive "$e/7f2d9dfc-delta-arm/validation"
+`"$py" -OB "$d/delta_verify.py" --induction --archive "$e/7f2d9dfc-delta-arm/validation"
 --output "$work/induction" --lean-bin "$LEAN_BIN"`. The two timing
 archives are checked together for repeated blocks when `--repeat-archive`
 is supplied. The performance gate uses elapsed time.
+
+The [Makoto report reader](proof_series/src/derivations.mkt) uses
+the [module plans](proof_series/derivations.json) for Delta, the
+deferred batch, its caller, the conditional induction and the adaptive
+batch. It rechecks the generated source and dependency lines, binds the
+object and raw log hashes, and reports 17 modules and 88 dependency
+checks through the induction. The four machine path equations remain
+hypotheses. Run `sh "$d/proof_series/test.sh"` to exercise all five
+report formats with fixture data and changed inputs.
 
 For the separate scalar refutations, reproduce or replay either batch.
 This example uses a fresh directory and leaves retained proofs intact.
@@ -802,7 +811,7 @@ a signed Arm packet. Only the packet commands check its source bindings.
 ```sh
 r=formal/native/reconciliation
 for package in vector_tables vector_projection effect_programs effect_index \
-               ordered_sites decoder_join enable_matrix mask_requests expand_requests count_chain count_trials predicate_trials conversion_trials packets; do
+               operand_inventory operand_catalog scalar_forms operand_trials request_sites inner_events decoder_flow ordered_sites decoder_join enable_matrix mask_requests expand_requests count_chain count_trials predicate_trials conversion_trials packets; do
   sh "$r/$package/test.sh"
 done
 leanbin=$(cd formal/lean && dirname "$(elan which lean)")
@@ -1356,6 +1365,23 @@ and addresses. [Dispatch](CountExecution.lean) checks the sixth
 image's own entry cuts against the grouped entry. This use of the
 shared adapter does not require equal callee instructions.
 
+For the adapter alone, run the following from the same checkout. The
+standalone audit checks both [image pins](batch_adapter/call.json)
+and rebuilds the 19 Lean modules. The fixture check works without
+the archive and exercises both directions of the branch.
+
+```sh
+python3.12 -OB "$audit/grouped_verify.py" --adapter --archive "$b" \
+  --lean-bin "$LEAN_BIN" --output adapter-proof
+sh "$audit/batch_adapter/test.sh"
+```
+
+The grouped driver launches the image reader, LLVM observer and Lean
+tools. Makoto verifies the entry address and image digest, renders the
+guard and call, checks all ten dependency lines in order and rechecks
+the source hashes after compilation. The count-first and later audits
+also accept the wrapped dependency list emitted by Lean 4.30.
+
 The [Core projection](count_core.py) checks 450 sites across six
 bodies, including 16 bounds checks and the order of fast-path reads.
 It exercises 31 controls. [CountCore](CountCore.lean.in) relates the
@@ -1533,7 +1559,7 @@ The relink has the same 16 sections and batch bytes with a different
 whole-image hash.
 
 The independent exercise checks a typed model of this particular release.
-[The reader](delta_core.py) checks the executable shape and types of all
+[The typed reader](delta_rows/src/typed.mkt) checks the executable shape and types of all
 seven routines, covering 484 sites. The following projections overlap.
 Their site counts cannot be added.
 
@@ -1544,15 +1570,15 @@ Their site counts cannot be added.
 * [DeltaPublish](DeltaPublish.lean.in) interprets the actual guard, local
   initialization, carry merge, counter arithmetic and both exits.
   [DeltaExecution](DeltaExecution.lean) derives the running invariant
-  from the start of the batch. [DeltaRow](delta_row.py) projects
+  from the start of the batch. [DeltaRow](delta_rows/README.md) projects
   `add_room` and `record_room`. [DeltaBatch](DeltaBatch.lean) proves the
   projected row call is in its domain at every reached index, including
   the first refusal, and derives all seven sums for the fast path.
-* [DeltaColumns](delta_columns.py) follows the length checks, the two
+* [DeltaColumns](delta_rows/README.md) follows the length checks, the two
   sets of eight checked indices, their loads and the actual argument
   order. [DeltaInput](DeltaInput.lean) separates shape rejection, fast
   execution, slow dispatch and a projection fault.
-  [DeltaChecked](delta_checked.py) translates the checked wide helper
+  [DeltaChecked](delta_rows/README.md) translates the checked wide helper
   and row, preserving eager evaluation and distinguishing normal
   overflow refusal from a failed arithmetic check.
 * [DeltaTotal.batch](DeltaTotal.lean) proves the composed model returns
@@ -1991,7 +2017,7 @@ A retry makes no progress. This theorem covers one edit per run.
   at +496 and the method at vtable offset 40. [Input](CaptureInput.lean)
   constructs every input premise used by the previous closure theorem.
 
-The [machine reader](capture_code.py) matches the 175 words through
+The [machine reader](measured_code/src/capture.mkt) matches the 175 words through
 the column builder's normal RET, 48 growth words, 28 setup words and
 eight dispatch words. It checks the receipt allocation and field store
 geometry, all three vtables, their nine method rebases and the six trial
@@ -2035,7 +2061,7 @@ executables or service as a whole.
 
 ### Independent execution and replay
 
-The [local probe](capture_probe.py) compiles the exact generated C
+The [local probe](capture_probe.sh) compiles the exact generated C
 source, checks the object identity and builds a [Rust observer](capture_probe.rs)
 with the pinned toolchain. The [Makoto reference](capture_rows/src/model.mkt)
 supplies the source and compiler identities and independently generates
@@ -2059,6 +2085,12 @@ The standalone [fixture](capture_rows/test.sh) uses a current Kamotsu
 and `jq`. It checks the independent 50,036,761-byte stream, its
 24,944-byte report and all 33 report mutations. The bounded caller's
 reference reads the eight live columns directly from this model.
+The [projection reader](capture_rows/src/projection.mkt) verifies each
+of 16 batch lengths, all eight capacities per batch, the exact live
+column slices and each payload digest. The [probe reader](capture_rows/src/probe.mkt)
+checks the original five input digests and copies the checked bytes to
+a private build directory. The name in the retained CaptureRetail Lean
+comment refers to the historical observer host.
 The fixture exercises
 the reader with sample image metadata and one targeted word in the
 template. The archive controls additionally use the measured image,
@@ -2075,8 +2107,8 @@ run="$v/stack/caller/arm/validation/delta-run"
 sh "$audit/capture_rows/test.sh"
 python3.12 -OB "$audit/lifetime_archive.py" --stage capture --archive "$v"
 python3.12 -OB "$audit/lifetime_archive.py" --stage capture --archive "$v" --controls
-python3.12 -OB "$audit/capture_probe.py" --run "$run" --report "$v/probe.json" --independent --controls
-python3.12 -OB "$audit/capture_probe.py" --run "$run" --output new-probe.json
+bash "$audit/capture_probe.sh" --run "$run" --report "$v/probe.json" --independent --controls
+bash "$audit/capture_probe.sh" --run "$run" --output new-probe.json
 python3.12 -OB "$audit/projection_verify.py" --stage capture --archive "$v/stack" \
   --lean-bin "$LEAN_BIN" --output fresh-capture --jobs 4
 python3.12 -OB "$audit/lifetime_archive.py" --stage capture --archive "$v" --rebuilt fresh-capture --observed new-probe.json
@@ -2107,7 +2139,7 @@ to the unmodified run. Fault injection remains a separate model.
 
 ### Matching the generator
 
-The [reader](seed_image.py) takes 133 instructions in
+The [reader](measured_code/src/seed.mkt) takes 133 instructions in
 `[0x1000037a0, 0x1000039b4)` and six 64-bit constants starting at
 `0x10004a6d0` from the measured image. Addresses are unslid. Lean
 [reassembles the blocks](SeedImage.lean.in) and checks the literals,
@@ -2165,11 +2197,13 @@ uses a local Rust compiler with overflow checks enabled.
 audit=formal/native/reconciliation
 run="$v/capture/stack/caller/arm/validation/delta-run"
 sh "$audit/seed_words/test.sh"
+sh "$audit/measured_code/test.sh"
 python3.12 -OB "$audit/lifetime_archive.py" --stage seed --archive "$v"
 python3.12 -OB "$audit/lifetime_archive.py" --stage seed --archive "$v" --controls
-python3.12 -OB "$audit/seed_image.py" --run "$run" --controls
-python3.12 -OB "$audit/seed_probe.py" --run "$run" --report "$v/probe.json" --independent --controls
-python3.12 -OB "$audit/seed_probe.py" --run "$run" --output new-seed.json
+bash "$audit/capture_code.sh" --run "$run" --controls
+bash "$audit/seed_image.sh" --run "$run" --controls
+bash "$audit/seed_probe.sh" --run "$run" --report "$v/probe.json" --independent --controls
+bash "$audit/seed_probe.sh" --run "$run" --output new-seed.json
 python3.12 -OB "$audit/projection_verify.py" --stage seed --archive "$v/capture" \
   --lean-bin "$LEAN_BIN" --output fresh-seed --jobs 4
 python3.12 -OB "$audit/lifetime_archive.py" --stage seed --archive "$v" --rebuilt fresh-seed --observed new-seed.json
@@ -2195,7 +2229,9 @@ proof files.
 The [interpreter](seed_probe.rs) executes the extracted words in a
 separate model with synthetic starting bytes. The [Makoto reference](seed_words/src/model.mkt)
 independently computes expected bytes and states using ordinary remainders.
-The [host](seed_probe.py) loads the measured image and, for a fresh
+The [host](seed_probe.sh) checks the measured image digest and extracts
+the [generator and constants](seed_words/spans.json) from its immutable
+text segment using the native image reader. For a fresh
 `--output`, compiles only the local interpreter. Makoto then
 checks all 160 million receipt bytes, including six million padding
 bytes, one million post-receipt states, instruction visits and the
@@ -2361,9 +2397,9 @@ unwrap failure. Only `check_case` retries a refused suffix.
 
 | Reader | Extent | Single-bit changes rejected |
 | --- | --- | ---: |
-| [Timed caller](boundary_image.py) | 290 words including 113 pinned generator words | 9,280 |
-| [Storage](boundary_storage.py) | 497 helper words, 31 stub and resolver instructions, 5 offsets | 17,056 |
-| [Retry](boundary_retry.py) | 654 of 920 words with the entire function pinned | 20,928 |
+| [Timed caller](bounded_words/src/pattern.mkt) | 290 words including 113 pinned generator words | 9,280 |
+| [Storage](bounded_words/src/linked.mkt) | 497 helper words, 31 stub and resolver instructions, 5 offsets | 17,056 |
+| [Retry](bounded_words/retry.json) | 654 of 920 words with the entire function pinned | 20,928 |
 
 The timed reader checks the 768-byte frame, the 192-byte header copy,
 eight length resets, argument setup, panic edges and twelve-word
@@ -2402,11 +2438,15 @@ the new relink as data.
 audit=formal/native/reconciliation
 prior="$v/projection"
 base="$prior/seeded/capture/stack/caller/arm/validation"
+sh "$audit/projection_inputs/test.sh"
 sh "$audit/boundary_words/test.sh"
 sh "$audit/boundary_bindings/test.sh"
+sh "$audit/bounded_words/test.sh"
+bash "$audit/boundary_image.sh" --image "$v/observed/project" --run "$base/delta-run"
+bash "$audit/boundary_image.sh" --image "$v/observed/project" --controls
 python3.12 -OB "$audit/lifetime_archive.py" --stage boundary --archive "$v"
 python3.12 -OB "$audit/lifetime_archive.py" --stage boundary --archive "$v" --controls
-python3.12 -OB "$audit/boundary_probe.py" --run "$base/delta-run" --output fresh-observed
+bash "$audit/boundary_probe.sh" --run "$base/delta-run" --output fresh-observed
 python3.12 -OB "$audit/projection_verify.py" --stage boundary --archive "$prior" --image fresh-observed/project \
   --lean-bin "$LEAN_BIN" --output fresh-proof --jobs 4
 bash "$audit/lifetime_controls.sh" --stage boundary --archive "$v" \
@@ -2416,15 +2456,21 @@ python3.12 -OB "$audit/lifetime_archive.py" --stage boundary --archive "$v" \
 python3.12 -OB "$audit/carry_run.py" --variant delta --archive "$base" --tools "$TOOLS" --output native-replay.json
 ```
 
-The standalone `boundary_words/test.sh` reconstructs the 52 requests,
+The [native source preparer](projection_inputs/README.md) keeps the
+original checked Rust loop separate from the optimized variant. It
+also generates the eight reservation failures. The standalone
+`boundary_words/test.sh` reconstructs the 52 requests,
 the output bytes and the complete allocation report using the five
 build identities in the reservation fixture. To run only the fresh
 allocation probe on the pinned host, use
-`python3.12 -OB "$audit/boundary_probe.py" --run "$base/delta-run" --allocation`.
+`bash "$audit/boundary_probe.sh" --run "$base/delta-run" --allocation`.
 
-The standalone `boundary_bindings/test.sh` models the resolver and
-`_free` import. It checks 384 single-bit changes, eight metadata edits
-and the six altered allocation records. The archive command with
+The [bounded caller fixture](bounded_words/README.md) assembles the eight
+retry ranges, checks the four reservation routines and matches the
+caller, including its cold paths. The standalone `boundary_bindings/test.sh`
+models all five imports and their common resolver. It also checks 384
+single-bit changes and eight metadata edits for the resolver and `_free`
+in isolation, and the six altered allocation records. The archive command with
 `--controls` reads all five imports from the retained program, checks
 function fixups and submits the changed reports and filesystem entries
 to the same observation reader used by the boundary audit.
@@ -2568,7 +2614,7 @@ base="$prior/projection/seeded/capture/stack/caller/arm/validation"
 sh "$audit/refill_words/test.sh"
 python3.12 -OB "$audit/lifetime_archive.py" --stage refill --archive "$v"
 python3.12 -OB "$audit/lifetime_archive.py" --stage refill --archive "$v" --controls
-python3.12 -OB "$audit/boundary_probe.py" --run "$base/delta-run" --output fresh-observed
+bash "$audit/boundary_probe.sh" --run "$base/delta-run" --output fresh-observed
 bash "$audit/refill_image.sh" --image fresh-observed/project --controls
 bash "$audit/refill_probe.sh" --image fresh-observed/project \
   --output fresh-replay.json --controls
@@ -2738,7 +2784,7 @@ base="$prior/boundary/projection/seeded/capture/stack/caller/arm/validation"
 sh "$audit/refill_words/test.sh"
 python3.12 -OB "$audit/lifetime_archive.py" --stage push --archive "$v"
 python3.12 -OB "$audit/lifetime_archive.py" --stage push --archive "$v" --controls
-python3.12 -OB "$audit/boundary_probe.py" --run "$base/delta-run" --output fresh-observed
+bash "$audit/boundary_probe.sh" --run "$base/delta-run" --output fresh-observed
 bash "$audit/refill_probe.sh" --image fresh-observed/project \
   --output fresh-generator.json --controls
 bash "$audit/push_image.sh" --image fresh-observed/project --controls
@@ -2856,7 +2902,7 @@ original X8 destination and returns through the incoming X30.
 A refused batch leaves its committed ledger at the pre-destruction
 cut. The timed wrapper has no normal tuple result on that path.
 
-The [image reader](bridge_image.py) checks the 13 direct calls,
+The [image reader](bridge_image.sh) checks the 13 direct calls,
 19 direct jumps and conditional branches, one return and one trap.
 The reassembled fragments cover all 290 caller positions. Three
 positions overlap earlier fragments, at words 13, 21 and 22. The
@@ -2873,7 +2919,7 @@ calling the kernel. The other 339 calls reach the Makoto object.
 The [case generator](bridge_calls/src/model.mkt) predicts the complete
 input and output streams, including the returned ledger after each
 retry or split.
-The [launcher](bridge_probe.py) checks all 57 observer words,
+The [launcher](bridge_probe.sh) checks all 57 observer words,
 77 adapter words and 354 kernel words before executing a fresh
 build. It resolves each BL before masking
 its displacement for comparisons between links. Text addresses
@@ -2926,13 +2972,13 @@ base="$prior/refill/boundary/projection/seeded/capture/stack/caller/arm/validati
 sh "$audit/bridge_calls/test.sh"
 python3.12 -OB "$audit/lifetime_archive.py" --stage bridge --archive "$v"
 python3.12 -OB "$audit/lifetime_archive.py" --stage bridge --archive "$v" --controls
-python3.12 -OB "$audit/boundary_probe.py" --run "$base/delta-run" --output fresh-observed
+bash "$audit/boundary_probe.sh" --run "$base/delta-run" --output fresh-observed
 bash "$audit/refill_probe.sh" --image fresh-observed/project \
   --output fresh-generator.json --controls
 bash "$audit/push_probe.sh" --image fresh-observed/project \
   --output fresh-push.json --refill fresh-generator.json --controls
-python3.12 -OB "$audit/bridge_image.py" --image fresh-observed/project --controls
-python3.12 -OB "$audit/bridge_probe.py" --run "$base/delta-run" --output fresh-bridge.json --controls
+bash "$audit/bridge_image.sh" --image fresh-observed/project --controls
+bash "$audit/bridge_probe.sh" --run "$base/delta-run" --output fresh-bridge.json --controls
 python3.12 -OB "$audit/projection_verify.py" --stage bridge --archive "$prior" --image fresh-observed/project \
   --lean-bin "$LEAN_BIN" --output fresh-proof --jobs 4
 bash "$audit/lifetime_controls.sh" --stage bridge --archive "$v" \
@@ -3042,7 +3088,7 @@ destructor frame may be overwritten.
 
 ### Independent checks on the relink and observer
 
-[lifetime_image.py](lifetime_image.py) checks the executable bytes,
+[lifetime_image.sh](lifetime_image.sh) checks the executable bytes,
 `_free` stub, lazy pointer and binding. The
 [Makoto interpreter](lifetime_words/src/machine.mkt) runs the original
 words with a resolved slot and synthetic inputs.
@@ -3095,16 +3141,16 @@ prior="$v/bridge"
 base="$prior/push/refill/boundary/projection/seeded/capture/stack/caller/arm/validation"
 python3.12 -OB "$audit/lifetime_archive.py" --archive "$v"
 sh "$audit/lifetime_events/test.sh"
-python3.12 -OB "$audit/lifetime_probe.py" --archive "$v"
-python3.12 -OB "$audit/boundary_probe.py" --run "$base/delta-run" --output fresh-observed
+bash "$audit/lifetime_probe.sh" --archive "$v"
+bash "$audit/boundary_probe.sh" --run "$base/delta-run" --output fresh-observed
 bash "$audit/refill_probe.sh" --image fresh-observed/project \
   --output fresh-generator.json --controls
 bash "$audit/push_probe.sh" --image fresh-observed/project \
   --output fresh-push.json --refill fresh-generator.json --controls
-python3.12 -OB "$audit/bridge_image.py" --image fresh-observed/project --controls
-python3.12 -OB "$audit/bridge_probe.py" --run "$base/delta-run" --output fresh-bridge.json --controls
-python3.12 -OB "$audit/lifetime_image.py" --image fresh-observed/project --controls
-python3.12 -OB "$audit/lifetime_probe.py" --run "$base/delta-run" --output fresh-drops.json --controls
+bash "$audit/bridge_image.sh" --image fresh-observed/project --controls
+bash "$audit/bridge_probe.sh" --run "$base/delta-run" --output fresh-bridge.json --controls
+bash "$audit/lifetime_image.sh" --image fresh-observed/project --controls
+bash "$audit/lifetime_probe.sh" --run "$base/delta-run" --output fresh-drops.json --controls
 python3.12 -OB "$audit/projection_verify.py" --stage lifetime --archive "$prior" --image fresh-observed/project \
   --lean-bin "$LEAN_BIN" --output fresh-proof --jobs 4
 bash "$audit/lifetime_controls.sh" --archive "$v" \

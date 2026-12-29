@@ -1,8 +1,8 @@
 # SHA and Text stack guards
 
 The [guard host](../guard_package.py) observes the linked instructions
-between the canary save and reload. The independent [finalizer](../../sha_final.py)
-and [digest](../../sha_digest.py) interpreters check memory accesses,
+between the canary save and reload. The [linked interpreter](../../sha_wrappers/src/machine.mkt)
+checks finalizer and digest memory accesses,
 output bytes and the success result. Makoto checks the observed paths
 and generates the Lean propositions and report entries.
 

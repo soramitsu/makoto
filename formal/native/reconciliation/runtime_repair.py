@@ -18,7 +18,6 @@ from tempfile import TemporaryDirectory
 
 import operand_proofs as proof
 import runtime_repair_sites as sites
-import semantics_abi as abi
 import semantics_bits as bits
 import semantics_choices as choices
 import semantics_ir as ir
@@ -386,8 +385,11 @@ def references(modules):
 def imports(module):
     """Text of a driver and of the local modules it imports."""
     # Keep the issued names in the historical report. Inspect today's
-    # entry points for the corresponding retail, storage and RAM modes.
+    # entry points for the corresponding retail, storage, RAM and exception modes.
     current = {"integrated_retail": "integrated_runner",
+               "integrated_trials": "integrated_build",
+               "integrated_policy_trials": "integrated_build",
+               "semantics_abi": "semantics_ir",
                "closure_storage": "closure_execution",
                "concrete_ram": "concrete_replay"}
     seen,todo = {},[current.get(module, module)]
@@ -398,6 +400,8 @@ def imports(module):
             continue
         seen[k] = path.read_text()
         todo += re.findall(r"^\s*(?:import|from) (\w+)",seen[k],re.M)
+    if module=="integrated_policy_trials":
+        seen["joint_trials/Trap.c.in"] = (HERE/"joint_trials/Trap.c.in").read_text()
     return seen
 
 
@@ -434,7 +438,11 @@ def dependencies(mods,tags):
     # These drivers read the generated listing or tables derived from it, and no runtime file.
     static = {}
     for k in ("semantics_flow","semantics_pending","semantics_decode","semantics_link","semantics_reached"):
-        text = (HERE/(k+".py")).read_text()
+        module = "semantics_link" if k in ("semantics_flow","semantics_reached") else k
+        text = (HERE/(module+".py")).read_text()
+        if module=="semantics_link":
+            text += (HERE/"semantics_records/src/main.mkt").read_text()
+            text += (HERE/"semantics_records/cases.json").read_text()
         check(not re.search(r"sail\.c|SOURCES|RUNTIME|build\.link\(|usr/bin/clang|ir\.MODULES\.items",text),
               "static driver reads the runtime "+k)
         static[k] = "generated listing or flow table only"
@@ -487,8 +495,8 @@ def native(root,a,model,variant,original,candidate,proposal,obj,harness,expected
     driver = read(HERE/"semantics_bits.c",1<<20)
     check(output(link(root/"bits0",gmp,driver,obj,original))==bits.OUTPUT[0],"original bit cases")
     check(output(link(root/"bits1",gmp,driver,obj,candidate))==bits.OUTPUT[1],"candidate bit cases")
-    source = abi.driver(model,a.semantics)
-    check(output(link(root/"tags",gmp,source,obj,candidate))==abi.OUTPUT,"exception round trip")
+    source = ir.abi_driver(model,a.semantics)
+    check(output(link(root/"tags",gmp,source,obj,candidate))==ir.ABI_OUTPUT,"exception round trip")
     subprocess.run(["/usr/bin/clang","-I",gmp/"include","-O0","-DHAVE_SETCONFIG","-w","-S","-emit-llvm",
                     "trial.c","-o","trial.ll"],cwd=root/"tags",check=True)
     result["tags.ll"] = (root/"tags/trial.ll").read_bytes()

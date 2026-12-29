@@ -1,0 +1,280 @@
+// Verify the common linked execution cases of both Arm joint builds.
+// Keep emitted requests, independently predicted answers and observation
+// bytes separate. A policy build also checks all constraint choices.
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::entry;
+use std::byte_pool::locate;
+use std::byte_pool::size;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::concat;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::json::count;
+use std::json::item;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_members::add;
+use std::json_members::object;
+use std::json_object::index;
+use std::json_object::get;
+use std::json_order::sorted_ascii;
+use std::source_text::unique_section;
+use std::source_text::replace_unique;
+
+fn data(i: usize) -> Option<Vec<u8>> uses alloc,env,fs {
+    read_argument(i,67108864)
+}
+
+fn json(i: usize) -> Option<Vec<u8>> uses alloc,env,fs {
+    let bytes = data(i)?;
+    std::json_object::checked(&bytes)
+}
+
+fn packet(coverage: &[u8], expected: &[u8], driver: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[");
+    put(&mut out,&coverage);
+    put(&mut out,b",");
+    number(&mut out,expected.len() as u64);
+    put(&mut out,b"]\n");
+    put(&mut out,&expected);
+    put(&mut out,&driver);
+    finish(out)
+}
+
+fn enumeration(doc: &[u8], pos: usize, prefix: &[u8], names: &mut Pool) -> Option<Vec<u8>> uses alloc {
+    let offsets = array_offsets(&doc,pos)?;
+    let mut out = writer();
+    for i in 0usize..offsets.len() {
+        if i >= offsets.len() { return None; }
+        let key = string(&doc,offsets[i])?;
+        let token = std::byte_fields::identifier(&key,0)?;
+        if token.start != 0 || token.end != key.len() || !std::bytes::starts_with(&key,&prefix) { return None; }
+        let id = intern(&mut names,&key)?;
+        if id != i { return None; }
+        let escaped = std::source_text::replace_all(&key,b"z",b"zz")?;
+        if i > 0 { put(&mut out,b", "); }
+        put(&mut out,b"z");
+        put(&mut out,&escaped);
+    }
+    finish(out)
+}
+
+fn policy(doc: &[u8], template: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut keys = pool();
+    let mut choices = pool();
+    let names = enumeration(&doc,item(&doc,0,0),b"Unpredictable_",&mut keys)?;
+    let replies = enumeration(&doc,item(&doc,0,1),b"Constraint_",&mut choices)?;
+    let rules = index(&doc,item(&doc,0,2))?;
+    if count(&doc,0)? != 3 || size(&keys) != 79 || size(&choices) != 29 ||
+       rules.keys.len() != 9 { return None; }
+    let fallback = locate(&choices,b"Constraint_NONE")?;
+    let mut matched = 0usize;
+    let mut expected = writer();
+    for i in 0usize..79 {
+        let key = entry(&keys,i)?;
+        let slot = match get(&rules,&key) {
+            Some(pos) => {
+                let reply = string(&doc,pos)?;
+                if matched >= 9 { return None; }
+                matched += 1;
+                locate(&choices,&reply)?
+            },
+            None => fallback,
+        };
+        if slot >= 29 { return None; }
+        let byte = [slot as u8];
+        put(&mut expected,&byte);
+    }
+    if matched != 9 { return None; }
+    let bytes = finish(expected)?;
+    let driver = std::template::render_three(&template,&names,&replies,b"79")?;
+    packet(b"{\"keys\":79,\"changed\":9}",&bytes,&driver)
+}
+
+fn exception_driver(model: &[u8], driver: &[u8], handler: &[u8], branch: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let tags = std::source_text::section(&model,b"\nenum kind_zexception {",b"\nstatic void CREATE(zexception)")?;
+    let order = b"Kind_zError_See, Kind_zError_Undefined, Kind_zError_Unpredictable";
+    if std::bytes::find(&tags,&order,0) == tags.len() { return None; }
+    let original = unique_section(&driver,b"/* The concrete User-mode",b"int main(void)")?;
+    let new = concat(&tags,&handler)?;
+    let main = replace_unique(&driver,&original,&new)?;
+    let denied = unique_section(&main,b"        if (deny) {",b"        if (apply(which")?;
+    replace_unique(&main,&denied,&branch)
+}
+
+// A successful clamped trial returns 21 little-endian words. Each denied
+// case has one tag in the first build and three Undefined tags in the
+// second. Recompute byte positions as well as the three route counts.
+fn exceptions(details: &[u8], expected: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let sites = array_offsets(&details,0)?;
+    let mut out = writer();
+    let mut start = 0usize;
+    let mut offset = 0usize;
+    let mut pc = 0usize;
+    let mut denied = 0usize;
+    if sites.len() != 78156 { return None; }
+    for i in 0usize..sites.len() {
+        if i >= sites.len() || offset >= expected.len() || start > offset { return None; }
+        let row = sites[i];
+        if count(&details,row)? != 4 || unsigned(&details,item(&details,row,0))? != offset as u64 { return None; }
+        let route = string(&details,item(&details,row,3))?;
+        if equal(&route,b"blocked") {
+            if expected[offset] != 1 || denied >= 28 { return None; }
+            put(&mut out,&expected[start..offset]);
+            let tags = [6u8,6u8,6u8];
+            put(&mut out,&tags);
+            denied += 1;
+            offset += 1;
+            start = offset;
+        } else {
+            if equal(&route,b"pc") {
+                if pc >= 448 { return None; }
+                pc += 1;
+            } else if !equal(&route,b"normal") { return None; }
+            if expected.len()-offset < 168 { return None; }
+            offset += 168;
+        }
+    }
+    if pc != 448 || denied != 28 || offset != expected.len() || start > offset { return None; }
+    put(&mut out,&expected[start..offset]);
+    finish(out)
+}
+
+fn a32(second: bool, counts: &[u8], driver: &[u8], answers: &[u8]) -> Option<Vec<u8>> uses alloc,env,fs {
+    let exact = sorted_ascii(&counts)?;
+    if !equal(&exact,b"{\"blocked\":28,\"normal\":77680,\"pc\":448}") { return None; }
+    if !second { return packet(&counts,&answers,&driver); }
+    let details = json(6)?;
+    let revised = exceptions(&details,&answers)?;
+    let model = read_argument(7,536870912)?;
+    let trap = data(8)?;
+    let branch = data(9)?;
+    let observer = exception_driver(&model,&driver,&trap,&branch)?;
+    packet(b"{\"normal\":77680,\"pc\":448,\"user\":28,\"systemHelper\":28,\"hypHelper\":28}",&revised,&observer)
+}
+
+fn counts(mode: &[u8], metadata: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let disabled = unsigned(&metadata,item(&metadata,0,0))?;
+    let pos = item(&metadata,0,1);
+    if count(&metadata,0)? != 2 { return None; }
+    let mut enabled = 0u64;
+    if equal(&mode,b"count") {
+        let parts = std::json_value::member_offsets(&metadata,pos)?;
+        for i in 0usize..parts.len() {
+            if i >= parts.len() { return None; }
+            let length = unsigned(&metadata,parts[i].value)?;
+            if enabled > 89600 || length > 89600-enabled { return None; }
+            enabled += length;
+        }
+        if disabled != 64 || enabled != 89600 { return None; }
+    } else {
+        enabled = unsigned(&metadata,pos)?;
+        if equal(&mode,b"vector") {
+            if enabled != 27540 { return None; }
+        } else if equal(&mode,b"predicate") {
+            if enabled != 7440 { return None; }
+        } else if equal(&mode,b"remaining") {
+            if enabled != 4800 { return None; }
+        } else { return None; }
+    }
+    let mut out = writer();
+    put(&mut out,b"{\"enabled\":");
+    number(&mut out,enabled);
+    put(&mut out,b",\"disabled\":");
+    number(&mut out,disabled);
+    put(&mut out,b"}");
+    finish(out)
+}
+
+fn suite(mode: &[u8]) -> Option<Vec<u8>> uses alloc,env,fs {
+    let metadata = json(2)?;
+    let driver = data(3)?;
+    if equal(&mode,b"policy") { return policy(&metadata,&driver); }
+    let answers = data(4)?;
+    if equal(&mode,b"lp64") { return packet(&metadata,&answers,&driver); }
+    let recorded = data(5)?;
+    if !equal(&recorded,&driver) { return None; }
+    if equal(&mode,b"a32") || equal(&mode,b"exception") {
+        return a32(equal(&mode,b"exception"),&metadata,&driver,&answers);
+    }
+    if equal(&mode,b"search") {
+        return packet(b"{\"enabled\":5120,\"disabled\":1}",&answers,&driver);
+    }
+    let coverage = counts(&mode,&metadata)?;
+    if equal(&mode,b"count") {
+        let observed = data(7)?;
+        if !equal(&observed,&answers) { return None; }
+    }
+    let traps = data(6)?;
+    let expected = concat(&traps,&answers)?;
+    packet(&coverage,&expected,&driver)
+}
+
+fn record(ran: bool) -> Option<Vec<u8>> uses alloc,env,fs {
+    let binary = path_argument(2)?;
+    if binary.len() != 64 || !std::hex::is_lowercase(&binary) { return None; }
+    let driver = data(3)?;
+    let requests = data(4)?;
+    let expected = data(5)?;
+    let coverage = json(6)?;
+    if ran {
+        let observed = data(7)?;
+        let stderr = data(8)?;
+        if !equal(&expected,&observed) || stderr.len() > 0 { return None; }
+    }
+    let input = std::sha256::hex(&requests);
+    let output = std::sha256::hex(&expected);
+    let source = std::sha256::hex(&driver);
+    let mut bytes = writer();
+    number(&mut bytes,expected.len() as u64);
+    let length = finish(bytes)?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"driver",&source,true)?;
+    add(&mut fields,b"input",&input,true)?;
+    add(&mut fields,b"output",&output,true)?;
+    add(&mut fields,b"binary",&binary,true)?;
+    add(&mut fields,b"coverage",&coverage,false)?;
+    add(&mut fields,b"bytes",&length,false)?;
+    object(&fields)
+}
+
+fn seal(second: bool) -> Option<Vec<u8>> uses alloc,env,fs {
+    let parents = json(2)?;
+    let trials = json(3)?;
+    let names = std::json_members::sorted_keys(&trials)?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"trials",&trials,false)?;
+    let base = object(&fields)?;
+    let doc = if second {
+        if !equal(&names,b"[\"a32\",\"count\",\"lp64\",\"policy\",\"predicate\",\"remaining\",\"search\",\"vector\"]") { return None; }
+        std::json_members::select_fields(&parents,0,b"[\"build\",\"previous\"]")?
+    } else {
+        if !equal(&names,b"[\"a32\",\"count\",\"lp64\",\"predicate\",\"remaining\",\"search\",\"vector\"]") { return None; }
+        std::json_members::select_fields(&parents,0,b"[\"build\",\"model\",\"object\",\"runtime\"]")?
+    };
+    let merged = std::json_members::overlay(&doc,&base)?;
+    let sorted = sorted_ascii(&merged)?;
+    concat(&sorted,b"\n")
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"run") || equal(&mode,b"replay") { return record(equal(&mode,b"run")); }
+    if equal(&mode,b"seal") || equal(&mode,b"seal-policy") { return seal(equal(&mode,b"seal-policy")); }
+    suite(&mode)
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(raw) => { print_bytes(&raw); 0 },
+        None => { eprint_bytes(b"invalid joint trial observation\n"); 1 },
+    }
+}

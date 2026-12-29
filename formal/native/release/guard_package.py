@@ -215,8 +215,8 @@ def unit_guards(image, core, out):
 
 def frame_guards(image, core, out):
     """Replay closed frame caller traces and the altered Header result slot."""
-    from release.checksum_domains import HELPER
-    from release.frame_seal_progress import GuardedCaller, GuardOverlap
+    from core_binding import CRC_HELPER as HELPER
+    from core_binding import closed_inputs
 
     out = Path(out).resolve()
     out.mkdir(parents=True, exist_ok=True)
@@ -224,6 +224,7 @@ def frame_guards(image, core, out):
     ids = {pc: core["fns"][i]["name"]["name"] for i, (pc, _) in entries.items()
            if core["fns"][i]["name"]["module"] == "frame"}
     ids[image.address(HELPER)] = "crc"
+    inputs = closed_inputs(image, core)
     imports, probes = linkage(image)
     terminal, = [pc for pc, symbol in imports.items() if symbol == "___stack_chk_fail"]
     cookie, = [pc for pc, symbol in image.bind_names.items() if symbol == ("___stack_chk_guard", 1, 0)]
@@ -247,13 +248,12 @@ def frame_guards(image, core, out):
                     and code == [0x52800000, 0xd65f03c0], "unrecognized unguarded frame fixture")
             continue
         site["allocation"] = max(depths)
-        test = GuardedCaller(image, ids, site)
+        request = dict(fid=fid, site=site)
+        trace = json.loads(run_checker("frame_closed", ["guard"], [*inputs, encoded(request)]))
         symbol = site["symbol"]
         require(image.symbol(symbol) == (start, raw), "frame caller bytes disagree with linked symbol")
-        source.append(test.check(symbol) + "\n")
-        data = dict(fid=fid, name="frame::" + ids[start], site=site, saved=test.saved_guard,
-                    seen=sorted(k for sym, k in test.seen if sym == symbol),
-                    footprints=test.footprints, calls=test.callsites)
+        source.append(trace.pop("unit") + "\n")
+        data = dict(name="frame::" + ids[start], **request, **trace)
         text, row, control = json.loads(run_checker("release/guard_units", ["frame"], [encoded(data), raw],
                                                     trailing=templates))
         source.append(text)
@@ -264,23 +264,10 @@ def frame_guards(image, core, out):
             offset = mutation["pc"] - start
             require(0 <= offset <= len(raw)-4 and struct.unpack_from("<I", raw, offset)[0] == mutation["original"],
                     "frame control instruction changed")
-            changed = bytearray(raw)
-            struct.pack_into("<I", changed, offset, mutation["mutated"])
-
-            class Changed:
-                def symbol(self, name):
-                    return (start, bytes(changed)) if name == symbol else image.symbol(name)
-
-                def __getattr__(self, name):
-                    return getattr(image, name)
-
-            try:
-                GuardedCaller(Changed(), ids, site).check(symbol)
-            except GuardOverlap as err:
-                require("callee inspect_header" in str(err), "wrong frame control rejection")
-                mutation["reason"] = str(err)
-            else:
-                raise ValueError("overlapping Header result slot survived")
+            request["mutation"] = mutation
+            rejection = run_checker("frame_closed", ["guard"], [*inputs, encoded(request)]).decode()
+            require("callee inspect_header" in rejection, "wrong frame control rejection")
+            mutation["reason"] = rejection
     require(len(rows) == 5 + int("inspect_header_bounded" in ids.values()) and tail is not None,
             "missing frame canary evidence")
     digest = compile_guard(out, "FrameGuardEffects", "".join(source) + tail, [out])
@@ -293,8 +280,7 @@ def frame_guards(image, core, out):
 
 def sha_fixture_guards(image, core, out):
     """Trace the closed SHA callers and replay the private store and call proofs."""
-    from sha_final import GuardOverlap
-    from sha_test_entries import GuardedFixture
+    from macho import observe_fixture
 
     out = Path(out).resolve()
     out.mkdir(parents=True, exist_ok=True)
@@ -326,12 +312,8 @@ def sha_fixture_guards(image, core, out):
             require(names[start] == "sha512::update_prefix_respects_extent_and_preserves_state_on_refusal"
                     and code == [0x52800000, 0xd65f03c0], "unrecognized unguarded SHA fixture")
             continue
-        test = GuardedFixture(image, imports, names, site, depth)
-        test.run(start, raw)
-        require(test.saved and test.checked and test.reg[0] == 0, "incomplete guarded execution")
-        data = dict(fid=fid, name=names[start], frame=depth, site=site, seen=sorted(test.seen),
-                    dynamic=test.dynamic_stores, stores=[[pc, sorted(t)] for pc, t in sorted(test.observed.items())],
-                    calls=[[pc, target, names[target], sorted(t)] for (pc, target), t in sorted(test.sites.items())])
+        trace = json.loads(observe_fixture(image, core, "guard", fid, start, raw, imports, site=site, depth=depth))
+        data = dict(fid=fid, name=names[start], frame=depth, site=site, **trace)
         text, row, control = json.loads(run_checker("release/guard_units", ["sha"], [encoded(data), raw],
                                                     trailing=templates))
         source.append(text)
@@ -344,13 +326,9 @@ def sha_fixture_guards(image, core, out):
                     "SHA fixture control instruction changed")
             changed = bytearray(raw)
             struct.pack_into("<I", changed, offset, mutation["mutated"])
-            try:
-                GuardedFixture(image, imports, names, site, depth).run(start, bytes(changed))
-            except GuardOverlap as err:
-                require("X8 indirect result" in str(err), "wrong mutation rejection")
-                mutation["error"] = str(err)
-            else:
-                raise ValueError("shifted SHA-224 output survived the guard checks")
+            mutation["error"] = observe_fixture(image, core, "overlap", fid, start, changed, imports,
+                                                site=site, depth=depth).decode()
+            require("X8 indirect result" in mutation["error"], "wrong mutation rejection")
     require(len(rows) == 6 and tail is not None, "missing SHA/schema proof")
     path = out / "ShaFixtureGuards.lean"
     path.write_text("".join(source) + tail)
@@ -433,8 +411,7 @@ def text_guards(image, core, out):
 
 def write_windows(image, core, out, finalizer):
     """Observe the linked stores and replay the generated private and output range proofs."""
-    from sha_final import GuardOverlap, guarded_case
-    from sha_digest import guarded_digest
+    from macho import observe_digest, observe_final
 
     out = Path(out).resolve()
     out.mkdir(parents=True, exist_ok=True)
@@ -459,35 +436,20 @@ def write_windows(image, core, out, finalizer):
     entries, controls = [], []
     for full in routines:
         fid, start, raw = names[full]
-        fn = core["fns"][fid]
         wide = full.startswith("sha512::")
         width = 128 if wide else 64
         family = "sha512" if wide else "sha2"
         compressor = names[family + "::compress"][1]
-        finish = names[family + "::finalize"][1]
         code = words(raw)
         depths, _ = annotate(start, code, set(image.starts), imports, probes)
         depth = max(depths)
         site = guard_site(image, start, code, depths, terminal, cookie)
         require(site is not None, "missing SHA guard")
-        cases, seen = [], set()
-        for tag in range(4 if wide else 1):
-            if finalizer:
-                events, failed = set(), set()
-                for good in (True, False) if wide else (True,):
-                    for residue in range(width):
-                        path = guarded_case(image, imports, site, raw, compressor, width, tag, residue, good,
-                                            events if good else failed)
-                        seen.update(path)
-                cases.append(dict(tag=tag, events=sorted(events | failed), failed=sorted(failed)))
-            else:
-                for good in (True, False) if wide else (True,):
-                    events = set()
-                    for empty in (False, True):
-                        for above in (False, True) if full == "sha2::digest224" else (False,):
-                            mask, capacity = guarded_digest(image, imports, site, raw, core, fn, compressor, finish,
-                                                            depth, tag, empty, good, above, events)
-                    cases.append(dict(tag=tag, good=good, events=sorted(events), mask=mask, capacity=capacity))
+        if finalizer:
+            observed = json.loads(observe_final(image, "guard", (start, raw), compressor, width, imports, site))
+        else:
+            observed = json.loads(observe_digest(image, core, "guard", fid, start, raw, imports, site, depth))
+        cases, seen = observed["cases"], observed["seen"]
         data = dict(name=full, depth=depth, site=site, fid=fid, cases=cases, seen=sorted(seen),
                     zeros=[p for p, symbol in imports.items() if symbol == "_bzero"])
         text, entry, control = json.loads(run_checker("release/guard_windows", [mode], [encoded(data), raw],
@@ -500,17 +462,13 @@ def write_windows(image, core, out, finalizer):
                     "SHA control instruction changed")
             altered = bytearray(raw)
             struct.pack_into("<I", altered, offset, control["changed"])
-            try:
-                if finalizer:
-                    guarded_case(image, imports, site, altered, compressor, width, 0, width-9, True, set())
-                else:
-                    guarded_digest(image, imports, site, altered, core, fn, compressor, finish,
-                                   depth, 0, True, True, False, set())
-            except GuardOverlap as err:
-                control["reason"] = str(err)
-                controls.append(control)
+            if finalizer:
+                control["reason"] = observe_final(image, "overlap", (start, altered), compressor, width,
+                                                  imports, site).decode()
             else:
-                raise ValueError("altered SHA write escaped the guard check")
+                control["reason"] = observe_digest(image, core, "overlap", fid, start, altered,
+                                                   imports, site, depth).decode()
+            controls.append(control)
         if not finalizer:
             entry["mutation"] = control
     require(len(controls) == 1, "missing SHA write control")

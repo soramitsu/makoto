@@ -8,9 +8,11 @@ import execution_writes
 import inner_lengths
 import inner_predicates as pred
 import inner_returns as exits
-import inner_stream as stream
+import execution_writes_paths as paths
+import execution_dimensions as dims
 import operand_proofs as proof
-from inner_stream import abi,check,dims,paths,ep
+from execution_dimensions import abi,check
+from execution_writes_paths import ep
 
 REPORT = "d407e4c85ccaf746dbf528e2b0b488163dc54c75c27625b4ecaf354e064bf201"
 END = "src/builtins.sail:52.4-52.33"
@@ -62,7 +64,7 @@ def compatible(ctx,v,y,n,m):
 
 
 def inputs(args):
-    rs,info,files,model,spans = stream.corpus(args)
+    rs,info,files,model,spans = paths.decoder_corpus(args)
     special(files,model,spans)
     enums = dict(info["enums"])
     text = model.decode()
@@ -75,23 +77,23 @@ def inputs(args):
     return rs,tags,ls,json.loads(ret["throws.json"])
 
 
-def align_events(k,s,q):
-    source = stream.observe_source(k,s.text)
+def align_events(k,decoder,q,*,changed=False):
+    source = decoder.observed
     events = []
-    for ((kind,v),path,n),(e,w,dead) in zip(source,exits.live(k,s.text),strict=True):
+    for ((kind,v),path,n),(e,w,dead) in zip(source,exits.live(k,source),strict=True):
         check((kind,v)==(e,w),"other source event")
         if dead:
             continue
-        if k==stream.INSERT and n==source[-1][2]:
+        if k==exits.INSERT and n==source[-1][2]:
             check([z for z,_,p in path[-2:] if not p]==[("esize","128"),("esize","256")],
                   "erased fallback cases")
             path = path[:-2]
         events.append(((kind,v),path,n))
-    return list(zip(events,stream.observe_c(q),strict=True))
+    generated = paths.observed_c(q,None if changed else decoder.generated)
+    return list(zip(events,generated,strict=True))
 
 
-def make(k,s,q,ctx,multi,assertions,unreachable,throws,stats):
-    pairs = align_events(k,s,q)
+def make(k,pairs,s,q,ctx,multi,assertions,unreachable,throws,stats):
     checks,events,records,erased = [],[],[],[]
     calls = 0
     errors = iter(throws)
@@ -131,7 +133,7 @@ def make(k,s,q,ctx,multi,assertions,unreachable,throws,stats):
                 check(value==("num",0) and v=="false" and multi,"other selector fallback")
                 continue
             action = ("require",value,span)
-        elif kind in stream.KINDS:
+        elif kind in exits.KINDS:
             tag,arg,span,_ = next(errors)
             check((tag,arg)==(kind,v) and arg==y,"changed payload")
             action = ("error",kind,arg,span)
@@ -162,14 +164,16 @@ def run(rs,tags,ls,throws):
     check(len(checks)==75 and len(defaults)==58,"selector assertions")
     result,stats = {},Counter()
     offset = 0
-    for k,(src,code,fields) in rs.items():
-        s = ep.Sail(stream.adapt_source(src))
+    for k,decoder in rs.items():
+        fields = decoder.fields
+        s = ep.Sail(decoder.source)
         s.paths = paths.source_paths(s.text)
-        q = pred.Flow(stream.adapt_c(k,code),{k:v[1] for k,v in fields.items()}|s.widths)
+        q = pred.Flow(decoder.target,{n:v[1] for n,v in fields.items()}|s.widths)
         pred.configure(s,q)
         ctx = pred.Context(s,q,fields,tags)
         try:
-            result[k] = make(k,s,q,ctx,selection.get(k),checks,defaults,throws[k],stats)
+            pairs = align_events(k,decoder,q)
+            result[k] = make(k,pairs,s,q,ctx,selection.get(k),checks,defaults,throws[k],stats)
         except Exception as error:
             raise ValueError(k) from error
         if k in selection:
@@ -198,9 +202,8 @@ def tables(result,stats):
 
 
 def mutations(rs):
-    k = next(k for k,(s,c,_) in rs.items() if 'throw(Error_See("' in s and
-             "if (have_exception)" in c and "zError_See(&" in c)
-    code = rs[k][1]
+    code = next(d.code for d in rs.values() if 'throw(Error_See("' in d.body and
+                "if (have_exception)" in d.code and "zError_See(&" in d.code)
     def reject(op,what):
         try:
             op()
@@ -219,10 +222,11 @@ def mutations(rs):
         check(old in code,"no such transfer")
         cases.append(reject(lambda:matching(code.replace(old,new,1)),old))
     def branch(other):
-        src,c,fields = rs["zdecode_ABS_Z_P_Z__"]
-        s,q = paths.base(src,c.replace("zHaveSME(UNIT)",other),fields)
-        q = pred.Flow(c.replace("zHaveSME(UNIT)",other),q.widths)
-        e1,e2 = align_events("zdecode_ABS_Z_P_Z__",s,q)[0]
+        decoder = rs["zdecode_ABS_Z_P_Z__"]
+        c = decoder.code.replace("zHaveSME(UNIT)",other)
+        s,q = paths.base(decoder.body,c,decoder.fields)
+        q = pred.Flow(c,q.widths)
+        e1,e2 = align_events("zdecode_ABS_Z_P_Z__",decoder,q,changed=True)[0]
         pred.path(s,q,e1[1],e2[1])
     branch("zHaveSME(UNIT)")
     cases.append(reject(lambda:branch("zHaveSVE(UNIT)"),"feature operand"))

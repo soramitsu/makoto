@@ -24,7 +24,7 @@ from tempfile import TemporaryDirectory
 import semantics_bodies as bodies
 import semantics_flags_image as image
 import semantics_image
-import semantics_reached as reached
+import semantics_link as link
 from operand_proofs import HERE, check, digest, read, serialized
 
 IMAGE = "SemanticsFlagImage"
@@ -675,7 +675,6 @@ def conform(lean, small, fields, a):
 
 def sources(a):
     """The modules below ROOTS."""
-    link = reached.abi.link
     (parents, _, _, _), added, _, _ = link.inputs(a.semantics, a.integrated)
     old, _, _, _ = link.decode.inputs(a.packet, a.arm, a.integrated)
     every = old | parents | added | {"SemanticsPending": module("SemanticsPending")}
@@ -690,10 +689,10 @@ def sources(a):
 
 def rebuild(a, chosen, work, lean):
     """Check these modules again and compare the recorded transcripts."""
-    logs = json.loads(read(a.semantics/"reached/report.json", 4 << 20, reached.REPORT))["logs"]
+    logs = json.loads(read(a.semantics/"reached/report.json", 4 << 20, link.REACHED_REPORT))["logs"]
     # leanchecker starts lean by name.
     os.environ["PATH"] = str(lean)+os.pathsep+os.environ.get("PATH", "")
-    got = reached.abi.link.audit.replay(chosen, work, lean, a.jobs)
+    got = link.audit.replay(chosen, work, lean, a.jobs)
     check(got == {n: logs[n] for n in chosen}, "changed proof transcript")
     print("Rechecked", len(got), "parent modules.", flush=True)
 
@@ -732,14 +731,18 @@ def audit(logs):
     return count
 
 
-def report(source, facts, logs, native_result):
+def report(source, facts, logs, native_result, recorded=None):
+    drivers = {n: digest(read(HERE/n, 1 << 20)) for n in ("semantics_flags.py", "semantics_flags_image.py")}
+    if recorded is not None:
+        # Compare old reports only after authenticating both active readers.
+        drivers = json.loads(link.ir.record("flags", drivers, recorded, args=(link.ir.PLAN,)))
     check(states(inputs().splitlines()).items() <= native_result.items(), "changed test states")
     return serialized(facts | {
-        "parent": reached.REPORT,
+        "parent": link.REACHED_REPORT,
         "modules": {n: digest((source if n == IMAGE else module(n)).encode()) for n in NEW},
         "logs": logs, "claims": audit(logs), "native": native_result,
         "controls": [len(MALFORMED), len(MUTATIONS), len(IMAGES)],
-        "drivers": {n: digest(read(HERE/n, 1 << 20)) for n in ("semantics_flags.py", "semantics_flags_image.py")}})
+        "drivers": drivers})
 
 
 def main():
@@ -778,7 +781,7 @@ def main():
     if a.archive:
         raw = read(a.archive/"report.json", 1 << 20)
         value = json.loads(raw)
-        check(report(source, facts, value["logs"], value["native"]) == raw, "changed report")
+        check(report(source, facts, value["logs"], value["native"], value["drivers"]) == raw, "changed report")
         check(read(a.archive/(IMAGE+".lean"), 1 << 20) == source.encode(), "changed image")
         check({x.name for x in a.archive.iterdir()} == {IMAGE+".lean", "report.json", "bodies"} and
               {x.name for x in (a.archive/"bodies").iterdir()} == set(BODIES), "archive inventory")

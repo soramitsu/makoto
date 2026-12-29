@@ -68,7 +68,7 @@ def fresh(archive, sail, snapshot):
                      "MemoryCallsOffsets": offset_programs,
                      "MemoryCallsControls": controls}
     meta = {
-        "z3": ms.z.get_version_string(), "instrs64_sha256": ms.sc.isa_sail.SHA256,
+        "z3": ms.z.get_version_string(), "instrs64_sha256": ms.sc.SAIL_SHA256,
         "v8_base_sha256": ms.sc.BASE, "armv9_c_sha256": ms.sc.hidden_dispatch.hidden.vector_sail.MODEL,
         "snapshot_sha256": ms.sc.hidden_dispatch.hidden.vector_sail.SNAPSHOT,
         "observations_sha256": prior.OBSERVATIONS, "memory_sites": 323,

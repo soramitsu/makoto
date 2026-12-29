@@ -37,12 +37,12 @@ EOF
 grep -q '^#file __std_net$' "$tmp/input"
 "$driver" build-locked "$tmp" "$tmp/pin" > "$tmp/normal.c"
 "$checked" < "$tmp/input" > "$tmp/checked.c"
-[ "$(grep -c '^m_bool admitted=1;' "$tmp/checked.c")" = 6 ]
+[ "$(grep -c '^m_bool admitted=1;' "$tmp/checked.c")" = 13 ]
 for mode in normal checked; do
     "${CC:-cc}" -std=c11 -Werror=return-type "$tmp/$mode.c" -o "$tmp/program"
     "$tmp/program"
 done
-"${CC:-cc}" -std=c11 -Werror=return-type -DMAKOTO_TEST "$tmp/checked.c" -o "$tmp/test"
+"${CC:-cc}" -std=c11 -Werror=return-type -DMAKOTO_TEST -DMAKOTO_REQUIRE_ALL_EXAMPLES "$tmp/checked.c" -o "$tmp/test"
 "$tmp/test"
 for edit in 's/^fn attempt() -> i64 uses net/fn attempt() -> i64/' \
     's/^fn main() uses net/fn main()/' \
@@ -59,4 +59,4 @@ sed '/^net = true$/d' "$tmp/Kamotsu.toml" > "$tmp/revised"
 mv "$tmp/revised" "$tmp/Kamotsu.toml"
 if "$driver" locked "$tmp" "$tmp/pin" > "$tmp/no-cap" 2>&1; then exit 1; fi
 if "$driver" freeze "$tmp" "$tmp/missing" > "$tmp/no-cap" 2>&1; then exit 1; fi
-echo 'Standard TCP client passed locked builds, six examples, five invalid clients and two capability controls.'
+echo 'Standard TCP client passed locked builds, 13 examples, five invalid clients and two capability controls.'

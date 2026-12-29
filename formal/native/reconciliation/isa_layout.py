@@ -204,11 +204,6 @@ class Reader:
         from pathlib import Path
         import struct
         from tempfile import TemporaryDirectory
-        if __package__:
-            from . import isa_sail as sail
-        else:
-            import isa_sail as sail
-
         rt = isa_runtime
         if command == "layout":
             return OUTER_SP, OUTER_SP - ADAPTER_SP + 608, ROWS - args[0] * args[1]
@@ -221,16 +216,18 @@ class Reader:
             with TemporaryDirectory() as folder:
                 path = Path(folder) / "instrs64.sail"
                 path.write_text(args[0])
-                return sail.audit(path, {})
+                return rt.cross.compare_sail(path, {})
         if command == "extract":
-            return sail.extract(args[:-1], args[-1])
+            return rt.cross.sail_query("extract", dict(clause=args[:-1], word=args[-1],
+                                                       spellings=rt.cross.spellings()))
         raw = struct.pack("<I", int(args[0], 16))
         if command == "inventory":
             report = dict(image_sha256="test", batch=dict(accesses=args[1]), caller=dict(accesses=[]))
             return check_operands(report, "test", {"batch": raw})
         op, = rt.cross.decode(raw, 0x1000)
         if command == "ext":
-            return sail.ext(op, dict(zip(("Q", "imm4", "Rd", "Rn", "Rm"), args[1:], strict=True)))
+            parts = dict(zip(("Q", "imm4", "Rd", "Rn", "Rm"), args[1:], strict=True))
+            return rt.cross.compare_ext(op, parts)
         if command == "load":
             state = rt.mem.State(dict(x0=rt.STACK + args[1], sp=rt.STACK), {}, ())
             return rt.step(state, op, args[2])

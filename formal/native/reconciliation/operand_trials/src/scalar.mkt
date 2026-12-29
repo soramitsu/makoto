@@ -1,0 +1,173 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::integer;
+use std::byte_writer::words64_le;
+use std::source_text::replace_unique;
+
+pub fn mismatch(actual: &[u8], expected: &[u8]) -> Option<usize> {
+    if actual.len() != expected.len() { return None; }
+    for i in 0usize..actual.len() {
+        if i >= expected.len() { return None; }
+        if actual[i] != expected[i] { return Some(i); }
+    }
+    Some(actual.len())
+}
+
+fn changed(out: &mut Writer, expected: &[u8], index: usize, label: &[u8]) -> Option<()> uses alloc {
+    let mut bytes = std::bytes::copy(&expected)?;
+    if index >= 31857 || index*8 >= bytes.len() { return None; }
+    bytes[index*8] = bytes[index*8] ^ 1;
+    if mismatch(&bytes,&expected)? != index*8 { return None; }
+    if index != 0 { put(&mut out,b","); }
+    put(&mut out,b"\"");
+    put(&mut out,&label);
+    put(&mut out,b"\":");
+    number(&mut out,index as u64);
+    Some(())
+}
+
+fn controls(out: &mut Writer, expected: &[u8]) -> Option<()> uses alloc {
+    if expected.len() != 254856 { return None; }
+    changed(&mut out,&expected,0,b"highest zero")?;
+    changed(&mut out,&expected,1,b"lowest zero")?;
+    changed(&mut out,&expected,14,b"highest 3")?;
+    changed(&mut out,&expected,15,b"lowest 3")?;
+    changed(&mut out,&expected,46,b"highest 4")?;
+    changed(&mut out,&expected,47,b"lowest 4")?;
+    changed(&mut out,&expected,110,b"highest 5")?;
+    changed(&mut out,&expected,111,b"lowest 5")?;
+    changed(&mut out,&expected,112,b"memory choice")?;
+    changed(&mut out,&expected,113,b"A32")?;
+    changed(&mut out,&expected,113+512,b"T32")?;
+    changed(&mut out,&expected,114+512+32,b"IT high nibble")?;
+    changed(&mut out,&expected,114+512+2,b"IT low nibble")?;
+    changed(&mut out,&expected,113+1024,b"A64")?;
+    changed(&mut out,&expected,31856,b"last IT")?;
+    let longer = std::bytes::concat(&expected,b"\x00")?;
+    match mismatch(&expected[0..254855],&expected) {
+        Some(_) => { return None; },
+        None => (),
+    }
+    match mismatch(&longer,&expected) {
+        Some(_) => None,
+        None => Some(()),
+    }
+}
+
+fn scans(raw: &mut Writer, table: &mut Writer, lean: &mut Writer) -> Option<()> uses alloc {
+    let mut count = 0usize;
+    put(&mut table,b"[");
+    for width in 3usize..6 {
+        let limit = 1usize <<% (width as u32);
+        for n in 0usize..limit {
+            let mut hi = -1i64;
+            let mut lo = width;
+            for j in 0usize..width {
+                if (n & (1usize <<% (j as u32))) != 0 {
+                    if lo == width { lo = j; }
+                    hi = j as i64;
+                }
+            }
+            let pair = [if hi < 0 { u64::MAX } else { hi as u64 },lo as u64];
+            words64_le(&mut raw,&pair);
+            if count > 0 { put(&mut table,b","); put(&mut lean,b",\n"); }
+            if count >= 56 { return None; }
+            count += 1;
+            let mut row = writer();
+            number(&mut row,width as u64);
+            put(&mut row,b",");
+            number(&mut row,n as u64);
+            put(&mut row,b",");
+            integer(&mut row,hi);
+            put(&mut row,b",");
+            number(&mut row,lo as u64);
+            let fields = finish(row)?;
+            put(&mut table,b"["); put(&mut table,&fields); put(&mut table,b"]");
+            put(&mut lean,b"  \xe2\x9f\xa8"); put(&mut lean,&fields); put(&mut lean,b"\xe2\x9f\xa9");
+        }
+    }
+    put(&mut table,b"]");
+    if count != 56 { return None; }
+    // zundefined_MemOp chooses the first constructor.
+    let choice = [0u64];
+    words64_le(&mut raw,&choice);
+    Some(())
+}
+
+fn flag(out: &mut Writer, v: usize) uses alloc {
+    if v == 0 { put(&mut out,b",false"); } else { put(&mut out,b",true"); }
+}
+
+fn routes(raw: &mut Writer, table: &mut Writer, lean: &mut Writer) -> Option<()> uses alloc {
+    let mut count = 0usize;
+    let mut counts = [0usize;3];
+    let mut active = 0usize;
+    put(&mut table,b"[");
+    for mask in 0usize..16 {
+        for a in 0usize..2 {
+            if mask == 0 && a == 0 { continue; }
+            for thumb in 0usize..2 {
+                let isa = if a == 0 { 0usize } else { 1+thumb };
+                if isa >= 3 || counts[isa] >= 15872 || count >= 62 { return None; }
+                counts[isa] += 256;
+                if count > 0 { put(&mut table,b","); put(&mut lean,b",\n"); }
+                count += 1;
+                let mut row = writer();
+                number(&mut row,mask as u64);
+                flag(&mut row,a);
+                flag(&mut row,thumb);
+                put(&mut row,b",");
+                number(&mut row,isa as u64);
+                let fields = finish(row)?;
+                put(&mut table,b"["); put(&mut table,&fields); put(&mut table,b"]");
+                put(&mut lean,b"  \xe2\x9f\xa8"); put(&mut lean,&fields); put(&mut lean,b"\xe2\x9f\xa9");
+                for it in 0usize..256 {
+                    let in_it = isa == 2 && it%16 != 0;
+                    if in_it {
+                        if active >= 3840 { return None; }
+                        active += 1;
+                    }
+                    let pair = [isa as u64,if in_it { 1u64 } else { 0u64 }];
+                    words64_le(&mut raw,&pair);
+                }
+            }
+        }
+    }
+    put(&mut table,b"]");
+    if count != 62 || counts[0] != 7680 || counts[1] != 4096 ||
+       counts[2] != 4096 || active != 3840 { return None; }
+    Some(())
+}
+
+pub fn answers(template: &[u8]) -> Option<Vec<u8>> {
+    if !std::source_text::unique(&template,b"@scans@") ||
+       !std::source_text::unique(&template,b"@modes@") { return None; }
+    let mut raw = writer();
+    let mut table = writer();
+    let mut bits = writer();
+    let mut modes = writer();
+    let mut rows = writer();
+    scans(&mut raw,&mut rows,&mut bits)?;
+    put(&mut rows,b",");
+    routes(&mut raw,&mut rows,&mut modes)?;
+    let binary = finish(raw)?;
+    put(&mut table,b"[{\"observations\":31857,\"scans\":112,\"instructions\":{\"A64\":7680,\"A32\":4096,\"T32\":4096},");
+    put(&mut table,b"\"states\":15872,\"positive_it\":3840,\"memop\":\"MemOp_LOAD\",\"controls\":{\"changed\":{");
+    controls(&mut table,&binary)?;
+    put(&mut table,b"},\"malformed_size\":2,\"body_edits\":4}},");
+    let records = finish(rows)?;
+    put(&mut table,&records);
+    put(&mut table,b"]\n");
+    let scan_rows = finish(bits)?;
+    let mode_rows = finish(modes)?;
+    let scans_set = replace_unique(&template,b"@scans@",&scan_rows)?;
+    let module = replace_unique(&scans_set,b"@modes@",&mode_rows)?;
+    put(&mut table,&binary);
+    put(&mut table,&module);
+    let bytes = finish(table)?;
+    if bytes.len() <= 254856 { return None; }
+    Some(bytes)
+}

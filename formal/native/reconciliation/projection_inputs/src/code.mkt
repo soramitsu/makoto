@@ -1,0 +1,141 @@
+// Resolve the relocated BL to its exact target before clearing only
+// that immediate. A freshly linked observer must retain both measured
+// bodies byte-for-byte after this normalization.
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::concat;
+use std::json::item;
+use std::json::count;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::little_endian::load32;
+use std::little_endian::store32;
+
+fn address(doc:&[u8], i:usize) -> Option<u64> {
+    let row = item(&doc,0,i);
+    if count(&doc,row)? != 2 { return None; }
+    let start = unsigned(&doc,item(&doc,row,0))?;
+    if start%4 != 0 { return None; }
+    Some(start)
+}
+
+fn body(doc:&[u8], i:usize, size:usize) -> Option<Vec<u8>> uses alloc {
+    let row = item(&doc,0,i);
+    let data = string(&doc,item(&doc,row,1))?;
+    let raw = std::hex::decode(&data)?;
+    if raw.len() != size { return None; }
+    Some(raw)
+}
+
+fn adapter() -> Option<Vec<u8>> uses alloc {
+    copy(b"b95dd0779a65cafde124e8236b36805e091702b159bbcdc350ccd6c132101c0d")
+}
+
+fn kernel() -> Option<Vec<u8>> uses alloc {
+    copy(b"61b09af387cde41e7e63abfae5aa5bdc12e86409abc4313c2f09a13fead815c2")
+}
+
+fn observer() -> Option<Vec<u8>> uses alloc {
+    copy(b"5be26dec07ca3c6e77517bbf1161e75f6ea21c999b297a5c15c87db92dd3392c")
+}
+
+fn instrumented() -> Option<Vec<u8>> uses alloc {
+    copy(b"1bbc93345f906ee5d0e0017d6daf1ff9dde2d07423db5805d28b150e0bd22d7c")
+}
+
+pub fn pins(stage:&[u8]) -> Option<Vec<u8>> {
+    if stage.len() < 6 { return None; }
+    let k = kernel()?;
+    if equal(&stage,b"lifetime") {
+        let d = instrumented()?;
+        return std::template::render_two(b"{\"kernel_sha256\":\"@0@\",\"instrumented_drop_sha256\":\"@1@\",\"instrumented_drop_words\":226}",&k,&d);
+    }
+    if !equal(&stage,b"bridge") { return None; }
+    let a = adapter()?;
+    let o = observer()?;
+    std::template::render_three(b"{\"instructions\":{\"adapter\":{\"words\":77,\"relocated_bl_index\":71,\"normalized_sha256\":\"@0@\"},\"kernel\":{\"words\":354,\"relocated_bl_index\":null,\"normalized_sha256\":\"@1@\"},\"observer\":{\"words\":57,\"relocated_bl_index\":30,\"normalized_sha256\":\"@2@\"}}}",&a,&k,&o)
+}
+
+// Classify a wrong call separately from an altered instruction body.
+// An offset equal to the body length means no relocation is permitted.
+fn verdict(raw:&[u8], at:usize, call:u32, pin:&[u8]) -> Option<u8> uses alloc {
+    let mut normalized = copy(&raw)?;
+    if at != raw.len() {
+        if at > raw.len() || raw.len()-at < 4 { return None; }
+        if load32(&raw,at) != call { return Some(1); }
+        let ok = store32(&mut normalized,at,0x94000000); if !ok { return None; }
+    }
+    let digest = std::sha256::hex(&normalized);
+    if !equal(&digest,&pin) { return Some(2); }
+    Some(0)
+}
+
+fn rejections(raw:&[u8], at:usize, call:u32, pin:&[u8]) -> Option<Vec<u8>> uses alloc {
+    if raw.len() > 1416 { return None; }
+    let mut changed = copy(&raw)?;
+    for i in 0usize..raw.len() {
+        let expected = if i/4 == at/4 { 1u8 } else { 2u8 };
+        for bit in 0u32..8u32 {
+            if i >= changed.len() || i >= raw.len() || bit >= 8 { return None; }
+            changed[i] = raw[i] ^ (1u8 <<% bit);
+            if verdict(&changed,at,call,&pin)? != expected { return None; }
+        }
+        if i >= changed.len() || i >= raw.len() { return None; }
+        changed[i] = raw[i];
+    }
+    std::decimal::digits(8*(raw.len() as u64))
+}
+
+fn branch(start:u64, at:u64, target:u64) -> Option<u32> {
+    if at > 1416 || start > 0xffffffffffffffff-at { return None; }
+    std::arm64_encoding::branch(start+at,target,true)
+}
+
+pub fn check(stage:&[u8], doc:&[u8], controls:bool) -> Option<Vec<u8>> {
+    if doc.len() < 616 || stage.len() == 0 { return None; }
+    let count_needed = if equal(&stage,b"observer") { 3usize } else { 2usize };
+    if count(&doc,0)? != count_needed || controls && !equal(&stage,b"bridge") { return None; }
+    let start = address(&doc,0)?;
+    let target = address(&doc,1)?;
+    if equal(&stage,b"lifetime") {
+        let drop = body(&doc,0,904)?;
+        let k = body(&doc,1,1416)?;
+        let d_pin = instrumented()?;
+        let k_pin = kernel()?;
+        if verdict(&drop,904,0,&d_pin)? != 0 || verdict(&k,1416,0,&k_pin)? != 0 { return None; }
+        return copy(b"true");
+    }
+    let mut a = body(&doc,0,308)?;
+    let call = branch(start,284,target)?;
+    let a_pin = adapter()?;
+    if verdict(&a,284,call,&a_pin)? != 0 { return None; }
+    if equal(&stage,b"adapter") { return copy(b"true"); }
+    let k = body(&doc,1,1416)?;
+    let k_pin = kernel()?;
+    if verdict(&k,1416,0,&k_pin)? != 0 { return None; }
+    if equal(&stage,b"observer") {
+        let entry = address(&doc,2)?;
+        let o = body(&doc,2,228)?;
+        let o_pin = observer()?;
+        let to_adapter = branch(entry,120,start)?;
+        if verdict(&o,120,to_adapter,&o_pin)? != 0 { return None; }
+    } else {
+        if !equal(&stage,b"bridge") { return None; }
+    }
+    if controls {
+        let left = rejections(&a,284,call,&a_pin)?;
+        let right = rejections(&k,1416,0,&k_pin)?;
+        return std::template::render_two(b"{\"adapter\":@0@,\"kernel\":@1@}",&left,&right);
+    }
+    let ok = store32(&mut a,284,0x94000000); if !ok { return None; }
+    concat(&a,&k)
+}
+
+pub fn push(doc:&[u8]) -> Option<Vec<u8>> {
+    if doc.len() < 1144 || count(&doc,0)? != 1 || address(&doc,0)? != 0x10000701c { return None; }
+    let raw = body(&doc,0,572)?;
+    let mut out = std::byte_writer::writer();
+    std::byte_writer::decimal_words_le(&mut out,&raw,false);
+    let words = std::byte_writer::finish(out)?;
+    std::template::render_one(b"{\"start\":4294995996,\"words\":@0@}",&words)
+}

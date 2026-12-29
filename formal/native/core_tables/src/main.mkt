@@ -716,8 +716,14 @@ fn selection(core: &[u8], plan: &[u8], members: &mut Vec<u8>, second: &mut std::
     let record = field(&plan,0,b"structure");
     let scoped = record < plan.len();
     if scoped && (size(&types) != 0 || !valid_name(&plan,record)) { return None; }
+    // Some signed functions and their recursive specification are one
+    // contract. Resolve the specification IDs through the same Core table.
+    let has_specs = field(&plan,0,b"specifications") < plan.len();
+    let whole = field(&plan,0,b"specification_module");
+    if whole < plan.len() && !has_specs { return None; }
+    if has_specs && (scoped || size(&types) != 0) { return None; }
     let mut part = writer();
-    if scoped { put(&mut part,b"{\"fns\":["); }
+    if scoped || has_specs { put(&mut part,b"{\"fns\":["); }
     else { put(&mut part,b"[["); }
     for i in 0usize..fns.len() {
         if i >= fns.len() { return None; }
@@ -747,6 +753,34 @@ fn selection(core: &[u8], plan: &[u8], members: &mut Vec<u8>, second: &mut std::
         }
     }
     if found == 0 || found != size(&names) || extra != size(&targets) || bound != size(&other) { return None; }
+    if has_specs {
+        let specs = labels(&plan,b"specifications")?;
+        let rows = array_offsets(&core,field(&core,0,b"spec_fns"))?;
+        put(&mut part,b"],\"spec_fns\":[");
+        let mut matched = 0usize;
+        for i in 0usize..rows.len() {
+            if i >= rows.len() { return None; }
+            let name = field(&core,rows[i],b"name");
+            let ns = string(&core,field(&core,name,b"module"))?;
+            let key = string(&core,field(&core,name,b"name"))?;
+            let full = std::template::render_two(b"@0@::@1@",&ns,&key)?;
+            let selected = locate(&specs,&full) != None;
+            // A whole-module pin must detect any new, unlisted specification,
+            // including declarations that no selected executable calls yet.
+            if whole < plan.len() {
+                let module_name = string(&plan,whole)?;
+                if module_name.len() == 0 || equal(&module_name,&ns) != selected { return None; }
+            }
+            if !selected { continue; }
+            if matched >= rows.len() { return None; }
+            if matched > 0 { put(&mut part,b","); }
+            put_json(&mut part,&core,rows[i])?;
+            matched += 1;
+        }
+        if matched == 0 || matched != size(&specs) { return None; }
+        put(&mut part,b"]}");
+        return finish(part);
+    }
     if scoped {
         let mut declaration = core.len();
         for i in 0usize..decls.len() {
@@ -846,6 +880,15 @@ fn select_core(raw: &[u8], plan: &[u8], linked: bool) -> Option<Vec<u8>> uses al
     let hash = hex(&out);
     let mut members: Vec<u8> = vec_new();
     add(&mut members,b"digest",&hash,true)?;
+    // Some signed contracts pin the exact Core layout including numeric
+    // call IDs. Keep the resolved digest and check an additional pin.
+    let raw_digest = field(&plan,0,b"raw_digest");
+    if raw_digest < plan.len() {
+        if is_value(&plan,raw_digest,b"true") {
+            let original = hex(&fragment);
+            add(&mut members,b"raw_digest",&original,true)?;
+        } else if !is_value(&plan,raw_digest,b"false") { return None; }
+    }
     if secondary.len() > 2 {
         let mut more: Vec<u8> = vec_new();
         let resolved = resolve_calls(&core,&secondary,locations,&mut more);

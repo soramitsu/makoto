@@ -710,6 +710,120 @@ fn scalar(out: &mut Buffer, c: &[u8], d: &[u8]) -> Option<bool>
     Some(true)
 }
 
+// Select entries by the retained Core ranges in this particular image.
+// Site lookup and the permitted edit widths remain in edit().
+fn triple(a: u64, b: u64, c: u64) -> Option<Vec<u8>> uses alloc {
+    let mut row = buffer();
+    put(&mut row,b"[");
+    number(&mut row,a);
+    put(&mut row,b",");
+    number(&mut row,b);
+    put(&mut row,b",");
+    number(&mut row,c);
+    put(&mut row,b"]");
+    if !row.ok { return None; }
+    std::bytes::copy(&row.data)
+}
+
+fn table_range(index: &[u8], segment: u64, constants: &[u8]) -> Option<[u64;2]> uses alloc {
+    let observed = item(&constants,0,0);
+    let base = field_num(&constants,observed,0)?;
+    let content = text(&constants,item(&constants,observed,1))?;
+    let table = std::hex::decode(&content)?;
+    if table.len() < 512 || base%4 != 0 || item(&constants,0,1) < constants.len() { return None; }
+    let row = item(&index,field(&index,0,b"segments"),segment as usize);
+    let start = field_num(&index,row,1)?;
+    let offset = field_num(&index,row,3)?;
+    let size = field_num(&index,row,4)?;
+    if offset > 67108864 || size > 67108864 || base < start || base-start > size ||
+       size-(base-start) < 512 { return None; }
+    Some([offset+(base-start),base])
+}
+
+fn context(out: &mut Buffer) -> Option<bool> uses alloc,env,fs {
+    let mut extra = [0u8;1];
+    let more = os_arg(7,&mut extra);
+    if more != -2 { return None; }
+    let raw = input(2)?;
+    let index = compact(&raw)?;
+    let table = input(3)?;
+    let ranges = compact(&table)?;
+    let program = input(4)?;
+    let core = compact(&program)?;
+    let group = std::file_args::path_argument(5)?;
+    let auxiliary = input(6)?;
+    let section = ident(&index,0,b"text")?;
+    let row = item(&index,field(&index,0,b"sections"),section as usize);
+    let span = triple(field_num(&index,row,4)?,field_num(&index,row,2)?,field_num(&index,row,3)?)?;
+    let fns = std::json_value::array_offsets(&core,field(&core,0,b"fns"))?;
+    let rows = std::json_value::array_offsets(&ranges,0)?;
+    let mut fields: Vec<u8> = vec_new();
+    let mut entries: Vec<u8> = vec_new();
+    std::json_members::add(&mut fields,b"group",&group,true)?;
+    std::json_members::add(&mut fields,b"text",&span,false)?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let r = rows[i];
+        let id = field_num(&ranges,r,0)?;
+        if id >= fns.len() as u64 { return None; }
+        let name = field(&core,fns[id as usize],b"name");
+        let ns = text(&core,field(&core,name,b"module"))?;
+        let key = text(&core,field(&core,name,b"name"))?;
+        let label = std::template::render_two(b"@0@::@1@",&ns,&key)?;
+        let entry = triple(id,field_num(&ranges,r,1)?,field_num(&ranges,r,3)?)?;
+        std::json_members::add(&mut entries,&label,&entry,false)?;
+    }
+    if equal(&group,b"crc16") || equal(&group,b"crc16-release") {
+        let constants = compact(&auxiliary)?;
+        let coords = table_range(&index,field_num(&index,row,0)?,&constants)?;
+        let location = triple(coords[0],coords[1],512)?;
+        let slot = triple(fns.len() as u64,coords[1],512)?;
+        std::json_members::add(&mut fields,b"table",&location,false)?;
+        std::json_members::add(&mut entries,b"_mk_ccitt_table",&slot,false)?;
+    } else if equal(&group,b"checksum") {
+        let inventory = compact(&auxiliary)?;
+        let mut calls: Vec<u8> = vec_new();
+        let names = std::json_members::sorted_keys(&inventory)?;
+        let keys = std::json_value::array_offsets(&names,0)?;
+        if keys.len() != 6 { return None; }
+        for i in 0usize..keys.len() {
+            if i >= keys.len() { return None; }
+            let name = text(&names,keys[i])?;
+            let label = std::template::render_one(b"frame::@0@",&name)?;
+            std::json_members::add_value(&mut calls,&label,&inventory,field(&inventory,0,&name))?;
+        }
+        let transfers = std::json_members::object(&calls)?;
+        std::json_members::add(&mut fields,b"transfers",&transfers,false)?;
+    } else if auxiliary.len() != 0 { return None; }
+    let selected = std::json_members::object(&entries)?;
+    std::json_members::add(&mut fields,b"entries",&selected,false)?;
+    let doc = std::json_members::object(&fields)?;
+    put(&mut out,&doc);
+    Some(out.ok)
+}
+
+fn crc_entry(out: &mut Buffer, raw: &[u8], target: &[u8]) -> Option<bool> uses alloc {
+    let data = compact(&raw)?;
+    let entries = field(&data,0,b"entries");
+    let wrapper = field(&data,entries,b"frame::crc64_xz");
+    let mut start = 0u64;
+    let code = if entries < data.len() {
+        start = ident(&data,wrapper,b"base")?;
+        std::json_array::little_endian_words(&data,field(&data,wrapper,b"code"),4)?
+    } else {
+        let row = item(&data,0,0);
+        start = field_num(&data,row,0)?;
+        let encoded = text(&data,item(&data,row,1))?;
+        std::hex::decode(&encoded)?
+    };
+    let dest = field_num(&target,item(&target,0,0),0)?;
+    if start%4 != 0 || dest%4 != 0 || item(&target,0,1) < target.len() { return None; }
+    let wrapper_pc = std::decimal::digits(start)?;
+    let helper_pc = std::decimal::digits(dest)?;
+    let addresses = std::template::render_two(b"[@0@,@1@]",&wrapper_pc,&helper_pc)?;
+    crc(&mut out,&code,&addresses)
+}
+
 fn dispatch(out: &mut Buffer) -> Option<bool>
     uses alloc, io, env, fs
 {
@@ -718,6 +832,7 @@ fn dispatch(out: &mut Buffer) -> Option<bool>
     if n <= 0 {
         return None;
     }
+    if equal(&cmd[0..n as usize],b"context") { return context(&mut out); }
     let changing = equal(&cmd[0..n as usize], b"edit");
     let mut extra = [0u8; 1];
     let more = os_arg(if changing { 5 } else { 4 }, &mut extra);
@@ -727,6 +842,7 @@ fn dispatch(out: &mut Buffer) -> Option<bool>
     let a = input(2)?;
     let b = input(3)?;
     let d = compact(&b)?;
+    if equal(&cmd[0..n as usize], b"linked-crc") { return crc_entry(&mut out,&a,&d); }
     if equal(&cmd[0..n as usize], b"crc") {
         crc(&mut out, &a, &d)?;
         return Some(out.ok);

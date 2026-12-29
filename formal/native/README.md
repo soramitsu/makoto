@@ -138,6 +138,8 @@ families and entries. Indexing checks the report digests and bindings
 without replaying the proofs. Run `bash formal/native/release/progress_index/test.sh`
 for a small archive-independent fixture.
 
+The [CRC16 prefix proof](ccitt_machine/README.md) compares the linked scalar and vector paths with a bit recurrence for both checked and optimized libraries.
+
 The [CRC64 machine proof](crc64_machine/README.md) checks the linked
 library helper and the separate String benchmark update ABI.
 The [termination proof](release/crc_rank/README.md) checks the loop
@@ -165,7 +167,7 @@ observed write ranges against the saved canary.
 
 On signed revision `cf2f34d6`, the linked Darwin library has 153 Core entries and SHA-256 `e124efbea0406bb3457e01b7db446853883571bd9bd63668af6733b966b618dc`. The streaming-header proof checks all 32 bytes of its native result for every header and inclusive payload limit. The seeded CRC range proof checks both rejections, empty ranges, each byte read and termination of every positive range. Its positive path executes exactly `20 + 11 * (end - start)` instructions. Both proofs use the bytes of this library. The strict progress index covers all 153 Core entries and all three compiler-generated routines in this library. It checks the entry addresses and rejects a missing whole-entry proof. To list incomplete work, the inventory accepts a partial set of same-image receipts with `--index-replays MANIFEST --allow-partial-index` and lists every pending family. [Bounded header checker](release/frame_paths/README.md#bounded-header-reader) · [Segmented CRC checker](release/streaming_crc/README.md)
 
-For the same streaming pin, the seeded CRC theorem also relates the linked reply to Ukehi’s generated `sf_continued` definition for arbitrary initial CRC, prefix, selected bytes and suffix. The source bridge independently replays the generated definitions and the native range proof. The native field-backpatch proof covers 48 input classes and takes at most 236 caller instructions under the Darwin memory contract. The header writer takes at most 142 instructions without padding and 145 with padding, including its linked little-endian word writer. The seven compiled frame fixtures return the expected Unit value, including the two streaming fixtures. The release frame reader’s 35 path predicates cover the admitted inputs and check that the actual call passes the protocol maximum of 67,108,864 bytes. [CRC source bridge](release/frame_checks/README.md) · [Field progress](release/field_paths/) · [Frame reader](frame_read.py)
+For the same streaming pin, the seeded CRC theorem also relates the linked reply to Ukehi’s generated `sf_continued` definition for arbitrary initial CRC, prefix, selected bytes and suffix. The source bridge independently replays the generated definitions and the native range proof. The native field-backpatch proof covers 48 input classes and takes at most 236 caller instructions under the Darwin memory contract. The header writer takes at most 142 instructions without padding and 145 with padding, including its linked little-endian word writer. The seven compiled frame fixtures return the expected Unit value, including the two streaming fixtures. The release frame reader’s 35 path predicates cover the admitted inputs and check that the actual call passes the protocol maximum of 67,108,864 bytes. [CRC source bridge](release/frame_checks/README.md) · [Field progress](release/field_paths/) · [Linked frame replay](frame_trace/)
 
 The current pin’s measured executable has 332,220 bytes of instruction text identical to the executable from the earlier proof. The equivalence checker compares file-backed sections, zero-fill layout, loader bindings, the ARM64 code bytes and the Core preflight proposition. It verifies both Darwin signatures. The only file differences it accepts are the UUID, local compiler symbol number spellings and the signature blob. The prior proof of frame contents and termination therefore carries over to all ten input partitions under the same ABI contract. Changing one encoder instruction, one CRC table byte or the padding import invalidates the comparison. [Executable-equivalence checker](release/benchmark_equivalence.sh)
 
@@ -198,6 +200,7 @@ formal/native/image/test.sh
 formal/native/image.sh index "$work/rebuild/library.dylib"
 printf '%s\n' '["_mk_fn0","*mk_fn2"]' >"$work/symbols.json"
 formal/native/image.sh code "$work/rebuild/library.dylib" "$work/symbols.json"
+formal/native/image.sh text "$run/measure" formal/native/reconciliation/seed_words/spans.json >"$work/seed.bin"
 formal/native/image.sh model "$archive/string-benchmark"
 formal/native/image.sh export "$work/rebuild/library.dylib" _makoto_core_entries
 formal/native/image.sh entries "$work/rebuild/library.dylib" "$work/rebuild/library.core.json"
@@ -210,6 +213,13 @@ reader returns ordered pairs of unslid address and hexadecimal bytes.
 It requires distinct, unambiguous ARM64 function starts, mapped instruction
 ranges and no overlapping loader patches.
 
+The `text` command takes a nonempty list of pairs of unslid address and
+positive byte count. It concatenates the selected bytes in request order.
+Every slice must lie in the unique immutable file-backed `__TEXT` segment
+and avoid all loader fixups. The total length may not exceed the file size.
+The example uses the measured reconciliation run and reads its generator
+and six constants as data.
+
 The ranges command adds the checked file offset and byte count to each
 retained function ID and address. The [checked prefix reader](length_read/)
 uses these ranges to recover three AArch64 bodies and their fixed-width
@@ -218,7 +228,19 @@ with a checked library and its Core. The [Core selector](core_tables/src/main.mk
 accepts `select CORE PLAN [RANGES IMAGE]`. The local [plan](length_read/core.json)
 names the functions and data types in the binding digest. Extra targets
 identify callees outside that digest. Always obtain ranges from the same
-private image and Core snapshots used for selection.
+private image and Core snapshots used for selection. A plan with
+`specifications` pins those definitions in Core order. Adding
+`specification_module` requires that list to cover the entire module.
+The [UTF-8 selection](utf8_machine/selection.json) uses this check.
+
+Run the [UTF-8 machine](utf8_machine/), [CRC16 prefix](ccitt_machine/)
+and [CRC64 edge and wrapper](crc64_machine/) fixtures from the repository root.
+
+```sh
+sh formal/native/utf8_machine/test.sh
+sh formal/native/ccitt_machine/test.sh
+sh formal/native/crc64_machine/test.sh
+```
 
 To compare a pre-UUID library with its loadable build, supply the original
 receipt's independently recorded SHA-256. The [command reader](image/src/commands.mkt)
@@ -263,6 +285,11 @@ through compiler helpers to the first Core callees. This pass accepts up to
 [Makoto projection](inventory/src/projection.mkt) joins retained pointers
 to file offsets, checks the original image bytes and returns the proof
 metadata, grounded dependencies and call lists by qualified name.
+The [coverage report](inventory/src/summary.mkt) follows the original
+Core order and counts open entries and unchecked callees. In `suite`
+mode it also verifies the three helper bindings, the original artifact's
+framed and raw hashes and the A2 and diagnostic report identities.
+Full entry coverage leaves whole-package functional refinement open.
 The Python bridge passes the image reader's index, Core names and
 checker observations. Each checker builds once per process using
 `KAMOTSU` or PATH. Set `KAMOTSU` to a current compiler when
@@ -551,7 +578,7 @@ sh formal/native/prepared.sh --mutations --image "$work/string-benchmark" --core
 python3 formal/native/prepared_frame.py --mutations "$work/string-benchmark"
 sh formal/native/prepared.sh --mutations --release --image "$work/release-string-benchmark" --core "$work/rebuild/library.core.json"
 python3 formal/native/prepared_frame.py --mutations --release "$work/release-string-benchmark"
-python3 formal/native/sha_mutations.py "$work/rebuild/library.dylib" "$work/rebuild/library.core.json"
+sh formal/native/sha_mutations.sh "$work/rebuild/library.dylib" "$work/rebuild/library.core.json"
 python3 formal/native/package_closed.py --mutations "$work/rebuild/library.dylib" "$work/rebuild/library.core.json"
 sh formal/native/faults/mutations.sh --image "$archive/library.dylib" \
   --core "$archive/norito.core" --ofuda "$archive/norito.ofuda"

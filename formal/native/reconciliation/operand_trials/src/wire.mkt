@@ -1,0 +1,147 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::words64_le;
+use std::byte_writer::finish;
+use std::json::item;
+use std::json::field;
+use std::json::count;
+use std::json::is_value;
+use std::json_value::string;
+use std::json_value::signed;
+use std::json_value::array_offsets;
+
+struct Wires {
+    initial: u64,
+    toggle: [u64;8],
+}
+
+// The source bit order is least significant first. 0 and 1 denote
+// constants. Wires 2..9 select the input byte and a minus sign inverts it.
+// Each mask records all destinations that change for one input bit.
+fn decode(d: &[u8], pair: usize, width: usize) -> Option<Wires> uses alloc {
+    if count(&d,pair)? != 2 { return None; }
+    let mut bits = Wires { initial:0, toggle:[0u64;8] };
+    let p = item(&d,pair,0);
+    if is_value(&d,p,b"\"reserved\"") { return Some(bits); }
+    let row = array_offsets(&d,p)?;
+    if row.len() != width || width > 64 { return None; }
+    for i in 0usize..row.len() {
+        if i >= row.len() { return None; }
+        let x = signed(&d,row[i])?;
+        let mask = 1u64 <<% (i as u32);
+        if x < -9 || x > 9 || x == -1 { return None; }
+        if x < 0 || x == 1 { bits.initial = bits.initial | mask; }
+        if x < 0 || x >= 2 {
+            let n = if x < 0 { -x } else { x };
+            if n < 2 || n > 9 { return None; }
+            let index = (n-2) as usize;
+            if index >= 8 { return None; }
+            bits.toggle[index] = bits.toggle[index] | mask;
+        }
+    }
+    Some(bits)
+}
+
+fn apply(bits: &Wires, value: usize) -> u64 {
+    let mut n = bits.initial;
+    for i in 0usize..8 {
+        if ((value as u64) & (1u64 <<% (i as u32))) != 0 { n = n ^ bits.toggle[i]; }
+    }
+    n
+}
+
+fn ordinal(d: &[u8], name: &[u8]) -> Option<u64> uses alloc {
+    let split = std::bytes::find(&name,b"_",0);
+    if split == 0 || split >= name.len() { return None; }
+    let order = field(&d,item(&d,0,0),&name[0..split]);
+    let values = array_offsets(&d,order)?;
+    for i in 0usize..values.len() {
+        if i >= values.len() { return None; }
+        let constructor = string(&d,values[i])?;
+        if std::bytes::equal(&name,&constructor) { return Some(i as u64); }
+    }
+    None
+}
+
+fn selection(out: &mut Writer, d: &[u8], fn_name: &[u8], n: usize, repeated: usize)
+    -> Option<()> uses alloc
+{
+    let rows = array_offsets(&d,field(&d,item(&d,0,1),&fn_name))?;
+    if rows.len() != n { return None; }
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = string(&d,item(&d,rows[i],0))?;
+        let value = [ordinal(&d,&name)?];
+        for j in 0usize..repeated { words64_le(&mut out,&value); }
+    }
+    Some(())
+}
+
+fn scalar(out: &mut Writer, d: &[u8]) -> Option<()> uses alloc {
+    selection(&mut out,&d,b"DecodeRegShift",4,1)?;
+    selection(&mut out,&d,b"DecodeShift",4,1)?;
+    selection(&mut out,&d,b"DecodeRegExtend",8,1)?;
+    selection(&mut out,&d,b"FPDecodeRM",4,1)?;
+    selection(&mut out,&d,b"FPDecodeRounding",4,1)?;
+    let lsl = [ordinal(&d,b"SRType_LSL")?];
+    words64_le(&mut out,&lsl);
+    selection(&mut out,&d,b"FPDecodeRounding",4,66)?;
+    for i in 0u64..256 {
+        let as_signed = if i < 128 { i } else { u64::MAX-255+i };
+        let pair = [as_signed,i];
+        words64_le(&mut out,&pair);
+    }
+    Some(())
+}
+
+fn rotated(out: &mut Writer, d: &[u8], patterns: usize) -> Option<()> uses alloc {
+    let arm = array_offsets(&d,field(&d,patterns,b"A32ExpandImm"))?;
+    let thumb = array_offsets(&d,field(&d,patterns,b"T32ExpandImm"))?;
+    if arm.len() != 32 || thumb.len() != 32 { return None; }
+    for carry in 0usize..2 {
+        for i in 0usize..32 {
+            if i >= arm.len() || i >= thumb.len() { return None; }
+            let a = decode(&d,arm[i],32)?;
+            let t = decode(&d,thumb[i],32)?;
+            for low in 0usize..128 {
+                let imm = i*128+low;
+                let words = [apply(&a,imm),apply(&t,imm)];
+                words64_le(&mut out,&words);
+            }
+        }
+    }
+    Some(())
+}
+
+fn vectors(out: &mut Writer, d: &[u8], pos: usize, vfp: bool) -> Option<()> uses alloc {
+    let rows = array_offsets(&d,pos)?;
+    if (vfp && rows.len() != 3) || (!vfp && rows.len() != 32) { return None; }
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let width = if !vfp || i == 2 { 64usize } else if i == 0 { 16usize } else { 32usize };
+        let bits = decode(&d,rows[i],width)?;
+        for byte in 0usize..256 {
+            let word = [apply(&bits,byte)];
+            words64_le(&mut out,&word);
+        }
+    }
+    Some(())
+}
+
+pub fn expected(d: &[u8]) -> Option<Vec<u8>> {
+    if count(&d,0)? != 3 { return None; }
+    let mut out = writer();
+    scalar(&mut out,&d)?;
+    let patterns = item(&d,0,2);
+    rotated(&mut out,&d,patterns)?;
+    vectors(&mut out,&d,field(&d,patterns,b"VFPExpandImm"),true)?;
+    vectors(&mut out,&d,field(&d,patterns,b"AdvSIMDExpandImm0"),false)?;
+    vectors(&mut out,&d,field(&d,patterns,b"AdvSIMDExpandImm1"),false)?;
+    for i in 0usize..16 {
+        let available = [if i == 0 { 0u64 } else { 1u64 }];
+        words64_le(&mut out,&available);
+    }
+    let bytes = finish(out)?;
+    if bytes.len() != 274824 { return None; }
+    Some(bytes)
+}

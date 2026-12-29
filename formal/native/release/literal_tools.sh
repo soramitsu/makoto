@@ -13,6 +13,9 @@ literal_copy() {
 literal_build() {
     case "$1" in
         frame_obligations) literal_copy frame_distance ;;
+        frame_closed|ccitt_machine)
+            literal_copy frame_machine
+            literal_copy word_terms ;;
         frame_trace)
             literal_copy frame_distance
             literal_copy frame_machine
@@ -21,11 +24,24 @@ literal_build() {
             literal_copy word_terms
             literal_copy frame_machine
             literal_copy release/term_bindings ;;
-        release/slot_claims) literal_copy release/term_bindings ;;
+        release/slot_claims|release/frame_paths) literal_copy release/term_bindings ;;
     esac
     literal_copy "$1"
     "${KAMOTSU:-kamotsu}" --package "$work/build/$1" build >&2
     printf '%s\n' "$work/build/$1/target/debug/${1##*/}"
+}
+
+# Keep one frozen image for both the affine CRC16 interpreter and its
+# independent Lean progress decoder.
+ccitt_prepare() {
+    reader=${MAKOTO_IMAGE_READER:-$(literal_build image)}
+    tables=${MAKOTO_CORE_TABLES:-$(literal_build core_tables)}
+    machine=${MAKOTO_CCITT_MACHINE:-$(literal_build ccitt_machine)}
+    cp "$1" "$work/image"
+    cp "$2" "$work/core"
+    "$reader" ranges "$work/image" "$work/core" > "$work/ranges"
+    "$reader" constants "$work/image" "$native/ccitt_machine/constants.json" > "$work/table"
+    "$tables" select "$work/core" "$native/ccitt_machine/selection.json" "$work/ranges" "$work/image" > "$work/selection"
 }
 
 literal_prepare() {
@@ -92,8 +108,10 @@ literal_lean() (
     else
         set --
     fi
-    lean "$@" -DwarningAsError=true -R "$folder" -o "$folder/$module.olean" "$folder/$module.lean"
-    leanchecker "$module"
+    # Some callers inspect an expected failure. In a shell conditional
+    # errexit is disabled throughout the function body.
+    lean "$@" -DwarningAsError=true -R "$folder" -o "$folder/$module.olean" "$folder/$module.lean" || exit "$?"
+    leanchecker "$module" || exit "$?"
     if [ "$replay" != plain ]; then literal_rup "$folder"; fi
 )
 

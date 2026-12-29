@@ -1,6 +1,6 @@
 # Linked UTF-8 instruction bounds
 
-The [driver](../utf8_progress.sh) runs the [independent interpreter](../../utf8.py)
+The [driver](../utf8_progress.sh) runs the [independent interpreter](../../utf8_machine/)
 for scalar and SIMD semantics, including concrete inputs for the changed
 branches. Makoto builds the rank tables and renders 18 Lean modules.
 The [archive checker](src/archive.mkt) selects the module order, hashes

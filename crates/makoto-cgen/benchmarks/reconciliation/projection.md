@@ -46,6 +46,11 @@ only the active fields. This adapter provides no memory erasure guarantee.
 
 ## Allocation and refusal checks
 
+The benchmark and probes share a [Makoto source preparer](../../../../formal/native/reconciliation/projection_inputs/README.md).
+It checks each variant of the optimized Rust loop and takes the checked
+reference from the original measured source. It also stages the
+reservation-failure tests in a private build directory.
+
 The [relink audit](../../../../formal/native/reconciliation/README.md#relinked-bounded-caller)
 keeps a new Apple ARM64 executable built from the study inputs.
 Its timed entry point expects the retail generator to finish and
@@ -184,8 +189,9 @@ repeat and workloads beyond this seed remain open.
 ## Reproduction
 
 Use the extracted `7f2d9dfc-delta-projection` directory as `v`. Run
-from a trusted checkout. The offline reader regenerates all expected
-live bytes. A fresh execution requires the pinned Apple ARM64 toolchain
+from a trusted checkout with a current Kamotsu on PATH. The native
+[projection reader](../../../../formal/native/reconciliation/capture_rows/src/projection.mkt)
+regenerates all expected live bytes. A fresh execution requires the pinned Apple ARM64 toolchain
 and a new output path. The source hashes and the rebuilt Makoto C
 object are checked before timing. A new timing run will have new clocks.
 

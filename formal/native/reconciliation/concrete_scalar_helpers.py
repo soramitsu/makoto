@@ -1,7 +1,7 @@
 """Symbolically read register wires, saturation branches and AddWithCarry."""
 import re
 
-from open_operands import check
+from execution_dimensions import check
 import execution_helpers_paths as lang
 import effect_a32_helpers as arithmetic
 from operand_proofs import digest

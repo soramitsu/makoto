@@ -2,7 +2,7 @@
 import re
 import execution_helpers_paths as lang
 from concrete_scalar_helpers import Machine,parse
-from open_operands import check
+from execution_dimensions import check
 from operand_proofs import digest
 
 COMMON = ("R_read","R_set","Rmode_read","Rmode_set","LookUpRIndex","RBankSelect","X_read","X_set")

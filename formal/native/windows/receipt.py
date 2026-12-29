@@ -43,6 +43,45 @@ def specifications(name):
     return {"src/" + p.name: p.read_bytes() for p in files}
 
 
+PROJECTION = "windows/projection"
+CORE_SOURCES = "windows/core_sources"
+
+
+def core_plan(writers):
+    return json.loads(run_checker(PROJECTION, ["--plan", "writer" if writers else "reader"], []))
+
+
+def read_core(directory, entries, name):
+    return run_checker(PROJECTION, ["--read", name], [encoded(entries)], trailing=[directory / "core"])
+
+
+def core_programs(directory, entries, *, writers=False):
+    args = ["--programs", "writer" if writers else "reader"]
+    return run_checker(PROJECTION, args, [encoded(entries)], trailing=[directory / "core"]).decode()
+
+
+def spec_rows(files):
+    return [[path, data.hex()] for path, data in files.items()]
+
+
+def check_proof_log(stage, name, log):
+    request = encoded(dict(mode="transcript", stage=stage, name=name, log=log))
+    try:
+        run_checker(CORE_SOURCES, [], [request])
+    except ValueError as error:
+        label = "Core" if stage == "core" else stage
+        raise ValueError(f"unexpected {label} proof dependencies for {name}") from error
+
+
+def proof_source(mode, name, raw):
+    here = Path(__file__).with_name("core_sources")
+    request = encoded(dict(mode=mode, name=name, files=spec_rows(specifications(name))))
+    inputs = [request, raw, (here / "Contract.lean.in").read_bytes()]
+    if mode == "release":
+        inputs.append((here / "Release.lean.in").read_bytes())
+    return run_checker(CORE_SOURCES, [], inputs).decode()
+
+
 def _check(mode, files, *inputs, **fields):
     # Pass a path -> argument index map. The checker determines record order.
     paths = {name: i for i, name in enumerate(files)}
@@ -59,8 +98,9 @@ def check_seals(name, doc):
     _check("seals", specifications(name), encoded(doc))
 
 
-def bind(name, count, arch, image, raw, verdict):
-    core, build = _check("bind", specifications(name), raw, image, name=name, count=count,
+def bind(name, count, arch, image, raw, verdict, *, controls=False):
+    mode = "controls" if controls else "bind"
+    core, build = _check(mode, specifications(name), raw, image, name=name, count=count,
                          arch=arch, verdict=verdict)
     return core, build
 

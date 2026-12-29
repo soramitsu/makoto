@@ -11,14 +11,14 @@ matching catch. This path differs from the scripted physical SError in
 
 ## Observations and interpretation
 
-[The driver](dispatch_pending.py) takes every constrained result
+[The checker](pending_faults/README.md) selects every constrained result
 with incoming `SEE = -1` from the [dispatch probes](dispatch.md).
 The sample contains 17 A32 words and six T32 words. For T32, RAM
 contains the high halfword first. There are no stand-in handlers or
 forced exception flags in the reset program. All 12 recorded states
 before the final instruction, including the reset state, agree with
 the corresponding A32 or Thumb boot in the earlier collection.
-The [Makoto checker](pending_faults/README.md) compares all 55 fields
+The Makoto checker compares all 55 fields
 in each state, checks the stop and repaired exit, and renders the
 ordered Lean cases.
 
@@ -65,7 +65,7 @@ the continuous execution. Use fresh paths for `pending-work`,
 ~~~sh
 d="$PWD/formal/native/reconciliation"
 c="$packet/arm64/compiler"
-python3.12 -OBS "$d/dispatch_pending.py" --packet "$prior" \
+python3.12 -OBS "$d/dispatch_audit.py" --reset-faults --packet "$prior" \
   --reference "$packet/arm64/thumb/collection" \
   --model "$work/fixed/arm-v9.4-a/c/armv9.c" \
   --build "$work/variant-fixed/build.json" \
@@ -82,7 +82,7 @@ runs leanchecker on every module. Its `--archive "$c/linked"` mode in
 place of `--lean-bin` and `--out` compares recorded inputs offline.
 
 ~~~sh
-python3.12 -OBS "$d/dispatch_pending.py" --packet "$prior" \
+python3.12 -OBS "$d/dispatch_audit.py" --reset-faults --packet "$prior" \
   --reference "$packet/arm64/thumb/collection" \
   --model "$c/fixed/arm-v9.4-a/c/armv9.c" --build "$c/fixed/build.json" \
   --archive "$c/pending"
@@ -99,6 +99,6 @@ the retained collection without building a model.
 
 ~~~sh
 sh "$d/pending_faults/test.sh"
-python3.12 -OBS "$d/dispatch_pending.py" --controls --packet "$prior" \
+python3.12 -OBS "$d/dispatch_audit.py" --reset-faults --controls --packet "$prior" \
   --reference "$packet/arm64/thumb/collection" --archive "$c/pending"
 ~~~

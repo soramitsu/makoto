@@ -12,10 +12,10 @@ from tempfile import TemporaryDirectory
 import dispatch_audit
 import operand_proofs as proof
 import execution_writes_values as values
-import open_operands as inventory
+import execution_dimensions as dims
 import scalar_inputs
 
-abi,dims,check,read = inventory.abi,inventory.dims,inventory.check,inventory.read
+abi,base,check,read = dims.abi,dims.parent,dims.check,dims.read
 HERE = Path(__file__).resolve().parent
 REPORT = "e6f53d71a6b59b977ebcc0ce66e045a1eb2d37ee3394778168b1f7553683dbf1"
 
@@ -26,7 +26,7 @@ def feature(text):
 
 
 def runtime(packet):
-    lib = inventory.base.values
+    lib = base.values
     with TemporaryDirectory() as tmp:
         stage = Path(tmp)/"lib"
         lib.release.stage_library(packet/"inputs/releases/sail-0.19.tbz",stage)
@@ -178,8 +178,8 @@ def batches(histories):
 
 def audit(packet,arm,root):
     request,scalar = defaultdict(list),defaultdict(list)
-    for k,i,j,x,y,label,a,b in inventory.read_open(arm,root):
-        if a[0] in inventory.SCALAR:
+    for k,i,j,x,y,label,a,b,family in dims.open_positions(arm,root):
+        if family == "scalar":
             scalar[k].append((i,j,x,a))
         if a[0]=="writes":
             request[k].append((i,j,x,y,a,b))
@@ -279,7 +279,7 @@ def audit(packet,arm,root):
     stale = sum(n<m for k,x,y,n,m,*_ in prefixes)
     check(stale==68,"pre-write reads")
     report = dict(stale_controls=stale,local_uses=sum(len(r[-1]) for r in prefixes),model=abi.dec.MODEL,dispatch=abi.dec.REPORT,signatures=abi.REPORT,
-                  operands=inventory.base.REPORT,dimensions=dims.REPORT,
+                  operands=base.REPORT,dimensions=dims.REPORT,
                   runtime=runtime(packet),enum_defaults=defaults(model,spans,initial,enums),
                   calls=len({(k,i) for k,i,_ in positions}),decoders=len({r[0] for r in positions}),
                   all_decoders=len(request),positions=len(positions),locals=len(locals_),
@@ -295,7 +295,7 @@ def audit(packet,arm,root):
 
 def run(packet,arm,root,lean,archive):
     report,products,table = audit(packet,arm,root)
-    _,parent = dims.pinned(root/"execution-operands",inventory.base.REPORT)
+    _,parent = dims.pinned(root/"execution-operands",base.REPORT)
     data = {k+".json":abi.serialize(body) for k,body in products.items()}
     files = dict(ExecutionOperands=parent["ExecutionOperands.lean"].decode(),
                  ExecutionWrites=(HERE/"ExecutionWrites.lean").read_text(),

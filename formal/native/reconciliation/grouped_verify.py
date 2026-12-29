@@ -10,6 +10,7 @@ import json
 from pathlib import Path
 import shutil
 import struct
+import sys
 import tempfile
 
 if __package__:
@@ -47,6 +48,14 @@ PRINTS = {
 }
 GENERATED = ("GroupedEntry", "GroupedIteration", "GroupedCore")
 MODULES = ["GroupedEntry", *PRINTS]
+CALL_PLAN = json.loads((HERE / "batch_adapter/call.json").read_bytes())
+
+
+def dependencies(path, namespace, targets, *, standalone=False):
+    mode = "call-axioms" if standalone else "axioms"
+    names = ["NiuePay." + namespace + "." + key for key in targets]
+    lines = verify.run_checker(verify.arm.ADAPTER, [mode], [verify.encoded(names), path.read_text().encode()])
+    return json.loads(lines)
 
 
 def checked(name, out):
@@ -72,6 +81,9 @@ def prove(names, report, out, lean_bin):
     verify.prove(names, report, out, lean_bin)
     if name in MODULES:
         report["theorems"] = checked(name, out)
+    elif name == "AdapterCall":
+        report["theorems"] = dependencies(out / "AdapterCall.log", "A64.AdapterCall",
+                                          CALL_PLAN["targets"], standalone=True)
     return report
 
 
@@ -89,6 +101,46 @@ def check_adapter(image, out):
 def bind_words(raw, out):
     sources = [out / (name + ".lean") for name in ("AdapterGuard", "DescriptorMemory", "AdapterExit")]
     return json.loads(verify.run_checker(verify.arm.ADAPTER, ["spans"], [raw], trailing=sources))
+
+
+def generate_call(image, out, entry):
+    """Feed the image snapshot shared by the entry observer and adapter lifter."""
+    data = image.read_bytes()
+    start, dest, raw = verify.arm.adapter_bytes(data)
+    payload = verify.run_checker(verify.arm.ADAPTER, ["call-entry", str(start), str(dest)],
+                                 [raw, data, verify.encoded(entry)], trailing=[HERE / "AdapterCall.lean.in"])
+    header, module = payload.split(b"\n", 1)
+    (out / "AdapterCall.lean").write_bytes(module)
+    return json.loads(header)
+
+
+def adapter_only(args):
+    """Rebuild the grouped adapter, its callee entry and Lean imports."""
+    out = args.output.absolute()
+    out.mkdir()
+    for name in CALL_PLAN["imports"]:
+        shutil.copyfile(HERE / (name + ".lean"), out / (name + ".lean"))
+    with tempfile.TemporaryDirectory(prefix="adapter-call-") as tmp:
+        for name, digest in CALL_PLAN["images"].items():
+            data = (args.archive / name / "measure").read_bytes()
+            verify.run_checker(verify.arm.ADAPTER, ["pinned", digest], [data])
+            (Path(tmp) / name).write_bytes(data)
+        base, image = Path(tmp) / "run", Path(tmp) / "grouped-run"
+        linked, _ = verify.arm.module(verify.arm.linked(base))
+        (out / "Linked.lean").write_text(linked)
+        start, dest, raw = verify.arm.adapter_link(base)
+        wrapper = verify.run_checker(verify.arm.ADAPTER, ["wrapper", str(start), str(dest)],
+                                     [raw], trailing=[HERE / "Wrapper.lean.in"])
+        (out / "Wrapper.lean").write_bytes(wrapper)
+        entry = verify.arm.entry("grouped", image, out, args.objdump)
+        call = generate_call(image, out, entry)
+    sources = verify.inventory(out)
+    names = [*CALL_PLAN["imports"], "Linked", "Wrapper", "GroupedEntry", "AdapterCall"]
+    modules = verify.prove_modules(names, out, args.lean_bin.absolute(), prove=prove)
+    verify.run_checker(verify.arm.ADAPTER, ["sources"], [verify.encoded(sources)], trailing=[out])
+    report = dict(images=CALL_PLAN["images"], call=call, entry=entry, source=sources, modules=modules)
+    (out / "report.json").write_text(json.dumps(report, sort_keys=True, indent=2) + "\n")
+    print("Checked", len(modules), "Lean modules.", json.dumps(call))
 
 
 def generate(base, previous, current, out, objdump=None):
@@ -118,11 +170,18 @@ def generate(base, previous, current, out, objdump=None):
 
 
 def main():
-    p = argparse.ArgumentParser(description=__doc__)
-    for name in ("archive", "tools", "output", "lean-bin"):
+    adapter = sys.argv[1:2] == ["--adapter"]
+    if adapter:
+        del sys.argv[1]
+    p = argparse.ArgumentParser(description=adapter_only.__doc__ if adapter else __doc__)
+    for name in ("archive", "output", "lean-bin"):
         p.add_argument("--" + name, type=Path, required=True)
+    if not adapter:
+        p.add_argument("--tools", type=Path, required=True)
     p.add_argument("--objdump", type=Path)
     args = p.parse_args()
+    if adapter:
+        return adapter_only(args)
     b, out = args.archive, args.output.absolute()
     out.mkdir()
     with tempfile.TemporaryDirectory(prefix="grouped-qualification-") as tmp:

@@ -10,82 +10,27 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
-from core_expr import Terms, boolean, num, typename
-from core_binding import encoded, replay, run_checker
-from macho import Image, PIN, require, words
+from core_binding import encoded, replay, run_checker, frame_inputs, frame_packet, header_replay
+from macho import Image, PIN, require
 from norito import bind_source, sha, write_json
-from release import link_slot_memory_header
 from release.acyclic_progress import compile_module, execution_bounds
 
 # The streaming header and CRC API share the signed Norito definition set.
 DEFS_SHA256 = "6e9d53c01d6d85d41fc01834bb5a5c752784ba2ef9ee2ba154c4f70ca084dce2"
 
 
-def observed(image, entries):
-    """Lift the guarded bytes actually stored into the indirect Option<Header> slot."""
-    terms = Terms()
-    ids = {key: row[1] for key, row in entries.items()}
-    fid, _, body = entries['inspect_header_bounded']
-    symbol = f'_mk_fn{fid}'
-    outputs = [num(0, 64)] * 4
-    coverage = boolean(False)
-    visited = set()
-    guards = {}
-    for sample, maximum in link_slot_memory_header.bounded_cases():
-        trace = link_slot_memory_header.Bounded(image, ids, terms, sample, maximum)
-        guard, _, _ = trace.result(symbol)
-        visited.update(trace.seen)
-        stores = tuple(trace.result_bytes[ix].term for ix in range(32))
-        if guard in guards:
-            require(guards[guard] == stores, "same symbolic path has different native stores")
-            continue
-        guards[guard] = stores
-        coverage = terms.either(coverage, guard)
-        for index in range(4):
-            value = num(0, 64)
-            for byte in range(8):
-                loaded = terms.resize(trace.result_bytes[index*8+byte].term, 64)
-                value = terms.op(value, '|||', terms.op(loaded, '<<<', num(8*byte, 64)))
-            outputs[index] = terms.select(guard, value, outputs[index])
-    require(visited == {(symbol, ix) for ix in range(len(body)//4)}, 'header does not cover every linked word')
-    needed = {v.name for v in [coverage, *outputs]}
-    retained = []
-    for v, expr in reversed(terms.lines):
-        if v.name in needed:
-            retained.append(f'  let {v.name} : {typename(v.width)} := {expr}')
-            needed.update(re.findall(r'\b\w+\b', expr))
-    params = '(w s : Nat → BitVec 8) (capacity schemaLen maximum : BitVec 64)'
-    values = {'capacity','schemaLen','maximum'}
-    intro = [f'def observed {params} : Bool × BitVec 256 :=']
-    for name in terms.vars:
-        if name not in needed or name in values:
-            continue
-        match = re.fullmatch(r'(wire|sch)([0-9]+)', name)
-        require(match, 'unexpected free native input '+name)
-        intro.append(f'  let {name} := {"w" if match[1] == "wire" else "s"} {match[2]}')
-    intro.extend(reversed(retained))
-    intro.append('  ('+coverage.name+', pack '+' '.join(v.name for v in outputs)+')')
-    return '\n'.join(intro), len(guards)
+def native_module(image, core):
+    packet = frame_packet(image, core, "inspect_header_bounded", "header-observed")
+    packet.update(template=(HERE/"term_projection/header_observed.lean.inc").read_text(),
+                  audit=(HERE.parent/"core_axioms.lean.inc").read_text())
+    source = run_checker("release/term_projection", ["header-observed"], [encoded(packet)])
+    return source.decode(), packet["paths"]
 
 
-def native_module(image,entries):
-    body, paths = observed(image,entries)
-    return ('import HeaderWire\nimport Std.Tactic.BVDecide\nset_option maxRecDepth 65536\n'
-            'set_option maxHeartbeats 4000000\nnamespace Norito.Release.HeaderContract\n'+body+'\n'
-            'theorem observedAgrees (w s : Nat → BitVec 8) (c n m : BitVec 64) :\n'
-            '    (observed w s c n m).1 && ((observed w s c n m).2 == wireReply w s c n m) = true := by\n'
-            '  unfold observed wireReply valid tagLayout pack\n'
-            '  simp only [word, List.range_succ, List.range_zero, List.all_append, List.all_cons,\n'
-            '    List.all_nil, Bool.and_true, Bool.true_and, Nat.reduceAdd, Nat.reduceMul]\n'
-            '  bv_decide (config := {binaryProofs := false, trimProofs := false, timeout := 300})\n'
-            'end Norito.Release.HeaderContract\n'+(HERE.parent/'core_axioms.lean.inc').read_text()+
-            '\nrun_cmd checkCoreAxioms `Norito.Release.HeaderContract.observedAgrees true\n'), paths
-
-
-def native_check(image, entries, stage):
+def native_check(image, core, stage):
     lib = PIN/'.lake/build/lib/lean'
     compile_module(stage,'HeaderWire',(HERE/'header_wire.lean.inc').read_text(),[stage,lib])
-    source,paths = native_module(image,entries)
+    source,paths = native_module(image,core)
     stem = stage/'HeaderObserved'; stem.with_suffix('.lean').write_text(source)
     sat = subprocess.check_output(['lake','env','which','cadical'],cwd=PIN,text=True).strip()
     env=dict(os.environ,LEAN_PATH=os.pathsep.join(map(str,(stage,lib))),MAKOTO_CORE_LRAT_DIR=str(stage),MAKOTO_CORE_CADICAL=sat)
@@ -183,7 +128,12 @@ def inputs(imagefile,corefile,artifact,ofuda,definitions):
         require(selected, 'missing source postcondition for '+n)
         by_entry[n]=selected
     image,core=Image(imagefile),json.loads(canonical)
-    entries,bound=link_slot_memory_header.binding(image,core)
+    linked = frame_inputs(image, core, "inspect_header_bounded")
+    run_checker("frame_trace", ["inspect_header_bounded"], linked, trailing=["bounded"])
+    selection = json.loads(linked[0])
+    bound = selection["raw_digest"]
+    mapped = image.core_entries(core)
+    entries = {key.split("::")[1]: (i, *mapped[i]) for key, i in selection["ids"].items()}
     return image,core,entries,dict(image_sha256=sha(image.data),core_sha256=sha(model),core=cert['core'],
                                    ofuda=digest('ofuda',ofuda.read_bytes()),definitions=cert['definitions'],
                                    source_sha256=sha(defs),checked_core_clauses=bound,postconditions=by_entry)
@@ -197,8 +147,8 @@ def run(imagefile,corefile,artifact,ofuda,definitions,stage,source_replay):
     stage=stage.resolve(); stage.mkdir(parents=True,exist_ok=True)
     # Recompute the reached native words, linked read helper, scope and wrapper tail transfer.
     bounds=stage/'bounds'; native=stage/'header'; execution_bounds(image,core,bounds)
-    old=link_slot_memory_header.streaming(image,core,native,bounds)
-    distinct=native_check(image,entries,stage)
+    old=header_replay("streaming",image,core,native,bounds)
+    distinct=native_check(image,core,stage)
     defs=stage/'MakotoPkg/Defs.lean'; defs.parent.mkdir(exist_ok=True); defs.write_bytes(definitions.read_bytes())
     lib=PIN/'.lake/build/lib/lean'; search=[stage,native,bounds,lib]
     env=dict(os.environ,LEAN_PATH=os.pathsep.join(map(str,search)))

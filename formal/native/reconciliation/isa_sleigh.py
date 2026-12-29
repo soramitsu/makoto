@@ -19,12 +19,11 @@ import pypcode
 import z3 as z
 
 if __package__:
-    from . import isa_crosscheck as cross, isa_runtime, isa_sail, isa_crosscheck_paths, path_evidence
+    from . import isa_crosscheck as cross, isa_runtime, isa_crosscheck_paths, path_evidence
     from .isa_crosscheck_spec import check, const, width, Access, Difference
 else:
     import isa_crosscheck as cross
     import isa_runtime
-    import isa_sail
     import isa_crosscheck_paths
     import path_evidence
     from isa_crosscheck_spec import check, const, width, Access, Difference
@@ -337,7 +336,7 @@ def selected(data):
 def audit(image, sail, proof, cadical=None, mutations=False):
     data = cross.read_regular(image, 0x84000, "unknown image")
     digest, code = selected(data)
-    masks = isa_sail.audit(sail, code)
+    masks = cross.compare_sail(sail, code)
     model = Model()
     changes = cross.control_words() if mutations else {}
     regions, rejected = {}, {}

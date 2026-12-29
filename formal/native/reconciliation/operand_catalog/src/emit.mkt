@@ -1,0 +1,145 @@
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::size;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::decimal::canonical_u64;
+use std::json::item;
+use std::json::count;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::string;
+
+fn local(out: &mut Writer, doc: &[u8], row: usize, i: usize) -> Option<()> uses alloc {
+    if count(&doc,row)? != 3 { return None; }
+    let text = item(&doc,row,0);
+    let name = string(&doc,text)?;
+    let token = std::byte_fields::identifier(&name,0)?;
+    if token.end != name.len() { return None; }
+    put(&mut out,b"def p");
+    number(&mut out,i as u64);
+    put(&mut out,b" : ReadSite := \xe2\x9f\xa8");
+    put_json(&mut out,&doc,text)?;
+    put(&mut out,b",");
+    number(&mut out,unsigned(&doc,item(&doc,row,1))?);
+    put(&mut out,b",ExecutionWrites.t");
+    number(&mut out,unsigned(&doc,item(&doc,row,2))?);
+    put(&mut out,b",by decide\xe2\x9f\xa9\n");
+    Some(())
+}
+
+fn dimension(out: &mut Writer, doc: &[u8], row: usize) -> Option<()> uses alloc {
+    if count(&doc,row)? != 3 { return None; }
+    put(&mut out,b".dimension ");
+    number(&mut out,unsigned(&doc,item(&doc,row,0))?);
+    put(&mut out,b" \xe2\x9f\xa8");
+    number(&mut out,unsigned(&doc,item(&doc,row,1))?);
+    let slot = item(&doc,row,2);
+    if is_value(&doc,slot,b"null") { put(&mut out,b",none"); }
+    else {
+        put(&mut out,b",(some ");
+        number(&mut out,unsigned(&doc,slot)?);
+        put(&mut out,b")");
+    }
+    put(&mut out,b"\xe2\x9f\xa9 (by decide) (by decide)");
+    Some(())
+}
+
+fn atom(out: &mut Writer, keys: &mut Pool, name: &[u8], doc: &[u8], dims: &[usize])
+    -> Option<usize> uses alloc
+{
+    if name.len() < 2 { return None; }
+    let n = canonical_u64(&name[1..name.len()])?;
+    let before = size(&keys);
+    let id = intern(&mut keys,&name)?;
+    if id != before { return Some(id); }
+    put(&mut out,b"def u");
+    number(&mut out,id as u64);
+    put(&mut out,b" : Formula := ");
+    if name[0] == 98 {
+        put(&mut out,b".base a");
+        number(&mut out,n);
+        put(&mut out,b" (by rfl)");
+    } else if name[0] == 104 {
+        put(&mut out,b".helper ExecutionHelpers.rule");
+        number(&mut out,n);
+    } else if name[0] == 119 {
+        put(&mut out,b".writes ExecutionWrites.t");
+        number(&mut out,n);
+    } else if name[0] == 115 {
+        put(&mut out,b".scalar Scalar.Corpus.shape");
+        number(&mut out,n);
+    } else if name[0] == 100 {
+        let k = n as usize;
+        if k >= dims.len() { return None; }
+        dimension(&mut out,&doc,dims[k])?;
+    } else { return None; }
+    put(&mut out,b"\n");
+    Some(id)
+}
+
+pub fn render(doc: &[u8], template: &[u8]) -> Option<Vec<u8>> {
+    if doc.len() == 0 || template.len() == 0 || count(&doc,0)? != 3 { return None; }
+    let dims = array_offsets(&doc,item(&doc,0,0))?;
+    let rows = array_offsets(&doc,item(&doc,0,1))?;
+    let locations = array_offsets(&doc,item(&doc,0,2))?;
+    if rows.len() == 0 { return None; }
+    let mut out = writer();
+    for i in 0usize..locations.len() {
+        if i >= locations.len() { return None; }
+        local(&mut out,&doc,locations[i],i)?;
+    }
+    let mut keys = pool();
+    let mut groups = writer();
+    let mut bodies = writer();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        if count(&doc,row)? != 2 { return None; }
+        if i%64 == 0 {
+            if i > 0 { put(&mut bodies,b"]\n"); put(&mut groups,b","); }
+            put(&mut groups,b"g");
+            number(&mut groups,i as u64);
+            put(&mut bodies,b"def g");
+            number(&mut bodies,i as u64);
+            put(&mut bodies,b" : List Program := [\n");
+        } else { put(&mut bodies,b",\n"); }
+        put(&mut bodies,b"  ([");
+        let reads = array_offsets(&doc,item(&doc,row,0))?;
+        for j in 0usize..reads.len() {
+            if j >= reads.len() { return None; }
+            let key = string(&doc,reads[j])?;
+            if key.len() < 2 || key[0] != 112 { return None; }
+            if canonical_u64(&key[1..key.len()])? >= locations.len() as u64 { return None; }
+            if j > 0 { put(&mut bodies,b","); }
+            put(&mut bodies,&key);
+        }
+        put(&mut bodies,b"],[");
+        let formulas = array_offsets(&doc,item(&doc,row,1))?;
+        for j in 0usize..formulas.len() {
+            if j >= formulas.len() { return None; }
+            let key = string(&doc,formulas[j])?;
+            let id = atom(&mut out,&mut keys,&key,&doc,&dims)?;
+            if j > 0 { put(&mut bodies,b","); }
+            put(&mut bodies,b"u");
+            number(&mut bodies,id as u64);
+        }
+        put(&mut bodies,b"])");
+    }
+    let pages = finish(bodies)?;
+    let names = finish(groups)?;
+    put(&mut out,&pages);
+    put(&mut out,b"]\ndef programs : List Program := [");
+    put(&mut out,&names);
+    put(&mut out,b"].flatten\ntheorem size : programs.length = ");
+    number(&mut out,rows.len() as u64);
+    put(&mut out,b" := by rfl");
+    let text = finish(out)?;
+    std::source_text::replace_unique(&template,b"@PROGRAMS@",&text)
+}

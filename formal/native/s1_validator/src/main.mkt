@@ -1,0 +1,294 @@
+use std::bytes::equal;
+use std::bytes::concat;
+use std::byte_fields::line;
+use std::byte_fields::word;
+use std::byte_pool::pool;
+use std::byte_pool::Pool;
+use std::byte_pool::size;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::decimal::parse_u64;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::json::field;
+
+fn path(dir: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match std::path::join(&dir,&name) { Ok(p) => Some(p), Err(_) => None, }
+}
+
+fn key(family: &[u8], name: &[u8], i: u64) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,&family);
+    put(&mut out,b" ");
+    put(&mut out,&name);
+    put(&mut out,b" ");
+    number(&mut out,i);
+    finish(out)
+}
+
+fn unique(keys: &mut Pool, name: &[u8]) -> Option<()> uses alloc {
+    let total = size(&keys);
+    let slot = intern(&mut keys,&name)?;
+    if slot != total { return None; }
+    Some(())
+}
+
+// The probe reports only nonempty function edges. Seed every Core slot
+// in command-line order, including intrinsics and functions with no calls.
+fn slots(names: &[u8], dir: &[u8]) -> Option<Pool> uses fs,alloc,io {
+    let mut keys = pool();
+    let mut seen = pool();
+    let mut p = 0usize;
+    while p < names.len() decreases names.len()-p {
+        let s = match word(&names,p) { Some(s) => s, None => { break; }, };
+        if s.end > names.len() || s.start >= s.end || s.end <= p { return None; }
+        let name = std::bytes::copy(&names[s.start..s.end])?;
+        if !std::path::is_normal_relative(&name) || std::bytes::find(&name,b"/",0) < name.len() { return None; }
+        unique(&mut seen,&name)?;
+        let file = concat(&name,b".json")?;
+        let filename = path(&dir,&file)?;
+        let raw = match std::file_snapshot::read(&filename,67108864) { Ok(x) => x, Err(_) => { return None; }, };
+        let d = std::json_text::compact(&raw)?;
+        let package = std::json_value::string(&d,field(&d,0,b"package"))?;
+        if !equal(&name,&package) { eprint_bytes(b"mismatched package name\n"); return None; }
+        let count = std::json::count(&d,field(&d,0,b"fns"))?;
+        for j in 0usize..count {
+            let k = key(b"function",&name,j as u64)?;
+            unique(&mut keys,&k)?;
+        }
+        p = s.end;
+    }
+    if size(&seen) != 15 || size(&keys) != 202 { return None; }
+    Some(keys)
+}
+
+fn edge(keys: &Pool, row: &[u8]) -> Option<[u64;2]> uses alloc {
+    let n = word(&row,0)?;
+    let a = word(&row,n.next)?;
+    let b = word(&row,a.next)?;
+    match word(&row,b.next) { Some(_) => { return None; }, None => {}, }
+    let from = parse_u64(&row[a.start..a.end])?;
+    let to = parse_u64(&row[b.start..b.end])?;
+    let src = key(b"function",&row[n.start..n.end],from)?;
+    let dst = key(b"function",&row[n.start..n.end],to)?;
+    let id = locate(&keys,&src)?;
+    let dest = locate(&keys,&dst)?;
+    Some([id as u64,to])
+}
+
+fn function_rows(out: &mut Writer, keys: &Pool, data: &[u8]) -> Option<()> uses alloc,io {
+    let mut edges = [[0u64;2];162];
+    let mut count = 0usize;
+    let mut p = 0usize;
+    while p < data.len() decreases data.len()-p {
+        let s = line(&data,p)?;
+        if count >= 162 { return None; }
+        let e = edge(&keys,&data[s.start..s.end])?;
+        edges[count] = e;
+        count = count+1;
+        p = s.next;
+    }
+    if count != 162 { eprint_bytes(b"unexpected function targets\n"); return None; }
+    for i in 0usize..size(&keys) {
+        let name = std::byte_pool::entry(&keys,i)?;
+        put(&mut out,&name);
+        let mut prior = u64::MAX;
+        for j in 0usize..162 {
+            if edges[j][0] != i as u64 { continue; }
+            if edges[j][1] >= prior {
+                eprint_bytes(b"repeated or unordered targets\n");
+                return None;
+            }
+            prior = edges[j][1];
+            put(&mut out,b" ");
+            number(&mut out,prior);
+        }
+        put(&mut out,b"\n");
+    }
+    Some(())
+}
+
+fn emit(out: &mut Writer, name: &[u8], values: &[u64]) -> Option<()> uses alloc {
+    put(&mut out,&name);
+    for i in 0usize..values.len() {
+        if i >= values.len() { return None; }
+        put(&mut out,b" ");
+        number(&mut out,values[i]);
+    }
+    put(&mut out,b"\n");
+    Some(())
+}
+
+fn declaration(out: &mut Writer, keys: &mut Pool, row: &[u8]) -> Option<()> uses alloc,io {
+    let f = word(&row,0)?;
+    let n = word(&row,f.next)?;
+    let i = word(&row,n.next)?;
+    let kinds = b"lemma spec predicate linear marked copy flipped";
+    if !std::byte_fields::contains_word(&kinds,&row[f.start..f.end]) { return None; }
+    let id = parse_u64(&row[i.start..i.end])?;
+    let name = key(&row[f.start..f.end],&row[n.start..n.end],id)?;
+    unique(&mut keys,&name)?;
+    let values = match std::index_rows::parse(&row[i.next..row.len()],true) {
+        Some(x) => x, None => { eprint_bytes(b"repeated or unordered targets\n"); return None; },
+    };
+    emit(&mut out,&name,&values)
+}
+
+fn rows() -> Option<Vec<u8>> uses env,fs,io,alloc {
+    let dir = path_argument(2)?;
+    let names = read_argument(3,4096)?;
+    let edges = read_argument(4,1048576)?;
+    let decls = read_argument(5,8388608)?;
+    let mut keys = slots(&names,&dir)?;
+    let mut out = writer();
+    function_rows(&mut out,&keys,&edges)?;
+    let mut p = 0usize;
+    while p < decls.len() decreases decls.len()-p {
+        let s = line(&decls,p)?;
+        declaration(&mut out,&mut keys,&decls[s.start..s.end])?;
+        p = s.next;
+    }
+    if size(&keys) != 1036 { eprint_bytes(b"unexpected number of declaration rows\n"); return None; }
+    finish(out)
+}
+
+struct Control { family: Vec<u8>, name: Vec<u8>, id: u64, target: u64, present: bool }
+
+fn edit(family: &[u8], name: &[u8], id: u64, target: u64, present: bool) -> Option<Control> uses alloc {
+    let kind = std::bytes::copy(&family)?;
+    let pkg = std::bytes::copy(&name)?;
+    Some(Control { family: kind, name: pkg, id: id, target: target, present: present })
+}
+
+fn control(i: usize) -> Option<Control> uses alloc {
+    if i == 0 { return edit(b"function",b"mask",5,7,true); }
+    if i == 1 { return edit(b"function",b"mask",7,5,false); }
+    if i == 2 { return edit(b"function",b"workspace",6,6,true); }
+    if i == 3 { return edit(b"lemma",b"ledger",0,0,true); }
+    if i == 4 { return edit(b"spec",b"divrem",3,2,true); }
+    if i == 5 { return edit(b"predicate",b"echo",2,2,false); }
+    if i == 6 { return edit(b"linear",b"echo",10,39,true); }
+    if i == 7 { return edit(b"linear",b"echo",10,38,false); }
+    if i == 8 { return edit(b"marked",b"echo",10,38,true); }
+    if i == 9 { return edit(b"marked",b"echo",10,33,false); }
+    if i == 10 { return edit(b"copy",b"echo",10,38,true); }
+    if i == 11 { return edit(b"copy",b"echo",5,3,false); }
+    if i == 12 { return edit(b"flipped",b"echo",10,38,false); }
+    if i == 13 { return edit(b"flipped",b"echo",5,3,true); }
+    None
+}
+
+// Only the selected package goes to the negative run. All its rows,
+// including those with empty target lists, must still be present.
+fn changed(data: &[u8], c: &Control) -> Option<Vec<u8>> uses alloc,io {
+    let mut out = writer();
+    put(&mut out,&c.name);
+    put(&mut out,b"\n");
+    put(&mut out,&c.family);
+    put(&mut out,b" row mismatch ");
+    put(&mut out,&c.name);
+    put(&mut out,b" ");
+    number(&mut out,c.id);
+    put(&mut out,b" ");
+    number(&mut out,c.target);
+    put(&mut out,b"\n");
+    let mut found = false;
+    let mut pos = 0usize;
+    while pos < data.len() decreases data.len()-pos {
+        let span = line(&data,pos)?;
+        pos = span.next;
+        let row = std::bytes::copy(&data[span.start..span.end])?;
+        let f = word(&row,0)?;
+        let n = word(&row,f.next)?;
+        if !equal(&row[n.start..n.end],&c.name) { continue; }
+        let i = word(&row,n.next)?;
+        let id = parse_u64(&row[i.start..i.end])?;
+        if !equal(&row[f.start..f.end],&c.family) || id != c.id {
+            put(&mut out,&row);
+            put(&mut out,b"\n");
+            continue;
+        }
+        if found { return None; }
+        found = true;
+        let values = std::index_rows::parse(&row[i.next..row.len()],true)?;
+        let targets = match std::index_rows::toggle(&values,c.target,c.present,true) {
+            Some(v) => v,
+            None => { eprint_bytes(b"unexpected original edge\n"); return None; },
+        };
+        emit(&mut out,&row[0..i.end],&targets)?;
+    }
+    if !found { return None; }
+    finish(out)
+}
+
+fn stamp(doc: &mut Vec<u8>, dir: &[u8], name: &[u8]) -> Option<()> uses alloc,fs {
+    let file = path(&dir,&name)?;
+    let record = match std::file_snapshot::digest(&file,67108864) { Ok(x) => x, Err(_) => { return None; }, };
+    std::json_members::add(&mut doc,&name,&record.hash,true)?;
+    Some(())
+}
+
+// Include the exact crate sources (even non-Rust data), manifests,
+// optional build scripts and workspace lock. Recompute on both trees.
+fn sources(root: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let mut doc: Vec<u8> = vec_new();
+    stamp(&mut doc,&root,b"Cargo.toml")?;
+    stamp(&mut doc,&root,b"Cargo.lock")?;
+    let crates = b"makoto-base makoto-core makoto-validate";
+    let mut p = 0usize;
+    while p < crates.len() decreases crates.len()-p {
+        let s = word(&crates,p)?;
+        let base = concat(b"crates/",&crates[s.start..s.end])?;
+        let folder = path(&root,&base)?;
+        let manifest = concat(&base,b"/Cargo.toml")?;
+        stamp(&mut doc,&root,&manifest)?;
+        let items = match std::directory::names(&folder,4096) { Ok(x) => x, Err(_) => { return None; }, };
+        for i in 0usize..items.len() {
+            if i >= items.len() { return None; }
+            if equal(&items[i],b"build.rs") {
+                let file = concat(&base,b"/build.rs")?;
+                stamp(&mut doc,&root,&file)?;
+            }
+        }
+        let source = concat(&base,b"/src")?;
+        let src = path(&root,&source)?;
+        let contents = std::file_manifest::tree(&src,32768,48,67108864)?;
+        std::json_members::add(&mut doc,&source,&contents,false)?;
+        p = s.next;
+    }
+    std::json_members::object(&doc)
+}
+
+fn arity(n: usize) -> bool uses env {
+    let mut buf = [0u8;1];
+    let extra = os_arg(n,&mut buf);
+    extra == -2
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,io,fs,env {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"rows") && arity(6) { return rows(); }
+    if equal(&mode,b"control") && arity(4) {
+        let data = read_argument(2,8388608)?;
+        let i = std::decimal::argument(3,13)?;
+        let c = control(i as usize)?;
+        return changed(&data,&c);
+    }
+    if equal(&mode,b"sources") && arity(3) {
+        let dir = path_argument(2)?;
+        return sources(&dir);
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,io,fs,env {
+    match run() {
+        Some(out) => { print_bytes(&out); 0 },
+        None => { eprint_bytes(b"invalid validator rows, edit or source snapshot\n"); 1 },
+    }
+}

@@ -1,0 +1,227 @@
+mod translate;
+mod columns;
+mod typed;
+mod adaptive;
+
+use std::file_args::read_argument;
+use std::file_args::path_argument;
+use std::bytes::equal;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json::item;
+use std::json_object::checked;
+use std::json_value::array_offsets;
+use std::json_value::encoded;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::source_text::replace_unique;
+use std::template::render_three;
+use translate::expression;
+
+// Resolve each member once in the release's function table. The fallback
+// also appears in other releases that do not share the room helpers.
+fn functions(doc: &[u8], room: bool) -> Option<Vec<usize>> uses alloc {
+    let fns = array_offsets(&doc,field(&doc,0,b"fns"))?;
+    let last = if room { 18usize } else { 13usize };
+    if fns.len() <= last { return None; }
+    for i in 0usize..fns.len() {
+        if i >= fns.len() { return None; }
+        let key = field(&doc,fns[i],b"name");
+        let m = string(&doc,field(&doc,key,b"module"))?;
+        let name = string(&doc,field(&doc,key,b"name"))?;
+        let local = equal(&m,b"reconciliation");
+        if (local && equal(&name,b"add_wide")) != (i == 13)
+            || (local && equal(&name,b"record_one")) != (i == 6)
+            || (local && equal(&name,b"record_batch")) != (i == 7) { return None; }
+        if room && ((local && equal(&name,b"add_room")) != (i == 16)
+            || (local && equal(&name,b"record_room")) != (i == 18)) { return None; }
+    }
+    Some(fns)
+}
+
+fn fallback(doc: &[u8], template: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let fns = functions(&doc,false)?;
+    if fns.len() <= 13 { return None; }
+    let add = expression(&doc,fns[13],false,false)?;
+    let row = expression(&doc,fns[6],false,true)?;
+    let out = replace_unique(&template,b"@ADD@",&add)?;
+    replace_unique(&out,b"@ROW@",&row)
+}
+
+fn mutation(doc: &[u8], stmt: usize, value: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if value.len() == 0 { return None; }
+    let target = if value[0] == 34 {
+        std::json_value::at_path(&doc,stmt,b"[\"kind\",\"Let\",\"rv\",\"Binary\",\"op\"]",0)?
+    } else {
+        std::json_value::at_path(&doc,stmt,b"[\"kind\",\"Call\",\"args\",1,\"Value\",\"Copy\"]",0)?
+    };
+    if std::json::is_value(&doc,target,&value) { return None; }
+    std::json_edit::replace_value(&doc,target,&value)
+}
+
+fn counterexample(row: bool, name: &[u8], expr: &[u8], args: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if row {
+        render_three(b"\nprivate def @0@ (d : Totals) (r : Row) : Option (Totals × Nat) :=\n  @1@\nexample : observed (@0@ empty @2@) ≠\n    observed (rowCore empty @2@ 1) := by decide +kernel\n",&name,&expr,&args)
+    } else {
+        render_three(b"\nprivate def @0@ (hi lo v : Word) : Option (Word × Word) :=\n  @1@\nexample : @0@ @2@ ≠ addCore @2@ := by decide +kernel\n",&name,&expr,&args)
+    }
+}
+
+// Return the edited Core instructions alongside the module. The
+// independent typed-pattern checker must reject each actual substitution.
+fn room_module(doc: &[u8], template: &[u8], edits: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let fns = functions(&doc,true)?;
+    if fns.len() <= 18 { return None; }
+    let add = expression(&doc,fns[16],true,false)?;
+    let row = expression(&doc,fns[18],true,true)?;
+    let first = replace_unique(&template,b"@ADD@",&add)?;
+    let second = replace_unique(&first,b"@ROW@",&row)?;
+    let cases = array_offsets(&edits,0)?;
+    if cases.len() != 16 { return None; }
+    let mut examples = writer();
+    let mut changes = writer();
+    let mut labels = std::byte_pool::pool();
+    for i in 0usize..cases.len() {
+        if i >= cases.len() { return None; }
+        let cells = array_offsets(&edits,cases[i])?;
+        if cells.len() != 5 { return None; }
+        let fid = unsigned(&edits,cells[0])? as usize;
+        let large = i >= 3;
+        if fid >= fns.len() || (large && fid != 18) || (!large && fid != 16) { return None; }
+        let name = string(&edits,cells[1])?;
+        let j = std::byte_pool::intern(&mut labels,&name)?;
+        if name.len() == 0 || j != i { return None; }
+        let site = unsigned(&edits,cells[2])?;
+        let value = encoded(&edits,cells[3])?;
+        let args = string(&edits,cells[4])?;
+        let original = encoded(&doc,fns[fid])?;
+        let index = std::core_sites::scan(&original,field(&original,0,b"body"))?;
+        let stmt = std::core_sites::find(&index,site)?;
+        let changed = mutation(&original,stmt,&value)?;
+        if std::core_body::same(&original,field(&original,0,b"body"),&changed,field(&changed,0,b"body"))? {
+            return None;
+        }
+        let expr = expression(&changed,0,true,large)?;
+        let control = counterexample(large,&name,&expr,&args)?;
+        put(&mut examples,&control);
+        if i != 0 { put(&mut changes,b","); }
+        put(&mut changes,b"[");
+        put_json(&mut changes,&edits,cells[1])?;
+        put(&mut changes,b",");
+        put_json(&mut changes,&edits,cells[0])?;
+        put(&mut changes,b",");
+        put_json(&mut changes,&edits,cells[2])?;
+        put(&mut changes,b",");
+        put_json(&mut changes,&changed,field(&changed,stmt,b"kind"))?;
+        put(&mut changes,b"]");
+    }
+    let tests = finish(examples)?;
+    let text = replace_unique(&second,b"@CONTROLS@",&tests)?;
+    let code = std::json_string::encode(&text)?;
+    let substitutions = finish(changes)?;
+    std::template::render_two(b"[@0@,[@1@]]",&code,&substitutions)
+}
+
+fn data(index: usize) -> Option<Vec<u8>> uses fs,env,alloc {
+    let input = read_argument(index,16777216)?;
+    checked(&input)
+}
+
+fn run() -> Option<Vec<u8>> uses fs,env,alloc {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"adaptive-terms") {
+        let mut extra = [0u8;1];
+        let check = os_arg(3,&mut extra);
+        if check != -2 { return None; }
+        let doc = data(2)?;
+        return adaptive::terms(&doc);
+    }
+    if equal(&mode,b"adaptive-module") {
+        let mut extra = [0u8;1];
+        let check = os_arg(5,&mut extra);
+        if check != -2 { return None; }
+        let doc = data(2)?;
+        let template = read_argument(3,1048576)?;
+        let original = read_argument(4,1048576)?;
+        return adaptive::generate(&doc,&template,&original);
+    }
+    if equal(&mode,b"adaptive") {
+        let mut extra = [0u8;1];
+        let check = os_arg(8,&mut extra);
+        if check != -2 { return None; }
+        let schedule = path_argument(2)?;
+        let doc = data(3)?;
+        let previous = data(4)?;
+        let reference = data(5)?;
+        let changes = data(6)?;
+        let variants = data(7)?;
+        return typed::adaptive(&doc,&previous,&reference,&changes,&variants,&schedule);
+    }
+    if equal(&mode,b"publish") {
+        let mut extra = [0u8;1];
+        let check = os_arg(6,&mut extra);
+        if check != -2 { return None; }
+        let doc = data(2)?;
+        let reference = data(3)?;
+        let changes = data(4)?;
+        let template = read_argument(5,1048576)?;
+        let report = typed::publication(&doc,&reference,&changes)?;
+        let text = translate::publication(&doc,&template)?;
+        let code = std::json_string::encode(&text)?;
+        return std::template::render_two(b"[@0@,@1@]",&code,&report);
+    }
+    if equal(&mode,b"columns") {
+        let mut extra = [0u8;1];
+        let check = os_arg(4,&mut extra);
+        if check != -2 { return None; }
+        let raw = read_argument(2,16777216)?;
+        let doc = checked(&raw)?;
+        let fns = functions(&doc,true)?;
+        if fns.len() <= 7 { return None; }
+        let batch = encoded(&doc,fns[7])?;
+        let template = read_argument(3,1048576)?;
+        return columns::project(&batch,&template);
+    }
+    let bound = equal(&mode,b"checked-release");
+    let compare = equal(&mode,b"compare");
+    let room = equal(&mode,b"room");
+    if !compare && !bound && !room && !equal(&mode,b"checked") { return None; }
+    let index = if compare || bound { 4usize } else { 3usize };
+    let mut extra = [0u8;1];
+    let check = os_arg(index+2,&mut extra);
+    if check != -2 { return None; }
+    let raw = read_argument(2,16777216)?;
+    let doc = checked(&raw)?;
+    let template = read_argument(index,1048576)?;
+    let supporting = read_argument(index+1,1048576)?;
+    if room {
+        let edits = checked(&supporting)?;
+        return room_module(&doc,&template,&edits);
+    }
+    if bound {
+        let reference = data(3)?;
+        if typed::function(&doc,13,&reference)? != 16 || typed::function(&doc,6,&reference)? != 131 {
+            return None;
+        }
+    }
+    let text = fallback(&doc,&template)?;
+    if compare {
+        let earlier = read_argument(3,16777216)?;
+        let prior = checked(&earlier)?;
+        let baseline = fallback(&prior,&template)?;
+        if !equal(&text,&baseline) { return None; }
+    }
+    let theorem = std::source_text::section(&supporting,b"private theorem conservation ",b"/-- Eager evaluation")?;
+    let proof_text = std::unicode::trim_end(&theorem)?;
+    replace_unique(&text,b"@CONSERVATION@",&proof_text)
+}
+
+fn main() -> u8 uses fs,env,alloc,io {
+    match run() {
+        Some(value) => { print_bytes(&value); 0 },
+        None => { eprint_bytes(b"invalid delta row projection\n"); 1 },
+    }
+}

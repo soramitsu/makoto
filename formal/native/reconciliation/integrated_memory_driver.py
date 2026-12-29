@@ -4,7 +4,7 @@ from threading import get_ident
 
 import integrated_build as build
 import thumb_reset
-from open_operands import check
+from execution_dimensions import check
 from operand_proofs import digest
 
 CONTROL = """#include "sail.h"

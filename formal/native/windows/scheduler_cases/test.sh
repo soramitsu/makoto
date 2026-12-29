@@ -80,6 +80,34 @@ for expected_count in 0 5 1 3 10; do
 done
 echo 'Matched ten publication cuts and rejected changed bytes, early visibility, copies and ordinary exits.'
 
+# Compare both service build plans, including the flags after -march.
+# A line in a comment cannot supply a missing Rust constant.
+cat >flags.rs <<'EOF'
+// const C_FLAGS: &[&str] = &["ignore",];
+const COMMON_CLANG: &[&str] = &[
+    "--no-default-config",
+    "-nostdinc",
+];
+const C_FLAGS: &[&str] = &["-O3", "-isystem", "include dir",];
+EOF
+recipe=$windows/../../../crates/makoto-cgen/src/recipe/windows.rs
+for arch in x86_64 aarch64; do
+    if [ "$arch" = x86_64 ]; then march=x86-64; else march=armv8-a; fi
+    "$driver" recipe flags.rs "$arch" >actual
+    printf '%s' '["--no-default-config","-nostdinc","-target","'"$arch"'-pc-windows-msvc","-march='"$march"'","-O3","-isystem","include dir","-MD","-MF","services.d","-MT","program.o","-c","services.c","-o","services.obj"]' >expected
+    cmp expected actual
+    "$driver" recipe "$recipe" "$arch" >production
+    grep -Fq '"-target","'"$arch"'-pc-windows-msvc","-march='"$march"'"' production
+done
+refuse "$driver" recipe flags.rs unknown
+for change in 's/"-O3",/arg(),/' 's/"-O3",/"",/' 's/"include dir",/"include dir"/' '/^const C_FLAGS/d'; do
+    sed "$change" flags.rs >changed
+    refuse "$driver" recipe changed x86_64
+done
+cat flags.rs flags.rs >changed
+refuse "$driver" recipe changed aarch64
+echo 'Matched the literal service compiler arguments for both targets.'
+
 # Independent tiny model exercises unpadded hex, high zero bytes and order.
 cat > ticks <<'EOF'
   | false, .steady => (1, 0x1)

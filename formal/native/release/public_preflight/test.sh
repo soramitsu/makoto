@@ -19,6 +19,14 @@ reject() {
     fi
     grep -qx 'invalid public encoder preflight' err
 }
+printf '%u' "$((0x12009c00))" > operand
+test "$("$bin" mask operand)" = 16711935
+printf '%u' "$((0x92410000))" > operand
+test "$("$bin" mask operand)" = 9223372036854775808
+for word in 0x12400000 0x9240fc00 0x100000000; do
+    printf '%u' "$((word))" > operand
+    reject mask operand
+done
 printf '["_makoto_13norito_string_7strings_encode",2368,2368,0,660]' >entry
 xxd -r -p "$here/encoder.hex" >code
 src="$here/layout.json"

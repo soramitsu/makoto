@@ -21,7 +21,7 @@ import runtime_replay_pending as pending
 import semantics_bits as bits
 import semantics_choices as choices
 import semantics_ir as ir
-from open_operands import check, read
+from execution_dimensions import check, read
 from operand_proofs import digest, serialized
 
 HERE = Path(__file__).resolve().parent

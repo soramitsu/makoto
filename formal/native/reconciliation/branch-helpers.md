@@ -146,11 +146,13 @@ d=formal/native/reconciliation
 sh "$d/branch_tables/test.sh"
 sh "$d/branch_trials/test.sh"
 MAKOTO_TEST_CORRESPONDENCE="$bundle" python3.12 -OB "$d/branch_helpers.py" --portable
-python3.12 -OB "$d/branch_replay.py" --bundle "$bundle" \
+python3.12 -OB "$d/branch_helpers.py" --replay --bundle "$bundle" \
   --lean-bin "$LEAN_BIN" --jobs 6
 ```
 
-This rebuilds all 827 modules by default. For the recorded run, the
+This rebuilds all 827 modules by default. Use `--replay --sources-only`
+without `--lean-bin` to authenticate the stored source and report data.
+For the recorded run, the
 809 prior modules were reused from an already checked local cache via
 `--trusted-objects DIR`, after matching every source and the earlier
 reports. All 18 extension modules went through Lean and `leanchecker`

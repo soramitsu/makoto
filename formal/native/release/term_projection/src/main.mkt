@@ -857,10 +857,195 @@ fn crc_inputs(d: &[u8], reader: bool) -> Option<Vec<u8>> uses alloc {
     finish(out)
 }
 
+// Recover the bounded reader's byte projection from the actual result
+// stores. Keep the slice in SSA order, allowing only the two input byte
+// functions and the three scalar parameters to survive as free variables.
+fn wire_input(out: &mut Writer, key: &[u8]) -> Option<()> uses alloc {
+    if equal(&key,b"capacity") || equal(&key,b"schemaLen") || equal(&key,b"maximum") { return Some(()); }
+    let wire = key.len() > 4 && equal(&key[0..4],b"wire");
+    let schema = key.len() > 3 && equal(&key[0..3],b"sch");
+    if !wire && !schema { return None; }
+    let start = if wire { 4usize } else { 3usize };
+    if start >= key.len() { return None; }
+    let i = parse_u64(&key[start..key.len()])?;
+    if i >= 40 || (schema && i >= 16) { return None; }
+    let canonical = std::decimal::digits(i)?;
+    if start >= key.len() || !equal(&canonical,&key[start..key.len()]) { return None; }
+    put(&mut out,b"  let ");
+    put(&mut out,&key);
+    if wire { put(&mut out,b" := w "); }
+    else { put(&mut out,b" := s "); }
+    put(&mut out,&canonical);
+    put(&mut out,b"\n");
+    Some(())
+}
+
+fn observed_header(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let program = index(&d)?;
+    let roots = item(&d,field(&d,0,b"roots"),0);
+    if count(&d,roots)? != 5 { return None; }
+    let live = dependencies(&d,&program,roots,LITERAL)?;
+    let mut out = writer();
+    put(&mut out,b"def observed (w s : Nat → BitVec 8) (capacity schemaLen maximum : BitVec 64) : Bool × BitVec 256 :=\n");
+    for i in 0usize..(program.terms.len()) {
+        if i >= live.len() || i >= program.terms.len() { return None; }
+        if !live[i] { continue; }
+        let a = program.terms[i].start;
+        let b = program.terms[i].end;
+        let pos = program.terms[i].expression;
+        if a >= b || b > d.len() { return None; }
+        if pos == 0 { wire_input(&mut out,&d[a..b])?; }
+        else {
+            binding(&mut out,&d[a..b],program.terms[i].width);
+            let expr = text(&d,pos)?;
+            put(&mut out,&expr);
+            put(&mut out,b"\n");
+        }
+    }
+    put(&mut out,b"  (");
+    for i in 0usize..5usize {
+        if i == 1 { put(&mut out,b", pack"); }
+        if i > 0 { put(&mut out,b" "); }
+        let v = text(&d,item(&d,roots,i))?;
+        let k = lookup(&d,&program.keys,&v)?;
+        if k >= program.terms.len() { return None; }
+        let expected = if i == 0 { 0u64 } else { 64u64 };
+        if program.terms[k].width != expected { return None; }
+        put(&mut out,&v);
+    }
+    put(&mut out,b")");
+    let body = finish(out)?;
+    let template = text(&d,field(&d,0,b"template"))?;
+    let audit = text(&d,field(&d,0,b"audit"))?;
+    let module = replace_unique(&template,b"OBSERVED_BODY",&body)?;
+    replace_unique(&module,b"AXIOM_AUDIT",&audit)
+}
+
+fn delta(out: &mut Writer, address: &[u8]) uses alloc {
+    put(&mut out,b"(p - ");
+    put(&mut out,&address);
+    put(&mut out,b")");
+}
+
+// The client observes one arbitrary caller byte. Thread writes in the
+// execution order, including the nested word field and optional bzero.
+fn written_bytes(out: &mut Writer, d: &[u8], padded: bool) -> Option<()> uses alloc {
+    let rows = array_offsets(&d,field(&d,0,b"data"))?;
+    let expected = if padded { 11usize } else { 10usize };
+    if rows.len() != expected { return None; }
+    for i in 0usize..(rows.len()) {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        if count(&d,row)? != 3 { return None; }
+        let addr = text(&d,item(&d,row,0))?;
+        let width = item(&d,row,1);
+        let value = item(&d,row,2);
+        put(&mut out,b"  let b");
+        number(&mut out,i as u64);
+        if i == 8 {
+            if !is_value(&d,width,b"\"word\"") { return None; }
+            let payload = text(&d,value)?;
+            put(&mut out,b" := write ");
+            put(&mut out,&payload);
+            put(&mut out,b" ");
+            delta(&mut out,&addr);
+            put(&mut out,b" ");
+        } else {
+            put(&mut out,b" : BitVec 8 := if ");
+            if i == 10 {
+                if !is_value(&d,value,b"null") { return None; }
+                let n = text(&d,width)?;
+                delta(&mut out,&addr);
+                put(&mut out,b" < ");
+                put(&mut out,&n);
+                put(&mut out,b" then 0");
+            } else {
+                let v = text(&d,value)?;
+                let size = uint(&d,width)?;
+                if i == 6 {
+                    if size != 16 { return None; }
+                    delta(&mut out,&addr);
+                    put(&mut out,b" < (16 : BitVec 64) then (");
+                    put(&mut out,&v);
+                    put(&mut out,b" >>> (");
+                    delta(&mut out,&addr);
+                    put(&mut out,b".setWidth 128 * 8)).setWidth 8");
+                } else {
+                    if size != 1 { return None; }
+                    put(&mut out,b"p = ");
+                    put(&mut out,&addr);
+                    put(&mut out,b" then ");
+                    put(&mut out,&v);
+                }
+            }
+            put(&mut out,b" else ");
+        }
+        if i == 0 { put(&mut out,b"old"); }
+        else {
+            put(&mut out,b"b");
+            number(&mut out,(i-1) as u64);
+        }
+        put(&mut out,b"\n");
+    }
+    if padded { put(&mut out,b"  b10"); }
+    else { put(&mut out,b"  b9"); }
+    Some(())
+}
+
+fn written_header(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let program = index(&d)?;
+    let widths = array_offsets(&d,field(&d,0,b"widths"))?;
+    let flag = field(&d,0,b"padded");
+    let padded = is_value(&d,flag,b"true");
+    if !padded && !is_value(&d,flag,b"false") { return None; }
+    if widths.len() != 9 || widths.len() != count(&d,field(&d,0,b"vars"))? { return None; }
+    let mut params = writer();
+    let mut args = writer();
+    let mut body = writer();
+    for i in 0usize..(program.terms.len()) {
+        if i >= program.terms.len() { return None; }
+        let first = program.terms[i].start;
+        let last = program.terms[i].end;
+        let pos = program.terms[i].expression;
+        if first >= last || last > d.len() { return None; }
+        if pos == 0 {
+            if i >= widths.len() { return None; }
+            let width = uint(&d,widths[i])?;
+            if width != (if i == 4 { 128u64 } else { 64u64 }) { return None; }
+            if i != 0 { put(&mut params,b" "); put(&mut args,b" "); }
+            put(&mut args,&d[first..last]);
+            put(&mut params,b"(");
+            put(&mut params,&d[first..last]);
+            put(&mut params,b" : BitVec ");
+            number(&mut params,width);
+            put(&mut params,b")");
+        } else {
+            binding(&mut body,&d[first..last],program.terms[i].width);
+            let rhs = text(&d,pos)?;
+            put(&mut body,&rhs);
+            put(&mut body,b"\n");
+        }
+    }
+    written_bytes(&mut body,&d,padded)?;
+    let declarations = finish(params)?;
+    let variables = finish(args)?;
+    let code = finish(body)?;
+    let template = text(&d,field(&d,0,b"template"))?;
+    let audit = text(&d,field(&d,0,b"audit"))?;
+    let base = if padded { replace_all(&template,b"LAYOUT_PATH",b"Padded")? }
+               else { replace_all(&template,b"LAYOUT_PATH",b"Plain")? };
+    let bound = replace_all(&base,b"NATIVE_BINDERS",&declarations)?;
+    let applied = replace_all(&bound,b"NATIVE_ARGUMENTS",&variables)?;
+    let module = replace_unique(&applied,b"WRITTEN_BODY",&code)?;
+    replace_unique(&module,b"AXIOM_AUDIT",&audit)
+}
+
 fn generate(mode: &[u8], d: &[u8]) -> Option<Vec<u8>>
     uses alloc
 {
     let mut out = writer();
+    if equal(&mode,b"header-observed") { return observed_header(&d); }
+    if equal(&mode,b"header-written") { return written_header(&d); }
     if equal(&mode, b"bindings") {
         let program = index(&d)?;
         let p = project(&d, &program, 0, LITERAL)?;
@@ -909,12 +1094,140 @@ fn generate(mode: &[u8], d: &[u8]) -> Option<Vec<u8>>
     finish(out)
 }
 
+// The bounded header trace contains word indices. Require full coverage
+// of that particular declaration before admitting its read_word leaf.
+fn linked_stack(selection: &[u8], trace: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let entries = field(&selection,0,b"entries");
+    let key = b"frame::inspect_header_bounded";
+    let body = field(&selection,entries,&key);
+    let leaf = field(&selection,entries,b"frame::read_word");
+    let words = count(&selection,field(&selection,body,b"code"))?;
+    let fid = uint(&selection,field(&selection,field(&selection,0,b"ids"),&key))?;
+    let seen = array_offsets(&trace,field(&trace,0,b"seen"))?;
+    let calls = count(&trace,field(&trace,0,b"calls"))?;
+    if calls == 0 || words > 16777216 || words != seen.len() { return None; }
+    let address = uint(&selection,field(&selection,leaf,b"base"))?;
+    let mut d = writer();
+    put(&mut d,b"{\"symbol\":\"_mk_fn");
+    number(&mut d,fid);
+    put(&mut d,b"\",\"bytes\":");
+    number(&mut d,(words as u64)*4);
+    put(&mut d,b",\"seen\":[");
+    for i in 0usize..seen.len() {
+        if i >= seen.len() { return None; }
+        if i != 0 { put(&mut d,b","); }
+        put(&mut d,b"[\"_mk_fn");
+        number(&mut d,fid);
+        put(&mut d,b"\",");
+        number(&mut d,uint(&trace,seen[i])?);
+        put(&mut d,b"]");
+    }
+    put(&mut d,b"],\"targets\":[");
+    number(&mut d,address);
+    put(&mut d,b"],\"read_word\":");
+    number(&mut d,address);
+    put(&mut d,b",\"code\":");
+    token(&mut d,&selection,field(&selection,leaf,b"code"))?;
+    put(&mut d,b"}");
+    let facts = finish(d)?;
+    stack(&facts)
+}
+
+fn control_facts(selection: &[u8], request: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let family = field(&request,0,b"family");
+    let seal = is_value(&request,family,b"\"writer\"");
+    let entries = field(&selection,0,b"entries");
+    let body = if seal { field(&selection,entries,b"frame::seal_frame") }
+               else { field(&selection,entries,b"frame::open_frame") };
+    let base = uint(&selection,field(&selection,body,b"base"))?;
+    let code = field(&selection,body,b"code");
+    let mut facts = writer();
+    put(&mut facts,b"{\"family\":");
+    token(&mut facts,&request,family)?;
+    put(&mut facts,b",\"base\":");
+    if seal {
+        let pc = uint(&request,field(&request,0,b"site"))?;
+        if pc < 12 || pc-12 < base || (pc-base)%4 != 0 { return None; }
+        number(&mut facts,pc-12);
+        put(&mut facts,b",\"code\":[");
+        let first = ((pc-12-base)/4) as usize;
+        for i in 0usize..4 {
+            if first > usize::MAX-i { return None; }
+            if i != 0 { put(&mut facts,b","); }
+            token(&mut facts,&selection,item(&selection,code,first+i))?;
+        }
+        put(&mut facts,b"]");
+    } else {
+        number(&mut facts,base);
+        put(&mut facts,b",\"code\":");
+        token(&mut facts,&selection,code)?;
+    }
+    put(&mut facts,b"}");
+    finish(facts)
+}
+
+// First attach the proposed edits to the independently selected frame.
+// On replay, require the expected failure at every original edit site.
+fn linked_controls(selection: &[u8], request: &[u8]) -> Option<Vec<u8>> uses alloc,env,fs {
+    let facts = control_facts(&selection,&request)?;
+    let mut extra = [0u8;1];
+    let errors = os_arg(4,&mut extra);
+    let more = os_arg(6,&mut extra);
+    if more != -2 { return None; }
+    let default_trace = os_arg(5,&mut extra);
+    let mut fields: Vec<u8> = vec_new();
+    if errors == -2 {
+        let edits = controls(&facts,false)?;
+        std::json_members::add(&mut fields,b"edits",&edits,false)?;
+        let extensions = std::json_members::object(&fields)?;
+        return std::json_edit::disjoint_union(&selection,&extensions);
+    }
+    let refusals = input(4)?;
+    std::json_members::add(&mut fields,b"errors",&refusals,false)?;
+    let extra_fields = std::json_members::object(&fields)?;
+    let final_facts = std::json_edit::disjoint_union(&facts,&extra_fields)?;
+    let report = controls(&final_facts,true)?;
+    if !is_value(&request,field(&request,0,b"family"),b"\"comparison\"") {
+        if default_trace != -2 { return None; }
+        return Some(report);
+    }
+    let raw = input(5)?;
+    let trace = compact(&raw)?;
+    let last = count(&trace,0)?;
+    if last == 0 { return None; }
+    let summary = item(&trace,0,last-1);
+    let checked = uint(&trace,field(&trace,summary,b"mutation_checks"))?;
+    let mut out = writer();
+    put(&mut out,b"{\"crc_comparisons\":");
+    put(&mut out,&report);
+    put(&mut out,b",\"header_padding_and_output\":");
+    number(&mut out,checked);
+    put(&mut out,b"}");
+    finish(out)
+}
+
 fn run() -> Option<Vec<u8>>
     uses env, fs, alloc
 {
     let mut mode = [0u8;32];
     let n = os_arg(1, &mut mode);
     let mut extra = [0u8;1];
+    if n == 12 && equal(&mode[0..12],b"linked-stack") {
+        let last = os_arg(4,&mut extra);
+        if last != -2 { return None; }
+        let entries = input(2)?;
+        let observed = input(3)?;
+        let selection = compact(&entries)?;
+        let trace = compact(&observed)?;
+        return linked_stack(&selection,&trace);
+    }
+    if n == 15 && equal(&mode[0..15],b"linked-controls") {
+        let entries = input(2)?;
+        let options = input(3)?;
+        let selection = compact(&entries)?;
+        let request = compact(&options)?;
+        return linked_controls(&selection,&request);
+    }
     if n == 9 && equal(&mode[0..9],b"formatter") {
         let last = os_arg(7,&mut extra);
         if last != -2 { return None; }

@@ -9,6 +9,13 @@ use std::byte_writer::hex_bytes;
 use std::byte_writer::finish;
 use std::bytes::equal;
 use std::bytes::find;
+use std::bytes::occurrences;
+use std::bytes::starts_with;
+use std::decimal::is_canonical_integer;
+use std::json::end;
+use std::lean_reports::matches_axioms;
+use std::source_text::replace_all;
+use std::source_text::replace_span;
 use std::file_args::read_argument;
 use std::hex::decode;
 use std::json::count;
@@ -61,6 +68,61 @@ fn scenario(out: &mut Writer, title: &[u8], config: &[u8], output: &[u8], status
     Some(())
 }
 
+fn pair_status(data: &[u8]) -> u64 {
+    let first = if data.len() > 0 { data[0] as u64 } else { 23u64 };
+    let second = if data.len() > 1 { data[1] as u64 } else { 7u64 };
+    (256 + first - second) % 256
+}
+
+// Generate stdin for the interpreter and independently require a complete,
+// ordered transcript of successful runs. The release authorizes the exact
+// Core through receipt_checks. Writers' stdout is consumed by the PE proof.
+fn reference(out: &mut Writer, d: &[u8], checking: bool) -> Option<()> uses alloc {
+    let name = text(&d, b"name")?;
+    let pair = equal(&name, b"pair");
+    let octet = equal(&name, b"octet");
+    let inputs = array_offsets(&d, field(&d, 0, b"pairs"))?;
+    let rows = array_offsets(&d, field(&d, 0, b"runs"))?;
+    let total = if pair { inputs.len() } else if octet { 257usize } else { 1usize };
+    if total == 0 || (checking && rows.len() != total) { return None; }
+    put(&mut out, b"[");
+    for i in 0usize..total {
+        let mut input = writer();
+        let mut status = 0u64;
+        if pair {
+            if i >= inputs.len() { return None; }
+            let word = string(&d, inputs[i])?;
+            let data = decode(&word)?;
+            if (i == 0) != (data.len() == 0) { return None; }
+            status = pair_status(&data);
+            hex_bytes(&mut input, &data, false);
+        } else if octet {
+            if i == 0 { status = 77; }
+            else {
+                if i > 256 { return None; }
+                let byte = [(i-1) as u8];
+                hex_bytes(&mut input, &byte, false);
+                status = (i as u64) % 256;
+            }
+        } else if equal(&name, b"workspace") { status = 36; }
+        let hex = finish(input)?;
+        if checking {
+            if i >= rows.len() { return None; }
+            let pos = rows[i];
+            if count(&d, pos)? != 3 { return None; }
+            let actual = string(&d, item(&d, pos, 0))?;
+            let output = string(&d, item(&d, pos, 1))?;
+            let data = decode(&output)?;
+            if !equal(&hex, &actual) || ((pair || octet) && data.len() != 0) ||
+               unsigned(&d, item(&d, pos, 2))? != status { return None; }
+        }
+        if i > 0 { put(&mut out, b","); }
+        quoted(&mut out, &hex)?;
+    }
+    put(&mut out, b"]");
+    Some(())
+}
+
 fn pairs(out: &mut Writer, d: &[u8], samples: bool) -> Option<()> uses alloc {
     let inputs = array_offsets(&d, field(&d, 0, b"pairs"))?;
     if inputs.len() == 0 { return None; }
@@ -68,9 +130,7 @@ fn pairs(out: &mut Writer, d: &[u8], samples: bool) -> Option<()> uses alloc {
         if i >= inputs.len() { return None; }
         let value = string(&d, inputs[i])?;
         let data = decode(&value)?;
-        let first = if data.len() > 0 { data[0] as u64 } else { 23u64 };
-        let second = if data.len() > 1 { data[1] as u64 } else { 7u64 };
-        let status = (256 + first - second) % 256;
+        let status = pair_status(&data);
         let mut cfg = writer();
         put(&mut cfg, b"input := [");
         for j in 0usize..data.len() {
@@ -310,6 +370,110 @@ fn reader(d: &[u8], prelude: Vec<u8>, template: &[u8]) -> Option<Vec<u8>> uses a
     render(&template, &fields)
 }
 
+// Locate the instruction in the file using the independently parsed PE
+// layout. Reject aliases in the file and edits that miss the text section.
+fn trap_entry(image: &[u8], layout: &[u8], trap: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let code = bytes(&layout, b"bytes")?;
+    let base = value(&layout, b"code")?;
+    let entry = value(&layout, b"entry")?;
+    if code.len() == 0 || occurrences(&image, &code) != 1 || entry < base { return None; }
+    let delta = entry - base;
+    if delta > (code.len() as u64) { return None; }
+    let pos = find(&image, &code, 0);
+    let offset = delta as usize;
+    if pos > image.len() || code.len() > image.len() - pos || offset > code.len() ||
+       trap.len() > code.len() - offset { return None; }
+    let start = pos + offset;
+    if start > image.len() || trap.len() > image.len() - start { return None; }
+    replace_span(&image, start, start + trap.len(), &trap)
+}
+
+fn observed(out: &mut Writer, data: &[u8], status: u64) uses alloc {
+    put(&mut out, b"⟨");
+    decimal_bytes(&mut out, &data, true);
+    put(&mut out, b", ");
+    number(&mut out, status);
+    put(&mut out, b", [], []⟩\n");
+}
+
+fn controls(out: &mut Writer, d: &[u8]) -> Option<()> uses alloc {
+    let image = bytes(&d, b"image")?;
+    let output = bytes(&d, b"output")?;
+    let status = value(&d, b"status")?;
+    let layout = field(&d, 0, b"layout");
+    let stop = end(&d, layout);
+    if layout >= stop || stop > d.len() || image.len() == 0 || output.len() == 0 ||
+       status > 255 || output[0] == 84 { return None; }
+    let changed = replace_span(&output, 0, 1, b"T")?;
+    let literal = replace_unique(&image, b"true ", b"True ")?;
+    let wrong_api = replace_all(&image, b"WriteFile", b"OtherFile")?;
+    if equal(&wrong_api, &image) { return None; }
+    put(&mut out, b"\n#guard (program.bind fun p => run p 1 (initial p)).isNone\n");
+    put(&mut out, b"#guard observe program {} != some ");
+    observed(&mut out, &output, status + 1);
+    put(&mut out, b"#guard observe program {} != some ");
+    observed(&mut out, &changed, status);
+    let arm = is_value(&d, field(&d, 0, b"arch"), b"\"aarch64\"");
+    let stopped = if arm {
+        program(&mut out, b"{\"arch\":\"x86_64\"}", b"", b"wrongTarget", &image)?;
+        trap_entry(&image, &d[layout..stop], b"\x00\x00\x20\xd4")?
+    } else {
+        program(&mut out, b"{\"arch\":\"aarch64\"}", b"", b"wrongTarget", &image)?;
+        trap_entry(&image, &d[layout..stop], b"\xcc")?
+    };
+    put(&mut out, b"\n#guard wrongTarget.isNone\n");
+    program(&mut out, &d, b"", b"wrongAPI", &wrong_api)?;
+    put(&mut out, b"\n#guard wrongAPI.isNone\n");
+    program(&mut out, &d, b"", b"truncated", &image[0..image.len()-1])?;
+    put(&mut out, b"\n#guard truncated.isNone\n");
+    program(&mut out, &d, b"", b"trapped", &stopped)?;
+    put(&mut out, b"\n#guard trapped.isSome && (observe trapped {}).isNone\n");
+    program(&mut out, &d, b"", b"edited", &literal)?;
+    put(&mut out, b"\n#guard observe edited {} == some ");
+    observed(&mut out, &changed, status);
+    Some(())
+}
+
+fn dependencies(line: &[u8], name: &[u8]) -> bool uses alloc {
+    matches_axioms(&line, &name, b"propext, Classical.choice, Quot.sound")
+}
+
+// Keep the transcript in declaration order, including the separate suffix
+// theorem. The step count is a Lean Nat and must be printed in full.
+fn check_log(out: &mut Writer, d: &[u8]) -> Option<()> uses alloc {
+    let names = array_offsets(&d, field(&d, 0, b"names"))?;
+    let lines = array_offsets(&d, field(&d, 0, b"log"))?;
+    let mut suffix = false;
+    let mut j = 0usize;
+    put(&mut out, b"{");
+    for i in 0usize..names.len() {
+        if i >= names.len() || j >= lines.len() || lines.len() - j < 2 { return None; }
+        let name = string(&d, names[i])?;
+        let count = string(&d, lines[j])?;
+        if j + 1 >= lines.len() { return None; }
+        let report = string(&d, lines[j+1])?;
+        if !dependencies(&report, &name) || !starts_with(&count, b"Except.ok ") ||
+           count.len() <= 10 || count[10] == 45 || !is_canonical_integer(&count[10..count.len()]) {
+            return None;
+        }
+        if equal(&name, b"pair_1122") { suffix = true; }
+        if i > 0 { put(&mut out, b","); }
+        quoted(&mut out, &name)?;
+        put(&mut out, b":");
+        put(&mut out, &count[10..count.len()]);
+        j = j + 2;
+    }
+    if suffix {
+        if j >= lines.len() { return None; }
+        let last = string(&d, lines[j])?;
+        if !dependencies(&last, b"pair_suffix") { return None; }
+        j = j + 1;
+    }
+    if j != lines.len() { return None; }
+    put(&mut out, b"}");
+    Some(())
+}
+
 fn run() -> Option<Vec<u8>> uses env, fs, alloc {
     let request = read_argument(1, 67108864)?;
     let d = compact(&request)?;
@@ -320,6 +484,12 @@ fn run() -> Option<Vec<u8>> uses env, fs, alloc {
         if equal(&mode, b"samples") { pairs(&mut out, &d, true)?; }
         else { cases(&mut out, &d)?; }
         put(&mut out, b"]");
+    } else if equal(&mode, b"inputs") || equal(&mode, b"reference") {
+        reference(&mut out, &d, equal(&mode, b"reference"))?;
+    } else if equal(&mode, b"controls") {
+        controls(&mut out, &d)?;
+    } else if equal(&mode, b"log") {
+        check_log(&mut out, &d)?;
     } else if equal(&mode, b"program") {
         let image = bytes(&d, b"image")?;
         let name = text(&d, b"name")?;

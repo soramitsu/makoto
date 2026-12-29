@@ -39,6 +39,11 @@ class Stack:
     offset: int
 
 
+@lru_cache(maxsize=128)
+def logic_mask(instruction):
+    return int(run_checker("release/public_preflight", ["mask"], [encoded(instruction)]))
+
+
 def lit(n):
     return Word(num(n,64), n & MASK)
 
@@ -397,7 +402,6 @@ class FramePath:
                 p=rn(n,True)
                 self.access(self.op(p,"+",lit(signed(w>>12&511,9))),4,rn(d))
             elif w&0x7f800000 in (0x12000000,0x32000000):  # AND or ORR immediate, W/X
-                from crc16 import logic_mask
                 v=rn(n) if w>>31 else self.resize(self.resize(rn(n),32),64)
                 self.reg[d]=self.op(v,"|||" if w&(1<<29) else "&&&",lit(logic_mask(w)))
             elif w&0xfffffc00 in (0xd3482c00,0xd3441c00):  # UBFX Xd,Xn,#8/#4,#4
@@ -787,8 +791,8 @@ def public_case(image, length, width, align, valid):
 def public_observations(work, stage, archive):
     """Supply independent live terms and compiled proof observations to public_frame."""
     from concurrent.futures import ThreadPoolExecutor
-    from crc64_edges import check_machine
-    from release.checksum_domains import crc_progress
+    from core_binding import crc64_replay as check_machine
+    from core_binding import crc_progress
 
     request = json.loads((work / "request").read_bytes())
     binary = stage / "libnorito_string.dylib"

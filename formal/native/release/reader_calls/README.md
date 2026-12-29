@@ -30,7 +30,7 @@ projection unchanged. A separate 48-case Text forwarding table comes
 from the encoder evaluator. The optional Lean check accepts its original
 proof and rejects a changed result. For the linked controls use
 
-    python3 -B formal/native/release/controls/replay.py container "$image" "$core"
+    sh formal/native/release/controls.sh container "$image" "$core"
 
 These fixtures exercise the interpreter and theorem projection. Complete
 release verification also binds the Core, establishes the callees and

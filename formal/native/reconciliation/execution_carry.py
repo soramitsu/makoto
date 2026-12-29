@@ -11,7 +11,8 @@ import execution_helpers as helpers
 import execution_helpers_paths as path
 import execution_writes as writes
 import operand_proofs as proof
-from open_operands import abi, base, check, dims, read, read_open
+import execution_dimensions as dims
+from execution_dimensions import abi, parent as base, check, read
 
 driver, digest = helpers.native.driver,helpers.digest
 REPORT = "517e46d995387b89f2e2b95c42e016126721552ac4888c98e64f10ae1f98439c"
@@ -77,7 +78,7 @@ def load(a):
     traces = json.loads(artifact["traces.json"])
     rows = [r for r in json.loads(artifact["bindings.json"])
             if any(name.endswith(("a32_carry","t32_carry")) for name in r[6])]
-    history = {r[:3]:r[3:] for r in read_open(a.arm,a.root)
+    history = {r[:3]:r[3:8] for r in dims.open_positions(a.arm,a.root)
                if r[6][0]=="writes" and "32_carry" in str(r[6])}
     check(len(rows) == len(history) == 34 and len({tuple(r[:2]) for r in rows}) == 17 and
           {tuple(r[:3]) for r in rows} == history.keys(),"incomplete carry positions")

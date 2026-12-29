@@ -1,7 +1,7 @@
 """Executable integer and register semantics of the selected Sail expression trees."""
 import operator
 
-from open_operands import check
+from execution_dimensions import check
 
 
 def mask(w):

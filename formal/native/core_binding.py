@@ -54,9 +54,9 @@ def _checker(package, *, binary=None):
         shutil.copy2(root / "core_tree/Kamotsu.toml", library)
         stage = stage / "windows/core_sources"
         stage.mkdir(parents=True)
-    elif source in (root / "frame_obligations", root / "frame_trace"):
-        dependencies = ["frame_distance"]
-        if source.name == "frame_trace":
+    elif source in (root / "frame_obligations", root / "frame_trace", root / "frame_closed", root / "ccitt_machine"):
+        dependencies = [] if source.name in ("frame_closed", "ccitt_machine") else ["frame_distance"]
+        if source.name != "frame_obligations":
             dependencies.extend(["word_terms", "frame_machine"])
         for dependency in dependencies:
             library = stage / dependency
@@ -150,6 +150,212 @@ def formatter_cache(core):
     return run_checker("release/literal_machine", ["symbol"], [encoded([fn["name"] for fn in core["fns"]])]).decode()
 
 
+CRC_HELPER = "_mk_crc64_xz_copy"
+
+
+def closed_inputs(image, core):
+    program = encoded(core)
+    return [image.data, program, run_checker("image", ["index"], [image.data]),
+            run_checker("image", ["ranges"], [image.data, program]),
+            run_checker("image", ["code"], [image.data, encoded([CRC_HELPER])])]
+
+
+def closed_observations(image, core):
+    rows = json.loads(run_checker("frame_closed", ["observe"], closed_inputs(image, core)))
+    return {row["fid"]: row for row in rows}
+
+
+def frame_inputs(image, core, name):
+    program = encoded(core)
+    ranges = run_checker("image", ["ranges"], [image.data, program])
+    if name == "write_header":
+        plan = "header"
+        links = run_checker("image", ["linkage"], [image.data])
+    elif name == "inspect_header_bounded":
+        plan, links = "bounded", b"[]"
+    else:
+        plan = "writer"
+        if name in ("inspect_header", "open_frame"):
+            bounded = any(fn["name"] == {"module":"frame", "name":"inspect_header_bounded"} for fn in core["fns"])
+            plan = "stream" if bounded else "reader"
+        links = run_checker("image", ["code"], [image.data, encoded([CRC_HELPER])])
+    query = HERE / "frame_trace" / (plan + ".json")
+    selection = run_checker("core_tables", ["select"], [program, query.read_bytes(), ranges, image.data])
+    return [selection, links]
+
+
+def frame_packet(image, core, name, *args):
+    return json.loads(run_checker("frame_trace", [name], frame_inputs(image, core, name), trailing=args))
+
+
+def linked_entries(image, core, package):
+    """Bind linked entries and specifications to one checked program."""
+    program = encoded(core)
+    ranges = run_checker("image", ["ranges"], [image.data, program])
+    query = (HERE / package / "selection.json").read_bytes()
+    return run_checker("core_tables", ["select"], [program, query, ranges, image.data])
+
+
+def crc16(image, core, *, release=False):
+    entries = linked_entries(image, core, "ccitt_machine")
+    constants = (HERE / "ccitt_machine/constants.json").read_bytes()
+    table = run_checker("image", ["constants"], [image.data, constants])
+    mode = "release" if release else "checked"
+    return json.loads(run_checker("ccitt_machine", [mode], [entries, table]))
+
+
+def crc64_replay(path, symbol, mutations, proof_dir=None):
+    """Use the standalone native driver and collect its verified receipt."""
+    with tempfile.TemporaryDirectory(prefix="crc64-replay-") as temp:
+        record = Path(temp) / "report"
+        cmd = ["sh", HERE / "crc64_edges.sh", "--image", path, "--symbol", symbol, "--receipt", record]
+        if mutations:
+            cmd.append("--mutations")
+        if proof_dir is not None:
+            cmd.extend(["--proof-dir", proof_dir])
+        env = dict(os.environ, MAKOTO_IMAGE_READER=str(checker_path("image")),
+                   MAKOTO_CRC64_MACHINE=str(checker_path("crc64_machine")))
+        subprocess.run(cmd, check=True, env=env)
+        return json.loads(record.read_bytes())
+
+
+def crc64_wrapper(image, core, helper):
+    program = encoded(core)
+    ranges = run_checker("image", ["ranges"], [image.data, program])
+    plan = (HERE / "crc64_machine/wrapper.json").read_bytes()
+    entries = run_checker("core_tables", ["select"], [program, plan, ranges, image.data])
+    body = run_checker("image", ["code"], [image.data, encoded([CRC_HELPER])])
+    return json.loads(run_checker("crc64_machine", ["wrapper"],
+                                  [program, entries, body, image.data, encoded(helper)]))
+
+
+def crc64_memory(image, direct, out):
+    env = dict(os.environ, MAKOTO_IMAGE_READER=str(checker_path("image")),
+               MAKOTO_CRC64_MACHINE=str(checker_path("crc64_machine")),
+               MAKOTO_LINK_MARKS=str(checker_path("release/link_marks")),
+               MAKOTO_CRC_BINDINGS=str(checker_path("release/crc_bindings")))
+    subprocess.run(["sh", HERE / "release/crc64_memory.sh", image, direct, out], check=True, env=env)
+
+
+def _tools(*packages):
+    env = os.environ.copy()
+    for package in packages:
+        key = "IMAGE_READER" if package == "image" else Path(package).name.upper()
+        env["MAKOTO_" + key] = str(checker_path(package))
+    return env
+
+
+def utf8_controls(image, core):
+    env = _tools("image", "core_tables", "utf8_machine", "release/controls")
+    cmd = ["sh", HERE / "release/controls.sh", "utf8", image, core, "--release"]
+    output = subprocess.check_output(cmd, text=True, env=env)
+    lines = output.splitlines()
+    if not lines or lines[-1] != f"{len(lines)-1} mutations rejected.":
+        raise ValueError("invalid linked UTF-8 rejection inventory")
+    print("\n".join(lines[:-1]))
+    return len(lines)-1
+
+
+def _linked_job(tool, image, core, out, packages, *args):
+    cmd = ["sh", HERE / "release" / tool, "--image", image, "--out", out]
+    cmd.extend(["--core", core] if core is not None else ["--timed"])
+    cmd.extend(args)
+    return subprocess.check_output(cmd, env=_tools("image", *packages))
+
+
+def crc_progress(imagefile, corefile, out, previous=None):
+    packages = ["crc64_machine", "release/crc_rank"]
+    if corefile is not None:
+        packages.append("core_tables")
+    args = [] if previous is None else ["--replay", previous]
+    _linked_job("crc64_progress.sh", imagefile, corefile, out, packages, *args)
+    return json.loads((out / "progress.json").read_bytes())
+
+
+def checksum_domains(imagefile, corefile, out, previous=None):
+    packages = ["core_tables", "frame_trace", "frame_closed", "release/crc_loans"]
+    args = [] if previous is None else ["--replay", previous]
+    _linked_job("checksum_domains.sh", imagefile, corefile, out, packages, *args)
+    return json.loads((out / "domains.json").read_bytes())
+
+
+def forward_domains(imagefile, corefile, out, previous=None):
+    packages = ["core_tables", "checked_calls", "checked_buffers", "text_object", "release/writer_domains"]
+    args = [] if previous is None else ["--replay", previous]
+    _linked_job("forward_domains.sh", imagefile, corefile, out, packages, *args)
+    return json.loads((out / "domains.json").read_bytes())
+
+
+def _frame_files(temp, image, core):
+    binary, program = Path(temp) / "image", Path(temp) / "core"
+    binary.write_bytes(image.data)
+    program.write_bytes(core.read_bytes() if isinstance(core, Path) else encoded(core))
+    return binary, program
+
+
+def prefix_progress(image, core, out, previous=None):
+    with tempfile.TemporaryDirectory(prefix="crc16-input-") as tmp:
+        inputs = _frame_files(tmp, image, core)
+        packages = ["core_tables", "ccitt_machine", "release/crc_bindings"]
+        args = [] if previous is None else ["--replay", previous]
+        _linked_job("crc16_progress.sh", *inputs, out, packages, *args)
+        return json.loads((out / "progress.json").read_bytes())
+
+
+def crc_span(image, core, helper, out):
+    with tempfile.TemporaryDirectory(prefix="crc64-span-") as tmp:
+        inputs = _frame_files(tmp, image, core)
+        record = Path(tmp) / "helper"
+        record.write_bytes(encoded(helper))
+        packages = ["core_tables", "release/crc_bindings"]
+        return json.loads(_linked_job("checksum_domains.sh", *inputs, out, packages, "--helper", record))
+
+
+def crc_read_sources(image, phase, caller=None):
+    with tempfile.TemporaryDirectory(prefix="crc64-read-") as tmp:
+        path = Path(tmp) / "image"
+        path.write_bytes(image.data)
+        cmd = ["sh", HERE / "release/crc_schedule/linked.sh", path, phase]
+        if caller is not None:
+            file = Path(tmp) / "caller"
+            file.write_text(caller)
+            cmd.append(file)
+        env = _tools("image", "crc64_machine", "release/crc_schedule")
+        return json.loads(subprocess.check_output(cmd, env=env))
+
+
+def frame_observation(image, core, mode, site=None):
+    with tempfile.TemporaryDirectory(prefix="frame-observe-") as tmp:
+        cmd = ["sh", HERE / "release/term_projection/linked.sh", *_frame_files(tmp, image, core), mode]
+        if site is not None:
+            cmd.append(str(site))
+        env = _tools("image", "core_tables", "frame_trace", "release/term_projection")
+        output = subprocess.check_output(cmd, env=env).decode()
+        if mode == "open-calls":
+            return output
+        if mode in ("crc-reader", "crc-writer", "open-result"):
+            record, source = output.split("\n", 1)
+            return source, json.loads(record)
+        return json.loads(output)
+
+
+def header_replay(mode, image, core, out, *dependencies):
+    records = {"slots":"link-slot-header", "frame":"link-slot-frame-writer",
+               "result":"link-slot-header-result", "streaming":"streaming-header", "progress":"header-progress"}
+    with tempfile.TemporaryDirectory(prefix="header-replay-") as temp:
+        binary, program = _frame_files(temp, image, core)
+        packages = ["image", "core_tables", "frame_trace", "frame_obligations",
+                    "release/term_projection", "release/header_receipts"]
+        if mode == "streaming":
+            packages.append("release/frame_paths")
+        env = _tools(*packages)
+        args = ["sh", HERE / "release/link_slot_memory_header.sh", binary, program, out]
+        if mode != "slots":
+            args.extend(["--" + mode, *dependencies])
+        subprocess.run(args, env=env, stdout=subprocess.DEVNULL, check=True)
+        return json.loads((out / (records[mode] + ".json")).read_bytes())
+
+
 def frame_replay(mode, image, core, out):
     """Use the standalone linked-frame observer on in-memory suite inputs."""
     with tempfile.TemporaryDirectory(prefix="frame-replay-") as temp:
@@ -157,6 +363,11 @@ def frame_replay(mode, image, core, out):
         binary.write_bytes(image.data)
         program.write_bytes(encoded(core))
         env = os.environ.copy()
+        if mode == "closed":
+            env["MAKOTO_IMAGE_READER"] = str(checker_path("image"))
+            env["MAKOTO_FRAME_CLOSED"] = str(checker_path("frame_closed"))
+            args = ["sh", HERE / "frame_closed.sh", binary, program, "--output", out]
+            return json.loads(subprocess.check_output(args, env=env))
         for package in ("image", "core_tables", "frame_trace", "frame_obligations"):
             key = "IMAGE_READER" if package == "image" else package.upper()
             env["MAKOTO_" + key] = str(checker_path(package))
@@ -180,9 +391,7 @@ def frame_replay(mode, image, core, out):
 def literal_replay(mode, image, core, out, *dependencies, replay=None, vector=None, scalar=None):
     """Pass in-memory suite inputs to the standalone native replay commands."""
     with tempfile.TemporaryDirectory(prefix="literal-replay-") as temp:
-        binary, program = Path(temp) / "image", Path(temp) / "core"
-        binary.write_bytes(image.data)
-        program.write_bytes(core.read_bytes() if isinstance(core, Path) else encoded(core))
+        binary, program = _frame_files(temp, image, core)
         packages = ["image", "core_tables", "release/literal_machine"]
         if mode in ("public", "cache"):
             packages.append("frame_obligations")
@@ -196,10 +405,7 @@ def literal_replay(mode, image, core, out, *dependencies, replay=None, vector=No
             packages.append("release/slot_claims")
         if mode == "domains":
             packages.append("release/literal_loans")
-        env = os.environ.copy()
-        for package in packages:
-            key = "IMAGE_READER" if package == "image" else Path(package).name.upper()
-            env["MAKOTO_" + key] = str(checker_path(package))
+        env = _tools(*packages)
         if mode in ("public", "cache"):
             def entry(label, folder):
                 args = ["sh", HERE / "literal_io.sh", binary, program, "--entry", label, "--output", folder]
@@ -238,6 +444,30 @@ def padding(folder):
     audit_module(folder, "FramePadding")
 
 
+def release_lean(folder, module, source, *, sat=False, previous=None, paths=()):
+    """Compile a regenerated release statement and check its object and any SAT proof."""
+    folder = Path(folder).resolve()
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / (module + ".lean")
+    path.write_text(source)
+    env = dict(os.environ, LEAN_PATH=os.pathsep.join(map(str, (folder, *paths))))
+    flags = []
+    if sat:
+        flags.append(f"-Dsat.solver={HERE / 'core_lrat.sh'}")
+        env["MAKOTO_CORE_LRAT_DIR"] = str(folder)
+        if previous is not None:
+            env["MAKOTO_CORE_REPLAY_DIR"] = str(previous)
+        else:
+            env.pop("MAKOTO_CORE_REPLAY_DIR", None)
+            env["MAKOTO_CORE_CADICAL"] = subprocess.check_output(
+                ["lake", "env", "which", "cadical"], cwd=FORMAL, text=True).strip()
+    subprocess.run(["lean", *flags, "-DwarningAsError=true", "-R", folder,
+                    "-o", path.with_suffix(".olean"), path], cwd=FORMAL, env=env, check=True)
+    subprocess.run(["leanchecker", module], cwd=FORMAL, env=env, check=True)
+    if sat:
+        replay(folder / "problem.cnf", folder / "refutation.lrat")
+
+
 def verify_frame(folder, module, theorem, source, *, namespace_audit=False):
     """Run Lean and both replay checks on the Makoto-generated frame obligation."""
     mode = "scoped" if namespace_audit else "theorem"
@@ -250,14 +480,7 @@ def verify_frame(folder, module, theorem, source, *, namespace_audit=False):
         audit_module(folder, "SliceDistance")
     elif dependency != b"plain":
         raise ValueError("unexpected frame proof dependency")
-    path = folder / (module + ".lean")
-    path.write_bytes(text)
-    cadical = subprocess.check_output(["lake", "env", "which", "cadical"], cwd=FORMAL, text=True).strip()
-    env = dict(os.environ, LEAN_PATH=str(folder), MAKOTO_CORE_LRAT_DIR=str(folder), MAKOTO_CORE_CADICAL=cadical)
-    subprocess.run(["lean", f"-Dsat.solver={HERE / 'core_lrat.sh'}", "-DwarningAsError=true", "-R", folder,
-                    "-o", path.with_suffix(".olean"), path], cwd=FORMAL, env=env, check=True)
-    subprocess.run(["leanchecker", module], cwd=FORMAL, env=env, check=True)
-    replay(folder / "problem.cnf", folder / "refutation.lrat")
+    release_lean(folder, module, text.decode(), sat=True)
 
 
 def _module_check(mode, data):

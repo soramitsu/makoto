@@ -20,6 +20,14 @@ Locally added sources cannot replace inherited modules.
 | Driver option | Inputs and output |
 | --- | --- |
 | `--interaction` | Replay the two [interaction modules](interaction.json) without a packet |
+| `--run-trials` | [Generate and compare the scalar helper observations](../operand_trials/README.md) |
+| `--run-scalar` | [Resolve the scalar forms](../scalar_forms/README.md), check immediate guards and generate 201 typed expressions |
+| `--run-arithmetic` | [Generate the integer range lemmas](../execution-write-arithmetic.md) and check the three signed shifts |
+| `--run-closure` | Assemble the [closed argument programs](../operand_catalog/README.md) from all three operand families |
+| `--run-entry` | Match [helper replies and condition reads](../execution-sites.md) to their call coordinates |
+| `--run-requests` | [Pair early helper requests](../request_sites/README.md) and render their Lean source |
+| `--run-flow` | [Check physical control flow](../decoder_flow/README.md) against lexical event paths |
+| `--run-sites` | Build the [ordered table](../ordered_sites/src/main.mkt) of 11,235 execution calls |
 | `--run-plain` | Scan writes, locals and scalar guards for [4,817 programs](../site_tables/README.md) |
 | `--run-guarded` | Match 71 guarded sites to early paths |
 | `--run-builtin` | Resolve the helper rules at 330 further sites |

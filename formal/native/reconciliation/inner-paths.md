@@ -23,7 +23,7 @@ matter before comparing the arguments.
 
 ### Early events
 
-[The reader](inner_stream.py) checks the field order and widths, ordered
+[The reader](inner_events/README.md) checks the field order and widths, ordered
 source calls, C targets and argument names against the earlier packet.
 [Predicate reconstruction](inner_predicates.py) follows a C temporary
 back to the write at the point of the test. It compares the Sail
@@ -59,7 +59,7 @@ by the reader. Lean does not parse either original language.
 
 ### Independent control-flow check
 
-[The graph reader](inner_flow.py) traverses 894,259 normalized C lines
+[The graph reader](decoder_flow/README.md) traverses 894,259 normalized C lines
 including 39,457 conditional branches and 52,995 direct jumps. It
 resolves labels and braces separately from the lexical guard stack.
 Each conditional gets a Boolean variable at its statement position.
@@ -117,7 +117,7 @@ IT, bit scans and the two branch compatibility predicates.
 
 ### All helper requests
 
-[The request reader](inner_requests.py) matches the complete argument
+[The request reader](request_sites/README.md) matches the complete argument
 lists at 88 helper events across 86 decoders, with 196 argument
 expressions. Matching a name alone would conflate repeated events.
 [The lookup proof](InnerLocations.lean) pairs the actual 3,909 decoder
@@ -271,7 +271,7 @@ check_inner() {
   shift
   local runner=("$d/inner_$name.py")
   case "$name" in
-    join|plain|guarded|builtin|expand|masks|chain|selected|invocation) runner=("$d/operand_proofs.py" "--run-$name") ;;
+    join|plain|guarded|builtin|expand|masks|requests|flow|chain|selected|invocation) runner=("$d/operand_proofs.py" "--run-$name") ;;
   esac
   python3.12 -OBS "${runner[@]}" "$@" --out "$work/$name" --lean-bin "$leanbin"
 }

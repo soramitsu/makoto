@@ -1,0 +1,115 @@
+// Convert IEEE binary16, binary32 and binary64 through integer magnitudes.
+// No arithmetic here depends on the ambient floating-point environment.
+struct Layout {
+    fraction: u32,
+    bias: u32,
+}
+
+fn layout(width: u32) -> Option<Layout>
+    ensures match result {
+        Some(_) => width == 16 || width == 32 || width == 64,
+        None => true,
+    }
+{
+    if width == 16 { return Some(Layout { fraction: 10, bias: 15 }); }
+    if width == 32 { return Some(Layout { fraction: 23, bias: 127 }); }
+    if width == 64 { return Some(Layout { fraction: 52, bias: 1023 }); }
+    None
+}
+
+fn mask(width: u32) -> u64 {
+    if width >= 64 { return u64::MAX; }
+    (1u64 <<% width) -% 1
+}
+
+fn conversion(bits: u64, invalid: bool, overflow: bool, inexact: bool) -> Conversion
+    ensures result.bits == bits && result.invalid == invalid && result.overflow == overflow &&
+            result.inexact == inexact
+{
+    Conversion { bits: bits, invalid: invalid, overflow: overflow, inexact: inexact }
+}
+
+// Drop low bits once. For shifts past the significand, directed rounding
+// can still raise a tiny nonzero magnitude to one.
+fn round_right(n: u64, drop: u32, negative: bool, mode: u8) -> Conversion {
+    if drop == 0 || n == 0 { return conversion(n,false,false,false); }
+    let whole = if drop < 64 { n >> drop } else { 0u64 };
+    let rem = n & mask(drop);
+    if rem == 0 { return conversion(whole,false,false,false); }
+    let half = if drop <= 64 { 1u64 <<% (drop-1) } else { 0u64 };
+    let nearest = drop <= 64 && (rem > half || (rem == half && (mode == 4 || (whole & 1) == 1)));
+    let up = if mode == 0 || mode == 4 { nearest }
+             else { (mode == 1 && !negative) || (mode == 2 && negative) };
+    conversion(if up { whole +% 1 } else { whole },false,false,true)
+}
+
+pub fn from_integer(bits: u64, width: u32, unsigned: bool, target: u32, mode: u8) -> Option<Conversion> {
+    if width == 0 || width > 64 || mode > 4 { return None; }
+    let fmt = layout(target)?;
+    if target == 0 || target > 64 || fmt.fraction >= 63 { return None; }
+    let raw = bits & mask(width);
+    if raw == 0 { return Some(conversion(0,false,false,false)); }
+    let negative = !unsigned && (raw >> (width-1)) == 1;
+    let sign = if negative { 1u64 <<% (target-1) } else { 0u64 };
+    let magnitude = if negative { (0u64 -% raw) & mask(width) } else { raw };
+    let mut exponent = 0u32;
+    let mut scan = magnitude;
+    for bit in 0usize..63 {
+        if scan <= 1 { break; }
+        exponent = exponent +% 1;
+        scan >>= 1;
+    }
+    let mut rounded = if exponent < fmt.fraction {
+        conversion(magnitude <<% (fmt.fraction-exponent),false,false,false)
+    } else {
+        round_right(magnitude,exponent-fmt.fraction,negative,mode)
+    };
+    // Rounding just below a power of two can promote the exponent.
+    if rounded.bits == (2u64 <<% fmt.fraction) {
+        rounded.bits >>= 1;
+        exponent = exponent +% 1;
+    }
+    if exponent > fmt.bias {
+        let infinity = mode == 0 || mode == 4 || (mode == 1 && !negative) || (mode == 2 && negative);
+        let top = ((2u64 *% (fmt.bias as u64)) +% 1) <<% fmt.fraction;
+        let value = if infinity { top } else { top -% 1 };
+        return Some(conversion(sign | value,false,true,true));
+    }
+    let biased = ((exponent +% fmt.bias) as u64) <<% fmt.fraction;
+    let value = sign | biased | (rounded.bits & mask(fmt.fraction));
+    Some(conversion(value,false,false,rounded.inexact))
+}
+
+pub fn to_integer(bits: u64, width: u32, target: u32, unsigned: bool, mode: u8) -> Option<Conversion> {
+    if target == 0 || target > 64 || mode > 4 { return None; }
+    let fmt = layout(width)?;
+    if width == 0 || width > 64 || fmt.fraction >= 63 { return None; }
+    let negative = ((bits >> (width-1)) & 1) != 0;
+    let fraction = bits & mask(fmt.fraction);
+    let special = (2u32 *% fmt.bias) +% 1;
+    let exponent = ((bits >> fmt.fraction) as% u32) & special;
+    let sign = 1u64 <<% (target-1);
+    let low = if unsigned { 0u64 } else { sign };
+    let high = if unsigned { mask(target) } else { sign -% 1 };
+    let saturated = if negative { low } else { high };
+    if exponent == special {
+        return Some(conversion(if fraction == 0 { saturated } else { 0u64 },true,false,false));
+    }
+    let limit = saturated;
+    let unit = 1u64 <<% fmt.fraction;
+    let mantissa = if exponent == 0 { fraction } else { fraction | unit };
+    let scale = if exponent == 0 { 1u32 } else { exponent };
+    let offset = fmt.bias +% fmt.fraction;
+    let magnitude = if scale > offset {
+        let shift = scale-offset;
+        if shift >= 64 || mantissa > (limit >> shift) {
+            return Some(conversion(saturated,true,false,false));
+        }
+        conversion(mantissa <<% shift,false,false,false)
+    } else {
+        round_right(mantissa,offset-scale,negative,mode)
+    };
+    if magnitude.bits > limit { return Some(conversion(saturated,true,false,false)); }
+    let value = if negative { (0u64 -% magnitude.bits) & mask(target) } else { magnitude.bits };
+    Some(conversion(value,false,false,magnitude.inexact))
+}

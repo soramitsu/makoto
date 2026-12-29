@@ -5,90 +5,84 @@ Use a trusted local checkout. --run points to delta-run. An offline
 replay never imports archived source or launches retained programs.
 """
 import argparse
+from functools import lru_cache
 import hashlib
 import json
 import os
 from pathlib import Path
 import platform
-import struct
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-import local_ref
 import mixes
 import projection_stats as stats
-import capture_probe as oracle
 
-CALLER = {
-    "projection.rs": "1a08152f18b79eb9deb1898c81c20925ee2e7af04a3e0113f1d60a40ee2be06b",
-    "projection_run.rs": "e02198e697f51dce3f18809687f54bd0171724b72156169ba0fd36c77e8fabb7",
-}
+AUDIT = HERE.parents[3] / "formal/native/reconciliation"
+INPUTS = "reconciliation/projection_inputs"
 OBSERVATION = "b3ded634681ce67d3aae28efd165e9c9cacaad2fbd6cd753f6251979ac4da49a"
 WIDTH = 65535
 CHECK = b"212428800 [27, 56, 72, 80, 6, 15, 0, 6]\n"
 COUNTS = [27, 56, 72, 80, 6, 15, 0, 6]
 RESULTS = {"elapsed.csv", "cpu.csv", "observation.json", "timings.json"}
 require = mixes.require
-digest, encode = oracle._digest, oracle._encode
+CAPTURE = "reconciliation/capture_rows"
+ROWS = 1_000_000
+SEED = 0x0123456789ABCDEF
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def encode(data):
+    return (json.dumps(data, sort_keys=True, indent=2, allow_nan=False) + "\n").encode("ascii")
+
+
+@lru_cache(maxsize=1)
+def toolchain():
+    return json.loads(mixes.arm.run_checker(CAPTURE, ["metadata"], []))
 
 
 def sources(run):
-    files = oracle._sources(run)
-    original = files["selfcheck.rs"]
-    start = original.index(b"fn ref_code(")
-    stop = original.index(b"/// Totals of a prefix", start)
-    # Keep the original checked u128 loop, including its own validation,
-    # separate from the matched shortcut and the fast path under test.
-    files["checked.rs"] = original[start:stop].replace(
-        b"ref_record(", b"checked_record(").replace(b"ref_code(", b"checked_code(")
-    files["selfcheck.rs"] = mixes.matching_reference(run, local_ref.DELTA)
-    for name, sha in CALLER.items():
-        files[name] = (HERE / name).read_bytes()
-        require(digest(files[name]) == sha, "changed projection source " + name)
-    return files
+    with TemporaryDirectory(prefix="measured-sources-") as tmp:
+        base, dest = Path(tmp) / "snapshot", Path(tmp) / "comparison"
+        base.mkdir()
+        dest.mkdir()
+        mixes.arm.run_checker(CAPTURE, ["snapshot", run, base], [])
+        hashes = json.loads(mixes.arm.run_checker(
+            INPUTS, ["sources", "boundary", base, HERE, AUDIT, dest], []))
+        return {name: (dest / name).read_bytes() for name in hashes}
 
 
 def compile_in(work, files):
-    version = subprocess.check_output(["rustc", "-vV"], text=True).splitlines()
-    require(version[0] == oracle.RUSTC and "host: " + oracle.HOST in version, "wrong compiler or host")
+    pins = toolchain()
+    mixes.arm.run_checker(CAPTURE, ["compiler"], [subprocess.check_output(["rustc", "-vV"])])
     for name, data in files.items():
         (work / name).write_bytes(data)
-    subprocess.run(["clang", *oracle.CC_FLAGS, "-c", "kernel.c", "-o", "kernel.o"], cwd=work, check=True)
-    require(digest((work / "kernel.o").read_bytes()) == oracle.OBJECT, "changed Makoto object")
-    subprocess.run(["rustc", *oracle.FLAGS, "-D", "warnings", "projection_run.rs", "-o", "project"],
+    subprocess.run(["clang", *pins["cc_flags"], "-c", "kernel.c", "-o", "kernel.o"], cwd=work, check=True)
+    mixes.arm.run_checker(CAPTURE, ["input", "kernel.o"], [(work / "kernel.o").read_bytes()])
+    subprocess.run(["rustc", *pins["flags"], "-D", "warnings", "projection_run.rs", "-o", "project"],
                    cwd=work, check=True)
     return work / "project"
 
 
 def columns(stream=None):
-    expected, retail, _ = oracle._retail()
-    require(digest(encode(retail)) == oracle.RETAIL_SHA256, "changed retail oracle")
-    require(retail["sums"] == list(stats.SUMS), "different seven totals")
-    chunks = []
-    for lo in range(0, oracle.ROWS, WIDTH):
-        hi = min(oracle.ROWS, lo+WIDTH)
-        header = struct.pack("<9Q", hi-lo, *([WIDTH]*8))
-        if stream is not None:
-            require(stream.read(len(header)) == header, f"wrong live length or capacity at {lo}")
-        block = hashlib.sha256()
-        for name, col, w in zip(oracle.NAMES, expected, oracle.WIDTHS, strict=True):
-            live = memoryview(col)[lo*w:hi*w]
-            if stream is not None:
-                require(stream.read(len(live)) == live, f"wrong {name} bytes at {lo}")
-            block.update(live)
-        chunks.append([lo, hi, block.hexdigest()])
-    if stream is not None:
-        require(stream.read(1) == b"", "trailing column bytes")
-    return {"chunks": chunks, "live_bytes": retail["bytes"], "sums": retail["sums"],
-            "column_sha256": retail["sha256"]}
+    if stream is None:
+        data = mixes.arm.run_checker(CAPTURE, ["chunks"], [])
+    else:
+        data = mixes.arm.run_checker(CAPTURE, ["check-chunks"], [stream.read(50_001_153)])
+    record = json.loads(data)
+    require(record["sums"] == list(stats.SUMS), "different seven totals")
+    return record
 
 
 def observation(files, report):
-    return {"source_sha256": {k: digest(b) for k,b in files.items()}, "rustc": oracle.RUSTC,
-            "host": oracle.HOST, "object_sha256": oracle.OBJECT,
+    pins = toolchain()
+    return {"source_sha256": {k: digest(b) for k,b in files.items()}, "rustc": pins["rustc"],
+            "host": pins["host"], "object_sha256": pins["kernel_object_sha256"],
             "checks": {"outcomes_by_code": COUNTS, "retry_cases": sum(COUNTS[1:6]),
                        "huge_length_reads": 7, "reservation_failures": 8},
             "width": WIDTH, "old_payload_capacity": 212428800, "new_payload_capacity": WIDTH*50,
@@ -119,7 +113,7 @@ def replay(run, out, pairs, independent=False):
     require(raw == encode(observation(files, report)), "changed projection evidence")
     require(report["sums"] == list(stats.SUMS) and report["live_bytes"] == 50000000, "wrong projection totals")
     require(len(report["chunks"]) == 16 and all(
-        block[:2] == [i*WIDTH, min(oracle.ROWS, (i+1)*WIDTH)]
+        block[:2] == [i*WIDTH, min(ROWS, (i+1)*WIDTH)]
         for i,block in enumerate(report["chunks"])), "wrong projection schedule")
     analysis = clocks(out,pairs)
     require((out/"timings.json").read_bytes() == encode(analysis), "different clock report")
@@ -127,38 +121,7 @@ def replay(run, out, pairs, independent=False):
 
 
 def reserve_controls(work):
-    # Force capacity overflow at each individual reservation in a disposable
-    # build, before any producer call. Use no custom allocator or unsafe code.
-    src = (work/"projection.rs").read_text()
-    marker = ".try_reserve_exact(n)?"
-    require(src.count(marker) == 8, "unexpected reservation order")
-    for i in range(8):
-        src = src.replace(marker,
-            f".try_reserve_exact(if super::FAIL.load(std::sync::atomic::Ordering::SeqCst) == {i} {{usize::MAX}} else {{n}})?",1)
-    (work/"reserve.rs").write_text(src)
-    (work/"failure.rs").write_text('''#![allow(dead_code)]
-#[path = "."]
-mod checks {
-    include!("selfcheck.rs");
-    #[path = "reserve.rs"]
-    mod reserve;
-    use std::sync::atomic::{AtomicUsize,Ordering};
-    static FAIL: AtomicUsize = AtomicUsize::new(0);
-    pub fn verify() {
-        let mut t = mk_totals(&(1,2,3,4,5,6,7));
-        for lane in 0..8 {
-            FAIL.store(lane,Ordering::SeqCst);
-            let before = t;
-            assert!(reserve::record(&mut t,8,7,|_| -> Receipt { panic!("unexpected read") }).is_err());
-            assert_eq!(before,t);
-        }
-        FAIL.store(8,Ordering::SeqCst);
-        let mut r = Rng(1);
-        assert_eq!(reserve::record(&mut t,8,7,|_| r.retail_receipt()).unwrap(), (8,0));
-    }
-}
-fn main() { checks::verify(); }
-''')
+    mixes.arm.run_checker(INPUTS, ["reserve", work, AUDIT / "projection_inputs"], [])
     subprocess.run(["rustc","--edition=2021","-C","link-arg=kernel.o","failure.rs","-o","failures"],
                    cwd=work,check=True)
     subprocess.run([work/"failures"], check=True)

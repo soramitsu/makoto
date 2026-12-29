@@ -1,0 +1,66 @@
+mod pattern;
+mod linked;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::bytes::equal;
+
+fn run(mode:&[u8]) -> Option<Vec<u8>> uses alloc,io,fs,env {
+    if equal(&mode,b"sections") {
+        let index = read_argument(2,33554432)?;
+        let raw = read_argument(3,67108864)?;
+        let doc = std::json_text::compact(&index)?;
+        return linked::sections(&doc,&raw);
+    }
+    if equal(&mode,b"kernel") || equal(&mode,b"report") {
+        let fresh = read_argument(2,1048576)?;
+        let first = read_argument(3,1048576)?;
+        let code = std::json_text::compact(&fresh)?;
+        let prior = std::json_text::compact(&first)?;
+        if equal(&mode,b"kernel") { return linked::kernel(&code,&prior); }
+        let storage = read_argument(4,1048576)?;
+        let retry = read_argument(5,1048576)?;
+        let data = read_argument(6,1048576)?;
+        let sections = std::json_text::compact(&data)?;
+        let frame = std::decimal::argument(7,1048576)?;
+        let result_doc = linked::report(&code,&prior,&storage,&retry,&sections,frame)?;
+        return std::json_text::indented(&result_doc,2);
+    }
+    if equal(&mode,b"storage") {
+        let code = read_argument(2,1048576)?;
+        let metadata = read_argument(3,4194304)?;
+        let table = std::json_text::compact(&code)?;
+        let layout = std::json_text::compact(&metadata)?;
+        return linked::storage(&table,&layout);
+    }
+    if equal(&mode,b"caller") {
+        let raw = read_argument(2,1160)?;
+        return pattern::caller(&raw);
+    }
+    if equal(&mode,b"function") {
+        let raw = read_argument(2,1024)?;
+        let start = std::decimal::argument(3,0x100040000)?;
+        return pattern::storage(&raw,start);
+    }
+    if equal(&mode,b"retry") {
+        let raw = read_argument(2,4194304)?;
+        let code = std::json_text::compact(&raw)?;
+        return linked::retry(&code);
+    }
+    if equal(&mode,b"fragments") {
+        let data = read_argument(2,3680)?;
+        return pattern::fragments(&data);
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,io,fs,env {
+    let mode = match path_argument(1) { Some(arg) => arg, None => { return 2; }, };
+    match run(&mode) {
+        Some(output) => {
+            print_bytes(&output);
+            if !equal(&mode,b"kernel") { print_bytes(b"\n"); }
+            0
+        },
+        None => 1,
+    }
+}

@@ -1,0 +1,360 @@
+// Compare the C exception constructors and their LLVM stores to the
+// independent Lean layout. These inputs are data, never linked by this reader.
+use std::byte_fields::line;
+use std::byte_pattern::all;
+use std::byte_pattern::search;
+use std::bytes::copy;
+use std::bytes::find;
+use std::bytes::equal;
+use std::bytes::concat;
+use std::bytes::starts_with;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::decimal::parse_u64;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::json_members::object;
+use std::json_members::add;
+use std::json_object::index;
+use std::json_object::get;
+use std::json_order::sorted_ascii;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::same_encoded;
+use std::json_value::encoded;
+use std::sha256::hex;
+use std::source_text::replace_unique;
+
+fn input(i: usize) -> Option<Vec<u8>> uses env,alloc,fs {
+    let data = read_argument(i,134217728)?;
+    sorted_ascii(&data)
+}
+
+fn at(doc: &[u8], key: &[u8]) -> Option<usize> uses alloc {
+    let entries = index(&doc,0)?;
+    get(&entries,&key)
+}
+
+fn field(doc: &[u8], key: &[u8]) -> Option<Vec<u8>> uses alloc {
+    encoded(&doc,at(&doc,&key)?)
+}
+
+fn cases(i: usize) -> Option<Vec<u8>> uses env,fs,alloc {
+    let raw = read_argument(i,65536)?;
+    let stamp = hex(&raw);
+    if !equal(&stamp,b"eb2b43fb1c49fcf67a3bc478f6985b57c7dfda29bb5e28cc55181c37220a9533") {
+        return None;
+    }
+    sorted_ascii(&raw)
+}
+
+fn after(text: &[u8], needle: &[u8], pos: usize) -> Option<usize> {
+    let start = find(&text,&needle,pos);
+    if start >= text.len() || needle.len() > text.len()-start { return None; }
+    Some(start+needle.len())
+}
+
+fn layout(ir: &[u8]) -> Option<()> {
+    let target = after(&ir,b"target triple = \"arm64-apple-macosx27.2.0\"",0)?;
+    let order = after(&ir,b"target datalayout = \"e-",0)?;
+    let flag = after(&ir,b"@have_exception = global i8 0, align 1\n",0)?;
+    let abi = after(&ir,b"%struct.zexception = type { i32, %union.anon.39 }\n",0)?;
+    let union_type = after(&ir,b"%union.anon.39 = type { %struct.anon.42 }\n",0)?;
+    let pointer = after(&ir,b"%struct.anon.42 = type { ptr }\n",0)?;
+    Some(())
+}
+
+fn stored_tag(body: &[u8], tag: u64) -> Option<()> uses alloc {
+    let stores = all(&body,b"  %@d@ = getelementptr inbounds nuw %struct.zexception, ptr %@d@, i32 0, i32 0\n  store i32 @d@, ptr %@d@, align 8")?;
+    let mut found = false;
+    for i in 0usize..stores.len() {
+        if i >= stores.len() || stores[i].captures.len() != 4 { return None; }
+        if equal(&stores[i].captures[0],&stores[i].captures[3]) {
+            if found || parse_u64(&stores[i].captures[2])? != tag { return None; }
+            found = true;
+        }
+    }
+    if !found { return None; }
+    Some(())
+}
+
+// Match a whole definition and require the store to use the exact
+// pointer computed for field zero of that same exception.
+fn constructor(ir: &[u8], name: &[u8], tag: u64) -> Option<()> uses alloc {
+    let prefix = concat(b"define internal void @zError_",&name)?;
+    let head = concat(&prefix,b"(")?;
+    let marker = concat(b"\n",&head)?;
+    let start = if starts_with(&ir,&head) { 0usize } else { find(&ir,&marker,0) };
+    let end = find(&ir,b"\n}",start);
+    if start >= end || end >= ir.len() { return None; }
+    stored_tag(&ir[start..end],tag)
+}
+
+fn driver(model: &[u8], ir: &[u8], lean: &[u8], template: &[u8]) -> Option<Vec<u8>> uses alloc {
+    layout(&ir)?;
+    let start = find(&model,b"enum kind_zexception {",0);
+    let end = find(&model,b"};",start);
+    let last = after(&model,b"static void zError_Unpredictable(",start)?;
+    let stop = after(&model,b"\n}",last)?;
+    if start >= end || end >= stop || stop > model.len() { return None; }
+    let kinds = all(&model[start..end],b"Kind_zError_@w@")?;
+    let begin = after(&lean,b"def kinds := ",0)?;
+    let finish_at = find(&lean,b"\n\n",begin);
+    if begin >= finish_at || finish_at >= lean.len() { return None; }
+    let doc = sorted_ascii(&lean[begin..finish_at])?;
+    let names = array_offsets(&doc,0)?;
+    if names.len() != 8 || kinds.len() != 8 { return None; }
+    for i in 0usize..8usize {
+        if i >= kinds.len() || i >= names.len() || kinds[i].captures.len() != 1 { return None; }
+        let expected = string(&doc,names[i])?;
+        if !equal(&expected,&kinds[i].captures[0]) { return None; }
+        constructor(&ir,&expected,i as u64)?;
+    }
+    replace_unique(&template,b"/*GENERATED*/",&model[start..stop])
+}
+
+// The Lean interpreter reports total symbols, then five counts read
+// from the table. Compare that independent run in the host.
+fn flow(report: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let stats = index(&report,at(&report,b"stats")?)?;
+    let functions = unsigned(&report,get(&stats,b"functions")?)?;
+    let external_count = unsigned(&report,get(&stats,b"external")?)?;
+    if external_count > u64::MAX-functions { return None; }
+    let mut out = writer();
+    number(&mut out,functions+external_count);
+    put(&mut out,b" ");
+    number(&mut out,functions);
+    put(&mut out,b" ");
+    number(&mut out,unsigned(&report,get(&stats,b"blocks")?)?);
+    put(&mut out,b" ");
+    number(&mut out,unsigned(&report,get(&stats,b"events")?)?);
+    put(&mut out,b" ");
+    number(&mut out,unsigned(&report,get(&stats,b"resets")?)?);
+    put(&mut out,b" ");
+    number(&mut out,unsigned(&report,get(&stats,b"maxUnwind")?)?);
+    put(&mut out,b"\n");
+    finish(out)
+}
+
+fn edit(plan: &[u8], src: &[u8], i: usize) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&plan,at(&plan,b"mutations")?)?;
+    if i >= rows.len() { return None; }
+    let row = array_offsets(&plan,rows[i])?;
+    if row.len() != 3 { return None; }
+    let name = string(&plan,row[0])?;
+    let before = string(&plan,row[1])?;
+    let changed = string(&plan,row[2])?;
+    let body = replace_unique(&src,&before,&changed)?;
+    let header = concat(b"theorem ",&name)?;
+    let marker = concat(&header,b" ")?;
+    let start = find(&body,&marker,0);
+    let stop = find(&body,b"\n\n",start);
+    if start >= stop || stop >= body.len() { return None; }
+    let first = std::diagnostics::position(&body,start)?;
+    let last = std::diagnostics::position(&body,stop)?;
+    let mut out = writer();
+    number(&mut out,first[0] as u64);
+    put(&mut out,b" ");
+    number(&mut out,last[0] as u64);
+    put(&mut out,b"\n");
+    put(&mut out,&body);
+    finish(out)
+}
+
+fn rejection(output: &[u8], first: u64, last: u64) -> Option<Vec<u8>> uses alloc {
+    let mut pos = 0usize;
+    while pos < output.len()
+        decreases output.len()-pos
+    {
+        let row = line(&output,pos)?;
+        if row.next <= pos || row.end < pos || row.end > output.len() { return None; }
+        let hit = search(&output[pos..row.end],b"Changed.lean:@d@:@d@: error",0)?;
+        if hit.start == 0 && hit.end > 0 {
+            if hit.captures.len() != 2 { return None; }
+            let n = parse_u64(&hit.captures[0])?;
+            if first == 0 || n < first || n > last { return None; }
+            return copy(b"ok");
+        }
+        pos = row.next;
+    }
+    None
+}
+
+fn required(known: &[u8], entries: &[u8]) -> Option<()> uses alloc {
+    let names = index(&known,0)?;
+    let rows = member_offsets(&entries,0)?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let key = string(&entries,rows[i].key)?;
+        if !same_encoded(&known,get(&names,&key)?,&entries,rows[i].value) { return None; }
+    }
+    Some(())
+}
+
+fn parents(modules: &[u8], pins: &[u8], available: &[u8], generated: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let table = index(&pins,0)?;
+    let rows = member_offsets(&modules,0)?;
+    if table.keys.len() != rows.len() { return None; }
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = string(&modules,rows[i].key)?;
+        let body = string(&modules,rows[i].value)?;
+        let stamp = hex(&body);
+        let expected = string(&pins,get(&table,&name)?)?;
+        if !equal(&stamp,&expected) { return None; }
+    }
+    required(&available,&generated)?;
+    copy(b"ok")
+}
+
+fn abi_logs(logs: &[u8], data: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let names = index(&logs,0)?;
+    if names.keys.len() != 292 { return None; }
+    let expected = field(&data,b"expected")?;
+    let prior = field(&data,b"previous")?;
+    let linked = field(&data,b"link")?;
+    let pending = field(&data,b"pending")?;
+    let combined = std::json_members::overlay(&expected,&prior)?;
+    required(&logs,&combined)?;
+    required(&logs,&linked)?;
+    required(&logs,&pending)?;
+    let log = field(&logs,b"SemanticsABI")?;
+    let mut selected: Vec<u8> = vec_new();
+    add(&mut selected,b"SemanticsABI",&log,false)?;
+    object(&selected)
+}
+
+fn serialized(fields: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let doc = object(&fields)?;
+    concat(&doc,b"\n")
+}
+
+fn abi_report(plan: &[u8], metadata: &[u8], module_bytes: &[u8], trial: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let abi = field(&plan,b"abi")?;
+    let controls = field(&abi,b"controls")?;
+    let lean = hex(&module_bytes);
+    let source = hex(&trial);
+    let output = hex(b"tags 128\n");
+    let mut rows: Vec<u8> = vec_new();
+    add(&mut rows,b"SemanticsABI.lean",&lean,true)?;
+    add(&mut rows,b"trial.c",&source,true)?;
+    add(&mut rows,b"native.txt",&output,true)?;
+    let files = object(&rows)?;
+    let mut report: Vec<u8> = vec_new();
+    add(&mut report,b"modules",b"292",false)?;
+    add(&mut report,b"negative",&controls,false)?;
+    add(&mut report,b"files",&files,false)?;
+    let current = object(&report)?;
+    let doc = std::json_edit::disjoint_union(&current,&metadata)?;
+    let ordered = sorted_ascii(&doc)?;
+    concat(&ordered,b"\n")
+}
+
+// Parent logs can overlap between the decoder and the rechecked
+// modules. Each subsequent stage must contribute disjoint claims.
+fn reached(plan: &[u8], logs: &[u8], data: &[u8], src: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let entries = index(&logs,0)?;
+    let position = get(&entries,b"SemanticsReached")?;
+    let local = string(&logs,position)?;
+    if entries.keys.len() != 293 || unsigned(&data,at(&data,b"audited")?)? != 12 { return None; }
+    let issued = field(&data,b"expected")?;
+    let previous = field(&data,b"previous")?;
+    let link = field(&data,b"link")?;
+    let pending = field(&data,b"pending")?;
+    let abi = field(&data,b"abi")?;
+    let parents = std::json_members::overlay(&issued,&previous)?;
+    let first = std::json_edit::disjoint_union(&parents,&link)?;
+    let second = std::json_edit::disjoint_union(&first,&pending)?;
+    let third = std::json_edit::disjoint_union(&second,&abi)?;
+    let mut additional: Vec<u8> = vec_new();
+    add(&mut additional,b"SemanticsReached",&local,true)?;
+    let one = object(&additional)?;
+    let complete = std::json_edit::disjoint_union(&third,&one)?;
+    let expected = sorted_ascii(&complete)?;
+    if !equal(&expected,&logs) { return None; }
+    let identity = field(&data,b"identity")?;
+    let stamp = hex(&src);
+    let mutations = field(&plan,b"mutations")?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"logs",&logs,false)?;
+    add(&mut fields,b"modules",b"293",false)?;
+    add(&mut fields,b"mutations",&mutations,false)?;
+    add(&mut fields,b"audited",b"12",false)?;
+    add(&mut fields,b"source",&stamp,true)?;
+    add(&mut fields,b"abi",&identity,false)?;
+    serialized(&fields)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"driver") {
+        let model = read_argument(2,536870912)?;
+        let ir = read_argument(3,367001600)?;
+        let lean = read_argument(4,1048576)?;
+        let template = read_argument(5,1048576)?;
+        return driver(&model,&ir,&lean,&template);
+    }
+    if equal(&mode,b"flow") {
+        let report = input(2)?;
+        return flow(&report);
+    }
+    if equal(&mode,b"reject") {
+        let first = std::decimal::argument(2,1048576)?;
+        let last = std::decimal::argument(3,1048576)?;
+        let log = read_argument(4,16777216)?;
+        return rejection(&log,first,last);
+    }
+    if equal(&mode,b"parents") {
+        let sources = input(2)?;
+        let pins = input(3)?;
+        let dependencies = input(4)?;
+        let generated = input(5)?;
+        return parents(&sources,&pins,&dependencies,&generated);
+    }
+    if equal(&mode,b"abi-logs") {
+        let logs = input(2)?;
+        let data = input(3)?;
+        return abi_logs(&logs,&data);
+    }
+    let plan = cases(2)?;
+    if equal(&mode,b"flags") || equal(&mode,b"threaded") {
+        let actual = input(3)?;
+        let recorded = input(4)?;
+        let approved = field(&plan,&mode)?;
+        let current = field(&approved,b"current")?;
+        let issued = field(&approved,b"issued")?;
+        if !equal(&current,&actual) { return None; }
+        if !equal(&recorded,&current) && !equal(&recorded,&issued) { return None; }
+        return Some(recorded);
+    }
+    if equal(&mode,b"abi") {
+        let data = input(3)?;
+        let lean = read_argument(4,1048576)?;
+        let trial = read_argument(5,1048576)?;
+        return abi_report(&plan,&data,&lean,&trial);
+    }
+    if equal(&mode,b"reached") {
+        let logs = input(3)?;
+        let data = input(4)?;
+        let src = read_argument(5,1048576)?;
+        return reached(&plan,&logs,&data,&src);
+    }
+    if equal(&mode,b"edit") {
+        let i = std::decimal::argument(3,4)?;
+        let src = read_argument(4,1048576)?;
+        return edit(&plan,&src,i as usize);
+    }
+    if equal(&mode,b"plan") { return Some(plan); }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(raw) => { print_bytes(&raw); 0 },
+        None => { eprint_bytes(b"invalid semantics record\n"); 1 },
+    }
+}

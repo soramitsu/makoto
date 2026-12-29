@@ -18,7 +18,7 @@ NAMES = {i: n for n, i in bodies.TARGETS.items() if 1 <= i <= 5}
 
 def inputs(sail, snapshot, obs):
     raw = bodies.read(sail, 3 << 20, "no Sail source")
-    check(bodies.digest(raw) == sc.isa_sail.SHA256, "not the declared instruction source")
+    check(bodies.digest(raw) == sc.SAIL_SHA256, "not the declared instruction source")
     text = raw.decode()
     model = sc.hidden_dispatch.model(snapshot)
     spans = sc.vector_hidden.boundaries(model)

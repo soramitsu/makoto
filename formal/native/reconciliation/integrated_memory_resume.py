@@ -2,7 +2,7 @@
 import re
 
 import integrated_memory_extract as x
-from open_operands import check
+from execution_dimensions import check
 from operand_proofs import digest
 
 

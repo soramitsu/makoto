@@ -1,0 +1,1084 @@
+// Construct the instructions from register, field and branch operands.
+// Addresses in the instruction builders are offsets from the unslid base.
+// Each fragment carries the address of its own first instruction.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::byte_writer::length;
+use std::bytes::equal;
+use std::bytes::copy;
+use std::json_members::add;
+use std::json_members::object;
+use std::little_endian::load32;
+use std::little_endian::store32;
+use std::arm64_encoding::branch;
+use std::arm64_encoding::compare_zero;
+use std::arm64_encoding::conditional;
+use std::arm64_encoding::test_bit;
+use std::arm64_encoding::adrp;
+use std::arm64_encoding::memory;
+use std::arm64_encoding::unscaled;
+use std::arm64_encoding::pair;
+
+struct Block {
+    start: u64,
+    bytes: Writer,
+}
+
+const BASE: u64 = 0x100000000;
+const ADAPTER: u64 = 0x755c;
+const TOTALS: u32 = 0x1a0;
+const BEFORE: u32 = 0x280;
+const COLS: u32 = 0x2e0;
+const TEMP: u32 = 0x3a0;
+const EQ: u32 = 0;
+const NE: u32 = 1;
+const HS: u32 = 2;
+const LO: u32 = 3;
+const HI: u32 = 8;
+const LS: u32 = 9;
+
+fn begin(offset:u64) -> Block uses alloc {
+    Block { start: offset, bytes:writer() }
+}
+
+fn pc(b:&Block) -> Option<u64> {
+    let n = length(&b.bytes)?;
+    if b.start >= 0x100000 || n > 4096 || n%4 != 0 { return None; }
+    Some(b.start + (n as u64))
+}
+
+fn emit(b:&mut Block, words:&[u32]) -> Option<()> uses alloc {
+    let mut bytes = [0u8;4];
+    for i in 0usize..words.len() {
+        if i >= words.len() || words[i] == 0 { return None; }
+        let ok = store32(&mut bytes,0,words[i]);
+        if !ok { return None; }
+        put(&mut b.bytes,&bytes);
+    }
+    Some(())
+}
+
+fn word(b:&mut Block, instruction:u32) -> Option<()> uses alloc {
+    let code = [instruction];
+    emit(&mut b,&code)
+}
+
+fn jump(b:&mut Block, target:u64) -> Option<()> uses alloc {
+    let at = pc(&b)?;
+    word(&mut b,branch(at,target,false)?)
+}
+
+fn call(b:&mut Block, target:u64) -> Option<()> uses alloc {
+    let at = pc(&b)?;
+    word(&mut b,branch(at,target,true)?)
+}
+
+fn cond(b:&mut Block, target:u64, flag:u32) -> Option<()> uses alloc {
+    let at = pc(&b)?;
+    word(&mut b,conditional(at,target,flag)?)
+}
+
+fn zero(b:&mut Block, target:u64, reg:u32, wide:bool, nonzero:bool) -> Option<()> uses alloc {
+    let at = pc(&b)?;
+    word(&mut b,compare_zero(at,target,reg,wide,nonzero)?)
+}
+
+fn cmp(a:u32,c:u32) -> u32 {
+    0xeb00001f | (c <<% 16) | (a <<% 5)
+}
+
+fn mov(dst:u32,src:u32) -> u32 {
+    0xaa0003e0 | (src <<% 16) | dst
+}
+
+fn imm(dst:u32,n:u32) -> u32 {
+    0x52800000 | (n <<% 5) | dst
+}
+
+fn plus(dst:u32,src:u32,n:u32) -> u32 {
+    0x91000000 | (n <<% 10) | (src <<% 5) | dst
+}
+
+fn address(b:&mut Block, reg:u32, target:u64) -> Option<()> uses alloc {
+    let at = pc(&b)?;
+    let words = [adrp(at,target,reg)?, plus(reg,reg,(target & 4095) as u32)];
+    emit(&mut b,&words)
+}
+
+fn load(reg:u32,off:u32) -> u32 {
+    match memory(reg,31,off,8,true) { Some(x) => x, None => 0, }
+}
+
+fn store(reg:u32,off:u32) -> u32 {
+    match memory(reg,31,off,8,false) { Some(x) => x, None => 0, }
+}
+
+fn byte(reg:u32,off:u32) -> u32 {
+    match memory(reg,31,off,1,false) { Some(x) => x, None => 0, }
+}
+
+fn save(b:&mut Block,restore:bool) -> Option<()> uses alloc {
+    let first = [26u32,24,22,20,29];
+    let second = [25u32,23,21,19,30];
+    for i in 0usize..5usize {
+        if i >= 5 { return None; }
+        let j = if restore { 4-i } else { i };
+        if j >= 5 { return None; }
+        word(&mut b,pair(first[j],second[j],31,16+16*(j as i32),8,restore)?)?;
+    }
+    Some(())
+}
+
+fn reject_bits(raw:&[u8], expected:&[u8]) -> Option<u64> uses alloc {
+    if raw.len() == 0 || raw.len() > 4096 || !equal(&raw,&expected) { return None; }
+    let mut changed = copy(&raw)?;
+    for i in 0usize..raw.len() {
+        for bit in 0u32..8u32 {
+            if bit >= 8 || i >= raw.len() || i >= changed.len() { return None; }
+            changed[i] = raw[i] ^ (1u8 <<% bit);
+            if equal(&changed,&expected) { return None; }
+        }
+        if i >= raw.len() || i >= changed.len() { return None; }
+        changed[i] = raw[i];
+    }
+    Some(8*(raw.len() as u64))
+}
+
+// The three independent case traversals preserve the original oracle
+// result in X22 and W27 and receive rows at SP+0x68.
+fn copy96(b:&mut Block, src:i32, dest:i32, base:u32, limit:bool) -> Option<()> uses alloc {
+    if src < 0 || src > 1024 || dest < 0 || dest > 1024 { return None; }
+    let offsets = [32i32,64,0];
+    for i in 0usize..3usize {
+        if i >= 3 || offsets[i] < 0 || offsets[i] > 64 { return None; }
+        let pos = offsets[i];
+        word(&mut b,pair(0,1,base,src+pos,16,true)?)?;
+        if pos == 0 && limit { word(&mut b,imm(8,65534))?; }
+        word(&mut b,pair(0,1,31,dest+pos,16,false)?)?;
+    }
+    Some(())
+}
+
+fn fresh(b:&mut Block, len:u32, failure:u64) -> Option<()> uses alloc {
+    let args = [cmp(len,21),0x9a953001 | (len <<% 5),plus(0,31,TEMP)];
+    emit(&mut b,&args)?;
+    call(&mut b,0x7258)?;
+    let head = [load(10,TEMP),load(9,TEMP+8),load(8,TEMP+16),0xb100055f];
+    emit(&mut b,&head)?;
+    cond(&mut b,failure,EQ)?;
+    let first = failure == 0x2cc0;
+    let src = if first { 19u32 } else { 12u32 };
+    let dest = if first { 12u32 } else { 13u32 };
+    if !first { word(&mut b,plus(src,31,TEMP))?; }
+    let offsets = [136i32,152,168,72,88,104,120,24,40,56];
+    for i in 0usize..10usize {
+        if i >= 10 { return None; }
+        let off = offsets[i];
+        word(&mut b,unscaled(0,src,off,16,true)?)?;
+        if off == 136 { word(&mut b,plus(dest,31,COLS))?; }
+        word(&mut b,unscaled(0,dest,off,16,false)?)?;
+        if off == 168 { word(&mut b,load(11,TEMP+184))?; }
+    }
+    let copy = [store(10,COLS),store(9,COLS+8),store(11,COLS+184),store(8,COLS+16)];
+    emit(&mut b,&copy)
+}
+
+fn clear(b:&mut Block, lo:u32, hi:u32) -> Option<()> uses alloc {
+    if lo > hi || hi > 8 { return None; }
+    for c in lo..hi {
+        if c >= 8 { return None; }
+        word(&mut b,store(31,COLS+24*c+16))?;
+    }
+    Some(())
+}
+
+fn batch(b:&mut Block, target:u64, refusal:u64, count:u32, mismatch:u64) -> Option<()> uses alloc {
+    let addr = if target == 0x2d7c { 0x220u32 } else { TOTALS };
+    let args = [load(3,COLS+16),plus(0,31,addr),plus(1,31,COLS),0xd2800002];
+    emit(&mut b,&args)?;
+    call(&mut b,target)?;
+    let accepted = if refusal == 0x29f8 { 0xf81983a0u32 } else { store(0,BEFORE) };
+    let code = [accepted,0x72001c3f];
+    emit(&mut b,&code)?;
+    cond(&mut b,refusal,NE)?;
+    let check = [store(count,TEMP),cmp(0,count)];
+    emit(&mut b,&check)?;
+    cond(&mut b,mismatch,NE)
+}
+
+fn entry(b:&mut Block) -> Option<()> uses alloc {
+    word(&mut b,0xa9ba6ffc)?;
+    save(&mut b,false)?;
+    let head = [plus(29,31,80),0xd11203ff,store(31,0),mov(28,4),mov(23,3),mov(21,2),mov(20,1),store(0,0x68)];
+    emit(&mut b,&head)
+}
+
+fn initial(b:&mut Block) -> Option<()> uses alloc {
+    let start = [load(28,0x60),0xd10006b9,plus(19,31,TEMP),store(22,0x190),byte(27,0x198)];
+    emit(&mut b,&start)?;
+    let regs = [8u32,10,12,14,16,0];
+    let offsets = [0i32,16,32,64,48,80];
+    let first = [14u32,8,10,12,17,1];
+    let second = [9u32,11,13,15,16,0];
+    for i in 0usize..6usize {
+        if i >= 6 || regs[i] >= 31 { return None; }
+        word(&mut b,pair(regs[i],regs[i]+1,23,offsets[i],8,true)?)?;
+    }
+    for i in 0usize..6usize {
+        if i >= 6 { return None; }
+        word(&mut b,pair(first[i],second[i],31,0x1a0+16*(i as i32),8,false)?)?;
+    }
+    let bounds = [imm(8,65534),store(31,0x200),cmp(25,8)];
+    emit(&mut b,&bounds)?;
+    cond(&mut b,0x2444,HI)?;
+    fresh(&mut b,20,0x2cc0)?;
+    zero(&mut b,0x2454,20,true,false)?;
+    let loop_head = [store(22,0x58),0xd2800013,0xd2800016,imm(28,160),0xcb160288,cmp(8,21),0x9a95311a,0x8b160358];
+    emit(&mut b,&loop_head)?;
+    clear(&mut b,0,6)?;
+    let rows = [load(8,0x68),0x9b1c2261,mov(8,22)];
+    emit(&mut b,&rows)?;
+    clear(&mut b,6,8)?;
+    word(&mut b,cmp(8,24))?;
+    cond(&mut b,0x2404,EQ)?;
+    let index = [store(8,TEMP),cmp(19,8)];
+    emit(&mut b,&index)?;
+    cond(&mut b,0x29e0,NE)?;
+    let push = [plus(19,19,1),store(19,0x200),plus(25,1,160),plus(0,31,COLS)];
+    emit(&mut b,&push)?;
+    call(&mut b,0x701c)?;
+    let next = [mov(1,25),mov(8,19)];
+    emit(&mut b,&next)?;
+    jump(&mut b,0x23d0)?;
+    batch(&mut b,ADAPTER,0x2464,26,0x2b8c)?;
+    let more = [mov(22,24),cmp(24,20)];
+    emit(&mut b,&more)?;
+    cond(&mut b,0x2394,LO)?;
+    word(&mut b,imm(26,0))?;
+    jump(&mut b,0x2474)?;
+    let invalid = [0xd2800013u32,0xd2800018,imm(26,7)];
+    emit(&mut b,&invalid)?;
+    jump(&mut b,0x2484)?;
+    let empty = [0xd2800013u32,0xd2800018,imm(26,0)];
+    emit(&mut b,&empty)?;
+    jump(&mut b,0x247c)?;
+    word(&mut b,cmp(0,26))?;
+    cond(&mut b,0x2c70,HS)?;
+    let refused = [mov(26,1),0x8b160018,pair(22,28,31,0x58,8,true)?,0xd10006b9,plus(0,31,COLS)];
+    emit(&mut b,&refused)?;
+    call(&mut b,0x180c)
+}
+
+// Compare k, status and seven totals with the oracle. The two-word
+// comparisons lower to CMP followed by CCMP with condition EQ.
+fn compare(b:&mut Block) -> Option<()> uses alloc {
+    let status = [store(24,0x208),byte(26,0x210)];
+    emit(&mut b,&status)?;
+    address(&mut b,2,0x50408)?;
+    let args = [plus(1,31,0x190),plus(0,31,0x208),cmp(24,22)];
+    emit(&mut b,&args)?;
+    cond(&mut b,0x2bb0,NE)?;
+    word(&mut b,0x6b3a037f)?;
+    cond(&mut b,0x2bb0,NE)?;
+    let regs = [1u32,17,15,13,11,9];
+    for i in 0usize..6usize {
+        if i >= 6 || regs[i] == 0 { return None; }
+        word(&mut b,pair(regs[i],regs[i]-1,31,0x1a0+16*(i as i32),8,true)?)?;
+    }
+    let totals = [
+        store(0,TEMP+8),store(17,TEMP),store(16,TEMP+24),store(15,TEMP+16),
+        store(14,TEMP+40),store(13,TEMP+32),store(1,TEMP+64),store(12,TEMP+72),
+        store(11,TEMP+56),store(10,TEMP+48),store(9,TEMP+88),store(8,TEMP+80),
+    ];
+    emit(&mut b,&totals)?;
+    let a = [1u32,0,16,14,12,11,9];
+    let low = [0u32,17,15,13,0,10,8];
+    let reg = [2u32,2,0,16,13,13,11];
+    let other = [0u32,1,17,15,0,12,10];
+    let offsets = [64u32,0,16,32,72,48,80];
+    for i in 0usize..7usize {
+        if i >= 7 || offsets[i] > 80 { return None; }
+        let off = 0x70 + offsets[i];
+        if i == 0 || i == 4 {
+            let one = [load(reg[i],off),cmp(a[i],reg[i])];
+            emit(&mut b,&one)?;
+        } else {
+            let two = [pair(reg[i],other[i],31,off as i32,8,true)?,cmp(a[i],other[i]),
+                       0xfa400000 | (reg[i] <<% 16) | (low[i] <<% 5)];
+            emit(&mut b,&two)?;
+        }
+        cond(&mut b,0x2b5c,NE)?;
+    }
+    zero(&mut b,0x2570,27,false,false)?;
+    word(&mut b,0x71001f7f)?;
+    cond(&mut b,0x2578,NE)?;
+    word(&mut b,0xd2800008)?;
+    jump(&mut b,0x258c)?;
+    word(&mut b,mov(8,20))?;
+    jump(&mut b,0x258c)?;
+    zero(&mut b,0x2ce0,21,true,false)?;
+    let read_end = [0x9ad50ac8u32,0x9b0856a8,cmp(8,20),0x9a943108,store(8,0x218),cmp(19,8)];
+    emit(&mut b,&read_end)?;
+    cond(&mut b,0x2bd0,NE)
+}
+
+fn reference(b:&mut Block) -> Option<()> uses alloc {
+    copy96(&mut b,0,0x220,23,true)?;
+    word(&mut b,cmp(25,8))?;
+    cond(&mut b,0x26f4,HI)?;
+    fresh(&mut b,20,0x2cd0)?;
+    zero(&mut b,0x2700,20,true,false)?;
+    let head = [mov(28,22),0xd2800016,imm(23,160),0xcb160288,cmp(8,21),0x9a953118,0x8b160313];
+    emit(&mut b,&head)?;
+    clear(&mut b,0,6)?;
+    let rows = [load(8,0x68),0x9b1722c1,plus(26,24,1)];
+    emit(&mut b,&rows)?;
+    clear(&mut b,6,8)?;
+    word(&mut b,0xf100075a)?;
+    cond(&mut b,0x26b4,EQ)?;
+    let push = [plus(25,1,160),plus(0,31,COLS)];
+    emit(&mut b,&push)?;
+    call(&mut b,0x701c)?;
+    word(&mut b,mov(1,25))?;
+    jump(&mut b,0x2698)?;
+    batch(&mut b,0x2d7c,0x270c,24,0x2b74)?;
+    let next = [mov(22,19),cmp(19,20)];
+    emit(&mut b,&next)?;
+    cond(&mut b,0x265c,LO)?;
+    word(&mut b,imm(23,0))?;
+    jump(&mut b,0x271c)?;
+    let invalid = [0xd2800013u32,imm(8,7)];
+    emit(&mut b,&invalid)?;
+    jump(&mut b,0x2734)?;
+    let empty = [imm(23,0),0xd2800013];
+    emit(&mut b,&empty)?;
+    jump(&mut b,0x2728)?;
+    word(&mut b,cmp(0,24))?;
+    cond(&mut b,0x2c54,HS)?;
+    let drop = [mov(23,1),0x8b160013,mov(22,28),0xd10006b9,load(28,0x60),plus(0,31,COLS)];
+    emit(&mut b,&drop)?;
+    call(&mut b,0x180c)?;
+    word(&mut b,mov(8,23))?;
+    copy96(&mut b,0x220,0x2f0,31,false)?;
+    let got = [store(19,COLS),byte(8,COLS+8)];
+    emit(&mut b,&got)?;
+    copy96(&mut b,0x70,0x3b0,31,false)?;
+    let expected = [store(22,TEMP),0x6b28037f,byte(27,TEMP+8)];
+    emit(&mut b,&expected)?;
+    cond(&mut b,0x2b4c,NE)?;
+    word(&mut b,cmp(19,22))?;
+    cond(&mut b,0x2b4c,NE)?;
+    let offsets = [64u32,0,16,32,72,48,80];
+    for i in 0usize..7usize {
+        if i >= 7 || offsets[i] > 80 { return None; }
+        let first = COLS+16+offsets[i];
+        let second = TEMP+16+offsets[i];
+        if i == 0 || i == 4 {
+            let one = [load(8,first),load(9,second),cmp(8,9)];
+            emit(&mut b,&one)?;
+        } else {
+            let two = [load(8,first),load(9,first+8),load(10,second),load(11,second+8),cmp(9,11),0xfa4a0100];
+            emit(&mut b,&two)?;
+        }
+        cond(&mut b,0x2b4c,NE)?;
+    }
+    Some(())
+}
+
+// Retry only on refusal. Preserve the original index and transport
+// the start of each slice as k + lo with a 160-byte receipt stride.
+fn retry(b:&mut Block) -> Option<()> uses alloc {
+    zero(&mut b,0x2b04,27,false,false)?;
+    word(&mut b,0x71001f7f)?;
+    cond(&mut b,0x2b04,EQ)?;
+    copy96(&mut b,0x1a0,0x280,31,true)?;
+    word(&mut b,cmp(25,8))?;
+    cond(&mut b,0x2908,HI)?;
+    word(&mut b,0xcb160297)?;
+    fresh(&mut b,23,0x2cf0)?;
+    word(&mut b,cmp(20,22))?;
+    cond(&mut b,0x2914,NE)?;
+    let empty = [imm(19,0),0xd2800018];
+    emit(&mut b,&empty)?;
+    jump(&mut b,0x2a10)?;
+    let invalid = [0xd2800018u32,imm(19,7)];
+    emit(&mut b,&invalid)?;
+    jump(&mut b,0x2a18)?;
+    let head = [0xb9005bfbu32,0xd280001a,mov(27,23),0xcb1a02e8,cmp(8,21),0x9a95311c];
+    emit(&mut b,&head)?;
+    clear(&mut b,0,8)?;
+    let rows = [0x8b1a0398u32,cmp(26,24),0x9a988348,mov(19,22),0x8b1a02d7,
+                load(9,0x68),imm(10,160),0x9b0a26e1,0xcb080356];
+    emit(&mut b,&rows)?;
+    zero(&mut b,0x2998,22,true,false)?;
+    word(&mut b,cmp(23,20))?;
+    cond(&mut b,0x2c8c,HS)?;
+    let push = [plus(23,23,1),plus(25,1,160),plus(22,22,1),plus(0,31,COLS)];
+    emit(&mut b,&push)?;
+    call(&mut b,0x701c)?;
+    word(&mut b,mov(1,25))?;
+    jump(&mut b,0x2970)?;
+    batch(&mut b,ADAPTER,0x29f8,28,0x2bb8)?;
+    let more = [mov(26,24),mov(23,27),cmp(24,27),mov(22,19)];
+    emit(&mut b,&more)?;
+    cond(&mut b,0x291c,LO)?;
+    word(&mut b,imm(19,0))?;
+    jump(&mut b,0x2a08)?;
+    let fail = [plus(1,31,0x200),plus(0,31,TEMP)];
+    emit(&mut b,&fail)?;
+    address(&mut b,2,0x50180)?;
+    call(&mut b,0x3a214)?;
+    jump(&mut b,0x2d1c)?;
+    word(&mut b,cmp(0,28))?;
+    cond(&mut b,0x2ca4,HS)?;
+    let refused = [mov(19,1),0x8b1a0018,load(28,0x60),0xb9405bfb,plus(0,31,COLS)];
+    emit(&mut b,&refused)?;
+    call(&mut b,0x180c)
+}
+
+fn result_check(b:&mut Block) -> Option<()> uses alloc {
+    word(&mut b,store(24,COLS))?;
+    address(&mut b,2,0x504c8)?;
+    let status = [byte(19,COLS+8),plus(1,31,TEMP),plus(0,31,COLS),
+                  store(31,TEMP),0x6b33037f,byte(27,TEMP+8)];
+    emit(&mut b,&status)?;
+    cond(&mut b,0x2bb0,NE)?;
+    zero(&mut b,0x2bb0,24,true,true)?;
+    let ids = [0u32,7,1,2,3,4,5,6,8,9,10,11];
+    for i in 0usize..12usize {
+        if i >= 12 || ids[i] >= 12 { return None; }
+        let off = 8*ids[i];
+        let test = [load(8,BEFORE+off),load(9,TOTALS+off),cmp(8,9)];
+        emit(&mut b,&test)?;
+        cond(&mut b,0x2ba0,NE)?;
+    }
+    let exit = [0xf87b5b88u32,plus(8,8,1),0xf83b5b88,plus(0,31,0xd0)];
+    emit(&mut b,&exit)?;
+    call(&mut b,0x180c)?;
+    word(&mut b,plus(31,31,0x480))?;
+    save(&mut b,true)?;
+    let restore = [0xa8c66ffcu32,0xd65f03c0];
+    emit(&mut b,&restore)
+}
+
+fn assertion(b:&mut Block, a:u32, second:u32, target:u64) -> Option<()> uses alloc {
+    let args = [a,plus(1,31,second)];
+    emit(&mut b,&args)?;
+    call(&mut b,target)?;
+    jump(&mut b,0x2d1c)
+}
+
+fn assertions(b:&mut Block) -> Option<()> uses alloc {
+    assertion(&mut b,plus(0,31,COLS),TEMP,0x39be8)?;
+    address(&mut b,2,0x50420)?;
+    assertion(&mut b,plus(0,31,TEMP),0x70,0x39c50)?;
+    address(&mut b,2,0x50150)?;
+    assertion(&mut b,plus(0,31,BEFORE),TEMP,0x3a214)?;
+    let prior = [plus(1,31,TEMP),plus(0,31,BEFORE)];
+    emit(&mut b,&prior)?;
+    address(&mut b,2,0x50150)?;
+    jump(&mut b,0x29f0)?;
+    assertion(&mut b,plus(0,31,BEFORE),TOTALS,0x39ba0)?;
+    call(&mut b,0x39c30)?;
+    jump(&mut b,0x2d1c)?;
+    address(&mut b,2,0x50150)?;
+    assertion(&mut b,0xd101a3a0,TEMP,0x3a214)?;
+    address(&mut b,2,0x50450)?;
+    assertion(&mut b,plus(0,31,0x200),0x218,0x3a214)
+}
+
+fn panics(b:&mut Block) -> Option<()> uses alloc {
+    for i in 0usize..3usize {
+        if i == 2 {
+            address(&mut b,2,0x50198)?;
+            let args = [mov(0,23),mov(1,20)];
+            emit(&mut b,&args)?;
+            call(&mut b,0x3a1dc)?;
+            jump(&mut b,0x2d1c)?;
+        }
+        address(&mut b,0,0x3f582)?;
+        address(&mut b,2,0x50168)?;
+        word(&mut b,imm(1,36))?;
+        call(&mut b,0x3a304)?;
+        jump(&mut b,0x2d1c)?;
+    }
+    for i in 0usize..2usize {
+        word(&mut b,store(9,TEMP))?;
+        address(&mut b,4,if i == 0 { 0x503f0u64 } else { 0x50468u64 })?;
+        jump(&mut b,0x2cfc)?;
+    }
+    address(&mut b,0,0x50438)?;
+    call(&mut b,0x3a45c)?;
+    jump(&mut b,0x2d1c)?;
+    word(&mut b,store(9,TEMP))?;
+    address(&mut b,4,0x50498)?;
+    let unwrap = [plus(2,31,TEMP),memory(8,2,8,8,false)?];
+    emit(&mut b,&unwrap)?;
+    address(&mut b,0,0x40dee)?;
+    address(&mut b,3,0x502d0)?;
+    word(&mut b,imm(1,43))?;
+    call(&mut b,0x3a384)?;
+    word(&mut b,0xd4200020)
+}
+
+fn check_calls(raw:&[u8]) -> Option<()> {
+    if raw.len() != 3680 { return None; }
+    for i in 0usize..920usize {
+        if i >= 920 { return None; }
+        let target = branch(0x1f1c + 4*(i as u64),ADAPTER,true)?;
+        if (load32(&raw,4*i) == target) != (i == 318 || i == 675) { return None; }
+    }
+    Some(())
+}
+
+pub fn fragments(raw:&[u8]) -> Option<Vec<u8>> {
+    if raw.len() != 3680 { return None; }
+    check_calls(&raw)?;
+    let names = b"[\"entry\",\"initial\",\"compare\",\"reference\",\"retry\",\"result\",\"assertions\",\"panics\"]";
+    let left = [0usize,225,346,415,581,703,780,846];
+    let right = [14usize,346,415,581,703,775,819,897];
+    let mut ranges:Vec<u8> = vec_new();
+    let mut counts:Vec<u8> = vec_new();
+    for i in 0usize..8usize {
+        if i >= 8 || left[i] > right[i] || right[i] > 920 { return None; }
+        let first = left[i];
+        let end = right[i];
+        let mut b = begin(0x1f1c+4*(first as u64));
+        match i {
+            0 => entry(&mut b)?,
+            1 => initial(&mut b)?,
+            2 => compare(&mut b)?,
+            3 => reference(&mut b)?,
+            4 => retry(&mut b)?,
+            5 => result_check(&mut b)?,
+            6 => assertions(&mut b)?,
+            _ => panics(&mut b)?,
+        };
+        let expected = std::byte_writer::take(&mut b.bytes)?;
+        if first > end || end > raw.len()/4 { return None; }
+        let n = reject_bits(&raw[4*first..4*end],&expected)?;
+        let mut interval = writer();
+        put(&mut interval,b"["); number(&mut interval,first as u64);
+        put(&mut interval,b","); number(&mut interval,end as u64);
+        put(&mut interval,b"]");
+        let bounds = finish(interval)?;
+        let key = std::json_value::string(&names,std::json::item(&names,0,i))?;
+        let bits = std::decimal::digits(n)?;
+        add(&mut ranges,&key,&bounds,false)?;
+        add(&mut counts,&key,&bits,false)?;
+    }
+    let intervals = object(&ranges)?;
+    let edits = object(&counts)?;
+    let mut out:Vec<u8> = vec_new();
+    add(&mut out,b"checked_half_open_words",&intervals,false)?;
+    add(&mut out,b"rejected_bits",&edits,false)?;
+    add(&mut out,b"adapter_calls",b"[318,675]",false)?;
+    object(&out)
+}
+
+// Storage has a separate cut at each allocation or release. All local
+// conditional branches use half-open offsets from the selected symbol.
+const SCRATCH: u64 = 0x7258;
+const RESERVE: u64 = 0x1ab0;
+const FINISH: u64 = 0x39da8;
+const DROP: u64 = 0x180c;
+const FREE: u64 = 0x3e4ec;
+const MALLOC: u64 = 0x3e51c;
+const MEMCPY: u64 = 0x3e534;
+const ALIGNED: u64 = 0x3e594;
+const REALLOC: u64 = 0x3e648;
+
+fn site(b:&Block) -> Option<u64> {
+    let here = pc(&b)?;
+    if here < b.start || (here-b.start)%4 != 0 { return None; }
+    Some((here-b.start)/4)
+}
+
+fn free_columns(b:&mut Block) -> Option<Vec<u8>> uses alloc {
+    let mut frees = writer();
+    put(&mut frees,b"{\"frees\":[");
+    let head = [0xa9be4ff4u32,pair(29,30,31,16,8,false)?,plus(29,31,16),mov(19,0)];
+    emit(&mut b,&head)?;
+    let restore = [pair(29,30,31,16,8,true)?,0xa8c24ff4];
+    for i in 0u32..8u32 {
+        if i >= 8 { return None; }
+        let base = if i == 0 { 0u32 } else { 19u32 };
+        word(&mut b,memory(8,base,24*i,8,true)?)?;
+        let at = pc(&b)?;
+        if at > 0x100000 { return None; }
+        let next = if i == 7 { at+20 } else { at+12 };
+        zero(&mut b,next,8,true,false)?;
+        word(&mut b,memory(0,19,24*i+8,8,true)?)?;
+        if i == 7 { emit(&mut b,&restore)?; }
+        if i != 0 { put(&mut frees,b","); }
+        number(&mut frees,site(&b)?);
+        if i == 7 { jump(&mut b,FREE)?; }
+        else { call(&mut b,FREE)?; }
+    }
+    emit(&mut b,&restore)?;
+    word(&mut b,0xd65f03c0)?;
+    put(&mut frees,b"]}");
+    finish(frees)
+}
+
+fn reserve_exact(b:&mut Block) -> Option<Vec<u8>> uses alloc {
+    let head = [mov(8,1),memory(1,0,0,8,true)?,0xcb080029,0xeb09005f];
+    emit(&mut b,&head)?;
+    cond(&mut b,RESERVE+4*16,LS)?;
+    let size = [0xd10103ffu32,pair(20,19,31,32,8,false)?,pair(29,30,31,48,8,false)?,plus(29,31,48),0xab080053];
+    emit(&mut b,&size)?;
+    cond(&mut b,RESERVE+4*18,LO)?;
+    let empty = [0xd2800000u32,pair(29,30,31,48,8,true)?,pair(20,19,31,32,8,true)?,
+                 plus(31,31,64),0xd65f03c0,0x92800000,0xd65f03c0];
+    emit(&mut b,&empty)?;
+    let args = [mov(5,4),mov(4,3),mov(20,0),memory(2,0,8,8,true)?,plus(0,31,8),mov(3,19)];
+    emit(&mut b,&args)?;
+    if site(&b)? != 24 { return None; }
+    call(&mut b,FINISH)?;
+    let check = [load(8,8),0xf100051f];
+    emit(&mut b,&check)?;
+    cond(&mut b,RESERVE+4*30,NE)?;
+    word(&mut b,pair(0,1,31,16,8,true)?)?;
+    jump(&mut b,RESERVE+4*12)?;
+    let write = [load(8,16),pair(19,8,20,0,8,false)?,0x92800000];
+    emit(&mut b,&write)?;
+    jump(&mut b,RESERVE+4*12)?;
+    copy(b"{\"finish_grow\":24}")
+}
+
+fn aligned(b:&mut Block) -> Option<()> uses alloc {
+    let args = [store(31,8),imm(8,8),0xf100209f,mov(21,4),0x9a888081,plus(0,31,8),mov(2,20)];
+    emit(&mut b,&args)?;
+    call(&mut b,ALIGNED)?;
+    zero(&mut b,FINISH+4*75,0,false,true)
+}
+
+fn save_allocator(b:&mut Block, scratch:bool, restore:bool) -> Option<()> uses alloc {
+    let first = [24u32,22,20,29];
+    let second = [23u32,21,19,30];
+    let base = if scratch { 224i32 } else { 16i32 };
+    for i in 0usize..4usize {
+        if i >= 4 { return None; }
+        let j = if restore { 3-i } else { i };
+        if j >= 4 { return None; }
+        let a = if scratch && j == 0 { 28u32 } else { first[j] };
+        let c = if scratch && j == 0 { 27u32 } else { second[j] };
+        word(&mut b,pair(a,c,31,base+16*(j as i32),8,restore)?)?;
+    }
+    Some(())
+}
+
+fn finish_grow(b:&mut Block) -> Option<Vec<u8>> uses alloc {
+    word(&mut b,0xd10143ff)?;
+    save_allocator(&mut b,false,false)?;
+    // Reject non-zero UMULH and a low product above 2^63 - alignment.
+    let high = [plus(29,31,64),mov(19,0),0xd2800014,0x9bc37caa,imm(8,1),imm(9,8),0xeb0a03ff];
+    emit(&mut b,&high)?;
+    cond(&mut b,FINISH+4*78,NE)?;
+    let low = [0x9b037caau32,0xd2f0000b,0xcb04016b,0xeb0b015f];
+    emit(&mut b,&low)?;
+    cond(&mut b,FINISH+4*78,HI)?;
+    word(&mut b,mov(20,10))?;
+    zero(&mut b,FINISH+4*45,1,true,false)?;
+    word(&mut b,0xeb0a009f)?;
+    cond(&mut b,FINISH+4*60,LS)?;
+    let prior = [mov(24,1),mov(23,5),mov(22,2)];
+    emit(&mut b,&prior)?;
+    aligned(&mut b)?;
+    word(&mut b,load(8,8))?;
+    zero(&mut b,FINISH+4*75,8,true,false)?;
+    let args = [0x9b187ee2u32,mov(21,8),mov(0,8),mov(1,22)];
+    emit(&mut b,&args)?;
+    call(&mut b,MEMCPY)?;
+    word(&mut b,mov(0,22))?;
+    call(&mut b,FREE)?;
+    word(&mut b,mov(0,21))?;
+    jump(&mut b,FINISH+4*72)?;
+    zero(&mut b,FINISH+4*66,20,true,false)?;
+    word(&mut b,0xeb0a009f)?;
+    cond(&mut b,FINISH+4*68,LS)?;
+    aligned(&mut b)?;
+    word(&mut b,load(0,8))?;
+    zero(&mut b,FINISH+4*72,0,true,true)?;
+    jump(&mut b,FINISH+4*75)?;
+    let old_args = [mov(21,4),mov(0,2),mov(1,20)];
+    emit(&mut b,&old_args)?;
+    call(&mut b,REALLOC)?;
+    zero(&mut b,FINISH+4*72,0,true,true)?;
+    jump(&mut b,FINISH+4*75)?;
+    word(&mut b,mov(0,4))?;
+    jump(&mut b,FINISH+4*72)?;
+    let fresh_args = [mov(21,4),mov(0,20)];
+    emit(&mut b,&fresh_args)?;
+    if site(&b)? != 70 { return None; }
+    call(&mut b,MALLOC)?;
+    zero(&mut b,FINISH+4*75,0,true,false)?;
+    let success = [0xd2800008u32,memory(0,19,8,8,false)?];
+    emit(&mut b,&success)?;
+    jump(&mut b,FINISH+4*77)?;
+    let failure = [memory(21,19,8,8,false)?,imm(8,1),imm(9,16),0xf8296a74,memory(8,19,0,8,false)?];
+    emit(&mut b,&failure)?;
+    save_allocator(&mut b,false,true)?;
+    let exit = [plus(31,31,80),0xd65f03c0];
+    emit(&mut b,&exit)?;
+    copy(b"{\"malloc\":70,\"null_guard\":71}")
+}
+
+fn width(i:u32) -> u32 {
+    if i == 0 || i == 7 { 1 } else { 8 }
+}
+
+fn dangling(i:u32) -> u32 {
+    if i%3 != 1 { return 31; }
+    if width(i/3) == 1 { 8 } else { 9 }
+}
+
+fn reserve_call(b:&mut Block, rows:&mut Writer, column:u32) -> Option<()> uses alloc {
+    if column > 7 { return None; }
+    if column != 0 { put(&mut rows,b","); }
+    put(&mut rows,b"{\"column\":"); number(&mut rows,column as u64);
+    put(&mut rows,b",\"size\":"); number(&mut rows,width(column) as u64);
+    put(&mut rows,b",\"call\":"); number(&mut rows,site(&b)?);
+    if column == 4 {
+        put(&mut rows,b",\"target\":\"try_reserve_exact\"}");
+        return call(&mut b,RESERVE);
+    }
+    put(&mut rows,b",\"target\":\"finish_grow\"}");
+    call(&mut b,FINISH)
+}
+
+fn scratch(b:&mut Block) -> Option<Vec<u8>> uses alloc {
+    let mut rows = writer();
+    put(&mut rows,b"{\"reserves\":[");
+    word(&mut b,0xd10483ff)?;
+    save_allocator(&mut b,true,false)?;
+    let start = [plus(29,31,272),imm(8,1)];
+    emit(&mut b,&start)?;
+    // Initialize the eight capacity, pointer and length triples.
+    for k in 0u32..12u32 {
+        if k >= 12 { return None; }
+        let i = 2*k;
+        if i == 2 { word(&mut b,0xd10123b4)?; }
+        if i == 4 { word(&mut b,imm(9,8))?; }
+        word(&mut b,pair(dangling(i),dangling(i+1),31,8+8*(i as i32),8,false)?)?;
+    }
+    zero(&mut b,SCRATCH+4*28,1,true,true)?;
+    let empty = [0x92800008u32,0xb100051f];
+    emit(&mut b,&empty)?;
+    cond(&mut b,SCRATCH+4*93,EQ)?;
+    let error = [0x9e670100u32,0x4e181d20];
+    emit(&mut b,&error)?;
+    jump(&mut b,SCRATCH+4*149)?;
+    for i in 0u32..4u32 {
+        if i >= 4 { return None; }
+        let bytes = width(i);
+        let base = 8+24*(i as i32);
+        if i == 0 {
+            let initial = [mov(21,0),0xd10123a0,mov(3,1)];
+            emit(&mut b,&initial)?;
+        } else {
+            let later = [mov(3,19),0xd10123a0];
+            emit(&mut b,&later)?;
+        }
+        let prior = [0xd2800001u32,imm(2,bytes)];
+        emit(&mut b,&prior)?;
+        if i == 0 { word(&mut b,mov(19,3))?; }
+        let args = [imm(4,bytes),imm(5,bytes)];
+        emit(&mut b,&args)?;
+        reserve_call(&mut b,&mut rows,i)?;
+        if i == 3 {
+            word(&mut b,unscaled(8,29,-72,4,true)?)?;
+            let at = pc(&b)?;
+            word(&mut b,test_bit(at,SCRATCH+4*40,8,0,true)?)?;
+            let save = [plus(8,31,8),unscaled(9,29,-64,8,true)?,pair(19,9,31,base,8,false)?];
+            emit(&mut b,&save)?;
+            continue;
+        }
+        let check = [unscaled(8,29,-72,8,true)?,0xf100051f];
+        emit(&mut b,&check)?;
+        if i == 0 {
+            cond(&mut b,SCRATCH+4*43,NE)?;
+            let fail = [unscaled(0,20,8,16,true)?,mov(0,21)];
+            emit(&mut b,&fail)?;
+            jump(&mut b,SCRATCH+4*149)?;
+        } else { cond(&mut b,SCRATCH+4*40,EQ)?; }
+        let save = [unscaled(8,29,-64,8,true)?,pair(19,8,31,base,8,false)?];
+        emit(&mut b,&save)?;
+    }
+    let reserve = [plus(0,8,96),0xd2800001,mov(2,19),imm(3,8),imm(4,8)];
+    emit(&mut b,&reserve)?;
+    reserve_call(&mut b,&mut rows,4)?;
+    let checked = [mov(8,0),mov(9,1),mov(1,19),mov(0,21),0xb100051f];
+    emit(&mut b,&checked)?;
+    cond(&mut b,SCRATCH+4*25,NE)?;
+    // The three final checks also handle a zero-size request.
+    let next = [117u64,141,174];
+    for i in 5u32..8u32 {
+        if i < 5 || i >= 8 { return None; }
+        let j = (i-5) as usize;
+        if j >= 3 || next[j] > 193 { return None; }
+        let base = 8+24*i;
+        let remaining = [load(9,base+16),load(8,base),0xcb09010a,0xeb0a003f];
+        emit(&mut b,&remaining)?;
+        cond(&mut b,SCRATCH+4*next[j],LS)?;
+        let capacity = [0x6f00e400u32,0xab090033];
+        emit(&mut b,&capacity)?;
+        if i == 7 {
+            cond(&mut b,SCRATCH+4*160,LO)?;
+            let fail = [0x3c808000u32,0x92800008,memory(8,0,0,8,false)?,plus(0,31,8)];
+            emit(&mut b,&fail)?;
+            if site(&b)? != 153 { return None; }
+            call(&mut b,DROP)?;
+            save_allocator(&mut b,true,true)?;
+            let exit = [plus(31,31,288),0xd65f03c0];
+            emit(&mut b,&exit)?;
+        } else {
+            cond(&mut b,SCRATCH+4*149,HS)?;
+            word(&mut b,mov(22,1))?;
+        }
+        let args = [mov(21,0),load(2,base+8),0xd10123a0,mov(1,8),mov(3,19),imm(4,width(i)),imm(5,width(i))];
+        emit(&mut b,&args)?;
+        reserve_call(&mut b,&mut rows,i)?;
+        let check = [unscaled(8,29,-72,8,true)?,0xf100051f];
+        emit(&mut b,&check)?;
+        cond(&mut b,SCRATCH+4*40,EQ)?;
+        let save = [unscaled(8,29,-64,8,true)?,pair(19,8,31,base as i32,8,false)?,mov(0,21)];
+        emit(&mut b,&save)?;
+        if i < 7 { word(&mut b,mov(1,22))?; }
+    }
+    put(&mut rows,b"],\"drop\":153,\"copy\":[");
+    let offsets = [128i32,160,64,96,0,32];
+    for i in 0usize..6usize {
+        if i >= 6 || offsets[i] < 0 || offsets[i] > 160 { return None; }
+        let off = offsets[i];
+        let transfer = [unscaled(0,31,8+off,16,true)?,unscaled(1,31,24+off,16,true)?,pair(0,1,0,off,16,false)?];
+        emit(&mut b,&transfer)?;
+        if i != 0 { put(&mut rows,b","); }
+        number(&mut rows,off as u64);
+    }
+    jump(&mut b,SCRATCH+4*154)?;
+    put(&mut rows,b"]}");
+    finish(rows)
+}
+
+pub fn storage(raw:&[u8], start:u64) -> Option<Vec<u8>> {
+    if raw.len() == 0 || start < BASE { return None; }
+    let offset = start-BASE;
+    let mut b = begin(offset);
+    let data = if offset == SCRATCH { scratch(&mut b)? }
+               else if offset == DROP { free_columns(&mut b)? }
+               else if offset == RESERVE { reserve_exact(&mut b)? }
+               else if offset == FINISH { finish_grow(&mut b)? }
+               else { return None; };
+    let expected = std::byte_writer::take(&mut b.bytes)?;
+    let bits = reject_bits(&raw,&expected)?;
+    Some(data)
+}
+
+const CALLER: u64 = 0xcb8;
+
+// The generator ranges are opaque to the caller theorem. Repeat the
+// digest check on every single-bit edit, separate from the operand tests.
+fn pinned(raw:&[u8], digest:&[u8]) -> Option<()> uses alloc {
+    if raw.len() > 336 { return None; }
+    let hash = std::sha256::hex(&raw);
+    if !equal(&hash,&digest) { return None; }
+    let mut candidate = copy(&raw)?;
+    for i in 0usize..raw.len() {
+        for bit in 0u32..8u32 {
+            if i >= candidate.len() || i >= raw.len() || bit >= 8 { return None; }
+            candidate[i] = raw[i] ^ (1u8 <<% bit);
+            let test = std::sha256::hex(&candidate);
+            if equal(&test,&digest) { return None; }
+        }
+        if i >= candidate.len() || i >= raw.len() { return None; }
+        candidate[i] = raw[i];
+    }
+    Some(())
+}
+
+fn caller_start(b:&mut Block) -> Option<()> uses alloc {
+    word(&mut b,0xa9ba6ffc)?;
+    save(&mut b,false)?;
+    let frame = [plus(29,31,80),0xd10a83ff,mov(25,1),mov(21,0),mov(20,8),
+                 0x6f00e400,pair(0,0,31,192,16,false)?,plus(19,31,224),
+                 pair(0,0,31,160,16,false)?,pair(0,0,31,128,16,false)?];
+    emit(&mut b,&frame)?;
+    let reserve = [imm(8,65535),cmp(1,8),0x9a883021,plus(0,31,416)];
+    emit(&mut b,&reserve)?;
+    call(&mut b,SCRATCH)?;
+    let check = [load(8,416),unscaled(0,19,200,16,true)?,0xb100051f];
+    emit(&mut b,&check)?;
+    cond(&mut b,CALLER+4*270,EQ)?;
+    word(&mut b,plus(9,31,416))?;
+    let offsets = [136i32,152,168,72,88,104,120,24,40,56];
+    for i in 0usize..10usize {
+        if i >= 10 { return None; }
+        let off = offsets[i];
+        if off == 72 {
+            let tail = [load(10,600),store(10,408)];
+            emit(&mut b,&tail)?;
+        }
+        word(&mut b,unscaled(1,9,off,16,true)?)?;
+        if off == 24 { word(&mut b,unscaled(1,31,248,16,false)?)?; }
+        else { word(&mut b,unscaled(1,19,off,16,false)?)?; }
+    }
+    let head = [store(8,224),unscaled(0,31,232,16,false)?];
+    emit(&mut b,&head)?;
+    zero(&mut b,CALLER+4*210,25,true,false)?;
+    let opening = [store(20,8),0xd2800017];
+    emit(&mut b,&opening)
+}
+
+fn reset(b:&mut Block) -> Option<()> uses alloc {
+    let lengths = [store(25,16),0xcb170328,imm(9,65535),cmp(8,9),store(31,240),store(31,264),
+                   0x9a89311c,store(31,288),store(31,312),store(31,336),store(31,360),
+                   0x8b170389,0x8b170388,store(8,24),cmp(23,9),store(31,384),store(31,408)];
+    emit(&mut b,&lengths)?;
+    cond(&mut b,CALLER+4*193,HS)?;
+    word(&mut b,mov(25,28))
+}
+
+fn caller_batch(b:&mut Block) -> Option<()> uses alloc {
+    let push = [plus(0,31,224),plus(1,31,416)];
+    emit(&mut b,&push)?;
+    call(&mut b,0x701c)?;
+    word(&mut b,0xf1000739)?;
+    cond(&mut b,CALLER+4*101,NE)?;
+    let length = [load(3,240),load(25,16)];
+    emit(&mut b,&length)?;
+    jump(&mut b,CALLER+4*194)?;
+    let args = [0xd2800003u32,plus(0,31,128),plus(1,31,224),0xd2800002];
+    emit(&mut b,&args)?;
+    call(&mut b,ADAPTER)?;
+    let code = [0xf81703a0u32,0x72001c3f];
+    emit(&mut b,&code)?;
+    cond(&mut b,CALLER+4*213,NE)?;
+    let check = [store(28,416),cmp(0,28)];
+    emit(&mut b,&check)?;
+    cond(&mut b,CALLER+4*248,NE)?;
+    let next = [load(28,24),mov(23,28),cmp(28,25)];
+    emit(&mut b,&next)?;
+    cond(&mut b,CALLER+4*83,LO)?;
+    word(&mut b,imm(19,0))?;
+    jump(&mut b,CALLER+4*217)?;
+    let empty = [imm(19,0),0xd280001c];
+    emit(&mut b,&empty)?;
+    jump(&mut b,CALLER+4*218)?;
+    word(&mut b,cmp(0,28))?;
+    cond(&mut b,CALLER+4*259,HS)?;
+    let refused = [mov(19,1),0x8b17001c,load(20,8),plus(0,31,224)];
+    emit(&mut b,&refused)?;
+    call(&mut b,DROP)?;
+    let reply = [store(28,224),byte(19,232),store(25,416),byte(31,424),0x72001e7f];
+    emit(&mut b,&reply)?;
+    cond(&mut b,CALLER+4*254,NE)?;
+    word(&mut b,cmp(28,25))?;
+    cond(&mut b,CALLER+4*254,NE)
+}
+
+fn caller_tuple(b:&mut Block) -> Option<Vec<u8>> uses alloc {
+    let names = b"[\"m\",\"sh\",\"sl\",\"ch\",\"cl\",\"wh\",\"wl\",\"p\",\"qh\",\"ql\",\"ph\",\"pl\"]";
+    let loads = [8usize,9,10,11,12,13,14,15,17,16,1,0];
+    let stores = [10usize,9,12,11,14,13,8,15,16,17,0,1];
+    let dest = [0usize,2,4,8,6,10];
+    let mut registers = [12usize;32];
+    let mut fields = [12usize;12];
+    for i in 0usize..6usize {
+        if i >= 6 { return None; }
+        let a = loads[2*i];
+        let c = loads[2*i+1];
+        if a >= 32 || c >= 32 { return None; }
+        word(&mut b,pair(a as u32,c as u32,31,128+16*(i as i32),8,true)?)?;
+        registers[a] = 2*i;
+        registers[c] = 2*i+1;
+    }
+    for i in 0usize..6usize {
+        if i >= 6 { return None; }
+        let a = stores[2*i];
+        let c = stores[2*i+1];
+        let position = dest[i];
+        if a >= 32 || c >= 32 || position >= 11 { return None; }
+        word(&mut b,pair(a as u32,c as u32,20,8*(position as i32),8,false)?)?;
+        fields[position] = registers[a];
+        fields[position+1] = registers[c];
+    }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..12usize {
+        if i >= 12 || fields[i] >= 12 { return None; }
+        if i != 0 { put(&mut out,b","); }
+        std::byte_writer::put_json(&mut out,&names,std::json::item(&names,0,fields[i]))?;
+    }
+    put(&mut out,b"]");
+    let permutation = finish(out)?;
+    if !equal(&permutation,b"[\"sl\",\"sh\",\"cl\",\"ch\",\"wl\",\"wh\",\"ql\",\"qh\",\"m\",\"p\",\"pl\",\"ph\"]") { return None; }
+    Some(permutation)
+}
+
+fn caller_exit(b:&mut Block) -> Option<()> uses alloc {
+    word(&mut b,plus(31,31,672))?;
+    save(&mut b,true)?;
+    let exit = [0xa8c66ffcu32,0xd65f03c0,0xf0000262,0x91054042,0xd10243a0,plus(1,31,416)];
+    emit(&mut b,&exit)?;
+    call(&mut b,0x3a214)?;
+    jump(&mut b,CALLER+4*269)?;
+    let tuple = [0xf0000262u32,0x91012042,plus(0,31,224),plus(1,31,416)];
+    emit(&mut b,&tuple)?;
+    call(&mut b,0x39c30)?;
+    let bounds = [0xd00001e0u32,0x91160800,0xf0000262,0x9105a042,imm(1,36)];
+    emit(&mut b,&bounds)?;
+    call(&mut b,0x3a304)?;
+    jump(&mut b,CALLER+4*269)?;
+    let failure = [0xf0000260u32,0x910ae000];
+    emit(&mut b,&failure)?;
+    call(&mut b,0x3a478)?;
+    let unwrap = [0xd4200020u32,memory(0,31,416,16,false)?,0xf00001e0,0x9137b800,0xf0000263,
+                  0x910b4063,0xf0000264,0x9100c084,plus(2,31,416),imm(1,43)];
+    emit(&mut b,&unwrap)?;
+    call(&mut b,0x3a384)?;
+    for i in 0usize..2usize {
+        let drop = [mov(19,0),plus(0,31,224)];
+        emit(&mut b,&drop)?;
+        call(&mut b,DROP)?;
+        word(&mut b,mov(0,19))?;
+        call(&mut b,0x3e3f0)?;
+    }
+    Some(())
+}
+
+pub fn caller(raw:&[u8]) -> Option<Vec<u8>> {
+    if raw.len() != 1160 { return None; }
+    let setup = b"26aaefc8c68bf436102103f1c417c3da4739b3d3662b0410fb0c4eee99a89d08";
+    let produce = b"9b17388ce6531fe135a702a6b72b4d9cd03c791fdae61526658184309c63d9d9";
+    pinned(&raw[212..328],&setup)?;
+    pinned(&raw[404..740],&produce)?;
+    let mut b = begin(CALLER);
+    caller_start(&mut b)?;
+    if site(&b)? != 53 { return None; }
+    put(&mut b.bytes,&raw[212..328]);
+    reset(&mut b)?;
+    if site(&b)? != 101 { return None; }
+    put(&mut b.bytes,&raw[404..740]);
+    caller_batch(&mut b)?;
+    let tuple = caller_tuple(&mut b)?;
+    caller_exit(&mut b)?;
+    let expected = std::byte_writer::take(&mut b.bytes)?;
+    let bits = reject_bits(&raw,&expected)?;
+    let count = std::decimal::digits(bits)?;
+    let mut pins = writer();
+    put(&mut pins,b"[\""); put(&mut pins,&setup); put(&mut pins,b"\",\"");
+    put(&mut pins,&produce); put(&mut pins,b"\"]");
+    let pair = finish(pins)?;
+    let mut out:Vec<u8> = vec_new();
+    let start = std::decimal::digits(BASE+CALLER)?;
+    add(&mut out,b"entry",&start,false)?;
+    add(&mut out,b"frame_bytes",b"768",false)?;
+    add(&mut out,b"tuple",&tuple,false)?;
+    add(&mut out,b"generator_pins",&pair,false)?;
+    add(&mut out,b"caller_rejected_bits",&count,false)?;
+    object(&out)
+}

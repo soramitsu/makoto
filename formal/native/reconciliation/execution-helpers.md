@@ -1,6 +1,6 @@
 # Helper values at execution entry
 
-[The argument reader](open_operands.py) takes the complement of the
+[The argument reader](operand_inventory/src/main.mkt) takes the complement of the
 [operand](execution-operands.md) and [dimension](execution-dimensions.md)
 inventories. Of its 5,848 positions, 372 have a helper or an unspecified
 value as their outer operation. They occur at 340 static call sites in
@@ -84,7 +84,7 @@ work on the projections.
 
 ## Native check
 
-[The native driver](execution_helpers_trials.py) links the complete
+[The native driver](operand_trials/README.md) links the complete
 pinned repaired Arm object and checks 34,353 little-endian 64-bit
 observations against the source projection. It runs after model and
 system initialization in one process. It checks 24 explicit enum

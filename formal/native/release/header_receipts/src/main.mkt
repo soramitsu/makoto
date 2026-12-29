@@ -1,0 +1,216 @@
+// Build the release records from the independently checked inventories,
+// the linked Core selection and the exact files passed to Lean and RUP.
+use std::bytes::equal;
+use std::bytes::concat;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_members::object;
+use std::json_members::overlay;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+
+fn end_args(i: usize) -> Option<()> uses env {
+    let mut arg = [0u8;1];
+    let n = os_arg(i,&mut arg);
+    if n != -2 { return None; }
+    Some(())
+}
+
+fn document(i: usize) -> Option<Vec<u8>> uses alloc,env,fs {
+    let bytes = read_argument(i,67108864)?;
+    std::json_text::compact(&bytes)
+}
+
+fn digest(i: usize) -> Option<Vec<u8>> uses alloc,env,fs {
+    let bytes = read_argument(i,1073741824)?;
+    if bytes.len() == 0 { return None; }
+    let hash = std::sha256::hex(&bytes);
+    std::bytes::copy(&hash)
+}
+
+fn pin(out: &mut Vec<u8>, key: &[u8], i: usize) -> Option<()> uses alloc,env,fs {
+    let hash = digest(i)?;
+    add(&mut out,&key,&hash,true)
+}
+
+fn binding(out: &mut Vec<u8>) -> Option<()> uses alloc,env,fs {
+    let d = document(5)?;
+    let hash = string(&d,field(&d,0,b"raw_digest"))?;
+    if !equal(&hash,b"8f5ca0a4cc74bd17ce9dabc3b9a0bdda014726fbcc1a3dcb47ac20675f4c81a9") { return None; }
+    add(&mut out,b"core_binding_sha256",&hash,true)
+}
+
+// Named input comes from core_tables select with the same linked image.
+// Emit the original instruction bytes for a second independent decoder.
+fn body() -> Option<Vec<u8>> uses alloc,env,fs {
+    end_args(4)?;
+    let d = document(2)?;
+    let key = path_argument(3)?;
+    let target = concat(b"frame::",&key)?;
+    let row = field(&d,field(&d,0,b"entries"),&target);
+    let base = unsigned(&d,field(&d,row,b"base"))?;
+    let words = array_offsets(&d,field(&d,row,b"code"))?;
+    if base%4 != 0 || words.len() == 0 { return None; }
+    let mut out = writer();
+    for i in 0usize..(words.len()) {
+        if i >= words.len() { return None; }
+        let word = unsigned(&d,words[i])?;
+        if word > 0xffffffff { return None; }
+        let bytes = [word as% u8,(word>>8) as% u8,(word>>16) as% u8,(word>>24) as% u8];
+        put(&mut out,&bytes);
+    }
+    finish(out)
+}
+
+fn ranks() -> Option<Vec<u8>> uses alloc,env,fs {
+    end_args(5)?;
+    let d = document(3)?;
+    let model = field(&d,0,b"transitive");
+    let claimed = string(&d,field(&d,0,b"image_sha256"))?;
+    let source = string(&d,field(&d,model,b"source_sha256"))?;
+    let image = digest(2)?;
+    let evidence = digest(4)?;
+    if !equal(&claimed,&image) || !equal(&source,&evidence) { return None; }
+    let mut out: Vec<u8> = vec_new();
+    add_value(&mut out,b"ranks",&d,field(&d,model,b"entry_bounds"))?;
+    object(&out)
+}
+
+fn writer_path(padded: bool, i: usize, src: usize, evidence: usize) -> Option<Vec<u8>> uses alloc,env,fs {
+    let d = document(i)?;
+    if std::json_value::boolean(&d,field(&d,0,b"padded"))? != padded { return None; }
+    let mut out: Vec<u8> = vec_new();
+    if padded { add(&mut out,b"module",b"HeaderSlotPaddedCandidate",true)?; }
+    else { add(&mut out,b"module",b"HeaderSlotPlainCandidate",true)?; }
+    pin(&mut out,b"proof_source_sha256",src)?;
+    pin(&mut out,b"replayed_lrat_sha256",evidence)?;
+    add_value(&mut out,b"reached_pcs",&d,field(&d,0,b"reached"))?;
+    add_value(&mut out,b"stack_writes",&d,field(&d,0,b"stack"))?;
+    let exposed = array_offsets(&d,field(&d,0,b"public"))?;
+    let n = if padded { 11usize } else { 10usize };
+    if exposed.len() != n { return None; }
+    let mut rows = writer();
+    put(&mut rows,b"[");
+    for j in 0usize..(exposed.len()) {
+        if j >= exposed.len() { return None; }
+        if j > 0 { put(&mut rows,b","); }
+        let row = exposed[j];
+        let mut fields: Vec<u8> = vec_new();
+        add_value(&mut fields,b"pc",&d,item(&d,row,0))?;
+        add_value(&mut fields,b"kind",&d,item(&d,row,1))?;
+        let event = object(&fields)?;
+        put(&mut rows,&event);
+    }
+    put(&mut rows,b"]");
+    let public = finish(rows)?;
+    add(&mut out,b"public_writes",&public,false)?;
+    object(&out)
+}
+
+fn writer_receipt(out: &mut Vec<u8>) -> Option<()> uses alloc,env,fs {
+    end_args(11)?;
+    let plain = writer_path(false,5,7,8)?;
+    let padded = writer_path(true,6,9,10)?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"Plain",&plain,false)?;
+    add(&mut fields,b"Padded",&padded,false)?;
+    let paths = object(&fields)?;
+    add(&mut out,b"paths",&paths,false)?;
+    add(&mut out,b"preconditions",b"[\"40 ≤ start ≤ capacity, 16-byte schema, disjoint valid slices\",\"layout is the declared enum, payload ≤ 64 MiB, nonwrapping slices\",\"caller writable output loan separated from the live 8-byte saved LR slot\"]",false)?;
+    add(&mut out,b"callee_effects",b"[\"frame::write_word writes its 8-byte output field\",\"Darwin bzero writes its requested range\"]",false)
+}
+
+fn result_receipt(out: &mut Vec<u8>) -> Option<()> uses alloc,env,fs {
+    end_args(9)?;
+    binding(&mut out)?;
+    let trace = document(6)?;
+    pin(&mut out,b"module_sha256",7)?;
+    pin(&mut out,b"lrat_sha256",8)?;
+    add_value(&mut out,b"symbolic_paths",&trace,field(&trace,0,b"guards"))?;
+    add(&mut out,b"writable_result_size",b"32",false)?;
+    add(&mut out,b"precondition",b"nonwrapping 32-byte exclusive result and immutable input slices",true)
+}
+
+fn guard(module: &[u8], source: usize, cnf: usize, lrat: usize) -> Option<Vec<u8>> uses alloc,env,fs {
+    let mut out: Vec<u8> = vec_new();
+    pin(&mut out,&module,source)?;
+    pin(&mut out,b"problem.cnf",cnf)?;
+    pin(&mut out,b"refutation.lrat",lrat)?;
+    object(&out)
+}
+
+fn progress(out: &mut Vec<u8>, entries: &[u8]) -> Option<()> uses alloc,env,fs {
+    end_args(12)?;
+    let plain = guard(b"HeaderGuardsPlain.lean",6,7,8)?;
+    let padded = guard(b"HeaderGuardsPadded.lean",9,10,11)?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"Plain",&plain,false)?;
+    add(&mut fields,b"Padded",&padded,false)?;
+    let paths = object(&fields)?;
+    add(&mut out,b"guard_proofs",&paths,false)?;
+    add(&mut out,b"entries",&entries,false)?;
+    pin(&mut out,b"proof_sha256",5)?;
+    add(&mut out,b"domain",b"valid disjoint output and 16-byte schema, 40 <= start <= capacity, legal Layout and payload <= 64 MiB, valid private stack and returning Darwin bzero",true)
+}
+
+fn streaming(out: &mut Vec<u8>) -> Option<()> uses alloc,env,fs {
+    end_args(11)?;
+    binding(&mut out)?;
+    let trace = document(6)?;
+    let control = field(&trace,0,b"control");
+    let tags = field(&trace,control,b"returned_tags");
+    if count(&trace,tags)? != 2 || unsigned(&trace,item(&trace,tags,0))? != 1 ||
+       unsigned(&trace,item(&trace,tags,1))? != 0 { return None; }
+    pin(&mut out,b"source_sha256",7)?;
+    pin(&mut out,b"functional_obligation_sha256",8)?;
+    pin(&mut out,b"cnf_sha256",9)?;
+    pin(&mut out,b"lrat_sha256",10)?;
+    add(&mut out,b"input_limit",b"arbitrary u64 inclusive maximum",true)?;
+    add(&mut out,b"wrapper_limit",b"67108864",false)?;
+    add(&mut out,b"header_bytes",b"40",false)?;
+    add_value(&mut out,b"mutation",&trace,control)?;
+    add(&mut out,b"domain",b"two valid initialized slice descriptors, readable immutable input/schema spans and disjoint aligned 32-byte indirect Option<Header> result, valid private stack",true)?;
+    add(&mut out,b"claim",b"all 32 ABI result bytes, exact typed fields and wire acceptance, including arbitrary size/checksum octets, malformed inputs and inclusive bound",true)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"body") { return body(); }
+    if equal(&mode,b"ranks") { return ranks(); }
+    let mut fields: Vec<u8> = vec_new();
+    pin(&mut fields,b"image_sha256",2)?;
+    let report = document(4)?;
+    if equal(&mode,b"progress") {
+        progress(&mut fields,&report)?;
+        return object(&fields);
+    }
+    if equal(&mode,b"streaming") { streaming(&mut fields)?; }
+    else {
+        pin(&mut fields,b"core_sha256",3)?;
+        if equal(&mode,b"slots") { writer_receipt(&mut fields)?; }
+        else if equal(&mode,b"frame") {
+            end_args(7)?;
+            pin(&mut fields,b"source_sha256",5)?;
+            pin(&mut fields,b"lrat_sha256",6)?;
+        } else if equal(&mode,b"result") { result_receipt(&mut fields)?; }
+        else { return None; }
+    }
+    let receipt = object(&fields)?;
+    overlay(&report,&receipt)
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(bytes) => { print_bytes(&bytes); 0 },
+        None => { eprint_bytes(b"invalid linked header evidence or receipt inputs\n"); 1 },
+    }
+}

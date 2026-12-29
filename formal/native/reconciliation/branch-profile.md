@@ -77,8 +77,9 @@ and conversion width.
 
 ## Reproduction
 
-Use the pinned Python environment from the branch replay, the
-matching Sail runtimes and a native Apple ARM64 build environment.
+Use a Kamotsu built from this checkout, the pinned Python environment
+from the branch replay, the matching Sail runtimes and a native Apple
+ARM64 build environment.
 Set `snapshot` to the original compressed `armv9.c.gz`, `model` to the
 fresh `armv9.c`, and `oldlib` and `newlib` to the respective runtime
 directories. Set `gmp` to the GMP prefix. Run from the checkout root.
@@ -86,11 +87,17 @@ directories. Set `gmp` to the GMP prefix. Run from the checkout root.
 ```sh
 d=formal/native/reconciliation
 out=$(mktemp -d)
-python3.12 -OB "$d/branch_profile_probe.py" --old --model "$snapshot" \
+python3.12 -OB "$d/regenerated_run.py" --branch-profile --old --model "$snapshot" \
   --runtime "$oldlib" --gmp "$gmp" --out "$out/profile-old.json"
-python3.12 -OB "$d/branch_profile_probe.py" --model "$model" \
+python3.12 -OB "$d/regenerated_run.py" --branch-profile --model "$model" \
   --runtime "$newlib" --gmp "$gmp" --out "$out/profile-new.json"
 ```
+
+The [Makoto reader](branch_trials/src/main.mkt) checks seven runtime
+definitions, the enum and register declarations, observed values and
+archived input digests. The standalone command
+`sh formal/native/reconciliation/branch_trials/test.sh` checks small
+fixtures for both profiles and rejects altered register and report fields.
 
 The [probe](branch_profile_probe.c) exercises 320 record calls, 768
 wrapper calls and 768 direct sample calls. It varies both incoming
@@ -101,7 +108,7 @@ It also checks the PC, branch state, previous address, sample class,
 subclass, events and key control inputs. The record helper excludes
 reset and untaken cases in accordance with its caller.
 
-Independent compilations of the two C files matched on all 3,712
+In the original qualification, independent compilations matched on all 3,712
 calls. Each probe also reproduced the respective machine object
 digest from the trajectory run. Both started from BRBFCR_EL1 and
 PMBLIMITR_EL1 zero, MDCR_EL3 `0x10000000` and PMSIDR_EL1 `0x103604f`.

@@ -591,7 +591,7 @@ def memory_observations(image, core, out):
 
 
 def memory_domains(imagefile, corefile, out, previous=None):
-    from release.checksum_domains import lean
+    from core_binding import release_lean as lean
 
     out = out.resolve()
     out.mkdir(parents=True, exist_ok=True)
@@ -698,7 +698,7 @@ def scalar_receipt(kind, path, image, entries, raw=b"", **facts):
 
 
 def scalar_progress(image, core, out, replay=None):
-    from release.checksum_domains import lean
+    from core_binding import release_lean as lean
     out = out.resolve()
     out.mkdir(parents=True, exist_ok=True)
 

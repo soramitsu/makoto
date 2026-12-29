@@ -1,0 +1,161 @@
+use std::byte_pool::Pool;
+use std::byte_pool::locate;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::json::field;
+use std::json::item;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_matrix::unsigned_row;
+use std::little_endian::load32;
+use std::little_endian::store32;
+
+struct Edit {
+    key: Vec<u8>, off: usize, word: u32, mask: u32,
+    worker: Vec<u8>, label: Vec<u8>, reason: Vec<u8>,
+}
+
+fn site(name: &[u8], off: usize, word: u32, mask: u32, worker: &[u8], label: &[u8], reason: &[u8])
+    -> Option<Edit> uses alloc {
+    let key = copy(&name)?;
+    let job = copy(&worker)?;
+    let printed = copy(&label)?;
+    let message = copy(&reason)?;
+    Some(Edit { key: key, off: off, word: word, mask: mask, worker: job, label: printed, reason: message })
+}
+
+fn original(i: usize) -> Option<Edit> uses alloc {
+    if i == 0 { return site(b"_mk_fn6",76,0,1024,b"initial",b"initial length field",b""); }
+    if i == 1 { return site(b"_mk_fn18",64,0,1024,b"initial",b"SHA512 variant constant address",b""); }
+    if i == 2 { return site(b"_mk_fn12",200,0,1024,b"compression",b"small sigma rotate",b""); }
+    if i == 3 { return site(b"_mk_fn12",368,0,32,b"compression",b"choice register",b""); }
+    if i == 4 { return site(b"_mk_fn23",264,0,1024,b"compression",b"round constant address or state input",b""); }
+    if i == 5 { return site(b"_mk_fn23",408,0,32,b"compression",b"round loop target",b""); }
+    if i == 6 { return site(b"_mk_fn20",220,0,1024,b"final",b"SHA-512 final block boundary",b""); }
+    if i == 7 { return site(b"_mk_fn7",116,0,1024,b"update",b"SHA-256 streaming compression threshold",b""); }
+    if i == 8 { return site(b"_mk_fn144",184,0,1024,b"digest",b"schema-hash block fill",b""); }
+    None
+}
+
+fn pinned(i: usize) -> Option<Edit> uses alloc {
+    if i == 0 { return site(b"sha2::compress",196,0x138c1d8e,1024,b"compression",b"sha2::compress+0xc4",b"counterexample to SHA compression"); }
+    if i == 1 { return site(b"sha512::compress",164,0x93cc058e,2048,b"compression",b"sha512::compress+0xa4",b"counterexample to SHA compression"); }
+    if i == 2 { return site(b"sha2::update",104,0x92401509,1024,b"update",b"sha2::update+0x68",b"unexpected instruction"); }
+    if i == 3 { return site(b"sha512::finalize",220,0xf101c2ff,1024,b"final",b"sha512::finalize+0xdc",b"native SHA finalizer differs"); }
+    if i == 4 { return site(b"sha2::digest",136,0x94000074,1,b"digest",b"sha2::digest+0x88",b"compressor or block argument mismatch"); }
+    if i == 5 { return site(b"sha256::schema_hash",188,0xf101011f,1024,b"digest",b"sha256::schema_hash+0xbc",b"incorrect block fill"); }
+    if i == 6 { return site(b"sha256::schema_digest_block_boundaries",244,0x52800000,32,b"tests",b"sha256::schema_digest_block_boundaries+0xf4",b"unproved closed test return or callee"); }
+    None
+}
+
+fn symbol(d: &[u8], image: &[u8], key: &[u8]) -> Option<probes::Range> uses alloc {
+    let section = unsigned(&d,field(&d,0,b"text"))?;
+    let syms = array_offsets(&d,field(&d,0,b"symbols"))?;
+    let mut found = false;
+    let mut pc = 0u64;
+    for i in 0usize..syms.len() {
+        if i >= syms.len() { return None; }
+        let s = unsigned_row(&d,syms[i],4)?;
+        if s.len() != 4 { return None; }
+        let a = s[0] as usize;
+        let b = s[1] as usize;
+        if a > b || b > image.len() { return None; }
+        if !equal(&image[a..b],&key) { continue; }
+        if found || s[3] != section { return None; }
+        found = true;
+        pc = s[2];
+    }
+    if !found || pc%4 != 0 { return None; }
+    let starts = array_offsets(&d,field(&d,0,b"functions"))?;
+    let mut pos = 0usize;
+    let mut len = 0usize;
+    for j in 0usize..starts.len() {
+        if j >= starts.len() { return None; }
+        let p = starts[j];
+        if unsigned(&d,item(&d,p,0))? != pc { continue; }
+        let row = unsigned_row(&d,p,3)?;
+        if len != 0 || row.len() != 3 || row[2] == 0 { return None; }
+        pos = row[1] as usize;
+        len = row[2] as usize;
+    }
+    if len == 0 || len%4 != 0 || pos > image.len() || len > image.len()-pos { return None; }
+    Some(probes::Range { pc: pc, start: pos, limit: pos+len })
+}
+
+fn offset(r: &probes::Range, off: usize, len: usize) -> Option<usize> {
+    if off%4 != 0 || r.limit > len || r.start > r.limit || off > r.limit-r.start ||
+       r.limit-r.start-off < 4 { return None; }
+    Some(r.start+off)
+}
+
+fn packet(e: &Edit, image: &[u8], p: usize, approved: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if p > image.len() || image.len()-p < 4 || e.mask == 0 { return None; }
+    let mut data = copy(&image)?;
+    let ok = store32(&mut data,p,load32(&image,p)^e.mask);
+    if !ok { return None; }
+    let mut out = writer();
+    put(&mut out,&e.worker);
+    put(&mut out,b"\n");
+    put(&mut out,&e.label);
+    put(&mut out,b"\n");
+    put(&mut out,&e.reason);
+    put(&mut out,b"\n");
+    put(&mut out,&approved);
+    put(&mut out,b"\n");
+    put(&mut out,&data);
+    finish(out)
+}
+
+pub fn checked(index: &[u8], image: &[u8], i: usize) -> Option<Vec<u8>> {
+    if i >= 9 { return None; }
+    let e = original(i)?;
+    let r = symbol(&index,&image,&e.key)?;
+    let pos = offset(&r,e.off,image.len())?;
+    packet(&e,&image,pos,b"[]")
+}
+
+fn approved(d: &[u8], names: &Pool) -> Option<Vec<u8>> uses alloc {
+    let ids = array_offsets(&d,field(&d,0,b"entries"))?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..ids.len() {
+        if i >= ids.len() { return None; }
+        let id = unsigned(&d,item(&d,ids[i],0))? as usize;
+        let name = std::byte_pool::entry(&names,id)?;
+        let quoted = std::json_string::encode_ascii(&name)?;
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,&quoted);
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+pub fn released(metadata: &[u8], image: &[u8], names: &Pool, i: usize) -> Option<Vec<u8>> {
+    if i >= 7 { return None; }
+    let e = pinned(i)?;
+    let fid = locate(&names,&e.key)?;
+    let r = probes::routine(&metadata,fid,image.len())?;
+    let p = offset(&r,e.off,image.len())?;
+    if p > image.len() || image.len()-p < 4 { return None; }
+    let word = load32(&image,p);
+    let mut valid = word == e.word;
+    if i == 4 {
+        // Both retained link orders call the same certified compressor.
+        let target = locate(&names,b"sha2::compress")?;
+        let c = probes::routine(&metadata,target,image.len())?;
+        if r.pc > u64::MAX-(e.off as u64) { return None; }
+        let pc = r.pc+(e.off as u64);
+        let addr = std::bit_fields::relative(pc,(word&0x3ffffff) as u64,26,2)?;
+        valid = (valid || word == 0x97fffedb) && addr == c.pc;
+    }
+    if !valid {
+        eprint_bytes(b"stale release SHA mutation site\n");
+        return None;
+    }
+    if i != 6 { return packet(&e,&image,p,b"[]"); }
+    let available = approved(&metadata,&names)?;
+    packet(&e,&image,p,&available)
+}

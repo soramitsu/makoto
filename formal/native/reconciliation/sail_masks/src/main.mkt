@@ -1,0 +1,372 @@
+// The Arm instruction source is data. This reader never evaluates Sail.
+// Selector masks retain file order, including clauses hidden by aliases.
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::json_object::Index;
+use std::json_object::index;
+use std::json_object::get;
+use std::decimal::digits;
+
+use std::bit_text::masked_value;
+use std::byte_fields::split_ranges;
+use std::byte_pattern::all;
+use std::byte_pattern::search;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::decimal::canonical_u64;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+
+fn mask(pattern: &[u8]) -> Option<[u64;2]> uses alloc {
+    let n = pattern.len();
+    if n == 34 && starts_with(&pattern,b"0b") {
+        let pair = masked_value(&pattern[2..n])?;
+        if pair[0] != 4294967295 { return None; }
+        return Some(pair);
+    }
+    if n < 3 || pattern[0] != 91 || pattern[n-1] != 93 { return None; }
+    let parts = split_ranges(&pattern[1..n-1],b", ")?;
+    if parts.len() != 32 { return None; }
+    let mut digits = [46u8;32];
+    for i in 0usize..32usize {
+        if i >= parts.len() { return None; }
+        let a = parts[i].start;
+        let b = parts[i].end;
+        if a >= b || b > n-2 { return None; }
+        if equal(&pattern[a+1..b+1],b"bitone") { digits[i] = 49; }
+        else if equal(&pattern[a+1..b+1],b"bitzero") { digits[i] = 48; }
+        else if !equal(&pattern[a+1..b+1],b"_") { return None; }
+    }
+    masked_value(&digits)
+}
+
+fn quote(out: &mut Writer, s: &[u8]) uses alloc {
+    put(&mut out,b"\"");
+    put(&mut out,&s);
+    put(&mut out,b"\"");
+}
+
+// A second predicate on clause 661 makes mask matching insufficient.
+// Keep its position in the table and refuse any word that reaches it.
+fn clause(out: &mut Writer, src: &[u8], ordinal: u64) -> Option<()> uses alloc {
+    let head = search(&src,b"@w@ ((pc, (",0)?;
+    let sep = b" as __opcode)) if ";
+    let stop = find(&src,&sep,head.end);
+    if head.start != 0 || head.end >= stop || stop > src.len() || sep.len() > src.len()-stop {
+        return None;
+    }
+    let bits = mask(&src[head.end..stop])?;
+    let after = stop + sep.len();
+    let gate = search(&src,b"SEE < @d@) = {",after)?;
+    if gate.captures.len() != 1 || canonical_u64(&gate.captures[0])? != ordinal ||
+       (gate.start != after) != (ordinal == 661) { return None; }
+    let end = find(&src,b"\n}",gate.end);
+    if gate.end >= end || end >= src.len() { return None; }
+    let body = std::bytes::copy(&src[gate.end..end])?;
+    let assign = search(&body,b"@s@SEE = @d@;",0)?;
+    if assign.start != 0 || assign.captures.len() != 1 ||
+       canonical_u64(&assign.captures[0])? != ordinal { return None; }
+    let fields = all(&body,b"let @w@ = Slice(__opcode, @d@, @d@);")?;
+    if fields.len() != std::bytes::occurrences(&body,b"let ") { return None; }
+    let names = all(&body,b"\n@s@decode_@w@(")?;
+    put(&mut out,b"[");
+    number(&mut out,bits[0]);
+    put(&mut out,b",");
+    number(&mut out,bits[1]);
+    put(&mut out,b",");
+    number(&mut out,ordinal);
+    put(&mut out,b",[");
+    for i in 0usize..fields.len() {
+        if i >= fields.len() || fields[i].captures.len() != 3 { return None; }
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        quote(&mut out,&fields[i].captures[0]);
+        put(&mut out,b",");
+        quote(&mut out,&fields[i].captures[1]);
+        put(&mut out,b",");
+        quote(&mut out,&fields[i].captures[2]);
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"],[");
+    if names.len() != 1 || names[0].captures.len() != 1 { return None; }
+    quote(&mut out,&names[0].captures[0]);
+    put(&mut out,b"]]");
+    Some(())
+}
+
+fn table(src: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let parts = split_ranges(&src,b"function clause __DecodeA64_")?;
+    if parts.len() != 1037 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 1usize..parts.len() {
+        if i >= parts.len() { return None; }
+        let a = parts[i].start;
+        let b = parts[i].end;
+        if a >= b || b > src.len() { return None; }
+        if i > 1 { put(&mut out,b","); }
+        clause(&mut out,&src[a..b],i as u64)?;
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn position(d: &[u8], row: usize, k: usize) -> Option<u64> uses alloc {
+    let text = string(&d,item(&d,row,k))?;
+    canonical_u64(&text)
+}
+
+fn extract(d: &[u8], pos: usize, word: u64) -> Option<Vec<u8>> uses alloc {
+    let mask = unsigned(&d,item(&d,pos,0))?;
+    let fixed = unsigned(&d,item(&d,pos,1))?;
+    let fields = array_offsets(&d,item(&d,pos,3))?;
+    if mask > 4294967295 || word > 4294967295 || (word & mask) != fixed ||
+       count(&d,item(&d,pos,4))? != 1 { return None; }
+    let mut covered = mask;
+    let mut rebuilt = fixed;
+    let mut seen = std::byte_pool::pool();
+    let mut values: Vec<u8> = vec_new();
+    for i in 0usize..fields.len() {
+        if i >= fields.len() { return None; }
+        let row = fields[i];
+        let key = string(&d,item(&d,row,0))?;
+        let lo = position(&d,row,1)?;
+        let width = position(&d,row,2)?;
+        let interned = std::byte_pool::intern(&mut seen,&key)?;
+        if count(&d,row)? != 3 || width == 0 || lo > 31 || width > 32-lo ||
+           interned != i { return None; }
+        let bits = (word >> (lo as u32)) & (u64::MAX >> (64u32 -% (width as u32)));
+        let pair = std::bit_fields::match_field(lo as u32,width as u32,bits)?;
+        covered = covered | pair[0];
+        rebuilt = rebuilt | pair[1];
+        let value = digits(bits)?;
+        std::json_members::add(&mut values,&key,&value,false)?;
+    }
+    if covered != 4294967295 || rebuilt != word {
+        return None;
+    }
+    std::json_members::object(&values)
+}
+
+struct Selector {
+    mask: u64,
+    fixed: u64,
+    pos: usize,
+}
+
+fn selectors(table: &[u8]) -> Option<Vec<Selector>> uses alloc {
+    let offsets = array_offsets(&table,0)?;
+    let mut tests: Vec<Selector> = vec_new();
+    for i in 0usize..offsets.len() {
+        if i >= offsets.len() { return None; }
+        let p = offsets[i];
+        let mask = unsigned(&table,item(&table,p,0))?;
+        let fixed = unsigned(&table,item(&table,p,1))?;
+        let ok = vec_try_reserve(&mut tests,1);
+        if !ok { return None; }
+        vec_push(&mut tests,Selector { mask:mask,fixed:fixed,pos:p });
+    }
+    Some(tests)
+}
+
+fn matches(tests: &[Selector], word: u64, scope: &[u8]) -> Option<[usize;3]> uses alloc {
+    let mut ids = [0usize;3];
+    let mut n = 0usize;
+    for j in 0usize..tests.len() {
+        if j >= tests.len() { return None; }
+        if (word & tests[j].mask) != tests[j].fixed { continue; }
+        if j == 660 || n >= 3 { return None; }
+        ids[n] = j+1;
+        n += 1;
+    }
+    if n == 0 { return None; }
+    if n == 1 { return Some(ids); }
+    if equal(&scope,b"counter") { return None; }
+    if ids == [83,84,772] { return Some(ids); }
+    if equal(&scope,b"caller") { return None; }
+    if ids == [485,487,0] || (equal(&scope,b"vector") && ids == [83,770,0]) { return Some(ids); }
+    None
+}
+
+fn spellings(d: &[u8], names: &Index, tag: usize) -> Option<Vec<u8>> uses alloc {
+    let key = digits(tag as u64)?;
+    string(&d,get(&names,&key)?)
+}
+
+fn row(out: &mut Writer, ids: [usize;3], parts: &[u8]) uses alloc {
+    put(&mut out,b"[[");
+    for j in 0usize..3usize {
+        if ids[j] == 0 { break; }
+        if j > 0 { put(&mut out,b","); }
+        number(&mut out,ids[j] as u64);
+    }
+    put(&mut out,b"],");
+    put(&mut out,&parts);
+    put(&mut out,b"]");
+}
+
+fn summary(out: &mut Writer, counts: &[u64], a: u64, b: u64, hits: usize,
+           names: &Index, steps: &[u8]) -> Option<()> uses alloc {
+    if counts.len() != 1037 || counts[205] != 16 || hits != 1448 { return None; }
+    put(&mut out,b"{\"commit\":\"329d5009fe33afcf6fa2cda0e52c1c1ed3d8a1d8\",\"sha256\":\"");
+    put(&mut out,b"f46630385fb146b2f74254566a16528ae2c26d41246fca84beeb49a8d35c7fc8");
+    put(&mut out,b"\",\"clauses\":1036,\"words\":1448,\"first_masks\":{");
+    let mut used = 0usize;
+    for i in 1usize..counts.len() {
+        if i >= counts.len() { return None; }
+        if counts[i] == 0 { continue; }
+        if used > 0 { put(&mut out,b","); }
+        let tag = digits(i as u64)?;
+        quote(&mut out,&tag);
+        put(&mut out,b":");
+        number(&mut out,counts[i]);
+        if used >= 1036 { return None; }
+        used += 1;
+    }
+    if used != names.keys.len() { return None; }
+    put(&mut out,b"},\"overlapping\":{");
+    if a > 0 {
+        put(&mut out,b"\"(83, 84, 772)\":");
+        number(&mut out,a);
+    }
+    if b > 0 {
+        if a > 0 { put(&mut out,b","); }
+        put(&mut out,b"\"(485, 487)\":");
+        number(&mut out,b);
+    }
+    put(&mut out,b"},\"ext\":16,\"observations\":");
+    put(&mut out,&steps);
+    put(&mut out,b"}");
+    Some(())
+}
+
+fn decode(src: &[u8], d: &[u8], names: &Index) -> Option<Vec<u8>> uses alloc {
+    let scope = string(&d,field(&d,0,b"scope"))?;
+    let base = equal(&scope,b"base");
+    if !base && !equal(&scope,b"vector") && !equal(&scope,b"caller") && !equal(&scope,b"counter") {
+        return None;
+    }
+    let words = array_offsets(&d,field(&d,0,b"words"))?;
+    let rows = table(&src)?;
+    let tests = selectors(&rows)?;
+    let mut counts = [0u64;1037];
+    let mut a = 0u64;
+    let mut b = 0u64;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..words.len() {
+        if i >= words.len() { return None; }
+        let record = words[i];
+        let word = unsigned(&d,item(&d,record,0))?;
+        let ids = matches(&tests,word,&scope)?;
+        let tag = ids[0];
+        if tag == 0 || tag > tests.len() || tag >= 1037 { return None; }
+        let parts = extract(&rows,tests[tag-1].pos,word)?;
+        let spell = spellings(&d,&names,tag)?;
+        if count(&d,record)? == 2 {
+            let op = string(&d,item(&d,record,1))?;
+            if !std::byte_fields::contains_word(&spell,&op) { return None; }
+        } else if !equal(&scope,b"vector") || count(&d,record)? != 1 { return None; }
+        if base {
+            if counts[tag] >= 1448 || a >= 1448 || b >= 1448 { return None; }
+            counts[tag] += 1;
+            if ids[1] == 84 { a += 1; }
+            if ids[1] == 487 { b += 1; }
+            if tag != 205 { continue; }
+            if counts[205] > 1 { put(&mut out,b","); }
+            put(&mut out,b"[");
+            number(&mut out,i as u64);
+            put(&mut out,b",");
+            put(&mut out,&parts);
+            put(&mut out,b"]");
+        } else {
+            if i > 0 { put(&mut out,b","); }
+            row(&mut out,ids,&parts);
+        }
+    }
+    put(&mut out,b"]");
+    let steps = finish(out)?;
+    if !base { return Some(steps); }
+    let mut report = writer();
+    summary(&mut report,&counts,a,b,words.len(),&names,&steps)?;
+    finish(report)
+}
+
+// EXT concatenates V[m] above V[n]. Return register and low bit for each
+// destination byte, most significant first, for the external solver.
+fn lanes(src: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let d = std::json_object::checked(&src)?;
+    let q = unsigned(&d,field(&d,0,b"Q"))?;
+    let start = unsigned(&d,field(&d,0,b"imm4"))?;
+    let rd = unsigned(&d,field(&d,0,b"Rd"))?;
+    let rn = unsigned(&d,field(&d,0,b"Rn"))?;
+    let rm = unsigned(&d,field(&d,0,b"Rm"))?;
+    if q != 1 || start >= 16 || rd > 31 || rn > 31 || rm > 31 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[\"q");
+    number(&mut out,rd);
+    put(&mut out,b"\",[");
+    for j in 0u64..16u64 {
+        let k = start + (15-j);
+        if j != 0 { put(&mut out,b","); }
+        put(&mut out,b"[\"pre_q");
+        number(&mut out,if k < 16 { rn } else { rm });
+        put(&mut out,b"\",");
+        number(&mut out,(k%16)*8);
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]]");
+    finish(out)
+}
+
+fn run(mode: &[u8]) -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let src = read_argument(2,3145728)?;
+    if equal(&mode,b"table") { return table(&src); }
+    if equal(&mode,b"ext") { return lanes(&src); }
+    if equal(&mode,b"extract") {
+        let d = std::json_object::checked(&src)?;
+        let pos = field(&d,0,b"clause");
+        let tag = unsigned(&d,item(&d,pos,2))?;
+        if tag == 0 || tag > 1036 { return None; }
+        let names = index(&d,field(&d,0,b"spellings"))?;
+        let name = spellings(&d,&names,tag as usize)?;
+        if name.len() == 0 { return None; }
+        return extract(&d,pos,unsigned(&d,field(&d,0,b"word"))?);
+    }
+    if !equal(&mode,b"decode") { return None; }
+    let digest = std::sha256::hex(&src);
+    if !equal(&digest,b"f46630385fb146b2f74254566a16528ae2c26d41246fca84beeb49a8d35c7fc8") {
+        eprint_bytes(b"wrong Sail revision");
+        return None;
+    }
+    let raw = read_argument(3,1048576)?;
+    let d = std::json_object::checked(&raw)?;
+    let names = index(&d,field(&d,0,b"spellings"))?;
+    match decode(&src,&d,&names) {
+        Some(rows) => Some(rows),
+        None => { eprint_bytes(b"invalid Sail instruction selection\n"); None },
+    }
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    let mode = match path_argument(1) { Some(s) => s, None => { return 2; }, };
+    match run(&mode) {
+        Some(data) => { print_bytes(&data); 0 },
+        None => {
+            if equal(&mode,b"ext") { eprint_bytes(b"wrong EXT shape\n"); }
+            else if equal(&mode,b"table") { eprint_bytes(b"invalid Sail clause table\n"); }
+            else if equal(&mode,b"extract") { eprint_bytes(b"incomplete Sail field reconstruction\n"); }
+            1
+        },
+    }
+}

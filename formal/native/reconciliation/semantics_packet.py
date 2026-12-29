@@ -103,7 +103,8 @@ def sources(stage, root, parent, previous):
 def effect_inventory(root, inner, arm):
     import effect_a32, effect_graph, effect_mops, effect_search, effect_vector
     import inner_effects
-    from open_operands import abi, dims
+    import execution_dimensions as dims
+    from execution_dimensions import abi
 
     # The checker takes original packet bytes. Only the signed parent
     # identities, file paths and order of the family inputs live here.

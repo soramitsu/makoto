@@ -3,12 +3,13 @@ import argparse
 import json
 from pathlib import Path
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 
 import terminal_boot as shifts
 import effect_mops as mops
-from open_operands import abi, check, read
-from operand_proofs import digest, serialized
+from execution_dimensions import abi, check, read
+from operand_proofs import digest, serialized, publish, run_checker
 
 MODEL = "a743e9631c37fe596d7ae91a8286aed38433edb5f9603cbe152d11b3e481da09"
 OBJECT = "23ad1b4765a49d5b81f92d68b976d64802c6f287a47313f127054f5d17f7f3b9"
@@ -173,5 +174,124 @@ def main():
             check(read(a.archive/k,1<<20)==v,"changed "+k)
 
 
+TRIALS = "reconciliation/joint_trials"
+TRIAL_REPORT = "ccdbdfaf031df391f33ec733774bd873c4e69dc8074409043f87104692d5dcf5"
+POLICY_TRIAL_REPORT = "5c876e10b264d579dc739a4136998f0489025f3c042867c1dc67545b3001edd8"
+
+
+def trial_case(stage, requests, metadata, *files, templates=()):
+    paths = [Path(__file__).with_name("joint_trials")/(k+".c.in") for k in templates]
+    raw = run_checker(TRIALS,[stage],[serialized(metadata),*files],trailing=paths)
+    framing,body = raw.split(b"\n",1)
+    coverage,n = json.loads(framing)
+    check(0<n<len(body),"trial framing")
+    return "a32" if stage=="exception" else stage,body[n:],requests,body[:n],coverage
+
+
+def trial_suites(a,model,rules=None):
+    """Regenerate independent requests, oracles and observations for joint_trials."""
+    import execution_dimensions as dims
+    import effect_a32 as a32
+    import effect_ranges as ranges
+    import effect_vector as vector
+    import effect_search as search
+    import inner_effects as count
+    if rules is not None:
+        import integrated_policy
+        _,sail = integrated_policy.source(a.packet)
+        enums = [abi.compare_enum(k,sail,model.decode()) for k in ("Unpredictable","Constraint")]
+        yield trial_case("policy",b"",[*enums,rules],templates=["Policy"])
+    _,data = dims.pinned(a.inner/"effects",count.REPORT)
+    rows = json.loads(data["rows.json"])
+    driver = count.harness(model,rows,json.loads(data["calls.json"]))
+    raw,expected,groups = count.cases(rows,json.loads(data["counts.json"]))
+    count.checked_traps(data["traps.bin"])
+    yield trial_case("count",raw,[len(rows),groups],driver,expected,data["effects.c"],
+                     data["traps.bin"],data["observed.bin"])
+    for stage in ("vector","predicate","remaining"):
+        pin = vector.REPORT if stage=="vector" else vector.STAGES[stage]["report"]
+        _,data = dims.pinned(a.effects/stage,pin)
+        rows = json.loads(data["rows.json"])
+        driver = vector.trial_harness(stage,model,rows)
+        raw,expected,labels = vector.trial_records(stage,rows)
+        if stage=="vector":
+            _,data = dims.pinned(a.effects/"vector-native",vector.TRIAL_REPORT)
+            denied = data["traps.bin"]
+        else:
+            denied = data["denied.bin"]
+        vector.verify(stage,labels,expected,data["observed.bin"],denied)
+        yield trial_case(stage,raw,[len(rows),len(labels)],driver,expected,data["driver.c"],denied)
+    _,data = dims.pinned(a.effects/"search",search.REPORT)
+    _,forms = dims.pinned(a.arm/"compiler/execution-formals",abi.REPORT)
+    sig = json.loads(forms["signatures.json"])[search.TARGET]
+    driver = search.trial_harness(model,sig)
+    raw,expected,_ = search.records(sig["finite"])
+    observed = data["observed.bin"]
+    vector.native("verify-predicate",[1,5120],expected,observed[672:],observed[:672])
+    yield trial_case("search",raw,{},driver,observed,data["driver.c"])
+    _,data = dims.pinned(a.effects/"a32",a32.REPORT)
+    rows = json.loads(data["rows.json"])
+    driver = a32.trial_harness(model,rows)
+    raw,expected,results,details = a32.trial_cases(rows,"clamped")
+    labels = serialized(details)
+    check(a32.trial("compare",labels,data["clamped.bin"],expected)==b"ok","A32 observations")
+    if rules is None:
+        yield trial_case("a32",raw,results,driver,expected,data["trial.c"])
+    else:
+        yield trial_case("exception",raw,results,driver,expected,data["trial.c"],labels,model,
+                         templates=["Trap","Denied"])
+    _,data = dims.pinned(a.effects/"ranges",ranges.REPORT)
+    raw,expected,_,inside,outside = ranges.conversion_trials(data["patterns.json"])
+    yield trial_case("lp64",raw,dict(inside=inside,outside=outside),
+                     (ranges.CONVERSIONS/"trial.c.in").read_bytes(),expected)
+
+
+def trials(second):
+    """Replay joint execution suites or link them against a fresh verified build."""
+    import integrated_policy as policy
+    p = argparse.ArgumentParser(description=trials.__doc__)
+    for name in ("packet","arm","effects","inner","build","gmp"):
+        p.add_argument("--"+name,type=Path,required=name not in ("build","gmp"))
+    mode = p.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--out",type=Path)
+    mode.add_argument("--archive",type=Path)
+    a = p.parse_args()
+    if second:
+        model,files,_,rules = policy.inputs(a.packet,a.arm)
+        parents = dict(build=policy.REPORT,previous=TRIAL_REPORT)
+        pin = POLICY_TRIAL_REPORT
+    else:
+        model,files,_ = inputs(a.packet,a.arm)
+        parents = dict(build=REPORT,model=MODEL,object=OBJECT,runtime=RUNTIME)
+        rules,pin = None,TRIAL_REPORT
+    if a.out:
+        check(a.build and a.gmp,"need --build and --gmp")
+        if second:
+            obj = policy.verify_folder(a.build,model,files)
+        else:
+            verify_folder(a.build,model,files)
+            obj = read(a.build/"armv9.o",128<<20,OBJECT)
+    else:
+        saved = json.loads(read(a.archive/"report.json",1<<20,pin))
+    rows = {}
+    for name,driver,raw,expected,coverage in trial_suites(a,model,rules):
+        if a.out:
+            with TemporaryDirectory() as td:
+                exe = link(Path(td),a.gmp,driver,obj,files,policy=second)
+                binary = digest(exe.read_bytes())
+                run = subprocess.run([exe],input=raw,capture_output=True,timeout=240,cwd=td,check=True)
+            args,extra = ["run",binary],[run.stdout,run.stderr]
+        else:
+            args,extra = ["replay",saved["trials"][name]["binary"]],[]
+        rows[name] = json.loads(run_checker(TRIALS,args,[driver,raw,expected,serialized(coverage),*extra]))
+        print(name,coverage,flush=True)
+    report = run_checker(TRIALS,["seal-policy" if second else "seal"],[serialized(parents),serialized(rows)])
+    print("Policy trials" if second else "Integrated trials",digest(report))
+    publish(a,pin,{"report.json":report})
+
+
 if __name__=="__main__":
-    main()
+    if sys.argv[1:2] in (["--trials"],["--policy-trials"]):
+        trials(sys.argv.pop(1)=="--policy-trials")
+    else:
+        main()

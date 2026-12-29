@@ -1,3 +1,5 @@
+use std::bytes::concat;
+use std::file_args::path_argument;
 use std::byte_writer::Writer;
 use std::byte_writer::writer;
 use std::byte_writer::finish;
@@ -17,8 +19,8 @@ use std::json_value::boolean;
 use std::json_value::string;
 use std::json_value::unsigned;
 
-// Produce candidates for Windows.Source and Windows.Writer. The host
-// supplies canonical Core bytes. Lean decodes those bytes independently
+// Produce candidates for Windows.Source and Windows.Writer. The projection
+// checks the canonical Core encoding. Lean decodes those bytes independently
 // and checks the projection, including every erased declaration.
 fn check(err: &mut Writer, ok: bool, reason: &[u8]) -> Option<()> uses alloc {
     if ok { return Some(()); }
@@ -939,17 +941,295 @@ fn translate(c: &mut Context, d: &[u8], writes: bool) -> Option<()> uses alloc {
     Some(())
 }
 
-fn run(c: &mut Context) -> Option<()> uses env, fs, alloc {
-    let mut extra = [0u8; 1];
-    let last = os_arg(3, &mut extra);
-    if last != -2 { return None; }
-    let mode = read_argument(1, 16)?;
-    let writes = equal(&mode, b"writer");
-    if !writes && !equal(&mode, b"reader") { return None; }
-    let raw = read_argument(2, 67108864)?;
+// All entry points share the release order. Only these fixed names may
+// reach the filesystem, including on a request for a single fixture.
+fn fixtures() -> Option<Vec<Vec<u8>>> uses alloc {
+    let text = b"octet pair workspace mask codec ledger fill search divrem transfer";
+    let parts = std::byte_fields::split_ranges(&text, b" ")?;
+    let mut names: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..parts.len() {
+        if i >= parts.len() { return None; }
+        let start = parts[i].start;
+        let end = parts[i].end;
+        if start >= end || end > text.len() { return None; }
+        let name = std::bytes::copy(&text[start..end])?;
+        let room = vec_try_reserve(&mut names, 1);
+        if !room { return None; }
+        vec_push(&mut names, name);
+    }
+    Some(names)
+}
+
+fn model(out: &mut Writer, writes: bool) uses alloc {
+    if writes { put(&mut out, b"Writer"); }
+    else { put(&mut out, b"Source"); }
+}
+
+fn modules(out: &mut Writer, writes: bool, programs: bool) uses alloc {
+    put(&mut out, b"[\"CoreJson\",\"CoreBytes\",\"DecodeCommon\",\"Decode");
+    model(&mut out, writes);
+    put(&mut out, b"\",\"CoreRefinement\",\"");
+    model(&mut out, writes);
+    put(&mut out, b"Refinement\",\"Sealed\",\"Interfaces\"");
+    if programs {
+        put(&mut out, b",\"");
+        model(&mut out, writes);
+        put(&mut out, b"Contracts\",\"");
+        model(&mut out, writes);
+        put(&mut out, b"Correct\"");
+    }
+    put(&mut out, b"]");
+}
+
+fn titles(out: &mut Writer, names: &Vec<Vec<u8>>, writes: bool, suffix: &[u8]) -> Option<()> uses alloc {
+    let mut first = true;
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        if (i >= 3) == writes {
+            if !first { put(&mut out, b","); }
+            first = false;
+            put(&mut out, b"\"");
+            put(&mut out, &names[i]);
+            if suffix.len() > 0 {
+                put(&mut out, b"\":\"");
+                put(&mut out, &names[i]);
+                put(&mut out, &suffix);
+            }
+            put(&mut out, b"\"");
+        }
+    }
+    Some(())
+}
+
+fn plan(out: &mut Writer, names: &Vec<Vec<u8>>, writes: bool) -> Option<()> uses alloc {
+    put(&mut out, b"{\"common\":");
+    modules(&mut out, writes, false);
+    put(&mut out, b",\"modules\":");
+    modules(&mut out, writes, true);
+    put(&mut out, b",\"names\":[");
+    titles(&mut out, &names, writes, b"")?;
+    put(&mut out, b"],\"theorems\":{");
+    titles(&mut out, &names, writes, b"_core")?;
+    put(&mut out, b"},\"release\":{");
+    titles(&mut out, &names, writes, b"_release")?;
+    put(&mut out, b"},\"contract\":{");
+    titles(&mut out, &names, writes, b"_certified")?;
+    put(&mut out, b"}}");
+    Some(())
+}
+
+fn inventory(root: &[u8], names: &Vec<Vec<u8>>) -> Option<bool> uses alloc, fs {
+    let mut files: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let file = concat(&names[i], b".json")?;
+        let room = vec_try_reserve(&mut files, 1);
+        if !room { return None; }
+        vec_push(&mut files, file);
+    }
+    Some(std::file_tree::exact(&root, &files))
+}
+
+fn identity(entries: &[u8], name: &[u8], raw: &[u8]) -> Option<bool> uses alloc {
+    let p = field(&entries, 0, &name);
+    let expected = string(&entries, field(&entries, p, b"core"))?;
+    let actual = std::makoto_digest::v1(b"core", &raw)?;
+    Some(equal(&actual, &expected))
+}
+
+fn read_entry(err: &mut Writer, entries: &[u8], root: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc, fs {
+    let file = concat(&name, b".json")?;
+    let path = match std::path::join(&root, &file) {
+        Ok(p) => p, Err(_) => { return None; },
+    };
+    let raw = match std::file_snapshot::read(&path, 67108864) {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            put(&mut err, b"missing or invalid Core for ");
+            put(&mut err, &name);
+            return None;
+        },
+    };
+    let same = identity(&entries, &name, &raw)?;
+    if !same {
+        put(&mut err, b"wrong Windows Core digest for ");
+        put(&mut err, &name);
+        return None;
+    }
+    Some(raw)
+}
+
+// emit-core writes a single trailing LF outside the framed payload.
+fn payload_end(raw: &[u8]) -> usize
+    ensures result <= raw.len()
+{
+    if raw.len() > 0 && raw[raw.len()-1] == 10 { raw.len()-1 } else { raw.len() }
+}
+
+fn project(c: &mut Context, raw: &[u8], writes: bool) -> Option<()> uses alloc {
+    let end = payload_end(&raw);
+    let valid = std::json_order::is_canonical_integers(&raw[0..end], false);
+    check(&mut c.err, valid, b"encoding")?;
+    translate(&mut c, &raw[0..end], writes)
+}
+
+fn programs(c: &mut Context, entries: &[u8], root: &[u8], names: &Vec<Vec<u8>>, writes: bool)
+    -> Option<()> uses alloc, fs
+{
+    let complete = inventory(&root, &names)?;
+    check(&mut c.err, complete, b"wrong Windows Core inventory")?;
+    put(&mut c.out, b"import Core");
+    model(&mut c.out, writes);
+    put(&mut c.out, b"\n\nopen Windows\n");
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        if (i >= 3) == writes {
+            let raw = read_entry(&mut c.err, &entries, &root, &names[i])?;
+            put(&mut c.out, b"\ndef ");
+            put(&mut c.out, &names[i]);
+            put(&mut c.out, b"Source : ");
+            model(&mut c.out, writes);
+            put(&mut c.out, b".Program := ");
+            // Neither the local bindings nor the checked-index table
+            // belong to the next program in the archive.
+            c.bound = vec_new();
+            c.checked = vec_new();
+            project(&mut c, &raw, writes)?;
+            put(&mut c.out, b"\n");
+        }
+    }
+    Some(())
+}
+
+// The independent projection_cases package edits source programs and
+// supplies fixed expected terms. Test each one through the same byte
+// boundary used for a released program. Never accept a failure as a term.
+fn control(d: &[u8], p: usize, writes: bool) -> Option<bool> uses alloc {
+    if count(&d, p)? != 4 { return None; }
+    let raw = string(&d, item(&d, p, 1))?;
+    let expected = item(&d, p, 2);
+    let reason = item(&d, p, 3);
+    let mut c = Context { out: writer(), err: writer(), bound: vec_new(), checked: vec_new() };
+    let projected = project(&mut c, &raw, writes);
+    match projected {
+        Some(_) => {
+            let bytes = mem_replace(&mut c.out, writer());
+            let term = finish(bytes)?;
+            let wanted = string(&d, expected)?;
+            if !equal(&term, &wanted) { return None; }
+            Some(true)
+        },
+        None => {
+            if !is_value(&d, expected, b"null") { return None; }
+            if !is_value(&d, reason, b"null") {
+                let bytes = mem_replace(&mut c.err, writer());
+                let message = finish(bytes)?;
+                let wanted = string(&d, reason)?;
+                if equal(&wanted, b"exclusive|overlap") {
+                    if find(&message, b"exclusive", 0) == message.len()
+                        && find(&message, b"overlap", 0) == message.len() { return None; }
+                } else if wanted.len() == 0 || find(&message, &wanted, 0) == message.len() { return None; }
+            }
+            Some(false)
+        },
+    }
+}
+
+fn controls(c: &mut Context, writes: bool) -> Option<()> uses env, fs, alloc {
+    let raw = read_argument(3, 16777216)?;
     let d = compact(&raw)?;
-    check(&mut c.err, equal(&d, &raw), b"encoding")?;
-    translate(&mut c, &d, writes)
+    let cases = array_offsets(&d, 0)?;
+    let mut accepted = 0usize;
+    for i in 0usize..cases.len() {
+        if i >= cases.len() || accepted > i { return None; }
+        match control(&d, cases[i], writes) {
+            Some(ok) => { if ok { accepted += 1; } },
+            None => {
+                put(&mut c.err, b"projection control ");
+                num(&mut c.err, i);
+                put(&mut c.err, b" in ");
+                let group = string(&d, item(&d, cases[i], 0))?;
+                put(&mut c.err, &group);
+                return None;
+            },
+        }
+    }
+    let right = if writes { cases.len() == 63 && accepted == 7 }
+        else { cases.len() == 88 && accepted == 10 };
+    check(&mut c.err, right, b"control inventory")?;
+    num(&mut c.out, accepted);
+    put(&mut c.out, b" accepted of ");
+    num(&mut c.out, cases.len());
+    put(&mut c.out, b" projections\n");
+    Some(())
+}
+
+fn last_argument(index: usize) -> bool uses env {
+    if index > 4 { return false; }
+    let mut extra = [0u8; 1];
+    let last = os_arg(index+1, &mut extra);
+    last == -2
+}
+
+fn run(c: &mut Context) -> Option<()> uses env, fs, alloc {
+    let mode = path_argument(1)?;
+    let trials = equal(&mode, b"--controls");
+    let listing = equal(&mode, b"--plan");
+    let batch = equal(&mode, b"--programs");
+    let emitted = equal(&mode, b"--emitted");
+    if !trials && !listing && !batch && !emitted && !equal(&mode, b"--read") {
+        if !last_argument(2) { return None; }
+        let fragment = read_argument(1, 16)?;
+        let writes = equal(&fragment, b"writer");
+        if !writes && !equal(&fragment, b"reader") { return None; }
+        let raw = read_argument(2, 67108864)?;
+        return project(&mut c, &raw, writes);
+    }
+    let names = fixtures()?;
+    let key = path_argument(2)?;
+    let writes = equal(&key, b"writer");
+    if listing || batch || trials {
+        if !writes && !equal(&key, b"reader") { return None; }
+        if trials {
+            if !last_argument(3) { return None; }
+            return controls(&mut c, writes);
+        }
+        if listing {
+            if !last_argument(2) { return None; }
+            return plan(&mut c.out, &names, writes);
+        }
+    }
+    if !last_argument(4) { return None; }
+    let data = read_argument(3, 16777216)?;
+    // Resolve each digest once, including when an equivalent key uses
+    // JSON escapes. Ambiguous objects must fail before any file is read.
+    let entries = std::json_order::sorted_utf8(&data)?;
+    if batch {
+        let root = path_argument(4)?;
+        return programs(&mut c, &entries, &root, &names, writes);
+    }
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        if equal(&key, &names[i]) {
+            if emitted {
+                let raw = read_argument(4, 67108864)?;
+                let end = payload_end(&raw);
+                let same = identity(&entries, &key, &raw[0..end])?;
+                if !same {
+                    put(&mut c.err, b"emitted Core differs from the Windows release for ");
+                    put(&mut c.err, &key);
+                    return None;
+                }
+                put(&mut c.out, &raw[0..end]);
+            } else {
+                let root = path_argument(4)?;
+                let raw = read_entry(&mut c.err, &entries, &root, &key)?;
+                put(&mut c.out, &raw);
+            }
+            return Some(());
+        }
+    }
+    None
 }
 
 fn main() -> u8 uses env, fs, io, alloc {

@@ -57,3 +57,21 @@ reject 'unexpected immediate selection or retry' bind "$f/loops.sail" loops wron
 sed 's/asimdimm/changed/' "$f/loops.sail" >wrong
 reject 'unexpected immediate selection or retry' bind wrong loops "$f/priorities.json"
 echo 'Verified vector word order, dispatch coverage, conversion loops and refusals.'
+
+# Eight variants of one insert, one live extension and a shadowed alias.
+cat > sites <<'DATA'
+[{"tag":83,"k":"ins","execute":"zexecute_aarch64_instrs_vector_transfer_vector_insert","calls":2,"positions":6},
+ {"tag":84,"k":"alias","execute":"zexecute_aarch64_instrs_vector_transfer_vector_insert","calls":1,"positions":4},
+ {"tag":91,"k":"bfcvt","execute":"zother","calls":1,"positions":3}]
+DATA
+echo '[[65536,83],[81920,83],[131072,83],[147456,83],[262144,83],[278528,83],[524288,83],[540672,83],[12,91]]' > active
+"$bin" coverage sites active 10 | jq -e '
+    . == [["zexecute_aarch64_instrs_vector_transfer_vector_insert","zother"],
+           {targets:2,decoders:3,reached_decoders:2,selectors:10,accepted:9,calls:4,positions:13,
+            reached_calls:3,reached_positions:9,extensions:{native:8,bf16:1}}]' >/dev/null
+for edit in 'del(.[1])' '.[1]=.[0]' '.[1][1]=84' '.[1][1]=99' 'del(.[8])'; do
+    jq "$edit" active > wrong
+    reject 'incomplete selector coverage' coverage sites wrong 10
+done
+jq '.[1].execute="shadow-only"' sites > wrong
+reject 'incomplete selector coverage' coverage wrong active 10

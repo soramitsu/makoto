@@ -212,3 +212,7 @@ python3.12 -OBS "$d/semantics_flags.py" \
 
 `--archive FOLDER` in place of `--bodies`, `--gmp`, `--lean` and `--out` checks
 a recorded run without Lean or a compiler.
+
+The [Makoto reader](semantics_records/README.md) checks the active driver
+hashes before accepting either the issued or current identities in a
+stored report. Fresh reports use the current identities.

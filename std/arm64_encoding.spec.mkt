@@ -1,0 +1,109 @@
+/// B or BL to a four-byte aligned instruction. Distances are measured
+/// from the instruction's address. Reject out-of-range destinations.
+pub fn branch(pc: u64, target: u64, link: bool) -> Option<u32>
+    ensures match result { Some(_) => pc%4 == 0, None => true, };
+
+example branch(0,0,false) == Some(0x14000000);
+example branch(4,0,true) == Some(0x97ffffff);
+example branch(134217728,0,false) == Some(0x16000000);
+example branch(0,134217728,true) == None;
+example branch(1,5,true) == None;
+example branch(0,3,false) == None;
+example branch(1,5,true) forbids Some(0x94000001);
+
+/// B.cond with the four-bit A64 condition code.
+pub fn conditional(pc: u64, target: u64, condition: u32) -> Option<u32>
+    ensures match result { Some(_) => condition < 16, None => true, };
+
+example conditional(8,0,0) == Some(0x54ffffc0);
+example conditional(12,0,1) == Some(0x54ffffa1);
+example conditional(0,4,16) == None;
+example conditional(0,1048576,0) == None;
+example conditional(0,4,16) forbids Some(0x54000030);
+
+/// CBZ or CBNZ, using an X register for wide and a W register otherwise.
+pub fn compare_zero(pc: u64, target: u64, reg: u32, wide: bool, nonzero: bool) -> Option<u32>
+    ensures match result { Some(_) => reg < 32, None => true, };
+
+example compare_zero(16,0,8,true,true) == Some(0xb5ffff88);
+example compare_zero(20,0,9,false,false) == Some(0x34ffff69);
+example compare_zero(16,0,32,true,true) == None;
+example compare_zero(16,0,32,false,true) forbids Some(0xb5ffff88);
+
+/// TBZ or TBNZ. The selected bit determines the register width.
+pub fn test_bit(pc: u64, target: u64, reg: u32, bit: u32, nonzero: bool) -> Option<u32>
+    ensures match result { Some(_) => reg < 32 && bit < 64, None => true, };
+
+example test_bit(24,0,2,63,true) == Some(0xb7ffff42);
+example test_bit(28,0,3,0,false) == Some(0x3607ff23);
+example test_bit(0,32768,3,0,false) == None;
+example test_bit(0,0,3,64,false) == None;
+example test_bit(24,0,2,64,true) forbids Some(0xb7ffff42);
+
+/// ADRP from the page containing pc to the page containing target.
+pub fn adrp(pc: u64, target: u64, reg: u32) -> Option<u32>
+    ensures match result { Some(_) => reg < 32 && pc%4 == 0, None => true, };
+
+example adrp(4092,4095,3) == Some(0x90000003);
+example adrp(4092,4096,3) == Some(0xb0000003);
+example adrp(4096,4095,3) == Some(0xf0ffffe3);
+example adrp(0,4294967296,0) == None;
+example adrp(4,0,32) == None;
+example adrp(4092,4096,32) forbids Some(0x90000003);
+
+/// LDR or STR with an unsigned byte offset scaled by the element width.
+/// Use zero-extending integer transfers of 1, 2, 4 or 8 bytes, or a
+/// 16-byte Q register transfer. Base register 31 denotes SP.
+pub fn memory(reg: u32, base: u32, offset: u32, bytes: u32, load: bool) -> Option<u32>
+    ensures match result { Some(_) => bytes > 0, None => true, };
+
+example memory(9,20,121,1,true) == Some(0x3941e689);
+example memory(0,1,2,2,false) == Some(0x79000420);
+example memory(0,31,16,4,true) == Some(0xb94013e0);
+example memory(8,31,32,8,false) == Some(0xf90013e8);
+example memory(0,31,816,16,false) == Some(0x3d80cfe0);
+example memory(0,0,3,2,false) == None;
+example memory(0,0,32768,8,true) == None;
+example memory(0,0,0,0,true) == None;
+example memory(0,32,0,8,true) == None;
+example memory(0,1,2,0,true) forbids Some(0x79000420);
+
+/// LDUR or STUR with a signed nine-bit byte offset.
+pub fn unscaled(reg: u32, base: u32, offset: i32, bytes: u32, load: bool) -> Option<u32>
+    ensures match result { Some(_) => offset >= -256 && offset <= 255, None => true, };
+
+example unscaled(8,29,-72,4,true) == Some(0xb85b83a8);
+example unscaled(1,19,136,16,false) == Some(0x3c888261);
+example unscaled(0,31,-257,8,true) == None;
+example unscaled(0,31,256,8,false) == None;
+example unscaled(8,29,-257,4,true) forbids Some(0xb85b83a8);
+
+/// LDP or STP with a signed byte offset, no writeback. Element widths
+/// are 4 for W, 8 for X and 16 for Q registers. Reject aliased load
+/// destinations and offsets outside the signed seven-bit scaled field.
+pub fn pair(first: u32, second: u32, base: u32, offset: i32, bytes: u32, load: bool) -> Option<u32>
+    ensures match result { Some(_) => first < 32 && second < 32 && base < 32, None => true, };
+
+example pair(29,30,31,-16,8,false) == Some(0xa93f7bfd);
+example pair(0,1,23,32,16,true) == Some(0xad4106e0);
+example pair(1,2,0,252,4,false) == Some(0x291f8801);
+example pair(0,0,0,0,16,true) == None;
+example pair(0,0,0,0,16,false) == Some(0xad000000);
+example pair(1,2,31,256,4,false) == None;
+example pair(1,2,31,4,8,true) == None;
+example pair(0,32,0,0,16,true) forbids Some(0xad400000);
+
+/// Decode the sf, N, immr and imms fields of an A64 logical immediate.
+/// Check the opcode separately. Reject reserved sizes and all-ones runs.
+/// A 32-bit instruction always returns a zero-extended mask.
+pub fn logical_mask(w: u32) -> Option<u64>
+    ensures match result { Some(mask) => w >> 31 != 0 || (((w >> 22)&1) == 0 && mask <= 0xffffffff), None => true, };
+
+example logical_mask(0x92401c00) admits Some(255);
+example logical_mask(0x92410000) admits Some(0x8000000000000000);
+example logical_mask(0x12009c00) admits Some(0x00ff00ff);
+example logical_mask(0x1200f000) admits Some(0x55555555);
+example logical_mask(0x12400000) admits None;
+example logical_mask(0x9240fc00) admits None;
+example logical_mask(0x1200f800) admits None;
+example logical_mask(0x12009c00) forbids Some(0x00ff00ff00ff00ff);

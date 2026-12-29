@@ -23,6 +23,19 @@ def pinned(root, report):
     return data, {k:read(root/k, 16 << 20, pin) for k,pin in data["files"].items()}
 
 
+def open_positions(arm,root):
+    """Return the remaining argument rows with their operand family in the last column."""
+    from operand_proofs import run_checker, serialized
+    sig,source = pinned(arm/"compiler/execution-formals",abi.REPORT)
+    ops,proof = pinned(root/"execution-operands",parent.REPORT)
+    dim,supplement = pinned(root/"execution-dimensions",REPORT)
+    identities = serialized([abi.dec.MODEL,abi.REPORT,parent.REPORT,sig,ops,dim])
+    raw = run_checker("reconciliation/operand_inventory",[],[
+        identities,source["sites.json"],proof["positions.json"],
+        proof["named.json"],proof["anonymous.json"],supplement["dimensions.json"]])
+    return list(map(tuple,json.loads(raw)))
+
+
 def sail(body, target, calls, fields, args, domains, dims):
     """Read the entire source guard and five alternatives, independently of C."""
     lines = [x.strip() for x in body.strip().splitlines()]

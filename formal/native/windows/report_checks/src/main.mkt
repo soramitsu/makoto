@@ -1,6 +1,9 @@
 // Check observed entry and schedule reports independently of the proof
-// source generators. The host supplies sorted JSON after the strict reader,
-// checks signed producer identities and verifies the local module hashes.
+// source generators. The host supplies sorted observations and checks
+// producer identities. The archive reader hashes the original report bytes.
+mod literals;
+mod archive;
+mod module_set;
 use std::byte_writer::writer;
 use std::byte_writer::number;
 use std::byte_writer::finish;
@@ -17,7 +20,6 @@ use std::json::end;
 use std::json::field;
 use std::json::item;
 use std::json::is_value;
-use std::json_text::compact;
 use std::json_value::array_offsets;
 use std::json_value::string;
 use std::json_value::unsigned;
@@ -280,23 +282,45 @@ fn statuses(raw: &[u8]) -> Option<()> uses alloc, io {
     Some(())
 }
 
-fn check() -> Option<()> uses env, fs, alloc, io {
+fn check() -> Option<Vec<u8>> uses env, fs, alloc, io {
     let request = read_argument(1, 67108864)?;
-    let d = compact(&request)?;
+    let d = std::json_object::checked(&request)?;
     let mode = field(&d, 0, b"mode");
+    if is_value(&d, mode, b"\"archive\"") {
+        let pin = read_argument(2,16384)?;
+        let root = std::file_args::path_argument(3)?;
+        return archive::load(&root,&pin);
+    }
+    if is_value(&d, mode, b"\"modules\"") {
+        let root = std::file_args::path_argument(2)?;
+        let core = std::file_args::path_argument(3)?;
+        module_set::check(&d,&root,&core)?;
+        return std::bytes::copy(b"ok");
+    }
     if is_value(&d, mode, b"\"statuses\"") {
         let raw = read_argument(2, 1048576)?;
-        return statuses(&raw);
+        statuses(&raw)?;
+    } else if is_value(&d, mode, b"\"entries\"") { pair(&d)?; }
+    else if is_value(&d, mode, b"\"writes\"") { schedules(&d, true)?; }
+    else if is_value(&d, mode, b"\"diagnostics\"") { schedules(&d, false)?; }
+    else {
+        let source = read_argument(2, 134217728)?;
+        if is_value(&d,mode,b"\"program\"") { return literals::program(&d,&source); }
+        let size = unsigned(&d,field(&d,0,b"size"))?;
+        if is_value(&d,mode,b"\"frames\"") { return literals::frames(&source,size); }
+        if is_value(&d,mode,b"\"responses\"") {
+            let start = unsigned(&d,field(&d,0,b"start"))?;
+            let width = unsigned(&d,field(&d,0,b"width"))?;
+            return literals::responses(&source,size,start,width);
+        }
+        return None;
     }
-    if is_value(&d, mode, b"\"entries\"") { return pair(&d); }
-    if is_value(&d, mode, b"\"writes\"") { return schedules(&d, true); }
-    if is_value(&d, mode, b"\"diagnostics\"") { return schedules(&d, false); }
-    None
+    std::bytes::copy(b"ok")
 }
 
 fn main() -> u8 uses env, fs, alloc, io {
     match check() {
-        Some(_) => { print_bytes(b"ok"); 0 },
+        Some(value) => { print_bytes(&value); 0 },
         None => { eprint_bytes(b"invalid Windows proof report\n"); 1 },
     }
 }

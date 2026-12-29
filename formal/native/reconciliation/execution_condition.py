@@ -7,9 +7,10 @@ import re
 import decode_bodies as body
 import execution_writes
 import terminal_boot as driver
-from open_operands import abi,base,check,dims,read
+import execution_dimensions as dims
+from execution_dimensions import abi, parent as base, check, read
 import operand_proofs as proof
-from scalar_guards import digest
+from operand_proofs import digest
 
 REPORT = "273696e723acec5e9c9c43302c03b1612f58e59824778f96906e1f606e7581b2"
 

@@ -42,9 +42,9 @@ def helpers(zeros, fp16, impl, header):
 @contextmanager
 def control(packet,model):
     if __package__:
-        from . import regenerate_sail as gen, regenerated_tokens as census
+        from . import sail_preflight as gen, regenerated_tokens as census
     else:
-        import regenerate_sail as gen
+        import sail_preflight as gen
         import regenerated_tokens as census
     census.check(sha256(model).hexdigest()==MODEL,"different control emission")
     index=census.index(model)
@@ -65,11 +65,11 @@ def observe():
     import os
     if __package__:
         from . import decode_bodies as decoder, execute_bodies as executor
-        from . import regenerate_sail as gen, regenerated_tokens as census
+        from . import sail_preflight as gen, regenerated_tokens as census
     else:
         import decode_bodies as decoder
         import execute_bodies as executor
-        import regenerate_sail as gen
+        import sail_preflight as gen
         import regenerated_tokens as census
 
     def result(test, *args):
@@ -104,7 +104,7 @@ def observe():
     packet = os.environ.get("MAKOTO_PRIOR")
     if model and packet:
         root = Path(packet)
-        code = gen.pin.read(Path(model), 512 << 20, MODEL)
+        code = gen.read(Path(model), 512 << 20, MODEL)
         index = census.index(code)
         with TemporaryDirectory() as tmp:
             lib = Path(tmp)/"library"

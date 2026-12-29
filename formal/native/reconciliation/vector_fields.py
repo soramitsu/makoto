@@ -17,9 +17,9 @@ from capstone import arm64_const as a
 import z3 as z
 
 if __package__:
-    from . import isa_sail, path_evidence, vector_isa
+    from . import isa_crosscheck as cross, path_evidence, vector_isa
 else:
-    import isa_sail
+    import isa_crosscheck as cross
     import path_evidence
     import vector_isa
 
@@ -343,17 +343,15 @@ def _from_fields(tag, fields, pc):
     raise ValueError(f"unsupported Sail form {tag}")
 
 
-def _clause(clauses, word):
-    hits = [c for c in clauses if word & c[0] == c[1]]
-    tags = tuple(c[2] for c in hits)
-    check(tags and 661 not in tags and (len(tags) == 1 or tags in
-          ((83, 770), (83, 84, 772), (485, 487))), "unexpected Sail match")
-    fields = isa_sail.extract(hits[0], word, spellings=vector_isa.SPELLINGS)
-    return tags[0], fields
+def _selections(source, words):
+    rows = [[word] for word in words]
+    decoded = cross.sail_query("decode", source, dict(scope="vector", words=rows,
+                                                       spellings=vector_isa.SPELLINGS))
+    return {word: (tags[0], fields) for (word,), (tags, fields) in zip(rows, decoded, strict=True)}
 
 
 def _compare(clauses, word, effect, pc):
-    tag, fields = _clause(clauses, word)
+    tag, fields = clauses[word]
     try:
         expected = _from_fields(tag, fields, pc)
     except KeyError as exc:
@@ -377,7 +375,7 @@ def _target(name, index, tag, ins, bodies):
         check(base <= dest < base+len(raw) and dest % 4 == 0, "nonlocal branch")
 
 
-def _controls(clauses, bodies, effects):
+def _controls(source, clauses, bodies, effects):
     # Compare modified named fields with the original loaded effect. The
     # changed word is deliberately below both file and instruction pins.
     changed = (
@@ -392,13 +390,17 @@ def _controls(clauses, bodies, effects):
         ("nzcv", "scalar", 107, 0), ("extract_start", "scalar", 352, 11),
         ("post_index", "scalar", 1521, 15),
     )
+    edits = [int.from_bytes(bodies[name][1][i*4:i*4+4], "little") ^ (1 << bit)
+             for _, name, i, bit in changed]
+    edits.append(int.from_bytes(bodies["batch"][1][411*4:412*4], "little")+1)
+    clauses.update(_selections(source, edits))
     rejected = {}
     for label, name, i, bit in changed:
         op = effects[name][i]
         base, raw = bodies[name]
         word = int.from_bytes(raw[i*4:i*4+4], "little")
         mutated = word ^ (1 << bit)
-        check(_clause(clauses, word)[0] == _clause(clauses, mutated)[0], "changed Sail family")
+        check(clauses[word][0] == clauses[mutated][0], "changed Sail family")
         try:
             _compare(clauses, mutated, op, base+4*i)
         except ValueError as exc:
@@ -426,12 +428,13 @@ def _controls(clauses, bodies, effects):
 def audit(image: Path, kind: str, sail: Path, *, mutations=False):
     check(kind in ("chain", "slices"), "invalid grouped driver")
     source = path_evidence.read_regular(sail, 3*1024*1024, "invalid Sail decoder")
-    check(sha256(source).hexdigest() == isa_sail.SHA256, "wrong Sail revision")
-    clauses = isa_sail.patterns(source.decode())
+    check(sha256(source).hexdigest() == cross.SAIL_SHA256, "wrong Sail revision")
     digest, bodies = vector_isa.regions(image, kind)
     effects = vector_isa.decode(bodies)
     check({n: len(ops) for n, ops in effects.items()} == dict(batch=422, scalar=1527),
           "incomplete grouped regions")
+    clauses = _selections(source, (int.from_bytes(raw[i:i+4], "little")
+                                   for _, raw in bodies.values() for i in range(0, len(raw), 4)))
     forms, counts = Counter(), Counter()
     for name, ops in effects.items():
         base, raw = bodies[name]
@@ -457,9 +460,9 @@ def audit(image: Path, kind: str, sail: Path, *, mutations=False):
     return dict(kind=kind, image_sha256=digest, words=counts["words"],
                 batch_sha256=sha256(bodies["batch"][1]).hexdigest(),
                 scalar_sha256=sha256(bodies["scalar"][1]).hexdigest(),
-                sail_commit=isa_sail.COMMIT, sail_sha256=isa_sail.SHA256, clauses=len(clauses),
+                sail_commit=cross.SAIL_COMMIT, sail_sha256=cross.SAIL_SHA256, clauses=cross.SAIL_CLAUSES,
                 coverage=dict(counts), masks={str(k): v for k, v in sorted(forms.items())},
-                rejected=_controls(clauses, bodies, effects) if mutations else {})
+                rejected=_controls(source, clauses, bodies, effects) if mutations else {})
 
 
 if __name__ == "__main__":

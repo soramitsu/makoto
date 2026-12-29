@@ -99,13 +99,48 @@ set -- "$@" image.olean
 jq -e --slurpfile inputs full --arg obj "$(digest <image.olean)" '
     .modules==$inputs[0].modules and .machine_sha256==$obj and (.module_sha256|length)==10 and
     .theorem=="CrcCopyResult.returned" and .physical_lane_blocks==18 and .vector_blocks==38 and
-    .barrett_exits==2 and .machine_mutations==47 and (.copy_mutations|length)==4' composed >/dev/null
+    .barrett_exits==2 and .machine_mutations==47 and (.copy_mutations|length)==4 and
+    (.semantics|contains("independent Makoto observer"))' composed >/dev/null
 refuse() {
     if "$tool" "$@" > accepted || [ -s accepted ]; then
         echo "unexpected receipt acceptance $*" >&2
         exit 1
     fi
 }
+printf '{"functions":[[41784,0,3936]]}\n' > index
+printf '{"start":41784,"symbol":"_mk_crc64_xz_copy"}\n' > entry
+"$tool" inventory code index entry > proposed
+jq -e --slurpfile expected meta '.==$expected[0]' proposed >/dev/null
+for edit in '.functions=[]' '.functions+=.functions' '.functions[0][2]-=4' '.functions[0][1]=3'; do
+    jq "$edit" index > changed
+    refuse inventory code changed entry
+done
+jq -c .forms "$facts" > columns
+"$tool" assemble plan vector copy columns > assembled
+jq -e --slurpfile f "$facts" '.==$f[0]' assembled >/dev/null
+jq '.memory.groups=[]' plan > changed
+refuse assemble changed vector copy columns
+(
+    set --
+    for key in $names; do set -- "$@" "$key.lean"; done
+    "$tool" modules meta "$@" > recorded
+    jq -e --slurpfile f full '.==$f[0]' recorded >/dev/null
+)
+printf 'vector' > vec
+printf 'scalar' > edge
+"$tool" copy-report copy "$model" vec edge > footprint
+"$tool" format copy > formatted
+cmp footprint formatted
+for part in "$model" vec edge; do
+    cp "$part" altered
+    echo changed >> altered
+    case "$part" in
+        vec) refuse copy-report copy "$model" altered edge ;;
+        edge) refuse copy-report copy "$model" vec altered ;;
+        *) refuse copy-report copy altered vec edge ;;
+    esac
+done
+echo 'Matched the independent store inventory, register tables and checked sources and rejected eight altered inputs.'
 for edit in '.[0][1][0]=true' '.[1]|=.[0:4]' '.[2][0][2]=9'; do
     jq "$edit" layout > changed
     refuse layout code changed
@@ -161,3 +196,65 @@ for edit in '.[0]=.[1]' '.[3].copy=true' '.[95].residue=16' '.[:-1]'; do
 done
 refuse columns paths code
 echo 'Checked 48 register maps and rejected eleven altered path and register inputs.'
+
+# Bind the CRC16 source to the same selected words and admitted counts
+# as the affine interpreter. Keep the historical spaced Core identity.
+selection="$here/../../ccitt_machine/test/release.json"
+printf '{"prefix_crc":162,"checksum":2}\n' > counts
+cat "$here/../crc16_progress.lean.inc" "$here/prefix.lean.inc" > template
+"$tool" prefix-linked "$selection" counts template > proof
+head -n 1 proof > record
+sed '1d' proof > Crc16Progress.lean
+test "$(digest < Crc16Progress.lean)" = 2a7b433f5c85393e28de5c4cb9ca047abe24e2b9ca7b189492ec2af8af65b864
+printf '{"z":{"b":2,"a":1},"a":[3,4]}' > core
+expected=$(printf '{"a": [3, 4], "z": {"a": 1, "b": 2}}' | digest)
+"$tool" prefix-report record Crc16Progress.lean code core > report
+jq -e --arg identity "$expected" --arg image "$(digest < code)" \
+   '.core_identity == $identity and .image_sha256 == $image and .decreases == [16,4,1]' report >/dev/null
+jq -c . report > previous
+"$tool" prefix-report record Crc16Progress.lean code core previous Crc16Progress.lean > replay
+cmp report replay
+for edit in '.prefix_crc+=1' '.checksum-=1'; do
+    jq "$edit" counts > changed
+    refuse prefix-linked "$selection" changed template
+done
+for edit in '.entries["literal::prefix_crc"].code[77]+=1' '.entries["literal::checksum"].base+=1' \
+            '.entries["literal::checksum"].code[1]=4294967296'; do
+    jq "$edit" "$selection" > changed
+    refuse prefix-linked changed counts template
+done
+jq '.decreases[0]+=1' report > changed
+refuse prefix-report record Crc16Progress.lean code core changed Crc16Progress.lean
+cp Crc16Progress.lean changed
+echo >> changed
+refuse prefix-report record Crc16Progress.lean code core previous changed
+refuse prefix-report record changed code core
+echo 'Matched the CRC16 progress source and replay. Rejected eight stale or malformed inputs.'
+
+# The linked span command receives the declaration, wrapper instructions
+# and helper extent on distinct channels. Compare with direct span input.
+cat > program <<'JSON'
+{"fns":[{"name":{"module":"frame","name":"crc64_xz"},"ret":{"Int":"U64"},
+         "params":[{"local":0,"mode":"Ref"},{"local":1,"mode":"Value"},{"local":2,"mode":"Value"}],
+         "ensures":[{"prop":{"Binary":["Eq","Result",{"Call":[0,[
+            {"View":{"Local":0}},{"Lift":{"Local":1}},{"Lift":{"Local":2}}]]}]}}]}],
+ "spec_fns":[{"name":{"module":"frame","name":"checksum"}}]}
+JSON
+echo '{"ids":{"frame::crc64_xz":0},"entries":{"frame::crc64_xz":{"base":16,"code":[335544324]}}}' > selected
+printf '\004\000\000\024' > caller
+echo '[[32,"c0035fd6"]]' > body
+jq -nc --arg image "$(digest < code)" \
+    '{symbol:"_mk_crc64_xz_copy",image_sha256:$image,function_start:32,whole_routine_words:1}' > helper
+jq -cS --slurpfile helper helper '{fn:.fns[0],spec:0,start:16,dest:32,size:4,helper:$helper[0]}' program > facts
+"$tool" span caller facts "$here/span.lean.inc" code > direct-span
+"$tool" linked-span selected program body helper "$here/span.lean.inc" code > linked
+cmp direct-span linked
+for edit in '.function_start+=4' '.whole_routine_words+=1' '.image_sha256="other"' '.symbol="other"'; do
+    jq "$edit" helper > changed
+    refuse linked-span selected program body changed "$here/span.lean.inc" code
+done
+for edit in '.spec_fns+=.spec_fns' '.spec_fns[0].name.name="other"' '.fns[0].ret.Int="U32"'; do
+    jq "$edit" program > changed
+    refuse linked-span selected changed body helper "$here/span.lean.inc" code
+done
+echo 'Matched the linked CRC64 span and rejected seven changed helper and Core inputs.'

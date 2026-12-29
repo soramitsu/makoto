@@ -37,7 +37,7 @@ def inputs(archive, sail, snapshot):
     check(digest(raw) == bodies.OBSERVATIONS, "changed observation archive")
     evidence = json.loads(raw)
     data = read_regular(sail, 3 << 20, "bad Sail file")
-    check(digest(data) == sc.isa_sail.SHA256, "different instruction source")
+    check(digest(data) == sc.SAIL_SHA256, "different instruction source")
     text = data.decode("ascii")
     model = sc.hidden_dispatch.model(snapshot)
     spans = sc.vector_hidden.boundaries(model)

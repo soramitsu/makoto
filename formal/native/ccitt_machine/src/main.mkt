@@ -1,0 +1,635 @@
+// Independent affine interpreter for Norito's linked CRC-16/IBM-3740.
+// Each coefficient bitmap is an exact function of the independent inputs.
+// Cutpoints prescribe the contract to check. Every instruction, branch and
+// constant is supplied by the linked image, including the table lookups.
+use std::affine_bits::constant;
+use std::affine_bits::concrete;
+use std::affine_bits::variables;
+use std::affine_bits::transfer;
+use std::affine_bits::same;
+use std::affine_bits::shift;
+use std::affine_bits::xor;
+use std::affine_bits::linear;
+use std::affine_bits::carryless;
+use std::bit_fields::relative;
+use std::bit_fields::sign_extend;
+use std::little_endian::load16;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::json_text::compact;
+use std::bytes::equal;
+use std::file_args::read_argument;
+use frame_machine::logical_mask;
+
+// The observed is left aligned with respect to the polynomial, while input
+// bytes and the coefficient vectors are stored least-significant bit first.
+// This independent reference uses neither machine tables nor PMULL.
+fn recurrence(state: &[BigUint], bytes: &[BigUint]) -> Option<[BigUint;128]> {
+    if state.len() < 16 || bytes.len() > 128 || bytes.len()%8 != 0 { return None; }
+    let mut out = [0BigUint;128];
+    let ok = transfer(&mut out,0,&state,0,16);
+    if !ok { return None; }
+    for j in 0usize..(bytes.len()/8) {
+        for k in 0usize..8 {
+            if j >= 16 || j*8+7-k >= bytes.len() { return None; }
+            let top = out[15] ^ bytes[j*8+7-k];
+            for i in 0usize..15 { out[15-i] = out[14-i]; }
+            out[0] = top;
+            out[5] = out[5]^top;
+            out[12] = out[12]^top;
+        }
+    }
+    Some(out)
+}
+
+fn reverse(bits: &[BigUint], whole: bool) -> Option<[BigUint;128]> {
+    if bits.len() != 128 { return None; }
+    let mut out = [0BigUint;128];
+    for i in 0usize..16 {
+        let dst = if whole { 15-i } else { i ^ 7 };
+        let ok = transfer(&mut out,dst*%8,&bits,i*8,8);
+        if !ok { return None; }
+    }
+    Some(out)
+}
+
+struct Table {
+    addr:i64,
+    columns:[u128;32],
+}
+
+fn table(input: &[u8]) -> Option<Table> uses alloc {
+    if count(&input,0)? != 1 { return None; }
+    let row = item(&input,0,0);
+    if count(&input,row)? != 2 { return None; }
+    let address = unsigned(&input,item(&input,row,0))?;
+    if address > 0xffffffff || address%2 != 0 { return None; }
+    let text = string(&input,item(&input,row,1))?;
+    let data = std::hex::decode(&text)?;
+    if data.len() != 2048 { return None; }
+    let mut columns = [0u128;32];
+    for r in 0usize..4 {
+        for i in 0usize..8 {
+            columns[8*r+i] = load16(&data,r*512 + (2usize <<% (i as u32))) as u128;
+        }
+        for j in 0usize..256 {
+            let mut value = 0u128;
+            for k in 0usize..8 {
+                if ((j >> (k as u32))&1) != 0 { value = value ^ columns[r*8+k]; }
+            }
+            if value != (load16(&data,r*512+j*2) as u128) { return None; }
+        }
+    }
+    Some(Table { addr:address as i64,columns:columns })
+}
+
+// Kind 0 is unavailable, 1 an integer, 2 affine data, 3 a data pointer,
+// 4 the remaining count, 5 a descriptor pointer, 6 its length, and 7 a
+// table base with an affine halfword index. None of the pointers can be
+// silently reinterpreted as data.
+#[derive(Copy)]
+struct Word {
+    kind:u8,
+    delta:i64,
+    bits:[BigUint;128],
+}
+fn offset(kind:u8, n:i64) -> Word {
+    Word { kind:kind,delta:n,bits:[0BigUint;128] }
+}
+fn lit(n:i64) -> Word { offset(1,n) }
+fn data() -> Word { offset(3,0) }
+fn remaining() -> Word { offset(4,0) }
+fn affine(bits:[BigUint;128]) -> Word { Word { kind:2,delta:0,bits:bits } }
+
+fn matches(a:Word,b:Word) -> bool {
+    a.kind == b.kind && a.delta == b.delta && same(&a.bits,&b.bits)
+}
+
+fn add(a:Word,n:i64) -> Option<Word> {
+    if a.kind == 0 || a.kind == 2 || a.delta < -0x100000000 || a.delta > 0x100000000 ||
+       n < -65536 || n > 65536 { return None; }
+    Some(Word { kind:a.kind,delta:a.delta+n,bits:a.bits })
+}
+
+fn bits(a:Word,width:usize) -> Option<[BigUint;128]> {
+    if width > 128 { return None; }
+    let mut out = [0BigUint;128];
+    if a.kind == 1 && a.delta >= 0 {
+        let word = constant(a.delta as u128);
+        let ok = transfer(&mut out,0,&word,0,width);
+        if !ok { return None; }
+    } else if a.kind == 2 {
+        let ok = transfer(&mut out,0,&a.bits,0,width);
+        if !ok { return None; }
+    } else { return None; }
+    Some(out)
+}
+
+#[derive(Copy)]
+struct Edge { mode:u8, a:Word,b:Word, target:u64 }
+
+fn edge(mode:u8,a:Word,b:Word,target:u64) -> Edge {
+    Edge { mode:mode,a:a,b:b,target:target }
+}
+fn straight() -> Edge { edge(0,lit(0),lit(0),0) }
+
+struct State {
+    x:[Word;32], v:[Word;32], bytes:[BigUint;128], length:usize,
+    flags:Edge, branch:Edge,
+}
+fn initial() -> State {
+    State { x:[offset(0,0);32],v:[offset(0,0);32],bytes:[0BigUint;128],
+            length:0,flags:straight(),branch:straight() }
+}
+
+fn indexed(base:Word,value:Word,width:usize) -> Option<Word> {
+    if base.kind != 1 { return None; }
+    Some(Word { kind:7,delta:base.delta,bits:bits(value,width)? })
+}
+
+fn load(s:&State,t:&Table,p:Word,size:usize) -> Option<Word> {
+    if p.kind == 5 && size == 8 {
+        if p.delta == 0 { return Some(data()); }
+        if p.delta == 8 { return Some(offset(6,0)); }
+    }
+    if p.kind == 7 && size == 2 {
+        if p.delta < t.addr || p.delta > 0x100000000 || t.addr < 0 { return None; }
+        let delta = p.delta-t.addr;
+        if delta > 1536 || delta%512 != 0 { return None; }
+        for i in 8usize..128 { if p.bits[i] != 0 { return None; } }
+        let start = (delta as usize)/64;
+        if start > 24 { return None; }
+        return Some(affine(linear(&p.bits[0..8],&t.columns[start..start+8])?));
+    }
+    if p.kind != 3 || p.delta < 0 || p.delta > 16 || size > 16 { return None; }
+    let first = p.delta as usize;
+    if first > s.length || size > s.length-first { return None; }
+    let mut out = [0BigUint;128];
+    let ok = transfer(&mut out,0,&s.bytes,first*8,size*8);
+    if !ok { return None; }
+    Some(affine(out))
+}
+
+fn step(s:&mut State,t:&Table,w:u32,pc:u64) -> Option<()> {
+    let d = (w&31) as usize;
+    let n = ((w>>5)&31) as usize;
+    let m = ((w>>16)&31) as usize;
+    if d >= 32 || n >= 32 || m >= 32 { return None; }
+    let a = s.x[n];
+    let b = s.x[m];
+    let imm = ((w>>10)&4095) as i64;
+    let high = w&0xffc00000;
+    let op = w&0xffe0fc00;
+    if high == 0x91000000 || high == 0xd1000000 || high == 0xf1000000 {
+        if (d == 31 && high != 0xf1000000) || a.kind == 0 || imm < 0 { return None; }
+        if high == 0xf1000000 { s.flags = edge(1,a,lit(imm),0); }
+        if d != 31 { s.x[d] = add(a,if high == 0x91000000 { imm } else { -imm })?; }
+    } else if w == 0xeb08003f {
+        if s.x[1].kind == 0 || s.x[8].kind == 0 { return None; }
+        s.flags = edge(1,s.x[1],s.x[8],0);
+    } else if (w&0xff000010) == 0x54000000 {
+        let cond = (w&15) as u8;
+        if (cond != 1 && cond != 3 && cond != 8) || s.flags.mode == 0 { return None; }
+        let target = relative(pc,((w>>5)&0x7ffff) as u64,19,2)?;
+        s.branch = edge(cond,s.flags.a,s.flags.b,target);
+    } else if (w&0xff000000) == 0xb4000000 {
+        if s.x[d].kind == 0 { return None; }
+        let target = relative(pc,((w>>5)&0x7ffff) as u64,19,2)?;
+        s.branch = edge(2,s.x[d],lit(0),target);
+    } else if (w&0xfc000000) == 0x14000000 {
+        s.branch = edge(16,lit(0),lit(0),relative(pc,(w&0x3ffffff) as u64,26,2)?);
+    } else if high == 0xf9400000 || high == 0xfd400000 || high == 0x39400000 || high == 0x79400000 {
+        let size = if high == 0x39400000 { 1usize } else if high == 0x79400000 { 2usize } else { 8usize };
+        if imm < 0 || imm > 4095 || size > 8 { return None; }
+        let at = add(a,imm*(size as i64))?;
+        let value = load(&s,&t,at,size)?;
+        if high == 0xfd400000 { s.v[d] = affine(bits(value,128)?); }
+        else { s.x[d] = value; }
+    } else if (w&0xffe00c00) == 0x38400400 || (w&0xffe00c00) == 0x3cc00400 {
+        let size = if (w>>24) == 0x38 { 1usize } else { 16usize };
+        let value = load(&s,&t,a,size)?;
+        let delta = sign_extend(((w>>12)&511) as u64,9)?;
+        s.x[n] = add(a,delta)?;
+        if size == 1 {
+            if d == n { return None; }
+            s.x[d] = value;
+        } else { s.v[d] = value; }
+    } else if op == 0x78607800 || op == 0x78605800 {
+        let at = indexed(a,b,if (w&0x2000) != 0 { 64usize } else { 32usize })?;
+        let value = load(&s,&t,at,2)?;
+        s.x[d] = value;
+    } else if op == 0x8b204400 || op == 0x8b000400 {
+        s.x[d] = indexed(a,b,if (w&0x200000) != 0 { 32usize } else { 64usize })?;
+    } else if (w&0x9f000000) == 0x90000000 {
+        let delta = (((w>>5)&0x7ffff)<<%2)|((w>>29)&3);
+        let addr = relative(pc & !4095,delta as u64,21,12)?;
+        if addr > 0xffffffff { return None; }
+        s.x[d] = lit(addr as i64);
+    } else if (w&0xffe00000) == 0x52800000 {
+        s.x[d] = lit(((w>>5)&65535) as i64);
+    } else if (w&0xff800000) == 0x12000000 || (w&0xff800000) == 0xd2000000 {
+        let mask = constant(logical_mask(w)? as u128);
+        if (w>>31) != 0 {
+            let src = bits(a,64)?;
+            s.x[d] = affine(xor(&src,&mask)?);
+        } else {
+            let mut v = bits(a,32)?;
+            for i in 0usize..32 { if mask[i] == 0 { v[i] = 0; } }
+            s.x[d] = affine(v);
+        }
+    } else if (w&0xff200000) == 0x4a000000 {
+        let dir = (w>>22)&3;
+        let k = ((w>>10)&63) as usize;
+        if dir > 1 || k >= 32 { return None; }
+        let src = bits(b,32)?;
+        let shifted = shift(&src[0..32],k,dir==0)?;
+        let lhs = bits(a,32)?;
+        s.x[d] = affine(xor(&lhs,&shifted)?);
+    } else if (w&0xfffffc00) == 0x4e181c00 || (w&0xfffffc00) == 0x4e080c00 {
+        let src = bits(a,64)?;
+        let mut out = src;
+        if (w&0xfffffc00) == 0x4e181c00 { out = bits(s.v[d],64)?; }
+        let ok = transfer(&mut out,64,&src,0,64);
+        if !ok { return None; }
+        s.v[d] = affine(out);
+    } else if (w&0xfffffc00) == 0x9e670000 {
+        s.v[d] = affine(bits(a,64)?);
+    } else if (w&0xfffffc00) == 0x4e200800 {
+        let src = bits(s.v[n],128)?;
+        s.v[d] = affine(reverse(&src,false)?);
+    } else if (w&0xffe08400) == 0x6e000000 {
+        let k = (((w>>11)&15)*8) as usize;
+        if k > 128 { return None; }
+        let lhs = bits(s.v[n],128)?;
+        let rhs = bits(s.v[m],128)?;
+        let mut out = [0BigUint;128];
+        let low = transfer(&mut out,0,&lhs,k,128-k);
+        let high_ok = transfer(&mut out,128-k,&rhs,0,k);
+        if !low || !high_ok { return None; }
+        s.v[d] = affine(out);
+    } else if (w&0xbfe0fc00) == 0x0ee0e000 {
+        let k = if (w&0x40000000) != 0 { 64usize } else { 0usize };
+        let lhs = bits(s.v[n],128)?;
+        let rhs = bits(s.v[m],128)?;
+        if k > 64 { return None; }
+        let multiplier = concrete(&rhs[k..k+64])?;
+        if multiplier > 0xffffffffffffffff { return None; }
+        s.v[d] = affine(carryless(&lhs[k..k+64],multiplier as u64)?);
+    } else if op == 0x6e201c00 {
+        let lhs = bits(s.v[n],128)?;
+        let rhs = bits(s.v[m],128)?;
+        s.v[d] = affine(xor(&lhs,&rhs)?);
+    } else if op == 0x0e003c00 {
+        let least = m&(0usize-%m);
+        if least != 1 && least != 2 && least != 4 { return None; }
+        let src = bits(s.v[n],128)?;
+        let mut out = [0BigUint;128];
+        let size = 8*least;
+        let start = (m/(2*least))*%size;
+        let ok = transfer(&mut out,0,&src,start,size);
+        if !ok { return None; }
+        s.x[d] = affine(out);
+    } else { return None; }
+    Some(())
+}
+
+struct Entry {
+    base:u64,
+    code:Vec<u32>,
+    wrapper:Vec<u32>,
+    caller:u64,
+    t:Table,
+    seen:[bool;214],
+    release:bool,
+    failure:u8,
+}
+
+fn run(e:&mut Entry,s:&mut State,start:usize,end:usize,expected:Edge) -> Option<()> {
+    let bias = if e.release { 0xc4usize } else { 0usize };
+    if start >= end || end > 0x298 || start%4 != 0 || end%4 != 0 ||
+       e.base > 0xffffffff || expected.target > 0x298 || bias > 0xc4 { return None; }
+    let first = (start+bias)/4;
+    let stop = (end+bias)/4;
+    if stop > e.code.len() || stop > 214 { return None; }
+    for i in first..stop {
+        if i >= e.code.len() || i >= 214 || s.branch.mode != 0 || e.base > 0xffffffff { return None; }
+        let w = e.code[i];
+        step(&mut s,&e.t,w,e.base+4*(i as u64))?;
+        e.seen[i] = true;
+    }
+    let actual = s.branch;
+    if actual.mode != expected.mode { return None; }
+    if actual.mode != 0 {
+        if e.base > 0xffffffff || bias > 0xc4 || expected.target > 0x298 ||
+           actual.target != e.base+(bias as u64)+expected.target ||
+           !matches(actual.a,expected.a) || !matches(actual.b,expected.b) { return None; }
+    }
+    s.branch = straight();
+    for i in 19usize..32 { if s.x[i].kind != 0 { return None; } }
+    for i in 8usize..16 { if s.v[i].kind != 0 { return None; } }
+    Some(())
+}
+
+fn fixed(e:&mut Entry,pos:usize,words:&[u32]) -> Option<()> {
+    if pos%4 != 0 || pos > 0x358 { return None; }
+    let first = pos/4;
+    for i in 0usize..words.len() {
+        if i >= words.len() || i >= 214 || first > 214 { return None; }
+        let at = first+i;
+        if at >= 214 || at >= e.code.len() || e.code[at] != words[i] { return None; }
+        e.seen[at] = true;
+    }
+    Some(())
+}
+
+fn enter(e:&mut Entry) -> Option<()> {
+    if e.release {
+        // LDP pointer,length and CMP n,length. The valid span takes B.LS.
+        let abi1 = [0xa940200bu32,0xeb08003f,0x540006a9];
+        fixed(&mut e,0,&abi1)?;
+        let abi2 = [0xf101003fu32,0x54000ee3];
+        fixed(&mut e,0xdc,&abi2)?;
+        let abi3 = [0xd65f03c0u32];
+        fixed(&mut e,0x354,&abi3)?;
+    } else {
+        let abi4 = [0xa9bf7bfdu32,0x910003fd];
+        fixed(&mut e,0,&abi4)?;
+        let mut s = initial();
+        s.x[0] = offset(5,0);
+        s.x[1] = remaining();
+        run(&mut e,&mut s,8,0x14,edge(8,remaining(),offset(6,0),0x298))?;
+        if !matches(s.x[0],offset(5,0)) || !matches(s.x[1],remaining()) { return None; }
+        run(&mut e,&mut s,0x14,0x20,edge(3,remaining(),lit(64),0x1f8))?;
+        if !matches(s.x[10],data()) || !matches(s.x[1],remaining()) { return None; }
+        let abi5 = [0xa8c17bfdu32,0xd65f03c0];
+        fixed(&mut e,0x290,&abi5)?;
+    }
+    Some(())
+}
+
+fn equals_crc(value:Word,expected:&[BigUint]) -> Option<bool> {
+    let obtained = bits(value,16)?;
+    Some(same(&obtained,&expected))
+}
+
+fn vector_path(e:&mut Entry,cursor:usize,acc:usize) -> Option<()> {
+    if cursor >= 32 || acc >= 32 { return None; }
+    let mut s = initial();
+    let previous_word = variables(0,128)?;
+    s.bytes = previous_word;
+    s.length = 16;
+    s.x[1] = remaining();
+    s.x[cursor] = data();
+    run(&mut e,&mut s,0x20,0x4c,straight())?;
+    let zero = constant(0);
+    let seed = constant(65535);
+    let first = bits(s.v[0],128)?;
+    let first_bytes = reverse(&first,true)?;
+    let entered = recurrence(&zero,&first_bytes)?;
+    let start = recurrence(&seed,&previous_word)?;
+    if !same(&entered,&start) || !matches(s.x[8],offset(3,16)) ||
+       !matches(s.x[9],offset(4,-16)) { return None; }
+    let c1 = s.v[1];
+    let c2 = s.v[2];
+    if c1.kind != 2 || c2.kind != 2 { return None; }
+
+    // Reinitialize the input independently of *every* bit of the previous
+    // accumulator. Check one complete loop step and the actual back edge.
+    s = initial();
+    let block = variables(128,128)?;
+    s.bytes = block;
+    s.length = 16;
+    s.x[8] = data();
+    s.x[9] = remaining();
+    s.v[0] = affine(previous_word);
+    s.v[1] = c1;
+    s.v[2] = c2;
+    run(&mut e,&mut s,0x4c,0x74,edge(8,offset(4,-16),lit(15),0x4c))?;
+    let prev_bytes = reverse(&previous_word,true)?;
+    let previous = recurrence(&zero,&prev_bytes)?;
+    let updated = bits(s.v[0],128)?;
+    let folded = reverse(&updated,true)?;
+    let lhs = recurrence(&zero,&folded)?;
+    let rhs = recurrence(&previous,&block)?;
+    if !same(&lhs,&rhs) || !matches(s.x[8],offset(3,16)) || !matches(s.x[9],offset(4,-16)) ||
+       !matches(s.v[1],c1) || !matches(s.v[2],c2) { return None; }
+
+    // Reduce an arbitrary accumulator to its low halfword without access
+    // to any input bytes. Only immutable table reads are allowed here.
+    s = initial();
+    s.x[8] = data();
+    s.x[9] = remaining();
+    s.v[0] = affine(previous_word);
+    run(&mut e,&mut s,0x74,0x17c,edge(3,remaining(),lit(4),0x1d4))?;
+    if !equals_crc(s.x[acc],&previous)? || !matches(s.x[cursor],lit(e.t.addr)) {
+        e.failure = 1;
+        return None;
+    }
+    if !matches(s.x[8],data()) || !matches(s.x[9],remaining()) { return None; }
+    Some(())
+}
+
+fn chunk(e:&mut Entry,acc:usize,ptr:usize,rem:usize,table_reg:usize,start:usize,size:usize) -> Option<()> {
+    if acc >= 32 || ptr >= 32 || rem >= 32 || table_reg >= 32 || start > 0x270 ||
+       (size != 1 && size != 4) { return None; }
+    let mut s = initial();
+    // The high half of the scalar register is intentionally unconstrained.
+    let crc = variables(0,32)?;
+    let block = variables(32,size*8)?;
+    s.x[acc] = affine(crc);
+    s.x[table_reg] = lit(e.t.addr);
+    s.x[ptr] = data();
+    s.x[rem] = remaining();
+    s.bytes = block;
+    s.length = size;
+    let stop = start + if size == 4 { 0x58usize } else { 0x1cusize };
+    let jump = if size == 4 { edge(8,offset(4,-4),lit(3),start as u64) }
+        else { edge(1,remaining(),lit(1),start as u64) };
+    run(&mut e,&mut s,start,stop,jump)?;
+    let expected = recurrence(&crc,&block[0..size*8])?;
+    if !equals_crc(s.x[acc],&expected)? {
+        e.failure = 2;
+        return None;
+    }
+    if !matches(s.x[ptr],offset(3,size as i64)) || !matches(s.x[rem],offset(4,-(size as i64))) ||
+       !matches(s.x[table_reg],lit(e.t.addr)) { return None; }
+    Some(())
+}
+
+fn unchanged(s:&State,original:&[Word]) -> bool {
+    if original.len() != 32 { return false; }
+    for i in 0usize..32 { if !matches(s.x[i],original[i]) { return false; } }
+    true
+}
+
+fn scalar_paths(e:&mut Entry,cursor:usize,acc:usize) -> Option<()> {
+    if cursor >= 32 || acc >= 32 { return None; }
+    let mut s = initial();
+    s.x[cursor] = data();
+    s.x[1] = remaining();
+    run(&mut e,&mut s,0x1f8,0x204,edge(3,remaining(),lit(4),0x264))?;
+    let seed = constant(65535);
+    if !equals_crc(s.x[acc],&seed)? || !matches(s.x[cursor],data()) || !matches(s.x[1],remaining()) { return None; }
+    let crc = affine(variables(0,32)?);
+    let bases = [0x204usize,0x268usize];
+    for i in 0usize..2 {
+        s = initial();
+        s.x[1] = remaining();
+        s.x[cursor] = data();
+        s.x[acc] = crc;
+        let mut expected = s.x;
+        expected[8] = lit(e.t.addr);
+        let pos = bases[i];
+        if pos > 0x268 { return None; }
+        run(&mut e,&mut s,pos,pos+8,straight())?;
+        if !unchanged(&s,&expected) { return None; }
+    }
+    chunk(&mut e,acc,8,9,cursor,0x17c,4)?;
+    chunk(&mut e,acc,cursor,1,8,0x20c,4)?;
+    // A zero remaining count exits before the byte read.
+    for i in 0usize..2 {
+        let at = if i == 0 { 0x1d4usize } else { 0x264usize };
+        s = initial();
+        if i == 0 {
+            s.x[8] = data();
+            s.x[9] = remaining();
+            s.x[cursor] = lit(e.t.addr);
+        } else {
+            s.x[cursor] = data();
+            s.x[1] = remaining();
+        }
+        s.x[acc] = crc;
+        let before = s.x;
+        if at > 0x264 { return None; }
+        run(&mut e,&mut s,at,at+4,edge(2,remaining(),lit(0),0x28c))?;
+        if !unchanged(&s,&before) { return None; }
+    }
+    chunk(&mut e,acc,8,9,cursor,0x1d8,1)?;
+    chunk(&mut e,acc,cursor,1,8,0x270,1)?;
+    s = initial();
+    s.x[acc] = crc;
+    run(&mut e,&mut s,0x1f4,0x1f8,edge(16,lit(0),lit(0),0x28c))?;
+    if !matches(s.x[acc],crc) { return None; }
+    run(&mut e,&mut s,0x28c,0x290,straight())?;
+    let observed = bits(s.x[0],64)?;
+    let expected = bits(crc,16)?;
+    if !same(&observed,&expected) { return None; }
+    Some(())
+}
+
+fn wrapper(e:&Entry) -> Option<()> {
+    if e.caller > 0xffffffff { return None; }
+    if e.release {
+        if e.wrapper.len() != 2 || e.wrapper[0] != 0xf9400401 { return None; }
+        let b = e.wrapper[1];
+        if b>>26 != 5 || relative(e.caller+4,(b&0x3ffffff) as u64,26,2)? != e.base { return None; }
+    } else {
+        if e.wrapper.len() != 11 { return None; }
+        let before = [0xd10083ffu32,0xa9017bfd,0x910043fd,0x3dc00000,0x3d8003e0,0xf94007e1,0x910003e0];
+        let after = [0xa9417bfdu32,0x910083ff,0xd65f03c0];
+        for i in 0usize..7 { if e.wrapper[i] != before[i] { return None; } }
+        for i in 0usize..3 { if e.wrapper[8+i] != after[i] { return None; } }
+        let bl = e.wrapper[7];
+        if bl>>26 != 37 || relative(e.caller+28,(bl&0x3ffffff) as u64,26,2)? != e.base { return None; }
+    }
+    Some(())
+}
+
+fn verify(e:&mut Entry) -> Option<usize> {
+    let cursor = if e.release { 11usize } else { 10usize };
+    let acc = if e.release { 10usize } else { 11usize };
+    enter(&mut e)?;
+    vector_path(&mut e,cursor,acc)?;
+    scalar_paths(&mut e,cursor,acc)?;
+    wrapper(&e)?;
+    let mut total = 0usize;
+    for i in 0usize..214 {
+        let required = if e.release { i < 3 || i >= 55 } else { i < 166 };
+        if required != e.seen[i] { return None; }
+        if required {
+            if total >= 214 { return None; }
+            total += 1;
+        }
+    }
+    Some(total)
+}
+
+fn words(doc:&[u8],row:usize) -> Option<Vec<u32>> uses alloc {
+    let offsets = array_offsets(&doc,field(&doc,row,b"code"))?;
+    let mut out: Vec<u32> = vec_new();
+    for i in 0usize..offsets.len() {
+        if i >= offsets.len() { return None; }
+        let word = unsigned(&doc,offsets[i])?;
+        if word > 0xffffffff { return None; }
+        let space = vec_try_reserve(&mut out,1);
+        if !space { return None; }
+        vec_push(&mut out,word as u32);
+    }
+    Some(out)
+}
+
+fn input(release:bool) -> Option<Entry> uses alloc,env,fs {
+    let raw = read_argument(2,1048576)?;
+    let doc = compact(&raw)?;
+    let digest = string(&doc,field(&doc,0,b"digest"))?;
+    if !equal(&digest,b"d49a2340878fcee373661d5b7318f11a17528f8cf418b932a60cd1b58a4625c9") { return None; }
+    let entries = field(&doc,0,b"entries");
+    let prefix = field(&doc,entries,b"literal::prefix_crc");
+    let caller = field(&doc,entries,b"literal::checksum");
+    let base = unsigned(&doc,field(&doc,prefix,b"base"))?;
+    let addr = unsigned(&doc,field(&doc,caller,b"base"))?;
+    if base%4 != 0 || addr%4 != 0 { return None; }
+    let data = read_argument(3,16384)?;
+    let record = compact(&data)?;
+    Some(Entry { base:base,caller:addr,code:words(&doc,prefix)?,wrapper:words(&doc,caller)?,
+                 t:table(&record)?,seen:[false;214],release:release,failure:0 })
+}
+
+fn execute(mode:&[u8]) -> Option<()> uses alloc,env,fs,io {
+    let release = equal(&mode,b"release");
+    let summary = equal(&mode,b"summary");
+    if !release && !summary && !equal(&mode,b"checked") { return None; }
+    let mut e = input(release)?;
+    let observed = verify(&mut e);
+    let paths = match observed {
+        Some(value) => value,
+        None => {
+            if e.failure == 1 { eprint_bytes(b"hardware final reduction or table base\n"); }
+            if e.failure == 2 { eprint_bytes(b"wrong table CRC transition\n"); }
+            return None;
+        },
+    };
+    let mut out = std::byte_writer::writer();
+    if summary {
+        std::byte_writer::put(&mut out,b"Verified literal::prefix_crc and literal::checksum on their full valid input domain.\n");
+        std::byte_writer::number(&mut out,paths as u64);
+        std::byte_writer::put(&mut out,b" reachable ARM64 instructions in prefix_crc, ");
+        std::byte_writer::number(&mut out,e.wrapper.len() as u64);
+        std::byte_writer::put(&mut out,b" in its wrapper, 1024 table entries.\n");
+    } else {
+        std::byte_writer::put(&mut out,b"{\"prefix_crc\":");
+        std::byte_writer::number(&mut out,paths as u64);
+        std::byte_writer::put(&mut out,b",\"checksum\":");
+        std::byte_writer::number(&mut out,e.wrapper.len() as u64);
+        std::byte_writer::put(&mut out,b"}\n");
+    }
+    let data = std::byte_writer::finish(out)?;
+    print_bytes(&data);
+    Some(())
+}
+
+fn main() -> u8 uses env,fs,io,alloc {
+    let mut mode = [0u8;16];
+    let n = os_arg(1,&mut mode);
+    let mut extra = [0u8;1];
+    let more = os_arg(4,&mut extra);
+    if n <= 0 || n > 16 || more != -2 { return 2; }
+    match execute(&mode[0..n as usize]) {
+        Some(_) => 0,
+        None => { eprint_bytes(b"invalid linked CRC16 code, contract, edge or table\n"); 1 },
+    }
+}

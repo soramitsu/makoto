@@ -1,7 +1,7 @@
 # Checking a Windows translation
 
 For each console package, the [release generator](core_sources/src/main.mkt)
-and its [host](core_link.py) emit a
+and the [Core projection](projection/src/main.mkt) supply the terms of a
 `*_certified` theorem that combines two results for **the same Core bytes**.
 `*_contract_checked` proves the public functions satisfy their contracts in
 the decoded fragment. `*_validated` proves that the linked Windows entry
@@ -118,7 +118,10 @@ With the pinned Lean tools on the path, run these checks from this directory.
 Use Kamotsu and makotoc built together from this checkout.
 
 ```sh
-KAMOTSU="$PWD/../../../target/debug/kamotsu" python3 -B -m unittest core_link_tests compare_tests refine_tests
+export KAMOTSU="$PWD/../../../target/debug/kamotsu"
+sh projection/test.sh
+sh core_sources/test.sh
+python3 -B -m unittest core_link_tests compare_tests refine_tests
 ```
 
 The [projection controls](projection_cases/src/main.mkt) apply ordered
@@ -127,6 +130,12 @@ path edits to the [reader](projection_cases/reader-cases.json) and
 terms come from the original independent projections. Replay checks 17
 exact terms and 134 rejected programs or noncanonical byte streams. The
 control generator has no dependency on the [projector](projection/src/main.mkt).
+
+The [transcript checker](core_sources/src/main.mkt) requires each
+declaration's exact name and ordered list of axioms. It checks all four
+declarations for a release. A mutation counts as rejected only when Lean
+reports a single kernel mismatch for the intended equality and no other
+error output.
 
 The validators assume the admitted Core, fragment semantics and Windows
 machine model described in the [entry audit](README.md). A successful

@@ -89,4 +89,44 @@ jq '.trials[3].blocks."2/repeat/carry".sha256 = "new clock"' four >edit
 deny replicas 'different clocks for fresh_repeat'
 "$bin" fresh edit plan >out
 jq -e '.consistent and .strict == 144' out >/dev/null
+# A private link directory. Check the five trusted compilation inputs
+# before compilation, then the Mach object before linking.
+mkdir build
+for file in kernel.c main.rs selfcheck.rs timing.rs oracles.rs kernel.o; do
+    printf 'fixture %s\n' "$file" >"build/$file"
+    printf '%s %s\n' "$file" "$(shasum -a 256 "build/$file" | cut -d' ' -f1)"
+done >pins
+jq -Rn '[inputs|split(" ")|{key:.[0],value:.[1]}]|from_entries|{kind:"chain",inputs:.}' <pins >record
+mv build/kernel.o object
+test "$("$bin" relink-sources record plan build)" = ok
+reject_inputs() {
+    if "$bin" "$1" record plan build >out 2>diagnostic || test -s out; then
+        echo "accepted changed $1 inputs" >&2
+        exit 1
+    fi
+}
+reject_inputs relink-object
+mv object build/kernel.o
+test "$("$bin" relink-object record plan build)" = ok
+for file in kernel.c main.rs selfcheck.rs timing.rs oracles.rs kernel.o; do
+    cp "build/$file" before
+    echo changed >>"build/$file"
+    reject_inputs relink-object
+    if [ "$file" != kernel.o ]; then reject_inputs relink-sources; fi
+    mv before "build/$file"
+done
+
+for kind in chain slices; do
+    jq --arg kind "$kind" --slurpfile plan plan '
+        .+{kind:$kind,compiler:["clang"],linker:["rustc"],batch:("a"*64),rebuilt:("b"*64),
+           images:[$plan[0].images[]|{image_sha256:.[$kind],rebuild_sha256:("b"*64),
+                                    function_sha256:("a"*64)}]}' record >linked
+    "$bin" relink linked plan >out
+    jq -e --slurpfile source linked '.==($source[0]|del(.kind,.batch,.rebuilt))' out >/dev/null
+    for change in '.images|=reverse' '.images=.images[:1]' '.batch=("c"*64)' '.rebuilt=("d"*64)' \
+                  '.images[0].function_sha256="other"' '.images[1].rebuild_sha256="different"' ; do
+        jq "$change" linked >edit
+        deny relink 'unbound rebuild'
+    done
+done
 echo "study_reports passed"

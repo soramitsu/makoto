@@ -93,3 +93,73 @@ receipt_probe() {
     if [[ $output ]]; then (set -C; cat "$work/report" >"$output"); fi
     cat "$work/summary"
 }
+
+# The measured probes validate the source closure or original executable
+# before accepting a retained report. A fresh execution writes its result
+# only after the local checker has accepted the complete trace.
+measured_probe() {
+    local kind=$1 run='' report='' output='' suffix='' independent=0 checker mode=summary
+    shift
+    while (( $# )); do
+        case $1 in
+            -h|--help)
+                echo "usage: bash ${kind}_probe.sh --run DIR (--report FILE | --output NEW) [--independent] [--controls]"
+                return ;;
+            --controls) suffix=-controls; shift; continue ;;
+            --independent) independent=1; shift; continue ;;
+            --labels|--checked) mode=${1#--}; shift; continue ;;
+            --*=*) set -- "${1%%=*}" "${1#*=}" "${@:2}" ;;
+        esac
+        [[ $# -ge 2 && $2 && $2 != --* ]] || return 2
+        case $1 in
+            --run) run=$2 ;;
+            --report) report=$2 ;;
+            --output) output=$2 ;;
+            *) return 2 ;;
+        esac
+        shift 2
+    done
+    [[ $run && ( ( $output && ! $report ) || ( $report && ! $output ) ) ]] || return 2
+    [[ $mode == summary || ( $report && ! $suffix ) ]] || return 2
+    if [[ $output && ( -e $output || -L $output ) ]]; then
+        echo 'choose a new output file' >&2
+        return 2
+    fi
+    reservation_init
+    if [[ $kind == seed ]]; then
+        [[ -f $run/measure && ! -L $run/measure ]] || { echo 'missing measured executable' >&2; return 1; }
+        cp "$run/measure" "$work/measure"
+        SEED_WORDS=${SEED_WORDS:-$(build_reader seed_words)}
+        checker=$SEED_WORDS
+        "$checker" measure "$work/measure" >/dev/null
+        MAKOTO_IMAGE_READER=${MAKOTO_IMAGE_READER:-$(build_reader image)}
+        "$MAKOTO_IMAGE_READER" text "$work/measure" "$here/seed_words/spans.json" >"$work/spans"
+        cp "$here/seed_probe.rs" "$work/seed.rs"
+        "$checker" inputs "$work/spans" "$work/seed.rs" >"$work/binary"
+        if [[ $output ]]; then seed_execute; fi
+    else
+        CAPTURE_ROWS=${CAPTURE_ROWS:-$(build_reader capture_rows)}
+        checker=$CAPTURE_ROWS
+        capture_sources "$run"
+        if [[ $output ]]; then capture_execute; fi
+    fi
+    if [[ $report ]]; then cp "$report" "$work/report"; fi
+    if [[ $kind == capture && $suffix ]]; then
+        "$checker" summary-controls "$work/report" "$work/sources" >"$work/summary"
+    else
+        "$checker" "summary$suffix" "$work/report" >"$work/summary"
+    fi
+    if (( independent )); then
+        "$checker" report >"$work/independent"
+        cmp "$work/report" "$work/independent"
+    fi
+    if [[ $output ]]; then (set -C; cat "$work/report" >"$output"); fi
+    case $mode in
+        checked) cat "$work/report" ;;
+        labels)
+            if [[ $kind == seed ]]; then "$checker" controls "$work/report"
+            else "$checker" labels "$work/report" "$work/sources"
+            fi ;;
+        summary) cat "$work/summary" ;;
+    esac
+}

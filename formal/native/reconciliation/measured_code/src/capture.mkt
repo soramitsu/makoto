@@ -1,0 +1,193 @@
+// Bind the column builder's growth calls to the selected symbols, then
+// read the allocation, trait objects and order table from this same image.
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::byte_writer::decimal_words_le;
+use std::bytes::equal;
+use std::bytes::copy;
+use std::json::field;
+use std::json::item;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_members::object;
+use layout::address;
+use layout::body;
+
+fn value(out:&mut Vec<u8>, key:&[u8], n:u64) -> Option<()> uses alloc {
+    let digits = std::decimal::digits(n)?;
+    add(&mut out,&key,&digits,false)
+}
+
+fn words(out:&mut Vec<u8>, key:&[u8], raw:&[u8]) -> Option<()> uses alloc {
+    let mut w = writer();
+    decimal_words_le(&mut w,&raw,false);
+    let data = finish(w)?;
+    add(&mut out,&key,&data,false)
+}
+
+fn member(out:&mut Vec<u8>, key:&[u8], data:&[u8]) -> Option<()> uses alloc {
+    add_value(&mut out,&key,&data,field(&data,0,&key))
+}
+
+fn grow(out:&mut Vec<u8>, counts:&mut Vec<u8>, code:&[u8], doc:&[u8],
+        key:&[u8], i:usize, minimum:u32) -> Option<()> uses alloc {
+    if i != 1 && i != 3 { return None; }
+    let start = address(&code,i)?;
+    let done = address(&code,i+1)?;
+    let error = address(&code,0)?;
+    let raw = body(&code,&doc,i,24)?;
+    let bits = arm::growth(&raw,start,minimum,done,error)?;
+    value(&mut counts,&key,bits)?;
+    let mut row:Vec<u8> = vec_new();
+    value(&mut row,b"start",start)?;
+    value(&mut row,b"minimum",minimum as u64)?;
+    value(&mut row,b"finish",done)?;
+    words(&mut row,b"words",&raw)?;
+    let data = object(&row)?;
+    add(&mut out,&key,&data,false)
+}
+
+fn driver(main:&[u8], code:&[u8], counts:&mut Vec<u8>) -> Option<Vec<u8>> uses alloc {
+    if main.len() != 6256 { return None; }
+    let entry = address(&code,6)?;
+    if entry != 0x100003650 { return None; }
+    let setup = arm::handoff(&main[868..980],address(&code,5)?,address(&code,7)?)?;
+    let dispatch = arm::dispatch(&main[1376..1408])?;
+    value(&mut counts,b"setup",setup)?;
+    value(&mut counts,b"dispatch",dispatch)?;
+    let mut out:Vec<u8> = vec_new();
+    value(&mut out,b"start",entry)?;
+    words(&mut out,b"setup",&main[868..980])?;
+    words(&mut out,b"dispatch",&main[1376..1408])?;
+    value(&mut out,b"vtable",0x10005c3a0)?;
+    value(&mut out,b"method",address(&code,9)?)?;
+    value(&mut out,b"return",0x100003bb0+32)?;
+    object(&out)
+}
+
+fn receipts(main:&[u8], doc:&[u8], image:&[u8]) -> Option<Vec<u8>> uses alloc {
+    let stub = layout::allocator(&doc,&image)?;
+    let stores = arm::receipt(&main,&stub)?;
+    let mut row:Vec<u8> = vec_new();
+    value(&mut row,b"bytes",160000000)?;
+    value(&mut row,b"stride",160)?;
+    value(&mut row,b"allocator_stub",0x100048b3c)?;
+    value(&mut row,b"allocator_slot",0x100060128)?;
+    add(&mut row,b"stores",&stores,false)?;
+    object(&row)
+}
+
+fn orders(main:&[u8], doc:&[u8], image:&[u8]) -> Option<Vec<u8>> uses alloc {
+    let table = layout::text(&doc,&image,0x10004a700,80)?;
+    arm::trials(&main,&table)
+}
+
+pub fn read(inputs:&[u8], code:&[u8], doc:&[u8], image:&[u8]) -> Option<Vec<u8>> {
+    if inputs.len() == 0 || image.len() == 0 || std::json::count(&code,0)? != 14 { return None; }
+    let pin = string(&inputs,field(&inputs,field(&inputs,0,b"files"),b"measure"))?;
+    let digest = std::sha256::hex(&image);
+    if !equal(&digest,&pin) { return None; }
+    let mut out:Vec<u8> = vec_new();
+    let mut counts:Vec<u8> = vec_new();
+    let mut growth:Vec<u8> = vec_new();
+    member(&mut out,b"manifest_sha256",&inputs)?;
+    member(&mut out,b"files",&inputs)?;
+    grow(&mut growth,&mut counts,&code,&doc,b"byte",1,8)?;
+    grow(&mut growth,&mut counts,&code,&doc,b"word",3,4)?;
+    let both = object(&growth)?;
+    add(&mut out,b"growth",&both,false)?;
+    let start = address(&code,5)?;
+    let full = body(&code,&doc,5,180)?;
+    if full.len() != 720 { return None; }
+    // The five words following RET belong to the unwind path.
+    let data = arm::columns(&full[0..700],start,address(&code,1)?,address(&code,3)?)?;
+    value(&mut out,b"start",start)?;
+    words(&mut out,b"words",&full[0..700])?;
+    member(&mut out,b"fields",&data)?;
+    member(&mut out,b"pushes",&data)?;
+    member(&mut out,b"copy",&data)?;
+    add_value(&mut counts,b"columns",&data,field(&data,0,b"rejected_bits"))?;
+    let main = body(&code,&doc,6,1564)?;
+    let details = driver(&main,&code,&mut counts)?;
+    let tables = layout::tables(&doc,&image,&code)?;
+    let receipt = receipts(&main,&doc,&image)?;
+    let trials = orders(&main,&doc,&image)?;
+    let bits = object(&counts)?;
+    add(&mut out,b"main",&details,false)?;
+    add(&mut out,b"vtables",&tables,false)?;
+    add(&mut out,b"receipts",&receipt,false)?;
+    add(&mut out,b"orders",&trials,false)?;
+    add(&mut out,b"rejected_bits",&bits,false)?;
+    object(&out)
+}
+
+pub fn request(record:&[u8], code:&[u8], doc:&[u8]) -> Option<Vec<u8>> {
+    if record.len() == 0 { return None; }
+    let main = body(&code,&doc,6,1564)?;
+    let mut out:Vec<u8> = vec_new();
+    member(&mut out,b"main",&record)?;
+    member(&mut out,b"vtables",&record)?;
+    words(&mut out,b"body",&main)?;
+    object(&out)
+}
+
+pub fn controls(edits:&[u8], code:&[u8], doc:&[u8], image:&[u8]) -> Option<Vec<u8>> {
+    if image.len() == 0 || edits.len() == 0 || std::json::count(&edits,0)? != 8 { return None; }
+    let main = body(&code,&doc,6,1564)?;
+    layout::tables(&doc,&image,&code)?;
+    receipts(&main,&doc,&image)?;
+    orders(&main,&doc,&image)?;
+    let slot = 0x10005c3c8u64;
+    let names = b"[\"Rust closure substituted\",\"missing method rebase\",\"conflicting binding\",\"arm order\",\"allocator\",\"allocation size\",\"receipt field\",\"receipt stride\"]";
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..8usize {
+        let row = item(&edits,0,i);
+        if std::json::count(&edits,row)? != 4 { return None; }
+        let label = string(&edits,item(&edits,row,0))?;
+        let name = string(&names,item(&names,0,i))?;
+        let reason = string(&edits,item(&edits,row,1))?;
+        let right = match i {
+            0 => equal(&reason,b"wrong Rust vtable"),
+            1 => equal(&reason,b"wrong Rust vtable fixups"),
+            2 => equal(&reason,b"wrong Rust vtable fixups"),
+            3 => equal(&reason,b"wrong trial order table"),
+            4 => equal(&reason,b"wrong allocator binding"),
+            _ => equal(&reason,b"wrong instruction"),
+        };
+        if !right || !equal(&label,&name) { return None; }
+        let offset = unsigned(&edits,item(&edits,row,2))?;
+        let changed = unsigned(&edits,item(&edits,row,3))?;
+        if i == 0 {
+            if offset != slot { return None; }
+            layout::changes(&doc,&image,&code,offset,changed)?;
+        } else if i == 1 || i == 2 {
+            if offset != slot || changed != 0 { return None; }
+        } else if i == 3 {
+            let mut candidate = copy(&image)?;
+            if offset != 0x4a700 || changed != 1 || candidate.len() <= 0x4a700 { return None; }
+            candidate[0x4a700] = candidate[0x4a700] ^ 1;
+            match orders(&main,&doc,&candidate) { Some(_) => { return None; }, None => (), }
+        } else if i == 4 {
+            if offset != 0 || changed != 0 { return None; }
+        } else {
+            let target = if i == 5 { 0x3790u64 } else if i == 6 { 0x38d8u64 } else { 0x38fcu64 };
+            if offset >= 1564 || offset != (target-0x3650)/4 { return None; }
+            let at = 4*(offset as usize);
+            let expected = std::little_endian::load32(&main,at) ^ 32;
+            if changed != expected as u64 { return None; }
+            let mut candidate = copy(&main)?;
+            let ok = std::little_endian::store32(&mut candidate,at,expected);
+            if !ok { return None; }
+            match receipts(&candidate,&doc,&image) { Some(_) => { return None; }, None => (), }
+        }
+        if i != 0 { put(&mut out,b","); }
+        put_json(&mut out,&edits,item(&edits,row,0))?;
+    }
+    put(&mut out,b"]");
+    finish(out)
+}

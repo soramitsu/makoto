@@ -53,11 +53,11 @@ as data, without running the archived driver. All other prepared inputs
 still require identical bytes.
 
 ~~~bash
-python3 -OBS top_variant_archive.py --packet "$packet" \
-  --model "$fixed" --archive "$receipt"
+sh wrapper_records/test.sh
+python3 -OBS dispatch_archive.py "$packet" --variant "$receipt" --model "$fixed"
 ~~~
 
-This second check rebuilds the extracted trees, arithmetic, classifier tables, callback instrumentation, positive and negative claims from authenticated inputs. It also verifies the recorded file digests. It invokes no native compiler or Lean process.
+The [Makoto archive checker](wrapper_records/README.md) checks the file digests, extracted trees, arithmetic, classifier tables, callback instrumentation and positive and negative claims. Kamotsu builds the readers locally. Replay does not compile or run the archived model or invoke Lean.
 
 ## Decoder entry parameters
 

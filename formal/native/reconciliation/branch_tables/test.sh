@@ -78,3 +78,31 @@ sed 's/true,true,null/false,true,null/' live >bad
 reject 'accepted malformed C' controls bad
 sed 's/5352/4096/' archive >bad
 reject 'changed branch archive' controls bad
+
+# Compare the archived projection with a source set and cold replay.
+# MemoryCallsControls must be the sole module outside the execution closure.
+jq -n 'def names($n): reduce range($n) as $i ({}; .["M\($i)"]=null);
+       {trajectory:names(809), reports:names(809), sources:{A:"checked"},
+        modules:(names(826)+{MemoryCallsControls:null}), reachable:names(826)}' >dependencies
+jq -n '{sources:{A:"checked"},controls:([range(14)]+["false-identity"])}' >record
+jq -n '[range(1308)]' >cases
+test "$("$bin" replay record dependencies cases)" = ok
+jq '.reports.extra=null' dependencies >bad
+reject 'unexpected module list' replay record bad cases
+for edit in 'del(.modules.MemoryCallsControls)' 'del(.reachable.M1)' '.reachable=.modules'; do
+    jq "$edit" dependencies >bad
+    reject 'combined dependency closure' replay record bad cases
+done
+jq '.sources.A="edited"' record >bad
+reject 'changed branch module' replay bad dependencies cases
+for edit in '.controls=.controls[1:]' '.controls[14]="wrong"'; do
+    jq "$edit" record >bad
+    reject 'missing negative controls' replay bad dependencies cases
+done
+jq '.[1:]' cases >bad
+reject 'unexpected branch cases' replay record dependencies bad
+jq '[.,.]' "$reports" >both
+test "$("$bin" cold both)" = ok
+jq '.[1].BranchChecked+="warning"' both >bad
+reject 'changed proof reports' cold bad
+echo 'Checked the 827-module inventory and exact branch logs.'

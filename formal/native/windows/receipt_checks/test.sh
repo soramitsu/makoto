@@ -33,6 +33,10 @@ jq -cjS '.ofuda | {interfaces,sources:.sources.files}' "$ref" > expected
 cmp actual expected
 "$bin" bind request doc image wire codec > actual
 cmp actual result
+"$bin" controls request doc image wire codec > actual
+cmp actual result
+printf 'altered' > bad-image
+refuse controls request doc bad-image wire codec
 "$bin" seals request doc wire codec > actual
 test "$(cat actual)" = true
 jq '.sources.files |= [{role:"module",path:"src/codec.mkt",digest:"body"}] + .' doc > mixed
@@ -94,6 +98,7 @@ for edit in '.codegen.target="x86_64-pc-windows-msvc"' '.codegen.evidence_kind="
     pin=$({ printf 'makoto.ofuda.v1\0'; cat bad; } | shasum -a 256 | cut -d' ' -f1)
     jq --arg pin "sha256:$pin" '.verdict.ofuda=$pin' request > updated
     refuse bind updated bad image wire codec
+    refuse controls updated bad image wire codec
     grep -Eq 'release target|environment|sealed specifications' log
 done
 printf '%s' '{"core":"id","status":1}' > run

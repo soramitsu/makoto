@@ -371,12 +371,12 @@ def run(image, core, out, control, readers, fixtures, domains, libraries):
 def progress_workers():
     """Only the existing proof workers in the local schedule can be selected."""
     from functools import partial
-    from core_binding import literal_replay
+    from core_binding import literal_replay, header_replay, crc_progress, prefix_progress
     from native_suite import field_proof, return_stage
     from utf8 import release_proof as utf8_release
-    import sha_test_entries
-    from release import (acyclic_progress, checksum_domains, failure_flow, frame_seal_progress,
-                         guard_package, header_contract, link_slot_memory, link_slot_memory_header,
+    from macho import check_sha_tests
+    from release import (acyclic_progress, failure_flow, frame_seal_progress,
+                         guard_package, header_contract, link_slot_memory,
                          sha_stream_bounds)
     from release.normal_effects import check_containers
     from release.composition import check_closed_calls, literal_fixtures, text_progress
@@ -388,8 +388,8 @@ def progress_workers():
         "acyclic_progress.writers": acyclic_progress.writers,
         "check_closed_calls": check_closed_calls,
         "check_containers": check_containers,
-        "checksum_domains.crc_progress": checksum_domains.crc_progress,
-        "checksum_domains.prefix_progress": checksum_domains.prefix_progress,
+        "crc_progress": crc_progress,
+        "prefix_progress": prefix_progress,
         "failure_flow.guard_contracts": failure_flow.guard_contracts,
         "failure_flow.linked_guards": failure_flow.linked_guards,
         "failure_flow.run": failure_flow.run,
@@ -404,8 +404,8 @@ def progress_workers():
         "link_slot_memory.assign_progress": link_slot_memory.assign_progress,
         "link_slot_memory.copy_progress": link_slot_memory.copy_progress,
         "link_slot_memory.scalar_progress": link_slot_memory.scalar_progress,
-        "link_slot_memory_header.progress": link_slot_memory_header.progress,
-        "link_slot_memory_header.streaming": link_slot_memory_header.streaming,
+        "link_slot_memory_header.progress": partial(header_replay, "progress"),
+        "link_slot_memory_header.streaming": partial(header_replay, "streaming"),
         "literal_fixture_progress.run": literal_fixtures,
         "literal_format_progress.generate": partial(literal_replay, "format"),
         "literal_format_progress.parse": partial(literal_replay, "parse"),
@@ -418,7 +418,7 @@ def progress_workers():
         "sha_stream_bounds.fixtures": sha_stream_bounds.fixtures,
         "sha_stream_bounds.run": sha_stream_bounds.run,
         "sha_stream_bounds.wide": sha_stream_bounds.wide,
-        "sha_test_entries.run": sha_test_entries.run,
+        "check_sha_tests": check_sha_tests,
         "text_fixture_progress.run": text_progress,
         "utf8_release": utf8_release,
     }

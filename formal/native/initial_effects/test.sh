@@ -37,12 +37,18 @@ refuse() {
         exit 1
     fi
 }
+"$tool" baselines core >all
+refuse baselines core extra
+jq '.fns[18] = .fns[6]' core >duplicate
+refuse baselines duplicate
+: >single
 for fid in 6 18; do
     if [ "$fid" = 6 ]; then name=sha2; tags=1; else name=sha512; tags=4; fi
     tag=0
     while [ "$tag" -lt "$tags" ]; do
         jq "{types,fn:.fns[$fid],tag:$tag}" core >request
         "$tool" source request >actual
+        cat actual >>single
         od -An -v -tu1 actual | xargs >values
         jq -r ".[\"$name\"][$tag][0]|join(\" \")" observed >expected
         cmp values expected
@@ -51,6 +57,7 @@ for fid in 6 18; do
     jq ".tag=$tags" request >bad
     refuse source bad
 done
+cmp all single
 
 # Fail closed on an out-of-bounds store, a missing return, unaligned SP,
 # a wrong restored register, a damaged canary load, or a backward loop.

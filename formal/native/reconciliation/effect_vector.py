@@ -9,7 +9,8 @@ import sys
 
 import inner_effects as setup
 import operand_proofs as proof
-from open_operands import abi,base,check,dims,read
+import execution_dimensions as dims
+from execution_dimensions import abi, parent as base, check, read
 
 REPORT = "ea33f0692943b8ace351d1d3567d0b260b4dba75455205c914b030f8ea49eeb1"
 TRIAL_REPORT = "ecd6160584a1bdbf8064dc41367884470671d42488428efebff25735779414b9"

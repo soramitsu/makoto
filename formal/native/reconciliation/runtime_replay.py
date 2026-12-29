@@ -32,12 +32,10 @@ import integrated_memory
 import integrated_memory_driver
 import integrated_runner
 import integrated_policy as policy
-import integrated_policy_trials
-import integrated_trials
 import operand_proofs as proof
 import runtime_repair as repair
 import semantics_bits
-from open_operands import check, read
+from execution_dimensions import check, read
 from operand_proofs import digest, serialized
 
 CANDIDATE = "e06cd6c1dff1045ad8f76f38a5c2e97c2c78c97eb0480ac94b5c59ae61ed2b93"
@@ -254,13 +252,13 @@ def suites(lab,items,report,second):
 
 
 def trials(lab):
-    report = recorded(lab.a.joint/"trials",integrated_trials.REPORT)
-    return suites(lab,integrated_trials.suites(lab.a,lab.model),report,False)
+    report = recorded(lab.a.joint/"trials",build.TRIAL_REPORT)
+    return suites(lab,build.trial_suites(lab.a,lab.model),report,False)
 
 
 def policy_trials(lab):
-    report = recorded(lab.a.joint/"policy-trials",integrated_policy_trials.REPORT)
-    return suites(lab,integrated_policy_trials.suites(lab.a,lab.changed,lab.rules),report,True)
+    report = recorded(lab.a.joint/"policy-trials",build.POLICY_TRIAL_REPORT)
+    return suites(lab,build.trial_suites(lab.a,lab.changed,lab.rules),report,True)
 
 
 def linked(lab,driver,folder,report):
@@ -454,9 +452,8 @@ def converted(lab):
     linked(lab,driver,folder,report)
     sources = {k:(proof.HERE/(k+".lean")).read_text() for k in closure_vector.NAMES}
     forms,_ = closure_vector.references(lab.a.concrete,lab.model,closure_vector.abi.census.index(lab.model),sources)
-    closure_vector.trials.ThreadPoolExecutor = lambda max_workers: ThreadPoolExecutor(max_workers=WORKERS)
     def run():
-        counts,index,raw = closure_vector.trials.execute(forms,lab.pair(driver))
+        counts,index,raw = closure_vector.execute(forms,lab.pair(driver),jobs=WORKERS)
         check(json.loads(serialized(counts))==report["counts"],"case counts")
         return traces(folder,report,index,{"programs.bin":raw})
     return {"both objects":lab.variants(run)|dict(inputs=report["files"]["programs.bin"],
@@ -547,8 +544,8 @@ def vector(lab):
     report = recorded(folder,concrete_vector.REPORT)
     driver = floats.driver(lab.model)
     linked(lab,driver,folder,report)
-    words,bindings = concrete_vector.select.selected(lab.a.packet,lab.a.arm,lab.model)
-    forms,rejected = concrete_vector.conversion.forms(words)
+    words,bindings = concrete_vector.selected(lab.a.packet,lab.a.arm,lab.model)
+    forms,rejected = concrete_vector.conversion_forms(words)
     valid,invalid,paths = concrete_vector.compare_host(words,kept(folder,report,"hardware.bin"),forms,rejected)
     concrete_vector.cover(words,bindings,valid)
     def run():

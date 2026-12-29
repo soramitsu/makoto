@@ -1,0 +1,343 @@
+// Keep the source and generated streams independent. The caller attaches
+// the path for each returned call index or C line number.
+use std::bytes::copy;
+use std::bytes::find;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::bytes::ends_with;
+use std::bytes::occurrences;
+use std::byte_pattern::full_match;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::file_args::read_argument;
+use std::json::item;
+use std::json::count;
+use std::json_value::array_offsets;
+use std::json_value::same;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::json_string::encode;
+use std::source_text::replace_all;
+use std::source_text::replace_unique;
+
+fn quoted(out: &mut Writer, text: &[u8]) -> Option<()> uses alloc {
+    let s = encode(&text)?;
+    put(&mut out,&s);
+    Some(())
+}
+
+fn parameters(d: &[u8], fields: usize, declared: usize, slices: usize) -> Option<()> uses alloc {
+    let names = array_offsets(&d,fields)?;
+    if names.len() != count(&d,slices)? { return None; }
+    if names.len() == 0 { return Some(()); }
+    let mut out = writer();
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let name = string(&d,names[i])?;
+        if i > 0 { put(&mut out,b", "); }
+        put(&mut out,b"uint64_t ");
+        put(&mut out,&name);
+    }
+    let expected = finish(out)?;
+    let params = string(&d,declared)?;
+    if !equal(&params,&expected) { return None; }
+    Some(())
+}
+
+fn emitted_args(d: &[u8], actual: usize, raw: usize) -> Option<()> uses alloc {
+    let args = array_offsets(&d,actual)?;
+    let mut out = writer();
+    if args.len() == 0 { put(&mut out,b"UNIT"); }
+    for i in 0usize..args.len() {
+        if i >= args.len() { return None; }
+        let arg = string(&d,args[i])?;
+        if find(&arg,b", ",0) < arg.len() { return None; }
+        if i > 0 { put(&mut out,b", "); }
+        put(&mut out,&arg);
+    }
+    let expected = finish(out)?;
+    let emitted = string(&d,raw)?;
+    if !equal(&emitted,&expected) { return None; }
+    Some(())
+}
+
+// The surviving prefix has a label and a C call for every source call.
+// Compare the remaining source arms against the pruned suffix in order.
+fn verify(d: &[u8], row: &[usize], order: &[usize], offset: usize) -> Option<usize> uses alloc {
+    if row.len() != 15 || !same(&d,row[1],row[4]) || !same(&d,row[6],row[7]) ||
+       !same(&d,row[9],row[10]) { return None; }
+    parameters(&d,row[8],row[11],row[9])?;
+    let calls = array_offsets(&d,row[2])?;
+    let pruned = array_offsets(&d,row[3])?;
+    let source = array_offsets(&d,row[5])?;
+    let emitted = array_offsets(&d,row[12])?;
+    if emitted.len() != calls.len() || source.len() < calls.len() ||
+       source.len()-calls.len() != pruned.len() || offset > order.len() ||
+       order.len()-offset < calls.len() { return None; }
+    for i in 0usize..calls.len() {
+        if i >= calls.len() || i >= emitted.len() || i >= source.len() ||
+           offset > order.len() || i >= order.len()-offset { return None; }
+        let label = order[offset+i];
+        let rowc = calls[i];
+        let c = emitted[i];
+        if count(&d,label)? != 3 || !same(&d,row[0],item(&d,label,0)) ||
+           unsigned(&d,item(&d,label,1))? != i as u64 || !same(&d,row[1],item(&d,label,2)) ||
+           count(&d,rowc)? != 3 || !same(&d,source[i],item(&d,rowc,0)) ||
+           count(&d,c)? != 3 || !same(&d,row[1],item(&d,c,1)) { return None; }
+        emitted_args(&d,item(&d,rowc,1),item(&d,c,2))?;
+    }
+    for i in 0usize..pruned.len() {
+        if i >= pruned.len() || calls.len() > source.len() || i >= source.len()-calls.len() ||
+           !same(&d,source[calls.len()+i],pruned[i]) { return None; }
+    }
+    if offset > order.len() || calls.len() > order.len()-offset { return None; }
+    Some(offset+calls.len())
+}
+
+fn erase(code: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if occurrences(&code,&name) != 2 { return None; }
+    let declaration = std::bytes::concat(&name,b", ")?;
+    let label = std::bytes::concat(&name,b": ;")?;
+    let first = replace_unique(&code,&declaration,b"")?;
+    replace_unique(&first,&label,b"")
+}
+
+fn prepare(out: &mut Writer, d: &[u8], row: &[usize], insert: &[u8]) -> Option<()> uses alloc {
+    if row.len() != 15 { return None; }
+    let name = string(&d,row[0])?;
+    let source = string(&d,row[13])?;
+    // The four positive arms of the packed VMRS test.
+    let test = b"(match reg {\n          [bitzero, bitzero, bitzero, _] => true,\n          0b0101 => true,\n          [bitzero, bitone, bitone, _] => true,\n          0b1000 => true,\n          _ => false\n        }) : bool";
+    let s = replace_all(&source,&test,b"vmrs(reg)")?;
+    put(&mut out,b"[");
+    quoted(&mut out,&s)?;
+    put(&mut out,b",");
+    // Preserve assertions inside FP constant arms when exposing the
+    // control flow. Only the enclosing assignment is flattened.
+    let a = replace_all(&s,b"let imm : bits('esize) = if i1 == 0b0 then Zeros(esize) else {",
+        b"if i1 == 0b0 then {\n        ()\n    } else {")?;
+    let b = replace_all(&a,b"let imm : bits('esize) = if i1 == 0b0 then {",b"if i1 == 0b0 then {")?;
+    let c = replace_all(&b,b"assert(",b"site_assert(")?;
+    quoted(&mut out,&c)?;
+    if equal(&name,&insert) {
+        let code = string(&d,row[14])?;
+        let x = erase(&code,b"case_70768")?;
+        let y = erase(&x,b"case_70767")?;
+        put(&mut out,b",");
+        quoted(&mut out,&y)?;
+    } else {
+        put(&mut out,b",null");
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn corpus(out: &mut Writer, d: &[u8], rules: &[u8]) -> Option<()> uses alloc {
+    let rows = array_offsets(&d,item(&d,0,0))?;
+    let order = array_offsets(&d,item(&d,0,1))?;
+    let insert = string(&rules,item(&rules,0,0))?;
+    let mut offset = 0usize;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = array_offsets(&d,rows[i])?;
+        offset = verify(&d,&row,&order,offset)?;
+        if i > 0 { put(&mut out,b","); }
+        prepare(&mut out,&d,&row,&insert)?;
+    }
+    if offset != order.len() { return None; }
+    Some(())
+}
+
+struct Calls {
+    names: Vec<Vec<u8>>,
+    patterns: Vec<Vec<u8>>,
+}
+
+fn helpers(rules: &[u8], c: bool) -> Option<Calls> uses alloc {
+    let entries = array_offsets(&rules,item(&rules,0,2))?;
+    let mut names: Vec<Vec<u8>> = vec_new();
+    let mut patterns: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let name = string(&rules,entries[i])?;
+        let mut out = writer();
+        if c { put(&mut out,b"z"); }
+        put(&mut out,&name);
+        put(&mut out,b"(");
+        let pattern = finish(out)?;
+        let a = vec_try_reserve(&mut names,1);
+        let b = vec_try_reserve(&mut patterns,1);
+        if !a || !b { return None; }
+        vec_push(&mut names,name);
+        vec_push(&mut patterns,pattern);
+    }
+    Some(Calls { names:names, patterns:patterns })
+}
+
+fn helper(line: &[u8], calls: &Calls) -> Option<Vec<u8>> uses alloc {
+    let mut found: Vec<u8> = vec_new();
+    if find(&line,b"(",0) == line.len() { return Some(found); }
+    for i in 0usize..calls.patterns.len() {
+        if i >= calls.patterns.len() || i >= calls.names.len() { return None; }
+        if find(&line,&calls.patterns[i],0) < line.len() {
+            if found.len() > 0 { return None; }
+            found = copy(&calls.names[i])?;
+        }
+    }
+    Some(found)
+}
+
+// Reuse the lexical source path reader by marking observable effects as
+// synthetic calls. Unmarked lines retain indentation and line numbers.
+fn mark(out: &mut Writer, d: &[u8], start: usize, calls: &Calls) -> Option<()> uses alloc {
+    let lines = array_offsets(&d,start)?;
+    let mut text = writer();
+    for i in 0usize..lines.len() {
+        if i >= lines.len() { return None; }
+        let raw = string(&d,lines[i])?;
+        let span = std::byte_fields::trim_ascii(&raw);
+        if span.start > span.end || span.end > raw.len() { return None; }
+        let line = copy(&raw[span.start..span.end])?;
+        if i > 0 { put(&mut text,b"\n"); }
+        let name = helper(&line,&calls)?;
+        if starts_with(&line,b"throw(") || starts_with(&line,b"site_assert(") || name.len() > 0 {
+            put(&mut text,b"execute_#");
+            put(&mut text,&line);
+        } else {
+            put(&mut text,&raw);
+        }
+    }
+    let s = finish(text)?;
+    quoted(&mut out,&s)
+}
+
+struct Events {
+    out: Writer,
+    first: bool,
+}
+
+fn event(e: &mut Events, n: usize, name: &[u8], value: &[u8]) -> Option<()> uses alloc {
+    if !e.first { put(&mut e.out,b","); }
+    e.first = false;
+    put(&mut e.out,b"[");
+    number(&mut e.out,n as u64);
+    put(&mut e.out,b",");
+    quoted(&mut e.out,&name)?;
+    put(&mut e.out,b",");
+    quoted(&mut e.out,&value)?;
+    put(&mut e.out,b"]");
+    Some(())
+}
+
+fn source(e: &mut Events, n: usize, line: &[u8], calls: &Calls, rules: &[u8])
+    -> Option<()> uses alloc
+{
+    if !starts_with(&line,b"execute_#") { return event(&mut e,n,b"call",&line); }
+    if line.len() < 9 { return None; }
+    let raw = copy(&line[9..line.len()])?;
+    if starts_with(&raw,b"throw(") {
+        let start = find(&raw,b"(",6);
+        if start >= raw.len() || raw.len()-start < 3 || !ends_with(&raw,b"))") { return None; }
+        let m = full_match(&raw[0..start],b"throw(Error_@w@")?;
+        if m.len() != 1 { return None; }
+        let names = array_offsets(&rules,item(&rules,0,1))?;
+        for j in 0usize..names.len() {
+            if j >= names.len() || m.len() != 1 { return None; }
+            let name = string(&rules,names[j])?;
+            if equal(&name,&m[0]) {
+                if start >= raw.len() || raw.len()-start < 3 { return None; }
+                return event(&mut e,n,&name,&raw[start+1..raw.len()-2]);
+            }
+        }
+        return None;
+    }
+    if starts_with(&raw,b"site_assert(") {
+        if raw.len() < 13 || !ends_with(&raw,b")") { return None; }
+        return event(&mut e,n,b"assert",&raw[12..raw.len()-1]);
+    }
+    let name = helper(&raw,&calls)?;
+    if name.len() == 0 { return None; }
+    event(&mut e,n,&name,&raw)
+}
+
+fn generated(e: &mut Events, n: usize, line: &[u8], calls: &Calls) -> Option<()> uses alloc {
+    if find(&line,b"zexecute_",0) < line.len() { return event(&mut e,n,b"call",&line); }
+    if starts_with(&line,b"zError_") && ends_with(&line,b");") && line.len() > 2 {
+        match full_match(&line[0..line.len()-2],b"zError_@w@(&z@w@, @l@") {
+            Some(m) => {
+                if m.len() != 3 { return None; }
+                if equal(&m[2],b"UNIT") { return event(&mut e,n,&m[0],b""); }
+                return event(&mut e,n,&m[0],&m[2]);
+            },
+            None => {},
+        }
+    }
+    if find(&line,b"sail_assert(",0) < line.len() {
+        match full_match(&line,b"z@w@ = sail_assert(@w@, \"src/@*@\");") {
+            Some(m) => {
+                if m.len() != 3 { return None; }
+                return event(&mut e,n,b"assert",&m[1]);
+            },
+            None => {},
+        }
+    }
+    let name = helper(&line,&calls)?;
+    if name.len() > 0 { return event(&mut e,n,&name,&line); }
+    Some(())
+}
+
+fn batch(out: &mut Writer, d: &[u8], rules: &[u8], mode: &[u8]) -> Option<()> uses alloc {
+    let target = equal(&mode,b"generated");
+    let marking = equal(&mode,b"mark");
+    if !target && !marking && !equal(&mode,b"source") { return None; }
+    let calls = helpers(&rules,target)?;
+    let groups = array_offsets(&d,0)?;
+    for i in 0usize..groups.len() {
+        if i >= groups.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        if marking {
+            mark(&mut out,&d,groups[i],&calls)?;
+            continue;
+        }
+        let lines = array_offsets(&d,groups[i])?;
+        let mut items = Events { out:writer(), first:true };
+        for j in 0usize..lines.len() {
+            if j >= lines.len() { return None; }
+            let line = string(&d,lines[j])?;
+            if target { generated(&mut items,j,&line,&calls)?; }
+            else { source(&mut items,j,&line,&calls,&rules)?; }
+        }
+        let events = std::byte_writer::take(&mut items.out)?;
+        put(&mut out,b"[");
+        put(&mut out,&events);
+        put(&mut out,b"]");
+    }
+    Some(())
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs {
+    let mut arg = [0u8;24];
+    let n = os_arg(1,&mut arg);
+    if n < 1 { return None; }
+    let mode = copy(&arg[0..n as usize])?;
+    let raw = read_argument(2,256*1024*1024)?;
+    let d = std::json_text::compact(&raw)?;
+    let config = read_argument(3,4096)?;
+    let rules = std::json_text::compact(&config)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    if equal(&mode,b"corpus") { corpus(&mut out,&d,&rules)?; }
+    else { batch(&mut out,&d,&rules,&mode)?; }
+    put(&mut out,b"]\n");
+    finish(out)
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid decoder events\n"); 1 },
+    }
+}

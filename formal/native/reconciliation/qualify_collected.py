@@ -189,10 +189,10 @@ def checked_summary(*reports):
 def attach_architecture(summary, measurements, safety, architecture, image):
     """Join the architecture proofs to the exact verified regions and ABI."""
     if __package__:
-        from . import isa_layout, isa_sail
+        from . import isa_layout, isa_crosscheck
     else:
         import isa_layout
-        import isa_sail
+        import isa_crosscheck
 
     sizes = dict(closure=281, adapter=77, batch=989, thunk=10, handler=91)
     regions = architecture["regions"]
@@ -207,7 +207,7 @@ def attach_architecture(summary, measurements, safety, architecture, image):
     labels = {f"{key}-{i}-{min(i+32,n)-1}" for key,n in sizes.items() for i in range(0,n,32)}
     require(set(architecture["certificates"]) == labels, "incomplete architecture certificates")
     sail = architecture["sail"]
-    require(sail["sha256"] == isa_sail.SHA256 and sail["words"] == sum(sizes.values())
+    require(sail["sha256"] == isa_crosscheck.SAIL_SHA256 and sail["words"] == sum(sizes.values())
             and sail["ext"] == regions["batch"]["ext"] == 16, "incomplete Sail comparison")
     require(architecture["stop_pc"] == 0x214c8 and len(architecture["rejected"]) == 13
             and len(architecture["runtime_rejected"]) == 8, "missing architecture controls")
@@ -232,7 +232,7 @@ def attach_relocated(summary, prefix, relocated):
     for key in ("image_sha256", "batch_sha256"):
         require(relocated[key] == prefix[key] == summary[key], "different relocated input")
     require(extra["sla"] == prefix["sla"] == isa_relocated.sl.SLA
-            and extra["sail"] == prefix["sail"]["sha256"] == isa_relocated.sail.SHA256
+            and extra["sail"] == prefix["sail"]["sha256"] == isa_relocated.rt.cross.SAIL_SHA256
             and prefix["stop_pc"] == isa_relocated.PC[0], "different instruction model")
     require(relocated["words"] == prior["words"] + extra["words"] == 1468
             and extra["words"] == len(isa_relocated.PC)
@@ -309,6 +309,43 @@ def qualify(evidence, tools, lean_bin, output, sail=None):
         summary = attach_relocated(summary, arch, relocated)
     write(output / "summary.json", summary)
     return summary
+
+
+def relink(evidence):
+    """Rebuild both grouped links without executing the retained programs."""
+    from tempfile import TemporaryDirectory
+    if __package__:
+        from . import path_evidence
+    else:
+        import path_evidence
+    compiler,linker = verify.compile_commands(True)
+    versions = {exe:subprocess.check_output([exe,"--version"],text=True).splitlines()[0]
+                for exe in ("clang","rustc")}
+    report = dict(versions=versions)
+    for kind in ("chain","slices"):
+        expected = blocked.matched.inputs(kind,blocked.BUILD)
+        archive = evidence/"niuepay-vector"/kind
+        with TemporaryDirectory(prefix="grouped-rebuild-") as scratch:
+            folder = Path(scratch)/kind
+            folder.mkdir()
+            (folder/"kernel.c").write_bytes(blocked.kernel(evidence))
+            for name in ("main.rs","oracles.rs","selfcheck.rs","timing.rs"):
+                (folder/name).write_bytes(path_evidence.read_regular(archive/name,0x80000,"invalid driver"))
+            pins = dict(kind=kind,inputs=expected)
+            for stage,command in (("sources",compiler),("object",linker)):
+                verify.run_checker("reconciliation/study_reports",["relink-"+stage],
+                                   [verify.encoded(pins),verify.encoded(PLAN)],trailing=[folder])
+                subprocess.run(command,check=True,cwd=folder)
+            rebuilt = blocked.matched.image(folder,blocked.BUILD)
+            images = [verify.compare_images(evidence/base/kind/"measure",folder/"measure")
+                      for base in ("niuepay-vector","niuepay-vector-rebuild")]
+            # Preserve field order in the published comparison and input ledgers.
+            record = dict(pins,images=images,rebuilt=rebuilt,batch=blocked.BUILD.batch[kind],
+                          compiler=compiler,linker=linker)
+            raw = json.dumps(record,separators=(",",":"),allow_nan=False).encode()
+            report[kind] = json.loads(verify.run_checker("reconciliation/study_reports",["relink"],
+                                                        [raw,verify.encoded(PLAN)]))
+    return report
 
 
 def study_report(mode, **observations):
@@ -411,6 +448,7 @@ if __name__ == "__main__":
         raise SystemExit
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--relink", action="store_true", help="rebuild both grouped links without timing")
     modes.add_argument("--consistency", action="store_true", help="replay all five collected studies")
     modes.add_argument("--grouped", action="store_true", help="replay both retained grouped studies")
     modes.add_argument("--replicas", action="store_true", help="check four grouped studies and links")
@@ -422,6 +460,11 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.study and not args.replicas:
         parser.error("--study requires --replicas")
+    if args.relink:
+        if args.tools or args.lean_bin or args.sail or args.output:
+            parser.error("--relink takes only --evidence")
+        print(json.dumps(relink(args.evidence),indent=2))
+        raise SystemExit
     if args.grouped or args.replicas or args.consistency:
         if args.tools or args.lean_bin or args.sail:
             parser.error("the timing checks need only the archives")

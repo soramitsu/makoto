@@ -1,0 +1,192 @@
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::entry;
+use std::byte_pool::size;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::put_json;
+use std::byte_writer::take;
+use std::byte_writer::finish;
+use std::json::count;
+use std::json::item;
+use std::json::is_value;
+use std::json_array::subarray;
+use std::json_object::Index;
+use std::json_object::get;
+use std::json_value::same;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+
+struct Uses {
+    rows: Writer,
+    count: usize,
+}
+
+fn usage(out: &mut Uses, doc: &[u8], decoder: usize, call: usize, slot: usize, name: usize)
+    -> Option<()> uses alloc
+{
+    if out.count >= 1154 { return None; }
+    if out.count > 0 { put(&mut out.rows,b","); }
+    out.count += 1;
+    put(&mut out.rows,b"[");
+    put_json(&mut out.rows,&doc,decoder)?;
+    put(&mut out.rows,b",");
+    put_json(&mut out.rows,&doc,call)?;
+    put(&mut out.rows,b",");
+    put_json(&mut out.rows,&doc,slot)?;
+    put(&mut out.rows,b",");
+    put_json(&mut out.rows,&doc,name)?;
+    put(&mut out.rows,b"]");
+    Some(())
+}
+
+fn walk(out: &mut Uses, doc: &[u8], limits: &Index, pos: usize, expr: usize, depth: usize)
+    -> Option<()> uses alloc decreases depth
+{
+    if depth == 0 || expr >= doc.len() { return None; }
+    let cells = array_offsets(&doc,expr)?;
+    if cells.len() == 0 { return None; }
+    if is_value(&doc,cells[0],b"\"pick\"") {
+        if cells.len() <= 2 { return None; }
+        let decoder = item(&doc,pos,0);
+        let mut pair = writer();
+        put(&mut pair,b"[");
+        put_json(&mut pair,&doc,decoder)?;
+        put(&mut pair,b",");
+        put_json(&mut pair,&doc,cells[1])?;
+        put(&mut pair,b"]");
+        let key = finish(pair)?;
+        let local = get(&limits,&key)?;
+        if unsigned(&doc,item(&doc,local,3))? != (cells.len()-2) as u64 { return None; }
+        usage(&mut out,&doc,decoder,item(&doc,pos,1),item(&doc,pos,2),cells[1])?;
+    }
+    for i in 1usize..cells.len() {
+        if i >= cells.len() || cells[i] >= doc.len() { return None; }
+        if doc[cells[i]] == 91 {
+            walk(&mut out,&doc,&limits,pos,cells[i],depth-1)?;
+        }
+    }
+    Some(())
+}
+
+fn expected(doc: &[u8], limits: &Index) -> Option<Vec<u8>> uses alloc {
+    let instances = array_offsets(&doc,item(&doc,0,0))?;
+    let forms = array_offsets(&doc,item(&doc,0,1))?;
+    let mut out = Uses {rows:writer(),count:0};
+    put(&mut out.rows,b"[");
+    for i in 0usize..instances.len() {
+        if i >= instances.len() { return None; }
+        let row = instances[i];
+        let id = unsigned(&doc,item(&doc,row,3))? as usize;
+        if id >= forms.len() { return None; }
+        walk(&mut out,&doc,&limits,row,item(&doc,forms[id],0),128)?;
+    }
+    if out.count != 1154 { return None; }
+    put(&mut out.rows,b"]");
+    take(&mut out.rows)
+}
+
+fn consumers(doc: &[u8], limits: &Index, terms: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let prefixes = array_offsets(&doc,item(&doc,0,3))?;
+    if prefixes.len() != 576 { return None; }
+    let mut out = Uses {rows:writer(),count:0};
+    let mut early = writer();
+    put(&mut early,b"[");
+    let mut n = 0usize;
+    put(&mut out.rows,b"[");
+    for i in 0usize..prefixes.len() {
+        if i >= prefixes.len() { return None; }
+        let row = prefixes[i];
+        if count(&doc,row)? != 7 { return None; }
+        let pair = subarray(&doc,row,0,2)?;
+        let local = get(&limits,&pair)?;
+        if count(&doc,local)? != 4 || !same(&doc,item(&doc,local,2),item(&doc,row,2)) { return None; }
+        let width = unsigned(&doc,item(&doc,row,4))?;
+        let prefix = unsigned(&doc,item(&doc,row,3))?;
+        if prefix == 0 || prefix > width || unsigned(&doc,item(&doc,local,3))? != width { return None; }
+        let name = item(&doc,row,1);
+        if prefix < width {
+            if !is_value(&doc,name,b"\"wback\"") || prefix != 1 || width != 2 || n >= 68 { return None; }
+            if n > 0 { put(&mut early,b","); }
+            n += 1;
+            let key = subarray(&doc,row,0,3)?;
+            put(&mut early,&key);
+        }
+        unsigned(&doc,item(&doc,row,5))?;
+        let sites = array_offsets(&doc,item(&doc,row,6))?;
+        if sites.len() == 0 { return None; }
+        for j in 0usize..sites.len() {
+            if j >= sites.len() { return None; }
+            let site = sites[j];
+            if count(&doc,site)? != 4 { return None; }
+            unsigned(&doc,item(&doc,site,2))?;
+            let path = item(&doc,site,3);
+            if count(&doc,path)? == 0 || (prefix < width && !is_value(&doc,path,b"[\"tagchecked\"]")) {
+                return None;
+            }
+            usage(&mut out,&doc,item(&doc,row,0),item(&doc,site,0),item(&doc,site,1),name)?;
+        }
+    }
+    if n != 68 || out.count != 1154 { return None; }
+    put(&mut out.rows,b"]");
+    let observed = take(&mut out.rows)?;
+    if !std::json_array::same_multiset(&observed,&terms)? { return None; }
+    put(&mut early,b"]");
+    finish(early)
+}
+
+pub fn validate(doc: &[u8]) -> Option<Vec<u8>> {
+    if doc.len() == 0 || count(&doc,0)? != 5 { return None; }
+    let limits = std::json_array::index_by_prefix(&doc,item(&doc,0,2),2)?;
+    let prefixes = std::json_array::index_by_prefix(&doc,item(&doc,0,3),3)?;
+    let distinct = std::json_array::index_by_prefix(&doc,item(&doc,0,4),2)?;
+    if limits.keys.len() != 576 || prefixes.keys.len() != 576 || distinct.keys.len() != 576 { return None; }
+    let terms = expected(&doc,&limits)?;
+    let early = consumers(&doc,&limits,&terms)?;
+    let mut names = pool();
+    let mut out = writer();
+    put(&mut out,b"[[");
+    let locals = array_offsets(&doc,item(&doc,0,4))?;
+    for i in 0usize..locals.len() {
+        if i >= locals.len() { return None; }
+        let row = locals[i];
+        if count(&doc,row)? != 6 { return None; }
+        let key = subarray(&doc,row,0,3)?;
+        let source = get(&prefixes,&key)?;
+        if !same(&doc,item(&doc,source,3),item(&doc,row,4)) { return None; }
+        let helpers = item(&doc,row,5);
+        if !is_value(&doc,helpers,b"[]") && !is_value(&doc,helpers,b"[\"ConditionPassed\"]") { return None; }
+        let width = unsigned(&doc,item(&doc,source,4))?;
+        if width == 0 { return None; }
+        let mut location = writer();
+        put(&mut location,b"[");
+        put_json(&mut location,&doc,item(&doc,row,1))?;
+        put(&mut location,b",");
+        number(&mut location,width-1);
+        put(&mut location,b",");
+        number(&mut location,unsigned(&doc,item(&doc,row,3))?);
+        put(&mut location,b"]");
+        let site = finish(location)?;
+        let id = intern(&mut names,&site)?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        put_json(&mut out,&doc,item(&doc,row,0))?;
+        put(&mut out,b",");
+        put_json(&mut out,&doc,item(&doc,row,1))?;
+        put(&mut out,b",\"p");
+        number(&mut out,id as u64);
+        put(&mut out,b"\"]");
+    }
+    put(&mut out,b"],[");
+    for i in 0usize..size(&names) {
+        if i > 0 { put(&mut out,b","); }
+        let site = entry(&names,i)?;
+        put(&mut out,&site);
+    }
+    put(&mut out,b"],");
+    put(&mut out,&early);
+    put(&mut out,b"]\n");
+    finish(out)
+}

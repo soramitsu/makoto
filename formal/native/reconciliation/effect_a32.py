@@ -10,7 +10,8 @@ import effect_a32_helpers as helpers
 import terminal_boot as runtime
 import inner_effects
 import operand_proofs as proof
-from open_operands import abi,base,check,dims,read
+import execution_dimensions as dims
+from execution_dimensions import abi, parent as base, check, read
 
 REPORT = "956266d303dc6b17fd701b8f08dd22a2e1e6e62480f3d1a48db40db02e3d3b5c"
 digest = proof.digest

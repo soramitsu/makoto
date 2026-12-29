@@ -313,3 +313,60 @@ refuse collect acquire plan sources previous changed built machine
 ln -s Prior.olean built/Alias.olean
 refuse inventory acquire built
 echo 'Matched 165 theorem edits and checked report and diagnostic controls.'
+
+# Exercise the complete plans with small source and object stand-ins.
+# The digest includes both the raw multiline log and the normalized
+# dependency reports produced by the original five audit drivers.
+table=$here/derivations.json
+dir=derivations
+mkdir "$dir"
+derive() {
+    key=$1
+    jq -c --arg key "$key" '.[$key] | map_values("fixture")' "$table" > source.json
+    jq -r --arg key "$key" '.[$key] | to_entries[] | [.key, .value[]] | @tsv' "$table" |
+    while read -r module namespace terms; do
+        printf fixture >"$dir/$module.lean"
+        printf object >"$dir/$module.olean"
+        : >"$dir/$module.log"
+        for term in $terms; do
+            printf "'NiuePay.%s.%s' depends on axioms: [propext,\n Classical.choice,\n Quot.sound]\n" \
+                "$namespace" "$term" >>"$dir/$module.log"
+        done
+    done
+    "$checker" derive "$key" "$table" source.json request.json "$dir" > "$dir/$2.json"
+    matches "$dir/$2.json" "$3"
+}
+echo '{"lean":"Lean (version 4.30.0, fixture)","projection":{"core":"cfg"}}' >request.json
+derive delta report e66ae6d8727d87374706c97843867bf773da1ef458648a0454bbe16358f16f77
+jq '.lean="wrong"' request.json >edited
+refuse derive delta "$table" source.json edited "$dir"
+
+jq -c --slurpfile table "$table" '{lean, prior:., machine:{body_sha256:$table[0].body,plan:{closure:{calls:[1,2]}}}}' \
+    "$dir/report.json" >request.json
+derive deferred deferred-report c0629866120629b6e301e5199747d21f7e039f1c44be8d087e438c5eb7aa00d7
+jq 'del(.prior.modules.DeltaChecked)' request.json >edited
+refuse derive deferred "$table" source.json edited "$dir"
+
+jq -c '{lean, prior:., caller:{image:.machine.plan.closure}}' "$dir/deferred-report.json" >request.json
+derive caller caller-report 0cd8696f8b24bef77c2384000ae1bf3f9a462c5face90b85c6ce2133c29ad4b6
+jq '.caller.image.calls[0]=2' request.json >edited
+refuse derive caller "$table" source.json edited "$dir"
+grep -q 'bound caller' err
+
+jq -c '{lean, prior:.}' "$dir/report.json" >request.json
+derive induction adaptive-induction 815a762136a5792bebaba959c931f9fa75a733854127571879d5478f2c4f10fe
+jq -e '.total_modules == 17 and .total_reports == 88' "$dir/adaptive-induction.json" >/dev/null
+jq '.lean="other"' request.json >edited
+refuse derive induction "$table" source.json edited "$dir"
+printf changed >>"$dir/AdaptiveInduction.lean"
+refuse derive induction "$table" source.json request.json "$dir"
+grep -q 'source differs' err
+printf fixture >"$dir/AdaptiveInduction.lean"
+printf unexpected >>"$dir/AdaptiveInduction.log"
+refuse derive induction "$table" source.json request.json "$dir"
+grep -q 'unexpected dependencies' err
+
+jq -c '{lean, prior:., releases:{trial:1}}' "$dir/adaptive-induction.json" >request.json
+derive batch adaptive-batch 1fd2b0b28b567131b893d7af411d8449ab2b3d3985ce9f3f582385ab16b1ab82
+jq -e '.total_modules == 21 and .total_reports == 110' "$dir/adaptive-batch.json" >/dev/null
+echo 'Matched five derivations with 68 modules and 288 dependency reports.'

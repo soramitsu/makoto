@@ -95,3 +95,103 @@ for edit in 's/0,268/0,269/' 's/0,268/2,268/' 's/2,264/2,256/' \
     fi
 done
 echo 'inventory identity, dependency and machine graph checks passed'
+
+# The same checked rows feed the linked coverage report. The Core order
+# is c, b, a, with an intrinsic in slot 1 and one native helper.
+image=$(shasum -a 256 code | cut -d ' ' -f1)
+cat > details <<JSON
+{"source":{"source_certificate":"test-ofuda","canonical_core":"test-core"},
+ "flags":[[true,false],[false,false],[true,true],[false,true]],
+ "flow":{"image_sha256":"$image","counts":{"edges":2},
+         "routines":[{"reachable":4,"max_internal_stack_bytes":16,"max_nested_internal_calls":2},
+                     {"reachable":2,"max_internal_stack_bytes":32,"max_nested_internal_calls":1}]},
+ "blocks":{"ranges":[1,2]},"benchmark":null}
+JSON
+"$checker" coverage linked.json code details > all
+jq -e --arg digest "$digest" --arg image "$image" '
+    .states == {"checked on stated domain":3} and
+    .whole_package_functional_refinement == false and
+    (.open_properties | length) == 2 and .benchmark_machine_proofs == null and
+    .image_sha256 == $image and .source_certificate == "test-ofuda" and .core == "test-core" and
+    .crc64_instruction_ranges == {"ranges":[1,2]} and
+    .control_and_stack == {routines:2, reachable_words:6, counts:{edges:2},
+                           max_internal_stack_bytes:32, max_nested_internal_calls:2} and
+    (.core_entries|map(.id)) == [0,2,3] and
+    (.core_entries|map(.address)) == [268,264,256] and
+    (.core_entries|map(.test)) == [false,true,true] and
+    (.core_entries|map(.public)) == [true,true,false] and
+    .core_entries[2].machine_sha256 == $digest and
+    .core_entries[2].normal_return[0].requires_entries == ["m::b","m::c"] and
+    all(.core_entries[]; .unchecked_linked_core_callees==[])' all >/dev/null
+jq '.groups=[[],[],[]]' linked.json > empty
+"$checker" coverage empty code details > none
+jq -e '.states == {open:3} and all(.core_entries[]; .normal_return==null and
+       .unchecked_linked_core_callees==.linked_core_callees)' none >/dev/null
+jq '.groups=[[{"name":"m::a"}],[],[]]' linked.json > one
+"$checker" coverage one code details > subset
+jq -e '.states == {open:2,"checked on stated domain":1} and
+       .core_entries[2].unchecked_linked_core_callees == ["m::b"]' subset >/dev/null
+for edit in '.flow.image_sha256="wrong"' '.flow.routines=[]' 'del(.flow.routines[1].reachable)' \
+    '.flow.routines[0].reachable=-1' '.flags[1][0]=1' '.flags+=[[true,false]]' \
+    'del(.flags[3])' 'del(.source.canonical_core)' 'del(.blocks)'; do
+    jq "$edit" details > changed
+    if "$checker" coverage linked.json code changed >partial 2>error || [ -s partial ]; then
+        echo "invalid coverage accepted for $edit" >&2
+        exit 1
+    fi
+done
+echo 'Checked full, partial and open entry coverage and rejected changed report inputs.'
+
+# Add two more helper ranges to the same call graph. The label of the
+# formatter proof matters even if a different group proves the entry.
+cp code image
+printf '\300\003\137\326\300\003\137\326' >> image
+printf 'test artifact\n' > artifact
+digest_of() { shasum -a 256 "$1" | cut -d ' ' -f1; }
+core=$(digest_of artifact)
+canonical=$( { printf 'makoto.core.v1\000'; cat artifact; } | shasum -a 256 | cut -d ' ' -f1)
+pin=$(digest_of image)
+jq '.functions += [[272,112,4],[276,116,4]] |
+    .fns[3] = {"module":"literal","name":"format"} |
+    .groups = [[{"name":"literal::format","cache_helper_total":true,"cache_helper":{"symbol":"cache"}},
+                {"name":"m::b"},{"name":"m::c"}],[],[]] |
+    .labels[0] = "literal-io"' linked.json > packet
+jq --arg core "$core" --arg canonical "sha256:$canonical" --arg image "$pin" '
+    .flow.image_sha256=$image |
+    .source={source_certificate:("sha256:"+$image), canonical_core:$canonical} |
+    .adapter={symbol:"entry"} | .blocks.symbol="crc" |
+    .portable={image_sha256:$image, core_sha256:$core, source_certificate:.source.source_certificate} |
+    .faults={core:$canonical, image_sha256:$image, source_certificate:.source.source_certificate,
+             blocks:[1],nested:{blocks:[2]}} |
+    .symbols=[[276,"entry"],[256,"concrete"],[260,"cache"],[272,"crc"]] |
+    .fn_names=["c","intrinsic","b","format"] | .obligations={count:3}' details > receipt
+"$checker" suite packet image receipt artifact > suite
+jq -e '.all_core_entries_checked and (.whole_package_functional_refinement|not)
+    and .unreachable_intrinsics==["intrinsic"] and .entry_adapter.symbol=="entry"
+    and .source_obligations=={count:3} and .saniwa_native_a2.source_certificate==.source_certificate
+    and (.fault_diagnostics|has("blocks")|not) and .fault_diagnostics.nested.blocks==[2]
+    and (.compiler_generated_routines|map(.address))==[260,272,276]
+    and (.compiler_generated_routines|map(.symbol))==["cache","crc","entry"]' suite >/dev/null
+jq 'del(.groups[0][2])' packet > partial_proofs
+"$checker" suite partial_proofs image receipt artifact > partial_suite
+jq -e '(.all_core_entries_checked|not) and .states.open==1' partial_suite >/dev/null
+bad_suite() {
+    if "$checker" suite "$1" image "$2" "$3" >output 2>error || [ -s output ]; then
+        echo "accepted changed suite inputs $4" >&2
+        exit 1
+    fi
+}
+for edit in '.portable.image_sha256="z"' '.portable.core_sha256="z"' '.portable.source_certificate="z"' \
+            '.faults.image_sha256="z"' '.faults.core="z"' '.faults.source_certificate="z"' \
+            '.adapter.symbol="missing"' '.blocks.symbol="cache"' '.symbols += [[272,"other"]]' \
+            'del(.symbols[0])' 'del(.fn_names[0])' 'del(.obligations)'; do
+    jq "$edit" receipt > changed
+    bad_suite packet changed artifact "$edit"
+done
+for edit in '.groups[0][0].cache_helper_total=false' '.groups[0][0].cache_helper.symbol="wrong"' \
+            '.labels[0]="other"'; do
+    jq "$edit" packet > changed
+    bad_suite changed receipt artifact "$edit"
+done
+bad_suite packet receipt image 'changed artifact'
+echo 'Checked compiler helpers, A2 and diagnostic identities and rejected changed evidence.'

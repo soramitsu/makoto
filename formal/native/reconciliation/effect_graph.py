@@ -7,7 +7,8 @@ import sys
 
 from dispatch_audit import DecoderSignatures
 import operand_proofs as proof
-from open_operands import abi, check, dims, read
+import execution_dimensions as dims
+from execution_dimensions import abi, check, read
 
 encode = DecoderSignatures.encode
 REPORT = "40cd78e10f0ab03c3768a409df5501ba06f633701a408e3940c8f0fba0800316"
@@ -31,7 +32,7 @@ range vector Elem_set Elem_read Bit Zeros FPZero __UNKNOWN_bits
 """.split())
 
 
-def inputs(a):
+def sources(a):
     _, doc = dims.pinned(a.arm/"compiler/execution-formals",abi.REPORT)
     sigs = json.loads(doc["signatures.json"])
     prior, labels = dims.pinned(a.inner/"join",proof.JOIN_REPORT)
@@ -43,6 +44,11 @@ def inputs(a):
     pins = abi.source.pin.arm(tree,"new")[0]["inputs"]
     files = {k:read(tree/k,12<<20,p).decode() for k,p in pins}
     decls,_ = abi.source_syntax(files)
+    return sigs,sites,labels,decls
+
+
+def inputs(a):
+    sigs,sites,_,decls = sources(a)
     model = read(a.arm/"compiler/fixed/arm-v9.4-a/c/armv9.c",512<<20,abi.dec.MODEL)
     spans = abi.census.index(model)
     return sigs, sites, {k:decls[k].body for k in sigs}, {k:model[spans[k]].decode() for k in sigs}
@@ -262,9 +268,110 @@ def run_values():
     proof.seal(a,VALUE_REPORT,files,tables,report,VALUE_IMPORTS,VALUE_FALSE)
 
 
+WORD_CHECKS = proof.HERE/"word_checks"
+WORD_PROOFS = json.loads((WORD_CHECKS/"proofs.json").read_bytes())
+RUNTIME_REPORT = WORD_PROOFS["runtime"]["report"]
+
+
+def size_choices(a):
+    tree = a.packet/"inputs/new/arm-v9.4-a"
+    pins = dict(abi.source.pin.arm(tree,"new")[0]["inputs"])
+    stubs = read(tree/"src/stubs.sail",12<<20,pins["src/stubs.sail"]).decode()
+    model = read(a.arm/"compiler/fixed/arm-v9.4-a/c/armv9.c",512<<20,abi.dec.MODEL)
+    spans = abi.census.index(model)
+    return [stubs,{k:model[spans[k]].decode() for k in ("zCPYSizzeChoice","zSETSizzeChoice")}]
+
+
+def run_words(mode):
+    """Supply pinned source and syntax to the native word checks and replay their proof."""
+    plan = WORD_PROOFS[mode]
+    runtime = mode == "runtime"
+    paths = ["packet","arm","inner","values"] + ([] if runtime else ["runtime"])
+    a = proof.options("Check fixed-width "+mode+" evidence.",paths)
+    _,val = dims.pinned(a.values,VALUE_REPORT)
+    if not runtime:
+        _,run = dims.pinned(a.runtime,RUNTIME_REPORT)
+    sigs,_,texts,bodies = inputs(a)
+    targets = json.loads(val["targets.json"])
+    rows = [[k,sigs[k],texts[k],bodies[k]] for k in sorted(targets)]
+    if runtime:
+        widths = json.loads(val["widths.json"])
+        packet = [sorted(widths.items()),json.loads(val["actions.json"]),rows]
+        extra = [proof.serialized(size_choices(a))]
+    else:
+        for row in rows:
+            row.extend([body(row[3],True),targets[row[0]]])
+        packet,extra = rows,[]
+    template = WORD_CHECKS/(mode.capitalize()+".lean.in")
+    raw = proof.run_checker("reconciliation/word_checks",[mode+"-report"],
+                            [proof.serialized(packet),template.read_bytes(),*extra])
+    header,source = raw.decode().split("\n",1)
+    facts,tables = json.loads(header)
+    files = dict(EffectProgram=val["EffectProgram.lean"].decode())
+    if runtime:
+        files.update(EffectRuntime=(proof.HERE/"EffectRuntime.lean").read_text(),
+                     EffectRuntimeRows=source)
+        report = dict(model=abi.dec.MODEL,values=VALUE_REPORT,**facts)
+        print(report,flush=True)
+    else:
+        files.update(EffectRuntime=run["EffectRuntime.lean"].decode(),EffectWidthRows=source)
+        report = dict(values=VALUE_REPORT,runtime=RUNTIME_REPORT,**facts)
+        print(report["targets"],report["conversions"],"fixed-width sites",flush=True)
+    proof.seal(a,plan["report"],files,tables,report,plan["imports"],plan["negative"])
+
+
+JOINT_REPORT = "61f3927dbf9a2d17caf7ef0df65e390cd7f748b5f8d2a7908a0a52aefcf4f066"
+JOINT = "reconciliation/joint_projection"
+
+
+def joint_projection(a):
+    """Supply independently regenerated syntax and effect observations to Makoto."""
+    import integrated_build as build
+    import integrated_policy as policy
+    import inner_effects as count
+    sigs,calls,labels,decls = sources(a)
+    text = {k:decls[k].body for k in sigs}
+    model,_,_ = build.inputs(a.packet,a.arm)
+    revised,_ = policy.apply(model,policy.select(policy.source(a.packet)[0]))
+    raw = proof.run_checker(JOINT,["catalog"],[labels["headers.json"],labels["labels.json"],
+        proof.serialized(text),build.original(a.arm),model,revised],trailing=[policy.MODEL])
+    definitions,partition = raw.split(b"\n",1)
+    definitions += b"\n"
+    bodies,prior,keys = json.loads(partition)
+    del raw,partition,model,revised
+    print("Identical C definitions",len(json.loads(definitions)),flush=True)
+    left,right,ops,writes,omitted = parse(sigs,text,bodies)
+    rows,index,folds,checked = evidence(sigs,left,right,ops,writes)
+    earlier = [count.target(k,decls[k],bodies[k],sigs[k]) for k in prior]
+    pairs,_,_,_,_,matched = compare_values(sigs,keys,ops,writes,left,right,rows,index,calls)
+    module,symbols,actions,n,terms = programs(pairs)
+    _,graph = dims.pinned(a.effects/"graph",REPORT)
+    _,old = dims.pinned(a.inner/"effects",count.REPORT)
+    _,values = dims.pinned(a.effects/"values",VALUE_REPORT)
+    parents = dict(build=build.REPORT,policy=policy.REPORT,signatures=abi.REPORT,
+                   labels=proof.JOIN_REPORT,graph=REPORT,values=VALUE_REPORT,counts=count.REPORT)
+    report = proof.run_checker(JOINT,["report"],[
+        proof.serialized(parents),definitions,labels["labels.json"],
+        proof.serialized([rows,index,folds,checked,omitted,sorted(writes),earlier]),
+        proof.serialized(pairs),proof.serialized([symbols,actions,matched,n,terms]),module.encode(),
+        *(graph[k+".json"] for k in ("graphs","targets","reductions","pending","omitted","writes")),
+        old["rows.json"],graph["sites.json"],
+        *(values[k+".json"] for k in ("targets","symbols","actions","indices")),
+        values["EffectValueRows.lean"]])
+    return {"report.json":report,"definitions.json":definitions}
+
+
 if __name__=="__main__":
     if sys.argv[1:2]==["--run-values"]:
         del sys.argv[1]
         run_values()
+    elif sys.argv[1:2]==["--joint"]:
+        del sys.argv[1]
+        a = proof.options("Compare execution projections across both builds.",["packet","arm","effects","inner"])
+        data = joint_projection(a)
+        print("Matched execution projections",proof.digest(data["report.json"]))
+        proof.publish(a,JOINT_REPORT,data)
+    elif sys.argv[1:2] in (["--run-runtime"],["--run-widths"]):
+        run_words(sys.argv.pop(1)[6:])
     else:
         main()

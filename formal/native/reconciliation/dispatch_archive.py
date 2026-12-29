@@ -8,7 +8,9 @@ from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
 import compiler_execution as compiler
-import regenerate_sail as gen
+import dispatch_audit
+import sail_preflight as gen
+from path_evidence import digest
 import nofold_helpers
 import top_correction
 import regenerated_archive as base
@@ -18,7 +20,7 @@ import thumb_reset
 
 HERE = Path(__file__).resolve().parent
 S1 = HERE.parents[1]/"lean/audit/S1"
-check, read = gen.pin.check, gen.pin.read
+check, read = gen.check, gen.read
 SAIL = "762d64d21860df94961850fda0515c41a1e7704bb0f27509974b1bda4d5f01b7"
 RETAIL = "e8c7e9551496f833c9121cdc7a0d30ef3a5d5ac1016d29338392240a8414c7a7"
 CONTINUOUS = "771ef90c7629a6b54a26033dba8d4ce6f1bb594495ab6cbbabd3a080c065e7e6"
@@ -77,20 +79,100 @@ def wrappers(root, work):
     check(output.read_bytes()==(root/"comparison.json").read_bytes(),"changed wrapper comparison")
 
 
+CONDITION = "17725f185e75c6b107f038fbf706765039c3c93b6001756fcef12098bd8f5e37"
+
+
+def record(mode, archive, *inputs, extra=()):
+    dispatch_audit.invoke("wrapper_records", [mode, archive, *extra], *inputs)
+
+
+def depth_readers(archive, local, mode):
+    dispatch_audit.invoke("wrapper_depth", [mode, local/"top_depth.json", archive, local])
+
+
+def reader_files(mode, archive, files, *inputs):
+    record(mode, archive, files, *inputs, extra=(HERE, HERE/"wrapper_records/readers.json"))
+
+
+def condition(packet, archive):
+    """Regenerate the statement trees, predicate tables and 224 reset claims."""
+    import thumb_condition as audit
+    saved = read(archive/"report.json", 4 << 20, CONDITION)
+    record("flat", archive, saved)
+    depth_readers(archive, HERE, "control-archive")
+    reader_files("readers", archive, json.loads(saved)["files"], audit.SCRIPTS)
+    arm = packet/"inputs/new/arm-v9.4-a/src"
+    sources = {name: audit.ARM_INPUTS[name] for name in ("fetch.sail", "v8_base.sail", "instrs32.sail")}
+    fetch, base, instr = (audit.checked(arm/name, pin).decode() for name, pin in sources.items())
+    model = audit.checked(packet/"toolchain/arm-v9.4-a/armv9.c", audit.MODEL)
+    c = {name: model[span].decode() for symbol, span in audit.c_index(model).items()
+         if (name := symbol[1:]) in audit.gate.C_NAMES}
+    abi = audit.abi(model)
+    del model
+    setup, links = audit.gate.setup(fetch, c)
+    tables = audit.gate.values(fetch, base, instr, c)
+    fields = audit.gate.dispatch(instr, c["__DecodeT16"])
+    rows = audit.checked(archive/"observations.txt", audit.OBSERVED)
+    record("condition", archive, saved, dict(
+        abi=abi, c=c, setup=setup, observed=audit.certificate(tables, rows), claims=audit.THEOREMS,
+        native=dict(model=audit.MODEL, runtime=audit.NEW_RUNTIME),
+        mutations=audit.controls(fetch, base, instr, c, setup),
+        bindings=dict(sources=sources, fetch_links=links, dispatch=fields, tables=tables)))
+    print("Regenerated 224 reset claims and the two condition tables from the pinned inputs.")
+
+
+def variant(packet, archive, model):
+    """Re-run the independent wrapper readers, without executing any archived code."""
+    import top_variant as v
+    saved = read(archive/"report.json", 4 << 20, dispatch_audit.VARIANT)
+    record("tree", archive, saved)
+    code = v.checked(model, v.FIXED)
+    index = v.original.c_index(code)
+    arm = packet/"inputs/new/arm-v9.4-a"
+    with TemporaryDirectory(prefix="top-variant-") as name:
+        root = Path(name)
+        v.prepare(archive, root)
+        depth_readers(archive, root, "variant-archive")
+        record("prepared", archive, extra=(root,))
+        runtime = root/"lib"
+        gen.stage_library(packet/"inputs/releases/sail-0.19.tbz", runtime)
+        for file, pin in v.top_native.NEW_RUNTIME.items():
+            v.checked(runtime/file, pin)
+        s, helpers, prelude = v.source_inputs(arm, runtime)
+        c, more, signatures = v.c_inputs(code, index, prelude)
+        arithmetic, trees, stats = v.recover(s, c, more)
+        base = v.checked(arm/"src/v8_base.sail", v.original.SOURCES["v8_base.sail"]).decode()
+        tags = v.top_classes.declarations(base, code, code[index["zUnreachable"]].decode())
+        classes = v.top_classes.recover(helpers, more, tags)
+        storage = v.scratch(code, c, more)
+        edits, bad = v.controls(c, more, arithmetic, trees, classes, tags)
+        instrumented = root/"top_model.c"
+        patches = v.top_native.render(code, index, signatures, instrumented, repaired=True)
+        patches["header"] = v.replace_one((v.HERE/"top_probe.h").read_text(), r"int main\(void\)",
+                                          "static int wrapper_probe(void)") + '\n#include "top_variant_probe.h"\n'
+        native = dict(runtime=v.top_native.NEW_RUNTIME, instrumented=gen.file_sha(instrumented))
+    probe, events = v.top_native.witnesses(v.checked(archive/"native.txt", v.TRACE).decode(), repaired=True)
+    probe = probe.replace("import TopDepth", "import TopVariant").replace("inspect corrected ", "inspect patched ")
+    bad["BadPayload"] = v.top_native.wrong_payload(probe)
+    witness, cases = v.witnesses(v.checked(archive/"live.txt", v.WIDTH_TRACE).decode())
+    record("variant", archive, saved, dict(
+        provenance=dict(model=v.FIXED, compiler_patch=v.PATCH, definitions_indexed=len(index)),
+        sail=s | helpers, c={"z"+name: body for name, body in c.items()} | more,
+        bindings=dict(statistics=stats, signatures=signatures, scratch=storage, predicates=v.PREDICATES),
+        arithmetic=arithmetic, trees=trees, classes=dict(tags=tags, classifiers=classes), edits=edits,
+        emission=v.render(arithmetic, trees["sail"], trees["c"], classes), native=native, patches=patches,
+        probe=probe, live=witness, modules=bad, negative=list(bad), claims=v.CLAIMS + events + cases))
+    print("Reconstructed both wrapper trees, width and class helpers, native instrumentation and claims.")
+
+
 def resets(packet, root):
-    from thumb_condition_archive import depth_readers, reset_readers
     collection=root/"collection"
     audit=root/"audit"
     artifact(collection,COLLECTION,"collection.json")
     report=artifact(audit,OBSERVED)
     check(report["collection"]==COLLECTION and report["trace"]==thumb.TRACE_PINS,"reset inputs")
     depth_readers(audit, HERE, "control-archive")
-    historical = reset_readers(audit, report["files"], full=True)
-    for name in report["files"]:
-        if name == "top_control.py" or name in historical:
-            continue
-        if name.endswith((".py",".c")) or name=="ThumbWidth.lean":
-            check((HERE/name).read_bytes()==(audit/name).read_bytes(),"changed reader "+name)
+    reader_files("audit", audit, report["files"])
     raw=thumb.checked(packet/"toolchain/arm-v9.4-a/armv9.c",thumb.MODEL)
     models,first,second,sites=thumb.versions(raw)
     check((collection/"wrapper.patch").read_text()==first and (collection/"width.patch").read_text()==second
@@ -130,7 +212,7 @@ COMPILERS = {
 def compiler_digest(folder):
     pins = {p.relative_to(folder).as_posix():gen.file_sha(p)
             for p in folder.rglob("*") if p.is_file()}
-    return gen.digest(json.dumps(pins,sort_keys=True).encode())
+    return digest(json.dumps(pins,sort_keys=True).encode())
 
 
 def select(packet, root, code, profile):
@@ -148,7 +230,7 @@ def qualify(packet, root, profile):
     data=read(f/"observations.json",1<<20,thumb_reset.TRACE_PINS["extended"])
     traces=json.loads(data)
     check(json.loads((f/"report.json").read_bytes())==
-          dict(source=sha,object=build["object_sha256"],trace=gen.digest(data),profiles=["extended"],
+          dict(source=sha,object=build["object_sha256"],trace=digest(data),profiles=["extended"],
                trials=len(traces),fields=len(thumb_reset.FIELDS),steps=sum(len(r)-1 for r in traces.values())),
           "unexpected reset results")
     raw=code.read_bytes()
@@ -165,7 +247,7 @@ def qualify(packet, root, profile):
           handlers["predicates"]==288 and handlers["transfers"]==2560,
           "different static storage or memory checks")
     print("Matched",profile,"emission, proofs and boot cases.",flush=True)
-    run(HERE/"thumb_matrix.py","--packet",packet,"--condition",root/"thumb/condition",
+    run(HERE/"terminal_boot.py","--matrix","--packet",packet,"--condition",root/"thumb/condition",
         "--profile",profile,"--archive",folder)
 
 
@@ -219,8 +301,20 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("packet",type=Path)
     p.add_argument("--recordings",type=Path)
+    one = p.add_mutually_exclusive_group()
+    one.add_argument("--condition", type=Path, help="regenerate a recorded T16 condition archive")
+    one.add_argument("--variant", type=Path, help="regenerate a recorded wrapper variant")
+    p.add_argument("--model", type=Path, help="fixed Arm C model for --variant")
     args=p.parse_args()
+    if bool(args.variant) != bool(args.model):
+        p.error("use --model with --variant")
+    if args.recordings and (args.condition or args.variant):
+        p.error("--recordings requires a full packet")
     root=args.packet.resolve()
+    if args.condition:
+        return condition(root, args.condition)
+    if args.variant:
+        return variant(root, args.variant, args.model)
     base.verify_files(root)
     a=root/"arm64"
     with TemporaryDirectory(prefix="dispatch-audit-") as tmp:
@@ -230,7 +324,7 @@ def main():
         base.generation(old/"toolchain")
         wrappers(a/"wrappers",work)
         resets(old,a/"thumb")
-        run(HERE/"thumb_condition_archive.py","--packet",old,"--archive",a/"thumb/condition")
+        condition(old, a/"thumb/condition")
         security_replay.verify(security_replay.load(a/"security/arm-security"))
         run(HERE/"runtime_reads.sh","--packet",old,"--archive",a/"compiler/reads")
         run(HERE/"dispatch_audit.py",old,"--archive",a/"dispatch")
@@ -243,10 +337,9 @@ def main():
             run(HERE/"recording_identity.sh","--recordings",args.recordings,"--verify",a/"continuous.json")
         for profile in COMPILERS:
             qualify(old,a,profile)
-        run(HERE/"top_variant_archive.py","--packet",old,"--archive",a/"compiler/variant",
-            "--model",a/"compiler/fixed/arm-v9.4-a/c/armv9.c")
+        variant(old, a/"compiler/variant", a/"compiler/fixed/arm-v9.4-a/c/armv9.c")
         c=a/"compiler"
-        run(HERE/"dispatch_pending.py","--packet",old,"--reference",a/"thumb/collection",
+        run(HERE/"dispatch_audit.py","--reset-faults","--packet",old,"--reference",a/"thumb/collection",
             "--model",c/"fixed/arm-v9.4-a/c/armv9.c","--build",c/"fixed/build.json",
             "--archive",c/"pending")
         run(HERE/"dispatch_audit.py","--linked","--dispatch",a/"dispatch","--wrappers",c/"variant",

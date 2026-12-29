@@ -12,7 +12,7 @@ import dispatch_audit
 import execution_replies_masks as masks
 import execution_replies_paths as paths
 import execution_writes as writes
-import scalar_guards
+from operand_proofs import scalar_scan
 
 abi,dims,check,read = writes.abi,writes.dims,writes.check,writes.read
 HERE = Path(__file__).resolve().parent
@@ -64,7 +64,7 @@ def inputs(packet,arm):
     return(negate(1))
 }"""):
         check(fragment in text,"primitive source "+fragment.splitlines()[0])
-    abi.census.correspond(scalar_guards.scan(True).encode(),c["HighestSetBit"].encode())
+    abi.census.correspond(scalar_scan(True).encode(),c["HighestSetBit"].encode())
     return source,c,enums
 
 
@@ -276,11 +276,11 @@ def audit(packet,arm,folder):
     return report,products,files
 
 
-def replay(report,products,files,archive,lean):
+def replay(report,products,files,archive,lean,pin=REPORT):
     result = {k+".json":abi.serialize(x) for k,x in products.items()}
     result.update({k+".lean":v.encode() for k,v in files.items()})
     if archive:
-        logs = json.loads(read(archive/"report.json",1<<20,REPORT))["logs"]
+        logs = json.loads(read(archive/"report.json",1<<20,pin))["logs"]
     else:
         check(lean,"supply --lean-bin for fresh proof replay")
         with TemporaryDirectory() as stage:
@@ -289,6 +289,19 @@ def replay(report,products,files,archive,lean):
                   files={k:sha256(v).hexdigest() for k,v in result.items()})
     result["report.json"] = abi.serialize(report,pretty=True)
     return result
+
+
+def publish(args,result,pin,label):
+    digest = sha256(result["report.json"]).hexdigest()
+    check(digest==pin,"changed proof report "+digest)
+    if args.out:
+        args.out.mkdir(parents=True,exist_ok=False)
+        for name,body in result.items():
+            (args.out/name).write_bytes(body)
+    else:
+        for name,body in result.items():
+            check(read(args.archive/name,16<<20)==body,"changed "+name)
+    print(label,digest)
 
 
 def main():
@@ -301,20 +314,11 @@ def main():
     mode.add_argument("--archive",type=Path)
     args = cli.parse_args()
     meta,products,files = audit(args.packet,args.arm,args.writes)
-    open_positions = {tuple(r[:3]) for r in writes.inventory.read_open(args.arm,args.root)
+    open_positions = {tuple(r[:3]) for r in writes.dims.open_positions(args.arm,args.root)
                       if r[6][0]=="writes"}
     check(set(map(tuple,products["positions"]))<=open_positions,"wrong operand parent")
     result = replay(meta,products,files,args.archive,args.lean_bin)
-    digest = sha256(result["report.json"]).hexdigest()
-    check(digest==REPORT,"changed reply proof "+digest)
-    if args.out:
-        args.out.mkdir(parents=True,exist_ok=False)
-        for name,body in result.items():
-            (args.out/name).write_bytes(body)
-    else:
-        for name,body in result.items():
-            check(read(args.archive/name,16<<20)==body,"changed "+name)
-    print("Verified helper replies at 550 guarded arguments.",digest)
+    publish(args,result,REPORT,"Verified helper replies at 550 guarded arguments.")
 
 
 if __name__=="__main__":

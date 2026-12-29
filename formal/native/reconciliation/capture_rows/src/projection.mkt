@@ -1,0 +1,75 @@
+// Compare the bounded caller's sixteen batches with the independent
+// million-row model. The observer serializes nine little-endian header
+// words before each batch. Hash only the live bytes of its eight columns.
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::bytes::equal;
+use std::json::field;
+use std::little_endian::load64;
+
+fn header(data:&[u8], at:usize, length:usize) -> bool {
+    if at > data.len() || data.len()-at < 72 || load64(&data,at) != length as u64 { return false; }
+    for i in 1usize..9usize {
+        if i >= 9 || load64(&data,at+8*i) != 65535 { return false; }
+    }
+    true
+}
+
+pub fn chunks(observed:&[u8], check:bool) -> Option<Vec<u8>> {
+    if check && observed.len() != 50001152 { return None; }
+    if !check && observed.len() != 0 { return None; }
+    let model = model::replay(4,b"")?;
+    if model.len() <= 50000000 { return None; }
+    let summary = std::json_file::ordered(&model[50000000..model.len()],false)?;
+    let retail = std::json_value::encoded(&summary,field(&summary,0,b"retail"))?;
+    let pretty = std::json_text::indented(&retail,2)?;
+    let record = std::bytes::concat(&pretty,b"\n")?;
+    let hash = std::sha256::hex(&record);
+    if !equal(&hash,b"8b5c0ffa4b9ce53291c07f10d1de4a8802733df2142c984e22e5903e1556fb20") {
+        return None;
+    }
+    let offsets = [0usize,1000000,9000000,17000000,25000000,33000000,41000000,49000000];
+    let mut out = writer();
+    put(&mut out,b"{\"chunks\":[");
+    let mut at = 0usize;
+    for batch in 0usize..16usize {
+        if batch >= 16 { return None; }
+        let lo = batch*65535;
+        let hi = if batch == 15 { 1000000usize } else { lo+65535 };
+        if lo >= hi || hi > 1000000 { return None; }
+        if check {
+            if at > observed.len() || observed.len()-at < 72 || !header(&observed,at,hi-lo) { return None; }
+            at += 72;
+        }
+        let mut block = std::sha256::stream();
+        for col in 0usize..8usize {
+            if col >= 8 || offsets[col] > 49000000 { return None; }
+            let width = if col == 0 || col == 7 { 1usize } else { 8usize };
+            let start = offsets[col]+lo*width;
+            let end = offsets[col]+hi*width;
+            if start >= end || end > 50000000 || end > model.len() { return None; }
+            let added = std::sha256::update(&mut block,&model[start..end]);
+            if !added { return None; }
+            if check {
+                let n = end-start;
+                if at > observed.len() || n > observed.len()-at { return None; }
+                if !equal(&observed[at..at+n],&model[start..end]) { return None; }
+                at += n;
+            }
+        }
+        let digest = std::sha256::finalize(&block)?;
+        if batch != 0 { put(&mut out,b","); }
+        put(&mut out,b"["); number(&mut out,lo as u64);
+        put(&mut out,b","); number(&mut out,hi as u64);
+        put(&mut out,b",\""); put(&mut out,&digest); put(&mut out,b"\"]");
+    }
+    if at != observed.len() { return None; }
+    put(&mut out,b"],\"live_bytes\":"); put_json(&mut out,&retail,field(&retail,0,b"bytes"))?;
+    put(&mut out,b",\"sums\":"); put_json(&mut out,&retail,field(&retail,0,b"sums"))?;
+    put(&mut out,b",\"column_sha256\":"); put_json(&mut out,&retail,field(&retail,0,b"sha256"))?;
+    put(&mut out,b"}");
+    finish(out)
+}

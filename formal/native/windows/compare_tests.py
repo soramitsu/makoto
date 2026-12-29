@@ -14,7 +14,6 @@ import unittest
 from unittest.mock import patch
 
 import compare_targets
-import core_link
 import diagnostic_schedules
 import scheduler
 import receipt
@@ -30,8 +29,13 @@ def digest(label):
 
 
 def sources(kind, entries):
-    files = {f"{m}.lean": refine.module_path(m).read_bytes() for m in compare_targets.STATIC[kind]}
-    files.update({f"{m}.lean": m.encode() for m in compare_targets.generated_modules(kind, entries)})
+    # Keep the original two-part inventories independent of the verifier.
+    fixture = Path(__file__).with_name("report_checks") / "module-names.json"
+    names = json.loads(fixture.read_bytes())[kind]
+    if kind != "entries" and any(row["frames"] != 37 for row in entries.values()):
+        raise ValueError("the module fixture covers 37 frames per schedule")
+    files = {f"{m}.lean": refine.module_path(m).read_bytes() for m in names["static"]}
+    files.update({f"{m}.lean": m.encode() for m in names["generated"]})
     return files
 
 
@@ -252,8 +256,8 @@ class ComparisonTests(unittest.TestCase):
         for kind, entries in (("writes", writes), ("diagnostics", diagnostics)):
             modules = hashes(sources(kind, entries))
             schedules = dict(architecture="x86_64", report_sha256="parent", entries=entries, source_sha256=modules)
-            schedules["release_theorems"] = core_link.release_theorems(kind == "writes")
-            schedules["contract_theorems"] = core_link.contract_theorems(kind == "writes")
+            schedules["release_theorems"] = receipt.core_plan(kind == "writes")["release"]
+            schedules["contract_theorems"] = receipt.core_plan(kind == "writes")["contract"]
             if kind == "writes":
                 schedules["core_theorems"] = {name: name + "_core" for name in entries}
             else:

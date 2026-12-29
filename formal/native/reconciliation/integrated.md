@@ -36,9 +36,11 @@ arm_check() {
 }
 arm_check build --gmp "$gmp" --build "$work/joint" --out "$work/build"
 arm_check policy --gmp "$gmp" --build "$work/selected" --out "$work/policy"
-arm_check trials --gmp "$gmp" --build "$work/joint" --effects "$effects" \
+python3.12 -OBS "$d/integrated_build.py" --trials --packet "$packet" --arm "$arm" \
+  --gmp "$gmp" --build "$work/joint" --effects "$effects" \
   --inner "$inner" --out "$work/trials"
-arm_check policy_trials --gmp "$gmp" --build "$work/selected" --effects "$effects" \
+python3.12 -OBS "$d/integrated_build.py" --policy-trials --packet "$packet" --arm "$arm" \
+  --gmp "$gmp" --build "$work/selected" --effects "$effects" \
   --inner "$inner" --out "$work/policy-trials"
 ```
 
@@ -54,7 +56,8 @@ comparing both stages reproduced the compiled source files.
 
 Each build writes a standalone `armv9` emulator, its input source and the
 complete `armv9.o`. The link checks the object and runtime identities.
-The native suites link their own drivers. The distribution archive contains
+The [joint trial checker](joint_trials/README.md) assembles the probes and
+compares the answers for each linked driver. The distribution archive contains
 evidence and recipes and does not require executing stored programs.
 
 ## What the runtime changes establish
@@ -106,7 +109,7 @@ evidence and recipes and does not require executing stored programs.
 
 ## From decoding to the normalized execution result
 
-[The comparison](integrated_correspondence.py) byte-compares all 3,909
+[The Makoto comparison](joint_projection/src/main.mkt) byte-compares all 3,909
 decoder and 2,573 execution definitions across the original translation
 and both candidates. It repeats the Sail and C graph extraction, the
 64 count-family comparisons and the 2,509 value comparisons, including
@@ -138,9 +141,11 @@ A fixed resolution of undefined choices also does not prove equality of
 all nondeterministic behaviors.
 
 ```sh
-arm_check correspondence --effects "$effects" --inner "$inner" --out "$work/correspondence"
+python3.12 -OBS "$d/effect_graph.py" --joint --packet "$packet" --arm "$arm" \
+  --effects "$effects" --inner "$inner" --out "$work/correspondence"
 arm_check constraints --lean-bin "$leanbin" --out "$work/constraints"
-arm_check lookup --effects "$effects" --lean-bin "$leanbin" --out "$work/lookup"
+python3.12 -OBS "$d/operand_proofs.py" --run-policy --packet "$packet" --arm "$arm" \
+  --effects "$effects" --lean-bin "$leanbin" --out "$work/lookup"
 arm_check proof --effects "$effects" --lean-bin "$leanbin" --out "$work/proof"
 arm_check memory --effects "$effects" --lean-bin "$leanbin" --gmp "$gmp" \
   --build "$work/joint" --policy-build "$work/selected" --out "$work/memory"

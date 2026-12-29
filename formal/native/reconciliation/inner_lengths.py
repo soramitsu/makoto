@@ -12,8 +12,8 @@ import dispatch_audit
 import operand_proofs as proof
 import terminal_boot
 import inner_lengths_paths as paths
-import scalar_guards
-from open_operands import abi,check,dims,read
+import execution_dimensions as dims
+from execution_dimensions import abi, check, read
 
 HERE = Path(__file__).resolve().parent
 REPORT = "698db3ea40e3c5f7032f975ece21859722a5cb9527349e27d78ce7d1de678001"
@@ -44,7 +44,7 @@ def helper(text,model,spans):
     # The length definition immediately follows the ordered wrapper templates.
     length,sme = [terminal_boot.flag("template",inventory,str(i).encode()).decode()
                   for i in (len(wrappers),list(wrappers).index("HaveSME"))]
-    for k,template in zip(code,(length,sme,scalar_guards.scan(False)),strict=True):
+    for k,template in zip(code,(length,sme,proof.scalar_scan(False)),strict=True):
         abi.census.correspond(template.encode(),code[k])
     return {k:sha256(v).hexdigest() for k,v in code.items()}
 

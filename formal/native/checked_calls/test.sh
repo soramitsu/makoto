@@ -82,14 +82,19 @@ for pair in write_string:6 write_option:3 write_array:3 write_wide:3 write_text:
     jq -c '.axes[0]=[2,1,0]' packet > bad
     reject loans bad
 done
+# Change the actual add x1,x20,#1 to #2. This must fail before a call
+# event exists, preserving the reason required by the forward controls.
+jq -c '.write_option|.code[23]+=1024' "$writers" > bad
+reject loans bad
+grep -Fx 'unsafe tagged cursor advance' log >/dev/null
 jq -c '.write_option|.args=[.axes|combinations]' "$writers" > packet
 "$bin" tags packet | jq -e '.[2] and (.[0]|length)==288 and
     ([.[0][][]]|group_by(.)|map([.[0],length]))==[[16852,12],[16920,12]]' >/dev/null
 jq -c '.args|=reverse' packet > bad
 reject tags bad
 jq -c '.finish_field|.args=[.axes|combinations]' "$writers" > packet
-"$bin" control packet > control
-"$bin" rows packet | cmp - control
+"$bin" control packet > observed
+"$bin" rows packet | cmp - observed
 jq -c '.args|=reverse' packet > bad
 reject control bad
 reject collection "$collection" extra

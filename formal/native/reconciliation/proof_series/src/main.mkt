@@ -1,3 +1,4 @@
+mod derivations;
 mod archive;
 mod controls;
 use std::file_args::path_argument;
@@ -650,8 +651,79 @@ fn collect(stage: &[u8], plan: &[u8], src: &[u8], prior: &[u8], files: &[u8], ro
     report(&stage,&data)
 }
 
+// Early typed, machine and adaptive proofs use different report layouts
+// but the same source, object and dependency checks for every module.
+fn file_hash(root: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let path = match std::path::join(&root,&name) {
+        Ok(value) => value,
+        Err(_) => { return None; },
+    };
+    match std::file_snapshot::digest(&path,1073741824) {
+        Ok(stamp) => std::bytes::copy(&stamp.hash),
+        Err(_) => None,
+    }
+}
+
+fn checked_module(root: &[u8], plan: &[u8], row: usize, name: &[u8], expected: &[u8]) -> Option<Vec<u8>>
+    uses alloc,fs,io
+{
+    let entry = observed_module(&name,&plan,row,&root)?;
+    let info = object(&entry)?;
+    let actual = local_file_bytes(&root,&name,b"lean")?;
+    if !equal(&actual,&expected) {
+        eprint_bytes(&name);
+        eprint_bytes(b" source differs\n");
+        return None;
+    }
+    let theorems = match dependencies(&info,0) {
+        Some(lines) => lines,
+        None => {
+            eprint_bytes(b"unexpected dependencies in ");
+            eprint_bytes(&name);
+            eprint_bytes(b"\n");
+            return None;
+        },
+    };
+    let source = std::sha256::hex(&actual);
+    let path = join(&name,b".",b"olean")?;
+    let binary = file_hash(&root,&path)?;
+    let mut files: Vec<u8> = vec_new();
+    add(&mut files,b"lean",&source,true)?;
+    add(&mut files,b"olean",&binary,true)?;
+    add_value(&mut files,b"log",&info,field(&info,0,b"log_sha256"))?;
+    let digest = object(&files)?;
+    let mut output: Vec<u8> = vec_new();
+    add(&mut output,b"sha256",&digest,false)?;
+    add(&mut output,b"theorems",&theorems,false)?;
+    object(&output)
+}
+
+fn derive(stage: &[u8], plan: &[u8]) -> Option<Vec<u8>> uses alloc,fs,env,io {
+    let src = json_input(4)?;
+    let data = input(5)?;
+    let request = std::json_order::sorted_ascii(&data)?;
+    let root = path_argument(6)?;
+    let rows = member_offsets(&plan,field(&plan,0,&stage))?;
+    let supplied = member_offsets(&src,0)?;
+    if rows.len() == 0 || supplied.len() != rows.len() { return None; }
+    let mut modules: Vec<u8> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = string(&plan,rows[i].key)?;
+        let source = string(&src,field(&src,0,&name))?;
+        let report = checked_module(&root,&plan,rows[i].value,&name,&source)?;
+        add(&mut modules,&name,&report,false)?;
+    }
+    let checked = object(&modules)?;
+    let parent = if equal(&stage,b"delta") { std::bytes::copy(b"")? }
+        else if equal(&stage,b"batch") { file_hash(&root,b"adaptive-induction.json")? }
+        else if equal(&stage,b"caller") { file_hash(&root,b"deferred-report.json")? }
+        else { file_hash(&root,b"report.json")? };
+    derivations::assemble(&stage,&plan,&checked,&request,&parent)
+}
+
 fn run(mode: &[u8], stage: &[u8]) -> Option<Vec<u8>>
-    uses alloc, env, fs
+    uses alloc, env, fs, io
 {
     if equal(&mode,b"inventory") {
         let path = path_argument(3)?;
@@ -667,6 +739,7 @@ fn run(mode: &[u8], stage: &[u8]) -> Option<Vec<u8>>
         return controls::diagnostic(&stage,&stdout,&stderr,start,last,status);
     }
     let plan = json_input(3)?;
+    if equal(&mode,b"derive") { return derive(&stage,&plan); }
     if equal(&mode,b"sources") {
         let local = path_argument(4)?;
         let replacement = input(5)?;

@@ -41,6 +41,39 @@ refuse() {
     test ! -s "$work/partial"
     grep -q 'invalid or changed Sail' "$work/log"
 }
+# Hash without text conversion. Do not follow links to other inputs.
+: >"$work/hash-input"
+for variant in empty binary; do
+    if [ "$variant" = binary ]; then printf '\000\377a\r\n' >"$work/hash-input"; fi
+    expected=$(shasum -a 256 "$work/hash-input" | cut -d' ' -f1)
+    test "$("$SAIL_GENERATION" hash "$work/hash-input")" = "$expected"
+done
+ln -s hash-input "$work/linked"
+refuse hash "$work/linked"
+refuse hash "$work"
+
+# Numeric keys were sorted before encoding. Preserve their order and escapes.
+printf '%s' '{"2":[],"10":["\u03bb",{}]}' >"$work/ordered"
+cat >"$work/report.want" <<'EOF'
+{
+  "2": [],
+  "10": [
+    "\u03bb",
+    {}
+  ]
+}
+EOF
+expected=$(shasum -a 256 "$work/report.want" | cut -d' ' -f1)
+test "$("$SAIL_GENERATION" report "$work/ordered" "$work/report")" = "$expected"
+cmp "$work/report.want" "$work/report"
+printf '{}' >"$work/ordered"
+refuse report "$work/ordered" "$work/report"
+cmp "$work/report.want" "$work/report"
+for bad in '{"a":[0,]}' '{"a":0,"a":1}' '{}{}'; do
+    printf '%s' "$bad" >"$work/ordered"
+    refuse report "$work/ordered" "$work/not-created"
+    test ! -e "$work/not-created"
+done
 printf '\343\200\200Sail 0.19.0  test\r\nnext\t\302\240' >"$work/reply"
 printf 'Sail 0.19.0  test\nnext' >"$work/want"
 "$SAIL_GENERATION" reply "$work" >"$work/got"

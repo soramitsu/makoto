@@ -2,7 +2,6 @@
 
 import argparse
 import os
-from collections import Counter
 import hashlib
 import json
 from pathlib import Path
@@ -11,7 +10,7 @@ import subprocess
 import tempfile
 
 from core_binding import core_check, encoded, run_checker
-from macho import Image, proof_inventory, require
+from macho import Image, inventory_packet, require
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -121,53 +120,25 @@ def build(folder, compiler, ofuda, artifact, *, package=PACKAGE, release=False, 
     return json.loads((folder / "library.core.json").read_bytes()), json.loads(report.stdout)
 
 
-def summarize(core, image, results, source, flow, blocks, benchmark):
-    entries = image.core_entries(core)
-
-    evidence, calls = proof_inventory(image, core, results)
-    require(flow["image_sha256"] == sha(image.data), "control-flow report is for a different image")
-    rows = []
-    for i, (pc, code) in entries.items():
-        fn = core["fns"][i]
-        name = fn["name"]["module"] + "::" + fn["name"]["name"]
-        checked = evidence[name]
-        rows.append(
-            {
-                "id": i,
-                "name": name,
-                "public": fn["public"],
-                "test": fn["test"],
-                "address": pc,
-                "bytes": len(code),
-                "machine_sha256": sha(code),
-                "normal_return": checked or None,
-                "linked_core_callees": calls[name],
-                "unchecked_linked_core_callees": [n for n in calls[name] if not evidence[n]],
-                "status": "checked on stated domain" if checked else "open",
-            }
-        )
-    counts = dict(Counter(row["status"] for row in rows))
-    return {
-        "source_certificate": source["source_certificate"],
-        "core": source["canonical_core"],
-        "image_sha256": sha(image.data),
-        "states": counts,
-        "core_entries": rows,
-        "control_and_stack": {
-            "routines": len(flow["routines"]),
-            "reachable_words": sum(r["reachable"] for r in flow["routines"]),
-            "counts": flow["counts"],
-            "max_internal_stack_bytes": max(r["max_internal_stack_bytes"] for r in flow["routines"]),
-            "max_nested_internal_calls": max(r["max_nested_internal_calls"] for r in flow["routines"]),
-        },
-        "crc64_instruction_ranges": blocks,
-        "benchmark_machine_proofs": benchmark,
-        "whole_package_functional_refinement": False,
-        "open_properties": [
-            "compose all entry domains with actual call-site states and observable progress or source faults",
-            "Saniwa replay of a native witness bound to the shipped artifact and its Ofuda",
-        ],
+def summarize(core, image, results, source, flow, blocks, benchmark, *,
+              artifact=None, adapter=None, portable=None, faults=None, obligations=None):
+    """Build coverage and the open call frontier from the linked image."""
+    details = {
+        "flags": [[fn["public"], fn["test"]] for fn in core["fns"]],
+        "source": source,
+        "flow": flow,
+        "blocks": blocks,
+        "benchmark": benchmark,
     }
+    packet = inventory_packet(image, core, results)
+    if artifact is None:
+        return json.loads(run_checker("inventory", ["coverage"], [packet, image.data, encoded(details)]))
+    details.update(
+        symbols=image.text_symbols(),
+        fn_names=[fn["name"]["name"] for fn in core["fns"]],
+        adapter=adapter, portable=portable, faults=faults, obligations=obligations,
+    )
+    return json.loads(run_checker("inventory", ["suite"], [packet, image.data, encoded(details), artifact]))
 
 
 def verify(args):
@@ -198,7 +169,7 @@ def verify(args):
     print(json.dumps(report["states"]), out / "coverage.json")
     if args.require_entries:
         require(
-            all(row["normal_return"] for row in report["core_entries"]),
+            report["all_core_entries_checked"],
             "missing native entry proofs; see coverage.json",
         )
     if args.require_complete:

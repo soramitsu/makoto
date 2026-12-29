@@ -35,6 +35,21 @@ reject 'capture probe different freshly built object' input kernel.o "$here/repo
 reject 'capture probe different selfcheck.rs' input selfcheck.rs "$here/report.json"
 "$bin" metadata >"$dir/pins"
 jq -e --slurpfile pins "$dir/pins" 'contains($pins[0])' "$here/report.json" >/dev/null
+jq -r '.rustc, ("host: " + .host)' "$dir/pins" >"$dir/version"
+test "$("$bin" compiler "$dir/version")" = true
+sed 's/host:/target:/' "$dir/version" >"$dir/bad"
+if "$bin" compiler "$dir/bad"; then exit 1; fi
+"$bin" cc-flags >"$dir/args"
+jq -r '.cc_flags[]' "$dir/pins" | cmp "$dir/args" -
+"$bin" rust-flags >"$dir/args"
+jq -r '.flags[]' "$dir/pins" | cmp "$dir/args" -
+mkdir "$dir/run" "$dir/checked"
+reject 'capture probe missing or indirect main.rs' snapshot "$dir/run" "$dir/checked"
+ln -s "$here/report.json" "$dir/run/main.rs"
+reject 'capture probe missing or indirect main.rs' snapshot "$dir/run" "$dir/checked"
+rm "$dir/run/main.rs"
+cp "$here/report.json" "$dir/run/main.rs"
+reject 'capture probe different main.rs' snapshot "$dir/run" "$dir/checked"
 
 # Golden stream from the independent reference, including raw live bytes,
 # capacities, growth cases, prefix ledgers, defects and both retries.
@@ -49,6 +64,13 @@ cmp "$here/report.json" "$dir/fresh"
 "$bin" columns >"$dir/columns"
 test "$(digest "$dir/columns")" = 6d59d46e7fade14183250e3b182bc0a0dbbbeebdc1db4fc09cca1b93b34a5d1a
 tail -c 24944 "$dir/columns" | cmp "$here/report.json" -
+"$bin" chunks >"$dir/chunks"
+jq -S -c . "$dir/chunks" >"$dir/ordered"
+test "$(digest "$dir/ordered")" = c76679c82f707f3d82c4cd092ee915dddc744be6ee7e1b13fbf745fc67b3363e
+if "$bin" check-chunks "$dir/columns"; then exit 1; fi
+"$bin" summary "$here/report.json" >"$dir/summary"
+grep -qx 'Checked 576 edge cases and 1000000 retail rows' "$dir/summary"
+grep -qx 'Checked 26 defects with retries and 2 unchanged payments' "$dir/summary"
 "$bin" check "$here/report.json" | grep -qx true
 "$bin" controls "$here/report.json" >"$dir/labels"
 test "$(digest "$dir/labels")" = 8d9d78fa836ddd2009a63eb908a2f2e6238c9e7f272060e9510dd6ee55819532

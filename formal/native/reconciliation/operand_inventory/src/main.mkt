@@ -1,0 +1,258 @@
+// Read the remaining operand arguments in the parent proof's decoder
+// and call order. JSON offsets are local to the file named by a Table.
+use std::byte_fields::contains_word;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::locate;
+use std::byte_pool::intern;
+use std::byte_pool::size;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::file_args::read_argument;
+use std::json::count;
+use std::json::field;
+use std::json::is_value;
+use std::json::item;
+use std::json_object::Index;
+use std::json_object::checked;
+use std::json_object::index;
+use std::json_object::get;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_value::same;
+use std::json_value::string;
+use std::json_value::unsigned;
+
+struct Table {
+    data: Vec<u8>,
+    names: Index,
+}
+
+fn read(i: usize) -> Option<Vec<u8>> uses alloc, fs, env {
+    let raw = read_argument(i,16777216)?;
+    checked(&raw)
+}
+
+fn table(i: usize) -> Option<Table> uses alloc, fs, env {
+    let data = read(i)?;
+    let names = index(&data,0)?;
+    Some(Table {data: data,names: names})
+}
+
+fn identities(doc: &[u8]) -> Option<()> {
+    if count(&doc,0)? != 6 { return None; }
+    let model = item(&doc,0,0);
+    let sig = item(&doc,0,1);
+    let base = item(&doc,0,2);
+    for i in 3usize..6usize {
+        let row = item(&doc,0,i);
+        if !same(&doc,model,field(&doc,row,b"model")) { return None; }
+        if i > 3 && !same(&doc,sig,field(&doc,row,b"signatures")) { return None; }
+        if i == 5 && !same(&doc,base,field(&doc,row,b"operands")) { return None; }
+    }
+    Some(())
+}
+
+fn family(out: &mut Writer, doc: &[u8], tree: usize) -> Option<()> uses alloc {
+    let op = string(&doc,item(&doc,tree,0))?;
+    if equal(&op,b"writes") {
+        put(&mut out,b"\"writes\"");
+    } else if contains_word(b"round_mode undefined rounding simd_imm asl reg_shift reg_extend decode_shift a32_imm vfp_imm t32_imm undefined_enum fp_rm carry",&op) {
+        put(&mut out,b"\"helpers\"");
+    } else if contains_word(b"sub div ne shl and id add unsigned zero_extend or sign_extend lsl not eq concat bits_zero lit mul mod slice repeat bool",&op) {
+        put(&mut out,b"\"scalar\"");
+    } else { return None; }
+    Some(())
+}
+
+fn coordinate(name: &[u8], ordinal: u64, slot: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut key = writer();
+    put(&mut key,b"[");
+    put(&mut key,&name);
+    put(&mut key,b",");
+    number(&mut key,ordinal);
+    put(&mut key,b",");
+    put(&mut key,&slot);
+    put(&mut key,b"]");
+    finish(key)
+}
+
+struct Anonymous {
+    data: Vec<u8>,
+    keys: Pool,
+    offsets: Vec<usize>,
+}
+
+fn anonymous(data: Vec<u8>) -> Option<Anonymous> uses alloc {
+    let mut keys = pool();
+    let mut offsets: Vec<usize> = vec_new();
+    let decoders = member_offsets(&data,0)?;
+    for k in 0usize..decoders.len() {
+        if k >= decoders.len() { return None; }
+        let name = std::json_value::encoded(&data,decoders[k].key)?;
+        let rows = array_offsets(&data,decoders[k].value)?;
+        for i in 0usize..rows.len() {
+            if i >= rows.len() { return None; }
+            let row = rows[i];
+            let call = unsigned(&data,field(&data,row,b"call"))?;
+            let slot = std::json_value::encoded(&data,field(&data,row,b"slot"))?;
+            let key = coordinate(&name,call,&slot)?;
+            let id = intern(&mut keys,&key)?;
+            if id != offsets.len() { return None; }
+            let room = vec_try_reserve(&mut offsets,1);
+            if !room { return None; }
+            vec_push(&mut offsets,row);
+        }
+    }
+    if size(&keys) != 2976 { return None; }
+    Some(Anonymous { data:data, keys:keys, offsets:offsets })
+}
+
+fn trees(out: &mut Writer, source: &[u8], doc: &[u8], origin: usize, a: usize, b: usize)
+    -> Option<()> uses alloc
+{
+    if !is_value(&doc,origin,&source) { return None; }
+    put_json(&mut out,&doc,a)?;
+    put(&mut out,b",");
+    put_json(&mut out,&doc,b)?;
+    put(&mut out,b",");
+    family(&mut out,&doc,a)
+}
+
+struct Inputs {
+    shapes: Vec<u8>,
+    starts: Vec<usize>,
+    sites: Table,
+    named: Table,
+    anon: Anonymous,
+    sizes: Table,
+}
+
+struct ResultRows {
+    text: Writer,
+    positions: usize,
+    calls: usize,
+    earlier: usize,
+}
+
+fn arguments(out: &mut ResultRows, src: &Inputs, key: &[u8], name: &[u8], i: usize,
+             shape: usize, call: usize) -> Option<()> uses alloc
+{
+    if shape >= src.starts.len() || count(&src.sites.data,call)? != 3 { return None; }
+    let row = src.starts[shape];
+    let xs = array_offsets(&src.sites.data,item(&src.sites.data,call,0))?;
+    if xs.len() == 0 {
+        if !is_value(&src.shapes,row,b"[[\"unit\"]]") { return None; }
+        return Some(());
+    }
+    let atoms = array_offsets(&src.shapes,row)?;
+    let ys = array_offsets(&src.sites.data,item(&src.sites.data,call,1))?;
+    let kinds = array_offsets(&src.sites.data,item(&src.sites.data,call,2))?;
+    if atoms.len() != xs.len() || ys.len() != xs.len() || kinds.len() != xs.len() { return None; }
+    let before = out.positions;
+    for j in 0usize..atoms.len() {
+        if j >= atoms.len() || j >= xs.len() || j >= ys.len() || j >= kinds.len() { return None; }
+        if !is_value(&src.shapes,atoms[j],b"[\"other\"]") { continue; }
+        let kind = string(&src.sites.data,kinds[j])?;
+        if starts_with(&kind,b"dimension_") {
+            let info = get(&src.sizes.names,&key)?;
+            let ids = field(&src.sizes.data,info,b"parent_shapes");
+            if i >= 5 || j != 1 || unsigned(&src.sizes.data,item(&src.sizes.data,ids,i))? != shape as u64
+               || out.earlier >= 195 { return None; }
+            out.earlier += 1;
+            continue;
+        }
+        if out.positions >= 5848 { return None; }
+        if out.positions > 0 { put(&mut out.text,b","); }
+        out.positions += 1;
+        put(&mut out.text,b"[");
+        put(&mut out.text,&name);
+        put(&mut out.text,b",");
+        number(&mut out.text,i as u64);
+        put(&mut out.text,b",");
+        number(&mut out.text,j as u64);
+        put(&mut out.text,b",");
+        let source = std::json_value::encoded(&src.sites.data,xs[j])?;
+        put(&mut out.text,&source);
+        put(&mut out.text,b",");
+        put_json(&mut out.text,&src.sites.data,ys[j])?;
+        put(&mut out.text,b",");
+        put_json(&mut out.text,&src.sites.data,kinds[j])?;
+        put(&mut out.text,b",");
+        if equal(&kind,b"anonymous") {
+            let slot = std::json_value::encoded(&src.sites.data,ys[j])?;
+            let address = coordinate(&name,i as u64,&slot)?;
+            let id = locate(&src.anon.keys,&address)?;
+            if id >= src.anon.offsets.len() { return None; }
+            let r = src.anon.offsets[id];
+            trees(&mut out.text,&source,&src.anon.data,field(&src.anon.data,r,b"source"),
+                  field(&src.anon.data,r,b"source_tree"),field(&src.anon.data,r,b"c_tree"))?;
+        } else {
+            if !equal(&kind,b"name") && !equal(&kind,b"shadow") { return None; }
+            let decoder = get(&src.named.names,&key)?;
+            let y = string(&src.sites.data,ys[j])?;
+            let r = field(&src.named.data,decoder,&y);
+            if count(&src.named.data,r)? != 3 { return None; }
+            trees(&mut out.text,&source,&src.named.data,item(&src.named.data,r,0),
+                  item(&src.named.data,r,1),item(&src.named.data,r,2))?;
+        }
+        put(&mut out.text,b"]");
+    }
+    if before != out.positions {
+        if out.calls >= 2901 { return None; }
+        out.calls += 1;
+    }
+    Some(())
+}
+
+fn complement(src: &Inputs) -> Option<Vec<u8>> uses alloc {
+    let decoders = member_offsets(&src.shapes,field(&src.shapes,0,b"calls"))?;
+    // Each matched dimension has exactly one slot in the first five calls.
+    // This count forces all five calls of every dimension to be present.
+    if src.sizes.names.keys.len() != 39 || decoders.len() != src.sites.names.keys.len() {
+        return None;
+    }
+    let mut out = ResultRows { text: writer(), positions:0, calls:0, earlier:0 };
+    put(&mut out.text,b"[");
+    for k in 0usize..decoders.len() {
+        if k >= decoders.len() { return None; }
+        let key = string(&src.shapes,decoders[k].key)?;
+        let name = std::json_value::encoded(&src.shapes,decoders[k].key)?;
+        let site = get(&src.sites.names,&key)?;
+        let calls = array_offsets(&src.sites.data,field(&src.sites.data,site,b"calls"))?;
+        let ids = array_offsets(&src.shapes,decoders[k].value)?;
+        if calls.len() != ids.len() { return None; }
+        for i in 0usize..ids.len() {
+            if i >= ids.len() || i >= calls.len() { return None; }
+            let shape = unsigned(&src.shapes,ids[i])?;
+            arguments(&mut out,&src,&key,&name,i,shape as usize,calls[i])?;
+        }
+    }
+    if out.positions != 5848 || out.calls != 2901 || out.earlier != 195 { return None; }
+    put(&mut out.text,b"]\n");
+    std::byte_writer::take(&mut out.text)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs {
+    let reports = read(1)?;
+    identities(&reports)?;
+    let sites = table(2)?;
+    let shapes = read(3)?;
+    let starts = array_offsets(&shapes,field(&shapes,0,b"rows"))?;
+    let inputs = Inputs { shapes:shapes, starts:starts, sites:sites, named:table(4)?,
+                          anon:anonymous(read(5)?)?, sizes:table(6)? };
+    complement(&inputs)
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(output) => { print_bytes(&output); 0 },
+        None => { eprint_bytes(b"invalid operand inventory\n"); 1 },
+    }
+}

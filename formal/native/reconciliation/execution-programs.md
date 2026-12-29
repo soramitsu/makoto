@@ -252,17 +252,21 @@ Run `sh formal/native/reconciliation/word_checks/test.sh` to exercise
 the mask and width readers without the archives. The fixtures compare
 conversion offsets, source types, masks, producer expressions and Lean
 output with independent reference bytes. They include ambiguous source
-widths, both guarded estimates and 22 refusals. Changes to a size helper
-must preserve the output pointer and the exact temporary that receives
-the zero. The reader uses ASCII for generated identifiers and source
-offsets.
+widths, both guarded estimates and 30 refusals. Larger controlled
+inputs repeat terms from the small fixtures to check the runtime and
+width report formats, including the two required guarded conversions.
+Changes to a size helper must preserve the output pointer and the exact
+temporary that receives the zero. The reader uses ASCII for generated
+identifiers and source offsets.
 
-The [shared host](effect_runtime.py) supplies pinned source files and
-runs the Lean and archive checks. Its default mode obtains the mask
-inventory and checks each named conversion with a unique source width,
-including a changed width. Pass `--run-widths` first to check the
-producer of each explicit conversion against the structured C syntax.
-Both modes retain their original report identities and coverage gates.
+The [graph host](effect_graph.py) supplies pinned source files and
+runs the Lean and archive checks. Pass `--run-runtime` first to obtain
+the mask inventory and check each named conversion with a unique
+source width, including a changed width. Use `--run-widths` to check
+the producer of each explicit conversion against the structured C
+syntax. The native reader enforces the population counts before
+emitting either report. Both modes use the original [report pins and
+false claims](word_checks/proofs.json).
 
 For the full archive run, use a fresh output directory and the five prior packets unpacked
 under `base` as described in the review archive. The fresh proof
@@ -291,8 +295,9 @@ python3.12 -OBS "$d/effect_graph.py" --run-values "${inputs[@]}" \
   --graph "$out/graph" --lean-bin "$leanbin" --out "$out/values"
 python3.12 -OBS "$d/operand_proofs.py" --run-bindings --arm "$arm" --values "$out/values" \
   --lean-bin "$leanbin" --out "$out/bindings"
-run_proof runtime "${inputs[@]}" --values "$out/values"
-python3.12 -OBS "$d/effect_runtime.py" --run-widths "${inputs[@]}" \
+python3.12 -OBS "$d/effect_graph.py" --run-runtime "${inputs[@]}" \
+  --values "$out/values" --lean-bin "$leanbin" --out "$out/runtime"
+python3.12 -OBS "$d/effect_graph.py" --run-widths "${inputs[@]}" \
   --values "$out/values" --runtime "$out/runtime" --lean-bin "$leanbin" --out "$out/widths"
 run_proof ranges "${inputs[@]}" --values "$out/values" --runtime "$out/runtime"
 python3.12 -OBS "$d/operand_proofs.py" --run-execution --out "$out/execution" --lean-bin "$leanbin" \

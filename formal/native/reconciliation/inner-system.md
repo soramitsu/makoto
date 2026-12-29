@@ -1,6 +1,6 @@
 # Arm system-access checks in the decoder
 
-[The request audit](inner_requests.py) recovers all eight
+[The request audit](request_sites/README.md) recovers all eight
 `AArch64_CheckSystemAccess` calls and both `AArch64_SystemAccessTrap`
 calls in the repaired inner decoders. The generated `SystemRows.total`
 result in namespace `NiuePay.InnerSystem` proves the transfer is

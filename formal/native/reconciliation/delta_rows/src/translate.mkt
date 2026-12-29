@@ -1,0 +1,860 @@
+use std::bytes::equal;
+use std::bytes::concat;
+use std::byte_pool::Pool;
+use std::byte_pool::intern;
+use std::byte_pool::entry;
+use std::byte_pool::pool;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::template::render_one;
+use std::template::render_two;
+use std::template::render_three;
+use std::decimal::digits;
+use std::source_text::replace_unique;
+
+struct Engine {
+    values: Pool,
+    touched: Vec<u8>,
+    function: usize,
+    row: bool,
+    adaptive: bool,
+    room: bool,
+    visits: usize,
+    out: Writer,
+}
+
+// Zero denotes an unassigned slot. A pair represents two limbs, and
+// a scalar uses only the first component. Slots 128..134 hold the
+// fields of the row's mutable Totals parameter.
+fn scalar(m: &mut Engine, name: &[u8]) -> Option<[usize;2]> uses alloc {
+    let key = intern(&mut m.values,&name)?;
+    if key == 0 { return None; }
+    Some([key,0])
+}
+
+fn pair(m: &mut Engine, first: &[u8], second: &[u8]) -> Option<[usize;2]> uses alloc {
+    let a = intern(&mut m.values,&first)?;
+    let b = intern(&mut m.values,&second)?;
+    if a == 0 || b == 0 { return None; }
+    Some([a,b])
+}
+
+fn limbs(m: &mut Engine, term: &[u8]) -> Option<[usize;2]> uses alloc {
+    let a = concat(&term,b".1")?;
+    let b = concat(&term,b".2")?;
+    pair(&mut m,&a,&b)
+}
+
+fn text(m: &Engine, value: [usize;2]) -> Option<Vec<u8>> uses alloc {
+    if value[0] == 0 || value[1] != 0 { return None; }
+    entry(&m.values,value[0])
+}
+
+fn lane(m: &Engine, value: [usize;2], low: bool) -> Option<Vec<u8>> uses alloc {
+    if value[0] == 0 || value[1] == 0 { return None; }
+    if low { entry(&m.values,value[1]) } else { entry(&m.values,value[0]) }
+}
+
+fn slots(m: &mut Engine) -> Option<Vec<[usize;2]>> uses alloc {
+    let empty = intern(&mut m.values,b"")?;
+    if empty != 0 { return None; }
+    let mut env: Vec<[usize;2]> = vec_new();
+
+    for i in 0usize..135 {
+        let ok = vec_try_reserve(&mut env,1);
+        if !ok { return None; }
+        vec_push(&mut env,[0usize,0]);
+    }
+    if env.len() != 135 { return None; }
+    Some(env)
+}
+
+fn init(m: &mut Engine) -> Option<Vec<[usize;2]>> uses alloc {
+    let mut env = slots(&mut m)?;
+    if env.len() != 135 { return None; }
+    if !m.row {
+        let p = pair(&mut m,b"hi",b"lo")?;
+        let v = scalar(&mut m,b"v")?;
+        env[0] = p;
+        env[1] = v;
+        return Some(env);
+    }
+    let args = b"r.k.toNat r.s r.c r.w r.n r.ac r.af r.f.toNat remaining";
+    let n = if m.room { 9usize } else { 8usize };
+    for i in 0usize..n {
+        let col = std::byte_fields::column(&args,i,32)?;
+        if col.start >= col.end || col.end > args.len() || i > 8 || i+1 >= env.len() { return None; }
+        let arg = scalar(&mut m,&args[col.start..col.end])?;
+        env[i+1] = arg;
+    }
+    let prefix = if m.room { b"d." } else { b"t." };
+    totals(&mut m,&mut env,128,&prefix)?;
+    Some(env)
+}
+
+fn totals(m: &mut Engine, env: &mut Vec<[usize;2]>, base: usize, prefix: &[u8]) -> Option<()> uses alloc {
+    if base > 135 { return None; }
+    let fields = b"m sh sl ch cl wh wl p qh ql ph pl";
+    let mut index = 0usize;
+    for j in 0usize..7 {
+        let col = std::byte_fields::column(&fields,index,32)?;
+        if col.start >= col.end || col.end > fields.len() || index >= 12 { return None; }
+        let a = concat(&prefix,&fields[col.start..col.end])?;
+        index += 1;
+        let value = if j == 0 || j == 4 { scalar(&mut m,&a)? } else {
+            let next = std::byte_fields::column(&fields,index,32)?;
+            if next.start >= next.end || next.end > fields.len() || index >= 12 { return None; }
+            let b = concat(&prefix,&fields[next.start..next.end])?;
+            index += 1;
+            pair(&mut m,&a,&b)?
+        };
+        if base+j >= env.len() { return None; }
+        env[base+j] = value;
+    }
+    Some(())
+}
+
+fn duplicate(env: &[[usize;2]]) -> Option<Vec<[usize;2]>> uses alloc {
+    let mut out: Vec<[usize;2]> = vec_new();
+
+    for j in 0usize..env.len() {
+        let ok = vec_try_reserve(&mut out,1);
+        if !ok { return None; }
+        vec_push(&mut out,env[j]);
+    }
+    Some(out)
+}
+
+fn flatten(m: &Engine, env: &[[usize;2]], base: usize) -> Option<Vec<u8>> uses alloc {
+    if base > 135 { return None; }
+    let mut out = writer();
+    put(&mut out,b"⟨");
+    for i in base..base+7 {
+        if i >= env.len() || env[i][0] == 0 { return None; }
+        if i > base { put(&mut out,b", "); }
+        let a = entry(&m.values,env[i][0])?;
+        put(&mut out,&a);
+        if env[i][1] != 0 {
+            let b = entry(&m.values,env[i][1])?;
+            put(&mut out,b", ");
+            put(&mut out,&b);
+        }
+    }
+    put(&mut out,b"⟩");
+    finish(out)
+}
+
+fn slot(doc: &[u8], p: usize) -> Option<usize> {
+    let i = unsigned(&doc,p)?;
+    if i >= 128 { return None; }
+    Some(i as usize)
+}
+
+fn one(doc: &[u8], p: usize) -> Option<usize> uses alloc {
+    let rows = member_offsets(&doc,p)?;
+    if rows.len() != 1 { return None; }
+    Some(rows[0].value)
+}
+
+fn operand(m: &mut Engine, env: &[[usize;2]], doc: &[u8], p: usize) -> Option<[usize;2]> uses alloc {
+    let value = one(&doc,p)?;
+    if field(&doc,p,b"Copy") == value {
+        let i = slot(&doc,value)?;
+        if i >= env.len() || env[i][0] == 0 { return None; }
+        return Some(env[i]);
+    }
+    if field(&doc,p,b"Const") != value { return None; }
+    let integer = field(&doc,value,b"Int");
+    let raw = string(&doc,field(&doc,integer,b"value"))?;
+    let x = std::decimal::parse_u64(&raw)?;
+    let normalized = digits(x)?;
+    if !equal(&normalized,&raw) { return None; }
+    let ty = string(&doc,field(&doc,integer,b"ty"))?;
+    if equal(&ty,b"U8") {
+        if x >= 256 { return None; }
+        return scalar(&mut m,&raw);
+    }
+    if !equal(&ty,b"U64") && !equal(&ty,b"Usize") { return None; }
+    if x == u64::MAX { return scalar(&mut m,b"top"); }
+    let term = render_one(b"(@0@ : Word)",&raw)?;
+    scalar(&mut m,&term)
+}
+
+fn argument(m: &mut Engine, env: &[[usize;2]], doc: &[u8], p: usize) -> Option<Vec<u8>> uses alloc {
+    let v = operand(&mut m,&env,&doc,p)?;
+    text(&m,v)
+}
+
+fn place(doc: &[u8], p: usize) -> Option<[usize;2]> uses alloc {
+    let j = slot(&doc,field(&doc,p,b"local"))?;
+    let projection = array_offsets(&doc,field(&doc,p,b"proj"))?;
+    if projection.len() == 0 { return Some([j,usize::MAX]); }
+    if projection.len() != 1 { return None; }
+    let index = slot(&doc,field(&doc,projection[0],b"Field"))?;
+    Some([j,index])
+}
+
+fn load(m: &Engine, env: &[[usize;2]], doc: &[u8], p: usize) -> Option<[usize;2]> uses alloc {
+    let target = place(&doc,p)?;
+    let j = target[0];
+    let k = target[1];
+    if j >= 128 || j >= env.len() { return None; }
+    let value = env[j];
+    if k == usize::MAX {
+        if value[0] == 0 { return None; }
+        return Some(value);
+    }
+    if m.row && j == 0 {
+        if k >= 7 || 128+k >= env.len() { return None; }
+        return Some(env[128+k]);
+    }
+    if j == 34 && env.len() == 142 {
+        if k >= 7 { return None; }
+        return Some(env[135+k]);
+    }
+    if k >= 2 || value[1] == 0 { return None; }
+    Some([value[k],0])
+}
+
+fn assign(env: &mut Vec<[usize;2]>, doc: &[u8], p: usize, value: [usize;2]) -> Option<()> uses alloc {
+    let target = place(&doc,p)?;
+    let j = target[0];
+    let k = target[1];
+    if k == usize::MAX {
+        if j >= 128 || j >= env.len() { return None; }
+        env[j] = value;
+    } else if j == 34 && env.len() == 142 {
+        if k >= 7 { return None; }
+        env[135+k] = value;
+    } else {
+        if j != 0 || k >= 7 || 128+k >= env.len() { return None; }
+        env[128+k] = value;
+    }
+    Some(())
+}
+
+fn word_local(m: &Engine, doc: &[u8], offset: usize) -> bool {
+    let locals = field(&doc,m.function,b"locals");
+    let ty = field(&doc,item(&doc,locals,offset),b"ty");
+    is_value(&doc,ty,b"{\"Int\":\"U64\"}")
+}
+
+fn binary(m: &mut Engine, env: &[[usize;2]], doc: &[u8], p: usize, dst: usize)
+    -> Option<[usize;3]> uses alloc
+{
+    let op = string(&doc,field(&doc,p,b"op"))?;
+    let lhs = field(&doc,p,b"lhs");
+    let rhs = field(&doc,p,b"rhs");
+    let a = argument(&mut m,&env,&doc,lhs)?;
+    let b = argument(&mut m,&env,&doc,rhs)?;
+    let mut guard = 0usize;
+    let term = if equal(&op,b"AddWrap") {
+        let left = slot(&doc,field(&doc,lhs,b"Copy"))?;
+        let right = slot(&doc,field(&doc,rhs,b"Copy"))?;
+        if m.row || !word_local(&m,&doc,dst) || !word_local(&m,&doc,left) || !word_local(&m,&doc,right) {
+            return None;
+        }
+        render_two(b"(@0@ + @1@)",&a,&b)?
+    } else if equal(&op,b"Add") {
+        let condition = render_two(b"@0@.toNat + @1@.toNat < 2^64",&a,&b)?;
+        guard = intern(&mut m.values,&condition)?;
+        render_two(b"(@0@ + @1@)",&a,&b)?
+    } else if equal(&op,b"Sub") {
+        let condition = render_two(b"@1@ ≤ @0@",&a,&b)?;
+        guard = intern(&mut m.values,&condition)?;
+        render_two(b"(@0@ - @1@)",&a,&b)?
+    } else if equal(&op,b"Div") || equal(&op,b"Rem") {
+        let divisor = std::decimal::parse_u64(&b)?;
+        if divisor == 0 || divisor >= 256 { return None; }
+        if equal(&op,b"Div") { render_two(b"(@0@ / @1@)",&a,&b)? }
+        else { render_two(b"(@0@ % @1@)",&a,&b)? }
+    } else if equal(&op,b"Lt") { render_two(b"@0@.toNat < @1@.toNat",&a,&b)? }
+    else if equal(&op,b"Le") { render_two(b"@0@ ≤ @1@",&a,&b)? }
+    else if equal(&op,b"Gt") { render_two(b"¬(@0@ ≤ @1@)",&a,&b)? }
+    else if equal(&op,b"Eq") { render_two(b"@0@ = @1@",&a,&b)? }
+    else if equal(&op,b"Ne") {
+        let copy = field(&doc,lhs,b"Copy");
+        let mut boolean = false;
+        if m.adaptive && copy < doc.len() {
+            let id = slot(&doc,copy)?;
+            let locals = field(&doc,m.function,b"locals");
+            let ty = field(&doc,item(&doc,locals,id),b"ty");
+            if ty >= doc.len() { return None; }
+            boolean = is_value(&doc,ty,b"\"Bool\"");
+        }
+        if boolean { render_two(b"¬(@0@ ↔ @1@)",&a,&b)? }
+        else { render_two(b"¬(@0@ = @1@)",&a,&b)? }
+    }
+    else { return None; };
+    let idx = intern(&mut m.values,&term)?;
+    Some([idx,0,guard])
+}
+
+fn evaluate(m: &mut Engine, env: &[[usize;2]], doc: &[u8], rv: usize, dst: usize)
+    -> Option<[usize;3]> uses alloc
+{
+    if m.adaptive && is_value(&doc,rv,b"{\"Use\":{\"Const\":{\"Bool\":false}}}") {
+        let index = intern(&mut m.values,b"False")?;
+        return Some([index,0,0]);
+    }
+    if m.adaptive && is_value(&doc,rv,b"{\"Cast\":{\"arg\":{\"Copy\":1},\"to\":\"U64\",\"wrapping\":false}}") {
+        let index = intern(&mut m.values,b"(BitVec.ofNat 64 r.k.toNat)")?;
+        return Some([index,0,0]);
+    }
+    if is_value(&doc,rv,b"\"None\"") {
+        let none = intern(&mut m.values,b"none")?;
+        return Some([none,0,0]);
+    }
+    let p = one(&doc,rv)?;
+    if field(&doc,rv,b"Binary") == p { return binary(&mut m,&env,&doc,p,dst); }
+    let value = if field(&doc,rv,b"Load") == p { load(&m,&env,&doc,p)? }
+    else if field(&doc,rv,b"Use") == p { operand(&mut m,&env,&doc,p)? }
+    else if field(&doc,rv,b"Unary") == p {
+        if !is_value(&doc,field(&doc,p,b"op"),b"\"Not\"") { return None; }
+        let a = argument(&mut m,&env,&doc,field(&doc,p,b"arg"))?;
+        let term = render_one(b"¬(@0@)",&a)?;
+        scalar(&mut m,&term)?
+    } else if field(&doc,rv,b"Struct") == p {
+        let ty = unsigned(&doc,field(&doc,p,b"ty"))?;
+        let fields = array_offsets(&doc,field(&doc,p,b"fields"))?;
+        if (ty != 0 && ty != 3) || fields.len() != 2 { return None; }
+        let a = argument(&mut m,&env,&doc,fields[0])?;
+        let b = argument(&mut m,&env,&doc,fields[1])?;
+        pair(&mut m,&a,&b)?
+    } else if field(&doc,rv,b"Some") == p {
+        let arg = operand(&mut m,&env,&doc,p)?;
+        let hi = lane(&m,arg,false)?;
+        let lo = lane(&m,arg,true)?;
+        let term = render_two(b"(some (@0@, @1@))",&hi,&lo)?;
+        scalar(&mut m,&term)?
+    } else { return None; };
+    Some([value[0],value[1],0])
+}
+
+fn finish_value(m: &mut Engine, env: &[[usize;2]], arg: [usize;2]) -> Option<()> uses alloc {
+    let result_text = if m.row {
+        let code = text(&m,arg)?;
+        let totals = flatten(&m,&env,128)?;
+        render_two(b"(some (@0@, @1@))",&totals,&code)?
+    } else if m.room {
+        let hi = lane(&m,arg,false)?;
+        let lo = lane(&m,arg,true)?;
+        render_two(b"(some (@0@, @1@))",&hi,&lo)?
+    } else {
+        let opt = text(&m,arg)?;
+        render_one(b"(some @0@)",&opt)?
+    };
+    put(&mut m.out,&result_text);
+    Some(())
+}
+
+fn call(m: &mut Engine, env: &mut Vec<[usize;2]>, doc: &[u8], p: usize, site: &[u8]) -> Option<bool> uses alloc {
+    if !m.row { return None; }
+    let callee = field(&doc,p,b"callee");
+    let fid = unsigned(&doc,field(&doc,callee,b"Fn"))?;
+    if m.adaptive {
+        if !is_value(&doc,field(&doc,p,b"ghost_args"),b"[]") { return None; }
+        if fid == 18 || fid == 19 {
+            let dst = slot(&doc,field(&doc,p,b"dst"))?;
+            let args = field(&doc,p,b"args");
+            let term = if fid == 18 {
+                if !is_value(&doc,args,b"[{\"Value\":{\"Copy\":3}},{\"Value\":{\"Copy\":4}},{\"Value\":{\"Copy\":5}},{\"Value\":{\"Copy\":6}},{\"Value\":{\"Copy\":7}},{\"Value\":{\"Copy\":8}}]") { return None; }
+                scalar(&mut m,b"(pay r)")?
+            } else {
+                if !is_value(&doc,args,b"[{\"Value\":{\"Copy\":5}},{\"Value\":{\"Copy\":8}}]") { return None; }
+                scalar(&mut m,b"(maint r)")?
+            };
+            if dst >= env.len() { return None; }
+            env[dst] = term;
+            return Some(false);
+        }
+    }
+    if (m.room && fid != 16) || (!m.room && fid != 13) || one(&doc,callee)? >= doc.len() { return None; }
+    let args = array_offsets(&doc,field(&doc,p,b"args"))?;
+    let dst = slot(&doc,field(&doc,p,b"dst"))?;
+    if args.len() != 2 || dst >= env.len() { return None; }
+    let acc = operand(&mut m,&env,&doc,field(&doc,args[0],b"Value"))?;
+    let hi = lane(&m,acc,false)?;
+    let lo = lane(&m,acc,true)?;
+    let amount = argument(&mut m,&env,&doc,field(&doc,args[1],b"Value"))?;
+    let expression = if m.adaptive {
+        render_three(b"((DeltaRow.addCore @0@ @1@ @2@).bind (fun sum",&hi,&lo,&amount)?
+    } else if m.room {
+        render_three(b"((addCore @0@ @1@ @2@).bind (fun sum",&hi,&lo,&amount)?
+    } else {
+        render_three(b"((payAdd @0@ @1@ @2@).bind (fun checked",&hi,&lo,&amount)?
+    };
+    put(&mut m.out,&expression);
+    put(&mut m.out,&site);
+    put(&mut m.out,b" =>\n  ");
+    let bound = if m.room {
+        let sum = concat(b"sum",&site)?;
+        limbs(&mut m,&sum)?
+    } else {
+        let opt = render_one(b"(some checked@0@)",&site)?;
+        scalar(&mut m,&opt)?
+    };
+    if dst >= env.len() { return None; }
+    env[dst] = bound;
+    Some(true)
+}
+
+fn append_block(doc: &[u8], position: usize, tail: &[usize]) -> Option<Vec<usize>> uses alloc {
+    let mut block = array_offsets(&doc,position)?;
+
+    for i in 0usize..tail.len() {
+        let ok = vec_try_reserve(&mut block,1);
+        if !ok { return None; }
+        vec_push(&mut block,tail[i]);
+    }
+    Some(block)
+}
+
+// Execute the real arms followed by their common continuation. Checked
+// arithmetic adds a guard around the remaining computation at that exact
+// point. A helper fault is bound before its ordinary option is matched.
+fn run(m: &mut Engine, initial: Vec<[usize;2]>, doc: &[u8], code: &[usize], depth: usize)
+    -> Option<()> uses alloc decreases depth
+{
+    if depth == 0 || code.len() == 0 { return None; }
+    let mut env = initial;
+    let stmt = code[0];
+    let kind = field(&doc,stmt,b"kind");
+    let p = one(&doc,kind)?;
+    if field(&doc,kind,b"Ghost") == p {
+        return run(&mut m,env,&doc,&code[1..code.len()],depth-1);
+    }
+    let number = unsigned(&doc,field(&doc,stmt,b"site"))?;
+    let site = digits(number)?;
+    if stmt >= m.touched.len() || m.visits >= 16384 { return None; }
+    m.visits += 1;
+    m.touched[stmt] = 1;
+    if field(&doc,kind,b"Return") == p {
+        let result_arg = operand(&mut m,&env,&doc,field(&doc,p,b"value"))?;
+        return finish_value(&mut m,&env,result_arg);
+    }
+    if field(&doc,kind,b"Let") == p {
+        let dst = slot(&doc,field(&doc,p,b"dst"))?;
+        let val = evaluate(&mut m,&env,&doc,field(&doc,p,b"rv"),dst)?;
+        if dst >= 128 || dst >= env.len() { return None; }
+        env[dst] = [val[0],val[1]];
+        if val[2] != 0 {
+            let guard = entry(&m.values,val[2])?;
+            put(&mut m.out,b"(if ");
+            put(&mut m.out,&guard);
+            put(&mut m.out,b" then\n  ");
+        }
+        run(&mut m,env,&doc,&code[1..code.len()],depth-1)?;
+        if val[2] != 0 { put(&mut m.out,b" else\n  none)"); }
+        return Some(());
+    }
+    if field(&doc,kind,b"Assign") == p {
+        let value = operand(&mut m,&env,&doc,field(&doc,p,b"src"))?;
+        assign(&mut env,&doc,field(&doc,p,b"place"),value)?;
+        return run(&mut m,env,&doc,&code[1..code.len()],depth-1);
+    }
+    if field(&doc,kind,b"Call") == p {
+        let bound = call(&mut m,&mut env,&doc,p,&site)?;
+        run(&mut m,env,&doc,&code[1..code.len()],depth-1)?;
+        if bound { put(&mut m.out,b"))"); }
+        return Some(());
+    }
+    if field(&doc,kind,b"If") == p {
+        let test = argument(&mut m,&env,&doc,field(&doc,p,b"cond"))?;
+        let yes = append_block(&doc,field(&doc,p,b"then_block"),&code[1..code.len()])?;
+        let no = append_block(&doc,field(&doc,p,b"else_block"),&code[1..code.len()])?;
+        let saved = duplicate(&env)?;
+        put(&mut m.out,b"(if ");
+        put(&mut m.out,&test);
+        put(&mut m.out,b" then\n  ");
+        run(&mut m,saved,&doc,&yes,depth-1)?;
+        put(&mut m.out,b" else\n  ");
+        run(&mut m,env,&doc,&no,depth-1)?;
+        put(&mut m.out,b")");
+        return Some(());
+    }
+    if field(&doc,kind,b"Switch") != p || m.room { return None; }
+    let arms = array_offsets(&doc,field(&doc,p,b"arms"))?;
+    if arms.len() != 2 || !is_value(&doc,field(&doc,arms[0],b"pattern"),b"\"None\"") { return None; }
+    let pattern = field(&doc,arms[1],b"pattern");
+    let bind = slot(&doc,field(&doc,pattern,b"Some"))?;
+    if one(&doc,pattern)? >= doc.len() { return None; }
+    let empty = append_block(&doc,field(&doc,arms[0],b"body"),&code[1..code.len()])?;
+    let present = append_block(&doc,field(&doc,arms[1],b"body"),&code[1..code.len()])?;
+    let result_arg = argument(&mut m,&env,&doc,field(&doc,p,b"scrutinee"))?;
+    let saved = duplicate(&env)?;
+    put(&mut m.out,b"(matchWide ");
+    put(&mut m.out,&result_arg);
+    put(&mut m.out,b" ");
+    run(&mut m,saved,&doc,&empty,depth-1)?;
+    let label = concat(b"pair",&site)?;
+    put(&mut m.out,b"\n  (fun ");
+    put(&mut m.out,&label);
+    put(&mut m.out,b" => ");
+    let bound = limbs(&mut m,&label)?;
+    if bind >= env.len() { return None; }
+    env[bind] = bound;
+    run(&mut m,env,&doc,&present,depth-1)?;
+    put(&mut m.out,b"))");
+    Some(())
+}
+
+pub fn expression(doc: &[u8], function: usize, room: bool, row: bool) -> Option<Vec<u8>> {
+    if function >= doc.len() { return None; }
+    let params = array_offsets(&doc,field(&doc,function,b"params"))?;
+    let n = if row { if room { 10usize } else { 9usize } } else { 2usize };
+    if params.len() != n { return None; }
+    for i in 0usize..params.len() {
+        if i >= params.len() || slot(&doc,field(&doc,params[i],b"local"))? != i { return None; }
+    }
+    let body = array_offsets(&doc,field(&doc,function,b"body"))?;
+    let touched = std::bytes::repeat(0,doc.len())?;
+    let mut m = Engine { values:pool(), touched:touched, function:function,
+                         row:row, adaptive:false, room:room, visits:0, out:writer() };
+    let args = init(&mut m)?;
+    run(&mut m,args,&doc,&body,256)?;
+    let expected = if row { if room { 92usize } else { 131usize } } else { if room { 11usize } else { 16usize } };
+    let inventory = std::core_sites::scan(&doc,field(&doc,function,b"body"))?;
+    if inventory.statements.len() != expected { return None; }
+    for i in 0usize..inventory.statements.len() {
+        if i >= inventory.statements.len() { return None; }
+        let pos = inventory.statements[i];
+        if pos >= m.touched.len() || m.touched[pos] == 0 { return None; }
+    }
+    let text = std::byte_writer::take(&mut m.out)?;
+    if text.len() == 0 { return None; }
+    Some(text)
+}
+
+// Publication uses the same symbolic locals as the row projection.
+// The caller's Totals occupy slots 128..134. The batch initializes a
+// separate mutable copy in local 34, with fields in slots 135..141.
+fn domain(m: &mut Engine, condition: &[u8]) -> Option<()> uses alloc {
+    if m.visits >= 8 { return None; }
+    if m.visits > 0 { put(&mut m.out,b" ∧\n    "); }
+    put(&mut m.out,&condition);
+    m.visits += 1;
+    Some(())
+}
+
+fn conditions(m: &mut Engine, expected: usize) -> Option<Vec<u8>> uses alloc {
+    if m.visits != expected { return None; }
+    m.visits = 0;
+    std::byte_writer::take(&mut m.out)
+}
+
+fn wide(m: &Engine, value: [usize;2]) -> Option<Vec<u8>> uses alloc {
+    let hi = lane(&m,value,false)?;
+    let lo = lane(&m,value,true)?;
+    render_two(b"(@0@, @1@)",&hi,&lo)
+}
+
+fn merge_call(m: &mut Engine, env: &[[usize;2]], doc: &[u8], op: usize)
+    -> Option<[usize;2]> uses alloc
+{
+    let args = array_offsets(&doc,field(&doc,op,b"args"))?;
+    let fid = unsigned(&doc,field(&doc,field(&doc,op,b"callee"),b"Fn"))?;
+    if args.len() != 2 { return None; }
+    let x = operand(&mut m,&env,&doc,field(&doc,args[0],b"Value"))?;
+    let y = operand(&mut m,&env,&doc,field(&doc,args[1],b"Value"))?;
+    let left = wide(&m,x)?;
+    let high = lane(&m,x,false)?;
+    let term = if fid == 16 {
+        let amount = text(&m,y)?;
+        let safe = concat(&high,b" < top")?;
+        domain(&mut m,&safe)?;
+        render_two(b"(credit @0@ @1@)",&left,&amount)?
+    } else {
+        if fid != 17 { return None; }
+        let right = wide(&m,y)?;
+        let second = lane(&m,y,false)?;
+        let safe = render_two(b"@0@.toNat + @1@.toNat < top.toNat",&high,&second)?;
+        domain(&mut m,&safe)?;
+        render_two(b"(coreMerge @0@ @1@)",&left,&right)?
+    };
+    limbs(&mut m,&term)
+}
+
+fn binding(m: &mut Engine, env: &mut Vec<[usize;2]>, doc: &[u8], op: usize) -> Option<()> uses alloc {
+    let dst = slot(&doc,field(&doc,op,b"dst"))?;
+    let rv = field(&doc,op,b"rv");
+    if dst == 34 && is_value(&doc,rv,b"{\"Use\":{\"Copy\":0}}") {
+        if env.len() != 135 { return None; }
+        for i in 128usize..135 {
+            if i >= env.len() { return None; }
+            let value = env[i];
+            let ok = vec_try_reserve(&mut env,1);
+            if !ok { return None; }
+            vec_push(&mut env,value);
+        }
+        return Some(());
+    }
+    let cast = field(&doc,rv,b"Cast");
+    let place = field(&doc,rv,b"Load");
+    let value = if cast < doc.len() {
+        if !is_value(&doc,field(&doc,cast,b"to"),b"\"U64\"")
+            || !is_value(&doc,field(&doc,cast,b"wrapping"),b"false") { return None; }
+        operand(&mut m,&env,&doc,field(&doc,cast,b"arg"))?
+    } else if place < doc.len() && item(&doc,field(&doc,place,b"proj"),1) < doc.len() {
+        let path = array_offsets(&doc,field(&doc,place,b"proj"))?;
+        if path.len() != 2 || slot(&doc,field(&doc,place,b"local"))? != 0 { return None; }
+        let column = slot(&doc,field(&doc,path[0],b"Field"))?;
+        let half = slot(&doc,field(&doc,path[1],b"Field"))?;
+        if column >= 7 || 128+column >= env.len() || half >= 2 { return None; }
+        let pair = env[128+column];
+        if pair[1] == 0 { return None; }
+        let value = [pair[half],0];
+        value
+    } else {
+        let evaluated = evaluate(&mut m,&env,&doc,rv,dst)?;
+        if evaluated[2] != 0 {
+            let condition = entry(&m.values,evaluated[2])?;
+            domain(&mut m,&condition)?;
+        }
+        let value = [evaluated[0],evaluated[1]];
+        value
+    };
+    if dst >= env.len() { return None; }
+    env[dst] = value;
+    Some(())
+}
+
+fn straight(m: &mut Engine, env: &mut Vec<[usize;2]>, doc: &[u8], body: &[usize], guard: bool)
+    -> Option<[usize;2]> uses alloc
+{
+    for i in 0usize..body.len() {
+        let stmt = body[i];
+        let op = one(&doc,stmt)?;
+        if op == field(&doc,stmt,b"Let") {
+            binding(&mut m,&mut env,&doc,op)?;
+        } else if guard && op == field(&doc,stmt,b"If") {
+            let test = argument(&mut m,&env,&doc,field(&doc,op,b"cond"))?;
+            let fallthrough = render_one(b"¬(@0@)",&test)?;
+            domain(&mut m,&fallthrough)?;
+        } else if !guard && op == field(&doc,stmt,b"Assign") {
+            let src = operand(&mut m,&env,&doc,field(&doc,op,b"src"))?;
+            assign(&mut env,&doc,field(&doc,op,b"place"),src)?;
+        } else if !guard && op == field(&doc,stmt,b"Call") {
+            let dst = slot(&doc,field(&doc,op,b"dst"))?;
+            let value = merge_call(&mut m,&env,&doc,op)?;
+            if dst >= env.len() { return None; }
+            env[dst] = value;
+        } else if op == field(&doc,stmt,b"Return") && i+1 == body.len() {
+            let arg = field(&doc,op,b"value");
+            if guard {
+                if !is_value(&doc,arg,b"{\"Const\":{\"Bool\":true}}") { return None; }
+                return Some([0usize,0]);
+            }
+            return operand(&mut m,&env,&doc,arg);
+        } else { return None; }
+    }
+    Some([0usize,0])
+}
+
+fn executable(doc: &[u8], fid: usize) -> Option<Vec<u8>> uses alloc {
+    let p = item(&doc,field(&doc,0,b"fns"),fid);
+    std::core_body::executable(&doc,field(&doc,p,b"body"))
+}
+
+fn output(m: &mut Engine, initial: &[[usize;2]], doc: &[u8], code: &[usize]) -> Option<Vec<u8>> uses alloc {
+    let mut env = duplicate(&initial)?;
+    let value = straight(&mut m,&mut env,&doc,&code,false)?;
+    let count = lane(&m,value,false)?;
+    let status = lane(&m,value,true)?;
+    let caller = flatten(&m,&env,128)?;
+    render_three(b"⟨@0@, @1@, @2@⟩",&caller,&count,&status)
+}
+
+pub fn publication(doc: &[u8], template: &[u8]) -> Option<Vec<u8>> {
+    if template.len() == 0 { return None; }
+    let mut m = Engine { values:pool(), touched:vec_new(), function:0,
+                         row:false, adaptive:false, room:true, visits:0, out:writer() };
+    let merge = executable(&doc,17)?;
+    let mut args = slots(&mut m)?;
+    if args.len() != 135 { return None; }
+    let x = limbs(&mut m,b"x")?;
+    let d = limbs(&mut m,b"d")?;
+    args[0] = x;
+    args[1] = d;
+    let code = array_offsets(&merge,0)?;
+    let merged = straight(&mut m,&mut args,&merge,&code,false)?;
+    let high = conditions(&mut m,2)?;
+    let pair = wide(&m,merged)?;
+    let first = replace_unique(&template,b"@MERGE@",&pair)?;
+    let second = replace_unique(&first,b"@HIGH@",&high)?;
+
+    m.row = true;
+    let mut initial = slots(&mut m)?;
+    totals(&mut m,&mut initial,128,b"s.")?;
+    let mut locals = duplicate(&initial)?;
+    if locals.len() < 2 { return None; }
+    let n = scalar(&mut m,b"n")?;
+    locals[1] = n;
+    let has = executable(&doc,15)?;
+    let body = array_offsets(&has,0)?;
+    let _ok = straight(&mut m,&mut locals,&has,&body,true)?;
+    let guard = conditions(&mut m,8)?;
+    let third = replace_unique(&second,b"@GUARD@",&guard)?;
+
+    // Typed syntax fixes the dispatch and loop boundaries. Follow the
+    // actual saved copies before initializing the local deltas to zero.
+    let batch = executable(&doc,7)?;
+    let root = array_offsets(&batch,0)?;
+    if root.len() <= 27 { return None; }
+    let dispatch = field(&batch,root[27],b"If");
+    let fast = array_offsets(&batch,field(&batch,dispatch,b"then_block"))?;
+    if fast.len() <= 7 { return None; }
+    let start = straight(&mut m,&mut initial,&batch,&root[24..26],false)?;
+    let ready = straight(&mut m,&mut initial,&batch,&fast[0..7],false)?;
+    if start[0] != 0 || ready[0] != 0 || m.visits != 0 || initial.len() != 142 { return None; }
+    let opening = flatten(&m,&initial,135)?;
+    let fourth = replace_unique(&third,b"@INITIAL@",&opening)?;
+
+    // At both exits the caller is untouched and the row has returned the
+    // current accumulator, status and next index.
+    totals(&mut m,&mut initial,135,b"d.")?;
+    let index = scalar(&mut m,b"i")?;
+    let status = scalar(&mut m,b"rc")?;
+    if initial.len() != 142 { return None; }
+    initial[9] = n;
+    initial[35] = index;
+    initial[61] = status;
+    let loop_op = field(&batch,fast[7],b"While");
+    let iteration = field(&batch,loop_op,b"body");
+    let test = field(&batch,item(&batch,iteration,20),b"If");
+    let failure = array_offsets(&batch,field(&batch,test,b"then_block"))?;
+    let refused = output(&mut m,&initial,&batch,&failure)?;
+    let required = conditions(&mut m,7)?;
+    let accepted = output(&mut m,&initial,&batch,&fast[8..fast.len()])?;
+    let again = conditions(&mut m,7)?;
+    if !equal(&again,&required) { return None; }
+    let fifth = replace_unique(&fourth,b"@DOMAIN@",&required)?;
+    let sixth = replace_unique(&fifth,b"@REFUSAL@",&refused)?;
+    let text = replace_unique(&sixth,b"@SUCCESS@",&accepted)?;
+    if text.len() == 0 { return None; }
+    Some(text)
+}
+
+// A predicate's short circuit can be reified as conjunction only when
+// its right operand is total and its false branch writes exactly false.
+fn predicate(m: &mut Engine, env: &mut Vec<[usize;2]>, doc: &[u8], code: &[usize], depth: usize)
+    -> Option<usize> uses alloc decreases depth
+{
+    if code.len() == 0 || depth == 0 { return None; }
+    let mut last = 0usize;
+    for i in 0usize..code.len() {
+        let stmt = code[i];
+        let op = one(&doc,stmt)?;
+        if field(&doc,stmt,b"Let") == op {
+            let rv = field(&doc,op,b"rv");
+            let payload = one(&doc,rv)?;
+            if payload != field(&doc,rv,b"Use") && payload != field(&doc,rv,b"Unary")
+                && payload != field(&doc,rv,b"Binary") { return None; }
+            if is_value(&doc,field(&doc,payload,b"op"),b"\"AddWrap\"") { return None; }
+            last = slot(&doc,field(&doc,op,b"dst"))?;
+            let value = evaluate(&mut m,&env,&doc,rv,last)?;
+            if last >= env.len() || value[1] != 0 || value[2] != 0 { return None; }
+            env[last] = [value[0],0];
+        } else {
+            if field(&doc,stmt,b"If") != op { return None; }
+            let condition = argument(&mut m,&env,&doc,field(&doc,op,b"cond"))?;
+            let yes = array_offsets(&doc,field(&doc,op,b"then_block"))?;
+            let mut local = duplicate(&env)?;
+            last = predicate(&mut m,&mut local,&doc,&yes,depth-1)?;
+            let dst = digits(last as u64)?;
+            let no = render_one(b"[{\"Let\":{\"dst\":@0@,\"rv\":{\"Use\":{\"Const\":{\"Bool\":false}}}}}]",&dst)?;
+            if !is_value(&doc,field(&doc,op,b"else_block"),&no) || last >= local.len() { return None; }
+            let rhs = text(&m,local[last])?;
+            let expr = render_two(b"(@0@ ∧ @1@)",&condition,&rhs)?;
+            let v = scalar(&mut m,&expr)?;
+            if last >= env.len() { return None; }
+            env[last] = v;
+        }
+    }
+    Some(last)
+}
+
+fn pure(m: &mut Engine, doc: &[u8], block: usize, payment: bool) -> Option<Vec<u8>> uses alloc {
+    let mut env = slots(&mut m)?;
+    let names = b"r.c r.w r.n r.ac r.af r.f.toNat";
+    let n = if payment { 6usize } else { 2usize };
+    for i in 0usize..n {
+        let col = if payment { i } else if i == 0 { 2usize } else { 5usize };
+        let name = std::byte_fields::column(&names,col,32)?;
+        if name.start >= name.end || name.end > names.len() || i >= env.len() { return None; }
+        let value = scalar(&mut m,&names[name.start..name.end])?;
+        env[i] = value;
+    }
+    let code = std::core_body::executable(&doc,block)?;
+    let body = array_offsets(&code,0)?;
+    if body.len() < 2 { return None; }
+    let _last = predicate(&mut m,&mut env,&code,&body[0..body.len()-1],128)?;
+    let ret = field(&code,body[body.len()-1],b"Return");
+    argument(&mut m,&env,&code,field(&code,ret,b"value"))
+}
+
+// The true arm passes the original mutable accumulator and all nine
+// operands by a direct tail call. Only its fallthrough is translated.
+fn tail_call(doc: &[u8], stmt: usize) -> Option<()> uses alloc {
+    let branch = field(&doc,field(&doc,stmt,b"kind"),b"If");
+    if !is_value(&doc,field(&doc,branch,b"cond"),b"{\"Copy\":10}")
+        || !is_value(&doc,field(&doc,branch,b"else_block"),b"[]") { return None; }
+    let code = std::core_body::executable(&doc,field(&doc,branch,b"then_block"))?;
+    let ops = array_offsets(&code,0)?;
+    if ops.len() != 2 || !is_value(&code,ops[1],b"{\"Return\":{\"value\":{\"Copy\":11}}}") { return None; }
+    let call = field(&code,ops[0],b"Call");
+    let keys = member_offsets(&code,call)?;
+    if keys.len() != 4 || !is_value(&code,field(&code,call,b"callee"),b"{\"Fn\":20}")
+        || !is_value(&code,field(&code,call,b"dst"),b"11")
+        || !is_value(&code,field(&code,call,b"ghost_args"),b"[]") { return None; }
+    let args = array_offsets(&code,field(&code,call,b"args"))?;
+    if args.len() != 10 || !is_value(&code,args[0],b"{\"Mut\":{\"local\":0,\"proj\":[]}}") { return None; }
+    for i in 1usize..10 {
+        let index = digits(i as u64)?;
+        let expected = render_one(b"{\"Value\":{\"Copy\":@0@}}",&index)?;
+        if i >= args.len() || !is_value(&code,args[i],&expected) { return None; }
+    }
+    Some(())
+}
+
+pub fn adaptive(doc: &[u8], function: usize, fid: usize) -> Option<Vec<u8>> {
+    if fid < 18 || fid > 21 { return None; }
+    let mut m = Engine { values:pool(), touched:vec_new(), function:function,
+                         row:fid >= 20, room:true, adaptive:fid >= 20, visits:0, out:writer() };
+    let block = field(&doc,function,b"body");
+    if fid < 20 {
+        let value = pure(&mut m,&doc,block,fid == 18)?;
+        if value.len() == 0 { return None; }
+        return Some(value);
+    }
+    let mut env = init(&mut m)?;
+    if env.len() < 10 { return None; }
+    let left = scalar(&mut m,b"left")?;
+    env[9] = left;
+    let body = array_offsets(&doc,block)?;
+    let start = if fid == 21 { 1usize } else { 0usize };
+    let skip = if fid == 21 { 3usize } else { 0usize };
+    if body.len() <= start { return None; }
+    if start == 1 { tail_call(&doc,body[0])?; }
+    m.touched = std::bytes::repeat(0,doc.len())?;
+    run(&mut m,env,&doc,&body[start..body.len()],256)?;
+    let sites = std::core_sites::scan(&doc,block)?;
+    if sites.statements.len() <= skip { return None; }
+    for i in skip..sites.statements.len() {
+        if i >= sites.statements.len() { return None; }
+        let pos = sites.statements[i];
+        if pos >= m.touched.len() || m.touched[pos] == 0 { return None; }
+    }
+    let value = std::byte_writer::take(&mut m.out)?;
+    if value.len() == 0 { return None; }
+    Some(value)
+}

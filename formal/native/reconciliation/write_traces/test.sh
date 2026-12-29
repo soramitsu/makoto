@@ -14,7 +14,7 @@ fi
 cd "$work"
 for mode in project paths selectors; do
     jq -acn --slurpfile terms "$here/terms.jsonl" --arg mode "$mode" \
-        -f "$here/fixture.jq" >"$mode"
+        -f "$here/fixture.jq" >"./$mode"
 done
 cp project contracts
 jq -acs . "$here/terms.jsonl" >terms
@@ -52,8 +52,34 @@ selectors .[0][0]="SVL"
 selectors .[-1]=.[0]
 EDITS
 echo "Matched 3,386 histories, 274 traces, 3,909 decoder paths and 1,769 selectors. Rejected 13 mutations."
+
+# Reuse the same postorder numbering as the archived table. The earlier
+# independent generator supplies both the product and Lean source digests.
+jq -cnf "$here/ranges.jq" > population
+jq -c '[.[0],[]]' population > histories
+"$checker" writes histories > definitions
+head -n 1 definitions > keys
+jq -cs '.[0]+[.[1]]' population keys > ranges
+"$checker" ranges ranges > generated
+head -n 1 generated | jq -cS . > products
+tail -n +2 generated > lemmas
+test "$(shasum -a 256 products | cut -d' ' -f1)" = cb92df74a39228116f6ac13e3b8a10ebfc6348893e299aa791e40d1f4c801664
+test "$(shasum -a 256 lemmas | cut -d' ' -f1)" = d5e52bdeba0b0cca0fc6b0f8136541ee8a36b868958f958a18ab74ca3c00e16e
+while read -r edit; do
+    jq -c "$edit" ranges > changed
+    reject ranges
+done < "$here/range-edits.txt"
+printf '%s\n' '["mpz_mul_2exp(*rop, op1, mpz_get_ui(op2));",["shl_int(x);","shl_int(y);","shl_int(z);"]]' > c
+"$checker" range-source c > checked
+grep -qx ok checked
+for edit in '.[0]="shift"' '.[1][1]="x << 2"' '.[1]|=.[1:]'; do
+    jq -c "$edit" c > changed
+    reject range-source
+done
+echo "Matched 4,840 integer alternatives, 93 lemmas and three signed shifts. Rejected 17 mutations."
+
 if [ "${WRITE_CHECK_LEAN:-0}" = 1 ]; then
-    export LEAN_PATH=$work LEAN_NUM_THREADS=1
+    export LEAN_PATH="$work" LEAN_NUM_THREADS=1
     tail -n +2 writes.out >ExecutionWritesRows.lean
     tail -n +2 selectors.out >InnerLengthRows.lean
     tail -n +2 paths.out >PathRows.lean

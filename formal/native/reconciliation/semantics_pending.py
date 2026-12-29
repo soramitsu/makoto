@@ -5,7 +5,6 @@ from pathlib import Path
 import re
 import operand_proofs as proof
 import semantics_ir as ir
-import semantics_flow as control
 from operand_proofs import HERE, check, read, digest
 
 REPORT = "b030cc561466f65e5a9918da7ca979a13ae5bc3115315283d23bde1af4c67e61"
@@ -175,14 +174,14 @@ def main():
     m.add_argument("--out",type=Path)
     m.add_argument("--archive",type=Path)
     a = p.parse_args()
-    read(a.flow/"report.json",1<<20,control.REPORT)
+    read(a.flow/"report.json",1<<20,ir.FLOW_REPORT)
     raw = ir.restore(a.ir/"armv9.ll.gz")
     check(digest(raw)==ir.MODULES["armv9.ll"] and
           b"%struct.sbits = type { i64, i64 }\n" in raw and
           b"%struct.ztuple_z8z5boolzCz0z5sbv64z9 = type { i8, %struct.sbits }\n" in raw,
           "other model or ABI")
     stats,details = inventory(raw)
-    report = dict(parent=control.REPORT,ir=ir.REPORT,stats=stats,mutations=mutations())
+    report = dict(parent=ir.FLOW_REPORT,ir=ir.REPORT,stats=stats,mutations=mutations())
     modules = {"SemanticsPending":read(HERE/"SemanticsPending.lean",1<<20).decode()}
     print(stats["counts"],flush=True)
     proof.seal(a,REPORT,modules,dict(writes=details),report,IMPORTS,CONTROLS)

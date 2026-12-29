@@ -35,3 +35,9 @@ and the hashes of both outputs with the original evaluator. It checks
 invalid tags, changed code and layouts, incomplete coverage, loader
 changes and an executable edit that breaks a byte equality. Run the
 second command above with a complete image for independent replay.
+
+The `baselines CORE` mode returns the unmodified source values in order,
+the 104-byte SHA-256 context followed by four 216-byte SHA-512 contexts
+in tag order. Digest replay uses these bytes without depending on the
+linked constructor implementation. The test compares them with the five
+individual `source` invocations and rejects a duplicate constructor.

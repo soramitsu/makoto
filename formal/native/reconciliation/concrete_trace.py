@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 import re
 
-from open_operands import check
+from execution_dimensions import check
 from operand_proofs import run_checker, serialized
 
 

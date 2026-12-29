@@ -73,4 +73,43 @@ sed 's/268435519/0/' baseline >bad
 reject snapshot bad
 sed 's/true/false/' recent >bad
 reject current bad
-echo 'Matched 29 entry steps, 116 sites, 1,308 cases, 633 taken and both branch reports.'
+
+# The profile probe checks three helpers on four 64-bit control words.
+for reg in BRBFCR_EL1 MDCR_EL3 PMBLIMITR_EL1 PMSIDR_EL1; do
+    echo "struct z${reg}_Type {uint64_t zbits;};"
+done >regs
+cat regs kind >types
+"$bin" profile-header types >actual
+cmp kind actual
+cat regs types >bad
+reject profile-header bad
+sed 's/MDCR_EL3/MDCR_EL2/' types >bad
+reject profile-header bad
+reject profile-runtime types
+
+echo '{"BRBFCR_EL1":0,"MDCR_EL3":268435456,"PMBLIMITR_EL1":0,"PMSIDR_EL1":16998479,"cases":[320,768,768],"changes":[160,192,192]}' >profile
+"$bin" observed-snapshot profile >actual
+cmp profile actual
+sed 's/16998479/18446744073709551615/' profile >new
+"$bin" observed-current new >actual
+cmp new actual
+reject observed-snapshot new
+for edit in 's/EL1":0/EL1":128/' 's/268435456/4294967296/' 's/268435456/8589934592/' \
+            's/LIMITR_EL1":0/LIMITR_EL1":1/' 's/16998479/18446744073709551616/' \
+            's/16998479/-1/' 's/16998479/false/' 's/320/321/' 's/192/192.0/' \
+            's/"cases"/"changes"/' 's/160/159/' 's/{/{"extra":0,/'; do
+    sed "$edit" profile >bad
+    reject observed-current bad
+done
+echo '{"model":"pinned","sources":{"kind.h":"header"}}' >inputs
+jq --slurpfile profile profile '.+{observed:$profile[0],trusted_object:false,object:("a"*64)}' inputs >report
+test "$("$bin" profile-snapshot inputs report)" = ok
+test "$("$bin" profile-current inputs report)" = ok
+for patch in '.model="other"' '.extra=null' '.sources={}' '.trusted_object=1' '.object=("A"*64)' \
+             '.object=("a"*63)' '.observed.changes[0]=159' 'del(.observed)' ; do
+    jq "$patch" report >bad
+    reject profile-current inputs bad
+done
+sed 's/"kind.h":/"kind.h":"header","kind.h":/' report >bad
+reject profile-current inputs bad
+echo 'Matched 29 entry steps, 116 sites, 1,308 cases, 633 taken and both guard profiles.'

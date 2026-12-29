@@ -1,6 +1,6 @@
-// Independent integer and floating-point oracles supply the 15 result
-// fields. Generate the setup instructions and all intervening machine
-// states in the observer's 111-word little-endian layout.
+mod lanes;
+// Generate setup instructions and all intervening machine states
+// in the observer's 111-word little-endian layout.
 use std::byte_writer::writer;
 use std::byte_writer::put;
 use std::byte_writer::hexadecimal;
@@ -221,9 +221,317 @@ fn observer(data: &[u8], assembly: &[u8], host: &[u8]) -> Option<Vec<u8>> uses a
     concat(&first,&source)
 }
 
+// Each batch carries a continuation cursor and a sequence of packets.
+// The two bytes before a packet identify the trial and the trapping
+// lane. 255 means that no lane trapped.
+fn push(out: &mut Vec<u8>, p: &Program, kind: u8, lane: u8) -> Option<()> uses alloc {
+    if p.words.len() > 2048 || p.words.len() % 4 != 0 { return None; }
+    let n = p.words.len()/4;
+    if p.snapshots.len() != (n+1)*888 { return None; }
+    let mut prefix = [kind,lane,0u8,0,0,0];
+    let ok = store32(&mut prefix,2,n as u32);
+    let head = append(&mut out,&prefix);
+    let words = append(&mut out,&p.words);
+    let trace = append(&mut out,&p.snapshots);
+    if !ok || !head || !words || !trace { return None; }
+    Some(())
+}
+
+fn batches(raw: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if raw.len() <= 120 || (raw.len()-120) % 136 != 0 { return None; }
+    let mut out = std::bytes::repeat(0,4)?;
+    let mut i = 120usize;
+    while i < raw.len()
+        decreases raw.len()-i
+    {
+        if i < 120 || raw.len() < 120 { return None; }
+        let limit = if raw.len()-i > 8704 { i+8704 } else { raw.len() };
+        if limit <= i || limit > raw.len() { return None; }
+        let data = concat(&raw[0..120],&raw[i..limit])?;
+        let p = trial(&data)?;
+        push(&mut out,&p,0,255)?;
+        i = limit;
+    }
+    Some(out)
+}
+
+// Each invalid word must trap. Disable the extension once per distinct
+// active tag, in first occurrence order.
+fn traps(data: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if data.len() < 8 || (data.len()-8)%16 != 0 { return None; }
+    let rows = (data.len()-8)/16;
+    let invalid = load64(&data,0);
+    if rows > 3420 || invalid > rows as u64 { return None; }
+    let mut seen = [false;2048];
+    let mut out = std::bytes::repeat(0,4)?;
+    for i in 0usize..rows {
+        if i >= 3420 { return None; }
+        let start = 8+16*i;
+        if start+16 > data.len() { return None; }
+        let tag = load64(&data,start+8);
+        let disabled = i as u64 >= invalid;
+        if tag >= 2048 { return None; }
+        if disabled {
+            if seen[tag as usize] { continue; }
+            seen[tag as usize] = true;
+        }
+        let p = trap(&data[start..start+16],disabled)?;
+        push(&mut out,&p,if disabled { 11 } else { 10 },255)?;
+    }
+    Some(out)
+}
+
+fn seed(index: usize) -> Option<[u64;15]> uses alloc {
+    if index >= 4 { return None; }
+    let raw = seeds()?;
+    if raw.len() != 480 { return None; }
+    frame(&raw[120*index..120*(index+1)])
+}
+
+fn answer(f: &lanes::Form, before: [u64;15]) -> Option<[u64;15]> {
+    let src = [before[6],before[7]];
+    let dst = [before[4],before[5]];
+    let values = lanes::convert(&f,src,dst,before[13])?;
+    let mut after = before;
+    after[4] = values[0];
+    after[5] = values[1];
+    after[14] = after[14] | values[2];
+    Some(after)
+}
+
+fn answers(forms: &[lanes::Form]) -> Option<Vec<u8>> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    for j in 0usize..4 {
+        let before = seed(j)?;
+        for i in 0usize..forms.len() {
+            if i >= forms.len() { return None; }
+            let after = answer(&forms[i],before)?;
+            let ok = append_words64(&mut out,&after);
+            if !ok { return None; }
+        }
+    }
+    Some(out)
+}
+
+// Restore the destination and exception state between conversions.
+// Consecutive sets of 64 observations reproduce the paired host order.
+fn samples(out: &mut Vec<u8>, forms: &[lanes::Form], before: [u64;15], kind: u8) -> Option<()> uses alloc {
+    if forms.len() <= 64 || forms.len() > 96 { return None; }
+    for group in 0usize..2 {
+        let mut p = initial()?;
+        setup(&mut p,&before)?;
+        let end = if group == 0 { 64usize } else { forms.len() };
+        for i in 64*group..end {
+            if i >= forms.len() { return None; }
+            let after = answer(&forms[i],before)?;
+            reset(&mut p,before[0])?;
+            p.state[47] = after[4];
+            p.state[48] = after[5];
+            p.state[12] = after[14];
+            emit(&mut p,forms[i].word,forms[i].tag)?;
+        }
+        push(&mut out,&p,kind,255)?;
+    }
+    Some(())
+}
+
+fn merge(forms: &[lanes::Form]) -> Option<Vec<u8>> uses alloc {
+    let mut out = std::bytes::repeat(0,4)?;
+    for j in 1usize..4 {
+        let mut before = seed(j)?;
+        for rounding in 0usize..4 {
+            before[13] = 4 | ((rounding as u64) << 22);
+            samples(&mut out,&forms,before,1)?;
+        }
+    }
+    Some(out)
+}
+
+fn half_targets(forms: &[lanes::Form], lanes_count: usize) -> Option<[usize;12]> {
+    let mut seen = [false;12];
+    let mut targets = [0usize;12];
+    let mut n = 0usize;
+    for i in 0usize..forms.len() {
+        if i >= forms.len() { return None; }
+        if forms[i].width != 16 || forms[i].count != lanes_count { continue; }
+        let key = 2*(forms[i].mode as usize) + (if forms[i].unsigned { 1usize } else { 0usize });
+        if key >= 12 || seen[key] || n >= 12 { return None; }
+        seen[key] = true;
+        targets[n] = i;
+        n += 1;
+    }
+    if n != 12 { return None; }
+    Some(targets)
+}
+
+// Build one page of the exhaustive 16-bit sweep without keeping all
+// 2,457,600 instruction snapshots in memory. Pack consecutive values
+// least significant lane first, including the final short program.
+fn sweep(forms: &[lanes::Form], n: usize, first: usize) -> Option<Vec<u8>> uses alloc {
+    if (n != 1 && n != 4 && n != 8) || first >= 65536 { return None; }
+    let stride = n*15;
+    if stride == 0 || first % stride != 0 { return None; }
+    let targets = half_targets(&forms,n)?;
+    let mut cursor = first;
+    let mut out = std::bytes::repeat(0,4)?;
+    for page in 0usize..32 {
+        if cursor >= 65536 { break; }
+        let mut p = initial()?;
+        for group in 0usize..15 {
+            if cursor >= 65536 { break; }
+            let mut src = [0u64;2];
+            for j in 0usize..n {
+                if j >= 8 || cursor > 65535 { return None; }
+                let shift = ((j%4)*16) as u32;
+                src[j/4] = src[j/4] | (((cursor+j) as u64) <<% shift);
+            }
+            immediate(&mut p,0,src[0])?;
+            p.state[49] = src[0];
+            p.state[50] = 0;
+            emit(&mut p,0x9e670001,295)?;
+            if n == 8 {
+                immediate(&mut p,0,src[1])?;
+                p.state[50] = src[1];
+                emit(&mut p,0x9eaf0001,295)?;
+            }
+            for j in 0usize..12 {
+                let k = targets[j];
+                if k >= forms.len() { return None; }
+                p.state[12] = 0;
+                emit(&mut p,0xd51b443f,702)?;
+                let dest = [p.state[47],p.state[48]];
+                let values = lanes::convert(&forms[k],src,dest,0)?;
+                p.state[47] = values[0];
+                p.state[48] = values[1];
+                p.state[12] = values[2];
+                emit(&mut p,forms[k].word,forms[k].tag)?;
+            }
+            if cursor > 65535 || n > 8 { return None; }
+            cursor += n;
+        }
+        push(&mut out,&p,if n == 1 { 2 } else if n == 4 { 3 } else { 4 },255)?;
+    }
+    if cursor > 65536 || cursor <= first { return None; }
+    if cursor < 65536 {
+        let ok = store32(&mut out,0,cursor as u32);
+        if !ok { return None; }
+    }
+    Some(out)
+}
+
+fn controlled(bits: u64, low: u64, high: u64) -> Option<[u64;15]> uses alloc {
+    let mut before = seed(2)?;
+    before[6] = low;
+    before[7] = high;
+    before[13] = bits;
+    before[14] = 1 << 27;
+    Some(before)
+}
+
+fn controls(forms: &[lanes::Form], first: usize) -> Option<Vec<u8>> uses alloc {
+    if first >= 64 || first%4 != 0 { return None; }
+    let mut out = std::bytes::repeat(0,4)?;
+    let bits = [0u32,1,2,19,24,26];
+    for i in first..first+4 {
+        let mut control = 0u64;
+        for j in 0usize..6 {
+            if ((i >> (j as u32)) & 1) != 0 { control = control | (1u64 <<% bits[j]); }
+        }
+        let a = controlled(control,1,0)?;
+        let b = controlled(control,0x0000000180000001,0x8000000000000001)?;
+        let c = controlled(control,0x7ff0000000000001,0x7c017e007c00fc00)?;
+        samples(&mut out,&forms,a,5)?;
+        samples(&mut out,&forms,b,5)?;
+        samples(&mut out,&forms,c,5)?;
+    }
+    if first+4 < 64 {
+        let ok = store32(&mut out,0,(first+4) as u32);
+        if !ok { return None; }
+    }
+    Some(out)
+}
+
+// Stop at the first lane raising an enabled event. In earlier lanes
+// the exactly represented value 1.5 sets IXC before an invalid trap.
+fn exception(out: &mut Vec<u8>, form: &lanes::Form, lane: usize, event: u8) -> Option<()> uses alloc {
+    let width = form.width;
+    if lane >= form.count || lane >= 8 || width > 64 || event >= 4 { return None; }
+    let special = if width == 16 { 0x7c00u64 } else if width == 32 { 0x7f800000u64 } else { 0x7ff0000000000000u64 };
+    let half = if width == 16 { 0x3e00u64 } else if width == 32 { 0x3fc00000u64 } else { 0x3ff8000000000000u64 };
+    let token = if event == 0 { special | 1 } else if event == 1 { special }
+                else if event == 2 { half } else { 1u64 };
+    let control = if event < 2 { 256u64 } else if event == 2 { 4096u64 } else { 0x1008000u64 };
+    let offset = (lane as u32)*%width;
+    let mut src = [0u64;2];
+    if offset >= 128 { return None; }
+    src[(offset/64) as usize] = token <<% (offset%64);
+    let earlier = lane > 0 && event < 2;
+    if earlier { src[0] = src[0] | half; }
+    let before = controlled(control | 4,src[0],src[1])?;
+    let mut p = initial()?;
+    setup(&mut p,&before)?;
+    reset(&mut p,before[0])?;
+    p.state[7] = 0xb2800000 | ((control >> 8) & 255);
+    p.state[9] = p.state[0];
+    p.state[10] = 0x3cd | (before[12] <<% 28);
+    if earlier { p.state[12] = p.state[12] | 16; }
+    emit(&mut p,form.word,form.tag)?;
+    push(&mut out,&p,6+event,lane as u8)
+}
+
+fn exceptions(forms: &[lanes::Form], first: usize) -> Option<Vec<u8>> uses alloc {
+    if first >= 80 || first % 8 != 0 || forms.len() != 80 { return None; }
+    let mut out = std::bytes::repeat(0,4)?;
+    for i in first..first+8 {
+        if i >= forms.len() { return None; }
+        for lane in 0usize..forms[i].count {
+            for j in 0usize..4 {
+                if j == 3 && forms[i].width == 16 { continue; }
+                exception(&mut out,&forms[i],lane,j as u8)?;
+            }
+        }
+    }
+    if first+8 < 80 {
+        let ok = store32(&mut out,0,(first+8) as u32);
+        if !ok { return None; }
+    }
+    Some(out)
+}
+
+fn conversions(mode: &[u8], data: &[u8]) -> Option<Vec<u8>> uses alloc,env {
+    let doc = std::json_object::checked(&data)?;
+    let fixed = equal(&mode,b"controls") || equal(&mode,b"exceptions");
+    let inputs = lanes::read(&doc,fixed)?;
+    if equal(&mode,b"answers") { return answers(&inputs); }
+    if equal(&mode,b"merge") { return merge(&inputs); }
+    let cursor = std::decimal::argument(3,65535)?;
+    if equal(&mode,b"controls") { return controls(&inputs,cursor as usize); }
+    if equal(&mode,b"exceptions") { return exceptions(&inputs,cursor as usize); }
+    let n = std::decimal::argument(4,8)?;
+    sweep(&inputs,n as usize,cursor as usize)
+}
+
 fn run(mode: &[u8]) -> Option<Vec<u8>> uses env, fs, alloc {
     if equal(&mode,b"seeds") { return seeds(); }
     let data = read_argument(2,usize::MAX)?;
+    if equal(&mode,b"oracles") {
+        // The archive identifies the historical producers. Bind the
+        // replacements separately before reproducing those fields.
+        let doc = std::json_object::checked(&data)?;
+        let root = std::file_args::path_argument(3)?;
+        let inputs = std::json_value::encoded(&doc,std::json::field(&doc,0,b"sources"))?;
+        let names = std::json_value::member_offsets(&inputs,0)?;
+        if names.len() == 0 || !std::file_manifest::verify(&root,&inputs,false,1048576) { return None; }
+        return std::json_value::encoded(&doc,std::json::field(&doc,0,b"recorded"));
+    }
+    if equal(&mode,b"groups") { return batches(&data); }
+    if equal(&mode,b"traps") { return traps(&data); }
+    if equal(&mode,b"answers") || equal(&mode,b"merge") || equal(&mode,b"sweep") ||
+       equal(&mode,b"controls") || equal(&mode,b"exceptions") { return conversions(&mode,&data); }
+    if equal(&mode,b"forms") {
+        let doc = std::json_object::checked(&data)?;
+        return lanes::classify(&doc);
+    }
     if equal(&mode,b"observer") {
         let assembly = read_argument(3,usize::MAX)?;
         let host = read_argument(4,usize::MAX)?;

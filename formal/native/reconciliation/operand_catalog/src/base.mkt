@@ -1,0 +1,88 @@
+use std::byte_fields::line;
+use std::byte_fields::digit_run;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::starts_with;
+use std::bytes::equal;
+use std::decimal::canonical_u64;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::same;
+
+fn fallback(text: &[u8]) -> Option<u64> uses alloc {
+    let mut found = 312u64;
+    let mut p = 0usize;
+    while p < text.len()
+        decreases text.len()-p
+    {
+        let span = line(&text,p)?;
+        let row = std::bytes::copy(&text[p..span.end])?;
+        p = span.next;
+        if !starts_with(&row,b"def a") { continue; }
+        let n = digit_run(&row,5,10)?;
+        if n.end <= 5 || n.end > row.len() { return None; }
+        if !equal(&row[n.end..row.len()],b" : Slot := .other") { continue; }
+        if found != 312 { return None; }
+        found = canonical_u64(&row[5..n.end])?;
+        if found >= 312 { return None; }
+    }
+    if found >= 312 { return None; }
+    Some(found)
+}
+
+pub fn primary(text: &[u8], doc: &[u8]) -> Option<Vec<u8>> {
+    if text.len() == 0 || doc.len() == 0 { return None; }
+    let other = fallback(&text)?;
+    let offsets = array_offsets(&doc,0)?;
+    if offsets.len() != 4651 { return None; }
+    let mut seen = [0usize;312];
+    let mut count = 0usize;
+    let mut out = writer();
+    put(&mut out,b"[");
+    let mut p = 0usize;
+    while p < text.len()
+        decreases text.len()-p
+    {
+        let span = line(&text,p)?;
+        let row = std::bytes::copy(&text[p..span.end])?;
+        p = span.next;
+        if !starts_with(&row,b"  [a") { continue; }
+        if count >= offsets.len() { return None; }
+        let terms = array_offsets(&doc,offsets[count])?;
+        if terms.len() == 0 { return None; }
+        if count > 0 { put(&mut out,b","); }
+        count += 1;
+        put(&mut out,b"[");
+        let mut at = 3usize;
+        for i in 0usize..terms.len() {
+            if i >= terms.len() || at >= row.len() || row[at] != 97 { return None; }
+            let n = digit_run(&row,at+1,10)?;
+            if n.end <= at+1 || n.end >= row.len() { return None; }
+            let id = canonical_u64(&row[at+1..n.end])?;
+            let k = id as usize;
+            if k >= 312 || terms[i] == 0 { return None; }
+            if seen[k] > 0 && !same(&doc,seen[k],terms[i]) { return None; }
+            seen[k] = terms[i];
+            if (id == other) != is_value(&doc,terms[i],b"[\"other\"]") { return None; }
+            if i > 0 { put(&mut out,b","); }
+            if id == other { put(&mut out,b"null"); }
+            else {
+                put(&mut out,b"\"b");
+                number(&mut out,id);
+                put(&mut out,b"\"");
+            }
+            let separator = if i+1 == terms.len() { 93u8 } else { 44u8 };
+            if row[n.end] != separator { return None; }
+            at = n.end+1;
+        }
+        put(&mut out,b"]");
+    }
+    for i in 0usize..312usize {
+        if seen[i] == 0 { return None; }
+    }
+    if count != 4651 { return None; }
+    put(&mut out,b"]\n");
+    finish(out)
+}

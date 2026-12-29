@@ -10,13 +10,9 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 if __package__:
-    from . import count_verify, delta_checked, delta_columns, delta_core, delta_row, carry_run
+    from . import count_verify, carry_run
 else:
     import count_verify
-    import delta_checked
-    import delta_columns
-    import delta_core
-    import delta_row
     import carry_run
 
 import delta
@@ -24,29 +20,19 @@ import mixes
 
 HERE = Path(__file__).resolve().parent
 verify, expect, require = count_verify.verify, count_verify.expect, count_verify.require
-MANIFESTS = {
-    "run": "68298d71ee374b2caab39110fe529c951b9d70de00628c3858196216f8d623de",
-    "count-run": "e7f6a5ba3f610795f842d41e04800fcb233eb31e89c9fb751bda79a98ef2f327",
-    "delta-run": "e0676329e6faa0ad46b6b46fbca14def0bcfb84dfa90a65da9e36da843bf061d",
-}
-PRINTS = {
-    "Batch": ("Batch", "recordBatchPure Machine.returns.unique Exact.every recordBatch "
-              "Exact.bounds Exact.projection"),
-    "Spec": ("Batch", ""),
-    "Headroom": ("Batch", "hasRoom_iff roomStepEq roomRemaining roomFast headroomBatch"),
-    "Totals": ("Batch", "batchResult Exact.totals Exact.validRows Exact.conserves"),
-    "DeltaLedger": ("Batch.DeltaLedger", "creditExact mergeExact capacity Live.next Live.receipts "
-                    "Live.amounts Live.restore status accepted exactScan batch"),
-    "DeltaPublish": ("Batch.DeltaPublish", "guardEq initialEq mergeEq safe refusal success"),
-    "DeltaExecution": ("Batch.DeltaExecution", "heads completed stopped exactRun batch"),
-    "DeltaRow": ("Batch.DeltaRow", "addEq rowEq liveEq"),
-    "DeltaBatch": ("Batch.DeltaBatch", "rowCall loopEq runEq batch exact_iff sums"),
-    "DeltaColumns": ("Batch.DeltaColumns", "validShape invalidShape reads stopped slowReads slowStopped"),
-    "DeltaInput": ("Batch.DeltaInput", "loopEq invalid selected fallback batch noFault"),
-    "DeltaChecked": ("Batch.DeltaChecked", "addEq rowEq"),
-    "DeltaTotal": ("Batch.DeltaTotal", "heads completed stopped exactRun batch"),
-    "DeltaStream": ("Batch.DeltaStream", "extend chunks regroup retry"),
-}
+ROWS = HERE / "delta_rows"
+DELTA_CORE = "sha256:22057d9b6fd941ca33830f4387c0885f78b795d2df7fb15e63a1fae5f154bb0e"
+count_core = count_verify.count_core
+PLAN = (HERE / "proof_series/derivations.json").read_bytes()
+DERIVATIONS = json.loads(PLAN)
+MANIFESTS = DERIVATIONS["manifests"]
+
+
+def module_plan(stage):
+    return {name: tuple(row) for name, row in DERIVATIONS[stage].items()}
+
+
+PRINTS = module_plan("delta")
 
 
 def source(root):
@@ -62,15 +48,40 @@ def source(root):
                                  Path(tmp) / "expected", root / "count-run")
 
 
+def project_core(mode, programs, *sources, args=()):
+    return verify.run_checker("reconciliation/delta_rows", [mode, *args],
+                              [count_core.source.canonical(p) for p in programs], trailing=sources)
+
+
+def checked_module(program):
+    return project_core("checked-release", [program], ROWS / "program.json",
+                        HERE / "DeltaChecked.lean.in", HERE / "GroupedCore.lean.in")
+
+
 def projections(root):
-    args = (root / "delta-run/package", root / "count-run/package")
-    terms, core = delta_core.generate(*args)
-    row, detail = delta_row.generate(*args)
-    columns, reads = delta_columns.generate(*args)
-    checked, fallback = delta_checked.generate(*args)
+    program, digest = count_core.room.carry_core.read(root / "delta-run/package")
+    previous, pinned = count_core.room.carry_core.read(root / "count-run/package")
+    expect("delta Core", [digest, pinned], [DELTA_CORE, count_core.CORE])
+    for key in ("package", "types"):
+        expect("delta " + key, program[key], previous[key])
+    count_core.room.compare(previous, previous, grouped=True, count_first=True)
+    terms, core = json.loads(project_core(
+        "publish", [program], ROWS / "program.json", ROWS / "changes.json", HERE / "DeltaPublish.lean.in"))
+    bindings = {"core": digest, "baseline": pinned}
+    core.update(bindings)
+    checked = project_core("compare", [program, previous],
+                           HERE / "DeltaChecked.lean.in", HERE / "GroupedCore.lean.in").decode()
+    row, edits = json.loads(project_core("room", [program], HERE / "DeltaRow.lean.in", ROWS / "edits.json"))
+    columns, changes, visits, bounds = json.loads(project_core("columns", [program], HERE / "DeltaColumns.lean.in"))
+
+    def projected(*names):
+        return {**bindings, "sites": {name: core["sites"][name] for name in names}}
+
+    fallback = projected("add_wide", "record_one")
+    detail = dict(projected("add_room", "record_room"), controls=[edit[0] for edit in edits])
+    reads = {**bindings, "sites": {"record_batch": visits}, "bounds_checks": bounds,
+             "controls": [edit[0] for edit in changes]}
     for key, info in (("row", detail), ("columns", reads), ("fallback", fallback)):
-        expect(key + " program bindings", [info["core"], info["baseline"]],
-               [core["core"], core["baseline"]])
         core[key] = info
     expect("projected rows", detail["sites"], {"add_room": 11, "record_room": 92})
     expect("projected reads", reads["sites"], {"record_batch": 79})
@@ -87,17 +98,16 @@ def projections(root):
     return modules, core
 
 
+def derivation(stage, out, modules, lean, **metadata):
+    """Bind trusted source bytes and this run's Lean observations in Makoto."""
+    sources = {name: text.decode() for name, text in modules.items()}
+    inputs = [PLAN, verify.encoded(sources), verify.encoded(dict(metadata, lean=lean))]
+    return json.loads(verify.run_checker("reconciliation/proof_series", ["derive", stage],
+                                         inputs, trailing=[out]))
+
+
 def report(out, modules, core, lean):
-    require(lean.startswith("Lean (version 4.30.0,"), "unexpected Lean toolchain")
-    checked = {}
-    for name, text in modules.items():
-        require((out / (name + ".lean")).read_bytes() == text, name + " source differs")
-        checked[name] = {
-            "sha256": {ext: mixes.digest(out / (name + "." + ext))
-                       for ext in ("lean", "olean", "log")},
-            "theorems": count_verify.checked(name, out, prints=PRINTS),
-        }
-    return {"lean": lean, "manifests": MANIFESTS, "projection": core, "modules": checked}
+    return derivation("delta", out, modules, lean, projection=core)
 
 
 def build(root, out, lean_bin):
@@ -112,13 +122,33 @@ def build(root, out, lean_bin):
     return result
 
 
+def build_induction(root, out, lean_bin):
+    """Regenerate Delta, then check the conditional adaptive induction in the same directory."""
+    require(not out.exists(), "use a fresh output directory")
+    previous = build(root, out, lean_bin)
+    modules = {name: (HERE / (name + ".lean")).read_bytes() for name in module_plan("induction")}
+    for name, source in modules.items():
+        (out / (name + ".lean")).write_bytes(source)
+    proved = verify.prove(modules, {}, out.resolve(), lean_bin.resolve())
+    record = derivation("induction", out, modules, proved["lean"], prior=previous)
+    (out / "adaptive-induction.json").write_text(json.dumps(record, sort_keys=True, indent=2) + "\n")
+    return record
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--induction", action="store_true", help=build_induction.__doc__)
     for option in ("archive", "output", "lean-bin"):
         parser.add_argument("--" + option, type=Path, required=True)
     args = parser.parse_args()
     if args.output.exists():
         parser.error("use a fresh output directory")
-    result = build(args.archive, args.output, args.lean_bin)
-    print("Modules checked", len(result["modules"]))
-    print("Dependency reports", sum(len(m["theorems"]) for m in result["modules"].values()))
+    if args.induction:
+        result = build_induction(args.archive, args.output, args.lean_bin)
+        print("Delta Core", result["delta_core"])
+        print("Checked modules", result["total_modules"], "dependency reports", result["total_reports"])
+        print("Conditional on the four local path equations. See", args.output / "adaptive-induction.json")
+    else:
+        result = build(args.archive, args.output, args.lean_bin)
+        print("Modules checked", len(result["modules"]))
+        print("Dependency reports", sum(len(m["theorems"]) for m in result["modules"].values()))

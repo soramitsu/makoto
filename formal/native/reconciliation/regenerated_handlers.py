@@ -33,7 +33,7 @@ operands, pin = projection.operands, projection.pin
 
 
 def read_proofs(bundle):
-    _, full, memory, helpers, _ = operands.branch_replay.inputs(bundle)
+    _, full, memory, helpers, _ = operands.branch_helpers.replay_inputs(bundle)
     deps = full | memory | helpers
     extra = operands.extension(pin.read(bundle/"arm64/operands/branch-operands.json",
                                         1 << 20, operands.EXTENSION), deps)

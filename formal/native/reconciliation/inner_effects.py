@@ -8,7 +8,8 @@ from tempfile import TemporaryDirectory
 import inner_effects_helpers as helpers
 import terminal_boot as native
 import operand_proofs as proof
-from open_operands import abi,base,check,dims,read
+import execution_dimensions as dims
+from execution_dimensions import abi, parent as base, check, read
 
 REPORT = "aaba82cc16b3eefad52627e430de2e46fc23633be065301e479d002f2064aa2e"
 digest = proof.digest

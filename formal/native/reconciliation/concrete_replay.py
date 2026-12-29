@@ -15,8 +15,8 @@ import concrete_initial as initial
 import operand_proofs as proof
 import concrete_trace as trace
 import integrated_policy as policy
-import regenerate_sail as regen
-from open_operands import abi, check, read
+import sail_preflight as regen
+from execution_dimensions import abi, check, read
 from operand_proofs import serialized, digest, run_checker
 
 HERE = Path(__file__).resolve().parent
@@ -85,7 +85,7 @@ def plugin():
 def sail_workspace(packet,work,switch,z3):
     root = work/"arm-v9.4-a"
     root.mkdir()
-    arm = regen.stage_arm(packet/"inputs/new/arm-v9.4-a",root)
+    arm = regen.arm_info(packet/"inputs/new/arm-v9.4-a", "new", root)
     regen.stage_library(packet/"inputs/releases/sail-0.19.tbz",work/"lib")
     (work/"z3").symlink_to(z3.resolve(strict=True))
     switch = switch.resolve(strict=True)
@@ -106,7 +106,7 @@ def sail_run(packet,work,switch,z3,memo,helpers,requests,seeds,bank):
         (root/"z3_problems").write_bytes(read(memo,8<<20,MEMO))
     args = ["ocamlfind","ocamlopt","-package","libsail","-shared","-o","compare.cmxs","concrete_sail.ml"]
     subprocess.run(args,cwd=root,env=env,check=True)
-    inputs = regen.recipe(arm)[8:-2]
+    inputs = regen.arguments(arm)[8:-2]
     cmd = ["sail","--plugin","./compare.cmxs","-memo_z3","-concrete",*inputs]
     version = subprocess.check_output(["sail","-version"],cwd=root,env=env)
     check(version.startswith(b"Sail 0.19.0"),"unexpected Sail version")
@@ -291,7 +291,7 @@ def typed_calls(packet,arm,plain,targets=2090):
     sigs = json.loads(read(arm/"compiler/execution-formals/signatures.json",32<<20,FORMALS))
     sigs = {s["name"]:s for s in sigs.values()}
     src = packet/"inputs/new/arm-v9.4-a"
-    info = regen.pin.arm(src,"new")[0]
+    info = regen.arm_info(src, "new")
     files = {k:read(src/k,12<<20,h) for k,h in info["inputs"]}
     data = run_checker("reconciliation/typed_calls",["calls"],
                        [serialized([targets,sigs,list(files)]),plain,*files.values()])

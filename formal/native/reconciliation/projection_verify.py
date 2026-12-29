@@ -3,44 +3,74 @@
 import argparse
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
+import subprocess
 import sys
 
 if __package__:
-    from . import boundary_image, bridge_image, lifetime_image
-    from . import capture_code, seed_image, stack_verify as base
+    from . import stack_verify as base
 else:
-    import boundary_image
-    import bridge_image
-    import lifetime_image
-    import capture_code
-    import seed_image
     import stack_verify as base
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
-from core_binding import encoded as compact, run_checker
+from core_binding import checker_path, encoded as compact, run_checker
 sys.path.pop(0)
 
 require, expect, verify = base.require, base.expect, base.verify
 encoded, digest = base.arm.encoded, base.caller.base.mixes.digest
 SERIES = HERE / "proof_series"
 PLAN = json.loads((SERIES / "modules.json").read_bytes())
-IMAGES = {"refill": None, "push": None, "bridge": bridge_image, "lifetime": lifetime_image}
+IMAGES = ("refill", "push", "bridge", "lifetime")
 
 
 def linked(stage, path, *, controls=False):
-    reader = IMAGES[stage]
-    if reader:
-        return reader.controls(path) if controls else reader.check(path)
+    require(stage in IMAGES, "unknown linked image stage")
     require(path.is_file() and not path.is_symlink(), "missing or indirect image")
-    image = path.read_bytes()
-    names = (HERE / "boundary_bindings" / (stage + ".json")).read_bytes()
-    code = run_checker("image", ["code"], [image, names])
-    index = run_checker("image", ["index"], [image])
-    mode = stage + ("-controls" if controls else "-report")
-    record = json.loads(run_checker("reconciliation/boundary_bindings", [mode], [code, index, image]))
+    env = dict(os.environ, MAKOTO_IMAGE_READER=str(checker_path("image")),
+               BOUNDARY_BINDINGS=str(checker_path("reconciliation/boundary_bindings")))
+    if stage == "lifetime":
+        for pkg in ("acquire_words", "lifetime_words"):
+            env[pkg.upper()] = str(checker_path("reconciliation/" + pkg))
+    command = ["bash", HERE / (stage + "_image.sh"), "--image", path]
+    if controls:
+        command.append("--controls")
+    result = subprocess.run(command, env=env, capture_output=True)
+    require(result.returncode == 0, result.stderr.decode().strip() or "invalid " + stage + " image")
+    record = json.loads(result.stdout)
     return record["controls"] if controls else record
+
+
+def measured(stage, run, *, controls=False):
+    require(stage in ("capture", "seed"), "unknown measured image stage")
+    env = dict(os.environ, MAKOTO_IMAGE_READER=str(checker_path("image")),
+               MEASURED_CODE=str(checker_path("reconciliation/measured_code")))
+    script = "capture_code.sh" if stage == "capture" else "seed_image.sh"
+    command = ["bash", HERE / script, "--run", run]
+    if controls:
+        command.append("--controls")
+        if stage == "capture":
+            env["CAPTURE_ROWS"] = str(checker_path("reconciliation/capture_rows"))
+    result = subprocess.run(command, env=env, capture_output=True)
+    require(result.returncode == 0, result.stderr.decode().strip() or "invalid " + stage + " image")
+    record = json.loads(result.stdout)
+    return record["controls"] if controls and stage == "seed" else record
+
+
+def boundary(image, run=None):
+    env = dict(os.environ, MAKOTO_IMAGE_READER=str(checker_path("image")),
+               BOUNDARY_BINDINGS=str(checker_path("reconciliation/boundary_bindings")))
+    command = ["bash", HERE / "boundary_image.sh", "--image", image]
+    if run is None:
+        command.append("--controls")
+    else:
+        for name in ("bounded_words", "timed_closure"):
+            env[name.upper()] = str(checker_path("reconciliation/" + name))
+        command.extend(["--run", run])
+    result = subprocess.run(command, env=env, capture_output=True)
+    require(result.returncode == 0, result.stderr.decode().strip() or "invalid bounded caller")
+    return json.loads(result.stdout)
 
 
 def native(mode, stage, request, *data):
@@ -72,11 +102,11 @@ def generate(stage, image, previous=None):
     words = {}
     machine = None
     if stage == "capture":
-        machine = capture_code.check(capture_path(previous))
+        machine = measured(stage, capture_path(previous))
     elif stage == "seed":
-        machine = seed_image.check(seed_path(previous))
+        machine = measured(stage, seed_path(previous))
     elif stage == "boundary":
-        words, machine = boundary_image.read(image, run_path(previous))
+        words, machine = boundary(image, run_path(previous))
     elif stage in IMAGES:
         machine = linked(stage, image)
         if stage == "refill":
@@ -130,7 +160,7 @@ if __name__ == "__main__":
     p.add_argument("--stage", choices=["capture", "seed", "projection", "boundary", *IMAGES], default="projection")
     for key in ("archive", "output", "lean-bin"):
         p.add_argument("--" + key, type=Path, required=True)
-    p.add_argument("--image", type=Path, help="fresh project file from boundary_probe.py")
+    p.add_argument("--image", type=Path, help="fresh project file from boundary_probe.sh")
     p.add_argument("--jobs", type=int, default=2, choices=range(1, 17))
     p.add_argument("--objdump", type=Path, help="trusted llvm-objdump")
     args = p.parse_args()

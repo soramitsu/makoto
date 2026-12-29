@@ -5,7 +5,6 @@ import hashlib
 import json
 import subprocess
 
-import core_link
 import receipt
 import refine
 import write_schedules as writers
@@ -288,11 +287,12 @@ def prove_core(directory, programs):
     for module, code in (("CoreSource", writers.source("CoreSource")), ("CorePrograms", programs)):
         if refine.compile_module(directory, module, code):
             raise ValueError(f"unexpected Core proof output for {module}")
-    for name, title in core_link.theorems(False).items():
+    results = receipt.core_plan(False)["theorems"]
+    for name in results:
         module = name.capitalize() + "Source"
-        if refine.compile_module(directory, module, writers.source(module)) != [refine.axioms(title)]:
-            raise ValueError(f"unexpected Core proof dependencies for {name}")
-    return core_link.theorems(False)
+        log = refine.compile_module(directory, module, writers.source(module))
+        receipt.check_proof_log("core", name, log)
+    return results
 
 
 def run(args, directory):
@@ -309,7 +309,7 @@ def run(args, directory):
         receipt.parse_image(binary, args.arch)
         inputs[name] = binary
 
-    programs = core_link.programs(args.report.parent, report["entries"])
+    programs = receipt.core_programs(args.report.parent, report["entries"])
     refine.prepare_toolchain(directory)
     tool = compile_generator(directory, inputs, args.arch)
     for module in ("WriteInstructions", "WriteCalls", "WriteSeek", "WritePlan", "DiagnosticProof"):
@@ -347,7 +347,7 @@ def run(args, directory):
     releases = writers.prove_releases(directory, args.report.parent, report["entries"], writers=False)
     return dict(architecture=args.arch, entries=entries, controls=controls,
                 core_theorems=core_theorems, release_theorems=releases,
-                contract_theorems=core_link.contract_theorems(False),
+                contract_theorems=receipt.core_plan(False)["contract"],
                 report_sha256=hashlib.sha256(raw).hexdigest(),
                 source_sha256={p.name: hashlib.sha256(p.read_bytes()).hexdigest()
                                for p in sorted(directory.glob("*.lean"))})

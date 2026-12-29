@@ -5,10 +5,10 @@ import json
 from pathlib import Path
 import re
 
-import execution_closure as corpus
 import inner_paths as paths
 import operand_proofs as proof
-from open_operands import abi,check,dims,read
+import execution_dimensions as dims
+from execution_dimensions import abi, check, read
 
 REPORT = "7bedb67d12c6ba9cbf5c852c7118d02a010b30760241897bfcb85ffbfd7c3b7d"
 FALSE = ["small 1 ExecutionWrites.e205 = true",
@@ -282,7 +282,7 @@ def builtin_sites(operands,prior,early):
     files = {k[:-5]:v.decode() for k,v in raw.items() if k.endswith(".lean")}
     data = {}
     for kind in ("closure","helpers"):
-        _,bundle = dims.pinned(operands/kind,(proof.SITE_PARENTS|corpus.PINS)[kind])
+        _,bundle = dims.pinned(operands/kind,(proof.SITE_PARENTS|proof.STAGES["closure"]["parents"])[kind])
         check(all(files[k[:-5]].encode()==v for k,v in bundle.items() if k.endswith(".lean")),
               "operand parent")
         data.update({k[:-5]:json.loads(v) for k,v in bundle.items() if k.endswith(".json")})

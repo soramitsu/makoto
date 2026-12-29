@@ -551,18 +551,106 @@ fn binding(d: &[u8], raw: &[u8], image: &[u8], timed: bool) -> Option<u64> uses 
     Some(addr)
 }
 
-fn progress(out: &mut Writer, raw: &[u8], g: &[[usize;8]], legacy: bool)
+// Combine only the independent observations from this run. The timed
+// ABI has no Core wrapper and supplies an empty selection and Core.
+fn linked_facts(report:&[u8],selection:&[u8],trace:&[u8],caller:&mut Vec<u8>) -> Option<Vec<u8>> uses alloc {
+    let mut start = 0u64;
+    if selection.len() != 0 {
+        let doc = compact(&selection)?;
+        let entry = field(&doc,field(&doc,0,b"entries"),b"frame::crc64_xz");
+        start = unsigned(&doc,field(&doc,entry,b"base"))?;
+        let body = std::json_array::little_endian_words(&doc,field(&doc,entry,b"code"),4)?;
+        let ok = std::bytes::append(&mut caller,&body);
+        if !ok || body.len() == 0 || start%4 != 0 { return None; }
+    }
+    let machine = compact(&report)?;
+    let counter = compact(&trace)?;
+    let mut out = writer();
+    put(&mut out,b"{\"address\":");
+    put_json(&mut out,&machine,field(&machine,0,b"function_start"))?;
+    put(&mut out,b",\"start\":");
+    number(&mut out,start);
+    put(&mut out,b",\"machine\":");
+    put_json(&mut out,&machine,0)?;
+    put(&mut out,b"}");
+    let facts = finish(out)?;
+    std::json_edit::disjoint_union(&facts,&counter)
+}
+
+fn source_digest(root:&[u8],file:&[u8],doc:&[u8],hash:usize) -> Option<()> uses alloc,fs {
+    let name = match std::path::join(&root,&file) { Ok(p) => p, Err(_) => { return None; }, };
+    let source = match std::file_snapshot::read(&name,67108864) { Ok(v) => v, Err(_) => { return None; }, };
+    let expected = string(&doc,hash)?;
+    let digest = hex(&source);
+    if source.len() == 0 || !equal(&expected,&digest) { return None; }
+    Some(())
+}
+
+// Work only from the freshly generated manifest, including the block
+// numbers. An archived report cannot choose file names or skip a block.
+fn sources(root:&[u8],doc:&[u8]) -> Option<()> uses alloc,fs {
+    source_digest(&root,b"Crc64Progress.lean",&doc,field(&doc,0,b"obligation_sha256"))?;
+    let chunks = field(&doc,0,b"rank_chunks");
+    if chunks >= doc.len() { return Some(()); }
+    source_digest(&root,b"RankBase.lean",&doc,field(&doc,chunks,b"base_sha256"))?;
+    let rows = std::json_value::array_offsets(&doc,field(&doc,chunks,b"blocks"))?;
+    let total = unsigned(&doc,field(&doc,0,b"words"))?;
+    if total == 0 || total > 65536 || rows.len() != ((total+31)/32) as usize { return None; }
+    for i in 0usize..rows.len() {
+        if i >= rows.len() || i >= 2048 { return None; }
+        let row = rows[i];
+        let first = unsigned(&doc,field(&doc,row,b"first"))?;
+        if first != (i as u64)*32 { return None; }
+        let mut label = writer();
+        put(&mut label,b"RankBlock");
+        number(&mut label,first);
+        put(&mut label,b".lean");
+        let name = finish(label)?;
+        source_digest(&root,&name,&doc,field(&doc,row,b"source_sha256"))?;
+    }
+    Some(())
+}
+
+fn archive(out:&mut Writer,raw:&[u8]) -> Option<bool> uses env,fs,alloc {
+    let mut extra = [0u8;1];
+    let more = os_arg(6,&mut extra);
+    if more != -2 { return None; }
+    let fresh = std::json_order::sorted_ascii(&raw)?;
+    let root = std::file_args::path_argument(3)?;
+    sources(&root,&fresh)?;
+    let replay = os_arg(4,&mut extra);
+    if replay != -2 {
+        let saved = input(4)?;
+        let previous = std::json_order::sorted_ascii(&saved)?;
+        if !equal(&fresh,&previous) { return None; }
+        let old_root = std::file_args::path_argument(5)?;
+        sources(&old_root,&fresh)?;
+    }
+    let text = std::json_text::indented(&fresh,2)?;
+    put(&mut out,&text);
+    put(&mut out,b"\n");
+    Some(true)
+}
+
+fn progress(out: &mut Writer, raw: &[u8], g: &[[usize;8]], legacy: bool, linked: bool)
     -> Option<()> uses alloc,env,fs
 {
     let mut extra = [0u8;1];
-    let more = os_arg(8,&mut extra);
+    let more = os_arg(if linked { 9usize } else { 8usize },&mut extra);
     if more != -2 { return None; }
     let facts = input(3)?;
-    let d = compact(&facts)?;
     let template = input(4)?;
-    let caller = input(5)?;
+    let entry = input(5)?;
     let image = input(6)?;
     let core = input(7)?;
+    let mut caller:Vec<u8> = vec_new();
+    let d = if linked {
+        let trace = input(8)?;
+        linked_facts(&facts,&entry,&trace,&mut caller)?
+    } else {
+        caller = entry;
+        compact(&facts)?
+    };
     let timed = caller.len() == 0;
     if timed != (core.len() == 0) { return None; }
     let addr = binding(&d,&raw,&image,timed)?;
@@ -648,6 +736,7 @@ fn check(out: &mut Writer) -> Option<bool>
         return None;
     }
     let data = input(2)?;
+    if equal(&mode[0..n as usize],b"archive") { return archive(&mut out,&data); }
     let g = ranks(&data)?;
     let mut extra = [0u8; 1];
     if equal(&mode[0..n as usize], b"scan") {
@@ -658,9 +747,11 @@ fn check(out: &mut Writer) -> Option<bool>
         scan(&mut out, &g);
         return Some(true);
     }
-    let historical = equal(&mode[0..n as usize],b"historical");
-    if historical || equal(&mode[0..n as usize],b"progress") {
-        progress(&mut out,&data,&g,historical)?;
+    let old_link = equal(&mode[0..n as usize],b"linked-legacy");
+    let linked = old_link || equal(&mode[0..n as usize],b"linked");
+    let historical = old_link || equal(&mode[0..n as usize],b"historical");
+    if linked || historical || equal(&mode[0..n as usize],b"progress") {
+        progress(&mut out,&data,&g,historical,linked)?;
         return Some(true);
     }
     let legacy = equal(&mode[0..n as usize], b"legacy");

@@ -1,0 +1,1356 @@
+// Closed Unit frame fixtures. A call may read and modify only the
+// private records authorized by the corresponding frame ABI theorem.
+use frame_machine::Cell;
+use frame_machine::Step;
+use frame_machine::opaque;
+use frame_machine::offset;
+use frame_machine::step;
+use frame_machine::spill;
+use word_terms::Terms;
+use word_terms::Word;
+use word_terms::terms;
+use word_terms::op;
+use word_terms::num;
+use word_terms::lit;
+use word_terms::boolean;
+use word_terms::inv;
+use word_terms::same;
+use word_terms::var;
+use word_terms::resize;
+use word_terms::conjoin;
+use word_terms::name;
+use word_terms::theorem;
+use word_terms::lines;
+use word_terms::variables;
+use word_terms::binders;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bit_fields::relative;
+use std::bit_fields::sign_extend;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json_string::encode;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::json_text::compact;
+use std::file_args::read_argument;
+
+
+
+use frame_machine::logical_mask;
+use std::little_endian::load_uint;
+use std::little_endian::load32;
+use std::byte_writer::integer;
+
+struct Image {
+    data: Vec<u8>,
+    base: u64,
+    length: u64,
+    file: u64,
+    imports: Vec<u64>,
+    guard: u64,
+    targets: [u64;6],
+}
+
+#[derive(Copy)]
+struct Slice { slot:usize, base:usize, length:usize }
+
+#[derive(Copy)]
+struct Call {
+    pc: u64, target: u64, kind: usize, depth: usize,
+    desc: [Slice;3], args:[u64;3], result_slot:usize,
+}
+
+#[derive(Copy)]
+struct Branch { pc:u64, guard:Word }
+
+struct State {
+    regs:[Word;66],
+    cells:Vec<Cell>,
+    seen:Vec<u64>,
+    goals:Vec<Word>,
+    calls:Vec<Call>,
+    guards:Vec<Branch>,
+    stores:Vec<[u64;4]>,
+    guard:Guard,
+    observe:bool,
+    failure:u8,
+    canary:Word,
+    pc:u64,
+}
+
+fn stack() -> Option<Vec<Cell>> uses alloc {
+    let mut cells: Vec<Cell> = vec_new();
+    for i in 0usize..4096usize {
+        let room = vec_try_reserve(&mut cells,1);
+        if !room { return None; }
+        vec_push(&mut cells,Cell { value:opaque(8,0), lane:0 });
+    }
+    Some(cells)
+}
+
+
+fn initial(t: &mut Terms) -> Option<State> uses alloc {
+    let canary = var(&mut t,b"processCanary",64,1234)?;
+    let mut regs = [opaque(8,0);66];
+    for i in 18usize..31usize { regs[i] = opaque(7,i); }
+    for i in 40usize..48usize { regs[i] = opaque(7,i); }
+    regs[31] = opaque(3,4096);
+    Some(State { regs:regs,cells:stack()?,seen:vec_new(),goals:vec_new(),
+                 calls:vec_new(),guards:vec_new(),stores:vec_new(),guard:no_guard(),observe:false,failure:0,canary:canary,pc:0 })
+}
+
+fn scalar(w: Word) -> Option<u64> {
+    if w.kind != 0 || w.high != 0 { return None; }
+    Some(w.literal)
+}
+
+fn get(s: &State, i: usize) -> Option<Word> {
+    if i == 31 { return Some(lit(0)); }
+    if i >= 64 || s.regs[i].kind == 8 { return None; }
+    Some(s.regs[i])
+}
+
+fn private(s: &State, slot: Word, n: usize) -> bool {
+    let sp = s.regs[31];
+    sp.kind == 3 && slot.kind == 3 && sp.id <= slot.id && slot.id <= 4096 && n <= 4096-slot.id
+}
+
+fn fixed(cell: Cell) -> Option<u8> {
+    if cell.value.kind != 0 || cell.lane > 15 { return None; }
+    let wide = ((cell.value.high as u128) <<% 64) | (cell.value.literal as u128);
+    let shift = (cell.lane as u32)*8;
+    if shift >= 128 { return None; }
+    Some((wide >> shift) as% u8)
+}
+
+// A constant local may be reassembled from several stores. A pointer,
+// preserved register or symbolic word must instead be loaded intact.
+fn local(t: &mut Terms, s: &State, slot: Word, n: usize) -> Option<Word> uses alloc {
+    let at = slot.id;
+    if n == 0 || n > 16 || !private(&s,slot,n) ||
+       at >= s.cells.len() || n > s.cells.len()-at { return None; }
+    let first = s.cells[at];
+    let mut exact = first.lane == 0;
+    for j in 0usize..n {
+        if j >= n || at >= s.cells.len() || n > s.cells.len()-at { return None; }
+        let v = s.cells[at+j];
+        if v.value.kind == 8 { return None; }
+        if v.lane != j || !same(v.value,first.value) || v.value.sample != first.value.sample { exact = false; }
+    }
+    if exact && first.value.kind > 2 {
+        if n != 8 { return None; }
+        return Some(first.value);
+    }
+    let width = if n > 8 { (n as u32)*8 } else { 64u32 };
+    if exact && first.value.width == (n as u32)*8 {
+        let word = resize(&mut t,first.value,width)?;
+        return Some(word);
+    }
+    let mut result_bits = 0u128;
+    for j in 0usize..n {
+        if j >= n || j >= 16 || at >= s.cells.len() || n > s.cells.len()-at { return None; }
+        let byte = fixed(s.cells[at+j])?;
+        result_bits = result_bits | ((byte as u128) <<% (8*(j as u32)));
+    }
+    Some(num(result_bits,width))
+}
+
+fn load(t: &mut Terms, s: &State, im: &Image, p: Word, size: usize) -> Option<Word> uses alloc {
+    if p.kind == 3 { return local(&mut t,&s,p,size); }
+    if p.kind == 10 {
+        if size != 8 { return None; }
+        return Some(s.canary);
+    }
+    let absolute = scalar(p)?;
+    for i in 0usize..(im.imports.len()) {
+        if im.imports[i] == absolute {
+            if size != 8 || absolute != im.guard || absolute == 0 { return None; }
+            return Some(opaque(10,0));
+        }
+    }
+    if absolute < im.base || size > 16 { return None; }
+    let offset = absolute-im.base;
+    if offset > im.length || (size as u64) > im.length-offset || offset > u64::MAX-im.file { return None; }
+    let value = load_uint(&im.data,(im.file+offset) as usize,size)?;
+    Some(num(value,if size > 8 { (size as u32)*8 } else { 64u32 }))
+}
+
+fn store(s: &mut State, p: Word, size: usize, value: Word) -> Option<()> uses alloc {
+    let stored = spill(&mut s.cells,s.regs[31],p,size,value);
+    if !stored || p.id > 4096 { return None; }
+    guard_store(&mut s,p,size,value)
+}
+
+fn bytes(s: &State, start: usize, n: usize) -> Option<Vec<u8>> uses alloc {
+    if !private(&s,opaque(3,start),n) || start > s.cells.len() || n > s.cells.len()-start { return None; }
+    let mut data: Vec<u8> = vec_new();
+    for j in 0usize..n {
+        if j >= n || start > s.cells.len() || n > s.cells.len()-start { return None; }
+        let v = fixed(s.cells[start+j])?;
+        let room = vec_try_reserve(&mut data,1);
+        if !room { return None; }
+        vec_push(&mut data,v);
+    }
+    Some(data)
+}
+
+fn copy(s: &mut State, start: usize, data: &[u8]) -> Option<()> {
+    if !private(&s,opaque(3,start),data.len()) || start > s.cells.len() || data.len() > s.cells.len()-start { return None; }
+    for i in 0usize..data.len() {
+        if i >= data.len() || start > s.cells.len() || data.len() > s.cells.len()-start { return None; }
+        s.cells[start+i] = Cell {value:lit(data[i] as u64),lane:0};
+    }
+    Some(())
+}
+
+fn exclusive(a: usize, n: usize, b: usize, m: usize) -> bool {
+    if n == 0 || m == 0 { return true; }
+    if a <= b { return n <= b-a; }
+    m <= a-b
+}
+
+fn descriptor(t: &mut Terms, s: &State, r: usize) -> Option<Slice> uses alloc {
+    let slot = get(&s,r)?;
+    if slot.kind != 3 || slot.id > 4080 || slot.id%8 != 0 { return None; }
+    let base = local(&mut t,&s,slot,8)?;
+    let n = local(&mut t,&s,opaque(3,slot.id+8),8)?;
+    let length = scalar(n)? as usize;
+    if !private(&s,base,length) { return None; }
+    Some(Slice { slot:slot.id, base:base.id, length:length })
+}
+
+fn prepare(t: &mut Terms, s: &State, dest: u64, kind: usize) -> Option<Call> uses alloc {
+    if kind >= 6 || s.regs[31].kind != 3 || s.regs[31].id > 4096 { return None; }
+    let depth = 4096-s.regs[31].id;
+    let mut desc = [Slice { slot:4096,base:4096,length:0 };3];
+    let mut args = [0u64;3];
+    let mut slot = 4096usize;
+    if kind == 0 {
+        if scalar(get(&s,0)?)? != 0 { return None; }
+        let p = get(&s,1)?;
+        let n = scalar(get(&s,2)?)? as usize;
+        if !private(&s,p,n) { return None; }
+        desc[0] = Slice { slot:4096,base:p.id,length:n };
+    } else {
+        let inspector = kind <= 2;
+        let fields = if kind == 5 { 1usize } else if kind == 3 { 3usize } else { 2usize };
+        if inspector {
+            let ret = get(&s,8)?;
+            if !private(&s,ret,32) || ret.id%8 != 0 { return None; }
+            slot = ret.id;
+        }
+        for i in 0usize..fields {
+            if i >= 3 { return None; }
+            let r = if i == 2 { 4usize } else { i };
+            let info = descriptor(&mut t,&s,r)?;
+            desc[i] = info;
+            let base = if inspector { slot } else { desc[0].base };
+            let count = if inspector { 32usize } else { desc[0].length };
+            if !exclusive(base,count,info.slot,16) { return None; }
+            if inspector || i != 0 {
+                if s.observe {
+                    let defined = bytes(&s,info.base,info.length)?;
+                }
+                if !exclusive(base,count,info.base,info.length) { return None; }
+            }
+        }
+        if kind == 1 { args[0] = 67108864; }
+        else if kind == 2 { args[0] = scalar(get(&s,2)?)?; }
+        else if kind == 5 {
+            args[0] = scalar(get(&s,1)?)?;
+            args[1] = scalar(get(&s,2)?)?;
+        } else {
+            args[0] = scalar(get(&s,2)?)?;
+            args[1] = scalar(get(&s,3)?)?;
+            args[2] = scalar(get(&s,if kind == 3 { 5usize } else { 4usize })?)?;
+            if args[0] > 2 { return None; }
+        }
+    }
+    Some(Call { pc:s.pc,target:dest,kind:kind,depth:depth,desc:desc,args:args,result_slot:slot })
+}
+
+fn word(s: &mut State, base: usize, at: usize, value: u64) -> Option<()> {
+    if base > 4096 || at > 4096-base { return None; }
+    let mut data = [0u8;8];
+    let ok = std::little_endian::store64(&mut data,0,value);
+    if !ok { return None; }
+    copy(&mut s,base+at,&data)
+}
+
+fn header(s: &mut State, call: Call, start: u64) -> Option<()> uses alloc {
+    let dst = call.desc[0];
+    let schema = call.desc[1];
+    let layout = call.args[0];
+    let length = call.args[2];
+    if schema.length != 16 || start < 40 || start > dst.length as u64 ||
+       dst.base > 4096 || dst.length > 4096-dst.base || length > 67108864 || layout > 2 { return None; }
+    let base = dst.base;
+    let data = bytes(&s,schema.base,16)?;
+    let minor = if layout == 2 { 1u8 } else { 0u8 };
+    let magic = [78u8,82,84,48,0,minor];
+    let zero = [0u8];
+    let flags = [if layout == 1 { 2u8 } else { 0u8 }];
+    copy(&mut s,base,&magic)?;
+    copy(&mut s,base+6,&data)?;
+    copy(&mut s,base+22,&zero)?;
+    word(&mut s,base,23,length)?;
+    copy(&mut s,base+39,&flags)?;
+    for i in 40usize..(start as usize) {
+        if i > 4096 { return None; }
+        copy(&mut s,base+i,&zero)?;
+    }
+    Some(())
+}
+
+fn inspect(s: &mut State, call: Call) -> Option<()> uses alloc {
+    let input = call.desc[0];
+    let schema = call.desc[1];
+    let slot = call.result_slot;
+    if slot > 4064 || slot > s.cells.len() || 32 > s.cells.len()-slot { return None; }
+    // The callee need not write padding or inactive variant fields.
+    for i in 0usize..32usize {
+        if i >= 32 || slot > s.cells.len() || 32 > s.cells.len()-slot { return None; }
+        s.cells[slot+i] = Cell { value:opaque(8,0),lane:0 };
+    }
+    let mut active = false;
+    if input.length >= 40 && schema.length == 16 {
+        let data = bytes(&s,input.base,40)?;
+        let expected = bytes(&s,schema.base,16)?;
+        if data.len() != 40 { return None; }
+        let minor = data[5];
+        let flags = data[39];
+        let size = std::little_endian::load64(&data,23);
+        let magic = [78u8,82,84,48,0];
+        active = equal(&data[0..5],&magic) &&
+                 ((minor == 0 && (flags == 0 || flags == 2)) || (minor == 1 && flags == 0)) &&
+                 data[22] == 0 && equal(&data[6..22],&expected) && size <= call.args[0];
+        if active {
+            let layout = if minor != 0 { 2u64 } else if flags != 0 { 1u64 } else { 0u64 };
+            let ok = spill(&mut s.cells,s.regs[31],opaque(3,slot+8),4,lit(layout));
+            if !ok { return None; }
+            copy(&mut s,slot+16,&data[23..39])?;
+        }
+    }
+    let tag = [if active { 1u8 } else { 0u8 }];
+    copy(&mut s,slot,&tag)
+}
+
+fn write_frame(t: &mut Terms, s: &mut State, call: Call, index: usize) -> Option<[Word;2]> uses alloc {
+    let layout = call.args[0];
+    let alignment = call.args[1];
+    let n = call.args[2];
+    let dst = call.desc[0];
+    let payload = call.desc[2];
+    let mut start = 0u64;
+    if alignment != 0 && (alignment & (alignment-1)) == 0 {
+        if alignment <= 8 || layout == 2 { start = 40; }
+        else if alignment == 16 { start = 48; }
+        else if alignment == 32 { start = 64; }
+        else { start = alignment; }
+    }
+    let mut tag = 0u64;
+    let mut used = opaque(8,0);
+    if start != 0 && call.desc[1].length == 16 && start <= dst.length as u64 &&
+       n <= (dst.length as u64)-start && n <= 67108864 && n <= payload.length as u64 {
+        let data = bytes(&s,payload.base,n as usize)?;
+        header(&mut s,call,start)?;
+        if dst.base > 4096 || start > 4096 { return None; }
+        copy(&mut s,dst.base+(start as usize),&data)?;
+        word(&mut s,dst.base,31,std::crc64_xz::checksum(&data))?;
+        tag = 1;
+        used = lit(start+n);
+    }
+    // Only the low byte of X0 is specified by this Option ABI.
+    let suffix = std::decimal::digits(index as u64)?;
+    let key = std::bytes::concat(b"unusedTagBits",&suffix)?;
+    let raw = var(&mut t,&key,56,0)?;
+    let upper = resize(&mut t,raw,64)?;
+    let high = op(&mut t,upper,b"<<<",lit(8))?;
+    let value = op(&mut t,high,b"|||",lit(tag))?;
+    Some([value,used])
+}
+
+// The order below is also the bytewise sort order used in the report.
+fn target(kind: usize) -> Option<Vec<u8>> uses alloc {
+    if kind == 0 { return std::bytes::copy(b"crc"); }
+    if kind == 1 { return std::bytes::copy(b"inspect_header"); }
+    if kind == 2 { return std::bytes::copy(b"inspect_header_bounded"); }
+    if kind == 3 { return std::bytes::copy(b"write_frame"); }
+    if kind == 4 { return std::bytes::copy(b"write_header"); }
+    if kind == 5 { return std::bytes::copy(b"write_word"); }
+    None
+}
+
+fn invoke(t: &mut Terms, s: &mut State, im: &Image, address: u64) -> Option<()> uses alloc {
+    let mut kind = 6usize;
+    for i in 0usize..6usize {
+        if im.targets[i] == address {
+            if kind != 6 || address == 0 { return None; }
+            kind = i;
+        }
+    }
+    if s.observe {
+        // Report the violated ABI condition at its first reached call.
+        if kind == 0 && (scalar(s.regs[0])? != 0 || s.regs[1].kind != 3) {
+            s.failure = 1;
+            return None;
+        }
+        if kind == 1 || kind == 2 {
+            if s.regs[8].kind != 3 || s.regs[8].id%8 != 0 {
+                s.failure = 2;
+                return None;
+            }
+        }
+        if kind != 0 && kind < 6 {
+            let n = fields(kind);
+            for i in 0usize..n {
+                let r = if i == 2 { 4usize } else { i };
+                if r >= 31 || s.regs[r].kind != 3 || s.regs[r].id%8 != 0 {
+                    s.failure = 3;
+                    return None;
+                }
+            }
+        }
+    }
+    let call = prepare(&mut t,&s,address,kind)?;
+    guard_call(&mut s,call)?;
+    let room = vec_try_reserve(&mut s.calls,1);
+    if !room { return None; }
+    vec_push(&mut s.calls,call);
+    let first = call.desc[0];
+    let index = s.calls.len();
+    let mut result_regs = [opaque(8,0);2];
+    if kind == 0 {
+        let data = bytes(&s,first.base,first.length)?;
+        result_regs[0] = lit(std::crc64_xz::checksum(&data));
+    } else if kind == 1 || kind == 2 {
+        inspect(&mut s,call)?;
+    } else if kind == 3 {
+        result_regs = write_frame(&mut t,&mut s,call,index)?;
+    } else if kind == 4 {
+        header(&mut s,call,call.args[1])?;
+        result_regs[0] = lit(0);
+    } else if kind == 5 {
+        let at = call.args[0] as usize;
+        if at > first.length || first.length-at < 8 { return None; }
+        word(&mut s,first.base,at,call.args[1])?;
+        result_regs[0] = lit(0);
+    } else { return None; }
+    for i in 0usize..18usize { s.regs[i] = opaque(8,0); }
+    for i in 32usize..66usize {
+        if i >= 40 && i < 48 {
+            if !same(s.regs[i],opaque(7,i)) { return None; }
+        } else { s.regs[i] = opaque(8,0); }
+    }
+    s.regs[0] = result_regs[0];
+    s.regs[1] = result_regs[1];
+    Some(())
+}
+
+fn pair(t: &mut Terms, s: &mut State, w: u32, d: usize, n: usize) -> Option<()> uses alloc {
+    let other = ((w >> 10)&31) as usize;
+    if d >= 31 || other >= 31 || d == other || n != 31 { return None; }
+    let units = sign_extend(((w >> 15)&127) as u64,7)?;
+    if units < -64 || units > 63 || units%2 != 0 { return None; }
+    let sp = s.regs[31];
+    let after = offset(&mut t,sp,lit((units*8) as% u64))?;
+    if (w & 0x400000) != 0 {
+        if units <= 0 { return None; }
+        let p = offset(&mut t,sp,lit(8))?;
+        let a = local(&mut t,&s,sp,8)?;
+        let b = local(&mut t,&s,p,8)?;
+        s.regs[d] = a;
+        s.regs[other] = b;
+        s.regs[31] = after;
+    } else {
+        if units >= 0 { return None; }
+        let a = get(&s,d)?;
+        let b = get(&s,other)?;
+        let p = offset(&mut t,after,lit(8))?;
+        s.regs[31] = after;
+        store(&mut s,after,8,a)?;
+        store(&mut s,p,8,b)?;
+    }
+    Some(())
+}
+
+fn memory(t: &mut Terms, s: &mut State, im: &Image, w: u32, d: usize, n: usize) -> Option<()> uses alloc {
+    if d >= 32 || n >= 32 { return None; }
+    let opc = (w >> 22)&3;
+    let vector = (w&0x04000000) != 0;
+    let mut width = 1usize <<% (w >> 30);
+    if opc >= 2 {
+        if !vector || width != 1 { return None; }
+        width = 16;
+    }
+    if width > 16 { return None; }
+    let mut delta = (((w >> 10)&4095) as u64)*(width as u64);
+    if (w&0x01000000) == 0 {
+        let value = sign_extend(((w >> 12)&511) as u64,9)?;
+        delta = value as% u64;
+    }
+    let base = s.regs[n];
+    let mut p = base;
+    if base.kind == 10 {
+        if delta != 0 { return None; }
+    } else { p = offset(&mut t,base,lit(delta))?; }
+    let r = if vector { 32+d } else { d };
+    if r >= 64 { return None; }
+    if (opc&1) == 1 {
+        let mut v = load(&mut t,&s,&im,p,width)?;
+        if vector || width < 8 {
+            v = resize(&mut t,v,8*(width as u32))?;
+            v = resize(&mut t,v,if vector { 128u32 } else { 64u32 })?;
+        }
+        if r != 31 { s.regs[r] = v; }
+    } else {
+        let v = get(&s,r)?;
+        store(&mut s,p,width,v)?;
+    }
+    Some(())
+}
+
+fn move_bits(s: &mut State, w: u32, d: usize) -> Option<()> {
+    if d >= 31 { return None; }
+    let shift = 16 *% ((w >> 21)&3);
+    let wide = w >> 31 == 1;
+    if !wide && shift >= 32 { return None; }
+    let bits = (((w >> 5)&65535) as u64) <<% shift;
+    let mut value = !bits;
+    if (w&0x20000000) != 0 {
+        let prior = scalar(get(&s,d)?)?;
+        value = (prior & !(65535u64 <<% shift)) | bits;
+    }
+    s.regs[d] = lit(if wide { value } else { value&0xffffffff });
+    Some(())
+}
+
+fn vector_bits(w: u32) -> Word {
+    let byte = ((w >> 5)&31) | (((w >> 16)&7) <<% 5);
+    let mut lane = 0u128;
+    let mask = (w&0x20000000) != 0;
+    for i in 0u32..8u32 {
+        let value = if !mask { byte } else if ((byte >> i)&1) == 1 { 255u32 } else { 0u32 };
+        lane = lane | ((value as u128) <<% (8*i));
+    }
+    if mask || (w&0x40000000) != 0 { lane = lane | (lane <<% 64); }
+    num(lane,128)
+}
+
+fn special(t: &mut Terms, s: &mut State, im: &Image, w: u32) -> Option<bool> uses alloc {
+    let d = (w&31) as usize;
+    let n = ((w >> 5)&31) as usize;
+    if d > 31 || n > 31 { return None; }
+    if (w&0xffc00000) == 0xa9800000 || (w&0xffc00000) == 0xa8c00000 {
+        pair(&mut t,&mut s,w,d,n)?;
+    } else if (w&0xfffffc1f) == 0x72001c1f {
+        let low = op(&mut t,get(&s,n)?,b"&&&",lit(255))?;
+        let zero = op(&mut t,low,b"==",lit(0))?;
+        s.regs[64] = boolean(false);
+        s.regs[65] = zero;
+    } else if (w&0xffe0fc00) == 0x2a000000 {
+        let m = ((w >> 16)&31) as usize;
+        let a = resize(&mut t,get(&s,n)?,32)?;
+        let b = resize(&mut t,get(&s,m)?,32)?;
+        let flags = op(&mut t,a,b"|||",b)?;
+        let v = resize(&mut t,flags,64)?;
+        if d != 31 { s.regs[d] = v; }
+    } else if (w&0x9f000000) == 0x90000000 {
+        let imm = (((w >> 5)&0x7ffff) <<% 2) | ((w >> 29)&3);
+        let pc = relative(s.pc & !4095u64,imm as u64,21,12)?;
+        if d != 31 { s.regs[d] = lit(pc); }
+    } else if (w&0xbff8fc00) == 0x0f00e400 || (w&0xfff8fc00) == 0x6f00e400 {
+        s.regs[32+d] = vector_bits(w);
+    } else if (w&0x7f800000) == 0x12800000 || (w&0x7f800000) == 0x72800000 {
+        move_bits(&mut s,w,d)?;
+    } else if (w&0x7f800000) == 0x52000000 {
+        let v = scalar(get(&s,n)?)? ^ logical_mask(w)?;
+        if d != 31 { s.regs[d] = lit(if w >> 31 != 0 { v } else { v&0xffffffff }); }
+    } else if (w&0x3b200c00) == 0x38000000 || (w&0x3b000000) == 0x39000000 {
+        memory(&mut t,&mut s,&im,w,d,n)?;
+    } else { return Some(false); }
+    Some(true)
+}
+
+fn transfer(t: &mut Terms, s: &mut State, im: &Image, action: Step) -> Option<()> uses alloc {
+    for i in 0usize..2usize {
+        let mut r = action.reg;
+        let mut p = action.data;
+        if i == 1 {
+            if action.second == 64 { break; }
+            r = action.second;
+            p = offset(&mut t,p,lit(action.size as u64))?;
+        }
+        if r >= 64 { return None; }
+        if action.load {
+            let v = load(&mut t,&s,&im,p,action.size)?;
+            if r != 31 { s.regs[r] = v; }
+        } else {
+            let v = get(&s,r)?;
+            store(&mut s,p,action.size,v)?;
+        }
+    }
+    Some(())
+}
+
+fn check_return(s: &State) -> Option<()> {
+    if !same(s.regs[31],opaque(3,4096)) || scalar(s.regs[0])? != 0 { return None; }
+    for i in 18usize..31usize {
+        if !same(s.regs[i],opaque(7,i)) { return None; }
+    }
+    for i in 40usize..48usize {
+        if !same(s.regs[i],opaque(7,i)) { return None; }
+    }
+    Some(())
+}
+
+fn branch(t: &mut Terms, s: &mut State, guard: Word) -> Option<bool> uses alloc {
+    let room = vec_try_reserve(&mut s.guards,1);
+    if !room { return None; }
+    vec_push(&mut s.guards,Branch {pc:s.pc,guard:guard});
+    let mut predicate = guard;
+    if guard.sample == 0 { predicate = inv(&mut t,guard)?; }
+    let ok = vec_try_reserve(&mut s.goals,1);
+    if !ok { return None; }
+    vec_push(&mut s.goals,predicate);
+    Some(guard.sample != 0)
+}
+
+fn trace(t: &mut Terms, s: &mut State, im: &Image, start: u64, code: &[u32]) -> Option<()> uses alloc {
+    let mut pc = start;
+    for iter in 0usize..500usize {
+        for j in 40usize..48usize {
+            if !same(s.regs[j],opaque(7,j)) { return None; }
+        }
+        if pc < start || pc > u64::MAX-4 || pc%4 != 0 { return None; }
+        let i = ((pc-start)/4) as usize;
+        if i >= code.len() { return None; }
+        let room = vec_try_reserve(&mut s.seen,1);
+        if !room { return None; }
+        vec_push(&mut s.seen,i as u64);
+        s.pc = pc;
+        let w = code[i];
+        let handled = special(&mut t,&mut s,&im,w)?;
+        if handled { pc += 4; continue; }
+        let step_result = step(&mut t,&mut s.regs,pc,w)?;
+        let mut next = pc+4;
+        if step_result.kind == 1 {
+            let take = branch(&mut t,&mut s,step_result.data)?;
+            if take { next = step_result.target; }
+        } else if step_result.kind == 2 {
+            s.regs[30] = opaque(9,iter);
+            let overlap = redirected(&mut s,&im,step_result.target)?;
+            if overlap { return Some(()); }
+            invoke(&mut t,&mut s,&im,step_result.target)?;
+        } else if step_result.kind == 3 {
+            check_return(&s)?;
+            return Some(());
+        } else if step_result.kind == 4 {
+            transfer(&mut t,&mut s,&im,step_result)?;
+        } else if step_result.kind == 5 {
+            next = step_result.target;
+        } else if step_result.kind != 0 { return None; }
+        pc = next;
+    }
+    None
+}
+
+fn check(t: &mut Terms, s: &mut State, im: &Image, fid: usize, start: u64, code: &[u32]) -> Option<Vec<u8>> uses alloc {
+    trace(&mut t,&mut s,&im,start,&code)?;
+    let zero = op(&mut t,s.regs[0],b"==",lit(0))?;
+    let room = vec_try_reserve(&mut s.goals,1);
+    if !room { return None; }
+    vec_push(&mut s.goals,zero);
+    let claim = conjoin(&mut t,&s.goals,false,false)?;
+    let index = std::decimal::digits(fid as u64)?;
+    let key = std::bytes::concat(b"closed",&index)?;
+    theorem(&t,&key,claim,b"simp +zetaDelta")
+}
+
+fn controls(im: &Image, fid: usize, start: u64, code: &mut [u32], seen: &[u64]) -> Option<usize> uses alloc {
+    let mut unit = code.len();
+    let mut guard = code.len();
+    let mut call = code.len();
+    for i in 0usize..seen.len() {
+        let pos = seen[i] as usize;
+        if pos >= code.len() { return None; }
+        let w = code[pos];
+        if w == 0x52800000 { unit = pos; }
+        if guard == code.len() && (w&0xffc00000) == 0xf9400000 { guard = pos; }
+        if call == code.len() && (w&0xfc000000) == 0x94000000 { call = pos; }
+    }
+    let mut replacements = [0x52800020u32,0,0x94000000];
+    let mut count = 3usize;
+    if code.len() == 2 && code[0] == 0x52800000 && code[1] == 0xd65f03c0 {
+        count = 2;
+        guard = 1;
+        replacements[1] = 0x14000000;
+    } else {
+        if guard >= code.len() { return None; }
+        replacements[1] = code[guard]^1024;
+    }
+    let locations = [unit,guard,call];
+    for i in 0usize..count {
+        if i >= 3 { return None; }
+        let at = locations[i];
+        if at >= code.len() || code[at] == replacements[i] { return None; }
+        let prior = code[at];
+        code[at] = replacements[i];
+        let mut t = terms();
+        let mut s = initial(&mut t)?;
+        let outcome = check(&mut t,&mut s,&im,fid,start,&code);
+        if at >= code.len() { return None; }
+        code[at] = prior;
+        match outcome { Some(_) => { return None; }, None => {}, }
+    }
+    Some(count)
+}
+
+fn document(i: usize) -> Option<Vec<u8>> uses env,fs,alloc {
+    let data = read_argument(i,134217728)?;
+    compact(&data)
+}
+
+fn import_is(data: &[u8], doc: &[u8], row: usize, first: usize, expected: &[u8]) -> Option<bool> {
+    if first > 1 { return None; }
+    let a = unsigned(&doc,item(&doc,row,first))? as usize;
+    let b = unsigned(&doc,item(&doc,row,first+1))? as usize;
+    if a > b || b > data.len() { return None; }
+    Some(equal(&data[a..b],&expected))
+}
+
+fn image(index: &[u8]) -> Option<Image> uses env,fs,alloc {
+    let data = read_argument(2,134217728)?;
+    let segments = array_offsets(&index,field(&index,0,b"segments"))?;
+    let mut base = 0u64;
+    let mut length = 0u64;
+    let mut file = 0u64;
+    for i in 0usize..(segments.len()) {
+        if i >= segments.len() { return None; }
+        let row = segments[i];
+        let p = unsigned(&index,item(&index,row,0))? as usize;
+        if p > data.len() || data.len()-p < 16 { return None; }
+        if !equal(&data[p..p+6],b"__TEXT") || data[p+6] != 0 { continue; }
+        if length != 0 { return None; }
+        base = unsigned(&index,item(&index,row,1))?;
+        file = unsigned(&index,item(&index,row,3))?;
+        length = unsigned(&index,item(&index,row,4))?;
+    }
+    if length == 0 || file > data.len() as u64 || length > (data.len() as u64)-file { return None; }
+    let lib = item(&index,field(&index,0,b"dylibs"),0);
+    if !import_is(&data,&index,lib,0,b"/usr/lib/libSystem.B.dylib")? { return None; }
+    let patches = array_offsets(&index,field(&index,0,b"patches"))?;
+    let mut imports: Vec<u64> = vec_new();
+    let mut guard = 0u64;
+    for i in 0usize..(patches.len()) {
+        if i >= patches.len() { return None; }
+        let row = patches[i];
+        if count(&index,row)? == 1 { continue; }
+        if count(&index,row)? != 5 { return None; }
+        let address = unsigned(&index,item(&index,row,0))?;
+        let room = vec_try_reserve(&mut imports,1);
+        if !room { return None; }
+        vec_push(&mut imports,address);
+        if import_is(&data,&index,row,1,b"___stack_chk_guard")? {
+            if guard != 0 || unsigned(&index,item(&index,row,3))? != 1 ||
+               unsigned(&index,item(&index,row,4))? != 0 { return None; }
+            guard = address;
+        }
+    }
+    let links = document(6)?;
+    let crc = unsigned(&links,item(&links,item(&links,0,0),0))?;
+    if guard == 0 || crc == 0 { return None; }
+    Some(Image {data:data,base:base,length:length,file:file,imports:imports,guard:guard,
+                targets:[crc,0,0,0,0,0]})
+}
+
+#[derive(Copy)]
+struct Fixture { id:usize, start:u64, file:usize, length:usize, name:usize }
+
+fn code_range(d: &[u8], rows: &[usize], id: usize, key: usize) -> Option<Fixture> {
+    let mut found = d.len();
+    for i in 0usize..rows.len() {
+        let row = rows[i];
+        if unsigned(&d,item(&d,row,0))? == id as u64 {
+            if found != d.len() { return None; }
+            found = row;
+        }
+    }
+    if found >= d.len() || count(&d,found)? != 4 { return None; }
+    let start = unsigned(&d,item(&d,found,1))?;
+    let file = unsigned(&d,item(&d,found,2))? as usize;
+    let length = unsigned(&d,item(&d,found,3))? as usize;
+    if start == 0 || start%4 != 0 || length%4 != 0 || length == 0 { return None; }
+    Some(Fixture { id:id,start:start,file:file,length:length,name:key })
+}
+
+fn selected(key: &[u8]) -> usize {
+    if equal(&key,b"in_place_and_prepared_frames_agree") { return 0; }
+    if equal(&key,b"checksum_and_alignment") { return 1; }
+    if equal(&key,b"invalid_output_is_atomic") { return 2; }
+    if equal(&key,b"rejects_malformed_frames") { return 3; }
+    if equal(&key,b"streamed_header_and_checksum") { return 4; }
+    if equal(&key,b"streamed_header_uses_the_protocol_payload_limit") { return 5; }
+    if equal(&key,b"segmented_checksum_has_identical_crc_across_each_join") { return 6; }
+    7
+}
+
+fn select(im: &mut Image, core: &[u8], ranges: &[u8]) -> Option<Vec<Fixture>> uses alloc {
+    let rows = array_offsets(&ranges,0)?;
+    let fns = array_offsets(&core,field(&core,0,b"fns"))?;
+    let mut fixtures: Vec<Fixture> = vec_new();
+    let mut seen = [false;7];
+    for i in 0usize..(fns.len()) {
+        if i >= fns.len() { return None; }
+        let f = fns[i];
+        let label = field(&core,f,b"name");
+        let group = string(&core,field(&core,label,b"module"))?;
+        if !equal(&group,b"frame") { continue; }
+        let at = field(&core,label,b"name");
+        let key = string(&core,at)?;
+        let info = code_range(&ranges,&rows,i,at)?;
+        for j in 1usize..6usize {
+            let callee = target(j)?;
+            if equal(&key,&callee) {
+                if im.targets[j] != 0 { return None; }
+                im.targets[j] = info.start;
+            }
+        }
+        let k = selected(&key);
+        if k >= 7 { continue; }
+        if seen[k] || !std::json::is_value(&core,field(&core,f,b"ret"),b"\"Unit\"") ||
+           count(&core,field(&core,f,b"params"))? != 0 || count(&core,field(&core,f,b"requires"))? != 0 ||
+           count(&core,field(&core,f,b"effects"))? != 0 { return None; }
+        seen[k] = true;
+        let room = vec_try_reserve(&mut fixtures,1);
+        if !room { return None; }
+        vec_push(&mut fixtures,info);
+    }
+    let bounded = im.targets[2] != 0;
+    for j in 0usize..7usize {
+        if seen[j] != (j < 5 || bounded) { return None; }
+    }
+    Some(fixtures)
+}
+
+fn body(im: &Image, f: Fixture) -> Option<Vec<u32>> uses alloc {
+    if f.file > im.data.len() || f.length > im.data.len()-f.file || f.length%4 != 0 { return None; }
+    let mut code: Vec<u32> = vec_new();
+    for i in 0usize..(f.length/4) {
+        if i > usize::MAX/4 || i*4 > im.data.len()-f.file || im.data.len()-f.file-i*4 < 4 { return None; }
+        let w = load32(&im.data,f.file+i*4);
+        let room = vec_try_reserve(&mut code,1);
+        if !room { return None; }
+        vec_push(&mut code,w);
+    }
+    Some(code)
+}
+
+fn summary(out: &mut Writer, key: &[u8], s: &State, count: usize, edits: usize) -> Option<()> uses alloc {
+    put(&mut out,b"{\"name\":\"frame::");
+    put(&mut out,&key);
+    put(&mut out,b"\",\"reachable_words\":");
+    number(&mut out,count as u64);
+    put(&mut out,b",\"mutation_checks\":");
+    number(&mut out,edits as u64);
+    put(&mut out,b",\"assumes\":[");
+    let mut first = true;
+    for i in 0usize..6usize {
+        let mut found = false;
+        for j in 0usize..(s.calls.len()) {
+            if s.calls[j].kind == i { found = true; }
+        }
+        if found {
+            if !first { put(&mut out,b","); }
+            let label = target(i)?;
+            let text = encode(&label)?;
+            put(&mut out,&text);
+            first = false;
+        }
+    }
+    put(&mut out,b"],\"domain\":\"closed pure Unit; arbitrary caller state and process canary\"}");
+    Some(())
+}
+
+
+fn quoted(out: &mut Writer, text: &[u8]) -> Option<()> uses alloc {
+    let encoded = encode(&text)?;
+    put(&mut out,&encoded);
+    Some(())
+}
+
+fn comma(out: &mut Writer, n: u64) uses alloc {
+    number(&mut out,n);
+    put(&mut out,b",");
+}
+
+fn slot(out: &mut Writer, reg: usize, offset: usize, length: usize, alignment: u64, kind: &[u8], depth: usize) -> Option<()> uses alloc {
+    if offset > 4096 || length > 4096-offset || 4096-offset > depth ||
+       alignment == 0 || (offset as u64)%alignment != 0 { return None; }
+    put(&mut out,b"{\"register\":");
+    number(&mut out,reg as u64);
+    put(&mut out,b",\"displacement\":");
+    number(&mut out,(4096-offset) as u64);
+    put(&mut out,b",\"length\":");
+    number(&mut out,length as u64);
+    put(&mut out,b",\"alignment\":");
+    number(&mut out,alignment);
+    put(&mut out,b",\"kind\":");
+    quoted(&mut out,&kind)?;
+    put(&mut out,b"}");
+    Some(())
+}
+
+fn fields(kind: usize) -> usize {
+    if kind == 5 { 1 } else if kind == 3 { 3 } else { 2 }
+}
+
+fn objects(out: &mut Writer, call: Call) -> Option<()> uses alloc {
+    put(&mut out,b"[");
+    comma(&mut out,call.pc);
+    comma(&mut out,call.depth as u64);
+    put(&mut out,b"[");
+    let n = fields(call.kind);
+    for i in 0usize..n {
+        if i >= 3 { return None; }
+        let reg = if i == 2 { 4usize } else { i };
+        let info = call.desc[i];
+        if i != 0 { put(&mut out,b","); }
+        slot(&mut out,reg,info.slot,16,8,b"descriptor",call.depth)?;
+        put(&mut out,b",");
+        if i == 0 && call.kind >= 3 {
+            slot(&mut out,reg,info.base,info.length,1,b"mutable data",call.depth)?;
+        } else {
+            slot(&mut out,reg,info.base,info.length,1,b"immutable data",call.depth)?;
+        }
+    }
+    if call.kind <= 2 {
+        put(&mut out,b",");
+        slot(&mut out,8,call.result_slot,32,8,b"indirect return",call.depth)?;
+    }
+    put(&mut out,b"]]");
+    Some(())
+}
+
+fn invocation(out: &mut Writer, call: Call) -> Option<()> uses alloc {
+    put(&mut out,b"[");
+    comma(&mut out,call.pc);
+    comma(&mut out,call.target);
+    let label = target(call.kind)?;
+    quoted(&mut out,&label)?;
+    put(&mut out,b",");
+    comma(&mut out,call.depth as u64);
+    put(&mut out,b"{");
+    if call.kind == 0 {
+        if call.desc[0].base > 4096 { return None; }
+        put(&mut out,b"\"data\":");
+        number(&mut out,(4096-call.desc[0].base) as u64);
+        put(&mut out,b",\"count\":");
+        number(&mut out,call.desc[0].length as u64);
+    } else {
+        let n = fields(call.kind);
+        for i in 0usize..n {
+            if i >= 3 { return None; }
+            if i != 0 { put(&mut out,b","); }
+            let reg = if i == 2 { 4usize } else { i };
+            let info = call.desc[i];
+            if info.slot > 4096 || info.base > 4096 { return None; }
+            put(&mut out,b"\"");
+            number(&mut out,reg as u64);
+            put(&mut out,b"\":[");
+            comma(&mut out,(4096-info.slot) as u64);
+            comma(&mut out,(4096-info.base) as u64);
+            number(&mut out,info.length as u64);
+            put(&mut out,b"]");
+        }
+        if call.kind == 3 || call.kind == 4 {
+            put(&mut out,b",\"2\":");
+            number(&mut out,call.args[0]);
+            put(&mut out,b",\"3\":");
+            number(&mut out,call.args[1]);
+            if call.kind == 3 { put(&mut out,b",\"5\":"); }
+            else { put(&mut out,b",\"4\":"); }
+            number(&mut out,call.args[2]);
+        }
+    }
+    put(&mut out,b"}]");
+    Some(())
+}
+
+fn observe(out: &mut Writer, f: Fixture, s: &State, t: &Terms, source: &[u8], count: usize, visits: usize) -> Option<()> uses alloc {
+    put(&mut out,b"{\"fid\":");
+    number(&mut out,f.id as u64);
+    put(&mut out,b",\"start\":");
+    number(&mut out,f.start);
+    put(&mut out,b",\"binders\":");
+    let params = binders(&t)?;
+    quoted(&mut out,&params)?;
+    let bindings = variables(&t)?;
+    let names = array_offsets(&bindings,0)?;
+    put(&mut out,b",\"args\":\"");
+    for i in 0usize..(names.len()) {
+        if i >= names.len() { return None; }
+        let key = string(&bindings,item(&bindings,names[i],0))?;
+        if i != 0 { put(&mut out,b" "); }
+        put(&mut out,&key);
+    }
+    put(&mut out,b"\",\"unit\":");
+    quoted(&mut out,&source)?;
+    put(&mut out,b",\"lines\":");
+    let program = lines(&t)?;
+    put(&mut out,&program);
+    put(&mut out,b",\"guards\":[");
+    for i in 0usize..(s.guards.len()) {
+        if i >= s.guards.len() { return None; }
+        let guard = s.guards[i];
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        comma(&mut out,guard.pc);
+        let condition = name(&t,guard.guard)?;
+        quoted(&mut out,&condition)?;
+        if guard.guard.sample == 0 { put(&mut out,b",false]"); }
+        else { put(&mut out,b",true]"); }
+    }
+    put(&mut out,b"],\"visits\":");
+    number(&mut out,visits as u64);
+    put(&mut out,b",\"calls\":[");
+    let mut sites = writer();
+    let mut crc = writer();
+    let mut found = false;
+    let mut copied = false;
+    for i in 0usize..(s.calls.len()) {
+        if i >= s.calls.len() { return None; }
+        let call = s.calls[i];
+        if i != 0 { put(&mut out,b","); }
+        invocation(&mut out,call)?;
+        if call.kind == 0 {
+            if call.desc[0].base > 4096 { return None; }
+            if copied { put(&mut crc,b","); }
+            put(&mut crc,b"[");
+            comma(&mut crc,call.pc);
+            comma(&mut crc,call.depth as u64);
+            comma(&mut crc,(4096-call.desc[0].base) as u64);
+            number(&mut crc,call.desc[0].length as u64);
+            put(&mut crc,b"]");
+            copied = true;
+        } else {
+            let mut repeated = false;
+            for j in 0usize..i {
+                if j >= s.calls.len() { return None; }
+                let prior = s.calls[j];
+                if prior.pc == call.pc {
+                    if prior.depth != call.depth || prior.kind != call.kind ||
+                       prior.result_slot != call.result_slot { return None; }
+                    for k in 0usize..3usize {
+                        let a = prior.desc[k];
+                        let b = call.desc[k];
+                        if a.slot != b.slot || a.base != b.base || a.length != b.length { return None; }
+                    }
+                    repeated = true;
+                }
+            }
+            if repeated { continue; }
+            if found { put(&mut sites,b","); }
+            objects(&mut sites,call)?;
+            found = true;
+        }
+    }
+    let observations = finish(sites)?;
+    let checksums = finish(crc)?;
+    put(&mut out,b"],\"observed\":[");
+    put(&mut out,&observations);
+    put(&mut out,b"],\"crc\":[");
+    put(&mut out,&checksums);
+    put(&mut out,b"],\"seen\":[");
+    for i in 0usize..count {
+        if i >= s.seen.len() { return None; }
+        if i != 0 { put(&mut out,b","); }
+        number(&mut out,s.seen[i]);
+    }
+    put(&mut out,b"]}");
+    Some(())
+}
+
+
+#[derive(Copy)]
+struct Guard {
+    save:u64, branch:u64, spill:usize, depth:usize, saved:bool,
+    change:bool, hit:bool, call:u64, target:usize, slot:usize,
+}
+
+fn no_guard() -> Guard {
+    Guard {save:0,branch:0,spill:0,depth:0,saved:false,
+           change:false,hit:false,call:0,target:0,slot:0}
+}
+
+// A direct store or a callee's entire writable loan must miss the
+// caller's saved process guard. The CRC helper can use only private stack.
+fn record(s: &mut State, p: usize, size: usize, role: usize) -> Option<()> uses alloc {
+    if !s.guard.saved || !private(&s,opaque(3,p),size) || p > 4096 ||
+       !exclusive(p,size,s.guard.spill,8) { return None; }
+    let room = vec_try_reserve(&mut s.stores,1);
+    if !room { return None; }
+    vec_push(&mut s.stores,[s.pc,4096-(p as u64),size as u64,role as u64]);
+    Some(())
+}
+
+fn guard_store(s: &mut State, p: Word, size: usize, value: Word) -> Option<()> uses alloc {
+    if s.guard.save == 0 { return Some(()); }
+    if s.pc == s.guard.save {
+        if p.id != s.guard.spill || size != 8 || !same(value,s.canary) { return None; }
+        s.guard.saved = true;
+    } else if s.pc > s.guard.save && s.pc <= s.guard.branch {
+        record(&mut s,p.id,size,6)?;
+    }
+    Some(())
+}
+
+fn guard_call(s: &mut State, call: Call) -> Option<()> uses alloc {
+    if s.guard.save == 0 { return Some(()); }
+    if call.depth != s.guard.depth || call.depth > 4096 { return None; }
+    if call.kind == 0 { return record(&mut s,4096-call.depth,0,0); }
+    if call.kind <= 2 { return record(&mut s,call.result_slot,32,call.kind); }
+    record(&mut s,call.desc[0].base,call.desc[0].length,call.kind)
+}
+
+fn redirected(s: &mut State, im: &Image, dest: u64) -> Option<bool> {
+    if !s.guard.change || s.pc != s.guard.call { return Some(false); }
+    let ptr = s.regs[8];
+    if !s.guard.saved || !private(&s,ptr,32) || s.regs[31].id > 4096 ||
+       4096-s.regs[31].id != s.guard.depth || exclusive(ptr.id,32,s.guard.spill,8) { return None; }
+    if dest == 0 || (dest != im.targets[1] && dest != im.targets[2]) { return None; }
+    s.guard.hit = true;
+    s.guard.target = if dest == im.targets[1] { 1usize } else { 2usize };
+    s.guard.slot = ptr.id;
+    Some(true)
+}
+
+fn site_input(doc: &[u8], f: Fixture, code: &mut [u32]) -> Option<Guard> {
+    let site = field(&doc,0,b"site");
+    if unsigned(&doc,field(&doc,site,b"start"))? != f.start { return None; }
+    let save = unsigned(&doc,field(&doc,site,b"save"))?;
+    let branch = unsigned(&doc,field(&doc,site,b"branch"))?;
+    let depth = unsigned(&doc,field(&doc,site,b"allocation"))? as usize;
+    let fp = unsigned(&doc,field(&doc,site,b"frameDepth"))? as usize;
+    let delta = std::json_value::signed(&doc,field(&doc,site,b"fp_offset"))?;
+    if save < f.start || save > u64::MAX-12 || branch < save+12 ||
+       branch-f.start >= f.length as u64 || depth > 4096 || fp > depth ||
+       delta >= 0 || delta < -4096 || ((-delta) as usize) > depth-fp { return None; }
+    let spill = 4096-fp-((-delta) as usize);
+    if spill > 4088 { return None; }
+    let mut guard = no_guard();
+    guard.save = save+12;
+    guard.branch = branch;
+    guard.depth = depth;
+    guard.spill = spill;
+    let edit = field(&doc,0,b"mutation");
+    if edit < doc.len() {
+        let pc = unsigned(&doc,field(&doc,edit,b"pc"))?;
+        let call = unsigned(&doc,field(&doc,edit,b"call"))?;
+        let original = unsigned(&doc,field(&doc,edit,b"original"))?;
+        let changed = unsigned(&doc,field(&doc,edit,b"mutated"))?;
+        if pc < f.start || pc%4 != 0 || call <= pc || call >= branch ||
+           changed > 0xffffffff || changed == original { return None; }
+        let i = ((pc-f.start)/4) as usize;
+        if i >= code.len() || code[i] as u64 != original { return None; }
+        code[i] = changed as u32;
+        guard.change = true;
+        guard.call = call;
+    }
+    Some(guard)
+}
+
+fn reason(g: Guard) -> Option<Vec<u8>> uses alloc {
+    if !g.hit || g.slot > 4064 || g.spill > 4088 { return None; }
+    let mut out = writer();
+    let label = target(g.target)?;
+    put(&mut out,b"callee ");
+    put(&mut out,&label);
+    put(&mut out,b" at 0x");
+    std::byte_writer::hexadecimal(&mut out,g.call,0);
+    put(&mut out,b": [");
+    integer(&mut out,(g.slot as i64)-4096);
+    put(&mut out,b",");
+    integer(&mut out,(g.slot as i64)-4064);
+    put(&mut out,b") intersects guard [");
+    integer(&mut out,(g.spill as i64)-4096);
+    put(&mut out,b",");
+    integer(&mut out,(g.spill as i64)-4088);
+    put(&mut out,b")");
+    finish(out)
+}
+
+fn guard_summary(s: &State, source: &[u8], count: usize) -> Option<Vec<u8>> uses alloc {
+    if !s.guard.saved || s.guard.change { return None; }
+    let mut out = writer();
+    put(&mut out,b"{\"saved\":true,\"unit\":");
+    quoted(&mut out,&source)?;
+    put(&mut out,b",\"seen\":[");
+    for i in 0usize..count {
+        if i >= s.seen.len() { return None; }
+        if i != 0 { put(&mut out,b","); }
+        number(&mut out,s.seen[i]);
+    }
+    put(&mut out,b"],\"footprints\":[");
+    for i in 0usize..(s.stores.len()) {
+        if i >= s.stores.len() { return None; }
+        let record = s.stores[i];
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,b"{\"pc\":");
+        number(&mut out,record[0]);
+        put(&mut out,b",\"kind\":\"");
+        if record[3] == 6 { put(&mut out,b"caller store"); }
+        else if record[3] == 0 { put(&mut out,b"callee crc (private stack only)"); }
+        else {
+            let label = target(record[3] as usize)?;
+            put(&mut out,b"callee ");
+            put(&mut out,&label);
+        }
+        put(&mut out,b"\",\"below_sp\":");
+        number(&mut out,record[1]);
+        put(&mut out,b",\"size\":");
+        number(&mut out,record[2]);
+        put(&mut out,b"}");
+    }
+    put(&mut out,b"],\"calls\":[");
+    for i in 0usize..(s.calls.len()) {
+        if i >= s.calls.len() { return None; }
+        let call = s.calls[i];
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,b"{\"pc\":");
+        number(&mut out,call.pc);
+        put(&mut out,b",\"target\":");
+        number(&mut out,call.target);
+        put(&mut out,b",\"callee\":");
+        let label = target(call.kind)?;
+        quoted(&mut out,&label)?;
+        put(&mut out,b",\"writable\":");
+        if call.kind == 0 { put(&mut out,b"null"); }
+        else {
+            let at = if call.kind <= 2 { call.result_slot } else { call.desc[0].base };
+            let length = if call.kind <= 2 { 32usize } else { call.desc[0].length };
+            if at > 4096 { return None; }
+            put(&mut out,b"[");
+            integer(&mut out,(at as i64)-4096);
+            put(&mut out,b",");
+            number(&mut out,length as u64);
+            put(&mut out,b"]");
+        }
+        put(&mut out,b"}");
+    }
+    put(&mut out,b"]}");
+    finish(out)
+}
+
+fn guarded(doc: &[u8], im: &Image, fixtures: &[Fixture]) -> Option<Vec<u8>> uses alloc {
+    let id = unsigned(&doc,field(&doc,0,b"fid"))?;
+    for i in 0usize..fixtures.len() {
+        let f = fixtures[i];
+        if f.id as u64 != id { continue; }
+        let mut code = body(&im,f)?;
+        let guard = site_input(&doc,f,&mut code)?;
+        let mut t = terms();
+        let mut s = initial(&mut t)?;
+        s.guard = guard;
+        s.observe = true;
+        if guard.change {
+            trace(&mut t,&mut s,&im,f.start,&code)?;
+            return reason(s.guard);
+        }
+        let source = check(&mut t,&mut s,&im,f.id,f.start,&code)?;
+        let count = std::u64_set::normalize(&mut s.seen);
+        return guard_summary(&s,&source,count);
+    }
+    None
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let mode = std::file_args::path_argument(1)?;
+    if equal(&mode,b"report") {
+        let data = document(2)?;
+        let sorted = std::json_order::sorted_ascii(&data)?;
+        let text = std::json_text::spaced(&sorted)?;
+        return std::bytes::concat(&text,b"\n");
+    }
+    let observations = equal(&mode,b"observe");
+    let guard = equal(&mode,b"guard");
+    if !guard && !observations && !equal(&mode,b"verify") { return None; }
+    let core = document(3)?;
+    let index = document(4)?;
+    let ranges = document(5)?;
+    let audit = if guard || observations { vec_new() } else { read_argument(7,1048576)? };
+    let mut im = image(&index)?;
+    let fixtures = select(&mut im,&core,&ranges)?;
+    if guard {
+        let doc = document(7)?;
+        return guarded(&doc,&im,&fixtures);
+    }
+    let mut out = writer();
+    let mut src = writer();
+    put(&mut out,b"[");
+    put(&mut src,b"import Lean\nset_option linter.unusedVariables false\n");
+    for i in 0usize..(fixtures.len()) {
+        if i >= fixtures.len() { return None; }
+        let f = fixtures[i];
+        let key = string(&core,f.name)?;
+        let mut code = body(&im,f)?;
+        let mut t = terms();
+        let mut s = initial(&mut t)?;
+        s.observe = observations;
+        let checked = check(&mut t,&mut s,&im,f.id,f.start,&code);
+        let source = match checked {
+            Some(bytes) => bytes,
+            None => {
+                if s.failure == 1 { eprint_bytes(b"invalid fixture CRC loan\n"); }
+                if s.failure == 2 { eprint_bytes(b"unaligned private Header result\n"); }
+                if s.failure == 3 { eprint_bytes(b"unaligned slice descriptor\n"); }
+                return None;
+            },
+        };
+        let visits = s.seen.len();
+        let count = std::u64_set::normalize(&mut s.seen);
+        if count > s.seen.len() { return None; }
+        if observations {
+            if i != 0 { put(&mut out,b","); }
+            observe(&mut out,f,&s,&t,&source,count,visits)?;
+            continue;
+        }
+        let edits = controls(&im,f.id,f.start,&mut code,&s.seen[0..count])?;
+        if i != 0 { put(&mut out,b","); put(&mut src,b"\n"); }
+        put(&mut src,&source);
+        summary(&mut out,&key,&s,count,edits)?;
+    }
+    put(&mut src,&audit);
+    for i in 0usize..(fixtures.len()) {
+        if i >= fixtures.len() { return None; }
+        put(&mut src,b"\nrun_cmd checkCoreAxioms `closed");
+        number(&mut src,fixtures[i].id as u64);
+        put(&mut src,b" false\n");
+    }
+    put(&mut out,b"]");
+    let rows = finish(out)?;
+    if observations { return Some(rows); }
+    let source = finish(src)?;
+    let text = encode(&source)?;
+    let mut packet = writer();
+    put(&mut packet,b"[");
+    put(&mut packet,&text);
+    put(&mut packet,b",");
+    put(&mut packet,&rows);
+    put(&mut packet,b"]");
+    finish(packet)
+}
+
+fn main() -> u8 uses env,fs,io,alloc {
+    match run() {
+        Some(bytes) => { print_bytes(&bytes); 0 },
+        None => { eprint_bytes(b"invalid closed frame fixture, linkage or private state\n"); 1 },
+    }
+}

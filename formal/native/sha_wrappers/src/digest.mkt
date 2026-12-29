@@ -1,0 +1,234 @@
+use std::json::field;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+
+// Take the constructor bytes from the separate source interpreter.
+// Core embeds SHA-224's eight words and the 20-byte schema prefix
+// directly in the respective client bodies.
+pub fn material(core: &[u8], f: usize, role: usize, tag: usize, initial: &[u8]) -> Option<[u8;192]> {
+    if initial.len() != 968 || tag >= 4 || (role != 6 && tag != 0) { return None; }
+    let mut out = [0u8;192];
+    if role == 6 {
+        let start = 112+216*tag;
+        for i in 0usize..64 {
+            if i >= 64 || start > 904 || start+i >= initial.len() { return None; }
+            out[i] = initial[start+i];
+        }
+        return Some(out);
+    }
+    if role != 1 && role != 2 && role != 4 { return None; }
+    for i in 0usize..32 {
+        if i >= 32 || i >= initial.len() { return None; }
+        out[i] = initial[i];
+    }
+    if role == 1 { return Some(out); }
+    let body = array_offsets(&core,field(&core,f,b"body"))?;
+    let mut found = false;
+    for i in 0usize..body.len() {
+        if i >= body.len() { return None; }
+        let stmt = field(&core,body[i],b"kind");
+        let decl = field(&core,stmt,b"Let");
+        let rv = field(&core,decl,b"rv");
+        let a = field(&core,rv,b"Array");
+        if a >= core.len() { continue; }
+        let xs = array_offsets(&core,a)?;
+        let expected = if role == 2 { 8usize } else { 20usize };
+        if xs.len() != expected { continue; }
+        if found { return None; }
+        found = true;
+        for j in 0usize..xs.len() {
+            if j >= 20 || j >= xs.len() { return None; }
+            let v = field(&core,field(&core,xs[j],b"Const"),b"Int");
+            let text = std::json_value::string(&core,field(&core,v,b"value"))?;
+            let x = std::decimal::parse_u64(&text)?;
+            let ty = field(&core,v,b"ty");
+            if role == 2 {
+                if x > 4294967295 || !is_value(&core,ty,b"\"U32\"") { return None; }
+                let ok = std::little_endian::store32(&mut out,4*j,x as u32);
+                if !ok { return None; }
+            } else {
+                if x > 255 || !is_value(&core,ty,b"\"U8\"") { return None; }
+                out[32+j] = x as u8;
+            }
+        }
+    }
+    if !found { return None; }
+    Some(out)
+}
+
+struct Classes {
+    bits: [[u32;512];32], lengths: [usize;32], count: usize,
+    actual: [usize;16], expected: [usize;16], cases: usize,
+    masked: bool, seen: [bool;256],
+}
+
+fn classify(table: &mut Classes, bits: &[u32;512], n: usize) -> Option<usize> {
+    if n > 64 || n == 0 { return None; }
+    for j in 0usize..table.count {
+        if j >= 32 { return None; }
+        if table.lengths[j] != n { continue; }
+        let mut same = true;
+        for i in 0usize..n*8 {
+            if i >= 512 || j >= 32 { return None; }
+            if table.bits[j][i] != bits[i] { same = false; break; }
+        }
+        if same { return Some(j); }
+    }
+    let id = table.count;
+    if id >= 32 { return None; }
+    for i in 0usize..n*8 {
+        if id >= 32 || i >= 512 || bits[i] == 0 { return None; }
+        table.bits[id][i] = bits[i];
+    }
+    table.lengths[id] = n;
+    table.count = id+1;
+    Some(id)
+}
+
+fn append(table: &mut Classes, t: &machine::DigestTrace) -> Option<()> {
+    if t.log.overlap || (table.cases != 0 && t.masked != table.masked) { return None; }
+    table.masked = t.masked;
+    for i in 0usize..256 { if t.seen[i] { table.seen[i] = true; } }
+    let i = table.cases;
+    if i >= 16 { return None; }
+    let actual = classify(&mut table,&t.actual,t.length)?;
+    let expected = classify(&mut table,&t.expected,t.length)?;
+    table.actual[i] = actual;
+    table.expected[i] = expected;
+    table.cases = i+1;
+    Some(())
+}
+
+fn classes(out: &mut Writer, values: &[usize;16], n: usize) -> Option<()> uses alloc {
+    put(&mut out,b"([");
+    for i in 0usize..n {
+        if i >= 16 { return None; }
+        if i != 0 { put(&mut out,b", "); }
+        number(&mut out,values[i] as u64);
+    }
+    put(&mut out,b"] : List Nat).map interpret");
+    Some(())
+}
+
+fn stream(out: &mut Writer, fid: u64, wide: bool, table: &Classes) -> Option<()> uses alloc {
+    let k = if wide { 7u64 } else { 6u64 };
+    let width = if wide { 128u64 } else { 64u64 };
+    put(&mut out,b"theorem stream");
+    number(&mut out,fid);
+    put(&mut out,b" {S B O : Type} (compress : S → (Nat → B) → S) (input : Nat → B) (s : Norito.Native.ShaUpdate.Acc S B)");
+    if table.masked {
+        put(&mut out,b" (bound : s.used < 2^");
+        number(&mut out,k);
+        put(&mut out,b")");
+    }
+    put(&mut out,b" (n : Nat) (finish : Norito.Native.ShaUpdate.Acc S B → O) : finish (Norito.Native.ShaUpdate.");
+    if table.masked { put(&mut out,b"maskedNative "); number(&mut out,k); }
+    else { put(&mut out,b"native "); number(&mut out,width); }
+    put(&mut out,b" compress input 0 s n) = finish ((List.range' 0 n).foldl (fun t j => Norito.Native.ShaUpdate.step ");
+    number(&mut out,width);
+    put(&mut out,b" compress t (input j)) s) := congrArg finish (Norito.Native.ShaUpdate.");
+    if table.masked {
+        put(&mut out,b"masked_loop ");
+        number(&mut out,k);
+        put(&mut out,b" compress input 0 n s bound)");
+    } else {
+        put(&mut out,b"loop ");
+        number(&mut out,width);
+        put(&mut out,b" compress input 0 n s)");
+    }
+    put(&mut out,b"\ntheorem digest");
+    number(&mut out,fid);
+    put(&mut out,b" (interpret : Nat → List Bool) : ");
+    classes(&mut out,&table.actual,table.cases)?;
+    put(&mut out,b" = ");
+    classes(&mut out,&table.expected,table.cases)?;
+    put(&mut out,b" := rfl\n");
+    Some(())
+}
+
+fn report(out: &mut Writer, role: usize, table: &Classes) -> Option<()> uses alloc {
+    let mut count = 0u64;
+    for i in 0usize..256 {
+        if table.seen[i] {
+            if count >= 256 { return None; }
+            count = count+1;
+        }
+    }
+    put(&mut out,b"{\"name\": \"");
+    if role == 1 { put(&mut out,b"sha2::digest"); }
+    else if role == 2 { put(&mut out,b"sha2::digest224"); }
+    else if role == 4 { put(&mut out,b"sha256::schema_hash"); }
+    else if role == 6 { put(&mut out,b"sha512::digest"); }
+    else { return None; }
+    put(&mut out,b"\", \"reachable_words\": ");
+    number(&mut out,count);
+    put(&mut out,b", \"requires_entries\": [");
+    if role == 6 { put(&mut out,b"\"sha512::update\", \"sha512::finalize\", \"sha512::compress\""); }
+    else { put(&mut out,b"\"sha2::update\", \"sha2::finalize\", \"sha2::compress\""); }
+    put(&mut out,b"], \"domain\": \"valid disjoint input/result ABI; arbitrary length and baselines, including all output widths for SHA-512\"}");
+    Some(())
+}
+
+pub fn count(role: usize) -> usize {
+    if role == 6 { return 16; }
+    if role == 2 { return 4; }
+    if role == 1 || role == 4 { return 2; }
+    0
+}
+
+pub fn sample(role: usize, i: usize, pc: u64, compressor: u64, finalizer: u64, domains: bool)
+    -> Option<machine::Digest> {
+    if i >= count(role) || i >= 16 { return None; }
+    let wide = role == 6;
+    let tag = if wide { i/4 } else { 0usize };
+    let empty = if wide || role == 2 { (i/2)%2 == 1 } else { i%2 == 1 };
+    let good = !wide || i%2 == 1;
+    let above = role == 2 && i%2 == 1;
+    Some(machine::Digest {
+        pc: pc, compressor: compressor, finish: finalizer, role: role, tag: tag,
+        empty: empty, good: good, above: above, domains: domains, depth: 0, frame: 0,
+        guard: machine::Guard { enabled: false, slot: 0, save: 0, check: 0 },
+    })
+}
+
+pub fn prove_entry(image: &[u8], view: &machine::Image, code: &[u8], core: &[u8], initial: &[u8],
+                   f: usize, fid: u64, role: usize, pc: u64, compressor: u64, finalizer: u64) -> Option<Proof> {
+    if image.len() == 0 || code.len() == 0 || initial.len() != 968 { return None; }
+    let mut table = Classes {
+        bits: [[0u32;512];32], lengths: [0usize;32], count: 0, actual: [0usize;16], expected: [0usize;16],
+        cases: 0, masked: false, seen: [false;256],
+    };
+    let wide = role == 6;
+    let cases = count(role);
+    if cases == 0 { return None; }
+    for i in 0usize..cases {
+        let e = sample(role,i,pc,compressor,finalizer,false)?;
+        let source = material(&core,f,role,e.tag,&initial)?;
+        let n = if wide { 192usize } else { 96usize };
+        if n > 192 { return None; }
+        let result_row = machine::digest_run(&image,&view,&code,&source[0..n],&e);
+        match result_row {
+            Ok(t) => { append(&mut table,&t)?; },
+            Err(j) => {
+                let digits = std::decimal::digits(j as u64)?;
+                eprint_bytes(b"digest stopped at instruction ");
+                eprint_bytes(&digits);
+                eprint_bytes(b"\n");
+                return None;
+            },
+        }
+    }
+    if table.cases != cases { return None; }
+    let mut lean = writer();
+    let mut data = writer();
+    stream(&mut lean,fid,wide,&table)?;
+    report(&mut data,role,&table)?;
+    let source = finish(lean)?;
+    let row = finish(data)?;
+    Some(Proof { lean: source, row: row })
+}

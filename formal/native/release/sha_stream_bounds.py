@@ -82,7 +82,7 @@ def source_domains(core):
 
 
 def domain_inputs(image, core):
-    from sha_digest import observe_sha_domains
+    from macho import observe_sha_domains
 
     source_domains(core)
     records, incoming, names = observe_sha_domains(image, core)
@@ -93,7 +93,7 @@ def domain_inputs(image, core):
 
 def domain_controls(image, core, controls):
     """Apply each proposed change to an independent copy and reobserve the caller."""
-    from sha_digest import observe_sha_domains
+    from macho import observe_sha_domains
 
     require(len(controls) == 4, "incomplete SHA domain controls")
     alias = None
@@ -125,7 +125,7 @@ def domain_controls(image, core, controls):
 
 def finalizer_domains(image, core, out):
     """Check finalizer, digest and schema loans and all incoming linked branches."""
-    from sha_digest import SHA_TARGETS
+    from macho import SHA_TARGETS
 
     out = Path(out).resolve()
     out.mkdir(parents=True, exist_ok=True)
@@ -381,7 +381,7 @@ def closed(image, core, out, stream_dir, entries_dir, final_dir, digest_dir, dom
     from concurrent.futures import ThreadPoolExecutor
     from macho import annotate, literal, words
     from release.acyclic_progress import compile_module, get_report, linked_environment, successor_graph
-    from sha_test_entries import Test
+    from macho import observe_fixture
 
     out, stream_dir, entries_dir, final_dir, digest_dir, domain_dir, fixtures_dir = (
         p.resolve() for p in (out, stream_dir, entries_dir, final_dir, digest_dir, domain_dir, fixtures_dir))
@@ -429,10 +429,9 @@ def closed(image, core, out, stream_dir, entries_dir, final_dir, digest_dir, dom
         if comp:
             text, owned, _ = caller_loans(base, raw, name, depths, comp, constants, targets)
             frame = text.removeprefix("import ShaLoans\n")
-        test = Test(image, imports, names)
-        test.run(base, raw)
+        test = json.loads(observe_fixture(image, core, "writes", fid, base, raw, imports))
         fn = {k: core["fns"][fid][k] for k in ("test", "params", "ret", "effects", "requires")}
-        data = dict(name=name, pc=base, fid=fid, fn=fn, depths=depths, writes=test.writes, unit=test.reg[0] == 0,
+        data = dict(name=name, pc=base, fid=fid, fn=fn, depths=depths, writes=test["writes"], unit=test["unit"],
                     graph=graph, calls=calls, frame=frame, constants=constants, owned=owned, loans=loans,
                     small=small, big=big, digest=wide["entries"]["sha512::digest"],
                     sites=[r for r in streams["sites"] if r["caller"] == name])
@@ -457,54 +456,15 @@ def closed(image, core, out, stream_dir, entries_dir, final_dir, digest_dir, dom
 
 def padding_calls(image, imports, entry, compressor, width):
     """Observe each bzero before the independent machine clobbers the argument registers."""
-    from sha_bytes import OtherLength, Ptr, bits, scalar
-    from sha_final import Final, bytes_le, symbolic
+    from macho import observe_final
 
-    class Padding(Final):
-        def cut(self, address, code, pc):
-            self.pc = address + 4*pc
-
-        def call(self, target):
-            if self.imports.get(target) == "_bzero":
-                dest = self.reg[0]
-                require(isinstance(dest, Ptr) and dest.region == "stack", "finalizer zeroing outside stack")
-                calls.append((self.pc, -self.sp, dest.offset - self.sp, scalar(self.reg[1])))
-            super().call(target)
-
-    rows = []
-    wide = width == 128
-    for tag, size in enumerate((48, 64, 28, 32) if wide else (32,)):
-        for valid in ((False, True) if wide else (True,)):
-            for residue in range(width if valid else 1):
-                calls = []
-                s = Padding(image, imports)
-                s.width, s.compressor = width, compressor
-                # A mismatched width may not inspect even the low counter bits.
-                # Its output region is empty, so every access would fail.
-                counter = symbolic("count", 8)
-                if valid:
-                    lo = (width-1).bit_length()
-                    counter = bytes_le(bits(residue, lo)+tuple(("countHigh", i) for i in range(lo, 64)), 8)
-                ctx = symbolic("stateBlock", width+width//2) + counter
-                if wide:
-                    ctx = bytes_le(tag, 4)+symbolic("pad", 4)+ctx+symbolic("high", 8)
-                s.reg[0] = s.region("ctx", ctx)
-                dest = s.region("out", symbolic("out", size) if valid else [], mutable=True)
-                if wide:
-                    length = size if valid else OtherLength(size)
-                    s.reg[1] = s.region("desc", bytes_le(dest, 8)+bytes_le(length, 8))
-                else:
-                    s.reg[8] = dest
-                s.run(*entry)
-                rows.append((tag, valid, residue, calls))
-    return rows
+    return json.loads(observe_final(image, "zero", entry, compressor, width, imports))
 
 
 def finalizer_observations(image, core):
     """Exercise the independent register and memory model on each input class."""
-    from macho import signed, words
+    from macho import observe_final, signed, words
     from release.acyclic_progress import linked_environment, routines_by_name
-    from sha_final import Final, case
 
     source_domains(core)
     functions = routines_by_name(image, core)
@@ -519,19 +479,7 @@ def finalizer_observations(image, core):
     widths = image.read(table, 24)
     imports, _ = linkage(image)
 
-    class Trace(Final):
-        def cut(self, addr, body, pc):
-            path.append(pc)
-            return super().cut(addr, body, pc)
-
-    traces = []
-    for tag in range(4):
-        for valid in (False, True):
-            for residue in range(128 if valid else 1):
-                path = []
-                _, actual, expected = case(image, imports, base, code, target, 128, tag, residue, valid, machine=Trace)
-                require(actual == expected, "SHA-512 finalizer memory or output mismatch")
-                traces.append((path, len(actual[0]) if valid else 0))
+    traces = json.loads(observe_final(image, "trace", (base, code), target, 128, imports))
     metadata = dict(**linked_environment(image), pc=base, callee=target, table=table, image_sha256=sha(image.data),
                     symbols=sorted(imports.items()), traces=traces)
     return metadata, code, callee, widths

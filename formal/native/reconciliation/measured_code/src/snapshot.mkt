@@ -1,0 +1,57 @@
+use std::bytes::equal;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json::item;
+use std::json_value::string;
+
+fn measured(root:&[u8], name:&[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let path = match std::path::join(&root,&name) { Ok(p) => p, Err(_) => { return None; }, };
+    match std::file_snapshot::read(&path,268435456) {
+        Ok(data) => Some(data),
+        Err(_) => {
+            if equal(&name,b"manifest.json") {
+                eprint_bytes(b"missing pinned manifest\n");
+            } else {
+                eprint_bytes(b"missing measured file "); eprint_bytes(&name); eprint_bytes(b"\n");
+            }
+            None
+        },
+    }
+}
+
+// Keep the executable as a non-executed, private byte snapshot. The
+// manifest authenticates all five files even when we need only code.
+pub fn collect(root:&[u8], dest:&[u8]) -> Option<Vec<u8>> {
+    if root.len() == 0 || dest.len() == 0 { return None; }
+    let raw = measured(&root,b"manifest.json")?;
+    let pin = std::sha256::hex(&raw);
+    if !equal(&pin,b"e0676329e6faa0ad46b6b46fbca14def0bcfb84dfa90a65da9e36da843bf061d") {
+        eprint_bytes(b"changed measured manifest\n"); return None;
+    }
+    let doc = std::json_text::compact(&raw)?;
+    let files = field(&doc,0,b"files");
+    let names = b"[\"main.rs\",\"selfcheck.rs\",\"oracles.rs\",\"timing.rs\",\"measure\"]";
+    let mut out = writer();
+    put(&mut out,b"{\"manifest_sha256\":\""); put(&mut out,&pin);
+    put(&mut out,b"\",\"files\":{");
+    for i in 0usize..5usize {
+        let name = string(&names,item(&names,0,i))?;
+        let data = measured(&root,&name)?;
+        let recorded = string(&doc,field(&doc,files,&name))?;
+        let actual = std::sha256::hex(&data);
+        if !equal(&recorded,&actual) {
+            eprint_bytes(b"changed measured file "); eprint_bytes(&name); eprint_bytes(b"\n");
+            return None;
+        }
+        if equal(&name,b"measure") {
+            match std::fs::write_new(&dest,&data) { Ok(_) => (), Err(_) => { return None; }, }
+        }
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,b"\""); put(&mut out,&name); put(&mut out,b"\":\"");
+        put(&mut out,&actual); put(&mut out,b"\"");
+    }
+    put(&mut out,b"}}");
+    finish(out)
+}

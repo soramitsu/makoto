@@ -5,12 +5,12 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from crc64_edges import check_machine as crc64
+from core_binding import crc64_replay as crc64
 from macho import Image
 from norito import write_json
 from prepared_frame import prepared_obligation as obligation, prepared_preflight as preflight
 from prepared_frame import ReleaseFrame, run as frame
-from release.checksum_domains import crc_progress
+from core_binding import crc_progress
 
 
 def unique(pairs):

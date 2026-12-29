@@ -1,0 +1,118 @@
+use std::bytes::equal;
+use std::json::field;
+use std::json_value::member_offsets;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::encoded;
+use std::json_value::same;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_members::object;
+use std::json_members::sorted_keys;
+
+fn count(doc: &[u8], modules: usize) -> Option<[u64;2]> uses alloc {
+    let rows = member_offsets(&doc,modules)?;
+    let mut n = 0u64;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let reports = array_offsets(&doc,field(&doc,rows[i].value,b"theorems"))?;
+        if reports.len() as u64 > u64::MAX-n { return None; }
+        n += reports.len() as u64;
+    }
+    Some([rows.len() as u64,n])
+}
+
+fn total(out: &mut Vec<u8>, key: &[u8], prior: u64, extra: u64) -> Option<()> uses alloc {
+    if prior > u64::MAX-extra { return None; }
+    let mut writer = std::byte_writer::writer();
+    std::byte_writer::number(&mut writer,prior+extra);
+    let value = std::byte_writer::finish(writer)?;
+    add(&mut out,&key,&value,false)
+}
+
+fn adaptive(out: &mut Vec<u8>, induction: bool, data: &[u8], checked: &[u8], parent: &[u8]) -> Option<()> uses alloc {
+    let prior = field(&data,0,b"prior");
+    let extra = count(&checked,0)?;
+    let base = if induction {
+        let projection = field(&data,prior,b"projection");
+        add_value(&mut out,b"delta_core",&data,field(&data,projection,b"core"))?;
+        add(&mut out,b"delta_report_sha256",&parent,true)?;
+        add(&mut out,b"hypotheses",b"[\"Adaptive.Equations for entry, regular, mixed and checked paths\",\"Row count equals kind length for valid shapes, and reached input reads agree\",\"Each stream chunk has at most 65535 rows\"]",false)?;
+        add(&mut out,b"outside",b"Binding machine code to these equations, sampling reads, memory layout and ABI",true)?;
+        count(&data,field(&data,prior,b"modules"))?
+    } else {
+        add_value(&mut out,b"delta_core",&data,field(&data,prior,b"delta_core"))?;
+        add(&mut out,b"induction_sha256",&parent,true)?;
+        add_value(&mut out,b"releases",&data,field(&data,0,b"releases"))?;
+        add(&mut out,b"trust",b"[\"Typed Core projection, trusted archive identities and native release checks\",\"Python projection to Lean. Independent LRAT replay is an additional check\",\"Typed stable columns, independent of physical layout\",\"Machine path agreement additionally assumes Adaptive.Equations and sample permutation\"]",false)?;
+        [unsigned(&data,field(&data,prior,b"total_modules"))?,unsigned(&data,field(&data,prior,b"total_reports"))?]
+    };
+    total(&mut out,b"total_modules",base[0],extra[0])?;
+    total(&mut out,b"total_reports",base[1],extra[1])
+}
+
+fn extension(out: &mut Vec<u8>, caller: bool, plan: &[u8], data: &[u8], parent: &[u8]) -> Option<()> uses alloc,io {
+    let from = if caller { field(&plan,0,b"deferred") } else { field(&plan,0,b"delta") };
+    let expected = encoded(&plan,from)?;
+    let prior = field(&data,0,b"prior");
+    let inherited = encoded(&data,field(&data,prior,b"modules"))?;
+    let previous = sorted_keys(&inherited)?;
+    let required = sorted_keys(&expected)?;
+    if !equal(&previous,&required) { return None; }
+    if caller {
+        let arm = field(&data,prior,b"machine");
+        let body = string(&data,field(&data,arm,b"body_sha256"))?;
+        let pin = string(&plan,field(&plan,0,b"body"))?;
+        let call = field(&data,0,b"caller");
+        let closure = field(&data,field(&data,arm,b"plan"),b"closure");
+        if !same(&data,field(&data,call,b"image"),closure) {
+            eprint_bytes(b"bound caller differs\n");
+            return None;
+        }
+        if !equal(&body,&pin) { return None; }
+        add(&mut out,b"batch_sha256",&parent,true)?;
+        add_value(&mut out,b"manifest_sha256",&data,field(&data,prior,b"manifest_sha256"))?;
+        add_value(&mut out,b"core",&data,field(&data,prior,b"core"))?;
+        add_value(&mut out,b"caller",&data,call)?;
+    } else {
+        add(&mut out,b"typed_sha256",&parent,true)?;
+        let manifests = field(&data,prior,b"manifests");
+        let projection = field(&data,prior,b"projection");
+        add_value(&mut out,b"manifest_sha256",&data,field(&data,manifests,b"delta-run"))?;
+        add_value(&mut out,b"core",&data,field(&data,projection,b"core"))?;
+        add_value(&mut out,b"machine",&data,field(&data,0,b"machine"))?;
+    }
+    Some(())
+}
+
+pub fn assemble(stage: &[u8], plan: &[u8], checked: &[u8], data: &[u8], parent: &[u8]) -> Option<Vec<u8>> {
+    if data.len() == 0 { return None; }
+    let mut out: Vec<u8> = vec_new();
+    let lean = field(&data,0,b"lean");
+    let version = string(&data,lean)?;
+    add(&mut out,b"lean",&version,true)?;
+    add(&mut out,b"modules",&checked,false)?;
+    if equal(&stage,b"delta") {
+        if !std::bytes::starts_with(&version,b"Lean (version 4.30.0,") || parent.len() != 0 {
+            eprint_bytes(b"unexpected Lean toolchain\n");
+            return None;
+        }
+        add_value(&mut out,b"manifests",&plan,field(&plan,0,b"manifests"))?;
+        add_value(&mut out,b"projection",&data,field(&data,0,b"projection"))?;
+    } else {
+        let prior = field(&data,0,b"prior");
+        if parent.len() != 64 || !same(&data,lean,field(&data,prior,b"lean")) {
+            eprint_bytes(b"Lean version differs\n");
+            return None;
+        }
+        if equal(&stage,b"induction") || equal(&stage,b"batch") {
+            adaptive(&mut out,equal(&stage,b"induction"),&data,&checked,&parent)?;
+        } else if equal(&stage,b"deferred") || equal(&stage,b"caller") {
+            extension(&mut out,equal(&stage,b"caller"),&plan,&data,&parent)?;
+        } else { return None; }
+    }
+    let doc = object(&out)?;
+    if doc.len() == 0 { return None; }
+    Some(doc)
+}

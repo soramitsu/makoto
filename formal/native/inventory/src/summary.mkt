@@ -1,0 +1,328 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::bytes::equal;
+use std::json::count;
+use std::json::field;
+use std::json::is_value;
+use std::json::item;
+use std::json_object::Index;
+use std::json_object::index;
+use std::json_object::get;
+use std::json_value::array_offsets;
+use std::json_value::boolean;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::little_endian::load64;
+use std::sha256::hex;
+
+fn stack(out: &mut Writer, d: &[u8], flow: usize) -> Option<()> uses alloc {
+    let routines = array_offsets(&d,field(&d,flow,b"routines"))?;
+    if routines.len() == 0 { return None; }
+    let mut words = 0u64;
+    let mut max_stack = 0u64;
+    let mut max_calls = 0u64;
+    for i in 0usize..routines.len() {
+        if i >= routines.len() { return None; }
+        let row = routines[i];
+        let n = unsigned(&d,field(&d,row,b"reachable"))?;
+        if n > u64::MAX - words { return None; }
+        words += n;
+        let bytes = unsigned(&d,field(&d,row,b"max_internal_stack_bytes"))?;
+        if bytes > max_stack { max_stack = bytes; }
+        let calls = unsigned(&d,field(&d,row,b"max_nested_internal_calls"))?;
+        if calls > max_calls { max_calls = calls; }
+    }
+    put(&mut out,b"{\"routines\":");
+    number(&mut out,routines.len() as u64);
+    put(&mut out,b",\"reachable_words\":");
+    number(&mut out,words);
+    put(&mut out,b",\"counts\":");
+    put_json(&mut out,&d,field(&d,flow,b"counts"))?;
+    put(&mut out,b",\"max_internal_stack_bytes\":");
+    number(&mut out,max_stack);
+    put(&mut out,b",\"max_nested_internal_calls\":");
+    number(&mut out,max_calls);
+    put(&mut out,b"}");
+    Some(())
+}
+
+// Evidence and the call frontier come from the same grounded inventory.
+// Preserve the sorted frontier order, even for callees still open.
+fn status(out: &mut Writer, report: &[u8], evidence: &Index, calls: &Index, name: &[u8]) -> Option<bool> uses alloc {
+    let proofs = get(&evidence,&name)?;
+    let checked = !is_value(&report,proofs,b"[]");
+    put(&mut out,b",\"normal_return\":");
+    if checked { put_json(&mut out,&report,proofs)?; }
+    else { put(&mut out,b"null"); }
+    let edges = get(&calls,&name)?;
+    put(&mut out,b",\"linked_core_callees\":");
+    put_json(&mut out,&report,edges)?;
+    put(&mut out,b",\"unchecked_linked_core_callees\":[");
+    let targets = array_offsets(&report,edges)?;
+    let mut first = true;
+    for i in 0usize..targets.len() {
+        if i >= targets.len() { return None; }
+        let target = string(&report,targets[i])?;
+        let p = get(&evidence,&target)?;
+        if is_value(&report,p,b"[]") {
+            if !first { put(&mut out,b","); }
+            first = false;
+            put_json(&mut out,&report,targets[i])?;
+        }
+    }
+    put(&mut out,b"],\"status\":");
+    if checked { put(&mut out,b"\"checked on stated domain\""); }
+    else { put(&mut out,b"\"open\""); }
+    put(&mut out,b"}");
+    Some(checked)
+}
+
+fn machine(out: &mut Writer, code: &[u8], offset: usize, kind: u64) -> Option<()> uses alloc {
+    if offset > code.len() || code.len()-offset < 24 { return None; }
+    let pc = load64(&code,offset);
+    let size = load64(&code,offset+8);
+    let start = offset+24;
+    if size == 0 || size > (code.len()-start) as u64 || load64(&code,offset+16) != kind { return None; }
+    let hash = hex(&code[start..start+size as usize]);
+    put(&mut out,b",\"address\":");
+    number(&mut out,pc);
+    put(&mut out,b",\"bytes\":");
+    number(&mut out,size);
+    put(&mut out,b",\"machine_sha256\":\"");
+    put(&mut out,&hash);
+    put(&mut out,b"\"");
+    Some(())
+}
+
+fn states(out: &mut Writer, total: usize, accepted: usize, checked_first: bool) -> Option<()> uses alloc {
+    if total == 0 || total < accepted { return None; }
+    put(&mut out,b"{");
+    if checked_first {
+        put(&mut out,b"\"checked on stated domain\":");
+        number(&mut out,accepted as u64);
+        if accepted < total { put(&mut out,b","); }
+    }
+    if accepted < total {
+        put(&mut out,b"\"open\":");
+        number(&mut out,(total-accepted) as u64);
+    }
+    if !checked_first && accepted > 0 {
+        put(&mut out,b",\"checked on stated domain\":");
+        number(&mut out,accepted as u64);
+    }
+    put(&mut out,b"}");
+    Some(())
+}
+
+// The formatter witness is tied to the original checker label. A proof
+// of the same entry from another group cannot stand in for its cache.
+fn cache_symbol(report: &[u8], evidence: &Index) -> Option<Vec<u8>> uses alloc {
+    let proofs = array_offsets(&report,get(&evidence,b"literal::format")?)?;
+    for i in 0usize..proofs.len() {
+        if i >= proofs.len() { return None; }
+        let row = proofs[i];
+        if is_value(&report,field(&report,row,b"checker"),b"\"literal-io\"") {
+            if !boolean(&report,field(&report,row,b"cache_helper_total"))? { return None; }
+            return string(&report,field(&report,field(&report,row,b"cache_helper"),b"symbol"));
+        }
+    }
+    None
+}
+
+fn helper_name(doc: &[u8], symbols: &[usize], address: u64) -> Option<usize> uses alloc {
+    let mut found = doc.len();
+    for j in 0usize..symbols.len() {
+        if j >= symbols.len() { return None; }
+        let row = symbols[j];
+        if count(&doc,row)? != 2 { return None; }
+        if unsigned(&doc,item(&doc,row,0))? == address {
+            if found != doc.len() { return None; }
+            found = item(&doc,row,1);
+        }
+    }
+    if found >= doc.len() { return None; }
+    Some(found)
+}
+
+fn helpers(out: &mut Writer, d: &[u8], code: &[u8], names: &[usize], starts: &[usize], cache: &[u8]) -> Option<()> uses alloc {
+    let symbols = array_offsets(&d,field(&d,0,b"symbols"))?;
+    let crc = string(&d,field(&d,field(&d,0,b"blocks"),b"symbol"))?;
+    let entry = string(&d,field(&d,field(&d,0,b"adapter"),b"symbol"))?;
+    let mut seen = 0u8;
+    // The call graph checker already requires strictly ordered, disjoint
+    // ranges. Every non-Core range must have exactly one matching proof.
+    put(&mut out,b",\"compiler_generated_routines\":[");
+    for i in 0usize..names.len() {
+        if i >= names.len() || i >= starts.len() { return None; }
+        if names[i] != 0 { continue; }
+        let offset = starts[i];
+        if offset > code.len() || code.len()-offset < 24 { return None; }
+        let pos = helper_name(&d,&symbols,load64(&code,offset))?;
+        let name = string(&d,pos)?;
+        if name.len() == 0 { return None; }
+        if seen != 0 { put(&mut out,b","); }
+        put(&mut out,b"{\"symbol\":");
+        put_json(&mut out,&d,pos)?;
+        machine(&mut out,&code,offset,0)?;
+        put(&mut out,b",\"property\":");
+        let mut bit = 0u8;
+        if equal(&name,&crc) {
+            bit = 1;
+            put(&mut out,b"\"CRC64 copy and polynomial recurrence\"");
+        } else if equal(&name,&cache) {
+            bit = 2;
+            put(&mut out,b"\"literal validation cache on its admitted private state\"");
+        } else if equal(&name,&entry) {
+            bit = 4;
+            put(&mut out,b"\"Darwin library Unit entry adapter\"");
+        } else { return None; }
+        if (seen & bit) != 0 { return None; }
+        seen = seen | bit;
+        put(&mut out,b"}");
+    }
+    if seen != 7 { return None; }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn attachments(out: &mut Writer, d: &[u8], image_hash: &[u8], artifact: &[u8], order: &[usize], missing: usize) -> Option<()> uses alloc {
+    let source = field(&d,0,b"source");
+    let portable = field(&d,0,b"portable");
+    let faults = field(&d,0,b"faults");
+    let cert = field(&d,source,b"source_certificate");
+    let core = field(&d,source,b"canonical_core");
+    let canonical = std::makoto_digest::v1(b"core",&artifact)?;
+    let raw = hex(&artifact);
+    let pin = string(&d,core)?;
+    let a2_image = string(&d,field(&d,portable,b"image_sha256"))?;
+    let a2_core = string(&d,field(&d,portable,b"core_sha256"))?;
+    let diagnostic_image = string(&d,field(&d,faults,b"image_sha256"))?;
+    if !equal(&pin,&canonical) || !equal(&a2_core,&raw)
+        || !equal(&a2_image,&image_hash) || !equal(&diagnostic_image,&image_hash)
+        || !std::json_value::same(&d,cert,field(&d,portable,b"source_certificate"))
+        || !std::json_value::same(&d,cert,field(&d,faults,b"source_certificate"))
+        || !std::json_value::same(&d,core,field(&d,faults,b"core")) { return None; }
+    let certificate = string(&d,cert)?;
+    std::makoto_digest::key(&certificate)?;
+    put(&mut out,b",\"saniwa_native_a2\":");
+    put_json(&mut out,&d,portable)?;
+    put(&mut out,b",\"fault_diagnostics\":");
+    if field(&d,faults,b"blocks") == d.len() { put_json(&mut out,&d,faults)?; }
+    else {
+        let diagnostics = std::json_members::omit_fields(&d,faults,b"[\"blocks\"]")?;
+        put(&mut out,&diagnostics);
+    }
+    put(&mut out,b",\"build\":");
+    put_json(&mut out,&d,source)?;
+    put(&mut out,b",\"entry_adapter\":");
+    put_json(&mut out,&d,field(&d,0,b"adapter"))?;
+    put(&mut out,b",\"source_obligations\":");
+    put_json(&mut out,&d,field(&d,0,b"obligations"))?;
+    put(&mut out,b",\"unreachable_intrinsics\":[");
+    let labels = array_offsets(&d,field(&d,0,b"fn_names"))?;
+    if labels.len() != order.len() { return None; }
+    let mut first = true;
+    for i in 0usize..labels.len() {
+        if i >= labels.len() || i >= order.len() { return None; }
+        if order[i] == missing {
+            if !first { put(&mut out,b","); }
+            first = false;
+            string(&d,labels[i])?;
+            put_json(&mut out,&d,labels[i])?;
+        }
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+pub fn coverage(d: &[u8], code: &[u8], names: &[usize], ids: &[u64], starts: &[usize],
+                report: &[u8], details: &[u8], image_hash: &[u8], artifact: &[u8]) -> Option<Vec<u8>> {
+    if names.len() == 0 || names.len() > 4096 || names.len() != ids.len()
+        || ids.len() != starts.len() || image_hash.len() != 64 { return None; }
+    let evidence = index(&report,item(&report,0,0))?;
+    let calls = index(&report,item(&report,0,1))?;
+    let source = field(&details,0,b"source");
+    let flow = field(&details,0,b"flow");
+    let pin = string(&details,field(&details,flow,b"image_sha256"))?;
+    if !equal(&pin,&image_hash) { return None; }
+    let mut out = writer();
+    put(&mut out,b"{\"source_certificate\":");
+    put_json(&mut out,&details,field(&details,source,b"source_certificate"))?;
+    put(&mut out,b",\"core\":");
+    put_json(&mut out,&details,field(&details,source,b"canonical_core"))?;
+    put(&mut out,b",\"image_sha256\":\"");
+    put(&mut out,&image_hash);
+    put(&mut out,b"\",\"core_entries\":[");
+    // The ABI table is in address order. Recover Core order without
+    // discarding the gaps for intrinsics or counting compiler helpers.
+    let flags = array_offsets(&details,field(&details,0,b"flags"))?;
+    let mut order: Vec<usize> = vec_new();
+    for id in 0usize..flags.len() {
+        let room = vec_try_reserve(&mut order,1);
+        if !room { return None; }
+        vec_push(&mut order,names.len());
+    }
+    for j in 0usize..names.len() {
+        if j >= names.len() || j >= ids.len() { return None; }
+        if names[j] == 0 { continue; }
+        let slot = ids[j] as usize;
+        if slot >= order.len() || order[slot] != names.len() { return None; }
+        order[slot] = j;
+    }
+    let mut total = 0usize;
+    let mut accepted = 0usize;
+    let mut checked_first = false;
+    for id in 0usize..flags.len() {
+        if id >= flags.len() || id >= order.len() { return None; }
+        let p = flags[id];
+        if count(&details,p)? != 2 { return None; }
+        let visible = item(&details,p,0);
+        let test = item(&details,p,1);
+        boolean(&details,visible)?;
+        boolean(&details,test)?;
+        let j = order[id];
+        if j == names.len() { continue; }
+        if j >= names.len() || j >= starts.len() { return None; }
+        if total > 0 { put(&mut out,b","); }
+        put(&mut out,b"{\"id\":");
+        number(&mut out,id as u64);
+        put(&mut out,b",\"name\":");
+        put_json(&mut out,&d,names[j])?;
+        put(&mut out,b",\"public\":");
+        put_json(&mut out,&details,visible)?;
+        put(&mut out,b",\"test\":");
+        put_json(&mut out,&details,test)?;
+        machine(&mut out,&code,starts[j],1)?;
+        let name = string(&d,names[j])?;
+        let checked = status(&mut out,&report,&evidence,&calls,&name)?;
+        if total == 0 { checked_first = checked; }
+        if total >= 4096 || accepted > total { return None; }
+        total += 1;
+        if checked { accepted += 1; }
+    }
+    if total != evidence.keys.len() || total != calls.keys.len() { return None; }
+    put(&mut out,b"],\"states\":");
+    states(&mut out,total,accepted,checked_first)?;
+    if artifact.len() > 0 {
+        let cache = cache_symbol(&report,&evidence)?;
+        helpers(&mut out,&details,&code,&names,&starts,&cache)?;
+        attachments(&mut out,&details,&image_hash,&artifact,&order,names.len())?;
+        put(&mut out,b",\"all_core_entries_checked\":");
+        if accepted == total { put(&mut out,b"true"); }
+        else { put(&mut out,b"false"); }
+    }
+    put(&mut out,b",\"control_and_stack\":");
+    stack(&mut out,&details,flow)?;
+    put(&mut out,b",\"crc64_instruction_ranges\":");
+    put_json(&mut out,&details,field(&details,0,b"blocks"))?;
+    put(&mut out,b",\"benchmark_machine_proofs\":");
+    put_json(&mut out,&details,field(&details,0,b"benchmark"))?;
+    put(&mut out,b",\"whole_package_functional_refinement\":false,\"open_properties\":[");
+    put(&mut out,b"\"compose all entry domains with actual call-site states and observable progress or source faults\",");
+    put(&mut out,b"\"Saniwa replay of a native witness bound to the shipped artifact and its Ofuda\"]}");
+    finish(out)
+}

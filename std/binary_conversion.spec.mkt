@@ -1,0 +1,59 @@
+/// Conversion result in the low bits. Invalid integer results saturate
+/// to an endpoint, with zero for NaN. A floating-point overflow selects
+/// infinity or the largest finite value according to the rounding mode.
+pub struct Conversion {
+    pub bits: u64,
+    pub invalid: bool,
+    pub overflow: bool,
+    pub inexact: bool,
+}
+
+/// Convert the low width bits as unsigned or two's complement to IEEE
+/// binary16, binary32 or binary64. Modes 0..4 round to nearest even,
+/// toward positive infinity, toward negative infinity, toward zero or
+/// to nearest with ties away from zero.
+pub fn from_integer(bits: u64, width: u32, unsigned: bool, target: u32, mode: u8) -> Option<Conversion>
+    ensures match result {
+        Some(v) => width > 0 && width <= 64 && mode <= 4 && !v.invalid &&
+            (!v.overflow || v.inexact) && (target == 16 || target == 32 || target == 64),
+        None => true,
+    };
+
+example from_integer(0,64,true,16,0) == Some(Conversion {bits:0,invalid:false,overflow:false,inexact:false});
+example from_integer(255,8,false,32,0) == Some(Conversion {bits:0xbf800000,invalid:false,overflow:false,inexact:false});
+example from_integer(0x8000000000000000,64,false,64,0) == Some(Conversion {bits:0xc3e0000000000000,invalid:false,overflow:false,inexact:false});
+example from_integer(2049,16,true,16,0) == Some(Conversion {bits:0x6800,invalid:false,overflow:false,inexact:true});
+example from_integer(2049,16,true,16,4) == Some(Conversion {bits:0x6801,invalid:false,overflow:false,inexact:true});
+example from_integer(65535,16,true,16,0) == Some(Conversion {bits:0x7c00,invalid:false,overflow:true,inexact:true});
+example from_integer(65535,16,true,16,3) == Some(Conversion {bits:0x7bff,invalid:false,overflow:false,inexact:true});
+example from_integer(65536,32,true,16,3) == Some(Conversion {bits:0x7bff,invalid:false,overflow:true,inexact:true});
+example from_integer(1,0,true,32,0) == None;
+example from_integer(1,32,true,8,0) == None;
+example from_integer(1,64,true,32,5) == None;
+example from_integer(1,32,true,32,0) != Some(Conversion {bits:0,invalid:true,overflow:false,inexact:false});
+
+/// Round IEEE binary16, binary32 or binary64 to a 1..64 bit integer.
+/// Use the same rounding modes as from_integer. Subnormals retain their
+/// value. Invalid results suppress the inexact flag.
+pub fn to_integer(bits: u64, width: u32, target: u32, unsigned: bool, mode: u8) -> Option<Conversion>
+    ensures match result {
+        Some(v) => target > 0 && target <= 64 && mode <= 4 && !v.overflow &&
+            (!v.invalid || !v.inexact) && (width == 16 || width == 32 || width == 64),
+        None => true,
+    };
+
+example to_integer(0x8000,16,16,false,2) == Some(Conversion {bits:0,invalid:false,overflow:false,inexact:false});
+example to_integer(0xc100,16,16,false,0) == Some(Conversion {bits:65534,invalid:false,overflow:false,inexact:true});
+example to_integer(0xc100,16,16,false,4) == Some(Conversion {bits:65533,invalid:false,overflow:false,inexact:true});
+example to_integer(0x7c01,16,32,true,1) == Some(Conversion {bits:0,invalid:true,overflow:false,inexact:false});
+example to_integer(0xfc00,16,8,false,0) == Some(Conversion {bits:128,invalid:true,overflow:false,inexact:false});
+example to_integer(0x7f800000,32,8,true,0) == Some(Conversion {bits:255,invalid:true,overflow:false,inexact:false});
+example to_integer(1,64,64,true,1) == Some(Conversion {bits:1,invalid:false,overflow:false,inexact:true});
+example to_integer(0x8000000000000001,64,64,true,2) == Some(Conversion {bits:0,invalid:true,overflow:false,inexact:false});
+example to_integer(0x43f0000000000000,64,64,true,0) == Some(Conversion {bits:0xffffffffffffffff,invalid:true,overflow:false,inexact:false});
+example to_integer(0x43efffffffffffff,64,64,true,0) == Some(Conversion {bits:0xfffffffffffff800,invalid:false,overflow:false,inexact:false});
+example to_integer(0xc3e0000000000000,64,64,false,0) == Some(Conversion {bits:0x8000000000000000,invalid:false,overflow:false,inexact:false});
+example to_integer(0,8,32,true,0) == None;
+example to_integer(0,32,65,false,0) == None;
+example to_integer(0,32,64,false,7) == None;
+example to_integer(1,64,32,true,2) != Some(Conversion {bits:0,invalid:false,overflow:true,inexact:true});

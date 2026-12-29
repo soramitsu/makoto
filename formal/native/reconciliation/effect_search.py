@@ -7,7 +7,8 @@ import re
 import effect_graph as graph
 import effect_vector as trials
 import operand_proofs as proof
-from open_operands import abi, base, check, dims, read
+import execution_dimensions as dims
+from execution_dimensions import abi, parent as base, check, read
 
 REPORT = "0cdb11996f7b868f28b908a696e26f6cf0d1d717c57b0c75fb158d2b7672de18"
 TARGET = "zexecute_PNEXT_P_P_P__"
@@ -143,14 +144,18 @@ def records(domain):
     return trials.trial_records("search",domain)
 
 
-def native(a,sig,info):
-    model = read(a.arm/"compiler/fixed/arm-v9.4-a/c/armv9.c",512<<20,abi.dec.MODEL)
+def trial_harness(model,sig):
     names = {"dn":"d","v":"g"}
     # Map only the labels used to choose disabled-mode input constants.
     # Generated parameter order and carrier types are checked by the driver.
     row = dict(target=TARGET,domain={names.get(k,k):v for k,v in sig["finite"].items()},
                parameters=[[names.get(k,k),*tail] for k,*tail in sig["parameters"]])
-    driver = trials.trial_harness("search",model,[row])
+    return trials.trial_harness("search",model,[row])
+
+
+def native(a,sig,info):
+    model = read(a.arm/"compiler/fixed/arm-v9.4-a/c/armv9.c",512<<20,abi.dec.MODEL)
+    driver = trial_harness(model,sig)
     inputs,expected,outcomes = records(sig["finite"])
     runtime = base.values.runtime(a.packet)
     if a.archive:

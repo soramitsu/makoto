@@ -2,6 +2,7 @@
 import argparse
 from dataclasses import asdict
 import itertools
+import json
 import math
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
@@ -16,7 +17,7 @@ import integrated_float_reference as reference
 import integrated_policy as policy
 import operand_proofs as proof
 import thumb_reset
-from open_operands import check
+from execution_dimensions import check
 
 
 REPORT = "c2bb72ec4572346e74f95cbdaecde21e961e91889992bc9c86c5fe28d2945df9"
@@ -233,6 +234,13 @@ def reject_controls(table):
     return slots
 
 
+def recorded_oracles():
+    """Keep the producer identities in the archived receipts and check the replacement sources."""
+    plan = (proof.HERE / "simd_trials/oracles.json").read_bytes()
+    return json.loads(proof.run_checker("reconciliation/simd_trials", ["oracles"],
+                                        [plan], trailing=[proof.HERE.parents[2]]))
+
+
 def receipt(a,c,table,observations):
     counters,index,blobs = observations
     totals = counters["boundary"]+counters["binary16"]
@@ -244,7 +252,7 @@ def receipt(a,c,table,observations):
                   objects=[build.OBJECT,policy.OBJECT],links=LINKS,legal=counts,counts=counters,
                   binary16_check=binary16_check(table,blobs["answers.bin"]),
                   rejected_slots=reject_controls(table),
-                  oracle=proof.digest((proof.HERE/"integrated_float_reference.py").read_bytes()))
+                  oracle=recorded_oracles()["integrated_float_reference"])
     blobs["driver.c"] = c
     print("Float",totals["programs"],"programs",totals["steps"],"steps",
           totals["snapshots"],"snapshots per build",flush=True)

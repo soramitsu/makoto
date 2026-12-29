@@ -29,6 +29,41 @@ xxd -r -p "$here/fixture.hex" > "$temp/body"
 test "$(digest "$temp/original")" = e0d2ce38f98412838a11c8a170586e8f342d77e5f0ec2e5180a8788fb6d88610
 test "$("$bin" loans "$here/fixture.json")" = 18
 
+# Feed the archived observations through the same separated channels
+# used by the independent caller interpreter. Unselected targets need
+# only addresses, their instruction bodies are never observed here.
+jq '. as $f |
+    [range(0;.routines|length) as $i | .routines[$i] as $row |
+      (if $i==0 then 0 else .routines[$i-1][2] end) as $offset |
+      [$row[0],$row[1],$offset,($row[2]-$offset)]] +
+    [.targets[] | [.[1],.[0],0,4]] + [["payload::get_prefix",42336,0,4]]' \
+    "$here/fixture.json" > "$temp/entries"
+jq '{fns:map((.[0]|split("::")) as $n | {name:{module:$n[0],name:$n[1]}})}' \
+    "$temp/entries" > "$temp/core"
+jq 'to_entries|map([.key]+.value[1:])' "$temp/entries" > "$temp/ranges"
+"$bin" requests "$temp/body" "$temp/core" "$temp/ranges" > "$temp/tasks"
+jq -e --slurpfile plan "$temp/plan" '(.tasks|map([.module,.name,.axes]))==$plan[0] and
+    .tasks[0].target.put==36260 and .tasks[0].target.get==42336 and .tasks[8].target==34392' \
+    "$temp/tasks" >/dev/null
+jq '.text_bytes' "$here/fixture.json" > "$temp/width"
+jq --slurpfile facts "$here/fixture.json" '[.tasks[] | (.module+"::"+.name) as $caller |
+    [[$facts[0].observed[]|select(.[0]==$caller)],[range(0;.code|length)],true]]' \
+    "$temp/tasks" > "$temp/executions"
+"$bin" linked "$temp/tasks" "$temp/executions" "$temp/width" "$model" > "$temp/from-traces"
+cmp "$temp/original" "$temp/from-traces"
+"$bin" archive "$temp/body" "$temp/core" "$temp/from-traces" > "$temp/saved"
+"$bin" archive "$temp/body" "$temp/core" "$temp/from-traces" "$temp/saved" > "$temp/replayed"
+cmp "$temp/saved" "$temp/replayed"
+for edit in '.[0][2]=false' '.[0][1]|=.[1:]' '.[0][0]=[]' '.[0]=.[1]' '.[1:]'; do
+    jq "$edit" "$temp/executions" > "$temp/changed"
+    if "$bin" linked "$temp/tasks" "$temp/changed" "$temp/width" "$model" > "$temp/out" 2>/dev/null ||
+        [ -s "$temp/out" ]; then exit 1; fi
+done
+jq '.sites[0].pc+=4' "$temp/saved" > "$temp/stale"
+if "$bin" archive "$temp/body" "$temp/core" "$temp/from-traces" "$temp/stale" > "$temp/out" 2>/dev/null ||
+    [ -s "$temp/out" ]; then exit 1; fi
+echo 'Matched the 16 linked jobs and archive replay. Rejected five changed traces and a stale transfer.'
+
 # Descriptor origin and contents, stack alignment, cursor guards, transfer
 # completeness and object forwarding are all checked before writing proofs.
 for change in '.observed[0][3]=0' '.observed[0][3]=56' '.observed[0][4][0]="srcDesc"' \

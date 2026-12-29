@@ -3,6 +3,8 @@
 // both sets of offsets and emits the Lean goals and coverage receipt.
 mod schedule;
 mod theory;
+mod edges;
+mod wrapper;
 use theory::generate;
 use schedule::Schedule;
 use schedule::Kind;
@@ -226,11 +228,71 @@ fn receipt(code: &[u8], d: &[u8], s: &Schedule, controls: usize, source: &[u8]) 
     finish(out)
 }
 
+// The image reader selects one exact symbol and checks its file-backed
+// range. Bind the same frozen image bytes to the generated observation.
+fn bind() -> Option<Vec<u8>> uses alloc,env,fs {
+    let image = read_argument(2,268435456)?;
+    let names = read_argument(3,128)?;
+    let raw = read_argument(4,262144)?;
+    let keys = compact(&names)?;
+    let selected = compact(&raw)?;
+    if std::json::count(&keys,0)? != 1 || std::json::count(&selected,0)? != 1 { return None; }
+    let symbol = string(&keys,std::json::item(&keys,0,0))?;
+    if !equal(&symbol,b"_mk_crc64_update") && !equal(&symbol,b"_mk_crc64_xz_copy") { return None; }
+    let entry = std::json::item(&selected,0,0);
+    if std::json::count(&selected,entry)? != 2 { return None; }
+    let base = unsigned(&selected,std::json::item(&selected,entry,0))?;
+    let text = string(&selected,std::json::item(&selected,entry,1))?;
+    let code = std::hex::decode(&text)?;
+    if base%4 != 0 || code.len() == 0 || code.len() > 65536 || code.len()%4 != 0 { return None; }
+    let hash = std::sha256::hex(&image);
+    let mut out = writer();
+    put(&mut out,b"{\"image_sha256\":\"");
+    put(&mut out,&hash);
+    put(&mut out,b"\",\"start\":");
+    number(&mut out,base);
+    put(&mut out,b",\"symbol\":\"");
+    put(&mut out,&symbol);
+    put(&mut out,b"\"}\n");
+    put(&mut out,&code);
+    finish(out)
+}
+
 fn run() -> Option<Vec<u8>> uses alloc,env,fs {
     let mut mode = [0u8;16];
     let n = os_arg(1,&mut mode);
     if n <= 0 || n > 16 { return None; }
     let mut extra = [0u8;1];
+    if equal(&mode[0..n as usize],b"wrapper") {
+        let more = os_arg(7,&mut extra);
+        if more != -2 { return None; }
+        let source = read_argument(2,67108864)?;
+        let entries = read_argument(3,1048576)?;
+        let machine = read_argument(4,262144)?;
+        let image = read_argument(5,268435456)?;
+        let report = read_argument(6,4194304)?;
+        let core = compact(&source)?;
+        let body = compact(&entries)?;
+        let callee = compact(&machine)?;
+        let receipt_row = compact(&report)?;
+        return wrapper::validate(&core,&body,&callee,&image,&receipt_row);
+    }
+    if equal(&mode[0..n as usize],b"bind") {
+        let more = os_arg(5,&mut extra);
+        if more != -2 { return None; }
+        return bind();
+    }
+    if equal(&mode[0..n as usize],b"print") {
+        let more = os_arg(3,&mut extra);
+        if more != -2 { return None; }
+        let raw = read_argument(2,4194304)?;
+        let sorted = std::json_order::sorted_ascii(&raw)?;
+        let displayed = std::json_text::spaced(&sorted)?;
+        let mut out = writer();
+        put(&mut out,&displayed);
+        put(&mut out,b"\n");
+        return finish(out);
+    }
     let code = read_argument(2,65536)?;
     let s = discover(&code)?;
     if equal(&mode[0..n as usize],b"layout") {
@@ -239,7 +301,18 @@ fn run() -> Option<Vec<u8>> uses alloc,env,fs {
         return layout(&s);
     }
     let controls = equal(&mode[0..n as usize],b"controls");
-    if !controls && !equal(&mode[0..n as usize],b"prove") { return None; }
+    if !controls && !equal(&mode[0..n as usize],b"prove") {
+        let query = equal(&mode[0..n as usize],b"seed-range");
+        let more = os_arg(if query {5usize} else {6usize},&mut extra);
+        if more != -2 { return None; }
+        let table = read_argument(3,16384)?;
+        let raw = read_argument(4,1048576)?;
+        let rows = compact(&table)?;
+        let meta = compact(&raw)?;
+        if query { return edges::observe(&mode[0..n as usize],&code,&s,&rows,&meta,b""); }
+        let seed = read_argument(5,16)?;
+        return edges::observe(&mode[0..n as usize],&code,&s,&rows,&meta,&seed);
+    }
     let more = os_arg(4,&mut extra);
     if more != -2 { return None; }
     let raw = read_argument(3,1048576)?;

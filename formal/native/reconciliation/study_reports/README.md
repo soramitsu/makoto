@@ -21,10 +21,19 @@ is written. No timed program is run.
 ```sh
 work=$(mktemp -d)
 e=target/services-02
+python3.12 -OB "$d/qualify_collected.py" --relink --evidence "$e"
 python3.12 -OB "$d/qualify_collected.py" --consistency --evidence "$e" --output "$work/history"
 python3.12 -OB "$d/qualify_collected.py" --grouped --evidence "$e" --output "$work/grouped"
 python3.12 -OB "$d/qualify_collected.py" --replicas --evidence "$e" --output "$work/replicas"
 ```
+
+The separate `--relink` mode authenticates the C and four Rust sources
+in a private directory before compilation, then rechecks them together
+with the Mach object before linking. The [image inspector](../verify.py)
+compares the sections, mapping, fixups and resolved batch call of each
+retained image with the fresh build. Makoto checks that each comparison
+names the correct original, new image and batch function. This mode runs
+Clang and Rust without executing the study programs.
 
 For a new pair add `--study PATH` to `--replicas`. Both retained clocks
 stay pinned. The new pair must use the same builds in both runs and match

@@ -13,7 +13,7 @@ Run these from `formal/native/release` with the matching Makoto and Lean toolcha
 ./controls.sh checksum "$image" "$core"
 ```
 
-The Makoto checker locates and edits ARM64 words using the [case inventory](cases.json), renders the scalar, CRC and frame witnesses, and checks the rejection inventory. The [adapter](replay.py) calls the same image reader, symbolic lifts and Lean replay as the positive proofs. Each container control must first lift the original function. The other domain controls also check the reason for rejection.
+The Makoto checker locates and edits ARM64 words using the [case inventory](cases.json), renders the scalar, CRC and frame witnesses, and checks the rejection inventory. The [linked driver](../controls.sh) runs the native CRC, checksum and forward modes and the eight word control groups. It resolves declaration IDs, mapped instructions and the CRC table from the frozen image and Core. The [adapter](replay.py) still drives the frame, progress, scalar, container and memory observers. Each container control must first lift the original function. The other domain controls also check the reason for rejection.
 
 These are revision-specific controls. The optional Core argument selects the CRC wrapper from the retained ABI entry table. Without it, the command uses the original `_mk_fn70` symbol. The scalar, memory and container cases retain their historical instruction sites. An image with other encodings may fail before the corresponding mutation can be tested.
 
@@ -24,7 +24,7 @@ Run `./controls/test.sh` for the standalone cases. Add `"$image" "$core"` to che
 The [word cases](word_cases.json) use offsets from retained Core entries
 and the CRC constant table. Each change starts from the untouched file.
 Makoto checks the section and function bounds, edits the bytes and checks
-the complete ordered rejection report. The host runs the independent lifts
+the complete ordered rejection report. The linked driver runs the independent lifts
 on the original before testing any changes. The writer boundary case must
 reach an arithmetic counterexample in Lean. The last CRC case changes
 128 table entries together and must reach the reduction or transition check.

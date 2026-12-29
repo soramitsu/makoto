@@ -590,11 +590,75 @@ fn grouped(doc: &[u8], plan: &[u8], replicas: bool, retained: bool) -> Option<Ve
     finish(out)
 }
 
+// Rebuild each grouped study once. Authenticate the staged Rust and C
+// before the compiler can consume them, and the object before linking.
+fn relink_inputs(doc: &[u8], folder: &[u8], compiled: bool) -> Option<Vec<u8>> uses alloc,fs,io {
+    let kind = string(&doc,field(&doc,0,b"kind"))?;
+    require(equal(&kind,b"chain") || equal(&kind,b"slices"),b"unknown link")?;
+    let pins = std::json_value::encoded(&doc,field(&doc,0,b"inputs"))?;
+    let table = index(&pins,0)?;
+    let object = get(&table,b"kernel.o")?;
+    let source = get(&table,b"kernel.c")?;
+    let main_source = get(&table,b"main.rs")?;
+    let oracle = get(&table,b"oracles.rs")?;
+    let timing = get(&table,b"timing.rs")?;
+    let control = get(&table,b"selfcheck.rs")?;
+    if table.keys.len() != 6 { return None; }
+    if compiled {
+        require(std::file_manifest::verify(&folder,&pins,true,524288),b"changed Mach object")?;
+    } else {
+        let sources = std::json_edit::remove_member(&pins,0,b"kernel.o")?;
+        require(std::file_manifest::verify(&folder,&sources,true,524288),b"wrong rebuild input")?;
+    }
+    std::bytes::copy(b"ok")
+}
+
+// The independent image inspector has checked the section bytes, mapping,
+// fixups and the resolved Rust call. Both results must refer to the same
+// fresh link and to the corresponding retained link in order.
+fn relink(doc: &[u8], plan: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let kind = string(&doc,field(&doc,0,b"kind"))?;
+    require(equal(&kind,b"chain") || equal(&kind,b"slices"),b"unknown link")?;
+    let rows = field(&doc,0,b"images");
+    let pair = array_offsets(&doc,rows)?;
+    let refs = field(&plan,0,b"images");
+    let rebuild = field(&doc,0,b"rebuilt");
+    let batch = field(&doc,0,b"batch");
+    let identity = string(&doc,rebuild)?;
+    let function = string(&doc,batch)?;
+    require(identity.len() == 64 && std::hex::is_lowercase(&identity) &&
+            function.len() == 64 && std::hex::is_lowercase(&function) &&
+            pair.len() == 2,b"unbound rebuild")?;
+    for i in 0usize..2usize {
+        let row = item(&doc,rows,i);
+        let original = item(&plan,refs,i);
+        require(same_encoded(&doc,field(&doc,row,b"image_sha256"),&plan,field(&plan,original,&kind)) &&
+                same_encoded(&doc,field(&doc,row,b"rebuild_sha256"),&doc,rebuild) &&
+                same_encoded(&doc,field(&doc,row,b"function_sha256"),&doc,batch),b"unbound rebuild")?;
+    }
+    let mut out = writer();
+    put(&mut out,b"{\"images\":");
+    put_json(&mut out,&doc,rows)?;
+    put(&mut out,b",\"compiler\":");
+    put_json(&mut out,&doc,field(&doc,0,b"compiler"))?;
+    put(&mut out,b",\"linker\":");
+    put_json(&mut out,&doc,field(&doc,0,b"linker"))?;
+    put(&mut out,b",\"inputs\":");
+    put_json(&mut out,&doc,field(&doc,0,b"inputs"))?;
+    put(&mut out,b"}");
+    finish(out)
+}
+
 fn run(mode: &[u8]) -> Option<Vec<u8>> uses alloc,fs,env,io {
     let raw = read_argument(2,64*1024*1024)?;
     let source = read_argument(3,64*1024)?;
     let doc = compact(&raw)?;
     let plan = compact(&source)?;
+    if equal(&mode,b"relink-sources") || equal(&mode,b"relink-object") {
+        let folder = std::file_args::path_argument(4)?;
+        return relink_inputs(&doc,&folder,equal(&mode,b"relink-object"));
+    }
+    if equal(&mode,b"relink") { return relink(&doc,&plan); }
     if equal(&mode,b"standard") || equal(&mode,b"history") {
         return standard(&doc,&plan,equal(&mode,b"history"));
     }

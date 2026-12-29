@@ -16,6 +16,10 @@ a frozen executable pass its path as the sole argument.
   definitions, the entire generated conversion loops and alias priority.
   All uses of a temporary must agree and separate roles require distinct
   names. Each record contains the source hash, C hash and 37 role bindings.
+* `coverage bindings.json accepted.json COUNT` checks the accepted
+  word and tag pairs against all non-shadowed decoders, executors and
+  insert arms. The report counts reached calls, operand positions and
+  extensions for the supplied selector count.
 
 The fixtures use an artificial dispatch of 561 clauses and 174 targets.
 Tags 84, 85 and 406 have the same high selector bits as 83. The first
@@ -25,7 +29,7 @@ four words. The binding fixture numbers its scratch variables afresh.
 The regression hashes come from the previous independent implementation.
 Fixture bodies are data and are never executed.
 
-The [packet reader](../concrete_vector_select.py) authenticates the Arm
+The [packet reader](../concrete_vector.py) authenticates the Arm
 tree and execution-formals archive before passing observations to Makoto.
 The independent Sail and C readers still supply the dispatch clauses.
 The standalone regression exercises the comparisons and their failure

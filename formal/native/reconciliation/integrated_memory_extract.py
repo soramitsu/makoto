@@ -7,7 +7,7 @@ on an unhandled statement or expression.
 """
 import re
 
-from open_operands import check
+from execution_dimensions import check
 from operand_proofs import digest
 
 

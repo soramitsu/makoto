@@ -6,9 +6,10 @@ import re
 
 import terminal_boot as fb
 import inner_observe as observations
-import inner_requests
 import operand_proofs as proof
-from inner_stream import abi,paths,check,dims,read
+import execution_dimensions as dims
+import execution_writes_paths as paths
+from execution_dimensions import abi,check,read
 
 REPORT = "5c3cc0f52fdd71f2afc3a60880f104d4b147cbcf6610de61139cd58645b801c1"
 R = "AArch64_SystemAccessTrap"
@@ -451,7 +452,7 @@ def main():
         p.add_argument("--"+name,type=Path,required=name in ("operands","requests"))
     p.add_argument("--clang",type=Path,default=Path("/usr/bin/clang"))
     a = p.parse_args()
-    _,requests = dims.pinned(a.requests,inner_requests.REPORT)
+    _,requests = dims.pinned(a.requests,proof.STAGES["requests"]["report"])
     tree = a.packet/"inputs/new/arm-v9.4-a"
     text = "\n".join(read(tree/k,12<<20,h).decode()
                      for k,h in abi.source.pin.arm(tree,"new")[0]["inputs"])
@@ -473,7 +474,7 @@ def main():
     check(raw==result and len(raw)==1015808,"native permission outcomes")
     files = {k[:-5]:bs.decode() for k,bs in requests.items() if k.endswith(".lean")}
     files.update(InnerSystem=(proof.HERE/"InnerSystem.lean").read_text(),SystemRows=module(table))
-    report = dict(requests=inner_requests.REPORT,model=abi.dec.MODEL,object=ef.native.OBJECT,
+    report = dict(requests=proof.STAGES["requests"]["report"],model=abi.dec.MODEL,object=ef.native.OBJECT,
                   executable=exe,controls=edits,strings=keys,classes=counts,native=len(raw),
                   bodies=[{k:proof.digest(v.encode()) for k,v in body.items()} for body in (s,c)])
     print(counts,keys,len(edits),len(raw),exe,flush=True)

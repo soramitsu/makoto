@@ -1,0 +1,178 @@
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::size;
+use std::byte_pool::intern;
+use std::byte_writer::writer;
+use std::byte_writer::Writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::json::item;
+use std::json::count;
+use std::json::is_value;
+use std::json_object::index;
+use std::json_object::get;
+use std::json_object::Index;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+
+struct Scope {
+    fields: Index,
+    definitions: Index,
+    choices: Index,
+}
+
+struct Expansion {
+    out: Writer,
+    seen: Pool,
+    budget: usize,
+}
+
+fn expand(x: &mut Expansion, d: &[u8], scope: &Scope, constants: &Index,
+          p: usize, local: usize, depth: usize) -> Option<()> uses alloc decreases depth
+{
+    if x.budget == 0 || depth == 0 || p >= d.len() { return None; }
+    x.budget -= 1;
+    if d[p] != 91 {
+        put_json(&mut x.out,&d,p)?;
+        return Some(());
+    }
+    let op = item(&d,p,0);
+    let args = array_offsets(&d,p)?;
+    if args.len() == 0 { return None; }
+    if is_value(&d,op,b"\"id\"") {
+        if args.len() != 2 { return None; }
+        let key = item(&d,p,1);
+        let name = string(&d,key)?;
+        match get(&scope.fields,&name) {
+            Some(offset) => {
+                if count(&d,offset)? != 2 { return None; }
+                put(&mut x.out,b"[\"field\",");
+                number(&mut x.out,unsigned(&d,item(&d,offset,0))?);
+                put(&mut x.out,b",");
+                number(&mut x.out,unsigned(&d,item(&d,offset,1))?);
+                put(&mut x.out,b"]");
+                return Some(());
+            },
+            None => (),
+        }
+        match get(&constants,&name) {
+            Some(start) => { put_json(&mut x.out,&d,start)?; return Some(()); },
+            None => (),
+        }
+        let body = get(&scope.definitions,&name)?;
+        return expand(&mut x,&d,&scope,&constants,body,key,depth-1);
+    }
+    if is_value(&d,op,b"\"undefined_enum\"") {
+        if !is_value(&d,p,b"[\"undefined_enum\",\"zundefined_MemOp\"]") { return None; }
+        put(&mut x.out,b"[\"init\",\"MemOp_LOAD\"]");
+        return Some(());
+    }
+    if is_value(&d,op,b"\"writes\"") {
+        if local == 0 || args.len() < 3 { return None; }
+        let name = string(&d,local)?;
+        let binding = get(&scope.choices,&name)?;
+        if count(&d,item(&d,binding,1))? != args.len() { return None; }
+        let id = intern(&mut x.seen,&name)?;
+        put(&mut x.out,b"[\"pick\",");
+        put_json(&mut x.out,&d,local)?;
+    } else {
+        if is_value(&d,op,b"\"pick\"") { return None; }
+        put(&mut x.out,b"[");
+        put_json(&mut x.out,&d,op)?;
+    }
+    for i in 1usize..args.len() {
+        if i >= args.len() { return None; }
+        put(&mut x.out,b",");
+        expand(&mut x,&d,&scope,&constants,args[i],0,depth-1)?;
+    }
+    put(&mut x.out,b"]");
+    Some(())
+}
+
+fn locals(out: &mut Writer, d: &[u8], key: usize, start: usize) -> Option<()> uses alloc {
+    let choices = member_offsets(&d,start)?;
+    put(&mut out,b"[");
+    for i in 0usize..choices.len() {
+        if i >= choices.len() { return None; }
+        let row = choices[i].value;
+        let left = item(&d,row,1);
+        let right = item(&d,row,2);
+        let n = count(&d,left)?;
+        if count(&d,row)? != 3 || n < 3 || count(&d,right)? != n ||
+           !is_value(&d,item(&d,left,0),b"\"writes\"") ||
+           !is_value(&d,item(&d,right,0),b"\"writes\"") { return None; }
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        put_json(&mut out,&d,key)?;
+        put(&mut out,b",");
+        put_json(&mut out,&d,choices[i].key)?;
+        put(&mut out,b",");
+        put_json(&mut out,&d,item(&d,row,0))?;
+        put(&mut out,b",");
+        number(&mut out,(n-1) as u64);
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn decoder(out: &mut Writer, d: &[u8], constants: &Index, p: usize) -> Option<()> uses alloc {
+    if count(&d,p)? != 5 { return None; }
+    let key = item(&d,p,0);
+    let fields = item(&d,p,1);
+    let choices = item(&d,p,3);
+    let scope = Scope { fields:index(&d,fields)?, definitions:index(&d,item(&d,p,2))?,
+                        choices:index(&d,choices)? };
+    put(&mut out,b"[");
+    put_json(&mut out,&d,key)?;
+    put(&mut out,b",");
+    put_json(&mut out,&d,fields)?;
+    put(&mut out,b",");
+    locals(&mut out,&d,key,choices)?;
+    put(&mut out,b",[");
+    let refs = array_offsets(&d,item(&d,p,4))?;
+    let mut x = Expansion { out:writer(), seen:pool(), budget:0 };
+    for i in 0usize..refs.len() {
+        if i >= refs.len() { return None; }
+        let row = refs[i];
+        if count(&d,row)? != 8 { return None; }
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        for j in 0usize..8 {
+            if j > 0 { put(&mut out,b","); }
+            if j == 4 {
+                x.budget = 65536;
+                expand(&mut x,&d,&scope,&constants,item(&d,row,j),0,128)?;
+                let value = std::byte_writer::take(&mut x.out)?;
+                put(&mut out,&value);
+            } else {
+                put_json(&mut out,&d,item(&d,row,j))?;
+            }
+        }
+        put(&mut out,b"]");
+    }
+    if size(&x.seen) != scope.choices.keys.len() { return None; }
+    put(&mut out,b"]]");
+    Some(())
+}
+
+pub fn resolve(d: &[u8]) -> Option<Vec<u8>> {
+    if count(&d,0)? != 2 { return None; }
+    let constants = index(&d,item(&d,0,0))?;
+    let records = array_offsets(&d,item(&d,0,1))?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..records.len() {
+        if i >= records.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        decoder(&mut out,&d,&constants,records[i])?;
+    }
+    put(&mut out,b"]");
+    let bytes = finish(out)?;
+    if bytes.len() < 2 { return None; }
+    Some(bytes)
+}

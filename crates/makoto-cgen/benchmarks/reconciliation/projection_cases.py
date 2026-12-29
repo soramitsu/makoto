@@ -68,9 +68,10 @@ def execution(run, work):
     driver = DRIVER.replace("@MODULES@", "\n".join(f"mod {n};" for n in expected))
     driver = driver.replace("@CASES@", "\n".join(f"test!({n});" for n in expected))
     (work / "cases.rs").write_text(driver)
-    subprocess.run(["clang", *study.oracle.CC_FLAGS, "-c", "kernel.c", "-o", "kernel.o"],
+    pins = study.toolchain()
+    subprocess.run(["clang", *pins["cc_flags"], "-c", "kernel.c", "-o", "kernel.o"],
                    cwd=work, check=True)
-    study.require(study.digest((work / "kernel.o").read_bytes()) == study.oracle.OBJECT,
+    study.require(study.digest((work / "kernel.o").read_bytes()) == pins["kernel_object_sha256"],
                   "wrong object in projection controls")
     subprocess.run(["rustc", "--edition=2021", "-D", "warnings", "-C", "link-arg=kernel.o",
                     "cases.rs", "-o", "controls"], cwd=work, check=True)

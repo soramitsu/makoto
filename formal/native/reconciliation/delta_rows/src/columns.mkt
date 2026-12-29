@@ -1,0 +1,483 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::bytes::equal;
+use std::bytes::concat;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::at_path;
+use std::json_value::encoded;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::core_sites::Sites;
+use std::core_sites::find;
+use std::template::render_one;
+use std::template::render_two;
+use std::template::render_three;
+use std::decimal::digits;
+use std::source_text::replace_unique;
+
+// Locals hold the column number (1..8) or zero for an unbound slot.
+// A checked index carries a separate identity tied to its exact column.
+struct Layout {
+    lengths: [usize;256],
+    acc: usize,
+    index: usize,
+}
+
+struct Components {
+    shape: Vec<u8>,
+    fast: Vec<u8>,
+    slow: Vec<u8>,
+}
+
+fn slot(doc: &[u8], p: usize) -> Option<usize> {
+    let i = unsigned(&doc,p)?;
+    if i > 255 { return None; }
+    Some(i as usize)
+}
+
+fn copied(doc: &[u8], p: usize) -> Option<usize> {
+    slot(&doc,field(&doc,p,b"Copy"))
+}
+
+fn plain(doc: &[u8], p: usize) -> Option<usize> {
+    if !is_value(&doc,field(&doc,p,b"proj"),b"[]") { return None; }
+    slot(&doc,field(&doc,p,b"local"))
+}
+
+fn column(id: usize, names: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if id == 0 || id > 8 { return None; }
+    let span = std::byte_fields::column(&names,id-1,32)?;
+    if span.start >= span.end || span.end > names.len() { return None; }
+    std::bytes::copy(&names[span.start..span.end])
+}
+
+fn name(id: usize) -> Option<Vec<u8>> uses alloc {
+    column(id,b"kind scheduled collected waived count assessedCount assessedFee flags")
+}
+
+fn length(id: usize) -> Option<Vec<u8>> uses alloc {
+    let n = name(id)?;
+    concat(b"n.",&n)
+}
+
+fn layout(doc: &[u8]) -> Option<Layout> uses alloc {
+    let params = array_offsets(&doc,field(&doc,0,b"params"))?;
+    if params.len() != 9 { return None; }
+    for i in 0usize..params.len() {
+        if i >= params.len() || slot(&doc,field(&doc,params[i],b"local"))? != i { return None; }
+    }
+    let locals = array_offsets(&doc,field(&doc,0,b"locals"))?;
+    if locals.len() > 256 { return None; }
+    let mut acc = 0usize;
+    let mut index = 0usize;
+    for i in 0usize..locals.len() {
+        if i >= locals.len() { return None; }
+        let local = locals[i];
+        if std::json_value::boolean(&doc,field(&doc,local,b"mutable"))? {
+            let ty = field(&doc,local,b"ty");
+            if is_value(&doc,ty,b"{\"Struct\":1}") {
+                if i == 0 || acc != 0 { return None; }
+                acc = i;
+            }
+            if is_value(&doc,ty,b"{\"Int\":\"Usize\"}") {
+                if i == 0 || index != 0 { return None; }
+                index = i;
+            }
+        }
+    }
+    if acc == 0 || index == 0 { return None; }
+    Some(Layout { lengths:[0usize;256], acc:acc, index:index })
+}
+
+fn operation(doc: &[u8], stmt: usize, tag: &[u8]) -> Option<usize> {
+    let p = field(&doc,field(&doc,stmt,b"kind"),&tag);
+    if p >= doc.len() { return None; }
+    Some(p)
+}
+
+fn bind_length(env: &mut Layout, doc: &[u8], stmt: usize) -> Option<()> {
+    let op = operation(&doc,stmt,b"Let")?;
+    let dst = slot(&doc,field(&doc,op,b"dst"))?;
+    let len = field(&doc,field(&doc,op,b"rv"),b"Len");
+    let col = plain(&doc,len)?;
+    if dst >= env.lengths.len() || col == 0 || col > 8 { return None; }
+    env.lengths[dst] = col;
+    Some(())
+}
+
+fn length_of(env: &Layout, doc: &[u8], operand: usize) -> Option<Vec<u8>> uses alloc {
+    let i = copied(&doc,operand)?;
+    if i >= env.lengths.len() { return None; }
+    length(env.lengths[i])
+}
+
+fn constant(doc: &[u8], p: usize, ty: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let integer = field(&doc,field(&doc,p,b"Const"),b"Int");
+    if !is_value(&doc,field(&doc,integer,b"ty"),&ty) { return None; }
+    let raw = string(&doc,field(&doc,integer,b"value"))?;
+    let n = std::decimal::canonical_u64(&raw)?;
+    if equal(&ty,b"\"U8\"") {
+        if n > 255 { return None; }
+        return Some(raw);
+    }
+    render_one(b"(@0@ : Word)",&raw)
+}
+
+fn rejection(doc: &[u8], sites: &Sites, condition: usize, start: u64) -> Option<Vec<u8>> uses alloc {
+    if start > 37 { return None; }
+    let branch = operation(&doc,find(&sites,start)?,b"If")?;
+    if copied(&doc,field(&doc,branch,b"cond"))? != condition { return None; }
+    let body = array_offsets(&doc,field(&doc,branch,b"then_block"))?;
+    if body.len() != 2 || body[0] != find(&sites,start+1)? || body[1] != find(&sites,start+2)?
+        || !is_value(&doc,field(&doc,branch,b"else_block"),b"[]") { return None; }
+    let assign = operation(&doc,body[0],b"Let")?;
+    let result_slot = slot(&doc,field(&doc,assign,b"dst"))?;
+    let ret = operation(&doc,body[1],b"Return")?;
+    if copied(&doc,field(&doc,ret,b"value"))? != result_slot { return None; }
+    let outcome = field(&doc,field(&doc,assign,b"rv"),b"Struct");
+    let fields = array_offsets(&doc,field(&doc,outcome,b"fields"))?;
+    if fields.len() != 2 || unsigned(&doc,field(&doc,outcome,b"ty"))? != 3 { return None; }
+    let accepted = constant(&doc,fields[0],b"\"U64\"")?;
+    let code = constant(&doc,fields[1],b"\"U8\"")?;
+    render_two(b"(some ⟨⟨s.m, s.sh, s.sl, s.ch, s.cl, s.wh, s.wl, s.p, s.qh, s.ql, s.ph, s.pl⟩, @0@, @1@⟩)",&accepted,&code)
+}
+
+fn shape(env: &mut Layout, doc: &[u8], sites: &Sites) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    bind_length(&mut env,&doc,find(&sites,0)?)?;
+    for i in 0u64..8 {
+        let step = if i == 7 { 36u64 } else { 2+5*i };
+        if step < 2 || step > 36 { return None; }
+        if i != 7 { bind_length(&mut env,&doc,find(&sites,step-1)?)?; }
+        let op = operation(&doc,find(&sites,step)?,b"Let")?;
+        let dst = slot(&doc,field(&doc,op,b"dst"))?;
+        let binary = field(&doc,field(&doc,op,b"rv"),b"Binary");
+        let lhs = length_of(&env,&doc,field(&doc,binary,b"lhs"))?;
+        let rhs = field(&doc,binary,b"rhs");
+        let test = if i == 7 {
+            if !is_value(&doc,field(&doc,binary,b"op"),b"\"Gt\"") { return None; }
+            let limit = constant(&doc,rhs,b"\"Usize\"")?;
+            render_two(b"¬(@0@ ≤ @1@)",&lhs,&limit)?
+        } else {
+            if !is_value(&doc,field(&doc,binary,b"op"),b"\"Ne\"") { return None; }
+            let right = length_of(&env,&doc,rhs)?;
+            render_two(b"¬(@0@ = @1@)",&lhs,&right)?
+        };
+        let rejected = rejection(&doc,&sites,dst,step+1)?;
+        let part = render_two(b"(if @0@ then\n  @1@ else\n  ",&test,&rejected)?;
+        put(&mut out,&part);
+    }
+    put(&mut out,b"none))))))))");
+    finish(out)
+}
+
+fn guarded(out: &mut Writer, condition: &[u8]) uses alloc {
+    put(&mut out,b"(if ");
+    put(&mut out,&condition);
+    put(&mut out,b" then\n  ");
+}
+
+fn argument(doc: &[u8], fields: &[usize], args: &[usize], i: usize) -> Option<Vec<u8>> uses alloc {
+    if i >= args.len() { return None; }
+    let slot = copied(&doc,field(&doc,args[i],b"Value"))?;
+    if slot >= fields.len() { return None; }
+    column(fields[slot],b"r.k.toNat r.s r.c r.w r.n r.ac r.af r.f.toNat")
+}
+
+fn arguments(out: &mut Writer, env: &Layout, doc: &[u8], fields: &[usize], call: usize,
+             fast: bool, remaining: usize, value: &[u8]) -> Option<()> uses alloc {
+    let args = array_offsets(&doc,field(&doc,call,b"args"))?;
+    let count = if fast { 10usize } else { 9usize };
+    let fid = if fast { 18u64 } else { 6u64 };
+    if args.len() != count || args.len() == 0 || plain(&doc,field(&doc,args[0],b"Mut"))? != env.acc
+        || unsigned(&doc,field(&doc,field(&doc,call,b"callee"),b"Fn"))? != fid { return None; }
+    if fast { put(&mut out,b"(some (⟨"); } else { put(&mut out,b"(some ⟨"); }
+    for i in 1usize..9 {
+        let arg = argument(&doc,&fields,&args,i)?;
+        if i > 1 { put(&mut out,b", "); }
+        if i == 1 || i == 8 { put(&mut out,b"BitVec.ofNat 8 "); }
+        put(&mut out,&arg);
+    }
+    if fast {
+        if args.len() != 10 { return None; }
+        let arg = field(&doc,args[9],b"Value");
+        put(&mut out,b"⟩, ");
+        if copied(&doc,arg)? == remaining {
+            put(&mut out,&value);
+        } else {
+            let len = length_of(&env,&doc,arg)?;
+            put(&mut out,&len);
+        }
+        put(&mut out,b"))");
+    } else {
+        put(&mut out,b"⟩)");
+    }
+    Some(())
+}
+
+// The two expected failures of the altered programs must occur at the
+// indicated instruction. A malformed program elsewhere is never evidence.
+struct Failure { check: bool, site: u64 }
+
+fn reads(env: &Layout, doc: &[u8], sites: &Sites, fast: bool, fault: &mut Failure)
+    -> Option<Vec<u8>> uses alloc
+{
+    let base = if fast { 52u64 } else { 157u64 };
+    let loop_block = operation(&doc,find(&sites,base)?,b"While")?;
+    let head = array_offsets(&doc,field(&doc,loop_block,b"head"))?;
+    let body = array_offsets(&doc,field(&doc,loop_block,b"body"))?;
+    if head.len() != 1 || head[0] != find(&sites,base+1)? { return None; }
+    let test = operation(&doc,head[0],b"Let")?;
+    if slot(&doc,field(&doc,test,b"dst"))? != copied(&doc,field(&doc,loop_block,b"cond"))? { return None; }
+    let guard = field(&doc,field(&doc,test,b"rv"),b"Binary");
+    if !is_value(&doc,field(&doc,guard,b"op"),b"\"Lt\"")
+        || copied(&doc,field(&doc,guard,b"lhs"))? != env.index { return None; }
+    let n = length_of(&env,&doc,field(&doc,guard,b"rhs"))?;
+    let condition = render_one(b"i.toNat < @0@.toNat",&n)?;
+    let mut out = writer();
+    guarded(&mut out,&condition);
+    let mut tokens = [0usize;256];
+    let mut fields = [0usize;256];
+    for i in 0usize..8 {
+        let j = 2*i;
+        let site = base+2+j as u64;
+        if j+1 >= body.len() || body[j] != find(&sites,site)? || body[j+1] != find(&sites,site+1)? { return None; }
+        let check = operation(&doc,body[j],b"BoundsCheck")?;
+        let col = plain(&doc,field(&doc,check,b"place"))?;
+        let token = slot(&doc,field(&doc,check,b"dst"))?;
+        if token >= tokens.len() || tokens[token] != 0 { return None; }
+        let len = length(col)?;
+        if copied(&doc,field(&doc,check,b"index"))? != env.index {
+            fault.check = true;
+            fault.site = site;
+            return None;
+        }
+        tokens[token] = col;
+        let checked = render_one(b"i.toNat < @0@.toNat",&len)?;
+        guarded(&mut out,&checked);
+        let op = operation(&doc,body[j+1],b"Let")?;
+        let dst = slot(&doc,field(&doc,op,b"dst"))?;
+        let place = field(&doc,field(&doc,op,b"rv"),b"Load");
+        let target = slot(&doc,field(&doc,place,b"local"))?;
+        let proj = array_offsets(&doc,field(&doc,place,b"proj"))?;
+        if proj.len() != 1 || target == 0 || target > 8 || dst >= fields.len() { return None; }
+        let index = slot(&doc,field(&doc,proj[0],b"Index"))?;
+        if index >= tokens.len() || tokens[index] != target {
+            fault.check = false;
+            fault.site = site+1;
+            return None;
+        }
+        fields[dst] = target;
+    }
+    let j = if fast { 17usize } else { 16usize };
+    if body.len() <= j || body[j] != find(&sites,base+2+j as u64)? { return None; }
+    let call = operation(&doc,body[j],b"Call")?;
+    if fast {
+        if body.len() <= 16 || body[16] != find(&sites,70)? { return None; }
+        let op = operation(&doc,body[16],b"Let")?;
+        let remaining = slot(&doc,field(&doc,op,b"dst"))?;
+        let sub = field(&doc,field(&doc,op,b"rv"),b"Binary");
+        if !is_value(&doc,field(&doc,sub,b"op"),b"\"Sub\"")
+            || copied(&doc,field(&doc,sub,b"rhs"))? != env.index { return None; }
+        let lhs = length_of(&env,&doc,field(&doc,sub,b"lhs"))?;
+        let safe = concat(b"i ≤ ",&lhs)?;
+        let value = render_one(b"(@0@ - i)",&lhs)?;
+        guarded(&mut out,&safe);
+        arguments(&mut out,&env,&doc,&fields,call,true,remaining,&value)?;
+        put(&mut out,b" else\n  none)");
+    } else {
+        arguments(&mut out,&env,&doc,&fields,call,false,0,b"")?;
+    }
+    for i in 0usize..9 { put(&mut out,b" else\n  none)"); }
+    finish(out)
+}
+
+fn project_terms(doc: &[u8], fault: &mut Failure) -> Option<Components> uses alloc {
+    let sites = std::core_sites::scan(&doc,field(&doc,0,b"body"))?;
+    let mut env = layout(&doc)?;
+    let shape_term = shape(&mut env,&doc,&sites)?;
+    let fast = reads(&env,&doc,&sites,true,&mut fault)?;
+    let slow = reads(&env,&doc,&sites,false,&mut fault)?;
+    Some(Components { shape:shape_term, fast:fast, slow:slow })
+}
+
+// Change one value in the serialized function. Use the same changed
+// instruction for translation and for the independent pattern checker.
+fn edit(changes: &mut Writer, doc: &[u8], sites: &Sites, site: u64,
+        label: &[u8], target: usize, replacement: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let stmt = find(&sites,site)?;
+    let kind = field(&doc,stmt,b"kind");
+    if target <= kind || target >= std::json::end(&doc,kind)
+        || is_value(&doc,target,&replacement) { return None; }
+    let changed = std::json_edit::replace_value(&doc,target,&replacement)?;
+    if std::core_body::same(&doc,field(&doc,0,b"body"),&changed,field(&changed,0,b"body"))? {
+        return None;
+    }
+    let title = std::json_string::encode(&label)?;
+    if std::byte_writer::length(&changes)? != 0 { put(&mut changes,b","); }
+    put(&mut changes,b"[");
+    put(&mut changes,&title);
+    put(&mut changes,b",7,");
+    std::byte_writer::number(&mut changes,site);
+    put(&mut changes,b",");
+    put_json(&mut changes,&changed,kind)?;
+    put(&mut changes,b"]");
+    Some(changed)
+}
+
+fn other(column: usize) -> Option<usize> {
+    if column == 0 || column > 8 { return None; }
+    if column == 1 { return Some(8); }
+    if column == 8 { return Some(1); }
+    if column == 2 { return Some(3); }
+    Some(2)
+}
+
+fn mismatched(changes: &mut Writer, doc: &[u8], sites: &Sites, site: u64, index: bool)
+    -> Option<()> uses alloc
+{
+    let stmt = find(&sites,site)?;
+    let id = digits(site)?;
+    let changed = if index {
+        let label = concat(b"lengthAsIndex",&id)?;
+        let target = at_path(&doc,stmt,b"[\"kind\",\"BoundsCheck\",\"index\",\"Copy\"]",0)?;
+        edit(&mut changes,&doc,&sites,site,&label,target,b"9")?
+    } else {
+        let label = concat(b"crossedLoad",&id)?;
+        let target = at_path(&doc,stmt,b"[\"kind\",\"Let\",\"rv\",\"Load\",\"local\"]",0)?;
+        let value = digits(other(slot(&doc,target)?)? as u64)?;
+        edit(&mut changes,&doc,&sites,site,&label,target,&value)?
+    };
+    let mut fault = Failure { check:false, site:0 };
+    let projection = project_terms(&changed,&mut fault);
+    match projection {
+        Some(_) => None,
+        None => {
+            if fault.check != index || fault.site != site { return None; }
+            Some(())
+        },
+    }
+}
+
+fn shape_examples(changes: &mut Writer, tests: &mut Writer, doc: &[u8], sites: &Sites)
+    -> Option<()> uses alloc
+{
+    for j in 0u64..8 {
+        let mut fault = Failure { check:false, site:0 };
+        let id = digits(j)?;
+        let label = if j == 0 { std::bytes::copy(b"wrongLimit")? } else { concat(b"missedLength",&id)? };
+        let input = if j == 0 { std::bytes::copy(b"(lengths 65536)")? } else {
+            let key = name(j as usize+1)?;
+            render_one(b"{ lengths 2 with @0@ := 0 }",&key)?
+        };
+        let changed = if j == 0 {
+            let pos = at_path(&doc,find(&sites,36)?,b"[\"kind\",\"Let\",\"rv\",\"Binary\",\"rhs\",\"Const\",\"Int\",\"value\"]",0)?;
+            edit(&mut changes,&doc,&sites,36,&label,pos,b"\"65536\"")?
+        } else {
+            let site = 5*j-4;
+            let pos = at_path(&doc,find(&sites,site)?,b"[\"kind\",\"Let\",\"rv\",\"Len\",\"local\"]",0)?;
+            let value = digits(other(j as usize+1)? as u64)?;
+            edit(&mut changes,&doc,&sites,site,&label,pos,&value)?
+        };
+        let terms = project_terms(&changed,&mut fault)?;
+        let control = render_three(b"\nprivate def @0@ (n : Lengths) (s : Totals) : Option (Outcome Totals) :=\n  @1@\nexample : (@0@ @2@ empty).isSome ≠\n    (shapeCore @2@ empty).isSome := by decide +kernel\n",&label,&terms.shape,&input)?;
+        put(&mut tests,&control);
+    }
+    Some(())
+}
+
+fn call_examples(changes: &mut Writer, tests: &mut Writer, doc: &[u8], sites: &Sites, fast: bool)
+    -> Option<()> uses alloc
+{
+    let site = if fast { 71u64 } else { 175u64 };
+    let id = digits(site)?;
+    let call = operation(&doc,find(&sites,site)?,b"Call")?;
+    let args = array_offsets(&doc,field(&doc,call,b"args"))?;
+    let n = if fast { 10usize } else { 9usize };
+    if args.len() != n { return None; }
+    for j in 1usize..n {
+        if j >= args.len() { return None; }
+        let ordinal = digits(j as u64)?;
+        let label = render_two(b"call@0@Arg@1@",&id,&ordinal)?;
+        let duplicate = if j == 9 {
+            std::bytes::copy(b"{\"Value\":{\"Copy\":9}}")?
+        } else {
+            let k = other(j)?;
+            if k >= args.len() { return None; }
+            encoded(&doc,args[k])?
+        };
+        let changed = edit(&mut changes,&doc,&sites,site,&label,args[j],&duplicate)?;
+        let mut fault = Failure { check:false, site:0 };
+        let terms = project_terms(&changed,&mut fault)?;
+        let control = if fast {
+            render_two(b"\nprivate def @0@ (n : Lengths) (i : Word) (r : Row) : Option (Row × Word) :=\n  @1@\nexample : fastView (@0@ (lengths 3) 1 distinct) ≠\n    fastView (arguments (lengths 3) 1 distinct) := by decide +kernel\n",&label,&terms.fast)?
+        } else {
+            render_two(b"\nprivate def @0@ (n : Lengths) (i : Word) (r : Row) : Option Row :=\n  @1@\nexample : slowView (@0@ (lengths 3) 1 distinct) ≠\n    slowView (slowArguments (lengths 3) 1 distinct) := by decide +kernel\n",&label,&terms.slow)?
+        };
+        put(&mut tests,&control);
+    }
+    Some(())
+}
+
+// Check lexical order independently of the lookups by site number.
+// The intervening dispatch, stores and loop backedges belong to the
+// publication proof. The column proof covers only these three slices.
+fn coverage(doc: &[u8], sites: &Sites) -> Option<Vec<u8>> uses alloc {
+    let mut visited = 0u64;
+    let mut bounds = 0u64;
+    for i in 0usize..sites.statements.len() {
+        if i >= sites.statements.len() { return None; }
+        let stmt = sites.statements[i];
+        let site = unsigned(&doc,field(&doc,stmt,b"site"))?;
+        if site < 40 || (52 <= site && site < 72) || (157 <= site && site < 176) {
+            if visited >= 79 { return None; }
+            let expected = if visited < 40 { visited } else if visited < 60 { visited+12 } else { visited+97 };
+            if site != expected { return None; }
+            visited += 1;
+            let kind = field(&doc,stmt,b"kind");
+            if field(&doc,kind,b"BoundsCheck") < doc.len() {
+                if bounds >= 16 { return None; }
+                bounds += 1;
+            }
+        }
+    }
+    if visited != 79 || bounds != 16 { return None; }
+    let count = digits(visited)?;
+    let checks = digits(bounds)?;
+    render_two(b"@0@,@1@",&count,&checks)
+}
+
+pub fn project(doc: &[u8], template: &[u8]) -> Option<Vec<u8>> {
+    if doc.len() == 0 || template.len() == 0 { return None; }
+    let mut fault = Failure { check:false, site:0 };
+    let original = project_terms(&doc,&mut fault)?;
+    let first = replace_unique(&template,b"@SHAPE@",&original.shape)?;
+    let second = replace_unique(&first,b"@ARGUMENTS@",&original.fast)?;
+    let text = replace_unique(&second,b"@SLOW@",&original.slow)?;
+    let sites = std::core_sites::scan(&doc,field(&doc,0,b"body"))?;
+    let counts = coverage(&doc,&sites)?;
+    let mut tests = writer();
+    let mut changes = writer();
+    for i in 0u64..16 {
+        let site = if i < 8 { 54+2*i } else { 159+2*(i-8) };
+        if site > 173 { return None; }
+        mismatched(&mut changes,&doc,&sites,site+1,false)?;
+        mismatched(&mut changes,&doc,&sites,site,true)?;
+    }
+    shape_examples(&mut changes,&mut tests,&doc,&sites)?;
+    call_examples(&mut changes,&mut tests,&doc,&sites,true)?;
+    call_examples(&mut changes,&mut tests,&doc,&sites,false)?;
+    let cases = finish(tests)?;
+    let source = replace_unique(&text,b"@CONTROLS@",&cases)?;
+    let code = std::json_string::encode(&source)?;
+    let replacements = finish(changes)?;
+    let out = render_three(b"[@0@,[@1@],@2@]",&code,&replacements,&counts)?;
+    if out.len() == 0 { return None; }
+    Some(out)
+}

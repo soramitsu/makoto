@@ -163,14 +163,17 @@ shared early handlers, register adapters and external effects must
 still be connected to actual Sail and C. The proof does not model
 unbounded divergence or arbitrary host faults.
 
-The [fresh replay](semantics_reached.py) checks 293 modules. It
+The [fresh replay](semantics_records/README.md) checks 293 modules. It
 also rejects changes to disjointness, the taken cleanup, tag
 address, input readback and the evaluated argument vector, each
 at its corresponding proof.
 
 ## Reproduce
 
-Use a fresh destination for each `--out`. The variables `lean` and
+The flow, exception and reached-call commands invoke the [Makoto
+reader](semantics_records/src/main.mkt) with a Kamotsu built from this
+checkout. Run `sh formal/native/reconciliation/semantics_records/test.sh`
+for the small checks. Use a fresh destination for each `--out`. The variables `lean` and
 `gmp` name the Lean 4.30.0 binary directory and the GMP prefix. This
 build used Apple Clang 21 on Darwin ARM64.
 
@@ -183,7 +186,7 @@ a="$e/qualification-dispatch-20261221/arm64"
 b="$e/armv9-policy-20261222"
 i="$e/qualification-integrated-20261222"
 python3.12 -B "$d/semantics_ir.py" --packet "$s" --arm "$a" --build "$b" --gmp "$gmp" --out "$p/ir"
-python3.12 -B "$d/semantics_flow.py" --ir "$p/ir" --lean-bin "$lean" --out "$p/flow"
+python3.12 -B "$d/semantics_link.py" --flow --ir "$p/ir" --lean-bin "$lean" --out "$p/flow"
 python3.12 -B "$d/semantics_pending.py" --ir "$p/ir" --flow "$p/flow" --lean-bin "$lean" --out "$p/pending"
 python3.12 -B "$d/semantics_bits.py" --packet "$s" --arm "$a" --build "$b" --gmp "$gmp" \
   --ir "$p/ir" --flow "$p/flow" --lean-bin "$lean" --out "$p/bits"
@@ -193,9 +196,9 @@ Run the [decoder](semantics_decode.md), [choices](semantics_choices.md) and
 [return graph](semantics_link.md) commands, then check the composition.
 
 ```sh
-python3.12 -B "$d/semantics_abi.py" --packet "$s" --arm "$a" --build "$b" --gmp "$gmp" \
+python3.12 -B "$d/semantics_ir.py" --abi --packet "$s" --arm "$a" --build "$b" --gmp "$gmp" \
   --semantics "$p" --integrated "$i" --lean-bin "$lean" --jobs 4 --out "$p/abi"
-python3.12 -B "$d/semantics_reached.py" --packet "$s" --arm "$a" \
+python3.12 -B "$d/semantics_link.py" --reached --packet "$s" --arm "$a" \
   --semantics "$p" --integrated "$i" --lean-bin "$lean" --jobs 4 --out "$p/reached"
 ```
 

@@ -45,9 +45,55 @@ cat "$here/../crc64_progress.lean.inc" "$here/Legacy.lean.inc" > historical
 for name in library benchmark; do
     facts="$here/$name.json"
     cat "$name.caller" "$name.code" > image
+    jq '.machine' "$facts" > machine
+    jq '{trace,steps,size}' "$facts" > trace
+    jq '.+{machine:{}}' trace > collision
+    : > selection
+    if [ "$name" = library ]; then
+        od -An -tu1 -v library.caller > bytes
+        jq -s --slurpfile facts "$facts" '
+           [range(0;length;4) as $i |
+            .[$i] + 256*.[($i+1)] + 65536*.[($i+2)] + 16777216*.[($i+3)]] as $code |
+           {entries:{"frame::crc64_xz":{base:$facts[0].start,code:$code}}}' bytes > selection
+    fi
     for mode in progress historical; do
         if [ "$mode" = progress ]; then template=model; else template=historical; fi
         "$check" "$mode" "$name.code" "$facts" "$template" "$name.caller" image "$name.core" > packet
+        # Reassemble the same packet from separate production observations.
+        if [ "$mode" = progress ]; then kind=linked; else kind=linked-legacy; fi
+        "$check" "$kind" "$name.code" machine "$template" selection image "$name.core" trace > linked
+        cmp packet linked
+        reject "$kind" "$name.code" machine "$template" selection image "$name.core" collision
+        jq '.report' packet > fresh
+        jq '.report | .words+=1' packet > stale
+        mkdir proof
+        if [ "$mode" = progress ]; then
+            jq -ej '.base' packet > proof/RankBase.lean
+            jq -er '.blocks[][0]' packet > labels
+            while read -r first; do
+                jq -ej --argjson i "$first" '.blocks[]|select(.[0]==$i)|.[2]' packet \
+                    > "proof/RankBlock$first.lean"
+            done < labels
+            jq -ej '.source' packet > proof/Crc64Progress.lean
+        else
+            jq -ej '.base' packet > proof/Crc64Progress.lean
+        fi
+        "$check" archive fresh proof > saved
+        "$check" archive fresh proof saved proof > replay
+        cmp saved replay
+        reject archive fresh proof stale proof
+        mv proof prior
+        cp -R prior proof
+        echo >> prior/Crc64Progress.lean
+        reject archive fresh proof saved prior
+        if [ "$mode" = progress ]; then
+            echo >> proof/RankBlock960.lean
+            reject archive fresh proof
+            mv prior/RankBlock960.lean proof/RankBlock960.lean
+            rm proof/RankBase.lean
+            reject archive fresh proof
+        fi
+        rm -r proof prior
         jq -cS 'del(.report)' packet > "$name-$mode.sources"
         jq -cS '.report' packet > "$name-$mode.receipt"
     done
@@ -70,7 +116,7 @@ b8b0629d2957620536e1478ea428b92898d2e6002b2894c13538e28c8a2139fb  library-progre
 274ee700a1077da351f281a13953bfb414baf6c3928a444cca6c1d7be34d8831  benchmark-progress.receipt
 e379cba6fbf164e3c3bc10bd72ba5e6a3001f20ad2c558b64dabeb2732ea0243  benchmark-historical.receipt
 SUMS
-echo 'Matched CRC64 library and benchmark sources and receipts in both formats, plus 22 refusals.'
+echo 'Matched CRC64 library and benchmark sources and receipts in both formats. Rejected 22 changed inputs and 16 trace or archive edits.'
 if [ "$#" = 0 ]; then exit 0; fi
 [ "$(digest < helper)" = 0ec00b999ee57e78d147789f01cb81aef0949907bf7ca4bf2dfd15f6c0d6747b ]
 "$check" scan helper > ranks

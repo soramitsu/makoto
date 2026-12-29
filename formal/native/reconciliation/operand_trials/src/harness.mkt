@@ -1,0 +1,125 @@
+use std::bytes::find;
+use std::bytes::equal;
+use std::bytes::ends_with;
+use std::source_text::find_last;
+use std::source_text::unique;
+use std::byte_writer::writer;
+use std::byte_writer::Writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json_value::array_offsets;
+use std::json_value::string;
+
+fn wrap(before: &[u8], content: &[u8], after: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,&before);
+    put(&mut out,&content);
+    put(&mut out,&after);
+    finish(out)
+}
+
+fn includes(out: &mut Writer, abi: &[u8]) uses alloc {
+    put(&mut out,b"#include \"sail.h\"\n#include <stdio.h>\n#include <stdlib.h>\n");
+    put(&mut out,&abi);
+}
+
+fn layout(out: &mut Writer, model: &[u8], ty: &[u8], multi: bool) -> Option<()> uses alloc {
+    let needle = wrap(b"\n",&ty,b" {")?;
+    let start = find(&model,&needle,0);
+    if start >= model.len() { return None; }
+    let end = if multi { find(&model,b"\n};",start) } else { find(&model,b"};",start) };
+    let n = if multi { 3usize } else { 2usize };
+    if end < start || end >= model.len() || n > model.len()-end { return None; }
+    put(&mut out,&model[start..end+n]);
+    Some(())
+}
+
+fn prototype(out: &mut Writer, model: &[u8], name: &[u8]) -> Option<()> uses alloc {
+    let needle = wrap(b" z",&name,b"(")?;
+    let mark = find(&model,&needle,0);
+    if mark >= model.len() { return None; }
+    let start = find_last(&model[0..mark],b"\n");
+    let stop = find(&model,b"\n",mark);
+    if start >= mark || mark-start < 2 || stop >= model.len() || stop <= mark ||
+       !ends_with(&model[start..stop],b");") { return None; }
+    for i in start+1..mark {
+        if i >= model.len() { return None; }
+        let c = model[i];
+        if c != 32 && c != 95 && (c < 48 || c > 57) && (c < 65 || c > 90) &&
+           (c < 97 || c > 122) { return None; }
+    }
+    put(&mut out,&model[start..stop]);
+    Some(())
+}
+
+pub fn helpers(plan: &[u8], model: &[u8], abi: &[u8], driver: &[u8]) -> Option<Vec<u8>> {
+    if model.len() == 0 || driver.len() == 0 ||
+       find(&model,b"\nstruct zexception *current_exception = NULL;",0) >= model.len() ||
+       find(&model,b"\nstruct zFPCR_Type zFPCR;\n",0) >= model.len() { return None; }
+    let layouts = array_offsets(&plan,field(&plan,0,b"layouts"))?;
+    let functions = array_offsets(&plan,field(&plan,0,b"functions"))?;
+    if layouts.len() != 9 || functions.len() != 14 { return None; }
+    let mut out = writer();
+    includes(&mut out,&abi);
+    for i in 0usize..layouts.len() {
+        if i >= layouts.len() { return None; }
+        let ty = string(&plan,layouts[i])?;
+        let multi = equal(&ty,b"struct zexception") || equal(&ty,b"struct zz5vecz8z5boolz9");
+        layout(&mut out,&model,&ty,multi)?;
+    }
+    put(&mut out,b"\nextern struct zFPCR_Type zFPCR;\nextern struct zexception *current_exception;");
+    put(&mut out,b"\nextern struct zz5vecz8z5boolz9 zFeatureImpl;");
+    for i in 0usize..functions.len() {
+        if i >= functions.len() { return None; }
+        let name = string(&plan,functions[i])?;
+        prototype(&mut out,&model,&name)?;
+    }
+    put(&mut out,&driver);
+    finish(out)
+}
+
+fn source(plan: &[u8], sail: &[u8]) -> Option<()> uses alloc {
+    let isa = string(&plan,field(&plan,0,b"isa"))?;
+    if !unique(&sail,&isa) ||
+       find(&sail,b"enum InstrSet = {InstrSet_A64, InstrSet_A32, InstrSet_T32}",0) >= sail.len() ||
+       find(&sail,b"function HaveAArch32() = true\n",0) >= sail.len() ||
+       find(&sail,b"let aarch32 : bool = PSTATE.nRW == 0b1;",0) >= sail.len() { return None; }
+    let tag = b"struct ProcState = {";
+    if !unique(&sail,&tag) { return None; }
+    let start = find(&sail,&tag,0);
+    let stop = find(&sail,b"\n}",start);
+    if start >= stop || stop >= sail.len() || (start != 0 && sail[start-1] != 10) { return None; }
+    let state = std::bytes::copy(&sail[start..stop])?;
+    if find(&state,b"\n  nRW : bits(1),",0) >= state.len() ||
+       find(&state,b"\n  T : bits(1),",0) >= state.len() ||
+       find(&state,b"\n  IT : bits(8),",0) >= state.len() { return None; }
+    Some(())
+}
+
+pub fn scalar(plan: &[u8], model: &[u8], abi: &[u8], driver: &[u8], sail: &[u8], features: &[u8])
+    -> Option<Vec<u8>>
+{
+    if model.len() == 0 || sail.len() == 0 || driver.len() == 0 { return None; }
+    source(&plan,&sail)?;
+    let slots = std::json_array::subarray(&features,0,4,8)?;
+    if !equal(&slots,b"[\"FEAT_AA64EL0\",\"FEAT_AA64EL1\",\"FEAT_AA64EL2\",\"FEAT_AA64EL3\"]") {
+        return None;
+    }
+    let declarations = array_offsets(&plan,field(&plan,0,b"scalar"))?;
+    if declarations.len() != 8 { return None; }
+    let mut out = writer();
+    includes(&mut out,&abi);
+    for i in 0usize..declarations.len() {
+        if i >= declarations.len() { return None; }
+        let decl = string(&plan,declarations[i])?;
+        let line = wrap(b"\n",&decl,b"\n")?;
+        if find(&model,&line,0) >= model.len() { return None; }
+        put(&mut out,b"\n");
+        put(&mut out,&decl);
+    }
+    if find(&model,b"\nzz5vecz8z5boolz9 zFeatureImpl;\n",0) >= model.len() { return None; }
+    put(&mut out,b"\nextern zz5vecz8z5boolz9 zFeatureImpl;\n");
+    put(&mut out,&driver);
+    finish(out)
+}

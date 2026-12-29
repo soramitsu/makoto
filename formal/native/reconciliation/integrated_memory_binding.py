@@ -8,7 +8,8 @@ import effect_mops
 import integrated_memory_extract as extract
 import integrated_memory_trials as trials
 import integrated_memory_resume as resume
-from open_operands import abi,check,dims,read
+import execution_dimensions as dims
+from execution_dimensions import abi, check, read
 from operand_proofs import digest
 
 

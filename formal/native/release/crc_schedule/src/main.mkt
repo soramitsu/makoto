@@ -546,6 +546,72 @@ fn model(out: &mut Buffer, root: &[u8], name: &[u8], path: &[u8]) -> Option<()> 
     module_source(&mut out,b"wide",&name,&source)
 }
 
+// Inputs from the linked machine observer retain the trace JSON on the
+// first line and the original binary register forms after the newline.
+fn linked_projection() -> Option<Vec<u8>> uses alloc,env,fs {
+    let mut extra = [0u8;1];
+    let more = os_arg(9,&mut extra);
+    if more != -2 { return None; }
+    let code = input(2)?;
+    let mut phase = [0u8;16];
+    let n = os_arg(3,&mut phase);
+    if n <= 0 || n > 16 { return None; }
+    let packet = input(4)?;
+    let constants = input(5)?;
+    let root = std::file_args::path_argument(6)?;
+    let caller = input(7)?;
+    let raw = input(8)?;
+    let meta = compact(&raw)?;
+    let symbols = compact(&constants)?;
+    let row = item(&symbols,0,0);
+    let hex_table = text(&symbols,item(&symbols,row,1))?;
+    let table = std::hex::decode(&hex_table)?;
+    if table.len() != 2048 || item(&symbols,0,1) < symbols.len() { return None; }
+    let mut pair = buffer();
+    put(&mut pair,b"[");
+    number(&mut pair,num(&meta,field(&meta,0,b"start"))?);
+    put(&mut pair,b",");
+    number(&mut pair,num(&symbols,item(&symbols,row,0))?);
+    put(&mut pair,b"]");
+    if !pair.ok { return None; }
+    let mut fields: Vec<u8> = vec_new();
+    std::json_members::add(&mut fields,b"phase",&phase[0..n as usize],true)?;
+    std::json_members::add(&mut fields,b"addresses",&pair.data,false)?;
+    std::json_members::add(&mut fields,b"caller",&caller,true)?;
+    let mut first = 0usize;
+    if packet.len() > 0 {
+        let split = find(&packet,b"\n",0);
+        if split == 0 || split >= packet.len() { return None; }
+        std::json_members::add(&mut fields,b"trace",&packet[0..split],false)?;
+        first = split+1;
+    }
+    if first > packet.len() { return None; }
+    let facts = std::json_members::object(&fields)?;
+    render(&code,&facts,&packet[first..packet.len()],&table,&root)
+}
+
+// A changed prologue must either fail decoding or alter one of the
+// original paths or Lean sources. Ignore unrelated diagnostic fields.
+fn observed(raw: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let doc = compact(&raw)?;
+    let mut fields: Vec<u8> = vec_new();
+    std::json_members::add_value(&mut fields,b"paths",&doc,field(&doc,field(&doc,0,b"detail"),b"paths"))?;
+    std::json_members::add_value(&mut fields,b"modules",&doc,field(&doc,0,b"modules"))?;
+    std::json_members::object(&fields)
+}
+
+fn changed() -> Option<Vec<u8>> uses alloc,env,fs {
+    let mut extra = [0u8;1];
+    let more = os_arg(4,&mut extra);
+    if more != -2 { return None; }
+    let saved = input(2)?;
+    let new = input(3)?;
+    let before = observed(&saved)?;
+    let after = observed(&new)?;
+    if equal(&before,&after) { return None; }
+    std::bytes::copy(b"changed\n")
+}
+
 fn projections() -> Option<Vec<u8>> uses alloc, env, fs {
     let mut trailing = [0u8;1];
     let extra = os_arg(7,&mut trailing);
@@ -554,6 +620,12 @@ fn projections() -> Option<Vec<u8>> uses alloc, env, fs {
     let metadata = input(3)?;
     let facts = std::json_object::checked(&metadata)?;
     let root = std::file_args::path_argument(6)?;
+    let forms = input(4)?;
+    let table = input(5)?;
+    render(&code,&facts,&forms,&table,&root)
+}
+
+fn render(code: &[u8], facts: &[u8], forms: &[u8], table: &[u8], root: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
     let phase = field(&facts,0,b"phase");
     let full = is_value(&facts,phase,b"\"machine\"");
     let first = is_value(&facts,phase,b"\"schedule\"");
@@ -582,7 +654,6 @@ fn projections() -> Option<Vec<u8>> uses alloc, env, fs {
         model(&mut modules,&root,b"CrcWideResult",b"crc_read_wide_result.lean.inc")?;
     }
     if scalar || full {
-        let forms = input(4)?;
         let start = field(&facts,0,b"trace");
         let stop = end(&facts,start);
         if start >= stop || stop > facts.len() { return None; }
@@ -594,7 +665,6 @@ fn projections() -> Option<Vec<u8>> uses alloc, env, fs {
         module_source(&mut modules,b"entry",b"CrcReadEntry",&unit[cut+1..unit.len()])?;
     } else { put(&mut out,b"{}"); }
     if tail || full {
-        let table = input(5)?;
         let start = field(&facts,0,b"addresses");
         let stop = end(&facts,start);
         if start >= stop || stop > facts.len() { return None; }
@@ -630,6 +700,8 @@ fn run() -> Option<Vec<u8>>
         return None;
     }
     let mut extra = [0u8; 1];
+    if equal(&cmd[0..n as usize],b"linked") { return linked_projection(); }
+    if equal(&cmd[0..n as usize],b"changed") { return changed(); }
     if equal(&cmd[0..n as usize],b"projections") { return projections(); }
     let audit = equal(&cmd[0..n as usize],b"imports");
     let change = equal(&cmd[0..n as usize],b"edit");

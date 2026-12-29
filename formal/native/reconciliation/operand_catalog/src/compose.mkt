@@ -1,0 +1,298 @@
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::entry;
+use std::byte_pool::size;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::byte_writer::take;
+use std::json::count;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json_object::Index;
+use std::json_object::index;
+use std::json_object::get;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::encoded;
+
+fn array(p: &Pool) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..size(&p) {
+        if i > 0 { put(&mut out,b","); }
+        let value = entry(&p,i)?;
+        put(&mut out,&value);
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn locals(doc: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&doc,pos)?;
+    let mut pairs = writer();
+    put(&mut pairs,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if i > 0 { put(&mut pairs,b","); }
+        put(&mut pairs,b"[");
+        put_json(&mut pairs,&doc,item(&doc,rows[i],0))?;
+        put(&mut pairs,b",");
+        put_json(&mut pairs,&doc,item(&doc,rows[i],2))?;
+        put(&mut pairs,b"]");
+    }
+    put(&mut pairs,b"]");
+    let data = finish(pairs)?;
+    std::json_groups::group(&data,1)
+}
+
+fn dimensions(doc: &[u8], pos: usize, values: &mut Pool) -> Option<Vec<u8>> uses alloc {
+    let rows = member_offsets(&doc,pos)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    let mut first = true;
+    for k in 0usize..rows.len() {
+        if k >= rows.len() { return None; }
+        let key = rows[k].key;
+        let row = rows[k].value;
+        let width = unsigned(&doc,field(&doc,row,b"size"))?;
+        let arms = array_offsets(&doc,field(&doc,row,b"arms"))?;
+        for i in 0usize..arms.len() {
+            if i >= arms.len() { return None; }
+            let arm = arms[i];
+            if count(&doc,arm)? != 2 { return None; }
+            let mut group = writer();
+            put(&mut group,b"[");
+            number(&mut group,width);
+            put(&mut group,b",");
+            put_json(&mut group,&doc,item(&doc,arm,0))?;
+            put(&mut group,b",");
+            put_json(&mut group,&doc,item(&doc,arm,1))?;
+            put(&mut group,b"]");
+            let data = finish(group)?;
+            let id = intern(&mut values,&data)?;
+            if !first { put(&mut out,b","); }
+            first = false;
+            put(&mut out,b"[");
+            put_json(&mut out,&doc,key)?;
+            put(&mut out,b",");
+            number(&mut out,i as u64);
+            put(&mut out,b",1,\"d");
+            number(&mut out,id as u64);
+            put(&mut out,b"\"]");
+        }
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+struct Table {
+    doc: Vec<u8>,
+    keys: Index,
+}
+
+struct Base {
+    doc: Vec<u8>,
+    rows: Vec<usize>,
+}
+
+struct Tally {
+    programs: Pool,
+    targets: Pool,
+    affected: Pool,
+    counts: [usize;5],
+    masks: [usize;16],
+    calls: usize,
+    rows: Writer,
+}
+
+fn lookup(table: &Table, key: &[u8], i: usize, j: usize) -> Option<Vec<u8>> uses alloc {
+    let mut request = writer();
+    put(&mut request,b"[");
+    put(&mut request,&key);
+    put(&mut request,b",");
+    number(&mut request,i as u64);
+    put(&mut request,b",");
+    number(&mut request,j as u64);
+    put(&mut request,b"]");
+    let coord = finish(request)?;
+    let found = get(&table.keys,&coord)?;
+    string(&table.doc,item(&table.doc,found,3))
+}
+
+fn formula(name: &[u8]) -> Option<usize> {
+    if name.len() < 2 { return None; }
+    if name[0] == 98 { return Some(0); }
+    if name[0] == 100 { return Some(1); }
+    if name[0] == 104 { return Some(2); }
+    if name[0] == 115 { return Some(3); }
+    if name[0] == 119 { return Some(4); }
+    None
+}
+
+// Columns are visited once because each decoder has a unique key and
+// call/slot ordinals come from the traversal. Every missing base entry
+// must select one supplemental formula from the unique coordinate index.
+fn call(out: &mut Tally, parent: &Base, pieces: &Table, key: &[u8], i: usize,
+        id: usize, env: &[u8]) -> Option<usize> uses alloc {
+    if id >= parent.rows.len() { return None; }
+    let slots = array_offsets(&parent.doc,parent.rows[id])?;
+    let mut row = writer();
+    put(&mut row,b"[");
+    put(&mut row,&env);
+    put(&mut row,b",[");
+    let mut mask = 0usize;
+    for j in 0usize..slots.len() {
+        if j >= slots.len() { return None; }
+        let name = if is_value(&parent.doc,slots[j],b"null") {
+            lookup(&pieces,&key,i,j)?
+        } else { string(&parent.doc,slots[j])? };
+        let category = formula(&name)?;
+        if category >= 5 || out.counts[category] >= 74449 { return None; }
+        out.counts[category] += 1;
+        if category > 0 { mask = mask | (1usize << ((category-1) as u32)); }
+        if j > 0 { put(&mut row,b","); }
+        put(&mut row,b"\"");
+        put(&mut row,&name);
+        put(&mut row,b"\"");
+    }
+    if out.calls >= 11235 || mask >= 16 || out.masks[mask] >= 11235 { return None; }
+    out.masks[mask] += 1;
+    out.calls += 1;
+    put(&mut row,b"]]");
+    let body = finish(row)?;
+    let program = intern(&mut out.programs,&body)?;
+    if i > 0 { put(&mut out.rows,b","); }
+    number(&mut out.rows,program as u64);
+    Some(mask)
+}
+
+fn collect(doc: &[u8], calls: usize, sites: usize, parent: &Base, pieces: &Table,
+           local: &Table) -> Option<Tally> uses alloc {
+    let rows = member_offsets(&doc,calls)?;
+    let targets = index(&doc,sites)?;
+    if rows.len() != 3909 || pieces.keys.keys.len() != 6043 { return None; }
+    let mut out = Tally { programs:pool(),targets:pool(),affected:pool(),counts:[0usize;5],
+                          masks:[0usize;16],calls:0,rows:writer() };
+    put(&mut out.rows,b"{");
+    for k in 0usize..rows.len() {
+        if k >= rows.len() { return None; }
+        let decoder = string(&doc,rows[k].key)?;
+        let key = encoded(&doc,rows[k].key)?;
+        let site = get(&targets,&decoder)?;
+        let target = string(&doc,field(&doc,site,b"target"))?;
+        intern(&mut out.targets,&target)?;
+        let env = match get(&local.keys,&decoder) {
+            Some(at) => encoded(&local.doc,at)?,
+            None => std::bytes::copy(b"[]")?,
+        };
+        if k > 0 { put(&mut out.rows,b","); }
+        put(&mut out.rows,&key);
+        put(&mut out.rows,b":[");
+        let shapes = array_offsets(&doc,rows[k].value)?;
+        for i in 0usize..shapes.len() {
+            if i >= shapes.len() { return None; }
+            let id = unsigned(&doc,shapes[i])? as usize;
+            let mask = call(&mut out,&parent,&pieces,&key,i,id,&env)?;
+            if mask > 1 { intern(&mut out.affected,&target)?; }
+        }
+        put(&mut out.rows,b"]");
+    }
+    put(&mut out.rows,b"}");
+    if size(&out.targets) != 2573 || size(&out.affected) != 711 || out.calls != 11235
+       || out.counts[0] != 68406 || out.counts[1] != 195 || out.counts[2] != 372
+       || out.counts[3] != 2666 || out.counts[4] != 2810 { return None; }
+    Some(out)
+}
+
+fn summary(text: &mut Writer, out: &Tally, reads: &[u8], at: usize, controls: usize)
+    -> Option<()> uses alloc {
+    put(&mut text,b"{\"decoders\":3909,\"targets\":2573,\"affected_targets\":711,\"positions\":74449,");
+    put(&mut text,b"\"families\":{\"b\":68406,\"s\":2666,\"w\":2810,\"h\":372,\"d\":195},");
+    put(&mut text,b"\"calls\":11235,\"combinations\":{");
+    let mut first = true;
+    let tags = [100u8,104,115,119];
+    for mask in 0usize..16usize {
+        if out.masks[mask] == 0 { continue; }
+        if !first { put(&mut text,b","); }
+        first = false;
+        put(&mut text,b"\"");
+        if mask == 0 { put(&mut text,b"base"); }
+        for bit in 0usize..4usize {
+            if mask & (1usize << (bit as u32)) != 0 { put(&mut text,&tags[bit..bit+1]); }
+        }
+        put(&mut text,b"\":");
+        number(&mut text,out.masks[mask] as u64);
+    }
+    put(&mut text,b"},\"programs\":");
+    number(&mut text,size(&out.programs) as u64);
+    put(&mut text,b",\"selectors\":");
+    number(&mut text,count(&reads,item(&reads,at,1))? as u64);
+    put(&mut text,b",\"early\":");
+    number(&mut text,count(&reads,item(&reads,at,2))? as u64);
+    put(&mut text,b",\"edits\":");
+    put_json(&mut text,&reads,controls)?;
+    put(&mut text,b"}");
+    Some(())
+}
+
+pub fn complete(doc: &[u8], source: &[u8], template: &[u8]) -> Option<Vec<u8>> {
+    if doc.len() == 0 || source.len() == 0 || template.len() == 0 { return None; }
+    let fields = array_offsets(&doc,0)?;
+    if fields.len() != 5 { return None; }
+    let rule_input = encoded(&doc,fields[0])?;
+    let result_doc = rules::resolve(&rule_input)?;
+    let result_row = item(&result_doc,0,0);
+    let rules = encoded(&result_doc,item(&result_doc,result_row,0))?;
+    let reads = item(&result_doc,result_row,1);
+    let env = locals(&result_doc,item(&result_doc,reads,0))?;
+    let env_index = index(&env,0)?;
+    let environments = Table {doc:env,keys:env_index};
+    let primary = encoded(&doc,fields[1])?;
+    let base_rows = base::primary(&source,&primary)?;
+    let offsets = array_offsets(&base_rows,0)?;
+    let parent = Base {doc:base_rows,rows:offsets};
+    let mut dims = pool();
+    let dim_rules = dimensions(&doc,fields[3],&mut dims)?;
+    let merged = std::json_array::concat(&rules,&dim_rules)?;
+    let keys = std::json_array::index_by_prefix(&merged,0,3)?;
+    let pieces = Table {doc:merged,keys:keys};
+    let mut tally = collect(&doc,fields[2],fields[4],&parent,&pieces,&environments)?;
+    let calls = take(&mut tally.rows)?;
+    let programs = array(&tally.programs)?;
+    let table = array(&dims)?;
+    let labels = encoded(&result_doc,item(&result_doc,reads,1))?;
+    let mut request = writer();
+    put(&mut request,b"[");
+    put(&mut request,&table);
+    put(&mut request,b",");
+    put(&mut request,&programs);
+    put(&mut request,b",");
+    put(&mut request,&labels);
+    put(&mut request,b"]");
+    let data = finish(request)?;
+    let lean = emit::render(&data,&template)?;
+    let mut text = writer();
+    put(&mut text,b"[{\"calls\":");
+    put(&mut text,&calls);
+    put(&mut text,b",\"programs\":");
+    put(&mut text,&programs);
+    put(&mut text,b",\"dimensions\":");
+    put(&mut text,&table);
+    put(&mut text,b",\"locations\":");
+    put(&mut text,&labels);
+    put(&mut text,b",\"early\":");
+    put_json(&mut text,&result_doc,item(&result_doc,reads,2))?;
+    put(&mut text,b"},");
+    summary(&mut text,&tally,&result_doc,reads,item(&result_doc,0,1))?;
+    put(&mut text,b"]\n");
+    put(&mut text,&lean);
+    finish(text)
+}

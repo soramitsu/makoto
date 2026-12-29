@@ -32,6 +32,29 @@ jq -e -s '.[0] as $a | .[1] as $b | .[2] as $c |
   all($a | keys[]; . as $key | $a[$key] == $b[$key]) and
   all($b | keys[]; . as $key | $b[$key] == $c[$key]) and
   ($a["formal/native/linked_library/src/main.mkt"] != null) and
+  ($a["formal/native/utf8.sh"] != null) and
+  ($a["formal/native/utf8_machine/src/scalar.mkt"] != null) and
+  ($a["formal/native/utf8_machine/src/lanes.mkt"] != null) and
+  ($a["formal/native/utf8_machine/selection.json"] != null) and
+  ($a["formal/native/utf8_machine/test/checked.json"] == null) and
+  ($a["formal/native/ccitt_machine/src/main.mkt"] != null) and
+  ($a["formal/native/ccitt_machine/selection.json"] != null) and
+  ($a["formal/native/ccitt_machine/constants.json"] != null) and
+  ($a["formal/native/crc16.sh"] != null) and
+  ($a["formal/native/crc64_edges.sh"] != null) and
+  ($a["formal/native/crc64_machine/src/edges.mkt"] != null) and
+  ($a["formal/native/crc64_machine/linked.sh"] != null) and
+  ($a["formal/native/crc64_machine/wrapper.json"] != null) and
+  ($a["formal/native/crc64_machine/test/table.hex"] == null) and
+  ($a["formal/native/release/crc64_memory.sh"] == null) and
+  ($b["formal/native/release/crc64_memory.sh"] != null) and
+  ($b["formal/native/release/crc16_progress.sh"] != null) and
+  ($b["formal/native/release/crc64_progress.sh"] != null) and
+  ($b["formal/native/release/checksum_domains.sh"] != null) and
+  ($b["formal/native/release/term_projection/linked.sh"] != null) and
+  ($b["formal/native/release/crc_schedule/linked.sh"] != null) and
+  ($b["formal/native/release/crc_bindings/LaneImage.lean.inc"] != null) and
+  ($b["formal/native/release/crc64_memory_result.lean.inc"] != null) and
   ($a["formal/native/compression/src/machine.mkt"] != null) and
   ($a["formal/native/compression/Prelude.lean.inc"] != null) and
   ($a["formal/native/compression/check.sh"] != null) and
@@ -41,6 +64,11 @@ jq -e -s '.[0] as $a | .[1] as $b | .[2] as $c |
   ($a["formal/native/initial_effects/src/machine.mkt"] != null) and
   ($a["formal/native/padding_effects/check.sh"] != null) and
   ($a["formal/native/initial_effects/check.sh"] != null) and
+  ($a["formal/native/sha_wrappers/src/digest.mkt"] != null) and
+  ($a["formal/native/sha_wrappers/src/fixtures.mkt"] != null) and
+  ($a["formal/native/sha_wrappers/check.sh"] != null) and
+  ($a["formal/native/sha_wrappers/src/machine.mkt"] != null) and
+  ($a["formal/native/sha_wrappers/src/main.mkt"] != null) and
   ($a["formal/native/update_effects/check.sh"] != null) and
   ($a["formal/native/update_effects/src/machine.mkt"] != null) and
   ($a["formal/native/ShaUpdate.lean"] != null) and

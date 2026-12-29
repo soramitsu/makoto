@@ -18,6 +18,10 @@ instructions, exact integer predictions, trace digests and Lean source.
 It checks the audited dependency logs and every archived byte against
 the report. It does not start native programs or run Lean.
 
+The [source manifest](simd_trials/oracles.json) checks the current
+oracle sources separately from the recorded producer identity.
+See [the trial reader](simd_trials/README.md#producer-identity).
+
 ```sh
 d=formal/native/reconciliation
 q=target/services-02

@@ -6,7 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import execution_provenance as operand
-import regenerate_sail as release
+import sail_preflight as release
 
 abi,check,encode = operand.abi,operand.check,operand.encode
 HERE = Path(__file__).resolve().parent

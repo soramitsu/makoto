@@ -1,0 +1,56 @@
+#include "sail.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+ABI
+DECLARATIONS
+
+static unit run(unsigned i, uint64_t *a, sail_int n) {
+    switch(i) {
+CASES
+        default: exit(11);
+    }
+}
+int main(void) {
+    _Static_assert(sizeof zPSTATE==32*8 && GMP_NUMB_BITS==64,"width");
+    model_init();
+    if (z__InitSystem(UNIT)!=UNIT || have_exception) return 10;
+    sail_int n;
+    CREATE(sail_int)(&n);
+    uint64_t in[44];
+    for (;;) {
+        size_t bytes=fread(in,1,sizeof in,stdin);
+        if (!bytes && feof(stdin)) break;
+        if (bytes!=sizeof in) return 12;
+        bool a32=in[0]<A32_END, thumb=a32 && (in[1]&2);
+        uint64_t f=in[3];
+        zPSTATE=(struct zProcState){.znRW=a32,.zM=a32?16:0,.zEL=0,.zT=thumb,
+            .zN=(f>>3)&1,.zZ=(f>>2)&1,.zC=(f>>1)&1,.zV=f&1,.zQ=(f>>4)&1,.zGE=f>>5};
+        struct zProcState before=zPSTATE;
+        z__currentCond=14;
+        z__ThisInstrEnc=a32?(thumb?z__T32:z__A32):z__A64;
+        z__BranchTaken=false;
+        zSPESampleInFlight=false;
+        z_PC=in[1]; zSP_EL0=in[2];
+        for (int j=0;j<31;j++) *gprs[j]=in[4+j];
+        if (run(in[0],in+35,n)!=UNIT || have_exception || z__BranchTaken || zSPESampleInFlight)
+            return 13;
+        before.zN=zPSTATE.zN;
+        before.zZ=zPSTATE.zZ;
+        before.zC=zPSTATE.zC;
+        before.zV=zPSTATE.zV;
+        before.zQ=zPSTATE.zQ;
+        before.zGE=zPSTATE.zGE;
+        if (memcmp(&before,&zPSTATE,sizeof before)) return 14;
+        if (before.zN>1 || before.zZ>1 || before.zC>1 || before.zV>1 ||
+            before.zQ>1 || before.zGE>15) return 15;
+        uint64_t out[34]={z_PC,zSP_EL0,before.zV+2*before.zC+4*before.zZ+
+            8*before.zN+16*before.zQ+32*before.zGE};
+        for (int j=0;j<31;j++) out[3+j]=*gprs[j];
+        if (fwrite(out,1,sizeof out,stdout)!=sizeof out) return 16;
+    }
+    KILL(sail_int)(&n);
+    model_fini();
+    return fflush(stdout)!=0;
+}

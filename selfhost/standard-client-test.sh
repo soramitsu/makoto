@@ -33,7 +33,7 @@ run() {
             if [ "${SANITIZE:-0}" = 1 ]; then
                 set -- "$@" -fsanitize=address,undefined -fno-sanitize-recover=all
             fi
-            if [ "$test" = 1 ]; then set -- "$@" -DMAKOTO_TEST; fi
+            if [ "$test" = 1 ]; then set -- "$@" -DMAKOTO_TEST -DMAKOTO_REQUIRE_ALL_EXAMPLES; fi
             "${CC:-cc}" "$@" "$tmp/$mode.c" -o "$tmp/program"
             "$tmp/program"
         done
@@ -75,7 +75,7 @@ fn main() uses alloc {
     }
 }
 EOF
-run 3 30
+run 5 263
 cat > "$tmp/src/main.mkt" <<'EOF'
 use std::byte_fields::Span;
 use std::byte_fields::line;
@@ -104,7 +104,5 @@ fn main() {
     assert output[3] == 2;
 }
 EOF
-# byte_fields contributes seven separated and eight identifier
-# proposals in addition to the earlier 67 in this import closure.
-run 4 82
-echo 'Locked comparison, writer, field, source text and endian clients passed with 116 checked examples.'
+run 4 347
+echo 'Locked comparison, writer, field, source text and endian clients passed with 614 checked examples.'

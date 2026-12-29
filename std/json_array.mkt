@@ -19,6 +19,26 @@ pub fn octets(doc: &[u8], pos: usize) -> Option<Vec<u8>> {
     Some(out)
 }
 
+pub fn little_endian_words(doc: &[u8], pos: usize, width: usize) -> Option<Vec<u8>> {
+    if pos >= doc.len() || width == 0 || width > 8 { return None; }
+    let values = array_offsets(&doc,pos)?;
+    let bits = (8*width) as u32;
+    if bits > 64 { return None; }
+    let mut buf = [0u8;8];
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..values.len() {
+        if i >= values.len() { return None; }
+        let value = std::json_value::unsigned(&doc,values[i])?;
+        if ((value as u128) >> bits) != 0 { return None; }
+        let ok = std::little_endian::store_uint(&mut buf,0,width,value as u128);
+        if !ok { return None; }
+        let room = append(&mut out,&buf[0..width]);
+        if !room { return None; }
+    }
+    if out.len()%width != 0 { return None; }
+    Some(out)
+}
+
 pub fn select_mask(doc: &[u8], pos: usize, mask: &[u8], offset: usize) -> Option<Vec<u8>> {
     if pos >= doc.len() || offset >= mask.len() { return None; }
     let values = array_offsets(&doc,pos)?;
@@ -109,6 +129,27 @@ pub fn index_by_string(doc: &[u8], pos: usize, key: &[u8]) -> Option<std::json_o
     let table = key_table(&doc,pos,&key,false,true)?;
     if pos >= doc.len() || table.keys.len() >= doc.len() { return None; }
     Some(table)
+}
+
+pub fn index_by_prefix(doc: &[u8], pos: usize, width: usize) -> Option<std::json_object::Index> {
+    if pos >= doc.len() || width == 0 { return None; }
+    let offsets = array_offsets(&doc,pos)?;
+    let mut names: Vec<u8> = vec_new();
+    let mut keys: Vec<std::byte_index::Key> = vec_new();
+    for i in 0usize..offsets.len() {
+        if i >= offsets.len() { return None; }
+        let row = offsets[i];
+        let prefix = subarray(&doc,row,0,width)?;
+        let start = names.len();
+        let saved = append(&mut names,&prefix);
+        if !saved { return None; }
+        let room = vec_try_reserve(&mut keys,1);
+        if !room { return None; }
+        vec_push(&mut keys,std::byte_index::Key { start:start, end:names.len(), value:row });
+    }
+    let unique = std::byte_index::sort_unique(&names,&mut keys);
+    if !unique || keys.len() != offsets.len() || keys.len() >= doc.len() { return None; }
+    Some(std::json_object::Index { names:names, keys:keys })
 }
 
 pub fn order_by_decimal(doc: &[u8], pos: usize, key: &[u8]) -> Option<Vec<usize>> {
@@ -306,4 +347,38 @@ pub fn sorted_strings(doc: &[u8], pos: usize, unique: bool) -> Option<Vec<u8>> {
     let result_text = std::byte_writer::finish(out)?;
     if result_text.len() < 2 { return None; }
     Some(result_text)
+}
+
+fn sorted_ranges(doc: &[u8]) -> Option<Vec<std::byte_index::Key>> uses alloc {
+    let offsets = array_offsets(&doc,0)?;
+    let mut keys: Vec<std::byte_index::Key> = vec_new();
+    for i in 0usize..offsets.len() {
+        if i >= offsets.len() { return None; }
+        let start = offsets[i];
+        let limit = end(&doc,start);
+        if start >= limit || limit > doc.len() { return None; }
+        let room = vec_try_reserve(&mut keys,1);
+        if !room { return None; }
+        vec_push(&mut keys,std::byte_index::Key { start:start, end:limit, value:i });
+    }
+    let ok = std::byte_index::sort(&doc,&mut keys);
+    if !ok { return None; }
+    Some(keys)
+}
+
+pub fn same_multiset(left: &[u8], right: &[u8]) -> Option<bool> {
+    if left.len() < 2 || right.len() < 2 { return None; }
+    let a = std::json_object::checked(&left)?;
+    let b = std::json_object::checked(&right)?;
+    let xs = sorted_ranges(&a)?;
+    let ys = sorted_ranges(&b)?;
+    if xs.len() != ys.len() { return Some(false); }
+    for i in 0usize..xs.len() {
+        if i >= xs.len() || i >= ys.len() { return None; }
+        if xs[i].start >= xs[i].end || xs[i].end > a.len() || ys[i].start >= ys[i].end || ys[i].end > b.len() {
+            return None;
+        }
+        if !std::bytes::equal(&a[xs[i].start..xs[i].end],&b[ys[i].start..ys[i].end]) { return Some(false); }
+    }
+    Some(true)
 }

@@ -220,7 +220,7 @@ class ProofClaimTests(unittest.TestCase):
             self.assertEqual(theorems["entries"]["read_theorems"]["pair"], "pair_read_entry")
             for kind in ("writes", "diagnostics"):
                 self.assertEqual(theorems[kind]["contract_theorems"],
-                                 compare_targets.core_link.contract_theorems(kind == "writes"))
+                                 receipt.core_plan(kind == "writes")["contract"])
             with patch.dict(origins[arch], manifest_sha256="0" * 64), self.assertRaisesRegex(ValueError, "producer"):
                 claims()
 

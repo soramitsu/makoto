@@ -1,0 +1,328 @@
+// Every byte is a literal (0..255), a distinct input variable
+// (256..511), or an interned expression. Intern keys retain every bit
+// of each operand, including all sixteen entries of lookup tables.
+use std::byte_pool::Pool;
+use std::byte_pool::intern;
+use std::little_endian::store32;
+use std::bit_fields::relative;
+use std::byte_writer::writer;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+
+fn node(pool:&mut Pool,key:&[u8]) -> Option<u32> uses alloc {
+    let i = intern(&mut pool,&key)?;
+    if i >= 0xfffffdff { return None; }
+    Some((i as u32)+512)
+}
+
+// Only AND, OR and XOR commute. Idempotence and self-cancellation
+// suffice to compare both the unrolled ASCII scan and the classifier.
+fn term(pool:&mut Pool,op:u8,a:u32,b:u32) -> Option<u32> uses alloc {
+    if a == u32::MAX || b == u32::MAX { return None; }
+    if op < 4 && a == b { return Some(if op == 3 { 0u32 } else { a }); }
+    let swap = op < 4 && a > b;
+    let mut key = [0u8;9];
+    key[0] = op;
+    let one = store32(&mut key,1,if swap { b } else { a });
+    let two = store32(&mut key,5,if swap { a } else { b });
+    if !one || !two { return None; }
+    node(&mut pool,&key)
+}
+
+fn vector(pool:&mut Pool,op:u8,v:[u32;16]) -> Option<u32> uses alloc {
+    let mut key = [0u8;65];
+    key[0] = op;
+    for i in 0usize..16 {
+        if v[i] == u32::MAX || (op == 6 && v[i] >= 256) { return None; }
+        let ok = store32(&mut key,1+4*i,v[i]);
+        if !ok { return None; }
+    }
+    node(&mut pool,&key)
+}
+
+fn same(a:[u32;16],b:[u32;16]) -> bool {
+    for i in 0usize..16 { if a[i] != b[i] { return false; } }
+    true
+}
+
+fn vars(start:u32) -> [u32;16] {
+    let mut v = [0u32;16];
+    for i in 0usize..16 { v[i] = start +% (i as u32); }
+    v
+}
+
+// x kinds: 0 unset, 1 block offset, 2 immutable page, 3 FMOV result.
+// read is zero initially, one/two paired loads or three for one LDR.
+struct State {
+    v:[[u32;16];32],
+    x:[u64;32],
+    kind:[u8;32],
+    low:[u32;4],
+    data:[u32;64],
+    bytes:usize,
+    read:u8,
+    loaded:usize,
+    exact_reads:bool,
+}
+
+fn empty() -> State {
+    State { v:[[u32::MAX;16];32],x:[0;32],kind:[0;32],low:[0;4],
+            data:[0;64],bytes:0,read:0,loaded:0,exact_reads:true }
+}
+
+fn load_base(pc:u64,w:u32) -> Option<u64> {
+    let delta = (((w>>5)&0x7ffff)<<%2) | ((w>>29)&3);
+    relative(pc & !4095u64,delta as u64,21,12)
+}
+
+// Run the actual initialization block when selecting immutable ranges.
+// On replay consume those bytes in instruction order. The same check
+// also requires each effective address to be aligned and non-wrapping.
+fn setup(s:&mut State,code:&[u32],base:u64,tables:&[u8]) -> Option<Vec<u8>> uses alloc {
+    if code.len() != 12 || base > u64::MAX-48 || base%4 != 0 ||
+       (tables.len() != 0 && tables.len() != 48) { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..12 {
+        let w = code[i];
+        let d = (w & 31) as usize;
+        let n = ((w>>5)&31) as usize;
+        if d >= 32 || n >= 32 { return None; }
+        if (w&0x9f000000) == 0x90000000 {
+            if d >= 19 { return None; }
+            s.kind[d] = 2;
+            s.x[d] = load_base(base+4*(i as u64),w)?;
+        } else if (w&0xffc00000) == 0x3dc00000 {
+            let offset = ((w>>10)&4095) as u64;
+            if s.kind[n] != 2 || s.x[n] > u64::MAX-65536 || offset >= 4096 || s.loaded > 32 { return None; }
+            let addr = s.x[n]+16*offset;
+            if s.loaded != 0 { put(&mut out,b","); }
+            put(&mut out,b"[");
+            number(&mut out,addr);
+            put(&mut out,b",16]");
+            if tables.len() == 48 {
+                let mut table = [0u32;16];
+                for j in 0usize..16 {
+                    if s.loaded > 32 { return None; }
+                    table[j] = tables[s.loaded+j] as u32;
+                }
+                s.v[d] = table;
+            }
+            if s.loaded > 32 { return None; }
+            s.loaded += 16;
+        } else { s.v[d] = immediate(w)?; }
+    }
+    for i in 8usize..16 { if s.v[i][0] != u32::MAX { return None; } }
+    if s.loaded != 48 { return None; }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn immediate(w:u32) -> Option<[u32;16]> {
+    if (w&0xffffffe0) == 0x6f00e400 { return Some([0;16]); }
+    if (w&0xfff8fc00) != 0x4f00e400 { return None; }
+    let value = (((w>>16)&7)<<%5) | ((w>>5)&31);
+    Some([value;16])
+}
+
+fn step(s:&mut State,pool:&mut Pool,w:u32) -> Option<()> uses alloc {
+    let d = (w & 31) as usize;
+    let n = ((w>>5)&31) as usize;
+    let m = ((w>>16)&31) as usize;
+    if d >= 32 || n >= 32 || m >= 32 { return None; }
+    let a = s.v[n];
+    let b = s.v[m];
+    let op = w&0xffe0fc00;
+    if (w&0xfffffc00) == 0x1e260000 {
+        if d != 8 { return None; }
+        s.kind[8] = 3;
+        for i in 0usize..4 {
+            if a[i] == u32::MAX { return None; }
+            s.low[i] = a[i];
+        }
+        return Some(());
+    }
+    if d >= 8 && d < 16 { return None; }
+    let mut value = [0u32;16];
+    if (w&0xffc00000) == 0xad400000 {
+        let other = ((w>>10)&31) as usize;
+        if other >= 32 || (other >= 8 && other < 16) || other == d || s.kind[n] != 1 ||
+           (s.exact_reads && s.read >= 2) || s.bytes != 64 { return None; }
+        let addr = relative(s.x[n],((w>>15)&127) as u64,7,4)?;
+        if (s.exact_reads && addr != 32*(s.read as u64)) || addr > 32 { return None; }
+        let mut pair = [0u32;16];
+        for i in 0usize..16 {
+            value[i] = s.data[addr as usize + i];
+            pair[i] = s.data[addr as usize + 16 + i];
+        }
+        s.v[other] = pair;
+        s.read = s.read +% 1;
+    } else if (w&0xffe00c00) == 0x3cc00400 {
+        if s.kind[n] != 1 || s.x[n] != 0 || s.read != 0 || s.bytes != 16 { return None; }
+        for i in 0usize..16 { value[i] = s.data[i]; }
+        s.x[n] = relative(s.x[n],((w>>12)&511) as u64,9,0)?;
+        s.read = 3;
+    } else if (w&0xffe08400) == 0x6e000000 {
+        let start = ((w>>11)&15) as usize;
+        if start >= 16 { return None; }
+        for i in 0usize..16 {
+            let j = start+i;
+            let lane = if j < 16 { a[j] } else { b[j-16] };
+            if lane == u32::MAX { return None; }
+            value[i] = lane;
+        }
+    } else if (w&0xfff8fc00) == 0x6f080400 {
+        let shift = 16u32 -% ((w>>16)&15);
+        for i in 0usize..16 { value[i] = term(&mut pool,5,a[i],shift)?; }
+    } else if op == 0x4e000000 {
+        let table = vector(&mut pool,6,a)?;
+        for i in 0usize..16 { value[i] = term(&mut pool,7,table,b[i])?; }
+    } else if op == 0x4e201c00 || op == 0x4ea01c00 || op == 0x6e201c00 || op == 0x6e203400 {
+        let kind = match op { 0x4e201c00 => 1u8, 0x4ea01c00 => 2, 0x6e201c00 => 3, _ => 4, };
+        for i in 0usize..16 { value[i] = term(&mut pool,kind,a[i],b[i])?; }
+    } else if (w&0xfffffc00) == 0x6e30a800 {
+        value[0] = vector(&mut pool,8,a)?;
+    } else { value = immediate(w)?; }
+    s.v[d] = value;
+    Some(())
+}
+
+fn run(s:&mut State,pool:&mut Pool,code:&[u32]) -> Option<()> uses alloc {
+    for i in 0usize..code.len() {
+        if i >= code.len() { return None; }
+        step(&mut s,&mut pool,code[i])?;
+    }
+    Some(())
+}
+
+fn reduced(s:&State,pool:&mut Pool,expected:[u32;16]) -> Option<()> uses alloc {
+    let top = vector(&mut pool,8,expected)?;
+    if s.kind[8] != 3 || s.low[0] != top || s.low[1] != 0 || s.low[2] != 0 || s.low[3] != 0 { return None; }
+    Some(())
+}
+
+pub fn ascii(code:&[u32],concrete:bool,private:bool) -> Option<()> {
+    if code.len() != 7 { return None; }
+    let mut pool = std::byte_pool::pool();
+    let mut s = empty();
+    s.bytes = 64;
+    // Only the public concrete witness tests the high bit alone. The
+    // symbolic run and the private witness must also bind both loads.
+    s.exact_reads = !concrete || private;
+    s.kind[1] = 1;
+    for i in 0usize..64 { s.data[i] = if concrete { 255u32 } else { 256+(i as u32) }; }
+    run(&mut s,&mut pool,&code)?;
+    if s.exact_reads && (s.read != 2 || s.x[1] != 0 || s.kind[1] != 1) { return None; }
+    let mut expected = [0u32;16];
+    for i in 0usize..16 {
+        let high = term(&mut pool,2,s.data[i+48],s.data[i+32])?;
+        let low = term(&mut pool,2,s.data[i+16],s.data[i])?;
+        expected[i] = term(&mut pool,2,high,low)?;
+    }
+    reduced(&s,&mut pool,expected)
+}
+
+// Each bit describes an independent violation or continuation marker.
+fn pair(p:usize,b:usize) -> u32 {
+    let cont = b >= 0x80 && b < 0xc0;
+    let mut out = 0u32;
+    if p >= 0xc0 && !cont { out = out | 1; }
+    if p < 0x80 && cont { out = out | 2; }
+    if p == 0xe0 && cont && b < 0xa0 { out = out | 4; }
+    if p == 0xed && b >= 0xa0 && cont { out = out | 8; }
+    if (p == 0xc0 || p == 0xc1) && cont { out = out | 16; }
+    if (p == 0xf0 || p >= 0xf5) && cont && b < 0x90 { out = out | 32; }
+    if p >= 0xf4 && b >= 0x90 && cont { out = out | 64; }
+    if p >= 0x80 && p < 0xc0 && cont { out = out | 128; }
+    out
+}
+
+fn lane(pool:&mut Pool,tables:[u32;3],prior:u32,b:u32,one:u32,two:u32,three:u32) -> Option<u32> uses alloc {
+    let upper = term(&mut pool,5,one,4)?;
+    let lower = term(&mut pool,1,one,15)?;
+    let here = term(&mut pool,5,b,4)?;
+    let high = term(&mut pool,7,tables[0],upper)?;
+    let low = term(&mut pool,7,tables[1],lower)?;
+    let current = term(&mut pool,7,tables[2],here)?;
+    let previous = term(&mut pool,1,low,high)?;
+    let flags = term(&mut pool,1,previous,current)?;
+    let long2 = term(&mut pool,4,two,0xdf)?;
+    let long3 = term(&mut pool,4,three,0xef)?;
+    let long = term(&mut pool,2,long2,long3)?;
+    let far = term(&mut pool,1,long,128)?;
+    let violation = term(&mut pool,3,flags,far)?;
+    term(&mut pool,2,prior,violation)
+}
+
+pub fn requests(code:&[u32],base:u64) -> Option<Vec<u8>> {
+    if code.len() != 12 { return None; }
+    let mut s = empty();
+    setup(&mut s,&code,base,b"")
+}
+
+pub fn classify(init:&[u32],base:u64,body:&[u32],tail:&[u32],tables:&[u8]) -> Option<Vec<u8>> {
+    if init.len() != 12 || body.len() != 19 || tail.len() != 23 || tables.len() != 48 { return None; }
+    let mut v = empty();
+    let ranges = setup(&mut v,&init,base,&tables)?;
+    if !same(v.v[16],[0;16]) || !same(v.v[20],[0;16]) { return None; }
+    let keep = v.v;
+    let hi = keep[18];
+    let lo = keep[19];
+    let current = keep[17];
+    let mut pool = std::byte_pool::pool();
+    let high = vector(&mut pool,6,hi)?;
+    let low = vector(&mut pool,6,lo)?;
+    let now = vector(&mut pool,6,current)?;
+    for p in 0usize..256 {
+        for b in 0usize..256 {
+            let a = p/16;
+            let c = b/16;
+            if a > 15 || c > 15 { return None; }
+            if (hi[a] & lo[p%16] & current[c]) != pair(p,b) { return None; }
+        }
+    }
+    // Independent previous, current and accumulated error bytes.
+    let history = vars(320);
+    let block = vars(336);
+    let prior = vars(352);
+    let mut expected = [0u32;16];
+    v.v[16] = prior;
+    v.v[20] = history;
+    v.kind = [0;32];
+    v.x[1] = 0;
+    v.kind[1] = 1;
+    v.bytes = 16;
+    for i in 0usize..16 {
+        v.data[i] = block[i];
+        expected[i] = lane(&mut pool,[high,low,now],prior[i],block[i],
+                            335+(i as u32),334+(i as u32),333+(i as u32))?;
+    }
+    run(&mut v,&mut pool,&body)?;
+    if !same(v.v[16],expected) || !same(v.v[20],block) ||
+       v.kind[1] != 1 || v.x[1] != 16 || v.read != 3 { return None; }
+    for i in 0usize..20 {
+        if (i < 4 || i >= 17) && !same(v.v[i],keep[i]) { return None; }
+    }
+    // Scratch registers are unavailable across the optional memcpy.
+    // Arbitrary symbolic lanes include all zero-padded tail prefixes.
+    let mut t = empty();
+    t.v[0] = block;
+    t.v[16] = prior;
+    t.v[20] = history;
+    t.v[17] = current;
+    t.v[18] = hi;
+    t.v[19] = lo;
+    run(&mut t,&mut pool,&tail)?;
+    reduced(&t,&mut pool,expected)?;
+    let mut out = writer();
+    for i in 0usize..3 {
+        let a = if i == 0 { hi } else if i == 1 { lo } else { current };
+        for j in 0usize..16 {
+            if a[j] > 255 { return None; }
+            let byte = [a[j] as u8];
+            put(&mut out,&byte);
+        }
+    }
+    finish(out)
+}

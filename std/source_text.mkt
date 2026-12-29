@@ -415,3 +415,47 @@ pub fn braced_definition(text: &[u8], prefix: &[u8], opening: &[u8]) -> Option<V
     }
     None
 }
+
+fn word_byte(c: u8) -> bool {
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 90) ||
+    (c >= 97 && c <= 122) || c == 95
+}
+
+pub fn unique_declaration(text: &[u8], label: &[u8], block: bool) -> Option<Vec<u8>> {
+    if label.len() == 0 || !word_byte(label[label.len()-1]) ||
+       find(&label,b"\n",0) != label.len() { return None; }
+    let mut pos = 0usize;
+    let mut start = 0usize;
+    let mut end = 0usize;
+    while pos < text.len()
+        decreases text.len()-pos
+    {
+        let i = find(&text,&label,pos);
+        if i >= text.len() { break; }
+        if i < pos || label.len() > text.len()-i { return None; }
+        pos = i+1;
+        if i > 0 && text[i-1] != 10 { continue; }
+        let j = i+label.len();
+        if j < text.len() && word_byte(text[j]) { continue; }
+        let mut stop = find(&text,b"\n",j);
+        if block {
+            if stop >= text.len() { continue; }
+            let mut k = stop;
+            while k > j && k <= text.len() && (text[k-1] == 32 || text[k-1] == 9)
+                decreases k
+            {
+                k -= 1;
+            }
+            if k <= j || k > text.len() || text[k-1] != 123 { continue; }
+            let close = find(&text,b"\n}",stop);
+            if close >= text.len() || text.len()-close < 2 { return None; }
+            stop = close+2;
+        }
+        if end != 0 || stop <= i || stop > text.len() { return None; }
+        start = i;
+        end = stop;
+        pos = stop;
+    }
+    if start >= end || end > text.len() { return None; }
+    std::bytes::copy(&text[start..end])
+}

@@ -2,6 +2,7 @@ mod audit;
 mod changes;
 mod model;
 mod reader;
+mod probe;
 use audit::validate;
 use audit::difference;
 use changes::inputs;
@@ -16,6 +17,11 @@ use std::json_text::compact;
 
 fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
     let mode = path_argument(1)?;
+    if equal(&mode,b"measure") {
+        let image = read_argument(2,268435456)?;
+        if !probe::measure(&image) { eprint_bytes(b"wrong generator image\n"); return None; }
+        return std::bytes::copy(b"true");
+    }
     if equal(&mode,b"report") { return replay(0,b""); }
     if equal(&mode,b"trace") {
         let path = path_argument(2)?;
@@ -23,6 +29,17 @@ fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
         return replay(1,&data);
     }
     let raw = read_argument(2,1048576)?;
+    if equal(&mode,b"summary") || equal(&mode,b"summary-controls") {
+        return probe::summary(&raw,equal(&mode,b"summary-controls"));
+    }
+    if equal(&mode,b"edit") || equal(&mode,b"diagnostic") || equal(&mode,b"mismatch") {
+        let index = std::decimal::argument(3,16)? as usize;
+        if equal(&mode,b"edit") { return probe::edit(&raw,index); }
+        let changed = read_argument(4,1048576)?;
+        let sample = read_argument(5,10752)?;
+        if !probe::verdict(&raw,index,equal(&mode,b"diagnostic"),&changed,&sample) { return None; }
+        return std::bytes::copy(b"true");
+    }
     if equal(&mode,b"reader") {
         let log = read_argument(3,1048576)?;
         let doc = compact(&raw)?;

@@ -35,6 +35,18 @@ MKT
 done > "$tmp/constructors"
 cp "$tmp/constructors" "$tmp/source"
 cat >> "$tmp/source" <<'MKT'
+fn empty() -> Option<Vec<i64>> uses alloc { Some(vec_new()) }
+fn fresh() -> bool uses alloc {
+    let maybe: Option<Vec<i64>> = empty();
+    let mut slots: Vec<i64> = match maybe {
+        Some(v) => v,
+        None => { return false; }
+    };
+    assert slots.len() == 0;
+    if !vec_try_reserve(&mut slots, 1) { return false; }
+    vec_push(&mut slots, -7i64);
+    slots[0] == -7i64
+}
 fn check_slots(n: usize) -> bool uses alloc {
     let hm: Option<Vec<i64>> = zeros_i64(n);
     let mut handles: Vec<i64> = match hm {
@@ -62,6 +74,7 @@ fn check_slots(n: usize) -> bool uses alloc {
     true
 }
 fn main() uses alloc {
+    assert fresh();
     assert check_slots(4);
     assert check_slots(0);
     assert !check_slots(usize::MAX);
@@ -102,7 +115,7 @@ fn bad() -> Option<Vec<i64>> uses alloc {let a:Vec<usize> = vec_new();Some(a)} f
 fn bad() -> Option<Vec<i64>> {None} fn main(){}
 struct Thing { values: Option<Vec<i64>> } fn main(){}
 fn bad() -> Option<Vec<i64>> uses alloc {let a: Option<Vec<i64>> = zeros_i64(2); a} fn main(){}
-fn bad() -> Option<Vec<i64>> uses alloc {Some(vec_new())} fn main(){}
+fn bad() -> Option<Vec<i64>> uses alloc {Some(vec_new(1))} fn main(){}
 fn bad() -> Option<Vec<i64>> uses alloc {Some(4i64)} fn main(){}
 fn bad() -> Option<Vec<i64>> uses alloc {let v:Vec<i64> = vec_new();Some(v,v)} fn main(){}
 MKT

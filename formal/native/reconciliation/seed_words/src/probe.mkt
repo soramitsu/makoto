@@ -1,0 +1,69 @@
+// Keep the Rust interpreter independent. Its failures must distinguish
+// a changed receipt or draw state from a broken execution invariant.
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::json::count;
+use std::json::item;
+use std::json::field;
+use std::json_value::string;
+use std::json_value::unsigned;
+
+pub fn measure(image:&[u8]) -> bool {
+    if image.len() == 0 { return false; }
+    let digest = std::sha256::hex(&image);
+    equal(&digest,b"cea9b2c584fb741a0e71c08842b9c76380147afa6ac92c78cbd01bd8e2e50561")
+}
+
+fn samples(raw:&[u8]) -> Option<Vec<u8>> uses alloc,io {
+    if raw.len() != 580 { return None; }
+    let rows = changes::edits(&raw)?;
+    if count(&rows,0)? != 17 { return None; }
+    Some(rows)
+}
+
+pub fn edit(raw:&[u8], index:usize) -> Option<Vec<u8>> {
+    if index >= 17 { return None; }
+    let rows = samples(&raw)?;
+    let row = item(&rows,0,index);
+    let data = std::json_array::octets(&rows,item(&rows,row,2))?;
+    if data.len() != 580 || equal(&data,&raw) { return None; }
+    Some(data)
+}
+
+pub fn verdict(raw:&[u8], index:usize, failed:bool, observed:&[u8], good:&[u8]) -> bool {
+    if index >= 17 || good.len() != 10752 { return false; }
+    let rows = match samples(&raw) { Some(r) => r, None => { return false; }, };
+    let row = item(&rows,0,index);
+    let at = item(&rows,row,1);
+    if failed {
+        let msg = match string(&rows,at) { Some(s) => s, None => { return false; }, };
+        return msg.len() != 0 && std::bytes::find(&observed,&msg,0) < observed.len();
+    }
+    let first = match audit::difference(&observed,&good) { Some(n) => n, None => { return false; }, };
+    std::json::is_value(&rows,at,&first)
+}
+
+pub fn summary(raw:&[u8], controls:bool) -> Option<Vec<u8>> {
+    if raw.len() == 0 { return None; }
+    let labels = audit::validate(&raw,controls)?;
+    let doc = std::json_file::ordered(&raw,false)?;
+    let pretty = std::json_text::indented(&doc,2)?;
+    let full = std::bytes::concat(&pretty,b"\n")?;
+    if !equal(&full,&raw) { return None; }
+    let rows = unsigned(&doc,field(&doc,0,b"rows"))?;
+    let instructions = unsigned(&doc,field(&doc,0,b"instructions"))?;
+    let changes = count(&doc,field(&doc,0,b"execution_edits"))?;
+    let mut out = writer();
+    put(&mut out,b"Checked "); number(&mut out,rows);
+    put(&mut out,b" receipts and states, "); number(&mut out,instructions);
+    put(&mut out,b" instructions, "); number(&mut out,changes as u64);
+    put(&mut out,b" instruction and table edits\n");
+    if controls {
+        put(&mut out,b"Rejected "); number(&mut out,count(&labels,0)? as u64);
+        put(&mut out,b" report changes\n");
+    }
+    finish(out)
+}

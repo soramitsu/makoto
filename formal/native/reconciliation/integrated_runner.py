@@ -6,7 +6,7 @@ from tempfile import TemporaryDirectory
 
 import integrated_build as joint
 import integrated_policy as policy
-from open_operands import base, check, read
+from execution_dimensions import parent as base, check, read
 from operand_proofs import digest, run_checker, serialized
 
 CHECKER = "reconciliation/retail_views"

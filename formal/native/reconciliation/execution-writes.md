@@ -2,7 +2,7 @@
 
 [The reader](execution_writes.py) reopens the pinned Sail definitions,
 repaired C, dispatch slices, call signatures and [operand histories](execution-operands.md).
-It selects every `writes` root in the [remaining argument list](open_operands.py).
+It selects every `writes` root in the [remaining argument list](operand_inventory/src/main.mkt).
 There are 2,810 positions at 1,446 static calls in 984 decoders, with
 9,842 assignment alternatives. A further 576 local histories feed the
 scalar projection. Together the two lists touch 1,210 decoders.

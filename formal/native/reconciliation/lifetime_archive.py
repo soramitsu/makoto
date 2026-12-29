@@ -5,28 +5,21 @@ The default stage is lifetime. Earlier stages accept their original rebuild
 and observation paths. No executable or recipe is read from the archive.
 """
 import argparse
-from copy import copy
 import json
+import os
 import shutil
-import struct
+import subprocess
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
 
 if __package__:
-    from . import boundary_probe, boundary_storage, bridge_probe, caller_archive as caller, capture_probe
-    from . import lifetime_probe, projection_verify as audit
-    from . import room_archive, seed_probe, stack_archive
+    from . import caller_archive as caller, projection_verify as audit
+    from . import room_archive, stack_archive
 else:
-    import boundary_probe
-    import boundary_storage
-    import bridge_probe
     import caller_archive as caller
-    import capture_probe
-    import lifetime_probe
     import projection_verify as audit
     import room_archive
-    import seed_probe
     import stack_archive
 
 BENCH = Path(__file__).resolve().parents[3] / "crates/makoto-cgen/benchmarks/reconciliation"
@@ -37,10 +30,43 @@ sys.path.pop(0)
 require, expect = audit.require, audit.expect
 fingerprint, compare = caller.prior.fingerprint, caller.prior.compare
 ARCHIVES = json.loads((audit.SERIES / "archives.json").read_bytes())
+SEED = "reconciliation/seed_words"
+CAPTURE = "reconciliation/capture_rows"
+INPUTS = "reconciliation/projection_inputs"
+
+
+def observer(stage, run, *args):
+    reader = {"boundary": "boundary_words", "bridge": "bridge_calls", "lifetime": "lifetime_events"}[stage]
+    env = dict(os.environ, CAPTURE_ROWS=str(audit.checker_path(CAPTURE)),
+               PROJECTION_INPUTS=str(audit.checker_path(INPUTS)))
+    env[reader.upper()] = str(audit.checker_path("reconciliation/" + reader))
+    if stage == "bridge":
+        env["MAKOTO_IMAGE_READER"] = str(audit.checker_path("image"))
+    command = ["bash", audit.HERE / (stage + "_probe.sh"), "--run", run, *args]
+    result = subprocess.run(command, env=env, capture_output=True)
+    require(result.returncode == 0, result.stderr.decode().strip() or "invalid " + stage + " observation")
+    return json.loads(result.stdout)
+
+
+def measured(stage, run, path, independent=False, *, controls=False):
+    env = dict(os.environ)
+    if stage == "seed":
+        env.update(MAKOTO_IMAGE_READER=str(audit.checker_path("image")),
+                   SEED_WORDS=str(audit.checker_path(SEED)))
+    else:
+        require(stage == "capture", "unknown measured probe")
+        env.update(CAPTURE_ROWS=str(audit.checker_path(CAPTURE)))
+    command = ["bash", audit.HERE / (stage + "_probe.sh"), "--run", run, "--report", path,
+               "--labels" if controls else "--checked"]
+    if independent:
+        command.append("--independent")
+    result = subprocess.run(command, env=env, capture_output=True)
+    require(result.returncode == 0, result.stderr.decode().strip() or "invalid " + stage + " probe")
+    return json.loads(result.stdout)
 
 
 def capture_observation(previous, path, independent=False, fresh=None):
-    data = capture_probe.check(audit.capture_path(previous), json.loads(path.read_bytes()), independent)
+    data = measured("capture", audit.capture_path(previous), path, independent)
     compare(path, data)
     retail, edges = data["retail"], data["edges"]
     expect("final capacity", retail["capacities"], [1048576] * 8)
@@ -70,8 +96,8 @@ def capture_observation(previous, path, independent=False, fresh=None):
 
 def seed_observation(previous, path, driver, earlier, independent=False, fresh=None):
     raw = path.read_bytes()
-    data = seed_probe.check(audit.seed_path(previous), json.loads(raw), independent)
-    require(seed_probe._encode(data) == raw, "noncanonical generator report")
+    data = measured("seed", audit.seed_path(previous), path, independent)
+    require(audit.encoded(data) == raw, "noncanonical generator report")
     expect("measured generator", [data["seed"], data["exit"], data["image_sha256"], data["words"]],
            [driver["seed"], driver["exit"], driver["image_sha256"], driver["words"]])
     expect("capture results", [data["rows"], data["sums"]], [earlier["retail_rows"], earlier["retail_totals"]])
@@ -80,7 +106,7 @@ def seed_observation(previous, path, driver, earlier, independent=False, fresh=N
            visits[118], visits[117], data["draws"], data["remaining"], data["cursor"]],
            [driver["words"], data["instructions"], data["rows"], data["rows"], paths["payment"],
             paths["maintenance"], paths["waiver"], paths["waiver"], 3*data["rows"]+paths["waiver"],
-            0, seed_probe.INPUT + 160*data["rows"] + 122])
+            0, 0x200000 + 160*data["rows"] + 122])
     expect("receipt kinds", [paths["maintenance"], paths["payment"]], [data["sums"][0], data["sums"][4]])
     if fresh is not None:
         require(raw == fresh.read_bytes(), "different fresh generator observation")
@@ -93,8 +119,8 @@ def study(root, source, observed):
     run = audit.seed_path(seeded / "capture")
     report, clocks = projection.replay(run, root / "study", 40, independent=True)
     expect("generator sums", report["sums"], source["sums"])
-    expect("workload seed", source["seed"], projection.oracle.SEED)
-    expect("receipt count", source["rows"], projection.oracle.ROWS)
+    expect("workload seed", source["seed"], projection.SEED)
+    expect("receipt count", source["rows"], projection.ROWS)
     if observed is not None:
         require(observed.read_bytes() == (root / "study/observation.json").read_bytes(),
                 "different fresh projection observation")
@@ -110,7 +136,7 @@ def study(root, source, observed):
 def boundary_observation(previous, observed):
     files = audit.verify.inventory(observed)
     expect("observation files", sorted(files), ["allocation.json", "observation.json", "project"])
-    expected = boundary_probe.expected_allocations(audit.run_path(previous))
+    expected = observer("boundary", audit.run_path(previous), "--expected")
     require((observed / "allocation.json").read_bytes() == projection.encode(expected),
             "changed allocation report")
     require((observed / "observation.json").read_bytes() == (previous / "study/observation.json").read_bytes(),
@@ -152,44 +178,8 @@ def capture_controls(root):
     prior = {"modules": 78, "reports": 290}
     _, modules, machine = extension("capture", previous, out, prior)
     require(sum(machine["rejected_bits"].values()) == 8288, "instruction edit coverage")
-    code = audit.capture_code
-    image = code.arm.Image(run / "measure")
-    start, body = code._code(image, "_4main4main")
-    require(start == machine["main"]["start"], "different entry point")
-    request = dict(main=machine["main"], vtables=machine["vtables"], body=body)
-    edits = json.loads(audit.run_checker(capture_probe.CHECKER, ["image"], [audit.compact(request)]))
-    require(len(edits) == 8, "driver image mutations")
-    tested = []
-    for i, (label, reason, offset, value) in enumerate(edits):
-        variant = copy(image)
-        words = body.copy()
-
-        def block(addr, count):
-            pos = (addr - start) // 4
-            return words[pos:pos+count]
-
-        if i == 0:
-            section = image._section("__DATA_CONST", "__const")
-            variant.data = bytearray(image.data)
-            struct.pack_into("<Q", variant.data, section.offset + offset - section.addr, value)
-        elif i == 1:
-            variant.rebases = image.rebases - {offset}
-        elif i == 2:
-            variant.bindings = image.bindings | {offset}
-        elif i == 3:
-            variant.data = bytearray(image.data)
-            variant.data[offset] ^= value
-        elif i == 4:
-            variant.bind_names = {}
-        else:
-            words[offset] = value
-        if i < 3:
-            reject(lambda: code._tables(variant), reason)
-        elif i == 3:
-            reject(lambda: code._orders(variant, block), reason)
-        else:
-            reject(lambda: code._receipt_allocation(variant, block), reason)
-        tested.append(label)
+    tested = audit.measured("capture", run, controls=True)
+    require(len(tested) == 8, "driver image mutations")
 
     with TemporaryDirectory(prefix="capture-tests-") as temp:
         work = Path(temp)
@@ -199,10 +189,10 @@ def capture_controls(root):
             shutil.copyfile(run / name, work / name)
         for name in files:
             path = work / name
-            changed_file(tested, path, path.read_bytes() + b" ", lambda: code.check(work), name, "changed measured")
+            changed_file(tested, path, path.read_bytes() + b" ", lambda: audit.measured("capture", work), name, "changed measured")
         (work / "main.rs").unlink()
         (work / "main.rs").symlink_to((run / "main.rs").resolve())
-        reject(lambda: code.check(work), "missing measured file")
+        reject(lambda: audit.measured("capture", work), "missing measured file")
         tested.append("indirect source")
 
         tree = shutil.copytree(out, work / "proof")
@@ -214,7 +204,7 @@ def capture_controls(root):
         sources = audit.compact({name: text.decode() for name, text in modules.items()})
         plan = (audit.SERIES / "capture.json").read_bytes()
         log = tree / "CaptureDriver.log"
-        edits = json.loads(audit.run_checker(capture_probe.CHECKER, ["reader"], [sources, plan, log.read_bytes()]))
+        edits = json.loads(audit.run_checker(CAPTURE, ["reader"], [sources, plan, log.read_bytes()]))
         require(len(edits) == 22, "driver proof mutations")
         for filename, label, text in edits:
             require(Path(filename).name == filename, "unexpected mutation path")
@@ -226,9 +216,8 @@ def capture_controls(root):
         reject(lambda: extension("capture", previous, tree, prior), "driver proof inventory")
         tested.append("unexpected file")
 
-    probe = json.loads((root / "probe.json").read_bytes())
     return {"reader_changes": tested, "rejected_bits": machine["rejected_bits"],
-            "probe_changes": capture_probe.controls(run, probe)}
+            "probe_changes": measured("capture", run, root / "probe.json", controls=True)}
 
 
 def seed_controls(root):
@@ -251,7 +240,7 @@ def seed_controls(root):
         compare(record, baseline)
         sources = audit.compact({name: text.decode() for name, text in modules.items()})
         log = (tree / "SeedArithmetic.log").read_bytes()
-        edits = json.loads(audit.run_checker(seed_probe.CHECKER, ["reader"], [sources, log]))
+        edits = json.loads(audit.run_checker(SEED, ["reader"], [sources, log]))
         require(len(edits) == 20, "generator source mutation coverage")
         for filename, label, text in edits:
             changed_file(tested, tree / filename, text.encode(), report, label, "seed report: invalid proof extension")
@@ -275,8 +264,8 @@ def seed_controls(root):
     path = root / "probe.json"
     probe = json.loads(path.read_bytes())
     compare(path, probe)
-    return {"reader_changes": tested, "image_changes": audit.seed_image.controls(run),
-            "probe_changes": seed_probe.controls(run, probe)}
+    return {"reader_changes": tested, "image_changes": audit.measured("seed", run, controls=True),
+            "probe_changes": measured("seed", run, path, controls=True)}
 
 
 def boundary_controls(root):
@@ -294,7 +283,7 @@ def boundary_controls(root):
         def check():
             return boundary_observation(prior, dest)
 
-        edits = json.loads(audit.run_checker(boundary_storage.CHECKER, ["observations"], [raw]))
+        edits = json.loads(audit.run_checker("reconciliation/boundary_bindings", ["observations"], [raw]))
         for changed in edits:
             allocation.write_bytes(projection.encode(changed))
             count += reject(check, "changed allocation report")
@@ -311,7 +300,7 @@ def boundary_controls(root):
         allocation.unlink()
         allocation.symlink_to(obs.name)
         count += reject(check, "symlink")
-    bindings = boundary_storage.import_controls(observed / "project")
+    bindings = audit.boundary(observed / "project")
     require(count == 10 and bindings == 37, "incomplete negative controls")
     return {"observations": count, "bindings": bindings}
 
@@ -387,10 +376,9 @@ def push_controls(root):
     """Bind both independent image walks before changing the observations."""
     image = root / "refill/boundary/observed/project"
     machine = audit.linked("refill", image)
-    entry, suffix, _ = boundary_storage.FUNCTIONS["push_row"]
-    start, words = boundary_storage.code._code(audit.boundary_image.arm.Image(image), suffix)
-    require(start == entry, "wrong push entry")
-    machine.update(start=start, words=words)
+    symbols = (audit.HERE / "projection_inputs/push.json").read_bytes()
+    code = audit.run_checker("image", ["code"], [image.read_bytes(), symbols])
+    machine.update(json.loads(audit.run_checker(INPUTS, ["push"], [code])))
     decoded = audit.linked("push", image)
     require(all(machine[k] == decoded[k] for k in ("start", "words")), "different push program")
     packed(machine, push=True)
@@ -413,19 +401,19 @@ def run_path(root):
 
 
 def bridge_controls(root):
-    return bridge_probe.transcript(run_path(root), (root / "bridge.json").read_bytes())
+    return observer("bridge", run_path(root), "--report", root / "bridge.json", "--audit")
 
 
 def bridge_observation(root, machine, compiled=None):
     run = run_path(root)
     raw = (root / "bridge.json").read_bytes()
-    report = bridge_probe.expected(run)
-    bridge_probe._compare(report, raw)
+    report = observer("bridge", run, "--report", root / "bridge.json", "--checked")
+    require(raw == projection.encode(report), "changed bridge report")
     if compiled is not None:
         require(compiled.read_bytes() == raw, "different compiled observation")
     for name, sha in machine["normalized"].items():
         expect(name + " relocation", report["instructions"][name]["normalized_sha256"], sha)
-    controls = bridge_probe.controls(run, report)
+    controls = observer("bridge", run, "--report", root / "bridge.json", "--labels")
     expect("bit changes", controls["single_bit_edits"], {"adapter": 2464, "kernel": 11328})
     expect("observation changes", len(controls["changed_fields"]), 23)
     expect("initial cases", report["outcomes_by_code"], [35, 18, 9, 9, 18, 45, 18, 13])
@@ -437,17 +425,17 @@ def bridge_observation(root, machine, compiled=None):
         "reserved_bytes": 328115250, "tail_bytes": 108950,
     })
     return {**{k: v for k, v in report.items() if k != "cases"}, "controls": controls,
-            "fresh_match": compiled is not None, "sha256": bridge_probe.digest(raw)}
+            "fresh_match": compiled is not None, "sha256": projection.digest(raw)}
 
 
 def lifetime_observation(root, drops=None):
     run = run_path(root / "bridge")
     raw = (root / "lifetime.json").read_bytes()
-    report = lifetime_probe.expected(run)
-    lifetime_probe._compare(report, raw)
+    report = observer("lifetime", run, "--report", root / "lifetime.json", "--checked")
+    require(raw == projection.encode(report), "changed lifetime report")
     if drops is not None:
         require(drops.read_bytes() == raw, "different release observation")
-    controls = lifetime_probe.controls(run, report)
+    controls = observer("lifetime", run, "--report", root / "lifetime.json", "--labels")
     expect("changed fields", len(controls["changed_fields"]), 14)
     expect("capacity masks", [p["drops"] for p in report["profiles"].values()], [256]*5)
     expect("batch cases", len(report["batches"]), 16)
@@ -456,7 +444,7 @@ def lifetime_observation(root, drops=None):
            "released_bytes", "live_bytes", "rejected_changes")],
            [1296, 5248, 2176, 16716200, 11625850, 26245])
     return {**{k: v for k, v in report.items() if k != "batches"}, "controls": controls,
-            "fresh_match": drops is not None, "sha256": lifetime_probe.digest(raw)}
+            "fresh_match": drops is not None, "sha256": projection.digest(raw)}
 
 
 def parent(stage, root):

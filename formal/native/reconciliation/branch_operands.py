@@ -13,12 +13,12 @@ import sys
 from tempfile import TemporaryDirectory
 
 if __package__:
-    from . import branch_replay, memory_calls
+    from . import branch_helpers, memory_calls
 else:
-    import branch_replay
+    import branch_helpers
     import memory_calls
 
-bodies = branch_replay.helpers.bodies
+bodies = branch_helpers.bodies
 check, read, digest, canonical = bodies.check, bodies.read, bodies.digest, bodies.canonical
 HERE = Path(__file__).resolve().parent
 ORDER = tuple("BranchOperands"+suffix for suffix in ("", "Observed", "Bound", "Run", "Controls"))
@@ -44,9 +44,9 @@ def fresh(bundle, sail, snapshot):
     rows, counts = source.observed(pairs, obs)
     controls, changed, refused = source.controls(pairs, obs)
     vector = source.sc.hidden_dispatch.hidden.vector_sail
-    record = dict(instrs64_sha256=source.sc.isa_sail.SHA256, snapshot_sha256=vector.SNAPSHOT,
+    record = dict(instrs64_sha256=source.sc.SAIL_SHA256, snapshot_sha256=vector.SNAPSHOT,
                   armv9_c_sha256=vector.MODEL, observations_sha256=bodies.OBSERVATIONS,
-                  branches_sha256=branch_replay.BRANCHES, z3=source.z.get_version_string(),
+                  branches_sha256=branch_helpers.BRANCHES, z3=source.z.get_version_string(),
                   execution={source.NAMES[i]: obs["definitions"]["execution"][str(i)]
                              for i in sorted(source.NAMES)},
                   coordinated_edits=changed, projection_rejections=refused, per_side=counts)
@@ -151,7 +151,7 @@ def controls():
     if bundle:
         root = Path(bundle)
         arm = root/"arm64"/"operands"
-        _, prior, memory, branch, _ = branch_replay.inputs(root)
+        _, prior, memory, branch, _ = branch_helpers.replay_inputs(root)
         deps = prior | memory | branch
         files = extension((arm/"branch-operands.json").read_bytes(), deps)
         logs = json.loads((arm/"operand-reports.json").read_bytes())
@@ -230,7 +230,7 @@ def main():
     lean = args.lean_bin.resolve(strict=True)
     check(subprocess.check_output([lean/"lean", "--version"], text=True).startswith(
         "Lean (version 4.30.0,"), "requires Lean 4.30.0")
-    base, full, memory, branch, pinned = branch_replay.inputs(args.bundle)
+    base, full, memory, branch, pinned = branch_helpers.replay_inputs(args.bundle)
     deps = full | memory | branch
     print("Authenticated 827 prior modules and reports.", flush=True)
     if args.extension:
@@ -260,7 +260,7 @@ def main():
                                                        stack=262144, progress=bodies.trajectory.progress)
             bodies.verify({k: entire[k] for k in full}, base)
             prior = {k: entire[k] for k in branch}
-            branch_replay.helpers.verify_extension(prior, {k: entire[k] for k in memory})
+            branch_helpers.verify_extension(prior, {k: entire[k] for k in memory})
             check(prior == pinned["reports"], "changed branch reports")
             reports = {k: entire[k] for k in files}
     if args.halt:
@@ -273,7 +273,7 @@ def main():
         general = {key: reports.pop(key) for key in GENERAL}
         verify_general(general)
     verify(reports)
-    summary = dict(sources=EXTENSION, reports=REPORTS, branches=branch_replay.BRANCHES,
+    summary = dict(sources=EXTENSION, reports=REPORTS, branches=branch_helpers.BRANCHES,
                    prior=827, trusted=827 if args.trusted_objects else 0,
                    replayed=5 if args.trusted_objects else 832, fresh=record is not None,
                    conclusions=16, steps=20069979, sites=116, requests=111, paths_per_side=196)

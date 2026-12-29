@@ -53,14 +53,14 @@ EOF
 "$driver" locked "$tmp" "$tmp/pin" > "$tmp/input"
 "$driver" build-locked "$tmp" "$tmp/pin" > "$tmp/normal.c"
 "$checked" < "$tmp/input" > "$tmp/checked.c"
-[ "$(grep -c '^m_bool admitted=1;' "$tmp/checked.c")" = 33 ]
+[ "$(grep -c '^m_bool admitted=1;' "$tmp/checked.c")" = 150 ]
 for mode in normal checked; do
     "${CC:-cc}" -std=c11 -Werror=return-type "$tmp/$mode.c" -o "$tmp/program"
     mkdir "$tmp/$mode"
     (cd "$tmp/$mode" && "$tmp/program")
     printf ' [ 2 ] ' | cmp - "$tmp/$mode/sample"
 done
-"${CC:-cc}" -std=c11 -Werror=return-type -DMAKOTO_TEST "$tmp/checked.c" -o "$tmp/test"
+"${CC:-cc}" -std=c11 -Werror=return-type -DMAKOTO_TEST -DMAKOTO_REQUIRE_ALL_EXAMPLES "$tmp/checked.c" -o "$tmp/test"
 (cd "$tmp" && ./test)
 reject() {
     sed "$1" "$tmp/input" > "$tmp/invalid"
@@ -76,4 +76,4 @@ reject 's/Ok(content) => {/Ok(content) => { vec_clear(\&mut content);/'
 reject 's/let value = compact(\&data);/let value: Option<Vec<u8>> = Some(data);/'
 reject 's/let again = read(\&location, 7);/let again: Result<Vec<u8>, i64> = Ok(data);/'
 reject 's/uses fs, alloc {/uses alloc {/'
-echo 'File and path results, JSON compaction, 33 examples and seven ownership and effect refusals passed.'
+echo 'File and path results, JSON compaction, 150 examples and seven ownership and effect refusals passed.'

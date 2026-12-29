@@ -3,10 +3,10 @@ from collections import Counter, defaultdict
 import json
 import re
 
-import open_operands as inventory
+import execution_dimensions as dims
 import execution_provenance as producer
 
-abi, check, read = inventory.abi, inventory.check, inventory.read
+abi, check, read = dims.abi, dims.check, dims.read
 
 
 class Target(producer.Target):
@@ -24,13 +24,13 @@ class Target(producer.Target):
 
 def inputs(packet,arm,root,inspection=None):
     rows = defaultdict(list)
-    for row in inventory.read_open(arm,root):
-        if row[6][0] in inventory.SCALAR:
-            rows[row[0]].append(row[1:])
+    for row in dims.open_positions(arm,root):
+        if row[8] == "scalar":
+            rows[row[0]].append(row[1:8])
     check(sum(map(len,rows.values())) == 2666 and len(rows) == 1261,"operand domain")
-    _,calls = inventory.dims.pinned(arm/"compiler/execution-formals",abi.REPORT)
+    _,calls = dims.pinned(arm/"compiler/execution-formals",abi.REPORT)
     sites,signatures = [json.loads(calls[f+".json"]) for f in ("sites","signatures")]
-    _,forms = inventory.dims.pinned(arm/"compiler/formals",abi.dec.REPORT)
+    _,forms = dims.pinned(arm/"compiler/formals",abi.dec.REPORT)
     slices = json.loads(forms["bindings.json"])
     tree = packet/"inputs/new/arm-v9.4-a"
     files = {k:read(tree/k,12<<20,h).decode()
@@ -65,7 +65,7 @@ def inputs(packet,arm,root,inspection=None):
         yield k,refs,fields,sail,c,args
 
 
-def bindings(sail,c,fields,refs):
+def bindings(sail,c,fields,refs,definitions=None):
     """Expand each local, including expressions inlined into the caller.
     Identifiers in the C history must resolve to the actual declaration.
     Do not conflate width, spelling and the value of an enum constructor.
@@ -84,6 +84,8 @@ def bindings(sail,c,fields,refs):
                 return
             check(name not in x,"recursive local")
             body = sail.expression(name)
+            if definitions is not None:
+                check(definitions.setdefault(name,body) == body,"different scalar definition")
             if bound:
                 candidate = c.tree(alias,limit)
                 at = c.rows[alias][0].line

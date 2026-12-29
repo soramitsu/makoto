@@ -1,0 +1,30 @@
+
+extern unit zALUExceptionReturn(uint64_t);
+extern struct zexception *current_exception;
+extern sail_string *throw_location;
+static int returns(unsigned n, uint32_t *a, sail_int amount) {
+    /* EL0 User, EL1 System, and EL2 Hyp (the higher priority throw). */
+    const unsigned modes[] = {16,31,26};
+    uint64_t registers[31], pc=z_PC;
+    for (int j=0;j<31;j++) registers[j]=*gprs[j];
+    for (unsigned el=0;el<3;el++) {
+        zPSTATE.zM=modes[el];
+        zPSTATE.zEL=el;
+        struct zProcState before=zPSTATE;
+        const char *loc=el==2 ? "src/v8_base.sail:42341.8-42341.32"
+                              : "src/v8_base.sail:42347.14-42347.38";
+        if (have_exception) return 33;
+        /* This platform only has AArch32 at EL0. Exercise the two other
+           helper branches directly, without fabricating valid callers. */
+        unit result=el==0 ? apply(n,a,amount) : zALUExceptionReturn((uint32_t)pc);
+        if (result!=UNIT || !have_exception ||
+            !current_exception || current_exception->kind!=Kind_zError_Undefined ||
+            current_exception->variants.zError_Undefined!=UNIT) return 20+el;
+        if (!throw_location || !*throw_location || strcmp(*throw_location,loc)) return 23+el;
+        if (z__BranchTaken || z_PC!=pc || memcmp(&before,&zPSTATE,sizeof before)) return 26+el;
+        for (int j=0;j<31;j++) if (registers[j]!=*gprs[j]) return 29+el;
+        if (fputc(current_exception->kind,stdout)==EOF) return 32;
+        have_exception=false;
+    }
+    return 0;
+}

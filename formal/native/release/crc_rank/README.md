@@ -2,13 +2,13 @@
 
 The [Makoto checker](src/main.mkt) finds the count-down and count-up
 loops in the linked helper. It assigns a decreasing credit to the other
-instructions and rejects any residual cycle. The [symbolic CPU](../../crc64_edges.py)
+instructions and rejects any residual cycle. The [symbolic CPU](../../crc64_machine/src/edges.mkt)
 checks that the chosen branch is reached with unequal operands. Changing
 it to a self-directed B.NE preserves the flags, so the generated proof
 also exhibits an execution that never returns.
 
 Run the local checks with a Kamotsu built from this checkout. The
-[linked-image host](../checksum_domains.py) runs the independent machine
+[linked driver](../crc64_progress.sh) runs the independent machine
 proof and CPU trace, then compiles each generated module with Lean and
 checks the object with `leanchecker`.
 
@@ -29,14 +29,18 @@ archived instruction and rank comparisons.
 
 ## Evidence
 
-`scan` returns the ranked loop rows. The `progress` and `historical`
-modes accept helper bytes, JSON observations, a trusted Lean model,
-wrapper words, image and Core bytes. Both wrapper and Core are empty in
+`scan` returns the ranked loop rows. The `linked` and `linked-legacy`
+modes take the CPU trace, verified machine receipt and Core selection
+separately. The checker extracts the wrapper words, packs the original
+little-endian bytes and refuses overlapping observation fields. Both wrapper and Core are empty in
 timed mode. The checker binds the machine receipt to the image digest,
 checks the ABI, helper address and extent, and finds the observed words
 in the image. It emits the wrapper statement, all rank proofs and the
-report with their source digests. The host rechecks these hashes against
-the files it compiled and, on replay, against the archived copies.
+report with their source digests. The `archive` mode rereads the
+files Lean compiled and, on replay, the archived copies. It checks every
+rank block against the freshly generated manifest. The test compares all
+four combinations of ABI and proof format against the original
+`progress` and `historical` inputs and checks 16 trace and archive edits.
 The older `legacy` and `chunks` generator interfaces remain available.
 
 | Image | Helper words | Loops | Rank blocks | Mutated branch |

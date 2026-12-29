@@ -17,7 +17,6 @@ use std::json::field;
 use std::json::item;
 use std::json::count;
 use std::json::is_value;
-use std::json_text::compact;
 use std::json_value::array_offsets;
 use std::json_value::string;
 use std::source_text::replace_unique;
@@ -220,14 +219,60 @@ fn release(name: &[u8], writes: bool, checked: Vec<u8>, template: &[u8]) -> Opti
     render(&template, &values)
 }
 
+// Compare every Lean result in the order in which its declaration is
+// emitted. The public contract, release and certified conjunction are
+// different conclusions even when the same axioms suffice for each.
+fn conclusion(d: &[u8], p: usize, name: &[u8], suffix: &[u8]) -> Option<()> uses alloc {
+    let line = string(&d, p)?;
+    let title = std::bytes::concat(&name, &suffix)?;
+    if !std::lean_reports::matches_axioms(&line, &title, b"propext, Classical.choice, Quot.sound") { return None; }
+    Some(())
+}
+
+fn transcript(d: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let lines = array_offsets(&d, field(&d, 0, b"log"))?;
+    let stage = field(&d, 0, b"stage");
+    if is_value(&d, stage, b"\"release\"") {
+        if lines.len() != 4 { return None; }
+        conclusion(&d, lines[0], &name, b"_contract_checked")?;
+        conclusion(&d, lines[1], &name, b"_release")?;
+        conclusion(&d, lines[2], &name, b"_validated")?;
+        conclusion(&d, lines[3], &name, b"_certified")?;
+    } else {
+        if lines.len() != 1 { return None; }
+        if is_value(&d, stage, b"\"core\"") { conclusion(&d, lines[0], &name, b"_core")?; }
+        else if is_value(&d, stage, b"\"contract\"") { conclusion(&d, lines[0], &name, b"_contract_checked")?; }
+        else { return None; }
+    }
+    std::bytes::copy(b"true")
+}
+
+// A failed process alone cannot establish that the intended equality
+// failed. An extra diagnostic, a timeout or an unrelated error is fatal.
+fn rejection(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if !is_value(&d, field(&d, 0, b"status"), b"1")
+        || !is_value(&d, field(&d, 0, b"stderr"), b"\"\"") { return None; }
+    let equation = string(&d, field(&d, 0, b"expected"))?;
+    if !equal(&equation, b"read files") && !equal(&equation, b"projectCore") { return None; }
+    let log = string(&d, field(&d, 0, b"stdout"))?;
+    if !std::source_text::unique(&log, b"error:")
+        || std::bytes::find(&log, b"error: (kernel) declaration type mismatch", 0) == log.len()
+        || std::bytes::find(&log, &equation, 0) == log.len() { return None; }
+    std::bytes::copy(b"true")
+}
+
 fn run() -> Option<Vec<u8>> uses env, fs, alloc {
     let request = read_argument(1, 67108864)?;
-    let d = compact(&request)?;
+    let d = std::json_order::compact_ascii(&request)?;
     let mode = field(&d, 0, b"mode");
     if is_value(&d, mode, b"\"spec\"") { return specs(&d, false); }
-    let raw = read_argument(2, 67108864)?;
-    if is_value(&d, mode, b"\"tree\"") { return tree(&raw); }
+    if is_value(&d, mode, b"\"rejection\"") { return rejection(&d); }
+    if is_value(&d, mode, b"\"tree\"") {
+        let raw = read_argument(2, 67108864)?;
+        return tree(&raw);
+    }
     if is_value(&d, mode, b"\"mutations\"") {
+        let raw = read_argument(2, 67108864)?;
         let second = read_argument(3, 67108864)?;
         let group = field(&d, 0, b"writers");
         if is_value(&d, group, b"true") { return mutations(true, &raw, &second, b""); }
@@ -239,6 +284,8 @@ fn run() -> Option<Vec<u8>> uses env, fs, alloc {
     let writes = equal(&name, b"mask") || equal(&name, b"codec") || equal(&name, b"ledger")
         || equal(&name, b"fill") || equal(&name, b"search") || equal(&name, b"divrem") || equal(&name, b"transfer");
     if !writes && !equal(&name, b"workspace") && !equal(&name, b"octet") && !equal(&name, b"pair") { return None; }
+    if is_value(&d, mode, b"\"transcript\"") { return transcript(&d, &name); }
+    let raw = read_argument(2, 67108864)?;
     let files = specs(&d, false)?;
     let template = read_argument(3, 65536)?;
     let public = contract(&name, writes, files, &raw, &template)?;

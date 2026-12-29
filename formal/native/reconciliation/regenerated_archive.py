@@ -129,11 +129,11 @@ def machine(bundle, folder):
     check(result["trusted"] == 827 and (arm/"cold.json").is_file(),
           "expected separately replayed dependency and extension ledgers")
     logs = json.loads(pin.read(arm/"cold.json", 8 << 20))
-    base, full, memory, helpers, saved = replay.operands.branch_replay.inputs(bundle)
+    base, full, memory, helpers, saved = replay.operands.branch_helpers.replay_inputs(bundle)
     check(logs.keys() == full.keys() | memory.keys() | helpers.keys(), "incomplete dependency ledger")
     replay.operands.bodies.verify({k:logs[k] for k in full}, base)
     deps = {k:logs[k] for k in helpers}
-    replay.operands.branch_replay.helpers.verify_extension(deps, {k:logs[k] for k in memory})
+    replay.operands.branch_helpers.verify_extension(deps, {k:logs[k] for k in memory})
     check(deps == saved["reports"], "different branch dependencies")
     print("Matched",inputs["output_bytes"],"bytes by recorded digest,",result["prior"],
           "dependencies,",result["extension"],"extension modules and",result["conclusions"],
@@ -277,9 +277,8 @@ def scalar(bundle, folder):
 def reextract(bundle, root):
     """Repeat the Sail and C readers using only the packet's input files."""
     if __package__:
-        from . import regenerate_sail, regenerated_handlers as handlers
+        from . import regenerated_handlers as handlers
     else:
-        import regenerate_sail
         import regenerated_handlers as handlers
 
     sources = root/"inputs"
@@ -295,7 +294,7 @@ def reextract(bundle, root):
     observed = root/"arm64/replay"
     with TemporaryDirectory(prefix="makoto-sail-library-") as tmp:
         library = Path(tmp)/"lib"
-        staged = regenerate_sail.stage_library(archive, library)
+        staged = pin.stage_library(archive, library)
         check(staged == json.loads(pin.read(tool/"inputs.json",1 << 20,BUILD))["release"],
               "different release library")
         args = argparse.Namespace(bundle=bundle, old=old, new=new, library=library, step_inputs=observed,

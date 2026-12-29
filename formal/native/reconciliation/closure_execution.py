@@ -43,7 +43,7 @@ def controls(seeds,bank):
 def sail_run(a,work,seeds,bank,image):
     root = work/"arm-v9.4-a"
     root.mkdir()
-    arm = regen.stage_arm(a.packet/"inputs/new/arm-v9.4-a",root)
+    arm = regen.arm_info(a.packet/"inputs/new/arm-v9.4-a", "new", root)
     regen.stage_library(a.packet/"inputs/releases/sail-0.19.tbz",work/"lib")
     check(not any((p/"sail_config.json").exists() for p in (root,*root.parents)),"implicit config")
     files = {"compare.ml":state.plugin(),"bank":bank,"seeds.txt":seeds,"image":image}
@@ -59,7 +59,7 @@ def sail_run(a,work,seeds,bank,image):
     check(version.startswith(b"Sail 0.19.0"),"Sail version")
     subprocess.run(["ocamlfind","ocamlopt","-package","libsail","-shared","-o",
                     "compare.cmxs","compare.ml"],cwd=root,env=env,check=True)
-    cmd = ["sail","--plugin","./compare.cmxs","-memo_z3","-concrete",*regen.recipe(arm)[8:-2]]
+    cmd = ["sail","--plugin","./compare.cmxs","-memo_z3","-concrete",*regen.arguments(arm)[8:-2]]
     with (work/"sail.log").open("wb") as out:
         result = subprocess.run(cmd,cwd=root,env=env,stdout=out,stderr=subprocess.STDOUT)
     check(result.returncode==0,"Sail failed\n"+(work/"sail.log").read_text()[-1600:])

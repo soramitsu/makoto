@@ -2,7 +2,7 @@
 from dataclasses import dataclass
 
 from integrated_memory_trials import mov
-from open_operands import check
+from execution_dimensions import check
 
 FORMATS = {16:(5,10),32:(8,23),64:(11,52)}
 MASK = (1<<64)-1

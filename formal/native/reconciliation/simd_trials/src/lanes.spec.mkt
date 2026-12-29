@@ -1,0 +1,35 @@
+/// A scalar or packed conversion. Modes 0..4 round into an integer.
+/// Mode 5 converts to floating point using the FPCR rounding direction.
+pub struct Form {
+    pub word: u32,
+    pub tag: u64,
+    pub width: u32,
+    pub count: usize,
+    pub unsigned: bool,
+    pub mode: u8,
+}
+
+/// Project the three conversion families from the authenticated decoder
+/// and opcode table. Emit 96 forms and 12 reserved selector words.
+pub fn classify(doc: &[u8]) -> Option<Vec<u8>> uses alloc
+    ensures match result { Some(v) => doc.len() > 0 && v.len() > 0, None => true, };
+
+example classify(b"[]") admits None;
+example classify(b"") forbids Some([]);
+
+/// Require the complete set of forms or just the 80 FP-to-integer forms.
+pub fn read(doc: &[u8], fixed: bool) -> Option<Vec<Form>> uses alloc
+    ensures match result { Some(rows) => rows.len() == 96 || rows.len() == 80, None => true, };
+
+example read(b"[]",false) admits None;
+example read(b"[{}]",true) forbids Some([]);
+
+/// Return both 64-bit destination limbs and the accrued exception bits.
+pub fn convert(form: &Form, source: [u64;2], dest: [u64;2], control: u64) -> Option<[u64;3]>
+    ensures match result { Some(_) => form.count > 0 && form.count <= 8, None => true, };
+
+example convert(Form {word:32,tag:1,width:16,count:1,unsigned:false,mode:0},[0x3e00,0],[0x10000,2],4) admits Some([0x10002,2,16]);
+example convert(Form {word:32,tag:1,width:32,count:2,unsigned:true,mode:3},[0x7f80000000000001,0],[0,0],0x1000000) admits Some([0xffffffff00000000,0,129]);
+example convert(Form {word:32,tag:1,width:16,count:1,unsigned:true,mode:5},[65535,0],[0,0],0) admits Some([0x7c00,0,20]);
+example convert(Form {word:32,tag:1,width:64,count:3,unsigned:false,mode:0},[0,0],[0,0],0) admits None;
+example convert(Form {word:32,tag:1,width:64,count:0,unsigned:false,mode:0},[0,0],[0,0],0) forbids Some([0,0,0]);

@@ -687,6 +687,95 @@ fn lanes(out: &mut Buffer, code: &[u8], d: &[u8], template: &[u8]) -> Option<boo
     Some(true)
 }
 
+// Resolve the specification in the full checked Core. The selected
+// wrapper must name the same declaration whose postcondition is checked.
+fn linked_span(out: &mut Buffer) -> Option<bool> uses env,fs,alloc,io {
+    let mut extra = [0u8;1];
+    let more = os_arg(8,&mut extra);
+    if more != -2 { return None; }
+    let selection = input(2)?;
+    let selected = compact(&selection)?;
+    let key = b"frame::crc64_xz";
+    let id = num(&selected,field(&selected,field(&selected,0,b"ids"),&key))?;
+    let entry = field(&selected,field(&selected,0,b"entries"),&key);
+    let code = std::json_array::little_endian_words(&selected,field(&selected,entry,b"code"),4)?;
+    if code.len() == 0 { return None; }
+    let raw = input(3)?;
+    let core = compact(&raw)?;
+    let fns = std::json_value::array_offsets(&core,field(&core,0,b"fns"))?;
+    if id >= fns.len() as u64 { return None; }
+    let function = fns[id as usize];
+    let label = field(&core,function,b"name");
+    if !is_value(&core,field(&core,label,b"module"),b"\"frame\"") ||
+       !is_value(&core,field(&core,label,b"name"),b"\"crc64_xz\"") { return None; }
+    let rows = std::json_value::array_offsets(&core,field(&core,0,b"spec_fns"))?;
+    let mut spec_id = rows.len();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = field(&core,rows[i],b"name");
+        if is_value(&core,field(&core,name,b"module"),b"\"frame\"") &&
+           is_value(&core,field(&core,name,b"name"),b"\"checksum\"") {
+            if spec_id != rows.len() { return None; }
+            spec_id = i;
+        }
+    }
+    if spec_id == rows.len() { return None; }
+    let index = std::decimal::digits(spec_id as u64)?;
+    let body = input(4)?;
+    let observed = compact(&body)?;
+    let row = item(&observed,0,0);
+    let words = text(&observed,item(&observed,row,1))?;
+    let machine = std::hex::decode(&words)?;
+    if machine.len() == 0 || item(&observed,0,1) < observed.len() { return None; }
+    let size = std::decimal::digits(machine.len() as u64)?;
+    let helper = input(5)?;
+    let mut fields: Vec<u8> = vec_new();
+    std::json_members::add_value(&mut fields,b"fn",&core,function)?;
+    std::json_members::add(&mut fields,b"spec",&index,false)?;
+    std::json_members::add(&mut fields,b"helper",&helper,false)?;
+    std::json_members::add_value(&mut fields,b"start",&selected,field(&selected,entry,b"base"))?;
+    std::json_members::add_value(&mut fields,b"dest",&observed,item(&observed,row,0))?;
+    std::json_members::add(&mut fields,b"size",&size,false)?;
+    let facts = std::json_members::object(&fields)?;
+    let template = input(6)?;
+    let image = input(7)?;
+    span(&mut out,&code,&facts,&template,&image)
+}
+
+// Use the same selected bodies on which the affine interpreter just
+// checked the entry and exit invariants. Reconstruct the original byte
+// order before proposing operations to the independent Lean decoder.
+fn linked_prefix(out:&mut Buffer) -> Option<bool> uses env,fs,alloc,io {
+    let mut extra = [0u8;1];
+    let more = os_arg(5,&mut extra);
+    if more != -2 { return None; }
+    let selection = input(2)?;
+    let selected = compact(&selection)?;
+    let entries = field(&selected,0,b"entries");
+    let a = field(&selected,entries,b"literal::prefix_crc");
+    let b = field(&selected,entries,b"literal::checksum");
+    let entry = num(&selected,field(&selected,a,b"base"))?;
+    let caller = num(&selected,field(&selected,b,b"base"))?;
+    if entry%4 != 0 || caller%4 != 0 { return None; }
+    let code = std::json_array::little_endian_words(&selected,field(&selected,a,b"code"),4)?;
+    let wrapper = std::json_array::little_endian_words(&selected,field(&selected,b,b"code"),4)?;
+    let raw = input(3)?;
+    let counts = compact(&raw)?;
+    if num(&counts,field(&counts,0,b"checksum"))? != 2 { return None; }
+    let count = num(&counts,field(&counts,0,b"prefix_crc"))?;
+    let mut facts = buffer();
+    put(&mut facts,b"[");
+    number(&mut facts,entry);
+    put(&mut facts,b",");
+    number(&mut facts,caller);
+    put(&mut facts,b",");
+    number(&mut facts,count);
+    put(&mut facts,b"]");
+    if !facts.ok { return None; }
+    let template = input(4)?;
+    prefix(&mut out,&code,&facts.data,&template,&wrapper)
+}
+
 fn dispatch(out: &mut Buffer) -> Option<bool>
     uses io, env, fs, alloc
 {
@@ -696,6 +785,14 @@ fn dispatch(out: &mut Buffer) -> Option<bool>
         return None;
     }
     let mut extra = [0u8; 1];
+    if equal(&mode[0..n as usize],b"linked-span") { return linked_span(&mut out); }
+    if equal(&mode[0..n as usize],b"prefix-linked") { return linked_prefix(&mut out); }
+    if equal(&mode[0..n as usize],b"prefix-report") || equal(&mode[0..n as usize],b"inventory") || equal(&mode[0..n as usize],b"modules") || equal(&mode[0..n as usize],b"assemble") ||
+       equal(&mode[0..n as usize],b"copy-report") || equal(&mode[0..n as usize],b"format") {
+        let packet = receipts::prepare(&mode[0..n as usize])?;
+        put(&mut out,&packet);
+        return Some(true);
+    }
     if equal(&mode[0..n as usize], b"columns") {
         let more = os_arg(4, &mut extra);
         if more != -2 { return None; }
