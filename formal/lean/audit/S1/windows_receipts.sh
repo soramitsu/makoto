@@ -51,7 +51,16 @@ modules='HostMixedPrintedObserver HostMixedPrintedRead DataPackageFiles
     HostMixedReceiptEquations HostMixedReceiptExpansion HostMixedReceiptQuotient
     HostMixedReceiptPorts HostMixedReceiptSelected HostMixedReceiptTree HostMixedReceiptTail
     HostMixedReceiptService HostMixedReceiptTestsAlias HostMixedReceiptContextual
-    HostMixedReceiptClassified'
+    HostMixedReceiptClassified
+    HostMixedReceiptBatches HostMixedReceiptSampleBounds HostMixedReceiptSampleExtension
+    HostMixedReceiptSampleReceipts HostMixedReceiptCredit HostMixedReceiptReadings
+    HostMixedReceiptReadFacts HostMixedReceiptWindowed HostMixedReceiptNamed
+    HostMixedReceiptRoutes HostMixedReceiptBranches HostMixedReceiptServiceBranches
+    HostMixedReceiptMisc HostMixedReceiptLayout HostMixedReceiptPiece
+    HostMixedReceiptFresh HostMixedReceiptObserved HostMixedReceiptFields
+    HostMixedReceiptComponents HostMixedReceiptBranchType HostMixedReceiptBranchFacts
+    HostMixedReceiptBranchPlan HostMixedReceiptBranchChoice HostMixedReceiptDigitValues
+    HostMixedReceiptDigitReads HostMixedReceiptDigits HostMixedReceiptPublic'
 check_sources() {
     for module in $modules; do
         cmp "$here/$module.lean" "$checked/$module.lean"

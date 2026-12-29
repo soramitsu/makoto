@@ -754,6 +754,23 @@ printf 'My.first My.last' > targets
 "$bin" theorems roots selected targets > source
 grep -Fq "for mod in #[\`A, \`B] do" source
 grep -Fq '               `My.last] do' source
+# Exercise a full group, a partial tail and three declarations. Verify
+# both the names in source order and the actual traversal expression.
+for count in 768 769 1536 1537; do
+    awk -v n="$count" 'BEGIN {for (i=0;i<n;i++) print "Target.n" i}' >long
+    "$bin" theorems roots selected long >source
+    awk '
+      /^private def s1Targets/ { refs = refs sep $3; sep=" ++ "; groups++ }
+      /`Target[.]n/ {
+        split($0, fields, "`")
+        sub(/[], ].*/, "", fields[2])
+        print fields[2]
+      }
+      /^  for key in / { loops++; if (groups && $0 != "  for key in " refs " do") exit 1 }
+      END { if (loops != 1 || groups != want) exit 1 }
+    ' want="$((count > 768 ? (count + 767) / 768 : 0))" source >actual
+    cmp long actual
+done
 reject theorems empty selected targets
 reject theorems roots empty targets
 echo 'Checked proof cache order, theorem inventory, missing parents and the v2 source pin.'

@@ -4670,13 +4670,12 @@ supplied the matching ARM64 reviewed and provider archives. Their
 847 receipts agree with x64 apart from the release base. The older
 113-question TLS fixture still fails the 119-question input check.
 The local Lean replays on native Windows artifacts proved the same
-373, 436, 443, 559, 567, 589, 594, 607, 644, 716 and 765 claims on both platforms.
+373, 436, 443, 559, 567, 589, 594, 607, 644, 716, 765 and 810 claims on both platforms.
 No earlier success reopened. The final reports match byte for byte.
-The proof covers 765 of 831 candidates across eight selectors.
-It covers all 458 direct, 72 bounds, 48 congruence, 20 expanded,
-seven computed and 11 tree receipts. It also covers 144 contextual
-and five focused receipts. The other 82 questions include 16
-outside those eight selectors.
+All 847 candidates across sixteen selectors enter the replay.
+All 651 receipts outside the contextual family passed, including all
+19 focused and 11 tree receipts. The remaining 37 questions are
+among the 196 contextual receipts.
 
 [Premise facts](HostMixedReceiptFacts.lean) added eight Echo bounds.
 [Operand selection](HostMixedReceiptOperands.lean) keeps the facts
@@ -4722,9 +4721,23 @@ constant leaves preserve observed zero padding. The final
 arithmetic branches. [Focused replay](HostMixedReceiptClassified.lean)
 keeps positive premises and rewrites aliases in order.
 
-The checks closed every workspace claim. There remain 52
-contextual and 14 focused receipts within these selectors.
-Full Rust correspondence is open.
+The checks closed every workspace claim. [Complete batches](HostMixedReceiptBatches.lean)
+continue collecting dependencies when fewer than eight facts were
+available in an earlier round. There is a total limit of 40 facts.
+[Auxiliary samples](HostMixedReceiptSampleBounds.lean) are fresh
+integer variables that occur only in extra hypotheses. A zero
+valuation satisfies all these constraints at once. It leaves the
+original valuation intact. [The digit checks](HostMixedReceiptDigits.lean)
+instead require the original read values, including the default
+outside the slice. [The named checks](HostMixedReceiptNamed.lean)
+cover the additional ledger and Echo projections.
+
+[Fields](HostMixedReceiptComponents.lean) and [conditionals](HostMixedReceiptBranchChoice.lean)
+close 15 more contextual questions. [Additional service rules](HostMixedReceiptMisc.lean)
+check the original statement, selector, component metadata and
+ordered weights. [The combined check](HostMixedReceiptPublic.lean)
+retains earlier successes. It leaves contextual questions about
+lists, arithmetic and calls. Full Rust correspondence is open.
 
 ### Echo configuration and the first fork
 

@@ -1,4 +1,4 @@
-import HostMixedReceiptClassified
+import HostMixedReceiptPublic
 import Lean.Data.Json
 
 open Makoto.S1
@@ -230,13 +230,24 @@ private def checkModel (p : Schema.Program) : IO Unit := do
         !(test changed 0 [3,3,7,11]) && !(issued p (.prop false)) do
       throw (IO.userError "changed order, application identity or specification definition")
 
-private def modeled : Receipts.Modeled := Receipts.Focus.classified
+open Makoto.S1.Raw.Full.Goal Receipts.Focus in
+private def checkBatches : IO Unit := do
+  let name (i : Nat) : Makoto.S1.Raw.Full.Goal.Name := .free i .MathInt
+  let link (i : Nat) := Term.bin .eq (.var (name i)) (.var (name (i+1)))
+  let terms := (List.range 48).map link
+  let rows := terms.zipIdx.map (fact (.prop true))
+  let selected := batches rows 40 [name 0] []
+  unless selected == List.range 40 && batches rows 40 [] [] == [] &&
+      batches rows 40 [name 39] (List.range 39) == List.range 40 do
+    throw (IO.userError "incomplete dependency chain or excessive premise budget")
+
+private def modeled : Receipts.Modeled := Receipts.Focus.combined
 
 private def checkMutation (p : Schema.Program) (c : Cert) (g : Ukehi.Claim)
     (raw : Bytes) : IO Unit := do
   let changed := { c with weights := c.weights.map (·.map (fun _ => 0)) }
   let some altered := EvidenceWire.canonical changed | throw (IO.userError "changed wire")
-  let some unhandled := EvidenceWire.canonical {c with translation := .thin, steps := []} |
+  let some unhandled := EvidenceWire.canonical {c with translation := .thin, steps := [], parts := []} |
     throw (IO.userError "changed selector")
   if modeled.check p unhandled g || modeled.check p altered g ||
       modeled.check p raw (.example (.prop false)) ||
@@ -263,6 +274,7 @@ private def readOfuda (dir : System.FilePath) : IO (String × Bytes) := do
   return (profile,base)
 
 def main (paths : List String) : IO Unit := do
+  checkBatches
   let inputs::receipts::packs := paths | throw (IO.userError "inputs receipts packages")
   checkSelection
   checkSequences
@@ -295,8 +307,9 @@ def main (paths : List String) : IO Unit := do
     let mut ids := []
     let mut considered := 0
     for (c,i) in cs.zipIdx do
-      let possible := decide (c.translation = .direct) || Receipts.Consequences.allowed c.translation ||
-        [.expanded, .computed, .tree, .focused].contains c.translation
+      let possible := [.direct,.bounds,.congruence,.contextual,.expanded,.computed,.tree,.focused,
+        .integerRelations,.grounded,.sliced,.arithmeticClasses,.frames,.copyStep,.guardedCalculation,
+        .components].contains c.translation
       if possible then considered := considered + 1
       let some raw := rows[i]? | throw (IO.userError "missing evidence")
       let some (k,g) := ls[i]? | throw (IO.userError "missing statement")
@@ -312,4 +325,4 @@ def main (paths : List String) : IO Unit := do
     checked := checked + considered
     IO.println s!"total {pack} {ids.length} of {considered} among {cs.length}"
     (← IO.getStdout).flush
-  IO.println s!"Replayed {passed} of {checked} receipts across eight selectors among {total} canonical receipts. Rejected zero weights and false conclusions for each success."
+  IO.println s!"Replayed {passed} of {checked} receipts across sixteen selectors among {total} canonical receipts. Rejected zero weights and false conclusions for each success."
