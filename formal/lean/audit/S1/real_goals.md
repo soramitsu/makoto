@@ -4692,6 +4692,32 @@ can take 6, 7, 9 or 10 steps with zero, one or two uncharged pops.
 The [package theorem](HostHeapEarlyCertified.lean) uses the same call,
 entry and budget proofs as the checker for arms that rejoin.
 
+[The bounded checker](HostHeapBoundedPackage.lean) retains the static
+proof for bodies that pass the early-return scan. For other bodies it
+[enumerates](HostHeapBoundedInputs.lean) the product of unit, Boolean,
+signed byte and unsigned byte inputs. It uses the original machine for
+calls, loop control and fresh names. Every path must return within the
+supplied steps and stack depth. At each return the checker accepts only
+[clauses](HostHeapBoundedContract.lean) equating the result to an integer
+or Boolean literal.
+
+The checker rejects a declared byte reader and any reached host site.
+[Replay](HostHeapBoundedReplay.lean) transports the checked tree to
+arbitrary worlds, observations, byte streams and starting allocation
+cursors. [The budget comparison](HostHeapDepthEntry.lean) then handles
+all positive depths and all step budgets, allowing an explicit limit
+under an insufficient budget. Enumeration can grow exponentially in
+the number of inputs and allocation sites along a path.
+
+[The example](HostHeapLoop.mkt) uses scan fuel 12, 40 steps and depth
+three. A successful first allocation returns in six steps. A refusal
+with a nonzero retry count enters the same function again. A grant then
+takes 14 steps overall and a second refusal takes 15. The counted loop
+takes 17 steps with a break and 40 with all three iterations. The
+[probe](HostHeapBoundedProbe.lean) checks the actual execution history,
+stack depth, draw count and owner inventory. Reusing the retry count,
+forcing a loop guard true and changing either return arm are rejected.
+
 [The box package check](HostHeapSeriesPackage.lean) covers all
 executable functions. Direct allocations need depth one. A helper
 call requires depth two. [At depth one](HostHeapShallow.lean) the

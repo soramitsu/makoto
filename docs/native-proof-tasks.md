@@ -36949,7 +36949,7 @@ sh "$audit/host_call_audit.sh" heap-bounds --jobs 3 --work /tmp/s1-heap-bounds \
 ```
 
 [The budget and source contract replay](../formal/lean/audit/S1/real_goals.md#comparing-depth-and-steps-in-the-mixed-machine)
-audited 546 declarations. One required return budget per input
+audited 649 declarations. One required return budget per input
 suffices for a terminating function. The comparison uses all positive
 equal step and depth pairs for a function allowed to diverge.
 [The source example](../formal/lean/audit/S1/HostHeapPost.mkt) had
@@ -36989,7 +36989,18 @@ covers callees that return from inside an arm. The
 [second package](../formal/lean/audit/S1/HostHeapEarly.mkt) passed
 at scan fuel 12 and failed at 11. Its four bodies passed 864 checks
 of step, fuel and depth limits. Ten malformed returns and changed
-continuations were refused. Loops and recursive calls remain open.
+continuations were refused.
+
+[The bounded execution checker](../formal/lean/audit/S1/HostHeapBoundedPackage.lean)
+can also check a loop or recursive call by exploring both outcomes of
+every reached allocation. This route requires a finite input domain and
+a budget under which every path returns. The [five-body example](../formal/lean/audit/S1/HostHeapLoop.mkt)
+passed 11 native obligations. Lean checked 514 inputs to three bodies,
+including a recursive retry after refusal and a counted loop with an
+early break. The static scan covered the remaining two bodies. The probe
+checked 1,188 budget combinations and rejected 12 edits, a short step
+budget, a short depth budget and two byte changes. General bounds for
+loops and recursive allocation over arbitrary inputs remain open.
 
 #### Windows entry safety and shared wrappers
 

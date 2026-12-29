@@ -516,6 +516,12 @@ test "$(cat result)" = ok
 sed 's/864/863/' earlybox >bad
 reject probe heap-bounds HostHeapEarlyProbe bad
 reject probe heap-bounds HostHeapForkProbe earlybox
+printf '%s\n' 'Bounded box calls, 5 bodies, 514 finite inputs, 1188 budget checks, 12 edits, previous checker, 2 budget and 2 byte controls' >loopbox
+"$bin" probe heap-bounds HostHeapBoundedProbe loopbox >result
+test "$(cat result)" = ok
+sed 's/1188/1187/' loopbox >bad
+reject probe heap-bounds HostHeapBoundedProbe bad
+reject probe heap-bounds HostHeapEarlyProbe loopbox
 
 printf 'Root\0import Base Local\n\0Base\0import Init\n\0' >basis
 printf 'import Base\n' >Local.lean
