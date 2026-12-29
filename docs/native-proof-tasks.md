@@ -35658,7 +35658,7 @@ bash formal/lean/audit/S1/ranked.sh --work "$work/ranked" --jobs 2
 ```
 
 The [replay](../formal/lean/audit/S1/data_package.md#ranked-specification-equations)
-checked 2,027 theorem declarations in sixty-four modules over 214 prerequisites.
+checked 2,323 theorem declarations in seventy-one modules over 214 prerequisites.
 The [model](../formal/lean/audit/S1/DataRankedMeaning.lean) gives all
 declared specification functions a unique meaning on every argument
 list. The [scanner](../formal/lean/audit/S1/DataRankedScan.lean)
@@ -35722,10 +35722,10 @@ LEAN_PATH="$work/ranked/lean" lean -j1 -s131072 -M4200 -DwarningAsError=true \
   /tmp/s1-archive/inputs/sha2.json /tmp/s1-archive/inputs/norito.json
 ```
 
-| Library | Solved given remaining answers | Independent among solved | Remaining |
-| --- | --- | --- | --- |
-| SHA-2 | 17/30 | 8 | 13 |
-| Norito | 64/86 | 47 | 22 |
+| Library | Determined by the other answers | Independent among determined | After choosing solutions | Remaining |
+| --- | --- | --- | --- | --- |
+| SHA-2 | 17/30 | 8 | 26/30 | 4 |
+| Norito | 64/86 | 47 | 82/86 | 4 |
 
 Norito includes all 30 SHA-2 equations. The [rank proof](../formal/lean/audit/S1/DataRankedMeasure.lean)
 allows division by an integer literal greater than one. It handles
@@ -35783,11 +35783,20 @@ interpretation extends unchanged. This statement uses the types and
 slice limit of the containing program. [Two small tables](../formal/lean/audit/S1/DataRankedBooleanCases.lean)
 passed and 14 changes failed.
 
+The [array proof](../formal/lean/audit/S1/DataRankedArray.lean)
+also solves nine dependency equations. Writes preserve the empty
+array below the stopping point. [Sequential composition](../formal/lean/audit/S1/DataRankedSequential.lean)
+handles earlier helpers and preserves the answers at skipped rows.
+This gives [joint interpretations](../formal/lean/audit/S1/DataRankedSequentialFill.lean)
+for **26/30 SHA-2 equations** and **82/86 Norito equations** given
+the four still open in each table. The [three-row control](../formal/lean/audit/S1/DataRankedSequentialCases.lean)
+passed and nine changes failed.
+
 Fresh Core matched the archived bytes after the compiler replayed
 661 and 2,810 obligations respectively. The [reader](../formal/lean/audit/S1/DataRankedBytes.lean)
 agrees with `decodeAt` at every split depth and rejected both inputs
-with a trailing newline. The inventory leaves the other recursions,
-including `sha2::load_words` and `sha512::zeroed`, open.
+with a trailing newline. The inventory leaves `rounds` and `absorb`
+in each of `sha2` and `sha512` open.
 
 The [package theorem](../formal/lean/audit/S1/DataRankedPackage.lean)
 derives correctness for every such interpretation when all generated

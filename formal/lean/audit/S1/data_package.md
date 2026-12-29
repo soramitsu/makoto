@@ -310,6 +310,29 @@ answers, and every full model restricts to the prefix. The
 and two predicates with a base and later caller. Five changes to the
 recurrence and nine changes to predicate uses or scheduling failed.
 
+### Array updates and sequential declarations
+
+A descending position with an equality test may never reach its
+[stopping point](DataRankedCountdown.lean). A write to an empty
+array always leaves it empty. Use that array on the unbounded tail,
+then follow the original equation on every other argument. The
+[argument check](DataRankedPosition.lean) recognizes calls with
+two, three or four arguments. It also keeps an exact test for
+image equality when two arguments have the same numeric projection.
+
+[Follow writes](DataRankedWrite.lean) through intermediate lets.
+Rebinding a name removes the old fact about it. [The original
+equation](DataRankedArray.lean) holds for every input. Given earlier
+answers, all solutions agree on integer positions at or above the
+integer limit.
+
+[Sequential composition](DataRankedSequential.lean) interprets earlier
+declarations before the later ones that call them, retaining all
+answers at skipped rows. The [combined check](DataRankedSequentialFill.lean)
+requires complete coverage to supply a full model. The [three-row
+control](DataRankedSequentialCases.lean) exercised direct writes,
+chained writes and both kinds of stopping point. Nine changes failed.
+
 ## Results
 
 | Check | What the result establishes |

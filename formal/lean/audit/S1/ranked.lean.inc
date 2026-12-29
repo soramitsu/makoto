@@ -9,6 +9,7 @@ import DataRankedAbsorbCases
 import DataRankedBindingCases
 import DataRankedIntervalCases
 import DataRankedBooleanCases
+import DataRankedSequentialCases
 import DataRankedPrefixPackage
 
 open Lean
@@ -36,7 +37,8 @@ run_cmd do
     `DataRankedIntervalFill, `DataRankedIntervalCases,
     `DataRankedPadded, `DataRankedPaddedModel, `DataRankedPositive, `DataRankedLeast,
     `DataRankedBooleanModel, `DataRankedBooleanFill, `DataRankedBooleanPrefix,
-    `DataRankedBooleanCases]
+    `DataRankedBooleanCases, `DataRankedCountdown, `DataRankedPosition, `DataRankedWrite,
+    `DataRankedArray, `DataRankedSequential, `DataRankedSequentialFill, `DataRankedSequentialCases]
   for m in modules do
     let some i := env.getModuleIdx? m | throwError "missing module {m}"
     let some data := env.header.moduleData[i]? | throwError "missing declarations for {m}"
@@ -97,7 +99,13 @@ run_cmd do
              `Positive.restrict, `Positive.extend, `Positive.possible,
              `Controls.Booleans.recognized, `Controls.Booleans.forwardSolved,
              `Controls.Booleans.altered, `Controls.Booleans.complete, `Controls.Booleans.equations,
-             `Controls.Booleans.extendsBase, `Controls.Booleans.refused] do
+             `Controls.Booleans.extendsBase, `Controls.Booleans.refused,
+             `Countdown.Rule.solves, `Countdown.Rule.forced, `Countdown.Position.get,
+             `Countdown.stop, `Countdown.descend, `Countdown.stable, `Countdown.stays,
+             `Countdown.step, `Countdown.equation, `Countdown.admits, `Countdown.agree,
+             `Sequential.step, `Sequential.fill, `Sequential.sound, `Sequential.joined,
+             `Sequential.solve, `Sequential.modeled, `Sequential.correct,
+             `Controls.Writes.complete, `Controls.Writes.equations, `Controls.Writes.refused] do
     unless checked.contains (`Makoto.S1.Raw.Full.Goal.Ranked ++ k) do
       throwError "missing ranked specification theorem {k}"
   logInfo m!"Audited {checked.size} theorem declarations in {modules.size} ranked specification modules."

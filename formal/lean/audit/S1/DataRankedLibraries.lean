@@ -1,5 +1,5 @@
 import DataRankedBytes
-import DataRankedBooleanPrefix
+import DataRankedSequentialFill
 
 /-! Find candidate ranks for individual definitions in canonical Core.
     Recheck the complete assignment after scheduling. The theorem
@@ -88,6 +88,12 @@ def main (paths : List String) : IO Unit := do
       unless Positive.cut p 30 group later.contains u do
         throw (IO.userError s!"invalid dependency prefix in {path}")
       IO.println "Every model of the first 30 declarations extends to this table."
+    let prefixSize := if p.package == "sha2" || p.package == "norito" then 30 else 0
+    let writes := fun i => decide (i < prefixSize) && (p.specFns[i]?).any (Countdown.read i)
+    let other := fun i => openRows i && !writes i
+    unless Sequential.check prefixSize group later.contains p other u do
+      throw (IO.userError s!"invalid sequential interpretation in {path}")
+    let mut arrays := #[]
     let mut linear := #[]
     let mut positive := #[]
     let mut intervals := #[]
@@ -102,7 +108,8 @@ def main (paths : List String) : IO Unit := do
       else if Interval.active p i then intervals := intervals.push name
       else if Padded.known p i then linear := linear.push name
       else if group i then positive := positive.push name
-      else if openRows i then unresolved := unresolved.push name
+      else if writes i then arrays := arrays.push name
+      else if other i then unresolved := unresolved.push name
       else if f.recursive then recursive := recursive.push name
     let determined := p.specFns.zipIdx.countP fun (_,i) => !pending i
     let ranked := p.specFns.zipIdx.countP fun (_,i) => !remaining i
@@ -115,5 +122,6 @@ def main (paths : List String) : IO Unit := do
     IO.println s!"Interval recurrences with chosen solutions {intervals}"
     IO.println s!"Forward recurrences with chosen solutions {linear}"
     IO.println s!"Positive Boolean recurrences {positive}, {later.size} dependent rows."
+    IO.println s!"Array writes {arrays}"
     IO.println s!"After those choices {p.specFns.length - unresolved.size}/{p.specFns.length} solved, {unresolved.size} remaining."
     IO.println s!"Remaining {unresolved}"

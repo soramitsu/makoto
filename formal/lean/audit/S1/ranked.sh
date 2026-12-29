@@ -26,7 +26,7 @@ mkdir "$tree" "$logs" "$work/recheck"
 if [[ -z ${S1_PACKAGE:-} ]]; then
     S1_PACKAGE=$(sh "$here/service_build.sh" s1_package "$work/driver")
 fi
-printf '%s\n' DataRankedNested DataRankedPrefixPackage DataRankedResidualCases DataRankedBytes DataRankedDigitCases DataRankedFiniteCases DataRankedAbsorbCases DataRankedBindingCases DataRankedIntervalCases DataRankedBooleanCases > "$logs/roots"
+printf '%s\n' DataRankedNested DataRankedPrefixPackage DataRankedResidualCases DataRankedBytes DataRankedDigitCases DataRankedFiniteCases DataRankedAbsorbCases DataRankedBindingCases DataRankedIntervalCases DataRankedBooleanCases DataRankedSequentialCases > "$logs/roots"
 cp "$here/ranked.lean.inc" "$logs/check.lean"
 "$S1_PACKAGE" layers "$logs/roots" "$here" "$tree" > "$logs/all"
 : > "$logs/parents"
