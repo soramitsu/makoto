@@ -1144,7 +1144,7 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install 1.94.1 --profile minimal
-      - run: sudo apt-get update && sudo apt-get install -y clang lld musl-dev libclang-rt-dev python3-cryptography libssl-dev curl
+      - run: sudo apt-get update && sudo apt-get install -y clang lld musl-dev libclang-rt-dev python3-cryptography libssl-dev curl jq
       - name: Check release, independent verification, allocation faults and all 16 scheduler seeds
         if: matrix.suite == 'acceptance'
         # The static musl recipe cannot link the package sanitizer builds.
@@ -1155,6 +1155,8 @@ jobs:
       - name: Check service contracts, refusal cases, environment and loopback
         if: matrix.suite == 'acceptance'
         run: |
+          # The graph benchmarks in services_std invoke makotoc alongside kamotsu.
+          cargo build --release --locked -p makotoc
           cargo test --release --locked -p kamotsu \
             --test services_std --test services_core --test services_soundness \
             --test services_reserve --test services_env --test services_tcp \
@@ -1683,8 +1685,8 @@ jobs:
         run: &windows_checker_build |
           sudo apt-get update && sudo apt-get install -y clang lld musl-dev libclang-rt-dev
           rustup toolchain install 1.94.1 --profile minimal
-          cargo +1.94.1 build --locked -p kamotsu -p makotoc
-          echo "KAMOTSU=$PWD/target/debug/kamotsu" >> "$GITHUB_ENV"
+          cargo +1.94.1 build --release --locked -p kamotsu -p makotoc
+          echo "KAMOTSU=$PWD/target/release/kamotsu" >> "$GITHUB_ENV"
       - name: Prove all modeled write responses through ExitProcess
         env:
           ARCH: ${{ matrix.arch }}
@@ -1708,7 +1710,7 @@ jobs:
     needs: [windows-schedules, windows-services]
     if: "!cancelled() && needs.windows-schedules.result == 'success' && needs.windows-services.result == 'success'"
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 60
     permissions:
       contents: read
       actions: read
