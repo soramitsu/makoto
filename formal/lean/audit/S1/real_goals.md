@@ -4968,6 +4968,29 @@ It includes two short runs at the largest argument and refuses
 byte changes. The maximum argument is covered by induction.
 The probe does not execute that many calls.
 
+### Adjacent loans with copied endpoints
+
+[The partition](HostLoanPartition.mkt) passes two mutable slices
+of one root, or a slice and an element, through direct and nested
+calls. The compiler uses different temporaries for the same midpoint.
+[The endpoint map](HostLoanPartition.lean) records a common source
+for those reads. [The step rule](HostLoanPartitionStep.lean) tracks
+copies, length reads and tickets while preserving the original value
+when a temporary is overwritten. [The scan](HostLoanPartitionScan.lean)
+forgets local facts at control joins. [The trace](HostLoanPartitionTrace.lean)
+establishes separation at every reached call.
+
+[The byte theorem](HostLoanPartitionBytes.lean) uses the usual
+place checks as well as this scan. Every admissible input in an
+accepted body has a typed, conserving, length-preserving return or
+a named fault or resource limit. Heap operations needing separate
+preconditions and general arithmetic inequalities remain outside
+this result. Run the [probe](HostLoanPartitionProbe.lean) with
+`heap-bounds`. It checked 120 writebacks, 36 bounds faults and
+360 resource limits. The new case occurs in the partition fixture.
+The same eight of the 15 Windows packages pass this rule and the
+previous static rule.
+
 [The box package check](HostHeapSeriesPackage.lean) covers all
 executable functions. Direct allocations need depth one. A helper
 call requires depth two. [At depth one](HostHeapShallow.lean) the

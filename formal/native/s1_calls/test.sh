@@ -610,6 +610,15 @@ sed 's/918/917/' recurbox >bad
 reject probe heap-bounds HostHeapRecurProbe bad
 reject probe heap-bounds HostHeapCountProbe recurbox
 reject probe heap-bounds HostHeapRecurProbe countbox
+printf '%s\n' 'Partition loans, 120 writebacks, 36 bounds faults, 360 cutoffs, 6 code edits, 2 byte edits and low traversal fuel refused' >partition
+"$bin" probe heap-bounds HostLoanPartitionProbe partition >result
+test "$(cat result)" = ok
+sed 's/120 writebacks/119 writebacks/' partition >bad
+reject probe heap-bounds HostLoanPartitionProbe bad
+sed 's/6 code edits/5 code edits/' partition >bad
+reject probe heap-bounds HostLoanPartitionProbe bad
+reject probe heap-bounds HostLoanPartitionProbe recurbox
+reject probe heap-bounds HostHeapRecurProbe partition
 
 printf 'Root\0import Base Local\n\0Base\0import Init\n\0' >basis
 printf 'import Base\n' >Local.lean

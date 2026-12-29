@@ -36949,7 +36949,13 @@ sh "$audit/host_call_audit.sh" heap-bounds --jobs 3 --work /tmp/s1-heap-bounds \
 ```
 
 [The budget and source contract replay](../formal/lean/audit/S1/real_goals.md#comparing-depth-and-steps-in-the-mixed-machine)
-audited 1,205 declarations including 193 named conclusions in 64 modules.
+audited 1,338 declarations including 228 named conclusions in 70 modules.
+The nine probes include [adjacent mutable loans](../formal/lean/audit/S1/real_goals.md#adjacent-loans-with-copied-endpoints)
+through copies of a common endpoint. The partition fixture replayed
+33 native obligations, 120 writebacks, 36 bounds faults and 360
+limits. Six mutations, two byte edits and insufficient traversal
+fuel were rejected. General arithmetic comparisons remain open.
+
 One required return budget per input
 suffices for a terminating function. The comparison uses all positive
 equal step and depth pairs for a function allowed to diverge.
