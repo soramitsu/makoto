@@ -20,7 +20,7 @@ use makoto_base::Digest;
 use makoto_core::{Callee, FnId, Func, Intrinsic, ParamMode, Program, Stmt, StmtKind, Ty, TypeDef};
 use ofuda::ofuda::*;
 use ofuda::{ObligationClass, ObligationId};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A placeholder digest for fields not yet established (never written: the writer is only
 /// called after every field is filled).
@@ -254,33 +254,32 @@ fn source_mode(pkg: &Package) -> Result<SourceMode, String> {
 /// function whose outcome carrier is statically a singleton.
 pub fn examples(pkg: &Package, g: &Generated) -> Vec<ExampleRecord> {
     let p = pkg.program();
+    // Index once, retaining goal order within each example and source order
+    // within each function and polarity. Both orders enter the certificate.
+    let mut goals_by_example: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for o in &g.obligations.list {
+        if o.class == ukehi::Class::Example {
+            goals_by_example.entry(&o.item).or_default().push(&o.id);
+        }
+    }
+    let mut by_callee: BTreeMap<usize, (Vec<ExampleUse>, Vec<ExampleUse>)> = BTreeMap::new();
+    for e in &pkg.front.examples {
+        let example = e.example.to_string();
+        let goals = goals_by_example.get(example.as_str()).into_iter().flatten()
+            .filter_map(|id| ObligationId::parse(id).ok())
+            .filter(|id| id.class() == ObligationClass::Example)
+            .collect();
+        let (positive, negative) = by_callee.entry(e.callee.index()).or_default();
+        let uses = if e.positive { positive } else { negative };
+        uses.push(ExampleUse { example, goals });
+    }
     let mut out = Vec::new();
     for (i, f) in p.fns.iter().enumerate() {
         if f.intrinsic.is_some() || !f.public || f.test {
             continue;
         }
         let id = FnId(i as u32);
-        let uses = |positive: bool| -> Vec<ExampleUse> {
-            pkg.front
-                .examples
-                .iter()
-                .filter(|e| e.callee == id && e.positive == positive)
-                .map(|e| {
-                    let name = e.example.to_string();
-                    let goals = g
-                        .obligations
-                        .list
-                        .iter()
-                        .filter(|o| o.item == name && o.class == ukehi::Class::Example)
-                        .filter_map(|o| ObligationId::parse(&o.id).ok())
-                        .filter(|id| id.class() == ObligationClass::Example)
-                        .collect();
-                    ExampleUse { example: name, goals }
-                })
-                .collect()
-        };
-        let positive = uses(true);
-        let negative = uses(false);
+        let (positive, negative) = by_callee.remove(&i).unwrap_or_default();
         let exempt = (singleton_outcome(p, id) && negative.is_empty()).then_some(Exemption::SingletonOutcome);
         out.push(ExampleRecord { function: f.name.to_string(), positive, negative, exempt });
     }
@@ -466,6 +465,22 @@ pub(crate) fn public_fns_outside_spec_files(pkg: &Package) -> BTreeSet<String> {
 #[cfg(test)]
 mod services_tests {
     use super::*;
+
+    #[test]
+    fn transfer_examples_retain_polarity_and_goal_order() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/transfer");
+        let pkg = crate::load(&path).unwrap();
+        let generated = crate::prove::generate_goals(&pkg).unwrap();
+        let records = examples(&pkg, &generated);
+        let transfer = records.iter().find(|r| r.function == "bank::transfer").unwrap();
+        let expected = |n| {
+            let example = format!("bank::@example{n}");
+            let goals = [1, 2].map(|i| ObligationId::parse(&format!("{example}#d.example.{i}")).unwrap()).into();
+            ExampleUse { example, goals }
+        };
+        assert_eq!(transfer.positive, [expected(1), expected(2)]);
+        assert_eq!(transfer.negative, [expected(3), expected(4)]);
+    }
 
     #[test]
     fn one_variant_enums_are_singletons_only_with_singleton_payloads() {

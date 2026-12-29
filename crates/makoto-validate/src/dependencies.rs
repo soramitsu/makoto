@@ -1,8 +1,67 @@
-//! Dependencies of a specification declaration, including the predicates
-//! required to check its typed arguments, body, result and domain.
+//! Dependency graphs and the predicates required to check a specification
+//! declaration's typed arguments, body, result and domain.
 use crate::build::visit_spec;
 use makoto_core::{Program, Spec, SpecFnId, SpecKind, SpecPattern, Ty, TypeDef, TypeId};
 use std::collections::BTreeSet;
+
+/// Visit each strongly connected component of the graph on `0..n`, including
+/// singletons. Edges to missing nodes are ignored. Components are reported
+/// dependencies first (reverse topological order), with no ordering guarantee
+/// among members. Iterative Tarjan traversal uses O(n) scratch space.
+pub fn visit_components<I: Iterator<Item = usize>>(
+    n: usize,
+    successors: impl Fn(usize) -> I,
+    mut visit: impl FnMut(&[usize]),
+) {
+    let mut index = vec![usize::MAX; n];
+    let mut low = vec![0; n];
+    let mut on_stack = vec![false; n];
+    let mut active = Vec::new();
+    let mut frames = Vec::new();
+    let mut next_index = 0;
+    for root in 0..n {
+        if index[root] != usize::MAX {
+            continue;
+        }
+        frames.push((root, successors(root), active.len()));
+        while let Some((node, pending, start)) = frames.last_mut() {
+            let v = *node;
+            if index[v] == usize::MAX {
+                index[v] = next_index;
+                low[v] = next_index;
+                next_index += 1;
+                active.push(v);
+                on_stack[v] = true;
+            }
+            if let Some(w) = pending.next() {
+                if w >= n {
+                    continue;
+                }
+                if index[w] == usize::MAX {
+                    frames.push((w, successors(w), active.len()));
+                } else if on_stack[w] {
+                    low[v] = low[v].min(index[w]);
+                }
+                continue;
+            }
+
+            // Return the child's low link to the suspended caller. Vertices
+            // stay active until the root of their component finishes.
+            let start = *start;
+            frames.pop();
+            if let Some((parent, _, _)) = frames.last() {
+                low[*parent] = low[*parent].min(low[v]);
+            }
+            if low[v] == index[v] {
+                // This root and all still-active descendants form the component.
+                visit(&active[start..]);
+                for member in active.drain(start..) {
+                    on_stack[member] = false;
+                }
+            }
+        }
+    }
+}
 
 #[derive(Default)]
 struct Dependencies {

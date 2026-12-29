@@ -45,17 +45,30 @@ fn object<'a>(v: &'a Value, path: &str, fields: &[&str]) -> R<&'a Map<String, Va
     let Value::Object(m) = v else {
         return Err(wrong(path, "an object", v));
     };
-    let mut unknown: Vec<&String> = m.keys().filter(|k| !fields.contains(&k.as_str())).collect();
-    unknown.sort();
-    if let Some(k) = unknown.first() {
+    if let Some(k) = m.keys().filter(|k| !fields.contains(&k.as_str())).min() {
         return Err(err(codes::OFUDA_UNKNOWN_FIELD, path, format!("unknown field `{k}`")));
     }
-    let mut missing: Vec<&str> = fields.iter().copied().filter(|f| !m.contains_key(*f)).collect();
-    missing.sort();
-    if let Some(f) = missing.first() {
-        return Err(err(codes::OFUDA_MISSING_FIELD, path, format!("missing field `{f}`")));
+    // A JSON map cannot repeat keys. Once every key is recognized, equal
+    // lengths establish that all the schema fields are present.
+    if m.len() != fields.len() {
+        if let Some(f) = fields.iter().copied().filter(|f| !m.contains_key(*f)).min() {
+            return Err(err(codes::OFUDA_MISSING_FIELD, path, format!("missing field `{f}`")));
+        }
     }
     Ok(m)
+}
+
+#[cfg(test)]
+#[test]
+fn object_reports_the_first_unknown_then_the_first_missing_field() {
+    let fields = &["z", "b", "a"];
+    let bad = serde_json::json!({"z": 7, "d": 1, "c": 2});
+    let d = object(&bad, "sample", fields).unwrap_err();
+    assert_eq!(d.code, codes::OFUDA_UNKNOWN_FIELD);
+    assert!(d.message.contains("unknown field `c`"));
+    let d = object(&serde_json::json!({"z": 7}), "sample", fields).unwrap_err();
+    assert_eq!(d.code, codes::OFUDA_MISSING_FIELD);
+    assert!(d.message.contains("missing field `a`"));
 }
 
 fn string<'a>(v: &'a Value, path: &str) -> R<&'a str> {

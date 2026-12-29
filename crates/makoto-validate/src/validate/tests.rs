@@ -4,6 +4,46 @@ use crate::build::*;
 const U8: Ty = Ty::Int(IntTy::U8);
 
 #[test]
+fn by_value_cycles_report_only_members_in_declaration_order() {
+    let mut b = ProgramBuilder::new("cycles");
+    for (name, target) in [("Prefix", 3), ("A", 3), ("SelfLoop", 2), ("B", 1)] {
+        b.add_struct("main", name, &[("next", Ty::Struct(TypeId(target)))], false);
+    }
+    b.add_struct("main", "Boxed", &[("next", Ty::Box(Box::new(Ty::Struct(TypeId(4)))))], false);
+    let errors = validate_partial(&b.finish()).unwrap_err();
+    assert_eq!(errors.len(), 3);
+    for (d, name) in errors.iter().zip(["A", "SelfLoop", "B"]) {
+        assert_eq!(d.code, E_TYPE_FORMATION);
+        assert!(d.message.contains(&format!("struct main::{name} contains itself by value")));
+    }
+}
+
+#[test]
+fn refinement_cycles_also_report_each_chain_leading_to_them() {
+    let mut b = ProgramBuilder::new("chains");
+    for (name, target) in [("Prefix", 3), ("A", 3), ("SelfLoop", 2), ("B", 1), ("Tail", 0)] {
+        b.add_refine("main", name, Ty::Refined(TypeId(target)), s_bool(true));
+    }
+    b.add_refine("main", "Valid", U8, s_bool(true));
+    let errors = validate_partial(&b.finish()).unwrap_err();
+    assert_eq!(errors.len(), 5);
+    for (d, name) in errors.iter().zip(["Prefix", "A", "SelfLoop", "B", "Tail"]) {
+        assert_eq!(d.code, E_TYPE_FORMATION);
+        assert!(d.message.ends_with(&format!("refinement main::{name} is cyclic")));
+    }
+}
+
+#[test]
+fn long_forward_refinement_chains_are_valid() {
+    let mut b = ProgramBuilder::new("chain");
+    for i in 0..8192 {
+        let base = if i == 8191 { U8 } else { Ty::Refined(TypeId(i + 1)) };
+        b.add_refine("main", &format!("T{i}"), base, s_bool(true));
+    }
+    validate_partial(&b.finish()).unwrap();
+}
+
+#[test]
 fn spec_dependencies_reject_a_refinement_in_its_own_call_argument() {
     let mut b = ProgramBuilder::new("calls");
     let positive = b.reserve_spec_fn();

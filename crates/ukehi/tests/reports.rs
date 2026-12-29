@@ -59,6 +59,32 @@ fn ai_request_marks_the_span_and_lists_spec_functions() {
 }
 
 #[test]
+fn proof_report_preserves_obligation_order_and_the_first_verdict() {
+    let p = common::assert_pair();
+    let obs = enumerate(&p).unwrap();
+    let b = emit(&p, &obs).unwrap();
+    let first = &obs.list[0].id;
+    let second = &obs.list[1].id;
+    let verdicts = [
+        (second.clone(), Verdict::Accepted { evidence: Digest([7; 32]), axioms: vec!["propext".into()] }),
+        ("unknown".into(), Verdict::Refuted),
+        (first.clone(), Verdict::Open(OpenReason::Rejected)),
+        (second.clone(), Verdict::Refuted),
+    ];
+    let report = proof_report(&p, &obs, &b, &verdicts, None);
+    let rows = &report["obligations"];
+    assert_eq!(rows[0]["id"], first.as_str());
+    assert_eq!(rows[0]["reason"], "rejected");
+    assert_eq!(rows[1]["id"], second.as_str());
+    assert_eq!(rows[1]["status"], "proved");
+    assert_eq!(rows[1]["axioms"], json!(["propext"]));
+    assert_eq!(report["totals"]["refuted"], 0);
+    let sparse = proof_report(&p, &obs, &b, &verdicts[..1], None);
+    assert_eq!(sparse["obligations"][0]["reason"], "no_evidence");
+    assert_eq!(sparse["obligations"][1], rows[1]);
+}
+
+#[test]
 fn proof_report_derives_assumed_from_the_ledger() {
     // `helper` contains an `assume`; `op` calls `helper`; `uses_axiom` calls an axiom.
     let mut pb = ProgramBuilder::new("ledger_demo");

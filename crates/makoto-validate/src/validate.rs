@@ -54,6 +54,7 @@
 //! | `E0927` | writes: no write or exclusive loan through a `Deref` of `Shared` |
 
 use crate::build::{intrinsic_func, INTRINSICS};
+use crate::dependencies::visit_components;
 use crate::pretty;
 use makoto_base::{Diagnostic, Span};
 use makoto_core::*;
@@ -689,23 +690,27 @@ impl<'p> V<'p> {
                 }
             }
         }
-        // Refinement chains must be acyclic before anything strips them.
-        for (i, d) in p.types.iter().enumerate() {
-            if let TypeDef::Refine(_) = d {
-                let mut seen = BTreeSet::new();
-                let mut cur = TypeId(i as u32);
-                loop {
-                    if !seen.insert(cur) {
-                        self.err(E_TYPE_FORMATION, Span::DUMMY, format!("refinement {} is cyclic", d.name()));
-                        break;
+        // An alias is invalid even if its chain only leads into a cycle.
+        // Visit bases first so each alias can reuse its successor's result.
+        let n = p.types.len();
+        let alias = |i: usize| {
+            let TypeDef::Refine(r) = &p.types[i] else { return None };
+            let Ty::Refined(next) = r.base else { return None };
+            (next.index() < n).then_some(next.index())
+        };
+        if (0..n).any(|i| alias(i).is_some()) {
+            let mut cyclic = vec![false; n];
+            visit_components(n, |i| alias(i).into_iter(), |members| {
+                let first = members[0];
+                if members.len() > 1 || alias(first).is_some_and(|j| j == first || cyclic[j]) {
+                    for &i in members {
+                        cyclic[i] = true;
                     }
-                    match self.def(cur) {
-                        Some(TypeDef::Refine(r)) => match &r.base {
-                            Ty::Refined(next) => cur = *next,
-                            _ => break,
-                        },
-                        _ => break,
-                    }
+                }
+            });
+            for (i, d) in p.types.iter().enumerate() {
+                if cyclic[i] {
+                    self.err(E_TYPE_FORMATION, Span::DUMMY, format!("refinement {} is cyclic", d.name()));
                 }
             }
         }
@@ -727,21 +732,17 @@ impl<'p> V<'p> {
                 out
             })
             .collect();
-        for (i, d) in p.types.iter().enumerate() {
-            let me = TypeId(i as u32);
-            let mut seen = BTreeSet::new();
-            let mut stack: Vec<TypeId> = children[i].clone();
-            let mut found = false;
-            while let Some(id) = stack.pop() {
-                if id == me {
-                    found = true;
-                    break;
-                }
-                if id.index() < children.len() && seen.insert(id) {
-                    stack.extend(children[id.index()].iter().copied());
+        // By-value errors name only the members of a cycle, in table order.
+        let mut recursive = vec![false; n];
+        visit_components(n, |i| children[i].iter().map(|id| id.index()), |members| {
+            for &i in members {
+                if members.len() > 1 || children[i].contains(&TypeId(i as u32)) {
+                    recursive[i] = true;
                 }
             }
-            if found {
+        });
+        for (i, d) in p.types.iter().enumerate() {
+            if recursive[i] {
                 let kind = match d {
                     TypeDef::Struct(_) => "struct",
                     TypeDef::Enum(_) => "enum",

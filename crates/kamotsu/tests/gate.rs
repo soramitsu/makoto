@@ -83,6 +83,7 @@ fn release_qualifications_never_pass_without_lean_and_the_native_tools() {
         "stage_entry_point_and_toolchain_identities_edited",
         "a_native_tool_identity_edited",
         "one_byte_of_the_executable_changed",
+        "oversized_lean_evidence_is_refused_before_replay",
         "evidence_for_one_goal_presented_for_an_inequivalent_goal",
         "evidence_whose_envelope_names_another_goal",
         "a_spec_changed_after_the_ofuda_was_written",
@@ -194,6 +195,21 @@ fn one_byte_of_the_executable_changed() {
     let r = verify_cli(&released().pkg, &o, &a, &[]);
     refused_at(&r, 7);
     assert!(r.has_error("K0403"), "{}", r.summary());
+}
+
+#[test]
+#[ignore = "requires the pinned Lean 4.30.0 and the Xcode tools of recipe cc-macos-arm64/1 on arm64 macOS; run with `-- --ignored`"]
+fn oversized_lean_evidence_is_refused_before_replay() {
+    require_lean_and_native_tools();
+    let (_d, o, a) = release_copy("evidence-limit");
+    let certificate = ofuda_json(&o);
+    assert_eq!(certificate["toolchain"]["saniwa_profile"], saniwa::evidence::PROFILE);
+    let digest: makoto_base::Digest = certificate["obligations"][0]["evidence"].as_str().unwrap().parse().unwrap();
+    let path = o.with_extension("evidence").join(digest.to_hex());
+    std::fs::File::create(path).unwrap().set_len(saniwa::evidence::MAX_EVIDENCE_BYTES as u64 + 1).unwrap();
+    let r = verify_cli(&released().pkg, &o, &a, &[]);
+    refused_at(&r, 5);
+    assert!(r.messages_of(ofuda::codes::BUNDLE_UNEXPECTED).iter().any(|m| m.contains("exceeds the profile limit")), "{}", r.summary());
 }
 
 /// Re-encode one evidence object of the bundle, replace the object the Ofuda selects for

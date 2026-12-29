@@ -50,42 +50,74 @@ pub struct LineCol {
 #[derive(Clone, Debug)]
 pub struct SourceFile {
     pub path: String,
+    /// Source positions index this snapshot. Construct a new file to change its text.
     pub text: String,
     line_starts: Vec<u32>,
+    // ASCII columns are byte counts. Otherwise index only long lines, by
+    // absolute byte offset and the number of preceding scalars on that line.
+    columns: Option<Vec<(u32, u32)>>,
 }
+
+const COLUMN_STRIDE: usize = 256;
 
 impl SourceFile {
     pub fn new(path: impl Into<String>, text: impl Into<String>) -> Self {
         let text = text.into();
         let mut line_starts = vec![0u32];
-        for (i, b) in text.bytes().enumerate() {
-            if b == b'\n' {
-                line_starts.push(i as u32 + 1);
+        // Only offsets representable by Span may enter either index.
+        let indexed = &text[..text.floor_char_boundary(u32::MAX as usize)];
+        line_starts.extend(indexed.match_indices('\n').map(|(i, _)| i as u32 + 1));
+        let columns = (!indexed.is_ascii()).then(|| {
+            let mut points = Vec::new();
+            for (i, &start) in line_starts.iter().enumerate() {
+                let end = line_starts.get(i + 1).map_or(indexed.len(), |&n| n as usize);
+                let mut at = start as usize;
+                let mut count = 0;
+                while end - at > COLUMN_STRIDE {
+                    let next = indexed.floor_char_boundary(at + COLUMN_STRIDE);
+                    count += indexed[at..next].chars().count() as u32;
+                    points.push((next as u32, count));
+                    at = next;
+                }
             }
-        }
-        SourceFile { path: path.into(), text, line_starts }
+            points
+        });
+        SourceFile { path: path.into(), text, line_starts, columns }
     }
 
+    /// Offsets past EOF clamp to EOF. An offset inside a Unicode scalar
+    /// identifies that scalar, matching the column of its first byte.
     pub fn line_col(&self, offset: u32) -> LineCol {
-        let offset = offset.min(self.text.len() as u32);
+        let offset = self.text.floor_char_boundary(offset as usize) as u32;
         let line = match self.line_starts.binary_search(&offset) {
             Ok(i) => i,
             Err(i) => i - 1,
         };
-        let start = self.line_starts[line] as usize;
-        let col = self.text[start..offset as usize].chars().count() as u32 + 1;
-        LineCol { line: line as u32 + 1, col }
+        let start = self.line_starts[line];
+        let count = match &self.columns {
+            None => offset - start,
+            Some(points) => {
+                let (at, before) = if (offset - start) as usize > COLUMN_STRIDE {
+                    let end = points.partition_point(|&(pos, _)| pos <= offset);
+                    points[..end].last().copied().unwrap_or((start, 0))
+                } else {
+                    (start, 0)
+                };
+                before + self.text[at as usize..offset as usize].chars().count() as u32
+            }
+        };
+        LineCol { line: line as u32 + 1, col: count.saturating_add(1) }
+    }
+
+    pub(crate) fn line_start(&self, line: u32) -> usize {
+        let i = (line as usize).saturating_sub(1);
+        self.line_starts.get(i).map_or(self.text.len(), |&start| start as usize)
     }
 
     /// The text of the 1-based line, without its line terminator.
     pub fn line_text(&self, line: u32) -> &str {
-        let i = (line as usize).saturating_sub(1);
-        let start = *self.line_starts.get(i).unwrap_or(&(self.text.len() as u32)) as usize;
-        let end = self
-            .line_starts
-            .get(i + 1)
-            .map(|e| *e as usize)
-            .unwrap_or(self.text.len());
+        let start = self.line_start(line);
+        let end = self.line_start(line.max(1).saturating_add(1));
         self.text[start..end].trim_end_matches(['\n', '\r'])
     }
 }
@@ -136,6 +168,31 @@ impl SourceMap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scalar_columns_across_checkpoints_and_partial_offsets() {
+        for text in [
+            String::new(),
+            format!("{}\r\n{}\n", "abc".repeat(300), "z".repeat(900)),
+            format!("{}🌱{}\n\n{}\r\nend", "x".repeat(255), "é東京".repeat(90), "a\u{301}😀".repeat(160)),
+        ] {
+            let file = SourceFile::new("main.mkt", &text);
+            let mut expected = LineCol { line: 1, col: 1 };
+            for (at, ch) in text.char_indices() {
+                for byte in at..at + ch.len_utf8() {
+                    assert_eq!(file.line_col(byte as u32), expected, "offset {byte}");
+                }
+                if ch == '\n' {
+                    expected.line += 1;
+                    expected.col = 1;
+                } else {
+                    expected.col += 1;
+                }
+            }
+            assert_eq!(file.line_col(text.len() as u32), expected);
+            assert_eq!(file.line_col(u32::MAX), expected);
+        }
+    }
 
     #[test]
     fn line_col_and_location() {

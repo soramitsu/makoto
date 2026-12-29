@@ -7,6 +7,8 @@ use crate::native_proof;
 use crate::prove::{Generated, Outcome};
 use crate::report::Reporter;
 use makoto_base::Digest;
+#[cfg(unix)]
+use rustix::fs::{open, openat, renameat, statat, unlinkat, AtFlags, FileType, Mode, OFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -138,25 +140,25 @@ struct Slot {
     _lease: File,
 }
 
+#[cfg(unix)]
+fn open_key_dir(path: &Path) -> io::Result<File> {
+    Ok(File::from(open(
+        path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        Mode::empty(),
+    )?))
+}
+
 impl Slot {
     #[cfg(unix)]
     fn acquire(root: &Path, key: Digest) -> io::Result<Self> {
         let path = root.join(key.to_hex());
         loop {
-            fs::create_dir_all(&path)?;
-            match fs::symlink_metadata(&path) {
-                Ok(meta) if meta.is_dir() => {}
-                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(e),
-                _ => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "invalid witness key directory",
-                    ))
+            let file = match open_key_dir(&path) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    fs::create_dir_all(&path)?;
+                    continue;
                 }
-            }
-            let file = match File::open(&path) {
-                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 other => other?,
             };
             file.lock()?;
@@ -182,19 +184,42 @@ impl Slot {
     }
 
     fn read(&self) -> io::Result<Vec<u8>> {
-        let path = self.path.join("evidence");
-        let meta = fs::symlink_metadata(&path)?;
+        #[cfg(unix)]
+        let file = {
+            let stat = statat(&self._lease, "evidence", AtFlags::SYMLINK_NOFOLLOW)?;
+            if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "expected regular evidence",
+                ));
+            }
+            File::from(openat(
+                &self._lease,
+                "evidence",
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            )?)
+        };
+        #[cfg(windows)]
+        let file = {
+            let path = self.path.join("evidence");
+            if !fs::symlink_metadata(&path)?.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "expected regular evidence",
+                ));
+            }
+            crate::windows_fs::regular(&path)?
+        };
+        // Bound the file we actually opened, including growth during the read.
+        let meta = file.metadata()?;
         if !meta.is_file() || meta.len() > native_proof::MAX_EVIDENCE_BYTES as u64 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "invalid witness cache entry",
             ));
         }
-        let mut bytes = Vec::new();
-        #[cfg(unix)]
-        let file = File::open(path)?;
-        #[cfg(windows)]
-        let file = crate::windows_fs::regular(&path)?;
+        let mut bytes = Vec::with_capacity(meta.len() as usize);
         file.take(native_proof::MAX_EVIDENCE_BYTES as u64 + 1)
             .read_to_end(&mut bytes)?;
         if bytes.len() > native_proof::MAX_EVIDENCE_BYTES {
@@ -206,16 +231,39 @@ impl Slot {
         Ok(bytes)
     }
 
+    fn remove(&self, name: &str) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            Ok(unlinkat(&self._lease, name, AtFlags::empty())?)
+        }
+        #[cfg(windows)]
+        fs::remove_file(self.path.join(name))
+    }
+
     fn publish(&self, bytes: &[u8]) -> io::Result<()> {
         // Only the holder can write here. A crashed publisher may have left staging.
-        let temp = self.path.join(".staging");
-        match fs::remove_file(&temp) {
+        match self.remove(".staging") {
             Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
             _ => {}
         }
+        #[cfg(unix)]
+        let mut file = File::from(openat(
+            &self._lease,
+            ".staging",
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::RUSR | Mode::WUSR,
+        )?);
+        #[cfg(windows)]
+        let temp = self.path.join(".staging");
+        #[cfg(windows)]
         let mut file = File::create_new(&temp)?;
         file.write_all(bytes)?;
         drop(file);
+        #[cfg(unix)]
+        {
+            Ok(renameat(&self._lease, ".staging", &self._lease, "evidence")?)
+        }
+        #[cfg(windows)]
         fs::rename(temp, self.path.join("evidence"))
     }
 }
@@ -224,9 +272,17 @@ impl Drop for Slot {
     fn drop(&mut self) {
         // Clean staging after failed publication. An empty key for an open goal
         // must not retain a directory forever. Waiting producers recheck its inode.
-        let _ = fs::remove_file(self.path.join(".staging"));
+        let _ = self.remove(".staging");
+        #[cfg(unix)]
+        if matches!(
+            statat(&self._lease, "evidence", AtFlags::SYMLINK_NOFOLLOW),
+            Err(rustix::io::Errno::NOENT)
+        ) && same_directory(&self._lease, &self.path).unwrap_or(false)
+        {
+            let _ = fs::remove_dir(&self.path);
+        }
+        #[cfg(windows)]
         if !self.path.join("evidence").exists() {
-            #[cfg(windows)]
             drop(self.directory.take());
             let _ = fs::remove_dir(&self.path);
         }
@@ -299,7 +355,7 @@ pub(crate) fn attempt(
             Err(_) => CacheStatus::Unavailable,
         };
         if used.status == CacheStatus::Rejected {
-            let _ = fs::remove_file(slot.path.join("evidence"));
+            let _ = slot.remove("evidence");
         }
     }
     used.searched = true;
@@ -369,10 +425,7 @@ fn trim(root: &Path, budget: u64) {
         let Ok(meta) = fs::symlink_metadata(path.join("evidence")) else {
             // A producer could have exited between staging and publication. A
             // live producer holds this directory lease and keeps its staging.
-            if let Some(_lease) = try_lease(&path) {
-                let _ = fs::remove_file(path.join(".staging"));
-                let _ = fs::remove_dir(&path);
-            }
+            drop(try_lease(&path));
             continue;
         };
         if meta.is_file() {
@@ -392,21 +445,23 @@ fn trim(root: &Path, budget: u64) {
         if total <= budget {
             break;
         }
-        let Some(_lease) = try_lease(&path) else {
+        let Some(slot) = try_lease(&path) else {
             continue;
         };
-        if fs::remove_file(path.join("evidence")).is_ok() {
+        if slot.remove("evidence").is_ok() {
             total = total.saturating_sub(size);
-            let _ = fs::remove_dir(path);
         }
     }
 }
 
 #[cfg(unix)]
-fn try_lease(path: &Path) -> Option<File> {
-    let file = File::open(path).ok()?;
+fn try_lease(path: &Path) -> Option<Slot> {
+    let file = open_key_dir(path).ok()?;
     file.try_lock().ok()?;
-    same_directory(&file, path).ok()?.then_some(file)
+    same_directory(&file, path).ok()?.then(|| Slot {
+        path: path.to_owned(),
+        _lease: file,
+    })
 }
 
 // LockFileEx operates on files. Stable stripes let an idle key directory be
@@ -515,5 +570,35 @@ mod tests {
             std::os::unix::fs::symlink("elsewhere", &evidence).unwrap();
             assert_eq!(slot.read().unwrap_err().kind(), io::ErrorKind::InvalidData);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn witness_io_stays_with_the_leased_directory() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = crate::native::WorkDir::create(&std::env::temp_dir()).unwrap();
+        let slot = Slot::acquire(temp.path(), Digest([9; 32])).unwrap();
+        slot.publish(b"first").unwrap();
+        let held = temp.path().join("held");
+        let replacement = slot.path.clone();
+        fs::rename(&replacement, &held).unwrap();
+        fs::create_dir(&replacement).unwrap();
+        fs::write(replacement.join("evidence"), b"other").unwrap();
+        fs::write(replacement.join(".staging"), b"pending").unwrap();
+
+        assert_eq!(slot.read().unwrap(), b"first");
+        slot.publish(b"second").unwrap();
+        let evidence = held.join("evidence");
+        assert_eq!(fs::read(&evidence).unwrap(), b"second");
+        assert_eq!(
+            fs::metadata(&evidence).unwrap().permissions().mode() & 0o077,
+            0
+        );
+        slot.remove("evidence").unwrap();
+        assert!(!evidence.exists());
+        drop(slot);
+        assert_eq!(fs::read(replacement.join("evidence")).unwrap(), b"other");
+        assert_eq!(fs::read(replacement.join(".staging")).unwrap(), b"pending");
     }
 }

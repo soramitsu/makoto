@@ -483,36 +483,43 @@ pub(crate) fn check_init(f: &Func) -> Diagnostics {
     c.diags
 }
 
-/// The strongly connected components of size two or more of a call graph.
+/// The strongly connected components of size two or more, in declaration order.
+/// Iterative Tarjan traversal visits each edge once, even for a long call chain.
 pub(crate) fn cycles(edges: &[BTreeSet<usize>]) -> Vec<Vec<usize>> {
-    let n = edges.len();
-    let reach: Vec<BTreeSet<usize>> = (0..n)
-        .map(|i| {
-            let mut seen = BTreeSet::new();
-            let mut stack: Vec<usize> = edges[i].iter().copied().filter(|j| *j < n).collect();
-            while let Some(j) = stack.pop() {
-                if seen.insert(j) {
-                    stack.extend(edges[j].iter().copied().filter(|k| *k < n));
-                }
-            }
-            seen
-        })
-        .collect();
-    let mut done = vec![false; n];
     let mut out = Vec::new();
-    for i in 0..n {
-        if done[i] {
-            continue;
+    makoto_validate::dependencies::visit_components(edges.len(), |i| edges[i].iter().copied(), |members| {
+        // Self-recursion is checked separately.
+        if members.len() > 1 {
+            let mut component = members.to_vec();
+            component.sort_unstable();
+            out.push(component);
         }
-        let comp: Vec<usize> = (0..n).filter(|j| *j == i || (reach[i].contains(j) && reach[*j].contains(&i))).collect();
-        for j in &comp {
-            done[*j] = true;
-        }
-        if comp.len() >= 2 {
-            out.push(comp);
-        }
-    }
+    });
+    out.sort_unstable_by_key(|component| component[0]);
     out
+}
+
+#[test]
+fn cycles_keep_declaration_order_and_exclude_singletons() {
+    // The second component finishes before the first. Later references
+    // to either completed component must not reopen it.
+    let edges = [
+        BTreeSet::from([2, 4]),
+        BTreeSet::from([3]),
+        BTreeSet::from([2, 4]),
+        BTreeSet::from([1]),
+        BTreeSet::from([0, 1]),
+        BTreeSet::from([0, 1, 5, usize::MAX]),
+    ];
+    assert_eq!(cycles(&edges), [vec![0, 2, 4], vec![1, 3]]);
+}
+
+#[test]
+fn a_deep_chain_can_end_in_one_small_cycle() {
+    let n = 20_000;
+    let mut edges: Vec<_> = (1..n).map(|i| BTreeSet::from([i])).collect();
+    edges.push(BTreeSet::from([n - 2]));
+    assert_eq!(cycles(&edges), [vec![n - 2, n - 1]]);
 }
 
 /// Callees of a function body.

@@ -11,6 +11,7 @@ use crate::CLOSED_TEST_RULE_VERSION;
 use makoto_base::{Digest, SourceMap, Span};
 use makoto_core::Program;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 
 /// Only profiled assertions have a different statement from the original
 /// Lean definition. All other rows retain their modular statement and digest.
@@ -271,30 +272,35 @@ pub enum Verdict {
 /// The provisional `makoto.proof_report.v0` (ch. 07 §4.1). Obligations without a verdict are
 /// `open` with reason `no_evidence`.
 pub fn proof_report(p: &Program, obs: &Obligations, bundle: &LeanBundle, verdicts: &[(String, Verdict)], sources: Option<&SourceMap>) -> Value {
-    let verdict = |id: &str| verdicts.iter().find(|(i, _)| i == id).map(|(_, v)| v);
+    // Preserve the first verdict for each id. Only the obligation list orders the report.
+    let mut by_id = HashMap::with_capacity(verdicts.len());
+    for (id, verdict) in verdicts {
+        by_id.entry(id.as_str()).or_insert(verdict);
+    }
     let mut totals = [0u64; 4]; // proved, assumed, open, refuted
-    let mut units: Vec<(String, ItemKind, [u64; 4])> = Vec::new();
-    let mut rows = Vec::new();
+    let mut units: Vec<(&str, ItemKind, [u64; 4])> = Vec::new();
+    let mut rows = Vec::with_capacity(obs.list.len());
+    let no_axioms: &[String] = &[];
     for (k, o) in obs.list.iter().enumerate() {
-        let (status, idx, reason, evidence, axioms) = match verdict(&o.id) {
+        let (status, idx, reason, evidence, axioms) = match by_id.get(o.id.as_str()).copied() {
             Some(Verdict::Accepted { evidence, axioms }) => {
                 if o.depends_on.is_empty() {
-                    ("proved", 0, None, Some(evidence.to_string()), axioms.clone())
+                    ("proved", 0, None, Some(evidence.to_string()), axioms.as_slice())
                 } else {
-                    ("assumed", 1, None, Some(evidence.to_string()), axioms.clone())
+                    ("assumed", 1, None, Some(evidence.to_string()), axioms.as_slice())
                 }
             }
-            Some(Verdict::Open(r)) => ("open", 2, Some(r.as_str()), None, Vec::new()),
-            None => ("open", 2, Some(OpenReason::NoEvidence.as_str()), None, Vec::new()),
-            Some(Verdict::Refuted) => ("refuted", 3, None, None, Vec::new()),
+            Some(Verdict::Open(r)) => ("open", 2, Some(r.as_str()), None, no_axioms),
+            None => ("open", 2, Some(OpenReason::NoEvidence.as_str()), None, no_axioms),
+            Some(Verdict::Refuted) => ("refuted", 3, None, None, no_axioms),
         };
         totals[idx] += 1;
         match units.last_mut() {
-            Some((u, _, c)) if *u == o.item => c[idx] += 1,
+            Some((u, _, c)) if *u == o.item.as_str() => c[idx] += 1,
             _ => {
                 let mut c = [0u64; 4];
                 c[idx] += 1;
-                units.push((o.item.clone(), o.item_kind, c));
+                units.push((o.item.as_str(), o.item_kind, c));
             }
         }
         let mut row = json!({
@@ -320,8 +326,9 @@ pub fn proof_report(p: &Program, obs: &Obligations, bundle: &LeanBundle, verdict
         }
         rows.push(row);
     }
+    drop(by_id);
     let counts = |c: &[u64; 4]| json!({ "proved": c[0], "assumed": c[1], "open": c[2], "refuted": c[3], "total": c.iter().sum::<u64>() });
-    json!({
+    let mut report = json!({
         "schema": "makoto.proof_report.v0",
         "provisional": true,
         "subject": { "kind": "makoto_package", "name": p.package },
@@ -332,21 +339,22 @@ pub fn proof_report(p: &Program, obs: &Obligations, bundle: &LeanBundle, verdict
             "prelude": bundle.prelude_digest.to_string(),
             "definitions": bundle.definitions_digest.to_string(),
         }],
-        "totals": counts(&totals),
-        "units": units.iter().map(|(u, kind, c)| {
-            let mut v = counts(c);
-            v["unit"] = json!(u);
-            v["kind"] = serde_json::to_value(kind).unwrap_or(Value::Null);
-            v
-        }).collect::<Vec<_>>(),
-        "obligations": rows,
-        "assumptions": obs.ledger.iter().map(|e| json!({
-            "kind": e.kind.as_str(),
-            "id": e.id,
-            "location": location(p, sources, e.span),
-            "statement": e.statement,
-        })).collect::<Vec<_>>(),
-    })
+    });
+    report["totals"] = counts(&totals);
+    report["units"] = units.into_iter().map(|(u, kind, c)| {
+        let mut v = counts(&c);
+        v["unit"] = json!(u);
+        v["kind"] = serde_json::to_value(kind).unwrap_or(Value::Null);
+        v
+    }).collect();
+    report["obligations"] = Value::Array(rows);
+    report["assumptions"] = obs.ledger.iter().map(|e| json!({
+        "kind": e.kind.as_str(),
+        "id": e.id,
+        "location": location(p, sources, e.span),
+        "statement": e.statement,
+    })).collect();
+    report
 }
 
 /// The claim of an obligation printed on its own when it is closed (for tests and tools);

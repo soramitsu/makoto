@@ -84,6 +84,17 @@ fn specification_operators_keep_their_binding_across_formatting() {
 }
 
 #[test]
+fn unsplit_tokens_keep_lexer_spans_and_comments() {
+    let source = "fn f() { let x: Option<u8> = None; /* shift */ y >>= 2; assert y >= 0; }";
+    let file = FileId(7);
+    let lexed = lexer::lex(file, source);
+    let parsed = parse(file, Some(FileRole::Impl), source);
+    assert!(parsed.diags.is_empty(), "{:?}", parsed.diags);
+    assert_eq!(parsed.tokens, lexed.tokens);
+    assert_eq!(parsed.comments, lexed.comments);
+}
+
+#[test]
 fn type_closers_and_shift_assignments_keep_distinct_token_spans() {
     let source = "fn fill(){let a:Option<u8>=None;let b:Option<Option<u8>>=Some(a);b>>=2;let v=x>>n;assert v>=0;}";
     let file = FileId(42);
