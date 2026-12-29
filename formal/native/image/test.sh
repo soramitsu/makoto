@@ -173,18 +173,27 @@ __attribute__((noinline)) void copy_bytes(unsigned char *dst, const unsigned cha
 }
 void (*const makoto_core_entries[])(unsigned char *,const unsigned char *,size_t) = {copy_bytes};
 C
-cc -arch arm64 -dynamiclib -fno-builtin -D_FORTIFY_SOURCE=0 -Wl,-no_fixup_chains -Wl,-no_uuid \
+cc -arch arm64 -dynamiclib -fno-builtin -D_FORTIFY_SOURCE=0 -Wl,-no_fixup_chains -Wl,-no_uuid -Wl,-adhoc_codesign \
     -install_name @rpath/library.dylib loader.c -o reference/library.dylib
 cc -arch arm64 -dynamiclib -fno-builtin -D_FORTIFY_SOURCE=0 -Wl,-no_fixup_chains -Wl,-no_adhoc_codesign \
     -install_name @rpath/norito loader.c -o candidate/library.dylib
 install_name_tool -id @rpath/library.dylib candidate/library.dylib
-codesign --sign - --identifier library.dylib --timestamp=none candidate/library.dylib
+# The two profiles in signature.mkt require 4 KiB linker pages and
+# 16 KiB codesign pages. Specify the latter independently of host defaults.
+codesign --sign - --identifier library.dylib --pagesize 16384 --timestamp=none candidate/library.dylib
 ref=$(shasum -a 256 reference/library.dylib | cut -f1 -d' ')
 printf '{"image_sha256":"%s"}\n' "$ref" >reference.json
 h=$(shasum -a 256 reference.json | cut -f1 -d' ')
 a=reference/library.dylib
 b=candidate/library.dylib
-"$check" compare "$a" "$b" > comparison.json
+if ! "$check" compare "$a" "$b" > comparison.json; then
+    for image in "$a" "$b"; do
+        codesign --display --verbose=4 "$image" >&2
+        otool -l "$image" > "$image.commands"
+    done
+    diff -u "$a.commands" "$b.commands" >&2 || :
+    exit 1
+fi
 "$check" loader "$a" "$b" reference.json "$h" > loader.json
 jq -e --arg ref "$ref" --arg candidate "$(shasum -a 256 "$b" | cut -f1 -d' ')" \
     --arg receipt "$h" --slurpfile comparison comparison.json '
