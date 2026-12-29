@@ -3194,6 +3194,12 @@ arm. [The history check](HostHeapAliasContract.lean) binds each
 published clone record to the source and destination slots. The
 alias route requires all handles to be released before returning.
 
+[Direct calls](host_heap_handoff.py) let the suspended caller
+retain aliases. A recipient can clone, move and release the
+transferred handle. [The entry proof](HostHeapHandoffEntry.lean)
+tracks both allocation answers and conserves the owner inventory
+through each return. The probe includes three transfers in a row.
+
 [The nested package check](HostHeapAcrossPackage.lean) applies the
 computed bounds independently to every body. It uses the same decoded
 program to prove the package goals and contracts at any allocation

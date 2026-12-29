@@ -19851,6 +19851,8 @@ python3 -B "$audit/host_heap_shared.py" --jobs 3 --work /tmp/s1-heap-shared \
   --compiler "$PWD/target/release/makotoc" --proof /tmp/s1-heap-bounds
 python3 -B "$audit/host_heap_alias.py" --jobs 3 --work /tmp/s1-heap-alias \
   --compiler "$PWD/target/release/makotoc" --proof /tmp/s1-heap-shared
+python3 -B "$audit/host_heap_handoff.py" --jobs 3 --work /tmp/s1-heap-handoff \
+  --compiler "$PWD/target/release/makotoc" --proof /tmp/s1-heap-alias
 ```
 
 [Entry safety](../formal/lean/audit/S1/HostEntrySafety.lean) covers
@@ -19882,9 +19884,19 @@ checks each clone against its declaration, the live source and the
 same cell. The last release retires the payload. On denial the
 empty arm creates no aliases. The [fixture](../formal/lean/audit/S1/HostHeapAlias.mkt)
 includes a clone of a clone, two drop orders, 900 budget checks and
-35 rejected edits. These are private single-cell scopes. A shared
-reference passed to a different activation or task needs a further
-ownership proof.
+35 rejected edits. These are private single-cell scopes.
+
+[Direct transfers](../formal/lean/audit/S1/HostHeapHandoffEntry.lean)
+pass one live handle to a checked recipient while the caller may
+retain other aliases. [The call proof](../formal/lean/audit/S1/HostHeapHandoffInvoke.lean)
+uses the saved caller and actual return. At sufficient depth, fuel and
+ticks, both allocation answers return unit, conserve owners at every
+history cut and leave no live cell. The
+[compiled fixture](../formal/lean/audit/S1/HostHeapHandoff.mkt)
+generated no source obligations. Its independent execution audit
+checked 192 declarations, three callers, five call sites, 600 budget
+cases and 57 refusals. This covers selected callers. The recipient
+requires a live handle from its caller.
 
 #### Completing a scheduled pair of source calls
 
