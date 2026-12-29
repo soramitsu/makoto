@@ -15189,6 +15189,37 @@ for the actual Rust calls and extend the argument to recursive structs.
 bash formal/lean/audit/S1/frame_replay.sh --archive "$p/frames"
 ```
 
+### S1 scalar releases and host arithmetic observations on 2026-12-29
+
+The [scalar host proof](../formal/lean/audit/S1/CORE-VC-ENTRY.md#scalar-releases-with-observed-arithmetic-calls)
+connects accepted signed matrices and direct receipts to total
+correctness for two entry routes. The original entry scans calls and
+copies. The structured entry also emits its own obligations for
+conditionals, arithmetic, ranked loops and calls with preconditions.
+The proof preserves the original Core and Ofuda bytes, evidence order
+and identities. Only the arithmetic replay allowance may increase.
+
+Use Kamotsu, Lean 4.30.0 and `leanchecker`. The replay builds the
+general theorems without an archived package.
+
+```sh
+work=$(mktemp -d)
+KAMOTSU="$PWD/target/release/kamotsu" bash formal/lean/audit/S1/scalar_host.sh \
+  --work "$work/host" --jobs 2
+```
+
+The native replay audited 121 theorem declarations across nine modules.
+Of 228 prerequisites, 68 were rebuilt and 160 reused with matching
+sources. A stale entry proof was refused. Controls cover signed words,
+zero-weight omission, empty and ragged matrices, missing and swapped
+weights, trailing data, unavailable plans, false verdicts and errors.
+
+[S1-05](assurance-ledger.md) remains conditional. Prove that each
+accepted Rust release supplies the checked package fields and direct
+verifier observations. The decoder, canonical writer and generated rows
+must agree on the receipts consumed. The Rust slot histories required
+by S1-07 and coverage outside these scalar routes remain open.
+
 ### S1 interpreter frames and host argument admission on 2026-12-29
 
 The [frame simulation](../formal/lean/audit/S1/FRAME-REPLAY.md#from-the-frame-stack-to-the-arithmetic-checker)
@@ -32913,7 +32944,7 @@ entry. Rust accepted 21, refused seven with E0904 and refused 20 with
 E0907. Four changed trace fields failed at their edited positions.
 The general link from Rust acceptance to this checker remains open.
 
-The call audit checked 5,513 theorem declarations. [The graph probe](../formal/lean/audit/S1/ValidatorBridgeProbe.lean)
+The call audit checked 5,639 theorem declarations. [The graph probe](../formal/lean/audit/S1/ValidatorBridgeProbe.lean)
 covered 202 functions and 162 edges across 15 Windows packages. It
 rejected all 161 edits that introduced a reverse edge between distinct
 functions. [The stack proof](../formal/lean/audit/S1/ValidatorBridgeStack.lean)
@@ -32992,10 +33023,21 @@ byte pairs at 20 ticks, a recursive workspace at 161 ticks and 111
 insufficient budgets. Six invalid scratch sizes were rejected.
 
 [The guarded scan](../formal/lean/audit/S1/DataCallGuardVerify.lean)
-adds a separation fact for the first direct call in the true arm
-of `!=` or the false arm of `==`. [Local computations](../formal/lean/audit/S1/DataCallGuardStep.lean)
-may precede the call if they read without consuming their operands
-and write neither compared slot. The fact ends at the call.
+adds a separation fact in the true arm of `!=` or the false arm
+of `==`. [The chain proof](../formal/lean/audit/S1/DataCallGuardChain.lean)
+covers any number of consecutive calls and local computations
+that preserve both indices. Local computations must read without
+consuming operands. For a call to carry the fact forward, it must
+have no function body and neither index can be moved, lent mutably
+or used for the result. [The preservation proof](../formal/lean/audit/S1/DataCallGuardPreserve.lean)
+checks the actual heap, output and byte input transitions.
+For a successful ordinary call with the same restrictions on writes,
+[the first return proof](../formal/lean/audit/S1/DataCallGuardResume.lean)
+follows the suspended caller through any number of nested steps.
+The two slots are distinct on the first return to the original
+depth. The executable scan still drops the fact at suspension.
+Carrying it through saved continuations and nested control flow
+remains open.
 
 [The constructed swap](../formal/lean/audit/S1/DataCallGuardRunContract.lean)
 checks both bounds before comparing the indices and calls directly
@@ -33009,9 +33051,21 @@ all shorter budgets too for the inequality program.
 [The probe](../formal/lean/audit/S1/DataCallGuardProbe.lean) tested
 seven variants with zero, one, three or five intervening computations.
 It checked 14 swaps, seven equal-index skips, 14 bounds refusals and
-seven step limits. It rejected ten edits, including repeated sites,
-moves and writes to either index. The scan added no separation facts
-for the 15 released Windows packages.
+seven step limits. It rejected ten edits, including unguarded uses
+of the same site, moves and writes to either index.
+
+[The decoded series](../formal/lean/audit/S1/DataCallGuardSeries.lean)
+interleaves three swaps with Boolean output and byte input. The
+probe exercised both comparison forms over two, three and eight
+rounds. It checked 26 separation rows, 18 runs and 26 step limits.
+Two guarded swaps sharing one site also passed. Fourteen changes
+blocked a stale fact at the next swap, including a call to an
+ordinary function. Eight more runs put one, two, four or eight
+nested calls between the swaps. Each returned to the second swap,
+hit the exact cutoff with one depth level missing and stopped at
+the resumed site with two steps missing. The scan refused all eight
+unproved rows. It added no separation facts for the 15 released
+Windows packages.
 
 [The parameterized program](../formal/lean/audit/S1/DataCallGenericRun.lean)
 accepts any byte slice of length below 2^64 and any distinct pair of
@@ -34177,7 +34231,7 @@ sh "$audit/host_call_audit.sh" echo-worker-clock --jobs 3 --work /tmp/s1-echo-cl
   --claims /tmp/s1-complete-claims --reviewed "$REVIEWED"
 ```
 
-The audit checked 1,195 declarations, 222 named conclusions and seven
+The audit checked 1,332 declarations, 235 named conclusions and seven
 probes on the original schema. On the reviewed
 64-tick allowance, [the lower bound](../formal/lean/audit/S1/HostCellMinimumProgram.lean)
 covers every admitted positive first receive containing a newline.
@@ -34281,6 +34335,20 @@ under the reviewed parent request for every allocation oracle. The
 probe checked fuel 0, 1, 16, 31, 32, 33, 644 and 645 under all four
 allocation combinations, with 16 limits and 16 handoffs. Fuel counts
 evaluator steps. The program clock reads 28 at the handoff.
+
+[The transcript rule](../formal/lean/audit/S1/HostCellEntryCapture.lean)
+covers any decoded entry that reaches an ordinary return or its first
+constructor before allocation. It checks each actual host request and
+reply. A successful recording admits every remaining host tape. Changing
+unobserved replies, the initial allocation cursor or the oracle preserves
+the result and clock. [Echo](../formal/lean/audit/S1/HostCellEntryListener.lean)
+uses two failed environment reads and an admitted listen result.
+The probe checked errors −4095, −2 and −1 and descriptors 1, 123 and
+9223372036854775807. It recorded 24 short limits, 12 status 1 returns
+after 29 steps and 12 handoffs after 32. It rejected changed replies
+and three fallback substitutions. This covers accepted transcripts
+at the reviewed budget. It leaves other environment inputs and the
+subsequent service loop open.
 
 #### Erased assertions and lemma calls
 

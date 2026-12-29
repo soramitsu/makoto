@@ -1,10 +1,10 @@
 import DataCallGuardBytes
 
-/-! Recognize a comparison and branch with a guarded direct call.
-    Skip only local computations proved to preserve both indices. Every
-    mismatch falls back to ordinary traversal. Each result records its
-    residual blocks in source order. For Eq the ordinary true arm
-    must be scanned before the guarded call in the false arm. -/
+/-! Collect consecutive guarded calls in source order, skipping only
+    local computations proved to preserve the compared indices. A call
+    that may change an index still sees the incoming fact, but its tail
+    goes through the ordinary scanner. For Eq the unguarded true arm
+    precedes all guarded calls in the false arm. -/
 namespace Makoto.S1.Raw.Full.Calls.Separation.Local.Pre.StoreView.Guard
 open Schema Goal
 set_option autoImplicit false
@@ -19,31 +19,42 @@ theorem word {p : Program} {fid i : Nat} {f : Func} (ok : isWord p fid i = true)
   simpa only [isWord,here,Option.any_some,Option.any_eq_true,decide_eq_true_eq,Word] using ok
 
 structure Plan (p : Program) (fid : Nat) (src : Block) where
-  first : Stmt
+  selected : List Stmt
   extra : List Term
   before : List Block
   pending : List Block
-  sound : ∀ sites, (∀ block ∈ before, Code p sites fid .plain block) → Covers p sites fid extra first →
+  sound : ∀ sites, (∀ block ∈ before, Code p sites fid .plain block) →
+    (∀ x ∈ selected, Covers p sites fid extra x) →
     (∀ block ∈ pending, Code p sites fid .plain block) → Code p sites fid .plain src
 
 def ordinary (p : Program) (fid : Nat) (x : Stmt) (tail : Block) : Plan p fid (x::tail) :=
-  ⟨x,[],[],children x.kind ++ [tail],fun _ _ first rest => .ordinary first
+  ⟨[x],[],[],children x.kind ++ [tail],fun _ _ first rest => .ordinary (first x (.head _))
     (fun _ mem => rest _ (List.mem_append_left _ mem)) (rest _ (List.mem_append_right _ (.head _)))⟩
 
 structure Guarded (p : Program) (fid i j : Nat) (arm : Block) where
-  call : Stmt
+  calls : List Stmt
   rest : Block
   sound : ∀ sites, (∀ f, p.fns[fid]? = some f → Word f i ∧ Word f j) →
-    Covers p sites fid [claim i j] call → Code p sites fid .plain rest →
+    (∀ x ∈ calls, Covers p sites fid [claim i j] x) → Code p sites fid .plain rest →
     Code p sites fid (.unequal i j) arm
 
 def leading (p : Program) (fid i j : Nat) : (arm : Block) → Option (Guarded p fid i j arm)
   | ⟨.Call dst (.Fn k) xs gs,v,r⟩::tail =>
-    some ⟨⟨.Call dst (.Fn k) xs gs,v,r⟩,tail,fun _ words first rest => .guarded words first rest⟩
+    let x : Stmt := ⟨.Call dst (.Fn k) xs gs,v,r⟩
+    let last : Guarded p fid i j (x::tail) :=
+      ⟨[x],tail,fun _ words hit rest => .guarded words (hit x (.head _)) rest⟩
+    if ok : keeps p i j dst k xs = true then
+      match leading p fid i j tail with
+      | none => some last
+      | some head =>
+        some ⟨x :: head.calls,head.rest,fun sites words hit rest =>
+          .carry ok words (hit x (.head _)) (head.sound sites words
+            (fun y mem => hit y (List.mem_cons_of_mem x mem)) rest)⟩
+    else some last
   | ⟨.Let h value,_,_⟩::tail =>
     if ok : i ≠ h ∧ j ≠ h ∧ unchanged value = true then
       (leading p fid i j tail).map fun head =>
-        ⟨head.call,head.rest,fun sites words first rest =>
+        ⟨head.calls,head.rest,fun sites words first rest =>
           .keep ok.1 ok.2.1 ok.2.2 (head.sound sites words first rest)⟩
     else none
   | _ => none
@@ -55,7 +66,7 @@ def select (p : Program) (fid : Nat) : (x : Stmt) → (tail : Block) → Plan p 
       match leading p fid i j yes with
       | none => ordinary p fid _ _
       | some first =>
-        ⟨first.call,[claim i j],[],[first.rest,no,rest],by
+        ⟨first.calls,[claim i j],[],[first.rest,no,rest],by
           intro sites _ covered below
           obtain ⟨rfl,left,right,a,b⟩ := ok
           simp only [List.forall_mem_cons] at below
@@ -69,7 +80,7 @@ def select (p : Program) (fid : Nat) : (x : Stmt) → (tail : Block) → Plan p 
       match leading p fid i j no with
       | none => ordinary p fid _ _
       | some first =>
-        ⟨first.call,[claim i j],[yes],[first.rest,rest],by
+        ⟨first.calls,[claim i j],[yes],[first.rest,rest],by
           intro sites prior covered below
           obtain ⟨rfl,left,right,a,b⟩ := ok
           simp only [List.forall_mem_cons] at prior below

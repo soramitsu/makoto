@@ -19,7 +19,7 @@ open Exchange (byte span wordTy dst swap)
 inductive Variant where
   | correct | reversed | duplicate | equal | interrupted
   | negated | negatedDuplicate | negatedInterrupted
-  | chain | negatedChain | mixed | repeated | casted
+  | chain | negatedChain | mixed | repeated | revoked | casted
   | changedLeft | changedRight | moved | movedRight
   deriving DecidableEq
 
@@ -44,6 +44,7 @@ def body (mode : Variant) : Block :=
     | .chain => (.Ne,delayed (.Let 6 (.Use (.Copy 5))),[])
     | .negatedChain => (.Eq,[],delayed (.Let 6 (.Use (.Const (.Bool false)))))
     | .repeated => (.Ne,[intervening,call,call],[])
+    | .revoked => (.Ne,[call,⟨.Let 2 (.Cast (.Copy 3) .Usize false),7,span⟩,call],[])
     | .mixed => (.Ne,[intervening,⟨.Let 6 (.Unary .Not (.Copy 5)),7,span⟩,
         ⟨.Let 6 (.Load ⟨5,[]⟩),8,span⟩,⟨.Let 1 (.Len dst),9,span⟩,
         ⟨.Let 5 (.Binary .Ne (.Copy 3) (.Copy 4)),10,span⟩,call],[])
@@ -86,7 +87,8 @@ def decisions (mode : Variant) (depth : Nat) : Option (List Bool) := do
 theorem rows (mode : Variant) :
     decisions mode 8 = some (match mode with
       | .correct | .negated | .interrupted | .negatedInterrupted | .chain | .negatedChain | .mixed => [true]
-      | .duplicate | .repeated => [true,false]
+      | .repeated => [true,true]
+      | .duplicate | .revoked => [true,false]
       | .negatedDuplicate => [false,true]
       | _ => [false]) := by
   cases mode <;> evaluate
@@ -95,7 +97,7 @@ theorem short : goals (program .correct) 3 = none := by evaluate
 
 theorem controls (mode : Variant) :
     verify (program mode) 8 = (match mode with
-      | .correct | .negated | .interrupted | .negatedInterrupted | .chain | .negatedChain | .mixed => true
+      | .correct | .negated | .interrupted | .negatedInterrupted | .chain | .negatedChain | .mixed | .repeated => true
       | _ => false) := by
   cases mode <;> evaluate
 

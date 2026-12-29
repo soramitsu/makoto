@@ -66,6 +66,10 @@ theorem paid (all : All p sites) (code : Code p sites c.live.fid u (x::machine.r
     obtain ⟨advice,same⟩ := preserved active left right stable ok
     rw [advice]
     exact ⟨⟨⟨_,later,same⟩,tail⟩,saved⟩
+  | carry stable _ _ later =>
+    obtain ⟨proceed,same⟩ := carried active stable ok
+    simp only [plan,proceed]
+    exact ⟨⟨⟨_,later,same⟩,tail⟩,saved⟩
   | guarded _ _ later =>
     exact acting (cons.mpr ⟨later,tail⟩) saved (invoking all)
   | letCompare left right later =>

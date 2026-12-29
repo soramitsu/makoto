@@ -1,11 +1,10 @@
-import DataCallGuardCompare
+import DataCallGuardPreserve
 
 /-! A static derivation of the admissible instruction sequences.
     Plain entries carry no path fact. Only the unequal arm immediately
-    after a recognized test gains one extra fact. A local computation
-    with read-only operands can carry it up to the first call if it
-    writes neither compared slot.
-    Subsequent instructions and all suspended continuations are plain. -/
+    after a recognized test gains one extra fact. Read-only local
+    computations and immediate calls can carry it forward when they
+    preserve both indices. All suspended continuations are plain. -/
 namespace Makoto.S1.Raw.Full.Calls.Separation.Local.Pre.StoreView.Guard
 open Schema Goal
 set_option autoImplicit false
@@ -70,6 +69,13 @@ inductive Code (p : Program) (sites : List Site) (fid : Nat) : Stage → Block �
       (words : ∀ f, p.fns[fid]? = some f → Word f i ∧ Word f j)
       (covered : Covers p sites fid [claim i j] ⟨.Call dst (.Fn k) xs ghosts,site,span⟩)
       (later : Code p sites fid .plain rest) :
+      Code p sites fid (.unequal i j) (⟨.Call dst (.Fn k) xs ghosts,site,span⟩ :: rest)
+  | carry {i j k site : Nat} {span : Span} {rest : Block} {xs : List Arg}
+      {dst : Option Nat} {ghosts : List Spec}
+      (stable : keeps p i j dst k xs = true)
+      (words : ∀ f, p.fns[fid]? = some f → Word f i ∧ Word f j)
+      (covered : Covers p sites fid [claim i j] ⟨.Call dst (.Fn k) xs ghosts,site,span⟩)
+      (later : Code p sites fid (.unequal i j) rest) :
       Code p sites fid (.unequal i j) (⟨.Call dst (.Fn k) xs ghosts,site,span⟩ :: rest)
 
 variable {p : Program} {sites : List Site} {fid : Nat} {u : Stage} {s : Store}

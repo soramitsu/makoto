@@ -25,7 +25,7 @@ def walk (p : Program) (fid : Nat) : Nat → Block → Option (List Site)
   | depth+1,x::xs =>
     let step := select p fid x xs
     concat (each (walk p fid depth) step.before)
-      (concat (emit p fid step.extra step.first) (each (walk p fid depth) step.pending))
+      (concat (each (emit p fid step.extra) step.selected) (each (walk p fid depth) step.pending))
 
 def scan (p : Program) (depth : Nat) : Option (List Site) :=
   each (fun g => walk p g.2 depth (g.1.body.getD [])) p.fns.zipIdx
@@ -80,7 +80,9 @@ theorem walked (decl : declarations p) (ran : walk p fid n body = some out) :
         fun _ _ more => every (spec := fun code sites => Code p sites fid .plain code)
           (fun _ _ did => ih did) more
       exact merge (sub step.before)
-        (fun _ more => merge (fun _ made => yielded decl made)
+        (fun _ more => merge
+          (fun _ made => every (spec := fun x sites => Covers p sites fid step.extra x)
+            (fun _ _ done => yielded decl done) made)
           (sub step.pending) (fun _ first below => And.intro first below) more)
         (fun sites prior pair => step.sound sites prior pair.1 pair.2) ran
 

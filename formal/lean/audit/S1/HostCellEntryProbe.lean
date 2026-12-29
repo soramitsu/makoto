@@ -1,4 +1,4 @@
-import HostCellEntryExact
+import HostCellEntryListener
 
 open Makoto.S1 Raw Full HostLive StaticFlow CellStep Constructor
 open HostReserve.VC.Package.Echo.Parent (grant inputsAt)
@@ -56,6 +56,47 @@ private def staged (p : Schema.Program) (o : Heap.Oracle) : IO Unit := do
       table := next
   bad "missing limit"
 
+open Entry.Transcript
+open HostReserve.VC.Package.Echo.Parent (emptyObs)
+
+private def changed (fd : Int) : Machine.Tape emptyObs := fun n site =>
+  if (n < 2 ∧ site.call.op = .envGet) ∨ (n = 2 ∧ site.call.op = .listen) then
+    inputsAt fd n site
+  else inputsAt 77 3 site
+
+private def listeners (p : Schema.Program) : IO Unit := do
+  for fd in [-4095,-2,-1,1,123,9223372036854775807] do
+    let a := trial fd
+    let some x := capture p a | bad "missing transcript"
+    unless approved fd x do bad "unreviewed response"
+    if approved (fd+1) x then bad "changed descriptor"
+    let [_,_,(site,_)] := x.log | bad "host calls"
+    for o in [grant,fun _ => false] do
+      for i in [0,17] do
+        let fuel := turns fd + (if i == 0 then 0 else 7)
+        let short := adjust a (changed fd) o i (turns fd - 1)
+        let .rejected .limit .. := HostReserve.enter p short | bad "early return"
+        if (Entry.enter p short).isSome then bad "early transfer"
+        let u := adjust a (changed fd) o i fuel
+        let mut final := x.memory
+        if fd < 0 then
+          if (Entry.enter p u).isSome then bad "failed listener transferred"
+          let .success out := HostReserve.enter p u | bad "missing return"
+          unless out.value == number 1 .U8 && out.state.ticks == 27 do bad "return"
+          final := out.memory
+        else
+          let some q := Entry.enter p u | bad "missing transfer"
+          let .rejected .invalid 12 29 := HostReserve.enter p u | bad "ordinary stop"
+          unless q.ctrl.ticks == 28 do bad "transfer"
+          final := q.data
+        unless final.next == i && final.stock.length == fuel &&
+            final.host.world.history.length == 3 && (final.host.tape 0 site).val.status == 77 do
+          bad "changed unused input"
+  for fd in [-4096,0,9223372036854775808] do
+    let some x := capture p (trial fd) | bad "missing fallback"
+    if approved fd x then bad "accepted fallback"
+  IO.println "Listener replay checked 6 transcripts, 24 short limits, 12 returns and 12 handoffs."
+
 def main (args : List String) : IO Unit := do
   let [file] := args | bad "expected reviewed Echo Core"
   let bs := (← IO.FS.readBinFile file).data.toList
@@ -83,3 +124,4 @@ def main (args : List String) : IO Unit := do
     staged p (fun i => if i == 0 then k % 2 == 1 else decide (k ≥ 2))
   IO.println "Staged entry checked 4 schedules, including 3 clean exits and 1 resource limit."
   IO.println "Constructor fuel checked 16 short limits and 16 handoffs at or beyond 32."
+  listeners p

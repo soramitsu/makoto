@@ -27,7 +27,7 @@ theorem facts (inv : Inv Mixed.rule p M c s) (align : Origin.Aligned c s)
     refine ⟨a,mem,caller,site,callee,args,?_⟩
     rw [eq,List.append_nil]
     exact knownFacts model xs
-  | guarded words covered _ =>
+  | guarded words covered _ | carry _ words covered _ =>
     obtain ⟨a,mem,caller,site,callee,args,eq⟩ := covered _ _ _ _ _ _ kind here target need
     obtain ⟨left,right⟩ := words _ here
     refine ⟨a,mem,caller,site,callee,args,?_⟩
