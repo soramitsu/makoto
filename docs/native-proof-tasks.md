@@ -15233,10 +15233,29 @@ requests matched the Rust adapter on answer and count, 15,705 statements
 in all. The comparison rejected a changed tick count. Changed Prelude,
 Core, Ofuda or witness bytes and a missing receipt failed the replay.
 
-[S1-05](assurance-ledger.md) remains conditional. Prove that each
-accepted Rust release supplies the checked package fields and direct
-verifier observations. The decoder, canonical writer and generated rows
-must agree on the receipts consumed. The Rust slot histories required
+The [verifier input audit](../formal/lean/audit/S1/FRAME-REPLAY.md#comparing-inputs-from-the-rust-verifier)
+now runs the ordinary Rust replay on each original direct receipt.
+It checks observed weights against the actual evidence bytes, then
+compares each callback argument after zero-weight omission. The
+[uniqueness theorem](../formal/lean/audit/S1/FrameReceiptUnique.lean)
+covers the grouped trace and the callback order. The check needs no
+agreement assumption on the Rust decoder or internal matrices.
+
+With the loop package and checked scalar tree from the reproduction
+instructions, run the verifier input audit from the repository root.
+
+```sh
+bash "$s1/frame_receipts.sh" --work "$work/inputs" --checked "$work/compared/lean" \
+  --release entry "$work/loop" "$s1/entry_loop/core.json" "$release/arith.ofuda"
+```
+
+Lean checked 58 declarations in four modules over 256 prerequisites.
+Both routes matched six released Rust traces and eleven calls. Ten
+changed traces failed.
+
+[S1-05](assurance-ledger.md) remains conditional. Prove that every
+accepted Rust release in these fragments satisfies the checked package
+fields and input comparison. The Rust slot histories required
 by S1-07 and coverage outside these scalar routes remain open.
 
 ### S1 interpreter frames and host argument admission on 2026-12-29
@@ -33003,7 +33022,7 @@ entry. Rust accepted 21, refused seven with E0904 and refused 20 with
 E0907. Four changed trace fields failed at their edited positions.
 The general link from Rust acceptance to this checker remains open.
 
-The call audit checked 5,768 theorem declarations. [The graph probe](../formal/lean/audit/S1/ValidatorBridgeProbe.lean)
+The call audit checked 5,787 theorem declarations. [The graph probe](../formal/lean/audit/S1/ValidatorBridgeProbe.lean)
 covered 202 functions and 162 edges across 15 Windows packages. It
 rejected all 161 edits that introduced a reverse edge between distinct
 functions. [The stack proof](../formal/lean/audit/S1/ValidatorBridgeStack.lean)
@@ -33111,8 +33130,16 @@ tests restore the continuation. The proof is independent of the
 number of iterations. [The transfer proof](../formal/lean/audit/S1/DataCallGuardControl.lean)
 covers assignments outside the two slots, all preserving switch
 arms and bindings, breaks and continues at arbitrary depth and
-returns to a saved caller. Reestablishing separation after an index
-changes and combining facts for multiple pairs remain open.
+returns to a saved caller.
+
+[The pair rules](../formal/lean/audit/S1/DataCallGuardFacts.lean)
+drop every inequality involving a possible write. A new comparison
+can establish separation in the updated store. A [checked history](../formal/lean/audit/S1/DataCallGuardHistory.lean)
+supplies all surviving word inequalities to the ordinary row generator
+at a reached call. The probe checked 48 renewed swap rows, including
+24 with a changed index, and refused 72 stale fact sets and 24 equal
+pairs. This is a local rule. The static scanner still tracks one pair
+and needs to derive these histories across branches and loop joins.
 
 [The constructed swap](../formal/lean/audit/S1/DataCallGuardRunContract.lean)
 checks both bounds before comparing the indices and calls directly
@@ -34380,7 +34407,7 @@ sh "$audit/host_call_audit.sh" echo-worker-clock --jobs 3 --work /tmp/s1-echo-cl
   --claims /tmp/s1-complete-claims --reviewed "$REVIEWED"
 ```
 
-The audit checked 1,795 declarations, 332 named conclusions and seven
+The audit checked 1,804 declarations, 338 named conclusions and seven
 probes on the original schema. On the reviewed
 64-tick allowance, [the lower bound](../formal/lean/audit/S1/HostCellMinimumProgram.lean)
 covers every admitted positive first receive containing a newline.
@@ -34412,9 +34439,14 @@ starts from the decoded program in either granted launch order.
 It follows the worker's handles through nested calls, lock callbacks
 and counter writeback. Every accepted sequence either preserves the
 original pair with empty ordinary slots or finishes the worker with
-a completely cleared auxiliary frame. The proof assumes consecutive
-worker selections after choosing the tape and capacity. General
-scheduling, wake delivery and reclamation still need a joint proof.
+a completely cleared auxiliary frame.
+[The registry proof](../formal/lean/audit/S1/HostCellRelayOwners.lean)
+counts both tasks at every prefix. Each handle has two references
+until the worker releases the counter and then the mutex. One reference
+to each remains with the parent. The probe checked 26 prefixes and
+detected 18 edited task tables. The proof assumes consecutive worker
+selections after choosing the tape and capacity. General scheduling,
+wake delivery and reclamation still need a joint proof.
 
 [The first-read proof](../formal/lean/audit/S1/HostCellPrefixProgram.lean)
 covers every admitted positive reply, including a full buffer with
@@ -34700,7 +34732,25 @@ rejected 149 false claims, 137 missing contexts and a change to each
 of the five callees. All five modified programs still passed the caller
 checks and returned `false` on a legal input.
 
-The audit checked 1,813 theorem declarations. The production printer and
+[The public entry proofs](../formal/lean/audit/S1/DataErasedVarintPublicVerify.lean)
+apply to any byte slice shorter than `2^64`. With sufficient resources,
+`put_varint` writes a minimal encoding of any `u64` at any offset with
+room for it, preserves the surrounding bytes and returns the next
+offset. With the cursor and read limit in bounds, `read_varint` succeeds
+exactly when the source predicate holds for the requested mode. It
+leaves the cursor unchanged on error.
+[The composition theorem](../formal/lean/audit/S1/DataErasedVarintPublicRoundtrip.lean)
+feeds the actual bytes from the first call to the second. Either mode
+recovers the payload and the returned offset, even if the read limit
+includes trailing bytes.
+
+[The public entry probe](../formal/lean/audit/S1/DataErasedVarintPublicProbe.lean)
+checked 36 exact writes, 72 matching reads, three permissive reads of
+non-minimal values, 13 errors with an unchanged cursor and 372 resource
+limits. It rejected eight contract edits and two changes to the result
+layout.
+
+The audit checked 1,932 theorem declarations. The production printer and
 the Lean generator agreed on 392 ordered body questions, including
 297 for prost, 40 for Echo, 11 for `amount::digit_count`
 and 44 across the five fixtures. The probes checked seven further

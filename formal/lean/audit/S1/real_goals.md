@@ -1756,6 +1756,17 @@ control stack. An early return restores the saved caller's own
 obligation. A switch must preserve both indices in every arm and
 in its pattern bindings. An assignment must leave both slots alone.
 
+[Pair histories](DataCallGuardHistory.lean) give a separate local
+rule for multiple comparisons. Any potential write drops every
+affected inequality, including argument moves and mutable loans.
+On the first ordinary return, unaffected pairs survive. A fresh
+comparison uses the written values. Only pairs of declared usize
+slots contribute hypotheses. For a reached call, passing the
+generated questions supplies its checked site and description.
+[The controls](DataCallGuardRefresh.lean) use the swap row generator.
+The static traversal still needs to construct histories along every
+reachable path.
+
 [The series proof](DataCallGuardSeries.lean) checks a decoded caller
 that interleaves three swaps with Boolean output and byte input.
 [The probe](DataCallGuardProbe.lean) checks both comparison forms
@@ -3165,10 +3176,18 @@ program and reaches the same worker in either granted launch order.
 After choosing a host tape and capacity, each successful sequence of
 worker turns keeps the two original handles apart from ordinary
 values. On completion the worker returns unit and its entire auxiliary
-frame is empty after release. This result concerns the worker's frame.
-A global registry count still needs a proof across interleaved turns.
-[The probe](HostCellContinuousRoundsProbe.lean) checks both orders,
-including invalid ordinary values and wrong handles in either slot.
+frame is empty after release.
+
+[The registry proof](HostCellRelayOwners.lean) assigns distinct names
+to the mutex and counter and counts their references across the whole
+task table. Each appears twice while both tasks hold a pair. After
+the worker releases the counter and then the mutex, only the parent's
+pair remains. Every split of an accepted replay gives the reference
+counts at that prefix and the net registry change for the rest of the
+replay. This assumes consecutive worker selections. [The probe](HostCellContinuousRoundsProbe.lean)
+checks every prefix of six runs. It also checks wrong handles and
+invalid ordinary values in either worker slot, and detects missing,
+substituted and stale references after completion.
 
 [External wrapper accounting](HostCellAliases.lean) uses distinct names
 for the mutex and counter, with their payloads kept in the scheduler.
@@ -3499,6 +3518,16 @@ multiplier that makes the runtime return `false`.
 [The callee controls](DataErasedVarintCompleteProbe.lean) change each
 of the five callees separately. Every change passes the caller checks,
 fails the callee proof and makes the round trip return `false`.
+
+[The public entry theorems](DataErasedVarintPublicVerify.lean) derive
+the reader and writer preconditions for arbitrary byte slices shorter
+than 2^64, given an in-bounds cursor and limit or sufficient room to
+write. [The return proofs](DataErasedVarintPublicBytes.lean) recover
+the result variant, payload and cursor, including an unchanged cursor
+on a failed read. [The composition](DataErasedVarintPublicRoundtrip.lean)
+shows that either mode recovers every written `u64` at an arbitrary
+offset with arbitrary surrounding bytes. [The probe](DataErasedVarintPublicProbe.lean)
+also checks truncated, overflowing and non-minimal inputs.
 General proof-local bindings, arbitrary inner proof steps and
 specification functions also remain open.
 

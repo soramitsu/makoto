@@ -1,5 +1,5 @@
 import HostCellContinuousPlay
-import HostCellRelayRounds
+import HostCellRelayOwners
 
 open Makoto.S1 Raw Full Goal HostLive StaticFlow CellStep Mutex Accept
 open HostReserve.VC.Package.Echo.Parent (emptyObs root)
@@ -50,6 +50,25 @@ private def rights (w : Mutex.Start) : IO Unit := do
       unless (store w).locals[i]? == some Raw.Full.empty do failTest "occupied worker slot"
     else if (w.aux i).isSome then failTest "unexpected handle"
 
+private def owners (r : Mutex.Table) (mu atom : Nat) : Bool :=
+  let names := Accept.Owners.view (fun i => 10+i)
+  let total := Accept.Owners.view (fun _ => 11)
+  names.count r.tasks 11 == mu && names.count r.tasks 12 == atom &&
+    total.count r.tasks 11 == mu + atom
+
+private def retained (table : Mutex.Table) : IO Unit := do
+  rights (← thread table)
+  unless owners table 2 2 do failTest "shared roots changed"
+
+private def completed (table : Mutex.Table) (w : Mutex.Start) : IO Unit := do
+  let some (.live 10 z) := table.tasks.read 1 | failTest "lost parent"
+  unless owners table 1 1 do failTest "worker aliases after exit"
+  let lost := table.resume 1 10 {z with aux := setSlot z.aux 12 none}
+  let wrong := table.resume 1 10 {z with aux := setSlot z.aux 17 (z.aux 12)}
+  let stale := table.resume 2 14 w
+  for (edit,mu,atom) in [(lost,0,1),(wrong,2,0),(stale,2,2)] do
+    unless owners edit mu atom && !owners edit 1 1 do failTest "missed ownership change"
+
 private def trial (p : Schema.Program) (table : Mutex.Table)
     (tape : HostLive.Machine.Tape emptyObs) (locks received sent : Nat) (old : Int)
     (expected : Nat) : IO Unit := do
@@ -57,15 +76,20 @@ private def trial (p : Schema.Program) (table : Mutex.Table)
   let b : Raw.Budget := ⟨700,4⟩
   let a := (table.resume 2 14 (beginWorker b w tape)).replaceCell 2
     (some ⟨.atomic,3,EchoCounter.word old⟩)
-  rights w
+  let mut prior := a
+  for _ in [1:locks] do
+    retained prior
+    let some next := Rounds.next p b prior | failTest "lock prefix"
+    prior := next
+  if locks > 0 then retained prior
   let some ready := Rounds.trace p b locks a | failTest "receive"
-  rights (← thread ready)
+  retained ready
   unless Tasks.Selection.readCell ready 1 .mutex 2 == some (EchoLock.stats received sent) &&
       Tasks.Selection.readCell ready 2 .atomic 3 == some (EchoCounter.word old) do
     failTest s!"recorded {received}/{sent}"
   let some counted := Rounds.next p b ready | failTest "counter"
   let q ← thread counted
-  rights q
+  retained counted
   let some f := p.fns[7]? | failTest "worker function"
   let some cleared := WorkerTurn.release f q.aux | failTest "release"
   unless (List.range 48).all fun i => (cleared i).isNone do failTest "residual handle"
@@ -83,6 +107,7 @@ private def trial (p : Schema.Program) (table : Mutex.Table)
   unless z.ticks == expected do failTest "total time"
   let some result := Rounds.next p b counted | failTest "worker exit"
   let some (.done 14 v) := result.tasks.read 2 | failTest "missing completion"
+  completed result q
   unless v == Raw.Full.unit && (Rounds.next p b result).isNone do failTest "second exit"
   for cell in [none,some ⟨.mutex,3,EchoCounter.word 0⟩,some ⟨.atomic,3,EchoCounter.word (-1)⟩] do
     if (Rounds.next p b (ready.replaceCell 2 cell)).isSome then failTest "invalid atomic"
@@ -107,3 +132,4 @@ def main (args : List String) : IO Unit := do
   IO.println "Echo rounds completed at ticks 27, 106 and 300 in both orders."
   IO.println "Echo rounds checked split input, wraparound and 36 refused continuations."
   IO.println "Echo worker rights: 6 complete releases, 12 occupied slots and 12 wrong handles refused."
+  IO.println "Echo worker ownership matched 26 prefixes and detected 18 edited task tables."

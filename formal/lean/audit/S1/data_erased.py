@@ -15,7 +15,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[3]
-PROOF = "DataErasedVarintComplete"
+PROOF = "DataErasedVarintPublicRoundtrip"
 PARENTS = ("DataBytes", "DataGoalReturn", "DataCallPlaces", "DataGoalMeaning")
 TARGETS = (
     "joined",
@@ -227,6 +227,29 @@ TARGETS = (
     "Varint.verified",
     "Varint.closure",
     "Varint.member",
+    "Varint.Public.matched",
+    "Varint.Public.paramsOf",
+    "Varint.Public.written",
+    "Varint.Public.readBack",
+    "Varint.Public.bufferFits",
+    "Varint.Public.bufferCleared",
+    "Varint.Public.offset",
+    "Varint.Public.putReady",
+    "Varint.Public.readReady",
+    "Varint.Public.survives",
+    "Varint.Public.valueType",
+    "Varint.Public.restored",
+    "Varint.Public.byteList",
+    "Varint.Public.bytesOf",
+    "Varint.Public.result",
+    "Varint.Public.imageBuffer",
+    "Varint.Public.bytesWritten",
+    "Varint.Public.bytesRead",
+    "Varint.Public.checked",
+    "Varint.Public.putVarint",
+    "Varint.Public.readVarint",
+    "Varint.Public.readsWritten",
+    "Varint.Public.roundtrip",
 )
 
 MANIFEST = """[package]
@@ -609,6 +632,14 @@ def check(args):
         "and 5 changed callees rejected with 5 changed returns"
     )
     require(callees and callees[-1] == complete, "varint callee results changed")
+    api = (
+        "36 exact writes, 72 matching reads, 3 permissive reads, 13 errors preserving "
+        "the cursor, 372 limits and 10 contract or result edits rejected"
+    )
+    require(
+        execute(tree, "DataErasedVarintPublicProbe.lean", prost) == [api],
+        "varint public results changed",
+    )
     require(
         rows
         + runtime[:-1]
@@ -636,6 +667,7 @@ def check(args):
     print(written)
     print(caller)
     print(complete)
+    print(api)
 
 
 if __name__ == "__main__":

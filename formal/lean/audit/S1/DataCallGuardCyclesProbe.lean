@@ -1,3 +1,4 @@
+import DataCallGuardRefresh
 import DataCallGuardCycles
 
 /-! Run the decoded loop with exactly enough fuel and with one step
@@ -74,6 +75,41 @@ private def refused (positive : Bool) (zone : Guard.Cycles.Zone) : IO Unit := do
           out.memory.live.store.locals[0]? == some (Generic.array [7,8,9]) do failed "skipped write"
     | _ => failed "collision result"
 
+private def refresh : IO Unit := do
+  let p := Guard.Swap.Exec.P
+  let f := Guard.Swap.Exec.F
+  let mut accepted := 0
+  let mut equal := 0
+  let mut changed := 0
+  for positive in [true,false] do
+    for l in [3,4] do
+      for i in [:3] do
+        for j in [:3] do
+          if i == j then continue
+          let state := Guard.Swap.Exec.state [7,8,9] i j empty
+          let initial := Calls.boot f 1 state ⟨20,2⟩
+          for src in [1,2,3] do
+            let other := 3-i-j
+            let value := if src == 3 then Operand.Const (.Int (toString other) .Usize) else .Copy src
+            let action := StmtKind.Let l (.Use value)
+            let .ok written := Calls.perform p initial action | failed "pair write"
+            let known := Guard.Facts.prune (touched action) Guard.Facts.active
+            unless known.contains (1,2) && !Guard.Facts.approved known do failed "stale fact"
+            let .ok cmp := Calls.perform p written.data (Guard.compare 6 3 4 positive)
+              | failed "fresh comparison"
+            let .ok took := Calls.perform p cmp.data (.If (.Copy 6) [] []) | failed "fresh branch"
+            let fresh := Guard.Facts.learn known 3 4 6 positive took.advice.condition
+            let safe := src == 3 || l == src + 2
+            if src == 3 then
+              unless took.data.live.store.locals[l]? == some (Generic.size other) do
+                failed "changed slot"
+              changed := changed + 1
+            unless Guard.Facts.approved fresh == safe && fresh.contains (1,2) do
+              failed "incorrect separation"
+            if safe then accepted := accepted + 1 else equal := equal + 1
+  unless accepted == 48 && equal == 24 && changed == 24 do failed "pair count"
+  IO.println "Refreshed 48 swap rows including 24 changed indices. Refused 72 stale pairs and 24 aliases."
+
 def main : IO Unit := do
   for positive in [true,false] do
     for n in [1,3] do
@@ -82,3 +118,4 @@ def main : IO Unit := do
     for zone in [Guard.Cycles.Zone.header,.body,.yes,.no] do refused positive zone
   IO.println "Guarded loops: 16 programs, 64 ordered rows, 96 runs and 232 exact step limits."
   IO.println "Refused 8 casts and 16 possible writes across headers, bodies and switch arms. Direct runs hit 12 collisions."
+  refresh

@@ -355,6 +355,59 @@ file failed. Removing a receipt also failed. A changed statement count
 failed the comparison. The successful request and response logs are
 under `$work/compared/logs/release`.
 
+### Comparing inputs from the Rust verifier
+
+[frame_receipts.sh](frame_receipts.sh) invokes the existing
+[Rust test hook](../../../../crates/kamotsu/src/native_proof/audit.rs)
+for each released obligation in Ofuda order. The hook regenerates the
+Ukehi goals and requires the ordinary native replay to accept the exact
+evidence file. It records the typed weight vectors and the cell words,
+weight words and column count passed to the interpreter. The reader
+also checks that each observation used the pinned kernel Core.
+
+The [input check](FrameReceiptInput.lean) treats these observations
+as untrusted. It reconstructs each canonical original direct certificate
+from the release identity and observed weights, then compares the bytes
+with the named evidence file. The [width proof](FrameReceiptWidth.lean)
+derives the sizes of both identities from the checked Ofuda and uses
+the wire round trip to recover the decoded certificate. The check
+regenerates the signed rows and compares the actual call arguments
+after skipping zero-weight rows. It needs no equality assumption on
+the external decoder or the internal matrix representation.
+
+[Uniqueness](FrameReceiptUnique.lean) covers every weight, even the
+zeros omitted in transport, and every receipt boundary. It preserves
+the order of calls for any effectful callback, including a callback
+that stops on its first error. The [execution theorem](frame_receipt_execution.lean.inc)
+runs the recorded words through the pinned frame interpreter and
+derives the typed reports and package correctness. Trust in the Rust
+hook as an observation of production behavior remains separate.
+
+After the loop build above, use the checked scalar frame objects and
+the package from that run. The script uses jq for the obligation index.
+The [Lean reader](frame_receipt_reader.lean.inc) reads all numbers from
+the original Rust JSON and checks word bounds before conversion.
+
+```sh
+bash "$s1/frame_receipts.sh" --work "$work/inputs" --checked "$work/compared/lean" \
+  --release entry "$work/loop" "$s1/entry_loop/core.json" "$release/arith.ofuda"
+```
+
+Use a fresh work directory with `structured` for the second route.
+Omit `--checked` to rebuild the scalar frame proofs. By default Cargo
+builds the observer and the independent interpreter adapter offline.
+Pass `--observer PATH` and `--runner PATH` to reuse a matching Kamotsu
+library test binary and `native_kernel_audit` from the same frozen
+source revision. The toolchain identity must match the release.
+
+The replay checked 58 theorem declarations across four modules over
+256 source-matched prerequisites. Both routes matched all six actual
+Rust receipt traces and eleven calls. The independent adapter matched
+their verdicts and all 15,705 statements. Ten altered traces failed,
+including changed weights, identifiers and arguments, extra or missing
+records and swapped receipts. The per-receipt JSON is in
+`$work/inputs/logs/observations`.
+
 ## Reproduction
 
 For a fresh run use Kamotsu built from this checkout, Rust with the

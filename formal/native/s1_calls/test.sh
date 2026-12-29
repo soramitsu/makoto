@@ -26,10 +26,12 @@ while read -r job plan audit; do
     "$bin" audit "$job" >audit.lean
     printf '%s  plan.json\n%s  audit.lean\n' "$plan" "$audit" | shasum -a 256 -c - >/dev/null
 done <"$here/cases.tsv"
-printf 'Echo rounds completed at ticks 27, 106 and 300 in both orders.\nEcho rounds checked split input, wraparound and 36 refused continuations.\nEcho worker rights: 6 complete releases, 12 occupied slots and 12 wrong handles refused.\n' >rounds
+printf 'Echo rounds completed at ticks 27, 106 and 300 in both orders.\nEcho rounds checked split input, wraparound and 36 refused continuations.\nEcho worker rights: 6 complete releases, 12 occupied slots and 12 wrong handles refused.\nEcho worker ownership matched 26 prefixes and detected 18 edited task tables.\n' >rounds
 "$bin" probe echo-worker-clock HostCellContinuousRoundsProbe rounds >result
 test "$(cat result)" = ok
 reject probe echo-dispatch HostCellContinuousRoundsProbe rounds
+sed 's/26 prefixes/25 prefixes/' rounds >bad
+reject probe echo-worker-clock HostCellContinuousRoundsProbe bad
 sed 's/12 occupied slots/11 occupied slots/' rounds >bad
 reject probe echo-worker-clock HostCellContinuousRoundsProbe bad
 sed 's/106/105/' rounds >bad
