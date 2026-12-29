@@ -35,7 +35,8 @@ probe=HostMixedReceiptProbe.lean
 cp "$here/$probe" "$work/$probe"
 modules='HostMixedPrintedObserver HostMixedPrintedRead DataPackageFiles
     HostMixedReceiptRows HostMixedReceiptLengths HostMixedReceiptProjection
-    HostMixedReceiptBounds HostMixedReceiptReplay HostMixedReceiptSource'
+    HostMixedReceiptBounds HostMixedReceiptReplay HostMixedReceiptSource
+    HostMixedReceiptSequence HostMixedReceiptExtension'
 check_sources() {
     for module in $modules; do
         cmp "$here/$module.lean" "$checked/$module.lean"

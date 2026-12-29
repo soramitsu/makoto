@@ -4645,15 +4645,55 @@ generated claim. The remaining questions are exactly the ones
 where this replay returned false. Rules v1 retain the internal
 call laws as well.
 
-The x64 run read 847 canonical receipts, tried 530 direct or
-interval candidates and proved 373 claims with their recorded
-weights. The supported 14-package ARM64 set gave the same 313
-claims as x64 out of 432 candidates among 728 receipts. The older
-ARM64 TLS archive had 113 questions and failed the 119-question
-input check. Its results are excluded. The other 474 x64 questions
-remain open to this particular arithmetic replay. The scheduler
-obligations and correspondence with arbitrary Rust output also
-remain separate.
+[The sequence proof](HostMixedReceiptSequence.lean) measures lists,
+fills and replacements, including out-of-bounds replacement. It
+weakens eligible sequence equalities in the hypotheses to equalities
+of lengths and proves the original conclusion. [The extension](HostMixedReceiptExtension.lean)
+tries the earlier replay first. Both routes use the same original
+bytes. Scalar questions without a mentioned length variable in
+the conclusion can use 4096 search steps. Other questions keep 768.
+
+The x64 run read 847 canonical receipts and checked 530 direct or
+interval candidates. It proved 443 claims with their recorded weights,
+including all 373 earlier successes. The sequence pass added 63
+identifiers and the higher bound added seven. There are 37 direct,
+50 interval and 317 other receipts still open to this replay. The
+scheduler obligations and correspondence with arbitrary Rust
+output also remain separate.
+
+[Windows run 238](https://github.com/soramitsu/makoto/actions/runs/52585055779)
+supplied the matching ARM64 reviewed and provider archives. Their
+847 receipts agree with x64 apart from the release base. The older
+113-question TLS fixture still fails the 119-question input check.
+The first replay on the matched set proved the same 373 claims.
+
+### Echo configuration and the first fork
+
+[The single-task proof](HostMixedSoloAll.lean) applies to every
+entry state and tape. It reduces certification to the residual
+duties for each recorded entry and keeps all fuel cases on a miss.
+[The scan](HostMixedSoloRun.lean) follows the sole task until an
+exit, fault, missing action, fork or a remaining scheduling choice.
+A fork requires both tables. An absent transition fails. Host,
+lock and scan limits retain the current table.
+
+[The listener](HostTaskVariableInstall.lean) uses the live program
+counter and clock after environment parsing. For a positive limit
+it checks the seven steps that obtain the main task ID. It reads
+one actual accept reply and checks the launch using the worker's
+budget. [The binding](HostMixedSoloConfigured.lean) instantiates
+the same driver at every caller depth and relates those duties
+to the checked observer. The test reached both spawn outcomes on
+nine settings, including four with a positive limit. Eight settings
+reproduced the previous fixed-clock failure. An entry cut short by
+one tick or one unit of fuel failed in each case.
+
+[The worker audit](HostWorkerRunAll.lean) tracks the issued slots
+through a successful selection log under the checked layout and
+entry conditions. It derives a bound for each worker from its own
+budget, including turns interleaved with other jobs. This bound
+does not establish successful entry with every waiter ID or a
+successful return on every continuation.
 
 ## Package checks for boxes and vectors
 

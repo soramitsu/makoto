@@ -1,4 +1,4 @@
-import HostMixedReceiptSource
+import HostMixedReceiptExtension
 import Lean.Data.Json
 
 open Makoto.S1
@@ -24,12 +24,29 @@ private def checkSelection : IO Unit := do
       (Raw.Full.Goal.Cert.formula (xs.zipIdx.map Receipts.Lengths.shift) id 32 h).isSome do
     throw (IO.userError "changed polarity or unsupported length claim")
 
+open Receipts.Sequences in
+private def checkSequences : IO Unit := do
+  let lit : Raw.Full.Goal.Term := .node (.Slice .MathInt) .list (.cons (.int 7) (.cons (.int 8) .nil))
+  let var : Raw.Full.Goal.Term := .var (.free 3 (.Slice .MathInt))
+  let other : Raw.Full.Goal.Term := .fill 2 (.int 5)
+  let eq : Raw.Full.Goal.Term := .bin .eq var lit
+  unless measure lit = .int 2 ∧ measure other = .int 2 ∧
+      measure (.set false lit (.int (-1)) (.int 0)) = .int 2 ∧
+      measure (.set true lit (.int 2) (.int 0)) = .int 2 ∧
+      measure (.set false var (.int 0) (.int 0)) = .len var ∧
+      premise eq = .bin .eq (.len var) (.int 2) ∧
+      simplify eq = eq ∧ premise (.not eq) = .not eq ∧
+      premise (.bin .imp (.prop true) eq) = .bin .imp (.prop true) eq ∧
+      simplify (.bin .eq lit other) = .bin .eq lit other do
+    throw (IO.userError "sequence polarity or length")
+
 private def checkMutation (c : Cert) (g : Ukehi.Claim)
     (raw : Bytes) : IO Unit := do
   let changed := { c with weights := c.weights.map (·.map (fun _ => 0)) }
   let some altered := EvidenceWire.canonical changed | throw (IO.userError "changed wire")
   if altered == raw || (EvidenceRead.read altered).isNone || (EvidenceRead.read (raw ++ [10])).isSome ||
-      Receipts.assess altered g || Receipts.assess raw (.example (.prop false)) then
+      Receipts.assess altered g || Receipts.Sequences.again altered g ||
+      Receipts.assess raw (.example (.prop false)) then
     throw (IO.userError s!"accepted control for {c.id}")
 
 private def readOfuda (dir : System.FilePath) : IO (String × Bytes) := do
@@ -42,6 +59,7 @@ private def readOfuda (dir : System.FilePath) : IO (String × Bytes) := do
 def main (paths : List String) : IO Unit := do
   let inputs::receipts::packs := paths | throw (IO.userError "inputs receipts packages")
   checkSelection
+  checkSequences
   let mut total := 0
   let mut passed := 0
   let mut checked := 0
@@ -65,7 +83,7 @@ def main (paths : List String) : IO Unit := do
     for (c,i) in cs.zipIdx do
       let possible := decide (c.translation = .direct ∨ c.translation = .bounds)
       if possible then considered := considered + 1
-      if Receipts.answer rows ls i then
+      if Receipts.Sequences.accepts rows ls i then
         unless possible do throw (IO.userError s!"unexpected selector {c.id}")
         let some raw := rows[i]? | throw (IO.userError "missing evidence")
         let some (k,g) := ls[i]? | throw (IO.userError "missing statement")

@@ -37772,8 +37772,8 @@ allows equal levels on calls and lock callbacks. Both check targets
 and effects. The [pricing rule](../formal/lean/audit/S1/HostTaskAllowance.lean)
 reserves enough for a new worker even if it starts at tick zero.
 
-The kernel replay checked 5,306 declarations and 1,377 named conclusions
-in 378 modules. Strict descent passed 251 edges in 14 Windows packages.
+The kernel replay checked 5,879 declarations and 1,491 named conclusions
+in 408 modules. Strict descent passed 251 edges in 14 Windows packages.
 It refused recursive `workspace` and two inserted cycles in Echo.
 The spawn check passed all 255 edges in all 15 packages and both
 same-task cycles. It rejected direct and indirect spawn cycles.
@@ -38053,14 +38053,25 @@ sh "$audit/windows_receipts.sh" --work /tmp/windows-receipt-audit \
   --reviewed "$REVIEWED" --provider "$PROVIDER"
 ```
 
-On x64 this proved **373/847** claims directly from canonical
-receipts, including 91/233 in Echo and 60/119 in TLS. It replayed
-353 direct and 20 interval witnesses. Replacing the weights with
-zero or the conclusion with false failed for every success. The
-14 matched ARM64 packages replayed the same 313 identifiers as
-x64. The remaining x64 selectors include 105 direct, 52 interval
-and 317 other receipts. A matching ARM64 TLS archive is still
-needed for this comparison.
+On x64 this proved **443/847** claims directly from canonical
+receipts, including 108/233 in Echo and 63/119 in TLS. It replayed
+421 direct and 22 interval witnesses. Replacing the weights with
+zero or the conclusion with false failed for every success. All
+373 earlier successes persisted. Remaining selectors include 37
+direct, 50 interval and 317 other receipts. Use the matched ARM64
+archives from [run 238](https://github.com/soramitsu/makoto/actions/runs/52585055779)
+in a fresh work directory to include all 119 TLS questions. The
+original replay on both targets agreed on all 373 identifiers.
+
+The same `task-levels` command runs the
+[configured listener and worker checks](../formal/lean/audit/S1/real_goals.md#echo-configuration-and-the-first-fork).
+Both fork outcomes passed on nine Echo settings. The controls
+checked 18 shortened entries, four positive waiter setups, six
+setup rejections, missing cells and a blocked join. The worker
+audit tracked two sibling retirements and checked five changed
+declarations. The next open cases include the parent after
+spawn, worker entry with a nonzero waiter and arbitrary scheduler
+continuations after a fork.
 
 #### Erased assertions and lemma calls
 

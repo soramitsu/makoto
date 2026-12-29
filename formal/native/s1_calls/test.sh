@@ -124,6 +124,21 @@ printf '%s\n' 'Echo checked worker ticks 94, 99 and 106, two schedules with live
 test "$(cat result)" = ok
 sed 's/105-step worker/106-step worker/' duration >bad
 reject probe task-levels HostWorkerProbe bad
+printf '%s\n' 'Echo reached both spawn alternatives on 9 environment settings. Checked 9 handoffs, 18 entry limits, 4 positive waiters and 8 old driver failures.' >variable
+"$bin" probe task-levels HostTaskVariableProbe variable >result
+test "$(cat result)" = ok
+sed 's/18 entry limits/17 entry limits/' variable >bad
+reject probe task-levels HostTaskVariableProbe bad
+printf '%s\n' 'Echo task_current: 4 positive setups, 2 zero paths, main job 1, 7 ticks, u64 bounds, 6 rejections' >positive
+"$bin" probe task-levels HostTaskPositiveProbe positive >result
+test "$(cat result)" = ok
+sed 's/6 rejections/5 rejections/' positive >bad
+reject probe task-levels HostTaskPositiveProbe bad
+printf '%s\n' 'Echo worker tracker checked two listeners, two sibling retirements, five changed declarations, denial, a retired slot and two refused provisions.' >tracker
+"$bin" probe task-levels HostWorkerAllProbe tracker >result
+test "$(cat result)" = ok
+sed 's/five changed/four changed/' tracker >bad
+reject probe task-levels HostWorkerAllProbe bad
 printf '%s\n' 'Echo rejected 5 allocation layout changes. Cut 5 reference and 4 delegated prefixes at the first spawn, preserving 6 full runs on failed checks.' >query47
 "$bin" probe task-levels HostMixedQueriesProbe query47 >result
 test "$(cat result)" = ok

@@ -14,9 +14,16 @@ open Ukehi
 namespace Receipts
 open NativeProof EvidenceReplay
 
+/-- Shifted length variables have odd identifiers. Keep the earlier
+    search budget for conclusions involving them. Searching more deeply
+    pays off for the larger branch tables of scalar conclusions. -/
+def searchFuel (g : Obligation) : Nat :=
+  if g.binders.any (fun x => x.id % 2 == 1 && Intervals.mentions x.name g.claim)
+  then 768 else 4096
+
 def bounded : Raw.Full.Goal.Package.Replay Bytes where
   check raw g := (Raw.Full.Goal.Package.fromFile raw g).any fun (bounds,c) =>
-    let c := {c with fuel := 768}
+    let c := {c with fuel := searchFuel g}
     if bounds then Raw.Full.Goal.Cert.Bounds.Product.covers Raw.Full.Goal.Cert.Steps.checker c g
     else c.covers Raw.Full.Goal.Cert.Steps.checker g
   sound := by
@@ -25,7 +32,7 @@ def bounded : Raw.Full.Goal.Package.Replay Bytes where
     | none => simp [hit] at pass
     | some pair =>
       obtain ⟨b,c⟩ := pair
-      let limited := {c with fuel := 768}
+      let limited := {c with fuel := searchFuel g}
       cases b with
       | false =>
         exact Raw.Full.Goal.Cert.certified
