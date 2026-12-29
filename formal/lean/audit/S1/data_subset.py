@@ -17,6 +17,16 @@ MODULES = (
     "DataSubsetScalar",
     "DataSubsetCert",
 )
+COVER_MODULES = (
+    "DataSubsetFault",
+    "DataSubsetSafety",
+    "DataSubsetRows",
+    "DataSubsetOctet",
+)
+PROBES = ("DataSubsetProbe", "DataSubsetBudgetProbe")
+COVER_RESULT = (
+    "Windows body covers: 799 exact limits, 161 returns, 7 cover edits, 5 row edits, 1 partial control"
+)
 SCALAR = {"gate": 2, "files": 1, "tls": 13}
 SELECTED = {
     "gate": [7, 8],
@@ -40,6 +50,16 @@ TARGETS = (
     "Goal.Subset.certified",
     "Goal.Subset.Scalar.valid",
     "Goal.Subset.Scalar.certified",
+    "Calls.Extend.reachFault",
+    "Calls.Extend.enterFault",
+    "Goal.Subset.safe",
+    "Goal.Subset.safetyFromBytes",
+    "Goal.Subset.combine",
+    "Goal.Subset.whole",
+    "Goal.Subset.Scalar.covered",
+    "Goal.Subset.verifiedRows",
+    "Goal.Subset.filesCorrect",
+    "Goal.Cert.Octet.replayed",
 )
 
 
@@ -95,21 +115,26 @@ def count(name, line, transcript, bodies):
     }
 
 
+def sources(names):
+    return {n: (real.HERE / (n + ".lean")).read_text(encoding="utf-8") for n in names}
+
+
 def check(args):
     tree = args.work.resolve()
     tree.mkdir()
-    sources = {
-        n: (real.HERE / (n + ".lean")).read_text(encoding="utf-8") for n in MODULES
-    }
-    parents = machine.closure({**data_package.sources(), **sources}, ["DataSubsetCert"])
+    modules = sources(MODULES + COVER_MODULES)
+    probes = sources(PROBES)
+    roots = ["DataSubsetOctet"]
+    package = data_package.sources()
+    parents = machine.closure({**package, **modules}, roots)
     machine.load_dependencies(
         tree,
         [args.checked.resolve()],
-        {n: s for n, s in parents.items() if n not in sources},
+        {n: s for n, s in parents.items() if n not in modules},
     )
-    machine.replay(tree, sources, 2)
+    machine.replay(tree, modules, 2)
     audit = machine.scalar.verified.theorem_audit(
-        list(MODULES), [ROOT + t for t in TARGETS], ["DataSubsetCert"]
+        list(modules), [ROOT + t for t in TARGETS], roots
     )
     print(*machine.execute(tree, ["--stdin"], audit), sep="\n")
     data = {n: inventory(n, args) for n in real.SUITES["windows-release"]}
@@ -118,9 +143,19 @@ def check(args):
         path = tree / (name + ".json")
         path.write_bytes(core)
         paths.append(path)
-    output = machine.execute(
-        tree, ["--run", real.HERE / "DataSubsetProbe.lean", *paths]
-    )
+    for name, source in probes.items():
+        (tree / (name + ".lean")).write_text(source, encoding="utf-8")
+    output = machine.execute(tree, ["--run", tree / "DataSubsetProbe.lean", *paths])
+    inputs = [tree / (name + ".json") for name in ("octet", "gate", "codec")]
+    observed = machine.execute(tree, ["--run", tree / "DataSubsetBudgetProbe.lean", *inputs])
+    real.require(observed == [COVER_RESULT], f"unexpected cover controls {observed!r}")
+    print(*observed, sep="\n")
+    real.require(sources(modules) == modules and sources(probes) == probes, "changed subset sources")
+    for name, source in probes.items():
+        real.require(
+            (tree / (name + ".lean")).read_text(encoding="utf-8") == source,
+            "changed subset probe " + name,
+        )
     result = {}
     for (name, record), path, line in zip(data.items(), paths, output, strict=True):
         core, transcript, bodies, matched = record
