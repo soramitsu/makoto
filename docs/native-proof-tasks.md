@@ -36949,7 +36949,8 @@ sh "$audit/host_call_audit.sh" heap-bounds --jobs 3 --work /tmp/s1-heap-bounds \
 ```
 
 [The budget and source contract replay](../formal/lean/audit/S1/real_goals.md#comparing-depth-and-steps-in-the-mixed-machine)
-audited 905 declarations. One required return budget per input
+audited 1,205 declarations including 193 named conclusions in 64 modules.
+One required return budget per input
 suffices for a terminating function. The comparison uses all positive
 equal step and depth pairs for a function allowed to diverge.
 [The source example](../formal/lean/audit/S1/HostHeapPost.mkt) had
@@ -37010,8 +37011,20 @@ draws. Depth one and `10*n+7` fuel suffice. The [source](../formal/lean/audit/S1
 passed all three native obligations. Changing the decrement, guard,
 postcondition or return opened the corresponding native obligation.
 The interpreter probe checked 918 budget combinations over 34 streams,
-a short run at the maximum input and 15 Core edits. General allocation
-loops and recursive calls over arbitrary inputs remain open.
+a short run at the maximum input and 15 Core edits.
+
+The same `heap-bounds` command also exercises
+[recursive allocation](../formal/lean/audit/S1/HostHeapRecur.mkt).
+The source replay passed all four obligations. The
+[recursive call rule](../formal/lean/audit/S1/HostHeapRecurDescent.lean)
+accounts for the suspended frames and both allocation replies.
+[Its application](../formal/lean/audit/S1/HostHeapRecurRun.lean)
+proves zero at tick `7*n+3` after `n` draws for every `usize`
+input `n`, with depth `n+1` and fuel `7*n+4`. The interpreter
+checked 34 streams, 918 budget combinations, two short runs at
+the maximum argument, 17 Core edits, the older loop check and
+two byte changes. General recursive procedure recognition,
+other loop measures and arbitrary allocation layouts remain open.
 
 #### Windows entry safety and shared wrappers
 

@@ -4881,6 +4881,26 @@ checks the complete history length and retirement order at small
 inputs and checks the interpreter limit with a maximum counter.
 The package still requires a supported proof for every other body.
 
+[The recursive rule](HostHeapRecurDescent.lean) composes a prefix,
+a smaller recursive call and the cost of restoring the suspended
+caller. Both the control stack and the data stack are explicit.
+[Its first instance](HostHeapRecur.mkt) tries to allocate the
+current argument, drops the option and decrements the argument.
+[The entry theorem](HostHeapRecurRun.lean) checks the decoded
+procedure for every unsigned 64-bit argument, starting cursor,
+allocation stream and host tape. For input n it returns zero
+at tick 7n + 3 after n draws. Depth n + 1 and 7n + 4 fuel suffice.
+The inventory is duplicate free and its length equals the number
+of grants in that interval. [The package theorem](HostHeapRecurPackage.lean)
+reuses the existing checks for every remaining body.
+
+[The interpreter probe](HostHeapRecurProbe.lean) checks 918
+combinations of fuel, depth and ticks over 34 allocation streams.
+It includes two short runs at the largest argument and refuses
+17 program edits, an application of the loop checker and two
+byte changes. The maximum argument is covered by induction.
+The probe does not execute that many calls.
+
 [The box package check](HostHeapSeriesPackage.lean) covers all
 executable functions. Direct allocations need depth one. A helper
 call requires depth two. [At depth one](HostHeapShallow.lean) the

@@ -578,6 +578,13 @@ test "$(cat result)" = ok
 sed 's/918/917/' countbox >bad
 reject probe heap-bounds HostHeapCountProbe bad
 reject probe heap-bounds HostHeapBoundedProbe countbox
+printf '%s\n' 'Recursive countdown, 34 streams, 918 depth and step and fuel checks, usize limit, 17 edits, loop checker and 2 byte controls' >recurbox
+"$bin" probe heap-bounds HostHeapRecurProbe recurbox >result
+test "$(cat result)" = ok
+sed 's/918/917/' recurbox >bad
+reject probe heap-bounds HostHeapRecurProbe bad
+reject probe heap-bounds HostHeapCountProbe recurbox
+reject probe heap-bounds HostHeapRecurProbe countbox
 
 printf 'Root\0import Base Local\n\0Base\0import Init\n\0' >basis
 printf 'import Base\n' >Local.lean
