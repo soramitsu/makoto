@@ -1,4 +1,4 @@
-import DataErasedSourceProof
+import DataErasedDemand
 import ErasedPrinter
 
 /-! Proof trees nested under executable branches, including a direct
@@ -55,6 +55,41 @@ private def changes (p : Schema.Program) (f : Func) : IO Unit := do
     unless (Erased.read bytes).isSome do failed "decoded branch"
     if (Table.verifyEntries bytes (fun _ => true) id 64).isSome then failed "changed branch"
 
+private def encoded (p : Schema.Program) : IO (List UInt8) := do
+  let some (n,w) := Windows.CoreBytes.encode 512 (Schema.encode p) | failed "encoding"
+  return (List.range n).map fun i => (w >>> (8*i)).toUInt8
+
+private def branchProof (p : Schema.Program) (f : Func) : IO Unit := do
+  let some [init,x,tail] := f.body | failed "entry"
+  let .If c [a,call,store,exit] [y,branch,b] := x.kind | failed "outer condition"
+  let .If d [u,v] [] := branch.kind | failed "inner condition"
+  let edit := fun (mask : Nat) (inside wrong : Bool) (i : Nat) (x : Stmt) => Id.run do
+    if !mask.testBit i then return x
+    let .Ghost (.AssertBy ax [s]) := x.kind | return x
+    let .Assert localClaim _ := s.kind | return x
+    let replace := fun (g : Spec) => if wrong then {g with kind := .Bool false} else g
+    let k := if inside then GhostKind.AssertBy ax [{s with kind := .Assume (replace localClaim)}]
+      else GhostKind.Assume (replace ax)
+    return {x with kind := .Ghost k}
+  let make := fun (change : Nat → Stmt → Stmt) =>
+    let z := {branch with kind := .If d [change 1 u,v] []}
+    let root := {x with kind := .If c [change 0 a,call,store,exit] [y,z,change 2 b]}
+    {p with fns := p.fns.set 6 {f with body := some [init,root,tail]}}
+  for inside in [true,false] do
+    for mask in [1:8] do
+      let q := make (edit mask inside false)
+      let bs ← encoded q
+      if (Table.verifyAll bs id 64).isSome then failed "unproved assumption"
+      let some (original,rows) := Table.Demand.verify bs id 64 | failed "branch assumption"
+      unless (← encoded original) == bs do failed "changed branch"
+      let count := if inside then 0 else ((List.range 3).filter mask.testBit).length
+      let some (_,gs) := rows[6]? | failed "missing row"
+      unless gs.length + count == 9 do failed "missing guard obligation"
+      let bad ← encoded (make (edit mask inside true))
+      let some (_,extra) := Table.Demand.inspectAt bad id 64 | failed "false claim omitted"
+      if Erased.Universal.complete extra || (Table.Demand.verify bad id 64).isSome then
+        failed "proved false assumption"
+
 def main (args : List String) : IO Unit := do
   let [a] := args | failed "expected Core"
   let bytes := (← IO.FS.readBinFile a).data.toList
@@ -74,5 +109,7 @@ def main (args : List String) : IO Unit := do
   unless stripped == 8 do failed "stripped contexts"
   for x in [0,1,2,128,4294967295] do execution p x
   changes p f
+  branchProof p f
   IO.println ("11 branch goals proved, 5 matched returns, 15 matched limits, " ++
-    "11 false claims, 8 missing contexts and 8 decoded edits rejected")
+    "11 false claims, 8 missing contexts and 8 decoded edits rejected, " ++
+    "14 branch assumption sets rechecked and 14 false sets rejected")

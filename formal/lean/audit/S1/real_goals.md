@@ -3689,10 +3689,23 @@ function receipts and also requires each instantiated call law.
 23 receipts, including four declaration questions, plus five separate
 call laws. All five false laws and 16 table changes were refused.
 
+[The transfer rule](DataErasedTransfer.lean) derives call laws by
+[specializing verified declarations](DataErasedRename.lean) with
+caller variables and [checked integer expressions](DataErasedArguments.lean).
+[The order check](DataErasedDerive.lean) uses the
+caller's proven preconditions and requires every hypothesis before
+adding each conclusion. The final declaration claim must match
+the instantiated law. [A third release](DataErasedTransfer.mkt)
+uses reversed parameters and [a fourth](DataErasedExpression.mkt)
+uses addition and subtraction. Together the four releases checked
+35 receipts and seven call laws. The probe rejected 28 invalid
+derivations, four incorrect maps and 32 table changes. Substitution
+of arbitrary expressions remains open.
+
 [The alternate proof rule](DataErasedAlternative.lean) requires the
 same static projection. [The stricter verifier](DataErasedDemand.lean)
-uses it to prove each assumption in a top-level ghost instruction or
-its nested proof tree as an additional assertion. It returns the
+uses it to prove assumptions in ghost instructions and nested proof
+trees as additional assertions, even inside executable branches. It returns the
 original program and proves package correctness for those bytes.
 [The fixture](DataErasedStrengthen.mkt) has 13 ordinary goals.
 The compiler still refuses a source assumption. On decoded mutations
@@ -3705,7 +3718,9 @@ executable branches with ghost instructions in either arm. The
 follow both arms. [The fixture](DataErasedBranch.mkt) calls a helper
 on one path. [The probe](DataErasedBranchProbe.lean) verified 11 goals,
 matched five returns and 15 limits, and rejected 11 false claims,
-eight missing contexts and eight changed bodies.
+eight missing contexts and eight changed bodies. The probe also
+checked 14 combinations of branch assumptions and rejected the
+14 matching false edits.
 
 [The fixed-width writer proof](DataErasedLittleVerify.lean) covers
 prost slots 20 and 21 on the original bytes. It checks the

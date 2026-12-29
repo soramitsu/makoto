@@ -37629,7 +37629,7 @@ python3 -B "$audit/data_erased.py" --releases --jobs 3 --work /tmp/s1-erased \
 ```
 
 The `--releases` option also needs the native release toolchain.
-It rehearses five local unreviewed releases with no capability grants,
+It rehearses seven local unreviewed releases with no capability grants,
 verifies each with the same immutable Kamotsu and checks a second
 locked build against the first. Lean and elan are off the compiler
 path. The recorded run used Linux under WSL. These rehearsals supply
@@ -37855,6 +37855,9 @@ uses a helper on zero and two further paths for the remaining inputs.
 proved 11 goals and matched five returns and 15 resource limits.
 It rejected 11 false claims, eight missing contexts and eight decoded
 edits, including a redirected call and a changed argument.
+The stricter verifier also checks assumptions in either executable
+arm. The probe rechecked 14 combinations of decoded assumptions in
+the arms and their local proofs and rejected all 14 false variants.
 
 [The package theorem](../formal/lean/audit/S1/DataErasedPackage.lean)
 establishes `Goal.Package.Correct` for the original decoded program.
@@ -37892,6 +37895,34 @@ checked 23 receipts and five instantiated conclusions from the
 [conditional](../formal/lean/audit/S1/DataErased.mkt) and
 [nested call](../formal/lean/audit/S1/DataErasedTable.mkt) releases.
 It rejected five false conclusions and 16 incomplete or changed tables.
+
+[The declaration transfer rule](../formal/lean/audit/S1/DataErasedTransfer.lean)
+derives a call law directly from verified declaration
+questions. It starts with the caller's facts and proved preconditions
+at the call site. [Substitution](../formal/lean/audit/S1/DataErasedRename.lean)
+preserves variable types and leaves bound variables intact.
+[Integer arguments](../formal/lean/audit/S1/DataErasedArguments.lean)
+must evaluate to integers and have the same interpretation as a
+variable when used as a formula. The checker excludes bound names
+to prevent capture under quantifiers and pattern matches.
+[Each proof step](../formal/lean/audit/S1/DataErasedDerive.lean) checks
+the binders and hypotheses before adding its conclusion. The last
+claim must be a proved declaration conclusion equal to the exact
+instantiated law. The suggested declaration and arguments are
+untrusted. The checker accepts variables of the same type and
+supported integer expressions. General substitution remains open.
+
+In [the new fixture](../formal/lean/audit/S1/DataErasedTransfer.mkt)
+`gap(bottom, top)` reverses the parameter order of the caller.
+[A second fixture](../formal/lean/audit/S1/DataErasedExpression.mkt)
+uses `gap(bottom + 1, top - 1)`. The earlier route refused both
+call laws. [The transfer probe](../formal/lean/audit/S1/DataErasedTransferProbe.lean)
+matched eight function goals, eight returns and eight resource limits.
+It rejected eight wrong argument maps, six unsupported expressions
+and four attempts to substitute integers at other types.
+Across all four lemma releases the checker replayed 35 receipts
+and derived seven call laws. It rejected 28 invalid derivations, four
+incorrect maps and 32 incomplete or changed tables.
 
 [The writer theorem](../formal/lean/audit/S1/DataErasedLittleVerify.lean)
 checks `put_fixed32` and `put_fixed64` together. It uses the
@@ -37967,15 +37998,15 @@ non-minimal values, 13 errors with an unchanged cursor and 372 resource
 limits. It rejected eight contract edits and two changes to the result
 layout.
 
-The audit checked 2,329 theorem declarations. The production printer and
-the Lean generator agreed on 510 ordered body questions, including
+The audit checked 2,460 theorem declarations. The production printer and
+the Lean generator agreed on 518 ordered body questions, including
 297 for prost, 40 for Echo, 11 for `amount::digit_count`
-and 162 across the sixteen fixtures. The probes checked seven further
+and 170 across the eighteen fixtures. The probes checked seven further
 branch sites, 24 scalar goals, four executions and 22 rejected edits.
 [The runtime probe](../formal/lean/audit/S1/DataErasedRuntimeProbe.lean)
 checked 196 returns, 1,316 budget limits and 75 digit counts. It
 rejected 14 edits that still decoded. The compiler replayed 1,408
-prost, 502 amount and 172 fixture obligations. Further work includes
+prost, 502 amount and 184 fixture obligations. Further work includes
 arbitrary proof bindings, proof steps inside executable loops and switches,
 other pattern bindings and packages with dynamic loan obligations.
 

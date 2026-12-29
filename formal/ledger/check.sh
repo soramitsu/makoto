@@ -14,6 +14,9 @@ cat > "$tmp/source" <<'SOURCE'
   private noncomputable def step (x : Nat) := x
 pub(crate) fn run() {}
 partial fn retry(x: u32) -> u32
+lemma gap(low: int, high: int)
+abbrev Mode := Nat
+// lemma ignored()
 // partial fn skipped()
 partial missing()
 // theorem commented : True
@@ -30,7 +33,7 @@ area = "First"
 title = "A claim"
 status = "conditional"
 proof = ["source::step"]
-source = ["source::run", "source::retry"]
+source = ["source::run", "source::retry", "source::gap", "source::Mode"]
 depends = ["B"]
 assumes = "An assumption"
 remaining = "Resolve the premise"
@@ -94,5 +97,8 @@ reject 's/source::run/source::long/' 'missing declaration'
 reject 's/source::retry/source::retr/' 'missing declaration'
 reject 's/source::retry/source::skipped/' 'missing declaration'
 reject 's/source::retry/source::missing/' 'missing declaration'
+reject 's/source::gap/source::ga/' 'missing declaration'
+reject 's/source::gap/source::ignored/' 'missing declaration'
+reject 's/source::Mode/source::Mod/' 'missing declaration'
 reject 's/\[\[entry\]\]/[[entry]/' 'invalid TOML'
 echo 'Ledger validation, rendering and rejection controls passed.'

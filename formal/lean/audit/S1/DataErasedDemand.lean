@@ -1,7 +1,8 @@
 import DataErasedAlternative
 
 /-! Generate a stricter proof script. Every assumption in a proof
-    tree becomes an assertion at the original site. The additional
+    tree becomes an assertion at the original site, including proof
+    trees reached inside executable conditionals. The additional
     goal uses only the facts available before that statement. -/
 namespace Makoto.S1.Raw.Full.Goal.Erased.Interleaved.Table.Demand
 open Schema
@@ -25,18 +26,33 @@ def arms : List GhostArm → List GhostArm
   | ⟨pat,inside⟩::rest => ⟨pat,steps inside⟩::arms rest
 end
 
+mutual
 def checkAt : Stmt → Stmt
+  | ⟨.If c left right,j,s⟩ => ⟨.If c (checkAll left) (checkAll right),j,s⟩
   | ⟨.Ghost k,j,s⟩ => ⟨.Ghost (strengthen k),j,s⟩
   | x => x
+def checkAll : List Stmt → List Stmt
+  | [] => []
+  | x::xs => checkAt x :: checkAll xs
+end
 
 def body (f : Func) : Func := {f with body := f.body.map (·.map checkAt)}
 
 def program (p : Program) : Program := {p with fns := p.fns.map body}
 
+mutual
 theorem slot (x : Stmt) : slotOf (checkAt x) = slotOf x := by
   obtain ⟨kind,j,s⟩ := x
   cases kind <;> first | rfl | skip
+  case If c left right =>
+    simp only [checkAt,slotOf,allSlots left,allSlots right]
   case Ghost k => cases k <;> simp only [checkAt,strengthen] <;> rfl
+
+theorem allSlots (xs : List Stmt) : slotsOf (checkAll xs) = slotsOf xs := by
+  cases xs with
+  | nil => rfl
+  | cons x xs => simp only [checkAll,slotsOf,slot x,allSlots xs]
+end
 
 theorem project (p : Program) : table (program p) = table p := by
   have eq : layout ∘ body = layout := by
@@ -72,6 +88,7 @@ theorem verified (ok : verify bs level fuel = some (p,rows)) :
   exact checked made (Universal.allRows valid)
 
 #print axioms slot
+#print axioms allSlots
 #print axioms project
 #print axioms checked
 #print axioms verified
