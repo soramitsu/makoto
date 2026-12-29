@@ -11,11 +11,11 @@ import real_goals as real
 machine = composition.machine
 ROOTS = [
     "HostCellOwners",
-    "HostCellAllowance",
+    "HostCellRunFork",
     "HostCellLifetimeProbe",
     "HostCellRetireExit",
-    "HostCellChoicesProgram",
-    "HostCellWorkerProgram",
+    "HostCellParserProgram",
+    "HostCellWorkerBalance",
 ]
 PENDING = [
     "HostCellOrdinary",
@@ -44,6 +44,18 @@ PENDING = [
     "HostCellWorkerClose",
     "HostCellWorkerAction",
     "HostCellWorkerProgram",
+    "HostCellWorkerTail",
+    "HostCellWorkerAnswer",
+    "HostCellWorkerFinish",
+    "HostCellDecisionPath",
+    "HostCellDecisionFork",
+    "HostCellDecisionRead",
+    "HostCellDecisionParent",
+    "HostCellDecisionProgram",
+    "HostCellDecisionExit",
+    "HostCellDecisionComplete",
+    "HostCellDecisionBound",
+    "HostCellDecisionBytes",
     "HostCellTurns",
     "HostCellChoices",
     "HostCellChoicesRows",
@@ -53,40 +65,87 @@ PENDING = [
     "HostCellChoicesSetup",
     "HostCellChoicesProgram",
     "HostCellAllowance",
+    "HostCellRunBudget",
+    "HostCellRunTwice",
+    "HostCellRunThreshold",
+    "HostCellRunBytes",
     "HostCellAliases",
     "HostCellOwners",
+    "HostCellWorkerOwners",
+    "HostCellWorkerRetains",
+    "HostCellWorkerBalance",
+    "HostCellPositiveControl",
+    "HostCellPositiveData",
+    "HostCellPositiveFrame",
+    "HostCellPositiveAction",
+    "HostCellPositiveProgram",
+    "HostCellParserControl",
+    "HostCellParserData",
+    "HostCellParserRun",
+    "HostCellParserDrive",
+    "HostCellParserFrame",
+    "HostCellParserNested",
+    "HostCellParserProgram",
+    "HostCellRunIssue",
+    "HostCellRunFork",
 ]
 STEP = "HostLive.StaticFlow.CellStep"
 ACCEPT = STEP + ".Mutex.Accept"
 TARGETS = {
+    "Raw": "continuedStep continuedRun continuedBound runBound stepEither runEither insufficient",
+    ACCEPT + ".Again": "effects instructions recovered twiceFromBytes liftRun issued answers branch secondFork",
+    ACCEPT + ".Parser": "advance returning effect answer within atLimit step last simulate certified "
+    "nested resumes paired fromBytes",
     "Raw.Full.SharedHeap.Schedule.Lifetime": "emptyRefs measured discard last drainNone drainOne",
     STEP
     + ".Mutex.Lifetime": "firstSlots secondSlots lastSlots firstCounts secondCounts firstExit secondExit "
     "inspectedRefs declinedAt failedAt declined failed rollbackComplete",
     STEP + ".Mutex.Lifetime.Retire": "erased release first second checked",
     STEP + ".Child": "ready snapshotRoot enterRoot handoff Dispatch.begin",
-    ACCEPT: "separate traced Route.result partition polling position readCopy same reached Arrived.links "
+    ACCEPT: "separate tracedAt traced RouteAt.result partition polling position readCopy same reached Arrived.links "
     "visited resumed Arrived.delegate Arrived.branches Arrived.prepared Arrived.caller Arrived.ordinary "
     "Arrived.scheduler parentClearAt vacantAfterArgs workerClear Arrived.memory Arrived.locate scheduled "
     "Scheduled.memory Scheduled.childCursor dispatchChild Scheduled.runChild",
     ACCEPT + ".WorkerTurn": "runs entry startup positive nonpositive cursor runClose issued action "
-    "resident readback scheduled",
+    "resident readback scheduled tailControl returns localTail reply answer cleared ready responds",
+    ACCEPT + ".Decision": "At.move At.task scheduled Run.reachable Run.exact Stopped.before follows exit "
+    "Earlier.parent Earlier.entry visit boundary Response.parent firstAction Response.enabled parentLimit "
+    "maximal terminal Run.after otherFault Ending.move Ending.later Ending.progress Response.ending terminals "
+    "Ending.decreases Run.continues Ending.bound Response.remaining afterFork bounded boundedSteps finite "
+    "completes inspectSound existsPath complete boundedFromBytes Retains.advance Retains.later "
+    "Retains.aligned Response.retains ownersFromBytes",
+    ACCEPT + ".Positive": "target located control enters bytes checkedInput guardOk layout replay "
+    "forwarded issued workerAction localRun ordersChecked ordersFromBytes",
     ACCEPT + ".Choices": "noAtomic preserve prefixRun regression forward Row.step firstSteps exhaustive "
     "reachable progress everyStep otherFault continuing serviceIn selectedIn increment "
     "Forced.agrees mutexForced counterForced deniedSetup grantedSetup prelude program",
     ACCEPT
     + ".Owners": "baseGood copies launchRefs replyRefs childRefs pauseRefs serviceRefs incomingCount "
-    "selectedOwners saved parentOwners bothAligned",
+    "selectedOwners saved parentOwners bothAligned workerDrops workerUpdate",
     ACCEPT
     + ".Post": "traced checked Path.close Path.detached splitAtLimit routed keepsRight returnRights "
     "disjoint parts fromSpawn matched site55 noCounter FromSpawn.dispatch resumeCommutes parentTurn bothOrders",
     ACCEPT
     + ".Fuel": "Path.append Path.charged Path.actual collected grouped setup visit prefixRun exactFuel Exact.boundary "
-    "toPath continuation original allowance scheduledAllowance",
+    "toPath continuation original allowance scheduledAllowance Allowance.whole",
 }
 CONTROLS = {
+    "HostCellParserProbe": [
+        "Echo parser: 12 returns at ticks 41,50,54,63 and 6 cutoffs at 64 in both orders.",
+        "Echo parser: 36 short fuel or empty control runs rejected. No extra host reply consumed.",
+    ],
+    "HostCellRunProbe": [
+        "Echo second fork: grant and refusal at 4 first-worker positions, task 3 fresh.",
+        "Echo second accept: 106 transitions, 84 ticks, 2 accepts, 5 host events, site 55.",
+        "Echo second accept rejected 84 short budgets, 19 site edits and 2 occupied slots.",
+    ],
+    "HostCellPositiveProbe": [
+        "Echo positive: 8 local reads in 2 orders, loan lengths 1,2,257,4096, parser at tick 27.",
+        "Echo positive: 32 malformed handoffs rejected. Parser continuation supplied no result.",
+    ],
     "HostCellWorkerProbe": [
-        "Echo worker: 2 scheduler orders, 20 reply and counter cases, 6 bad cells and 6 bad frames rejected."
+        "Echo first tape reply: -1",
+        "Echo worker: 2 orders, 20 reply and counter cases, 14 completions, 6 bad cells and 62 bad frames rejected.",
     ],
     "HostCellChoicesProbe": [
         "Echo choices: fork at 57, refusal and grant at 62, parent at 64 sites 58/59.",

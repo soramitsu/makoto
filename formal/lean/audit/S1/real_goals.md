@@ -1599,6 +1599,48 @@ The [combined Echo check](#six-echo-functions-in-one-program) now
 discharges the entire Echo selection alongside the scalar checker
 for Gate, Files and TLS.
 
+## Windows call obligations and function graphs
+
+Use the selection build above and the same fifteen Windows inputs.
+
+```sh
+python3 -B "$audit/call_obligations.py" --work /tmp/s1-call-obligations \
+  --checked /tmp/s1-subsets --inputs /tmp/s1-task/inputs \
+  --reviewed "$REVIEWED" --provider "$PROVIDER"
+python3 -B "$audit/validator_bridge.py" --checked /tmp/s1-call-obligations \
+  --work /tmp/s1-validator-bridge
+```
+
+[The loan proof](DataCallSeparation.lean) relates the generated index
+and range rows, including empty ranges, to the actual store. [The
+call proof](DataCallContexts.lean) uses these rows and the decoded
+preconditions at every reached call. See [the slice examples](data_vec.md)
+for two different treatments of equal indices. The remaining obligation
+is to derive the context invariant for arbitrary callers.
+
+[The graph checker](ValidatorBridgeSpecChecks.lean) treats executable
+bodies, ghost lemmas, specification functions and refinements separately.
+It characterizes rejection by a cycle or a prohibited self-dependency.
+The [executable traversal](ValidatorBridgeVisitor.lean) handles nested
+arms and blocks. [The type traversal](ValidatorBridgeSpecClosure.lean)
+includes dependencies through cyclic type definitions. The package
+result still requires the call checker and the entire evidence table.
+
+[The Rust comparison](validator_bridge.py) builds with offline Cargo in
+a temporary tree. It checks all 3,798 ordered function pairs, including
+202 self pairs, all seven lemma pairs, 16 specification rows and five
+type rows. The Windows examples have no predicate edges. The extra
+self-dependency case exercises rejection there. Six changes to the
+reference graphs must disagree at the edited positions. These comparisons
+leave correspondence with Rust on arbitrary inputs open.
+
+[The assignment check](ValidatorBridgePlaceStore.lean) retains a
+variant or vector-length fact only where the write cannot affect it.
+[The controls](ValidatorBridgePlaceCases.lean) include a write through
+one index followed by an observation through a different local with the
+same value. The complete assignment theorem still requires the Raw
+side conditions on types, index values, ownership and initialization.
+
 ## Static preparation of Windows host calls
 
 Use a trusted Windows `real_goals.py` comparison with `--host-questions`
@@ -2870,9 +2912,19 @@ reaches the loop after detach or the pending close at site 61.
 [The parent allowance proof](HostCellAllowance.lean) counts 77 parent
 transitions on grant and 76 on refusal at the original limit. The two
 extended paths use 82 and 79 respectively. Increasing replay fuel
-alone cannot change the exhausted step budget. The extra two ticks
-apply only to the separate continuation at that cursor. A combined
-run through worker completion and shutdown remains open.
+alone cannot change the exhausted step budget.
+
+[The budget proof](HostCellRunBudget.lean) replays the prefix and the
+continuation with one allowance from entry. [The second accept](HostCellRunBytes.lean)
+uses the same ordinary store, slot checks and host history after detach.
+This listener has limit zero. It accepts a second connection and reaches
+site 55 after 106 transitions. With the same depth it needs exactly 84
+ticks. Every smaller allowance aborts. The proof also projects the
+window trace onto source control. [The extended dispatcher](HostCellRunFork.lean)
+can issue the second request before task 2 runs. Both replies preserve
+the first task and both cells. The executable probe checks both replies
+with task 2 newly created, in service, returning or done. The theorem
+does not yet characterize every second-round schedule.
 
 [The cleanup projection](HostCellLifetimeProbe.lean) accounts for each
 owner on both wrapper denials. Dropping the last reference retires the
@@ -2904,8 +2956,32 @@ and reaches the first loop body in function 7. [The service step](HostCellWorker
 uses the worker's first reply. Given the checked handoff and close
 conditions, a positive status resumes the worker with the socket open.
 A nonpositive status closes the socket and increments the registered
-counter in that same turn. Completion of the service and reclamation
-on the successful path remain open.
+counter in that same turn. [The return proof](HostCellWorkerFinish.lean)
+checks both returns, the saved caller and the release of each handle.
+[The ownership proof](HostCellWorkerBalance.lean) reaches completion
+with the parent at either tick 62 or tick 64. The worker drops the
+counter first, then the mutex. The completed task has no references
+and cannot run again. The parent retains both handles.
+
+[The byte check](HostCellDecisionBytes.lean) also checks that the
+first worker reply is nonpositive. It is `-1` on the reviewed tape.
+From the statistics constructor, every schedule reaches a unique
+outcome for each allocation oracle. Denying the first or second
+allocation gives status 2 after three or six turns. With both grants
+the parent reaches its step limit within 13 turns. No fairness premise
+is required. The parent can exhaust its budget before worker completion.
+
+[The positive path](HostCellPositiveProgram.lean) first reaches each
+worker order, then substitutes an admitted tape locally. At tick 27
+the parser has the exact written prefix as its loan. Both callers
+are saved and the worker's handles are parked outside the parser frame.
+The probe checks lengths 1, 2, 257 and 4,096 in both orders and rejects
+32 handoff edits. [The parser step](HostCellParserProgram.lean) instantiates
+the continuation using the actual saved callers and residual budget. It
+restores the handles and writes the checked answer to slot 22 or reaches
+the step limit at tick 64. The probe observed 12 returns at ticks 41, 50,
+54 and 63, and six cutoffs across both orders. The reviewed tape itself
+supplies no positive reply.
 
 ## Package checks for boxes and vectors
 

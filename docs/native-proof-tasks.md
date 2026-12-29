@@ -18973,7 +18973,7 @@ python3 -B "$audit/validator_bridge.py" --checked /tmp/s1-call-obligations \
   --work /tmp/s1-validator-bridge
 ```
 
-The audit checked 467 theorem declarations. [The graph probe](../formal/lean/audit/S1/ValidatorBridgeProbe.lean)
+The audit checked 2,927 theorem declarations. [The graph probe](../formal/lean/audit/S1/ValidatorBridgeProbe.lean)
 covered 202 functions and 162 edges across 15 Windows packages. It
 rejected all 161 edits that introduced a reverse edge between distinct
 functions. [The stack proof](../formal/lean/audit/S1/ValidatorBridgeStack.lean)
@@ -18983,12 +18983,55 @@ malformed calls and tested nine heap clauses. The call rules
 still require a proof that the supplied [symbolic contexts](../formal/lean/audit/S1/DataCallContexts.lean)
 hold at entry and are preserved during execution.
 
+The [indexed exchange](../formal/lean/audit/S1/DataCallContextBytes.lean)
+discharges those premises on a constructed 1,870-byte Core program.
+It exchanges two mutable elements of `[7, 9]` in four steps at depth
+one. The safety theorem permits any step limit, depth and driver fuel.
+Removing the row breaks the check. Giving both indices the same value
+regenerates a false row. The remaining work includes deriving contexts
+from arbitrary callers, including loops and nested loans.
+
+[The parameterized program](../formal/lean/audit/S1/DataCallGenericRun.lean)
+accepts any byte slice of length below 2^64 and any distinct pair of
+in-bounds positions. The result has the two bytes exchanged, the same
+length and all other positions unchanged. It takes exactly four ticks
+with depth at least one, four steps and four units of driver fuel.
+Each insufficient budget yields `limit`. These two constructed programs
+exercise `MemSwap` in the Lean machine. It has no published contract.
+
+[The single-loan program](../formal/lean/audit/S1/DataCallGenericSlice.lean)
+uses both published `SliceSwap` preconditions on 5,795 bytes of constructed
+Core. It permits equal indices. At individual checked calls the vector
+proofs establish the [push](../formal/lean/audit/S1/DataCallGenericPush.lean),
+[remove and extend](../formal/lean/audit/S1/DataCallGenericVector.lean)
+preconditions from concrete comparisons. They include a full vector,
+removal at the length, exact fill and overfill. None of the 15 Windows
+packages contains these four operations. `VecInsert` and `VecSwapRemove`
+still have no published preconditions.
+
+The [executable visitor](../formal/lean/audit/S1/ValidatorBridgeVisitor.lean)
+matched all 162 function edges in 1,701 iterator steps. The separate
+[lemma visitor](../formal/lean/audit/S1/ValidatorBridgeLemmas.lean) found
+one edge among five lemmas in 21 steps. The proofs cover nested blocks
+and arms, repeated targets and direct recursion. The two graphs stay
+separate. [The full check](../formal/lean/audit/S1/ValidatorBridgeSpecChecks.lean)
+also covers specification and refinement dependencies, including
+recursive types. Across 16 specification functions there were three
+edges. The five type slots included one refinement and no predicate
+edges. The constructed controls include a predicate self-dependency.
+
 The second command builds [the Rust comparison](../formal/lean/audit/S1/validator_bridge.rs)
 in a temporary workspace using the offline Cargo cache. It checks all
-3,596 ordered function pairs against the Lean edges, then removes one
-edge and adds a spurious reverse edge in separate controls. This check
-covers the E0910 function graph. Other validator diagnostics and the
-translation from source to Core remain separate obligations.
+3,798 ordered function pairs including self pairs, seven lemma pairs,
+16 specification rows and five type rows. The Rust validator rejected
+161 reverse edges, three missing decreases and a predicate self-dependency.
+Six changes to the expected edges were detected at their exact positions.
+[The store proof](../formal/lean/audit/S1/ValidatorBridgePlaceStore.lean)
+relates projection overlap to the facts retained after an assignment.
+Fourteen controls include differently named indices that select the same
+element and invalidate an old tag or vector length. The proof assumes
+the Raw typing, ownership, initialization and index checks. The general
+Rust validator and the translation from source to Core remain open.
 
 #### Static preparation and continuation of every Windows host site
 
@@ -19798,7 +19841,7 @@ python3 -B "$audit/echo_dispatch.py" --jobs 3 --work /tmp/s1-echo-dispatch \
 ```
 
 [The dispatch audit](../formal/lean/audit/S1/real_goals.md#echo-first-accept-and-worker-dispatch)
-checked 770 theorem declarations and eleven executable probes. After two
+checked 1,240 theorem declarations and 14 executable probes. After two
 grants, the parent takes 26 ordinary transitions to the first launch.
 The same scheduler handles refusal and grant. On grant, task 2 enters
 function 7 with both shared handles. The independent raw control replay
@@ -19824,11 +19867,42 @@ checked handoff and close premises, [the first read](../formal/lean/audit/S1/Hos
 resumes the worker on a positive status. A nonpositive status closes
 the socket and changes the counter from zero to one in the same turn.
 The worker probe exercised both scheduler orders and 20 reply and
-counter cases, rejecting six malformed cells and six malformed frames.
+counter cases, including 14 worker completions. It rejected six
+malformed cells and 62 bad frames. [The ownership proof](../formal/lean/audit/S1/HostCellWorkerBalance.lean)
+checks that after worker completion the parent retains one reference to
+each shared cell, with either order of the preceding tasks.
 
-The ordinary driver still refuses at site 12. The first open steps
-include scheduling through worker completion and shutdown, releasing
-the registry on success and lifting this host path to arbitrary replies.
+For the [checked Echo setup](../formal/lean/audit/S1/HostCellDecisionBytes.lean),
+the tape gives a first read of `-1`. The scheduler starts at the statistics
+constructor. Denying the first or second allocation exits with code 2
+in three or six turns respectively. Granting both reaches the parent's
+step limit in at most 13 turns, including any worker turns. The result
+covers every scheduling choice and proves a path to the unique terminal
+outcome from every reached state. A worker can finish before the parent
+hits the limit. The scheduler does not require that order.
+
+[Positive replies](../formal/lean/audit/S1/HostCellPositiveProgram.lean)
+are substituted locally at the worker boundary. The parser gets only
+the written prefix. The handoff probe checked eight reads across four
+lengths and rejected 32 changes. [The nested parser](../formal/lean/audit/S1/HostCellParserProgram.lean)
+returns to worker 7 with the checked value in slot 22 or reaches the
+original step limit. Both orders together gave 12 returns, six cutoffs
+and 36 negative controls, without consuming another host reply.
+
+The reviewed configuration has no connection limit. With a larger
+budget from the start, [the parent](../formal/lean/audit/S1/HostCellRunBytes.lean)
+reaches the second spawn request after exactly 106 transitions and
+84 ticks. Every smaller budget at the same depth stops with a step
+fault. The probe rejected all 84 short budgets, 19 altered sites and
+two occupied handle slots. [The second fork](../formal/lean/audit/S1/HostCellRunFork.lean)
+preserves task 2 and both registered cells. Grant creates task 3.
+Refusal leaves that slot free. Both branches were exercised at four
+positions of task 2.
+
+The ordinary driver still refuses at site 12. Open work includes
+execution after the parser returns, repeated accepts with arbitrary
+scheduling and host inputs, and shutdown with a finite connection
+limit and registry reclamation.
 Echo remains outside the complete package count.
 
 ### Remaining source-soundness work

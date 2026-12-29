@@ -1,4 +1,4 @@
-import HostCellWorkerProgram
+import HostCellDecisionBytes
 
 /-! Select the worker under both parent orders on the reviewed Core.
     Also feed admitted replies and counter values to the dispatched
@@ -47,16 +47,27 @@ private def trial (m : Mutex.Machine) (r : Mutex.Table) (x : Int) : IO Unit := d
         words[35]? == some (EchoCounter.word x) &&
         Tasks.Selection.readCell next 2 .atomic 3 == some (EchoCounter.word ((x+1) % (2:Int)^64)) do
       failTest "close and increment"
+    let terminal ← advance m next 2
+    let some (.done 14 result) := terminal.tasks.read 2 | failTest "worker failed to finish"
+    unless result == Raw.Full.unit &&
+        Tasks.Selection.readCell terminal 2 .atomic 3 == some (EchoCounter.word ((x+1) % (2:Int)^64)) &&
+        (Tasks.Selection.select m terminal 2 {}).isNone do failTest "completed worker changed the counter"
+    for bad in [{q with aux := fun i => if i == 7 then q.aux 1 else q.aux i},
+        {q with aux := fun _ => none},{q with ctrl := {q.ctrl with saved := []}},
+        {q with ctrl := {q.ctrl with ticks := 19}}] do
+      if (Tasks.Selection.select m (next.resume 2 14 bad) 2 {}).isSome then
+        failTest "malformed return"
 
 def main (args : List String) : IO Unit := do
   let [path] := args | failTest "expected reviewed Core"
   let bs := (← IO.FS.readBinFile path).data.toList
-  let some p := EchoLock.decode bs | failTest "decode"
+  let some (p,_) := Decision.inspect bs | failTest "unchecked first reply or setup"
   let some (s,_,_,z,_) := Accept.inspect p | failTest "setup"
   unless (EchoParent.Launch.inspect p).isSome && EchoHandoff.verify p && EchoClose.verify bs &&
       (Post.validate p z (Post.selected true)).isSome && (Post.validate p z (Post.selected false)).isSome do
     failTest "worker checks"
-  let m := Choices.machine p grant (WorkerTurn.service p)
+  let m := Decision.host p grant
+  IO.println s!"Echo first tape reply: {(WorkerTurn.first z).status}"
   let mut r := s.firstPool
   for _ in [:8] do r ← advance m r 1
   let child ← advance m r 2
@@ -76,4 +87,4 @@ def main (args : List String) : IO Unit := do
     for bad in [{w with ctrl := {w.ctrl with ticks := 2}},{w with aux := fun _ => none},
         {w with ctrl := {w.ctrl with saved := []}}] do
       if (Tasks.Selection.select m (turn.resume 2 14 bad) 2 {}).isSome then failTest "bad frame"
-  IO.println "Echo worker: 2 scheduler orders, 20 reply and counter cases, 6 bad cells and 6 bad frames rejected."
+  IO.println "Echo worker: 2 orders, 20 reply and counter cases, 14 completions, 6 bad cells and 62 bad frames rejected."
