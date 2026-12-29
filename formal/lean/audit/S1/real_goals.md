@@ -4558,6 +4558,50 @@ frames all five schedules passed through the callback at tick 94,
 recorded one received byte, incremented the counter and returned.
 This leaves other worker inputs and later interleavings open.
 
+### Windows question text and Echo retries
+
+[The paired reader](HostMixedPrintedPair.lean) checks the canonical
+Core and observer bytes. It renders each question independently
+from the regenerated line and checks the text at the same position
+as the unique identifier. All 847 questions in 15 Windows packages
+matched, including the 233 in Echo. The probe detected 847 changed
+conclusions, 659 binder renamings, 657 removed hypotheses and 75
+reversed example signs. Digest strings are labels here. This check
+does not establish that arbitrary Rust output has the right meaning.
+
+[The refusal paths](HostMixedRefusedProof.lean) account for the
+two shared allocations. A refusal returns U8 2 at tick 32 or 38,
+including the cleanup of the first allocation when needed. With
+both grants the first six dispatches lead to a live listener.
+Two recorded retry inputs expose a fault in the grant-only driver
+at this point. The probe reproduces the fault with all 24 tested
+policy choices. A different allocation policy cannot repair it.
+
+[The listener](HostTaskRetryFork.lean) uses the actual host reply.
+Each checked miss consumes one answer. From tick 38 the first miss
+returns at tick 54. Each further miss costs ten ticks. With k misses
+a successful accept reaches the first copy at 57 + 10k and the
+fork at 62 + 10k. The check covers both fork decisions and the
+captured worker argument. A lower clock can fail inside the loop.
+[The progress proof](HostTaskRetryProgress.lean) handles every
+finite prefix of misses, including an indefinitely retrying
+listener. It makes no fairness or eventual success assumption.
+
+[The combined theorem](HostMixedFuelCertificate.lean) uses a
+minimum of at least 57 and a service slice of at least 13. It
+retains the suffix obligations on a successful accept, at an
+unsupported read and outside the checked startup paths. For each
+unrecorded input, [the entry proof](HostMixedFuelWindow.lean)
+runs once with the step ceiling set to the fuel. A shorter clock
+can stop early. Whenever the scheduler is reached, the proof
+uses the exact handoff node and the caller's original clock.
+
+For the earlier renewable driver, [the cursor result](HostMixedPostLaunch.lean)
+requires stability on every safe reference run after launch.
+A failing reference schedule remains a failure. The executable
+check kept the cursor at two across 56 tables with four caller
+clocks. Stability for arbitrary continuations is still open.
+
 ## Package checks for boxes and vectors
 
 [The step comparison](HostHeapStepBudget.lean) applies to every

@@ -37750,8 +37750,8 @@ allows equal levels on calls and lock callbacks. Both check targets
 and effects. The [pricing rule](../formal/lean/audit/S1/HostTaskAllowance.lean)
 reserves enough for a new worker even if it starts at tick zero.
 
-The kernel replay checked 4,413 declarations and 1,105 named conclusions
-in 308 modules. Strict descent passed 251 edges in 14 Windows packages.
+The kernel replay checked 5,093 declarations and 1,316 named conclusions
+in 363 modules. Strict descent passed 251 edges in 14 Windows packages.
 It refused recursive `workspace` and two inserted cycles in Echo.
 The spawn check passed all 255 edges in all 15 packages and both
 same-task cycles. It rejected direct and indirect spawn cycles.
@@ -37997,6 +37997,23 @@ frames all five workers returned. Increasing the listener clock
 cannot eliminate a worker failure. The next obligations include
 arbitrary worker inputs, allocation changes after launch and
 safety of every later schedule.
+
+The same `task-levels` command now checks
+[the paired observer and retry proofs](../formal/lean/audit/S1/real_goals.md#windows-question-text-and-echo-retries).
+All **847 question texts** matched, including Echo. Seven probes
+checked edits to text and canonical bytes, retry counts through
+64, five grants after zero to nine misses, both fork decisions,
+72 allocation schedules, 24 grant-only faults and 24 overrides.
+At depth 13 the entry comparison checked 20 listener exits, six
+handoffs and 58 clock or fuel limits. All 56 sampled tables after
+launch kept the same allocation cursor.
+
+[The combined certificate](../formal/lean/audit/S1/HostMixedFuelCertificate.lean)
+removes checked misses from the scheduling obligations. It reduces
+unrecorded inputs to one ordinary execution per fuel and retains
+the original clock on every reachable handoff. Still open are
+the suffix after a grant, unrecognized reads and requests, worker
+safety on arbitrary tapes, and the general rules v2 theorem.
 
 #### Erased assertions and lemma calls
 

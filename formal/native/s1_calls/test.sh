@@ -79,6 +79,41 @@ reject probe task-levels HostTaskCoverageWindowsProbe bad
 sed 's/47 stale/46 stale/' issued >bad
 reject probe task-levels HostTaskEchoIssuedProbe bad
 reject probe task-levels HostTaskEchoIssuedProbe windows
+printf '%s\n' 'Echo listener returned to site 32 after 0, 1, 2, 9, 32 and 64 retries. Checked 11 clock limits and rejected 4 advice edits, a break and a changed callee.' >loops
+"$bin" probe task-levels HostTaskRetryBodyProbe loops >result
+test "$(cat result)" = ok
+sed 's/11 clock limits/10 clock limits/' loops >bad
+reject probe task-levels HostTaskRetryBodyProbe bad
+printf '%s\n' 'Echo consumed 0, 1, 2, 3 and 9 negative accepts before 5 grants. Checked 10 forks, 10 conversions, 18 short clocks and 5 changed entries.' >negative
+"$bin" probe task-levels HostTaskRetryPaymentProbe negative >result
+test "$(cat result)" = ok
+sed 's/18 short clocks/17 short clocks/' negative >bad
+reject probe task-levels HostTaskRetryPaymentProbe bad
+printf '%s\n' 'Matched 847 Ukehi question texts and unique lookups across 15 Windows releases, including 233 Echo questions. Detected 847 changed conclusions, 659 renamed binders, 657 missing hypotheses and 75 reversed example signs.' >printed
+"$bin" probe task-levels HostMixedPrintedProbe printed >result
+test "$(cat result)" = ok
+sed 's/657 missing/656 missing/' printed >bad
+reject probe task-levels HostMixedPrintedProbe bad
+printf '%s\n' 'Echo returned U8 2 at ticks 32 and 38, including atomic cleanup. Checked 3 unrestricted thresholds, 4 limit faults, one missing lock and launch at tick 57. Matched 72 alternative schedules with 30 denials, 14 limits and 28 launches.' >refused
+"$bin" probe task-levels HostMixedRefusedProbe refused >result
+test "$(cat result)" = ok
+sed 's/30 denials/29 denials/' refused >bad
+reject probe task-levels HostMixedRefusedProbe bad
+printf '%s\n' 'Echo checked 2 first-accept retries, 6 unrestricted prefixes and 24 original grant-only faults after 6 dispatches. Matched 24 policy overrides and rejected 5 changed inputs.' >before
+"$bin" probe task-levels HostMixedPairProbe before >result
+test "$(cat result)" = ok
+sed 's/24 policy/23 policy/' before >bad
+reject probe task-levels HostMixedPairProbe bad
+printf '%s\n' 'Echo detected both original wrapper reads and two unprepared exits. The allocation cursor stayed at 2 across 56 tables and four entry clocks.' >later
+"$bin" probe task-levels HostMixedPostLaunchProbe later >result
+test "$(cat result)" = ok
+sed 's/56 tables/55 tables/' later >bad
+reject probe task-levels HostMixedPostLaunchProbe bad
+printf '%s\n' 'Echo at depth 13 checked 84 entry runs, 20 listener exits, 6 handoffs and 58 limits. Rejected a changed program and a missing function.' >fuel
+"$bin" probe task-levels HostMixedFuelCertificateProbe fuel >result
+test "$(cat result)" = ok
+sed 's/58 limits/57 limits/' fuel >bad
+reject probe task-levels HostMixedFuelCertificateProbe bad
 printf '%s\n' 'Echo rejected 5 allocation layout changes. Cut 5 reference and 4 delegated prefixes at the first spawn, preserving 6 full runs on failed checks.' >query47
 "$bin" probe task-levels HostMixedQueriesProbe query47 >result
 test "$(cat result)" = ok
