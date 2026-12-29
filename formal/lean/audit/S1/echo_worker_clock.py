@@ -9,8 +9,20 @@ import echo_dispatch
 import real_goals as real
 
 machine = composition.machine
-ROOTS = ["HostCellContinuousPlay", "HostCellMinimumProgram", "HostCellShiftProgram"]
+ROOTS = ["HostCellContinuousPlay", "HostCellRaceFinish", "HostCellShiftProgram"]
 TARGETS = {
+    "Nested.After.Minimum.Prefix": (
+        "Slots.write Slots.checked Slots.loaded Slots.testByte readback Slots.save Slots.add "
+        "Slots.saveNew Slots.measure Slots.less Slots.endTest Slots.accept Slots.decline "
+        "At.step At.pay At.pop At.top At.cut compare accept decline At.advance At.choose "
+        "probe visit decideHead finish short one clock ending noRoom clocked parser complete "
+        "failed callback missing prefixMove steps result localRun"
+    ),
+    "Race": (
+        "shorter completes remaining bounded settles pair advance spentParent exchange late early "
+        "returns closed finishAfter finishBefore transport chosen later enabled sameAction quiet "
+        "positive relax forced fork grants follows denied fromBytes steps unique complete"
+    ),
     "Nested.After.Minimum": (
         "decrease lower setup loop compare taken enters sendCost source parser sending senderTime "
         "Frame.initial Frame.beginLoop Frame.guardValue Frame.taken Frame.enters Frame.frameCost "
@@ -26,6 +38,10 @@ TARGETS = {
     ),
 }
 CONTROLS = {
+    "HostCellRaceProbe": [
+        "Echo schedules: 2 allocation denials, both fork replies and 21 worker schedules.",
+        "Echo schedules checked parser ticks 50, 63 and 64, two parser edits and 21 absent tasks.",
+    ],
     "HostCellShiftProbe": [
         "Echo shift controls: callee ticks 8 and 18, 8 guard cutoffs, next sites 47 and 24.",
     ],

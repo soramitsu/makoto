@@ -20209,7 +20209,7 @@ python3 -B "$audit/echo_worker_clock.py" --jobs 3 --work /tmp/s1-echo-clock \
   --claims /tmp/s1-complete-claims --reviewed "$REVIEWED"
 ```
 
-The audit checked 530 declarations and four probes. On the reviewed
+The audit checked 885 declarations and five probes. On the reviewed
 64-tick allowance, [the lower bound](../formal/lean/audit/S1/HostCellMinimumProgram.lean)
 covers every admitted positive first receive containing a newline.
 The parser and sender each need at least 14 ticks to return.
@@ -20233,9 +20233,27 @@ completed at ticks 27, 106 and 300 in both orders at depth four
 with 700 ticks available. It checked a split line, a short write,
 counter wraparound and 36 invalid continuations. The theorem bounds
 every accepted sequence by the remaining worker time. It assumes
-the worker alone is selected in that sequence. Arbitrary inputs
-and interleavings, wake delivery and reclamation still need a joint
-proof.
+the worker alone is selected in that sequence. General scheduling, wake delivery and reclamation
+still need a joint proof.
+
+[The first-read proof](../formal/lean/audit/S1/HostCellPrefixProgram.lean)
+covers every admitted positive reply, including a full buffer with
+no newline. Without a newline the parser returns at tick 50 for one
+byte or tick 63 for two. Longer prefixes reach tick 64 at site 11.
+One byte reaches the lock with insufficient depth for the callback.
+Two bytes run out of steps in the worker before locking.
+
+[The scheduling theorem](../formal/lean/audit/S1/HostCellRaceFinish.lean)
+starts at the checked statistics constructor. It fixes the reviewed
+parent input and depth three, and supplies any admitted worker tape at
+the first worker action. It covers every task selection and both fork
+answers. Either allocation denial gives exit code 2 in three or six
+turns. With both grants, the sole terminal outcome is the step or
+depth limit within 13 turns. Every reached state has a path to its
+terminal result. No fairness assumption is needed. The probe covered
+21 worker schedules, both allocation denials and both fork answers.
+It rejected two parser changes and 21 absent tasks. The 64-tick
+bound does not establish behavior of a server with unbounded time.
 
 ### Remaining source-soundness work
 

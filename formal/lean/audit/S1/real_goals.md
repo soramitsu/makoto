@@ -3170,6 +3170,16 @@ theorem](HostCellContinuousPlay.lean) covers all results of repeated
 worker selections. It does not guarantee that the trace search
 succeeds on every input.
 
+[The first-read scheduler](HostCellRaceFinish.lean) fixes the tape
+at the worker's first action and then keeps the reached state.
+[The incomplete-line proof](HostCellPrefixTime.lean) covers every
+positive length, including 4,096. [The joint proof](HostCellRaceProgram.lean)
+includes every scheduler interleaving from the constructor pool
+under the reviewed 64 ticks and three frames. Allocation denial
+returns 2. Otherwise every maximal run reaches a resource limit.
+[The probe](HostCellRaceProbe.lean) exercises the counter, short
+incomplete lines, a full buffer, a complete line and both fork answers.
+
 ## Package checks for boxes and vectors
 
 [The step comparison](HostHeapStepBudget.lean) applies to every
