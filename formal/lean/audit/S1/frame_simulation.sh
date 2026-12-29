@@ -62,7 +62,7 @@ for name in arithmetic frames rvalues entry refinement; do
     cat "$logs/$script.txt"
 done
 
-printf '%s\n' FrameSlotControls FrameSlotRelation > "$logs/roots"
+printf '%s\n' FrameSlotControls FrameSlotRelation FrameHeapPaths > "$logs/roots"
 "$S1_PACKAGE" layers "$logs/roots" "$here" "$tree" > "$logs/all"
 cp "$here/frame_simulation.lean.inc" "$logs/check.lean"
 cp "$here/frame_slots.sh" "$here/frame_slots.rs.in" "$logs/"

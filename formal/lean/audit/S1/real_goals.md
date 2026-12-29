@@ -1764,8 +1764,25 @@ comparison uses the written values. Only pairs of declared usize
 slots contribute hypotheses. For a reached call, passing the
 generated questions supplies its checked site and description.
 [The controls](DataCallGuardRefresh.lean) use the swap row generator.
-The static traversal still needs to construct histories along every
-reachable path.
+[The traversal](DataCallGuardFlowScan.lean) now derives a list of
+available pairs for each reachable call in its fragment. The
+[loop check](DataCallGuardFlowLoop.lean) begins with all incoming
+pairs, intersects with the back edge and rechecks both blocks after
+losing a fact. Only the final traversal supplies rows. A branch
+tests the result of an adjacent equality or inequality between
+copies and keeps the pairs common to its two exits.
+
+[The proof](DataCallGuardFlowTrace.lean) relates every continuing
+machine prefix to a stack of residual blocks and loop phases. The
+first return to a saved frame restores its outstanding proof.
+[The entry checker](HostEntrySafety.lean) accepts either guarded
+scan and requires the same call premise for every input stream.
+[Three-index controls](DataCallGuardFlowExamples.lean) check both
+pairs before and after a nested call and an index update. The
+checker drops the affected pair on a write in just one branch or on
+a later iteration. It refuses stale and reversed comparisons even
+when the ordinary type check accepts the program. The new route
+does not handle switches, breaks or continues.
 
 [The series proof](DataCallGuardSeries.lean) checks a decoded caller
 that interleaves three swaps with Boolean output and byte input.
@@ -3184,10 +3201,53 @@ task table. Each appears twice while both tasks hold a pair. After
 the worker releases the counter and then the mutex, only the parent's
 pair remains. Every split of an accepted replay gives the reference
 counts at that prefix and the net registry change for the rest of the
-replay. This assumes consecutive worker selections. [The probe](HostCellContinuousRoundsProbe.lean)
-checks every prefix of six runs. It also checks wrong handles and
-invalid ordinary values in either worker slot, and detects missing,
-substituted and stale references after completion.
+replay. [The probe](HostCellContinuousRoundsProbe.lean) checks every
+prefix of six runs. It also checks wrong handles and invalid ordinary
+values in either worker slot, and detects missing, substituted and
+stale references after completion.
+
+[The commutation proof](HostCellRelayCommute.lean) shows that updating
+another task's continuation leaves both acceptance and refusal of the
+worker replay unchanged when the shared cells are untouched.
+[The combined scheduler](HostCellRelaySelect.lean) starts after the
+worker receives its tape and capacity. Only the worker holds the mutex
+in slot 1 at these boundaries. The scheduler uses that fact to select
+the continuous worker action or the checked parent action.
+[The parent](HostCellRelayParent.lean) converts the spawn answer to
+the source option, advancing from tick 62 to 64. A further parent
+selection faults at its original limit.
+
+[The insertion proof](HostCellRelayInsert.lean) places this conversion
+at any boundary of a successful worker replay, even after completion.
+It identifies the exact result and preserves the reference counts.
+[The step proof](HostCellRelayAdvance.lean) covers every task choice
+when a complete worker replay exists, including a second parent
+selection before worker completion. [The bound](HostCellRelayBounds.lean)
+for a worker that finishes in `n` turns is `n+2` scheduler actions if
+the conversion is pending and `n+1` otherwise. Both bounds are attained.
+Every maximal schedule in this phase ends at the parent limit.
+[The initial states](HostCellRelaySchedule.lean) follow from inspected
+bytes in both granted orders.
+
+[The payload proof](HostCellRelayCells.lean) starts with a valid
+statistics record and a 64-bit counter. It proves that a selected
+live worker has a continuing scheduler step exactly when the replay
+returns that table. Updates preserve the two cell conditions.
+[Each continuing action](HostCellRelayBudget.lean) reduces the sum
+of the worker's remaining ticks and the possible parent selections.
+[Every running state](HostCellRelayPartial.lean) matches a successful
+worker prefix with at most one parent conversion. The reference counts
+remain aligned, including on paths where the next worker turn fails.
+
+[For any admitted tape](HostCellRelayTapes.lean) and worker step budget
+`B`, the worker starts at tick one. The schedule has at most
+`max(0, B - 1) + 2` actions with the parent conversion pending or
+`max(0, B - 1) + 1` after conversion. [The verdict](HostCellRelayFinal.lean)
+separates the parent's actual cutoff from the model's invalid fallback.
+The latter is reachable exactly when the replay refuses a live worker
+turn. A complete worker replay rules out that fallback. A refusal
+leaves source behavior open, including whether the worker finishes.
+The parent still has its original 64-tick budget.
 
 [External wrapper accounting](HostCellAliases.lean) uses distinct names
 for the mutex and counter, with their payloads kept in the scheduler.
@@ -3486,6 +3546,27 @@ Both entries return true for every `u32` input given sufficient resources.
 [The probe](DataErasedForallProbe.lean) compares another 44 published
 questions from prost slots 21 and 47.
 
+[Nested proof steps](DataErasedTree.lean) under a quantified assertion
+can use branches, local proofs and lemma calls. The branch tests guard
+their exported facts. All instantiated lemma conclusions have separate
+obligations. [The nested fixture](DataErasedTree.mkt) checks this rule
+under dependent bounds and an optional guard. Its 13 body questions
+and three lemma laws hold, with a true return for every `u32` input
+given sufficient resources.
+
+[The ghost match proof](DataErasedChoice.lean) covers any number of
+tests followed by a wildcard, with no payload bindings. Every arm
+contributes only implications guarded by its test.
+[The match fixture](DataErasedChoice.mkt) exercises five matches,
+including one inside a local assertion proof. It discharges 14 questions
+for an entry that returns true for every `u32` with enough resources.
+
+[The snapshot rule for local proofs](DataErasedLocals.lean)
+supports leading snapshots of integer arrays and slices inside
+`assert ... by`. It keeps the fresh variables and facts inside the proof.
+[A fixture](DataErasedLocals.mkt) uses three such bindings, including
+one in a branch, and checks the empty ghost slots at every runtime step.
+
 [The fixed-width writer proof](DataErasedLittleVerify.lean) covers
 prost slots 20 and 21 on the original bytes. It checks the
 [source contracts](DataErasedLittleContract.lean) and the
@@ -3528,8 +3609,8 @@ on a failed read. [The composition](DataErasedVarintPublicRoundtrip.lean)
 shows that either mode recovers every written `u64` at an arbitrary
 offset with arbitrary surrounding bytes. [The probe](DataErasedVarintPublicProbe.lean)
 also checks truncated, overflowing and non-minimal inputs.
-General proof-local bindings, arbitrary inner proof steps and
-specification functions also remain open.
+Other proof-local bindings, nested universal assertions, named
+pattern bindings and arbitrary specification functions also remain open.
 
 [The entry theorem](HostCellJoinedProgram.lean) connects that
 scheduler to the real ordinary entry at slot 10. It uses the

@@ -1,4 +1,4 @@
-import DataErasedForall
+import DataErasedLocals
 
 /-! Executable ghost blocks without local bindings. Each branch gets
     its own facts, and only guarded implications escape the join.
@@ -9,19 +9,6 @@ open Schema
 set_option autoImplicit false
 set_option maxHeartbeats 6500000
 set_option maxRecDepth 8192
-
-structure Added where
-  facts : List Term
-  goals : List Obligation
-
-def Added.apply (d : Added) (σ : Sym) := {σ with facts := σ.facts ++ d.facts}
-
-def Added.append (d e : Added) : Added := ⟨d.facts ++ e.facts,d.goals ++ e.goals⟩
-
-def merge (test : Term) (yes no : Added) : List Term :=
-  .bin .or test test.not :: (yes.facts.map test.imp ++ no.facts.map test.not.imp)
-
-abbrev Walk := Sym → List GhostStmt → Option Added
 
 def one (p : Program) (f : Func) (entry : List (Option Term)) (go : Walk)
     (σ : Sym) (site : Nat) (kind : GhostKind) : Option Added := do
@@ -42,12 +29,17 @@ def one (p : Program) (f : Func) (entry : List (Option Term)) (go : Walk)
     return ⟨merge test left right,σ.duties (some site) ds ++ left.goals ++ right.goals⟩
   | .AssertBy prop steps =>
     let ds ← defined p env σ.scope prop
-    let inner ← go σ steps
     let t ← render p env true prop
-    return ⟨[t],σ.duties (some site) ds ++ inner.goals ++ [(inner.apply σ).raise site .assertion t]⟩
+    let gs ← Scoped.prove p f go site t steps σ
+    return ⟨[t],σ.duties (some site) ds ++ gs⟩
   | .AssertForall bs g a steps =>
     let (t,gs) ← Universal.generate p σ site env bs g a steps
     return ⟨[t],gs⟩
+  | .Match subject branches =>
+    let ds ← defined p env σ.scope subject
+    let a ← render p env false subject
+    let (tests,inside) ← Choice.arms p subject.ty a go σ branches []
+    return ⟨Term.anyOf tests :: inside.facts,σ.duties (some site) ds ++ inside.goals⟩
   | _ => none
 
 def many (p : Program) (f : Func) (entry : List (Option Term)) : Nat → Walk
@@ -69,33 +61,6 @@ variable [Meaning] {p : Program} {f : Func} {entry : List (Option Term)}
     {σ : Sym} {ρ : Valuation} {s : Store} {ℓ : Nat → Nat} {d : Added}
     {site : Nat} {total : Bool} {k : GhostKind} {go : Walk}
 
-theorem add (h : Holds p f ℓ ρ σ s) (facts : ∀ t ∈ d.facts, t.holds p ρ) :
-    Holds p f ℓ ρ (d.apply σ) s := by
-  refine ⟨h.fine,?_,h.sim,h.shape,h.long⟩
-  intro g mem
-  rcases List.mem_append.mp mem with old|new
-  · exact h.facts g old
-  · exact facts g new
-
-theorem joined {test : Term} {yes no : Added}
-    (left : test.holds p ρ → ∀ g ∈ yes.facts, g.holds p ρ)
-    (right : test.not.holds p ρ → ∀ g ∈ no.facts, g.holds p ρ) :
-    ∀ g ∈ merge test yes no, g.holds p ρ := by
-  intro g mem
-  rcases List.mem_cons.mp mem with rfl|more
-  · rw [Term.holdsOr,Term.holdsNot]; exact Classical.em _
-  rcases List.mem_append.mp more with first|second
-  · obtain ⟨t,here,rfl⟩ := List.mem_map.mp first
-    rw [Term.imp,Term.holdsImp]
-    exact fun ht => left ht t here
-  · obtain ⟨t,here,rfl⟩ := List.mem_map.mp second
-    rw [Term.imp,Term.holdsImp]
-    exact fun ht => right ht t here
-
-def Proved (p : Program) (f : Func) (go : Walk) : Prop :=
-  ∀ {σ code d total ℓ ρ s}, go σ code = some d → Sound p total d.goals →
-    Holds p f ℓ ρ σ s → ∀ t ∈ d.facts, t.holds p ρ
-
 theorem checked (ih : Proved p f go) (ok : one p f entry go σ site k = some d)
     (sound : Sound p total d.goals) (h : Holds p f ℓ ρ σ s) :
     ∀ t ∈ d.facts, t.holds p ρ := by
@@ -113,15 +78,17 @@ theorem checked (ih : Proved p f go) (ok : one p f entry go σ site k = some d)
   · obtain ⟨_,_,_,_,_,a,_,b,rfl⟩ := ok
     exact joined (fun ht => ih a sound.left.right (h.learn ht))
       (fun ht => ih b sound.right (h.learn ht))
-  · obtain ⟨_,_,_,inner,_,_,rfl⟩ := ok
-    have inside := add h (ih inner sound.left.right h)
+  · obtain ⟨_,_,_,_,_,inner,rfl⟩ := ok
     intro t mem
     cases List.mem_singleton.mp mem
-    exact sound.right _ (.head _) (.inr (by simp [Sym.raise])) ρ inside.fine inside.facts
+    exact Scoped.proved ih inner sound.right h
   · obtain ⟨⟨_,_⟩,run,rfl⟩ := ok
     intro t mem
     cases List.mem_singleton.mp mem
     exact Universal.generated run sound h.fine h.facts
+  · obtain ⟨_,_,_,_,⟨tests,inside⟩,run,rfl⟩ := ok
+    obtain ⟨coverage,facts⟩ := Choice.covered ih run sound.right h
+    exact List.forall_mem_cons.mpr ⟨anyHolds.mpr (by simpa using coverage),facts⟩
 
 theorem valid (p : Program) (f : Func) (entry : List (Option Term)) (n : Nat) :
     Proved p f (many p f entry n) := by
@@ -149,7 +116,6 @@ theorem valid (p : Program) (f : Func) (entry : List (Option Term)) (n : Nat) :
       · exact a t left
       · exact b t right
 
-#print axioms joined
 #print axioms checked
 #print axioms valid
 end Makoto.S1.Raw.Full.Goal.Erased

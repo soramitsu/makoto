@@ -1,25 +1,17 @@
-import DataErasedArbitrary
+import DataErasedTree
 
-/-! Universal assertions may contain local assertions. Their hypotheses
-    stay inside the quantified proof. Only the closed implication escapes. -/
+/-! Universal assertions may contain local assertions, branches and
+    checked lemma applications. Only the closed implication escapes. -/
 namespace Makoto.S1.Raw.Full.Goal.Erased.Universal
 open Schema
 set_option autoImplicit false
 set_option maxHeartbeats 5500000
 set_option maxRecDepth 8192
 
-def claim (σ : Sym) (S : Scope) (site : Nat) (t : Term) : Obligation :=
-  ⟨some site,.assertion,σ.binders ++ S.opened,S.facts,t⟩
-
-def justify (p : Program) (σ : Sym) (site : Nat) (E : Env) (t : Term) :
-    List GhostStmt → Scope → Option (List Obligation)
-  | [],S => some [claim σ S site t]
-  | ⟨.Assert a _,j,_⟩::rest,S => do
-    let ds ← defined p E S a
-    let u ← render p E true a
-    let more ← justify p σ site E t rest (S.assume [u])
-    return σ.duties (some j) ds ++ claim σ S j u :: more
-  | _::_,_ => none
+def justify (p : Program) (σ : Sym) (site : Nat) (E : Env) (t : Term)
+    (steps : List GhostStmt) (S : Scope) : Option (List Obligation) := do
+  let d ← gather p σ E steps S
+  return d.goals ++ [claim σ (S.assume d.facts) site t]
 
 def conclude (p : Program) (σ : Sym) (site : Nat) (a : Spec) (steps : List GhostStmt) : Check :=
   fun E S => do
@@ -59,27 +51,12 @@ def body (p : Program) (g : Option Spec) (a : Spec) (v : View) : Prop :=
   | none => (mean p v a).yes
   | some c => (mean p v c).yes → (mean p v a).yes
 
-theorem Ready.learn (h : Ready p ρ E S v) (yes : t.holds p ρ) : Ready p ρ E (S.assume [t]) v := by
-  refine ⟨h.shown,h.fine,fun u mem => ?_⟩
-  rcases List.mem_append.mp mem with prior|added
-  · exact h.facts u prior
-  · cases List.mem_singleton.mp added
-    exact yes
-
 theorem justified (h : Ready p ρ E S v) (ok : justify p σ site E t steps S = some gs)
     (sound : Sound p total gs) : t.holds p ρ := by
-  induction steps generalizing S gs with
-  | nil =>
-    simp only [justify,Option.some.injEq] at ok
-    subst gs
-    exact sound _ (.head _) (.inr (by simp [claim])) ρ h.fine h.facts
-  | cons step rest ih =>
-    obtain ⟨k,j,sp⟩ := step
-    cases k <;> simp only [justify,Option.bind_eq_bind,Option.bind_eq_some_iff,Option.pure_def,
-      Option.some.injEq] at ok <;> try contradiction
-    obtain ⟨_,_,u,_,_,more,rfl⟩ := ok
-    have got : u.holds p ρ := sound.right _ (.head _) (.inr (by simp [claim])) ρ h.fine h.facts
-    exact ih (h.learn got) more fun x mem => sound.right x (.tail _ mem)
+  simp only [justify,Option.bind_eq_bind,Option.bind_eq_some_iff,Option.pure_def,Option.some.injEq] at ok
+  obtain ⟨d,made,rfl⟩ := ok
+  have done := h.join (gathered h made sound.left)
+  exact sound.right _ (.head _) (.inr (by simp [claim])) ρ done.fine done.facts
 
 theorem concluded : Concludes p total (conclude p σ site a steps) (fun v => (mean p v a).yes) := by
   intro ρ E S v gs h ok sound

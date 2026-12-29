@@ -19,6 +19,10 @@ PROOF = "DataErasedVarintPublicRoundtrip"
 PARENTS = ("DataBytes", "DataGoalReturn", "DataCallPlaces", "DataGoalMeaning")
 TARGETS = (
     "joined",
+    "Choice.guarded",
+    "Choice.exhaustive",
+    "Choice.covered",
+    "Scoped.proved",
     "checked",
     "valid",
     "erased",
@@ -130,6 +134,8 @@ TARGETS = (
     "Decimal.result",
     "Decimal.verified",
     "Universal.Ready.extend",
+    "Universal.Ready.join",
+    "Universal.gathered",
     "Universal.universal",
     "Universal.justified",
     "Universal.guardedConclusion",
@@ -487,7 +493,19 @@ def interleaved_edits(tree, compiled):
 
 
 def production(
-    tree, jobs, prost, echo, fixture, branch, amount, mixed, nested, universal
+    tree,
+    jobs,
+    prost,
+    echo,
+    fixture,
+    branch,
+    amount,
+    mixed,
+    nested,
+    universal,
+    branched,
+    patterns,
+    scoped,
 ):
     source = tree / "source"
     source.mkdir()
@@ -536,6 +554,9 @@ def production(
         (prost, ["9", "10", "11", "12", "15", "17"]),
         (universal, ["5", "6"]),
         (prost, ["21", "47"]),
+        (branched, ["5"]),
+        (patterns, ["5"]),
+        (scoped, ["5"]),
         (prost, ["20"]),
         (prost, ["7", "8", "23", "30", "31"]),
     ]:
@@ -565,15 +586,41 @@ def check(args):
     mixed = compile_package(tree, compiler, "ghostmatch", "DataErasedMatch")
     nested = compile_package(tree, compiler, "ghosttable", "DataErasedTable")
     universal = compile_package(tree, compiler, "ghostforall", "DataErasedForall")
+    branched = compile_package(tree, compiler, "ghosttree", "DataErasedTree")
+    patterns = compile_package(tree, compiler, "ghostchoice", "DataErasedChoice")
+    scoped = compile_package(tree, compiler, "ghostlocals", "DataErasedLocals")
     original = (prost, amount, echo, fixture)
     changes = list(edits(tree, fixture))
     mixed_changes = list(interleaved_edits(tree, mixed))
     files = {
         p: p.read_bytes()
-        for p in (*original, branch, mixed, nested, universal, *changes, *mixed_changes)
+        for p in (
+            *original,
+            branch,
+            mixed,
+            nested,
+            universal,
+            branched,
+            patterns,
+            scoped,
+            *changes,
+            *mixed_changes,
+        )
     }
     expected = production(
-        tree, args.jobs, prost, echo, fixture, branch, amount, mixed, nested, universal
+        tree,
+        args.jobs,
+        prost,
+        echo,
+        fixture,
+        branch,
+        amount,
+        mixed,
+        nested,
+        universal,
+        branched,
+        patterns,
+        scoped,
     )
     rows = execute(tree, "DataErasedProbe.lean", *original)
     runtime = execute(
@@ -605,11 +652,18 @@ def check(args):
         execute(tree, "DataErasedDecimalProbe.lean", amount) == [digits],
         "decimal width verification changed",
     )
-    forall = execute(tree, "DataErasedForallProbe.lean", universal, prost)
+    forall = execute(
+        tree, "DataErasedForallProbe.lean", universal, prost, branched, patterns, scoped
+    )
     assertions = (
         "13 goals proved, 2 verified entries, 10 matched returns, 30 matched limits, "
         "13 false claims, 10 missing contexts, 2 unsupported reads and 13 decoded edits rejected, "
-        "44 proST rows"
+        "44 proST rows, 16 nested goals proved with 5 matched returns, 15 limits, "
+        "16 false claims, 14 stripped contexts and 10 decoded edits rejected, "
+        "14 match goals proved with 5 matched returns, 15 limits, 14 false claims, "
+        "12 stripped contexts and 11 decoded edits rejected, "
+        "12 local goals proved with 5 matched returns, 15 limits, 12 false claims, "
+        "10 stripped contexts and 10 decoded edits rejected"
     )
     require(forall and forall[-1] == assertions, "universal assertion results changed")
     writers = execute(tree, "DataErasedLittleProbe.lean", prost)
@@ -649,14 +703,14 @@ def check(args):
         + writers[:-1]
         + callees[:-1]
         == expected
-        and len(expected) == 419,
+        and len(expected) == 461,
         "ordered Ukehi obligations changed",
     )
     require(
         all(p.read_bytes() == data for p, data in files.items()), "changed Core bytes"
     )
     print(
-        "392 Ukehi rows matched, 7 additional nested sites, 24 scalar goals proved, "
+        "431 Ukehi rows matched, 7 additional nested sites, 24 scalar goals proved, "
         "4 executions and 22 rejected edits"
     )
     print(summary)

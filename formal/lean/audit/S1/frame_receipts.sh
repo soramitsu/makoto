@@ -82,7 +82,7 @@ collect() {
 }
 input=$logs/inputs
 collect "$input"
-printf '%s\n' FrameReceiptUnique FrameRawProjection > "$logs/roots"
+printf '%s\n' FrameReceiptCoverage FrameRawProjection > "$logs/roots"
 "$S1_PACKAGE" layers "$logs/roots" "$s1" "$tree" > "$logs/all"
 cp "$input/check.lean" "$logs/check.lean"
 cp "$input/FrameRawPinned.lean" "$input/FrameRawRelease.lean" "$input/FrameReceiptExecution.lean" "$tree/"

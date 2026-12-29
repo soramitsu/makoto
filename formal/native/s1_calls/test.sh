@@ -26,10 +26,14 @@ while read -r job plan audit; do
     "$bin" audit "$job" >audit.lean
     printf '%s  plan.json\n%s  audit.lean\n' "$plan" "$audit" | shasum -a 256 -c - >/dev/null
 done <"$here/cases.tsv"
-printf 'Echo rounds completed at ticks 27, 106 and 300 in both orders.\nEcho rounds checked split input, wraparound and 36 refused continuations.\nEcho worker rights: 6 complete releases, 12 occupied slots and 12 wrong handles refused.\nEcho worker ownership matched 26 prefixes and detected 18 edited task tables.\n' >rounds
+printf 'Echo rounds completed at ticks 27, 106 and 300 in both orders.\nEcho rounds checked split input, wraparound and 36 refused continuations.\nEcho worker rights: 6 complete releases, 12 occupied slots and 12 wrong handles refused.\nEcho worker ownership matched 26 prefixes and detected 18 edited task tables.\nEcho interleaving checked 13 parent conversions, 26 cutoffs and 3 resumed completions.\nEcho worker replay refused 5 live selections at zero budget or after a counter update.\n' >rounds
 "$bin" probe echo-worker-clock HostCellContinuousRoundsProbe rounds >result
 test "$(cat result)" = ok
 reject probe echo-dispatch HostCellContinuousRoundsProbe rounds
+sed 's/26 cutoffs/25 cutoffs/' rounds >bad
+reject probe echo-worker-clock HostCellContinuousRoundsProbe bad
+sed 's/5 live selections/4 live selections/' rounds >bad
+reject probe echo-worker-clock HostCellContinuousRoundsProbe bad
 sed 's/26 prefixes/25 prefixes/' rounds >bad
 reject probe echo-worker-clock HostCellContinuousRoundsProbe bad
 sed 's/12 occupied slots/11 occupied slots/' rounds >bad

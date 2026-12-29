@@ -8,7 +8,7 @@ run_cmd do
   let allowed := #[`propext, `Quot.sound, `Classical.choice]
   let mut checked : Array Name := #[]
   for mod in #[`FrameReceiptWidth, `FrameReceiptInput, `FrameReceiptUnique,
-               `FrameReceiptExecution] do
+               `FrameReceiptCoverage, `FrameReceiptExecution] do
     let some i := env.getModuleIdx? mod | throwError "missing module {mod}"
     let some data := env.header.moduleData[i]? | throwError "missing declarations in {mod}"
     let before := checked.size
@@ -23,7 +23,8 @@ run_cmd do
     if checked.size == before then throwError "no theorems in {mod}"
   for key in #[`widths, `recovered, `individual, `series, `complete, `unique, `sameReceipt,
                `sameSeries, `exactInput, `callbacks, `equivalent, `original, `deterministic,
-               `reports, `correct] do
+               `reports, `correct, `batch, `observation, `reconstruct, `hostRelease,
+               `observedHost, `realization] do
     unless checked.contains (`Makoto.S1.ScalarHost.Intake ++ key) do
       throwError "missing theorem Makoto.S1.ScalarHost.Intake.{key}"
-  logInfo m!"Audited {checked.size} theorem declarations in four verifier input modules."
+  logInfo m!"Audited {checked.size} theorem declarations in five verifier input modules."

@@ -113,10 +113,145 @@ private def prost (bs : List UInt8) : IO Unit := do
     IO.println s!"function {i}"
     for row in erasedRows p f original do IO.println row
 
+private def treeEdit (q : Schema.Program) (ticks : Nat := 5) : IO Unit := do
+  let some (n,w) := Windows.CoreBytes.encode 512 (Schema.encode q) | failed "nested encode"
+  let bytes := (List.range n).map fun j => (w >>> (8*j)).toUInt8
+  let some decoded := Erased.read bytes | failed "nested decode"
+  if (Erased.Universal.verify bytes (· == 5) id 64 5 .U32).isSome then failed "bad tree"
+  run decoded 5 ticks 1 17
+
+private def treeChanges (p : Schema.Program) (f : Func) : IO Unit := do
+  let some code := f.body | failed "tree body"
+  let some x := code[1]? | failed "range tree"
+  let .Ghost (.AssertForall [j,k] none a [root]) := x.kind | failed "dependent binders"
+  let .If test [first] [other] := root.kind | failed "outer branch"
+  let .AssertBy aim [child] := first.kind | failed "local proof"
+  let .LemmaCall i args := child.kind | failed "nested lemma"
+  let some y := code[2]? | failed "guarded tree"
+  let .Ghost (.AssertForall bs (some guard) b [step]) := y.kind | failed "guarded binder"
+  let .If criterion onYes onNo := step.kind | failed "inner branch"
+  let set := fun (n : Nat) (stmt : Stmt) (kind : GhostKind) =>
+    let edited := code.set n {stmt with kind := .Ghost kind}
+    {p with fns := p.fns.set 5 {f with body := some edited}}
+  let left := fun (target : Spec) (task : GhostKind) =>
+    let proof := {first with kind := .AssertBy target [{child with kind := task}]}
+    set 1 x (.AssertForall [j,k] none a [{root with kind := .If test [proof] [other]}])
+  let branch := fun (test : Spec) => {step with kind := .If test onYes onNo}
+  let falsehood := {a with kind := .Bool false}
+  for bad in [left falsehood child.kind,left aim (.Assume aim),left aim (.LemmaCall i []),
+      left aim (.LemmaCall i args.reverse),set 1 x (.AssertForall [k,j] none a [root]),
+      set 2 y (.AssertForall bs none b [step]),
+      set 2 y (.AssertForall bs (some guard) b [branch {criterion with kind := .Bool true}]),
+      set 2 y (.AssertForall bs (some guard) b [{step with kind := .If criterion onNo onYes}])] do
+    treeEdit bad
+  let some law := p.lemmas[i]? | failed "lemma"
+  let some conclusion := law.ensures.head? | failed "conclusion"
+  for bad in [{law with body := none},
+      {law with ensures := [{conclusion with prop := falsehood}]}] do
+    treeEdit {p with lemmas := p.lemmas.set i bad}
+
+private def tree (bs : List UInt8) : IO Unit := do
+  let some (p,f,_) := Erased.Universal.verify bs (· == 5) id 64 5 .U32 | failed "tree verification"
+  let some gs := Erased.goals p f 64 | failed "tree goals"
+  let raw := gs.filter fun g => decide (g.cls ≠ .lemmaLaw)
+  unless raw.length == 13 && gs.length == 16 do failed "tree row count"
+  IO.println "function 5"
+  for row in erasedRows p f raw do IO.println row
+  let mut stripped := 0
+  for g in gs do
+    if Erased.Universal.admits {g with claim := .prop false} then failed "false tree claim"
+    if !Erased.Universal.admits {g with hyps := []} then stripped := stripped + 1
+  unless stripped == 14 do failed "tree premise count"
+  for x in [0,1,2,128,4294967295] do run p 5 5 1 x
+  treeChanges p f
+
+private def matchChanges (p : Schema.Program) (f : Func) : IO Unit := do
+  let some code := f.body | failed "match body"
+  let some x := code[3]? | failed "integer match"
+  let .Ghost (.Match num [a,b,other]) := x.kind | failed "integer arms"
+  let [one] := a.steps | failed "first arm"
+  let .Assert prop _ := one.kind | failed "first assertion"
+  let some y := code[5]? | failed "option match"
+  let .Ghost (.Match opt [hit,miss]) := y.kind | failed "option arms"
+  let some z := code[6]? | failed "enum match"
+  let .Ghost (.Match tag [first,wild]) := z.kind | failed "enum arms"
+  let set := fun (i : Nat) (stmt : Stmt) (s : Spec) (arms : List GhostArm) =>
+    let edited := code.set i {stmt with kind := .Ghost (.Match s arms)}
+    {p with fns := p.fns.set 5 {f with body := some edited}}
+  let changed := fun (value : SpecPattern) => set 3 x num [{a with pattern := value},b,other]
+  let named : Binder := ⟨0,"value",.Int .U32,none⟩
+  for bad in [set 3 x num [],set 3 x num [a,b],set 3 x num [other,b,other],
+      changed .None,changed (.Int "2"),changed (.Bool true),
+      set 3 x num [{a with steps := b.steps},b,other],
+      set 3 x num [{a with steps := [{one with kind := .Assume prop}]},b,other],
+      set 5 y opt [{hit with pattern := .Some (some named)},miss],
+      set 6 z tag [{first with pattern := .Variant 9},wild],
+      set 6 z tag [{first with pattern := .Bind 0 [none]},wild]] do
+    treeEdit bad 9
+
+private def choices (bs : List UInt8) : IO Unit := do
+  let some (p,f,_) := Erased.Universal.verify bs (· == 5) id 64 5 .U32 | failed "match verification"
+  let some gs := Erased.goals p f 64 | failed "match goals"
+  unless gs.length == 14 do failed "match count"
+  IO.println "function 5"
+  for row in erasedRows p f gs do IO.println row
+  let mut stripped := 0
+  for g in gs do
+    if Erased.Universal.admits {g with claim := .prop false} then failed "false match claim"
+    if !Erased.Universal.admits {g with hyps := []} then stripped := stripped + 1
+  unless stripped == 12 do failed "match premise count"
+  for x in [0,1,2,128,4294967295] do run p 5 9 1 x
+  matchChanges p f
+
+private def localChanges (p : Schema.Program) (f : Func) : IO Unit := do
+  let some code := f.body | failed "local body"
+  let some point := code[3]? | failed "local proof"
+  let .Ghost (.AssertBy prop [a,b,u,v]) := point.kind | failed "proof statements"
+  let .Let dst term := a.kind | failed "local binding"
+  let .View src := term.kind | failed "local view"
+  let .AssertForall range guard body steps := u.kind | failed "local assertion"
+  let edit := fun (items : List GhostStmt) =>
+    code.set 3 {point with kind := .Ghost (.AssertBy prop items)}
+  let first := fun (j : Nat) (t : Spec) => edit [{a with kind := .Let j t},b,u,v]
+  let wrong := {term with kind := .View {src with ty := .Array (.Int .U32) 3}}
+  let falsehood := {body with kind := .Bool false}
+  let leaked := code.set 5 {point with kind := .Ghost u.kind}
+  for change in [edit [b,u,v],edit [a,u,v],edit [a,b,a,u,v],edit [a,u,b,v],first 0 term,
+      first 5 term,first dst wrong,first dst {term with ty := .Seq (.Int .U8)},
+      edit [a,b,{u with kind := .AssertForall range guard falsehood steps},v],leaked] do
+    treeEdit {p with fns := p.fns.set 5 {f with body := some change}} 8
+
+private def localProofs (bs : List UInt8) : IO Unit := do
+  let some (p,f,_) := Erased.Universal.verify bs (· == 5) id 64 5 .U32 | failed "locals verification"
+  let some gs := Erased.goals p f 64 | failed "local goals"
+  unless gs.map (·.binders.length) == [6,7,7,7,7,5,6,6,4,4,4,4] do failed "local scopes"
+  IO.println "function 5"
+  for row in erasedRows p f gs do IO.println row
+  let mut stripped := 0
+  for g in gs do
+    if Erased.Universal.admits {g with claim := .prop false} then failed "false local claim"
+    if !Erased.Universal.admits {g with hyps := []} then stripped := stripped + 1
+  unless stripped == 10 do failed "local premise count"
+  for x in [0,1,2,128,4294967295] do
+    run p 5 8 1 x
+    let .success out := Calls.enter p 5 (Erased.argument x) ⟨8,1⟩ 9 | failed "local run"
+    for step in out.history do
+      for i in [4,5,6] do
+        unless step.live.store.locals[i]? == some empty do failed "ghost slot changed"
+  localChanges p f
+
 def main (args : List String) : IO Unit := do
-  let [path,lib] := args | failed "expected ghostforall and proST"
+  let [path,lib,extra,arms,bound] := args | failed "expected five Core files"
   fixture (← IO.FS.readBinFile path).data.toList
   prost (← IO.FS.readBinFile lib).data.toList
+  tree (← IO.FS.readBinFile extra).data.toList
+  choices (← IO.FS.readBinFile arms).data.toList
+  localProofs (← IO.FS.readBinFile bound).data.toList
   IO.println ("13 goals proved, 2 verified entries, 10 matched returns, 30 matched limits, " ++
     "13 false claims, 10 missing contexts, 2 unsupported reads and 13 decoded edits rejected, " ++
-    "44 proST rows")
+    "44 proST rows, 16 nested goals proved with 5 matched returns, 15 limits, " ++
+    "16 false claims, 14 stripped contexts and 10 decoded edits rejected, " ++
+    "14 match goals proved with 5 matched returns, 15 limits, 14 false claims, " ++
+    "12 stripped contexts and 11 decoded edits rejected, " ++
+    "12 local goals proved with 5 matched returns, 15 limits, 12 false claims, " ++
+    "10 stripped contexts and 10 decoded edits rejected")

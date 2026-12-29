@@ -14,6 +14,8 @@ def slotOf : Stmt → Stmt
   | ⟨.Ghost (.If cond ..),site,span⟩ | ⟨.Ghost (.AssertBy cond ..),site,span⟩
   | ⟨.Ghost (.AssertForall _ _ cond _),site,span⟩ =>
     ⟨.Ghost (.Assert cond .Auto),site,span⟩
+  | ⟨.Ghost (.Match ..),site,span⟩ =>
+    ⟨.Ghost (.Assert ⟨.Bool true,.Bool,span⟩ .Auto),site,span⟩
   | ⟨.Ghost (.Let dst v),site,span⟩ =>
     let k := if (Snapshot.source v).isSome then GhostKind.Assert ⟨.Bool true,.Bool,span⟩ .Auto
       else .Let dst v

@@ -142,6 +142,38 @@ may correspond to one source state. It suffices to relate initial
 arguments, each such transition and the accepting return. The proof
 supplies the intermediate ownership tags and the slot histories.
 
+The [address model](FrameHeap.lean) distinguishes shared allocations
+from immutable borrowed inputs. It tracks holders in suspended frames
+and saved snapshots as well as local aliases. A [write](FrameHeapOps.lean)
+can reuse a unique allocation in place. It must detach when another
+slot or snapshot holds that address. Borrowed values become owned on
+write. All protected slots retain their previous values and tags.
+
+The [assignment proof](FrameHeapAssignment.lean) covers whole copies
+and single-index writes for arithmetic kernel values. It reads the
+index before mutating the root and gives the exact tagged driver step.
+[Conversely](FrameHeapRealization.lean), every successful tagged
+assignment can be realized with addresses. A fresh address exists for
+every finite set of holders.
+
+[Argument binding](FrameHeapBind.lean) protects each acquired slot
+while the next operand is evaluated. This includes a mutable argument
+that has already moved out of the caller. [Sparse return](FrameHeapReturn.lean)
+transfers the actual slot and stores the result last. Its projection
+agrees on failures, including missing or repeated parameter slots.
+
+The [address driver](FrameHeapDriver.lean) covers all seven
+[statement forms](FrameHeapExecution.lean) and all three loop phases.
+It uses the typed evaluator for primitive expressions. The
+[lifting proof](FrameHeapLift.lean) realizes each successful tagged
+statement from any heap representing the current slots. The
+[transition theorem](FrameHeapPaths.lean) gives both directions,
+including states with no successor. Any two legal address choices
+produce the same tagged result for that step. Finite accepting histories
+in this driver are equivalent to `Cursor.agrees` on host-generated
+inputs. Connecting actual Rust references, primitive operations and
+control flow to the driver remains open.
+
 ### Source values and the pinned kernel
 
 The [source-value driver](FrameRawDriver.lean) evaluates expressions
@@ -267,8 +299,8 @@ plain clone changed 30 rows. The comparison checks the extracted
 methods on these examples only.
 
 Run the [simulation replay](frame_simulation.sh) with the same tools as
-the frame audit. It reruns the five source readers and checks 27
-additional modules with 604 theorem declarations over 43 prerequisites.
+the frame audit. It reruns the five source readers and checks 37
+additional modules with 805 theorem declarations over 43 prerequisites.
 To reuse trusted objects from the preceding fresh frame audit, append
 `--checked "$work/replay/project/formal/lean/.lake/build/lib/lean"`.
 The driver compares each reused module's source with the fresh closure.
@@ -383,6 +415,13 @@ runs the recorded words through the pinned frame interpreter and
 derives the typed reports and package correctness. Trust in the Rust
 hook as an observation of production behavior remains separate.
 
+The [converse](FrameReceiptCoverage.lean) reconstructs all receipt
+groups for every accepted scalar host release. For a trace that passes
+the input comparison, host acceptance is equivalent to a successful
+return on each submitted call. This holds for any interpreter relation.
+The `realization` theorem constructs a unique matching trace for every
+successful independent package execution, with identical reports.
+
 After the loop build above, use the checked scalar frame objects and
 the package from that run. The script uses jq for the obligation index.
 The [Lean reader](frame_receipt_reader.lean.inc) reads all numbers from
@@ -400,7 +439,7 @@ Pass `--observer PATH` and `--runner PATH` to reuse a matching Kamotsu
 library test binary and `native_kernel_audit` from the same frozen
 source revision. The toolchain identity must match the release.
 
-The replay checked 58 theorem declarations across four modules over
+The replay checked 69 theorem declarations across five modules over
 256 source-matched prerequisites. Both routes matched all six actual
 Rust receipt traces and eleven calls. The independent adapter matched
 their verdicts and all 15,705 statements. Ten altered traces failed,

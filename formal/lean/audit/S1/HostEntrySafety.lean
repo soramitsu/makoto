@@ -1,3 +1,4 @@
+import DataCallGuardFlowVerify
 import DataCallGuardInput
 import HostFlowBytes
 
@@ -24,7 +25,7 @@ def covered (p : Schema.Program) (choice : Choice) : Bool :=
   (bodies p).all (entries p choice).contains
 
 def accepts (p : Schema.Program) (depth : Nat) : Choice → Bool
-  | .guarded => !(bodies p).isEmpty && Guard.verify p depth
+  | .guarded => !(bodies p).isEmpty && (Guard.verify p depth || Guard.Flow.verify p depth)
   | .host slots => decide slots.Nodup && HostLive.StaticFlow.selection p slots
 
 def verify (bs : List UInt8) (depth : Nat) (choice : Choice) (whole : Bool) : Option Schema.Program := do
@@ -77,19 +78,43 @@ theorem unpack (ok : verify bs depth choice whole = some p) :
   obtain ⟨_,read,_,⟨accept,full⟩,rfl⟩ := ok
   exact ⟨read,accept,fun must => by simpa [must] using full⟩
 
+theorem guardedReady (ok : Guard.verify p depth || Guard.Flow.verify p depth)
+    (read : Subset.readCore bs = some p) : Guard.Prepared p := by
+  rcases Bool.or_eq_true_iff.mp ok with single | many
+  · have passed : Guard.checkedCore bs depth = some p := by
+      simp [Guard.checkedCore,read,single,guard]
+    exact (Guard.prepareAll passed).2
+  · obtain ⟨accept,matched⟩ := Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp many).1
+    letI : Meaning := ⟨fun _ _ => .unit,fun _ _ => False⟩
+    obtain ⟨_,_,covered,cert⟩ :=
+      Guard.Flow.checked (Scan.declared matched) (Guard.Flow.valid many)
+    exact ⟨accept,fun _ _ _ _ _ _ _ begins => Guard.Flow.required accept covered cert begins⟩
+
+theorem safeStream {f : Func} {body : Block} (ready : Guard.Prepared p)
+    (index : p.fns[i]? = some f) (code : f.body = some body) : StreamSafe p i f := by
+  intro args good b n input
+  have side := ready.2 i args b f
+  rcases Calls.outcome (b := b) (n := n) Mixed.lends ready.1 index code good
+      (fun c m => side c m input) with ⟨out,done⟩ | bad
+  · obtain ⟨g,c,m,begins,_⟩ := Calls.opened done
+    cases Option.some.inj (begins.2.1.symm.trans index)
+    exact .inl ⟨out,done,Calls.ensured done,
+      Calls.lengths Mixed.lends ready.1 begins (side c m input begins) done⟩
+  · exact .inr bad
+
 theorem checked (ok : verify bs depth choice whole = some p) : Checked bs p choice := by
   obtain ⟨read,accept,_⟩ := unpack ok
   cases choice with
   | guarded =>
     simp only [accepts,Bool.and_eq_true,Bool.not_eq_true',List.isEmpty_eq_false_iff] at accept
-    have passed : Guard.checkedCore bs depth = some p := by
-      simp [Guard.checkedCore,read,accept.2,guard]
-    obtain ⟨canon,ready⟩ := Guard.prepareAll passed
+    have ready := guardedReady accept.2 read
+    rw [Subset.readExact] at read
+    have canon := uniqueAt read
     refine ⟨canon,accept.1,ready,?_⟩
     intro j member
     obtain ⟨g,index,has⟩ := bodySlot.mp member
     obtain ⟨code,body⟩ := Option.isSome_iff_exists.mp has
-    exact ⟨g,index,has,fun args good _ _ input => Guard.streamed passed index body good input⟩
+    exact ⟨g,index,has,safeStream ready index body⟩
   | host slots =>
     have selected := (Bool.and_eq_true_iff.mp accept).2
     rw [Subset.readExact] at read
@@ -112,6 +137,8 @@ theorem complete (ok : verify bs depth choice true = some p) :
 
 #print axioms bodySlot
 #print axioms unpack
+#print axioms guardedReady
+#print axioms safeStream
 #print axioms checked
 #print axioms complete
 end Makoto.S1.EntrySafety
