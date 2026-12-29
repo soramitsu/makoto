@@ -18973,7 +18973,7 @@ python3 -B "$audit/validator_bridge.py" --checked /tmp/s1-call-obligations \
   --work /tmp/s1-validator-bridge
 ```
 
-The audit checked 5,076 theorem declarations. [The graph probe](../formal/lean/audit/S1/ValidatorBridgeProbe.lean)
+The audit checked 5,431 theorem declarations. [The graph probe](../formal/lean/audit/S1/ValidatorBridgeProbe.lean)
 covered 202 functions and 162 edges across 15 Windows packages. It
 rejected all 161 edits that introduced a reverse edge between distinct
 functions. [The stack proof](../formal/lean/audit/S1/ValidatorBridgeStack.lean)
@@ -19028,6 +19028,30 @@ a separation or heap precondition. Eight packages with 37 bodies
 passed the separate place check and empty scan. The outcome permits
 named faults and limits. The two scratch callers and the five service
 packages are outside this scan's automatic result.
+
+[The mixed rule](../formal/lean/audit/S1/DataCallMixedRule.lean)
+also accepts the two scratch callers. That gives ten complete
+packages with 42 bodies. The same 15 scans needed no extra arithmetic
+facts. The service packages still contain host calls outside the
+ordinary machine. [The literal check](../formal/lean/audit/S1/DataCallMixedLiterals.lean)
+allows immutable byte constants alongside an exclusive loan at the
+two ordinary calls in Crypto's `sign`. It rejects 12 edits. The
+[stream proof](../formal/lean/audit/S1/DataCallGuardInput.lean) covers
+every input stream and distinguishes a real depth or step cutoff
+when driver fuel exceeds the initial rank. The probes checked 36
+byte pairs at 20 ticks, a recursive workspace at 161 ticks and 111
+insufficient budgets. Six invalid scratch sizes were rejected.
+
+[The guarded scan](../formal/lean/audit/S1/DataCallGuardVerify.lean)
+adds a separation fact for a call at the start of the true arm
+of a checked inequality. [The constructed swap](../formal/lean/audit/S1/DataCallGuardRunContract.lean)
+uses both bounds checks before the comparison. For every representable
+slice and pair of indices, distinct in-range positions exchange in six
+ticks and equal ones leave the slice unchanged in five. Driver fuel
+needs one more turn in each case. With enough budget, a bad first
+index stops at site zero, tick one, and a bad second index after a
+valid first one stops at site one, tick two. The theorem classifies
+all shorter budgets too. The guard probe rejected four altered tests.
 
 [The parameterized program](../formal/lean/audit/S1/DataCallGenericRun.lean)
 accepts any byte slice of length below 2^64 and any distinct pair of

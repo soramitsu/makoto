@@ -109,6 +109,27 @@ MODULES = (
     "DataCallScanFixed",
     "DataCallScanExample",
     "DataCallScanControls",
+    "DataCallMixedRule",
+    "DataCallMixedLiterals",
+    "DataCallGuardCompare",
+    "DataCallGuardCode",
+    "DataCallGuardOrdinary",
+    "DataCallGuardStep",
+    "DataCallGuardBytes",
+    "DataCallGuardPlan",
+    "DataCallGuardEmit",
+    "DataCallGuardScan",
+    "DataCallGuardGoals",
+    "DataCallGuardVerify",
+    "DataCallGuardInput",
+    "DataCallGuardSwap",
+    "DataCallGuardRunBounds",
+    "DataCallGuardRunLend",
+    "DataCallGuardRunEffects",
+    "DataCallGuardRunTurn",
+    "DataCallGuardRunTail",
+    "DataCallGuardRunExact",
+    "DataCallGuardRunContract",
 )
 ROOTS = [
     "ValidatorBridgeCopyCases",
@@ -130,6 +151,9 @@ ROOTS = [
     "DataCallStoreSlice",
     "DataCallStoreDisjoint",
     "DataCallScanControls",
+    "DataCallGuardRunContract",
+    "DataCallMixedLiterals",
+    "DataCallGuardInput",
     "DataCallScanWindows",
 ]
 CONCLUSIONS = {
@@ -156,8 +180,22 @@ CONCLUSIONS = {
         "noLinear"
     ),
     "Raw.Full.Calls.Separation.Origin": "append stepForm stepAligned trace enclosing reached fromBytes",
+    "Raw.Full.Calls.Separation.Local.Pre.StoreView.Mixed": (
+        "ordinaryLend lends prior withLiteral plain checked owes "
+        "Literals.actual Literals.atMode Literals.prepared"
+    ),
+    "Raw.Full.Calls.Separation.Local.Pre.StoreView.Guard.Swap.Exec": (
+        "decoded begins first second firstFail secondFail checkedOne staged exactReport result "
+        "distinct equal firstBounds secondBounds"
+    ),
+    "Raw.Full.Calls.Separation.Local.Pre.StoreView.Guard": (
+        "compared branch trueAt opened jump acting planned paid advance trace facts required withSites word "
+        "yielded walked scanned checked fromBytes sound valid verifiedBytes "
+        "prepareAll streamed limited "
+        "Swap.accepted Swap.rows Swap.short Swap.admissible Swap.run Swap.controls Swap.passed"
+    ),
     "Raw.Full.Calls.Separation.Local.Pre.StoreView.Scan": (
-        "covers certified included correct known all_iff checked withSites fromBytes emptyScan "
+        "covers certified included correct known all_iff checked byRule withSites fromBytes emptyScan "
         "specEq declared sound valid verifiedBytes"
     ),
     "Raw.Full.Calls.Separation.Local.Pre.StoreView.FixedSwap": (
@@ -171,7 +209,7 @@ CONCLUSIONS = {
         "Guarded.locate Guarded.certified"
     ),
     "Raw.Full.Calls.Separation.Local.Pre.StoreView": (
-        "blankFits faithful sim binders measured describes owes obligedAt obliged fromBytes lengthFact knownFacts "
+        "blankFits faithful sim binders measured describes owes along obligedAt obliged fromBytes lengthFact knownFacts "
         "Push.checked Push.path Push.reachedFacts Push.certified "
         "Slice.checked Slice.holds Slice.reachedFacts Slice.certified "
         "Disjoint.checked Disjoint.holds Disjoint.aliases Disjoint.reachedFacts Disjoint.certified"
@@ -242,6 +280,18 @@ CONCLUSIONS = {
     ),
 }
 PROBES = {
+    "DataCallMixedLiteralsProbe": [
+        "Mixed literals: two calls checked, three views, one exclusive loan, caller restored.",
+        "Rejected 12 call edits and retained the byte output refusal at site 18.",
+    ],
+    "DataCallGuardInputProbe": [
+        "Windows scratch: 36 byte pairs, 1 recursive workspace, 111 limits.",
+    ],
+    "DataCallGuardProbe": [
+        "Guarded swap: two swaps, one skipped, two bounds refusals, four changed guards rejected.",
+        "Windows guarded calls: 15 full scans, 10 verified, 0 additional facts.",
+        "Windows scratch calls: 3 workspaces at 2 sites, 6 invalid sizes refused.",
+    ],
     "ValidatorBridgeCopyProbe": [
         "Windows E0901: 15 tables, 1257 local and return types, 1144 Copy",
         "Flipped struct flags: 1154 Copy, 12 changed positions",
@@ -316,7 +366,10 @@ def check(args):
     for name, source in probes.items():
         probe = tree / (name + ".lean")
         probe.write_text(source, encoding="utf-8")
-        files = [] if name in {"DataCallSeparationProbe", "DataCallCapacityProbe"} else paths
+        if name == "DataCallGuardInputProbe":
+            files = [tree / "pair.json", tree / "workspace.json"]
+        else:
+            files = [] if name in {"DataCallSeparationProbe", "DataCallCapacityProbe"} else paths
         observed = machine.execute(tree, ["--run", probe, *files])
         real.require(observed == PROBES[name], f"{name}: unexpected controls {observed!r}")
         print(*observed, sep="\n")

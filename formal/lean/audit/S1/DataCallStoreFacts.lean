@@ -17,7 +17,7 @@ structure Checked (a : Site) (p : Program) : Prop where
   canonical : ∀ f, p.fns[a.caller]? = some f →
     a.sym = symbols p f a.sym.facts ∧ a.vector = vector f
 
-theorem describes (inv : Inv places p M c s) (here : p.fns[s.live.fid]? = some f)
+theorem describes {r : Rule} (inv : Inv r p M c s) (here : p.fns[s.live.fid]? = some f)
     (ok : Checked a p) (caller : a.caller = s.live.fid)
     (path : ∀ h ∈ a.sym.facts, h.holds p (valuation f s.live.store a.args)) :
     Describes a p f g s.live.store := by
@@ -47,20 +47,28 @@ theorem owes (checked : ∀ a ∈ sites, Checked a p)
     facts w k x next dst i xs ghosts f g top found kind here fn need
   exact ⟨a,mem,caller,site,target,rfl,describes inv here (checked a mem) caller path⟩
 
-theorem obligedAt (ok : accepts places p = true) (checked : ∀ a ∈ sites, Checked a p)
-    (inv : Inv places p M c s) (both : Synced b c s)
-    (facts : ∀ n z t, Live machine engine p f b n c s z t → Inv places p M z t → Facts sites p z t) :
-    Obliged Sound p f b c s := by
+theorem along {r : Rule} {needs : Needs} (law : Lends r needs)
+    (ok : accepts r p = true)
+    (dueAt : ∀ {z t}, Inv r p M z t → Facts sites p z t → Owes needs p z t)
+    (inv : Inv r p M c s) (both : Synced b c s)
+    (facts : ∀ n z t, Live machine engine p f b n c s z t → Inv r p M z t → Facts sites p z t) :
+    Obliged needs p f b c s := by
   intro k z t path
   induction path with
-  | here => exact owes checked inv (facts _ _ _ (.here _ _) inv)
+  | here => exact dueAt inv (facts _ _ _ (.here _ _) inv)
   | @more n c z s t d go later ih =>
-    have due := owes checked inv (facts _ _ _ (.here _ _) inv)
-    have next := advance placesLend (checkedAll ok) inv both due (unspent (.inl go.2.2.1)) (h := f)
+    have due := dueAt inv (facts _ _ _ (.here _ _) inv)
+    have next := advance law (checkedAll ok) inv both due (unspent (.inl go.2.2.1)) (h := f)
     rw [go.1] at next
     rcases next.2 with ⟨_,_,inv⟩ | ⟨done,_⟩
     · exact ih inv (synced both go) (fun _ _ _ rest => facts _ _ _ (.more go rest))
     · rw [go.2.2.1] at done; contradiction
+
+theorem obligedAt (ok : accepts places p = true) (checked : ∀ a ∈ sites, Checked a p)
+    (inv : Inv places p M c s) (both : Synced b c s)
+    (facts : ∀ n z t, Live machine engine p f b n c s z t → Inv places p M z t → Facts sites p z t) :
+    Obliged Sound p f b c s :=
+  along placesLend ok (fun inv facts => owes checked inv facts) inv both facts
 
 theorem obliged (ok : accepts places p = true) (checked : ∀ a ∈ sites, Checked a p)
     (inv : Inv places p M c s) (both : Synced b c s)
@@ -85,6 +93,7 @@ theorem fromBytes {bytes : List UInt8} {code : Block} {fid k n : Nat} {args : Li
 
 #print axioms describes
 #print axioms owes
+#print axioms along
 #print axioms obligedAt
 #print axioms obliged
 #print axioms fromBytes

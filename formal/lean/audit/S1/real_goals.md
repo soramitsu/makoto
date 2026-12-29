@@ -1637,6 +1637,21 @@ index bounds only against the matching array's recovered length.
 [The fixed swap](DataCallScanExample.lean) proves the exact return
 and the general call guarantees on the same decoded bytes.
 
+[The guarded scan](DataCallGuardScan.lean) remembers a comparison
+only for the matching true arm. [The trace proof](DataCallGuardBytes.lean)
+checks the origin of both operands at each reached call. An equal
+site number in another function cannot supply the fact.
+[The decoded swap](DataCallGuardRunExact.lean) fixes the result or
+first failure for all step, depth and driver limits.
+
+[The mixed checker](DataCallMixedRule.lean) retains the arithmetic
+duties at demanding sites. It accepts ordinary calls with scratch
+buffers or immutable byte constants alongside place loans.
+[The stream theorem](DataCallGuardInput.lean) permits any sequence of
+optional input bytes. The tests cover the released pair and workspace
+entries as well as Crypto's two ordinary calls with constant slices.
+The full ordinary check accepts ten of the 15 Windows releases.
+
 [The capacity probe](DataCallCapacityProbe.lean) exercises a guarded
 push on constructed Core. For each of six lengths it tries a full
 vector, one spare slot and maximum capacity with two byte values.

@@ -33,7 +33,7 @@ def Describes (a : Site) (p : Program) (f g : Func) (m : Store) : Prop :=
     (∀ h ∈ a.sym.facts, h.holds p ρ) ∧
     ∀ op, opOf g = some op → demands op = true → a.vector.Agree p ρ m op a.args
 
-theorem clauses (inv : Inv places p M c s)
+theorem clauses {r : Rule} (inv : Inv r p M c s)
     (here : p.fns[s.live.fid]? = some f) (fn : p.fns[i]? = some g)
     (ok : Valid a p) (caller : a.caller = s.live.fid) (target : a.target = i)
     (desc : Describes a p f g s.live.store) : Clauses p g s.live.store a.args := by
