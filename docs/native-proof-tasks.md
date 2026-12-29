@@ -37733,8 +37733,8 @@ allows equal levels on calls and lock callbacks. Both check targets
 and effects. The [pricing rule](../formal/lean/audit/S1/HostTaskAllowance.lean)
 reserves enough for a new worker even if it starts at tick zero.
 
-The kernel replay checked 3,343 declarations and 788 named conclusions
-in 218 modules. Strict descent passed 251 edges in 14 Windows packages.
+The kernel replay checked 3,653 declarations and 873 named conclusions
+in 239 modules. Strict descent passed 251 edges in 14 Windows packages.
 It refused recursive `workspace` and two inserted cycles in Echo.
 The spawn check passed all 255 edges in all 15 packages and both
 same-task cycles. It rejected direct and indirect spawn cycles.
@@ -37912,6 +37912,26 @@ The probe retained an ordinary limit and three service limits and
 checked four spawns on both reply paths. The package reduction still
 needs absence of reported faults at every covered service clock and
 the duties for other tapes, inputs and allocation oracles.
+
+[The delivery check](../formal/lean/audit/S1/real_goals.md#echo-worker-delivery-and-service-clocks)
+in the same command covers both first moves after a grant. With
+prepared delivery and a single clock, 29 through 63 permit a fault.
+At 64 and above, check every continuation after refusal, parent first
+and worker first. The probe checked 16 order and budget combinations,
+two short parents, two short workers, two missing handles and three
+malformed replies. The renewable service compared four entry budgets
+and five slices. It retained 24 short offers, checked 16 conversions
+and issued two live workers in four runs. The fixed service probe
+kept a cursor-17 rejection visible after successful setup.
+
+[The ordered comparison](../formal/lean/audit/S1/real_goals.md#ordered-service-questions)
+checked **32 bodies** and **419 questions** on gate, files, crypto,
+TLS and Echo. These comprise 330 function, seven specification and
+82 example questions. Three empty body rows are required. TLS alone
+had 99 function and 20 example questions. Each of 119 altered claims
+was refused. This does not change ordinary coverage or establish
+correspondence with production receipts. Echo still needs all
+remaining scheduler continuations and uncovered inputs.
 
 #### Erased assertions and lemma calls
 

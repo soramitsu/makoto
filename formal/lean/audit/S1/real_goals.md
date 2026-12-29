@@ -4366,6 +4366,56 @@ entry ceiling. It requires fault exclusion at every such ceiling,
 including failures of the first spawn, and the original obligations
 on all other inputs. It establishes no successful minimum by itself.
 
+### Echo worker delivery and service clocks
+
+[Delivery](HostTaskClockDelivery.lean) checks the actual offer, the
+return of task 2 to the parent and the worker's argument conversion.
+[The first two turns](HostTaskClockFork.lean) can occur in either
+order and lead to the same table. The parent has spent 64 ticks, the
+worker one. [The result](HostTaskClockReply.lean) moves into slot 37
+and [the shared handles](HostTaskClockHandles.lean) survive on both
+sides. This does not force the scheduler to select each task once.
+
+With the caller's clock, [the exact split](HostTaskClockBranches.lean)
+accepts the ordinary limit through 28. For a prepared delivery, clocks
+29 through 63 admit a scheduler fault. At 64 or more the remaining
+conditions are safety after refusal, after parent conversion first
+and after worker entry first. Each quantifies over every continuation.
+
+[A separate service](HostTaskClockRenew.lean) may instead use the
+larger of a minimum and the live task's ticks plus a positive slice.
+It preserves the current state, allocation oracle and worker budget.
+[Entry](HostTaskClockRenewEntry.lean) still uses the caller's clock.
+For a checked setup, accepted entrants and a minimum of at least 57,
+[one launch check](HostTaskClockRenewListener.lean) suffices for
+all entry clocks. With a slice of at least five ticks a prepared
+delivery has [the same three duties](HostTaskClockRenewFork.lean).
+Neither a service limit nor an invalid selection by the dispatcher
+counts as success.
+
+[The family](HostMixedFamilies.lean) fixes an allocation policy
+before observing the tape. The policy sees the input with the step
+count set to zero, so varying this count does not select a different
+oracle. [Installation](HostMixedInstalled.lean) uses classical equality
+of observations. The service itself is executable. The
+[package theorem](HostMixedDispatch.lean) retains the launch check
+on every setup without a prepared delivery and preserves uncovered
+inputs, including other allocation choices. For instance, the fixed
+service rejects a launch starting at allocation cursor 17 even
+though setup succeeds at that cursor.
+
+### Ordered service questions
+
+[The service table](HostMixedOrdered.lean) retains the original
+index of each body, including an empty row when the body has no
+questions. It also records specification, lemma and example groups.
+For gate, files, crypto, TLS and Echo, a successful release supplies
+one table for every interpretation satisfying the definitions.
+[The TLS proof](HostMixedTlsTable.lean) covers all five bodies and
+20 examples. The comparison checks generated Lean questions. Rust
+generation, production evidence and Echo's outstanding scheduler
+condition remain separate obligations.
+
 ## Package checks for boxes and vectors
 
 [The step comparison](HostHeapStepBudget.lean) applies to every

@@ -79,6 +79,31 @@ reject probe task-levels HostTaskCoverageWindowsProbe bad
 sed 's/47 stale/46 stale/' issued >bad
 reject probe task-levels HostTaskEchoIssuedProbe bad
 reject probe task-levels HostTaskEchoIssuedProbe windows
+printf '%s\n' 'Echo renewal compared 4 entry clocks and 5 service slices. Kept 24 short offers and 1 ordinary limit, checked 16 replies and conversions and 4 pairs of live workers.' >renew44
+"$bin" probe task-levels HostTaskClockRenewProbe renew44 >result
+test "$(cat result)" = ok
+sed 's/24 short/23 short/' renew44 >bad
+reject probe task-levels HostTaskClockRenewProbe bad
+printf '%s\n' 'Echo conversion matched 16 order and budget combinations and 2 short parents. Rejected 2 short workers, 2 missing handles and 3 malformed task replies.' >delivery44
+"$bin" probe task-levels HostTaskClockDeliveryProbe delivery44 >result
+test "$(cat result)" = ok
+sed 's/16 order/15 order/' delivery44 >bad
+reject probe task-levels HostTaskClockDeliveryProbe bad
+printf '%s\n' 'Echo checked 3 worker launches and counter updates. Retained 1 offset fault and 12 clock faults and rejected 9 invalid selections.' >profile44
+"$bin" probe task-levels HostMixedProfilesProbe profile44 >result
+test "$(cat result)" = ok
+sed 's/12 clock/11 clock/' profile44 >bad
+reject probe task-levels HostMixedProfilesProbe bad
+printf '%s\n' 'TLS checked 99 function and 20 example questions. The host extension supplied 86 questions in four bodies. Refused 119 changed claims, altered tables and a same-count body edit.' >tlsTable
+"$bin" probe task-levels HostMixedTlsTableProbe tlsTable >result
+test "$(cat result)" = ok
+sed 's/119 changed/118 changed/' tlsTable >bad
+reject probe task-levels HostMixedTlsTableProbe bad
+printf '%s\n' 'Five services checked 32 bodies, 330 function questions, 7 specification questions and 82 example questions. Refused every omitted body, including 3 empty rows, altered claims, tags and malformed bytes.' >ordered44
+"$bin" probe task-levels HostMixedOrderedProbe ordered44 >result
+test "$(cat result)" = ok
+sed 's/330 function/329 function/' ordered44 >bad
+reject probe task-levels HostMixedOrderedProbe bad
 printf '%s\n' 'Echo replayed 6 clock cutoffs, 1 early return, 1 checkpoint and all 4 setup allocations. Refused 2 descriptor changes and 4 absent-task selections.' >selected
 "$bin" probe task-levels HostMixedSelectedProbe selected >result
 test "$(cat result)" = ok
