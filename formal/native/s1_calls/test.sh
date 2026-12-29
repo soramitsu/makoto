@@ -79,6 +79,36 @@ reject probe task-levels HostTaskCoverageWindowsProbe bad
 sed 's/47 stale/46 stale/' issued >bad
 reject probe task-levels HostTaskEchoIssuedProbe bad
 reject probe task-levels HostTaskEchoIssuedProbe windows
+printf '%s\n' 'Echo rejected 5 allocation layout changes. Cut 5 reference and 4 delegated prefixes at the first spawn, preserving 6 full runs on failed checks.' >query47
+"$bin" probe task-levels HostMixedQueriesProbe query47 >result
+test "$(cat result)" = ok
+sed 's/5 reference/4 reference/' query47 >bad
+reject probe task-levels HostMixedQueriesProbe bad
+printf '%s\n' 'Echo matched 21 scans and residual states to thresholds 29, 34 and unrestricted. Checked 6 exits, 7 launches and 8 retained handoffs.' >ceilings47
+"$bin" probe task-levels HostMixedCeilingsProbe ceilings47 >result
+test "$(cat result)" = ok
+sed 's/21 scans/20 scans/' ceilings47 >bad
+reject probe task-levels HostMixedCeilingsProbe bad
+printf '%s\n' 'Echo checked 4 unrestricted entry thresholds and 20 scans from offset 17. Retained 2 refusals and verified both initial cells and 4 launches at tick 57.' >analyze47
+"$bin" probe task-levels HostMixedAnalyzedProbe analyze47 >result
+test "$(cat result)" = ok
+sed 's/20 scans/19 scans/' analyze47 >bad
+reject probe task-levels HostMixedAnalyzedProbe bad
+printf '%s\n' 'Echo checked 4 two-turn schedules and 2 mixed increments. Rejected a missing counter and preserved the short parent limit.' >turn47
+"$bin" probe task-levels HostTaskClockTwoTurnsProbe turn47 >result
+test "$(cat result)" = ok
+sed 's/4 two-turn/3 two-turn/' turn47 >bad
+reject probe task-levels HostTaskClockTwoTurnsProbe bad
+printf '%s\n' 'Echo one-byte request kept 4 listener limits and 5 worker failures. With 106 worker steps all 5 callbacks, increments and returns succeeded.' >firstWorker47
+"$bin" probe task-levels HostTaskClockWorkerReportProbe firstWorker47 >result
+test "$(cat result)" = ok
+sed 's/5 worker failures/4 worker failures/' firstWorker47 >bad
+reject probe task-levels HostTaskClockWorkerReportProbe bad
+printf '%s\n' 'Verified 614 unique question lookups and 5 local call laws across 14 Windows releases. Every omitted key disappeared and every duplicate lost uniqueness. Refused all 14 profile reversals and the Echo heap route.' >bound47
+"$bin" probe task-levels HostMixedBoundModelsProbe bound47 >result
+test "$(cat result)" = ok
+sed 's/614 unique/613 unique/' bound47 >bad
+reject probe task-levels HostMixedBoundModelsProbe bad
 printf '%s\n' 'Echo denial checked 9 fixed clocks and 6 renewed services. Preserved 10 limits, reached 5 new copies without a worker and rejected a changed counter.' >deny46
 "$bin" probe task-levels HostTaskClockDenyProbe deny46 >result
 test "$(cat result)" = ok

@@ -4506,6 +4506,58 @@ heap route is excluded. Echo still needs the scheduler argument.
 These inventory checks do not verify the Rust printer or the full
 production receipt.
 
+### Windows identifiers and compatible models
+
+[The byte check](HostMixedBoundBytes.lean) requires an eligible
+release, its profile, the decoded program, the generated questions
+and an ordered match with the observed labels. [The lookup theorem](HostMixedBoundModels.lean)
+assigns each published identifier exactly one claim at the same
+position. A successful check supplies a compatible interpretation.
+Every compatible interpretation satisfies that claim, the separate
+call laws and the package and scheduler contracts on the decoded
+bytes. Label agreement by itself supplies none of these premises.
+
+The fourteen eligible packages have 614 published questions and
+five additional call laws. Every omission removed its lookup and
+every duplicate lost uniqueness. Switching profiles failed on each
+package. The check rejects Echo, which still needs a scheduler
+proof. The proof does not identify the Rust rendering of a term
+with the Lean proposition.
+
+### Echo allocation and worker budgets
+
+[The allocation check](HostMixedQueries.lean) restricts the first
+different answer to the two checked wrapper sites. For a fixed
+request and service, [one scan](HostMixedCeilings.lean) gives a
+threshold and at most two starting tables for the remaining paths.
+[Seven selections](HostMixedAnalyzed.lean) from a prepared setup
+with minimum 57 or more reach the launch. The threshold is 29,
+34 or unrestricted. The check retains a failed scan at its initial
+state and keeps the caller budget for later allocation decisions.
+
+[The first worker increment](HostTaskClockFirstCount.lean) takes
+the old value from the table. [The four schedules](HostTaskClockTwoTurns.lean)
+after admission give three residual tables when the checked
+increment and parent movements apply. Either task may move twice.
+The two mixed orders lead to the same table. [The package rule](HostMixedSchedules.lean)
+retains the original obligations on every unrecognized branch.
+
+[The worker check](HostTaskClockWorkerReport.lean) examines the
+decoded worker action independently of the listener clock. If the
+worker reports an invalid action at this site, every listener
+budget leads to a possible fault. Either the offer hits its limit
+or the scheduler grants it and selects the worker twice.
+[The certificate consequence](HostMixedWorkers.lean) rules out
+that failure on every prepared request of the chosen relative
+service with at least 32 units of fuel and minimum at least 57.
+
+On the Windows one-byte request, four launch attempts lacked time.
+For the five paid launches per worker budget, 64 steps and three
+frames always produced the worker failure. With 106 steps and four
+frames all five schedules passed through the callback at tick 94,
+recorded one received byte, incremented the counter and returned.
+This leaves other worker inputs and later interleavings open.
+
 ## Package checks for boxes and vectors
 
 [The step comparison](HostHeapStepBudget.lean) applies to every

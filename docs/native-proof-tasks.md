@@ -37733,8 +37733,8 @@ allows equal levels on calls and lock callbacks. Both check targets
 and effects. The [pricing rule](../formal/lean/audit/S1/HostTaskAllowance.lean)
 reserves enough for a new worker even if it starts at tick zero.
 
-The kernel replay checked 4,213 declarations and 1,047 named conclusions
-in 289 modules. Strict descent passed 251 edges in 14 Windows packages.
+The kernel replay checked 4,413 declarations and 1,105 named conclusions
+in 308 modules. Strict descent passed 251 edges in 14 Windows packages.
 It refused recursive `workspace` and two inserted cycles in Echo.
 The spawn check passed all 255 edges in all 15 packages and both
 same-task cycles. It rejected direct and indirect spawn cycles.
@@ -37965,6 +37965,21 @@ Omitting bodies and swapping adjacent records across any of the
 identifiers and **74/74** bodies. Ordinary question coverage remains
 **648/847**. The inventories do not settle general rules v2 or Rust
 receipt correspondence.
+
+[Release checks by identifier](../formal/lean/audit/S1/real_goals.md#windows-identifiers-and-compatible-models)
+verified **614 unique lookups** and five separate call laws across
+14 eligible packages. Each deletion, duplication and profile swap
+failed its check. The release evidence and model proof are essential.
+Echo and correspondence with Rust terms remain separate obligations.
+
+[The listener and worker checks](../formal/lean/audit/S1/real_goals.md#echo-allocation-and-worker-budgets)
+compared 21 scans, another 20 at cursor 17 and all four schedules
+after a grant. On the one-byte request, 64 worker steps and three
+frames failed on all five paid launches. With 106 steps and four
+frames all five workers returned. Increasing the listener clock
+cannot eliminate a worker failure. The next obligations include
+arbitrary worker inputs, allocation changes after launch and
+safety of every later schedule.
 
 #### Erased assertions and lemma calls
 
