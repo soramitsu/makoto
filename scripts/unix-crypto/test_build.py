@@ -2,7 +2,7 @@
 
 import io
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import struct
 import tempfile
 import unittest
@@ -74,7 +74,9 @@ class ProviderTests(unittest.TestCase):
 
     def test_the_options_of_a_target(self):
         for target in build.HOSTS.values():
-            places = {} if target == MAC else {"{clang}": Path("/c/include"), "{musl}": Path("/m")}
+            places = {} if target == MAC else {
+                "{clang}": PurePosixPath("/c/include"), "{musl}": PurePosixPath("/m")
+            }
             name, *arguments = build.configuration(target, places)
             self.assertEqual(name.split("-")[0], "darwin64" if target == MAC else "linux")
             self.assertIn("no-shared", arguments)
