@@ -20209,7 +20209,7 @@ python3 -B "$audit/echo_worker_clock.py" --jobs 3 --work /tmp/s1-echo-clock \
   --claims /tmp/s1-complete-claims --reviewed "$REVIEWED"
 ```
 
-The audit checked 885 declarations and five probes. On the reviewed
+The audit checked 951 declarations and six probes. On the reviewed
 64-tick allowance, [the lower bound](../formal/lean/audit/S1/HostCellMinimumProgram.lean)
 covers every admitted positive first receive containing a newline.
 The parser and sender each need at least 14 ticks to return.
@@ -20254,6 +20254,20 @@ terminal result. No fairness assumption is needed. The probe covered
 21 worker schedules, both allocation denials and both fork answers.
 It rejected two parser changes and 21 absent tasks. The 64-tick
 bound does not establish behavior of a server with unbounded time.
+
+[The entry proof](../formal/lean/audit/S1/HostCellJoinedProgram.lean)
+starts at the decoded program entry with no arguments. The ordinary
+engine steps up to the statistics constructor, carrying the reached
+store, clock and control into the scheduler. The probe switched after
+32 transitions at tick 28 for all four allocation combinations.
+The theorem bounds all paths by 77 transitions. Every reachable
+state can finish, and only the predicted outcome can stop. Returning
+2 meets the original unsigned byte signature and empty postconditions.
+For each worker tape an admitted run reaches the spawned closure and
+its call to the worker. The same program accounts for the 13 ordinary
+bodies and all 233 question rows. This proof uses a specialized
+scheduler, the reviewed parent tape and the original resource bounds.
+The ordinary package check still fails at the constructor.
 
 #### Erased assertions and lemma calls
 

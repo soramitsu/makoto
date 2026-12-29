@@ -1,4 +1,4 @@
-"""Replay Echo worker traces and the statistics update from the reviewed Windows release."""
+"""Replay Echo entry, scheduling, worker traces and statistics updates from the reviewed Windows release."""
 
 import argparse
 from pathlib import Path
@@ -9,7 +9,7 @@ import echo_dispatch
 import real_goals as real
 
 machine = composition.machine
-ROOTS = ["HostCellContinuousPlay", "HostCellRaceFinish", "HostCellShiftProgram"]
+ROOTS = ["HostCellContinuousPlay", "HostCellJoinedProgram", "HostCellShiftProgram"]
 TARGETS = {
     "Nested.After.Minimum.Prefix": (
         "Slots.write Slots.checked Slots.loaded Slots.testByte readback Slots.save Slots.add "
@@ -17,6 +17,10 @@ TARGETS = {
         "At.step At.pay At.pop At.top At.cut compare accept decline At.advance At.choose "
         "probe visit decideHead finish short one clock ending noRoom clocked parser complete "
         "failed callback missing prefixMove steps result localRun"
+    ),
+    "Joined": (
+        "relax shorten prepend residual terminal advance ordinary onLimit onExit scheduled switch "
+        "compose reached fromBytes safety checked starts scheduledPath extract launch release program"
     ),
     "Race": (
         "shorter completes remaining bounded settles pair advance spentParent exchange late early "
@@ -38,6 +42,9 @@ TARGETS = {
     ),
 }
 CONTROLS = {
+    "HostCellJoinedProbe": [
+        f"Echo entry {i} switched after 32 transitions at tick 28." for i in range(4)
+    ],
     "HostCellRaceProbe": [
         "Echo schedules: 2 allocation denials, both fork replies and 21 worker schedules.",
         "Echo schedules checked parser ticks 50, 63 and 64, two parser edits and 21 absent tasks.",
@@ -61,6 +68,8 @@ CONTROLS = {
 
 def sources(args, packet):
     prior = echo_dispatch.sources(args, packet)
+    for name, source in composition.sources(args, packet).items():
+        real.require(prior.setdefault(name, source) == source, "conflicting parent source " + name)
     known = prior.copy()
     for root in ROOTS:
         known.update(echo_boundaries.extend(known, root))
@@ -82,7 +91,9 @@ def check(args):
     real.require((parent / "echo.json").read_bytes() == snapshot[0][0], "different Echo dispatch input")
     prior, pending = sources(args, snapshot)
     probes = composition.control_sources(CONTROLS)
-    machine.load_dependencies(tree, [parent], prior)
+    records = args.records.resolve()
+    real.require((records / "echo.json").read_bytes() == snapshot[0][0], "different Echo composition input")
+    machine.load_dependencies(tree, [parent, records], prior)
     machine.replay(tree, pending, args.jobs)
     names = [
         f"Makoto.S1.{echo_dispatch.ACCEPT}.{ns}.{k}" for ns, keys in TARGETS.items() for k in keys.split()
@@ -93,7 +104,7 @@ def check(args):
     real.require(sources(args, snapshot) == (prior, pending), "changed Echo clock sources")
     real.require(
         composition.inputs(args) == snapshot and
-        (parent / "echo.json").read_bytes() == core.read_bytes() == snapshot[0][0],
+        (parent / "echo.json").read_bytes() == (records / "echo.json").read_bytes() == core.read_bytes() == snapshot[0][0],
         "changed Echo clock inputs",
     )
 

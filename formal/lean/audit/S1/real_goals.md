@@ -3186,6 +3186,18 @@ retains the branch guard and requires the instantiated lemma law.
 [The control replay](DataErasedControl.lean) accounts for ghost
 instructions even when their execution leaves the store unchanged.
 
+[The entry theorem](HostCellJoinedProgram.lean) connects that
+scheduler to the real ordinary entry at slot 10. It uses the
+[engine step](HostCellJoinedStep.lean) until the statistics
+constructor. [The main contract](HostCellJoinedMain.lean) excludes a
+refusal or stuck intermediate state on every path and checks every
+return against the entry's postconditions. [The release](HostCellJoinedRelease.lean)
+retains the separate failure of the ordinary package predicate.
+The entry theorem still fixes the parent tape, clock and depth.
+[The probe](HostCellJoinedProbe.lean) replays the switch on each
+allocation combination and rejects changed entry points, signatures,
+parser code and clock readings.
+
 ## Package checks for boxes and vectors
 
 [The step comparison](HostHeapStepBudget.lean) applies to every
