@@ -4771,6 +4771,31 @@ takes 17 steps with a break and 40 with all three iterations. The
 stack depth, draw count and owner inventory. Reusing the retry count,
 forcing a loop guard true and changing either return arm are rejected.
 
+[The countdown rule](HostHeapCountPackage.lean) computes a budget from
+the input to [a decoded loop](HostHeapCount.mkt). The [layout check](HostHeapCountLayout.lean)
+matches the copied counter, strict positive guard, allocation call,
+drop, subtraction, assignment and return. It checks the declaration of
+the called primitive and the mutable counter slot. The theorem retains
+the original spans, invariants and decreases clauses in the loop frame.
+
+[Induction on the remaining count](HostHeapCountBody.lean) covers all
+`usize` inputs. At a positive counter the [allocation step](HostHeapCountAllocate.lean)
+consumes one draw, retires a fresh name on success and preserves the
+stock on refusal. [Checked subtraction](HostHeapCountDecrease.lean)
+establishes the next count. A test takes two charged steps and four
+driver transitions. The body and its back edge add four steps and six
+transitions. The prelude, final test and return add five steps and
+seven transitions in total.
+
+[The execution theorem](HostHeapCountRun.lean) proves that, for any
+representable input `n`, depth one and `10*n+7` fuel suffice for a
+return at tick `6*n+5`. The final cursor has advanced by `n`. The final
+inventory is duplicate free and its length equals the number of grants
+between the initial and final cursors. [The probe](HostHeapCountProbe.lean)
+checks the complete history length and retirement order at small
+inputs and checks the interpreter limit with a maximum counter.
+The package still requires a supported proof for every other body.
+
 [The box package check](HostHeapSeriesPackage.lean) covers all
 executable functions. Direct allocations need depth one. A helper
 call requires depth two. [At depth one](HostHeapShallow.lean) the

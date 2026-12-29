@@ -532,6 +532,12 @@ test "$(cat result)" = ok
 sed 's/1188/1187/' loopbox >bad
 reject probe heap-bounds HostHeapBoundedProbe bad
 reject probe heap-bounds HostHeapEarlyProbe loopbox
+printf '%s\n' 'Allocation countdown, 34 streams, 918 budget checks, usize limit, 15 edits, bounded checker and 2 byte controls' >countbox
+"$bin" probe heap-bounds HostHeapCountProbe countbox >result
+test "$(cat result)" = ok
+sed 's/918/917/' countbox >bad
+reject probe heap-bounds HostHeapCountProbe bad
+reject probe heap-bounds HostHeapBoundedProbe countbox
 
 printf 'Root\0import Base Local\n\0Base\0import Init\n\0' >basis
 printf 'import Base\n' >Local.lean

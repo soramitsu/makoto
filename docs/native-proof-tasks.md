@@ -36949,7 +36949,7 @@ sh "$audit/host_call_audit.sh" heap-bounds --jobs 3 --work /tmp/s1-heap-bounds \
 ```
 
 [The budget and source contract replay](../formal/lean/audit/S1/real_goals.md#comparing-depth-and-steps-in-the-mixed-machine)
-audited 649 declarations. One required return budget per input
+audited 905 declarations. One required return budget per input
 suffices for a terminating function. The comparison uses all positive
 equal step and depth pairs for a function allowed to diverge.
 [The source example](../formal/lean/audit/S1/HostHeapPost.mkt) had
@@ -36999,8 +36999,19 @@ passed 11 native obligations. Lean checked 514 inputs to three bodies,
 including a recursive retry after refusal and a counted loop with an
 early break. The static scan covered the remaining two bodies. The probe
 checked 1,188 budget combinations and rejected 12 edits, a short step
-budget, a short depth budget and two byte changes. General bounds for
-loops and recursive allocation over arbitrary inputs remain open.
+budget, a short depth budget and two byte changes.
+
+[The allocation countdown](../formal/lean/audit/S1/HostHeapCountRun.lean)
+proves progress by induction for every `usize` input `n`. The checked
+loop allocates a box of the current counter, drops the option and
+subtracts one. For every starting cursor and stream of grants and
+refusals, it returns zero in exactly `6*n+5` charged steps with `n`
+draws. Depth one and `10*n+7` fuel suffice. The [source](../formal/lean/audit/S1/HostHeapCount.mkt)
+passed all three native obligations. Changing the decrement, guard,
+postcondition or return opened the corresponding native obligation.
+The interpreter probe checked 918 budget combinations over 34 streams,
+a short run at the maximum input and 15 Core edits. General allocation
+loops and recursive calls over arbitrary inputs remain open.
 
 #### Windows entry safety and shared wrappers
 

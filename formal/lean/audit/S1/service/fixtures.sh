@@ -40,6 +40,7 @@ sample() {
         forkbox) source_file=HostHeapFork.mkt;;
         earlybox) source_file=HostHeapEarly.mkt;;
         loopbox) source_file=HostHeapLoop.mkt;;
+        countbox) source_file=HostHeapCount.mkt;;
         loanbox) source_file=HostHeapAcrossLoan.mkt;;
         sharecall) source_file=HostHeapShared.mkt;;
         aliascall) source_file=HostHeapAlias.mkt;;
