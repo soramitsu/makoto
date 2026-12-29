@@ -79,6 +79,11 @@ reject probe task-levels HostTaskCoverageWindowsProbe bad
 sed 's/47 stale/46 stale/' issued >bad
 reject probe task-levels HostTaskEchoIssuedProbe bad
 reject probe task-levels HostTaskEchoIssuedProbe windows
+printf '%s\n' 'Echo checked 4 specification and 40 example questions including 6 refinements. Verified 13 ordinary entries, distinguished 2 shared entries and retained parent safety at 10. Refused 10 changes.' >mixedWindows
+"$bin" probe task-levels HostMixedWindowsProbe mixedWindows >result
+test "$(cat result)" = ok
+sed 's/40 example/39 example/' mixedWindows >bad
+reject probe task-levels HostMixedWindowsProbe bad
 printf '%s\n' 'Echo tracked 16 selections across 3 interrupted rounds. Only the parent launched workers. Both workers kept a mutex until return. Refused missing mutex, wrong issuer, unissued and completed tasks.' >suffix
 "$bin" probe task-levels HostTaskRoundSuffixProbe suffix >result
 test "$(cat result)" = ok

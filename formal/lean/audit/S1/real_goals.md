@@ -4235,6 +4235,39 @@ invalid handle or insufficient budget can still prevent completion.
 The original issuer theorem and the provisioned lock theorem have
 different driver premises.
 
+### Echo declaration transcript and scheduler progress
+
+[The combined table](HostMixedWindows.lean) retains all 14 ordinary
+package results and admits the Echo declaration transcript. Echo has
+four specification questions and 40 example questions. Six questions
+require refinements, so the earlier scalar table cannot cover this
+packet. The [remaining entry](HostMixedEcho.lean) is slot 10 at all
+positive depths, clocks, fuels, observation functions, worlds, inputs
+and allocation cursors. Slots 7 and 14 still execute as scheduled
+calls. They have no ordinary invocation with admissible arguments.
+The transcript supplies the declaration part of the goal. The
+all-budget execution obligation remains open.
+
+[The four-step setup](HostTaskRoundInstall.lean) checks the actual
+constructors for the first mutex and the zero atomic word. From a
+successful setup, the [combined invariant](HostTaskRoundJoint.lean)
+retains issued workers, mutex statistics and atomic counts on every
+running suffix. It works with both the original and separately
+budgeted workers. [The lock identity proof](HostTaskIdentityLock.lean)
+follows the real slot through the closure call and every selection.
+Every reachable lock dispatch addresses cell 1.
+
+For the separately budgeted worker, [the entry theorem](HostTaskRoundAligned.lean)
+shows that every reachable running state has a successor, including
+the four forced steps. A fault is reachable exactly when a live task
+after setup reports the same fault. This proves absence of deadlock
+for those handoffs. It does not imply termination or fault freedom.
+With one byte of input, [the worker control](HostTaskRoundWorkerCut.lean)
+finds a real invalid dispatch at worker tick 1 with the 64-step
+allowance. Every family using that residual driver for the checked
+300-step parent request fails the package judgment. Increasing the
+worker allowance admits this input without settling other traces.
+
 ## Package checks for boxes and vectors
 
 [The step comparison](HostHeapStepBudget.lean) applies to every

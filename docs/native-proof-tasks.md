@@ -37733,8 +37733,8 @@ allows equal levels on calls and lock callbacks. Both check targets
 and effects. The [pricing rule](../formal/lean/audit/S1/HostTaskAllowance.lean)
 reserves enough for a new worker even if it starts at tick zero.
 
-The kernel replay checked 2,430 declarations and 478 named conclusions
-in 146 modules. Strict descent passed 251 edges in 14 Windows packages.
+The kernel replay checked 2,703 declarations and 590 named conclusions
+in 167 modules. Strict descent passed 251 edges in 14 Windows packages.
 It refused recursive `workspace` and two inserted cycles in Echo.
 The spawn check passed all 255 edges in all 15 packages and both
 same-task cycles. It rejected direct and indirect spawn cycles.
@@ -37860,6 +37860,20 @@ absent or mistyped cells, worker grants, repeated returns and changed
 bytes. The statistics proof covers all running continuations after a
 checked constructor on this driver. Completion for arbitrary budgets,
 scheduling progress and full mixed source coverage remain open.
+
+The same command covers [the Echo transcript and scheduler progress](../formal/lean/audit/S1/real_goals.md#echo-declaration-transcript-and-scheduler-progress).
+All 15 Windows packages now have a declaration route. The four Echo
+specification and 40 example questions include six refinements. The
+probe checked 13 ordinary entries, two shared entries and ten edits.
+The full table still requires Echo main safety for all inputs.
+
+[After checked construction](../formal/lean/audit/S1/HostTaskRoundAligned.lean)
+a separately budgeted worker cannot deadlock the scheduler. Reachable
+locks use mutex 1. Changing the handle to 3 redirected the dispatch
+and failed payment. A worker budget of 64 on the one-byte tape yields
+an actual invalid action at tick 1. Budgets 106 and 700 completed the
+worker on this tape. Other allocation paths, earlier clock cutoffs
+and freedom from reachable dispatch faults remain open.
 
 #### Erased assertions and lemma calls
 

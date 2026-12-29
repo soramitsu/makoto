@@ -39,12 +39,12 @@ structure Suffix (p : Schema.Program) (m : Mutex.Machine) (r t : Mutex.Table) : 
     t.tasks.read j = some (.done 14 value)
   issued : ∀ j, r.tasks.next ≤ j → j < t.tasks.next → Issuance p m r t j
 
-theorem Log.suffix (path : Log (fullDriver p a) r xs t) (before : Roster r) :
-    Suffix p (fullDriver p a) r t := by
+theorem Log.suffixOf (birth : ∀ q, BirthAction p q (m.dispatch q)) (path : Log m r xs t) (before : Roster r) :
+    Suffix p m r t := by
   induction path with
   | start => exact ⟨before,Nat.le_refl _,fun _ _ h => h,fun _ lo hi => by omega⟩
   | @record t u i tag q xs prior active fire ih =>
-    have delta := mutation dispatchBirth (ih.last.active active).2.1 fire
+    have delta := mutation (birth _) (ih.last.active active).2.1 fire
     have order := ih.grows
     refine ⟨delta.forward ih.last active,?_,?_,?_⟩
     · rcases delta.next with ⟨same,_⟩ | ⟨inc,_⟩ <;> omega
@@ -58,6 +58,10 @@ theorem Log.suffix (path : Log (fullDriver p a) r xs t) (before : Roster r) :
       subst j
       exact ⟨t,u,i,tag,q,c,k,prior.reachable,rfl,ih.last.empty _ (Nat.le_refl _),active,
         offer,born,fire,inc,added,.refl⟩
+
+theorem Log.suffix (path : Log (fullDriver p a) r xs t) (before : Roster r) :
+    Suffix p (fullDriver p a) r t :=
+  path.suffixOf (fun _ => dispatchBirth) before
 
 theorem runningSuffix (path : Tasks.Reachable (fullDriver p a) (.running r) (.running t))
     (before : Roster r) : Suffix p (fullDriver p a) r t := by
@@ -85,6 +89,7 @@ theorem suffixFromBytes (ok : release bs a [] = some (p,r))
   exact ⟨z,g,c,s,read,start,start.runs
     (Growth.append (Growth.append setup trace.endpoints.2.2.1) path)⟩
 
+#print axioms Log.suffixOf
 #print axioms Issuance.later
 #print axioms Log.suffix
 #print axioms runningSuffix

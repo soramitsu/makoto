@@ -1,7 +1,8 @@
 import HostTaskRoundBill
 
 /-! A lock on the actual Echo driver comes from an inspected
-    worker cursor. Its callback uses the complete worker budget and
+    worker cursor. The tape is consumed inside the driver, so no
+    external host choice remains. The callback uses the complete worker budget and
     the operands captured by the decoded WithLock statement. -/
 namespace Makoto.S1.HostLive.StaticFlow.CellStep.Constructor.Entry.Dispatch.Rules.Levels.Rounds
 open Schema Raw.Full Raw.Full.Goal
@@ -27,6 +28,7 @@ variable {a : HostBox.Request emptyObs} {o : Heap.Oracle} {act : Mutex.Act}
     {call : Tasks.Lock Mutex.Start Raw.Full.Value Raw.Full.Fault}
 
 def Origin (p : Schema.Program) (worker : Raw.Budget) (q : Mutex.Start) : Mutex.Act → Prop
+  | .host .. => False
   | .withLock id tag call => ∃ n d, Continuous.inspect p worker n q = some d ∧
       id = d.request.id ∧ tag = 2 ∧ call = Continuous.call p worker d ∧
       Continuous.locate p worker q = some (.lock n)

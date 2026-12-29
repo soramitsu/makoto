@@ -1,4 +1,5 @@
-import HostTaskRoundLockRelease
+import HostTaskRoundAligned
+import HostTaskRoundWorkerCut
 
 /-! The same admitted tape reaches the lock with sufficient room.
     The short path has no accepted turn through the callback. -/
@@ -11,13 +12,6 @@ set_option maxRecDepth 8192
 private def bad {α : Type} (msg : String) : IO α :=
   throw (IO.userError ("Echo mutex " ++ msg))
 
-private def tape : HostLive.Machine.Tape emptyObs := fun i a =>
-  if i < 4 then Growth.input.tape i a
-  else
-    let r : Host.Reply := if i == 4 then ⟨1,List.replicate 4096 10⟩ else ⟨0,[]⟩
-    if ok : Host.Admitted emptyObs a.call a.initial r then ⟨r,ok⟩
-    else Host.fallback emptyObs a.call a.initial
-
 private def entryTurns := List.replicate 6 (1,false) ++ [(1,true),(2,false)]
 private def lastTurns := List.replicate 3 (2,false)
 
@@ -27,16 +21,20 @@ private def statsAt (r : Mutex.Table) (x y : Int) : Bool :=
 def main (paths : List String) : IO Unit := do
   let [file] := paths.filter (·.endsWith "echo.json") | bad "input"
   let bs := (← IO.FS.readBinFile file).data.toList
-  let a := {Growth.input with budget := {root.budget with steps := 300},tape}
+  let a := Rounds.byteInput
   let worker : Raw.Budget := ⟨106,4⟩
   let some (p,t) := Rounds.checkTurns bs a worker (entryTurns ++ lastTurns) | bad "release"
   let some (.done 14 v) := t.tasks.read 2 | bad "return"
   unless v == Raw.Full.unit && statsAt t 1 0 &&
       Tasks.Selection.readCell t 2 .atomic 3 == some (EchoCounter.word 1) do bad "result"
+  unless Rounds.failedRead p root.budget && !Rounds.failedRead p worker &&
+      (Rounds.preparedEntry p {a with fid := 7} worker).isNone do bad "dispatch classification"
   for b in [root.budget,worker,⟨700,4⟩] do
     let m := Rounds.scheduled p a b
-    let some first := Rounds.launch p a b | bad "first cell"
-    let some r := Rounds.drive p b m first entryTurns | bad "worker start"
+    let some (_,initial) := Rounds.preparedEntry p a b | bad "setup"
+    unless statsAt initial 0 0 && initial.tasks.next == 2 && initial.cells.next == 3 &&
+        Tasks.Selection.readCell initial 2 .atomic 3 == some (EchoCounter.word 0) do bad "cells"
+    let some r := Rounds.runToWorker p b | bad "worker start"
     let some (.live 14 q) := r.tasks.read 2 | bad "worker"
     unless q.ctrl.ticks == 1 && q.ctrl.live.fid == 7 && q.data.host.world.history.length == 4 &&
         statsAt r 0 0 do bad "entry"
@@ -45,6 +43,9 @@ def main (paths : List String) : IO Unit := do
       if (Rounds.drive p b m r lastTurns).isSome then bad "short accepted"
       continue
     let .withLock 1 2 _ := m.dispatch q | bad "trigger"
+    let altered := {q with aux := setSlot q.aux 1 (some (.shared (.mutex 3)))}
+    let .withLock 3 2 _ := m.dispatch altered | bad "ignored forged handle"
+    if (Rounds.payWorker p b m (r.resume 2 14 altered) 2).isSome then bad "unissued mutex"
     unless (Rounds.selectWorker m r 2).isNone &&
       (Rounds.drive p b m r [(2,true)]).isNone do bad "unchecked answer or grant"
     let some u := Rounds.payWorker p b m r 2 | bad "payment"
