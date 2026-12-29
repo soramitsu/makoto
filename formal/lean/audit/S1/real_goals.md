@@ -1577,6 +1577,16 @@ transcripts and saves the selected slots and ordered obligation IDs in
 any one omitted body fails, which does not establish maximality. The empty
 Crypto selection contributes no coverage.
 
+[The safety proof](DataSubsetSafety.lean) allows overlapping selections.
+Each selection must retain the bodies needed for its calls. If every
+defined slot appears in a checked selection, the results combine for
+the original program. A call satisfying the entry conditions either
+returns with its postconditions or exhausts its budget. A partial
+function can still exhaust the budget. [The Octet proof](DataSubsetOctet.lean)
+uses the same checked rows for the boundary alone and for the reader
+with that boundary. [The budget probe](DataSubsetBudgetProbe.lean)
+compares the original and selected executions for Octet, Gate and Codec.
+
 | Rules v2 program | Selected body indices | Release questions | Scalar checker |
 | --- | --- | ---: | ---: |
 | Gate | 7, 8 | 2 | 2 |
@@ -2813,8 +2823,8 @@ arm in one scheduler action. [The frame comparison](HostCellProjection.lean)
 checks every resulting local and the exact allocation cursor against
 `EchoShared.build`. [The accounting proof](HostCellDraws.lean) distinguishes
 ordinary stock consumed from the shared attempts and their grants.
-A refused wrapper leaves its cell registered. Registry reclamation
-and the correspondence of every possible host path remain open.
+A refused wrapper leaves its cell registered until cleanup on return.
+The correspondence of every possible host path remains open.
 
 ### Echo first accept and worker dispatch
 
@@ -2870,10 +2880,28 @@ first granted wrapper when the second fails. [The frame proof](HostCellDrained.l
 shows that every accepted projection has the same references as the
 48-slot scan. The check rejects 378 extra direct or optional references,
 six wrong allocation cursors and two wrong mutex IDs across the pending
-and cleared frames. This projection leaves the scheduler registry
-unchanged. Eight probes check these boundaries,
-including nine denial runs, four scalar inputs, both spawn outcomes,
-318 dispatch controls, 38 short replays and four short tick limits.
+and cleared frames. The first eight probes cover nine denial runs,
+four scalar inputs, both spawn outcomes, 318 dispatch controls,
+38 short replays and four short tick limits.
+
+At the main task's return, [the retirement
+check](HostCellRetireExit.lean) removes the unreferenced cells from the
+discarded pool and preserves the next allocation key. This projection
+does not add a scheduler step. The retirement probe checks nine exits,
+26 changes to the task or registry, three live releases and the
+granted path.
+
+[The scheduler proof](HostCellChoicesSafety.lean) covers the available
+task choices from launch to the first worker service. A fault other
+than exhaustion in this prefix requires a service step by task 2.
+[With the setup checks](HostCellChoicesProgram.lean), any sequence of
+eleven continuing actions from the initial pool includes a service
+action by task 2 with the original registry intact. [The choice
+probe](HostCellChoicesProbe.lean) rejected 70 absent selections and
+checked both worker orders and counter wraparound.
+[Worker startup](HostCellWorkerStart.lean) checks the saved caller
+and reaches the first loop body in function 7. Completion of the
+service and reclamation on the successful path remain open.
 
 ## Package checks for boxes and vectors
 

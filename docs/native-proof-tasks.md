@@ -18939,6 +18939,14 @@ python3 -B "$audit/data_subset.py" --work /tmp/s1-subsets \
 python3 -B "$audit/data_subset_tests.py"
 ```
 
+The audit checked 979 theorem declarations. [Overlapping selections](../formal/lean/audit/S1/DataSubsetSafety.lean)
+can establish safety for the original program when they cover every
+defined function and each part retains its callees. [The Octet proof](../formal/lean/audit/S1/DataSubsetOctet.lean)
+reuses the checked rows across two such selections. The execution probe
+matched 799 budget cutoffs and 161 returns across Octet, Gate and Codec.
+It rejected seven changes to the selections and five changes to rows,
+and checked that a partial helper remains ineligible for termination.
+
 [Conditional execution](../formal/lean/audit/S1/DataSubsetProof.lean)
 covers **52/74** bodies, with **395** ordered release questions and five
 additional lemma laws. The rules v2 portion has **10/32** bodies and 131
@@ -18952,6 +18960,26 @@ and nine selection controls failed. The independent Echo check retained
 40/40 parser proofs and both executions on 268 inputs. The other 75
 selected Echo rows, all four Crypto bodies and the general simulation
 of the five complete rules v2 packages remain open.
+
+#### Windows call obligations and function graphs
+
+Use the checked selections and the same reviewed inputs.
+
+```sh
+python3 -B "$audit/call_obligations.py" --work /tmp/s1-call-obligations \
+  --checked /tmp/s1-subsets --inputs /tmp/s1-task/inputs \
+  --reviewed "$REVIEWED" --provider "$PROVIDER"
+```
+
+The audit checked 467 theorem declarations. [The graph probe](../formal/lean/audit/S1/ValidatorBridgeProbe.lean)
+covered 202 functions and 162 edges across 15 Windows packages. It
+rejected all 161 edits that introduced a reverse edge between distinct
+functions. [The stack proof](../formal/lean/audit/S1/ValidatorBridgeStack.lean)
+relates the cycle diagnostic to the graph traversal. [The call probe](../formal/lean/audit/S1/DataCallSeparationProbe.lean)
+checked 730 loan orders and two shared overlaps. It rejected five
+malformed calls and tested nine heap clauses. The call rules
+still require a proof that the supplied [symbolic contexts](../formal/lean/audit/S1/DataCallContexts.lean)
+hold at entry and are preserved during execution.
 
 #### Static preparation and continuation of every Windows host site
 
@@ -19761,7 +19789,7 @@ python3 -B "$audit/echo_dispatch.py" --jobs 3 --work /tmp/s1-echo-dispatch \
 ```
 
 [The dispatch audit](../formal/lean/audit/S1/real_goals.md#echo-first-accept-and-worker-dispatch)
-checked 561 theorem declarations and eight executable probes. After two
+checked 749 theorem declarations and ten executable probes. After two
 grants, the parent takes 26 ordinary transitions to the first launch.
 The same scheduler handles refusal and grant. On grant, task 2 enters
 function 7 with both shared handles. The independent raw control replay
@@ -19776,9 +19804,17 @@ one that preserved the total count. Nine denied wrapper runs left zero
 references in the cleanup projection. Its frame check rejected 386
 changes to the live references, allocation count and mutex ID.
 
+The retirement probe checked nine exits with no remaining cells and
+rejected 26 registry or task edits. [The scheduler proof](../formal/lean/audit/S1/HostCellChoicesProgram.lean)
+shows that eleven continuing actions from the checked initial pool
+require both grants and a service action by task 2. The probe rejected
+70 absent task selections and checked the counter at zero and at
+the unsigned 64-bit maximum. [Worker startup](../formal/lean/audit/S1/HostCellWorkerStart.lean)
+reaches the first loop body with the caller still saved.
+
 The ordinary driver still refuses at site 12. The first open steps
-include scheduling through worker completion and shutdown, freeing
-registry entries and lifting this host path to arbitrary replies.
+include scheduling through worker completion and shutdown, releasing
+the registry on success and lifting this host path to arbitrary replies.
 Echo remains outside the complete package count.
 
 ### Remaining source-soundness work
