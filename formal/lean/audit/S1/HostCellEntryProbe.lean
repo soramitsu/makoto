@@ -1,4 +1,4 @@
-import HostCellEntryRouted
+import HostCellEntryTotal
 
 open Makoto.S1 Raw Full HostLive StaticFlow CellStep Constructor
 open HostReserve.VC.Package.Echo.Parent (grant inputsAt)
@@ -45,6 +45,13 @@ private def staged (p : Schema.Program) (o : Heap.Oracle) : IO Unit := do
           cleaned.after.data.store.retired == (if o 0 then [1] else []) do bad "retired cells"
       return
     let some next := Tasks.Selection.select setup table 1 {grant := true} | bad "stalled setup"
+    if n % 3 < 2 then
+      let some (.live 10 after) := next.tasks.read 1 | bad "lost parent"
+      for rate in [0,3] do
+        let price := Entry.Dispatch.Rules.price a.budget (fun i => if i == 10 then rate else 0)
+        let stale := {after with ctrl := {after.ctrl with ticks := q.ctrl.ticks}}
+        unless price after + rate + 1 == price q do bad "task cost"
+        if price stale < price q then bad "uncharged transition"
     table := next
   unless o 0 && o 1 && table.cells.next == 3 do bad "switch"
   for _ in [:7] do
@@ -176,3 +183,4 @@ def main (args : List String) : IO Unit := do
   listeners p
   pairedLimits p
   refusals p
+  IO.println "Task costs checked 12 constructor and publication steps at 2 rates, with 24 stale ticks rejected."

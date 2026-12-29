@@ -34277,7 +34277,7 @@ sh "$audit/host_call_audit.sh" echo-worker-clock --jobs 3 --work /tmp/s1-echo-cl
   --claims /tmp/s1-complete-claims --reviewed "$REVIEWED"
 ```
 
-The audit checked 1,520 declarations, 287 named conclusions and seven
+The audit checked 1,607 declarations, 295 named conclusions and seven
 probes on the original schema. On the reviewed
 64-tick allowance, [the lower bound](../formal/lean/audit/S1/HostCellMinimumProgram.lean)
 covers every admitted positive first receive containing a newline.
@@ -34423,6 +34423,18 @@ The [listener check](../formal/lean/audit/S1/HostCellEntryRouted.lean)
 tested the same 32 pairs through the combined evaluator. Zero depth,
 two bad requests and two callee edits retained their original errors.
 
+[The termination rule](../formal/lean/audit/S1/HostCellEntryTotal.lean)
+excludes ordinary limits. Give each function a positive cost per tick.
+[The constructor and its wrapper](../formal/lean/audit/S1/HostCellEntryCost.lean)
+spend one tick each. The caller must check a decrease for the
+remaining actions, including the combined cost of a spawned worker
+and its parent. [Every schedule prefix](../formal/lean/audit/S1/HostCellEntryCompletion.lean)
+then has a continuation to a source return within the same bound.
+The bound is the entry fuel plus the live task's allowance at transfer.
+Testing 12 constructor and publication steps at two rates rejected
+all 24 stale clocks. The Echo run that reaches a limit still falls
+outside this total correctness rule.
+
 #### Erased assertions and lemma calls
 
 ```sh
@@ -34507,20 +34519,41 @@ matched ten returns and 30 limits. It rejected 13 false claims, ten
 missing contexts, two reads missing their bounds or value equations,
 and 13 decoded edits including a snapshot after the overwrite.
 It also matched all 19 published questions for prost's `put_fixed64`
-and 25 for `varint_field_roundtrip`. Those two functions still need
-proofs of the questions and their six additional lemma laws.
+and 25 for `varint_field_roundtrip`.
 
-The audit checked 787 theorem declarations. The production printer and
-the Lean generator agreed on 217 ordered body questions, including
-122 for prost, 40 for Echo, 11 for `amount::digit_count`
+[The writer theorem](../formal/lean/audit/S1/DataErasedLittleVerify.lean)
+checks `put_fixed32` and `put_fixed64` together. It uses the
+[original specification equations](../formal/lean/audit/S1/DataErasedLittleEquations.lean)
+for the little-endian read and the unchanged bytes outside a write.
+[The four-byte proof](../formal/lean/audit/S1/DataErasedLittleWrites.lean)
+follows each indexed update. [The eight-byte proof](../formal/lean/audit/S1/DataErasedLittleLaws.lean)
+combines two calls borrowing the same mutable slice in succession.
+All 52 body questions and four instantiated lemma laws are discharged.
+
+For every byte list shorter than `2^64`, every starting offset with
+space for the write and every in-range payload, sufficient depth,
+steps and fuel guarantee return on the decoded Core. The writers
+return the offset after the write. Reading the written interval in
+little-endian order recovers the payload. The output has the same
+length and keeps every byte outside that interval. The theorem also
+establishes the original postconditions and runtime ownership.
+[The probe](../formal/lean/audit/S1/DataErasedLittleProbe.lean) checked
+42 complete outputs and 126 resource limits. It rejected 56 false
+claims, 48 cases with missing hypotheses, eight contract edits, two
+exchanged definitions and a divisor change that altered the output.
+
+The audit checked 1,067 theorem declarations. The production printer and
+the Lean generator agreed on 250 ordered body questions, including
+155 for prost, 40 for Echo, 11 for `amount::digit_count`
 and 44 across the five fixtures. The probes checked seven further
 branch sites, 24 scalar goals, four executions and 22 rejected edits.
 [The runtime probe](../formal/lean/audit/S1/DataErasedRuntimeProbe.lean)
 checked 196 returns, 1,316 budget limits and 75 digit counts. It
 rejected 14 edits that still decoded. The compiler replayed 1,408
-prost, 502 amount and 52 fixture obligations. General bindings inside
-proof blocks, assumptions, other steps in quantified proofs, pattern
-matching and the package proofs for these libraries remain open.
+prost, 502 amount and 52 fixture obligations. The 25 body questions
+and three lemma laws for `varint_field_roundtrip` remain open. Further
+work includes general bindings inside proof blocks, assumptions, other
+steps in quantified proofs, pattern matching and package proofs.
 
 ### Remaining source-soundness work
 

@@ -3385,9 +3385,24 @@ through later assignments while its executable slot stays empty.
 [a read after overwriting the original array](DataErasedSnapshotRead.lean).
 Both entries return true for every `u32` input given sufficient resources.
 [The probe](DataErasedForallProbe.lean) compares another 44 published
-questions from prost slots 21 and 47. Proving those questions and their
-six additional lemma laws remains open, as do general proof-local
-bindings, arbitrary inner proof steps and specification functions.
+questions from prost slots 21 and 47.
+
+[The fixed-width writer proof](DataErasedLittleVerify.lean) covers
+prost slots 20 and 21 on the original bytes. It checks the
+[source contracts](DataErasedLittleContract.lean) and the
+[specification equations](DataErasedLittleEquations.lean) of
+`le` and `wrote` at their declared arities. All 56 obligations,
+including the four instantiated lemma laws, follow from
+[the indexed updates](DataErasedLittleWrites.lean) and
+[the two successive writes](DataErasedLittleLaws.lean).
+For a byte list shorter than `2^64`, an offset with room for the write
+and a payload in range, the theorem guarantees return with sufficient
+resources. It proves the result offset, the encoded value, preservation
+outside the interval and the original runtime ownership guarantees.
+[The probe](DataErasedLittleProbe.lean) includes a changed divisor that
+computes the wrong bytes. Slot 47 still needs proofs of its 25 body
+questions and three lemma laws. General proof-local bindings, arbitrary
+inner proof steps and specification functions also remain open.
 
 [The entry theorem](HostCellJoinedProgram.lean) connects that
 scheduler to the real ordinary entry at slot 10. It uses the
@@ -3448,6 +3463,16 @@ when handoff is refused. [Safety](HostCellEntryMixed.lean) includes
 the original source postcondition on both kinds of return. The caller
 still supplies the local task rules. The proof covers task progress
 and leaves task termination as a separate obligation.
+
+[The total rule](HostCellEntryTotal.lean) disallows ordinary limits.
+The remaining ticks of each thread have a positive price determined
+by its function. [Two local decreases](HostCellEntryCost.lean) follow
+from decoding the constructor and its wrapper. [The other actions](HostCellEntryRank.lean)
+require separate cost proofs. [Adding the live thread allowances](HostCellEntryDistance.lean)
+bounds every interleaving from the actual handoff. Even when the
+returned value depends on the schedule, every maximal path reaches
+a return satisfying the source contract. This rule does not cover
+the step-limited service run.
 
 ## Package checks for boxes and vectors
 

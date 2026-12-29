@@ -37,12 +37,15 @@ printf '%s\n' 'Constructor entry: 8 handoffs, 8 ordinary refusals and 8 rejected
     'Constructor fuel checked 16 short limits and 16 handoffs at or beyond 32.' \
     'Listener replay checked 6 transcripts, 24 short limits, 12 returns and 12 handoffs.' \
     'Startup limits checked 32 budget pairs with 24 limits, 4 returns and 4 handoffs.' \
-    'Combined entry checked 32 routes and 5 ordinary refusals.' >constructor
+    'Combined entry checked 32 routes and 5 ordinary refusals.' \
+    'Task costs checked 12 constructor and publication steps at 2 rates, with 24 stale ticks rejected.' >constructor
 "$bin" probe echo-worker-clock HostCellEntryProbe constructor >result
 test "$(cat result)" = ok
 sed 's/3 clean exits/4 clean exits/' constructor >bad
 reject probe echo-worker-clock HostCellEntryProbe bad
 sed 's/12 returns/11 returns/' constructor >bad
+reject probe echo-worker-clock HostCellEntryProbe bad
+sed 's/24 stale ticks/23 stale ticks/' constructor >bad
 reject probe echo-worker-clock HostCellEntryProbe bad
 sed 's/32 routes/31 routes/' constructor >bad
 reject probe echo-worker-clock HostCellEntryProbe bad

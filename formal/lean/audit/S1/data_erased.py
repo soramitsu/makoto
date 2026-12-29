@@ -15,7 +15,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[3]
-PROOF = "DataErasedForallVerify"
+PROOF = "DataErasedLittleVerify"
 PARENTS = ("DataBytes", "DataGoalReturn", "DataCallPlaces", "DataGoalMeaning")
 TARGETS = (
     "joined",
@@ -145,6 +145,31 @@ TARGETS = (
     "Snapshot.step",
     "Snapshot.repeated",
     "Snapshot.readValid",
+    "Little.frame",
+    "Little.together",
+    "Little.four",
+    "Little.eight",
+    "Little.adjacent",
+    "Little.equationVal",
+    "Little.writesHolds",
+    "Little.equations",
+    "Little.selected",
+    "Little.covers",
+    "Little.replacedSize",
+    "Little.unchanged",
+    "Little.contents",
+    "Little.updated",
+    "Little.fourValue",
+    "Little.valid",
+    "Little.allRows",
+    "Little.recognized",
+    "Little.requires",
+    "Little.written",
+    "Little.promised",
+    "Little.prepared",
+    "Little.actualResult",
+    "Little.verified",
+    "Little.contentsOf",
 )
 
 MANIFEST = """[package]
@@ -431,6 +456,7 @@ def production(
         (prost, ["9", "10", "11", "12", "15", "17"]),
         (universal, ["5", "6"]),
         (prost, ["21", "47"]),
+        (prost, ["20"]),
     ]:
         rows.extend(
             subprocess.check_output(
@@ -505,16 +531,24 @@ def check(args):
         "44 proST rows"
     )
     require(forall and forall[-1] == assertions, "universal assertion results changed")
+    writers = execute(tree, "DataErasedLittleProbe.lean", prost)
+    written = (
+        "56 writer goals proved, 2 verified entries, 42 returns with exact bytes, 126 limits, "
+        "56 false claims, 48 missing hypotheses, 8 contract edits, 2 changed definitions "
+        "and a wrong divisor rejected"
+    )
+    require(writers and writers[-1] == written, "little-endian writer results changed")
     require(
-        rows + runtime[:-1] + interleaved[:-1] + table[:-1] + forall[:-1] == expected
-        and len(expected) == 238,
+        rows + runtime[:-1] + interleaved[:-1] + table[:-1] + forall[:-1] + writers[:-1]
+        == expected
+        and len(expected) == 272,
         "ordered Ukehi obligations changed",
     )
     require(
         all(p.read_bytes() == data for p, data in files.items()), "changed Core bytes"
     )
     print(
-        "217 Ukehi rows matched, 7 additional nested sites, 24 scalar goals proved, "
+        "250 Ukehi rows matched, 7 additional nested sites, 24 scalar goals proved, "
         "4 executions and 22 rejected edits"
     )
     print(summary)
@@ -522,6 +556,7 @@ def check(args):
     print(signed)
     print(digits)
     print(assertions)
+    print(written)
 
 
 if __name__ == "__main__":
