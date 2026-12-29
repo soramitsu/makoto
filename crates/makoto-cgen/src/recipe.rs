@@ -901,20 +901,25 @@ fn check_imports(bytes: &[u8]) -> Result<(), Diagnostics> {
     check_linked_imports(bytes, &[])
 }
 
+/// Xcode 16 and 27 pad the attributes column differently. Accept only the
+/// two known headings and leave the library, attribute and import rows intact.
+fn dylib_rows(bytes: &[u8]) -> Result<impl Iterator<Item = &str>, Diagnostics> {
+    let err = || diagnostic(CLOSURE, "unrecognized linked library inventory header");
+    let mut lines = std::str::from_utf8(bytes).map_err(|_| err())?.lines().map(str::trim);
+    if lines.next() != Some("program [arm64]:")
+        || lines.next() != Some("-linked_dylibs:")
+        || !matches!(lines.next(), Some("attributes     load path" | "attributes       load path"))
+    {
+        return Err(err());
+    }
+    Ok(lines)
+}
+
 fn check_linked_imports(bytes: &[u8], additional: &[&str]) -> Result<(), Diagnostics> {
     let err = || diagnostic(CLOSURE, "unrecognized linked import inventory");
-    let text = std::str::from_utf8(bytes).map_err(|_| err())?;
-    let mut lines = text.lines().map(str::trim);
-    for expected in [
-        "program [arm64]:",
-        "-linked_dylibs:",
-        "attributes       load path",
-        "/usr/lib/libSystem.B.dylib",
-        "-imports:",
-    ] {
-        if lines.next() != Some(expected) {
-            return Err(err());
-        }
+    let mut lines = dylib_rows(bytes)?;
+    if lines.next() != Some("/usr/lib/libSystem.B.dylib") || lines.next() != Some("-imports:") {
+        return Err(err());
     }
     for line in lines {
         let fields: Vec<_> = line.split_ascii_whitespace().collect();
@@ -1486,11 +1491,11 @@ fn release_imports(runtime: &crate::HostLibraries) -> Vec<&'static str> {
 
 /// A development test binary must load precisely libSystem and the requested runtime.
 fn check_instrumented_dylibs(bytes: &[u8], san: Sanitizer, dir: &Path) -> Result<(), Diagnostics> {
-    let mut lines: Vec<_> = std::str::from_utf8(bytes).unwrap_or("").lines().map(str::trim).collect();
+    let mut lines: Vec<_> = dylib_rows(bytes)?.collect();
     let library = format!("@rpath/{}", san.library());
-    if lines.len() == 7 && lines[5] == "-rpaths:" && Path::new(lines[6]) == dir && lines[..3] == ["program [arm64]:", "-linked_dylibs:", "attributes       load path"] {
-        lines[3..5].sort_unstable();
-        if lines[3..5] == ["/usr/lib/libSystem.B.dylib", library.as_str()] {
+    if lines.len() == 4 && lines[2] == "-rpaths:" && Path::new(lines[3]) == dir {
+        lines[..2].sort_unstable();
+        if lines[..2] == ["/usr/lib/libSystem.B.dylib", library.as_str()] {
             return Ok(());
         }
     }
@@ -1529,8 +1534,7 @@ fn check_host_link_warnings(stderr: &[u8], archives: &BTreeSet<PathBuf>) -> Resu
 
 /// The only dynamic library of a checked host program is `libSystem`.
 fn check_linked_dylibs(bytes: &[u8]) -> Result<(), Diagnostics> {
-    let lines: Vec<_> = std::str::from_utf8(bytes).unwrap_or("").lines().map(str::trim).collect();
-    if lines != ["program [arm64]:", "-linked_dylibs:", "attributes       load path", "/usr/lib/libSystem.B.dylib"] {
+    if !dylib_rows(bytes)?.eq(["/usr/lib/libSystem.B.dylib"]) {
         return Err(diagnostic(CLOSURE, "the checked host program links a dynamic library other than libSystem"));
     }
     Ok(())
@@ -2192,6 +2196,31 @@ mod tests {
         let object = BTreeSet::from([PathBuf::from("program.o")]);
         for malformed in [&b""[..], b"\x10missing-terminator", b"\x55unknown-record\0"] {
             assert!(link_inputs(malformed, &object).is_err());
+        }
+    }
+
+    #[test]
+    fn earlier_dyld_info_spacing_preserves_the_loader_checks() {
+        let report = "program [arm64]:\n    -linked_dylibs:\n        attributes     load path\n                       /usr/lib/libSystem.B.dylib\n";
+        check_linked_dylibs(report.as_bytes()).unwrap();
+        let imports = "    -imports:\n        0x0000 _exit (from libSystem)\n";
+        check_imports(format!("{report}{imports}").as_bytes()).unwrap();
+
+        let san = Sanitizer::Address;
+        let dir = Path::new("/clang/lib/darwin");
+        let instrumented = format!("{report}                       @rpath/{}\n", san.library());
+        assert!(check_instrumented_dylibs(instrumented.as_bytes(), san, dir).is_err());
+        let with_path = format!("{instrumented}    -rpaths:\n        /clang/lib/darwin\n");
+        check_instrumented_dylibs(with_path.as_bytes(), san, dir).unwrap();
+
+        for bad in [
+            report.replace("arm64", "x86_64"),
+            report.replace("load path", "path"),
+            report.replace("/usr/lib/", "weak /usr/lib/"),
+            format!("{report}                       /usr/lib/libz.1.dylib\n"),
+        ] {
+            assert!(check_linked_dylibs(bad.as_bytes()).is_err());
+            assert!(check_imports(format!("{bad}{imports}").as_bytes()).is_err());
         }
     }
 
