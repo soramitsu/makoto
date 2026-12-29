@@ -20200,6 +20200,43 @@ General execution through repeated updates and arbitrary scheduling
 and host inputs remain open.
 Echo remains outside the complete package count.
 
+#### Echo worker clock and repeated updates
+
+```sh
+python3 -B "$audit/echo_worker_clock.py" --jobs 3 --work /tmp/s1-echo-clock \
+  --dispatch /tmp/s1-echo-dispatch --composition /tmp/s1-echo-composition \
+  --contracts /tmp/s1-windows-contracts --questions /tmp/s1-task \
+  --claims /tmp/s1-complete-claims --reviewed "$REVIEWED"
+```
+
+The audit checked 530 declarations and four probes. On the reviewed
+64-tick allowance, [the lower bound](../formal/lean/audit/S1/HostCellMinimumProgram.lean)
+covers every admitted positive first receive containing a newline.
+The parser and sender each need at least 14 ticks to return.
+The worker runs out of time before the shift at site 44 or the
+statistics update at site 47. The probe used eight tapes, both
+orders and five negative controls. With the sender started earlier,
+[the shift check](../formal/lean/audit/S1/HostCellShiftProgram.lean)
+covered empty and nonempty suffixes, eight guard cutoffs and the
+return to sites 47 and 24.
+
+[The continuous replay](../formal/lean/audit/S1/HostCellContinuousPlay.lean)
+starts at either reached worker launch with a new host tape and
+chosen capacity. Each accepted worker turn uses one running clock,
+including nested calls, the mutex callback and both returns.
+The search proposes a transition count. The replay checks the cursor,
+saved frames and actual current cell. It needs a conservative reserve
+of 27 ticks from the lock. A refusal does not establish exhaustion.
+The single-update probe checked eight paths and ten refusals.
+[The multi-turn probe](../formal/lean/audit/S1/HostCellContinuousRoundsProbe.lean)
+completed at ticks 27, 106 and 300 in both orders at depth four
+with 700 ticks available. It checked a split line, a short write,
+counter wraparound and 36 invalid continuations. The theorem bounds
+every accepted sequence by the remaining worker time. It assumes
+the worker alone is selected in that sequence. Arbitrary inputs
+and interleavings, wake delivery and reclamation still need a joint
+proof.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)

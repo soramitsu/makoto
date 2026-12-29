@@ -3161,6 +3161,15 @@ cursor or reaches shift or lock. [The callback proof](HostCellPostCountTrace.lea
 computes the remaining depth and steps at the lock and recovers the
 absolute unlock tick. The 64-tick examples expire earlier.
 
+[The worker clock audit](echo_worker_clock.py) proves a lower bound
+for the reviewed first line, checks the shift and guard, and replays
+[worker turns](HostCellContinuousSteps.lean) on a chosen allowance.
+Each accepted trace uses actual scheduler actions, preserves the
+other task and costs at least one tick per turn. The [composition
+theorem](HostCellContinuousPlay.lean) covers all results of repeated
+worker selections. It does not guarantee that the trace search
+succeeds on every input.
+
 ## Package checks for boxes and vectors
 
 [The step comparison](HostHeapStepBudget.lean) applies to every
