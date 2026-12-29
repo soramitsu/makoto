@@ -31,7 +31,7 @@ theorem allowed (ok : review p = .accepted) (atF : p.fns[i]? = some f) (hit : ed
   refine ⟨g,found,?_,all⟩
   intro special
   cases eq : edge.kind <;> simp [threads,eq] at ordinary special
-  all_goals exact ordinary
+  all_goals first | exact ordinary | exact ordinary.1
 
 inductive Chain (p : Schema.Program) : Nat → Nat → Prop where
   | single {i : Nat} {f : Func} {d : Link}

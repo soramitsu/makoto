@@ -42,6 +42,10 @@ TARGETS = (
     "staticStep",
     "erasedStep",
     "fork",
+    "fromTests",
+    "atArm",
+    "switchArms",
+    "allArms",
     "stepAt",
     "every",
     "runs",
@@ -67,6 +71,11 @@ TARGETS = (
     "returnsTrue",
     "verified",
     "Interleaved.slotsOf_eq",
+    "Interleaved.patterns",
+    "Interleaved.armAt",
+    "Interleaved.selected",
+    "Interleaved.touchedArms",
+    "Interleaved.allArms",
     "Interleaved.stable",
     "Interleaved.play",
     "Interleaved.planned",
@@ -106,6 +115,7 @@ TARGETS = (
     "Interleaved.Table.planEq",
     "Interleaved.Table.playTable",
     "Interleaved.Table.calleeSlot",
+    "Interleaved.Table.calleeArms",
     "Interleaved.Table.both",
     "Interleaved.Table.nextTable",
     "Interleaved.Table.effectEq",
@@ -135,6 +145,7 @@ TARGETS = (
     "Interleaved.Table.alternative",
     "Interleaved.Table.Demand.slot",
     "Interleaved.Table.Demand.allSlots",
+    "Interleaved.Table.Demand.allCases",
     "Interleaved.Table.Demand.project",
     "Interleaved.Table.Demand.checked",
     "Interleaved.Table.Demand.verified",
@@ -593,7 +604,16 @@ def receipt_table(tree, core, tool, env):
 
 
 def release_proofs(
-    tree, compiler, contracts, limited, internal, fixture, nested, applied, expression
+    tree,
+    compiler,
+    contracts,
+    limited,
+    internal,
+    switched,
+    fixture,
+    nested,
+    applied,
+    expression,
 ):
     tool = Path(os.environ["KAMOTSU"]).resolve(strict=True)
     tools = {p: hashlib.sha256(p.read_bytes()).digest() for p in [tool, compiler]}
@@ -605,15 +625,24 @@ def release_proofs(
     env = dict(os.environ, PATH=path, KAMOTSU=str(tool))
     inputs = [
         receipt_table(tree, core, tool, env)
-        for core in [contracts, limited, internal, fixture, nested, applied, expression]
+        for core in [
+            contracts,
+            limited,
+            internal,
+            switched,
+            fixture,
+            nested,
+            applied,
+            expression,
+        ]
     ]
     require(
         all(hashlib.sha256(p.read_bytes()).digest() == d for p, d in tools.items()),
         "changed tools",
     )
-    expected = "25 native receipts verified in three programs, 36 table edits and 6 input edits rejected"
+    expected = "36 native receipts verified in four programs, 48 table edits and 8 input edits rejected"
     require(
-        execute(tree, "DataErasedReceiptsProbe.lean", *inputs[:3]) == [expected],
+        execute(tree, "DataErasedReceiptsProbe.lean", *inputs[:4]) == [expected],
         "receipt replay changed",
     )
     print(expected)
@@ -622,7 +651,7 @@ def release_proofs(
         "28 invalid derivations, 4 wrong maps and 32 incomplete or changed tables rejected"
     )
     require(
-        execute(tree, "DataErasedSourceProofProbe.lean", *inputs[3:]) == [proven],
+        execute(tree, "DataErasedSourceProofProbe.lean", *inputs[4:]) == [proven],
         "lemma release replay changed",
     )
     print(proven)
@@ -749,6 +778,7 @@ def production(
     limited,
     demanded,
     internal,
+    switched,
     applied,
     expression,
 ):
@@ -810,6 +840,7 @@ def production(
         (limited, ["5"]),
         (demanded, ["5", "6"]),
         (internal, ["5", "6"]),
+        (switched, ["5", "6"]),
         (applied, ["5", "6"]),
         (expression, ["5", "6"]),
         (prost, ["20"]),
@@ -852,6 +883,7 @@ def check(args):
     limited = compile_package(tree, compiler, "ghostsafe", "DataErasedSafety")
     demanded = compile_package(tree, compiler, "ghostdemand", "DataErasedStrengthen")
     internal = compile_package(tree, compiler, "ghostbranch", "DataErasedBranch")
+    switched = compile_package(tree, compiler, "ghostswitch", "DataErasedSwitch")
     applied = compile_package(tree, compiler, "ghostapply", "DataErasedTransfer")
     expression = compile_package(tree, compiler, "ghostexpr", "DataErasedExpression")
     reject_assumption(tree, compiler)
@@ -877,6 +909,7 @@ def check(args):
             limited,
             demanded,
             internal,
+            switched,
             applied,
             expression,
             *changes,
@@ -905,6 +938,7 @@ def check(args):
         limited,
         demanded,
         internal,
+        switched,
         applied,
         expression,
     )
@@ -996,11 +1030,11 @@ def check(args):
         "31 default rejections and 31 false assumption sets rejected"
     )
     require(stronger and stronger[-1] == checks, "assumption checks changed")
-    branches = execute(tree, "DataErasedBranchProbe.lean", internal)
+    branches = execute(tree, "DataErasedBranchProbe.lean", internal, switched)
     fork = (
-        "11 branch goals proved, 5 matched returns, 15 matched limits, "
-        "11 false claims, 8 missing contexts and 8 decoded edits rejected, "
-        "14 branch assumption sets rechecked and 14 false sets rejected"
+        "22 branch goals proved, 10 matched returns, 30 matched limits, "
+        "22 false claims, 16 missing contexts and 16 decoded edits rejected, "
+        "28 assumption sets rechecked and 28 false sets rejected"
     )
     require(branches and branches[-1] == fork, "executable branch check changed")
     transfer = execute(tree, "DataErasedTransferProbe.lean", applied, expression)
@@ -1051,14 +1085,14 @@ def check(args):
         + writers[:-1]
         + callees[:-1]
         == expected
-        and len(expected) == 564,
+        and len(expected) == 577,
         "ordered Ukehi obligations changed",
     )
     require(
         all(p.read_bytes() == data for p, data in files.items()), "changed Core bytes"
     )
     print(
-        "518 Ukehi rows matched, 7 additional nested sites, 24 scalar goals proved, "
+        "529 Ukehi rows matched, 7 additional nested sites, 24 scalar goals proved, "
         "4 executions and 22 rejected edits"
     )
     print(summary)
@@ -1083,6 +1117,7 @@ def check(args):
             contracts,
             limited,
             internal,
+            switched,
             fixture,
             nested,
             applied,
@@ -1108,6 +1143,6 @@ if __name__ == "__main__":
     parser.add_argument(
         "--releases",
         action="store_true",
-        help="also rebuild, verify and replay seven local unreviewed native releases (requires KAMOTSU)",
+        help="also rebuild, verify and replay eight local unreviewed native releases (requires KAMOTSU)",
     )
     check(parser.parse_args())

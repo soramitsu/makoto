@@ -110,6 +110,7 @@ theorem planned (p : Program) (a : Advice) (x : Stmt) :
     split
     · exact .same _
     split <;> exact .entered _
+  case Switch o as => exact ⟨rfl,selected _ _ _ _ _ _⟩
   case Ghost g => cases g <;> exact ⟨rfl,.same _⟩
 
 theorem next (h : Linked c z) (p : Program) (b : Budget) (a : Advice) :

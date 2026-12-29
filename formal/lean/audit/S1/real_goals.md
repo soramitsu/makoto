@@ -3677,7 +3677,7 @@ profile, supplied base and goal digest and the regenerated function,
 site, class and ordinal. The `--releases` run of [the driver](data_erased.py)
 also checks Core and evidence digests against independently verified
 local Ofudas. [The probe](DataErasedReceiptsProbe.lean) replayed all
-25 direct receipts from three programs and rejected 42 edits.
+36 direct receipts from four programs and rejected 56 edits.
 The theorem assumes the release metadata supplied to it. The external
 Ofuda checks used unreviewed Linux releases under WSL.
 
@@ -3721,6 +3721,12 @@ matched five returns and 15 limits, and rejected 11 false claims,
 eight missing contexts and eight changed bodies. The probe also
 checked 14 combinations of branch assumptions and rejected the
 14 matching false edits.
+
+[The switch proof](DataErasedSwitch.lean) checks the walk for each
+arm of an executable match and preserves pattern selection and payload
+binding. [The three-arm fixture](DataErasedSwitch.mkt) added 11 goals,
+five returns, 15 resource limits, 27 negative controls and 14 pairs of
+valid and false assumption edits.
 
 [The fixed-width writer proof](DataErasedLittleVerify.lean) covers
 prost slots 20 and 21 on the original bytes. It checks the
@@ -3960,6 +3966,33 @@ aligned driver step to the checked edges. [Two counterexamples](HostTaskLevelCut
 explain why that argument alone cannot cover the full driver. A lock
 wait can spend zero ticks. A callback can return to a higher caller
 without a forward edge to that caller.
+
+[The stack bound](HostTaskPeak.lean) uses the highest level in the
+live frame and every saved caller. A [nonempty run of Core steps](HostTaskPeakCost.lean)
+decreases the control rank even for a lock wait. A spawn must supply
+[the exact target and its initial control](HostTaskPeakTrace.lean).
+The graph now requires both allocation and thread effects at launch.
+[Lock resumption](HostTaskReplies.lean) charges only replies allowed
+by the actual callback from a valid cell. [Every scheduler step](HostTaskPeakPool.lean)
+preserves the origin of the code and spends from this bound.
+[The combined theorem](HostTaskPeakFinal.lean) applies from the original
+entry when all residual actions have these paths and the mixed safety
+goals hold.
+
+[The Echo driver](HostTaskEchoDriver.lean) supplies those paths
+for every socket action if the common budget covers both local
+budgets. Limits and invalid dispatches still fail the safety goals.
+In particular the path theorem alone cannot prove that the Echo
+service returns.
+
+[Callback review](HostTaskCallback.lean) checks synchronous calls to
+functions that may diverge separately from worker launches. Every lock
+body must be total and declare at most allocation. [All active and saved
+frames](HostTaskCallbackFrames.lean) satisfy that restriction from a
+fresh callback entry. [At a fetched site](HostTaskCallbackReach.lean)
+the only possible links are ordinary calls with the same restriction.
+This covers arbitrary primitive replies under the raw machine. It
+does not prove that a declaration marked total actually terminates.
 
 ## Package checks for boxes and vectors
 

@@ -1,4 +1,4 @@
-import DataErasedBranch
+import DataErasedSwitch
 
 /-! The proof-only generator keeps the existing symbolic state and
     machine cursor. Claims generated inside a ghost block justify one
@@ -22,6 +22,7 @@ mutual
 def statement (p : Program) (f : Func) (entry : List (Option Term)) (fuel : Nat) :
     Stmt → ArmWalk
   | ⟨.If c yes no,_,_⟩ => branch f c (block p f entry fuel yes) (block p f entry fuel no)
+  | ⟨.Switch o as,_,_⟩ => switchAt p f o (as.map (·.pattern)) (walks p f entry fuel as)
   | x => leaf p f entry fuel x
 
 def block (p : Program) (f : Func) (entry : List (Option Term)) (fuel : Nat) :
@@ -35,6 +36,10 @@ def block (p : Program) (f : Func) (entry : List (Option Term)) (fuel : Nat) :
       let b ← block p f entry fuel xs (n+a.used) a.vers τ
       return ⟨b.next,a.exits ++ b.exits,a.goals ++ b.goals,a.used+b.used,b.vers⟩
 
+def walks (p : Program) (f : Func) (entry : List (Option Term)) (fuel : Nat) :
+    List SwitchArm → List ArmWalk
+  | [] => []
+  | ⟨_,body⟩::as => block p f entry fuel body :: walks p f entry fuel as
 end
 
 variable {p : Program} {f : Func} {entry : List (Option Term)}
@@ -69,11 +74,13 @@ theorem erasedStep :
     contradiction
 
 theorem extend (plain : ∀ c yes no, x.kind ≠ .If c yes no)
+    (single : ∀ o as, x.kind ≠ .Switch o as)
     (ordinary : Steps L entry ini x (Goal.stmt p f entry x)) :
     Steps L entry ini x (statement p f entry fuel x) := by
   obtain ⟨op,site,span⟩ := x
   cases op <;> first | exact ordinary | skip
   case If c yes no => exact (plain c yes no rfl).elim
+  case Switch o as => exact (single o as rfl).elim
   case Ghost g =>
     cases g <;> first | exact ordinary | exact erasedStep | exact Snapshot.step
 
@@ -116,7 +123,9 @@ theorem stepAt (finite : L.tot = true → f.mayDiverge = false) (post : ∀ t v,
     have right := every finite post falls no fun i m =>
       within i (by simp only [callees,List.mem_append]; exact .inr m)
     exact fork left right
-  all_goals exact extend (by simp) ordinary
+  case Switch o as =>
+    exact switchArms (allArms finite post falls as within)
+  all_goals exact extend (by simp) (by simp) ordinary
 theorem every (finite : L.tot = true → f.mayDiverge = false) (post : ∀ t v, Post p f ini t v → Q t v)
     (falls : ∀ vs, Less (size p f (inputs vs)) (size p f ini) → L.low vs)
     (code : Block) (within : ∀ i ∈ calleesIn code, L.may i) :
@@ -127,8 +136,29 @@ theorem every (finite : L.tot = true → f.mayDiverge = false) (post : ∀ t v, 
     exact sequence (stepAt finite post falls x
         fun i m => within i (by simp only [calleesIn,List.mem_append]; exact .inl m))
       (every finite post falls xs fun i m => within i (by simp only [calleesIn,List.mem_append]; exact .inr m))
+theorem allArms (finite : L.tot = true → f.mayDiverge = false) (post : ∀ t v, Post p f ini t v → Q t v)
+    (falls : ∀ vs, Less (size p f (inputs vs)) (size p f ini) → L.low vs)
+    (as : List SwitchArm) (within : ∀ i ∈ calleesOf as, L.may i) :
+    ∀ (i : Nat) arm walk, as[i]? = some arm → (walks p f entry fuel as)[i]? = some walk →
+      Runs L entry ini arm.body walk := by
+  intro i arm walk hit step
+  cases as with
+  | nil => simp at hit
+  | cons x xs =>
+    obtain ⟨pat,body⟩ := x
+    cases i with
+    | zero =>
+      simp only [walks,List.getElem?_cons_zero,Option.some.injEq] at hit step
+      cases hit
+      cases step
+      exact every finite post falls body fun j m => within j (by simp only [calleesOf,List.mem_append]; exact .inl m)
+    | succ i =>
+      exact allArms finite post falls xs (fun j m => within j
+        (by simp only [calleesOf,List.mem_append]; exact .inr m)) i arm walk
+        (by simpa using hit) (by simpa [walks] using step)
 end
 
+#print axioms allArms
 #print axioms erased
 #print axioms staticStep
 #print axioms erasedStep

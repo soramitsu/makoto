@@ -1,6 +1,6 @@
 import DataErasedReceipts
 
-/-! Replay real release files against two decoded ghost programs.
+/-! Replay real release files against four decoded ghost programs.
     Corrupt the arithmetic witness separately from its identity. -/
 open Makoto.S1 Schema Raw Full Goal Erased.Interleaved NativeProof
 open Table.Receipts
@@ -42,8 +42,9 @@ private def check (path : String) (functions total : Nat) : IO Unit := do
   if (verify core base.reverse id 64 proof).isSome then failed "changed base"
 
 def main (args : List String) : IO Unit := do
-  let [a,b,c] := args | failed "expected three release tables"
+  let [a,b,c,d] := args | failed "expected four release tables"
   check a 8 10
   check b 7 4
   check c 8 11
-  IO.println "25 native receipts verified in three programs, 36 table edits and 6 input edits rejected"
+  check d 8 11
+  IO.println "36 native receipts verified in four programs, 48 table edits and 8 input edits rejected"

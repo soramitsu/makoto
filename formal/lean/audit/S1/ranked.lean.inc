@@ -1,6 +1,7 @@
 import Lean
-import DataRankedCases
+import DataRankedNested
 import DataRankedCombined
+import DataRankedPrefixPackage
 
 open Lean
 
@@ -9,8 +10,10 @@ run_cmd do
   let allowed := #[`propext, `Quot.sound, `Classical.choice]
   let mut checked : Array Name := #[]
   let modules := #[`DataRankedMeaning, `DataRankedMeasure, `DataRankedCalls, `DataRankedGuard,
-    `DataRankedScan, `DataRankedPackage, `DataRankedCases,
-    `DataRankedChain, `DataRankedWorkspace, `DataRankedExtension, `DataRankedCombined]
+    `DataRankedVisit, `DataRankedScan, `DataRankedPackage, `DataRankedCases, `DataRankedNested,
+    `DataRankedChain, `DataRankedWorkspace, `DataRankedExtension, `DataRankedCombined,
+    `DataRankedSeeds, `DataRankedExtend, `DataRankedPrefix, `DataRankedFreedom,
+    `DataRankedPrefixPackage]
   for m in modules do
     let some i := env.getModuleIdx? m | throwError "missing module {m}"
     let some data := env.header.moduleData[i]? | throwError "missing declarations for {m}"
@@ -26,12 +29,16 @@ run_cmd do
     if checked.size == before then throwError "no theorems in {m}"
   for k in #[`follows, `unique, `bound, `shorter, `subrange, `decreases,
              `lookup, `earlier, `Agree.descending,
-             `comparedPositive, `lengthPositive, `positive, `Agree.scanMean, `controlled, `existsMeaning, `allGoals, `correct,
+             `comparedPositive, `lengthPositive, `positive, `Scope.pattern, `Scope.branch,
+             `Agree.body, `Agree.args, `Agree.arms, `Agree.spread, `Agree.found, `Agree.scanMean, `controlled, `existsMeaning, `allGoals, `correct,
              `Controls.mutualCalls, `Controls.refused, `Controls.equations,
-             `Controls.sequenceCalls, `Controls.badSlices,
+             `Controls.sequenceCalls, `Controls.badSlices, `Controls.nestedOK, `Controls.nestedRefused,
              `Chain.solves, `Chain.agree, `Workspace.first, `Workspace.second, `Workspace.equations,
              `Workspace.family, `Workspace.distinct, `Workspace.domain, `unordered,
-             `Combined.existsMeaning, `Combined.agreement, `Combined.allGoals, `Combined.correct] do
+             `Combined.existsMeaning, `Combined.agreement, `Combined.allGoals, `Combined.correct,
+             `Chain.determinedBySeed, `Workspace.classify, `Workspace.complete,
+             `Extend.follows, `Extend.unique, `Extend.scanned, `Prefix.extend, `Prefix.restrict,
+             `Prefix.possible, `Prefix.freedom, `Prefix.realizes, `Prefix.allGoals, `Prefix.correct] do
     unless checked.contains (`Makoto.S1.Raw.Full.Goal.Ranked ++ k) do
       throwError "missing ranked specification theorem {k}"
   logInfo m!"Audited {checked.size} theorem declarations in {modules.size} ranked specification modules."

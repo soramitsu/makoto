@@ -27,17 +27,22 @@ while read -r job plan audit; do
     printf '%s  plan.json\n%s  audit.lean\n' "$plan" "$audit" | shasum -a 256 -c - >/dev/null
 done <"$here/cases.tsv"
 printf '%s\n' 'Task levels checked 251 edges in 14 packages and refused recursive workspace.' \
-    'Echo levels refused 2 cycles, 1 absent target and 5 missing effects.' \
-    'Spawn levels checked 255 edges in 15 packages, permitted 2 same-task cycles and refused 2 launch cycles.' >levels
+    'Echo levels refused 2 cycles, 1 absent target and 6 missing effects.' \
+    'Spawn levels checked 255 edges in 15 packages, permitted 2 same-task cycles and refused 2 launch cycles.' \
+    'Callback rules checked 15 packages and 1 lock site, accepted 2 legal changes and refused 5 invalid changes.' >levels
 "$bin" probe task-levels HostTaskStratifiedProbe levels >result
 test "$(cat result)" = ok
 sed 's/251 edges/250 edges/' levels >bad
 reject probe task-levels HostTaskStratifiedProbe bad
-sed 's/5 missing/4 missing/' levels >bad
+sed 's/5 invalid changes/4 invalid changes/' levels >bad
 reject probe task-levels HostTaskStratifiedProbe bad
 sed 's/255 edges/254 edges/' levels >bad
 reject probe task-levels HostTaskStratifiedProbe bad
 sed 's/2 launch cycles/1 launch cycle/' levels >bad
+reject probe task-levels HostTaskStratifiedProbe bad
+sed 's/1 lock site/0 lock sites/' levels >bad
+reject probe task-levels HostTaskStratifiedProbe bad
+sed 's/6 missing effects/5 missing effects/' levels >bad
 reject probe task-levels HostTaskStratifiedProbe bad
 reject probe echo-worker-clock HostTaskStratifiedProbe levels
 printf 'Echo rounds completed at ticks 27, 106 and 300 in both orders.\nEcho rounds checked split input, wraparound and 36 refused continuations.\nEcho worker rights: 6 complete releases, 12 occupied slots and 12 wrong handles refused.\nEcho worker ownership matched 26 prefixes and detected 18 edited task tables.\nEcho interleaving checked 13 parent conversions, 26 cutoffs and 3 resumed completions.\nEcho worker replay refused 5 live selections at zero budget or after a counter update.\nEcho deadlines checked 4 launch limits, 6 caller return limits and 6 exact seven-tick endings.\n' >rounds

@@ -29,11 +29,13 @@ theorem token {placeholder : GhostKind} :
     contradiction
 
 theorem extend (plain : ∀ c yes no, x.kind ≠ .If c yes no)
+    (single : ∀ o as, x.kind ≠ .Switch o as)
     (ordinary : Steps L entry ini x (Goal.stmt p f entry x)) :
     Steps L entry ini (slotOf x) (statement p f entry fuel x) := by
   obtain ⟨kind,site,span⟩ := x
   cases kind <;> first | exact ordinary | skip
   case If c yes no => exact (plain c yes no rfl).elim
+  case Switch o as => exact (single o as rfl).elim
   case Ghost k =>
     cases k <;> first | exact ordinary | exact token
 
@@ -78,7 +80,13 @@ theorem stepAt (finite : L.tot = true → f.mayDiverge = false) (post : ∀ t v,
       within i (by simp only [callees,List.mem_append]; exact .inr m)
     simp only [slotOf,slotsOf_eq]
     exact fork left right
-  all_goals exact extend (by simp) ordinary
+  case Switch o as =>
+    simp only [slotOf,statement]
+    have each := allArms finite post falls as within
+    have ok := switchArms (o := o) (site := site) (span := span) each
+    rw [patterns] at ok
+    exact ok
+  all_goals exact extend (by simp) (by simp) ordinary
 theorem every (finite : L.tot = true → f.mayDiverge = false) (post : ∀ t v, Post p f ini t v → Q t v)
     (falls : ∀ vs, Less (size p f (inputs vs)) (size p f ini) → L.low vs)
     (code : Block) (within : ∀ i ∈ calleesIn code, L.may i) :
@@ -89,8 +97,29 @@ theorem every (finite : L.tot = true → f.mayDiverge = false) (post : ∀ t v, 
     exact sequence (stepAt finite post falls x
         fun i m => within i (by simp only [calleesIn,List.mem_append]; exact .inl m))
       (every finite post falls xs fun i m => within i (by simp only [calleesIn,List.mem_append]; exact .inr m))
+theorem allArms (finite : L.tot = true → f.mayDiverge = false) (post : ∀ t v, Post p f ini t v → Q t v)
+    (falls : ∀ vs, Less (size p f (inputs vs)) (size p f ini) → L.low vs)
+    (as : List SwitchArm) (within : ∀ i ∈ calleesOf as, L.may i) :
+    ∀ (i : Nat) arm walk, (slotArms as)[i]? = some arm → (walks p f entry fuel as)[i]? = some walk →
+      Runs L entry ini arm.body walk := by
+  intro i arm walk hit step
+  cases as with
+  | nil => simp [slotArms] at hit
+  | cons x xs =>
+    obtain ⟨pat,body⟩ := x
+    cases i with
+    | zero =>
+      simp only [slotArms,slotsOf_eq,walks,List.getElem?_cons_zero,Option.some.injEq] at hit step
+      cases hit
+      cases step
+      exact every finite post falls body fun j m => within j (by simp only [calleesOf,List.mem_append]; exact .inl m)
+    | succ i =>
+      exact allArms finite post falls xs (fun j m => within j
+        (by simp only [calleesOf,List.mem_append]; exact .inr m)) i arm walk
+        (by simpa [slotArms] using hit) (by simpa [walks] using step)
 end
 
+#print axioms allArms
 #print axioms token
 #print axioms every
 

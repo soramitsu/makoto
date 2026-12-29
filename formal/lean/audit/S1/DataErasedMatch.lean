@@ -2,7 +2,7 @@ import DataErasedVerify
 
 /-! For static flow only, give a proof-only conditional, local proof,
     universal assertion, assumption or array snapshot one ghost tick.
-    Descend into both executable arms of a conditional. The original
+    Descend through conditionals and switch arms. The original
     instructions still generate their own goals and snapshot checks. -/
 namespace Makoto.S1.Raw.Full.Goal.Erased.Interleaved
 open Schema
@@ -14,6 +14,7 @@ mutual
 def slotOf : Stmt → Stmt
   | ⟨.If c left right,site,span⟩ =>
     ⟨.If c (slotsOf left) (slotsOf right),site,span⟩
+  | ⟨.Switch o as,site,span⟩ => ⟨.Switch o (slotArms as),site,span⟩
   | ⟨.Ghost (.If cond ..),site,span⟩ | ⟨.Ghost (.AssertBy cond ..),site,span⟩
   | ⟨.Ghost (.Assume cond),site,span⟩
   | ⟨.Ghost (.AssertForall _ _ cond _),site,span⟩ =>
@@ -29,6 +30,10 @@ def slotOf : Stmt → Stmt
 def slotsOf : List Stmt → List Stmt
   | [] => []
   | x::xs => slotOf x :: slotsOf xs
+
+def slotArms : List SwitchArm → List SwitchArm
+  | [] => []
+  | ⟨pat,body⟩::as => ⟨pat,slotsOf body⟩ :: slotArms as
 end
 
 theorem slotsOf_eq (xs : List Stmt) : slotsOf xs = xs.map slotOf := by
@@ -36,11 +41,35 @@ theorem slotsOf_eq (xs : List Stmt) : slotsOf xs = xs.map slotOf := by
   | nil => rfl
   | cons x xs ih => simp only [slotsOf,List.map_cons,ih]
 
+theorem patterns (as : List SwitchArm) : (slotArms as).map (·.pattern) = as.map (·.pattern) := by
+  induction as with
+  | nil => rfl
+  | cons a as ih =>
+    cases a
+    simp only [slotArms,List.map_cons,ih]
+
+theorem armAt (as : List SwitchArm) (i : Nat) :
+    (slotArms as)[i]? = (as[i]?).map fun a => ⟨a.pattern,a.body.map slotOf⟩ := by
+  induction as generalizing i with
+  | nil => simp [slotArms]
+  | cons a as ih =>
+    cases a
+    cases i <;> simp [slotArms,slotsOf_eq,ih]
+
 def slots (w : Window) : Window := ⟨w.body.map slotOf,w.pc⟩
 
 inductive PairedPlan : Raw.Op → Raw.Op → Prop where
   | same (op) : PairedPlan op op
   | entered (code) : PairedPlan (.enter code) (.enter (code.map slotOf))
+
+theorem selected (p : Program) (a : Advice) (o : Operand) (as : List SwitchArm) (site : Nat) (span : Span) :
+    PairedPlan (plan p a ⟨.Switch o as,site,span⟩) (plan p a ⟨.Switch o (slotArms as),site,span⟩) := by
+  simp only [plan,armAt]
+  split
+  · exact .same _
+  cases h : as[a.arm]? with
+  | none => exact .same _
+  | some arm => exact .entered arm.body
 
 theorem stable (p : Program) (a : Advice) (f : Func) (s : Store) (x : Stmt) :
     (slotOf x).site = x.site ∧ locking (slotOf x) = locking x ∧
@@ -55,6 +84,10 @@ theorem stable (p : Program) (a : Advice) (f : Func) (s : Store) (x : Stmt) :
     split
     · exact .same _
     split <;> exact .entered _
+  case Switch o as =>
+    refine ⟨rfl,rfl,selected _ _ _ _ _ _,?_,?_⟩
+    · simp only [slotOf,Full.perform,patterns]
+    · simp only [slotOf,Calls.inside,Full.perform,patterns]
   case Ghost g => cases g <;> exact ⟨rfl,rfl,.same _,rfl,rfl⟩
 
 theorem mapped (w : Window) : machine.fetch (slots w) =
@@ -124,6 +157,9 @@ theorem ranked (h : Linked c z) (b : Budget) : rank b c = rank b z := by
       | cons left _ ih => simp [billing left,ih]
     simp [rank,Raw.charge,billing live,savedCost saved]
 
+#print axioms patterns
+#print axioms armAt
+#print axioms selected
 #print axioms stable
 #print axioms mapped
 #print axioms jump

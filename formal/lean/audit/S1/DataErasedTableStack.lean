@@ -24,10 +24,18 @@ theorem calleeSlot (x : Stmt) : callees (slotOf x) = callees x := by
   case Ghost k => cases k <;> rfl
   case If c left right =>
     simp only [slotOf,slotsOf_eq,callees,calleeSlots left,calleeSlots right]
+  case Switch o as =>
+    simp only [slotOf,callees,calleeArms as]
 theorem calleeSlots (raw : Block) : calleesIn (raw.map slotOf) = calleesIn raw := by
   cases raw with
   | nil => rfl
   | cons x xs => simp only [List.map_cons,calleesIn,calleeSlot x,calleeSlots xs]
+theorem calleeArms (as : List SwitchArm) : calleesOf (slotArms as) = calleesOf as := by
+  cases as with
+  | nil => rfl
+  | cons a as =>
+    obtain ⟨pat,body⟩ := a
+    simp only [slotArms,slotsOf_eq,calleesOf,calleeSlots body,calleeArms as]
 end
 
 theorem correct (law : Lawful rule) (accepted : Calls.accepts rule p = true) (proved : Covered p budget) (n : Nat) : Goal.Correct rule p h Q0 b M n := by
@@ -111,6 +119,7 @@ theorem totalStack {level : Nat → Nat} {code : Block} (law : Lawful rule) (acc
   exact ready b (b.depth-1) (by omega) (by simpa using long) (by simp only [List.length_nil]; omega) fuel enough
 
 
+#print axioms calleeArms
 #print axioms calleeSlots
 #print axioms correct
 #print axioms safeCalls

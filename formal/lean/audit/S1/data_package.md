@@ -61,8 +61,9 @@ writer laws alone cannot admit that package.
 [Ranked.verifyAt](DataRankedPackage.lean) uses the same receipt and
 law tables with a different interpretation check. Assign each
 specification function a level and a local number for the decreasing
-argument. A call to a lower level can use any arguments whose expressions
-use lower levels. A call within the same level must decrease the
+argument. Calls to lower levels need no decrease. The scanner checks
+each argument separately for nested calls. A call within the same
+level must decrease the
 [rank](DataRankedMeasure.lean) of the selected argument. The
 [call check](DataRankedCalls.lean) finds it in the callee's parameter list.
 
@@ -76,7 +77,15 @@ The proof includes endpoints clipped to the available sequence.
 The [guard check](DataRankedGuard.lean) establishes positivity by an
 integer comparison or a sequence length test against zero. Either arm
 of a conditional can establish this fact. The [scanner](DataRankedScan.lean)
-tracks the fact through nested conditionals. [Existence and uniqueness](DataRankedMeaning.lean)
+tracks the fact through nested conditionals. The [traversal](DataRankedVisit.lean)
+checks call arguments, machine operations, aggregates, local bindings,
+pattern arms, quantifier bodies and binder ranges. A binder changes
+the logical environment but keeps the selected parameter. At entry
+the current and old parameter values coincide. [Controls](DataRankedNested.lean)
+reject non-decreasing calls hidden inside a helper argument, a binder
+range or a quantified body, and an unsupported result placeholder.
+
+[Existence and uniqueness](DataRankedMeaning.lean)
 use the level first and the argument rank second.
 The equations hold at every declared function for every
 argument list, including calls outside the precondition. This proof
@@ -123,6 +132,24 @@ for the Workspace total to sequence arguments and nonnegative
 integer indices. The two routes are disjoint. A well-founded
 interpretation of the entire Workspace table would contradict
 the two solutions at minus one.
+
+### Extending an interpretation
+
+[Prefix.verifyAt](DataRankedPrefixPackage.lean) checks the first
+`n` definitions separately. Their bodies may call only one another,
+and taking the prefix must preserve the slice limit. The [extension
+proof](DataRankedExtend.lean) supplies values for any later groups
+that pass the rank check. [Restriction](DataRankedPrefix.lean)
+recovers a prefix interpretation from any solution for the whole
+program. Agreement on the prefix implies agreement on all declared
+functions. The executable checks and generated goals still cover
+the whole program.
+
+For a Workspace prefix, [every solution](DataRankedSeeds.lean)
+corresponds to a choice of one byte per sequence at minus one.
+[All choices extend](DataRankedFreedom.lean). Two full solutions
+agree on every declared function exactly when the choices coincide
+for every sequence. Later equations may depend on the chosen bytes.
 
 ## Results
 

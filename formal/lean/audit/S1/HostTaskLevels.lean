@@ -36,7 +36,8 @@ def declaration (f : Func) :=
 def threads (k : Kind) (f : Func) :=
   match k with
   | .call => true
-  | .spawn | .lock => decide (Schema.Effect.Thread ∈ f.effects)
+  | .lock => decide (Schema.Effect.Thread ∈ f.effects)
+  | .spawn => decide (Schema.Effect.Thread ∈ f.effects ∧ Schema.Effect.Alloc ∈ f.effects)
 
 def own (f : Func) := (f.intrinsic.bind intrinsic).toList.all fun e => decide (e ∈ f.effects)
 
