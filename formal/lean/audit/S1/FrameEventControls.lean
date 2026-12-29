@@ -42,7 +42,7 @@ theorem report (branch answer on : Bool) :
   cases branch <;> cases answer <;> cases on <;> rfl'
 
 theorem path (branch answer on : Bool) (h : Heap) :
-    ∃ h' s, Path (program branch answer) (passes branch on)
+    ∃ h' s, Path evaluate (program branch answer) (passes branch on)
         (initial h root [.flag on]) ⟨h',.returned (ticks branch on) (.flag (on && answer)) s⟩ ∧
       cells h' s = finals := by
   apply returns.mp

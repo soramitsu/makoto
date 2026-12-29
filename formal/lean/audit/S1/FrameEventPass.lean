@@ -10,33 +10,33 @@ set_option autoImplicit false
 set_option maxHeartbeats 1200000
 set_option maxRecDepth 8192
 
-inductive Pass (p : Program) : World → World → Prop where
+inductive Pass (eval : Evaluator) (p : Program) : World → World → Prop where
   | block {h n s k l rest stmts} :
-      Pass p (active h n s (k ++ [.block stmts stmts.length]) l rest) (active h n s k l rest)
+      Pass eval p (active h n s (k ++ [.block stmts stmts.length]) l rest) (active h n s k l rest)
   | instruction {h n s k l rest} {stmts : List TStmt} {pc : Nat} {a m saved h' t sig out}
       (atPC : stmts[pc]? = some a) (charged : RuntimeEntry.step n maxSteps = some m)
-      (issued : Issue p h s ⟨stack rest,saved⟩ a h' t sig)
+      (issued : Issue eval p h s ⟨stack rest,saved⟩ a h' t sig)
       (handled : handle h' m t (k ++ [.block stmts (pc+1)]) l rest sig = some out) :
-      Pass p (active h n s (k ++ [.block stmts pc]) l rest) ⟨h',out⟩
+      Pass eval p (active h n s (k ++ [.block stmts pc]) l rest) ⟨h',out⟩
   | top {h n s k l rest head cond body m out}
       (charged : RuntimeEntry.step n maxSteps = some m)
       (entered : handle h m s (k ++ [.loop head cond body .head]) l rest (.enter head) = some out) :
-      Pass p (active h n s (k ++ [.loop head cond body .top]) l rest) ⟨h,out⟩
+      Pass eval p (active h n s (k ++ [.loop head cond body .top]) l rest) ⟨h,out⟩
   | again {h n s k l rest head cond body out}
       (test : Cursor.flag (values h s) cond = some true)
       (entered : handle h n s (k ++ [.loop head cond body .body]) l rest (.enter body) = some out) :
-      Pass p (active h n s (k ++ [.loop head cond body .head]) l rest) ⟨h,out⟩
+      Pass eval p (active h n s (k ++ [.loop head cond body .head]) l rest) ⟨h,out⟩
   | leave {h n s k l rest head cond body}
       (test : Cursor.flag (values h s) cond = some false) :
-      Pass p (active h n s (k ++ [.loop head cond body .head]) l rest)
+      Pass eval p (active h n s (k ++ [.loop head cond body .head]) l rest)
         (active h n s k l rest)
   | body {h n s k l rest head cond body} :
-      Pass p (active h n s (k ++ [.loop head cond body .body]) l rest)
+      Pass eval p (active h n s (k ++ [.loop head cond body .body]) l rest)
         (active h n s (k ++ [.loop head cond body .top]) l rest)
 
 variable {p : Program} {x y : World} {m : Machine}
 
-theorem forward (ran : Pass p x y) : Move p (flip x) (flip y) := by
+theorem forward (ran : Pass evaluate p x y) : Move p (flip x) (flip y) := by
   cases ran with
   | block => simp [current]; exact .block
   | instruction hit charged issued handled =>
@@ -59,7 +59,7 @@ theorem forward (ran : Pass p x y) : Move p (flip x) (flip y) := by
     exact .head test
   | body => simp [current]; exact .body
 
-theorem reversed (ran : Move p x y) : Pass p (flip x) (flip y) := by
+theorem reversed (ran : Move p x y) : Pass evaluate p (flip x) (flip y) := by
   have swap (h : Heap) (n : Nat) (s : File) (k : List Cursor.Cursor)
       (l : Cursor.Link) (rest : List Frame) :
       flip (Memory.active h n s k l rest) = active h n s k.reverse l (stack rest) := by
@@ -86,11 +86,11 @@ theorem reversed (ran : Move p x y) : Pass p (flip x) (flip y) := by
       simp [handle]
   | body => simp [swap]; exact .body
 
-theorem one : Pass p x y ↔ Move p (flip x) (flip y) :=
+theorem one : Pass evaluate p x y ↔ Move p (flip x) (flip y) :=
   ⟨forward,fun done => by simpa only [inverse] using reversed done⟩
 
 theorem transition :
-    Storage.next p (flip x).read = some m ↔ ∃ y, Pass p x y ∧ (flip y).read = m := by
+    Storage.next p (flip x).read = some m ↔ ∃ y, Pass evaluate p x y ∧ (flip y).read = m := by
   rw [Memory.transition]
   constructor
   · rintro ⟨y,move,same⟩

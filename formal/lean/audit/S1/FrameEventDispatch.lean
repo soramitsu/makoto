@@ -11,35 +11,37 @@ set_option autoImplicit false
 set_option maxHeartbeats 1200000
 set_option maxRecDepth 8192
 
-inductive Issue (p : Program) (h : Heap) (s : File) (r : Roots) :
+abbrev Evaluator := Heap → File → TExpr → Option Value
+
+inductive Issue (eval : Evaluator) (p : Program) (h : Heap) (s : File) (r : Roots) :
     TStmt → Heap → File → Signal → Prop where
   | copy {o d h' t} (made : Assign r h s ⟨d,none⟩ o h' t) :
-      Issue p h s r (.letv d (.use o)) h' t .next
-  | computed {e v d old} (ran : evaluate h s e = some v) (dst : s[d]? = some old) :
-      Issue p h s r (.letv d e) h (s.setIfInBounds d (.val v)) .next
+      Issue eval p h s r (.letv d (.use o)) h' t .next
+  | computed {e v d old} (ran : eval h s e = some v) (dst : s[d]? = some old) :
+      Issue eval p h s r (.letv d e) h (s.setIfInBounds d (.val v)) .next
   | assign {pl o h' t} (made : Assign r h s pl o h' t) :
-      Issue p h s r (.assign pl o) h' t .next
+      Issue eval p h s r (.assign pl o) h' t .next
   | bounds {o pl i size v d old}
       (index : Cursor.index (values h s) o = some i)
       (length : Cursor.length (values h s) pl = some size)
       (valid : boundsValue i size = some v) (dst : s[d]? = some old) :
-      Issue p h s r (.bounds d o pl) h (s.setIfInBounds d (.val v)) .next
+      Issue eval p h s r (.bounds d o pl) h (s.setIfInBounds d (.val v)) .next
   | branch {o yes no b} (tested : Cursor.flag (values h s) o = some b) :
-      Issue p h s r (.branch o yes no) h s (.enter (if b then yes else no))
+      Issue eval p h s r (.branch o yes no) h s (.enter (if b then yes else no))
   | loop {head o body} :
-      Issue p h s r (.loop head o body) h s (.loop head o body)
+      Issue eval p h s r (.loop head o body) h s (.loop head o body)
   | call {d id args h' t xs writes f}
       (target : p id = some f) (arity : args.length = f.signature.params.length)
       (made : Bind r h s 0 args h' t xs writes) (size : xs.length ≤ f.locals.length) :
-      Issue p h s r (.call d id args) h' t (.call (enter f xs (some ⟨d,writes⟩)))
+      Issue eval p h s r (.call d id args) h' t (.call (enter f xs (some ⟨d,writes⟩)))
   | ret {o : TOp} {v} (returned : o.typed (peek h s) = some v) :
-      Issue p h s r (.ret o) h s (.ret v)
+      Issue eval p h s r (.ret o) h s (.ret v)
 
 variable {p : Program} {h h' : Heap} {s t : File} {k : List Cursor.Cursor}
     {l : Cursor.Link} {rest : List Frame} {saved : List Nat} {n : Nat}
     {a : TStmt} {sig : Signal} {out : State}
 
-theorem dispatch (issued : Issue p h s ⟨stack rest,saved⟩ a h' t sig)
+theorem dispatch (issued : Issue evaluate p h s ⟨stack rest,saved⟩ a h' t sig)
     (handled : handle h' n t k l rest sig = some out) :
     Execute p h n s k.reverse l ⟨stack rest,saved⟩ a h' (state out) := by
   cases issued with
@@ -67,7 +69,7 @@ theorem dispatch (issued : Issue p h s ⟨stack rest,saved⟩ a h' t sig)
   | bounds index len valid dst => cases handled; rw [state,pushed]; exact .bounds index len valid dst
 
 theorem split (executed : Execute p h n s k l ⟨rest,saved⟩ a h' out) :
-    ∃ t sig, Issue p h s ⟨rest,saved⟩ a h' t sig ∧
+    ∃ t sig, Issue evaluate p h s ⟨rest,saved⟩ a h' t sig ∧
       handle h' n t k.reverse l (stack rest) sig = some (state out) := by
   cases executed with
   | copy made => exact ⟨_,_,.copy made,by simp [handle,state,stack,flipFrame]⟩

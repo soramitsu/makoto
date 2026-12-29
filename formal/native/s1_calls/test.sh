@@ -45,6 +45,16 @@ printf '%s\n' 'Echo closure checked 14 schedules, 4 capture edits, 2 missing bod
 test "$(cat result)" = ok
 sed 's/14 schedules/13 schedules/' closure_entry >bad
 reject probe echo-worker-clock HostCellRelayEntryProbe bad
+printf '%s\n' 'Echo setup checked 16 suffix changes, 12 terminal denials, 4 publications and 16 earlier cutoffs.' >suffix
+"$bin" probe echo-worker-clock HostCellEntrySuffixProbe suffix >result
+test "$(cat result)" = ok
+sed 's/12 terminal/11 terminal/' suffix >bad
+reject probe echo-worker-clock HostCellEntrySuffixProbe bad
+printf '%s\n' 'Echo entry checked 4 allocation denials, 4 declined spawns and 8 service entries at turns 41 and 42.' >origin
+"$bin" probe echo-worker-clock HostCellRelayOriginProbe origin >result
+test "$(cat result)" = ok
+sed 's/8 service/7 service/' origin >bad
+reject probe echo-worker-clock HostCellRelayOriginProbe bad
 sed 's/106/105/' rounds >bad
 reject probe echo-worker-clock HostCellContinuousRoundsProbe bad
 printf '%s\n' 'Constructor entry: 8 handoffs, 8 ordinary refusals and 8 rejected changes.' \

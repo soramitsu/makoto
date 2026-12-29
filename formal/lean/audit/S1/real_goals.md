@@ -3283,6 +3283,22 @@ grant, or four after the parent converts first. This bound includes
 the terminal action. The parent can reach its limit before the worker
 finishes.
 
+[The staged proof](HostCellRelayOrigin.lean) starts earlier, at
+function 10 with [a matching listener history](HostCellEntryStreams.lean).
+It follows the 32-step ordinary startup and both constructors. A
+[forced prefix](HostCellRelaySolo.lean) cannot introduce another task.
+Every spawn has a refusal alternative, so a unique next state must
+agree with that alternative. A denied allocation leaves only the main
+task through the exit at step 35 or 38.
+
+With two grants, [both spawn replies](HostCellRelayEvery.lean) can
+occur at step 40. Refusal keeps the worker absent. On success the
+closure can call the service at step 41, or step 42 if the parent
+converts the spawn result first. Every reachable pool with another
+task descends from the successful fork and satisfies the same worker
+and reference-count invariants. These counts of transitions begin at
+the program entry. They differ from the Core clock.
+
 [External wrapper accounting](HostCellAliases.lean) uses distinct names
 for the mutex and counter, with their payloads kept in the scheduler.
 Copying the handles into slots 1 and 2 increases each count from one to
@@ -3620,6 +3636,17 @@ type bounds stay under the arm test. [The fixture](DataErasedNamed.mkt)
 checks 11 questions for both option values, with a quantified snapshot
 read in the first match.
 
+[The whole-table theorem](DataErasedOriginal.lean) verifies the
+original contracts and ownership for every executable body accepted by
+the terminating checker. It allows arbitrary admissible arguments
+satisfying the preconditions and direct calls with statically disjoint
+loans. The [source interpretation](DataErasedContracts.lean) and
+[obligation interpretation](DataErasedTruth.lean) agree across ghost
+projection given identical type tables and slice bounds. The
+[exchange fixture](DataErasedOriginal.mkt) checks ten questions across
+three bodies, including the returned old value and final destination
+after a mutable loan.
+
 [The fixed-width writer proof](DataErasedLittleVerify.lean) covers
 prost slots 20 and 21 on the original bytes. It checks the
 [source contracts](DataErasedLittleContract.lean) and the
@@ -3716,8 +3743,16 @@ reviewed Echo listener, [the entry theorem](HostCellEntryStreams.lean)
 starts with this replacement in memory. Each scheduler prefix
 can finish within the remaining part of the bound of 35, 38 or 45
 transitions, according to the allocation oracle. The service tape
-can still vary independently. Changing the unused parent suffix
-requires a separate proof after handoff.
+can still vary independently.
+
+[The setup proof](HostCellEntryPublishedBytes.lean) allows an arbitrary
+suffix on the parent tape. It takes the decoded program through both
+allocations, under any allocation oracle. Either refusal terminates
+with the original postconditions. [Two grants](HostCellEntryPublication.lean)
+reach a single parent with the new tape, the same allocated cells and
+next identity 2. This result stops at publication for the changed suffix.
+The probe exercised four suffixes under each of four pairs of decisions
+and checked all 16 paths with one fewer transition.
 
 [The budget theorem](HostCellEntryLimits.lean) covers both outcomes
 at arbitrary program and evaluator allowances with fixed call depth.

@@ -61,6 +61,7 @@ collect() {
     mkdir "$dest"
     cp "$kernel" "$dest/kernel.rs"
     cp "$s1/frame_raw_records.lean.inc" "$dest/FrameRawRecords.lean"
+    cp "$s1/frame_raw_events.lean.inc" "$dest/FrameRawEventTrials.lean"
     if [[ $scalar ]]; then
         cp "$s1/frame_raw_scalar.lean.inc" "$dest/FrameRawScalar.lean"
         cp "$s1/frame_raw_release.lean.inc" "$dest/FrameRawRelease.lean"
@@ -84,10 +85,10 @@ collect() {
 }
 collect "$logs/core"
 cp "$logs/core/check.lean" "$logs/check.lean"
-printf '%s\n' FrameRawCases FrameRawObserved FrameRawProjection > "$logs/roots"
+printf '%s\n' FrameRawCases FrameRawObserved FrameRawProjection FrameRawEventWords > "$logs/roots"
 if [[ $scalar ]]; then echo FrameRawPackage >> "$logs/roots"; fi
 "$S1_PACKAGE" layers "$logs/roots" "$s1" "$tree" > "$logs/all"
-cp "$logs/core/FrameRawPinned.lean" "$logs/core/FrameRawRecords.lean" "$tree/"
+cp "$logs/core/FrameRawPinned.lean" "$logs/core/FrameRawRecords.lean" "$logs/core/FrameRawEventTrials.lean" "$tree/"
 if [[ $scalar ]]; then cp "$logs/core/FrameRawScalar.lean" "$logs/core/FrameRawRelease.lean" "$tree/"; fi
 : > "$logs/layers"
 : > "$logs/parents"
@@ -103,7 +104,7 @@ while IFS= read -r level; do
     done
     if [[ $layer ]]; then echo "${layer# }" >> "$logs/layers"; fi
 done < "$logs/all"
-printf '%s\n' FrameRawPinned FrameRawRecords >> "$logs/layers"
+printf '%s\n' FrameRawPinned FrameRawRecords FrameRawEventTrials >> "$logs/layers"
 if [[ $scalar ]]; then echo 'FrameRawScalar FrameRawRelease' >> "$logs/layers"; fi
 if (( ${#checked[@]} )); then
     bash "$pkg/reuse.sh" "$tree" "$logs/parents" "${checked[@]}"

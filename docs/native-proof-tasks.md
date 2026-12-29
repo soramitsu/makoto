@@ -15226,8 +15226,8 @@ execution. For a separately accepted package only its own generated
 requests require interpreter agreement.
 
 Run `bash formal/lean/audit/S1/frame_raw.sh --work "$work/raw" --jobs 2 --scalar`
-to check this proof. The joint audit checked 639 declarations in
-nineteen modules over 243 prerequisites. The [release comparison](../formal/lean/audit/S1/FRAME-REPLAY.md#comparing-a-release-with-rust)
+to check this proof. The joint audit checked 672 declarations in
+23 modules over 257 prerequisites. The [release comparison](../formal/lean/audit/S1/FRAME-REPLAY.md#comparing-a-release-with-rust)
 also ran both routes on six freshly verified loop receipts. All eleven
 requests matched the Rust adapter on answer and count, 15,705 statements
 in all. The comparison rejected a changed tick count. Changed Prelude,
@@ -15362,7 +15362,7 @@ The validator rejected four variants that read a temporary initialized
 only inside a loop.
 
 The [source-value replay](../formal/lean/audit/S1/frame_raw.sh) checked
-575 theorem declarations in fifteen more modules, including a
+608 theorem declarations in nineteen more modules, including a
 [kernel proof](../formal/lean/audit/S1/frame_raw_records.lean.inc) of
 all twelve recorded calls. The pinned program contained 57,656
 canonical Core bytes. A changed scalar tag kept the same erasure but
@@ -15388,6 +15388,13 @@ using only values and control state. Each transition can correspond to
 zero or more indexed steps. The [raw correspondence](../formal/lean/audit/S1/FrameRawProjection.lean)
 covers both Boolean results and the absence of a result. Every returned
 verdict gives a typed interpreter report with the same statement count.
+
+The [event loop with source operations](../formal/lean/audit/S1/FrameRawEventHistory.lean)
+now derives the typing conditions for each primitive computation.
+[Word bounds](../formal/lean/audit/S1/FrameRawEventWords.lean) suffice
+even for malformed matrix shapes. The [pinned proof](../formal/lean/audit/S1/frame_raw_events.lean.inc)
+establishes `RuntimeRefinement.Refines` for all twelve observations,
+and gives an event path and typed report for each verdict.
 
 [S1-07](assurance-ledger.md) remains conditional. For every accepting
 Rust call on host-generated inputs, prove the existence of a finite
@@ -34457,7 +34464,7 @@ sh "$audit/host_call_audit.sh" echo-worker-clock --jobs 3 --work /tmp/s1-echo-cl
   --claims /tmp/s1-complete-claims --reviewed "$REVIEWED"
 ```
 
-The audit checked 2,217 declarations, 440 named conclusions and eight
+The audit checked 2,286 declarations, 473 named conclusions and ten
 probes on the original schema. On the reviewed
 64-tick allowance, [the lower bound](../formal/lean/audit/S1/HostCellMinimumProgram.lean)
 covers every admitted positive first receive containing a newline.
@@ -34539,6 +34546,16 @@ parent can stop first. The probe checked 14 schedules, four changed
 captures, two missing bodies and eight refusals to release a missing
 handle. The ordinary entry audit still omits functions 7, 10 and 14.
 
+[The staged proof](../formal/lean/audit/S1/HostCellRelayOrigin.lean)
+connects function 14 to every program prefix for the matching listener
+histories. A denied allocation leaves the worker absent through exit
+at step 35 or 38. With two grants, both spawn replies are possible at
+step 40. Every reached pool with an additional task descends from that
+grant and retains the worker invariant. The probe checked four
+allocation denials, four declined spawns and eight service entries
+at steps 41 and 42. These steps count transitions from the initial
+program state, including the switch to task scheduling.
+
 [The first-read proof](../formal/lean/audit/S1/HostCellPrefixProgram.lean)
 covers every admitted positive reply, including a full buffer with
 no newline. Without a newline the parser returns at tick 50 for one
@@ -34611,8 +34628,18 @@ transfers the 32-step handoff, inventory, terminal result and remaining
 time bound to every such startup. Eight additional schedules used
 different replies to unissued requests. Two changed listener results
 prevented handoff and two changed suffixes remained visible in the
-live parent. Other parent inputs, budgets and the general task rules
-remain open.
+live parent.
+
+[The allocation proof](../formal/lean/audit/S1/HostCellEntryPublishedBytes.lean)
+allows every unread parent input after the three matching replies.
+[Publication](../formal/lean/audit/S1/HostCellEntryPublication.lean)
+takes 38 transitions on two grants and preserves the new input in
+the sole live parent. Either denial finishes with status 2 and
+satisfies the original postconditions after 35 or 38 transitions.
+The probe changed 16 suffixes, checked 12 denials and four publications
+and stopped each run one transition early. The service after publication
+with an arbitrary parent tape, other startup replies, other budgets
+and the general task rules remain open.
 
 [The search bound](../formal/lean/audit/S1/HostCellEntryLeast.lean)
 works for arbitrary decoded requests. A search at the initial control
@@ -34851,6 +34878,29 @@ with enough resources. Five returns and 15 limits matched. The probe
 rejected 11 false claims, nine missing contexts and 14 decoded edits,
 including an escaped payload name and a changed payload type.
 
+[The whole-table verifier](../formal/lean/audit/S1/DataErasedOriginal.lean)
+now checks every executable body of a nonempty table. For every
+admissible argument list satisfying the original preconditions, it
+proves return with sufficient resources, the original postconditions
+and runtime ownership. The checker requires terminating bodies and
+accepts direct calls with statically disjoint loans. It verifies each
+generated obligation in the original program's interpretation.
+
+Projection must preserve the [slice bound](../formal/lean/audit/S1/DataErasedCarriers.lean).
+Given this check, the [source contracts](../formal/lean/audit/S1/DataErasedContracts.lean)
+and [generated obligations](../formal/lean/audit/S1/DataErasedTruth.lean)
+have the same truth conditions on both tables, for any common
+interpretation of specification functions. A changed width is refused
+even when all retained obligations pass.
+
+[An exchange fixture](../formal/lean/audit/S1/DataErasedOriginal.mkt)
+uses a mutable loan through two calls. The contracts require equal
+input values, return the old destination and specify the final write.
+All ten questions for the three bodies hold. [The probe](../formal/lean/audit/S1/DataErasedOriginalProbe.lean)
+matched 11 returns and 33 resource limits. It rejected ten false
+claims, nine stripped contexts, ten decoded edits, a wrong call order,
+zero proof fuel and a changed width.
+
 [The writer theorem](../formal/lean/audit/S1/DataErasedLittleVerify.lean)
 checks `put_fixed32` and `put_fixed64` together. It uses the
 [original specification equations](../formal/lean/audit/S1/DataErasedLittleEquations.lean)
@@ -34925,17 +34975,17 @@ non-minimal values, 13 errors with an unchanged cursor and 372 resource
 limits. It rejected eight contract edits and two changes to the result
 layout.
 
-The audit checked 2,055 theorem declarations. The production printer and
-the Lean generator agreed on 459 ordered body questions, including
+The audit checked 2,140 theorem declarations. The production printer and
+the Lean generator agreed on 469 ordered body questions, including
 297 for prost, 40 for Echo, 11 for `amount::digit_count`
-and 111 across the eleven fixtures. The probes checked seven further
+and 121 across the twelve fixtures. The probes checked seven further
 branch sites, 24 scalar goals, four executions and 22 rejected edits.
 [The runtime probe](../formal/lean/audit/S1/DataErasedRuntimeProbe.lean)
 checked 196 returns, 1,316 budget limits and 75 digit counts. It
 rejected 14 edits that still decoded. The compiler replayed 1,408
-prost, 502 amount and 121 fixture obligations. Further work includes general
+prost, 502 amount and 131 fixture obligations. Further work includes general
 bindings inside proof blocks, assumptions, other pattern bindings and
-package proofs.
+packages with dynamic loan obligations.
 
 ### Remaining source-soundness work
 

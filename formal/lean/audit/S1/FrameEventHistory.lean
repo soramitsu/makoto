@@ -16,16 +16,16 @@ def run (p : Program) : Nat → Machine → Option Machine
   | 0,x => some x
   | iters+1,x => (Storage.next p x).bind (run p iters)
 
-inductive Path (p : Program) : Nat → World → World → Prop where
-  | stop {x} : Path p 0 x x
-  | step {x y z n} (edge : Pass p x y) (tail : Path p n y z) : Path p (n+1) x z
+inductive Path (eval : Evaluator) (p : Program) : Nat → World → World → Prop where
+  | stop {x} : Path eval p 0 x x
+  | step {x y z n} (edge : Pass eval p x y) (tail : Path eval p n y z) : Path eval p (n+1) x z
 
 variable {p : Program} {f : TypedFn} {x y : World} {iters : Nat}
     {m : Machine} {calls : Calls} {v : Value} {n : Nat} {finals : Locals}
 
 theorem passes :
     run p iters (flip x).read = some m ↔
-    ∃ y, Path p iters x y ∧ (flip y).read = m := by
+    ∃ y, Path evaluate p iters x y ∧ (flip y).read = m := by
   induction iters generalizing x with
   | zero =>
     constructor
@@ -48,7 +48,7 @@ theorem passes :
 
 theorem returns :
     run p iters (flip x).read = some (.returned n v finals) ↔
-    ∃ h s, Path p iters x ⟨h,.returned n v s⟩ ∧ cells h s = finals := by
+    ∃ h s, Path evaluate p iters x ⟨h,.returned n v s⟩ ∧ cells h s = finals := by
   rw [passes]
   constructor
   · rintro ⟨⟨h,st⟩,path,same⟩
@@ -62,7 +62,7 @@ theorem returns :
 
 theorem histories :
     Terminates (Storage.driver p f) (flip x).read ↔
-    ∃ iters n h s, Path p iters x ⟨h,.returned n (.flag true) s⟩ := by
+    ∃ iters n h s, Path evaluate p iters x ⟨h,.returned n (.flag true) s⟩ := by
   constructor
   · intro done
     generalize eq : (flip x).read = m at done
@@ -92,7 +92,7 @@ theorem entry (h : Heap) (f : TypedFn) (args : List Value) :
 
 def covered (p : Program) (f : TypedFn) (calls : Calls) : Prop :=
   ∀ c w n, Admission.Generated c w n → calls c w n (.ok (.returned (.bool true))) →
-    ∃ init iters ticks h s, Path p iters (initial init f (params c w n))
+    ∃ init iters ticks h s, Path evaluate p iters (initial init f (params c w n))
       ⟨h,.returned ticks (.flag true) s⟩
 
 theorem equivalent : covered p f calls ↔ Storage.covered p f calls := by

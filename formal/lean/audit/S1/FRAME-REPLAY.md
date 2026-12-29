@@ -230,6 +230,23 @@ For either Boolean result, `observedReport` then constructs the typed
 interpreter report at the default limits. Its verdict and statement
 count agree with the raw run.
 
+The [event path proof](FrameRawEventStep.lean) replaces the typed
+primitive evaluator with source operations. Static checking supplies
+the operand types at each reached instruction. Copies still use the
+whole slot, preserving a shared address or borrowed reference.
+[At every fuel bound](FrameRawEventHistory.lean), the ordinary
+source-value driver returns a Boolean exactly when a path of at most
+that length returns the same Boolean at the same statement count.
+
+The [word proof](FrameRawEventWords.lean) admits arbitrary arrays of
+64-bit words and a 64-bit column count. It covers malformed matrix
+shapes as well as all host-generated requests. An accepting event
+path for each accepting call on these words establishes
+`RuntimeRefinement.Refines`. For the [pinned program](frame_raw_events.lean.inc)
+the signature and static checks are discharged. The proof reconstructs
+an event path and typed report for every recorded result, including
+rejections, and proves `Refines` for the finite call relation.
+
 ### Recorded matrix calls
 
 The [observations](FrameRawObserved.lean) give the request, returned
@@ -364,7 +381,7 @@ bash formal/lean/audit/S1/frame_raw.sh --work "$work/raw" --jobs 2 \
   --checked "$work/simulation/lean"
 ```
 
-The audit checked 575 theorem declarations in fifteen modules, including
+The audit checked 608 theorem declarations in nineteen modules, including
 the pinned instance. The [kernel controls](FrameRawCases.lean) test
 the two nested-call outcomes, short fuel, arithmetic faults, invalid
 array access and a cross-tag comparison. In a separate [executable
@@ -382,8 +399,8 @@ bash formal/lean/audit/S1/frame_raw.sh --work "$work/full" --jobs 2 --scalar \
   --checked "$work/simulation/lean" --checked "$work/host/lean"
 ```
 
-The scalar run checked 639 declarations across nineteen modules,
-reusing 243 prerequisites after comparing their sources. Omit both
+The scalar run checked 672 declarations across 23 modules,
+reusing 257 prerequisites after comparing their sources. Omit both
 `--checked` arguments to rebuild the entire import tree.
 
 ### Comparing a release with Rust

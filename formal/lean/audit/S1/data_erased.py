@@ -15,7 +15,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[3]
-PROOF = "DataErasedVarintPublicRoundtrip"
+PROOFS = ("DataErasedVarintPublicRoundtrip", "DataErasedOriginal")
 PARENTS = ("DataBytes", "DataGoalReturn", "DataCallPlaces", "DataGoalMeaning")
 TARGETS = (
     "joined",
@@ -97,6 +97,18 @@ TARGETS = (
     "Interleaved.Table.effectEq",
     "Interleaved.Table.pairedTable",
     "Interleaved.Table.entry",
+    "Interleaved.Table.Compatible.carry",
+    "Interleaved.Table.Compatible.field",
+    "Interleaved.Table.Compatible.names",
+    "Interleaved.Table.Compatible.mean",
+    "Interleaved.Table.Compatible.pre",
+    "Interleaved.Table.Compatible.post",
+    "Interleaved.Table.Compatible.sem",
+    "Interleaved.Table.Compatible.valid",
+    "Interleaved.Table.Compatible.all",
+    "Interleaved.Table.entries",
+    "Interleaved.Table.originalVerified",
+    "Interleaved.Table.allVerified",
     "Interleaved.Table.followsCode",
     "Interleaved.Table.calleeSlots",
     "Interleaved.Table.correct",
@@ -352,7 +364,7 @@ def replay(tree, proof, jobs):
         + "def erasedRows := shown\n"
     )
     (tree / "ErasedPrinter.lean").write_text(printer, encoding="utf-8")
-    schedule = write_names(logs / "schedule", [PROOF, "ErasedPrinter"])
+    schedule = write_names(logs / "schedule", [*PROOFS, "ErasedPrinter"])
     layers = subprocess.check_output(
         [package, "layers", schedule, HERE, tree], encoding="utf-8"
     ).splitlines()
@@ -368,7 +380,7 @@ def replay(tree, proof, jobs):
         if batch:
             fresh.append(" ".join(batch))
     write_names(logs / "layers", fresh)
-    roots = write_names(logs / "roots", [PROOF])
+    roots = write_names(logs / "roots", PROOFS)
     selected = write_names(logs / "modules", modules)
     targets = write_names(
         logs / "targets", ("Makoto.S1.Raw.Full.Goal.Erased." + name for name in TARGETS)
@@ -520,6 +532,7 @@ def production(
     deep,
     finite,
     named,
+    contracts,
 ):
     source = tree / "source"
     source.mkdir()
@@ -574,6 +587,7 @@ def production(
         (deep, ["5"]),
         (finite, ["5"]),
         (named, ["5"]),
+        (contracts, ["5", "6", "7"]),
         (prost, ["20"]),
         (prost, ["7", "8", "23", "30", "31"]),
     ]:
@@ -609,6 +623,7 @@ def check(args):
     deep = compile_package(tree, compiler, "ghostdeep", "DataErasedDeep")
     finite = compile_package(tree, compiler, "ghostfinite", "DataErasedFinite")
     named = compile_package(tree, compiler, "ghostnamed", "DataErasedNamed")
+    contracts = compile_package(tree, compiler, "ghostorig", "DataErasedOriginal")
     original = (prost, amount, echo, fixture)
     changes = list(edits(tree, fixture))
     mixed_changes = list(interleaved_edits(tree, mixed))
@@ -626,6 +641,7 @@ def check(args):
             deep,
             finite,
             named,
+            contracts,
             *changes,
             *mixed_changes,
         )
@@ -647,6 +663,7 @@ def check(args):
         deep,
         finite,
         named,
+        contracts,
     )
     rows = execute(tree, "DataErasedProbe.lean", *original)
     runtime = execute(
@@ -707,6 +724,12 @@ def check(args):
         "9 stripped contexts and 14 decoded edits rejected"
     )
     require(forall and forall[-1] == assertions, "universal assertion results changed")
+    entries = execute(tree, "DataErasedOriginalProbe.lean", contracts)
+    restored = (
+        "10 goals proved, 3 entries, 11 matched returns, 33 matched limits, "
+        "10 false claims, 9 missing contexts, 10 decoded edits, 2 bad bounds and a width change rejected"
+    )
+    require(entries and entries[-1] == restored, "original contract results changed")
     writers = execute(tree, "DataErasedLittleProbe.lean", prost)
     written = (
         "56 writer goals proved, 2 verified entries, 42 returns with exact bytes, 126 limits, "
@@ -741,17 +764,18 @@ def check(args):
         + interleaved[:-1]
         + table[:-1]
         + forall[:-1]
+        + entries[:-1]
         + writers[:-1]
         + callees[:-1]
         == expected
-        and len(expected) == 492,
+        and len(expected) == 505,
         "ordered Ukehi obligations changed",
     )
     require(
         all(p.read_bytes() == data for p, data in files.items()), "changed Core bytes"
     )
     print(
-        "459 Ukehi rows matched, 7 additional nested sites, 24 scalar goals proved, "
+        "469 Ukehi rows matched, 7 additional nested sites, 24 scalar goals proved, "
         "4 executions and 22 rejected edits"
     )
     print(summary)
@@ -759,6 +783,7 @@ def check(args):
     print(signed)
     print(digits)
     print(assertions)
+    print(restored)
     print(written)
     print(caller)
     print(complete)
