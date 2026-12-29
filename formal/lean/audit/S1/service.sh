@@ -220,7 +220,7 @@ while read -r name probe; do
             while IFS= read -r pkg; do set -- "$@" "$inputs/$pkg.json"; done < "$tmp/windows";;
         worker)
             set -- "$here/$probe.lean" "$work/Worker/core.json" "$work/Detached/core.json" \
-                "$work/Wrong/core.json" "$work/Fallback/core.json";;
+                "$work/Wrong/core.json" "$work/Fallback/core.json" "$work/Allocate/core.json";;
         *) set -- "$here/$probe.lean" "$inputs/$name.json";;
     esac
     if ! (cd "$tree" && lean -j1 -s131072 -M6800 -DwarningAsError=true \

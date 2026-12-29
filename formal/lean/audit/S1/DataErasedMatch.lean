@@ -1,16 +1,19 @@
 import DataErasedVerify
 
 /-! For static flow only, give a proof-only conditional, local proof,
-    universal assertion, assumption or array snapshot a single ghost instruction at
-    the same site. The full original instruction generates the goals and
-    checks the source, destination and version of each snapshot. -/
+    universal assertion, assumption or array snapshot one ghost tick.
+    Descend into both executable arms of a conditional. The original
+    instructions still generate their own goals and snapshot checks. -/
 namespace Makoto.S1.Raw.Full.Goal.Erased.Interleaved
 open Schema
 set_option autoImplicit false
 set_option maxHeartbeats 7100000
 set_option maxRecDepth 8192
 
+mutual
 def slotOf : Stmt → Stmt
+  | ⟨.If c left right,site,span⟩ =>
+    ⟨.If c (slotsOf left) (slotsOf right),site,span⟩
   | ⟨.Ghost (.If cond ..),site,span⟩ | ⟨.Ghost (.AssertBy cond ..),site,span⟩
   | ⟨.Ghost (.Assume cond),site,span⟩
   | ⟨.Ghost (.AssertForall _ _ cond _),site,span⟩ =>
@@ -23,16 +26,36 @@ def slotOf : Stmt → Stmt
     ⟨.Ghost k,site,span⟩
   | x => x
 
+def slotsOf : List Stmt → List Stmt
+  | [] => []
+  | x::xs => slotOf x :: slotsOf xs
+end
+
+theorem slotsOf_eq (xs : List Stmt) : slotsOf xs = xs.map slotOf := by
+  induction xs with
+  | nil => rfl
+  | cons x xs ih => simp only [slotsOf,List.map_cons,ih]
+
 def slots (w : Window) : Window := ⟨w.body.map slotOf,w.pc⟩
+
+inductive PairedPlan : Raw.Op → Raw.Op → Prop where
+  | same (op) : PairedPlan op op
+  | entered (code) : PairedPlan (.enter code) (.enter (code.map slotOf))
 
 theorem stable (p : Program) (a : Advice) (f : Func) (s : Store) (x : Stmt) :
     (slotOf x).site = x.site ∧ locking (slotOf x) = locking x ∧
-    plan p a (slotOf x) = plan p a x ∧
+    PairedPlan (plan p a x) (plan p a (slotOf x)) ∧
     Full.perform f s (slotOf x).kind = Full.perform f s x.kind ∧
     Calls.inside f s (slotOf x).kind = Calls.inside f s x.kind := by
   obtain ⟨kind,site,span⟩ := x
-  cases kind <;> first | exact ⟨rfl,rfl,rfl,rfl,rfl⟩ | skip
-  case Ghost g => cases g <;> exact ⟨rfl,rfl,rfl,rfl,rfl⟩
+  cases kind <;> first | exact ⟨rfl,rfl,.same _,rfl,rfl⟩ | skip
+  case If c left right =>
+    refine ⟨rfl,rfl,?_,rfl,rfl⟩
+    simp only [slotOf,plan,slotsOf_eq]
+    split
+    · exact .same _
+    split <;> exact .entered _
+  case Ghost g => cases g <;> exact ⟨rfl,rfl,.same _,rfl,rfl⟩
 
 theorem mapped (w : Window) : machine.fetch (slots w) =
     (machine.fetch w).map (fun (x,v) => (slotOf x,slots v)) := by

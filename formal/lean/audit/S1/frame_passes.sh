@@ -63,11 +63,14 @@ compare() {
     "$base/observe" < "$inputs/requests" > "$dest/output" 2> "$dest/rust"
     cmp "$dest/output" "$inputs/observed"
     LEAN_PATH="$tree" lean -j1 -s131072 -M4200 -DwarningAsError=true --run \
-        "$logs/core/frame_passes.lean.inc" "$inputs/requests" > "$dest/lean" 2> "$dest/returned"
+        "$logs/core/frame_passes.lean.inc" "$inputs/requests" "$dest/rust" \
+        > "$dest/lean" 2> "$dest/returned" || { tail -n 3 "$dest/returned" >&2; exit 1; }
     cmp "$dest/returned" "$inputs/observed"
     cmp "$dest/rust" "$dest/lean"
     [[ -s $dest/rust ]]
-    echo "Matched $(wc -l < "$dest/rust") pre-pass rows on $(wc -l < "$inputs/requests") calls."
+    local rows
+    rows=$(wc -l < "$dest/rust")
+    echo "Matched $rows pre-pass rows on $(wc -l < "$inputs/requests") calls. Refused $((2 * rows)) edits."
 }
 compare "$logs" "$work/controls"
 if [[ -d $logs/release ]]; then compare "$logs/release" "$work/release"; fi
@@ -86,6 +89,17 @@ cmp "$edit/output" "$logs/observed"
 changed=$(paste "$edit/rust" "$work/controls/rust" | awk -F '\t' '$1 != $2 {n++} END {print n+0}')
 (( changed > 0 ))
 echo "The changed shared loan preserved the answers but changed $changed pre-pass rows."
+if LEAN_PATH="$tree" lean -j1 -s131072 -M4200 -DwarningAsError=true --run \
+        "$logs/core/frame_passes.lean.inc" "$logs/requests" "$edit/rust" \
+        > "$edit/lean" 2> "$edit/rejection"; then
+    echo 'The altered loan unexpectedly passed trace replay.' >&2
+    exit 1
+fi
+grep -Fqx 'uncaught exception: pre-pass replay failed' "$edit/rejection" || {
+    tail -n 3 "$edit/rejection" >&2
+    exit 1
+}
+echo "Replay rejected the changed loan."
 
 diff -r "$src" "$work/original"
 cmp "$adapter" "$work/examples/native_kernel_audit.rs"

@@ -414,7 +414,7 @@ bash formal/lean/audit/S1/frame_raw.sh --work "$work/raw" --jobs 2 \
   --checked "$work/simulation/lean"
 ```
 
-The audit checked 816 theorem declarations in 32 modules, including
+The audit checked 1,031 theorem declarations in 38 modules, including
 the pinned instance. The [kernel controls](FrameRawCases.lean) test
 the two nested-call outcomes, short fuel, arithmetic faults, invalid
 array access and a cross-tag comparison. In a separate [executable
@@ -436,11 +436,36 @@ each event on its path. The [reader](frame_passes.lean.inc) and
 [comparison](frame_passes.sh) require identical rows and compare both
 outputs with the independent uninstrumented adapter.
 
+The [row decoder](FrameVectorReadStack.lean) reads the counted
+[fields](FrameVectorReadParts.lean) from each Rust row. For every
+[checked execution](FrameVectorReadEvents.lean), the row determines
+the recorded stack, including all pending transfers and typed slot
+contents. An extra suffix is rejected. A matching cursor records
+the block length and position or loop phase. The code in a block
+still comes from the pinned program.
+
+The [parser proof](FrameVectorReadExact.lean) shows that re-encoding
+any successfully decoded row recovers the original words. No proper
+prefix or extension of that row is accepted. [Replay](FrameVectorReadReplay.lean)
+consumes the supplied Rust observations in order. At each active state
+it checks that the decoded row encodes the current stack, then computes
+the next state from the pinned program. Returning requires an empty
+input. A successful replay uniquely determines the rows, tick count
+and answer. Conversely, every successful run from a checked entry with
+well-sized arguments has a replay at the same budget.
+
+The [alias proof](FrameVectorReadAliases.lean) shows that two live
+slots receive the same sharing index exactly when they hold the same
+allocation, including across frames. Injectively renumbering the
+shared addresses and transporting the heap contents preserves the
+entire row. The proof places no requirement on absolute addresses.
+
 The 12 controls matched all 2,162 rows. Replacing a shared loan's
 snapshot with a plain clone preserved every answer and tick count
-but changed 371 rows. With `--release`, the eleven loop package
-calls matched all 20,517 rows. This checks the recorded fields on
-these executions. It leaves the general Rust semantics proof open.
+but changed 371 rows. Replay rejected that trace. With `--release`,
+the eleven loop package calls matched all 20,517 rows. The reader rejected every row with
+one extra word or its last word removed, 45,358 edits in total.
+This checks the recorded fields on these executions. It leaves the general Rust semantics proof open.
 
 The comparison builds `makoto-front` and `makoto-interp` offline in a
 private target. Set `FRAME_PASS_DEPS` to reuse trusted Rust libraries
@@ -457,7 +482,7 @@ bash formal/lean/audit/S1/frame_raw.sh --work "$work/full" --jobs 2 --scalar \
   --checked "$work/simulation/lean" --checked "$work/host/lean"
 ```
 
-The scalar run checked 880 declarations across 36 modules,
+The scalar run checked 1,095 declarations across 42 modules,
 reusing 258 prerequisites after comparing their sources. Omit both
 `--checked` arguments to rebuild the entire import tree.
 

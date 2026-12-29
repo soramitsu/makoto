@@ -31,6 +31,7 @@ done <<'CASES'
 Worker 0f93e4ad47f0e4d805c3f6cfc3a55ff6efea93d57e1e797d3b050e5b0875d27b
 Detached 4439c9ec06d7636720fa4cf4ba8a9ef0aaa6289f9f3e1705d9827271c33ba105
 Wrong 098b4bb76937c6f014cb16be1f80fc518978fc86e1efcf755c2904137e69d1ce
+Allocate bf50d4c064d4ec00d8433fb4cb0b0d62f378aaab506e6fc1b0699805b671e02b
 Fallback 22e88c30ea6e1340c245777f0f8eec0893d2dff9d8b47632322acd9202ef4b28
 CASES
 reject "$driver" worker Worker "$tmp/echo.json" "$tmp/echo.ukehi"

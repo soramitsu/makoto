@@ -67,7 +67,7 @@ sample() {
 workers() {
     sh "$here/service/compile-worker.sh" "$tmp"
     cp "$tmp/observe" "$work/observe"
-    for variant in Worker Detached Wrong Fallback; do
+    for variant in Worker Detached Wrong Fallback Allocate; do
         folder=$work/$variant
         mkdir "$folder"
         "$driver" edit "$variant" task/main.mkt > "$folder/main.mkt"

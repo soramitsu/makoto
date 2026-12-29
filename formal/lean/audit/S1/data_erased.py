@@ -7,6 +7,7 @@ the audit replays all byte, call and obligation dependencies from source.
 
 import argparse
 import copy
+import hashlib
 import json
 import os
 import shutil
@@ -15,7 +16,11 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[3]
-PROOFS = ("DataErasedVarintPublicRoundtrip", "DataErasedDemand")
+PROOFS = (
+    "DataErasedVarintPublicRoundtrip",
+    "DataErasedDemand",
+    "DataErasedSourceProof",
+)
 PARENTS = ("DataBytes", "DataGoalReturn", "DataCallPlaces", "DataGoalMeaning")
 TARGETS = (
     "joined",
@@ -36,6 +41,8 @@ TARGETS = (
     "erased",
     "staticStep",
     "erasedStep",
+    "fork",
+    "stepAt",
     "every",
     "runs",
     "wireEq",
@@ -59,7 +66,11 @@ TARGETS = (
     "inputOK",
     "returnsTrue",
     "verified",
+    "Interleaved.slotsOf_eq",
     "Interleaved.stable",
+    "Interleaved.play",
+    "Interleaved.planned",
+    "Interleaved.stepAt",
     "Interleaved.mapped",
     "Interleaved.jump",
     "Interleaved.ranked",
@@ -93,6 +104,8 @@ TARGETS = (
     "Interleaved.Table.reaches",
     "Interleaved.Table.performed",
     "Interleaved.Table.planEq",
+    "Interleaved.Table.playTable",
+    "Interleaved.Table.calleeSlot",
     "Interleaved.Table.both",
     "Interleaved.Table.nextTable",
     "Interleaved.Table.effectEq",
@@ -124,6 +137,17 @@ TARGETS = (
     "Interleaved.Table.Demand.project",
     "Interleaved.Table.Demand.checked",
     "Interleaved.Table.Demand.verified",
+    "Interleaved.Table.Receipts.paired",
+    "Interleaved.Table.Receipts.addressed",
+    "Interleaved.Table.Receipts.bound",
+    "Interleaved.Table.Receipts.replayed",
+    "Interleaved.Table.Receipts.covered",
+    "Interleaved.Table.Receipts.verified",
+    "Interleaved.Table.SourceProof.declared",
+    "Interleaved.Table.SourceProof.endProved",
+    "Interleaved.Table.SourceProof.registered",
+    "Interleaved.Table.SourceProof.instantiated",
+    "Interleaved.Table.SourceProof.verified",
     "Interleaved.Table.followsCode",
     "Interleaved.Table.calleeSlots",
     "Interleaved.Table.correct",
@@ -365,16 +389,24 @@ def replay(tree, proof, jobs):
         )
         return dict(line.split() for line in listing.splitlines())
 
-    parents = imports("parents", (*PARENTS, "DataPackage"))
+    files = (*PARENTS, "DataPackageFiles")
+    parents = imports("parents", (*files, "DataPackageLaws", "DataLemmaQuestions"))
     reused = {}
     if proof is not None:
-        # Older caches have the byte and call layers alone. Recompile the
-        # package layers unless their entire import tree can be checked.
-        reused = (
-            parents
-            if (proof / "DataPackage.olean").is_file()
-            else imports("base", PARENTS)
-        )
+        # Older caches can stop at the byte and call layers, or the
+        # package checker without file replay. Check the entire closure
+        # of the objects we reuse and rebuild every later layer.
+        if all(
+            (proof / (module + ".olean")).is_file()
+            for module in ("DataPackageFiles", "DataPackageLaws", "DataLemmaQuestions")
+        ):
+            reused = parents
+        elif (proof / "DataPackageFiles.olean").is_file():
+            reused = imports("base", files)
+        elif (proof / "DataPackage.olean").is_file():
+            reused = imports("base", (*PARENTS, "DataPackage"))
+        else:
+            reused = imports("base", PARENTS)
         for rel in reused.values():
             path = proof / rel
             require(
@@ -468,6 +500,115 @@ def compile_package(tree, compiler, folder, module=None):
     core = tree / (package.name + ".json")
     core.write_bytes(raw.removesuffix(b"\r\n").removesuffix(b"\n"))
     return core
+
+
+def digest(kind, data):
+    prefix = f"makoto.{kind}.v1\0".encode("ascii")
+    return "sha256:" + hashlib.sha256(prefix + data).hexdigest()
+
+
+def receipt_table(tree, core, tool, env):
+    name = core.stem
+    package = tree / ("release-" + name)
+    src = package / "src/main.mkt"
+    src.parent.mkdir(parents=True)
+    manifest = package / "Kamotsu.toml"
+    # The release fixtures use neither grant from the common test manifest.
+    sources = {
+        src: (tree / name / "src/main.mkt").read_bytes(),
+        manifest: MANIFEST.split("[capabilities]")[0].format(name=name).encode(),
+    }
+    for path, data in sources.items():
+        path.write_bytes(data)
+
+    def run(*args):
+        subprocess.run(
+            [tool, "--package", package, *args], cwd=tree, env=env, check=True
+        )
+        require(
+            all(p.read_bytes() == data for p, data in sources.items()),
+            "release source changed",
+        )
+
+    run("prove", "--native-proofs")
+    build = ("build", "--release", "--native-proofs", "--locked", "--unreviewed")
+    run(*build)
+    target = package / "target/release"
+    artifact = target / name
+    ofuda = target / (name + ".ofuda")
+    run("verify", ofuda, artifact, "--unreviewed")
+    record = json.loads(ofuda.read_bytes())
+    raw = core.read_bytes()
+    require(record["core"] == digest("core", raw), "release Core differs")
+    require(not record["assumptions"], "unexpected assumptions")
+    program = json.loads(raw)
+    fns = program["fns"] + program["lemmas"]
+    indices = {(f["name"]["module"], f["name"]["name"]): i for i, f in enumerate(fns)}
+    require(len(indices) == len(fns), "ambiguous function name")
+    counts = [0] * len(fns)
+    output = tree / (name + "-receipts")
+    output.mkdir()
+    (output / "core.json").write_bytes(raw)
+    (output / "base").write_bytes(bytes.fromhex(record["base"].removeprefix("sha256:")))
+    files = [ofuda, artifact, package / "Kamotsu.lock"]
+    for g in record["obligations"]:
+        require(g["status"] == "proved" and not g["axioms"], "unexpected proof status")
+        item = g["id"].split("#", 1)[0]
+        i = indices[tuple(item.rsplit("::", 1))]
+        key = g["evidence"].removeprefix("sha256:")
+        require(
+            len(key) == 64 and all(c in "0123456789abcdef" for c in key),
+            "invalid receipt name",
+        )
+        path = target / (name + ".evidence") / key
+        cert = path.read_bytes()
+        require(g["evidence"] == digest("evidence", cert), "receipt digest mismatch")
+        files.append(path)
+        (output / f"{i}.{counts[i]}.cert").write_bytes(cert)
+        goal = bytes.fromhex(g["goal"].removeprefix("sha256:"))
+        (output / f"{i}.{counts[i]}.goal").write_bytes(goal)
+        counts[i] += 1
+    write_names(output / "counts", map(str, counts))
+    first = {p: p.read_bytes() for p in files}
+    run(*build)
+    require(
+        all(p.read_bytes() == b for p, b in first.items()), "locked release changed"
+    )
+    return output
+
+
+def release_proofs(tree, compiler, contracts, limited, internal, fixture, nested):
+    tool = Path(os.environ["KAMOTSU"]).resolve(strict=True)
+    tools = {p: hashlib.sha256(p.read_bytes()).digest() for p in [tool, compiler]}
+    path = os.pathsep.join(
+        item
+        for item in os.get_exec_path()
+        if item and not any(shutil.which(name, path=item) for name in ["lean", "elan"])
+    )
+    env = dict(os.environ, PATH=path, KAMOTSU=str(tool))
+    inputs = [
+        receipt_table(tree, core, tool, env)
+        for core in [contracts, limited, internal, fixture, nested]
+    ]
+    require(
+        all(hashlib.sha256(p.read_bytes()).digest() == d for p, d in tools.items()),
+        "changed tools",
+    )
+    expected = "25 native receipts verified in three programs, 36 table edits and 6 input edits rejected"
+    require(
+        execute(tree, "DataErasedReceiptsProbe.lean", *inputs[:3]) == [expected],
+        "receipt replay changed",
+    )
+    print(expected)
+    proven = (
+        "23 native receipts and 5 instantiated laws checked, "
+        "5 false laws and 16 incomplete or changed tables rejected"
+    )
+    require(
+        execute(tree, "DataErasedSourceProofProbe.lean", *inputs[3:]) == [proven],
+        "lemma release replay changed",
+    )
+    print(proven)
 
 
 def reject_assumption(tree, compiler):
@@ -590,6 +731,7 @@ def production(
     contracts,
     limited,
     demanded,
+    internal,
 ):
     source = tree / "source"
     source.mkdir()
@@ -648,6 +790,7 @@ def production(
         (contracts, ["5", "6", "7"]),
         (limited, ["5"]),
         (demanded, ["5", "6"]),
+        (internal, ["5", "6"]),
         (prost, ["20"]),
         (prost, ["7", "8", "23", "30", "31"]),
     ]:
@@ -687,6 +830,7 @@ def check(args):
     contracts = compile_package(tree, compiler, "ghostorig", "DataErasedOriginal")
     limited = compile_package(tree, compiler, "ghostsafe", "DataErasedSafety")
     demanded = compile_package(tree, compiler, "ghostdemand", "DataErasedStrengthen")
+    internal = compile_package(tree, compiler, "ghostbranch", "DataErasedBranch")
     reject_assumption(tree, compiler)
     original = (prost, amount, echo, fixture)
     changes = list(edits(tree, fixture))
@@ -709,6 +853,7 @@ def check(args):
             contracts,
             limited,
             demanded,
+            internal,
             *changes,
             *mixed_changes,
         )
@@ -734,6 +879,7 @@ def check(args):
         contracts,
         limited,
         demanded,
+        internal,
     )
     rows = execute(tree, "DataErasedProbe.lean", *original)
     runtime = execute(
@@ -823,6 +969,12 @@ def check(args):
         "31 default rejections and 31 false assumption sets rejected"
     )
     require(stronger and stronger[-1] == checks, "assumption checks changed")
+    branches = execute(tree, "DataErasedBranchProbe.lean", internal)
+    fork = (
+        "11 branch goals proved, 5 matched returns, 15 matched limits, "
+        "11 false claims, 8 missing contexts and 8 decoded edits rejected"
+    )
+    require(branches and branches[-1] == fork, "executable branch check changed")
     writers = execute(tree, "DataErasedLittleProbe.lean", prost)
     written = (
         "56 writer goals proved, 2 verified entries, 42 returns with exact bytes, 126 limits, "
@@ -860,17 +1012,18 @@ def check(args):
         + entries[:-1]
         + guarded[:-1]
         + stronger[:-1]
+        + branches[:-1]
         + writers[:-1]
         + callees[:-1]
         == expected
-        and len(expected) == 539,
+        and len(expected) == 552,
         "ordered Ukehi obligations changed",
     )
     require(
         all(p.read_bytes() == data for p, data in files.items()), "changed Core bytes"
     )
     print(
-        "499 Ukehi rows matched, 7 additional nested sites, 24 scalar goals proved, "
+        "510 Ukehi rows matched, 7 additional nested sites, 24 scalar goals proved, "
         "4 executions and 22 rejected edits"
     )
     print(summary)
@@ -882,10 +1035,13 @@ def check(args):
     print(safety)
     print(verified)
     print(checks)
+    print(fork)
     print(written)
     print(caller)
     print(complete)
     print(api)
+    if args.releases:
+        release_proofs(tree, compiler, contracts, limited, internal, fixture, nested)
 
 
 if __name__ == "__main__":
@@ -902,5 +1058,10 @@ if __name__ == "__main__":
     )
     parser.add_argument(
         "--echo", type=Path, required=True, help="Windows echo canonical Core"
+    )
+    parser.add_argument(
+        "--releases",
+        action="store_true",
+        help="also rebuild, verify and replay five local unreviewed native releases (requires KAMOTSU)",
     )
     check(parser.parse_args())

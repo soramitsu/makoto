@@ -11,7 +11,7 @@ set_option autoImplicit false
 set_option maxHeartbeats 1500000
 set_option maxRecDepth 8192
 
-private def value : TypeErasure.Value → List Nat
+def value : TypeErasure.Value → List Nat
   | .flag b => [0,b.toNat]
   | .number .word n => [1,n]
   | .number .size n => [2,n]
@@ -19,25 +19,25 @@ private def value : TypeErasure.Value → List Nat
   | .words xs => 4 :: xs.length :: xs
   | _ => [5]
 
-private def slot (h : Heap) (addresses : List Nat) : Slot → List Nat
+def slot (h : Heap) (addresses : List Nat) : Slot → List Nat
   | .uninit => [0]
   | .val v => 1 :: value v
   | .shared a => 2 :: addresses.eraseDups.idxOf a :: addresses.count a :: value (h.shared a)
   | .borrowed a => 3 :: value (h.borrowed a)
   | _ => [5]
 
-private def link (l : Cursor.Link) : List Nat :=
+def link (l : Cursor.Link) : List Nat :=
   match l.pending with
   | none => [l.nparams,0]
   | some p => [l.nparams,1,p.dst,p.writeback.length] ++ p.writeback.flatMap fun (k,d) => [k,d]
 
-private def cursor : Cursor.Cursor → List Nat
+def cursor : Cursor.Cursor → List Nat
   | .block stmts pc => [0,stmts.length,pc]
   | .loop _ _ _ .top => [1]
   | .loop _ _ _ .head => [2]
   | .loop _ _ _ .body => [3]
 
-private def frame (h : Heap) (addresses : List Nat) (f : Storage.Memory.Frame) : List Nat :=
+def frame (h : Heap) (addresses : List Nat) (f : Storage.Memory.Frame) : List Nat :=
   link f.link ++ [f.conts.length] ++ f.conts.flatMap cursor ++
     [f.slots.size] ++ f.slots.toList.flatMap (slot h addresses)
 

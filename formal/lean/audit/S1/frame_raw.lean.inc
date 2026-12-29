@@ -1,6 +1,8 @@
 import Lean
 import FrameVectorTrace
 import FrameVectorOriginGuard
+import FrameVectorReadAliases
+import FrameVectorReadReplay
 import FrameRawCases
 import FrameRawProjection
 import FrameRawRecords
@@ -20,7 +22,9 @@ run_cmd do
                `FrameVectorSlots, `FrameVectorArgs, `FrameVectorIssue, `FrameVectorPass,
                `FrameVectorRun, `FrameVectorAcquire, `FrameVectorEnabled, `FrameVectorExact,
                `FrameVectorTrace, `FrameVectorOriginSlots, `FrameVectorOriginCall,
-               `FrameVectorOriginEvents, `FrameVectorOriginGuard]
+               `FrameVectorOriginEvents, `FrameVectorOriginGuard,
+               `FrameVectorReadParts, `FrameVectorReadStack, `FrameVectorReadEvents,
+               `FrameVectorReadAliases, `FrameVectorReadExact, `FrameVectorReadReplay]
   let scalar := (env.getModuleIdx? `FrameRawScalar).isSome
   let mods := if scalar then required ++ #[`FrameRawScalar, `FrameRawCommands, `FrameRawPackage,
     `FrameRawRelease] else required
@@ -61,6 +65,12 @@ run_cmd do
                `step, `history, `reached, `classification, `absent, `ordinary, `frames, `observed] do
     unless checked.contains (`NativeProof.Frames.Storage.Memory.Origin ++ key) do
       throwError "missing theorem NativeProof.Frames.Storage.Memory.Origin.{key}"
+  for key in #[`sequence, `link, `cursor, `value, `slot, `frame, `fields, `stack, `suffix, `typed,
+               `reflect, `emitted, `observed, `sameNumber, `stable, `invariant,
+               `Faithful.many, `faithfulFrame, `canonical, `truncation, `sameView, `modelRow,
+               `accepted, `acceptsRow, `collected, `recover, `faithful, `unique, `verdict, `criterion] do
+    unless checked.contains (`NativeProof.Frames.Vector.Readback ++ key) do
+      throwError "missing theorem NativeProof.Frames.Vector.Readback.{key}"
   for key in #[`unique, `histories, `reported, `sent, `unlisted, `reversed, `arrayView, `check,
                `replayed, `unchanged, `covered, `storage, `accepted, `observed, `cancels, `twoColumns,
                `refutes, `faithful] do

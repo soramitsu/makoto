@@ -1,4 +1,4 @@
-import DataErasedBlock
+import DataErasedBranch
 
 /-! The proof-only generator keeps the existing symbolic state and
     machine cursor. Claims generated inside a ghost block justify one
@@ -9,7 +9,7 @@ set_option autoImplicit false
 set_option maxHeartbeats 6500000
 set_option maxRecDepth 8192
 
-def statement (p : Program) (f : Func) (entry : List (Option Term)) (fuel : Nat)
+def leaf (p : Program) (f : Func) (entry : List (Option Term)) (fuel : Nat)
     (x : Stmt) : Nat → List Nat → Sym → Option Out :=
   match x.kind with
   | .Ghost k@(.If ..) | .Ghost k@(.AssertBy ..) | .Ghost k@(.AssertForall ..)
@@ -17,6 +17,12 @@ def statement (p : Program) (f : Func) (entry : List (Option Term)) (fuel : Nat)
     action p f entry fuel x.site k
   | .Ghost (.Let dst v) => Snapshot.capture p f dst v
   | _ => Goal.stmt p f entry x
+
+mutual
+def statement (p : Program) (f : Func) (entry : List (Option Term)) (fuel : Nat) :
+    Stmt → ArmWalk
+  | ⟨.If c yes no,_,_⟩ => branch f c (block p f entry fuel yes) (block p f entry fuel no)
+  | x => leaf p f entry fuel x
 
 def block (p : Program) (f : Func) (entry : List (Option Term)) (fuel : Nat) :
     Block → Nat → List Nat → Sym → Option Out
@@ -28,6 +34,8 @@ def block (p : Program) (f : Func) (entry : List (Option Term)) (fuel : Nat) :
     | some τ =>
       let b ← block p f entry fuel xs (n+a.used) a.vers τ
       return ⟨b.next,a.exits ++ b.exits,a.goals ++ b.goals,a.used+b.used,b.vers⟩
+
+end
 
 variable {p : Program} {f : Func} {entry : List (Option Term)}
     {site fuel : Nat} {k : GhostKind} {span : Span} {s : Store} {st : Static.St}
@@ -60,10 +68,12 @@ theorem erasedStep :
     cases ran
     contradiction
 
-theorem extend (ordinary : Steps L entry ini x (Goal.stmt p f entry x)) :
+theorem extend (plain : ∀ c yes no, x.kind ≠ .If c yes no)
+    (ordinary : Steps L entry ini x (Goal.stmt p f entry x)) :
     Steps L entry ini x (statement p f entry fuel x) := by
   obtain ⟨op,site,span⟩ := x
   cases op <;> first | exact ordinary | skip
+  case If c yes no => exact (plain c yes no rfl).elim
   case Ghost g =>
     cases g <;> first | exact ordinary | exact erasedStep | exact Snapshot.step
 
@@ -92,16 +102,32 @@ theorem sequence (one : Steps L entry ini x (statement p f entry fuel x))
         ⟨(lands n'' (by omega)).next,fun x inside => (lands n'' (by omega)).exits x (List.mem_append_right _ inside)⟩
     · exact (lands n' le).exits x (List.mem_append_left _ inside)
 
+mutual
+theorem stepAt (finite : L.tot = true → f.mayDiverge = false) (post : ∀ t v, Post p f ini t v → Q t v)
+    (falls : ∀ vs, Less (size p f (inputs vs)) (size p f ini) → L.low vs)
+    (x : Stmt) (within : ∀ i ∈ callees x, L.may i) :
+    Steps L entry ini x (statement p f entry fuel x) := by
+  have ordinary := Goal.each (entry := entry) finite post falls x within
+  obtain ⟨kind,site,span⟩ := x
+  cases kind
+  case If c yes no =>
+    have left := every finite post falls yes fun i m =>
+      within i (by simp only [callees,List.mem_append]; exact .inl m)
+    have right := every finite post falls no fun i m =>
+      within i (by simp only [callees,List.mem_append]; exact .inr m)
+    exact fork left right
+  all_goals exact extend (by simp) ordinary
 theorem every (finite : L.tot = true → f.mayDiverge = false) (post : ∀ t v, Post p f ini t v → Q t v)
     (falls : ∀ vs, Less (size p f (inputs vs)) (size p f ini) → L.low vs)
     (code : Block) (within : ∀ i ∈ calleesIn code, L.may i) :
     Runs L entry ini code (block p f entry fuel code) := by
-  induction code with
+  cases code with
   | nil => exact nothing
-  | cons x xs ih =>
-    exact sequence (extend (each finite post falls x
-        fun i m => within i (by simp only [calleesIn,List.mem_append]; exact .inl m)))
-      (ih fun i m => within i (by simp only [calleesIn,List.mem_append]; exact .inr m))
+  | cons x xs =>
+    exact sequence (stepAt finite post falls x
+        fun i m => within i (by simp only [calleesIn,List.mem_append]; exact .inl m))
+      (every finite post falls xs fun i m => within i (by simp only [calleesIn,List.mem_append]; exact .inr m))
+end
 
 #print axioms erased
 #print axioms staticStep

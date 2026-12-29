@@ -3670,8 +3670,24 @@ ordinary `Goal.Package.Correct` predicate on the original program, with
 eventual return required for total functions. [The evidence rule](DataErasedEvidence.lean)
 checks every proof against its regenerated goal and refuses missing or
 extra proofs and rows. [The two-program probe](DataErasedEvidenceProbe.lean)
-uses verified equality and binder checks. The general connection to
-production certificates is still open.
+uses verified equality and binder checks.
+
+[The release rule](DataErasedReceipts.lean) binds each file to the
+profile, supplied base and goal digest and the regenerated function,
+site, class and ordinal. The `--releases` run of [the driver](data_erased.py)
+also checks Core and evidence digests against independently verified
+local Ofudas. [The probe](DataErasedReceiptsProbe.lean) replayed all
+25 direct receipts from three programs and rejected 42 edits.
+The theorem assumes the release metadata supplied to it. The external
+Ofuda checks used unreviewed Linux releases under WSL.
+
+[The declared lemma route](DataErasedSourceProof.lean) proves existence
+of an interpretation and checks package correctness under all models
+of the specification definitions. It replays the declaration and
+function receipts and also requires each instantiated call law.
+[Two more local releases](DataErasedSourceProofProbe.lean) checked
+23 receipts, including four declaration questions, plus five separate
+call laws. All five false laws and 16 table changes were refused.
 
 [The alternate proof rule](DataErasedAlternative.lean) requires the
 same static projection. [The stricter verifier](DataErasedDemand.lean)
@@ -3682,6 +3698,14 @@ original program and proves package correctness for those bytes.
 The compiler still refuses a source assumption. On decoded mutations
 the stricter verifier proved 31 combinations of assumptions at five
 sites and rejected the 31 corresponding false edits.
+
+[The conditional rule](DataErasedBranch.lean) supports nested
+executable branches with ghost instructions in either arm. The
+[projection](DataErasedMatch.lean) and [callee scan](DataErasedTableStack.lean)
+follow both arms. [The fixture](DataErasedBranch.mkt) calls a helper
+on one path. [The probe](DataErasedBranchProbe.lean) verified 11 goals,
+matched five returns and 15 limits, and rejected 11 false claims,
+eight missing contexts and eight changed bodies.
 
 [The fixed-width writer proof](DataErasedLittleVerify.lean) covers
 prost slots 20 and 21 on the original bytes. It checks the
@@ -3838,6 +3862,37 @@ requests on every tape agreeing with the observations. Starting from
 replacement tape yields the same replies and exact cutoff with the
 new unread suffix. The bound does not show that every allowed reply
 passes the branch checks.
+
+[The service proof](HostCellRelaySocketWorkers.lean) uses the parent
+table published by the constructor and the descriptor handed to
+function 7. It applies the task rules for the checked grant and call,
+then follows decisions selecting only the worker. The original budget
+and unread tape preserve the reached state. The
+[registry proof](HostCellRelaySocketLedger.lean) accounts for both
+copies of each handle. Every continuing turn preserves the registry,
+the saved caller and the cell payload types until worker return.
+
+[The longest prefix](HostCellRelaySocketLimit.lean) exists for every
+worker tape and budget. A live refusal gives an invalid dispatch.
+A worker returning unit releases both handles and has no next
+selection. The remaining parent actions under the original dispatcher
+still require socket 1.
+
+[The descriptor-aware scheduler](HostCellRelaySocketMachine.lean)
+keeps the scalar, handle and frame checks for each positive socket.
+It reads the descriptor from the live parent and captured arguments,
+runs the evaluated request and checks the optional task in slot 35.
+[The choice table](HostCellRelaySocketChoices.lean) covers the
+declined spawn, both launch orders, conversion of either reply and
+the parent's tick limit. The service action for a live worker
+agrees with the existing continuous worker dispatcher after the
+closure call.
+
+[The package theorem](HostCellRelaySocketOrders.lean) requires a
+successful scan and validated conversion paths for both replies.
+It starts from the published parent's task table and carries the
+matching tape into the service. Later parent and worker interleavings
+under this dispatcher remain open.
 
 [The budget theorem](HostCellEntryLimits.lean) covers both outcomes
 at arbitrary program and evaluator allowances with fixed call depth.

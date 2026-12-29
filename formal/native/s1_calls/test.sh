@@ -70,6 +70,16 @@ printf '%s\n' 'Echo scan checked 6 ranked paths, 12 sufficient bounds, 6 short s
 test "$(cat result)" = ok
 sed 's/3 refusal/2 refusal/' scan_paths >bad
 reject probe echo-worker-clock HostCellRelayScanProbe bad
+printf '%s\n' 'Echo service checked 3 alternate sockets, 9 worker releases and 15 live refusals.' >socket_workers
+"$bin" probe echo-worker-clock HostCellRelaySocketWorkersProbe socket_workers >result
+test "$(cat result)" = ok
+sed 's/15 live/14 live/' socket_workers >bad
+reject probe echo-worker-clock HostCellRelaySocketWorkersProbe bad
+printf '%s\n' 'Echo socket orders checked 4 denials, 8 worker returns, 12 parent limits and 16 altered frames.' >socket_orders
+"$bin" probe echo-worker-clock HostCellRelaySocketOrdersProbe socket_orders >result
+test "$(cat result)" = ok
+sed 's/16 altered/15 altered/' socket_orders >bad
+reject probe echo-worker-clock HostCellRelaySocketOrdersProbe bad
 sed 's/106/105/' rounds >bad
 reject probe echo-worker-clock HostCellContinuousRoundsProbe bad
 printf '%s\n' 'Constructor entry: 8 handoffs, 8 ordinary refusals and 8 rejected changes.' \
