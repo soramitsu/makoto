@@ -13228,6 +13228,40 @@ model arguments of type `Seq<Row>` and `Seq<i64>`.
 )
 ```
 
+### Qualifying the record snapshot fix on 2026-12-29
+
+The compiler in `a4b1d795` assigns inline record snapshots their own
+tag alongside the saved scalars. Previously, cleanup treated the
+snapshot as a byte-row owner and attempted to free record fields.
+The borrowed, nested and ordinary record suites and the owned byte-row
+suite passed with address and undefined-behavior sanitizers. The
+borrowed case also rejects indexing the proof snapshot as an array.
+
+S0 passed 943 compiler and 1,012 package driver tests and examples.
+Independent release verification replayed 8,983 and 10,401 witnesses
+respectively. The locked rebuilds reproduced both artifacts, locks,
+Ofuda and evidence. The previous seed, the rebuilt compiler and the
+verified driver emitted identical C (8,081,539 bytes, SHA-256
+`911bc51ebfe1f9ad54db242d4ab4889f51f1b8b79ce525d575a829c2be2e909d`).
+The independent inventory reader matched every group in the compiler,
+driver and 105,685-statement lifted verifier. The source pins cover
+these exact inputs. The qualification script uses `replay-complete-v8`
+for the arithmetic case splits in `symbols::type_code_in`.
+
+```sh
+(
+    set -e
+    export PATH=/usr/bin:/bin
+    sh selfhost/bootstrap.sh --snapshot
+    bin=$PWD/target/selfhost
+    gzip -dc selfhost/seed.c.gz | cmp - "$bin/makoto-seed.c"
+    for suite in record-loan record-snapshot nested-snapshot array-rows; do
+        SANITIZE=1 sh "selfhost/$suite-test.sh" "$bin/makoto-seed" "$bin/makoto-checked"
+    done
+    sh selfhost/kit.sh
+)
+```
+
 ### Rebuilding the expanded bootstrap on 2026-12-29
 
 The checked-in `selfhost` sources now combine the `v332` compiler,
