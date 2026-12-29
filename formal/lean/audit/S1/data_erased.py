@@ -21,6 +21,10 @@ TARGETS = (
     "joined",
     "Choice.guarded",
     "Choice.exhaustive",
+    "Choice.tagHit",
+    "Choice.selected",
+    "Choice.coveredSlot",
+    "Choice.finished",
     "Choice.covered",
     "Scoped.proved",
     "checked",
@@ -140,7 +144,10 @@ TARGETS = (
     "Universal.justified",
     "Universal.guardedConclusion",
     "Universal.exported",
+    "Universal.layerSound",
+    "Universal.nested",
     "Universal.generated",
+    "Universal.excluded",
     "Universal.components",
     "Universal.valid",
     "Universal.allRows",
@@ -506,6 +513,8 @@ def production(
     branched,
     patterns,
     scoped,
+    deep,
+    finite,
 ):
     source = tree / "source"
     source.mkdir()
@@ -557,6 +566,8 @@ def production(
         (branched, ["5"]),
         (patterns, ["5"]),
         (scoped, ["5"]),
+        (deep, ["5"]),
+        (finite, ["5"]),
         (prost, ["20"]),
         (prost, ["7", "8", "23", "30", "31"]),
     ]:
@@ -589,6 +600,8 @@ def check(args):
     branched = compile_package(tree, compiler, "ghosttree", "DataErasedTree")
     patterns = compile_package(tree, compiler, "ghostchoice", "DataErasedChoice")
     scoped = compile_package(tree, compiler, "ghostlocals", "DataErasedLocals")
+    deep = compile_package(tree, compiler, "ghostdeep", "DataErasedDeep")
+    finite = compile_package(tree, compiler, "ghostfinite", "DataErasedFinite")
     original = (prost, amount, echo, fixture)
     changes = list(edits(tree, fixture))
     mixed_changes = list(interleaved_edits(tree, mixed))
@@ -603,6 +616,8 @@ def check(args):
             branched,
             patterns,
             scoped,
+            deep,
+            finite,
             *changes,
             *mixed_changes,
         )
@@ -621,6 +636,8 @@ def check(args):
         branched,
         patterns,
         scoped,
+        deep,
+        finite,
     )
     rows = execute(tree, "DataErasedProbe.lean", *original)
     runtime = execute(
@@ -653,7 +670,15 @@ def check(args):
         "decimal width verification changed",
     )
     forall = execute(
-        tree, "DataErasedForallProbe.lean", universal, prost, branched, patterns, scoped
+        tree,
+        "DataErasedForallProbe.lean",
+        universal,
+        prost,
+        branched,
+        patterns,
+        scoped,
+        deep,
+        finite,
     )
     assertions = (
         "13 goals proved, 2 verified entries, 10 matched returns, 30 matched limits, "
@@ -663,7 +688,11 @@ def check(args):
         "14 match goals proved with 5 matched returns, 15 limits, 14 false claims, "
         "12 stripped contexts and 11 decoded edits rejected, "
         "12 local goals proved with 5 matched returns, 15 limits, 12 false claims, "
-        "10 stripped contexts and 10 decoded edits rejected"
+        "10 stripped contexts and 10 decoded edits rejected, "
+        "8 deep goals proved with 5 matched returns, 15 limits, 8 false claims, "
+        "6 stripped contexts and 10 decoded edits rejected, "
+        "9 finite match goals proved with 5 matched returns, 15 limits, 9 false claims, "
+        "7 stripped contexts and 14 decoded edits rejected"
     )
     require(forall and forall[-1] == assertions, "universal assertion results changed")
     writers = execute(tree, "DataErasedLittleProbe.lean", prost)
@@ -703,14 +732,14 @@ def check(args):
         + writers[:-1]
         + callees[:-1]
         == expected
-        and len(expected) == 461,
+        and len(expected) == 480,
         "ordered Ukehi obligations changed",
     )
     require(
         all(p.read_bytes() == data for p, data in files.items()), "changed Core bytes"
     )
     print(
-        "431 Ukehi rows matched, 7 additional nested sites, 24 scalar goals proved, "
+        "448 Ukehi rows matched, 7 additional nested sites, 24 scalar goals proved, "
         "4 executions and 22 rejected edits"
     )
     print(summary)

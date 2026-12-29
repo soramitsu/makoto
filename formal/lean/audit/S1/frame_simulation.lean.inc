@@ -1,7 +1,7 @@
 import Lean
 import FrameSlotControls
 import FrameSlotRelation
-import FrameHeapPaths
+import FrameHeapControls
 
 open Lean
 
@@ -17,7 +17,7 @@ run_cmd do
                `FrameSlotReverse, `FrameSlotExact, `FrameSlotEquivalence, `FrameSlotRelation,
                `FrameHeap, `FrameHeapOps, `FrameHeapAssignment, `FrameHeapRealization,
                `FrameHeapBind, `FrameHeapReturn, `FrameHeapExecution, `FrameHeapDriver,
-               `FrameHeapLift, `FrameHeapPaths] do
+               `FrameHeapLift, `FrameHeapPaths, `FrameHeapCounts, `FrameHeapControls] do
     let some i := env.getModuleIdx? mod | throwError "missing module {mod}"
     let some data := env.header.moduleData[i]? | throwError "missing declarations in {mod}"
     let before := checked.size
@@ -60,7 +60,11 @@ run_cmd do
                `Storage.Memory.dispatch, `Storage.Memory.advance, `Storage.Memory.initialRead,
                `Storage.Memory.tagged, `Storage.Memory.bindExists, `Storage.Memory.dispatchExists,
                `Storage.Memory.transition, `Storage.Memory.projectedUnique, `Storage.Memory.blocked,
-               `Storage.Memory.histories, `Storage.Memory.indexed] do
+               `Storage.Memory.histories, `Storage.Memory.indexed,
+               `Storage.Memory.delta, `Storage.Memory.sole, `Storage.Memory.copyOnWrite,
+               `Storage.Memory.transferred, `Storage.Memory.cloned, `Storage.Memory.promoted,
+               `Storage.Memory.detached, `Storage.Memory.Samples.count, `Storage.Memory.Samples.inPlace,
+               `Storage.Memory.Samples.ownersAtStart, `Storage.Memory.Samples.choice] do
     unless checked.contains (`NativeProof.Frames ++ key) do
       throwError "missing theorem NativeProof.Frames.{key}"
   logInfo m!"Audited {checked.size} theorem declarations."

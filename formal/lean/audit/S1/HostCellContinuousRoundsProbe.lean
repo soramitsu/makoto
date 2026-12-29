@@ -1,5 +1,5 @@
 import HostCellContinuousPlay
-import HostCellRelayFinal
+import HostCellRelayDeadline
 
 open Makoto.S1 Raw Full Goal HostLive StaticFlow CellStep Mutex Accept
 open HostReserve.VC.Package.Echo.Parent (emptyObs root)
@@ -81,6 +81,28 @@ private def conversion (m : Mutex.Machine) (table : Mutex.Table)
     if (Tasks.Selection.select m moved i {grant := true}).isSome then failTest s!"unexpected task {i}"
   return moved
 
+private def cutoff (p : Schema.Program) (f : Schema.Func) (b : Raw.Budget) (c : Config) (m : Mem)
+    (site : Nat) : IO Unit := do
+  unless spent Raw.machine b c do failTest "missing clock guard"
+  let .abort .steps := (Raw.step Raw.machine p b {} c).status | failTest "raw cutoff"
+  let .rejected .limit loc ticks := Raw.Full.drive Raw.machine eng p f b 1 c m |
+    failTest "interpreter cutoff"
+  unless loc == site && ticks == c.ticks+1 do failTest "cutoff instruction"
+
+private def deadline (p : Schema.Program) (f : Schema.Func) (q : Mutex.Start) (total : Nat) :
+    IO Unit := do
+  let exactBudget : Raw.Budget := ⟨total,4⟩
+  let low : Raw.Budget := ⟨total-1,4⟩
+  let some z := endAt p exactBudget q | failTest "exact return"
+  unless z.ticks == total && total == q.ctrl.ticks+7 do failTest "seven-tick threshold"
+  for extra in [:7] do
+    if (endAt p ⟨q.ctrl.ticks+extra,4⟩ q).isSome then failTest "early return"
+  let some (c,m) := Continuous.run p f low 4 q.ctrl q.data.host | failTest "short tail"
+  let some v := drops p low c | failTest "short drops"
+  let some (y,u) := Continuous.run p f low 1 v m | failTest "short worker return"
+  unless y.live.fid == 14 && y.saved.isEmpty && y.ticks == low.steps do failTest "saved caller"
+  cutoff p f low y u 1
+
 private def trial (p : Schema.Program) (table : Mutex.Table) (pending : Bool)
     (tape : HostLive.Machine.Tape emptyObs) (locks received sent : Nat) (old : Int)
     (expected : Nat) : IO Unit := do
@@ -123,6 +145,7 @@ private def trial (p : Schema.Program) (table : Mutex.Table) (pending : Bool)
     failTest "counter writeback"
   let some z := endAt p b q | failTest "return"
   unless z.ticks == expected do failTest "total time"
+  deadline p f q expected
   let some result := Rounds.next p b counted | failTest "worker exit"
   let some (.done 14 v) := result.tasks.read 2 | failTest "missing completion"
   completed result q
@@ -154,6 +177,12 @@ private def refused (p : Schema.Program) (b : Raw.Budget) (a : Mutex.Table) : IO
 private def shortBudget (p : Schema.Program) (a : Mutex.Table) (pending : Bool) : IO Unit := do
   let w ← thread a
   let tape := input 0 1 0
+  let some f := p.fns[7]? | failTest "launch function"
+  for steps in [0,1] do
+    let low : Raw.Budget := ⟨steps,4⟩
+    let start := beginWorker low w tape
+    cutoff p f low start.ctrl start.data.host 0
+    if (Rounds.next p low (a.resume 2 14 start)).isSome then failTest "unexpected launch"
   let zero : Raw.Budget := ⟨0,4⟩
   refused p zero (a.resume 2 14 (beginWorker zero w tape))
   let b : Raw.Budget := ⟨26,4⟩
@@ -162,6 +191,12 @@ private def shortBudget (p : Schema.Program) (a : Mutex.Table) (pending : Bool) 
   unless Tasks.Selection.readCell after 2 .atomic 3 == some (EchoCounter.word 1) do
     failTest "missing counter write"
   refused p b after
+  let exactBudget : Raw.Budget := ⟨27,4⟩
+  let some full := Rounds.trace p exactBudget 2 (a.resume 2 14 (beginWorker exactBudget w tape)) |
+    failTest "two-turn finish"
+  let some (.done 14 answer) := full.tasks.read 2 | failTest "missing two-turn result"
+  unless answer == Raw.Full.unit && Tasks.Selection.readCell full 2 .atomic 3 ==
+      Tasks.Selection.readCell after 2 .atomic 3 do failTest "changed write at exact budget"
   if pending then
     let m := Relay.Schedule.mixed p b
     let moved ← step m after 1
@@ -190,3 +225,4 @@ def main (args : List String) : IO Unit := do
   IO.println "Echo worker ownership matched 26 prefixes and detected 18 edited task tables."
   IO.println "Echo interleaving checked 13 parent conversions, 26 cutoffs and 3 resumed completions."
   IO.println "Echo worker replay refused 5 live selections at zero budget or after a counter update."
+  IO.println "Echo deadlines checked 4 launch limits, 6 caller return limits and 6 exact seven-tick endings."

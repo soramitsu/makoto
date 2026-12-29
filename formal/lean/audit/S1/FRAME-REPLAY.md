@@ -149,6 +149,14 @@ can reuse a unique allocation in place. It must detach when another
 slot or snapshot holds that address. Borrowed values become owned on
 write. All protected slots retain their previous values and tags.
 
+The [owner count proof](FrameHeapCounts.lean) counts each shared slot
+in the active frame and suspended callers, plus saved references.
+A writer can reuse its allocation exactly when it holds the only
+reference in this model. With several owners it must move to a fresh
+address, retain the other owners and leave one owner at the new
+address. Moving a mutable argument out of its slot preserves the count.
+Promoting an owned array for a loan creates two owners.
+
 The [assignment proof](FrameHeapAssignment.lean) covers whole copies
 and single-index writes for arithmetic kernel values. It reads the
 index before mutating the root and gives the exact tagged driver step.
@@ -295,12 +303,19 @@ as the source readers. A [small harness](frame_slots.rs.in) supplies
 value and frame carriers. It compares storage tags and contents for 94
 examples, including empty arrays, the maximum word, past-end writes
 and non-executable slots. Replacing a shared loan's snapshot with a
-plain clone changed 30 rows. The comparison checks the extracted
-methods on these examples only.
+plain clone changed 30 rows.
+
+The [ownership controls](FrameHeapControls.lean) exercise 192 arrangements
+of locals, suspended callers and saved snapshots with strong references
+only. They compare owner counts, pointer equality and payloads before
+and after a write. The Rust methods matched every row. Copying each
+snapshot into a separately allocated `Arc` preserved all 94 tag and
+payload cases but changed 189 ownership rows. These checks cover the
+extracted methods on these examples only.
 
 Run the [simulation replay](frame_simulation.sh) with the same tools as
-the frame audit. It reruns the five source readers and checks 37
-additional modules with 805 theorem declarations over 43 prerequisites.
+the frame audit. It reruns the five source readers and checks 39
+additional modules with 856 theorem declarations over 43 prerequisites.
 To reuse trusted objects from the preceding fresh frame audit, append
 `--checked "$work/replay/project/formal/lean/.lake/build/lib/lean"`.
 The driver compares each reused module's source with the fresh closure.

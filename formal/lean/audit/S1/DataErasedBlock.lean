@@ -38,7 +38,7 @@ def one (p : Program) (f : Func) (entry : List (Option Term)) (go : Walk)
   | .Match subject branches =>
     let ds ← defined p env σ.scope subject
     let a ← render p env false subject
-    let (tests,inside) ← Choice.arms p subject.ty a go σ branches []
+    let (tests,inside) ← Choice.arms p f subject a go σ branches []
     return ⟨Term.anyOf tests :: inside.facts,σ.duties (some site) ds ++ inside.goals⟩
   | _ => none
 

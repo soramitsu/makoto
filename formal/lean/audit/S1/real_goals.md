@@ -3245,9 +3245,25 @@ remain aligned, including on paths where the next worker turn fails.
 `max(0, B - 1) + 1` after conversion. [The verdict](HostCellRelayFinal.lean)
 separates the parent's actual cutoff from the model's invalid fallback.
 The latter is reachable exactly when the replay refuses a live worker
-turn. A complete worker replay rules out that fallback. A refusal
-leaves source behavior open, including whether the worker finishes.
-The parent still has its original 64-tick budget.
+turn. A complete worker replay rules out that fallback. The parent
+still has its original 64-tick budget.
+
+[The deadline proof](HostCellRelayDeadline.lean) identifies two causes
+of worker refusal. The checked dispatch uses one tick to enter the worker.
+An allowance of zero or one tick leaves the first instruction unpaid.
+[The raw step and full interpreter](HostCellRelayExit.lean) both
+report exhaustion there.
+
+[The return threshold](HostCellRelayTail.lean) starts from a successful
+worker ending after the counter write. At fixed depth, exactly seven
+additional ticks suffice. [The prefix proof](HostCellRelayWindow.lean)
+preserves the ordinary data, saved frames and both raw drops when
+changing the allowance. With six ticks the worker reaches its saved
+caller. The caller's return now exceeds the allowance and the scheduler
+publishes no completion. [The search](HostCellRelaySearch.lean) and
+[atomic update](HostCellRelayCounter.lean) replay from the live worker
+before the counter, with the new allowance and its own search bound.
+Other refusals still need individual explanations.
 
 [External wrapper accounting](HostCellAliases.lean) uses distinct names
 for the mutex and counter, with their payloads kept in the scheduler.
@@ -3567,6 +3583,19 @@ supports leading snapshots of integer arrays and slices inside
 [A fixture](DataErasedLocals.mkt) uses three such bindings, including
 one in a branch, and checks the empty ghost slots at every runtime step.
 
+[The recursive rule](DataErasedForall.lean) allows universally
+quantified assertions to nest through branches and local proofs.
+It uses the maximum nesting depth of the supplied statements and
+proves each guarded conclusion with its own variables in scope.
+[The fixture](DataErasedDeep.mkt) checks eight questions at three
+quantifier levels and returns true for all `u32` inputs given enough
+resources.
+
+[The finite coverage rule](DataErasedCoverage.lean) derives
+exhaustiveness from the simulated Boolean, option or enum value
+of the matched local. [A fixture](DataErasedFinite.mkt) discharges
+nine questions across three matches without wildcards.
+
 [The fixed-width writer proof](DataErasedLittleVerify.lean) covers
 prost slots 20 and 21 on the original bytes. It checks the
 [source contracts](DataErasedLittleContract.lean) and the
@@ -3609,8 +3638,8 @@ on a failed read. [The composition](DataErasedVarintPublicRoundtrip.lean)
 shows that either mode recovers every written `u64` at an arbitrary
 offset with arbitrary surrounding bytes. [The probe](DataErasedVarintPublicProbe.lean)
 also checks truncated, overflowing and non-minimal inputs.
-Other proof-local bindings, nested universal assertions, named
-pattern bindings and arbitrary specification functions also remain open.
+Other proof-local bindings, named pattern bindings and arbitrary
+specification functions also remain open.
 
 [The entry theorem](HostCellJoinedProgram.lean) connects that
 scheduler to the real ordinary entry at slot 10. It uses the
@@ -3653,6 +3682,18 @@ preserves that suffix, the allocation cursor and the unused stock.
 With the reviewed missing environment values a checked listen error
 returns 1 at tick 27. A checked success transfers at tick 28.
 These results say nothing about tapes for which recording failed.
+
+[The observed history](HostCellEntryRecorded.lean) matches its
+originating tape. A [replacement](HostCellEntryResume.lean) can
+change replies to requests that were never made. When the actual
+replies and the remaining tape agree, it reaches the same constructor
+with the same control, memory and reserved identities. For the
+reviewed Echo listener, [the entry theorem](HostCellEntryStreams.lean)
+starts with this replacement in memory. Each scheduler prefix
+can finish within the remaining part of the bound of 35, 38 or 45
+transitions, according to the allocation oracle. The service tape
+can still vary independently. Changing the unused parent suffix
+requires a separate proof after handoff.
 
 [The budget theorem](HostCellEntryLimits.lean) covers both outcomes
 at arbitrary program and evaluator allowances with fixed call depth.

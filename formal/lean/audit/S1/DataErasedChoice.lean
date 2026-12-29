@@ -1,8 +1,8 @@
-import DataErasedForall
+import DataErasedCoverage
 
-/-! A proof-only match with a final wildcard. A match arm may discard
-    a payload. It may not name one. The wildcard test supplies complete
-    coverage even when none of the earlier tests can be decided. -/
+/-! A proof-only match with a final wildcard or a complete set of
+    tests for a typed local. Every arm fact is guarded by its test.
+    Payloads may be discarded. Named payloads remain unsupported. -/
 namespace Makoto.S1.Raw.Full.Goal.Erased
 open Schema
 set_option autoImplicit false
@@ -36,25 +36,32 @@ def test (p : Program) (ty : Ty) (a : Term) : SpecPattern → Option Term
     | _ => none
   | other => treeTest p ty a other
 
+def last (p : Program) (f : Func) (σ : Sym) (subject : Spec) (a : Term)
+    (prior : List Term) (pat : SpecPattern) : Option Term := do
+  if wild pat then return Term.allOf (prior.map Term.not)
+  else
+    let c ← test p subject.ty a pat
+    guard (complete p f σ subject a (prior ++ [c]))
+    return c
+
 def learned (c : Term) (d : Added) : Added := ⟨d.facts.map c.imp,d.goals⟩
 
-def arms (p : Program) (ty : Ty) (a : Term) (go : Walk) (σ : Sym) :
+def arms (p : Program) (f : Func) (subject : Spec) (a : Term) (go : Walk) (σ : Sym) :
     List GhostArm → List Term → Option (List Term × Added)
   | [],_ => none
   | [x],prior => do
-    guard (wild x.pattern)
-    let c := Term.allOf (prior.map Term.not)
+    let c ← last p f σ subject a prior x.pattern
     let d ← go (σ.assume c) x.steps
     return ([c],learned c d)
   | x::y::rest,prior => do
-    let c ← test p ty a x.pattern
+    let c ← test p subject.ty a x.pattern
     let d ← go (σ.assume c) x.steps
-    let (cs,tail) ← arms p ty a go σ (y::rest) (prior ++ [c])
+    let (cs,tail) ← arms p f subject a go σ (y::rest) (prior ++ [c])
     return (c::cs,(learned c d).append tail)
 
 variable [Meaning] {p : Program} {f : Func} {go : Walk} {σ : Sym} {total : Bool}
     {ρ : Valuation} {s : Store} {ℓ : Nat → Nat} {code : List GhostStmt} {d : Added}
-    {ty : Ty} {a c : Term} {prior tests : List Term} {cases' : List GhostArm}
+    {subject : Spec} {a c : Term} {prior tests : List Term} {cases' : List GhostArm}
 
 theorem guarded (ih : Proved p f go) (ok : go (σ.assume c) code = some d)
     (sound : Sound p total d.goals) (h : Holds p f ℓ ρ σ s) :
@@ -75,16 +82,27 @@ theorem exhaustive (prior : List Term) (p : Program) (ρ : Valuation) :
   rw [Term.holdsNot]
   exact fun hit => yes ⟨u,seen,hit⟩
 
-theorem covered (ih : Proved p f go) (ok : arms p ty a go σ cases' prior = some (tests,d))
+theorem finished {pat : SpecPattern} (ok : last p f σ subject a prior pat = some c)
+    (h : Holds p f ℓ ρ σ s) : ∃ u ∈ prior ++ [c], u.holds p ρ := by
+  unfold last at ok
+  split at ok
+  · cases ok
+    exact exhaustive prior p ρ
+  simp only [Option.bind_eq_bind,Option.bind_eq_some_iff,Static.guarded,Option.pure_def,
+    Option.some.injEq] at ok
+  obtain ⟨_,_,_,tests,rfl⟩ := ok
+  exact coveredSlot tests h
+
+theorem covered (ih : Proved p f go) (ok : arms p f subject a go σ cases' prior = some (tests,d))
     (sound : Sound p total d.goals) (h : Holds p f ℓ ρ σ s) :
     (∃ u ∈ prior ++ tests, u.holds p ρ) ∧ ∀ u ∈ d.facts, u.holds p ρ := by
   induction cases',prior using arms.induct generalizing tests d with
   | case1 => simp [arms] at ok
   | case2 x prior =>
-    simp only [arms,Option.bind_eq_bind,Option.bind_eq_some_iff,Static.guarded,Option.pure_def,
+    simp only [arms,Option.bind_eq_bind,Option.bind_eq_some_iff,Option.pure_def,
       Option.some.injEq,Prod.mk.injEq] at ok
-    obtain ⟨_,_,first,hit,rfl,rfl⟩ := ok
-    exact ⟨exhaustive prior p ρ,guarded (go := go) ih hit sound h⟩
+    obtain ⟨_,made,first,hit,rfl,rfl⟩ := ok
+    exact ⟨finished made h,guarded (go := go) ih hit sound h⟩
   | case3 x y rest prior more =>
     simp only [arms,Option.bind_eq_bind,Option.bind_eq_some_iff,Option.pure_def,
       Option.some.injEq,Prod.mk.injEq] at ok
@@ -93,6 +111,7 @@ theorem covered (ih : Proved p f go) (ok : arms p ty a go σ cases' prior = some
     exact ⟨by simpa using someTest,List.forall_mem_append.mpr ⟨guarded (go := go) ih hit sound.left h,others⟩⟩
 
 #print axioms exhaustive
+#print axioms finished
 #print axioms covered
 end Choice
 end Makoto.S1.Raw.Full.Goal.Erased

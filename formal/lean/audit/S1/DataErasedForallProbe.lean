@@ -240,13 +240,85 @@ private def localProofs (bs : List UInt8) : IO Unit := do
         unless step.live.store.locals[i]? == some empty do failed "ghost slot changed"
   localChanges p f
 
+private def deepChanges (p : Schema.Program) (f : Func) : IO Unit := do
+  let some code := f.body | failed "deep body"
+  let some x := code[1]? | failed "outer assertion"
+  let .Ghost (.AssertForall [i] none a [mid]) := x.kind | failed "outer universal"
+  let .AssertForall [j] none b [branch] := mid.kind | failed "middle universal"
+  let .If c [last] other := branch.kind | failed "deep branch"
+  let .AssertForall [k] (some guard) d [y,z] := last.kind | failed "inner universal"
+  let wrap := fun (bs : List Binder) (claim : Spec) (inside : GhostStmt) =>
+    let root := {x with kind := .Ghost (.AssertForall bs none claim [inside])}
+    {p with fns := p.fns.set 5 {f with body := some (code.set 1 root)}}
+  let middle := fun (bs : List Binder) (claim : Spec) (inside : GhostStmt) =>
+    wrap [i] a {mid with kind := .AssertForall bs none claim [inside]}
+  let inner := fun (bs : List Binder) (test : Option Spec) (claim : Spec) (steps : List GhostStmt) =>
+    let u := {last with kind := .AssertForall bs test claim steps}
+    middle [j] b {branch with kind := .If c [u] other}
+  let no := {a with kind := .Bool false}
+  for change in [wrap [] a mid,wrap [i] no mid,middle [] b branch,middle [j] no branch,
+      inner [] (some guard) d [y,z],inner [k] none d [y,z],inner [k] (some guard) no [y,z],
+      inner [k] (some guard) d [y,{z with kind := .Assume d}],
+      wrap [i] a last,middle [j] b {branch with kind := .If c [z] other}] do
+    treeEdit change 4
+
+private def deeper (bs : List UInt8) : IO Unit := do
+  let some (p,f,_) := Erased.Universal.verify bs (· == 5) id 64 5 .U32 | failed "deep verification"
+  let some gs := Erased.goals p f 64 | failed "deep goals"
+  unless gs.map (·.binders.length) == [3,4,5,5,5,4,2,2] do failed "deep scopes"
+  IO.println "function 5"
+  for row in erasedRows p f gs do IO.println row
+  let mut stripped := 0
+  for g in gs do
+    if Erased.Universal.admits {g with claim := .prop false} then failed "false deep claim"
+    if !Erased.Universal.admits {g with hyps := []} then stripped := stripped + 1
+  unless stripped == 6 do failed "deep premise count"
+  for x in [0,1,2,128,4294967295] do run p 5 4 1 x
+  deepChanges p f
+
+private def finiteChanges (p : Schema.Program) (f : Func) : IO Unit := do
+  let some code := f.body | failed "finite body"
+  let some x := code[3]? | failed "Boolean match"
+  let .Ghost (.Match flag [no,yes]) := x.kind | failed "Boolean arms"
+  let some y := code[4]? | failed "option match"
+  let .Ghost (.Match item [miss,hit]) := y.kind | failed "option arms"
+  let some z := code[5]? | failed "enum match"
+  let .Ghost (.Match color [a,b,c]) := z.kind | failed "enum arms"
+  let set := fun (i : Nat) (stmt : Stmt) (s : Spec) (arms : List GhostArm) =>
+    let edited := code.set i {stmt with kind := .Ghost (.Match s arms)}
+    {p with fns := p.fns.set 5 {f with body := some edited}}
+  for bad in [set 3 x flag [yes],set 3 x flag [no],set 3 x flag [yes,yes],
+      set 3 x flag [{no with steps := yes.steps},yes],set 3 x flag [no,{yes with steps := no.steps}],
+      set 3 x {flag with ty := .Int .U32} [no,yes],
+      set 4 y item [hit],set 4 y item [miss],set 4 y item [hit,hit],
+      set 4 y {item with kind := flag.kind} [miss,hit],
+      set 5 z color [a,b],set 5 z color [b,c],set 5 z color [a,c],
+      set 5 z color [a,b,b]] do
+    treeEdit bad 8
+
+private def exhaustive (bs : List UInt8) : IO Unit := do
+  let some (p,f,_) := Erased.Universal.verify bs (· == 5) id 64 5 .U32 | failed "finite verification"
+  let some gs := Erased.goals p f 64 | failed "finite goals"
+  unless gs.length == 9 do failed "finite count"
+  IO.println "function 5"
+  for row in erasedRows p f gs do IO.println row
+  let mut stripped := 0
+  for g in gs do
+    if Erased.Universal.admits {g with claim := .prop false} then failed "false finite claim"
+    if !Erased.Universal.admits {g with hyps := []} then stripped := stripped + 1
+  unless stripped == 7 do failed "finite premise count"
+  for x in [0,1,2,128,4294967295] do run p 5 8 1 x
+  finiteChanges p f
+
 def main (args : List String) : IO Unit := do
-  let [path,lib,extra,arms,bound] := args | failed "expected five Core files"
+  let [path,lib,extra,arms,bound,deeperPath,finitePath] := args | failed "expected seven Core files"
   fixture (← IO.FS.readBinFile path).data.toList
   prost (← IO.FS.readBinFile lib).data.toList
   tree (← IO.FS.readBinFile extra).data.toList
   choices (← IO.FS.readBinFile arms).data.toList
   localProofs (← IO.FS.readBinFile bound).data.toList
+  deeper (← IO.FS.readBinFile deeperPath).data.toList
+  exhaustive (← IO.FS.readBinFile finitePath).data.toList
   IO.println ("13 goals proved, 2 verified entries, 10 matched returns, 30 matched limits, " ++
     "13 false claims, 10 missing contexts, 2 unsupported reads and 13 decoded edits rejected, " ++
     "44 proST rows, 16 nested goals proved with 5 matched returns, 15 limits, " ++
@@ -254,4 +326,8 @@ def main (args : List String) : IO Unit := do
     "14 match goals proved with 5 matched returns, 15 limits, 14 false claims, " ++
     "12 stripped contexts and 11 decoded edits rejected, " ++
     "12 local goals proved with 5 matched returns, 15 limits, 12 false claims, " ++
-    "10 stripped contexts and 10 decoded edits rejected")
+    "10 stripped contexts and 10 decoded edits rejected, " ++
+    "8 deep goals proved with 5 matched returns, 15 limits, 8 false claims, " ++
+    "6 stripped contexts and 10 decoded edits rejected, " ++
+    "9 finite match goals proved with 5 matched returns, 15 limits, 9 false claims, " ++
+    "7 stripped contexts and 14 decoded edits rejected")

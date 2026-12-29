@@ -123,7 +123,88 @@ fn sample(c: Slot<'_>, i: usize) {
     println!("{row:?}");
 }
 
+fn owner_sample(x: u64, active: usize, suspended: usize, saved: usize) {
+    let array = Value::Array(vec![Value::Word(x)]);
+    let mut root = if active + suspended + saved == 0 {
+        Slot::Shared(Arc::new(array))
+    } else {
+        Slot::Val(array)
+    };
+    let mut loans = |n| {
+        (0..n)
+            .map(|_| root.shared_loan().expect("missing shared loan"))
+            .collect::<Vec<_>>()
+    };
+    let locals = loans(active);
+    let caller = Frame {
+        slots: loans(suspended),
+        f: Function { name: "caller" },
+    };
+    let snapshots = loans(saved);
+    let holders = || locals.iter().chain(&caller.slots).chain(&snapshots);
+    let Slot::Shared(old) = &root else {
+        panic!("no promotion")
+    };
+    let address = Arc::as_ptr(old);
+    let before = Arc::strong_count(old);
+    let shared = holders()
+        .filter(|slot| matches!(slot, Slot::Shared(v) if Arc::ptr_eq(v, old)))
+        .count();
+
+    let Value::Array(words) = root.value_mut().expect("missing mutable root") else {
+        panic!("missing words")
+    };
+    words[0] = Value::Word(u64::from(x == 0));
+    let Slot::Shared(current) = &root else {
+        panic!("write dropped shared storage")
+    };
+    let after = Arc::strong_count(current);
+    let same = Arc::as_ptr(current) == address;
+    let previous = holders()
+        .next()
+        .map(|slot| match slot {
+            Slot::Shared(v) => Arc::strong_count(v),
+            _ => panic!("lost saved storage"),
+        })
+        .unwrap_or_default();
+    let payload = |slot: &Slot<'_>| match slot.value() {
+        Some(Value::Array(words)) => match words.as_slice() {
+            [Value::Word(v)] => *v,
+            _ => panic!("invalid word"),
+        },
+        _ => panic!("invalid array"),
+    };
+    let original = holders().next().map(payload).unwrap_or_default();
+    assert!(holders().all(|s| payload(s) == x));
+    let row = [
+        x,
+        active as u64,
+        suspended as u64,
+        saved as u64,
+        before as u64,
+        shared as u64,
+        after as u64,
+        u64::from(same),
+        previous as u64,
+        payload(&root),
+        original,
+    ];
+    println!("{row:?}");
+}
+
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("owners") {
+        for x in [0, 1, u64::MAX] {
+            for active in 0..4 {
+                for suspended in 0..4 {
+                    for saved in 0..4 {
+                        owner_sample(x, active, suspended, saved);
+                    }
+                }
+            }
+        }
+        return;
+    }
     sample(Slot::Uninit, 0);
     sample(Slot::Ghost(()), 0);
     sample(Slot::GhostUnknown(String::new()), 0);
