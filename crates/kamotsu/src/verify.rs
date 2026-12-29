@@ -32,23 +32,73 @@ use ofuda::ofuda::SourceMode;
 use ofuda::policy::PolicyRole;
 use ofuda::{compare_parts, EvidenceBundle, Ofuda, Part, Policy, Rebuild, Verdict};
 use serde_json::json;
+use std::fs::File;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+
 #[cfg(unix)]
-use std::fs::read as read_input;
+fn with_input<T>(path: &Path, read: impl FnOnce(File) -> io::Result<T>) -> io::Result<T> {
+    use rustix::fs::{open, Mode, OFlags};
+
+    // Preserve paths through the release symlink. Check the opened descriptor
+    // and never wait for a FIFO writer while opening a verifier input.
+    let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC | OFlags::NOCTTY;
+    let file = File::from(open(path, flags, Mode::empty())?);
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "expected a regular file"));
+    }
+    read(file)
+}
 
 #[cfg(windows)]
-fn read_input(path: &Path) -> std::io::Result<Vec<u8>> {
+fn with_input<T>(path: &Path, read: impl FnOnce(File) -> io::Result<T>) -> io::Result<T> {
     use crate::windows_fs::{check_component, regular, Directory};
-    use std::io::{self, Read};
 
     let name = path.file_name().and_then(|n| n.to_str())
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "expected a file name"))?;
     check_component(name)?;
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let dir = Directory::open(parent)?;
-    let mut bytes = Vec::new();
-    regular(&dir.path().join(name))?.read_to_end(&mut bytes)?;
-    Ok(bytes)
+    read(regular(&dir.path().join(name))?)
+}
+
+fn read_input(path: &Path) -> io::Result<Vec<u8>> {
+    with_input(path, |mut file| {
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        Ok(bytes)
+    })
+}
+
+const ARTIFACT_CHUNK: usize = 256 * 1024;
+
+/// Read at most one byte beyond the independently rebuilt artifact. The
+/// presented file and certificate control neither the allocation nor the limit.
+fn artifact_difference(mut input: impl Read, rebuilt: &[u8]) -> io::Result<Option<String>> {
+    let mut buffer = vec![0u8; ARTIFACT_CHUNK.min(rebuilt.len() + 1)];
+    let mut offset = 0;
+    loop {
+        let remaining = &rebuilt[offset..];
+        let limit = buffer.len().min(remaining.len() + 1);
+        let n = match input.read(&mut buffer[..limit]) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        let common = n.min(remaining.len());
+        let chunk = &buffer[..common];
+        if chunk != &remaining[..common] {
+            let i = chunk.iter().zip(remaining).position(|(a, b)| a != b)
+                .expect("unequal byte slices of the same length");
+            return Ok(Some(format!("first differing byte at offset {}", offset + i)));
+        }
+        if n == 0 && remaining.is_empty() {
+            return Ok(None);
+        }
+        if n == 0 || n > remaining.len() {
+            return Ok(Some("the lengths differ".to_string()));
+        }
+        offset += n;
+    }
 }
 
 /// The outcome of a verification.
@@ -246,6 +296,7 @@ pub fn verify_expected(ctx: &Ctx, ofuda_path: &Path, artifact_path: &Path, polic
         }
     };
     let ofuda_digest = makoto_base::digest(DigestKind::Ofuda, &bytes);
+    drop(bytes);
     r.status("Ofuda", format!("decoded {} strictly ({ofuda_digest})", ofuda_path.display()));
 
     // Steps 2–3: select the sources the certificate's version names, inventory and regenerate.
@@ -316,26 +367,19 @@ pub fn verify_expected(ctx: &Ctx, ofuda_path: &Path, artifact_path: &Path, polic
 
     // Step 5: replay.
     let bundle_path = bundle_dir(ofuda_path);
-    let read = match profile {
-        crate::proof_profile::Profile::Linear => EvidenceBundle::read_selected(
-            &bundle_path, &presented, crate::native_proof::MAX_EVIDENCE_BYTES,
-        ),
-        crate::proof_profile::Profile::Lean => EvidenceBundle::read(&bundle_path),
+    let max_bytes = match profile {
+        crate::proof_profile::Profile::Linear => crate::native_proof::MAX_EVIDENCE_BYTES,
+        crate::proof_profile::Profile::Lean => saniwa::evidence::MAX_EVIDENCE_BYTES,
     };
-    let bundle = match read {
+    // Check the exact set of selected names before reading any payload, then
+    // enforce the profile limit and verify the digest of each object as read.
+    let bundle = match EvidenceBundle::read_selected(&bundle_path, &presented, max_bytes) {
         Ok(b) => b,
         Err(d) => {
             refusals.all(5, &d);
             return refusals.refused().unwrap_or(Outcome3::Inconclusive);
         }
     };
-    let extra = bundle.check_against(&presented);
-    if !extra.is_empty() {
-        for d in extra {
-            refusals.refuse(5, d);
-        }
-        return refusals.refused().unwrap_or(Outcome3::Inconclusive);
-    }
     let base = match profile.prepare(&ctx.target().join("kamotsu/base"), &g, &identity.kernel.build, false, pkg.program()) {
         Ok(b) => b,
         Err(d) => {
@@ -348,10 +392,13 @@ pub fn verify_expected(ctx: &Ctx, ofuda_path: &Path, artifact_path: &Path, polic
         }
     };
     r.status("Saniwa", format!("prepared the regenerated {profile_name} replay base {}", base.digest()));
-    let selected: Vec<Option<Vec<u8>>> =
-        presented.obligations.iter().map(|o| o.evidence.and_then(|d| bundle.get(&d).map(<[u8]>::to_vec))).collect();
+    let selected: Vec<_> = presented.obligations.iter().map(|o| o.evidence.and_then(|d| bundle.get(&d))).collect();
+    let selected_count = selected.iter().flatten().count();
     let jobs = options.jobs.unwrap_or_else(prove::default_jobs);
     let outcomes = base.replay(&g, &selected, jobs);
+    drop(selected);
+    drop(bundle);
+    drop(base);
     let mut inconclusive = 0;
     let mut accepted = 0;
     for (o, out) in g.obligations.list.iter().zip(&outcomes) {
@@ -375,7 +422,7 @@ pub fn verify_expected(ctx: &Ctx, ofuda_path: &Path, artifact_path: &Path, polic
             None => {}
         }
     }
-    r.status("Saniwa", format!("replayed {} selected evidence objects with no cache and no search: {accepted} accepted", selected.iter().flatten().count()));
+    r.status("Saniwa", format!("replayed {selected_count} selected evidence objects with no cache and no search: {accepted} accepted"));
     if refusals.count == 0 && inconclusive > 0 {
         return Outcome3::Inconclusive;
     }
@@ -415,6 +462,7 @@ pub fn verify_expected(ctx: &Ctx, ofuda_path: &Path, artifact_path: &Path, polic
     provisional.codegen = presented.codegen.clone();
     provisional.artifact = presented.artifact.clone();
     let verdicts = evaluate(&pending, &provisional);
+    drop(provisional);
     let names = ["bootstrap floor", "package policy", "verifier policy"];
     let mut only_pending = true;
     for v in &verdicts {
@@ -439,6 +487,11 @@ pub fn verify_expected(ctx: &Ctx, ofuda_path: &Path, artifact_path: &Path, polic
         }
     };
 
+    // Admission retains only the checked package. Release the proof bytes and
+    // generated goals before allocating the rebuilt artifact.
+    drop(outcomes);
+    drop(g);
+
     // Step 7. Rebuild the artifact selected by the regenerated package kind.
     let (rebuilt_bytes, native) = if let Some(bytes) = library_core {
         (bytes, None)
@@ -449,13 +502,13 @@ pub fn verify_expected(ctx: &Ctx, ofuda_path: &Path, artifact_path: &Path, polic
             r.record("verify", json!({ "outcome": "source-proof replay passed", "ofuda": ofuda_digest.to_string() }));
             return Outcome3::SourceProofReplayPassed;
         };
-        let work = ctx.target().join(format!("kamotsu/verify-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&work);
-        let rebuilt = crate::native::build(&verified, Mode::Release, &recipe, &work).and_then(|b| {
-            let bytes = std::fs::read(&b.path).map_err(|e| prove::one(codes::VERIFY_ARTIFACT_IO, format!("cannot read rebuilt artifact: {e}")))?;
-            Ok((bytes, Some(b)))
-        });
-        let _ = std::fs::remove_dir_all(&work);
+        let rebuilt = crate::native::WorkDir::create(&ctx.target().join("kamotsu/verify"))
+            .map_err(|e| prove::one(codes::VERIFY_ARTIFACT_IO, format!("cannot stage verifier rebuild: {e}")))
+            .and_then(|work| {
+                let b = crate::native::build(&verified, Mode::Release, &recipe, work.path())?;
+                let bytes = read_input(&b.path).map_err(|e| prove::one(codes::VERIFY_ARTIFACT_IO, format!("cannot read rebuilt artifact: {e}")))?;
+                Ok((bytes, Some(b)))
+            });
         match rebuilt {
             Ok(result) => result,
             Err(d) => {
@@ -464,18 +517,17 @@ pub fn verify_expected(ctx: &Ctx, ofuda_path: &Path, artifact_path: &Path, polic
             }
         }
     };
-    let same_as_recorded = makoto_base::digest(DigestKind::Artifact, &rebuilt_bytes) == presented.artifact.digest;
-    let same_as_presented = match read_input(artifact_path) {
-        Ok(bytes) if bytes == rebuilt_bytes => true,
-        Ok(bytes) => {
-            let first = bytes.iter().zip(&rebuilt_bytes).position(|(a, b)| a != b);
+    // Compute the rebuilt identity once. Reproduction remains pending until
+    // both the recorded digest and the presented bytes have matched.
+    certify::apply_rebuild(&mut regen, &rebuilt_bytes, native.as_ref(), false);
+    let same_as_recorded = regen.artifact.digest == presented.artifact.digest;
+    let same_as_presented = match with_input(artifact_path, |file| artifact_difference(file, &rebuilt_bytes)) {
+        Ok(None) => true,
+        Ok(Some(note)) => {
             refusals.refuse(
                 7,
                 Diagnostic::error(codes::VERIFY_ARTIFACT, Span::DUMMY, "the rebuilt artifact differs from the presented artifact")
-                    .with_note(match first {
-                        Some(i) => format!("first differing byte at offset {i}"),
-                        None => "the lengths differ".to_string(),
-                    }),
+                    .with_note(note),
             );
             false
         }
@@ -485,7 +537,7 @@ pub fn verify_expected(ctx: &Ctx, ofuda_path: &Path, artifact_path: &Path, polic
         }
     };
     let reproduced = same_as_recorded && same_as_presented;
-    certify::apply_rebuild(&mut regen, &rebuilt_bytes, native.as_ref(), reproduced);
+    regen.codegen.reproducible = reproduced;
     for m in compare_parts(&regen, &presented, &[Part::Native]) {
         let mut d = m.to_diagnostic().with_note(format!("[{}]", codes::VERIFY_NATIVE));
         if m.field.starts_with("codegen.recipe") || m.field.starts_with("codegen.tools") {
@@ -537,6 +589,50 @@ pub fn verify_expected(ctx: &Ctx, ofuda_path: &Path, artifact_path: &Path, polic
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn artifact_comparison_checks_eof_and_reports_the_first_difference() {
+        let rebuilt = vec![7; 2 * ARTIFACT_CHUNK];
+        assert_eq!(artifact_difference(&[][..], &[]).unwrap(), None);
+        assert_eq!(artifact_difference(&rebuilt[..], &rebuilt).unwrap(), None);
+        let short = &rebuilt[1..];
+        for (input, expected) in [(short, &rebuilt[..]), (&rebuilt[..], short)] {
+            assert_eq!(artifact_difference(input, expected).unwrap().as_deref(), Some("the lengths differ"));
+        }
+        let mut changed = rebuilt.clone();
+        changed[ARTIFACT_CHUNK] = 8;
+        changed[ARTIFACT_CHUNK + 1] = 9;
+        assert_eq!(
+            artifact_difference(&changed[..], short).unwrap(),
+            Some(format!("first differing byte at offset {ARTIFACT_CHUNK}")),
+        );
+        // Even if the file continues, only one extra byte is needed to reject it.
+        let mut long = io::Cursor::new(&rebuilt);
+        assert_eq!(artifact_difference(&mut long, &[7; 3]).unwrap().as_deref(), Some("the lengths differ"));
+        assert_eq!(long.position(), 4);
+    }
+
+    #[test]
+    fn artifact_comparison_handles_short_reads_and_propagates_io_errors() {
+        let chunks = || (&b"abc"[..]).chain(&b"def"[..]);
+        assert_eq!(artifact_difference(chunks(), b"abcdef").unwrap(), None);
+        assert_eq!(artifact_difference(chunks(), b"abcdeg").unwrap().as_deref(), Some("first differing byte at offset 5"));
+
+        struct Failed;
+        impl Read for Failed {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::other("failed to check EOF"))
+            }
+        }
+        assert!(artifact_difference(chunks().chain(Failed), b"abcdef").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verifier_inputs_must_be_regular_files() {
+        assert_eq!(read_input(Path::new("/dev/null")).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(read_input(Path::new(".")).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    }
 
     #[test]
     fn the_bundle_is_found_next_to_the_ofuda() {

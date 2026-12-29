@@ -544,71 +544,79 @@ pub fn interface_digests(edition: &str, modules: &[InterfaceInput]) -> Result<Ve
     if edition != EDITION {
         return Err(dummy(codes::INTERFACE_INVALID, format!("unknown edition \"{}\"", edition.escape_debug())));
     }
-    let mut by_name: BTreeMap<&str, &InterfaceInput> = BTreeMap::new();
-    for m in modules {
+    let mut by_name = BTreeMap::new();
+    for (index, m) in modules.iter().enumerate() {
         if !names::is_identifier(&m.module) {
             return Err(dummy(codes::INTERFACE_INVALID, format!("`{}` is not a module name", m.module.escape_debug())));
         }
-        if by_name.insert(&m.module, m).is_some() {
+        if by_name.insert(m.module.as_str(), index).is_some() {
             return Err(dummy(codes::INTERFACE_DUPLICATE, format!("module `{}` is given twice", m.module)));
         }
     }
+    // Resolve names once, preserving the declaration checks and the sorted order of uses.
+    let mut dependencies = Vec::with_capacity(modules.len());
     for m in modules {
+        let mut deps = Vec::with_capacity(m.uses.len());
         for u in &m.uses {
-            if u != &m.module && !by_name.contains_key(u.as_str()) {
+            if u == &m.module {
+                continue;
+            }
+            let Some(&index) = by_name.get(u.as_str()) else {
                 return Err(dummy(
                     codes::INTERFACE_UNKNOWN_USE,
                     format!("the spec file of `{}` uses module `{u}`, which has no spec file", m.module),
                 ));
-            }
+            };
+            deps.push(index);
         }
+        dependencies.push(deps);
     }
-    let mut done: BTreeMap<&str, Digest> = BTreeMap::new();
-    for &name in by_name.keys() {
-        let mut stack = Vec::new();
-        visit(name, edition, &by_name, &mut done, &mut stack)?;
-    }
-    Ok(done.into_iter().map(|(m, d)| InterfaceRecord { module: m.to_string(), digest: d }).collect())
-}
 
-fn visit<'a>(
-    name: &'a str,
-    edition: &str,
-    by_name: &BTreeMap<&'a str, &'a InterfaceInput>,
-    done: &mut BTreeMap<&'a str, Digest>,
-    stack: &mut Vec<&'a str>,
-) -> Result<Digest, Diagnostic> {
-    if let Some(d) = done.get(name) {
-        return Ok(*d);
-    }
-    if let Some(pos) = stack.iter().position(|s| *s == name) {
-        let mut cycle: Vec<&str> = stack[pos..].to_vec();
-        cycle.push(name);
-        return Err(dummy(codes::INTERFACE_CYCLE, format!("spec files use each other in a cycle: {}", cycle.join(" -> "))));
-    }
-    stack.push(name);
-    let input = by_name[name];
-    let mut uses = Vec::new();
-    for u in &input.uses {
-        if u == name {
+    // Keep the dependency path off the call stack. Indexing active frames also avoids
+    // walking the entire path to check for a cycle at each level of a long chain.
+    let mut done: Vec<Option<Digest>> = vec![None; modules.len()];
+    let mut active = vec![None; modules.len()];
+    let mut stack = Vec::new();
+    for &root in by_name.values() {
+        if done[root].is_some() {
             continue;
         }
-        let Some((&key, _)) = by_name.get_key_value(u.as_str()) else {
-            // Excluded by `interface_digests` before any visit; fails closed regardless.
-            return Err(dummy(codes::INTERFACE_UNKNOWN_USE, format!("module `{u}` has no spec file")));
-        };
-        let d = visit(key, edition, by_name, done, stack)?;
-        uses.push(json!({ "module": u, "interface": d.to_string() }));
+        active[root] = Some(0);
+        stack.push((root, dependencies[root].iter()));
+        while let Some((index, remaining)) = stack.last_mut() {
+            if let Some(&next) = remaining.next() {
+                if done[next].is_some() {
+                    continue;
+                }
+                if let Some(pos) = active[next] {
+                    let mut cycle: Vec<_> = stack[pos..].iter().map(|(i, _)| modules[*i].module.as_str()).collect();
+                    cycle.push(&modules[next].module);
+                    return Err(dummy(codes::INTERFACE_CYCLE, format!("spec files use each other in a cycle: {}", cycle.join(" -> "))));
+                }
+                active[next] = Some(stack.len());
+                stack.push((next, dependencies[next].iter()));
+                continue;
+            }
+
+            let index = *index;
+            stack.pop();
+            active[index] = None;
+            let uses: Vec<_> = dependencies[index].iter().map(|&dep| {
+                let d = done[dep].expect("dependency completed before its user");
+                json!({ "module": modules[dep].module, "interface": d.to_string() })
+            }).collect();
+            let record = json!({
+                "edition": edition,
+                "spec": digest(DigestKind::Source, &modules[index].spec).to_string(),
+                "uses": uses,
+            });
+            done[index] = Some(digest(DigestKind::Interface, canon(&record).as_bytes()));
+        }
     }
-    stack.pop();
-    let record = json!({
-        "edition": edition,
-        "spec": digest(DigestKind::Source, &input.spec).to_string(),
-        "uses": uses,
-    });
-    let d = digest(DigestKind::Interface, canon(&record).as_bytes());
-    done.insert(name, d);
-    Ok(d)
+    Ok(by_name.into_iter().map(|(name, index)| InterfaceRecord {
+        module: name.to_owned(),
+        digest: done[index].expect("every module was visited"),
+    }).collect())
 }
 
 #[cfg(test)]
@@ -900,6 +908,36 @@ mod tests {
         assert_ne!(digests(&b)["main"], d0["main"]);
         // The digest is domain-separated from the source digest of the same bytes.
         assert_ne!(d0["util"], digest(DigestKind::Source, base[3].spec.as_slice()));
+    }
+
+    #[test]
+    fn interface_digests_handle_deep_dependency_chains() {
+        const COUNT: usize = 4096;
+        let mut chain = Vec::with_capacity(COUNT);
+        for i in 0..COUNT {
+            let mut module = input(&format!("m{i:04}"), "", &[]);
+            if i + 1 < COUNT {
+                module.uses.insert(format!("m{:04}", i + 1));
+            }
+            chain.push(module);
+        }
+        let records = interface_digests(EDITION, &chain).unwrap();
+        assert_eq!(records.len(), COUNT);
+        assert_eq!(records[COUNT - 1..], interface_digests(EDITION, &chain[COUNT - 1..]).unwrap());
+        assert_ne!(records[0].digest, records[COUNT - 1].digest);
+    }
+
+    #[test]
+    fn interface_cycle_reports_only_the_repeated_path_in_order() {
+        let modules = [
+            input("d", "", &["b"]),
+            input("c", "", &["c", "d"]),
+            input("b", "", &["c", "d"]),
+            input("a", "", &["b"]),
+        ];
+        let err = interface_digests(EDITION, &modules).unwrap_err();
+        assert_eq!(err.code, codes::INTERFACE_CYCLE);
+        assert_eq!(err.message, "spec files use each other in a cycle: b -> c -> d -> b");
     }
 
     #[test]

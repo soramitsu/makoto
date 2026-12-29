@@ -594,15 +594,17 @@ impl Ofuda {
                 "sdk": tool(&native.tools.sdk),
             });
         }
-        let uses = |u: &[ExampleUse]| {
-            u.iter()
-                .map(|u| json!({ "example": u.example, "goals": u.goals.iter().map(|g| g.as_str()).collect::<Vec<_>>() }))
-                .collect::<Vec<_>>()
+        // Move completed records into their parent. Embedding a Vec<Value> in
+        // json! would serialize the entire array again, copying every string.
+        let uses = |uses: &[ExampleUse]| -> Value {
+            uses.iter().map(|u| {
+                let mut entry = json!({ "example": u.example });
+                entry["goals"] = u.goals.iter().map(|g| g.as_str()).collect();
+                entry
+            }).collect()
         };
-        let mut sources = json!({
-            "tree": self.sources.tree.to_string(),
-            "files": self.sources.files.iter().map(SourceRecord::to_json).collect::<Vec<_>>(),
-        });
+        let mut sources = json!({ "tree": self.sources.tree.to_string() });
+        sources["files"] = self.sources.files.iter().map(SourceRecord::to_json).collect();
         if let Some(lock) = self.sources.mode.lock() {
             sources["lock"] = json!(lock);
         }
@@ -617,51 +619,54 @@ impl Ofuda {
             "stage": self.stage.as_str(),
             "package": { "name": self.package.name, "version": self.package.version, "kind": self.package.kind.as_str() },
             "entry_points": self.entry_points,
-            "toolchain": toolchain,
-            "sources": sources,
-            "interfaces": self.interfaces.iter()
-                .map(|i| json!({ "module": i.module, "digest": i.digest.to_string() }))
-                .collect::<Vec<_>>(),
-            "core": self.core.to_string(),
-            "definitions": self.definitions.to_string(),
-            "base": self.base.to_string(),
-            "capabilities": {
-                "granted": caps(&self.capabilities.granted),
-                "used": caps(&self.capabilities.used),
-                "reachable": caps(&self.capabilities.reachable),
-            },
-            "obligations": self.obligations.iter().map(|o| json!({
-                "id": o.id.as_str(),
-                "class": o.class.as_str(),
-                "span": o.span,
-                "goal": o.goal.to_string(),
-                "status": o.status.as_str(),
-                "evidence": o.evidence.map(|d| d.to_string()),
-                "axioms": o.axioms,
-                "depends_on": o.depends_on,
-            })).collect::<Vec<_>>(),
-            "summary": {
-                "total": self.summary.total,
-                "proved": self.summary.proved,
-                "assumed": self.summary.assumed,
-                "open": self.summary.open,
-            },
-            "assumptions": self.assumptions.iter().map(|a| json!({
-                "kind": a.kind.as_str(), "id": a.id, "span": a.span, "statement": a.statement,
-            })).collect::<Vec<_>>(),
-            "examples": self.examples.iter().map(|e| json!({
-                "function": e.function,
-                "positive": uses(&e.positive),
-                "negative": uses(&e.negative),
-                "exempt": e.exempt.map(|x| x.as_str()),
-            })).collect::<Vec<_>>(),
-            "environment": self.environment.iter().map(|e| e.as_str()).collect::<Vec<_>>(),
-            "codegen": codegen,
-            "artifact": { "name": self.artifact.name, "size": self.artifact.size, "digest": self.artifact.digest.to_string() },
-            "package_policy": {
-                "digest": self.package_policy.digest.to_string(),
-                "verdict": self.package_policy.verdict.as_str(),
-            },
+        });
+        value["toolchain"] = toolchain;
+        value["sources"] = sources;
+        value["interfaces"] = self.interfaces.iter()
+            .map(|i| json!({ "module": i.module, "digest": i.digest.to_string() }))
+            .collect();
+        value["core"] = self.core.to_string().into();
+        value["definitions"] = self.definitions.to_string().into();
+        value["base"] = self.base.to_string().into();
+        value["capabilities"] = json!({
+            "granted": caps(&self.capabilities.granted),
+            "used": caps(&self.capabilities.used),
+            "reachable": caps(&self.capabilities.reachable),
+        });
+        value["obligations"] = self.obligations.iter().map(|o| json!({
+            "id": o.id.as_str(),
+            "class": o.class.as_str(),
+            "span": o.span,
+            "goal": o.goal.to_string(),
+            "status": o.status.as_str(),
+            "evidence": o.evidence.map(|d| d.to_string()),
+            "axioms": o.axioms,
+            "depends_on": o.depends_on,
+        })).collect();
+        value["summary"] = json!({
+            "total": self.summary.total,
+            "proved": self.summary.proved,
+            "assumed": self.summary.assumed,
+            "open": self.summary.open,
+        });
+        value["assumptions"] = self.assumptions.iter().map(|a| json!({
+            "kind": a.kind.as_str(), "id": a.id, "span": a.span, "statement": a.statement,
+        })).collect();
+        value["examples"] = self.examples.iter().map(|e| {
+            let mut example = json!({ "function": e.function });
+            example["positive"] = uses(&e.positive);
+            example["negative"] = uses(&e.negative);
+            example["exempt"] = e.exempt.map(|x| x.as_str()).into();
+            example
+        }).collect();
+        value["environment"] = self.environment.iter().map(|e| e.as_str()).collect();
+        value["codegen"] = codegen;
+        value["artifact"] = json!({
+            "name": self.artifact.name, "size": self.artifact.size, "digest": self.artifact.digest.to_string(),
+        });
+        value["package_policy"] = json!({
+            "digest": self.package_policy.digest.to_string(),
+            "verdict": self.package_policy.verdict.as_str(),
         });
         if let Some(s) = &self.services {
             value["intrinsics"] = s.intrinsics.iter()
@@ -673,10 +678,10 @@ impl Ofuda {
                     "workers": r.workers,
                     "task_stack_kib": r.task_stack_kib,
                     "max_handles": r.max_handles,
-                    "components": r.components.iter()
-                        .map(|c| json!({ "id": c.id, "digest": c.digest.to_string() }))
-                        .collect::<Vec<_>>(),
                 });
+                value["runtime"]["components"] = r.components.iter()
+                    .map(|c| json!({ "id": c.id, "digest": c.digest.to_string() }))
+                    .collect();
             }
         }
         value

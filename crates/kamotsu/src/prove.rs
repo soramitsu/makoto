@@ -591,11 +591,17 @@ pub fn attempt_all(
 
 /// Independently replay the verifier-selected objects, using only its regenerated goal identities.
 pub fn replay_all(base: &saniwa::Base, ids: &[String], selected: &[Option<Vec<u8>>], jobs: usize) -> Vec<Option<Outcome>> {
+    let objects: Vec<_> = selected.iter().map(Option::as_deref).collect();
+    replay_selected(base, ids, &objects, jobs)
+}
+
+/// The verifier can borrow the same bundle object for multiple goal slots.
+pub(crate) fn replay_selected(base: &saniwa::Base, ids: &[String], selected: &[Option<&[u8]>], jobs: usize) -> Vec<Option<Outcome>> {
     if ids.len() != selected.len() {
         return vec![Some(missing_verdict()); ids.len()];
     }
     groups(ids.len(), jobs, |i| selected[i].is_some(), |indices| {
-        let requests: Vec<_> = indices.iter().map(|&i| (ids[i].as_str(), selected[i].as_deref().unwrap_or_default())).collect();
+        let requests: Vec<_> = indices.iter().map(|&i| (ids[i].as_str(), selected[i].unwrap_or_default())).collect();
         let verdicts = saniwa::check_many(base, &requests);
         requests.into_iter().zip(verdicts).map(|((_, bytes), verdict)| outcome(bytes.to_vec(), false, verdict)).collect()
     })

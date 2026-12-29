@@ -80,7 +80,8 @@ kamotsu/base/                   Saniwa replay bases (removed after each command)
 kamotsu/evidence/               default Lean evidence cache
 kamotsu/build-history-v1.json   latest attempt and successful per-operation baselines
 kamotsu/staging/                release staging (removed after each command)
-kamotsu/checked/, kamotsu/native/, kamotsu/verify-<pid>/   scratch of build, test --native, verify
+kamotsu/checked/, kamotsu/native/   scratch of build and test --native
+kamotsu/verify/run-<pid>-<id>/  scratch for one native verifier rebuild
 ```
 
 The default native witness store is `$XDG_CACHE_HOME/kamotsu/witnesses/v2`, falling
@@ -88,7 +89,10 @@ back to `$HOME/.cache/kamotsu/witnesses/v2`. `KAMOTSU_EVIDENCE_CACHE=<dir>` sets
 cache root for either proof profile. `off` disables reuse. The native store keys each
 witness by toolchain build, proof profile, producer version, rules, prelude, canonical
 statement and its transitive definitions. Each reader holds a per-key lock through
-replay. The producer rebinds a candidate to the current base, obligation ID and full
+replay and checks the type and size of the opened file. On Unix, readers and
+writers access entries relative to the locked directory descriptor without
+following symbolic links. New evidence files have owner-only permissions.
+The producer rebinds a candidate to the current base, obligation ID and full
 goal digest before the normal checker decides whether to accept it. Independent
 verification reads only the supplied evidence and checks its bindings unchanged.
 Writers publish accepted evidence atomically. After writes, Kamotsu reclaims the
@@ -145,8 +149,15 @@ proved”. A permissive policy alone does not trigger the warning. A
 refusal or source-only replay never emits this acceptance summary.
 See [the CLI regressions](tests/services_wording.rs).
 
-Human output: one line per step, `{component:>12}  {message}`, on standard error;
-diagnostics rendered by `makoto_base`. Results (`explain`, `audit`) on standard output.
+Human output prints one line per step, `{component:>12}  {message}`, on standard
+error. Results from `explain` and `audit` go to standard output.
+
+`makoto_base` limits each human diagnostic excerpt to 240 Unicode scalars around
+the start of the span. Ellipses mark omitted text. Control characters, including
+tabs in the source line, and bidirectional formatting marks appear as escapes.
+The location still gives the one-based scalar column in the original line.
+An offset inside a multibyte scalar points to its start. Machine-readable
+diagnostics retain the original text fields and full span coordinates.
 
 `--message-format json`: one Makoto canonical JSON object per line on standard output
 (`kamotsu run`: on standard error, since standard output is the program's). Every object has
@@ -224,6 +235,15 @@ open for reason `inconclusive` (and 1 as soon as one is open for another reason)
 
 ### Other decisions
 
+- **Verifier inputs.** The certificate, policy and presented artifact must resolve
+  to regular files. Before loading evidence, `verify` checks that the directory
+  contains exactly the selected objects. On Unix, enumeration, reads and writes
+  use the same open bundle directory for each operation. Individual files are
+  opened without following symbolic links and readers check the file type on
+  the opened descriptor. The verifier enforces the profile limit on each
+  object before and during the read (1 MiB for native proofs, 128 MiB for Lean).
+  The verifier compares the presented artifact in chunks of at most 256 KiB.
+  The rebuilt length bounds the read, plus one byte to detect trailing data.
 - **Library release.** The artifact is the exact canonical Core used for proof
   generation. The producer resolves the sources a second time and checks the inventory
   and bytes. The verifier regenerates them and checks all evidence independently.

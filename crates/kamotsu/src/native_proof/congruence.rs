@@ -191,38 +191,55 @@ enum Status {
 }
 
 fn propagate(nodes: &[Node], cs: &mut Classes, work: &mut usize, order_work: &mut usize) -> Status {
+    if *work < nodes.len() {
+        return Status::Limit;
+    }
+    // Each signature borrows a disjoint slice. Its representatives must stay
+    // fixed as later merges change the classes, until the next pass.
+    let (compounds, edges) = nodes.iter().fold((0, 0), |(count, edges), Node(h, kids)| {
+        (
+            count + usize::from(!matches!(h, Head::Atom(_))),
+            edges + kids.len(),
+        )
+    });
+    let mut child_ids = vec![0; edges];
+    let mut constants = vec![None; nodes.len()];
+    let mut shapes = vec![None; nodes.len()];
     loop {
         let Some(remaining) = work.checked_sub(nodes.len()) else {
             return Status::Limit;
         };
         *work = remaining;
         cs.changed = false;
-        let mut canonical = HashMap::new();
-        let mut constants = HashMap::new();
-        let mut shapes: HashMap<Id, Id> = HashMap::new();
+        let mut free = child_ids.as_mut_slice();
+        let mut canonical = HashMap::with_capacity(compounds);
+        constants.fill(None);
+        shapes.fill(None);
         let mut splitting = None;
         for (id, Node(h, kids)) in nodes.iter().enumerate() {
             let root = cs.root(id);
             if let Head::Atom(t) = h {
-                if rigid(t) {
-                    if constants.insert(root, t).is_some_and(|old| old != t) {
-                        return Status::Impossible;
-                    }
+                if rigid(t) && constants[root].replace(t).is_some_and(|old| old != t) {
+                    return Status::Impossible;
                 }
                 continue;
             }
-            let mut children: Vec<_> = kids.iter().map(|i| cs.root(*i)).collect();
+            let (children, rest) = free.split_at_mut(kids.len());
+            free = rest;
+            for (child, &kid) in children.iter_mut().zip(kids) {
+                *child = cs.root(kid);
+            }
             if matches!(
                 h,
                 Head::Binary(Op::Eq | Op::Ne | Op::Iff | Op::Add | Op::Mul | Op::And | Op::Or)
             ) {
                 children.sort_unstable();
             }
-            if let Some(other) = canonical.insert((h, children), id) {
+            if let Some(other) = canonical.insert((h, &*children), id) {
                 cs.merge(id, other);
             }
             if matches!(h, Head::Record(..) | Head::List(_) | Head::Update(_)) {
-                shapes.insert(root, id);
+                shapes[root] = Some(&nodes[id]);
             }
         }
         // Class maps above use stable representatives. Rebuild them after merges.
@@ -270,8 +287,8 @@ fn propagate(nodes: &[Node], cs: &mut Classes, work: &mut usize, order_work: &mu
                     if a == b {
                         cs.assign(id, eq);
                     }
-                    if let (Some(x), Some(y)) = (constants.get(&a), constants.get(&b)) {
-                        cs.assign(id, (*x == *y) == eq);
+                    if let (Some(x), Some(y)) = (constants[a], constants[b]) {
+                        cs.assign(id, (x == y) == eq);
                     }
                     if cs.truth(id) == Some(!eq) {
                         for (a, b) in [(a, b), (b, a)] {
@@ -290,9 +307,7 @@ fn propagate(nodes: &[Node], cs: &mut Classes, work: &mut usize, order_work: &mu
                     if a == b {
                         cs.assign(id, matches!(op, Op::Le | Op::Ge));
                     }
-                    if let (Some(Term::Int(x)), Some(Term::Int(y))) =
-                        (constants.get(&a), constants.get(&b))
-                    {
+                    if let (Some(Term::Int(x)), Some(Term::Int(y))) = (constants[a], constants[b]) {
                         cs.assign(
                             id,
                             match op {
@@ -328,8 +343,8 @@ fn propagate(nodes: &[Node], cs: &mut Classes, work: &mut usize, order_work: &mu
                     }
                 }
                 Head::Proj(f) => {
-                    if let Some(&r) = shapes.get(&rep(cs, 0)) {
-                        match &nodes[r] {
+                    if let Some(shape) = shapes[rep(cs, 0)] {
+                        match shape {
                             Node(Head::Record(_, fs), vs) => {
                                 if let Some(i) = fs.iter().position(|v| v == f) {
                                     cs.merge(id, vs[i]);
@@ -418,6 +433,47 @@ mod tests {
     use super::*;
     use ukehi::term::{and, app1, eq, imp, infix, int, not, Bv};
     use ukehi::{GoalBinder, Hyp};
+
+    #[test]
+    fn signatures_preserve_order_arity_and_the_pass_budget() {
+        let atom = |t| Node(Head::Atom(t), vec![]);
+        let nodes = [
+            atom(Term::True),
+            atom(Term::False),
+            atom(Term::BTrue),
+            atom(Term::BFalse),
+            atom(Term::Const("x")),
+            atom(Term::Const("y")),
+            Node(Head::Binary(Op::Add), vec![4, 5]),
+            Node(Head::Binary(Op::Add), vec![5, 4]),
+            Node(Head::Binary(Op::Sub), vec![4, 5]),
+            Node(Head::Binary(Op::Sub), vec![5, 4]),
+            Node(Head::App, vec![4, 6]),
+            Node(Head::App, vec![4, 7]),
+            Node(Head::App, vec![4, 7, 5]),
+        ];
+        let mut cs = Classes {
+            parent: (0..nodes.len()).collect(),
+            changed: false,
+        };
+        let mut work = 2 * nodes.len() - 1;
+        assert!(matches!(
+            propagate(&nodes, &mut cs, &mut work, &mut 0),
+            Status::Limit
+        ));
+        assert_eq!(work, nodes.len() - 1);
+        work += 1;
+        assert!(matches!(
+            propagate(&nodes, &mut cs, &mut work, &mut 0),
+            Status::Open(None)
+        ));
+        assert_eq!(work, 0);
+        assert_eq!(cs.root(6), cs.root(7));
+        assert_ne!(cs.root(8), cs.root(9));
+        assert_eq!(cs.root(10), cs.root(11));
+        assert_ne!(cs.root(10), cs.root(12));
+    }
+
     fn check(xs: Vec<Term>, c: Term) -> bool {
         establish(&Goal {
             binders: Vec::<GoalBinder>::new(),

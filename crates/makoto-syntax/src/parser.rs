@@ -63,6 +63,10 @@ pub(crate) fn parse(file: FileId, role: Option<FileRole>, src: &str) -> Parsed {
     for d in v {
         diags.push(d);
     }
+    // Without split type closers, the lexer's token buffer is already in parser order.
+    if p.splits.is_empty() {
+        return Parsed { file: ast, tokens: p.toks, comments: p.comments, diags };
+    }
     // The token list as consumed: every `>` split off a `>>`, `>=` or `>>=` goes back in
     // front of the remainder it was split from.
     let mut tokens = Vec::with_capacity(p.toks.len() + p.splits.len());

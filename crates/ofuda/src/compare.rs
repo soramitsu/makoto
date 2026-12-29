@@ -29,11 +29,11 @@
 //! runtime configuration and component digests are source fields: a changed `[runtime]` or a
 //! different runtime build is refused at step 4, before the artifact is rebuilt (ch. 09 §4).
 
-use crate::ofuda::Ofuda;
+use crate::ofuda::{ObligationRecord, Ofuda};
 use crate::{canon, codes};
 use makoto_base::{Diagnostic, Span};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A group of normative fields (see the module documentation).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -87,6 +87,53 @@ pub fn compare(regenerated: &Ofuda, presented: &Ofuda) -> Vec<Mismatch> {
 /// Compare the normative fields of the given parts only. The result lists mismatches part by
 /// part in the order of `parts`, each part in a fixed field order.
 pub fn compare_parts(regenerated: &Ofuda, presented: &Ofuda, parts: &[Part]) -> Vec<Mismatch> {
+    // Typed equality is sufficient to skip both JSON trees. On any difference
+    // let the detailed comparison decide which fields and orders are normative.
+    if parts.iter().all(|part| match part {
+        Part::Source => same_source(regenerated, presented),
+        Part::Replay => regenerated.summary == presented.summary && regenerated.obligations == presented.obligations,
+        Part::Native => regenerated.codegen == presented.codegen && regenerated.artifact == presented.artifact,
+        Part::Policy => regenerated.package_policy == presented.package_policy,
+    }) {
+        return Vec::new();
+    }
+
+    compare_json(regenerated, presented, parts)
+}
+
+// The verifier has yet to replay the obligations or rebuild the artifact at step 4.
+// Destructure exhaustively so that adding a field requires reviewing its role here.
+fn same_source(a: &Ofuda, b: &Ofuda) -> bool {
+    let Ofuda {
+        edition, stage, package, entry_points, toolchain, sources, interfaces, core,
+        definitions, base, capabilities, obligations, assumptions, examples, environment,
+        codegen, services, summary: _, artifact: _, package_policy: _,
+    } = a;
+    *edition == b.edition
+        && *stage == b.stage
+        && *package == b.package
+        && *entry_points == b.entry_points
+        && *toolchain == b.toolchain
+        && *sources == b.sources
+        && *interfaces == b.interfaces
+        && *core == b.core
+        && *definitions == b.definitions
+        && *base == b.base
+        && *capabilities == b.capabilities
+        && *services == b.services
+        && *assumptions == b.assumptions
+        && *examples == b.examples
+        && *environment == b.environment
+        && codegen.evidence_kind() == b.codegen.evidence_kind()
+        && codegen.native.as_ref().map(|n| &n.target) == b.codegen.native.as_ref().map(|n| &n.target)
+        && obligations.len() == b.obligations.len()
+        && obligations.iter().zip(&b.obligations).all(|(a, b)| {
+            let ObligationRecord { id, class, span, goal, status: _, evidence: _, axioms: _, depends_on: _ } = a;
+            *id == b.id && *class == b.class && *span == b.span && *goal == b.goal
+        })
+}
+
+fn compare_json(regenerated: &Ofuda, presented: &Ofuda, parts: &[Part]) -> Vec<Mismatch> {
     let r = regenerated.to_json();
     let p = presented.to_json();
     let mut out = Vec::new();
@@ -211,20 +258,26 @@ impl Cx<'_> {
 
     /// [0.2] A list of unique names in a normative order: missing, extra and reordered names.
     fn names(&mut self, field: &str, r: &Value, p: &Value) {
+        if r == p {
+            return;
+        }
         let text = |v: &Value| v.as_str().map(str::to_owned).unwrap_or_else(|| canon(v));
         let (ra, pa): (Vec<String>, Vec<String>) = (as_list(r).iter().map(text).collect(), as_list(p).iter().map(text).collect());
+        // Index membership only. The original lists determine diagnostic order.
+        let rk: BTreeSet<_> = ra.iter().collect();
+        let pk: BTreeSet<_> = pa.iter().collect();
         for (k, v) in ra.iter().zip(as_list(r)) {
-            if !pa.contains(k) {
+            if !pk.contains(k) {
                 self.push(codes::ENTRY_MISSING, format!("{field}[{k}]"), Some(v), None);
             }
         }
         for (k, v) in pa.iter().zip(as_list(p)) {
-            if !ra.contains(k) {
+            if !rk.contains(k) {
                 self.push(codes::ENTRY_EXTRA, format!("{field}[{k}]"), None, Some(v));
             }
         }
-        let common_r: Vec<&String> = ra.iter().filter(|k| pa.contains(k)).collect();
-        let common_p: Vec<&String> = pa.iter().filter(|k| ra.contains(k)).collect();
+        let common_r: Vec<&String> = ra.iter().filter(|k| pk.contains(k)).collect();
+        let common_p: Vec<&String> = pa.iter().filter(|k| rk.contains(k)).collect();
         if common_r != common_p {
             let show = |v: &[&String]| Value::Array(v.iter().map(|s| Value::String((*s).clone())).collect());
             self.push(codes::ORDER_DIFFERS, field.to_string(), Some(&show(&common_r)), Some(&show(&common_p)));
@@ -287,6 +340,93 @@ mod tests {
         assert!(compare(&o, &o.clone()).is_empty());
         let o = crate::testutil::sample_ofuda_02();
         assert!(compare(&o, &o.clone()).is_empty());
+    }
+
+    #[test]
+    fn separate_verification_steps_match_the_json_comparison() {
+        let o = crate::testutil::sample_ofuda_02();
+        let check = |p: &Ofuda| {
+            let all = compare_json(&o, p, &Part::ALL);
+            assert_eq!(compare(&o, p), all);
+            for part in Part::ALL {
+                let expected: Vec<_> = all.iter().filter(|m| m.part == part).cloned().collect();
+                assert_eq!(compare_parts(&o, p, &[part]), expected);
+            }
+        };
+        let mut p = o.clone();
+        check(&p);
+        p.obligations[0].evidence = Some(d(4242));
+        p.obligations.swap(0, 1);
+        p.codegen.native.as_mut().unwrap().target = "another-target".into();
+        check(&p);
+        p.obligations[0].status = Status::Assumed;
+        p.obligations[1].axioms.clear();
+        p.codegen.native = None;
+        p.package_policy.verdict = crate::ofuda::PolicyOutcome::Fail;
+        check(&p);
+        let mut p = o.clone();
+        p.summary.proved -= 1;
+        p.artifact.size += 1;
+        check(&p);
+    }
+
+    #[test]
+    fn source_equality_before_replay_checks_each_goal_in_order() {
+        let o = crate::testutil::sample_ofuda_02();
+        let mut source = o.clone();
+        for goal in &mut source.obligations {
+            goal.status = Status::Open;
+            goal.evidence = None;
+            goal.axioms.clear();
+            goal.depends_on.clear();
+        }
+        source.summary = crate::ofuda::Summary::of(&source.obligations);
+        source.codegen.native.as_mut().unwrap().generated_c = d(999);
+        source.codegen.reproducible = false;
+        source.artifact.size = 0;
+        source.package_policy.verdict = crate::ofuda::PolicyOutcome::Fail;
+        assert!(same_source(&source, &o));
+        assert!(compare_json(&source, &o, &[Part::Source]).is_empty());
+
+        let changed = |edit: fn(&mut Ofuda)| {
+            let mut p = o.clone();
+            edit(&mut p);
+            let expected = compare_json(&source, &p, &[Part::Source]);
+            assert!(!expected.is_empty());
+            assert_eq!(compare_parts(&source, &p, &[Part::Source]), expected);
+        };
+        changed(|p| { p.obligations.pop(); });
+        changed(|p| p.obligations.swap(0, 1));
+        changed(|p| p.obligations[0].id = crate::ObligationId::parse("main::main#s9.overflow.1").unwrap());
+        changed(|p| p.obligations[0].class = p.obligations[1].class);
+        changed(|p| p.obligations[0].span.push('1'));
+        changed(|p| p.obligations[0].goal = d(999));
+        changed(|p| p.codegen.native.as_mut().unwrap().target.push('1'));
+        changed(|p| p.codegen.native = None);
+
+        // A stricter equality test may defer to the JSON comparator for unordered keys.
+        let mut reordered = o.clone();
+        reordered.sources.files.reverse();
+        assert!(!same_source(&source, &reordered));
+        assert!(compare_parts(&source, &reordered, &[Part::Source]).is_empty());
+    }
+
+    #[test]
+    fn partial_name_diagnostics_preserve_list_order() {
+        let mut o = crate::testutil::sample_ofuda_02();
+        let mut p = o.clone();
+        o.services.as_mut().unwrap().partial = ["z", "one", "a", "two"].map(String::from).into();
+        p.services.as_mut().unwrap().partial = ["two", "y", "b", "one"].map(String::from).into();
+        let m = compare_parts(&o, &p, &[Part::Source]);
+        assert_eq!(fields(&m), vec![
+            (codes::ENTRY_MISSING, "partial[z]".into()),
+            (codes::ENTRY_MISSING, "partial[a]".into()),
+            (codes::ENTRY_EXTRA, "partial[y]".into()),
+            (codes::ENTRY_EXTRA, "partial[b]".into()),
+            (codes::ORDER_DIFFERS, "partial".into()),
+        ]);
+        assert_eq!(m[4].regenerated.as_deref(), Some(r#"["one","two"]"#));
+        assert_eq!(m[4].presented.as_deref(), Some(r#"["two","one"]"#));
     }
 
     /// ch. 09 §4: each tampering with a 0.2 field is a source mismatch (verify step 4).

@@ -231,11 +231,11 @@ impl ReplayBase {
     pub(crate) fn replay(
         &self,
         g: &Generated,
-        objects: &[Option<Vec<u8>>],
+        objects: &[Option<&[u8]>],
         jobs: usize,
     ) -> Vec<Option<Outcome>> {
         match self {
-            Self::Lean(b) => prove::replay_all(b, &g.goal_ids(), objects, jobs),
+            Self::Lean(b) => prove::replay_selected(b, &g.goal_ids(), objects, jobs),
             Self::Linear(d, definitions) => {
                 prove::parallel(g.obligations.len(), jobs, &|i| objects[i].is_some(), &|i| {
                     native_proof::replay_evidence(
@@ -243,7 +243,7 @@ impl ReplayBase {
                         g,
                         *d,
                         i,
-                        objects[i].as_deref().unwrap_or_default(),
+                        objects[i].unwrap_or_default(),
                     )
                 })
             }

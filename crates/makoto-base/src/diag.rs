@@ -3,6 +3,8 @@
 
 use crate::span::{SourceMap, Span};
 use serde_json::{json, Value};
+use std::borrow::Cow;
+use std::fmt::Write;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Severity {
@@ -75,15 +77,20 @@ impl Diagnostic {
     ///    = note: ...
     /// ```
     pub fn render(&self, sm: &SourceMap) -> String {
-        let mut out = format!("{}[{}]: {}\n", self.severity.as_str(), self.code, self.message);
-        render_location(&mut out, sm, self.span, None);
+        let mut out = String::new();
+        self.render_into(&mut out, sm);
+        out
+    }
+
+    fn render_into(&self, out: &mut String, sm: &SourceMap) {
+        writeln!(out, "{}[{}]: {}", self.severity.as_str(), visible(&self.code, false), visible(&self.message, true)).unwrap();
+        render_location(out, sm, self.span, None);
         for (span, text) in &self.labels {
-            render_location(&mut out, sm, *span, Some(text));
+            render_location(out, sm, *span, Some(text));
         }
         for note in &self.notes {
-            out.push_str(&format!("   = note: {note}\n"));
+            writeln!(out, "   = note: {}", visible(note, true)).unwrap();
         }
-        out
     }
 
     /// Machine-readable rendering (`--message-format json`), one object per diagnostic.
@@ -99,46 +106,82 @@ impl Diagnostic {
                 None => Value::Null,
             }
         };
-        json!({
+        let mut value = json!({
             "severity": self.severity.as_str(),
             "code": self.code,
             "message": self.message,
-            "location": loc(self.span),
-            "labels": self.labels.iter()
-                .map(|(s, t)| json!({ "location": loc(*s), "text": t }))
-                .collect::<Vec<_>>(),
-            "notes": self.notes,
-        })
+        });
+        value["location"] = loc(self.span);
+        value["labels"] = self.labels.iter().map(|(s, t)| {
+            let mut label = json!({});
+            label["location"] = loc(*s);
+            label["text"] = t.as_str().into();
+            label
+        }).collect();
+        value["notes"] = json!(self.notes);
+        value
     }
 }
 
-fn render_location(out: &mut String, sm: &SourceMap, span: Span, label: Option<&String>) {
+// Render controls visibly in terminal diagnostics, leaving stored text and
+// machine-readable fields untouched. Notes and messages can span lines.
+fn visible(text: &str, multiline: bool) -> Cow<'_, str> {
+    let mut out = String::new();
+    let mut start = 0;
+    for (i, ch) in text.char_indices() {
+        if multiline && matches!(ch, '\n' | '\t') {
+            continue;
+        }
+        if ch.is_control() || matches!(ch, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}') {
+            out.push_str(&text[start..i]);
+            out.extend(ch.escape_default());
+            start = i + ch.len_utf8();
+        }
+    }
+    if start == 0 {
+        return Cow::Borrowed(text);
+    }
+    out.push_str(&text[start..]);
+    Cow::Owned(out)
+}
+
+fn render_location(out: &mut String, sm: &SourceMap, span: Span, label: Option<&str>) {
     let Some(file) = sm.file(span.file) else {
         if let Some(l) = label {
-            out.push_str(&format!("   = {l}\n"));
+            writeln!(out, "   = {}", visible(l, false)).unwrap();
         }
         return;
     };
     let lc = file.line_col(span.lo);
-    out.push_str(&format!("  --> {}:{}:{}\n", file.path, lc.line, lc.col));
+    writeln!(out, "  --> {}:{}:{}", visible(&file.path, false), lc.line, lc.col).unwrap();
     let text = file.line_text(lc.line);
-    let gutter = lc.line.to_string();
-    let pad = " ".repeat(gutter.len());
-    out.push_str(&format!(" {pad} |\n {gutter} | {text}\n"));
-    let end_col = {
-        let end = file.line_col(span.hi);
-        if end.line == lc.line && end.col > lc.col {
-            end.col
-        } else {
-            lc.col + 1
-        }
+    // Bound the excerpt, including the indent and underline, even when a
+    // generated file contains a whole program on one line.
+    const WIDTH: usize = 240;
+    let at = text.floor_char_boundary((span.lo as usize).saturating_sub(file.line_start(lc.line)));
+    let begin = if text.len() > WIDTH && text.chars().nth(WIDTH).is_some() {
+        text[..at].char_indices().rev().nth(WIDTH / 3 - 1).map_or(0, |(i, _)| i)
+    } else {
+        0
     };
-    let carets = "^".repeat((end_col - lc.col).max(1) as usize);
-    let indent = " ".repeat(lc.col as usize - 1);
-    match label {
-        Some(l) => out.push_str(&format!(" {pad} | {indent}{carets} {l}\n")),
-        None => out.push_str(&format!(" {pad} | {indent}{carets}\n")),
+    let end = text[begin..].char_indices().nth(WIDTH).map_or(text.len(), |(i, _)| begin + i);
+    let hi = text.floor_char_boundary((span.hi as usize).saturating_sub(file.line_start(lc.line)));
+    let stop = if file.line_col(span.hi).line == lc.line { hi.clamp(at, end) } else { at };
+    let left = visible(&text[begin..at], false);
+    let marked = visible(&text[at..stop], false);
+    let right = visible(&text[stop..end], false);
+    let prefix = if begin > 0 { "…" } else { "" };
+    let suffix = if end < text.len() { "…" } else { "" };
+    let gutter = lc.line.to_string();
+    let pad = gutter.len();
+    let indent = usize::from(begin > 0) + left.chars().count();
+    let width = marked.chars().count().max(1);
+    writeln!(out, " {:pad$} |\n {gutter} | {prefix}{left}{marked}{right}{suffix}", "").unwrap();
+    write!(out, " {:pad$} | {:indent$}{:^<width$}", "", "", "").unwrap();
+    if let Some(l) = label {
+        write!(out, " {}", visible(l, false)).unwrap();
     }
+    out.push('\n');
 }
 
 /// An accumulating sink of diagnostics.
@@ -185,13 +228,70 @@ impl Diagnostics {
     }
 
     pub fn render(&self, sm: &SourceMap) -> String {
-        self.items.iter().map(|d| d.render(sm)).collect::<Vec<_>>().join("\n")
+        let mut out = String::new();
+        for (i, diagnostic) in self.items.iter().enumerate() {
+            if i > 0 {
+                out.push('\n');
+            }
+            diagnostic.render_into(&mut out, sm);
+        }
+        out
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_excerpt_preserves_unicode_positions_and_caret() {
+        let mut sm = SourceMap::new();
+        let text = format!("first\n{}target{}", "東京".repeat(5000), "🗻".repeat(10_000));
+        let offset = text.find("target").unwrap() as u32;
+        let id = sm.add("long.mkt", text);
+        let d = Diagnostic::error("E0001", Span::new(id, offset, offset + 6), "problem");
+        let rendered = d.render(&sm);
+        assert!(rendered.contains("long.mkt:2:10001\n"));
+        assert!(rendered.contains(" | …東京"));
+        assert!(rendered.contains("🗻…\n"));
+        assert!(rendered.len() < 1500);
+        let source = rendered.lines().nth(3).unwrap();
+        let marker = rendered.lines().nth(4).unwrap();
+        assert_eq!(source.split_once("target").unwrap().0.chars().count(), marker.find('^').unwrap());
+        assert!(marker.ends_with("^^^^^^"));
+        assert_eq!(d.to_json(&sm)["location"]["end_column"], 10007);
+        let wide = Diagnostic::error("E0001", Span::new(id, 6, u32::MAX), "wide");
+        assert!(wide.render(&sm).len() < 1500);
+    }
+
+    #[test]
+    fn terminal_controls_are_visible_and_machine_fields_are_original() {
+        let mut sm = SourceMap::new();
+        let id = sm.add("file\r.mkt", "a\u{1b}β\u{202e}");
+        let d = Diagnostic::error("E0001", Span::new(id, 3, 4), "message\u{9b}")
+            .with_label(Span::DUMMY, "label\u{1b}")
+            .with_note("note\u{2066}");
+        let r = d.render(&sm);
+        assert!(!r.chars().any(|c| (c.is_control() && c != '\n') || matches!(c, '\u{202e}' | '\u{2066}')));
+        assert!(r.contains(r"file\r.mkt:1:3"));
+        assert!(r.contains(r"a\u{1b}β\u{202e}"));
+        assert!(r.contains("   |        ^\n"));
+        let j = d.to_json(&sm);
+        assert_eq!(j["message"], "message\u{9b}");
+        assert_eq!(j["location"]["file"], "file\r.mkt");
+        assert_eq!(j["labels"][0]["text"], "label\u{1b}");
+        assert_eq!(j["notes"][0], "note\u{2066}");
+    }
+
+    #[test]
+    fn joined_diagnostics_keep_the_original_separators() {
+        let sm = SourceMap::new();
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(diagnostics.render(&sm), "");
+        diagnostics.error("E1", Span::DUMMY, "one");
+        diagnostics.error("E2", Span::DUMMY, "two");
+        assert_eq!(diagnostics.render(&sm), "error[E1]: one\n\nerror[E2]: two\n");
+    }
 
     #[test]
     fn renders_with_caret() {

@@ -317,6 +317,8 @@ project owner.
   WebAssembly and a fixed import table. The lock pins Wasmi and its decoder.
   Kamotsu uses the safe descriptor-relative filesystem APIs from `rustix` to
   open package inputs and publish generated files under the chosen package.
+  On Unix, Ofuda uses the same APIs to list, read and write evidence through
+  the opened bundle directory without following links to individual objects.
 
 - **D-69. A local replacement is total or refused.** Within one root a package name
   selects one node, so `--replace NAME=DIR` substitutes that node on every declaration or

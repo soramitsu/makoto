@@ -37888,7 +37888,15 @@ All 26 recursive declarations and all 2,747 obligations at the earlier signed No
 
 ## Acceptance fixtures
 
-Cross-checkout witness reuse is exercised by `cargo test --locked --offline -p kamotsu --test shared_witnesses` on arm64 macOS. A warm native release of `transfer` replayed all 28 obligations with zero searches and reproduced the cold release bytes. [Two-checkout measurements](design/kamotsu-package-management.md#transfer-release-in-two-checkouts)
+Cross-checkout witness reuse is exercised by `cargo test --release --locked --offline -p kamotsu --test shared_witnesses -- --include-ignored` on arm64 macOS. A warm native release of `transfer` replayed all 28 obligations with zero searches and reproduced the cold release bytes. [Two-checkout measurements](design/kamotsu-package-management.md#transfer-release-in-two-checkouts)
+
+The congruence storage change preserved every ordered obligation record for
+the seven fixtures below and the [pinned Norito export](#reproduce). All 317
+fixture goals and 2,804 library goals replayed with no open obligations or
+unadmitted definitions. To repeat the comparison, run the coverage commands
+with each frozen compiler and compare `jq -cS '.obligations'` on each pair
+of reports. Run `cargo test --release --locked --offline -p kamotsu --lib -- native_proof::congruence witness_cache::`
+for the work budget, term signatures and per-key lease checks.
 
 | Package | Obligations | Deliberate mutation |
 | --- | ---: | --- |

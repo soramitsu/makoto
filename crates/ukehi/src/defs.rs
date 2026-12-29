@@ -50,19 +50,45 @@ fn type_deps(p: &Program, t: &Ty, out: &mut BTreeSet<usize>, span: Span) -> R<()
 
 /// The dependency-ready order with the smallest table index first (A1 §1).
 fn ready_order(n: usize, deps: &[BTreeSet<usize>], what: &str) -> R<Vec<usize>> {
-    let mut done = vec![false; n];
-    let mut order = Vec::new();
-    while order.len() < n {
-        let next = (0..n).find(|&i| !done[i] && deps[i].iter().all(|d| *d == i || done[*d]));
-        match next {
-            Some(i) => {
-                done[i] = true;
-                order.push(i);
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+
+    if deps.len() == n && deps.iter().all(BTreeSet::is_empty) {
+        return Ok((0..n).collect());
+    }
+    let mut users = vec![Vec::new(); n];
+    let mut pending = vec![0usize; n];
+    let mut ready = BinaryHeap::new();
+    for (i, row) in deps.iter().take(n).enumerate() {
+        for &d in row {
+            // Carrier recursion is checked separately. spec_order rejects
+            // self edges before calling us.
+            if d == i {
+                continue;
             }
-            None => {
-                return Err(Diagnostic::error(U_DEFS_ORDER, Span::DUMMY, format!("the {what} have no dependency-ready order (a cycle)")))
+            let Some(dependents) = users.get_mut(d) else {
+                return Err(Diagnostic::error(U_DEFS_ORDER, Span::DUMMY, format!("the {what} reference a missing declaration")));
+            };
+            dependents.push(i);
+            pending[i] += 1;
+        }
+        if pending[i] == 0 {
+            ready.push(Reverse(i));
+        }
+    }
+    // A newly ready declaration can precede every one already waiting.
+    let mut order = Vec::with_capacity(n);
+    while let Some(Reverse(i)) = ready.pop() {
+        order.push(i);
+        for &user in &users[i] {
+            pending[user] -= 1;
+            if pending[user] == 0 {
+                ready.push(Reverse(user));
             }
         }
+    }
+    if order.len() != n {
+        return Err(Diagnostic::error(U_DEFS_ORDER, Span::DUMMY, format!("the {what} have no dependency-ready order (a cycle)")));
     }
     Ok(order)
 }
@@ -417,6 +443,31 @@ fn spec_fn_block(p: &Program, sf: &SpecFn) -> R<String> {
 mod tests {
     use crate::{emit_with_jobs, enumerate_with, Rules};
     use makoto_front::{check_linked_package_as, LanguageProfile, Options};
+
+    #[test]
+    fn ready_order_reconsiders_lower_indices_and_ignores_carrier_self_edges() {
+        use std::collections::BTreeSet;
+        let deps = [
+            BTreeSet::from([0, 1, 2]),
+            BTreeSet::from([2]),
+            BTreeSet::from([2]),
+            BTreeSet::new(),
+        ];
+        assert_eq!(super::ready_order(4, &deps, "types").unwrap(), [2, 1, 0, 3]);
+        assert_eq!(super::ready_order(0, &[], "types").unwrap(), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn ready_order_rejects_cycles_and_missing_declarations() {
+        use std::collections::BTreeSet;
+        let deps = [BTreeSet::new(), BTreeSet::from([0, 2]), BTreeSet::from([1])];
+        let error = super::ready_order(3, &deps, "types").unwrap_err();
+        assert_eq!(error.code, super::U_DEFS_ORDER);
+        assert_eq!(error.span, makoto_base::Span::DUMMY);
+        assert_eq!(error.message, "the types have no dependency-ready order (a cycle)");
+        let missing = [BTreeSet::from([usize::MAX])];
+        assert_eq!(super::ready_order(1, &missing, "types").unwrap_err().code, super::U_DEFS_ORDER);
+    }
 
     #[test]
     fn spec_dependencies_order_predicates_hidden_in_nested_payloads() {

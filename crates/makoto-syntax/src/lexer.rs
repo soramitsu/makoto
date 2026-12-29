@@ -100,91 +100,60 @@ impl Kw {
 }
 
 macro_rules! puncts {
-    ($($name:ident = $text:literal,)*) => {
+    ($($first:literal => [$($name:ident = $text:literal),+],)+) => {
         /// Punctuation tokens (ch. 01 §1), plus the `as%` cast token.
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-        pub enum Punct { $($name,)* }
+        pub enum Punct { $($($name,)+)+ AsWrap }
 
         impl Punct {
             pub fn as_str(self) -> &'static str {
-                match self { $(Punct::$name => $text,)* }
+                match self { $($(Self::$name => $text,)+)+ Self::AsWrap => "as%" }
             }
+
+            fn prefix(rest: &str) -> Option<Self> {
+                match *rest.as_bytes().first()? {
+                    $($first => {
+                        $(if rest.starts_with($text) { return Some(Self::$name); })+
+                        None
+                    })+
+                    _ => None,
+                }
+            }
+
+            #[cfg(test)]
+            const SYMBOLS: &'static [Self] = &[$($(Self::$name,)+)+];
         }
     };
 }
 
+// Longest match within each leading byte. The word lexer handles `as%`.
 puncts! {
-    Iff = "<==>",
-    Implies = "==>", ShlAssign = "<<=", ShrAssign = ">>=", ShlWrap = "<<%",
-    PlusWrap = "+%", MinusWrap = "-%", StarWrap = "*%", Shl = "<<", Shr = ">>",
-    AndAnd = "&&", OrOr = "||", EqEq = "==", Ne = "!=", Le = "<=", Ge = ">=",
-    PlusAssign = "+=", MinusAssign = "-=", StarAssign = "*=", SlashAssign = "/=",
-    PercentAssign = "%=", AndAssign = "&=", OrAssign = "|=", CaretAssign = "^=",
-    Arrow = "->", FatArrow = "=>", DotDotEq = "..=", DotDot = "..", ColonColon = "::",
-    Plus = "+", Minus = "-", Star = "*", Slash = "/", Percent = "%", And = "&", Or = "|",
-    Caret = "^", Bang = "!", Lt = "<", Gt = ">", Eq = "=", Dot = ".", Comma = ",",
-    Semi = ";", Colon = ":", LParen = "(", RParen = ")", LBracket = "[", RBracket = "]",
-    LBrace = "{", RBrace = "}", Hash = "#", Question = "?", At = "@",
-    AsWrap = "as%",
+    b'<' => [Iff = "<==>", ShlAssign = "<<=", ShlWrap = "<<%", Shl = "<<", Le = "<=", Lt = "<"],
+    b'>' => [ShrAssign = ">>=", Shr = ">>", Ge = ">=", Gt = ">"],
+    b'=' => [Implies = "==>", EqEq = "==", FatArrow = "=>", Eq = "="],
+    b'+' => [PlusWrap = "+%", PlusAssign = "+=", Plus = "+"],
+    b'-' => [MinusWrap = "-%", MinusAssign = "-=", Arrow = "->", Minus = "-"],
+    b'*' => [StarWrap = "*%", StarAssign = "*=", Star = "*"],
+    b'/' => [SlashAssign = "/=", Slash = "/"],
+    b'%' => [PercentAssign = "%=", Percent = "%"],
+    b'&' => [AndAnd = "&&", AndAssign = "&=", And = "&"],
+    b'|' => [OrOr = "||", OrAssign = "|=", Or = "|"],
+    b'^' => [CaretAssign = "^=", Caret = "^"],
+    b'!' => [Ne = "!=", Bang = "!"],
+    b'.' => [DotDotEq = "..=", DotDot = "..", Dot = "."],
+    b':' => [ColonColon = "::", Colon = ":"],
+    b',' => [Comma = ","],
+    b';' => [Semi = ";"],
+    b'(' => [LParen = "("],
+    b')' => [RParen = ")"],
+    b'[' => [LBracket = "["],
+    b']' => [RBracket = "]"],
+    b'{' => [LBrace = "{"],
+    b'}' => [RBrace = "}"],
+    b'#' => [Hash = "#"],
+    b'?' => [Question = "?"],
+    b'@' => [At = "@"],
 }
-
-/// Punctuation by longest match: every token is listed before its proper prefixes.
-const PUNCT_TABLE: &[Punct] = &[
-    Punct::Iff,
-    Punct::Implies,
-    Punct::ShlAssign,
-    Punct::ShrAssign,
-    Punct::ShlWrap,
-    Punct::PlusWrap,
-    Punct::MinusWrap,
-    Punct::StarWrap,
-    Punct::Shl,
-    Punct::Shr,
-    Punct::AndAnd,
-    Punct::OrOr,
-    Punct::EqEq,
-    Punct::Ne,
-    Punct::Le,
-    Punct::Ge,
-    Punct::PlusAssign,
-    Punct::MinusAssign,
-    Punct::StarAssign,
-    Punct::SlashAssign,
-    Punct::PercentAssign,
-    Punct::AndAssign,
-    Punct::OrAssign,
-    Punct::CaretAssign,
-    Punct::Arrow,
-    Punct::FatArrow,
-    Punct::DotDotEq,
-    Punct::DotDot,
-    Punct::ColonColon,
-    Punct::Plus,
-    Punct::Minus,
-    Punct::Star,
-    Punct::Slash,
-    Punct::Percent,
-    Punct::And,
-    Punct::Or,
-    Punct::Caret,
-    Punct::Bang,
-    Punct::Lt,
-    Punct::Gt,
-    Punct::Eq,
-    Punct::Dot,
-    Punct::Comma,
-    Punct::Semi,
-    Punct::Colon,
-    Punct::LParen,
-    Punct::RParen,
-    Punct::LBracket,
-    Punct::RBracket,
-    Punct::LBrace,
-    Punct::RBrace,
-    Punct::Hash,
-    Punct::Question,
-    Punct::At,
-];
 
 /// A comment. Its text is `&src[lo..hi]`; a line comment's span excludes the line ending.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -577,9 +546,9 @@ impl<'s> Lexer<'s> {
     fn punct(&mut self) {
         let start = self.pos;
         let rest = &self.src[start..];
-        if let Some(p) = PUNCT_TABLE.iter().find(|p| rest.starts_with(p.as_str())) {
+        if let Some(p) = Punct::prefix(rest) {
             self.pos += p.as_str().len();
-            self.push(TokenKind::Punct(*p), start, self.pos);
+            self.push(TokenKind::Punct(p), start, self.pos);
             return;
         }
         let ch = rest.chars().next().expect("in bounds");
@@ -775,6 +744,22 @@ mod tests {
         assert_eq!(lex(FileId(0), "1isize").diags.iter().next().unwrap().message, "not supported in 0.2: `isize`");
         assert_eq!(codes("1.5"), vec!["E0217"]);
         assert_eq!(codes("2f64"), vec!["E0217"]);
+    }
+
+    #[test]
+    fn punctuation_dispatch_matches_longest_spelling() {
+        assert_eq!(Punct::prefix(""), None);
+        assert_eq!(Punct::prefix("$"), None);
+        for &first in Punct::SYMBOLS {
+            assert_eq!(Punct::prefix(first.as_str()), Some(first));
+            for &second in Punct::SYMBOLS {
+                let text = format!("{}{}", first.as_str(), second.as_str());
+                let longest = Punct::SYMBOLS.iter().copied()
+                    .filter(|p| text.starts_with(p.as_str()))
+                    .max_by_key(|p| p.as_str().len());
+                assert_eq!(Punct::prefix(&text), longest, "{text}");
+            }
+        }
     }
 
     #[test]
