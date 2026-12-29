@@ -1,4 +1,4 @@
-import HostMixedReceiptLimits
+import HostMixedReceiptAgreement
 import Lean.Data.Json
 
 open Makoto.S1
@@ -143,13 +143,63 @@ private def checkLimits : IO Unit := do
       !(test [start,order,top,.bin .eq (v 2) (.bin .sub (v 0) (v 1)),halve 2] (goal 0)) do
     throw (IO.userError "changed midpoint operands or absent order premise")
 
+open Makoto.S1.Raw.Full.Goal Receipts.Agreement in
+private def checkAgreement : IO Unit := do
+  let run := fun hs goal => discharge ⟨none,.assertion,[],hs,goal⟩
+  let v := fun i => Term.var (.free i .MathInt)
+  let alias := Term.bin .eq (v 2) (v 0)
+  let call := fun f x => Term.app f (.cons x .nil)
+  let goal := fun f x => Term.bin .eq (call 3 (v 2)) (call f x)
+  let field := fun i => Term.bin .eq (.field 1 2 (v 2)) (.field 1 i (v 0))
+  let read := fun i => Term.bin .eq (.get .MathInt (v 2) (.int 1)) (.get .MathInt (v 0) (.int i))
+  let captures := Term.bin .eq (.var (.bound 1)) (v 0)
+  unless run [alias] (goal 3 (v 0)) && !(run [] (goal 3 (v 0))) &&
+      !(run [alias] (goal 4 (v 0))) && !(run [alias] (goal 3 (v 1))) &&
+      !(run [.not alias] (goal 3 (v 0))) && !(run [.bin .or alias (.prop true)] (goal 3 (v 0))) &&
+      run [alias] (field 2) && !(run [alias] (field 1)) &&
+      run [alias] (read 1) && !(run [alias] (read 0)) &&
+      !(run [captures] (.all 1 .MathInt captures)) &&
+      !(run [.bin .eq (call 3 (v 2)) (call 3 (v 0)),call 3 (v 0)] (call 3 (v 2))) do
+    throw (IO.userError "invalid alias, application, field, read or binder")
+  let a := Term.bin .lt (v 0) (.int 9)
+  let observed := Term.bin .eq (.test false a) Term.no
+  let b := Term.bin .eq (v 1) (.int 4)
+  let c := Term.bin .gt (v 1) (.int 0)
+  let split := Term.bin .or a b
+  unless run [observed] (.not a) && !(run [observed] a) &&
+      !(run [split] c) && run [split,observed] c &&
+      !(run [split,.bin .eq (.test false a) Term.yes] c) &&
+      !(run [.bin .imp b a] a) && run [b,.bin .imp b a] a do
+    throw (IO.userError "invalid branch, decision or implication")
+
+open Makoto.S1.Raw.Full.Goal Receipts.Agreement in
+private def checkSplice : IO Unit := do
+  let x := fun i => Term.var (.free i (.Slice .MathInt))
+  let cond := fun n => Term.bin .ge (.len (x 0)) (.int n)
+  let ok := cond 11
+  let block := Term.bin .imp ok (.bin .eq (x 1) (.splice (x 0) (.int 0) (.int 11) (x 2)))
+  let size := sized ok (x 2) 11
+  let keep := fun g => Term.bin .imp (.not g) (.bin .eq (x 1) (x 0))
+  let facts := [size,block,keep ok]
+  let test := fun hs i j ty =>
+    inspect ⟨none,.assertion,[],hs,.bin .eq (.get .MathInt (x 1) (.int i)) (.get ty (x 0) (.int j))⟩
+  unless test facts 11 11 .MathInt && test facts 12 12 .MathInt &&
+      !(test facts 10 10 .MathInt) && !(test facts 11 12 .MathInt) &&
+      !(test facts 11 11 .Bool) && !(test [block,keep ok] 11 11 .MathInt) &&
+      !(test [size,block] 11 11 .MathInt) && !(test [size,block,keep (cond 12)] 11 11 .MathInt) &&
+      !(test [sized ok (x 3) 11,block,keep ok] 11 11 .MathInt) &&
+      !(test [sized ok (x 2) 10,block,keep ok] 11 11 .MathInt) do
+    throw (IO.userError "changed suffix read, length, guard or branch")
+
 private def checkMutation (c : Cert) (g : Ukehi.Claim)
     (raw : Bytes) : IO Unit := do
   let changed := { c with weights := c.weights.map (·.map (fun _ => 0)) }
   let some altered := EvidenceWire.canonical changed | throw (IO.userError "changed wire")
   let some unhandled := EvidenceWire.canonical {c with translation := .expanded} |
     throw (IO.userError "changed selector")
-  if Receipts.Limits.extra unhandled g || Receipts.Limits.extra altered g ||
+  if Receipts.Agreement.extra unhandled g || Receipts.Agreement.extra altered g ||
+      Receipts.Agreement.extra raw (.example (.prop false)) ||
+      Receipts.Limits.extra unhandled g || Receipts.Limits.extra altered g ||
       Receipts.Limits.extra raw (.example (.prop false)) ||
       Receipts.Operands.extra unhandled g || Receipts.Operands.extra altered g ||
       Receipts.Operands.extra raw (.example (.prop false)) ||
@@ -174,6 +224,8 @@ def main (paths : List String) : IO Unit := do
   checkConjunct
   checkOperands
   checkLimits
+  checkAgreement
+  checkSplice
   let mut total := 0
   let mut passed := 0
   let mut checked := 0
@@ -199,7 +251,7 @@ def main (paths : List String) : IO Unit := do
       if possible then considered := considered + 1
       let some raw := rows[i]? | throw (IO.userError "missing evidence")
       let some (k,g) := ls[i]? | throw (IO.userError "missing statement")
-      if Receipts.Limits.run raw g then
+      if Receipts.Agreement.run raw g then
         unless possible do throw (IO.userError s!"unexpected selector {c.id}")
         unless k.id == c.id do throw (IO.userError "mismatched goal")
         checkMutation c g raw

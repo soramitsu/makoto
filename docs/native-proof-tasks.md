@@ -37791,8 +37791,8 @@ allows equal levels on calls and lock callbacks. Both check targets
 and effects. The [pricing rule](../formal/lean/audit/S1/HostTaskAllowance.lean)
 reserves enough for a new worker even if it starts at tick zero.
 
-The kernel replay checked 7,143 declarations and 1,769 named conclusions
-in 491 modules. Strict descent passed 251 edges in 14 Windows packages.
+The kernel replay checked 7,539 declarations and 1,863 named conclusions
+in 526 modules. Strict descent passed 251 edges in 14 Windows packages.
 It refused recursive `workspace` and two inserted cycles in Echo.
 The spawn check passed all 255 edges in all 15 packages and both
 same-task cycles. It rejected direct and indirect spawn cycles.
@@ -38072,16 +38072,16 @@ sh "$audit/windows_receipts.sh" --work /tmp/windows-receipt-audit \
   --reviewed "$REVIEWED" --provider "$PROVIDER"
 ```
 
-This replay proved **594/847** published claims, including
-161/233 in Echo and 88/119 in TLS. Use the matched ARM64 archives
+This replay proved **607/847** published claims, including
+167/233 in Echo and 88/119 in TLS. Use the matched ARM64 archives
 from [run 238](https://github.com/soramitsu/makoto/actions/runs/52585055779)
 in a fresh work directory to include all 119 TLS questions.
 The local reports on the x64 and ARM64 artifacts matched at
-373, 436, 443, 559, 567, 589 and 594 successes, with no lost identifiers.
-Among the 774 candidates, 421 direct, all 72 bounds, 36 congruence
-and 65 contextual proofs passed. Replacing the weights with
+373, 436, 443, 559, 567, 589, 594 and 607 successes, with no lost identifiers.
+Among the 774 candidates, 421 direct, all 72 bounds, all 48 congruence
+and 66 contextual proofs passed. Replacing the weights with
 zero or the conclusion with false failed for every success.
-This check still leaves 253 claims open, including 73 outside
+This check still leaves 240 claims open, including 73 outside
 the four supported selector families.
 
 The same `task-levels` command runs the
@@ -38117,7 +38117,16 @@ closed the refusal path at depth seven. A successful spawn with
 a waiter exposes an invalid notification in the ordinary task
 model at parent depth nine. This refutes that driver for the
 given policy. The cooperative replay consumes this notification.
-An all-schedules proof for the cooperative driver remains open.
+[The joint search](../formal/lean/audit/S1/real_goals.md#cooperative-closure-at-a-decoded-handoff)
+now checks all cooperative schedules from that handoff. Both
+spawn outcomes closed within 24 levels in the one-byte,
+one-connection case. Run the linked `--whole` command after
+`task-levels`. Other requests and general refinement remain open.
+
+[The time-limit probes](../formal/lean/audit/S1/real_goals.md#replaying-worker-time-limits)
+in the same suite replayed three sends through retirement at 348.
+The automatic search recovered clocks 64, 105 and 106 with a
+fresh replay and rejected three unrelated failures.
 
 #### Erased assertions and lemma calls
 

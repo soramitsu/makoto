@@ -4670,10 +4670,10 @@ supplied the matching ARM64 reviewed and provider archives. Their
 847 receipts agree with x64 apart from the release base. The older
 113-question TLS fixture still fails the 119-question input check.
 The local Lean replays on native Windows artifacts proved the same
-373, 436, 443, 559, 567, 589 and 594 claims on both platforms.
+373, 436, 443, 559, 567, 589, 594 and 607 claims on both platforms.
 No earlier success reopened. The final reports match byte for byte.
 Of 774 candidates the proof covers 421 direct, all 72 bounds,
-36 congruence and 65 contextual receipts. The other 253 questions
+all 48 congruence and 66 contextual receipts. The other 240 questions
 include 73 outside those four selectors.
 
 [Premise facts](HostMixedReceiptFacts.lean) added eight Echo bounds.
@@ -4685,7 +4685,12 @@ five use [word](HostMixedReceiptWords.lean), [midpoint](HostMixedReceiptMidpoint
 and [alias](HostMixedReceiptResolve.lean) reasoning. [Replay](HostMixedReceiptLimits.lean)
 still needs the original claim and weights. Removing duplicate
 arithmetic projections [preserves the result](HostMixedReceiptCombined.lean).
-The full Rust correspondence proof remains open.
+[The congruence check](HostMixedReceiptAgreement.lean) added
+the last twelve congruence claims and one contextual claim.
+It checks known guards, both cases of a disjunction, equal
+arguments and reads outside a checked prefix update. There
+are still 37 direct and 130 contextual questions in addition
+to those outside this group. Full Rust correspondence is open.
 
 ### Echo configuration and the first fork
 
@@ -4806,6 +4811,65 @@ excludes a certificate using the failing driver when the policy
 selects the replayed oracle. It says nothing about runtime failure
 on Windows. Complete cooperative coverage for all inputs, clocks,
 allocations and reply tapes is still open.
+
+### Cooperative closure at a decoded handoff
+
+[The joint search](HostWorkerJointSearch.lean) checks all live
+slots before taking any next choice. Only the parked parent may
+remain suspended. All child notifications require the source
+posting and retirement. [Every enabled continuation](HostWorkerJointCandidates.lean)
+is considered, including both grant choices at a spawn. For
+no-deadline parking the wall time cannot change the result.
+A cycle that outlives the search or an idle pool without a
+verified exit fails. The [fault rule](HostWorkerJointCertificate.lean)
+accounts for a fault in the ordinary projection with an actual
+cooperative action or a suspended parent.
+
+[The decoded execution](HostWorkerJointSource.lean) starts with
+the original allocation history and entry. Every accepted
+prefix extends to a maximal schedule. Each maximal schedule
+ends with the two source drops and the zero return. [The receipt
+connection](HostWorkerJointReceipts.lean) retains all unproved
+public questions under their original meanings. This is a result
+for the joint interpreter on one request. The full package still
+requires arbitrary requests and a general scheduler refinement.
+
+The task-levels probe replays every continuation at the park
+site, a blocked prefix and the early permit. For both spawn
+outcomes from the initial handoff, run the larger check with
+the task-levels directory on LEAN_PATH and an unrestricted
+stack as in the other replays.
+
+```sh
+LEAN_PATH=/tmp/s1-task-levels lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
+  "$audit/HostWorkerJointProbe.lean" --whole /tmp/s1-task/inputs/echo.json
+```
+
+With a limit of one, the one-byte tape, caller fuel 92 and
+clock 75, worker budget (107,4) and parent budget (150,3), the
+search closed within 24 levels. It needs nine at the park site
+and four after early notification. The probe rejects a short
+budget, a suspended parent without a worker and a missing cell.
+
+### Replaying worker time limits
+
+[The lock retry](HostWorkerRefillReplay.lean) quotes the missing
+budget against the actual mutex callback. The [automatic search](HostWorkerReserveSearch.lean)
+also checks the pre-lock deadline and the last return. A parent
+fault, broken callback or missing counter stays open. Each trial
+replays the launch from the original bytes and checks every worker
+prefix under one immutable budget. [The coverage theorem](HostWorkerReserveCoverage.lean)
+excludes faults throughout the accepted interval. [Every maximal
+worker-only log](HostWorkerReserveLimits.lean) finishes the
+issued workers. [Launch preservation](HostWorkerReserveLaunch.lean)
+covers an already successful launch at the same depth. A check
+of one worker interval leaves subsequent parent actions open.
+
+The two task-levels probes checked three sends at successive lock
+thresholds 114, 221 and 328, retirement at 348, and automated
+recovery from clocks 64, 105 and 106. They rejected three
+malformed mutex requests and preserved the three unrelated
+failures above.
 
 ## Package checks for boxes and vectors
 

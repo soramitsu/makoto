@@ -189,6 +189,21 @@ printf '%s\n' 'Echo verified progress at 106, three reachable driver faults, a f
 test "$(cat result)" = ok
 sed 's/three reachable/no reachable/' badcases >bad
 reject probe task-levels HostTaskSegmentProgressProbe bad
+printf '%s\n' 'Echo closed all park schedules in nine levels, plus a blocked prefix and an early permit, and rejected five changed cases.' >complete
+"$bin" probe task-levels HostWorkerJointProbe complete >result
+test "$(cat result)" = ok
+sed 's/nine levels/eight levels/' complete >bad
+reject probe task-levels HostWorkerJointProbe bad
+printf '%s\n' 'Echo replayed three successful sends through lock thresholds 114, 221 and 328, checked retirement at 348 and refused three invalid mutex requests.' >refill
+"$bin" probe task-levels HostWorkerRefillProbe refill >result
+test "$(cat result)" = ok
+sed 's/348/347/' refill >bad
+reject probe task-levels HostWorkerRefillProbe bad
+printf '%s\n' 'Echo recovered a deadline at 64, a short return at 105 and a lock reservation at 106, preserving a parent fault, a callback failure and a missing counter.' >reserve
+"$bin" probe task-levels HostWorkerReserveProbe reserve >result
+test "$(cat result)" = ok
+sed 's/at 105/at 104/' reserve >bad
+reject probe task-levels HostWorkerReserveProbe bad
 printf '%s\n' 'Echo rejected 5 allocation layout changes. Cut 5 reference and 4 delegated prefixes at the first spawn, preserving 6 full runs on failed checks.' >query47
 "$bin" probe task-levels HostMixedQueriesProbe query47 >result
 test "$(cat result)" = ok
