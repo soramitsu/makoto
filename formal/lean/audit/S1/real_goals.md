@@ -3312,6 +3312,12 @@ released on both allocation failures.
 allocation combination and rejects changed entry points, signatures,
 parser code and clock readings.
 
+[The constructor entry check](HostCellEntryEcho.lean) establishes the
+handoff from the original request. [The probe](HostCellEntryProbe.lean)
+also requires the ordinary machine to refuse at the same site in
+each case. The scheduler's [general entry rule](HostCellEntryGoals.lean)
+assumes the frame invariant, local step proofs and task rights.
+
 ## Package checks for boxes and vectors
 
 [The step comparison](HostHeapStepBudget.lean) applies to every

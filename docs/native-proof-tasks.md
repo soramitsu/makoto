@@ -34142,7 +34142,7 @@ sh "$audit/host_call_audit.sh" echo-worker-clock --jobs 3 --work /tmp/s1-echo-cl
   --claims /tmp/s1-complete-claims --reviewed "$REVIEWED"
 ```
 
-The audit checked 999 declarations, 176 named conclusions and six
+The audit checked 1,054 declarations, 185 named conclusions and seven
 probes. On the reviewed
 64-tick allowance, [the lower bound](../formal/lean/audit/S1/HostCellMinimumProgram.lean)
 covers every admitted positive first receive containing a newline.
@@ -34207,6 +34207,14 @@ its call to the worker. The same program accounts for the 13 ordinary
 bodies and all 233 question rows. This proof uses a specialized
 scheduler, the reviewed parent tape and the original resource bounds.
 The ordinary package check still fails at the constructor.
+
+[The constructor entry proof](../formal/lean/audit/S1/HostCellEntryEcho.lean)
+connects the original request to the pool before the first allocation.
+[The probe](../formal/lean/audit/S1/HostCellEntryProbe.lean) checked
+eight handoffs and the corresponding eight refusals by the ordinary
+machine. It rejected eight changes to the request or constructor.
+[The general scheduler rule](../formal/lean/audit/S1/HostCellEntryGoals.lean)
+still requires a frame invariant, local step proofs and task rights.
 
 #### Erased assertions and lemma calls
 
