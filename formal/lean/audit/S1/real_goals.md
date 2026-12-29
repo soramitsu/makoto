@@ -1738,6 +1738,14 @@ remaining code for that frame. Each nested step preserves the
 return obligation. When the frame resumes, the checker recovers
 its fact without transferring it into the callee.
 
+[The branch proof](DataCallGuardArms.lean) checks both arms of a
+nested `If` whose condition copies a Boolean slot. The scanner can
+use the same guard inside each arm and after the join if all paths
+preserve both indices. Calls in a branch can suspend and return.
+[The stack invariant](DataCallGuardCode.lean) distinguishes the
+continuation inside another arm from the final join. Each nested
+conditional uses one level of the remaining scan depth.
+
 [The series proof](DataCallGuardSeries.lean) checks a decoded caller
 that interleaves three swaps with Boolean output and byte input.
 [The probe](DataCallGuardProbe.lean) checks both comparison forms
@@ -1748,6 +1756,13 @@ functions between two swaps. With one, two, four and eight nested
 calls, the probe checks both rows, the result and both depth and
 step limits. Eight casts and eight changes that overwrite an index
 leave the second row unproved.
+
+[The nested branch tests](DataCallGuardForkProbe.lean) exercise
+all four inner swap sites and the swap after the join. Eight runs
+take an arm that overwrites an index. Eight more skip it. Both
+classes lose the post-join fact. Four casts also lose it even
+though the program still passes the ordinary structural checks.
+
 [The decoded swap](DataCallGuardRunExact.lean) with an immediate
 call fixes the result or first failure for all step, depth and
 driver limits.
@@ -3424,6 +3439,15 @@ when the program budget covers the last tick of a successful run.
 [Echo startup](HostCellEntryStartup.lean) yields cutoffs of 29 and
 27 for a checked failure, 32 and 29 for a checked success, in units
 of evaluator steps and program ticks respectively.
+
+[Dispatch](HostCellEntryCombined.lean) uses the full ordinary machine
+and changes modes only at a decoded constructor. An ordinary execution
+keeps its entire history. [One-step obligations](HostCellEntrySingle.lean)
+compose for arbitrary streams and reduce to the ordinary generator
+when handoff is refused. [Safety](HostCellEntryMixed.lean) includes
+the original source postcondition on both kinds of return. The caller
+still supplies the local task rules. The proof covers task progress
+and leaves task termination as a separate obligation.
 
 ## Package checks for boxes and vectors
 

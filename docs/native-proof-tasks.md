@@ -32965,7 +32965,7 @@ entry. Rust accepted 21, refused seven with E0904 and refused 20 with
 E0907. Four changed trace fields failed at their edited positions.
 The general link from Rust acceptance to this checker remains open.
 
-The call audit checked 5,669 theorem declarations. [The graph probe](../formal/lean/audit/S1/ValidatorBridgeProbe.lean)
+The call audit checked 5,709 theorem declarations. [The graph probe](../formal/lean/audit/S1/ValidatorBridgeProbe.lean)
 covered 202 functions and 162 edges across 15 Windows packages. It
 rejected all 161 edits that introduced a reverse edge between distinct
 functions. [The stack proof](../formal/lean/audit/S1/ValidatorBridgeStack.lean)
@@ -33057,8 +33057,16 @@ follows the suspended caller through any number of nested steps.
 [The continuation proof](../formal/lean/audit/S1/DataCallGuardWait.lean)
 restores the fact on the first return to the original depth. Each
 frame has its own obligation, so the callee cannot use its caller's
-guard. Passing a fact through arbitrary branches and loops inside
-the guarded arm remains open.
+guard.
+
+[The branch proof](../formal/lean/audit/S1/DataCallGuardArms.lean)
+checks both arms of a nested `If` on a copied Boolean. The
+[scanner](../formal/lean/audit/S1/DataCallGuardPlan.lean) keeps the
+calls in both arms and the continuation in source order. Each arm
+must preserve both indices, including through calls that suspend
+the frame. Nested conditions use the remaining scan depth. Passing
+the fact through loops, switches and other control transfers
+inside the guarded arm remains open.
 
 [The constructed swap](../formal/lean/audit/S1/DataCallGuardRunContract.lean)
 checks both bounds before comparing the indices and calls directly
@@ -33093,6 +33101,17 @@ loan into either index also blocked the row in eight cases. Those
 edits fail the structural check too. Direct execution without
 admission reached `invalid` at site 6 in all eight cases. The
 scan added no separation facts for the 15 released Windows packages.
+
+[The nested branch program](../formal/lean/audit/S1/DataCallGuardFork.lean)
+needs scan depth five. Depth four leaves it unverified. Across
+eight programs [the probe](../formal/lean/audit/S1/DataCallGuardForkProbe.lean)
+checked 36 ordered separation rows, 24 executions and 24 exact
+step cutoffs. Four moved conditions, four casts and 16 possible
+writes were refused. In eight unchecked runs a destructive arm
+made the swap after the join fail at site 7, tick nine for a
+result write or ten for a mutable loan. The other eight runs
+skipped that arm and returned, but the possible write still
+blocked the static proof.
 
 [The parameterized program](../formal/lean/audit/S1/DataCallGenericRun.lean)
 accepts any byte slice of length below 2^64 and any distinct pair of
@@ -34258,7 +34277,7 @@ sh "$audit/host_call_audit.sh" echo-worker-clock --jobs 3 --work /tmp/s1-echo-cl
   --claims /tmp/s1-complete-claims --reviewed "$REVIEWED"
 ```
 
-The audit checked 1,402 declarations, 262 named conclusions and seven
+The audit checked 1,520 declarations, 287 named conclusions and seven
 probes on the original schema. On the reviewed
 64-tick allowance, [the lower bound](../formal/lean/audit/S1/HostCellMinimumProgram.lean)
 covers every admitted positive first receive containing a newline.
@@ -34389,6 +34408,20 @@ uses the original bytes. At depth 3 a checked listener error needs
 29 evaluator steps and 27 program ticks. A checked success needs 32
 and 29 respectively. All 32 combinations for listener results −1 and
 1 matched, with 24 limits, four returns and four handoffs.
+
+[Single-pass entry](../formal/lean/audit/S1/HostCellEntryDispatch.lean)
+preserves the ordinary return history or the exact error site and
+time until a real constructor transfers control to the scheduler.
+[The new obligations](../formal/lean/audit/S1/HostCellEntryUniversal.lean)
+consider one reply or allocation at a time. They cover all input
+streams. Refusing transfers recovers the ordinary obligations.
+[The mixed rule](../formal/lean/audit/S1/HostCellEntryMixed.lean)
+derives the ordinary source postcondition or the scheduler's
+ownership, progress and exit obligations under the caller's local
+frame and rights rules. Its limit flag applies to ordinary limits.
+The [listener check](../formal/lean/audit/S1/HostCellEntryRouted.lean)
+tested the same 32 pairs through the combined evaluator. Zero depth,
+two bad requests and two callee edits retained their original errors.
 
 #### Erased assertions and lemma calls
 

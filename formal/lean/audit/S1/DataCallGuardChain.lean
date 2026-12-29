@@ -18,10 +18,10 @@ def directCall (x : Stmt) : Bool :=
   | .Call _ (.Fn _) _ _ => true
   | _ => false
 
-theorem chain {p : Program} {fid i j : Nat} {xs tail : Block}
-    {last : Guarded p fid i j tail} (endAt : leading p fid i j tail = some last)
+theorem chain {p : Program} {fid i j depth : Nat} {xs tail : Block}
+    {last : Guarded p fid i j tail} (endAt : leading p fid i j depth tail = some last)
     (stable : ∀ x ∈ xs, carries p i j x.kind = true) :
-    ∃ head, leading p fid i j (xs ++ tail) = some head ∧
+    ∃ head, leading p fid i j depth (xs ++ tail) = some head ∧
       head.calls = xs.filter directCall ++ last.calls ∧ head.rest = last.rest := by
   induction xs with
   | nil => exact ⟨last,endAt,rfl,rfl⟩

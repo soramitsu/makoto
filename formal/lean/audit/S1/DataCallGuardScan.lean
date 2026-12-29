@@ -23,7 +23,7 @@ def walk (p : Program) (fid : Nat) : Nat → Block → Option (List Site)
   | _,[] => some []
   | 0,_::_ => none
   | depth+1,x::xs =>
-    let step := select p fid x xs
+    let step := select p fid depth x xs
     concat (each (walk p fid depth) step.before)
       (concat (each (emit p fid step.extra) step.selected) (each (walk p fid depth) step.pending))
 
@@ -74,7 +74,7 @@ theorem walked (decl : declarations p) (ran : walk p fid n body = some out) :
     cases body with
     | nil => cases ran; exact ⟨fun _ _ => .nil,by simp⟩
     | cons x xs =>
-      let step := select p fid x xs
+      let step := select p fid n x xs
       have sub : ∀ blocks ys, each (walk p fid n) blocks = some ys →
           Yields p (fun sites => ∀ b ∈ blocks, Code p sites fid .plain b) ys :=
         fun _ _ more => every (spec := fun code sites => Code p sites fid .plain code)

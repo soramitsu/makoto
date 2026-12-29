@@ -19,7 +19,7 @@ theorem facts {entry : Func} (inv : Inv Mixed.rule p M c s) (align : Origin.Alig
   cases Option.some.inj (stands.fn.symm.trans here)
   obtain ⟨cur,_⟩ := ok
   rw [top] at cur
-  obtain ⟨⟨u,code,active⟩,_⟩ := cur
+  obtain ⟨u,code,active,_⟩ := cur
   rw [fetched found,Origin.current align] at code
   cases code with
   | ordinary covered _ _ =>
@@ -35,7 +35,7 @@ theorem facts {entry : Func} (inv : Inv Mixed.rule p M c s) (align : Origin.Alig
     exact ⟨knownFacts model xs,by simpa using trueAt model left right active xs⟩
   | keep => cases kind
   | letCompare => cases kind
-  | split => cases kind
+  | split | fork | forkLast => cases kind
 
 theorem required {fid : Nat} {args : List Value} {m : Store} {input : Oracle}
     (ok : accepts Mixed.rule p = true) (all : All p sites)

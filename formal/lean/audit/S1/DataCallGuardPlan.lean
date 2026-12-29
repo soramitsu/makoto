@@ -1,7 +1,7 @@
-import DataCallGuardBytes
+import DataCallGuardArms
 
-/-! Collect consecutive guarded calls in source order, skipping only
-    local computations proved to preserve the compared indices. A call
+/-! Collect guarded calls in source order across preserving local
+    computations and certified arms of nested conditionals. A call
     that may change an index still sees the incoming fact, but its tail
     goes through the ordinary scanner. For Eq the unguarded true arm
     precedes all guarded calls in the false arm. -/
@@ -36,15 +36,15 @@ structure Guarded (p : Program) (fid i j : Nat) (arm : Block) where
   rest : Block
   sound : ∀ sites, (∀ f, p.fns[fid]? = some f → Word f i ∧ Word f j) →
     (∀ x ∈ calls, Covers p sites fid [claim i j] x) → Code p sites fid .plain rest →
-    Code p sites fid (.unequal i j) arm
+    Code p sites fid (.unequal i j false) arm
 
-def leading (p : Program) (fid i j : Nat) : (arm : Block) → Option (Guarded p fid i j arm)
+def leading (p : Program) (fid i j depth : Nat) : (arm : Block) → Option (Guarded p fid i j arm)
   | ⟨.Call dst (.Fn k) xs gs,v,r⟩::tail =>
     let x : Stmt := ⟨.Call dst (.Fn k) xs gs,v,r⟩
     let last : Guarded p fid i j (x::tail) :=
       ⟨[x],tail,fun _ words hit rest => .guarded words (hit x (.head _)) rest⟩
     if ok : protects p i j dst k xs = true then
-      match leading p fid i j tail with
+      match leading p fid i j depth tail with
       | none => some last
       | some head =>
         some ⟨x :: head.calls,head.rest,fun sites words hit rest =>
@@ -53,17 +53,45 @@ def leading (p : Program) (fid i j : Nat) : (arm : Block) → Option (Guarded p 
     else some last
   | ⟨.Let h value,_,_⟩::tail =>
     if ok : i ≠ h ∧ j ≠ h ∧ unchanged value = true then
-      (leading p fid i j tail).map fun head =>
+      (leading p fid i j depth tail).map fun head =>
         ⟨head.calls,head.rest,fun sites words first rest =>
           .keep ok.1 ok.2.1 ok.2.2 (head.sound sites words first rest)⟩
     else none
+  | ⟨.If (.Copy h) yes no,_,_⟩ :: tail =>
+    match a : armCalls p i j depth yes, b : armCalls p i j depth no with
+    | some left,some right =>
+      match leading p fid i j depth tail with
+      | none =>
+        some ⟨left ++ right,tail,by
+          intro sites words covered later
+          obtain ⟨l,r⟩ := List.forall_mem_append.mp covered
+          exact .forkLast (armSound a words l) (armSound b words r) later⟩
+      | some next =>
+        some ⟨left ++ right ++ next.calls,next.rest,by
+          intro sites words covered later
+          simp only [List.forall_mem_append] at covered
+          exact .fork (armSound a words covered.1.1) (armSound b words covered.1.2)
+            (next.sound sites words covered.2 later)⟩
+    | _,_ => none
   | _ => none
 
-def select (p : Program) (fid : Nat) : (x : Stmt) → (tail : Block) → Plan p fid (x :: tail)
+theorem joined {p : Program} {i j fid h site depth : Nat} {span : Span}
+    {yes no tail left right : Block} {next : Guarded p fid i j tail}
+    (a : armCalls p i j depth yes = some left) (b : armCalls p i j depth no = some right)
+    (later : leading p fid i j depth tail = some next) :
+    ∃ arm, leading p fid i j depth (⟨.If (.Copy h) yes no,site,span⟩ :: tail) = some arm ∧
+      arm.calls = left ++ right ++ next.calls ∧ arm.rest = next.rest := by
+  simp only [leading,later]
+  split
+  · refine ⟨_,rfl,?_,rfl⟩
+    grind
+  · grind
+
+def select (p : Program) (fid depth : Nat) : (x : Stmt) → (tail : Block) → Plan p fid (x :: tail)
   | ⟨.Let h (.Binary .Ne (.Copy i) (.Copy j)),_,_⟩,
       (⟨.If (.Copy t) yes no,_,_⟩::rest) =>
     if ok : h = t ∧ i ≠ h ∧ j ≠ h ∧ isWord p fid i = true ∧ isWord p fid j = true then
-      match leading p fid i j yes with
+      match leading p fid i j depth yes with
       | none => ordinary p fid _ _
       | some first =>
         ⟨first.calls,[claim i j],[],[first.rest,no,rest],by
@@ -77,7 +105,7 @@ def select (p : Program) (fid : Nat) : (x : Stmt) → (tail : Block) → Plan p 
   | ⟨.Let h (.Binary .Eq (.Copy i) (.Copy j)),_,_⟩,
       (⟨.If (.Copy t) yes no,_,_⟩::rest) =>
     if ok : h = t ∧ i ≠ h ∧ j ≠ h ∧ isWord p fid i = true ∧ isWord p fid j = true then
-      match leading p fid i j no with
+      match leading p fid i j depth no with
       | none => ordinary p fid _ _
       | some first =>
         ⟨first.calls,[claim i j],[yes],[first.rest,rest],by
@@ -90,5 +118,6 @@ def select (p : Program) (fid : Nat) : (x : Stmt) → (tail : Block) → Plan p 
     else ordinary p fid _ _
   | x,tail => ordinary p fid x tail
 
+#print axioms joined
 #print axioms word
 end Makoto.S1.Raw.Full.Calls.Separation.Local.Pre.StoreView.Guard

@@ -54,7 +54,7 @@ theorem preserved {i j h : Nat} {r : Rvalue} (active : Distinct s.live.store i j
   exact ⟨rfl,x,y,(Static.slotNe wrote left).trans first,(Static.slotNe wrote right).trans second,both⟩
 
 theorem paid (all : All p sites) (code : Code p sites c.live.fid u (x::machine.rest next))
-    (active : Active s.live.store u) (tail : Stack p sites c.live.fid k)
+    (active : Active s.live.store u) (tail : Tail p sites c.live.fid u k)
     (prior : c.saved.length = s.saved.length) (ok : perform p s x.kind = .ok d) :
     let ev := act machine b
       {c with live := {c.live with stack := .block next :: k, waited := false}, ticks := c.ticks+1}
@@ -69,8 +69,8 @@ theorem paid (all : All p sites) (code : Code p sites c.live.fid u (x::machine.r
   | keep left right stable later =>
     obtain ⟨advice,same⟩ := preserved active left right stable ok
     rw [advice] at saved ⊢
-    exact ⟨⟨⟨_,later,same⟩,tail⟩,saved⟩
-  | @carry i j targetId _ _ _ xs dst gs stable _ _ later =>
+    exact ⟨⟨_,later,same,tail⟩,saved⟩
+  | @carry cross i j targetId _ _ _ xs dst gs stable _ _ later =>
     simp only [protects,Bool.and_eq_true,Option.isSome_iff_exists,decide_eq_true_eq] at stable
     obtain ⟨⟨g,target⟩,left,right⟩ := stable
     cases body : g.body with
@@ -78,7 +78,7 @@ theorem paid (all : All p sites) (code : Code p sites c.live.fid u (x::machine.r
       have keep : keeps p i j dst targetId xs = true := by simp [keeps,target,body,left,right]
       obtain ⟨proceed,same⟩ := carried active keep ok
       simp only [plan,proceed] at saved ⊢
-      exact ⟨⟨⟨_,later,same⟩,tail⟩,saved⟩
+      exact ⟨⟨_,later,same,tail⟩,saved⟩
     | some block =>
       obtain ⟨callOk,advice⟩ := ordinaryCall target body ok
       simp only [plan,invoke,advice,target,body,Bool.false_eq_true,if_false,act] at running saved ⊢
@@ -93,7 +93,7 @@ theorem paid (all : All p sites) (code : Code p sites c.live.fid u (x::machine.r
   | letCompare left right later =>
     obtain ⟨advice,test⟩ := compared left right ok
     rw [advice] at saved ⊢
-    exact ⟨⟨⟨_,later,test⟩,tail⟩,saved⟩
+    exact ⟨⟨_,later,test,tail⟩,saved⟩
   | @split positive _ _ _ _ _ _ _ _ pass fail later =>
     obtain ⟨flag,advice,slot,unchanged⟩ := branch ok
     rw [advice] at saved ⊢
@@ -101,10 +101,34 @@ theorem paid (all : All p sites) (code : Code p sites c.live.fid u (x::machine.r
     rw [unchanged]
     simp only [Active] at active
     cases positive <;> cases flag
-    · exact ⟨⟨⟨_,pass,active slot⟩,cons.mpr ⟨later,tail⟩⟩,saved⟩
-    · exact ⟨⟨⟨_,fail,trivial⟩,cons.mpr ⟨later,tail⟩⟩,saved⟩
-    · exact ⟨⟨⟨_,fail,trivial⟩,cons.mpr ⟨later,tail⟩⟩,saved⟩
-    · exact ⟨⟨⟨_,pass,active slot⟩,cons.mpr ⟨later,tail⟩⟩,saved⟩
+    · exact ⟨⟨_,pass,active slot,cons.mpr ⟨later,tail⟩⟩,saved⟩
+    · exact ⟨⟨_,fail,trivial,cons.mpr ⟨later,tail⟩⟩,saved⟩
+    · exact ⟨⟨_,fail,trivial,cons.mpr ⟨later,tail⟩⟩,saved⟩
+    · exact ⟨⟨_,pass,active slot,cons.mpr ⟨later,tail⟩⟩,saved⟩
+
+  | fork left right later =>
+    obtain ⟨flag,advice,_,unchanged⟩ := branch ok
+    rw [advice] at saved ⊢
+    change Current _ _ _ d.data.live.store _ ∧ _
+    rw [unchanged]
+    have back := crossing later tail
+    cases flag
+    · exact ⟨⟨_,right,active,back⟩,saved⟩
+    · exact ⟨⟨_,left,active,back⟩,saved⟩
+  | forkLast left right later =>
+    obtain ⟨flag,advice,_,unchanged⟩ := branch ok
+    rw [advice] at saved ⊢
+    change Current _ _ _ d.data.live.store _ ∧ _
+    rw [unchanged]
+    cases flag
+    · exact ⟨⟨_,right,active,Back.done (cons.mpr ⟨later,tail⟩)⟩,saved⟩
+    · exact ⟨⟨_,left,active,Back.done (cons.mpr ⟨later,tail⟩)⟩,saved⟩
+
+private theorem emptyBlock {w : Window} (found : machine.fetch w = none) :
+    machine.rest w = [] := by
+  have view := machine.current w
+  rw [found] at view
+  cases hh : machine.rest w <;> simp_all [uncons]
 
 theorem advance (all : All p sites) (prior : InvAt p sites f b c s)
     (both : Synced b c s) (go : Go machine engine p f b c s d) :
@@ -121,11 +145,15 @@ theorem advance (all : All p sites) (prior : InvAt p sites f b c s)
     contradiction
   | .block w::k =>
     rw [top] at cur
-    obtain ⟨⟨u,code,active⟩,tail⟩ := cur
+    obtain ⟨u,code,active,tail⟩ := cur
     simp only [step,top,dispatch] at ran ⊢
     simp only [top,effectAt] at ok
     cases found : machine.fetch w with
-    | none => exact fun saved _ => ⟨safe tail,saved⟩
+    | none =>
+      rw [emptyBlock found] at code
+      rw [found] at ok
+      cases ok
+      exact fun saved _ => ⟨popped code active tail,saved⟩
     | some pair =>
       obtain ⟨x,next⟩ := pair
       rw [found] at ran ok

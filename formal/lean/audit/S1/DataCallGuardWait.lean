@@ -63,16 +63,16 @@ theorem ordinaryCall {g : Func} (target : p.fns[k]? = some g) (present : g.body 
   obtain ⟨_,_,_,_,_,_,_,_,_,_,_,_,_,rfl⟩ := ok
   rfl
 
-theorem parked (active : Distinct s.live.store i j)
+theorem parked {cross : Bool} (active : Distinct s.live.store i j)
     (left : i ∉ dst.toList ++ xs.flatMap claimed) (right : j ∉ dst.toList ++ xs.flatMap claimed)
     (ok : call p s dst k xs gs = .ok d) (height : rest.length = s.saved.length)
-    (top : fr.stack = .block next :: sp) (tail : Stack p sites fr.fid sp)
-    (later : Code p sites fr.fid (.unequal i j) (machine.rest next)) :
+    (top : fr.stack = .block next :: sp) (tail : Tail p sites fr.fid (.unequal i j cross) sp)
+    (later : Code p sites fr.fid (.unequal i j cross) (machine.rest next)) :
     Resumes p sites f b z d.data fr rest.length := by
   rw [height]
   intro n y t path back first
   rw [top]
-  exact ⟨⟨_,later,Suspension.firstReturn active left right ok path back first⟩,tail⟩
+  exact ⟨_,later,Suspension.firstReturn active left right ok path back first,tail⟩
 
 #print axioms stackSaved
 #print axioms continued

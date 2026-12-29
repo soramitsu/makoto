@@ -1,4 +1,4 @@
-import HostCellEntryStartup
+import HostCellEntryRouted
 
 open Makoto.S1 Raw Full HostLive StaticFlow CellStep Constructor
 open HostReserve.VC.Package.Echo.Parent (grant inputsAt)
@@ -107,19 +107,44 @@ private def pairedLimits (p : Schema.Program) : IO Unit := do
         let u := Entry.recap (adjust a (changed fd) grant 7 n) m
         let handoff := Entry.enter p u
         let out := HostReserve.enter p u
+        let route := Entry.Dispatch.start p u
         if n < fuel || m < budget then
           if handoff.isSome then bad "underrun transferred"
-          let .rejected .limit .. := out | bad "missing dual limit"
+          let .rejected .limit j ticks := out | bad "missing dual limit"
+          let .ordinary (.rejected .limit site time) := route | bad "limit route"
+          unless site == j && time == ticks do bad "changed limit"
         else if fd < 0 then
           if handoff.isSome then bad "early exit transferred"
           let .success answer := out | bad "failed listener result"
+          let .ordinary (.success ans) := route | bad "return route"
+          unless ans.state.ticks == 27 && ans.value == number 1 .U8 &&
+              ans.choices.length == 29 && ans.history.length == 29 &&
+              ans.memory.host.world.history.length == 3 do bad "changed return"
           unless answer.state.ticks == 27 && answer.value == number 1 .U8 do bad "early exit"
         else
           let some q := handoff | bad "lost sufficient budget"
+          let .handoff z := route | bad "handoff route"
+          unless z.data.next == 7 && z.data.stock.length == n && z.ctrl.ticks == 28 &&
+              z.data.host.world.history.length == 3 && Raw.Full.place Raw.machine z.ctrl.live.stack == 12 do
+            bad "changed transfer"
           let .rejected .invalid 12 29 := out | bad "refusal at boundary"
           unless q.data.next == 7 && q.data.stock.length == n && q.ctrl.ticks == 28 do
             bad "boundary state"
   IO.println "Startup limits checked 32 budget pairs with 24 limits, 4 returns and 4 handoffs."
+
+private def refusals (p : Schema.Program) : IO Unit := do
+  let a := Entry.original grant
+  let .ordinary (.rejected .limit 0 0) := Entry.Dispatch.start p {a with budget := ⟨64,0⟩}
+    | bad "zero depth"
+  for v in [{a with fid := p.fns.length},{a with args := [number 0 .U8]}] do
+    let .ordinary (.rejected .invalid 0 0) := Entry.Dispatch.start p v | bad "bad request"
+  let some g := p.fns[24]? | bad "missing callee"
+  for h in [{g with body := some []},{g with intrinsic := none}] do
+    let changed := {p with fns := p.fns.set 24 h}
+    let .rejected why j ticks := HostReserve.enter changed a | bad "changed result"
+    let .ordinary (.rejected err k time) := Entry.Dispatch.start changed a | bad "changed route"
+    unless why == err && j == k && time == ticks do bad "changed refusal"
+  IO.println "Combined entry checked 32 routes and 5 ordinary refusals."
 
 def main (args : List String) : IO Unit := do
   let [file] := args | bad "expected reviewed Echo Core"
@@ -150,3 +175,4 @@ def main (args : List String) : IO Unit := do
   IO.println "Constructor fuel checked 16 short limits and 16 handoffs at or beyond 32."
   listeners p
   pairedLimits p
+  refusals p
