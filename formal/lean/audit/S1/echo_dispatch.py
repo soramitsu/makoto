@@ -9,7 +9,14 @@ import echo_setup
 import real_goals as real
 
 machine = composition.machine
-ROOTS = ["HostCellOwners", "HostCellAllowance", "HostCellLifetimeProbe"]
+ROOTS = [
+    "HostCellOwners",
+    "HostCellAllowance",
+    "HostCellLifetimeProbe",
+    "HostCellRetireExit",
+    "HostCellChoicesProgram",
+    "HostCellWorkerStart",
+]
 PENDING = [
     "HostCellOrdinary",
     "HostCellApproach",
@@ -28,9 +35,19 @@ PENDING = [
     "HostCellDenial",
     "HostCellDrained",
     "HostCellLifetimeProbe",
+    "HostCellRetire",
+    "HostCellRetireExit",
     "HostCellFuel",
     "HostCellDispatch",
+    "HostCellWorkerStart",
     "HostCellTurns",
+    "HostCellChoices",
+    "HostCellChoicesRows",
+    "HostCellChoicesAll",
+    "HostCellChoicesSafety",
+    "HostCellChoicesBound",
+    "HostCellChoicesSetup",
+    "HostCellChoicesProgram",
     "HostCellAllowance",
     "HostCellAliases",
     "HostCellOwners",
@@ -42,11 +59,16 @@ TARGETS = {
     STEP
     + ".Mutex.Lifetime": "firstSlots secondSlots lastSlots firstCounts secondCounts firstExit secondExit "
     "inspectedRefs declinedAt failedAt declined failed rollbackComplete",
+    STEP + ".Mutex.Lifetime.Retire": "erased release first second checked",
     STEP + ".Child": "ready snapshotRoot enterRoot handoff Dispatch.begin",
     ACCEPT: "separate traced Route.result partition polling position readCopy same reached Arrived.links "
     "visited resumed Arrived.delegate Arrived.branches Arrived.prepared Arrived.caller Arrived.ordinary "
     "Arrived.scheduler parentClearAt vacantAfterArgs workerClear Arrived.memory Arrived.locate scheduled "
     "Scheduled.memory Scheduled.childCursor dispatchChild Scheduled.runChild",
+    ACCEPT + ".WorkerTurn": "runs entry startup",
+    ACCEPT + ".Choices": "noAtomic preserve prefixRun regression forward Row.step firstSteps exhaustive "
+    "reachable progress everyStep otherFault continuing serviceIn selectedIn increment "
+    "Forced.agrees mutexForced counterForced deniedSetup grantedSetup prelude program",
     ACCEPT
     + ".Owners": "baseGood copies launchRefs replyRefs childRefs pauseRefs serviceRefs incomingCount "
     "selectedOwners saved parentOwners bothAligned",
@@ -58,6 +80,16 @@ TARGETS = {
     "toPath continuation original allowance scheduledAllowance",
 }
 CONTROLS = {
+    "HostCellChoicesProbe": [
+        "Echo choices: fork at 57, refusal and grant at 62, parent at 64 sites 58/59.",
+        "Echo choices: legacy invalid, corrected limit, raw abort steps. Worker 14->7 at tick 1 delegated in both orders.",
+        "Echo choices: checked counter 0+1=1 and u64 maximum+1=0.",
+        "Echo choices: 70 absent selections rejected, early or empty parent and wrong worker refused.",
+    ],
+    "HostCellRetireProbe": [
+        "Echo retirement checked 9 exits, 0 resident cells after cleanup, fresh keys 2 and 3.",
+        "Rejected 26 task or registry edits, 3 live releases and the granted path.",
+    ],
     "HostCellLifetimeProbe": [
         "echo: 9 denied wrapper runs, 0 residual references, 8 controls",
         "Rejected 378 surplus references, 6 wrong cursors and 2 wrong mutex IDs.",
