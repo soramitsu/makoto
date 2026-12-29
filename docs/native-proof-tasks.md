@@ -18973,7 +18973,7 @@ python3 -B "$audit/validator_bridge.py" --checked /tmp/s1-call-obligations \
   --work /tmp/s1-validator-bridge
 ```
 
-The audit checked 2,927 theorem declarations. [The graph probe](../formal/lean/audit/S1/ValidatorBridgeProbe.lean)
+The audit checked 3,267 theorem declarations. [The graph probe](../formal/lean/audit/S1/ValidatorBridgeProbe.lean)
 covered 202 functions and 162 edges across 15 Windows packages. It
 rejected all 161 edits that introduced a reverse edge between distinct
 functions. [The stack proof](../formal/lean/audit/S1/ValidatorBridgeStack.lean)
@@ -19008,6 +19008,17 @@ preconditions from concrete comparisons. They include a full vector,
 removal at the length, exact fill and overfill. None of the 15 Windows
 packages contains these four operations. `VecInsert` and `VecSwapRemove`
 still have no published preconditions.
+
+[The guarded push](../formal/lean/audit/S1/DataCallCapacityRun.lean)
+decodes 5,165 bytes of constructed Core and uses both published heap
+records. At positive depth a full vector returns `false` unchanged in
+five ticks. A vector with spare capacity appends one byte and returns
+`true` in six. Both paths preserve identity and capacity. [The cutoff
+proof](../formal/lean/audit/S1/DataCallCapacityLimits.lean) covers
+each insufficient step, depth or driver fuel budget. The probe checked
+36 byte entries, 192 pushes, 216 full returns and 6,504 limits. It
+detected 14 changes to decoding, recorded contracts, calls and guards.
+The connection to compiler-generated caller evidence remains open.
 
 The [executable visitor](../formal/lean/audit/S1/ValidatorBridgeVisitor.lean)
 matched all 162 function edges in 1,701 iterator steps. The separate

@@ -111,6 +111,14 @@ use the byte decoder and establish their own call invariants.
 [The Windows audit](real_goals.md#windows-call-obligations-and-function-graphs)
 checks these results along with malformed calls and heap clauses.
 
+[The guarded vector caller](DataCallCapacityRun.lean) reads the
+capacity, checks the current length and pushes one byte only when it
+fits. The caller establishes its own invariant and uses the published
+records for both calls. The full branch takes five ticks, including
+at capacity zero. The successful push takes six and retains the
+original identity and capacity. [The limits proof](DataCallCapacityLimits.lean)
+covers zero depth and every shortage of steps or fuel.
+
 [DataVecInstance](DataVecInstance.lean) and [DataEntryInstance](DataEntryInstance.lean)
 have programs for every premise. The kernel evaluates their runs.
 

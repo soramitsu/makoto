@@ -53,6 +53,12 @@ MODULES = (
     "ValidatorBridgePlaceWrite",
     "ValidatorBridgePlaceStore",
     "ValidatorBridgePlaceCases",
+    "DataCallCapacity",
+    "DataCallCapacityEffects",
+    "DataCallCapacityPath",
+    "DataCallCapacityWire",
+    "DataCallCapacityRun",
+    "DataCallCapacityLimits",
 )
 ROOTS = [
     "DataCallContextBytes",
@@ -63,8 +69,15 @@ ROOTS = [
     "ValidatorBridgeVisitorCases",
     "ValidatorBridgeSpecCases",
     "ValidatorBridgePlaceCases",
+    "DataCallCapacityLimits",
 ]
 CONCLUSIONS = {
+    "Raw.Full.Calls.Separation.Generic.Capacity": (
+        "capacityRecord pushRecord accepted Input.admissible begins decoded measure queried "
+        "compare test checkedRoom lendVector applied restored pushed unchanged returned preserve "
+        "satisfies reached atPush fullCannotPush invariant obligations certified beforeArm "
+        "completed total cutoff"
+    ),
     "ValidatorBridge.Paths": (
         "common contains separated indexStable available ancestors knownPath destination "
         "intact loaded outside patchKeeps patchDisjoint rowKeeps tagAfter lengthAfter preserved "
@@ -129,6 +142,13 @@ PROBES = {
     "ValidatorBridgeProbe": [
         "Windows function graphs: 15 packages, 202 functions, 162 edges, 161 reverse edges rejected"
     ],
+    "DataCallCapacityProbe": [
+        "Capacity caller passed 36 byte entries, 192 pushes, 216 full returns, 6504 limits.",
+        (
+            "Capacity controls caught 3 decode failures, 4 record mismatches, 5 bad calls, "
+            "2 invalid branches."
+        ),
+    ],
     "DataCallSeparationProbe": [
         "Separation: 730 loan orders, 2 shared overlaps, 5 malformed calls rejected.",
         "Heap clauses: 4 permitted, 5 refused, 2 operations without published records.",
@@ -164,7 +184,7 @@ def check(args):
     for name, source in probes.items():
         probe = tree / (name + ".lean")
         probe.write_text(source, encoding="utf-8")
-        files = [] if name == "DataCallSeparationProbe" else paths
+        files = [] if name in {"DataCallSeparationProbe", "DataCallCapacityProbe"} else paths
         observed = machine.execute(tree, ["--run", probe, *files])
         real.require(observed == PROBES[name], f"{name}: unexpected controls {observed!r}")
         print(*observed, sep="\n")

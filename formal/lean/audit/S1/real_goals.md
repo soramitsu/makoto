@@ -1618,6 +1618,15 @@ preconditions at every reached call. See [the slice examples](data_vec.md)
 for two different treatments of equal indices. The remaining obligation
 is to derive the context invariant for arbitrary callers.
 
+[The capacity probe](DataCallCapacityProbe.lean) exercises a guarded
+push on constructed Core. For each of six lengths it tries a full
+vector, one spare slot and maximum capacity with two byte values.
+It checks 36 entries from bytes, then crosses three depths with eight
+step limits and eight fuel limits for 6,912 runs. It compares the
+intermediate locals and exact stopping points. The controls distinguish
+a recorded contract mismatch, a rejected call and a well-typed guard
+that reaches an invalid push.
+
 [The graph checker](ValidatorBridgeSpecChecks.lean) treats executable
 bodies, ghost lemmas, specification functions and refinements separately.
 It characterizes rejection by a cycle or a prohibited self-dependency.
