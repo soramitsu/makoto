@@ -1,6 +1,6 @@
-import DataErasedReceipts
+import DataErasedReserved
 
-/-! Replay real release files against five decoded ghost programs.
+/-! Replay real release files against six decoded ghost programs.
     Corrupt the arithmetic witness separately from its identity. -/
 open Makoto.S1 Schema Raw Full Goal Erased.Interleaved NativeProof
 open Table.Receipts
@@ -40,7 +40,32 @@ private def loopEdits (p : Schema.Program) (base : List UInt8) (files : List (Li
   let .success r := Calls.enter short 6 inputs ⟨32,2⟩ 46 | failed "skipped loop"
   unless r.value == number 3 .U32 do failed "unchanged result"
 
-private def check (path : String) (functions total : Nat) (loop : Bool := false) : IO Unit := do
+private def bindingEdits (p : Schema.Program) (base : List UInt8) (files : List (List File)) : IO Unit := do
+  let some f := p.fns[5]? | failed "function"
+  let some [a,b,c,d,e,h,i,r] := f.body | failed "bindings"
+  let .Ghost (.Let flagSlot predTerm) := b.kind | failed "predicate"
+  let .Ghost (.Let x nextTerm) := c.kind | failed "sum"
+  let .Ghost (.Let y later) := d.kind | failed "second sum"
+  let .Ghost (.AssertBy prop [inner,claim]) := e.kind | failed "scope"
+  let .Let innerDest innerRhs := inner.kind | failed "local"
+  let .Ghost (.Assert goal hint) := h.kind | failed "assertion"
+  let changed := {inner with kind := .Let innerDest {innerRhs with kind := .Int "0"}}
+  let edits := [(1,{b with kind := .Ghost (.Let flagSlot {predTerm with kind := .Bool true})}),
+    (2,{c with kind := .Ghost (.Let x {nextTerm with kind := .Int "0"})}),
+    (3,{d with kind := .Ghost (.Let y {later with kind := .Int "3"})}),
+    (4,{e with kind := .Ghost (.AssertBy prop [changed,claim])}),
+    (5,{h with kind := .Ghost (.Assert {goal with kind := .Bool false} hint)}),
+    (7,{r with kind := .Return (some (.Const (.Int "0" .U32)))})]
+  for (j,replacement) in edits do
+    let body := [a,b,c,d,e,h,i,r].set j replacement
+    let q := {p with fns := p.fns.set 5 {f with body := some body}}
+    let some (n,w) := Windows.CoreBytes.encode 512 (Schema.encode q) | failed "encoding"
+    let bytes := (List.range n).map fun k => (w >>> (8*k)).toUInt8
+    unless (Table.Reserved.assemble bytes id 64).isSome do
+      failed "binding mutation lost goals"
+    if (Table.Reserved.verify bytes base id 64 files).isSome then failed "false binding accepted"
+
+private def check (path : String) (functions total : Nat) (loop : Bool := false) (bindings : Bool := false) : IO Unit := do
   let dir := System.FilePath.mk path
   let read := fun file => do return (← IO.FS.readBinFile (dir / file)).data.toList
   let core ← read "core.json"
@@ -52,9 +77,11 @@ private def check (path : String) (functions total : Nat) (loop : Bool := false)
     for j in [:count] do
       row := row ++ [⟨← read s!"{i}.{j}.goal",← read s!"{i}.{j}.cert"⟩]
     proof := proof ++ [row]
-  let some (p,rows) := verify core base id 64 proof | failed "receipt replay"
+  let replay := if bindings then Table.Reserved.verify else verify
+  let some (p,rows) := replay core base id 64 proof | failed "receipt replay"
   unless p.fns.length == functions && proof.flatten.length == total do failed "coverage"
   if loop then loopEdits p base proof
+  if bindings then bindingEdits p base proof
   let some (first::second::rest) := proof[5]? | failed "function"
   let some (_,g::_) := rows[5]? | failed "goal"
   let some c := EvidenceRead.read first.bytes | failed "receipt"
@@ -69,16 +96,17 @@ private def check (path : String) (functions total : Nat) (loop : Bool := false)
       replace {first with goal := first.goal.reverse},
       altered {c with id := c.id ++ "0"},altered {c with base := c.base.reverse},
       altered {c with goal := c.goal.reverse},altered {c with profile := "makoto-linear/3"}] do
-    if (verify core base id 64 bad).isSome then failed "accepted edited file table"
-  if (verify (core ++ [0]) base id 64 proof).isSome then failed "changed program"
-  if (verify core base.reverse id 64 proof).isSome then failed "changed base"
+    if (replay core base id 64 bad).isSome then failed "accepted edited file table"
+  if (replay (core ++ [0]) base id 64 proof).isSome then failed "changed program"
+  if (replay core base.reverse id 64 proof).isSome then failed "changed base"
 
 def main (args : List String) : IO Unit := do
-  let [a,b,c,d,e] := args | failed "expected five release tables"
+  let [a,b,c,d,e,f] := args | failed "expected six release tables"
   check a 8 10
   check b 7 4
   check c 8 11
   check d 8 11
   check e 8 9 true
-  IO.println ("45 native receipts verified in five programs, " ++
-    "60 table edits, 10 input edits and 7 loop edits rejected")
+  check f 7 6 false true
+  IO.println ("51 native receipts verified in six programs, " ++
+    "72 table edits, 12 input edits, 7 loop edits and 6 binding edits rejected")

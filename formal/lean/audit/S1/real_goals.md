@@ -3677,7 +3677,7 @@ profile, supplied base and goal digest and the regenerated function,
 site, class and ordinal. The `--releases` run of [the driver](data_erased.py)
 also checks Core and evidence digests against independently verified
 local Ofudas. [The probe](DataErasedReceiptsProbe.lean) replayed all
-45 direct receipts from five programs and rejected 70 edits to the
+51 direct receipts from six programs and rejected 84 edits to the
 evidence tables and their inputs.
 The theorem assumes the release metadata supplied to it. The external
 Ofuda checks used unreviewed Linux releases under WSL.
@@ -3736,6 +3736,18 @@ sides of direct calls. [The countdown](DataErasedLoop.mkt) verified
 nine receipts, with [seven returns and 21 limits](DataErasedLoopProbe.lean)
 matching. The release probe rejected seven changed loops including
 a stalled counter and an incorrect return value.
+
+[The scalar rule](DataErasedBinding.lean) admits immutable integer
+and Boolean locals. It takes a machine integer copy's range from
+the executable slot. [The entry proof](DataErasedReserved.lean)
+checks the original questions against the complete regenerated
+list using empty reserved sequence slots. The base interpreter
+refuses unmodified scalar ghost declarations. Execution uses the
+checked slots and preserves the original code and contracts.
+[The fixture](DataErasedNumber.mkt) supplied six native receipts.
+[The probe](DataErasedNumberProbe.lean) matched five returns and
+15 limits and rejected 16 edits. Six altered programs regenerated
+all questions but failed release replay.
 
 [The fixed-width writer proof](DataErasedLittleVerify.lean) covers
 prost slots 20 and 21 on the original bytes. It checks the
@@ -4058,6 +4070,29 @@ same meaning for every function and declaration question. The
 function table from the existing Gate byte check. All four bodies
 stay in the ordinary interpreter, so no choices made by a residual
 scheduler affect this result.
+
+[The Windows check](HostTaskCoverageWindows.lean) starts from the
+complete contract route for each set of bytes. It adds the missing
+declaration checks. The six definition routes already establish these
+facts. Crypto supplies a question for each projection, TLS and the two
+array routes prove their examples, and the remaining routes require
+the scalar example checker. A route must rule out every specification
+or lemma it does not check. The theorem provides a model, then proves
+all declarations and the mixed table at every allocation cursor for
+every model of the decoded definitions. These entries do not hand off
+to the residual driver.
+
+[The probe](HostTaskCoverageWindowsProbe.lean) reads the 15 release
+inputs. The task replay checks the extra imports against the contract
+tree and stages Transfer's receipts again from its archive. Fourteen
+packages pass. Echo requires a separate proof after handoff.
+
+[The second launch](HostTaskEchoIssued.lean) checks both outcomes
+after either first reply. The descriptor and worker tape come from
+the parent. A new task takes the next free ID and the other live
+tasks keep their entries. This result needs the reached frame, the
+separation condition and the decoded launch and worker checks. It
+does not supply package goals for every possible schedule.
 
 ## Package checks for boxes and vectors
 

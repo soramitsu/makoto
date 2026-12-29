@@ -1,4 +1,4 @@
-import DataErasedSourceProof
+import DataGoalModel
 
 /-! An expression supplied as an integer argument must have an integer
     value, no formula truth, and no occurrences of bound names. These

@@ -1,4 +1,4 @@
-import DataErasedChoice
+import DataErasedBinding
 
 /-! Immutable snapshots of bounded integer arrays. Their logical image
     has the same list of elements as a slice. The executable store keeps
@@ -32,6 +32,7 @@ def capture (p : Program) (f : Func) (dst : Nat) (value : Spec)
     (n : Nat) (vers : List Nat) (σ : Sym) : Option Out := do
   guard (σ.low n)
   let binding := if (source value).isSome then array p f n vers σ.cur dst value
+    else if Binding.supported value.ty then Binding.bind p f n vers σ dst value
     else Ghost.bind p f n vers σ.cur dst value
   let (x,ws) ← binding
   return ⟨some ⟨σ.binders ++ [x],σ.facts ++ ws,σ.cur⟩,[],[],1,vers.set dst 1⟩
@@ -78,6 +79,8 @@ theorem learn (ok : capture p f dst value n vers σ = some o)
   have extended : ∃ u', Agree n u u' ∧ Holds p f ℓ u' ⟨σ.binders ++ [x],σ.facts ++ ws,σ.cur⟩ s := by
     split at made
     · exact copied made low h
+    split at made
+    · exact Binding.learned made low h
     · exact Ghost.sound made low h
   obtain ⟨u',same,after⟩ := extended
   exact ⟨rfl,_,rfl,u',agree.trans (same.less le),after⟩

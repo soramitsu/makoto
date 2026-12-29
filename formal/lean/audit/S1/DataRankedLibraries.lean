@@ -1,5 +1,5 @@
 import DataRankedBytes
-import DataRankedClosed
+import DataRankedFiniteFill
 
 /-! Find candidate ranks for individual definitions in canonical Core.
     Recheck the complete assignment after scheduling. The theorem
@@ -56,15 +56,22 @@ def main (paths : List String) : IO Unit := do
     unless Foundation.check p found pending u &&
         Foundation.closed p found (fun i => !closed.contains i) u do
       throw (IO.userError s!"invalid digit interpretation in {path}")
+    let unchecked := fun i => pending i && !FiniteChain.known p i
+    unless FiniteChain.check p unchecked u do
+      throw (IO.userError s!"invalid finite interpretation in {path}")
+    let mut extra := #[]
     let mut unresolved := #[]
     let mut recursive := #[]
     for (f,i) in p.specFns.zipIdx do
       let name := s!"{f.name.modName}::{f.name.name}"
-      if pending i then unresolved := unresolved.push name
+      if FiniteChain.known p i then extra := extra.push name
+      else if pending i then unresolved := unresolved.push name
       else if f.recursive then recursive := recursive.push name
     let ranked := p.specFns.zipIdx.countP fun (_,i) => !remaining i
     IO.println s!"{p.package} ranked {ranked}/{p.specFns.length} with {free.size} independent."
-    IO.println s!"{p.package} {p.specFns.length - unresolved.size}/{p.specFns.length} equations solved relative to {unresolved.size} remaining."
+    IO.println s!"{p.package} {p.specFns.length - unresolved.size - extra.size}/{p.specFns.length} equations solved relative to {unresolved.size + extra.size} remaining."
     IO.println s!"Independent of the remaining equations {closed.size}/{p.specFns.length}."
     IO.println s!"Solved recursions {recursive}"
+    IO.println s!"Finite recurrences with chosen solutions {extra}"
+    IO.println s!"After those choices {p.specFns.length - unresolved.size}/{p.specFns.length} solved, {unresolved.size} remaining."
     IO.println s!"Remaining {unresolved}"

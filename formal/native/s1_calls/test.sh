@@ -68,6 +68,17 @@ reject probe task-levels HostTaskCoverageProbe bad
 sed 's/24 stale/23 stale/' resume >bad
 reject probe task-levels HostTaskEchoResumeProbe bad
 reject probe task-levels HostTaskEchoResumeProbe gate
+printf '%s\n' 'Windows mixed contracts checked 58 bodies, 14 specs, 5 lemmas and 61 examples across 14 packages. Refused Echo, 3 added declarations, a changed packet and a missing row.' >windows
+printf '%s\n' 'Echo checked 4 second spawn outcomes, entered 2 new workers and refused 47 stale or short launches.' >issued
+"$bin" probe task-levels HostTaskCoverageWindowsProbe windows >result
+test "$(cat result)" = ok
+"$bin" probe task-levels HostTaskEchoIssuedProbe issued >result
+test "$(cat result)" = ok
+sed 's/58 bodies/57 bodies/' windows >bad
+reject probe task-levels HostTaskCoverageWindowsProbe bad
+sed 's/47 stale/46 stale/' issued >bad
+reject probe task-levels HostTaskEchoIssuedProbe bad
+reject probe task-levels HostTaskEchoIssuedProbe windows
 printf 'Echo rounds completed at ticks 27, 106 and 300 in both orders.\nEcho rounds checked split input, wraparound and 36 refused continuations.\nEcho worker rights: 6 complete releases, 12 occupied slots and 12 wrong handles refused.\nEcho worker ownership matched 26 prefixes and detected 18 edited task tables.\nEcho interleaving checked 13 parent conversions, 26 cutoffs and 3 resumed completions.\nEcho worker replay refused 5 live selections at zero budget or after a counter update.\nEcho deadlines checked 4 launch limits, 6 caller return limits and 6 exact seven-tick endings.\n' >rounds
 "$bin" probe echo-worker-clock HostCellContinuousRoundsProbe rounds >result
 test "$(cat result)" = ok

@@ -209,6 +209,34 @@ solve two digit definitions and an intervening caller with no remaining
 equations. They reject eight changes, including a conflicting assignment
 on a recognized function.
 
+### Integer recurrences with finitely many possible results
+
+An equation at a negative index can depend on an answer at a still
+smaller index. At each index, [the proof](DataRankedFinite.lean)
+keeps the answers admitting arbitrarily long continuations. These
+sets are nonempty because the step has finite range and every finite
+chain can be evaluated from its end. The proof chooses each successor
+within the next set. It requires no inverse for a step.
+
+[Forward substitution](DataRankedFiniteIndex.lean) supplies the
+nonnegative answers. [The argument proof](DataRankedCursor.lean)
+preserves the other arguments at recursive calls and checks the
+original equation on every list of images. [Machine bounds](DataRankedMachine.lean)
+establish finite ranges without enumerating any machine words in
+the executable recognizer. The checks for [a U64 bitwise OR](DataRankedFrame.lean)
+and [a conditional U16 result](DataRankedLiteral.lean) inspect the
+recursive arguments, bindings and absence of other calls.
+
+[The model](DataRankedFiniteRows.lean) supplies one interpretation
+of every recognized row. All solutions agree on calls with a
+nonnegative integer index and the specified argument list.
+[Completion](DataRankedFiniteFill.lean) extends the chosen solutions
+by the digit and ranked equations. A full model exists exactly when
+some choice of solutions and remaining values also satisfies the
+remaining equations in that completion. [The package check](DataRankedFinitePackage.lean)
+requires every equation covered. [Two equations](DataRankedFiniteCases.lean)
+passed and eight changes failed.
+
 ## Results
 
 | Check | What the result establishes |

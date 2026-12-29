@@ -37,6 +37,10 @@ scheduler_probes() {
 # This proof imports the clock tree but checks the graph of each Windows
 # package. Bind every probe input to its own release and verify it again
 # after the probe, including the provider releases for crypto and TLS.
+level_receipts() {
+    "$S1_CONTRACTS" "$1" transfer "$job/before-transfer/json" "$job/before-transfer/ofuda" \
+        "$reviewed/transfer.zip" "$tree/levels/transfer"
+}
 scheduler_levels() {
     packages=$("$S1_COMPARISON" packages windows-release)
     mkdir "$tree/levels"
@@ -44,6 +48,10 @@ scheduler_levels() {
     for item in $packages; do
         inventory "$item" "$job/before-$item"
         cp "$job/before-$item/json" "$tree/levels/$item.json"
+        if [ "$item" = transfer ]; then
+            mkdir "$tree/levels/transfer"
+            level_receipts stage >"$job/transfer-tag"
+        fi
         set -- "$@" "$tree/levels/$item.json"
     done
     cmp "$tree/echo.json" "$tree/levels/echo.json"
@@ -51,6 +59,10 @@ scheduler_levels() {
     for item in $packages; do
         cmp "$job/before-$item/json" "$tree/levels/$item.json"
         unchanged "$item"
+        if [ "$item" = transfer ]; then
+            level_receipts verify >"$job/transfer-after"
+            cmp "$job/transfer-tag" "$job/transfer-after"
+        fi
     done
 }
 scheduler_replay() {
@@ -103,7 +115,8 @@ scheduler_echo() {
         echo-dispatch) set -- "$(absolute "$setup")" "$tree" "$(absolute "$worker_tree")";;
         # The joined entry imports both the dispatch proof and composition records.
         echo-worker-clock) set -- "$(absolute "$dispatch")" "$tree";;
-        task-levels) set -- "$(absolute "$clock")" "$tree";;
+        # Reuse the package proofs with the declaration and scheduler table.
+        task-levels) set -- "$(absolute "$clock")" "$tree" "$(absolute "$contracts")";;
         *) fail "unknown scheduler job $task";;
     esac
     mkdir "$work"

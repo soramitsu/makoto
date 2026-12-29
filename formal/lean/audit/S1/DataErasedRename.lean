@@ -1,3 +1,4 @@
+import DataErasedSourceProof
 import DataErasedArguments
 
 /-! Specialize a proved obligation using caller slots and checked

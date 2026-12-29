@@ -20,6 +20,7 @@ PROOFS = (
     "DataErasedVarintPublicRoundtrip",
     "DataErasedDemand",
     "DataErasedTransfer",
+    "DataErasedReserved",
 )
 PARENTS = ("DataBytes", "DataGoalReturn", "DataCallPlaces", "DataGoalMeaning")
 TARGETS = (
@@ -236,6 +237,20 @@ TARGETS = (
     "Universal.valid",
     "Universal.allRows",
     "Universal.verified",
+    "Binding.roundtrip",
+    "Binding.mathFit",
+    "Binding.boolFit",
+    "Binding.fits",
+    "Binding.learned",
+    "Interleaved.Table.Reserved.original",
+    "Interleaved.Table.Reserved.prepared",
+    "Interleaved.Table.Reserved.declared",
+    "Interleaved.Table.Reserved.param",
+    "Interleaved.Table.Reserved.fitsAt",
+    "Interleaved.Table.Reserved.admissible",
+    "Interleaved.Table.Reserved.precondition",
+    "Interleaved.Table.Reserved.verified",
+    "Interleaved.Table.Reserved.executes",
     "Snapshot.asSlice",
     "Snapshot.copied",
     "Snapshot.learn",
@@ -614,6 +629,7 @@ def release_proofs(
     internal,
     switched,
     repeated,
+    bindings,
     fixture,
     nested,
     applied,
@@ -635,6 +651,7 @@ def release_proofs(
             internal,
             switched,
             repeated,
+            bindings,
             fixture,
             nested,
             applied,
@@ -646,11 +663,11 @@ def release_proofs(
         "changed tools",
     )
     expected = (
-        "45 native receipts verified in five programs, "
-        "60 table edits, 10 input edits and 7 loop edits rejected"
+        "51 native receipts verified in six programs, "
+        "72 table edits, 12 input edits, 7 loop edits and 6 binding edits rejected"
     )
     require(
-        execute(tree, "DataErasedReceiptsProbe.lean", *inputs[:5]) == [expected],
+        execute(tree, "DataErasedReceiptsProbe.lean", *inputs[:6]) == [expected],
         "receipt replay changed",
     )
     print(expected)
@@ -659,7 +676,7 @@ def release_proofs(
         "28 invalid derivations, 4 wrong maps and 32 incomplete or changed tables rejected"
     )
     require(
-        execute(tree, "DataErasedSourceProofProbe.lean", *inputs[5:]) == [proven],
+        execute(tree, "DataErasedSourceProofProbe.lean", *inputs[6:]) == [proven],
         "lemma release replay changed",
     )
     print(proven)
@@ -788,6 +805,7 @@ def production(
     internal,
     switched,
     repeated,
+    bindings,
     applied,
     expression,
 ):
@@ -851,6 +869,7 @@ def production(
         (internal, ["5", "6"]),
         (switched, ["5", "6"]),
         (repeated, ["5", "6"]),
+        (bindings, ["5"]),
         (applied, ["5", "6"]),
         (expression, ["5", "6"]),
         (prost, ["20"]),
@@ -895,6 +914,7 @@ def check(args):
     internal = compile_package(tree, compiler, "ghostbranch", "DataErasedBranch")
     switched = compile_package(tree, compiler, "ghostswitch", "DataErasedSwitch")
     repeated = compile_package(tree, compiler, "ghostloop", "DataErasedLoop")
+    bindings = compile_package(tree, compiler, "ghostnumber", "DataErasedNumber")
     applied = compile_package(tree, compiler, "ghostapply", "DataErasedTransfer")
     expression = compile_package(tree, compiler, "ghostexpr", "DataErasedExpression")
     reject_assumption(tree, compiler)
@@ -922,6 +942,7 @@ def check(args):
             internal,
             switched,
             repeated,
+            bindings,
             applied,
             expression,
             *changes,
@@ -952,6 +973,7 @@ def check(args):
         internal,
         switched,
         repeated,
+        bindings,
         applied,
         expression,
     )
@@ -1053,6 +1075,13 @@ def check(args):
     loops = execute(tree, "DataErasedLoopProbe.lean", repeated)
     counted = "9 loop goals, 7 matched returns and 21 matched limits"
     require(loops and loops[-1] == counted, "executable loop result changed")
+    local_rows = execute(tree, "DataErasedNumberProbe.lean", bindings)
+    local_cases = (
+        "6 binding goals, 5 matched returns, 15 matched limits and 16 rejected edits"
+    )
+    require(
+        local_rows and local_rows[-1] == local_cases, "ghost binding results changed"
+    )
     transfer = execute(tree, "DataErasedTransferProbe.lean", applied, expression)
     uses = (
         "8 caller goals, 2 transferred laws, 8 matched returns, 8 limits, "
@@ -1098,18 +1127,19 @@ def check(args):
         + stronger[:-1]
         + branches[:-1]
         + loops[:-1]
+        + local_rows[:-1]
         + transfer[:-1]
         + writers[:-1]
         + callees[:-1]
         == expected
-        and len(expected) == 588,
+        and len(expected) == 595,
         "ordered Ukehi obligations changed",
     )
     require(
         all(p.read_bytes() == data for p, data in files.items()), "changed Core bytes"
     )
     print(
-        "538 Ukehi rows matched, 7 additional nested sites, 24 scalar goals proved, "
+        "544 Ukehi rows matched, 7 additional nested sites, 24 scalar goals proved, "
         "4 executions and 22 rejected edits"
     )
     print(summary)
@@ -1123,6 +1153,7 @@ def check(args):
     print(checks)
     print(fork)
     print(counted)
+    print(local_cases)
     print(uses)
     print(written)
     print(caller)
@@ -1137,6 +1168,7 @@ def check(args):
             internal,
             switched,
             repeated,
+            bindings,
             fixture,
             nested,
             applied,
@@ -1162,6 +1194,6 @@ if __name__ == "__main__":
     parser.add_argument(
         "--releases",
         action="store_true",
-        help="also rebuild, verify and replay nine local unreviewed native releases (requires KAMOTSU)",
+        help="also rebuild, verify and replay ten local unreviewed native releases (requires KAMOTSU)",
     )
     check(parser.parse_args())

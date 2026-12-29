@@ -109,6 +109,24 @@ reject scheduler_probes post.json gate.json
     task=task-levels
     clock=$PWD/clock
     S1_COMPARISON=level_packages
+    S1_CONTRACTS=check_transfer
+    reviewed=$PWD
+    check_transfer() {
+        test "$2" = transfer
+        test "$3" = "$job/before-transfer/json"
+        test "$4" = "$job/before-transfer/ofuda"
+        test "$5" = "$reviewed/transfer.zip"
+        test "$6" = "$tree/levels/transfer"
+        case "$1" in
+            stage) cp "$3" "$6/core.json"; echo row >"$6/receipt";;
+            verify)
+                cmp "$3" "$6/core.json"
+                test "$(cat "$6/receipt")" = row
+                if [ "$test_case" = tag ]; then echo changed; fi;;
+            *) exit 2;;
+        esac
+        echo accepted
+    }
     mkdir -p "$clock"
     echo core >"$clock/echo.json"
     scheduler_inputs "$after"
@@ -116,27 +134,31 @@ reject scheduler_probes post.json gate.json
     reject scheduler_inputs "$after"
     level_packages() {
         test "$1" = packages && test "$2" = windows-release
-        printf '%s\n' echo crypto tls
+        printf '%s\n' echo crypto tls transfer
     }
     inventory() { mkdir "$2"; cp "$source/$1" "$2/json"; }
     unchanged() { cmp "$source/$1" "$job/before-$1/json"; }
     scheduler_probes() {
-        test "$#" = 3
+        test "$#" = 4
         test "$1" = "$tree/levels/echo.json"
         test "$2" = "$tree/levels/crypto.json"
         test "$3" = "$tree/levels/tls.json"
+        test "$4" = "$tree/levels/transfer.json"
+        cmp "$4" "$tree/levels/transfer/core.json"
         if [ -n "$edit" ]; then echo changed >"$edit"; fi
     }
     source=$PWD/core
     mkdir "$source"
-    for item in echo crypto tls; do echo core >"$source/$item"; done
-    for test_case in good snapshot release echo; do
+    for item in echo crypto tls transfer; do echo core >"$source/$item"; done
+    for test_case in good snapshot release echo receipt tag; do
         tree=$PWD/$test_case
         job=$tree/job
         mkdir -p "$job"
         echo core >"$tree/echo.json"
         case "$test_case" in
             good) edit=''; scheduler_levels; continue;;
+            receipt) edit=$tree/levels/transfer/receipt;;
+            tag) edit='';;
             snapshot) edit=$tree/levels/crypto.json;;
             release) edit=$source/tls;;
             echo) echo different >"$tree/echo.json"; edit='';;

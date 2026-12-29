@@ -14,7 +14,7 @@ def leaf (p : Program) (f : Func) (entry : List (Option Term)) (fuel : Nat)
     (x : Stmt) : Nat → List Nat → Sym → Option Out :=
   match x.kind with
   | .Ghost k@(.If ..) | .Ghost k@(.AssertBy ..) | .Ghost k@(.AssertForall ..)
-  | .Ghost k@(.Match ..) =>
+  | .Ghost k@(.Match ..) | .Ghost k@(.Assert ..) | .Ghost k@(.LemmaCall ..) =>
     action p f entry fuel x.site k
   | .Ghost (.Let dst v) => Snapshot.capture p f dst v
   | _ => Goal.stmt p f entry x

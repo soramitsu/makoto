@@ -25,7 +25,7 @@ namespace Scoped
 def finalize (p : Program) (f : Func) (entry : List (Option Term)) (go : Walk)
     (site : Nat) (t : Term) (steps : List GhostStmt) (σ : Sym) : Option (List Obligation) :=
   match Named.parse steps with
-  | some input => Named.check p f σ (σ.withGhosts f entry) site t input
+  | some input => Named.check p f σ (Binding.environment f entry σ) site t input
   | none => do
     let inner ← go σ steps
     return inner.goals ++ [(inner.apply σ).raise site .assertion t]
