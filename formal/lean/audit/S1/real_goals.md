@@ -3054,6 +3054,18 @@ separate cooperative model posts the notification to task one. Neither
 model establishes shutdown of a live Windows listener or a successful
 host close. The checked listener close reply is −1.
 
+[The worker-first proof](HostCellFiniteFinish.lean) joins the
+scheduled load of one to the parent control trace. At depth three,
+one allowance at entry covers all 167 transitions, including the break
+at site 71, drops of locals 17 and 12 at sites 74 and 75, and the
+return of zero at site 76. [The threshold](HostCellFiniteThreshold.lean)
+is 132 ticks. Every smaller step allowance faults on this advice.
+[The ownership projection](HostCellFiniteRetire.lean) requires the
+worker to be done and the two wrapper names to differ. The counter
+and mutex releases leave no registry entry. This projection is
+separate from the control replay. An earlier load of zero still
+needs the park, wake and repeat of the comparison.
+
 ## Package checks for boxes and vectors
 
 [The step comparison](HostHeapStepBudget.lean) applies to every

@@ -10,8 +10,8 @@ set_option maxHeartbeats 4500000
 variable {C : Type} {cur : Cursor C} {p : Schema.Program} {b d : Budget} {a : Advice}
   {c t : Config C} {xs : List Advice}
 
-theorem continuedBound (early : c.ticks ≤ b.steps)
-    (ok : continuing (step cur p b a c).status = true) :
+theorem withinBudget (early : c.ticks ≤ b.steps)
+    (ok : (step cur p b a c).status ≠ .abort .steps) :
     (step cur p b a c).state.ticks ≤ b.steps := by
   unfold step at ok ⊢
   cases top : c.live.stack with
@@ -46,6 +46,26 @@ theorem continuedBound (early : c.ticks ≤ b.steps)
         split <;> try exact early
         split <;> exact early
       · exact early
+
+theorem continuedBound (early : c.ticks ≤ b.steps)
+    (ok : continuing (step cur p b a c).status = true) :
+    (step cur p b a c).state.ticks ≤ b.steps := by
+  apply withinBudget early
+  intro bad
+  rw [bad] at ok
+  contradiction
+
+theorem returnedBound (early : c.ticks ≤ b.steps) (ok : run cur p b c xs = (.returned,t)) :
+    t.ticks ≤ b.steps := by
+  induction xs generalizing c with
+  | nil => cases ok
+  | cons a xs ih =>
+    rw [run] at ok
+    split at ok
+    · rename_i active
+      exact ih (continuedBound early active) ok
+    · obtain ⟨done,rfl⟩ := Prod.mk.inj ok
+      exact withinBudget early (by rw [done]; decide)
 
 theorem runBound (early : c.ticks ≤ b.steps) (ok : run cur p b c xs = (.running,t)) :
     t.ticks ≤ b.steps := by
@@ -113,6 +133,8 @@ theorem insufficient (start : c.ticks = 0) (depth : d.depth = b.depth)
   · exact stop
   · exact False.elim ((Nat.not_le.mpr short) (runBound (by rw [start]; omega) (same.trans ok)))
 
+#print axioms withinBudget
+#print axioms returnedBound
 #print axioms continuedBound
 #print axioms runBound
 #print axioms stepEither

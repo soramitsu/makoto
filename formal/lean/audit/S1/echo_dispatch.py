@@ -13,7 +13,7 @@ ROOTS = [
     "HostCellOwners",
     "HostCellRunBoth",
     "HostCellDeclineBytes",
-    "HostCellFiniteResults",
+    "HostCellFiniteFinish",
     "HostEchoListenContract",
     "HostCellLifetimeProbe",
     "HostCellRetireExit",
@@ -133,6 +133,14 @@ PENDING = [
     "HostCellFiniteOrder",
     "HostCellFiniteBound",
     "HostCellFiniteResults",
+    "HostCellFiniteRetirePool",
+    "HostCellFiniteRetireOwners",
+    "HostCellFiniteRetire",
+    "HostCellFiniteTrace",
+    "HostCellFiniteEnding",
+    "HostCellFiniteReturn",
+    "HostCellFiniteThreshold",
+    "HostCellFiniteFinish",
     "HostEchoListenReplay",
     "HostEchoListenDrive",
     "HostEchoListenEntry",
@@ -143,7 +151,15 @@ PENDING = [
 STEP = "HostLive.StaticFlow.CellStep"
 ACCEPT = STEP + ".Mutex.Accept"
 TARGETS = {
-    "Raw": "continuedStep continuedRun continuedBound runBound stepEither runEither insufficient",
+    "Raw": (
+        "continuedStep continuedRun withinBudget returnedBound continuedBound runBound "
+        "stepEither runEither insufficient"
+    ),
+    ACCEPT + ".Finite.Trace": "ordinary setup visit toSpawn",
+    ACCEPT + ".Finite.Ending": "post ordinary afterGrant ended execution fromBytes",
+    ACCEPT + ".Finite.Retire": (
+        "advance polledResident beforePoll aligned released erasedBoth cleanup fromBytes"
+    ),
     ACCEPT + ".Again": (
         "effects instructions recovered twiceFromBytes liftRun issued answers branch secondFork "
         "job quietInput quietLive quietSpawn exhausted cutoff jobs Lane.bound Lane.move "
@@ -213,6 +229,14 @@ TARGETS = {
     "toPath continuation original allowance scheduledAllowance Allowance.whole",
 }
 CONTROLS = {
+    "HostCellFiniteFinishProbe": [
+        "Echo finite return: 167 transitions, 132 ticks, counter then mutex, result 0.",
+        "Echo finite return checked 4 budgets and rejected 132 shortages, early poll and 4 edits.",
+    ],
+    "HostCellFiniteRetireProbe": [
+        "Echo finite retirement cleared cells 2 and 1 after the poll for 3 sets of wrapper names.",
+        "Echo finite retirement rejected 12 edits and duplicate wrapper names.",
+    ],
     "HostEchoListenProbe": [
         "Echo checked nonallocating paths for entries 8, 9 and 10 and rejected 6 threshold edits.",
         "Echo failed listen checked 24 returns with two EnvGet calls, Listen and exit code 1.",

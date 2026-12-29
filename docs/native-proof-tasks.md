@@ -19871,7 +19871,7 @@ python3 -B "$audit/echo_dispatch.py" --jobs 3 --work /tmp/s1-echo-dispatch \
 ```
 
 [The dispatch audit](../formal/lean/audit/S1/real_goals.md#echo-first-accept-and-worker-dispatch)
-checked 2,259 theorem declarations and 21 executable probes. After two
+checked 2,414 theorem declarations and 23 executable probes. After two
 grants, the parent takes 26 ordinary transitions to the first launch.
 The same scheduler handles refusal and grant. On grant, task 2 enters
 function 7 with both shared handles. The independent raw control replay
@@ -19952,9 +19952,19 @@ covers the granted fork on this input. The four possible poll positions
 read zero, zero, one and one. The parent reaches its limit at site 72
 or 71 within five scheduler turns. The worker can return at tick 28.
 The probe checked 11 cooperative wake states and ten negative controls.
-Wake delivery remains a separate model. Open work includes completing
-the listener shutdown, reclaiming the registry, handling complete
-lines through the worker update, and arbitrary scheduling and inputs.
+Wake delivery remains a separate model.
+
+[The worker-first return](../formal/lean/audit/S1/HostCellFiniteFinish.lean)
+starts with the same bytes, both cell grants and the worker grant.
+After the worker returns, the parent reads one, breaks at site 71,
+drops the counter and mutex in that order, and returns zero. At depth
+three the raw control trace takes 167 transitions and exactly 132 ticks.
+The probe exercised four sufficient budgets, all 132 smaller budgets,
+an early poll and four changed cursors. [The ownership projection](../formal/lean/audit/S1/HostCellFiniteRetire.lean)
+clears both registry entries for distinct wrapper names. The listener
+close reply remains −1. Still open are the early-poll continuation,
+complete lines through the worker update, and arbitrary scheduling
+and host inputs.
 Echo remains outside the complete package count.
 
 ### Remaining source-soundness work
