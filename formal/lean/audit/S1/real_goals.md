@@ -4330,6 +4330,42 @@ at depth three with 65 steps preserves the memory and executes one
 more charged operation. The original scheduler fault still rules
 out certification. A lock refusal with time left fails this test.
 
+### Echo entry and service allowances
+
+[The transcript reduction](HostMixedSelected.lean) covers the
+inspected parent using the separately budgeted worker. It asks for
+absence of reported faults after successful setup, the scheduler
+duties of matching listener transcripts and the remaining unrecorded
+inputs. A failed listen and an ordinary limit before handoff require
+no scheduler continuation.
+
+[The checked setup](HostTaskClockSetup.lean) takes the actual
+host request. For a successful setup [the clock classification](HostTaskClockChoices.lean)
+fixes the result before the first spawn. Through tick 28 the ordinary
+interpreter returns a limit. From 29 through 56 the scheduler is
+forced to report a limit fault. From 57 it takes seven selections to
+reach the same launch state. [The launch proof](HostMixedVerdict.lean)
+uses the checked entrants to rule out deadlock on the suffix.
+Explicit fault exclusion remains necessary.
+
+[The spawn check](HostTaskClockSpawn.lean) charges five ticks on
+both parent continuations for every possible task identifier. It
+also proves that the launch instructions can be replayed at the
+requested allowance when the stack depth matches the recorded one.
+The first launch needs 62 ticks. A second observed launch needs 84.
+Both overlong calls stop before allocating a new task.
+
+[An explicit service allowance](HostTaskClockProvision.lean) may
+extend the deadline at handoff. It retains the original tick count,
+control, host memory and tape. This is a different driver from the
+one that faults in the 29 through 56 window. The ordinary scan still
+uses the entry allowance. For the fixed grant input,
+[the package rule](HostTaskClockAllocation.lean) takes a service
+minimum of at least 57 and uses the larger of that minimum and the
+entry ceiling. It requires fault exclusion at every such ceiling,
+including failures of the first spawn, and the original obligations
+on all other inputs. It establishes no successful minimum by itself.
+
 ## Package checks for boxes and vectors
 
 [The step comparison](HostHeapStepBudget.lean) applies to every

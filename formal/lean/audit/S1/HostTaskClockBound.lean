@@ -79,6 +79,10 @@ theorem ordinaryNext (ok : (ordinary b q act).action = .next u) :
     cases eq
     exact ⟨running,fits⟩
   | fault => cases ok
+  | spawn =>
+    simp only [ordinary] at ok
+    obtain ⟨_,_,eq⟩ := nextBound ok
+    contradiction
   | _ =>
     simp only [ordinary] at ok
     split at ok <;> cases ok

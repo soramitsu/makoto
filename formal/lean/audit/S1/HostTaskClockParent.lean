@@ -58,6 +58,9 @@ def option (p : Schema.Program) (b : Raw.Budget) (q : Mutex.Start) (k : Tasks.Ki
 def ordinary (b : Raw.Budget) (q : Mutex.Start) : Mutex.Act → Decision
   | .fault why => .proceed (.fault why)
   | .next u => bound b q u.ctrl.ticks (.next u)
+  -- Every offered parent continuation has the same clock on denial
+  -- and every possible task id. HostTaskClockSpawn proves this below.
+  | .spawn tag child k => bound b q (k none).ctrl.ticks (.spawn tag child k)
   | act => if spent Raw.machine b q.ctrl then .exhausted else .proceed act
 
 def classify (p : Schema.Program) (b : Raw.Budget) (q : Mutex.Start) (act : Mutex.Act) : Decision :=

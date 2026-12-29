@@ -79,6 +79,31 @@ reject probe task-levels HostTaskCoverageWindowsProbe bad
 sed 's/47 stale/46 stale/' issued >bad
 reject probe task-levels HostTaskEchoIssuedProbe bad
 reject probe task-levels HostTaskEchoIssuedProbe windows
+printf '%s\n' 'Echo replayed 6 clock cutoffs, 1 early return, 1 checkpoint and all 4 setup allocations. Refused 2 descriptor changes and 4 absent-task selections.' >selected
+"$bin" probe task-levels HostMixedSelectedProbe selected >result
+test "$(cat result)" = ok
+sed 's/6 clock/5 clock/' selected >bad
+reject probe task-levels HostMixedSelectedProbe bad
+printf '%s\n' 'Echo listener checked a 26-site path on 8 short clocks and 5 paid clocks, preserved both cells at 2 allocation offsets and rejected 7 changes.' >packet
+"$bin" probe task-levels HostTaskClockSetupProbe packet >result
+test "$(cat result)" = ok
+sed 's/8 short/7 short/' packet >bad
+reject probe task-levels HostTaskClockSetupProbe bad
+printf '%s\n' 'Echo forced prefix matched 1 ordinary limit, 9 scheduler limits and 1 launch. Checked 50 parent selections and rejected 50 premature worker selections.' >limits
+"$bin" probe task-levels HostTaskClockChoicesProbe limits >result
+test "$(cat result)" = ok
+sed 's/50 parent/49 parent/' limits >bad
+reject probe task-levels HostTaskClockChoicesProbe bad
+printf '%s\n' 'Echo retained 1 ordinary limit and 3 service limits. Checked 4 paid spawns with both results at tick 62 and no clock reset.' >provision
+"$bin" probe task-levels HostTaskClockProvisionProbe provision >result
+test "$(cat result)" = ok
+sed 's/tick 62/tick 61/' provision >bad
+reject probe task-levels HostTaskClockProvisionProbe bad
+printf '%s\n' 'Echo rejected 1 spent and 4 overlong initial offers on both choices. Checked 3 paid launches, both reply paths, 5 reply values and 2 repeated launch clocks.' >issued
+"$bin" probe task-levels HostTaskClockSpawnProbe issued >result
+test "$(cat result)" = ok
+sed 's/4 overlong/3 overlong/' issued >bad
+reject probe task-levels HostTaskClockSpawnProbe bad
 printf '%s\n' 'Echo checked mutex and atomic setup, refused 4 constructor changes, witnessed limits on both 3-selection suffixes.' >setup
 "$bin" probe task-levels HostMixedSetupProbe setup >result
 test "$(cat result)" = ok

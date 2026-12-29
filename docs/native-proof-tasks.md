@@ -37733,8 +37733,8 @@ allows equal levels on calls and lock callbacks. Both check targets
 and effects. The [pricing rule](../formal/lean/audit/S1/HostTaskAllowance.lean)
 reserves enough for a new worker even if it starts at tick zero.
 
-The kernel replay checked 2,950 declarations and 676 named conclusions
-in 188 modules. Strict descent passed 251 edges in 14 Windows packages.
+The kernel replay checked 3,343 declarations and 788 named conclusions
+in 218 modules. Strict descent passed 251 edges in 14 Windows packages.
 It refused recursive `workspace` and two inserted cycles in Echo.
 The spawn check passed all 255 edges in all 15 packages and both
 same-task cycles. It rejected direct and indirect spawn cycles.
@@ -37897,6 +37897,21 @@ Worker 2 exhausted 64 steps and replayed through tick 65 at unchanged
 depth. A lock refusal with time remaining was rejected as a step
 abort. The service proof still needs the scheduler suffixes, the
 other inputs and the original clock-29 obligation.
+
+The scheduler command above also covers [the service allowance](../formal/lean/audit/S1/real_goals.md#echo-entry-and-service-allowances).
+For checked two-grant setups, the entry clock alone gives an ordinary
+limit through 28, a forced scheduler limit from 29 to 56 and a launch
+state from 57. The probes replayed 26 sites at eight short and five
+sufficient clocks. They checked 50 parent selections and rejected 50
+early worker selections. The spawn checks covered ticks 57 through 64
+and the repeated offer at 83 and 84. Both parent replies take five
+ticks, regardless of task ID.
+
+An explicitly budgeted service can take over at the unchanged handoff.
+The probe retained an ordinary limit and three service limits and
+checked four spawns on both reply paths. The package reduction still
+needs absence of reported faults at every covered service clock and
+the duties for other tapes, inputs and allocation oracles.
 
 #### Erased assertions and lemma calls
 
