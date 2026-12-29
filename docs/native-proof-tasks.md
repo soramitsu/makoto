@@ -20255,6 +20255,34 @@ terminal result. No fairness assumption is needed. The probe covered
 It rejected two parser changes and 21 absent tasks. The 64-tick
 bound does not establish behavior of a server with unbounded time.
 
+#### Erased assertions and lemma calls
+
+```sh
+python3 -B "$audit/data_erased.py" --jobs 3 --work /tmp/s1-erased \
+  --compiler "$PWD/target/release/makotoc" --proof /tmp/s1-package \
+  --echo /tmp/s1-task/inputs/echo.json
+```
+
+[The ghost block proof](../formal/lean/audit/S1/DataErasedBlock.lean)
+joins both guarded arms, including nested assertions and lemma calls.
+[The execution rule](../formal/lean/audit/S1/DataErasedBytes.lean)
+uses the decoded function, the call logic and its typed entry state.
+[The erasure theorem](../formal/lean/audit/S1/DataErasedControl.lean)
+keeps the locals unchanged through a ghost prefix while charging the
+steps, driver fuel and history. The proof assumes enough room for
+the prefix.
+
+The audit checked 92 declarations. The production printer and the
+Lean generator agreed on 77 ordered body questions, including 30
+for the newly accepted prost functions at slots 41, 42 and 44,
+40 for Echo and seven for the fixture. Seven further branch sites
+were checked separately. [The scalar check](../formal/lean/audit/S1/DataErasedScalar.lean)
+proved all nine fixture goals including two lemma laws. The probe
+checked four executions and 22 rejected edits. The compiler replayed
+1,408 prost, 502 amount and nine fixture obligations. General bindings
+inside proof blocks, assumptions, quantification and pattern matching
+remain open, as does the package proof for these libraries.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)

@@ -1,0 +1,107 @@
+import DataErasedBlock
+
+/-! The proof-only generator keeps the existing symbolic state and
+    machine cursor. Claims generated inside a ghost block justify one
+    erased executable instruction, including under the call logic. -/
+namespace Makoto.S1.Raw.Full.Goal.Erased
+open Schema
+set_option autoImplicit false
+set_option maxHeartbeats 6500000
+set_option maxRecDepth 8192
+
+def statement (p : Program) (f : Func) (entry : List (Option Term)) (fuel : Nat)
+    (x : Stmt) : Nat → List Nat → Sym → Option Out :=
+  match x.kind with
+  | .Ghost k@(.If ..) | .Ghost k@(.AssertBy ..) => action p f entry fuel x.site k
+  | _ => Goal.stmt p f entry x
+
+def block (p : Program) (f : Func) (entry : List (Option Term)) (fuel : Nat) :
+    Block → Nat → List Nat → Sym → Option Out
+  | [],_,vers,σ => some ⟨some σ,[],[],0,vers⟩
+  | x::xs,n,vers,σ => do
+    let a ← statement p f entry fuel x n vers σ
+    match a.next with
+    | none => guard xs.isEmpty; return a
+    | some τ =>
+      let b ← block p f entry fuel xs (n+a.used) a.vers τ
+      return ⟨b.next,a.exits ++ b.exits,a.goals ++ b.goals,a.used+b.used,b.vers⟩
+
+variable {p : Program} {f : Func} {entry : List (Option Term)}
+    {site fuel : Nat} {k : GhostKind} {span : Span} {s : Store} {st : Static.St}
+
+theorem erased (f : Func) (s : Store) (k : GhostKind) :
+    Full.perform f s (.Ghost k) = .ok {data := s} ∧
+    Calls.inside f s (.Ghost k) = .ok {data := s} := ⟨rfl,rfl⟩
+
+theorem staticStep (m : Static.Models p f st s) :
+    Static.Safe (Full.perform f s (.Ghost k)) (Static.After p f st) := ⟨rfl,rfl,m⟩
+
+variable [Meaning] {Q : Store → Value → Prop} {L : Logic p f Q} {ini : Nat → Image}
+    {x : Stmt} {xs : Block}
+
+theorem erasedStep :
+    Steps L entry ini ⟨.Ghost k,site,span⟩ (action p f entry fuel site k) := by
+  intro c vers σ o N ρ0 ℓ ok good base w next found n s stack ⟨ρ,agree,h⟩ lands
+  simp only [action,Option.bind_eq_bind,Option.bind_eq_some_iff,Static.guarded,
+    Option.pure_def,Option.some.injEq] at ok
+  obtain ⟨_,_,added,seen,rfl⟩ := ok
+  have now := add h (checked (valid p f entry fuel) seen good h)
+  refine instruct found (fun _ _ _ _ eq => by cases eq) ?_ ?_ ?_
+  · intro e bad
+    contradiction
+  · intro d ran _ _
+    cases ran
+    exact ⟨.block next::stack,rfl,fun m le =>
+      (lands m le).next (added.apply σ) rfl s ⟨ρ,agree,now⟩⟩
+  · intro d v ran someValue _
+    cases ran
+    contradiction
+
+theorem extend (ordinary : Steps L entry ini x (Goal.stmt p f entry x)) :
+    Steps L entry ini x (statement p f entry fuel x) := by
+  obtain ⟨op,site,span⟩ := x
+  cases op <;> first | exact ordinary | skip
+  case Ghost g =>
+    cases g <;> first | exact ordinary | exact erasedStep
+
+theorem sequence (one : Steps L entry ini x (statement p f entry fuel x))
+    (rest : Runs L entry ini xs (block p f entry fuel xs)) :
+    Runs L entry ini (x::xs) (block p f entry fuel (x::xs)) := by
+  intro c vers σ o N ρ0 ℓ ok good base w code n s k h lands
+  obtain ⟨next,found,code⟩ := viewed code
+  simp only [block,Option.bind_eq_bind,Option.bind_eq_some_iff] at ok
+  obtain ⟨a,okA,ok⟩ := ok
+  cases eq : a.next with
+  | none =>
+    rw [eq] at ok
+    simp only [Option.bind_eq_some_iff,Static.guarded,Option.pure_def,Option.some.injEq] at ok
+    obtain ⟨_,_,rfl⟩ := ok
+    exact one c vers σ a N ρ0 okA good base w next found n s k h fun n' le =>
+      ⟨fun τ eq' => by rw [eq] at eq'; contradiction,(lands n' le).exits⟩
+  | some τ =>
+    rw [eq] at ok
+    simp only [Option.bind_eq_some_iff,Option.pure_def,Option.some.injEq] at ok
+    obtain ⟨b,okB,rfl⟩ := ok
+    refine one c vers σ a N ρ0 okA good.left base w next found n s k h fun n' le =>
+      ⟨fun τ' eq' s' h' => ?_,fun x inside => ?_⟩
+    · rw [eq] at eq'; cases eq'
+      exact rest _ _ _ b N ρ0 okB good.right ⟨by have := base.le; omega,base.past⟩ next code n' s' k h' fun n'' le' =>
+        ⟨(lands n'' (by omega)).next,fun x inside => (lands n'' (by omega)).exits x (List.mem_append_right _ inside)⟩
+    · exact (lands n' le).exits x (List.mem_append_left _ inside)
+
+theorem every (finite : L.tot = true → f.mayDiverge = false) (post : ∀ t v, Post p f ini t v → Q t v)
+    (falls : ∀ vs, Less (size p f (inputs vs)) (size p f ini) → L.low vs)
+    (code : Block) (within : ∀ i ∈ calleesIn code, L.may i) :
+    Runs L entry ini code (block p f entry fuel code) := by
+  induction code with
+  | nil => exact nothing
+  | cons x xs ih =>
+    exact sequence (extend (each finite post falls x
+        fun i m => within i (by simp only [calleesIn,List.mem_append]; exact .inl m)))
+      (ih fun i m => within i (by simp only [calleesIn,List.mem_append]; exact .inr m))
+
+#print axioms erased
+#print axioms staticStep
+#print axioms erasedStep
+#print axioms every
+end Makoto.S1.Raw.Full.Goal.Erased
