@@ -57,6 +57,17 @@ reject probe task-levels HostTaskEchoWitnessProbe bad
 sed 's/3 wrong results/2 wrong results/' stops >bad
 reject probe task-levels HostTaskEchoWitnessProbe bad
 reject probe task-levels HostTaskEchoWitnessProbe levels
+printf '%s\n' 'Gate mixed driver checked 4 returns, 16 limits, 2 invalid requests and 1 changed packet.' >gate
+printf '%s\n' 'Echo resumed 2 parents, checked 2 counter values and refused 24 stale or short continuations.' >resume
+"$bin" probe task-levels HostTaskCoverageProbe gate >result
+test "$(cat result)" = ok
+"$bin" probe task-levels HostTaskEchoResumeProbe resume >result
+test "$(cat result)" = ok
+sed 's/16 limits/15 limits/' gate >bad
+reject probe task-levels HostTaskCoverageProbe bad
+sed 's/24 stale/23 stale/' resume >bad
+reject probe task-levels HostTaskEchoResumeProbe bad
+reject probe task-levels HostTaskEchoResumeProbe gate
 printf 'Echo rounds completed at ticks 27, 106 and 300 in both orders.\nEcho rounds checked split input, wraparound and 36 refused continuations.\nEcho worker rights: 6 complete releases, 12 occupied slots and 12 wrong handles refused.\nEcho worker ownership matched 26 prefixes and detected 18 edited task tables.\nEcho interleaving checked 13 parent conversions, 26 cutoffs and 3 resumed completions.\nEcho worker replay refused 5 live selections at zero budget or after a counter update.\nEcho deadlines checked 4 launch limits, 6 caller return limits and 6 exact seven-tick endings.\n' >rounds
 "$bin" probe echo-worker-clock HostCellContinuousRoundsProbe rounds >result
 test "$(cat result)" = ok

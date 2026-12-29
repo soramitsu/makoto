@@ -27,11 +27,13 @@ theorem keep (fixed : Nat → Bool) (M N : Meaning) : Same (overlay fixed M N) N
   have miss : fixed i = false := by simpa [rest] using h
   exact ⟨if_neg (by simp [miss]),if_neg (by simp [miss])⟩
 
-theorem transfer (ok : check p fixed u = true) (right : Extend.Holds p (rest fixed) N) (M : Meaning) :
+theorem transfer
+    (ok : (p.specFns.zipIdx.all fun (f,i) => fixed i || says (rest fixed) f.body) = true)
+    (right : Extend.Holds p (rest fixed) N) (M : Meaning) :
     Extend.Holds p (rest fixed) (overlay fixed M N) := by
   intro i f xs hit take
   obtain ⟨val,truth⟩ := keep fixed M N i take
-  have row := List.all_eq_true.mp (Bool.and_eq_true_iff.mp ok).2 (f,i)
+  have row := List.all_eq_true.mp ok (f,i)
     (List.mem_zipIdx_iff_getElem?.mpr hit)
   have miss : fixed i = false := by simpa [rest] using take
   have calls : says (rest fixed) f.body = true :=
@@ -49,7 +51,7 @@ theorem unique (ok : check p fixed u = true)
   intro i chosen
   obtain ⟨hit,take⟩ := Bool.and_eq_true_iff.mp chosen
   have eq := fun xs => uniqueRest (scanned (Bool.and_eq_true_iff.mp ok).1) base left
-    (transfer ok right M) i xs (of_decide_eq_true hit)
+    (transfer (Bool.and_eq_true_iff.mp ok).2 right M) i xs (of_decide_eq_true hit)
   obtain ⟨val,truth⟩ := keep fixed M N i take
   exact ⟨(funext fun xs => (eq xs).1).trans val,(funext fun xs => (eq xs).2).trans truth⟩
 

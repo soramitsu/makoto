@@ -3,6 +3,7 @@ import DataRankedNested
 import DataRankedCombined
 import DataRankedResidualCases
 import DataRankedBytes
+import DataRankedDigitCases
 import DataRankedPrefixPackage
 
 open Lean
@@ -16,7 +17,9 @@ run_cmd do
     `DataRankedChain, `DataRankedWorkspace, `DataRankedExtension, `DataRankedCombined,
     `DataRankedSeeds, `DataRankedExtend, `DataRankedPrefix, `DataRankedFreedom,
     `DataRankedPrefixPackage, `DataRankedResidual, `DataRankedIndependent,
-    `DataRankedResidualCases, `DataRankedBytes]
+    `DataRankedResidualCases, `DataRankedBytes, `DataRankedRadix,
+    `DataRankedDigits, `DataRankedDigitRead, `DataRankedFoundation, `DataRankedCompletion,
+    `DataRankedClosed, `DataRankedDigitCases]
   for m in modules do
     let some i := env.getModuleIdx? m | throwError "missing module {m}"
     let some data := env.header.moduleData[i]? | throwError "missing declarations for {m}"
@@ -47,7 +50,11 @@ run_cmd do
              `Residual.possible, `Residual.correct, `Independent.existsMeaning,
              `Independent.transfer, `Independent.unique, `Independent.follows,
              `Controls.reduced, `Controls.reducedPossible, `Controls.reducedRefusals,
-             `Bytes.append, `Bytes.join, `Bytes.packed, `Bytes.readEq, `Bytes.unique] do
+             `Bytes.append, `Bytes.join, `Bytes.packed, `Bytes.readEq, `Bytes.unique,
+             `Radix.solves, `Radix.unique, `Digits.solves, `Digits.unique, `Digits.equation,
+             `Digits.valid, `Foundation.solved, `Foundation.determined, `Foundation.possible,
+             `Foundation.independent, `Foundation.existsMeaning, `Foundation.correct,
+             `Controls.decodeBoth, `Controls.allSolutions, `Controls.badDigits] do
     unless checked.contains (`Makoto.S1.Raw.Full.Goal.Ranked ++ k) do
       throwError "missing ranked specification theorem {k}"
   logInfo m!"Audited {checked.size} theorem declarations in {modules.size} ranked specification modules."

@@ -4033,6 +4033,32 @@ does not establish exhaustion. [Retry](HostTaskEchoRetry.lean)
 reproduces that prefix with a larger budget. The observer leaves
 the original result unchanged and supplies no return proof beyond it.
 
+[The parent extension](HostTaskEchoResume.lean) checks the reached
+handles, scalar descriptor copies, clock, history length and cursor.
+Both launch replies can advance with a larger budget. On refusal
+the parent first closes the old descriptor and then increments the
+failure counter. [Each firing](HostTaskEchoFiring.lean) preserves
+other tasks. The probe reached the next handle copy at tick 79 after
+a grant and 83 after a refusal. Equal copies alone cannot identify
+the original descriptor. Its provenance depends on reaching that
+frame from the input tape.
+
+[The stronger package rule](HostTaskCoverageTable.lean) requires safety
+at every positive depth, every step count and every fuel allowance.
+A total declaration also needs a return beyond uniform depth and step
+thresholds with at least the original control fuel. A [limited result](HostTaskCoverage.lean)
+must be an ordinary interpreter limit in the safety judgment. A
+scheduler fault still fails. [The entry obligations](HostTaskCoverageChecks.lean)
+allow a purely ordinary derivation, a segment invariant for safety or
+a ranked scheduler for completion.
+
+[Declaration transfer](HostTaskCoverageDeclared.lean) preserves the
+same meaning for every function and declaration question. The
+[Gate proof](HostTaskCoverageGate.lean) recovers the full mixed
+function table from the existing Gate byte check. All four bodies
+stay in the ordinary interpreter, so no choices made by a residual
+scheduler affect this result.
+
 ## Package checks for boxes and vectors
 
 [The step comparison](HostHeapStepBudget.lean) applies to every

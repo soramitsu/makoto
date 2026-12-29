@@ -181,6 +181,34 @@ checks both the final assignment and the independent subset. The
 [byte reader](DataRankedBytes.lean) packs halves separately for large
 inputs and agrees with `decodeAt` for every split depth and fuel.
 
+### Digit equations at arbitrary integer widths
+
+An equality test against zero does not imply that the recursive
+branch has a positive width. [The digit rule](DataRankedDigits.lean)
+uses the distance from the offset to the end of the sequence. That
+distance eventually vanishes, even for a negative initial offset.
+Beyond the end, each indexed digit is zero. Choosing zero there
+gives a solution even when the width never reaches zero.
+
+For [uniqueness](DataRankedRadix.lean), consider two solutions with
+different answers at one argument. The difference equals the radix
+times the difference at the next argument. Since the absolute radix
+exceeds one, the next difference must be nonzero and strictly smaller
+in absolute value. Iterating this would contradict descent on natural
+numbers. The argument applies to arbitrary lists of images, including
+missing parameters and noninteger width arguments.
+
+[The recognizer](DataRankedDigitRead.lean) checks the actual recursive
+target, offset, width, digit read, optional remainder and literal
+multiplier. [The interpretation](DataRankedFoundation.lean) is forced
+by those equations. [Completion](DataRankedCompletion.lean) solves
+other ranked functions using these answers and the proposed remaining
+values. [The package check](DataRankedClosed.lean) still needs a
+solution of the remaining equations. The [controls](DataRankedDigitCases.lean)
+solve two digit definitions and an intervening caller with no remaining
+equations. They reject eight changes, including a conflicting assignment
+on a recognized function.
+
 ## Results
 
 | Check | What the result establishes |

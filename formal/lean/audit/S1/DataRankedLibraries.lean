@@ -1,4 +1,5 @@
 import DataRankedBytes
+import DataRankedClosed
 
 /-! Find candidate ranks for individual definitions in canonical Core.
     Recheck the complete assignment after scheduling. The theorem
@@ -26,11 +27,11 @@ private def search (p : Program) : Plan := Id.run do
     unless changed do break
   return ⟨fun i => levels[i]?.getD 0,fun i => keys[i]?.join.getD 0⟩
 
-private def independent (p : Program) (u : Plan) : Array Nat := Id.run do
-  let mut chosen := #[]
+private def independent (p : Program) (u : Plan) (start : Array Nat) : Array Nat := Id.run do
+  let mut chosen := start
   for n in [:p.specFns.length] do
     for (f,i) in p.specFns.zipIdx do
-      if u.level i == n+1 && says (fun j => i == j || chosen.contains j) f.body then
+      if u.level i == n+1 && !chosen.contains i && says (fun j => i == j || chosen.contains j) f.body then
         chosen := chosen.push i
   return chosen
 
@@ -43,16 +44,27 @@ def main (paths : List String) : IO Unit := do
     let u := search p
     let remaining := fun i => u.level i == 0
     unless Residual.check p remaining u do throw (IO.userError s!"invalid plan in {path}")
-    let free := independent p u
+    let free := independent p u #[]
     unless Independent.check p (fun i => !free.contains i) u do
       throw (IO.userError s!"dependent subset in {path}")
+    let mut known := #[]
+    for (f,i) in p.specFns.zipIdx do
+      if (Digits.read i f).isSome then known := known.push i
+    let found := fun i => (Digits.code p i).isSome
+    let pending := fun i => remaining i && !found i
+    let closed := independent p u known
+    unless Foundation.check p found pending u &&
+        Foundation.closed p found (fun i => !closed.contains i) u do
+      throw (IO.userError s!"invalid digit interpretation in {path}")
     let mut unresolved := #[]
     let mut recursive := #[]
     for (f,i) in p.specFns.zipIdx do
       let name := s!"{f.name.modName}::{f.name.name}"
-      if remaining i then unresolved := unresolved.push name
+      if pending i then unresolved := unresolved.push name
       else if f.recursive then recursive := recursive.push name
+    let ranked := p.specFns.zipIdx.countP fun (_,i) => !remaining i
+    IO.println s!"{p.package} ranked {ranked}/{p.specFns.length} with {free.size} independent."
     IO.println s!"{p.package} {p.specFns.length - unresolved.size}/{p.specFns.length} equations solved relative to {unresolved.size} remaining."
-    IO.println s!"Independent of the remaining equations {free.size}/{p.specFns.length}."
+    IO.println s!"Independent of the remaining equations {closed.size}/{p.specFns.length}."
     IO.println s!"Solved recursions {recursive}"
     IO.println s!"Remaining {unresolved}"
