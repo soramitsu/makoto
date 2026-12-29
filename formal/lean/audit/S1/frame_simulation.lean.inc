@@ -1,5 +1,5 @@
 import Lean
-import FrameCursorControls
+import FrameSlotControls
 
 open Lean
 
@@ -10,7 +10,8 @@ run_cmd do
   for mod in #[`FrameTransfer, `FrameDriver, `FrameContinuation, `FrameActions, `FrameLoops,
                `FrameSimulation, `FrameRefinement, `FrameControls, `FrameAdmission,
                `FramePending, `FrameCursor, `FrameCharge, `FrameStep, `FrameExecution,
-               `FrameCursorControls] do
+               `FrameCursorControls, `FrameSlot, `FrameSlotOps, `FrameSlotCalls, `FrameSlotDriver,
+               `FrameSlotStep, `FrameSlotHistory, `FrameSlotControls] do
     let some i := env.getModuleIdx? mod | throwError "missing module {mod}"
     let some data := env.header.moduleData[i]? | throwError "missing declarations in {mod}"
     let before := checked.size
@@ -32,7 +33,14 @@ run_cmd do
                `Cursor.stable, `Cursor.bounded, `Cursor.fixed, `Cursor.fromStart,
                `Cursor.report, `Cursor.paths, `Cursor.production, `Cursor.sound,
                `Cursor.Controls.exact, `Cursor.Controls.uniform, `Cursor.Controls.short, `Cursor.Controls.limits,
-               `Cursor.Controls.sparse, `Cursor.Controls.overwrite] do
+               `Cursor.Controls.sparse, `Cursor.Controls.overwrite,
+               `Storage.loaned, `Storage.taken, `Storage.copied, `Storage.evaluated,
+               `Storage.assigned, `Storage.bounded, `Storage.bound, `Storage.resized,
+               `Storage.truncated, `Storage.restored, `Storage.initial, `Storage.finished,
+               `Storage.dispatch, `Storage.advance, `Storage.history, `Storage.agrees,
+               `Storage.localSteps, `Storage.production, `Storage.sound, `Storage.Controls.returns,
+               `Storage.Controls.detach, `Storage.Controls.transfer, `Storage.Controls.inactive,
+               `Storage.Controls.count] do
     unless checked.contains (`NativeProof.Frames ++ key) do
       throwError "missing theorem NativeProof.Frames.{key}"
   logInfo m!"Audited {checked.size} theorem declarations."

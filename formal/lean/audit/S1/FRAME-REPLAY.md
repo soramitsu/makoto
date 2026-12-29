@@ -106,12 +106,31 @@ one, so five times the tick limit plus one bounds driver iterations.
 [Execution](FrameExecution.lean) at this bound recovers every successful
 return. Further iterations preserve both success and failure.
 
-For host-generated matrices, `Cursor.sound` now needs the Rust and
-executable Lean drivers to agree on acceptance, under the reviewed
-entry signature and erased kernel equations. The model proves its
-own frame projection laws. Correspondence with Rust still requires
-semantics for its executable slots, primitive operations and control
-flow in the contract-disabled arithmetic fragment.
+### Executable slot storage
+
+The [slot model](FrameSlot.lean) distinguishes owned, shared and
+borrowed values, plus uninitialized and two kinds of ghost slots.
+[Copies and writes](FrameSlotOps.lean) retain the distinction between
+a promoted array snapshot, a detached shared array and a materialized
+borrowed value. [Calls](FrameSlotCalls.lean) carry the storage tag
+through argument binding, truncation and sparse writeback.
+
+The [driver](FrameSlotDriver.lean) keeps these tags in every frame.
+Projecting away the tags after [each successful iteration](FrameSlotStep.lean)
+agrees with stepping the indexed model on the original values.
+[Storage.agrees](FrameSlotHistory.lean) derives `Cursor.agrees` from
+finite accepting histories of these local operations. A host step that
+leaves all represented state unchanged requires no driver iteration.
+The proof uses the reviewed entry signature and erased equations when
+passing this result to the host soundness theorem.
+
+The remaining obligation is to show that each real accepting Rust
+invocation on host-generated matrices has such a history. The model
+uses typed primitive evaluation and represents references and shared
+pointers by their contents. The Rust control flow, primitive operations
+and memory effects still need a source semantics proving that connection.
+
+### Controls and replay
 
 [The controls](FrameControls.lean) follow a helper that clears its
 caller's loop flag and returns either Boolean. Both histories take nine
@@ -126,8 +145,18 @@ a counter past the end, an empty continuation stack, two mutable
 parameters among four arguments, and a result overwriting a restored
 root. Reusing a consumed slot or referring to a truncated slot fails.
 
+The [slot controls](FrameSlotControls.lean) compute both returns with
+storage tags. The [Rust comparison](frame_slots.sh) extracts the
+interpreter's `Slot` methods and `operand_slot` from the same snapshot
+as the source readers. A [small harness](frame_slots.rs.in) supplies
+value and frame carriers. It compares storage tags and contents for 94
+examples, including empty arrays, the maximum word, past-end writes
+and non-executable slots. Replacing a shared loan's snapshot with a
+plain clone changed 30 rows. The comparison checks the extracted
+methods on these examples only.
+
 Run the [simulation replay](frame_simulation.sh) with the same tools as
-the frame audit. It reruns the five source readers and checks 15
+the frame audit. It reruns the five source readers and checks 22
 additional modules on top of the 43 prerequisites. To reuse trusted
 objects from the preceding fresh frame audit, append
 `--checked "$work/replay/project/formal/lean/.lake/build/lib/lean"`.

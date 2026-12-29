@@ -62,9 +62,10 @@ for name in arithmetic frames rvalues entry refinement; do
     cat "$logs/$script.txt"
 done
 
-printf '%s\n' FrameCursorControls > "$logs/roots"
+printf '%s\n' FrameSlotControls > "$logs/roots"
 "$S1_PACKAGE" layers "$logs/roots" "$here" "$tree" > "$logs/all"
 cp "$here/frame_simulation.lean.inc" "$logs/check.lean"
+cp "$here/frame_slots.sh" "$here/frame_slots.rs.in" "$logs/"
 : > "$logs/layers"
 : > "$logs/parents"
 while IFS= read -r level; do
@@ -90,6 +91,9 @@ if [[ $checked ]]; then
     echo 'Trusting checked runtime objects with matching regenerated sources.'
 fi
 sh "$pkg/replay.sh" "$tree" "$logs" "$jobs"
+bash "$logs/frame_slots.sh" "$snapshot" "$logs/frame_slots.rs.in" "$tree" "$work/slots"
+cmp "$here/frame_slots.sh" "$logs/frame_slots.sh"
+cmp "$here/frame_slots.rs.in" "$logs/frame_slots.rs.in"
 "$FRAME_REPLAY" inputs "$root" > "$logs/after"
 cmp "$logs/inputs" "$logs/after"
 "$FRAME_REPLAY" inputs "$snapshot" > "$logs/frozen"

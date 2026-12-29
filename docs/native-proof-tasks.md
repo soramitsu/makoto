@@ -15209,6 +15209,14 @@ truncating the callee to its parameters before writing back mutable
 roots and storing the result. The [iteration proof](../formal/lean/audit/S1/FrameCharge.lean)
 gives a uniform bound of five times the tick limit plus one.
 
+The [slot model](../formal/lean/audit/S1/FrameSlot.lean) retains the
+owned, shared and borrowed storage tags. It covers snapshots, writes
+through a borrowed or shared root, and whole-slot transfer. The
+[step proof](../formal/lean/audit/S1/FrameSlotStep.lean) projects every
+successful iteration, including nested call and return, to the indexed
+driver. [Storage.agrees](../formal/lean/audit/S1/FrameSlotHistory.lean)
+derives indexed acceptance from these local histories.
+
 Use Kamotsu from this checkout, Rust, Lean 4.30.0 and `leanchecker`.
 The second command checks the source and verdict mutations separately.
 
@@ -15221,23 +15229,26 @@ LEAN_PATH="$w/simulation/lean" bash formal/lean/audit/NativeProof/runtime_refine
 
 The six Makoto tools replayed 27,450 obligations across their builds.
 All five runtime readers matched. Lean and `leanchecker` checked 43
-prerequisites and 15 additional modules with 380 theorem declarations.
+prerequisites and 22 additional modules with 543 theorem declarations.
 The controls checked both verdicts at nine ticks, excluded two wrong
 counts and two wrong verdicts, and checked both resource limits and
 six mutable-slot outcomes. The executable driver reproduced both
 returns at 15 iterations and at the uniform bound, and ran out of
 fuel at 14. Its controls also checked faulty cursors, sparse writeback,
-truncated or consumed slots and result-store order.
-The launcher refused stale prerequisite
+truncated or consumed slots and result-store order. The
+[slot probe](../formal/lean/audit/S1/frame_slots.sh) compiled the
+extracted Rust slot methods with small value and frame carriers.
+All 94 examples matched Lean. Using a plain clone for a shared
+snapshot changed 30 rows. The launcher refused stale prerequisite
 sources. The separate mutation run rejected 31 source changes and
 five changed verdicts.
 
 [S1-07](assurance-ledger.md) remains conditional. For every accepting
-Rust call on host-generated inputs, prove acceptance by the
-[indexed driver](../formal/lean/audit/S1/FrameExecution.lean) at this
-bound. This requires a semantics for Rust control flow, executable
-slots and primitive operations. The indexed driver now proves the
-projection laws and iteration bound internally.
+Rust call on host-generated inputs, prove the existence of a finite
+history in the [slot driver](../formal/lean/audit/S1/FrameSlotDriver.lean).
+This requires a source semantics for Rust control flow, primitive
+operations and memory effects. The probe covers individual methods and
+examples. It does not establish that correspondence.
 
 ### ARM64 register and memory comparison on 2026-12-22
 

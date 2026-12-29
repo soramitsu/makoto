@@ -1,0 +1,146 @@
+//! Execute the frozen Slot and operand_slot methods with small carrier
+//! types. The fixture observes storage variants as well as word contents.
+#![allow(dead_code)]
+use std::sync::Arc;
+
+type SpecValue = ();
+type X<T> = Result<T, String>;
+
+#[derive(Clone, Debug, PartialEq)]
+enum Value {
+    Unit,
+    Array(Vec<Value>),
+    Bool(bool),
+    Word(u64),
+    Struct(),
+    Variant(),
+    Vec(),
+    Box(()),
+}
+
+include!("slot.inc.rs");
+
+struct LocalId(usize);
+impl LocalId {
+    fn index(&self) -> usize {
+        self.0
+    }
+}
+enum Operand {
+    Copy(LocalId),
+    Move(LocalId),
+    Const(Value),
+}
+
+struct Function {
+    name: &'static str,
+}
+struct Frame<'p> {
+    slots: Vec<Slot<'p>>,
+    f: Function,
+}
+
+fn internal<T>(message: String) -> X<T> {
+    Err(message)
+}
+
+struct Machine<'p>(&'p ());
+impl<'p> Machine<'p> {
+    fn operand(&mut self, _: &mut Frame<'p>, o: &Operand) -> X<Value> {
+        match o {
+            Operand::Const(v) => Ok(v.clone()),
+            _ => panic!("unexpected fallback for a local"),
+        }
+    }
+}
+include!("operand.inc.rs");
+
+fn fields(c: &Slot<'_>, row: &mut Vec<u64>) {
+    row.push(match c {
+        Slot::Uninit => 0,
+        Slot::Val(_) => 1,
+        Slot::Shared(_) => 2,
+        Slot::Borrowed(_) => 3,
+        Slot::Ghost(_) => 4,
+        Slot::GhostUnknown(_) => 5,
+    });
+    match c.value() {
+        None => {}
+        Some(Value::Bool(b)) => row.push(u64::from(*b)),
+        Some(Value::Array(xs)) => {
+            row.push(xs.len() as u64);
+            for x in xs {
+                let Value::Word(word) = x else {
+                    panic!("word expected")
+                };
+                row.push(*word);
+            }
+        }
+        Some(_) => panic!("unexpected fixture value"),
+    }
+}
+
+fn sample(c: Slot<'_>, i: usize) {
+    let mut row = Vec::new();
+    fields(&c, &mut row);
+    row.push(i as u64);
+    let mut fr = Frame {
+        slots: vec![c.clone()],
+        f: Function { name: "slot" },
+    };
+    match Machine(&()).operand_slot(&mut fr, &Operand::Copy(LocalId(0))) {
+        Err(_) => row.push(0),
+        Ok(copy) => {
+            fields(&fr.slots[0], &mut row);
+            match fr.slots[0].value_mut() {
+                Some(Value::Array(xs)) if i < xs.len() => {
+                    xs[i] = Value::Word(7);
+                    fields(&fr.slots[0], &mut row);
+                }
+                _ => row.push(0),
+            }
+            fields(&copy, &mut row);
+        }
+    }
+    let mut original = c.clone();
+    if let Some(loan) = original.shared_loan() {
+        fields(&original, &mut row);
+        fields(&loan, &mut row);
+    } else {
+        row.push(0);
+    }
+    let mut fr = Frame {
+        slots: vec![c],
+        f: Function { name: "slot" },
+    };
+    match Machine(&()).operand_slot(&mut fr, &Operand::Move(LocalId(0))) {
+        Err(_) => row.push(0),
+        Ok(taken) => {
+            fields(&fr.slots[0], &mut row);
+            fields(&taken, &mut row);
+        }
+    }
+    println!("{row:?}");
+}
+
+fn main() {
+    sample(Slot::Uninit, 0);
+    sample(Slot::Ghost(()), 0);
+    sample(Slot::GhostUnknown(String::new()), 0);
+    sample(Slot::Val(Value::Bool(true)), 0);
+    for tag in 1..=3 {
+        for x in [0, 1, u64::MAX] {
+            for size in 0..4 {
+                for i in 0..=size {
+                    let v = Value::Array(vec![Value::Word(x); size]);
+                    let slot = match tag {
+                        1 => Slot::Val(v),
+                        2 => Slot::Shared(Arc::new(v)),
+                        _ => Slot::Borrowed(&v),
+                    };
+                    sample(slot, i);
+                }
+            }
+        }
+    }
+}
