@@ -8,7 +8,7 @@ import host_reserve
 import real_goals as real
 
 machine = host_reserve.machine
-ROOTS = ["HostHeapCallWhole", "HostHeapVecFresh", "HostFlowBytes",
+ROOTS = ["HostHeapCallWhole", "HostHeapVecFresh", "HostFlowBytes", "HostHeapAcrossEntry",
          "HostHeapSeriesPackage", "HostHeapVecConditions", "HostHeapVecPackage", "HostHeapLarger"]
 TARGETS = {
     "HostLive.StaticFlow": ("initialized", "preparedFrame", "entered", "declaredReturn", "returnStep", "fromSelection"),
@@ -19,6 +19,10 @@ TARGETS = {
     "HostReserve.StaticBox.Series": (
         "costs", "continueAt", "run", "measured", "shallow", "total", "certified", "generate",
         "goals", "certifiedTable", "fromBytes",
+    ),
+    "HostReserve.StaticBox.Across": (
+        "Trace.refused", "owners", "Trace.atIndex", "thenDo", "allocate", "invoke",
+        "ordinary", "body", "checkedEdge", "scanned", "fromBytes",
     ),
     "Raw.Full.StepBudget": ("available", "same", "compare"),
     "HostReserve.VC.Bound": ("restrict", "below", "cover", "increase", "above", "sufficient"),
@@ -39,6 +43,8 @@ PROBES = (
      "Series, 80 paths, 160 complete runs, 240 short budgets and 9 edits refused"),
     ("HostHeapChain", "callchain", "HostHeapSeriesPackageProbe",
      "Chain package, 4 bodies, 288 budget checks, 12 edits and 2 byte changes rejected"),
+    ("HostHeapAcross", "deepchain", "HostHeapAcrossProbe",
+     "Deep calls, 160 paths, 320 runs, 1280 nested draw checks, 480 short budgets and 10 edits refused"),
     ("HostReserve", "mixedreserve", "HostHeapVecExternalProbe",
      "External vectors, 10 reserve returns, 2 nested projections, 7 invalid inputs rejected"),
     ("HostHeapVecPackage", "vchain", "HostHeapVecPackageProbe",
@@ -69,6 +75,7 @@ def check(args):
     targets = ["Makoto.S1." + scope + "." + name for scope, names in TARGETS.items() for name in names]
     audit = machine.scalar.verified.theorem_audit(list(pending), targets, ROOTS)
     print(*machine.execute(tree, ["--stdin"], audit), sep="\n")
+    host_box.prepare_core_stack()
     cores = {}
     for module, name, probe, expected in PROBES:
         if module not in cores:

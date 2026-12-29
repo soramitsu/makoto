@@ -2732,6 +2732,15 @@ conclusion includes a successful mixed run, two oracle answers,
 control simulation and exact accounting of issued identities. The
 compiled example passes the first result into the second allocation.
 
+[The nested rule](HostHeapAcrossInvoke.lean) admits checked straight-line
+callees with ordinary calls of their own. [The scan](HostHeapAcrossCheck.lean)
+includes each child's step cost and stack height. It declines cycles
+and exhausted scan fuel. [The trace](HostHeapAcrossTrace.lean) accounts
+for the original operands and retirement on denied box allocations.
+[The whole entry](HostHeapAcrossEntry.lean) preserves the host history
+and tape through all nested calls. The probe crosses five signed inputs
+with the 32 possible choices for the five draws in [deepchain](HostHeapAcross.mkt).
+
 [The vector step](HostHeapStaticVecDrive.lean) covers a whole mutable
 vector root with a suspended stack. It returns the exact capacity,
 storage identity, Boolean and allocation stream position. It assumes
@@ -3133,6 +3142,12 @@ return therefore gives safety below it and a required return at and
 above it. The fuel cutoff handles the different lengths of initial
 stock. A safety check that permits exhaustion cannot by itself
 establish a sufficient bound.
+
+[The nested package check](HostHeapAcrossPackage.lean) applies the
+computed bounds independently to every body. It uses the same decoded
+program to prove the package goals and contracts at any allocation
+cursor. Nonempty postconditions need a separate proof that the
+returned value and loan lengths establish the clauses.
 
 [The box package check](HostHeapSeriesPackage.lean) covers all
 executable functions. Direct allocations need depth one. A helper

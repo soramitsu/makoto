@@ -19743,7 +19743,7 @@ python3 -B "$audit/host_heap_stack.py" --jobs 3 --work /tmp/s1-heap-stack \
 ```
 
 [The call and allocation replay](../formal/lean/audit/S1/real_goals.md#allocation-across-ordinary-calls)
-audited 447 declarations. The compiled `nest` and `wrap` case exercised
+audited 583 declarations. The compiled `nest` and `wrap` case exercised
 all four answer pairs at five signed inputs. It matched 20 sequences of
 effects and 20 complete byte runs, rejected 12 static edits, 60
 short budgets, shallow entry and missing identity stock. The vector
@@ -19765,6 +19765,17 @@ vectors gave ten returns and two nested projections. The probe
 rejected seven invalid inputs, checked 32 budget combinations and
 rejected two wrong posts and four entry controls. Arbitrary bodies,
 multiple live vector roots and production correspondence remain open.
+
+[The nested scan](../formal/lean/audit/S1/HostHeapAcrossCheck.lean)
+checks acyclic direct calls through any number of straight-line
+callees. It computes steps, depth and allocation requests. For every
+admitted input and allocation oracle, [the entry proof](../formal/lean/audit/S1/HostHeapAcrossEntry.lean)
+gives the typed result at sufficient budget and accounts for all
+issued, live and retired owners. A denial identifies the reached
+operation and the moved operand. [The compiled example](../formal/lean/audit/S1/HostHeapAcross.mkt)
+requires four frames, 14 steps and five allocation answers. The probe
+covered 160 paths and 320 runs, checked 1,280 nested draws and rejected
+480 short budgets and ten edits.
 
 #### Shared allocation and the last alias
 
@@ -19794,7 +19805,7 @@ python3 -B "$audit/host_heap_bounds.py" --jobs 3 --work /tmp/s1-heap-bounds \
 ```
 
 [The budget and source contract replay](../formal/lean/audit/S1/real_goals.md#comparing-depth-and-steps-in-the-mixed-machine)
-audited 275 declarations. One required return budget per input
+audited 285 declarations. One required return budget per input
 suffices for a terminating function. The comparison uses all positive
 equal step and depth pairs for a function allowed to diverge.
 [The source example](../formal/lean/audit/S1/HostHeapPost.mkt) had
@@ -19803,6 +19814,14 @@ one native obligation. Lean checked ten returns under both answers,
 the checked integer postcondition after allocation. Deriving general
 source clauses, finding bounds for arbitrary Core and proving agreement
 with the production generator remain open.
+
+[The nested package theorem](../formal/lean/audit/S1/HostHeapAcrossPackage.lean)
+checks all five compiled bodies, including callers with an owned
+argument. It derives the package goals and contracts for every
+allocation cursor. The automatic check requires empty postcondition
+lists. The table theorem instead takes proofs of the source clauses.
+The probe checked 450 budgets and rejected 20 edits, exhausted scan
+fuel and two byte changes.
 
 #### Completing a scheduled pair of source calls
 

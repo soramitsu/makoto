@@ -1,4 +1,4 @@
-"""Check the budget reduction and an integer postcondition after fallible allocation."""
+"""Check allocation budgets across nested calls and an integer postcondition."""
 
 import argparse
 from pathlib import Path
@@ -8,17 +8,20 @@ import host_reserve
 import real_goals as real
 
 machine = host_reserve.machine
-ROOTS = ["HostHeapDepthPackage", "HostHeapKeepPackage"]
+ROOTS = ["HostHeapDepthPackage", "HostHeapKeepPackage", "HostHeapAcrossPackage"]
 TARGETS = {
     "HostReserve.VC.Depth": (
         "call", "answer", "serve", "reach", "perform", "branch", "control", "site", "effect", "selectAt",
         "carry", "transfer", "entry", "rectangle", "diagonal", "necessary", "sufficient", "equivalent", "fromBytes",
     ),
     "HostReserve.StaticBox.Keep": ("unmodified", "progress", "run", "source", "generated", "goals", "fromBytes"),
+    "HostReserve.StaticBox.Across": ("generate", "goals", "certified"),
 }
 PROBES = (
     ("HostHeapPost", "contractbox", "HostHeapKeepProbe",
      "Allocation contract, 10 integer returns, 20 cutoffs, 8 clause and 4 body mutations rejected"),
+    ("HostHeapAcross", "deepchain", "HostHeapAcrossPackageProbe",
+     "Deep package, 5 bodies, 450 budget checks, 20 edits, scan cutoff and 2 byte changes rejected"),
 )
 
 
@@ -29,7 +32,7 @@ def check(args):
     for root in ROOTS:
         sources.update(host_reserve.sources(root))
     prior = machine.closure(sources, [
-        "HostHeapVecPackage", "HostHeapLarger", "HostConditionFunction", "GateDrivePlain",
+        "HostHeapVecPackage", "HostHeapLarger", "HostConditionFunction", "GateDrivePlain", "HostHeapAcrossEntry",
     ])
     machine.load_dependencies(tree, [args.proof.resolve()], prior)
     pending = {key: text for key, text in sources.items() if key not in prior}
@@ -37,6 +40,7 @@ def check(args):
     targets = ["Makoto.S1." + scope + "." + name for scope, names in TARGETS.items() for name in names]
     audit = machine.scalar.verified.theorem_audit(list(pending), targets, ROOTS)
     print(*machine.execute(tree, ["--stdin"], audit), sep="\n")
+    host_box.prepare_core_stack()
     cores = {}
     for module, name, probe, expected in PROBES:
         if module not in cores:
