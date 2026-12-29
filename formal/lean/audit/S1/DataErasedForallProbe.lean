@@ -216,7 +216,7 @@ private def localChanges (p : Schema.Program) (f : Func) : IO Unit := do
   let wrong := {term with kind := .View {src with ty := .Array (.Int .U32) 3}}
   let falsehood := {body with kind := .Bool false}
   let leaked := code.set 5 {point with kind := .Ghost u.kind}
-  for change in [edit [b,u,v],edit [a,u,v],edit [a,b,a,u,v],edit [a,u,b,v],first 0 term,
+  for change in [edit [b,u,v],edit [a,u,v],edit [a,b,a,u,v],edit [a,u,v,b],first 0 term,
       first 5 term,first dst wrong,first dst {term with ty := .Seq (.Int .U8)},
       edit [a,b,{u with kind := .AssertForall range guard falsehood steps},v],leaked] do
     treeEdit {p with fns := p.fns.set 5 {f with body := some change}} 8
@@ -353,8 +353,45 @@ private def names (bs : List UInt8) : IO Unit := do
   for x in [0,1,2,128,4294967295] do run p 5 8 1 x
   namedChanges p f
 
+private def orderChanges (p : Schema.Program) (f : Func) : IO Unit := do
+  let some code := f.body | failed "mixed proof body"
+  let some x := code[4]? | failed "mixed proof"
+  let .Ghost (.AssertBy aim [step,a,u,test,b,v,last]) := x.kind | failed "mixed steps"
+  let .Let dst _ := a.kind | failed "first binding"
+  let .Let otherSlot value := b.kind | failed "sepredicate binding"
+  let .If predicate [one] other := test.kind | failed "inner branch"
+  let .Assert _ hint := one.kind | failed "branch assertion"
+  let .AssertForall binders guard prop sub := v.kind | failed "sepredicate read"
+  let no := {aim with kind := .Bool false}
+  let branch := {test with kind := .If predicate [{one with kind := .Assert no hint}] other}
+  let wrongType := {b with kind := .Let otherSlot {value with ty := .Seq (.Int .U8)}}
+  let repeated := {b with kind := .Let dst value}
+  let wrong := {v with kind := .AssertForall binders guard {prop with kind := .Bool false} sub}
+  let change := fun (steps : List GhostStmt) => code.set 4 {x with kind := .Ghost (.AssertBy aim steps)}
+  for bad in [change [step,u,a,test,b,v,last],change [step,a,u,test,v,b,last],
+      change [step,a,u,test,repeated,v,last],change [step,a,u,test,b,b,v,last],
+      change [step,a,u,branch,b,v,last],change [step,a,u,test,b,wrong,last],
+      change [{step with kind := .Assume aim},a,u,test,b,v,last],
+      change [step,a,u,test,wrongType,v,last],change [step,a,u,test,b,v,a,last],
+      code.set 4 {x with kind := .Ghost (.AssertBy no [step,a,u,test,b,v,last])}] do
+    treeEdit {p with fns := p.fns.set 5 {f with body := some bad}} 7
+
+private def ordered (bs : List UInt8) : IO Unit := do
+  let some (p,f,_) := Erased.Universal.verify bs (· == 5) id 64 5 .U32 | failed "mixed proof"
+  let some gs := Erased.goals p f 64 | failed "mixed proof goals"
+  unless gs.map (·.binders.length) == [8,5,7,7,6,6,8,8,8,8,7,5,5] do failed "mixed scopes"
+  IO.println "function 5"
+  for row in erasedRows p f gs do IO.println row
+  let mut stripped := 0
+  for g in gs do
+    if Erased.Universal.admits {g with claim := .prop false} then failed "false mixed claim"
+    if !Erased.Universal.admits {g with hyps := []} then stripped := stripped + 1
+  unless stripped == 11 do failed "mixed premises"
+  for x in [0,1,2,128,4294967295] do run p 5 7 1 x
+  orderChanges p f
+
 def main (args : List String) : IO Unit := do
-  let [path,lib,extra,arms,bound,deeperPath,finitePath,namePath] := args | failed "expected eight Core files"
+  let [path,lib,extra,arms,bound,deeperPath,finitePath,namePath,orderPath] := args | failed "expected nine Core files"
   fixture (← IO.FS.readBinFile path).data.toList
   prost (← IO.FS.readBinFile lib).data.toList
   tree (← IO.FS.readBinFile extra).data.toList
@@ -363,6 +400,7 @@ def main (args : List String) : IO Unit := do
   deeper (← IO.FS.readBinFile deeperPath).data.toList
   exhaustive (← IO.FS.readBinFile finitePath).data.toList
   names (← IO.FS.readBinFile namePath).data.toList
+  ordered (← IO.FS.readBinFile orderPath).data.toList
   IO.println ("13 goals proved, 2 verified entries, 10 matched returns, 30 matched limits, " ++
     "13 false claims, 10 missing contexts, 2 unsupported reads and 13 decoded edits rejected, " ++
     "44 proST rows, 16 nested goals proved with 5 matched returns, 15 limits, " ++
@@ -376,4 +414,6 @@ def main (args : List String) : IO Unit := do
     "9 finite match goals proved with 5 matched returns, 15 limits, 9 false claims, " ++
     "7 stripped contexts and 14 decoded edits rejected, " ++
     "11 named goals proved with 5 matched returns, 15 limits, 11 false claims, " ++
-    "9 stripped contexts and 14 decoded edits rejected")
+    "9 stripped contexts and 14 decoded edits rejected, " ++
+    "13 mixed goals proved with 5 matched returns, 15 limits, 13 false claims, " ++
+    "11 stripped contexts and 10 decoded edits rejected")

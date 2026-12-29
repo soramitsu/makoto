@@ -15,7 +15,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[3]
-PROOFS = ("DataErasedVarintPublicRoundtrip", "DataErasedEvidence")
+PROOFS = ("DataErasedVarintPublicRoundtrip", "DataErasedDemand")
 PARENTS = ("DataBytes", "DataGoalReturn", "DataCallPlaces", "DataGoalMeaning")
 TARGETS = (
     "joined",
@@ -26,6 +26,7 @@ TARGETS = (
     "Choice.coveredSlot",
     "Choice.finished",
     "Choice.covered",
+    "Scoped.finalized",
     "Scoped.proved",
     "Named.guarded",
     "Named.emitted",
@@ -117,6 +118,12 @@ TARGETS = (
     "Interleaved.Table.Evidence.valid",
     "Interleaved.Table.Evidence.verified",
     "Interleaved.Table.Evidence.direct",
+    "Interleaved.Table.projectionCorrect",
+    "Interleaved.Table.alternative",
+    "Interleaved.Table.Demand.slot",
+    "Interleaved.Table.Demand.project",
+    "Interleaved.Table.Demand.checked",
+    "Interleaved.Table.Demand.verified",
     "Interleaved.Table.followsCode",
     "Interleaved.Table.calleeSlots",
     "Interleaved.Table.correct",
@@ -463,6 +470,27 @@ def compile_package(tree, compiler, folder, module=None):
     return core
 
 
+def reject_assumption(tree, compiler):
+    folder = tree / "ghostrefusal"
+    (folder / "src").mkdir(parents=True)
+    (folder / "Kamotsu.toml").write_text(
+        MANIFEST.format(name=folder.name), encoding="utf-8"
+    )
+    text = (HERE / "DataErasedStrengthen.mkt").read_text(encoding="utf-8")
+    changed = text.replace("assert x == y;", "assume x == y;", 1)
+    require(text != changed, "missing assertion")
+    (folder / "src/main.mkt").write_text(changed, encoding="utf-8")
+    result = subprocess.run(
+        [compiler, "emit-core", folder], cwd=tree, capture_output=True
+    )
+    require(
+        result.returncode != 0
+        and b"K0203" in result.stderr
+        and b"K0208" in result.stderr,
+        "compiler accepted an assumption or gave an unexpected diagnostic",
+    )
+
+
 def edits(tree, arms):
     original = json.loads(arms.read_bytes())
     for i in range(14):
@@ -558,8 +586,10 @@ def production(
     deep,
     finite,
     named,
+    ordered,
     contracts,
     limited,
+    demanded,
 ):
     source = tree / "source"
     source.mkdir()
@@ -614,8 +644,10 @@ def production(
         (deep, ["5"]),
         (finite, ["5"]),
         (named, ["5"]),
+        (ordered, ["5"]),
         (contracts, ["5", "6", "7"]),
         (limited, ["5"]),
+        (demanded, ["5", "6"]),
         (prost, ["20"]),
         (prost, ["7", "8", "23", "30", "31"]),
     ]:
@@ -651,8 +683,11 @@ def check(args):
     deep = compile_package(tree, compiler, "ghostdeep", "DataErasedDeep")
     finite = compile_package(tree, compiler, "ghostfinite", "DataErasedFinite")
     named = compile_package(tree, compiler, "ghostnamed", "DataErasedNamed")
+    ordered = compile_package(tree, compiler, "ghostorder", "DataErasedOrder")
     contracts = compile_package(tree, compiler, "ghostorig", "DataErasedOriginal")
     limited = compile_package(tree, compiler, "ghostsafe", "DataErasedSafety")
+    demanded = compile_package(tree, compiler, "ghostdemand", "DataErasedStrengthen")
+    reject_assumption(tree, compiler)
     original = (prost, amount, echo, fixture)
     changes = list(edits(tree, fixture))
     mixed_changes = list(interleaved_edits(tree, mixed))
@@ -670,8 +705,10 @@ def check(args):
             deep,
             finite,
             named,
+            ordered,
             contracts,
             limited,
+            demanded,
             *changes,
             *mixed_changes,
         )
@@ -693,8 +730,10 @@ def check(args):
         deep,
         finite,
         named,
+        ordered,
         contracts,
         limited,
+        demanded,
     )
     rows = execute(tree, "DataErasedProbe.lean", *original)
     runtime = execute(
@@ -737,6 +776,7 @@ def check(args):
         deep,
         finite,
         named,
+        ordered,
     )
     assertions = (
         "13 goals proved, 2 verified entries, 10 matched returns, 30 matched limits, "
@@ -752,7 +792,9 @@ def check(args):
         "9 finite match goals proved with 5 matched returns, 15 limits, 9 false claims, "
         "7 stripped contexts and 14 decoded edits rejected, "
         "11 named goals proved with 5 matched returns, 15 limits, 11 false claims, "
-        "9 stripped contexts and 14 decoded edits rejected"
+        "9 stripped contexts and 14 decoded edits rejected, "
+        "13 mixed goals proved with 5 matched returns, 15 limits, 13 false claims, "
+        "11 stripped contexts and 10 decoded edits rejected"
     )
     require(forall and forall[-1] == assertions, "universal assertion results changed")
     entries = execute(tree, "DataErasedOriginalProbe.lean", contracts)
@@ -775,6 +817,12 @@ def check(args):
         execute(tree, "DataErasedEvidenceProbe.lean", contracts, limited) == [verified],
         "whole-program evidence replay changed",
     )
+    stronger = execute(tree, "DataErasedDemandProbe.lean", demanded)
+    checks = (
+        "13 goals proved, 31 assumption sets rechecked, "
+        "31 default rejections and 31 false assumption sets rejected"
+    )
+    require(stronger and stronger[-1] == checks, "assumption checks changed")
     writers = execute(tree, "DataErasedLittleProbe.lean", prost)
     written = (
         "56 writer goals proved, 2 verified entries, 42 returns with exact bytes, 126 limits, "
@@ -811,17 +859,18 @@ def check(args):
         + forall[:-1]
         + entries[:-1]
         + guarded[:-1]
+        + stronger[:-1]
         + writers[:-1]
         + callees[:-1]
         == expected
-        and len(expected) == 510,
+        and len(expected) == 539,
         "ordered Ukehi obligations changed",
     )
     require(
         all(p.read_bytes() == data for p, data in files.items()), "changed Core bytes"
     )
     print(
-        "473 Ukehi rows matched, 7 additional nested sites, 24 scalar goals proved, "
+        "499 Ukehi rows matched, 7 additional nested sites, 24 scalar goals proved, "
         "4 executions and 22 rejected edits"
     )
     print(summary)
@@ -832,6 +881,7 @@ def check(args):
     print(restored)
     print(safety)
     print(verified)
+    print(checks)
     print(written)
     print(caller)
     print(complete)

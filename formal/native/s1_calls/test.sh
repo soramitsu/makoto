@@ -60,6 +60,16 @@ printf '%s\n' 'Echo streams checked 2 unread suffixes, 8 worker entries, 4 decli
 test "$(cat result)" = ok
 sed 's/4 declined/3 declined/' streams >bad
 reject probe echo-worker-clock HostCellRelayStreamsProbe bad
+printf '%s\n' 'Echo accept checked 4 descriptor transfers, 12 retries, 24 interpreter limits and 16 short scans.' >sockets
+"$bin" probe echo-worker-clock HostCellRelaySocketsProbe sockets >result
+test "$(cat result)" = ok
+sed 's/12 retries/11 retries/' sockets >bad
+reject probe echo-worker-clock HostCellRelaySocketsProbe bad
+printf '%s\n' 'Echo scan checked 6 ranked paths, 12 sufficient bounds, 6 short scans and 3 refusal causes.' >scan_paths
+"$bin" probe echo-worker-clock HostCellRelayScanProbe scan_paths >result
+test "$(cat result)" = ok
+sed 's/3 refusal/2 refusal/' scan_paths >bad
+reject probe echo-worker-clock HostCellRelayScanProbe bad
 sed 's/106/105/' rounds >bad
 reject probe echo-worker-clock HostCellContinuousRoundsProbe bad
 printf '%s\n' 'Constructor entry: 8 handoffs, 8 ordinary refusals and 8 rejected changes.' \

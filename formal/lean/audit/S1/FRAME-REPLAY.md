@@ -270,6 +270,16 @@ to a successful computation on each accepting generated request.
 Connecting those computations to all real Rust executions still
 requires a proof of the Rust operations and control flow.
 
+The [slot invariant](FrameVectorOriginSlots.lean) restricts slots
+reachable from owned entry values to uninitialized slots, owned
+values and shared word arrays. [Calls](FrameVectorOriginCall.lean)
+preserve it through argument acquisition, truncation and writeback.
+[All event paths](FrameVectorOriginEvents.lean) preserve it in the
+current frame, suspended callers and returned parameter file.
+Consequently [the borrowed first-slot test](FrameVectorOriginGuard.lean)
+for fold descent always fails in this model. Every recorded row of
+a successful run comes from such a state.
+
 ### Recorded matrix calls
 
 The [observations](FrameRawObserved.lean) give the request, returned
@@ -404,7 +414,7 @@ bash formal/lean/audit/S1/frame_raw.sh --work "$work/raw" --jobs 2 \
   --checked "$work/simulation/lean"
 ```
 
-The audit checked 750 theorem declarations in 27 modules, including
+The audit checked 816 theorem declarations in 32 modules, including
 the pinned instance. The [kernel controls](FrameRawCases.lean) test
 the two nested-call outcomes, short fuel, arithmetic faults, invalid
 array access and a cross-tag comparison. In a separate [executable
@@ -412,6 +422,31 @@ comparison](frame_raw_trials.lean.inc), all twelve Rust verdicts and
 statement counts matched both Lean drivers. The cases include a wide product, a
 two-column cancellation, zero weights, a bad sign and a short row.
 This sample checks the implementation on those inputs only.
+
+Append `--passes` to compare the state before each pass. The
+[observer](frame_passes.rs.in) runs in a private copy of the Rust
+interpreter. It records ticks, active and suspended frames, parameter
+counts, pending writebacks, block lengths and positions, loop phases,
+slot tags and typed values. It numbers shared allocations by first
+appearance and records their strong counts without cloning them.
+
+The [trace proof](FrameVectorTrace.lean) shows that recording leaves
+the vector result unchanged. Each successful trace has one row for
+each event on its path. The [reader](frame_passes.lean.inc) and
+[comparison](frame_passes.sh) require identical rows and compare both
+outputs with the independent uninstrumented adapter.
+
+The 12 controls matched all 2,162 rows. Replacing a shared loan's
+snapshot with a plain clone preserved every answer and tick count
+but changed 371 rows. With `--release`, the eleven loop package
+calls matched all 20,517 rows. This checks the recorded fields on
+these executions. It leaves the general Rust semantics proof open.
+
+The comparison builds `makoto-front` and `makoto-interp` offline in a
+private target. Set `FRAME_PASS_DEPS` to reuse trusted Rust libraries
+from a matching `target/debug/deps` directory. The two independent
+observations are under `passes/controls` and `passes/release` in the
+work directory.
 
 For the batch and package theorems, append `--scalar` and supply
 checked objects for the scalar imports too. After running
@@ -422,7 +457,7 @@ bash formal/lean/audit/S1/frame_raw.sh --work "$work/full" --jobs 2 --scalar \
   --checked "$work/simulation/lean" --checked "$work/host/lean"
 ```
 
-The scalar run checked 814 declarations across 31 modules,
+The scalar run checked 880 declarations across 36 modules,
 reusing 258 prerequisites after comparing their sources. Omit both
 `--checked` arguments to rebuild the entire import tree.
 
@@ -457,7 +492,7 @@ locked=$work/locked/target/release
 "$KAMOTSU" --package "$work/locked" verify --unreviewed "$locked/arith.ofuda" "$locked/arith"
 cmp "$work/loop/Kamotsu.lock" "$work/locked/Kamotsu.lock"
 diff -r "$release/" "$locked/"
-bash "$s1/frame_raw.sh" --work "$work/compared" --jobs 2 \
+bash "$s1/frame_raw.sh" --work "$work/compared" --jobs 2 --passes \
   --release entry formal/lean/Makoto/Prelude.lean "$s1/entry_loop/core.json" \
   "$release/arith.ofuda" "$release/arith.evidence"
 ```

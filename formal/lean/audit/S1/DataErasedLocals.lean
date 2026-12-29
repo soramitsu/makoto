@@ -1,6 +1,6 @@
 import DataErasedNamed
 
-/-! A local proof can introduce immutable snapshots before its steps.
+/-! A local proof can introduce immutable snapshots between steps.
     The fresh binders and their facts stay in that proof. Its conclusion
     is rendered in the outer context and checked again at the end. -/
 namespace Makoto.S1.Raw.Full.Goal.Erased
@@ -31,42 +31,60 @@ def finalize (p : Program) (f : Func) (entry : List (Option Term)) (go : Walk)
     return inner.goals ++ [(inner.apply σ).raise site .assertion t]
 
 def prove (p : Program) (f : Func) (entry : List (Option Term)) (go : Walk)
-    (site : Nat) (t : Term) :
-    List GhostStmt → Sym → Option (List Obligation)
-  | ⟨.Let dst value,_,_⟩::steps,σ => do
-    let n := σ.scope.base
-    guard (t.low n)
-    guard (σ.binders.all fun x => decide (x.role ≠ .version dst 0))
-    let out ← Snapshot.capture p f dst value n (List.replicate f.locals.length 0) σ
-    let next ← out.next
-    prove p f entry go site t steps next
-  | steps,σ => finalize p f entry go site t steps σ
+    (site : Nat) (t : Term) : List GhostStmt → Sym → Option (List Obligation)
+  | [],σ => finalize p f entry go site t [] σ
+  | x::steps,σ => do
+    match x.kind with
+    | .Let dst value =>
+      let n := σ.scope.base
+      guard (t.low n)
+      guard (σ.binders.all fun x => decide (x.role ≠ .version dst 0))
+      let out ← Snapshot.capture p f dst value n (List.replicate f.locals.length 0) σ
+      let next ← out.next
+      prove p f entry go site t steps next
+    | _ =>
+      if steps.isEmpty then finalize p f entry go site t [x] σ
+      else
+        let first ← go σ [x]
+        let tail ← prove p f entry go site t steps (first.apply σ)
+        return first.goals ++ tail
 
 variable {entry : List (Option Term)} {steps : List GhostStmt} {go : Walk} {site : Nat} {t : Term}
     {gs : List Obligation} {total : Bool}
 
+theorem finalized (ih : Proved p f go)
+    (ok : finalize p f entry go site t steps σ = some gs)
+    (sound : Sound p total gs) (h : Holds p f ℓ ρ σ s) : t.holds p ρ := by
+  unfold finalize at ok
+  split at ok
+  · exact Named.checked ok sound h
+  simp only [Option.bind_eq_bind,Option.bind_eq_some_iff,Option.pure_def,Option.some.injEq] at ok
+  obtain ⟨inner,made,rfl⟩ := ok
+  have now := add h (ih made sound.left h)
+  exact sound.right _ (.head _) (.inr (by simp [Sym.raise])) ρ now.fine now.facts
+
 theorem proved (ih : Proved p f go)
     (ok : prove p f entry go site t steps σ = some gs)
     (sound : Sound p total gs) (h : Holds p f ℓ ρ σ s) : t.holds p ρ := by
-  induction steps,σ using prove.induct generalizing ρ with
-  | case1 dst value _ _ rest σ more =>
-    simp only [prove,Option.bind_eq_bind,Option.bind_eq_some_iff,Static.guarded] at ok
-    obtain ⟨_,old,_,_,out,made,next,at',done⟩ := ok
-    obtain ⟨_,τ,eq,u,agree,after⟩ :=
-      Snapshot.learn made (Nat.le_refl _) (show Models p f ℓ σ.scope.base ρ σ s from ⟨ρ,.refl,h⟩)
-    rw [at'] at eq
-    cases eq
-    exact (Term.sameHolds old agree).mpr (more next done after)
-  | case2 =>
+  induction steps generalizing σ ρ gs with
+  | nil => exact finalized ih ok sound h
+  | cons x rest more =>
     simp only [prove] at ok
-    unfold finalize at ok
     split at ok
-    · exact Named.checked ok sound h
-    simp only [Option.bind_eq_bind,Option.bind_eq_some_iff,Option.pure_def,Option.some.injEq] at ok
-    obtain ⟨inner,made,rfl⟩ := ok
-    have now := add h (ih made sound.left h)
-    exact sound.right _ (.head _) (.inr (by simp [Sym.raise])) ρ now.fine now.facts
+    · simp only [Option.bind_eq_bind,Option.bind_eq_some_iff,Static.guarded] at ok
+      obtain ⟨_,old,_,_,out,made,next,at',done⟩ := ok
+      obtain ⟨_,τ,eq,u,agree,after⟩ :=
+        Snapshot.learn made (Nat.le_refl _) (show Models p f ℓ σ.scope.base ρ σ s from ⟨ρ,.refl,h⟩)
+      rw [at'] at eq
+      cases eq
+      exact (Term.sameHolds old agree).mpr (more done sound after)
+    · split at ok
+      · exact finalized ih ok sound h
+      simp only [Option.bind_eq_bind,Option.bind_eq_some_iff,Option.pure_def,Option.some.injEq] at ok
+      obtain ⟨first,made,tail,done,rfl⟩ := ok
+      exact more done sound.right (add h (ih made sound.left h))
 
+#print axioms finalized
 #print axioms proved
 end Scoped
 end Makoto.S1.Raw.Full.Goal.Erased

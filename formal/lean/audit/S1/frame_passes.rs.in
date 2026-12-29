@@ -1,0 +1,87 @@
+// Diagnostic adapter compiled into a private copy of makoto-interp.
+// Number shared handles in first-appearance order across all frames.
+// Observe Arc counts by reference, without creating an extra holder.
+fn observe_pass(steps: u64, frames: &[Frame<'_>]) {
+    use std::sync::Arc;
+    let mut row = vec![steps, frames.len() as u64];
+    let mut aliases = Vec::new();
+    for fr in frames {
+        assert!(fr.entry.is_empty());
+        row.push(fr.nparams as u64);
+        if let Some(link) = &fr.pending {
+            assert!(link.lock.is_none() && link.scratch == 0);
+            row.extend([1, link.dst.unwrap().0 as u64, link.writeback.len() as u64]);
+            for (param, wb) in &link.writeback {
+                let Writeback::Root(root) = wb else {
+                    panic!("projection outside kernel")
+                };
+                row.extend([*param as u64, root.0 as u64]);
+            }
+        } else {
+            row.push(0);
+        }
+        row.push(fr.conts.len() as u64);
+        for c in &fr.conts {
+            match c {
+                Cont::Block { stmts, pc } => row.extend([0, stmts.len() as u64, *pc as u64]),
+                Cont::Loop { phase, .. } => row.push(match phase {
+                    LoopPhase::Top => 1,
+                    LoopPhase::Head => 2,
+                    LoopPhase::Body => 3,
+                }),
+            }
+        }
+        row.push(fr.slots.len() as u64);
+        for slot in &fr.slots {
+            let v = match slot {
+                Slot::Uninit => {
+                    row.push(0);
+                    continue;
+                }
+                Slot::Val(value) => {
+                    row.push(1);
+                    value
+                }
+                Slot::Shared(value) => {
+                    let index = aliases
+                        .iter()
+                        .position(|&alias| Arc::ptr_eq(alias, value))
+                        .unwrap_or_else(|| {
+                            aliases.push(value);
+                            aliases.len() - 1
+                        });
+                    row.extend([2, index as u64, Arc::strong_count(value) as u64]);
+                    value.as_ref()
+                }
+                Slot::Borrowed(value) => {
+                    row.push(3);
+                    *value
+                }
+                _ => panic!("non-executable slot"),
+            };
+            match v {
+                Value::Bool(b) => row.extend([0, u64::from(*b)]),
+                Value::Int(n, tag) => {
+                    let k = match tag {
+                        IntTy::U64 => 1,
+                        IntTy::Usize => 2,
+                        IntTy::U32 => 3,
+                        _ => panic!("unexpected integer type"),
+                    };
+                    row.extend([k, u64::try_from(*n).unwrap()]);
+                }
+                Value::Array(words) => {
+                    row.extend([4, words.len() as u64]);
+                    for word in words {
+                        let Value::Int(n, IntTy::U64) = word else {
+                            panic!("non-word array")
+                        };
+                        row.push(u64::try_from(*n).unwrap());
+                    }
+                }
+                _ => panic!("unexpected value"),
+            }
+        }
+    }
+    eprintln!("{row:?}");
+}

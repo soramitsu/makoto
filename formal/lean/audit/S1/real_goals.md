@@ -3623,10 +3623,13 @@ including one inside a local assertion proof. It discharges 14 questions
 for an entry that returns true for every `u32` with enough resources.
 
 [The snapshot rule for local proofs](DataErasedLocals.lean)
-supports leading snapshots of integer arrays and slices inside
+supports snapshots of integer arrays and slices between steps of
 `assert ... by`. It keeps the fresh variables and facts inside the proof.
 [A fixture](DataErasedLocals.mkt) uses three such bindings, including
 one in a branch, and checks the empty ghost slots at every runtime step.
+[A second fixture](DataErasedOrder.mkt) adds snapshots after an assertion
+and a branch, uses both in quantified reads and finishes with a named
+option match. All 13 questions hold.
 
 [The recursive rule](DataErasedForall.lean) allows universally
 quantified assertions to nest through branches and local proofs.
@@ -3669,6 +3672,16 @@ checks every proof against its regenerated goal and refuses missing or
 extra proofs and rows. [The two-program probe](DataErasedEvidenceProbe.lean)
 uses verified equality and binder checks. The general connection to
 production certificates is still open.
+
+[The alternate proof rule](DataErasedAlternative.lean) requires the
+same static projection. [The stricter verifier](DataErasedDemand.lean)
+uses it to prove each assumption in a top-level ghost instruction or
+its nested proof tree as an additional assertion. It returns the
+original program and proves package correctness for those bytes.
+[The fixture](DataErasedStrengthen.mkt) has 13 ordinary goals.
+The compiler still refuses a source assumption. On decoded mutations
+the stricter verifier proved 31 combinations of assumptions at five
+sites and rejected the 31 corresponding false edits.
 
 [The fixed-width writer proof](DataErasedLittleVerify.lean) covers
 prost slots 20 and 21 on the original bytes. It checks the
@@ -3789,7 +3802,42 @@ function 7 receives exactly the remaining parent tape. The scheduler
 can supply any admitted worker replies independently. The bound of
 45 transitions, per-task progress and registry counts hold in both
 orders. An allocation denial still needs only the three startup
-answers. A changed accept result requires a separate path.
+answers.
+
+[The changed-reply proof](HostCellRelaySockets.lean) starts with
+the sole parent actually reached after 38 transitions. Its
+[scan](HostCellRelayResponse.lean) follows the ordinary instructions
+and reads the accept replies from that execution. The result applies
+to every tape agreeing on those replies. A short scan or a log that
+fails the branch checks leaves the path open.
+
+For a positive reply the [descriptor proof](HostCellRelayDescriptor.lean)
+uses the socket in the live store and both registered handles to
+verify the launch. The [closure proof](HostCellRelayAccepted.lean)
+carries that same socket and the remaining tape into function 7.
+The scheduler bound for socket 1 has not been extended to workers
+serving other descriptors.
+
+After a negative reply the parent retries. For a checked retry the
+[raw step and full interpreter](HostCellRelayRetry.lean) both report
+a limit at tick 64. A successful retry reaches site 46. Another
+failure reaches site 32. This result concerns the ordinary parent
+execution before the copy.
+
+[The scan bound](HostCellRelayScanBound.lean) removes the choice
+of search fuel. The initial Core rank plus one suffices whenever
+any bound succeeds. A successful path of length `n` first succeeds
+at `n + 1`. The [segment proof](HostCellRelayBoundary.lean) follows
+the decreasing rank to a stop or the first refused instruction.
+The other possible failures are occupied or missing local slots
+at entry and a stop whose replies or state fail classification.
+
+[Replay](HostCellRelayScanReplay.lean) preserves the exact sites and
+requests on every tape agreeing with the observations. Starting from
+[the inspected package](HostCellRelayScanVerdict.lean), scanning the
+replacement tape yields the same replies and exact cutoff with the
+new unread suffix. The bound does not show that every allowed reply
+passes the branch checks.
 
 [The budget theorem](HostCellEntryLimits.lean) covers both outcomes
 at arbitrary program and evaluator allowances with fixed call depth.

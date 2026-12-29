@@ -1,7 +1,7 @@
 import DataErasedVerify
 
 /-! For static flow only, give a proof-only conditional, local proof,
-    universal assertion or array snapshot a single ghost instruction at
+    universal assertion, assumption or array snapshot a single ghost instruction at
     the same site. The full original instruction generates the goals and
     checks the source, destination and version of each snapshot. -/
 namespace Makoto.S1.Raw.Full.Goal.Erased.Interleaved
@@ -12,6 +12,7 @@ set_option maxRecDepth 8192
 
 def slotOf : Stmt → Stmt
   | ⟨.Ghost (.If cond ..),site,span⟩ | ⟨.Ghost (.AssertBy cond ..),site,span⟩
+  | ⟨.Ghost (.Assume cond),site,span⟩
   | ⟨.Ghost (.AssertForall _ _ cond _),site,span⟩ =>
     ⟨.Ghost (.Assert cond .Auto),site,span⟩
   | ⟨.Ghost (.Match ..),site,span⟩ =>

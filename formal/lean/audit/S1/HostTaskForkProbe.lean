@@ -1,4 +1,5 @@
-import HostTaskAgreement
+import TaskSelectionLeast
+import TaskSelectionCases
 
 /-! The failing postcondition edit returns eight at runtime. Its
     execution must disagree with seven and fail the combined check. -/
@@ -16,6 +17,11 @@ private def passing (path : String) (fallback : Nat) : IO Unit := do
   for (steps,depth,n) in [(3,2,3),(4,3,5),(20,8,36)] do
     unless matchesPlan bs observe ⟨steps,depth⟩ n &&
         check p observe ⟨steps,depth⟩ n (· == 7) do failCase "worker result or cost"
+    let b : Raw.Budget := ⟨steps,depth⟩
+    let some (_,j,plan) := Search.inspect bs observe b n 9 | failCase "missing least bound"
+    unless j == i && plan.fallback == v && plan.value == 7 do failCase "changed worker plan"
+    for neighbor in [8,10] do
+      if (Search.inspect bs observe b n neighbor).isSome then failCase "wrong least bound"
   for (steps,depth,n) in [(3,2,2),(2,2,3),(3,1,3),(3,0,3)] do
     if check p observe ⟨steps,depth⟩ n (fun _ => true) then failCase "budget refusal accepted"
   if check p observe ⟨3,2⟩ 3 (· == v) then failCase "fallback allowed as worker value"
@@ -34,4 +40,20 @@ def main (paths : List String) : IO Unit := do
     if matchesPlan bytes observe ⟨3,2⟩ 3 then failCase "invalid projection accepted"
     if verify bytes observe ⟨3,2⟩ 3 (· == 7) then failCase "invalid worker or join accepted"
   unless verify bad observe ⟨3,2⟩ 3 (· == 8) do failCase "wrong worker value"
+  for bytes in [drop,bad] do
+    if (Search.inspect bytes observe ⟨3,2⟩ 3 9).isSome then failCase "unchecked worker"
+  if (Budgeted.minimum bad observe ⟨3,2⟩ 3 (· == 7) 9).isSome then failCase "bad result"
+  unless (Budgeted.minimum bad observe ⟨3,2⟩ 3 (· == 8) 9).isSome do failCase "actual result"
+  let openCase := Makoto.S1.Tasks.Selection.Terminal.Example.model
+  let choices := Makoto.S1.Tasks.Selection.Terminal.Search.Demo.responses
+  let decideAt := Makoto.S1.Tasks.Selection.Terminal.Search.judge openCase choices
+  let boot := Makoto.S1.Tasks.Selection.Terminal.Example.boot
+  unless decideAt (· == 2) 4 (boot .make) == some true do failCase "atomic wrap"
+  unless decideAt (fun _ => true) 3 (boot .mutex) == some false do failCase "lost callback error"
+  unless decideAt (fun _ => true) 2 (boot .await) == some false do failCase "stalled join"
+  unless decideAt (· == 17) 5 (boot .ask) == some false do failCase "omitted refusal"
+  unless (Makoto.S1.Tasks.Selection.Terminal.Search.judge openCase
+      Makoto.S1.Tasks.Selection.Terminal.Search.closed (fun _ => true) 5 (boot .ask)).isNone do
+    failCase "missing oracle answers"
   IO.println "worker: 4 Core inputs, 6 passing budgets, 18 negative controls"
+  IO.println "Scheduler search: 6 least bounds of 9 transitions, 12 neighboring bounds refused, 6 disabled or altered runs and 2 independent result checks."

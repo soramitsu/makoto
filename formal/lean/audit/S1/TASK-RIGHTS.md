@@ -161,7 +161,36 @@ and establishes a bound of the child's fuel plus seven transitions
 for the direct driver. The parent is still a projection of the two
 switches. This proves no lockstep simulation of their temporary slots.
 
-The replay audited 206 declarations. It compiled four inputs and
+[The finite search](TaskSelectionTurns.lean) visits each possible live
+identifier. A blocked task contributes no transition. If no task can
+advance, the running pool fails. Each admitted scheduling step occurs
+in the list, and each listed successor is an actual step. Forking
+includes both the refusal and the new child. For abstract actions
+[the inputs](TaskSelectionAnswers.lean) must account for every
+observable continuation and every successful or failing lock result.
+A missing list supplies no verdict. Task and cell payloads can carry
+functions, so only the atomic branch requests a payload comparison.
+
+[The decision proof](TaskSelectionDecision.lean) relates both Boolean
+answers to bounded termination for all schedules. [Each prefix](TaskSelectionVerdict.lean)
+retains its remaining time bound and has a valid terminating continuation.
+At a decoded instruction without external effects, [one or two choices](TaskSelectionRepresentatives.lean)
+suffice even when the input stream is unbounded. Actual host requests
+still need their own proof. [The fork checker](TaskSelectionFork.lean)
+runs with allowances of n and n + 1. A negative answer followed by a
+positive answer establishes the [least sufficient bound](TaskSelectionLeast.lean)
+of n + 1. All six accepted worker checks have minimum nine.
+The twelve adjacent claims failed. Ten transitions suffice but are
+never minimal for these six checks.
+
+[The direct check](TaskSelectionMinimum.lean) accepts an arbitrary
+result predicate for the worker at the decoded index. It still
+requires the launch pattern, signature and successful body check.
+For the changed worker the minimum check passes with a predicate
+requiring eight and fails with a predicate requiring seven. Its
+original postcondition remains unproved.
+
+The replay audited 525 declarations. It compiled four inputs and
 checked six passing combinations of fuel, depth and step budgets and
 18 negative controls. Fuel three, depth two and three steps suffice
 for the released closure, its nested call and both returns. The false
