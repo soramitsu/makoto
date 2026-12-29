@@ -19020,6 +19020,15 @@ each insufficient step, depth or driver fuel budget. The probe checked
 detected 14 changes to decoding, recorded contracts, calls and guards.
 The connection to compiler-generated caller evidence remains open.
 
+The [validator regression](../crates/makoto-validate/src/validate/profile_02.rs)
+also checks the drop rule for `VecTruncate`, `BoxTryNew` and
+`SharedTryNew`. Each rejects direct and nested linear types and task
+handles with `E0925`, while accepting byte and owned non-linear
+payloads. Reproduce it on Windows with
+`cargo test --locked --offline -p makoto-validate discarding_heap_intrinsics`.
+This enforces a necessary ownership condition. The general connection
+between Rust validation and the Lean call machine remains open.
+
 The [executable visitor](../formal/lean/audit/S1/ValidatorBridgeVisitor.lean)
 matched all 162 function edges in 1,701 iterator steps. The separate
 [lemma visitor](../formal/lean/audit/S1/ValidatorBridgeLemmas.lean) found

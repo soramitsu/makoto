@@ -179,9 +179,13 @@ validator, the interpreter or Ukehi.
 * The Rust validator, interpreter, Ukehi and compiler
 * Termination
 
-A vector of linear values can be emptied by `VecTruncate` in Core that the validator
-accepts. The front end refuses such a vector (`E0666`), and Ukehi refuses the
-operation. The checker here refuses the program.
+The Rust validator rejects a `VecTruncate` record with a linear element
+type (`E0925`). This agrees with the Lean call checker and the front end's
+restriction on vector elements (`E0666`). The validator also rejects
+`BoxTryNew` and `SharedTryNew` with a linear payload because allocation
+refusal drops the input. [The regression](../../../../crates/makoto-validate/src/validate/profile_02.rs)
+covers nested types, task handles, Copy values and affine values.
+Ukehi still lacks a published `VecTruncate` contract.
 
 ## Reproduction
 

@@ -1005,7 +1005,12 @@ impl<'p> V<'p> {
                     Intrinsic::Heap(op) if op.requires_copy() => self.is_copy(t),
                     Intrinsic::Sync(SyncOp::AtomicFetchAddWrap) => matches!(t, Ty::Int(_)),
                     Intrinsic::Sync(op) if op.is_atomic() => matches!(self.strip(t), Ty::Int(_)),
-                    Intrinsic::Sync(SyncOp::TaskDetach) => !self.is_linear(t),
+                    // Truncation drops the suffix, failed allocations drop the input, and
+                    // detaching drops the task result. None may discard a linear value.
+                    Intrinsic::Heap(
+                        HeapOp::VecTruncate | HeapOp::BoxTryNew | HeapOp::SharedTryNew,
+                    )
+                    | Intrinsic::Sync(SyncOp::TaskDetach) => !self.is_linear(t),
                     // Every other family member admits any executable type argument.
                     Intrinsic::Heap(_) | Intrinsic::Sync(_) => true,
                     // Not a family (this function is called for `Heap` and `Sync` records only).

@@ -701,6 +701,52 @@ fn intrinsic_records_match_their_schemas() {
 }
 
 #[test]
+fn discarding_heap_intrinsics_require_non_linear_payloads() {
+    fn program(op: HeapOp, payload: fn(Ty) -> Ty) -> Program {
+        let mut b = ProgramBuilder::new("discard");
+        let token = b.add_struct_02("main", "Token", &[("id", U8)], false, true, None);
+        let t = payload(Ty::Struct(token));
+        let caller = b.reserve_fn();
+        let callee = b.add_intrinsic_record(Intrinsic::Heap(op), std::slice::from_ref(&t));
+        let result = b.program().fns[callee.index()].ret.clone();
+        let mut f = FnBuilder::new("main", "f", result.clone());
+        let body = if op == HeapOp::VecTruncate {
+            let v = f.param("v", Ty::Vec(bx(t)), ParamMode::RefMut);
+            vec![
+                call(
+                    None,
+                    callee,
+                    vec![Arg::Mut(pl(v)), Arg::Value(cint(0, IntTy::Usize))],
+                ),
+                ret_unit(),
+            ]
+        } else {
+            // Return the entire option, so only allocation failure could discard the input.
+            f.uses(Effect::Alloc);
+            let arg = if is_copy(b.program(), &t) { copy } else { mov };
+            let x = f.param("x", t, ParamMode::Value);
+            let out = f.temp(result);
+            vec![
+                call(Some(out), callee, vec![Arg::Value(arg(x))]),
+                ret(mov(out)),
+            ]
+        };
+        b.define_fn(caller, f.finish(body));
+        b.finish()
+    }
+
+    for op in [HeapOp::VecTruncate, HeapOp::BoxTryNew, HeapOp::SharedTryNew] {
+        accepts(&program(op, |_| U8));
+        accepts(&program(op, |_| Ty::Option(bx(Ty::Box(bx(U8))))));
+        let reject =
+            |p: Program| rejects(&p, E_INTRINSIC_SCHEMA, "not an admissible type argument");
+        reject(program(op, |token| token));
+        reject(program(op, |token| Ty::Option(bx(Ty::Box(bx(token))))));
+        reject(program(op, |_| Ty::Task(bx(U8))));
+    }
+}
+
+#[test]
 fn loans_are_path_disjoint() {
     let mut b = ProgramBuilder::new("loans");
     let pair = b.add_struct("main", "Pair", &[("l", U8), ("r", U8)], true);
