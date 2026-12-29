@@ -1,4 +1,4 @@
-import DataCallGuardOrdinary
+import DataCallGuardLoop
 
 /-! Preservation across every ordinary step. Carry unequal indices
     through local computations, immediate operations and ordinary calls. -/
@@ -124,6 +124,15 @@ theorem paid (all : All p sites) (code : Code p sites c.live.fid u (x::machine.r
     · exact ⟨⟨_,right,active,Back.done (cons.mpr ⟨later,tail⟩)⟩,saved⟩
     · exact ⟨⟨_,left,active,Back.done (cons.mpr ⟨later,tail⟩)⟩,saved⟩
 
+  | control valid arms later =>
+    exact controlStep (b := b)
+      (c := {c with live := {c.live with stack := .block next :: k, waited := false}, ticks := c.ticks+1})
+      active (crossing later tail) valid arms ok running saved height
+  | controlLast valid arms later =>
+    exact controlStep (b := b)
+      (c := {c with live := {c.live with stack := .block next :: k, waited := false}, ticks := c.ticks+1})
+      active (Back.done (cons.mpr ⟨later,tail⟩)) valid arms ok running saved height
+
 private theorem emptyBlock {w : Window} (found : machine.fetch w = none) :
     machine.rest w = [] := by
   have view := machine.current w
@@ -169,23 +178,25 @@ theorem advance (all : All p sites) (prior : InvAt p sites f b c s)
           rw [if_neg ticks]
           exact paid all code active tail both.1 ok ran
   | .loop l q first::k =>
-    have plain : Stack p sites c.live.fid c.live.stack := by rw [top] at cur ⊢; exact cur
-    rw [top] at cur
-    obtain ⟨seen,rest⟩ := cons.mp cur
-    simp only [Plain] at seen
-    simp only [step,top,dispatch]
-    cases q <;> simp only [phaseStep]
-    case top =>
-      split
-      · exact fun saved _ => ⟨safe plain,saved⟩
-      · exact fun saved _ => ⟨safe (cons.mpr ⟨seen.1,cons.mpr ⟨seen,rest⟩⟩),saved⟩
-    case head =>
-      split
-      · exact fun saved _ => ⟨safe plain,saved⟩
-      · split
-        · exact fun saved _ => ⟨safe (cons.mpr ⟨seen.2,cons.mpr ⟨seen,rest⟩⟩),saved⟩
-        · exact fun saved _ => ⟨safe rest,saved⟩
-    case body => exact fun saved _ => ⟨safe (cons.mpr ⟨seen,rest⟩),saved⟩
+    rw [top] at cur ok
+    simp only [step,top,dispatch] at ran ⊢
+    rcases cur with unguarded | ⟨i,j,active,cycle,back⟩
+    · have plain : Stack p sites c.live.fid c.live.stack := by rw [top]; exact unguarded
+      obtain ⟨seen,rest⟩ := cons.mp unguarded
+      simp only [Plain] at seen
+      cases q <;> simp only [phaseStep]
+      case top =>
+        split
+        · exact fun saved _ => ⟨safe plain,saved⟩
+        · exact fun saved _ => ⟨safe (cons.mpr ⟨seen.1,cons.mpr ⟨seen,rest⟩⟩),saved⟩
+      case head =>
+        split
+        · exact fun saved _ => ⟨safe plain,saved⟩
+        · split
+          · exact fun saved _ => ⟨safe (cons.mpr ⟨seen.2,cons.mpr ⟨seen,rest⟩⟩),saved⟩
+          · exact fun saved _ => ⟨safe rest,saved⟩
+      case body => exact fun saved _ => ⟨safe (cons.mpr ⟨seen,rest⟩),saved⟩
+    · exact fun saved _ => turning active cycle back ok ran saved
 
 theorem along (all : All p sites) (prior : InvAt p sites f b c t) (both : Synced b c t)
     (path : Live machine engine p f b n c t z s) : InvAt p sites f b z s := by

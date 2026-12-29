@@ -1,4 +1,5 @@
-import HostCellEntryTotal
+import HostCellEntryDecisions
+import TaskSelectionExample
 
 open Makoto.S1 Raw Full HostLive StaticFlow CellStep Constructor
 open HostReserve.VC.Package.Echo.Parent (grant inputsAt)
@@ -40,6 +41,13 @@ private def staged (p : Schema.Program) (o : Heap.Oracle) : IO Unit := do
     if !o 0 && n == 2 || o 0 && !o 1 && n == 5 then
       let .ret v := setup.dispatch q | bad "denial"
       unless v == number 2 .U8 do bad "status"
+      let moves : List (Tasks.Selection.Terminal.Decision Raw.Full.Value Raw.Full.Fault) :=
+        List.replicate (n+1) (1,.normal {grant := true})
+      let play := Tasks.Selection.Terminal.play setup (.running r)
+      let some (.exit resultCode) := play moves | bad "lost exit"
+      unless resultCode == v do bad "changed status"
+      if (play (moves ++ [(1,.normal {})])).isSome then bad "ran after exit"
+      if (play ((2,.normal {}) :: moves)).isSome then bad "absent worker ran"
       let some cleaned := Mutex.Lifetime.Retire.finish p id table | bad "cleanup"
       unless cleaned.after.refs.isEmpty && cleaned.after.cells.isEmpty &&
           cleaned.after.data.store.retired == (if o 0 then [1] else []) do bad "retired cells"
@@ -184,3 +192,5 @@ def main (args : List String) : IO Unit := do
   pairedLimits p
   refusals p
   IO.println "Task costs checked 12 constructor and publication steps at 2 rates, with 24 stale ticks rejected."
+  unless Tasks.Selection.Terminal.Example.check do bad "scheduler model"
+  IO.println "Scheduler replay checked 3 Echo exits, 6 model outcomes and 12 disabled traces."

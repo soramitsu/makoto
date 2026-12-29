@@ -9,17 +9,19 @@ here=$root/formal/lean/audit/NativeProof
 pkg=$root/formal/native/s1_package
 kernel=$root/crates/kamotsu/src/native_proof/kernel.rs
 usage() {
-    echo "usage: $0 --work NEW [--jobs 1..4] [--checked TRUSTED_OBJECTS] [--runner AUDIT_EXE]"
-    echo "Omit --checked for a fresh run. For a later run, supply the preceding lean tree."
+    echo "usage: $0 --work NEW [--jobs 1..4] [--scalar] [--checked TRUSTED_OBJECTS]... [--runner AUDIT_EXE]"
+    echo "Use --scalar to include the scalar batch proof. Omit --checked for a fresh run."
 }
 fail() { echo "$*" >&2; exit 2; }
-work='' checked='' runner='' jobs=2
+work='' runner='' jobs=2 scalar=''
+checked=()
 while (( $# )); do
     case "$1" in -h|--help) usage; exit 0 ;; esac
+    if [[ $1 == --scalar ]]; then scalar=yes; shift; continue; fi
     [[ $# -gt 1 && -n $2 ]] || fail "missing value for $1"
     case "$1" in
         --work) work=$2 ;;
-        --checked) checked=$2 ;;
+        --checked) checked+=("$(cd "$2" && pwd -P)") ;;
         --jobs) jobs=$2 ;;
         --runner) runner=$2 ;;
         *) fail "unexpected option $1" ;;
@@ -28,7 +30,6 @@ while (( $# )); do
 done
 [[ $work ]] || fail '--work is required'
 [[ $jobs == [1-4] ]] || fail '--jobs must be between 1 and 4'
-if [[ $checked ]]; then checked=$(cd "$checked" && pwd -P); fi
 mkdir -- "$work"
 work=$(cd "$work" && pwd -P)
 tree=$work/lean
@@ -50,7 +51,12 @@ collect() {
     local dest=$1
     mkdir "$dest"
     cp "$kernel" "$dest/kernel.rs"
-    cp "$s1/frame_raw.lean.inc" "$dest/check.lean"
+    cp "$s1/frame_raw_records.lean.inc" "$dest/FrameRawRecords.lean"
+    if [[ $scalar ]]; then
+        cp "$s1/frame_raw_scalar.lean.inc" "$dest/FrameRawScalar.lean"
+        echo 'import FrameRawScalar' > "$dest/check.lean"
+    fi
+    cat "$s1/frame_raw.lean.inc" >> "$dest/check.lean"
     cp "$s1/frame_raw_trials.lean.inc" "$dest/trials.lean"
     cp "$s1/frame_raw_header.lean.inc" "$dest/header"
     cp "$s1/frame_raw_kernel.lean.inc" "$dest/tail"
@@ -60,16 +66,18 @@ collect() {
 }
 collect "$logs/core"
 cp "$logs/core/check.lean" "$logs/check.lean"
-printf '%s\n' FrameRawCases > "$logs/roots"
+printf '%s\n' FrameRawCases FrameRawObserved > "$logs/roots"
+if [[ $scalar ]]; then echo ScalarHostMatrices >> "$logs/roots"; fi
 "$S1_PACKAGE" layers "$logs/roots" "$s1" "$tree" > "$logs/all"
-cp "$logs/core/FrameRawPinned.lean" "$tree/"
+cp "$logs/core/FrameRawPinned.lean" "$logs/core/FrameRawRecords.lean" "$tree/"
+if [[ $scalar ]]; then cp "$logs/core/FrameRawScalar.lean" "$tree/"; fi
 : > "$logs/layers"
 : > "$logs/parents"
 while IFS= read -r level; do
     layer=''
     for module in $level; do
         if [[ $module != FrameRaw* && $module != audit.NativeProof.RuntimeOperators &&
-              $module != audit.NativeProof.RuntimeRaw && $checked ]]; then
+              $module != audit.NativeProof.RuntimeRaw && ${#checked[@]} -gt 0 ]]; then
             echo "$module" >> "$logs/parents"
         else
             layer="$layer $module"
@@ -77,9 +85,10 @@ while IFS= read -r level; do
     done
     if [[ $layer ]]; then echo "${layer# }" >> "$logs/layers"; fi
 done < "$logs/all"
-echo FrameRawPinned >> "$logs/layers"
-if [[ $checked ]]; then
-    bash "$pkg/reuse.sh" "$tree" "$logs/parents" "$checked"
+printf '%s\n' FrameRawPinned FrameRawRecords >> "$logs/layers"
+if [[ $scalar ]]; then echo FrameRawScalar >> "$logs/layers"; fi
+if (( ${#checked[@]} )); then
+    bash "$pkg/reuse.sh" "$tree" "$logs/parents" "${checked[@]}"
     echo "Trusting $(wc -l < "$logs/parents") checked prerequisites with matching sources."
 fi
 sh "$pkg/replay.sh" "$tree" "$logs" "$jobs"
@@ -102,4 +111,4 @@ while IFS= read -r level; do
     done
 done < "$logs/all"
 cat "$logs/audit"
-echo 'Pinned all four kernel functions. Matched twelve Rust verdicts and statement counts.'
+echo 'Pinned all four kernel functions. Proved and matched twelve Rust verdicts and statement counts.'

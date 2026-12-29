@@ -151,6 +151,33 @@ It checks all four signatures, the erased equations and the entry point.
 The altered tag in the addition helper preserves erasure but fails the
 checked table.
 
+### Recorded matrix calls
+
+The [observations](FrameRawObserved.lean) give the request, returned
+Boolean and statement count of each of twelve calls. They define a
+finite call relation without consulting either evaluator. The
+[pinned replay](frame_raw_records.lean.inc) proves every result by
+evaluating the ordinary source-value driver in Lean and checking the
+proof in the kernel. A separate Rust comparison requires identical
+outputs from the same inputs. The proof of `Observed.covered` therefore
+needs no supplied history for this finite relation.
+
+The one-column request with cells `[1,1,0]` and weight 1 returns true
+after 95 statements. It also represents the row `[-1]` with any number
+of zero-weight rows before and after it, up to 65,536 rows in total.
+The two-column request for rows `[-1,1]` and `[0,-1]` with both weights
+equal to one returns true after 247 statements. The pinned soundness
+theorem excludes their simultaneous satisfaction for every integer
+input. A changed count or verdict on the first call fails at every
+iteration allowance. The relation also excludes an unrecorded call
+and the reversed verdict for row `[1]`.
+
+The [scalar batch](frame_raw_scalar.lean.inc) instantiates
+`ScalarHost.Source` with these observations. Both matrices replay under
+one common fuel bound, including the zero-weight extensions. This
+discharges the interpreter premise for these calls only. Establishing
+which calls every Rust verifier release makes remains separate.
+
 The open obligation is `Raw.covered` for Rust. Every real accepting
 invocation on host-generated inputs must yield an accepting history of
 the source-value driver. This requires a semantics of Rust control flow,
@@ -204,7 +231,7 @@ bash formal/lean/audit/S1/frame_raw.sh --work "$work/raw" --jobs 2 \
   --checked "$work/simulation/lean"
 ```
 
-The audit checked 299 theorem declarations in twelve modules, including
+The audit checked 569 theorem declarations in fourteen modules, including
 the pinned instance. The [kernel controls](FrameRawCases.lean) test
 the two nested-call outcomes, short fuel, arithmetic faults, invalid
 array access and a cross-tag comparison. In a separate [executable
@@ -212,6 +239,19 @@ comparison](frame_raw_trials.lean.inc), all twelve Rust verdicts and
 statement counts matched Lean. The cases include a wide product, a
 two-column cancellation, zero weights, a bad sign and a short row.
 This sample checks the implementation on those inputs only.
+
+To include the scalar batch, append `--scalar` and supply checked
+objects for the scalar imports too. For example, after running
+[scalar_host.sh](scalar_host.sh) with `--work "$work/host"`, use
+
+```sh
+bash formal/lean/audit/S1/frame_raw.sh --work "$work/full" --jobs 2 --scalar \
+  --checked "$work/simulation/lean" --checked "$work/host/lean"
+```
+
+The scalar run checked 577 declarations across fifteen modules,
+reusing 145 prerequisites after comparing their sources. Omit both
+`--checked` arguments to rebuild the entire import tree.
 
 ## Reproduction
 

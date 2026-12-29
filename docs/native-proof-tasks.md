@@ -15287,13 +15287,22 @@ sources. The separate mutation run rejected 31 source changes and
 five changed verdicts.
 
 The [source-value replay](../formal/lean/audit/S1/frame_raw.sh) checked
-299 theorem declarations in twelve more modules. The pinned program
-contained 57,656 canonical Core bytes. Changing a scalar tag preserved
-erasure and failed the type table. All twelve Rust comparisons agreed
-with the source-value driver on verdict and tick count, including
-wide arithmetic and malformed matrix shapes. See the
-[replay instructions](../formal/lean/audit/S1/FRAME-REPLAY.md) for the
-offline Cargo prerequisites and use of a frozen Rust audit executable.
+569 theorem declarations in fourteen more modules, including a
+[kernel proof](../formal/lean/audit/S1/frame_raw_records.lean.inc) of
+all twelve recorded calls. The pinned program contained 57,656
+canonical Core bytes. A changed scalar tag kept the same erasure but
+failed the type table. The Rust adapter independently matched all
+twelve verdicts and statement counts.
+
+The [finite call relation](../formal/lean/audit/S1/FrameRawObserved.lean)
+now supplies the interpreter premise for those calls. The 95-statement
+acceptance also covers arbitrary zero-weight rows around `[-1]` within
+the row limit. The 247-statement acceptance refutes the two rows
+`[-1,1]` and `[0,-1]` for every integer input. The
+[scalar batch proof](../formal/lean/audit/S1/frame_raw_scalar.lean.inc)
+gives both matrices a common replay budget. Append `--scalar` to the
+source-value command for that proof. The [replay instructions](../formal/lean/audit/S1/FRAME-REPLAY.md)
+explain how to reuse trusted scalar imports and the Rust executable.
 
 [S1-07](assurance-ledger.md) remains conditional. For every accepting
 Rust call on host-generated inputs, prove the existence of a finite
@@ -32965,7 +32974,7 @@ entry. Rust accepted 21, refused seven with E0904 and refused 20 with
 E0907. Four changed trace fields failed at their edited positions.
 The general link from Rust acceptance to this checker remains open.
 
-The call audit checked 5,709 theorem declarations. [The graph probe](../formal/lean/audit/S1/ValidatorBridgeProbe.lean)
+The call audit checked 5,768 theorem declarations. [The graph probe](../formal/lean/audit/S1/ValidatorBridgeProbe.lean)
 covered 202 functions and 162 edges across 15 Windows packages. It
 rejected all 161 edits that introduced a reverse edge between distinct
 functions. [The stack proof](../formal/lean/audit/S1/ValidatorBridgeStack.lean)
@@ -33064,9 +33073,17 @@ checks both arms of a nested `If` on a copied Boolean. The
 [scanner](../formal/lean/audit/S1/DataCallGuardPlan.lean) keeps the
 calls in both arms and the continuation in source order. Each arm
 must preserve both indices, including through calls that suspend
-the frame. Nested conditions use the remaining scan depth. Passing
-the fact through loops, switches and other control transfers
-inside the guarded arm remains open.
+the frame. Nested control statements use the remaining scan depth.
+
+[The loop invariant](../formal/lean/audit/S1/DataCallGuardLoop.lean)
+preserves the comparison when entering the header, testing the
+condition, executing the body and returning to the header. False
+tests restore the continuation. The proof is independent of the
+number of iterations. [The transfer proof](../formal/lean/audit/S1/DataCallGuardControl.lean)
+covers assignments outside the two slots, all preserving switch
+arms and bindings, breaks and continues at arbitrary depth and
+returns to a saved caller. Reestablishing separation after an index
+changes and combining facts for multiple pairs remain open.
 
 [The constructed swap](../formal/lean/audit/S1/DataCallGuardRunContract.lean)
 checks both bounds before comparing the indices and calls directly
@@ -33112,6 +33129,17 @@ made the swap after the join fail at site 7, tick nine for a
 result write or ten for a mutable loan. The other eight runs
 skipped that arm and returned, but the possible write still
 blocked the static proof.
+
+[The loop program](../formal/lean/audit/S1/DataCallGuardCycles.lean)
+takes its counter, increment and limit at entry. For 16 programs
+[the probe](../formal/lean/audit/S1/DataCallGuardCyclesProbe.lean)
+checked 64 ordered separation rows, 96 runs and 232 exact step
+cutoffs. It exercises a chain of ordinary calls in the header,
+two switch arms, a mutable counter, two levels of loop control and
+an early return. The probe refused eight casts and 16 possible
+overwrites. Twelve unchecked writes caused an alias collision at
+the next swap. The other four runs skipped the destructive switch
+arm. All 15 Windows entry records stayed byte-identical.
 
 [The parameterized program](../formal/lean/audit/S1/DataCallGenericRun.lean)
 accepts any byte slice of length below 2^64 and any distinct pair of
@@ -34277,7 +34305,7 @@ sh "$audit/host_call_audit.sh" echo-worker-clock --jobs 3 --work /tmp/s1-echo-cl
   --claims /tmp/s1-complete-claims --reviewed "$REVIEWED"
 ```
 
-The audit checked 1,607 declarations, 295 named conclusions and seven
+The audit checked 1,687 declarations, 314 named conclusions and seven
 probes on the original schema. On the reviewed
 64-tick allowance, [the lower bound](../formal/lean/audit/S1/HostCellMinimumProgram.lean)
 covers every admitted positive first receive containing a newline.
@@ -34434,6 +34462,18 @@ The bound is the entry fuel plus the live task's allowance at transfer.
 Testing 12 constructor and publication steps at two rates rejected
 all 24 stale clocks. The Echo run that reaches a limit still falls
 outside this total correctness rule.
+
+[Full scheduler replay](../formal/lean/audit/S1/TaskSelectionTrace.lean)
+reaches exactly the task states of the transition rules. It includes
+the final decision, even for a failed lock callback. The host and
+callback relations still have to validate their supplied replies.
+[After a constructor](../formal/lean/audit/S1/HostCellEntryDecisions.lean)
+every accepted decision prefix under the termination rule extends to
+an executable return within the original task allowance. The probe
+replayed three Echo exits and six model outcomes. It refused 12
+disabled traces, including further steps after exit or fault.
+[Kernel checks](../formal/lean/audit/S1/TaskSelectionExample.lean)
+also rejected a changed host reply, lock error and stale lock write.
 
 #### Erased assertions and lemma calls
 

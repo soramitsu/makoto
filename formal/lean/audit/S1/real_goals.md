@@ -1746,6 +1746,16 @@ preserve both indices. Calls in a branch can suspend and return.
 continuation inside another arm from the final join. Each nested
 conditional uses one level of the remaining scan depth.
 
+[The loop invariant](DataCallGuardLoop.lean) checks the header and
+body under the same comparison. It holds on every return to the
+header and on exit through a false test. This covers any number of
+iterations of an admitted loop. The scan depth still limits the
+nesting of the code. [The transfer proof](DataCallGuardControl.lean)
+follows breaks and continues across intervening frames of the
+control stack. An early return restores the saved caller's own
+obligation. A switch must preserve both indices in every arm and
+in its pattern bindings. An assignment must leave both slots alone.
+
 [The series proof](DataCallGuardSeries.lean) checks a decoded caller
 that interleaves three swaps with Boolean output and byte input.
 [The probe](DataCallGuardProbe.lean) checks both comparison forms
@@ -1762,6 +1772,15 @@ all four inner swap sites and the swap after the join. Eight runs
 take an arm that overwrites an index. Eight more skip it. Both
 classes lose the post-join fact. Four casts also lose it even
 though the program still passes the ordinary structural checks.
+
+[The loop program](DataCallGuardCycles.lean) takes its counter,
+increment and limit as arguments. The header calls an ordinary
+function before a guarded swap. A switch chooses between two
+more swaps, followed by an update of the counter and a nested loop.
+[The tests](DataCallGuardCyclesProbe.lean) cover zero and three
+iterations, local and outer breaks, a continue to the outer loop,
+an early return and the swap after the loop. They also cover
+destructive changes in a header, a body and either switch arm.
 
 [The decoded swap](DataCallGuardRunExact.lean) with an immediate
 call fixes the result or first failure for all step, depth and
@@ -3587,7 +3606,15 @@ and its supplied choices. Continuing steps correspond exactly to
 permitted successful selections. [The finite replay](TaskSelectionProgress.lean)
 extends the correspondence to reachability between running pools.
 The host predicate and lock callback still constrain supplied answers.
-The proof treats the terminal entry return separately.
+[Terminal selections](TaskSelectionExit.lean) add entry returns,
+ordinary faults and failed lock calls. [Full replay](TaskSelectionTrace.lean)
+consumes exactly the decisions it receives. The host predicate and
+lock body must admit the supplied results. With a proved cost bound,
+[every accepted prefix](TaskSelectionBound.lean) extends to a list
+that returns within the same allowance. [Mixed entry](HostCellEntryDecisions.lean)
+connects this result to the actual constructor and the original
+postcondition. The proof does not require a unique result across
+different schedules.
 
 [The Echo parent](EchoParentChoice.lean) admits either fork outcome.
 [The worker script](EchoWorkerChoice.lean) derives lock transitions

@@ -33,6 +33,9 @@ theorem facts {entry : Func} (inv : Inv Mixed.rule p M c s) (align : Origin.Alig
     refine ⟨a,mem,caller,site,callee,args,?_⟩
     rw [eq,List.forall_mem_append]
     exact ⟨knownFacts model xs,by simpa using trueAt model left right active xs⟩
+  | control valid _ _ | controlLast valid _ _ =>
+    rw [kind] at valid
+    contradiction
   | keep => cases kind
   | letCompare => cases kind
   | split | fork | forkLast => cases kind

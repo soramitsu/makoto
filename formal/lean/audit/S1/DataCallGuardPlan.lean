@@ -1,7 +1,7 @@
 import DataCallGuardArms
 
 /-! Collect guarded calls in source order across preserving local
-    computations and certified arms of nested conditionals. A call
+    computations and certified arms of nested control statements. A call
     that may change an index still sees the incoming fact, but its tail
     goes through the ordinary scanner. For Eq the unguarded true arm
     precedes all guarded calls in the false arm. -/
@@ -73,7 +73,23 @@ def leading (p : Program) (fid i j depth : Nat) : (arm : Block) → Option (Guar
           exact .fork (armSound a words covered.1.1) (armSound b words covered.1.2)
             (next.sound sites words covered.2 later)⟩
     | _,_ => none
-  | _ => none
+  | [] => none
+  | x::tail =>
+    if ok : transfers i j x.kind = true then
+      match a : armFamily (armCalls p i j depth) (children x.kind) with
+      | none => none
+      | some calls =>
+        match leading p fid i j depth tail with
+        | none =>
+          some ⟨calls,tail,fun _ words covered later =>
+            .controlLast ok (familySound (fun scan c => armSound scan words c) a covered) later⟩
+        | some next =>
+          some ⟨calls ++ next.calls,next.rest,by
+            intro sites words covered later
+            obtain ⟨first,second⟩ := List.forall_mem_append.mp covered
+            exact .control ok (familySound (fun scan c => armSound scan words c) a first)
+              (next.sound sites words second later)⟩
+    else none
 
 theorem joined {p : Program} {i j fid h site depth : Nat} {span : Span}
     {yes no tail left right : Block} {next : Guarded p fid i j tail}

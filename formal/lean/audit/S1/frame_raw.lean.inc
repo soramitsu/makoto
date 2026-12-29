@@ -1,6 +1,6 @@
 import Lean
 import FrameRawCases
-import FrameRawPinned
+import FrameRawRecords
 
 open Lean
 
@@ -8,9 +8,12 @@ run_cmd do
   let env := (← getEnv).setExporting false
   let allowed := #[`propext, `Quot.sound, `Classical.choice]
   let mut checked : Array Name := #[]
-  for mod in #[`audit.NativeProof.RuntimeOperators, `audit.NativeProof.RuntimeRaw,
+  let required := #[`audit.NativeProof.RuntimeOperators, `audit.NativeProof.RuntimeRaw,
                `FrameRawTypes, `FrameRawArguments, `FrameRawValue, `FrameRawStack, `FrameRawStep,
-               `FrameRawDriver, `FrameRawHistory, `FrameRawLimit, `FrameRawCases, `FrameRawPinned] do
+               `FrameRawDriver, `FrameRawHistory, `FrameRawLimit, `FrameRawCases, `FrameRawPinned,
+               `FrameRawObserved, `FrameRawRecords]
+  let mods := if (env.getModuleIdx? `FrameRawScalar).isSome then required.push `FrameRawScalar else required
+  for mod in mods do
     let some i := env.getModuleIdx? mod | throwError "missing module {mod}"
     let some data := env.header.moduleData[i]? | throwError "missing declarations in {mod}"
     let before := checked.size
@@ -32,4 +35,9 @@ run_cmd do
                `Pinned.acceptance, `Pinned.replay, `Pinned.production, `Pinned.sound] do
     unless checked.contains (`NativeProof.Frames.Raw ++ key) do
       throwError "missing theorem NativeProof.Frames.Raw.{key}"
-  logInfo m!"Audited {checked.size} theorem declarations in twelve source and frame modules."
+  for key in #[`unique, `histories, `reported, `sent, `unlisted, `reversed, `arrayView, `check,
+               `replayed, `unchanged, `covered, `storage, `accepted, `observed, `cancels, `twoColumns,
+               `refutes, `faithful] do
+    unless checked.contains (`NativeProof.Frames.Observed ++ key) do
+      throwError "missing theorem NativeProof.Frames.Observed.{key}"
+  logInfo m!"Audited {checked.size} theorem declarations in {mods.size} source and frame modules."

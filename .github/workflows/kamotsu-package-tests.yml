@@ -969,8 +969,8 @@ jobs:
       # job can legitimately finish its recipe check without one.
       - name: Check linked image controls and refutation replay
         env:
-          # Share candidate witnesses for the common libraries across the
-          # driver builds. Each build still checks every witness locally.
+          # Two workers reuse their own candidate witnesses for shared
+          # libraries. Each build still checks every witness locally.
           KAMOTSU_EVIDENCE_CACHE: ${{ runner.temp }}/driver-evidence
         run: |
           export KAMOTSU="$PWD/target/release/kamotsu"
@@ -1029,8 +1029,12 @@ jobs:
                          reconciliation/vector_elements reconciliation/vector_fixed reconciliation/callback_checks \
                          kvstore/listing kvstore/read_controls kvstore/history_audit \
                          kvstore/simulator kvstore/ownership kvstore/store_audit; do
-            sh "formal/native/$package/test.sh"
-          done
+            printf '%s\0' "$package"
+          done | xargs -0 -n 1 -P 2 --process-slot-var=CONTROL_SLOT sh -ec '
+            export KAMOTSU_EVIDENCE_CACHE="$KAMOTSU_EVIDENCE_CACHE-$CONTROL_SLOT"
+            echo "Checking formal/native/$1"
+            sh "formal/native/$1/test.sh"
+          ' check-package
           bash formal/native/release/progress_index/test.sh
           bash formal/native/s1_counter/test.sh
           bash formal/native/s1_counter_matrix/test.sh
