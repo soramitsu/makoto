@@ -34,8 +34,9 @@ private theorem leaf (lookup : EchoCounter.locations p = some sites) :
   have d := ((Bool.and_eq_true _ _).mp b).1
   exact ⟨f,idx,Option.isNone_iff_eq_none.mp ((Bool.and_eq_true _ _).mp d).2⟩
 
-theorem cursor (close : EchoClose.Bundle p g loc b.code sites) (w : Start) :
-    EchoStart.run p root.budget [{},{},{}] (EchoStart.cursor w.ctrl.saved 17 b.outside) =
+theorem cursorAt {lim : Raw.Budget} (room : 20 ≤ lim.steps)
+    (close : EchoClose.Bundle p g loc b.code sites) (w : Start) :
+    EchoStart.run p lim [{},{},{}] (EchoStart.cursor w.ctrl.saved 17 b.outside) =
       some (control w b) := by
   have shape := close.shape
   simp only [EchoClose.layout,Bool.and_eq_true,Option.any_eq_true,decide_eq_true_eq] at shape
@@ -55,9 +56,14 @@ theorem cursor (close : EchoClose.Bundle p g loc b.code sites) (w : Start) :
     Raw.machine,Raw.advance,Option.map_some,Nat.reduceAdd,Raw.fetch,
     Bool.and_false,ite_false,Bool.false_eq_true,at50,at51,at52,Raw.plan,Raw.atom,
     Raw.act,EchoClose.close,EchoClose.keep,EchoClose.fetch,Raw.invoke,found,none,
-    atomic,noBody,show root.budget.steps = 64 from rfl,Nat.not_lt_of_ge (by decide : 18 ≤ 64),
-    Nat.not_lt_of_ge (by decide : 19 ≤ 64),Nat.not_lt_of_ge (by decide : 20 ≤ 64)]
+    atomic,noBody,Nat.not_lt_of_ge (by omega : 18 ≤ lim.steps),
+    Nat.not_lt_of_ge (by omega : 19 ≤ lim.steps),Nat.not_lt_of_ge (by omega : 20 ≤ lim.steps)]
   rfl
+
+theorem cursor (close : EchoClose.Bundle p g loc b.code sites) (w : Start) :
+    EchoStart.run p root.budget [{},{},{}] (EchoStart.cursor w.ctrl.saved 17 b.outside) =
+      some (control w b) :=
+  cursorAt (by decide) close w
 
 def endOps : Ops := [(50,EchoClose.close,{}),(51,EchoClose.keep 33 34,{})]
 
@@ -67,9 +73,10 @@ def closed (w : Start) (s : Store) : Mem :=
   ⟨HostLive.Machine.put w.data.host.calls (EchoClose.saved s (second w).status),
     EchoClose.charged (afterRead w s).world, HostLive.Machine.tail (afterRead w s).tape⟩
 
-theorem runClose (d : Child.Dispatch p g b z root.budget cells 1 0 child w)
+theorem runClose {lim : Raw.Budget} {y : Int}
+    (d : Child.Dispatch p g b z lim cells 1 y child w)
     (worker : EchoStart.Worker p g b sp) (close : EchoClose.Bundle p g loc b.code sites)
-    (h : EchoClose.Live s 1 0) :
+    (h : EchoClose.Live s 1 y) :
     perform p endOps (afterRead w s) = some (closed w s) := by
   have id : w.data.host.calls.live.fid = 7 := by rw [d.service]
   have views : w.data.host.calls.live.views = [] := by rw [d.service]
@@ -80,6 +87,7 @@ theorem runClose (d : Child.Dispatch p g b z root.budget cells 1 0 child w)
     (w.data.host.tape 1 (EchoClose.net 1)).property (by decide)
   exact runs (.step run (.step (EchoReceive.ordinary who rfl ops.copyClose) (.done _)))
 
+#print axioms cursorAt
 #print axioms cursor
 #print axioms runClose
 end Makoto.S1.HostLive.StaticFlow.CellStep.Mutex.Accept.WorkerTurn

@@ -2932,8 +2932,21 @@ ticks. Every smaller allowance aborts. The proof also projects the
 window trace onto source control. [The extended dispatcher](HostCellRunFork.lean)
 can issue the second request before task 2 runs. Both replies preserve
 the first task and both cells. The executable probe checks both replies
-with task 2 newly created, in service, returning or done. The theorem
-does not yet characterize every second-round schedule.
+with task 2 newly created, in service, returning or done.
+[The scheduling proof](HostCellRunBoth.lean) starts just after the
+first grant. The first worker may run before or after the second
+accept. In this bounded dispatcher, all schedules reach the step
+limit within nine more turns. [The worker proof](HostCellRunSchedules.lean)
+counts a worker exactly when its fetch-add fires. If the first worker
+has yet to run at the second grant, the two three-turn workers can
+complete in any of 20 orders. A refused second launch leaves only
+the first worker.
+
+[Refusing the first launch](HostCellDeclineBytes.lean) has a different
+continuation. A single 70-tick allowance from entry covers the close
+attempt, saving its result and incrementing the counter. The reviewed
+tape returns −1 for the close. Only the parent remains, with counter
+one, at the loop test after 86 transitions.
 
 [The cleanup projection](HostCellLifetimeProbe.lean) accounts for each
 owner on both wrapper denials. Dropping the last reference retires the
@@ -2991,6 +3004,47 @@ restores the handles and writes the checked answer to slot 22 or reaches
 the step limit at tick 64. The probe observed 12 returns at ticks 41, 50,
 54 and 63, and six cutoffs across both orders. The reviewed tape itself
 supplies no positive reply.
+
+[The incomplete line proof](HostCellBufferProgram.lean) follows a
+local reply with no newline and fewer than 4,096 bytes. The probe
+found four parser cutoffs, two worker cutoffs and two depth failures.
+The last two paths reach the lock but cannot enter the callback with
+the remaining depth. They commit no protected update.
+
+[The ordinary listen-error proof](HostEchoListenContract.lean) uses the
+source contract at entry 10, depth three, and two failed environment
+lookups followed by a failed listen. At least 27 ticks and 29 units of
+driver fuel suffice for exit code one. Any smaller allowance stops at
+its limit. The result permits arbitrary further replies and allocation
+answers. A successful listen still reaches the ordinary interpreter's
+unsupported mutex operation at site 12.
+
+[The finite path](HostCellFiniteProgram.lean) changes only the second
+environment reply to ASCII `1` in the eight-byte output window. The
+ordinary driver runs out of fuel at site 16, tick 53, on the original
+allowance. With 256 units of fuel and a 128-tick limit set at entry,
+the parent reaches the mutex constructor after 91 transitions and 74
+ticks. The specialized scheduler grants both cells. [The task ID
+proof](HostCellFiniteId.lean) follows the nonzero path at site 28.
+[The first accept](HostCellFiniteBytes.lean) supplies socket one, both
+handles and task ID one through closure 14 to worker 7.
+
+[The load proof](HostCellFiniteResults.lean) starts at this granted
+fork with the worker's original first read of −1. The parent detaches
+task two, attempts to close the listener and reads the shared counter.
+Its four possible poll positions are before worker entry, before the
+increment, before the return and after the return. The first two read
+zero and stop at site 72. The last two read one and stop at site 71.
+The continuation saves the observed word even if the worker increments
+later. Every maximal schedule ends at the 128-tick parent limit within
+five more scheduler turns.
+
+[Notification](HostCellFiniteNotify.lean) requires the worker to read
+the target from the instruction at site 56, release both handles and
+return through the closure. The task table records completion. The
+separate cooperative model posts the notification to task one. Neither
+model establishes shutdown of a live Windows listener or a successful
+host close. The checked listener close reply is −1.
 
 ## Package checks for boxes and vectors
 

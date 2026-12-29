@@ -69,6 +69,9 @@ theorem secondFork (ok : check bytes = some (p,s,next,last,worker))
     Child.spawn p root.budget last cells 1 0 = some worker ∧
     ∃ a child, Tasks.Reachable (host p o) (.running s.firstPool) (.running a) ∧
       a.tasks.read 2 = some (.live 14 child) ∧ a.tasks.next = 3 ∧
+      (∃ header launch z, Scheduled p o s header launch z child) ∧
+      a.cells.read 2 = some ⟨.atomic,3,EchoCounter.word 0⟩ ∧
+      (∀ i, i ≠ 1 → i ≠ 2 → a.tasks.read i = none) ∧
       (∀ out, Choices.Chosen (host p o) a 1 out ↔ ∃ yes, out = .running (resultPool a last worker yes)) ∧
       ∀ yes, Answer a last worker yes ∧
         Tasks.Reachable (host p o) (.running s.firstPool) (.running (resultPool a last worker yes)) := by
@@ -91,7 +94,8 @@ theorem secondFork (ok : check bytes = some (p,s,next,last,worker))
     simp only [Decision.host,Choices.machine,advance]
     exact .next
   have ready := branch active (issued h entry fn post ran second born)
-  refine ⟨a,child,liftRun run,rfl,rfl,ready,fun yes => ⟨?_,?_⟩⟩
+  refine ⟨a,child,liftRun run,rfl,rfl,⟨_,_,_,h⟩,WorkerTurn.resident s o,?_,ready,fun yes => ⟨?_,?_⟩⟩
+  · exact (((Choices.incomingOnly (s := s) (o := o) (a := launch)).fork rfl z child).left parent).vacant
   · exact answers second.frame.1 second.frame.2.1 second.frame.2.2 rfl rfl _ _
   · obtain ⟨_,_,live,fire⟩ := (ready _).mpr ⟨yes,rfl⟩
     exact .step (liftRun run) (.schedule live fire)

@@ -19861,7 +19861,7 @@ python3 -B "$audit/echo_dispatch.py" --jobs 3 --work /tmp/s1-echo-dispatch \
 ```
 
 [The dispatch audit](../formal/lean/audit/S1/real_goals.md#echo-first-accept-and-worker-dispatch)
-checked 1,240 theorem declarations and 14 executable probes. After two
+checked 2,259 theorem declarations and 21 executable probes. After two
 grants, the parent takes 26 ordinary transitions to the first launch.
 The same scheduler handles refusal and grant. On grant, task 2 enters
 function 7 with both shared handles. The independent raw control replay
@@ -19917,12 +19917,34 @@ fault. The probe rejected all 84 short budgets, 19 altered sites and
 two occupied handle slots. [The second fork](../formal/lean/audit/S1/HostCellRunFork.lean)
 preserves task 2 and both registered cells. Grant creates task 3.
 Refusal leaves that slot free. Both branches were exercised at four
-positions of task 2.
+positions of task 2. [The schedule proof](../formal/lean/audit/S1/HostCellRunBoth.lean)
+covers all orders after the first granted fork and bounds the
+remaining run by nine turns. With both workers new, all 20 orders
+of their six turns complete. [First-fork refusal](../formal/lean/audit/S1/HostCellDeclineBytes.lean)
+instead reaches the loop at tick 70 after a close attempt with status
+−1 and one increment. [The incomplete line probe](../formal/lean/audit/S1/HostCellBufferProbe.lean)
+found four parser cutoffs, two worker cutoffs and two lock callback
+depth failures. It rejected six invalid inputs.
 
-The ordinary driver still refuses at site 12. Open work includes
-execution after the parser returns, repeated accepts with arbitrary
-scheduling and host inputs, and shutdown with a finite connection
-limit and registry reclamation.
+For [failed listen](../formal/lean/audit/S1/HostEchoListenContract.lean),
+the ordinary driver returns one at 27 ticks and 29 driver transitions.
+The audit checked 24 returns and all 56 shorter step or fuel allowances.
+[The finite path](../formal/lean/audit/S1/HostCellFiniteProgram.lean)
+uses the ASCII digit `1` as the second environment reply. With a
+128-tick allowance, the parent reaches the mutex at tick 74, obtains
+its identifier at site 28 and spawns at tick 110. The ordinary driver
+still refuses the mutex at site 12. The specialized scheduler supplies
+the shared operations. [The finite fork](../formal/lean/audit/S1/HostCellFiniteBytes.lean)
+passes the actual task ID and both handles to worker 7.
+
+[The scheduler proof](../formal/lean/audit/S1/HostCellFiniteResults.lean)
+covers the granted fork on this input. The four possible poll positions
+read zero, zero, one and one. The parent reaches its limit at site 72
+or 71 within five scheduler turns. The worker can return at tick 28.
+The probe checked 11 cooperative wake states and ten negative controls.
+Wake delivery remains a separate model. Open work includes completing
+the listener shutdown, reclaiming the registry, handling complete
+lines through the worker update, and arbitrary scheduling and inputs.
 Echo remains outside the complete package count.
 
 ### Remaining source-soundness work

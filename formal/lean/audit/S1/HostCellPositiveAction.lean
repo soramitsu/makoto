@@ -81,7 +81,7 @@ theorem workerAction (point : EchoHandoff.Bridge p f frame sender b next sp inne
     obtain ⟨_,_,_,_,_,_,_,eq,_⟩ := d.controls
     have tick : w.ctrl.ticks = 1 := by rw [eq]; rfl
     rw [host,Choices.forward d]
-    simp [handle,WorkerTurn.handle,service,tick,read]
+    simp [handle,WorkerTurn.handle,tick,WorkerTurn.continued read]
   refine ⟨code,t,_,res,layout point d body res,?_⟩
   intro u
   have nextSlot : u.tasks.read 2 = some (.live 14 (WorkerTurn.opened w b t)) := rfl

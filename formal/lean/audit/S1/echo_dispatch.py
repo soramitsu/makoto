@@ -11,10 +11,13 @@ import real_goals as real
 machine = composition.machine
 ROOTS = [
     "HostCellOwners",
-    "HostCellRunFork",
+    "HostCellRunBoth",
+    "HostCellDeclineBytes",
+    "HostCellFiniteResults",
+    "HostEchoListenContract",
     "HostCellLifetimeProbe",
     "HostCellRetireExit",
-    "HostCellParserProgram",
+    "HostCellBufferProgram",
     "HostCellWorkerBalance",
 ]
 PENDING = [
@@ -88,12 +91,91 @@ PENDING = [
     "HostCellParserProgram",
     "HostCellRunIssue",
     "HostCellRunFork",
+    "HostCellRunJobs",
+    "HostCellRunLanes",
+    "HostCellRunPair",
+    "HostCellRunInterleave",
+    "HostCellRunComplete",
+    "HostCellRunSchedules",
+    "HostCellRunBetween",
+    "HostCellRunStage",
+    "HostCellRunBoth",
+    "HostCellBufferDepth",
+    "HostCellBufferControl",
+    "HostCellBufferCapture",
+    "HostCellBufferLock",
+    "HostCellDeclinePath",
+    "HostCellDeclineRun",
+    "HostCellDeclineSchedule",
+    "HostCellDeclineBytes",
+    "HostCellFiniteCurrent",
+    "HostCellFiniteInput",
+    "HostCellFiniteEntry",
+    "HostCellFiniteSetup",
+    "HostCellFinitePool",
+    "HostCellFiniteProgram",
+    "HostCellFiniteId",
+    "HostCellFiniteAccept",
+    "HostCellFiniteFork",
+    "HostCellFiniteSchedule",
+    "HostCellFiniteBytes",
+    "HostCellFiniteService",
+    "HostCellFiniteWakeControl",
+    "HostCellFiniteWakeData",
+    "HostCellFiniteWake",
+    "HostCellFiniteDetach",
+    "HostCellFiniteDetachClose",
+    "HostCellFiniteDetachPoll",
+    "HostCellFiniteDetachCut",
+    "HostCellFiniteDetachRun",
+    "HostCellFiniteDetachBytes",
+    "HostCellFiniteNotify",
+    "HostCellFiniteOrder",
+    "HostCellFiniteBound",
+    "HostCellFiniteResults",
+    "HostEchoListenReplay",
+    "HostEchoListenDrive",
+    "HostEchoListenEntry",
+    "HostEchoListenContract",
+    "HostCellBufferAction",
+    "HostCellBufferProgram",
 ]
 STEP = "HostLive.StaticFlow.CellStep"
 ACCEPT = STEP + ".Mutex.Accept"
 TARGETS = {
     "Raw": "continuedStep continuedRun continuedBound runBound stepEither runEither insufficient",
-    ACCEPT + ".Again": "effects instructions recovered twiceFromBytes liftRun issued answers branch secondFork",
+    ACCEPT + ".Again": (
+        "effects instructions recovered twiceFromBytes liftRun issued answers branch secondFork "
+        "job quietInput quietLive quietSpawn exhausted cutoff jobs Lane.bound Lane.move "
+        "PairRun.move PairRun.progress PairRun.reachable PairRun.terminal Lane.turnsLeft "
+        "Lane.available Plays.reachable PairRun.all PairRun.possible PairRun.bound Lane.finished "
+        "PairRun.finished complete Job.starts initialized schedulesFromBytes "
+        "Between.forks Between.workerStep Between.conversion Stage.move Stage.parent "
+        "Stage.classify Stage.canStop Stage.bound Stage.bounded betweenFromBytes"
+    ),
+    ACCEPT + ".Decline": (
+        "traced closeAction prepared Pending.installed returned suffix liftRun issued "
+        "resumedStep finished increment scheduled exactBudget fromBytes"
+    ),
+    ACCEPT + ".Finite": (
+        "observed supplied unchanged walked exhausted entered prepared Setup.reached "
+        "Setup.resident program fromBytes Current.callStep Current.identity loopValues "
+        "accepted Accepted.links launched Setup.issued alternatives replies transfer spawnedFromBytes "
+        "serving serviceFromBytes Serving.notify Serving.initial waiting Waiting.poll Waiting.worker "
+        "Waiting.next Waiting.orders Waiting.bound Waiting.terminal allFromBytes"
+    ),
+    "HostReserve.VC.Package.Echo.Parent.Listen": (
+        "effect simulate actualTrace entryValid Entry.actual Entry.contract reviewed Review.contract fromBytes"
+    ),
+    ACCEPT + ".Finite.Wake": "reaches returns localTail pop finished ready posted",
+    ACCEPT + ".Finite.Detach": (
+        "detached closing prepared Pending.installed cutoff ready handoff forward poll pollStep "
+        "limited fromBytes Checked.schedule Checked.zero"
+    ),
+    ACCEPT + ".Buffer": (
+        "depthLimit rejected remaining branch incomplete reached denied acquired firing "
+        "failure classified localRun fromBytes"
+    ),
     ACCEPT + ".Parser": "advance returning effect answer within atLimit step last simulate certified "
     "nested resumes paired fromBytes",
     "Raw.Full.SharedHeap.Schedule.Lifetime": "emptyRefs measured discard last drainNone drainOne",
@@ -106,7 +188,8 @@ TARGETS = {
     "visited resumed Arrived.delegate Arrived.branches Arrived.prepared Arrived.caller Arrived.ordinary "
     "Arrived.scheduler parentClearAt vacantAfterArgs workerClear Arrived.memory Arrived.locate scheduled "
     "Scheduled.memory Scheduled.childCursor dispatchChild Scheduled.runChild",
-    ACCEPT + ".WorkerTurn": "runs entry startup positive nonpositive cursor runClose issued action "
+    ACCEPT + ".WorkerTurn": "runs entryAt startupAt entry startup positive nonpositiveAt "
+    "nonpositive cursorAt cursor runClose issuedAt issued continued action "
     "resident readback scheduled tailControl returns localTail reply answer cleared ready responds",
     ACCEPT + ".Decision": "At.move At.task scheduled Run.reachable Run.exact Stopped.before follows exit "
     "Earlier.parent Earlier.entry visit boundary Response.parent firstAction Response.enabled parentLimit "
@@ -130,11 +213,64 @@ TARGETS = {
     "toPath continuation original allowance scheduledAllowance Allowance.whole",
 }
 CONTROLS = {
+    "HostEchoListenProbe": [
+        "Echo checked nonallocating paths for entries 8, 9 and 10 and rejected 6 threshold edits.",
+        "Echo failed listen checked 24 returns with two EnvGet calls, Listen and exit code 1.",
+        (
+            "Echo failed listen rejected 27 short step budgets, 29 short fuel budgets, "
+            "3 status changes and 3 entry edits."
+        ),
+        "Echo successful listen retained the ordinary mutex rejection at site 12, tick 29.",
+    ],
+    "HostCellFiniteWakeProbe": [
+        "Echo finite service passed 5 fetch-add continuations through site 56 and tick 28.",
+        "Echo finite wake delivered to task 1 in 11 cooperative parent states.",
+        (
+            "Echo finite wake refused 4 operands, 2 wrong recipients, 3 call edits "
+            "and 1 missing intrinsic."
+        ),
+    ],
+    "HostCellFiniteDetachProbe": [
+        "Echo finite detach: grant 2 consumed at 114, listener status -1 at 123, poll at 125.",
+        (
+            "Echo finite detach: both worker entry orders loaded 0, tick 128 blocked at 72. "
+            "Load 1 blocks at 71."
+        ),
+        (
+            "Echo finite detach: rejected missing grant, 2 changed replies, wrong counter "
+            "and 10 changed loop sites."
+        ),
+        "Echo finite scheduler: 4 poll positions read 0,0,1,1 and completed exactly one worker.",
+    ],
+    "HostCellFiniteSpawnProbe": [
+        "Echo finite spawn: task 1, poll 92, accept 105, spawn 110, worker 14 -> 7 at tick 1.",
+        "Echo finite spawn: tracked task 2 and rejected 5 busy slots and 17 changed sites.",
+    ],
+    "HostCellDeclineProbe": [
+        "Echo declined fork recorded NetClose(1) = -1 at site 61 and incremented cell 2 at site 63.",
+        "Echo declined fork rejoined loop 32 after 86 transitions, 70 ticks and 5 host events.",
+        (
+            "Echo declined fork checked U64 wrap and rejected 70 short budgets, 6 site edits, "
+            "3 overlaps and 3 invalid cells."
+        ),
+    ],
+    "HostCellFiniteProbe": [
+        "Echo finite: cap 1 at site 12 after 91 transitions, 74 ticks. Original cap 0 at 28.",
+        (
+            "Echo finite: 6 cell steps, task_current at tick 86. Rejected 74 short clocks "
+            "and 4 changed replies."
+        ),
+    ],
     "HostCellParserProbe": [
         "Echo parser: 12 returns at ticks 41,50,54,63 and 6 cutoffs at 64 in both orders.",
         "Echo parser: 36 short fuel or empty control runs rejected. No extra host reply consumed.",
     ],
+    "HostCellBufferProbe": [
+        "Echo buffer: 2 lock depth faults, 2 worker cutoffs at site 27, 4 parser cutoffs.",
+        "Echo buffer: site 47 at tick 54, callback 13 at 55, 6 invalid inputs rejected.",
+    ],
     "HostCellRunProbe": [
+        "Echo workers: all 20 two-worker shuffles and the single-worker order completed.",
         "Echo second fork: grant and refusal at 4 first-worker positions, task 3 fresh.",
         "Echo second accept: 106 transitions, 84 ticks, 2 accepts, 5 host events, site 55.",
         "Echo second accept rejected 84 short budgets, 19 site edits and 2 occupied slots.",

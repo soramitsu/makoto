@@ -20,6 +20,32 @@ private def advice (p : Schema.Program) (f : Schema.Func) (q : Mutex.Start) : IO
   unless Again.poised path.1 do bad "missing second socket"
   return path.2 ++ List.replicate EchoShared.launch.length ({} : Raw.Advice)
 
+private def walk (m : Mutex.Machine) (yes : Bool) (r : Mutex.Table)
+    (j k : Nat) : Nat → IO Nat
+  | 0 => bad "continued past the final turn"
+  | fuel+1 => do
+    let expected : Int := (if j ≥ 2 then 1 else 0) + (if k ≥ 2 then 1 else 0)
+    unless Tasks.Selection.readCell r 2 .atomic 3 == some (EchoCounter.word expected) do
+      bad "lost update"
+    let some (.live 10 q) := r.tasks.read 1 | bad "parent missing"
+    let .fault .limit := m.dispatch q | bad "parent budget"
+    if (Tasks.Selection.select m r 1 {}).isSome then bad "parent continued"
+    let mut leaves := 0
+    for id in [2,3] do
+      let n := if id == 2 then j else k
+      let u := Tasks.Selection.select m r id {}
+      if (id == 3 && !yes) || n == 3 then
+        if u.isSome then bad "finished or absent task ran"
+        if n == 3 then
+          match r.tasks.read id with
+          | some (.done 14 result) => unless result == Raw.Full.unit do bad "result"
+          | _ => bad "unfinished worker"
+      else
+        let some v := u | bad s!"missing turn {id} at {j}/{k}"
+        let a ← walk m yes v (if id == 2 then j+1 else j) (if id == 3 then k+1 else k) fuel
+        leaves := leaves + a
+    return if leaves == 0 then 1 else leaves
+
 def main (files : List String) : IO Unit := do
   let [file] := files | bad "input"
   let bs := (← IO.FS.readBinFile file).data.toList
@@ -59,6 +85,9 @@ def main (files : List String) : IO Unit := do
       before := u
     for yes in [false,true] do
       let some u := Tasks.Selection.select m before 1 {grant := yes} | bad "fork"
+      if order.isEmpty then
+        let leaves ← walk m yes u 0 0 7
+        unless leaves == (if yes then 20 else 1) do bad "worker orders"
       let some (.live 10 parent) := u.tasks.read 1 | bad "parent"
       let some (.shared (.mutex 1)) := parent.aux 12 | bad "mutex"
       let some (.shared (.atomic 2)) := parent.aux 17 | bad "counter"
@@ -76,6 +105,7 @@ def main (files : List String) : IO Unit := do
         unless [0,1,20][order.length]? == some old.ctrl.ticks do bad "lost worker position"
       | some (.done 14 v) => unless v == Raw.Full.unit && order.length == 3 do bad "wrong return"
       | _ => bad "changed worker"
+  IO.println "Echo workers: all 20 two-worker shuffles and the single-worker order completed."
   IO.println "Echo second fork: grant and refusal at 4 first-worker positions, task 3 fresh."
   IO.println "Echo second accept: 106 transitions, 84 ticks, 2 accepts, 5 host events, site 55."
   IO.println "Echo second accept rejected 84 short budgets, 19 site edits and 2 occupied slots."

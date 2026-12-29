@@ -34,11 +34,11 @@ theorem runs {p : Schema.Program} {ops : Ops} {a b : Mem}
   | done => rfl
   | step run _ ih => simp [perform,run,matchesAdvice,ih]
 
-def active (q : Start) : Bool :=
+def activeAt (y : Int) (q : Start) : Bool :=
   match q.data.host.calls,q.aux 1,q.aux 2 with
   | ⟨⟨7,⟨vs,[],[]⟩,[],[],none⟩,_,[⟨14,⟨xs,[],[]⟩,[],[],none⟩],1⟩,
       some (.shared (.mutex 1)),some (.shared (.atomic 2)) =>
-    vs == (EchoStart.entry 1 0).locals && xs == (Child.scalars 1 0).locals &&
+    vs == (EchoStart.entry 1 y).locals && xs == (Child.scalars 1 y).locals &&
     (q.aux 0).isNone && (q.aux 3).isNone && clearAfterArgs q.aux
   | _,_,_ => false
 
@@ -58,35 +58,38 @@ def origin (c : Config) : Option (EchoStart.Body × Span) := do
 def install (q : Start) (c : Config) (m : Mem) : Start :=
   ⟨c,{q.data with host := m},q.aux⟩
 
-def start (p : Schema.Program) (q : Start) : Option (Start × EchoStart.Body × Span) := do
-  guard (EchoHandoff.verify p && active q)
+def startAt (lim : Raw.Budget) (y : Int) (p : Schema.Program) (q : Start) : Option (Start × EchoStart.Body × Span) := do
+  guard (EchoHandoff.verify p && activeAt y q)
   let (b,sp) ← origin q.ctrl
   let m ← perform p (EchoStart.initOps b.loop) q.data.host
-  let c ← EchoStart.run p root.budget [{},{},{},{}] q.ctrl
+  let c ← EchoStart.run p lim [{},{},{},{}] q.ctrl
   let .ok ⟨t,a,none⟩ := HostLive.Machine.perform p m (.Let 7 EchoStart.check) | none
   let .ok ⟨u,d,none⟩ := (HostLive.Machine.engine emptyObs).branch t (.Copy 7) | none
   guard (matchesAdvice a {} && matchesAdvice d {condition := true})
-  let e ← EchoStart.run p root.budget (EchoStart.headChoices true) c
-  let h ← EchoStart.run p root.budget (EchoStart.bodyChoices false) e
+  let e ← EchoStart.run p lim (EchoStart.headChoices true) c
+  let h ← EchoStart.run p lim (EchoStart.bodyChoices false) e
   return (install q h u,b,sp)
 
 variable {p : Schema.Program} {g : Func} {z child w : Start}
   {b : EchoStart.Body} {sp : Span}
 
-theorem entry (d : Child.Dispatch p g b z root.budget cells 1 0 child w)
+variable {lim : Raw.Budget} {y : Int}
+
+theorem entryAt (depth : lim.depth = 3) (d : Child.Dispatch p g b z lim cells 1 y child w)
     (worker : EchoStart.Worker p g b sp) :
-    active w = true ∧ origin w.ctrl = some (b,sp) := by
+    activeAt y w = true ∧ origin w.ctrl = some (b,sp) := by
   constructor
-  · have call : w.data.host.calls = ⟨⟨7,EchoStart.entry 1 0,[],[],none⟩,
-        w.data.host.calls.input,[⟨14,Child.scalars 1 0,[],[],none⟩],1⟩ := by
+  · have call : w.data.host.calls = ⟨⟨7,EchoStart.entry 1 y,[],[],none⟩,
+        w.data.host.calls.input,[⟨14,Child.scalars 1 y,[],[],none⟩],1⟩ := by
       conv => lhs; rw [← show _ = w.data.host.calls from
         (rfl : (⟨w.data.host.calls.live,w.data.host.calls.input,w.data.host.calls.saved,
             w.data.host.calls.room⟩ : Calls.State) = _)]
-      rw [d.service,d.suspended,d.caller,d.space]
-      rfl
-    unfold active
+      rw [d.service,d.suspended,d.caller,d.space,depth]
+    unfold activeAt
     rw [call,d.held.2]
-    rfl
+    change ((EchoStart.entry 1 y).locals == (EchoStart.entry 1 y).locals &&
+      (Child.scalars 1 y).locals == (Child.scalars 1 y).locals && true && true && true) = true
+    simp
   · obtain ⟨_,_,_,_,_,_,_,ctrl,_⟩ := d.controls
     rw [ctrl]
     change (do
@@ -95,19 +98,20 @@ theorem entry (d : Child.Dispatch p g b z root.budget cells 1 0 child w)
     rw [worker.continuation]
     rfl
 
-def initial := EchoStart.initialized 1 0
+def initialAt (y : Int) := EchoStart.initialized 1 y
 
-def entered (w : Start) (b : EchoStart.Body) : Start :=
+def enteredAt (y : Int) (w : Start) (b : EchoStart.Body) : Start :=
   install w (EchoStart.cursor w.ctrl.saved 11 (b.inside 4))
-    ⟨HostLive.Machine.put w.data.host.calls (EchoStart.guarded initial 0),
+    ⟨HostLive.Machine.put w.data.host.calls (EchoStart.guarded (initialAt y) 0),
       w.data.host.world,w.data.host.tape⟩
 
-theorem startup (d : Child.Dispatch p g b z root.budget cells 1 0 child w)
+theorem startupAt (depth : lim.depth = 3) (room : 11 ≤ lim.steps)
+    (d : Child.Dispatch p g b z lim cells 1 y child w)
     (worker : EchoStart.Worker p g b sp) (ok : EchoHandoff.verify p = true) :
-    start p w = some (entered w b,b,sp) ∧
-    EchoStart.Round initial 1 (EchoStart.bytes 4096) 0 0 := by
-  obtain ⟨active,origin⟩ := entry d worker
-  obtain ⟨init,control,visit⟩ := d.begin worker (by decide)
+    startAt lim y p w = some (enteredAt y w b,b,sp) ∧
+    EchoStart.Round (initialAt y) 1 (EchoStart.bytes 4096) 0 0 := by
+  obtain ⟨active,origin⟩ := entryAt depth d worker
+  obtain ⟨init,control,visit⟩ := d.begin worker room
   rw [← d.stable.2.1,← d.stable.2.2.1] at visit init
   have branch := visit.guardControl
   have loop := (visit.body (by decide)).1
@@ -115,11 +119,29 @@ theorem startup (d : Child.Dispatch p g b z root.budget cells 1 0 child w)
     show decide (0 = (4096 : Nat)) = false from rfl, if_pos (by decide : 0 < (1000000 : Nat)),
     if_neg (by decide : 0 ≠ (4096 : Nat))] at branch loop
   refine ⟨?_,visit.input⟩
-  simp only [start,ok,active,Bool.and_self,guard,if_true,pure,
+  simp only [startAt,ok,active,Bool.and_self,guard,if_true,pure,
     Option.bind_eq_bind,Option.bind_some,origin,runs init,control,visit.guardRun,visit.decision,
     branch,loop]
   rfl
 
+abbrev active := activeAt 0
+abbrev start := startAt root.budget 0
+abbrev initial := initialAt 0
+abbrev entered := enteredAt 0
+
+theorem entry (d : Child.Dispatch p g b z root.budget cells 1 0 child w)
+    (worker : EchoStart.Worker p g b sp) :
+    active w = true ∧ origin w.ctrl = some (b,sp) :=
+  entryAt rfl d worker
+
+theorem startup (d : Child.Dispatch p g b z root.budget cells 1 0 child w)
+    (worker : EchoStart.Worker p g b sp) (ok : EchoHandoff.verify p = true) :
+    start p w = some (entered w b,b,sp) ∧
+    EchoStart.Round initial 1 (EchoStart.bytes 4096) 0 0 :=
+  startupAt rfl (by decide) d worker ok
+
+#print axioms entryAt
+#print axioms startupAt
 #print axioms runs
 #print axioms entry
 #print axioms startup

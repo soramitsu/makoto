@@ -61,7 +61,7 @@ theorem firstAction [Meaning] {decl : Func} {loc : Nat → Span} {code : Raw.Blo
     · simp only [Response,if_pos yes]
       exact ⟨t,res,read,rfl⟩
     · intro out
-      have pick : service p w = .next (WorkerTurn.opened w b t) := by simp [service,read]
+      have pick : service p w = .next (WorkerTurn.opened w b t) := WorkerTurn.continued read
       rw [pick]
       constructor
       · intro fire; cases fire; rfl
