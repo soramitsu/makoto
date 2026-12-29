@@ -151,7 +151,7 @@ fn branch(t: &mut Machine, pc: u64, test: &[u8], take: bool) -> Option<()> uses 
     Some(())
 }
 
-fn imported(d: &[u8], addr: u64) -> Option<()> uses alloc {
+fn imported(d: &[u8], addr: u64) -> Option<()> uses alloc,io {
     let rows = array_offsets(&d,field(&d,0,b"imports"))?;
     let mut found = false;
     for i in 0usize..rows.len() {
@@ -159,7 +159,11 @@ fn imported(d: &[u8], addr: u64) -> Option<()> uses alloc {
         let pair = array_offsets(&d,rows[i])?;
         if pair.len() != 2 { return None; }
         if unsigned(&d,pair[0])? == addr {
-            if found || !is_value(&d,pair[1],b"\"_memcpy\"") { return None; }
+            if found { return None; }
+            if !is_value(&d,pair[1],b"\"_memcpy\"") {
+                eprint_bytes(b"unexpected call: expected memcpy\n");
+                return None;
+            }
             found = true;
         }
     }
@@ -167,7 +171,7 @@ fn imported(d: &[u8], addr: u64) -> Option<()> uses alloc {
     Some(())
 }
 
-fn step(t: &mut Machine, d: &[u8], pc: u64, w: u32) -> Option<u64> uses alloc {
+fn step(t: &mut Machine, d: &[u8], pc: u64, w: u32) -> Option<u64> uses alloc,io {
     let rd = (w&31) as usize;
     let rn = ((w>>5)&31) as usize;
     let rm = ((w>>16)&31) as usize;
@@ -303,7 +307,7 @@ fn complete(t: &mut Machine, seen: &[u8]) -> Option<Vec<u8>> uses alloc {
     finish(out)
 }
 
-fn trace(d: &[u8], start_pc: u64, code: &[u8], full: bool, positive: bool) -> Option<Vec<u8>> uses alloc {
+fn trace(d: &[u8], start_pc: u64, code: &[u8], full: bool, positive: bool) -> Option<Vec<u8>> uses alloc,io {
     if code.len() == 0 || code.len()%4 != 0 || code.len() > 16384 { return None; }
     let mut t = start(full,positive)?;
     let mut pc = start_pc;
@@ -410,7 +414,7 @@ fn count_visits(row: &[u8], seen: &mut [u8]) -> Option<u64> uses alloc {
 }
 
 fn candidate(id: usize, d: &[u8], image: &[u8], pc: u64, code: &[u8], full: bool)
-    -> Option<Vec<u8>> uses alloc {
+    -> Option<Vec<u8>> uses alloc,io {
     let zero = trace(&d,pc,&code,full,false)?;
     let positive = trace(&d,pc,&code,full,true)?;
     let mut seen = [0u8;4096];
@@ -518,7 +522,7 @@ fn json_arg(i: usize) -> Option<Vec<u8>> uses env,fs,alloc {
     std::json_text::compact(&raw)
 }
 
-fn linked(core: &[u8], full: bool) -> Option<Vec<u8>> uses env,fs,alloc {
+fn linked(core: &[u8], full: bool) -> Option<Vec<u8>> uses env,fs,alloc,io {
     let ranges = json_arg(3)?;
     let image = read_argument(4,67108864)?;
     let d = json_arg(5)?;
@@ -649,7 +653,7 @@ fn describe(d: &[u8]) -> Option<Vec<u8>> uses alloc {
     std::template::render_two(b"@0@\n@1@\n",&k,&label)
 }
 
-fn run() -> Option<Vec<u8>> uses env,fs,alloc {
+fn run() -> Option<Vec<u8>> uses env,fs,alloc,io {
     let mode = std::file_args::path_argument(1)?;
     let mut extra = [0u8;1];
     let text = equal(&mode,b"text");

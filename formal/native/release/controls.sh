@@ -5,29 +5,37 @@ set -eu
 native=$(CDPATH='' cd -- "$(dirname "$0")/.." && pwd -P)
 usage() {
     echo 'usage: controls.sh crc IMAGE [--core CORE]'
-    echo '       controls.sh checksum|forward|length_read|length_write IMAGE CORE'
+    echo '       controls.sh checksum|forward|length_read|length_write|container|memory IMAGE CORE'
     echo '       controls.sh crc16|utf8|text_object IMAGE CORE [--release]'
-    echo '       controls.sh container|memory|frame|progress|scalar --help'
+    echo '       controls.sh frame|progress IMAGE CORE OUT'
+    echo '       controls.sh scalar --image IMAGE --core CORE'
 }
 bad() { usage >&2; exit 2; }
 case "${1:-}" in
     -h|--help) usage; exit 0 ;;
-    crc|checksum|forward|length_read|length_write|crc16|utf8|text_object) group=$1; shift ;;
-    *) exec "${PYTHON:-python3}" -IB "$native/release/controls/replay.py" "$@" ;;
+    crc|checksum|forward|container|memory|frame|progress|scalar|length_read|length_write|crc16|utf8|text_object) group=$1; shift ;;
+    *) bad ;;
 esac
-image='' core='' kind=$group optimized=no
+dest='' image='' core='' kind=$group optimized=no
 while [ "$#" -gt 0 ]; do
     case "$1" in
         -h|--help) usage; exit 0 ;;
+        --image)
+            [ "$group" = scalar ] && [ "$#" -ge 2 ] || bad
+            shift; image=$1 ;;
+        --image=*) [ "$group" = scalar ] || bad; image=${1#*=} ;;
         --core)
-            [ "$group" = crc ] && [ "$#" -ge 2 ] || bad
+            case "$group" in crc|scalar) ;; *) bad ;; esac
+            [ "$#" -ge 2 ] || bad
             shift; core=$1 ;;
-        --core=*) [ "$group" = crc ] || bad; core=${1#*=} ;;
+        --core=*) case "$group" in crc|scalar) ;; *) bad ;; esac; core=${1#*=} ;;
         --release)
             case "$group" in crc16|utf8|text_object) optimized=yes kind=$group-release ;; *) bad ;; esac ;;
         -*) bad ;;
-        *) if [ -z "$image" ]; then image=$1
+        *) if [ "$group" = scalar ]; then bad
+           elif [ -z "$image" ]; then image=$1
            elif [ -z "$core" ] && [ "$group" != crc ]; then core=$1
+           elif [ -z "$dest" ]; then dest=$1
            else bad
            fi ;;
     esac
@@ -35,6 +43,10 @@ while [ "$#" -gt 0 ]; do
 done
 [ -n "$image" ] || bad
 [ "$group" = crc ] || [ -n "$core" ] || bad
+case "$group" in
+    frame|progress) [ -n "$dest" ] || bad ;;
+    *) [ -z "$dest" ] || bad ;;
+esac
 work=$(mktemp -d "${TMPDIR:-/tmp}/release-controls.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 trap 'exit 1' HUP INT TERM
@@ -74,6 +86,36 @@ fi
 : > "$work/extra"
 cases=$release/controls/word_cases.json
 case "$group" in
+    frame|progress|scalar)
+        cases=$release/controls/cases.json
+        if [ "$group" != scalar ]; then
+            mkdir -p "$dest"
+            dest=$(CDPATH='' cd "$dest" && pwd -P)
+            if [ "$group" = frame ]; then
+                projection=${MAKOTO_TERM_PROJECTION:-$(literal_build release/term_projection)}
+            else
+                claims=${MAKOTO_SLOT_CLAIMS:-$(literal_build release/slot_claims)}
+            fi
+        fi ;;
+    container|memory)
+        cases=$release/controls/cases.json
+        "$reader" linkage "$work/image" > "$work/extra"
+        spans=${MAKOTO_SPAN_PATHS:-$(literal_build release/span_paths)}
+        if [ "$group" = container ]; then
+            writing=${MAKOTO_PREFIX_WRITERS:-$(literal_build release/prefix_writers)}
+            prefixes=${MAKOTO_PREFIX_PATHS:-$(literal_build release/prefix_paths)}
+            reading=${MAKOTO_READER_CALLS:-$(literal_build release/reader_calls)}
+            arrays=${MAKOTO_ARRAY_PLANS:-$(literal_build release/array_plans)}
+        else
+            fields=${MAKOTO_FIELD_PATHS:-$(literal_build release/field_paths)}
+            trace=${MAKOTO_FIELD_TRACE:-$(literal_build release/field_trace)}
+            copying=${MAKOTO_TEXT_COPY:-$(literal_build text_copy)}
+            paths=${MAKOTO_COPY_PATHS:-$(literal_build release/copy_paths)}
+            wrappers=${MAKOTO_SHA_WRAPPERS:-$(literal_build sha_wrappers)}
+            "$fields" cases > "$work/field-cases"
+            "$trace" widths > /dev/null
+            test -r "$release/field_paths/partition.lean.inc"
+        fi ;;
     forward)
         cases=$release/controls/cases.json
         MAKOTO_IMAGE_READER=$reader MAKOTO_CORE_TABLES=$tables
@@ -142,6 +184,51 @@ word_observation() (
     esac
 )
 
+# Only a diagnostic from the independent lift or Lean counts as a
+# rejection. Mark any failure while arranging its inputs as a driver error.
+domain_plan() (
+    "$control" observe "$cases" "$work/request" "$1" > "$work/plan" || exit 2
+    head -n 1 "$work/plan" > "$work/header" || exit 2
+    tail -c "+$((1+$(wc -c < "$work/header")))" "$work/plan" > "$work/body" || exit 2
+)
+
+domain_observation() (
+    file=$1
+    domain_plan "$file" || exit 2
+    tool=$(jq -er '.tool' "$work/header") || exit 2
+    jq -cj '.args' "$work/header" > "$work/args" || exit 2
+    case "$tool" in
+        put-prefix) "$writing" control "$work/args" ;;
+        get-prefix) "$prefixes" container "$work/body" "$release/prefix_paths/bounds.lean.inc" ;;
+        read-array) "$arrays" read "$work/body" ;;
+        write-array) "$arrays" write "$work/body" ;;
+        reader) "$reading" control "$work/args" "$work/body" ;;
+        tail-text|tail-span) "$spans" "$tool" "$work/args" ;;
+        field)
+            "$trace" observe "$work/args" "$work/body" "$work/field-cases" > "$work/observation" || exit "$?"
+            jq -ecj '.guards' "$work/observation" > "$work/guards" || exit 2
+            "$fields" guards "$work/guards" ;;
+        copy) "$copying" positive "$work/args" "$work/body" ;;
+        bulk)
+            "$paths" bulk "$work/args" "$work/body" > "$work/observation" || exit "$?"
+            cat "$release/memory_domains.lean.inc" > "$work/IncorrectMemoryDomain.lean" || exit 2
+            printf '\n' >> "$work/IncorrectMemoryDomain.lean" || exit 2
+            jq -er '.[0]' "$work/observation" >> "$work/IncorrectMemoryDomain.lean" || exit 2
+            cd "$formal" || exit 2
+            lean "$work/IncorrectMemoryDomain.lean" >&2 ;;
+        clear) "$paths" clear "$work/args" "$work/body" ;;
+        finalize)
+            "$reader" index "$file" > "$work/changed-index" || exit 2
+            jq -ecj '{imports}' "$work/extra" > "$work/links" || exit 2
+            jq -ecj 'del(.padding)' "$work/args" > "$work/wrapper" || exit 2
+            "$wrappers" final-zero "$file" "$work/changed-index" "$work/links" "$work/wrapper" \
+                "$work/body" > "$work/calls" || exit "$?"
+            jq -cjs '[.[0].width,.[0].padding,.[1]]' "$work/args" "$work/calls" > "$work/zeros" || exit 2
+            "$paths" finalize "$work/zeros" ;;
+        *) exit 2 ;;
+    esac
+)
+
 loan_observation() (
     file=$work/changed
     "$reader" index "$file" > "$work/changed-index" || exit 2
@@ -166,8 +253,67 @@ loan_observation() (
     esac
 )
 
+# Keep symbolic execution independent of the case tables. Only the native
+# readers choose projections and bind expected outcomes to the edited site.
+witness_pair() {
+    fid=$(jq -er .fid "$work/site")
+    "${PYTHON:-python3}" -IB "$native/core_verify.py" --observe-code "$group" \
+        "$work/core" "$work/image" "$work/changed" "$fid" > "$work/sides"
+    jq -cjs --arg group "$group" '.[0]+{group:$group,sides:.[1]}' "$work/site" "$work/sides" > "$work/witness"
+    if [ "$group" = scalar ]; then
+        "$control" scalar "$cases" "$work/witness" > "$work/ScalarWitness$fid.lean"
+        literal_lean "$work" "ScalarWitness$fid" plain
+        printf 'Rejected %s mutation\n' "${caller#payload::}"
+        return
+    fi
+    "$control" pair "$cases" "$work/witness" > "$work/input"
+    if [ "$group" = frame ]; then
+        for side in original changed; do
+            jq -Secj --arg side "$side" '.[$side]' "$work/input" > "$work/trace"
+            "$projection" primitive "$work/trace" > "$work/$side.lean"
+        done
+        jq -cn --rawfile a "$work/original.lean" --rawfile b "$work/changed.lean" '[$a,$b]' >> "$work/pairs"
+        cat "$work/site" >> "$work/sites"
+    else
+        for job in original too-small self-branch; do
+            file=$work/image
+            if [ "$job" = self-branch ]; then file=$work/changed; fi
+            domain_plan "$file"
+            jq -Secj --arg job "$job" '.[$job]' "$work/input" > "$work/sample"
+            "$claims" --finish "$work/sample" "$work/body" > "$work/output"
+            mkdir -p "$dest/$job"
+            jq -erj '.[0]' "$work/output" > "$dest/$job/ProgressWitness.lean"
+            literal_lean "$dest/$job" ProgressWitness plain
+        done
+        echo 'Two-byte store accepted on the original and rejected on the one-instruction budget and self-branch'
+    fi
+}
+
+frame_result() {
+    module=FramePrimitiveMutations
+    jq -cs '{group:"frame",pairs:.}' "$work/pairs" > "$work/frame"
+    "$control" frame "$cases" "$work/frame" > "$dest/$module.lean"
+    (
+        cd "$formal"
+        export LEAN_PATH="$dest:$formal/.lake/build/lib/lean"
+        log=$dest/$module-axioms.log
+        lean -j1 -DwarningAsError=true -R "$dest" -o "$dest/$module.olean" "$dest/$module.lean" > "$log" ||
+            { cat "$log" >&2; exit 1; }
+        if grep -E 'sorryAx|Lean.ofReduceBool' "$log" >&2; then
+            echo 'unexpected native/sorry axiom' >&2
+            exit 1
+        fi
+        leanchecker "$module"
+    )
+    jq -cs . "$work/sites" > "$work/records"
+    "$control" receipt "$cases" "$work/records" "$work/image" "$work/core" "$dest/$module.lean" > "$work/public"
+    temp=$(mktemp "$dest/.mutations.XXXXXXXX")
+    sed '1d' "$work/public" > "$temp" && mv "$temp" "$dest/mutations.json" || { rm -f "$temp"; exit 1; }
+    head -n 1 "$work/public"
+}
+
 case "$group" in
-    checksum|forward) ;;
+    checksum|forward|container|memory|frame|scalar|progress) ;;
     *) word_observation "$work/image" > "$work/positive" ;;
 esac
 jq -er --arg group "$kind" '.[$group] | to_entries[] | [.key,.value.caller] | @tsv' "$cases" > "$work/list"
@@ -177,6 +323,9 @@ while read -r index caller; do
     "$control" edit "$cases" "$work/request" "$work/image" > "$work/packet"
     head -n 1 "$work/packet" > "$work/site"
     tail -c "+$((1+$(wc -c < "$work/site")))" "$work/packet" > "$work/changed"
+    case "$group" in
+        frame|scalar|progress) witness_pair; continue ;;
+    esac
     if [ "$group" = length_write ] && [ "$index" = 18 ]; then
         # The equality case passes the sampled executions. Only the
         # universal arithmetic obligation must fail.
@@ -189,7 +338,10 @@ while read -r index caller; do
         grep -F 'omega could not prove' "$work/diagnostic" > "$work/error"
     else
         status=0
-        if [ "$group" = checksum ]; then
+        if [ "$group" = container ] || [ "$group" = memory ]; then
+            if [ "$group" = container ]; then domain_observation "$work/image" >/dev/null; fi
+            domain_observation "$work/changed" >/dev/null 2> "$work/error" || status=$?
+        elif [ "$group" = checksum ]; then
             loan_observation "${caller#frame::}" >/dev/null 2> "$work/error" || status=$?
         elif [ "$group" = forward ]; then
             sh "$release/forward_domains.sh" --observe --image "$work/changed" --core "$work/core" \
@@ -205,8 +357,15 @@ while read -r index caller; do
     fi
     jq -c --rawfile reason "$work/error" '.+{error:($reason|rtrimstr("\n"))}' "$work/site" >> "$work/results"
 done < "$work/list"
+case "$group" in
+    frame) frame_result; exit 0 ;;
+    scalar|progress) exit 0 ;;
+esac
 jq -cs --arg group "$kind" '{group:$group,results:.}' "$work/results" > "$work/observed"
-if [ "$group" = checksum ] || [ "$group" = forward ]; then
+if [ "$group" = container ]; then
+    "$control" judge "$cases" "$work/observed" > "$work/report"
+    jq -r '"Rejected " + join(", ")' "$work/report"
+elif [ "$group" = checksum ] || [ "$group" = forward ] || [ "$group" = memory ]; then
     "$control" judge "$cases" "$work/observed" > "$work/report"
     jq . "$work/report"
 else

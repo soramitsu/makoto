@@ -13,14 +13,18 @@ sh "$release/control_bounds.sh" --image "$image" --core "$core" --out "$work/rep
 for mode in widths empty bulk; do
     sh "$release/control_bounds.sh" --mode "$mode" --image "$image" --core "$core" --out "$work/$mode"
 done
+sh "$release/control_bounds.sh" --mode prefix --image "$image" --core "$core" \
+    --control "$work/bounds" --out "$work/prefix"
 ```
 
 ## Inputs and results
 
-The [Lean host](../acyclic_progress.py) supplies the image reader’s checked
-function ranges, symbols, retained Core identifiers, Flow imports and stack
-probes. For the empty Text case, the constructor observer also supplies
-its loop count. The [projection](src/projection.mkt) selects the linked
+The [Makoto driver](src/linked.mkt) reconstructs the image reader’s
+function ranges, unambiguous symbols, retained Core identifiers, Flow
+imports and stack probes. It passes the empty Text routine to the
+independent constructor observer for its loop count. The [shell
+adapter](../control_bounds.sh) runs the selected tools and passes the
+resulting bytes back to the driver for replay. The [projection](src/projection.mkt) selects the linked
 instruction bytes for each generator. It requires full coverage of the
 text section for the finite execution tables.
 
@@ -30,10 +34,14 @@ text section for the finite execution tables.
 | widths | [Variable-width integers](../progress_goals/src/main.mkt) | progress.json |
 | empty | [Text constructor](../progress_goals/src/main.mkt) | empty-progress.json |
 | bulk | [Span and Text copies](../bulk_paths/README.md) | bulk-progress.json |
+| prefix | [Compact prefix rank](../progress_goals/README.md#compact-prefix-rank) | prefix-control.json |
 
 Lean and leanchecker replay the selected modules. The [receipt
 checker](src/receipt.mkt) authenticates each report against the image
-and the exact Lean source. For the finite tables it also checks the
+and the exact Lean source. For the prefix rank it checks the original
+entry address and machine code digest and rejects duplicate entries. The
+driver checks the axiom log before replaying the module with leanchecker.
+For the finite tables the checker also verifies the
 number of nodes, the local or transitive mode, and every reported pair of
 entry address and instruction count against the Lean declarations. A
 successful replay requires unchanged proof sources, identical Core and
@@ -64,5 +72,5 @@ The observer accepts up to 64 MiB per input and text addresses below
 4 GiB. Each propagation phase limits work to about 200 million node
 visits. Exhaustion reports an error. The local fixture compares both
 table implementations and exercises a cycle, a call into its own
-continuation, the four input projections and fifteen rejections. It only
-needs Kamotsu, jq and standard shell utilities.
+continuation, the five input projections, wide diagnostic integers and twenty-eight rejections. It only
+needs Kamotsu, jq, xxd and standard shell utilities.

@@ -12,7 +12,7 @@ POSIX file operations. The measurements here are for macOS ARM64.
 **This toolchain is experimental.** Use the production Kamotsu toolchain
 for full source proofs, package releases and verification. The bootstrap
 compiler emits runtime checks and accepts a subset of Makoto. Both
-compiler modes pass clients for the 98 standard modules embedded in
+compiler modes pass clients for the 103 standard modules embedded in
 this snapshot. The [expanded client tests](../docs/native-proof-tasks.md#expanded-standard-library-clients-on-2026-12-29)
 track coverage of the larger standard library. See the
 [pinned library kit](../libraries/standalone/README.md) for the source
@@ -49,8 +49,8 @@ The default sweep compares the installed module names with the pinned
 client list. The [Makoto scanner](maintainer/standard-closure.mkt)
 counts example declarations in each locked input using the compiler
 lexer, including primitive trait calls such as `u64::cmp`. The list
-pins both the declared and emitted counts. The current 98 clients
-exercise all 19,424 linked examples, including all 263 in the
+pins both the declared and emitted counts. The current 103 clients
+exercise all 21,765 linked examples, including all 263 in the
 `byte_writer` client. The counts refer to the embedded source snapshot.
 Later edits to `std/` require a new source table and new package pins.
 
@@ -1449,7 +1449,7 @@ local before evaluating a call with a slice argument.
 
 [Linked models through 63](../docs/native-proof-tasks.md#archive-71-and-linked-model-63-on-2026-12-29)
 accounted for 98,166 source statements. The current verifier pin covers
-105,685 statements, including the additional model rules through version
+107,829 statements, including the additional model rules through version
 99 and the expanded receipt checker.
 The [Pairs test](source-pairs-test.sh) checks 12 nested return claims
 and a selected Torii contract. For the full Torii comparison, run
@@ -1727,7 +1727,7 @@ The executable is published as `target/producer-check/makoto-reissue`
 only after those checks pass. The producer's choice of how to search
 for a witness never authorizes the resulting proof.
 
-The [producer inventory](source-pinned/producer.stream) covers 22,984
+The [producer inventory](source-pinned/producer.stream) covers 24,457
 statements. Frame and mixed implication proofs run after the earlier
 strategies. The [ordered stream comparison](../docs/native-proof-tasks.md#replaying-the-compiler-and-package-manager-in-makoto-on-2026-12-29)
 checks both the recovered obligations and the bytes of earlier successes.

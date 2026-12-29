@@ -4,6 +4,7 @@ use manifest::manifest_module;
 use manifest::manifest_dep_count;
 use manifest::manifest_strict;
 use manifest::manifest_public_edges;
+use manifest::manifest_public_dep;
 use manifest::manifest_dep;
 use manifest::manifest_path;
 use manifest::manifest_02;
@@ -23,6 +24,8 @@ use lex::end;
 use lex::skip;
 use lex::valid_source;
 use lex::ident;
+use lex::same_token;
+use lex::digit;
 use lex::contract_attribute;
 use symbols::record_name;
 
@@ -191,11 +194,118 @@ fn implicit_string(root: &[u8]) -> bool {
     return used;
 }
 
-fn standard_link(root: &[u8], bodies: &[u8], specs: &[u8], log: &mut Vec<u8>, stream: &mut Vec<u8>) -> bool uses alloc {
+// A module import binds its final word in this file only. Keep the
+// original bytes in the source lock. Expand qualified references before
+// the usual standard linker assigns the reserved module name.
+fn imported_standard(s: &[u8], p: usize) -> usize {
+    if !at(&s, p, b"use") { return s.len(); }
+    let start = next(&s, p);
+    if !standard_path(&s, start) { return s.len(); }
+    let module = next(&s, next(&s, start));
+    if at(&s, module, b"task") || !at(&s, next(&s, module), b";") { return s.len(); }
+    return module;
+}
+
+// Record item bindings too, so either order of an item/module collision
+// is refused. A malformed import remains for the normal syntax checker.
+fn standard_bindings(s: &[u8], names: &[u8], seen: &mut [u64; 128], aliases: &mut Vec<u8>) -> bool uses alloc {
+    let mut items: Vec<u8> = vec_new();
+    let mut p = skip(&s, 0);
+    while p < s.len() && at(&s, p, b"use")
+        decreases s.len() - p
+    {
+        let mut name = next(&s, p);
+        let mut sep = next(&s, name);
+        while sep < s.len() && at(&s, sep, b"::")
+            decreases s.len() - sep
+        {
+            name = next(&s, sep);
+            let step = next(&s, name);
+            if step <= sep { return false; }
+            sep = step;
+        }
+        if !at(&s, sep, b";") { return true; }
+        let stop = end(&s, name);
+        if name >= stop || stop > s.len() { return false; }
+        if scope_contains(&aliases, &s[name..stop]) { return false; }
+        if imported_standard(&s, p) == name {
+            if !ident(&s, name) || scope_contains(&names, &s[name..stop])
+                || scope_contains(&items, &s[name..stop]) { return false; }
+            let id = carried_id(&s[name..stop]);
+            if id == 0 || id > seen.len() { return false; }
+            if seen[id - 1] == 0 { seen[id - 1] = 1; }
+            let saved = resolver_record(&mut aliases, &s[name..stop]);
+            if !saved { return false; }
+        } else {
+            let saved = resolver_record(&mut items, &s[name..stop]);
+            if !saved { return false; }
+        }
+        let step = next(&s, sep);
+        if step <= p { return false; }
+        p = step;
+    }
+    return true;
+}
+
+fn standard_expand(s: &[u8], aliases: &[u8], out: &mut Vec<u8>) -> bool uses alloc {
+    let mut p = skip(&s, 0);
+    let mut first = 0usize;
+    let mut member = false;
+    let mut prefix = true;
+    let mut importing = false;
+    while p < s.len()
+        invariant first <= p && first <= s.len()
+        decreases s.len() - p
+    {
+        let mut step = next(&s, p);
+        let module = imported_standard(&s, p);
+        if module < s.len() {
+            if !prefix || importing { return false; }
+            let semi = next(&s, module);
+            let stop = end(&s, semi);
+            if stop <= p || stop > s.len() { return false; }
+            let saved = resolver_join(&mut out, &s[first..p], b" ", b"");
+            if !saved { return false; }
+            first = stop;
+            step = next(&s, semi);
+        } else if !member && at(&s, step, b"::") && ident(&s, p) {
+            let stop = end(&s, p);
+            if stop <= p || stop > s.len() { return false; }
+            if scope_contains(&aliases, &s[p..stop]) {
+                let saved = resolver_join(&mut out, &s[first..p], b"std::", b"");
+                if !saved { return false; }
+                first = p;
+            }
+        }
+        if module == s.len() && !importing {
+            importing = at(&s, p, b"use");
+            if !importing { prefix = false; }
+        }
+        if at(&s, p, b";") { importing = false; }
+        member = at(&s, p, b"::");
+        if step <= p || step < first { return false; }
+        p = step;
+    }
+    if first > s.len() { return false; }
+    return append_bytes(&mut out, &s[first..s.len()]);
+}
+
+fn standard_entry(root: &[u8], names: &[u8], seen: &mut [u64; 128], code: &mut Vec<u8>) -> bool uses alloc {
+    let mut aliases: Vec<u8> = vec_new();
+    let collected = standard_bindings(&root, &names, &mut seen, &mut aliases);
+    if !collected { return false; }
+    if aliases.len() == 0 { return standard_rewrite(&root, &mut seen, &mut code); }
+    let mut expanded: Vec<u8> = vec_new();
+    let ready = standard_expand(&root, &aliases, &mut expanded);
+    if !ready { return false; }
+    return standard_rewrite(&expanded, &mut seen, &mut code);
+}
+
+fn standard_link(root: &[u8], bodies: &[u8], specs: &[u8], names: &[u8], log: &mut Vec<u8>, stream: &mut Vec<u8>) -> bool uses alloc {
     let mut seen: [u64; 128] = [0; 128];
     let mut code: Vec<u8> = vec_new();
     let mut interfaces: Vec<u8> = vec_new();
-    let entry = standard_rewrite(&root, &mut seen, &mut code);
+    let entry = standard_entry(&root, &names, &mut seen, &mut code);
     if !entry { return false; }
     let files = standard_rewrite(&bodies, &mut seen, &mut code);
     if !files { return false; }
@@ -234,6 +344,9 @@ fn resolver_allowed(s: &[u8], mask: usize) -> bool {
         decreases s.len() - p
     {
         if standard_reserved(&s, p) || (mask & 256) == 0 && standard_path(&s, p) { return false; }
+        // A transparent alias could expose its target across a missing
+        // direct edge. Reject it in every source role on restricted paths.
+        if (mask & 1024) != 0 && at(&s, p, b"type") { return false; }
         // Framing belongs exclusively to this resolver.
         if at(&s, p, b"#") && !resolver_attribute(&s, p) { return false; }
         if effect {
@@ -406,9 +519,6 @@ fn resolver_load(dir: &[u8], route: &[u8], name: &[u8], slot: usize,
     let last: usize = manifest_end(&m, actual);
     if actual >= last || last > m.len() { return false; }
     if slot != 0 {
-        // Even an edge-free strict library could name a sibling or
-        // consumer in the combined source stream. Refuse such graphs.
-        if manifest_strict(&m) { return false; }
         if !bytes_equal(&m[actual..last], &name) { return false; }
         if manifest_module(&m, 0) == m.len() { return false; }
     }
@@ -423,6 +533,16 @@ fn resolver_load(dir: &[u8], route: &[u8], name: &[u8], slot: usize,
     nodes[slot + 2] = pool.len() as u64;
     if manifest_02(&m) { nodes[slot + 4] = 1; }
     nodes[slot + 5] = resolver_grants(&m) as u64;
+    // Bit 9 asks the loader to isolate this package's module scope.
+    // It is independent of the eight effect grants and the edition.
+    if manifest_strict(&m) {
+        if slot != 0 { nodes[slot + 5] |= 512; }
+        // A private edge restricts the library's public interface. Forbid
+        // type aliases throughout the branch, even across a diamond.
+        if manifest_module(&m, 0) < m.len() && manifest_dep_count(&m) > 0 && !manifest_public_edges(&m) {
+            nodes[slot + 5] |= 1536;
+        }
+    }
     nodes[slot + 7] = manifest_dep_count(&m) as u64;
     return true;
 }
@@ -502,6 +622,10 @@ fn resolver_discover(dir: &[u8], pool: &mut Vec<u8>, nodes: &mut [u64; 8192],
         let start: usize = nodes[slot + 1] as usize;
         let stop: usize = nodes[slot + 2] as usize;
         if start > stop || stop > pool.len() { return 0; }
+        // Strict roots with an indirect package also need a direct scope.
+        // Leave the previously closed root case and its stream unchanged.
+        if slot == 0 && manifest_strict(&pool[start..stop]) &&
+            manifest_dep_count(&pool[start..stop]) != count - 1 { nodes[5] |= 512; }
         let inherited: bool = resolver_inherit(&pool, &pool[start..stop], &mut nodes, count, slot);
         if !inherited { return 0; }
     }
@@ -524,7 +648,22 @@ fn resolver_inherit(pool: &[u8], m: &[u8], nodes: &mut [u64; 8192], count: usize
         let child: usize = resolver_find(&pool, &nodes, count, &m[key..stop]);
         let parent_depth: u64 = nodes[slot + 6];
         if child >= 8 * count || child > 8184 || parent_depth >= 16 { return false; }
-        nodes[child + 5] = nodes[child + 5] & nodes[slot + 5];
+        // Effect grants intersect. A scope restriction on either path
+        // survives a diamond, even when the other path is unrestricted.
+        let mut scope = (nodes[child + 5] | nodes[slot + 5]) & 1536;
+        if (nodes[slot + 5] & 512) != 0 {
+            let first = nodes[child + 1] as usize;
+            let last = nodes[child + 2] as usize;
+            if first >= last || last > pool.len() { return false; }
+            if !scope_closed(&m, &pool[first..last]) {
+                // The child links a package absent from this consumer.
+                // Require the child's own strict policy, and forbid aliases
+                // on every path through it before any source is loaded.
+                if !manifest_strict(&pool[first..last]) { return false; }
+                scope |= 1024;
+            }
+        }
+        nodes[child + 5] = (nodes[child + 5] & nodes[slot + 5]) | scope;
         let depth: u64 = parent_depth + 1;
         if depth > nodes[child + 6] { nodes[child + 6] = depth; }
         i += 1;
@@ -588,7 +727,373 @@ fn resolver_frame(stream: &mut Vec<u8>, marker: &[u8], name: &[u8], data: &[u8])
     return body;
 }
 
-fn resolver_module(dir: &[u8], name: &[u8], mask: usize, names: &mut Vec<u8>,
+fn scope_modules(m: &[u8], scope: &mut Vec<u8>) -> bool uses alloc {
+    let mut i: usize = 0;
+    while i < 128
+        decreases 128 - i
+    {
+        let first = manifest_module(&m, i);
+        if first == m.len() { return i > 0; }
+        let last = manifest_end(&m, first);
+        if first >= last || last > m.len() { return false; }
+        let added = resolver_record(&mut scope, &m[first..last]);
+        if !added { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+fn scope_has_dep(m: &[u8], name: &[u8]) -> bool {
+    let mut i: usize = 0;
+    while i < 128
+        decreases 128 - i
+    {
+        let first = manifest_dep(&m, i);
+        let last = manifest_end(&m, first);
+        if first >= last || last > m.len() { return false; }
+        if bytes_equal(&m[first..last], &name) { return true; }
+        i += 1;
+    }
+    return false;
+}
+
+// Can the consumer see every package that the child names directly?
+// Otherwise resolver_inherit restricts this branch before emission.
+fn scope_closed(m: &[u8], child: &[u8]) -> bool {
+    let mut i: usize = 0;
+    while i < 128
+        decreases 128 - i
+    {
+        let first = manifest_dep(&child, i);
+        if first == child.len() { return true; }
+        let last = manifest_end(&child, first);
+        if first >= last || last > child.len() { return false; }
+        if !scope_has_dep(&m, &child[first..last]) { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+// Resolve allowed names using the frozen manifests in the graph.
+// Never use a directory name or an item in a sibling's source.
+fn resolver_scope(m: &[u8], pool: &[u8], nodes: &[u64; 8192], count: usize, exposed: bool,
+    scope: &mut Vec<u8>) -> bool uses alloc
+{
+    if count == 0 || count > 1024 || scope.len() != 0 { return false; }
+    // Only libraries supply their own module list. A strict binary with
+    // indirect dependencies still has a single root file.
+    if manifest_module(&m, 0) != m.len() {
+        let own = scope_modules(&m, &mut scope);
+        if !own || scope.len() == 0 { return false; }
+    }
+    let mut i: usize = 0;
+    while i < 128
+        decreases 128 - i
+    {
+        let key = manifest_dep(&m, i);
+        if key == m.len() { return true; }
+        let stop = manifest_end(&m, key);
+        if key >= stop || stop > m.len() { return false; }
+        let slot = resolver_find(&pool, &nodes, count, &m[key..stop]);
+        if slot == 0 || slot > 8184 || slot >= count * 8 { return false; }
+        let start = nodes[slot + 1] as usize;
+        let last = nodes[slot + 2] as usize;
+        if start >= last || last > pool.len() { return false; }
+        if !exposed || manifest_public_dep(&m, i) {
+            let added = scope_modules(&pool[start..last], &mut scope);
+            if !added { return false; }
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn scope_contains(scope: &[u8], name: &[u8]) -> bool {
+    let mut p: usize = 0;
+    while p < scope.len()
+        decreases scope.len() - p
+    {
+        let stop = resolver_zero(&scope, p);
+        if stop <= p || stop >= scope.len() { return false; }
+        if bytes_equal(&scope[p..stop], &name) { return true; }
+        p = stop + 1;
+    }
+    return false;
+}
+
+// In the flat stream require each path to start at a visible module
+// or std. Numeric constants and Seq::empty() cannot shadow modules because
+// resolver_claim requires ident. Check the same bytes that are locked.
+fn scoped_source(scope: &[u8], s: &[u8]) -> bool {
+    return scoped_file(&scope, &s, b"");
+}
+
+fn scoped_file(scope: &[u8], s: &[u8], variants: &[u8]) -> bool {
+    let mut p: usize = skip(&s, 0);
+    let mut member = false;
+    while p < s.len()
+        decreases s.len() - p
+    {
+        let step = next(&s, p);
+        if step <= p { return false; }
+        if at(&s, p, b"mod") { return false; }
+        if at(&s, p, b"use") && (at(&s, step, b"Seq") || !at(&s, next(&s, step), b"::")) { return false; }
+        if variants.len() != 0 && at(&s, p, b"use") {
+            let last = end(&s, step);
+            if step >= last || last > s.len() || scope_contains(&variants, &s[step..last]) { return false; }
+        }
+        if member && at(&s, p, b"Seq") && at(&s, step, b"::") { return false; }
+        if !member && at(&s, step, b"::") && !at(&s, p, b"std") {
+            let stop = end(&s, p);
+            if stop <= p || stop > s.len() { return false; }
+            if ident(&s, p) {
+                if !scope_contains(&scope, &s[p..stop]) {
+                    let tag = next(&s, step);
+                    if !scope_contains(&variants, &s[p..stop]) || !ident(&s, tag)
+                        || at(&s, next(&s, tag), b"::") { return false; }
+                }
+            } else if at(&s, p, b"Seq") {
+                // Only the reserved zero-argument constructor is intrinsic.
+                // Leave following tokens in the normal ownership scan.
+                let method = next(&s, step);
+                let open = next(&s, method);
+                let close = next(&s, open);
+                if !at(&s, method, b"empty") || !at(&s, open, b"(") ||
+                    !at(&s, close, b")") || at(&s, next(&s, close), b"::") { return false; }
+            } else if !at(&s, p, b"i8") && !at(&s, p, b"i16") && !at(&s, p, b"i32")
+                && !at(&s, p, b"i64") && !at(&s, p, b"i128") && !at(&s, p, b"u8")
+                && !at(&s, p, b"u16") && !at(&s, p, b"u32") && !at(&s, p, b"u64")
+                && !at(&s, p, b"u128") && !at(&s, p, b"usize") { return false; }
+        }
+        member = at(&s, p, b"::");
+        p = step;
+    }
+    return true;
+}
+
+// The strict binary is resolved before the libraries. At this point
+// prior holds only local companions which passed the full visibility
+// check. Match the exact owner and record, never the spelling alone.
+fn prior_record(prior: &[u8], s: &[u8], owner: usize, name: usize) -> bool {
+    return prior_type(&prior, &s, owner, name, b"struct");
+}
+
+fn prior_type(prior: &[u8], s: &[u8], owner: usize, name: usize, kind: &[u8]) -> bool {
+    if !ident(&s, owner) || !ident(&s, name) { return false; }
+    let a = end(&s, owner);
+    let b = end(&s, name);
+    if owner >= a || a > s.len() || name >= b || b > s.len() { return false; }
+    let mut p = skip(&prior, 0);
+    let mut matched = false;
+    while p < prior.len()
+        decreases prior.len() - p
+    {
+        let step = next(&prior, p);
+        if step <= p { return false; }
+        if at(&prior, p, b"#") && at(&prior, step, b"spec") {
+            matched = at(&prior, next(&prior, step), &s[owner..a]);
+        }
+        if matched && at(&prior, p, b"pub") && at(&prior, step, &kind) {
+            let record = next(&prior, step);
+            if at(&prior, record, &s[name..b]) && at(&prior, next(&prior, record), b"{") { return true; }
+        }
+        p = step;
+    }
+    return false;
+}
+
+// For a strict binary whose dependencies are all direct, implementation
+// calls can use any owner. Keep names that could refer to a private
+// dependency out of the public signatures and the entire companion.
+// Collect from the complete implementation before inspecting any header.
+fn local_hidden(body: &[u8], prior: &[u8], hidden: &mut Vec<u8>, helpers: &mut Vec<u8>) -> bool uses alloc {
+    let mut p = skip(&body, 0);
+    let mut public = false;
+    while p < body.len()
+        decreases body.len() - p
+    {
+        let step = next(&body, p);
+        if step <= p { return false; }
+        if at(&body, p, b"mod") || at(&body, p, b"impl") || at(&body, p, b"trait")
+            || at(&body, p, b"spec") || at(&body, p, b"lemma") || at(&body, p, b"type")
+            || at(&body, p, b"enum") { return false; }
+        // A private helper contract or constant may mention a direct
+        // supplier. No public declaration may reach it transitively.
+        if at(&body, p, b"use") || at(&body, p, b"struct") || at(&body, p, b"const")
+            || !public && at(&body, p, b"fn") {
+            let mut name = step;
+            let mut local = false;
+            if at(&body, p, b"use") {
+                let sep = next(&body, step);
+                if !at(&body, sep, b"::") { return false; }
+                name = next(&body, sep);
+                if at(&body, step, b"std") {
+                    let inner = next(&body, name);
+                    if !at(&body, inner, b"::") { return false; }
+                    name = next(&body, inner);
+                } else { local = prior_record(&prior, &body, step, name); }
+                if !at(&body, next(&body, name), b";") { return false; }
+            }
+            let stop = end(&body, name);
+            if name >= stop || stop > body.len() || !ident(&body, name) { return false; }
+            if at(&body, p, b"fn") {
+                let helper = resolver_record(&mut helpers, &body[name..stop]);
+                if !helper { return false; }
+            } else if !local {
+                let added = resolver_record(&mut hidden, &body[name..stop]);
+                if !added { return false; }
+            }
+        }
+        public = at(&body, p, b"pub");
+        p = step;
+    }
+    return true;
+}
+
+// A parameter label, match binder and member receiver cannot select
+// a private function. A call or a bare function value remains hidden.
+fn helper_binding(s: &[u8], step: usize) -> bool {
+    return at(&s, step, b":") || at(&s, step, b".")
+        || at(&s, step, b")") && at(&s, next(&s, step), b"=>");
+}
+
+fn local_visible(hidden: &[u8], helpers: &[u8], prior: &[u8], s: &[u8], companion: bool, lemmas: bool) -> bool {
+    let mut p = skip(&s, 0);
+    let mut previous = s.len();
+    let mut header = false;
+    while p < s.len()
+        decreases s.len() - p
+    {
+        let step = next(&s, p);
+        if step <= p { return false; }
+        if lemmas && at(&s, p, b"pub") { return false; }
+        if !companion && at(&s, p, b"pub") {
+            if !at(&s, step, b"fn") { return false; }
+            header = true;
+        }
+        if companion || header {
+            // A record or constant in the companion is scanned in full,
+            // including field types, lengths and initializer references.
+            if header && (at(&s, p, b"struct") || at(&s, p, b"const")
+                || at(&s, p, b"requires") || at(&s, p, b"ensures")) { return false; }
+            if at(&s, p, b"::") && (!prior_record(&prior, &s, previous, step)
+                || at(&s, next(&s, step), b"::")) { return false; }
+            if at(&s, p, b"use") || at(&s, p, b"mod")
+                || at(&s, p, b"type") || at(&s, p, b"trait") || at(&s, p, b"impl")
+                || at(&s, p, b"enum") || !lemmas && at(&s, p, b"lemma") { return false; }
+            // Scan the complete model definition. A private lemma can
+            // use it, subject to the same restrictions on name lookup.
+            if at(&s, p, b"spec") && (!companion || !at(&s, step, b"fn")) { return false; }
+            if ident(&s, p) {
+                let stop = end(&s, p);
+                if stop <= p || stop > s.len() || scope_contains(&hidden, &s[p..stop]) { return false; }
+                if !helper_binding(&s, step) && scope_contains(&helpers, &s[p..stop]) { return false; }
+            }
+            if at(&s, p, b"{") { header = false; }
+        }
+        previous = p;
+        p = step;
+    }
+    return !header;
+}
+
+// A fixed array type contains a semicolon inside the brackets. Only
+// consume it with a complete primitive element and decimal length.
+fn fixed_header(s: &[u8], element: usize) -> usize {
+    if !at(&s, element, b"u8") && !at(&s, element, b"u16") && !at(&s, element, b"u32")
+        && !at(&s, element, b"u64") && !at(&s, element, b"usize") { return 0; }
+    let semi = next(&s, element);
+    if !at(&s, semi, b";") { return 0; }
+    let number = next(&s, semi);
+    let stop = end(&s, number);
+    if number >= stop || stop > s.len() { return 0; }
+    let mut i = number;
+    while i < stop
+        decreases stop - i
+    {
+        if !digit(s[i]) { return 0; }
+        i += 1;
+    }
+    let close = next(&s, number);
+    if !at(&s, close, b"]") { return 0; }
+    return close;
+}
+
+fn private_next(s: &[u8], p: usize, header: bool) -> usize {
+    let step = next(&s, p);
+    if header && at(&s, p, b"[") {
+        let close = fixed_header(&s, step);
+        if close > p { return close; }
+    }
+    return step;
+}
+
+// With private edges, only executable definitions can mention a private
+// owner. Forbid imports in the implementation. A signature can only
+// draw names from the module itself and its independently checked spec.
+// Contracts for public functions belong in that companion.
+fn private_body(s: &[u8]) -> bool {
+    return private_headers(&s, false);
+}
+
+fn private_headers(s: &[u8], all: bool) -> bool {
+    let mut p = skip(&s, 0);
+    let mut header = false;
+    while p < s.len()
+        decreases s.len() - p
+    {
+        let step = private_next(&s, p, header);
+        if step <= p || at(&s, p, b"use") || at(&s, p, b"impl") || at(&s, p, b"struct")
+            || at(&s, p, b"enum") || at(&s, p, b"trait") || at(&s, p, b"const")
+            || at(&s, p, b"spec") || at(&s, p, b"lemma") || at(&s, p, b"type") { return false; }
+        if at(&s, p, b"pub") {
+            if header || !at(&s, step, b"fn") { return false; }
+            header = true;
+        }
+        if all && at(&s, p, b"fn") { header = true; }
+        if header {
+            if at(&s, p, b"::") || at(&s, p, b"requires") || at(&s, p, b"ensures")
+                || at(&s, p, b"decreases") || at(&s, p, b";") { return false; }
+            if at(&s, p, b"{") { header = false; }
+        }
+        p = step;
+    }
+    return !header;
+}
+
+// A sum type can own variant paths without being a package module.
+// Reserve its spelling in the same global namespace as module owners.
+// An import must name the exact declaring sibling in this library.
+fn variant_bindings(s: &[u8], prior: &[u8], names: &mut Vec<u8>, variants: &mut Vec<u8>) -> bool uses alloc {
+    let mut p = skip(&s, 0);
+    while p < s.len()
+        decreases s.len() - p
+    {
+        let step = next(&s, p);
+        if step <= p { return false; }
+        let mut key = s.len();
+        if at(&s, p, b"pub") && at(&s, step, b"enum") {
+            key = next(&s, step);
+            let stop = end(&s, key);
+            if key >= stop || stop > s.len() || !at(&s, next(&s, key), b"{") { return false; }
+            let claimed = resolver_claim(&mut names, &s[key..stop]);
+            if !claimed { return false; }
+        } else if at(&s, p, b"use") && at(&s, next(&s, step), b"::") {
+            let item = next(&s, next(&s, step));
+            if at(&s, next(&s, item), b";") && prior_type(&prior, &s, step, item, b"enum") { key = item; }
+        }
+        if key < s.len() {
+            let stop = end(&s, key);
+            if key >= stop || stop > s.len() { return false; }
+            let recorded = resolver_record(&mut variants, &s[key..stop]);
+            if !recorded { return false; }
+        }
+        p = step;
+    }
+    return true;
+}
+
+fn resolver_module(dir: &[u8], name: &[u8], mask: usize, scope: &[u8], exposed: &[u8], root_names: &[u8], base: usize, names: &mut Vec<u8>,
     log: &mut Vec<u8>, bodies: &mut Vec<u8>, specs: &mut Vec<u8>) -> bool uses fs, alloc
 {
     let unique: bool = resolver_claim(&mut names, &name);
@@ -596,6 +1101,7 @@ fn resolver_module(dir: &[u8], name: &[u8], mask: usize, names: &mut Vec<u8>,
     let mut body: Vec<u8> = vec_new();
     let loaded: u8 = resolver_file(&dir, &name, b".mkt", &mut body);
     if loaded != 1 || !resolver_allowed(&body, mask) { return false; }
+    if exposed.len() != 0 && !private_body(&body) { return false; }
     let key: bool = resolver_record(&mut log, &name);
     if !key { return false; }
     let source: bool = resolver_record(&mut log, &body);
@@ -607,15 +1113,39 @@ fn resolver_module(dir: &[u8], name: &[u8], mask: usize, names: &mut Vec<u8>,
     if status == 2 { return false; }
     if status == 1 {
         if clauses.len() == 0 || !resolver_allowed(&clauses, mask) { return false; }
-        let companion: bool = resolver_frame(&mut specs, b"\n#spec ", &name, &clauses);
-        if !companion { return false; }
+        if exposed.len() != 0 && !scoped_source(&exposed, &clauses) { return false; }
+    }
+    if scope.len() != 0 {
+        if base > specs.len() { return false; }
+        let mut variants: Vec<u8> = vec_new();
+        if exposed.len() == 0 {
+            let ready = variant_bindings(&clauses, &specs[base..specs.len()], &mut names, &mut variants);
+            if !ready { return false; }
+        }
+        if !scoped_file(&scope, &body, &variants) || !scoped_file(&scope, &clauses, &variants) { return false; }
     }
     let saved: bool = resolver_record(&mut log, &clauses);
     if !saved { return false; }
     let mut lemmas: Vec<u8> = vec_new();
     let proof_status: u8 = resolver_file(&dir, &name, b".proof.mkt", &mut lemmas);
+    if (mask & 2048) != 0 {
+        let mut hidden: Vec<u8> = vec_new();
+        let inherited = append_bytes(&mut hidden, &root_names);
+        if !inherited { return false; }
+        let mut helpers: Vec<u8> = vec_new();
+        let collected = local_hidden(&body, &specs, &mut hidden, &mut helpers);
+        if !collected || !local_visible(&hidden, &helpers, &specs, &body, false, false)
+            || !local_visible(&hidden, &helpers, &specs, &clauses, true, false) { return false; }
+        if proof_status == 1 && !local_visible(&hidden, &helpers, &specs, &lemmas, true, true) { return false; }
+    }
+    if status == 1 {
+        let companion: bool = resolver_frame(&mut specs, b"\n#spec ", &name, &clauses);
+        if !companion { return false; }
+    }
     if proof_status == 0 { return true; }
     if proof_status != 1 || status != 1 || !resolver_allowed(&lemmas, mask) { return false; }
+    if scope.len() != 0 && !scoped_source(&scope, &lemmas) { return false; }
+    if exposed.len() != 0 && !scoped_source(&exposed, &lemmas) { return false; }
     let mut first: usize = skip(&lemmas, 0);
     // A proof companion may import lemmas before its own definitions.
     // Keep the imports in the exact framed bytes. The compiler checks
@@ -634,7 +1164,14 @@ fn resolver_module(dir: &[u8], name: &[u8], mask: usize, names: &mut Vec<u8>,
         first = after;
     }
     if at(&lemmas, first, b"pub") { first = next(&lemmas, first); }
-    if !at(&lemmas, first, b"lemma") { return false; }
+    // A proof-local model may precede the lemmas which use it. Preserve
+    // its proof frame so the compiler applies proof-only name lookup.
+    if !at(&lemmas, first, b"lemma") {
+        let function = next(&lemmas, first);
+        let model = next(&lemmas, function);
+        if !at(&lemmas, first, b"spec") || !at(&lemmas, function, b"fn")
+            || !ident(&lemmas, model) || !at(&lemmas, next(&lemmas, model), b"(") { return false; }
+    }
     let section: bool = resolver_frame(&mut specs, b"\n#proof ", &name, &lemmas);
     if !section { return false; }
     let tag: bool = resolver_record(&mut log, b"#proof");
@@ -811,12 +1348,17 @@ fn resolver_recipe(dir: &[u8], m: &[u8], sources: &[u8]) -> bool uses fs, alloc 
     return resolver_recipe_sources(&m, &sources);
 }
 
-fn resolver_library(dir: &[u8], m: &[u8], mask: usize, names: &mut Vec<u8>, log: &mut Vec<u8>,
+fn resolver_library(dir: &[u8], m: &[u8], mask: usize, scope: &[u8], exposed: &[u8], names: &mut Vec<u8>, log: &mut Vec<u8>,
     imports: &mut Vec<u8>, bodies: &mut Vec<u8>, specs: &mut Vec<u8>) -> bool uses fs, alloc
 {
     let saved: bool = resolver_record(&mut log, &m);
     if !saved { return false; }
+    if ((mask & 512) != 0) != (scope.len() != 0) { return false; }
+    if manifest_strict(&m) && manifest_dep_count(&m) > 0 && !manifest_public_edges(&m) {
+        if exposed.len() == 0 || (mask & 1536) != 1536 { return false; }
+    }
     let first: usize = log.len();
+    let base = specs.len();
     let mut i: usize = 0;
     while i < 128
         decreases 128 - i
@@ -830,7 +1372,7 @@ fn resolver_library(dir: &[u8], m: &[u8], mask: usize, names: &mut Vec<u8>, log:
         if a >= b || b > m.len() { return false; }
         let declared: bool = resolver_join(&mut imports, b"mod ", &m[a..b], b";\n");
         if !declared { return false; }
-        let loaded: bool = resolver_module(&dir, &m[a..b], mask, &mut names, &mut log, &mut bodies, &mut specs);
+        let loaded: bool = resolver_module(&dir, &m[a..b], mask, &scope, &exposed, b"", base, &mut names, &mut log, &mut bodies, &mut specs);
         if !loaded { return false; }
         i += 1;
     }
@@ -872,42 +1414,140 @@ fn resolver_explicit(m: &[u8], name: &[u8], pool: &[u8], nodes: &[u64; 8192], co
     return 8192;
 }
 
+// A private root may import a local item or one from a direct supplier.
+// Keep names imported from suppliers out of every local public surface.
+fn root_import(root: &[u8], owner: usize, direct: &[u8], hidden: &mut Vec<u8>) -> bool uses alloc {
+    if standard_path(&root, owner) { return true; }
+    let sep = next(&root, owner);
+    let item = next(&root, sep);
+    if !ident(&root, owner) || !at(&root, sep, b"::") || !ident(&root, item)
+        || !at(&root, next(&root, item), b";") { return false; }
+    let mut pos = skip(&root, 0);
+    while pos < owner && at(&root, pos, b"mod")
+        decreases owner - pos
+    {
+        let name = next(&root, pos);
+        let semi = next(&root, name);
+        if !ident(&root, name) || !at(&root, semi, b";") { return false; }
+        if same_token(&root, name, owner) { return true; }
+        let step = next(&root, semi);
+        if step <= pos { return false; }
+        pos = step;
+    }
+    let last = end(&root, owner);
+    let stop = end(&root, item);
+    if owner >= last || last > root.len() || item >= stop || stop > root.len() { return false; }
+    if !scope_contains(&direct, &root[owner..last]) { return false; }
+    return resolver_record(&mut hidden, &root[item..stop]);
+}
+
 // R14 for a strict binary. Discovery rejects duplicate
 // package names and distinct routes to one name. Its count includes
 // the binary. If every other package is a direct dependency there can
-// be no undeclared reference. If even one edge is private, exclude
-// declarations or source modules that can expose it. The caller already
-// rejected main.spec.mkt and main.proof.mkt.
-fn strict_root(m: &[u8], root: &[u8], count: usize) -> bool {
+// be no undeclared reference. A private direct edge with local modules
+// requires separate contract files. Bit 11 enforces the restricted
+// surfaces in resolver_module. Indirect owners still require one file.
+fn strict_root(m: &[u8], root: &[u8], count: usize, pool: &[u8], nodes: &[u64; 8192], hidden: &mut Vec<u8>) -> bool uses alloc {
     if count == 0 || count > 1024 { return false; }
     if count == 1 || !manifest_strict(&m) { return true; }
-    if manifest_dep_count(&m) != count - 1 { return false; }
-    if manifest_public_edges(&m) { return true; }
+    if manifest_dep_count(&m) == count - 1 && manifest_public_edges(&m) { return true; }
     let mut p: usize = skip(&root, 0);
+    let modular = at(&root, p, b"mod") && manifest_dep_count(&m) == count - 1;
+    let mut direct: Vec<u8> = vec_new();
+    if modular {
+        let ready = resolver_scope(&m, &pool, &nodes, count, false, &mut direct);
+        if !ready || direct.len() == 0 { return false; }
+    }
+    let mut prefix = modular;
     while p < root.len()
         decreases root.len() - p
     {
-        if at(&root, p, b"mod") || at(&root, p, b"pub") || at(&root, p, b"impl") { return false; }
+        if at(&root, p, b"mod") && !prefix { return false; }
+        if at(&root, p, b"pub") || at(&root, p, b"impl") { return false; }
+        if modular && at(&root, p, b"use") {
+            let valid = root_import(&root, next(&root, p), &direct, &mut hidden);
+            if !valid { return false; }
+        }
+        // The root has no public declarations. Its private helpers
+        // can specify their own preconditions and postconditions.
+        if modular && (at(&root, p, b"type") || at(&root, p, b"spec")
+            || at(&root, p, b"trait") || at(&root, p, b"lemma")) { return false; }
         let step = next(&root, p);
         if step <= p { return false; }
+        if prefix && at(&root, p, b";") && !at(&root, step, b"mod") { prefix = false; }
         p = step;
     }
     return true;
 }
 
-// Preserve the binary root's exact bytes, inserting generated imports
-// immediately after its local declarations. Return the insertion offset.
+// The compiler input places every local module before the imports.
+// Gather just the top-level declaration prefix. Keep the original
+// bytes in the source log, including the order and trivia of imports.
+fn root_separator(s: &[u8], p: usize) -> usize {
+    let first = next(&s, p);
+    if !ident(&s, first) { return s.len(); }
+    let mut sep = next(&s, first);
+    if at(&s, p, b"use") {
+        if !at(&s, sep, b"::") { return s.len(); }
+        while sep < s.len() && at(&s, sep, b"::")
+            decreases s.len() - sep
+        {
+            let part = next(&s, sep);
+            if !ident(&s, part) { return s.len(); }
+            let step = next(&s, part);
+            if step <= sep { return s.len(); }
+            sep = step;
+        }
+    }
+    if !at(&s, sep, b";") { return s.len(); }
+    return sep;
+}
+
+fn root_order(s: &[u8], out: &mut Vec<u8>) -> bool uses alloc {
+    let mut items: Vec<u8> = vec_new();
+    let mut first = 0usize;
+    let mut p = skip(&s, 0);
+    while p < s.len() && (at(&s, p, b"mod") || at(&s, p, b"use"))
+        invariant first <= p && first <= s.len()
+        decreases s.len() - p
+    {
+        let semi = root_separator(&s, p);
+        if semi >= s.len() { return false; }
+        let stop = end(&s, semi);
+        if stop <= p || stop > s.len() { return false; }
+        if at(&s, p, b"mod") {
+            let added = append_bytes(&mut out, &s[first..stop]);
+            if !added { return false; }
+        } else {
+            let saved = append_bytes(&mut items, &s[first..stop]);
+            if !saved { return false; }
+        }
+        let step = next(&s, semi);
+        if step < stop || step <= p { return false; }
+        first = stop;
+        p = step;
+    }
+    if first > s.len() { return false; }
+    return resolver_join(&mut out, &items, &s[first..s.len()], b"");
+}
+
+// Insert generated imports after the ordered local declarations.
 fn resolver_root(dir: &[u8], m: &[u8], root: &[u8], mask: usize, names: &mut Vec<u8>,
     log: &mut Vec<u8>, bodies: &mut Vec<u8>, specs: &mut Vec<u8>, pool: &[u8],
     nodes: &mut [u64; 8192], count: usize) -> usize uses fs, alloc
 {
     if !resolver_allowed(&root, mask) { return root.len(); }
-    if !strict_root(&m, &root, count) { return root.len(); }
-    let saved: bool = resolver_record(&mut log, &m);
-    if !saved { return root.len(); }
-    let source: bool = resolver_record(&mut log, &root);
-    if !source { return root.len(); }
+    let mut hidden: Vec<u8> = vec_new();
+    let valid = strict_root(&m, &root, count, &pool, &nodes, &mut hidden);
+    if !valid { return root.len(); }
+    if (mask & 512) != 0 {
+        let mut direct: Vec<u8> = vec_new();
+        let ready = resolver_scope(&m, &pool, &nodes, count, false, &mut direct);
+        if !ready || direct.len() == 0 || !scoped_source(&direct, &root) { return root.len(); }
+    }
     let mut pos: usize = skip(&root, 0);
+    let mut local_mask = mask;
+    if count > 1 && manifest_strict(&m) && !manifest_public_edges(&m) { local_mask |= 2048; }
     while pos < root.len() && at(&root, pos, b"mod")
         decreases root.len() - pos
     {
@@ -917,12 +1557,12 @@ fn resolver_root(dir: &[u8], m: &[u8], root: &[u8], mask: usize, names: &mut Vec
         if a >= b || b > root.len() || !at(&root, semi, b";") { return root.len(); }
         let slot: usize = resolver_explicit(&m, &root[a..b], &pool, &nodes, count);
         if slot > 8184 {
-            let loaded: bool = resolver_module(&dir, &root[a..b], mask, &mut names, &mut log, &mut bodies, &mut specs);
+            let loaded: bool = resolver_module(&dir, &root[a..b], local_mask, b"", b"", &hidden, 0, &mut names, &mut log, &mut bodies, &mut specs);
             if !loaded { return root.len(); }
         } else {
             // No local implementation, companion or unreadable path may
             // shadow a dependency. Read only the discovered package route.
-            if nodes[slot + 7] != 129 || !ident(&root, a) { return root.len(); }
+            if (local_mask & 2048) != 0 || nodes[slot + 7] != 129 || !ident(&root, a) { return root.len(); }
             let mut unused: Vec<u8> = vec_new();
             let body: u8 = resolver_file(&dir, &root[a..b], b".mkt", &mut unused);
             let interface_status: u8 = resolver_file(&dir, &root[a..b], b".spec.mkt", &mut unused);
@@ -937,7 +1577,12 @@ fn resolver_root(dir: &[u8], m: &[u8], root: &[u8], mask: usize, names: &mut Vec
             if !joined { return root.len(); }
             let mut child_mask: usize = nodes[slot + 5] as usize;
             if nodes[slot + 4] != 0 { child_mask |= 256; }
-            let listed: bool = resolver_library(&location, &pool[first..last], child_mask, &mut names, &mut log, &mut unused, &mut bodies, &mut specs);
+            let mut scope: Vec<u8> = vec_new();
+            if (child_mask & 512) != 0 {
+                let ready = resolver_scope(&pool[first..last], &pool, &nodes, count, false, &mut scope);
+                if !ready { return root.len(); }
+            }
+            let listed: bool = resolver_library(&location, &pool[first..last], child_mask, &scope, b"", &mut names, &mut log, &mut unused, &mut bodies, &mut specs);
             if !listed { return root.len(); }
             nodes[slot + 7] = 130;
         }
@@ -946,6 +1591,74 @@ fn resolver_root(dir: &[u8], m: &[u8], root: &[u8], mask: usize, names: &mut Vec
         pos = step;
     }
     return pos;
+}
+
+// A binary may have private proof declarations without an interface.
+// The empty main interface below is a framing marker. The proof bytes
+// and their role are separate records in the original source lock.
+fn binary_lemmas(s: &[u8], mask: usize, log: &mut Vec<u8>, specs: &mut Vec<u8>) -> bool uses alloc {
+    if (mask & 512) != 0 || !resolver_allowed(&s, mask) { return false; }
+    let mut p = skip(&s, 0);
+    if !at(&s, p, b"lemma") { return false; }
+    while p < s.len()
+        decreases s.len() - p
+    {
+        let step = next(&s, p);
+        if step <= p || at(&s, p, b"pub") || at(&s, p, b"use") || at(&s, p, b"mod")
+            || at(&s, p, b"spec") || at(&s, p, b"fn") || at(&s, p, b"#") { return false; }
+        if at(&s, p, b"lemma") && (!ident(&s, step) || !at(&s, next(&s, step), b"(")) { return false; }
+        p = step;
+    }
+    let role = resolver_record(&mut log, b"#proof main");
+    if !role { return false; }
+    let saved = resolver_record(&mut log, &s);
+    if !saved { return false; }
+    return resolver_frame(&mut specs, b"\n#spec main\n#proof ", b"main", &s);
+}
+
+// Entry-point interfaces use the same source roles as a library.
+// No local modules or implementation imports in this form. A body may
+// call any direct supplier. The interface, its imports and all proof
+// declarations see only suppliers explicitly exposed by the manifest.
+fn entry_contract(m: &[u8], root: &[u8], api: &[u8], lemmas: &[u8], mask: usize, pool: &[u8],
+    nodes: &[u64; 8192], count: usize, log: &mut Vec<u8>, specs: &mut Vec<u8>) -> bool uses alloc
+{
+    if !resolver_allowed(&root, mask) || !private_headers(&root, true) || !resolver_allowed(&api, mask) { return false; }
+    let mut direct: Vec<u8> = vec_new();
+    let ready = resolver_scope(&m, &pool, &nodes, count, false, &mut direct);
+    if !ready || !scoped_source(&direct, &root) { return false; }
+    let mut exposed: Vec<u8> = vec_new();
+    let visible = resolver_scope(&m, &pool, &nodes, count, true, &mut exposed);
+    if !visible || !scoped_source(&exposed, &api) { return false; }
+    let mut first = skip(&api, 0);
+    while first < api.len() && at(&api, first, b"use")
+        decreases api.len() - first
+    {
+        let semi = root_separator(&api, first);
+        if semi >= api.len() { return false; }
+        let step = next(&api, semi);
+        if step <= first { return false; }
+        first = step;
+    }
+    if at(&api, first, b"pub") { first = next(&api, first); }
+    if at(&api, first, b"spec") { first = next(&api, first); }
+    if !at(&api, first, b"fn") || !ident(&api, next(&api, first)) { return false; }
+    let tag = resolver_record(&mut log, b"#spec main");
+    if !tag { return false; }
+    let saved = resolver_record(&mut log, &api);
+    if !saved { return false; }
+    let frame = resolver_frame(&mut specs, b"\n#spec ", b"main", &api);
+    if !frame { return false; }
+    if lemmas.len() == 0 { return true; }
+    if !resolver_allowed(&lemmas, mask) || !scoped_source(&exposed, &lemmas) { return false; }
+    let mut item = skip(&lemmas, 0);
+    if at(&lemmas, item, b"pub") { item = next(&lemmas, item); }
+    if !at(&lemmas, item, b"lemma") { return false; }
+    let role = resolver_record(&mut log, b"#proof main");
+    if !role { return false; }
+    let pinned = resolver_record(&mut log, &lemmas);
+    if !pinned { return false; }
+    return resolver_frame(&mut specs, b"\n#proof ", b"main", &lemmas);
 }
 
 pub fn resolve(dir: &[u8], log: &mut Vec<u8>, stream: &mut Vec<u8>) -> bool {
@@ -965,11 +1678,13 @@ pub fn resolve(dir: &[u8], log: &mut Vec<u8>, stream: &mut Vec<u8>) -> bool {
     let domain: bool = resolver_record(&mut log, b"makoto.seed.sources.v1");
     if !domain { return false; }
     let mut root: Vec<u8> = vec_new();
-    let mut unused: Vec<u8> = vec_new();
-    let main_status: u8 = resolver_file(&dir, b"main", b".mkt", &mut root);
-    let spec_status: u8 = resolver_file(&dir, b"main", b".spec.mkt", &mut unused);
-    let proof_status: u8 = resolver_file(&dir, b"main", b".proof.mkt", &mut unused);
-    if spec_status != 0 || proof_status != 0 { return false; }
+    let mut original: Vec<u8> = vec_new();
+    let mut api: Vec<u8> = vec_new();
+    let main_status: u8 = resolver_file(&dir, b"main", b".mkt", &mut original);
+    let spec_status: u8 = resolver_file(&dir, b"main", b".spec.mkt", &mut api);
+    let mut lemmas: Vec<u8> = vec_new();
+    let proof_status: u8 = resolver_file(&dir, b"main", b".proof.mkt", &mut lemmas);
+    if spec_status > 1 || proof_status > 1 || proof_status == 1 && lemmas.len() == 0 { return false; }
     let mut names: Vec<u8> = vec_new();
     let mut bodies: Vec<u8> = vec_new();
     let mut specs: Vec<u8> = vec_new();
@@ -989,34 +1704,54 @@ pub fn resolve(dir: &[u8], log: &mut Vec<u8>, stream: &mut Vec<u8>) -> bool {
         let mut mask: usize = nodes[slot + 5] as usize;
         if nodes[slot + 4] != 0 { mask |= 256; }
         if slot == 0 && manifest_module(&pool[b..c], 0) == c - b {
-            if main_status != 1 { return false; }
-            pos = resolver_root(&dir, &pool[b..c], &root, mask, &mut names, &mut log, &mut bodies, &mut specs, &pool, &mut nodes, count);
+            if main_status != 1 || !valid_source(&original) { return false; }
+            let saved = resolver_record(&mut log, &pool[b..c]);
+            if !saved { return false; }
+            let source = resolver_record(&mut log, &original);
+            if !source { return false; }
+            let ordered = root_order(&original, &mut root);
+            if !ordered { return false; }
+            if spec_status == 1 {
+                pos = 0;
+                let bound = entry_contract(&pool[b..c], &root, &api, &lemmas, mask, &pool, &nodes, count, &mut log, &mut specs);
+                if !bound { return false; }
+            } else {
+                pos = resolver_root(&dir, &pool[b..c], &root, mask, &mut names, &mut log, &mut bodies, &mut specs, &pool, &mut nodes, count);
+            }
             if pos >= root.len() { return false; }
+            if proof_status == 1 && spec_status == 0 {
+                let framed = binary_lemmas(&lemmas, mask, &mut log, &mut specs);
+                if !framed { return false; }
+            }
             let inserted: bool = append_bytes(&mut stream, &root[0..pos]);
             if !inserted { return false; }
         } else if nodes[slot + 7] != 130 {
             // A standalone library has no main. Supply an empty entry point
             // so the same compiled stream also supports -DMAKOTO_TEST.
             if slot == 0 {
-                if main_status != 0 { return false; }
-                // A strict library can expose a type through any of
-                // its modules or through a foreign type alias. Require
-                // an explicit public edge to every possible owner.
-                if count > 1 && manifest_strict(&pool[b..c]) {
-                    if manifest_dep_count(&pool[b..c]) != count - 1 || !manifest_public_edges(&pool[b..c]) { return false; }
-                }
+                if main_status != 0 || proof_status != 0 || spec_status != 0 { return false; }
                 let synthetic: bool = append_bytes(&mut root, b"fn main() {}\n");
                 if !synthetic { return false; }
             }
             let mut location: Vec<u8> = vec_new();
             let path: bool = resolver_directory(&mut location, &dir, &pool[a..b]);
             if !path { return false; }
-            let listed: bool = resolver_library(&location, &pool[b..c], mask, &mut names, &mut log, &mut stream, &mut bodies, &mut specs);
+            let mut scope: Vec<u8> = vec_new();
+            if (mask & 512) != 0 {
+                let ready = resolver_scope(&pool[b..c], &pool, &nodes, count, false, &mut scope);
+                if !ready { return false; }
+            }
+            let mut exposed: Vec<u8> = vec_new();
+            if manifest_strict(&pool[b..c]) && manifest_dep_count(&pool[b..c]) > 0 && !manifest_public_edges(&pool[b..c]) {
+                let visible = resolver_scope(&pool[b..c], &pool, &nodes, count, true, &mut exposed);
+                if !visible || exposed.len() == 0 { return false; }
+            }
+            let listed: bool = resolver_library(&location, &pool[b..c], mask, &scope, &exposed, &mut names, &mut log, &mut stream, &mut bodies, &mut specs);
             if !listed { return false; }
         }
     }
     if pos > root.len() { return false; }
-    let finished: bool = standard_link(&root[pos..root.len()], &bodies, &specs, &mut log, &mut stream);
+    let finished: bool = standard_link(&root[pos..root.len()], &bodies, &specs, &names, &mut log, &mut stream);
     return finished;
 }
 

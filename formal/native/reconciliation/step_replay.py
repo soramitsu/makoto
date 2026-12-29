@@ -17,12 +17,11 @@ import sys
 from tempfile import TemporaryDirectory
 
 if __package__:
-    from . import heap_certificate, path_evidence, retail_seed_audit, sail_heap, vector_continuous as continuous
+    from . import heap_certificate, path_evidence, retail_seed_audit, vector_continuous as continuous
 else:
     import heap_certificate
     import path_evidence
     import retail_seed_audit
-    import sail_heap
     import vector_continuous as continuous
 
 split = continuous.split
@@ -230,8 +229,8 @@ def qualify(evidence, output, lean_bin, jobs, snapshot, sail_source, archive=Non
         work.mkdir()
         continuous.prepare(work, snapshot, runtime)
         instrument(work)
-        sail_heap.prepare(work)
-        prog = sail_heap.build(work, gmp)
+        subprocess.run(["sh", HERE/"heap_sources/build.sh", work, gmp], check=True)
+        prog = work.resolve()/"sail-steps"
         model = {p.name: digest(p.read_bytes()) for p in sorted(work.iterdir()) if p.is_file()}
         archive = output/"run"
         continuous.execute(prog, archive, request)
@@ -239,7 +238,10 @@ def qualify(evidence, output, lean_bin, jobs, snapshot, sail_source, archive=Non
         temp = Path(tmp)
         run = temp/"run"
         files = freeze(archive, run)
-        counts = sail_heap.validate(run)
+        counts = json.loads(run_checker("reconciliation/heap_monitor", ["decode"], [
+            path_evidence.read_regular(run/"heap.bin", 4_718_640, "invalid heap snapshots"),
+            path_evidence.read_regular(run/"heap-counts.bin", 96, "invalid heap counters"),
+            heap_certificate.SAMPLES.to_bytes(8, "little")]))
         sources, prints, heap = proof_inputs(run)
         retail = output/"retail"
         retail_seed_audit.qualify(evidence, retail, lean_bin, jobs, snapshot, sail_source, run)

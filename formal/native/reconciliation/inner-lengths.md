@@ -1,6 +1,6 @@
 # Terminal selectors in Arm decoders
 
-The [reader](inner_lengths.py) checks every repaired decoder with
+The [Makoto reader](length_selectors/README.md) checks every repaired decoder with
 more than one static execution call. The [ordered call inventory](execution-sites.md)
 has 11,235 sites. Of those, 9,095 are in the 1,769 decoders here.
 The other 2,140 decoders with a call each have one site. A site is
@@ -22,7 +22,7 @@ condition flag.
 
 ## Control-flow checks
 
-[The source and C readers](inner_lengths_paths.py) extract both
+[The source and C readers](length_selectors/src/main.mkt) extract both
 decision trees and the entry path for each terminal call.
 
 * On the Sail side they read the literal cases, nested matches,
@@ -98,12 +98,14 @@ the stated primitive and storage semantics, and a clear incoming
 pending flag. Earlier feature or opcode rejection, pre-call assertion
 truth, the contents of exception payloads, execution bodies and
 state changes inside helpers require their own checks. The Lean
-proof covers the normalized programs. The Python readers, sealed
-input identities and bindings from the raw syntax remain trusted.
+proof covers the normalized programs. The Makoto readers, the shared
+Python readers for lexical paths and guarded writes, the sealed input
+identities and the bindings from raw syntax remain trusted.
 
 ## Evidence and replay
 
-Use `kamotsu` and `makotoc` built from this checkout on PATH. See the
+Use `kamotsu` and `makotoc` built from this checkout on PATH. Run
+`sh length_selectors/test.sh` here for a standalone two-arm check. See the
 [decoder regression commands](README.md#decoder-and-operand-regressions) for generated inputs.
 
 The CLI reopens the pinned Sail model, repaired C, dispatch and
@@ -125,9 +127,9 @@ packet="$base/qualification-sail-20261221"
 arm="$base/qualification-dispatch-20261221/arm64"
 root="$base/qualification-retry-20261221"
 operands="$base/qualification-operands-20261221"
-python3.12 -OBS inner_lengths.py --packet "$packet" --arm "$arm" \
+python3.12 -OBS operand_proofs.py --run-lengths --packet "$packet" --arm "$arm" \
   --root "$root" --operands "$operands" --out "$out" --lean-bin "$leanbin"
-python3.12 -OBS inner_lengths.py --packet "$packet" --arm "$arm" \
+python3.12 -OBS operand_proofs.py --run-lengths --packet "$packet" --arm "$arm" \
   --root "$root" --operands "$operands" --archive "$out"
 ```
 

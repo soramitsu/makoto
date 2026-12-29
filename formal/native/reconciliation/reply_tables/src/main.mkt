@@ -1,0 +1,1316 @@
+// The source and C interpreters consume separate syntax trees. They share
+// primitive value operations but never share a frame or a branch decision.
+use std::partial_bits::Word;
+use std::partial_bits::word;
+use std::partial_bits::concrete;
+use std::partial_bits::resize;
+use std::partial_bits::extract;
+use std::partial_bits::insert;
+use std::partial_bits::shift;
+use std::partial_bits::invert;
+use std::partial_bits::conjunction;
+use std::partial_bits::disjunction;
+use std::partial_bits::rotate_right;
+use std::partial_bits::repeat;
+use std::json_pool::Table;
+use std::json_pool::get;
+use std::json_pool::length;
+use std::json_pool::encoded;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::locate;
+use std::byte_pool::intern;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::bytes::ends_with;
+use std::bytes::find;
+use std::source_text::replace_first;
+use std::source_text::replace_all;
+use std::json_value::boolean;
+use std::byte_writer::put_json;
+use std::json_string::encode;
+use std::json::item;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_text::compact;
+use std::file_args::read_argument;
+
+// Value tags distinguish uninitialized cells (0), integers (1), bits (2),
+// Booleans (3), unit (4), enum spellings (5), feature messages (6),
+// other messages (7), requests (8) and constraint choices (9).
+#[derive(Copy)]
+struct Atom {
+    kind: u8,
+    n: i128,
+    bits: Word,
+}
+
+#[derive(Copy)]
+struct Value {
+    a: Atom,
+    b: Atom,
+    pair: bool,
+}
+
+fn atom(kind: u8, n: i128) -> Atom {
+    Atom { kind:kind, n:n, bits:Word { ones:0, unknown:0, width:0 } }
+}
+
+fn single(x: Atom) -> Value {
+    Value { a:x, b:atom(0,0), pair:false }
+}
+
+fn blank() -> Value {
+    single(atom(0,0))
+}
+
+fn unit() -> Value {
+    single(atom(4,0))
+}
+
+fn number_value(n: i128) -> Option<Value> {
+    if n < -9223372036854775808i128 || n > 9223372036854775807i128 { return None; }
+    Some(single(atom(1,n)))
+}
+
+fn bits(a: Word) -> Value {
+    single(Atom { kind:2, n:0, bits:a })
+}
+
+fn flag(value: bool) -> Value {
+    single(atom(3,if value { 1i128 } else { 0i128 }))
+}
+
+fn test(v: Value) -> Option<bool> {
+    if v.pair || v.a.kind != 3 { return None; }
+    Some(v.a.n == 1)
+}
+
+fn bitword(v: Value) -> Option<Word> {
+    if v.pair || v.a.kind != 2 { return None; }
+    Some(v.a.bits)
+}
+
+fn integer(v: Value) -> Option<i128>
+    ensures match result { Some(n) => n >= -9223372036854775808i128 && n <= 9223372036854775807i128,
+                           None => true, }
+{
+    if v.pair || v.a.kind != 1 || v.a.n < -9223372036854775808i128 ||
+       v.a.n > 9223372036854775807i128 { return None; }
+    Some(v.a.n)
+}
+
+fn small(v: Value) -> Option<usize>
+    ensures match result { Some(n) => n <= 64, None => true, }
+{
+    let n = integer(v)?;
+    if n < 0 || n > 64 { return None; }
+    Some(n as usize)
+}
+
+fn numeric(v: Value) -> Option<u64> {
+    concrete(bitword(v)?)
+}
+
+fn narrow(x: Word, w: usize) -> Option<Word> {
+    if w > x.width { return None; }
+    resize(x,w)
+}
+
+fn pad(x: Word, w: usize) -> Option<Word> {
+    if w < x.width { return None; }
+    resize(x,w)
+}
+
+fn append(high: Word, low: Word) -> Option<Value> {
+    if low.width >= 64 || high.width > 64-low.width { return None; }
+    let width = high.width+low.width;
+    Some(bits(insert(pad(low,width)?,low.width,high)?))
+}
+
+fn same_value(a: Value, b: Value) -> Option<bool> {
+    if a.pair || b.pair { return None; }
+    if a.a.kind == 2 { return Some(numeric(a)? == numeric(b)?); }
+    Some(a.a.kind == b.a.kind && a.a.n == b.a.n)
+}
+
+fn literal(text: &[u8], ty: usize) -> Option<Value> {
+    let mut width = 0usize;
+    let value = if starts_with(&text,b"0b") {
+        if text.len() <= 2 || text.len() > 66 { return None; }
+        width = text.len()-2;
+        std::bit_text::parse_u64(&text[2..text.len()])?
+    } else if starts_with(&text,b"0x") {
+        if text.len() <= 2 || text.len() > 18 { return None; }
+        width = (text.len()-2)*4;
+        std::hex::parse_u64(&text[2..text.len()])?
+    } else {
+        std::decimal::parse_u64(&text)?
+    };
+    if ty == 2 { width = 64; }
+    if ty == 1 || width == 0 { return number_value(value as i128); }
+    Some(bits(word(value,0,width)?))
+}
+
+fn sliced(x: Value, hi: usize, lo: usize) -> Option<Value> {
+    if hi >= 64 || lo > hi { return None; }
+    let width = hi+1-lo;
+    if x.a.kind == 1 {
+        if hi >= 6 || lo != 0 { return None; }
+        let n = integer(x)?;
+        let size = 1i128 <<% (width as u32);
+        if size < 1 || size > 64 { return None; }
+        let residue = n & (size-1);
+        if residue < 0 || residue > 63 { return None; }
+        return Some(bits(word(residue as u64,0,width)?));
+    }
+    Some(bits(extract(bitword(x)?,lo,width)?))
+}
+
+fn unary_scan(x: Word) -> Option<Value> {
+    if x.width != 7 { return None; }
+    let n = concrete(x)?;
+    for i in 0usize..7 {
+        if i >= 7 { return None; }
+        let k = 6-i;
+        if n >> (k as u32) != 0 { return number_value(k as i128); }
+    }
+    number_value(-1)
+}
+
+fn binary(key: &[u8], a: Value, b: Value) -> Option<Value> {
+    if equal(&key,b"==") || equal(&key,b"eq_int") {
+        return Some(flag(same_value(a,b)?));
+    }
+    if equal(&key,b"@") { return append(bitword(a)?,bitword(b)?); }
+    let both = equal(&key,b"&");
+    if both || equal(&key,b"|") || equal(&key,b"or_bits") {
+        if a.a.kind == 3 {
+            let x = test(a)?;
+            let y = test(b)?;
+            return Some(flag(if both { x && y } else { x || y }));
+        }
+        let x = bitword(a)?;
+        let y = bitword(b)?;
+        if both { return Some(bits(conjunction(x,y)?)); }
+        return Some(bits(disjunction(x,y)?));
+    }
+    if (equal(&key,b"<<") || equal(&key,b">>")) && a.a.kind == 2 {
+        let x = bitword(a)?;
+        let n = small(b)?;
+        if x.width != 64 || n >= 64 { return None; }
+        return Some(bits(shift(x,n,equal(&key,b"<<"))?));
+    }
+    let x = integer(a)?;
+    let y = integer(b)?;
+    if equal(&key,b"+") || equal(&key,b"add_int") { return number_value(x+y); }
+    if equal(&key,b"-") || equal(&key,b"sub_int") { return number_value(x-y); }
+    if equal(&key,b"*") || equal(&key,b"mult_int") {
+        if x < 0 || x > 64 || y < 0 || y > 64 { return None; }
+        return number_value(x*%y);
+    }
+    if equal(&key,b"<") || equal(&key,b"lt") { return Some(flag(x < y)); }
+    if equal(&key,b">=") || equal(&key,b"gteq") { return Some(flag(x >= y)); }
+    if equal(&key,b"shl_int") || equal(&key,b"<<") {
+        if x != 1 || y < 1 || y > 6 { return None; }
+        return number_value(1i128 <<% (y as u32));
+    }
+    if equal(&key,b"emod_int") {
+        if x < 0 || y <= 0 { return None; }
+        return number_value(x%y);
+    }
+    if equal(&key,b"ediv_int") || equal(&key,b"DIV") || equal(&key,b"div") {
+        if (x != 32 && x != 64) || y <= 0 || x%y != 0 { return None; }
+        return number_value(x/y);
+    }
+    None
+}
+
+struct State {
+    impdef: u64,
+    fpcr: Word,
+    choice: usize,
+    steps: u64,
+    failure: u8,
+    returned: bool,
+}
+
+fn state() -> State {
+    State { impdef:127, fpcr:Word { ones:0, unknown:u64::MAX, width:64 },
+            choice:0, steps:0, failure:0, returned:false }
+}
+
+fn primitive(s: &mut State, name: &[u8], args: &[Value]) -> Option<Value> {
+    if equal(&name,b"raiseUndefined") || equal(&name,b"zError_Undefined") {
+        s.failure = 1;
+        return Some(unit());
+    }
+    if equal(&name,b"__UNKNOWN_Constraint") && args.len() == 0 {
+        return Some(single(atom(9,s.choice as i128)));
+    }
+    if args.len() == 0 { return None; }
+    let a = args[0];
+    if equal(&name,b"sail_assert") || equal(&name,b"assert") {
+        if !test(a)? { s.failure = 2; }
+        return Some(unit());
+    }
+    if equal(&name,b"__IMPDEF_boolean") {
+        if args.len() != 1 || a.a.kind != 6 { return None; }
+        let result_bit = s.impdef & 1;
+        s.impdef = s.impdef >> 1;
+        return Some(flag(result_bit != 0));
+    }
+    if equal(&name,b"HighestSetBit") || equal(&name,b"zHighestSetBit") {
+        return unary_scan(bitword(a)?);
+    }
+    if equal(&name,b"constraint") || equal(&name,b"Mk_FPCRType") ||
+       equal(&name,b"Mk_FPCR_Type") || equal(&name,b"Mk_FPSCR_Type") {
+        if args.len() != 1 { return None; }
+        return Some(a);
+    }
+    if equal(&name,b"Bit") {
+        if bitword(a)?.width != 1 { return None; }
+        return Some(a);
+    }
+    if equal(&name,b"not") || equal(&name,b"not_bool") { return Some(flag(!test(a)?)); }
+    if equal(&name,b"not_vec") || equal(&name,b"wireNot") {
+        return Some(bits(invert(bitword(a)?)?));
+    }
+    if equal(&name,b"length_lbits") { return number_value(bitword(a)?.width as i128); }
+    if equal(&name,b"UInt") || equal(&name,b"sail_unsigned") {
+        return number_value(numeric(a)? as i128);
+    }
+    if equal(&name,b"CONVERT_OF:sail_int:mach_int") || equal(&name,b"CONVERT_OF:mach_int:sail_int") {
+        return number_value(integer(a)?);
+    }
+    let ones = equal(&name,b"Ones") || equal(&name,b"zsail_ones");
+    if ones || equal(&name,b"Zeros") || equal(&name,b"zeros") {
+        let n = small(a)?;
+        if n == 0 || n > 64 { return None; }
+        let initial = if ones { u64::MAX >> ((64-n) as u32) } else { 0u64 };
+        return Some(bits(word(initial,0,n)?));
+    }
+    if args.len() < 2 { return None; }
+    let b = args[1];
+    if equal(&name,b"pairResult") {
+        if a.pair || b.pair || args.len() != 2 { return None; }
+        return Some(Value { a:a.a, b:b.a, pair:true });
+    }
+    if equal(&name,b"append_ss") { return append(bitword(a)?,bitword(b)?); }
+    if equal(&name,b"Replicate") || equal(&name,b"replicate_bits") {
+        return Some(bits(repeat(bitword(a)?,small(b)?)?));
+    }
+    if equal(&name,b"ROR") {
+        let x = bitword(a)?;
+        let n = small(b)?;
+        if n >= x.width { return None; }
+        return Some(bits(rotate_right(x,n)?));
+    }
+    if equal(&name,b"shiftl") || equal(&name,b"shiftr") || equal(&name,b"safe_rshift") {
+        let x = bitword(a)?;
+        let n = small(b)?;
+        if n > x.width { return None; }
+        return Some(bits(shift(x,n,equal(&name,b"shiftl"))?));
+    }
+    if equal(&name,b"ZeroExtend") || equal(&name,b"zero_extend") {
+        return Some(bits(pad(bitword(a)?,small(b)?)?));
+    }
+    if equal(&name,b"CONVERT_OF:sbits:lbits") || equal(&name,b"CONVERT_OF:lbits:sbits") ||
+       equal(&name,b"CONVERT_OF:fbits:lbits") {
+        let x = bitword(a)?;
+        if !test(b)? || x.width == 0 || x.width > 64 { return None; }
+        if equal(&name,b"CONVERT_OF:fbits:lbits") { return Some(bits(pad(x,64)?)); }
+        return Some(a);
+    }
+    if args.len() == 2 { return binary(&name,a,b); }
+    if args.len() < 3 { return None; }
+    let c = args[2];
+    if equal(&name,b"CONVERT_OF:lbits:fbits") {
+        let n = numeric(b)?;
+        if n > 64 || !test(c)? { return None; }
+        return Some(bits(narrow(bitword(a)?,n as usize)?));
+    }
+    if equal(&name,b"append_fs") { return append(narrow(bitword(a)?,small(b)?)?,bitword(c)?); }
+    if equal(&name,b"append_sf") { return append(bitword(a)?,narrow(bitword(b)?,small(c)?)?); }
+    if equal(&name,b"get_slice_int") {
+        let n = small(a)?;
+        if n == 0 || n > 6 || integer(c)? != 0 { return None; }
+        return sliced(b,n-1,0);
+    }
+    if equal(&name,b"Slice") { return Some(bits(extract(bitword(a)?,small(b)?,small(c)?)?)); }
+    if equal(&name,b"update_fbits") || equal(&name,b"update_lbits") {
+        return Some(bits(insert(bitword(a)?,small(b)?,narrow(bitword(c)?,1)?)?));
+    }
+    if args.len() == 4 && (equal(&name,b"storeBits") || equal(&name,b"vector_update_subrange_lbits")) {
+        let hi = small(b)?;
+        let lo = small(c)?;
+        let value = bitword(args[3])?;
+        if hi < lo || hi >= 64 || value.width != hi+1-lo { return None; }
+        return Some(bits(insert(bitword(a)?,lo,value)?));
+    }
+    None
+}
+
+// A name is either a whole local or one of the two tuple destinations.
+// Reuse the interned identifier on repeated visits to a statement.
+#[derive(Copy)]
+struct Slot {
+    index: usize,
+    part: u8,
+}
+
+struct Program {
+    t: Table,
+    compiled: bool,
+    text: Vec<Vec<u8>>,
+    locals: Pool,
+    slots: Vec<Slot>,
+    names: Pool,
+    functions: Vec<usize>,
+}
+
+fn slot(names: &mut Pool, key: &[u8]) -> Option<Slot> uses alloc {
+    let mut begin = 0usize;
+    let mut stop = key.len();
+    let mut part = 0u8;
+    if starts_with(&key,b"wireTuple") { begin = 9; part = 1; }
+    if starts_with(&key,b"secondOut") { begin = 9; part = 2; }
+    if stop >= 6 && ends_with(&key,b".zbits") { stop -= 6; }
+    if stop >= 5 && ends_with(&key,b".bits") { stop -= 5; }
+    if stop >= 6 && ends_with(&key,b".ztup0") { stop -= 6; part = 1; }
+    if stop >= 6 && ends_with(&key,b".ztup1") { stop -= 6; part = 2; }
+    if stop < begin || stop > key.len() { return None; }
+    let index = intern(&mut names,&key[begin..stop])?;
+    Some(Slot { index:index, part:part })
+}
+
+fn program(raw: &[u8], compiled: bool) -> Option<Program> uses alloc {
+    let mut t = std::json_pool::table();
+    let root = std::json_pool::load(&mut t,&raw)?;
+    let mut p = Program { t:t, compiled:compiled, text:vec_new(), locals:pool(),
+                          slots:vec_new(), names:pool(), functions:vec_new() };
+    for i in 0usize..std::json_pool::size(&p.t) {
+        let token = encoded(&p.t,i)?;
+        let s = if starts_with(&token,b"\"") { string(&token,0)? }
+                else if starts_with(&token,b"[") { copy(b"")? }
+                else { copy(&token)? };
+        let q = slot(&mut p.locals,&s)?;
+        let room = vec_try_reserve(&mut p.slots,1);
+        if !room { return None; }
+        vec_push(&mut p.slots,q);
+        let space = vec_try_reserve(&mut p.text,1);
+        if !space { return None; }
+        vec_push(&mut p.text,s);
+    }
+    for n in 0usize..length(&p.t,root)? {
+        let f = get(&p.t,root,n)?;
+        let index = get(&p.t,f,0)?;
+        if length(&p.t,f)? != 4 || index >= p.text.len() { return None; }
+        let id = intern(&mut p.names,&p.text[index])?;
+        if id != p.functions.len() { return None; }
+        let room = vec_try_reserve(&mut p.functions,1);
+        if !room { return None; }
+        vec_push(&mut p.functions,f);
+    }
+    Some(p)
+}
+
+fn function(p: &Program, name: &[u8]) -> Option<usize> {
+    let i = locate(&p.names,&name)?;
+    if i >= p.functions.len() { return None; }
+    Some(p.functions[i])
+}
+
+fn called(p: &Program, name: &[u8]) -> Option<usize> {
+    if p.compiled && name.len() > 1 && name[0] == 122 && !equal(&name,b"zeros") &&
+       !equal(&name,b"zero_extend") {
+        return function(&p,&name[1..name.len()]);
+    }
+    function(&p,&name)
+}
+
+fn tagged(p: &Program, index: usize, key: &[u8]) -> bool {
+    index < p.text.len() && equal(&p.text[index],&key)
+}
+
+fn label(p: &Program, value: usize, key: &[u8]) -> bool {
+    match get(&p.t,value,0) {
+        Some(index) => tagged(&p,index,&key),
+        None => false,
+    }
+}
+
+fn assign(p: &Program, env: &mut [Value], index: usize, v: Value) -> Option<()> {
+    if index >= p.slots.len() { return None; }
+    let q = p.slots[index];
+    if q.index >= env.len() { return None; }
+    if q.part == 0 { env[q.index] = v; }
+    else {
+        if v.pair || (!env[q.index].pair && env[q.index].a.kind != 0) { return None; }
+        let prior = env[q.index];
+        let left = if q.part == 1 { v.a } else { prior.a };
+        let right = if q.part == 1 { prior.b } else { v.a };
+        env[q.index] = Value { a:left, b:right, pair:true };
+    }
+    Some(())
+}
+
+fn fetch(p: &Program, env: &[Value], index: usize) -> Option<Value> {
+    if index >= p.slots.len() { return None; }
+    let q = p.slots[index];
+    if q.index >= env.len() { return None; }
+    let v = env[q.index];
+    if q.part == 0 { return Some(v); }
+    if !v.pair { return None; }
+    if q.part == 1 { return Some(single(v.a)); }
+    Some(single(v.b))
+}
+
+fn variable(p: &Program, s: &State, frame: &[Value], i: usize) -> Option<Value> {
+    if i >= p.text.len() { return None; }
+    if tagged(&p,i,b"true") { return Some(flag(true)); }
+    if tagged(&p,i,b"false") || tagged(&p,i,b"have_exception") { return Some(flag(false)); }
+    if tagged(&p,i,b"undefined") { return Some(blank()); }
+    if tagged(&p,i,b"UNIT") { return Some(unit()); }
+    if tagged(&p,i,b"UINT64_MAX") { return Some(bits(word(u64::MAX,0,64)?)); }
+    if tagged(&p,i,b"zFPCR") || tagged(&p,i,b"FPCR") || tagged(&p,i,b"zFPCR.zbits") ||
+       tagged(&p,i,b"FPCR.bits") { return Some(bits(s.fpcr)); }
+    if tagged(&p,i,b"zFPSR.zbits") || tagged(&p,i,b"FPSR.bits") {
+        return Some(bits(word(0,u64::MAX,64)?));
+    }
+    if tagged(&p,i,b"z_FPSCR") || tagged(&p,i,b"_FPSCR") {
+        return Some(bits(word(0,0xffffffff,if p.compiled { 64 } else { 32 })?));
+    }
+    if i >= p.text.len() { return None; }
+    let end = p.text[i].len();
+    let start = if starts_with(&p.text[i],b"z") { 1usize } else { 0usize };
+    if start > end { return None; }
+    if starts_with(&p.text[i][start..end],b"SRType_") ||
+       starts_with(&p.text[i][start..end],b"Constraint_") ||
+       starts_with(&p.text[i][start..end],b"FPRounding_") {
+        return Some(single(atom(5,i as i128)));
+    }
+    let v = fetch(&p,&frame,i)?;
+    if v.a.kind == 0 && !v.pair { return None; }
+    Some(v)
+}
+
+fn frame(p: &Program, f: usize, args: &[Value]) -> Option<Vec<Value>> uses alloc {
+    let fields = get(&p.t,f,1)?;
+    if length(&p.t,fields)? != args.len() { return None; }
+    let mut data: Vec<Value> = vec_new();
+    for i in 0usize..std::byte_pool::size(&p.locals) {
+        let room = vec_try_reserve(&mut data,1);
+        if !room { return None; }
+        vec_push(&mut data,blank());
+    }
+    for i in 0usize..args.len() {
+        if i >= args.len() { return None; }
+        let index = get(&p.t,fields,i)?;
+        assign(&p,&mut data,index,args[i])?;
+    }
+    Some(data)
+}
+
+fn result_value(p: &Program, f: usize, locals: &[Value], done: bool, value: Value)
+    -> Option<Value> {
+    let out = get(&p.t,f,3)?;
+    if tagged(&p,out,b"null") {
+        if !done { return None; }
+        return Some(value);
+    }
+    if done || !p.compiled { return None; }
+    let v = fetch(&p,&locals,out)?;
+    if v.a.kind == 0 { return None; }
+    Some(v)
+}
+
+fn destination(p: &Program, index: usize, lower: usize, end: usize) -> Option<usize> {
+    if index >= p.text.len() { return None; }
+    let value = std::decimal::parse_u64(&p.text[index])?;
+    if value < lower as u64 || value > end as u64 { return None; }
+    Some(value as usize)
+}
+
+fn arm(p: &Program, choices: usize, v: Value) -> Option<usize> {
+    let count = length(&p.t,choices)?;
+    for i in 0usize..count {
+        let pair = get(&p.t,choices,i)?;
+        let key = get(&p.t,pair,0)?;
+        if key >= p.text.len() { return None; }
+        if tagged(&p,key,b"_") || same_value(v,literal(&p.text[key],0)?)? {
+            return get(&p.t,pair,1);
+        }
+    }
+    None
+}
+
+fn dispatch(p: &Program, s: &mut State, name: usize, args: &[Value], pointer: bool)
+    -> Option<Value> {
+    if name >= p.text.len() { return None; }
+    if starts_with(&p.text[name],b"KILL:") || starts_with(&p.text[name],b"CREATE:") ||
+       starts_with(&p.text[name],b"RECREATE:") {
+        if !pointer || args.len() != 0 { return None; }
+        return Some(blank());
+    }
+    if starts_with(&p.text[name],b"COPY:") {
+        if !pointer || args.len() != 1 { return None; }
+        return Some(args[0]);
+    }
+    let result_value = primitive(&mut s,&p.text[name],&args)?;
+    Some(result_value)
+}
+
+// Expression calls and nested Sail blocks descend in the same fuel
+// measure. Generated jumps must move forward inside the current function.
+fn run(p: &Program, s: &mut State, env: &mut [Value], code: usize, block: bool,
+       depth: usize) -> Option<Value> uses alloc
+    decreases depth
+{
+    if depth == 0 { return None; }
+    if s.failure != 0 { return Some(unit()); }
+    if block {
+        let size = length(&p.t,code)?;
+        let mut pc = 0usize;
+        while pc < size
+            decreases size-pc
+        {
+            if s.steps >= 100000000 { return None; }
+            s.steps += 1;
+            let st = get(&p.t,code,pc)?;
+            pc += 1;
+            let op = get(&p.t,st,0)?;
+            let lhs = get(&p.t,st,1)?;
+            if tagged(&p,op,b"jump") {
+                let next = destination(&p,lhs,pc,size)?;
+                if next < pc || next > size { return None; }
+                pc = next;
+            } else if tagged(&p,op,b"declare") {
+                assign(&p,&mut env,lhs,blank())?;
+            } else if tagged(&p,op,b"assign") {
+                let expr = get(&p.t,st,2)?;
+                let value = run(&p,&mut s,&mut env,expr,false,depth-1)?;
+                if s.failure != 0 { return Some(unit()); }
+                assign(&p,&mut env,lhs,value)?;
+            } else {
+                let value = run(&p,&mut s,&mut env,lhs,false,depth-1)?;
+                if s.failure != 0 { return Some(unit()); }
+                if tagged(&p,op,b"return") {
+                    s.returned = true;
+                    return Some(value);
+                } else if tagged(&p,op,b"test") {
+                    if !test(value)? {
+                        let next = destination(&p,get(&p.t,st,2)?,pc,size)?;
+                        if next < pc || next > size { return None; }
+                        pc = next;
+                    }
+                } else if tagged(&p,op,b"if") || tagged(&p,op,b"match") {
+                    let branch = if tagged(&p,op,b"if") {
+                        get(&p.t,st,if test(value)? { 2 } else { 3 })?
+                    } else {
+                        arm(&p,get(&p.t,st,2)?,value)?
+                    };
+                    let v = run(&p,&mut s,&mut env,branch,true,depth-1)?;
+                    if s.returned || s.failure != 0 { return Some(v); }
+                } else if !tagged(&p,op,b"eval") { return None; }
+            }
+        }
+        return Some(unit());
+    }
+    let op = get(&p.t,code,0)?;
+    let first = get(&p.t,code,1)?;
+    if tagged(&p,op,b"var") { return variable(&p,&s,&env,first); }
+    if first >= p.text.len() { return None; }
+    if tagged(&p,op,b"string") {
+        let is_flag = find(&p.text[first],b"IMPLEMENTED",0) < p.text[first].len();
+        return Some(single(atom(if is_flag { 6 } else { 7 },first as i128)));
+    }
+    if tagged(&p,op,b"lit") { return literal(&p.text[first],0); }
+    if tagged(&p,op,b"call") {
+        let group = get(&p.t,code,2)?;
+        let argc = length(&p.t,group)?;
+        if tagged(&p,first,b"INT64_C") || tagged(&p,first,b"UINT64_C") {
+            let number = get(&p.t,group,0)?;
+            let index = get(&p.t,number,1)?;
+            if argc != 1 || !label(&p,number,b"lit") || index >= p.text.len() { return None; }
+            let ty = if tagged(&p,first,b"INT64_C") { 1usize } else { 2usize };
+            return literal(&p.text[index],ty);
+        }
+        let mut start = 0usize;
+        let mut dest = 0usize;
+        if argc > 0 {
+            let head = get(&p.t,group,0)?;
+            if label(&p,head,b"ref") {
+                start = 1;
+                dest = get(&p.t,head,1)?;
+            }
+        }
+        let mut values = [blank();5];
+        if argc < start || argc-start > 5 { return None; }
+        let count = argc-start;
+        for j in 0usize..count {
+            if j >= 5 || start > 1 { return None; }
+            let expr = get(&p.t,group,start+j)?;
+            let v = run(&p,&mut s,&mut env,expr,false,depth-1)?;
+            if s.failure != 0 { return Some(unit()); }
+            values[j] = v;
+        }
+        if first >= p.text.len() || count > 5 { return None; }
+        let value = match called(&p,&p.text[first]) {
+            Some(f) => {
+                let mut locals = frame(&p,f,&values[0..count])?;
+                let body = get(&p.t,f,2)?;
+                let result_cell = run(&p,&mut s,&mut locals,body,true,depth-1)?;
+                if s.failure != 0 { return Some(unit()); }
+                let done = s.returned;
+                s.returned = false;
+                result_value(&p,f,&locals,done,result_cell)?
+            },
+            None => {
+                let res = dispatch(&p,&mut s,first,&values[0..count],start == 1)?;
+                res
+            },
+        };
+        if start != 0 {
+            assign(&p,&mut env,dest,value)?;
+            return Some(unit());
+        }
+        return Some(value);
+    }
+    let x = run(&p,&mut s,&mut env,first,false,depth-1)?;
+    if s.failure != 0 { return Some(unit()); }
+    if tagged(&p,op,b"not") { return Some(flag(!test(x)?)); }
+    if tagged(&p,op,b"if") {
+        let arm = get(&p.t,code,if test(x)? { 2 } else { 3 })?;
+        let v = run(&p,&mut s,&mut env,arm,false,depth-1)?;
+        return Some(v);
+    }
+    let b = get(&p.t,code,2)?;
+    if tagged(&p,op,b"slice") {
+        let c = get(&p.t,code,3)?;
+        if label(&p,b,b"var") && label(&p,c,b"var") &&
+           tagged(&p,get(&p.t,b,1)?,b"RMode") && tagged(&p,get(&p.t,c,1)?,b"RMode") {
+            return Some(bits(extract(bitword(x)?,22,2)?));
+        }
+        let hi = run(&p,&mut s,&mut env,b,false,depth-1)?;
+        let lo = run(&p,&mut s,&mut env,c,false,depth-1)?;
+        return sliced(x,small(hi)?,small(lo)?);
+    }
+    let y = run(&p,&mut s,&mut env,b,false,depth-1)?;
+    if s.failure != 0 { return Some(unit()); }
+    if op >= p.text.len() { return None; }
+    binary(&p.text[op],x,y)
+}
+
+fn invoke(p: &Program, s: &mut State, name: &[u8], args: &[Value]) -> Option<Value> uses alloc {
+    s.returned = false;
+    s.failure = 0;
+    let f = function(&p,&name)?;
+    let mut locals = frame(&p,f,&args)?;
+    let code = get(&p.t,f,2)?;
+    let value = run(&p,&mut s,&mut locals,code,true,96)?;
+    if s.failure != 0 { return Some(unit()); }
+    result_value(&p,f,&locals,s.returned,value)
+}
+
+fn operation(p: &Program, body: usize, pc: usize, name: &[u8]) -> Option<usize> {
+    let st = get(&p.t,body,pc)?;
+    if !label(&p,st,b"eval") { return None; }
+    let call = get(&p.t,st,1)?;
+    if !label(&p,call,b"call") || !tagged(&p,get(&p.t,call,1)?,&name) { return None; }
+    get(&p.t,call,2)
+}
+
+// The interpreter stops at an undefined request. Inspect the emitted
+// cleanup and escape edges separately, including the copied exception.
+fn exits(p: &Program) -> Option<()> {
+    let f = function(&p,b"DecodeBitMasks")?;
+    let body = get(&p.t,f,2)?;
+    let count = length(&p.t,body)?;
+    if count == 0 { return None; }
+    let mut traps = 0usize;
+    for i in 0usize..count {
+        let args = match operation(&p,body,i,b"zError_Undefined") {
+            Some(t) => t,
+            None => { continue; },
+        };
+        if count <= 4 || i >= count-4 || traps >= 2 { return None; }
+        let cause = get(&p.t,get(&p.t,args,0)?,1)?;
+        let copied = operation(&p,body,i+1,b"COPY:zexception")?;
+        let dest = get(&p.t,copied,0)?;
+        let err = get(&p.t,copied,1)?;
+        if length(&p.t,copied)? != 2 || !label(&p,dest,b"var") || !label(&p,err,b"var") ||
+           !tagged(&p,get(&p.t,dest,1)?,b"current_exception") || get(&p.t,err,1)? != cause {
+            return None;
+        }
+        let latch = get(&p.t,body,i+2)?;
+        let value = get(&p.t,latch,2)?;
+        if !label(&p,latch,b"assign") || !tagged(&p,get(&p.t,latch,1)?,b"have_exception") ||
+           !label(&p,value,b"var") || !tagged(&p,get(&p.t,value,1)?,b"true") ||
+           !tagged(&p,get(&p.t,latch,3)?,b"false") { return None; }
+        operation(&p,body,i+3,b"COPY:sail_string")?;
+        let mut j = i+4;
+        while j < count
+            decreases count-j
+        {
+            let st = get(&p.t,body,j)?;
+            if !label(&p,st,b"eval") { break; }
+            let cleanup = get(&p.t,st,1)?;
+            let key = get(&p.t,cleanup,1)?;
+            if !label(&p,cleanup,b"call") || key >= p.text.len() ||
+               !starts_with(&p.text[key],b"KILL:") { return None; }
+            j += 1;
+        }
+        let escape = get(&p.t,body,j)?;
+        let last = get(&p.t,body,count-1)?;
+        if !label(&p,escape,b"jump") || !label(&p,last,b"jump") { return None; }
+        destination(&p,get(&p.t,escape,1)?,count-1,count-1)?;
+        destination(&p,get(&p.t,last,1)?,count,count)?;
+        traps += 1;
+    }
+    if traps != 2 { return None; }
+    Some(())
+}
+
+#[derive(Copy)]
+struct MaskCase {
+    n: u64,
+    selector: u64,
+    immediate: bool,
+    width: usize,
+    low: usize,
+    rotation: u64,
+}
+
+#[derive(Copy)]
+struct Reply {
+    failure: u8,
+    wmask: u64,
+    tmask: u64,
+}
+
+fn no_pair(status: u8) -> Reply {
+    Reply { failure:status, wmask:0, tmask:0 }
+}
+
+fn argument(p: &Program, value: u64, width: usize) -> Option<Value> {
+    let v = word(value,0,width)?;
+    if p.compiled { return Some(bits(pad(v,64)?)); }
+    Some(bits(v))
+}
+
+fn masks(p: &Program, s: &mut State, c: MaskCase) -> Option<Reply> uses alloc {
+    if c.low > 6 { return None; }
+    let mask = 63u64 ^ low_bits(c.low)?;
+    let rotation = word(c.rotation,mask,if p.compiled { 64 } else { 6 })?;
+    let values = [argument(&p,c.n,1)?,argument(&p,c.selector,6)?,bits(rotation),
+                  flag(c.immediate),number_value(c.width as i128)?];
+    let result_cell = invoke(&p,&mut s,b"DecodeBitMasks",&values)?;
+    if s.failure != 0 { return Some(no_pair(s.failure)); }
+    if !result_cell.pair { return None; }
+    let a = bitword(single(result_cell.a))?;
+    let b = bitword(single(result_cell.b))?;
+    if a.width != c.width || b.width != c.width { return None; }
+    Some(Reply { failure:0, wmask:concrete(a)?, tmask:concrete(b)? })
+}
+
+// The independent arithmetic formula operates on concrete integers.
+// It neither interprets the input syntax nor calls partial_bits.
+fn element_size(n: u64, selector: u64) -> Option<usize> {
+    if n > 1 || selector >= 64 { return None; }
+    let x = 64*n+63-selector;
+    for i in 0usize..6 {
+        if i >= 6 { return None; }
+        let level = 6-i;
+        if x >= (1u64 <<% (level as u32)) { return Some(level); }
+    }
+    Some(0)
+}
+
+fn low_bits(n: usize) -> Option<u64> {
+    if n > 64 { return None; }
+    if n == 0 { return Some(0); }
+    Some(u64::MAX >> ((64-n) as u32))
+}
+
+fn arithmetic(c: MaskCase) -> Option<Reply> {
+    let level = element_size(c.n,c.selector)?;
+    if level == 0 { return Some(no_pair(1)); }
+    if level > 6 { return None; }
+    let width = 1usize <<% (level as u32);
+    if width > c.width { return Some(no_pair(2)); }
+    if width == 0 || width > 64 || c.rotation >= width as u64 { return None; }
+    let s = c.selector % (width as u64);
+    if s >= 64 { return None; }
+    if c.immediate && s == (width-1) as u64 { return Some(no_pair(1)); }
+    let r = c.rotation;
+    let difference = (s +% (width as u64) -% r) % (width as u64);
+    if difference >= 64 || r >= 64 { return None; }
+    let raw = low_bits((s+1) as usize)?;
+    let element = low_bits(width)?;
+    if element == 0 { return None; }
+    let rotation = if r == 0 { raw } else {
+        if r >= width as u64 || width > 64 { return None; }
+        ((raw >> (r as u32)) | (raw <<% ((width as u64-r) as u32))) & element
+    };
+    let copies = low_bits(c.width)? / element;
+    let fill = low_bits((difference+1) as usize)?;
+    Some(Reply { failure:0, wmask:rotation*%copies, tmask:fill*%copies })
+}
+
+fn agrees(a: Reply, b: Reply) -> bool {
+    a.failure == b.failure && a.wmask == b.wmask && a.tmask == b.tmask
+}
+
+fn reply_json(out: &mut Writer, r: Reply) uses alloc {
+    if r.failure == 1 { put(&mut out,b"\"undefined\""); }
+    else if r.failure == 2 { put(&mut out,b"\"assertion\""); }
+    else {
+        put(&mut out,b"[");
+        number(&mut out,r.wmask);
+        put(&mut out,b", ");
+        number(&mut out,r.tmask);
+        put(&mut out,b"]");
+    }
+}
+
+fn evidence(out: &mut Writer, c: MaskCase, a: Reply, b: Reply) uses alloc {
+    put(&mut out,b"[");
+    number(&mut out,c.n);
+    put(&mut out,b", ");
+    number(&mut out,c.selector);
+    if c.immediate { put(&mut out,b", true, "); } else { put(&mut out,b", false, "); }
+    number(&mut out,c.width as u64);
+    put(&mut out,b", ");
+    number(&mut out,c.low as u64);
+    put(&mut out,b", ");
+    number(&mut out,c.rotation);
+    put(&mut out,b", ");
+    reply_json(&mut out,a);
+    put(&mut out,b", ");
+    reply_json(&mut out,b);
+    put(&mut out,b"]");
+}
+
+fn paired(left: &Program, right: &Program) -> Option<Vec<u8>> uses alloc {
+    exits(&right)?;
+    let mut source = state();
+    let mut emitted = state();
+    let mut out = writer();
+    let mut counts = [0u64;3];
+    for i in 0usize..512 {
+        if i >= 512 { return None; }
+        let n = (i/256) as u64;
+        let selector = ((i/4)%64) as u64;
+        let immediate = (i/2)%2 == 1;
+        let width = if i%2 == 0 { 32usize } else { 64usize };
+        let length = element_size(n,selector)?;
+        if length > 6 { return None; }
+        let low = if (1usize <<% (length as u32)) <= width { length } else { 0usize };
+        if low > 6 { return None; }
+        let end = 1usize <<% (low as u32);
+        for j in 0usize..end {
+            let c = MaskCase { n:n, selector:selector, immediate:immediate, width:width,
+                               low:low, rotation:j as u64 };
+            let a = masks(&left,&mut source,c)?;
+            let b = masks(&right,&mut emitted,c)?;
+            let expected = arithmetic(c)?;
+            if !agrees(a,b) || !agrees(a,expected) { return None; }
+            let slot = a.failure as usize;
+            if slot >= 3 || counts[slot] > 32768 || low > 6 { return None; }
+            let weight = 64u64 >> (low as u32);
+            if weight > 64 { return None; }
+            counts[slot] += weight;
+            evidence(&mut out,c,a,b);
+        }
+    }
+    if counts[0] != 23360 || counts[1] != 1216 || counts[2] != 8192 { return None; }
+    let stream = finish(out)?;
+    let digest = std::sha256::hex(&stream);
+    let mut report = writer();
+    put(&mut report,b"{\"cases\":{\"pair\":");
+    number(&mut report,counts[0]);
+    put(&mut report,b",\"undefined\":");
+    number(&mut report,counts[1]);
+    put(&mut report,b",\"assertion\":");
+    number(&mut report,counts[2]);
+    put(&mut report,b"},\"digest\":\"");
+    put(&mut report,&digest);
+    put(&mut report,b"\",\"source_steps\":");
+    number(&mut report,source.steps);
+    put(&mut report,b",\"c_steps\":");
+    number(&mut report,emitted.steps);
+    put(&mut report,b"}\n");
+    finish(report)
+}
+
+fn checked(p: &Program, s: &mut State, name: &[u8], args: &[Value]) -> Option<Value> uses alloc {
+    let v = invoke(&p,&mut s,&name,&args)?;
+    if s.failure != 0 { return None; }
+    Some(v)
+}
+
+fn enumeration(d: &[u8], pos: usize, key: &[u8]) -> Option<Pool> uses alloc {
+    let entries = array_offsets(&d,std::json::field(&d,pos,&key))?;
+    let mut names = pool();
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let name = string(&d,entries[i])?;
+        let slot = intern(&mut names,&name)?;
+        if slot != i { return None; }
+    }
+    Some(names)
+}
+
+fn rank(p: &Program, names: &Pool, a: Atom) -> Option<usize> {
+    if a.kind != 5 || a.n < 0 || a.n >= p.text.len() as i128 { return None; }
+    let i = a.n as usize;
+    if i >= p.text.len() { return None; }
+    let n = p.text[i].len();
+    let start = if p.compiled { 1usize } else { 0usize };
+    if start > n || (p.compiled && !starts_with(&p.text[i],b"z")) { return None; }
+    locate(&names,&p.text[i][start..n])
+}
+
+fn shifts(out: &mut Writer, p: &Program, s: &mut State, names: &Pool) -> Option<()> uses alloc {
+    put(&mut out,b"{\"shifts\":[");
+    for i in 0usize..128 {
+        let ty = argument(&p,(i/32) as u64,2)?;
+        let n = argument(&p,(i%32) as u64,5)?;
+        let inputs = [ty,n];
+        let value = checked(&p,&mut s,b"DecodeImmShift",&inputs)?;
+        let amount = small(single(value.b))?;
+        if !value.pair || amount > 32 { return None; }
+        let tag = rank(&p,&names,value.a)?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        number(&mut out,tag as u64);
+        put(&mut out,b",");
+        number(&mut out,amount as u64);
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn constraints(out: &mut Writer, p: &Program, s: &mut State, names: &Pool)
+    -> Option<()> uses alloc {
+    if locate(&names,b"Constraint_NONE")? != 0 { return None; }
+    let count = if p.compiled { 1usize } else { std::byte_pool::size(&names) };
+    put(&mut out,b",\"constraints\":[");
+    for choice in 0usize..count {
+        s.choice = choice;
+        for index in 0usize..5 {
+            let request = single(atom(8,index as i128));
+            let inputs = [request];
+            let reply = checked(&p,&mut s,b"ConstrainUnpredictable",&inputs)?;
+            if reply.pair { return None; }
+            if p.compiled {
+                if rank(&p,&names,reply.a)? != 0 { return None; }
+            } else if reply.a.kind != 9 || reply.a.n != choice as i128 { return None; }
+            if choice == 0 {
+                if index > 0 { put(&mut out,b","); }
+                number(&mut out,choice as u64);
+            }
+        }
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn fp_word(out: &mut Writer, p: &Program, s: &mut State, name: &[u8],
+           value: Value, width: usize) -> Option<()> uses alloc {
+    let args = [value,number_value(width as i128)?];
+    let x = checked(&p,&mut s,&name,&args)?;
+    let result_word = bitword(x)?;
+    if result_word.width != width { return None; }
+    number(&mut out,concrete(result_word)?);
+    Some(())
+}
+
+fn constants(out: &mut Writer, p: &Program, s: &mut State) -> Option<()> uses alloc {
+    put(&mut out,b",\"constants\":[");
+    let widths = [16usize,32,64];
+    for i in 0usize..18 {
+        let width = widths[i%3];
+        let sign = argument(&p,((i/3)%2) as u64,1)?;
+        if i > 0 { put(&mut out,b","); }
+        if i < 6 { fp_word(&mut out,&p,&mut s,b"FPPointFive",sign,width)?; }
+        else if i < 12 { fp_word(&mut out,&p,&mut s,b"FPOne",sign,width)?; }
+        else { fp_word(&mut out,&p,&mut s,b"FPTwo",sign,width)?; }
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn read_mode(p: &Program, s: &mut State, name: &[u8], reference: Value) -> Option<()> uses alloc {
+    let limit = if p.compiled { 1usize } else { 128usize };
+    for flags in 0usize..limit {
+        s.impdef = flags as u64;
+        let data = if p.compiled {
+            let inputs = [unit()];
+            let v = checked(&p,&mut s,&name,&inputs)?;
+            v
+        } else {
+            let args: [Value;0] = [];
+            let v = checked(&p,&mut s,&name,&args)?;
+            v
+        };
+        let inputs = [data];
+        let actual = checked(&p,&mut s,b"FPRoundingMode",&inputs)?;
+        if !same_value(reference,actual)? { return None; }
+    }
+    Some(())
+}
+
+fn rounding(out: &mut Writer, p: &Program, s: &mut State, names: &Pool)
+    -> Option<()> uses alloc {
+    put(&mut out,b",\"rounding\":[");
+    for i in 0usize..4 {
+        let x = argument(&p,i as u64,2)?;
+        let inputs = [x];
+        let expected = checked(&p,&mut s,b"FPDecodeRounding",&inputs)?;
+        s.fpcr = insert(word(0,u64::MAX,64)?,22,word(i as u64,0,2)?)?;
+        read_mode(&p,&mut s,b"FPCR_read",expected)?;
+        read_mode(&p,&mut s,b"FPSCR_read",expected)?;
+        if i > 0 { put(&mut out,b","); }
+        number(&mut out,rank(&p,&names,expected.a)? as u64);
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn vfp(out: &mut Writer, p: &Program, s: &mut State) -> Option<()> uses alloc {
+    put(&mut out,b",\"vfp\":[");
+    let widths = [16usize,32,64];
+    for k in 0usize..3 {
+        if k >= 3 { return None; }
+        let width = widths[k];
+        for i in 0usize..256 {
+            if i > 0 || k > 0 { put(&mut out,b","); }
+            let input = argument(&p,i as u64,8)?;
+            fp_word(&mut out,&p,&mut s,b"VFPExpandImm",input,width)?;
+        }
+    }
+    put(&mut out,b"]}");
+    Some(())
+}
+
+fn bank(p: &Program, d: &[u8], enums: usize) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    let mut s = state();
+    let shift_names = enumeration(&d,enums,b"SRType")?;
+    let request_names = enumeration(&d,enums,b"Constraint")?;
+    let modes = enumeration(&d,enums,b"FPRounding")?;
+    shifts(&mut out,&p,&mut s,&shift_names)?;
+    constraints(&mut out,&p,&mut s,&request_names)?;
+    constants(&mut out,&p,&mut s)?;
+    rounding(&mut out,&p,&mut s,&modes)?;
+    vfp(&mut out,&p,&mut s)?;
+    finish(out)
+}
+
+fn banks(left: &Program, right: &Program, d: &[u8], enums: usize) -> Option<Vec<u8>> uses alloc {
+    let a = bank(&left,&d,enums)?;
+    let b = bank(&right,&d,enums)?;
+    if !equal(&a,&b) { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    put(&mut out,&a);
+    put(&mut out,b",");
+    put(&mut out,&b);
+    put(&mut out,b"]\n");
+    finish(out)
+}
+
+// Lower the few helper-specific spellings before invoking the shared
+// Sail/C parser. Reject collisions with the synthetic operators.
+fn contains(s: &[u8], token: &[u8]) -> bool {
+    find(&s,&token,0) < s.len()
+}
+
+fn rewrite(text: &[u8], target: bool) -> Option<Vec<u8>> uses alloc {
+    let pattern = if target { copy(b"&((&@w@)->ztup1)")? }
+                  else { copy(b"r.bits[@d@ .. @d@] = @*@;")? };
+    let hits = std::byte_pattern::all(&text,&pattern)?;
+    if !target && hits.len() != 5 { return None; }
+    let mut out = writer();
+    let mut start = 0usize;
+    for n in 0usize..hits.len() {
+        if n >= hits.len() { return None; }
+        let i = hits[n].start;
+        let j = hits[n].end;
+        if start > i || i >= j || j > text.len() { return None; }
+        put(&mut out,&text[start..i]);
+        if target {
+            if hits[n].captures.len() != 1 { return None; }
+            put(&mut out,b"&secondOut");
+            put(&mut out,&hits[n].captures[0]);
+        } else {
+            if hits[n].captures.len() != 3 { return None; }
+            put(&mut out,b"r = storeBits(r, ");
+            put(&mut out,&hits[n].captures[0]);
+            put(&mut out,b", ");
+            put(&mut out,&hits[n].captures[1]);
+            put(&mut out,b", ");
+            put(&mut out,&hits[n].captures[2]);
+            put(&mut out,b");");
+        }
+        start = j;
+    }
+    if start > text.len() { return None; }
+    put(&mut out,&text[start..text.len()]);
+    finish(out)
+}
+
+fn adapt(key: &[u8], raw: &[u8], compiled: bool) -> Option<Vec<u8>> uses alloc {
+    if !compiled && equal(&key,b"DecodeBitMasks") {
+        if contains(&raw,b"raiseUndefined") || contains(&raw,b"pairResult") { return None; }
+        let body = replace_all(&raw,b"throw(Error_Undefined())",b"raiseUndefined()")?;
+        return replace_all(&body,b"return((wmask, tmask))",b"return(pairResult(wmask, tmask))");
+    }
+    if contains(&raw,b"secondOut") || contains(&raw,b"pairResult") ||
+       contains(&raw,b"storeBits") { return None; }
+    if compiled { return rewrite(&raw,true); }
+    if equal(&key,b"DecodeImmShift") {
+        let body = replace_all(&raw,b"return((shift_t, shift_n))",b"return(pairResult(shift_t, shift_n))")?;
+        return replace_all(&body,b"range(0, 32)",b"int");
+    }
+    if equal(&key,b"FPOne") || equal(&key,b"FPPointFive") {
+        return replace_all(&raw,b"return((sign @ exp) @ frac)",
+                          b"let result : bits(N) = (sign @ exp) @ frac; return(result)");
+    }
+    if equal(&key,b"FPSCR_read") {
+        return replace_all(&raw,b"__get_FPSCR(FPSCR_read__1()).bits",b"__get_FPSCR(FPSCR_read__1())");
+    }
+    if equal(&key,b"FPSCR_read__1") {
+        let body = replace_all(&raw,b"r.bits[7]",b"r.bits[7 .. 7]")?;
+        return rewrite(&body,false);
+    }
+    copy(&raw)
+}
+
+fn prepare(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&d,0)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        let key = string(&d,item(&d,row,0))?;
+        let raw = string(&d,item(&d,row,1))?;
+        let compiled = boolean(&d,item(&d,row,2))?;
+        let body = adapt(&key,&raw,compiled)?;
+        let literal = encode(&body)?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,&literal);
+    }
+    put(&mut out,b"]\n");
+    finish(out)
+}
+
+fn mutations(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let rules = array_offsets(&d,item(&d,0,2))?;
+    if rules.len() != 8 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..rules.len() {
+        if i >= rules.len() { return None; }
+        let r = rules[i];
+        let side = unsigned(&d,item(&d,r,1))?;
+        if side > 1 { return None; }
+        let name = string(&d,item(&d,r,2))?;
+        let before = string(&d,item(&d,r,3))?;
+        let after = string(&d,item(&d,r,4))?;
+        let group = item(&d,0,side as usize);
+        let original = string(&d,std::json::field(&d,group,&name))?;
+        let changed = replace_first(&original,&before,&after)?;
+        if equal(&original,&changed) { return None; }
+        let literal = encode(&changed)?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,&literal);
+    }
+    put(&mut out,b"]\n");
+    finish(out)
+}
+
+fn name_is(p: &Program, a: Atom, name: &[u8]) -> bool {
+    if a.kind != 5 || a.n < 0 || a.n >= p.text.len() as i128 { return false; }
+    tagged(&p,a.n as usize,&name)
+}
+
+// Each packet mutation is tested in isolation on a positive baseline
+// and the changed helper, including the original narrow rotation case.
+fn probe(p: &Program, id: u64) -> Option<Vec<u8>> uses alloc {
+    let mut s = state();
+    if id < 2 {
+        let ty = if id == 0 { 3u64 } else { 1u64 };
+        let args = [argument(&p,ty,2)?,argument(&p,0,5)?];
+        let value = checked(&p,&mut s,b"DecodeImmShift",&args)?;
+        let n = integer(single(value.b))?;
+        if !value.pair { return None; }
+        if id == 0 {
+            if n != 1 || !name_is(&p,value.a,b"zSRType_RRX") { return None; }
+        } else if n != 32 || !name_is(&p,value.a,b"zSRType_LSR") { return None; }
+    } else if id == 2 {
+        let args = [argument(&p,1,2)?];
+        let v = checked(&p,&mut s,b"FPDecodeRounding",&args)?;
+        if v.pair || !name_is(&p,v.a,b"zFPRounding_POSINF") { return None; }
+    } else if id == 3 {
+        let args = [single(atom(8,0))];
+        let v = checked(&p,&mut s,b"ConstrainUnpredictable",&args)?;
+        if v.pair || !name_is(&p,v.a,b"zConstraint_NONE") { return None; }
+    } else if id == 4 {
+        let args = [argument(&p,0,1)?,number_value(32)?];
+        let v = checked(&p,&mut s,b"FPOne",&args)?;
+        if numeric(v)? != 0x3f800000 { return None; }
+    } else if id == 5 {
+        let args = [argument(&p,128,8)?,number_value(32)?];
+        let v = checked(&p,&mut s,b"VFPExpandImm",&args)?;
+        if numeric(v)? >> 31 != 1 { return None; }
+    } else if id == 6 {
+        let c = MaskCase { n:0, selector:3, immediate:true, width:64, low:6, rotation:31 };
+        let v = masks(&p,&mut s,c)?;
+        if !agrees(v,arithmetic(c)?) { return None; }
+    } else if id == 7 { exits(&p)?; }
+    else { return None; }
+    copy(b"true\n")
+}
+
+fn handle() -> Option<Vec<u8>> uses alloc,fs,env {
+    let mut name = [0u8;32];
+    let n = os_arg(1,&mut name);
+    if n <= 0 { return None; }
+    let mode = copy(&name[0..n as usize])?;
+    let raw = read_argument(2,128*1024*1024)?;
+    let d = compact(&raw)?;
+    if equal(&mode,b"prepare") { return prepare(&d); }
+    if equal(&mode,b"mutations") { return mutations(&d); }
+    if equal(&mode,b"probe") {
+        let id = unsigned(&d,item(&d,0,0))?;
+        let data = std::json_value::encoded(&d,item(&d,0,1))?;
+        let p = program(&data,id <= 3 || id == 7)?;
+        return probe(&p,id);
+    }
+    let src = std::json_value::encoded(&d,item(&d,0,0))?;
+    let gen = std::json_value::encoded(&d,item(&d,0,1))?;
+    let left = program(&src,false)?;
+    let right = program(&gen,true)?;
+    if equal(&mode,b"banks") { return banks(&left,&right,&d,item(&d,0,2)); }
+    if equal(&mode,b"masks") { return paired(&left,&right); }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match handle() {
+        Some(out) => { print_bytes(&out); 0 },
+        None => { eprint_bytes(b"invalid reply programs\n"); 1 },
+    }
+}

@@ -1,0 +1,188 @@
+// A separate observation of the first SUB. Rebuild every expected callback
+// and its position between the independently counted vector/header guards.
+use std::bytes::equal;
+use std::bytes::copy;
+use std::byte_writer::writer;
+use std::byte_writer::Writer;
+use std::byte_writer::words64_le;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::little_endian::load64;
+use std::little_endian::load32;
+use std::little_endian::store64;
+use std::little_endian::store32;
+use std::sha256::hex;
+
+fn fail(reason: &[u8]) -> Option<Vec<u8>> uses io
+    ensures result == None
+{
+    eprint_bytes(&reason);
+    eprint_bytes(b"\n");
+    None
+}
+
+fn event(out: &mut Writer, tag: u64, serial: u64, size: u64, used: u64, low: u64,
+         operand: u64, indices: u64, headers: u64) uses alloc {
+    let fields = [tag,serial,size,used,low,operand,indices,headers];
+    words64_le(&mut out,&fields);
+}
+
+fn expected() -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    event(&mut out,0,61940,8,0,0,0,6747,176421);
+    let early = [179092u64,179098,179112,179113,179115];
+    for i in 0usize..5 {
+        let index = if i == 0 { 6917u64 } else { 6918u64 };
+        event(&mut out,10,0,0,0,0,61910,index,early[i]);
+    }
+    for i in 0usize..63 {
+        event(&mut out,10,76246,8,1,16777216,61910,6918,179117+2*(i as u64));
+    }
+    event(&mut out,10,76246,8,1,16777216,61910,6927,179244);
+    event(&mut out,10,76246,8,1,16777216,61910,6927,179250);
+    // The claimed storage is still unpublished. Its used count and value
+    // are zero placeholders until the following publish event.
+    event(&mut out,5,61940,8,0,0,1,6932,179253);
+    event(&mut out,6,61940,8,0,0,16,6932,179253);
+    event(&mut out,7,76253,16,0,0,8,6932,179253);
+    event(&mut out,8,76253,16,1,1,0,6932,179253);
+    event(&mut out,9,76253,16,1,1,0,6932,179253);
+    finish(out)
+}
+
+fn command(opening: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let digest = hex(&opening);
+    if !equal(&digest,b"4b6c0303b5f1e3f0e0487684b387a72c472fcf3412ec682460bc686c6cf6204a") {
+        return fail(b"different opening");
+    }
+    if opening.len() < 280 { return None; }
+    let pc = load64(&opening,16);
+    let sp = load64(&opening,272);
+    if pc != 0x100177628 || sp < 32 { return fail(b"different first instruction"); }
+    let offset = 5192usize+((pc-0x100174000) as usize);
+    if offset > opening.len() || opening.len()-offset < 4 { return None; }
+    let word = load32(&opening,offset);
+    if word != 0xd10083ff { return fail(b"different first instruction"); }
+    let mut packet = [0u8;37];
+    let a = store64(&mut packet,0,pc+4);
+    let b = store32(&mut packet,8,word);
+    let c = store64(&mut packet,29,sp-32);
+    if !a || !b || !c { return None; }
+    let effects = [12u8,0,0,1,39,38,37,36,35,34,33,32,3,2,1,0,31];
+    for i in 0usize..17 { packet[12+i] = effects[i]; }
+    copy(&packet)
+}
+
+// The decoder has checked all serials for uniqueness and cross-frame
+// identity. Locate the watched objects without relying on allocator order.
+fn address(rows: &[u8], serial: u64, root: u64, kind: u64, parent: u64) -> Option<u64> {
+    for i in 0usize..rows.len()/72 {
+        let p = i*72;
+        if p > rows.len() || rows.len()-p < 72 { return None; }
+        if load64(&rows,p+24) == serial {
+            if load64(&rows,p) != root || load64(&rows,p+8) != kind ||
+               load64(&rows,p+16) != parent { return None; }
+            return Some(load64(&rows,p+32));
+        }
+    }
+    None
+}
+
+fn has(rows: &[u8], serial: u64) -> bool {
+    for i in 0usize..rows.len()/72 {
+        let p = i*72;
+        if p > rows.len() || rows.len()-p < 72 { return false; }
+        if load64(&rows,p+24) == serial { return true; }
+    }
+    false
+}
+
+fn watched(data: &[u8]) -> Option<bool> {
+    if data.len() < 32 { return None; }
+    let n = load64(&data,8);
+    if n < 1391 || n > 32768 { return None; }
+    let split = 16+72*(n as usize);
+    if split > data.len() || data.len()-split < 32 { return None; }
+    let m = load64(&data,split+8);
+    if m != n+1 || m > 32768 || data.len()-split-32 != 72*(m as usize) { return None; }
+    let p = split+16;
+    let end = data.len()-16;
+    if p > end { return None; }
+    let a = address(&data[16..split],61940,1319,3,1320)?;
+    let b = address(&data[p..end],76253,1319,3,1320)?;
+    let _old = address(&data[16..split],61910,853,2,854)?;
+    let _new = address(&data[p..end],61910,853,2,854)?;
+    let _limb = address(&data[p..end],76246,853,3,1432)?;
+    if has(&data[p..end],61940) || has(&data[16..split],76246) || has(&data[16..split],76253) {
+        return None;
+    }
+    // All earlier serials except 61940 must survive. With unique serials
+    // and m=n+1 this also bounds the set of births to the two above.
+    for i in 0usize..(n as usize) {
+        let at = 16+i*72;
+        if at > split || split-at < 72 { return None; }
+        let serial = load64(&data,at+24);
+        if serial != 61940 && !has(&data[p..end],serial) { return None; }
+    }
+    Some(a == b)
+}
+
+fn exercise(reference: &[u8], raw: &[u8], stride: usize) -> Option<usize> uses alloc {
+    if stride == 0 || !equal(&reference,&raw) { return None; }
+    let mut changed = copy(&raw)?;
+    let mut n = 0usize;
+    for i in 0usize..raw.len() {
+        if i%stride != 0 { continue; }
+        if i >= changed.len() || n == usize::MAX { return None; }
+        changed[i] = raw[i] ^ 1;
+        if equal(&changed,&reference) { return None; }
+        changed[i] = raw[i];
+        n += 1;
+    }
+    Some(n)
+}
+
+pub fn timeline(raw: &[u8], packet: &[u8], wanted: &[u8], same: bool, mutate: bool) -> Option<Vec<u8>> {
+    let events = expected()?;
+    if raw.len() != 4864 || !equal(&events,&raw) { return fail(b"different epoch timeline"); }
+    if wanted.len() != 37 || !equal(&packet,&wanted) {
+        return fail(b"wrong instruction or architectural effect");
+    }
+    let schedule = hex(&raw);
+    let effect = hex(&packet);
+    let mut out = writer();
+    put(&mut out,b",\"epoch_sha256\":\"");
+    put(&mut out,&schedule);
+    put(&mut out,b"\",\"events\":76,\"instruction_sha256\":\"");
+    put(&mut out,&effect);
+    put(&mut out,b"\"");
+    if same { put(&mut out,b",\"same_address\":true"); }
+    else { put(&mut out,b",\"same_address\":false"); }
+    if mutate {
+        let fields = exercise(&events,&raw,8)?;
+        let bytes = exercise(&wanted,&packet,1)?;
+        if fields != 608 || bytes != 37 { return fail(b"accepted changed epoch or packet"); }
+        put(&mut out,b",\"rejected\":");
+        number(&mut out,(fields+bytes) as u64);
+    }
+    finish(out)
+}
+
+pub fn inspect(report: &[u8], data: &[u8], counts: &[u8], opening: &[u8],
+               packet: &[u8], raw: &[u8], mutate: bool) -> Option<Vec<u8>> {
+    if report.len() == 0 || report[report.len()-1] != 125 { return None; }
+    let totals = [2u64,2,74764,98,1117,73647,73647,6964,179285,0,1,1];
+    if counts.len() != 96 { return fail(b"different guard or allocation totals"); }
+    for i in 0usize..12 {
+        if load64(&counts,i*8) != totals[i] { return fail(b"different guard or allocation totals"); }
+    }
+    let same = match watched(&data) { Some(flag) => flag, None => { return fail(b"wrong watched lifetimes"); }, };
+    let operation = command(&opening)?;
+    let suffix = timeline(&raw,&packet,&operation,same,mutate)?;
+    let mut out = writer();
+    put(&mut out,&report[0..report.len()-1]);
+    put(&mut out,&suffix);
+    put(&mut out,b"}");
+    finish(out)
+}

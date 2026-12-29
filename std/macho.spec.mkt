@@ -1,0 +1,50 @@
+use std::byte_fields::Span;
+
+/// Offsets in a thin little-endian Mach-O file with a 64-bit symbol
+/// table. Sections appear in load-command order. A symbol's nonzero
+/// n_sect value is a one-based index into sections.
+pub struct Table {
+    pub sections: Vec<usize>,
+    pub start: usize,
+    pub symbols: usize,
+    pub strings: usize,
+    pub stop: usize,
+    pub indirect: usize,
+    pub indirect_count: usize,
+}
+
+/// Bound the load commands, section headers and symbol/string tables.
+/// Require a single LC_SYMTAB and at most one LC_DYSYMTAB. Unknown
+/// commands are skipped by size. The caller checks subtypes, section
+/// contents, relocation ranges and other format-specific constraints.
+pub fn table(data: &[u8], cpu: u32, kind: u32) -> Option<Table> uses alloc
+    ensures match result {
+        Some(t) => data.len() >= 32 && t.start + t.symbols*16 <= data.len()
+            && t.strings <= t.stop && t.stop <= data.len()
+            && t.indirect + t.indirect_count*4 <= data.len(),
+        None => true,
+    };
+
+example table(b"",0,0) admits None;
+example table(b"\xcf\xfa\xed\xfe\x0c\0\0\x01\0\0\0\0\x01\0\0\0\x01\0\0\0\x18\0\0\0\0\0\0\0\0\0\0\0\x02\0\0\0\x18\0\0\0\x38\0\0\0\0\0\0\0\x38\0\0\0\0\0\0\0",0x100000c,1)
+    admits Some(Table { sections:[], start:56, symbols:0, strings:56, stop:56, indirect:0, indirect_count:0 });
+example table(b"bad",0,0) forbids Some(Table { sections:[], start:0, symbols:0,
+    strings:0, stop:0, indirect:0, indirect_count:0 });
+
+/// Read the string-table index at the start of a 16-byte nlist_64.
+/// Return the bytes before the terminating NUL, possibly empty. The
+/// next offset is just past the NUL. The caller chooses the encoding.
+pub fn symbol_name(data: &[u8], at: usize, strings: usize, stop: usize) -> Option<Span>
+    ensures match result {
+        Some(s) => at + 16 <= data.len() && strings <= s.start &&
+            s.start <= s.end && s.next == s.end+1 && s.next <= stop && stop <= data.len(),
+        None => true,
+    };
+
+example symbol_name(b"\x01\0\0\0abcdefghijkl\0_root\0",0,16,23)
+    == Some(Span { start:17, end:22, next:23 });
+example symbol_name(b"\0\0\0\0abcdefghijkl\0",0,16,17)
+    == Some(Span { start:16, end:16, next:17 });
+example symbol_name(b"\x01\0\0\0abcdefghijkl\0_root\0",0,16,22) == None;
+example symbol_name(b"\x02\0\0\0abcdefghijkl\0a",0,16,18) == None;
+example symbol_name(b"",usize::MAX,0,0) != Some(Span { start:0, end:0, next:1 });

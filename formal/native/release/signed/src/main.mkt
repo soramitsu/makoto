@@ -138,6 +138,9 @@ const PUT_SPAN: usize = 12;
 const TEXT_WRITE: usize = 13;
 const SPAN_WRAPPER: usize = 14;
 const TEXT_ASSIGN: usize = 15;
+const DEFAULT_READER: usize = 16;
+const BOUNDED_READER: usize = 17;
+const OPEN_READER: usize = 18;
 struct Scope {
     mode: usize,
     writer: usize,
@@ -196,7 +199,15 @@ fn integer(out: &mut Buffer, d: &[u8], pos: usize) -> Option<bool>
 fn local(out: &mut Buffer, m: usize, n: usize) -> Option<bool>
     uses alloc
 {
-    if m == TEXT_ASSIGN {
+    if m >= DEFAULT_READER {
+        if n == 0 { put(&mut out,b"x"); }
+        else if m == OPEN_READER && n == 1 { put(&mut out,b"u"); }
+        else if m == OPEN_READER && n == 2 { put(&mut out,b"y"); }
+        else if m == OPEN_READER && n == 3 { put(&mut out,b"a"); }
+        else if m != OPEN_READER && n == 1 { put(&mut out,b"y"); }
+        else if m == BOUNDED_READER && n == 2 { put(&mut out,b"m"); }
+        else { return None; }
+    } else if m == TEXT_ASSIGN {
         if n == 0 { put(&mut out, b"after"); }
         else if n == 1 { put(&mut out, b"input"); }
         else { return None; }
@@ -363,6 +374,21 @@ fn function_name(out: &mut Buffer, d: &[u8], m: usize, id: usize) -> Option<bool
     uses alloc
 {
     let name = field(&d, item(&d, field(&d, 0, b"spec_fns"), id), b"name");
+    if m >= DEFAULT_READER {
+        let predicate = field(&d,name,b"name");
+        if !is_value(&d,field(&d,name,b"module"),b"\"frame\"") { return None; }
+        let allowed = if m == OPEN_READER {
+            is_value(&d,predicate,b"\"valid\"") || is_value(&d,predicate,b"\"offset\"")
+        } else {
+            is_value(&d,predicate,b"\"word\"") || is_value(&d,predicate,b"\"metadata\"") ||
+            is_value(&d,predicate,b"\"bounded_metadata\"")
+        };
+        if !allowed && !is_value(&d,predicate,b"\"declared\"") { return None; }
+        put(&mut out,b"(sf_");
+        identifier(&mut out,&d,predicate)?;
+        put(&mut out,b" ");
+        return Some(true);
+    }
     if m == TEXT_ASSIGN {
         if !is_value(&d, name, b"{\"module\":\"simdutf8\",\"name\":\"accepts\"}") {
             return None;
@@ -392,6 +418,9 @@ fn infix(out: &mut Buffer, d: &[u8], m: usize, at: usize, decide: bool) -> Optio
     uses alloc
 {
     let tag = m == TAG_READ || m == TAG_WRITE;
+    if m >= DEFAULT_READER && !(is_value(&d,at,b"\"Eq\"") || is_value(&d,at,b"\"And\"") ||
+        is_value(&d,at,b"\"Add\"") || is_value(&d,at,b"\"Sub\"") ||
+        is_value(&d,at,b"\"Le\"") || is_value(&d,at,b"\"Ge\"")) { return None; }
     if m == TEXT_ASSIGN && !(is_value(&d, at, b"\"And\"") || is_value(&d, at, b"\"Or\"")
         || is_value(&d, at, b"\"Eq\"") || is_value(&d, at, b"\"Le\"")
         || is_value(&d, at, b"\"Lt\"") || is_value(&d, at, b"\"Implies\"")) {
@@ -411,7 +440,7 @@ fn infix(out: &mut Buffer, d: &[u8], m: usize, at: usize, decide: bool) -> Optio
         put(&mut out, b" \xE2\x89\xA0 ");
     } else if (m == SEAL || m == TEXT_ASSIGN) && is_value(&d, at, b"\"Implies\"") {
         put(&mut out, b" \xE2\x86\x92 ");
-    } else if (m == START || tag) && is_value(&d, at, b"\"Ge\"") {
+    } else if (m == START || tag || m >= DEFAULT_READER) && is_value(&d, at, b"\"Ge\"") {
         put(&mut out, b" \xE2\x89\xA5 ");
     } else if m != START && is_value(&d, at, b"\"Le\"") {
         put(&mut out, b" \xE2\x89\xA4 ");
@@ -518,6 +547,10 @@ fn term(out: &mut Buffer, d: &[u8], s: &Scope, node: usize, fuel: usize) -> Opti
     if k >= d.len() {
         return None;
     }
+    if m >= DEFAULT_READER && is_value(&d,k,b"\"Result\"") {
+        put(&mut out,b"r");
+        return Some(true);
+    }
     if m == TEXT_ASSIGN && is_value(&d, k, b"\"Result\"") {
         put(&mut out, b"(ok = true)");
         return Some(true);
@@ -534,6 +567,9 @@ fn term(out: &mut Buffer, d: &[u8], s: &Scope, node: usize, fuel: usize) -> Opti
         return None;
     }
     let op = k + 1;
+    if m >= DEFAULT_READER && (is_value(&d,op,b"\"Old\"") || is_value(&d,op,b"\"Variant\"") ||
+        is_value(&d,op,b"\"SeqSubrange\"") || is_value(&d,op,b"\"Machine\"") ||
+        is_value(&d,op,b"\"If\"")) { return None; }
     let args = sole(&d, k, b"Local");
     if args < d.len() {
         return local(&mut out, m, index(&d, args)?);
@@ -581,15 +617,15 @@ fn term(out: &mut Buffer, d: &[u8], s: &Scope, node: usize, fuel: usize) -> Opti
         put(&mut out, b"before");
         return Some(true);
     }
-    if m == TEXT_ASSIGN && is_value(&d, op, b"\"Field\"") {
+    if m >= TEXT_ASSIGN && is_value(&d, op, b"\"Field\"") {
         let args = sole(&d, k, b"Field");
         if length(&d, args)? != 2 { return None; }
         let base = item(&d, args, 0);
         let id = index(&d, sole(&d, field(&d, base, b"ty"), b"Struct"))?;
         let ty = field(&d, item(&d, field(&d, 0, b"types"), id), b"Struct");
-        if !is_value(&d, field(&d, ty, b"name"), b"{\"module\":\"text\",\"name\":\"Text\"}") {
-            return None;
-        }
+        if m == TEXT_ASSIGN {
+            if !is_value(&d, field(&d, ty, b"name"), b"{\"module\":\"text\",\"name\":\"Text\"}") { return None; }
+        } else if !same(&d,s.result_ty,field(&d,base,b"ty")) { return None; }
         let i = index(&d, item(&d, args, 1))?;
         let name = field(&d, item(&d, field(&d, ty, b"fields"), i), b"name");
         put(&mut out, b"(");
@@ -612,7 +648,8 @@ fn term(out: &mut Buffer, d: &[u8], s: &Scope, node: usize, fuel: usize) -> Opti
         return term(&mut out, &d, &s, sole(&d, k, b"View"), next);
     }
     if m != SEAL && m != TEXT_ASSIGN && is_value(&d, op, b"\"Not\"") {
-        put(&mut out, b"(\xC2\xAC ");
+        if m >= DEFAULT_READER { put(&mut out,b"(¬"); }
+        else { put(&mut out, b"(\xC2\xAC "); }
         term(&mut out, &d, &s, sole(&d, k, b"Not"), next)?;
     } else if m != START && is_value(&d, op, b"\"SeqLen\"") {
         put(&mut out, b"(Makoto.Seq.len ");
@@ -1013,11 +1050,71 @@ fn changed_assignment(out: &mut Buffer, d: &[u8], f: usize) -> Option<bool> uses
     assignment(&mut out, &edited.data, f)
 }
 
+// Keep the option binder and its record tied to the signed Match.
+// The selected declaration is also checked against the linked function ID.
+fn reader_post(out: &mut Buffer, d: &[u8], m: usize, expected: usize) -> Option<bool> uses alloc {
+    let f = if m == OPEN_READER { lookup(&d,b"\"frame\"",b"\"open_frame\"",expected)? }
+            else if m == BOUNDED_READER { lookup(&d,b"\"frame\"",b"\"inspect_header_bounded\"",expected)? }
+            else { lookup(&d,b"\"frame\"",b"\"inspect_header\"",expected)? };
+    let clauses = field(&d,f,b"ensures");
+    if length(&d,clauses)? != 1 { return None; }
+    let clause = item(&d,clauses,0);
+    if !is_value(&d,field(&d,clause,b"origin"),b"\"SpecFile\"") { return None; }
+    let args = sole(&d,field(&d,field(&d,clause,b"prop"),b"kind"),b"Match");
+    let arms = item(&d,args,1);
+    if length(&d,args)? != 2 || length(&d,arms)? != 2 ||
+       !is_value(&d,field(&d,item(&d,args,0),b"kind"),b"\"Result\"") { return None; }
+    let yes = item(&d,arms,0);
+    let no = item(&d,arms,1);
+    let binder = sole(&d,field(&d,yes,b"pattern"),b"Some");
+    if !is_value(&d,field(&d,no,b"pattern"),b"\"None\"") { return None; }
+    let id = num(&d,field(&d,binder,b"id"))?;
+    let result_ty = field(&d,binder,b"ty");
+    let index = index(&d,sole(&d,result_ty,b"Struct"))?;
+    let entry = field(&d,item(&d,field(&d,0,b"types"),index),b"Struct");
+    let name = field(&d,entry,b"name");
+    if m == OPEN_READER {
+        if !is_value(&d,name,b"{\"module\":\"frame\",\"name\":\"Frame\"}") { return None; }
+        put(&mut out,b"def openPost (x y : List Int) (u a : Int) (r : Option T_Frame)");
+    } else {
+        if !is_value(&d,name,b"{\"module\":\"frame\",\"name\":\"Header\"}") { return None; }
+        if m == BOUNDED_READER {
+            put(&mut out,b"def boundedPost (x y : List Int) (m : Int) (r : Option T_Header)");
+        } else {
+            put(&mut out,b"def defaultPost (x y : List Int) (r : Option T_Header)");
+        }
+    }
+    let scope = Scope { mode:m, writer:f, result_ty:result_ty };
+    put(&mut out,b" : Prop :=\n  match r with\n  | some b");
+    number(&mut out,id);
+    put(&mut out,b" => ");
+    term(&mut out,&d,&scope,field(&d,yes,b"body"),128)?;
+    put(&mut out,b"\n  | none => ");
+    term(&mut out,&d,&scope,field(&d,no,b"body"),128)?;
+    put(&mut out,b"\n");
+    Some(true)
+}
+
 fn generate(out: &mut Buffer, d: &[u8], mode: &[u8]) -> Option<bool>
     uses alloc, env
 {
     let mut arg = [0u8; 32];
     let count = os_arg(3, &mut arg);
+    if equal(&mode,b"header-readers") {
+        if count != -2 { return None; }
+        put(&mut out,b"import HeaderSource\nnamespace Norito.Release.HeaderContract\nopen MakotoPkg.m_frame\n");
+        reader_post(&mut out,&d,DEFAULT_READER,usize::MAX)?;
+        put(&mut out,b"\n");
+        reader_post(&mut out,&d,BOUNDED_READER,usize::MAX)?;
+        put(&mut out,b"\nend Norito.Release.HeaderContract\n");
+        return Some(true);
+    }
+    if equal(&mode,b"open-reader") {
+        if count <= 0 { return None; }
+        let id = parse_u64(&arg[0..count as usize])?;
+        if id >= 65536 { return None; }
+        return reader_post(&mut out,&d,OPEN_READER,id as usize);
+    }
     if equal(&mode, b"start") || equal(&mode, b"seal")
         || equal(&mode, b"assign") || equal(&mode, b"assign-control") {
         let fid = if count == -2 {

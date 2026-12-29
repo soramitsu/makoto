@@ -389,6 +389,7 @@ def imports(module):
     current = {"integrated_retail": "integrated_runner",
                "integrated_trials": "integrated_build",
                "integrated_policy_trials": "integrated_build",
+               "concrete_scalar_trials": "concrete_scalar",
                "semantics_abi": "semantics_ir",
                "closure_storage": "closure_execution",
                "concrete_ram": "concrete_replay"}
@@ -402,6 +403,12 @@ def imports(module):
         todo += re.findall(r"^\s*(?:import|from) (\w+)",seen[k],re.M)
     if module=="integrated_policy_trials":
         seen["joint_trials/Trap.c.in"] = (HERE/"joint_trials/Trap.c.in").read_text()
+    if module=="integrated_memory":
+        seen["mops_observer/driver.c.in"] = (HERE/"mops_observer/driver.c.in").read_text()
+    if module=="semantics_choices":
+        seen["mops_observer/choices.c.in"] = (HERE/"mops_observer/choices.c.in").read_text()
+    if module=="concrete_scalar_trials":
+        seen["scalar_samples/driver.c.in"] = (HERE/"scalar_samples/driver.c.in").read_text()
     return seen
 
 

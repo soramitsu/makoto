@@ -302,7 +302,7 @@ fn result_fields(t: &mut State) -> Option<()> uses alloc {
     Some(())
 }
 
-fn step(t: &mut State, w: u32, pc: u64, address: u64, memmove: u64) -> Option<u64> uses alloc {
+fn step(t: &mut State, w: u32, pc: u64, address: u64, memmove: u64) -> Option<u64> uses alloc,io {
     if pc >= 16384 { return None; }
     let d = (w&31) as usize;
     let n = ((w>>5)&31) as usize;
@@ -382,7 +382,10 @@ fn step(t: &mut State, w: u32, pc: u64, address: u64, memmove: u64) -> Option<u6
         next = relative(pc,(w&0x3ffffff) as u64,26,2)?;
     } else if w>>26 == 37 {
         let target = relative(address,(w&0x3ffffff) as u64,26,2)?;
-        if target != memmove { return None; }
+        if target != memmove {
+            eprint_bytes(b"invalid field move: expected a call to memmove\n");
+            return None;
+        }
         move_field(&mut t)?;
     } else { return None; }
     register_invariants(&t)?;
@@ -403,7 +406,7 @@ fn fetch(code: &[u8], seen: &mut [u8], pc: u64) -> Option<u32> {
     Some(load32(&code,i))
 }
 
-fn replay(t: &mut State, code: &[u8], start: u64, memmove: u64, seen: &mut [u8]) -> Option<u64> uses alloc {
+fn replay(t: &mut State, code: &[u8], start: u64, memmove: u64, seen: &mut [u8]) -> Option<u64> uses alloc,io {
     if start > u64::MAX-16384 || start%4 != 0 { return None; }
     let enter = [0xa9bb67fau32,0xa9015ff8,0xa90257f6,0xa9034ff4,0xa9047bfd,0x910103fd];
     let leave = [0xa9447bfdu32,0xa9434ff4,0xa94257f6,0xa9415ff8,0xa8c567fa,0xd65f03c0];
@@ -486,7 +489,7 @@ fn move_target(meta: &[u8]) -> Option<u64> uses alloc {
     Some(target)
 }
 
-fn observe(cases: &[u8], code: &[u8], start: u64, memmove: u64) -> Option<Vec<u8>> uses alloc {
+fn observe(cases: &[u8], code: &[u8], start: u64, memmove: u64) -> Option<Vec<u8>> uses alloc,io {
     let rows = array_offsets(&cases,0)?;
     if rows.len() != 48 || code.len() == 0 || code.len() > 16384 || code.len()%4 != 0 { return None; }
     let mut seen = [0u8;4096];
@@ -838,7 +841,7 @@ fn single(d: &[u8], mode: &[u8]) -> Option<Vec<u8>> uses alloc,env,fs {
     finish(out)
 }
 
-fn linked(d: &[u8], encoder: bool) -> Option<Vec<u8>> uses fs,env,alloc {
+fn linked(d: &[u8], encoder: bool) -> Option<Vec<u8>> uses fs,env,alloc,io {
     let raw = read_argument(3,1048576)?;
     let imports = checked(&raw)?;
     let catalog = read_argument(4,1048576)?;
@@ -944,7 +947,7 @@ fn result_part(d: &[u8], mode: &[u8]) -> Option<Vec<u8>> uses alloc,env,fs {
     finish(out)
 }
 
-fn run() -> Option<Vec<u8>> uses env,fs,alloc {
+fn run() -> Option<Vec<u8>> uses env,fs,alloc,io {
     let mut extra = [0u8;1];
     let mode = std::file_args::path_argument(1)?;
     if std::bytes::equal(&mode,b"widths") {

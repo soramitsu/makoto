@@ -54,6 +54,49 @@ do
     cat prefix body table >changed
     reject layout body changed
 done
+# Verify identity and byte selection separately from the renderer.
+reject_mode() {
+    rc=0
+    "$bin" "$@" > bad 2> errors || rc=$?
+    test "$rc" = 1
+    test ! -s bad
+    grep -q 'invalid linked CRC range' errors
+}
+printf '__TEXT\000012345678' > segment
+cat segment code table > linked
+echo '{"segments":[[0,0,264,16,264,5,5]]}' > index
+echo '[[0,0,16,136]]' > ranges
+echo '{"fns":[{"name":{"name":"extend_crc_range","module":"frame"},"id":5}]}' > program
+echo 0 > fid
+"$bin" --select index ranges program fid linked > selection
+echo '[0,0,16,264]' > expected
+echo '{"id": 5, "name": {"module": "frame", "name": "extend_crc_range"}}' >> expected
+cat code >> expected
+cmp expected selection
+for change in '.[0][2]=17' '.[0][3]=132' '.+=.' '.[0][0]=1'; do
+    jq "$change" ranges > changed
+    reject_mode --select index changed program fid linked
+done
+reject_mode --select index ranges program fid image
+jq '.[1]' packet > report
+"$bin" --certify layout code image core source report > record
+sed '1d' record > receipt
+jq -S . report > canonical
+cmp canonical receipt
+for change in '.table+=8' '.start=4' '.function_sha256="x"' '.image_sha256="x"' \
+              '.core_routine_sha256="x"' '.table_sha256="x"' '.source_sha256="x"'; do
+    jq "$change" report > changed
+    reject_mode --certify layout code image core source changed
+done
+"$bin" --inputs program source receipt report > facts
+jq -e '.expected==.report' facts >/dev/null
+echo '{}' > identity
+"$bin" --complete identity source program table prefix code image > bridge
+jq -e --arg crc "$(shasum -a 256 code | cut -d' ' -f1)" \
+    '.replayed_modules.StreamingRange==$crc and (.replayed_modules|length)==4' bridge >/dev/null
+echo '{"replayed_modules":{}}' > stale
+reject_mode --complete stale source program table prefix code image
+echo 'Checked linked routine selection, receipt hashes and source bridge metadata with 13 refusals.'
 printf 'junk' >>code
 reject layout code image
 echo 'Checked the linked table offset, five digests and 11 refusals.'

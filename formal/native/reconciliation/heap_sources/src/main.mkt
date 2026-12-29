@@ -1,0 +1,282 @@
+mod registers;
+// Restrict instrumentation to the lvalues admitted by the pinned Sail
+// generator. A line with both a guarded and an unknown access must fail.
+use std::byte_fields::identifier;
+use std::byte_fields::identifier_before;
+use std::byte_fields::trim_ascii;
+use std::byte_pattern::full_match;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::ends_with;
+use std::bytes::starts_with;
+use std::bytes::occurrences;
+use std::file_args::read_argument;
+use std::file_args::path_argument;
+use std::source_text::replace_exact;
+use std::template::render_two;
+use std::sha256::hex;
+
+fn fail(reason: &[u8]) -> Option<Vec<u8>> uses io
+    ensures result == None
+{
+    eprint_bytes(&reason);
+    eprint_bytes(b"\n");
+    None
+}
+
+fn pointer(line: &[u8]) -> bool uses alloc {
+    let part = trim_ascii(&line);
+    let view = match copy(&line[part.start..part.end]) { Some(data) => data, None => { return false; }, };
+    if equal(&view,b"rop->data = NULL;") || equal(&view,b"if (rop->data == op.data) {") ||
+       equal(&view,b"if (rop->data != NULL) sail_free(rop->data);") { return true; }
+    match full_match(&view,b"rop->data = sail_new_array(@w@, len);") { Some(_) => { return true; }, None => {}, }
+    match full_match(&view,b"rop->data = sail_new_array(@w@, rop->len);") { Some(_) => { return true; }, None => {}, }
+    match full_match(&view,b"rop->data = sail_new_array(struct @w@, len);") { Some(_) => { return true; }, None => {}, }
+    match full_match(&view,b"rop->data = sail_new_array(struct @w@, rop->len);") { Some(_) => { return true; }, None => {}, }
+    false
+}
+
+// Stop at the beginning of one of the generator's pure scalar receivers.
+fn receiver(prefix: &[u8]) -> Option<usize> {
+    let n = prefix.len();
+    if n == 0 { return None; }
+    if prefix[n-1] == 46 {
+        let name = identifier_before(&prefix,n-1)?;
+        let a = name.start;
+        if a > 0 && a <= n && prefix[a-1] == 46 {
+            match identifier_before(&prefix,a-1) {
+                Some(parent) => { return Some(parent.start); },
+                None => {},
+            }
+        }
+        return Some(a);
+    }
+    if n >= 5 && ends_with(&prefix,b"rop->") { return Some(n-5); }
+    if n < 4 || !ends_with(&prefix,b")->") { return None; }
+    let nested = ends_with(&prefix,b"))->");
+    let end = if nested { n-4 } else { n-3 };
+    let field = identifier_before(&prefix,end)?;
+    let a = field.start;
+    if a > n { return None; }
+    if !nested && a >= 2 && ends_with(&prefix[0..a],b"(&") { return Some(a-2); }
+    if !nested || a < 4 || !ends_with(&prefix[0..a],b")->") { return None; }
+    let inner = identifier_before(&prefix,a-3)?;
+    if inner.start < 5 || inner.start > n || !ends_with(&prefix[0..inner.start],b"(&((&") {
+        return None;
+    }
+    Some(inner.start-5)
+}
+
+struct Access {
+    start: usize,
+    end: usize,
+    value: Vec<u8>,
+}
+
+fn guard(base: &[u8], index: &[u8]) -> Option<Vec<u8>> uses alloc {
+    render_two(b"@0@data[sail_heap_index(@0@data,@0@len,sizeof(*@0@data),@1@)]",&base,&index)
+}
+
+fn access(line: &[u8], at: usize) -> Option<Access> uses alloc {
+    if at >= line.len() || line.len()-at <= 4 { return None; }
+    if at >= 6 && ends_with(&line[0..at],b"(rop->") {
+        if line.len()-at >= 8 && starts_with(&line[at..line.len()],b"data)[i]") {
+            return Some(Access { start:at-6, end:at+8, value:guard(b"rop->",b"i")? });
+        }
+        if line.len()-at >= 9 && starts_with(&line[at..line.len()],b"data) + ") {
+            let c = line[at+8];
+            if c != 105 && c != 109 && c != 110 { return None; }
+            let indexed = guard(b"rop->",&line[at+8..at+9])?;
+            let value = std::template::render_one(b"(&@0@)",&indexed)?;
+            return Some(Access { start:at-6, end:at+9, value:value });
+        }
+    }
+    if line[at+4] != 91 { return None; }
+    let name = identifier(&line,at+5)?;
+    if name.start != at+5 || name.end >= line.len() || line[name.end] != 93 { return None; }
+    let start = receiver(&line[0..at])?;
+    if start >= at { return None; }
+    let value = guard(&line[start..at],&line[name.start..name.end])?;
+    Some(Access { start:start, end:name.end+1, value:value })
+}
+
+// Return the position of the next complete .data or ->data member.
+fn member(text: &[u8], offset: usize) -> usize {
+    let mut at = offset;
+    while at < text.len()
+        decreases text.len()-at
+    {
+        let j = find(&text,b"data",at);
+        if j < at || j >= text.len() || text.len()-j < 4 { return text.len(); }
+        at = j+4;
+        if j == 0 || (text[j-1] != 46 && !ends_with(&text[0..j],b"->")) { continue; }
+        if at < text.len() {
+            match identifier_before(&text[at..at+1],1) { Some(_) => { continue; }, None => {}, }
+        }
+        return j;
+    }
+    text.len()
+}
+
+fn vector(line: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let mut cursor = 0usize;
+    let mut at = 0usize;
+    let mut seen = 0usize;
+    let mut covered = 0usize;
+    let mut out = writer();
+    while at < line.len()
+        decreases line.len()-at
+    {
+        let p = member(&line,at);
+        if p >= line.len() { break; }
+        if p < at || line.len()-p < 4 || seen >= line.len() { return None; }
+        at = p+4;
+        seen += 1;
+        match access(&line,p) {
+            None => {},
+            Some(a) => {
+                if cursor > a.start || a.start >= a.end || a.end > line.len() || covered >= line.len() {
+                    return fail(b"uncovered vector index");
+                }
+                put(&mut out,&line[cursor..a.start]);
+                put(&mut out,&a.value);
+                cursor = a.end;
+                covered += 1;
+            },
+        }
+    }
+    if covered == 0 {
+        if !pointer(&line) { return fail(b"unsupported vector pointer use"); }
+        return copy(&line);
+    }
+    if cursor > line.len() { return None; }
+    put(&mut out,&line[cursor..line.len()]);
+    let data = finish(out)?;
+    if covered != seen || occurrences(&data,b"data[") != covered ||
+       occurrences(&data,b"sail_heap_index(") != covered { return fail(b"uncovered vector index"); }
+    Some(data)
+}
+
+fn model(code: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let mut out = writer();
+    put(&mut out,b"#include \"sail_heap.h\"\n");
+    let mut at = 0usize;
+    while at < code.len()
+        decreases code.len()-at
+    {
+        let p = member(&code,at);
+        if p >= code.len() { break; }
+        if p < at { return None; }
+        let mut start = p;
+        while start > at && start <= code.len() && code[start-1] != 10
+            decreases start
+        {
+            start -= 1;
+        }
+        let end = find(&code,b"\n",p);
+        if start < at || start >= end || end >= code.len() { return None; }
+        put(&mut out,&code[at..start]);
+        let guarded = vector(&code[start..end])?;
+        put(&mut out,&guarded);
+        at = end;
+    }
+    if at > code.len() { return None; }
+    put(&mut out,&code[at..code.len()]);
+    let bytes = finish(out)?;
+    let hash = hex(&bytes);
+    if occurrences(&bytes,b"sail_heap_index(") != 516 ||
+       !equal(&hash,b"50171b3fd31ba6d84a9bb4f87236be86e206cb972a4260351738a38798da7ead") {
+        return fail(b"unexpected model guards");
+    }
+    Some(bytes)
+}
+
+fn borrowed(code: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if find(&code,b"mpz_t addr_bv;",0) == code.len() { return copy(&code); }
+    let saved = replace_exact(&code,b"mpz_set_ui(addr_bv, addr.bits);",
+        b"mpz_set_ui(addr_bv, addr.bits);\n    sail_heap_stack(&addr_bv);",2)?;
+    replace_exact(&saved,b"mpz_clear(addr_bv);",b"mpz_clear(addr_bv);\n    sail_heap_stack(NULL);",2)
+}
+
+fn runtime(code: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let text = match borrowed(&code) {
+        Some(data) => data, None => { return fail(b"unknown borrowed headers"); },
+    };
+    let mut out = writer();
+    put(&mut out,b"#include \"sail_heap.h\"\n");
+    let mut start = 0usize;
+    let mut at = 0usize;
+    while at < text.len()
+        decreases text.len()-at
+    {
+        let p = find(&text,b"*",at);
+        if p >= text.len() { break; }
+        if p < at { return None; }
+        at = p+1;
+        let name = match identifier(&text,at) { Some(s) => s, None => { break; }, };
+        if name.start != at { continue; }
+        let j = name.end;
+        let digits = if starts_with(&text[j..text.len()],b".bits") { 5usize }
+                     else if starts_with(&text[j..text.len()],b"->bits") { 6usize }
+                     else { continue; };
+        if digits > text.len()-j { return None; }
+        let end = j+digits;
+        if end < text.len() {
+            match identifier_before(&text[end..end+1],1) { Some(_) => { continue; }, None => {}, }
+        }
+        if start > p || end < at || end > text.len() { return None; }
+        put(&mut out,&text[start..p]);
+        put(&mut out,b"*((mpz_t *)sail_heap_bits(");
+        put(&mut out,&text[at..end]);
+        if ends_with(&text[0..p],b"mpz_init(") || ends_with(&text[0..p],b"mpz_init_set_ui(") {
+            put(&mut out,b", 1))");
+        } else { put(&mut out,b", 0))"); }
+        start = end;
+    }
+    if start > text.len() { return None; }
+    put(&mut out,&text[start..text.len()]);
+    finish(out)
+}
+
+fn run() -> Option<Vec<u8>> uses io,fs,env,alloc {
+    let mode = path_argument(1)?;
+    let source = read_argument(2,167772160)?;
+    if equal(&mode,b"header") || equal(&mode,b"model") {
+        let digest = hex(&source);
+        if !equal(&digest,b"d65d3d2747bfc627b2b20051b6383aa250cdf836fc1eda3b45113348c001fefa") {
+            return fail(b"different generated model");
+        }
+        if equal(&mode,b"model") { return model(&source); }
+        let roots = registers::header(&source)?;
+        let hash = hex(&roots);
+        if !equal(&hash,b"58a48af2434dac846ba8d8f8381ed663b375182fa22b4a69b266ef9243308173") {
+            return fail(b"different register declarations");
+        }
+        return Some(roots);
+    }
+    if equal(&mode,b"arithmetic") || equal(&mode,b"system") {
+        let arithmetic = equal(&mode,b"arithmetic");
+        let data = runtime(&source)?;
+        if occurrences(&data,b"sail_heap_bits(") != (if arithmetic { 160usize } else { 8usize }) {
+            return fail(b"different long bit accesses");
+        }
+        if arithmetic {
+            let hash = hex(&data);
+            if !equal(&hash,b"1ba0ae4941100040580c226010dcf839182751d70e5df7003cf6508584c6394c") {
+                return fail(b"different Sail arithmetic runtime");
+            }
+        }
+        return Some(data);
+    }
+    if equal(&mode,b"vector") { return vector(&source); }
+    if equal(&mode,b"runtime") { return runtime(&source); }
+    None
+}
+
+fn main() -> u8 uses io,fs,env,alloc {
+    match run() { Some(data) => { print_bytes(&data); 0 }, None => 1, }
+}

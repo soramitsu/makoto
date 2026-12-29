@@ -1,0 +1,94 @@
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::concat;
+use std::bytes::occurrences;
+use std::byte_fields::word;
+use std::source_text::unique_declaration;
+use std::source_text::replace_first;
+use std::json_members::add;
+use std::json_members::object;
+use std::sha256::hex;
+
+fn changed(text: &[u8], label: &[u8], block: bool, body: &[u8], before: &[u8], after: &[u8])
+    -> Option<()> uses alloc {
+    let edit = replace_first(&body,&before,&after)?;
+    let input = replace_first(&text,&body,&edit)?;
+    let actual = unique_declaration(&input,&label,block)?;
+    if equal(&actual,&body) || !equal(&actual,&edit) { return None; }
+    Some(())
+}
+
+fn group(out: &mut Vec<u8>, left: &[u8], right: &[u8], names: &[u8], overload: bool, block: bool)
+    -> Option<()> uses alloc {
+    let mut next = 0usize;
+    while next < names.len()
+        decreases names.len()-next
+    {
+        let row = word(&names,next)?;
+        next = row.next;
+        let label = if overload { concat(b"overload ",&names[row.start..row.end])? }
+                    else { concat(b"function ",&names[row.start..row.end])? };
+        let a = unique_declaration(&left,&label,block)?;
+        let b = unique_declaration(&right,&label,block)?;
+        if !equal(&a,&b) { return None; }
+        let hash = hex(&a);
+        add(&mut out,&label,&hash,true)?;
+        if equal(&label,b"function AArch64_MemSingle_set") {
+            changed(&right,&label,block,&b,b"false",b"true")?;
+        } else if equal(&label,b"function Extend") {
+            changed(&right,&label,block,&b,b"ZeroExtend",b"SignExtend")?;
+        } else if equal(&label,b"function Align_bits") {
+            changed(&right,&label,block,&b,b", 0,",b", 1,")?;
+        } else if equal(&label,b"overload Slice") {
+            changed(&right,&label,block,&b,b"slice, Slice_int",b"Slice_int, slice")?;
+        }
+    }
+    Some(())
+}
+
+fn boundary(left: &[u8], right: &[u8]) -> bool {
+    let full = b"AArch64_FullTranslate(va, accdesc, aligned)";
+    let first = b"start_translation(tsi);";
+    let last = b"end_translation(result);";
+    occurrences(&left,&full) == 1 && occurrences(&right,&full) == 1 &&
+    occurrences(&left,b"start_translation(") == 0 && occurrences(&left,b"end_translation(") == 0 &&
+    occurrences(&right,&first) == 1 && occurrences(&right,&last) == 1 &&
+    find(&right,&first,0) < find(&right,&full,0) && find(&right,&full,0) < find(&right,&last,0)
+}
+
+fn translation(left: &[u8], right: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let label = b"function AArch64_TranslateAddress";
+    let a = unique_declaration(&left,&label,true)?;
+    let b = unique_declaration(&right,&label,true)?;
+    if !boundary(&a,&b) { return None; }
+    let missing_start = replace_first(&b,b"start_translation(tsi);",b"()")?;
+    let missing_end = replace_first(&b,b"end_translation(result);",b"()")?;
+    if boundary(&a,&missing_start) || boundary(&a,&missing_end) { return None; }
+    let ah = hex(&a);
+    let bh = hex(&b);
+    let mut out: Vec<u8> = vec_new();
+    add(&mut out,b"old_sha256",&ah,true)?;
+    add(&mut out,b"new_sha256",&bh,true)?;
+    add(&mut out,b"added_calls",b"[\"start_translation\",\"end_translation\"]",false)?;
+    object(&out)
+}
+
+pub fn compare(left: &[Vec<u8>], right: &[Vec<u8>]) -> Option<Vec<u8>> {
+    if left.len() != 3 || right.len() != 3 { return None; }
+    let mut rows: Vec<u8> = vec_new();
+    group(&mut rows,&left[0],&right[0],b"Mem_read Mem_read__1 Mem_read__2 Mem_set Mem_set__1 Mem_set__2",false,true)?;
+    group(&mut rows,&left[0],&right[0],b"AArch64_MemSingle_read AArch64_MemSingle_set AArch64_MemSingle_read__1 AArch64_MemSingle_set__1",false,true)?;
+    group(&mut rows,&left[0],&right[0],b"NewAccDesc CreateAccDescASIMD CreateAccDescGPR AlignmentEnforced TranslationRegime AArch64_UnalignedAccessFaults",false,true)?;
+    group(&mut rows,&left[0],&right[0],b"DecodeRegExtend ExtendReg IsAligned__1 AllInAlignedQuantity ConditionHolds AddWithCarry",false,true)?;
+    group(&mut rows,&left[0],&right[0],b"X_read X_set V_read Vpart_read V_set CurrentVL_read IsSVEEnabled",false,true)?;
+    group(&mut rows,&left[1],&right[1],b"Extend",false,true)?;
+    group(&mut rows,&left[2],&right[2],b"Align_bits Align_int Slice_int Zeros",false,false)?;
+    group(&mut rows,&left[2],&right[2],b"Align Slice DIV",true,false)?;
+    let items = object(&rows)?;
+    if std::json::count(&items,0)? != 37 { return None; }
+    let delta = translation(&left[0],&right[0])?;
+    let mut out: Vec<u8> = vec_new();
+    add(&mut out,b"helper_sha256",&items,false)?;
+    add(&mut out,b"translation",&delta,false)?;
+    object(&out)
+}

@@ -16,7 +16,7 @@ pub fn emit_literal(s: &[u8], quote: usize, stop: usize) -> bool {
     {
         let next: usize = literal_next(&s, i);
         if next <= i || next >= stop { return false; }
-        if s[i] == 92 || s[i] == 63 || s[i] >= 127 {
+        if s[i] < 32 || s[i] == 92 || s[i] == 63 || s[i] >= 127 {
             if run < i { print_bytes(&s[run..i]); }
             let byte: u8 = literal_byte(&s, i);
             print_str("\\");
@@ -240,7 +240,8 @@ fn emit_numeric_type(t: usize) uses io {
     else if t == 50 { print_str("m_boolbuf "); }
     else if t == 62 { print_str("m_flags "); }
     else if t == 69 { print_str("m_i64s "); }
-    else if t == 51 { print_str("m_i64buf "); }
+    else if t == 51 || t == 16777508 { print_str("m_i64buf "); }
+    else if t == 16777405 { print_str("m_u128buf "); }
     else if t == 84 { print_str("m_bigarray "); }
     else if t == 48 { print_str("m_u16s "); }
     else if t == 47 || t == 49 { print_str("m_u16buf "); }
@@ -576,10 +577,12 @@ fn u16_runtime() uses io {
     print_str("static m_flags flag_range(m_flags w,m_usize a,m_usize b){check(a<=b && b<=w.len);return (m_flags){w.data+a,b-a};}\n");
     print_str("typedef struct { const m_i64 *data; m_usize len; } m_i64s;\n");
     print_str("#define I64S(x) ((m_i64s){(x).data,(x).len})\n");
-    print_str("static m_i64s i64_range(m_i64s w,m_usize a,m_usize b){check(a<=b && b<=w.len);return (m_i64s){w.data+a,b-a};}\n");
+    print_str("static m_i64s i64_range(m_i64s w,m_usize a,m_usize b){check(a<=b && b<=w.len);return (m_i64s){a?w.data+a:w.data,b-a};}\n");
     print_str("typedef struct { m_i64 *data; m_usize len; } m_i64buf;\n");
+    print_str("static m_i64buf mut_i64s(m_i64buf w,m_usize a,m_usize b){check(a<=b && b<=w.len);return (m_i64buf){a?w.data+a:w.data,b-a};}\n");
     print_str("typedef struct { m_u16 *data; m_usize len; } m_u16buf;\n");
     print_str("#define U16S(a) ((m_u16s){(a).data,(a).len})\n");
+    print_str("static m_bool same16(m_u16s a,m_u16s b){if(a.len!=b.len)return 0;for(m_usize i=0;i<a.len;++i)if(a.data[i]!=b.data[i])return 0;return 1;}\n");
     print_str("static m_u16 get16(m_u16s a,m_usize i){check(i<a.len);return a.data[i];}\n");
     print_str("static m_u16s range16(m_u16s a,m_usize i,m_usize j){check(i<=j && j<=a.len);return (m_u16s){a.data+i,j-i};}\n");
     print_str("static m_u16buf mut16(m_u16buf a,m_usize i,m_usize j){check(i<=j && j<=a.len);return (m_u16buf){a.data+i,j-i};}\n");
@@ -593,6 +596,7 @@ fn u32_runtime() uses io {
     print_str("typedef struct { const m_u32 *data; m_usize len; } m_u32s;\n");
     print_str("typedef struct { m_u32 *data; m_usize len; } m_u32buf;\n");
     print_str("#define U32S(a) ((m_u32s){(a).data,(a).len})\n");
+    print_str("static m_bool same32(m_u32s a,m_u32s b){if(a.len!=b.len)return 0;for(m_usize i=0;i<a.len;++i)if(a.data[i]!=b.data[i])return 0;return 1;}\n");
     print_str("static m_u32 get32(m_u32s a,m_usize i){check(i<a.len);return a.data[i];}\n");
     print_str("static m_u32s range32(m_u32s a,m_usize i,m_usize j){check(i<=j && j<=a.len);return (m_u32s){a.data+i,j-i};}\n");
     print_str("static m_u32buf mut32(m_u32buf a,m_usize i,m_usize j){check(i<=j && j<=a.len);return (m_u32buf){a.data+i,j-i};}\n");
@@ -613,6 +617,12 @@ fn slot_runtime() uses io {
     print_str("static m_mut slot_view(m_slots v){static m_usize empty;return (m_mut){v.len?v.data:&empty,v.len};}\n");
     // Each Copy element has its own concrete pointer and size. Growth
     // never mutates the owner on failure, including size multiplication.
+    // A copied slice owns exactly the entry elements for the duration of
+    // the enclosing contract. Leave the zero-length pointer null.
+    print_str("#define SAVE_ROWS(dst,src) do { (dst).len=(src).len; if((src).len){");
+    print_str("check((src).len<=SIZE_MAX/sizeof(*(src).data));");
+    print_str("size_t n=(src).len*sizeof(*(src).data);(dst).data=malloc(n);");
+    print_str("check((dst).data!=NULL);memcpy((dst).data,(src).data,n);}}while(0)\n");
     print_str("#define RECORD_SERIES(T,N) typedef struct{const T *data;m_usize len;} m_view_##N;");
     print_str(" typedef struct{T *data;m_usize len;} m_rows_##N;");
     print_str(" typedef struct{T *data;m_usize len,cap;} m_items_##N;");
@@ -1614,6 +1624,7 @@ fn host_runtime(network: bool, legacy: bool, secure: bool) uses io {
 fn integer_runtime() uses io {
     print_str("typedef uint16_t m_u16;typedef int32_t m_i32;typedef __int128 m_int;\n");
     print_str("typedef unsigned __int128 m_u128;\n#define M_U128_MAX (~(m_u128)0)\n");
+    print_str("typedef struct { m_u128 *data; m_usize len; } m_u128buf;\n");
     print_str("RECORD_SERIES(m_u128,39)\n");
     print_str("typedef struct { m_bool some; m_u128 value; } m_outcome;\n");
     print_str("static m_bool same_outcome(m_outcome a,m_outcome b){return a.some==b.some && a.value==b.value;}\n");
@@ -1732,6 +1743,11 @@ fn model_integers() uses io {
     print_str("m_words b=saved64(a);zstore *p=zbuffer(0);\n");
     print_str("p->indices=(m_usize *)b.data;p->prev=zhead;zhead=p;\n");
     print_str("return (m_slots){p->indices,b.len,b.len};}\n");
+    // Check the index before allocating. model_slots registers the
+    // detached copy with the enclosing proof expression's scratch list.
+    print_str("static m_words index_update(m_words a,m_usize i,m_usize x){\n");
+    print_str("check(i<a.len);m_slots b=model_slots(a);b.data[i]=x;\n");
+    print_str("return (m_words){b.data,b.len};}\n");
     // Appending to a model sequence never changes its receiver. Own
     // each typed copy for the surrounding proof expression's lifetime.
     print_str("static m_words index_push(m_words a,m_usize x){\n");

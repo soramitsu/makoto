@@ -1,0 +1,253 @@
+// Attach verified selectors to the original, global ordered-site stream.
+// Neither the local ordinal nor the decoder name identifies a site alone.
+use std::bytes::equal;
+use std::bytes::find;
+use std::byte_pattern::full_match;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::byte_writer::take;
+use std::byte_writer::length;
+use std::json::count;
+use std::json::item;
+use std::json::is_value;
+use std::json::field;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::boolean;
+use std::json_value::same;
+use std::json_value::string;
+
+fn comma(out: &mut Writer) -> Option<()> uses alloc {
+    if length(&out)? != 0 { put(&mut out,b","); }
+    Some(())
+}
+
+fn check_list(d: &[u8], names: usize, raw: usize, params: bool) -> Option<()> uses alloc {
+    let words = array_offsets(&d,names)?;
+    let actual = string(&d,raw)?;
+    if words.len() == 0 && params {
+        let unit = full_match(&actual,b"unit zgsz3@d@")?;
+        if unit.len() != 1 { return None; }
+        return Some(());
+    }
+    let mut out = writer();
+    for i in 0usize..words.len() {
+        if i >= words.len() { return None; }
+        let part = string(&d,words[i])?;
+        if find(&part,b", ",0) < part.len() { return None; }
+        if i > 0 { put(&mut out,b", "); }
+        if params { put(&mut out,b"uint64_t "); }
+        put(&mut out,&part);
+    }
+    let expected = finish(out)?;
+    if !equal(&actual,&expected) { return None; }
+    Some(())
+}
+
+struct Tables {
+    arms: Writer,
+    assertions: Writer,
+    positions: Writer,
+    impossible: Writer,
+    programs: Writer,
+    bindings: Writer,
+}
+
+fn prefix(out: &mut Writer, d: &[u8], name: usize, i: usize) -> Option<()> uses alloc {
+    comma(&mut out)?;
+    put(&mut out,b"[");
+    put_json(&mut out,&d,name)?;
+    put(&mut out,b",");
+    number(&mut out,i as u64);
+    Some(())
+}
+
+fn coordinates(t: &mut Tables, d: &[u8], name: usize, i: usize, offset: usize,
+               x: usize, y: usize, path: usize) -> Option<()> uses alloc {
+    if i > usize::MAX-offset { return None; }
+    prefix(&mut t.positions,&d,name,i)?;
+    put(&mut t.positions,b"]");
+    prefix(&mut t.arms,&d,name,i)?;
+    put(&mut t.arms,b",");
+    number(&mut t.arms,(offset+i) as u64);
+    put(&mut t.arms,b",");
+    put_json(&mut t.arms,&d,x)?;
+    put(&mut t.arms,b",");
+    put_json(&mut t.arms,&d,y)?;
+    put(&mut t.arms,b",[");
+    let terms = array_offsets(&d,path)?;
+    let mut first = true;
+    for n in 0usize..terms.len() {
+        if n >= terms.len() { return None; }
+        let term = terms[n];
+        if !boolean(&d,item(&d,term,2))? { continue; }
+        if !first { put(&mut t.arms,b","); }
+        first = false;
+        put(&mut t.arms,b"[");
+        put_json(&mut t.arms,&d,item(&d,term,0))?;
+        put(&mut t.arms,b",");
+        put_json(&mut t.arms,&d,item(&d,term,1))?;
+        put(&mut t.arms,b"]");
+    }
+    put(&mut t.arms,b"]]");
+    Some(())
+}
+
+fn ordinal(d: &[u8], entries: &[usize], line: usize) -> Option<usize> {
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        if same(&d,item(&d,entries[i],0),line) { return Some(i); }
+    }
+    None
+}
+
+fn assertions(t: &mut Tables, d: &[u8], name: usize, record: usize, sail: usize,
+              emitted: usize) -> Option<()> uses alloc {
+    let s = array_offsets(&d,sail)?;
+    let c = array_offsets(&d,emitted)?;
+    let source = array_offsets(&d,field(&d,record,b"source_assertions"))?;
+    let calls = array_offsets(&d,field(&d,record,b"c_assertions"))?;
+    if source.len() != calls.len() { return None; }
+    for n in 0usize..source.len() {
+        if n >= source.len() || n >= calls.len() { return None; }
+        let left = source[n];
+        let right = calls[n];
+        let i = ordinal(&d,&s,item(&d,left,1))?;
+        let j = ordinal(&d,&c,item(&d,right,1))?;
+        if i >= s.len() || !same(&d,item(&d,s[i],1),item(&d,left,2)) ||
+           !same(&d,item(&d,left,0),item(&d,right,0)) { return None; }
+        prefix(&mut t.assertions,&d,name,i)?;
+        put(&mut t.assertions,b",");
+        put_json(&mut t.assertions,&d,item(&d,left,0))?;
+        put(&mut t.assertions,b",");
+        number(&mut t.assertions,j as u64);
+        put(&mut t.assertions,b"]");
+    }
+    let defaults = array_offsets(&d,field(&d,record,b"fallbacks"))?;
+    let mut remaining = 0usize;
+    for i in 0usize..defaults.len() {
+        if i >= defaults.len() { return None; }
+        if is_value(&d,item(&d,defaults[i],2),b"\"assert\"") {
+            if remaining >= defaults.len() { return None; }
+            remaining += 1;
+        }
+    }
+    for i in 0usize..c.len() {
+        if i >= c.len() { return None; }
+        if boolean(&d,item(&d,c[i],1))? {
+            if remaining == 0 { return None; }
+            remaining -= 1;
+            prefix(&mut t.impossible,&d,name,i)?;
+            put(&mut t.impossible,b"]");
+        }
+    }
+    if remaining != 0 { return None; }
+    Some(())
+}
+
+// Input row: source identity, sealed signature, observed calls, field
+// slices, emitted header and calls, offset, selector and assertion streams,
+// the two tree shapes and a projected write history.
+fn connect(t: &mut Tables, d: &[u8], order: &[usize], control: &[usize], p: usize)
+    -> Option<()> uses alloc {
+    let row = array_offsets(&d,p)?;
+    if row.len() != 20 || !same(&d,row[1],row[4]) || !same(&d,row[6],row[7]) ||
+       !same(&d,row[9],row[10]) || count(&d,row[8])? != count(&d,row[9])? { return None; }
+    check_list(&d,row[8],row[11],true)?;
+    let calls = array_offsets(&d,row[2])?;
+    let dropped = array_offsets(&d,row[3])?;
+    let actuals = array_offsets(&d,row[5])?;
+    let emitted = array_offsets(&d,row[12])?;
+    let at = unsigned(&d,row[13])?;
+    if at > 11235 { return None; }
+    let offset = at as usize;
+    let record = row[14];
+    let source = array_offsets(&d,field(&d,record,b"source_calls"))?;
+    let generated = array_offsets(&d,field(&d,record,b"c_calls"))?;
+    let paths = array_offsets(&d,field(&d,record,b"guards"))?;
+    let gate = field(&d,record,b"gated");
+    let name = row[0];
+    let target = row[1];
+    if calls.len() <= 1 || calls.len() != emitted.len() || calls.len() != generated.len() ||
+       actuals.len() < calls.len() || actuals.len()-calls.len() != dropped.len() ||
+       source.len() != actuals.len() || source.len() != paths.len() { return None; }
+    for i in 0usize..calls.len() {
+        if i >= calls.len() || i >= emitted.len() || i >= actuals.len() ||
+           i >= source.len() || i >= generated.len() || i >= paths.len() ||
+           offset >= order.len() || i >= order.len()-offset || offset >= control.len() ||
+           i >= control.len()-offset { return None; }
+        let address = order[offset+i];
+        let site = control[offset+i];
+        if count(&d,address)? != 3 || !same(&d,name,item(&d,address,0)) ||
+           unsigned(&d,item(&d,address,1))? != i as u64 || !same(&d,target,item(&d,address,2)) ||
+           !same(&d,gate,item(&d,site,0)) || !same(&d,target,item(&d,emitted[i],1)) ||
+           !same(&d,actuals[i],item(&d,calls[i],0)) { return None; }
+        check_list(&d,item(&d,calls[i],1),item(&d,emitted[i],2),false)?;
+        coordinates(&mut t,&d,name,i,offset,source[i],generated[i],paths[i])?;
+    }
+    for i in 0usize..dropped.len() {
+        if i >= dropped.len() || calls.len() > actuals.len() || i >= actuals.len()-calls.len() ||
+           !same(&d,dropped[i],actuals[calls.len()+i]) { return None; }
+    }
+    if row.len() != 20 { return None; }
+    assertions(&mut t,&d,name,record,row[15],row[16])?;
+    comma(&mut t.programs)?;
+    put(&mut t.programs,b"[");
+    put_json(&mut t.programs,&d,field(&d,record,b"mode"))?;
+    for i in 17usize..20 {
+        if i >= row.len() { return None; }
+        put(&mut t.programs,b",");
+        put_json(&mut t.programs,&d,row[i])?;
+    }
+    put(&mut t.programs,b",");
+    number(&mut t.programs,calls.len() as u64);
+    put(&mut t.programs,b",");
+    number(&mut t.programs,at);
+    put(&mut t.programs,b"]");
+    comma(&mut t.bindings)?;
+    put(&mut t.bindings,b"[");
+    number(&mut t.bindings,at);
+    put(&mut t.bindings,b",");
+    put_json(&mut t.bindings,&d,target)?;
+    put(&mut t.bindings,b",");
+    number(&mut t.bindings,calls.len() as u64);
+    put(&mut t.bindings,b"]");
+    Some(())
+}
+
+fn table(out: &mut Writer, entries: &mut Writer) -> Option<()> uses alloc {
+    let rows = take(&mut entries)?;
+    put(&mut out,b",[");
+    put(&mut out,&rows);
+    put(&mut out,b"]");
+    Some(())
+}
+
+pub fn inventory(d: &[u8]) -> Option<Vec<u8>> {
+    let order = array_offsets(&d,item(&d,0,0))?;
+    let control = array_offsets(&d,item(&d,0,1))?;
+    let rows = array_offsets(&d,item(&d,0,2))?;
+    if order.len() != control.len() || rows.len() == 0 { return None; }
+    let mut t = Tables { arms:writer(), positions:writer(), assertions:writer(),
+                         impossible:writer(), programs:writer(), bindings:writer() };
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        connect(&mut t,&d,&order,&control,rows[i])?;
+    }
+    let mut out = writer();
+    let bindings = take(&mut t.bindings)?;
+    put(&mut out,b"[[");
+    put(&mut out,&bindings);
+    put(&mut out,b"]");
+    table(&mut out,&mut t.programs)?;
+    table(&mut out,&mut t.positions)?;
+    table(&mut out,&mut t.arms)?;
+    table(&mut out,&mut t.assertions)?;
+    table(&mut out,&mut t.impossible)?;
+    put(&mut out,b"]\n");
+    finish(out)
+}

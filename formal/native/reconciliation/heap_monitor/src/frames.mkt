@@ -1,0 +1,239 @@
+// Each frame lists the static bank followed by its live owned storage.
+// Use file offsets for ownership, never dereference a recorded address.
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::words64_le;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::byte_writer::Writer;
+use std::bytes::equal;
+use std::little_endian::load64;
+use std::permutation::order_u64;
+use std::sha256::hex;
+
+fn reject(reason: &[u8]) -> Option<Vec<u8>> uses io
+    ensures result == None
+{
+    eprint_bytes(&reason);
+    eprint_bytes(b"\n");
+    None
+}
+
+fn disjoint(rows: &[u8], addresses: &[u64]) -> bool uses alloc {
+    let order = match order_u64(&addresses) { Some(items) => items, None => { return false; }, };
+    let mut end = 0u64;
+    for i in 0usize..order.len() {
+        if i >= order.len() { return false; }
+        let j = order[i];
+        if j >= addresses.len() || j >= rows.len()/72 { return false; }
+        let at = j*72;
+        if at > rows.len() || rows.len()-at < 72 { return false; }
+        let start = addresses[j];
+        let size = load64(&rows,at+40);
+        if start < end || size > u64::MAX-start { return false; }
+        end = start+size;
+    }
+    true
+}
+
+fn placement(addresses: &[u64], low: u64) -> bool uses alloc {
+    if low <= 64 || addresses.len() < 1391 { return false; }
+    let mut offsets = writer();
+    for i in 0usize..1391 {
+        if addresses[i] < low { return false; }
+        let offset = [addresses[i]-low];
+        words64_le(&mut offsets,&offset);
+    }
+    let bytes = match finish(offsets) { Some(data) => data, None => { return false; }, };
+    let hash = hex(&bytes);
+    equal(&hash,b"b503123037ae02b1783e43a58445a93d7a1a38ee3e0343288f9b448f23ecf006")
+}
+
+fn snapshot(rows: &[u8], previous: &[u8], high: u64, step: u64) -> Option<Vec<u8>> uses alloc,io {
+    if rows.len()%72 != 0 || rows.len()/72 < 1391 || rows.len()/72 > 32768 { return None; }
+    // Allocation serials stay stable. Parent row numbers may change.
+    let mut prior = pool();
+    for i in 0usize..previous.len()/72 {
+        let at = 72*i;
+        if at > previous.len() || previous.len()-at < 72 { return None; }
+        let id = intern(&mut prior,&previous[at+24..at+32])?;
+        if id != i { return reject(b"invalid or shared allocation"); }
+    }
+    let mut owners = pool();
+    let mut low = u64::MAX;
+    let mut addresses: Vec<u64> = vec_new();
+    let mut counts = [0u64;4];
+    let mut total_bytes = 0u128;
+    let mut layout = writer();
+    for i in 0usize..rows.len()/72 {
+        let p = 72*i;
+        if p > rows.len() || rows.len()-p < 72 { return None; }
+        let root = load64(&rows,p);
+        let kind = load64(&rows,p+8);
+        let parent = load64(&rows,p+16);
+        let birth = load64(&rows,p+24);
+        let addr = load64(&rows,p+32);
+        let size = load64(&rows,p+40);
+        let align = load64(&rows,p+48);
+        if addr == 0 || size == 0 || addr > u64::MAX-size ||
+           (align != 1 && align != 4 && align != 8) || addr%align != 0 || size%align != 0 {
+            return reject(b"invalid extent or alignment");
+        }
+        if load64(&rows,p+56) != addr || load64(&rows,p+64) != size {
+            return reject(b"different allocation and access extents");
+        }
+        let id = intern(&mut owners,&rows[p+24..p+32])?;
+        if id != i || birth > high { return reject(b"invalid or shared allocation"); }
+        if i < 1391 {
+            if root != i as u64 || kind != 0 || parent != 0 || birth != (i as u64)+1 {
+                return reject(b"different static register bank");
+            }
+            if addr < low { low = addr; }
+        } else {
+            if birth <= 1391 || kind < 1 || kind > 3 { return reject(b"invalid allocation type"); }
+            if parent == 0 || parent > i as u64 { return reject(b"invalid parent index"); }
+            if parent > 32768 { return None; }
+            let at = ((parent-1) as usize)*72;
+            if at > p || p-at < 72 { return None; }
+            if load64(&rows,at) != root || load64(&rows,at+8) >= kind || load64(&rows,at+40) < 16 {
+                return reject(b"wrong owner or parent type");
+            }
+            if kind != 1 && (align != 8 || (kind == 2 && size != 16)) {
+                return reject(b"malformed GMP storage");
+            }
+            if total_bytes > u128::MAX-(size as u128) { return None; }
+            total_bytes += size as u128;
+        }
+        match locate(&prior,&rows[p+24..p+32]) {
+            None => {},
+            Some(slot) => {
+                if slot >= previous.len()/72 { return None; }
+                let earlier = slot*72;
+                if earlier > previous.len() || previous.len()-earlier < 72 { return None; }
+                if !equal(&rows[p..p+16],&previous[earlier..earlier+16]) ||
+                   !equal(&rows[p+32..p+56],&previous[earlier+32..earlier+56]) {
+                    return reject(b"live allocation changed identity");
+                }
+            },
+        }
+        let added = vec_try_reserve(&mut addresses,1);
+        if !added { return None; }
+        vec_push(&mut addresses,addr);
+        if kind > 3 { return None; }
+        let index = kind as usize;
+        if index >= 4 || counts[index] == u64::MAX { return None; }
+        counts[index] += 1;
+        put(&mut layout,&rows[p..p+32]);
+        put(&mut layout,&rows[p+40..p+56]);
+    }
+    if !disjoint(&rows,&addresses) { return reject(b"overlapping live storage"); }
+    if low <= 64 || !placement(&addresses,low) { return reject(b"different linked register placement"); }
+    let common = (low-64) as u128;
+    if addresses.len() < 1391 { return None; }
+    for i in 1391usize..addresses.len() {
+        if i >= addresses.len() || i >= rows.len()/72 { return None; }
+        let at = i*72;
+        if at > rows.len() || rows.len()-at < 72 { return None; }
+        let addr = addresses[i] as u128;
+        let size = load64(&rows,at+40) as u128;
+        if addr+size > common && addr < common+4314679 {
+            return reject(b"indirect storage aliases model common section");
+        }
+    }
+    let text = finish(layout)?;
+    let digest = hex(&text);
+    if (step == 0 && !equal(&digest,b"67822ed1bade7c6f1134d84e3da56fff6ec302e49f0d288d61197cbc4ee3165c")) ||
+       (step == 1 && !equal(&digest,b"e19e1b18d8cf98dc5b36e6dbde9b47036584266ee5c905fbf336f1ce6d0ce6ee")) {
+        return reject(b"different register storage forest");
+    }
+    if total_bytes > u64::MAX as u128 { return None; }
+    let mut out = writer();
+    put(&mut out,b"{\"roots\":");
+    number(&mut out,counts[0]);
+    put(&mut out,b",\"vectors\":");
+    number(&mut out,counts[1]);
+    put(&mut out,b",\"mpz_headers\":");
+    number(&mut out,counts[2]);
+    put(&mut out,b",\"limb_arrays\":");
+    number(&mut out,counts[3]);
+    put(&mut out,b",\"bytes\":");
+    number(&mut out,total_bytes as u64);
+    put(&mut out,b",\"layout_sha256\":\"");
+    put(&mut out,&digest);
+    put(&mut out,b"\",\"step\":");
+    number(&mut out,step);
+    put(&mut out,b"}");
+    finish(out)
+}
+
+// Emit in wire order so that the report also has a stable field order.
+fn stat(out: &mut Writer, name: &[u8], counts: &[u8], at: usize) uses alloc
+    requires at <= counts.len()
+    requires counts.len()-at >= 8
+{
+    if at != 0 { put(&mut out,b","); }
+    put(&mut out,b"\"");
+    put(&mut out,&name);
+    put(&mut out,b"\":");
+    number(&mut out,load64(&counts,at));
+}
+
+pub fn decode(data: &[u8], counts: &[u8]) -> Option<Vec<u8>> {
+    if counts.len() != 96 { return None; }
+    let samples = load64(&counts,0);
+    let high = 1391u128+(load64(&counts,16) as u128)+(load64(&counts,24) as u128);
+    if high > u64::MAX as u128 { return None; }
+    let peak = load64(&counts,40);
+    let live = load64(&counts,48);
+    let mut out = writer();
+    put(&mut out,b"{");
+    stat(&mut out,b"samples",&counts,0);
+    stat(&mut out,b"snapshots",&counts,8);
+    stat(&mut out,b"allocations",&counts,16);
+    stat(&mut out,b"resizes",&counts,24);
+    stat(&mut out,b"retirements",&counts,32);
+    stat(&mut out,b"peak",&counts,40);
+    stat(&mut out,b"live",&counts,48);
+    stat(&mut out,b"indices",&counts,56);
+    stat(&mut out,b"headers",&counts,64);
+    stat(&mut out,b"borrows",&counts,72);
+    stat(&mut out,b"changes",&counts,80);
+    stat(&mut out,b"steps_with_changes",&counts,88);
+    put(&mut out,b",\"layouts\":[");
+    let mut pos = 0usize;
+    let mut prior = 0usize;
+    for step in 0usize..2 {
+        if pos > data.len() || data.len()-pos < 16 { return reject(b"short frame prefix"); }
+        let when = load64(&data,pos);
+        let n = load64(&data,pos+8);
+        if when != step as u64 || when >= samples || n < 1391 || n > 32768 || n-1391 > peak {
+            return reject(b"invalid frame extent or time");
+        }
+        let start = pos+16;
+        let size = (n as usize)*72;
+        if size > data.len()-start { return reject(b"invalid frame extent or time"); }
+        let end = start+size;
+        if prior > pos { return None; }
+        let summary = snapshot(&data[start..end],&data[prior..pos],high as u64,when)?;
+        if step > 0 { put(&mut out,b","); }
+        put(&mut out,&summary);
+        prior = start;
+        pos = end;
+    }
+    if prior > pos || (pos-prior)/72 < 1391 || (((pos-prior)/72-1391) as u64) > live ||
+       pos > data.len() || data.len()-pos != 16 ||
+       load64(&data,pos) != samples || load64(&data,pos+8) != 0 {
+        return reject(b"invalid final storage or footer");
+    }
+    let heap = hex(&data);
+    let stats = hex(&counts);
+    put(&mut out,b"],\"heap_sha256\":\"");
+    put(&mut out,&heap);
+    put(&mut out,b"\",\"counts_sha256\":\"");
+    put(&mut out,&stats);
+    put(&mut out,b"\"}");
+    finish(out)
+}

@@ -19,7 +19,7 @@ else:
 check = census.check
 OLD = "d65d3d2747bfc627b2b20051b6383aa250cdf836fc1eda3b45113348c001fefa"
 NAMES = tuple("z"+name for name in (
-    *census.pin.BASE_HELPERS, "Extend", "IsZero", "integer_subrange",
+    *census.BASE_HELPERS, "Extend", "IsZero", "integer_subrange",
     "Zeros", "Align_bits", "Align_int", "Slice_int", "__id",
     "Vpart_set", "get_R", "set_R", "read_gpr", "write_gpr",
     "BranchTo", "BranchNotTaken", "AArch64_BranchAddr", "AddrTop",
@@ -471,7 +471,7 @@ if __name__ == "__main__":
     parser.add_argument("--model", type=Path)
     parser.add_argument("--controls", action="store_true")
     args = parser.parse_args()
-    read = census.pin.read
+    read = census.read
     old = read(args.archive, 256 << 20, OLD)
     locations = verify_source_locations(old, read(args.old_base, 2 << 20), read(args.new_base, 2 << 20))
     result = qualify(old, read(args.model, 256 << 20) if args.model else old)

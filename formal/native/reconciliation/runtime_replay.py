@@ -29,7 +29,6 @@ import concrete_vector
 import integrated_build as build
 import integrated_float_trials as floats
 import integrated_memory
-import integrated_memory_driver
 import integrated_runner
 import integrated_policy as policy
 import operand_proofs as proof
@@ -294,8 +293,8 @@ def memory(lab):
     folder = lab.a.joint/"memory"
     report = recorded(folder,integrated_memory.REPORT)
     selectors,tables = integrated_memory.binding.checked(lab.a,lab.model)
-    driver = integrated_memory_driver.source(lab.model)
-    observer = integrated_memory_driver.instrument(lab.files["rts.c"])
+    driver = integrated_memory.source(lab.model)
+    observer = integrated_memory.instrument(lab.files["rts.c"])
     check(driver==kept(folder,report,"driver.c") and observer==kept(folder,report,"observer.c"),"memory observer")
     for i,name in enumerate(integrated_memory.EXECUTABLES):
         lab.reproduce(driver,bool(i),integrated_memory.EXECUTABLES[name]["clean"],name)
@@ -303,7 +302,7 @@ def memory(lab):
         places = {}
         for i,name in enumerate(integrated_memory.EXECUTABLES):
             places[name] = lab.folder(name)
-            integrated_memory_driver.link(places[name],lab.a.gmp,driver,lab.object(i),lab.files,observer,policy=bool(i))
+            integrated_memory.link(places[name],lab.a.gmp,driver,lab.object(i),lab.files,observer,policy=bool(i))
         with ThreadPoolExecutor(max_workers=WORKERS) as pool:
             blobs,cases,counts,_ = integrated_memory.collect(selectors,tables["words"],places,pool.map)
         check(json.loads(serialized(counts))==report["counts"],"case counts")

@@ -894,20 +894,22 @@ pair between matching bits. One opposite bit starts two more bisections.
 If both changes appear on the initial 128-way sweep, the learner
 samples the quarters in each interval. In a block of eight intervals
 it moves the first quarter to 9/32 in the second interval and the
-last quarter to 23/32 in the seventh. The next 58 probes per block
-use staggered positions in the first four intervals and reflect them
-in the other four. For example, the third interval now has a probe
-halfway between 9/64 and 7/32. With the full grid the optional
-allowance covers 22 more probes per block and up to 160 splits
-across the 16 blocks.
+last quarter to 23/32 in the seventh. It then groups the intervals
+into blocks of sixteen. Each block has 110 ordinary probes. The
+second half mirrors the first. For example, probes at 46/512 and
+52/512 in the third interval become 466/512 and 460/512 in the
+fourteenth. With the full grid the optional allowance covers 44
+more probes per block and up to 160 splits across the eight blocks.
 
 The learner puts a gap with matching endpoint bits into a priority
-queue when it exceeds the local spacing limit. In the first four
-intervals of each block the limits are 1/8, 5/32, 1/8 and 9/64 of
-an interval, in that order. The remaining four use the limits in
-reverse order. The learner splits the widest eligible
-gap first. If the midpoint has a cached label alone, it tries the two
-neighbors in turn, charging each attempt. A matching bit splits the
+queue when it exceeds the local spacing limit. In each group of
+eight intervals the limits are 1/8, 5/32, 1/8 and 9/64 of an
+interval, then the same four in reverse order. The learner splits
+the widest eligible gap first. In the fourth and fifth intervals
+it cuts a third of the way in from the lower and upper endpoint
+respectively. Elsewhere it bisects. If the proposed cut has a
+cached label alone, the learner tries the two neighbors in turn,
+charging each attempt. A matching bit splits the
 gap into two smaller candidates. An opposite bit ends the search for
 a pair. Bisection can reuse all the sampled bits, including those that
 agreed. For example, probes at 410/512 and 476/512 lead to a split
@@ -916,11 +918,12 @@ is at 488/512, the split moves to 449/512.
 
 If a pair first appears during a retry, the learner can spend up to
 15 finer probes per interval of the 2,048-way grid. On the first
-retry it uses the last two passes to inspect the gaps around the
-thirds. In the middle two intervals of each block of four it splits
-an equal-ended gap three eighths of the way in from the side nearer
-the interval boundary. The other two intervals keep the rounded
-thirds.
+retry it tests 11/64 and 53/64 in the middle two intervals of each
+four-interval block. The last two passes inspect the gaps around
+the thirds. In the two middle intervals the learner splits a gap
+with matching endpoints three eighths of the way in from the side
+nearer the interval boundary. The other two intervals keep the
+rounded thirds.
 
 On the second retry, the third interval of each four-interval block
 gets a probe at 31/64, between 11/25 and the midpoint. Its reflection
@@ -948,16 +951,20 @@ If a single inner change persists behind a lone outer guard, the
 learner refines to 128 intervals. It first tries a cut near 3/5
 across every even interval and near 2/5 across every odd one,
 counting from zero. It then tries other cuts near fifths,
-quarters, edges and tenths. The spacing
-repeats every eight intervals. For example, the first interval
+quarters, edges and tenths. Most cuts repeat every eight
+intervals. For example, the first interval
 uses 7/12 instead of 3/5 and brackets three quarters with 23/32
 and 25/32. The last interval reflects these positions. The middle
 two intervals add a cut at 51/256 or 205/256. The seventh checks
 1/16 and 31/64. The second checks their reflections, 15/16 and
 33/64. The third and sixth intervals include both quarters and
-a cut at 9/16 and 7/16 respectively. They give up one cut apiece
-so the middle two intervals can subdivide a remaining gap around
-a third, using the same three-eighths split as the first outer retry.
+a cut at 9/16 and 7/16 respectively. If the pair is still hidden,
+the last pass adds one probe per group of eight. In each block
+of 32 intervals, counting from zero, it probes 39/64 in interval 5
+and 1/16 in interval 13. It reflects those probes at 25/64 in
+interval 26 and 15/16 in interval 18. The middle two intervals of
+each group of eight can still subdivide a gap around a third,
+using the same three-eighths split as the first outer retry.
 An opposite bit between matching endpoints lets the learner stop
 the pass and bisect.
 
@@ -967,7 +974,7 @@ After cancellation the last flat retries and the finer search share
 up to 30,720 extra attempts. All draw from the same teacher call limit.
 The search supports up to six non-boolean fields and can still miss
 closely spaced changes. Only disagreements in the ordinary labels can
-trigger corrections. See the [parity benchmarks](learn-adaptive.md#shorter-parity-sweeps).
+trigger corrections. See the [parity benchmarks](learn-adaptive.md#staggered-intervals-and-shared-guards).
 
 In Rust, `induction::learn_with_bit` calls the teacher with the input row
 and a boolean request flag. Return `Ok((label, Some(bit)))` when asked

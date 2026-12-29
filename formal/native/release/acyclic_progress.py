@@ -8,7 +8,7 @@ import sys
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
-from core_binding import encoded, replay as check_lrat, run_checker
+from core_binding import encoded, execution_bounds, replay as check_lrat, run_checker
 from macho import Image, PIN, linkage, require, words
 from norito import sha, write_json
 
@@ -44,69 +44,6 @@ def successor_graph(image, start, raw):
     view = dict(linked_environment(image), start=start)
     rows = run_checker('release/progress_audit', ['edges'], [encoded(view), raw])
     return [(kind, tuple(targets)) for kind, targets in json.loads(rows)]
-
-
-def progress_sources():
-    from native_suite import checker_sources
-
-    files = [Path(__file__), HERE/'control_bounds.sh', HERE/'ControlBounds.lean.inc', HERE.parent/'Flow.lean',
-             HERE.parent/'flow.sh', HERE.parent/'macho.py', HERE.parent/'core_binding.py',
-             *checker_sources(HERE.parent/'image')]
-    sources = {p.name: sha(p.read_bytes()) for p in files}
-    sources.update({str(p.relative_to(HERE.parent)): sha(p.read_bytes()) for p in checker_sources(HERE.parent/'linked_flow')})
-    for name in ('progress_goals', 'progress_audit'):
-        sources.update({str(p.relative_to(HERE)): sha(p.read_bytes()) for p in checker_sources(HERE/name)})
-    sources['progress_goals/Bounds.lean.inc'] = sha((HERE/'progress_goals/Bounds.lean.inc').read_bytes())
-    return encoded(sources)
-
-
-def execution_bounds(image, core, out, replay=None, *, mode='bounds'):
-    """Run the Makoto-selected modules with Lean and supply the checked bytes to the receipt reader."""
-    audit = 'release/progress_audit'
-    out = Path(out).resolve()
-    out.mkdir(parents=True, exist_ok=True)
-    before = progress_sources() if mode == 'bounds' else None
-    imports, probes = linkage(image)
-    section = image.text
-    facts = dict(image.entry_metadata(core), functions=image._functions, symbols=image.instruction_symbols(),
-                 text=[section.addr, section.offset, section.size], imports=sorted(imports.items()), probes=sorted(probes))
-    if mode == 'empty':
-        from native_suite import text_layout
-        from utf8 import Routine
-        index, = (i for i, f in enumerate(facts['fns']) if f == {'module': 'text', 'name': 'empty'})
-        layout = text_layout(Routine(*image.core_entries(core)[index]), image, imports, probes)
-        facts['times'] = layout['times']
-    observation = encoded(facts)
-    header, body = run_checker(audit, [mode], [observation, image.data]).split(b'\n', 1)
-    plan = json.loads(header)
-    metadata = encoded(plan['data'])
-    for module, path in plan['models']:
-        lean_module(out, module, (HERE/path).read_text())
-    checked = []
-    for module, job, model in plan['jobs']:
-        template = (HERE/model).read_bytes()
-        if job == 'bulk':
-            cut = plan['cut']
-            payload = run_checker('release/bulk_paths', [], [metadata, body[:cut], body[cut:], template])
-        else:
-            payload = run_checker('release/progress_goals', [job], [metadata, body, template, image.data])
-        report, source = payload.split(b'\n', 1)
-        lean_module(out, module, source.decode(), single_job=job == 'widths')
-        require((out/(module+'.lean')).read_bytes() == source, 'progress obligation changed')
-        checked.extend([report, source])
-    if mode == 'bounds':
-        inputs = [observation, image.data, json.dumps(core, sort_keys=True).encode(), before, progress_sources(), *checked]
-        if replay is not None:
-            inputs.append(replay.read_bytes())
-        receipt = run_checker(audit, ['replay' if replay is not None else 'report'], inputs)
-    else:
-        receipt = run_checker(audit, ['width-proof' if mode == 'widths' else 'proof'], [image.data, *checked])
-    result = json.loads(receipt)
-    if mode == 'widths':
-        (out/'progress.json').write_text(json.dumps(result, indent=2) + '\n')
-    else:
-        write_json(out/('bounds.json' if mode == 'bounds' else mode+'-progress.json'), result)
-    return result
 
 
 def scan_claims(image, start, body, loans, **details):
@@ -323,27 +260,6 @@ def prepare(image, core, out, control, readers, fixtures):
                 mutations=dict(changed_tail_target=tail, underbudget=tail, self_loop=nested))
 
 
-def prefix_control(image, core, out, control):
-    """Check get_prefix independently of scalar SAT reflection."""
-    out = Path(out).resolve()
-    out.mkdir(parents=True, exist_ok=True)
-    fid, = [i for i, fn in enumerate(core["fns"])
-            if fn["name"] == {"module": "payload", "name": "get_prefix"}]
-    base, data = image.core_entries(core)[fid]
-    inputs = [encoded([base]), data, (HERE / "acyclic_progress_prefix.lean.inc").read_bytes(),
-              image.data, (HERE / "progress_goals/prefix.lean.inc").read_bytes()]
-    payload = run_checker("release/progress_goals", ["prefix"], inputs)
-    header, source = payload.split(b"\n", 1)
-    report = json.loads(header)
-    require(report["start"] == base and report["code_sha256"] == sha(data)
-            and report["image_sha256"] == sha(image.data) and report["source_sha256"] == sha(source),
-            "prefix rank inputs changed")
-    digest = compile_module(out, "PrefixControl", source.decode(), [out, Path(control).resolve()])
-    require(digest == report["source_sha256"], "prefix rank source changed during replay")
-    write_json(out / "prefix-control.json", report)
-    return report
-
-
 def run(image, core, out, control, readers, fixtures, domains, libraries):
     out = Path(out).resolve()
     out.mkdir(parents=True, exist_ok=True)
@@ -356,7 +272,7 @@ def run(image, core, out, control, readers, fixtures, domains, libraries):
     source = 'import AcyclicImage\nimport AcyclicDomains\n' + (HERE/'acyclic_progress_complete.lean.inc').read_text()
     complete = compile_module(out,'AcyclicComplete',source,paths)
     kernel_prefix = out/'prefix'
-    prefix = prefix_control(image, core, kernel_prefix, control)
+    prefix = execution_bounds(image, core, kernel_prefix, mode="prefix", control=control)
     kernel = compile_module(out,'AcyclicKernel','import AcyclicComplete\nimport PrefixControl\n'+
                             (HERE/'acyclic_progress_kernel.lean.inc').read_text(), [kernel_prefix,*paths])
     report = {'image_sha256':checksum,'core_sha256':sha(json.dumps(core,sort_keys=True).encode()),
@@ -371,18 +287,18 @@ def run(image, core, out, control, readers, fixtures, domains, libraries):
 def progress_workers():
     """Only the existing proof workers in the local schedule can be selected."""
     from functools import partial
-    from core_binding import literal_replay, header_replay, crc_progress, prefix_progress
+    from core_binding import literal_replay, header_replay, crc_progress, prefix_progress, linked_range
     from native_suite import field_proof, return_stage
     from utf8 import release_proof as utf8_release
     from macho import check_sha_tests
     from release import (acyclic_progress, failure_flow, frame_seal_progress,
-                         guard_package, header_contract, link_slot_memory,
+                         guard_package, link_slot_memory,
                          sha_stream_bounds)
     from release.normal_effects import check_containers
     from release.composition import check_closed_calls, literal_fixtures, text_progress
 
     return {
-        "acyclic_progress.execution_bounds": acyclic_progress.execution_bounds,
+        "execution_bounds": execution_bounds,
         "acyclic_progress.leaf_domains": acyclic_progress.leaf_domains,
         "acyclic_progress.run": acyclic_progress.run,
         "acyclic_progress.writers": acyclic_progress.writers,
@@ -399,7 +315,7 @@ def progress_workers():
         "frame_seal_progress.open_frame": frame_seal_progress.open_frame,
         "frame_seal_progress.run": frame_seal_progress.run,
         "guard_package.run": guard_package.run,
-        "header_contract.linked_range": header_contract.linked_range,
+        "linked_range": linked_range,
         "link_slot_memory.array_progress": link_slot_memory.array_progress,
         "link_slot_memory.assign_progress": link_slot_memory.assign_progress,
         "link_slot_memory.copy_progress": link_slot_memory.copy_progress,
@@ -484,28 +400,9 @@ if __name__ == '__main__' and sys.argv[1:2] == ['--progress-observations']:
     sys.exit(0)
 
 
-if __name__ == '__main__' and sys.argv[1:2] == ['--execution-bounds']:
-    args = argparse.ArgumentParser(prog='control_bounds.sh', description='Check finite execution bounds.')
-    args.add_argument('--mode', choices=('bounds', 'widths', 'empty', 'bulk'), default='bounds')
-    for key in ('image', 'core', 'out'):
-        args.add_argument('--'+key, type=Path, required=True)
-    args.add_argument('--replay', type=Path)
-    opts = args.parse_args(sys.argv[2:])
-    if opts.replay and opts.mode != 'bounds':
-        args.error('--replay applies only to bounds')
-    answer = execution_bounds(Image(opts.image), json.loads(opts.core.read_bytes()), opts.out, opts.replay, mode=opts.mode)
-    if opts.mode == 'bounds':
-        for label in ('transitive', 'local'):
-            print(label, answer[label]['core_entries'], 'Core entries')
-    else:
-        print(answer['entries'])
-    sys.exit(0)
-
-
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_mutually_exclusive_group()
-    modes.add_argument("--prefix-only", action="store_true", help="replay only the compact prefix loop")
     modes.add_argument("--leaf-domains", action="store_true", help="check prefix and UTF reader handoffs")
     modes.add_argument("--writers", action="store_true", help="check public writers or guarded fixture returns")
     for key in ("image", "core", "out", "control"):
@@ -536,11 +433,6 @@ if __name__ == "__main__":
         answer = leaf_domains(Image(a.image), json.loads(a.core.read_bytes()), a.out, readers=a.readers,
                               prefix=a.prefix, utf8=a.utf8, vector=a.vector, scalar=a.scalar, bounds=a.control)
         print(f"Verified {len(answer['prefix_sites'])} linked prefix handoffs and the UTF-8 reader handoff")
-    elif a.prefix_only:
-        if any((a.readers, a.fixtures, a.domains, a.library)):
-            parser.error("--prefix-only takes no caller domains or proof libraries")
-        answer = prefix_control(Image(a.image), json.loads(a.core.read_bytes()), a.out, a.control)
-        print(answer["abstract_states"], "compact prefix states, bound", answer["bound"])
     else:
         if not all((a.readers, a.fixtures, a.domains)):
             parser.error("composed replay requires --readers, --fixtures and --domains")

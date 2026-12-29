@@ -98,4 +98,66 @@ refuse widths bad image
 jq '.imports[0][1]="_bzero"' view >bad
 refuse bulk bad image
 refuse empty view image
-echo 'Checked four projections, finite costs, replay and fifteen altered inputs'
+# Rebuild observations from Mach-O symbol slices. The second alias for
+# _a is in a different section and must still suppress the text name.
+cat image >indexed
+printf '_a_b' >>indexed
+echo '{"text":0,"sections":[[0,0,4096,12,0]],"symbols":[[12,14,4096,0],[14,16,4104,0]],
+ "functions":[[4096,0,8],[4104,8,4]]}' >index
+jq '.entries' view >ranges
+jq '{imports,probes}' view >links
+jq '{fns:[.fns[]|{name:.}]}' view >core
+"$audit" facts index ranges links core indexed >facts
+jq -e -s '.[0]==.[1]' facts view >/dev/null
+jq '.symbols+=[[12,14,4104,1]]' index >duplicate
+"$audit" facts duplicate ranges links core indexed >unique
+jq -e '.symbols==[["_b",8,4]]' unique >/dev/null
+jq '.symbols[1][1]=17' index >bad
+refuse facts bad ranges links core indexed
+jq '.functions[0][1]=15' index >bad
+refuse facts bad ranges links core indexed
+echo '{"bindings":[]}' >bindings
+refuse constructor facts indexed bindings
+jq '.fns[1].name="empty"' facts >ctor
+"$audit" constructor ctor indexed bindings >observed
+jq -e '.base==4104 and .code==[3596551104] and .bindings==[] and .probes==[]' observed >/dev/null
+echo '{"z":true, "a":184467440737095516160}' >wide
+"$audit" core wide >canonical
+printf '%s' '{"a": 184467440737095516160, "z": true}' >expected
+cmp expected canonical
+echo '{"z": 0, "entries": {"b":true, "a":184467440737095516160}}' >wide
+echo "{'b': True, 'a': 184467440737095516160}" >summary
+for mode in output width-output; do
+    "$audit" "$mode" wide >shown
+    head -1 shown >diagnostic
+    cmp summary diagnostic
+    if [ "$mode" = output ]; then key=entries; else key=z; fi
+    sed '1d' shown | jq -e --arg key "$key" 'keys_unsorted[0]==$key' >/dev/null
+done
+refuse output links
+refuse facts index ranges links core indexed extra
+# A nonzero file offset keeps the image digest distinct from the
+# code digest. Validate each binding after the independent generator.
+pkg=$here/../progress_goals
+xxd -r -p "$pkg/prefix.hex" >raw
+cat image raw >library
+echo '{"entries":[[0,35552,12,536]],"fns":[{"module":"payload","name":"get_prefix"}]}' >prefix
+"$audit" prefix prefix library >packet
+head -1 packet | jq -ec '.data' >base
+tail -n+2 packet >code
+cmp code raw
+"$goals" prefix base code "$here/../acyclic_progress_prefix.lean.inc" library "$pkg/prefix.lean.inc" >proof
+head -1 proof >rank
+tail -n+2 proof >PrefixControl.lean
+"$audit" prefix-proof prefix library rank PrefixControl.lean >receipt
+jq -e '.start==35552 and .abstract_states==303 and .bound==131' receipt >/dev/null
+for edit in '.start+=4' '.code_sha256=.image_sha256' '.image_sha256=.code_sha256' '.source_sha256=.code_sha256'; do
+    jq "$edit" rank >bad
+    refuse prefix-proof prefix library bad PrefixControl.lean
+done
+refuse prefix-proof prefix library rank code
+refuse prefix view library
+jq '.fns+=.fns | .entries+=[[1,35556,12,536]]' prefix >duplicate
+refuse prefix duplicate library
+refuse prefix-proof duplicate library rank PrefixControl.lean
+echo 'Checked linked observations, wide integers, five projections, finite costs, replay and twenty-eight altered inputs'

@@ -595,9 +595,8 @@ fn refine_inner(
     ] {
         let sorted = cuts.len();
         'pass: for i in 0..1u64 << ROOT_DEPTH {
-            // Opposite ends of a block use reflected cuts. Vary
-            // the spacing near fifths, quarters and the edge, keeping
-            // the same number of probes over the block.
+            // Reflect the staggered cuts near fifths, quarters
+            // and the edge at opposite ends of each block.
             let lane = (i % 8).min(7 - i % 8);
             for &part in parts {
                 let (part, divisor) = match (lane, part, divisor) {
@@ -612,9 +611,14 @@ fn refine_inner(
                     (2, 8, 40) => (1, 4),
                     (2, 24, 40) => (29, 48),
                     (2, 28, 40) => (3, 4),
-                    // Move one cut per side to the middle two cells
-                    // for the adaptive split after this pass.
-                    (2, 36, 40) => continue,
+                    // One extra cut per eight cells. Alternate a
+                    // neighbor of 2/5 with an outer sixteenth,
+                    // then reflect both across the 32-cell block.
+                    (2, 36, 40) => match i % 32 {
+                        5 | 26 => (25, 64),
+                        13 | 18 => (15, 16),
+                        _ => continue,
+                    },
                     (3, 8, 40) => (6, 25),
                     (3, 23, 32) => (205, 256),
                     (1 | 2, 23, 32) | (2, 12, 40) => continue,
@@ -697,28 +701,37 @@ fn subdivide(
 ) -> Result<bool, String> {
     let step = 1u64 << (width - ROOT_DEPTH);
     let max = u64::MAX >> (64 - width);
-    // Positions in 512ths of a cell. The second half of each block
-    // reflects the first. The coarse sweep has already put three
-    // cuts in each cell. Use 58 ordinary and 22 optional landmarks
-    // per block, leaving 160 optional splits across all 16 blocks.
-    // In the third cell, split the gap between 72 and 112 at 92.
-    // In the fourth, keep the 232 cut and its earlier midpoint at 196.
-    const ANCHORS: [&[u64]; 4] = [
-        &[64, 352, 168, 430, 96, 48, 456, 488],
-        &[64, 448, 205, 320, 24, 488, 336, 224, 288],
-        &[72, 192, 410, 336, 112, 476, 224, 352, 16, 46, 92, 240, 488],
-        &[102, 416, 160, 307, 32, 480, 232, 196, 24, 284],
+    // Positions in 512ths of a cell, grouped into ordinary and
+    // optional probes. Mirror these eight cells to form a block of
+    // sixteen. Vary the density near the edges on alternate blocks
+    // of eight. For example, keep 46 and add 52 in the third cell,
+    // but omit the crowded cut at 240 in its counterpart.
+    // Each block adds 110 ordinary and 44 optional probes to the
+    // coarse grid. Across eight blocks that leaves 160 gap splits.
+    const ANCHORS: [(&[u64], &[u64]); 8] = [
+        (&[64, 352, 168, 430, 96, 48], &[456, 488]),
+        (&[64, 448, 205, 320, 24], &[336, 224, 288]),
+        (
+            &[72, 192, 410, 336, 112, 476, 224, 352, 16, 46, 52],
+            &[92, 240, 488],
+        ),
+        (&[102, 416, 160, 307, 32, 480, 232], &[196, 24, 284]),
+        (&[410, 96, 352, 205, 480, 32], &[280, 316, 228]),
+        (
+            &[440, 320, 102, 176, 400, 36, 288, 160, 496],
+            &[466, 420, 24],
+        ),
+        (&[448, 64, 307, 192, 488, 24], &[176, 288, 224]),
+        (&[160, 344, 82, 416, 464], &[56, 24]),
     ];
     let mut left = extra.min(512);
     for optional in [false, true] {
         let sorted = cuts.len();
         for cell in 0..1u64 << ROOT_DEPTH {
-            let lane = cell % 8;
-            let parts = ANCHORS[lane.min(7 - lane) as usize];
-            let tail_len = if matches!(lane, 0 | 7) { 2 } else { 3 };
-            let (base, tail) = parts.split_at(parts.len() - tail_len);
+            let lane = cell % 16;
+            let (base, tail) = ANCHORS[lane.min(15 - lane) as usize];
             for &p in if optional { tail } else { base } {
-                let part = if lane < 4 { p } else { 512 - p };
+                let part = if lane < 8 { p } else { 512 - p };
                 let x = cell * step + part * (step / 512);
                 if x < EDGE || x > max - EDGE {
                     continue;
@@ -769,10 +782,17 @@ fn subdivide(
         let Some((span, lo, b)) = gaps.pop() else {
             break;
         };
-        let mid = lo + span / 2;
-        // A cached midpoint can lack a bit. Charge each neighbor
+        // Bias the split toward the staggered 307/512 cut in
+        // the fourth cell. Mirror it in the fifth. Use the
+        // observed gap even when an endpoint lacks a bit.
+        let split = match lo / step % 8 {
+            3 => lo + span / 3,
+            4 => (lo + span) - span / 3,
+            _ => lo + span / 2,
+        };
+        // A cached split can lack a bit. Charge each neighbor
         // to the same allowance. Every queued gap spans > 64 values.
-        for x in [mid, mid - 1, mid + 1] {
+        for x in [split, split - 1, split + 1] {
             if left == 0 {
                 break 'split;
             }
@@ -901,7 +921,9 @@ fn pair_offsets(depth: u32, step: u64) -> Vec<([u64; 8], u64)> {
             cycle([31, 36, 31, 31], 128),
             cycle([24, 24, 24, 7], 224),
             cycle([2, 2, 1, 2], 32),
-            cycle([25, 25, 22, 25], 128),
+            // Use 11/64 in both middle cells and its reflection
+            // at 53/64, keeping 25/128 in the two outer cells.
+            cycle([25, 22, 22, 25], 128),
         ]
     } else if depth == ROOT_DEPTH + 2 {
         // Vary the first sixteenth by one sixty-fourth at the ends

@@ -11,11 +11,20 @@ selected choices and do not quantify over possible replies.
 
 ## Reproduce
 
-Run from the repository root. The archive check authenticates the
+Use Kamotsu built from this checkout. Run the portable trial fixtures
+from the repository root with jq and shasum.
+
+```sh
+sh formal/native/reconciliation/mops_trials/test.sh
+sh formal/native/reconciliation/mops_observer/test.sh
+```
+
+The archive check authenticates the
 earlier MOPS table, reads the pinned Sail and combined C sources,
 reconstructs both trial suites and all expected observation bytes,
 regenerates the Lean sources, checks the dependency logs and matches
-the exact file inventory. It needs neither the native tools nor Lean.
+the exact file inventory. It uses the Makoto readers and archived logs
+and runs without the Arm objects or Lean.
 
 ```sh
 d=formal/native/reconciliation
@@ -100,14 +109,15 @@ require separate semantics for a whole-handler equivalence proof.
 
 ## Whole-object execution
 
-[The driver](integrated_memory_driver.py) starts a fresh process per
-program per link. It runs `model_init`, selects option B when requested
+[The host](integrated_memory.py) starts a fresh process per program per
+link. The [generated driver](mops_observer/README.md) runs `model_init`,
+selects option B when requested
 and calls `z__InitSystem`. It seeds only instruction RAM, data RAM and
 Boolean tag sentinels. MOVZ, MOVK and MSR NZCV set the input state.
 Each instruction enters through `zstep_model`. The invalid decoder
 cases run first at reset without any setup instructions.
 
-[The independent oracle](integrated_memory_trials.py) predicts the
+[The independent Makoto interpreter](mops_trials/README.md) predicts the
 reset snapshot, every subsequent snapshot and every monitored byte
 event. It computes transfer order from the starting addresses and
 ordinal and updates the reference memory after each write. This

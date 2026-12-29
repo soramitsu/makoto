@@ -18,7 +18,7 @@ bash local_reports.sh --evaluation --history "$history" --observe
 
 The capture adapter in [`arena_inputs/observe.sh`](../arena_inputs/observe.sh) passes raw files to the Makoto
 reader. Every argument following the mode names a file. A failed read
-returns 1 without a partial result.
+returns 1 without an incomplete result.
 
 * `lines` checks printable ASCII, spacing and final line endings.
   `search` also checks the typed records and the per-row clock.

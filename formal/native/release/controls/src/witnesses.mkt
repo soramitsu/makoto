@@ -1,0 +1,131 @@
+use std::bytes::equal;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::json::field;
+use std::json::count;
+use std::json::item;
+use std::json_value::encoded;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::boolean;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_members::object;
+use std::json_members::ordered_object;
+use std::json_edit::disjoint_union;
+use std::template::render_three;
+use std::sha256::hex;
+
+fn primitive_name(c: &[u8], i: usize) -> Option<Vec<u8>> uses alloc {
+    if i >= 2 { return None; }
+    let k = item(&c,field(&c,0,b"frame"),i);
+    let caller = string(&c,field(&c,k,b"caller"))?;
+    let expected = if i == 0 { copy(b"frame::payload_start")? } else { copy(b"frame::extend_crc")? };
+    if !equal(&caller,&expected) || caller.len() <= 7 { return None; }
+    copy(&caller[7..caller.len()])
+}
+
+fn framed(c: &[u8], d: &[u8], sides: usize, i: usize) -> Option<Vec<u8>> uses alloc {
+    let name = primitive_name(&c,i)?;
+    let mut packet: Vec<u8> = vec_new();
+    for j in 0usize..2usize {
+        let label = if j == 0 { copy(b"original")? } else { copy(b"changed")? };
+        let selected = concat(&label,b"_")?;
+        let key = concat(&selected,&name)?;
+        let mut fields: Vec<u8> = vec_new();
+        add(&mut fields,b"name",&key,true)?;
+        let patch = object(&fields)?;
+        let data = encoded(&d,item(&d,sides,j))?;
+        let trace = disjoint_union(&data,&patch)?;
+        add(&mut packet,&label,&trace,false)?;
+    }
+    object(&packet)
+}
+
+fn progress(c: &[u8], d: &[u8], sides: usize) -> Option<Vec<u8>> uses alloc {
+    let job = item(&c,field(&c,0,b"progress"),0);
+    let premise = encoded(&c,field(&c,job,b"values"))?;
+    let tests = field(&c,job,b"tests");
+    if count(&c,tests)? != 3 { return None; }
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..3usize {
+        let t = item(&c,tests,i);
+        if count(&c,t)? != 4 { return None; }
+        let label = string(&c,item(&c,t,0))?;
+        if (i == 0 && !equal(&label,b"original")) || (i == 1 && !equal(&label,b"too-small")) ||
+           (i == 2 && !equal(&label,b"self-branch")) { return None; }
+        let changed = boolean(&c,item(&c,t,1))?;
+        let expected = boolean(&c,item(&c,t,3))?;
+        let bound = encoded(&c,item(&c,t,2))?;
+        if changed != (i == 2) || expected != (i == 0) { return None; }
+        if i == 1 {
+            if !equal(&bound,b"1") { return None; }
+        } else if !equal(&bound,b"null") { return None; }
+        let truth = encoded(&c,item(&c,t,3))?;
+        let patch = render_three(b"{\"bound\":@0@,\"witness\":[@1@,@2@],\"callees\":null}",&bound,&premise,&truth)?;
+        let blob = encoded(&d,item(&d,sides,if changed { 1 } else { 0 }))?;
+        let data = disjoint_union(&blob,&patch)?;
+        add(&mut out,&label,&data,false)?;
+    }
+    object(&out)
+}
+
+pub fn pair(c: &[u8], d: &[u8]) -> Option<Vec<u8>> {
+    let group = string(&d,field(&d,0,b"group"))?;
+    let index = unsigned(&d,field(&d,0,b"index"))?;
+    let sides = field(&d,0,b"sides");
+    if count(&d,sides)? != 2 || sides >= d.len() || d[sides] != 91 { return None; }
+    let data = if equal(&group,b"frame") && index < 2 { framed(&c,&d,sides,index as usize)? }
+               else if equal(&group,b"progress") && index == 0 { progress(&c,&d,sides)? }
+               else { return None; };
+    if data.len() < 2 { return None; }
+    Some(data)
+}
+
+fn site(c: &[u8], d: &[u8], i: usize) -> Option<Vec<u8>> uses alloc {
+    let k = item(&c,field(&c,0,b"frame"),i);
+    let row = item(&d,0,i);
+    let pc = unsigned(&d,field(&d,row,b"pc"))?;
+    if pc%4 != 0 || unsigned(&d,field(&d,row,b"index"))? != i as u64 { return None; }
+    if unsigned(&d,field(&d,row,b"before"))? != unsigned(&c,field(&c,k,b"before"))? ||
+       unsigned(&d,field(&d,row,b"after"))? != unsigned(&c,field(&c,k,b"after"))? { return None; }
+    let args = field(&c,k,b"arguments");
+    if count(&c,args)? != 2 || unsigned(&c,item(&c,args,0))? != 0 ||
+       unsigned(&c,item(&c,args,1))? != (if i == 0 { 1 } else { 0 }) { return None; }
+    let mut out: Vec<u8> = vec_new();
+    add_value(&mut out,b"pc",&d,field(&d,row,b"pc"))?;
+    add_value(&mut out,b"original",&d,field(&d,row,b"before"))?;
+    add_value(&mut out,b"replacement",&d,field(&d,row,b"after"))?;
+    add_value(&mut out,b"arguments",&c,args)?;
+    ordered_object(&out)
+}
+
+pub fn receipt(c: &[u8], d: &[u8], image: &[u8], core: &[u8], source: &[u8]) -> Option<Vec<u8>> {
+    if count(&d,0)? != 2 || image.len() == 0 || core.len() == 0 || source.len() == 0 { return None; }
+    let mut rows: Vec<u8> = vec_new();
+    for i in 0usize..2usize {
+        let name = primitive_name(&c,i)?;
+        let entry = site(&c,&d,i)?;
+        add(&mut rows,&name,&entry,false)?;
+    }
+    let controls = ordered_object(&rows)?;
+    let mut fields: Vec<u8> = vec_new();
+    let library = hex(&image);
+    let program = hex(&core);
+    let witness = hex(&source);
+    add(&mut fields,b"image_sha256",&library,true)?;
+    add(&mut fields,b"core_sha256",&program,true)?;
+    add(&mut fields,b"controls",&controls,false)?;
+    add(&mut fields,b"proof_sha256",&witness,true)?;
+    let report = ordered_object(&fields)?;
+    let sorted = std::json_order::sorted_ascii(&report)?;
+    let pretty = std::json_text::indented(&sorted,2)?;
+    // The CLI prints the insertion-ordered record, while the file uses
+    // sorted JSON. All its strings are fixed keys and hexadecimal digests.
+    let quoted = std::source_text::replace_all(&report,b"\"",b"'")?;
+    let commas = std::source_text::replace_all(&quoted,b",",b", ")?;
+    let line = std::source_text::replace_all(&commas,b":",b": ")?;
+    let head = concat(&line,b"\n")?;
+    let all = concat(&head,&pretty)?;
+    concat(&all,b"\n")
+}

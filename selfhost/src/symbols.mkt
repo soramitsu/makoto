@@ -368,7 +368,7 @@ fn record_import(s: &[u8], attr: usize, name: usize, caller: usize, path: usize)
     {
         let before: usize = p;
         if at(&s, p, b"#") && !at(&s, next(&s, p), b"[") { current = next(&s, next(&s, p)); }
-        if at(&s, p, b"use") && (current == caller || same_token(&s, current, caller)) {
+        if at(&s, p, b"use") && import_owner(&s, current, caller) {
             let module: usize = next(&s, p);
             let decl: usize = next(&s, next(&s, module));
             if same_token(&s, path, module) && same_token(&s, name, decl) { return true; }
@@ -378,6 +378,14 @@ fn record_import(s: &[u8], attr: usize, name: usize, caller: usize, path: usize)
         if p <= before { return false; }
     }
     return false;
+}
+
+// The root has no implementation marker. Only the reserved main
+// companion may supply its record imports. Check the public
+// declaration, module and member independently on both lookup paths.
+fn import_owner(s: &[u8], file: usize, caller: usize) -> bool {
+    return file == caller || same_token(&s, file, caller)
+        || caller == s.len() && at(&s, file, b"main");
 }
 
 // Type entries are append-only pairs. The footer gives their first
@@ -414,7 +422,7 @@ fn indexed_import(catalog: &[u64], s: &[u8], name: usize, caller: usize, path: u
             let module: usize = next(&s, p);
             if at(&s, p, b"use") && same_token(&s, path, module) && same_token(&s, name, next(&s, next(&s, module))) {
                 let current: usize = section(&catalog, &s, p);
-                if current == caller || same_token(&s, current, caller) { return true; }
+                if import_owner(&s, current, caller) { return true; }
             }
         }
         i = right + 1;
@@ -2139,6 +2147,7 @@ pub fn type_code_in(catalog: &[u64], s: &[u8], p: usize) -> usize {
         if at(&s, open, b"u128") { return 59; }
     }
     if open != p && at(&s, open, b"Vec") {
+        if open == q && queue_close(&s, open) < s.len() { return 63; }
         if at(&s, q, b"mut") && queue_close(&s, open) < s.len() { return 94; }
         let angle: usize = next(&s, open);
         let byte: usize = next(&s, angle);
@@ -2184,6 +2193,10 @@ fn array_annotation(catalog: &[u64], s: &[u8], p: usize) -> usize {
     let index: bool = at(&s, item, b"usize");
     let narrow: bool = at(&s, item, b"u32");
     let half: bool = at(&s, item, b"u16");
+    // A signed slice reborrow preserves the lifetime and width of its
+    // caller. Only the unsized form has this writable representation.
+    if open != p && open != q && form == open && at(&s, p, b"&") && at(&s, q, b"mut")
+        && at(&s, item, b"i64") && at(&s, next(&s, item), b"]") { return 16777508; }
     // Shared Boolean and signed views are call-scoped. They cannot
     // be returned, saved in records or used as writable arrays.
     if open != p && open == q && form == open && at(&s, p, b"&") && at(&s, next(&s, item), b"]") {
@@ -2276,6 +2289,7 @@ pub fn fixed_element(kind: usize) -> usize {
     if kind == 35 { return 6; }
     if kind == 50 { return 2; }
     if kind == 51 { return 18; }
+    if kind == 16777405 { return 39; }
     if kind == 84 { return 80; }
     return 0;
 }
@@ -2317,6 +2331,17 @@ pub fn formal_type(catalog: &[u64], s: &[u8], ann: usize) -> usize {
     let start = next(&s, item);
     // An immutable Boolean model argument uses the shared flag view.
     if at(&s, item, b"bool") && at(&s, start, b">") { return 62; }
+    if at(&s, item, b"i64") && at(&s, start, b">") { return 69; }
+    // Reuse the immutable slice representation for a Copy record.
+    // Resolve it in the declaring module, including a qualified path.
+    if ident(&s, item) && at(&s, element_end(&s, item), b">") {
+        let shared = record_list(&catalog, &s, item, 136777217);
+        if shared >= 136777317 && shared <= 153554533 {
+            let record = shared - 136777217;
+            if linear_in(&catalog, &s, record) || atomic_state(&s, record) { return 0; }
+            return shared;
+        }
+    }
     let mut alias = item;
     if at(&s, item, b"Vec") {
         if !at(&s, start, b"<") { return 0; }
@@ -2385,7 +2410,9 @@ pub fn after_type_in(catalog: &[u64], s: &[u8], p: usize) -> usize {
         if at(&s, tail, b"::") { return next(&s, next(&s, next(&s, tail))); }
         return next(&s, tail);
     }
+    if t == 63 && at(&s, q, b"Vec") { return next(&s, queue_close(&s, q)); }
     if t == 63 || t == 77 || t == 16777506 { return next(&s, closing(&s, q)); }
+    if t == 16777508 { return next(&s, closing(&s, next(&s, q))); }
     if t == 2900000015 { return next(&s, queue_option_close(&s, next(&s, q))); }
     if t == 73 { return next(&s, nested_vector_end(&s, p, true)); }
     if t == 75 { return next(&s, inline_vector_end(&s, p, false, 2)); }
@@ -2431,6 +2458,11 @@ pub fn after_type_in(catalog: &[u64], s: &[u8], p: usize) -> usize {
         return next(&s, next(&s, next(&s, next(&s, array_start(&s, p)))));
     }
     if sequence_item(t) != 0 {
+        if at(&s, p, b"Seq") {
+            let last = element_end(&s, next(&s, q));
+            if !at(&s, last, b">") { return s.len(); }
+            return next(&s, last);
+        }
         let base: usize = array_start(&s, p);
         if series_kind(t) < 3 { return next(&s, closing(&s, base)); }
         return next(&s, element_end(&s, next(&s, next(&s, base))));
@@ -2505,7 +2537,10 @@ pub fn same_module(catalog: &[u64], s: &[u8], left: usize, right: usize) -> bool
     if left >= s.len() || right >= s.len() { return false; }
     let x: usize = section(&catalog, &s, left);
     let y: usize = section(&catalog, &s, right);
-    return x == y || same_token(&s, x, y);
+    // The root's contract and proof frames carry the reserved main
+    // name. The root body precedes all frames and has no marker.
+    return x == y || same_token(&s, x, y)
+        || x == s.len() && at(&s, y, b"main") || y == s.len() && at(&s, x, b"main");
 }
 
 // The function table optionally includes declaration offsets. A
@@ -2708,21 +2743,35 @@ pub fn param_annotation(s: &[u8], p: usize) -> usize {
 
 // Signature validation runs before the body pass. These queries use only
 // declarations that have already passed it.
-fn nth_in(catalog: &[u64], s: &[u8], fn_name: usize, n: usize) -> usize {
+fn nth_declaration(catalog: &[u64], s: &[u8], fn_name: usize, n: usize) -> usize {
     let mut p: usize = first_param(&s, fn_name);
     let mut left: usize = n;
     while p < s.len() && !at(&s, p, b")")
         decreases left
     {
+        if left == 0 { return p; }
         if at(&s, p, b"ghost") { p = next(&s, p); }
         let ann: usize = param_annotation(&s, p);
-        if left == 0 { return ann; }
         left = left - 1;
         let sep: usize = after_type_in(&catalog, &s, ann);
         if !at(&s, sep, b",") { return s.len(); }
         p = next(&s, sep);
     }
     s.len()
+}
+
+fn nth_in(catalog: &[u64], s: &[u8], fn_name: usize, n: usize) -> usize {
+    let p: usize = nth_declaration(&catalog, &s, fn_name, n);
+    if p >= s.len() { return s.len(); }
+    if at(&s, p, b"ghost") { return param_annotation(&s, next(&s, p)); }
+    return param_annotation(&s, p);
+}
+
+// A bool or Copy record used in a proof has the same type code as
+// its executable counterpart. Read the mode on the actual declaration.
+pub fn ghost_parameter(catalog: &[u64], s: &[u8], fn_name: usize, n: usize) -> bool {
+    if fn_name >= s.len() || n >= 256 { return false; }
+    return at(&s, nth_declaration(&catalog, &s, fn_name, n), b"ghost");
 }
 
 pub fn param_type(s: &[u8], fn_name: usize, n: usize) -> usize {
@@ -2732,6 +2781,22 @@ pub fn param_type(s: &[u8], fn_name: usize, n: usize) -> usize {
 
 pub fn param_type_in(catalog: &[u64], s: &[u8], fn_name: usize, n: usize) -> usize {
     formal_type(&catalog, &s, nth_in(&catalog, &s, fn_name, n))
+}
+
+// A declaration with a Seq parameter has to pass the trailing ghost
+// check in signature. Keep its call syntax distinct from an &[Item].
+pub fn sequence_parameter(catalog: &[u64], s: &[u8], fn_name: usize, n: usize) -> bool {
+    if fn_name >= s.len() || n >= 256 { return false; }
+    let ann = nth_in(&catalog, &s, fn_name, n);
+    return at(&s, ann, b"Seq");
+}
+
+// Shared byte-row slices and vector loans use the same const pointer.
+// Only the latter require a vector owner at the call site.
+pub fn borrowed_queue(catalog: &[u64], s: &[u8], fn_name: usize, n: usize) -> bool {
+    if fn_name >= s.len() { return false; }
+    let ann = nth_in(&catalog, &s, fn_name, n);
+    return type_code_in(&catalog, &s, ann) == 63 && at(&s, next(&s, ann), b"Vec");
 }
 
 // Fixed and unsized word loans have the same runtime representation.
@@ -2841,7 +2906,7 @@ pub fn result_type_in(catalog: &[u64], s: &[u8], fn_name: usize) -> usize {
         if t >= 2020000100 && t <= 2036777316 { return 0; }
         if t >= 48 && t <= 51 { return 0; }
         if t == 55 || t == 59 || t == 62 || t == 63 { return 0; }
-        if t == 69 || t == 70 || t == 73 || t == 75 || t == 16777502 || t == 16777504 || t == 77 || t == 16777506 || t == 84 { return 0; }
+        if t == 69 || t == 70 || t == 73 || t == 75 || t == 16777502 || t == 16777504 || t == 77 || t == 16777506 || t == 16777508 || t == 84 { return 0; }
         if t == 78 || t == 16777500 || (t >= 16777400 && t <= 16777404) { return 0; }
         if t == 86 || t == 57 || t == 90 || t == 98 { return 0; }
         if t >= 100000100 && t < 240000000 { return 0; }
@@ -3156,7 +3221,7 @@ fn binding(catalog: &[u64], s: &[u8], fn_name: usize, use_pos: usize, name: usiz
     let mut found: usize = find_param(&catalog, &s, fn_name, name);
     let mut kind: usize = 0;
     if write && found < s.len() { kind = type_code_in(&catalog, &s, param_annotation(&s, found)); }
-    let mut writable: bool = (kind == 14 || kind == 16 || kind == 55 || kind == 57 || kind == 98 || kind == 94 || kind == 17 || kind == 33 || kind == 37 || kind == 31 || (kind >= 21 && kind <= 26) || kind == 38 || kind == 59 || kind == 49 || (kind >= 120000100 && kind <= 136777316)
+    let mut writable: bool = (kind == 14 || kind == 16 || kind == 55 || kind == 57 || kind == 98 || kind == 94 || kind == 17 || kind == 33 || kind == 37 || kind == 16777508 || kind == 31 || (kind >= 21 && kind <= 26) || kind == 38 || kind == 59 || kind == 49 || (kind >= 120000100 && kind <= 136777316)
         || series_kind(kind) == 2 || series_kind(kind) == 4 || (kind >= 220663402 && kind <= 237440618) || entry_target(kind) != 0);
     let body: usize = body_start_in(&catalog, &s, fn_name);
     let mut p: usize = next(&s, body);
@@ -3842,6 +3907,147 @@ fn handover_source(catalog: &[u64], s: &[u8], name: usize, result_kind: usize) -
     return held == result_kind - 1600000000000000;
 }
 
+// A named word from a Copy record may be widened to a mathematical
+// integer for a ghost formal. Never admit a method or nested projection.
+pub fn ghost_field_end(catalog: &[u64], s: &[u8], arg: usize, kind: usize) -> usize {
+    if arg >= s.len() || kind < 100 || kind > 16777316 { return s.len(); }
+    if !ident(&s, arg) || !scalar_record(&s, kind)
+        || owned_record_in(&catalog, &s, kind) || linear_in(&catalog, &s, kind)
+        || atomic_state(&s, kind) { return s.len(); }
+    let dot = next(&s, arg);
+    let field = next(&s, dot);
+    let cast = next(&s, field);
+    let target = next(&s, cast);
+    if !at(&s, dot, b".") || !ident(&s, field) || !at(&s, cast, b"as")
+        || !at(&s, target, b"int") { return s.len(); }
+    let item = record_field_in(&catalog, &s, kind, field);
+    if item >= s.len() || !at(&s, param_annotation(&s, item), b"usize") { return s.len(); }
+    return next(&s, target);
+}
+
+// A forward occupies one complete argument of a resolved call. Skip
+// earlier arguments and require the ghost marker and exact target type.
+fn forwarded_ghost(catalog: &[u64], s: &[u8], call: usize, use_pos: usize, kind: usize, end: usize) -> bool {
+    if call >= use_pos || use_pos >= end || !ident(&s, call) { return false; }
+    let sep = next(&s, call);
+    let mut member = call;
+    let mut open = sep;
+    if at(&s, sep, b"::") {
+        member = next(&s, sep);
+        open = next(&s, member);
+        if !ident(&s, member) || is_enum(type_code_in(&catalog, &s, call)) { return false; }
+    } else if at(&s, call, b"Ok") || at(&s, call, b"Err") || at(&s, call, b"capacity") { return false; }
+    if !at(&s, open, b"(") { return false; }
+    let close = closing(&s, open);
+    let mut following = next(&s, use_pos);
+    let mut expected = kind;
+    if at(&s, following, b".") {
+        following = ghost_field_end(&catalog, &s, use_pos, kind);
+        expected = 29;
+    }
+    if following > close { return false; }
+    if use_pos >= close || close >= end || (following != close && !at(&s, following, b",")) { return false; }
+    let mut p = next(&s, open);
+    let mut n: usize = 0;
+    while p < use_pos && n < 256
+        decreases 256 - n
+    {
+        let stop = boundary(&s, p, close);
+        if stop <= p || stop >= use_pos || !at(&s, stop, b",") { return false; }
+        p = next(&s, stop);
+        n = n + 1;
+    }
+    if p != use_pos || n >= 256 { return false; }
+    let decl = find_fn(&catalog, &s, call);
+    if decl >= s.len() || !same_token(&s, member, decl) { return false; }
+    if member == call {
+        if !same_module(&catalog, &s, call, decl) { return false; }
+    } else if !same_token(&s, call, section(&catalog, &s, decl)) { return false; }
+    return ghost_parameter(&catalog, &s, decl, n) && param_type_in(&catalog, &s, decl, n) == expected;
+}
+
+// Proof-only formals may share their representation with an ordinary
+// argument. Never let that admit them in executable expressions.
+fn proof_rows(catalog: &[u64], s: &[u8], body: usize, binding: usize, kind: usize) -> bool {
+    if !at(&s, body, b"{") { return false; }
+    let end = closing(&s, body);
+    if end >= s.len() { return false; }
+    let mut p = next(&s, body);
+    let mut qualified = s.len();
+    let mut direct = s.len();
+    let mut previous = body;
+    while p < end
+        decreases end - p
+    {
+        if same_token(&s, p, binding) && !forwarded_ghost(&catalog, &s, qualified, p, kind, end)
+            && !forwarded_ghost(&catalog, &s, direct, p, kind, end) { return false; }
+        let mut step = next(&s, p);
+        if at(&s, step, b"::") && at(&s, next(&s, next(&s, step)), b"(") { qualified = p; }
+        // Do not reinterpret a method, qualified member or nested call
+        // as a same-module function with a coincidentally matching name.
+        if at(&s, step, b"(") && ident(&s, p) && (at(&s, previous, b"{") || at(&s, previous, b";")
+            || at(&s, previous, b"}") || at(&s, previous, b"=") || at(&s, previous, b"!")
+            || at(&s, previous, b"&&") || at(&s, previous, b"||")
+            || at(&s, previous, b"if") || at(&s, previous, b"return")) { direct = p; }
+        previous = p;
+        if at(&s, p, b"proof") && at(&s, step, b"{") {
+            let last = closing(&s, step);
+            if last >= end { return false; }
+            previous = last;
+            step = next(&s, last);
+        } else if at(&s, p, b"invariant") {
+            // Use the same boundary as the predicate checker in the
+            // loop pass. Neither the guard nor the body is proof data.
+            let last = loop_boundary(&s, step, end, false);
+            if last >= end || last <= step || (!at(&s, last, b"invariant")
+                && !at(&s, last, b"decreases") && !at(&s, last, b"{")) { return false; }
+            step = last;
+        } else if at(&s, p, b"ghost") && at(&s, step, b"let") {
+            // A direct ghost call is rechecked by ghost_binding with
+            // model_value. Refuse any executable suffix or shadowing.
+            let local = next(&s, step);
+            let eq = next(&s, local);
+            let source = next(&s, eq);
+            let open = next(&s, source);
+            if ident(&s, local) && at(&s, eq, b"=") && ident(&s, source) && at(&s, open, b"(") {
+                if same_token(&s, local, binding) || same_token(&s, source, binding) { return false; }
+                let semi = next(&s, closing(&s, open));
+                if semi >= end || !at(&s, semi, b";") { return false; }
+                previous = semi;
+                step = next(&s, semi);
+            } else if ident(&s, local) && at(&s, eq, b"=") && ident(&s, source) && at(&s, open, b"::") {
+                // The complete predicate including its optional boolean
+                // suffix goes through model_value in ghost_binding.
+                let member = next(&s, open);
+                let args = next(&s, member);
+                if same_token(&s, local, binding) || same_token(&s, source, binding)
+                    || !ident(&s, member) || !at(&s, args, b"(") { return false; }
+                let suffix = next(&s, closing(&s, args));
+                let semi = local_end(&s, suffix);
+                if semi >= end || !at(&s, semi, b";") || (suffix != semi && (next(&s, suffix) >= semi
+                    || (!at(&s, suffix, b"&&") && !at(&s, suffix, b"||")))) { return false; }
+                previous = semi;
+                step = next(&s, semi);
+            } else if ident(&s, local) && at(&s, eq, b"=") && at(&s, source, b"if") {
+                // Accept the complete conditional only. The model
+                // checker evaluates its guard and checks both values.
+                if same_token(&s, local, binding) { return false; }
+                let left = boundary(&s, open, end);
+                let other = next(&s, closing(&s, left));
+                let right = next(&s, other);
+                let semi = next(&s, closing(&s, right));
+                if !at(&s, left, b"{") || !at(&s, other, b"else") || !at(&s, right, b"{")
+                    || semi >= end || !at(&s, semi, b";") { return false; }
+                previous = semi;
+                step = next(&s, semi);
+            }
+        }
+        if step <= p { return false; }
+        p = step;
+    }
+    return p == end;
+}
+
 pub fn signature(catalog: &[u64], s: &[u8], name: usize, proto: bool, inner: bool) -> bool {
     if !ident(&s, name) || console_name(&s, name) || host_name(&s, name) || at(&s, name, b"os_tls_connect") { return false; }
     if atomic_name(&s, name) { return false; }
@@ -3854,7 +4060,7 @@ pub fn signature(catalog: &[u64], s: &[u8], name: usize, proto: bool, inner: boo
     let t: usize = result_type_in(&catalog, &s, name);
     if atomic_item(t) != 0 || atomic_state(&s, t) { return false; }
     if enum_loan(t) != 0 || (record_enum(t) && resource_member(&catalog, &s, t, s.len()) != 0) { return false; }
-    if t == 70 || t == 63 || t == 73 || t == 75 || t == 16777502 || t == 16777504 || t == 77 || t == 16777506 || t == 78 || t == 16777500 || t == 93 || t == 94 || owned_element(t) != 0 { return false; }
+    if t == 70 || t == 63 || t == 73 || t == 75 || t == 16777502 || t == 16777504 || t == 77 || t == 16777506 || t == 16777508 || t == 78 || t == 16777500 || t == 93 || t == 94 || owned_element(t) != 0 { return false; }
     if t >= 6200000000000000 && !handover_source(&catalog, &s, name, t) { return false; }
     if optional_resource(t) != 0 && (t >= 2720000000 || !returnable_resource(&catalog, &s, name, t)) { return false; }
     if linear_in(&catalog, &s, t) && linear_buffer(&catalog, &s, t) == 0 && !scalar_record(&s, t) { return false; }
@@ -3891,7 +4097,12 @@ pub fn signature(catalog: &[u64], s: &[u8], name: usize, proto: bool, inner: boo
         if !proof_only && at(&s, ann, b"Seq") { return false; }
         let arg: usize = formal_type(&catalog, &s, ann);
         if proof_only {
-            if series_key(arg) == 0 && (arg != 29 || !at(&s, ann, b"int")) { return false; }
+            if series_kind(arg) == 1 && sequence_item(arg) >= 100 {
+                if !at(&s, ann, b"Seq") || !proof_rows(&catalog, &s, body_start_in(&catalog, &s, name), binding, arg) { return false; }
+            } else if (arg == 2 && at(&s, ann, b"bool")) || scalar_record(&s, arg) {
+                if owned_record_in(&catalog, &s, arg) || linear_in(&catalog, &s, arg) || atomic_state(&s, arg) { return false; }
+                if !proof_rows(&catalog, &s, body_start_in(&catalog, &s, name), binding, arg) { return false; }
+            } else if series_key(arg) == 0 && (arg != 29 || !at(&s, ann, b"int")) { return false; }
         } else if !valid_parameter(&catalog, &s, name, binding, arg, t) { return false; }
         emit_type(arg);
         print_str("v_");

@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 
 import dispatch_audit as audit
 from dispatch_audit import DecoderSignatures as formals
-import sail_preflight as gen
+import regenerated_tokens as gen
 from path_evidence import digest
 import thumb_gate
 import top_reader

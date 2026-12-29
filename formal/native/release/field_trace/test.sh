@@ -76,6 +76,9 @@ jq '.[0][1]=0' sealed > stale
 refuse states selected marked stale
 jq '.imports |= map(select(.[1]!="_memmove"))' metadata > stale
 refuse observe stale payload catalog
+jq '(.imports[] | select(.[1]=="_memmove") | .[0]) += 4' metadata > stale
+refuse observe stale payload catalog
+grep -q 'invalid field move' error
 jq '.[1:]' catalog > stale
 refuse observe metadata payload stale
 refuse observe metadata payload catalog extra
@@ -91,4 +94,4 @@ for i in 0 1 2 3 4 5 6 7 8; do
         *) refuse observe metadata changed catalog ;;
     esac
 done
-echo 'Matched 48 field traces, both full wrappers and the overlap theorem. Rejected nine instruction edits and five malformed requests.'
+echo 'Matched 48 field traces, both full wrappers and the overlap theorem. Rejected nine instruction edits and six malformed requests.'

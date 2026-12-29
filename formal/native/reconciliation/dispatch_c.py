@@ -13,12 +13,12 @@ import re
 import sys
 
 if __package__:
-    from . import regenerated_tokens as census, regenerated_binding as rb, sail_preflight as pin
+    from . import regenerated_tokens as census, regenerated_binding as rb
 else:
     import regenerated_tokens as census
     import regenerated_binding as rb
-    import sail_preflight as pin
 
+pin = census
 check = pin.check
 INSTRUCTIONS = ("src/instrs32.sail", "src/instrs64.sail", "src/instrs64_sve.sail",
                 "src/instrs64_sme.sail")
@@ -54,7 +54,7 @@ def source_rows(rows):
 
 
 def read_source(root):
-    info, _, _ = pin.arm(root,"new")
+    info = pin.arm_info(root, "new")
     names = [name for name,_ in info["inputs"]]
     data = [pin.read(root/name,12 << 20,h) for name,h in info["inputs"]]
     tables, misses, routes = sail(["read"],[json.dumps(names).encode(),*data])

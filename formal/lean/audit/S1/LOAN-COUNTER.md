@@ -92,7 +92,7 @@ Use Kamotsu built from this checkout. A focused check requires `jq` and
 audits and dependency walks, scalar transport and literal proof generation
 with the original outputs. The [closing checks](loan_cases/src/closing.mkt)
 compare all 16 borrower goals before transporting the arithmetic claims,
-verify the six Lean axiom summaries and check the recorded executions.
+verify the six Lean assumption reports and check the recorded executions.
 The focused test also exercises malformed goals, changes to
 nine columns of a comparison row and altered dependency reports.
 It regenerates the [29 caller proof modules](LOAN-CALLER.md) for

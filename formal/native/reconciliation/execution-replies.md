@@ -1,7 +1,7 @@
 # Helper replies at guarded argument sites
 
 The [write histories](execution-writes.md) use a reply function for
-primitive results and state reads. [This extension](execution_replies.py)
+primitive results and state reads. [This extension](reply_rows/README.md)
 replaces that function at 550 of the 584 direct argument positions
 that use it. Those 550 positions occur at 322 static calls in 232
 decoders. The other 34 use the A32 or Thumb immediate expansion and
@@ -16,7 +16,7 @@ carry tuple. The position counts below are disjoint.
 | Bitmask pair components | 30 | All 32,768 input combinations |
 | VFP expansion | 4 | All 256 bytes at three widths |
 
-The [paired interpreter](execution_replies_paths.py) uses the existing
+The [paired interpreter](reply_tables/README.md) uses the existing
 [helper expression reader](execution_helpers_paths.py). It evaluates
 Sail blocks and generated C instructions separately. In C it follows
 the jumps and pointer assignments, including both tuple fields.
@@ -52,7 +52,7 @@ input in the parent traces.
 
 ## Bitmasks
 
-[The mask interpreter](execution_replies_masks.py) reads
+[The mask interpreter](reply_tables/src/main.mkt) reads
 `src/v8_base.sail` and the repaired `zDecodeBitMasks`. It retains
 the two undefined exits, verifies the emitted exception assignments
 and jumps, and distinguishes a failed assertion. It checks the source
@@ -85,8 +85,8 @@ An application to a real argument requires corresponding normal
 execution, including a valid reply for each helper result actually
 consumed. The theorem does not turn an undefined exit or failed
 assertion into an argument. Of these sites 115 require the outer
-`ConditionPassed` gate. The Python projection and its primitive
-semantics remain trusted for the bridge from the bodies to the
+`ConditionPassed` gate. The host parser, Makoto interpreters and primitive
+operations remain trusted for the bridge from the bodies to the
 normalized results. Lean and `leanchecker` replay the table and
 trace theorems in five modules with 56 audited declarations. The
 eight controls change a shift tag, amount, rounding order, default
@@ -99,9 +99,9 @@ proof tools. The second regenerates all projections and compares
 the archived proof inputs and logs.
 
 ```sh
-python3.12 -OBS execution_replies.py --packet "$packet" --arm "$arm" \
+python3.12 -OBS operand_proofs.py --run-replies --packet "$packet" --arm "$arm" \
   --root "$root" --writes "$writes" --out "$out" --lean-bin "$leanbin"
-python3.12 -OBS execution_replies.py --packet "$packet" --arm "$arm" \
+python3.12 -OBS operand_proofs.py --run-replies --packet "$packet" --arm "$arm" \
   --root "$root" --writes "$writes" --archive "$out"
 ```
 

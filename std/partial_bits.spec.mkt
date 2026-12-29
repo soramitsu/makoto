@@ -1,0 +1,106 @@
+/// An unsigned word of 1 to 64 bits. The low bit is bit zero.
+/// A set bit in ones is known to be one. A set bit in unknown can be
+/// zero or one. All other bits are zero. The masks must be disjoint,
+/// with no bits set beyond the declared width. Operations reject
+/// malformed inputs. Unknown bits carry no equality constraints.
+#[derive(Copy)]
+pub struct Word {
+    pub ones: u64,
+    pub unknown: u64,
+    pub width: usize,
+}
+
+/// Construct a word from disjoint one and unknown masks.
+pub fn word(ones: u64, unknown: u64, width: usize) -> Option<Word>
+    ensures match result {
+        Some(w) => w.width == width && width > 0 && width <= 64 &&
+                   w.ones == ones && w.unknown == unknown,
+        None => true,
+    };
+example word(0,1,1) == Some(Word {ones:0,unknown:1,width:1});
+example word(0,u64::MAX,64) == Some(Word {ones:0,unknown:u64::MAX,width:64});
+example word(1,1,1) admits None;
+example word(0,0,0) admits None;
+example word(0,0,65) admits None;
+example word(0,256,8) admits None;
+example word(8,0,3) admits None;
+example word(8,0,4) forbids Some(Word {ones:8,unknown:0,width:3});
+
+/// Return a numeric value only if every bit is known.
+pub fn concrete(a: Word) -> Option<u64>
+    ensures match result { Some(n) => n == a.ones && a.unknown == 0, None => true, };
+example concrete(Word {ones:u64::MAX,unknown:0,width:64}) == Some(u64::MAX);
+example concrete(Word {ones:0,unknown:1,width:1}) forbids Some(0);
+example concrete(Word {ones:1,unknown:0,width:0}) admits None;
+
+/// Extend with zeroes or remove a high prefix of known zeroes.
+pub fn resize(a: Word, width: usize) -> Option<Word>
+    ensures match result { Some(w) => w.width == width && w.width > 0 && w.width <= 64, None => true, };
+example resize(Word {ones:2,unknown:1,width:2},64) == Some(Word {ones:2,unknown:1,width:64});
+example resize(Word {ones:1,unknown:0,width:64},1) == Some(Word {ones:1,unknown:0,width:1});
+example resize(Word {ones:1,unknown:2,width:2},1) admits None;
+example resize(Word {ones:1,unknown:2,width:2},3) forbids Some(Word {ones:1,unknown:2,width:2});
+example resize(Word {ones:2,unknown:1,width:2},1) admits None;
+
+/// Select a nonempty in-range field.
+pub fn extract(a: Word, start: usize, width: usize) -> Option<Word>
+    ensures match result { Some(w) => w.width == width && start < a.width, None => true, };
+example extract(Word {ones:8,unknown:4,width:4},2,2) == Some(Word {ones:2,unknown:1,width:2});
+example extract(Word {ones:0,unknown:0x8000000000000000,width:64},63,1) == Some(Word {ones:0,unknown:1,width:1});
+example extract(Word {ones:4,unknown:0,width:3},3,1) forbids Some(Word {ones:0,unknown:0,width:1});
+example extract(Word {ones:0,unknown:0,width:1},0,0) admits None;
+
+/// Replace a field including its unknown bits.
+pub fn insert(a: Word, start: usize, b: Word) -> Option<Word>
+    ensures match result { Some(w) => w.width == a.width && w.width > 0 && w.width <= 64, None => true, };
+example insert(Word {ones:8,unknown:7,width:4},1,Word {ones:2,unknown:0,width:2}) == Some(Word {ones:12,unknown:1,width:4});
+example insert(Word {ones:3,unknown:0,width:2},0,Word {ones:0,unknown:1,width:2}) == Some(Word {ones:0,unknown:1,width:2});
+example insert(Word {ones:0,unknown:0,width:1},1,Word {ones:1,unknown:0,width:1}) admits None;
+example insert(Word {ones:0,unknown:0,width:1},0,Word {ones:1,unknown:0,width:1}) forbids Some(Word {ones:1,unknown:0,width:2});
+
+/// Complement known bits and keep unknown bits unknown.
+pub fn invert(a: Word) -> Option<Word>
+    ensures match result { Some(w) => w.width == a.width && w.unknown == a.unknown, None => true, };
+example invert(Word {ones:8,unknown:3,width:4}) == Some(Word {ones:4,unknown:3,width:4});
+example invert(Word {ones:0,unknown:0,width:64}) == Some(Word {ones:u64::MAX,unknown:0,width:64});
+example invert(Word {ones:1,unknown:1,width:1}) admits None;
+example invert(Word {ones:0,unknown:1,width:1}) forbids Some(Word {ones:0,unknown:0,width:1});
+
+/// Bitwise AND. Known zero suppresses the corresponding unknown bit.
+pub fn conjunction(a: Word, b: Word) -> Option<Word>
+    ensures match result { Some(w) => w.width == a.width && a.width == b.width, None => true, };
+example conjunction(Word {ones:4,unknown:3,width:3},Word {ones:6,unknown:0,width:3}) == Some(Word {ones:4,unknown:2,width:3});
+example conjunction(Word {ones:0,unknown:1,width:1},Word {ones:0,unknown:0,width:1}) == Some(Word {ones:0,unknown:0,width:1});
+example conjunction(Word {ones:1,unknown:0,width:1},Word {ones:1,unknown:0,width:2}) forbids Some(Word {ones:1,unknown:0,width:1});
+
+/// Bitwise OR. Known one suppresses the corresponding unknown bit.
+pub fn disjunction(a: Word, b: Word) -> Option<Word>
+    ensures match result { Some(w) => w.width == a.width && a.width == b.width, None => true, };
+example disjunction(Word {ones:4,unknown:3,width:3},Word {ones:2,unknown:0,width:3}) == Some(Word {ones:6,unknown:1,width:3});
+example disjunction(Word {ones:0,unknown:1,width:1},Word {ones:0,unknown:1,width:1}) == Some(Word {ones:0,unknown:1,width:1});
+example disjunction(Word {ones:1,unknown:0,width:1},Word {ones:4,unknown:0,width:1}) admits None;
+example disjunction(Word {ones:1,unknown:0,width:1},Word {ones:1,unknown:0,width:2}) forbids Some(Word {ones:1,unknown:0,width:1});
+
+/// Logical shift with zero fill. Shifting by at least the width yields zero.
+pub fn shift(a: Word, amount: usize, left: bool) -> Option<Word>
+    ensures match result { Some(w) => w.width == a.width && w.width > 0 && w.width <= 64, None => true, };
+example shift(Word {ones:5,unknown:2,width:3},1,true) == Some(Word {ones:2,unknown:4,width:3});
+example shift(Word {ones:5,unknown:2,width:3},1,false) == Some(Word {ones:2,unknown:1,width:3});
+example shift(Word {ones:u64::MAX,unknown:0,width:64},64,false) == Some(Word {ones:0,unknown:0,width:64});
+example shift(Word {ones:0,unknown:0,width:0},0,true) forbids Some(Word {ones:0,unknown:0,width:0});
+
+/// Rotate within the declared width, reducing the count modulo that width.
+pub fn rotate_right(a: Word, amount: usize) -> Option<Word>
+    ensures match result { Some(w) => w.width == a.width && w.width > 0 && w.width <= 64, None => true, };
+example rotate_right(Word {ones:1,unknown:2,width:4},5) == Some(Word {ones:8,unknown:1,width:4});
+example rotate_right(Word {ones:1,unknown:0,width:64},64) == Some(Word {ones:1,unknown:0,width:64});
+example rotate_right(Word {ones:0,unknown:0,width:0},1) forbids Some(Word {ones:0,unknown:0,width:0});
+
+/// Concatenate count copies. The result must fit in 64 bits.
+pub fn repeat(a: Word, count: usize) -> Option<Word>
+    ensures match result { Some(w) => w.width > 0 && w.width <= 64, None => true, };
+example repeat(Word {ones:1,unknown:2,width:2},3) == Some(Word {ones:21,unknown:42,width:6});
+example repeat(Word {ones:0,unknown:1,width:1},64) == Some(Word {ones:0,unknown:u64::MAX,width:64});
+example repeat(Word {ones:0,unknown:1,width:1},0) admits None;
+example repeat(Word {ones:1,unknown:0,width:2},33) admits None;
+example repeat(Word {ones:1,unknown:0,width:2},1) forbids Some(Word {ones:1,unknown:0,width:0});

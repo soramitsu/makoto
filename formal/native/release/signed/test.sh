@@ -21,6 +21,7 @@ while read -r name expected; do
     "$checker" "$name" core > out
     [ "$(shasum -a 256 < out | cut -d ' ' -f 1)" = "$expected" ]
 done <<'GOLDEN'
+header-readers b5dbc31f5298e7fce04e444ae20d3bf04e76c7c671f36476473e8972689ce7db
 strings 900515afb3a0d80f888bb1cee0273fddaf7a1bcdb0ca45dc2799252f7e877b02
 spans 1061d6df9d31730c7811667be5874b359ae2e4653b07e45a9376a7f1e052aa67
 tagged ff483e0fedf1a4a918d37299ff0d84e8cf74d1cab12b72f5fb7e0fa5a2ec04d1
@@ -41,12 +42,31 @@ write_field 2679b21273eaee146451b7f728140d521fd19be192009420f1bd0480f1f6bd39
 GOLDEN
 reject() {
     jq -acS "$2" core > bad
-    if "$checker" "$1" bad > out 2> error || [ -s out ]; then
-        echo "unexpected acceptance or partial statement for $1" >&2
+    mode=$1
+    shift 2
+    if "$checker" "$mode" bad "$@" > out 2> error || [ -s out ]; then
+        echo "unexpected acceptance or partial statement for $mode" >&2
         exit 1
     fi
     grep -q 'unsupported signed Core contract' error
 }
+# Preserve ordered option arms, signed binder types and predicate sets.
+"$checker" open-reader core 69 > out
+test "$(shasum -a 256 < out | cut -d ' ' -f 1)" = a26c6ae72e48f6f1814b44a630d57ec25d17e65ea613512d17d19f36b135f1bc
+if "$checker" open-reader core 70 > out 2> error || [ -s out ]; then exit 1; fi
+grep -q 'unsupported signed Core contract' error
+reject header-readers '.fns[70].ensures=[]'
+reject header-readers '.fns[70].ensures[0].origin="Inline"'
+reject header-readers '.fns[71].ensures[0].prop.kind.Match[0].kind={"Int":"0"}'
+reject header-readers '.fns[71].ensures[0].prop.kind.Match[1][1].pattern="Some"'
+reject header-readers '.fns[71].ensures[0].prop.kind.Match[1][0].body.kind={"Local":3}'
+reject header-readers '.fns[71].ensures[0].prop.kind.Match[1][0].body.kind.Binary[0]="Or"'
+reject header-readers '.fns[71].ensures[0].prop.kind.Match[1][0].body.kind={"Int":"-1"}'
+reject header-readers '.types[8].Struct.name.module="changed"'
+reject header-readers '(.spec_fns[]|select(.name.module=="frame" and .name.name=="bounded_metadata").name.module)="other"'
+reject open-reader '.types[7].Struct.name.name="Header"' 69
+reject open-reader '.fns[69].ensures[0].prop.kind.Match[1][0].body.kind={"Local":4}' 69
+reject open-reader '(.spec_fns[]|select(.name.module=="frame" and .name.name=="valid").name.name)="word"' 69
 # Pin text::assign to its linked function ID and four signed clauses.
 "$checker" assign core 153 > out
 test "$(shasum -a 256 < out | cut -d ' ' -f 1)" = 89d42962349c2dcc82d6f652fc4d6085c2ae8c9e4c0d86838bf0abbe5a15f65f
@@ -113,7 +133,7 @@ changed_term public '.fns[67].ensures[0].prop.kind.Match[1][0].pattern.Some.id=2
     9cf1f12bd138029195b44a2cd3ffc1ead75f17ab163b004571a8bc807c9e7c48
 changed_term header-body '.fns[77].body[1].kind.Assign.src.Const.Int.value="77"' \
     9d8dacceb36b4c823eb6d3f4024b26e9e1339c43e7732a69b8c1c734cb0fa4f3
-echo 'Matched 17 signed outputs, 39 rejected edits and six changed terms'
+echo 'Matched 19 signed outputs, 52 rejected edits and six changed terms'
 
 if [ "${SIGNED_CHECK_LEAN:-0}" = 1 ]; then
     # Check the actual translation against the independent wire definition.

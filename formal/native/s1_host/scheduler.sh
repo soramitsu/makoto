@@ -79,7 +79,8 @@ scheduler_echo() {
         echo-workers) set -- "$tree";;
         echo-setup) set -- "$tree" "$(absolute "$worker_tree")";;
         echo-dispatch) set -- "$(absolute "$setup")" "$tree" "$(absolute "$worker_tree")";;
-        echo-worker-clock) set -- "$(absolute "$dispatch")";;
+        # The joined entry imports both the dispatch proof and composition records.
+        echo-worker-clock) set -- "$(absolute "$dispatch")" "$tree";;
         *) fail "unknown scheduler job $task";;
     esac
     mkdir "$work"

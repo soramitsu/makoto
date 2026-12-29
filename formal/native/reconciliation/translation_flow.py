@@ -9,10 +9,10 @@ import re
 
 if __package__:
     from . import decode_syntax as syntax
-    from .sail_preflight import check
+    from .path_evidence import check
 else:
     import decode_syntax as syntax
-    from sail_preflight import check
+    from path_evidence import check
 
 
 SAIL = "function AArch64_TranslateAddress (va, accdesc, aligned, size) = "

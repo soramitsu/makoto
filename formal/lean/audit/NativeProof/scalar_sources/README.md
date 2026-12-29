@@ -39,7 +39,7 @@ Run `bash scalar_sources/test.sh` from the same directory. The fixture
 contains the framed kernel and fourteen selected, content-addressed evidence
 objects from the 2,747-goal archive. The observer and manifest excerpts
 omit unrelated declarations and statements. The length excerpt uses a
-zero definitions digest to exercise the structural screen on a partial
+zero definitions digest to exercise the structural screen on an incomplete
 set. A negative check restores the known digest and requires the missing
 sites to be detected. The recorded hashes cover the original generators'
 Lean output, slot indexes and kernel term.

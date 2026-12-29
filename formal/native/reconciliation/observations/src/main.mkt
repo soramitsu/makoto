@@ -1,0 +1,572 @@
+// Recover single-bit register getters, the default constraint replies,
+// and the three gates used before executing a memory operation.
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::bytes::ends_with;
+use std::bytes::find;
+use std::bytes::concat;
+use std::bytes::occurrences;
+use std::byte_fields::trim_ascii;
+use std::byte_fields::identifier;
+use std::byte_fields::digit_run;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::entry;
+use std::byte_pool::size;
+use std::byte_pool::locate;
+use std::byte_pool::ordered;
+use std::byte_pattern::search;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::decimal::digits;
+use std::decimal::parse_u64;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json::count;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_value::same_encoded;
+use std::json_string::encode;
+use std::json_text::compact;
+use std::source_text::words;
+use std::source_text::replace_unique;
+use std::source_text::replace_all;
+use std::source_tokens::block;
+use std::template::named_captures;
+use std::file_args::read_argument;
+
+fn quote(out: &mut Writer, text: &[u8]) -> Option<()> uses alloc {
+    let q = encode(&text)?;
+    put(&mut out,&q);
+    Some(())
+}
+
+fn ident(s: &[u8]) -> bool {
+    match identifier(&s,0) {
+        Some(t) => t.start == 0 && t.end == s.len(),
+        None => false,
+    }
+}
+
+// Match repeated return values, cleanup targets and exception labels by
+// name. A capture may not consume another declaration or statement.
+fn binds(raw: &[u8], template: &[u8]) -> Option<()> uses alloc {
+    let text = words(&raw)?;
+    let fields = named_captures(&text,&template)?;
+    for i in 0usize..fields.values.len() {
+        if i >= fields.names.len() || i >= fields.values.len() { return None; }
+        if starts_with(&fields.names[i],b"z") {
+            if fields.values[i].len() < 2 || !starts_with(&fields.values[i],b"z") ||
+               !ident(&fields.values[i]) { return None; }
+        } else {
+            let s = digit_run(&fields.values[i],0,10)?;
+            if s.start != 0 || s.end != fields.values[i].len() { return None; }
+        }
+    }
+    Some(())
+}
+
+fn bit(base: &[u8], reg: &[u8], key: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let head = concat(b"bitfield ",&reg)?;
+    let label = concat(&head,b"_Type : bits(64) =")?;
+    let start = find(&base,&label,0);
+    if start >= base.len() || label.len() >= base.len()-start ||
+       find(&base,&label,start+1) != base.len() { return None; }
+    let after = start+label.len();
+    let i = find(&base,b"{",after);
+    if i < after || i >= base.len() { return None; }
+    let gap = trim_ascii(&base[after..i]);
+    if gap.start != gap.end { return None; }
+    let end = find(&base,b"}",i);
+    if end <= i || end >= base.len() { return None; }
+    let fields = copy(&base[i+1..end])?;
+    let target = concat(&key,b" : @d@..@d@")?;
+    let hit = search(&fields,&target,0)?;
+    if hit.captures.len() != 2 || !equal(&hit.captures[0],&hit.captures[1]) ||
+       parse_u64(&hit.captures[0])? >= 64 { return None; }
+    let more = search(&fields,&target,hit.end)?;
+    if more.start < fields.len() { return None; }
+    if hit.start > 0 && hit.start <= fields.len() {
+        let before = fields[hit.start-1];
+        if ident(&fields[hit.start-1..hit.start]) || before == 46 { return None; }
+    }
+    if hit.end < fields.len() && ident(&fields[hit.end..hit.end+1]) { return None; }
+    copy(&hit.captures[0])
+}
+
+fn getter(base: &[u8], reg: &[u8], key: &[u8], raw: &[u8]) -> Option<u64> uses alloc {
+    let n = bit(&base,&reg,&key)?;
+    let form = b"uint64_t z_get_REG_Type_KEY(struct zREG_Type zv) { __label__ end_function_@exit@, end_block_exception_@err@; uint64_t @zret@; uint64_t @ztmp@; @ztmp@ = zv.zbits; @zret@ = (safe_rshift(UINT64_MAX, 64 - 1) & (@ztmp@ >> INT64_C(BIT))); end_function_@exit@: ; return @zret@; end_block_exception_@err@: ; return UINT64_C(0xdeadc0de); }";
+    let a = replace_all(&form,b"REG",&reg)?;
+    let b = replace_unique(&a,b"KEY",&key)?;
+    let c = replace_unique(&b,b"BIT",&n)?;
+    binds(&raw,&c)?;
+    parse_u64(&n)
+}
+
+fn getters(d: &[u8], base: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let names = array_offsets(&d,item(&d,0,0))?;
+    let bodies = array_offsets(&d,item(&d,0,1))?;
+    if names.len() != 6 || bodies.len() != names.len() { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..names.len() {
+        if i >= names.len() || i >= bodies.len() { return None; }
+        let reg = string(&d,item(&d,names[i],0))?;
+        let key = string(&d,item(&d,names[i],1))?;
+        if !ident(&reg) || !ident(&key) { return None; }
+        let raw = string(&d,bodies[i])?;
+        let n = getter(&base,&reg,&key,&raw)?;
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,b"[\"state.");
+        put(&mut out,&reg);
+        put(&mut out,b"[");
+        put(&mut out,&key);
+        put(&mut out,b"]\",");
+        quote(&mut out,&reg)?;
+        put(&mut out,b",");
+        number(&mut out,n);
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]\n");
+    finish(out)
+}
+
+fn constraint(d: &[u8], bodies: usize) -> Option<()> uses alloc {
+    let simple = b"enum zConstraint FN(unit @zarg@) { __label__ end_function_@exit@, end_block_exception_@err@; enum zConstraint @zret@; @zret@ = VALUE; end_function_@exit@: ; return @zret@; end_block_exception_@err@: ; return zConstraint_ADDITIONAL_DECODE; }";
+    let call = b"enum zConstraint zConstrainUnpredictable(enum zUnpredictable zwhich) { __label__ cleanup_@jump@, end_cleanup_@next@, end_function_@exit@, end_block_exception_@err@; enum zConstraint @zret@; @zret@ = z__UNKNOWN_Constraint(UNIT); goto cleanup_@jump@; goto end_cleanup_@next@; cleanup_@jump@: ; goto end_function_@exit@; end_cleanup_@next@: ; end_function_@exit@: ; return @zret@; end_block_exception_@err@: ; return zConstraint_ADDITIONAL_DECODE; }";
+    let a = replace_unique(&simple,b"FN",b"zundefined_Constraint")?;
+    let b = replace_unique(&simple,b"FN",b"z__UNKNOWN_Constraint")?;
+    let first = replace_unique(&a,b"VALUE",b"zConstraint_NONE")?;
+    let second = replace_unique(&b,b"VALUE",b"zundefined_Constraint(UNIT)")?;
+    let defs = array_offsets(&d,bodies)?;
+    if defs.len() != 3 { return None; }
+    for i in 0usize..3 {
+        if i >= defs.len() { return None; }
+        let raw = string(&d,defs[i])?;
+        let text = std::source_text::strip_c_comments(&raw)?;
+        if i == 0 { binds(&text,&first)?; }
+        else if i == 1 { binds(&text,&second)?; }
+        else { binds(&text,&call)?; }
+    }
+    Some(())
+}
+
+fn level(text: &[u8], model: &[u8], i: usize) -> Option<Vec<u8>> uses alloc {
+    let levels = b"00011011";
+    if i > 3 { return None; }
+    let idx = digits(i as u64)?;
+    let name = concat(b"EL",&idx)?;
+    let bits = concat(b"0b",&levels[2*i..2*i+2])?;
+    let raw = replace_unique(b"let EL : bits(2) = B\n",b"EL",&name)?;
+    let src = replace_unique(&raw,b"B",&bits)?;
+    if find(&text,&src,0) >= text.len() { return None; }
+    let target = concat(b"z",&name)?;
+    let key = concat(&target,b" = ")?;
+    let at = find(&model,&key,0);
+    if at >= model.len() || key.len() > model.len()-at ||
+       find(&model,&key,at+1) < model.len() { return None; }
+    let hit = search(&model,b"zgsz3@d@;",at+key.len())?;
+    if hit.start != at+key.len() || hit.end <= hit.start || hit.end > model.len() {
+        return None;
+    }
+    let expected = replace_unique(b" = UINT64_C(B);\n  ",b"B",&bits)?;
+    let assign = concat(&model[hit.start..hit.end-1],&expected)?;
+    if at < assign.len() || !equal(&model[at-assign.len()..at],&assign) { return None; }
+    Some(target)
+}
+
+fn choices(d: &[u8], text: &[u8], model: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let src = b"function ConstrainUnpredictable which = {\n    return(__UNKNOWN_Constraint())\n}";
+    let unknown = b"function __UNKNOWN_Constraint () = undefined\n";
+    if find(&text,&src,0) >= text.len() || find(&text,&unknown,0) >= text.len() ||
+       !is_value(&d,item(&d,0,2),b"\"Constraint_NONE\"") { return None; }
+    constraint(&d,item(&d,0,1))?;
+    let oracles = array_offsets(&d,item(&d,0,0))?;
+    let mut keys = pool();
+    let mut out = writer();
+    put(&mut out,b"{");
+    for i in 0usize..oracles.len() {
+        if i >= oracles.len() { return None; }
+        let name = string(&d,oracles[i])?;
+        if !starts_with(&name,b"zUnpredictable_") { continue; }
+        if !ident(&name) { return None; }
+        let n = size(&keys);
+        let id = intern(&mut keys,&name)?;
+        if id != n { return None; }
+        if n > 0 { put(&mut out,b","); }
+        quote(&mut out,&name)?;
+        put(&mut out,b":0");
+    }
+    if size(&keys) != 7 { return None; }
+    for i in 0usize..4 {
+        let name = level(&text,&model,i)?;
+        put(&mut out,b",");
+        quote(&mut out,&name)?;
+        put(&mut out,b":");
+        number(&mut out,i as u64);
+    }
+    put(&mut out,b"}\n");
+    finish(out)
+}
+
+
+// Find the first operator outside the inner expressions. Splitting the
+// first occurrence preserves the source reader's right-associated booleans.
+fn split(s: &[u8], op: &[u8]) -> Option<usize> {
+    let mut i = 0usize;
+    while i < s.len()
+        decreases s.len()-i
+    {
+        if s[i] == 40 {
+            let inner = block(&s,i,40,41)?;
+            if inner.next <= i || inner.next > s.len() { return None; }
+            i = inner.next;
+        } else {
+            if s[i] == 41 { return None; }
+            if starts_with(&s[i..s.len()],&op) { return Some(i); }
+            i += 1;
+        }
+    }
+    Some(s.len())
+}
+
+fn read_leaf(out: &mut Writer, key: &[u8], state: bool, lowered: bool)
+    -> Option<()> uses alloc {
+    if lowered {
+        put(&mut out,b"[\"reply\",");
+        if state {
+            let name = concat(b"state.",&key)?;
+            quote(&mut out,&name)?;
+        } else { quote(&mut out,&key)?; }
+    } else {
+        if state { put(&mut out,b"[\"state\","); } else { put(&mut out,b"[\"id\","); }
+        quote(&mut out,&key)?;
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn leaf(out: &mut Writer, s: &[u8], lowered: bool) -> Option<()> uses alloc {
+    if equal(&s,b"PSTATE.EL") { return read_leaf(&mut out,b"EL",true,lowered); }
+    if equal(&s,b"EL2Enabled()") || equal(&s,b"IsHCRXEL2Enabled()") || equal(&s,b"IsInHost()") {
+        if s.len() <= 2 { return None; }
+        let name = concat(b"z",&s[0..s.len()-2])?;
+        return read_leaf(&mut out,&name,true,lowered);
+    }
+    if equal(&s,b"HCR_EL2[TGE]") || equal(&s,b"HCR_EL2[E2H]") || equal(&s,b"HCRX_EL2[MSCEn]") ||
+       equal(&s,b"SCTLR_EL2[MSCEn]") || equal(&s,b"SCTLR_EL1[MSCEn]") || equal(&s,b"SCTLR_EL1[UMA]") {
+        return read_leaf(&mut out,&s,true,lowered);
+    }
+    if s.len() == 3 && starts_with(&s,b"EL") && s[2] >= 48 && s[2] <= 51 {
+        let name = concat(b"z",&s)?;
+        return read_leaf(&mut out,&name,false,lowered);
+    }
+    if equal(&s,b"0b0") || equal(&s,b"0b1") {
+        if lowered {
+            if equal(&s,b"0b0") { put(&mut out,b"[\"bits\",1,0]"); }
+            else { put(&mut out,b"[\"bits\",1,1]"); }
+        } else {
+            put(&mut out,b"[\"lit\",");
+            quote(&mut out,&s)?;
+            put(&mut out,b"]");
+        }
+        return Some(());
+    }
+    if !lowered && (equal(&s,b"true") || equal(&s,b"false")) {
+        put(&mut out,b"[\"bool\",");
+        quote(&mut out,&s)?;
+        put(&mut out,b"]");
+        return Some(());
+    }
+    None
+}
+
+fn expr(out: &mut Writer, s: &[u8], lowered: bool, depth: usize)
+    -> Option<()> uses alloc decreases depth
+{
+    if depth == 0 || s.len() == 0 { return None; }
+    for priority in 0usize..3 {
+        let op = if priority == 0 { copy(b" | ")? }
+            else if priority == 1 { copy(b" & ")? }
+            else { copy(b" == ")? };
+        let i = split(&s,&op)?;
+        if i >= s.len() { continue; }
+        if op.len() >= s.len()-i { return None; }
+        if priority == 0 { put(&mut out,b"[\"or\","); }
+        else if priority == 1 { put(&mut out,b"[\"and\","); }
+        else { put(&mut out,b"[\"eq\","); }
+        expr(&mut out,&s[0..i],lowered,depth-1)?;
+        put(&mut out,b",");
+        expr(&mut out,&s[i+op.len()..s.len()],lowered,depth-1)?;
+        put(&mut out,b"]");
+        return Some(());
+    }
+    if s.len() >= 2 && s[0] == 40 && s[s.len()-1] == 41 {
+        return expr(&mut out,&s[1..s.len()-1],lowered,depth-1);
+    }
+    if s.len() > 10 && starts_with(&s,b"not_bool(") && s[s.len()-1] == 41 {
+        if lowered { put(&mut out,b"[\"eq\","); }
+        else { put(&mut out,b"[\"not\","); }
+        expr(&mut out,&s[9..s.len()-1],lowered,depth-1)?;
+        if lowered { put(&mut out,b",[\"num\",0]"); }
+        put(&mut out,b"]");
+        return Some(());
+    }
+    leaf(&mut out,&s,lowered)
+}
+
+fn predicate(s: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    expr(&mut out,&s,false,128)?;
+    finish(out)
+}
+
+fn location(n: u64) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"src/v8_base.sail:");
+    number(&mut out,n);
+    put(&mut out,b".8-");
+    number(&mut out,n);
+    put(&mut out,b".32");
+    finish(out)
+}
+
+// Decode the source independently. Compare each test to the corresponding
+// resolved C branch and require the exact exception origin and payload.
+fn gate(d: &[u8], base: &[u8], code: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if find(&code,b" = UNIT;\nend_function_",0) >= code.len() { return None; }
+    let defn = std::source_text::unique_declaration(&base,b"function CheckMOPSEnabled",true)?;
+    let i = find(&base,&defn,0);
+    if i >= base.len() { return None; }
+    let line = occurrences(&base[0..i],b"\n") as u64;
+    if line > u64::MAX-9 { return None; }
+    let pattern = b"function CheckMOPSEnabled () = {\n    if @a@ then {\n        throw(Error_Undefined())\n    };\n    if @b@ then {\n        throw(Error_Undefined())\n    };\n    if @c@ then {\n        throw(Error_Undefined())\n    };\n    ()\n}";
+    let tests = named_captures(&defn,&pattern)?;
+    let observed = item(&d,0,0);
+    if count(&d,observed)? != 2 || !is_value(&d,item(&d,observed,1),b"[]") { return None; }
+    let exits = array_offsets(&d,item(&d,observed,0))?;
+    let guards = array_offsets(&d,item(&d,0,1))?;
+    if tests.values.len() != 3 || exits.len() != 3 || guards.len() != 3 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for n in 0usize..3 {
+        if n >= guards.len() || n >= exits.len() || n >= tests.values.len() { return None; }
+        let tag = location(line+3+3*(n as u64))?;
+        let record = exits[n];
+        let arm = guards[n];
+        if count(&d,record)? != 4 || count(&d,arm)? != 4 ||
+           !is_value(&d,item(&d,record,0),b"\"Undefined\"") ||
+           !is_value(&d,item(&d,record,1),b"\"\"") ||
+           !is_value(&d,item(&d,record,3),b"0") ||
+           !is_value(&d,item(&d,arm,0),b"\"Undefined\"") ||
+           !is_value(&d,item(&d,arm,1),b"\"\"") ||
+           !is_value(&d,item(&d,arm,2),b"true") { return None; }
+        let span = string(&d,item(&d,record,2))?;
+        let term = predicate(&tests.values[n])?;
+        if !equal(&span,&tag) || !same_encoded(&d,item(&d,arm,3),&term,0) { return None; }
+        if n != 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        expr(&mut out,&tests.values[n],true,128)?;
+        put(&mut out,b",");
+        quote(&mut out,&span)?;
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]\n");
+    finish(out)
+}
+
+fn calls(out: &mut Writer, d: &[u8], pos: usize) -> Option<()> uses alloc {
+    let groups = member_offsets(&d,pos)?;
+    let mut count = 0usize;
+    let mut first = true;
+    put(&mut out,b"[");
+    for i in 0usize..groups.len() {
+        if i >= groups.len() { return None; }
+        let events = array_offsets(&d,item(&d,groups[i].value,2))?;
+        for j in 0usize..events.len() {
+            if j >= events.len() { return None; }
+            let action = item(&d,events[j],3);
+            if !is_value(&d,item(&d,action,0),b"\"helper\"") { continue; }
+            let key = string(&d,item(&d,action,1))?;
+            if equal(&key,b"CheckMOPSEnabled") {
+                if count >= 40 { return None; }
+                count += 1;
+            } else {
+                if !first { put(&mut out,b","); }
+                quote(&mut out,&key)?;
+                first = false;
+            }
+        }
+    }
+    if count != 40 { return None; }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn covered(keys: &mut Pool, d: &[u8], pos: usize, expected: usize)
+    -> Option<()> uses alloc {
+    let data = array_offsets(&d,pos)?;
+    if data.len() != expected { return None; }
+    for i in 0usize..data.len() {
+        if i >= data.len() { return None; }
+        let key = string(&d,item(&d,data[i],0))?;
+        let n = size(&keys);
+        let id = intern(&mut keys,&key)?;
+        if n != id { return None; }
+    }
+    Some(())
+}
+
+// The path inventory can use the installed feature and condition handlers.
+// The MOPS body itself receives only the constants and register getters.
+fn summary(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let wrappers = item(&d,0,1);
+    if unsigned(&d,field(&d,wrappers,b"HaveSME"))? != 233 { return None; }
+    let mut known = pool();
+    covered(&mut known,&d,item(&d,0,3),6)?;
+    covered(&mut known,&d,item(&d,0,4),11)?;
+    let mut missing = pool();
+    let mut aliases = pool();
+    let mut out = writer();
+    put(&mut out,b"[{");
+    for n in 0usize..2 {
+        let index = if n == 0 { 0usize } else { 5usize };
+        let keys = array_offsets(&d,item(&d,0,index))?;
+        for i in 0usize..keys.len() {
+            if i >= keys.len() { return None; }
+            let name = string(&d,keys[i])?;
+            if n == 0 && starts_with(&name,b"state.zHave") {
+                if name.len() <= 7 || !ident(&name[7..name.len()]) { return None; }
+                let id = unsigned(&d,field(&d,wrappers,&name[7..name.len()]))?;
+                if id >= 258 { return None; }
+                let before = size(&aliases);
+                let row = intern(&mut aliases,&name)?;
+                if row != before { return None; }
+                if row != 0 { put(&mut out,b","); }
+                quote(&mut out,&name)?;
+                put(&mut out,b":");
+                number(&mut out,id);
+            } else if n == 0 && (equal(&name,b"condition") || equal(&name,b"feature")) {
+                continue;
+            } else {
+                match locate(&known,&name) {
+                    Some(_) => {},
+                    None => { let unused = intern(&mut missing,&name)?; },
+                }
+            }
+        }
+    }
+    if size(&aliases) != 71 { return None; }
+    put(&mut out,b"},[");
+    let order = ordered(&missing)?;
+    for j in 0usize..order.len() {
+        if j >= order.len() { return None; }
+        if j != 0 { put(&mut out,b","); }
+        let name = entry(&missing,order[j])?;
+        quote(&mut out,&name)?;
+    }
+    put(&mut out,b"],");
+    calls(&mut out,&d,item(&d,0,2))?;
+    put(&mut out,b"]\n");
+    finish(out)
+}
+
+fn column(d: &[u8], col: usize, items: usize) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&d,item(&d,0,col))?;
+    if rows.len() != items { return None; }
+    let mut out = writer();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let pos = rows[i];
+        let key = string(&d,item(&d,pos,0))?;
+        if i != 0 {
+            if col == 0 || col == 3 { put(&mut out,b",\n  "); }
+            else { put(&mut out,b", "); }
+        }
+        if col == 3 {
+            if !starts_with(&key,b"e") { return None; }
+            let k = digit_run(&key,1,10)?;
+            if k.end != key.len() { return None; }
+            put(&mut out,b"\xe2\x9f\xa8");
+            put(&mut out,&key);
+            put(&mut out,b",.raise (.error \"Undefined\" \"\" ");
+            let span = string(&d,item(&d,pos,1))?;
+            quote(&mut out,&span)?;
+            put(&mut out,b")\xe2\x9f\xa9");
+        } else {
+            put(&mut out,b"(");
+            quote(&mut out,&key)?;
+            put(&mut out,b",");
+            if col == 0 { put(&mut out,b"\xe2\x9f\xa8"); }
+            if col == 2 {
+                let field = string(&d,item(&d,pos,1))?;
+                quote(&mut out,&field)?;
+                put(&mut out,b",");
+            }
+            let idx = if col == 2 { 2usize } else { 1usize };
+            number(&mut out,unsigned(&d,item(&d,pos,idx))?);
+            if col == 0 { put(&mut out,b",by decide\xe2\x9f\xa9"); }
+            put(&mut out,b")");
+        }
+    }
+    finish(out)
+}
+
+fn render(d: &[u8], defs: &[u8], template: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if !ends_with(&defs,b"\n") { return None; }
+    let aliases = column(&d,0,71)?;
+    let constants = column(&d,1,11)?;
+    let fields = column(&d,2,6)?;
+    let events = column(&d,3,3)?;
+    let a = replace_unique(&template,b"@ALIASES@",&aliases)?;
+    let b = replace_unique(&a,b"@CONSTANTS@",&constants)?;
+    let c = replace_unique(&b,b"@GETTERS@",&fields)?;
+    let e = replace_unique(&c,b"@EVENTS@",&events)?;
+    replace_unique(&e,b"@DEFS@",&defs)
+}
+
+fn handle() -> Option<Vec<u8>> uses alloc,fs,env {
+    let mut name = [0u8;32];
+    let n = os_arg(1,&mut name);
+    if n <= 0 { return None; }
+    let mode = copy(&name[0..n as usize])?;
+    let raw = read_argument(2,128*1024*1024)?;
+    let d = compact(&raw)?;
+    if equal(&mode,b"predicate") {
+        let s = string(&d,0)?;
+        return predicate(&s);
+    }
+    if equal(&mode,b"summary") { return summary(&d); }
+    let src = read_argument(3,64*1024*1024)?;
+    if equal(&mode,b"render") {
+        let template = read_argument(4,65536)?;
+        return render(&d,&src,&template);
+    }
+    if equal(&mode,b"getters") { return getters(&d,&src); }
+    if equal(&mode,b"gate") {
+        let code = read_argument(4,1048576)?;
+        return gate(&d,&src,&code);
+    }
+    if equal(&mode,b"choices") {
+        let model = read_argument(4,512*1024*1024)?;
+        return choices(&d,&src,&model);
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match handle() {
+        Some(out) => { print_bytes(&out); 0 },
+        None => { eprint_bytes(b"invalid decoder observations\n"); 1 },
+    }
+}

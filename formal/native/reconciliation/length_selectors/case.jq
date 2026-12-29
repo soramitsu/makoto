@@ -1,0 +1,83 @@
+# A first match with two explicit arms, one assertion and a unit default.
+[
+  "let 'VL = CurrentVL_read()",
+  "match VL {",
+  "128 => {",
+  "assert(constraint(8 == 8))",
+  "execute_example(128)",
+  "},",
+  "256 => {",
+  "execute_example(256)",
+  "},",
+  "_ => ()",
+  "}"
+] as $source |
+[
+  "unit zdecode_example(unit zgsz31)",
+  "{",
+  "__label__ case_2, finish_match_1, end_function_7, end_block_exception_8;",
+  "unit zcb;",
+  "int64_t ztmp;",
+  "ztmp = zCurrentVL_read(UNIT);",
+  "{",
+  "__label__ case_4, case_5, case_6, finish_match_3;",
+  "int64_t zVL;",
+  "zVL = ztmp;",
+  "unit zu;",
+  "{",
+  "int64_t zx;",
+  "zx = zVL;",
+  "bool zyes;",
+  "zyes = (zx == INT64_C(128));",
+  "@unless zyes case_4",
+  "{",
+  "za = sail_assert(true, \"src/example.sail:1.1\");",
+  "zu = zexecute_example(INT64_C(128));",
+  "if (have_exception) {",
+  "goto end_block_exception_8;",
+  "}",
+  "}",
+  "goto finish_match_3;",
+  "}",
+  "case_4: ;",
+  "{",
+  "int64_t zy;",
+  "zy = zVL;",
+  "bool zz;",
+  "zz = (zy == INT64_C(256));",
+  "@unless zz case_5",
+  "{",
+  "zu = zexecute_example(INT64_C(256));",
+  "if (have_exception) {",
+  "goto end_block_exception_8;",
+  "}",
+  "}",
+  "goto finish_match_3;",
+  "}",
+  "case_5: ;",
+  "{",
+  "zu = UNIT;",
+  "goto finish_match_3;",
+  "}",
+  "case_6: ;",
+  "finish_match_3: ;",
+  "zcb = zu;",
+  "goto finish_match_1;",
+  "}",
+  "case_2: ;",
+  "sail_match_failure(\"decode_example\");",
+  "finish_match_1: ;",
+  "end_function_7: ;",
+  "return zcb;",
+  "end_block_exception_8: ;",
+  "return UNIT;",
+  "}"
+] as $code |
+[[[["VL","128"],1,true]],[[["VL","128"],1,false],[["VL","256"],1,true]]] as $sail |
+# The caller normally gets these predicates from the guarded-write parser.
+[range(0; $code|length) |
+  if . == 19 then [["zyes",16,true]]
+  elif . == 34 then [["zyes",16,false],["zz",32,true]]
+  else [] end
+] as $paths |
+[[$source,$sail,$code,$paths,0,[],[1,0,"let 'VL = CurrentVL_read();"]]]

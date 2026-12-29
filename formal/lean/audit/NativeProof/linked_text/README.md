@@ -15,13 +15,13 @@ The observer regenerates the raw declarations and propositions from
 source. The binder verifies the reviewed declaration hashes, the
 standalone inventory and every goal digest, including the linked goals
 outside String. It then substitutes each String proposition exactly once
-and checks for an executed axiom check on the same theorem.
+and checks for an executed assumption check on the same theorem.
 
 The linked inventory must have the same 206 String IDs, classes and
 statements. Its goal hashes include the actual declarations of that
 package. Lean elaborates each module under those declarations and
 leanchecker replays it. The controls change the ordered inventory,
-propositions, theorem slots and axiom checks, then restore the exact
+propositions, theorem slots and assumption checks, then restore the exact
 original bytes.
 
 The [coverage driver](../linked_library_coverage.sh) uses the same binder

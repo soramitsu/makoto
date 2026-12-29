@@ -1,0 +1,777 @@
+// A64 scalar conversion programs and independent register observations.
+// The only descriptor input is the ordered list of checked decoder clauses.
+mod scalar;
+mod half_check;
+use half_check::check_half;
+use scalar::integer;
+use std::arm64_encoding::move_immediate;
+use std::binary_conversion::from_integer;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::entry;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::byte_writer::words64_le;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::json_object::checked;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::little_endian::load32;
+use std::little_endian::store32;
+use std::little_endian::store64;
+use std::statistics::sort_u64;
+
+const TO_INT: usize = 0;
+const TO_FP: usize = 1;
+const MOV_TO_INT: usize = 2;
+const MOV_TO_FP: usize = 3;
+const JS: usize = 4;
+const JS_WORD: u32 = 0x1e7e0000;
+const FPCR: u32 = 0xd51b4400;
+const FPSR: u32 = 0xd51b4420;
+const NZCV: u32 = 0xd51b4200;
+const CPTR: u32 = 0xd51e1140;
+
+struct Form {
+    word: u32,
+    tag: u64,
+    name: usize,
+    fsize: u32,
+    target: u32,
+    op: usize,
+    uns: bool,
+    high: bool,
+    mode: u8,
+    valid: bool,
+}
+
+struct Table {
+    rows: Vec<Form>,
+    names: Pool,
+    // One-based positions keyed by sf, ftype and rmode:opcode.
+    ids: [usize;256],
+}
+
+fn classify(w: u32, tag: u64, name: usize) -> Option<Form> {
+    let wide = (w >> 31) != 0;
+    let i = if wide { 64u32 } else { 32u32 };
+    let widths = [32u32,64,128,16];
+    let k = ((w >> 22)&3) as usize;
+    if k >= 4 { return None; }
+    let width = widths[k];
+    let mode = ((w >> 19)&3) as u8;
+    let group = (w >> 17)&3;
+    let odd = (w & 0x10000) != 0;
+    let mut f = Form { word:w,tag:tag,name:name,target:i,fsize:width,op:TO_INT,uns:odd,
+                       high:false,mode:mode,valid:width != 128 };
+    if w == JS_WORD {
+        f.op = JS;
+        f.uns = false;
+        return Some(f);
+    }
+    if group == 3 {
+        f.high = mode == 1;
+        f.mode = 0;
+        f.valid = (mode == 0 && (width == 16 || width == i)) ||
+                  (mode == 1 && wide && width == 128);
+        if f.high { f.fsize = 64; }
+        f.op = if odd { MOV_TO_FP } else { MOV_TO_INT };
+        f.uns = false;
+        return Some(f);
+    }
+    if group != 0 && mode != 0 { return None; }
+    if group == 1 { f.op = TO_FP; }
+    if group == 2 { f.mode = 4; }
+    Some(f)
+}
+
+fn name_id(names: &mut Pool, key: &[u8]) -> Option<usize> uses alloc {
+    if key.len() < 9 || !starts_with(&key,b"decode_") { return None; }
+    for i in 7usize..key.len() {
+        if i >= key.len() { return None; }
+        if key[i] == 95 {
+            if i == 7 { return None; }
+            let id = intern(&mut names,&key[7..i])?;
+            return Some(id);
+        }
+        if key[i] < 97 || key[i] > 122 { return None; }
+    }
+    None
+}
+
+fn pattern(mask: &[u8]) -> Option<[u32;2]> {
+    if mask.len() != 32 { return None; }
+    let mut bits = 0u32;
+    let mut fixed = 0u32;
+    for j in 0usize..32 {
+        if j >= mask.len() { return None; }
+        let bit = 1u32 <<% ((31-j) as u32);
+        if mask[j] == 46 {
+            if (bit & 0x80df03ff) == 0 { return None; }
+        } else {
+            if j >= 22 || (mask[j] != 48 && mask[j] != 49) { return None; }
+            fixed = fixed | bit;
+            if mask[j] == 49 { bits = bits | bit; }
+        }
+    }
+    if bits & 0x7f20fc00 != 0x1e200000 { return None; }
+    Some([bits,fixed])
+}
+
+fn descriptors(doc: &[u8]) -> Option<Table> uses alloc {
+    let clauses = array_offsets(&doc,0)?;
+    if clauses.len() != 14 { return None; }
+    let mut table = Table { rows:vec_new(),names:pool(),ids:[0usize;256] };
+    let mut patterns = [[0u32;2];14];
+    let mut tags = [0u64;14];
+    for i in 0usize..14 {
+        if i >= clauses.len() { return None; }
+        let fields = array_offsets(&doc,clauses[i])?;
+        if fields.len() != 3 { return None; }
+        let tag = unsigned(&doc,fields[0])?;
+        let key = string(&doc,fields[1])?;
+        let mask = string(&doc,fields[2])?;
+        let id = name_id(&mut table.names,&key)?;
+        if id != i || tag != 284 + i as u64 { return None; }
+        patterns[i] = pattern(&mask)?;
+        tags[i] = tag;
+    }
+    let mut accepted = 0usize;
+    for i in 0usize..256 {
+        let bits = i as u32;
+        let w = 0x1e200000u32 | ((bits >> 7) <<% 31) |
+                (((bits >> 5)&3) <<% 22) | ((bits & 31) <<% 16);
+        for k in 0usize..14 {
+            if (w & patterns[k][1]) != patterns[k][0] { continue; }
+            if i >= 256 || table.ids[i] != 0 || table.rows.len() >= 129 { return None; }
+            let form = classify(w,tags[k],k)?;
+            if form.valid {
+                if accepted >= 83 { return None; }
+                accepted += 1;
+            }
+            table.ids[i] = table.rows.len()+1;
+            let ok = vec_try_reserve(&mut table.rows,1);
+            if !ok { return None; }
+            vec_push(&mut table.rows,form);
+        }
+    }
+    if accepted != 83 || table.rows.len() != 129 { return None; }
+    Some(table)
+}
+
+fn op_name(out: &mut Writer, op: usize) -> Option<()> uses alloc {
+    match op {
+        0 => put(&mut out,b"to_int"),
+        1 => put(&mut out,b"to_fp"),
+        2 => put(&mut out,b"mov_to_int"),
+        3 => put(&mut out,b"mov_to_fp"),
+        4 => put(&mut out,b"js"),
+        _ => { return None; },
+    }
+    Some(())
+}
+
+fn boolean(out: &mut Writer, flag: bool) uses alloc {
+    if flag { put(&mut out,b"true"); } else { put(&mut out,b"false"); }
+}
+
+fn emit_form(out: &mut Writer, f: &Form, names: &Pool) -> Option<()> uses alloc {
+    put(&mut out,b"{\"fsize\":");
+    number(&mut out,f.fsize as u64);
+    put(&mut out,b",\"high\":");
+    boolean(&mut out,f.high);
+    put(&mut out,b",\"isize\":");
+    number(&mut out,f.target as u64);
+    put(&mut out,b",\"mode\":");
+    number(&mut out,f.mode as u64);
+    put(&mut out,b",\"name\":\"");
+    let name = entry(&names,f.name)?;
+    put(&mut out,&name);
+    put(&mut out,b"\",\"op\":\"");
+    op_name(&mut out,f.op)?;
+    put(&mut out,b"\",\"tag\":");
+    number(&mut out,f.tag);
+    put(&mut out,b",\"unsigned\":");
+    boolean(&mut out,f.uns);
+    put(&mut out,b",\"valid\":");
+    boolean(&mut out,f.valid);
+    put(&mut out,b",\"word\":");
+    number(&mut out,f.word as u64);
+    put(&mut out,b"}");
+    Some(())
+}
+
+fn emit_forms(table: &Table) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[");
+    for j in 0usize..table.rows.len() {
+        if j >= table.rows.len() { return None; }
+        if j > 0 { put(&mut out,b","); }
+        emit_form(&mut out,&table.rows[j],&table.names)?;
+    }
+    put(&mut out,b"]\n");
+    finish(out)
+}
+
+// State slots 0..15 are the control words, 16..46 hold X0..X30,
+// and 47..110 hold the low and high halves of the 32 vector registers.
+struct Machine {
+    state: [u64;111],
+    counts: [u64;25],
+    order: [usize;25],
+    used: usize,
+}
+
+fn reset() -> Machine {
+    let mut words = [0u64;111];
+    words[4] = 3;
+    words[5] = 1;
+    words[14] = 1;
+    words[15] = 1;
+    Machine { state:words,counts:[0u64;25],order:[0usize;25],used:0 }
+}
+
+fn count(m: &mut Machine, key: usize) -> Option<()> {
+    if key >= 25 || m.counts[key] >= 512 { return None; }
+    if m.counts[key] == 0 {
+        if m.used >= 25 { return None; }
+        m.order[m.used] = key;
+        m.used += 1;
+    }
+    m.counts[key] += 1;
+    Some(())
+}
+
+fn summary(m: &Machine, names: &Pool, steps: u64) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"{\"steps\":");
+    number(&mut out,steps);
+    for i in 0usize..m.used {
+        if i >= 25 { return None; }
+        let key = m.order[i];
+        if key >= 25 { return None; }
+        put(&mut out,b",\"");
+        if key < 5 { op_name(&mut out,key)?; }
+        else if key == 5 { put(&mut out,b"IOC"); }
+        else if key == 6 { put(&mut out,b"OFC"); }
+        else if key == 7 { put(&mut out,b"IXC"); }
+        else if key == 8 { put(&mut out,b"IDC"); }
+        else if key == 9 { put(&mut out,b"bad encoding"); }
+        else if key == 10 { put(&mut out,b"CPTR_EL3 trap"); }
+        else {
+            let name = entry(&names,key-11)?;
+            put(&mut out,&name);
+            put(&mut out,b" accepted");
+        }
+        put(&mut out,b"\":");
+        number(&mut out,m.counts[key]);
+    }
+    put(&mut out,b"}");
+    finish(out)
+}
+
+fn convert(m: &mut Machine, f: &Form, d: usize, n: usize) -> Option<()> {
+    if d >= 32 || n >= 32 { return None; }
+    m.state[2] = f.tag;
+    if !f.valid || m.state[13] != 0 {
+        let id = if f.valid { 10usize } else { 9usize };
+        count(&mut m,id)?;
+        m.state[7] = if f.valid { 0x1fe00000 } else { 0x02000000 };
+        m.state[9] = m.state[0];
+        m.state[10] = 0x3cd | (m.state[3] <<% 28);
+        return Some(());
+    }
+    if f.name >= 14 || f.op > 4 || f.fsize == 0 || f.fsize > 64 { return None; }
+    count(&mut m,f.op)?;
+    count(&mut m,11+f.name)?;
+    let mask = if f.fsize == 64 { u64::MAX } else { (1u64 <<% f.fsize)-%1 };
+    let vd = 47+2*d;
+    let vn = 47+2*n;
+    let src = m.state[vn] & mask;
+    let x = if n == 31 { 0u64 } else { m.state[16+n] };
+    let control = m.state[11];
+    let mut flags = 0u64;
+    if f.op == MOV_TO_FP {
+        if f.high { m.state[vd+1] = x & mask; }
+        else { m.state[vd] = x & mask; m.state[vd+1] = 0; }
+    } else if f.op == MOV_TO_INT {
+        if d != 31 { m.state[16+d] = if f.high { m.state[vn+1] } else { src }; }
+    } else if f.op == TO_FP {
+        let mode = ((control >> 22)&3) as u8;
+        let answer = from_integer(x,f.target,f.uns,f.fsize,mode)?;
+        if control & 4 == 0 {
+            m.state[vd] = 0;
+            m.state[vd+1] = 0;
+        }
+        m.state[vd] = (m.state[vd] & (mask ^ u64::MAX)) | answer.bits;
+        if answer.overflow { flags = flags | 4; }
+        if answer.inexact { flags = flags | 16; }
+    } else {
+        let answer = integer(src,f.fsize,f.target,f.uns,f.mode,control,f.op == JS)?;
+        if d != 31 { m.state[16+d] = answer.bits; }
+        if f.op == JS { m.state[3] = answer.nzcv; }
+        flags = answer.status;
+    }
+    m.state[12] = m.state[12] | flags;
+    if flags & 1 != 0 { count(&mut m,5)?; }
+    if flags & 4 != 0 { count(&mut m,6)?; }
+    if flags & 16 != 0 { count(&mut m,7)?; }
+    if flags & 128 != 0 { count(&mut m,8)?; }
+    Some(())
+}
+
+fn initialize(m: &mut Machine, w: u32, d: usize) -> Option<()> {
+    if d >= 32 { return None; }
+    let op = w & 0xff800000;
+    if op == 0xd2800000 || op == 0xf2800000 {
+        if d == 31 { return None; }
+        let shift = 16u32*%((w >> 21)&3);
+        let keep = op == 0xf2800000;
+        m.state[2] = if keep { 696 } else { 698 };
+        let mask = (65535u64 <<% shift) ^ u64::MAX;
+        let upper = if keep { m.state[16+d] & mask } else { 0u64 };
+        m.state[16+d] = upper | ((((w >> 5)&65535) as u64) <<% shift);
+        return Some(());
+    }
+    m.state[2] = 702;
+    let key = w & 0xffffffe0;
+    let x = if d == 31 { 0u64 } else { m.state[16+d] };
+    if key == FPCR { m.state[11] = x; }
+    else if key == FPSR { m.state[12] = x; }
+    else if key == NZCV { m.state[3] = (x >> 28)&15; }
+    else if key == CPTR { m.state[13] = x; }
+    else { return None; }
+    Some(())
+}
+
+fn append_answer(out: &mut Writer, x: u64, status: u8) -> Option<()> uses alloc {
+    let mut record = [0u8;9];
+    let ok = store64(&mut record,0,x);
+    if !ok { return None; }
+    record[8] = status;
+    put(&mut out,&record);
+    Some(())
+}
+
+fn step(m: &mut Machine, w: u32, table: &Table, half: bool, answers: &mut Writer)
+    -> Option<()> uses alloc {
+    if m.state[7] != 0 { return None; }
+    m.state[1] = w as u64;
+    let d = (w & 31) as usize;
+    let n = ((w >> 5)&31) as usize;
+    let key = (((w >> 31) <<% 7) | (((w >> 22)&3) <<% 5) | ((w >> 16)&31)) as usize;
+    if key >= 256 { return None; }
+    let id = table.ids[key];
+    if id == 0 || (w & 0x7f20fc00) != 0x1e200000 {
+        initialize(&mut m,w,d)?;
+    } else {
+        if id-1 >= table.rows.len() || table.rows[id-1].word != (w & 0xfffffc00) { return None; }
+        convert(&mut m,&table.rows[id-1],d,n)?;
+        if half && table.rows[id-1].op == TO_INT {
+            if d >= 32 || m.state[12] > 255 { return None; }
+            let x = if d == 31 { 0u64 } else { m.state[16+d] };
+            append_answer(&mut answers,x,m.state[12] as u8)?;
+        }
+    }
+    m.state[0] = if m.state[7] == 0 { m.state[0] +% 4 } else { 0x200 };
+    Some(())
+}
+
+fn predict(table: &Table, input: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    let mut at = 0usize;
+    if input.len() == 0 { return None; }
+    while at < input.len()
+        invariant at <= input.len()
+        decreases input.len()-at
+    {
+        if input.len()-at < 8 { return None; }
+        let half = load32(&input,at);
+        let steps = load32(&input,at+4) as usize;
+        at += 8;
+        if steps == 0 || steps > 512 || half > 1 || input.len()-at < 4*steps { return None; }
+        let mut m = reset();
+        let mut trace = writer();
+        let mut answers = writer();
+        words64_le(&mut trace,&m.state);
+        for i in 0usize..steps {
+            if i >= steps || i >= 512 || at > input.len() || 4*i+4 > input.len()-at { return None; }
+            let w = load32(&input,at+4*i);
+            step(&mut m,w,&table,half == 1,&mut answers)?;
+            words64_le(&mut trace,&m.state);
+        }
+        let counts = summary(&m,&table.names,steps as u64)?;
+        let states = finish(trace)?;
+        let values = finish(answers)?;
+        let header = [counts.len() as u64,states.len() as u64,values.len() as u64];
+        words64_le(&mut out,&header);
+        put(&mut out,&counts);
+        put(&mut out,&states);
+        put(&mut out,&values);
+        if at > input.len() || steps > 512 || 4*steps > input.len()-at { return None; }
+        at += 4*steps;
+    }
+    finish(out)
+}
+
+// The boundary programs visit exact powers, tie cases, adjacent values,
+// extremal signs, subnormals, infinities and both NaN classes.
+fn add_value(out: &mut Vec<u64>, n: u64) -> Option<()> uses alloc {
+    let ready = vec_try_reserve(&mut out,1);
+    if !ready { return None; }
+    vec_push(&mut out,n);
+    Some(())
+}
+
+fn unique(values: &mut Vec<u64>) -> Option<Vec<u64>> uses alloc {
+    sort_u64(&mut values);
+    let mut out: Vec<u64> = vec_new();
+    for i in 0usize..values.len() {
+        if i >= values.len() { return None; }
+        if i == 0 || values[i] != values[i-1] { add_value(&mut out,values[i])?; }
+    }
+    Some(out)
+}
+
+fn fraction(width: u32) -> Option<u32> {
+    if width == 16 { return Some(10); }
+    if width == 32 { return Some(23); }
+    if width == 64 { return Some(52); }
+    None
+}
+
+fn magnitudes(width: u32) -> Option<Vec<u64>> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    let bits = fraction(width)?;
+    if bits < 3 || bits >= 63 { return None; }
+    let bias = if width == 16 { 15u64 } else if width == 32 { 127u64 } else { 1023u64 };
+    let unit = 1u64 <<% bits;
+    let inf = (2*%bias +% 1) <<% bits;
+    let quiet = inf +% (unit >> 1);
+    let edge = [0u64,1,2,unit-%1,unit,unit+%1,inf-%1,inf,inf+%1,quiet,quiet+%23];
+    for i in 0usize..11 { add_value(&mut out,edge[i])?; }
+    let powers = [u64::MAX,0,1,2,15,30,31,32,52,62,63,64];
+    for i in 0usize..12 {
+        if i != 0 && powers[i] > bias { continue; }
+        let base = (bias +% powers[i]) <<% bits;
+        add_value(&mut out,base-%1)?;
+        add_value(&mut out,base)?;
+        add_value(&mut out,base+%1)?;
+        add_value(&mut out,base+%(unit>>1))?;
+    }
+    let pair = (bias+%1) <<% bits;
+    add_value(&mut out,pair+%(unit>>2))?;
+    add_value(&mut out,pair+%3*%(unit>>2))?;
+    add_value(&mut out,((bias+%2) <<% bits)+%(unit>>3))?;
+    if width == 64 {
+        // Half-unit spacings about the signed and unsigned 32-bit limits.
+        let deltas = [0u64-%3,u64::MAX,1,3,6];
+        for e in 31u32..33 {
+            for j in 0usize..5 {
+                let n = (2u64 <<% e) +% deltas[j];
+                let power = if j < 2 { e } else { e+%1 };
+                let whole = (bias +% (power as u64) -% 1) <<% 52;
+                let frac = (n -% (1u64 <<% power)) <<% (52u32-%power);
+                add_value(&mut out,whole+%frac)?;
+            }
+        }
+    }
+    unique(&mut out)
+}
+
+fn signed_pair(out: &mut Vec<u64>, n: u64, mask: u64) -> Option<()> uses alloc {
+    add_value(&mut out,n & mask)?;
+    add_value(&mut out,(0u64-%n) & mask)
+}
+
+fn integers(width: u32) -> Option<Vec<u64>> uses alloc {
+    let mask = if width == 32 { 0xffffffffu64 } else { u64::MAX };
+    let mut out: Vec<u64> = vec_new();
+    let edge = [0u64,1,2,3,65503,65504,65505,65519,65520,65521,65535,65536];
+    for j in 0usize..12 { signed_pair(&mut out,edge[j],mask)?; }
+    let powers = [11u32,24,31,32,53,63,64];
+    let deltas = [0u64-%3,u64::MAX,0,1,3];
+    for i in 0usize..7 {
+        let shift = powers[i];
+        if shift > width { continue; }
+        let base = if shift == 64 { 0u64 } else { 1u64 <<% shift };
+        for j in 0usize..5 { signed_pair(&mut out,base+%deltas[j],mask)?; }
+    }
+    unique(&mut out)
+}
+
+fn push(code: &mut Vec<u32>, word: u32) -> Option<()> uses alloc {
+    if code.len() >= 512 { return None; }
+    let ok = vec_try_reserve(&mut code,1);
+    if !ok { return None; }
+    vec_push(&mut code,word);
+    Some(())
+}
+
+fn pack(base: u32, d: u32, n: u32) -> u32 {
+    base | (n <<% 5) | d
+}
+
+fn load(code: &mut Vec<u32>, reg: u32, value: u64) -> Option<()> uses alloc {
+    let row = move_immediate(reg,value)?;
+    for i in 0usize..row.len() {
+        if i >= row.len() { return None; }
+        push(&mut code,row[i])?;
+    }
+    Some(())
+}
+
+fn vector(code: &mut Vec<u32>, reg: u32, lo: u64, hi: u64) -> Option<()> uses alloc {
+    load(&mut code,27,lo)?;
+    push(&mut code,pack(0x9e670000,reg,27))?;
+    if hi != 0 {
+        load(&mut code,27,hi)?;
+        push(&mut code,pack(0x9eaf0000,reg,27))?;
+    }
+    Some(())
+}
+
+fn emit(out: &mut Writer, label: &[u8], code: &[u32]) -> Option<()> uses alloc {
+    if code.len() == 0 || code.len() > 512 || label.len() > 255 { return None; }
+    let length = [label.len() as u8];
+    put(&mut out,&length);
+    put(&mut out,&label);
+    let mut data = [0u8;2052];
+    let head = store32(&mut data,0,code.len() as u32);
+    if !head { return None; }
+    for i in 0usize..code.len() {
+        if i >= code.len() || i >= 512 { return None; }
+        let ok = store32(&mut data,4+4*i,code[i]);
+        if !ok { return None; }
+    }
+    if code.len() > 512 { return None; }
+    put(&mut out,&data[0..4+4*code.len()]);
+    Some(())
+}
+
+fn selectors(out: &mut Writer, rows: &[Form]) -> Option<()> uses alloc {
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        for disabled in 0usize..2 {
+            let mut setup: Vec<u32> = vec_new();
+            load(&mut setup,15,13u64 << 28)?;
+            push(&mut setup,NZCV|15)?;
+            if disabled == 1 {
+                load(&mut setup,16,1024)?;
+                push(&mut setup,CPTR|16)?;
+            }
+            push(&mut setup,pack(rows[i].word,3,2))?;
+            if disabled == 1 { emit(&mut out,b"disabled",&setup)?; }
+            else { emit(&mut out,b"selector",&setup)?; }
+        }
+    }
+    // Include every source/destination alias pattern, including XZR.
+    let dst = [1u32,1,31,1,31];
+    let src = [2u32,1,1,31,31];
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if !rows[i].valid || (rows[i].op != MOV_TO_FP && rows[i].op != MOV_TO_INT) { continue; }
+        for j in 0usize..5 {
+            let mut setup: Vec<u32> = vec_new();
+            let d = dst[j];
+            let n = src[j];
+            vector(&mut setup,n,0xbff812fed0563f80,0xee117011cab3f989)?;
+            if d != n { vector(&mut setup,d,0x25ac668900112233,0x9defa0fa66776621)?; }
+            if n != 31 { load(&mut setup,n,0x23456789cdefbda5)?; }
+            push(&mut setup,pack(rows[i].word,d,n))?;
+            emit(&mut out,b"move",&setup)?;
+        }
+    }
+    Some(())
+}
+
+fn fp_case(out: &mut Writer, rows: &[Form], width: u32, index: u32, value: u64, control: u64)
+    -> Option<()> uses alloc {
+    let mut code: Vec<u32> = vec_new();
+    load(&mut code,24,13u64 << 28)?;
+    push(&mut code,NZCV|24)?;
+    vector(&mut code,31,value,0)?;
+    if control != 0 {
+        load(&mut code,24,control)?;
+        push(&mut code,FPCR|24)?;
+    }
+    let mut j = 0u32;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if rows[i].fsize != width || !rows[i].valid || (rows[i].op != JS && rows[i].op != TO_INT) { continue; }
+        push(&mut code,FPSR|31)?;
+        push(&mut code,pack(rows[i].word,(j+%index)%31,31))?;
+        j = j+%1;
+    }
+    emit(&mut out,b"from_fp",&code)
+}
+
+fn floats(out: &mut Writer, rows: &[Form], width: u32) -> Option<()> uses alloc {
+    let values = magnitudes(width)?;
+    let bits = fraction(width)?;
+    if bits >= 64 || width == 0 || width > 64 { return None; }
+    let edge = (1u64 <<% bits)-%1;
+    let flush = if width == 16 { 524288u64 } else { 16777216u64 };
+    let mut index = 0u32;
+    for j in 0usize..values.len() {
+        for sign in 0u64..2 {
+            if j >= values.len() { return None; }
+            let x = values[j];
+            let value = x | (sign <<% (width-1));
+            fp_case(&mut out,&rows,width,index,value,0)?;
+            if x == 0 || x == 1 || x == edge { fp_case(&mut out,&rows,width,index,value,flush)?; }
+            index = index+%1;
+        }
+    }
+    Some(())
+}
+
+fn from_int(out: &mut Writer, rows: &[Form], width: u32) -> Option<()> uses alloc {
+    let values = integers(width)?;
+    if values.len() >= 512 { return None; }
+    for i in 0usize..values.len()+1 {
+        for merge in 0u64..2 {
+            let mut code: Vec<u32> = vec_new();
+            vector(&mut code,3,0x1122334455667788,0x99aabbccddeeff00)?;
+            let mut source = 31u32;
+            if i < values.len() {
+                let suffix = if width == 32 { 0xcafe000000000000u64 } else { 0u64 };
+                source = 2;
+                load(&mut code,2,values[i] | suffix)?;
+            }
+            for mode in 0u64..4 {
+                load(&mut code,24,(mode <<% 22) | (merge <<% 2))?;
+                push(&mut code,FPCR|24)?;
+                for j in 0usize..rows.len() {
+                    if j >= rows.len() { return None; }
+                    if !rows[j].valid || rows[j].target != width || rows[j].op != TO_FP { continue; }
+                    push(&mut code,FPSR|31)?;
+                    push(&mut code,pack(rows[j].word,3,source))?;
+                }
+            }
+            if merge == 0 { emit(&mut out,b"to_fp",&code)?; }
+            else { emit(&mut out,b"merge",&code)?; }
+        }
+    }
+    Some(())
+}
+
+fn sticky(out: &mut Writer) -> Option<()> uses alloc {
+    let mut code: Vec<u32> = vec_new();
+    load(&mut code,15,1u64 << 27)?;
+    push(&mut code,FPSR|15)?;
+    vector(&mut code,0,0x3ff8000000000000,0)?;
+    push(&mut code,pack(JS_WORD,31,0))?;
+    vector(&mut code,0,0x7ff0000000000000,0)?;
+    push(&mut code,pack(JS_WORD,31,0))?;
+    emit(&mut out,b"sticky",&code)
+}
+
+fn exhaustive(out: &mut Writer, rows: &[Form]) -> Option<()> uses alloc {
+    let mut tail: Vec<u32> = vec_new();
+    push(&mut tail,pack(0x1ee70000,31,0))?;
+    let mut seen = [false;20];
+    let mut count = 0u32;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if !rows[i].valid || rows[i].op != TO_INT || rows[i].fsize != 16 { continue; }
+        let size = if rows[i].target == 64 { 10usize } else { 0usize };
+        let u = if rows[i].uns { 1usize } else { 0usize };
+        let key = size +% (rows[i].mode as usize)*%2 +% u;
+        if key >= 20 || seen[key] || count >= 20 { return None; }
+        seen[key] = true;
+        count += 1;
+        push(&mut tail,FPSR|31)?;
+        push(&mut tail,pack(rows[i].word,count,31))?;
+    }
+    if count != 20 { return None; }
+    // Twelve inputs fit in one 512-instruction driver packet.
+    let mut code: Vec<u32> = vec_new();
+    for pattern in 0u64..65536 {
+        load(&mut code,0,pattern)?;
+        for j in 0usize..tail.len() {
+            if j >= tail.len() { return None; }
+            push(&mut code,tail[j])?;
+        }
+        if pattern%12 == 11 || pattern == 65535 {
+            emit(&mut out,b"binary16",&code)?;
+            code = vec_new();
+        }
+    }
+    Some(())
+}
+
+fn programs(table: &Table) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    selectors(&mut out,&table.rows)?;
+    floats(&mut out,&table.rows,16)?;
+    floats(&mut out,&table.rows,32)?;
+    floats(&mut out,&table.rows,64)?;
+    from_int(&mut out,&table.rows,32)?;
+    from_int(&mut out,&table.rows,64)?;
+    sticky(&mut out)?;
+    exhaustive(&mut out,&table.rows)?;
+    finish(out)
+}
+
+fn reference(rows: &[Form]) -> Option<Vec<u8>> uses alloc {
+    let mut slots = [0usize;20];
+    let mut count = 0usize;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if rows[i].op != TO_INT || rows[i].fsize != 16 || !rows[i].valid { continue; }
+        if count >= 20 { return None; }
+        slots[count] = i;
+        count += 1;
+    }
+    if count != 20 { return None; }
+    let mut out = writer();
+    for word in 0u32..65536 {
+        for k in 0usize..20 {
+            let i = slots[k];
+            if i >= rows.len() { return None; }
+            let answer = check_half(word,rows[i].target,rows[i].uns,rows[i].mode)?;
+            append_answer(&mut out,answer.bits,answer.flags)?;
+        }
+    }
+    finish(out)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs {
+    let mode = path_argument(1)?;
+    let data = read_argument(2,65536)?;
+    let doc = checked(&data)?;
+    let table = descriptors(&doc)?;
+    if equal(&mode,b"forms") { return emit_forms(&table); }
+    if equal(&mode,b"programs") { return programs(&table); }
+    if equal(&mode,b"reference") { return reference(&table.rows); }
+    if equal(&mode,b"binary16") {
+        let data = read_argument(3,11796480)?;
+        if data.len() != 11796480 { return None; }
+        let answers = reference(&table.rows)?;
+        if !equal(&answers,&data) { return None; }
+        let mut out = writer();
+        number(&mut out,(data.len()/9) as u64);
+        return finish(out);
+    }
+    if equal(&mode,b"predict") {
+        let input = read_argument(3,131584)?;
+        return predict(&table,&input);
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid scalar conversion clauses or program\n"); 1 },
+    }
+}

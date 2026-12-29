@@ -112,8 +112,26 @@ done
 "$here/joined-task-test.sh" "$work/makoto-seed" "$work/makoto-checked" "$work/makoto-package"
 "$here/transition-test.sh" "$work/makoto-checked"
 sh "$here/strict-dependencies-test.sh" "$work/makoto-package"
+sh "$here/strict-local-test.sh" "$work/makoto-package"
+sh "$here/standard-module-test.sh" "$work/makoto-package"
+sh "$here/root-proof-test.sh" "$work/makoto-package"
+sh "$here/root-contract-test.sh" "$work/makoto-package"
+sh "$here/scoped-enum-test.sh" "$work/makoto-package"
+sh "$here/strict-library-test.sh" "$work/makoto-package"
+for suite in proof-values proof-row-proposals integer-branches slice-snapshot mixed-row integer-offset limit-array fixed-ghost indexed-row array-rows entry-update ghost-empty nested-hints projected-row ghost-choice ghost-field ghost-guard ghost-local ghost-predicate \
+    ghost-row-choice ghost-row-lifetime lifted-word record-call record-equality \
+    nested-update word-option return-word borrowed-byte-queue direct-match else-guard entry-views fixed-write \
+    ghost-invariant ghost-model ghost-rows inferred-rows middle-argument proof-array \
+    record-argument record-update returned-rows root-model sequence-views signed-range \
+    type-emission word-loop word-snapshot empty-arm fixed-match indexed-buffer \
+    leading local-option match-buffer nested-views paired-guard replace-loan replace \
+    scoped-buffers single-init table tail-argument; do
+    sh "$here/$suite-test.sh" "$work/makoto-seed" "$work/makoto-checked"
+done
+CHECKED=0 sh "$here/ghost-forward-test.sh" "$work/makoto-seed"
+CHECKED=1 sh "$here/ghost-forward-test.sh" "$work/makoto-checked"
 sh "$here/composite-proposals-test.sh" "$work/makoto-checked"
-for suite in array-rows quad-view conditional-chain local-byte-row guard-right insert-row qualified; do
+for suite in quad-view conditional-chain local-byte-row guard-right insert-row qualified; do
     sh "$here/$suite-test.sh" "$work/makoto-seed" "$work/makoto-checked"
 done
 "$here/module-graph-test.sh" "$work/makoto-seed" "$work/makoto-checked"

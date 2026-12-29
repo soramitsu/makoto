@@ -68,4 +68,29 @@ jq -e '.paths.Padded.public_writes[-1]=={pc:8,kind:"bzero"} and
 reject slots image core inventory padded plain proof lrat proof lrat
 jq '.public|=.[1:]' padded > edited
 reject slots image core inventory plain edited proof lrat proof lrat
+# Public source receipts use the exact retained words and the two wrapper
+# addresses. The symbolic and source checks are independent processes.
+jq '.ids={"frame::inspect_header":0,"frame::inspect_header_bounded":1,"frame::read_word":2} |
+    .entries["frame::inspect_header"]={base:16,code:[4]} |
+    .entries["frame::inspect_header_bounded"]={base:20,code:[8]}' selected > readers
+echo 'WRAPPER_PC HEADER_PC' > template
+"$exe" source-link readers template > joined
+test "$(cat joined)" = '16 20'
+reject source-link readers joined
+echo 'HEADER_PC HEADER_PC WRAPPER_PC' > extra
+reject source-link readers extra
+jq '{checked_core_clauses:.raw_digest,core:"a",core_sha256:"b",ofuda:"c",image_sha256:"d"}' readers > identity
+echo '{"core":"a","checked_core_sha256":"b","ofuda":"c"}' > signed
+echo '{"paths":28}' > observations
+echo '{"image_sha256":"d","mutation":[1,0],"domain":"fixture","reachable_header_words":149}' > prior
+set -- signed readers observations prior proof proof joined proof cnf lrat
+"$exe" source-report identity "$@" > record
+jq -e --arg hash "$(sha expected)" '.entries.read_word=={bytes:8,id:2,address:8,machine_sha256:$hash}
+    and .symbolic_paths==28 and .equality_boundary_control==[1,0]' record >/dev/null
+for key in checked_core_clauses core core_sha256 ofuda image_sha256; do
+    jq --arg key "$key" '.[$key]="stale"' identity > other
+    reject source-report other "$@"
+done
+reject identity image core proof identity proof readers
+grep -q 'exact canonical release Core' diagnostic
 echo 'Header receipt controls passed'

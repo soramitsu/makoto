@@ -12,14 +12,14 @@ set_option maxRecDepth 8192
 variable [Meaning] {p : Program} {sites : List Site} {M : Nat → Nat} {f : Func}
   {c : Config Window} {b : Budget} {s : State}
 
-theorem facts (inv : Inv Mixed.rule p M c s) (align : Origin.Aligned c s)
-    (ok : InvAt p sites c s.live.store) : Facts sites p c s := by
+theorem facts {entry : Func} (inv : Inv Mixed.rule p M c s) (align : Origin.Aligned c s)
+    (ok : InvAt p sites entry b c s) : Facts sites p c s := by
   intro w k x next dst i xs ghosts f g top found kind here target need
   obtain ⟨_,⟨j,st,stands,_,model,_⟩,_⟩ := inv.both
   cases Option.some.inj (stands.fn.symm.trans here)
   obtain ⟨cur,_⟩ := ok
   rw [top] at cur
-  obtain ⟨⟨u,code,active⟩,_⟩ := cur
+  obtain ⟨u,code,active,_⟩ := cur
   rw [fetched found,Origin.current align] at code
   cases code with
   | ordinary covered _ _ =>
@@ -27,14 +27,18 @@ theorem facts (inv : Inv Mixed.rule p M c s) (align : Origin.Aligned c s)
     refine ⟨a,mem,caller,site,callee,args,?_⟩
     rw [eq,List.append_nil]
     exact knownFacts model xs
-  | guarded words covered _ =>
+  | guarded words covered _ | carry _ words covered _ =>
     obtain ⟨a,mem,caller,site,callee,args,eq⟩ := covered _ _ _ _ _ _ kind here target need
     obtain ⟨left,right⟩ := words _ here
     refine ⟨a,mem,caller,site,callee,args,?_⟩
     rw [eq,List.forall_mem_append]
     exact ⟨knownFacts model xs,by simpa using trueAt model left right active xs⟩
+  | control valid _ _ | controlLast valid _ _ =>
+    rw [kind] at valid
+    contradiction
+  | keep => cases kind
   | letCompare => cases kind
-  | split => cases kind
+  | split | fork | forkLast => cases kind
 
 theorem required {fid : Nat} {args : List Value} {m : Store} {input : Oracle}
     (ok : accepts Mixed.rule p = true) (all : All p sites)

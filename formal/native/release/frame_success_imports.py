@@ -13,9 +13,9 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 from core_binding import assert_objects, closure, replay, run_checker, CRC_HELPER, crc_read_sources, frame_observation
 from macho import PIN, require
-from norito import bind_source, sha, write_json
+from norito import bind_source, sha, signed_clauses, write_json
 from release.header_writer import actions, admission, parts_source
-from release.header_contract import inputs as bind_inputs
+from core_binding import header_inputs as bind_inputs
 from release.string_results import archived
 
 ENDPOINT = 'FrameSuccessCrc'
@@ -556,19 +556,18 @@ def observe_reader(frame, imagefile, work):
     """Expose independent interpreter projections for the physical reader checker."""
     from core_binding import encoded, run_checker
     from macho import words
-    from release import header_contract as header
     from release.acyclic_progress import linked_environment
 
     inputs = frame / 'inputs'
     image, core, entries, identity = bind_inputs(imagefile, *(inputs / k for k in ('core', 'artifact', 'ofuda', 'definitions')))
     signed = bind_source(image, *((inputs / k).read_bytes() for k in ('core', 'artifact', 'ofuda', 'source-replay.jsonl')))
-    fn, = (fn for fn in core['fns'] if fn['name'] == {'module': 'frame', 'name': 'open_frame'})
+    fid, = (i for i, fn in enumerate(core['fns']) if fn['name'] == {'module': 'frame', 'name': 'open_frame'})
     observed, paths = frame_observation(image, core, 'open-result')
     registers, call = frame_observation(image, core, 'crc-reader')
     projections = dict(FrameOpenObserved=observed, FrameOpenCalls=frame_observation(image, core, 'open-calls'),
-                       HeaderObserved=header.native_module(image, core)[0],
-                       HeaderContracts=header.public_contracts(core, entries),
-                       OpenRegisters=registers, openPost=header.postcondition(core, fn, 'openPost'))
+                       HeaderObserved=frame_observation(image, core, "header-observed")[0],
+                       HeaderContracts=signed_clauses(core, 'header-readers'),
+                       OpenRegisters=registers, openPost=signed_clauses(core, 'open-reader', fid))
     for name, text in projections.items():
         (work / name).write_text(text)
     raw = b''.join(image._function_bytes(pc) for pc in image.starts)

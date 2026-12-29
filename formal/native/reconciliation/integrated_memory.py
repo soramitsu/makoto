@@ -1,17 +1,19 @@
 """Run or authenticate reset-to-MOPS trials for both combined Armv9.4-A builds."""
 import argparse
-from collections import Counter
+from collections import Counter, namedtuple
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict
+import json
+import struct
+import subprocess
+from threading import get_ident
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import effect_mops
 import integrated_build as build
 import integrated_memory_binding as binding
-import integrated_memory_driver as driver
+import thumb_reset
 import integrated_memory_extract as extract
-import integrated_memory_trials as trials
 import integrated_memory_resume as resume
 import integrated_policy as policy
 import operand_proofs as proof
@@ -41,6 +43,44 @@ FALSE = [
     "resume .setg false true ⟨4097,0,15,2⟩ = .alignment"]
 
 
+OBSERVER = proof.HERE / "mops_observer"
+
+
+def source(model,template="driver.c.in"):
+    return proof.run_checker("reconciliation/mops_observer", ["driver"],
+                             [(OBSERVER/template).read_bytes(), thumb_reset.abi(model).encode(), model])
+
+
+def instrument(rts):
+    return proof.run_checker("reconciliation/mops_observer", ["instrument"],
+                             [(OBSERVER/"access.c.in").read_bytes(), rts])
+
+
+def link(folder,gmp,driver,obj,files,observer,*,policy=False):
+    # Link the unaltered runtime first, then use precisely the same inputs
+    # and command with the checked replacement of rts.c.
+    build.link(folder,gmp,driver,obj,files,policy=policy).rename(folder/"clean")
+    check(observer==instrument(files["rts.c"]),"observer drift")
+    (folder/"rts.c").write_bytes(observer)
+    build.link_trial(folder,gmp,(),"monitored")
+    return {name:proof.digest((folder/name).read_bytes()) for name in ("clean","monitored")}
+
+
+def run(folder,raw):
+    dest = folder/f"events-{get_ident()}"
+    def call(name,*args):
+        proc = subprocess.run([folder/name,*args],input=raw,cwd=folder,capture_output=True,timeout=5)
+        check(not proc.returncode and not proc.stderr,
+              f"{name} {proc.returncode} {proc.stderr[:160]!r}")
+        return proc.stdout
+    observed = call("monitored",dest)
+    clean = call("clean")
+    check(clean==observed,"different architectural observations")
+    events = dest.read_bytes()
+    dest.unlink()
+    return clean,events
+
+
 def observations(samples):
     out = ["import IntegratedMemoryExtracted","namespace NiuePay.IntegratedMemory",
            "set_option autoImplicit false","set_option maxHeartbeats 2000000",
@@ -55,48 +95,51 @@ def observations(samples):
     return "\n".join(out)
 
 
-def setup(t,states):
-    # State zero precedes fetch. State i+1 follows instruction i.
-    pos = (len(trials.program(t))-len(t.stages)+1)*trials.STATE.size
-    row = trials.STATE.unpack_from(states,pos)
-    d,n,s,_ = t.registers
-    src = 0 if s==31 else row[12+s]
-    check(row[7] in (0,0x96000061),"unexpected prologue fault")
-    output = "none" if row[7] else f"(some ⟨{row[12+d]},{src},{row[12+n]},{row[3]}⟩)"
-    inp = f"⟨.{trials.KIND[t.kind]},{'true' if t.config==1 else 'false'},{t.dst},{t.src},{t.count}⟩"
-    return f"observed {inp} {output}"
+Trial = namedtuple("Trial", "kind option config tag registers dst count src flags stages label width")
+
+
+def compare(row,expected,observed):
+    for name,size,a,b in zip(("state","access"),(650,32),expected,observed,strict=True):
+        if a == b:
+            continue
+        diff = proof.run_checker("reconciliation/mops_trials", ["difference"], [a,b])
+        pos,left,right = json.loads(diff)
+        trial = Trial(*(row[k] for k in Trial._fields))
+        raise ValueError(f"{name} {trial} record {pos//size} offset {pos%size} expected {left} got {right}")
 
 
 def collect(selectors,words,folders,schedule=map):
-    routes = {w:seen for _,_,_,_,w,seen in words}
-    samples,records = {},[]
-    payloads = {k:bytearray() for k in ("inputs.bin","states.bin","events.bin")}
-    counts = {"common":Counter(),"policy_only":Counter()}
-    for key,stream in (("common",trials.cases),("policy_only",trials.rejects)):
-        active = [folder for name,folder in folders.items() if key=="common" or name=="policy"]
-        def invoke(t):
-            raw = trials.input_bytes(t)
-            return t,raw,[driver.run(folder,raw) for folder in active]
-        for t,raw,observed in schedule(invoke,stream(selectors)):
-            expected = trials.Machine(t,counts[key]).run()
-            for w in trials.program(t)[-len(t.stages):]:
-                check(routes[w & ~binding.REGS][-1]==t.tag,"inconsistent route")
-            actual = expected
-            for actual in observed:
-                trials.compare(t,expected,actual)
-            index = None
-            if key=="common" and t.stages[0]==0:
-                sample = setup(t,actual[0])
-                index = samples.setdefault(sample,len(samples))
-            offsets = {}
-            for (name,data),value in zip(payloads.items(),(raw,*actual),strict=True):
-                offsets[name] = len(data),len(value)
-                data.extend(value)
-            records.append(dict(**asdict(t),suite=key,offsets=offsets,setup=index))
-    check(counts["common"]["programs"]==1536 and counts["policy_only"]["programs"]==2112,
-          "unexpected trial inventory")
-    blobs = {k:bytes(v) for k,v in payloads.items()}
-    return blobs,records,counts,list(samples)
+    packet = proof.run_checker("reconciliation/mops_trials", ["generate"],
+                               [proof.serialized(selectors), proof.serialized(words)])
+    # Three byte lengths, the binary streams, and one metadata object.
+    blobs = {}
+    offset = 24
+    for key,size in zip(("inputs.bin","states.bin","events.bin"),
+                        struct.unpack_from("<3Q",packet),strict=True):
+        blobs[key] = packet[offset:offset+size]
+        offset += size
+    meta = json.loads(packet[offset:])
+    records = meta["trials"]
+    for row in records:
+        row["registers"] = tuple(row["registers"])
+        row["stages"] = tuple(row["stages"])
+        row["offsets"] = {k:tuple(row["offsets"][k]) for k in blobs}
+    counts = {k:Counter(v) for k,v in meta["counts"].items()}
+
+    def replay(row):
+        parts = []
+        for key,data in blobs.items():
+            start,size = row["offsets"][key]
+            parts.append(data[start:start+size])
+        raw,*expected = parts
+        for name,folder in folders.items():
+            if row["suite"] == "common" or name == "policy":
+                compare(row,expected,run(folder,raw))
+
+    if folders:
+        for _ in schedule(replay,records):
+            pass
+    return blobs,records,counts,meta["samples"]
 
 
 def execute(args,model,lib,changed,selectors,words,driver_c,observer):
@@ -110,8 +153,8 @@ def execute(args,model,lib,changed,selectors,words,driver_c,observer):
         for name,folder in folders.items():
             folder.mkdir()
             second = name=="policy"
-            ids = driver.link(folder,args.gmp,driver_c,policy_obj if second else obj,lib,observer,
-                              policy=second)
+            ids = link(folder,args.gmp,driver_c,policy_obj if second else obj,lib,observer,
+                       policy=second)
             check(ids==EXECUTABLES[name],"different native link "+str(ids))
         with ThreadPoolExecutor(max_workers=3) as pool:
             return collect(selectors,words,folders,pool.map)
@@ -134,9 +177,9 @@ def main():
     check(proof.digest(changed)==policy.MODEL and
           rules["Unpredictable_MOPSOVERLAP31"]=="Constraint_UNDEF","wrong MOPS policy")
     selectors,tables = binding.checked(a,model)
-    c = driver.source(model)
-    check(c==driver.source(changed),"different observation ABI")
-    observer = driver.instrument(lib["rts.c"])
+    c = source(model)
+    check(c==source(changed),"different observation ABI")
+    observer = instrument(lib["rts.c"])
     blobs,cases,counts,samples = execute(a,model,lib,changed,selectors,tables["words"],c,observer)
     blobs.update({"driver.c":c,"observer.c":observer})
     tables["trials"] = cases

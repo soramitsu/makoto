@@ -1,0 +1,267 @@
+use std::bytes::equal;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::bytes::starts_with;
+use std::bytes::find;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::byte_pattern::all;
+use std::source_text::unique_declaration;
+use std::source_text::replace_first;
+use std::decimal::digits;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json_value::member_offsets;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_object::index;
+use std::json_object::get;
+use std::json_members::add;
+use std::json_members::object;
+use std::json_members::ordered_object;
+use std::sha256::hex;
+
+fn clause_pin() -> [u8;64] {
+    b"3d67e91120c97ca66d39dae2b8cded0f8a92964bec5f9d172720fe6834fc4c50"
+}
+
+// A clause contains one call. A decoder may call the same implementation
+// on several paths. In both cases the entire name has to match.
+fn target(body: &[u8], decoder: bool) -> Option<Vec<u8>> uses alloc {
+    let calls = all(&body,b"@w@(")?;
+    let mut name: Vec<u8> = vec_new();
+    for i in 0usize..calls.len() {
+        if i >= calls.len() || calls[i].captures.len() != 1 { return None; }
+        let s = copy(&calls[i].captures[0])?;
+        if decoder {
+            if s.len() <= 7 || !starts_with(&s,b"decode_") { continue; }
+        } else if s.len() <= 8 || !starts_with(&s,b"execute_") { continue; }
+        if name.len() != 0 && (decoder || !equal(&name,&s)) { return None; }
+        name = s;
+    }
+    if name.len() == 0 { return None; }
+    Some(name)
+}
+
+// The negative predicate of clause 661 includes a nested match whose
+// closing brace starts a line. Only a line containing just '}' ends it.
+fn closing(code: &[u8], start: usize) -> Option<usize> {
+    let mut at = start;
+    while at < code.len()
+        decreases code.len()-at
+    {
+        let end = find(&code,b"\n}",at);
+        if end < at || end >= code.len() || code.len()-end < 2 { return None; }
+        at = end+2;
+        if at == code.len() || code[at] == 10 { return Some(end); }
+    }
+    None
+}
+
+fn clauses(code: &[u8], controls: bool) -> Option<Vec<Vec<u8>>> uses alloc {
+    let prefix = b"function clause __DecodeA64_";
+    let mut pos = 0usize;
+    let mut calls: Vec<Vec<u8>> = vec_new();
+    let mut text = writer();
+    let mut changed = writer();
+    while pos < code.len()
+        decreases code.len()-pos
+    {
+        let start = find(&code,&prefix,pos);
+        if start == code.len() { break; }
+        if start < pos || start >= code.len() || (start > 0 && code[start-1] != 10) { return None; }
+        let end = closing(&code,start)?;
+        if end <= start || end >= code.len() || code.len()-end < 2 { return None; }
+        pos = end+2;
+        if pos < code.len() && code[pos] != 10 { return None; }
+        if calls.len() >= 1036 { return None; }
+        let tag = digits((calls.len()+1) as u64)?;
+        let marker = std::template::render_two(b"SEE < @0@) = {\n    SEE = @1@;",&tag,&tag)?;
+        let body = copy(&code[start..pos])?;
+        if find(&body,&marker,0) == body.len() { return None; }
+        let name = target(&body,true)?;
+        if calls.len() != 0 {
+            put(&mut text,b"\n");
+            if controls { put(&mut changed,b"\n"); }
+        }
+        put(&mut text,&body);
+        if controls {
+            if calls.len() == 660 {
+                let bad = replace_first(&body,b"not_bool(",b"not_bool(true | ")?;
+                put(&mut changed,&bad);
+            } else { put(&mut changed,&body); }
+        }
+        let ready = vec_try_reserve(&mut calls,1);
+        if !ready { return None; }
+        vec_push(&mut calls,name);
+    }
+    if calls.len() != 1036 { return None; }
+    let raw = finish(text)?;
+    let pin = clause_pin();
+    let hash = hex(&raw);
+    if !equal(&hash,&pin) { return None; }
+    if controls {
+        let bad = finish(changed)?;
+        let digest = hex(&bad);
+        if equal(&digest,&pin) { return None; }
+    }
+    Some(calls)
+}
+
+fn definition(code: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let label = concat(b"function ",&name)?;
+    unique_declaration(&code,&label,true)
+}
+
+fn edited(body: &[u8], pin: &[u8]) -> Option<()> uses alloc {
+    if body.len() == 0 { return None; }
+    let other = concat(&body[0..body.len()-1],b"    ()\n}")?;
+    let digest = hex(&other);
+    if equal(&digest,&pin) { return None; }
+    Some(())
+}
+
+fn execution(code: &[u8], obs: &[u8], defs: usize, hashes: &mut Vec<u8>, controls: bool)
+    -> Option<Vec<u8>> uses alloc {
+    let names = member_offsets(&obs,field(&obs,0,b"execution"))?;
+    if names.len() != 35 { return None; }
+    let mut by_digest: Vec<u8> = vec_new();
+    let mut tested = false;
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let name = string(&obs,names[i].key)?;
+        if !starts_with(&name,b"execute_") { return None; }
+        let body = definition(&code,&name)?;
+        let hash = hex(&body);
+        if controls && equal(&name,b"execute_aarch64_instrs_branch_conditional_cond") {
+            edited(&body,&hash)?;
+            tested = true;
+        }
+        add(&mut by_digest,&hash,&name,true)?;
+        add(&mut hashes,&name,&hash,true)?;
+    }
+    if controls && !tested { return None; }
+    let lookup = object(&by_digest)?;
+    let definitions = field(&obs,defs,b"execution");
+    if count(&obs,definitions)? != 35 { return None; }
+    let mut table: Vec<u8> = vec_new();
+    let mut seen: Vec<u8> = vec_new();
+    for i in 1u64..36u64 {
+        let key = digits(i)?;
+        let digest = string(&obs,item(&obs,field(&obs,definitions,&key),0))?;
+        let name = string(&lookup,field(&lookup,0,&digest))?;
+        add(&mut table,&key,&name,true)?;
+        add(&mut seen,&name,b"true",false)?;
+    }
+    // Every requested implementation has exactly one distinct identifier.
+    let used = object(&seen)?;
+    if count(&used,0)? != 35 { return None; }
+    ordered_object(&table)
+}
+
+struct Decoder {
+    table: Vec<u8>,
+    routes: Vec<u8>,
+}
+
+fn decoders(code: &[u8], obs: &[u8], defs: usize, calls: &[Vec<u8>], hashes: &mut Vec<u8>,
+            controls: bool) -> Option<Decoder> uses alloc {
+    let tags = index(&obs,field(&obs,0,b"first_tags"))?;
+    let definitions = field(&obs,defs,b"decoder");
+    if tags.keys.len() != 62 || count(&obs,definitions)? != 62 { return None; }
+    let mut reached: Vec<u8> = vec_new();
+    let mut routes: Vec<u8> = vec_new();
+    let mut tested = false;
+    for i in 0usize..calls.len() {
+        if i >= calls.len() || i >= 1036 { return None; }
+        let key = digits((i+1) as u64)?;
+        match get(&tags,&key) { Some(_) => {}, None => { continue; }, }
+        let name = copy(&calls[i])?;
+        let body = definition(&code,&name)?;
+        let hash = hex(&body);
+        let expected = string(&obs,item(&obs,field(&obs,definitions,&key),0))?;
+        if !equal(&hash,&expected) { return None; }
+        if controls && equal(&name,b"decode_b_cond_aarch64_instrs_branch_conditional_cond") {
+            edited(&body,&expected)?;
+            tested = true;
+        }
+        let dest = target(&body,false)?;
+        add(&mut reached,&key,&name,true)?;
+        add(&mut routes,&key,&dest,true)?;
+        add(&mut hashes,&name,&hash,true)?;
+    }
+    if controls && !tested { return None; }
+    let table = ordered_object(&reached)?;
+    if count(&table,0)? != 62 { return None; }
+    Some(Decoder { table:table, routes:object(&routes)? })
+}
+
+fn sites(obs: &[u8], dec: &Decoder, exec: &[u8], controls: bool) -> Option<()> uses alloc {
+    let at = field(&obs,0,b"requests");
+    let rows = array_offsets(&obs,at)?;
+    if rows.len() != 971 { return None; }
+    let keys = std::json_array::index_by_prefix(&obs,at,2)?;
+    if keys.keys.len() != 971 { return None; }
+    let routes = index(&dec.routes,0)?;
+    let handlers = index(&exec,0)?;
+    let mut counts = [0u64;1037];
+    let mut used = [false;36];
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        if count(&obs,row)? != 6 { return None; }
+        let tag = unsigned(&obs,item(&obs,row,2))?;
+        let handler = unsigned(&obs,item(&obs,row,4))?;
+        if tag == 0 || tag > 1036 || handler == 0 || handler > 35 { return None; }
+        let k = tag as usize;
+        let h = handler as usize;
+        if k >= 1037 || h >= 36 || counts[k] >= 971 { return None; }
+        counts[k] += 1;
+        used[h] = true;
+        let key = digits(tag)?;
+        let id = digits(handler)?;
+        let route = string(&dec.routes,get(&routes,&key)?)?;
+        let dest = string(&exec,get(&handlers,&id)?)?;
+        if !equal(&route,&dest) { return None; }
+        if controls && i == 0 {
+            let wrong = string(&exec,get(&handlers,b"2")?)?;
+            if equal(&route,&wrong) { return None; }
+        }
+    }
+    let tags = index(&obs,field(&obs,0,b"first_tags"))?;
+    let mut seen = 0usize;
+    for i in 1usize..1037usize {
+        if counts[i] == 0 { continue; }
+        let key = digits(i as u64)?;
+        if unsigned(&obs,get(&tags,&key)?)? != counts[i] || seen >= 62 { return None; }
+        seen += 1;
+    }
+    if seen != 62 { return None; }
+    for i in 1usize..36usize { if !used[i] { return None; } }
+    Some(())
+}
+
+pub fn read(code: &[u8], observations: &[u8], controls: bool) -> Option<Vec<u8>> {
+    let obs = std::json_object::checked(&observations)?;
+    let calls = clauses(&code,controls)?;
+    let defs = field(&obs,0,b"definitions");
+    let mut hashes: Vec<u8> = vec_new();
+    let exec = execution(&code,&obs,defs,&mut hashes,controls)?;
+    let dec = decoders(&code,&obs,defs,&calls,&mut hashes,controls)?;
+    let files = object(&hashes)?;
+    if count(&files,0)? != 97 { return None; }
+    sites(&obs,&dec,&exec,controls)?;
+    let mut report: Vec<u8> = vec_new();
+    let pin = clause_pin();
+    add(&mut report,b"clauses",b"1036",false)?;
+    add(&mut report,b"clauses_sha256",&pin,true)?;
+    add(&mut report,b"decoder",&dec.table,false)?;
+    add(&mut report,b"execution",&exec,false)?;
+    add(&mut report,b"sail_sha256",&files,false)?;
+    add(&mut report,b"sites",b"971",false)?;
+    // The two identifier maps use integer keys, in numeric order.
+    ordered_object(&report)
+}

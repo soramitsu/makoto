@@ -21,6 +21,7 @@ use lex::same_token;
 use lex::skip;
 use lex::valid_source;
 use number::number_value;
+use number::number_half;
 use number::number_type;
 use tokens::opener;
 use tokens::closing;
@@ -236,6 +237,11 @@ pub fn shape_field(s: &[u8], ty: u64, field: usize) -> u64 {
 }
 
 pub fn shape_var(s: &[u8], ty: u64, value: &[u8], vars: &mut Vec<u8>) -> bool {
+    if ty == 9 {
+        let mut pos: [usize; 4] = [0usize; 4];
+        return payload_schema(&s, &mut pos) && append_bytes(&mut vars, b" (") && append_bytes(&mut vars, &value)
+            && append_bytes(&mut vars, b" : ") && shape_label(&s, pos[0], &mut vars) && out_byte(&mut vars, 41);
+    }
     if ty == 28 {
         return append_bytes(&mut vars, b" (") && append_bytes(&mut vars, &value) && append_bytes(&mut vars, b" : Option ")
             && shape_label(&s, shape_name(&s, 32), &mut vars) && out_byte(&mut vars, 41);
@@ -250,6 +256,7 @@ pub fn shape_var(s: &[u8], ty: u64, value: &[u8], vars: &mut Vec<u8>) -> bool {
 }
 
 pub fn shape_bound(s: &[u8], ty: u64, value: &[u8], dst: &mut Vec<u8>) -> bool {
+    if ty == 9 { return payload_bound(&s, &value, &mut dst); }
     if ty == 22 { return false; }
     if ty == 28 {
         let mut payload: Vec<u8> = vec_new();
@@ -432,6 +439,7 @@ fn indexed_kind(s: &[u8], p: usize, no_record: bool) -> u64
     if at(&s, open, b"Option") && at(&s, next(&s, open), b"<") {
         let elem: usize = next(&s, next(&s, open));
         if at(&s, elem, b"usize") && at(&s, next(&s, elem), b">") { return 21; }
+        if open == p && at(&s, elem, b"u128") && at(&s, next(&s, elem), b">") { return 31; }
         if at(&s, next(&s, elem), b">") && array_record(&s, elem) { return 28; }
         return 0;
     }
@@ -446,6 +454,7 @@ fn indexed_kind(s: &[u8], p: usize, no_record: bool) -> u64
     if at(&s, open, b"[") {
         let ty: usize = next(&s, open);
         let semi: usize = next(&s, ty);
+        if open != p && loan == 0 && at(&s, ty, b"u32") && at(&s, semi, b"]") { return 12; }
         if loan != 0 && at(&s, ty, b"u8") && at(&s, semi, b"]") { return 19; }
         if at(&s, semi, b";") {
             let count: usize = next(&s, semi);
@@ -493,6 +502,164 @@ fn der_array_bound(ty: u64, value: &[u8], dst: &mut Vec<u8>) -> bool uses alloc 
         && ex_int(&mut dst, ex_max(ty % 8)) && out_text(&mut dst, b"))))");
 }
 
+// A standalone payload enum has one nullary constructor followed by
+// two constructors carrying one u64 each. Keep the owner unambiguous:
+// all supported uses refer to this module's own declaration. The
+// descriptor stores the source positions of the type and the three
+// constructors. A second enum or module needs a richer resolver.
+fn payload_schema(s: &[u8], pos: &mut [usize; 4]) -> bool {
+    let mut p = skip(&s, 0);
+    let mut owner = s.len();
+    let mut item = s.len();
+    let mut stop = s.len();
+    while p < s.len()
+        decreases s.len() - p
+    {
+        let q = next(&s, p);
+        if q <= p { return false; }
+        if at(&s, p, b"mod") {
+            if owner < s.len() || !ident(&s, q) { return false; }
+            owner = q;
+            let start = next(&s, q);
+            if at(&s, start, b"{") { stop = closing(&s, start); }
+            else if !at(&s, start, b";") { return false; }
+        }
+        if at(&s, p, b"enum") {
+            if item < s.len() || p <= owner || p >= stop || !ident(&s, q) { return false; }
+            item = q;
+        }
+        if at(&s, p, b"struct") { return false; }
+        p = q;
+    }
+    if item >= stop || item >= s.len() { return false; }
+    let open = next(&s, item);
+    let first = next(&s, open);
+    let comma = next(&s, first);
+    if !at(&s, open, b"{") || !ident(&s, first) || !at(&s, comma, b",") { return false; }
+    pos[0] = item;
+    pos[1] = first;
+    p = next(&s, comma);
+    let mut i = 2usize;
+    while i < 4
+        invariant i >= 2 && i <= 4
+        decreases 4 - i
+    {
+        if !ident(&s, p) || same_token(&s, p, first) || (i == 3 && same_token(&s, p, pos[2])) { return false; }
+        pos[i] = p;
+        let left = next(&s, p);
+        let ty = next(&s, left);
+        let right = next(&s, ty);
+        if !at(&s, left, b"(") || !at(&s, ty, b"u64") || !at(&s, right, b")") { return false; }
+        p = next(&s, right);
+        if at(&s, p, b",") { p = next(&s, p); }
+        else if i == 2 { return false; }
+        i += 1;
+    }
+    return p < stop && at(&s, p, b"}");
+}
+
+fn payload_type(s: &[u8], name: usize) -> bool {
+    let mut pos: [usize; 4] = [0usize; 4];
+    let c = ch(&s, name);
+    return c >= 65 && c <= 90 && payload_schema(&s, &mut pos) && same_token(&s, name, pos[0]);
+}
+
+// Zero denotes an unsupported or ambiguous constructor. The remaining
+// indices are one-based, so subtract one only after a successful lookup.
+pub fn variant_index(s: &[u8], first: usize) -> usize {
+    let mut pos: [usize; 4] = [0usize; 4];
+    let separator = next(&s, first);
+    let label = next(&s, separator);
+    if !at(&s, separator, b"::") || !payload_schema(&s, &mut pos)
+        || !same_token(&s, first, pos[0]) || !ident(&s, label) { return 0; }
+    if same_token(&s, label, pos[1]) { return 1; }
+    if same_token(&s, label, pos[2]) { return 2; }
+    if same_token(&s, label, pos[3]) { return 3; }
+    return 0;
+}
+
+// The guard compares the actual tag. A projection names the sole
+// field of a non-nullary variant and is used only under that guard.
+pub fn variant_component(s: &[u8], tag: u64, field: bool, value: &[u8], dst: &mut Vec<u8>) -> bool {
+    if tag > 2 || (field && tag == 0) || value.len() == 0 { return false; }
+    let mut pos: [usize; 4] = [0usize; 4];
+    if !payload_schema(&s, &mut pos) || !append_bytes(&mut dst, b"(MakotoPkg.m_")
+        || !append_token(&s, model_owner(&s), &mut dst) { return false; }
+    if field {
+        if !append_bytes(&mut dst, b".field_") { return false; }
+    } else if !append_bytes(&mut dst, b".tag_") { return false; }
+    if !append_token(&s, pos[0], &mut dst) { return false; }
+    if field && (!out_byte(&mut dst, 95) || !put_decimal(&mut dst, tag) || !append_bytes(&mut dst, b"_0")) { return false; }
+    if !out_byte(&mut dst, 32) || !append_bytes(&mut dst, &value) || !out_byte(&mut dst, 41) { return false; }
+    return field || (append_bytes(&mut dst, b" = ") && ex_int(&mut dst, tag));
+}
+
+fn payload_bound(s: &[u8], value: &[u8], dst: &mut Vec<u8>) -> bool uses alloc {
+    let mut tag = 1u64;
+    while tag <= 2
+        decreases 3 - tag
+    {
+        let mut field: Vec<u8> = vec_new();
+        if (tag > 1 && !out_text(&mut dst, b" & (")) || (tag == 1 && !out_byte(&mut dst, 40))
+            || !out_byte(&mut dst, 40) || !variant_component(&s, tag, false, &value, &mut dst)
+            || !out_text(&mut dst, b") ; (") || !variant_component(&s, tag, true, &value, &mut field)
+            || !der_bound(5, &field, &mut dst) || !append_bytes(&mut dst, b"))") { return false; }
+        tag += 1;
+    }
+    return true;
+}
+
+fn payload_post(s: &[u8], ctx: &[u64], env: &[u8], first: usize, limit: usize, dst: &mut Vec<u8>) -> bool uses alloc {
+    let subject_token = next(&s, first);
+    let open = next(&s, subject_token);
+    let constructor = next(&s, open);
+    let arrow = next(&s, next(&s, next(&s, constructor)));
+    let yes = next(&s, arrow);
+    let comma = model_seek(&s, yes, limit, b",");
+    let other = next(&s, comma);
+    let next_arrow = next(&s, other);
+    let no = next(&s, next_arrow);
+    let stop = model_seek(&s, no, limit, b",");
+    let close = next(&s, stop);
+    let mut subject: Vec<u8> = vec_new();
+    let mut guard: Vec<u8> = vec_new();
+    return at(&s, subject_token, b"result") && at(&s, open, b"{") && variant_index(&s, constructor) == 1
+        && at(&s, arrow, b"=>") && comma < limit && at(&s, other, b"_") && at(&s, next_arrow, b"=>")
+        && stop < limit && at(&s, close, b"}") && next(&s, close) == limit
+        && result_symbol(&s, &ctx, &env, &mut subject) && variant_component(&s, 0, false, &subject, &mut guard)
+        && append_bytes(&mut dst, b"((") && append_bytes(&mut dst, &guard) && out_text(&mut dst, b") ; ")
+        && der_pattern(&s, &ctx, &env, yes, comma, s.len(), true, 48, &mut dst)
+        && out_text(&mut dst, b") & ((~(") && append_bytes(&mut dst, &guard) && out_text(&mut dst, b")) ; ")
+        && der_pattern(&s, &ctx, &env, no, stop, s.len(), true, 48, &mut dst) && out_byte(&mut dst, 41);
+}
+
+// Keep profile-specific annotations separate from the binder table.
+// Select the public carrier before assigning an environment slot.
+fn parameter_kind(s: &[u8], annotation: usize, profile: u64, no_record: bool) -> u64 {
+    let ty = indexed_kind(&s, annotation, no_record);
+    if profile == 2 && at(&s, annotation, b"u128") { return 8; }
+    if profile == 2 && ty == 0 && payload_type(&s, annotation) { return 9; }
+    // The range profile uses the 0.2 length domain even when a
+    // mutable byte slice occurs elsewhere in the same catalog.
+    if profile >= 8 && ty == 7 { return 29; }
+    if profile >= 8 && ty == 19 { return 14; }
+    if !at(&s, annotation, b"&") { return ty; }
+    let after = next(&s, annotation);
+    if profile >= 9 && at(&s, after, b"[") {
+        let elem = next(&s, after);
+        if at(&s, elem, b"usize") && at(&s, next(&s, elem), b"]") { return 11; }
+    }
+    if at(&s, after, b"mut") {
+        let open = next(&s, after);
+        let elem = next(&s, open);
+        if at(&s, open, b"[") && at(&s, next(&s, elem), b"]") {
+            if profile >= 6 && at(&s, elem, b"usize") { return 13; }
+            if (profile == 2 || profile >= 9) && at(&s, elem, b"u64") { return 13; }
+        }
+    }
+    return ty;
+}
+
 // Companion specifications have named parameters and an optional result.
 // Header [end of symbols, first ensures, result slot, semicolon] precedes
 // triples [source name, scalar kind, substitution offset] in source order.
@@ -527,21 +694,12 @@ pub fn indexed_parameters(s: &[u8], name: usize, semi: usize, profile: u64, no_r
             j += 3;
         }
         let annotation: usize = next(&s, colon);
-        let mut ty: u64 = indexed_kind(&s, annotation, no_record);
-        // The range profile uses the 0.2 length domain even when a
-        // mutable byte slice occurs elsewhere in the same catalog.
-        if profile >= 8 && ty == 7 { ty = 29; }
-        if profile >= 8 && ty == 19 { ty = 14; }
-        if profile >= 9 && at(&s, annotation, b"&") && at(&s, next(&s, annotation), b"[") {
-            let elem: usize = next(&s, next(&s, annotation));
-            if at(&s, elem, b"usize") && at(&s, next(&s, elem), b"]") { ty = 11; }
-        }
-        if profile >= 6 && at(&s, annotation, b"&") && at(&s, next(&s, annotation), b"mut") {
-            let open_slice: usize = next(&s, next(&s, annotation));
-            let elem: usize = next(&s, open_slice);
-            if at(&s, open_slice, b"[") && (at(&s, elem, b"usize") || (profile >= 9 && at(&s, elem, b"u64"))) && at(&s, next(&s, elem), b"]") { ty = 13; }
-        }
-        if ty < 2 || (ty > 11 && ty != 13 && ty != 14 && ty != 29 && ty < 32 && ty != 16 && ty != 15 && ty != 19 && ty != 22 && ty != 23 && ty != 24 && ty != 25) { return false; }
+        let ty = parameter_kind(&s, annotation, profile, no_record);
+        // A standalone mutable word slice needs a distinct old
+        // sequence for the same formal. Historical profiles keep
+        // their own modes in this reserved context slot.
+        if profile == 2 && ty == 13 { ctx[207] = 1; }
+        if ty < 2 || (ty > 11 && !(profile == 2 && ty == 12) && ty != 13 && ty != 14 && ty != 29 && ty < 32 && ty != 16 && ty != 15 && ty != 19 && ty != 22 && ty != 23 && ty != 24 && ty != 25) { return false; }
         ctx[i] = p as u64;
         ctx[i + 1] = ty;
         i += 3;
@@ -572,8 +730,9 @@ pub fn indexed_parameters(s: &[u8], name: usize, semi: usize, profile: u64, no_r
         return true;
     }
     let result_type: usize = next(&s, p);
-    let kind: u64 = der_kind(&s, result_type);
-    if kind < 2 || (kind > 5 && !(profile >= 6 && kind == 6) && kind != 21 && kind != 23 && kind != 24 && kind != 28 && (kind < 32 || (kind >= 128 && !at(&s, result_type, b"[")))) { return false; }
+    let mut kind: u64 = der_kind(&s, result_type);
+    if profile == 2 && kind == 0 && payload_type(&s, result_type) { kind = 9; }
+    if kind < 2 || (kind > 5 && !(profile >= 6 && kind == 6) && kind != 21 && kind != 23 && kind != 24 && kind != 28 && !(profile == 2 && (kind == 9 || kind == 31)) && (kind < 32 || (kind >= 128 && !at(&s, result_type, b"[")))) { return false; }
     ctx[2] = i as u64;
     ctx[i] = s.len() as u64;
     ctx[i + 1] = kind;
@@ -609,8 +768,8 @@ pub fn der_variable(ty: u64, name: &[u8], vars: &mut Vec<u8>) -> bool {
     if !append_bytes(&mut vars, b" (") || !append_bytes(&mut vars, &name) { return false; }
     if ty == 2 { return append_bytes(&mut vars, b" : Bool)"); }
     if ty == 15 || ty == 16 { return append_bytes(&mut vars, b" : Makoto.V2.Vec Int)"); }
-    if ty == 20 || ty == 21 { return append_bytes(&mut vars, b" : Option Int)"); }
-    if ty < 7 || ty == 23 || ty == 24 { return append_bytes(&mut vars, b" : Int)"); }
+    if ty == 20 || ty == 21 || ty == 31 { return append_bytes(&mut vars, b" : Option Int)"); }
+    if ty < 7 || ty == 8 || ty == 23 || ty == 24 { return append_bytes(&mut vars, b" : Int)"); }
     return append_bytes(&mut vars, b" : List Int)");
 }
 
@@ -626,12 +785,20 @@ fn vector_projection(value: &[u8], dst: &mut Vec<u8>) -> bool uses alloc {
 pub fn der_slice_kind(ty: u64, slices: u64) -> u64 {
     if slices == 2 && ty == 7 { return 18; }
     if slices == 2 && (ty == 11 || ty == 13) { return 30; }
+    if slices == 2 && ty == 12 { return 10; }
     if slices == 3 && (ty == 7 || ty == 18) { return 29; }
     if slices == 3 && ty == 19 { return 14; }
     return ty;
 }
 
 pub fn der_bound(ty: u64, value: &[u8], dst: &mut Vec<u8>) -> bool {
+    // Code 8 is an internal u128 scalar, distinct from a 64-bit index
+    // and from the optional u128 carrier used by a public result.
+    if ty == 8 {
+        return out_text(&mut dst, b"((0 : Int) $ ") && append_bytes(&mut dst, &value)
+            && out_text(&mut dst, b") & (") && append_bytes(&mut dst, &value)
+            && out_text(&mut dst, b" $ (340282366920938463463374607431768211455 : Int))");
+    }
     if ty == 15 || ty == 16 {
         return out_text(&mut dst, b"((Makoto.Seq.len ") && vector_projection(&value, &mut dst)
             && out_text(&mut dst, b") $ (Makoto.V2.cap ") && append_bytes(&mut dst, &value)
@@ -657,6 +824,10 @@ pub fn der_bound(ty: u64, value: &[u8], dst: &mut Vec<u8>) -> bool {
         return out_text(&mut dst, b"^ w0 : Int, (") && append_bytes(&mut dst, &value)
             && out_text(&mut dst, b" = (some w0)) ; (((0 : Int) $ w0) & (w0 $ (18446744073709551615 : Int)))");
     }
+    if ty == 31 {
+        return out_text(&mut dst, b"^ w0 : Int, (") && append_bytes(&mut dst, &value)
+            && out_text(&mut dst, b" = (some w0)) ; (((0 : Int) $ w0) & (w0 $ (340282366920938463463374607431768211455 : Int)))");
+    }
     if ty == 22 { return false; }
     if ty >= 128 { return der_array_bound(ty, &value, &mut dst); }
     if !out_text(&mut dst, b"((0 : Int) $ ") { return false; }
@@ -670,6 +841,8 @@ pub fn der_bound(ty: u64, value: &[u8], dst: &mut Vec<u8>) -> bool {
     if ty == 18 || ty == 19 { bound = 67108864; elem = 7; }
     if ty == 14 || ty == 29 { elem = 7; }
     if ty == 30 { bound = 65535; elem = 11; }
+    if ty == 10 { bound = 65535; elem = 4; }
+    if ty == 12 { elem = 4; }
     return out_text(&mut dst, b"(Makoto.Seq.len ") && append_bytes(&mut dst, &value)
         && out_text(&mut dst, b")) & (((Makoto.Seq.len ") && append_bytes(&mut dst, &value)
         && out_text(&mut dst, b") $ ") && ex_int(&mut dst, bound) && out_text(&mut dst, b") & (^ w0 : Int, ((0 : Int) $ w0) ; ((w0 < (Makoto.Seq.len ")
@@ -974,6 +1147,99 @@ fn result_symbol(s: &[u8], ctx: &[u64], env: &[u8], dst: &mut Vec<u8>) -> bool u
     return offset >= s.len() && symbolic(&env, offset - s.len(), &mut dst);
 }
 
+// The ordinary number reader returns one word. Emit both validated
+// halves for wide constants as an exact decimal Int, including hex,
+// octal and binary spellings. Four base-2^32 limbs need at most
+// 39 divisions by ten. The carry is less than ten throughout.
+fn der_wide(s: &[u8], p: usize, dst: &mut Vec<u8>) -> bool uses alloc {
+    if number_half(&s, p, 2) != 39 { return false; }
+    let hi = number_half(&s, p, 1);
+    let lo = number_half(&s, p, 0);
+    return der_halves(hi, lo, &mut dst);
+}
+
+// Ukehi prints a literal multiplier for an unsigned shift count
+// below 128. Higher counts use the symbolic power and a shift goal.
+pub fn der_power(count: u64, dst: &mut Vec<u8>) -> bool {
+    if count >= 128 { return false; }
+    let mut n = count % 64;
+    let mut power = 1u64;
+    while n > 0
+        decreases n
+    {
+        n -= 1;
+        if power > 9223372036854775807 { return false; }
+        power = power * 2;
+    }
+    if count >= 64 { return der_halves(power, 0, &mut dst); }
+    return ex_int(&mut dst, power);
+}
+
+fn der_halves(hi: u64, lo: u64, dst: &mut Vec<u8>) -> bool uses alloc {
+    if hi == 0 { return ex_int(&mut dst, lo); }
+    let mut limbs: [u64; 4] = [0; 4];
+    limbs[0] = hi >> 32u32;
+    limbs[1] = hi & 4294967295;
+    limbs[2] = lo >> 32u32;
+    limbs[3] = lo & 4294967295;
+    let mut digits = [0u8; 39];
+    let mut start = 39usize;
+    let mut pending = true;
+    while pending && start > 0
+        invariant start <= 39
+        decreases start
+    {
+        let mut carry = 0u64;
+        let mut i = 0usize;
+        pending = false;
+        while i < 4
+            invariant i <= 4
+            decreases 4 - i
+        {
+            let part = limbs[i];
+            if part > 4294967295 || carry > 9 { return false; }
+            let value = carry * 4294967296 + part;
+            let step = value / 10;
+            limbs[i] = step;
+            if step > 0 { pending = true; }
+            carry = value % 10;
+            i += 1;
+        }
+        if carry > 9 { return false; }
+        start -= 1;
+        digits[start] = 48u8 + (carry as u8);
+    }
+    return !pending && out_byte(&mut dst, 40) && append_bytes(&mut dst, &digits[start..39])
+        && append_bytes(&mut dst, b" : Int)");
+}
+
+// A typed proposal never obtains a value by truncating another
+// carrier. Only the expected type can supply its MAX or a suffix.
+pub fn der_word(s: &[u8], p: usize, kind: usize, dst: &mut Vec<u8>) -> usize {
+    if p >= s.len() || (kind != 4 && kind != 5 && kind != 6 && kind != 39) { return 0; }
+    let tail = next(&s, p);
+    if at(&s, tail, b"::") {
+        let name = next(&s, tail);
+        if !at(&s, name, b"MAX") { return 0; }
+        if kind == 39 {
+            if !at(&s, p, b"u128") || !append_bytes(&mut dst, b"(340282366920938463463374607431768211455 : Int)") { return 0; }
+        } else {
+            if (kind == 4 && !at(&s, p, b"u32")) || (kind == 5 && !at(&s, p, b"u64"))
+                || (kind == 6 && !at(&s, p, b"usize")) || !ex_int(&mut dst, ex_max(kind as u64)) { return 0; }
+        }
+        return next(&s, name);
+    }
+    let actual = number_type(&s, p);
+    if kind == 39 && actual != 9 {
+        if !der_wide(&s, p, &mut dst) { return 0; }
+    } else {
+        if actual != 9 && actual != kind { return 0; }
+        let n = number_value(&s, p);
+        if n > ex_max(kind as u64) || !ex_int(&mut dst, n) { return 0; }
+    }
+    return tail;
+}
+
 // Render plain option assertions and both arms of match-result postconditions.
 // A captured name is only in scope in the Some arm.
 fn der_pattern(s: &[u8], ctx: &[u64], env: &[u8], first: usize, limit: usize, capture: usize,
@@ -1012,14 +1278,24 @@ fn der_pattern(s: &[u8], ctx: &[u64], env: &[u8], first: usize, limit: usize, ca
         if capture < s.len() && same_token(&s, first, capture) {
             return append_bytes(&mut dst, b"b0_") && append_token(&s, first, &mut dst);
         }
+        if at(&s, first, b"false") { return append_bytes(&mut dst, b"False"); }
+        if at(&s, first, b"true") { return append_bytes(&mut dst, b"True"); }
         if at(&s, first, b"result") && ctx[2] > 0 {
             return result_symbol(&s, &ctx, &env, &mut dst);
         }
         if at(&s, first, b"None") { return append_bytes(&mut dst, b"(none : Option Int)"); }
+        if number_type(&s, first) == 39 || (number_type(&s, first) == 0 && number_half(&s, first, 2) == 39) {
+            let slot = ctx[2] as usize;
+            return slot <= 205 && ctx[slot + 1] == 31 && der_word(&s, first, 39, &mut dst) == limit;
+        }
         if number_type(&s, first) != 0 { return ex_int(&mut dst, number_value(&s, first)); }
         return der_array_name(&s, &ctx, &env, first, false, &mut dst);
     }
     let third: usize = next(&s, second);
+    if at(&s, first, b"u128") && at(&s, second, b"::") && capture < s.len() {
+        let slot = ctx[2] as usize;
+        return slot <= 205 && ctx[slot + 1] == 31 && der_word(&s, first, 39, &mut dst) == limit;
+    }
     if at(&s, first, b"-") && number_type(&s, second) == 9 && third == limit {
         return append_bytes(&mut dst, b"(-") && put_decimal(&mut dst, number_value(&s, second))
             && append_bytes(&mut dst, b" : Int)");
@@ -1088,6 +1364,12 @@ fn array_match(s: &[u8], ctx: &[u64], env: &[u8], first: usize, limit: usize,
     return append_bytes(&mut data, &bound) && out_byte(&mut data, 0);
 }
 
+// An ignored payload has no binder in either arm.
+fn optional_capture(s: &[u8], name: usize, dst: &mut Vec<u8>) -> bool uses alloc {
+    if at(&s, name, b"_") { return out_byte(&mut dst, 95); }
+    return ident(&s, name) && append_bytes(&mut dst, b"b0_") && append_token(&s, name, &mut dst);
+}
+
 fn der_optional(s: &[u8], ctx: &[u64], env: &[u8], first: usize, limit: usize, dst: &mut Vec<u8>) -> bool uses alloc {
     if ctx.len() < 208 || ctx[2] > 205 { return false; }
     let result_name: usize = next(&s, first);
@@ -1118,14 +1400,16 @@ fn der_optional(s: &[u8], ctx: &[u64], env: &[u8], first: usize, limit: usize, d
         last = advance;
     }
     let i: usize = ctx[2] as usize;
+    let mut binder = capture;
+    if at(&s, capture, b"_") { binder = s.len(); }
     return at(&s, result_name, b"result") && at(&s, open, b"{") && at(&s, some, b"Some")
-        && at(&s, paren, b"(") && ident(&s, capture) && at(&s, close, b")") && at(&s, arrow, b"=>")
+        && at(&s, paren, b"(") && at(&s, close, b")") && at(&s, arrow, b"=>")
         && at(&s, none, b"None") && at(&s, other, b"=>") && at(&s, next(&s, last), b"}")
-        && next(&s, next(&s, last)) == limit && ctx[i + 1] == 21 && ctx[i + 2] >= s.len() as u64
+        && next(&s, next(&s, last)) == limit && (ctx[i + 1] == 21 || ctx[i + 1] == 31) && ctx[i + 2] >= s.len() as u64
         && append_bytes(&mut dst, b"match ") && symbolic(&env, ctx[i + 2] as usize - s.len(), &mut dst)
-        && append_bytes(&mut dst, b" with | some b0_") && append_token(&s, capture, &mut dst)
+        && append_bytes(&mut dst, b" with | some ") && optional_capture(&s, capture, &mut dst)
         && append_bytes(&mut dst, b" => ")
-        && der_pattern(&s, &ctx, &env, yes, middle, capture, true, 48, &mut dst)
+        && der_pattern(&s, &ctx, &env, yes, middle, binder, true, 48, &mut dst)
         && append_bytes(&mut dst, b" | none => ")
         && der_pattern(&s, &ctx, &env, no, last, s.len(), true, 48, &mut dst);
 }
@@ -1233,7 +1517,7 @@ fn model_lookup(s: &[u8], ctx: &[u64], env: &[u8], pos: usize, dst: &mut Vec<u8>
     if ty == 25 { return 32; }
     if ty == 15 || ty == 16 || ty == 17 { return 16; }
     if ty == 2 || (ty >= 32 && ty < 128) { return ty; }
-    if ty == 7 || ty == 11 || ty == 13 || ty == 14 || ty == 29 || ty == 27 || ty == 19 || ty == 18 || ty >= 128 { return 7; }
+    if ty == 7 || ty == 11 || ty == 12 || ty == 13 || ty == 14 || ty == 29 || ty == 27 || ty == 19 || ty == 18 || ty >= 128 { return 7; }
     return 1;
 }
 
@@ -1519,6 +1803,20 @@ fn model_term(s: &[u8], ctx: &[u64], env: &[u8], first: usize, limit: usize,
         let close: usize = next(&s, name);
         let begin: usize = next(&s, close);
         let stop: usize = closing(&s, begin);
+        if ctx[207] == 1 && at(&s, close, b")") && at(&s, begin, b"@") && next(&s, begin) == limit {
+            let mut slot = 4usize;
+            while slot < ctx[2] as usize
+                decreases ctx[2] as usize - slot
+            {
+                if slot > 205 { return 0; }
+                if (ctx[slot + 1] == 11 || ctx[slot + 1] == 13) && same_token(&s, name, ctx[slot] as usize) {
+                    if !der_array_name(&s, &ctx, &env, name, true, &mut dst) { return 0; }
+                    return 7;
+                }
+                slot += 3;
+            }
+            return 0;
+        }
         if at(&s, close, b")") && at(&s, begin, b".") && at(&s, next(&s, begin), b"len") {
             let open_len: usize = next(&s, next(&s, begin));
             let stop_len: usize = next(&s, open_len);
@@ -1614,6 +1912,9 @@ fn model_term(s: &[u8], ctx: &[u64], env: &[u8], first: usize, limit: usize,
 
 pub fn der_predicate(s: &[u8], ctx: &[u64], env: &[u8], first: usize, limit: usize, dst: &mut Vec<u8>) -> bool {
     if ctx.len() < 208 || ctx[2] > 205 { return false; }
+    if at(&s, first, b"match") && ctx[2] > 0 && ctx[ctx[2] as usize + 1] == 9 {
+        return payload_post(&s, &ctx, &env, first, limit, &mut dst);
+    }
     if at(&s, first, b"match") && ctx[2] > 0 && ctx[ctx[2] as usize + 1] == 28 {
         let mut scoped: [u64; 208] = [0; 208];
         let mut data: Vec<u8> = vec_new();

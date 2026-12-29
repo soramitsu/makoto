@@ -26,6 +26,13 @@ printf '\0007\001f\377A\303\251\350\252\240\360\237\246\200\000\042\134\011\015\
 }
 MKT
 } > "$tmp/all"
+# Use real control bytes in the source. The compiler must protect the
+# generated C token and preserve CRLF as two bytes in the runtime value.
+printf 'fn main() uses io { print_bytes(b"a\nb\r\nc\t\0017"); print_str("d\ne\tf"); }\n' > "$tmp/lines"
+printf 'a\nb\r\nc\t\0017d\ne\tf' > "$tmp/lines.expected"
+printf 'fn main() uses io { print_bytes(b"a\rb"); }\n' > "$tmp/bare-cr"
+printf 'fn main() uses io { print_str("a\000b"); }\n' > "$tmp/raw-zero"
+printf 'fn main() uses io { print_bytes(b"a\nb); }\n' > "$tmp/unclosed"
 cat > "$tmp/table" <<'MKT'
 const DATA: [u8; 6] = b"\xFfF\0誠";
 fn main() {
@@ -55,6 +62,11 @@ reject() {
 for compiler do
     build all
     cmp "$tmp/expected" "$tmp/output"
+    build lines
+    cmp "$tmp/lines.expected" "$tmp/output"
+    reject bare-cr
+    reject raw-zero
+    reject unclosed
     build table
     build limit
     [ "$(wc -c < "$tmp/output")" -eq 65535 ] || fail 'decoded limit'

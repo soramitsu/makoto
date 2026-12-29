@@ -1,0 +1,252 @@
+// Join the allocator observation to the checked heap epoch. No archive
+// path is a library path. The callback and model addresses are just words.
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::concat;
+use std::bytes::starts_with;
+use std::byte_writer::writer;
+use std::byte_writer::Writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::hex_integer;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::file_snapshot::read;
+use std::fs::write_new;
+use std::json::field;
+use std::json_value::string;
+use std::json_string::encode;
+use std::json_text::compact;
+use std::json_text::indented;
+use std::little_endian::load64;
+use std::sha256::hex;
+
+fn fail(reason: &[u8]) -> Option<Vec<u8>> uses io
+    ensures result == None
+{
+    eprint_bytes(&reason);
+    eprint_bytes(b"\n");
+    None
+}
+
+fn load(root: &[u8], name: &[u8], limit: usize, reason: &[u8]) -> Option<Vec<u8>>
+    uses alloc,fs,io
+{
+    let path = match std::path::join(&root,&name) { Ok(p) => p, Err(_) => { return fail(&reason); }, };
+    match read(&path,limit) { Ok(data) => Some(data), Err(_) => fail(&reason), }
+}
+
+fn body() -> [u8;64] {
+    b"9ee9bb05f7d7013a7fd34d48eb96cac481d0c67e6eacb722eb4a14e55ef4e5e8"
+}
+
+fn allocation(record: &[u8], kind: u64, parent: u64, birth: u64, base: u64, size: u64) -> bool {
+    record.len() == 72 && load64(&record,0) == 1319 && load64(&record,8) == kind &&
+        load64(&record,16) == parent && load64(&record,24) == birth &&
+        load64(&record,32) == base && load64(&record,40) == size
+}
+
+// Check the return site, allocator slot, header and predecessor/successor
+// allocations before comparing 36 recorded instruction words.
+fn valid(raw: &[u8], header: &[u8], prior: &[u8], fresh: &[u8]) -> u8 {
+    if raw.len() != 240 { return 1; }
+    let base = load64(&raw,64);
+    let entry = load64(&raw,72);
+    let callback = load64(&raw,16);
+    if base == 0 || base%4096 != 0 || base > u64::MAX-0x5c0f8 ||
+       entry != base+0x129f4 || entry > u64::MAX-72 || load64(&raw,0) != entry+72 ||
+       load64(&raw,8) != base+0x5c0f8 || callback == 0 || callback%4 != 0 { return 2; }
+    let addr = load64(&raw,56);
+    if !allocation(&header,0,0,1320,load64(&raw,24),16) ||
+       !allocation(&prior,3,1320,61940,load64(&raw,32),8) ||
+       !allocation(&fresh,3,1320,76253,addr,16) ||
+       load64(&raw,40) != 8 || load64(&raw,48) != 16 || load64(&raw,80) != addr ||
+       load64(&raw,88) != 2 { return 3; }
+    let digest = hex(&raw[96..240]);
+    let expected = body();
+    if !equal(&digest,&expected) { return 4; }
+    0
+}
+
+fn mutations(raw: &[u8], header: &[u8], prior: &[u8], fresh: &[u8]) -> bool uses alloc {
+    let mut changed = match copy(&raw) { Some(bytes) => bytes, None => { return false; }, };
+    if raw.len() != 240 || changed.len() != 240 { return false; }
+    for i in 0usize..12 {
+        let j = 8*i;
+        if j >= changed.len() || j >= raw.len() { return false; }
+        changed[j] = raw[j] ^ 1;
+        if valid(&changed,&header,&prior,&fresh) == 0 { return false; }
+        changed[j] = raw[j];
+    }
+    for j in 96usize..240 {
+        for bit in 0usize..8 {
+            if j >= changed.len() || j >= raw.len() { return false; }
+            changed[j] = raw[j] ^ (1u8 << (bit as u32));
+            if valid(&changed,&header,&prior,&fresh) == 0 { return false; }
+            changed[j] = raw[j];
+        }
+    }
+    true
+}
+
+fn definition(out: &mut Writer, name: &[u8], data: &[u8]) uses alloc {
+    put(&mut out,b"def ");
+    put(&mut out,&name);
+    put(&mut out,b" : Nat := 0x");
+    hex_integer(&mut out,&data,true);
+    put(&mut out,b"\n");
+}
+
+fn generate(raw: &[u8], frames: &[u8], coarse: &[u8], mutate: bool) -> Option<Vec<u8>> uses alloc,io {
+    // The authenticated two-tick release has 1,887 rows then 1,888.
+    if frames.len() != 271848 || load64(&frames,0) != 0 || load64(&frames,8) != 1887 ||
+       load64(&frames,135880) != 1 || load64(&frames,135888) != 1888 ||
+       load64(&frames,271832) != 2 || load64(&frames,271840) != 0 || coarse.len() != 4864 {
+        return fail(b"different epoch inputs");
+    }
+    let before = 16usize;
+    let after = 135896usize;
+    let h = before+1319*72;
+    let second = after+1319*72;
+    let p = before+1877*72;
+    let q = after+1878*72;
+    if !equal(&frames[h..h+72],&frames[second..second+72]) { return fail(b"changed header"); }
+    let status = valid(&raw,&frames[h..h+72],&frames[p..p+72],&frames[q..q+72]);
+    if status == 1 { return fail(b"different GMP trace size"); }
+    if status == 2 { return fail(b"different GMP callback site"); }
+    if status == 3 { return fail(b"different GMP register allocations"); }
+    if status != 0 { return fail(b"different loaded GMP helper"); }
+    if mutate && !mutations(&raw,&frames[h..h+72],&frames[p..p+72],&frames[q..q+72]) {
+        return fail(b"accepted changed GMP observation");
+    }
+    let mut out = writer();
+    put(&mut out,b"namespace NiuePay.HeapGmpData\n");
+    definition(&mut out,b"sample",&raw);
+    definition(&mut out,b"release",&coarse[4608..4672]);
+    definition(&mut out,b"claim",&coarse[4672..4736]);
+    definition(&mut out,b"header",&frames[h..h+72]);
+    definition(&mut out,b"old",&frames[p..p+72]);
+    definition(&mut out,b"new",&frames[q..q+72]);
+    put(&mut out,b"end NiuePay.HeapGmpData\n");
+    finish(out)
+}
+
+fn prepare(mutate: bool) -> Option<Vec<u8>> uses io,env,fs,alloc {
+    let dir = path_argument(2)?;
+    let summary = read_argument(3,16384)?;
+    let dest = path_argument(4)?;
+    let doc = compact(&summary)?;
+    if doc.len() < 2 || doc[0] != 123 || doc[doc.len()-1] != 125 { return None; }
+    let sample = load(&dir,b"gmp.bin",240,b"invalid GMP callback")?;
+    let data = load(&dir,b"heap.bin",4718640,b"invalid register snapshots")?;
+    let coarse = load(&dir,b"epoch.bin",4864,b"invalid epoch")?;
+    let d = string(&doc,field(&doc,0,b"heap_sha256"))?;
+    let e = string(&doc,field(&doc,0,b"epoch_sha256"))?;
+    let heap = hex(&data);
+    let epoch = hex(&coarse);
+    if !equal(&heap,&d) || !equal(&epoch,&e) { return fail(b"different epoch inputs"); }
+    let text = generate(&sample,&data,&coarse,mutate)?;
+    match write_new(&dest,&text) { Ok(_) => {}, Err(_) => { return fail(b"cannot write GMP source"); }, }
+    let mut out = writer();
+    put(&mut out,&doc[0..doc.len()-1]);
+    if mutate { put(&mut out,b",\"rejected_site_words\":12,\"rejected_helper_bits\":1152"); }
+    let hash = hex(&sample);
+    let code = body();
+    put(&mut out,b",\"gmp_sha256\":\"");
+    put(&mut out,&hash);
+    put(&mut out,b"\",\"body_sha256\":\"");
+    put(&mut out,&code);
+    put(&mut out,b"\",\"scope\":\"selected 22-word GMP resize body, projected frame and returning allocator\"}");
+    finish(out)
+}
+
+// The same axiom sets accepted by batch_adapter for the grouped proofs.
+// The four lines must occur in the order of the #print commands.
+fn approved(line: &[u8], name: &[u8]) -> bool uses alloc {
+    std::lean_reports::matches_axioms(&line,&name,b"") ||
+    std::lean_reports::matches_axioms(&line,&name,b"propext") ||
+    std::lean_reports::matches_axioms(&line,&name,b"propext, Quot.sound") ||
+    std::lean_reports::matches_axioms(&line,&name,b"propext, Classical.choice, Quot.sound")
+}
+
+fn reports(raw: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let log = std::source_text::replace_all(&raw,
+        b"depends on axioms: [propext,\n Classical.choice,\n Quot.sound]",
+        b"depends on axioms: [propext, Classical.choice, Quot.sound]")?;
+    let names = b"NiuePay.HeapGmp.binding NiuePay.HeapGmp.execution NiuePay.HeapGmp.headerBounds NiuePay.HeapGmp.controls";
+    let mut out = writer();
+    put(&mut out,b"[");
+    let mut at = 0usize;
+    for i in 0usize..4 {
+        let target = std::byte_fields::column(&names,i,32)?;
+        let row = std::byte_fields::text_line(&log,at)?;
+        if row.end <= row.start || row.end > log.len() || row.next <= at ||
+           !approved(&log[row.start..row.end],&names[target.start..target.end]) { return None; }
+        let line = encode(&log[row.start..row.end])?;
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,&line);
+        at = row.next;
+    }
+    if at != log.len() { return None; }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn source(root: &[u8], name: &[u8], expected: &[u8]) -> Option<[u8;64]> uses fs,alloc,io {
+    let input = load(&root,&name,1048576,b"missing proof source")?;
+    if !equal(&input,&expected) { eprint_bytes(b"proof source changed\n"); return None; }
+    Some(hex(&input))
+}
+
+fn check() -> Option<Vec<u8>> uses env,fs,io,alloc {
+    let root = path_argument(2)?;
+    let summary = read_argument(3,32768)?;
+    let original = read_argument(4,1048576)?;
+    let theorem_source = read_argument(5,1048576)?;
+    let raw = read_argument(6,4096)?;
+    let dest = path_argument(7)?;
+    let data_hash = source(&root,b"HeapGmpData.lean",&original)?;
+    let proof_hash = source(&root,b"HeapGmp.lean",&theorem_source)?;
+    let version = std::byte_fields::trim_ascii(&raw);
+    if !starts_with(&raw[version.start..version.end],b"Lean (version 4.30.0,") {
+        return fail(b"incomplete heap qualification");
+    }
+    let label = encode(&raw[version.start..version.end])?;
+    let blank = load(&root,b"HeapGmpData.log",1048576,b"missing data log")?;
+    let log = load(&root,b"HeapGmp.log",1048576,b"missing proof log")?;
+    if blank.len() != 0 { return fail(b"unexpected data dependencies"); }
+    let theorems = match reports(&log) { Some(lines) => lines, None => { return fail(b"unexpected dependencies"); }, };
+    let n = summary.len();
+    if n < 2 || summary[0] != 123 || summary[n-1] != 125 { return None; }
+    let mut out = writer();
+    put(&mut out,&summary[0..n-1]);
+    put(&mut out,b",\"version\":");
+    put(&mut out,&label);
+    put(&mut out,b",\"modules\":{\"HeapGmpData\":{\"sha256\":\"");
+    put(&mut out,&data_hash);
+    put(&mut out,b"\",\"theorems\":[]},\"HeapGmp\":{\"sha256\":\"");
+    put(&mut out,&proof_hash);
+    put(&mut out,b"\",\"theorems\":");
+    put(&mut out,&theorems);
+    put(&mut out,b"}},\"reports\":4}");
+    let data = finish(out)?;
+    let sorted = std::json_order::sorted_ascii(&data)?;
+    let saved = indented(&sorted,2)?;
+    let file = concat(&saved,b"\n")?;
+    match write_new(&dest,&file) { Ok(_) => {}, Err(_) => { return fail(b"cannot write GMP report"); }, }
+    let output = indented(&data,2)?;
+    concat(&output,b"\n")
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,fs,env,io {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"check") { return check(); }
+    if equal(&mode,b"source") || equal(&mode,b"mutations") {
+        return prepare(equal(&mode,b"mutations"));
+    }
+    None
+}
+
+fn main() -> u8 uses io,env,fs,alloc {
+    match run() { Some(text) => { print_bytes(&text); 0 }, None => 1, }
+}

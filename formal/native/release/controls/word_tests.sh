@@ -68,16 +68,16 @@ done
 xxd -r -p "$here/../crc_rank/wrapper.hex" > wrapper
 echo '[19676,41784]' > addresses
 "$check" crc wrapper addresses > direct
-echo '[[41784,"c0035fd6"]]' > target
+echo '[[41784,"c0035fd6"]]' > target.json
 hex=$(xxd -p wrapper | tr -d '\n')
 jq -nc --arg body "$hex" '[[19676,$body]]' > symbol
-"$check" linked-crc symbol target > via-symbol
+"$check" linked-crc symbol target.json > via-symbol
 cmp direct via-symbol
 od -An -tu1 -v wrapper > bytes
 jq -s '[range(0;length;4) as $i |
     .[$i]+256*.[($i+1)]+65536*.[($i+2)]+16777216*.[($i+3)]] as $code |
     {entries:{"frame::crc64_xz":{base:19676,code:$code}}}' bytes > selected
-"$check" linked-crc selected target > via-core
+"$check" linked-crc selected target.json > via-core
 cmp direct via-core
 echo 'Matched both CRC wrapper inputs and rejected five malformed control inventories.'
 

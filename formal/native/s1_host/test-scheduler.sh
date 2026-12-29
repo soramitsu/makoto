@@ -38,6 +38,37 @@ for file in "$here/EchoRowSyntax.lean" "$after/release/json.lean-observation" "$
     scheduler_inputs "$after"
 done
 
+# A clock proof may need a composition import absent from dispatch.
+# Both trees must agree on any source they share.
+(
+    . "$pkg/common.sh"
+    task=echo-worker-clock
+    work=$PWD/clock
+    echo_release() { cp "$after/echo.json" "$before/echo.json"; }
+    claims_plan() { test "$1" = echo-rows; }
+    generate_rows() { test "$tree" = "$records"; }
+    scheduler_replay() {
+        test "$#" = 2
+        test "$1" = "$dispatch"
+        test "$2" = "$records"
+        for module in DispatchOnly RecordsOnly; do
+            echo "$module" >"$tree/$module.lean"
+            link_parent "$module" "$@"
+            test -f "$tree/$module.olean"
+        done
+        echo original >"$tree/Shared.lean"
+        cp "$tree/Shared.lean" "$dispatch/Shared.lean"
+        touch "$dispatch/Shared.olean"
+        echo changed >"$records/Shared.lean"
+        reject link_parent Shared "$@"
+        test ! -L "$tree/Shared.olean"
+    }
+    echo DispatchOnly >"$dispatch/DispatchOnly.lean"
+    echo RecordsOnly >"$records/RecordsOnly.lean"
+    touch "$dispatch/DispatchOnly.olean" "$records/RecordsOnly.olean"
+    scheduler_echo
+)
+
 # Model a successful Lean process even when a source is edited during a
 # later probe. A changed checked root must never be silently overwritten.
 lean_run() {

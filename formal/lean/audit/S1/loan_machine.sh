@@ -62,8 +62,8 @@ if (( mutations )); then
     cp -R "$combined/." "$copy/"
     rejected() {
         local rc=0
-        "$S1_JOINT" machine-release "$copy" "$machine_plan" >"$job/partial" 2>"$job/error" || rc=$?
-        [[ $rc == 1 && ! -s $job/partial && -s $job/error ]]
+        "$S1_JOINT" machine-release "$copy" "$machine_plan" >"$job/rejected-output" 2>"$job/error" || rc=$?
+        [[ $rc == 1 && ! -s $job/rejected-output && -s $job/error ]]
     }
     count=0
     for file in "$copy/arith.ofuda" "$copy/core.json" "$copy/arith.evidence/"*; do

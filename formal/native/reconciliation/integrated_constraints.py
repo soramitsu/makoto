@@ -5,7 +5,7 @@ import re
 from pathlib import Path
 
 import inner_observe
-import inner_returns
+from execution_writes_paths import return_observation
 import integrated_policy as policy
 import operand_proofs as proof
 from execution_dimensions import abi, check
@@ -123,9 +123,9 @@ def alu(text,body,c):
     raw = body("zALUExceptionReturn").strip()
     pin = proof.digest(raw.encode())
     check(pin=="f66ec887e66747631508244f46a89e9a06b4592818c582c2510854764e260b71","ALU body")
-    throws,calls = inner_returns.Return(raw).earlier()
-    check(throws==[("Undefined","","src/v8_base.sail:42341.8-42341.32",0),
-                   ("Undefined","","src/v8_base.sail:42347.14-42347.38",0)] and
+    throws,calls = return_observation(raw)
+    check(throws==[["Undefined","","src/v8_base.sail:42341.8-42341.32",0],
+                   ["Undefined","","src/v8_base.sail:42347.14-42347.38",0]] and
           calls==["zgsz319970 = zEndOfInstruction(UNIT);",
                   "zcbz33532 = zAArch32_ExceptionReturn(zaddress, zgaz322990);"],"ALU exits")
     return pin

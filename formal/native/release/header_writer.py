@@ -56,16 +56,20 @@ def render(mode, data):
     return run_checker("release/term_projection", [mode], [encoded(data)]).decode()
 
 
-def projection(mode, terms, roots, **data):
+def term_record(mode, terms, roots, **data):
     if mode in ("refusal", "actions", "word", "open-result", "open-calls"):
         data["audit"] = (HERE.parent / "core_axioms.lean.inc").read_text()
     data["vars"] = list(terms.vars)
     data["lines"] = [(term.name, term.width, expression) for term, expression in terms.lines]
     data["roots"] = roots if mode == "bindings" else [[term.name for term in group] for group in roots]
-    return render(mode, data)
+    return data
 
 
-def primitive_projection(image, core, fn, pc, raw, name):
+def projection(mode, terms, roots, **data):
+    return render(mode, term_record(mode, terms, roots, **data))
+
+
+def primitive_terms(image, core, fn, pc, raw):
     from core_arm import run as machine
     from core_expr import Terms
     from core_source import inputs
@@ -74,7 +78,11 @@ def primitive_projection(image, core, fn, pc, raw, name):
     _, registers, domain = inputs(core, fn, terms)
     paths, rejected = machine(raw, registers, terms, domain, 64, False, pc, image)
     require(paths and not rejected, 'partial primitive machine model')
-    return projection('primitive', terms, [terms.outcomes(paths, 64)], name=name)
+    return term_record('primitive', terms, [terms.outcomes(paths, 64)])
+
+
+def primitive_projection(image, core, fn, pc, raw, name):
+    return render('primitive', dict(primitive_terms(image, core, fn, pc, raw), name=name))
 
 
 def primitive_modules(image, core):
@@ -280,10 +288,10 @@ end Norito.Release.HeaderWriterControl
 
 
 def run(inputs, header, primitives, out):
-    from release import header_contract
+    from core_binding import header_inputs
     inputs,header,primitives,out=(p.resolve() for p in (inputs,header,primitives,out))
     out.mkdir(parents=True,exist_ok=True)
-    image,core,_,ids=header_contract.inputs(*(inputs/p for p in ('image','core','artifact','ofuda','definitions')))
+    image,core,_,ids=header_inputs(*(inputs/p for p in ('image','core','artifact','ofuda','definitions')))
     source=bind_source(image,(inputs/'core').read_bytes(),(inputs/'artifact').read_bytes(),
                        (inputs/'ofuda').read_bytes(),(inputs/'source-replay.jsonl').read_bytes())
     require((header/'MakotoPkg/Defs.lean').read_bytes()==(inputs/'definitions').read_bytes(),'generated source definitions mismatch')
@@ -384,11 +392,11 @@ def changed_store(image, core, out, paths):
 
 
 def word_proofs(inputs, header, writers, out):
-    from release import header_contract
+    from core_binding import header_inputs
 
     inputs, header, writers, out = (p.resolve() for p in (inputs, header, writers, out))
     out.mkdir(exist_ok=True, parents=True)
-    image, core, _, ids = header_contract.inputs(*(inputs / p for p in ("image", "core", "artifact", "ofuda", "definitions")))
+    image, core, _, ids = header_inputs(*(inputs / p for p in ("image", "core", "artifact", "ofuda", "definitions")))
     signed = bind_source(image, (inputs / "core").read_bytes(), (inputs / "artifact").read_bytes(),
                          (inputs / "ofuda").read_bytes(), (inputs / "source-replay.jsonl").read_bytes())
     require((header / "MakotoPkg/Defs.lean").read_bytes() == (inputs / "definitions").read_bytes(),

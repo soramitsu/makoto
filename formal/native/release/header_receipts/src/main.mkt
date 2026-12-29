@@ -1,3 +1,4 @@
+mod contract;
 // Build the release records from the independently checked inventories,
 // the linked Core selection and the exact files passed to Lean and RUP.
 use std::bytes::equal;
@@ -58,17 +59,9 @@ fn body() -> Option<Vec<u8>> uses alloc,env,fs {
     let target = concat(b"frame::",&key)?;
     let row = field(&d,field(&d,0,b"entries"),&target);
     let base = unsigned(&d,field(&d,row,b"base"))?;
-    let words = array_offsets(&d,field(&d,row,b"code"))?;
-    if base%4 != 0 || words.len() == 0 { return None; }
-    let mut out = writer();
-    for i in 0usize..(words.len()) {
-        if i >= words.len() { return None; }
-        let word = unsigned(&d,words[i])?;
-        if word > 0xffffffff { return None; }
-        let bytes = [word as% u8,(word>>8) as% u8,(word>>16) as% u8,(word>>24) as% u8];
-        put(&mut out,&bytes);
-    }
-    finish(out)
+    let bytes = std::json_array::little_endian_words(&d,field(&d,row,b"code"),4)?;
+    if base%4 != 0 || bytes.len() == 0 { return None; }
+    Some(bytes)
 }
 
 fn ranks() -> Option<Vec<u8>> uses alloc,env,fs {
@@ -182,8 +175,11 @@ fn streaming(out: &mut Vec<u8>) -> Option<()> uses alloc,env,fs {
     add(&mut out,b"claim",b"all 32 ABI result bytes, exact typed fields and wire acceptance, including arbitrary size/checksum octets, malformed inputs and inclusive bound",true)
 }
 
-fn run() -> Option<Vec<u8>> uses alloc,env,fs {
+fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
     let mode = path_argument(1)?;
+    if equal(&mode,b"identity") || equal(&mode,b"source-link") || equal(&mode,b"source-report") {
+        return contract::execute(&mode);
+    }
     if equal(&mode,b"body") { return body(); }
     if equal(&mode,b"ranks") { return ranks(); }
     let mut fields: Vec<u8> = vec_new();

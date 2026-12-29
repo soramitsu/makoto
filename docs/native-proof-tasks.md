@@ -509,7 +509,7 @@ checks, five native mutation drivers and two linked store checks.
 Another 38 S1 files appeared in the shared
 checkout during the pass. Eleven of those service checks also moved to
 Makoto. The live inventory was 1,177 Python files, including one new
-[release adapter](../formal/native/release/controls/replay.py). Python
+[release adapter](../formal/native/release/controls.sh). Python
 still hosts independent interpreters, archive access and external programs.
 
 Run from the repository root with matching Kamotsu and makotoc from this
@@ -3550,8 +3550,9 @@ negative cases matched. Lean and leanchecker accepted 38 declarations and
 rejected 16 changed goals. The 48 decoder bodies used the prior checked
 templates because local generation differs from the historical pins.
 
-At this checkpoint 794 of the initial 1,098 Python files have been retired.
-The merged S1 validator bridge adds one file. All 305 files at this checkpoint parse.
+At this checkpoint 831 of the initial 1,098 Python files have been retired.
+Two new S1 drivers bring the current inventory to 269. All 269 parse and
+the import scan found no direct references to a retired module.
 The Saniwa suite still has its symbolic
 observers and part of the mutation driver. Its evidence bundles and
 independent replay launcher now run through Makoto.
@@ -3697,6 +3698,166 @@ SIGILL profile for 180 BF16 and i8mm observations that differ locally.
 The comparison establishes packet reproduction under those inputs and
 leaves the historical hardware results unverified here.
 
+### Sail inputs, source masks and observer checks on 2026-12-29
+
+```sh
+d=formal/native/reconciliation
+sh "$d/sail_masks/test.sh"
+sh "$d/sail_generation/test.sh"
+sh "$d/sail_preflight/test.sh"
+sh "$d/request_sites/test.sh"
+sh "$d/inner_events/test.sh"
+sh "$d/decoder_flow/test.sh"
+CHECK_LEAN=1 sh "$d/delta_rows/test.sh"
+sh formal/native/release/writer_domains/test.sh
+sh formal/native/release/controls/word_tests.sh
+```
+
+Set `INSTRS64` to the absolute path to the pinned newer instruction
+source to repeat the full mask and site tests. The [mask reader](../formal/native/reconciliation/sail_masks/README.md)
+matched the ordered 1,036 clauses and 5,761 field bindings. The paired
+checks covered 434 individual field queries, six changed sources,
+1,448 base and 6,699 other profile selections on constructed inputs.
+The independent effect comparison agreed on 80 EXT trials, including
+changed byte order and destination registers. All 14 architecture
+observations matched. These trials did not replay a historical linked image.
+
+The generation reader matched ten reports, four file digests, 22
+staged Arm files and 123 Sail library files. All 22 edited inputs and
+existing output paths were refused. The [preflight](../formal/native/reconciliation/sail-preflight.md)
+matched the two pinned Arm revisions and both authenticated Sail archives.
+The 66 paired checks included 37 helper declarations, both translation
+boundaries, decoder and execution bodies, changed calls and missing sites.
+Both report modes matched all 35,099 bytes in a temporary build with
+a synthetic 971-site inventory pinned in place of the unavailable
+historical observations. The production executable retains the original
+observation pin. The [security reader table](../formal/native/reconciliation/ARM-SECURITY.md)
+retains all 15 issued identities and rejected changes to each of the
+45 current inputs.
+
+The request reader checked 3,909 decoders, 88 requests and 196 arguments.
+Four comparisons succeeded and 24 changes failed. The event reader
+matched 11,235 calls, five accepted cases and 26 refusals. The flow
+reader checked 256 truth tables, 2,048 assignments, 65,536 Boolean
+function pairs and 31 changes. Its synthetic graph had 18,716 events.
+The earlier C model matched 1,711 lexical paths with 5,340 events.
+The remaining 2,198 bodies lack support in that reader profile.
+
+The Delta and adaptive readers matched 42 accepted and 318 refused
+queries, 133 Delta and 225 adaptive edits. Lean and leanchecker checked
+the 20-module fixture. The original release archive was unavailable.
+Both writer-domain runs covered 936 combinations at 18 sites. The
+controls covered 164 word edits, seven wrapper edits and seven checksum
+changes. The forward controls reproduced all five refusals on each of
+the two releases after the cursor diagnostic correction. The Windows
+host suite passed all 100 tests, including archive binding and runtime
+controls. A native Windows run remains separate.
+
+### Register storage and scalar replay on 2026-12-29
+
+Run the portable checks with Kamotsu from this checkout.
+
+```sh
+d=formal/native/reconciliation
+for name in heap_sources heap_capture heap_monitor heap_links heap_trials heap_callback scalar_samples scalar_eval decoder_exits length_selectors; do
+    sh "$d/$name/test.sh"
+done
+```
+
+The [C rewriter](../formal/native/reconciliation/heap_sources/README.md)
+reproduced all 516 edits to the 166,665,502-byte Arm model, the
+295,408-byte register header and both instrumented runtime files. The
+190 paired source tests included 103 refusals. The linked local probe
+passed two positive checks and rejected 13 invalid operations.
+
+The [capture tool](../formal/native/reconciliation/heap_capture/README.md)
+matched 94 staged files across five observer modes. The production
+rewriter matched 18 individual results and refused 24 missing or repeated
+anchors. A local one-instruction run used the real model and a synthetic
+boot image containing the opening SUB. Disposable builds selected the
+local model inventory and request digests for capture, and the resulting
+opening digest for replay. The production checks kept all three original
+identities and refused those substitutes. The original reader and Makoto
+agreed on both reports and 645 mutations. Twelve CLI and archive
+refusals matched.
+
+The unchanged layout pins accepted both captured forests, with 1,887 and
+1,888 rows. All 158 paired decoder cases agreed, including the refusal
+messages. One group used the captured counters. The other used the
+published full totals and a constructed footer. These tests do not
+reproduce a 20,069,980-sample execution. The separate linked-image check
+rejected the slide when given the isolated observer's snapshots and
+the continuous executable. Repeat it with matching records as described
+in the [storage audit](../formal/native/reconciliation/grouped-arm64.md#indirect-register-storage).
+
+The sample generator matched 198 targets with 192 calls each and 98
+refusals. For 127 recovered Sail projections, 24,384 states, 6,632,448
+output bytes and 203,205 events matched. Lean and leanchecker accepted
+those states and 3,648 additional synthetic states. A further 9,600
+arithmetic states and 60 refusals matched the independent evaluator.
+Five C projections still differ or fail on the available model.
+
+The exit reader compared 3,909 decoders, 11,235 calls, 6,082 throws
+and 875 assertions. Fourteen synthetic entries tested the difference
+between the earlier and repaired inventories. The length selector
+comparison used 1,769 earlier-model decoders with temporary changes to
+one-line branches and redundant terminal failure calls. All five tables,
+seven generated modules and 13 synthetic packet files matched. Lean and
+leanchecker checked 103 declarations. The repaired archive remains
+unavailable.
+
+### Heap observers, decoded replies and release bounds
+
+```sh
+d=formal/native/reconciliation
+sh "$d/sail_heap.sh" --controls
+for name in mops_trials mops_observer reply_tables reply_rows; do
+    sh "$d/$name/test.sh"
+done
+for name in signed header_receipts progress_audit; do
+    sh "formal/native/release/$name/test.sh"
+done
+```
+
+The [heap driver](../formal/native/reconciliation/heap_monitor/README.md)
+reproduced the source, live, recorded and combined reports. Its rebuilt
+continuous executable and every object matched the original bytes.
+The short and full fixtures reproduced all 76 proposed byte changes.
+On the isolated first-step link the header and all 1,391 addresses
+matched. Both orders of the eight extra symbols passed the independent
+range check over 265,916 common symbols. The readers agreed on 27
+damaged objects and executables.
+
+The [GMP observer](../formal/native/reconciliation/heap_callback/README.md)
+reproduced both Lean sources, logs, module files and reports. Paired
+tests rejected 189 changed observations. The positive test used the
+144 bytes at the original offsets from the checksum-verified Sequoia
+bottle and a constructed callback for the first-step fixture. It checked
+1,152 single-bit changes, 12 site changes and four theorem reports.
+This does not establish that the callback occurred on a retail run.
+
+The two memory operation schedules each cover 480 encodings, 3,648
+programs, 19,424 snapshots and 109,992 events including fetches.
+Paired negative tests changed six routes, five move instructions and
+22 streams. A constructed floating-point schedule used 160 forms,
+5,462 programs and 2,752,512 instructions. The observer matched 53
+negative cases. Four required model declarations were missing locally,
+so the build controls used stand-ins and a separate Clang syntax check.
+
+The reply readers matched 14 Sail definitions, 29 C spans and three
+enumerations. Of 32,768 paired mask rows, 23,360 returned pairs,
+1,216 were undefined and 8,192 failed assertions. A disposable
+`DecodeImmShift` test replaced the unused undefined initializer.
+The 550-position synthetic archive reproduced five checked Lean
+modules and 46 declarations. The original repaired packet and archive
+remain untested.
+
+All four execution-bound modes on `7ae0df23` reproduced the reports and
+Lean modules for 45 transitive and 98 local entries. The prefix audit
+matched 303 states and bound 131 on that revision and `2b1150f4`.
+It refused `7d46fe7a` and the altered packages. Reproduce the prefix
+with `sh formal/native/release/control_bounds.sh --mode prefix --image "$image" --core "$core" --out "$work/prefix" --control "$work/bounds"`.
+
 ### Release checks and independent goal generation
 
 ```sh
@@ -3725,7 +3886,7 @@ example agreed with the interpreter.
 | `callback_checks` | 4,397 | 939 |
 | `linked_flow` | 4,437 | 886 |
 | `packets` | 3,491 | 652 |
-| `field_trace` | 4,135 | 857 |
+| `field_trace` | 4,344 | 909 |
 | `s1_production` | 7,584 | 1,565 |
 | `batch_walk` | 5,276 | 1,194 |
 | `dispatch_tables` | 5,792 | 1,257 |
@@ -3763,12 +3924,33 @@ example agreed with the interpreter.
 | `text_object` | 3,377 | 766 |
 | `return_replay` | 4,380 | 944 |
 | `regenerated_branches` | 5,979 | 1,359 |
-| `text_copy` | 4,125 | 857 |
+| `text_copy` | 4,334 | 909 |
 | `length_write` | 3,333 | 696 |
+| `heap_callback` | 4,892 | 1,071 |
+| `heap_trials` | 4,845 | 1,067 |
+| `heap_links` | 3,505 | 729 |
+| `release/signed` | 4,011 | 873 |
+| `release/header_receipts` | 6,163 | 1,456 |
+| `release/progress_audit` | 5,776 | 1,212 |
+| `mops_trials` | 4,068 | 842 |
+| `mops_observer` | 2,800 | 603 |
+| `reply_tables` | 5,477 | 1,122 |
+| `reply_rows` | 4,053 | 889 |
+| `heap_sources` | 4,216 | 898 |
+| `heap_monitor` | 3,769 | 646 |
+| `heap_capture` | 3,074 | 639 |
+| `scalar_eval` | 5,008 | 1,107 |
+| `length_selectors` | 4,212 | 877 |
+| `release/streaming_crc` | 5,750 | 1,336 |
+| `scalar_samples` | 4,783 | 1,009 |
+| `decoder_exits` | 5,389 | 1,142 |
+| `sail_preflight` | 6,644 | 1,499 |
+| `decoder_flow` | 4,607 | 947 |
+| `checked_calls` (cursor diagnostics) | 6,119 | 1,353 |
 | `delta_rows` | 5,864 | 1,231 |
 | `inner_events` | 3,761 | 862 |
 | `release/writer_domains` | 5,989 | 1,376 |
-| `release/controls` | 5,693 | 1,353 |
+| `release/controls` | 6,636 | 1,526 |
 | `sail_generation` (hash and report modes) | 4,509 | 998 |
 | `sail_masks` | 5,230 | 1,183 |
 | `release/crc_rank` | 5,637 | 1,255 |
@@ -15131,6 +15313,296 @@ open archive case is `symbolic_bytes::load#s18.postcondition.1`.
 )
 ```
 
+### Compiler and package bootstrap on 2026-12-29
+
+The v426 build combined the v423 compiler with the v422 driver and
+103 embedded modules. The previous seed produced different runtime C.
+Rebuilding once with the new compiler gave a stable source translation.
+Two successive generations matched in all 8,581,826 C bytes
+(SHA-256 `3109729a1535ba2d848846adde79b4b626a9d5be2dba9ea0ee2640723cd18cbc`)
+and in executable bytes. The driver matched its own locked build in
+all 10,876,817 C bytes and in executable bytes. Building the compiler
+with that driver reproduced the same seed.
+
+All 289 suite invocations passed (288 distinct names). Discovery checked
+**103/103** imports in both modes under address and undefined behavior
+sanitizers. All **21,765/21,765** linked examples ran. Shared dependencies
+are counted once per importing client. The installed module list and
+the newer 110-module experiment have separate source locks.
+
+| Frozen package | Verified statements | Inventory SHA-256 |
+| --- | ---: | --- |
+| Compiler | 9,253 | `429634d3a5a23e8336c23973d1d830ca3379946e79a7fec5f6ef5bed546d7d1f` |
+| Driver | 10,839 | `5318ca183908723f59220528de7f24ceecd73b9d95a70ee5eba065139c94138d` |
+
+The independent Makoto checker regenerated both locked streams. It
+also matched the original compiler statement bytes and replayed all
+9,253 compiler receipts under `replay-complete-v8`. The unreviewed
+local S0 compiler release reproduced its executable, lock, evidence
+directory and Ofuda `d02e246526e877ad1f39e60e7fcb55936d89a5a2a00ae8f69707dbcdca0877f4`.
+The S0 driver verifier replayed all 10,839 receipts without search or
+a cache. Its Ofuda is
+`10210db5d1c82d04eced3c419db13eb058d600e30c640c9fb15a72166aee3907`.
+Check original archive replay separately from the ordered comparison.
+
+```sh
+(
+    set -eu
+    export PATH=/usr/bin:/bin LC_ALL=C
+    b=$PWD/target/selfhost
+    r=$b/v426
+    q=$r/qualify
+    tmp=$(mktemp -d)
+    trap 'rm -r "$tmp"' EXIT
+    shasum -a256 -c "$q/bins.sha"
+    cmp "$r/fixed/bin2/makoto-seed" "$r/fixed/bin3/makoto-seed"
+    "$r/fixed/bin3/makoto-seed" < "$r/bootstrap.input" > "$tmp/seed.c"
+    cmp "$tmp/seed.c" "$r/fixed/g2.c"
+    "$r/driver" build-locked "$r/next/tool-build/package" "$r/package.pin" > "$tmp/driver.c"
+    cmp "$tmp/driver.c" "$r/next/tool-build/package.c"
+    for key in compiler package; do
+        log=$r/independent/$key
+        "$q/bin/makoto-derive" verify-locked-v1 "$q/$key-src" "$q/$key-src.lock" "$log.stream" > "$tmp/verified"
+        cmp "$tmp/verified" "$log.locked"
+    done
+    p=$q/compiler
+    obj=$p/target/release/makoto_seed
+    "$q/bin/makoto-derive" replay-complete-v8 "$obj.ofuda" "$(basename "$(readlink "$p/target/release")")" "$obj" "$obj.evidence" "$p"
+    h=$b/v422/freeze/selfhost
+    while read -r suite; do
+        sh "$h/$suite-test.sh" "$b/v423/source-tool" "$b/v423/checked-tool"
+    done < "$b/v423/list"
+    BIN=$b/v422/std-bin OPENSSL_PREFIX=/opt/homebrew/opt/openssl@3 SANITIZE=1 \
+        sh "$h/maintainer/standard-modules-test.sh" --discover
+)
+```
+
+### Nested loans and the 110-module table on 2026-12-29
+
+Seven imports on the v428 source table initially failed. Six now
+pass as locked clients of v443 with v442 standalone compilers. The
+following counts include examples from each imported dependency.
+
+| New import | Checked / declared | Main requirement |
+| --- | ---: | --- |
+| arm64_flags | 32/32 | Grouped integer conditionals and word slices |
+| bdd | 165/165 | Owned vectors of four-word arrays and entry snapshots |
+| binary_conversion | 27/27 | Transfer of a fresh scalar record to Some |
+| core_body | 758/758 | Propagation in grouped short-circuit guards |
+| core_sites | 573/573 | Disjoint record projections and mutable vector loans |
+| index_rows | 324/324 | Optional index vector proposals, previously 313/324 |
+
+The first open import on this driver is `affine_bits`. It needs
+unsigned arbitrary-precision array snapshots. The earlier 103-client
+run used a different table. Repeat the entire sweep after the last
+import works. S0 accepted 9,288 compiler obligations with 986 native
+agreements and 10,888 driver obligations with 1,057 agreements. The
+independent statement digests were
+`b4e7814f8bbd6b6b4805ce8e02acaa3c7e09fc50162b25827e58e8e8e010091a`
+and `4e56166e9685981fae7fa2f16199a036952b03938b59f4470f2303c904f399b4`.
+
+A loan may traverse an owned record or a borrowed record. The new
+vector path checks every parent and field, rejects mutable access
+through an invariant and requires the exact row declaration. Two
+paths can separate only at distinct named fields. The focused
+nested-vector test passed a swap, twelve refusals and a false-result
+trap per compiler. Both Core clients ran with address and undefined
+behavior sanitizers. All nine focused suites passed with the compiler
+pair. Supply the ordinary compiler first so the word slice test checks
+the proposal count on the checked compiler.
+
+The v429 push probe now proves the original two postconditions.
+The proof records a ghost view before the reserve, proves that the
+new view equals the old one with the item appended, then proves the
+two length equalities. S0 replayed **15/15** and both examples agreed
+natively. The v439 index-view controls passed two comparison orders,
+ten refusals and four traps per compiler.
+
+```sh
+(
+    set -eu
+    export PATH=/usr/bin:/bin LC_ALL=C RAYON_NUM_THREADS=2 SANITIZE=1
+    b=$PWD/target/selfhost
+    r=$b/v442
+    h=$r/freeze/selfhost
+    tmp=$(mktemp -d)
+    trap 'rm -r "$tmp"' EXIT
+    cp -cR "$b/v429/all" "$tmp/push"
+    "$b/v303/qualify/bin/kamotsu" --package "$tmp/push" test --native
+    for name in nested-vector-loans index-view quad-fields fresh-option-record empty-u64 grouped-conditional root-companion signed-subrange word-slice-proposals; do
+        sh "$h/$name-test.sh" "$r/source-tool" "$r/checked-tool"
+    done
+    export BIN=$b/v443/std-bin
+    for name in arm64_flags bdd binary_conversion core_body core_sites index_rows; do
+        sh "$h/maintainer/standard-modules-test.sh" --discover "$name"
+    done
+    "$b/v338/next/makoto-derive" source-binary-candidate-v1 "$r/source" > "$tmp/compiler"
+    "$b/v356/next/makoto-derive" source-binary-candidate-v1 "$b/v443/package" > "$tmp/package"
+    cmp "$tmp/compiler" "$r/derive"
+    cmp "$tmp/package" "$b/v443/binary"
+)
+```
+
+### Independent bootstrap and library kit on 2026-12-29
+
+The v441 snapshot of `selfhost/` contains the v426 fixed point and
+the 103-module table. Both binary manifests, both ordered statement
+streams and both locked builds reproduced the original compiler and
+driver C bytes. The original verifier and its successor each regenerated
+the same **107,829** statements from the 13,985,845-byte lifted input.
+Making the widths of the local arrays in `body_walk` and `variant_index`
+explicit allowed both implementations to translate these declarations.
+S0 accepted the inventory and passed **2,079/2,079** interpreter cases.
+
+| Package | Ordered statements | SHA-256 of the inventory |
+| --- | ---: | --- |
+| Verifier | 107,829 | `528039148c4a1d475e6ce78a805982f52a3cbf1481bfb0f06669d9c8114055b7` |
+| Witness producer | 24,457 | `69b9a4c5755205cc978268c11f5c2fa6e0aef2d720ccfc8171227eb3fadb1830` |
+
+Seven source fixtures passed. The pinned Norito archive closed all
+**2,804** statements and rejected the false identity. The archive test
+read and reproduced 192 MiB of statements and refused larger inputs.
+The release controls replayed all 14 original receipts and independently
+checked 14 freshly issued receipts. Original driver receipt replay under
+`replay-complete-v22` stops at `resolver::resolver_root#s205.bounds.1`.
+The independent statement and translation checks above do not certify
+that receipt.
+
+The v422 driver and v423 compilers built **118/118** locked library
+roots in both modes. The three runs covered rows 1–43, 44–62 and
+63–118. Every path and source digest matched the kit in order. The
+relative report SHA-256 was
+`e98ccc0dfd21adba762cb37abbdfd2e7249fb7e25d20558e95950aa020e5876b`.
+These are linked builds with external OpenSSL and blst. Source evidence
+for every library and removal of the host library dependencies remain
+separate tasks.
+
+```sh
+(
+    set -eu
+    export PATH=/usr/bin:/bin LC_ALL=C
+    b=$PWD/target/selfhost
+    v=$b/v441
+    h=$v/stage/selfhost
+    w=$v/next
+    tmp=$(mktemp -d)
+    trap 'rm -r "$tmp"' EXIT
+    "$w/makoto-derive" source-groups-candidate-v1 "$w/verifier" "$v/source.lock" > "$tmp/verifier"
+    cmp "$tmp/verifier" "$v/s0/independent"
+    cmp "$tmp/verifier" "$h/source-pinned/verifier.stream"
+    sh "$h/source-test.sh" "$v/source-bin"
+    sh "$h/source-archive-test.sh" "$w/makoto-derive"
+    sh "$h/complete-replay-test.sh" "$w/makoto-derive" "$w/makoto-package" "$w/makoto-reissue"
+    sh "$h/archive-test.sh" "$w/makoto-seed" "$w/makoto-claims" "$w/makoto-derive"
+    export BIN=$b/v422/bin OPENSSL_PREFIX=/opt/homebrew/opt/openssl@3
+    export MAKOTO_BLST_PREFIX=$b/v422/blst LIBRARY_VERIFIER=$b/v154/kit-release/verify-libraries
+    kit=$b/v154/kit-release/makoto-libraries
+    shasum -a256 -c "$b/v422/kit.sha"
+    sh "$b/v422/freeze/selfhost/maintainer/libraries.sh" --kit "$kit" > "$tmp/linked"
+    sed '1d' "$tmp/linked" | cmp - "$b/v422/kit.expect"
+)
+```
+
+### Original receipt replay on 2026-12-29
+
+The v447 verifier adds `replay-complete-v24` and
+`makoto-class-components/5` to the v23 quotient rules. For a
+two-part decreasing measure the first selector must be sparse and
+the second grounded. Check the first matrix against the original
+comparison. Clear the temporary substitutions before deriving the
+second conjunct from its own premises. The archived example consumed
+one matrix and then eleven more. The previous profile rejected it.
+All ten receipt mutations and three altered propositions failed.
+
+On the v437 releases, v24 regenerated and independently replayed
+**989/989** original share receipts. The standalone producer returned
+the same count from the ordered inventory and the original evidence.
+Its S0 replay and independent stream matched on **24,659** obligations
+(`a099b2f76307d4737d00a5c7e5a050f789ee1cd7c40b38b5999e29f1f8c3c682`).
+All seven source fixtures, the 14-receipt release controls and the
+2,804-statement pinned Norito regression passed.
+
+| v437 package | Ordered statements | First failure with v24 |
+| --- | ---: | --- |
+| claims | 4,338 | `logic::arithmetic_edges#s254.overflow.1` |
+| regenerate | 5,471 | `examples::out_byte#s8.postcondition.1` |
+| audit | 5,869 | `records::put_cell#s52.assert.1` |
+
+The earlier v326 receipts have different goal lists. The v23 comparison
+on that archive closed 14 more IDs, reopened zero and left 20 of
+15,633 open. Run `sh target/selfhost/v322/replay338/v23/v/validate.sh`
+for that comparison and its mutation controls. For the newer release
+use the archived executables and source directories below.
+
+```sh
+(
+    set -eu
+    export PATH=/usr/bin:/bin LC_ALL=C
+    b=$PWD/target/selfhost
+    r=$b/v447
+    sh "$r/freeze/selfhost/cases-test.sh" "$b/v439/source-tool"
+    p=$b/v437/packages/share
+    obj=$p/target/release/seed_share
+    pin=$(basename "$(readlink "$p/target/release")")
+    cmp "$obj.ofuda" "$b/v437/s0/share/seed_share.ofuda"
+    diff -qr "$obj.evidence" "$b/v437/s0/share/seed_share.evidence"
+    "$r/next/makoto-derive" replay-complete-v24 "$obj.ofuda" "$pin" "$obj" "$obj.evidence" "$p"
+    cmp "$b/v437/share.original" "$b/v437/share.inventory"
+    "$r/qualified/next/makoto-reissue" verify "$(jq -r .base "$obj.ofuda")" "$b/v437/share.inventory" "$r/wires"
+)
+```
+
+### Complete package driver replay on 2026-12-29
+
+The v453 verifier regenerated the v426 driver from the frozen source
+and **replayed all 10,839 original receipts**. The unmodified release
+was checked with `replay-complete-v25` and `makoto-class-splits/5`.
+There were 22 split witnesses across the complete driver. The original
+statement bytes matched the regenerated 148,747,701-byte inventory.
+The earlier compiler result was 9,253/9,253 under v8. Both releases
+were local, unreviewed S0 builds.
+
+The former refusal at `resolver::resolver_root#s205.bounds.1` contains
+three unsigned 64-bit ANDs and two unsigned 64-bit ORs. The new
+unprepared split rule treats those operations as functions of both
+arguments. It uses congruence only. It derives no mask bounds or bit
+identities. The regenerated branch matrices had 109, 1, 1, 113, 1, 1
+and 1 rows. All seven passed the original weights. The v24 selector,
+ten changed receipts and two false conclusions failed. The same
+receipt passed the standalone producer's verification entry point.
+
+S0 and the independent Makoto reader agreed on all **24,669** lifted
+producer obligations, SHA-256
+`d89ca1738c6a6d854f77386d6d5d3dbe6547427798440480cbb0214a63a4ff8c`.
+All 683 interpreter cases, seven source fixtures, 14 original and
+14 reissued receipt controls, and 2,804 pinned Norito statements passed.
+The negative identity control stayed open. The v437 share archive
+also passed. The claims, regenerate and audit failures in the v24
+table remain open under v25.
+
+```sh
+(
+    set -eu
+    export PATH=/usr/bin:/bin LC_ALL=C
+    b=$PWD/target/selfhost
+    r=$b/v453
+    w=$r/next
+    q=$b/v426/qualify
+    p=$q/tool-build/package
+    obj=$p/target/release/seed_package
+    pin=$(basename "$(readlink "$p/target/release")")
+    shasum -a256 -c "$q/bins.sha"
+    cmp "$obj" "$q/s0/package/seed_package"
+    cmp "$obj.ofuda" "$q/s0/package/seed_package.ofuda"
+    diff -qr "$obj.evidence" "$q/s0/package/seed_package.evidence"
+    cmp "$b/v426/independent/package.inv" "$b/v426/independent/package.statements.bin"
+    "$w/makoto-derive" replay-complete-v25 "$obj.ofuda" "$pin" "$obj" "$obj.evidence" "$p"
+    sh "$r/freeze/selfhost/cases-test.sh" "$w/makoto-seed"
+    sh "$r/loops/complete-replay-test.sh" "$w/makoto-derive" "$w/makoto-package" "$r/qualified/next/makoto-reissue"
+    sh "$r/freeze/selfhost/source-archive-test.sh" "$w/makoto-derive"
+)
+```
+
 ### Source proofs and array results on 2026-12-27
 
 The Makoto source verifier can resolve and prove the complete pinned
@@ -16816,6 +17288,128 @@ for the actual Rust calls and extend the argument to recursive structs.
 ```sh
 bash formal/lean/audit/S1/frame_replay.sh --archive "$p/frames"
 ```
+
+### S1 scalar releases and host arithmetic observations on 2026-12-29
+
+The [scalar host proof](../formal/lean/audit/S1/CORE-VC-ENTRY.md#scalar-releases-with-observed-arithmetic-calls)
+connects accepted signed matrices and direct receipts to total
+correctness for two entry routes. The original entry scans calls and
+copies. The structured entry also emits its own obligations for
+conditionals, arithmetic, ranked loops and calls with preconditions.
+The proof preserves the original Core and Ofuda bytes, evidence order
+and identities. Only the arithmetic replay allowance may increase.
+
+Use Kamotsu, Lean 4.30.0 and `leanchecker`. The replay builds the
+general theorems without an archived package.
+
+```sh
+work=$(mktemp -d)
+KAMOTSU="$PWD/target/release/kamotsu" bash formal/lean/audit/S1/scalar_host.sh \
+  --work "$work/host" --jobs 2
+```
+
+The native replay audited 121 theorem declarations across nine modules.
+Of 228 prerequisites, 68 were rebuilt and 160 reused with matching
+sources. A stale entry proof was refused. Controls cover signed words,
+zero-weight omission, empty and ragged matrices, missing and swapped
+weights, trailing data, unavailable plans, false verdicts and errors.
+
+[S1-05](assurance-ledger.md) remains conditional. Prove that each
+accepted Rust release supplies the checked package fields and direct
+verifier observations. The decoder, canonical writer and generated rows
+must agree on the receipts consumed. The Rust slot histories required
+by S1-07 and coverage outside these scalar routes remain open.
+
+### S1 interpreter frames and host argument admission on 2026-12-29
+
+The [frame simulation](../formal/lean/audit/S1/FRAME-REPLAY.md#from-the-frame-stack-to-the-arithmetic-checker)
+connects the seven typed statement forms of the arithmetic kernel to
+`RuntimeMachine.invoke`. For every finite Boolean return of the projected
+driver, the evaluator agrees on the verdict and exact tick count.
+The proof covers nested calls, returns inside loop heads and bodies,
+and sequential transfers of mutable roots out of the caller and back.
+[Host admission](../formal/lean/audit/S1/FrameAdmission.lean) uses the
+reviewed signature and erased entry to establish the slot count and
+argument checks even when all weights are zero.
+
+The [executable frame driver](../formal/lean/audit/S1/FrameCursor.lean)
+stores block counters and carries the pending writeback list in the
+callee. [Each step](../formal/lean/audit/S1/FrameStep.lean) projects
+to the corresponding suffix and suspended callers. This includes
+truncating the callee to its parameters before writing back mutable
+roots and storing the result. The [iteration proof](../formal/lean/audit/S1/FrameCharge.lean)
+gives a uniform bound of five times the tick limit plus one.
+
+The [slot model](../formal/lean/audit/S1/FrameSlot.lean) retains the
+owned, shared and borrowed storage tags. It covers snapshots, writes
+through a borrowed or shared root, and whole-slot transfer. The
+[step proof](../formal/lean/audit/S1/FrameSlotStep.lean) projects every
+successful iteration, including nested call and return, to the indexed
+driver. [Storage.agrees](../formal/lean/audit/S1/FrameSlotHistory.lean)
+derives indexed acceptance from these local histories.
+
+The [ordinary source operations](../formal/lean/audit/NativeProof/RuntimeRaw.lean)
+now drive the [same slot machine](../formal/lean/audit/S1/FrameRawDriver.lean).
+[Preservation](../formal/lean/audit/S1/FrameRawStep.lean) derives the
+types of all active and suspended frames from the program's static
+checks. [Raw.equivalent](../formal/lean/audit/S1/FrameRawHistory.lean)
+establishes agreement on accepting histories in both directions.
+[Raw.bounded](../formal/lean/audit/S1/FrameRawLimit.lean) gives the
+equivalent executable check at 50,000,001 iterations. The
+[pinned instance](../formal/lean/audit/S1/frame_raw_kernel.lean.inc)
+discharges the signature table and erased equations for functions 5–8.
+
+Use Kamotsu from this checkout, Rust, Lean 4.30.0 and `leanchecker`.
+The second command checks the source and verdict mutations separately.
+
+```sh
+export KAMOTSU="$PWD/target/release/kamotsu"
+w=$(mktemp -d)
+bash formal/lean/audit/S1/frame_simulation.sh --work "$w/simulation" --jobs 2
+LEAN_PATH="$w/simulation/lean" bash formal/lean/audit/NativeProof/runtime_refinement.sh --mutations
+bash formal/lean/audit/S1/frame_raw.sh --work "$w/raw" --jobs 2 --checked "$w/simulation/lean"
+```
+
+The six Makoto tools replayed 27,450 obligations across their builds.
+All five runtime readers matched. Lean and `leanchecker` checked 43
+prerequisites and 22 additional modules with 543 theorem declarations.
+The controls checked both verdicts at nine ticks, excluded two wrong
+counts and two wrong verdicts, and checked both resource limits and
+six mutable-slot outcomes. The executable driver reproduced both
+returns at 15 iterations and at the uniform bound, and ran out of
+fuel at 14. Its controls also checked faulty cursors, sparse writeback,
+truncated or consumed slots and result-store order. The
+[slot probe](../formal/lean/audit/S1/frame_slots.sh) compiled the
+extracted Rust slot methods with small value and frame carriers.
+All 94 examples matched Lean. Using a plain clone for a shared
+snapshot changed 30 rows. The launcher refused stale prerequisite
+sources. The separate mutation run rejected 31 source changes and
+five changed verdicts.
+
+The [source-value replay](../formal/lean/audit/S1/frame_raw.sh) checked
+569 theorem declarations in fourteen more modules, including a
+[kernel proof](../formal/lean/audit/S1/frame_raw_records.lean.inc) of
+all twelve recorded calls. The pinned program contained 57,656
+canonical Core bytes. A changed scalar tag kept the same erasure but
+failed the type table. The Rust adapter independently matched all
+twelve verdicts and statement counts.
+
+The [finite call relation](../formal/lean/audit/S1/FrameRawObserved.lean)
+now supplies the interpreter premise for those calls. The 95-statement
+acceptance also covers arbitrary zero-weight rows around `[-1]` within
+the row limit. The 247-statement acceptance refutes the two rows
+`[-1,1]` and `[0,-1]` for every integer input. The
+[scalar batch proof](../formal/lean/audit/S1/frame_raw_scalar.lean.inc)
+gives both matrices a common replay budget. Append `--scalar` to the
+source-value command for that proof. The [replay instructions](../formal/lean/audit/S1/FRAME-REPLAY.md)
+explain how to reuse trusted scalar imports and the Rust executable.
+
+[S1-07](assurance-ledger.md) remains conditional. For every accepting
+Rust call on host-generated inputs, prove the existence of a finite
+history in the [source-value driver](../formal/lean/audit/S1/FrameRawHistory.lean).
+This requires a source semantics for Rust control flow, primitive
+operations and memory effects. The method and call comparisons cover
+individual examples.
 
 ### ARM64 register and memory comparison on 2026-12-22
 
@@ -20322,7 +20916,7 @@ a=target/services-02/niuepay-machine/retail-correspondence
 sh "$d/heap_guards/test.sh"
 MAKOTO_TEST_TRANSIENT_RUN="$a/transient" MAKOTO_TEST_TRANSIENT_LEAN="$work/transient-proof/lean" \
   MAKOTO_TEST_LEAN_BIN="$LEAN_BIN" "$py" -OB "$d/sail_heap_transient.py" --controls
-"$py" -OB "$d/sail_heap_gmp.py" --run "$a/gmp-resize" \
+sh "$d/sail_heap_gmp.sh" --run "$a/gmp-resize" \
   --output "$work/gmp-proof" --lean-bin "$LEAN_BIN" --mutations
 ```
 
@@ -20400,7 +20994,7 @@ export KAMOTSU="$PWD/target/release/kamotsu"
   --sail-source "$sail" --archive "$guarded/run" --lean-bin "$LEAN_BIN" \
   --jobs 5 --output "$work/rechecked"
 cmp "$guarded/report.json" "$work/rechecked/report.json"
-"$py" -OB "$d/sail_heap_epoch.py" --output "$guarded/epoch" --mutations
+sh "$d/sail_heap_epoch.sh" --output "$guarded/epoch" --mutations
 "$py" -OB "$d/heap_certificate.py" --heap "$guarded/epoch/heap.bin" \
   --samples 2 --epoch --lean-bin "$LEAN_BIN" --output "$work/epoch-proof"
 sh "$d/heap_witnesses/test.sh"
@@ -34449,9 +35043,38 @@ sh "$audit/host_call_audit.sh" call-obligations --work /tmp/s1-call-obligations 
   --reviewed "$REVIEWED" --provider "$PROVIDER"
 sh "$audit/validator_bridge.sh" --checked /tmp/s1-call-obligations \
   --work /tmp/s1-validator-bridge
+python3 -B "$audit/validator_join.py" --checked /tmp/s1-call-obligations \
+  --work /tmp/s1-validator-join
 ```
 
-The audit checked 5,436 theorem declarations. [The graph probe](../formal/lean/audit/S1/ValidatorBridgeProbe.lean)
+[The join audit](../formal/lean/audit/S1/validator_join.py) checked 435
+theorem declarations including 36 named conclusions. [The merge proof](../formal/lean/audit/S1/ValidatorBridgeJoin.lean)
+models the first mark retained per place, including conflicting
+duplicates. At a common continuation it permits a checked read or
+write from any modeled predecessor. A retained vector length alone
+does not establish that a dynamic index is in bounds. The private
+Rust methods agreed on 4,225 joins of 65 synthetic states including
+absent exits. The comparison rejected seven altered results.
+[The continuation proof](../formal/lean/audit/S1/ValidatorBridgeJoinRun.lean)
+lifts each incoming edge to the same checked terminal block. It
+excludes invalid and trapped results along its live paths. The
+controls include two initialized predecessors, a missing value on
+either arm, no incoming edge, fall-through, break and continue.
+
+For a function starting with `If`, [the entry proof](../formal/lean/audit/S1/ValidatorBridgeJoinEntry.lean)
+derives the incoming model from argument initialization. The
+[branch checker](../formal/lean/audit/S1/ValidatorBridgeJoinBranch.lean)
+computes both exits, applies the validator's join to the outer branch
+and checks the remaining block. Its outcome theorem needs the function
+slot, an accepted check and successful argument initialization. It
+allows any budget and driver fuel. [The probe](../formal/lean/audit/S1/ValidatorBridgeJoinBranchProbe.lean)
+compared both arm exits, the actual Rust `If` result and the
+`validate_partial` verdict on 48 Core programs without a designated
+entry. Rust accepted 21, refused seven with E0904 and refused 20 with
+E0907. Four changed trace fields failed at their edited positions.
+The general link from Rust acceptance to this checker remains open.
+
+The call audit checked 5,768 theorem declarations. [The graph probe](../formal/lean/audit/S1/ValidatorBridgeProbe.lean)
 covered 202 functions and 162 edges across 15 Windows packages. It
 rejected all 161 edits that introduced a reverse edge between distinct
 functions. [The stack proof](../formal/lean/audit/S1/ValidatorBridgeStack.lean)
@@ -34530,17 +35153,93 @@ byte pairs at 20 ticks, a recursive workspace at 161 ticks and 111
 insufficient budgets. Six invalid scratch sizes were rejected.
 
 [The guarded scan](../formal/lean/audit/S1/DataCallGuardVerify.lean)
-adds a separation fact for a call at the start of the true arm
-of an inequality or the false arm of an equality. [The constructed swap](../formal/lean/audit/S1/DataCallGuardRunContract.lean)
-uses both bounds checks before the comparison. For every representable
+adds a separation fact in the true arm of `!=` or the false arm
+of `==`. [The chain proof](../formal/lean/audit/S1/DataCallGuardChain.lean)
+covers any number of consecutive calls and local computations
+that preserve both indices. Local computations must read without
+consuming operands. A call carries the fact forward if neither
+index is moved, lent mutably or used for the result. [The preservation proof](../formal/lean/audit/S1/DataCallGuardPreserve.lean)
+checks the actual heap, output and byte input transitions.
+For a successful ordinary call with the same restrictions on writes,
+[the first return proof](../formal/lean/audit/S1/DataCallGuardResume.lean)
+follows the suspended caller through any number of nested steps.
+[The continuation proof](../formal/lean/audit/S1/DataCallGuardWait.lean)
+restores the fact on the first return to the original depth. Each
+frame has its own obligation, so the callee cannot use its caller's
+guard.
+
+[The branch proof](../formal/lean/audit/S1/DataCallGuardArms.lean)
+checks both arms of a nested `If` on a copied Boolean. The
+[scanner](../formal/lean/audit/S1/DataCallGuardPlan.lean) keeps the
+calls in both arms and the continuation in source order. Each arm
+must preserve both indices, including through calls that suspend
+the frame. Nested control statements use the remaining scan depth.
+
+[The loop invariant](../formal/lean/audit/S1/DataCallGuardLoop.lean)
+preserves the comparison when entering the header, testing the
+condition, executing the body and returning to the header. False
+tests restore the continuation. The proof is independent of the
+number of iterations. [The transfer proof](../formal/lean/audit/S1/DataCallGuardControl.lean)
+covers assignments outside the two slots, all preserving switch
+arms and bindings, breaks and continues at arbitrary depth and
+returns to a saved caller. Reestablishing separation after an index
+changes and combining facts for multiple pairs remain open.
+
+[The constructed swap](../formal/lean/audit/S1/DataCallGuardRunContract.lean)
+checks both bounds before comparing the indices and calls directly
+after the branch. For every representable
 slice and pair of indices, distinct in-range positions exchange in six
 ticks and equal ones leave the slice unchanged in five. Driver fuel
 needs one more turn in each case. With enough budget, a bad first
 index stops at site zero, tick one, and a bad second index after a
 valid first one stops at site one, tick two. The theorem classifies
-all shorter budgets too for the inequality program. The guard probe
-ran both forms and rejected six edits, including calls with the same
-site number on both arms and a statement between guard and call.
+all shorter budgets too for the inequality program.
+[The probe](../formal/lean/audit/S1/DataCallGuardProbe.lean) tested
+seven variants with zero, one, three or five intervening computations.
+It checked 14 swaps, seven equal-index skips, 14 bounds refusals and
+seven step limits. It rejected ten edits, including unguarded uses
+of the same site, moves and writes to either index.
+
+[The decoded series](../formal/lean/audit/S1/DataCallGuardSeries.lean)
+interleaves three swaps with Boolean output and byte input. The
+probe exercised both comparison forms over two, three and eight
+rounds. It checked 26 separation rows, 18 runs and 26 step limits.
+Two guarded swaps sharing one site also passed. Fourteen changes
+blocked propagation, including two unknown targets.
+
+[The nested program](../formal/lean/audit/S1/DataCallGuardNested.lean)
+puts ordinary calls between two swaps. For both comparisons and
+one, two, four or eight nested calls, the checker accepted both
+separation rows. Each run returned to the second swap, hit the
+exact cutoff with one depth level missing and stopped at the
+resumed site with two steps missing. Eight intervening casts left
+the second row unproved. Returning a value or restoring a mutable
+loan into either index also blocked the row in eight cases. Those
+edits fail the structural check too. Direct execution without
+admission reached `invalid` at site 6 in all eight cases. The
+scan added no separation facts for the 15 released Windows packages.
+
+[The nested branch program](../formal/lean/audit/S1/DataCallGuardFork.lean)
+needs scan depth five. Depth four leaves it unverified. Across
+eight programs [the probe](../formal/lean/audit/S1/DataCallGuardForkProbe.lean)
+checked 36 ordered separation rows, 24 executions and 24 exact
+step cutoffs. Four moved conditions, four casts and 16 possible
+writes were refused. In eight unchecked runs a destructive arm
+made the swap after the join fail at site 7, tick nine for a
+result write or ten for a mutable loan. The other eight runs
+skipped that arm and returned, but the possible write still
+blocked the static proof.
+
+[The loop program](../formal/lean/audit/S1/DataCallGuardCycles.lean)
+takes its counter, increment and limit at entry. For 16 programs
+[the probe](../formal/lean/audit/S1/DataCallGuardCyclesProbe.lean)
+checked 64 ordered separation rows, 96 runs and 232 exact step
+cutoffs. It exercises a chain of ordinary calls in the header,
+two switch arms, a mutable counter, two levels of loop control and
+an early return. The probe refused eight casts and 16 possible
+overwrites. Twelve unchecked writes caused an alias collision at
+the next swap. The other four runs skipped the destructive switch
+arm. All 15 Windows entry records stayed byte-identical.
 
 [The parameterized program](../formal/lean/audit/S1/DataCallGenericRun.lean)
 accepts any byte slice of length below 2^64 and any distinct pair of
@@ -35321,6 +36020,25 @@ updates to the elements. Other postconditions require separate proofs.
 
 #### Windows entry safety and shared wrappers
 
+For a fresh replay use a new work directory, a fixed compiler and
+both sets of release archives from the same Windows target. Put the
+pinned Lean tools, `leanchecker` and Cargo on `PATH`.
+
+```sh
+sh "$audit/windows_safety.sh" --jobs 3 --work /tmp/s1-windows-safety \
+  --compiler "$PWD/target/release/makotoc" \
+  --reviewed "$REVIEWED" --provider "$PROVIDER"
+```
+
+[The driver](../formal/lean/audit/S1/windows_safety.sh) rebuilds the
+383 Lean prerequisites before comparing all 847 questions across 15
+packages. It checks the selected bodies, calls and heap budgets, then
+writes the accepted and excluded slots to `entries/entries.json`.
+The comparison checks that the questions match the release. Entry
+safety has the narrower coverage described below.
+
+To run individual stages with their checked inputs, use these commands.
+
 ```sh
 sh "$audit/host_call_audit.sh" entry-safety --work /tmp/s1-entry-safety \
   --calls /tmp/s1-call-obligations --stack /tmp/s1-heap-stack \
@@ -35687,7 +36405,8 @@ sh "$audit/host_call_audit.sh" echo-worker-clock --jobs 3 --work /tmp/s1-echo-cl
   --claims /tmp/s1-complete-claims --reviewed "$REVIEWED"
 ```
 
-The audit checked 530 declarations and four probes. On the reviewed
+The audit checked 1,687 declarations, 314 named conclusions and seven
+probes on the original schema. On the reviewed
 64-tick allowance, [the lower bound](../formal/lean/audit/S1/HostCellMinimumProgram.lean)
 covers every admitted positive first receive containing a newline.
 The parser and sender each need at least 14 ticks to return.
@@ -35711,9 +36430,270 @@ completed at ticks 27, 106 and 300 in both orders at depth four
 with 700 ticks available. It checked a split line, a short write,
 counter wraparound and 36 invalid continuations. The theorem bounds
 every accepted sequence by the remaining worker time. It assumes
-the worker alone is selected in that sequence. Arbitrary inputs
-and interleavings, wake delivery and reclamation still need a joint
-proof.
+the worker alone is selected in that sequence. General scheduling, wake delivery and reclamation
+still need a joint proof.
+
+[The first-read proof](../formal/lean/audit/S1/HostCellPrefixProgram.lean)
+covers every admitted positive reply, including a full buffer with
+no newline. Without a newline the parser returns at tick 50 for one
+byte or tick 63 for two. Longer prefixes reach tick 64 at site 11.
+One byte reaches the lock with insufficient depth for the callback.
+Two bytes run out of steps in the worker before locking.
+
+[The scheduling theorem](../formal/lean/audit/S1/HostCellRaceFinish.lean)
+starts at the checked statistics constructor. It fixes the reviewed
+parent input and depth three, and supplies any admitted worker tape at
+the first worker action. It covers every task selection and both fork
+answers. Either allocation denial gives exit code 2 in three or six
+turns. With both grants, the sole terminal outcome is the step or
+depth limit within 13 turns. Every reached state has a path to its
+terminal result. No fairness assumption is needed. The probe covered
+21 worker schedules, both allocation denials and both fork answers.
+It rejected two parser changes and 21 absent tasks. The 64-tick
+bound does not establish behavior of a server with unbounded time.
+
+[The entry proof](../formal/lean/audit/S1/HostCellJoinedProgram.lean)
+starts at the decoded program entry with no arguments. The ordinary
+engine steps up to the statistics constructor, carrying the reached
+store, clock and control into the scheduler. The probe switched after
+32 transitions at tick 28 for all four allocation combinations.
+[The timed entry proof](../formal/lean/audit/S1/HostCellJoinedSchedule.lean)
+uses that exact prefix to bound all paths by 45 transitions.
+[The cleanup rule](../formal/lean/audit/S1/HostCellJoinedClear.lean)
+accounts for the pool at exit. If the first allocation fails, the
+program returns 2 after 35 transitions. If only the second fails,
+it returns 2 after 38 transitions. Every reachable
+state can finish, and only the predicted outcome can stop. Returning
+2 meets the original unsigned byte signature and empty postconditions.
+For each worker tape an admitted run reaches the spawned closure and
+its call to the worker. The same program accounts for the 13 ordinary
+bodies and all 233 question rows. This proof uses a specialized
+scheduler, the reviewed parent tape and the original resource bounds.
+The ordinary package check still fails at the constructor.
+
+[The constructor entry proof](../formal/lean/audit/S1/HostCellEntryEcho.lean)
+connects the original request to the pool before the first allocation.
+[The probe](../formal/lean/audit/S1/HostCellEntryProbe.lean) checked
+eight handoffs and the corresponding eight refusals by the ordinary
+machine. It rejected eight changes to the request or constructor.
+[The general scheduler rule](../formal/lean/audit/S1/HostCellEntryGoals.lean)
+still requires a frame invariant, local step proofs and task rights.
+[The combined execution](../formal/lean/audit/S1/HostCellEntrySystem.lean)
+preserves the ordinary inventory at every reached prefix. The issued
+identities and the caller's exclusive inputs account for the live and
+retired identities. Unused allocation stock stays disjoint. Every task
+state is reachable from the handoff exactly when it is reachable from
+the original entry. With the local obligations, only a result meeting
+the source postcondition can stop.
+
+[The Echo release check](../formal/lean/audit/S1/HostCellEntryRelease.lean)
+runs the two decoded constructors, the two wrappers and their option
+branches before switching to the service scheduler. The switch after six
+setup turns requires both drivers to reach the same full pool. A denial
+can stop the run earlier. With the reviewed parent request, every path
+can finish and takes at most 45 transitions. Both grants reach a resource
+limit. A denial returns 2. The probe played four allocation schedules
+with a failing fallback, checked cleanup on all three returns and
+observed the limit on both grants. This leaves arbitrary parent inputs,
+budgets and the general task rules open.
+
+[The search bound](../formal/lean/audit/S1/HostCellEntryLeast.lean)
+works for arbitrary decoded requests. A search at the initial control
+rank plus one succeeds exactly when some amount of evaluator fuel can
+reach a constructor. Any success fixes a least fuel. Shorter runs stop
+with the ordinary resource limit. Additional fuel appends unused names
+without changing the handoff's other fields.
+[The exact Echo count](../formal/lean/audit/S1/HostCellEntryExact.lean)
+proves that 31 ordinary steps and one switch suffice and are necessary
+under the reviewed parent request for every allocation oracle. The
+probe checked fuel 0, 1, 16, 31, 32, 33, 644 and 645 under all four
+allocation combinations, with 16 limits and 16 handoffs. Fuel counts
+evaluator steps. The program clock reads 28 at the handoff.
+
+[The transcript rule](../formal/lean/audit/S1/HostCellEntryCapture.lean)
+covers any decoded entry that reaches an ordinary return or its first
+constructor before allocation. It checks each actual host request and
+reply. A successful recording admits every remaining host tape. Changing
+unobserved replies, the initial allocation cursor or the oracle preserves
+the result and clock. [Echo](../formal/lean/audit/S1/HostCellEntryListener.lean)
+uses two failed environment reads and an admitted listen result.
+The probe checked errors −4095, −2 and −1 and descriptors 1, 123 and
+9223372036854775807. It recorded 24 short limits, 12 status 1 returns
+after 29 steps and 12 handoffs after 32. It rejected changed replies
+and three fallback substitutions. This covers accepted transcripts
+at the reviewed depth. Other environment inputs and the subsequent
+service loop remain open.
+
+[The two bounds](../formal/lean/audit/S1/HostCellEntryThresholds.lean)
+apply to any constructor search with a successful ordinary prefix.
+Holding call depth fixed, vary both evaluator fuel and the program
+step allowance. Every shorter choice produces an ordinary limit. A
+successful switch needs room for the next program tick. An ordinary
+[return](../formal/lean/audit/S1/HostCellEntryPaid.lean) needs only its
+last tick, including when there are zero-cost transitions.
+[The Echo rule](../formal/lean/audit/S1/HostCellEntryStartup.lean)
+uses the original bytes. At depth 3 a checked listener error needs
+29 evaluator steps and 27 program ticks. A checked success needs 32
+and 29 respectively. All 32 combinations for listener results −1 and
+1 matched, with 24 limits, four returns and four handoffs.
+
+[Single-pass entry](../formal/lean/audit/S1/HostCellEntryDispatch.lean)
+preserves the ordinary return history or the exact error site and
+time until a real constructor transfers control to the scheduler.
+[The new obligations](../formal/lean/audit/S1/HostCellEntryUniversal.lean)
+consider one reply or allocation at a time. They cover all input
+streams. Refusing transfers recovers the ordinary obligations.
+[The mixed rule](../formal/lean/audit/S1/HostCellEntryMixed.lean)
+derives the ordinary source postcondition or the scheduler's
+ownership, progress and exit obligations under the caller's local
+frame and rights rules. Its limit flag applies to ordinary limits.
+The [listener check](../formal/lean/audit/S1/HostCellEntryRouted.lean)
+tested the same 32 pairs through the combined evaluator. Zero depth,
+two bad requests and two callee edits retained their original errors.
+
+[The termination rule](../formal/lean/audit/S1/HostCellEntryTotal.lean)
+excludes ordinary limits. Give each function a positive cost per tick.
+[The constructor and its wrapper](../formal/lean/audit/S1/HostCellEntryCost.lean)
+spend one tick each. The caller must check a decrease for the
+remaining actions, including the combined cost of a spawned worker
+and its parent. [Every schedule prefix](../formal/lean/audit/S1/HostCellEntryCompletion.lean)
+then has a continuation to a source return within the same bound.
+The bound is the entry fuel plus the live task's allowance at transfer.
+Testing 12 constructor and publication steps at two rates rejected
+all 24 stale clocks. The Echo run that reaches a limit still falls
+outside this total correctness rule.
+
+[Full scheduler replay](../formal/lean/audit/S1/TaskSelectionTrace.lean)
+reaches exactly the task states of the transition rules. It includes
+the final decision, even for a failed lock callback. The host and
+callback relations still have to validate their supplied replies.
+[After a constructor](../formal/lean/audit/S1/HostCellEntryDecisions.lean)
+every accepted decision prefix under the termination rule extends to
+an executable return within the original task allowance. The probe
+replayed three Echo exits and six model outcomes. It refused 12
+disabled traces, including further steps after exit or fault.
+[Kernel checks](../formal/lean/audit/S1/TaskSelectionExample.lean)
+also rejected a changed host reply, lock error and stale lock write.
+
+#### Erased assertions and lemma calls
+
+```sh
+python3 -B "$audit/data_erased.py" --jobs 3 --work /tmp/s1-erased \
+  --compiler "$PWD/target/release/makotoc" --proof /tmp/s1-package \
+  --echo /tmp/s1-task/inputs/echo.json
+```
+
+[The ghost block proof](../formal/lean/audit/S1/DataErasedBlock.lean)
+joins both guarded arms, including nested assertions and lemma calls.
+[The execution rule](../formal/lean/audit/S1/DataErasedBytes.lean)
+uses the decoded function, the call logic and its typed entry state.
+[The erasure theorem](../formal/lean/audit/S1/DataErasedControl.lean)
+keeps the locals unchanged through a ghost prefix while charging the
+steps, driver fuel and history. The proof assumes enough room for
+the prefix.
+
+[The entry rule](../formal/lean/audit/S1/DataErasedEntry.lean) composes
+that prefix with the executable suffix. [The scalar verifier](../formal/lean/audit/S1/DataErasedVerify.lean)
+checks the decoded function and regenerates its goals and lemma laws.
+For each accepted function and every `u32` input, execution returns
+`true` or reaches a resource limit. Sufficient depth, steps and driver
+fuel guarantee the return.
+
+[The interleaved proof](../formal/lean/audit/S1/DataErasedMatchCalls.lean)
+compares executions when proof statements occur between ordinary
+statements in the outer block. It projects only the initial cursor
+and keeps the original callee bodies. The probe matched 27 returns
+and 81 limits, rejected eight edits and compared 16 edited runs.
+
+[The stack proof](../formal/lean/audit/S1/DataErasedTableRun.lean)
+projects the proof sites in every function. It preserves calls, returns,
+resource failures and the execution history. [The entry theorem](../formal/lean/audit/S1/DataErasedTableEntry.lean)
+checks a selected set of bodies and their call levels, then restores the
+full declaration table. It uses admissible arguments, entry requirements,
+valid generated questions and an entry without divergence permission.
+With enough resources it proves termination, the projected contracts
+and the runtime ownership guarantee on the original Core.
+
+[The signed verifier](../formal/lean/audit/S1/DataErasedShapes.lean)
+discharges all 78 questions for three prost round trips and their six
+callees. [The equations](../formal/lean/audit/S1/DataErasedEquations.lean)
+check the original `zz` and `unzz` bodies. For every in-range input,
+slots 41, 42 and 44 return `true` with sufficient resources. Their
+postconditions hold for every interpretation of the remaining
+specification functions. [The nested fixture](../formal/lean/audit/S1/DataErasedTable.mkt)
+adds three `u32` entries with 12 body questions and three lemma laws.
+[The stack probe](../formal/lean/audit/S1/DataErasedTableProbe.lean)
+compared 39 returns and 117 resource limits. It rejected 12 fixture
+controls, 78 false claims, 59 cases with missing hypotheses, two
+exchanged specification bodies and three changed returns. The other
+19 prost claims establish that constant divisors are nonzero.
+
+[The decimal proof](../formal/lean/audit/S1/DataErasedDecimal.lean)
+checks the recursive equation for `amount::width` and proves that for
+each positive `k`, a nonnegative integer has width at most `k` exactly
+when it is below `10^k`. [The entry verifier](../formal/lean/audit/S1/DataErasedDecimalVerify.lean)
+checks all 11 body questions and six lemma laws for `digit_count`.
+It proves the exact `usize` result, between 1 and 37, for every input
+from 0 through 3402823669209384634633746074317682114. Each run returns
+that result or reaches a resource limit. Enough resources guarantee
+the return. [The probe](../formal/lean/audit/S1/DataErasedDecimalProbe.lean)
+checks five returns and 15 limits. It rejects 17 false claims and
+eight changed inputs, including a division by 11 that returns two
+digits for 100.
+
+[The universal assertion rule](../formal/lean/audit/S1/DataErasedForall.lean)
+opens [typed binders and dependent ranges](../formal/lean/audit/S1/DataErasedArbitrary.lean)
+at fresh logical variables. It checks the optional guard, each local
+assertion and the conclusion. Only the closed universal becomes a
+fact at the next statement. [The snapshot proof](../formal/lean/audit/S1/DataErasedSnapshot.lean)
+keeps a bounded integer array's elements in the logical state while
+leaving the executable ghost slot empty.
+
+In [the fixture](../formal/lean/audit/S1/DataErasedForall.mkt), a caller
+saves an array filled with its input, overwrites the array with zeros
+and proves that [each saved element](../formal/lean/audit/S1/DataErasedSnapshotRead.lean)
+still equals the input. [The verifier](../formal/lean/audit/S1/DataErasedForallVerify.lean)
+discharges all 13 questions. Both entries return `true` for every
+`u32` input with sufficient resources. [The probe](../formal/lean/audit/S1/DataErasedForallProbe.lean)
+matched ten returns and 30 limits. It rejected 13 false claims, ten
+missing contexts, two reads missing their bounds or value equations,
+and 13 decoded edits including a snapshot after the overwrite.
+It also matched all 19 published questions for prost's `put_fixed64`
+and 25 for `varint_field_roundtrip`.
+
+[The writer theorem](../formal/lean/audit/S1/DataErasedLittleVerify.lean)
+checks `put_fixed32` and `put_fixed64` together. It uses the
+[original specification equations](../formal/lean/audit/S1/DataErasedLittleEquations.lean)
+for the little-endian read and the unchanged bytes outside a write.
+[The four-byte proof](../formal/lean/audit/S1/DataErasedLittleWrites.lean)
+follows each indexed update. [The eight-byte proof](../formal/lean/audit/S1/DataErasedLittleLaws.lean)
+combines two calls borrowing the same mutable slice in succession.
+All 52 body questions and four instantiated lemma laws are discharged.
+
+For every byte list shorter than `2^64`, every starting offset with
+space for the write and every in-range payload, sufficient depth,
+steps and fuel guarantee return on the decoded Core. The writers
+return the offset after the write. Reading the written interval in
+little-endian order recovers the payload. The output has the same
+length and keeps every byte outside that interval. The theorem also
+establishes the original postconditions and runtime ownership.
+[The probe](../formal/lean/audit/S1/DataErasedLittleProbe.lean) checked
+42 complete outputs and 126 resource limits. It rejected 56 false
+claims, 48 cases with missing hypotheses, eight contract edits, two
+exchanged definitions and a divisor change that altered the output.
+
+The audit checked 1,067 theorem declarations. The production printer and
+the Lean generator agreed on 250 ordered body questions, including
+155 for prost, 40 for Echo, 11 for `amount::digit_count`
+and 44 across the five fixtures. The probes checked seven further
+branch sites, 24 scalar goals, four executions and 22 rejected edits.
+[The runtime probe](../formal/lean/audit/S1/DataErasedRuntimeProbe.lean)
+checked 196 returns, 1,316 budget limits and 75 digit counts. It
+rejected 14 edits that still decoded. The compiler replayed 1,408
+prost, 502 amount and 52 fixture obligations. The 25 body questions
+and three lemma laws for `varint_field_roundtrip` remain open. Further
+work includes general bindings inside proof blocks, assumptions, other
+steps in quantified proofs, pattern matching and package proofs.
 
 ### Remaining source-soundness work
 

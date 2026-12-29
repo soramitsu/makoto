@@ -1,0 +1,849 @@
+// Independent expected states and ordered byte accesses, from reset to
+// completion or exception entry. Driver and runtime sources are not inputs.
+mod plans;
+
+use plans::Trial;
+use plans::opcode;
+use plans::program;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::entry;
+use std::byte_pool::size;
+use std::byte_pool::intern;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::length;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::words64_le;
+use std::byte_writer::finish;
+use std::byte_writer::take;
+use std::little_endian::store32;
+use std::bytes::equal;
+use std::byte_writer::hex_bytes;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::json_object::checked;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::arm64_encoding::move_immediate;
+
+fn new_trial(sel: &[u32;3], config: u32) -> Trial {
+    Trial {
+        kind:sel[0],option:sel[1],tag:sel[2],config:config,regs:[0u32;4],dst:0,count:0,
+        src:0,flags:0,stages:[0,1,2],len:3,label:0,width:0,
+    }
+}
+
+fn enqueue(rows: &mut Vec<Trial>, t: Trial) -> Option<()> uses alloc {
+    let ready = vec_try_reserve(&mut rows,1);
+    if !ready { return None; }
+    vec_push(&mut rows,t);
+    Some(())
+}
+
+fn ordinary(rows: &mut Vec<Trial>, sel: &[u32;3], config: u32) -> Option<()> uses alloc {
+    let kind = sel[0];
+    let tag = sel[2] as u64;
+    let q = if kind == 3 { 16u64 } else { 1u64 };
+    let end = 72057594037927936u64;
+    let lengths = [0u64,1,2,7,15,16,17,31,32,63,64];
+    let granules = [0u64,16,32,48,64,128];
+    let mut serial = 0u32;
+    for label in 0u32..14 {
+        // Copy has overlap and read fault probes. SET and SETG can
+        // use XZR as the data register. SETG also checks alignment.
+        if label > 0 && label < 5 && kind >= 2 { continue; }
+        if label == 5 && kind < 2 { continue; }
+        if label >= 11 && kind != 3 { continue; }
+        let times = if label != 0 { 1usize } else if kind == 3 { 6 } else { 11 };
+        for j in 0usize..times {
+            let mut t = new_trial(&sel,config);
+            t.label = label;
+            t.dst = 8192;
+            t.src = if kind < 2 { 8288 } else { 45312 + ((9*%tag)%256) };
+            t.flags = 13;
+            let i = ((tag +% ((7*%serial) as u64) +% (config as u64))%30) as u32;
+            let source = if label == 5 { 31u32 } else { (i +% 22)%31 };
+            t.regs = [i,(i +% 9)%31,source,(i +% 14)%31];
+            serial = serial +% 1;
+            if label == 0 {
+                if kind == 3 {
+                    if j >= 6 { return None; }
+                    t.count = granules[j];
+                } else {
+                    if j >= 11 { return None; }
+                    t.count = lengths[j];
+                }
+            } else if label == 1 { t.count = 31; t.src = 8193; }
+            else if label == 2 { t.dst = 8197; t.count = 32; t.src = 8192; }
+            else if label == 3 { t.count = 15; t.src = 8192; }
+            else if label == 4 { t.count = 7; t.src = end-3; t.len = 2; }
+            else if label == 5 { t.count = 2*%q; t.src = 0; }
+            else if label == 6 {
+                t.dst = if kind == 3 { end-16 } else { end-3 };
+                t.count = if kind == 3 { 32 } else { 7 };
+                t.len = 2;
+            } else if label == 7 { t.count = u64::MAX; t.len = 1; }
+            else if label == 8 || label == 9 {
+                t.count = q;
+                t.stages[0] = if label == 8 { 1 } else { 2 };
+                t.flags = if config == 1 { 2 } else { 0 };
+                t.len = 1;
+            } else if label == 10 { t.count = q; t.stages[1] = 2; t.len = 2; }
+            else if label == 11 { t.dst = 8193; t.count = 16; t.len = 1; }
+            else if label == 12 { t.count = 1; t.len = 1; }
+            else { t.dst = 8193; }
+            enqueue(&mut rows,t)?;
+        }
+    }
+    Some(())
+}
+
+fn invalid(rows: &mut Vec<Trial>, sel: &[u32;3], config: u32, tags: &[u32;64])
+    -> Option<()> uses alloc {
+    if sel[0] > 3 || sel[1] > 15 { return None; }
+    let regs = [[0u32,1,1,3],[0,1,0,3],[1,1,2,3],[31,1,2,3],[0,31,2,3],[0,1,31,3]];
+    for stage in 0u32..3 {
+        for j in 0usize..9 {
+            if j == 5 && sel[0] >= 2 { continue; }
+            let mut t = new_trial(&sel,config);
+            t.len = 1;
+            t.stages[0] = stage;
+            if j < 6 {
+                t.label = 14 + (j as u32);
+                t.regs = regs[j];
+            } else {
+                t.label = 20;
+                t.width = (j as u32) - 5;
+                t.regs = [0,1,2,3];
+                if sel[0] >= 2 {
+                    // A bad size faults at the first CPY(F) decoder.
+                    let i = (3-%sel[0])*%16 +% stage*%4 +% sel[1];
+                    if i as usize >= 64 { return None; }
+                    t.tag = tags[i as usize];
+                }
+            }
+            enqueue(&mut rows,t)?;
+        }
+    }
+    Some(())
+}
+
+fn cases(sel: &[u32;3], tags: &[u32;64], policy: bool) -> Option<Vec<Trial>> uses alloc {
+    if sel[0] >= 4 || sel[1] >= 16 || (sel[0] >= 2 && sel[1] >= 4) || sel[2] == 0 { return None; }
+    let mut rows: Vec<Trial> = vec_new();
+    for cfg in 1u32..3 {
+        if policy { invalid(&mut rows,&sel,cfg,&tags)?; }
+        else { ordinary(&mut rows,&sel,cfg)?; }
+    }
+    if rows.len() > 54 || rows.len() == 0 { return None; }
+    Some(rows)
+}
+
+struct State {
+    pc: u64,
+    word: u64,
+    tag: u64,
+    flags: u64,
+    step: u64,
+    status: [u64;4],
+    x: [u64;32],
+    mem: [u8;306],
+    fault: bool,
+}
+
+// Event counters and exception reasons share the order used by metric().
+const PROGRAMS: usize = 0;
+const INSTRUCTIONS: usize = 1;
+const OBSERVATIONS: usize = 2;
+const EVENTS: usize = 3;
+const COMPLETE: usize = 4;
+const EXCEPTIONS: usize = 5;
+const PROLOGUE: usize = 6;
+const MAIN: usize = 7;
+const EPILOGUE: usize = 8;
+const READ_BYTES: usize = 9;
+const WRITTEN_BYTES: usize = 10;
+const COMPLETED_BLOCKS: usize = 11;
+const SETG_GRANULES: usize = 12;
+const SIGNED_FORWARD: usize = 13;
+const SIGNED_REVERSE: usize = 14;
+const UNSIGNED_FORWARD: usize = 15;
+const UNSIGNED_REVERSE: usize = 16;
+const READ_ABORT: usize = 17;
+const WRITE_ABORT: usize = 18;
+const ALIGNMENT: usize = 19;
+const WRONG_OPTION: usize = 20;
+const NONZERO_END: usize = 21;
+const BAD_REGISTER: usize = 22;
+const BAD_SIZE: usize = 23;
+
+struct Run {
+    inputs: Writer,
+    states: Writer,
+    events: Writer,
+    records: Writer,
+    samples: Pool,
+    counts: [u64;24],
+    // Preserve first occurrence for the report's equal-frequency ties.
+    order: [usize;24],
+    used: usize,
+}
+
+fn bump(r: &mut Run, id: usize, n: u64) -> Option<()> {
+    if id >= 24 || r.counts[id] > u64::MAX-n { return None; }
+    if r.counts[id] == 0 {
+        if r.used >= 24 { return None; }
+        r.order[r.used] = id;
+        r.used += 1;
+    }
+    r.counts[id] += n;
+    Some(())
+}
+
+fn reset(t: &Trial) -> State {
+    let mut mem = [0u8;306];
+    let tag = t.tag as u64;
+    let cfg = t.config as u64;
+    for i in 0usize..288 {
+        let j = i as u64;
+        let seed = j*%73 +% (j>>1)*%11 +% tag*%37 +% cfg*%5 +% t.count;
+        mem[i] = (seed & 255) as u8;
+    }
+    for j in 0usize..18 {
+        mem[288+j] = (((j as u64) +% tag +% cfg)%2) as u8;
+    }
+    State { pc:0,word:0,tag:0,flags:0,step:0,status:[0u64;4],x:[0u64;32],mem:mem,fault:false }
+}
+
+fn snapshot(out: &mut Writer, s: &State) uses alloc {
+    let header = [s.pc,s.word,s.tag,s.flags,3,1,0,s.status[0],s.status[1],s.status[2],s.status[3],0];
+    words64_le(&mut out,&header);
+    words64_le(&mut out,&s.x[0..31]);
+    put(&mut out,&s.mem);
+}
+
+fn event(out: &mut Writer, step: u64, kind: u64, address: u64, value: u64) uses alloc {
+    let row = [step,kind,address,value];
+    words64_le(&mut out,&row);
+}
+
+fn exception(r: &mut Run, s: &mut State, reason: usize, esr: u64, far: u64) -> Option<()> {
+    s.status = [esr,far,s.pc,0x3cd | (s.flags <<% 28)];
+    s.fault = true;
+    bump(&mut r,reason,1)?;
+    bump(&mut r,EXCEPTIONS,1)
+}
+
+// RAM has one page-crossing 256-byte window and the final 32 bytes of
+// the 56-bit address space. Its 18 tag sentinels remain unchanged.
+fn offset(address: u64) -> Option<usize> {
+    if address >= 0x1fc0 && address < 0x20c0 { return Some((address-0x1fc0) as usize); }
+    if address >= 72057594037927904 && address < 72057594037927936 {
+        return Some((address-72057594037927648) as usize);
+    }
+    None
+}
+
+fn prologue(r: &mut Run, s: &mut State, t: &Trial, d: usize, n: usize, a: usize) -> Option<()> {
+    if d >= 32 || n >= 32 || a >= 32 { return None; }
+    let dst = s.x[d];
+    let src = s.x[a];
+    let threshold = if t.kind == 0 { 1u64 << 55 } else { 1u64 << 63 };
+    let step = if t.kind == 3 { 16u64 } else { 1u64 };
+    let count = if s.x[n] >= threshold { threshold -% step } else { s.x[n] };
+    if t.kind == 3 && (count%16 != 0 || (count != 0 && dst%16 != 0)) {
+        return exception(&mut r,&mut s,ALIGNMENT,0x96000061,dst);
+    }
+    let limit = 1u64 << 56;
+    let forward = t.kind != 0 || (dst%limit < src%limit && src%limit < (dst +% count)%limit);
+    let signed = t.config == 1;
+    s.flags = if signed { 0 } else if forward { 2 } else { 10 };
+    if signed == forward {
+        s.x[d] = dst +% count;
+        if t.kind < 2 { s.x[a] = src +% count; }
+    }
+    s.x[n] = if signed && forward { 0u64 -% count } else { count };
+    Some(())
+}
+
+fn transfer(r: &mut Run, s: &mut State, t: &Trial, off: u64, stride: u64)
+    -> Option<()> uses alloc {
+    let mut value = t.src & 255;
+    if t.kind < 2 {
+        let src = t.src +% off;
+        if src >= 72057594037927936 { return exception(&mut r,&mut s,READ_ABORT,0x96000000,src); }
+        let i = offset(src)?;
+        if i >= 288 { return None; }
+        value = s.mem[i] as u64;
+        bump(&mut r,READ_BYTES,1)?;
+        event(&mut r.events,s.step,0,src,value);
+    }
+    let dst = t.dst +% off;
+    if dst >= 72057594037927936 { return exception(&mut r,&mut s,WRITE_ABORT,0x96000040,dst); }
+    if stride != 1 && stride != 16 { return None; }
+    for j in 0u64..stride {
+        let address = dst +% j;
+        let i = offset(address)?;
+        if i >= 288 || value > 255 { return None; }
+        s.mem[i] = value as u8;
+        event(&mut r.events,s.step,1,address,value);
+    }
+    bump(&mut r,WRITTEN_BYTES,stride)?;
+    bump(&mut r,COMPLETED_BLOCKS,1)?;
+    if stride == 16 { bump(&mut r,SETG_GRANULES,1)?; }
+    Some(())
+}
+
+fn body(r: &mut Run, s: &mut State, t: &Trial, d: usize, n: usize, a: usize, last: bool)
+    -> Option<()> uses alloc {
+    if d >= 32 || n >= 32 || a >= 32 { return None; }
+    let count = s.x[n];
+    if count == 0 { return Some(()); }
+    let signed = t.config == 1;
+    let wrong = ((s.flags & 2) != 0) == signed;
+    if wrong || last {
+        let mut esr = 0x9e000000u64 | ((t.option as u64) <<% 19) |
+                      ((d as u64) <<% 10) | ((a as u64) <<% 5) | (n as u64);
+        if t.kind >= 2 { esr = esr | 0x1000000; }
+        if t.kind == 3 { esr = esr | 0x800000; }
+        if last { esr = esr | 0x40000; }
+        if wrong { esr = esr | 0x20000; }
+        if signed { esr = esr | 0x10000; }
+        return exception(&mut r,&mut s,if wrong { WRONG_OPTION } else { NONZERO_END },esr,0);
+    }
+    // The prologue and epilogue transfer zero bytes. The body walks the
+    // initial addresses in the selected order and commits one block at a time.
+    let backwards = if signed { count < (1u64 << 63) } else { (s.flags & 8) != 0 };
+    let reverse = t.kind == 0 && backwards;
+    let negative = signed && !reverse;
+    let total = if negative { 0u64 -% count } else { count };
+    let stride = if t.kind == 3 { 16u64 } else { 1u64 };
+    if total > 128 || stride == 0 || total%stride != 0 { return None; }
+    let id = if signed {
+        if reverse { SIGNED_REVERSE } else { SIGNED_FORWARD }
+    } else {
+        if reverse { UNSIGNED_REVERSE } else { UNSIGNED_FORWARD }
+    };
+    bump(&mut r,id,1)?;
+    for j in 0u64..total/stride {
+        let done = j*%stride;
+        let left = total -% done -% stride;
+        transfer(&mut r,&mut s,&t,if reverse { left } else { done },stride)?;
+        if s.fault { return Some(()); }
+        s.x[n] = if negative { 0u64 -% left } else { left };
+        if !signed {
+            let pos = if reverse { left } else { total -% left };
+            s.x[d] = t.dst +% pos;
+            if t.kind < 2 { s.x[a] = t.src +% pos; }
+        }
+    }
+    Some(())
+}
+
+fn setup(s: &mut State, word: u32) -> Option<()> {
+    let reg = (word & 31) as usize;
+    if reg >= 31 { return None; }
+    if (word & 0xffffffe0) == 0xd51b4200 {
+        s.tag = 702;
+        s.flags = (s.x[reg] >> 28) & 15;
+        return Some(());
+    }
+    let op = word & 0xff800000;
+    if op != 0xd2800000 && op != 0xf2800000 { return None; }
+    let shift = 16u32*%((word >> 21)&3);
+    let keep = op == 0xf2800000;
+    s.tag = if keep { 696 } else { 698 };
+    let mask = (65535u64 <<% shift) ^ u64::MAX;
+    let high = if keep { s.x[reg] & mask } else { 0u64 };
+    s.x[reg] = high | ((((word >> 5)&65535) as u64) <<% shift);
+    Some(())
+}
+
+fn execute(r: &mut Run, s: &mut State, t: &Trial, stage: u32) -> Option<()> uses alloc {
+    if stage > 2 { return None; }
+    let d = t.regs[0] as usize;
+    let n = t.regs[1] as usize;
+    let a = t.regs[2] as usize;
+    s.tag = t.tag as u64;
+    let metric_id = if stage == 0 { PROLOGUE } else if stage == 1 { MAIN } else { EPILOGUE };
+    bump(&mut r,metric_id,1)?;
+    if s.word >> 30 != 0 { return exception(&mut r,&mut s,BAD_SIZE,0x02000000,0); }
+    if a == n || a == d || n == d || d == 31 || n == 31 || (a == 31 && t.kind < 2) {
+        return exception(&mut r,&mut s,BAD_REGISTER,0x02000000,0);
+    }
+    if stage == 0 { return prologue(&mut r,&mut s,&t,d,n,a); }
+    body(&mut r,&mut s,&t,d,n,a,stage == 2)
+}
+
+
+fn comma(out: &mut Writer, value: u64) uses alloc {
+    put(&mut out,b",");
+    number(&mut out,value);
+}
+
+fn label(out: &mut Writer, id: u32) -> Option<()> uses alloc {
+    match id {
+        0 => put(&mut out,b"ordinary"),
+        1 => put(&mut out,b"overlap before"),
+        2 => put(&mut out,b"overlap after"),
+        3 => put(&mut out,b"same pointer"),
+        4 => put(&mut out,b"source boundary"),
+        5 => put(&mut out,b"zero register"),
+        6 => put(&mut out,b"destination boundary"),
+        7 => put(&mut out,b"saturated"),
+        8 => put(&mut out,b"wrong main option"),
+        9 => put(&mut out,b"wrong end option"),
+        10 => put(&mut out,b"nonzero end"),
+        11 => put(&mut out,b"misaligned pointer"),
+        12 => put(&mut out,b"misaligned count"),
+        13 => put(&mut out,b"misaligned zero"),
+        14 => put(&mut out,b"reject s=n"),
+        15 => put(&mut out,b"reject s=d"),
+        16 => put(&mut out,b"reject n=d"),
+        17 => put(&mut out,b"reject d=31"),
+        18 => put(&mut out,b"reject n=31"),
+        19 => put(&mut out,b"reject s=31"),
+        20 => put(&mut out,b"reject sz"),
+        _ => { return None; },
+    }
+    Some(())
+}
+
+fn metric(out: &mut Writer, id: usize) -> Option<()> uses alloc {
+    match id {
+        0 => put(&mut out,b"programs"),
+        1 => put(&mut out,b"instructions"),
+        2 => put(&mut out,b"observations"),
+        3 => put(&mut out,b"events"),
+        4 => put(&mut out,b"complete"),
+        5 => put(&mut out,b"exceptions"),
+        6 => put(&mut out,b"Prologue"),
+        7 => put(&mut out,b"Main"),
+        8 => put(&mut out,b"Epilogue"),
+        9 => put(&mut out,b"read bytes"),
+        10 => put(&mut out,b"written bytes"),
+        11 => put(&mut out,b"completed blocks"),
+        12 => put(&mut out,b"SETG granules"),
+        13 => put(&mut out,b"signed forward"),
+        14 => put(&mut out,b"signed reverse"),
+        15 => put(&mut out,b"unsigned forward"),
+        16 => put(&mut out,b"unsigned reverse"),
+        17 => put(&mut out,b"read abort"),
+        18 => put(&mut out,b"write abort"),
+        19 => put(&mut out,b"alignment"),
+        20 => put(&mut out,b"wrong option"),
+        21 => put(&mut out,b"nonzero end"),
+        22 => put(&mut out,b"bad register"),
+        23 => put(&mut out,b"bad size"),
+        _ => { return None; },
+    }
+    Some(())
+}
+
+fn frequencies(r: &Run) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"{");
+    let mut first = true;
+    if r.used > 24 { return None; }
+    for i in 0usize..r.used {
+        if i >= 24 { return None; }
+        let j = r.order[i];
+        if j >= 24 { return None; }
+        if !first { put(&mut out,b","); }
+        first = false;
+        put(&mut out,b"\"");
+        metric(&mut out,j)?;
+        put(&mut out,b"\":");
+        number(&mut out,r.counts[j]);
+    }
+    put(&mut out,b"}");
+    finish(out)
+}
+
+fn sample(r: &mut Run, s: &State, t: &Trial) -> Option<usize> uses alloc {
+    let d = t.regs[0] as usize;
+    let n = t.regs[1] as usize;
+    let a = t.regs[2] as usize;
+    if d >= 31 || n >= 31 || a >= 32 { return None; }
+    let mut out = writer();
+    put(&mut out,b"observed \xe2\x9f\xa8.");
+    match t.kind {
+        0 => put(&mut out,b"cpy"),
+        1 => put(&mut out,b"cpyf"),
+        2 => put(&mut out,b"set"),
+        3 => put(&mut out,b"setg"),
+        _ => { return None; },
+    }
+    if t.config == 1 { put(&mut out,b",true"); } else { put(&mut out,b",false"); }
+    comma(&mut out,t.dst);
+    comma(&mut out,t.src);
+    comma(&mut out,t.count);
+    put(&mut out,b"\xe2\x9f\xa9 ");
+    if s.status[0] == 0x96000061 { put(&mut out,b"none"); }
+    else {
+        if s.status[0] != 0 { return None; }
+        put(&mut out,b"(some \xe2\x9f\xa8");
+        number(&mut out,s.x[d]);
+        comma(&mut out,s.x[a]);
+        comma(&mut out,s.x[n]);
+        comma(&mut out,s.flags);
+        put(&mut out,b"\xe2\x9f\xa9)");
+    }
+    let text = finish(out)?;
+    intern(&mut r.samples,&text)
+}
+
+fn span(out: &mut Writer, start: usize, end: usize) -> Option<()> uses alloc {
+    if end < start { return None; }
+    put(&mut out,b"[");
+    number(&mut out,start as u64);
+    comma(&mut out,(end-start) as u64);
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn record(r: &mut Run, t: &Trial, before: &[usize;3], index: Option<usize>, policy: bool)
+    -> Option<()> uses alloc {
+    if before[0] != 0 { put(&mut r.records,b","); }
+    put(&mut r.records,b"{\"config\":");
+    number(&mut r.records,t.config as u64);
+    put(&mut r.records,b",\"count\":");
+    number(&mut r.records,t.count);
+    put(&mut r.records,b",\"dst\":");
+    number(&mut r.records,t.dst);
+    put(&mut r.records,b",\"flags\":");
+    number(&mut r.records,t.flags);
+    put(&mut r.records,b",\"kind\":");
+    number(&mut r.records,t.kind as u64);
+    put(&mut r.records,b",\"label\":\"");
+    label(&mut r.records,t.label)?;
+    put(&mut r.records,b"\",\"offsets\":{\"events.bin\":");
+    span(&mut r.records,before[2],length(&r.events)?)?;
+    put(&mut r.records,b",\"inputs.bin\":");
+    span(&mut r.records,before[0],length(&r.inputs)?)?;
+    put(&mut r.records,b",\"states.bin\":");
+    span(&mut r.records,before[1],length(&r.states)?)?;
+    put(&mut r.records,b"},\"option\":");
+    number(&mut r.records,t.option as u64);
+    put(&mut r.records,b",\"registers\":[");
+    number(&mut r.records,t.regs[0] as u64);
+    for j in 1usize..4 { comma(&mut r.records,t.regs[j] as u64); }
+    put(&mut r.records,b"],\"setup\":");
+    match index {
+        Some(i) => number(&mut r.records,i as u64),
+        None => put(&mut r.records,b"null"),
+    }
+    put(&mut r.records,b",\"src\":");
+    number(&mut r.records,t.src);
+    put(&mut r.records,b",\"stages\":[");
+    number(&mut r.records,t.stages[0] as u64);
+    if t.len < 1 || t.len > 3 { return None; }
+    for j in 1usize..t.len {
+        if j >= 3 { return None; }
+        comma(&mut r.records,t.stages[j] as u64);
+    }
+    put(&mut r.records,b"],\"suite\":");
+    if policy { put(&mut r.records,b"\"policy_only\""); } else { put(&mut r.records,b"\"common\""); }
+    put(&mut r.records,b",\"tag\":");
+    number(&mut r.records,t.tag as u64);
+    put(&mut r.records,b",\"width\":");
+    number(&mut r.records,t.width as u64);
+    put(&mut r.records,b"}");
+    Some(())
+}
+
+fn write_word(out: &mut Writer, word: u32) -> Option<()> uses alloc {
+    let mut bytes = [0u8;4];
+    let stored = store32(&mut bytes,0,word);
+    if !stored { return None; }
+    put(&mut out,&bytes);
+    Some(())
+}
+
+fn trial(r: &mut Run, t: &Trial, policy: bool) -> Option<()> uses alloc {
+    let mut s = reset(&t);
+    let code = program(&t)?;
+    if code.len() > 20 || t.len == 0 || t.len > 3 || code.len() < t.len { return None; }
+    let start = code.len()-t.len;
+    let frames = (code.len()+1) as u64;
+    let before = [length(&r.inputs)?,length(&r.states)?,length(&r.events)?];
+    write_word(&mut r.inputs,t.config)?;
+    write_word(&mut r.inputs,code.len() as u32)?;
+    for i in 0usize..code.len() {
+        if i >= code.len() { return None; }
+        write_word(&mut r.inputs,code[i])?;
+    }
+    put(&mut r.inputs,&s.mem);
+    snapshot(&mut r.states,&s);
+    let mut index: Option<usize> = None;
+    for i in 0usize..code.len() {
+        if s.fault || i >= code.len() || i >= 20 { return None; }
+        let word = code[i];
+        s.word = word as u64;
+        s.step = (i as u64)+1;
+        // The reference fetch observes the four bytes from high to low.
+        for j in 0u32..4 {
+            let k = 3-j;
+            event(&mut r.events,s.step,0,s.pc +% (k as u64), (s.word >> (k*8)) & 255);
+        }
+        if i < start { setup(&mut s,word)?; }
+        else {
+            if i == start {
+                let d = t.regs[0] as usize;
+                let n = t.regs[1] as usize;
+                let a = t.regs[2] as usize;
+                if d >= 32 || n >= 32 || a >= 32 || s.x[d] != t.dst || s.x[n] != t.count ||
+                    s.x[a] != t.src || s.flags != t.flags { return None; }
+                bump(&mut r,PROGRAMS,1)?;
+            }
+            if i-start >= 3 { return None; }
+            let stage = t.stages[i-start];
+            execute(&mut r,&mut s,&t,stage)?;
+            if !policy && i == start && stage == 0 {
+                let id = sample(&mut r,&s,&t)?;
+                index = Some(id);
+            }
+        }
+        s.pc = if s.fault { 0x200 } else { s.pc +% 4 };
+        snapshot(&mut r.states,&s);
+    }
+    let end = length(&r.events)?;
+    if end < before[2] || (end-before[2])%32 != 0 { return None; }
+    bump(&mut r,INSTRUCTIONS,code.len() as u64)?;
+    bump(&mut r,OBSERVATIONS,frames)?;
+    bump(&mut r,EVENTS,((end-before[2])/32) as u64)?;
+    if !s.fault && t.len == 3 { bump(&mut r,COMPLETE,1)?; }
+    record(&mut r,&t,&before,index,policy)
+}
+
+
+struct Inventory {
+    selectors: [[u32;3];40],
+    tags: [u32;64],
+}
+
+fn inventory(doc: &[u8]) -> Option<Inventory> uses alloc {
+    let rows = array_offsets(&doc,0)?;
+    if rows.len() != 40 { return None; }
+    let mut out = Inventory { selectors:[[0u32;3];40],tags:[0u32;64] };
+    for i in 0usize..40 {
+        if i >= rows.len() { return None; }
+        let item = array_offsets(&doc,rows[i])?;
+        if item.len() != 3 { return None; }
+        let k = unsigned(&doc,item[0])?;
+        let o = unsigned(&doc,item[1])?;
+        let tag = unsigned(&doc,item[2])?;
+        if k >= 4 || o >= 16 || (k >= 2 && o >= 4) || tag == 0 || tag > 4294967295 {
+            return None;
+        }
+        let id = (16*k+o) as usize;
+        if id >= 64 || out.tags[id] != 0 { return None; }
+        for j in 0usize..64 {
+            if out.tags[j] as u64 == tag { return None; }
+        }
+        out.tags[id] = tag as u32;
+        out.selectors[i] = [k as u32,o as u32,tag as u32];
+    }
+    Some(out)
+}
+
+fn opcodes(inv: &Inventory) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[");
+    let regs = [0u32;4];
+    for i in 0usize..40 {
+        let k = inv.selectors[i][0];
+        let o = inv.selectors[i][1];
+        for step in 0u32..3 {
+            for width in 0u32..4 {
+                if i != 0 || step != 0 || width != 0 { put(&mut out,b","); }
+                let word = opcode(k,o,step,&regs,width)?;
+                put(&mut out,b"[");
+                number(&mut out,k as u64);
+                comma(&mut out,o as u64);
+                comma(&mut out,step as u64);
+                comma(&mut out,width as u64);
+                comma(&mut out,word as u64);
+                put(&mut out,b"]");
+            }
+        }
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+// Every three-stage, four-size family is checked before any trial is
+// emitted. SET and SETG reach their own tag only after a CPY(F) retry.
+fn paths(inv: &Inventory, doc: &[u8]) -> Option<()> uses alloc {
+    let rows = array_offsets(&doc,0)?;
+    if rows.len() != 480 { return None; }
+    let regs = [0u32;4];
+    for i in 0usize..480 {
+        if i >= rows.len() || i/12 >= 40 { return None; }
+        let k = inv.selectors[i/12][0];
+        let o = inv.selectors[i/12][1];
+        let tag = inv.selectors[i/12][2];
+        let step = ((i/4)%3) as u32;
+        let width = (i%4) as u32;
+        let expected = opcode(k,o,step,&regs,width)?;
+        let row = array_offsets(&doc,rows[i])?;
+        if row.len() != 6 { return None; }
+        if unsigned(&doc,row[0])? != k as u64 || unsigned(&doc,row[1])? != o as u64 ||
+            unsigned(&doc,row[2])? != step as u64 || unsigned(&doc,row[3])? != width as u64 ||
+            unsigned(&doc,row[4])? != expected as u64 { return None; }
+        let seen = array_offsets(&doc,row[5])?;
+        let retry = k >= 2 && width == 0;
+        if seen.len() != (if retry { 2usize } else { 1 }) || seen.len() == 0 { return None; }
+        let mut first = tag;
+        if k >= 2 {
+            let j = ((3-%k)*%16 +% step*%4 +% o) as usize;
+            if j >= 64 { return None; }
+            first = inv.tags[j];
+        }
+        if unsigned(&doc,seen[0])? != first as u64 { return None; }
+        if retry {
+            if seen.len() != 2 || unsigned(&doc,seen[1])? != tag as u64 { return None; }
+        }
+    }
+    Some(())
+}
+
+fn suite(r: &mut Run, inv: &Inventory, policy: bool) -> Option<Vec<u8>> uses alloc {
+    r.counts = [0u64;24];
+    r.used = 0;
+    for i in 0usize..40 {
+        let rows = cases(&inv.selectors[i],&inv.tags,policy)?;
+        for j in 0usize..rows.len() {
+            if j >= rows.len() { return None; }
+            trial(&mut r,&rows[j],policy)?;
+        }
+    }
+    let expected = if policy { 2112u64 } else { 1536u64 };
+    if r.counts[PROGRAMS] != expected { return None; }
+    frequencies(&r)
+}
+
+fn generate(inv: &Inventory) -> Option<Vec<u8>> uses alloc {
+    let mut r = Run { inputs:writer(),states:writer(),events:writer(),records:writer(),
+                      samples:pool(),counts:[0u64;24],order:[0usize;24],used:0 };
+    let common = suite(&mut r,&inv,false)?;
+    let policy = suite(&mut r,&inv,true)?;
+    let header = [length(&r.inputs)? as u64,length(&r.states)? as u64,length(&r.events)? as u64];
+    let mut out = writer();
+    words64_le(&mut out,&header);
+    let requests = take(&mut r.inputs)?;
+    let states = take(&mut r.states)?;
+    let events = take(&mut r.events)?;
+    let records = take(&mut r.records)?;
+    put(&mut out,&requests);
+    put(&mut out,&states);
+    put(&mut out,&events);
+    put(&mut out,b"{\"counts\":{\"common\":");
+    put(&mut out,&common);
+    put(&mut out,b",\"policy_only\":");
+    put(&mut out,&policy);
+    put(&mut out,b"},\"samples\":[");
+    for i in 0usize..size(&r.samples) {
+        if i > 0 { put(&mut out,b","); }
+        let sample_text = entry(&r.samples,i)?;
+        // Only the closed grammar emitted by sample reaches this pool.
+        put(&mut out,b"\"");
+        put(&mut out,&sample_text);
+        put(&mut out,b"\"");
+    }
+    put(&mut out,b"],\"trials\":[");
+    put(&mut out,&records);
+    put(&mut out,b"]}");
+    finish(out)
+}
+
+fn immediate(out: &mut Writer, doc: &[u8], pos: usize) -> Option<()> uses alloc {
+    let pair = array_offsets(&doc,pos)?;
+    if pair.len() != 2 { return None; }
+    let reg = unsigned(&doc,pair[0])?;
+    let value = unsigned(&doc,pair[1])?;
+    if reg >= 31 { return None; }
+    let words = move_immediate(reg as u32,value)?;
+    put(&mut out,b"[");
+    for i in 0usize..words.len() {
+        if i >= words.len() { return None; }
+        if i != 0 { put(&mut out,b","); }
+        number(&mut out,words[i] as u64);
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn moves(doc: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&doc,0)?;
+    if rows.len() > 65536 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        immediate(&mut out,&doc,rows[i])?;
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn snippet(out: &mut Writer, bytes: &[u8], at: usize) -> Option<()> uses alloc {
+    if at > bytes.len() { return None; }
+    let end = if bytes.len()-at < 16 { bytes.len() } else { at+16 };
+    if end < at || end > bytes.len() { return None; }
+    put(&mut out,b",\"");
+    hex_bytes(&mut out,&bytes[at..end],false);
+    put(&mut out,b"\"");
+    Some(())
+}
+
+fn difference(a: &[u8], b: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut i = 0usize;
+    while i < a.len() && i < b.len()
+        invariant i <= a.len() && i <= b.len()
+        decreases a.len()-i
+    {
+        if a[i] != b[i] { break; }
+        i += 1;
+    }
+    let mut out = writer();
+    put(&mut out,b"[");
+    if i != a.len() || i != b.len() {
+        number(&mut out,i as u64);
+        snippet(&mut out,&a,i)?;
+        snippet(&mut out,&b,i)?;
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"difference") {
+        let a = read_argument(2,16777216)?;
+        let b = read_argument(3,16777216)?;
+        return difference(&a,&b);
+    }
+    let input = read_argument(2,2097152)?;
+    let doc = checked(&input)?;
+    if equal(&mode,b"moves") { return moves(&doc); }
+    let inv = inventory(&doc)?;
+    if equal(&mode,b"opcodes") { return opcodes(&inv); }
+    if equal(&mode,b"generate") {
+        let routes = read_argument(3,131072)?;
+        let parsed = checked(&routes)?;
+        paths(&inv,&parsed)?;
+        return generate(&inv);
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid memory trial input or route\n"); 1 },
+    }
+}

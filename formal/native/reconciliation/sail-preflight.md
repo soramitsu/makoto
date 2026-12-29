@@ -11,7 +11,8 @@ revision with Sail 0.19, generated C using its unmodified Makefile
 command and [ran the emulator](regenerated-run.md) with the 0.19 runtime.
 This preflight tests the inputs separately.
 
-[The offline reader](sail_preflight.py) verifies the two Makefiles and
+[The Makoto reader](sail_preflight/src/main.mkt) uses [arm_sources](arm_sources/src/main.mkt)
+to verify the two Makefiles and
 each ordered list of 22 source inputs. It expands the default
 `c/armv9.c` rule as text. It reads the two authenticated release archives
 in memory and checks 17 direct includes naming 15 distinct files per Arm
@@ -60,12 +61,16 @@ announcements. Each must fail for its expected reason.
 
 ## Local replay
 
-Use Python 3.12 with the standard library. The command needs the two
+Use a Kamotsu built from this checkout, a POSIX shell and bzip2.
+The [driver](sail_preflight.sh) needs the two
 directories above, the compressed source releases listed below and
 `arm64/observations.json` from the [correspondence archive](decode-bodies.md).
-The script never runs Git, Make, Sail or code from its inputs and makes
-no network requests. It writes one new report, or prints it on standard
-output if `--out` is omitted.
+The driver never runs Git, Make, Sail or code from its inputs and makes
+no network requests. Makoto authenticates the compressed bytes before
+bzip2 reads private copies. It checks the expanded tar digests again
+before reading any headers. The driver writes one new report, or prints
+it on standard output if `--out` is omitted. Set `ARM_SOURCES` and
+`SAIL_PREFLIGHT` to use previously built executables.
 
 If working from an existing local Sail-Arm clone, these commands prepare
 the two revisions without modifying the checkout. Set `armrepo` to the
@@ -82,7 +87,7 @@ git -C "$armrepo" archive 329d5009fe33afcf6fa2cda0e52c1c1ed3d8a1d8 \
 old="$work/old/arm-v9.4-a"
 new="$work/new/arm-v9.4-a"
 bundle=target/services-02/qualification-field-20261220
-python3.12 -OBS formal/native/reconciliation/sail_preflight.py \
+sh formal/native/reconciliation/sail_preflight.sh \
   --old "$old" --new "$new" --sail-0171 "$releases/sail-0.17.1.tbz" \
   --sail-019 "$releases/sail-0.19.tbz" --bundle "$bundle" \
   --out "$work/sail-preflight.json"
@@ -110,3 +115,18 @@ commands are in the report under `arm.old.commands` or `arm.new.commands`.
 The two lists were compared with their respective `make -n` results.
 For the separate C build, follow the [generation recipe](regenerated-sail.md#build-inputs).
 The packet contains both the completed build log and the emitted C.
+
+## Local controls
+
+Run `sh formal/native/reconciliation/sail_preflight/test.sh` with jq
+and shasum. An optional first argument selects the preflight executable.
+The tests compare a complete set of helper declarations and change
+individual overloads, bodies, translation calls and archive inputs.
+Set `INSTRS64` to the absolute path to either pinned instruction source to
+check the clause digest, function hashes, site counts and handler routes.
+
+The [site fixture](sail_preflight/sites.json) pairs 62 actual decoder
+hashes with the 35 execution hashes in [target order](decode_programs/targets.json).
+The test expands them into 971 synthetic sites. The `reached` and
+`controls` modes read these supplied observations. The full preflight
+enforces the published observation digest and rejects the synthetic file.

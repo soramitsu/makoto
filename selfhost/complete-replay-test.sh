@@ -50,7 +50,62 @@ check() {
     if [ "$expected" = 0 ]; then
         [ ! -s "$work/err" ]
         grep -q '^12 direct witnesses replayed ' "$work/out"
-        if [ "${5:-}" = replay-complete-v8 ]; then
+        if [ "${5:-}" = replay-complete-v22 ] || [ "${5:-}" = replay-complete-v21 ] || [ "${5:-}" = replay-complete-v20 ] || [ "${5:-}" = replay-complete-v19 ] || [ "${5:-}" = replay-complete-v18 ]; then
+            if [ "${5:-}" = replay-complete-v22 ]; then
+                grep -Fq ' 0 quotient witnesses replayed with makoto-observed-division/2.' "$work/out"
+                grep -Fq ' 0 abstract witnesses replayed with makoto-observed-data/4.' "$work/out"
+                grep -Fq ' 0 control witnesses replayed with makoto-control-components/3.' "$work/out"
+            elif [ "${5:-}" = replay-complete-v21 ]; then
+                grep -Fq ' 0 abstract witnesses replayed with makoto-observed-data/4.' "$work/out"
+                grep -Fq ' 0 control witnesses replayed with makoto-control-components/3.' "$work/out"
+            elif [ "${5:-}" = replay-complete-v20 ]; then
+                grep -Fq ' 0 control witnesses replayed with makoto-control-components/3.' "$work/out"
+            elif [ "${5:-}" = replay-complete-v19 ]; then
+                grep -Fq ' 0 control witnesses replayed with makoto-control-components/2.' "$work/out"
+            else
+                grep -Fq ' 0 control witnesses replayed with makoto-control-components/1.' "$work/out"
+            fi
+            grep -Fq ' 0 tree witnesses replayed with makoto-tree-intro/7.' "$work/out"
+            grep -Fq ' 0 component witnesses replayed with makoto-class-components/4.' "$work/out"
+            grep -Fq ' 0 split class witnesses replayed with makoto-class-splits/4.' "$work/out"
+            grep -Fq ' 0 cases witnesses replayed with makoto-boolean-cases/11.' "$work/out"
+            grep -Fq ' 0 frame witnesses replayed with makoto-scalar-frames/7.' "$work/out"
+        elif [ "${5:-}" = replay-complete-v17 ]; then
+            grep -Fq ' 0 component witnesses replayed with makoto-class-components/4.' "$work/out"
+            grep -Fq ' 0 split class witnesses replayed with makoto-class-splits/4.' "$work/out"
+            grep -Fq ' 0 cases witnesses replayed with makoto-boolean-cases/11.' "$work/out"
+            grep -Fq ' 0 frame witnesses replayed with makoto-scalar-frames/7.' "$work/out"
+            grep -Fq ' 0 tree witnesses replayed with makoto-tree-intro/6.' "$work/out"
+        elif [ "${5:-}" = replay-complete-v16 ]; then
+            grep -Fq ' 0 split class witnesses replayed with makoto-class-splits/4.' "$work/out"
+            grep -Fq ' 0 cases witnesses replayed with makoto-boolean-cases/11.' "$work/out"
+            grep -Fq ' 0 frame witnesses replayed with makoto-scalar-frames/7.' "$work/out"
+            grep -Fq ' 0 component witnesses replayed with makoto-class-components/3.' "$work/out"
+        elif [ "${5:-}" = replay-complete-v15 ]; then
+            grep -Fq ' 0 split class witnesses replayed with makoto-class-splits/3.' "$work/out"
+            grep -Fq ' 0 cases witnesses replayed with makoto-boolean-cases/11.' "$work/out"
+            grep -Fq ' 0 frame witnesses replayed with makoto-scalar-frames/7.' "$work/out"
+        elif [ "${5:-}" = replay-complete-v14 ]; then
+            grep -Fq ' 0 split class witnesses replayed with makoto-class-splits/2.' "$work/out"
+            grep -Fq ' 0 cases witnesses replayed with makoto-boolean-cases/11.' "$work/out"
+            grep -Fq ' 0 frame witnesses replayed with makoto-scalar-frames/7.' "$work/out"
+        elif [ "${5:-}" = replay-complete-v13 ]; then
+            grep -Fq ' 0 cases witnesses replayed with makoto-boolean-cases/11.' "$work/out"
+            grep -Fq ' 0 frame witnesses replayed with makoto-scalar-frames/6.' "$work/out"
+        elif [ "${5:-}" = replay-complete-v12 ]; then
+            grep -Fq ' 0 cases witnesses replayed with makoto-boolean-cases/10.' "$work/out"
+            grep -Fq ' 0 frame witnesses replayed with makoto-scalar-frames/6.' "$work/out"
+        elif [ "${5:-}" = replay-complete-v11 ]; then
+            grep -Fq ' 0 cases witnesses replayed with makoto-boolean-cases/9.' "$work/out"
+            grep -Fq ' 0 frame witnesses replayed with makoto-scalar-frames/6.' "$work/out"
+        elif [ "${5:-}" = replay-complete-v10 ]; then
+            grep -Fq ' 0 cases witnesses replayed with makoto-boolean-cases/8.' "$work/out"
+            grep -Fq ' 0 frame witnesses replayed with makoto-scalar-frames/5.' "$work/out"
+        elif [ "${5:-}" = replay-complete-v9 ]; then
+            grep -Fq ' 0 cases witnesses replayed with makoto-boolean-cases/7.' "$work/out"
+            grep -Fq ' 0 frame witnesses replayed with makoto-scalar-frames/4.' "$work/out"
+        fi
+        if [ "${5:-}" = replay-complete-v8 ] || [ "${5:-}" = replay-complete-v9 ] || [ "${5:-}" = replay-complete-v10 ] || [ "${5:-}" = replay-complete-v11 ] || [ "${5:-}" = replay-complete-v12 ] || [ "${5:-}" = replay-complete-v13 ] || [ "${5:-}" = replay-complete-v14 ] || [ "${5:-}" = replay-complete-v15 ] || [ "${5:-}" = replay-complete-v16 ] || [ "${5:-}" = replay-complete-v17 ] || [ "${5:-}" = replay-complete-v18 ] || [ "${5:-}" = replay-complete-v19 ] || [ "${5:-}" = replay-complete-v20 ] || [ "${5:-}" = replay-complete-v22 ] || [ "${5:-}" = replay-complete-v21 ]; then
             grep -Fq ' 2 closed contextual witnesses replayed with makoto-closed-context/3.' "$work/out"
         elif [ "${5:-}" = replay-complete-v6 ] || [ "${5:-}" = replay-complete-v7 ]; then
             grep -Fq ' 2 closed contextual witnesses replayed with makoto-closed-context/2.' "$work/out"
@@ -67,13 +122,13 @@ check() {
 
 [ "$(digest ofuda "$ofuda")" = "$pin" ]
 check 0 "$ofuda" "$pin" original
-for version in 2 3 4 5 6 7 8; do
+for version in 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22; do
     check 0 "$ofuda" "$pin" "original-v$version" "replay-complete-v$version"
 done
 check 1 "$ofuda" "$(digest artifact "$artifact")" wrong-pin
 printf x >> "$artifact"
 check 1 "$ofuda" "$pin" wrong-artifact
-for version in 2 3 4 5 6 7 8; do
+for version in 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22; do
     check 1 "$ofuda" "$pin" "wrong-artifact-v$version" "replay-complete-v$version"
 done
 gzip -dc "$fixture/artifact.gz" > "$artifact"
@@ -96,6 +151,20 @@ repin_source() {
     check "$1" "$work/changed" "$(digest ofuda "$work/changed")" "$2-v6" replay-complete-v6
     check "$1" "$work/changed" "$(digest ofuda "$work/changed")" "$2-v7" replay-complete-v7
     check "$1" "$work/changed" "$(digest ofuda "$work/changed")" "$2-v8" replay-complete-v8
+    check "$1" "$work/changed" "$(digest ofuda "$work/changed")" "$2-v9" replay-complete-v9
+    check "$1" "$work/changed" "$(digest ofuda "$work/changed")" "$2-v10" replay-complete-v10
+    check "$1" "$work/changed" "$(digest ofuda "$work/changed")" "$2-v11" replay-complete-v11
+    check "$1" "$work/changed" "$(digest ofuda "$work/changed")" "$2-v12" replay-complete-v12
+    check "$1" "$work/changed" "$(digest ofuda "$work/changed")" "$2-v13" replay-complete-v13
+    check "$1" "$work/changed" "$(digest ofuda "$work/changed")" "$2-v14" replay-complete-v14
+    check "$1" "$work/changed" "$(digest ofuda "$work/changed")" "$2-v15" replay-complete-v15
+    check "$1" "$work/changed" "$(digest ofuda "$work/changed")" "$2-v16" replay-complete-v16
+    check "$1" "$work/changed" "$(digest ofuda "$work/changed")" "$2-v17" replay-complete-v17
+    check "$1" "$work/changed" "$(digest ofuda "$work/changed")" "$2-v18" replay-complete-v18
+    check "$1" "$work/changed" "$(digest ofuda "$work/changed")" "$2-v19" replay-complete-v19
+    check "$1" "$work/changed" "$(digest ofuda "$work/changed")" "$2-v20" replay-complete-v20
+    check "$1" "$work/changed" "$(digest ofuda "$work/changed")" "$2-v21" replay-complete-v21
+    check "$1" "$work/changed" "$(digest ofuda "$work/changed")" "$2-v22" replay-complete-v22
 }
 printf '\n// Equivalent body.\n' >> "$body"
 check 1 "$ofuda" "$pin" wrong-source
@@ -112,6 +181,20 @@ check 1 "$ofuda" "$pin" missing-receipt
 check 1 "$ofuda" "$pin" missing-receipt-v6 replay-complete-v6
 check 1 "$ofuda" "$pin" missing-receipt-v7 replay-complete-v7
 check 1 "$ofuda" "$pin" missing-receipt-v8 replay-complete-v8
+check 1 "$ofuda" "$pin" missing-receipt-v9 replay-complete-v9
+check 1 "$ofuda" "$pin" missing-receipt-v10 replay-complete-v10
+check 1 "$ofuda" "$pin" missing-receipt-v11 replay-complete-v11
+check 1 "$ofuda" "$pin" missing-receipt-v12 replay-complete-v12
+check 1 "$ofuda" "$pin" missing-receipt-v13 replay-complete-v13
+check 1 "$ofuda" "$pin" missing-receipt-v14 replay-complete-v14
+check 1 "$ofuda" "$pin" missing-receipt-v15 replay-complete-v15
+check 1 "$ofuda" "$pin" missing-receipt-v16 replay-complete-v16
+check 1 "$ofuda" "$pin" missing-receipt-v17 replay-complete-v17
+check 1 "$ofuda" "$pin" missing-receipt-v18 replay-complete-v18
+check 1 "$ofuda" "$pin" missing-receipt-v19 replay-complete-v19
+check 1 "$ofuda" "$pin" missing-receipt-v20 replay-complete-v20
+check 1 "$ofuda" "$pin" missing-receipt-v21 replay-complete-v21
+check 1 "$ofuda" "$pin" missing-receipt-v22 replay-complete-v22
 receipt() {
     printf '%s' "$(sed "$1" "$work/last")" > "$work/object"
     next=$(digest evidence "$work/object")
@@ -125,6 +208,20 @@ receipt() {
         check 1 "$work/changed" "$changed_pin" "$2-v6" replay-complete-v6
         check 1 "$work/changed" "$changed_pin" "$2-v7" replay-complete-v7
         check 1 "$work/changed" "$changed_pin" "$2-v8" replay-complete-v8
+        check 1 "$work/changed" "$changed_pin" "$2-v9" replay-complete-v9
+        check 1 "$work/changed" "$changed_pin" "$2-v10" replay-complete-v10
+        check 1 "$work/changed" "$changed_pin" "$2-v11" replay-complete-v11
+        check 1 "$work/changed" "$changed_pin" "$2-v12" replay-complete-v12
+        check 1 "$work/changed" "$changed_pin" "$2-v13" replay-complete-v13
+        check 1 "$work/changed" "$changed_pin" "$2-v14" replay-complete-v14
+        check 1 "$work/changed" "$changed_pin" "$2-v15" replay-complete-v15
+        check 1 "$work/changed" "$changed_pin" "$2-v16" replay-complete-v16
+        check 1 "$work/changed" "$changed_pin" "$2-v17" replay-complete-v17
+        check 1 "$work/changed" "$changed_pin" "$2-v18" replay-complete-v18
+        check 1 "$work/changed" "$changed_pin" "$2-v19" replay-complete-v19
+        check 1 "$work/changed" "$changed_pin" "$2-v20" replay-complete-v20
+        check 1 "$work/changed" "$changed_pin" "$2-v21" replay-complete-v21
+        check 1 "$work/changed" "$changed_pin" "$2-v22" replay-complete-v22
     fi
     check 1 "$work/changed" "$changed_pin" "$2"
     rm "$evidence/$next"
@@ -186,7 +283,7 @@ if [ "$#" = 3 ]; then
     new=1b8b6749810e25e10a97b018192b24e32cfe3f49ba071e914a1f273241238fe3
     printf '%s' "$(sed "s/$old/$new/" "$ofuda")" | cmp - "$work/reissued"
     check 0 "$work/reissued" 4d5549fc3196ef30629c2ab43f81b41d2564471477ba2953ab3a525631f796f1 reissued
-    for version in 2 3 4 5 6 7 8; do
+    for version in 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22; do
         check 0 "$work/reissued" 4d5549fc3196ef30629c2ab43f81b41d2564471477ba2953ab3a525631f796f1 "reissued-v$version" "replay-complete-v$version"
     done
     reject() {

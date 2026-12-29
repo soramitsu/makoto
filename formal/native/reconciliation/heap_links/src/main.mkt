@@ -1,0 +1,230 @@
+// Reconstruct the observations sent to model_storage and heap_monitor.
+// No bytes from the model, object or executable are executed here.
+use std::macho::Table;
+use std::macho::table;
+use std::macho::symbol_name;
+use std::bytes::equal;
+use std::bytes::concat;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_pool::entry;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::words64_le;
+use std::byte_writer::finish;
+use std::byte_pattern::all;
+use std::decimal::canonical_u64;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::fs::write_new;
+use std::little_endian::load16;
+use std::little_endian::load32;
+use std::little_endian::load64;
+use std::permutation::order_u64;
+use std::sha256::hex;
+
+fn fail(reason: &[u8]) -> Option<()> uses io
+    ensures result == None
+{
+    eprint_bytes(&reason);
+    eprint_bytes(b"\n");
+    None
+}
+
+fn inspect(data: &[u8], kind: u32) -> Option<Table> uses alloc {
+    if data.len() < 32 || load32(&data,8) != 0 { return None; }
+    let image = table(&data,0x100000c,kind)?;
+    if image.symbols == 0 || image.sections.len() == 0 { return None; }
+    let section = image.sections[0];
+    if section > data.len() || data.len()-section < 80 ||
+       !equal(&data[section..section+16],b"__text\0\0\0\0\0\0\0\0\0\0") { return None; }
+    Some(image)
+}
+
+struct Object {
+    names: Pool,
+    widths: Vec<u64>,
+    alignments: Vec<u64>,
+    addresses: Vec<u64>,
+}
+
+fn add(list: &mut Vec<u64>, n: u64) -> Option<()> uses alloc {
+    let ready = vec_try_reserve(&mut list,1);
+    if !ready { return None; }
+    vec_push(&mut list,n);
+    Some(())
+}
+
+fn position(data: &[u8], t: &Table, i: usize) -> Option<usize>
+    ensures match result { Some(p) => p+16 <= data.len(), None => true, }
+{
+    if i >= t.symbols || i > usize::MAX/16 || t.start > data.len() ||
+       i*16 > data.len()-t.start { return None; }
+    let p = t.start+i*16;
+    if p > data.len() || data.len()-p < 16 { return None; }
+    Some(p)
+}
+
+fn alignment_bytes(power: u32) -> Option<u64> {
+    if power > 63 { return None; }
+    let mut value = 1u64;
+    for _i in 0u32..power {
+        if value > u64::MAX/2 { return None; }
+        value *= 2;
+    }
+    Some(value)
+}
+
+// Collect external common definitions by their full symbol names. Sizes
+// and alignments are object observations independent of the linked values.
+fn common(data: &[u8], t: &Table) -> Option<Object> uses alloc {
+    let mut object = Object { names:pool(), widths:vec_new(), alignments:vec_new(), addresses:vec_new() };
+    for i in 0usize..t.symbols {
+        let p = position(&data,&t,i)?;
+        let name = symbol_name(&data,p,t.strings,t.stop)?;
+        if name.end > data.len() || name.start > name.end || !std::utf8::valid(&data[name.start..name.end]) {
+            return None;
+        }
+        let width = load64(&data,p+8);
+        if data[p+4] != 1 || data[p+5] != 0 || width == 0 { continue; }
+        let id = intern(&mut object.names,&data[name.start..name.end])?;
+        if id != object.widths.len() { return None; }
+        let power = (load16(&data,p+6)/256) as u32;
+        if power > 63 { return None; }
+        let alignment = alignment_bytes(power)?;
+        add(&mut object.widths,width)?;
+        add(&mut object.alignments,alignment)?;
+        add(&mut object.addresses,0)?;
+    }
+    Some(object)
+}
+
+// Only the model common section contributes addresses. Any extra local
+// names are passed on so the range checker can test the leading prefix.
+fn resolve(data: &[u8], t: &Table, object: &mut Object) -> Option<Vec<u64>> uses alloc {
+    let mut extras: Vec<u64> = vec_new();
+    let mut found = 0usize;
+    for i in 0usize..t.symbols {
+        let p = position(&data,&t,i)?;
+        let name = symbol_name(&data,p,t.strings,t.stop)?;
+        if name.end > data.len() || name.start > name.end || !std::utf8::valid(&data[name.start..name.end]) {
+            return None;
+        }
+        if data[p+5] != 10 { continue; }
+        let value = load64(&data,p+8);
+        match locate(&object.names,&data[name.start..name.end]) {
+            None => { add(&mut extras,value)?; },
+            Some(id) => {
+                if id >= object.addresses.len() || object.addresses[id] != 0 ||
+                   value == 0 || found == usize::MAX { return None; }
+                object.addresses[id] = value;
+                found += 1;
+            },
+        }
+    }
+    if found != object.widths.len() { return None; }
+    Some(extras)
+}
+
+fn roots(header: &[u8], object: &Object) -> Option<Vec<u8>> uses alloc,io {
+    let rows = all(&header,b"    add_root(@d@, &@w@, @d@, @d@);")?;
+    if rows.len() != 1391 { return None; }
+    let mut result_bytes = writer();
+    for i in 0usize..1391 {
+        if i >= rows.len() || rows[i].captures.len() != 4 { return None; }
+        let index = canonical_u64(&rows[i].captures[0])?;
+        let symbol = concat(b"_",&rows[i].captures[1])?;
+        let width = canonical_u64(&rows[i].captures[2])?;
+        let alignment = canonical_u64(&rows[i].captures[3])?;
+        let id = locate(&object.names,&symbol)?;
+        if index != i as u64 || id >= object.widths.len() || id >= object.alignments.len() ||
+           id >= object.addresses.len() { return None; }
+        if width != object.widths[id] || alignment != object.alignments[id] {
+            eprint_bytes(b"wrong register size or alignment ");
+            eprint_bytes(&symbol);
+            eprint_bytes(b"\n");
+            return None;
+        }
+        let words = [object.addresses[id]];
+        words64_le(&mut result_bytes,&words);
+    }
+    finish(result_bytes)
+}
+
+fn inventory(data: &[u8], t: &Table, object: &Object, extras: &[u64],
+             ranges: &[u8], header: &[u8]) -> Option<()> uses alloc,fs,io {
+    if t.sections.len() < 10 { return fail(b"incomplete Mach-O layout"); }
+    let common = t.sections[9];
+    if common > data.len() || data.len()-common < 80 ||
+       !equal(&data[common..common+16],b"__common\0\0\0\0\0\0\0\0") {
+        return fail(b"different register image layout");
+    }
+    let base = load64(&data,common+32);
+    let bytes = load64(&data,common+40);
+    let mut lo = u64::MAX;
+    let mut hi = 0u64;
+    for i in 0usize..t.sections.len() {
+        let at = t.sections[i];
+        if at > data.len() || data.len()-at < 80 { return None; }
+        let addr = load64(&data,at+32);
+        let size = load64(&data,at+40);
+        if size > u64::MAX-addr { return None; }
+        if addr < lo { lo = addr; }
+        if addr+size > hi { hi = addr+size; }
+    }
+    let count = object.widths.len() as u64;
+    let mut out = writer();
+    let first = [base,bytes,count,0];
+    words64_le(&mut out,&first);
+    let order = order_u64(&object.addresses)?;
+    for i in 0usize..order.len() {
+        if i >= order.len() { return None; }
+        let id = order[i];
+        if id >= object.addresses.len() || id >= object.widths.len() || id >= object.alignments.len() {
+            return None;
+        }
+        let text = entry(&object.names,id)?;
+        let row = [object.addresses[id],object.widths[id],object.alignments[id],text.len() as u64];
+        words64_le(&mut out,&row);
+        put(&mut out,&text);
+    }
+    words64_le(&mut out,&extras);
+    let table_bytes = finish(out)?;
+    let mut fields = writer();
+    let linked = [base,bytes,count,lo,hi];
+    words64_le(&mut fields,&linked);
+    put(&mut fields,b"b503123037ae02b1783e43a58445a93d7a1a38ee3e0343288f9b448f23ecf006__common");
+    let info = finish(fields)?;
+    match write_new(&ranges,&table_bytes) { Ok(_) => {}, Err(_) => { return None; }, }
+    match write_new(&header,&info) { Ok(_) => Some(()), Err(_) => None, }
+}
+
+fn run() -> Option<()> uses io,env,fs,alloc {
+    let header = read_argument(1,1048576)?;
+    let hash = hex(&header);
+    if !equal(&hash,b"58a48af2434dac846ba8d8f8381ed663b375182fa22b4a69b266ef9243308173") {
+        return fail(b"different register declarations");
+    }
+    let raw = read_argument(2,134217728)?;
+    let obj = match inspect(&raw,1) { Some(t) => t, None => { return fail(b"wrong Mach-O header"); }, };
+    let mut symbols = common(&raw,&obj)?;
+    if symbols.widths.len() != 265916 { return fail(b"incomplete common symbols"); }
+    let data = read_argument(3,134217728)?;
+    let link = match inspect(&data,2) { Some(t) => t, None => { return fail(b"wrong Mach-O header"); }, };
+    let mapped = resolve(&data,&link,&mut symbols);
+    let extras = match mapped {
+        Some(a) => a, None => { return fail(b"missing common symbol"); },
+    };
+    let addresses = roots(&header,&symbols)?;
+    let ranges = path_argument(4)?;
+    let info = path_argument(5)?;
+    inventory(&data,&link,&symbols,&extras,&ranges,&info)?;
+    print_bytes(&addresses);
+    Some(())
+}
+
+fn main() -> u8 uses io,fs,alloc,env {
+    match run() { Some(_) => 0, None => 1, }
+}

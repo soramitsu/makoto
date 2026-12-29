@@ -67,11 +67,15 @@ def link(folder,gmp,driver,obj,files,flags=(),*,policy=False):
         (folder/name).write_bytes(data)
     (folder/"trial.c").write_bytes(driver)
     (folder/"armv9.o").write_bytes(obj)
-    exe = folder/"trial"
+    return link_trial(folder,gmp,flags,"trial")
+
+
+def link_trial(folder,gmp,flags,output):
+    """Link staged sources after the caller has checked the complete input set."""
     subprocess.run(["/usr/bin/clang","-Wl,-reproducible","-O0","-DHAVE_SETCONFIG",
                     "-I",gmp.resolve()/"include",*flags,"trial.c",*SOURCES,"armv9.o",
-                    "-L",gmp.resolve()/"lib","-lgmp","-lz","-o","trial"],cwd=folder,check=True)
-    return exe.resolve()
+                    "-L",gmp.resolve()/"lib","-lgmp","-lz","-o",output],cwd=folder,check=True)
+    return (folder/output).resolve()
 
 
 def compile_model(folder,gmp,model,files,*,policy=False):

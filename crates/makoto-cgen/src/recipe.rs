@@ -452,18 +452,23 @@ fn sdk_version() -> Result<String, Diagnostics> {
 }
 
 fn resource_dir() -> Result<PathBuf, Diagnostics> {
+    probe_resource_dir(command("clang"), &tool_library("clang"))
+}
+
+fn probe_resource_dir(mut clang: Command, parent: &Path) -> Result<PathBuf, Diagnostics> {
     let err = || diagnostic(ENV, "unrecognized Apple clang resource directory");
-    let output = command("clang")
-        .args(["--no-default-config", "-print-resource-dir"])
+    // Xcode.app can be a symlink to a versioned installation. Keep the same
+    // spelling as the recipe's explicit header roots when querying the driver.
+    let output = clang
+        .args(["--no-default-config", "-no-canonical-prefixes", "-print-resource-dir"])
         .output()
         .map_err(|_| err())?;
     let raw = std::str::from_utf8(&output.stdout)
         .map_err(|_| err())?
         .trim();
     let path = PathBuf::from(raw);
-    let parent = Path::new(DEVELOPER).join(TOOLCHAIN).join("lib/clang");
     if !output.status.success()
-        || path.parent() != Some(parent.as_path())
+        || path.parent() != Some(parent)
         || !path.file_name().and_then(|s| s.to_str()).is_some_and(|s| {
             s.split('.')
                 .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))

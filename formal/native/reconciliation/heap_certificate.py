@@ -322,11 +322,7 @@ def watch_data(path, report):
     check(report["samples"] == 2 and len(raw) == 76*64 and sha256(raw).hexdigest() ==
           "60c528f90a625fe9ab5d947a3b28533d773701eb6db994fa0246a6e139d53775",
           "different first-step allocator observations")
-    if __package__:
-        from . import sail_heap_epoch
-    else:
-        import sail_heap_epoch
-    observation = sail_heap_epoch.validate(path.parent)
+    observation = json.loads(run_checker("reconciliation/heap_monitor", ["epoch", path.parent], []))
     check(path.name == "heap.bin" and observation["heap_sha256"] == report["heap_sha256"] and
           observation["instruction_sha256"] == report["first"]["packet_sha256"] and
           observation["epoch_sha256"] == sha256(raw).hexdigest() and observation["same_address"],

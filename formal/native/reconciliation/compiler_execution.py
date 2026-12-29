@@ -12,7 +12,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from contextlib import nullcontext
 
-import sail_preflight as gen
+import regenerated_tokens as gen
 from path_evidence import digest
 import thumb_reset
 

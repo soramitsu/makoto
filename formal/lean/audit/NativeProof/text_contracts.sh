@@ -38,7 +38,8 @@ cp -R "$here/linked_text/Kamotsu.toml" "$here/linked_text/src" "$tmp/tool/"
     ukehi=$(library ukehi)
     rustc --edition=2021 -Dwarnings "$here/text_contracts.rs" -o "$tmp/observe" \
         -L "dependency=$(dirname "$validate")" --extern "makoto_front=$front" \
-        --extern "makoto_validate=$validate" --extern "ukehi=$ukehi"
+        --extern "makoto_validate=$validate" \
+        --extern "ukehi=$ukehi"
 )
 cd "$tmp"
 export LEAN_PATH="$tmp:$LEAN_PATH"

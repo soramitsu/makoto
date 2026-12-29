@@ -1,0 +1,503 @@
+// Join guarded helper uses to expression widths and render the two
+// independently evaluated lookup tables in the packet's canonical order.
+use std::bytes::copy;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::byte_fields::identifier;
+use std::byte_fields::trim_ascii;
+use std::byte_fields::split_ranges;
+use std::decimal::digits;
+use std::byte_pool::entry;
+use std::bytes::occurrences;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::size;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::json::count;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::boolean;
+use std::json_value::same;
+use std::json_value::array_offsets;
+use std::json_text::compact;
+use std::json_string::encode;
+use std::source_text::replace_unique;
+use std::source_text::replace_all;
+use std::source_text::unique_declaration;
+use std::file_args::read_argument;
+
+fn quote(out: &mut Writer, s: &[u8]) -> Option<()> uses alloc {
+    let text = encode(&s)?;
+    put(&mut out,&text);
+    Some(())
+}
+
+fn width(d: &[u8], pos: usize, depth: usize) -> Option<u64> uses alloc
+    decreases depth
+{
+    if depth == 0 { return None; }
+    let term = array_offsets(&d,pos)?;
+    if term.len() < 3 { return None; }
+    let tag = term[0];
+    let a = unsigned(&d,term[1])?;
+    if is_value(&d,tag,b"\"field\"") {
+        let size = unsigned(&d,term[2])?;
+        if term.len() != 3 || a >= 32 || size == 0 || size > 32-a { return None; }
+        return Some(size);
+    }
+    if is_value(&d,tag,b"\"bits\"") {
+        let n = unsigned(&d,term[2])?;
+        if term.len() != 3 || a > 64 || (a < 64 && n >= (1u64 <<% (a as u32))) {
+            return None;
+        }
+        return Some(a);
+    }
+    if term.len() != 4 { return None; }
+    let n = width(&d,term[3],depth-1)?;
+    if is_value(&d,tag,b"\"slice\"") {
+        let size = unsigned(&d,term[2])?;
+        if size == 0 || a > n || size > n-a { return None; }
+        return Some(size);
+    }
+    if !is_value(&d,tag,b"\"join\"") || a != n { return None; }
+    let m = width(&d,term[2],depth-1)?;
+    if a > u64::MAX-m { return None; }
+    Some(a+m)
+}
+
+// Family IDs 1..6 correspond to the ordered count checks in sites.
+// 0 means that a subtree has no helper use.
+fn domain(d: &[u8], terms: &[usize], nested: bool, requests: &Pool)
+    -> Option<usize> uses alloc {
+    if terms.len() < 2 { return None; }
+    let key = string(&d,terms[1])?;
+    match locate(&requests,&key) {
+        Some(_) => {
+            if terms.len() != 2 { return None; }
+            return Some(1);
+        },
+        None => {},
+    }
+    if equal(&key,b"fpcr") || equal(&key,b"fpscr") {
+        if !nested || terms.len() != 2 { return None; }
+        return Some(2);
+    }
+    if terms.len() < 3 { return None; }
+    let x = terms[2];
+    if equal(&key,b"round_mode") {
+        if terms.len() != 3 || !(is_value(&d,x,b"[\"reply\",\"fpcr\"]") ||
+           is_value(&d,x,b"[\"reply\",\"fpscr\"]")) { return None; }
+        return Some(2);
+    }
+    if equal(&key,b"rounding") {
+        if terms.len() != 3 || width(&d,x,128)? != 2 { return None; }
+        return Some(2);
+    }
+    if terms.len() < 4 { return None; }
+    let y = terms[3];
+    if equal(&key,b"first_shift_tuple") || equal(&key,b"second_shift_tuple") {
+        if terms.len() != 4 || width(&d,x,128)? != 2 || width(&d,y,128)? != 5 { return None; }
+        return Some(3);
+    }
+    if equal(&key,b"half") || equal(&key,b"one") || equal(&key,b"two") {
+        if terms.len() != 4 || width(&d,x,128)? != 1 ||
+           !is_value(&d,y,b"[\"shl\",[\"num\",8],[\"field\",22,2]]") { return None; }
+        return Some(4);
+    }
+    if equal(&key,b"vfp_imm") {
+        if terms.len() != 4 || width(&d,x,128)? != 8 ||
+           !is_value(&d,item(&d,y,0),b"\"num\"") { return None; }
+        let size = unsigned(&d,item(&d,y,1))?;
+        if size != 16 && size != 32 && size != 64 { return None; }
+        return Some(5);
+    }
+    if terms.len() != 7 || !(equal(&key,b"first_bitmasks") || equal(&key,b"second_bitmasks")) {
+        return None;
+    }
+    let imm = terms[5];
+    let w = terms[6];
+    if width(&d,x,128)? != 1 || width(&d,y,128)? != 6 || width(&d,terms[4],128)? != 6 ||
+       !(is_value(&d,imm,b"[\"num\",0]") || is_value(&d,imm,b"[\"num\",1]")) { return None; }
+    if !is_value(&d,w,b"[\"num\",64]") &&
+       !(count(&d,w)? == 4 && is_value(&d,item(&d,w,0),b"\"if\"") &&
+         is_value(&d,item(&d,w,2),b"[\"num\",32]") &&
+         is_value(&d,item(&d,w,3),b"[\"num\",64]")) { return None; }
+    Some(6)
+}
+
+fn roles(d: &[u8], pos: usize, nested: bool, requests: &Pool, depth: usize)
+    -> Option<usize> uses alloc decreases depth
+{
+    if depth == 0 || pos >= d.len() { return None; }
+    if d[pos] != 91 { return Some(0); }
+    let items = array_offsets(&d,pos)?;
+    let mut kind = 0usize;
+    let mut mode = nested;
+    if items.len() > 0 && is_value(&d,items[0],b"\"reply\"") {
+        kind = domain(&d,&items,nested,&requests)?;
+        if items.len() < 2 { return None; }
+        mode = is_value(&d,items[1],b"\"round_mode\"");
+    }
+    for i in 0usize..items.len() {
+        if i >= items.len() { return None; }
+        let next = roles(&d,items[i],mode,&requests,depth-1)?;
+        if next == 0 { continue; }
+        if kind != 0 && kind != next { return None; }
+        kind = next;
+    }
+    Some(kind)
+}
+
+fn skipped(d: &[u8], k: usize) -> bool {
+    is_value(&d,k,b"\"first_a32_carry\"") || is_value(&d,k,b"\"second_a32_carry\"") ||
+    is_value(&d,k,b"\"first_t32_carry\"") || is_value(&d,k,b"\"second_t32_carry\"")
+}
+
+fn include(d: &[u8], keys: usize, needs: usize, trace: usize) -> Option<bool> uses alloc {
+    let names = array_offsets(&d,keys)?;
+    let requirements = array_offsets(&d,needs)?;
+    let gated = boolean(&d,item(&d,trace,0))?;
+    let expected = if gated { 1usize } else { 0usize };
+    if requirements.len() < names.len() || requirements.len()-names.len() != expected {
+        return None;
+    }
+    if gated && (names.len() >= requirements.len() ||
+       !is_value(&d,requirements[names.len()],b"\"ConditionPassed\"")) { return None; }
+    let mut skip = names.len() == 0;
+    for i in 0usize..names.len() {
+        if i >= names.len() || i >= requirements.len() ||
+           !same(&d,names[i],requirements[i]) { return None; }
+        if skipped(&d,names[i]) { skip = true; }
+    }
+    Some(!skip)
+}
+
+fn request_names(d: &[u8], pos: usize) -> Option<Pool> uses alloc {
+    let names = array_offsets(&d,pos)?;
+    if names.len() != 5 { return None; }
+    let mut requests = pool();
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let key = string(&d,names[i])?;
+        let name = identifier(&key,0)?;
+        if name.start != 0 || name.end != key.len() || !starts_with(&key,b"zUnpredictable_") { return None; }
+        let id = intern(&mut requests,&key)?;
+        if id != i { return None; }
+    }
+    Some(requests)
+}
+
+fn site(out: &mut Writer, d: &[u8], row: &[usize], kind: usize, keys: usize,
+        seen: &mut Pool) -> Option<()> uses alloc {
+    if row.len() != 8 { return None; }
+    let mut coordinate = writer();
+    put(&mut coordinate,b"[");
+    put_json(&mut coordinate,&d,row[0])?;
+    for i in 1usize..3 {
+        if i >= row.len() { return None; }
+        put(&mut coordinate,b",");
+        number(&mut coordinate,unsigned(&d,row[i])?);
+    }
+    let path = finish(coordinate)?;
+    let total = size(&seen);
+    let id = intern(&mut seen,&path)?;
+    if id != total { return None; }
+    if id > 0 { put(&mut out,b","); }
+    put(&mut out,&path);
+    put(&mut out,b",");
+    if row.len() != 8 { return None; }
+    put_json(&mut out,&d,row[5])?;
+    match kind {
+        1 => put(&mut out,b",\"constraint\","),
+        2 => put(&mut out,b",\"rounding\","),
+        3 => put(&mut out,b",\"shift\","),
+        4 => put(&mut out,b",\"constant\","),
+        5 => put(&mut out,b",\"vfp\","),
+        6 => put(&mut out,b",\"bitmasks\","),
+        _ => { return None; },
+    }
+    put_json(&mut out,&d,keys)?;
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn sites(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let traces = array_offsets(&d,item(&d,0,0))?;
+    let bindings = array_offsets(&d,item(&d,0,1))?;
+    let contracts = array_offsets(&d,item(&d,0,2))?;
+    let requests = request_names(&d,item(&d,0,3))?;
+    if traces.len() != contracts.len() { return None; }
+    let mut seen = pool();
+    let mut counts = [0usize;7];
+    let mut out = writer();
+    put(&mut out,b"[");
+    for n in 0usize..bindings.len() {
+        if n >= bindings.len() { return None; }
+        let row = array_offsets(&d,bindings[n])?;
+        if row.len() != 8 { return None; }
+        let id = unsigned(&d,row[5])?;
+        if id >= traces.len() as u64 { return None; }
+        let i = id as usize;
+        if i >= traces.len() || i >= contracts.len() { return None; }
+        let keys = contracts[i];
+        let trace = traces[i];
+        if !include(&d,keys,row[6],trace)? { continue; }
+        let kind = roles(&d,trace,false,&requests,128)?;
+        if kind == 0 || kind >= 7 || counts[kind] >= 550 { return None; }
+        counts[kind] += 1;
+        site(&mut out,&d,&row,kind,keys,&mut seen)?;
+    }
+    if counts[1] != 276 || counts[2] != 93 || counts[3] != 107 ||
+       counts[4] != 40 || counts[5] != 4 || counts[6] != 30 || size(&seen) != 550 {
+        return None;
+    }
+    put(&mut out,b"]\n");
+    finish(out)
+}
+
+fn separator(out: &mut Writer, i: usize) uses alloc {
+    if i == 0 {
+        put(&mut out,b"[");
+    } else if i % 48 == 0 {
+        put(&mut out,b"] ++\n    [");
+    } else {
+        put(&mut out,b", ");
+    }
+}
+
+fn values(out: &mut Writer, d: &[u8], pos: usize, expected: usize)
+    -> Option<()> uses alloc {
+    let xs = array_offsets(&d,pos)?;
+    if xs.len() != expected { return None; }
+    put(&mut out,b",\n   ");
+    for i in 0usize..xs.len() {
+        if i >= xs.len() { return None; }
+        separator(&mut out,i);
+        number(&mut out,unsigned(&d,xs[i])?);
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn bank(d: &[u8], pos: usize, requests: &Pool) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"\xe2\x9f\xa8");
+    let shifts = array_offsets(&d,field(&d,pos,b"shifts"))?;
+    if shifts.len() != 128 { return None; }
+    for i in 0usize..shifts.len() {
+        if i >= shifts.len() || count(&d,shifts[i])? != 2 { return None; }
+        let pair = shifts[i];
+        separator(&mut out,i);
+        put(&mut out,b"(");
+        number(&mut out,unsigned(&d,item(&d,pair,0))?);
+        put(&mut out,b", ");
+        number(&mut out,unsigned(&d,item(&d,pair,1))?);
+        put(&mut out,b")");
+    }
+    put(&mut out,b"],\n   ");
+    let picks = array_offsets(&d,field(&d,pos,b"constraints"))?;
+    if picks.len() != size(&requests) { return None; }
+    for i in 0usize..picks.len() {
+        if i >= picks.len() { return None; }
+        separator(&mut out,i);
+        put(&mut out,b"(");
+        let name = entry(&requests,i)?;
+        quote(&mut out,&name)?;
+        put(&mut out,b",");
+        number(&mut out,unsigned(&d,picks[i])?);
+        put(&mut out,b")");
+    }
+    put(&mut out,b"]");
+    values(&mut out,&d,field(&d,pos,b"constants"),18)?;
+    values(&mut out,&d,field(&d,pos,b"rounding"),4)?;
+    values(&mut out,&d,field(&d,pos,b"vfp"),768)?;
+    put(&mut out,b"\xe2\x9f\xa9");
+    finish(out)
+}
+
+fn render(d: &[u8], template: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let banks = array_offsets(&d,item(&d,0,0))?;
+    if banks.len() != 2 { return None; }
+    let names = request_names(&d,item(&d,0,3))?;
+    let sail = bank(&d,banks[0],&names)?;
+    let c = bank(&d,banks[1],&names)?;
+    let records = array_offsets(&d,item(&d,0,1))?;
+    if records.len() != 550 { return None; }
+    let mut refs = writer();
+    for i in 0usize..records.len() {
+        if i >= records.len() { return None; }
+        separator(&mut refs,i);
+        put(&mut refs,b"t");
+        number(&mut refs,unsigned(&d,item(&d,records[i],3))?);
+    }
+    put(&mut refs,b"]");
+    let traces = finish(refs)?;
+    let choices = digits(unsigned(&d,item(&d,0,2))?)?;
+    let t1 = replace_unique(&template,b"@SAIL@",&sail)?;
+    let t2 = replace_unique(&t1,b"@C@",&c)?;
+    let t3 = replace_unique(&t2,b"@COUNT@",&choices)?;
+    replace_unique(&t3,b"@SITES@",&traces)
+}
+
+// Extract only named column-zero declarations. Reject another declaration
+// even when its contents would give exactly the same proof table.
+fn braced(text: &[u8], label: &[u8], bitfield: bool) -> Option<Vec<u8>> uses alloc {
+    let head = unique_declaration(&text,&label,false)?;
+    let at = if starts_with(&text,&head) {
+        0usize
+    } else {
+        let needle = concat(b"\n",&head)?;
+        let i = find(&text,&needle,0);
+        if i >= text.len() { return None; }
+        i+1
+    };
+    if at >= text.len() || label.len() >= text.len()-at { return None; }
+    let after = at+label.len();
+    let prefix = if bitfield { copy(b" : bits(64) =")? } else { copy(b" = ")? };
+    if !starts_with(&text[after..text.len()],&prefix) || prefix.len() >= text.len()-after {
+        return None;
+    }
+    let start = after+prefix.len();
+    let open = find(&text,b"{",start);
+    if open >= text.len() || open < start { return None; }
+    if bitfield {
+        let gap = trim_ascii(&text[start..open]);
+        if open == start || gap.start != gap.end { return None; }
+    } else if start != open { return None; }
+    let close = find(&text,b"}",open);
+    if close <= open+1 || close >= text.len() { return None; }
+    copy(&text[open+1..close])
+}
+
+fn symbols(out: &mut Writer, base: &[u8], key: &[u8], model: &[u8])
+    -> Option<()> uses alloc {
+    let label = concat(b"enum ",&key)?;
+    let tags = braced(&base,&label,false)?;
+    let items = split_ranges(&tags,b",")?;
+    let mut names = pool();
+    let mut decl = writer();
+    put(&mut decl,b"enum z");
+    put(&mut decl,&key);
+    put(&mut decl,b" { ");
+    quote(&mut out,&key)?;
+    put(&mut out,b":[");
+    for i in 0usize..items.len() {
+        if i >= items.len() { return None; }
+        let lo = items[i].start;
+        let hi = items[i].end;
+        if lo >= hi || hi > tags.len() { return None; }
+        let piece = copy(&tags[lo..hi])?;
+        let t = trim_ascii(&piece);
+        if t.start >= t.end || t.end > piece.len() { return None; }
+        let name = copy(&piece[t.start..t.end])?;
+        let id = identifier(&name,0)?;
+        let pos = intern(&mut names,&name)?;
+        if id.start != 0 || id.end != name.len() || pos != i {
+            return None;
+        }
+        if i == 0 && equal(&key,b"Constraint") && !equal(&name,b"Constraint_NONE") {
+            return None;
+        }
+        if i != 0 { put(&mut out,b","); put(&mut decl,b", "); }
+        quote(&mut out,&name)?;
+        put(&mut decl,b"z");
+        let encoded = replace_all(&name,b"z",b"zz")?;
+        put(&mut decl,&encoded);
+    }
+    put(&mut out,b"]");
+    put(&mut decl,b" };");
+    let defn = finish(decl)?;
+    if items.len() == 0 || occurrences(&model,&defn) != 1 { return None; }
+    Some(())
+}
+
+fn definition(text: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let label = concat(b"function ",&name)?;
+    let body = unique_declaration(&text,&label,true)?;
+    let start = label.len();
+    if start >= body.len() || body[start] != 32 { return None; }
+    let end = find(&body,b" = {\n",start);
+    if end >= body.len() || end <= start+1 || find(&body,b"=",start) != end+1 ||
+       find(&body,b"\n",start) <= end { return None; }
+    Some(body)
+}
+
+fn sources(d: &[u8], base: &[u8], stubs: &[u8], all: &[u8], model: &[u8])
+    -> Option<Vec<u8>> uses alloc {
+    let names = array_offsets(&d,item(&d,0,0))?;
+    let fragments = array_offsets(&d,item(&d,0,1))?;
+    if names.len() != 14 || fragments.len() != 9 { return None; }
+    let fpcr = braced(&all,b"bitfield FPCRType",true)?;
+    if find(&fpcr,b"RMode : 23..22,",0) >= fpcr.len() { return None; }
+    for i in 0usize..fragments.len() {
+        if i >= fragments.len() { return None; }
+        let f = string(&d,fragments[i])?;
+        if f.len() == 0 || find(&all,&f,0) >= all.len() { return None; }
+    }
+    let mut out = writer();
+    let mut seen = pool();
+    put(&mut out,b"[{");
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let key = string(&d,names[i])?;
+        let pos = intern(&mut seen,&key)?;
+        if pos != i { return None; }
+        let body = if equal(&key,b"ConstrainUnpredictable") {
+            definition(&stubs,&key)?
+        } else {
+            definition(&base,&key)?
+        };
+        if i != 0 { put(&mut out,b","); }
+        quote(&mut out,&key)?;
+        put(&mut out,b":");
+        quote(&mut out,&body)?;
+    }
+    put(&mut out,b"},{");
+    symbols(&mut out,&base,b"Constraint",&model)?;
+    put(&mut out,b",");
+    symbols(&mut out,&base,b"SRType",&model)?;
+    put(&mut out,b",");
+    symbols(&mut out,&base,b"FPRounding",&model)?;
+    put(&mut out,b"}]\n");
+    finish(out)
+}
+
+fn handle() -> Option<Vec<u8>> uses alloc,fs,env {
+    let mut name = [0u8;32];
+    let n = os_arg(1,&mut name);
+    if n <= 0 { return None; }
+    let mode = copy(&name[0..n as usize])?;
+    let raw = read_argument(2,128*1024*1024)?;
+    let d = compact(&raw)?;
+    if equal(&mode,b"sites") { return sites(&d); }
+    if equal(&mode,b"render") {
+        let template = read_argument(3,65536)?;
+        return render(&d,&template);
+    }
+    if equal(&mode,b"sources") {
+        let base = read_argument(3,12*1024*1024)?;
+        let stubs = read_argument(4,12*1024*1024)?;
+        let all = read_argument(5,512*1024*1024)?;
+        let model = read_argument(6,512*1024*1024)?;
+        return sources(&d,&base,&stubs,&all,&model);
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match handle() {
+        Some(out) => { print_bytes(&out); 0 },
+        None => { eprint_bytes(b"invalid reply sites\n"); 1 },
+    }
+}

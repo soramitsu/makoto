@@ -1,5 +1,28 @@
 use super::*;
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+#[ignore = "requires Apple clang in /Applications/Xcode.app"]
+fn clang_resource_probe_preserves_the_selected_xcode_symlink() {
+    let stage = Stage::new(&std::env::temp_dir()).unwrap();
+    let selected = stage.0.join("Xcode.app");
+    std::os::unix::fs::symlink("/Applications/Xcode.app", &selected).unwrap();
+    let toolchain = selected.join("Contents/Developer").join(TOOLCHAIN);
+    let clang = || {
+        let mut cmd = Command::new(toolchain.join("bin/clang"));
+        cmd.env_clear().envs(ENVIRONMENT.iter().copied());
+        cmd
+    };
+    let parent = toolchain.join("lib/clang");
+    let resource = probe_resource_dir(clang(), &parent).unwrap();
+    assert_eq!(resource.parent(), Some(parent.as_path()));
+    assert_eq!(
+        resource.canonicalize().unwrap(),
+        resource_dir().unwrap().canonicalize().unwrap()
+    );
+    assert!(probe_resource_dir(clang(), &stage.0.join("other")).is_err());
+}
+
 #[test]
 fn compiler_inventory_uses_one_depfile_rule_and_paths_inside_measured_roots() {
     let resource = Path::new("/toolchain/lib/clang/20");

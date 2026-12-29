@@ -1685,6 +1685,8 @@ sh "$audit/host_call_audit.sh" call-obligations --work /tmp/s1-call-obligations 
   --reviewed "$REVIEWED" --provider "$PROVIDER"
 sh "$audit/validator_bridge.sh" --checked /tmp/s1-call-obligations \
   --work /tmp/s1-validator-bridge
+python3 -B "$audit/validator_join.py" --checked /tmp/s1-call-obligations \
+  --work /tmp/s1-validator-join
 ```
 
 [The loan proof](DataCallSeparation.lean) relates the generated index
@@ -1713,12 +1715,76 @@ index bounds only against the matching array's recovered length.
 [The fixed swap](DataCallScanExample.lean) proves the exact return
 and the general call guarantees on the same decoded bytes.
 
-[The guarded scan](DataCallGuardScan.lean) remembers a comparison
-only at the start of the true arm of `!=` or the false arm of `==`. [The trace proof](DataCallGuardBytes.lean)
+[The guarded scan](DataCallGuardScan.lean) remembers unequal indices
+in the true arm of `!=` or the false arm of `==`. [The chain proof](DataCallGuardChain.lean)
+keeps every direct call in source order, including repeated site
+numbers. The fact can cross any number of local computations that
+read without consuming operands and leave both indices intact.
+[Immediate calls](DataCallGuardPreserve.lean) also preserve it if
+neither index is moved, lent mutably or used for the result.
+[The slot proof](DataCallGuardSlots.lean) follows the caller's
+locals through lending, collection and restoration. A call that
+may write either index can use the fact on entry, then the scan
+drops it. [The trace proof](DataCallGuardBytes.lean)
 checks the origin of both operands at each reached call. An equal
 site number in another function cannot supply the fact.
-[The decoded swap](DataCallGuardRunExact.lean) fixes the result or
-first failure for all step, depth and driver limits.
+
+[The return proof](DataCallGuardResume.lean) follows an ordinary
+caller through arbitrary nested steps. If neither index is moved,
+lent mutably or used for the result, the two values remain distinct
+on the first return to the caller's original stack depth.
+[The saved continuation](DataCallGuardWait.lean) records the
+remaining code for that frame. Each nested step preserves the
+return obligation. When the frame resumes, the checker recovers
+its fact without transferring it into the callee.
+
+[The branch proof](DataCallGuardArms.lean) checks both arms of a
+nested `If` whose condition copies a Boolean slot. The scanner can
+use the same guard inside each arm and after the join if all paths
+preserve both indices. Calls in a branch can suspend and return.
+[The stack invariant](DataCallGuardCode.lean) distinguishes the
+continuation inside another arm from the final join. Each nested
+conditional uses one level of the remaining scan depth.
+
+[The loop invariant](DataCallGuardLoop.lean) checks the header and
+body under the same comparison. It holds on every return to the
+header and on exit through a false test. This covers any number of
+iterations of an admitted loop. The scan depth still limits the
+nesting of the code. [The transfer proof](DataCallGuardControl.lean)
+follows breaks and continues across intervening frames of the
+control stack. An early return restores the saved caller's own
+obligation. A switch must preserve both indices in every arm and
+in its pattern bindings. An assignment must leave both slots alone.
+
+[The series proof](DataCallGuardSeries.lean) checks a decoded caller
+that interleaves three swaps with Boolean output and byte input.
+[The probe](DataCallGuardProbe.lean) checks both comparison forms
+for two, three and eight rounds. All 26 separation rows match their
+sites. Fourteen changes block propagation before a later swap.
+[The nested caller](DataCallGuardNested.lean) interposes ordinary
+functions between two swaps. With one, two, four and eight nested
+calls, the probe checks both rows, the result and both depth and
+step limits. Eight casts and eight changes that overwrite an index
+leave the second row unproved.
+
+[The nested branch tests](DataCallGuardForkProbe.lean) exercise
+all four inner swap sites and the swap after the join. Eight runs
+take an arm that overwrites an index. Eight more skip it. Both
+classes lose the post-join fact. Four casts also lose it even
+though the program still passes the ordinary structural checks.
+
+[The loop program](DataCallGuardCycles.lean) takes its counter,
+increment and limit as arguments. The header calls an ordinary
+function before a guarded swap. A switch chooses between two
+more swaps, followed by an update of the counter and a nested loop.
+[The tests](DataCallGuardCyclesProbe.lean) cover zero and three
+iterations, local and outer breaks, a continue to the outer loop,
+an early return and the swap after the loop. They also cover
+destructive changes in a header, a body and either switch arm.
+
+[The decoded swap](DataCallGuardRunExact.lean) with an immediate
+call fixes the result or first failure for all step, depth and
+driver limits.
 
 [The mixed checker](DataCallMixedRule.lean) retains the arithmetic
 duties at demanding sites. It accepts ordinary calls with scratch
@@ -1763,6 +1829,45 @@ retired owners. [The copy proof](ValidatorBridgeCopyRun.lean) covers
 local reads, projected loads, repetitions and slice extension under
 the two record formation premises. Correspondence with Rust on arbitrary
 inputs remains open.
+
+[The join proof](ValidatorBridgeJoin.lean) keeps the first hole mark per
+place and folds lists of optional branch exits. A store that satisfies
+any incoming state also satisfies the merged state. The proof tracks
+checked indices separately from known lengths.
+
+[The continuation check](ValidatorBridgeJoinRun.lean) checks a shared
+final block once against the merged state. Starting with a store that
+satisfies its incoming edge, any live path in this single frame can
+continue, return, report a language fault or exhaust its budget.
+[The controls](ValidatorBridgeJoinRunCases.lean) accept a nested branch
+and reject a missing initialization on either edge, no incoming edge,
+fall-through, a break and a continue.
+
+[The entry proof](ValidatorBridgeJoinEntry.lean) recovers the initial
+model from argument initialization. [The branch checker](ValidatorBridgeJoinBranch.lean)
+handles a function whose first statement is an `If`. It checks the
+condition, both arms and the common suffix. The arms and suffix use
+the static block checker. The outer join uses the validator's rule.
+Given the function slot, successful initialization and acceptance,
+`Entry.outcome` excludes invalid and trapped results for every step
+limit, depth and evaluator fuel. The [example](ValidatorBridgeJoinBranchCases.lean)
+proves this for both values of the Boolean parameter.
+
+[The comparison](validator_join.py) audits 36 named conclusions and
+435 theorem declarations including helpers. A disposable validator
+build compares all 4,225 ordered Rust joins of 65 optional states with
+the Lean results. It rejects an invented exit, five shortened state
+fields and a changed hole mark.
+
+[The branch probe](ValidatorBridgeJoinBranchProbe.lean) emits 48 Core
+programs. Each arm can leave the local untouched, initialize it, return
+or stop at `Unreachable`. The suffix either falls through or returns
+the local or parameter. Rust checks both arm exits, the result of
+`Body::stmt` on the `If` and the `validate_partial` verdict for each
+program. These programs have no designated entry. Rust accepted 21,
+refused seven with E0904 and refused 20 with E0907. Changes to either
+arm exit, the merged exit and the verdict failed at the edited fields.
+Correspondence with Rust on arbitrary inputs remains open.
 
 [The assignment check](ValidatorBridgePlaceStore.lean) retains a
 variant or vector-length fact only where the write cannot affect it.
@@ -3246,6 +3351,148 @@ theorem](HostCellContinuousPlay.lean) covers all results of repeated
 worker selections. It does not guarantee that the trace search
 succeeds on every input.
 
+[The first-read scheduler](HostCellRaceFinish.lean) fixes the tape
+at the worker's first action and then keeps the reached state.
+[The incomplete-line proof](HostCellPrefixTime.lean) covers every
+positive length, including 4,096. [The joint proof](HostCellRaceProgram.lean)
+includes every scheduler interleaving from the constructor pool
+under the reviewed 64 ticks and three frames. Allocation denial
+returns 2. Otherwise every maximal run reaches a resource limit.
+[The probe](HostCellRaceProbe.lean) exercises the counter, short
+incomplete lines, a full buffer, a complete line and both fork answers.
+
+[The erased-block check](data_erased.py) compares ordered goals for
+nested assertion blocks and lemma calls. [The semantic rule](DataErasedGoal.lean)
+retains the branch guard and requires the instantiated lemma law.
+[The control replay](DataErasedControl.lean) accounts for ghost
+instructions even when their execution leaves the store unchanged.
+[The entry rule](DataErasedEntry.lean) carries the remaining budget
+into the executable suffix. [The verifier](DataErasedVerify.lean)
+checks a unary `u32` function with a Boolean result. It proves a true
+return or a resource limit for every input, with a sufficient budget
+for the return. [The probe](DataErasedRuntimeProbe.lean) also tests
+75 inputs to `digit_count`. [The decimal verifier](DataErasedDecimalVerify.lean)
+checks the original precondition, postcondition, 11 body questions
+and six lemma laws. For every input in the declared range it proves
+an exact decimal width or a resource limit, with sufficient resources
+guaranteeing return. [The width proof](DataErasedDecimal.lean)
+establishes the recursive specification equation and the thresholds
+at powers of ten.
+[The interleaved proof](DataErasedMatchCalls.lean) carries the same
+execution through arbitrary outer-block proof sites while keeping
+the original callee bodies and failure locations.
+
+[The stack theorem](DataErasedTableEntry.lean) handles those sites
+throughout a selected closure of ordinary calls. It proves return
+on the original Core from valid questions, admissible input, entry
+requirements and checked call levels for a terminating entry.
+[The signed verifier](DataErasedShapes.lean) checks the two
+[specification bodies](DataErasedEquations.lean) and discharges the
+78 questions at prost slots 9, 10, 11, 12, 15, 17, 41, 42 and 44.
+The three round trips return `true` on every in-range input with
+sufficient depth, steps and evaluation fuel. [The probe](DataErasedTableProbe.lean)
+also checks a three-level call with interleaved lemma calls.
+
+[The universal rule](DataErasedForall.lean) discharges the closed
+assertion from its guarded body for every choice of
+[typed and ranged variables](DataErasedArbitrary.lean). Later ranges
+may depend on earlier choices. Local assertions stay inside the proof.
+[An array snapshot](DataErasedSnapshot.lean) preserves the old sequence
+through later assignments while its executable slot stays empty.
+[The verifier](DataErasedForallVerify.lean) checks the 13 questions of
+[a two-function fixture](DataErasedForall.mkt), including
+[a read after overwriting the original array](DataErasedSnapshotRead.lean).
+Both entries return true for every `u32` input given sufficient resources.
+[The probe](DataErasedForallProbe.lean) compares another 44 published
+questions from prost slots 21 and 47.
+
+[The fixed-width writer proof](DataErasedLittleVerify.lean) covers
+prost slots 20 and 21 on the original bytes. It checks the
+[source contracts](DataErasedLittleContract.lean) and the
+[specification equations](DataErasedLittleEquations.lean) of
+`le` and `wrote` at their declared arities. All 56 obligations,
+including the four instantiated lemma laws, follow from
+[the indexed updates](DataErasedLittleWrites.lean) and
+[the two successive writes](DataErasedLittleLaws.lean).
+For a byte list shorter than `2^64`, an offset with room for the write
+and a payload in range, the theorem guarantees return with sufficient
+resources. It proves the result offset, the encoded value, preservation
+outside the interval and the original runtime ownership guarantees.
+[The probe](DataErasedLittleProbe.lean) includes a changed divisor that
+computes the wrong bytes. Slot 47 still needs proofs of its 25 body
+questions and three lemma laws. General proof-local bindings, arbitrary
+inner proof steps and specification functions also remain open.
+
+[The entry theorem](HostCellJoinedProgram.lean) connects that
+scheduler to the real ordinary entry at slot 10. It uses the
+[engine step](HostCellJoinedStep.lean) until the statistics
+constructor. [The main contract](HostCellJoinedMain.lean) excludes a
+refusal or stuck intermediate state on every path and checks every
+return against the entry's postconditions. [The release](HostCellJoinedRelease.lean)
+retains the separate failure of the ordinary package predicate.
+The entry theorem still fixes the parent tape, clock and depth.
+[The timed proof](HostCellJoinedSchedule.lean) fixes the switch at
+32 transitions, bounds every path by 45 and checks the resources
+released on both allocation failures.
+[The probe](HostCellJoinedProbe.lean) replays the switch on each
+allocation combination and rejects changed entry points, signatures,
+parser code and clock readings.
+
+[The constructor entry check](HostCellEntryEcho.lean) establishes the
+handoff from the original request. [The probe](HostCellEntryProbe.lean)
+also requires the ordinary machine to refuse at the same site in
+each case. The scheduler's [general entry rule](HostCellEntryGoals.lean)
+assumes the frame invariant, local step proofs and task rights.
+[The combined rule](HostCellEntrySystem.lean) also proves inventory
+conservation along every ordinary prefix and exact task reachability.
+[The staged release](HostCellEntryRelease.lean) verifies the Echo setup
+with the generic constructor decoder. It checks agreement on the full
+task and cell tables before continuing the service proof. Under the
+reviewed parent request this gives the same 45-transition bound for
+any worker tape and either answer at each wrapper.
+[The fuel proof](HostCellEntryExact.lean) establishes the least fuel
+of 32 for every allocation oracle. [The bound](HostCellEntryLeast.lean)
+also applies to arbitrary searches. Extending a successful search
+preserves the node except for an unused suffix of fresh identities.
+
+[The recorder](HostCellEntryScan.lean) stops at the first constructor
+or a checked return. It declines allocation instructions. [Replay](HostCellEntryRepeat.lean)
+uses just the recorded answers at the requests actually made. The
+[extension proof](HostCellEntrySupply.lean) constructs a matching input
+for any remaining tape. [The listener check](HostCellEntryListener.lean)
+preserves that suffix, the allocation cursor and the unused stock.
+With the reviewed missing environment values a checked listen error
+returns 1 at tick 27. A checked success transfers at tick 28.
+These results say nothing about tapes for which recording failed.
+
+[The budget theorem](HostCellEntryLimits.lean) covers both outcomes
+at arbitrary program and evaluator allowances with fixed call depth.
+Each bound is necessary. Together they suffice. [The ordinary driver
+proof](HostCellEntryPaid.lean) preserves the full execution history
+when the program budget covers the last tick of a successful run.
+[Echo startup](HostCellEntryStartup.lean) yields cutoffs of 29 and
+27 for a checked failure, 32 and 29 for a checked success, in units
+of evaluator steps and program ticks respectively.
+
+[Dispatch](HostCellEntryCombined.lean) uses the full ordinary machine
+and changes modes only at a decoded constructor. An ordinary execution
+keeps its entire history. [One-step obligations](HostCellEntrySingle.lean)
+compose for arbitrary streams and reduce to the ordinary generator
+when handoff is refused. [Safety](HostCellEntryMixed.lean) includes
+the original source postcondition on both kinds of return. The caller
+still supplies the local task rules. The proof covers task progress
+and leaves task termination as a separate obligation.
+
+[The total rule](HostCellEntryTotal.lean) disallows ordinary limits.
+The remaining ticks of each thread have a positive price determined
+by its function. [Two local decreases](HostCellEntryCost.lean) follow
+from decoding the constructor and its wrapper. [The other actions](HostCellEntryRank.lean)
+require separate cost proofs. [Adding the live thread allowances](HostCellEntryDistance.lean)
+bounds every interleaving from the actual handoff. Even when the
+returned value depends on the schedule, every maximal path reaches
+a return satisfying the source contract. This rule does not cover
+the step-limited service run.
+
 ## Package checks for boxes and vectors
 
 [The step comparison](HostHeapStepBudget.lean) applies to every
@@ -3359,7 +3606,15 @@ and its supplied choices. Continuing steps correspond exactly to
 permitted successful selections. [The finite replay](TaskSelectionProgress.lean)
 extends the correspondence to reachability between running pools.
 The host predicate and lock callback still constrain supplied answers.
-The proof treats the terminal entry return separately.
+[Terminal selections](TaskSelectionExit.lean) add entry returns,
+ordinary faults and failed lock calls. [Full replay](TaskSelectionTrace.lean)
+consumes exactly the decisions it receives. The host predicate and
+lock body must admit the supplied results. With a proved cost bound,
+[every accepted prefix](TaskSelectionBound.lean) extends to a list
+that returns within the same allowance. [Mixed entry](HostCellEntryDecisions.lean)
+connects this result to the actual constructor and the original
+postcondition. The proof does not require a unique result across
+different schedules.
 
 [The Echo parent](EchoParentChoice.lean) admits either fork outcome.
 [The worker script](EchoWorkerChoice.lean) derives lock transitions

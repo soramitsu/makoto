@@ -16,14 +16,14 @@ frame() {
 frame 2
 "$derive" inventory "$tmp/input" > "$tmp/reference"
 [ -s "$tmp/reference" ]
-# Keep the original boundary and check the last two slots in body_record.
-for size in 1024 1025 2048; do
+# Keep both earlier boundaries and check the final pair in body_record.
+for size in 1024 1025 2048 2049 4095 4096; do
     frame "$size"
     "$derive" inventory "$tmp/input" > "$tmp/full"
     cmp "$tmp/reference" "$tmp/full"
 done
-frame 2049
+frame 4097
 rc=0
 "$derive" inventory "$tmp/input" > "$tmp/over" 2> "$tmp/log" || rc=$?
 [ "$rc" = 1 ] && [ ! -s "$tmp/over" ] || exit 1
-echo 'The verifier resolved 2,048 visible declarations and refused the next before publishing statements.'
+echo 'The verifier resolved 4,096 visible declarations and refused the next before publishing statements.'

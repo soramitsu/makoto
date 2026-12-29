@@ -86,7 +86,7 @@ part of the trusted Python audit.
 
 ### Returns and observations
 
-[The exit reader](inner_returns.py) checks every exception constructor,
+[The exit reader](decoder_exits/README.md) checks every exception constructor,
 argument, copy, pending write, source location, destructor and transfer
 to the exceptional return. It also checks the 501 immediate helper
 exception edges. The 398 execution calls without a check lead to 199
@@ -271,7 +271,7 @@ check_inner() {
   shift
   local runner=("$d/inner_$name.py")
   case "$name" in
-    join|plain|guarded|builtin|expand|masks|requests|flow|chain|selected|invocation) runner=("$d/operand_proofs.py" "--run-$name") ;;
+    join|plain|guarded|builtin|expand|masks|requests|returns|flow|chain|selected|invocation) runner=("$d/operand_proofs.py" "--run-$name") ;;
   esac
   python3.12 -OBS "${runner[@]}" "$@" --out "$work/$name" --lean-bin "$leanbin"
 }

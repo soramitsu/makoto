@@ -23,7 +23,7 @@ fn same_path(path: &[u8], before: &[u8]) -> i64
     0
 }
 
-fn fill(handle: i64, data: &mut [u8]) -> i64
+fn fill(handle: i64, data: &mut [u8], complete: bool) -> i64
     uses fs
     ensures -4095 <= result && result <= 0
 {
@@ -33,6 +33,7 @@ fn fill(handle: i64, data: &mut [u8]) -> i64
         Err(e) => { return e; },
     };
     if n != data.len() { return -5; }
+    if !complete { return 0; }
     let mut probe = [0u8;1];
     let extra = os_read(handle,&mut probe,0,1);
     if extra < 0 { return extra; }
@@ -40,7 +41,32 @@ fn fill(handle: i64, data: &mut [u8]) -> i64
     0
 }
 
-fn contents(path: &[u8], handle: i64, limit: usize) -> Result<Vec<u8>,i64>
+fn read_length(size: u64, limit: usize, complete: bool) -> Result<usize,i64>
+    ensures match result {
+        Ok(n) => n <= limit,
+        Err(e) => -4095 <= e && e < 0,
+    }
+{
+    if complete {
+        if size > limit as u64 { return Err(-27); }
+        return Ok(size as usize);
+    }
+    if size < limit as u64 { return Err(-5); }
+    Ok(limit)
+}
+
+fn unchanged(path: &[u8], handle: i64, before: &[u8]) -> i64
+    uses fs
+    ensures -4095 <= result && result <= 0
+{
+    let mut after = [0u8;64];
+    let end = os_file_snapshot(handle,&mut after);
+    if end < 0 { return end; }
+    if !equal(&before,&after) { return -5; }
+    same_path(&path,&before)
+}
+
+fn contents(path: &[u8], handle: i64, limit: usize, complete: bool) -> Result<Vec<u8>,i64>
     uses fs, alloc
     ensures match result {
         Ok(data) => data.len() <= limit,
@@ -51,31 +77,50 @@ fn contents(path: &[u8], handle: i64, limit: usize) -> Result<Vec<u8>,i64>
     let start = os_file_snapshot(handle,&mut before);
     if start < 0 { return Err(start); }
     let size = load64(&before,24);
-    if size > limit as u64 { return Err(-27); }
-    let mut data = match repeat(0,size as usize) {
+    let count = match read_length(size,limit,complete) {
+        Ok(n) => n,
+        Err(e) => { if e < -4095 || e >= 0 { return Err(-5); } return Err(e); },
+    };
+    let mut data = match repeat(0,count) {
         Some(bytes) => bytes,
         None => { return Err(-12); },
     };
-    let filled = fill(handle,&mut data);
+    let filled = fill(handle,&mut data,complete);
     if filled < 0 { return Err(filled); }
-    let mut after = [0u8;64];
-    let end = os_file_snapshot(handle,&mut after);
-    if end < 0 { return Err(end); }
-    if !equal(&before,&after) { return Err(-5); }
-    let rc = same_path(&path,&before);
+    let rc = unchanged(&path,handle,&before);
     if rc < 0 { return Err(rc); }
     if data.len() > limit { return Err(-27); }
     Ok(data)
 }
 
-pub fn read(path: &[u8], limit: usize) -> Result<Vec<u8>,i64> {
+fn snapshot(path: &[u8], limit: usize, complete: bool) -> Result<Vec<u8>,i64>
+    uses fs, alloc
+    ensures match result {
+        Ok(data) => path.len() > 0 && data.len() <= limit,
+        Err(e) => -4095 <= e && e < 0,
+    }
+{
     if path.len() == 0 { return Err(-22); }
     let h = os_open(&path,path.len(),0);
     if h < 0 { return Err(h); }
-    let data = contents(&path,h,limit);
+    let data = contents(&path,h,limit,complete);
     let closed = os_close(h);
     if closed < 0 { return Err(closed); }
     data
+}
+
+pub fn read(path: &[u8], limit: usize) -> Result<Vec<u8>,i64> {
+    snapshot(&path,limit,true)
+}
+
+pub fn prefix(path: &[u8], count: usize) -> Result<Vec<u8>,i64> {
+    if path.len() == 0 { return Err(-22); }
+    let bytes = match snapshot(&path,count,false) {
+        Ok(data) => data,
+        Err(e) => { if e < -4095 || e >= 0 { return Err(-5); } return Err(e); },
+    };
+    if bytes.len() != count { return Err(-5); }
+    Ok(bytes)
 }
 
 fn stream(handle: i64, size: u64) -> Result<[u8;64],i64>
@@ -127,11 +172,7 @@ fn measured(path: &[u8], handle: i64, limit: u64) -> Result<Digest,i64>
         Ok(value) => value,
         Err(e) => { if e < -4095 || e >= 0 { return Err(-5); } return Err(e); },
     };
-    let mut after = [0u8;64];
-    let end = os_file_snapshot(handle,&mut after);
-    if end < 0 { return Err(end); }
-    if !equal(&before,&after) { return Err(-5); }
-    let rc = same_path(&path,&before);
+    let rc = unchanged(&path,handle,&before);
     if rc < 0 { return Err(rc); }
     Ok(Digest { size:size, hash:hash })
 }

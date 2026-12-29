@@ -1283,6 +1283,9 @@ fn one_bit_staggers_short_and_deep_cuts_in_reflected_cells() {
         (7, 5, 11, 32),
         (7, 5, 51, 256),
         (7, 2, 23, 256),
+        (7, 2, 13, 128),
+        // First third of the gap from 307/512 to 3/4.
+        (7, 3, 499, 768),
         (7, 2, 9, 64),
         (7, 2, 23, 128),
         (7, 2, 7, 32),
@@ -1297,6 +1300,7 @@ fn one_bit_staggers_short_and_deep_cuts_in_reflected_cells() {
         (7, 4, 205, 512),
         (7, 7, 41, 256),
         (8, 6, 47, 128),
+        (8, 1, 11, 64),
         (8, 2, 11, 64),
         (8, 4, 31, 32),
         (8, 1, 25, 64),
@@ -1515,6 +1519,8 @@ fn one_bit_splits_narrow_pairs_across_a_shared_block() {
             (54, 1, 16),
             (54, 31, 64),
             (50, 9, 16),
+            (50, 15, 16),
+            (58, 25, 64),
             (50, 3, 4),
             (54, 5, 6),
             (54, 63, 64),
@@ -1921,12 +1927,18 @@ fn one_bit_subdivides_the_observed_gap_with_label_only_rows() {
     for width in [16, 32, 64] {
         let step = 1u64 << (width - 7);
         let unit = step / 512;
-        let start = 82 * step;
-        // The next available endpoint after 410 moves from 476 to
-        // 488 when the cached row at 476 has a label alone.
-        // A missing midpoint instead needs an adjacent split.
-        for (missing, midpoint) in [(0, 443), (476, 449), (443, 443)] {
-            let center = start + midpoint * unit;
+        // A cached endpoint moves the midpoint from 443 to 449.
+        // In the next cell, losing 307 moves the lower endpoint of
+        // the one-third split back to 284. Round after scaling.
+        for (cell, missing, split) in [
+            (82, 0, 443 * unit),
+            (82, 476, 449 * unit),
+            (82, 443, 443 * unit),
+            (83, 0, 307 * unit + 77 * unit / 3),
+            (83, 307, 284 * unit + 100 * unit / 3),
+        ] {
+            let start = cell * step;
+            let center = start + split;
             let radius = 4 * unit;
             let xs = [
                 12 * step + 3,
@@ -1946,7 +1958,9 @@ fn one_bit_subdivides_the_observed_gap_with_label_only_rows() {
                 )))
             })
             .unwrap();
-            assert!(seen.contains(&(start + 476 * unit)));
+            if missing != 0 {
+                assert!(seen.contains(&(start + missing * unit)));
+            }
             assert!(seen.contains(&center));
             if missing == 443 {
                 assert!(seen.contains(&(center - 1)));
@@ -1995,8 +2009,8 @@ fn one_bit_refines_thirds_on_retry_and_behind_a_shared_guard() {
 
 #[test]
 fn one_bit_limits_the_fine_grid_when_both_changes_are_visible() {
-    check_pair_budget(32, [0x2812_3456, 0x93ab_cdef], 2_016);
-    check_pair_budget(16, [0x2812, 0x93ab], 1_984);
+    check_pair_budget(32, [0x2812_3456, 0x93ab_cdef], 1_968);
+    check_pair_budget(16, [0x2812, 0x93ab], 1_936);
 }
 
 #[test]

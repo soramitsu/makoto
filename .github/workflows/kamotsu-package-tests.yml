@@ -137,7 +137,7 @@ on:
       - 'formal/native/release/frame_checks/**'
       - 'formal/native/release/frame_primitives.lean.inc'
       - 'formal/native/release/frame_success_crc.sh'
-      - 'formal/native/release/header_contract.py'
+      - 'formal/native/release/header_contract.sh'
       - 'formal/native/release/normal_effects.py'
       - 'formal/native/release/qualification/**'
       - 'formal/native/release/prepared_adapter/**'
@@ -397,7 +397,8 @@ on:
       - 'formal/native/reconciliation/top_compare.sh'
       - 'formal/native/reconciliation/register_objects.sh'
       - 'formal/native/reconciliation/sail_library/**'
-      - 'formal/native/reconciliation/sail_preflight.py'
+      - 'formal/native/reconciliation/sail_preflight.sh'
+      - 'formal/native/reconciliation/sail_preflight/**'
       - 'formal/native/reconciliation/regenerate_sail.sh'
       - 'formal/native/reconciliation/arm_sources/**'
       - 'formal/native/reconciliation/sail_generation/**'
@@ -487,6 +488,13 @@ on:
       - 'formal/native/reconciliation/sail_masks/**'
       - 'formal/native/reconciliation/inner_events/**'
       - 'formal/native/reconciliation/decoder_flow/**'
+      - 'formal/native/reconciliation/scalar_samples/**'
+      - 'formal/native/reconciliation/scalar_eval/**'
+      - 'formal/native/reconciliation/mops_trials/**'
+      - 'formal/native/reconciliation/mops_observer/**'
+      - 'formal/native/reconciliation/reply_tables/**'
+      - 'formal/native/reconciliation/reply_rows/**'
+      - 'formal/native/reconciliation/length_selectors/**'
       - 'formal/native/reconciliation/decoder_exits/**'
       - 'formal/native/reconciliation/handler_checks/**'
       - 'formal/native/reconciliation/image_fields/**'
@@ -510,6 +518,16 @@ on:
       - 'formal/native/reconciliation/heap_witnesses/**'
       - 'formal/native/reconciliation/heap_certificate.py'
       - 'formal/native/reconciliation/heap_monitor/**'
+      - 'formal/native/reconciliation/heap_sources/**'
+      - 'formal/native/reconciliation/heap_trials/**'
+      - 'formal/native/reconciliation/heap_links/**'
+      - 'formal/native/reconciliation/sail_heap.sh'
+      - 'formal/native/reconciliation/heap_capture/**'
+      - 'formal/native/reconciliation/heap_callback/**'
+      - 'formal/native/reconciliation/sail_heap_gmp.sh'
+      - 'formal/native/reconciliation/sail_heap_epoch.sh'
+      - 'formal/native/reconciliation/sail_heap*.c'
+      - 'formal/native/reconciliation/sail_heap*.h'
       - 'formal/native/reconciliation/pending_faults/**'
       - 'formal/native/reconciliation/thumb_machine.c'
       - 'formal/native/reconciliation/DispatchPending.lean'
@@ -660,12 +678,8 @@ jobs:
           cargo test --release --locked -p kamotsu \
             --test source_updates --test generator --test iroha_pasta_generator \
             -- --include-ignored
-      # These targets hold tests that are ignored by default because they need the Xcode
-      # tools of the native recipe. This runner does not resolve that recipe (run
-      # 47564002045 asked for them and failed with "unrecognized Apple clang resource
-      # directory"), so the step does not ask for the ignored tests: they are reported
-      # as ignored, never as passed, and each target checks that they fail when they
-      # are asked to run without the tools.
+      # These targets check that qualifications requiring external tools
+      # stay visible as ignored and fail if explicitly run without their tools.
       - name: Test plan approval, replacement and the visibility of native qualifications
         run: |
           cargo test --release --locked -p kamotsu \
@@ -681,6 +695,10 @@ jobs:
         run: python3 -B scripts/check-services-libraries.py --standalone
       - name: Test native example ownership, observation and refusal controls
         run: cargo test --release --locked -p kamotsu --lib native::harness
+      - name: Check Clang resource discovery through a symlinked Xcode installation
+        run: |
+          cargo test --release --locked -p makoto-cgen --lib \
+            recipe::staging_tests::clang_resource_probe_preserves_the_selected_xcode_symlink -- --exact --ignored
       - name: Check the Apple ARM64 recipe and TLS provider for service examples
         id: apple_frameworks
         run: |
@@ -712,115 +730,10 @@ jobs:
               with open(os.environ["GITHUB_OUTPUT"], "a") as out:
                   print("ready=true", file=out)
           PY
-      - name: Check linked image controls and refutation replay
+      - name: Check linked ARM64 executables and Darwin loader controls
         run: |
-          export KAMOTSU="$PWD/target/release/kamotsu"
-          export MAKOTOC="$PWD/target/release/makotoc"
-          for package in binding_controls compression initial_effects update_effects sha_wrappers padding_effects copy_loop core_controls crc64_machine ccitt_machine utf8_machine inventory image_controls proof_sources \
-                         s1_calls s1_contracts s1_echo_rows s1_goals s1_sites s1_package s1_comparison s1_validator s1_transfer \
-                         s1_host s1_archive s1_scalar cooperative raw_runs image release/encoder release/revision release/call_rank \
-                         release/progress_audit release/fixture_progress release/slot_claims release/text_loans release/qualification release/composition_controls \
-                         encoder_controls frame_obligations frame_trace frame_closed rup_check fault_mutations checked_diagnostics fault_guards fault_blocks release/prepared_adapter release/open_reader \
-                         signed_abi release/sha_ranks release/sha_loans release/guard_writes \
-                         release/guard_windows release/guard_units release/guard_goals release/link_marks \
-                         release/return_replay \
-                         release/guard_inventory release/progress_goals release/crc_rank release/crc_loans \
-                         release/literal_machine release/literal_loans release/frame_paths \
-                         release/span_paths release/writer_trace release/term_projection release/kernel_words \
-                         release/writer_source release/writer_domains release/entry_archive release/prefix_paths \
-                         release/field_paths release/field_trace release/copy_paths release/public_preflight release/public_frame release/frame_effects release/header_receipts \
-                         release/frame_checks release/streaming_crc release/utf8_paths release/utf8_bounds \
-                         checked_calls checked_buffers linked_flow linked_library text_copy length_write text_object \
-                         saniwa/scalar_checks saniwa/span_checks saniwa/span_bridge saniwa/evidence_bundle \
-                         saniwa/concrete_checks saniwa/concrete_receipts \
-                         windows/build_identity windows/qualification windows/projection windows/core_sources windows/entry_sources windows/report_checks \
-                         windows/reader_plans windows/receipt_checks windows/pe_reader reconciliation/simd_trials \
-                         reconciliation/boot_monitor reconciliation/retail_views reconciliation/retail_trace reconciliation/terminal_group \
-                         reconciliation/barrier_group reconciliation/flag_group reconciliation/register_fields reconciliation/register_paths reconciliation/security_trials \
-                         reconciliation/compiler_views reconciliation/scalar_rows reconciliation/scalar_forms \
-                         reconciliation/operand_trials reconciliation/request_sites reconciliation/delta_rows reconciliation/proof_series reconciliation/runtime_reads \
-                         reconciliation/word_checks reconciliation/ordered_sites reconciliation/operand_audit \
-                         reconciliation/operand_inventory reconciliation/joint_projection \
-                         reconciliation/operand_catalog reconciliation/joint_trials \
-                         reconciliation/branch_trials reconciliation/study_reports reconciliation/thumb_trials reconciliation/decoder_edges \
-                         reconciliation/segment_frames reconciliation/seed_chunks \
-                         reconciliation/column_controls reconciliation/count_projection \
-                         reconciliation/recorder_checks reconciliation/recording_manifest \
-                         reconciliation/wrapper_trials reconciliation/kernel_bundle \
-                         reconciliation/sail_library reconciliation/arm_sources reconciliation/sail_generation \
-                         reconciliation/body_programs reconciliation/register_programs \
-                         reconciliation/condition_programs reconciliation/scratch_paths \
-                         reconciliation/scratch_programs reconciliation/scratch_layout \
-                         reconciliation/baseline_checks reconciliation/payment_links reconciliation/adaptive_checks \
-                         reconciliation/isa_checks reconciliation/sail_masks reconciliation/inner_events reconciliation/decoder_flow \
-                         reconciliation/archive_mutations reconciliation/timed_closure \
-                         reconciliation/handler_checks reconciliation/image_fields \
-                         reconciliation/vector_checks reconciliation/vector_trials reconciliation/retail_schedule \
-                         reconciliation/vector_paths reconciliation/sail_packets reconciliation/sail_results \
-                         reconciliation/grouped_reports reconciliation/model_storage reconciliation/hidden_graph \
-                         reconciliation/memory_reports reconciliation/branch_tables reconciliation/operand_checks reconciliation/reader_checks \
-                         reconciliation/compiler_inputs reconciliation/heap_guards reconciliation/heap_monitor \
-                         reconciliation/decoder_controls reconciliation/regenerated_branches reconciliation/branch_readback \
-                         reconciliation/step_controls reconciliation/heap_witnesses reconciliation/seed_checks \
-                         reconciliation/pending_faults \
-                         reconciliation/memory_footprint reconciliation/memory_guards reconciliation/dispatch_planes \
-                         reconciliation/dispatch_tables reconciliation/dispatch_clauses reconciliation/dispatch_trials reconciliation/dispatch_links \
-                         reconciliation/dispatch_formals reconciliation/goal_transitions reconciliation/projection \
-                         reconciliation/caller_checks reconciliation/deferred_checks \
-                         reconciliation/caller_consistency reconciliation/wrapper_depth reconciliation/wrapper_records \
-                         reconciliation/llvm_batch reconciliation/batch_walk reconciliation/batch_adapter \
-                         reconciliation/reservation_words reconciliation/lifetime_words \
-                         reconciliation/acquire_words reconciliation/lifetime_events reconciliation/boundary_words \
-                         reconciliation/boundary_bindings reconciliation/bounded_words reconciliation/projection_inputs reconciliation/refill_words \
-                         reconciliation/measured_code reconciliation/semantics_records \
-                         reconciliation/bridge_calls reconciliation/capture_rows reconciliation/stack_checks reconciliation/seed_words \
-                         reconciliation/trajectory_blocks reconciliation/trajectory_pages \
-                         reconciliation/trajectory_sources reconciliation/trajectory_checks reconciliation/entry_pieces reconciliation/vector_selectors \
-                         reconciliation/vector_elements reconciliation/vector_fixed reconciliation/callback_checks \
-                         kvstore/listing kvstore/read_controls kvstore/history_audit \
-                         kvstore/simulator kvstore/ownership kvstore/store_audit; do
-            sh "formal/native/$package/test.sh"
-          done
-          bash formal/native/release/progress_index/test.sh
-          bash formal/native/s1_counter/test.sh
-          bash formal/native/s1_counter_matrix/test.sh
-          bash formal/native/s1_counter_proof/test.sh
-          bash formal/native/s1_data/test.sh
-          bash formal/native/s1_borrow/test.sh
-          bash formal/native/s1_joint/test.sh
-          bash formal/native/s1_product/test.sh
-          sh formal/native/release/controls/word_tests.sh
-          sh formal/native/release/crc_bindings/memory.sh
-          sh formal/native/release/crc_schedule/entry.sh
-          sh formal/native/release/encoder/prepared.sh
-          sh formal/lean/audit/S1/claims/check.sh
-          sh formal/lean/audit/S1/data_cases/check.sh
-          sh formal/lean/audit/S1/open_cases/check.sh
-          sh formal/lean/audit/S1/loan_cases/check.sh
-          bash formal/lean/audit/NativeProof/direct_receipts/test.sh
-          bash formal/lean/audit/NativeProof/core_decoder/test.sh
-          bash formal/lean/audit/NativeProof/kernel_cases/test.sh
-          bash formal/lean/audit/NativeProof/dag_replay/test.sh
-          bash formal/lean/audit/NativeProof/live_kernel/test.sh
-          bash formal/lean/audit/NativeProof/scalar_sources/test.sh
-          bash formal/lean/audit/NativeProof/execution/test.sh
-          bash formal/lean/audit/NativeProof/historical_candidates/test.sh
-          bash formal/lean/audit/NativeProof/selected_sources/test.sh
-          bash formal/lean/audit/NativeProof/paired_sources/test.sh
-          bash formal/lean/audit/NativeProof/echo_trace/test.sh
-          bash formal/lean/audit/NativeProof/simulated_streams/test.sh
-          bash formal/lean/audit/NativeProof/arena_inputs/test.sh
-          bash formal/lean/audit/NativeProof/table_inputs/test.sh
-          bash formal/lean/audit/NativeProof/object_layout/test.sh
-          bash formal/native/s1_production/test.sh
-          python3 -B formal/native/core_binding.py --controls
-          sh formal/native/reconciliation/path_controls/test.sh
-          sh formal/search/programs/test.sh
-          sh formal/search/compiler_checks/test.sh
-          sh formal/search/goal_checks/test.sh
-          sh formal/search/controls/test.sh
-          command -v timeout >/dev/null || brew install coreutils
-          bash formal/search/runner/test.sh
+          KAMOTSU="$PWD/target/release/kamotsu" MAKOTOC="$PWD/target/release/makotoc" \
+            sh formal/native/image/apple.sh
       - name: Check the Makoto bootstrap compiler and its examples
         run: target/release/kamotsu --package selfhost test
       - name: Rebuild the compiler in Makoto and compare both generations
@@ -872,7 +785,8 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install 1.94.1 --profile minimal --component llvm-tools-preview
       - run: cargo install cargo-llvm-cov --version 0.6.21 --locked
-      - name: Install the native Linux release tools
+      - &native_linux_tools
+        name: Install the native Linux release tools
         run: sudo apt-get update && sudo apt-get install -y clang lld musl-dev libclang-rt-dev
       - name: Run Rust unit tests and export line coverage
         run: cargo codecov --features linux-recipe-tests
@@ -922,6 +836,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+      - *native_linux_tools
       - name: Check proof sources and audit templates
         run: |
           cargo build --locked -p kamotsu --bin kamotsu
@@ -1097,7 +1012,8 @@ jobs:
   s1-core-vc:
     if: github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    # Allow the control packages to build after the Core proofs.
+    timeout-minutes: 300
     env: *proof_environment
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -1120,6 +1036,130 @@ jobs:
         run: bash formal/lean/audit/S1/core_vc.sh --loop --release --jobs 2 --kamotsu target/release/kamotsu
       - name: Replay typed nested loan histories and check the five Core inventories
         run: bash formal/lean/audit/S1/nested_loans.sh --program --release --jobs 2 --kamotsu target/release/kamotsu
+      # Each driver needs a resolved native compiler. The macOS package
+      # job can legitimately finish its recipe check without one.
+      - name: Check linked image controls and refutation replay
+        env:
+          # Two workers reuse their own candidate witnesses for shared
+          # libraries. Each build still checks every witness locally.
+          KAMOTSU_EVIDENCE_CACHE: ${{ runner.temp }}/driver-evidence
+        run: |
+          export KAMOTSU="$PWD/target/release/kamotsu"
+          cargo build --release --locked --offline -p makotoc --bin makotoc
+          export MAKOTOC="$PWD/target/release/makotoc"
+          for package in binding_controls compression initial_effects update_effects sha_wrappers padding_effects copy_loop core_controls crc64_machine ccitt_machine utf8_machine inventory image_controls proof_sources \
+                         s1_calls s1_contracts s1_echo_rows s1_goals s1_sites s1_package s1_comparison s1_validator s1_transfer \
+                         s1_host s1_archive s1_scalar cooperative raw_runs release/encoder release/revision release/call_rank \
+                         release/progress_audit release/fixture_progress release/slot_claims release/text_loans release/qualification release/composition_controls \
+                         encoder_controls frame_obligations frame_trace frame_closed rup_check fault_mutations checked_diagnostics fault_guards fault_blocks release/prepared_adapter release/open_reader \
+                         signed_abi release/sha_ranks release/sha_loans release/guard_writes \
+                         release/guard_windows release/guard_units release/guard_goals release/link_marks \
+                         release/return_replay \
+                         release/guard_inventory release/progress_goals release/crc_rank release/crc_loans \
+                         release/literal_machine release/literal_loans release/frame_paths \
+                         release/span_paths release/writer_trace release/term_projection release/kernel_words \
+                         release/writer_source release/writer_domains release/entry_archive release/prefix_paths \
+                         release/field_paths release/field_trace release/copy_paths release/public_preflight release/public_frame release/frame_effects release/header_receipts \
+                         release/frame_checks release/streaming_crc release/utf8_paths release/utf8_bounds \
+                         checked_calls checked_buffers linked_flow linked_library text_copy length_write text_object \
+                         saniwa/scalar_checks saniwa/span_checks saniwa/span_bridge saniwa/evidence_bundle \
+                         saniwa/concrete_checks saniwa/concrete_receipts \
+                         windows/build_identity windows/qualification windows/projection windows/core_sources windows/entry_sources windows/report_checks \
+                         windows/reader_plans windows/receipt_checks windows/pe_reader reconciliation/simd_trials \
+                         reconciliation/boot_monitor reconciliation/retail_views reconciliation/retail_trace reconciliation/terminal_group \
+                         reconciliation/barrier_group reconciliation/flag_group reconciliation/register_fields reconciliation/register_paths reconciliation/security_trials \
+                         reconciliation/compiler_views reconciliation/scalar_rows reconciliation/scalar_forms \
+                         reconciliation/operand_trials reconciliation/request_sites reconciliation/delta_rows reconciliation/proof_series reconciliation/runtime_reads \
+                         reconciliation/word_checks reconciliation/ordered_sites reconciliation/operand_audit \
+                         reconciliation/operand_inventory reconciliation/joint_projection \
+                         reconciliation/operand_catalog reconciliation/joint_trials \
+                         reconciliation/branch_trials reconciliation/study_reports reconciliation/thumb_trials reconciliation/decoder_edges \
+                         reconciliation/segment_frames reconciliation/seed_chunks \
+                         reconciliation/column_controls reconciliation/count_projection \
+                         reconciliation/recorder_checks reconciliation/recording_manifest \
+                         reconciliation/wrapper_trials reconciliation/kernel_bundle \
+                         reconciliation/sail_library reconciliation/arm_sources reconciliation/sail_generation reconciliation/sail_preflight \
+                         reconciliation/body_programs reconciliation/register_programs \
+                         reconciliation/condition_programs reconciliation/scratch_paths \
+                         reconciliation/scratch_programs reconciliation/scratch_layout \
+                         reconciliation/baseline_checks reconciliation/payment_links reconciliation/adaptive_checks \
+                         reconciliation/isa_checks reconciliation/sail_masks reconciliation/inner_events reconciliation/decoder_flow reconciliation/decoder_exits \
+                         reconciliation/scalar_samples reconciliation/scalar_eval reconciliation/mops_trials reconciliation/mops_observer \
+                         reconciliation/length_selectors reconciliation/reply_tables reconciliation/reply_rows \
+                         reconciliation/archive_mutations reconciliation/timed_closure \
+                         reconciliation/handler_checks reconciliation/image_fields \
+                         reconciliation/vector_checks reconciliation/vector_trials reconciliation/retail_schedule \
+                         reconciliation/vector_paths reconciliation/sail_packets reconciliation/sail_results \
+                         reconciliation/grouped_reports reconciliation/model_storage reconciliation/hidden_graph \
+                         reconciliation/memory_reports reconciliation/branch_tables reconciliation/operand_checks reconciliation/reader_checks \
+                         reconciliation/compiler_inputs reconciliation/heap_guards reconciliation/heap_monitor reconciliation/heap_sources reconciliation/heap_capture reconciliation/heap_callback \
+                         reconciliation/heap_trials reconciliation/heap_links \
+                         reconciliation/decoder_controls reconciliation/regenerated_branches reconciliation/branch_readback \
+                         reconciliation/step_controls reconciliation/heap_witnesses reconciliation/seed_checks \
+                         reconciliation/pending_faults \
+                         reconciliation/memory_footprint reconciliation/memory_guards reconciliation/dispatch_planes \
+                         reconciliation/dispatch_tables reconciliation/dispatch_clauses reconciliation/dispatch_trials reconciliation/dispatch_links \
+                         reconciliation/dispatch_formals reconciliation/goal_transitions reconciliation/projection \
+                         reconciliation/caller_checks reconciliation/deferred_checks \
+                         reconciliation/caller_consistency reconciliation/wrapper_depth reconciliation/wrapper_records \
+                         reconciliation/llvm_batch reconciliation/batch_walk reconciliation/batch_adapter \
+                         reconciliation/reservation_words reconciliation/lifetime_words \
+                         reconciliation/acquire_words reconciliation/lifetime_events reconciliation/boundary_words \
+                         reconciliation/boundary_bindings reconciliation/bounded_words reconciliation/projection_inputs reconciliation/refill_words \
+                         reconciliation/measured_code reconciliation/semantics_records \
+                         reconciliation/bridge_calls reconciliation/capture_rows reconciliation/stack_checks reconciliation/seed_words \
+                         reconciliation/trajectory_blocks reconciliation/trajectory_pages \
+                         reconciliation/trajectory_sources reconciliation/trajectory_checks reconciliation/entry_pieces reconciliation/vector_selectors \
+                         reconciliation/vector_elements reconciliation/vector_fixed reconciliation/callback_checks \
+                         kvstore/listing kvstore/read_controls kvstore/history_audit \
+                         kvstore/simulator kvstore/ownership kvstore/store_audit; do
+            printf '%s\0' "$package"
+          done | xargs -0 -n 1 -P 2 --process-slot-var=CONTROL_SLOT sh -ec '
+            export KAMOTSU_EVIDENCE_CACHE="$KAMOTSU_EVIDENCE_CACHE-$CONTROL_SLOT"
+            echo "Checking formal/native/$1"
+            sh "formal/native/$1/test.sh"
+          ' check-package
+          bash formal/native/release/progress_index/test.sh
+          bash formal/native/s1_counter/test.sh
+          bash formal/native/s1_counter_matrix/test.sh
+          bash formal/native/s1_counter_proof/test.sh
+          bash formal/native/s1_data/test.sh
+          bash formal/native/s1_borrow/test.sh
+          bash formal/native/s1_joint/test.sh
+          bash formal/native/s1_product/test.sh
+          sh formal/native/reconciliation/sail_heap.sh --controls
+          sh formal/native/release/controls/word_tests.sh
+          sh formal/native/release/crc_bindings/memory.sh
+          sh formal/native/release/crc_schedule/entry.sh
+          sh formal/native/release/encoder/prepared.sh
+          sh formal/lean/audit/S1/claims/check.sh
+          sh formal/lean/audit/S1/data_cases/check.sh
+          sh formal/lean/audit/S1/open_cases/check.sh
+          sh formal/lean/audit/S1/loan_cases/check.sh
+          bash formal/lean/audit/NativeProof/direct_receipts/test.sh
+          bash formal/lean/audit/NativeProof/core_decoder/test.sh
+          bash formal/lean/audit/NativeProof/kernel_cases/test.sh
+          bash formal/lean/audit/NativeProof/dag_replay/test.sh
+          bash formal/lean/audit/NativeProof/live_kernel/test.sh
+          bash formal/lean/audit/NativeProof/scalar_sources/test.sh
+          bash formal/lean/audit/NativeProof/execution/test.sh
+          bash formal/lean/audit/NativeProof/historical_candidates/test.sh
+          bash formal/lean/audit/NativeProof/selected_sources/test.sh
+          bash formal/lean/audit/NativeProof/paired_sources/test.sh
+          bash formal/lean/audit/NativeProof/echo_trace/test.sh
+          bash formal/lean/audit/NativeProof/simulated_streams/test.sh
+          bash formal/lean/audit/NativeProof/arena_inputs/test.sh
+          bash formal/lean/audit/NativeProof/table_inputs/test.sh
+          bash formal/lean/audit/NativeProof/object_layout/test.sh
+          bash formal/native/s1_production/test.sh
+          python3 -B formal/native/core_binding.py --controls
+          sh formal/native/reconciliation/path_controls/test.sh
+          sh formal/search/programs/test.sh
+          sh formal/search/compiler_checks/test.sh
+          sh formal/search/goal_checks/test.sh
+          sh formal/search/controls/test.sh
+          command -v timeout >/dev/null
+          bash formal/search/runner/test.sh
 
   s1-direct-receipts:
     if: github.event_name != 'workflow_dispatch'
@@ -1206,7 +1246,7 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install 1.94.1 --profile minimal
-      - run: sudo apt-get update && sudo apt-get install -y clang lld musl-dev libclang-rt-dev python3-cryptography libssl-dev curl
+      - run: sudo apt-get update && sudo apt-get install -y clang lld musl-dev libclang-rt-dev python3-cryptography libssl-dev curl jq
       - name: Check release, independent verification, allocation faults and all 16 scheduler seeds
         if: matrix.suite == 'acceptance'
         # The static musl recipe cannot link the package sanitizer builds.
@@ -1217,6 +1257,8 @@ jobs:
       - name: Check service contracts, refusal cases, environment and loopback
         if: matrix.suite == 'acceptance'
         run: |
+          # The graph benchmarks in services_std invoke makotoc alongside kamotsu.
+          cargo build --release --locked -p makotoc
           cargo test --release --locked -p kamotsu \
             --test services_std --test services_core --test services_soundness \
             --test services_reserve --test services_env --test services_tcp \
@@ -1651,6 +1693,7 @@ jobs:
           python-version: '3.13'
       - *pinned_lean
       - *review_dependencies
+      - *native_linux_tools
       - name: Build a fresh Core interpreter
         run: |
           rustup toolchain install 1.94.1 --profile minimal
@@ -1740,12 +1783,12 @@ jobs:
         with:
           name: windows-proofs-${{ matrix.arch }}-${{ github.run_attempt }}-${{ needs.windows-attest.result == 'success' && 'attested' || 'unsigned' }}
           path: target/windows-proofs
-      - name: Build the Makoto diagnostic schedule reader
-        if: matrix.audit == 'diagnostics'
+      - name: Build the Makoto schedule readers
         run: &windows_checker_build |
+          sudo apt-get update && sudo apt-get install -y clang lld musl-dev libclang-rt-dev
           rustup toolchain install 1.94.1 --profile minimal
-          cargo +1.94.1 build --locked -p kamotsu -p makotoc
-          echo "KAMOTSU=$PWD/target/debug/kamotsu" >> "$GITHUB_ENV"
+          cargo +1.94.1 build --release --locked -p kamotsu -p makotoc
+          echo "KAMOTSU=$PWD/target/release/kamotsu" >> "$GITHUB_ENV"
       - name: Prove all modeled write responses through ExitProcess
         env:
           ARCH: ${{ matrix.arch }}
@@ -1769,7 +1812,7 @@ jobs:
     needs: [windows-schedules, windows-services]
     if: "!cancelled() && needs.windows-schedules.result == 'success' && needs.windows-services.result == 'success'"
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 60
     permissions:
       contents: read
       actions: read

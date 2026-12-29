@@ -811,7 +811,7 @@ a signed Arm packet. Only the packet commands check its source bindings.
 ```sh
 r=formal/native/reconciliation
 for package in vector_tables vector_projection effect_programs effect_index \
-               operand_inventory operand_catalog scalar_forms operand_trials request_sites inner_events decoder_flow ordered_sites decoder_join enable_matrix mask_requests expand_requests count_chain count_trials predicate_trials conversion_trials packets; do
+               operand_inventory operand_catalog scalar_forms operand_trials request_sites inner_events decoder_flow decoder_exits ordered_sites decoder_join enable_matrix mask_requests expand_requests count_chain count_trials predicate_trials conversion_trials packets; do
   sh "$r/$package/test.sh"
 done
 leanbin=$(cd formal/lean && dirname "$(elan which lean)")

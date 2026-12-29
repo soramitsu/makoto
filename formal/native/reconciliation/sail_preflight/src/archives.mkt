@@ -1,0 +1,105 @@
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::bytes::copy;
+use std::json::field;
+use std::json_members::add;
+use std::json_members::object;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::sha256::hex;
+use std::ustar::entry;
+use std::ustar::finished;
+
+fn pin(earlier: bool) -> [u8;64] {
+    if earlier { return b"11463fe0bb4a494dab408598d37e7a065ffab348753e3134e964edb56da896a2"; }
+    b"5458e69ac0a5d9f52738d1946509c501897f5487accb9610b1f20c30305d23e0"
+}
+
+pub fn authenticate(data: &[u8], earlier: bool) -> bool {
+    if (earlier && data.len() != 26750821) || (!earlier && data.len() != 26690589) { return false; }
+    let expected = pin(earlier);
+    let actual = hex(&data);
+    equal(&expected,&actual)
+}
+
+fn translation() -> [u8;38] { b"concurrency_interface/translation.sail" }
+
+fn required(doc: &[u8], key: &[u8]) -> Option<bool> uses alloc {
+    let rows = array_offsets(&doc,field(&doc,0,b"direct_includes"))?;
+    if rows.len() != 15 { return None; }
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = string(&doc,rows[i])?;
+        if equal(&name,&key) { return Some(true); }
+    }
+    Some(false)
+}
+
+fn library(data: &[u8], prefix: &[u8], prior: &[u8], fresh: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let mut at = 0usize;
+    let extra = translation();
+    while at < data.len()
+        decreases data.len()-at
+    {
+        if finished(&data,at) { return object(&out); }
+        let row = entry(&data,at)?;
+        at = row.next;
+        if !starts_with(&row.name,&prefix) || row.name.len() <= prefix.len() { continue; }
+        let key = copy(&row.name[prefix.len()..row.name.len()])?;
+        if !required(&prior,&key)? && !required(&fresh,&key)? { continue; }
+        if row.directory || row.start == row.end || row.end-row.start >= 2097152 { return None; }
+        if equal(&key,&extra) {
+            let body = copy(&data[row.start..row.end])?;
+            if find(&body,b"outcome sail_translation_start :",0) == body.len() ||
+               find(&body,b"outcome sail_translation_end :",0) == body.len() { return None; }
+        }
+        let digest = hex(&data[row.start..row.end]);
+        add(&mut out,&key,&digest,true)?;
+    }
+    None
+}
+
+fn coverage(includes: &[u8], files: &[u8], missing: bool) -> Option<()> uses alloc {
+    let rows = array_offsets(&includes,field(&includes,0,b"direct_includes"))?;
+    let extra = translation();
+    let mut absent = false;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let key = string(&includes,rows[i])?;
+        if field(&files,0,&key) != files.len() { continue; }
+        if !missing || absent || !equal(&key,&extra) { return None; }
+        absent = true;
+    }
+    if absent != missing { return None; }
+    Some(())
+}
+
+pub fn audit(data: &[u8], earlier: bool, prior: &[u8], fresh: &[u8]) -> Option<Vec<u8>> {
+    let digest = hex(&data);
+    let files = if earlier {
+        if !equal(&digest,b"cdb5ced10741cb427d70ebe7d1062977973c8077ae9ceeb2a7d3d97d43a00d64") { return None; }
+        library(&data,b"sail-0.17.1/lib/",&prior,&fresh)?
+    } else {
+        if !equal(&digest,b"7ae56b950c903d9e50c9ec63f645c29147475e27bdbe75a283872d0819188174") { return None; }
+        library(&data,b"sail-0.19/lib/",&prior,&fresh)?
+    };
+    coverage(&prior,&files,false)?;
+    coverage(&fresh,&files,earlier)?;
+    let mut report: Vec<u8> = vec_new();
+    let compressed = pin(earlier);
+    add(&mut report,b"archive_sha256",&compressed,true)?;
+    add(&mut report,b"required_files_present",&files,false)?;
+    if earlier {
+        add(&mut report,b"commit",b"8217b279ef55b3c32e792b9683a75f2ce0cfad29",true)?;
+        add(&mut report,b"missing_direct_includes",b"{\"new\":[\"concurrency_interface/translation.sail\"],\"old\":[]}",false)?;
+    } else {
+        // Test omission and a false release label against the measured library.
+        let reduced = std::json_members::omit_fields(&files,0,b"[\"concurrency_interface/translation.sail\"]")?;
+        if coverage(&fresh,&reduced,false) == Some(()) || coverage(&fresh,&files,true) == Some(()) { return None; }
+        add(&mut report,b"commit",b"7ac8131a08d46be253625755d5a985be6920e876",true)?;
+        add(&mut report,b"missing_direct_includes",b"{\"new\":[],\"old\":[]}",false)?;
+    }
+    object(&report)
+}

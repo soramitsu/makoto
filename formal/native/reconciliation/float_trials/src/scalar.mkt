@@ -1,0 +1,29 @@
+use std::binary_conversion::to_integer;
+use std::binary_conversion::to_integer_wrapping;
+
+pub fn integer(bits: u64, width: u32, target: u32, unsigned: bool, mode: u8, fpcr: u64, js: bool)
+    -> Option<Integer> {
+    if (target != 32 && target != 64) || mode > 4 { return None; }
+    if js && (width != 64 || target != 32 || unsigned || mode != 3) { return None; }
+    let smallest = match width {
+        16 => 0x400u64, 32 => 0x800000, 64 => 0x10000000000000,
+        _ => { return None; },
+    };
+    if width == 0 || width > 64 { return None; }
+    let sign = 1u64 <<% (width-1);
+    let magnitude = bits & (sign -% 1);
+    let negative = (bits & sign) != 0;
+    let flush = if width == 16 { 0x80000u64 } else { 0x1000000u64 };
+    if magnitude < smallest && (fpcr & flush) != 0 {
+        let flags = if magnitude != 0 && width != 16 { 128u64 } else { 0u64 };
+        let z = if !negative && magnitude == 0 { 4u64 } else { 0u64 };
+        return Some(Integer { bits:0,status:flags,nzcv:z });
+    }
+    let value = if js { to_integer_wrapping(bits,width,target,unsigned,mode)? }
+                 else { to_integer(bits,width,target,unsigned,mode)? };
+    let flags = if value.invalid { 1u64 } else if value.inexact { 16u64 } else { 0u64 };
+    // The JS form clears Z for a negative zero even if the integer is exact.
+    let exact = flags == 0 && !(negative && value.bits == 0);
+    let z = if js && exact { 4u64 } else { 0u64 };
+    Some(Integer { bits:value.bits,status:flags,nzcv:z })
+}

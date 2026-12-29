@@ -12,11 +12,17 @@ that disables JSCVT.
 
 ## Reproduce
 
+Use Kamotsu built from this checkout. The [MOPS trial
+generator](mops_trials/README.md) encodes MOVZ and MOVK initializers
+for the boundary tests and the complete binary16 sweep. The separate
+[integer reference](integrated_float_reference.py) computes the expected
+floating-point conversions.
+
 From the repository root, the archive replay needs the earlier Sail and
 dispatch packets and the integrated trial evidence. It regenerates the
 instructions, exact integer predictions, trace digests and Lean source.
 It checks the audited dependency logs and every archived byte against
-the report. It does not start native programs or run Lean.
+the report. It runs the Makoto readers without the two Arm links or Lean.
 
 The [source manifest](simd_trials/oracles.json) checks the current
 oracle sources separately from the recorded producer identity.

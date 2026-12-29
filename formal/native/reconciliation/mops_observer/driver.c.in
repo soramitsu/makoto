@@ -1,0 +1,76 @@
+#include "sail.h"
+#include "rts.h"
+#include <stdio.h>
+#include <stdlib.h>
+@ABI@@DECLARATIONS@
+static unsigned step;
+static FILE *events;
+static void emit(unsigned kind, uint64_t a, uint64_t v) {
+    uint64_t row[] = {step, kind, a, v};
+    if (step && (!events || fwrite(row,sizeof row,1,events)!=1)) exit(11);
+}
+void observe_byte(uint64_t a, uint64_t v, bool wr) {
+    emit(wr, a, v);
+}
+void observe_tag(uint64_t a, bool v, bool wr) {
+    emit(2+wr, a, v);
+}
+
+static uint64_t pa(unsigned offset) {
+    return offset < 256 ? 0x1fc0 + offset : (1ULL << 56) - 288 + offset;
+}
+static void snapshot(void) {
+    struct zProcState p = zPSTATE;
+    if (have_exception || !mpz_fits_ulong_p(zSEE)) exit(12);
+    uint64_t row[] = {
+        z_PC, z__ThisInstr, mpz_get_ui(zSEE), p.zN*8 + p.zZ*4 + p.zC*2 + p.zV,
+        p.zEL, p.zSP, p.znRW, zESR_EL3.zbits, zFAR_EL3, zELR_EL3,
+        zSPSR_EL3.zbits, have_exception,
+        @REGS@
+    };
+    uint8_t values[288+18];
+    for (unsigned j=0;j<288;++j) values[j] = read_mem(pa(j));
+    for (unsigned j=0;j<18;++j) values[288+j] = read_tag_bool(pa(j*16));
+    if (fwrite(row,sizeof row,1,stdout)!=1 || fwrite(values,sizeof values,1,stdout)!=1)
+        exit(13);
+}
+int main(int argc, char **argv) {
+    if (argc == 2) {
+        events = fopen(argv[1],"wbx");
+        if (!events) return 14;
+    } else if (argc != 1) return 15;
+    uint32_t option, count, code[20];
+    uint8_t seed[288+18];
+    if (fread(&option,4,1,stdin)!=1 || fread(&count,4,1,stdin)!=1 ||
+        option < 1 || option > 2 || !count || count > 20 ||
+        fread(code,4,count,stdin)!=count || fread(seed,sizeof seed,1,stdin)!=1 ||
+        fgetc(stdin)!=EOF || ferror(stdin)) return 16;
+    model_init();
+    if (option == 2) {
+        sail_int arg;
+        mpz_init_set_ui(arg,2);
+        z__SetConfig("cpu.cpy_mops_option",arg);
+        z__SetConfig("cpu.cpyf_mops_option",arg);
+        z__SetConfig("cpu.set_mops_option",arg);
+        z__SetConfig("cpu.setg_mops_option",arg);
+        mpz_clear(arg);
+    }
+    z__InitSystem(UNIT);
+    if (!zHaveFeatMOPS(UNIT) || !zHaveMTEExt(UNIT) ||
+        zCPYOptionA(UNIT)!=(option==1) || zCPYFOptionA(UNIT)!=(option==1) ||
+        zSETOptionA(UNIT)!=(option==1) || zSETGOptionA(UNIT)!=(option==1)) return 17;
+    for (unsigned j=0;j<count;++j)
+        for (unsigned b=0;b<4;++b) write_mem(4*j+b,(code[j]>>(8*b))&255);
+    for (unsigned j=0;j<288;++j) write_mem(pa(j),seed[j]);
+    for (unsigned j=0;j<18;++j) write_tag_bool(pa(j*16),seed[288+j]);
+    snapshot();
+    for (unsigned j=0;j<count;++j) {
+        step=j+1;
+        zstep_model(UNIT);
+        step=0;
+        snapshot();
+    }
+    model_fini();
+    if ((events && fclose(events)) || fflush(stdout)) return 18;
+    return 0;
+}

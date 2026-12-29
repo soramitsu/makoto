@@ -180,7 +180,7 @@ check_operands helpers execution_helpers "${native[@]}"
 check_operands trials operand_proofs --run-trials "${native[@]}"
 check_operands condition execution_condition --writes "$work/writes" "${native[@]}"
 check_operands carry execution_carry --writes "$work/writes" "${native[@]}"
-check_operands replies execution_replies --writes "$work/writes"
+check_operands replies operand_proofs --run-replies --writes "$work/writes"
 check_operands arithmetic operand_proofs --run-arithmetic \
   --writes "$work/writes" --replies "$work/replies"
 families=(--scalar "$work/scalar" --writes "$work/writes")

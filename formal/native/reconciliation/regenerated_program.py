@@ -3,10 +3,10 @@ import re
 
 if __package__:
     from . import branch_project as bp
-    from .sail_preflight import check
+    from .path_evidence import check
 else:
     import branch_project as bp
-    from sail_preflight import check
+    from path_evidence import check
 
 CALLS = {
     "UsingAArch32": "a32", "HaveBRBExt": "brbe", "HaveStatisticalProfiling": "spe",

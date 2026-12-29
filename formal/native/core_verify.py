@@ -12,6 +12,9 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+if __name__ == "__main__" and sys.flags.isolated:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
 from core_arm import run as machine
 from core_expr import Terms, Unsupported
 from core_memory import OptionalReturn, RecordObservable, Slice, StructReturn
@@ -367,7 +370,34 @@ def rejection_controls():
             refusal(lambda: replay(problem, proof), "rup", label)
 
 
+def observe_pair(mode, core_file, image_file, changed_file, fid):
+    """Expose the two independent symbolic executions for the native witness readers."""
+    from release.header_writer import primitive_terms
+    from release.link_slot_memory import scalar_trace
+
+    core = json.loads(Path(core_file).read_bytes())
+    image, changed = Image(image_file), Image(changed_file)
+    pc, original = image.core_entries(core)[fid]
+    pair = []
+    for body in (original, changed._function_bytes(pc)):
+        if mode == "frame":
+            pair.append(primitive_terms(image, core, core["fns"][fid], pc, body))
+        elif mode == "progress":
+            pair.append(scalar_trace(image, core, fid, pc, body))
+        elif mode == "scalar":
+            terms, claim, _ = equivalence(core, fid, body, pc, image)
+            pair.append(dict(binders=terms.binders(), claim=claim.name, vars=list(terms.vars.items()),
+                             memory=terms.memory, extra=sorted(terms.extra_memories),
+                             lines=[[term.name, expr] for term, expr in terms.lines]))
+        else:
+            raise ValueError("unknown symbolic observation")
+    json.dump(pair, sys.stdout, separators=(",", ":"))
+
+
 def main():
+    if sys.argv[1:2] == ["--observe-code"]:
+        _, _, mode, core, image, changed, fid = sys.argv
+        return observe_pair(mode, core, image, changed, int(fid))
     if sys.argv[1:2] == ["--mutations"]:
         return rejection_controls()
     if sys.argv[1:2] == ["--signed-abi"]:

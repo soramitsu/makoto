@@ -6,13 +6,13 @@ import dispatch_c
 import dispatch_audit as audit
 import effect_mops
 import integrated_memory_extract as extract
-import integrated_memory_trials as trials
 import integrated_memory_resume as resume
 import execution_dimensions as dims
 from execution_dimensions import abi, check, read
-from operand_proofs import digest
+from operand_proofs import digest, run_checker, serialized
 
 
+KIND = ("cpy","cpyf","set","setg")
 REGS = (31<<16)|(31<<5)|31
 
 
@@ -140,7 +140,7 @@ def checked(a,model):
     for row in rows:
         if "mcpymset" not in row.target:
             continue
-        k = trials.KIND.index(row.target.split("_")[-1])
+        k = KIND.index(row.target.split("_")[-1])
         o = row.need[-1][-1]>>2
         fields = [(0,5),(5,5),(12,4),(16,5)]+([(22,2)] if k<2 else [])+[(30,2)]
         check(row.fields==fields,"register slicing")
@@ -155,15 +155,13 @@ def checked(a,model):
     check(len(selectors)==len(tags)==40 and set(tags)==
           {(k,o) for k in range(4) for o in range(16 if k<2 else 4)},"missing selector")
     words = []
-    for k,o,tag in selectors:
-        for stage in range(3):
-            for width in range(4):
-                word = trials.opcode(k,o,stage,0,0,0)|(width<<30)
-                path = binding(word,routes,rows,tags,k,o,stage,width)
-                words.append((k,o,stage,width,word,path))
+    opcodes = run_checker("reconciliation/mops_trials", ["opcodes"], [serialized(selectors)])
+    for k,o,stage,width,word in json.loads(opcodes):
+        path = binding(word,routes,rows,tags,k,o,stage,width)
+        words.append((k,o,stage,width,word,path))
     check(len({r[4] for r in words})==480,"opcode collision")
     effects,gates = [],[]
-    for kind,target in zip(trials.KIND,effect_mops.TARGETS,strict=True):
+    for kind,target in zip(KIND,effect_mops.TARGETS,strict=True):
         src = function(sail["src/instrs64.sail"],target)
         body = model[spans[target]].decode()
         row = extract.extract(kind,body)

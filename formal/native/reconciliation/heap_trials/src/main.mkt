@@ -1,0 +1,236 @@
+// The host runs the compiled probe and the independent decoder. This
+// program stages the bounded input, applies edits, and packs observations.
+use std::byte_fields::column;
+use std::byte_fields::line;
+use std::byte_fields::trim_ascii;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::words64_le;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::bytes::repeat;
+use std::decimal::digits;
+use std::decimal::canonical_u64;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::file_snapshot::read;
+use std::fs::write_new;
+use std::little_endian::store64;
+use std::json_members::add;
+use std::json_members::ordered_object;
+
+fn fail(reason: &[u8]) -> Option<Vec<u8>> uses io
+    ensures result == None
+{
+    eprint_bytes(&reason);
+    eprint_bytes(b"\n");
+    None
+}
+
+fn path(dir: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match std::path::join(&dir,&name) { Ok(p) => Some(p), Err(_) => None, }
+}
+
+fn load(dir: &[u8], name: &[u8], limit: usize) -> Option<Vec<u8>> uses alloc,fs {
+    let file = path(&dir,&name)?;
+    match read(&file,limit) { Ok(data) => Some(data), Err(_) => None, }
+}
+
+fn save(dir: &[u8], name: &[u8], data: &[u8]) -> Option<()> uses alloc,fs {
+    let file = path(&dir,&name)?;
+    match write_new(&file,&data) { Ok(_) => Some(()), Err(_) => None, }
+}
+
+fn word(text: &[u8], index: usize) -> Option<u64> {
+    let c = column(&text,index,32)?;
+    canonical_u64(&text[c.start..c.end])
+}
+
+fn sample(text: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let value = match std::decimal::parse_u64(&text) {
+        Some(n) => n, None => { return fail(b"bad heap sample request or counters"); },
+    };
+    let mut bytes = [0u8;8];
+    let ok = store64(&mut bytes,0,value);
+    if !ok { return None; }
+    copy(&bytes)
+}
+
+fn stage(dir: &[u8], dest: &[u8], text: &[u8]) -> Option<Vec<u8>> uses alloc,io,fs {
+    let data = match load(&dir,b"heap.bin",4718640) {
+        Some(bytes) => bytes, None => { return fail(b"invalid heap snapshots"); },
+    };
+    let counts = match load(&dir,b"heap-counts.bin",96) {
+        Some(bytes) => bytes, None => { return fail(b"invalid heap counters"); },
+    };
+    let samples = sample(&text)?;
+    save(&dest,b"data",&data)?;
+    save(&dest,b"counts",&counts)?;
+    save(&dest,b"sample",&samples)?;
+    copy(b"ok\n")
+}
+
+// Each line of the independent plan selects one original buffer, a
+// length and up to two little-endian word substitutions. Never chain
+// mutations. Values can cover the entire unsigned 64-bit range.
+fn edit(original: &[u8], row: &[u8], bound: usize) -> Option<Vec<u8>> uses alloc {
+    let n = word(&row,1)?;
+    if n > bound as u64 { return None; }
+    let mut data = repeat(0,n as usize)?;
+    for i in 0usize..data.len() {
+        if i >= original.len() { break; }
+        if i >= data.len() { return None; }
+        data[i] = original[i];
+    }
+    for k in 0usize..2 {
+        let j = 2+2*k;
+        match column(&row,j,32) {
+            None => { break; },
+            Some(_) => {
+                let p = word(&row,j)?;
+                let value = word(&row,j+1)?;
+                if p > data.len() as u64 { return None; }
+                let stored = store64(&mut data,p as usize,value);
+                if !stored { return None; }
+            },
+        }
+    }
+    match column(&row,6,32) { Some(_) => None, None => Some(data), }
+}
+
+fn edits(dir: &[u8], plan: &[u8]) -> Option<Vec<u8>> uses fs,alloc,io {
+    let data = load(&dir,b"data",4718640)?;
+    let counts = load(&dir,b"counts",96)?;
+    let mut names = writer();
+    let mut p = 0usize;
+    let mut i = 0u64;
+    while p < plan.len()
+        decreases plan.len()-p
+    {
+        let row = line(&plan,p)?;
+        if row.next <= p || row.end <= row.start || row.end > plan.len() || i >= 44 {
+            return fail(b"invalid heap edit");
+        }
+        let key = column(&plan[row.start..row.end],0,32)?;
+        let label = digits(i)?;
+        if key.end > row.end-row.start || key.start != 0 { return None; }
+        let limit = row.start+key.end;
+        if equal(&plan[row.start..limit],b"data") {
+            let altered = edit(&data,&plan[row.start..row.end],4718641)?;
+            save(&dir,&label,&altered)?;
+            put(&mut names,&label);
+            put(&mut names,b" counts\n");
+        } else if equal(&plan[row.start..limit],b"counts") {
+            let altered = edit(&counts,&plan[row.start..row.end],96)?;
+            save(&dir,&label,&altered)?;
+            put(&mut names,b"data ");
+            put(&mut names,&label);
+            put(&mut names,b"\n");
+        } else { return fail(b"invalid heap edit"); }
+        i += 1;
+        p = row.next;
+    }
+    if i != 32 && i != 44 { return fail(b"invalid heap edit"); }
+    finish(names)
+}
+
+fn probe(text: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut bytes = writer();
+    for i in 0usize..12 {
+        let fields = [word(&text,i)?];
+        words64_le(&mut bytes,&fields);
+    }
+    finish(bytes)
+}
+
+// Preserve the exact stderr of each linked run. For the rewriter probes
+// a rejected operation supplies its diagnostic without trailing whitespace.
+fn collect(root: &[u8], live: bool) -> Option<Vec<u8>> uses fs,alloc {
+    let keys = b"0123456789abcde";
+    let mut out = writer();
+    for i in 0usize..15 {
+        if !live && i >= 10 { break; }
+        let dir = path(&root,&keys[i..i+1])?;
+        let code = load(&dir,b"status",3)?;
+        let rc = canonical_u64(&code)?;
+        let err = load(&dir,b"err",65536)?;
+        if live {
+            let file = path(&dir,b"heap-counts.bin")?;
+            let mut present = 1u64;
+            let data = match read(&file,96) {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    if e != -2 { return None; }
+                    present = 0;
+                    vec_new()
+                },
+            };
+            let words = [keys[i] as u64,rc,present,data.len() as u64,err.len() as u64];
+            words64_le(&mut out,&words);
+            put(&mut out,&data);
+            put(&mut out,&err);
+        } else if rc == 0 {
+            let data = load(&dir,b"out",65536)?;
+            let words = [1u64,data.len() as u64];
+            words64_le(&mut out,&words);
+            put(&mut out,&data);
+        } else if rc == 1 {
+            let span = trim_ascii(&err);
+            if span.start > span.end || span.end > err.len() { return None; }
+            let words = [0u64,(span.end-span.start) as u64];
+            words64_le(&mut out,&words);
+            put(&mut out,&err[span.start..span.end]);
+        } else { return None; }
+    }
+    finish(out)
+}
+
+fn report(dir: &[u8], mode: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let mut members: Vec<u8> = vec_new();
+    let both = equal(&mode,b"both");
+    if both || equal(&mode,b"build") {
+        let data = load(&dir,b"live",65536)?;
+        add(&mut members,b"live",&data,false)?;
+    }
+    if both || equal(&mode,b"run") {
+        let data = load(&dir,b"wire",65536)?;
+        add(&mut members,b"wire",&data,false)?;
+    }
+    if both {
+        let data = load(&dir,b"image",65536)?;
+        add(&mut members,b"image",&data,false)?;
+    }
+    if members.len() == 0 { return None; }
+    let doc = ordered_object(&members)?;
+    let pretty = std::json_text::indented(&doc,2)?;
+    concat(&pretty,b"\n")
+}
+
+fn run() -> Option<Vec<u8>> uses fs,io,env,alloc {
+    let mode = path_argument(1)?;
+    let arg = path_argument(2)?;
+    if equal(&mode,b"sample") { return sample(&arg); }
+    if equal(&mode,b"probe") { return probe(&arg); }
+    if equal(&mode,b"source") { return collect(&arg,false); }
+    if equal(&mode,b"live") { return collect(&arg,true); }
+    if equal(&mode,b"stage") {
+        let dest = path_argument(3)?;
+        let text = path_argument(4)?;
+        return stage(&arg,&dest,&text);
+    }
+    if equal(&mode,b"edits") {
+        let plan = read_argument(3,16384)?;
+        return edits(&arg,&plan);
+    }
+    if equal(&mode,b"report") {
+        let parts = path_argument(3)?;
+        return report(&arg,&parts);
+    }
+    None
+}
+
+fn main() -> u8 uses fs,io,env,alloc {
+    match run() { Some(data) => { print_bytes(&data); 0 }, None => 1, }
+}

@@ -12,7 +12,7 @@ import dispatch_c
 import execution_dimensions as dims
 import integrated_build as build
 import integrated_constraints as constraints
-import integrated_memory_driver as driver
+import integrated_memory
 import integrated_policy as policy
 import operand_proofs as proof
 
@@ -41,36 +41,10 @@ open NiuePay.SemanticsChoices NiuePay.IntegratedPolicy
 set_option maxRecDepth 65536
 set_option maxHeartbeats 16000000"""
 
-MAIN = br"""
-static void snapshot(void) {
-    struct zProcState p = zPSTATE;
-    if (have_exception || !mpz_fits_ulong_p(zSEE)) exit(12);
-    uint64_t row[] = {
-        z_PC, z__ThisInstr, mpz_get_ui(zSEE), p.zEL, p.zSP, p.znRW,
-        zESR_EL3.zbits, zELR_EL3, zSPSR_EL3.zbits, zFAR_EL3, REGS
-    };
-    for (unsigned i=0;i<sizeof row/sizeof *row;++i)
-        if (printf("%llu%c",(unsigned long long)row[i],i+1==sizeof row/sizeof *row?'\n':' ')<0) exit(13);
-}
-int main(int argc,char **argv) {
-    if (argc!=2) return 10;
-    uint32_t word=strtoul(argv[1],NULL,16);
-    model_init();
-    if (z__InitSystem(UNIT)!=UNIT || have_exception) return 11;
-    for (unsigned b=0;b<4;b++) write_mem(b,(word>>(8*b))&255);
-    snapshot();
-    if (zstep_model(UNIT)!=UNIT) return 14;
-    snapshot();
-    model_fini();
-    return fflush(stdout)!=0;
-}
-"""
 
 def harness(model):
-    base = driver.source(model)
-    check(base.count(b"static unsigned step;")==1,"ambiguous ABI")
-    registers = b", ".join(f"zR{r}".encode() for r in range(31))
-    return base.split(b"static unsigned step;")[0]+MAIN.replace(b"REGS",registers)
+    return integrated_memory.source(model,"choices.c.in")
+
 
 def samples():
     # The control loads a pair of 64-bit values at address zero.

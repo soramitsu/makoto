@@ -3,12 +3,11 @@ import json
 import re
 
 if __package__:
-    from . import sail_preflight as pin, regenerated_tokens as census
+    from . import regenerated_tokens as census
 else:
-    import sail_preflight as pin
     import regenerated_tokens as census
 
-check = pin.check
+check = census.check
 COMMON = "3abd5b1214933b7011623df54bea79f0f04441df384e4d909cd1b81fe0a671f8"
 TRANSLATION = "39bb6ac26b99466406dfb26186fcd53d389aebb7fe72b3f702ef6e003e7ff658"
 LEX = re.compile(r"\s+|[$']?[a-zA-Z_]\w*|->|[=(){};,:]", re.ASCII)
@@ -44,11 +43,11 @@ def names(ts):
 
 def project(lib, root, model):
     root = root/"src" if root.name != "src" else root
-    manifest, _, _ = pin.arm(root, "new")
-    interface = pin.read(root/"interface.sail", 1 << 20, dict(manifest["inputs"])["src/interface.sail"])
+    manifest = census.arm_info(root, "new")
+    interface = census.read(root/"interface.sail", 1 << 20, dict(manifest["inputs"])["src/interface.sail"])
     library = lib/"concurrency_interface"
-    common = pin.read(library/"common.sail", 1 << 20, COMMON).decode()
-    outcomes = pin.read(library/"translation.sail", 1 << 20, TRANSLATION).decode()
+    common = census.read(library/"common.sail", 1 << 20, COMMON).decode()
+    outcomes = census.read(library/"translation.sail", 1 << 20, TRANSLATION).decode()
     rows = {"targets":one(common, r"^\$target_set emulator .+?$")}
     spans = census.index(model)
     for direction in ("start","end"):

@@ -1,0 +1,51 @@
+// Independent Memory Operations (MOPS) trial generator. The order of
+// selectors determines trial order, but retry tags depend on the option
+// fields of the first matching copy decoder.
+use std::arm64_encoding::move_immediate;
+
+pub fn opcode(kind: u32, option: u32, stage: u32, regs: &[u32;4], width: u32) -> Option<u32> {
+    if kind > 3 || option > 15 || (kind >= 2 && option > 3) || stage > 2 || width > 3 { return None; }
+    if regs[0] > 31 || regs[1] > 31 || regs[2] > 31 { return None; }
+    let base = [0x1d000400u32,0x19000400,0x19c00400,0x1dc00400];
+    let pos = if kind < 2 { 22u32 } else { 14u32 };
+    if kind as usize >= 4 { return None; }
+    Some(base[kind as usize] | (option <<% 12) | (stage <<% pos) |
+         (regs[2] <<% 16) | (regs[1] <<% 5) | regs[0] | (width <<% 30))
+}
+
+fn append(code: &mut Vec<u32>, word: u32) -> Option<()> uses alloc {
+    if code.len() >= 20 { return None; }
+    let ready = vec_try_reserve(&mut code,1);
+    if !ready { return None; }
+    vec_push(&mut code,word);
+    Some(())
+}
+
+fn load(code: &mut Vec<u32>, reg: u32, value: u64) -> Option<()> uses alloc {
+    let words = move_immediate(reg,value)?;
+    for i in 0usize..words.len() {
+        if i >= words.len() { return None; }
+        append(&mut code,words[i])?;
+    }
+    Some(())
+}
+
+pub fn program(t: &Trial) -> Option<Vec<u32>> {
+    let mut code: Vec<u32> = vec_new();
+    if t.label < 14 {
+        if t.regs[3] >= 31 || t.flags > 15 { return None; }
+        load(&mut code,t.regs[0],t.dst)?;
+        load(&mut code,t.regs[1],t.count)?;
+        if t.regs[2] != 31 { load(&mut code,t.regs[2],t.src)?; }
+        load(&mut code,t.regs[3],t.flags <<% 28)?;
+        append(&mut code,0xd51b4200 | t.regs[3])?;
+    }
+    if t.len == 0 || t.len > 3 { return None; }
+    for i in 0usize..t.len {
+        if i >= 3 { return None; }
+        let op = opcode(t.kind,t.option,t.stages[i],&t.regs,t.width)?;
+        append(&mut code,op)?;
+    }
+    if code.len() < t.len || code.len() > 20 { return None; }
+    Some(code)
+}

@@ -715,8 +715,9 @@ a program from the supplied directory.
   --jobs 5 --output "$work/rechecked"
 cmp "$work/steps/retail/checked.json" "$work/rechecked/retail/checked.json"
 sh "$d/heap_monitor/test.sh"
-"$py" -OB "$d/sail_heap.py" --controls
-"$py" -OB "$d/sail_heap.py" --controls --build "$work/steps/model" --run "$work/steps/run"
+sh "$d/heap_sources/test.sh"
+sh "$d/sail_heap.sh" --controls
+sh "$d/sail_heap.sh" --controls --build "$work/steps/model" --run "$work/steps/run"
 MAKOTO_TEST_STEP_HISTORY=1 sh "$d/step_controls/test.sh"
 MAKOTO_TEST_STEP_RUNNER="$work/rechecked/retail/lean/check-steps" \
   MAKOTO_TEST_STEP_RUN="$work/steps/run" "$py" -OB "$d/step_replay.py" --controls
@@ -908,7 +909,7 @@ specialized handler bodies are manual translations.
 [sail_heap.c](sail_heap.c) tracks allocation extents and distinct
 identities across resizing. It watches reachable headers, vector
 pointers, capacities and limb locations at instruction boundaries.
-The [instrumenter](sail_heap.py) guards 516 vector accesses in the
+The [Makoto instrumenter](heap_sources/README.md) guards 516 vector accesses in the
 generated model and 168 explicit long-bit header dereferences in the
 runtime. The observer also checks Z register access before import and
 sampling. Zero-capacity GMP limb storage grants no byte access.
@@ -924,7 +925,7 @@ are outside that proof.
 
 The [Makoto witness packer](heap_witnesses/README.md) orders the
 allocation records and emits the Lean witnesses and control inputs.
-The [isolated first instruction](sail_heap_epoch.py) additionally
+The [isolated first instruction](sail_heap_epoch.sh) additionally
 records allocator and runtime operations across a resize. This uses
 a separate process whose first instruction packet is compared to the
 continuous capture. ASLR addresses vary. The event proof requires
@@ -941,7 +942,7 @@ live, columns, _ = c.seg.fixtures((Path(sys.argv[2])/"niuepay-vector/chain/measu
 with Path(sys.argv[3]).open("xb") as f:
     f.write(c.boot_image(live, columns)[0])
 PY
-"$py" -OB "$d/sail_heap_epoch.py" --build "$work/steps/model" --request "$work/request" \
+sh "$d/sail_heap_epoch.sh" --build "$work/steps/model" --request "$work/request" \
   --output "$work/epoch" --mutations
 "$py" -OB "$d/heap_certificate.py" --heap "$work/epoch/heap.bin" --samples 2 \
   --epoch --lean-bin "$LEAN_BIN" --output "$work/epoch-proof"
@@ -972,7 +973,7 @@ sh "$d/heap_guards/test.sh"
 MAKOTO_TEST_TRANSIENT_RUN="$work/transient" \
   MAKOTO_TEST_TRANSIENT_LEAN="$work/transient-proof/lean" \
   MAKOTO_TEST_LEAN_BIN="$LEAN_BIN" "$py" -OB "$d/sail_heap_transient.py" --controls
-"$py" -OB "$d/sail_heap_gmp.py" --build "$work/steps/model" \
+sh "$d/sail_heap_gmp.sh" --build "$work/steps/model" \
   --request "$work/request" --run "$work/gmp-resize" --output "$work/gmp-proof" \
   --lean-bin "$LEAN_BIN" --mutations
 ```

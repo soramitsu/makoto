@@ -19,63 +19,19 @@ if __package__:
 else:
     import sail_heap_transient as transient
 
-epoch, cert, heap = transient.epoch, transient.cert, transient.heap
+cert = transient.cert
 read, check = transient.read, transient.check
 STEPS, EVENTS, BORROWS = 96, 442036, 28
 FINAL = (85689, 74620, 84150, 9530, 148, 34816, 571560)
 POST = "13196c7d65233f0a19f79c63a3c0653abf9276626a570b5847e416a4544900f8"
 SCHEDULE = "a9da9e3bd12d014af9c504cb78d033b8d32e4eeddd23a6a2952e5d4ac9f65692"
 PINNED = {
-    "opening.bin": (50542544, epoch.OPENING),
+    "opening.bin": (50542544, "4b6c0303b5f1e3f0e0487684b387a72c472fcf3412ec682460bc686c6cf6204a"),
     "instructions.bin": (8260, "574002ec18ca238cfa4f3053b157d5e2dee55c41be1fe088cb527858618390f6"),
     "0/pc.bin": (384, "ed1d2fa95298aa91c25ec2f2c1fea2d09fb5253b21871df55ab51e5639e45483"),
     "0/out": (542544, "9da3d737ee42ea64eee5022b9666d2ac43cddfa81158645372d6cbe1d9613b27"),
     "0/memory.bin": (541968, "c81ce187be80694d29e8acf1ba02fa1e3a4583364d2a2859281bfc1345cdec60"),
 }
-
-
-def instrument(work):
-    transient.instrument(work)
-    (work/"sail_heap_epoch.c").write_bytes((heap.HERE/"sail_heap_prefix.c").read_bytes())
-    # Stack reservations are independent of the heap serial counter. Their
-    # single register slot is live only between the two sail_heap_stack hooks.
-    for name, edits in {
-        "sail_heap_transient.h": (
-            ("actions[8192]", "actions[500000]"),
-            ("action_count < 8192", "action_count < 500000"),
-            ("static void record_bits(", "static struct block stack_header;\nstatic void record_bits("),
-            ('    ensure(!borrowed, "unexpected borrowed header");\n', ""),
-            ("const struct block *b = lookup(ptr);",
-             "const struct block *b = borrowed && ptr == borrowed ? &stack_header : lookup(ptr);"),
-        ),
-        "sail_heap.c": (
-            ("    borrowed=addr;", """
-    if (during_step) {
-        if (addr) stack_header=(struct block){(uintptr_t)addr,sizeof(mpz_t),(1ULL<<32)+borrows,0,0};
-        record_action(addr ? CREATE_BLOCK : DROP_BLOCK,&stack_header,0,0,0,0);
-    }
-    borrowed=addr;"""),
-        ),
-        "vector_continuous.h": (
-            ("    epoch_install();",
-             "    extern void prefix_save(uint64_t,const unsigned char *), prefix_finish(void);\n"
-             "    epoch_install();"),
-            ("        step_close();\n        sail_heap_close();\n        return 0;\n        if (z_PC == target) {",
-             "        prefix_save(stream.pc,stream.fetch);\n        if (z_PC == target) {\n"
-             "            prefix_finish();"),
-            ("            previous = steps;",
-             "            step_close();\n            sail_heap_close();\n            return 0;"),
-        ),
-    }.items():
-        src = (work/name).read_text()
-        for old, new in edits:
-            check(src.count(old) == 1, "different entry probe anchor")
-            src = src.replace(old, new)
-        (work/name).write_text(src)
-
-
-def capture(build, request, run, gmp=heap.GMP):
-    epoch.capture(build, request, run, gmp, instrument=instrument)
 
 
 def read_wire(run):
@@ -91,7 +47,7 @@ def read_wire(run):
         blobs[name] = blob
     cuts = list(iter_unpack("<5Q", blobs["cuts.bin"]))
     pcs = [0x100174000+offset for offset, in iter_unpack("<I", blobs["0/pc.bin"])]
-    packets = json.loads(heap.run_checker("reconciliation/entry_pieces", ["buffers"], [blobs["instructions.bin"]]))
+    packets = json.loads(cert.run_checker("reconciliation/entry_pieces", ["buffers"], [blobs["instructions.bin"]]))
     previous = 0
     for (start, model, end, pc, word), (_, literal), here, after in zip(
             cuts, packets, pcs, pcs[1:]+[0x1001b89d0], strict=True):
@@ -106,7 +62,7 @@ def read_wire(run):
 
 def parse(run):
     cuts, pinned = read_wire(run)
-    raw = read(run/"heap.bin", heap.MAX_HEAP, "invalid register snapshots")
+    raw = read(run/"heap.bin", transient.MAX_HEAP, "invalid register snapshots")
     snapshots = list(cert.records(raw, STEPS+1))
     check([k for k, _ in snapshots] == [0, 1], "different register change boundaries")
     old, new = [rows for _, rows in snapshots]
@@ -285,7 +241,7 @@ def qualify(run, output, lean_bin):
     check(report["heap_sha256"] == pins["heap.bin"], "register snapshots changed")
     generated = {"HeapPrefixData": data, "HeapPrefixIndex": index, "HeapPrefixChecks": checks()}
     for name in PRINTS:
-        sources[name] = generated[name] if name in generated else (heap.HERE/(name+".lean")).read_bytes()
+        sources[name] = generated[name] if name in generated else (cert.HERE/(name+".lean")).read_bytes()
     prints.update(PRINTS)
     report.update(steps=STEPS, events=summary, compression=dictionary, files=pins,
                   scope="isolated entry segment, reported allocator and borrow intervals and vector/lbits "
@@ -341,11 +297,11 @@ if __name__ == "__main__":
     parser.add_argument("--build", type=Path, help="trusted local step_replay build")
     parser.add_argument("--request", type=Path)
     parser.add_argument("--run", type=Path, required=True, help="new if capturing, existing if replaying")
-    parser.add_argument("--gmp", type=Path, default=heap.GMP)
+    parser.add_argument("--gmp", type=Path, default=transient.GMP)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--lean-bin", type=Path, required=True)
     args = parser.parse_args()
     check((args.build is None) == (args.request is None), "supply both --build and --request or neither")
     if args.build is not None:
-        capture(args.build, args.request, args.run, args.gmp)
+        transient.capture("prefix", args.build, args.request, args.run, args.gmp)
     print(json.dumps(qualify(args.run, args.output, args.lean_bin), indent=2))

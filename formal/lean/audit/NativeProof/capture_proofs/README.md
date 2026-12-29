@@ -42,6 +42,6 @@ The generator checks the observer manifest, template fields, layout
 agreement for address-free projections, frame timestamps, operand order
 and control counts. It preserves all three 64-bit descriptor words.
 The [templates](templates) retain the original declarations, kernel
-checks and axiom checks. The smoke test checks emission and rejects a
+checks and assumption checks. The smoke test checks emission and rejects a
 missing control list, truncated manifest and missing template field.
 Only the full replay submits the emitted modules to Lean and leanchecker.

@@ -1,0 +1,235 @@
+mod reach;
+mod helpers;
+mod archives;
+
+use std::bytes::equal;
+use std::file_args::read_argument;
+use std::file_args::path_argument;
+use std::fs::write_new;
+use std::sha256::hex;
+
+use std::json::field;
+use std::json::item;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::encoded;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_members::object;
+use std::json_members::ordered_object;
+use std::bytes::concat;
+
+fn metadata(arg: usize, earlier: bool) -> Option<Vec<u8>> uses alloc,env,fs {
+    let input = read_argument(arg,16384)?;
+    // Byte-exact output of arm_sources inspect, tied to both ordered lists.
+    let digest = hex(&input);
+    if earlier {
+        if !equal(&digest,b"5aaf255122e0a08bd3ffab88baf4303f347fd18852bb82f651274e3b88fe19ac") { return None; }
+    } else if !equal(&digest,b"bc3c35b9b594c6306868bfe78fdee108073a10936bbd58124d74e5980535b5ef") {
+        return None;
+    }
+    Some(input)
+}
+
+fn save(path: &[u8], data: &[u8]) -> Option<()> uses fs {
+    match write_new(&path,&data) { Ok(_) => Some(()), Err(_) => None, }
+}
+
+fn observations() -> [u8;64] {
+    b"e363125ebbc8d00dc4c035ea59af7eb546c1833448d442ffc655198365b9b5de"
+}
+
+struct Sources {
+    files: Vec<u8>,
+    inputs: Vec<u8>,
+}
+
+fn sources(doc: &[u8], earlier: bool) -> Option<Sources> uses alloc {
+    let pos = field(&doc,0,b"inputs");
+    let rows = array_offsets(&doc,pos)?;
+    if rows.len() != 22 { return None; }
+    let inputs = encoded(&doc,pos)?;
+    let expected = if earlier { b"f64aeea7fa0b91f53aa31aae28b3ec9496e816a3a5b1159c61dddb54cd445f26" }
+                   else { b"608b5c63ec23966e0a2cdfa6627ecd3b6b174800907563c7627322409203d196" };
+    let digest = hex(&inputs);
+    if !equal(&digest,&expected) { return None; }
+    if !earlier {
+        let a = encoded(&doc,rows[0])?;
+        let b = encoded(&doc,rows[1])?;
+        let pair = std::template::render_two(b"@0@,@1@",&a,&b)?;
+        let swap = std::template::render_two(b"@1@,@0@",&a,&b)?;
+        let edited = std::source_text::replace_unique(&inputs,&pair,&swap)?;
+        let wrong = hex(&edited);
+        if equal(&wrong,&expected) { return None; }
+    }
+    let mut files: Vec<u8> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = string(&doc,item(&doc,rows[i],0))?;
+        add_value(&mut files,&name,&doc,item(&doc,rows[i],1))?;
+    }
+    Some(Sources { files:object(&files)?, inputs:inputs })
+}
+
+fn changed(a: &Sources, b: &Sources) -> Option<Vec<u8>> uses alloc {
+    let entries = std::json_value::member_offsets(&a.files,0)?;
+    let mut changes: Vec<u8> = vec_new();
+    let mut reordered = false;
+    let mut total = 0usize;
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let before = string(&a.inputs,item(&a.inputs,item(&a.inputs,0,i),0))?;
+        let after = string(&b.inputs,item(&b.inputs,item(&b.inputs,0,i),0))?;
+        if !equal(&before,&after) { reordered = true; }
+        let name = string(&a.files,entries[i].key)?;
+        let left = string(&a.files,entries[i].value)?;
+        let right = string(&b.files,field(&b.files,0,&name))?;
+        if equal(&left,&right) { continue; }
+        if total >= 10 { return None; }
+        total += 1;
+        add(&mut changes,&name,b"true",false)?;
+    }
+    if total != 10 || !reordered { return None; }
+    let keys = object(&changes)?;
+    std::json_members::sorted_keys(&keys)
+}
+
+fn source(dir: &[u8], pins: &Sources, key: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let path = match std::path::join(&dir,&key) { Ok(p) => p, Err(_) => { return None; }, };
+    let code = match std::file_snapshot::read(&path,12582912) { Ok(data) => data, Err(_) => { return None; }, };
+    let pin = string(&pins.files,field(&pins.files,0,&key))?;
+    let digest = hex(&code);
+    if !equal(&pin,&digest) { return None; }
+    Some(code)
+}
+
+fn parts(dir: &[u8], pins: &Sources) -> Option<Vec<Vec<u8>>> uses fs,alloc {
+    let base = source(&dir,&pins,b"src/v8_base.sail")?;
+    let builtins = source(&dir,&pins,b"src/builtins.sail")?;
+    let prelude = source(&dir,&pins,b"src/prelude.sail")?;
+    let mut rows: Vec<Vec<u8>> = vec_new();
+    let ok = vec_try_reserve(&mut rows,1);
+    if !ok { return None; }
+    vec_push(&mut rows,base);
+    let second = vec_try_reserve(&mut rows,1);
+    if !second { return None; }
+    vec_push(&mut rows,builtins);
+    let third = vec_try_reserve(&mut rows,1);
+    if !third { return None; }
+    vec_push(&mut rows,prelude);
+    Some(rows)
+}
+
+fn library(arg: usize, earlier: bool, prior: &[u8], fresh: &[u8]) -> Option<Vec<u8>> uses alloc,env,fs {
+    let data = read_argument(arg,55176192)?;
+    archives::audit(&data,earlier,&prior,&fresh)
+}
+
+fn compare() -> Option<Vec<u8>> uses fs,env,alloc {
+    let obs = read_argument(2,1048576)?;
+    let pin = observations();
+    let measured = hex(&obs);
+    if !equal(&measured,&pin) { return None; }
+    let prior = metadata(3,true)?;
+    let fresh = metadata(4,false)?;
+    let a = sources(&prior,true)?;
+    let b = sources(&fresh,false)?;
+    let changes = changed(&a,&b)?;
+    let dir1 = path_argument(5)?;
+    let dir2 = path_argument(6)?;
+    let first = source(&dir1,&a,b"src/instrs64.sail")?;
+    let second = source(&dir2,&b,b"src/instrs64.sail")?;
+    let left = reach::read(&first,&obs,false)?;
+    let right = reach::read(&second,&obs,true)?;
+    if !equal(&left,&right) { return None; }
+    let x = parts(&dir1,&a)?;
+    let y = parts(&dir2,&b)?;
+    let effects = helpers::compare(&x,&y)?;
+    let early = library(7,true,&prior,&fresh)?;
+    let later = library(8,false,&prior,&fresh)?;
+    let mut versions: Vec<u8> = vec_new();
+    add(&mut versions,b"old",&prior,false)?;
+    add(&mut versions,b"new",&fresh,false)?;
+    let arm = object(&versions)?;
+    let mut releases: Vec<u8> = vec_new();
+    add(&mut releases,b"0.17.1",&early,false)?;
+    add(&mut releases,b"0.19",&later,false)?;
+    let sail = object(&releases)?;
+    let mut report: Vec<u8> = vec_new();
+    add(&mut report,b"arm",&arm,false)?;
+    add(&mut report,b"changed_inputs",&changes,false)?;
+    add(&mut report,b"generated_c",b"false",false)?;
+    add_value(&mut report,b"helper_sha256",&effects,field(&effects,0,b"helper_sha256"))?;
+    add(&mut report,b"identical",&left,false)?;
+    add(&mut report,b"observations_sha256",&pin,true)?;
+    add(&mut report,b"order_changed",b"true",false)?;
+    // The names follow the published control order, independent of the
+    // order in which the three readers test their inputs.
+    add(&mut report,b"rejected",b"[\"sourceOrder\",\"clauseGuard\",\"decoderText\",\"executionText\",\"handler\",\"missingTranslation\",\"mislabelledRelease\",\"function AArch64_MemSingle_set\",\"function Extend\",\"function Align_bits\",\"overload Slice\",\"startTranslation\",\"endTranslation\"]",false)?;
+    add(&mut report,b"sail",&sail,false)?;
+    add_value(&mut report,b"translation",&effects,field(&effects,0,b"translation"))?;
+    let data = ordered_object(&report)?;
+    concat(&data,b"\n")
+}
+
+fn direct_parts(arg: usize) -> Option<Vec<Vec<u8>>> uses fs,env,alloc {
+    if arg > 8 { return None; }
+    let mut out: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..3usize {
+        let input = read_argument(arg+i,12582912)?;
+        let ready = vec_try_reserve(&mut out,1);
+        if !ready { return None; }
+        vec_push(&mut out,input);
+    }
+    Some(out)
+}
+
+fn run() -> Option<()> uses fs,env,io,alloc {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"compare") || equal(&mode,b"save") {
+        let report = compare()?;
+        if equal(&mode,b"save") {
+            let output = path_argument(9)?;
+            return save(&output,&report);
+        }
+        print_bytes(&report);
+        return Some(());
+    }
+    if equal(&mode,b"reached") || equal(&mode,b"controls") {
+        let code = read_argument(2,12582912)?;
+        let obs = read_argument(3,1048576)?;
+        let report = reach::read(&code,&obs,equal(&mode,b"controls"))?;
+        print_bytes(&report);
+        return Some(());
+    }
+    if equal(&mode,b"helpers") {
+        let left = direct_parts(2)?;
+        let right = direct_parts(5)?;
+        let report = helpers::compare(&left,&right)?;
+        print_bytes(&report);
+        return Some(());
+    }
+    let version = path_argument(2)?;
+    let earlier = equal(&version,b"0.17.1");
+    if !earlier && !equal(&version,b"0.19") { return None; }
+    if equal(&mode,b"authenticate") {
+        let data = read_argument(3,33554432)?;
+        if !archives::authenticate(&data,earlier) { return None; }
+        let path = path_argument(4)?;
+        return save(&path,&data);
+    }
+    if !equal(&mode,b"archive") { return None; }
+    let prior = metadata(4,true)?;
+    let fresh = metadata(5,false)?;
+    let data = read_argument(3,55176192)?;
+    let report = archives::audit(&data,earlier,&prior,&fresh)?;
+    print_bytes(&report);
+    Some(())
+}
+
+fn main() -> u8 uses fs,env,io,alloc {
+    match run() {
+        Some(_) => 0,
+        None => { eprint_bytes(b"invalid Sail preflight input or destination\n"); 1 },
+    }
+}

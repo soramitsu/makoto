@@ -1,0 +1,49 @@
+use std::bytes::append;
+use std::json::end;
+use std::json_string::decode;
+use std::json_text::compact;
+use std::unicode::quoted;
+
+// Scan complete tokens so separators and literal names inside a string
+// never change. Preserve numbers byte for byte, including wide integers.
+pub fn diagnostic(data: &[u8]) -> Option<Vec<u8>> {
+    let doc = compact(&data)?;
+    let mut out: Vec<u8> = vec_new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < doc.len()
+        invariant start <= i && i <= doc.len()
+        decreases doc.len()-i
+    {
+        let c = doc[i];
+        if c == 44 || c == 58 {
+            let prefix = append(&mut out,&doc[start..i+1]);
+            let space = append(&mut out,b" ");
+            if !prefix || !space { return None; }
+            i += 1;
+            start = i;
+        } else if c == 34 || c == 116 || c == 102 || c == 110 {
+            let stop = end(&doc,i);
+            if stop <= i || stop > doc.len() { return None; }
+            let prefix = append(&mut out,&doc[start..i]);
+            if !prefix { return None; }
+            if c == 34 {
+                let value = decode(&doc[i..stop])?;
+                let text = quoted(&value)?;
+                let written = append(&mut out,&text);
+                if !written { return None; }
+            } else {
+                let written = if c == 116 { append(&mut out,b"True") }
+                              else if c == 102 { append(&mut out,b"False") }
+                              else { append(&mut out,b"None") };
+                if !written { return None; }
+            }
+            i = stop;
+            start = stop;
+        } else { i += 1; }
+    }
+    if start > doc.len() { return None; }
+    let suffix = append(&mut out,&doc[start..doc.len()]);
+    if !suffix || out.len() == 0 { return None; }
+    Some(out)
+}

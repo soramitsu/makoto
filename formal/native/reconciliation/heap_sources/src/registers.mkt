@@ -1,0 +1,288 @@
+// Recover register declarations from the pinned generated translation unit.
+// Sizes use the Darwin LP64 representation checked again by _Static_assert.
+use std::bytes::copy;
+use std::bytes::find;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::bytes::ends_with;
+use std::bytes::concat;
+use std::byte_fields::line;
+use std::byte_fields::identifier;
+use std::byte_index::Key;
+use std::byte_index::lookup;
+use std::byte_index::sort_unique;
+use std::byte_pattern::all;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::size;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::source_text::replace_all;
+use std::integer::align_up;
+
+struct CTypes {
+    definitions: Vec<Key>,
+    emitted: Pool,
+    decl: Writer,
+    roots: Writer,
+    visits: Writer,
+    count: usize,
+}
+
+fn push(keys: &mut Vec<Key>, start: usize, end: usize, value: usize) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut keys,1);
+    if !room { return None; }
+    vec_push(&mut keys,Key { start:start, end:end, value:value });
+    Some(())
+}
+
+fn declarations(code: &[u8]) -> Option<Vec<Key>> uses alloc {
+    let mut at = 0usize;
+    let mut defs: Vec<Key> = vec_new();
+    while at < code.len()
+        decreases code.len()-at
+    {
+        let row = line(&code,at)?;
+        at = row.next;
+        if !starts_with(&code[row.start..row.end],b"struct ") &&
+           !starts_with(&code[row.start..row.end],b"enum ") { continue; }
+        let a = find(&code,b" ",row.start);
+        if a >= row.end { return None; }
+        let name = identifier(&code,a+1)?;
+        if name.end >= row.end || !starts_with(&code[name.end..row.end],b" {") { continue; }
+        push(&mut defs,name.start,name.end,row.start)?;
+    }
+    let ok = sort_unique(&code,&mut defs);
+    if !ok { return None; }
+    Some(defs)
+}
+
+fn definition(code: &[u8], defs: &[Key], tag: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let start = lookup(&code,&defs,&tag)?;
+    let first = line(&code,start)?;
+    if ends_with(&code[first.start..first.end],b" {") {
+        let end = find(&code,b"\n};",first.end);
+        if end <= start || end >= code.len() || code.len()-end < 3 { return None; }
+        return copy(&code[start..end+3]);
+    }
+    if !ends_with(&code[first.start..first.end],b"};") { return None; }
+    copy(&code[first.start..first.end])
+}
+
+fn emit(types: &mut CTypes, name: &[u8], body: &[u8]) -> Option<()> uses alloc {
+    let prior = size(&types.emitted);
+    let id = intern(&mut types.emitted,&name)?;
+    if id == prior {
+        put(&mut types.decl,&body);
+        put(&mut types.decl,b"\n");
+        if starts_with(&name,b"zz5vec") {
+            put(&mut types.decl,b"typedef struct ");
+            put(&mut types.decl,&name);
+            put(&mut types.decl,b" ");
+            put(&mut types.decl,&name);
+            put(&mut types.decl,b";\n");
+        }
+    }
+    Some(())
+}
+
+fn visit(types: &mut CTypes, op: &[u8], index: u64, path: &[u8], parent: bool, address: bool)
+    -> Option<()> uses alloc {
+    if types.count >= 111 || index >= 1391 { return None; }
+    types.count += 1;
+    put(&mut types.visits,b"    ");
+    put(&mut types.visits,&op);
+    put(&mut types.visits,b"(");
+    number(&mut types.visits,index);
+    put(&mut types.visits,b", ");
+    if parent {
+        number(&mut types.visits,index+1);
+        put(&mut types.visits,b", ");
+    }
+    if address { put(&mut types.visits,b"&"); }
+    put(&mut types.visits,&path);
+    if equal(&op,b"option") {
+        put(&mut types.visits,b".kind, &");
+        put(&mut types.visits,&path);
+        put(&mut types.visits,b".zSomezIbzK");
+    }
+    put(&mut types.visits,b");\n");
+    Some(())
+}
+
+fn vector(code: &[u8], types: &mut CTypes, tag: &[u8], index: u64, path: &[u8])
+    -> Option<()> uses alloc {
+    let body = definition(&code,&types.definitions,&tag)?;
+    let fields = all(&body,b"@w@ *data;")?;
+    if fields.len() != 1 || fields[0].captures.len() != 1 ||
+       find(&body,b"{\n  size_t len;\n  ",0) == body.len() { return None; }
+    let elem = copy(&fields[0].captures[0])?;
+    if equal(&elem,b"lbits") {
+        visit(&mut types,b"VECTOR_BITS",index,&path,false,false)?;
+    } else if equal(&elem,b"sail_int") {
+        visit(&mut types,b"VECTOR_INT",index,&path,false,false)?;
+    } else {
+        if !equal(&elem,b"bool") && !equal(&elem,b"uint64_t") {
+            let record = definition(&code,&types.definitions,&elem)?;
+            if !ends_with(&record,b" {uint64_t zbits;};") { return None; }
+            emit(&mut types,&elem,&record)?;
+        }
+        visit(&mut types,b"VECTOR_PLAIN",index,&path,false,false)?;
+    }
+    emit(&mut types,&tag,&body)
+}
+
+fn scalar(code: &[u8], types: &mut CTypes, kind: &[u8], index: u64, path: &[u8])
+    -> Option<[u64;2]> uses alloc {
+    if equal(&kind,b"bool") { return Some([1,1]); }
+    if equal(&kind,b"uint64_t") { return Some([8,8]); }
+    if starts_with(&kind,b"zz5vec") {
+        vector(&code,&mut types,&kind,index,&path)?;
+    } else if equal(&kind,b"sail_int") {
+        visit(&mut types,b"integer",index,&path,true,false)?;
+    } else if equal(&kind,b"lbits") {
+        visit(&mut types,b"long_bits",index,&path,true,true)?;
+    } else { return None; }
+    Some([16,8])
+}
+
+fn option_layout(code: &[u8], types: &mut CTypes, body: &[u8], index: u64, path: &[u8])
+    -> Option<[u64;2]> uses alloc {
+    let enums = all(&body,b"enum @w@ ")?;
+    for i in 0usize..enums.len() {
+        if i >= enums.len() || enums[i].captures.len() != 1 { return None; }
+        let tag = copy(&enums[i].captures[0])?;
+        let decl = definition(&code,&types.definitions,&tag)?;
+        emit(&mut types,&tag,&decl)?;
+    }
+    if enums.len() == 2 && find(&body,b"struct { enum zInterruptID zSome",0) < body.len() {
+        return Some([8,4]);
+    }
+    if enums.len() != 1 || find(&body,b"struct { lbits zSomezIbzK; };",0) == body.len() { return None; }
+    visit(&mut types,b"option",index,&path,false,true)?;
+    Some([24,8])
+}
+
+fn fields(code: &[u8], types: &mut CTypes, body: &[u8], index: u64, path: &[u8])
+    -> Option<[u64;2]> uses alloc {
+    let rows = all(&body,b"@w@ @w@;")?;
+    if rows.len() == 0 { return None; }
+    let mut width = 0u64;
+    let mut alignment = 1u64;
+    let prefix = concat(&path,b".")?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() || rows[i].captures.len() != 2 ||
+           !starts_with(&rows[i].captures[1],b"z") { return None; }
+        let key = concat(&prefix,&rows[i].captures[1])?;
+        let pair = scalar(&code,&mut types,&rows[i].captures[0],index,&key)?;
+        let start = align_up(width,pair[1])?;
+        if pair[0] > u64::MAX-start { return None; }
+        width = start+pair[0];
+        if pair[1] > alignment { alignment = pair[1]; }
+    }
+    let total = align_up(width,alignment)?;
+    Some([total,alignment])
+}
+
+fn layout(code: &[u8], types: &mut CTypes, kind: &[u8], i: u64, name: &[u8])
+    -> Option<[u64;2]> uses alloc {
+    if kind.len() > 5 && starts_with(&kind,b"enum ") {
+        let tag = copy(&kind[5..kind.len()])?;
+        let body = definition(&code,&types.definitions,&tag)?;
+        emit(&mut types,&tag,&body)?;
+        return Some([4,4]);
+    }
+    if kind.len() <= 7 || !starts_with(&kind,b"struct ") {
+        return scalar(&code,&mut types,&kind,i,&name);
+    }
+    let tag = copy(&kind[7..kind.len()])?;
+    let body = definition(&code,&types.definitions,&tag)?;
+    let pair = if starts_with(&tag,b"zoption") {
+        option_layout(&code,&mut types,&body,i,&name)?
+    } else { fields(&code,&mut types,&body,i,&name)? };
+    emit(&mut types,&tag,&body)?;
+    Some(pair)
+}
+
+fn register(types: &mut CTypes, i: u64, kind: &[u8], name: &[u8], pair: [u64;2]) uses alloc {
+    put(&mut types.decl,b"extern ");
+    put(&mut types.decl,&kind);
+    put(&mut types.decl,b" ");
+    put(&mut types.decl,&name);
+    put(&mut types.decl,b";\n_Static_assert(sizeof(");
+    put(&mut types.decl,&name);
+    put(&mut types.decl,b") == ");
+    number(&mut types.decl,pair[0]);
+    put(&mut types.decl,b" && _Alignof(");
+    put(&mut types.decl,&kind);
+    put(&mut types.decl,b") == ");
+    number(&mut types.decl,pair[1]);
+    put(&mut types.decl,b", \"register layout\");\n");
+    put(&mut types.roots,b"    add_root(");
+    number(&mut types.roots,i);
+    put(&mut types.roots,b", &");
+    put(&mut types.roots,&name);
+    put(&mut types.roots,b", ");
+    number(&mut types.roots,pair[0]);
+    put(&mut types.roots,b", ");
+    number(&mut types.roots,pair[1]);
+    put(&mut types.roots,b");\n");
+}
+
+fn registers(code: &[u8]) -> Option<Vec<Key>> uses alloc {
+    let mut names: Vec<Key> = vec_new();
+    let mut at = 0usize;
+    while at < code.len()
+        decreases code.len()-at
+    {
+        let p = find(&code,b"// register ",at);
+        if p >= code.len() { break; }
+        if p < at || code.len()-p < 12 { return None; }
+        let name = identifier(&code,p+12)?;
+        if name.start != p+12 || name.end >= code.len() || code[name.end] != 10 { return None; }
+        at = name.end+1;
+        push(&mut names,name.start,name.end,at)?;
+    }
+    if names.len() != 1391 { return None; }
+    let ok = sort_unique(&code,&mut names);
+    if !ok { return None; }
+    Some(names)
+}
+
+pub fn header(code: &[u8]) -> Option<Vec<u8>> {
+    let names = registers(&code)?;
+    let start = find(&code,b"// register ",0);
+    let defs = declarations(&code[0..start])?;
+    let mut types = CTypes { definitions:defs, emitted:pool(), decl:writer(),
+                            roots:writer(), visits:writer(), count:0 };
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let a = names[i].start;
+        let b = names[i].end;
+        if a >= b || b > code.len() { return None; }
+        let quoted = replace_all(&code[a..b],b"z",b"zz")?;
+        let symbol = concat(b"z",&quoted)?;
+        let suffix = concat(&symbol,b";")?;
+        let row = line(&code,names[i].value)?;
+        if !ends_with(&code[row.start..row.end],&suffix) || suffix.len() >= row.end-row.start { return None; }
+        let space = row.end-suffix.len()-1;
+        if space < row.start || space >= code.len() || code[space] != 32 { return None; }
+        let kind = copy(&code[row.start..space])?;
+        let pair = layout(&code,&mut types,&kind,i as u64,&symbol)?;
+        register(&mut types,i as u64,&kind,&symbol,pair);
+    }
+    if types.count != 111 { return None; }
+    let roots = std::byte_writer::take(&mut types.roots)?;
+    let visits = std::byte_writer::take(&mut types.visits)?;
+    put(&mut types.decl,b"static void roots(void) {\n");
+    put(&mut types.decl,&roots);
+    put(&mut types.decl,b"}\nstatic void descendants(void) {\n");
+    put(&mut types.decl,&visits);
+    put(&mut types.decl,b"}\n");
+    let bytes = std::byte_writer::take(&mut types.decl)?;
+    if bytes.len() == 0 { return None; }
+    Some(bytes)
+}

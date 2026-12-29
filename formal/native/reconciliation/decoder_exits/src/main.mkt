@@ -1,3 +1,5 @@
+mod return_rows;
+
 // Reconstruct exceptional transfers and ordinary unit-valued returns
 // from the generated C, independently of the lexical predicate reader.
 use std::byte_pattern::full_match;
@@ -751,7 +753,9 @@ fn coverage(t: &Census, c: &Closure, reached: usize, complete: bool) -> Option<V
 
 fn corpus(d: &[u8], settings: &[u8], model: &[u8], complete: bool) -> Option<Vec<u8>> uses alloc {
     let records = array_offsets(&d,item(&d,0,0))?;
+    if complete && records.len() != 3909 { return None; }
     let special = string(&settings,item(&settings,0,0))?;
+    let mut keys = pool();
     let mut t = Census {
         declarations:functions(&d,item(&d,0,1),model.len())?,
         roots:pool(), direct:pool(), helpers:throwing(&settings)?,
@@ -760,6 +764,9 @@ fn corpus(d: &[u8], settings: &[u8], model: &[u8], complete: bool) -> Option<Vec
     };
     for i in 0usize..records.len() {
         if i >= records.len() { return None; }
+        let key = string(&d,item(&d,records[i],0))?;
+        let id = intern(&mut keys,&key)?;
+        if id != i { return None; }
         collect(&mut t,&d,records[i],&special,i == 0)?;
     }
     let mut c = Closure { queue:pool(), external:pool(), graph:writer(), position:0 };
@@ -783,4 +790,48 @@ fn corpus(d: &[u8], settings: &[u8], model: &[u8], complete: bool) -> Option<Vec
     put(&mut out,&report);
     put(&mut out,b"]\n");
     finish(out)
+}
+
+fn walk_all(d: &[u8], check_paths: bool) -> Option<Vec<u8>> uses alloc {
+    let records = array_offsets(&d,0)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..records.len() {
+        if i >= records.len() { return None; }
+        let r = layout(&d,records[i])?;
+        let row = earlier(&r,check_paths)?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,&row);
+    }
+    put(&mut out,b"]\n");
+    finish(out)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs {
+    let mode = std::file_args::path_argument(1)?;
+    let raw = read_argument(2,256*1024*1024)?;
+    let d = compact(&raw)?;
+    if equal(&mode,b"earlier") { return walk_all(&d,false); }
+    if equal(&mode,b"transfers") { return walk_all(&d,true); }
+    if equal(&mode,b"render") {
+        let template = read_argument(3,16384)?;
+        return return_rows::render(&d,&template);
+    }
+    let config = read_argument(3,4096)?;
+    let settings = compact(&config)?;
+    if equal(&mode,b"flags") {
+        let insert = string(&settings,item(&settings,0,0))?;
+        return flags(&d,&insert);
+    }
+    let complete = equal(&mode,b"audit");
+    if !complete && !equal(&mode,b"batch") { return None; }
+    let model = read_argument(4,512*1024*1024)?;
+    corpus(&d,&settings,&model,complete)
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid decoder exits\n"); 1 },
+    }
 }

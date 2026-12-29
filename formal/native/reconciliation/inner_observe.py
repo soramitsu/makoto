@@ -6,7 +6,7 @@ import re
 
 import terminal_boot as features
 import inner_paths
-from inner_paths import pred,paths,exits,abi,dims,check,proof,ep
+from inner_paths import pred,paths,abi,dims,check,proof,ep
 from execution_dimensions import read
 
 REPORT = "0f107b676d518bfae5b357ccf6142c78948021ca053141c9118b1354ba71c7ef"
@@ -46,9 +46,9 @@ def mops(base,code):
         f"    if {v} then {{\n        throw(Error_Undefined())\n    }};\n"
         for v in tests)+"    ()","wrong gate")
     line = base.count("\n",0,base.index(definition))+1
-    throws = [("Undefined","",f"src/v8_base.sail:{i}.8-{i}.32",0)
+    throws = [["Undefined","",f"src/v8_base.sail:{i}.8-{i}.32",0]
               for i in range(line+2,line+9,3)]
-    check(exits.Return(code).earlier()==(throws,[]),"wrong helper fault")
+    check(paths.return_observation(code)==[throws,[]],"wrong helper fault")
     q = Flow(code,{})
     ctx = pred.Context(ep.Sail(raw),q,{},{})
     conditions = []
@@ -224,4 +224,3 @@ def main():
 
 if __name__=="__main__":
     main()
-

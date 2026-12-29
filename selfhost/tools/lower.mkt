@@ -590,3 +590,61 @@ pub fn tree_graph(a: &[u64], claim: usize, dst: &mut Vec<u8>) -> bool {
     }
     return graph_write(&w, conclusion, &mut dst);
 }
+
+// Expand one integer quotient by a positive literal. The reserved
+// slot just after the outer declarations is fresh for every source
+// term. Each original counterexample extends to this graph by setting
+// that slot to q = x div d, since d*q <= x < d*q+d for d > 0.
+pub fn expanded_quotient(s: &[u8], dst: &mut Vec<u8>) -> bool {
+    if dst.len() != 0 || s.len() == 0 || s.len() > 262143 { return false; }
+    let mut a: [u64; 65535] = [0; 65535];
+    let claim = statement_tree(&s, &mut a);
+    if claim == 0 || claim > 65529 || a[0] > 65499 || a[2] > 3072 { return false; }
+    let mut q: usize = 0;
+    let mut x: usize = 0;
+    let mut d: usize = 0;
+    let mut i: usize = 6;
+    while i < a[0] as usize
+        decreases a[0] as usize - i
+    {
+        if i > 65529 { return false; }
+        let op = a[i];
+        if op == 45 {
+            if q != 0 { return false; }
+            q = i;
+            x = a[i + 1] as usize;
+            d = a[i + 2] as usize;
+            if x < 6 || x >= i || d < 6 || d >= i || a[x] != 5 || a[x + 4] != 1
+                || a[d] != 1 || a[d + 1] < 2 { return false; }
+        } else if op == 5 {
+            if i >= a[2] as usize || (a[i + 4] != 1 && a[i + 4] != 2) { return false; }
+        } else if op == 0 || (op > 4 && op != 10 && op != 11 && (op < 13 || op > 25)) { return false; }
+        i += 6;
+    }
+    if q < 6 || q > 65529 { return false; }
+    a[q] = 52;
+    a[q + 1] = 0;
+    a[q + 2] = 0;
+    let product = slice_fact(&mut a, 29, d, q, 1);
+    let next = slice_fact(&mut a, 10, product, d, 1);
+    let lo = slice_fact(&mut a, 19, product, x, 4);
+    let hi = slice_fact(&mut a, 18, x, next, 4);
+    if product == 0 || next == 0 || lo == 0 || hi == 0 || lo > 65529 || hi > 65529 { return false; }
+    a[lo + 5] = 1;
+    a[hi + 5] = 1;
+    // Open an implication on the same dividend. Append its original
+    // upper bound after both quotient premises. Only the consequent
+    // is negated by the counterexample branch builder.
+    if a[claim] != 24 { return false; }
+    let guard = a[claim + 1] as usize;
+    let result_term = a[claim + 2] as usize;
+    if guard < 6 || guard >= claim || result_term < 6 || result_term >= claim
+        || (a[guard] != 18 && a[guard] != 19) || a[guard + 1] != x as u64 { return false; }
+    let limit = a[guard + 2] as usize;
+    if limit < 6 || limit >= guard || a[limit] != 1 { return false; }
+    let op = a[guard];
+    let bound = slice_fact(&mut a, op, x, limit, 4);
+    if bound == 0 || bound > 65529 { return false; }
+    a[bound + 5] = 1;
+    return tree_graph(&a, result_term, &mut dst);
+}

@@ -205,6 +205,13 @@ seeds 106017 and 110061. For the previous parity sweep add
 See [shorter parity sweeps](../../docs/learn-adaptive.md#shorter-parity-sweeps)
 for the two-exception costs and fresh holdouts.
 
+Run `adaptive.py --sixteen-five --controls` to replay the five misses
+on those holdouts. Add `--previous /path/to/583ac54c/kamotsu` for the
+earlier parity sweep. The Rust example accepts `--sixteen-five`,
+`--seventeen-holdout` and `--seventeen-validation`. See
+[staggered intervals and shared guards](../../docs/learn-adaptive.md#staggered-intervals-and-shared-guards)
+for the measured costs and remaining misses.
+
 ## Fit the same calibration two ways
 
 Run these commands from the repository root. The first uses only

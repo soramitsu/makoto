@@ -42,15 +42,14 @@ def helpers(zeros, fp16, impl, header):
 @contextmanager
 def control(packet,model):
     if __package__:
-        from . import sail_preflight as gen, regenerated_tokens as census
+        from . import regenerated_tokens as census
     else:
-        import sail_preflight as gen
         import regenerated_tokens as census
     census.check(sha256(model).hexdigest()==MODEL,"different control emission")
     index=census.index(model)
     with TemporaryDirectory() as tmp:
         lib=Path(tmp)/"lib"
-        gen.stage_library(packet/"inputs/releases/sail-0.19.tbz",lib)
+        census.stage_library(packet/"inputs/releases/sail-0.19.tbz",lib)
         helpers(model[index["zZeros"]],model[index["zHaveFP16Ext"]],
                 (lib/"sail.c").read_bytes(),(lib/"sail.h").read_bytes())
     token=_SCOPE.set(True)
@@ -65,11 +64,10 @@ def observe():
     import os
     if __package__:
         from . import decode_bodies as decoder, execute_bodies as executor
-        from . import sail_preflight as gen, regenerated_tokens as census
+        from . import regenerated_tokens as census
     else:
         import decode_bodies as decoder
         import execute_bodies as executor
-        import sail_preflight as gen
         import regenerated_tokens as census
 
     def result(test, *args):
@@ -104,11 +102,11 @@ def observe():
     packet = os.environ.get("MAKOTO_PRIOR")
     if model and packet:
         root = Path(packet)
-        code = gen.read(Path(model), 512 << 20, MODEL)
+        code = census.read(Path(model), 512 << 20, MODEL)
         index = census.index(code)
         with TemporaryDirectory() as tmp:
             lib = Path(tmp)/"library"
-            gen.stage_library(root/"inputs/releases/sail-0.19.tbz", lib)
+            census.stage_library(root/"inputs/releases/sail-0.19.tbz", lib)
             results = changed((code[index["zZeros"]], code[index["zHaveFP16Ext"]],
                                (lib/"sail.c").read_bytes(), (lib/"sail.h").read_bytes()))
         with control(root, code):

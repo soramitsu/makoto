@@ -13,11 +13,22 @@ Run these from `formal/native/release` with the matching Makoto and Lean toolcha
 ./controls.sh checksum "$image" "$core"
 ```
 
-The Makoto checker locates and edits ARM64 words using the [case inventory](cases.json), renders the scalar, CRC and frame witnesses, and checks the rejection inventory. The [linked driver](../controls.sh) runs the native CRC, checksum and forward modes and the eight word control groups. It resolves declaration IDs, mapped instructions and the CRC table from the frozen image and Core. The [adapter](replay.py) still drives the frame, progress, scalar, container and memory observers. Each container control must first lift the original function. The other domain controls also check the reason for rejection.
+The [linked driver](../controls.sh) runs all mutation groups. Makoto reads
+the [case inventory](cases.json), maps Core declarations to linked code,
+changes the specified ARM64 words and checks the complete ordered results.
+The container and memory groups send the selected bytes to independent
+native interpreters. Every container control must first lift the original.
+The domain controls also check the specific reason for each rejection.
+
+Frame, progress and scalar controls use Python 3.12 for the independent
+[ARM and Core symbolic executions](../../core_verify.py). The interpreter
+receives both images and the function ID. Makoto selects the assignments,
+step bounds, expected verdicts and term projections. Lean and leanchecker
+replay each witness before the driver publishes the frame receipt.
 
 These are revision-specific controls. The optional Core argument selects the CRC wrapper from the retained ABI entry table. Without it, the command uses the original `_mk_fn70` symbol. The scalar, memory and container cases retain their historical instruction sites. An image with other encodings may fail before the corresponding mutation can be tested.
 
-Run `./controls/test.sh` for the standalone cases. Add `"$image" "$core"` to check the signed image with SHA-256 `7d46fe7a4e7144d98399eb103f6a0c0c2c9e2b92cea69ee861d52e2e8c00848d`. That test compares the two domain reports and four witness sources, checks the CRC dispatch, and confirms that the three stale historical layouts are rejected.
+Run `./controls/test.sh` for the standalone cases, including invalid observer ranges, changed progress bounds, unexpected memories and reordered frame receipts. Add `"$image" "$core"` to check the signed image with SHA-256 `7d46fe7a4e7144d98399eb103f6a0c0c2c9e2b92cea69ee861d52e2e8c00848d`. That test compares the two domain reports and four witness sources, checks the CRC dispatch, and confirms that the three stale historical layouts are rejected.
 
 ## Length, Text, UTF-8 and CRC16
 

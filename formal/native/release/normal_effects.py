@@ -13,13 +13,13 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
-from core_binding import encoded, run_checker
+from core_binding import encoded, execution_bounds, run_checker
 from core_verify import RELEASE_ENCODER, SELECTED
 from core_binding import crc16 as check_crc16, crc64_replay as check_crc64
 from macho import Image, PIN, linkage, proof_inventory, require, words
 from norito import digest, sha, write_json
 from native_suite import copy_proof, field_proof, proof_sources, text_object
-from release.acyclic_progress import compile_module, execution_bounds
+from release.acyclic_progress import compile_module
 from core_binding import crc_span as crc_wrapper
 from utf8 import run as check_utf8, source_utf8
 
@@ -73,7 +73,7 @@ def check_sha(image, core, out):
 
 def check_frames(image, core, out, *, imagefile, corefile, definitions):
     from core_binding import frame_replay
-    from release import header_contract
+    from core_binding import linked_range, range_source
     from core_binding import header_replay
 
     rows = [frame_replay("header", image, core, out / "header"),
@@ -86,8 +86,8 @@ def check_frames(image, core, out, *, imagefile, corefile, definitions):
         require(all((imagefile, corefile, definitions)), "streaming source bridge needs the exact release inputs")
         execution_bounds(image, core, out / "bounds")
         checked = header_replay("streaming", image, core, out / "bounded", out / "bounds")
-        crc = header_contract.linked_range(image, core, out / "range")
-        bridge = header_contract.range_source(imagefile, corefile, definitions, out / "range", out / "range-source")
+        crc = linked_range(image, core, out / "range")
+        bridge = range_source(imagefile, corefile, definitions, out / "range", out / "range-source")
         images = [r["image_sha256"] for r in (checked, crc, bridge)]
         rows.extend([
             {"name": "frame::inspect_header", "reachable_words": 2,

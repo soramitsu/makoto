@@ -162,7 +162,7 @@ def compare_head(args, proto, definition, body):
     return None
 
 
-def source_syntax(files):
+def source_syntax(files, *, locations=None):
     declarations, callers = {}, {}
     for path in source.INSTRUCTIONS:
         text = files[path]
@@ -185,6 +185,8 @@ def source_syntax(files):
             check(key in declarations and declarations[key].file == path, "unknown source target")
             actuals = [re.split(r", (?![^(]*\))", raw) if raw else [] for _,raw in calls]
             insert(callers, encode(m[1]), (key, actuals, body))
+            if locations is not None:
+                locations[encode(m[1])] = path, text.count("\n", 0, m.start(2))+1
     check(sum(len(re.findall(r"\bexecute_\w+", files[name])) for name in source.INSTRUCTIONS)
           == 2*2588+11269, "unaccounted Sail execution reference")
     check(len(callers) == 3939 and sum(len(a) for _,a,_ in callers.values()) == 11269

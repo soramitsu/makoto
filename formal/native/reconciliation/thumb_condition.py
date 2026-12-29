@@ -23,7 +23,7 @@ SCRIPTS = [
     "thumb_condition.c", "thumb_condition.py", "thumb_gate.py", "ThumbCondition.lean",
     "thumb_reset.py", "top_control.py", "top_lower.py", "top_reader.py",
     "top_native.py", "top_correction.py", "decode_syntax.py", "TopControl.lean", "dispatch_c.py",
-    "regenerated_tokens.py", "regenerated_binding.py", "sail_preflight.py",
+    "regenerated_tokens.py", "regenerated_binding.py",
     "branch_project.py", "path_evidence.py",
 ]
 

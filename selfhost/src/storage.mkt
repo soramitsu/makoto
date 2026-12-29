@@ -1,4 +1,6 @@
 use emit::series_kind;
+use symbols::sequence_item;
+use symbols::linear_in;
 use symbols::find_fn;
 use symbols::result_type_in;
 use lex::ident;
@@ -171,6 +173,27 @@ pub fn preserve(catalog: &[u64], s: &[u8], owner: usize, start: usize, capture: 
             print_str("(&prior_");
             variable(&s, binding);
             if capture { print_str(",1);\n"); } else { print_str(",0);\n"); }
+        }
+        // Never copy owners when preserving a record slice. Immutable
+        // slices can be read directly throughout the call.
+        if (kind == 16777508 || (series_kind(kind) == 2 && sequence_item(kind) >= 100)) && needs_prior(&s, binding, start) {
+            let item = sequence_item(kind);
+            if kind == 16777508 || (!owned_record_in(&catalog, &s, item) && !linear_in(&catalog, &s, item) && !atomic_state(&s, item)) {
+                if capture {
+                    emit_type(kind);
+                    print_str("prior_");
+                    variable(&s, binding);
+                    print_str("={0};SAVE_ROWS(prior_");
+                    variable(&s, binding);
+                    print_str(",");
+                    variable(&s, binding);
+                    print_str(");\n");
+                } else {
+                    print_str("free(prior_");
+                    variable(&s, binding);
+                    print_str(".data);\n");
+                }
+            }
         }
         if (kind == 49 || kind == 21 || kind == 17 || kind == 31 || kind == 14 || kind == 33 || kind == 37) && needs_prior(&s, binding, start) {
             if capture {

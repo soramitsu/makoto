@@ -3,7 +3,7 @@
 # the same selected instructions. Outputs are inputs to the Lean driver.
 set -eu
 usage() {
-    echo 'usage: linked.sh IMAGE CORE crc-writer|crc-reader|open-result|open-calls|open-stack|reader-controls|comparison-controls|writer-controls [SITE]' >&2
+    echo 'usage: linked.sh IMAGE CORE crc-writer|crc-reader|open-result|open-calls|header-observed|open-stack|reader-controls|comparison-controls|writer-controls [SITE]' >&2
     exit 2
 }
 [ "$#" -ge 3 ] || usage
@@ -12,7 +12,7 @@ case "$mode" in
     writer-controls)
         [ "$#" = 4 ] || usage
         case "$4" in ''|*[!0-9]*) usage ;; esac ;;
-    crc-writer|crc-reader|open-result|open-calls|open-stack|reader-controls|comparison-controls)
+    crc-writer|crc-reader|open-result|open-calls|header-observed|open-stack|reader-controls|comparison-controls)
         [ "$#" = 3 ] || usage ;;
     *) usage ;;
 esac
@@ -32,7 +32,7 @@ cp "$core" "$work/core"
 "$reader" ranges "$work/image" "$work/core" > "$work/ranges"
 case "$mode" in
     crc-writer|writer-controls) plan=writer name=seal_frame ;;
-    open-stack) plan=bounded name=inspect_header_bounded ;;
+    open-stack|header-observed) plan=bounded name=inspect_header_bounded ;;
     *)
         plan=reader name=open_frame
         if jq -e 'any(.fns[]; .name.module=="frame" and .name.name=="inspect_header_bounded")' "$work/core" >/dev/null; then
@@ -40,6 +40,16 @@ case "$mode" in
         fi ;;
 esac
 "$tables" select "$work/core" "$native/frame_trace/$plan.json" "$work/ranges" "$work/image" > "$work/selection"
+if [ "$mode" = header-observed ]; then
+    echo '[]' > "$work/links"
+    "$machine" "$name" "$work/selection" "$work/links" header-observed > "$work/trace"
+    jq -acSj --rawfile template "$release/term_projection/header_observed.lean.inc" \
+        --rawfile audit "$native/core_axioms.lean.inc" '.+{$template,$audit}' "$work/trace" > "$work/request"
+    "$project" header-observed "$work/request" > "$work/module"
+    jq -ec '{paths}' "$work/trace"
+    cat "$work/module"
+    exit 0
+fi
 if [ "$mode" = open-stack ]; then
     echo '[]' > "$work/links"
     "$machine" "$name" "$work/selection" "$work/links" bounded > "$work/trace"

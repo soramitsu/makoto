@@ -6,6 +6,64 @@ Ofuda octets and named certificate bytes. Every decoding of that Core
 has an entry and a unique terminating execution under the entry semantics.
 It also has the original all-input private procedure correctness property.
 
+## Scalar releases with observed arithmetic calls
+
+[ScalarHost.entryTotal](ScalarHostEntry.lean) proves the same entry
+conclusion for the original scan from direct verifier observations.
+[ScalarHost.structuredTotal](ScalarHostStructured.lean) handles a
+[structured main](CORE-VC-MIXED.md#which-entry-is-checked) that contributes
+its own obligations. It includes arithmetic, conditionals, ranked loops
+and calls with preconditions. It preserves the ordered call history
+and the all-procedure result.
+
+The [package check](ScalarHostRelease.lean) takes Core, Ofuda, Prelude
+and named witness bytes. It parses both documents, checks their original
+encodings, generates the goals, attaches evidence by name and verifies
+the package identities. It checks a rules-2 inventory and a single
+`main::main` entry. Every goal and receipt must have a matching
+[verified observation](ScalarHostSeries.lean).
+
+The [comparison](ScalarHostBoundary.lean) allows the verifier to use its
+own decoder, writer, syntax type and generator. On each consumed receipt
+it must agree on the decoded certificate, original canonical bytes and
+ordered matrices. The [direct protocol](ScalarHostVerifier.lean)
+checks the selector, identity, weights and branch count. Every paired
+matrix and weight vector must have an accepting host observation.
+No answer on an unrelated matrix is needed.
+
+The [arithmetic connection](ScalarHostMatrices.lean) uses the reviewed
+entry signature and erased kernel equations, together with the
+[storage history premise](FrameSlotHistory.lean). It derives a common
+sufficient Core replay budget across the observations. The proof can
+increase the arithmetic allowance of a replay plan while keeping its
+declaration IDs, branch hints, syntax depth and translation fuel fixed.
+It proves correctness without asserting that the original 4,096 or
+8,192 estimate always suffices.
+
+Use the [scalar host replay](scalar_host.sh) with Kamotsu, Lean 4.30.0
+and `leanchecker` from the repository root. The general proof needs
+no release archive. To reuse checked prerequisites from a previous
+run, append `--checked "$previous/lean"`. The launcher compares each
+source with its freshly collected copy and always rebuilds all nine
+scalar host modules.
+
+```sh
+work=$(mktemp -d)
+KAMOTSU="$PWD/target/release/kamotsu" bash formal/lean/audit/S1/scalar_host.sh \
+  --work "$work/host" --jobs 2
+```
+
+The [controls](ScalarHostControls.lean) check exact host words for
+negative coefficients, skipped weights and all-zero weights. Swapped
+vectors of unequal lengths, missing and trailing vectors, false verdicts and interpreter
+errors cannot supply the required observations.
+
+The remaining proof must connect actual Rust acceptance to these
+comparisons and histories, including the outer package fields, goal
+regeneration and ordered callback inputs. The result covers direct
+receipts in these two scalar languages. Other selectors and arbitrary
+Core programs remain open.
+
 ## What runs
 
 The [entry reader](CoreVCEntry.lean) consumes the entire body, including

@@ -21,6 +21,7 @@ use manifest::manifest_path;
 use manifest::manifest_valid;
 use manifest::manifest_strict;
 use manifest::manifest_public_edges;
+use manifest::manifest_public_dep;
 
 fn show(s: &[u8], p: usize) uses io {
     let end: usize = manifest_end(&s, p);
@@ -69,12 +70,18 @@ fn report(s: &[u8]) -> u8 uses io {
     }
     assert manifest_path(&s, j) == s.len() && manifest_dep(&s, j) == s.len();
     assert manifest_dep_count(&s) == j;
+    assert !manifest_public_dep(&s, j);
     if manifest_public_edges(&s) { print_str(" public"); }
     println();
     return 0;
 }
 
 fn main() -> u8 uses io {
+    let mixed = b"[package]\nname='app'\nversion='1.0.0'\nedition='2027'\n[toolchain]\nmakoto='0.2.0'\n[dependencies]\na={path='a'}\nb={path='b', visibility='public'}";
+    assert !manifest_public_dep(&mixed, 0);
+    assert manifest_public_dep(&mixed, 1);
+    assert !manifest_public_dep(&mixed, 2);
+    assert !manifest_public_dep(b"[package]\nname='app'\nversion='1.0.0'\nedition='2027'\n[toolchain]\nmakoto='0.2.0'\n[dependencies]\na={path='a',visibility='public'}\na={path='duplicate'}", 0);
     assert !manifest_02(b"[package]\nname='old'\nversion='1.0.0'\nedition='2027'\n[toolchain]\nmakoto='0.1.0'");
     assert manifest_02(b"[package]\nname='current'\nversion='1.0.0'\nedition='2027'\n[toolchain]\nmakoto='0.2.0'");
     let mut data: [u8; 65535] = [0; 65535];
@@ -138,11 +145,19 @@ $strict
 [library]
 modules = ['helper']
 TOML
+# Resolution checks whether the library exposes its private supplier.
+accept 'app strict +helper dep=dep' <<TOML
+$strict
+[library]
+modules = ['helper']
+[dependencies]
+dep = { path = 'dep' }
+TOML
 reject "$strict
 [library]
 modules = ['helper']
 [dependencies]
-dep = { path = 'dep' }"
+dep = { path = 'dep', visibility = 'private' }"
 accept 'app strict dep=dep public' <<TOML
 $strict
 [dependencies]

@@ -8,7 +8,7 @@ pending operations or unchecked destination agree.
 
 The completion stage in the [archive host](../operand_proofs.py) also
 rebuilds the original return summaries with the independent
-[return reader](../inner_returns.py). It compares the complete parent
+[return reader](../decoder_exits/README.md). It compares the complete parent
 module with the pinned bytes before proof replay. See the
 [reproduction instructions](../inner-paths.md#reproduction).
 

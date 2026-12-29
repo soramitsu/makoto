@@ -285,11 +285,10 @@ def reextract(bundle, root):
     old, new = (sources/side/"arm-v9.4-a" for side in ("old","new"))
     releases = sources/"releases"
     archive = releases/"sail-0.19.tbz"
-    preflight = pin.audit(old, new, releases/"sail-0.17.1.tbz", archive, bundle)
+    preflight = pin.preflight(old, new, releases/"sail-0.17.1.tbz", archive, bundle)
     prior = pin.read(bundle/"arm64/preflight/sail-preflight.json", 2 << 20,
                      "953c376f131162e16864d56aae0316243eacc91b681ce9af9d9d9bcee56ba8de")
-    check((json.dumps(preflight,sort_keys=True,separators=(",",":"))+"\n").encode() == prior,
-          "different preflight")
+    check(preflight == prior, "different preflight")
     tool = root/"toolchain"
     observed = root/"arm64/replay"
     with TemporaryDirectory(prefix="makoto-sail-library-") as tmp:

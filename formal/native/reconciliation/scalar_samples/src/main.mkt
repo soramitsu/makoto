@@ -1,0 +1,316 @@
+// Ordered scalar execution requests, observer source and first mismatch.
+mod sampling;
+
+use sampling::Param;
+use std::byte_fields::identifier;
+use std::byte_fields::word;
+use std::byte_pool::Pool;
+use std::byte_pool::intern;
+use std::byte_pool::line_counts;
+use std::byte_pool::pool;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::byte_writer::hexadecimal;
+use std::byte_writer::words64_le;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::bytes::copy;
+use std::decimal::digits;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::json::item;
+use std::json_object::checked;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::little_endian::load64;
+use std::source_text::replace_unique;
+
+struct Target {
+    name: Vec<u8>,
+    params: Vec<Param>,
+}
+
+fn token(data: &[u8]) -> bool {
+    match identifier(&data,0) {
+        Some(span) => span.start == 0 && span.end == data.len(),
+        None => false,
+    }
+}
+
+fn parameters(data: &[u8], pos: usize) -> Option<Vec<Param>> uses alloc {
+    let rows = array_offsets(&data,pos)?;
+    if rows.len() > 9 { return None; }
+    let mut out: Vec<Param> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = array_offsets(&data,rows[i])?;
+        if row.len() != 4 { return None; }
+        let name = string(&data,row[0])?;
+        let source = string(&data,row[2])?;
+        let ty = string(&data,row[3])?;
+        if !token(&name) { return None; }
+        let ok = vec_try_reserve(&mut out,1);
+        if !ok { return None; }
+        vec_push(&mut out,Param { name:name, source:source, ty:ty });
+    }
+    Some(out)
+}
+
+fn targets() -> Option<Vec<Target>> uses alloc,env,fs {
+    let raw = read_argument(2,1048576)?;
+    let data = checked(&raw)?;
+    let rows = array_offsets(&data,0)?;
+    if rows.len() == 0 || rows.len() > 256 { return None; }
+    let mut out: Vec<Target> = vec_new();
+    let mut seen = pool();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = array_offsets(&data,rows[i])?;
+        if row.len() != 2 { return None; }
+        let name = string(&data,row[0])?;
+        let id = intern(&mut seen,&name)?;
+        if !token(&name) || !starts_with(&name,b"zexecute_") || id != i { return None; }
+        let params = parameters(&data,row[1])?;
+        let ok = vec_try_reserve(&mut out,1);
+        if !ok { return None; }
+        vec_push(&mut out,Target { name:name, params:params });
+    }
+    Some(out)
+}
+
+fn inputs(rows: &[Target]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        for j in 0usize..192 {
+            let frame = sampling::frame(&rows[i].name,i,&rows[i].params,j)?;
+            words64_le(&mut out,&frame);
+        }
+    }
+    finish(out)
+}
+
+fn difference(rows: &[Target], a: &[u8], b: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if rows.len() > 256 || a.len() != rows.len()*192*272 || b.len() != a.len() { return None; }
+    let mut out = writer();
+    for i in 0usize..a.len() {
+        if i >= b.len() { return None; }
+        if a[i] == b[i] { continue; }
+        let frame = i/272;
+        let target = frame/192;
+        if target >= rows.len() || frame >= 49152 { return None; }
+        put(&mut out,b"[\"");
+        put(&mut out,&rows[target].name);
+        put(&mut out,b"\",");
+        number(&mut out,(frame%192) as u64);
+        put(&mut out,b",[");
+        let mut more = false;
+        for j in 0usize..34 {
+            let start = frame*272+j*8;
+            if start+8 > a.len() || start+8 > b.len() { return None; }
+            let x = load64(&a,start);
+            let y = load64(&b,start);
+            if x == y { continue; }
+            if more { put(&mut out,b","); }
+            put(&mut out,b"[");
+            number(&mut out,j as u64);
+            put(&mut out,b",\"0x");
+            hexadecimal(&mut out,x,0);
+            put(&mut out,b"\",\"0x");
+            hexadecimal(&mut out,y,0);
+            put(&mut out,b"\"]");
+            more = true;
+        }
+        put(&mut out,b"]]");
+        return finish(out);
+    }
+    copy(b"[]")
+}
+
+fn declaration(out: &mut Writer, required: &mut Pool, line: &[u8], external: bool)
+    -> Option<()> uses alloc {
+    intern(&mut required,&line)?;
+    if external { put(&mut out,b"extern "); }
+    put(&mut out,&line);
+    put(&mut out,b"\n");
+    Some(())
+}
+
+fn globals(out: &mut Writer, required: &mut Pool) -> Option<()> uses alloc {
+    let mut regs = writer();
+    put(&mut regs,b"static uint64_t *const gprs[]={");
+    for i in 0u64..31 {
+        let n = digits(i)?;
+        let line = std::template::render_one(b"uint64_t zR@0@;",&n)?;
+        declaration(&mut out,&mut required,&line,true)?;
+        if i != 0 { put(&mut regs,b","); }
+        put(&mut regs,b"&zR");
+        put(&mut regs,&n);
+    }
+    declaration(&mut out,&mut required,b"uint64_t zSP_EL0;",true)?;
+    declaration(&mut out,&mut required,b"bool zSPESampleInFlight;",true)?;
+    let text = finish(regs)?;
+    put(&mut out,&text);
+    put(&mut out,b"};\n");
+    Some(())
+}
+
+fn enumeration(tag: &[u8], names: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut line = writer();
+    put(&mut line,b"enum z");
+    put(&mut line,&tag);
+    put(&mut line,b" { ");
+    let mut at = 0usize;
+    while at < names.len()
+        decreases names.len()-at
+    {
+        let v = word(&names,at)?;
+        if !token(&names[v.start..v.end]) { return None; }
+        if at > 0 { put(&mut line,b", "); }
+        put(&mut line,b"z");
+        put(&mut line,&tag);
+        put(&mut line,b"_");
+        put(&mut line,&names[v.start..v.end]);
+        at = v.next;
+    }
+    put(&mut line,b" };");
+    finish(line)
+}
+
+fn enums(out: &mut Writer, required: &mut Pool, doc: &[u8]) -> Option<Pool> uses alloc {
+    let rows = array_offsets(&doc,0)?;
+    if rows.len() != 6 { return None; }
+    let mut types = pool();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let tag = string(&doc,item(&doc,rows[i],0))?;
+        let names = string(&doc,item(&doc,rows[i],1))?;
+        let id = intern(&mut types,&tag)?;
+        if !token(&tag) || names.len() == 0 || id != i { return None; }
+        let line = enumeration(&tag,&names)?;
+        declaration(&mut out,&mut required,&line,false)?;
+    }
+    Some(types)
+}
+
+fn width(params: &[Param]) -> Option<usize> {
+    for i in 0usize..params.len() {
+        if equal(&params[i].name,b"datasize") { return Some(i); }
+    }
+    None
+}
+
+fn call(row: &Target, index: usize, types: &Pool, cases: &mut Writer) -> Option<Vec<u8>> uses alloc {
+    let mut proto = writer();
+    let mut args = writer();
+    let mut gmp = false;
+    put(&mut cases,b"        case ");
+    number(&mut cases,index as u64);
+    put(&mut cases,b": ");
+    put(&mut proto,b"unit ");
+    put(&mut proto,&row.name);
+    put(&mut proto,b"(");
+    if row.params.len() == 0 {
+        put(&mut proto,b"unit");
+        put(&mut args,b"UNIT");
+    }
+    for j in 0usize..row.params.len() {
+        if j >= row.params.len() { return None; }
+        if j != 0 { put(&mut proto,b", "); put(&mut args,b","); }
+        let ty = copy(&row.params[j].ty)?;
+        put(&mut proto,&ty);
+        if equal(&ty,b"sail_int") {
+            if gmp { return None; }
+            gmp = true;
+            put(&mut cases,b"mpz_set_si(n,(int64_t)a[");
+            number(&mut cases,j as u64);
+            put(&mut cases,b"]); ");
+            put(&mut args,b"n");
+        } else if equal(&ty,b"sbits") {
+            if !equal(&row.params[j].source,b"bits('datasize)") { return None; }
+            let pos = width(&row.params)?;
+            put(&mut args,b"(sbits){a[");
+            number(&mut args,pos as u64);
+            put(&mut args,b"],a[");
+            number(&mut args,j as u64);
+            put(&mut args,b"]}");
+        } else {
+            if !equal(&ty,b"int64_t") && !equal(&ty,b"uint64_t") && !equal(&ty,b"bool") {
+                if ty.len() <= 6 || !starts_with(&ty,b"enum z") { return None; }
+                std::byte_pool::locate(&types,&ty[6..ty.len()])?;
+            }
+            put(&mut args,b"a[");
+            number(&mut args,j as u64);
+            put(&mut args,b"]");
+        }
+    }
+    let arguments = finish(args)?;
+    put(&mut cases,b"return ");
+    put(&mut cases,&row.name);
+    put(&mut cases,b"(");
+    put(&mut cases,&arguments);
+    put(&mut cases,b");");
+    put(&mut proto,b");");
+    finish(proto)
+}
+
+fn driver(rows: &[Target]) -> Option<Vec<u8>> uses alloc,env,fs {
+    let template = read_argument(3,16384)?;
+    let raw = read_argument(4,2048)?;
+    let tags = checked(&raw)?;
+    let abi = read_argument(5,1048576)?;
+    let model = read_argument(6,536870912)?;
+    let mut required = pool();
+    let mut out = writer();
+    let mut cases = writer();
+    globals(&mut out,&mut required)?;
+    let types = enums(&mut out,&mut required,&tags)?;
+    let mut a32 = 0usize;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if starts_with(&rows[i].name,b"zexecute_aarch32") {
+            if i != a32 { return None; }
+            a32 = i+1;
+        }
+        if i > 0 { put(&mut cases,b"\n"); }
+        let line = call(&rows[i],i,&types,&mut cases)?;
+        declaration(&mut out,&mut required,&line,false)?;
+    }
+    // Interior lines only. Both delimiters were required by the observer.
+    let counts = line_counts(&required,&model,true)?;
+    for i in 0usize..counts.len() { if i >= counts.len() || counts[i] == 0 { return None; } }
+    let declarations = finish(out)?;
+    let choices = finish(cases)?;
+    let end = digits(a32 as u64)?;
+    let a = replace_unique(&template,b"ABI",&abi)?;
+    let b = replace_unique(&a,b"DECLARATIONS\n",&declarations)?;
+    let c = replace_unique(&b,b"CASES",&choices)?;
+    replace_unique(&c,b"A32_END",&end)
+}
+
+fn run(mode: &[u8]) -> Option<Vec<u8>> uses alloc,env,fs {
+    let rows = targets()?;
+    if equal(&mode,b"inputs") { return inputs(&rows); }
+    if equal(&mode,b"driver") { return driver(&rows); }
+    if equal(&mode,b"difference") {
+        let expected = read_argument(3,16777216)?;
+        let actual = read_argument(4,16777216)?;
+        return difference(&rows,&expected,&actual);
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    let mode = match path_argument(1) { Some(d) => d, None => { return 1; }, };
+    match run(&mode) {
+        Some(data) => { print_bytes(&data); 0 },
+        None => {
+            if equal(&mode,b"difference") { eprint_bytes(b"wrong output length\n"); }
+            else { eprint_bytes(b"invalid scalar trial input or declaration\n"); }
+            1
+        },
+    }
+}

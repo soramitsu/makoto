@@ -1,0 +1,201 @@
+use std::bytes::equal;
+use std::bytes::concat;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::put_json;
+use std::byte_writer::decimal_words_le;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_members::object;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::encoded;
+use std::json_order::sorted_ascii;
+use std::json_text::compact;
+use std::file_args::read_argument;
+use projection::routines;
+
+fn json(i: usize) -> Option<Vec<u8>> uses alloc,fs,env {
+    let data = read_argument(i,67108864)?;
+    compact(&data)
+}
+
+fn coordinate(d: &[u8], row: usize, j: usize) -> Option<usize> {
+    let n = unsigned(&d,item(&d,row,j))?;
+    if n > 67108864 { return None; }
+    Some(n as usize)
+}
+
+// Reject aliases by name before restricting the symbols to the text
+// section. A second spelling for the same entry is checked by the
+// independent receipt reader when it attaches the instruction bounds.
+fn unique(image: &[u8], d: &[u8], symbols: &[usize], row: usize, name: &[u8]) -> Option<bool> {
+    for i in 0usize..symbols.len() {
+        if i >= symbols.len() { return None; }
+        let other = symbols[i];
+        if other == row { continue; }
+        let a = coordinate(&d,other,0)?;
+        let b = coordinate(&d,other,1)?;
+        if a >= b || b > image.len() { return None; }
+        if equal(&image[a..b],&name) { return Some(false); }
+    }
+    Some(true)
+}
+
+fn symbols(image: &[u8], d: &[u8], section: usize) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&d,field(&d,0,b"symbols"))?;
+    let functions = array_offsets(&d,field(&d,0,b"functions"))?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    let mut comma = false;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        if coordinate(&d,row,3)? != section { continue; }
+        let a = coordinate(&d,row,0)?;
+        let b = coordinate(&d,row,1)?;
+        if a >= b || b > image.len() { return None; }
+        if !unique(&image,&d,&rows,row,&image[a..b])? { continue; }
+        let pc = unsigned(&d,item(&d,row,2))?;
+        let mut found = false;
+        for j in 0usize..functions.len() {
+            if j >= functions.len() { return None; }
+            let r = functions[j];
+            if unsigned(&d,item(&d,r,0))? != pc { continue; }
+            if found { return None; }
+            found = true;
+            if count(&d,r)? == 1 { continue; }
+            let file = coordinate(&d,r,1)?;
+            let size = coordinate(&d,r,2)?;
+            if file > image.len() || size == 0 || size > image.len()-file { return None; }
+            if comma { put(&mut out,b","); }
+            comma = true;
+            let key = std::json_string::encode(&image[a..b])?;
+            put(&mut out,b"[");
+            put(&mut out,&key);
+            put(&mut out,b",");
+            number(&mut out,file as u64);
+            put(&mut out,b",");
+            number(&mut out,size as u64);
+            put(&mut out,b"]");
+        }
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn names(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&d,field(&d,0,b"fns"))?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        put_json(&mut out,&d,field(&d,rows[i],b"name"))?;
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn facts() -> Option<Vec<u8>> uses alloc,env,fs {
+    let index = json(2)?;
+    let entries = json(3)?;
+    let links = json(4)?;
+    let core = json(5)?;
+    let image = read_argument(6,67108864)?;
+    let s = unsigned(&index,field(&index,0,b"text"))?;
+    if s > 65535 { return None; }
+    let row = item(&index,field(&index,0,b"sections"),s as usize);
+    let base = encoded(&index,item(&index,row,2))?;
+    let size = encoded(&index,item(&index,row,3))?;
+    let offset = encoded(&index,item(&index,row,4))?;
+    let text = std::template::render_three(b"[@0@,@1@,@2@]",&base,&offset,&size)?;
+    let published = symbols(&image,&index,s as usize)?;
+    let ids = names(&core)?;
+    let mut out: Vec<u8> = vec_new();
+    add(&mut out,b"fns",&ids,false)?;
+    add(&mut out,b"entries",&entries,false)?;
+    add(&mut out,b"symbols",&published,false)?;
+    add(&mut out,b"text",&text,false)?;
+    add_value(&mut out,b"functions",&index,field(&index,0,b"functions"))?;
+    add_value(&mut out,b"imports",&links,field(&links,0,b"imports"))?;
+    add_value(&mut out,b"probes",&links,field(&links,0,b"probes"))?;
+    let report = object(&out)?;
+    sorted_ascii(&report)
+}
+
+// Feed the independent Text constructor observer exactly its own body
+// and linkage. Only its measured loop count goes into the progress goal.
+fn constructor(d: &[u8], image: &[u8]) -> Option<Vec<u8>> uses alloc,env,fs {
+    let bindings = json(4)?;
+    let rows = routines(&d,image.len())?;
+    let mut out: Vec<u8> = vec_new();
+    let mut found = false;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if !equal(&rows[i].name,b"\"text::empty\"") { continue; }
+        let a = rows[i].from;
+        let b = rows[i].stop;
+        if found || a >= b || b > image.len() || (b-a)%4 != 0 { return None; }
+        found = true;
+        let base = std::decimal::digits(rows[i].pc)?;
+        let mut words = writer();
+        decimal_words_le(&mut words,&image[a..b],false);
+        let code = finish(words)?;
+        add(&mut out,b"base",&base,false)?;
+        add(&mut out,b"code",&code,false)?;
+    }
+    if !found { return None; }
+    add_value(&mut out,b"bindings",&bindings,field(&bindings,0,b"bindings"))?;
+    add_value(&mut out,b"imports",&d,field(&d,0,b"imports"))?;
+    add_value(&mut out,b"probes",&d,field(&d,0,b"probes"))?;
+    object(&out)
+}
+
+fn output(mode: &[u8], doc: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let d = compact(&doc)?;
+    let ordered = if equal(&mode,b"width-output") { std::bytes::copy(&d)? } else { sorted_ascii(&d)? };
+    let published = std::json_text::indented(&ordered,2)?;
+    if equal(&mode,b"bounds-output") { return concat(&published,b"\n"); }
+    let entries = encoded(&d,field(&d,0,b"entries"))?;
+    let summary = std::json_display::diagnostic(&entries)?;
+    let line = concat(&summary,b"\n")?;
+    let all = concat(&line,&published)?;
+    concat(&all,b"\n")
+}
+
+pub fn execute(mode: &[u8]) -> Option<Vec<u8>> {
+    if mode.len() == 0 { return None; }
+    let mut extra = [0u8;1];
+    if equal(&mode,b"facts") {
+        let tail = os_arg(7,&mut extra);
+        if tail != -2 { return None; }
+        return facts();
+    }
+    let data = read_argument(2,67108864)?;
+    if equal(&mode,b"constructor") {
+        let tail = os_arg(5,&mut extra);
+        if tail != -2 { return None; }
+        let image = read_argument(3,67108864)?;
+        let d = compact(&data)?;
+        return constructor(&d,&image);
+    }
+    let tail = os_arg(3,&mut extra);
+    if tail != -2 { return None; }
+    if equal(&mode,b"core") {
+        let canonical = sorted_ascii(&data)?;
+        return std::json_text::spaced(&canonical);
+    }
+    if equal(&mode,b"basenames") || equal(&mode,b"hashes") {
+        return std::file_manifest::hashes(&data,equal(&mode,b"basenames"),67108864);
+    }
+    if equal(&mode,b"width-output") || equal(&mode,b"bounds-output") || equal(&mode,b"output") {
+        return output(&mode,&data);
+    }
+    None
+}

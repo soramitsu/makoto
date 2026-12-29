@@ -1,0 +1,149 @@
+// Independent of the completion reader's label-to-ticket algorithm.
+// All Lean fragments below use fixed constructors and decimal indices.
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::entry;
+use std::byte_pool::size;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::json::item;
+use std::json::count;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_object::Index;
+use std::json_object::index;
+
+fn numbers(table: &Index) -> Option<Pool> uses alloc {
+    let mut ids = pool();
+    for i in 0usize..table.keys.len() {
+        if i >= table.keys.len() { return None; }
+        let a = table.keys[i].start;
+        let b = table.keys[i].end;
+        if a >= b || b > table.names.len() { return None; }
+        let key = intern(&mut ids,&table.names[a..b])?;
+        if key != i { return None; }
+    }
+    Some(ids)
+}
+
+fn header(out: &mut Writer, key: &[u8], ty: &[u8], i: usize) uses alloc {
+    if i%32 != 0 {
+        put(&mut out,b",\n");
+    } else {
+        if i > 0 { put(&mut out,b"]\n"); }
+        put(&mut out,b"def ");
+        put(&mut out,&key);
+        number(&mut out,(i/32) as u64);
+        put(&mut out,b" : List ");
+        put(&mut out,&ty);
+        put(&mut out,b" := [");
+    }
+}
+
+fn flatten(out: &mut Writer, key: &[u8], ty: &[u8], n: usize) uses alloc {
+    if n > 0 { put(&mut out,b"]\n"); }
+    put(&mut out,b"def ");
+    put(&mut out,&key);
+    put(&mut out,b" : List ");
+    put(&mut out,&ty);
+    put(&mut out,b" := [");
+    for i in 0usize..n {
+        if i%32 != 0 { continue; }
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,&key);
+        number(&mut out,(i/32) as u64);
+    }
+    put(&mut out,b"].flatten");
+}
+
+fn bodies(d: &[u8], table: &Index, ids: &Pool) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    for i in 0usize..table.keys.len() {
+        if i >= table.keys.len() { return None; }
+        let edges = array_offsets(&d,table.keys[i].value)?;
+        header(&mut out,b"closed",b"Body",i);
+        put(&mut out,b"⟨false, [");
+        for j in 0usize..edges.len() {
+            if j >= edges.len() { return None; }
+            let name = string(&d,edges[j])?;
+            let id = locate(&ids,&name)?;
+            if j > 0 { put(&mut out,b", "); }
+            number(&mut out,id as u64);
+        }
+        put(&mut out,b"]⟩");
+    }
+    flatten(&mut out,b"closed",b"Body",table.keys.len());
+    finish(out)
+}
+
+fn ops(out: &mut Writer, d: &[u8], pos: usize) -> Option<()> uses alloc {
+    let xs = array_offsets(&d,pos)?;
+    put(&mut out,b"[");
+    for i in 0usize..xs.len() {
+        if i >= xs.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        let op = xs[i];
+        if is_value(&d,op,b"\"join\"") { put(&mut out,b".join"); }
+        else if is_value(&d,op,b"\"drop\"") { put(&mut out,b".drop"); }
+        else if is_value(&d,op,b"\"skip\"") { put(&mut out,b".skip"); }
+        else if is_value(&d,op,b"\"copy\"") { put(&mut out,b".copy"); }
+        else { return None; }
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn exits(d: &[u8], ids: &Pool) -> Option<Pool> uses alloc {
+    let steps = array_offsets(&d,item(&d,0,1))?;
+    let mut seen = pool();
+    for i in 0usize..steps.len() {
+        if i >= steps.len() || count(&d,steps[i])? != 3 { return None; }
+        let target = string(&d,item(&d,steps[i],0))?;
+        let pending = item(&d,steps[i],2);
+        let mut row = writer();
+        put(&mut row,b"⟨");
+        ops(&mut row,&d,item(&d,steps[i],1))?;
+        if is_value(&d,pending,b"null") {
+            let id = locate(&ids,&target)?;
+            put(&mut row,b", .inr ");
+            number(&mut row,id as u64);
+        } else {
+            put(&mut row,b", .inl ");
+            ops(&mut row,&d,pending)?;
+        }
+        put(&mut row,b"⟩");
+        let summary = finish(row)?;
+        let id = intern(&mut seen,&summary)?;
+    }
+    Some(seen)
+}
+
+pub fn render(data: &[u8], template: &[u8]) -> Option<Vec<u8>> {
+    if count(&data,0)? != 2 { return None; }
+    let table = index(&data,item(&data,0,0))?;
+    let ids = numbers(&table)?;
+    let closed = bodies(&data,&table,&ids)?;
+    let rows = exits(&data,&ids)?;
+    let mut out = writer();
+    for i in 0usize..size(&rows) {
+        let row = entry(&rows,i)?;
+        header(&mut out,b"summaries",b"Exit",i);
+        put(&mut out,&row);
+    }
+    flatten(&mut out,b"summaries",b"Exit",size(&rows));
+    let summaries = finish(out)?;
+    let source = std::template::render_two(&template,&closed,&summaries)?;
+    let mut report = writer();
+    number(&mut report,size(&rows) as u64);
+    put(&mut report,b"\n");
+    put(&mut report,&source);
+    let raw = finish(report)?;
+    if raw.len() < 2 { return None; }
+    Some(raw)
+}

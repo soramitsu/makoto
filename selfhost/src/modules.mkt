@@ -52,7 +52,6 @@ fn frame_marker(s: &[u8], p: usize) -> bool {
 fn file_of(catalog: &[u64], s: &[u8], item: usize) -> usize {
     let mut p: usize = skip(&s, 0);
     let mut file: usize = 0;
-    if !at(&s, p, b"mod") { return 0; }
     if catalog.len() > 0 { return indexed_section(&catalog, &s, item, 0); }
     while p < item && p < s.len()
         decreases s.len() - p
@@ -116,7 +115,14 @@ fn lookup_path(catalog: &[u64], s: &[u8], start: usize, name: usize) -> usize {
 }
 
 fn imported_path(catalog: &[u64], s: &[u8], file: usize, name: usize) -> usize {
-    if file == 0 { return lookup_path(&catalog, &s, root_items(&s), name); }
+    if file == 0 {
+        // The compiler validates the mod prefix before resolving names.
+        // The first section contains every root import and no module
+        // import. A missing catalog still needs the lexical walk.
+        let path = indexed_name(&catalog, &s, 0, name, false);
+        if path != 0 { return path; }
+        return lookup_path(&catalog, &s, root_items(&s), name);
+    }
     return lookup_path(&catalog, &s, next(&s, interface(&catalog, &s, file, true)), name);
 }
 
@@ -161,6 +167,12 @@ fn exported_item(s: &[u8], module: usize, name: usize, kind: usize) -> usize {
 // An import cannot shadow a declaration in its own implementation
 // or companion. Ignore nested blocks, including fields of records.
 fn local_item(s: &[u8], file: usize, name: usize) -> bool {
+    return local_conflict(&s, file, name, s.len());
+}
+
+// A declaration checks the same namespace as an import, excluding only
+// its own token. A distinct declaration with the same spelling conflicts.
+fn local_conflict(s: &[u8], file: usize, name: usize, excluded: usize) -> bool {
     let mut p: usize = skip(&s, 0);
     if file != 0 { p = next(&s, file); }
     while p < s.len() && !frame_marker(&s, p)
@@ -168,7 +180,7 @@ fn local_item(s: &[u8], file: usize, name: usize) -> bool {
     {
         let prior: usize = p;
         if at(&s, p, b"fn") || at(&s, p, b"const") || at(&s, p, b"type") || at(&s, p, b"struct") || at(&s, p, b"enum") || at(&s, p, b"lemma") {
-            if same_token(&s, next(&s, p), name) { return true; }
+            if next(&s, p) != excluded && same_token(&s, next(&s, p), name) { return true; }
         }
         if at(&s, p, b"{") { p = body_close(&s, p); }
         p = next(&s, p);
@@ -180,13 +192,16 @@ fn local_item(s: &[u8], file: usize, name: usize) -> bool {
 // A companion can add imports to its implementation's namespace. Even
 // unused imports must name an exported item and may not shadow a binding.
 fn interface_import(catalog: &[u64], s: &[u8], file: usize, p: usize) -> usize {
-    let current: usize = interface(&catalog, &s, file, false);
+    let mut current: usize = interface(&catalog, &s, file, false);
+    if at(&s, file, b"main") { current = 0; }
     if current >= s.len() || !at(&s, p, b"use") { return s.len(); }
     let path: usize = next(&s, p);
     let name: usize = imported_name(&s, p);
     if !ident(&s, path) || !at(&s, next(&s, path), b"::") || !ident(&s, name) || !at(&s, next(&s, name), b";") { return s.len(); }
+    let mut imports = next(&s, current);
+    if current == 0 { imports = root_items(&s); }
     if lookup_path(&catalog, &s, next(&s, file), name) != path
-        || lookup_path(&catalog, &s, next(&s, current), name) < s.len() || same_token(&s, file, path) { return s.len(); }
+        || lookup_path(&catalog, &s, imports, name) < s.len() || same_token(&s, file, path) { return s.len(); }
     if local_item(&s, current, name) || local_item(&s, file, name) { return s.len(); }
     let dest: usize = interface(&catalog, &s, path, false);
     let companion: usize = interface(&catalog, &s, path, true);
@@ -239,6 +254,7 @@ pub fn visible(catalog: &[u64], s: &[u8], owner: usize, decl: usize) -> bool {
 
 fn exported(s: &[u8], file: usize, name: usize) -> bool {
     let mut p: usize = next(&s, file);
+    if file == 0 { p = root_items(&s); }
     while p < s.len() && !frame_marker(&s, p)
         decreases s.len() - p
     {
@@ -348,7 +364,10 @@ pub fn acyclic(s: &[u8]) -> bool {
         if step <= p { return false; }
         if frame_marker(&s, p) {
             src = module_slot(&s, &modules, n, next(&s, step));
-            if src >= n { return false; }
+            // As with the binary body before the first frame, no module
+            // can import the root. Its proof cannot form a return edge.
+            if src >= n && (!at(&s, next(&s, step), b"main")
+                || (!at(&s, step, b"spec") && !at(&s, step, b"proof"))) { return false; }
         } else if src < n && at(&s, step, b"::") {
             let dst: usize = module_slot(&s, &modules, n, p);
             // Enum variants and machine constants are not module paths.
@@ -767,6 +786,7 @@ pub fn private_constant(catalog: &[u64], s: &[u8], p: usize, proto: bool) -> usi
 // imported model. A frame marker closes the local declaration scope.
 fn local_spec(s: &[u8], section: usize, name: usize) -> usize {
     let mut p: usize = next(&s, section);
+    if section == 0 { p = skip(&s, 0); }
     while p < s.len() && !frame_marker(&s, p)
         decreases s.len() - p
     {
@@ -814,7 +834,12 @@ fn proof_model(catalog: &[u64], s: &[u8], file: usize, owner: usize, name: usize
 pub fn spec_target(catalog: &[u64], s: &[u8], owner: usize, name: usize) -> usize {
     if owner >= s.len() || name >= s.len() { return s.len(); }
     let file: usize = file_of(&catalog, &s, owner);
-    if file == 0 || file >= s.len() { return s.len(); }
+    if file == 0 {
+        let root = local_spec(&s, 0, name);
+        if root >= s.len() { return s.len(); }
+        return root;
+    }
+    if file >= s.len() { return s.len(); }
     let local: usize = local_spec(&s, interface(&catalog, &s, file, false), name);
     if local < s.len() { return local; }
     let contract: usize = local_spec(&s, interface(&catalog, &s, file, true), name);
@@ -858,6 +883,7 @@ pub fn lemma_target(catalog: &[u64], s: &[u8], owner: usize, name: usize, path: 
                 let mut accessible = public && same_token(&s, proof_file, path);
                 if path >= s.len() {
                     accessible = same_token(&s, proof_file, origin)
+                        || (origin == 0 && at(&s, proof_file, b"main"))
                         || (public && visible(&catalog, &s, owner, candidate));
                 }
                 if accessible {
@@ -890,13 +916,33 @@ pub fn predicate_item(catalog: &[u64], s: &[u8], keyword: usize) -> usize {
     // Reject local definitions and explicit imports in the implementation.
     // Companion imports have already been checked by interface_imports.
     let executable: usize = find_fn(&catalog, &s, name);
+    let module: usize = file_of(&catalog, &s, name);
+    if module > 0 && at(&s, module, b"main") {
+        // The reserved proof section belongs to the entry point.
+        // Its lemmas cannot shadow a root item or an explicit import.
+        if at(&s, name, b"main") || local_item(&s, 0, name)
+            || imported_path(&catalog, &s, 0, name) < s.len()
+            || imported_path(&catalog, &s, module, name) < s.len() { return s.len(); }
+        let model = spec_target(&catalog, &s, name, name);
+        if item == keyword {
+            if model < s.len() || lemma_target(&catalog, &s, name, name, s.len()) != name { return s.len(); }
+        } else if model != name { return s.len(); }
+        return closing(&s, body_start_in(&catalog, &s, name));
+    }
+    if module == 0 {
+        // The root has no companion or outward visibility. Reject an
+        // imported, executable or repeated name before checking its body.
+        if item == keyword || at(&s, name, b"main") || imported_path(&catalog, &s, 0, name) < s.len()
+            || local_conflict(&s, 0, name, name)
+            || local_spec(&s, 0, name) != name { return s.len(); }
+        return closing(&s, body_start_in(&catalog, &s, name));
+    }
     if executable < s.len() {
         if same_module(&catalog, &s, name, executable) { return s.len(); }
         let file: usize = file_of(&catalog, &s, name);
         let body: usize = interface(&catalog, &s, file, false);
         if body >= s.len() || imported(&s, next(&s, body), s.len(), name) { return s.len(); }
     }
-    let module: usize = file_of(&catalog, &s, name);
     if interface(&catalog, &s, module, true) >= s.len() || imported_path(&catalog, &s, module, name) < s.len() { return s.len(); }
     let predicate: usize = spec_target(&catalog, &s, name, name);
     if item == keyword {
@@ -1005,7 +1051,7 @@ fn contract_item(catalog: &[u64], s: &[u8], file: usize, item: usize) -> usize {
     if at(&s, p, b"example") {
         p = next(&s, p);
         let subject: usize = find_fn(&catalog, &s, p);
-        if subject >= s.len() || !same_token(&s, file_of(&catalog, &s, subject), file) { return s.len(); }
+        if subject >= s.len() || !same_module(&catalog, &s, subject, p) { return s.len(); }
         if !example_relation(&catalog, &s, subject, next(&s, p)) { return s.len(); }
     } else {
         let annotation = contract_attribute(&s, p);
@@ -1043,7 +1089,8 @@ fn contract_item(catalog: &[u64], s: &[u8], file: usize, item: usize) -> usize {
         if impl_name >= s.len() { return s.len(); }
         if alloc_check && !allocation_origin(&catalog, &s, impl_name, 16) { return s.len(); }
         let origin: usize = file_of(&catalog, &s, impl_name);
-        if origin == 0 || !same_token(&s, origin, file) || public != exported(&s, origin, impl_name) { return s.len(); }
+        if !same_module(&catalog, &s, impl_name, p) || public != exported(&s, origin, impl_name) { return s.len(); }
+        if origin == 0 && (at(&s, p, b"main") || model || alloc_check) { return s.len(); }
         if model {
             if function_effects(&catalog, &s, impl_name) != 0 { return s.len(); }
             // A test has no model, even when its signature matches.
@@ -1269,7 +1316,8 @@ pub fn companions(catalog: &[u64], s: &[u8], first: usize) -> bool {
 // Within a companion stream, s.len() means success. Keep the offset
 // of the current declaration when its parser returns the end sentinel.
 pub fn companion_error(catalog: &[u64], s: &[u8], first: usize) -> usize {
-    if first >= s.len() || !at(&s, skip(&s, 0), b"mod") { return 0; }
+    if first >= s.len() { return 0; }
+    let mut main_seen = false;
     let mut p: usize = first;
     while p < s.len()
         decreases s.len() - p
@@ -1277,9 +1325,20 @@ pub fn companion_error(catalog: &[u64], s: &[u8], first: usize) -> usize {
         let before: usize = p;
         if !at(&s, p, b"#") || !at(&s, next(&s, p), b"spec") { return p; }
         let file: usize = next(&s, next(&s, p));
-        if !ident(&s, file) || !companion_file(&s, first, file) { return p; }
-        p = interface_imports(&catalog, &s, file);
-        if p >= s.len() || frame_marker(&s, p) { return before; }
+        let binary = at(&s, file, b"main");
+        let bare = binary && frame_marker(&s, next(&s, file));
+        if binary {
+            if main_seen { return p; }
+            main_seen = true;
+        }
+        if bare {
+            p = next(&s, file);
+            if !at(&s, p, b"#") || !at(&s, next(&s, p), b"proof") { return before; }
+        } else {
+            if !binary && (!ident(&s, file) || !companion_file(&s, first, file)) { return p; }
+            p = interface_imports(&catalog, &s, file);
+            if p >= s.len() || frame_marker(&s, p) { return before; }
+        }
         while p < s.len() && !frame_marker(&s, p)
             decreases s.len() - p
         {
@@ -1292,12 +1351,14 @@ pub fn companion_error(catalog: &[u64], s: &[u8], first: usize) -> usize {
         if at(&s, p, b"#") && at(&s, next(&s, p), b"proof") {
             let module_name: usize = next(&s, next(&s, p));
             if !same_token(&s, file, module_name) { return p; }
+            if bare && !at(&s, next(&s, module_name), b"lemma") { return p; }
             p = proof_prefix(&catalog, &s, module_name);
             if p >= s.len() || at(&s, p, b"#") { return before; }
             while p < s.len() && !at(&s, p, b"#")
                 decreases s.len() - p
             {
                 let prior: usize = p;
+                if bare && !at(&s, p, b"lemma") { return prior; }
                 if at(&s, p, b"pub") { p = next(&s, p); }
                 // Resolve both models and lemmas against this module
                 // and its explicit imports. An unrelated private function

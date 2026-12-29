@@ -1,3 +1,5 @@
+mod witnesses;
+mod domains;
 use std::little_endian::store32;
 use std::hex::append_u64;
 use std::json_string::encode;
@@ -705,6 +707,12 @@ fn scalar(out: &mut Buffer, c: &[u8], d: &[u8]) -> Option<bool>
         &mut out,
         b"import Std.Tactic.BVDecide\nset_option maxRecDepth 65536\nset_option maxHeartbeats 2000000\nset_option linter.unusedVariables false\n",
     );
+    if std::json::count(&d,sides)? != 2 { return None; }
+    for i in 0usize..2usize {
+        let row = item(&d,sides,i);
+        if !is_value(&d,field(&d,row,b"memory"),b"true") ||
+           !is_value(&d,field(&d,row,b"extra"),b"[]") { return None; }
+    }
     scalar_side(&mut out, &c, k, &d, item(&d, sides, 0), b"original", b"true")?;
     scalar_side(&mut out, &c, k, &d, item(&d, sides, 1), b"mutated", b"false")?;
     Some(true)
@@ -794,6 +802,11 @@ fn context(out: &mut Buffer) -> Option<bool> uses alloc,env,fs {
         }
         let transfers = std::json_members::object(&calls)?;
         std::json_members::add(&mut fields,b"transfers",&transfers,false)?;
+    } else if equal(&group,b"memory") || equal(&group,b"container") {
+        let links = compact(&auxiliary)?;
+        let symbols = domains::symbols(&links)?;
+        std::json_members::add(&mut fields,b"imports",&symbols,false)?;
+        std::json_members::add_value(&mut fields,b"bindings",&links,field(&links,0,b"imports"))?;
     } else if auxiliary.len() != 0 { return None; }
     let selected = std::json_members::object(&entries)?;
     std::json_members::add(&mut fields,b"entries",&selected,false)?;
@@ -824,6 +837,26 @@ fn crc_entry(out: &mut Buffer, raw: &[u8], target: &[u8]) -> Option<bool> uses a
     crc(&mut out,&code,&addresses)
 }
 
+fn observation(out: &mut Buffer, c: &[u8], d: &[u8], image: &[u8]) -> Option<bool> uses alloc {
+    let id = ident(&d,0,b"index")?;
+    if id >= 8 { return None; }
+    let row = case_at(&c,&d,id as usize)?;
+    let name = text(&c,field(&c,row,b"caller"))?;
+    let routine = field(&d,field(&d,0,b"entries"),&name);
+    let base = field_num(&d,routine,1)?;
+    let size = field_num(&d,routine,2)?;
+    let start = file_at(&d,base)?;
+    if size < 4 || size > 67108864 || base > u64::MAX-67108864 ||
+       start > image.len() || size as usize > image.len()-start { return None; }
+    let stop = start+size as usize;
+    if file_at(&d,base+(size-4))? != stop-4 { return None; }
+    let plan = domains::plan(&d,&name,base,&image[start..stop])?;
+    put(&mut out,&plan);
+    put(&mut out,b"\n");
+    put(&mut out,&image[start..stop]);
+    Some(out.ok)
+}
+
 fn dispatch(out: &mut Buffer) -> Option<bool>
     uses alloc, io, env, fs
 {
@@ -833,9 +866,25 @@ fn dispatch(out: &mut Buffer) -> Option<bool>
         return None;
     }
     if equal(&cmd[0..n as usize],b"context") { return context(&mut out); }
+    if equal(&cmd[0..n as usize],b"receipt") {
+        let mut tail = [0u8;1];
+        let more = os_arg(7,&mut tail);
+        if more != -2 { return None; }
+        let raw = input(2)?;
+        let sites = input(3)?;
+        let cases = compact(&raw)?;
+        let table = compact(&sites)?;
+        let image = input(4)?;
+        let core = input(5)?;
+        let witness = input(6)?;
+        let data = witnesses::receipt(&cases,&table,&image,&core,&witness)?;
+        put(&mut out,&data);
+        return Some(out.ok);
+    }
+    let observing = equal(&cmd[0..n as usize], b"observe");
     let changing = equal(&cmd[0..n as usize], b"edit");
     let mut extra = [0u8; 1];
-    let more = os_arg(if changing { 5 } else { 4 }, &mut extra);
+    let more = os_arg(if changing || observing { 5 } else { 4 }, &mut extra);
     if more != -2 {
         return None;
     }
@@ -848,6 +897,15 @@ fn dispatch(out: &mut Buffer) -> Option<bool>
         return Some(out.ok);
     }
     let c = compact(&a)?;
+    if equal(&cmd[0..n as usize],b"pair") {
+        let data = witnesses::pair(&c,&d)?;
+        put(&mut out,&data);
+        return Some(out.ok);
+    }
+    if observing {
+        let data = input(4)?;
+        return observation(&mut out,&c,&d,&data);
+    }
     if changing {
         let mut data = input(4)?;
         edit(&mut out, &c, &d, &mut data)?;

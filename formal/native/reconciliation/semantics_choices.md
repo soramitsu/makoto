@@ -22,7 +22,9 @@ The native observations establish reachable differing post-states on these two b
 
 ## Replay
 
-From the repository root with the qualified inputs present, run
+Use Kamotsu built from this checkout. The [observer fixture](mops_observer/README.md)
+checks the driver without an archive. From the repository root with
+the qualified inputs present, run
 
 ```sh
 e=target/services-02
@@ -34,7 +36,11 @@ python3.12 -OBS "$d/semantics_choices.py" \
   --archive "$e/qualification-semantics-20261222/choices"
 ```
 
-The portable command checks the pinned proofs, dispatch inputs, alternate source, expected observations and sealed receipt without Lean or native execution. A fresh run on the qualified Darwin ARM64 toolchain needs Lean 4.30.0, `leanchecker`, the provisional build and GMP.
+The portable command uses the Makoto readers to check the pinned proofs,
+dispatch inputs, alternate source, expected observations and sealed
+receipt without running Lean or the Arm models. A fresh run on the
+qualified Darwin ARM64 toolchain needs Lean 4.30.0, `leanchecker`, the
+provisional build and GMP.
 
 ```sh
 work=$(mktemp -d)

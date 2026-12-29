@@ -1,7 +1,8 @@
 """A scalar integer oracle for the selected A64 float/integer conversions."""
 from dataclasses import dataclass
+import json
 
-from integrated_memory_trials import mov
+from operand_proofs import run_checker, serialized
 from execution_dimensions import check
 
 FORMATS = {16:(5,10),32:(8,23),64:(11,52)}
@@ -111,7 +112,7 @@ def pack(base,d,n):
     return base|(n<<5)|d
 
 
-def load_vector(n,low,high=0):
+def load_vector(mov,n,low,high=0):
     out = mov(27,low)+[pack(DLOW,n,27)]
     if high:
         out += mov(27,high)+[pack(DHIGH,n,27)]
@@ -150,7 +151,24 @@ def integers(size):
     return sorted({(sign*n)&((1<<size)-1) for sign in (-1,1) for n in values})
 
 
+def moves(pairs):
+    return json.loads(run_checker("reconciliation/mops_trials", ["moves"], [serialized(pairs)]))
+
+
 def programs(forms):
+    # Encode the distinct initializers together so repeated control values
+    # and the full binary16 sweep do not require per-word processes.
+    requests = {}
+    def gather(reg,value):
+        requests[reg,value] = None
+        return []
+    for _ in _programs(forms,gather):
+        pass
+    words = dict(zip(requests,moves(list(requests)),strict=True))
+    yield from _programs(forms,lambda reg,value: words[reg,value])
+
+
+def _programs(forms,mov):
     entries = list(forms.values())
     for f in entries:
         for disabled in (False,True):
@@ -162,9 +180,9 @@ def programs(forms):
         if not (f.valid and f.op.startswith("mov")):
             continue
         for d,n in ((1,2),(1,1),(31,1),(1,31),(31,31)):
-            code = load_vector(n,0xbff812fed0563f80,0xee117011cab3f989)
+            code = load_vector(mov,n,0xbff812fed0563f80,0xee117011cab3f989)
             if d!=n:
-                code += load_vector(d,0x25ac668900112233,0x9defa0fa66776621)
+                code += load_vector(mov,d,0x25ac668900112233,0x9defa0fa66776621)
             if n!=31:
                 code += mov(n,0x23456789cdefbda5)
             yield "move",code+[pack(f.word,d,n)]
@@ -175,7 +193,7 @@ def programs(forms):
             if value&((1<<(width-1))-1) in (0,1,(1<<FORMATS[width][1])-1):
                 controls.append(FZ16 if width==16 else FZ)
             for fpcr in controls:
-                code = mov(24,13<<28)+[NZCV|24]+load_vector(31,value)
+                code = mov(24,13<<28)+[NZCV|24]+load_vector(mov,31,value)
                 if fpcr:
                     code += mov(24,fpcr)+[FPCR|24]
                 for j,f in enumerate(candidates):
@@ -185,7 +203,7 @@ def programs(forms):
         targets = [f for f in entries if f.valid and f.isize==width and f.op=="to_fp"]
         for source in [*integers(width),None]:
             for merge in (False,True):
-                code = load_vector(3,0x1122334455667788,0x99aabbccddeeff00)
+                code = load_vector(mov,3,0x1122334455667788,0x99aabbccddeeff00)
                 if source is not None:
                     code += mov(2,source|((0xcafe<<48) if width==32 else 0))
                 for rm in range(4):
@@ -193,8 +211,8 @@ def programs(forms):
                     for f in targets:
                         code.extend([FPSR|31,pack(f.word,3,31 if source is None else 2)])
                 yield "merge" if merge else "to_fp",code
-    yield "sticky",mov(15,1<<27)+[FPSR|15]+load_vector(0,0x3ff8000000000000)+[
-        pack(JS,31,0)]+load_vector(0,0x7ff0000000000000)+[pack(JS,31,0)]
+    yield "sticky",mov(15,1<<27)+[FPSR|15]+load_vector(mov,0,0x3ff8000000000000)+[
+        pack(JS,31,0)]+load_vector(mov,0,0x7ff0000000000000)+[pack(JS,31,0)]
 
 class Machine:
     def __init__(self,forms,counts):
@@ -284,9 +302,10 @@ def exhaustive(forms):
     tail = [pack(0x1ee70000,31,0)]
     for j,f in enumerate(targets):
         tail += [FPSR|31,pack(f.word,j+1,31)]
+    initializers = moves([[0,n] for n in range(1<<16)])
     for start in range(0,1<<16,12):
         code = []
         for n in range(start,min(1<<16,start+12)):
-            code.extend(mov(0,n))
+            code.extend(initializers[n])
             code.extend(tail)
         yield "binary16",code

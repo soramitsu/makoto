@@ -1,0 +1,220 @@
+use std::bytes::starts_with;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::file_args::read_argument;
+use std::json::item;
+use std::json::field;
+use std::json::count;
+use std::json::is_value;
+use std::json_members::object;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::same_encoded;
+use std::makoto_digest::v1;
+use std::sha256::hex;
+
+fn file(i: usize) -> Option<Vec<u8>> uses alloc,fs,env {
+    let data = read_argument(i,67108864)?;
+    if data.len() == 0 { return None; }
+    Some(data)
+}
+
+fn json(i: usize) -> Option<Vec<u8>> uses alloc,fs,env {
+    let data = file(i)?;
+    std::json_text::compact(&data)
+}
+
+fn pin(out: &mut Vec<u8>, name: &[u8], i: usize) -> Option<()> uses alloc,fs,env {
+    let data = file(i)?;
+    let digest = hex(&data);
+    add(&mut out,&name,&digest,true)
+}
+
+fn public_goals(cert: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let goals = array_offsets(&cert,field(&cert,0,b"obligations"))?;
+    let summary = field(&cert,0,b"summary");
+    if !is_value(&cert,field(&cert,0,b"stage"),b"\"S0\"") ||
+       !is_value(&cert,field(&cert,0,b"assumptions"),b"[]") || count(&cert,summary)? != 4 ||
+       unsigned(&cert,field(&cert,summary,b"total"))? != goals.len() as u64 ||
+       unsigned(&cert,field(&cert,summary,b"proved"))? != goals.len() as u64 ||
+       unsigned(&cert,field(&cert,summary,b"open"))? != 0 ||
+       unsigned(&cert,field(&cert,summary,b"assumed"))? != 0 { return None; }
+    let mut wrapper = writer();
+    let mut bounded = writer();
+    let mut first = true;
+    let mut second = true;
+    put(&mut wrapper,b"[");
+    put(&mut bounded,b"[");
+    for i in 0usize..goals.len() {
+        if i >= goals.len() { return None; }
+        let row = goals[i];
+        let evidence = string(&cert,field(&cert,row,b"evidence"))?;
+        if evidence.len() == 0 || !is_value(&cert,field(&cert,row,b"status"),b"\"proved\"") { return None; }
+        if !is_value(&cert,field(&cert,row,b"class"),b"\"postcondition\"") { continue; }
+        let p = field(&cert,row,b"id");
+        let id = string(&cert,p)?;
+        if starts_with(&id,b"frame::inspect_header#") {
+            if !first { put(&mut wrapper,b","); }
+            put_json(&mut wrapper,&cert,p)?;
+            first = false;
+        } else if starts_with(&id,b"frame::inspect_header_bounded#") {
+            if !second { put(&mut bounded,b","); }
+            put_json(&mut bounded,&cert,p)?;
+            second = false;
+        }
+    }
+    if first || second { return None; }
+    put(&mut wrapper,b"]");
+    put(&mut bounded,b"]");
+    let defaults = finish(wrapper)?;
+    let limits = finish(bounded)?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"frame::inspect_header",&defaults,false)?;
+    add(&mut fields,b"frame::inspect_header_bounded",&limits,false)?;
+    object(&fields)
+}
+
+fn bind() -> Option<Vec<u8>> uses alloc,fs,env,io {
+    let core = file(3)?;
+    let artifact = file(4)?;
+    if !equal(&core,&artifact) {
+        let emitted = concat(&artifact,b"\n")?;
+        if !equal(&core,&emitted) {
+            eprint_bytes(b"header proof requires exact canonical release Core\n");
+            return None;
+        }
+    }
+    let raw = file(5)?;
+    let cert = std::json_object::checked(&raw)?;
+    let advertised = field(&cert,0,b"artifact");
+    let identity = v1(b"core",&artifact)?;
+    let content = v1(b"artifact",&artifact)?;
+    let signed = string(&cert,field(&cert,0,b"core"))?;
+    let hash = string(&cert,field(&cert,advertised,b"digest"))?;
+    if !equal(&identity,&signed) || !equal(&content,&hash) ||
+       unsigned(&cert,field(&cert,advertised,b"size"))? != artifact.len() as u64 {
+        eprint_bytes(b"source certificate does not identify this header Core\n");
+        return None;
+    }
+    let defs = file(6)?;
+    let source = hex(&defs);
+    let expected = string(&cert,field(&cert,0,b"definitions"))?;
+    let generated = v1(b"definitions",&defs)?;
+    if !equal(&generated,&expected) ||
+       !equal(&source,b"6e9d53c01d6d85d41fc01834bb5a5c752784ba2ef9ee2ba154c4f70ca084dce2") {
+        eprint_bytes(b"wrong generated source definitions\n");
+        return None;
+    }
+    let claims = match public_goals(&cert) {
+        Some(value) => value,
+        None => { eprint_bytes(b"source proofs incomplete or missing header postconditions\n"); return None; },
+    };
+    let selection = json(7)?;
+    let clauses = string(&selection,field(&selection,0,b"raw_digest"))?;
+    if !equal(&clauses,b"8f5ca0a4cc74bd17ce9dabc3b9a0bdda014726fbcc1a3dcb47ac20675f4c81a9") { return None; }
+    let mut fields: Vec<u8> = vec_new();
+    pin(&mut fields,b"image_sha256",2)?;
+    let model = hex(&core);
+    let ofuda = v1(b"ofuda",&raw)?;
+    add(&mut fields,b"core_sha256",&model,true)?;
+    add(&mut fields,b"core",&identity,true)?;
+    add(&mut fields,b"ofuda",&ofuda,true)?;
+    add(&mut fields,b"definitions",&generated,true)?;
+    add(&mut fields,b"source_sha256",&source,true)?;
+    add(&mut fields,b"checked_core_clauses",&clauses,true)?;
+    add(&mut fields,b"postconditions",&claims,false)?;
+    object(&fields)
+}
+
+fn source_link() -> Option<Vec<u8>> uses alloc,fs,env {
+    let selection = json(2)?;
+    let template = file(3)?;
+    let entries = field(&selection,0,b"entries");
+    let wrapper = field(&selection,entries,b"frame::inspect_header");
+    let header = field(&selection,entries,b"frame::inspect_header_bounded");
+    let caller = std::decimal::digits(unsigned(&selection,field(&selection,wrapper,b"base"))?)?;
+    let callee = std::decimal::digits(unsigned(&selection,field(&selection,header,b"base"))?)?;
+    let base = std::source_text::replace_unique(&template,b"WRAPPER_PC",&caller)?;
+    std::source_text::replace_unique(&base,b"HEADER_PC",&callee)
+}
+
+fn entry(fields: &mut Vec<u8>, d: &[u8], name: &[u8]) -> Option<()> uses alloc {
+    let key = concat(b"frame::",&name)?;
+    let row = field(&d,field(&d,0,b"entries"),&key);
+    let raw = std::json_array::little_endian_words(&d,field(&d,row,b"code"),4)?;
+    if raw.len() == 0 { return None; }
+    let hash = hex(&raw);
+    let size = std::decimal::digits(raw.len() as u64)?;
+    let mut out: Vec<u8> = vec_new();
+    add_value(&mut out,b"id",&d,field(&d,field(&d,0,b"ids"),&key))?;
+    add_value(&mut out,b"address",&d,field(&d,row,b"base"))?;
+    add(&mut out,b"bytes",&size,false)?;
+    add(&mut out,b"machine_sha256",&hash,true)?;
+    let data = object(&out)?;
+    add(&mut fields,&name,&data,false)
+}
+
+fn complete() -> Option<Vec<u8>> uses alloc,fs,env {
+    let identity = json(2)?;
+    let signed = json(3)?;
+    let selection = json(4)?;
+    let paths = json(5)?;
+    let replay = json(6)?;
+    if !same_encoded(&identity,field(&identity,0,b"core"),&signed,field(&signed,0,b"core")) ||
+       !same_encoded(&identity,field(&identity,0,b"ofuda"),&signed,field(&signed,0,b"ofuda")) ||
+       !same_encoded(&identity,field(&identity,0,b"core_sha256"),&signed,field(&signed,0,b"checked_core_sha256")) ||
+       !same_encoded(&identity,field(&identity,0,b"image_sha256"),&replay,field(&replay,0,b"image_sha256")) ||
+       !same_encoded(&identity,field(&identity,0,b"checked_core_clauses"),&selection,field(&selection,0,b"raw_digest")) {
+        return None;
+    }
+    let mut entries: Vec<u8> = vec_new();
+    entry(&mut entries,&selection,b"inspect_header")?;
+    entry(&mut entries,&selection,b"inspect_header_bounded")?;
+    entry(&mut entries,&selection,b"read_word")?;
+    let table = object(&entries)?;
+    let mut out: Vec<u8> = vec_new();
+    add(&mut out,b"source",&signed,false)?;
+    add(&mut out,b"entries",&table,false)?;
+    add_value(&mut out,b"symbolic_paths",&paths,field(&paths,0,b"paths"))?;
+    add_value(&mut out,b"reachable_header_words",&replay,field(&replay,0,b"reachable_header_words"))?;
+    add_value(&mut out,b"domain",&replay,field(&replay,0,b"domain"))?;
+    add_value(&mut out,b"equality_boundary_control",&replay,field(&replay,0,b"mutation"))?;
+    pin(&mut out,b"source_equivalence_sha256",7)?;
+    pin(&mut out,b"generated_postconditions_sha256",8)?;
+    pin(&mut out,b"source_native_join_sha256",9)?;
+    pin(&mut out,b"projection_sha256",10)?;
+    pin(&mut out,b"dimacs_sha256",11)?;
+    pin(&mut out,b"lrat_sha256",12)?;
+    add(&mut out,b"checks",b"[\"Lean\",\"independent leanchecker for every bridge module\",\"independent RUP replay of both linked symbolic proofs\"]",false)?;
+    add(&mut out,b"theorems",b"[\"Norito.Release.HeaderContract.boundedSourceReturn\",\"Norito.Release.HeaderContract.boundedDecoded\",\"Norito.Release.HeaderContract.defaultDecoded\",\"Norito.Release.HeaderContract.defaultSourceReturn\"]",false)?;
+    let patch = object(&out)?;
+    std::json_edit::disjoint_union(&identity,&patch)
+}
+
+pub fn execute(mode: &[u8]) -> Option<Vec<u8>> {
+    if mode.len() == 0 { return None; }
+    let mut extra = [0u8;1];
+    let raw = if equal(&mode,b"identity") {
+        let tail = os_arg(8,&mut extra);
+        if tail != -2 { return None; }
+        bind()?
+    } else if equal(&mode,b"source-link") {
+        let tail = os_arg(4,&mut extra);
+        if tail != -2 { return None; }
+        return source_link();
+    } else {
+        let tail = os_arg(13,&mut extra);
+        if !equal(&mode,b"source-report") || tail != -2 { return None; }
+        complete()?
+    };
+    let sorted = std::json_order::sorted_ascii(&raw)?;
+    let pretty = std::json_text::indented(&sorted,2)?;
+    concat(&pretty,b"\n")
+}

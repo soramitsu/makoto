@@ -1,0 +1,207 @@
+use std::bytes::equal;
+use std::byte_fields::contains_word;
+use std::integer::floor_divmod;
+use std::big_bits::bit_length;
+use std::big_bits::count_ones;
+
+pub fn num(n: BigInt) -> Value {
+    Value { n:n,w:129,extra:0,ew:130 }
+}
+
+fn yes(ok: bool) -> BigInt {
+    if ok { 1 } else { 0 }
+}
+
+fn mask(w: u32) -> BigInt {
+    (1BigInt << w)-1
+}
+
+pub fn bits(n: BigInt, width: BigInt) -> Option<Value> {
+    if width < 0 || width > 128 { return None; }
+    let w = width as u32;
+    if w > 128 { return None; }
+    Some(Value { n:n & mask(w), w:w, extra:0, ew:130 })
+}
+
+fn first(x: &Value) -> Value {
+    Value { n:x.n,w:x.w,extra:0,ew:130 }
+}
+
+fn signed(x: &Value) -> Option<BigInt> {
+    if x.w == 0 || x.w > 128 { return None; }
+    if x.n >> (x.w-1) == 0 { return Some(x.n); }
+    Some(x.n-(1BigInt << x.w))
+}
+
+fn insert(x: &Value, hi: BigInt, lo: BigInt, v: BigInt) -> Option<Value> {
+    let width = if x.w == 129 { 32u32 } else { x.w };
+    if width > 128 || lo < 0 || hi < lo || hi >= width as BigInt || v < 0 { return None; }
+    let field = mask((hi-lo+1) as u32);
+    if v > field { return None; }
+    let cleared = x.n & (-1BigInt - (field << (lo as u32)));
+    bits(cleared | (v << (lo as u32)),width as BigInt)
+}
+
+fn shift(x: &Value, kind: BigInt, amount: BigInt, c: BigInt) -> Option<Value> {
+    if x.w == 0 || x.w > 128 || amount < 0 || kind < 0 || kind > 4 { return None; }
+    let w = x.w as BigInt;
+    let n = if amount > w { x.w } else { amount as u32 };
+    if kind == 0 { return bits(x.n << n,w); }
+    if kind == 1 { return bits(x.n >> n,w); }
+    if kind == 2 { return bits(signed(&x)? >> n,w); }
+    if kind == 3 {
+        if w == 0 { return None; }
+        let k = (amount%w) as u32;
+        if k >= x.w { return None; }
+        return bits((x.n >> k) | (x.n << (x.w-k)),w);
+    }
+    if amount != 1 || (c != 0 && c != 1) { return None; }
+    bits((x.n >> 1) | (c << (x.w-1)),w)
+}
+
+fn add_carry(x: &Value, y: &Value, c: BigInt) -> Option<Value> {
+    if x.w != y.w || x.w == 0 || x.w > 128 || (c != 0 && c != 1) { return None; }
+    let total = x.n+y.n+c;
+    let sum = bits(total,x.w as BigInt)?;
+    let overflow = signed(&sum)? != signed(&x)? + signed(&y)? + c;
+    let flags = 8*(sum.n >> (x.w-1)) + 4*yes(sum.n == 0) + 2*(total >> x.w) + yes(overflow);
+    Some(Value { n:sum.n,w:sum.w,extra:flags,ew:4 })
+}
+
+fn saturate(x: BigInt, n: BigInt, width: BigInt, sign: bool, pair: bool) -> Option<Value> {
+    if n < 0 || n > 128 || (sign && n == 0) { return None; }
+    let bound = if sign { 1BigInt << ((n-1) as u32) } else { 1BigInt << (n as u32) };
+    let lo = if sign { -bound } else { 0BigInt };
+    let y = if x < lo { lo } else if x >= bound { bound-1 } else { x };
+    let v = bits(y,width)?;
+    if !pair { return Some(v); }
+    Some(Value { n:v.n,w:v.w,extra:yes(x != y),ew:129 })
+}
+
+fn count(op: &[u8], x: &Value) -> Option<Value> uses alloc {
+    if equal(&op,b"zBitCount") {
+        let magnitude = if x.n < 0 { -x.n } else { x.n };
+        if magnitude < 0 { return None; }
+        return Some(num(count_ones(magnitude as BigUint) as BigInt));
+    }
+    if x.w > 128 || x.n < 0 { return None; }
+    let mut n = x.n as BigUint;
+    if equal(&op,b"zBitReverse") {
+        let mut y = 0BigInt;
+        for i in 0u32..x.w { y = (y << 1) | ((x.n >> i)&1); }
+        return bits(y,x.w as BigInt);
+    }
+    if equal(&op,b"zCountLeadingZeroBits") {
+        return Some(num((x.w as BigInt)-(bit_length(n) as BigInt)));
+    }
+    if signed(&x)? < 0 {
+        let complement = mask(x.w)-x.n;
+        if complement < 0 { return None; }
+        n = complement as BigUint;
+    }
+    Some(num((x.w as BigInt)-1-(bit_length(n) as BigInt)))
+}
+
+fn unary(op: &[u8], x: &Value) -> Option<Value> uses alloc {
+    if equal(&op,b"SInt") { return Some(num(signed(&x)?)); }
+    if equal(&op,b"UInt") || equal(&op,b"Real") { return Some(num(x.n)); }
+    if equal(&op,b"Bit") { return bits(x.n,1); }
+    if equal(&op,b"Abs") { return Some(num(if x.n < 0 { -x.n } else { x.n })); }
+    if equal(&op,b"not") || equal(&op,b"zIsZero") { return Some(num(yes(x.n == 0))); }
+    if equal(&op,b"zIsZeroBit") { return bits(yes(x.n == 0),1); }
+    if equal(&op,b"not_vec") { return bits(-x.n-1,x.w as BigInt); }
+    if equal(&op,b"zRoundTowardsZero") { return Some(first(&x)); }
+    if contains_word(b"undefined undef Zeros",&op) { return bits(0,x.n); }
+    if contains_word(b"zBitCount zBitReverse zCountLeadingZeroBits zCountLeadingSignBits",&op) {
+        return count(&op,&x);
+    }
+    None
+}
+
+fn binary(op: &[u8], x: &Value, y: &Value) -> Option<Value> {
+    let w = x.w as BigInt;
+    let a = x.n;
+    let b = y.n;
+    if equal(&op,b"+") {
+        if x.w == 129 { return Some(num(a+b)); }
+        return bits(a+b,w);
+    }
+    if equal(&op,b"-") { return Some(num(a-b)); }
+    if equal(&op,b"*") { return Some(num(a*b)); }
+    if equal(&op,b"wireDiv") {
+        if b == 0 { return None; }
+        return Some(num(a/b));
+    }
+    if equal(&op,b"DIV") || equal(&op,b"MOD") {
+        let qr = floor_divmod(a,b)?;
+        return Some(num(if equal(&op,b"DIV") { qr[0] } else { qr[1] }));
+    }
+    if equal(&op,b"<<") || equal(&op,b">>") {
+        if b < 0 || b > 4096 { return None; }
+        let k = b as u32;
+        return Some(num(if equal(&op,b"<<") { a << k } else { a >> k }));
+    }
+    if equal(&op,b"==") { return Some(num(yes(a == b))); }
+    if equal(&op,b"!=") { return Some(num(yes(a != b))); }
+    if equal(&op,b"<") { return Some(num(yes(a < b))); }
+    if equal(&op,b"<=") { return Some(num(yes(a <= b))); }
+    if equal(&op,b">=") { return Some(num(yes(a >= b))); }
+    if equal(&op,b"Max") { return Some(if a >= b { first(&x) } else { first(&y) }); }
+    if equal(&op,b"Min") { return Some(if a <= b { first(&x) } else { first(&y) }); }
+    if equal(&op,b"SignExtend") { return bits(signed(&x)?,b); }
+    if equal(&op,b"ZeroExtend") { return bits(a,b); }
+    if equal(&op,b"EOR") { return bits(a^b,w); }
+    if equal(&op,b"&") { return bits(a&b,w); }
+    if equal(&op,b"|") { return bits(a|b,w); }
+    if equal(&op,b"Replicate") {
+        if b < 0 || b > 128 { return None; }
+        return bits(a*mask(b as u32),b);
+    }
+    if equal(&op,b"@") {
+        // A bare zero in the NZCV suffix contributes two low bits.
+        if x.w > 128 || y.w > 129 || (y.w == 129 && b != 0) { return None; }
+        let n = if y.w == 129 { 2u32 } else { y.w };
+        return bits((a << n) | b,w + (n as BigInt));
+    }
+    if equal(&op,b"field") {
+        if x.ew > 129 { return None; }
+        if b == 0 { return Some(first(&x)); }
+        if b == 1 { return Some(Value { n:x.extra,w:x.ew,extra:0,ew:130 }); }
+        return None;
+    }
+    if equal(&op,b"zROR") { return shift(&x,3,b,0); }
+    if equal(&op,b"zasl_Int") { return Some(num(if b != 0 { a } else { signed(&x)? })); }
+    if contains_word(b"zSignedSat zUnsignedSat zSignedSatQ",&op) {
+        return saturate(a,b,b,!equal(&op,b"zUnsignedSat"),equal(&op,b"zSignedSatQ"));
+    }
+    None
+}
+
+pub fn calculate(op: &[u8], args: &[Value]) -> Option<Value> {
+    if args.len() == 0 || args.len() > 4 { return None; }
+    for i in 0usize..args.len() {
+        if args[i].w > 129 || (args[i].ew != 130 && !(i == 0 && equal(&op,b"field"))) { return None; }
+    }
+    if args.len() == 1 { return unary(&op,&args[0]); }
+    if args.len() == 2 { return binary(&op,&args[0],&args[1]); }
+    if args.len() < 3 { return None; }
+    let a = args[0].n;
+    let b = args[1].n;
+    let c = args[2].n;
+    if equal(&op,b"zShift") {
+        let carry = if args.len() == 4 { args[3].n } else { 0BigInt };
+        return shift(&args[0],b,c,carry);
+    }
+    if args.len() == 4 {
+        if !equal(&op,b"with") { return None; }
+        return insert(&args[0],b,c,args[3].n);
+    }
+    if equal(&op,b"zZeroUnsignedSatQ") { return saturate(a,b,c,false,true); }
+    if equal(&op,b"zAddWithCarry") { return add_carry(&args[0],&args[1],c); }
+    if equal(&op,b"update") { return insert(&args[0],b,b,c); }
+    if equal(&op,b"slice") {
+        if c < 0 || c > 4096 { return None; }
+        return bits(a >> (c as u32),b-c+1);
+    }
+    None
+}

@@ -1,9 +1,18 @@
+use ranges::tree_ranges;
+use ranges::control_ranges;
 use projection::tree_case;
 use witness::witness_unsigned;
 use statement::statement_tree;
 use focus::component_classes;
+use focus::wide_component_classes;
+use focus::scaled_component_classes;
+use focus::product_replay;
 use witness::witness_text;
 use observed::case_observations;
+use observed::array_graph;
+use projection::array_source;
+use projection::introduce;
+use observed::compact_vectors;
 use focus::case_matrices;
 use focus::case_relation;
 use selection::frame_premises;
@@ -292,6 +301,81 @@ fn instantiate(m: &mut [u64; 65535], ctx: &mut [u64; 65535], g: &mut [u64; 1026]
         i += 1;
     }
     return true;
+}
+
+fn mentions_read(m: &[u64], p: usize, read: usize, depth: usize) -> bool
+    decreases depth
+{
+    if m.len() != 65535 || p < 4 || p > 65531 || depth == 0 { return false; }
+    if p == read { return true; }
+    if m[p] <= 6 || m[p] == 28 { return false; }
+    let l = m[p + 1] as usize;
+    let r = m[p + 2] as usize;
+    if l >= p || r >= p { return false; }
+    return mentions_read(&m, l, read, depth - 1) || (r > 0 && mentions_read(&m, r, read, depth - 1));
+}
+fn read_group(m: &[u64], p: usize, claim: usize) -> usize {
+    if m.len() != 65535 || p < 4 || p > 65531 || m[p] != 19 { return 0; }
+    let l = m[p + 1] as usize;
+    let r = m[p + 2] as usize;
+    if l >= p || r >= p { return 0; }
+    if m[l] == 1 && m[r] == 9 && mentions_read(&m, claim, r, 96) { return 1; }
+    if m[r] == 1 && m[l] == 9 && mentions_read(&m, claim, l, 96) { return 2; }
+    return 0;
+}
+
+// Keep every original premise once. Put the lower and upper scalar
+// bounds on observed reads in two successive groups, in source order.
+fn read_bounds(m: &[u64], g: &mut [u64; 1026]) -> bool {
+    if m.len() != 65535 || g[0] > 48 || g[1] > 65531 { return false; }
+    let n = g[0] as usize;
+    let mut order: [u64; 48] = [0; 48];
+    let mut i: usize = 0;
+    while i < n decreases n - i {
+        order[i] = read_group(&m, g[i + 2] as usize, g[1] as usize) as u64;
+        i += 1;
+    }
+    let mut sorted: [u64; 48] = [0; 48];
+    let mut used: usize = 0;
+    let mut group: u64 = 0;
+    while group < 3 decreases 3 - group {
+        i = 0;
+        while i < n decreases n - i {
+            if order[i] == group {
+                if used >= 48 { return false; }
+                sorted[used] = g[i + 2];
+                used += 1;
+            }
+            i += 1;
+        }
+        group += 1;
+    }
+    if used != n { return false; }
+    i = 0;
+    while i < n decreases n - i {
+        g[i + 2] = sorted[i];
+        i += 1;
+    }
+    return true;
+}
+
+// The first selection retains at most 40 whole hypotheses. A second
+// selection bounds the split context to 48, leaving room for at most
+// 16 instances. Each instance retains both original index guards.
+// Any subsequent matrix failure is final for this graph.
+pub fn abstract_arrays(s: &[u8], dst: &mut Vec<u8>) -> bool {
+    if s.len() == 0 || s.len() > 262143 { return false; }
+    let mut m: [u64; 65535] = [0; 65535];
+    let mut ctx: [u64; 65535] = [0; 65535];
+    let mut g: [u64; 1026] = [0; 1026];
+    let mut out: [u64; 1026] = [0; 1026];
+    if !array_source(&s, &mut m, &mut ctx, &mut g) || !select_premises(&m, &mut g, 40) { return false; }
+    if !introduce(&s, &mut m, &mut ctx, &g, &mut out) { return false; }
+    if out[0] > 48 && !select_premises(&m, &mut out, 28) { return false; }
+    let claim = out[1] as usize;
+    if claim < 4 || claim > 65531 || m[claim + 3] > 96 { return false; }
+    if !read_bounds(&m, &mut out) || !instantiate(&mut m, &mut ctx, &mut out) { return false; }
+    return array_graph(&m, &out, &mut dst);
 }
 
 // Record only unconditional comparisons, before rewriting any reads.
@@ -870,8 +954,19 @@ fn ground_fact(s: &[u8], m: &mut [u64; 65535], ctx: &mut [u64; 65535], p: usize,
 // ctx[0] is one plus the number of learned values, zero outside this
 // pass. Each assignment is justified by an original premise and earlier
 // assignments. A missing or inconsistent value cannot establish a claim.
-fn ground_values(s: &[u8], m: &mut [u64; 65535], ctx: &mut [u64; 65535], g: &mut [u64; 1026]) -> bool {
+fn ground_pass(bindings: bool, s: &[u8], m: &mut [u64; 65535], ctx: &mut [u64; 65535], g: &mut [u64; 1026]) -> bool {
     if g[0] == 0 || g[0] > 1024 || m[2] == 0 || m[2] > 1024 { return false; }
+    if bindings {
+        // The previous ordered rewrite leaves term substitutions in
+        // these slots. They are not assignments of concrete values.
+        let mut slot: usize = 0;
+        while slot <= 1024
+            decreases 1025 - slot
+        {
+            ctx[slot] = 0;
+            slot += 1;
+        }
+    }
     let yes = focus_make(&mut m, &mut ctx, 2, 1, 0);
     if yes == 0 { return false; }
     ctx[0] = 1;
@@ -887,7 +982,17 @@ fn ground_values(s: &[u8], m: &mut [u64; 65535], ctx: &mut [u64; 65535], g: &mut
         while i < g[0] as usize
             decreases g[0] as usize - i
         {
-            if !ground_fact(&s, &mut m, &mut ctx, g[i + 2] as usize, yes, 96) { return false; }
+            let term = g[i + 2] as usize;
+            if term < 4 || term > 65531 { return false; }
+            // For the control rule use only whole variable equations
+            // as sources. Other premises still enter the focused graph.
+            let mut source = !bindings;
+            if bindings && m[term] == 16 {
+                let lhs = m[term + 1] as usize;
+                if lhs < 4 || lhs >= term { return false; }
+                source = m[lhs] == 5;
+            }
+            if source && !ground_fact(&s, &mut m, &mut ctx, term, yes, 96) { return false; }
             i += 1;
         }
     }
@@ -900,6 +1005,10 @@ fn ground_values(s: &[u8], m: &mut [u64; 65535], ctx: &mut [u64; 65535], g: &mut
         i += 1;
     }
     return true;
+}
+
+fn ground_values(s: &[u8], m: &mut [u64; 65535], ctx: &mut [u64; 65535], g: &mut [u64; 1026]) -> bool {
+    return ground_pass(false, &s, &mut m, &mut ctx, &mut g);
 }
 
 // Profile 1 retains the original non-singleton focused interpretation.
@@ -1710,7 +1819,7 @@ fn frame_guards(m: &mut [u64; 65535], ctx: &mut [u64; 65535], g: &mut [u64; 1026
 
 // A closed list's length is its exact element count. Keep all scoped
 // terms opaque and derive scalar facts only from complete premises.
-fn frame_lengths(m: &mut [u64; 65535], ctx: &mut [u64; 65535], p: usize, depth: usize) -> usize
+fn frame_lengths(updates: bool, m: &mut [u64; 65535], ctx: &mut [u64; 65535], p: usize, depth: usize) -> usize
     decreases depth
 {
     if p < 4 || p > 65531 || depth == 0 || m[1] == 0 { return 0; }
@@ -1720,13 +1829,24 @@ fn frame_lengths(m: &mut [u64; 65535], ctx: &mut [u64; 65535], p: usize, depth: 
     let x = m[p + 1] as usize;
     let y = m[p + 2] as usize;
     if x >= p || y >= p { return 0; }
-    let l = frame_lengths(&mut m, &mut ctx, x, depth - 1);
+    let mut l = frame_lengths(updates, &mut m, &mut ctx, x, depth - 1);
     if l == 0 || l > 65531 { return 0; }
     let mut r: usize = 0;
     if y > 0 {
-        r = frame_lengths(&mut m, &mut ctx, y, depth - 1);
+        r = frame_lengths(updates, &mut m, &mut ctx, y, depth - 1);
         if r == 0 || r > 65531 { return 0; }
     }
+    // Seq.update preserves length even when the index is out of range.
+    // Retain all update operands everywhere except in this projection.
+    let mut remaining: usize = 32;
+    while updates && op == 8 && l > 0 && l <= 65531 && m[l] == 42
+        decreases remaining
+    {
+        if remaining == 0 || m[l+1] == 0 || m[l+1] >= l as u64 { return 0; }
+        l = m[l+1] as usize;
+        remaining -= 1;
+    }
+    if l == 0 || l > 65531 { return 0; }
     if op == 8 && (m[l] == 6 || m[l] == 28) {
         let len = m[l + 2];
         return focus_make(&mut m, &mut ctx, 1, len, 0);
@@ -1787,9 +1907,29 @@ fn frame_decide(m: &mut [u64; 65535], ctx: &mut [u64; 65535], p: usize) -> usize
     return t;
 }
 
-// Restrict observation to a single syntactic read in the claim, with a
-// named sequence and scalar index. Return zero for a claim without reads.
-fn frame_read(m: &[u64], p: usize, depth: usize) -> usize
+// In makoto-scalar-frames/4 the outer read may itself be indexed by
+// reads of the same named sequence. Only integer arithmetic and named
+// sequence lengths may surround them. The observation pass still has
+// to eliminate the reads from the inside out before scalar lowering.
+fn frame_index(m: &[u64], p: usize, seq: usize, depth: usize) -> bool
+    decreases depth
+{
+    if m.len() != 65535 || p < 4 || p > 65531 || depth == 0 || m[p+3] > 80 { return false; }
+    let op = m[p];
+    let x = m[p+1] as usize;
+    let y = m[p+2] as usize;
+    if op == 1 { return true; }
+    if op == 5 { return y == 1; }
+    if x >= p || y >= p { return false; }
+    if op == 8 { return m[x] == 5 && m[x+2] == 3; }
+    if op == 9 { return x == seq && frame_index(&m, y, seq, depth - 1); }
+    if op != 10 && op != 11 && op != 29 { return false; }
+    return frame_index(&m, x, seq, depth - 1) && frame_index(&m, y, seq, depth - 1);
+}
+
+// Restrict observation to a single outer read in the claim. Return
+// zero for a claim without reads and fail closed on a second outer read.
+fn frame_read(nested: bool, m: &[u64], p: usize, depth: usize) -> usize
     decreases depth
 {
     if m.len() != 65535 || p < 4 || p > 65531 || depth == 0 { return 65535; }
@@ -1799,15 +1939,30 @@ fn frame_read(m: &[u64], p: usize, depth: usize) -> usize
     let y = m[p + 2] as usize;
     if x >= p || y >= p { return 65535; }
     if op == 9 {
-        if m[x] != 5 || m[x + 2] != 3 || !frame_scalar(&m, y) { return 65535; }
+        if m[x] != 5 || m[x + 2] != 3 { return 65535; }
+        if !frame_scalar(&m, y) && (!nested || !frame_index(&m, y, x, depth - 1)) { return 65535; }
         return p;
     }
-    let l = frame_read(&m, x, depth - 1);
+    let l = frame_read(nested, &m, x, depth - 1);
     if y == 0 { return l; }
-    let r = frame_read(&m, y, depth - 1);
+    let r = frame_read(nested, &m, y, depth - 1);
     if l == 0 { return r; }
     if r == 0 || l == r { return l; }
     return 65535;
+}
+
+// This affects only the rank of whole hypotheses. Interned node identity
+// gives the same priority to a read occurring anywhere in the index.
+fn frame_member(m: &[u64], root: usize, read: usize, depth: usize) -> bool
+    decreases depth
+{
+    if m.len() != 65535 || root < 4 || root > 65531 || depth == 0 { return false; }
+    if root == read { return true; }
+    if m[root] <= 7 || m[root] == 28 { return false; }
+    let x = m[root+1] as usize;
+    let y = m[root+2] as usize;
+    if x >= root || y >= root { return false; }
+    return frame_member(&m, x, read, depth - 1) || frame_member(&m, y, read, depth - 1);
 }
 
 fn frame_refs(m: &[u64], p: usize, target: usize, depth: usize) -> u64
@@ -1816,7 +1971,7 @@ fn frame_refs(m: &[u64], p: usize, target: usize, depth: usize) -> u64
     if m.len() != 65535 || p < 4 || p > 65531 || target < 4 || target > 65531 || depth == 0 { return 0; }
     let op = m[p];
     let mut score: u64 = 0;
-    if p == target { score = 8; }
+    if p == target || (op == 9 && m[target] == 9 && frame_member(&m, target, p, 128)) { score = 8; }
     if op <= 7 || op == 28 { return score; }
     if op == 9 && m[target] == 9 && m[p + 1] == m[target + 1] { score += 1; }
     let x = m[p + 1] as usize;
@@ -1882,41 +2037,133 @@ fn frame_offer(m: &[u64], claim: usize, read: usize, p: usize, by_guard: bool, s
     return true;
 }
 
-fn frame_select(specialize: bool, m: &mut [u64; 65535], ctx: &mut [u64; 65535], g: &mut [u64; 1026], out: &[u64]) -> bool {
+// Visit the scalar index first, then the claim's distinct free
+// integer variables from left to right. These choices can supply
+// instances of whole quantified premises, never extra assumptions.
+fn frame_indices(m: &[u64], p: usize, indices: &mut [u64; 11], depth: usize) -> bool
+    decreases depth
+{
+    if m.len() != 65535 || p < 4 || p > 65531 || indices[0] > 10 || depth == 0 { return false; }
+    if indices[0] == 10 { return true; }
+    if m[p] == 5 && m[p+2] == 1 {
+        let count = indices[0] as usize;
+        if count >= 10 { return false; }
+        let mut i: usize = 0;
+        while i < count
+            decreases count - i
+        {
+            if indices[1+i] == p as u64 { return true; }
+            i += 1;
+        }
+        indices[count+1] = p as u64;
+        indices[0] = count as u64 + 1;
+        return true;
+    }
+    if m[p] <= 7 || m[p] == 28 { return true; }
+    let x = m[p+1] as usize;
+    let y = m[p+2] as usize;
+    if x >= p || y >= p || !frame_indices(&m, x, &mut indices, depth-1) { return false; }
+    return y == 0 || frame_indices(&m, y, &mut indices, depth-1);
+}
+
+fn frame_select(pair: bool, specialize: bool, nested: bool, expand: bool, m: &mut [u64; 65535], ctx: &mut [u64; 65535], g: &mut [u64; 1026], out: &[u64]) -> bool {
     if out.len() != 1026 || out[0] > 1024 { return false; }
     g[0] = 0;
     m[1] = 131072;
-    let claim = frame_lengths(&mut m, &mut ctx, out[1] as usize, 128);
+    let claim = frame_lengths(expand, &mut m, &mut ctx, out[1] as usize, 128);
     if claim == 0 { return false; }
-    let read = frame_read(&m, claim, 128);
+    let mut read = frame_read(nested, &m, claim, 128);
+    let mut alias: u64 = 0;
+    if pair {
+        if claim > 65531 || m[claim] != 16 { return false; }
+        let left = m[claim+1] as usize;
+        let right = m[claim+2] as usize;
+        if left < 4 || right < 4 || left >= claim || right >= claim || m[left] != 9 || m[right] != 9 { return false; }
+        if m[left+2] != m[right+2] || frame_read(false, &m, right, 128) != right { return false; }
+        let xs = m[left+1] as usize;
+        if xs < 4 || xs >= left || (m[xs] != 42 && m[xs] != 5) { return false; }
+        if m[xs] == 5 {
+            if m[xs+2] != 3 || xs as u64 == m[right+1] { return false; }
+            alias = xs as u64;
+        }
+        read = right;
+    }
     if read > 65531 { return false; }
+    // Keep quantifier instantiation limited to the original scalar case.
+    let scalar = read != 0 && frame_scalar(&m, m[read+2] as usize);
+    let mut indices: [u64; 11] = [0; 11];
+    if scalar {
+        indices[0] = 1;
+        indices[1] = m[read+2];
+        if expand && !frame_indices(&m, claim, &mut indices, 128) { return false; }
+    }
+    if indices[0] > 10 { return false; }
+    let count = indices[0] as usize;
+    let mut observed: u64 = 0;
     let mut top: [u64; 12] = [0; 12];
     let mut seen: [u64; 16384] = [0; 16384];
     let mut i: usize = 0;
     while i < out[0] as usize
         decreases out[0] as usize - i
     {
-        let term = frame_lengths(&mut m, &mut ctx, out[2 + i] as usize, 128);
+        let term = frame_lengths(expand, &mut m, &mut ctx, out[2 + i] as usize, 128);
         let p = frame_decide(&mut m, &mut ctx, term);
         if p == 0 || p > 65531 || term > 65531 { return false; }
         if seen[p / 4] == 0 {
             seen[p / 4] = 1;
             if frame_scalar(&m, p) {
                 if !include(&mut g, p as u64) { return false; }
-            } else if specialize && read != 0 && m[p + 1] == m[read + 1]
-                && (m[p] == 7 || m[p] == 39 || m[p] == 40 || m[p] == 43) {
-                // Only a whole universal hypothesis on the observed list
-                // can contribute its instance. Keep both index conditions.
-                let index = m[read + 2];
-                let fact = instance(&mut m, &mut ctx, p, index) as usize;
-                if fact == 0 || fact > 65531 { return false; }
-                if seen[fact / 4] == 0 {
-                    seen[fact / 4] = 1;
-                    if !frame_offer(&m, claim, read, fact, false, true, &mut top) { return false; }
+            } else if alias != 0 {
+                // An unconditional list equality entails equality of both
+                // reads at the same index. Keep the original equation too.
+                if m[p] == 16 && m[p+1] == alias {
+                    let rhs = m[p+2] as usize;
+                    if rhs < 4 || rhs >= p || m[rhs] != 42 || top[0] != 0 { return false; }
+                    let left = m[claim+1];
+                    let index = m[read+2];
+                    let right = focus_make(&mut m, &mut ctx, 9, rhs as u64, index);
+                    if right == 0 { return false; }
+                    let fact = focus_make(&mut m, &mut ctx, 16, left, right as u64);
+                    if fact == 0 { return false; }
+                    top[0] = fact as u64;
+                    top[1] = p as u64;
+                }
+            } else if pair && update_equality(&m, p) {
+                if observed != 0 { return false; }
+                observed = p as u64;
+            } else if specialize && scalar
+                && (m[p] == 7 || m[p] == 39 || m[p] == 40 || m[p] == 43)
+                && (m[p + 1] == m[read + 1] || (expand && frame_member(&m, m[p+1] as usize, read, 128))) {
+                // Keep both index conditions, including on updated lists.
+                let mut k: usize = 0;
+                while k < count
+                    decreases count - k
+                {
+                    let fact = instance(&mut m, &mut ctx, p, indices[1+k]) as usize;
+                    if fact == 0 || fact > 65531 { return false; }
+                    if seen[fact / 4] == 0 {
+                        seen[fact / 4] = 1;
+                        if !frame_offer(&m, claim, read, fact, false, true, &mut top) { return false; }
+                    }
+                    k += 1;
                 }
             } else if !frame_offer(&m, claim, read, p, m[term] == 16 && p != term, false, &mut top) { return false; }
         }
         i += 1;
+    }
+    if alias != 0 && top[1] == 0 { return false; }
+    // Give an equality between a read of an update and its stored
+    // literal priority over range instances. Select whole facts only.
+    if observed != 0 {
+        let mut j: usize = 5;
+        while j > 0
+            invariant j <= 5
+            decreases j
+        {
+            top[j] = top[j-1];
+            j -= 1;
+        }
+        top[0] = observed;
     }
     let mut inspect = claim as u64;
     i = 6;
@@ -1955,7 +2202,7 @@ pub fn frame_graph(s: &[u8], dst: &mut Vec<u8>) -> bool {
 // element range premises at the claim's single syntactic read index.
 pub fn frame_graph_as(specialize: bool, s: &[u8], dst: &mut Vec<u8>) -> bool {
     if s.len() == 0 { return false; }
-    return frame_profile(specialize, false, &s, &mut dst);
+    return frame_profile(specialize, false, false, false, &s, &mut dst);
 }
 
 // makoto-scalar-frames/3 introduces only leading implications from
@@ -1982,7 +2229,17 @@ fn frame_introductions(m: &[u64], g: &mut [u64; 1026]) -> bool {
 
 pub fn frame_graph_open(s: &[u8], dst: &mut Vec<u8>) -> bool {
     if s.len() == 0 { return false; }
-    return frame_profile(true, true, &s, &mut dst);
+    return frame_profile(true, true, false, false, &s, &mut dst);
+}
+
+pub fn frame_graph_nested(s: &[u8], dst: &mut Vec<u8>) -> bool {
+    if s.len() == 0 { return false; }
+    return frame_profile(true, true, true, false, &s, &mut dst);
+}
+
+pub fn frame_graph_indices(s: &[u8], dst: &mut Vec<u8>) -> bool {
+    if s.len() == 0 { return false; }
+    return frame_profile(true, true, true, true, &s, &mut dst);
 }
 
 
@@ -1992,7 +2249,7 @@ fn tree_rows(kind: usize, s: &[u8], m: &mut [u64; 65535], ctx: &mut [u64; 65535]
     if s.len() == 0 || dst.len() != 0 { return false; }
     // Focused leaves keep the full normalized context until premise selection.
     if kind == 9 { return lowered_graph(&s, &mut m, &mut ctx, &mut g, &mut dst, 1); }
-    if kind == 6 { return frame_rows(true, &s, &mut m, &mut ctx, &mut g, &mut dst); }
+    if kind == 6 { return frame_rows(false, true, false, false, &s, &mut m, &mut ctx, &mut g, &mut dst); }
     if kind != 5 { return false; }
     let mut selected: [u64; 1026] = [0; 1026];
     if !focus_context(&s, &mut m, &mut ctx, &g, &mut selected) { return false; }
@@ -2000,23 +2257,23 @@ fn tree_rows(kind: usize, s: &[u8], m: &mut [u64; 65535], ctx: &mut [u64; 65535]
     return lowered_graph(&s, &mut m, &mut ctx, &mut selected, &mut dst, 6);
 }
 
-fn frame_rows(specialize: bool, s: &[u8], m: &mut [u64; 65535], ctx: &mut [u64; 65535], g: &mut [u64; 1026], dst: &mut Vec<u8>) -> bool uses alloc {
+fn frame_rows(pair: bool, specialize: bool, nested: bool, expand: bool, s: &[u8], m: &mut [u64; 65535], ctx: &mut [u64; 65535], g: &mut [u64; 1026], dst: &mut Vec<u8>) -> bool uses alloc {
     let mut out: [u64; 1026] = [0; 1026];
     if !frame_guards(&mut m, &mut ctx, &mut g) { return false; }
     if !focus_context(&s, &mut m, &mut ctx, &g, &mut out) { return false; }
-    if !frame_select(specialize, &mut m, &mut ctx, &mut g, &out) { return false; }
+    if !frame_select(pair, specialize, nested, expand, &mut m, &mut ctx, &mut g, &out) { return false; }
     if !evaluate(true, &s, &mut m, &mut ctx, &mut g) { return false; }
     if !observe_as(true, true, false, &mut m, &mut ctx, &mut g) { return false; }
     return focused_output(true, &m, &g, &mut dst);
 }
 
-fn frame_profile(specialize: bool, opening: bool, s: &[u8], dst: &mut Vec<u8>) -> bool uses alloc {
+fn frame_profile(specialize: bool, opening: bool, nested: bool, expand: bool, s: &[u8], dst: &mut Vec<u8>) -> bool uses alloc {
     let mut m: [u64; 65535] = [0; 65535];
     let mut ctx: [u64; 65535] = [0; 65535];
     let mut g: [u64; 1026] = [0; 1026];
     if !focus_source(&s, &mut m, &mut ctx, &mut g) { return false; }
     if opening && !frame_introductions(&m, &mut g) { return false; }
-    if !frame_rows(specialize, &s, &mut m, &mut ctx, &mut g, &mut dst) { return false; }
+    if !frame_rows(false, specialize, nested, expand, &s, &mut m, &mut ctx, &mut g, &mut dst) { return false; }
     let mut nodes: [u64; 3074] = [0; 3074];
     let mut data: [u64; 65535] = [0; 65535];
     let mut rows: [u64; 16512] = [0; 16512];
@@ -2112,7 +2369,7 @@ fn direct_case_graph(s: &[u8], m: &[u64], g: &mut [u64; 1026], dst: &mut Vec<u8>
 // A branch ordinal uses three binary digits. When no split remains
 // before depth three, advance past every suffix of the same prefix.
 // Each independent derivation starts at the original statement.
-fn mixed_leaf(bytes: bool, split: bool, s: &[u8], branch: usize, kind: usize, cert: &[u8], pos: usize, next: &mut [u64; 1]) -> usize uses alloc {
+fn mixed_leaf(revision: usize, s: &[u8], branch: usize, kind: usize, cert: &[u8], pos: usize, next: &mut [u64; 1]) -> usize uses alloc {
     let mut m: [u64; 65535] = [0; 65535];
     let mut ctx: [u64; 65535] = [0; 65535];
     let mut g: [u64; 1026] = [0; 1026];
@@ -2145,7 +2402,8 @@ fn mixed_leaf(bytes: bool, split: bool, s: &[u8], branch: usize, kind: usize, ce
     if residual > 0 { span = residual * 2; }
     if span == 0 || branch % span != 0 { return cert.len(); }
     next[0] = (branch + span) as u64;
-    if split && kind == 4 {
+    if revision >= 6 && kind == 4 {
+        if revision >= 7 { return wide_component_classes(&s, &mut m, &mut ctx, &g, &cert, pos); }
         return component_classes(&s, &mut m, &mut ctx, &g, &cert, pos);
     }
     // In a grounded split, prove the congruence of both disjuncts
@@ -2155,20 +2413,33 @@ fn mixed_leaf(bytes: bool, split: bool, s: &[u8], branch: usize, kind: usize, ce
         if !leaf_congruence(&mut m, &mut ctx, &mut g) { return cert.len(); }
         return case_relation(&s, &mut m, &mut ctx, &g, 1, &cert, pos);
     }
+    // An affine selector can have the singleton contradiction matrix.
+    // Re-establish the entire leaf by ordered congruence before using
+    // that row. Affine reasoning beyond this fragment stays open.
+    if revision >= 10 && kind == 10 {
+        return case_relation(&s, &mut m, &mut ctx, &g, 3, &cert, pos);
+    }
     if kind <= 4 {
-        if kind == 1 && !leaf_contradiction(&m, &g) { return cert.len(); }
+        if kind == 1 && !leaf_contradiction(&m, &g) {
+            if revision < 10 || !leaf_length(&m, &g) { return cert.len(); }
+        }
         return case_relation(&s, &mut m, &mut ctx, &g, kind, &cert, pos);
     }
     let mut graph: Vec<u8> = vec_new();
     if kind == 11 {
         if !direct_case_graph(&s, &m, &mut g, &mut graph) { return cert.len(); }
     } else if kind == 5 {
-        if !case_observations(false, bytes, &s, &mut m, &mut ctx, &mut g, &mut graph) { return cert.len(); }
+        if revision >= 11 && g[0] <= 40 {
+            if !compact_vectors(&s, &mut m, &mut ctx, &g, &mut graph) { return cert.len(); }
+        } else if !case_observations(false, revision >= 5, &s, &mut m, &mut ctx, &mut g, &mut graph) { return cert.len(); }
     } else if kind == 6 {
         m[2] = last;
         let mut out: [u64; 1026] = [0; 1026];
         if !focus_context(&s, &mut m, &mut ctx, &g, &mut out) { return cert.len(); }
         if out[0] > 14 && !select_premises(&m, &mut out, 14) { return cert.len(); }
+        if revision >= 8 && sparse_countdown(&m, &out) {
+            return case_relation(&s, &mut m, &mut ctx, &out, 1, &cert, pos);
+        }
         if !lowered_graph(&s, &mut m, &mut ctx, &mut out, &mut graph, 1) { return cert.len(); }
     } else if kind == 7 || kind == 8 {
         // Restore the variable boundary for the focused translation.
@@ -2199,7 +2470,6 @@ fn mixed_tag(cert: &[u8], p: usize, kind: usize) -> usize {
 fn case_sequence(revision: usize, s: &[u8], cert: &[u8], components: usize, start: usize) -> bool uses alloc {
     let extended = revision >= 3;
     let direct = revision >= 4;
-    let bytes = revision >= 5;
     if components >= cert.len() || start >= cert.len() || cert.len() > 1048576 { return false; }
     let mut c = components;
     let mut pos = start;
@@ -2221,12 +2491,16 @@ fn case_sequence(revision: usize, s: &[u8], cert: &[u8], components: usize, star
             after = witness_text(&cert, c+1, b"\"direct\"");
             kind = 11;
         }
+        if revision >= 10 && after >= cert.len() {
+            after = witness_text(&cert, c+1, b"\"affine\"");
+            kind = 10;
+        }
         if after >= cert.len() || (!extended && kind > 6) { return false; }
         let mut next: [u64; 1] = [0; 1];
         if extended && kind == 2 && mixed_tag(&cert, components+1, 7) < cert.len() { kind = 9; }
         // Reconstruct the complete class tree before reading any weights.
         // Its internal forks never consume another Boolean selector.
-        let stop = mixed_leaf(bytes, revision >= 6, &s, branch, kind, &cert, pos, &mut next);
+        let stop = mixed_leaf(revision, &s, branch, kind, &cert, pos, &mut next);
         if stop <= pos || stop >= cert.len() || next[0] <= branch as u64 || next[0] > 8 { return false; }
         c = after;
         pos = stop;
@@ -2261,6 +2535,75 @@ pub fn direct_cases(bytes: bool, s: &[u8], cert: &[u8], components: usize, start
 pub fn split_cases(s: &[u8], cert: &[u8], components: usize, start: usize) -> bool {
     if s.len() == 0 { return false; }
     return case_sequence(6, &s, &cert, components, start);
+}
+
+// makoto-boolean-cases/7 allows 192 rows per arithmetic-class matrix.
+// The original split, selector order and all other leaf bounds remain.
+pub fn wide_cases(s: &[u8], cert: &[u8], components: usize, start: usize) -> bool {
+    if s.len() == 0 { return false; }
+    return case_sequence(7, &s, &cert, components, start);
+}
+
+pub fn countdown_cases(s: &[u8], cert: &[u8], components: usize, start: usize) -> bool {
+    if s.len() == 0 { return false; }
+    // Preserve all earlier sparse matrix layouts before trying the
+    // countdown layout. A constant leaf may occupy fewer rows.
+    if case_sequence(7, &s, &cert, components, start) { return true; }
+    return case_sequence(8, &s, &cert, components, start);
+}
+
+pub fn length_cases(s: &[u8], cert: &[u8], components: usize, start: usize) -> bool {
+    if s.len() == 0 { return false; }
+    if countdown_cases(&s, &cert, components, start) { return true; }
+    return case_sequence(10, &s, &cert, components, start);
+}
+
+pub fn vector_cases(s: &[u8], cert: &[u8], components: usize, start: usize) -> bool {
+    if s.len() == 0 { return false; }
+    if length_cases(&s, &cert, components, start) { return true; }
+    return case_sequence(11, &s, &cert, components, start);
+}
+
+// The single selector is usable only before any Boolean fork.
+pub fn polynomial_case(s: &[u8], cert: &[u8], start: usize) -> bool {
+    if s.len() == 0 { return false; }
+    let mut m: [u64; 65535] = [0; 65535];
+    let mut ctx: [u64; 65535] = [0; 65535];
+    let mut g: [u64; 1026] = [0; 1026];
+    if !focus_source(&s, &mut m, &mut ctx, &mut g) { return false; }
+    m[2] = 0;
+    if !case_rewrite(false, &mut m, &mut ctx, &mut g, 0) || mixed_choice(&m, &g, true) != 0 { return false; }
+    return product_replay(&m, &g, &cert, start);
+}
+
+// The actual list, including every update operand, must be identical.
+// Inspect only a whole premise or its immediate left conjunct. An
+// equality inside a guard cannot establish the list length here.
+fn leaf_length(m: &[u64], g: &[u64]) -> bool {
+    if m.len() != 65535 || g.len() != 1026 || g[0] > 1024 { return false; }
+    let claim = g[1] as usize;
+    if claim < 4 || claim > 65531 || m[claim] != 18 { return false; }
+    let index = m[claim+1] as usize;
+    let length = m[claim+2] as usize;
+    if index < 4 || index >= claim || m[index] != 1 || m[index+2] != 0 { return false; }
+    if length < 4 || length >= claim || m[length] != 8 { return false; }
+    let mut i: usize = 0;
+    while i < g[0] as usize
+        decreases g[0] as usize - i
+    {
+        let mut p = g[i+2] as usize;
+        if p < 4 || p > 65531 { return false; }
+        if m[p] == 22 {
+            p = m[p+1] as usize;
+            if p < 4 || p > 65531 { return false; }
+        }
+        if m[p] == 16 && m[p+1] == length as u64 {
+            let n = m[p+2] as usize;
+            if n >= 4 && n < p && m[n] == 1 && m[n+2] == 0 && m[index+1] < m[n+1] { return true; }
+        }
+        i += 1;
+    }
+    return false;
 }
 
 // Only whole premises carry the marker at offset five. In particular,
@@ -2497,27 +2840,35 @@ fn control_pass(s: &[u8], m: &mut [u64; 65535], ctx: &mut [u64; 65535], source: 
     return true;
 }
 
-fn control_part(s: &[u8], cert: &[u8], pos: usize, second: bool) -> usize uses alloc {
-    let mut m: [u64; 65535] = [0; 65535];
-    let mut ctx: [u64; 65535] = [0; 65535];
+// Rebuild the original unconditional control context for each leaf. The
+// measure profile also requires the countdown shape before simplification.
+fn control_source(measure: bool, s: &[u8], m: &mut [u64; 65535], ctx: &mut [u64; 65535], g: &mut [u64; 1026]) -> bool uses alloc {
     let mut base: [u64; 1026] = [0; 1026];
-    let mut g: [u64; 1026] = [0; 1026];
-    if !focus_source(&s, &mut m, &mut ctx, &mut base) { return cert.len(); }
-    if !control_measure(&m, base[1] as usize) || m[2] > 1024 { return cert.len(); }
+    if !focus_source(&s, &mut m, &mut ctx, &mut base) { return false; }
+    if measure && !control_measure(&m, base[1] as usize) { return false; }
+    if m[2] > 1024 { return false; }
     let last = m[2] as usize;
     let mut i: usize = 1;
     while i <= last
         decreases last + 1 - i
     {
         let sort = m[4 * i + 2];
-        if m[4 * i] != 5 || (sort != 1 && sort != 2 && sort != 3 && sort != 5) { return cert.len(); }
+        if m[4 * i] != 5 || (sort != 1 && sort != 2 && sort != 3 && sort != 5) { return false; }
         i += 1;
     }
-    if !frame_guards(&mut m, &mut ctx, &mut base) { return cert.len(); }
-    if !control_pass(&s, &mut m, &mut ctx, &mut base, &mut g) { return cert.len(); }
-    if !control_pass(&s, &mut m, &mut ctx, &mut g, &mut base) { return cert.len(); }
-    if !evaluate(true, &s, &mut m, &mut ctx, &mut base) { return cert.len(); }
-    if !focus_context(&s, &mut m, &mut ctx, &base, &mut g) { return cert.len(); }
+    if !frame_guards(&mut m, &mut ctx, &mut base) { return false; }
+    if !control_pass(&s, &mut m, &mut ctx, &mut base, &mut g) { return false; }
+    if !control_pass(&s, &mut m, &mut ctx, &mut g, &mut base) { return false; }
+    if !evaluate(true, &s, &mut m, &mut ctx, &mut base) { return false; }
+    return focus_context(&s, &mut m, &mut ctx, &base, &mut g);
+}
+
+fn control_part(s: &[u8], cert: &[u8], pos: usize, second: bool) -> usize uses alloc {
+    let mut m: [u64; 65535] = [0; 65535];
+    let mut ctx: [u64; 65535] = [0; 65535];
+    let mut base: [u64; 1026] = [0; 1026];
+    let mut g: [u64; 1026] = [0; 1026];
+    if !control_source(true, &s, &mut m, &mut ctx, &mut g) { return cert.len(); }
     let root = g[1] as usize;
     if root > 65531 || !control_measure(&m, root) { return cert.len(); }
     if second {
@@ -2541,6 +2892,88 @@ pub fn control_components(s: &[u8], cert: &[u8], components: usize, start: usize
     if split <= start || split >= cert.len() || cert[split] != 44 { return false; }
     let stop = control_part(&s, &cert, split, true);
     return stop > split && stop < cert.len() && cert.len() - stop == 2 && cert[stop] == 93 && cert[stop + 1] == 125;
+}
+
+fn control_half(s: &[u8], cert: &[u8], pos: usize, right: bool, bounds: bool) -> usize uses alloc {
+    let mut m: [u64; 65535] = [0; 65535];
+    let mut ctx: [u64; 65535] = [0; 65535];
+    let mut g: [u64; 1026] = [0; 1026];
+    if !control_source(false, &s, &mut m, &mut ctx, &mut g) { return cert.len(); }
+    let root = g[1] as usize;
+    if root < 4 || root > 65531 || m[root] != 22 { return cert.len(); }
+    let mut side = m[root+1] as usize;
+    if right { side = m[root+2] as usize; }
+    if side < 4 || side >= root || m[side] != 19 { return cert.len(); }
+    g[1] = side as u64;
+    if bounds {
+        if !leaf_contradiction(&m, &g) && !control_ranges(&m, &g) { return cert.len(); }
+        return case_relation(&s, &mut m, &mut ctx, &g, 1, &cert, pos);
+    }
+    return scaled_component_classes(&s, &mut m, &mut ctx, &g, &cert, pos);
+}
+
+// Reconstruct both sides independently. Only the first side uses the
+// assignment environment. The bound must follow from the original
+// control context before it can consume a contradiction witness.
+pub fn control_encoding(s: &[u8], cert: &[u8], list: usize, start: usize) -> bool {
+    if s.len() == 0 || s.len() > 262143 || cert.len() > 1048576 || list >= start
+        || start >= cert.len() || cert[start] != 91 { return false; }
+    if witness_text(&cert, list, b"[\"concrete_encodings\",\"bounds\"]") >= start { return false; }
+    let mut m: [u64; 65535] = [0; 65535];
+    let mut ctx: [u64; 65535] = [0; 65535];
+    let mut g: [u64; 1026] = [0; 1026];
+    if !control_source(false, &s, &mut m, &mut ctx, &mut g) { return false; }
+    let root = g[1] as usize;
+    if root < 4 || root > 65531 || m[root] != 22 { return false; }
+    let side = m[root+1] as usize;
+    if side < 4 || side >= root || m[side] != 19 { return false; }
+    g[1] = side as u64;
+    if !ground_pass(true, &s, &mut m, &mut ctx, &mut g) { return false; }
+    let mut graph: Vec<u8> = vec_new();
+    if !lowered_graph(&s, &mut m, &mut ctx, &mut g, &mut graph, 1) { return false; }
+    let split = case_matrices(&graph, &cert, start);
+    if split <= start || split >= cert.len() || cert[split] != 44 { return false; }
+    let end = control_half(&s, &cert, split, true, true);
+    return end > split && end < cert.len() && cert.len() - end == 2 && cert[end] == 93 && cert[end+1] == 125;
+}
+
+// A single comparison consumes the complete sequence of matrices. For
+// the ordered selector, perform congruence closure before checking its
+// constant contradiction. Sparse projection retains at most 14 premises.
+pub fn control_comparison(s: &[u8], cert: &[u8], list: usize, start: usize) -> bool {
+    if s.len() == 0 || s.len() > 262143 || cert.len() > 1048576 || list >= start
+        || start >= cert.len() || cert[start] != 91 { return false; }
+    let bounds = witness_text(&cert, list, b"[\"bounds\",\"arithmetic_classes\"]") < start;
+    if bounds || witness_text(&cert, list, b"[\"arithmetic_classes\",\"arithmetic_classes\"]") < start {
+        let split = control_half(&s, &cert, start, false, bounds);
+        if split <= start || split >= cert.len() || cert[split] != 44 { return false; }
+        let end = control_half(&s, &cert, split, true, false);
+        return end > split && end < cert.len() && cert.len() - end == 2 && cert[end] == 93 && cert[end+1] == 125;
+    }
+    let mut m: [u64; 65535] = [0; 65535];
+    let mut ctx: [u64; 65535] = [0; 65535];
+    let mut g: [u64; 1026] = [0; 1026];
+    if !control_source(false, &s, &mut m, &mut ctx, &mut g) { return false; }
+    let root = g[1] as usize;
+    if root < 4 || root > 65531 || (m[root] != 18 && m[root] != 19) { return false; }
+    let mut stop = cert.len();
+    if witness_text(&cert, list, b"[\"sparse\"]") < start {
+        let mut base: [u64; 1026] = [0; 1026];
+        let mut graph: Vec<u8> = vec_new();
+        if !focus_context(&s, &mut m, &mut ctx, &g, &mut base) { return false; }
+        if base[0] > 14 && !select_premises(&m, &mut base, 14) { return false; }
+        if !lowered_graph(&s, &mut m, &mut ctx, &mut base, &mut graph, 1) { return false; }
+        stop = case_matrices(&graph, &cert, start);
+    } else if witness_text(&cert, list, b"[\"integer_relations\"]") < start {
+        m[2] = 0;
+        if !case_rewrite(false, &mut m, &mut ctx, &mut g, 0) { return false; }
+        if !leaf_compute(true, &s, &mut m, &mut ctx, &mut g) { return false; }
+        if !case_rewrite(false, &mut m, &mut ctx, &mut g, 0) { return false; }
+        stop = case_relation(&s, &mut m, &mut ctx, &g, 3, &cert, start);
+    } else if witness_text(&cert, list, b"[\"arithmetic_classes\"]") < start {
+        stop = component_classes(&s, &mut m, &mut ctx, &g, &cert, start);
+    }
+    return stop > start && stop < cert.len() && cert.len() - stop == 2 && cert[stop] == 93 && cert[stop + 1] == 125;
 }
 
 fn tree_bound(m: &[u64], p: usize, x: u64, y: u64, depth: usize) -> bool
@@ -2632,7 +3065,7 @@ fn grounded_conflict(m: &mut [u64; 65535], ctx: &mut [u64; 65535], g: &[u64]) ->
 // splitting. Each branch starts again from the normalized statement.
 // Step 0 preserves /5, 1 opens a pair, 2 also selects the left
 // disjunct of this conjunct, 3 checks a single congruence leaf.
-// Path slot zero
+// Step 4 uses a root premise instead. Otherwise path slot zero
 // picks the conjunct. Later slots carry a hypothesis index and one
 // extra bit for the right disjunct. Normalize after every inference.
 fn tree_branch(step: usize, s: &[u8], route: &[u64], kind: usize, cert: &[u8], pos: usize) -> usize uses alloc {
@@ -2644,7 +3077,7 @@ fn tree_branch(step: usize, s: &[u8], route: &[u64], kind: usize, cert: &[u8], p
     if !tree_case(true, &mut m, &mut ctx, &mut g) { return cert.len(); }
     let claim = g[1] as usize;
     if claim < 4 || claim > 65531 { return cert.len(); }
-    if step > 0 && m[claim] == 24 {
+    if step > 0 && step < 4 && m[claim] == 24 {
         if g[0] >= 1024 { return cert.len(); }
         let premise = m[claim + 1];
         let body = m[claim + 2];
@@ -2668,7 +3101,7 @@ fn tree_branch(step: usize, s: &[u8], route: &[u64], kind: usize, cert: &[u8], p
         if node >= 2048 { return cert.len(); }
         let mut slot: usize = 1;
         let mut op: u64 = 22;
-        if depth > 0 {
+        if depth > 0 || step == 4 {
             let premise = node % 1024;
             if premise >= g[0] as usize { return cert.len(); }
             slot = premise + 2;
@@ -2700,7 +3133,7 @@ fn tree_branch(step: usize, s: &[u8], route: &[u64], kind: usize, cert: &[u8], p
         return case_relation(&s, &mut m, &mut ctx, &g, 3, &cert, pos);
     }
     if kind == 1 {
-        if !leaf_contradiction(&m, &g) && !tree_interval(&m, &g) { return cert.len(); }
+        if !leaf_contradiction(&m, &g) && !tree_interval(&m, &g) && !(step == 4 && tree_ranges(&m, &g)) { return cert.len(); }
         return case_relation(&s, &mut m, &mut ctx, &g, 1, &cert, pos);
     }
     if kind == 2 { return case_relation(&s, &mut m, &mut ctx, &g, 2, &cert, pos); }
@@ -2713,6 +3146,8 @@ fn tree_branch(step: usize, s: &[u8], route: &[u64], kind: usize, cert: &[u8], p
     if kind == 4 {
         m[2] = 0;
         if !case_observations(true, false, &s, &mut m, &mut ctx, &mut g, &mut graph) { return cert.len(); }
+    } else if step == 4 && kind == 6 {
+        if !frame_rows(true, true, true, true, &s, &mut m, &mut ctx, &mut g, &mut graph) { return cert.len(); }
     } else if !tree_rows(kind, &s, &mut m, &mut ctx, &mut g, &mut graph) { return cert.len(); }
     return case_matrices(&graph, &cert, pos);
 }
@@ -2734,7 +3169,7 @@ fn tree_selector(cert: &[u8], p: usize, kind: usize) -> usize {
 // child and visit its sibling. Stop only after the rightmost leaf.
 pub fn nested_premises(s: &[u8], cert: &[u8], steps: usize, start: usize) -> bool {
     if s.len() == 0 || steps >= start || start >= cert.len() { return false; }
-    return tree_walk(false, &s, &cert, steps, start);
+    return tree_walk(false, false, &s, &cert, steps, start);
 }
 
 pub fn implication_tree(s: &[u8], cert: &[u8], steps: usize, start: usize) -> bool {
@@ -2745,10 +3180,10 @@ pub fn implication_tree(s: &[u8], cert: &[u8], steps: usize, start: usize) -> bo
         let pos = tree_branch(3, &s, &route, 2, &cert, start);
         return pos < cert.len() && cert.len() - pos == 2 && cert[pos] == 93 && cert[pos+1] == 125;
     }
-    return tree_walk(true, &s, &cert, steps, start);
+    return tree_walk(false, true, &s, &cert, steps, start);
 }
 
-fn tree_walk(opening: bool, s: &[u8], cert: &[u8], steps: usize, start: usize) -> bool uses alloc {
+fn tree_walk(root: bool, opening: bool, s: &[u8], cert: &[u8], steps: usize, start: usize) -> bool uses alloc {
     if s.len() == 0 || steps >= start || start >= cert.len() || cert[start] != 91 { return false; }
     let mut route: [u64; 12] = [0; 12];
     let mut depth: usize = 0;
@@ -2758,6 +3193,16 @@ fn tree_walk(opening: bool, s: &[u8], cert: &[u8], steps: usize, start: usize) -
     let mut left = false;
     let mut limit: usize = 6;
     if opening { limit = 9; }
+    if root {
+        let split = witness_text(&cert, steps, b"[{\"premise\":");
+        if split >= start { return false; }
+        let mut first: [u64; 1] = [0; 1];
+        let end = witness_unsigned(&cert, split, &mut first);
+        if end >= start || first[0] >= 1024 || cert[end] != 125 { return false; }
+        route[0] = first[0];
+        p = end + 1;
+        fuel -= 1;
+    }
     while fuel > 0
         invariant depth < 12
         decreases fuel
@@ -2766,7 +3211,7 @@ fn tree_walk(opening: bool, s: &[u8], cert: &[u8], steps: usize, start: usize) -
         if p >= start || cert[p] != 44 { return false; }
         let select = witness_text(&cert, p+1, b"\"left\"");
         let split = witness_text(&cert, p+1, b"{\"premise\":");
-        if opening && depth == 0 && !left && select < start {
+        if opening && !root && depth == 0 && !left && select < start {
             p = select;
             left = true;
         } else if split < cert.len() {
@@ -2787,10 +3232,12 @@ fn tree_walk(opening: bool, s: &[u8], cert: &[u8], steps: usize, start: usize) -
                 after = tree_selector(&cert, p+1, kind);
             }
             if after >= start || pos >= cert.len() { return false; }
+            if root && (kind == 4 || kind == 5 || kind > 7) { return false; }
             if pos != start && cert[pos] != 44 { return false; }
             let mut step: usize = 0;
             if opening { step = 1; }
             if left { step = 2; }
+            if root { step = 4; }
             pos = tree_branch(step, &s, &route[0..depth+1], kind, &cert, pos);
             if pos >= cert.len() { return false; }
             p = after;
@@ -2809,4 +3256,116 @@ fn tree_walk(opening: bool, s: &[u8], cert: &[u8], steps: usize, start: usize) -
         }
     }
     return false;
+}
+
+// For a conjunction of comparisons, each leaf must be an entire
+// forced premise after guard propagation and ordered substitution.
+// The negation of a strict comparison is its non-strict complement
+// over Int, with both operands retained in their original order.
+fn forced_conjunct(m: &[u64], g: &[u64], claim: usize, depth: usize) -> bool
+    decreases depth
+{
+    if m.len() != 65535 || g.len() != 1026 || g[0] > 1024 || claim < 4 || claim > 65531 || depth == 0 { return false; }
+    let op = m[claim];
+    if op == 22 {
+        let l = m[claim+1] as usize;
+        let r = m[claim+2] as usize;
+        if l >= claim || r >= claim { return false; }
+        return forced_conjunct(&m, &g, l, depth - 1) && forced_conjunct(&m, &g, r, depth - 1);
+    }
+    if op < 16 || op > 21 { return false; }
+    let mut i: usize = 0;
+    while i < g[0] as usize
+        decreases g[0] as usize - i
+    {
+        let p = g[i+2] as usize;
+        if p < 4 || p > 65531 { return false; }
+        if p == claim { return true; }
+        if op >= 18 && m[p] == 15 {
+            let x = m[p+1] as usize;
+            if x < 4 || x >= p { return false; }
+            if m[x] == 39 - op && m[x+1] == m[claim+1] && m[x+2] == m[claim+2] { return true; }
+        }
+        i += 1;
+    }
+    return false;
+}
+
+pub fn frame_conjunction(s: &[u8]) -> bool {
+    if s.len() == 0 { return false; }
+    let mut m: [u64; 65535] = [0; 65535];
+    let mut ctx: [u64; 65535] = [0; 65535];
+    let mut g: [u64; 1026] = [0; 1026];
+    let mut out: [u64; 1026] = [0; 1026];
+    if !focus_source(&s, &mut m, &mut ctx, &mut g) { return false; }
+    if !frame_introductions(&m, &mut g) || g[1] > 65531 || m[g[1] as usize] != 22 { return false; }
+    if !frame_guards(&mut m, &mut ctx, &mut g) { return false; }
+    if !focus_context(&s, &mut m, &mut ctx, &g, &mut out) || out[0] > 1024 { return false; }
+    let n = out[0] as usize;
+    let mut i: usize = 0;
+    while i < n
+        decreases n - i
+    {
+        let v = frame_decide(&mut m, &mut ctx, out[i+2] as usize);
+        if v == 0 { return false; }
+        out[i+2] = v as u64;
+        i += 1;
+    }
+    return forced_conjunct(&m, &out, out[1] as usize, 8);
+}
+
+
+// Sparse countdown leaves already have at most fourteen positive
+// premises. From i <= n or i < n infer 0 <= n - i. With a strictly
+// positive integer d the second conjunct follows by subtracting d.
+fn sparse_countdown(m: &[u64], g: &[u64]) -> bool {
+    if m.len() != 65535 || g.len() != 1026 || g[0] > 14 { return false; }
+    let claim = g[1] as usize;
+    if claim < 4 || claim > 65531 || m[claim] != 22 { return false; }
+    let left = m[claim+1] as usize;
+    let right = m[claim+2] as usize;
+    if left < 4 || left >= claim || right < 4 || right >= claim || m[left] != 19 || m[right] != 18 { return false; }
+    let zero = m[left+1] as usize;
+    let before = m[left+2] as usize;
+    let after = m[right+1] as usize;
+    if zero < 4 || zero >= left || m[zero] != 1 || m[zero+1] != 0 || m[zero+2] != 0 { return false; }
+    if before < 4 || before >= left || after < 4 || after >= right
+        || m[before] != 11 || m[after] != 11 || m[right+2] != before as u64
+        || m[before+1] != m[after+1] { return false; }
+    let index = m[before+2];
+    let limit = m[before+1];
+    let next = m[after+2] as usize;
+    if next < 4 || next >= after || m[next] != 10 || m[next+1] != index { return false; }
+    let delta = m[next+2] as usize;
+    if delta < 4 || delta >= next || m[delta] != 1 || m[delta+1] == 0 || m[delta+2] != 0 { return false; }
+    let mut i: usize = 0;
+    while i < g[0] as usize
+        decreases g[0] as usize - i
+    {
+        let p = g[i+2] as usize;
+        if p < 4 || p > 65531 { return false; }
+        if (m[p] == 18 || m[p] == 19) && m[p+1] == index && m[p+2] == limit { return true; }
+        i += 1;
+    }
+    return false;
+}
+
+
+// makoto-tree-intro/7 allows the first step to split a disjunctive
+// premise without introducing a conjunct or opening an implication.
+// Every path includes the root premise, including its right child.
+pub fn root_premises(s: &[u8], cert: &[u8], steps: usize, start: usize) -> bool {
+    if s.len() == 0 || steps >= start || start >= cert.len() || cert[start] != 91 { return false; }
+    return tree_walk(true, true, &s, &cert, steps, start);
+}
+
+fn update_equality(m: &[u64], p: usize) -> bool {
+    if m.len() != 65535 || p < 4 || p > 65531 || m[p] != 16 { return false; }
+    let get = m[p+1] as usize;
+    let value = m[p+2] as usize;
+    if get < 4 || value < 4 || get >= p || value >= p || m[get] != 9 || m[value] != 1 { return false; }
+    let xs = m[get+1] as usize;
+    if xs < 4 || xs >= get || m[xs] != 42 { return false; }
+    let pair = m[xs+2] as usize;
+    return pair >= 4 && pair < xs && m[pair] == 54 && m[pair+2] == value as u64;
 }

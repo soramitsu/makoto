@@ -12,7 +12,6 @@ from tempfile import TemporaryDirectory
 
 import dispatch_c
 from dispatch_c import read_source
-import sail_preflight
 import top_control
 import top_correction
 
@@ -58,7 +57,7 @@ def probe_streams(src,checked):
 
 
 def run_probe(packet,work,gmp,model,src,gen):
-    lib = sail_preflight.stage_library(packet/"inputs/releases/sail-0.19.tbz",work/"lib")
+    lib = pin.stage_library(packet/"inputs/releases/sail-0.19.tbz",work/"lib")
     trial("runtime",lib["library"])
     data = harness(model,gen[4],src[0])
     (work/"dispatch.c").write_bytes(data)
@@ -441,7 +440,7 @@ def fault_run(args, reset, cases, folder, header, driver, stopped=None):
     (folder / "thumb_abi.h").write_bytes(header)
     name = "thumb_machine.c" if stopped is not None else "escaped.c"
     (folder / name).write_bytes(driver)
-    sail_preflight.stage_library(args.packet / "inputs/releases/sail-0.19.tbz", folder / "lib")
+    pin.stage_library(args.packet / "inputs/releases/sail-0.19.tbz", folder / "lib")
     for filename, expected in reset.NEW_RUNTIME.items():
         (folder / filename).write_bytes(reset.checked(folder / "lib" / filename, expected))
     names = [name, "elf.c", "rts.c", "sail.c", "sail_failure.c", "sail_config.c", "cJSON.c"]
@@ -464,7 +463,7 @@ def fault_run(args, reset, cases, folder, header, driver, stopped=None):
             traces[key] = dict(row, stdout=call.stdout.decode())
         else:
             traces[key] = call.stdout.decode()
-    sha = sail_preflight.file_sha
+    sha = pin.file_sha
     program = sha(folder / "machine")
     if stopped is not None:
         version = subprocess.check_output([compiler, "--version"], text=True).splitlines()[0]
@@ -512,7 +511,7 @@ def reset_faults(args):
             (args.out / name).write_bytes(data)
         (args.out / "PendingCases.lean").write_bytes(body)
         reset.write_json(args.out / "report.json", result)
-        print(result["encodings"], result["tags"], sail_preflight.file_sha(args.out / "report.json"))
+        print(result["encodings"], result["tags"], pin.file_sha(args.out / "report.json"))
 
 
 def main():

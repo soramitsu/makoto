@@ -363,6 +363,7 @@ fn manifest_read(s: &[u8], query: usize, index: usize) -> usize {
     let mut extended: bool = false;
     let mut strict: bool = false;
     let mut all_public = true;
+    let mut selected_public = false;
     let mut deps: [u64; 128] = [0; 128];
     let mut paths: [u64; 128] = [0; 128];
     let mut count: usize = 0;
@@ -392,14 +393,15 @@ fn manifest_read(s: &[u8], query: usize, index: usize) -> usize {
                 }
                 deps[count] = p as u64;
                 paths[count] = path as u64;
-                count = count + 1;
                 let path_end: usize = manifest_end(&s, path);
                 if path_end >= s.len() { return s.len(); }
                 let mut brace: usize = manifest_skip(&s, path_end + 1, false);
                 if brace < s.len() && s[brace] == 44 {
                     brace = manifest_visibility(&s, brace);
+                    if count == index { selected_public = true; }
                 } else { all_public = false; }
                 if brace >= s.len() || s[brace] != 125 { return s.len(); }
+                count = count + 1;
                 p = brace + 1;
             } else {
                 let key: usize = manifest_key(&s, p, table);
@@ -464,9 +466,8 @@ fn manifest_read(s: &[u8], query: usize, index: usize) -> usize {
     // Require explicit library sources and all five recipe fields.
     if (tables & 64) != 0 && (modules == s.len() || (keys & 65011712) != 65011712) { return s.len(); }
     if (tables & 16) != 0 && modules == s.len() { return s.len(); }
-    // The resolver also checks the direct declarations against the
-    // complete graph. One private edge rules out the public library path.
-    if strict && ((tables & 16) != 0 && !all_public || (tables & 64) != 0) { return s.len(); }
+    // The resolver checks private references against the source files.
+    if strict && (tables & 64) != 0 { return s.len(); }
     if manifest_is(&s, tool, b"0.1.0") && extended { return s.len(); }
     if manifest_seen(&s, &deps, count, name) { return s.len(); }
     if query == 0 { return name; }
@@ -484,6 +485,10 @@ fn manifest_read(s: &[u8], query: usize, index: usize) -> usize {
         return s.len();
     }
     if index >= count || index >= 128 { return s.len(); }
+    if query == 10 {
+        if selected_public { return deps[index] as usize; }
+        return s.len();
+    }
     if query == 2 { return deps[index] as usize; }
     return paths[index] as usize;
 }
@@ -506,6 +511,11 @@ pub fn manifest_public_edges(s: &[u8]) -> bool {
 
 pub fn manifest_valid(s: &[u8]) -> bool {
     return manifest_name(&s) < s.len();
+}
+
+pub fn manifest_public_dep(s: &[u8], index: usize) -> bool {
+    if index >= 128 { return false; }
+    return manifest_read(&s, 10, index) < s.len();
 }
 
 pub fn manifest_module(s: &[u8], index: usize) -> usize {

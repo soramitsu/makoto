@@ -5,21 +5,23 @@ grammars. No compiler-generated name, expression or statement becomes
 executable Lean source.
 """
 import json
+import os
+import subprocess
+import tempfile
 from pathlib import Path
 import re
 import sys
 
 if __package__:
-    from . import sail_preflight as pin
+    from .path_evidence import check, digest, read_regular
     from . import branch_project
 else:
-    import sail_preflight as pin
+    from path_evidence import check, digest, read_regular
     import branch_project
 
-check = pin.check
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
-from core_binding import encoded, run_checker
+from core_binding import checker_path, encoded, run_checker
 sys.path.pop(0)
 
 CHECKER = "reconciliation/branch_readback"
@@ -31,6 +33,109 @@ EMISSIONS = "reconciliation/compiler_views"
 # The scope and translation readers still match individual token spellings.
 LABEL = rb"(?:case|cleanup|end_cleanup|end_function|end_block_exception|finish_match|for_start|for_end|loop_start|loop_end)_"
 NAME = re.compile(rb"("+LABEL+rb"|z(?:cb|gs|ga|gh|u|\w+shadow)z3)([0-9]+)")
+
+
+# Arm revision, Makefile digest, digest of the ordered [path, sha256] pairs.
+ARM = {
+    "old": ("f7e11ae2622b099bfe5211aa7c37e38b9a653afb",
+            "28f70f519e57290ee8f4af195854d199c8e4779957f37fba0eb0a4add462facc",
+            "f64aeea7fa0b91f53aa31aae28b3ec9496e816a3a5b1159c61dddb54cd445f26"),
+    "new": ("329d5009fe33afcf6fa2cda0e52c1c1ed3d8a1d8",
+            "4ab40e13ea02ac70bf77d64b826dfe0536b072cd0f5f67b57452c6b9dc325fee",
+            "608b5c63ec23966e0a2cdfa6627ecd3b6b174800907563c7627322409203d196"),
+}
+# Compiler commit and compressed source archive digests from the opam packages.
+SAIL = {
+    "0.17.1": ("8217b279ef55b3c32e792b9683a75f2ce0cfad29",
+               "11463fe0bb4a494dab408598d37e7a065ffab348753e3134e964edb56da896a2"),
+    "0.19": ("7ac8131a08d46be253625755d5a985be6920e876",
+             "5458e69ac0a5d9f52738d1946509c501897f5487accb9610b1f20c30305d23e0"),
+}
+OBSERVATIONS = "e363125ebbc8d00dc4c035ea59af7eb546c1833448d442ffc655198365b9b5de"
+BASE_HELPERS = (
+    "Mem_read", "Mem_read__1", "Mem_read__2", "Mem_set", "Mem_set__1", "Mem_set__2",
+    "AArch64_MemSingle_read", "AArch64_MemSingle_set", "AArch64_MemSingle_read__1",
+    "AArch64_MemSingle_set__1", "NewAccDesc", "CreateAccDescASIMD",
+    "CreateAccDescGPR", "AlignmentEnforced", "TranslationRegime", "AArch64_UnalignedAccessFaults",
+    "DecodeRegExtend", "ExtendReg", "IsAligned__1", "AllInAlignedQuantity", "ConditionHolds",
+    "AddWithCarry", "X_read", "X_set", "V_read", "Vpart_read", "V_set", "CurrentVL_read",
+    "IsSVEEnabled",
+)
+
+
+def read(path, limit, pin=None):
+    data = read_regular(path, limit, "bad input " + path.name)
+    if pin:
+        check(digest(data) == pin, "different bytes for " + path.name)
+    return data
+
+
+def _reader(package, *args):
+    tool = os.environ.get(package.upper())
+    if not tool:
+        tool = checker_path("reconciliation/" + package)
+    result = subprocess.run([tool, *args], stdout=subprocess.PIPE)
+    check(result.returncode == 0, "invalid Sail input or destination")
+    return result.stdout
+
+
+def stage_library(archive, folder):
+    if archive.is_symlink():
+        raise OSError("linked Sail archive")
+    stage = HERE / "sail_library/stage.sh"
+    result = subprocess.run(["sh", stage, archive, folder], stdout=subprocess.PIPE)
+    check(result.returncode == 0, "different bytes for "+archive.name+" or staging failure")
+    return json.loads(result.stdout)
+
+
+def arm_info(directory, version, destination=None):
+    root = directory.parent if directory.name == "src" else directory
+    args = ("inspect", version, root) if destination is None else ("stage", version, root, destination)
+    info = json.loads(_reader("arm_sources", *args))
+    for key in ("inputs", "include_sites"):
+        info[key] = list(map(tuple, info[key]))
+    return info
+
+
+def arguments(arm, *, no_constant_fold=False):
+    mode = "no-fold" if no_constant_fold else "fixed"
+    return _reader("arm_sources", "recipe", mode, arm["commands"][1]).decode().split()
+
+
+def file_sha(path):
+    return _reader("sail_generation", "hash", path).decode()
+
+
+def write(path, obj):
+    # Order keys before integer indices become strings on the wire.
+    with tempfile.TemporaryDirectory(prefix="sail-report-") as folder:
+        data = Path(folder) / "ordered"
+        data.write_bytes(encoded(obj))
+        _reader("sail_generation", "report", data, path)
+
+
+def arm(directory, version):
+    root = directory.parent if directory.name == "src" else directory
+    info = arm_info(directory, version)
+    pins = dict(info["inputs"])
+    # Bind all bytes supplied separately to the C and Lean observers.
+    code = read(root/"src/instrs64.sail", 12 << 20, pins["src/instrs64.sail"])
+    parts = {key: read(root/key, 12 << 20, pins[key])
+             for key in ("src/v8_base.sail", "src/builtins.sail", "src/prelude.sail")}
+    return info, code, parts
+
+
+def reached(code, observations):
+    return json.loads(run_checker("reconciliation/sail_preflight", ["reached"],
+                                  [code, encoded(observations)]))
+
+
+def preflight(old, new, early, later, bundle):
+    proc = subprocess.run(["sh", HERE/"sail_preflight.sh", "--old", old, "--new", new,
+                           "--sail-0171", early, "--sail-019", later, "--bundle", bundle],
+                          stdout=subprocess.PIPE)
+    check(proc.returncode == 0, "invalid Sail preflight")
+    return proc.stdout
 
 
 def index(code):
@@ -62,7 +167,7 @@ def groups(code, reached):
         import sail_correspondence as tables
     _,calls,_ = tables.source_tables(code.decode())
     inputs = dict(calls=calls,reached=reached,groups=list(tables.GROUPS),
-                  profiles=list(branch_project.SIGNATURES),helpers=pin.BASE_HELPERS)
+                  profiles=list(branch_project.SIGNATURES),helpers=BASE_HELPERS)
     return json.loads(run_checker(EMISSIONS, ["targets"], [encoded(inputs)]))
 
 
@@ -85,7 +190,7 @@ def recorder_witness(data):
     return run_checker(RECORDER, ["witness"], [header, encoded(data)], trailing=[template]).decode()
 
 
-def read(mode, value):
+def _tokens(mode, value):
     return run_checker(CHECKER, [mode], [encoded(value)]).decode()
 
 
@@ -108,7 +213,7 @@ def sail_tokens(directory, version):
 
 
 def suffix(word, prefix):
-    return int(read("suffix", [word, prefix]))
+    return int(_tokens("suffix", [word, prefix]))
 
 
 def c_tokens(hint, fetch):
@@ -125,23 +230,23 @@ def c_tokens(hint, fetch):
 
 
 def string_list(ts):
-    return read("strings", ts)
+    return _tokens("strings", ts)
 
 
 def literal(pair):
-    return read("literal", pair)
+    return _tokens("literal", pair)
 
 
 def declarations(name, a, b, nums, current):
-    return read("declare", [name, a, b, nums, current])
+    return _tokens("declare", [name, a, b, nums, current])
 
 
 def routes(rows):
-    return read("routes", rows)
+    return _tokens("routes", rows)
 
 
 def witness(old, fresh, sail, generated):
-    return read("witness", [old, fresh, sail["table"], generated["table"]])
+    return _tokens("witness", [old, fresh, sail["table"], generated["table"]])
 
 
 def verdict(bits, fn, *args):

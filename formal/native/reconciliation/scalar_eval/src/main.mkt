@@ -1,0 +1,554 @@
+// Independent execution of the ordered scalar programs over the observer's
+// raw request frames. No generated C, Lean or expected post-state is read.
+mod words;
+
+use words::Value;
+use words::bits;
+use words::num;
+use words::calculate;
+use std::byte_fields::word;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_pool::entry;
+use std::byte_writer::Writer;
+use std::byte_writer::put;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::words64_le;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::decimal::digits;
+use std::decimal::parse_u64;
+use std::file_args::read_argument;
+use std::json::item;
+use std::json::end;
+use std::json_members::add;
+use std::json_members::object;
+use std::json_object::checked;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::little_endian::load64;
+use std::signed_decimal::parse_integer;
+
+struct Table {
+    names: Pool,
+    values: Vec<u64>,
+}
+
+fn table() -> Table uses alloc {
+    Table { names:pool(), values:vec_new() }
+}
+
+fn record(t: &mut Table, name: &[u8], n: u64) -> Option<()> uses alloc {
+    let i = intern(&mut t.names,&name)?;
+    if i != t.values.len() { return None; }
+    let ready = vec_try_reserve(&mut t.values,1);
+    if !ready { return None; }
+    vec_push(&mut t.values,n);
+    Some(())
+}
+
+fn increment(t: &mut Table, name: &[u8]) -> Option<()> uses alloc {
+    match locate(&t.names,&name) {
+        Some(i) => {
+            if i >= t.values.len() || t.values[i] == u64::MAX { return None; }
+            t.values[i] += 1;
+            Some(())
+        },
+        None => record(&mut t,&name,1),
+    }
+}
+
+fn counts(t: &Table) -> Option<Vec<u8>> uses alloc {
+    let mut rows: Vec<u8> = vec_new();
+    for i in 0usize..t.values.len() {
+        if i >= t.values.len() { return None; }
+        let name = entry(&t.names,i)?;
+        let value = digits(t.values[i])?;
+        add(&mut rows,&name,&value,false)?;
+    }
+    object(&rows)
+}
+
+fn constants(doc: &[u8]) -> Option<Table> uses alloc {
+    let mut out = table();
+    record(&mut out,b"true",1)?;
+    record(&mut out,b"false",0)?;
+    let rows = array_offsets(&doc,0)?;
+    if rows.len() != 6 { return None; }
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let k = string(&doc,item(&doc,rows[i],0))?;
+        let text = string(&doc,item(&doc,rows[i],1))?;
+        let mut at = 0usize;
+        let mut n = 0u64;
+        while at < text.len()
+            decreases text.len()-at
+        {
+            let v = word(&text,at)?;
+            let key = std::template::render_two(b"z@0@_@1@",&k,&text[v.start..v.end])?;
+            if n >= 256 { return None; }
+            record(&mut out,&key,n)?;
+            n += 1;
+            at = v.next;
+        }
+    }
+    Some(out)
+}
+
+struct Loop {
+    index: BigInt,
+    started: bool,
+    cells: Vec<Value>,
+}
+
+struct State {
+    regs: [u64;31],
+    pc: u64,
+    sp: u64,
+    flags: u64,
+    args: Vec<Value>,
+    replies: Vec<Value>,
+    loops: Vec<Loop>,
+}
+
+fn unit() -> Value {
+    Value { n:0,w:130,extra:0,ew:130 }
+}
+
+fn fetch(values: &[Value], key: usize) -> Option<Value> {
+    if key >= values.len() || values[key].w > 129 { return None; }
+    Some(Value { n:values[key].n,w:values[key].w,extra:values[key].extra,ew:values[key].ew })
+}
+
+fn value_index(doc: &[u8], pos: usize) -> Option<usize> {
+    let i = unsigned(&doc,pos)?;
+    if i >= 65536 { return None; }
+    Some(i as usize)
+}
+
+fn variable(doc: &[u8], args: &[usize], op: &[u8], s: &State) -> Option<Value> {
+    if args.len() < 2 { return None; }
+    let id = value_index(&doc,args[1])?;
+    if args.len() == 2 {
+        if equal(&op,b"arg") { return fetch(&s.args,id); }
+        if equal(&op,b"reply") { return fetch(&s.replies,id); }
+        if id >= s.loops.len() || !s.loops[id].started { return None; }
+        return Some(num(s.loops[id].index));
+    }
+    if args.len() != 3 || id >= s.loops.len() || !(equal(&op,b"carry") || equal(&op,b"exit")) {
+        return None;
+    }
+    let j = value_index(&doc,args[2])?;
+    fetch(&s.loops[id].cells,j)
+}
+
+fn expr(doc: &[u8], pos: usize, globals: &Table, s: &State, depth: usize)
+    -> Option<Value> uses alloc decreases depth
+{
+    if depth == 0 || pos >= doc.len() { return None; }
+    if doc[pos] == 34 {
+        let name = string(&doc,pos)?;
+        let id = locate(&globals.names,&name)?;
+        if id >= globals.values.len() { return None; }
+        return Some(num(globals.values[id] as BigInt));
+    }
+    if doc[pos] != 91 {
+        let stop = end(&doc,pos);
+        if stop <= pos || stop > doc.len() { return None; }
+        return Some(num(parse_integer(&doc[pos..stop])?));
+    }
+    let row = array_offsets(&doc,pos)?;
+    if row.len() < 2 || row.len() > 5 { return None; }
+    let op = string(&doc,row[0])?;
+    if std::byte_fields::contains_word(b"arg reply index carry exit",&op) {
+        return variable(&doc,&row,&op,&s);
+    }
+    if equal(&op,b"ite") {
+        if row.len() != 4 { return None; }
+        let v = expr(&doc,row[1],&globals,&s,depth-1)?;
+        let branch = if v.n != 0 { row[2] } else { row[3] };
+        return expr(&doc,branch,&globals,&s,depth-1);
+    }
+    let conjunction = equal(&op,b"andThen");
+    if conjunction || equal(&op,b"orElse") {
+        if row.len() != 3 { return None; }
+        let v = expr(&doc,row[1],&globals,&s,depth-1)?;
+        if (v.n != 0) != conjunction { return Some(v); }
+        return expr(&doc,row[2],&globals,&s,depth-1);
+    }
+    // Helper calls are events with an ordinal and a reply, never pure expressions.
+    if starts_with(&op,b"z") { return None; }
+    let mut values: Vec<Value> = vec_new();
+    for i in 1usize..row.len() {
+        if i >= row.len() { return None; }
+        let v = expr(&doc,row[i],&globals,&s,depth-1)?;
+        let ok = vec_try_reserve(&mut values,1);
+        if !ok { return None; }
+        vec_push(&mut values,v);
+    }
+    calculate(&op,&values)
+}
+
+fn list(doc: &[u8], pos: usize, globals: &Table, s: &State) -> Option<Vec<Value>> uses alloc {
+    let row = array_offsets(&doc,pos)?;
+    let mut values: Vec<Value> = vec_new();
+    for i in 0usize..row.len() {
+        if i >= row.len() { return None; }
+        let v = expr(&doc,row[i],&globals,&s,256)?;
+        let ok = vec_try_reserve(&mut values,1);
+        if !ok { return None; }
+        vec_push(&mut values,v);
+    }
+    Some(values)
+}
+
+
+fn flag(k: &[u8]) -> Option<[u32;2]> {
+    if equal(&k,b"zPSTATE.zN") { return Some([3,1]); }
+    if equal(&k,b"zPSTATE.zZ") { return Some([2,1]); }
+    if equal(&k,b"zPSTATE.zC") { return Some([1,1]); }
+    if equal(&k,b"zPSTATE.zV") { return Some([0,1]); }
+    if equal(&k,b"zPSTATE.zQ") { return Some([4,1]); }
+    if equal(&k,b"zPSTATE.zGE") { return Some([5,4]); }
+    None
+}
+
+fn condition(code: BigInt, flags: u64) -> Option<Value> {
+    if code < 0 || code > 15 { return None; }
+    let k = code as usize;
+    let n = (flags & 8) != 0;
+    let z = (flags & 4) != 0;
+    let c = (flags & 2) != 0;
+    let v = (flags & 1) != 0;
+    let yes = [z,c,n,v,c && !z,n == v,n == v && !z,true];
+    if k/2 >= 8 { return None; }
+    let invert = k%2 == 1 && k != 15;
+    Some(num(if yes[k/2] != invert { 1BigInt } else { 0BigInt }))
+}
+
+fn physical(n: BigInt, a32: bool) -> Option<usize> {
+    if n < 0 || n > 31 || (a32 && n >= 15) { return None; }
+    Some(n as usize)
+}
+
+fn xread(s: &State, n: BigInt, w: BigInt) -> Option<Value> {
+    if w != 8 && w != 16 && w != 32 && w != 64 { return None; }
+    let i = physical(n,false)?;
+    if i == 31 { return bits(0,w); }
+    if i >= 31 { return None; }
+    bits(s.regs[i] as BigInt,w)
+}
+
+fn word64(n: BigInt) -> Option<u64> {
+    let truncated = n & 18446744073709551615BigInt;
+    if truncated < 0 || truncated > 18446744073709551615BigInt { return None; }
+    Some(truncated as u64)
+}
+
+fn store(s: &mut State, i: BigInt, width: BigInt, n: BigInt, a32: bool) -> Option<Value> {
+    let k = physical(i,a32)?;
+    if width != 32 && width != 64 { return None; }
+    if k == 31 { return Some(unit()); }
+    if k >= 31 { return None; }
+    let value = bits(n,width)?;
+    let lo = word64(value.n)?;
+    let hi = if a32 { s.regs[k] & 0xffffffff00000000 } else { 0u64 };
+    s.regs[k] = hi | lo;
+    Some(unit())
+}
+
+fn extend(s: &State, reg: BigInt, ext: BigInt, shift: BigInt, width: BigInt) -> Option<Value> uses alloc {
+    if shift < 0 || shift > 4 || ext < 0 || ext >= 8 { return None; }
+    let v = xread(&s,reg,width)?;
+    let size = 8BigInt << ((ext%4) as u32);
+    let w = if size < width-shift { size } else { width-shift };
+    let src = bits(v.n,w)?;
+    let n = if ext < 4 { let args = [src]; let signed = calculate(b"SInt",&args)?; signed.n } else { src.n };
+    bits(n << (shift as u32),width)
+}
+
+fn invoke(s: &mut State, name: &[u8], a: &[Value]) -> Option<Value> uses alloc {
+    for i in 0usize..a.len() {
+        if a[i].ew != 130 { return None; }
+    }
+    if a.len() == 0 {
+        if equal(&name,b"zSP_read") { return bits(s.sp as BigInt,64); }
+        if equal(&name,b"zPC_read") { return bits(s.pc as BigInt,64); }
+        return None;
+    }
+    if a.len() == 1 {
+        if equal(&name,b"assert") {
+            if a[0].n != 1 { return None; }
+            return Some(unit());
+        }
+        if equal(&name,b"zSP_set") {
+            s.sp = word64(a[0].n)?;
+            return Some(unit());
+        }
+        if equal(&name,b"zR_read") {
+            let k = physical(a[0].n,true)?;
+            if k >= 15 { return None; }
+            return bits(s.regs[k] as BigInt,32);
+        }
+        if equal(&name,b"zConditionHolds") { return condition(a[0].n,s.flags); }
+    }
+    if a.len() == 2 {
+        if equal(&name,b"zX_read") { return xread(&s,a[0].n,a[1].n); }
+        if equal(&name,b"zR_set") { return store(&mut s,a[0].n,32,a[1].n,true); }
+    }
+    if a.len() == 3 && equal(&name,b"zX_set") { return store(&mut s,a[0].n,a[1].n,a[2].n,false); }
+    if a.len() == 4 {
+        if equal(&name,b"zExtendReg") { return extend(&s,a[0].n,a[1].n,a[2].n,a[3].n); }
+        if equal(&name,b"zShiftReg") {
+            let x = xread(&s,a[0].n,a[3].n)?;
+            let args = [x,num(a[1].n),num(a[2].n)];
+            return calculate(b"zShift",&args);
+        }
+    }
+    if !starts_with(&name,b"z") { return None; }
+    calculate(&name,&a)
+}
+
+fn reply(s: &mut State, id: usize, value: Value) -> Option<()> uses alloc {
+    if id >= 65536 { return None; }
+    let initial = s.replies.len();
+    if id < initial { s.replies[id] = value; return Some(()); }
+    for i in initial..id+1 {
+        let ok = vec_try_reserve(&mut s.replies,1);
+        if !ok { return None; }
+        vec_push(&mut s.replies,unit());
+    }
+    if id >= s.replies.len() { return None; }
+    s.replies[id] = value;
+    Some(())
+}
+
+fn update(s: &mut State, name: &[u8], n: BigInt) -> Option<()> {
+    let key = flag(&name)?;
+    if key[0] > 5 || key[1] > 4 { return None; }
+    let mask = ((1BigInt << key[1])-1) << key[0];
+    let flags = ((s.flags as BigInt) & (-1BigInt-mask)) | ((n << key[0]) & mask);
+    s.flags = word64(flags)?;
+    Some(())
+}
+
+
+fn action(s: &mut State, doc: &[u8], row: &[usize], op: &[u8], globals: &Table, stats: &mut Table)
+    -> Option<()> uses alloc {
+    if row.len() < 3 { return None; }
+    if equal(&op,b"write") && row.len() == 3 {
+        let name = string(&doc,row[1])?;
+        let v = expr(&doc,row[2],&globals,&s,256)?;
+        if v.ew != 130 { return None; }
+        update(&mut s,&name,v.n)?;
+        increment(&mut stats,&name)?;
+        return Some(());
+    }
+    let id = value_index(&doc,row[1])?;
+    let name = string(&doc,row[2])?;
+    if equal(&op,b"call") && row.len() == 4 {
+        let args = list(&doc,row[3],&globals,&s)?;
+        let v = invoke(&mut s,&name,&args)?;
+        increment(&mut stats,&name)?;
+        reply(&mut s,id,v)?;
+        return Some(());
+    }
+    if !equal(&op,b"read") || row.len() != 3 { return None; }
+    let v = if equal(&name,b"zSPESampleInFlight") { num(0) } else {
+        let key = flag(&name)?;
+        if key[0] > 5 { return None; }
+        bits((s.flags >> key[0]) as BigInt,key[1] as BigInt)?
+    };
+    reply(&mut s,id,v)?;
+    Some(())
+}
+
+fn begin(s: &mut State, id: usize, before: Vec<Value>) -> Option<()> uses alloc {
+    if id >= 65536 { return None; }
+    let initial = s.loops.len();
+    if id < initial {
+        s.loops[id] = Loop { index:0,started:false,cells:before };
+        return Some(());
+    }
+    for i in initial..id+1 {
+        let ready = vec_try_reserve(&mut s.loops,1);
+        if !ready { return None; }
+        vec_push(&mut s.loops,Loop { index:0,started:false,cells:vec_new() });
+    }
+    if id >= s.loops.len() { return None; }
+    s.loops[id] = Loop { index:0,started:false,cells:before };
+    Some(())
+}
+
+fn block(s: &mut State, doc: &[u8], pos: usize, globals: &Table, stats: &mut Table, depth: usize)
+    -> Option<()> uses alloc decreases depth
+{
+    if depth == 0 { return None; }
+    let program = array_offsets(&doc,pos)?;
+    for j in 0usize..program.len() {
+        if j >= program.len() { return None; }
+        let row = array_offsets(&doc,program[j])?;
+        if row.len() < 3 { return None; }
+        let op = string(&doc,row[0])?;
+        if equal(&op,b"branch") {
+            if row.len() != 4 { return None; }
+            let test = expr(&doc,row[1],&globals,&s,256)?;
+            if test.ew != 130 || (test.n != 0 && test.n != 1) { return None; }
+            let arm = if test.n == 0 {
+                increment(&mut stats,b"else")?;
+                row[3]
+            } else {
+                increment(&mut stats,b"then")?;
+                row[2]
+            };
+            block(&mut s,&doc,arm,&globals,&mut stats,depth-1)?;
+        } else if equal(&op,b"loop") {
+            if row.len() != 8 || unsigned(&doc,row[4])? != 1 { return None; }
+            let id = value_index(&doc,row[1])?;
+            let initial = list(&doc,row[5],&globals,&s)?;
+            begin(&mut s,id,initial)?;
+            let lo = expr(&doc,row[2],&globals,&s,256)?;
+            let hi = expr(&doc,row[3],&globals,&s,256)?;
+            if hi.n < lo.n { continue; }
+            let steps = hi.n-lo.n+1;
+            if steps < 0 || steps > 65536 { return None; }
+            let body = row[6];
+            let carry = row[7];
+            for i in 0usize..(steps as usize) {
+                if id >= s.loops.len() { return None; }
+                increment(&mut stats,b"iterations")?;
+                s.loops[id].started = true;
+                s.loops[id].index = lo.n+(i as BigInt);
+                block(&mut s,&doc,body,&globals,&mut stats,depth-1)?;
+                let after = list(&doc,carry,&globals,&s)?;
+                if id >= s.loops.len() { return None; }
+                s.loops[id].cells = after;
+            }
+        } else {
+            action(&mut s,&doc,&row,&op,&globals,&mut stats)?;
+        }
+    }
+    Some(())
+}
+
+struct Format {
+    // Width 130 reads the width from the 'datasize' argument.
+    widths: [u32;9],
+    signed: [bool;9],
+    count: usize,
+    size: usize,
+}
+
+fn format(doc: &[u8], pos: usize) -> Option<Format> uses alloc {
+    let params = array_offsets(&doc,pos)?;
+    if params.len() > 9 { return None; }
+    let mut out = Format { widths:[129u32;9],signed:[false;9],count:params.len(),size:9 };
+    for i in 0usize..params.len() {
+        if i >= 9 || i >= params.len() { return None; }
+        let p = array_offsets(&doc,params[i])?;
+        if p.len() != 4 { return None; }
+        let name = string(&doc,p[0])?;
+        let source = string(&doc,p[2])?;
+        let ty = string(&doc,p[3])?;
+        if equal(&name,b"datasize") { out.size = i; }
+        if equal(&ty,b"sbits") {
+            if !equal(&source,b"bits('datasize)") { return None; }
+            out.widths[i] = 130;
+        } else if equal(&ty,b"uint64_t") {
+            let n = source.len();
+            if n < 7 || !starts_with(&source,b"bits(") || source[n-1] != 41 { return None; }
+            let w = parse_u64(&source[5..n-1])?;
+            if w > 128 { return None; }
+            out.widths[i] = w as u32;
+        } else if equal(&ty,b"sail_int") { out.signed[i] = true; }
+        else if !equal(&ty,b"int64_t") && !equal(&ty,b"bool") && !starts_with(&ty,b"enum z") {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+fn state(data: &[u8], ordinal: usize, fmt: &Format) -> Option<State> uses alloc {
+    if data.len() != 352 || load64(&data,0) != ordinal as u64 || fmt.count > 9 { return None; }
+    let mut regs = [0u64;31];
+    for i in 0usize..31 { regs[i] = load64(&data,32+i*8); }
+    let mut args: Vec<Value> = vec_new();
+    for i in 0usize..9 {
+        let n = load64(&data,280+8*i);
+        if i >= fmt.count {
+            if n != 0 { return None; }
+            continue;
+        }
+        let w = fmt.widths[i];
+        let value = if w == 130 {
+            if fmt.size >= 9 { return None; }
+            let width = load64(&data,280+fmt.size*8);
+            bits(n as BigInt,width as BigInt)?
+        } else if w <= 128 { bits(n as BigInt,w as BigInt)? }
+        else if fmt.signed[i] && n >= 9223372036854775808 { num((n as BigInt)-18446744073709551616) }
+        else { num(n as BigInt) };
+        let ok = vec_try_reserve(&mut args,1);
+        if !ok { return None; }
+        vec_push(&mut args,value);
+    }
+    Some(State {
+        regs:regs,pc:load64(&data,8),sp:load64(&data,16),flags:load64(&data,24)&511,
+        args:args,replies:vec_new(),loops:vec_new(),
+    })
+}
+
+
+fn evaluate(out: &mut Writer, doc: &[u8], program: usize, fmt: &Format, globals: &Table,
+            data: &[u8], ordinal: usize) -> Option<Vec<u8>> uses alloc {
+    if data.len() != 192*352 { return None; }
+    let mut stats = table();
+    for i in 0usize..192 {
+        let pos = i*352;
+        let mut machine = state(&data[pos..pos+352],ordinal,&fmt)?;
+        block(&mut machine,&doc,program,&globals,&mut stats,256)?;
+        let head = [machine.pc,machine.sp,machine.flags];
+        words64_le(&mut out,&head);
+        words64_le(&mut out,&machine.regs);
+    }
+    counts(&stats)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs {
+    let programs = read_argument(1,16777216)?;
+    let doc = checked(&programs)?;
+    let tags = read_argument(2,2048)?;
+    let enums = checked(&tags)?;
+    let globals = constants(&enums)?;
+    let data = read_argument(3,17301504)?;
+    let rows = array_offsets(&doc,0)?;
+    if rows.len() == 0 || rows.len() > 256 || data.len() != rows.len()*67584 { return None; }
+    let mut report: Vec<u8> = vec_new();
+    let mut out = writer();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() || i >= 256 { return None; }
+        let row = array_offsets(&doc,rows[i])?;
+        if row.len() != 3 { return None; }
+        let name = string(&doc,row[0])?;
+        let fmt = format(&doc,row[1])?;
+        let start = i*67584;
+        if start+67584 > data.len() { return None; }
+        let stats = evaluate(&mut out,&doc,row[2],&fmt,&globals,&data[start..start+67584],i)?;
+        add(&mut report,&name,&stats,false)?;
+    }
+    // The record length is fixed by the request count. Append exactly one
+    // object, in target-name order, only after all targets have executed.
+    let summary = object(&report)?;
+    put(&mut out,&summary);
+    finish(out)
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid scalar program, arguments or state\n"); 1 },
+    }
+}

@@ -1,0 +1,66 @@
+use std::little_endian::load32;
+use std::bytes::find;
+
+pub fn table(data: &[u8], cpu: u32, kind: u32) -> Option<Table> {
+    if data.len() < 32 || load32(&data,0) != 0xfeedfacf ||
+       load32(&data,4) != cpu || load32(&data,12) != kind { return None; }
+    let count = load32(&data,16) as usize;
+    let end = 32usize+(load32(&data,20) as usize);
+    if end > data.len() || count > (end-32)/8 { return None; }
+    let mut sections: Vec<usize> = vec_new();
+    let mut at = 32usize;
+    let mut sym = 0usize;
+    let mut dynamic = 0usize;
+    for _i in 0usize..count {
+        if at > end || end-at < 8 || at > data.len() || data.len()-at < 8 { return None; }
+        let tag = load32(&data,at);
+        let size = load32(&data,at+4) as usize;
+        if size < 8 || size > end-at || size > data.len()-at { return None; }
+        if tag == 0x19 {
+            if size < 72 { return None; }
+            let n = load32(&data,at+64) as usize;
+            if size != 72+n*80 { return None; }
+            for j in 0usize..n {
+                let offset = 72+j*80;
+                if offset > size || size-offset < 80 || at > data.len() || size > data.len()-at { return None; }
+                let ready = vec_try_reserve(&mut sections,1);
+                if !ready { return None; }
+                vec_push(&mut sections,at+offset);
+            }
+        } else if tag == 2 {
+            if sym != 0 || size != 24 { return None; }
+            sym = at;
+        } else if tag == 11 {
+            if dynamic != 0 || size != 80 { return None; }
+            dynamic = at;
+        }
+        if at > end || size > end-at { return None; }
+        at += size;
+    }
+    if at != end || sym == 0 || sym > data.len() || data.len()-sym < 24 { return None; }
+    let start = load32(&data,sym+8) as usize;
+    let symbols = load32(&data,sym+12) as usize;
+    let strings = load32(&data,sym+16) as usize;
+    let stop = strings+(load32(&data,sym+20) as usize);
+    if start+16*symbols > data.len() || stop > data.len() { return None; }
+    let mut indirect = 0usize;
+    let mut length = 0usize;
+    if dynamic != 0 {
+        if dynamic > data.len() || data.len()-dynamic < 80 { return None; }
+        indirect = load32(&data,dynamic+56) as usize;
+        length = load32(&data,dynamic+60) as usize;
+        if indirect+4*length > data.len() { return None; }
+    }
+    Some(Table { sections:sections, start:start, symbols:symbols, strings:strings,
+                 stop:stop, indirect:indirect, indirect_count:length })
+}
+
+pub fn symbol_name(data: &[u8], at: usize, strings: usize, stop: usize) -> Option<Span> {
+    if at > data.len() || data.len()-at < 16 || strings > stop || stop > data.len() { return None; }
+    let offset = load32(&data,at) as usize;
+    if offset >= stop-strings { return None; }
+    let start = strings+offset;
+    let end = find(&data[0..stop],b"\0",start);
+    if end < start || end >= stop { return None; }
+    Some(Span { start:start, end:end, next:end+1 })
+}

@@ -15,7 +15,7 @@ import concrete_initial as initial
 import operand_proofs as proof
 import concrete_trace as trace
 import integrated_policy as policy
-import sail_preflight as regen
+import regenerated_tokens as regen
 from execution_dimensions import abi, check, read
 from operand_proofs import serialized, digest, run_checker
 

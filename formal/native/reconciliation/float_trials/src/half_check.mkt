@@ -1,0 +1,38 @@
+// An independent fixed-point model. All finite binary16 values are
+// integer multiples of 2^-24. The largest needs only 40 magnitude bits.
+// This module deliberately has no dependency on binary_conversion.
+fn rounded_ticks(ticks: u64, negative: bool, mode: u8) -> u64 {
+    let whole = ticks >> 24;
+    let nearest = 0x7fffffu64 +% (whole & 1);
+    let bias = match mode {
+        0 => nearest,
+        1 => if negative { 0u64 } else { 0xffffffu64 },
+        2 => if negative { 0xffffffu64 } else { 0u64 },
+        3 => 0u64,
+        _ => 0x800000u64,
+    };
+    (ticks+%bias) >> 24
+}
+
+pub fn check_half(word: u32, width: u32, unsigned: bool, mode: u8) -> Option<Answer> {
+    if word >= 65536 || (width != 32 && width != 64) || mode > 4 { return None; }
+    let negative = word >= 32768;
+    let exponent = (word >> 10) & 31;
+    let fraction = (word & 1023) as u64;
+    let mask = if width == 32 { 0xffffffffu64 } else { u64::MAX };
+    if exponent == 31 {
+        // NaNs map to zero. Signed and unsigned infinities saturate.
+        let mut value = 0u64;
+        if fraction == 0 {
+            let high = if unsigned { mask } else { mask >> 1 };
+            value = if negative { mask ^ high } else { high };
+        }
+        return Some(Answer { bits:value,flags:1 });
+    }
+    let ticks = if exponent == 0 { fraction } else { (1024+%fraction) <<% (exponent-1) };
+    let fractional = (ticks & 0xffffff) != 0;
+    let rounded = rounded_ticks(ticks,negative,mode);
+    if unsigned && negative && rounded != 0 { return Some(Answer { bits:0,flags:1 }); }
+    let bits = if negative { (0u64-%rounded) & mask } else { rounded };
+    Some(Answer { bits:bits,flags:if fractional { 16 } else { 0 } })
+}

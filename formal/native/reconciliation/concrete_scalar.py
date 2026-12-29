@@ -8,8 +8,9 @@ from pathlib import Path
 import re
 from tempfile import TemporaryDirectory
 import subprocess
+import struct
 
-import concrete_scalar_trials as trials
+import thumb_reset
 import concrete_scalar_helpers as helpers
 import concrete_scalar_bank as bank
 import effect_graph as graph
@@ -19,6 +20,36 @@ import operand_proofs as proof
 import execution_dimensions as dims
 from execution_dimensions import abi, check, read
 from operand_proofs import digest,serialized
+
+POST = struct.Struct("<34Q")
+SAMPLES = 192
+SAMPLES_DIR = proof.HERE / "scalar_samples"
+ENUMS = (SAMPLES_DIR / "enums.json").read_bytes()
+
+
+def samples(mode, targets, *inputs):
+    return proof.run_checker("reconciliation/scalar_samples", [mode],
+                             [serialized(list(targets.items())), *inputs])
+
+
+def observer(model, targets):
+    return samples("driver", targets, (SAMPLES_DIR / "driver.c.in").read_bytes(),
+                   ENUMS, thumb_reset.abi(model).encode(), model)
+
+
+def compare(targets, expected, actual):
+    mismatch = json.loads(samples("difference", targets, expected, actual))
+    if mismatch:
+        name, index, changed = mismatch
+        raise ValueError((name, index, list(map(tuple, changed))))
+
+
+def native(driver, lib, obj, gmp, raw):
+    with TemporaryDirectory() as folder:
+        exe = policy.build.link(Path(folder), gmp, driver, obj, lib, policy=True)
+        run = subprocess.run([exe], input=raw, capture_output=True, cwd=folder, check=True, timeout=120)
+        check(not run.stderr, "unexpected diagnostic "+repr(run.stderr[:200]))
+        return run.stdout
 
 
 REPORT = "a19dd9db742e93d4fa4166ccb535b63b338e252331cc8fef88dc5fbdbca49d48"
@@ -59,9 +90,13 @@ def readback(sig,text,c,names,writes):
     return json.loads(serialized(terms))
 
 
-def lean_rows(targets, programs):
-    rows = [[name, params, programs[name]] for name, params in targets.items()]
-    return proof.run_checker("reconciliation/scalar_rows", [], [serialized(rows)]).decode()
+def evaluate(raw, targets, rows):
+    # One fixed-size post-state per request, followed by the dynamic event counts.
+    data = proof.run_checker("reconciliation/scalar_eval", [], [rows, ENUMS, raw])
+    size = len(targets) * SAMPLES * POST.size
+    counts = json.loads(data[size:])
+    check(counts.keys() == targets.keys(), "wrong scalar event targets")
+    return data[:size], counts
 
 
 def candidates(a):
@@ -84,7 +119,7 @@ def candidates(a):
     # The trial carrier is the generated ordinal, while the Sail evaluator
     # names each constructor. Check their shared order on the raw definitions.
     enum_text = b"\n".join(re.findall(rb"^enum z\w+ \{ [^{}\n]+ \};$",model,re.M)).decode()
-    for typ,names_in_order in trials.ENUMS.items():
+    for typ,names_in_order in json.loads(ENUMS):
         actual = abi.compare_enum(typ,files["src/v8_base.sail"],enum_text)
         check(actual==[typ+"_"+k for k in names_in_order.split()],"trial ordinal "+typ)
     decls,_ = abi.source_syntax(files)
@@ -101,23 +136,26 @@ def candidates(a):
                         params=params[k],projection=digest(serialized(sail)))
     helper_rows = helpers.checked(files,model,spans)
     banks = bank.checked(files["src/v8_base.sail"],model,spans)
-    driver = trials.driver(model,params)
-    raw,expected,counts = trials.inputs(params,shared)
+    driver = observer(model,params)
+    raw = samples("inputs", params)
+    programs_wire = serialized([[k, params[k], shared[k]] for k in params])
+    expected, counts = evaluate(raw, params, programs_wire)
     for k,v in counts.items():
         index[k]["events"] = v
     modules = {k:(proof.HERE/(k+".lean")).read_text() for k in MODULES}
-    modules["ConcreteScalarRows"] = lean_rows(params,shared)
+    modules["ConcreteScalarRows"] = proof.run_checker(
+        "reconciliation/scalar_rows", [], [programs_wire]).decode()
     runner = (proof.HERE/"ConcreteScalarRunner.lean").read_bytes()
     if a.archive:
         result = read(a.archive/"outputs.bin",16<<20)
         replay = read(a.archive/"execution.txt",1024)
     else:
         obj = policy.verify_folder(a.build,model,lib)
-        result = trials.native(driver,lib,obj,a.gmp,raw)
-        trials.compare(params,expected,result)
+        result = native(driver,lib,obj,a.gmp,raw)
+        compare(params,expected,result)
         replay = execute(a.lean_bin,modules,runner,raw,result)
-    trials.compare(params,expected,result)
-    n = len(params)*trials.SAMPLES
+    compare(params,expected,result)
+    n = len(params)*SAMPLES
     check(replay==f"{n} states matched\n".encode(),"wrong Lean replay")
     controls = negatives(params,expected,files,model,spans)
     info = dict(inventory=INVENTORY,model=policy.MODEL,object=policy.OBJECT,policy=policy.REPORT,
@@ -138,13 +176,13 @@ def negatives(params,expected,files,model,spans):
     # A wrong value in a flag, either end of the GPR bank, SP or PC must fail.
     for j in (0,1,2,3,33):
         changed = bytearray(expected)
-        changed[(j*trials.SAMPLES)*trials.OUT.size+8*j] ^= 1
+        changed[(j*SAMPLES)*POST.size+8*j] ^= 1
         try:
-            trials.compare(params,expected,changed)
+            compare(params,expected,changed)
         except ValueError as exc:
             check(exc.args[0]==(list(params)[j],0,[(j,
-                  hex(trials.OUT.unpack_from(expected,(j*trials.SAMPLES)*trials.OUT.size)[j]),
-                  hex(trials.OUT.unpack_from(changed,(j*trials.SAMPLES)*trials.OUT.size)[j]))]),
+                  hex(POST.unpack_from(expected,(j*SAMPLES)*POST.size)[j]),
+                  hex(POST.unpack_from(changed,(j*SAMPLES)*POST.size)[j]))]),
                   "wrong mismatch location")
             continue
         raise ValueError("accepted changed result")

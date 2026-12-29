@@ -1,0 +1,99 @@
+// The reset reader supplies the shared declarations. Check each extra
+// declaration in the combined model before emitting the memory observer.
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::line_counts;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::source_text::replace_unique;
+use std::file_args::read_argument;
+use std::file_args::path_argument;
+
+fn declare(out: &mut Writer, required: &mut Pool, line: &[u8]) -> Option<()> uses alloc {
+    intern(&mut required,&line)?;
+    put(&mut out,b"extern ");
+    put(&mut out,&line);
+    put(&mut out,b"\n");
+    Some(())
+}
+
+fn driver(template: &[u8], abi: &[u8], model: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut declarations = writer();
+    let mut registers = writer();
+    let mut required = pool();
+    for i in 0u64..31 {
+        if i > 0 { put(&mut registers,b", "); }
+        put(&mut registers,b"zR");
+        number(&mut registers,i);
+        // R0 and R1 are already part of the reset ABI.
+        if i >= 2 {
+            let mut line = writer();
+            put(&mut line,b"uint64_t zR");
+            number(&mut line,i);
+            put(&mut line,b";");
+            let text = finish(line)?;
+            declare(&mut declarations,&mut required,&text)?;
+        }
+    }
+    declare(&mut declarations,&mut required,b"bool zCPYOptionA(unit);")?;
+    declare(&mut declarations,&mut required,b"bool zCPYFOptionA(unit);")?;
+    declare(&mut declarations,&mut required,b"bool zSETOptionA(unit);")?;
+    declare(&mut declarations,&mut required,b"bool zSETGOptionA(unit);")?;
+    declare(&mut declarations,&mut required,b"bool zHaveFeatMOPS(unit);")?;
+    declare(&mut declarations,&mut required,b"bool zHaveMTEExt(unit);")?;
+    declare(&mut declarations,&mut required,b"unit z__SetConfig(const_sail_string, sail_int);")?;
+    let hits = line_counts(&required,&model,true)?;
+    if hits.len() != 36 { return None; }
+    for i in 0usize..36 {
+        if i >= hits.len() || hits[i] == 0 { return None; }
+    }
+    let refs = finish(registers)?;
+    let lines = finish(declarations)?;
+    let a = replace_unique(&template,b"@ABI@",&abi)?;
+    let b = replace_unique(&a,b"@DECLARATIONS@",&lines)?;
+    replace_unique(&b,b"@REGS@",&refs)
+}
+
+fn rename(code: &[u8], ty: &[u8], signature: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let name = concat(&ty,&signature)?;
+    let start = concat(b"static ",&ty)?;
+    let body = concat(b"observed_",&signature)?;
+    let replacement = concat(&start,&body)?;
+    replace_unique(&code,&name,&replacement)
+}
+
+fn instrument(code: &[u8], access: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let a = rename(&code,b"void ",b"write_mem(uint64_t address, uint64_t byte)")?;
+    let b = rename(&a,b"uint64_t ",b"read_mem(uint64_t address)")?;
+    let c = rename(&b,b"unit ",b"write_tag_bool(const uint64_t address, const bool tag)")?;
+    let d = rename(&c,b"bool ",b"read_tag_bool(const uint64_t address)")?;
+    concat(&d,&access)
+}
+
+fn run() -> Option<Vec<u8>> uses env,fs,alloc {
+    let mode = path_argument(1)?;
+    let template = read_argument(2,16384)?;
+    if equal(&mode,b"driver") {
+        let abi = read_argument(3,1048576)?;
+        let model = read_argument(4,536870912)?;
+        return driver(&template,&abi,&model);
+    }
+    if equal(&mode,b"instrument") {
+        let rts = read_argument(3,1048576)?;
+        return instrument(&rts,&template);
+    }
+    None
+}
+
+fn main() -> u8 uses env,fs,alloc,io {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid memory observer template, ABI or runtime\n"); 1 },
+    }
+}

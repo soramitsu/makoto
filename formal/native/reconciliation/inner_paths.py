@@ -5,15 +5,16 @@ from pathlib import Path
 import re
 
 import execution_writes
-import inner_lengths
 import inner_predicates as pred
-import inner_returns as exits
 import execution_writes_paths as paths
 import execution_dimensions as dims
 import operand_proofs as proof
 from execution_dimensions import abi,check
 from execution_writes_paths import ep
 
+INSERT,KINDS,SPECIAL = json.loads((proof.HERE/"inner_events/events.json").read_bytes())
+MAY_THROW = {"z"+k for k in SPECIAL if k not in ("SetBTypeCompatible","Unreachable")}
+RETURNS = proof.STAGES["returns"]["report"]
 REPORT = "d407e4c85ccaf746dbf528e2b0b488163dc54c75c27625b4ecaf354e064bf201"
 END = "src/builtins.sail:52.4-52.33"
 FAIL = "src/v8_base.sail:4096.16-4096.17"
@@ -33,9 +34,9 @@ def special(files,model,spans):
         check(files[name].splitlines()[int(span.split(".")[0])-1].strip()==source,"helper span")
     def body(name):
         return model[spans["z"+name]].decode()
-    r = exits.Return(body("EndOfInstruction"))
-    check(r.earlier()==([("ExceptionTaken","",END,0)],[]) and
-          r.lines[6].startswith("zError_ExceptionTaken("),"other terminal helper")
+    terminal = body("EndOfInstruction")
+    check(paths.return_observation(terminal)==[[["ExceptionTaken","",END,0]],[]] and
+          paths.expand(terminal).splitlines()[6].startswith("zError_ExceptionTaken("),"other terminal helper")
     check(re.fullmatch(r'unit zUnreachable\(unit z\w+\) \{ __label__ end_function_(\d+), '
             r'end_block_exception_(\d+); unit (z\w+); \3 = sail_assert\(false, "'+
             re.escape(FAIL)+r'"\); end_function_\1: ; return \3; end_block_exception_\2: ; return UNIT; \}',
@@ -72,19 +73,27 @@ def inputs(args):
         enums[name] = abi.compare_enum(name,files["src/v8_base.sail"],text)
     tags = {abi.encode(v):(ty,i) for ty,vs in enums.items() for i,v in enumerate(vs)}
     check(len(tags)==sum(map(len,enums.values())),"ambiguous constructor")
-    _,ls = dims.pinned(args.lengths,inner_lengths.REPORT)
-    _,ret = dims.pinned(args.returns,exits.REPORT)
+    _,ls = dims.pinned(args.lengths,proof.LENGTH_REPORT)
+    _,ret = dims.pinned(args.returns,RETURNS)
     return rs,tags,ls,json.loads(ret["throws.json"])
 
 
-def align_events(k,decoder,q,*,changed=False):
+def erased_arms(rs):
+    data = proof.serialized([[k,d.observed] for k,d in rs.items()])
+    settings = (proof.HERE/"inner_events/events.json").read_bytes()
+    flags = json.loads(proof.run_checker("reconciliation/decoder_exits",["flags"],[data,settings]))
+    return dict(zip(rs,flags,strict=True))
+
+
+def align_events(k,decoder,q,*,changed=False,erased=None):
     source = decoder.observed
+    if erased is None:
+        erased = erased_arms({k:decoder})[k]
     events = []
-    for ((kind,v),path,n),(e,w,dead) in zip(source,exits.live(k,source),strict=True):
-        check((kind,v)==(e,w),"other source event")
+    for ((kind,v),path,n),dead in zip(source,erased,strict=True):
         if dead:
             continue
-        if k==exits.INSERT and n==source[-1][2]:
+        if k==INSERT and n==source[-1][2]:
             check([z for z,_,p in path[-2:] if not p]==[("esize","128"),("esize","256")],
                   "erased fallback cases")
             path = path[:-2]
@@ -133,7 +142,7 @@ def make(k,pairs,s,q,ctx,multi,assertions,unreachable,throws,stats):
                 check(value==("num",0) and v=="false" and multi,"other selector fallback")
                 continue
             action = ("require",value,span)
-        elif kind in exits.KINDS:
+        elif kind in KINDS:
             tag,arg,span,_ = next(errors)
             check((tag,arg)==(kind,v) and arg==y,"changed payload")
             action = ("error",kind,arg,span)
@@ -146,7 +155,7 @@ def make(k,pairs,s,q,ctx,multi,assertions,unreachable,throws,stats):
         elif kind=="SetBTypeCompatible":
             action = ("compatible",compatible(ctx,v,y,n,m))
         else:
-            check("z"+kind in exits.MAY_THROW,"other helper")
+            check("z"+kind in MAY_THROW,"other helper")
             action = ("helper",kind,idx)
         check(not calls,"unexpected post-call effect")
         events.append((active,action))
@@ -164,6 +173,7 @@ def run(rs,tags,ls,throws):
     check(len(checks)==75 and len(defaults)==58,"selector assertions")
     result,stats = {},Counter()
     offset = 0
+    erased = erased_arms(rs)
     for k,decoder in rs.items():
         fields = decoder.fields
         s = ep.Sail(decoder.source)
@@ -172,7 +182,7 @@ def run(rs,tags,ls,throws):
         pred.configure(s,q)
         ctx = pred.Context(s,q,fields,tags)
         try:
-            pairs = align_events(k,decoder,q)
+            pairs = align_events(k,decoder,q,erased=erased[k])
             result[k] = make(k,pairs,s,q,ctx,selection.get(k),checks,defaults,throws[k],stats)
         except Exception as error:
             raise ValueError(k) from error
@@ -195,8 +205,8 @@ def tables(result,stats):
                       for (n,m),(q,a) in zip(records,early,strict=True)],
                       [render(v) for v in checks],drop]
     report = dict(totals=stats,expressions=len(refs),erasures=erased,
-                  oracles=proof.contracts([list(refs)])[0],returns=exits.REPORT,
-                  lengths=inner_lengths.REPORT)
+                  oracles=proof.contracts([list(refs)])[0],returns=RETURNS,
+                  lengths=proof.LENGTH_REPORT)
     return raw,dict(events=events,expressions={v:k for k,v in refs.items()}),report
 
 
@@ -210,10 +220,11 @@ def mutations(rs):
         except (KeyError,ValueError,StopIteration):
             return what
         raise ValueError("accepted "+what)
+    original = paths.return_observation(code,transfers=True)
     def matching(mutant):
-        r = exits.Return(mutant)
-        check(r.earlier()==exits.Return(code).earlier(),"different throw")
-        check(list(r.transfers())==list(exits.Return(code).transfers()),"different terminal")
+        actual = paths.return_observation(mutant,transfers=True)
+        check(actual[:2]==original[:2],"different throw")
+        check(actual[2]==original[2],"different terminal")
     cases = []
     for old,new in [("zError_See(","zError_Undefined("),("have_exception = true;","have_exception = false;"),
                     ("(throw_location, \"src/","(throw_location, \"src/bad"),
@@ -266,4 +277,3 @@ def main():
 
 if __name__=="__main__":
     main()
-

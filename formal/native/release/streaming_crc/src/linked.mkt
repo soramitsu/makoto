@@ -1,0 +1,204 @@
+use std::bytes::equal;
+use std::bytes::concat;
+use std::json::item;
+use std::json::field;
+use std::json::is_value;
+use std::json::count;
+use std::json_value::encoded;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::json_members::add;
+use std::json_members::object;
+use std::json_order::sorted_ascii;
+use std::json_text::compact;
+use std::json_text::spaced;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::file_args::read_argument;
+use std::sha256::hex;
+
+fn json(i: usize) -> Option<Vec<u8>> uses env,fs,alloc {
+    let raw = read_argument(i,67108864)?;
+    compact(&raw)
+}
+
+// Match the image reader's byte offsets, not a guessed segment ordinal.
+fn immutable(index: &[u8], image: &[u8]) -> Option<[u64;3]> uses alloc {
+    let rows = array_offsets(&index,field(&index,0,b"segments"))?;
+    let mut found = false;
+    let mut coordinates = [0u64;3];
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        let at = unsigned(&index,item(&index,row,0))?;
+        if at > 67108864 || at as usize+16 > image.len() { return None; }
+        if !equal(&image[at as usize..at as usize+7],b"__TEXT\x00") { continue; }
+        if found { return None; }
+        found = true;
+        let base = unsigned(&index,item(&index,row,1))?;
+        let off = unsigned(&index,item(&index,row,3))?;
+        let size = unsigned(&index,item(&index,row,4))?;
+        if off > image.len() as u64 || size > image.len() as u64-off || base > u64::MAX-size { return None; }
+        coordinates = [base,off,size];
+    }
+    if !found { return None; }
+    Some(coordinates)
+}
+
+// Resolve the name selected by frame_checks against the ABI entry table.
+// Keep the routine's sorted, spaced ASCII spelling for the archived digest.
+fn select() -> Option<Vec<u8>> uses env,fs,alloc {
+    let index = json(2)?;
+    let ranges = json(3)?;
+    let core = json(4)?;
+    let id = json(5)?;
+    let fid = unsigned(&id,0)?;
+    if fid > 1048576 { return None; }
+    let f = item(&core,field(&core,0,b"fns"),fid as usize);
+    let name = field(&core,f,b"name");
+    if !is_value(&core,field(&core,name,b"module"),b"\"frame\"") ||
+       !is_value(&core,field(&core,name,b"name"),b"\"extend_crc_range\"") { return None; }
+    let raw = encoded(&core,f)?;
+    let ordered = sorted_ascii(&raw)?;
+    let routine = spaced(&ordered)?;
+    let image = read_argument(6,67108864)?;
+    let text = immutable(&index,&image)?;
+    let rows = array_offsets(&ranges,0)?;
+    let mut found = false;
+    let mut out = writer();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        if unsigned(&ranges,item(&ranges,row,0))? != fid { continue; }
+        if found || count(&ranges,row)? != 4 { return None; }
+        found = true;
+        let pc = unsigned(&ranges,item(&ranges,row,1))?;
+        let at = unsigned(&ranges,item(&ranges,row,2))?;
+        if unsigned(&ranges,item(&ranges,row,3))? != 136 || pc%4 != 0 || pc < text[0] ||
+           at > 67108864 || at as usize+136 > image.len() || at < text[1] ||
+           at-text[1] != pc-text[0] || at-text[1]+136 > text[2] { return None; }
+        put(&mut out,b"[");
+        number(&mut out,pc);
+        for j in 0usize..3usize {
+            put(&mut out,b",");
+            number(&mut out,text[j]);
+        }
+        put(&mut out,b"]\n");
+        put(&mut out,&routine);
+        put(&mut out,b"\n");
+        put(&mut out,&image[at as usize..at as usize+136]);
+    }
+    if !found { return None; }
+    finish(out)
+}
+
+fn digest(report: &[u8], name: &[u8], data: &[u8]) -> Option<()> uses alloc {
+    let actual = hex(&data);
+    let expected = string(&report,field(&report,0,&name))?;
+    if !equal(&actual,&expected) { return None; }
+    Some(())
+}
+
+fn pretty(doc: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let sorted = sorted_ascii(&doc)?;
+    let report = std::json_text::indented(&sorted,2)?;
+    concat(&report,b"\n")
+}
+
+// Re-read the table through the receipt's address independently of the
+// instruction decoder and bind all five hashes to the replayed byte files.
+fn certify() -> Option<Vec<u8>> uses env,fs,alloc {
+    let layout = json(2)?;
+    let code = read_argument(3,4096)?;
+    let image = read_argument(4,67108864)?;
+    let routine = read_argument(5,16777216)?;
+    let source = read_argument(6,16777216)?;
+    let report = json(7)?;
+    if code.len() != 136 || source.len() == 0 || count(&layout,0)? != 4 { return None; }
+    let start = unsigned(&layout,item(&layout,0,0))?;
+    let base = unsigned(&layout,item(&layout,0,1))?;
+    let off = unsigned(&layout,item(&layout,0,2))?;
+    let size = unsigned(&layout,item(&layout,0,3))?;
+    let table = unsigned(&report,field(&report,0,b"table"))?;
+    if start != unsigned(&report,field(&report,0,b"start"))? || table < base ||
+       off > image.len() as u64 || size > image.len() as u64-off || size < 128 ||
+       table-base > size-128 || off > 67108864 || table-base > 67108864 { return None; }
+    let pos = off as usize+(table-base) as usize;
+    if pos > 67108864 || pos+128 > image.len() { return None; }
+    digest(&report,b"table_sha256",&image[pos..pos+128])?;
+    digest(&report,b"image_sha256",&image)?;
+    digest(&report,b"core_routine_sha256",&routine)?;
+    digest(&report,b"function_sha256",&code)?;
+    digest(&report,b"source_sha256",&source)?;
+    let data = encoded(&report,field(&report,0,b"exact_linked_instruction_count"))?;
+    let counts = spaced(&data)?;
+    let summary = std::source_text::replace_all(&counts,b"\"",b"'")?;
+    let heading = concat(&summary,b"\n")?;
+    let file = pretty(&report)?;
+    concat(&heading,&file)
+}
+
+fn append_hash(fields: &mut Vec<u8>, name: &[u8], i: usize) -> Option<()> uses alloc,env,fs {
+    let data = read_argument(i,67108864)?;
+    if data.len() == 0 { return None; }
+    let hash = hex(&data);
+    add(&mut fields,&name,&hash,true)
+}
+
+fn inputs() -> Option<Vec<u8>> uses alloc,env,fs {
+    let mut fields: Vec<u8> = vec_new();
+    append_hash(&mut fields,b"core",2)?;
+    append_hash(&mut fields,b"definitions",3)?;
+    let expected = json(4)?;
+    let report = json(5)?;
+    add(&mut fields,b"expected",&expected,false)?;
+    add(&mut fields,b"report",&report,false)?;
+    let raw = object(&fields)?;
+    sorted_ascii(&raw)
+}
+
+fn complete() -> Option<Vec<u8>> uses alloc,env,fs {
+    let identity = json(2)?;
+    let mut fields: Vec<u8> = vec_new();
+    append_hash(&mut fields,b"bridge_source_sha256",3)?;
+    append_hash(&mut fields,b"crc_contract_source_sha256",4)?;
+    let mut modules: Vec<u8> = vec_new();
+    append_hash(&mut modules,b"MakotoPkg.Defs",5)?;
+    append_hash(&mut modules,b"audit.Norito.Crc64Contract",6)?;
+    append_hash(&mut modules,b"StreamingRange",7)?;
+    append_hash(&mut modules,b"StreamingContract",8)?;
+    let objects = object(&modules)?;
+    add(&mut fields,b"replayed_modules",&objects,false)?;
+    let patch = object(&fields)?;
+    let report = std::json_edit::disjoint_union(&identity,&patch)?;
+    pretty(&report)
+}
+
+pub fn execute(mode: &[u8]) -> Option<Vec<u8>> {
+    if mode.len() == 0 { return None; }
+    let mut extra = [0u8;1];
+    if equal(&mode,b"--select") {
+        let tail = os_arg(7,&mut extra);
+        if tail != -2 { return None; }
+        return select();
+    }
+    if equal(&mode,b"--certify") {
+        let tail = os_arg(8,&mut extra);
+        if tail != -2 { return None; }
+        return certify();
+    }
+    if equal(&mode,b"--inputs") {
+        let tail = os_arg(6,&mut extra);
+        if tail != -2 { return None; }
+        return inputs();
+    }
+    if equal(&mode,b"--complete") {
+        let tail = os_arg(9,&mut extra);
+        if tail != -2 { return None; }
+        return complete();
+    }
+    None
+}

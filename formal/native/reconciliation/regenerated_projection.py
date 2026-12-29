@@ -22,7 +22,7 @@ else:
     import branch_operands as operands
 
 census = tokens
-pin = census.pin
+pin = census
 bp = census.branch_project
 check, digest, canonical = pin.check, operands.digest, operands.canonical
 MODEL = "ab457ba8338739e152a52cc057c2b1f256776736fba93196a8bc6d40ac839748"
@@ -124,7 +124,7 @@ def extract(args):
     original, _, old_parts = pin.arm(old, "old")
     fresh, code, new_parts = pin.arm(new, "new")
     inputs = json.loads(pin.read(args.bundle/"arm64/observations.json", 1 << 20, pin.OBSERVATIONS))
-    _, _, reached = pin.reached(code, inputs)
+    reached = pin.reached(code, inputs)
     groups = census.groups(code, reached)
     archive = hidden_dispatch.model(args.snapshot)
     current = pin.read(args.model, 512 << 20, MODEL)

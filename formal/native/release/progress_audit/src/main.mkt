@@ -1,3 +1,4 @@
+mod linked;
 mod projection;
 mod reference;
 mod receipt;
@@ -6,6 +7,7 @@ use reference::edges;
 use reference::declarations;
 use receipt::checked_goal;
 use receipt::assemble;
+use receipt::checked_prefix;
 use std::json_order::sorted_ascii;
 use std::bytes::equal;
 use std::file_args::read_argument;
@@ -18,11 +20,17 @@ fn run() -> Option<Vec<u8>> uses alloc, env, fs {
     let mut action = [0u8;24];
     let n = os_arg(1,&mut action);
     if n <= 0 { return None; }
+    let mode = std::bytes::copy(&action[0..n as usize])?;
+    if equal(&mode,b"facts") || equal(&mode,b"constructor") || equal(&mode,b"core") ||
+       equal(&mode,b"basenames") || equal(&mode,b"hashes") || equal(&mode,b"output") ||
+       equal(&mode,b"width-output") || equal(&mode,b"bounds-output") {
+        return linked::execute(&mode);
+    }
     let mut extra = [0u8;1];
     let a = input(2)?;
     let b = input(3)?;
-    let replay = equal(&action[0..n as usize],b"replay");
-    if replay || equal(&action[0..n as usize],b"report") {
+    let replay = equal(&mode,b"replay");
+    if replay || equal(&mode,b"report") {
         let more = os_arg(if replay { 12usize } else { 11usize },&mut extra);
         if more != -2 { return None; }
         let core = input(4)?;
@@ -40,8 +48,15 @@ fn run() -> Option<Vec<u8>> uses alloc, env, fs {
         }
         return Some(full);
     }
-    let widths = equal(&action[0..n as usize],b"width-proof");
-    if widths || equal(&action[0..n as usize],b"proof") {
+    if equal(&mode,b"prefix-proof") {
+        let more = os_arg(6,&mut extra);
+        if more != -2 { return None; }
+        let header = input(4)?;
+        let source = input(5)?;
+        return checked_prefix(&a,&b,&header,&source);
+    }
+    let widths = equal(&mode,b"width-proof");
+    if widths || equal(&mode,b"proof") {
         let more = os_arg(5,&mut extra);
         if more != -2 { return None; }
         let source = input(4)?;
@@ -49,10 +64,10 @@ fn run() -> Option<Vec<u8>> uses alloc, env, fs {
     }
     let more = os_arg(4,&mut extra);
     if more != -2 { return None; }
-    if equal(&action[0..n as usize],b"edges") { return edges(&a,&b); }
-    let local = equal(&action[0..n as usize],b"local");
-    if local || equal(&action[0..n as usize],b"transitive") { return declarations(&a,&b,local); }
-    project(&action[0..n as usize],&b,&a)
+    if equal(&mode,b"edges") { return edges(&a,&b); }
+    let local = equal(&mode,b"local");
+    if local || equal(&mode,b"transitive") { return declarations(&a,&b,local); }
+    project(&mode,&b,&a)
 }
 
 fn main() -> u8 uses alloc, env, fs, io {

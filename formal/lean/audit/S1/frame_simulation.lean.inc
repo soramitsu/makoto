@@ -1,0 +1,46 @@
+import Lean
+import FrameSlotControls
+
+open Lean
+
+run_cmd do
+  let env := (← getEnv).setExporting false
+  let allowed := #[`propext, `Quot.sound, `Classical.choice]
+  let mut checked : Array Name := #[]
+  for mod in #[`FrameTransfer, `FrameDriver, `FrameContinuation, `FrameActions, `FrameLoops,
+               `FrameSimulation, `FrameRefinement, `FrameControls, `FrameAdmission,
+               `FramePending, `FrameCursor, `FrameCharge, `FrameStep, `FrameExecution,
+               `FrameCursorControls, `FrameSlot, `FrameSlotOps, `FrameSlotCalls, `FrameSlotDriver,
+               `FrameSlotStep, `FrameSlotHistory, `FrameSlotControls] do
+    let some i := env.getModuleIdx? mod | throwError "missing module {mod}"
+    let some data := env.header.moduleData[i]? | throwError "missing declarations in {mod}"
+    let before := checked.size
+    for decl in data.constants do
+      match decl with
+      | .axiomInfo a => throwError "unexpected assumption {a.name} in {mod}"
+      | .thmInfo t =>
+        for dep in ← collectAxioms t.name do
+          unless allowed.contains dep do throwError "{t.name} depends on {dep}"
+        checked := checked.push t.name
+      | _ => pure ()
+    if checked.size == before then throwError "no theorems in {mod}"
+  for key in #[`inputs, `writeback, `step, `within, `complete, `simulate, `refines, `atLimits,
+               `source, `sound, `Controls.sample, `Controls.exactResult, `Controls.rejected,
+               `Controls.noTick, `Controls.noDepth, `Controls.moved, `Admission.admit,
+               `Admission.locals, `Admission.host, `Admission.production,
+               `Cursor.bound, `Cursor.sparse, `Cursor.prefixRestore, `Cursor.suffix, `Cursor.depth,
+               `Cursor.decreases, `Cursor.charged, `Cursor.returns, `Cursor.dispatch, `Cursor.advance, `Cursor.history,
+               `Cursor.stable, `Cursor.bounded, `Cursor.fixed, `Cursor.fromStart,
+               `Cursor.report, `Cursor.paths, `Cursor.production, `Cursor.sound,
+               `Cursor.Controls.exact, `Cursor.Controls.uniform, `Cursor.Controls.short, `Cursor.Controls.limits,
+               `Cursor.Controls.sparse, `Cursor.Controls.overwrite,
+               `Storage.loaned, `Storage.taken, `Storage.copied, `Storage.evaluated,
+               `Storage.assigned, `Storage.bounded, `Storage.bound, `Storage.resized,
+               `Storage.truncated, `Storage.restored, `Storage.initial, `Storage.finished,
+               `Storage.dispatch, `Storage.advance, `Storage.history, `Storage.agrees,
+               `Storage.localSteps, `Storage.production, `Storage.sound, `Storage.Controls.returns,
+               `Storage.Controls.detach, `Storage.Controls.transfer, `Storage.Controls.inactive,
+               `Storage.Controls.count] do
+    unless checked.contains (`NativeProof.Frames ++ key) do
+      throwError "missing theorem NativeProof.Frames.{key}"
+  logInfo m!"Audited {checked.size} theorem declarations."

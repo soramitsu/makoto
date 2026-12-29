@@ -1,0 +1,28 @@
+#include "sail.h"
+#include "rts.h"
+#include <stdio.h>
+#include <stdlib.h>
+@ABI@@DECLARATIONS@
+
+static void snapshot(void) {
+    struct zProcState p = zPSTATE;
+    if (have_exception || !mpz_fits_ulong_p(zSEE)) exit(12);
+    uint64_t row[] = {
+        z_PC, z__ThisInstr, mpz_get_ui(zSEE), p.zEL, p.zSP, p.znRW,
+        zESR_EL3.zbits, zELR_EL3, zSPSR_EL3.zbits, zFAR_EL3, @REGS@
+    };
+    for (unsigned i=0;i<sizeof row/sizeof *row;++i)
+        if (printf("%llu%c",(unsigned long long)row[i],i+1==sizeof row/sizeof *row?'\n':' ')<0) exit(13);
+}
+int main(int argc,char **argv) {
+    if (argc!=2) return 10;
+    uint32_t word=strtoul(argv[1],NULL,16);
+    model_init();
+    if (z__InitSystem(UNIT)!=UNIT || have_exception) return 11;
+    for (unsigned b=0;b<4;b++) write_mem(b,(word>>(8*b))&255);
+    snapshot();
+    if (zstep_model(UNIT)!=UNIT) return 14;
+    snapshot();
+    model_fini();
+    return fflush(stdout)!=0;
+}

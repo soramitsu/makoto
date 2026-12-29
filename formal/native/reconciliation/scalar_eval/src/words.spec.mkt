@@ -1,0 +1,37 @@
+/// A scalar has a bit width in 0..=128 or width 129 for a mathematical
+/// integer. Width 130 denotes an absent component. Helpers returning two
+/// components preserve both widths until a field projection selects one.
+pub struct Value {
+    pub n: BigInt,
+    pub w: u32,
+    pub extra: BigInt,
+    pub ew: u32,
+}
+
+pub fn num(n: BigInt) -> Value
+    ensures result.n == n && result.w == 129 && result.ew == 130;
+example num(-1) admits Value { n:-1,w:129,extra:0,ew:130 };
+example num(0) forbids Value { n:0,w:0,extra:0,ew:130 };
+
+pub fn bits(n: BigInt, width: BigInt) -> Option<Value>
+    ensures match result { Some(v) => v.w <= 128 && v.ew == 130, None => true, };
+example bits(-1,32) admits Some(Value { n:4294967295,w:32,extra:0,ew:130 });
+example bits(12,0) admits Some(Value { n:0,w:0,extra:0,ew:130 });
+example bits(4,129) admits None;
+example bits(1,32) forbids Some(Value { n:1,w:129,extra:0,ew:130 });
+
+pub fn calculate(op: &[u8], args: &[Value]) -> Option<Value>
+    uses alloc
+    ensures match result { Some(_) => args.len() >= 1 && args.len() <= 4, None => true, };
+example calculate(b"wireDiv",[Value { n:-7,w:129,extra:0,ew:130 }, Value { n:3,w:129,extra:0,ew:130 }])
+    admits Some(Value { n:-2,w:129,extra:0,ew:130 });
+example calculate(b"DIV",[Value { n:-7,w:129,extra:0,ew:130 }, Value { n:3,w:129,extra:0,ew:130 }])
+    admits Some(Value { n:-3,w:129,extra:0,ew:130 });
+example calculate(b"zAddWithCarry",[Value { n:255,w:8,extra:0,ew:130 }, Value { n:0,w:8,extra:0,ew:130 },
+    Value { n:1,w:129,extra:0,ew:130 }]) admits Some(Value { n:0,w:8,extra:6,ew:4 });
+example calculate(b"zShift",[Value { n:2147483648,w:32,extra:0,ew:130 }, Value { n:2,w:129,extra:0,ew:130 },
+    Value { n:31,w:129,extra:0,ew:130 }]) admits Some(Value { n:4294967295,w:32,extra:0,ew:130 });
+example calculate(b"zSignedSatQ",[Value { n:128,w:129,extra:0,ew:130 }, Value { n:8,w:129,extra:0,ew:130 }])
+    admits Some(Value { n:127,w:8,extra:1,ew:129 });
+example calculate(b"unsupported",[Value { n:1,w:8,extra:0,ew:130 }]) admits None;
+example calculate(b"+",[]) forbids Some(Value { n:0,w:129,extra:0,ew:130 });

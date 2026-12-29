@@ -48,6 +48,36 @@ changed 's/assert rest == 0/assert rest != 0/' s11.assert.1
 changed 's/rest = 0/rest = 1/' s1.termination.1
 changed 's/if x == 0 { return x; }/if x == 0 { return x; } else { rest = 1; }/' s12.assert.1
 
+# Indexed bitwise updates use one checked index and the unsigned
+# bitwise operator. The following read has its own bounds proof.
+cat > "$work/indexed-or" <<'MKT'
+mod sample;
+fn main() {}
+
+#file sample
+pub fn mark(slots: &mut [u64; 4], i: usize, j: usize) -> u64 {
+    if i >= 4 || j >= 4 { return 0; }
+    slots[i] |= 512;
+    return slots[j];
+}
+
+#spec sample
+pub fn mark(slots: &mut [u64; 4], i: usize, j: usize) -> u64
+    ensures i >= 4 ==> result == 0;
+example mark([0u64;4] => [0u64;4], 4, 0) admits 0;
+example mark([0u64;4] => [0u64;4], 4, 0) forbids 1;
+MKT
+matched "$work/indexed-or" d17925cd6f03b838fd0c8c742424a063940b052fd851e72d3eac19fc076d7df6
+cp "$work/out" "$work/out-original"
+sed 's/i >= 4 ||/i > 4 ||/' "$work/indexed-or" > "$work/change"
+rejected "$work/change" 'Cannot establish sample::mark#s7.bounds.1'
+sed 's/j >= 4/j > 4/' "$work/indexed-or" > "$work/change"
+rejected "$work/change" 'Cannot establish sample::mark#s11.bounds.1'
+sed 's/|= 512;/|= 513;/' "$work/indexed-or" > "$work/change"
+"$derive" inventory-full "$work/change" > "$work/changed"
+if cmp -s "$work/changed" "$work/out-original"; then exit 1; fi
+echo 'Matched eight indexed bitwise statements and rejected two loose bounds.'
+
 # The read after an unconditional update uses the written value only
 # after proving both index bounds. The predicate excludes 1024 itself.
 cat > "$work/update" <<'MKT'

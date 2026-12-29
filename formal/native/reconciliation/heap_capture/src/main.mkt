@@ -1,0 +1,268 @@
+// Only compile files staged from a trusted local step build. The archive
+// reader is separate and has no operation that stages or executes a model.
+use std::bytes::equal;
+use std::bytes::copy;
+use std::byte_fields::column;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::file_snapshot::read;
+use std::fs::write_new;
+use std::little_endian::load32;
+use std::path::join;
+use std::sha256::digest;
+use std::sha256::hex;
+use std::source_text::replace_unique;
+
+fn fail(reason: &[u8]) -> Option<Vec<u8>> uses io
+    ensures result == None
+{
+    eprint_bytes(&reason);
+    eprint_bytes(b"\n");
+    None
+}
+
+fn step_adapter(source: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let v1 = replace_unique(&source,
+        b"    sail_heap_install();",
+        b"    extern void epoch_install(void), epoch_begin(void), epoch_end(void);\n    sail_heap_install();\n    epoch_install();")?;
+    let v2 = replace_unique(&v1,
+        b"        zstep_model(UNIT);",
+        b"        epoch_begin();\n        zstep_model(UNIT);\n        epoch_end();")?;
+    let v3 = replace_unique(&v2,
+        b"        if (z_PC == target) {",
+        b"        step_close();\n        sail_heap_close();\n        return 0;\n        if (z_PC == target) {")?;
+    Some(v3)
+}
+
+fn resize_helper(source: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let v1 = replace_unique(&source,
+        b"static void *watched_resize",
+        b"#include \"sail_heap_gmp.h\"\n__attribute__((noinline)) static void *watched_resize")?;
+    let v2 = replace_unique(&v1,
+        b"    measure(RELEASE,z__cycle_count,size);",
+        b"    ensure(__gmp_reallocate_func == watched_resize, \"wrong GMP callback\");\n    enter_gmp(__builtin_return_address(0),ptr,old,size);\n    measure(RELEASE,z__cycle_count,size);")?;
+    let v3 = replace_unique(&v2,
+        b"    limbs_extent(fresh,size);",
+        b"    callsite[7] = (uintptr_t)fresh;\n    limbs_extent(fresh,size);")?;
+    let v4 = replace_unique(&v3,
+        b"    observing = false;",
+        b"    observing = false;\n    write_gmp();")?;
+    Some(v4)
+}
+
+fn actions(source: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let v1 = replace_unique(&source,
+        b"static void *remember(",
+        b"#include \"sail_heap_transient.h\"\nstatic void *remember(")?;
+    let v2 = replace_unique(&v1,
+        b"    if (++live>peak) peak=live;",
+        b"    if (++live>peak) peak=live;\n    if (during_step) record_action(inside_resize?RESIZE_TO:CREATE_BLOCK,b,0,0,0,0);")?;
+    let v3 = replace_unique(&v2,
+        b"    live--;",
+        b"    if (during_step) record_action(inside_resize?RESIZE_FROM:DROP_BLOCK,&blocks[gap],0,0,0,0);\n    live--;")?;
+    let v4 = replace_unique(&v3,
+        b"    forget(ptr);\n    return remember(realloc(ptr,size),size,gmp);",
+        b"    inside_resize=true;\n    forget(ptr);\n    void *fresh=remember(realloc(ptr,size),size,gmp);\n    inside_resize=false;\n    return fresh;")?;
+    let v5 = replace_unique(&v4,
+        b"    indices++;",
+        b"    if (during_step) record_action(VECTOR_SLOT,b,len,width,index,0);\n    indices++;")?;
+    let v6 = replace_unique(&v5,
+        b"    headers++;",
+        b"    if (during_step) record_bits(ptr,init);\n    headers++;")?;
+    Some(v6)
+}
+
+fn step_observer(source: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let v1 = replace_unique(&source,
+        b"    observing = true;",
+        b"    begin_transient();\n    observing = true;")?;
+    let v2 = replace_unique(&v1,
+        b"    observing = false;",
+        b"    observing = false;\n    end_transient();")?;
+    Some(v2)
+}
+
+fn stack_slot(source: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let v1 = replace_unique(&source,
+        b"actions[8192]",
+        b"actions[500000]")?;
+    let v2 = replace_unique(&v1,
+        b"action_count < 8192",
+        b"action_count < 500000")?;
+    let v3 = replace_unique(&v2,
+        b"static void record_bits(",
+        b"static struct block stack_header;\nstatic void record_bits(")?;
+    let v4 = replace_unique(&v3,
+        b"    ensure(!borrowed, \"unexpected borrowed header\");\n",
+        b"")?;
+    let v5 = replace_unique(&v4,
+        b"const struct block *b = lookup(ptr);",
+        b"const struct block *b = borrowed && ptr == borrowed ? &stack_header : lookup(ptr);")?;
+    Some(v5)
+}
+
+fn stack_updates(source: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let v1 = replace_unique(&source,
+        b"    borrowed=addr;",
+        b"\n    if (during_step) {\n        if (addr) stack_header=(struct block){(uintptr_t)addr,sizeof(mpz_t),(1ULL<<32)+borrows,0,0};\n        record_action(addr ? CREATE_BLOCK : DROP_BLOCK,&stack_header,0,0,0,0);\n    }\n    borrowed=addr;")?;
+    Some(v1)
+}
+
+fn save_prefix(source: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let v1 = replace_unique(&source,
+        b"    epoch_install();",
+        b"    extern void prefix_save(uint64_t,const unsigned char *), prefix_finish(void);\n    epoch_install();")?;
+    let v2 = replace_unique(&v1,
+        b"        step_close();\n        sail_heap_close();\n        return 0;\n        if (z_PC == target) {",
+        b"        prefix_save(stream.pc,stream.fetch);\n        if (z_PC == target) {\n            prefix_finish();")?;
+    let v3 = replace_unique(&v2,
+        b"            previous = steps;",
+        b"            step_close();\n            sail_heap_close();\n            return 0;")?;
+    Some(v3)
+}
+
+fn rewrite(mode: &[u8], name: &[u8], source: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let prefix = equal(&mode,b"prefix") || equal(&mode,b"bank");
+    let transient = prefix || equal(&mode,b"transient");
+    if !transient && !equal(&mode,b"gmp") && !equal(&mode,b"epoch") { return None; }
+    if equal(&name,b"vector_continuous.h") {
+        let header = step_adapter(&source)?;
+        if prefix { return save_prefix(&header); }
+        return Some(header);
+    }
+    if equal(&name,b"sail_heap.c") && transient {
+        let updated = actions(&source)?;
+        if prefix { return stack_updates(&updated); }
+        return Some(updated);
+    }
+    if equal(&name,b"sail_heap_epoch.c") {
+        if equal(&mode,b"gmp") { return resize_helper(&source); }
+        if transient && !prefix { return step_observer(&source); }
+    }
+    if prefix && equal(&name,b"sail_heap_transient.h") { return stack_slot(&source); }
+    copy(&source)
+}
+
+fn path(dir: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match join(&dir,&name) { Ok(p) => Some(p), Err(_) => None, }
+}
+
+fn load(dir: &[u8], name: &[u8], limit: usize) -> Option<Vec<u8>> uses alloc,fs,io {
+    let p = path(&dir,&name)?;
+    match read(&p,limit) {
+        Ok(bytes) => Some(bytes),
+        Err(_) => { eprint_bytes(b"bad "); fail(&name) },
+    }
+}
+
+fn save(dir: &[u8], name: &[u8], data: &[u8]) -> Option<()> uses fs,alloc {
+    let p = path(&dir,&name)?;
+    match write_new(&p,&data) { Ok(_) => Some(()), Err(_) => None, }
+}
+
+// Each anchor must occur exactly once in an authenticated input. Stage
+// into a private directory, never into the build or observations.
+fn stage(mode: &[u8], build: &[u8], here: &[u8], dest: &[u8], request: &[u8])
+    -> Option<Vec<u8>> uses fs,io,alloc
+{
+    let bank = equal(&mode,b"bank");
+    let prefix = bank || equal(&mode,b"prefix");
+    let gmp = equal(&mode,b"gmp");
+    let transient = prefix || equal(&mode,b"transient");
+    if !transient && !gmp && !equal(&mode,b"epoch") { return None; }
+    let boot = match read(&request,67108864) {
+        Ok(raw) => raw,
+        Err(_) => {
+            if bank { return fail(b"invalid entry input"); }
+            return fail(b"bad first-step input");
+        },
+    };
+    let hash = hex(&boot);
+    if !equal(&hash,b"eeeacff2fd1bbebe83e5f15a0f6f00f34b95dbe00135defb48bd09dc9ad45dec") {
+        if bank { return fail(b"different entry input"); }
+        return fail(b"different first-step input");
+    }
+    save(&dest,b"request",&boot)?;
+    let names = b"arm_snapshot.h sail.h rts.h vector_sail.c vector_trace.h sail_heap.h sail_heap.c vector_continuous.h sail_heap_data.h step_stream.h heap_sail.c heap_model.o heap_rts.o elf.o sail_failure.o sail_failure.h";
+    let mut inventory = writer();
+    let mut adapter: Vec<u8> = vec_new();
+    let mut monitor: Vec<u8> = vec_new();
+    for i in 0usize..16 {
+        let span = column(&names,i,32)?;
+        let name = copy(&names[span.start..span.end])?;
+        let object = equal(&name,b"heap_model.o");
+        let limit = if object { 100663296usize } else { 1048576usize };
+        let data = load(&build,&name,limit)?;
+        let hash = digest(&data)?;
+        put(&mut inventory,&hash);
+        if equal(&name,b"vector_continuous.h") { adapter = data; }
+        else if equal(&name,b"sail_heap.c") { monitor = data; }
+        else { save(&dest,&name,&data)?; }
+    }
+    let bytes = finish(inventory)?;
+    let manifest = hex(&bytes);
+    if !equal(&manifest,b"1cfa15366ebad5f999e7631f1fffe8302921bd734914045e55d2754efac2c3c1") {
+        return fail(b"different step build");
+    }
+    let header = match rewrite(&mode,b"vector_continuous.h",&adapter) {
+        Some(text) => text, None => { return fail(b"changed adapter hook"); },
+    };
+    save(&dest,b"vector_continuous.h",&header)?;
+    let heap = rewrite(&mode,b"sail_heap.c",&monitor)?;
+    save(&dest,b"sail_heap.c",&heap)?;
+    let raw = if prefix { load(&here,b"sail_heap_prefix.c",1048576)? }
+              else { load(&here,b"sail_heap_epoch.c",1048576)? };
+    let source = rewrite(&mode,b"sail_heap_epoch.c",&raw)?;
+    save(&dest,b"sail_heap_epoch.c",&source)?;
+    if transient {
+        let text = load(&here,b"sail_heap_transient.h",1048576)?;
+        let header = rewrite(&mode,b"sail_heap_transient.h",&text)?;
+        save(&dest,b"sail_heap_transient.h",&header)?;
+    }
+    if gmp {
+        let text = load(&here,b"sail_heap_gmp.h",1048576)?;
+        save(&dest,b"sail_heap_gmp.h",&text)?;
+    }
+    copy(b"ok\n")
+}
+
+fn observer(program: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    if program.len() < 0x1940 || load32(&program,0) != 0xfeedfacf || load32(&program,4) != 0x100000c {
+        return fail(b"not arm64 Mach-O");
+    }
+    let first = hex(&program[0x144c..0x14a0]);
+    let second = hex(&program[0x18d0..0x1940]);
+    if !equal(&first,b"3c58913ec404c032d4d883c407f5cc72c2341492ea793b19deadbe8ea582518b") ||
+       !equal(&second,b"87586af0979e284074a54a2cb0557a5048132558c3b6516f92e33e02461b1dd8") {
+        return fail(b"different observer code");
+    }
+    std::bytes::concat(&program[0x144c..0x14a0],&program[0x18d0..0x1940])
+}
+
+fn run() -> Option<Vec<u8>> uses io,env,fs,alloc {
+    let action = path_argument(1)?;
+    if equal(&action,b"bank") {
+        let text = read_argument(2,8192)?;
+        return observer(&text);
+    }
+    let mode = path_argument(2)?;
+    let source = path_argument(3)?;
+    if equal(&action,b"rewrite") {
+        let text = read_argument(4,1048576)?;
+        return rewrite(&mode,&source,&text);
+    }
+    if equal(&action,b"stage") {
+        let here = path_argument(4)?;
+        let dest = path_argument(5)?;
+        let request = path_argument(6)?;
+        return stage(&mode,&source,&here,&dest,&request);
+    }
+    None
+}
+
+fn main() -> u8 uses io,env,fs,alloc {
+    match run() { Some(text) => { print_bytes(&text); 0 }, None => 1, }
+}

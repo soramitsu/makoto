@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Exercise the inventory reader without invoking a verifier on a partial release.
+# Exercise the inventory reader without invoking a verifier on an incomplete release.
 set -euo pipefail
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
 f=$here/fixture

@@ -1,6 +1,6 @@
 """Replay every allocator callback, vector and lbits guard of the first isolated Sail step.
 
-As in sail_heap_epoch.py, --build is for a trusted local build only.
+As in sail_heap_epoch.sh, --build is for a trusted local build only.
 An archive is data and is never compiled or executed. Use --controls
 with MAKOTO_TEST_TRANSIENT_RUN for archive mutations and, optionally,
 MAKOTO_TEST_TRANSIENT_LEAN and MAKOTO_TEST_LEAN_BIN for kernel checks.
@@ -17,51 +17,21 @@ import sys
 from tempfile import TemporaryDirectory
 
 if __package__:
-    from . import sail_heap_epoch as epoch, heap_certificate as cert
+    from . import heap_certificate as cert
 else:
-    import sail_heap_epoch as epoch
     import heap_certificate as cert
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from core_binding import run_checker
 sys.path.pop(0)
 
-check, read, heap = epoch.check, epoch.read, epoch.heap
+check, read = cert.check, cert.read_regular
+GMP = Path("/opt/homebrew/opt/gmp")
+MAX_HEAP = 2*(16+cert.MAX_ROWS*72)+16
 
 
-def instrument(work):
-    """Anchor hooks in the private copy authenticated by epoch.prepare."""
-    (work/"sail_heap_transient.h").write_bytes((heap.HERE/"sail_heap_transient.h").read_bytes())
-    for name, hooks in {
-        "sail_heap.c": (
-            ("static void *remember(", '#include "sail_heap_transient.h"\nstatic void *remember('),
-            ("    if (++live>peak) peak=live;",
-             "    if (++live>peak) peak=live;\n"
-             "    if (during_step) record_action(inside_resize?RESIZE_TO:CREATE_BLOCK,b,0,0,0,0);"),
-            ("    live--;",
-             "    if (during_step) record_action(inside_resize?RESIZE_FROM:DROP_BLOCK,&blocks[gap],0,0,0,0);\n"
-             "    live--;"),
-            ("    forget(ptr);\n    return remember(realloc(ptr,size),size,gmp);",
-             "    inside_resize=true;\n    forget(ptr);\n"
-             "    void *fresh=remember(realloc(ptr,size),size,gmp);\n"
-             "    inside_resize=false;\n    return fresh;"),
-            ("    indices++;", "    if (during_step) record_action(VECTOR_SLOT,b,len,width,index,0);\n    indices++;"),
-            ("    headers++;", "    if (during_step) record_bits(ptr,init);\n    headers++;"),
-        ),
-        "sail_heap_epoch.c": (
-            ("    observing = true;", "    begin_transient();\n    observing = true;"),
-            ("    observing = false;", "    observing = false;\n    end_transient();"),
-        ),
-    }.items():
-        src = (work/name).read_text()
-        for old, new in hooks:
-            check(src.count(old) == 1, "different first-step instrumentation anchor")
-            src = src.replace(old, new)
-        (work/name).write_text(src)
-
-
-def capture(build, request, output, gmp=heap.GMP):
-    epoch.capture(build, request, output, gmp, instrument=instrument)
+def capture(kind, build, request, output, gmp):
+    subprocess.run(["sh", cert.HERE/"heap_capture/run.sh", kind, build, request, output, gmp], check=True)
 
 
 # Pin the allocator and guard schedule independently of process addresses.
@@ -204,7 +174,7 @@ def render(lives, touched, events, old, new, *, count=2810, namespace="HeapTrans
 
 
 def inspect(run, expected_heap, *, control=False):
-    raw = read(run/"heap.bin", heap.MAX_HEAP, "invalid register snapshots")
+    raw = read(run/"heap.bin", MAX_HEAP, "invalid register snapshots")
     check(sha256(raw).hexdigest() == expected_heap, "different register snapshots")
     old, new = [rows for _, rows in cert.records(raw, 2)]
     blobs = [read(run/name, size, "bad "+name) for name, size in
@@ -238,7 +208,7 @@ def qualify(run, output, lean_bin):
     sources, prints, report = cert.proof_inputs(run/"heap.bin", samples=2, epoch=True)
     data, report["transient"] = inspect(run, report["heap_sha256"])
     for name in PRINTS:
-        sources[name] = data if name == "HeapTransientData" else (heap.HERE/(name+".lean")).read_bytes()
+        sources[name] = data if name == "HeapTransientData" else (cert.HERE/(name+".lean")).read_bytes()
     prints.update(PRINTS)
     report["scope"] = ("first isolated instruction, reported vector/lbits guards and allocator callbacks, "
                        "register reservations and touched allocation identities")
@@ -255,7 +225,7 @@ def checked_kernel(profile, module):
         env = dict(os.environ, LEAN_PATH=os.pathsep.join((tmp, str(Path(modules).resolve()))),
                    PATH=str(tools)+os.pathsep+os.environ["PATH"])
         source = module+".lean"
-        (Path(tmp)/source).write_bytes((heap.HERE/source).read_bytes())
+        (Path(tmp)/source).write_bytes((cert.HERE/source).read_bytes())
         subprocess.run([tools/"lean", "-s65536", "-j1", "-DwarningAsError=true", "-o",
                         module+".olean", source], cwd=tmp, env=env, check=True)
         subprocess.run([tools/"leanchecker", module], cwd=tmp, env=env, check=True)
@@ -302,10 +272,10 @@ def controls():
     path = os.environ.get("MAKOTO_TEST_TRANSIENT_RUN")
     if path:
         archive = Path(path)
-        summary = epoch.validate(archive)
+        summary = json.loads(run_checker("reconciliation/heap_monitor", ["epoch", archive], []))
         inspect(archive, summary["heap_sha256"], control=True)
     elif not (os.environ.get("MAKOTO_TEST_TRANSIENT_LEAN") and os.environ.get("MAKOTO_TEST_LEAN_BIN")):
-        subprocess.run(["sh", heap.HERE/"heap_guards/test.sh"], check=True)
+        subprocess.run(["sh", cert.HERE/"heap_guards/test.sh"], check=True)
     checked_kernel("TRANSIENT", "HeapTransientControls")
 
 
@@ -316,14 +286,14 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--build", type=Path, help="trusted local step_replay build directory")
     parser.add_argument("--request", type=Path)
-    parser.add_argument("--gmp", type=Path, default=heap.GMP)
+    parser.add_argument("--gmp", type=Path, default=GMP)
     parser.add_argument("--run", type=Path, required=True, help="new capture or existing archive")
     parser.add_argument("--output", type=Path, required=True, help="fresh proof directory")
     parser.add_argument("--lean-bin", type=Path, required=True)
     args = parser.parse_args()
     check((args.build is None) == (args.request is None), "supply both --build and --request or neither")
     if args.build is not None:
-        capture(args.build, args.request, args.run, args.gmp)
+        capture("transient", args.build, args.request, args.run, args.gmp)
     result = qualify(args.run, args.output, args.lean_bin)
     print(json.dumps(result["transient"], indent=2))
     print(f"Checked {len(result['modules'])} modules and {result['reports']} theorem reports.")

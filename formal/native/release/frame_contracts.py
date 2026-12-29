@@ -11,8 +11,8 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0,str(HERE.parent))
 from macho import Image, require
 from norito import signed_clauses, PACKAGE, ROOT, digest, parse_source_verification, sha, write_json
-from core_binding import crc64_memory
-from release import header_contract, header_writer, link_slot_memory
+from core_binding import crc64_memory, header_inputs, header_source, linked_range, range_source
+from release import header_writer, link_slot_memory
 
 
 def unite_audits(frame, crc, out):
@@ -43,7 +43,7 @@ def writer_crc(frame, crc, out, caller=None):
     public = (frame/'success/frame-success.json').read_bytes()
     receipt = (crc/'crc64-copy-result.json').read_bytes()
     checked = json.loads(receipt)
-    binary, core, _, ids = header_contract.inputs(
+    binary, core, _, ids = header_inputs(
         *(frame/'inputs'/name for name in ('image', 'core', 'artifact', 'ofuda', 'definitions')))
     address, code = binary.symbol('_mk_crc64_xz_copy')
     artifacts = {}
@@ -81,7 +81,6 @@ def writer_crc(frame, crc, out, caller=None):
 def reader_source(frame, out, caller=None):
     from release.acyclic_progress import compile_module
     from core_binding import frame_observation
-    from release.header_contract import inputs, postcondition
     from release.header_writer import PIN, render, sat_module
 
     frame,out=(p.resolve() for p in (frame,out))
@@ -91,7 +90,7 @@ def reader_source(frame, out, caller=None):
             name=caller['proof_directory']
             require(Path(name).name==name and name.startswith('proofs-'),'invalid frame archive directory')
             frame=frame/name
-    binary,core,_,ids=inputs(*(frame/'inputs'/key for key in ('image','core','artifact','ofuda','definitions')))
+    binary,core,_,ids=header_inputs(*(frame/'inputs'/key for key in ('image','core','artifact','ofuda','definitions')))
     linked=frame/'native-frame';crc=frame/'native/crc-copy'
     writerReceipt=(linked/'frame-success-crc.json').read_bytes()
     writers=json.loads(writerReceipt)
@@ -112,8 +111,8 @@ def reader_source(frame, out, caller=None):
     code,inventory=frame_observation(binary,core,'open-result')
     modules={'FrameOpenObserved':sat_module(out/'observed','FrameOpenObserved',code,paths)}
     modules['FrameOpenCalls']=sat_module(out/'calls','FrameOpenCalls',frame_observation(binary,core,'open-calls'),paths)
-    fn=next(f for f in core['fns'] if f['name']=={'module':'frame','name':'open_frame'})
-    post=postcondition(core,fn,'openPost')
+    fid, = (i for i, fn in enumerate(core['fns']) if fn['name'] == {'module':'frame','name':'open_frame'})
+    post = signed_clauses(core, 'open-reader', fid)
     for name,kind in [('FrameOpenSource','source'),('FrameOpenLink','link'),('FrameOpenMemory','memory')]:
         text=(HERE/f'frame_open_{kind}.lean.inc').read_text().replace('SIGNED_POST',post)
         modules[name]={'source':compile_module(out,name,text,paths)}
@@ -129,7 +128,7 @@ def writer_success(inputs, header, primitives, writers, word, out):
 
     inputs, header, primitives, writers, word, out = (p.resolve() for p in (inputs, header, primitives, writers, word, out))
     out.mkdir(parents=True, exist_ok=True)
-    image, core, _, ids = header_contract.inputs(*(inputs / p for p in ("image", "core", "artifact", "ofuda", "definitions")))
+    image, core, _, ids = header_inputs(*(inputs / p for p in ("image", "core", "artifact", "ofuda", "definitions")))
     dependencies = {"header": header / "header-source.json", "word": word / "frame-word.json",
                     "primitives": primitives / "frame-primitives.json", "writer": writers / "header-writer.json"}
     raw = {name: path.read_bytes() for name, path in dependencies.items()}
@@ -237,14 +236,14 @@ def check(stage, released, replay, kamotsu, package, crc_proof=None, review_flag
                 subprocess.run([kamotsu,'--message-format','json','--package',package,'verify',paths/files['ofuda'],paths/files['artifact'],*review_flags],
                                cwd=ROOT,stdout=output,check=True)
     im,core,art,cert,defs=(inputs/key for key in ('image','core','artifact','ofuda','definitions'))
-    header=header_contract.run(im,core,art,cert,defs,stage/'header',log)
+    header=header_source(im,core,art,cert,defs,stage/'header',log)
     image=Image(im); program=json.loads(core.read_bytes())
     primitives=header_writer.primitives(image,program,stage/'primitives',stage/'header')
     writers=header_writer.run(inputs,stage/'header',stage/'primitives',stage/'writers')
     word=header_writer.word_proofs(inputs,stage/'header',stage/'writers',stage/'word')
     success=writer_success(inputs,stage/'header',stage/'primitives',stage/'writers',stage/'word',stage/'success')
-    header_contract.linked_range(image,program,stage/'range')
-    crc=header_contract.range_source(im,core,defs,stage/'range',stage/'range-source')
+    linked_range(image,program,stage/'range')
+    crc=range_source(im,core,defs,stage/'range',stage/'range-source')
     require(primitives['image_sha256']==crc['image_sha256']==header['image_sha256']==build['image_sha256'] and
             crc['core_sha256']==header['core_sha256'] and crc['source_defs_sha256']==primitives['definitions_sha256']==header['source_sha256'],
             'frame source proofs refer to different inputs')

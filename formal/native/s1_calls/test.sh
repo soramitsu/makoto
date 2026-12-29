@@ -32,6 +32,44 @@ test "$(cat result)" = ok
 reject probe echo-dispatch HostCellContinuousRoundsProbe rounds
 sed 's/106/105/' rounds >bad
 reject probe echo-worker-clock HostCellContinuousRoundsProbe bad
+printf '%s\n' 'Constructor entry: 8 handoffs, 8 ordinary refusals and 8 rejected changes.' \
+    'Staged entry checked 4 schedules, including 3 clean exits and 1 resource limit.' \
+    'Constructor fuel checked 16 short limits and 16 handoffs at or beyond 32.' \
+    'Listener replay checked 6 transcripts, 24 short limits, 12 returns and 12 handoffs.' \
+    'Startup limits checked 32 budget pairs with 24 limits, 4 returns and 4 handoffs.' \
+    'Combined entry checked 32 routes and 5 ordinary refusals.' \
+    'Task costs checked 12 constructor and publication steps at 2 rates, with 24 stale ticks rejected.' \
+    'Scheduler replay checked 3 Echo exits, 6 model outcomes and 12 disabled traces.' >constructor
+"$bin" probe echo-worker-clock HostCellEntryProbe constructor >result
+test "$(cat result)" = ok
+sed 's/3 clean exits/4 clean exits/' constructor >bad
+reject probe echo-worker-clock HostCellEntryProbe bad
+sed 's/12 returns/11 returns/' constructor >bad
+reject probe echo-worker-clock HostCellEntryProbe bad
+sed 's/12 disabled traces/11 disabled traces/' constructor >bad
+reject probe echo-worker-clock HostCellEntryProbe bad
+sed 's/24 stale ticks/23 stale ticks/' constructor >bad
+reject probe echo-worker-clock HostCellEntryProbe bad
+sed 's/32 routes/31 routes/' constructor >bad
+reject probe echo-worker-clock HostCellEntryProbe bad
+sed 's/32 budget pairs/31 budget pairs/' constructor >bad
+reject probe echo-worker-clock HostCellEntryProbe bad
+sed 's/beyond 32/beyond 31/' constructor >bad
+reject probe echo-worker-clock HostCellEntryProbe bad
+for entry in 0 1 2 3; do
+    echo "Echo entry $entry switched after 32 transitions at tick 28."
+done >joined
+printf '%s\n' 'Echo schedules: 2 allocation denials, both fork replies and 21 worker schedules.' \
+    'Echo schedules checked parser ticks 50, 63 and 64, two parser edits and 21 absent tasks.' >race
+"$bin" probe echo-worker-clock HostCellJoinedProbe joined >result
+test "$(cat result)" = ok
+"$bin" probe echo-worker-clock HostCellRaceProbe race >result
+test "$(cat result)" = ok
+sed '4s/tick 28/tick 29/' joined >bad
+reject probe echo-worker-clock HostCellJoinedProbe bad
+sed 's/21 absent/20 absent/' race >bad
+reject probe echo-worker-clock HostCellRaceProbe bad
+reject probe echo-dispatch HostCellJoinedProbe joined
 reject extend echo-composition "$here/echo-parents.txt" "$here/../../lean/audit/S1"
 # Keep the direct imports supplied by the base proof opaque. Check the
 # real Lean files beyond them in stack order, with the last four roots

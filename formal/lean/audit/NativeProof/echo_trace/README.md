@@ -53,7 +53,7 @@ assume the release has already passed independent verification.
 
 The [instruction check](../echo_audit/src/shape.mkt) matches the send loop
 and its progress record. A separate interpreter executes 1,021 scripted
-schedules and six handler cases, including partial sends, a stalled write,
+schedules and six handler cases, including short sends, a stalled write,
 errors and a full 4,096-byte buffer. It checks that substituting a zero for
 the host call still updates the public counters but omits the actual send.
 With `--lean`, Lean checks all 29 schedules up to three bytes. Omit that flag

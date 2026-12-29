@@ -11,9 +11,13 @@ esac
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/release-controls.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
-cp -R "$here/Kamotsu.toml" "$here/src" "$tmp/"
-"${KAMOTSU:-kamotsu}" --package "$tmp" build >&2
-check=$tmp/target/debug/controls
+if [ -n "${MAKOTO_CONTROLS:-}" ]; then
+    check=$(CDPATH='' cd "$(dirname "$MAKOTO_CONTROLS")" && pwd)/$(basename "$MAKOTO_CONTROLS")
+else
+    cp -R "$here/Kamotsu.toml" "$here/src" "$tmp/"
+    "${KAMOTSU:-kamotsu}" --package "$tmp" build >&2
+    check=$tmp/target/debug/controls
+fi
 reject() {
     if "$check" "$@" > "$tmp/partial" 2> "$tmp/error" || [ -s "$tmp/partial" ]; then
         echo 'accepted invalid mutation evidence' >&2
@@ -40,6 +44,57 @@ digest() { shasum -a 256 "$1" | cut -d ' ' -f1; }
     echo '{"group":"scalar","index":0,"text":[0,4096,8],"entries":{"payload::write_word":[1,4096,8]}}' > meta
     reject edit "$cases" meta ambiguous
     grep -q 'ambiguous write_word mutation site' error
+    # Keep function extents separate from section ranges and file offsets.
+    echo '{"text":0,"sections":[[0,0,4096,64,128,1]]}' > index
+    echo '[[0,4128,160,32]]' > ranges
+    echo '{"fns":[{"name":{"module":"payload","name":"finish_field"}}]}' > core
+    echo '{"imports":[[200,"_memmove"],[400,"_memmove"]]}' > links
+    "$check" context index ranges core memory links > linked
+    jq -e '.imports._memmove==200 and (.bindings|length)==2' linked >/dev/null
+    jq '.imports|=reverse' links > stale
+    reject context index ranges core memory stale
+    jq '.+{index:0}' linked > request
+    "$check" observe "$cases" request original > packet
+    head -n 1 packet | jq -e '.tool=="field" and .args.base==4128 and (.args.imports|length)==2' >/dev/null
+    dd if=original of=slice bs=1 skip=160 count=32 2>/dev/null
+    tail -c 32 packet | cmp - slice
+    for edit in '.entries["payload::finish_field"][2]=36' '.text[0]=395' '.index=8'; do
+        jq "$edit" request > stale
+        reject observe "$cases" stale original
+    done
+
+    # A bound or a side chosen by the interpreter would invalidate the progress control.
+    echo '{"index":0,"group":"progress","sides":[{"id":1},{"id":2}]}' > pair
+    "$check" pair "$cases" pair > plans.json
+    jq -e '.original.id==1 and .original.witness[1] and ."too-small".id==1 and
+           ."too-small".bound==1 and ."self-branch".id==2 and (."self-branch".witness[1]|not)' plans.json >/dev/null
+    jq '.sides[0].bound=5' pair > stale
+    reject pair "$cases" stale
+    for edit in '.progress[0].tests[1][2]=2' '.progress[0].tests[2][1]=false' '.progress[0].tests[2][3]=true'; do
+        jq "$edit" "$cases" > other
+        reject pair other pair
+    done
+    jq '.group="frame"' pair > frame
+    "$check" pair "$cases" frame > plans.json
+    jq -e '.original.name=="original_payload_start" and .changed.name=="changed_payload_start"' plans.json >/dev/null
+    jq '.sides[0].name="other"' frame > stale
+    reject pair "$cases" stale
+    jq -n '{binders:"",claim:"true",vars:[],memory:true,extra:[],lines:[]} as $side |
+        {index:0,group:"scalar",sides:[$side,$side]}' > sample
+    "$check" scalar "$cases" sample > source
+    for edit in '.sides[0].memory=false' '.sides[1].extra=["other"]' '.sides+=.sides'; do
+        jq "$edit" sample > stale
+        reject scalar "$cases" stale
+    done
+    jq '.frame|to_entries|map({index:.key,pc:(4*.key),before:.value.before,after:.value.after})' "$cases" > sites
+    "$check" receipt "$cases" sites original core source > report
+    sed '1d' report | jq -e --arg image "$(digest original)" --arg core "$(digest core)" --arg source "$(digest source)" \
+        '.image_sha256==$image and .core_sha256==$core and .proof_sha256==$source and
+         .controls.payload_start.arguments==[0,1] and .controls.extend_crc.pc==4' >/dev/null
+    for edit in 'reverse' '.[0].after=1' '.[1].pc=3' '.[1:]'; do
+        jq "$edit" sites > stale
+        reject receipt "$cases" stale original core source
+    done
     for group in forward checksum memory container; do
         jq --arg g "$group" '{group:$g,results:(.[$g]|to_entries|map({index:.key,pc:100,before:2,after:3,error:.value.reason}))}' "$cases" > facts
         "$check" judge "$cases" facts > accepted
@@ -53,6 +108,7 @@ digest() { shasum -a 256 "$1" | cut -d ' ' -f1; }
         fi
     done
 )
+echo 'Checked observer ranges, progress bounds, memory assumptions and frame receipts.'
 echo 'Checked ARM64 branch retargeting, stale and ambiguous sites, and four rejection inventories.'
 [ "$#" = 2 ] || exit 0
 [ "$(digest "$image")" = 7d46fe7a4e7144d98399eb103f6a0c0c2c9e2b92cea69ee861d52e2e8c00848d ]
@@ -76,5 +132,5 @@ stale() {
     grep -Fq "$expected" "$tmp/why"
 }
 stale 'negative control changed at 0x8b40' memory "$image" "$core"
-stale 'unexpected instruction at +0x4' container "$image" "$core"
+stale 'invalid linked prefix check' container "$image" "$core"
 stale 'ambiguous read_signed mutation site' scalar --image "$image" --core "$core"

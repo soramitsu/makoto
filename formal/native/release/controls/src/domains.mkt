@@ -1,0 +1,151 @@
+use std::bytes::equal;
+use std::json::field;
+use std::json::item;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_members::object;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::decimal_words_le;
+use std::decimal::digits;
+use std::template::render_two;
+use std::template::render_three;
+
+pub fn symbols(linkage: &[u8]) -> Option<Vec<u8>> {
+    let bindings = array_offsets(&linkage,field(&linkage,0,b"imports"))?;
+    let mut out: Vec<u8> = vec_new();
+    let mut last = 0u64;
+    for i in 0usize..bindings.len() {
+        if i >= bindings.len() { return None; }
+        let row = bindings[i];
+        if std::json::count(&linkage,row)? != 2 { return None; }
+        let address = unsigned(&linkage,item(&linkage,row,0))?;
+        if address%4 != 0 || (i > 0 && address <= last) { return None; }
+        last = address;
+        let name = string(&linkage,item(&linkage,row,1))?;
+        let known = object(&out)?;
+        if field(&known,0,&name) == known.len() {
+            add_value(&mut out,&name,&linkage,item(&linkage,row,0))?;
+        }
+    }
+    object(&out)
+}
+
+fn entry(d: &[u8], name: &[u8]) -> Option<u64> {
+    let caller = field(&d,field(&d,0,b"entries"),&name);
+    unsigned(&d,item(&d,caller,1))
+}
+
+fn memcpy(d: &[u8], pc: u64, code: &[u8], text: bool) -> Option<u64> uses alloc {
+    let bindings = array_offsets(&d,field(&d,0,b"bindings"))?;
+    let first = unsigned(&d,field(&d,field(&d,0,b"imports"),b"_memcpy"))?;
+    let site = if text { 0x224usize } else { 0x1d0usize };
+    let mut multiple = false;
+    for i in 0usize..bindings.len() {
+        if i >= bindings.len() { return None; }
+        let name = string(&d,item(&d,bindings[i],1))?;
+        if !equal(&name,b"_memcpy") { continue; }
+        let target = unsigned(&d,item(&d,bindings[i],0))?;
+        if first != target { multiple = true; }
+    }
+    if !multiple { return Some(first); }
+    // Several stubs can name the same import. Decode the actual BL to
+    // choose one, then let the independent tail checker test its use.
+    if site > code.len() || code.len()-site < 4 || site > 548 || pc > u64::MAX-548 { return None; }
+    let word = std::little_endian::load32(&code,site);
+    if word>>26 != 37 { return None; }
+    let addr = std::bit_fields::relative(pc+site as u64,(word&0x3ffffff) as u64,26,2)?;
+    for i in 0usize..bindings.len() {
+        if i >= bindings.len() { return None; }
+        let name = string(&d,item(&d,bindings[i],1))?;
+        if equal(&name,b"_memcpy") && unsigned(&d,item(&d,bindings[i],0))? == addr { return Some(addr); }
+    }
+    None
+}
+
+fn words(code: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut stream = writer();
+    decimal_words_le(&mut stream,&code,false);
+    finish(stream)
+}
+
+fn route(tool: &[u8], args: &[u8]) -> Option<Vec<u8>> uses alloc
+    ensures match result { Some(v) => v.len() >= 2, None => true, }
+{
+    let mut out: Vec<u8> = vec_new();
+    add(&mut out,b"tool",&tool,true)?;
+    add(&mut out,b"args",&args,false)?;
+    object(&out)
+}
+
+fn tail(d: &[u8], pc: u64, code: &[u8], text: bool) -> Option<Vec<u8>> uses alloc
+    ensures match result { Some(v) => v.len() >= 2, None => true, }
+{
+    let base = digits(pc)?;
+    let data = words(&code)?;
+    let target = digits(memcpy(&d,pc,&code,text)?)?;
+    let packet = render_three(b"{\"pc\":@0@,\"code\":@1@,\"memcpy\":@2@}",&base,&data,&target)?;
+    if text { return route(b"tail-text",&packet); }
+    route(b"tail-span",&packet)
+}
+
+fn containers(d: &[u8], name: &[u8], pc: u64, code: &[u8]) -> Option<Vec<u8>> uses alloc
+    ensures match result { Some(v) => v.len() >= 2, None => true, }
+{
+    if equal(&name,b"payload::put_prefix") {
+        let values = words(&code)?;
+        return route(b"put-prefix",&values);
+    }
+    if equal(&name,b"payload::get_prefix") { return route(b"get-prefix",b"null"); }
+    if equal(&name,b"payload::read_array") { return route(b"read-array",b"null"); }
+    if equal(&name,b"payload::write_array") { return route(b"write-array",b"null"); }
+    if equal(&name,b"text::write") { return tail(&d,pc,&code,true); }
+    let next = equal(&name,b"collections::next_entry");
+    if !next && !equal(&name,b"payload::get_tagged") { return None; }
+    let base = digits(pc)?;
+    let prefix = digits(entry(&d,b"payload::get_prefix")?)?;
+    let utf = digits(entry(&d,b"simdutf8::valid_utf8")?)?;
+    let args = if next { render_three(b"[2,@0@,@1@,@2@]",&base,&prefix,&utf)? }
+               else { render_three(b"[8,@0@,@1@,@2@]",&base,&prefix,&utf)? };
+    route(b"reader",&args)
+}
+
+fn memory(d: &[u8], name: &[u8], pc: u64, code: &[u8]) -> Option<Vec<u8>> uses alloc
+    ensures match result { Some(v) => v.len() >= 2, None => true, }
+{
+    if equal(&name,b"payload::put_span") { return tail(&d,pc,&code,false); }
+    if equal(&name,b"text::write") { return route(b"bulk",b"[true,true,548]"); }
+    if equal(&name,b"sha2::clear_tail") { return route(b"clear",b"[64,32]"); }
+    let base = digits(pc)?;
+    if equal(&name,b"sha512::finalize") {
+        let target = digits(entry(&d,b"sha512::compress")?)?;
+        if pc > u64::MAX-216 { return None; }
+        let site = digits(pc+216)?;
+        let args = render_three(b"{\"start\":@0@,\"compress\":@1@,\"width\":128,\"site\":null,\"padding\":@2@}",&base,&target,&site)?;
+        return route(b"finalize",&args);
+    }
+    let bindings = std::json_value::encoded(&d,field(&d,0,b"bindings"))?;
+    if equal(&name,b"payload::finish_field") {
+        let args = render_two(b"{\"base\":@0@,\"imports\":@1@}",&base,&bindings)?;
+        return route(b"field",&args);
+    }
+    if equal(&name,b"payload::copy_bytes") {
+        let args = render_two(b"{\"pc\":@0@,\"imports\":@1@,\"payload\":true}",&base,&bindings)?;
+        return route(b"copy",&args);
+    }
+    None
+}
+
+pub fn plan(context: &[u8], name: &[u8], pc: u64, code: &[u8]) -> Option<Vec<u8>> {
+    if code.len() == 0 || code.len()%4 != 0 || pc%4 != 0 { return None; }
+    let group = string(&context,field(&context,0,b"group"))?;
+    if equal(&group,b"progress") && equal(&name,b"payload::write_word") {
+        return route(b"scalar",b"null");
+    }
+    if equal(&group,b"container") { return containers(&context,&name,pc,&code); }
+    if equal(&group,b"memory") { return memory(&context,&name,pc,&code); }
+    None
+}

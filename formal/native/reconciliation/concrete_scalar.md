@@ -12,8 +12,17 @@ the previous target list, so it excludes families qualified separately.
 ## Reproduce
 
 Use Kamotsu built from this checkout. The [Makoto renderer](scalar_rows/README.md)
-translates the jointly checked programs into Lean. Exercise it without an
-archive using `sh formal/native/reconciliation/scalar_rows/test.sh`.
+translates the jointly checked programs into Lean. The
+[trial reader](scalar_samples/README.md) generates each request and the C
+observer, then compares post-states. The [independent Makoto
+interpreter](scalar_eval/README.md) executes the projected programs on
+the same requests. Run these fixtures without an archive.
+
+```sh
+sh formal/native/reconciliation/scalar_rows/test.sh
+sh formal/native/reconciliation/scalar_samples/test.sh
+sh formal/native/reconciliation/scalar_eval/test.sh
+```
 
 From the repository root with the packets unpacked, run
 
@@ -30,7 +39,7 @@ python3.12 -OBS "$d/concrete_scalar.py" --packet "$packet" --arm "$arm" \
 ```
 
 Offline replay regenerates the two normalized projections from pinned
-Sail and generated C, the helper tables, all test inputs, the Python
+Sail and generated C, the helper tables, all test inputs, the Makoto
 reference outputs, the C driver and Lean sources. It compares the saved
 outputs and every archived file and checks the saved Lean dependency
 reports against the pinned report. It uses the archived logs for native
@@ -95,13 +104,13 @@ changed post-state fields.
 
 ## Executable comparison and limits
 
-The [driver](concrete_scalar_trials.py) links the unchanged policy object
+The [observer](scalar_samples/driver.c.in) links the unchanged policy object
 and repaired runtime. It directly invokes each target 192 times. The
 24,384 cases cover boundary values, register aliasing, randomly
 distributed words from fixed seeds and all initial NZCV combinations.
-The [Python interpreter](concrete_scalar_eval.py) and
-[both executable Lean models](ConcreteScalarRunner.lean) agree with
-every native post-state. Observations include all 31 64-bit register
+The audit requires the [Makoto interpreter](scalar_eval/src/main.mkt)
+and [both executable Lean models](ConcreteScalarRunner.lean) to agree
+with every native post-state. Observations include all 31 64-bit register
 values, PC, SP_EL0 and N, Z, C, V, Q and GE. The C driver rejects
 changes to other PSTATE fields, pending exceptions, taken branches and
 a change to the disabled sampling state.

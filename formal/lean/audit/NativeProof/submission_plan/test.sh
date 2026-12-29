@@ -48,4 +48,4 @@ printf 'L 1 1 -' > altered
 reject plan A P R altered L
 printf '! 1 1 -\n' > altered
 reject plan A P R altered L
-echo 'Matched write plans and partial lines. Rejected primitive and boundary edits, invalid records and malformed input.'
+echo 'Matched write plans and incomplete lines. Rejected primitive and boundary edits, invalid records and malformed input.'

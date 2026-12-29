@@ -1,3 +1,5 @@
+mod epoch;
+mod frames;
 use std::byte_fields::column;
 use std::byte_writer::finish;
 use std::byte_writer::take;
@@ -295,8 +297,48 @@ fn source_controls(records: &[u8]) -> Option<Vec<u8>> uses alloc,io {
     if p != records.len() { return fail(b"extra source control"); }
     copy(b"Checked vector and header instrumentation and five rejected inputs.\n")
 }
+fn observation(dir: &[u8], name: &[u8], limit: usize, reason: &[u8]) -> Option<Vec<u8>> uses fs,io,alloc {
+    let path = match std::path::join(&dir,&name) { Ok(p) => p, Err(_) => { return fail(&reason); }, };
+    match std::file_snapshot::read(&path,limit) { Ok(bytes) => Some(bytes), Err(_) => fail(&reason), }
+}
+
+fn checked(data: &[u8], raw: &[u8], samples: u64) -> Option<Vec<u8>> uses alloc,io {
+    let words = [samples,20069980,2,2052393225,35803,2052316797,76443,
+                 76428,6014708509,83309045052,51333,1,1];
+    let mut request: Vec<u8> = vec_new();
+    let ready = append_words64(&mut request,&words);
+    if !ready { return None; }
+    let _high = counters(&raw,&request)?;
+    frames::decode(&data,&raw)
+}
+
 fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
     let mode = path_argument(1)?;
+    if equal(&mode,b"epoch") || equal(&mode,b"mutations") {
+        let dir = path_argument(2)?;
+        let data = observation(&dir,b"heap.bin",4718640,b"bad heap snapshots")?;
+        let counts = observation(&dir,b"heap-counts.bin",96,b"bad counters")?;
+        let report = checked(&data,&counts,2)?;
+        let opening = observation(&dir,b"opening.bin",67108864,b"bad opening")?;
+        let packet = observation(&dir,b"instructions.bin",37,b"bad first instruction")?;
+        let raw = observation(&dir,b"epoch.bin",4864,b"bad epoch")?;
+        let payload = epoch::inspect(&report,&data,&counts,&opening,&packet,&raw,equal(&mode,b"mutations"))?;
+        let text = std::json_text::indented(&payload,2)?;
+        return std::bytes::concat(&text,b"\n");
+    }
+    if equal(&mode,b"timeline") {
+        let raw = read_argument(2,4864)?;
+        let packet = read_argument(3,37)?;
+        let expected = read_argument(4,37)?;
+        return epoch::timeline(&raw,&packet,&expected,false,true);
+    }
+    if equal(&mode,b"decode") {
+        let data = read_argument(2,4718641)?;
+        let raw = read_argument(3,128)?;
+        let sample = read_argument(4,8)?;
+        if sample.len() != 8 { return fail(b"bad heap sample request or counters"); }
+        return checked(&data,&raw,load64(&sample,0));
+    }
     if equal(&mode,b"counts") {
         let counts = read_argument(2,128)?;
         let request = read_argument(3,104)?;

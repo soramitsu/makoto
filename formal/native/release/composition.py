@@ -11,9 +11,9 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
-from core_binding import encoded, run_checker, literal_replay, checksum_domains, forward_domains, release_lean
+from core_binding import encoded, execution_bounds, run_checker, literal_replay, checksum_domains, forward_domains, release_lean
 from macho import PIN, linkage, signed, words
-from release.acyclic_progress import compile_module, execution_bounds
+from release.acyclic_progress import compile_module
 from macho import Image, require
 from norito import PACKAGE, ROOT, bind_source, command, parse_source_verification, sha, snapshot_source, write_json
 from native_suite import proof_sources, return_stage

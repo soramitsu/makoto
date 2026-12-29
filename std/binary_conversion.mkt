@@ -113,3 +113,32 @@ pub fn to_integer(bits: u64, width: u32, target: u32, unsigned: bool, mode: u8) 
     let value = if negative { (0u64 -% magnitude.bits) & mask(target) } else { magnitude.bits };
     Some(conversion(value,false,false,magnitude.inexact))
 }
+
+// Keep the status of a saturating conversion, but recover the low
+// bits of an out-of-range finite value before clipping.
+pub fn to_integer_wrapping(bits: u64, width: u32, target: u32, unsigned: bool, mode: u8)
+    -> Option<Conversion> {
+    let rounded = to_integer(bits,width,target,unsigned,mode)?;
+    if !rounded.invalid { return Some(rounded); }
+    let fmt = layout(width)?;
+    if width == 0 || width > 64 || fmt.fraction >= 63 { return None; }
+    let special = (2u32 *% fmt.bias) +% 1;
+    let exponent = ((bits >> fmt.fraction) as% u32) & special;
+    if exponent == special { return Some(conversion(0,true,false,false)); }
+    let negative = ((bits >> (width-1)) & 1) != 0;
+    let fraction = bits & mask(fmt.fraction);
+    let unit = 1u64 <<% fmt.fraction;
+    let mantissa = if exponent == 0 { fraction } else { fraction | unit };
+    let scale = if exponent == 0 { 1u32 } else { exponent };
+    let offset = fmt.bias +% fmt.fraction;
+    let magnitude = if scale > offset {
+        let shift = scale-offset;
+        // A shift past the result width discards the entire mantissa.
+        if shift >= target { 0u64 } else { mantissa <<% shift }
+    } else {
+        let n = round_right(mantissa,offset-scale,negative,mode);
+        n.bits
+    };
+    let value = if negative { 0u64 -% magnitude } else { magnitude };
+    Some(conversion(value & mask(target),true,false,false))
+}

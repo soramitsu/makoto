@@ -42,7 +42,7 @@ for profile in short full; do
     "$bin" wire "$profile.wire" "$profile.counts" >proposals
     cmp "$fixtures/$profile.edits" proposals
     : >refusals
-    while read -r edit; do printf '\1' >>refusals; done <proposals
+    while read -r _; do printf '\1' >>refusals; done <proposals
     "$bin" verify "$profile.wire" "$profile.counts" refusals >report
     cmp "$fixtures/$profile.report" report
     : >empty
@@ -76,3 +76,31 @@ change live $((40+80)) '\0001'
 reject 'missing live transition' live changed
 change live $((136*2+8)) '\0000'
 reject 'failed negative control' live changed
+
+# The first-instruction fixture preserves the captured layout and serials
+# at deterministic addresses. Test it without changing either layout pin.
+dd if=short.request of=sample bs=8 count=1 2>/dev/null
+"$bin" decode first.wire first.counts sample >report
+cmp "$fixtures/first.report" report
+reject 'short frame prefix' decode empty first.counts sample
+reject 'different linked register placement' decode short.wire short.counts sample
+change first.wire 16 '\0001'
+reject 'different static register bank' decode changed first.counts sample
+change first.wire $((16+1391*72+48)) '\0000'
+reject 'invalid extent or alignment' decode changed first.counts sample
+change first.wire $((16+1887*72+16+56)) '\0001'
+reject 'different allocation and access extents' decode changed first.counts sample
+"$bin" timeline first.epoch first.packet first.packet >reply
+grep -q '"rejected":645$' reply
+change first.epoch 0 '\0001'
+reject 'different epoch timeline' timeline changed first.packet first.packet
+change first.packet 0 '\0000'
+reject 'wrong instruction or architectural effect' timeline first.epoch changed first.packet
+ln -s first.wire heap.bin
+reject 'bad heap snapshots' epoch .
+rm heap.bin
+if [ -n "${MAKOTO_TEST_EPOCH_RUN:-}" ]; then
+    "$bin" mutations "$MAKOTO_TEST_EPOCH_RUN" >epoch.json
+    grep -q '"rejected": 645' epoch.json
+fi
+echo 'Checked both storage forests, allocation epochs and first instruction controls.'

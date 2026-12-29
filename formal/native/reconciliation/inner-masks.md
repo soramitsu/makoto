@@ -40,7 +40,7 @@ and three bitfield decoders consume both outputs. These represent
 
 ## Replayed evidence and scope
 
-[The existing paired interpreter](execution_replies_masks.py)
+[The paired Makoto interpreter](reply_tables/README.md)
 executes the pinned Sail and generated C helper bodies. It varies the
 one-bit selector, both six-bit fields, immediate mode and width.
 Symbolic unused high rotation bits cover the repeated cases. The two

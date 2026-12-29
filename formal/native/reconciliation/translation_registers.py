@@ -25,9 +25,9 @@ try:
 finally:
     sys.path.pop(0)
 
-MODE_TEMPLATES = census.pin.read(READERS/"modes.json", 1 << 20,
+MODE_TEMPLATES = census.read(READERS/"modes.json", 1 << 20,
     "aafbca4ffdd526a232f09b7a9678103460eee8e1aa16831bed6648c3181930b8")
-LIBRARY = census.pin.read(READERS/"library.json", 1 << 20,
+LIBRARY = census.read(READERS/"library.json", 1 << 20,
     "0dbeeb86705461f8609184cc039eb897d3c992b13619cfa15570968aa292b209")
 MODE_SAIL = tuple(json.loads(MODE_TEMPLATES)["sail"])
 MODE_C = tuple(json.loads(MODE_TEMPLATES)["generated"])
@@ -42,7 +42,7 @@ def mode_paths(code, generated):
 
 
 def runtime(library):
-    files = [census.pin.read(library/name, 1 << 20, RUNTIME_INPUTS[name])
+    files = [census.read(library/name, 1 << 20, RUNTIME_INPUTS[name])
              for name in ("sail.c", "sail_failure.c", "sail.h")]
     return json.loads(run_checker("reconciliation/register_paths", ["project"], [LIBRARY, *files]))
 

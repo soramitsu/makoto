@@ -333,10 +333,66 @@ def frame_observation(image, core, mode, site=None):
         output = subprocess.check_output(cmd, env=env).decode()
         if mode == "open-calls":
             return output
-        if mode in ("crc-reader", "crc-writer", "open-result"):
+        if mode in ("crc-reader", "crc-writer", "open-result", "header-observed"):
             record, source = output.split("\n", 1)
             return source, json.loads(record)
         return json.loads(output)
+
+
+def header_inputs(imagefile, corefile, artifact, ofuda, definitions):
+    """Expose the checked entries and binding to the independent writer observers."""
+    from macho import Image
+
+    image = Image(imagefile)
+    model = corefile.read_bytes()
+    source = artifact.read_bytes()
+    core = json.loads(source)
+    linked = frame_inputs(image, core, "inspect_header_bounded")
+    binding = run_checker("release/header_receipts", ["identity"],
+                          [image.data, model, source, ofuda.read_bytes(), definitions.read_bytes(), linked[0]])
+    run_checker("frame_trace", ["inspect_header_bounded"], linked, trailing=["bounded"])
+    mapped = image.core_entries(core)
+    entries = {name.split("::")[1]: (i, *mapped[i]) for name, i in json.loads(linked[0])["ids"].items()}
+    return image, core, entries, json.loads(binding)
+
+
+def header_source(image, core, artifact, ofuda, definitions, stage, replay):
+    env = _tools("image", "core_tables", "frame_trace", "frame_obligations", "release/revision",
+                 "release/header_receipts", "release/signed", "release/term_projection", "release/frame_paths",
+                 "release/progress_audit", "release/progress_goals")
+    cmd = ["sh", HERE / "release/header_contract.sh", "--stage",
+           image, core, artifact, ofuda, definitions, replay, stage]
+    subprocess.run(cmd, env=env, check=True)
+    return json.loads((stage / "header-source.json").read_bytes())
+
+
+def execution_bounds(image, core, out, replay=None, *, mode="bounds", control=None):
+    packages = ["release/progress_audit", "release/bulk_paths" if mode == "bulk" else "release/progress_goals"]
+    if mode == "empty":
+        packages.append("text_object")
+    args = ["--replay", replay] if replay is not None else []
+    if control is not None:
+        args.extend(["--control", control])
+    with tempfile.TemporaryDirectory(prefix="progress-") as tmp:
+        binary, program = _frame_files(tmp, image, core)
+        _linked_job("control_bounds.sh", binary, program, out, packages, "--mode", mode, *args)
+    reports = {"bounds": "bounds.json", "widths": "progress.json", "prefix": "prefix-control.json"}
+    report = reports.get(mode, mode + "-progress.json")
+    return json.loads((Path(out) / report).read_bytes())
+
+
+def linked_range(image, core, out):
+    with tempfile.TemporaryDirectory(prefix='crc-range-') as tmp:
+        binary, program = _frame_files(tmp, image, core)
+        _linked_job("streaming_range_contract.sh", binary, program, out,
+                    ["release/frame_checks", "release/streaming_crc"], "--range-only")
+    return json.loads((Path(out) / "streaming-range.json").read_bytes())
+
+
+def range_source(imagefile, corefile, defsfile, native, out):
+    _linked_job("streaming_range_contract.sh", imagefile, corefile, out,
+                ["release/frame_checks", "release/streaming_crc"], "--native", native, "--defs", defsfile)
+    return json.loads((Path(out) / "source-bridge.json").read_bytes())
 
 
 def header_replay(mode, image, core, out, *dependencies):

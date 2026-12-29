@@ -50,10 +50,208 @@ It does not verify the compact recursive implementation on trees.
   outcome conversions builds its source module and then fails in
   the downstream `RuntimeRefinement` proof.
 
-The theorem still assumes `RuntimeRefinement.Refines` about actual
-Rust calls. Source matching, the fragment argument above and
-mutation checks provide evidence about that boundary. They cannot
-establish the assumption or a general interpreter simulation.
+## From the frame stack to the arithmetic checker
+
+The [projected driver](FrameDriver.lean) represents a block by its
+unconsumed suffix. A loop moves through the top, head and body phases.
+Each statement and each pre-head costs one tick. Taking a branch,
+popping a finished block and testing the loop condition cost none.
+The driver checks the next call against the number of live frames.
+
+[Argument transfer](FrameTransfer.lean) processes arguments in source
+order. A mutable root leaves an empty slot in the suspended caller.
+The proof shows that every successful binding agrees with reading
+the arguments from the original caller. Returning a mutable parameter
+empties its slot in the retiring callee. The resulting caller agrees
+with the evaluator's writeback followed by its result store.
+
+[The simulation](FrameSimulation.lean) reconstructs a successful call
+of `RuntimeMachine.invoke` from any finite Boolean return of this driver.
+The verdict and exact tick count agree. An evaluator height of twice
+the tick budget plus one always suffices, including nested calls and
+returns inside a loop head or body. The proof places no separate bound
+on the number of zero-cost transitions.
+
+[The host connection](FrameRefinement.lean) proves `Refines` for a
+source with these local properties. An accepting call has a finite
+history. Its initial state projects to the prepared entry frame.
+Each source step preserves the projection, advances the driver once
+or combines returning from a call with restoring its caller. The
+accepting state projects to a Boolean return with no callers left.
+[Matrix admission](FrameAdmission.lean) derives the argument bounds
+and type checks for every matrix emitted by the host with the reviewed
+signature and erased entry, even when every weight is zero.
+
+### Indexed blocks and pending calls
+
+The [executable model](FrameCursor.lean) keeps the complete statement
+slice and its program counter. A callee carries its parameter count,
+the result destination and a list of pairs of parameter ordinals and
+mutable roots. On return it discards non-parameter locals, writes back
+the recorded roots and stores the result last.
+
+[Argument binding](FramePending.lean) proves that this sparse list
+restores the same caller as walking the original arguments. The
+[step proof](FrameStep.lean) projects each block to its remaining
+suffix and relates the callee's pending record to its suspended
+caller. It handles both popping a callee and restoring the caller in
+one driver iteration. The proof covers all seven statement forms and
+all three loop phases.
+
+The [iteration bound](FrameCharge.lean) assigns one unit to each block
+and to a loop in its body phase, three to a loop at its condition, and
+zero to a pre-head. A charged transition adds at most four units.
+Every free transition consumes at least one. The initial block costs
+one, so five times the tick limit plus one bounds driver iterations.
+[Execution](FrameExecution.lean) at this bound recovers every successful
+return. Further iterations preserve both success and failure.
+
+### Executable slot storage
+
+The [slot model](FrameSlot.lean) distinguishes owned, shared and
+borrowed values, plus uninitialized and two kinds of ghost slots.
+[Copies and writes](FrameSlotOps.lean) retain the distinction between
+a promoted array snapshot, a detached shared array and a materialized
+borrowed value. [Calls](FrameSlotCalls.lean) carry the storage tag
+through argument binding, truncation and sparse writeback.
+
+The [driver](FrameSlotDriver.lean) keeps these tags in every frame.
+Projecting away the tags after [each successful iteration](FrameSlotStep.lean)
+agrees with stepping the indexed model on the original values.
+[Storage.agrees](FrameSlotHistory.lean) derives `Cursor.agrees` from
+finite accepting histories of these local operations. A host step that
+leaves all represented state unchanged requires no driver iteration.
+The proof uses the reviewed entry signature and erased equations when
+passing this result to the host soundness theorem.
+
+### Source values and the pinned kernel
+
+The [source-value driver](FrameRawDriver.lean) evaluates expressions
+using ordinary [source operations](../NativeProof/RuntimeRaw.lean).
+Whole-slot copies still use the storage model. A length read must fit
+the 64-bit host `usize`. [Projection](FrameRawValue.lean) proves that
+each operation has exactly the outcome of the proof-carrying evaluator
+on a well-typed frame, including rejected operations.
+
+[Result typing](FrameRawTypes.lean) covers every expression. Checked
+[argument setup and writeback](FrameRawArguments.lean) preserve the
+types of both the callee and the suspended caller. The
+[stack invariant](FrameRawStack.lean) uses the signature of each pending
+call and the unexecuted suffix of each block. [Preservation](FrameRawStep.lean)
+covers all statements and loop phases. Consequently, the entry type
+checks and the generated matrix arguments suffice for the entire run.
+There is no separate typing assumption at each arithmetic operation.
+
+[Acceptance equivalence](FrameRawHistory.lean) works in both directions
+between the storage and source-value drivers. The [clock proof](FrameRawLimit.lean)
+recovers each acceptance at the fixed budget of 50,000,001 iterations.
+The [kernel instance](frame_raw_kernel.lean.inc) uses the typed functions
+extracted by the digest-checking [reader](../NativeProof/kernel_model).
+It checks all four signatures, the erased equations and the entry point.
+The altered tag in the addition helper preserves erasure but fails the
+checked table.
+
+### Recorded matrix calls
+
+The [observations](FrameRawObserved.lean) give the request, returned
+Boolean and statement count of each of twelve calls. They define a
+finite call relation without consulting either evaluator. The
+[pinned replay](frame_raw_records.lean.inc) proves every result by
+evaluating the ordinary source-value driver in Lean and checking the
+proof in the kernel. A separate Rust comparison requires identical
+outputs from the same inputs. The proof of `Observed.covered` therefore
+needs no supplied history for this finite relation.
+
+The one-column request with cells `[1,1,0]` and weight 1 returns true
+after 95 statements. It also represents the row `[-1]` with any number
+of zero-weight rows before and after it, up to 65,536 rows in total.
+The two-column request for rows `[-1,1]` and `[0,-1]` with both weights
+equal to one returns true after 247 statements. The pinned soundness
+theorem excludes their simultaneous satisfaction for every integer
+input. A changed count or verdict on the first call fails at every
+iteration allowance. The relation also excludes an unrecorded call
+and the reversed verdict for row `[1]`.
+
+The [scalar batch](frame_raw_scalar.lean.inc) instantiates
+`ScalarHost.Source` with these observations. Both matrices replay under
+one common fuel bound, including the zero-weight extensions. This
+discharges the interpreter premise for these calls only. Establishing
+which calls every Rust verifier release makes remains separate.
+
+The open obligation is `Raw.covered` for Rust. Every real accepting
+invocation on host-generated inputs must yield an accepting history of
+the source-value driver. This requires a semantics of Rust control flow,
+primitive execution and memory effects, including the contents of
+shared and borrowed slots. The type preservation theorem starts from
+the extracted Core program.
+
+### Controls and replay
+
+[The controls](FrameControls.lean) follow a helper that clears its
+caller's loop flag and returns either Boolean. Both histories take nine
+ticks. Lean excludes two wrong tick counts, both reversed verdicts and
+the next operation at each resource limit. Six checks exercise the
+transferred root, missing values and writeback.
+
+The [executable controls](FrameCursorControls.lean) compute both
+verdicts at 15 iterations and at the uniform bound. At 14 iterations
+both runs are incomplete. The controls also check the tick limit,
+a counter past the end, an empty continuation stack, two mutable
+parameters among four arguments, and a result overwriting a restored
+root. Reusing a consumed slot or referring to a truncated slot fails.
+
+The [slot controls](FrameSlotControls.lean) compute both returns with
+storage tags. The [Rust comparison](frame_slots.sh) extracts the
+interpreter's `Slot` methods and `operand_slot` from the same snapshot
+as the source readers. A [small harness](frame_slots.rs.in) supplies
+value and frame carriers. It compares storage tags and contents for 94
+examples, including empty arrays, the maximum word, past-end writes
+and non-executable slots. Replacing a shared loan's snapshot with a
+plain clone changed 30 rows. The comparison checks the extracted
+methods on these examples only.
+
+Run the [simulation replay](frame_simulation.sh) with the same tools as
+the frame audit. It reruns the five source readers and checks 22
+additional modules on top of the 43 prerequisites. To reuse trusted
+objects from the preceding fresh frame audit, append
+`--checked "$work/replay/project/formal/lean/.lake/build/lib/lean"`.
+The driver compares each reused module's source with the fresh closure.
+
+```sh
+bash formal/lean/audit/S1/frame_simulation.sh --work "$work/simulation" --jobs 2
+```
+
+For the [source-value replay](frame_raw.sh), run the following command
+with the same Kamotsu and an offline Cargo cache. Omit `--checked` to
+rebuild the 65 prerequisite modules. Pass `--runner PATH` to reuse a
+frozen `native_kernel_audit` executable from this source revision.
+
+```sh
+bash formal/lean/audit/S1/frame_raw.sh --work "$work/raw" --jobs 2 \
+  --checked "$work/simulation/lean"
+```
+
+The audit checked 569 theorem declarations in fourteen modules, including
+the pinned instance. The [kernel controls](FrameRawCases.lean) test
+the two nested-call outcomes, short fuel, arithmetic faults, invalid
+array access and a cross-tag comparison. In a separate [executable
+comparison](frame_raw_trials.lean.inc), all twelve Rust verdicts and
+statement counts matched Lean. The cases include a wide product, a
+two-column cancellation, zero weights, a bad sign and a short row.
+This sample checks the implementation on those inputs only.
+
+To include the scalar batch, append `--scalar` and supply checked
+objects for the scalar imports too. For example, after running
+[scalar_host.sh](scalar_host.sh) with `--work "$work/host"`, use
+
+```sh
+bash formal/lean/audit/S1/frame_raw.sh --work "$work/full" --jobs 2 --scalar \
+  --checked "$work/simulation/lean" --checked "$work/host/lean"
+```
+
+The scalar run checked 577 declarations across fifteen modules,
+reusing 145 prerequisites after comparing their sources. Omit both
+`--checked` arguments to rebuild the entire import tree.
 
 ## Reproduction
 

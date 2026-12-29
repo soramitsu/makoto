@@ -1,0 +1,1074 @@
+mod join;
+
+// Read the two terminal switches independently. Check the path to each
+// leaf against the lexical condition reader before comparing both trees.
+use std::bytes::equal;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::bytes::ends_with;
+use std::bytes::occurrences;
+use std::byte_pattern::full_match;
+use std::byte_pattern::all;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::byte_writer::put_json;
+use std::byte_writer::length;
+use std::byte_writer::take;
+use std::json::is_value;
+use std::json_value::same;
+use std::decimal::canonical_u64;
+use std::decimal::parse_u64;
+use std::file_args::read_argument;
+use std::json::count;
+use std::json::item;
+use std::json_string::encode;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::boolean;
+use std::json_value::array_offsets;
+use std::json_text::compact;
+use std::source_text::replace_unique;
+
+fn quote(out: &mut Writer, s: &[u8]) -> Option<()> uses alloc {
+    let text = encode(&s)?;
+    put(&mut out,&text);
+    Some(())
+}
+
+fn comma(out: &mut Writer) -> Option<()> uses alloc {
+    if length(&out)? > 0 { put(&mut out,b","); }
+    Some(())
+}
+
+fn matches(s: &[u8], pattern: &[u8]) -> bool uses alloc {
+    match full_match(&s,&pattern) { Some(_) => true, None => false, }
+}
+
+fn has(s: &[u8], token: &[u8]) -> bool {
+    find(&s,&token,0) < s.len()
+}
+
+fn line(lines: &[Vec<u8>], i: usize, s: &[u8]) -> bool {
+    i < lines.len() && equal(&lines[i],&s)
+}
+
+fn lines(d: &[u8], p: usize) -> Option<Vec<Vec<u8>>> uses alloc {
+    let indices = array_offsets(&d,p)?;
+    let mut result_lines: Vec<Vec<u8>> = vec_new();
+    for n in 0usize..indices.len() {
+        if n >= indices.len() { return None; }
+        let text = string(&d,indices[n])?;
+        let room = vec_try_reserve(&mut result_lines,1);
+        if !room { return None; }
+        vec_push(&mut result_lines,text);
+    }
+    Some(result_lines)
+}
+
+fn located(lines: &[Vec<u8>], key: &[u8]) -> Option<usize> {
+    let mut found = lines.len();
+    for i in 0usize..lines.len() {
+        if i >= lines.len() { return None; }
+        if equal(&lines[i],&key) {
+            if found != lines.len() { return None; }
+            found = i;
+        }
+    }
+    if found == lines.len() { return None; }
+    Some(found)
+}
+
+fn label(lines: &[Vec<u8>], name: &[u8]) -> Option<usize> uses alloc {
+    let marker = concat(&name,b": ;")?;
+    located(&lines,&marker)
+}
+
+fn before(s: &[u8], key: &[u8], end: &[u8]) -> bool {
+    if key.len() > s.len() { return false; }
+    starts_with(&s,&key) && equal(&s[key.len()..s.len()],&end)
+}
+
+fn names(text: &[u8], pattern: &[u8]) -> Option<Vec<Vec<u8>>> uses alloc {
+    let hits = all(&text,&pattern)?;
+    let mut labels: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..hits.len() {
+        if i >= hits.len() { return None; }
+        let a = hits[i].start;
+        let b = hits[i].end;
+        if a >= b || b > text.len() { return None; }
+        let name = copy(&text[a..b])?;
+        let room = vec_try_reserve(&mut labels,1);
+        if !room { return None; }
+        vec_push(&mut labels,name);
+    }
+    Some(labels)
+}
+
+// Two source alternatives have no generated calls. Their empty labels
+// may be removed only when the declaration and definition are the sole uses.
+fn erase(code: &[u8], key: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let words = all(&code,b"@w@")?;
+    let mut count = 0usize;
+    for n in 0usize..words.len() {
+        if n >= words.len() { return None; }
+        let a = words[n].start;
+        let b = words[n].end;
+        if a >= b || b > code.len() { return None; }
+        if equal(&code[a..b],&key) {
+            if count >= 2 { return None; }
+            count += 1;
+        }
+    }
+    if count != 2 { return None; }
+    let decl = concat(&key,b", ")?;
+    let body = concat(&key,b": ;")?;
+    let first = replace_unique(&code,&decl,b"")?;
+    replace_unique(&first,&body,b"")
+}
+
+fn reduce(code: &[u8], parts: &[Vec<u8>]) -> Option<Vec<u8>> uses alloc {
+    let mut at = parts.len();
+    for i in 0usize..parts.len() {
+        if i >= parts.len() { return None; }
+        if starts_with(&parts[i],b"__label__") && occurrences(&parts[i],b"case_") == 7 {
+            if at != parts.len() { return None; }
+            at = i;
+        }
+    }
+    if at >= parts.len() { return None; }
+    let cases = names(&parts[at],b"case_@d@")?;
+    if cases.len() != 7 { return None; }
+    let a = label(&parts,&cases[3])?;
+    if a > usize::MAX-2 || label(&parts,&cases[4])? != a+1 || label(&parts,&cases[5])? != a+2 { return None; }
+    let tmp = erase(&code,&cases[4])?;
+    let reduced = erase(&tmp,&cases[5])?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    quote(&mut out,&reduced)?;
+    put(&mut out,b",[");
+    quote(&mut out,&cases[4])?;
+    put(&mut out,b",");
+    quote(&mut out,&cases[5])?;
+    put(&mut out,b"]]\n");
+    finish(out)
+}
+
+fn selector(key: &[u8]) -> bool {
+    equal(&key,b"esize") || equal(&key,b"fltsize") || equal(&key,b"idxdsize") ||
+    equal(&key,b"VL") || equal(&key,b"SVL")
+}
+
+fn header(s: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let fields = full_match(&s,b"match @w@ {")?;
+    if fields.len() != 1 || !selector(&fields[0]) { return None; }
+    copy(&fields[0])
+}
+
+fn is_length(name: &[u8]) -> bool {
+    equal(&name,b"VL") || equal(&name,b"SVL")
+}
+
+fn fallback(out: &mut Writer, unit: bool) uses alloc {
+    if unit { put(&mut out,b"\"unit\""); }
+    else { put(&mut out,b"\"assert\""); }
+}
+
+struct Observation {
+    tree: Writer,
+    shape: Writer,
+    calls: Writer,
+    effects: Writer,
+    asserted: Writer,
+    guards: Writer,
+    index: usize,
+    gated: bool,
+}
+
+fn empty(gated: bool) -> Observation uses alloc {
+    Observation { tree:writer(), shape:writer(), calls:writer(), effects:writer(),
+                  asserted:writer(), guards:writer(), index:0, gated:gated }
+}
+
+fn open(obs: &mut Observation, key: &[u8], at: usize, unit: bool) -> Option<()> uses alloc {
+    put(&mut obs.tree,b"{\"key\":");
+    quote(&mut obs.tree,&key)?;
+    put(&mut obs.tree,b",\"at\":");
+    number(&mut obs.tree,at as u64);
+    put(&mut obs.tree,b",\"arms\":[");
+    put(&mut obs.shape,b"[");
+    quote(&mut obs.shape,&key)?;
+    put(&mut obs.shape,b",");
+    fallback(&mut obs.shape,unit);
+    put(&mut obs.shape,b",[");
+    Some(())
+}
+
+fn arm(obs: &mut Observation, first: bool, lit: u64) uses alloc {
+    if !first {
+        put(&mut obs.tree,b",");
+        put(&mut obs.shape,b",");
+    }
+    put(&mut obs.tree,b"[");
+    number(&mut obs.tree,lit);
+    put(&mut obs.tree,b",");
+    put(&mut obs.shape,b"[");
+    number(&mut obs.shape,lit);
+    put(&mut obs.shape,b",");
+}
+
+fn condition(out: &mut Writer, key: &[u8], lit: u64, yes: bool) -> Option<()> uses alloc {
+    comma(&mut out)?;
+    put(&mut out,b"[");
+    quote(&mut out,&key)?;
+    put(&mut out,b",");
+    number(&mut out,lit);
+    if yes { put(&mut out,b",true]"); }
+    else { put(&mut out,b",false]"); }
+    Some(())
+}
+
+fn step(base: &[u8], key: &[u8], lit: u64, yes: bool) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,&base);
+    condition(&mut out,&key,lit,yes)?;
+    finish(out)
+}
+
+fn effect(obs: &mut Observation, at: usize, s: &[u8]) -> Option<()> uses alloc {
+    comma(&mut obs.asserted)?;
+    number(&mut obs.asserted,obs.index as u64);
+    comma(&mut obs.effects)?;
+    put(&mut obs.effects,b"[");
+    number(&mut obs.effects,obs.index as u64);
+    put(&mut obs.effects,b",");
+    number(&mut obs.effects,at as u64);
+    if s.len() > 0 {
+        put(&mut obs.effects,b",");
+        quote(&mut obs.effects,&s)?;
+    }
+    put(&mut obs.effects,b"]");
+    Some(())
+}
+
+fn call(obs: &mut Observation, at: usize, route: &[u8]) -> Option<()> uses alloc {
+    number(&mut obs.tree,obs.index as u64);
+    number(&mut obs.shape,obs.index as u64);
+    comma(&mut obs.calls)?;
+    number(&mut obs.calls,at as u64);
+    comma(&mut obs.guards)?;
+    put(&mut obs.guards,b"[");
+    put(&mut obs.guards,&route);
+    put(&mut obs.guards,b"]");
+    if obs.index == usize::MAX { return None; }
+    obs.index += 1;
+    Some(())
+}
+
+fn sail_path(d: &[u8], pos: usize, gated: bool) -> Option<Vec<u8>> uses alloc {
+    let terms = array_offsets(&d,pos)?;
+    if terms.len() == 0 { return None; }
+    let mut out = writer();
+    for i in 0usize..terms.len() {
+        if i >= terms.len() { return None; }
+        let term = terms[i];
+        let value = item(&d,term,0);
+        let yes = boolean(&d,item(&d,term,2))?;
+        if gated && i == 0 {
+            let name = string(&d,value)?;
+            if !yes || !equal(&name,b"ConditionPassed()") { return None; }
+        } else {
+            let key = string(&d,item(&d,value,0))?;
+            let lit = string(&d,item(&d,value,1))?;
+            condition(&mut out,&key,parse_u64(&lit)?,yes)?;
+        }
+    }
+    finish(out)
+}
+
+// The supported profiles have at most two nested selectors.
+fn sail(obs: &mut Observation, d: &[u8], paths: &[usize], src: &[Vec<u8>],
+        at: usize, base: &[u8], depth: usize) -> Option<usize>
+    uses alloc
+    decreases depth
+{
+    if depth == 0 || at >= src.len() { return None; }
+    let key = header(&src[at])?;
+    let unit = is_length(&key);
+    open(&mut obs,&key,at,unit)?;
+    let mut prior = copy(&base)?;
+    let mut i = at+1;
+    while i < src.len()
+        decreases src.len()-i
+    {
+        let value = match full_match(&src[i],b"@d@ => {") {
+            Some(fields) => {
+                if fields.len() != 1 { return None; }
+                canonical_u64(&fields[0])?
+            },
+            None => { break; },
+        };
+        arm(&mut obs,i == at+1,value);
+        let route = step(&prior,&key,value,true)?;
+        prior = step(&prior,&key,value,false)?;
+        let start = i;
+        i += 1;
+        if i >= src.len() { return None; }
+        if matches(&src[i],b"match @w@ {") {
+            i = sail(&mut obs,&d,&paths,&src,i,&route,depth-1)?;
+        } else {
+            while i < src.len()
+                decreases src.len()-i
+            {
+                if !starts_with(&src[i],b"assert(constraint(") { break; }
+                effect(&mut obs,i,&src[i])?;
+                i += 1;
+            }
+            if i >= src.len() || !starts_with(&src[i],b"execute_") ||
+               !ends_with(&src[i],b")") || obs.index >= paths.len() { return None; }
+            let actual = sail_path(&d,paths[obs.index],obs.gated)?;
+            if !equal(&route,&actual) { return None; }
+            call(&mut obs,i,&route)?;
+            i += 1;
+        }
+        if i <= start || i >= src.len() || !equal(&src[i],b"},") { return None; }
+        i += 1;
+        put(&mut obs.tree,b"]");
+        put(&mut obs.shape,b"]");
+    }
+    if i <= at+1 || i >= src.len() { return None; }
+    if i > usize::MAX-3 { return None; }
+    if unit {
+        if !line(&src,i,b"_ => ()") { return None; }
+        i += 1;
+    } else {
+        if !line(&src,i,b"_ => {") || !line(&src,i+1,b"assert(false)") ||
+           !line(&src,i+2,b"}") { return None; }
+        i += 3;
+    }
+    if i >= src.len() || !line(&src,i,b"}") { return None; }
+    put(&mut obs.shape,b"]]");
+    put(&mut obs.tree,b"],\"default\":");
+    fallback(&mut obs.tree,unit);
+    put(&mut obs.tree,b"}");
+    Some(i+1)
+}
+
+struct Test {
+    key: Vec<u8>,
+    alias: Vec<u8>,
+    literal: u64,
+    skip: Vec<u8>,
+}
+
+fn binding(key: &[u8], name: &[u8]) -> bool uses alloc {
+    if equal(&key,&name) { return true; }
+    if key.len() >= name.len() || !starts_with(&name,&key) { return false; }
+    matches(&name[key.len()..name.len()],b"shadowz3@d@")
+}
+
+fn variable(alias: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if binding(b"zVL",&alias) { return copy(b"VL"); }
+    if binding(b"zSVL",&alias) { return copy(b"SVL"); }
+    if binding(b"zesizze",&alias) { return copy(b"esize"); }
+    if binding(b"zfltsizze",&alias) { return copy(b"fltsize"); }
+    if binding(b"zidxdsizze",&alias) { return copy(b"idxdsize"); }
+    None
+}
+
+fn assignment(s: &[u8]) -> Option<Vec<Vec<u8>>> uses alloc {
+    let parts = full_match(&s,b"@w@ = @w@;")?;
+    if parts.len() != 2 || !matches(&parts[0],b"z@w@") || !matches(&parts[1],b"z@w@") {
+        return None;
+    }
+    Some(parts)
+}
+
+fn comparison(c: &[Vec<u8>], n: usize) -> Option<Test> uses alloc {
+    if n < 4 || n >= c.len() { return None; }
+    let branch = full_match(&c[n],b"@@unless @w@ @w@")?;
+    if branch.len() != 2 || !matches(&branch[0],b"z@w@") ||
+       !matches(&branch[1],b"case_@d@") { return None; }
+    let assign = assignment(&c[n-3])?;
+    let var = full_match(&c[n-4],b"int64_t @w@;")?;
+    let flag = full_match(&c[n-2],b"bool @w@;")?;
+    let cmp = full_match(&c[n-1],b"@w@ = (@w@ == INT64_C(@d@));")?;
+    if assign.len() != 2 || var.len() != 1 || flag.len() != 1 || cmp.len() != 3 ||
+       !equal(&assign[0],&var[0]) || !equal(&flag[0],&branch[0]) ||
+       !equal(&cmp[0],&flag[0]) || !equal(&cmp[1],&var[0]) { return None; }
+    Some(Test { key:variable(&assign[1])?, alias:copy(&assign[1])?,
+                literal:parse_u64(&cmp[2])?, skip:copy(&branch[1])? })
+}
+
+fn path_index(d: &[u8], term: usize) -> Option<usize> {
+    let n = unsigned(&d,item(&d,term,1))?;
+    if n > 4294967295 { return None; }
+    Some(n as usize)
+}
+
+fn c_path(d: &[u8], c: &[Vec<u8>], pos: usize, gated: bool) -> Option<Vec<u8>> uses alloc {
+    let terms = array_offsets(&d,pos)?;
+    if terms.len() == 0 { return None; }
+    let mut out = writer();
+    for i in 0usize..terms.len() {
+        if i >= terms.len() { return None; }
+        let term = terms[i];
+        let n = path_index(&d,term)?;
+        let yes = boolean(&d,item(&d,term,2))?;
+        if gated && i == 0 {
+            let flag = string(&d,item(&d,term,0))?;
+            if n < 2 || n >= c.len() || !yes ||
+               !before(&c[n-2],&flag,b" = zConditionPassed(UNIT);") { return None; }
+        } else {
+            let test = comparison(&c,n)?;
+            condition(&mut out,&test.key,test.literal,yes)?;
+        }
+    }
+    finish(out)
+}
+
+struct Group {
+    finish: Vec<u8>,
+    cases: Vec<Vec<u8>>,
+}
+
+fn declaration(c: &[Vec<u8>], first: &[u8]) -> Option<Group> uses alloc {
+    for i in 0usize..c.len() {
+        if i >= c.len() { return None; }
+        if !starts_with(&c[i],b"__label__ case_") || !has(&c[i],&first) { continue; }
+        let names_here = names(&c[i],b"case_@d@")?;
+        if names_here.len() < 2 || !equal(&names_here[0],&first) { continue; }
+        let end = names(&c[i],b"finish_match_@d@")?;
+        if end.len() != 1 { return None; }
+        return Some(Group { finish:copy(&end[0])?, cases:names_here });
+    }
+    None
+}
+
+struct C {
+    lines: Vec<Vec<u8>>,
+    paths: Vec<usize>,
+    sites: Vec<usize>,
+    end: Vec<u8>,
+    first: usize,
+}
+
+fn generated(d: &[u8], row: &[usize], gated: bool) -> Option<C> uses alloc {
+    if row.len() < 4 { return None; }
+    let c = lines(&d,row[2])?;
+    let paths = array_offsets(&d,row[3])?;
+    if paths.len() != c.len() || c.len() < 4 || !line(&c,c.len()-2,b"return UNIT;") ||
+       !line(&c,c.len()-1,b"}") || !matches(&c[c.len()-3],b"end_block_exception_@d@: ;") {
+        return None;
+    }
+    let fields = full_match(&c[c.len()-3],b"@w@: ;")?;
+    if fields.len() != 1 { return None; }
+    let end = copy(&fields[0])?;
+    let mut sites: Vec<usize> = vec_new();
+    for n in 0usize..c.len() {
+        if n >= c.len() { return None; }
+        if has(&c[n],b"zexecute_") {
+            let room = vec_try_reserve(&mut sites,1);
+            if !room { return None; }
+            vec_push(&mut sites,n);
+        }
+    }
+    if sites.len() == 0 || sites[0] >= paths.len() { return None; }
+    let route = array_offsets(&d,paths[sites[0]])?;
+    let start = if gated { 1usize } else { 0usize };
+    if start >= route.len() { return None; }
+    let first = path_index(&d,route[start])?;
+    Some(C { lines:c, paths:paths, sites:sites, end:end, first:first })
+}
+
+struct Emitted {
+    obs: Observation,
+    transfers: Writer,
+    defaults: Writer,
+    outer: Vec<u8>,
+    nested: Vec<u8>,
+}
+
+fn forbidden(s: &[u8]) -> bool {
+    has(&s,b"goto ") || has(&s,b"@unless ") || has(&s,b"return ") ||
+    has(&s,b"have_exception") || has(&s,b"zexecute_") ||
+    has(&s,b"sail_match_failure") || has(&s,b"__label__")
+}
+
+fn leaf(a: &mut Emitted, d: &[u8], c: &C, n: usize, end: usize,
+        i: usize, route: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if i > usize::MAX-7 || i >= c.lines.len() || i >= c.paths.len() || i <= n || end != i+7 { return None; }
+    let params = full_match(&c.lines[i],b"@w@ = @w@(@l@")?;
+    if params.len() != 3 || !matches(&params[0],b"z@w@") ||
+       !matches(&params[1],b"zexecute_@w@") || !ends_with(&params[2],b");") { return None; }
+    let pending = concat(b"goto ",&c.end)?;
+    if !line(&c.lines,i+1,b"if (have_exception) {") || i+2 >= c.lines.len() ||
+       !before(&c.lines[i+2],&pending,b";") || !line(&c.lines,i+3,b"}") ||
+       !line(&c.lines,i+4,b"}") { return None; }
+    for j in n+1..i {
+        if j >= c.lines.len() || forbidden(&c.lines[j]) { return None; }
+        if has(&c.lines[j],b"sail_assert(") { effect(&mut a.obs,j,b"")?; }
+    }
+    comma(&mut a.transfers)?;
+    put(&mut a.transfers,b"[");
+    number(&mut a.transfers,a.obs.index as u64);
+    put(&mut a.transfers,b",");
+    number(&mut a.transfers,(i+2) as u64);
+    put(&mut a.transfers,b",");
+    quote(&mut a.transfers,&c.end)?;
+    put(&mut a.transfers,b"]");
+    let actual = c_path(&d,&c.lines,c.paths[i],a.obs.gated)?;
+    if !equal(&route,&actual) { return None; }
+    call(&mut a.obs,i,&route)?;
+    if params.len() == 0 { return None; }
+    copy(&params[0])
+}
+
+fn assertion(s: &[u8], unit: &[u8]) -> bool uses alloc {
+    let parts = match full_match(&s,b"@w@ = sail_assert(false, \"src/@*@:@*@\");") {
+        Some(f) => f,
+        None => { return false; },
+    };
+    if parts.len() != 3 || !equal(&parts[0],&unit) { return false; }
+    if parts.len() != 3 { return false; }
+    for n in 0usize..parts[1].len() {
+        if parts.len() != 3 || n >= parts[1].len() { return false; }
+        let x = parts[1][n];
+        if !(x == 46 || x == 95 || (x >= 48 && x <= 57) ||
+             (x >= 65 && x <= 90) || (x >= 97 && x <= 122)) { return false; }
+    }
+    if parts.len() != 3 { return false; }
+    for n in 0usize..parts[2].len() {
+        if parts.len() != 3 || n >= parts[2].len() { return false; }
+        let x = parts[2][n];
+        if !(x == 45 || x == 46 || (x >= 48 && x <= 57)) { return false; }
+    }
+    true
+}
+
+fn default_arm(a: &mut Emitted, c: &C, group: &Group, key: &[u8], unit: &[u8],
+               jump: &[u8]) -> Option<usize> uses alloc {
+    let total = group.cases.len();
+    if total < 2 { return None; }
+    let prior = label(&c.lines,&group.cases[total-2])?;
+    if prior > usize::MAX-6 { return None; }
+    let start = prior+1;
+    let end = label(&c.lines,&group.finish)?;
+    if end >= c.lines.len() || start+5 != end || !line(&c.lines,start,b"{") || start+1 >= c.lines.len() ||
+       !line(&c.lines,start+2,&jump) || !line(&c.lines,start+3,b"}") ||
+       label(&c.lines,&group.cases[total-1])? != start+4 { return None; }
+    let ok = if is_length(&key) { before(&c.lines[start+1],&unit,b" = UNIT;") }
+             else { assertion(&c.lines[start+1],&unit) };
+    if !ok { return None; }
+    comma(&mut a.defaults)?;
+    put(&mut a.defaults,b"[");
+    quote(&mut a.defaults,&key)?;
+    put(&mut a.defaults,b",");
+    number(&mut a.defaults,(start+1) as u64);
+    put(&mut a.defaults,b",");
+    fallback(&mut a.defaults,is_length(&key));
+    put(&mut a.defaults,b",");
+    quote(&mut a.defaults,&group.finish)?;
+    put(&mut a.defaults,b",");
+    number(&mut a.defaults,end as u64);
+    put(&mut a.defaults,b"]");
+    Some(end+1)
+}
+
+struct ResultCell {
+    after: usize,
+    cell: Vec<u8>,
+}
+
+fn inner_start(c: &C, d: &[u8], i: usize, n: usize) -> Option<usize> uses alloc {
+    if n > usize::MAX-7 || i >= c.paths.len() || n+1 >= c.lines.len() { return None; }
+    let terms = array_offsets(&d,c.paths[i])?;
+    if terms.len() == 0 { return None; }
+    let inner = path_index(&d,terms[terms.len()-1])?;
+    if inner == n+6 && line(&c.lines,n+1,b"{") { return Some(inner); }
+    if inner == n+7 && matches(&c.lines[n+1],b"unit z@w@;") &&
+       line(&c.lines,n+2,b"{") { return Some(inner); }
+    None
+}
+
+fn child_cell(c: &C, nested: ResultCell, end: usize) -> Option<Vec<u8>> uses alloc {
+    if nested.after == end { return copy(&nested.cell); }
+    if nested.after >= c.lines.len() || nested.after+1 != end { return None; }
+    let parts = assignment(&c.lines[nested.after])?;
+    if parts.len() != 2 || !equal(&parts[1],&nested.cell) { return None; }
+    copy(&parts[0])
+}
+
+fn branch(a: &mut Emitted, d: &[u8], c: &C, first: usize, base: &[u8], depth: usize)
+    -> Option<ResultCell> uses alloc
+    decreases depth
+{
+    if depth == 0 { return None; }
+    let root = comparison(&c.lines,first)?;
+    let group = declaration(&c.lines,&root.skip)?;
+    let total = group.cases.len();
+    if total < 2 { return None; }
+    if depth == 2 {
+        a.outer = copy(&root.alias)?;
+    } else {
+        if a.nested.len() > 0 && !equal(&a.nested,&root.alias) { return None; }
+        a.nested = copy(&root.alias)?;
+    }
+    let unit = is_length(&root.key);
+    open(&mut a.obs,&root.key,first,unit)?;
+    let go = concat(b"goto ",&group.finish)?;
+    let jump = concat(&go,b";")?;
+    let mut result_name: Vec<u8> = vec_new();
+    let mut prior = copy(&base)?;
+    let mut edges = writer();
+    let mut n = first;
+    for ordinal in 0usize..total-1 {
+        if ordinal >= group.cases.len() { return None; }
+        let test = comparison(&c.lines,n)?;
+        if !equal(&group.cases[ordinal],&test.skip) ||
+           !equal(&test.alias,&root.alias) { return None; }
+        let end = label(&c.lines,&test.skip)?;
+        if end < 2 || end >= c.lines.len() || n >= end-2 ||
+           !line(&c.lines,end-2,&jump) || !line(&c.lines,end-1,b"}") { return None; }
+        let pos = a.obs.index;
+        if pos >= c.sites.len() { return None; }
+        let call_at = c.sites[pos];
+        if call_at <= n || call_at >= end { return None; }
+        let nested = pos+1 < c.sites.len() && c.sites[pos+1] < end;
+        let route = step(&prior,&root.key,test.literal,true)?;
+        prior = step(&prior,&root.key,test.literal,false)?;
+        arm(&mut a.obs,ordinal == 0,test.literal);
+        let cell = if nested {
+            let inner = inner_start(&c,&d,call_at,n)?;
+            let child = branch(&mut a,&d,&c,inner,&route,depth-1)?;
+            child_cell(&c,child,end-2)?
+        } else {
+            leaf(&mut a,&d,&c,n,end,call_at,&route)?
+        };
+        if ordinal > 0 && !equal(&result_name,&cell) { return None; }
+        result_name = cell;
+        put(&mut a.obs.shape,b"]");
+        put(&mut a.obs.tree,b"]");
+        comma(&mut edges)?;
+        put(&mut edges,b"[");
+        number(&mut edges,n as u64);
+        put(&mut edges,b",");
+        quote(&mut edges,&test.skip)?;
+        put(&mut edges,b",");
+        number(&mut edges,end as u64);
+        put(&mut edges,b"]");
+        if ordinal < total-2 {
+            if end > usize::MAX-7 || !line(&c.lines,end+1,b"{") || end+2 >= c.lines.len() {
+                return None;
+            }
+            n = if starts_with(&c.lines[end+2],b"__label__ case_") { end+7 } else { end+6 };
+        }
+    }
+    let after = default_arm(&mut a,&c,&group,&root.key,&result_name,&jump)?;
+    let links = finish(edges)?;
+    put(&mut a.obs.shape,b"]]");
+    put(&mut a.obs.tree,b"],\"default\":");
+    fallback(&mut a.obs.tree,unit);
+    put(&mut a.obs.tree,b",\"edges\":[");
+    put(&mut a.obs.tree,&links);
+    put(&mut a.obs.tree,b"]}");
+    Some(ResultCell { after:after, cell:result_name })
+}
+
+fn continuation(c: &[Vec<u8>], tail: &ResultCell, gated: bool) -> Option<Vec<u8>> uses alloc {
+    if c.len() < 4 { return None; }
+    let mut skipped = writer();
+    let mut n = tail.after;
+    let mut unit = copy(&tail.cell)?;
+    while n < c.len()-3
+        decreases c.len()-n
+    {
+        if n >= c.len() || n > usize::MAX-3 { return None; }
+        if starts_with(&c[n],b"goto ") {
+            let parts = full_match(&c[n],b"goto @w@;")?;
+            if parts.len() != 1 || !matches(&parts[0],b"finish_match_@d@") ||
+               !line(&c,n+1,b"}") { return None; }
+            let target = label(&c,&parts[0])?;
+            if target <= n || target >= c.len() { return None; }
+            for j in n+1..target {
+                if j >= c.len() { return None; }
+                if has(&c[j],b"sail_match_failure(") {
+                    comma(&mut skipped)?;
+                    number(&mut skipped,j as u64);
+                }
+            }
+            n = target+1;
+            continue;
+        }
+        if equal(&c[n],b"else {") {
+            if !gated || n+1 >= c.len() || !before(&c[n+1],&unit,b" = UNIT;") ||
+               !line(&c,n+2,b"}") { return None; }
+            n += 3;
+            continue;
+        }
+        if starts_with(&c[n],b"return ") {
+            let head = concat(b"return ",&unit)?;
+            if n != c.len()-4 || !before(&c[n],&head,b";") { return None; }
+            return finish(skipped);
+        }
+        if !equal(&c[n],b"}") && !matches(&c[n],b"end_function_@d@: ;") {
+            let parts = full_match(&c[n],b"@w@ = @w@;")?;
+            if parts.len() != 2 || !matches(&parts[0],b"z@w@") ||
+               !(equal(&parts[1],&unit) || equal(&parts[1],b"UNIT")) { return None; }
+            unit = copy(&parts[0])?;
+        }
+        n += 1;
+    }
+    None
+}
+
+fn read_length(c: &C, d: &[u8], first: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if !equal(&name,b"zVL") && !equal(&name,b"zSVL") { return None; }
+    if name.len() < 2 { return None; }
+    let key = copy(&name[1..name.len()])?;
+    if equal(&key,b"VL") {
+        if !equal(&first,b"let 'VL = CurrentVL_read();") { return None; }
+    } else if !equal(&first,b"let 'SVL = CurrentSVL_read();") { return None; }
+    let head = concat(b"zCurrent",&key)?;
+    let raw = concat(&head,b"_read(UNIT);")?;
+    let write = concat(&name,b" = ")?;
+    let address = concat(b"&",&name)?;
+    let mut at = c.lines.len();
+    let mut out = c.lines.len();
+    for i in 0usize..c.lines.len() {
+        if i >= c.lines.len() || has(&c.lines[i],&address) { return None; }
+        if has(&c.lines[i],&raw) {
+            if at < c.lines.len() { return None; }
+            at = i;
+        }
+        if starts_with(&c.lines[i],&write) {
+            if out < c.lines.len() { return None; }
+            out = i;
+        }
+    }
+    if at == 0 || at > usize::MAX-4 || out != at+4 || out >= c.first ||
+       at >= c.paths.len() || out >= c.paths.len() || count(&d,c.paths[at])? != 0 ||
+       count(&d,c.paths[out])? != 0 || out >= c.lines.len() || at >= c.lines.len() ||
+       at+2 >= c.lines.len() { return None; }
+    let var = full_match(&c.lines[at-1],b"int64_t @w@;")?;
+    if var.len() != 1 { return None; }
+    let assigned = concat(&var[0],b" = ")?;
+    let typed = concat(b"int64_t ",&name)?;
+    let value = concat(&write,&var[0])?;
+    if !before(&c.lines[at],&assigned,&raw) || !line(&c.lines,at+1,b"{") ||
+       !starts_with(&c.lines[at+2],b"__label__ case_") || out == 0 ||
+       !before(&c.lines[out-1],&typed,b";") || !before(&c.lines[out],&value,b";") {
+        return None;
+    }
+    let mut result_bytes = writer();
+    put(&mut result_bytes,b"[");
+    quote(&mut result_bytes,&key)?;
+    put(&mut result_bytes,b",");
+    number(&mut result_bytes,at as u64);
+    put(&mut result_bytes,b",");
+    number(&mut result_bytes,out as u64);
+    put(&mut result_bytes,b"]");
+    finish(result_bytes)
+}
+
+fn insert_shape(count: usize) -> Option<Vec<u8>> uses alloc {
+    let widths = [8u64,16,32,64,128,256];
+    let mut out = writer();
+    put(&mut out,b"[\"esize\",\"assert\",[");
+    for i in 0usize..count {
+        if i >= widths.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        number(&mut out,widths[i]);
+        put(&mut out,b",[\"idxdsize\",\"assert\",[[64,");
+        number(&mut out,(i*2) as u64);
+        put(&mut out,b"],[128,");
+        number(&mut out,(i*2+1) as u64);
+        put(&mut out,b"]]]]");
+    }
+    put(&mut out,b"]]");
+    finish(out)
+}
+
+fn mode_name(key: &[u8], a: &Emitted, pruned: u64) -> Option<Vec<u8>> uses alloc {
+    if pruned != 0 {
+        if pruned != 4 || !equal(&a.outer,b"zesizze") ||
+           !equal(&a.nested,b"zidxdsizze") { return None; }
+        return copy(b"insert");
+    }
+    if is_length(&key) {
+        if a.obs.gated || a.nested.len() != 0 { return None; }
+        return copy(&key);
+    }
+    if !equal(&key,b"esize") && !equal(&key,b"fltsize") { return None; }
+    if a.nested.len() == 0 { return copy(b"size"); }
+    if !equal(&a.nested,b"zVL") { return None; }
+    copy(b"joined")
+}
+
+fn source(d: &[u8], paths: &[usize], src: &[Vec<u8>], gated: bool)
+    -> Option<Observation> uses alloc {
+    let mut obs = empty(gated);
+    let mut at = src.len();
+    let mut calls = 0usize;
+    for n in 0usize..src.len() {
+        if n >= src.len() { return None; }
+        if at == src.len() {
+            match header(&src[n]) { Some(_) => { at = n; }, None => {}, }
+        }
+        if has(&src[n],b"execute_") {
+            if calls >= paths.len() { return None; }
+            calls += 1;
+        }
+    }
+    let tail = sail(&mut obs,&d,&paths,&src,at,b"",2)?;
+    if calls != paths.len() || calls != obs.index || tail > src.len() { return None; }
+    if gated {
+        if src.len()-tail != 2 || !line(&src,tail,b"}") || !line(&src,tail+1,b"()") { return None; }
+    } else if tail != src.len() { return None; }
+    Some(obs)
+}
+
+fn array(out: &mut Writer, values: &mut Writer) -> Option<()> uses alloc {
+    let data = take(&mut values)?;
+    put(&mut out,b"[");
+    put(&mut out,&data);
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn record(out: &mut Writer, d: &[u8], pos: usize) -> Option<()> uses alloc {
+    // The two lexical path streams come from the guarded-write reader.
+    let row = array_offsets(&d,pos)?;
+    if row.len() != 7 { return None; }
+    let src = lines(&d,row[0])?;
+    let paths = array_offsets(&d,row[1])?;
+    let gated = line(&src,0,b"if ConditionPassed() then {");
+    let mut s = source(&d,&paths,&src,gated)?;
+    let c = generated(&d,&row,gated)?;
+    let mut a = Emitted { obs:empty(gated), transfers:writer(), defaults:writer(),
+                          outer:vec_new(), nested:vec_new() };
+    let tail = branch(&mut a,&d,&c,c.first,b"",2)?;
+    let skipped = continuation(&c.lines,&tail,gated)?;
+    let erased = unsigned(&d,row[4])?;
+    if s.index < a.obs.index || a.obs.index != c.sites.len() ||
+       (s.index-a.obs.index) as u64 != erased { return None; }
+    let left = take(&mut s.shape)?;
+    let right = take(&mut a.obs.shape)?;
+    if erased == 0 {
+        if !equal(&left,&right) || count(&d,row[5])? != 0 { return None; }
+    } else {
+        let before = insert_shape(6)?;
+        let after = insert_shape(4)?;
+        if !equal(&left,&before) || !equal(&right,&after) || count(&d,row[5])? != 2 {
+            return None;
+        }
+    }
+    let source_guard = take(&mut s.guards)?;
+    let target_guard = take(&mut a.obs.guards)?;
+    let sa = take(&mut s.asserted)?;
+    let ca = take(&mut a.obs.asserted)?;
+    if !starts_with(&source_guard,&target_guard) || !equal(&sa,&ca) { return None; }
+    let name = variable(&a.outer)?;
+    let mode = mode_name(&name,&a,erased)?;
+    let joined = equal(&mode,b"joined");
+    let length_name = if joined { copy(&a.nested)? } else { copy(&a.outer)? };
+    let mut length_row = copy(b"null")?;
+    if joined || is_length(&name) {
+        if src.len() == 0 || row.len() != 7 { return None; }
+        let index = if equal(&length_name,b"zVL") { 0usize } else { 1usize };
+        if unsigned(&d,item(&d,row[6],index))? != 1 { return None; }
+        let initial = string(&d,item(&d,row[6],2))?;
+        length_row = read_length(&c,&d,&initial,&length_name)?;
+    }
+    let s_tree = take(&mut s.tree)?;
+    let c_tree = take(&mut a.obs.tree)?;
+    put(&mut out,b"[{\"mode\":");
+    quote(&mut out,&mode)?;
+    put(&mut out,b",\"source\":");
+    put(&mut out,&s_tree);
+    put(&mut out,b",\"emitted\":");
+    put(&mut out,&c_tree);
+    put(&mut out,b",\"length\":");
+    put(&mut out,&length_row);
+    put(&mut out,b",\"source_calls\":");
+    array(&mut out,&mut s.calls)?;
+    put(&mut out,b",\"c_calls\":");
+    array(&mut out,&mut a.obs.calls)?;
+    put(&mut out,b",\"guards\":[");
+    put(&mut out,&source_guard);
+    if gated { put(&mut out,b"],\"gated\":true"); }
+    else { put(&mut out,b"],\"gated\":false"); }
+    put(&mut out,b",\"pruned_labels\":");
+    if row.len() != 7 { return None; }
+    put_json(&mut out,&d,row[5])?;
+    put(&mut out,b",\"source_assertions\":");
+    array(&mut out,&mut s.effects)?;
+    put(&mut out,b",\"c_assertions\":");
+    array(&mut out,&mut a.obs.effects)?;
+    put(&mut out,b",\"transfers\":");
+    array(&mut out,&mut a.transfers)?;
+    put(&mut out,b",\"fallbacks\":");
+    array(&mut out,&mut a.defaults)?;
+    put(&mut out,b",\"skipped\":[");
+    put(&mut out,&skipped);
+    put(&mut out,b"]},");
+    quote(&mut out,&a.outer)?;
+    put(&mut out,b",");
+    put(&mut out,&left);
+    put(&mut out,b",");
+    put(&mut out,&right);
+    put(&mut out,b"]");
+    Some(())
+}
+
+// The common write reader supplies the original assignments and both
+// symbolic expressions. Check the final shadow copy, not just its value.
+fn size_history(out: &mut Writer, d: &[u8]) -> Option<()> uses alloc {
+    let r = array_offsets(&d,0)?;
+    if r.len() != 13 { return None; }
+    let key = string(&d,r[1])?;
+    let name = string(&d,r[2])?;
+    let alias = string(&d,r[3])?;
+    let expected = variable(&alias)?;
+    if !equal(&key,&expected) || !binding(&name,&alias) ||
+       !(equal(&name,b"zesizze") || equal(&name,b"zfltsizze")) { return None; }
+    let shadow = r[8];
+    let line_no = unsigned(&d,item(&d,shadow,2))?;
+    let n = count(&d,r[7])?;
+    if n == 0 { return None; }
+    let last = item(&d,r[7],n-1);
+    if !is_value(&d,item(&d,shadow,0),b"\"=\"") ||
+       !same(&d,item(&d,shadow,1),r[2]) || line_no <= unsigned(&d,item(&d,last,1))? ||
+       line_no >= unsigned(&d,r[4])? || unsigned(&d,item(&d,last,0))? >= unsigned(&d,r[5])? ||
+       unsigned(&d,r[9])? != 1 || boolean(&d,r[10])? || count(&d,r[12])? != 0 ||
+       !same(&d,item(&d,r[11],0),r[6]) { return None; }
+    put(&mut out,b"[");
+    put_json(&mut out,&d,r[11])?;
+    put(&mut out,b",{\"alias\":");
+    quote(&mut out,&alias)?;
+    put(&mut out,b",\"copy\":");
+    number(&mut out,line_no);
+    put(&mut out,b",\"writes\":");
+    put_json(&mut out,&d,r[7])?;
+    put(&mut out,b"}]");
+    Some(())
+}
+
+fn insert_history(out: &mut Writer, d: &[u8]) -> Option<()> uses alloc {
+    let r = array_offsets(&d,0)?;
+    if r.len() != 8 || !is_value(&d,r[1],b"[11,4]") || !is_value(&d,r[2],b"[16,5]") ||
+       !is_value(&d,r[4],b"[\"lowest\",[\"id\",\"imm5\"]]") ||
+       !is_value(&d,r[5],b"[\"shl\",[\"lit\",\"8\"],[\"id\",\"size\"]]") ||
+       !is_value(&d,r[6],b"[\"shl\",[\"lit\",\"8\"],[\"lowest\",[\"id\",\"zimm5\"]]]") {
+        return None;
+    }
+    let choices = b"[[[\"eq\",[\"slice\",3,1,[\"field\",11,4]],[\"bits\",1,1]],[\"num\",128]],[[\"eq\",[\"eq\",[\"slice\",3,1,[\"field\",11,4]],[\"bits\",1,1]],[\"num\",0]],[\"num\",64]]]";
+    if !is_value(&d,r[7],&choices) { return None; }
+    put(&mut out,b"[null,{\"guard\":");
+    put_json(&mut out,&d,r[3])?;
+    put(&mut out,b",\"idxdsize\":");
+    put_json(&mut out,&d,r[7])?;
+    put(&mut out,b",\"esize\":");
+    put_json(&mut out,&d,r[6])?;
+    put(&mut out,b"}]");
+    Some(())
+}
+
+fn change(text: &[u8], method: &[u8], pattern: &[u8], value: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if equal(&method,b"first") {
+        return std::source_text::replace_first(&text,&pattern,&value);
+    }
+    if equal(&method,b"all") {
+        return std::source_text::replace_all(&text,&pattern,&value);
+    }
+    let after = equal(&method,b"after_call");
+    if !after && !equal(&method,b"match") { return None; }
+    let offset = if after { find(&text,b"zexecute_",0) } else { 0usize };
+    let hit = std::byte_pattern::search(&text,&pattern,offset)?;
+    if hit.start == hit.end { return None; }
+    std::source_text::replace_span(&text,hit.start,hit.end,&value)
+}
+
+fn mutations(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let samples = item(&d,0,0);
+    let edits = array_offsets(&d,item(&d,0,1))?;
+    if edits.len() != 15 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..edits.len() {
+        if i >= edits.len() { return None; }
+        let e = array_offsets(&d,edits[i])?;
+        if e.len() != 6 { return None; }
+        let mode = string(&d,e[1])?;
+        let pos = std::json::field(&d,samples,&mode);
+        let side = unsigned(&d,e[2])?;
+        if side > 1 { return None; }
+        let before = string(&d,item(&d,pos,side as usize))?;
+        let method = string(&d,e[3])?;
+        let pattern = string(&d,e[4])?;
+        let value = string(&d,e[5])?;
+        let changed = change(&before,&method,&pattern,&value)?;
+        if equal(&before,&changed) { return None; }
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        put_json(&mut out,&d,e[0])?;
+        put(&mut out,b",");
+        put_json(&mut out,&d,e[1])?;
+        put(&mut out,b",");
+        number(&mut out,side);
+        put(&mut out,b",");
+        quote(&mut out,&changed)?;
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]\n");
+    finish(out)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs {
+    let mut arg = [0u8;24];
+    let n = os_arg(1,&mut arg);
+    if n < 1 { return None; }
+    let mode = copy(&arg[0..n as usize])?;
+    let raw = read_argument(2,128*1024*1024)?;
+    let d = compact(&raw)?;
+    if equal(&mode,b"mutations") { return mutations(&d); }
+    if equal(&mode,b"inventory") { return join::inventory(&d); }
+    if equal(&mode,b"reduce") {
+        let code = string(&d,item(&d,0,0))?;
+        let parts = lines(&d,item(&d,0,1))?;
+        return reduce(&code,&parts);
+    }
+    if equal(&mode,b"history") {
+        let mut history = writer();
+        if is_value(&d,item(&d,0,0),b"\"insert\"") {
+            insert_history(&mut history,&d)?;
+        } else {
+            size_history(&mut history,&d)?;
+        }
+        put(&mut history,b"\n");
+        return finish(history);
+    }
+    if !equal(&mode,b"records") { return None; }
+    let rows = array_offsets(&d,0)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        record(&mut out,&d,rows[i])?;
+    }
+    put(&mut out,b"]\n");
+    finish(out)
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid decoder selectors\n"); 1 },
+    }
+}

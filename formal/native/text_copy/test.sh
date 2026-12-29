@@ -39,6 +39,7 @@ for mode in payload text; do
     reject positive stale body
     jq '.imports[0][1]="_memmove"' metadata > stale
     reject source stale body
+    grep -q 'unexpected call' error
     sed '1s/.*/000000b4/' "$ref/$mode.hex" | xxd -r -p > cycle
     reject zero metadata cycle
     sed '1s/.*/c0035fd6/' "$ref/$mode.hex" | xxd -r -p > early

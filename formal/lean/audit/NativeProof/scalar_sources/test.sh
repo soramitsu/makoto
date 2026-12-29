@@ -76,8 +76,8 @@ sed 's/"conjuncts":\[\[1,\[0\]/"conjuncts":[[1,[2]/' "$f/selections.json" > "$wo
 reject run --lengths lengths "$work/path" "$work/reject"
 sed 's/"selections":{/"selections":{"unexpected":{},/' "$f/selections.json" > "$work/source"
 reject run --lengths lengths "$work/source" "$work/reject"
-sed 's/0000000000000000000000000000000000000000000000000000000000000000/56abb59af97608c1c67571acd145f3a6401ba8110ef0b71cacf575899ddd36fa/' "$f/lengths.json" > "$work/partial"
-reject "$SCALAR_SOURCES" --lengths "$work/partial" "$f/evidence" "$f/selections.json" "$out/kernel" "$here" "$work/reject"
+sed 's/0000000000000000000000000000000000000000000000000000000000000000/56abb59af97608c1c67571acd145f3a6401ba8110ef0b71cacf575899ddd36fa/' "$f/lengths.json" > "$work/modified"
+reject "$SCALAR_SOURCES" --lengths "$work/modified" "$f/evidence" "$f/selections.json" "$out/kernel" "$here" "$work/reject"
 cp -R "$f/evidence" "$work/changed"
 for file in "$work"/changed/*; do printf ' ' >> "$file"; done
 reject "$SCALAR_SOURCES" --targets "$f/lengths.json" "$work/changed"

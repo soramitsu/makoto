@@ -41,7 +41,7 @@ cross from the live program into the model.
 The pinned run checks 1,043,050 public events, 71,091 extra program
 reads (183,959 bytes), 137 displaced loads and 13,045 library calls.
 Reuse exercises 32 recycled addresses. Each run requires 26 refusals,
-including stale pointer slots after a copy, a partial overwrite,
+including stale pointer slots after a copy, an incomplete overwrite,
 a duplicate load and a changed increment that leave file bytes intact,
 and a write through the actual lookup operand.
 

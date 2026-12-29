@@ -25,7 +25,7 @@ iterations and a 7,207-instruction return bound.
 
 ## Compact prefix rank
 
-The [reader host](../acyclic_progress.py) binds the linked
+The [execution-bounds checker](../progress_audit/README.md) binds the linked
 `payload::get_prefix` body. Makoto visits the reachable combinations of
 instruction address, compact shift index and byte class, rejects cycles
 and computes the longest remaining path. The independent
@@ -41,7 +41,7 @@ standalone replay against a corresponding image, Core and fresh bounds.
 ```sh
 release=formal/native/release
 sh "$release/control_bounds.sh" --image "$image" --core "$core" --out "$work/bounds"
-python3 -B "$release/acyclic_progress.py" --prefix-only --image "$image" --core "$core" \
+sh "$release/control_bounds.sh" --mode prefix --image "$image" --core "$core" \
     --control "$work/bounds" --out "$work/prefix"
 ```
 

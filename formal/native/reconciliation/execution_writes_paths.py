@@ -35,14 +35,22 @@ def observed_c(flow,rows=None):
     return [((kind,value),flow.paths[i],i) for i,kind,value in rows]
 
 
-def decoder_corpus(args,*,source=True,target=True):
+def return_observation(code, *, transfers=False):
+    from operand_proofs import run_checker, serialized
+    mode = "transfers" if transfers else "earlier"
+    batch = [expand(code).splitlines()]
+    row, = json.loads(run_checker("reconciliation/decoder_exits",[mode],[serialized(batch)]))
+    return row
+
+
+def decoder_corpus(args,*,source=True,target=True,locations=None):
     import execution_dimensions as dims
     import operand_proofs as proof
     abi = ep.abi
     tree = args.packet/"inputs/new/arm-v9.4-a"
     files = {k:dims.read(tree/k,12<<20,h).decode()
              for k,h in abi.source.pin.arm(tree,"new")[0]["inputs"]}
-    _,bodies = abi.source_syntax(files)
+    _,bodies = abi.source_syntax(files,locations=locations)
     shapes = abi.dec.read_source({k:files[k] for k in abi.source.INSTRUCTIONS})
     info,raw = dims.pinned(args.arm/"compiler/execution-formals",abi.REPORT)
     _,dispatch = dims.pinned(args.arm/"compiler/formals",abi.dec.REPORT)

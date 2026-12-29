@@ -10,6 +10,7 @@ unsupported binding shapes fail before any source is written.
 | `start`, `seal` | Encoder definitions, with an optional third argument pinning the function index used by the linked machine projection |
 | `assign`, `assign-control` | Four `text::assign` postconditions with an optional function index, then the lowered length limit in the first clause |
 | `header`, `word`, `public` | Frame writer clauses |
+| `header-readers`, `open-reader` | Both public header option matches and the frame reader at the supplied Core function index |
 | `span-write`, `text-write`, `write_bytes`, `write_field` | Span, text and payload writer clauses |
 | `header-body`, `word-body` | Ordered stores of the typed frame writer bodies |
 
@@ -29,8 +30,8 @@ definition of the expected byte.
 
 To replay the fixed regression, pass the archived optimized Norito Core
 to `formal/native/release/signed/test.sh library.core.json [checker]` from
-the repository root. The test compares 17 original Lean outputs, rejects
-39 malformed variants and checks six changed terms. Set
+the repository root. The test compares 19 original Lean outputs, rejects
+52 malformed variants and checks six changed terms. Set
 `SIGNED_CHECK_LEAN=1` with Lean 4.30 on the path to prove the original
 store effect and the disagreement after changing the first magic byte.
 Without a prebuilt checker, set `KAMOTSU` to a compiler with this checkout's
