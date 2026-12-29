@@ -1,4 +1,4 @@
-import DataErasedBlock
+import DataErasedSnapshot
 
 /-! The proof-only generator keeps the existing symbolic state and
     machine cursor. Claims generated inside a ghost block justify one
@@ -12,7 +12,9 @@ set_option maxRecDepth 8192
 def statement (p : Program) (f : Func) (entry : List (Option Term)) (fuel : Nat)
     (x : Stmt) : Nat → List Nat → Sym → Option Out :=
   match x.kind with
-  | .Ghost k@(.If ..) | .Ghost k@(.AssertBy ..) => action p f entry fuel x.site k
+  | .Ghost k@(.If ..) | .Ghost k@(.AssertBy ..) | .Ghost k@(.AssertForall ..) =>
+    action p f entry fuel x.site k
+  | .Ghost (.Let dst v) => Snapshot.capture p f dst v
   | _ => Goal.stmt p f entry x
 
 def block (p : Program) (f : Func) (entry : List (Option Term)) (fuel : Nat) :
@@ -62,7 +64,7 @@ theorem extend (ordinary : Steps L entry ini x (Goal.stmt p f entry x)) :
   obtain ⟨op,site,span⟩ := x
   cases op <;> first | exact ordinary | skip
   case Ghost g =>
-    cases g <;> first | exact ordinary | exact erasedStep
+    cases g <;> first | exact ordinary | exact erasedStep | exact Snapshot.step
 
 theorem sequence (one : Steps L entry ini x (statement p f entry fuel x))
     (rest : Runs L entry ini xs (block p f entry fuel xs)) :

@@ -34416,17 +34416,38 @@ checks five returns and 15 limits. It rejects 17 false claims and
 eight changed inputs, including a division by 11 that returns two
 digits for 100.
 
-The audit checked 698 theorem declarations. The production printer and
-the Lean generator agreed on 160 ordered body questions, including
-78 for prost, 40 for Echo, 11 for `amount::digit_count`
-and 31 across the four fixtures. The probes checked seven further
+[The universal assertion rule](../formal/lean/audit/S1/DataErasedForall.lean)
+opens [typed binders and dependent ranges](../formal/lean/audit/S1/DataErasedArbitrary.lean)
+at fresh logical variables. It checks the optional guard, each local
+assertion and the conclusion. Only the closed universal becomes a
+fact at the next statement. [The snapshot proof](../formal/lean/audit/S1/DataErasedSnapshot.lean)
+keeps a bounded integer array's elements in the logical state while
+leaving the executable ghost slot empty.
+
+In [the fixture](../formal/lean/audit/S1/DataErasedForall.mkt), a caller
+saves an array filled with its input, overwrites the array with zeros
+and proves that [each saved element](../formal/lean/audit/S1/DataErasedSnapshotRead.lean)
+still equals the input. [The verifier](../formal/lean/audit/S1/DataErasedForallVerify.lean)
+discharges all 13 questions. Both entries return `true` for every
+`u32` input with sufficient resources. [The probe](../formal/lean/audit/S1/DataErasedForallProbe.lean)
+matched ten returns and 30 limits. It rejected 13 false claims, ten
+missing contexts, two reads missing their bounds or value equations,
+and 13 decoded edits including a snapshot after the overwrite.
+It also matched all 19 published questions for prost's `put_fixed64`
+and 25 for `varint_field_roundtrip`. Those two functions still need
+proofs of the questions and their six additional lemma laws.
+
+The audit checked 787 theorem declarations. The production printer and
+the Lean generator agreed on 217 ordered body questions, including
+122 for prost, 40 for Echo, 11 for `amount::digit_count`
+and 44 across the five fixtures. The probes checked seven further
 branch sites, 24 scalar goals, four executions and 22 rejected edits.
 [The runtime probe](../formal/lean/audit/S1/DataErasedRuntimeProbe.lean)
 checked 196 returns, 1,316 budget limits and 75 digit counts. It
 rejected 14 edits that still decoded. The compiler replayed 1,408
-prost, 502 amount and 39 fixture obligations. General bindings inside proof
-blocks, assumptions, quantification, pattern matching and the package
-proofs for these libraries also remain open.
+prost, 502 amount and 52 fixture obligations. General bindings inside
+proof blocks, assumptions, other steps in quantified proofs, pattern
+matching and the package proofs for these libraries remain open.
 
 ### Remaining source-soundness work
 

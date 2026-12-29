@@ -1,9 +1,9 @@
-import DataGoalAll
+import DataErasedForall
 
 /-! Executable ghost blocks without local bindings. Each branch gets
     its own facts, and only guarded implications escape the join.
     A lemma call emits every instantiated conclusion as a separate
-    obligation. An assertion by a block exports only its conclusion. -/
+    obligation. Local and quantified proofs export only their conclusions. -/
 namespace Makoto.S1.Raw.Full.Goal.Erased
 open Schema
 set_option autoImplicit false
@@ -45,6 +45,9 @@ def one (p : Program) (f : Func) (entry : List (Option Term)) (go : Walk)
     let inner ← go σ steps
     let t ← render p env true prop
     return ⟨[t],σ.duties (some site) ds ++ inner.goals ++ [(inner.apply σ).raise site .assertion t]⟩
+  | .AssertForall bs g a steps =>
+    let (t,gs) ← Universal.generate p σ site env bs g a steps
+    return ⟨[t],gs⟩
   | _ => none
 
 def many (p : Program) (f : Func) (entry : List (Option Term)) : Nat → Walk
@@ -115,6 +118,10 @@ theorem checked (ih : Proved p f go) (ok : one p f entry go σ site k = some d)
     intro t mem
     cases List.mem_singleton.mp mem
     exact sound.right _ (.head _) (.inr (by simp [Sym.raise])) ρ inside.fine inside.facts
+  · obtain ⟨⟨_,_⟩,run,rfl⟩ := ok
+    intro t mem
+    cases List.mem_singleton.mp mem
+    exact Universal.generated run sound h.fine h.facts
 
 theorem valid (p : Program) (f : Func) (entry : List (Option Term)) (n : Nat) :
     Proved p f (many p f entry n) := by

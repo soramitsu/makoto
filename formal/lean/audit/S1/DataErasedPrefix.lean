@@ -34,7 +34,7 @@ theorem learn
     obtain ⟨_,exits,_,τ,v',next,more,now⟩ :=
       (simples (span := span) simple sound low h).2 {data := s} rfl h.shape
     exact ⟨exits,τ,next,v',agree.trans (more.less le),now⟩
-  cases k <;> first | exact extra ok | exact old ok
+  cases k <;> first | exact extra ok | exact old ok | exact Snapshot.learn ok le ⟨v,agree,h⟩
 
 /-- The actual generator still processes every erased site. The runtime
     cursor in this rule starts immediately after those sites. -/

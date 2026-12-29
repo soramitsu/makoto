@@ -15,7 +15,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[3]
-PROOF = "DataErasedDecimalVerify"
+PROOF = "DataErasedForallVerify"
 PARENTS = ("DataBytes", "DataGoalReturn", "DataCallPlaces", "DataGoalMeaning")
 TARGETS = (
     "joined",
@@ -129,6 +129,22 @@ TARGETS = (
     "Decimal.pre",
     "Decimal.result",
     "Decimal.verified",
+    "Universal.Ready.extend",
+    "Universal.universal",
+    "Universal.justified",
+    "Universal.guardedConclusion",
+    "Universal.exported",
+    "Universal.generated",
+    "Universal.components",
+    "Universal.valid",
+    "Universal.allRows",
+    "Universal.verified",
+    "Snapshot.asSlice",
+    "Snapshot.copied",
+    "Snapshot.learn",
+    "Snapshot.step",
+    "Snapshot.repeated",
+    "Snapshot.readValid",
 )
 
 MANIFEST = """[package]
@@ -365,7 +381,9 @@ def interleaved_edits(tree, compiled):
         yield path
 
 
-def production(tree, jobs, prost, echo, fixture, branch, amount, mixed, nested):
+def production(
+    tree, jobs, prost, echo, fixture, branch, amount, mixed, nested, universal
+):
     source = tree / "source"
     source.mkdir()
     for rel in (
@@ -411,6 +429,8 @@ def production(tree, jobs, prost, echo, fixture, branch, amount, mixed, nested):
         (mixed, ["5"]),
         (nested, ["5", "6", "7"]),
         (prost, ["9", "10", "11", "12", "15", "17"]),
+        (universal, ["5", "6"]),
+        (prost, ["21", "47"]),
     ]:
         rows.extend(
             subprocess.check_output(
@@ -437,15 +457,16 @@ def check(args):
     branch = compile_package(tree, compiler, "ghostruntime", "DataErasedRuntime")
     mixed = compile_package(tree, compiler, "ghostmatch", "DataErasedMatch")
     nested = compile_package(tree, compiler, "ghosttable", "DataErasedTable")
+    universal = compile_package(tree, compiler, "ghostforall", "DataErasedForall")
     original = (prost, amount, echo, fixture)
     changes = list(edits(tree, fixture))
     mixed_changes = list(interleaved_edits(tree, mixed))
     files = {
         p: p.read_bytes()
-        for p in (*original, branch, mixed, nested, *changes, *mixed_changes)
+        for p in (*original, branch, mixed, nested, universal, *changes, *mixed_changes)
     }
     expected = production(
-        tree, args.jobs, prost, echo, fixture, branch, amount, mixed, nested
+        tree, args.jobs, prost, echo, fixture, branch, amount, mixed, nested, universal
     )
     rows = execute(tree, "DataErasedProbe.lean", *original)
     runtime = execute(
@@ -477,22 +498,30 @@ def check(args):
         execute(tree, "DataErasedDecimalProbe.lean", amount) == [digits],
         "decimal width verification changed",
     )
+    forall = execute(tree, "DataErasedForallProbe.lean", universal, prost)
+    assertions = (
+        "13 goals proved, 2 verified entries, 10 matched returns, 30 matched limits, "
+        "13 false claims, 10 missing contexts, 2 unsupported reads and 13 decoded edits rejected, "
+        "44 proST rows"
+    )
+    require(forall and forall[-1] == assertions, "universal assertion results changed")
     require(
-        rows + runtime[:-1] + interleaved[:-1] + table[:-1] == expected
-        and len(expected) == 177,
+        rows + runtime[:-1] + interleaved[:-1] + table[:-1] + forall[:-1] == expected
+        and len(expected) == 238,
         "ordered Ukehi obligations changed",
     )
     require(
         all(p.read_bytes() == data for p, data in files.items()), "changed Core bytes"
     )
     print(
-        "160 Ukehi rows matched, 7 additional nested sites, 24 scalar goals proved, "
+        "217 Ukehi rows matched, 7 additional nested sites, 24 scalar goals proved, "
         "4 executions and 22 rejected edits"
     )
     print(summary)
     print(paired)
     print(signed)
     print(digits)
+    print(assertions)
 
 
 if __name__ == "__main__":

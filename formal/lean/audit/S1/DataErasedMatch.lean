@@ -1,9 +1,9 @@
 import DataErasedVerify
 
-/-! For static flow only, give a proof-only conditional or local
-    derivation a single ghost instruction at the same site. The actual
-    goals are generated from the full original proof. Neither this
-    projection nor its target is used to justify any proposition. -/
+/-! For static flow only, give a proof-only conditional, local proof,
+    universal assertion or array snapshot a single ghost instruction at
+    the same site. The full original instruction generates the goals and
+    checks the source, destination and version of each snapshot. -/
 namespace Makoto.S1.Raw.Full.Goal.Erased.Interleaved
 open Schema
 set_option autoImplicit false
@@ -11,8 +11,13 @@ set_option maxHeartbeats 7100000
 set_option maxRecDepth 8192
 
 def slotOf : Stmt → Stmt
-  | ⟨.Ghost (.If cond ..),site,span⟩ | ⟨.Ghost (.AssertBy cond ..),site,span⟩ =>
+  | ⟨.Ghost (.If cond ..),site,span⟩ | ⟨.Ghost (.AssertBy cond ..),site,span⟩
+  | ⟨.Ghost (.AssertForall _ _ cond _),site,span⟩ =>
     ⟨.Ghost (.Assert cond .Auto),site,span⟩
+  | ⟨.Ghost (.Let dst v),site,span⟩ =>
+    let k := if (Snapshot.source v).isSome then GhostKind.Assert ⟨.Bool true,.Bool,span⟩ .Auto
+      else .Let dst v
+    ⟨.Ghost k,site,span⟩
   | x => x
 
 def slots (w : Window) : Window := ⟨w.body.map slotOf,w.pc⟩

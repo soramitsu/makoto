@@ -3354,8 +3354,21 @@ requirements and checked call levels for a terminating entry.
 The three round trips return `true` on every in-range input with
 sufficient depth, steps and evaluation fuel. [The probe](DataErasedTableProbe.lean)
 also checks a three-level call with interleaved lemma calls.
-Other ghost bindings, quantified proofs and arbitrary specification
-functions remain outside this check.
+
+[The universal rule](DataErasedForall.lean) discharges the closed
+assertion from its guarded body for every choice of
+[typed and ranged variables](DataErasedArbitrary.lean). Later ranges
+may depend on earlier choices. Local assertions stay inside the proof.
+[An array snapshot](DataErasedSnapshot.lean) preserves the old sequence
+through later assignments while its executable slot stays empty.
+[The verifier](DataErasedForallVerify.lean) checks the 13 questions of
+[a two-function fixture](DataErasedForall.mkt), including
+[a read after overwriting the original array](DataErasedSnapshotRead.lean).
+Both entries return true for every `u32` input given sufficient resources.
+[The probe](DataErasedForallProbe.lean) compares another 44 published
+questions from prost slots 21 and 47. Proving those questions and their
+six additional lemma laws remains open, as do general proof-local
+bindings, arbitrary inner proof steps and specification functions.
 
 [The entry theorem](HostCellJoinedProgram.lean) connects that
 scheduler to the real ordinary entry at slot 10. It uses the
