@@ -19963,7 +19963,7 @@ python3 -B "$audit/echo_dispatch.py" --jobs 3 --work /tmp/s1-echo-dispatch \
 ```
 
 [The dispatch audit](../formal/lean/audit/S1/real_goals.md#echo-first-accept-and-worker-dispatch)
-checked 2,645 theorem declarations and 26 executable probes. After two
+checked 2,742 theorem declarations and 26 executable probes. After two
 grants, the parent takes 26 ordinary transitions to the first launch.
 The same scheduler handles refusal and grant. On grant, task 2 enters
 function 7 with both shared handles. The independent raw control replay
@@ -20078,8 +20078,16 @@ with separate budgets. Publishing the resulting counts requires
 lock acquisition and a valid callback state. Of 14 scheduled runs,
 two stopped in the parser and 12 reached the sender at tick 48 or 61.
 Eight stopped inside it. Four returned at tick 62 and stopped at site
-38 two ticks later. None reached publication on that clock. General
-execution through the update, scheduling and host inputs remain open.
+38 two ticks later. None reached publication on that clock.
+
+[The nested run](../formal/lean/audit/S1/HostCellNestedDrive.lean)
+matches the worker's actual remaining ticks against the verified
+standalone host call. A cutoff identifies a prefix of that execution
+on the same tape. [The scheduler result](../formal/lean/audit/S1/HostCellNestedProgram.lean)
+either identifies a clock limit or restores both handles, the progress
+record at slot 26 and the count at slot 27. The replay rejects eight
+malformed writebacks and four empty driver budgets. General execution
+through the update, scheduling and host inputs remain open.
 Echo remains outside the complete package count.
 
 ### Remaining source-soundness work

@@ -1,4 +1,4 @@
-import HostCellCompleteReport
+import HostCellNestedProgram
 
 /-! Reach the bounded sender through both scheduler orders. Exercise
     actual host replies separately from the larger per-call budgets. -/
@@ -29,20 +29,10 @@ private def input (n lf : Nat) (ack : Int) : HostLive.Machine.Tape emptyObs := f
   if ok : Host.Admitted emptyObs a.call a.initial r then ⟨r,ok⟩
   else Host.fallback emptyObs a.call a.initial
 
-private def sender (p : Schema.Program) (r : Positive.Suspended) : Option Parser.Result := do
-  let f ← p.fns[5]?
-  Parser.run p f (Raw.rank root.budget r.active.ctrl + 1) r.active.ctrl r.active.data.host
-
-private def serve (p : Schema.Program) (r : Positive.Suspended) : Mutex.Act :=
-  match sender p r with
-  | some (.returned c m) => .next (Parser.restore r c m)
-  | some (.limit ..) => .fault .limit
-  | none => .fault .invalid
-
 private def historySize (x : Mutex.Start) := x.data.host.world.history.length
 
 private def trial (p : Schema.Program) (a : Mutex.Table) (n lf : Nat) (ack : Int) : IO Unit := do
-  let m := Complete.machine p (serve p)
+  let m := Nested.machine p
   let w := Positive.withTape (← thread a) (input n lf ack)
   unless (WorkerTurn.first w).status == n && Parser.length w == lf do failTest "input"
   let u ← step m (a.resume 2 14 w) 2
@@ -88,7 +78,7 @@ private def trial (p : Schema.Program) (a : Mutex.Table) (n lf : Nat) (ack : Int
         failTest "accepted exhausted call depth"
       let some target := p.fns[5]? | failTest "missing target"
       let bodyless := {p with fns := p.fns.set 5 {target with body := none}}
-      unless !EchoHandoff.verify bodyless && !Complete.check bodyless &&
+      unless !EchoHandoff.verify bodyless && !Nested.check bodyless &&
           (Complete.run bodyless f 9 c mem).isNone do
         failTest "accepted missing sender body"
       for i in [:7] do
@@ -100,7 +90,7 @@ private def trial (p : Schema.Program) (a : Mutex.Table) (n lf : Nat) (ack : Int
       let some (.done atEnd _) := Complete.run p f 9 {c with ticks := 57} mem
         | failTest "exact caller clock rejected"
       unless atEnd.live.fid == 5 && atEnd.ticks == 64 do failTest "exact caller clock"
-    let some result := sender p x | failTest "sender failure"
+    let some result := Nested.execute p x | failTest "sender failure"
     match result with
     | .limit z t =>
       unless z.ticks == 64 && spent Raw.machine root.budget z &&
@@ -115,6 +105,13 @@ private def trial (p : Schema.Program) (a : Mutex.Table) (n lf : Nat) (ack : Int
           t.calls.live.store.locals[27]? == some (number 0 .Usize) &&
           t.calls.live.store.locals[26]? == some (.node (.record 0)
             [number 1 .Usize,number 0 .Usize,number ack .I64]) do failTest "sender return"
+      let some sender := p.fns[5]? | failTest "missing sender"
+      unless (Parser.run p sender 0 a.ctrl a.data.host).isNone do failTest "empty driver fuel"
+      let live := a.data.host.calls.live
+      for broken in [{live with back := []},{live with dst := some 26}] do
+        let lost := {a.data.host.calls with live := broken}
+        let changed := {a with data := {a.data with host := {a.data.host with calls := lost}}}
+        unless (Nested.execute p {x with active := changed}).isNone do failTest "lost progress loan"
       let after ← thread (← step m u 2)
       let some (.shared (.mutex 1)) := after.aux 1 | failTest "lost lock on return"
       let some (.shared (.atomic 2)) := after.aux 2 | failTest "lost counter on return"
@@ -127,8 +124,8 @@ def main (args : List String) : IO Unit := do
   let [file] := args | failTest "expected reviewed Core"
   let bs := (← IO.FS.readBinFile file).data.toList
   let some (p,s) := Decision.inspect bs | failTest "reviewed input"
-  unless Complete.check p do failTest "program checks"
-  let m := Complete.machine p (serve p)
+  unless Nested.check p do failTest "program checks"
+  let m := Nested.machine p
   let mut a := s.firstPool
   for _ in [:8] do a ← step m a 1
   let left ← step m a 2
@@ -138,4 +135,5 @@ def main (args : List String) : IO Unit := do
       trial p r n lf ack
   IO.println "Echo complete: 12 sender calls at ticks 48 and 61, 2 parser cutoffs in both orders."
   IO.println "Echo complete: 4 returns at tick 62, 8 sender cutoffs and 4 caller cutoffs at 64."
+  IO.println "Echo nested: 8 broken writebacks and 4 empty driver budgets rejected."
   IO.println "Echo complete: 12 invalid inputs and 14 short worker clocks rejected."

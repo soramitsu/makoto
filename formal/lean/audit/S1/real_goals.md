@@ -3132,6 +3132,16 @@ Publication requires the lock and the callback's own preconditions.
 both orders, including four returns at tick 62 followed by a cutoff
 at tick 64. It rejects 12 malformed entries and 14 short clocks.
 
+[The nested host proof](HostCellNestedDrive.lean) replays a successful
+standalone call over suspended callers on a clock with an arbitrary
+starting offset. The static pass admits ordinary local statements,
+console output and host replies but excludes calls of further bodies.
+A limit gives a corresponding live prefix. [On return](HostCellNestedSender.lean)
+the actual progress loan is collected and the caller resumes with
+the new host state. [Both task orders](HostCellNestedProgram.lean)
+now use this continuation for every admitted complete line. Removing
+the loan or redirecting the count into it fails the entry check.
+
 ## Package checks for boxes and vectors
 
 [The step comparison](HostHeapStepBudget.lean) applies to every

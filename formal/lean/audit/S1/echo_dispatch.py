@@ -14,7 +14,7 @@ ROOTS = [
     "HostCellRunBoth",
     "HostCellDeclineBytes",
     "HostCellFiniteRetryBytes",
-    "HostCellCompleteReport",
+    "HostCellNestedProgram",
     "HostEchoListenContract",
     "HostCellLifetimeProbe",
     "HostCellRetireExit",
@@ -161,6 +161,11 @@ PENDING = [
     "HostCellCompleteProgram",
     "HostCellCompleteFirst",
     "HostCellCompleteReport",
+    "HostCellNestedData",
+    "HostCellNestedDrive",
+    "HostCellNestedReturn",
+    "HostCellNestedSender",
+    "HostCellNestedProgram",
 ]
 STEP = "HostLive.StaticFlow.CellStep"
 ACCEPT = STEP + ".Mutex.Accept"
@@ -169,6 +174,11 @@ TARGETS = {
         "continuedStep continuedRun withinBudget returnedBound continuedBound runBound "
         "stepEither runEither insufficient"
     ),
+    ACCEPT + ".Nested": (
+        "flat statement effect simulate senderSlots initialBooks senderRetired clearReport "
+        "senderReturn resumes nested delivered fromBytes"
+    ),
+    ACCEPT + ".Parser.Offset": "advance returning",
     ACCEPT + ".Complete": (
         "control line Line.readyToSend reached classified localRun fromBytes first verified join continueFromBytes"
     ),
@@ -252,6 +262,7 @@ CONTROLS = {
     "HostCellCompleteProbe": [
         "Echo complete: 12 sender calls at ticks 48 and 61, 2 parser cutoffs in both orders.",
         "Echo complete: 4 returns at tick 62, 8 sender cutoffs and 4 caller cutoffs at 64.",
+        "Echo nested: 8 broken writebacks and 4 empty driver budgets rejected.",
         "Echo complete: 12 invalid inputs and 14 short worker clocks rejected.",
     ],
     "HostCellFiniteLateProbe": [
