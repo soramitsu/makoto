@@ -40,8 +40,8 @@ while read -r task kind args; do
     reject options "$here/jobs" "$task" flags
     count=$((count+1))
 done <jobs.list
-test "$count" -eq 44
-for task in dummy subset echo-wake echo-program reserve-files shared-heap; do
+test "$count" -eq 45
+for task in dummy subset echo-wake echo-program reserve-files shared-heap task-levels; do
     if sh "$audit/host_call_audit.sh" "$task" --work unexpected --jobs 2 >out 2>err; then exit 1; fi
     test ! -e unexpected
 done

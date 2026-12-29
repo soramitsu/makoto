@@ -103,4 +103,45 @@ done
 task=task-owners
 edit=$tree/Probe.lean
 reject scheduler_probes post.json gate.json
-echo 'Checked scheduler Core, observation, row syntax and probe mutation refusals.'
+# Exercise the extra inputs of the task-level check. A correct probe
+# output cannot conceal a changed release, snapshot or clock parent.
+(
+    task=task-levels
+    clock=$PWD/clock
+    S1_COMPARISON=level_packages
+    mkdir -p "$clock"
+    echo core >"$clock/echo.json"
+    scheduler_inputs "$after"
+    echo different >"$clock/echo.json"
+    reject scheduler_inputs "$after"
+    level_packages() {
+        test "$1" = packages && test "$2" = windows-release
+        printf '%s\n' echo crypto tls
+    }
+    inventory() { mkdir "$2"; cp "$source/$1" "$2/json"; }
+    unchanged() { cmp "$source/$1" "$job/before-$1/json"; }
+    scheduler_probes() {
+        test "$#" = 3
+        test "$1" = "$tree/levels/echo.json"
+        test "$2" = "$tree/levels/crypto.json"
+        test "$3" = "$tree/levels/tls.json"
+        if [ -n "$edit" ]; then echo changed >"$edit"; fi
+    }
+    source=$PWD/core
+    mkdir "$source"
+    for item in echo crypto tls; do echo core >"$source/$item"; done
+    for test_case in good snapshot release echo; do
+        tree=$PWD/$test_case
+        job=$tree/job
+        mkdir -p "$job"
+        echo core >"$tree/echo.json"
+        case "$test_case" in
+            good) edit=''; scheduler_levels; continue;;
+            snapshot) edit=$tree/levels/crypto.json;;
+            release) edit=$source/tls;;
+            echo) echo different >"$tree/echo.json"; edit='';;
+        esac
+        reject scheduler_levels
+    done
+)
+echo 'Checked scheduler Core, observation, row syntax, level inputs and probe mutation refusals.'

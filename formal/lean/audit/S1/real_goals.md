@@ -3922,6 +3922,24 @@ returned value depends on the schedule, every maximal path reaches
 a return satisfying the source contract. This rule does not cover
 the step-limited service run.
 
+[The task level check](HostTaskLevels.lean) computes levels from
+[all calls, lock callbacks and spawns](HostTaskEdges.lean) in the
+decoded package. It checks every edge for a lower target level and
+the caller's permission to use the target's effects. A nonempty
+[cycle](HostTaskDescent.lean) precludes success. A worker launch
+also requires the thread effect, as does a lock call.
+
+[The allowance proof](HostTaskAllowance.lean) sets the lowest price
+to one unit per tick. At the next level, one tick covers a worker's
+entire lower-level allowance with a unit left over. A
+[fetched spawn](HostTaskNested.lean) in an enclosing source block
+selects a checked edge. The remaining continuations must advance the
+clock and keep their function or descend a checked chain.
+[The package theorem](HostTaskStratified.lean) then derives total
+correctness under the existing mixed safety goals. The graph review
+does not discharge those goals or verify the remaining driver
+actions.
+
 ## Package checks for boxes and vectors
 
 [The step comparison](HostHeapStepBudget.lean) applies to every
@@ -4047,6 +4065,26 @@ that returns within the same allowance. [Mixed entry](HostCellEntryDecisions.lea
 connects this result to the actual constructor and the original
 postcondition. The proof does not require a unique result across
 different schedules.
+
+[The bounded entry rule](HostCellEntryBounded.lean) can discharge
+progress and termination by enumerating the enabled steps. The
+[reader](HostCellEntryJudgment.lean) takes the initial store from the
+decoded function and its supplied arguments. It [counts](HostCellEntryMeasure.lean)
+each control step through the handoff. A definitive verdict is exact
+for this combined allowance. A missing list of host replies or lock
+outcomes leaves the check open. Every list supplied must cover exactly
+the possible continuations. A successful result predicate must imply
+the source postcondition for every store.
+
+[The universal rule](HostCellEntryMixedBound.lean) uses this check
+at reached handoffs in the ordinary verification conditions. It
+quantifies over all allocation streams and host tapes. For each
+ordinary return it preserves the memory and ownership conclusion.
+For a handoff after `k` transitions, a scheduler bound of `n` gives
+every prefix of length `j` a terminating extension of at most
+`k + n - j` transitions. This rule requires no separately chosen cost
+for each function. The result depends on the supplied driver, the
+meaning of the source contracts and proofs of response coverage.
 
 [The Echo parent](EchoParentChoice.lean) admits either fork outcome.
 [The worker script](EchoWorkerChoice.lean) derives lock transitions

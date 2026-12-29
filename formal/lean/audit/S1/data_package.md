@@ -56,6 +56,40 @@ uniqueness claim. The local writer model does not establish a
 meaning for all 86 Norito definitions. A successful comparison of
 writer laws alone cannot admit that package.
 
+## Ranked specification equations
+
+[Ranked.verifyAt](DataRankedPackage.lean) uses the same receipt and
+law tables with a different interpretation check. Assign each
+specification function a level and a local number for the decreasing
+argument. A call to a lower level can use any arguments whose expressions
+use lower levels. A call within the same level must pass the caller's
+selected local minus a positive integer literal in the position of the
+callee's selected parameter. The [call check](DataRankedCalls.lean)
+looks up that position in the callee's own parameter list.
+
+The [branch check](DataRankedScan.lean) requires a comparison with an
+integer literal that implies the selected local is positive. Either arm
+of a conditional can establish this fact. [Existence and uniqueness](DataRankedMeaning.lean)
+use the level and the nonnegative part of the selected argument, in
+that order. The equations hold at every declared function for every
+argument list, including calls outside the precondition. This proof
+covers specification recursion. Calls between executable functions
+still require the ordinary layering check.
+
+Run the audit from the repository root with the same tools as the
+package replay. Omit `--checked DIR` for a fresh proof of all prerequisites.
+
+```sh
+work=$(mktemp -d)
+bash formal/lean/audit/S1/ranked.sh --work "$work/ranked" --jobs 2
+```
+
+The [controls](DataRankedCases.lean) check two mutually recursive
+Boolean equations with different argument positions. They refuse a
+reversed guard, zero and negative decrements, an unknown target, the
+wrong parameter and an invalid level assignment. This is a check of
+the equations. Rust acceptance of those declarations is outside its scope.
+
 ## Results
 
 | Check | What the result establishes |

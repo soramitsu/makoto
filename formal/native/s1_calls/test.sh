@@ -26,6 +26,15 @@ while read -r job plan audit; do
     "$bin" audit "$job" >audit.lean
     printf '%s  plan.json\n%s  audit.lean\n' "$plan" "$audit" | shasum -a 256 -c - >/dev/null
 done <"$here/cases.tsv"
+printf '%s\n' 'Task levels checked 251 edges in 14 packages and refused recursive workspace.' \
+    'Echo levels refused 2 cycles, 1 absent target and 5 missing effects.' >levels
+"$bin" probe task-levels HostTaskStratifiedProbe levels >result
+test "$(cat result)" = ok
+sed 's/251 edges/250 edges/' levels >bad
+reject probe task-levels HostTaskStratifiedProbe bad
+sed 's/5 missing/4 missing/' levels >bad
+reject probe task-levels HostTaskStratifiedProbe bad
+reject probe echo-worker-clock HostTaskStratifiedProbe levels
 printf 'Echo rounds completed at ticks 27, 106 and 300 in both orders.\nEcho rounds checked split input, wraparound and 36 refused continuations.\nEcho worker rights: 6 complete releases, 12 occupied slots and 12 wrong handles refused.\nEcho worker ownership matched 26 prefixes and detected 18 edited task tables.\nEcho interleaving checked 13 parent conversions, 26 cutoffs and 3 resumed completions.\nEcho worker replay refused 5 live selections at zero budget or after a counter update.\nEcho deadlines checked 4 launch limits, 6 caller return limits and 6 exact seven-tick endings.\n' >rounds
 "$bin" probe echo-worker-clock HostCellContinuousRoundsProbe rounds >result
 test "$(cat result)" = ok
@@ -80,6 +89,11 @@ printf '%s\n' 'Echo socket orders checked 4 denials, 8 worker returns, 12 parent
 test "$(cat result)" = ok
 sed 's/16 altered/15 altered/' socket_orders >bad
 reject probe echo-worker-clock HostCellRelaySocketOrdersProbe bad
+printf '%s\n' 'Mixed entry checked 3 complete schedules, 6 short bounds, 3 changed results, 4 invalid inputs and 1 fault.' >entry_bounded
+"$bin" probe echo-worker-clock HostCellEntryBoundedProbe entry_bounded >result
+test "$(cat result)" = ok
+sed 's/6 short/5 short/' entry_bounded >bad
+reject probe echo-worker-clock HostCellEntryBoundedProbe bad
 sed 's/106/105/' rounds >bad
 reject probe echo-worker-clock HostCellContinuousRoundsProbe bad
 printf '%s\n' 'Constructor entry: 8 handoffs, 8 ordinary refusals and 8 rejected changes.' \
@@ -305,7 +319,7 @@ printf '6 starting pools, 78724 schedules, at most 20 steps\n2306 blocked prefix
 test "$(cat result)" = ok
 sed 's/5420/5419/' wake >bad
 reject probe echo-wake EchoWakeProbe bad
-echo 'Checked 38 S1 plans, Lean audits, dependency order, service coverage, allocator probes and changed evidence.'
+echo 'Checked 39 S1 plans, Lean audits, dependency order, service coverage, allocator probes and changed evidence.'
 
 # Sibling imports are not cache roots. Visit new modules in the caller's
 # order, resolving only their external parents against the supplied cache.

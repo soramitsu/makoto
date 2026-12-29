@@ -1,0 +1,65 @@
+import HostTaskStratified
+
+/-! Decode each input through the ordinary complete reader. Exercise
+    nested unsupported recursion, invalid targets and lost effects
+    independently on the Echo graph. -/
+open Makoto.S1 Schema
+open HostLive.StaticFlow.CellStep.Constructor.Entry.Dispatch.Rules.Levels
+set_option autoImplicit false
+set_option maxRecDepth 8192
+
+private def bad {α : Type} (msg : String) : IO α :=
+  throw (IO.userError ("Task level " ++ msg))
+
+private def replace (p : Schema.Program) (i : Nat) (edit : Func → Func) : Schema.Program :=
+  {p with fns := p.fns.modify i edit}
+
+private def nested (f : Func) (kind : StmtKind) : Func :=
+  let stmt := fun k site => Stmt.mk k site f.span
+  let inner := stmt (.Switch (.Copy 0) [⟨.Wildcard,[stmt kind 102]⟩]) 101
+  let loop := stmt (.While [inner] (.Copy 0) [] [] [] false) 100
+  {f with body := some [stmt (.If (.Copy 0) [] [loop]) 99]}
+
+private def controls (p : Schema.Program) : IO Unit := do
+  let caller := fun j => StmtKind.Call none (.Fn j) [] []
+  let self := replace p 10 fun f => nested f (caller 10)
+  let indirect := replace p 13 fun f => nested {f with effects := [.Net,.Thread]} (caller 7)
+  let noFn := replace p 10 fun f => nested f (caller p.fns.length)
+  let noThread := replace p 10 fun f => nested {f with effects := []} (.Spawn 0 13 [])
+  let noNet := replace p 14 fun f => {f with effects := [.Thread]}
+  let noRead := replace p 29 fun f => {f with effects := []}
+  let noLock := replace p 7 fun f => nested {f with effects := []} (.WithLock none ⟨0,[]⟩ 13 [])
+  let noAlloc := replace p 33 fun f => {f with effects := []}
+  unless review self == .recursion && review indirect == .recursion do bad "cycle"
+  unless review noFn == .missingDeclaration do bad "callee"
+  for change in [noThread,noNet,noRead,noLock,noAlloc] do
+    unless review change == .missingEffect do bad "effect"
+  let some f := p.fns[10]? | bad "parent"
+  unless (edges f).any (fun d => d.kind == .spawn && d.target == 14) &&
+      level p 10 > level p 14 && level p 14 > level p 7 && level p 7 > level p 13 do
+    bad "checked graph"
+  let b : Raw.Budget := ⟨64,3⟩
+  unless rates p b 10 > b.steps * (rates p b 14 + 1) do bad "price"
+
+def main (files : List String) : IO Unit := do
+  let mut accepted := 0
+  let mut names := []
+  let mut links := 0
+  for file in files do
+    let bs := (← IO.FS.readBinFile file).data.toList
+    let some p := EchoLock.decode bs | bad s!"decode {file}"
+    if names.contains p.package then bad "duplicate"
+    names := p.package :: names
+    if p.package == "workspace" then
+      unless review p == .recursion do bad "recursion"
+    else
+      unless review p == .accepted do bad s!"expected level check for {p.package}"
+      accepted := accepted+1
+      links := links + (p.fns.map (fun f => (edges f).length)).sum
+      if p.package == "echo" then controls p
+  let expected := ["codec","crypto","divrem","echo","files","fill","gate","ledger",
+    "mask","octet","pair","search","tls","transfer","workspace"]
+  unless accepted == 14 && links == 251 && names.length == expected.length &&
+      expected.all names.contains do bad "input count"
+  IO.println "Task levels checked 251 edges in 14 packages and refused recursive workspace."
+  IO.println "Echo levels refused 2 cycles, 1 absent target and 5 missing effects."

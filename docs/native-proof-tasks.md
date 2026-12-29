@@ -35650,6 +35650,29 @@ Windows comparison still matches 54/74 bodies and 648/847 questions.
 All five Windows rules v2 static checks, models of the full SHA-2 and
 Norito tables and the general execution theorem remain open.
 
+#### Ranked recursive specification equations
+
+```sh
+work=$(mktemp -d)
+bash formal/lean/audit/S1/ranked.sh --work "$work/ranked" --jobs 2
+```
+
+The [replay](../formal/lean/audit/S1/data_package.md#ranked-specification-equations)
+checked 201 theorem declarations in five modules over 212 prerequisites.
+The [model](../formal/lean/audit/S1/DataRankedMeaning.lean) gives all
+declared specification functions a unique meaning on every argument
+list. The [scanner](../formal/lean/audit/S1/DataRankedScan.lean)
+checks groups of functions that decrease an integer parameter under
+a positivity guard. Parameter numbers and arities can differ. Two
+mutually recursive Boolean equations passed and six changes failed.
+
+The [package theorem](../formal/lean/audit/S1/DataRankedPackage.lean)
+derives correctness for every such interpretation when all generated
+goals hold, the Lean call checker accepts and executable calls satisfy
+layering. It also derives those conditions from checked package bytes
+and evidence. [S1-06](assurance-ledger.md) remains open for general
+recursive equations, unsupported Core forms and agreement with Ukehi.
+
 #### Echo decimal and port equations from the reviewed release
 
 Run the countdown and direct Windows audits above, then run
@@ -37235,8 +37258,22 @@ sh "$audit/host_call_audit.sh" echo-worker-clock --jobs 3 --work /tmp/s1-echo-cl
   --claims /tmp/s1-complete-claims --reviewed "$REVIEWED"
 ```
 
-The audit checked 2,521 declarations, 538 named conclusions and thirteen
-probes on the original schema. On the reviewed
+The expanded plan covers 218 modules and sixteen probes. The audit
+checked 2,780 declarations and 589 named conclusions.
+[Bounded entry](../formal/lean/audit/S1/HostCellEntryBounded.lean)
+counts the 32 control transitions before scheduling. On the original
+Echo Core, two first-allocation refusals took 35 transitions each.
+Refusing the second allocation took 38. The
+[probe](../formal/lean/audit/S1/HostCellEntryBoundedProbe.lean)
+rejected six shorter bounds, three wrong results, three early fuel
+limits, a trailing byte and a fault after two grants. The probe ends
+its driver at setup. It does not qualify the service loop.
+[The mixed rule](../formal/lean/audit/S1/HostCellEntryMixedBound.lean)
+covers every allocation stream and host tape when its generated
+obligations hold, including the exact response and result premises.
+The probe exercises selected streams.
+
+On the reviewed
 64-tick allowance, [the lower bound](../formal/lean/audit/S1/HostCellMinimumProgram.lean)
 covers every admitted positive first receive containing a newline.
 The parser and sender each need at least 14 ticks to return.
@@ -37530,6 +37567,31 @@ replayed three Echo exits and six model outcomes. It refused 12
 disabled traces, including further steps after exit or fault.
 [Kernel checks](../formal/lean/audit/S1/TaskSelectionExample.lean)
 also rejected a changed host reply, lock error and stale lock write.
+
+#### Task allowances from decoded Core
+
+```sh
+sh "$audit/host_call_audit.sh" task-levels --jobs 3 --work /tmp/s1-task-levels \
+  --clock /tmp/s1-echo-clock --composition /tmp/s1-echo-composition \
+  --contracts /tmp/s1-windows-contracts --questions /tmp/s1-task \
+  --claims /tmp/s1-complete-claims --reviewed "$REVIEWED" --provider "$PROVIDER"
+```
+
+[The level check](../formal/lean/audit/S1/HostTaskLevels.lean)
+requires strict descent for calls, lock callbacks and spawns,
+including nested blocks. It checks the declared effects on each
+edge and intrinsic. The [pricing rule](../formal/lean/audit/S1/HostTaskAllowance.lean)
+reserves enough for a new worker even if it starts at tick zero.
+[The total theorem](../formal/lean/audit/S1/HostTaskStratified.lean)
+retains the mixed safety goals and requires the remaining actions
+to advance time and preserve or lower the active procedure level
+along checked edges. Proving those facts for general Core remains open.
+
+The kernel replay checked 136 declarations and 24 named conclusions.
+The probe checked 251 edges across 14 Windows packages. It refused
+recursive `workspace`, two cycles inserted into Echo, one absent
+target and five missing effects. These counts measure the graph
+check. They do not qualify those packages for total correctness.
 
 #### Erased assertions and lemma calls
 
