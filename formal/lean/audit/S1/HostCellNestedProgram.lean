@@ -21,7 +21,8 @@ def Delivered (p : Schema.Program) (sender : Func) (body : EchoStart.Body)
     (inner : EchoHandoff.Inner) (w : Start) (t : Store) (q r : Positive.Suspended) : Prop :=
   ∃ v code j l base b fuel z s mid sent record a,
     Parser.action p q = .next v ∧ Parser.Restored w body inner t v ∧
-    sender.body = some code ∧ Counted p sender w v j l base b fuel z s mid sent record ∧
+    sender.body = some code ∧ r.active.data.host = Complete.send w v sender s ∧
+    Counted p sender w v j l base b fuel z s mid sent record ∧
     execute p r = some a ∧ actual p sender w v body inner s code b record sent z a ∧
     match a with
     | .limit .. => action p r = .fault .limit
@@ -56,7 +57,7 @@ theorem delivered (inspected : Decision.inspect bs = some (p,chain)) (ok : check
     simp [layout,who,entry.views,entry.loans,entry.destination,entry.space]
   obtain ⟨a,ran,valid⟩ := nested entry.slot entry.body localBody point.call.access.sendInfo
     Nat.zero_lt_one room count ctrl mem layoutOK entry.within
-  refine ⟨v,code,j,l,base,b,fuel,z,s,mid,sent,record,a,act,back,entry.body,count,ran,valid,?_⟩
+  refine ⟨v,code,j,l,base,b,fuel,z,s,mid,sent,record,a,act,back,entry.body,mem,count,ran,valid,?_⟩
   cases a with
   | limit => rw [action,ran]
   | returned c m =>

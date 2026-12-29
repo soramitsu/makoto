@@ -14,7 +14,11 @@ ROOTS = [
     "HostCellRunBoth",
     "HostCellDeclineBytes",
     "HostCellFiniteRetryBytes",
-    "HostCellNestedProgram",
+    "HostCellAfterProgram",
+    "HostCellConstructorService",
+    "HostCellConstructorPolicy",
+    "HostCellPostCountProgram",
+    "HostCellPostCountTrace",
     "HostEchoListenContract",
     "HostCellLifetimeProbe",
     "HostCellRetireExit",
@@ -166,6 +170,35 @@ PENDING = [
     "HostCellNestedReturn",
     "HostCellNestedSender",
     "HostCellNestedProgram",
+    "HostCellAfterCode",
+    "HostCellAfterStep",
+    "HostCellAfterControl",
+    "HostCellAfterAction",
+    "HostCellAfterResult",
+    "HostCellAfterProgram",
+    "HostCellConstructorSite",
+    "HostCellConstructorValue",
+    "HostCellConstructorMake",
+    "HostCellConstructorSchedule",
+    "HostCellConstructorWrap",
+    "HostCellConstructorPair",
+    "HostCellConstructorEcho",
+    "HostCellConstructorRun",
+    "HostCellConstructorHandoff",
+    "HostCellConstructorService",
+    "HostCellConstructorFresh",
+    "HostCellConstructorGoals",
+    "HostCellConstructorSound",
+    "HostCellConstructorProgress",
+    "HostCellConstructorRights",
+    "HostCellConstructorPolicy",
+    "HostCellPostCountReady",
+    "HostCellPostCountLock",
+    "HostCellPostCountProgram",
+    "HostCellPostCountBudget",
+    "HostCellPostCountCall",
+    "HostCellPostCountResult",
+    "HostCellPostCountTrace",
 ]
 STEP = "HostLive.StaticFlow.CellStep"
 ACCEPT = STEP + ".Mutex.Accept"
@@ -173,6 +206,23 @@ TARGETS = {
     "Raw": (
         "continuedStep continuedRun withinBudget returnedBound continuedBound runBound "
         "stepEither runEither insufficient"
+    ),
+    STEP + ".Constructor": (
+        "fetched called payload prepared Ready.separate Ready.atSlot issued recognized verified "
+        "exclusive transferred identified paired Echo.checked Echo.installed Echo.wraps Echo.atomic "
+        "Echo.stores Echo.middle Echo.initial Echo.resumed Echo.twoSteps Echo.forced Echo.fromBytes "
+        "Echo.witness Echo.splice Echo.handoff "
+        "reassigned sameCaller fresh scanned delivered preserve reachable sound fromBytes "
+        "rights defined progress safeProgress progressFromBytes recovered issuedSlot keeps "
+        "localRule policy safe"
+    ),
+    ACCEPT + ".Nested.After.PostCount": (
+        "received ready denied acquired firing failure classified fromBytes unspentStep shorten "
+        "remaining spentLock shallowLock first constrained running cut shallow finished numbers dispatch succeeds"
+    ),
+    ACCEPT + ".Nested.After": (
+        "source reframe quiet advance atBranch control preserved restored sites nextSite "
+        "updateCount continued fromBytes"
     ),
     ACCEPT + ".Nested": (
         "flat statement effect simulate senderSlots initialBooks senderRetired clearReport "
@@ -259,6 +309,18 @@ TARGETS = {
     "toPath continuation original allowance scheduledAllowance Allowance.whole",
 }
 CONTROLS = {
+    "HostCellConstructorProbe": [
+        "Echo setup: both orders reached the worker with both initial cells at action 11.",
+        "Echo rights: both publications retained their cell on grant and lost it on denial.",
+        "Echo constructors: 4 schedules, 2 relabelled sites, 24 changed inputs rejected.",
+    ],
+    "HostCellPostCountProbe": [
+        "Echo recording controls: both orders, 108 residual runs, ordinary 23 ticks, saturated 22 ticks.",
+    ],
+    "HostCellAfterProbe": [
+        "Echo count: both orders reached sender limit at site 16 and worker limit at site 38.",
+        "Echo clock controls: 28 cutoff positions, 4 exact returns to sites 44 and 47, 8 absent counts rejected.",
+    ],
     "HostCellCompleteProbe": [
         "Echo complete: 12 sender calls at ticks 48 and 61, 2 parser cutoffs in both orders.",
         "Echo complete: 4 returns at tick 62, 8 sender cutoffs and 4 caller cutoffs at 64.",

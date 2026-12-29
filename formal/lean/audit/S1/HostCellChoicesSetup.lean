@@ -36,7 +36,7 @@ theorem Forced.agrees (h : Forced m r n t) (path : Nat → State)
     rw [done] at last
     exact (next _).mp last
 
-private theorem Solo.allocate (h : Solo r q) {c : Tasks.Cell Raw.Full.Value} {k : Nat → Start}
+theorem Solo.allocate (h : Solo r q) {c : Tasks.Cell Raw.Full.Value} {k : Nat → Start}
     (act : m.dispatch q = .newCell c k) :
     Unique m r (.running {r.resume 1 10 (k r.cells.next) with cells := r.cells.push c}) := by
   intro u
@@ -47,10 +47,10 @@ private theorem Solo.allocate (h : Solo r q) {c : Tasks.Cell Raw.Full.Value} {k 
     · contradiction
   · rintro rfl; exact .inl .newCell
 
-private theorem Solo.go (h : Solo r q) (act : m.dispatch q = .next u) :
+theorem Solo.go (h : Solo r q) (act : m.dispatch q = .next u) :
     Unique m r (.running (r.resume 1 10 u)) := fun _ => onlyStep (h.row act)
 
-private theorem Solo.returns (h : Solo r q) (act : m.dispatch q = .ret v) :
+theorem Solo.returns (h : Solo r q) (act : m.dispatch q = .ret v) :
     Unique m r (.exit v) := by
   intro u
   rw [(h.row act).step]

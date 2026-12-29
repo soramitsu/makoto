@@ -3146,6 +3146,21 @@ the new host state. [Both task orders](HostCellNestedProgram.lean)
 now use this continuation for every admitted complete line. Removing
 the loan or redirecting the count into it fails the entry check.
 
+[The generic constructor](HostCellConstructorPair.lean) handles a
+moved refined mutex payload or a literal U64 and its publication.
+[The scheduler proof](HostCellConstructorPolicy.lean) covers arbitrary
+interleavings of checked pairs, even if a task is suspended with a raw
+handle. Its premises include the continuation for each oracle answer
+and the rules for other actions. The [Echo application](HostCellConstructorService.lean)
+runs those constructors before continuing with the existing launcher.
+Every eleven-action run with a live pool reaches the selected worker.
+
+[After sending](HostCellAfterProgram.lean), the count update keeps the
+restored worker frame and both handles. The trace stops at the spent
+cursor or reaches shift or lock. [The callback proof](HostCellPostCountTrace.lean)
+computes the remaining depth and steps at the lock and recovers the
+absolute unlock tick. The 64-tick examples expire earlier.
+
 ## Package checks for boxes and vectors
 
 [The step comparison](HostHeapStepBudget.lean) applies to every

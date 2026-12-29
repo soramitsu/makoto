@@ -20019,7 +20019,7 @@ python3 -B "$audit/echo_dispatch.py" --jobs 3 --work /tmp/s1-echo-dispatch \
 ```
 
 [The dispatch audit](../formal/lean/audit/S1/real_goals.md#echo-first-accept-and-worker-dispatch)
-checked 2,742 theorem declarations and 26 executable probes. After two
+checked 3,179 theorem declarations and 29 executable probes. After two
 grants, the parent takes 26 ordinary transitions to the first launch.
 The same scheduler handles refusal and grant. On grant, task 2 enters
 function 7 with both shared handles. The independent raw control replay
@@ -20142,8 +20142,38 @@ standalone host call. A cutoff identifies a prefix of that execution
 on the same tape. [The scheduler result](../formal/lean/audit/S1/HostCellNestedProgram.lean)
 either identifies a clock limit or restores both handles, the progress
 record at slot 26 and the count at slot 27. The replay rejects eight
-malformed writebacks and four empty driver budgets. General execution
-through the update, scheduling and host inputs remain open.
+malformed writebacks and four empty driver budgets.
+
+[The constructor rules](../formal/lean/audit/S1/HostCellConstructorGoals.lean)
+read a moved refined counter pair or a literal U64 at the current Core
+cursor. They check the next shared wrapper once. The
+[freshness proof](../formal/lean/audit/S1/HostCellConstructorFresh.lean)
+extends that check to any positive fresh identifier. Both allocation
+answers must satisfy the continuation. For every finite interleaving,
+[the scheduler theorem](../formal/lean/audit/S1/HostCellConstructorPolicy.lean)
+derives frame and registry safety and a possible next step for a live
+pool. It requires the remaining actions to satisfy their contract,
+handle and host reply obligations. Progress permits infinite executions.
+
+[Echo startup](../formal/lean/audit/S1/HostCellConstructorRun.lean) takes
+three actions on first denial or six on second denial or success.
+[The handoff](../formal/lean/audit/S1/HostCellConstructorService.lean)
+uses the general constructors for the first six actions, then the
+existing launcher. Every schedule continuing for eleven actions
+fires the worker with the initial cells intact. The replay checks
+four allocation schedules, two relabelled sites, both worker orders
+and 24 refused edits. The ordinary interpreter still stops at site 12.
+
+[The count update](../formal/lean/audit/S1/HostCellAfterProgram.lean)
+uses the remaining worker clock through the shift or lock boundary.
+A full send uses six more ticks and a short send uses eight. The
+[lock proof](../formal/lean/audit/S1/HostCellPostCountTrace.lean)
+classifies any residual allowance at the reached lock. The controls
+cover 28 cutoff positions, four exact returns and 108 callback runs.
+The ordinary callback took 23 ticks and the saturated one took 22.
+The separate callback controls use an earlier sender clock.
+General execution through repeated updates and arbitrary scheduling
+and host inputs remain open.
 Echo remains outside the complete package count.
 
 ### Remaining source-soundness work
