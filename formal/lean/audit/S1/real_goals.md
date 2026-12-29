@@ -3172,6 +3172,13 @@ a compiler from the same checkout. It requires empty postconditions
 on the wrapper. Both routes quantify over all initial allocation
 positions and prohibit calls from one route into the other.
 
+[The alias driver](host_heap_alias.py) adds one private allocation
+and a checked optional match. [The execution theorem](HostHeapAliasDrive.lean)
+tracks the live slots through clones, moves and drops in the success
+arm. [The history check](HostHeapAliasContract.lean) binds each
+published clone record to the source and destination slots. The
+alias route requires all handles to be released before returning.
+
 [The nested package check](HostHeapAcrossPackage.lean) applies the
 computed bounds independently to every body. It uses the same decoded
 program to prove the package goals and contracts at any allocation

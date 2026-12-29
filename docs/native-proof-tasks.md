@@ -19849,6 +19849,8 @@ python3 -B "$audit/entry_safety.py" --work /tmp/s1-entry-safety \
   --inputs /tmp/s1-task/inputs --reviewed "$REVIEWED" --provider "$PROVIDER"
 python3 -B "$audit/host_heap_shared.py" --jobs 3 --work /tmp/s1-heap-shared \
   --compiler "$PWD/target/release/makotoc" --proof /tmp/s1-heap-bounds
+python3 -B "$audit/host_heap_alias.py" --jobs 3 --work /tmp/s1-heap-alias \
+  --compiler "$PWD/target/release/makotoc" --proof /tmp/s1-heap-shared
 ```
 
 [Entry safety](../formal/lean/audit/S1/HostEntrySafety.lean) covers
@@ -19871,6 +19873,18 @@ checks the allocation answer against the published intrinsic contract.
 shows why these bodies need the separate interpreter. Escaping handles,
 crossing between the interpreters and general wrapper postconditions
 remain open.
+
+[The alias extension](../formal/lean/audit/S1/HostHeapAliasPackage.lean)
+audited 193 declarations. One successful allocation can be followed
+by any checked sequence of local moves, clones and drops. The
+[history proof](../formal/lean/audit/S1/HostHeapAliasContract.lean)
+checks each clone against its declaration, the live source and the
+same cell. The last release retires the payload. On denial the
+empty arm creates no aliases. The [fixture](../formal/lean/audit/S1/HostHeapAlias.mkt)
+includes a clone of a clone, two drop orders, 900 budget checks and
+35 rejected edits. These are private single-cell scopes. A shared
+reference passed to a different activation or task needs a further
+ownership proof.
 
 #### Completing a scheduled pair of source calls
 
