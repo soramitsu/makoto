@@ -17,9 +17,8 @@ import sys
 from tempfile import TemporaryDirectory
 
 if __package__:
-    from . import heap_certificate, path_evidence, retail_seed_audit, vector_continuous as continuous
+    from . import path_evidence, retail_seed_audit, vector_continuous as continuous
 else:
-    import heap_certificate
     import path_evidence
     import retail_seed_audit
     import vector_continuous as continuous
@@ -134,8 +133,24 @@ def history(run):
     return run_checker(CHECKER, ["history"], records())
 
 
+def snapshot_inputs(path, samples=20_069_980, mode="plain"):
+    """Read the module plan and generated files from the native snapshot reader."""
+    with TemporaryDirectory(prefix="heap-sources-") as tmp:
+        work = Path(tmp)
+        extra = []
+        if mode == "epoch":
+            epoch = run_checker("reconciliation/heap_monitor", ["epoch", path.parent], [])
+            extra.append(epoch)
+        args = ["prepare", path, str(samples), work, path.parent, mode]
+        plan = run_checker("reconciliation/heap_witnesses", args, extra)
+        names, _, targets, report = json.loads(plan)
+        sources = {name: ((work if (work/(name+".lean")).exists() else HERE)/(name+".lean")).read_bytes()
+                   for name in names}
+        return sources, {k: tuple(targets[k]) for k in names}, report
+
+
 def proof_inputs(run):
-    sources, targets, report = heap_certificate.proof_inputs(run/"heap.bin", first=True)
+    sources, targets, report = snapshot_inputs(run/"heap.bin", mode="first")
     for name, theorems in THEOREMS.items():
         check(name not in sources, "module overlap")
         sources[name] = (HERE/(name+".lean")).read_bytes()
@@ -241,7 +256,7 @@ def qualify(evidence, output, lean_bin, jobs, snapshot, sail_source, archive=Non
         counts = json.loads(run_checker("reconciliation/heap_monitor", ["decode"], [
             path_evidence.read_regular(run/"heap.bin", 4_718_640, "invalid heap snapshots"),
             path_evidence.read_regular(run/"heap-counts.bin", 96, "invalid heap counters"),
-            heap_certificate.SAMPLES.to_bytes(8, "little")]))
+            (20_069_980).to_bytes(8, "little")]))
         sources, prints, heap = proof_inputs(run)
         retail = output/"retail"
         retail_seed_audit.qualify(evidence, retail, lean_bin, jobs, snapshot, sail_source, run)

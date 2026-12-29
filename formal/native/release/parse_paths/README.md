@@ -48,11 +48,11 @@ use a fresh output directory and add `--replay "$work/parse/arguments"`.
 ```sh
 sh "$release/crc64_progress.sh" \
     --image "$IMAGE" --core "$CORE" --out "$work/crc64"
-python3 -B "$release/frame_seal_progress.py" --entry open_frame \
+sh "$release/frame_seal_progress.sh" --entry open_frame \
     "$IMAGE" "$CORE" "$work/open" "$work/bounds" "$work/crc64"
 ```
 
-The [frame observer](../frame_seal_progress.py) checks the header and
+The [frame observer](../frame_progress/README.md) checks the header and
 checksum call sites and the input slices passed to both callees. On
 the same image, 83 instructions give 80 proof steps. The four-instruction
 padding loop accounts for four steps per byte and exposes separate

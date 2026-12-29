@@ -12,11 +12,14 @@ that disables JSCVT.
 
 ## Reproduce
 
-Use Kamotsu built from this checkout. The [MOPS trial
-generator](mops_trials/README.md) encodes MOVZ and MOVK initializers
-for the boundary tests and the complete binary16 sweep. The separate
-[integer reference](integrated_float_reference.py) computes the expected
-floating-point conversions.
+Use Kamotsu built from this checkout. The [Makoto trial
+generator](float_trials/README.md) expands the clauses, encodes every
+initializer, predicts register states and checks the complete binary16
+sweep. Its portable fixture requires no Arm build.
+
+```sh
+sh formal/native/reconciliation/float_trials/test.sh
+```
 
 From the repository root, the archive replay needs the earlier Sail and
 dispatch packets and the integrated trial evidence. It regenerates the
@@ -98,7 +101,7 @@ all four FPCR rounding modes. Inputs for the wider formats are sampled.
 
 ## Independent checks and receipt
 
-[The oracle](integrated_float_reference.py) uses integer significands,
+[The oracle](float_trials/src/scalar.mkt) uses integer significands,
 exponents, quotient and remainder. It does not invoke a host floating
 conversion to obtain an expected result. It checks rounding, invalid,
 overflow, inexact and input-denormal flags, JS low bits and NZCV, and
@@ -109,10 +112,10 @@ the negative floor decomposition, truncation toward zero, the JS
 range predicate and invariance of the low 32 bits under subtraction
 of a multiple of 2³².
 
-A second calculation uses Python's binary16 reader. All finite binary16
-values and their half-unit offsets are exactly representable in binary64.
-The check uses the host floor, ceiling, truncation and rounding operations
-and separate saturation logic for nonfinite inputs. It agrees on all
+A [second calculation](float_trials/src/half_check.mkt) represents
+finite binary16 values in units of 2⁻²⁴. It uses independent rounding
+biases and separate saturation logic for nonfinite inputs. This
+calculation and the original host binary16 reader agreed on all
 1,310,720 destination and FPSR pairs. Ten synthetic corruptions change
 individual observation slots, including the saved syndrome, FPCR, FPSR
 and both register files. Each must fail at the selected slot.

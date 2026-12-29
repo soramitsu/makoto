@@ -251,3 +251,25 @@ def direct(schema,programs,sigs,bodies,c):
         harness = harness.replace("/* "+key+" */","\n".join(lines))
     return ("\n".join(code)+"\n"+harness).encode()
 
+
+INITIAL = "reconciliation/initial_bank"
+MODE_FILE = Path(__file__).with_name("initial_bank") / "modes.json"
+MODES = json.loads(MODE_FILE.read_bytes())
+
+
+def bank_schema(schema):
+    return dict(enums=schema.enums,structs=schema.structs,globals=schema.globals,
+                registers=schema.registers,widths=schema.widths,
+                transaction=schema.fields["TMState"])
+
+
+def bank_driver(raw,types,source):
+    projection = bank_schema(Schema(types,source))
+    data = run_checker(INITIAL,["driver"],[
+        raw,types.encode(),source.encode(),serialized(projection),serialized(MODES)])
+    selected,driver = data.split(b"\n",1)
+    return driver,json.loads(selected)
+
+
+def bank_requests(plain,commands,*,controls=False):
+    return run_checker(INITIAL,["suite" if controls else "requests"],[plain,commands])

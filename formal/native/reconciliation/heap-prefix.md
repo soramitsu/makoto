@@ -4,7 +4,7 @@ The [entry probe](sail_heap_prefix.c) runs the 96 Sail steps from
 `0x100177628` to the first batch entry at `0x1001b89d0` without resetting the
 allocation table. It records the PC and fetched instruction at every model
 call, the end of that call and the end of the adapter's register sample.
-The [reader](sail_heap_prefix.py) checks the boot, all 8,260 instruction
+The [reader](sail_heap_prefix.sh) checks the boot, all 8,260 instruction
 packet bytes, 384 PC bytes, the 541,968-byte memory record and the complete
 542,544-byte closing snapshot against the archived entry segment. It also
 checks PC and word agreement between the step cuts and the packet stream.
@@ -44,7 +44,7 @@ initialization remains in order. The first and last occurrence of each
 distinct read guard also remain, along with the model and step boundaries.
 
 The resulting 31,520 events are the anchors. An ordered dictionary of 7,997
-nodes encodes the other 410,516 guard occurrences. Python checks exact
+nodes encodes the other 410,516 guard occurrences. Makoto checks exact
 re-expansion to the original event tuples before emitting Lean literals.
 [HeapPrefix](HeapPrefix.lean) checks the dictionary, the contiguous wire
 offsets and the contents and lifetime witnesses of the anchors. Each raw
@@ -61,11 +61,11 @@ reservations observed after the first SUB are live from that model exit
 through the rest of the probe. All 28 stack headers have a permitted guard
 inside their borrow and no permission before opening or after closing.
 [Kernel controls](HeapPrefixControls.lean) change a dictionary leaf, tree
-shape, wire offset, release gap and stack identity after Python validation.
+shape, wire offset, release gap and stack identity after Makoto validation.
 
 ## Inlined GMP reads in the observer
 
-A [separate capture](sail_heap_bank.py) additionally records two slices
+A [separate capture](sail_heap_bank.sh) additionally records two slices
 of the private Darwin ARM64 executable. They are 21 words around the
 `step_vector` call in the per-step register sampler and 28 words from its
 callee. Apple Clang 21.0.0 inlined both `mpz_getlimbn` calls at this site.
@@ -74,7 +74,7 @@ return-side sign test. It interprets the heap-read paths after a successful
 return, including the 32-bit subtraction, carry and zero flag test selecting
 the second limb. It proves header and limb bounds for any checked guard
 with a nonnegative used count. For zero used limbs the path only reads the
-size field and supplies two zero words. The Python replay observed this
+size field and supplies two zero words. The original replay observed this
 case in all 3,072 sampled vector registers. It also rejects each of 1,568
 single-bit changes to the two captured slices.
 
@@ -82,7 +82,7 @@ The proof assumes the helper returns the observed header, that no intervening
 write changes it or its limbs, and that the output bank is separate. It
 projects the relevant loads and result sources, omitting the frame, the
 monitor internals and observer stores. Other GMP routines, allocator
-implementation, coverage of the C hooks, identity tags, the Python projection
+implementation, coverage of the C hooks, identity tags, the Makoto projection
 and the connection between the compiled model and architectural Sail remain
 trust boundaries. The 96 steps are a separate prefix execution. Transient
 lifetime coverage of the remaining 20,069,883 instructions remains open.
@@ -99,13 +99,13 @@ use a fresh proof directory. An archived run supplies only bounded data.
 export SDKROOT="$(xcrun --show-sdk-path)"
 export PATH="/usr/bin:$PATH"
 sh "$d/heap_guards/test.sh"
-"$py" -OB "$d/sail_heap_prefix.py" --build "$work/steps/model" \
+sh "$d/sail_heap_prefix.sh" --build "$work/steps/model" \
   --request "$work/request" --run "$work/entry-heap" \
   --output "$work/entry-heap-proof" --lean-bin "$LEAN_BIN"
 MAKOTO_TEST_PREFIX_RUN="$work/entry-heap" \
   MAKOTO_TEST_PREFIX_LEAN="$work/entry-heap-proof/lean" \
-  MAKOTO_TEST_LEAN_BIN="$LEAN_BIN" "$py" -OB "$d/sail_heap_prefix.py" --controls
-"$py" -OB "$d/sail_heap_bank.py" --build "$work/steps/model" \
+  MAKOTO_TEST_LEAN_BIN="$LEAN_BIN" sh "$d/sail_heap_prefix.sh" --controls
+sh "$d/sail_heap_bank.sh" --build "$work/steps/model" \
   --request "$work/request" --run "$work/entry-bank" \
   --output "$work/entry-bank-proof" --lean-bin "$LEAN_BIN"
 ```

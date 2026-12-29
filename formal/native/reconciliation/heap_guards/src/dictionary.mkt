@@ -1,0 +1,149 @@
+// This decoder consumes the serialized dictionary without access to
+// the compressor's keys, memo table, tree builder or guard bounds.
+use std::little_endian::load64;
+use std::little_endian::store_uint;
+use std::byte_writer::writer;
+use std::byte_writer::Writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::bytes::equal;
+
+fn offset(chunks: &[u8], i: usize) -> Option<usize> {
+    if i >= chunks.len()/16 { return None; }
+    let p = 16*i;
+    if p > chunks.len() || chunks.len()-p < 16 { return None; }
+    Some(load64(&chunks,p) as usize)
+}
+
+// Return the first unconsumed event. Restrict children to earlier nodes
+// and account for every leaf in the supplied order, including duplicates.
+fn block(events: &[u8], chunks: &[u8], nodes: &[u8], index: usize, pos: usize, depth: usize)
+    -> Option<usize> decreases depth
+{
+    if depth == 0 || index >= nodes.len()/40 || pos >= events.len()/72 { return None; }
+    let p = 40*index;
+    if p > nodes.len() || nodes.len()-p < 40 { return None; }
+    let n = load64(&nodes,p) as usize;
+    if n == 0 || n > events.len()/72-pos { return None; }
+    if n == 1 {
+        let k = offset(&chunks,load64(&nodes,p+8) as usize)?;
+        if k >= events.len()/72 { return None; }
+        let i = k*72;
+        let j = pos*72;
+        if i > events.len() || events.len()-i < 72 || j > events.len() || events.len()-j < 72 ||
+           !equal(&events[i..i+72],&events[j..j+72]) { return None; }
+        return Some(pos+1);
+    }
+    let a = load64(&nodes,p+24) as usize;
+    let b = load64(&nodes,p+32) as usize;
+    if a >= index || b >= index { return None; }
+    let next = block(&events,&chunks,&nodes,a,pos,depth-1)?;
+    let stop = block(&events,&chunks,&nodes,b,next,depth-1)?;
+    if stop < pos || stop-pos != n { return None; }
+    Some(stop)
+}
+
+fn push(items: &mut Vec<usize>, time: usize) -> Option<()> uses alloc {
+    let ready = vec_try_reserve(&mut items,1);
+    if !ready { return None; }
+    vec_push(&mut items,time);
+    Some(())
+}
+
+pub fn expand(events: &[u8], wire: &[u8]) -> Option<Vec<usize>> {
+    if events.len() == 0 || events.len()%72 != 0 || wire.len() < 8 { return None; }
+    let count = load64(&wire,0) as usize;
+    let n = events.len()/72;
+    if count == 0 || count > n || count > (wire.len()-8)/16 { return None; }
+    let end = 8+16*count;
+    if end > wire.len() || (wire.len()-end)%40 != 0 { return None; }
+    compare(&events,&wire[8..end],&wire[end..wire.len()])
+}
+
+fn compare(events: &[u8], chunks: &[u8], nodes: &[u8]) -> Option<Vec<usize>> uses alloc {
+    let n = events.len()/72;
+    let count = chunks.len()/16;
+    let mut pos = 0usize;
+    let mut selected: Vec<usize> = vec_new();
+    push(&mut selected,0)?;
+    for i in 0usize..count {
+        let index = offset(&chunks,i)?;
+        if index != pos || pos >= n { return None; }
+        pos += 1;
+        push(&mut selected,pos)?;
+        let p = 16*i;
+        if p > chunks.len() || chunks.len()-p < 16 { return None; }
+        let root = load64(&chunks,p+8) as usize;
+        if root > 0 { pos = block(&events,&chunks,&nodes,root-1,pos,24)?; }
+    }
+    if pos != n { return None; }
+    push(&mut selected,n+1)?;
+    std::permutation::sparse_inverse(&selected,n+2)
+}
+
+fn store(out: &mut Writer, x: u64, width: usize) -> Option<()> uses alloc {
+    if width == 0 || width > 8 { return None; }
+    let mut bytes = [0u8;8];
+    let ok = store_uint(&mut bytes,0,width,x as u128);
+    if !ok { return None; }
+    put(&mut out,&bytes[0..width]);
+    Some(())
+}
+
+fn save(dir: &[u8], name: &[u8], out: Writer) -> Option<()> uses alloc,fs {
+    let raw = finish(out)?;
+    let file = match std::path::join(&dir,&name) { Ok(p) => p, Err(_) => { return None; }, };
+    match std::fs::write_new(&file,&raw) { Ok(_) => Some(()), Err(_) => None, }
+}
+
+pub fn projection(wire: &[u8], times: &[usize], cuts: &[u8], dir: &[u8]) -> Option<Vec<u8>> {
+    if wire.len() < 8 { return None; }
+    if load64(&wire,0) != 31520 || wire.len() != 8+16*31520+40*7997 {
+        eprint_bytes(b"different guard dictionary shape\n");
+        return None;
+    }
+    if times.len() != 442036+2 || cuts.len() != 40*96 { return None; }
+    let mut chunks = writer();
+    let mut nonempty = 0u64;
+    for i in 0usize..31520 {
+        let p = 8+16*i;
+        if p > wire.len() || wire.len()-p < 16 || nonempty >= 65536 { return None; }
+        let root = load64(&wire,p+8);
+        if root > 0 { nonempty += 1; }
+        store(&mut chunks,load64(&wire,p),4)?;
+        store(&mut chunks,root,2)?;
+    }
+    let mut nodes = writer();
+    for i in 0usize..7997*5 {
+        let p = 8+16*31520+8*i;
+        if p > wire.len() || wire.len()-p < 8 { return None; }
+        store(&mut nodes,load64(&wire,p),2)?;
+    }
+    let mut points = writer();
+    for i in 0usize..96 {
+        let p = 40*i;
+        if p > cuts.len() || cuts.len()-p < 40 { return None; }
+        let start = load64(&cuts,p) as usize;
+        let model = load64(&cuts,p+8) as usize;
+        let stop = load64(&cuts,p+16) as usize;
+        if start >= model || model >= stop || stop >= times.len() ||
+           times[start+1] == 0 || times[model+1] == 0 { return None; }
+        store(&mut points,(times[start+1]-1) as u64,2)?;
+        store(&mut points,(times[model+1]-1) as u64,2)?;
+        store(&mut points,times[stop] as u64,2)?;
+        store(&mut points,start as u64,4)?;
+        store(&mut points,model as u64,4)?;
+        store(&mut points,stop as u64,4)?;
+        store(&mut points,load64(&cuts,p+24),8)?;
+        store(&mut points,load64(&cuts,p+32),4)?;
+    }
+    save(&dir,b"chunks",chunks)?;
+    save(&dir,b"nodes",nodes)?;
+    save(&dir,b"points",points)?;
+    let mut out = writer();
+    put(&mut out,b"{\"anchors\":31520,\"nodes\":7997,\"reservations\":12483,\"repeated\":410516,\"chunks\":");
+    number(&mut out,nonempty);
+    put(&mut out,b"}");
+    finish(out)
+}

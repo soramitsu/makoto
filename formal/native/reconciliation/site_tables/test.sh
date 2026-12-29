@@ -100,3 +100,97 @@ done
 jq '.[1][0]=false' sites >bad
 reject coverage rows "$coverage" labels bad bits
 echo 'Matched 11,235 ordered witnesses and rejected altered callers, program order and gates.'
+
+# Compare every hand-off using digests from the previous readers.
+jq -cn -f "$here/availability.jq" > inputs
+for field in programs locations traces labels sites events; do
+    jq -c ".$field" inputs > "$field"
+done
+jq -r .source inputs > paths
+echo 'def shape22 : Shape := ⟨.any, fun e allowed => test' > scalar
+"$bin" shapes scalar > guards
+test "$(cat guards)" = '{"22":"any"}'
+jq -cn '[range(26)|"helper_\(.)"]+["helper_0"]' > rules
+jq -r 'to_entries[]|select(.key<26)|"def rule\(.key) : Rule := \(.value)"' rules > source
+"$bin" rules rules source > count
+test "$(cat count)" = 26
+"$bin" events events paths > count
+test "$(cat count)" = 35
+"$bin" scan programs locations traces guards > scan
+jq -sc '.' scan labels sites > first
+"$bin" split first > available
+matches available e679035b1f6682e8b5da83e5381734caab09bebfa59d2ead2b4fd4688d4bd6c4
+jq -c --slurpfile a available '[$a[0][2],.labels,.sites,.events,[],[],[],.headers]' inputs > second
+"$bin" resolve-guards second paths > guarded
+matches guarded ff7759454841bb71d9639d5ef03ca090d49e9d208aed5c9249e5eeabdfa1cfc7
+jq -c --slurpfile a guarded '[$a[0][1],.labels,.sites,.events,.programs,[],[],.calls]' inputs > third
+"$bin" resolve-helpers third paths > builtin
+matches builtin 12a2fd0f72f4efac54b869c90c8656cf7ba77d3581528d5c25b899c43c3719d5
+jq -c --slurpfile a builtin '[$a[0][1],.labels,.sites,.events,.programs,.locations,.traces,[]]' inputs > fourth
+"$bin" resolve-replies fourth paths > replies
+jq -jc '.[0]' replies > selected
+matches selected 79a7f63883b659c4ed6c9dd0dea5b11cdb06cffeafff7785dc55257352ff31e3
+"$bin" reply selected "$here/InnerReplyRows.lean.in" > actual
+matches actual cb0696efea5e7910aaf6fe6454f9272d72f56f7d250b5c03cbd3be8213abb2ac
+jq -sc '[.[0],.[1],.[2][1],.[3][0],.[4][0],.[5]]' labels sites available guarded builtin selected > pages
+"$bin" partition pages > partition
+matches partition 73ae7d1b3bad5f08918bfe9f73c1d390383e5715cdd9673c86eadc55a87ac059
+jq -c '.[0]' available > bits
+"$bin" coverage partition "$coverage" labels sites bits > actual
+matches actual 0d5e131f5784f87cc38e48c809e5490f7c19b3ae718f7c06dc2212253cd6aacb
+
+cat > oracles <<'LEAN'
+def e13 : Expr := .oracle "first_bitmasks" 5 e0 e1 e5 e5 e5
+def e15 : Expr := .oracle "carry" 0 e5 e5 e5 e5 e5
+def e16 : Expr := .oracle "first_a32_carry" 2 e35 e11 e5 e5 e5
+def e17 : Expr := .oracle "second_t32_carry" 2 e9 e1 e5 e5 e5
+def e18 : Expr := .oracle "first_shift_tuple" 2 e13 e4 e5 e5 e5
+def e19 : Expr := .oracle "rounding" 1 e2 e5 e5 e5 e5
+def e20 : Expr := .oracle "round_mode" 1 e6 e5 e5 e5 e5
+def e21 : Expr := .oracle "zUnpredictable_WBOVERLAPST" 0 e5 e5 e5 e5 e5
+def e22 : Expr := .oracle "fpcr" 0 e5 e5 e5 e5 e5
+def e23 : Expr := .oracle "fpscr" 0 e5 e5 e5 e5 e5
+def e24 : Expr := .oracle "vfp_imm" 2 e17 e30 e5 e5 e5
+def e25 : Expr := .oracle "vfp_imm" 2 e14 e38 e5 e5 e5
+def e26 : Expr := .oracle "vfp_imm" 2 e15 e6 e5 e5 e5
+def e137 : Expr := .oracle "half" 2 e111 e2 e5 e5 e5
+def e138 : Expr := .oracle "one" 2 e111 e3 e5 e5 e5
+def e139 : Expr := .oracle "two" 2 e111 e7 e5 e5 e5
+def e523 : Expr := .oracle "first_bitmasks" 5 e111 e2 e5 e5 e5
+def e569 : Expr := .oracle "first_bitmasks" 5 e111 e2 e5 e5 e5
+def e570 : Expr := .oracle "second_bitmasks" 5 e111 e2 e5 e5 e5
+LEAN
+requests="$here/InnerReplyRequests.lean.in"
+"$bin" library oracles "$requests" > actual
+matches actual e6e42d1adf91376a5924281ed360b3330d5ecafab7eb1889a66863e076f8a3c7
+for edit in 's/e15 : Expr := .oracle "carry" 0/e15 : Expr := .oracle "carry" 4/' \
+            's/imm" 2 e14 e38/imm" 2 e14 e37/' 's/"fpcr"/"unknown"/' \
+            '/^def e523 /d' 's/e35 e11/e35/' 's/def e21/opaque e21/'; do
+    sed "$edit" oracles > bad
+    reject library bad "$requests"
+done
+sed 's/def rule25/def rule7/' source > bad
+reject rules rules bad
+for edit in 's/Undefined/Other/' 's/32,.helper/33,.helper/' 's/,e5,"assert"/,e6,"assert"/' \
+            's/def chunk32/def chunk0/'; do
+    sed "$edit" paths > bad
+    reject events events bad
+done
+jq -c '.[2][0][0]=false' first > bad
+reject split bad
+jq -c '.[7][32][2]=0' second > bad
+reject resolve-guards bad paths
+jq -c '.[7][32][1][315]=0' third > bad
+reject resolve-helpers bad paths
+for edit in '.[0][0][4]=[]' '.[0][0][0]="missing"' '.[0][0][3]=2' \
+            '.[2][-1][0]=false' '.[4][4526]=[[],["w0"]]' '.[5][1][2]=142' \
+            '.[6][1][1]=["reply"]' '.[3][34][1][1]=320' 'del(.[0][-1])'; do
+    jq -c "$edit" fourth > bad
+    reject resolve-replies bad paths
+done
+for edit in '.[2][1]=.[2][0]' 'del(.[4][-1])' '.[3][0][1]=0' '.[5][0][3]=5' \
+            '.[4][1][4]="sve"'; do
+    jq -c "$edit" pages > bad
+    reject partition bad
+done
+echo 'Matched 339 reply tickets, all four availability tables and 11,235 ordered choices.'

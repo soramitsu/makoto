@@ -1295,6 +1295,9 @@ fn one_bit_staggers_short_and_deep_cuts_in_reflected_cells() {
         (7, 3, 3, 64),
         (7, 3, 1, 16),
         (7, 4, 57, 128),
+        (7, 1, 19, 32),
+        (7, 4, 19, 32),
+        (7, 5, 7, 8),
         (7, 6, 3, 64),
         (7, 7, 7, 64),
         (7, 4, 205, 512),
@@ -1311,6 +1314,7 @@ fn one_bit_staggers_short_and_deep_cuts_in_reflected_cells() {
         (9, 1, 43, 128),
         (9, 6, 11, 25),
         (9, 6, 31, 64),
+        (10, 3, 3, 16),
         (10, 5, 1, 48),
         (10, 2, 2, 5),
         (10, 1, 1, 8),
@@ -1321,8 +1325,8 @@ fn one_bit_staggers_short_and_deep_cuts_in_reflected_cells() {
             let pivot = (1u64 << (width - 2)) + grid;
             let (block, cell, radius, limit) = if depth == 7 {
                 (80, grid, 5 * grid, 3_072)
-            } else if depth == 8 {
-                // The cut near 3/16 comes after both center probes.
+            } else if depth == 8 || (depth == 10 && part == 3) {
+                // The cuts near 3/16 follow both center probes.
                 (1200, 1u64 << (width - 11), grid / 4, 30_720)
             } else if depth == 9 && part == 31 {
                 // The probe just below the midpoint follows both
@@ -1349,19 +1353,21 @@ fn one_bit_staggers_short_and_deep_cuts_in_reflected_cells() {
 }
 
 #[test]
-fn one_bit_checks_the_outer_quarter_after_the_last_flat_pass() {
+fn one_bit_staggers_end_cells_after_the_last_flat_pass() {
     // Neither pair crosses a binary grid line. The first straddles
-    // the flat cut near 1/3 and the second straddles 13/16.
+    // the flat cut near 1/3. The second needs a later cut.
     for width in [32, 64] {
         let step = 1u64 << (width - 11);
         let a = 201 * step + 10 * step / 32;
-        let b = 1207 * step + 13 * step / 16;
-        let d = step / 256;
-        let targets = [a - d, a + d, b - d, b + d];
-        let max = u64::MAX >> (64 - width);
-        for ys in [targets, targets.map(|y| max - y)] {
-            let points = std::array::from_fn(|i| [0x1734_0011 + i as u64 * 0x2000_0000, ys[i]]);
-            check_four_one_bit_guards(width, points, 20_480);
+        for (cell, part, limit) in [(1207, 104, 20_480), (1200, 42, 24_576), (1207, 35, 24_576)] {
+            let b = cell * step + part * step / 128;
+            let d = step / 256;
+            let targets = [a - d, a + d, b - d, b + d];
+            let max = u64::MAX >> (64 - width);
+            for ys in [targets, targets.map(|y| max - y)] {
+                let points = std::array::from_fn(|i| [0x1734_0011 + i as u64 * 0x2000_0000, ys[i]]);
+                check_four_one_bit_guards(width, points, limit);
+            }
         }
     }
 }
@@ -1525,6 +1531,7 @@ fn one_bit_splits_narrow_pairs_across_a_shared_block() {
             (54, 5, 6),
             (54, 63, 64),
             (52, 6, 25),
+            (52, 11, 24),
             (52, 205, 256),
         ] {
             let cut = cell * step + (u128::from(step) * p / q) as u64;
@@ -2009,8 +2016,8 @@ fn one_bit_refines_thirds_on_retry_and_behind_a_shared_guard() {
 
 #[test]
 fn one_bit_limits_the_fine_grid_when_both_changes_are_visible() {
-    check_pair_budget(32, [0x2812_3456, 0x93ab_cdef], 1_968);
-    check_pair_budget(16, [0x2812, 0x93ab], 1_936);
+    check_pair_budget(32, [0x2812_3456, 0x93ab_cdef], 1_904);
+    check_pair_budget(16, [0x2812, 0x93ab], 1_872);
 }
 
 #[test]

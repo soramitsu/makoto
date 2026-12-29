@@ -1,0 +1,574 @@
+// Join the lexical source events and generated C events with the selector
+// and exception tables. Predicate reconstruction precedes this stage.
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::bytes::find;
+use std::bytes::concat;
+use std::bytes::occurrences;
+use std::byte_fields::trim_ascii;
+use std::byte_fields::identifier;
+use std::byte_fields::digit_run;
+use std::byte_fields::line;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::entry;
+use std::byte_pool::size;
+use std::byte_pool::locate;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::decimal::parse_u64;
+use std::json::item;
+use std::json::is_value;
+use std::json::count;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::boolean;
+use std::json_value::array_offsets;
+use std::json_value::encoded;
+use std::json_value::same;
+use std::json_string::encode;
+use std::json_text::compact;
+use std::source_text::words;
+use std::template::named_captures;
+use std::file_args::read_argument;
+
+fn quote(out: &mut Writer, text: &[u8]) -> Option<()> uses alloc {
+    let q = encode(&text)?;
+    put(&mut out,&q);
+    Some(())
+}
+
+fn ident(s: &[u8]) -> bool {
+    match identifier(&s,0) {
+        Some(t) => t.start == 0 && t.end == s.len(),
+        None => false,
+    }
+}
+
+// Match repeated return values, cleanup targets and exception labels by
+// name. A capture may not consume another declaration or statement.
+fn binds(raw: &[u8], template: &[u8]) -> Option<()> uses alloc {
+    let text = words(&raw)?;
+    let fields = named_captures(&text,&template)?;
+    for i in 0usize..fields.values.len() {
+        if i >= fields.names.len() || i >= fields.values.len() { return None; }
+        if starts_with(&fields.names[i],b"z") {
+            if fields.values[i].len() < 2 || !starts_with(&fields.values[i],b"z") ||
+               !ident(&fields.values[i]) { return None; }
+        } else {
+            let s = digit_run(&fields.values[i],0,10)?;
+            if s.start != 0 || s.end != fields.values[i].len() { return None; }
+        }
+    }
+    Some(())
+}
+
+fn source_line(text: &[u8], number: usize, expected: &[u8]) -> Option<()> {
+    let mut pos = 0usize;
+    if number == 0 { return None; }
+    for i in 1usize..number {
+        let next = find(&text,b"\n",pos);
+        if next >= text.len() { return None; }
+        pos = next+1;
+    }
+    let row = line(&text,pos)?;
+    let span = trim_ascii(&text[row.start..row.end]);
+    if span.start > span.end || span.end > row.end-row.start { return None; }
+    if !equal(&text[row.start+span.start..row.start+span.end],&expected) { return None; }
+    Some(())
+}
+
+fn special(d: &[u8], text: &[u8], builtins: &[u8], base: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let vl = b"type is_VL('vl : Int) -> Bool = ('vl in {128, 256, 512, 1024, 2048})";
+    let end = b"function EndOfInstruction () = {\n    throw(Error_ExceptionTaken())\n}";
+    let stop = b"function Unreachable () = {\n    assert(false)\n}";
+    let set = b"function SetBTypeCompatible x = {\n    BTypeCompatible = x\n}";
+    if find(&text,&vl,0) >= text.len() || find(&text,&end,0) >= text.len() ||
+       find(&text,&stop,0) >= text.len() || find(&text,&set,0) >= text.len() { return None; }
+    source_line(&builtins,52,b"throw(Error_ExceptionTaken())")?;
+    source_line(&base,4096,b"assert(false)")?;
+    if !is_value(&d,item(&d,0,0),b"[[[\"ExceptionTaken\",\"\",\"src/builtins.sail:52.4-52.33\",0]],[]]") {
+        return None;
+    }
+    let target = string(&d,item(&d,0,1))?;
+    if !starts_with(&target,b"zError_ExceptionTaken(") { return None; }
+    let fail = string(&d,item(&d,0,2))?;
+    let setter = string(&d,item(&d,0,3))?;
+    binds(&fail,b"unit zUnreachable(unit @zarg@) { __label__ end_function_@ret@, end_block_exception_@err@; unit @zv@; @zv@ = sail_assert(false, \"src/v8_base.sail:4096.16-4096.17\"); end_function_@ret@: ; return @zv@; end_block_exception_@err@: ; return UNIT; }")?;
+    binds(&setter,b"unit zSetBTypeCompatible(bool zx) { __label__ end_function_@ret@, end_block_exception_@err@; unit @zv@; zBTypeCompatible = zx; @zv@ = UNIT; end_function_@ret@: ; return @zv@; end_block_exception_@err@: ; return UNIT; }")?;
+    copy(b"ok\n")
+}
+
+fn terminal(tail: &[u8]) -> Option<()> {
+    let mut pos = 0usize;
+    while pos < tail.len()
+        decreases tail.len()-pos
+    {
+        let r = line(&tail,pos)?;
+        if r.next <= pos || r.next > tail.len() { return None; }
+        let span = trim_ascii(&tail[r.start..r.end]);
+        if span.start > span.end || span.end > r.end-r.start { return None; }
+        let a = r.start+span.start;
+        let b = r.start+span.end;
+        if a > b || b > tail.len() { return None; }
+        if !equal(&tail[a..b],b"}") && !equal(&tail[a..b],b"},") &&
+           !equal(&tail[a..b],b"};") && !equal(&tail[a..b],b"()") &&
+           !equal(&tail[a..b],b"_ => ()") && !equal(&tail[a..b],b"_ => {") &&
+           !equal(&tail[a..b],b"assert(false)") { return None; }
+        pos = r.next;
+    }
+    Some(())
+}
+
+// A selected arm carries the source path after any ConditionPassed
+// gate. Match both the selector and the branch polarity in order.
+fn selected(d: &[u8], a: usize, expected: usize, start: usize) -> Option<()> uses alloc {
+    let path = array_offsets(&d,a)?;
+    let guards = array_offsets(&d,expected)?;
+    if start > path.len() || path.len()-start != guards.len() { return None; }
+    for i in 0usize..guards.len() {
+        if start > path.len() || i >= guards.len() || i >= path.len()-start { return None; }
+        let p = path[start+i];
+        let test = item(&d,p,0);
+        let q = guards[i];
+        let value = string(&d,item(&d,test,1))?;
+        if count(&d,p)? != 3 || count(&d,test)? != 2 || count(&d,q)? != 3 ||
+           !same(&d,item(&d,test,0),item(&d,q,0)) ||
+           parse_u64(&value)? != unsigned(&d,item(&d,q,1))? ||
+           boolean(&d,item(&d,p,2))? != boolean(&d,item(&d,q,2))? { return None; }
+    }
+    Some(())
+}
+
+
+fn call(d: &[u8], row: &[usize], multi: usize, n: usize) -> Option<bool> uses alloc {
+    if row.len() != 9 { return None; }
+    let a = row[3];
+    let b = row[7];
+    let first = item(&d,a,0);
+    let gate = is_value(&d,item(&d,first,0),b"\"ConditionPassed()\"");
+    let start = if gate { 1usize } else { 0usize };
+    if is_value(&d,multi,b"null") {
+        if count(&d,a)? != start || count(&d,b)? != start { return None; }
+    } else {
+        if boolean(&d,item(&d,multi,1))? != gate { return None; }
+        selected(&d,a,item(&d,item(&d,multi,3),n),start)?;
+    }
+    if gate {
+        if !boolean(&d,item(&d,first,2))? || !boolean(&d,item(&d,item(&d,b,0),2))? ||
+           !is_value(&d,row[8],b"[\"condition\"]") { return None; }
+    }
+    Some(gate)
+}
+
+fn setter(out: &mut Writer, d: &[u8], value: usize, target: usize, detail: usize)
+    -> Option<()> uses alloc {
+    let raw = string(&d,item(&d,detail,0))?;
+    let body = string(&d,target)?;
+    let read = concat(b"zSetBTypeCompatible(",&raw)?;
+    let call = concat(&read,b");")?;
+    if !ident(&raw) || occurrences(&body,&call) != 1 { return None; }
+    put(&mut out,b"[\"compatible\",");
+    if equal(&raw,b"true") {
+        if !is_value(&d,value,b"\"SetBTypeCompatible(true)\"") { return None; }
+        put(&mut out,b"[\"num\",1]");
+    } else {
+        let arg = item(&d,detail,1);
+        if is_value(&d,value,b"\"SetBTypeCompatible(BTypeCompatible_PACIXSP())\"") {
+            if !is_value(&d,arg,b"\"zBTypeCompatible_PACIXSP(UNIT)\"") { return None; }
+            put(&mut out,b"[\"reply\",\"BTypeCompatible_PACIXSP\"]");
+        } else {
+            let operand = string(&d,arg)?;
+            let fields = std::byte_pattern::full_match(&operand,b"zBTypeCompatible_BTI(@w@)")?;
+            let val = item(&d,detail,2);
+            if fields.len() != 1 || !is_value(&d,value,b"\"SetBTypeCompatible(BTypeCompatible_BTI(op2[2 .. 1]))\"") ||
+               val >= d.len() || d[val] != 91 { return None; }
+            put(&mut out,b"[\"reply\",\"BTypeCompatible_BTI\",");
+            put_json(&mut out,&d,val)?;
+            put(&mut out,b"]");
+        }
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn source_span(d: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc {
+    let text = string(&d,pos)?;
+    let hit = std::byte_pattern::search(&text,b"\"src/@*@\"",0)?;
+    if hit.start >= text.len() || hit.end > text.len() || hit.start >= hit.end || hit.end-hit.start <= 2 ||
+       occurrences(&text,b"\"src/") != 1 { return None; }
+    copy(&text[hit.start+1..hit.end-1])
+}
+
+enum Branch { At(u64), Fallback, Early }
+
+fn branch(d: &[u8], row: &[usize], next: usize, pos: usize, sites: usize, defaults: usize)
+    -> Option<Branch> uses alloc {
+    let tests = array_offsets(&d,sites)?;
+    let fallback = array_offsets(&d,defaults)?;
+    if row.len() != 9 { return None; }
+    for i in 0usize..tests.len() {
+        if i >= tests.len() { return None; }
+        let trial = tests[i];
+        if unsigned(&d,item(&d,trial,0))? != pos as u64 { continue; }
+        if !is_value(&d,item(&d,next,0),b"\"call\"") ||
+           !same(&d,row[3],item(&d,next,3)) || !same(&d,row[7],item(&d,next,7)) {
+            return None;
+        }
+        return Some(Branch::At(unsigned(&d,item(&d,trial,1))?));
+    }
+    for i in 0usize..fallback.len() {
+        if i >= fallback.len() { return None; }
+        if unsigned(&d,fallback[i])? == pos as u64 { return Some(Branch::Fallback); }
+    }
+    Some(Branch::Early)
+}
+
+fn push_items(out: &mut Writer, d: &[u8], pos: usize, first: bool) -> Option<bool> uses alloc {
+    let rows = array_offsets(&d,pos)?;
+    let mut empty = first;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if !empty { put(&mut out,b","); }
+        put_json(&mut out,&d,rows[i])?;
+        empty = false;
+    }
+    Some(empty)
+}
+
+fn inventory(d: &[u8], pos: usize) -> Option<Pool> uses alloc {
+    let rows = array_offsets(&d,pos)?;
+    let mut out = pool();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = string(&d,rows[i])?;
+        let id = intern(&mut out,&name)?;
+        if id != i { return None; }
+    }
+    Some(out)
+}
+
+fn action(out: &mut Writer, d: &[u8], row: &[usize], kind: &[u8], extra: usize,
+          errors: &[usize], n: usize, thrown: &Pool, special: &Pool, index: usize)
+    -> Option<usize> uses alloc {
+    if row.len() != 9 { return None; }
+    let source = row[1];
+    let target = row[5];
+    match locate(&thrown,&kind) {
+        Some(_) => {
+            if n >= errors.len() { return None; }
+            let error = errors[n];
+            if !same(&d,row[0],item(&d,error,0)) || !same(&d,source,item(&d,error,1)) ||
+               !same(&d,source,target) || count(&d,error)? != 4 { return None; }
+            put(&mut out,b"[\"error\",");
+            put_json(&mut out,&d,row[0])?;
+            put(&mut out,b",");
+            put_json(&mut out,&d,source)?;
+            put(&mut out,b",");
+            put_json(&mut out,&d,item(&d,error,2))?;
+            put(&mut out,b"]");
+            return Some(n+1);
+        },
+        None => {},
+    }
+    let ty = locate(&special,&kind)?;
+    if equal(&kind,b"EndOfInstruction") {
+        let code = string(&d,target)?;
+        if !is_value(&d,source,b"\"EndOfInstruction()\"") ||
+           find(&code,b"zEndOfInstruction(UNIT);",0) >= code.len() { return None; }
+        put(&mut out,b"[\"error\",\"ExceptionTaken\",\"\",\"src/builtins.sail:52.4-52.33\"]");
+    } else if equal(&kind,b"Unreachable") {
+        let code = string(&d,target)?;
+        if !is_value(&d,source,b"\"Unreachable()\"") ||
+           find(&code,b"zUnreachable(UNIT);",0) >= code.len() { return None; }
+        put(&mut out,b"[\"failed\",\"src/v8_base.sail:4096.16-4096.17\"]");
+    } else if equal(&kind,b"SetBTypeCompatible") {
+        setter(&mut out,&d,source,target,extra)?;
+    } else {
+        put(&mut out,b"[\"helper\",");
+        quote(&mut out,&kind)?;
+        put(&mut out,b",");
+        number(&mut out,index as u64);
+        put(&mut out,b"]");
+    }
+    Some(n)
+}
+
+fn decoder(out: &mut Writer, d: &[u8], pos: usize, thrown: &Pool, special: &Pool, insert: &[u8], offset: usize)
+    -> Option<usize> uses alloc {
+    let name = string(&d,item(&d,pos,0))?;
+    if !starts_with(&name,b"zdecode_") { return None; }
+    let tail = string(&d,item(&d,pos,1))?;
+    terminal(&tail)?;
+    let multi = item(&d,pos,2);
+    let exits = array_offsets(&d,item(&d,pos,3))?;
+    let messages = array_offsets(&d,item(&d,pos,4))?;
+    let selected_checks = item(&d,pos,5);
+    let defaults = item(&d,pos,6);
+    let mut records = writer();
+    let mut tests = writer();
+    let mut erased = writer();
+    let mut empty = true;
+    let mut gate = false;
+    let mut error = 0usize;
+    let mut calls = 0usize;
+    let mut early = 0usize;
+    let mut checks = 0usize;
+    let mut misses = 0usize;
+    let mut assertions = 0usize;
+    put(&mut out,b"[[[");
+    for i in 0usize..messages.len() {
+        if i >= messages.len() { return None; }
+        let row = array_offsets(&d,messages[i])?;
+        if row.len() != 9 || !same(&d,row[0],row[4]) { return None; }
+        let kind = string(&d,row[0])?;
+        if equal(&kind,b"call") {
+            let yes = call(&d,&row,multi,calls)?;
+            if calls == usize::MAX || (calls != 0 && gate != yes) { return None; }
+            calls += 1;
+            gate = yes;
+            continue;
+        }
+        let detail = row[8];
+        let extra = item(&d,detail,2);
+        empty = push_items(&mut erased,&d,item(&d,detail,1),empty)?;
+        if equal(&kind,b"assert") {
+            let span = source_span(&d,item(&d,extra,1))?;
+            let next = if i+1 < messages.len() { messages[i+1] } else { d.len() };
+            let category = branch(&d,&row,next,assertions,selected_checks,defaults)?;
+            if assertions == usize::MAX { return None; }
+            assertions += 1;
+            match category {
+                Branch::At(idx) => {
+                    if idx != calls as u64 || checks == usize::MAX { return None; }
+                    if checks > 0 { put(&mut tests,b","); }
+                    checks += 1;
+                    put(&mut tests,b"[");
+                    number(&mut tests,idx);
+                    put(&mut tests,b",");
+                    put_json(&mut tests,&d,item(&d,extra,0))?;
+                    put(&mut tests,b",");
+                    quote(&mut tests,&span)?;
+                    put(&mut tests,b"]");
+                    continue;
+                },
+                Branch::Fallback => {
+                    if !is_value(&d,item(&d,extra,0),b"[\"num\",0]") ||
+                       !is_value(&d,row[1],b"\"false\"") || is_value(&d,multi,b"null") ||
+                       misses == usize::MAX { return None; }
+                    misses += 1;
+                    continue;
+                },
+                Branch::Early => {},
+            }
+        }
+        if calls != 0 || early == usize::MAX { return None; }
+        if early != 0 { put(&mut out,b","); put(&mut records,b","); }
+        early += 1;
+        put(&mut out,b"[");
+        put_json(&mut out,&d,item(&d,detail,0))?;
+        put(&mut out,b",");
+        if equal(&kind,b"assert") {
+            let span = source_span(&d,item(&d,extra,1))?;
+            put(&mut out,b"[\"require\",");
+            put_json(&mut out,&d,item(&d,extra,0))?;
+            put(&mut out,b",");
+            quote(&mut out,&span)?;
+            put(&mut out,b"]");
+        } else {
+            error = action(&mut out,&d,&row,&kind,extra,&exits,error,&thrown,&special,i)?;
+        }
+        put(&mut out,b"]");
+        if row.len() != 9 { return None; }
+        put(&mut records,b"[");
+        number(&mut records,unsigned(&d,row[2])?);
+        put(&mut records,b",");
+        number(&mut records,unsigned(&d,row[6])?);
+        put(&mut records,b"]");
+    }
+    if error != exits.len() || checks != count(&d,selected_checks)? ||
+       misses != count(&d,defaults)? || calls == 0 { return None; }
+    if is_value(&d,multi,b"null") {
+        if calls != 1 { return None; }
+    } else {
+        // INSERT also has four lexical arms for unreachable sizes 128
+        // and 256. The exit reader removes those before this join.
+        let arms = count(&d,item(&d,multi,3))?;
+        if equal(&name,&insert) {
+            if calls != 8 || arms != 12 { return None; }
+        } else if arms != calls { return None; }
+        if unsigned(&d,item(&d,multi,0))? != offset as u64 ||
+           unsigned(&d,item(&d,multi,2))? != calls as u64 { return None; }
+    }
+    let checked = finish(tests)?;
+    let spans = finish(records)?;
+    let dropped = finish(erased)?;
+    put(&mut out,b"],[");
+    put(&mut out,&checked);
+    put(&mut out,b"]],[[");
+    put(&mut out,&spans);
+    put(&mut out,b"],[");
+    put(&mut out,&dropped);
+    if gate { put(&mut out,b"],true,"); } else { put(&mut out,b"],false,"); }
+    number(&mut out,calls as u64);
+    put(&mut out,b"]]");
+    Some(calls)
+}
+
+fn rows(d: &[u8], config: &[u8], full: bool) -> Option<Vec<u8>> uses alloc {
+    let insert = string(&config,item(&config,0,0))?;
+    let thrown = inventory(&config,item(&config,0,1))?;
+    let special = inventory(&config,item(&config,0,2))?;
+    let data = array_offsets(&d,0)?;
+    if data.len() == 0 || (full && data.len() != 3909) { return None; }
+    let mut offset = 0usize;
+    let mut unique = pool();
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..data.len() {
+        if i >= data.len() { return None; }
+        let k = string(&d,item(&d,data[i],0))?;
+        let id = intern(&mut unique,&k)?;
+        if id != i { return None; }
+        if i != 0 { put(&mut out,b","); }
+        let count = decoder(&mut out,&d,data[i],&thrown,&special,&insert,offset)?;
+        if count > usize::MAX-offset { return None; }
+        offset += count;
+    }
+    if full && offset != 11235 { return None; }
+    put(&mut out,b"]\n");
+    finish(out)
+}
+
+// Rebind terms to the exact e-indices published by the shared writer.
+// Use complete encoded expressions as keys. Neither shape nor hash alone
+// establishes the identity of a guard or a local read.
+fn reference(out: &mut Writer, d: &[u8], pos: usize, terms: &Pool) -> Option<()> uses alloc {
+    let key = encoded(&d,pos)?;
+    let index = locate(&terms,&key)?;
+    put(&mut out,b"\"e");
+    number(&mut out,index as u64);
+    put(&mut out,b"\"");
+    Some(())
+}
+
+fn tuple_refs(out: &mut Writer, d: &[u8], pos: usize, terms: &Pool) -> Option<()> uses alloc {
+    let xs = array_offsets(&d,pos)?;
+    put(&mut out,b"[");
+    for i in 0usize..xs.len() {
+        if i >= xs.len() || xs[i] >= d.len() { return None; }
+        let p = xs[i];
+        if i != 0 { put(&mut out,b","); }
+        if p < d.len() && d[p] == 91 { reference(&mut out,&d,p,&terms)?; }
+        else { put_json(&mut out,&d,p)?; }
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn events(out: &mut Writer, d: &[u8], pos: usize, terms: &Pool) -> Option<()> uses alloc {
+    let program = item(&d,pos,0);
+    let meta = item(&d,pos,1);
+    let actions = array_offsets(&d,item(&d,program,0))?;
+    let spans = array_offsets(&d,item(&d,meta,0))?;
+    let checks = array_offsets(&d,item(&d,program,1))?;
+    if spans.len() != actions.len() { return None; }
+    put(&mut out,b"[");
+    put_json(&mut out,&d,item(&d,meta,2))?;
+    put(&mut out,b",");
+    put_json(&mut out,&d,item(&d,meta,3))?;
+    put(&mut out,b",[");
+    for i in 0usize..actions.len() {
+        if i >= actions.len() || i >= spans.len() || count(&d,spans[i])? != 2 ||
+           count(&d,actions[i])? != 2 { return None; }
+        if i != 0 { put(&mut out,b","); }
+        let node = actions[i];
+        let span = spans[i];
+        put(&mut out,b"[");
+        number(&mut out,unsigned(&d,item(&d,span,0))?);
+        put(&mut out,b",");
+        number(&mut out,unsigned(&d,item(&d,span,1))?);
+        put(&mut out,b",");
+        reference(&mut out,&d,item(&d,node,0),&terms)?;
+        put(&mut out,b",");
+        tuple_refs(&mut out,&d,item(&d,node,1),&terms)?;
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"],[");
+    for i in 0usize..checks.len() {
+        if i >= checks.len() { return None; }
+        if i != 0 { put(&mut out,b","); }
+        tuple_refs(&mut out,&d,checks[i],&terms)?;
+    }
+    put(&mut out,b"],");
+    put_json(&mut out,&d,item(&d,meta,1))?;
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn table(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let names = inventory(&d,item(&d,0,0))?;
+    let rows = array_offsets(&d,item(&d,0,1))?;
+    let expressions = array_offsets(&d,item(&d,0,2))?;
+    if rows.len() == 0 || rows.len() != size(&names) { return None; }
+    let mut terms = pool();
+    let mut out = writer();
+    put(&mut out,b"{\"expressions\":{");
+    for i in 0usize..expressions.len() {
+        if i >= expressions.len() { return None; }
+        let term = encoded(&d,expressions[i])?;
+        let id = intern(&mut terms,&term)?;
+        if id != i { return None; }
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"\"e");
+        number(&mut out,i as u64);
+        put(&mut out,b"\":");
+        put(&mut out,&term);
+    }
+    put(&mut out,b"},\"events\":{");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = entry(&names,i)?;
+        if i > 0 { put(&mut out,b","); }
+        quote(&mut out,&name)?;
+        put(&mut out,b":");
+        events(&mut out,&d,rows[i],&terms)?;
+    }
+    put(&mut out,b"}}\n");
+    finish(out)
+}
+
+
+fn handle() -> Option<Vec<u8>> uses alloc,fs,env {
+    let mut name = [0u8;32];
+    let n = os_arg(1,&mut name);
+    if n <= 0 { return None; }
+    let mode = copy(&name[0..n as usize])?;
+    let raw = read_argument(2,128*1024*1024)?;
+    let d = compact(&raw)?;
+    if equal(&mode,b"table") { return table(&d); }
+    let src = read_argument(3,64*1024*1024)?;
+    if equal(&mode,b"special") {
+        let builtins = read_argument(4,12*1024*1024)?;
+        let base = read_argument(5,12*1024*1024)?;
+        return special(&d,&src,&builtins,&base);
+    }
+    if equal(&mode,b"rows") || equal(&mode,b"all") {
+        let cfg = compact(&src)?;
+        return rows(&d,&cfg,equal(&mode,b"all"));
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match handle() {
+        Some(out) => { print_bytes(&out); 0 },
+        None => { eprint_bytes(b"invalid decoder paths\n"); 1 },
+    }
+}

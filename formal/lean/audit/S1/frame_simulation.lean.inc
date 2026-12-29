@@ -1,5 +1,6 @@
 import Lean
 import FrameSlotControls
+import FrameSlotRelation
 
 open Lean
 
@@ -11,7 +12,8 @@ run_cmd do
                `FrameSimulation, `FrameRefinement, `FrameControls, `FrameAdmission,
                `FramePending, `FrameCursor, `FrameCharge, `FrameStep, `FrameExecution,
                `FrameCursorControls, `FrameSlot, `FrameSlotOps, `FrameSlotCalls, `FrameSlotDriver,
-               `FrameSlotStep, `FrameSlotHistory, `FrameSlotControls] do
+               `FrameSlotStep, `FrameSlotHistory, `FrameSlotControls, `FrameSlotReflection,
+               `FrameSlotReverse, `FrameSlotExact, `FrameSlotEquivalence, `FrameSlotRelation] do
     let some i := env.getModuleIdx? mod | throwError "missing module {mod}"
     let some data := env.header.moduleData[i]? | throwError "missing declarations in {mod}"
     let before := checked.size
@@ -40,7 +42,12 @@ run_cmd do
                `Storage.dispatch, `Storage.advance, `Storage.history, `Storage.agrees,
                `Storage.localSteps, `Storage.production, `Storage.sound, `Storage.Controls.returns,
                `Storage.Controls.detach, `Storage.Controls.transfer, `Storage.Controls.inactive,
-               `Storage.Controls.count] do
+               `Storage.Controls.count, `Storage.fetchView, `Storage.storeView, `Storage.argumentView,
+               `Storage.writeView, `Storage.bindView, `Storage.rootsView, `Storage.finishView,
+               `Storage.dispatchView, `Storage.stepView, `Storage.unavailable, `Storage.liftStep,
+               `Storage.execution, `Storage.sameValues, `Storage.refused, `Storage.reconstruct,
+               `Storage.complete, `Storage.equivalence, `Storage.recover, `Storage.recoverHistory,
+               `Storage.recoverCalls] do
     unless checked.contains (`NativeProof.Frames ++ key) do
       throwError "missing theorem NativeProof.Frames.{key}"
   logInfo m!"Audited {checked.size} theorem declarations."

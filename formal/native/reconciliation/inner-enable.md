@@ -67,7 +67,7 @@ These counts reflect partial assignments, since a short-circuited
 operand need never be read. The top-level calculation treats the
 Boolean subresults as inputs before substituting their computed
 functions. The pinned implementation-defined priority is false.
-The [boundary checks](inner_enable_observed.py) compare 17 field
+The [native boundary checks](enable_boundary/README.md) compare 17 field
 getter bodies with Sail bit ranges, follow the EDSCR update and PC
 selection, and check the initial exception class and main syndrome.
 

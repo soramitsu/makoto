@@ -620,6 +620,9 @@ fn refine_inner(
                         _ => continue,
                     },
                     (3, 8, 40) => (6, 25),
+                    // In the two middle cells, probe opposite sides
+                    // of the midpoint at a distance of 1/24.
+                    (3, 19, 40) => (11, 24),
                     (3, 23, 32) => (205, 256),
                     (1 | 2, 23, 32) | (2, 12, 40) => continue,
                     _ => (part, divisor),
@@ -703,25 +706,23 @@ fn subdivide(
     let max = u64::MAX >> (64 - width);
     // Positions in 512ths of a cell, grouped into ordinary and
     // optional probes. Mirror these eight cells to form a block of
-    // sixteen. Vary the density near the edges on alternate blocks
-    // of eight. For example, keep 46 and add 52 in the third cell,
-    // but omit the crowded cut at 240 in its counterpart.
-    // Each block adds 110 ordinary and 44 optional probes to the
+    // sixteen. In the second and fifth cells, use one cut at
+    // 19/32 between 1/2 and 21/32 or 11/16. In the sixth cell
+    // use 7/8 between the cut at 420 and the edge probe at 496.
+    // The seventh cell ends at 7/8, leaving a gap of one eighth.
+    // Each block adds 102 ordinary and 44 optional probes to the
     // coarse grid. Across eight blocks that leaves 160 gap splits.
     const ANCHORS: [(&[u64], &[u64]); 8] = [
         (&[64, 352, 168, 430, 96, 48], &[456, 488]),
-        (&[64, 448, 205, 320, 24], &[336, 224, 288]),
+        (&[64, 448, 205, 24], &[336, 224, 304]),
         (
             &[72, 192, 410, 336, 112, 476, 224, 352, 16, 46, 52],
             &[92, 240, 488],
         ),
         (&[102, 416, 160, 307, 32, 480, 232], &[196, 24, 284]),
-        (&[410, 96, 352, 205, 480, 32], &[280, 316, 228]),
-        (
-            &[440, 320, 102, 176, 400, 36, 288, 160, 496],
-            &[466, 420, 24],
-        ),
-        (&[448, 64, 307, 192, 488, 24], &[176, 288, 224]),
+        (&[410, 96, 352, 205, 480], &[32, 304, 228]),
+        (&[448, 320, 102, 176, 400, 36, 288, 496], &[160, 420, 24]),
+        (&[448, 64, 307, 192, 24], &[176, 288, 224]),
         (&[160, 344, 82, 416, 464], &[56, 24]),
     ];
     let mut left = extra.min(512);
@@ -944,7 +945,9 @@ fn pair_offsets(depth: u32, step: u64) -> Vec<([u64; 8], u64)> {
             fixed(1, 4),
             fixed(1, 8),
             ([2, 2, 2, 2, 1, 1, 1, 1], 48),
-            fixed(5, 24),
+            // In the last cell of four, bisect the gap between
+            // the eighth and quarter. Reflect it in the first.
+            cycle([10, 10, 10, 9], 48),
         ]
     } else {
         let near = if depth == ACTIVE_DEPTH {
@@ -979,6 +982,10 @@ fn pair_offsets(depth: u32, step: u64) -> Vec<([u64; 8], u64)> {
         2 => cycle([48, 43, 48, 48], 128),
         // Stagger 5/12 and 2/5 between the cuts at 3/8.
         3 => cycle([50, 45, 48, 45], 120),
+        // After the last flat sweep, stagger the two end cells
+        // around 5/16. At 16 bits, 21/64 would round back onto
+        // that earlier cut in the reflected cell.
+        5 if step > 32 => ([42, 48, 48, 48, 48, 48, 48, 35], 128),
         _ => fixed(3, 8),
     };
     let mut parts = vec![

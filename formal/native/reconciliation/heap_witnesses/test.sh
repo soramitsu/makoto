@@ -30,17 +30,17 @@ digest() {
     fi
 }
 
-"$bin" examples >examples
-"$bin" malformed >malformed
-test "$(digest examples)" = 2132a4c600562ecb1b83daa130acb84fad622858120d5670b192be556c6caf68
-test "$(digest malformed)" = 1abe36321fa0a64b2f03d3124cf2271bc9b294237347cb953cb80f9d2f91e0c0
+"$bin" examples >cases.bin
+"$bin" malformed >damaged.bin
+test "$(digest cases.bin)" = 2132a4c600562ecb1b83daa130acb84fad622858120d5670b192be556c6caf68
+test "$(digest damaged.bin)" = 1abe36321fa0a64b2f03d3124cf2271bc9b294237347cb953cb80f9d2f91e0c0
 test "$("$bin" counts)" = '[null,false,1,20069981,"33",33.0]'
 
 # One length prefix, then three stamps with 1394, 1394 and 1393
 # nine-word rows and a two-word footer.
-dd if=examples of=timeline bs=8 skip=1 count=$((301096/8)) 2>/dev/null
-dd if=examples of=first bs=8 skip=3 count=$((1394*9)) 2>/dev/null
-dd if=examples of=second bs=8 skip=$((5+1394*9)) count=$((1394*9)) 2>/dev/null
+dd if=cases.bin of=timeline bs=8 skip=1 count=$((301096/8)) 2>/dev/null
+dd if=cases.bin of=first bs=8 skip=3 count=$((1394*9)) 2>/dev/null
+dd if=cases.bin of=second bs=8 skip=$((5+1394*9)) count=$((1394*9)) 2>/dev/null
 gzip -dc "$fixtures/prior.gz" >prior
 : >empty
 "$bin" pack first empty >earlier
@@ -71,3 +71,22 @@ reject 'different resize witness' timeline bad timeline HeapObserved.lean
 if test -n "${MAKOTO_TEST_HEAP_LEAN:-}" && test -n "${MAKOTO_TEST_LEAN_BIN:-}"; then
     LEAN_PATH="$MAKOTO_TEST_HEAP_LEAN" "$MAKOTO_TEST_LEAN_BIN/lean" -j1 -DwarningAsError=true Probe.lean
 fi
+
+# Compare the native producer against the original independent inputs
+# before checking the command-line controls and their error paths.
+mkdir saved
+"$bin" prepare timeline 33 saved . plain >actual.json
+printf '\n' >>actual.json
+cmp "$fixtures/timeline.json" actual.json
+cmp HeapObserved.lean saved/HeapObserved.lean
+"$bin" probe >actual.lean
+cmp Probe.lean actual.lean
+printf 'A' >one
+"$bin" expression 1 one >expr
+test "$(cat expr)" = '(0x41 >>> (8*(i-0)))'
+reject '' expression 2 one
+reject '' expression 0 one
+"$bin" records 33 timeline >ranges
+test "$(wc -c <ranges)" -eq 72
+reject 'invalid heap footer' records 34 timeline
+HEAP_WITNESSES=$bin sh "$here/../heap_certificate.sh" --controls

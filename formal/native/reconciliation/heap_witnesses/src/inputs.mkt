@@ -1,0 +1,385 @@
+// Read just the first observation from each possibly long stream.
+// HeapObserved contains only the recorded words and untrusted witnesses.
+// Neither module names nor theorem names come from the recording.
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::hexadecimal;
+use std::byte_writer::hex_integer;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::file_args::path_argument;
+use std::file_snapshot::read;
+use std::file_snapshot::prefix;
+use std::fs::write_new;
+use std::sha256::hex;
+use std::json::field;
+use std::json_value::string;
+use std::json_value::same_encoded;
+use std::json_value::unsigned;
+use std::json_members::overlay;
+use std::little_endian::load64;
+
+fn fail(reason: &[u8]) -> Option<Vec<u8>> uses io
+    ensures result == None
+{
+    eprint_bytes(&reason);
+    eprint_bytes(b"\n");
+    None
+}
+
+fn join(root: &[u8], file: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match std::path::join(&root,&file) { Ok(p) => Some(p), Err(_) => None, }
+}
+
+fn save(root: &[u8], file: &[u8], bytes: &[u8]) -> Option<()> uses fs,alloc {
+    let name = join(&root,&file)?;
+    match write_new(&name,&bytes) { Ok(_) => Some(()), Err(_) => None, }
+}
+
+fn head(root: &[u8], file: &[u8], n: usize) -> Option<Vec<u8>> uses fs,alloc,io {
+    let name = join(&root,&file)?;
+    match prefix(&name,n) {
+        Ok(bytes) => Some(bytes),
+        Err(e) => {
+            if e == -2 { return fail(b"missing first-step observation"); }
+            fail(b"invalid first-step observation")
+        },
+    }
+}
+
+fn first(root: &[u8], out: &[u8], raw: &[u8], report: &[u8]) -> Option<Vec<u8>> uses fs,alloc,io {
+    let opening = head(&root,b"opening.bin",280)?;
+    let packet = head(&root,b"instructions.bin",37)?;
+    if opening.len() != 280 || load64(&opening,0) != 0x5341494c || load64(&opening,8) != 0 ||
+       load64(&opening,16) != 0x100177628 || load64(&opening,272) != 0x30ffff5b0 {
+        return fail(b"unexpected first boot");
+    }
+    let expected = [44u8,118,23,0,1,0,0,0,255,131,0,209,12,0,0,1,39,38,37,36,35,34,33,32,
+                    3,2,1,0,31,144,245,255,15,3,0,0,0];
+    if !equal(&packet,&expected) { return fail(b"unexpected first step"); }
+    let resize = b"{\"after\":1,\"before\":0,\"index\":1878,\"new_id\":76253,\"old_id\":61940,\"old_index\":1877,\"old_size\":8,\"owner\":1319,\"size\":16}";
+    if !same_encoded(&report,field(&report,0,b"in_place_resize"),&resize,0) {
+        return fail(b"different cycle-count resize");
+    }
+    let second = 16usize+1887*72;
+    let p = second+16+1432*72;
+    if raw.len() < p+72 || load64(&raw,8) != 1887 || load64(&raw,second+8) != 1888 ||
+       load64(&raw,p) != 853 || load64(&raw,p+8) != 3 || load64(&raw,p+16) != 1432 ||
+       load64(&raw,p+24) != 76246 || load64(&raw,p+40) != 8 {
+        return fail(b"different physical-count allocation");
+    }
+    let address = load64(&raw,16+1877*72+32);
+    let physical = load64(&raw,p+32);
+    let mut source = writer();
+    put(&mut source,b"namespace NiuePay.HeapFirstData\ndef opening : Nat := 0x");
+    hex_integer(&mut source,&opening,true);
+    put(&mut source,b"\ndef record : Nat := 0x");
+    hex_integer(&mut source,&packet,true);
+    put(&mut source,b"\ndef cycleAddress : Nat := 0x");
+    hexadecimal(&mut source,address,1);
+    put(&mut source,b"\ndef countAddress : Nat := 0x");
+    hexadecimal(&mut source,physical,1);
+    put(&mut source,b"\nend NiuePay.HeapFirstData\n");
+    let lean = finish(source)?;
+    save(&out,b"HeapFirstData.lean",&lean)?;
+    let mut patch = writer();
+    let start = hex(&opening);
+    let step = hex(&packet);
+    put(&mut patch,b"{\"first\":{\"opening_prefix_sha256\":\"");
+    put(&mut patch,&start);
+    put(&mut patch,b"\",\"packet_sha256\":\"");
+    put(&mut patch,&step);
+    put(&mut patch,b"\",\"address\":"); number(&mut patch,address);
+    put(&mut patch,b",\"physical\":"); number(&mut patch,physical);
+    put(&mut patch,b"}}");
+    let data = finish(patch)?;
+    overlay(&report,&data)
+}
+
+fn watch(root: &[u8], file: &[u8], out: &[u8], report: &[u8]) -> Option<Vec<u8>> uses env,fs,alloc,io {
+    let raw_name = join(&root,b"epoch.bin")?;
+    let raw = match read(&raw_name,4864) {
+        Ok(data) => data, Err(_) => { return fail(b"invalid allocator observations"); },
+    };
+    let hash = hex(&raw);
+    if unsigned(&report,field(&report,0,b"samples")) != Some(2) || raw.len() != 4864 ||
+       !equal(&hash,b"60c528f90a625fe9ab5d947a3b28533d773701eb6db994fa0246a6e139d53775") {
+        return fail(b"different first-step allocator observations");
+    }
+    let input = std::file_args::read_argument(7,65536)?;
+    let doc = std::json_object::checked(&input)?;
+    let packet = string(&doc,field(&doc,0,b"instruction_sha256"))?;
+    let step = field(&report,0,b"first");
+    let wanted = string(&report,field(&report,step,b"packet_sha256"))?;
+    let heap = string(&doc,field(&doc,0,b"heap_sha256"))?;
+    let digest = string(&report,field(&report,0,b"heap_sha256"))?;
+    let captured = string(&doc,field(&doc,0,b"epoch_sha256"))?;
+    let name = std::path::file_name(&file)?;
+    if !equal(&name,b"heap.bin") || !equal(&packet,&wanted) || !equal(&heap,&digest) ||
+       !equal(&captured,&hash) || std::json_value::boolean(&doc,field(&doc,0,b"same_address")) != Some(true) {
+        return fail(b"different input to isolated monitor");
+    }
+    let mut source = writer();
+    put(&mut source,b"namespace NiuePay.HeapWatchData\ndef raw : Nat := 0x");
+    hex_integer(&mut source,&raw,true);
+    put(&mut source,b"\nend NiuePay.HeapWatchData\n");
+    let lean = finish(source)?;
+    save(&out,b"HeapWatchData.lean",&lean)?;
+    let patch = std::json_members::select_fields(&doc,0,b"[\"epoch_sha256\",\"counts_sha256\"]")?;
+    overlay(&report,&patch)
+}
+
+fn module(index: usize) -> Option<Vec<u8>> uses alloc {
+    if index == 0 { return copy(b"HeapSafety"); }
+    if index == 1 { return copy(b"HeapLayout"); }
+    if index == 2 { return copy(b"HeapEpoch"); }
+    if index == 3 { return copy(b"HeapAccess"); }
+    if index == 4 { return copy(b"HeapProvenance"); }
+    if index == 5 { return copy(b"HeapABI"); }
+    if index == 6 { return copy(b"HeapObserved"); }
+    if index == 7 { return copy(b"RetailDecode"); }
+    if index == 8 { return copy(b"HeapFirstData"); }
+    if index == 9 { return copy(b"HeapFirst"); }
+    if index == 10 { return copy(b"HeapWatchData"); }
+    if index == 11 { return copy(b"HeapWatch"); }
+    if index == 12 { return copy(b"HeapTransient"); }
+    if index == 13 { return copy(b"HeapTransientData"); }
+    if index == 14 { return copy(b"HeapTransientRun"); }
+    if index == 15 { return copy(b"HeapPrefix"); }
+    if index == 16 { return copy(b"HeapPrefixData"); }
+    if index == 17 { return copy(b"HeapPrefixIndex"); }
+    if index == 18 { return copy(b"HeapPrefixChecks"); }
+    if index == 19 { return copy(b"HeapPrefixRun"); }
+    if index == 20 { return copy(b"HeapBankData"); }
+    if index == 21 { return copy(b"HeapBank"); }
+    None
+}
+
+fn targets(i: usize, resize: bool) -> Option<Vec<u8>> uses alloc {
+    if i == 6 && !resize { return copy(b"certificate layout safe owners changes frame retirement lineage pinned"); }
+    if i == 0 { return copy(b"resolved byte bounded noWrap unique disjoint written frame redeemed live retired"); }
+    if i == 1 { return copy(b"every extent membership entry ordering compare valid roots origin parent reserved bound"); }
+    if i == 2 { return copy(b"checkedTransition same transitive survives resized noReturn stale replacement unchanged epochs available across controls"); }
+    if i == 3 { return copy(b"indexed limbs outside atTick reuse extend start"); }
+    if i == 4 { return copy(b"rooted canonical oneRoot header authorized earlier preserve fresh follows persistent"); }
+    if i == 5 { return copy(b"exactProduct slot vector magnitude capacityBytes empty limb controls"); }
+    if i == 6 { return copy(b"certificate layout safe owners changes frame retirement lineage pinned inPlace"); }
+    if i == 7 { return copy(b""); }
+    if i == 8 { return copy(b""); }
+    if i == 9 { return copy(b"packet instruction change capacity before after refresh retired expanded invalidated continuous"); }
+    if i == 10 { return copy(b""); }
+    if i == 11 { return copy(b"complete entry clocks arithmetic update physical stages ranges resident stale disjoint"); }
+    if i == 12 { return copy(b"recorded indexed proper endpoints unique separate noWrap disjoint current vector header sentinel limb expired unborn resize persistent"); }
+    if i == 13 || i == 16 || i == 17 || i == 20 { return copy(b""); }
+    if i == 14 { return copy(b"checked bound throughout everyResize counterChange counterGap noReturn"); }
+    if i == 15 { return copy(b"ordered covers monotone unique repeatGuard bracket between vector header limb sentinel retirement resize"); }
+    if i == 18 { return copy(b"checked complete"); }
+    if i == 19 { return copy(b"schedule coverage spans guards noReturn everyResize bound throughout allocated resident afterSub intervals stack"); }
+    if i == 21 { return copy(b"linked branch reads sizeLoad pointerLoad significant empty controls"); }
+    None
+}
+
+// The bank cut depends on six base modules and the guard and prefix
+// definitions. The prefix cut projects the uncompressed heap snapshots.
+// Neither receives a generated list of filenames from the archive.
+fn slot(count: usize, bank: bool, i: usize) -> Option<usize> {
+    if i >= count || count > 15 { return None; }
+    if bank {
+        if count != 10 { return None; }
+        let selection = [0usize,1,2,3,4,5,12,15,20,21];
+        if i >= 10 { return None; }
+        return Some(selection[i]);
+    }
+    if count == 13 {
+        let selection = [0usize,1,2,3,4,5,6,12,15,16,17,18,19];
+        if i >= 13 { return None; }
+        return Some(selection[i]);
+    }
+    Some(i)
+}
+
+fn is_bank(report: &[u8]) -> bool {
+    field(&report,0,b"sites") < report.len()
+}
+
+fn prepare(report: &[u8], count: usize) -> Option<Vec<u8>> uses alloc {
+    let resize = !std::json::is_value(&report,field(&report,0,b"in_place_resize"),b"null");
+    let mut keys = writer();
+    let mut declarations: Vec<u8> = vec_new();
+    put(&mut keys,b"[");
+    let bank = is_bank(&report);
+    for i in 0usize..count {
+        let index = slot(count,bank,i)?;
+        let name = module(index)?;
+        let list = targets(index,resize)?;
+        if i > 0 { put(&mut keys,b","); }
+        put(&mut keys,b"\""); put(&mut keys,&name); put(&mut keys,b"\"");
+        let pair = std::template::render_two(b"[\"@0@\",\"@1@\"]",&name,&list)?;
+        std::json_members::add(&mut declarations,&name,&pair,false)?;
+    }
+    put(&mut keys,b"]");
+    let names = finish(keys)?;
+    let prints = std::json_members::object(&declarations)?;
+    let mut out = writer();
+    put(&mut out,b"["); put(&mut out,&names);
+    put(&mut out,b","); put(&mut out,&names);
+    put(&mut out,b","); put(&mut out,&prints);
+    put(&mut out,b","); put(&mut out,&report);
+    put(&mut out,b"]");
+    let result_bytes = finish(out)?;
+    std::json_order::sorted_ascii(&result_bytes)
+}
+
+pub fn create(mode: &[u8]) -> Option<Vec<u8>> {
+    if mode.len() == 0 { return None; }
+    let count = if equal(&mode,b"plain") { 7usize }
+        else if equal(&mode,b"first") { 10usize }
+        else if equal(&mode,b"epoch") { 12usize } else { return None; };
+    let file = path_argument(2)?;
+    let samples = path_argument(3)?;
+    let out = path_argument(4)?;
+    let root = path_argument(5)?;
+    let raw = match read(&file,67108864) {
+        Ok(data) => data, Err(_) => { return fail(b"invalid heap recording"); },
+    };
+    let path = join(&out,b"HeapObserved.lean")?;
+    let facts = stamps::render(&raw,&samples,&path)?;
+    let source = match read(&path,201326592) { Ok(data) => data, Err(_) => { return None; }, };
+    let digest = hex(&source);
+    let patch = std::template::render_one(b"{\"data_sha256\":\"@0@\"}",&digest)?;
+    let base = overlay(&facts,&patch)?;
+    if count == 7 { return prepare(&base,count); }
+    let observed = first(&root,&out,&raw,&base)?;
+    if count == 10 { return prepare(&observed,count); }
+    let watched = watch(&root,&file,&out,&observed)?;
+    prepare(&watched,count)
+}
+
+// Only locally selected source modules enter the build directory. The
+// plan determines both dependency order and the exact #print axiom list.
+fn declarations(name: &[u8], text: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut at = 0usize;
+    let mut list = writer();
+    put(&mut list,b"[");
+    while at < text.len()
+        decreases text.len()-at
+    {
+        let span = std::byte_fields::word(&text,at)?;
+        if span.end > text.len() || span.start >= span.end || span.end <= at { return None; }
+        if at > 0 { put(&mut list,b","); }
+        put(&mut list,b"\"NiuePay.");
+        put(&mut list,&name); put(&mut list,b".");
+        put(&mut list,&text[span.start..span.end]); put(&mut list,b"\"");
+        at = span.end;
+    }
+    put(&mut list,b"]");
+    finish(list)
+}
+
+fn load(root: &[u8], name: &[u8], max: usize) -> Option<Vec<u8>> uses fs,alloc {
+    let file = join(&root,&name)?;
+    match read(&file,max) { Ok(data) => Some(data), Err(_) => None, }
+}
+
+fn plan(dir: &[u8], library: &[u8], count: usize, report: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let resize = !std::json::is_value(&report,field(&report,0,b"in_place_resize"),b"null");
+    let mut list = writer();
+    let bank = is_bank(&report);
+    for i in 0usize..count {
+        let index = slot(count,bank,i)?;
+        let name = module(index)?;
+        let goals = targets(index,resize)?;
+        let data = declarations(&name,&goals)?;
+        let file = std::bytes::concat(&name,b".targets")?;
+        save(&dir,&file,&data)?;
+        if index != 6 && index != 8 && index != 10 && index != 13 &&
+           index != 16 && index != 17 && index != 18 && index != 20 {
+            let file = std::bytes::concat(&name,b".lean")?;
+            let input = load(&library,&file,1048576)?;
+            save(&dir,&file,&input)?;
+        }
+        put(&mut list,&name); put(&mut list,b"\n");
+    }
+    finish(list)
+}
+
+fn result_file(dir: &[u8], lean: &[u8], count: usize, report: &[u8]) -> Option<Vec<u8>>
+    uses env,fs,alloc,io
+{
+    let raw = load(&dir,b"version",4096)?;
+    let version = std::byte_fields::trim_ascii(&raw);
+    if !std::bytes::starts_with(&raw[version.start..version.end],b"Lean (version 4.30.0,") {
+        return fail(b"incomplete heap qualification");
+    }
+    let label = copy(&raw[version.start..version.end])?;
+    let mut records: Vec<u8> = vec_new();
+    let mut total = 0u64;
+    let bank = is_bank(&report);
+    for i in 0usize..count {
+        let index = slot(count,bank,i)?;
+        let name = module(index)?;
+        let file = std::bytes::concat(&name,b".lean")?;
+        let bytes = load(&dir,&file,201326592)?;
+        let replayed = load(&lean,&file,201326592)?;
+        if !equal(&bytes,&replayed) { return fail(b"proof source changed"); }
+        let hash = hex(&bytes);
+        let records_file = std::bytes::concat(&name,b".checked")?;
+        let checked = load(&dir,&records_file,1048576)?;
+        let lines = std::json_value::array_offsets(&checked,0)?;
+        if lines.len() as u64 > u64::MAX-total { return None; }
+        total += lines.len() as u64;
+        let info = std::template::render_two(b"{\"sha256\":\"@0@\",\"theorems\":@1@}",&hash,&checked)?;
+        std::json_members::add(&mut records,&name,&info,false)?;
+    }
+    let modules = std::json_members::ordered_object(&records)?;
+    let mut patch: Vec<u8> = vec_new();
+    let reports = std::decimal::digits(total)?;
+    std::json_members::add(&mut patch,b"version",&label,true)?;
+    std::json_members::add(&mut patch,b"modules",&modules,false)?;
+    std::json_members::add(&mut patch,b"reports",&reports,false)?;
+    let fields = std::json_members::object(&patch)?;
+    let data = overlay(&report,&fields)?;
+    let formatted = std::json_text::indented(&data,2)?;
+    let text = std::bytes::concat(&formatted,b"\n")?;
+    let dest = path_argument(5)?;
+    match write_new(&dest,&text) { Ok(_) => {}, Err(_) => { return fail(b"cannot write heap report"); }, }
+    if bank || count == 15 || count == 13 { return std::json_members::ordered_object(&patch); }
+    let samples = unsigned(&report,field(&report,0,b"samples"))?;
+    let snapshots = std::json_value::array_offsets(&report,field(&report,0,b"snapshots"))?;
+    let mut message = writer();
+    put(&mut message,b"Checked "); number(&mut message,samples);
+    put(&mut message,b" samples, "); number(&mut message,snapshots.len() as u64);
+    put(&mut message,b" heap snapshots, "); number(&mut message,count as u64);
+    put(&mut message,b" modules and "); put(&mut message,&reports);
+    put(&mut message,b" theorem reports.\n");
+    finish(message)
+}
+
+pub fn qualify(doc: &[u8], compile: bool) -> Option<Vec<u8>> {
+    if doc.len() == 0 { return None; }
+    let entries = std::json_value::array_offsets(&doc,0)?;
+    if entries.len() != 4 { return None; }
+    let names = std::json_value::array_offsets(&doc,entries[0])?;
+    let n = names.len();
+    if n != 7 && n != 10 && n != 12 && n != 13 && n != 15 { return None; }
+    let report = std::json_value::encoded(&doc,entries[3])?;
+    let original = prepare(&report,n)?;
+    if !equal(&original,&doc) { return fail(b"different heap module plan"); }
+    let dir = path_argument(3)?;
+    let other = path_argument(4)?;
+    if compile { return plan(&dir,&other,n,&report); }
+    result_file(&dir,&other,n,&report)
+}
+
+pub fn extend(profile: &[u8], facts: &[u8]) -> Option<Vec<u8>> {
+    if profile.len() == 0 { return None; }
+    let report = std::json_object::checked(&facts)?;
+    let count = if equal(&profile,b"transient") { 15usize }
+        else if equal(&profile,b"prefix") { 13usize }
+        else if equal(&profile,b"bank") { 10usize }
+        else { return None; };
+    if is_bank(&report) != (count == 10) { return None; }
+    prepare(&report,count)
+}

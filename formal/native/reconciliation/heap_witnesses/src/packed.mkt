@@ -1,0 +1,63 @@
+use std::byte_index::Key;
+use std::byte_index::lookup;
+use std::byte_index::sort_unique;
+use std::bytes::append;
+use std::little_endian::load64;
+use std::little_endian::store16;
+use std::permutation::inverse;
+use std::permutation::order_u64;
+
+// The 72-byte observation stays in original order. Append the two
+// rank/order pairs and the prior row selected by the allocation serial.
+// Lean checks each direction of both permutations and all predecessor uses.
+pub fn witnesses(rows: &[u8], previous: &[u8]) -> Option<Vec<u8>> {
+    if rows.len()%72 != 0 || rows.len()/72 > 32768 || previous.len()%16 != 0 { return None; }
+    let mut index: Vec<Key> = vec_new();
+    for i in 0usize..previous.len()/16 {
+        let start = 16*i;
+        if start > previous.len() || previous.len()-start < 16 { return None; }
+        let rank = load64(&previous,start+8) as usize;
+        if rank >= 32768 { return None; }
+        let ready = vec_try_reserve(&mut index,1);
+        if !ready { return None; }
+        vec_push(&mut index,Key { start: start, end: start+8, value: rank });
+    }
+    let unique = sort_unique(&previous,&mut index);
+    if !unique { return None; }
+
+    let mut addresses: Vec<u64> = vec_new();
+    let mut serials: Vec<u64> = vec_new();
+    for i in 0usize..rows.len()/72 {
+        let start = 72*i;
+        if start > rows.len() || rows.len()-start < 72 { return None; }
+        let a = vec_try_reserve(&mut addresses,1);
+        let b = vec_try_reserve(&mut serials,1);
+        if !a || !b { return None; }
+        vec_push(&mut addresses,load64(&rows,start+32));
+        vec_push(&mut serials,load64(&rows,start+24));
+    }
+    let by_address = order_u64(&addresses)?;
+    let by_serial = order_u64(&serials)?;
+    let address_rank = inverse(&by_address)?;
+    let serial_rank = inverse(&by_serial)?;
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..rows.len()/72 {
+        let start = 72*i;
+        if start > rows.len() || rows.len()-start < 72 || i >= address_rank.len() ||
+           i >= serial_rank.len() || i >= by_address.len() || i >= by_serial.len() { return None; }
+        let prior = match lookup(&previous,&index,&rows[start+24..start+32]) {
+            Some(j) => j, None => 0usize,
+        };
+        let fields = [address_rank[i],by_address[i],serial_rank[i],by_serial[i],prior];
+        let mut extra = [0u8;10];
+        for j in 0usize..5 {
+            if fields[j] >= 32768 { return None; }
+            let stored = store16(&mut extra,j*2,fields[j] as u16);
+            if !stored { return None; }
+        }
+        let stored = append(&mut out,&rows[start..start+72]);
+        let added = append(&mut out,&extra);
+        if !stored || !added { return None; }
+    }
+    Some(out)
+}

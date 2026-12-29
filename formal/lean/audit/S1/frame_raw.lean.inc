@@ -1,5 +1,6 @@
 import Lean
 import FrameRawCases
+import FrameRawProjection
 import FrameRawRecords
 
 open Lean
@@ -11,8 +12,10 @@ run_cmd do
   let required := #[`audit.NativeProof.RuntimeOperators, `audit.NativeProof.RuntimeRaw,
                `FrameRawTypes, `FrameRawArguments, `FrameRawValue, `FrameRawStack, `FrameRawStep,
                `FrameRawDriver, `FrameRawHistory, `FrameRawLimit, `FrameRawCases, `FrameRawPinned,
-               `FrameRawObserved, `FrameRawRecords]
-  let mods := if (env.getModuleIdx? `FrameRawScalar).isSome then required.push `FrameRawScalar else required
+               `FrameRawObserved, `FrameRawRecords, `FrameRawProjection]
+  let scalar := (env.getModuleIdx? `FrameRawScalar).isSome
+  let mods := if scalar then required ++ #[`FrameRawScalar, `FrameRawCommands, `FrameRawPackage,
+    `FrameRawRelease] else required
   for mod in mods do
     let some i := env.getModuleIdx? mod | throwError "missing module {mod}"
     let some data := env.header.moduleData[i]? | throwError "missing declarations in {mod}"
@@ -32,7 +35,8 @@ run_cmd do
                `completed, `replay, `fixed, `bounded, `Cases.returns, `Cases.short,
                `Cases.nested, `Cases.overflow, `Cases.underflow, `Cases.shift, `Cases.zero,
                `Cases.stale, `Cases.wrong, `Pinned.table, `Pinned.rejected,
-               `Pinned.acceptance, `Pinned.replay, `Pinned.production, `Pinned.sound] do
+               `Pinned.acceptance, `Pinned.replay, `Pinned.production, `Pinned.sound,
+               `execution, `independent, `exactVerdict, `generate, `observedReport, `histories] do
     unless checked.contains (`NativeProof.Frames.Raw ++ key) do
       throwError "missing theorem NativeProof.Frames.Raw.{key}"
   for key in #[`unique, `histories, `reported, `sent, `unlisted, `reversed, `arrayView, `check,
@@ -40,4 +44,11 @@ run_cmd do
                `refutes, `faithful] do
     unless checked.contains (`NativeProof.Frames.Observed ++ key) do
       throwError "missing theorem NativeProof.Frames.Observed.{key}"
+  if scalar then
+    for key in #[`ordered, `observed, `checked, `replay, `certificate, `schedule_iff, `release, `trace,
+                 `count, `unchanged, `derived, `required, `exactness, `reports, `projected,
+                 `correct, `entryCorrect,
+                 `structuredCorrect] do
+      unless checked.contains (`Makoto.S1.ScalarHost.Execution ++ key) do
+        throwError "missing theorem Makoto.S1.ScalarHost.Execution.{key}"
   logInfo m!"Audited {checked.size} theorem declarations in {mods.size} source and frame modules."

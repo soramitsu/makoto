@@ -18,6 +18,7 @@ use logic::ordered_only;
 use focused::slice_length;
 use focused::mixed_components;
 use focused::bounded_components;
+use focused::grounded_measure;
 use focus::replay_intro_classes;
 use focused::mixed_cases;
 use focused::grounded_cases;
@@ -36,6 +37,7 @@ use intro::intro_leaves;
 use focus::replay_components;
 use focus::replay_splits;
 use focus::replay_scaled_splits;
+use focus::replay_mask_splits;
 use focus::replay_paired_splits;
 use focus::replay_classes;
 use focused::frame_graph_as;
@@ -44,6 +46,9 @@ use focused::frame_graph_nested;
 use focused::frame_graph_indices;
 use focused::boolean_case_graph;
 use focus::replay_cases;
+use focused::focused_quotients;
+use focused::focused_selection;
+use focused::focused_scale;
 use focused::focused_graph;
 use focused::prepared_context_graph;
 use focused::contextual_graph;
@@ -153,6 +158,10 @@ fn slice_matrix_pair(s: &[u8], dst: &mut Vec<u8>) -> bool uses alloc {
 // Result 12 checks every branch of the abstract observation graph.
 // At level 28 it also checks makoto-observed-data/2 conjunctions.
 // Level 43 adds makoto-observed-data/3 disjunctions with up to 96 premises.
+// Level 60 adds focused quotients and scaled reads in makoto-focused-data/2.
+// Level 63 adds focused fixed-range and consequent selection in makoto-focused-data/3.
+// Level 61 adds sparse and grounded measures in makoto-class-components/5.
+// Level 62 adds unsigned mask congruence in makoto-class-splits/5.
 // Result 13 checks all branches of a non-singleton focused graph.
 // Results 14 and 15 check the contextual and additional focused
 // singleton graphs of makoto-context-data/1 on unprepared goals.
@@ -366,6 +375,11 @@ fn receipt_kind(statement: &[u8], cert: &[u8], base: &[u8], goal: &[u8], id: &[u
             if split || bundle_is(&cert, rule, b"\"components\"") {
                 let selectors = bundle_field(&cert, 0, b"components");
                 if prepared { return 0; }
+                if level >= 61 && !split && witness_text(&cert, selectors, b"[\"sparse\",\"grounded\"]") < pos {
+                    if !bundle_is(&cert, bundle_field(&cert, 0, b"profile"), b"\"makoto-linear/4\"")
+                        || !grounded_measure(&statement, &cert, selectors, pos) { return 0; }
+                    return 21;
+                }
                 if level >= 36 {
                     if !bounded_components(&statement, split, &cert, selectors, pos) {
                         if level < 54 || split { return 0; }
@@ -393,8 +407,10 @@ fn receipt_kind(statement: &[u8], cert: &[u8], base: &[u8], goal: &[u8], id: &[u
             }
             if level >= 52 {
                 if replay_scaled_splits(&statement, &cert, pos) { return 20; }
-                if level < 53 || !replay_paired_splits(false, &statement, &cert, pos) { return 0; }
-                return 20;
+                if level >= 53 && replay_paired_splits(false, &statement, &cert, pos) { return 20; }
+                if level >= 62 && bundle_is(&cert, bundle_field(&cert, 0, b"profile"), b"\"makoto-linear/4\"")
+                    && replay_mask_splits(&statement, &cert, pos) { return 20; }
+                return 0;
             }
         }
         if level >= 9 && !prepared && bundle_is(&cert, rule, b"\"frames\"") {
@@ -619,6 +635,10 @@ fn receipt_kind(statement: &[u8], cert: &[u8], base: &[u8], goal: &[u8], id: &[u
                     return 10;
                 }
             }
+            if level >= 60 && focused_scale(&statement) {
+                if !replay_singleton(&cert, pos) { return 0; }
+                return 15;
+            }
             if level >= 5 {
                 let mut full: Vec<u8> = vec_new();
                 if focused_graph(&statement, &mut full) {
@@ -632,6 +652,23 @@ fn receipt_kind(statement: &[u8], cert: &[u8], base: &[u8], goal: &[u8], id: &[u
                     if !replay_matrices(&single, &cert, pos, false) { return 0; }
                     return 15;
                 }
+            }
+            if level >= 60 {
+                let mut quotient: Vec<u8> = vec_new();
+                if focused_quotients(&statement, &mut quotient) {
+                    if !replay_matrices(&quotient, &cert, pos, false) { return 0; }
+                    return 13;
+                }
+                if level < 63 { return 0; }
+                let mut fixed: Vec<u8> = vec_new();
+                if focused_selection(&statement, false, &mut fixed) {
+                    if !replay_matrices(&fixed, &cert, pos, false) { return 0; }
+                    return 13;
+                }
+                let mut consequent: Vec<u8> = vec_new();
+                if !focused_selection(&statement, true, &mut consequent)
+                    || !replay_matrices(&consequent, &cert, pos, false) { return 0; }
+                return 15;
             }
         }
         if !prepared && bundle_is(&cert, rule, b"\"sliced\"") {
@@ -757,7 +794,7 @@ pub fn replay_receipts(s: &[u8], dir: &[u8], claims: &[u8], first: usize, totals
 // recognized envelope with no proof rule has kind 1 and is refused.
 pub fn checked_receipt(statement: &[u8], cert: &[u8], base: &[u8], goal: &[u8], id: &[u8]) -> bool {
     if statement.len() == 0 || cert.len() == 0 || id.len() == 0 || base.len() != 71 || goal.len() != 71 { return false; }
-    let kind = receipt_kind(&statement, &cert, &base, &goal, &id, 59);
+    let kind = receipt_kind(&statement, &cert, &base, &goal, &id, 63);
     return kind >= 2 && kind <= 29;
 }
 
@@ -833,4 +870,3 @@ fn closed_components(s: &[u8], cert: &[u8], list: usize, pos: usize) -> bool {
     }
     return p < cert.len() && cert[p] == 93 && repeated_context(&s) && replay_bound_rows(&cert, pos, total);
 }
-

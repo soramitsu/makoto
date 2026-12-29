@@ -153,7 +153,7 @@ def release_proof(image, core, out, *, mode="complete", utf8=None, vector=None, 
     """Compile the native plan in dependency order and publish only after rechecking each module."""
     from norito import write_json
     from release.acyclic_progress import compile_module
-    from release.failure_flow import compile_guard_module
+    from core_binding import compile_guard_module
 
     out = Path(out).resolve()
     out.mkdir(parents=True, exist_ok=True)

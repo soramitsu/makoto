@@ -1,4 +1,6 @@
 """Resolve inner outcome predicates at their original read sites."""
+import json
+from pathlib import Path
 import re
 
 import execution_writes_paths as paths
@@ -114,6 +116,19 @@ class Flow(paths.Flow):
             return "eq",rec(m[2]),rec(m[3])
         return super().read(raw,line,path)
 
+
+
+OBSERVATION_FIELDS = json.loads((Path(__file__).parent/"observations/fields.json").read_bytes())
+REGISTER_READS = {f"z_get_{r}_Type_{k}(z{r})":f"{r}[{k}]" for r,k in OBSERVATION_FIELDS}
+REGISTER_READS["zIsHCRXEL2Enabled(UNIT)"] = "zIsHCRXEL2Enabled"
+
+
+class ObservedFlow(Flow):
+    """Extend the C predicate reader for MOPS and system register reads."""
+    def read(self,raw,line,path):
+        if raw in REGISTER_READS:
+            return "state",REGISTER_READS[raw]
+        return super().read(raw,line,path)
 
 
 def constraint(raw):
@@ -294,3 +309,37 @@ class Context(values.Context):
             val = ("if",g,v,val)
         return val
 
+
+def path_row(k,pairs,ctx,selector,errors,assertions,defaults):
+    """Resolve paired predicates at their original C and Sail read positions."""
+    s,q = ctx.sail,ctx.c
+    messages = []
+    for ((kind,v),a,n),((other,y),b,m) in pairs:
+        if kind=="call":
+            detail = q.pred(*b[0][:2]) if a and a[0][0]=="ConditionPassed()" and b else None
+        else:
+            guard,drop = path(s,q,a,b)
+            active = ctx.guard(guard)
+            extra = None
+            if kind=="assert":
+                extra = [ctx.value(test(s,q,v,n,y,m),n,m),q.lines[m]]
+            elif kind=="SetBTypeCompatible":
+                extra = setter_input(ctx,y,n,m)
+            detail = [active,drop,extra]
+        messages.append([kind,v,n,a,other,y,m,b,detail])
+    info = None if selector is None else [selector[x] for x in ("offset","gated","count","guards")]
+    tail = s.text.rsplit("execute_",1)[1].partition("\n")[2]
+    return [k,tail,info,errors,messages,assertions,defaults]
+
+
+def setter_input(ctx,call,n,m):
+    raw, = re.findall(r"zSetBTypeCompatible\((\w+)\);",call)
+    if raw=="true":
+        return [raw,None,None]
+    write = ep.unique_write(ctx.c,raw,m,"=")
+    value = None
+    if key := re.fullmatch(r"zBTypeCompatible_BTI\((\w+)\)",write.operands):
+        term = expr("op2[2 .. 1]")
+        check(ctx.c.pred(key[1],write.line)==term,"other hint bits")
+        value = ctx.value(term,n,write.line)
+    return [raw,write.operands,value]

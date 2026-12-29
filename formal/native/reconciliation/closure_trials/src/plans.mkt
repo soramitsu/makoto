@@ -1,0 +1,256 @@
+// Join archived direct calls by the decoded C symbol. The target numbers
+// in the two sets of historical logs are local to their respective sets.
+use std::byte_fields::text_line;
+use std::byte_fields::word;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::integer;
+use std::byte_writer::take;
+use std::bytes::find;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::decimal::parse_u64;
+use std::json_string::encode;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::little_endian::load64;
+use std::source_text::replace_all;
+use std::statistics::distinct_u64;
+
+struct Store { address: u64, value: u64 }
+struct Trace { reads: Vec<u64>, writes: Vec<Store> }
+struct Inputs {
+    symbols: Pool,
+    counts: [u8;2573],
+    modes: Vec<u64>,
+    traces: Vec<Trace>,
+    addresses: Vec<u64>,
+    calls: Writer,
+}
+
+fn names(doc: &[u8]) -> Option<Pool> uses alloc {
+    let rows = array_offsets(&doc,0)?;
+    if rows.len() != 2573 { return None; }
+    let mut table = pool();
+    for i in 0usize..2573 {
+        if i >= rows.len() { return None; }
+        let symbol = string(&doc,rows[i])?;
+        if symbol.len() < 2 || symbol[0] != 122 { return None; }
+        let key = replace_all(&symbol[1..symbol.len()],b"zz",b"z")?;
+        let id = intern(&mut table,&key)?;
+        if id != i { return None; }
+    }
+    Some(table)
+}
+
+fn probe(inputs: &mut Inputs, text: &[u8], command: &[u8], direct: &[u8]) -> Option<()> uses alloc {
+    let target = word(&text,0)?;
+    let flag = word(&text,target.next)?;
+    let symbol = word(&text,flag.next)?;
+    if symbol.start >= symbol.end || symbol.end > text.len() { return None; }
+    let id = locate(&inputs.symbols,&text[symbol.start..symbol.end])?;
+    if id >= 2573 || inputs.counts[id] >= 2 || command.len() != 280 { return None; }
+    inputs.counts[id] += 1;
+    let base = id*560;
+    if base > direct.len() || direct.len()-base < 280 { return None; }
+    let mode = load64(&command,8);
+    if (mode & 0xfffffffffffffffb) != load64(&direct,base+8) ||
+       !equal(&command[24..280],&direct[base+24..base+280]) { return None; }
+    let room = vec_try_reserve(&mut inputs.modes,1);
+    if !room { return None; }
+    vec_push(&mut inputs.modes,mode);
+    let end = find(&text,b" . end ",symbol.end);
+    let regs = find(&text,b" reg ",symbol.end);
+    let stop = if end < regs { end } else { regs };
+    if stop < symbol.end || stop > text.len() { return None; }
+    let entry = encode(&text[symbol.start..stop])?;
+    if inputs.modes.len() > 1 { put(&mut inputs.calls,b","); }
+    put(&mut inputs.calls,b"[");
+    number(&mut inputs.calls,mode);
+    put(&mut inputs.calls,b",[");
+    number(&mut inputs.calls,id as u64);
+    for i in 0usize..32 {
+        put(&mut inputs.calls,b",");
+        integer(&mut inputs.calls,load64(&command,24+i*8) as% i64);
+    }
+    put(&mut inputs.calls,b"],");
+    put(&mut inputs.calls,&entry);
+    put(&mut inputs.calls,b"]");
+    Some(())
+}
+
+fn traffic(inputs: &mut Inputs, row: &[u8]) -> Option<()> uses alloc {
+    let label = word(&row,0)?;
+    let count = word(&row,label.next)?;
+    if count.start >= count.end || count.end > row.len() { return None; }
+    let n = parse_u64(&row[count.start..count.end])?;
+    if n > row.len() as u64 { return None; }
+    let mut row_data = Trace { reads:vec_new(),writes:vec_new() };
+    let mut at = count.next;
+    for i in 0usize..(n as usize) {
+        let op = word(&row,at)?;
+        let p = word(&row,op.next)?;
+        let v = word(&row,p.next)?;
+        if op.start >= op.end || op.end > row.len() || p.start >= p.end || p.end > row.len() ||
+           v.start >= v.end || v.end > row.len() { return None; }
+        let address = parse_u64(&row[p.start..p.end])?;
+        let value = parse_u64(&row[v.start..v.end])?;
+        if value > 255 { return None; }
+        let room = vec_try_reserve(&mut inputs.addresses,1);
+        if !room { return None; }
+        vec_push(&mut inputs.addresses,address);
+        if equal(&row[op.start..op.end],b"W") {
+            let slot = vec_try_reserve(&mut row_data.writes,1);
+            if !slot { return None; }
+            vec_push(&mut row_data.writes,Store { address:address,value:value });
+        } else if equal(&row[op.start..op.end],b"R") {
+            let slot = vec_try_reserve(&mut row_data.reads,1);
+            if !slot { return None; }
+            vec_push(&mut row_data.reads,address);
+        } else { return None; }
+        at = v.next;
+    }
+    match word(&row,at) { Some(_) => { return None; }, None => {}, }
+    let space = vec_try_reserve(&mut inputs.traces,1);
+    if !space { return None; }
+    vec_push(&mut inputs.traces,row_data);
+    Some(())
+}
+
+fn family(inputs: &mut Inputs, direct: &[u8], log: &[u8], commands: &[u8], data: &[u8])
+    -> Option<()> uses alloc {
+    if commands.len()%280 != 0 || commands.len()/280 > 10292 { return None; }
+    let mut at = 0usize;
+    for i in 0usize..(commands.len()/280) {
+        let row = text_line(&log,at)?;
+        if row.start > row.end || row.end > log.len() || row.next > log.len() { return None; }
+        at = row.next;
+        if i%2 == 0 {
+            let base = i*%280;
+            if base > commands.len() || commands.len()-base < 280 { return None; }
+            probe(&mut inputs,&log[row.start..row.end],&commands[base..base+280],&direct)?;
+        }
+    }
+    if at != log.len() { return None; }
+    let mut p = 0usize;
+    while p < data.len()
+        decreases data.len()-p
+    {
+        let row = text_line(&data,p)?;
+        if row.start > row.end || row.end > data.len() || row.next <= p || row.next > data.len() ||
+           inputs.traces.len() >= 5146 { return None; }
+        traffic(&mut inputs,&data[row.start..row.end])?;
+        p = row.next;
+    }
+    Some(())
+}
+
+// Reduce before multiplying so even the last unsigned address is exact.
+fn pattern(address: u64) -> u64 {
+    (139*(address%255) + (address/257)%255 + 31)%255 + 1
+}
+
+fn latest(row: &[Store], p: u64) -> Option<u64> {
+    let mut i = row.len();
+    while i > 0
+        invariant i <= row.len()
+        decreases i
+    {
+        i -= 1;
+        if row[i].address == p { return Some(row[i].value); }
+    }
+    None
+}
+
+// Prefer the greatest number of shared addresses, then the greatest
+// number changed by the writer, then the latest ordinal.
+fn predecessor(inputs: &Inputs, j: usize, needed: usize) -> Option<usize> {
+    if j >= inputs.traces.len() || j >= inputs.modes.len() { return None; }
+    let mut best = inputs.traces.len();
+    let mut overlap = 0usize;
+    let mut changed = 0usize;
+    for i in 0usize..inputs.traces.len() {
+        if i >= inputs.traces.len() || i >= inputs.modes.len() { return None; }
+        if inputs.modes[i] != inputs.modes[j] || inputs.traces[i].reads.len() > 0 ||
+           inputs.traces[i].writes.len() == 0 { continue; }
+        let mut hits = 0usize;
+        let mut diff = 0usize;
+        for k in 0usize..needed {
+            if k >= inputs.traces[j].reads.len() { return None; }
+            let p = inputs.traces[j].reads[k];
+            match latest(&inputs.traces[i].writes,p) {
+                Some(v) => {
+                    hits = hits+%1;
+                    if v != pattern(p) { diff = diff+%1; }
+                },
+                None => {},
+            }
+        }
+        if hits > 0 && (hits > overlap || (hits == overlap && diff >= changed)) {
+            best = i;
+            overlap = hits;
+            changed = diff;
+        }
+    }
+    Some(best)
+}
+
+fn schedule(out: &mut Writer, inputs: &mut Inputs) -> Option<()> uses alloc {
+    for i in 0usize..5146 {
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        number(&mut out,i as u64);
+        put(&mut out,b"]");
+    }
+    for j in 0usize..5146 {
+        if j >= inputs.traces.len() { return None; }
+        let n = distinct_u64(&mut inputs.traces[j].reads);
+        if n == 0 { continue; }
+        let i = predecessor(&inputs,j,n)?;
+        if i < inputs.traces.len() {
+            put(&mut out,b",[");
+            number(&mut out,i as u64);
+            put(&mut out,b",");
+            number(&mut out,j as u64);
+            put(&mut out,b"]");
+        }
+    }
+    put(&mut out,b"],[");
+    let count = distinct_u64(&mut inputs.addresses);
+    for i in 0usize..count {
+        if i >= inputs.addresses.len() { return None; }
+        let p = inputs.addresses[i];
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        number(&mut out,p);
+        put(&mut out,b",");
+        number(&mut out,pattern(p));
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]]\n");
+    Some(())
+}
+
+pub fn build(symbols: &[u8], direct: &[u8], log_a: &[u8], commands_a: &[u8], traffic_a: &[u8],
+             log_b: &[u8], commands_b: &[u8], traffic_b: &[u8]) -> Option<Vec<u8>> {
+    if direct.len() != 2881760 { return None; }
+    let mut inputs = Inputs { symbols:names(&symbols)?,counts:[0u8;2573],modes:vec_new(),traces:vec_new(),
+                              addresses:vec_new(),calls:writer() };
+    put(&mut inputs.calls,b"[[");
+    family(&mut inputs,&direct,&log_a,&commands_a,&traffic_a)?;
+    family(&mut inputs,&direct,&log_b,&commands_b,&traffic_b)?;
+    if inputs.modes.len() != 5146 || inputs.traces.len() != 5146 { return None; }
+    for k in 0usize..2573 {
+        if inputs.counts[k] != 2 { return None; }
+    }
+    put(&mut inputs.calls,b"],[");
+    let mut out = mem_replace(&mut inputs.calls,writer());
+    schedule(&mut out,&mut inputs)?;
+    take(&mut out)
+}

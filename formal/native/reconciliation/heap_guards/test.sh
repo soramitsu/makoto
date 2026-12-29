@@ -70,6 +70,15 @@ printf '\4\2\0\2\4\3\3\1\2\4' >normal
 printf '\4\2\0\4\2\3\3\1\2\4' >swapped
 "$bin" roundtrip anchors normal swapped
 reject 'unexpected dictionary expansion' roundtrip anchors normal normal
+sh "$here/dictionary.sh" "$bin" "$dir" >/dev/null
+head -c 255 wire >bad
+reject 'lossy guard dictionary' expand events bad
+cp wire bad
+words 8 | dd of=bad bs=1 seek=24 conv=notrunc 2>/dev/null
+reject 'lossy guard dictionary' expand events bad
+cp wire bad
+words 2 | dd of=bad bs=1 seek=240 conv=notrunc 2>/dev/null
+reject 'lossy guard dictionary' expand events bad
 
 # Only the fields needed to choose the edits are populated here.
 dd if=/dev/zero of=single bs=72 count=3890 2>/dev/null
@@ -104,3 +113,83 @@ for profile in single prefix; do
     cat "$report" "$report" >bad
     reject 'extra heap control verdict' "$profile-check" bad projection
 done
+
+# The transcript of one real instruction with deterministic addresses.
+# The two table digests and Lean digest came from the original reader.
+mkdir step observed compact
+for file in heap before after transient; do
+    gzip -dc "$fixtures/step/$file.bin.gz" >"step/$file.bin"
+done
+pin=73d0067bca0b95f1a14025ba06343c7d8cb06202c930158a8749891895059835
+printf '{\n  "heap_sha256": "%s"\n}\n' "$pin" >pretty.json
+printf '{"heap_sha256":"%s"}' "$pin" >short.json
+"$bin" single step observed pretty.json >observed/stats
+"$bin" single step compact short.json >compact/stats
+cmp "$fixtures/step/summary.json" observed/stats
+cmp compact/stats observed/stats
+cmp compact/entries observed/entries
+cmp compact/operations observed/operations
+digest() {
+    if command -v sha256sum >/dev/null; then sha256sum "$1" | cut -d' ' -f1
+    else shasum -a 256 "$1" | cut -d' ' -f1
+    fi
+}
+test "$(digest observed/entries)" = 9f08387e30e5c4389b267412bae2efccee7daeb13116cd0ba8aa71ee485bf61c
+test "$(digest observed/operations)" = af2bd527bf99c7f4e92e6fa6d6f2475fcef335a45adbb7d9c6c0d6981c95f6b7
+if [ -z "${HEAP_WITNESSES:-}" ]; then
+    mkdir witness
+    cp -R "$here/../heap_witnesses/src" "$here/../heap_witnesses/Kamotsu.toml" witness/
+    "${KAMOTSU:-kamotsu}" --package witness build >&2
+    HEAP_WITNESSES=$dir/witness/target/debug/heap_witnesses
+fi
+"$HEAP_WITNESSES" expression 52 observed/entries >observed/lifetimes
+"$HEAP_WITNESSES" expression 76 observed/operations >observed/trace
+"$bin" source observed >observed/HeapTransientData.lean
+test "$(digest observed/HeapTransientData.lean)" = f147c111cae4d26e53169c30b987440da33ed3dd707a443e1c527ba025bcf5b7
+sh "$here/controls.sh" "$bin" "$dir/observed"
+printf '{"heap_sha256":"changed"}' >wrong.json
+reject 'different register snapshots' single step observed wrong.json
+mv step/before.bin saved
+ln -s ../saved step/before.bin
+reject 'bad before.bin' single step observed short.json
+rm step/before.bin
+mv saved step/before.bin
+printf '\000' | dd of=step/after.bin bs=1 seek=0 conv=notrunc 2>/dev/null
+reject 'different allocation counters' single step observed short.json
+
+# Both slices were reproduced by the trusted local entry build.
+# The native command tries each of the 1,568 single-bit changes.
+mkdir observer
+cp "$fixtures/bank.bin" observer/
+"$bin" bank-code observer >Bank.lean
+test "$(digest Bank.lean)" = e125b61a692bef5a366c871562af8c129c2eaedb7aee81a2030b4ee86f491ea4
+for off in 0 83 84 195; do
+    cp "$fixtures/bank.bin" observer/
+    printf '\377' | dd of=observer/bank.bin bs=1 seek="$off" conv=notrunc 2>/dev/null
+    reject 'different observer code' bank-code observer
+done
+cp "$fixtures/bank.bin" observer/
+printf x >>observer/bank.bin
+reject 'invalid observer code' bank-code observer
+rm observer/bank.bin
+ln -s "$fixtures/bank.bin" observer/bank.bin
+reject 'invalid observer code' bank-code observer
+reject 'invalid opening.bin' prefix observer compact
+printf x >observer/opening.bin
+reject 'changed opening.bin' bank observer compact
+
+# An incoming snapshot has its own scope. The prefix replaces that
+# value in place and appends the measured fields in declaration order.
+printf '[[],[],{},{"heap_sha256":"x","scope":"old","snapshots":[]}]' >compact/base
+printf '{"heap.bin":"x"}' >compact/files
+printf '{"events":442036,"heap_transient":8581,"resizes":113}' >compact/stats
+printf '{"anchors":31520,"nodes":7997,"repeated":410516}' >compact/compression
+"$bin" prefix-attendance compact/stats compact/compression >count
+test "$(cat count)" = '442036 8581 113 31520 7997 410516'
+"$bin" prefix-facts compact >facts
+grep -q '^{"heap_sha256":"x","scope":"isolated entry segment,' facts
+grep -q '"snapshots":\[\],"steps":96,"events":' facts
+printf '{"heap.bin":"y"}' >compact/files
+reject 'register snapshots changed' prefix-facts compact
+printf '{"modules":{},"reports":116}' >reply
+reject 'incomplete heap qualification' entry-result facts reply

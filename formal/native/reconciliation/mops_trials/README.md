@@ -23,8 +23,8 @@ reconstructs these from the pinned Sail and C readers on every run.
   second tag. Changed or incomplete tables fail without emitting data.
 - `moves PAIRS` encodes up to 65,536 register/value pairs with
   `std::arm64_encoding::move_immediate`. Each result is a list of
-  MOVZ and MOVK words. The [float trials](../integrated-float-trials.md)
-  use this interface to initialize every binary16 input in one batch.
+  MOVZ and MOVK words. The [float trials](../float_trials/README.md)
+  call the same standard-library operation for each binary16 input.
 - `difference EXPECTED ACTUAL` returns an empty array for equal streams.
   For unequal streams it gives the first differing byte position and
   the next 16 bytes of each stream in hexadecimal, stopping at EOF.

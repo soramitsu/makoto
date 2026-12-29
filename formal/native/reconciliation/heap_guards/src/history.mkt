@@ -1,0 +1,513 @@
+// Serial numbers, not allocator addresses, identify reservations. The
+// full table stays live during replay, including blocks absent from both
+// register snapshots. Project to the touched subset only after replay.
+use std::byte_writer::writer;
+use std::byte_writer::Writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::words64_le;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::copy;
+use std::little_endian::load64;
+use std::permutation::order_u64;
+
+fn reject(reason: &[u8]) -> Option<()> uses io
+    ensures result == None
+{
+    eprint_bytes(&reason);
+    eprint_bytes(b"\n");
+    None
+}
+
+struct Life {
+    serial: u64,
+    base: u64,
+    size: u64,
+    flag: u64,
+    start: u64,
+    stop: u64,
+    touched: bool,
+    included: bool,
+}
+
+struct State {
+    lives: Vec<Life>,
+    positions: Vec<usize>,
+    counts: [u64;7],
+    high: u64,
+    stack: u64,
+    opened: u64,
+    in_place: u64,
+    sentinel: u64,
+    end: u64,
+}
+
+// Borrow serials occupy their own namespace. Keep them disjoint from
+// ordinary allocations even when their storage is reused by a later step.
+fn slot(serial: u64) -> Option<usize> {
+    if serial > 0 && serial <= 85689 { return Some(serial as usize); }
+    if serial >= 4294967296 && serial < 4294967324 {
+        return Some(85690+(serial-4294967296) as usize);
+    }
+    None
+}
+
+fn find_id(s: &State, serial: u64) -> Option<usize> {
+    let p = slot(serial)?;
+    if p >= s.positions.len() { return None; }
+    let i = s.positions[p];
+    if i >= s.lives.len() { return None; }
+    Some(i)
+}
+
+fn insert(s: &mut State, serial: u64, base: u64, size: u64, flag: u64, tick: u64)
+    -> Option<()> uses alloc,io
+{
+    let p = slot(serial)?;
+    if p >= s.positions.len() || s.positions[p] != usize::MAX { return reject(b"non-fresh allocation"); }
+    let n = s.lives.len();
+    let ok = vec_try_reserve(&mut s.lives,1);
+    if !ok { return None; }
+    let life = Life { serial:serial,base:base,size:size,flag:flag,start:tick,stop:s.end,
+                      touched:false,included:false };
+    vec_push(&mut s.lives,life);
+    if p >= s.positions.len() { return None; }
+    s.positions[p] = n;
+    Some(())
+}
+
+fn active(s: &State, serial: u64, base: u64, size: u64, flag: u64) -> Option<usize> {
+    let i = find_id(&s,serial)?;
+    if i >= s.lives.len() || s.lives[i].stop != s.end || s.lives[i].base != base ||
+       s.lives[i].size != size || s.lives[i].flag != flag { return None; }
+    Some(i)
+}
+
+fn allocator(s: &mut State, table: &[u8], initial: bool) -> Option<()> uses alloc,io {
+    if table.len() < 56 || (table.len()-56)%32 != 0 { return reject(b"different allocation counters"); }
+    for i in 0usize..(table.len()-56)/32 {
+        if i > 100000 { return None; }
+        let p = 56+i*32;
+        if p > table.len() || table.len()-p < 32 { return None; }
+        let serial = load64(&table,p);
+        let base = load64(&table,p+8);
+        let size = load64(&table,p+16);
+        let flag = load64(&table,p+24);
+        if initial {
+            insert(&mut s,serial,base,size,flag,0)?;
+        } else if active(&s,serial,base,size,flag) == None { return reject(b"allocator result differs"); }
+    }
+    Some(())
+}
+
+fn registers(s: &mut State, rows: &[u8], initial: bool) -> Option<()> uses alloc,io {
+    for i in 0usize..rows.len()/72 {
+        if i >= 32768 { return None; }
+        let p = 72*i;
+        if p > rows.len() || rows.len()-p < 72 { return None; }
+        let kind = load64(&rows,p+8);
+        let serial = load64(&rows,p+24);
+        let base = load64(&rows,p+32);
+        let size = load64(&rows,p+40);
+        if initial && kind == 0 { insert(&mut s,serial,base,size,0,0)?; }
+        let flag = if kind == 3 { 1u64 } else { 0u64 };
+        let j = match active(&s,serial,base,size,flag) {
+            Some(id) => id,
+            None => { return reject(b"register reservation absent from allocator"); },
+        };
+        if j >= s.lives.len() { return None; }
+        s.lives[j].included = true;
+    }
+    Some(())
+}
+
+fn open(s: &mut State, row: &[u8], tick: u64, prefix: bool) -> Option<()> uses alloc,io {
+    if row.len() != 72 { return None; }
+    let op = load64(&row,0);
+    let id = load64(&row,8);
+    let base = load64(&row,16);
+    let size = load64(&row,24);
+    let flag = load64(&row,32);
+    if op > 6 || base == 0 || size == 0 || size > u64::MAX-base || flag > 1 {
+        return reject(b"bad operation or block");
+    }
+    if prefix && id >= 4294967296 {
+        if (op != 0 && op != 1 && op != 4) || size != 16 || flag != 0 || base%8 != 0 {
+            return reject(b"bad borrowed header");
+        }
+        if op == 0 {
+            if s.stack != 0 || s.opened >= 28 || id != 4294967296+s.opened {
+                return reject(b"non-fresh borrow");
+            }
+            s.stack = id;
+            s.opened += 1;
+            insert(&mut s,id,base,size,flag,tick)?;
+        }
+        if s.stack != id { return reject(b"inactive borrow"); }
+        if op == 1 { s.stack = 0; }
+    } else if op == 0 || op == 6 {
+        if s.high >= 85689 || id != s.high+1 { return reject(b"non-fresh allocation"); }
+        s.high += 1;
+        insert(&mut s,id,base,size,flag,tick)?;
+    }
+    Some(())
+}
+
+fn magnitude(s: &mut State, row: &[u8]) -> Option<()> uses io {
+    if row.len() != 72 { return None; }
+    let a = load64(&row,40);
+    let b = load64(&row,48);
+    let c = load64(&row,56);
+    let d = load64(&row,64);
+    if a >= 2147483648 || b >= 4294967296 || (b > a && 4294967296-b > a) {
+        return reject(b"bad GMP magnitude");
+    }
+    if a == 0 {
+        if c != 0 || d != 0 { return reject(b"nonempty sentinel"); }
+        if s.sentinel == u64::MAX { return None; }
+        s.sentinel += 1;
+    } else {
+        if d%8 != 0 { return reject(b"stale or mismatched GMP limbs"); }
+        let j = match active(&s,c,d,a*8,1) {
+            Some(k) => k, None => { return reject(b"stale or mismatched GMP limbs"); },
+        };
+        if j >= s.lives.len() { return None; }
+        s.lives[j].touched = true;
+    }
+    Some(())
+}
+
+fn event(s: &mut State, raw: &[u8], p: usize, tick: u64, prefix: bool) -> Option<()> uses alloc,io {
+    if p > raw.len() || raw.len()-p < 72 { return None; }
+    open(&mut s,&raw[p..p+72],tick,prefix)?;
+    let op = load64(&raw,p) as usize;
+    let id = load64(&raw,p+8);
+    let base = load64(&raw,p+16);
+    let size = load64(&raw,p+24);
+    let flag = load64(&raw,p+32);
+    let pos = match active(&s,id,base,size,flag) {
+        Some(k) => k, None => { return reject(b"stale or mismatched reservation"); },
+    };
+    if pos >= s.lives.len() || op >= 7 || s.counts[op] == u64::MAX { return None; }
+    s.counts[op] += 1;
+    s.lives[pos].touched = true;
+    if op == 1 || op == 5 { s.lives[pos].stop = tick; }
+    if op == 5 {
+        if raw.len()-p < 144 || load64(&raw,p+72) != 6 || load64(&raw,p+104) != flag {
+            return reject(b"missing resize claim");
+        }
+        if load64(&raw,p+88) == base {
+            if s.in_place == u64::MAX { return None; }
+            s.in_place += 1;
+        }
+    }
+    if op == 6 && (p < 72 || load64(&raw,p-72) != 5) { return reject(b"missing resize release"); }
+    let a = load64(&raw,p+40);
+    let b = load64(&raw,p+48);
+    let c = load64(&raw,p+56);
+    let d = load64(&raw,p+64);
+    if op == 2 {
+        if flag != 0 || (a as u128)*(b as u128) != size as u128 || b == 0 || c >= a || d != 0 {
+            return reject(b"bad vector access");
+        }
+        return Some(());
+    }
+    if (op == 4 || op == 3) && (flag != 0 || size != 16 || base%8 != 0) {
+        return reject(b"bad header access");
+    }
+    if op == 4 { return magnitude(&mut s,&raw[p..p+72]); }
+    if a != 0 || b != 0 || c != 0 || d != 0 { return reject(b"unexpected event payload"); }
+    Some(())
+}
+
+// Lives are inserted in event order. Stable ordering by address places
+// all successive occupants of the same address in start-time order.
+fn separation(s: &State) -> Option<()> uses alloc,io {
+    let mut bases: Vec<u64> = vec_new();
+    for i in 0usize..s.lives.len() {
+        if i >= s.lives.len() { return None; }
+        let ready = vec_try_reserve(&mut bases,1);
+        if !ready { return None; }
+        vec_push(&mut bases,s.lives[i].base);
+    }
+    let order = order_u64(&bases)?;
+    let mut prior = 0u64;
+    let mut limit = 0u64;
+    let mut stop = 0u64;
+    for i in 0usize..order.len() {
+        if i >= order.len() { return None; }
+        let j = order[i];
+        if j >= s.lives.len() { return None; }
+        let base = s.lives[j].base;
+        let size = s.lives[j].size;
+        if (base == prior && stop > s.lives[j].start) || (base != prior && limit > base) ||
+           size > u64::MAX-base { return reject(b"overlapping live storage"); }
+        prior = base;
+        stop = s.lives[j].stop;
+        if limit < base+size { limit = base+size; }
+    }
+    Some(())
+}
+
+fn totals(s: &State, prefix: bool) -> Option<()> uses io {
+    let mut a = 689u64;
+    let mut b = 58u64;
+    let mut c = 63u64;
+    let mut v = 185u64;
+    let mut h = 2832u64;
+    if prefix { a = 10103; b = 8499; c = 113; v = 28069; h = 395139; }
+    if s.counts[0] != a || s.counts[1] != b || s.counts[6] != c || s.counts[2] != v ||
+       s.counts[3] > h || s.counts[4] != h-s.counts[3] { return reject(b"event counts differ"); }
+    Some(())
+}
+
+fn audit(s: &mut State, before: &[u8], after: &[u8], events: &[u8], start_rows: &[u8], end_rows: &[u8],
+         prefix: bool) -> Option<()> uses alloc,io {
+    let n = if prefix { 442036usize } else { 3890usize };
+    if events.len() != n*72 { return reject(b"different trace length"); }
+    for i in 0usize..85718 {
+        append_index(&mut s.positions,usize::MAX)?;
+    }
+    allocator(&mut s,&before,true)?;
+    registers(&mut s,&start_rows,true)?;
+    let mut schedule = writer();
+    for i in 0usize..n {
+        if i >= 442036 { return None; }
+        let p = 72*i;
+        if p > events.len() || events.len()-p < 72 { return None; }
+        event(&mut s,&events,p,(i+1) as u64,prefix)?;
+        put(&mut schedule,&events[p..p+16]);
+        put(&mut schedule,&events[p+24..p+64]);
+    }
+    let borrows = if prefix { 28u64 } else { 0u64 };
+    if s.stack != 0 || s.opened != borrows { return reject(b"different borrowed intervals"); }
+    let mut live = 0u64;
+    for i in 0usize..s.lives.len() {
+        if i >= s.lives.len() || live >= 100000 { return None; }
+        if s.lives[i].stop == s.end { live += 1; }
+    }
+    if after.len() < 56 || s.high != load64(&after,0) || live != ((after.len()-56)/32+1391) as u64 {
+        return reject(b"allocator result differs");
+    }
+    allocator(&mut s,&after,false)?;
+    registers(&mut s,&end_rows,false)?;
+    separation(&s)?;
+    totals(&s,prefix)?;
+    let bytes = finish(schedule)?;
+    let digest = std::sha256::hex(&bytes);
+    let pin = if prefix { b"a9da9e3bd12d014af9c504cb78d033b8d32e4eeddd23a6a2952e5d4ac9f65692" }
+        else { b"dd6c76ae7773662cfcf384b87f1c44ec7b5ce8cdf967610fd521c41473f31fff" };
+    if !equal(&digest,&pin) { return reject(b"different guard or allocation schedule"); }
+    Some(())
+}
+
+fn summary(s: &State) -> Option<Vec<u8>> uses alloc {
+    let mut touched = 0u64;
+    let mut temporary = 0u64;
+    for i in 0usize..s.lives.len() {
+        if i >= s.lives.len() || touched >= 100000 || temporary >= 100000 { return None; }
+        if s.lives[i].touched { touched += 1; }
+        if s.lives[i].start > 0 && s.lives[i].stop < s.end { temporary += 1; }
+    }
+    if s.end == 0 || s.counts[0] < s.opened || s.counts[1] < s.opened { return None; }
+    let mut out = writer();
+    put(&mut out,b"{\"events\":"); number(&mut out,s.end-1);
+    put(&mut out,b",\"touched\":"); number(&mut out,touched);
+    put(&mut out,b",\"allocated\":"); number(&mut out,s.counts[0]-s.opened);
+    put(&mut out,b",\"retired\":"); number(&mut out,s.counts[1]-s.opened);
+    put(&mut out,b",\"resizes\":"); number(&mut out,s.counts[6]);
+    put(&mut out,b",\"same_address\":"); number(&mut out,s.in_place);
+    put(&mut out,b",\"vectors\":"); number(&mut out,s.counts[2]);
+    put(&mut out,b",\"init\":"); number(&mut out,s.counts[3]);
+    put(&mut out,b",\"headers\":"); number(&mut out,s.counts[4]);
+    put(&mut out,b",\"transient\":"); number(&mut out,temporary);
+    put(&mut out,b",\"sentinel\":"); number(&mut out,s.sentinel);
+    put(&mut out,b"}");
+    finish(out)
+}
+
+
+// Proof projection keeps all registers and the transitive set of blocks
+// reached by guards. Each operation also carries its serial-table index.
+struct Selection {
+    ids: Vec<usize>,
+    slots: Vec<usize>,
+    limits: Vec<u64>,
+    ordered: Vec<usize>,
+    ranks: Vec<usize>,
+}
+
+fn append_index(data: &mut Vec<usize>, index: usize) -> Option<()> uses alloc {
+    let ok = vec_try_reserve(&mut data,1);
+    if !ok { return None; }
+    vec_push(&mut data,index);
+    Some(())
+}
+
+fn append_word(data: &mut Vec<u64>, value: u64) -> Option<()> uses alloc {
+    let ok = vec_try_reserve(&mut data,1);
+    if !ok { return None; }
+    vec_push(&mut data,value);
+    Some(())
+}
+
+fn selection(s: &State, expected: usize) -> Option<Selection> uses alloc,io {
+    let mut ids: Vec<usize> = vec_new();
+    let mut slots: Vec<usize> = vec_new();
+    let mut bases: Vec<u64> = vec_new();
+    let mut limits: Vec<u64> = vec_new();
+    for p in 0usize..s.positions.len() {
+        if p >= s.positions.len() { return None; }
+        let i = s.positions[p];
+        if i < s.lives.len() && (s.lives[i].included || s.lives[i].touched) {
+            let base = s.lives[i].base;
+            let size = s.lives[i].size;
+            if size > u64::MAX-base { return None; }
+            append_index(&mut slots,ids.len())?;
+            append_index(&mut ids,i)?;
+            append_word(&mut bases,base)?;
+            append_word(&mut limits,base+size)?;
+        } else {
+            append_index(&mut slots,usize::MAX)?;
+        }
+    }
+    if ids.len() != expected {
+        reject(b"different projected inventory")?;
+        return None;
+    }
+    let ordered = order_u64(&bases)?;
+    let ranks = std::permutation::inverse(&ordered)?;
+    // Propagate the largest end address to the entire equal-base group.
+    for pass in 0usize..2 {
+        for i in 0usize..ordered.len() {
+            if i == 0 || i >= ordered.len() { continue; }
+            let a = if pass == 0 { i-1 } else { ordered.len()-i };
+            let b = if pass == 0 { i } else { ordered.len()-1-i };
+            if a >= ordered.len() || b >= ordered.len() { return None; }
+            let p = ordered[a];
+            let q = ordered[b];
+            if p >= bases.len() || q >= bases.len() || p >= limits.len() || q >= limits.len() {
+                return None;
+            }
+            if bases[p] == bases[q] && limits[p] > limits[q] { limits[q] = limits[p]; }
+        }
+    }
+    Some(Selection { ids:ids,slots:slots,limits:limits,ordered:ordered,ranks:ranks })
+}
+
+fn index_of(t: &Selection, serial: u64) -> Option<usize> {
+    let p = slot(serial)?;
+    if p >= t.slots.len() || t.slots[p] >= t.ids.len() { return None; }
+    Some(t.slots[p])
+}
+
+fn row_id(t: &Selection, rows: &[u8], i: usize) -> Option<usize> {
+    if i >= rows.len()/72 { return Some(0usize); }
+    if i >= 32768 || 72*i+32 > rows.len() { return None; }
+    index_of(&t,load64(&rows,72*i+24))
+}
+
+fn small_fields(out: &mut Writer, fields: &[usize]) -> Option<()> uses alloc {
+    for i in 0usize..fields.len() {
+        if i >= fields.len() || fields[i] > 65535 { return None; }
+        let mut bytes = [0u8;2];
+        let ok = std::little_endian::store16(&mut bytes,0,fields[i] as u16);
+        if !ok { return None; }
+        put(&mut out,&bytes);
+    }
+    Some(())
+}
+
+fn clock(times: &[usize], tick: u64) -> Option<usize> {
+    if times.len() == 0 { return Some(tick as usize); }
+    if tick >= times.len() as u64 || times[tick as usize] == usize::MAX { return None; }
+    Some(times[tick as usize])
+}
+
+fn entries(s: &State, t: &Selection, prior: &[u8], fresh: &[u8], times: &[usize])
+    -> Option<Vec<u8>> uses alloc
+{
+    let mut out = writer();
+    for i in 0usize..t.ids.len() {
+        if i >= t.ids.len() || i >= t.limits.len() || i >= t.ordered.len() || i >= t.ranks.len() {
+            return None;
+        }
+        let j = t.ids[i];
+        if j >= s.lives.len() { return None; }
+        let wide = [s.lives[j].serial,s.lives[j].base,s.lives[j].size,s.lives[j].flag,t.limits[i]];
+        words64_le(&mut out,&wide);
+        let start = clock(&times,s.lives[j].start)?;
+        let end = clock(&times,s.lives[j].stop)?;
+        let before = row_id(&t,&prior,i)?;
+        let after = row_id(&t,&fresh,i)?;
+        let fields = [start,end,t.ranks[i],t.ordered[i],before,after];
+        small_fields(&mut out,&fields)?;
+    }
+    finish(out)
+}
+
+fn operations(t: &Selection, events: &[u8], times: &[usize]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    for i in 0usize..events.len()/72 {
+        if i >= 442036 { return None; }
+        if times.len() > 0 {
+            if i+1 >= times.len() { return None; }
+            if times[i+1] == usize::MAX { continue; }
+        }
+        let p = i*72;
+        if p > events.len() || events.len()-p < 72 { return None; }
+        let serial = index_of(&t,load64(&events,p+8))?;
+        let mut extra = 0usize;
+        if load64(&events,p) == 4 && load64(&events,p+40) != 0 {
+            extra = index_of(&t,load64(&events,p+56))?;
+        }
+        let fields = [serial,extra];
+        put(&mut out,&events[p..p+72]);
+        small_fields(&mut out,&fields)?;
+    }
+    finish(out)
+}
+
+fn save(dir: &[u8], name: &[u8], bytes: &[u8]) -> Option<()> uses alloc,fs {
+    let file = match std::path::join(&dir,&name) { Ok(f) => f, Err(_) => { return None; }, };
+    match std::fs::write_new(&file,&bytes) { Ok(_) => Some(()), Err(_) => None, }
+}
+
+fn project(s: &State, prior: &[u8], fresh: &[u8], events: &[u8], times: &[usize], dir: &[u8])
+    -> Option<()> uses alloc,io,fs
+{
+    let expected = if times.len() > 0 { 12483usize } else { 2810usize };
+    let t = selection(&s,expected)?;
+    let data = entries(&s,&t,&prior,&fresh,&times)?;
+    let ops = operations(&t,&events,&times)?;
+    save(&dir,b"entries",&data)?;
+    save(&dir,b"operations",&ops)?;
+    Some(())
+}
+
+pub fn replay(raw: &[u8], before: &[u8], after: &[u8], events: &[u8], prefix: bool, dir: &[u8], times: &[usize]) -> Option<Vec<u8>> {
+    if raw.len() < 48 { return None; }
+    let first = load64(&raw,8);
+    if first < 1391 || first > 32768 { return None; }
+    let b = 16usize+(first as usize)*72;
+    if b > raw.len() || raw.len()-b < 32 { return None; }
+    let second = load64(&raw,b+8);
+    if second < 1391 || second > 32768 { return None; }
+    let stop = b+16+(second as usize)*72;
+    let samples = if prefix { 97u64 } else { 2u64 };
+    if stop > raw.len() || raw.len()-stop != 16 || load64(&raw,0) != 0 || load64(&raw,b) != 1 ||
+       load64(&raw,stop) != samples || load64(&raw,stop+8) != 0 {
+        reject(b"different register change boundaries")?;
+        return None;
+    }
+    let end = if prefix { 442037u64 } else { 3891u64 };
+    let mut s = State { lives:vec_new(),positions:vec_new(),counts:[0u64;7],
+                        high:75501,stack:0,opened:0,in_place:0,sentinel:0,end:end };
+    audit(&mut s,&before,&after,&events,&raw[16..b],&raw[b+16..stop],prefix)?;
+    if dir.len() > 0 {
+        if prefix != (times.len() > 0) { return None; }
+        project(&s,&raw[16..b],&raw[b+16..stop],&events,&times,&dir)?;
+    }
+    summary(&s)
+}

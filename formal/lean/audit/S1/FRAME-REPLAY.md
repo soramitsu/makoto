@@ -124,6 +124,24 @@ leaves all represented state unchanged requires no driver iteration.
 The proof uses the reviewed entry signature and erased equations when
 passing this result to the host soundness theorem.
 
+The [operation equalities](FrameSlotReflection.lean) also cover failed
+reads and writes, inaccessible roots and out-of-range indexes. They
+extend through [argument binding and restoration](FrameSlotReverse.lean)
+to [both directions of each driver step](FrameSlotExact.lean).
+[Finite execution](FrameSlotEquivalence.lean) recovers the exact
+statement count, returned value and projected final slots for every
+iteration allowance. If an indexed run fails or runs out of fuel,
+the tagged run fails too. Two initial states with the same projected
+contents always give the same projected result.
+
+The [relation to an external interpreter](FrameSlotRelation.lean)
+uses this converse to reconstruct storage histories from values.
+A source transition on an accepting path may represent any finite
+number of indexed iterations, including zero. Several indexed states
+may correspond to one source state. It suffices to relate initial
+arguments, each such transition and the accepting return. The proof
+supplies the intermediate ownership tags and the slot histories.
+
 ### Source values and the pinned kernel
 
 The [source-value driver](FrameRawDriver.lean) evaluates expressions
@@ -150,6 +168,14 @@ extracted by the digest-checking [reader](../NativeProof/kernel_model).
 It checks all four signatures, the erased equations and the entry point.
 The altered tag in the addition helper preserves erasure but fails the
 checked table.
+
+[Raw.execution](FrameRawProjection.lean) proves that the indexed and
+source-value drivers yield the same optional Boolean and counter at
+every iteration allowance on well-typed stacks. A checked program and
+a host-generated argument list establish the initial typing condition.
+For either Boolean result, `observedReport` then constructs the typed
+interpreter report at the default limits. Its verdict and statement
+count agree with the raw run.
 
 ### Recorded matrix calls
 
@@ -185,6 +211,36 @@ primitive execution and memory effects, including the contents of
 shared and borrowed slots. The type preservation theorem starts from
 the extracted Core program.
 
+### Executing a scalar release
+
+[Execution.prepare](FrameRawPackage.lean) builds the entire request
+list from the original Prelude, Core, Ofuda and named evidence files.
+For each goal it compiles the suggested plan, regenerates the signed
+matrices and pairs them with the corresponding weights. It checks
+certificate identity, canonical encoding, selector, nonempty branches
+and equal list lengths before pairing. A release with a given host
+relation is equivalent to successful preparation and an accepting
+host observation for every request on this list.
+
+[Execution.run](frame_raw_release.lean.inc) then
+[transports and executes](FrameRawCommands.lean) each request at the
+fixed driver limit, using the four pinned kernel functions. It returns
+one record per branch, in order, including repeated inputs. Each record
+contains the transported cells, weights, column count, statement count
+and Boolean answer. A rejected matrix, an incomplete run or a false
+answer fails the entire replay.
+
+For any package accepted by this execution, `derived` constructs the
+release and the storage histories for its records. `reports` preserves
+the exact verdict and statement count for every request in order.
+`entryCorrect` and `structuredCorrect` prove total correctness from
+successful execution alone. The converse `exactness` shows that any release with
+covered storage histories has such an execution. For a separately
+accepted release, `required` reduces the remaining interpreter check
+to the accepting inputs in that release's regenerated list. Agreement
+on unrelated calls is unnecessary. The proof does not establish that
+the Rust verifier uses these package fields and sends those requests.
+
 ### Controls and replay
 
 [The controls](FrameControls.lean) follow a helper that clears its
@@ -211,9 +267,9 @@ plain clone changed 30 rows. The comparison checks the extracted
 methods on these examples only.
 
 Run the [simulation replay](frame_simulation.sh) with the same tools as
-the frame audit. It reruns the five source readers and checks 22
-additional modules on top of the 43 prerequisites. To reuse trusted
-objects from the preceding fresh frame audit, append
+the frame audit. It reruns the five source readers and checks 27
+additional modules with 604 theorem declarations over 43 prerequisites.
+To reuse trusted objects from the preceding fresh frame audit, append
 `--checked "$work/replay/project/formal/lean/.lake/build/lib/lean"`.
 The driver compares each reused module's source with the fresh closure.
 
@@ -223,7 +279,7 @@ bash formal/lean/audit/S1/frame_simulation.sh --work "$work/simulation" --jobs 2
 
 For the [source-value replay](frame_raw.sh), run the following command
 with the same Kamotsu and an offline Cargo cache. Omit `--checked` to
-rebuild the 65 prerequisite modules. Pass `--runner PATH` to reuse a
+rebuild the 69 prerequisite modules. Pass `--runner PATH` to reuse a
 frozen `native_kernel_audit` executable from this source revision.
 
 ```sh
@@ -231,7 +287,7 @@ bash formal/lean/audit/S1/frame_raw.sh --work "$work/raw" --jobs 2 \
   --checked "$work/simulation/lean"
 ```
 
-The audit checked 569 theorem declarations in fourteen modules, including
+The audit checked 575 theorem declarations in fifteen modules, including
 the pinned instance. The [kernel controls](FrameRawCases.lean) test
 the two nested-call outcomes, short fuel, arithmetic faults, invalid
 array access and a cross-tag comparison. In a separate [executable
@@ -240,8 +296,8 @@ statement counts matched Lean. The cases include a wide product, a
 two-column cancellation, zero weights, a bad sign and a short row.
 This sample checks the implementation on those inputs only.
 
-To include the scalar batch, append `--scalar` and supply checked
-objects for the scalar imports too. For example, after running
+For the batch and package theorems, append `--scalar` and supply
+checked objects for the scalar imports too. After running
 [scalar_host.sh](scalar_host.sh) with `--work "$work/host"`, use
 
 ```sh
@@ -249,9 +305,108 @@ bash formal/lean/audit/S1/frame_raw.sh --work "$work/full" --jobs 2 --scalar \
   --checked "$work/simulation/lean" --checked "$work/host/lean"
 ```
 
-The scalar run checked 577 declarations across fifteen modules,
-reusing 145 prerequisites after comparing their sources. Omit both
+The scalar run checked 639 declarations across nineteen modules,
+reusing 243 prerequisites after comparing their sources. Omit both
 `--checked` arguments to rebuild the entire import tree.
+
+### Comparing a release with Rust
+
+The [release comparison](frame_raw_compare.lean.inc) takes a nonempty
+scalar release and runs the executable replay in Lean. It submits each
+transported request to the Rust audit adapter and compares every answer
+and statement count. This control is independent of the general kernel
+theorem. It does not trace the verifier's own choice of requests.
+
+To reproduce the loop control from the repository root, use the same
+Kamotsu executable for the build and verification. The following
+example uses an unreviewed local release in a temporary package.
+`--release` includes the scalar proof. Use `structured` in place of
+`entry` to check the second route.
+
+```sh
+s1=formal/lean/audit/S1
+work=$(mktemp -d)
+export KAMOTSU="$PWD/target/release/kamotsu"
+cp -R "$s1/fixture" "$work/loop"
+cp "$s1/entry_loop/main.mkt" "$work/loop/src/main.mkt"
+: > "$work/loop/src/main.spec.mkt"
+release=$work/loop/target/release
+"$KAMOTSU" --package "$work/loop" build --release --unreviewed
+"$KAMOTSU" --package "$work/loop" verify --unreviewed "$release/arith.ofuda" "$release/arith"
+mkdir "$work/locked"
+cp -R "$work/loop/Kamotsu.toml" "$work/loop/Kamotsu.lock" "$work/loop/src" "$work/locked/"
+"$KAMOTSU" --package "$work/locked" build --locked --release --unreviewed
+locked=$work/locked/target/release
+"$KAMOTSU" --package "$work/locked" verify --unreviewed "$locked/arith.ofuda" "$locked/arith"
+cmp "$work/loop/Kamotsu.lock" "$work/locked/Kamotsu.lock"
+diff -r "$release/" "$locked/"
+bash "$s1/frame_raw.sh" --work "$work/compared" --jobs 2 \
+  --release entry formal/lean/Makoto/Prelude.lean "$s1/entry_loop/core.json" \
+  "$release/arith.ofuda" "$release/arith.evidence"
+```
+
+The separate locked build and verification reproduced the original
+lock, Ofuda, artifact and six evidence files byte for byte.
+Both routes accepted the six original receipts and generated the same
+eleven requests. The answers and counts matched Rust on all eleven,
+with 635 to 3,085 statements per call and 15,705 in all. Changes to
+the Prelude, a Core argument, the Ofuda entry name and an evidence
+file failed. Removing a receipt also failed. A changed statement count
+failed the comparison. The successful request and response logs are
+under `$work/compared/logs/release`.
+
+### Comparing inputs from the Rust verifier
+
+[frame_receipts.sh](frame_receipts.sh) invokes the existing
+[Rust test hook](../../../../crates/kamotsu/src/native_proof/audit.rs)
+for each released obligation in Ofuda order. The hook regenerates the
+Ukehi goals and requires the ordinary native replay to accept the exact
+evidence file. It records the typed weight vectors and the cell words,
+weight words and column count passed to the interpreter. The reader
+also checks that each observation used the pinned kernel Core.
+
+The [input check](FrameReceiptInput.lean) treats these observations
+as untrusted. It reconstructs each canonical original direct certificate
+from the release identity and observed weights, then compares the bytes
+with the named evidence file. The [width proof](FrameReceiptWidth.lean)
+derives the sizes of both identities from the checked Ofuda and uses
+the wire round trip to recover the decoded certificate. The check
+regenerates the signed rows and compares the actual call arguments
+after skipping zero-weight rows. It needs no equality assumption on
+the external decoder or the internal matrix representation.
+
+[Uniqueness](FrameReceiptUnique.lean) covers every weight, even the
+zeros omitted in transport, and every receipt boundary. It preserves
+the order of calls for any effectful callback, including a callback
+that stops on its first error. The [execution theorem](frame_receipt_execution.lean.inc)
+runs the recorded words through the pinned frame interpreter and
+derives the typed reports and package correctness. Trust in the Rust
+hook as an observation of production behavior remains separate.
+
+After the loop build above, use the checked scalar frame objects and
+the package from that run. The script uses jq for the obligation index.
+The [Lean reader](frame_receipt_reader.lean.inc) reads all numbers from
+the original Rust JSON and checks word bounds before conversion.
+
+```sh
+bash "$s1/frame_receipts.sh" --work "$work/inputs" --checked "$work/compared/lean" \
+  --release entry "$work/loop" "$s1/entry_loop/core.json" "$release/arith.ofuda"
+```
+
+Use a fresh work directory with `structured` for the second route.
+Omit `--checked` to rebuild the scalar frame proofs. By default Cargo
+builds the observer and the independent interpreter adapter offline.
+Pass `--observer PATH` and `--runner PATH` to reuse a matching Kamotsu
+library test binary and `native_kernel_audit` from the same frozen
+source revision. The toolchain identity must match the release.
+
+The replay checked 58 theorem declarations across four modules over
+256 source-matched prerequisites. Both routes matched all six actual
+Rust receipt traces and eleven calls. The independent adapter matched
+their verdicts and all 15,705 statements. Ten altered traces failed,
+including changed weights, identifiers and arguments, extra or missing
+records and swapped receipts. The per-receipt JSON is in
+`$work/inputs/logs/observations`.
 
 ## Reproduction
 

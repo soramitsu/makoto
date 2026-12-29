@@ -1,0 +1,403 @@
+// Candidate closed-payload equations. Every rewrite is followed by
+// independently parsing and proving the entire residual proposition.
+// This module consumes no source labels, example numbers or proof IDs.
+use files::append_bytes;
+use files::bytes_equal;
+use examples::ex_int;
+use examples::out_byte;
+
+fn starts(s: &[u8], p: usize, text: &[u8]) -> bool {
+    return p <= s.len() && text.len() <= s.len() - p && bytes_equal(&s[p..p+text.len()], &text);
+}
+
+fn after(s: &[u8], p: usize, text: &[u8]) -> usize {
+    if p > s.len() || text.len() > s.len() - p || !starts(&s, p, &text) { return 0; }
+    return p + text.len();
+}
+
+fn letter(b: u8) -> bool {
+    return b == 95 || (b >= 65 && b <= 90) || (b >= 97 && b <= 122);
+}
+
+fn identifier(s: &[u8], start: usize) -> usize {
+    if start >= s.len() || !letter(s[start]) { return 0; }
+    let mut p = start + 1;
+    while p < s.len() && (letter(s[p]) || (s[p] >= 48 && s[p] <= 57))
+        decreases s.len() - p
+    { p += 1; }
+    if p <= start || p - start > 96 { return 0; }
+    return p;
+}
+
+fn token(d: &[u8], names: &[usize; 10], slot: usize, out: &mut Vec<u8>) -> bool uses alloc {
+    if slot >= 5 { return false; }
+    let start = names[slot*2];
+    let stop = names[slot*2+1];
+    return start < stop && stop <= d.len() && append_bytes(&mut out, &d[start..stop]);
+}
+
+// Read exactly the independent canonical declaration. The first
+// occurrence of each marker binds an identifier and subsequent
+// occurrences must agree, including the type of every projection.
+fn schema(d: &[u8], names: &mut [usize; 10]) -> bool uses alloc {
+    if d.len() < 256 || d.len() > 8192 { return false; }
+    let pattern = b"import Makoto.Prelude\nimport Makoto.Proof.Termination\n\nnamespace MakotoPkg\nnoncomputable section\n\ninductive m_@0.T_@1 where\n  | v_@2\n  | v_@3 (p0 : Int)\n  | v_@4 (p0 : Int)\nderiving DecidableEq\ninstance : Inhabited MakotoPkg.m_@0.T_@1 :=\n  \xe2\x9f\xa8MakotoPkg.m_@0.T_@1.v_@2\xe2\x9f\xa9\ndef m_@0.tag_@1 : MakotoPkg.m_@0.T_@1 \xe2\x86\x92 Int\n  | .v_@2 => (0 : Int)\n  | .v_@3 _ => (1 : Int)\n  | .v_@4 _ => (2 : Int)\ndef m_@0.field_@1_1_0 : MakotoPkg.m_@0.T_@1 \xe2\x86\x92 Int\n  | .v_@3 p0 => p0\n  | _ => (0 : Int)\ndef m_@0.field_@1_2_0 : MakotoPkg.m_@0.T_@1 \xe2\x86\x92 Int\n  | .v_@4 p0 => p0\n  | _ => (0 : Int)\n\nend\nend MakotoPkg\n";
+    let mut p: usize = 0;
+    let mut i: usize = 0;
+    while i < pattern.len()
+        decreases pattern.len() - i
+    {
+        if p >= d.len() { return false; }
+        if pattern[i] != 64 {
+            if d[p] != pattern[i] { return false; }
+            p += 1;
+        } else {
+            i += 1;
+            if i >= pattern.len() || pattern[i] < 48 || pattern[i] > 52 { return false; }
+            let index = (pattern[i] - 48) as usize;
+            if index > 4 { return false; }
+            let lo = index * 2;
+            if names[lo+1] == 0 {
+                let stop = identifier(&d, p);
+                if stop <= p || stop > d.len() { return false; }
+                names[lo] = p;
+                names[lo+1] = stop;
+                p = stop;
+            } else {
+                let mut label: Vec<u8> = vec_new();
+                if !token(&d, &names, index, &mut label) { return false; }
+                let end = after(&d, p, &label);
+                if end <= p { return false; }
+                p = end;
+            }
+        }
+        i += 1;
+    }
+    let mut a: Vec<u8> = vec_new();
+    let mut b: Vec<u8> = vec_new();
+    let mut c: Vec<u8> = vec_new();
+    return p == d.len() && token(&d, &names, 2, &mut a) && token(&d, &names, 3, &mut b)
+        && token(&d, &names, 4, &mut c) && !bytes_equal(&a, &b) && !bytes_equal(&a, &c) && !bytes_equal(&b, &c);
+}
+
+fn named(s: &[u8], p: usize, pat: &[u8], d: &[u8], names: &[usize; 10]) -> usize uses alloc {
+    let mut label: Vec<u8> = vec_new();
+    let mut i: usize = 0;
+    while i < pat.len()
+        decreases pat.len() - i
+    {
+        if pat[i] == 64 {
+            i += 1;
+            if i >= pat.len() || pat[i] < 48 || pat[i] > 52 || !token(&d, &names, (pat[i] - 48) as usize, &mut label) { return 0; }
+        } else if !out_byte(&mut label, pat[i]) { return 0; }
+        i += 1;
+    }
+    return after(&s, p, &label);
+}
+
+// Canonical nonnegative Int. Compare the decimal expansion before
+// narrowing, using no unchecked native 128-bit operation.
+fn natural(s: &[u8], p: usize, maximum: &[u8]) -> usize {
+    if p >= s.len() || s[p] != 40 { return 0; }
+    let a = p + 1;
+    let mut b = a;
+    while b < s.len() && s[b] >= 48 && s[b] <= 57
+        decreases s.len() - b
+    { b += 1; }
+    if a >= b || b > s.len() || b - a > maximum.len() || (b - a > 1 && s[a] == 48) { return 0; }
+    if b - a == maximum.len() {
+        let mut k: usize = 0;
+        while k < maximum.len()
+            decreases maximum.len() - k
+        {
+            if k >= b - a || a + k >= s.len() || s[a+k] > maximum[k] { return 0; }
+            if s[a+k] < maximum[k] { return after(&s, b, b" : Int)"); }
+            k += 1;
+        }
+    }
+    return after(&s, b, b" : Int)");
+}
+
+fn enum_literal(s: &[u8], p: usize, d: &[u8], names: &[usize; 10], out: &mut Vec<u8>) -> usize uses alloc {
+    let mut slot: usize = 0;
+    let mut arg = named(&s, p, b"(MakotoPkg.m_@0.tag_@1 ", &d, &names);
+    if arg == 0 {
+        slot = 1;
+        arg = named(&s, p, b"(MakotoPkg.m_@0.field_@1_1_0 ", &d, &names);
+        if arg == 0 {
+            slot = 2;
+            arg = named(&s, p, b"(MakotoPkg.m_@0.field_@1_2_0 ", &d, &names);
+        }
+    }
+    if arg == 0 { return 0; }
+    let empty = named(&s, arg, b"MakotoPkg.m_@0.T_@1.v_@2)", &d, &names);
+    if empty != 0 {
+        if !ex_int(&mut out, 0) { return 0; }
+        return empty;
+    }
+    let mut tag: usize = 1;
+    let mut payload = named(&s, arg, b"(MakotoPkg.m_@0.T_@1.v_@3 ", &d, &names);
+    if payload == 0 {
+        tag = 2;
+        payload = named(&s, arg, b"(MakotoPkg.m_@0.T_@1.v_@4 ", &d, &names);
+    }
+    if payload == 0 { return 0; }
+    let stop = natural(&s, payload, b"18446744073709551615");
+    if stop <= payload || stop > s.len() { return 0; }
+    let end = after(&s, stop, b"))");
+    if end == 0 { return 0; }
+    if slot == 0 {
+        if !ex_int(&mut out, tag as u64) { return 0; }
+    } else if slot == tag {
+        if !append_bytes(&mut out, &s[payload..stop]) { return 0; }
+    } else if !ex_int(&mut out, 0) { return 0; }
+    return end;
+}
+
+fn word_range(s: &[u8], p: usize) -> usize {
+    let a = after(&s, p, b"(((0 : Int) \xe2\x89\xa4 ");
+    if a == 0 { return 0; }
+    let b = natural(&s, a, b"340282366920938463463374607431768211455");
+    if b <= a || b > s.len() { return 0; }
+    let c = after(&s, b, b") \xe2\x88\xa7 (");
+    if c == 0 { return 0; }
+    let d = after(&s, c, &s[a..b]);
+    if d == 0 { return 0; }
+    return after(&s, d, b" \xe2\x89\xa4 (340282366920938463463374607431768211455 : Int)))");
+}
+
+// Injectivity of some at a closed integer. The matched local is
+// universally bound here and occurs only in its exact range predicate.
+fn optional_range(s: &[u8], p: usize) -> usize {
+    let a = after(&s, p, b"(\xe2\x88\x80 w0 : Int, ((some ");
+    if a == 0 { return 0; }
+    let b = natural(&s, a, b"340282366920938463463374607431768211455");
+    if b == 0 { return 0; }
+    return after(&s, b, b") = (some w0)) \xe2\x86\x92 (((0 : Int) \xe2\x89\xa4 w0) \xe2\x88\xa7 (w0 \xe2\x89\xa4 (340282366920938463463374607431768211455 : Int))))");
+}
+
+// With an ignored payload and a true none arm, the closed match
+// is precisely an implication. Retain the complete some proposition
+// in the residual expression, including in the unreachable case.
+fn optional_match(s: &[u8], out: &mut Vec<u8>) -> bool uses alloc {
+    let mut p: usize = 0;
+    let mut end = s.len();
+    if starts(&s, 0, b"\xc2\xac(") {
+        if end < 4 || s[end-1] != 41 { return false; }
+        p = 3;
+        end -= 1;
+    }
+    let mut branch = after(&s, p, b"match (none : Option Int) with | some _ => ");
+    let none = branch > 0;
+    if !none {
+        let arg = after(&s, p, b"match (some ");
+        if arg == 0 { return false; }
+        let stop = natural(&s, arg, b"340282366920938463463374607431768211455");
+        if stop == 0 { return false; }
+        branch = after(&s, stop, b") with | some _ => ");
+    }
+    let tail = b" | none => True";
+    if branch == 0 || end > s.len() || tail.len() > end || end - tail.len() <= branch { return false; }
+    let last = end - tail.len();
+    if !starts(&s, last, &tail) || s[branch] != 40 || s[last-1] != 41 { return false; }
+    if p != 0 && !append_bytes(&mut out, b"\xc2\xac(") { return false; }
+    if none && !append_bytes(&mut out, b"(False \xe2\x86\x92 ") { return false; }
+    return append_bytes(&mut out, &s[branch..last])
+        && (!none || out_byte(&mut out, 41)) && (p == 0 || out_byte(&mut out, 41));
+}
+
+pub fn closed_payload(s: &[u8], d: &[u8], out: &mut Vec<u8>) -> bool {
+    if s.len() < 32 || s.len() > 32768 || out.len() != 0 || starts(&s, 0, b"\xe2\x88\x80 (") { return false; }
+    if starts(&s, 0, b"match ") || starts(&s, 0, b"\xc2\xac(match ") { return optional_match(&s, &mut out); }
+    let mut names: [usize; 10] = [0; 10];
+    let mut approved = false;
+    let mut total: usize = 0;
+    let mut p: usize = 0;
+    let mut first: usize = 0;
+    while p < s.len()
+        decreases s.len() - p
+    {
+        if s[p] == 0 || s[p] == 10 || s[p] == 13 || s[p] == 34 || s[p] == 39 || s[p] == 96 { return false; }
+        let mut next: usize = 0;
+        let mut converted: Vec<u8> = vec_new();
+        if s[p] == 40 {
+            if starts(&s, p, b"(MakotoPkg.m_") {
+                if !approved && !schema(&d, &mut names) { return false; }
+                approved = true;
+                next = enum_literal(&s, p, &d, &names, &mut converted);
+                if next == 0 { return false; }
+            } else {
+                next = word_range(&s, p);
+                if next == 0 { next = optional_range(&s, p); }
+                if next > 0 && !append_bytes(&mut converted, b"True") { return false; }
+            }
+        }
+        if next == 0 {
+            p += 1;
+        } else {
+            if next <= p || next > s.len() || first > p || total >= 64
+                || (p != 0 && s[p-1] != 40 && s[p-1] != 32)
+                || (next != s.len() && s[next] != 41 && s[next] != 32)
+                || !append_bytes(&mut out, &s[first..p]) || !append_bytes(&mut out, &converted) { return false; }
+            total += 1;
+            p = next;
+            first = next;
+        }
+    }
+    return total > 0 && first <= s.len() && append_bytes(&mut out, &s[first..s.len()]);
+}
+
+
+// These procedures run only over the source-generated canonical
+// statements. Payload definitions are regenerated with that source.
+// A proof may forget a complete hypothesis. It may never alter a
+// retained hypothesis, the quantifiers, or the conclusion.
+fn eol(s: &[u8], start: usize) -> usize {
+    let mut p = start;
+    while p < s.len() && s[p] != 10
+        decreases s.len() - p
+    { p += 1; }
+    return p;
+}
+
+fn group_end(s: &[u8], first: usize) -> usize {
+    if first >= s.len() || s[first] != 40 { return 0; }
+    let mut p = first + 1;
+    let mut depth: usize = 1;
+    while p < s.len()
+        invariant 1 <= depth && depth <= 128
+        decreases s.len() - p
+    {
+        if s[p] < 32 || s[p] == 34 || s[p] == 39 || s[p] == 96 { return 0; }
+        if s[p] == 40 {
+            if depth == 128 { return 0; }
+            depth += 1;
+        } else if s[p] == 41 {
+            if depth == 1 { return p + 1; }
+            depth -= 1;
+        }
+        p += 1;
+    }
+    return 0;
+}
+
+fn hypothesis(s: &[u8]) -> usize {
+    if !starts(&s, 0, b"  (h") || s.len() < 14 { return 0; }
+    let mut p: usize = 4;
+    while p < s.len() && s[p] >= 48 && s[p] <= 57
+        decreases s.len() - p
+    { p += 1; }
+    let end = group_end(&s, 2);
+    if end <= p || p <= 4 || after(&s, end, b" \xe2\x86\x92") != s.len() { return 0; }
+    return after(&s, p, b" : ");
+}
+
+fn contains(s: &[u8], word: &[u8]) -> bool {
+    let mut p: usize = 0;
+    while p < s.len()
+        decreases s.len() - p
+    {
+        if starts(&s, p, &word) { return true; }
+        p += 1;
+    }
+    return false;
+}
+
+pub fn weaken_words(s: &[u8], out: &mut Vec<u8>) -> bool {
+    if s.len() > 32768 || out.len() != 0 || !starts(&s, 0, b"\xe2\x88\x80 (") { return false; }
+    let header = eol(&s, 0);
+    if header == 0 || header >= s.len() || s[header-1] != 44 || !append_bytes(&mut out, &s[0..header+1]) { return false; }
+    let mut p = header + 1;
+    let mut removed = false;
+    while p < s.len()
+        decreases s.len() - p
+    {
+        let q = eol(&s, p);
+        if q <= p || q > s.len() { return false; }
+        if q == s.len() {
+            return removed && starts(&s, p, b"  ") && append_bytes(&mut out, &s[p..q]);
+        }
+        if hypothesis(&s[p..q]) == 0 { return false; }
+        if contains(&s[p..q], b"(340282366920938463463374607431768211455 : Int)") || contains(&s[p..q], b"(Makoto.pow2 ") {
+            removed = true;
+        } else if !append_bytes(&mut out, &s[p..q+1]) { return false; }
+        p = q + 1;
+    }
+    return false;
+}
+
+// With an exact equality hypothesis to a nullary constructor, the
+// corresponding case selects True and the other guard is impossible.
+// Only the authenticated definition block determines the tag equation.
+fn empty_guard(goal: &[u8], d: &[u8], names: &[usize; 10], subject: &mut Vec<u8>, rhs: &mut Vec<u8>) -> bool uses alloc {
+    let a = named(&goal, 0, b"  (((MakotoPkg.m_@0.tag_@1 ", &d, &names);
+    if a == 0 { return false; }
+    let b = identifier(&goal, a);
+    if b <= a || b >= goal.len() || !append_bytes(&mut subject, &goal[a..b]) { return false; }
+    let c = after(&goal, b, b") = (0 : Int)");
+    if c <= 4 || c > goal.len() { return false; }
+    let e = after(&goal, c, b") \xe2\x86\x92 True) \xe2\x88\xa7 ((\xc2\xac(");
+    if e <= c { return false; }
+    let f = after(&goal, e, &goal[4..c]);
+    if f == 0 { return false; }
+    let branch = after(&goal, f, b")) \xe2\x86\x92 ");
+    let last = group_end(&goal, branch);
+    return branch > 0 && last > branch && after(&goal, last, b")") == goal.len()
+        && append_bytes(&mut rhs, b"MakotoPkg.m_") && token(&d, &names, 0, &mut rhs)
+        && append_bytes(&mut rhs, b".T_") && token(&d, &names, 1, &mut rhs)
+        && append_bytes(&mut rhs, b".v_") && token(&d, &names, 2, &mut rhs);
+}
+
+fn none_guard(goal: &[u8], subject: &mut Vec<u8>, rhs: &mut Vec<u8>) -> bool uses alloc {
+    let a = after(&goal, 0, b"  match ");
+    if a == 0 { return false; }
+    let b = identifier(&goal, a);
+    if b <= a || b >= goal.len() { return false; }
+    let branch = after(&goal, b, b" with | some _ => ");
+    let last = group_end(&goal, branch);
+    return branch > 0 && last > branch && after(&goal, last, b" | none => True") == goal.len()
+        && append_bytes(&mut subject, &goal[a..b]) && append_bytes(&mut rhs, b"(none : Option Int)");
+}
+
+pub fn nullary_return(s: &[u8], d: &[u8]) -> bool {
+    if s.len() > 32768 || !starts(&s, 0, b"\xe2\x88\x80 (") { return false; }
+    let head = eol(&s, 0);
+    if head == 0 || head >= s.len() || s[head-1] != 44 { return false; }
+    let mut start = s.len();
+    while start > 0 && start <= s.len() && s[start-1] != 10
+        decreases start
+    { start -= 1; }
+    if start <= head || start >= s.len() { return false; }
+    let mut subject: Vec<u8> = vec_new();
+    let mut rhs: Vec<u8> = vec_new();
+    let mut ty: Vec<u8> = vec_new();
+    if starts(&s, start, b"  match ") {
+        if !none_guard(&s[start..s.len()], &mut subject, &mut rhs)
+            || !append_bytes(&mut ty, b"Option Int") { return false; }
+    } else {
+        let mut names: [usize; 10] = [0; 10];
+        if !schema(&d, &mut names) || !empty_guard(&s[start..s.len()], &d, &names, &mut subject, &mut rhs)
+            || !append_bytes(&mut ty, b"MakotoPkg.m_") || !token(&d, &names, 0, &mut ty)
+            || !append_bytes(&mut ty, b".T_") || !token(&d, &names, 1, &mut ty) { return false; }
+    }
+    let mut binder: Vec<u8> = vec_new();
+    let mut eq: Vec<u8> = vec_new();
+    if !append_bytes(&mut binder, b" (") || !append_bytes(&mut binder, &subject)
+        || !append_bytes(&mut binder, b" : ") || !append_bytes(&mut binder, &ty)
+        || !out_byte(&mut binder, 41) || head >= s.len() || !contains(&s[0..head], &binder)
+        || !append_bytes(&mut eq, &subject) || !append_bytes(&mut eq, b" = ") || !append_bytes(&mut eq, &rhs)
+        || !append_bytes(&mut eq, b") \xe2\x86\x92") { return false; }
+    let mut found = false;
+    let mut p = head + 1;
+    while p < start
+        decreases start - p
+    {
+        let q = eol(&s, p);
+        if q <= p || q >= start || q >= s.len() { return false; }
+        let left = hypothesis(&s[p..q]);
+        if left == 0 || left > q-p { return false; }
+        if bytes_equal(&s[p+left..q], &eq) { found = true; }
+        p = q + 1;
+    }
+    return p == start && found;
+}

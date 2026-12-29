@@ -1,5 +1,29 @@
 // The join supplies decoder order. The ticket tables are indexed by
 // program instead, so retain the original ordinal for ties.
+use std::byte_fields::line;
+use std::byte_pool::Pool;
+use std::byte_pool::entry;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_pool::ordered;
+use std::byte_pool::pool;
+use std::byte_pool::size;
+use std::byte_writer::put_json;
+use std::byte_writer::take;
+use std::bytes::copy;
+use std::bytes::ends_with;
+use std::bytes::occurrences;
+use std::bytes::starts_with;
+use std::json_string::encode;
+use std::json_value::same;
+use std::template::captures;
+use std::template::render;
+use std::template::render_one;
+use std::template::render_three;
+use std::template::render_two;
+use std::u64_set::normalize;
+
+
 use std::bit_text::hexadecimal;
 use std::byte_writer::Writer;
 use std::byte_writer::writer;
@@ -35,17 +59,6 @@ fn input(i: usize) -> Option<Vec<u8>> uses env, fs, alloc {
 fn json_input(i: usize) -> Option<Vec<u8>> uses env, fs, alloc {
     let data = input(i)?;
     compact(&data)
-}
-
-fn ident(s: &[u8]) -> bool {
-    if s.len() == 0 { return false; }
-    for i in 0usize..s.len() {
-        let c = s[i];
-        if !(c == 95 || c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122) {
-            return false;
-        }
-    }
-    true
 }
 
 fn flag(out: &mut Writer, value: bool) uses alloc {
@@ -124,12 +137,12 @@ fn plain(bits: &Verdicts) -> Option<Vec<u8>> uses alloc {
     finish(out)
 }
 
-fn evidence(out: &mut Writer, builtin: bool, mode: &[u8], guard: &[u8]) -> bool uses alloc {
-    if equal(&mode, b"it") || builtin && equal(&mode, b"direct") {
+fn evidence(out: &mut Writer, builtin: bool, reply: bool, mode: &[u8], guard: &[u8]) -> bool uses alloc {
+    if reply && !equal(&mode,b"width") || equal(&mode, b"it") || builtin && equal(&mode, b"direct") {
         put(&mut out, b"trivial");
     } else if !builtin && equal(&mode, b"simd") {
         put(&mut out, b"exact \xE2\x9F\xA8_,rfl\xE2\x9F\xA9");
-    } else if builtin && (equal(&mode, b"sve") || equal(&mode, b"vmov")) {
+    } else if reply || builtin && (equal(&mode, b"sve") || equal(&mode, b"vmov")) {
         put(&mut out, b"exact \xE2\x9F\xA8_,_,_,rfl,_,_,rfl\xE2\x9F\xA9");
     } else {
         if builtin {
@@ -146,7 +159,7 @@ fn evidence(out: &mut Writer, builtin: bool, mode: &[u8], guard: &[u8]) -> bool 
     true
 }
 
-fn ticket(out: &mut Writer, data: &[u8], row: usize, i: usize, builtin: bool) -> Option<usize> uses alloc {
+fn ticket(out: &mut Writer, data: &[u8], row: usize, i: usize, builtin: bool, reply: bool) -> Option<usize> uses alloc {
     let key = string(&data, item(&data, row, 0))?;
     let local = unsigned(&data, item(&data, row, 1))?;
     let site = unsigned(&data, item(&data, row, 2))?;
@@ -162,15 +175,24 @@ fn ticket(out: &mut Writer, data: &[u8], row: usize, i: usize, builtin: bool) ->
     put(&mut out, &key);
     put(&mut out, b"\",");
     number(&mut out, local);
-    if builtin {
+    if builtin || reply {
         put(&mut out, b",");
         number(&mut out, site);
         put(&mut out, b",");
         flag(&mut out, gated);
     }
-    put(&mut out, b",.");
-    put(&mut out, &mode);
-    if !builtin {
+    if reply && (equal(&mode,b"sliced") || equal(&mode,b"logical") || equal(&mode,b"bitfield")) {
+        put(&mut out,b",(.mask .");
+        put(&mut out,&mode);
+        put(&mut out,b")");
+    } else {
+        if reply && !equal(&mode,b"direct") && !equal(&mode,b"it") && !equal(&mode,b"width") {
+            return None;
+        }
+        put(&mut out, b",.");
+        put(&mut out, &mode);
+    }
+    if !builtin && !reply {
         put(&mut out, b",\xE2\x9F\xA8");
         flag(&mut out, gated);
         put(&mut out, b",\xE2\x9F\xA8");
@@ -182,34 +204,35 @@ fn ticket(out: &mut Writer, data: &[u8], row: usize, i: usize, builtin: bool) ->
     put(&mut out, b"[");
     number(&mut out, origin % 32);
     put(&mut out, b"]'(by decide)),");
-    if !builtin { put(&mut out, b"by decide +kernel,"); }
+    if !builtin && !reply { put(&mut out, b"by decide +kernel,"); }
     put(&mut out, b"by ");
-    let valid = evidence(&mut out, builtin, &mode, &guard);
+    let valid = evidence(&mut out,builtin,reply,&mode,&guard);
     if !valid { return None; }
     put(&mut out, b"\xE2\x9F\xA9\n");
     Some(program as usize)
 }
 
-fn tickets(data: &[u8], builtin: bool) -> Option<Vec<u8>> uses alloc {
+fn tickets(data: &[u8], builtin: bool, reply: bool) -> Option<Vec<u8>> uses alloc {
     let mut out = writer();
     let records = array_offsets(&data, 0)?;
-    let size = if builtin { 330usize } else { 71usize };
-    let fields = if builtin { 8usize } else { 7usize };
+    let size = if reply { 339usize } else if builtin { 330usize } else { 71usize };
+    let fields = if reply { 9usize } else if builtin { 8usize } else { 7usize };
     if records.len() != size { return None; }
-    let mut indices = [0usize;330];
+    let mut indices = [0usize;339];
     for i in 0usize..size {
-        if i >= records.len() || i >= 330 { return None; }
+        if i >= records.len() || i >= 339 { return None; }
         let row = records[i];
         if count(&data, row)? != fields { return None; }
-        let idx = ticket(&mut out, &data, row, i, builtin)?;
+        let idx = ticket(&mut out, &data, row, i, builtin, reply)?;
         indices[i] = idx;
     }
-    if builtin {
+    if builtin || reply {
         for p in 0usize..4817 {
             start_page(&mut out, p, b"(List Ticket)");
             put(&mut out, b"[");
             let mut first = true;
-            for j in 0usize..330 {
+            for j in 0usize..size {
+                if j >= 339 { return None; }
                 if indices[j] == p {
                     if !first { put(&mut out, b","); }
                     first = false;
@@ -542,7 +565,7 @@ fn helper_kind(code: u64) -> usize {
     5
 }
 
-fn select_builtin(out: &mut Writer, data: &[u8], needs: usize, actions: usize, codes: usize)
+fn select_builtin(out: &mut Writer, data: &[u8], needs: usize, actions: usize, codebook: &[u8], codes: usize)
     -> Option<bool> uses alloc
 {
     let keys = array_offsets(&data, needs)?;
@@ -557,12 +580,12 @@ fn select_builtin(out: &mut Writer, data: &[u8], needs: usize, actions: usize, c
         if is_value(&data, keys[i], b"\"helper\"") { helper = true; }
         if is_value(&data, keys[i], b"\"IT\"") { it = true; }
     }
-    let rules = array_offsets(&data, codes)?;
+    let rules = array_offsets(&codebook, codes)?;
     if !helper || rules.len() == 0 { return None; }
     let mut mode = 0usize;
     for j in 0usize..rules.len() {
         if j >= rules.len() { return None; }
-        let code = unsigned(&data, rules[j])?;
+        let code = unsigned(&codebook, rules[j])?;
         let next = helper_kind(code);
         if code >= 26 || mode != 0 && mode != next { return None; }
         mode = next;
@@ -592,7 +615,7 @@ fn select_modes(data: &[u8], builtin: bool) -> Option<Vec<u8>> uses alloc {
         let codes = item(&data, row, 2);
         if count(&data, needs)? == 0 || count(&data, actions) == None { return None; }
         if i != 0 { put(&mut out, b","); }
-        let ok = if builtin { select_builtin(&mut out, &data, needs, actions, codes)? }
+        let ok = if builtin { select_builtin(&mut out, &data, needs, actions, &data, codes)? }
                  else { select_guard(&mut out, &data, needs, actions) };
         if !ok { return None; }
     }
@@ -600,8 +623,756 @@ fn select_modes(data: &[u8], builtin: bool) -> Option<Vec<u8>> uses alloc {
     finish(out)
 }
 
+// Each .oracle expression in the generated write language needs its own
+// Lean lemma, including the argument bounds used by that particular read.
+
+fn ident(s: &[u8]) -> bool {
+    if s.len() == 0 { return false; }
+    for i in 0usize..s.len() {
+        let c = s[i];
+        if !(c == 95 || c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122) {
+            return false;
+        }
+    }
+    true
+}
+
+fn constant(k: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if equal(&k,b"half") { return copy(b"0"); }
+    if equal(&k,b"one") { return copy(b"1"); }
+    if equal(&k,b"two") { return copy(b"2"); }
+    None
+}
+
+fn mask(id: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if equal(&id,b"e13") { return copy(b"sliced"); }
+    if equal(&id,b"e523") { return copy(b"logical"); }
+    if equal(&id,b"e569") || equal(&id,b"e570") { return copy(b"bitfield"); }
+    None
+}
+
+fn width(b: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if equal(&b,b"e30") { return copy(b"0"); }
+    if equal(&b,b"e38") { return copy(b"1"); }
+    if equal(&b,b"e6") { return copy(b"2"); }
+    None
+}
+
+fn request_term(id: &[u8], key: &[u8], a: &[u8], b: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if equal(&key,b"carry") { return copy(b"viaCarry r \"carry\" [] r.carry.toNat rfl"); }
+    if ends_with(&key,b"_carry") {
+        let t32 = if find(&key,b"t32",0) == key.len() { copy(b"false")? } else { copy(b"true")? };
+        let index = if starts_with(&key,b"first") { copy(b"1")? } else { copy(b"2")? };
+        let terms = [copy(&key)?,copy(&a)?,copy(&b)?,t32,index];
+        return render(b"viaCarry r \"@0@\" [(read r @1@),(read r @2@)] ((ExecutionCarry.pair false ExecutionCarry.sail @3@ (test (read r @2@)) (read r @1@).toNat).@4@) rfl",&terms);
+    }
+    if ends_with(&key,b"_shift_tuple") {
+        return render_three(b"shift r \"@0@\" (read r @1@) (read r @2@) (by decide) (bounded r 2 @1@ (by decide)) (bounded r 5 @2@ (by decide))",&key,&a,&b);
+    }
+    if equal(&key,b"rounding") {
+        return render_one(b"rounding r (read r @0@) (bounded r 2 @0@ (by decide))",&a);
+    }
+    if equal(&key,b"round_mode") { return render_one(b"mode r (read r @0@)",&a); }
+    if starts_with(&key,b"zUnpredictable") || equal(&key,b"fpcr") || equal(&key,b"fpscr") {
+        return render_one(b"bank r \"@0@\" [] \xE2\x9F\xA8_,rfl\xE2\x9F\xA9",&key);
+    }
+    if equal(&key,b"vfp_imm") {
+        let n = width(&b)?;
+        return render_three(b"vfp r (read r @0@) (read r @1@) @2@ rfl (by decide) (bounded r 8 @0@ (by decide))",&a,&b,&n);
+    }
+    match constant(&key) {
+        Some(n) => render_two(b"constant r \"@0@\" @1@ rfl (by decide) (by decide) cond",&key,&n),
+        None => {
+            let kind = mask(&id)?;
+            render_two(b"mask r .@0@ \"@1@\" (by decide) cond",&kind,&key)
+        },
+    }
+}
+
+struct Groups {
+    direct: Writer,
+    width: Writer,
+    sliced: Writer,
+    logical: Writer,
+    bitfield: Writer,
+    evidence: Writer,
+    seen: [bool;5],
+}
+
+fn add(out: &mut Writer, seen: bool, id: &[u8]) uses alloc {
+    if seen { put(&mut out, b" :: "); }
+    put(&mut out,&id);
+}
+
+fn expression(raw: &[u8]) -> bool {
+    raw.len() > 1 && raw[0] == 101 && parse_u64(&raw[1..raw.len()]) != None
+}
+
+fn request(out: &mut Writer, groups: &mut Groups, raw: &[u8]) -> Option<()> uses alloc {
+    let cols = captures(&raw,b"def @0@ : Expr := .oracle \"@1@\" @2@ @3@ @4@ @5@ @6@ @7@")?;
+    if cols.len() != 8 || !expression(&cols[0]) || !ident(&cols[1]) { return None; }
+    let n = parse_u64(&cols[2])?;
+    if n > 2 && n != 5 { return None; }
+    for i in 3usize..8 {
+        if i >= cols.len() || !expression(&cols[i]) { return None; }
+    }
+    if cols.len() != 8 { return None; }
+    let term = request_term(&cols[0],&cols[1],&cols[3],&cols[4])?;
+    put(&mut out,b"theorem valid_");
+    put(&mut out,&cols[0]);
+    put(&mut out,b" (r : Registers)");
+    match mask(&cols[0]) {
+        Some(kind) => {
+            put(&mut out,b" (cond : InnerMasks.Normal .");
+            put(&mut out,&kind);
+            put(&mut out,b" r.word.toNat)");
+            if equal(&kind,b"sliced") { add(&mut groups.sliced,groups.seen[2],&cols[0]); groups.seen[2] = true; }
+            else if equal(&kind,b"logical") { add(&mut groups.logical,groups.seen[3],&cols[0]); groups.seen[3] = true; }
+            else { add(&mut groups.bitfield,groups.seen[4],&cols[0]); groups.seen[4] = true; }
+        },
+        None => {
+            if equal(&cols[1],b"one") || equal(&cols[1],b"two") || equal(&cols[1],b"half") {
+                put(&mut out,b" (cond : InnerBuiltin.requires r .sve)");
+                add(&mut groups.width,groups.seen[1],&cols[0]); groups.seen[1] = true;
+            } else {
+                if groups.seen[0] { put(&mut groups.direct,b","); }
+                groups.seen[0] = true;
+                put(&mut groups.direct,&cols[0]);
+                put(&mut groups.evidence,b"valid_");
+                put(&mut groups.evidence,&cols[0]);
+                put(&mut groups.evidence,b" r,");
+            }
+        },
+    }
+    put(&mut out,b" : request r ");
+    put(&mut out,&cols[0]);
+    put(&mut out,b" :=\n  ");
+    put(&mut out,&term);
+    put(&mut out,b"\n#print axioms valid_");
+    put(&mut out,&cols[0]);
+    put(&mut out,b"\n");
+    Some(())
+}
+
+fn library(source: &[u8], template: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut groups = Groups { direct: writer(), width: writer(), sliced: writer(), logical: writer(),
+                              bitfield: writer(), evidence: writer(), seen: [false;5] };
+    let mut pos = 0usize;
+    let mut out = writer();
+    while pos < source.len() decreases source.len()-pos {
+        let span = line(&source,pos)?;
+        if span.end < pos || span.end > source.len() || span.next <= pos || span.next > source.len() {
+            return None;
+        }
+        if occurrences(&source[pos..span.end],b".oracle ") > 0 { request(&mut out,&mut groups,&source[pos..span.end])?; }
+        pos = span.next;
+    }
+    for i in 0usize..5 {
+        if !groups.seen[i] { return None; }
+    }
+    let direct = take(&mut groups.direct)?;
+    let width = take(&mut groups.width)?;
+    let sliced = take(&mut groups.sliced)?;
+    let logical = take(&mut groups.logical)?;
+    let bitfield = take(&mut groups.bitfield)?;
+    let evidence = take(&mut groups.evidence)?;
+    put(&mut out,b"def direct : List Expr := [");
+    put(&mut out,&direct);
+    put(&mut out,b"]\ndef requests : Mode \xE2\x86\x92 List Expr\n  | .direct | .it => direct\n  | .width => ");
+    put(&mut out,&width);
+    put(&mut out,b" :: []\n  | .mask .sliced => ");
+    put(&mut out,&sliced);
+    put(&mut out,b" :: []\n  | .mask .logical => ");
+    put(&mut out,&logical);
+    put(&mut out,b" :: []\n  | .mask .bitfield => ");
+    put(&mut out,&bitfield);
+    put(&mut out,b" :: []");
+    let rows = finish(out)?;
+    let text = replace_unique(&template,b"@ROWS@",&rows)?;
+    replace_unique(&text,b"@PROOF@",&evidence)
+}
+
+
+// The earlier proofs cite a position in a 32-entry path chunk. Check the
+// exact sequence of tests and events before using a decoder's ordinal.
+fn expression_at(out: &mut Writer, d: &[u8], pos: usize) -> Option<()> uses alloc {
+    let e = string(&d,pos)?;
+    if !expression(&e) { return None; }
+    put(&mut out,&e);
+    Some(())
+}
+
+fn event_action(out: &mut Writer, d: &[u8], pos: usize) -> Option<()> uses alloc {
+    let args = array_offsets(&d,pos)?;
+    if args.len() < 2 { return None; }
+    let code = args[0];
+    if is_value(&d,code,b"\"error\"") {
+        put(&mut out,b".raise (.error");
+        for i in 1usize..args.len() {
+            if i >= args.len() { return None; }
+            put(&mut out,b" ");
+            put_json(&mut out,&d,args[i])?;
+        }
+        put(&mut out,b")");
+    } else if is_value(&d,code,b"\"failed\"") && args.len() == 2 {
+        put(&mut out,b".raise (.failed ");
+        put_json(&mut out,&d,args[1])?;
+        put(&mut out,b")");
+    } else if is_value(&d,code,b"\"compatible\"") && args.len() == 2 {
+        put(&mut out,b".compatible ");
+        expression_at(&mut out,&d,args[1])?;
+    } else if is_value(&d,code,b"\"helper\"") && args.len() == 3 {
+        put(&mut out,b".helper ");
+        put_json(&mut out,&d,args[1])?;
+        put(&mut out,b" ");
+        number(&mut out,unsigned(&d,args[2])?);
+    } else if is_value(&d,code,b"\"require\"") && args.len() == 3 {
+        put(&mut out,b".require ");
+        expression_at(&mut out,&d,args[1])?;
+        put(&mut out,b" ");
+        put_json(&mut out,&d,args[2])?;
+    } else { return None; }
+    Some(())
+}
+
+fn code_row(out: &mut Writer, d: &[u8], row: usize) -> Option<()> uses alloc {
+    if count(&d,row)? != 5 { return None; }
+    let actions = array_offsets(&d,item(&d,row,2))?;
+    let checks = array_offsets(&d,item(&d,row,3))?;
+    put(&mut out,b"\xE2\x9F\xA8[");
+    for i in 0usize..actions.len() {
+        if i >= actions.len() { return None; }
+        let action = actions[i];
+        if count(&d,action)? != 4 { return None; }
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"\xE2\x9F\xA8");
+        expression_at(&mut out,&d,item(&d,action,2))?;
+        put(&mut out,b",");
+        event_action(&mut out,&d,item(&d,action,3))?;
+        put(&mut out,b"\xE2\x9F\xA9");
+    }
+    put(&mut out,b"],[");
+    for i in 0usize..checks.len() {
+        if i >= checks.len() { return None; }
+        let cell = checks[i];
+        if count(&d,cell)? != 3 { return None; }
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"\xE2\x9F\xA8");
+        number(&mut out,unsigned(&d,item(&d,cell,0))?);
+        put(&mut out,b",");
+        expression_at(&mut out,&d,item(&d,cell,1))?;
+        put(&mut out,b",");
+        put_json(&mut out,&d,item(&d,cell,2))?;
+        put(&mut out,b"\xE2\x9F\xA9");
+    }
+    put(&mut out,b"]\xE2\x9F\xA9");
+    Some(())
+}
+
+struct Paths {
+    names: Pool,
+    offsets: Vec<usize>,
+}
+
+fn event_paths(d: &[u8], start: usize, source: &[u8]) -> Option<Paths> uses alloc {
+    let rows = array_offsets(&d,start)?;
+    let mut names = pool();
+    let mut offsets: Vec<usize> = vec_new();
+    let mut out = writer();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() || count(&d,rows[i])? != 2 { return None; }
+        let k = string(&d,item(&d,rows[i],0))?;
+        let pos = item(&d,rows[i],1);
+        let rank = intern(&mut names,&k)?;
+        if rank != i { return None; }
+        let room = vec_try_reserve(&mut offsets,1);
+        if !room { return None; }
+        vec_push(&mut offsets,pos);
+        if i % 32 == 0 {
+            put(&mut out,b"def chunk");
+            number(&mut out,i as u64);
+            put(&mut out,b" : List Code := [\n");
+        } else { put(&mut out,b",\n"); }
+        code_row(&mut out,&d,pos)?;
+        if i % 32 == 31 || i+1 == rows.len() {
+            put(&mut out,b"]");
+            let chunk = take(&mut out)?;
+            if occurrences(&source,&chunk) != 1 { return None; }
+        }
+    }
+    Some(Paths { names: names, offsets: offsets })
+}
+
+
+// Count references at every nesting level. A repeated key still makes
+// a second history live even if another history already used that key.
+fn collect_calls(keys: &mut Pool, d: &[u8], pos: usize, depth: usize) -> Option<bool>
+    uses alloc
+    decreases depth
+{
+    if depth == 0 || pos >= d.len() { return None; }
+    if d[pos] != 91 { return Some(false); }
+    let children = array_offsets(&d,pos)?;
+    let mut used = false;
+    if children.len() > 0 && is_value(&d,children[0],b"\"reply\"") {
+        if children.len() < 2 { return None; }
+        let key = string(&d,children[1])?;
+        let id = intern(&mut keys,&key)?;
+        used = true;
+    }
+    for i in 0usize..children.len() {
+        if i >= children.len() { return None; }
+        let child = collect_calls(&mut keys,&d,children[i],depth-1)?;
+        if child { used = true; }
+    }
+    Some(used)
+}
+
+fn histories(keys: &mut Pool, d: &[u8], program: usize, locations: &[usize], traces: &[usize])
+    -> Option<Vec<u8>> uses alloc
+{
+    let mut refs: Vec<u64> = vec_new();
+    if count(&d,program)? != 2 { return None; }
+    for kind in 0usize..2 {
+        let atoms = array_offsets(&d,item(&d,program,kind))?;
+        for i in 0usize..atoms.len() {
+            if i >= atoms.len() { return None; }
+            let atom = string(&d,atoms[i])?;
+            if atom.len() < 2 { return None; }
+            if kind == 0 || atom[0] == 119 {
+                let n = parse_u64(&atom[1..atom.len()])? as usize;
+                let idx = if kind == 0 {
+                    if n >= locations.len() { return None; }
+                    let slot = locations[n];
+                    let size = count(&d,slot)?;
+                    if size == 0 { return None; }
+                    unsigned(&d,item(&d,slot,size-1))? as usize
+                } else { n };
+                if idx >= traces.len() { return None; }
+                let live = collect_calls(&mut keys,&d,traces[idx],512)?;
+                if live {
+                    let room = vec_try_reserve(&mut refs,1);
+                    if !room { return None; }
+                    vec_push(&mut refs,idx as u64);
+                }
+            }
+        }
+    }
+    let n = normalize(&mut refs);
+    if n == 0 || size(&keys) == 0 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..n {
+        if i >= refs.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        number(&mut out,refs[i]);
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn reply_kind(out: &mut Writer, d: &[u8], actions: usize, keys: &Pool, live: &[u8], it: bool)
+    -> Option<()> uses alloc
+{
+    if locate(&keys,b"first_bitmasks") != None {
+        let offsets = array_offsets(&d,actions)?;
+        let mut found = false;
+        for i in 0usize..offsets.len() {
+            if i >= offsets.len() { return None; }
+            let action = item(&d,offsets[i],3);
+            if is_value(&d,item(&d,action,0),b"\"helper\"")
+                && is_value(&d,item(&d,action,1),b"\"DecodeBitMasks\"") {
+                if found { return None; }
+                found = true;
+            }
+        }
+        if !found { return None; }
+        if equal(&live,b"[1]") || equal(&live,b"[6]") { put(&mut out,b"\"sliced\""); }
+        else if equal(&live,b"[142]") { put(&mut out,b"\"logical\""); }
+        else if equal(&live,b"[155,156]") { put(&mut out,b"\"bitfield\""); }
+        else { return None; }
+    } else if locate(&keys,b"one") != None || locate(&keys,b"two") != None || locate(&keys,b"half") != None {
+        put(&mut out,b"\"width\"");
+    } else if it { put(&mut out,b"\"it\""); }
+    else { put(&mut out,b"\"direct\""); }
+    Some(())
+}
+
+fn reply_mode(out: &mut Writer, tail: &mut Writer, d: &[u8], needs: usize, actions: usize, program: usize,
+              locations: &[usize], traces: &[usize]) -> Option<()> uses alloc {
+    let reqs = array_offsets(&d,needs)?;
+    let mut reply = false;
+    let mut it = false;
+    for i in 0usize..reqs.len() {
+        if i >= reqs.len() { return None; }
+        if is_value(&d,reqs[i],b"\"reply\"") { reply = true; }
+        if is_value(&d,reqs[i],b"\"IT\"") { it = true; }
+    }
+    if !reply { return None; }
+    let mut keys = pool();
+    let used = histories(&mut keys,&d,program,&locations,&traces)?;
+    reply_kind(&mut out,&d,actions,&keys,&used,it)?;
+    put(&mut tail,b",");
+    put(&mut tail,&used);
+    put(&mut tail,b",[");
+    let order = ordered(&keys)?;
+    for i in 0usize..order.len() {
+        if i >= order.len() { return None; }
+        if i != 0 { put(&mut tail,b","); }
+        let key = entry(&keys,order[i])?;
+        let quoted = encode(&key)?;
+        put(&mut tail,&quoted);
+    }
+    put(&mut tail,b"]");
+    Some(())
+}
+
+
+fn helper_indices(d: &[u8], program: usize) -> Option<Vec<u8>> uses alloc {
+    let atoms = array_offsets(&d,item(&d,program,1))?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    let mut first = true;
+    for i in 0usize..atoms.len() {
+        if i >= atoms.len() { return None; }
+        let atom = string(&d,atoms[i])?;
+        if atom.len() == 0 { return None; }
+        if atom[0] == 104 {
+            if !first { put(&mut out,b","); }
+            first = false;
+            number(&mut out,parse_u64(&atom[1..atom.len()])?);
+        }
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn site_matches(d: &[u8], row: usize, labels: &[usize], sites: &[usize]) -> Option<usize> {
+    let n = unsigned(&d,item(&d,row,2))? as usize;
+    if n >= labels.len() || n >= sites.len() { return None; }
+    if !same(&d,item(&d,row,0),item(&d,labels[n],0)) || !same(&d,item(&d,row,1),item(&d,labels[n],1))
+        || !same(&d,item(&d,row,3),item(&d,sites[n],1)) { return None; }
+    Some(n)
+}
+
+// Resolved tickets keep the ordinal from the path table. Unresolved rows
+// pass to the next family in the same global order.
+fn resolve(d: &[u8], source: &[u8], family: usize) -> Option<Vec<u8>> uses alloc {
+    let data = array_offsets(&d,0)?;
+    if data.len() != 8 { return None; }
+    let pending = array_offsets(&d,data[0])?;
+    let labels = array_offsets(&d,data[1])?;
+    let sites = array_offsets(&d,data[2])?;
+    let paths = event_paths(&d,data[3],&source)?;
+    let programs = array_offsets(&d,data[4])?;
+    let locations = array_offsets(&d,data[5])?;
+    let traces = array_offsets(&d,data[6])?;
+    let extra = array_offsets(&d,data[7])?;
+    if family != 3 {
+        if extra.len() != paths.offsets.len() { return None; }
+        for j in 0usize..extra.len() {
+            if j >= extra.len() { return None; }
+            let name = string(&d,item(&d,extra[j],0))?;
+            if locate(&paths.names,&name) != Some(j) { return None; }
+        }
+    }
+    let mut out = writer();
+    let mut rest = writer();
+    let mut selected = 0usize;
+    put(&mut out,b"[[");
+    put(&mut rest,b"],[");
+    let mut first = true;
+    for i in 0usize..pending.len() {
+        if i >= pending.len() || selected >= 740 { return None; }
+        let row = pending[i];
+        if count(&d,row)? != 5 { return None; }
+        let name = string(&d,item(&d,row,0))?;
+        let local = unsigned(&d,item(&d,row,1))? as usize;
+        let n = site_matches(&d,row,&labels,&sites)?;
+        if n >= sites.len() { return None; }
+        let p = unsigned(&d,item(&d,row,3))? as usize;
+        let needs = item(&d,row,4);
+        let j = locate(&paths.names,&name)?;
+        if j >= paths.offsets.len() { return None; }
+        let path = paths.offsets[j];
+        let gate = boolean(&d,item(&d,path,0))?;
+        let calls = unsigned(&d,item(&d,path,1))? as usize;
+        let actions = item(&d,path,2);
+        let mut mode = writer();
+        let mut more = writer();
+        if family == 1 {
+            let ok = select_guard(&mut mode,&d,needs,actions);
+            if !ok { return None; }
+        } else if family == 2 {
+            if p >= programs.len() { return None; }
+            let codes = helper_indices(&d,programs[p])?;
+            let ok = select_builtin(&mut mode,&d,needs,actions,&codes,0)?;
+            if !ok { return None; }
+        } else if family == 3 {
+            if p >= programs.len() { return None; }
+            reply_mode(&mut mode,&mut more,&d,needs,actions,programs[p],&locations,&traces)?;
+        } else { return None; }
+        let kind = finish(mode)?;
+        if equal(&kind,b"null") {
+            if !first { put(&mut rest,b","); }
+            first = false;
+            put_json(&mut rest,&d,row)?;
+        } else {
+            if gate != boolean(&d,item(&d,sites[n],0))? || local >= calls { return None; }
+            if family == 1 {
+                if j >= extra.len() || n < local { return None; }
+                let header = extra[j];
+                if unsigned(&d,item(&d,header,2))? != (n-local) as u64
+                    || unsigned(&d,item(&d,header,3))? != calls as u64
+                    || boolean(&d,item(&d,header,4))? != gate { return None; }
+            } else if family == 2 {
+                if j >= extra.len() { return None; }
+                let indices = item(&d,extra[j],1);
+                if count(&d,indices)? != calls || unsigned(&d,item(&d,indices,local))? != p as u64 { return None; }
+                if equal(&kind,b"\"no15\"") {
+                    put(&mut more,b",");
+                    put_json(&mut more,&d,item(&d,item(&d,actions,0),2))?;
+                } else { put(&mut more,b",\"\""); }
+            }
+            if selected != 0 { put(&mut out,b","); }
+            put(&mut out,b"[");
+            for col in 0usize..4 {
+                put_json(&mut out,&d,item(&d,row,col))?;
+                put(&mut out,b",");
+            }
+            put(&mut out,&kind);
+            put(&mut out,b",");
+            flag(&mut out,gate);
+            put(&mut out,b",");
+            number(&mut out,j as u64);
+            let suffix = finish(more)?;
+            put(&mut out,&suffix);
+            put(&mut out,b"]");
+            selected += 1;
+        }
+    }
+    if family == 1 && (pending.len() != 740 || selected != 71)
+        || family == 2 && (pending.len() != 669 || selected != 330)
+        || family == 3 && (pending.len() != 339 || selected != 339) { return None; }
+    let remaining = finish(rest)?;
+    put(&mut out,&remaining);
+    put(&mut out,b"]]");
+    finish(out)
+}
+
+fn plain_split(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let data = array_offsets(&d,0)?;
+    if data.len() != 3 { return None; }
+    let marks = array_offsets(&d,data[0])?;
+    let labels = array_offsets(&d,data[1])?;
+    let sites = array_offsets(&d,data[2])?;
+    if marks.len() != 4817 || labels.len() != 11235 || sites.len() != 11235 { return None; }
+    let mut bits = writer();
+    put(&mut bits,b"[");
+    for i in 0usize..marks.len() {
+        if i >= marks.len() { return None; }
+        let gated = boolean(&d,item(&d,marks[i],0))?;
+        let free = count(&d,item(&d,marks[i],1))? == 0;
+        if i != 0 { put(&mut bits,b","); }
+        put(&mut bits,b"[");
+        flag(&mut bits,!gated && free);
+        put(&mut bits,b",");
+        flag(&mut bits,free);
+        put(&mut bits,b"]");
+    }
+    put(&mut bits,b"]");
+    let verdict = finish(bits)?;
+    let mut available = writer();
+    let mut pending = writer();
+    let mut ready = 0usize;
+    put(&mut available,b"[");
+    put(&mut available,&verdict);
+    put(&mut available,b",[");
+    put(&mut pending,b"],[");
+    for i in 0usize..11235 {
+        if i >= labels.len() || i >= sites.len() || ready >= 11235 { return None; }
+        let label = labels[i];
+        let slot = sites[i];
+        if count(&d,label)? != 3 || count(&d,slot)? != 2 { return None; }
+        let gate = boolean(&d,item(&d,slot,0))?;
+        let program = unsigned(&d,item(&d,slot,1))? as usize;
+        if program >= marks.len() || !gate && boolean(&d,item(&d,marks[program],0))? { return None; }
+        let needs = item(&d,marks[program],1);
+        let mut prefix = writer();
+        put(&mut prefix,b"[");
+        put_json(&mut prefix,&d,item(&d,label,0))?;
+        put(&mut prefix,b",");
+        put_json(&mut prefix,&d,item(&d,label,1))?;
+        put(&mut prefix,b",");
+        number(&mut prefix,i as u64);
+        put(&mut prefix,b",");
+        number(&mut prefix,program as u64);
+        let row = finish(prefix)?;
+        if count(&d,needs)? == 0 {
+            if ready > 0 { put(&mut available,b","); }
+            put(&mut available,&row);
+            put(&mut available,b"]");
+            ready += 1;
+        } else {
+            if ready != i { put(&mut pending,b","); }
+            put(&mut pending,&row);
+            put(&mut pending,b",");
+            put_json(&mut pending,&d,needs)?;
+            put(&mut pending,b"]");
+        }
+    }
+    if ready != 10495 { return None; }
+    let rest = finish(pending)?;
+    put(&mut available,&rest);
+    put(&mut available,b"]]");
+    finish(available)
+}
+
+fn family_name(out: &mut Writer, family: usize) uses alloc {
+    if family == 0 { put(&mut out,b"\"plain\""); }
+    else if family == 1 { put(&mut out,b"\"guarded\""); }
+    else if family == 2 { put(&mut out,b"\"builtin\""); }
+    else { put(&mut out,b"\"replies\""); }
+}
+
+// Record each earlier ticket by global slot. A missing or multiply claimed
+// slot must fail before the ordered partition is returned to its consumer.
+fn partition(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let data = array_offsets(&d,0)?;
+    if data.len() != 6 { return None; }
+    let labels = array_offsets(&d,data[0])?;
+    let sites = array_offsets(&d,data[1])?;
+    if labels.len() != 11235 || sites.len() != 11235 { return None; }
+    let mut rows = [0usize;11235];
+    let mut families = [0usize;11235];
+    let mut ranks = [0usize;11235];
+    for family in 0usize..4 {
+        if family+2 >= data.len() { return None; }
+        let page = array_offsets(&d,data[family+2])?;
+        for j in 0usize..page.len() {
+            if j >= page.len() { return None; }
+            let row = page[j];
+            let n = site_matches(&d,row,&labels,&sites)?;
+            if n >= 11235 || rows[n] != 0 { return None; }
+            rows[n] = row;
+            ranks[n] = j;
+            families[n] = family;
+        }
+    }
+    let mut out = writer();
+    put(&mut out,b"[");
+    let mut direct = 0usize;
+    for i in 0usize..11235 {
+        if rows[i] == 0 || direct >= 11235 { return None; }
+        let row = rows[i];
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        put_json(&mut out,&d,item(&d,row,0))?;
+        put(&mut out,b",");
+        put_json(&mut out,&d,item(&d,row,1))?;
+        put(&mut out,b",");
+        put_json(&mut out,&d,item(&d,row,3))?;
+        put(&mut out,b",");
+        family_name(&mut out,families[i]);
+        put(&mut out,b",");
+        number(&mut out,ranks[i] as u64);
+        put(&mut out,b",");
+        if count(&d,row)? == 4 {
+            put(&mut out,b"\"direct\"");
+            direct += 1;
+        } else {
+            let mode = item(&d,row,4);
+            if is_value(&d,mode,b"\"direct\"") { direct += 1; }
+            put_json(&mut out,&d,mode)?;
+        }
+        put(&mut out,b"]");
+    }
+    if direct != 11063 { return None; }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn shape_guards(source: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut pos = 0usize;
+    let mut out = writer();
+    let mut first = true;
+    put(&mut out,b"{");
+    while pos < source.len() decreases source.len()-pos {
+        let row = line(&source,pos)?;
+        if row.end < pos || row.end > source.len() || row.next <= pos || row.next > source.len() {
+            return None;
+        }
+        if starts_with(&source[pos..row.end],b"def shape") {
+            let parts = captures(&source[pos..row.end],b"def shape@0@ : Shape := \xE2\x9F\xA8.@1@,@2@")?;
+            if parts.len() != 3 || !ident(&parts[1]) { return None; }
+            let n = parse_u64(&parts[0])?;
+            if !first { put(&mut out,b","); }
+            first = false;
+            put(&mut out,b"\"");
+            number(&mut out,n);
+            put(&mut out,b"\":\"");
+            put(&mut out,&parts[1]);
+            put(&mut out,b"\"");
+        }
+        pos = row.next;
+    }
+    put(&mut out,b"}");
+    finish(out)
+}
+
+fn rules(d: &[u8], source: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&d,0)?;
+    let mut seen = pool();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let text = string(&d,rows[i])?;
+        let count = size(&seen);
+        let id = intern(&mut seen,&text)?;
+        if id == count {
+            let mut out = writer();
+            put(&mut out,b"def rule");
+            number(&mut out,id as u64);
+            put(&mut out,b" : Rule := ");
+            put(&mut out,&text);
+            put(&mut out,b"\n");
+            let row = finish(out)?;
+            if find(&source,&row,0) == source.len() { return None; }
+        }
+    }
+    if size(&seen) != 26 { return None; }
+    copy(b"26")
+}
+
 fn run(mode: &[u8]) -> Option<Vec<u8>> uses alloc, env, fs {
+    if equal(&mode,b"shapes") {
+        let source = input(2)?;
+        return shape_guards(&source);
+    }
+    if equal(&mode,b"library") {
+        let source = input(2)?;
+        let template = input(3)?;
+        return library(&source,&template);
+    }
     let data = json_input(2)?;
+    if equal(&mode,b"rules") {
+        let source = input(3)?;
+        return rules(&data,&source);
+    }
+    if equal(&mode,b"partition") { return partition(&data); }
+    if equal(&mode,b"split") { return plain_split(&data); }
+    if equal(&mode,b"resolve-guards") || equal(&mode,b"resolve-helpers") || equal(&mode,b"resolve-replies") {
+        let family = if equal(&mode,b"resolve-guards") { 1usize }
+                     else if equal(&mode,b"resolve-helpers") { 2usize } else { 3usize };
+        let source = input(3)?;
+        return resolve(&data,&source,family);
+    }
+    if equal(&mode,b"events") {
+        let source = input(3)?;
+        let paths = event_paths(&data,0,&source)?;
+        let mut out = writer();
+        number(&mut out,paths.offsets.len() as u64);
+        return finish(out);
+    }
     if equal(&mode, b"guards") || equal(&mode, b"helpers") {
         return select_modes(&data, equal(&mode, b"helpers"));
     }
@@ -623,8 +1394,8 @@ fn run(mode: &[u8]) -> Option<Vec<u8>> uses alloc, env, fs {
     let rows = if equal(&mode, b"plain") {
         let bits = verdicts(&data)?;
         plain(&bits)?
-    } else if equal(&mode, b"guarded") || equal(&mode, b"builtin") {
-        tickets(&data, equal(&mode, b"builtin"))?
+    } else if equal(&mode, b"guarded") || equal(&mode, b"builtin") || equal(&mode,b"reply") {
+        tickets(&data, equal(&mode,b"builtin"), equal(&mode,b"reply"))?
     } else {
         return None;
     };

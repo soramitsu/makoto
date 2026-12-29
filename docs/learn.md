@@ -895,11 +895,14 @@ If both changes appear on the initial 128-way sweep, the learner
 samples the quarters in each interval. In a block of eight intervals
 it moves the first quarter to 9/32 in the second interval and the
 last quarter to 23/32 in the seventh. It then groups the intervals
-into blocks of sixteen. Each block has 110 ordinary probes. The
-second half mirrors the first. For example, probes at 46/512 and
-52/512 in the third interval become 466/512 and 460/512 in the
-fourteenth. With the full grid the optional allowance covers 44
-more probes per block and up to 160 splits across the eight blocks.
+into blocks of sixteen. Each block has 102 more ordinary probes.
+The second half mirrors the first. For example, probes at 46/512
+and 52/512 in the third interval become 466/512 and 460/512 in the
+fourteenth. The sixth and seventh intervals both get a probe at
+7/8. The sixth also keeps a probe at 31/32 close to the edge.
+The optional allowance covers 44 more probes per block, including
+19/32 in the second and fifth intervals, and up to 160 splits
+across the eight blocks.
 
 The learner puts a gap with matching endpoint bits into a priority
 queue when it exceeds the local spacing limit. In each group of
@@ -928,13 +931,20 @@ rounded thirds.
 On the second retry, the third interval of each four-interval block
 gets a probe at 31/64, between 11/25 and the midpoint. Its reflection
 gets 33/64. With 16-bit inputs each interval has only 32 values, so
-these probes use the two neighbors of the midpoint. When the first
-pair appears on the second through fourth binary retries, the learner
-uses at most 14 finer passes. The final pass alternates 2/7 and 5/7
-between adjacent intervals. If the first pair appears only on the
-last, nonbinary retry, each interval already has two extra samples.
-The learner then uses at most seven further passes. These limits
-leave room to bisect.
+these probes use the two neighbors of the midpoint. On the third
+retry the last interval in each group of four gets a probe at 3/16,
+halfway between 1/8 and 1/4. The first gets its reflection at 13/16.
+When the first pair appears on the second through fourth binary
+retries, the learner uses at most 14 finer passes. The final pass
+alternates 2/7 and 5/7 between adjacent intervals.
+
+If the first pair appears only on the last, nonbinary retry, each
+interval already has two extra samples. The learner uses at most
+seven further passes. At widths above 16 bits it replaces the 3/8
+cut with 21/64 in the first interval of each group of eight and
+35/128 in the last. The reflected pass uses 93/128 and 43/64,
+respectively. At width 16 the learner keeps 3/8 and 5/8 to avoid
+repeating a sample after rounding.
 
 One outer equality can hide several inner comparisons. The learner
 starts with eight intervals on each side of a lone outer change.
@@ -955,7 +965,9 @@ quarters, edges and tenths. Most cuts repeat every eight
 intervals. For example, the first interval
 uses 7/12 instead of 3/5 and brackets three quarters with 23/32
 and 25/32. The last interval reflects these positions. The middle
-two intervals add a cut at 51/256 or 205/256. The seventh checks
+two intervals include cuts at 51/256 and 205/256 respectively.
+They also probe opposite sides of the midpoint at 13/24 and 11/24.
+The seventh checks
 1/16 and 31/64. The second checks their reflections, 15/16 and
 33/64. The third and sixth intervals include both quarters and
 a cut at 9/16 and 7/16 respectively. If the pair is still hidden,
@@ -974,7 +986,7 @@ After cancellation the last flat retries and the finer search share
 up to 30,720 extra attempts. All draw from the same teacher call limit.
 The search supports up to six non-boolean fields and can still miss
 closely spaced changes. Only disagreements in the ordinary labels can
-trigger corrections. See the [parity benchmarks](learn-adaptive.md#staggered-intervals-and-shared-guards).
+trigger corrections. See the [parity benchmarks](learn-adaptive.md#fewer-probes-after-two-visible-changes).
 
 In Rust, `induction::learn_with_bit` calls the teacher with the input row
 and a boolean request flag. Return `Ok((label, Some(bit)))` when asked

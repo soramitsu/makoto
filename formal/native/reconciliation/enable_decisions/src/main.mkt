@@ -1,0 +1,874 @@
+// Evaluate the restricted Sail and generated C programs independently.
+// Inputs are demanded lazily. A branch that never reads a field must
+// contribute exactly one path for that field.
+use std::bytes::copy;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::bytes::ends_with;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_pool::size;
+use std::byte_pool::entry;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::decimal::parse_u64;
+use std::file_args::read_argument;
+use std::json::item;
+use std::json_pool::Table;
+use std::json_pool::get;
+use std::json_pool::length;
+use std::json_string::encode;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::template::render_two;
+
+struct Domain {
+    names: Pool,
+    width: [u8;64],
+    banks: Pool,
+}
+
+fn selector(d: &mut Domain, name: &[u8], width: u8) -> Option<()> uses alloc {
+    let n = size(&d.names);
+    if width == 0 || width > 6 || n >= 64 { return None; }
+    let index = intern(&mut d.names,&name)?;
+    if index != n { return None; }
+    d.width[n] = width;
+    Some(())
+}
+
+fn selectors(raw: &[u8]) -> Option<Domain> uses alloc {
+    let mut d = Domain { names:pool(), width:[0u8;64], banks:pool() };
+    // The first four results are also inputs to the top-level check.
+    selector(&mut d,b"EL2Enabled",1)?;
+    selector(&mut d,b"IsInHost",1)?;
+    selector(&mut d,b"EL3SDDUndef",1)?;
+    selector(&mut d,b"EL3SDDUndefPriority",1)?;
+    selector(&mut d,b"EL",2)?;
+    selector(&mut d,b"SM",1)?;
+    selector(&mut d,b"ns",1)?;
+    selector(&mut d,b"a322",1)?;
+    selector(&mut d,b"a323",1)?;
+    selector(&mut d,b"FEAT_SVE",1)?;
+    selector(&mut d,b"FEAT_SME",1)?;
+    selector(&mut d,b"FEAT_SEL2",1)?;
+    selector(&mut d,b"FEAT_VHE",1)?;
+    let banks = member_offsets(&raw,0)?;
+    for i in 0usize..banks.len() {
+        if i >= banks.len() { return None; }
+        let name = string(&raw,banks[i].key)?;
+        let bank = intern(&mut d.banks,&name)?;
+        if bank != i { return None; }
+        let fields = member_offsets(&raw,banks[i].value)?;
+        for j in 0usize..fields.len() {
+            if j >= fields.len() { return None; }
+            let key = string(&raw,fields[j].key)?;
+            let width = unsigned(&raw,item(&raw,fields[j].value,1))?;
+            if width > 6 { return None; }
+            let field = render_two(b"@0@_@1@",&name,&key)?;
+            selector(&mut d,&field,width as u8)?;
+        }
+    }
+    Some(d)
+}
+
+struct Program {
+    t: Table,
+    text: Vec<Vec<u8>>,
+    names: Pool,
+    functions: Vec<usize>,
+    compiled: bool,
+}
+
+fn program(raw: &[u8], compiled: bool) -> Option<Program> uses alloc {
+    let mut t = std::json_pool::table();
+    let root = std::json_pool::load(&mut t,&raw)?;
+    let text = std::json_pool::scalar_texts(&t)?;
+    let mut p = Program { t:t, text:text, names:pool(), functions:vec_new(), compiled:compiled };
+    for i in 0usize..length(&p.t,root)? {
+        let def = get(&p.t,root,i)?;
+        let key = get(&p.t,def,0)?;
+        let body = get(&p.t,def,1)?;
+        if length(&p.t,def)? != 2 || length(&p.t,body)? != 2 || key >= p.text.len() || i >= 64 {
+            return None;
+        }
+        let id = intern(&mut p.names,&p.text[key])?;
+        if id != i { return None; }
+        let ok = vec_try_reserve(&mut p.functions,1);
+        if !ok { return None; }
+        vec_push(&mut p.functions,body);
+    }
+    Some(p)
+}
+
+fn tag(p: &Program, i: usize, word: &[u8]) -> bool {
+    i < p.text.len() && equal(&p.text[i],&word)
+}
+
+fn label(p: &Program, i: usize, op: &[u8]) -> bool {
+    match get(&p.t,i,0) {
+        Some(k) => tag(&p,k,&op),
+        None => false,
+    }
+}
+
+fn literal(s: &[u8]) -> Option<u64> {
+    if starts_with(&s,b"0b") && s.len() > 2 { return std::bit_text::parse_u64(&s[2..s.len()]); }
+    if equal(&s,b"0x0") { return Some(0); }
+    if starts_with(&s,b"EL") && s.len() == 3 { return parse_u64(&s[2..3]); }
+    parse_u64(&s)
+}
+
+fn symbol(s: &[u8]) -> Option<u64> {
+    if equal(&s,b"Exception_SVEAccessTrap") { return Some(1); }
+    if equal(&s,b"Exception_AdvSIMDFPAccessTrap") { return Some(2); }
+    if equal(&s,b"Exception_Uncategorized") || equal(&s,b"Exception_Uncategorizzed") { return Some(3); }
+    if equal(&s,b"Exception_SMEAccessTrap") { return Some(4); }
+    if equal(&s,b"SMEExceptionType_AccessTrap") { return Some(5); }
+    if equal(&s,b"SMEExceptionType_Streaming") { return Some(6); }
+    if equal(&s,b"SMEExceptionType_NotStreaming") { return Some(7); }
+    if equal(&s,b"SMEExceptionType_InactiveZA") { return Some(8); }
+    if equal(&s,b"SMEExceptionType_InaccessibleZT0") { return Some(9); }
+    None
+}
+
+// Value classes are uninitialized, integer, enumerator, feature, bank,
+// SCR, syndrome, condition, exception record, address, undefined exception,
+// current exception, throw location and string. A zero width is unboxed.
+#[derive(Copy)]
+struct Value {
+    kind: u8,
+    n: u64,
+    patch: u8,
+    width: u64,
+}
+
+fn cell(k: u8, n: u64) -> Value {
+    Value { kind:k, n:n, patch:0, width:0 }
+}
+
+fn num(n: u64) -> Value {
+    cell(1,n)
+}
+
+fn flag(b: bool) -> Value {
+    if b { num(1) } else { num(0) }
+}
+
+fn integer(v: Value) -> Option<u64> {
+    if v.kind != 1 || v.width != 0 { return None; }
+    Some(v.n)
+}
+
+#[derive(Copy)]
+struct Slot {
+    key: usize,
+    val: Value,
+}
+
+fn slot(env: &[Slot], key: usize) -> Option<usize> {
+    for i in 0usize..env.len() {
+        if env[i].key == key { return Some(i); }
+    }
+    None
+}
+
+fn record(p: &Program, key: usize) -> Option<usize> uses alloc {
+    if key >= p.text.len() || p.text[key].len() <= 10 { return None; }
+    let stop = p.text[key].len()-10;
+    let name = encode(&p.text[key][0..stop])?;
+    std::json_pool::locate(&p.t,&name)
+}
+
+fn store(p: &Program, env: &mut Vec<Slot>, key: usize, v: Value, declare: bool)
+    -> Option<()> uses alloc
+{
+    if key >= p.text.len() { return None; }
+    if p.compiled && ends_with(&p.text[key],b".zsyndrome") {
+        let base = record(&p,key)?;
+        let i = slot(&env,base)?;
+        if i >= env.len() || env[i].val.kind != 8 || v.kind != 6 || v.width != 0 { return None; }
+        env[i].val.patch = v.patch;
+        return Some(());
+    }
+    match slot(&env,key) {
+        Some(i) => {
+            if i >= env.len() { return None; }
+            env[i].val = v;
+        },
+        None => {
+            if !declare && p.compiled {
+                if p.text[key].len() <= 5 || !starts_with(&p.text[key],b"zghz3") { return None; }
+                let n = parse_u64(&p.text[key][5..p.text[key].len()])?;
+            }
+            let ok = vec_try_reserve(&mut env,1);
+            if !ok { return None; }
+            vec_push(&mut env,Slot { key:key, val:v });
+        },
+    }
+    Some(())
+}
+
+struct State {
+    inputs: [u8;64],
+    need: usize,
+    visited: [bool;64],
+    cause: u8,
+    level: u64,
+    copied: bool,
+    failed: bool,
+    returned: bool,
+    steps: usize,
+}
+
+fn state() -> State {
+    State { inputs:[0u8;64], need:64, visited:[false;64], cause:0, level:0, copied:false,
+            failed:false, returned:false, steps:0 }
+}
+
+fn demand(s: &mut State, i: usize) -> Option<Value> {
+    if i >= 64 { return None; }
+    let n = s.inputs[i];
+    if n == 0 {
+        s.need = i;
+        return None;
+    }
+    Some(num((n-1) as u64))
+}
+
+fn global(d: &Domain, s: &mut State, name: &[u8]) -> Option<Value> {
+    if equal(&name,b"PSTATE.EL") || equal(&name,b"PSTATE.zEL") { return demand(&mut s,4); }
+    if equal(&name,b"PSTATE.SM") || equal(&name,b"PSTATE.zSM") { return demand(&mut s,5); }
+    if equal(&name,b"EL0") || equal(&name,b"EL1") || equal(&name,b"EL2") || equal(&name,b"EL3") {
+        return Some(num(literal(&name)?));
+    }
+    if starts_with(&name,b"FEAT_") { return Some(cell(3,locate(&d.names,&name)? as u64)); }
+    match locate(&d.banks,&name) {
+        Some(bank) => Some(cell(4,bank as u64)),
+        None => Some(cell(2,symbol(&name)?)),
+    }
+}
+
+fn variable(p: &Program, d: &Domain, s: &mut State, env: &[Slot], key: usize)
+    -> Option<Value> uses alloc
+{
+    if key >= p.text.len() { return None; }
+    match slot(&env,key) {
+        Some(i) => {
+            if i >= env.len() || env[i].val.kind == 0 { return None; }
+            return Some(env[i].val);
+        },
+        None => (),
+    }
+    if ends_with(&p.text[key],b".zsyndrome") {
+        let i = slot(&env,record(&p,key)?)?;
+        if i >= env.len() || env[i].val.kind != 8 { return None; }
+        let mut v = cell(6,0);
+        v.patch = env[i].val.patch;
+        return Some(v);
+    }
+    if tag(&p,key,b"undefined") { return Some(cell(0,0)); }
+    if tag(&p,key,b"false") || tag(&p,key,b"UNIT") { return Some(num(0)); }
+    if tag(&p,key,b"true") { return Some(num(1)); }
+    if tag(&p,key,b"have_exception") { return Some(flag(s.cause != 0)); }
+    if tag(&p,key,b"UINT64_MAX") { return Some(num(u64::MAX)); }
+    if tag(&p,key,b"current_exception") { return Some(cell(11,0)); }
+    if tag(&p,key,b"throw_location") { return Some(cell(12,0)); }
+    if p.compiled {
+        if p.text[key].len() <= 1 || p.text[key][0] != 122 { return None; }
+        return global(&d,&mut s,&p.text[key][1..p.text[key].len()]);
+    }
+    global(&d,&mut s,&p.text[key])
+}
+
+fn shifted(x: u64, amount: u64) -> Option<u64> {
+    if amount >= 64 { return None; }
+    let mut v = x;
+    for i in 0usize..(amount as usize) {
+        if v > u64::MAX/2 { return None; }
+        v *= 2;
+    }
+    Some(v)
+}
+
+fn binary(op: &[u8], a: Value, b: Value) -> Option<Value> {
+    if equal(&op,b"==") || equal(&op,b"!=") {
+        let same = a.kind == b.kind && a.n == b.n && a.width == b.width && a.patch == b.patch;
+        return Some(flag(same == equal(&op,b"==")));
+    }
+    let x = integer(a)?;
+    let y = integer(b)?;
+    if equal(&op,b">=") { return Some(flag(x >= y)); }
+    if equal(&op,b"&") { return Some(num(x & y)); }
+    if equal(&op,b"|") { return Some(num(x | y)); }
+    if equal(&op,b"@") && x <= (u64::MAX-y)/2 { return Some(num(2*x+y)); }
+    if equal(&op,b"<<") && y < 64 { return Some(num(shifted(x,y)?)); }
+    if equal(&op,b">>") && y < 64 { return Some(num(x >> (y as u32))); }
+    if equal(&op,b"-") && x >= y { return Some(num(x-y)); }
+    None
+}
+
+fn read_field(d: &Domain, s: &mut State, bank: Value, key: &[u8], getter: bool)
+    -> Option<Value> uses alloc
+{
+    if bank.kind == 5 {
+        if getter && !equal(&key,b"_get_SCRType_NS") || !getter && !equal(&key,b"NS") { return None; }
+        return demand(&mut s,6);
+    }
+    if bank.kind != 4 { return None; }
+    let name = entry(&d.banks,bank.n as usize)?;
+    let mut start = 0usize;
+    if getter {
+        let first = concat(b"_get_",&name)?;
+        let prefix = concat(&first,b"_Type_")?;
+        if !starts_with(&key,&prefix) { return None; }
+        start = prefix.len();
+    }
+    if start >= key.len() { return None; }
+    let label = render_two(b"@0@_@1@",&name,&key[start..key.len()])?;
+    demand(&mut s,locate(&d.names,&label)?)
+}
+
+fn patch(hi: u64, lo: u64, v: Value) -> Option<u8> {
+    if hi == 24 && lo == 20 && v.kind == 7 { return Some(1); }
+    if hi == 2 && lo == 0 && v.kind == 1 {
+        if v.n == 0 { return Some(2); }
+        if v.n == 2 { return Some(3); }
+    }
+    None
+}
+
+fn take_exception(s: &mut State, args: &[Value]) -> Option<Value> {
+    if args.len() != 4 || args[1].kind != 8 || args[2].kind != 9 || integer(args[3])? != 0 ||
+       s.cause != 0 { return None; }
+    let level = integer(args[0])?;
+    if level < 1 || level > 3 { return None; }
+    let kind = args[1].n;
+    let bits = args[1].patch;
+    if kind == 1 && bits == 0 { s.cause = 3; }
+    else if kind == 2 && bits == 1 { s.cause = 4; }
+    else if kind == 3 && bits == 0 { s.cause = 5; }
+    else if kind == 4 && bits == 2 { s.cause = 6; }
+    else if kind == 4 && bits == 3 { s.cause = 7; }
+    else { return None; }
+    s.level = level;
+    Some(num(0))
+}
+
+fn primitive(d: &Domain, s: &mut State, k: &[u8], a: &[Value]) -> Option<Value> uses alloc {
+    if starts_with(&k,b"_get_") && a.len() == 1 { return read_field(&d,&mut s,a[0],&k,true); }
+    if equal(&k,b"CREATE:zexception") || equal(&k,b"KILL:zexception") ||
+       equal(&k,b"RECREATE:lbits") || equal(&k,b"RECREATE:sail_int") {
+        if a.len() != 0 { return None; }
+        return Some(cell(0,0));
+    }
+    if equal(&k,b"Error_Undefined") && a.len() == 1 && integer(a[0])? == 0 {
+        return Some(cell(10,0));
+    }
+    if equal(&k,b"COPY:zexception") && a.len() == 2 && a[0].kind == 11 && a[1].kind == 10 {
+        s.copied = true;
+        return Some(num(0));
+    }
+    if equal(&k,b"COPY:sail_string") && a.len() == 2 && a[0].kind == 12 && a[1].kind == 13 &&
+       a[1].n == 1 { return Some(num(0)); }
+    if a.len() == 1 && (equal(&k,b"CONVERT_OF:mach_int:sail_int") ||
+       equal(&k,b"CONVERT_OF:sail_int:mach_int") || equal(&k,b"INT64_C") ||
+       equal(&k,b"UINT64_C") || equal(&k,b"sail_unsigned") || equal(&k,b"UInt")) {
+        return Some(a[0]);
+    }
+    if equal(&k,b"CONVERT_OF:fbits:lbits") && a.len() == 2 && integer(a[1])? == 1 {
+        let mut v = a[0];
+        v.width = 0;
+        return Some(v);
+    }
+    if equal(&k,b"CONVERT_OF:lbits:fbits") && a.len() == 3 && integer(a[2])? == 1 {
+        let width = integer(a[1])?;
+        let mut v = a[0];
+        if width == 2 {
+            if integer(v)? >= 4 { return None; }
+        } else {
+            if width == 0 || width > 64 { return None; }
+            v.width = width;
+        }
+        return Some(v);
+    }
+    if equal(&k,b"vector_update_subrange_lbits") && a.len() == 4 && a[0].kind == 6 &&
+       a[0].width == 25 && a[0].patch == 0 {
+        let hi = integer(a[1])?;
+        let lo = integer(a[2])?;
+        if hi < lo || hi >= 25 || a[3].width != hi-lo+1 { return None; }
+        let mut result_bits = a[0];
+        result_bits.patch = patch(hi,lo,a[3])?;
+        return Some(result_bits);
+    }
+    if equal(&k,b"safe_rshift") && a.len() == 2 { return binary(b">>",a[0],a[1]); }
+    if (equal(&k,b"not") || equal(&k,b"not_bool")) && a.len() == 1 {
+        return Some(flag(integer(a[0])? == 0));
+    }
+    if (equal(&k,b"assert") || equal(&k,b"sail_assert")) && a.len() > 0 {
+        if integer(a[0])? == 0 {
+            s.failed = true;
+            return None;
+        }
+        return Some(num(0));
+    }
+    if equal(&k,b"IsFeatureImplemented") && a.len() == 1 && a[0].kind == 3 {
+        return demand(&mut s,a[0].n as usize);
+    }
+    if equal(&k,b"ELUsingAArch32") && a.len() == 1 {
+        let level = integer(a[0])?;
+        if level == 2 { return demand(&mut s,7); }
+        if level == 3 { return demand(&mut s,8); }
+    }
+    if equal(&k,b"EDSCR_read") { return Some(cell(4,locate(&d.banks,b"EDSCR")? as u64)); }
+    if equal(&k,b"SCR_GEN_read") { return Some(cell(5,0)); }
+    if equal(&k,b"__IMPDEF_boolean") && a.len() == 1 && a[0].kind == 13 && a[0].n == 2 {
+        return Some(num(0));
+    }
+    if equal(&k,b"ExceptionSyndrome") && a.len() == 1 && a[0].kind == 2 { return Some(cell(8,a[0].n)); }
+    if equal(&k,b"ThisInstrAddr") && a.len() == 1 && integer(a[0])? == 64 { return Some(cell(9,0)); }
+    if equal(&k,b"ConditionSyndrome") { return Some(cell(7,0)); }
+    if equal(&k,b"undefined_ExceptionRecord") { return Some(cell(0,0)); }
+    if equal(&k,b"AArch64_TakeException") { return take_exception(&mut s,&a); }
+    None
+}
+
+fn frame(p: &Program, s: &mut State, i: usize, args: &[Value]) -> Option<Vec<Slot>> uses alloc {
+    if i >= 64 || i >= p.functions.len() { return None; }
+    s.visited[i] = true;
+    let params = get(&p.t,p.functions[i],0)?;
+    if length(&p.t,params)? != args.len() { return None; }
+    let mut env: Vec<Slot> = vec_new();
+    for j in 0usize..args.len() {
+        if j >= args.len() { return None; }
+        let key = get(&p.t,params,j)?;
+        if key >= p.text.len() || slot(&env,key) != None { return None; }
+        if p.compiled && args.len() == 1 && starts_with(&p.text[key],b"zgsz") &&
+           integer(args[j])? != 0 { return None; }
+        store(&p,&mut env,key,args[j],true)?;
+    }
+    Some(env)
+}
+
+fn arm(p: &Program, choices: usize, v: Value) -> Option<usize> {
+    for i in 0usize..length(&p.t,choices)? {
+        let pair = get(&p.t,choices,i)?;
+        let key = get(&p.t,pair,0)?;
+        if key >= p.text.len() { return None; }
+        let matches = if label(&p,key,b"_") {
+            tag(&p,get(&p.t,key,1)?,b"bitzero") && integer(v)? % 2 == 0
+        } else if v.kind == 2 {
+            symbol(&p.text[key]) == Some(v.n)
+        } else {
+            literal(&p.text[key]) == Some(integer(v)?)
+        };
+        if matches { return get(&p.t,pair,1); }
+    }
+    None
+}
+
+fn called(p: &Program, name: usize) -> Option<Vec<u8>> uses alloc {
+    if name >= p.text.len() { return None; }
+    if p.compiled && p.text[name].len() > 1 && p.text[name][0] == 122 {
+        return copy(&p.text[name][1..p.text[name].len()]);
+    }
+    copy(&p.text[name])
+}
+
+fn destination(p: &Program, key: usize) -> Option<usize> {
+    if key >= p.text.len() { return None; }
+    Some(parse_u64(&p.text[key])? as usize)
+}
+
+// A missing input unwinds expression evaluation with s.need set. The
+// enumerator restarts that invocation from the same assignment plus the
+// newly requested field. An assertion is a distinct terminal outcome.
+fn run(p: &Program, d: &Domain, s: &mut State, env: &mut Vec<Slot>, code: usize, block: bool,
+       depth: usize) -> Option<Value> uses alloc
+    decreases depth
+{
+    if depth == 0 || s.steps >= 100000 { return None; }
+    s.steps += 1;
+    if block {
+        let n = length(&p.t,code)?;
+        let mut pc = 0usize;
+        while pc < n decreases n-pc {
+            if s.cause != 0 && !p.compiled { break; }
+            let st = get(&p.t,code,pc)?;
+            let op = get(&p.t,st,0)?;
+            pc += 1;
+            if !p.compiled && tag(&p,op,b"undefined") {
+                s.cause = 1;
+                continue;
+            }
+            let a = get(&p.t,st,1)?;
+            if p.compiled && tag(&p,op,b"declare") {
+                store(&p,&mut env,a,cell(0,0),true)?;
+            } else if p.compiled && tag(&p,op,b"jump") {
+                let next = destination(&p,a)?;
+                if next < pc || next > n { return None; }
+                pc = next;
+            } else if tag(&p,op,b"assign") {
+                let expr = get(&p.t,st,2)?;
+                let v = run(&p,&d,&mut s,&mut env,expr,false,depth-1)?;
+                if tag(&p,a,b"have_exception") && p.compiled {
+                    if !s.copied || integer(v)? != 1 || s.cause != 0 { return None; }
+                    s.cause = 1;
+                } else { store(&p,&mut env,a,v,false)?; }
+            } else if !p.compiled && tag(&p,op,b"patch") {
+                let key = std::json_pool::locate(&p.t,b"\"except\"")?;
+                let index = slot(&env,key)?;
+                let hi = run(&p,&d,&mut s,&mut env,a,false,depth-1)?;
+                let lo = run(&p,&d,&mut s,&mut env,get(&p.t,st,2)?,false,depth-1)?;
+                let value = run(&p,&d,&mut s,&mut env,get(&p.t,st,3)?,false,depth-1)?;
+                if index >= env.len() || env[index].val.kind != 8 { return None; }
+                env[index].val.patch = patch(integer(hi)?,integer(lo)?,value)?;
+            } else {
+                let value = run(&p,&d,&mut s,&mut env,a,false,depth-1)?;
+                if tag(&p,op,b"return") {
+                    s.returned = true;
+                    return Some(value);
+                } else if tag(&p,op,b"eval") {
+                    if integer(value)? != 0 { return None; }
+                } else if p.compiled && tag(&p,op,b"test") {
+                    if integer(value)? == 0 {
+                        let next = destination(&p,get(&p.t,st,2)?)?;
+                        if next < pc || next > n { return None; }
+                        pc = next;
+                    }
+                } else if !p.compiled && (tag(&p,op,b"if") || tag(&p,op,b"match")) {
+                    let branch = if tag(&p,op,b"if") {
+                        get(&p.t,st,if integer(value)? == 0 { 3usize } else { 2usize })?
+                    } else {
+                        arm(&p,get(&p.t,st,2)?,value)?
+                    };
+                    let v = run(&p,&d,&mut s,&mut env,branch,true,depth-1)?;
+                    if s.returned { return Some(v); }
+                } else { return None; }
+            }
+        }
+        if p.compiled { return None; }
+        return Some(num(0));
+    }
+    let op = get(&p.t,code,0)?;
+    let a = get(&p.t,code,1)?;
+    if a >= p.text.len() || op >= p.text.len() { return None; }
+    if tag(&p,op,b"var") { return variable(&p,&d,&mut s,&env,a); }
+    if tag(&p,op,b"lit") { return Some(num(literal(&p.text[a])?)); }
+    if tag(&p,op,b"string") {
+        if tag(&p,a,b"\"EL3 trap priority when SDD == '1'\"") { return Some(cell(13,2)); }
+        if starts_with(&p.text[a],b"\"src/v8_base.sail:") { return Some(cell(13,1)); }
+        return Some(cell(13,0));
+    }
+    if tag(&p,op,b"call") {
+        let k = called(&p,a)?;
+        let params = get(&p.t,code,2)?;
+        let n = length(&p.t,params)?;
+        let pointer = n > 0 && label(&p,get(&p.t,params,0)?,b"ref");
+        let start = if pointer { 1usize } else { 0usize };
+        let mut args = [cell(0,0);4];
+        for i in start..n {
+            if i < start || i-start >= 4 { return None; }
+            let expr = get(&p.t,params,i)?;
+            let val = run(&p,&d,&mut s,&mut env,expr,false,depth-1)?;
+            args[i-start] = val;
+        }
+        if n < start || n-start > 4 { return None; }
+        let mut v = cell(0,0);
+        match locate(&p.names,&k) {
+            Some(index) => {
+                if index >= p.functions.len() { return None; }
+                let sub = locate(&d.names,&k);
+                if sub == Some(0) || sub == Some(1) || sub == Some(2) || sub == Some(3) {
+                    if p.compiled {
+                        if n-start != 1 || integer(args[0])? != 0 { return None; }
+                    } else if n != start { return None; }
+                    v = demand(&mut s,locate(&d.names,&k)?)?;
+                } else {
+                    let body = get(&p.t,p.functions[index],1)?;
+                    let mut locals = frame(&p,&mut s,index,&args[0..n-start])?;
+                    v = run(&p,&d,&mut s,&mut locals,body,true,depth-1)?;
+                    s.returned = false;
+                }
+            },
+            None => { v = primitive(&d,&mut s,&k,&args[0..n-start])?; },
+        }
+        if pointer {
+            let key = get(&p.t,get(&p.t,params,0)?,1)?;
+            store(&p,&mut env,key,v,false)?;
+            return Some(num(0));
+        }
+        return Some(v);
+    }
+    let x = run(&p,&d,&mut s,&mut env,a,false,depth-1)?;
+    if tag(&p,op,b"not") { return Some(flag(integer(x)? == 0)); }
+    let b = get(&p.t,code,2)?;
+    if tag(&p,op,b"slice") {
+        if b != get(&p.t,code,3)? || !label(&p,b,b"var") { return None; }
+        let key = get(&p.t,b,1)?;
+        if key >= p.text.len() { return None; }
+        return read_field(&d,&mut s,x,&p.text[key],false);
+    }
+    if !p.compiled && (tag(&p,op,b"&") && integer(x)? == 0 || tag(&p,op,b"|") && integer(x)? != 0) {
+        return Some(x);
+    }
+    let y = run(&p,&d,&mut s,&mut env,b,false,depth-1)?;
+    binary(&p.text[op],x,y)
+}
+
+fn evaluate(p: &Program, d: &Domain, s: &mut State, which: usize) -> Option<u64> uses alloc {
+    s.need = 64;
+    s.cause = 0;
+    s.level = 0;
+    s.copied = false;
+    s.failed = false;
+    s.returned = false;
+    s.steps = 0;
+    let key = if which < 4 { entry(&d.names,which)? } else { copy(b"CheckSVEEnabled")? };
+    let i = locate(&p.names,&key)?;
+    if i >= p.functions.len() { return None; }
+    let args = [num(0)];
+    let n = if p.compiled { 1usize } else { 0usize };
+    if n > 1 { return None; }
+    let mut env = frame(&p,&mut s,i,&args[0..n])?;
+    let body = get(&p.t,p.functions[i],1)?;
+    let result_value = run(&p,&d,&mut s,&mut env,body,true,256);
+    if s.failed {
+        if which != 4 || s.inputs[9] != 1 || s.inputs[10] != 1 { return None; }
+        s.cause = 2;
+        return Some(0);
+    }
+    let value = integer(result_value?)?;
+    if which == 4 {
+        if value != 0 { return None; }
+    } else if s.cause != 0 || value > 1 { return None; }
+    Some(value)
+}
+
+fn outcome(out: &mut Writer, s: &State) -> Option<()> uses alloc {
+    if s.cause == 0 { put(&mut out,b"[\"normal\","); }
+    else if s.cause == 1 { put(&mut out,b"[\"undefined\","); }
+    else if s.cause == 2 { put(&mut out,b"[\"unsupported\","); }
+    else if s.cause == 3 { put(&mut out,b"[\"sve\","); }
+    else if s.cause == 4 { put(&mut out,b"[\"fp\","); }
+    else if s.cause == 5 { put(&mut out,b"[\"uncategorized\","); }
+    else if s.cause == 6 { put(&mut out,b"[\"sme\","); }
+    else if s.cause == 7 { put(&mut out,b"[\"notStreaming\","); }
+    else { return None; }
+    number(&mut out,s.level);
+    put(&mut out,b"]");
+    Some(())
+}
+
+struct Graph {
+    nodes: Pool,
+    counts: [usize;5],
+    roots: [usize;5],
+    attempts: usize,
+}
+
+fn branch(g: &mut Graph, d: &Domain, key: usize, values: &[usize]) -> Option<usize> uses alloc {
+    if values.len() == 0 { return None; }
+    let mut same = true;
+    for i in 0usize..values.len() {
+        if i >= values.len() { return None; }
+        if values[i] != values[0] { same = false; }
+    }
+    if same { return Some(values[0]); }
+    let name = entry(&d.names,key)?;
+    let field = encode(&name)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    put(&mut out,&field);
+    put(&mut out,b",[");
+    for i in 0usize..values.len() {
+        if i != 0 { put(&mut out,b","); }
+        number(&mut out,values[i] as u64);
+    }
+    put(&mut out,b"]]");
+    let row = finish(out)?;
+    intern(&mut g.nodes,&row)
+}
+
+fn walk(p: &Program, d: &Domain, s: &mut State, g: &mut Graph, which: usize, depth: usize)
+    -> Option<usize> uses alloc
+    decreases depth
+{
+    if depth == 0 || which >= 5 || g.attempts >= 100000 { return None; }
+    g.attempts += 1;
+    let result_value = evaluate(&p,&d,&mut s,which);
+    match result_value {
+        Some(v) => {
+            if g.counts[which] >= 100000 { return None; }
+            g.counts[which] += 1;
+            let mut out = writer();
+            put(&mut out,b"[\"value\",");
+            if which == 4 { outcome(&mut out,&s)?; }
+            else if v == 1 { put(&mut out,b"true"); }
+            else { put(&mut out,b"false"); }
+            put(&mut out,b"]");
+            let row = finish(out)?;
+            return intern(&mut g.nodes,&row);
+        },
+        None => (),
+    }
+    let key = s.need;
+    if key >= 64 || s.inputs[key] != 0 || d.width[key] == 0 || d.width[key] > 6 { return None; }
+    if key == 3 {
+        // Priority is independently evaluated before it can be substituted.
+        if which != 4 || locate(&g.nodes,b"[\"value\",false]") != Some(g.roots[3]) { return None; }
+        s.inputs[key] = 1;
+        let leaf = walk(&p,&d,&mut s,&mut g,which,depth-1)?;
+        s.inputs[key] = 0;
+        return Some(leaf);
+    }
+    let n = shifted(1,d.width[key] as u64)? as usize;
+    let mut choices = [0usize;64];
+    for i in 0usize..n {
+        if i >= 64 || key >= 64 { return None; }
+        s.inputs[key] = (i+1) as u8;
+        let choice = walk(&p,&d,&mut s,&mut g,which,depth-1)?;
+        choices[i] = choice;
+    }
+    if n > 64 || key >= 64 { return None; }
+    s.inputs[key] = 0;
+    branch(&mut g,&d,key,&choices[0..n])
+}
+
+fn observations(out: &mut Writer, p: &Program, d: &Domain, cases: &[u8]) -> Option<()> uses alloc {
+    let rows = array_offsets(&cases,0)?;
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let mut s = state();
+        let fields = member_offsets(&cases,rows[i])?;
+        for j in 0usize..fields.len() {
+            if j >= fields.len() { return None; }
+            let name = string(&cases,fields[j].key)?;
+            let id = locate(&d.names,&name)?;
+            let value = unsigned(&cases,fields[j].value)?;
+            if id < 4 || id >= 64 || value >= 64 || d.width[id] > 6 || value >= shifted(1,d.width[id] as u64)? ||
+               s.inputs[id] != 0 { return None; }
+            s.inputs[id] = (value+1) as u8;
+        }
+        let priority = evaluate(&p,&d,&mut s,3)?;
+        let undef = evaluate(&p,&d,&mut s,2)?;
+        if priority > 1 || undef > 1 { return None; }
+        s.inputs[3] = (priority+1) as u8;
+        s.inputs[2] = (undef+1) as u8;
+        let value = evaluate(&p,&d,&mut s,4)?;
+        if i != 0 { put(&mut out,b","); }
+        outcome(&mut out,&s)?;
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn column(raw: &[u8], d: &Domain, cases: &[u8], compiled: bool) -> Option<Vec<u8>> uses alloc {
+    let p = program(&raw,compiled)?;
+    let mut s = state();
+    let mut g = Graph { nodes:pool(), counts:[0usize;5], roots:[0usize;5], attempts:0 };
+    for i in 0usize..5 {
+        let root = walk(&p,&d,&mut s,&mut g,i,65)?;
+        g.roots[i] = root;
+    }
+    for i in 0usize..p.functions.len() {
+        if i >= 64 || !s.visited[i] { return None; }
+    }
+    let mut out = writer();
+    put(&mut out,b"[[");
+    for i in 0usize..size(&g.nodes) {
+        let row = entry(&g.nodes,i)?;
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,&row);
+    }
+    put(&mut out,b"],{");
+    for i in 0usize..5 {
+        let name = if i == 4 { copy(b"CheckSVEEnabled")? } else { entry(&d.names,i)? };
+        let quoted = encode(&name)?;
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,&quoted);
+        put(&mut out,b":[");
+        number(&mut out,g.roots[i] as u64);
+        put(&mut out,b",");
+        number(&mut out,g.counts[i] as u64);
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"},");
+    observations(&mut out,&p,&d,&cases)?;
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn sites(labels: &[u8], calls: &[u8], targets: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let names = array_offsets(&labels,0)?;
+    let rows = array_offsets(&calls,0)?;
+    let table = array_offsets(&targets,0)?;
+    if rows.len() != 176 { return None; }
+    let mut keys = pool();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        let id = unsigned(&calls,item(&calls,row,0))? as usize;
+        if id >= names.len() { return None; }
+        let label = std::json_array::subarray(&calls,row,1,4)?;
+        if !std::json::is_value(&labels,names[id],&label) { return None; }
+        let target = string(&calls,item(&calls,row,3))?;
+        let rank = intern(&mut keys,&target)?;
+    }
+    let order = std::byte_pool::ordered(&keys)?;
+    if order.len() != table.len() { return None; }
+    for i in 0usize..order.len() {
+        if i >= order.len() || i >= table.len() { return None; }
+        let expected = entry(&keys,order[i])?;
+        let actual = string(&targets,table[i])?;
+        if !equal(&expected,&actual) { return None; }
+    }
+    copy(b"ok")
+}
+
+fn document(i: usize) -> Option<Vec<u8>> uses alloc,env,fs {
+    let raw = read_argument(i,16777216)?;
+    compact(&raw)
+}
+
+fn handle() -> Option<Vec<u8>> uses alloc,env,fs {
+    let arg = std::file_args::path_argument(1)?;
+    if equal(&arg,b"--sites") {
+        let labels = document(2)?;
+        let calls = document(3)?;
+        let targets = document(4)?;
+        return sites(&labels,&calls,&targets);
+    }
+    let fields = document(1)?;
+    let d = selectors(&fields)?;
+    let cases = document(2)?;
+    let sail = read_argument(3,4194304)?;
+    let c = read_argument(4,4194304)?;
+    let left = column(&sail,&d,&cases,false)?;
+    let right = column(&c,&d,&cases,true)?;
+    if !equal(&left,&right) { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    put(&mut out,&left);
+    put(&mut out,b",");
+    put(&mut out,&right);
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match handle() {
+        Some(out) => { print_bytes(&out); 0 },
+        None => { eprint_bytes(b"invalid SVE access decisions\n"); 1 },
+    }
+}

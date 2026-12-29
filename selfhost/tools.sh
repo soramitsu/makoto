@@ -37,7 +37,7 @@ MANIFEST
 prepare_verifier() {
     kernel=$here/../crates/kamotsu/src/native_proof/kernel.mkt
     [ "$(tail -n 1 "$kernel")" = 'fn main() {}' ]
-    prepare derive proof_frames stream_proof proof_stream renderer resolver standard manifest symbols emit abstracted buffers algebra integers optional receipts intro focused observed projection selection countdown focus component ranges lower branches body declarations examples binding quantified claim logic reduce statement variant witness inventory bundle digest files number tokens lex compiler statements expr storage scan modules
+    prepare derive payload proof_frames stream_proof proof_stream renderer resolver standard manifest symbols emit abstracted buffers algebra integers optional receipts intro focused observed projection selection countdown focus component ranges lower branches body declarations examples binding quantified claim logic reduce statement variant witness inventory bundle digest files number tokens lex compiler statements expr storage scan modules
     sed '$d' "$kernel" >> "$root/src/branches.mkt"
     cat "$here/tools/logic_trace.mkt" >> "$root/src/logic.mkt"
     cat "$here/tools/logic_trace.spec.mkt" >> "$root/src/logic.spec.mkt"

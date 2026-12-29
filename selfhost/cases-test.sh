@@ -113,6 +113,86 @@ fn main() -> u8 uses io, fs, alloc, env {
     let mut evidence: Vec<u8> = vec_new();
     if !argument(1, &mut path) || !argument(2, &mut file) || !argument(3, &mut mode) { return 2; }
     if !read_file(&path, &mut s) || !read_file(&file, &mut evidence) { return 2; }
+    if bytes_equal(&mode, b"mask") || bytes_equal(&mode, b"mask-old") || bytes_equal(&mode, b"mask-inner") {
+        let released = b"sha256:be9ddd9994fd33945c73cfa50a579dd82dc4a172ce2e84c73d8995990dfd164e";
+        let expected = b"sha256:24c9292aaddebaa0f0840ef014d9d48dcf7e6917893b9d9e9531c1a5d193abe2";
+        let item = b"resolver::resolver_root#s205.bounds.1";
+        if !bytes_equal(&mode, b"mask-inner") && !matches_statement(&s, &expected) { return 2; }
+        let mut version: usize = 62;
+        if bytes_equal(&mode, b"mask-old") { version = 61; }
+        print_uint(receipt_kind(&s, &evidence, &released, &expected, &item, version) as u64);
+        return 0;
+    }
+    if bytes_equal(&mode, b"measure") || bytes_equal(&mode, b"measure-old") || bytes_equal(&mode, b"measure-inner") {
+        let released = b"sha256:cb27a61f1f412504c3d4ec151edb91c4c84efb333b737e455ea34cdbe76c8713";
+        let expected = b"sha256:6e38436dfd9b7b5872fcd60624f4bef56c1fa55ae968d0e54089c1ddaf32373c";
+        let item = b"main::companion#s3.termination.1";
+        if !bytes_equal(&mode, b"measure-inner") && !matches_statement(&s, &expected) { return 2; }
+        let mut version: usize = 61;
+        if bytes_equal(&mode, b"measure-old") { version = 60; }
+        print_uint(receipt_kind(&s, &evidence, &released, &expected, &item, version) as u64);
+        return 0;
+    }
+    if bytes_equal(&mode, b"bounded-read") || bytes_equal(&mode, b"bounded-read-old") || bytes_equal(&mode, b"bounded-read-inner") {
+        let released = b"sha256:9c920f11462dc7aa121ef8b3544ebce35e17257a2bc01d829bbdc702af2cfe47";
+        let expected = b"sha256:26bd0e8d2fe14f36e273d8b7bd9fde7902251ff817dffb1cc97628d66ead4455";
+        let item = b"records::put_cell#s52.assert.1";
+        if !bytes_equal(&mode, b"bounded-read-inner") && !matches_statement(&s, &expected) { return 2; }
+        let mut version: usize = 63;
+        if bytes_equal(&mode, b"bounded-read-old") { version = 62; }
+        print_uint(receipt_kind(&s, &evidence, &released, &expected, &item, version) as u64);
+        return 0;
+    }
+    if bytes_equal(&mode, b"selected-consequent") || bytes_equal(&mode, b"selected-consequent-old") || bytes_equal(&mode, b"selected-consequent-inner") {
+        let released = b"sha256:9c920f11462dc7aa121ef8b3544ebce35e17257a2bc01d829bbdc702af2cfe47";
+        let expected = b"sha256:47fc862a2befbed1ce69844c69f54a9515290ce7c4ae109e8ae2ab56efd76491";
+        let item = b"branches::replay_constant#s70.postcondition.1";
+        if !bytes_equal(&mode, b"selected-consequent-inner") && !matches_statement(&s, &expected) { return 2; }
+        let mut version: usize = 63;
+        if bytes_equal(&mode, b"selected-consequent-old") { version = 62; }
+        print_uint(receipt_kind(&s, &evidence, &released, &expected, &item, version) as u64);
+        return 0;
+    }
+    if bytes_equal(&mode, b"word-carry") || bytes_equal(&mode, b"word-carry-old") || bytes_equal(&mode, b"word-carry-inner") {
+        let released = b"sha256:9c920f11462dc7aa121ef8b3544ebce35e17257a2bc01d829bbdc702af2cfe47";
+        let expected = b"sha256:61b7a82786e945317830494238c4c6a2e5837b338a48935e317166d334f3ab9a";
+        let item = b"records::put_cell#s50.invariant_preserved.3";
+        if !bytes_equal(&mode, b"word-carry-inner") && !matches_statement(&s, &expected) { return 2; }
+        let mut version: usize = 60;
+        if bytes_equal(&mode, b"word-carry-old") { version = 59; }
+        print_uint(receipt_kind(&s, &evidence, &released, &expected, &item, version) as u64);
+        return 0;
+    }
+    if bytes_equal(&mode, b"word-add") || bytes_equal(&mode, b"word-add-old") || bytes_equal(&mode, b"word-add-inner") {
+        let released = b"sha256:9c920f11462dc7aa121ef8b3544ebce35e17257a2bc01d829bbdc702af2cfe47";
+        let expected = b"sha256:a4fa4207e4ec7b51d7dfa4017f589e4dbcf05410744744f6684ae2bd897efa86";
+        let item = b"records::put_cell#s56.overflow.1";
+        if !bytes_equal(&mode, b"word-add-inner") && !matches_statement(&s, &expected) { return 2; }
+        let mut version: usize = 60;
+        if bytes_equal(&mode, b"word-add-old") { version = 59; }
+        print_uint(receipt_kind(&s, &evidence, &released, &expected, &item, version) as u64);
+        return 0;
+    }
+    if bytes_equal(&mode, b"scaled-limit") || bytes_equal(&mode, b"scaled-limit-old") || bytes_equal(&mode, b"scaled-limit-inner") {
+        let released = b"sha256:9c920f11462dc7aa121ef8b3544ebce35e17257a2bc01d829bbdc702af2cfe47";
+        let expected = b"sha256:eafa126bdf391cc6961ed8e6939e450560d06cc5886fad02c8418d7dbf519c07";
+        let item = b"logic::order_equalities#s116.overflow.1";
+        if !bytes_equal(&mode, b"scaled-limit-inner") && !matches_statement(&s, &expected) { return 2; }
+        let mut version: usize = 60;
+        if bytes_equal(&mode, b"scaled-limit-old") { version = 59; }
+        print_uint(receipt_kind(&s, &evidence, &released, &expected, &item, version) as u64);
+        return 0;
+    }
+    if bytes_equal(&mode, b"divided-index") || bytes_equal(&mode, b"divided-index-old") || bytes_equal(&mode, b"divided-index-inner") {
+        let released = b"sha256:9c920f11462dc7aa121ef8b3544ebce35e17257a2bc01d829bbdc702af2cfe47";
+        let expected = b"sha256:48811824ee7b1c2d4cd423cf3d16623a09a5756b39c1a54346353785c50c34e5";
+        let item = b"logic::order_equalities#s138.bounds.1";
+        if !bytes_equal(&mode, b"divided-index-inner") && !matches_statement(&s, &expected) { return 2; }
+        let mut version: usize = 60;
+        if bytes_equal(&mode, b"divided-index-old") { version = 59; }
+        print_uint(receipt_kind(&s, &evidence, &released, &expected, &item, version) as u64);
+        return 0;
+    }
     if bytes_equal(&mode, b"expanded-quotient") || bytes_equal(&mode, b"expanded-quotient-old") || bytes_equal(&mode, b"expanded-quotient-inner") {
         let released = b"sha256:9c920f11462dc7aa121ef8b3544ebce35e17257a2bc01d829bbdc702af2cfe47";
         let expected = b"sha256:5c1859dbf491c0ae9d4a32f78ddd654095df71973558deb9984646e54b9a89bd";
@@ -1394,6 +1474,144 @@ for edit in '$s/^  .*/  (1 : Int) < (0 : Int)/' '$s/^  .*/  (1 : Int) ≤ (0 : I
     if cmp -s "$statement" "$work/changed"; then exit 1; fi
     [ "$("$probe" "$work/changed" "$cert" control-pair-inner)" = 0 ]
 done
+
+statement=$fixtures/mask-statement
+cert=$fixtures/mask-certificate
+[ "$(sha "$statement")" = 6f84c293177337d22e581f77e9e27d2844dacb67050b410d053f54f2c416947e ]
+[ "$(sha "$cert")" = 856bba791b7763786ee2bf7254e4cededae5594588d2f0648f7ac1c09a7fe623 ]
+[ "$("$probe" "$statement" "$cert" mask-old)" = 0 ]
+[ "$("$probe" "$statement" "$cert" mask)" = 20 ]
+[ "$("$probe" "$statement" "$cert" mask-inner)" = 20 ]
+for edit in 's/\[\[1,/[[0,/' 's/\[1\],\[1,/[1],[0,/' 's/\[1\],\[1\],/[0],[1],/' \
+    's/,\[1\]\]}$/]}/' 's/\]\]}$/],[1]]}/' 's/,\[1\]\]}$/,[0]]}/' \
+    's/"arithmetic_classes"/"prepared_arithmetic_classes"/' 's/linear\/4/linear\/3/' \
+    's/,"id":"/,"id":"other_/' 's/"goal":"sha256:[^"]*"/"goal":"sha256:invalid"/'; do
+    printf '%s' "$(sed "$edit" "$cert")" > "$work/changed"
+    if cmp -s "$cert" "$work/changed"; then exit 1; fi
+    [ "$("$probe" "$statement" "$work/changed" mask)" = 0 ]
+done
+# Reach the arithmetic checker even when the conclusion has been changed.
+for edit in '$s/x0_first ≤ x0_last/x0_first < x0_first/' '$s/x0_first ≤ x0_last/x0_last < x0_first/'; do
+    printf '%s' "$(sed "$edit" "$statement")" > "$work/changed"
+    if cmp -s "$statement" "$work/changed"; then exit 1; fi
+    [ "$("$probe" "$work/changed" "$cert" mask-inner)" = 0 ]
+done
+echo 'Checked seven mask branches, ten altered receipts and two false conclusions.'
+
+statement=$fixtures/measure-statement
+cert=$fixtures/measure-certificate
+[ "$(sha "$statement")" = 615646e5c44ceb02bfde3338e106f1215d31f5db09317a0ad0cf6f3f71ae78fe ]
+[ "$(sha "$cert")" = fe82ab418594ed0b89ba959eb383a2d9fcd6886eeb5b0ba659459e5685e29e52 ]
+[ "$("$probe" "$statement" "$cert" measure-old)" = 0 ]
+[ "$("$probe" "$statement" "$cert" measure)" = 21 ]
+[ "$("$probe" "$statement" "$cert" measure-inner)" = 21 ]
+for edit in 's/"sparse","grounded"/"grounded","sparse"/' 's/,"grounded"//' \
+    's/"grounded"/"grounded","sparse"/' 's/"components","weights"/"case_components","weights"/' \
+    's/\[1,0,0,0,1\]/[0,0,0,0,0]/' 's/\[1,0,0,0,1\],//' \
+    's/,1\]\]}$/,0]]}/' 's/\]\]}$/],[1]]}/' 's/,"id":"/,"id":"other_/' \
+    's/"goal":"sha256:[^"]*"/"goal":"sha256:invalid"/'; do
+    printf '%s' "$(sed "$edit" "$cert")" > "$work/changed"
+    if cmp -s "$cert" "$work/changed"; then exit 1; fi
+    [ "$("$probe" "$statement" "$work/changed" measure)" = 0 ]
+done
+# Bypass only the statement digest in this test so that the two false
+# assertions actually reach the arithmetic checker with the same weights.
+for edit in '$s/x2_p/x1_p/' '$s/(0 : Int)/(18446744073709551615 : Int)/' 's/(h207 : x2_p = t59_0)/(h207 : x2_p = x1_p)/'; do
+    printf '%s' "$(sed "$edit" "$statement")" > "$work/changed"
+    if cmp -s "$statement" "$work/changed"; then exit 1; fi
+    [ "$("$probe" "$work/changed" "$cert" measure-inner)" = 0 ]
+done
+echo 'Checked both measure components, ten changes to the receipt and three changed propositions.'
+
+statement=$fixtures/bounded-read-statement
+cert=$fixtures/bounded-read-certificate
+[ "$(sha "$statement")" = 21fc5c94e415806d31ea465fa4def972de9d9d60b5aa8fe9f1d226b3dbc98c1c ]
+[ "$(sha "$cert")" = 28b8fd5e60b0b4095cd8e0d11a6a8f6e00f8015acbdc8a5bddce794a4f959a46 ]
+[ "$("$probe" "$statement" "$cert" bounded-read-old)" = 0 ]
+[ "$("$probe" "$statement" "$cert" bounded-read)" = 13 ]
+for edit in 's/"weights":\[\[/"weights":[[0,/' 's/"weights":\[.*/"weights":[[0]]}/' 's/,"id":"/,"id":"other_/' 's/"goal":"sha256:[^"]*"/"goal":"sha256:invalid"/'; do
+    printf '%s' "$(sed "$edit" "$cert")" > "$work/changed"
+    if cmp -s "$cert" "$work/changed"; then exit 1; fi
+    [ "$("$probe" "$statement" "$work/changed" bounded-read)" = 0 ]
+done
+printf '%s' "$(sed '$s/4294967295/4294967294/' "$statement")" > "$work/changed"
+if cmp -s "$statement" "$work/changed"; then exit 1; fi
+[ "$("$probe" "$work/changed" "$cert" bounded-read-inner)" = 0 ]
+
+statement=$fixtures/selected-consequent-statement
+cert=$fixtures/selected-consequent-certificate
+[ "$(sha "$statement")" = 3118b93db4010d48fb67613e30c0c015d127ca8f4b863c146508a0977e8aaa8b ]
+[ "$(sha "$cert")" = ed8be46b2cb12e6b662a0044d092cb06a52569507d4599694d2ea8f3d6cb2056 ]
+[ "$("$probe" "$statement" "$cert" selected-consequent-old)" = 0 ]
+[ "$("$probe" "$statement" "$cert" selected-consequent)" = 15 ]
+for edit in 's/"weights":\[\[/"weights":[[0,/' 's/"weights":\[.*/"weights":[[0]]}/' 's/,"id":"/,"id":"other_/' 's/"goal":"sha256:[^"]*"/"goal":"sha256:invalid"/'; do
+    printf '%s' "$(sed "$edit" "$cert")" > "$work/changed"
+    if cmp -s "$cert" "$work/changed"; then exit 1; fi
+    [ "$("$probe" "$statement" "$work/changed" selected-consequent)" = 0 ]
+done
+printf '%s' "$(sed '$s/(65 : Int)/(64 : Int)/' "$statement")" > "$work/changed"
+if cmp -s "$statement" "$work/changed"; then exit 1; fi
+[ "$("$probe" "$work/changed" "$cert" selected-consequent-inner)" = 0 ]
+
+statement=$fixtures/word-carry-statement
+cert=$fixtures/word-carry-certificate
+[ "$(sha "$statement")" = 11d986c55797dfec056e5535705862ad992a1e2e7ab5b15ac812e816d7f1d52b ]
+[ "$(sha "$cert")" = 67bbabce32cd46e91cec23d3351fd166b15d117507ba1ac48a70c836a59d79dc ]
+[ "$("$probe" "$statement" "$cert" word-carry-old)" = 1 ]
+[ "$("$probe" "$statement" "$cert" word-carry)" = 15 ]
+for edit in 's/"weights":\[\[/"weights":[[0,/' 's/"weights":\[.*/"weights":[[0]]}/' 's/,"id":"/,"id":"other_/' 's/"goal":"sha256:[^"]*"/"goal":"sha256:invalid"/'; do
+    printf '%s' "$(sed "$edit" "$cert")" > "$work/changed"
+    if cmp -s "$cert" "$work/changed"; then exit 1; fi
+    [ "$("$probe" "$statement" "$work/changed" word-carry)" = 0 ]
+done
+printf '%s' "$(sed '$s/≤ (9 : Int)/≤ (0 : Int)/' "$statement")" > "$work/changed"
+if cmp -s "$statement" "$work/changed"; then exit 1; fi
+[ "$("$probe" "$work/changed" "$cert" word-carry-inner)" = 0 ]
+
+statement=$fixtures/word-add-statement
+cert=$fixtures/word-add-certificate
+[ "$(sha "$statement")" = aa34555cebc17359c87b6c380fc92cf92e95c2ac5961c354c48c294e70fec757 ]
+[ "$(sha "$cert")" = 5f83d4c3357bcaa7217923e154a15c7178ca5e00ced527e5385fdc33eb671967 ]
+[ "$("$probe" "$statement" "$cert" word-add-old)" = 0 ]
+[ "$("$probe" "$statement" "$cert" word-add)" = 15 ]
+for edit in 's/"weights":\[\[/"weights":[[0,/' 's/"weights":\[.*/"weights":[[0]]}/' 's/,"id":"/,"id":"other_/' 's/"goal":"sha256:[^"]*"/"goal":"sha256:invalid"/'; do
+    printf '%s' "$(sed "$edit" "$cert")" > "$work/changed"
+    if cmp -s "$cert" "$work/changed"; then exit 1; fi
+    [ "$("$probe" "$statement" "$work/changed" word-add)" = 0 ]
+done
+printf '%s' "$(sed '$s/18446744073709551615/0/' "$statement")" > "$work/changed"
+if cmp -s "$statement" "$work/changed"; then exit 1; fi
+[ "$("$probe" "$work/changed" "$cert" word-add-inner)" = 0 ]
+
+statement=$fixtures/scaled-limit-statement
+cert=$fixtures/scaled-limit-certificate
+[ "$(sha "$statement")" = 0429cf8f9c7efdb44514a01dc9b079052b4683f1763ceec746e6552b6d1855a9 ]
+[ "$(sha "$cert")" = 6d0c0132235a498df4baa1e9c47d0e9b917e9759a8e41fe24d8f5255ec5b4b01 ]
+[ "$("$probe" "$statement" "$cert" scaled-limit-old)" = 1 ]
+[ "$("$probe" "$statement" "$cert" scaled-limit)" = 13 ]
+for edit in 's/"weights":\[\[/"weights":[[0,/' 's/"weights":\[.*/"weights":[[0]]}/' 's/,"id":"/,"id":"other_/' 's/"goal":"sha256:[^"]*"/"goal":"sha256:invalid"/'; do
+    printf '%s' "$(sed "$edit" "$cert")" > "$work/changed"
+    if cmp -s "$cert" "$work/changed"; then exit 1; fi
+    [ "$("$probe" "$statement" "$work/changed" scaled-limit)" = 0 ]
+done
+printf '%s' "$(sed '$s/(4 : Int)/(18446744073709551615 : Int)/g' "$statement")" > "$work/changed"
+if cmp -s "$statement" "$work/changed"; then exit 1; fi
+[ "$("$probe" "$work/changed" "$cert" scaled-limit-inner)" = 0 ]
+
+statement=$fixtures/divided-index-statement
+cert=$fixtures/divided-index-certificate
+[ "$(sha "$statement")" = bd286c0dc639e56c81625a23cd9f20e19352bb16a863f4ceedc21f7a63b4e43d ]
+[ "$(sha "$cert")" = 44a75b72e33174c47ccbfc566e4a5c5f4319849badf67b679ddff9779b49b1ec ]
+[ "$("$probe" "$statement" "$cert" divided-index-old)" = 1 ]
+[ "$("$probe" "$statement" "$cert" divided-index)" = 13 ]
+for edit in 's/"weights":\[\[/"weights":[[0,/' 's/"weights":\[.*/"weights":[[0]]}/' 's/,"id":"/,"id":"other_/' 's/"goal":"sha256:[^"]*"/"goal":"sha256:invalid"/'; do
+    printf '%s' "$(sed "$edit" "$cert")" > "$work/changed"
+    if cmp -s "$cert" "$work/changed"; then exit 1; fi
+    [ "$("$probe" "$statement" "$work/changed" divided-index)" = 0 ]
+done
+printf '%s' "$(sed '$s/(Makoto.Seq.len x1_link)/(0 : Int)/' "$statement")" > "$work/changed"
+if cmp -s "$statement" "$work/changed"; then exit 1; fi
+[ "$("$probe" "$work/changed" "$cert" divided-index-inner)" = 0 ]
 
 statement=$fixtures/expanded-quotient-statement
 cert=$fixtures/expanded-quotient-certificate

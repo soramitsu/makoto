@@ -212,6 +212,13 @@ earlier parity sweep. The Rust example accepts `--sixteen-five`,
 [staggered intervals and shared guards](../../docs/learn-adaptive.md#staggered-intervals-and-shared-guards)
 for the measured costs and remaining misses.
 
+Run `adaptive.py --seventeen-five --controls` to replay the next five
+misses. Add `--previous /path/to/ecfebf23/kamotsu` to compare with
+the previous parity sweep. The Rust example accepts `--seventeen-five`,
+`--eighteen-holdout` and `--eighteen-validation`. See
+[the benchmark results](../../docs/learn-adaptive.md#fewer-probes-after-two-visible-changes)
+for query costs and sensitivity to the spacing between changes.
+
 ## Fit the same calibration two ways
 
 Run these commands from the repository root. The first uses only

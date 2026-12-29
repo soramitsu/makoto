@@ -139,6 +139,7 @@ AUDIT = HERE/"operand_audit"
 STAGES = json.loads((AUDIT/"stages.json").read_bytes())
 
 
+PATH_REPORT = STAGES["paths"]["report"]
 REPLY_REPORT = STAGES["replies"]["report"]
 LENGTH_REPORT = STAGES["lengths"]["report"]
 JOIN_REPORT = STAGES["join"]["report"]
@@ -866,8 +867,172 @@ def options(doc,names):
     return p.parse_args()
 
 
+SITE_TABLES = HERE/"site_tables"
+
+
+def site_checker(mode,*data):
+    return run_checker("reconciliation/site_tables",[mode],data)
+
+
+def site_rows(name,values):
+    template = (SITE_TABLES/("Inner"+name+"Rows.lean.in")).read_bytes()
+    return site_checker(name.lower(),serialized(values),template).decode()
+
+
+def site_split(operands,raw):
+    import execution_dimensions as dims
+    parents = {k:dims.pinned(operands/k,SITE_PARENTS[k])[1] for k in ("closure","writes","scalar")}
+    scalar = parents["scalar"]["ScalarCorpus.lean"]
+    check(scalar==raw["ScalarCorpus.lean"],"scalar parent")
+    guards = site_checker("shapes",scalar)
+    closure = parents["closure"]
+    scanned = site_checker("scan",closure["programs.json"],closure["locations.json"],
+                           parents["writes"]["traces.json"],guards)
+    data = [json.loads(blob) for blob in (scanned,raw["labels.json"],raw["sites.json"])]
+    return json.loads(site_checker("split",serialized(data)))
+
+
+def site_coverage(operands,raw,bound):
+    bits,_,_ = site_split(operands,raw)
+    template = (SITE_TABLES/"InnerCoverageRows.lean.in").read_bytes()
+    return site_checker("coverage",bound["partition.json"],template,raw["labels.json"],
+                        raw["sites.json"],serialized(bits)).decode()
+
+
+def site_sources(*bundles):
+    files = {}
+    for bundle in bundles:
+        for name,body in bundle.items():
+            if name.endswith(".lean"):
+                check(files.setdefault(name[:-5],body.decode())==body.decode(),"conflicting module")
+    return files
+
+
+def plain_sites(a):
+    import execution_dimensions as dims
+    from execution_dimensions import abi
+    report,raw = dims.pinned(a.join,JOIN_REPORT)
+    check(report["model"]==abi.dec.MODEL and report["parents"]["sites"]==SITE_REPORT,
+          "incompatible join")
+    bits,good,remaining = site_split(a.operands,raw)
+    files = site_sources(raw)
+    files["InnerPlain"] = (HERE/"InnerPlain.lean").read_text()
+    files["InnerPlainRows"] = site_rows("Plain",bits)
+    info = dict(model=abi.dec.MODEL,join=JOIN_REPORT,available=len(good),remaining=len(remaining),
+                programs=sum(v for u,v in bits),gated=sum(v and not u for u,v in bits),
+                assumptions=Counter(k for *_,checks in remaining for k in checks))
+    return files,dict(available=good,remaining=remaining,verdicts=bits),info
+
+
+def resolve_sites(mode,prior,joined,early,extra,data=None):
+    data = data or {}
+    events = list(json.loads(early["events.json"]).items())
+    labels,table = [json.loads(joined[k+".json"]) for k in ("labels","sites")]
+    inputs = [json.loads(prior["remaining.json"]),labels,table,events,
+              *[data.get(k,[]) for k in ("programs","locations","traces")],extra]
+    output = site_checker("resolve-"+mode,serialized(inputs),early["PathRows.lean"])
+    return json.loads(output)
+
+
+def guarded_sites(a):
+    import execution_dimensions as dims
+    from execution_dimensions import abi
+    j,jd = dims.pinned(a.join,JOIN_REPORT)
+    p,pd = dims.pinned(a.plain,STAGES["plain"]["report"])
+    _,ed = dims.pinned(a.paths,PATH_REPORT)
+    check(j["model"]==p["model"]==abi.dec.MODEL and p["join"]==JOIN_REPORT,"parents")
+    files = site_sources(jd,pd,ed)
+    records,remaining = resolve_sites("guards",pd,jd,ed,json.loads(jd["headers.json"]))
+    files["InnerGuarded"] = (HERE/"InnerGuarded.lean").read_text()
+    files["InnerGuardedRows"] = site_rows("Guarded",records)
+    info = dict(model=abi.dec.MODEL,parents=dict(join=JOIN_REPORT,plain=STAGES["plain"]["report"],
+                paths=PATH_REPORT),guards=Counter(row[4] for row in records),remaining=len(remaining))
+    return files,dict(guards=records,remaining=remaining),info
+
+
+def site_inputs(a,previous,operands):
+    import execution_dimensions as dims
+    from execution_dimensions import abi
+    parent,raw = dims.pinned(getattr(a,previous),STAGES[previous]["report"])
+    files = site_sources(raw)
+    _,early = dims.pinned(a.paths,PATH_REPORT)
+    check(parent["model"]==abi.dec.MODEL and early["PathRows.lean"]==files["PathRows"].encode(),
+          "parent mismatch")
+    data = {}
+    for kind in operands:
+        _,bundle = dims.pinned(a.operands/kind,(SITE_PARENTS|STAGES["closure"]["parents"])[kind])
+        check(site_sources(bundle).items() <= files.items(),"operand parent")
+        for key in ("programs","locations","traces","calls","rules"):
+            if key+".json" in bundle:
+                data[key] = json.loads(bundle[key+".json"])
+    _,joined = dims.pinned(a.operands/"sites",SITE_REPORT)
+    if previous=="builtin":
+        check(site_sources(joined).items() <= files.items(),"site parent")
+    return files,raw,joined,early,data
+
+
+def builtin_sites(a):
+    from execution_dimensions import abi
+    files,raw,joined,early,data = site_inputs(a,"guarded",("closure","helpers"))
+    site_checker("rules",serialized(data["rules"]),files["HelperRows"].encode())
+    records,remaining = resolve_sites("helpers",raw,joined,early,list(data["calls"].items()),data)
+    for name in ("InnerBuiltin","InnerBuiltinCells","InnerBuiltinPaths"):
+        files[name] = (HERE/(name+".lean")).read_text()
+    files["InnerBuiltinRows"] = site_rows("Builtin",records)
+    info = dict(model=abi.dec.MODEL,guarded=STAGES["guarded"]["report"],sites=SITE_REPORT,
+                conditions=Counter(row[4] for row in records),remaining=len(remaining))
+    return files,dict(covered=records,remaining=remaining),info
+
+
+def reply_sites(a):
+    import execution_dimensions as dims
+    from execution_dimensions import abi
+    files,raw,joined,early,data = site_inputs(a,"builtin",("closure","writes"))
+    records,_ = resolve_sites("replies",raw,joined,early,[],data)
+    for name in ("InnerMasks","InnerReplies","InnerReplyCells"):
+        files[name] = (HERE/(name+".lean")).read_text()
+    files["InnerReplyRequests"] = site_checker("library",files["ExecutionWritesRows"].encode(),
+        (SITE_TABLES/"InnerReplyRequests.lean.in").read_bytes()).decode()
+    files["InnerReplyRows"] = site_rows("Reply",records)
+    parents = dict(paths=PATH_REPORT,sites=SITE_REPORT,
+                   **{k:STAGES[k]["report"] for k in ("builtin","plain","guarded")})
+    pages = [json.loads(joined[k+".json"]) for k in ("labels","sites")]
+    for name,key in (("plain","available"),("guarded","guards"),("builtin","covered")):
+        _,bundle = dims.pinned(getattr(a,name),parents[name])
+        check(site_sources(bundle).items() <= files.items(),"changed predecessor")
+        pages.append(json.loads(bundle[key+".json"]))
+    found = json.loads(site_checker("partition",serialized([*pages,records])))
+    info = dict(model=abi.dec.MODEL,parents=parents,sites=len(found),direct=sum(z[-1]=="direct" for z in found),
+                modes=Counter(r[4] for r in records),decoders=len({r[0] for r in records}),
+                programs=len({r[3] for r in records}),histories=len({t for r in records for t in r[7]}))
+    return files,dict(covered=records,partition=found),info
+
+
+def availability(a,plan):
+    import execution_dimensions as dims
+    from execution_dimensions import abi
+    tree = a.packet/"inputs/new/arm-v9.4-a"
+    for name,digest in abi.source.pin.arm(tree,"new")[0]["inputs"]:
+        read(tree/name,12<<20,digest)
+    read(a.arm/"compiler/fixed/arm-v9.4-a/c/armv9.c",512<<20,abi.dec.MODEL)
+    dims.pinned(a.root/"execution-dimensions",dims.REPORT)
+    if a.stage=="plain":
+        result = plain_sites(a)
+        message = "Discharged operand availability for 10,495 sites."
+    elif a.stage=="guarded":
+        result = guarded_sites(a)
+        message = "Verified 71 additional guarded sites under their machine requirements."
+    elif a.stage=="builtin":
+        result = builtin_sites(a)
+        message = "Verified helper availability at 330 additional sites, including 299 unconditional cases."
+    else:
+        result = reply_sites(a)
+        message = "Verified 339 reply sites and the complete 11,235-site availability partition."
+    seal(a,plan["report"],*result,plan["imports"],plan["negative"])
+    print(message)
+
+
 def invocation(args,plan):
-    import inner_replies
     import execution_dimensions as dims
     files,parents = {},{}
     for key,pin in plan["parents"].items():
@@ -881,7 +1046,7 @@ def invocation(args,plan):
         check(name not in files,"duplicate entry import")
         files[name] = (HERE/(name+".lean")).read_text()
     check("InnerCoverageRows" not in files,"duplicate proof source")
-    files["InnerCoverageRows"] = inner_replies.coverage(args.operands,parents["join"],parents["replies"])
+    files["InnerCoverageRows"] = site_coverage(args.operands,parents["join"],parents["replies"])
     return files
 
 
@@ -920,9 +1085,8 @@ def expansion_sources(args,events):
 def decoder_flow(args,plan):
     import execution_dimensions as dims
     import execution_writes_paths as paths
-    import inner_paths
     rs,_,_,_,_ = paths.decoder_corpus(args,source=False)
-    _,data = dims.pinned(args.paths,inner_paths.REPORT)
+    _,data = dims.pinned(args.paths,PATH_REPORT)
     order = json.loads(data["events.json"])
     inputs = []
     for (key,decoder),(label,event) in zip(rs.items(),order.items(),strict=True):
@@ -933,9 +1097,268 @@ def decoder_flow(args,plan):
     rows,totals,controls = json.loads(output)
     results = dict(zip(rs,rows,strict=True))
     files = {k:(HERE/(k+".lean")).read_text() for k in plan["local"]}
-    report = dict(paths=inner_paths.REPORT,totals=Counter(totals),controls=controls)
+    report = dict(paths=PATH_REPORT,totals=Counter(totals),controls=controls)
     print(report["totals"],flush=True)
     seal(args,plan["report"],files,dict(flow=results),report,plan["imports"],plan["negative"])
+
+
+PRIMITIVES = HERE/"primitive_sites"
+
+
+def primitive_route(sources,model,spans):
+    import top_control as top
+    import top_variant
+    import thumb_gate
+    modes = (PRIMITIVES/"modes.json").read_bytes()
+    _,_,expected,names = json.loads(modes)
+    from execution_dimensions import abi
+    abi.census.correspond(expected.encode(),model[spans["zUsingAArch32"]])
+    run_checker("reconciliation/register_paths",["a64"],[
+        (HERE/"register_paths/modes.json").read_bytes(),model[spans["zHaveAArch64"]]])
+    trees,links = [],[]
+    for name in names:
+        sail = top.lower(name,top.source(sources["src/fetch.sail"],name),False)[0]
+        c = top_variant.live.lower(name,model[spans["z"+name]].decode())[0]
+        if name=="__InstructionExecute":
+            links = [thumb_gate.links(t) for t in (sail,c)]
+        else:
+            trees.append([name,sail,c])
+    return json.loads(run_checker("reconciliation/primitive_sites",["route"],[
+        serialized([trees,links]),sources["src/v8_base.sail"].encode(),modes]))
+
+
+def primitive_projection(args):
+    import execution_dimensions as dims
+    from execution_dimensions import abi
+    parents = dict(replies=STAGES["availability"]["report"],paths=PATH_REPORT,
+                   **{k:STAGES[k]["report"] for k in ("trials","guarded","builtin")})
+    _,raw = dims.pinned(args.replies,parents["replies"])
+    files = {k[:-5]:v.decode() for k,v in raw.items() if k.endswith(".lean")}
+    parts = {"replies":json.loads(raw["covered.json"])}
+    for key,doc in (("paths","events"),("guarded","guards"),("builtin","covered")):
+        _,other = dims.pinned(getattr(args,key),parents[key])
+        check(all(files[n[:-5]].encode()==v for n,v in other.items() if n.endswith(".lean")),"parent")
+        parts[key] = json.loads(other[doc+".json"])
+    trial,td = dims.pinned(args.operands/"trials",parents["trials"])
+    expected,modules,_,_ = scalar_answers()
+    scalar_compare(td["observed.bin"],expected)
+    for k,src in modules.items():
+        check(files.setdefault(k,src)==src and src.encode()==td[k+".lean"],"scan proof")
+    driver,ids = scalar_driver(args.packet,args.arm,args.root)
+    check(ids==trial["bodies"] and driver==td["scalar.c"],"trial harness")
+    _,bindings = dims.pinned(args.arm/"compiler/formals",abi.dec.REPORT)
+    bound = json.loads(bindings["bindings.json"])
+    tree = args.packet/"inputs/new/arm-v9.4-a"
+    sources = {k:read(tree/k,12<<20,h).decode() for k,h in abi.source.pin.arm(tree,"new")[0]["inputs"]}
+    _,bodies = abi.source_syntax(sources)
+    model = read(args.arm/"compiler/fixed/arm-v9.4-a/c/armv9.c",512<<20,abi.dec.MODEL)
+    spans = abi.census.index(model)
+    projection = primitive_route(sources,model,spans)
+    pages = [parts[k] for k in ("guarded","builtin","replies")]
+    tickets = [json.loads(raw["partition.json"]),pages,list(parts["paths"])]
+    selected = json.loads(run_checker("reconciliation/primitive_sites",["tickets"],[serialized(tickets)]))
+    facts = []
+    for _,k,i,_,_,_,mode in selected:
+        b = bound[k]
+        target,actuals,source = bodies[k]
+        code = model[spans[k]].decode()
+        if mode=="imm5":
+            scalar_guard("imm5",source,code)
+        facts.append([b["group"],b["tag"],target,actuals[i],source,code,abi.head(code,k)[0],
+                      b["slices"],parts["paths"][k][2]])
+    header,lean = run_checker("reconciliation/primitive_sites",["bind"],[
+        serialized([selected,facts]),(PRIMITIVES/"InnerPrimitiveRows.lean.in").read_bytes()]).split(b"\n",1)
+    groups = json.loads(header)
+    files["InnerPrimitive"] = (HERE/"InnerPrimitive.lean").read_text()
+    files["InnerPrimitiveRows"] = lean.decode()
+    info = dict(model=abi.dec.MODEL,parents=parents,dispatch=abi.dec.REPORT,decoders=len(groups),
+                sites=Counter(r[-1] for r in selected),trials=ids)
+    return files,dict(selected=selected,groups=groups,route=projection),info
+
+
+def path_inputs(args):
+    import execution_dimensions as dims
+    import execution_writes
+    import execution_writes_paths as paths
+    from execution_dimensions import abi
+    rs,info,files,model,spans = paths.decoder_corpus(args)
+    execution_writes.feature(files["src/impdefs.sail"])
+    end,fail,setter = (model[spans[k]].decode() for k in
+                       ("zEndOfInstruction","zUnreachable","zSetBTypeCompatible"))
+    definitions = [paths.return_observation(end),paths.expand(end).splitlines()[6],fail,setter]
+    run_checker("reconciliation/decoder_paths",["special"],[
+        serialized(definitions),"\n".join(files.values()).encode(),
+        files["src/builtins.sail"].encode(),files["src/v8_base.sail"].encode()])
+    enums = dict(info["enums"])
+    text = model.decode()
+    for name in ("Constraint","SecurityState","Feature"):
+        enums[name] = abi.compare_enum(name,files["src/v8_base.sail"],text)
+    tags = {abi.encode(v):(ty,i) for ty,vs in enums.items() for i,v in enumerate(vs)}
+    check(len(tags)==sum(map(len,enums.values())),"ambiguous constructor")
+    _,ls = dims.pinned(args.lengths,LENGTH_REPORT)
+    _,ret = dims.pinned(args.returns,STAGES["returns"]["report"])
+    return rs,tags,ls,json.loads(ret["throws.json"])
+
+
+def path_controls(rs,edits):
+    import execution_writes as writes
+    import execution_writes_paths as paths
+    import inner_predicates as pred
+    def reject(label,op):
+        try:
+            op()
+        except (KeyError,ValueError,StopIteration):
+            return label
+        raise ValueError("accepted "+label)
+    code = next(d.code for d in rs.values() if 'throw(Error_See("' in d.body and
+                "if (have_exception)" in d.code and "zError_See(&" in d.code)
+    original = paths.return_observation(code,transfers=True)
+    tests = []
+    for before,after in edits:
+        check(before in code,"no such transfer")
+        changed = code.replace(before,after,1)
+        tests.append(reject(before,lambda:check(
+            paths.return_observation(changed,transfers=True)==original,"changed transfer")))
+    def branch(other):
+        key = "zdecode_ABS_Z_P_Z__"
+        decoder = rs[key]
+        c = decoder.code.replace("zHaveSME(UNIT)",other)
+        s,q = paths.base(decoder.body,c,decoder.fields)
+        q = pred.Flow(c,q.widths)
+        a,b = paths.aligned_events(key,decoder,q,changed=True)[0]
+        pred.path(s,q,a[1],b[1])
+    branch("zHaveSME(UNIT)")
+    tests.append(reject("feature operand",lambda:branch("zHaveSVE(UNIT)")))
+    tests.append(reject("FP16",lambda:writes.feature("function HaveFP16Ext() = false\n")))
+    tests.append(reject("non-covering cases",lambda:paths.compact(["0b00","0b01","0b11"])))
+    return tests
+
+
+def path_projection(decoders,tags,ls,throws):
+    import execution_writes_paths as paths
+    import inner_predicates as pred
+    from execution_writes_paths import ep
+    selection = json.loads(ls["paths.json"])
+    checks,defaults = {},{}
+    for k,i,j,m in json.loads(ls["assertions.json"]):
+        if i==m:
+            checks.setdefault(k,[]).append([i,j])
+    for k,i in json.loads(ls["unreachable.json"]):
+        defaults.setdefault(k,[]).append(i)
+    check(sum(map(len,checks.values()))==75 and sum(map(len,defaults.values()))==58,"selector assertions")
+    erased = paths.erased_arms(decoders)
+    inputs,stats = [],Counter()
+    for k,decoder in decoders.items():
+        fields = decoder.fields
+        s = ep.Sail(decoder.source)
+        s.paths = paths.source_paths(s.text)
+        q = pred.Flow(decoder.target,{n:v[1] for n,v in fields.items()}|s.widths)
+        pred.configure(s,q)
+        ctx = pred.Context(s,q,fields,tags)
+        try:
+            pairs = paths.aligned_events(k,decoder,q,erased=erased[k])
+            inputs.append(pred.path_row(k,pairs,ctx,selection.get(k),throws[k],
+                                        checks.get(k,[]),defaults.get(k,[])))
+            stats.update(a[0][0] for a,b in pairs)
+        except Exception as error:
+            raise ValueError(k) from error
+    settings = (HERE/"inner_events/events.json").read_bytes()
+    rows = json.loads(run_checker("reconciliation/decoder_paths",["all"],[serialized(inputs),settings]))
+    keys,raw = write_checker("paths",[row for row,_ in rows]).split(b"\n",1)
+    expressions = json.loads(keys)
+    data = json.loads(run_checker("reconciliation/decoder_paths",["table"],[
+        serialized([list(decoders),rows,expressions])]))
+    report = dict(totals=stats,expressions=len(expressions),oracles=contracts([expressions])[0],
+                  erasures=Counter(a[0] for _,meta in rows for a in meta[1]),
+                  returns=STAGES["returns"]["report"],lengths=LENGTH_REPORT)
+    return raw.decode(),data,report
+
+
+def path_proofs(args,plan):
+    rs,tags,ls,throws = path_inputs(args)
+    raw,data,report = path_projection(rs,tags,ls,throws)
+    report["mutations"] = path_controls(rs,plan["controls"])
+    modules = {key[:-5]:v.decode() for key,v in ls.items() if key.endswith(".lean")}
+    modules.update(InnerPaths=(HERE/"InnerPaths.lean").read_text(),PathRows=raw)
+    print(report["totals"],report["expressions"],flush=True)
+    seal(args,plan["report"],modules,data,report,plan["imports"],plan["negative"])
+
+
+def observation(mode,data,*inputs):
+    return run_checker("reconciliation/observations",[mode],[serialized(data),*inputs])
+
+
+def observation_choices(text,c,body,oracles):
+    from execution_dimensions import abi
+    names = ["zundefined_Constraint","z__UNKNOWN_Constraint","zConstrainUnpredictable"]
+    default = abi.compare_enum("Constraint",text,c)[0]
+    return json.loads(observation("choices",[oracles,[body(k) for k in names],default],
+                                  text.encode(),c.encode()))
+
+
+def observation_gate(base,code):
+    import execution_writes_paths as paths
+    from inner_predicates import ObservedFlow
+    flow = ObservedFlow(code,{})
+    branches = []
+    for (kind,value),guard,_ in paths.observed_c(flow)[1:]:
+        (name,line,side), = guard
+        branches.append([kind,value,side,flow.pred(name,line)])
+    tests = [paths.return_observation(code),branches]
+    return json.loads(observation("gate",tests,base,code.encode()))
+
+
+def observation_module(aliases,constants,getters,mops):
+    refs,defs = expressions("terms",[term for term,_ in mops])
+    tests = [[refs[freeze(term)],span] for term,span in mops]
+    template = HERE/"observations/ObservationRows.lean.in"
+    return observation("render",[list(aliases.items()),list(constants.items()),getters,tests],
+                       defs.encode(),template.read_bytes()).decode()
+
+
+def observation_projection(args):
+    import execution_dimensions as dims
+    import terminal_boot as features
+    from inner_predicates import OBSERVATION_FIELDS
+    from execution_dimensions import abi
+    parent,archive = dims.pinned(args.paths,PATH_REPORT)
+    oracles = parent["oracles"]
+    events = json.loads(archive["events.json"])
+    tree = args.packet/"inputs/new/arm-v9.4-a"
+    files = {k:read(tree/k,12<<20,h) for k,h in abi.source.pin.arm(tree,"new")[0]["inputs"]}
+    text = b"\n".join(files.values())
+    model = read(args.arm/"compiler/fixed/arm-v9.4-a/c/armv9.c",512<<20,abi.dec.MODEL)
+    inventory,_ = features.feature_bodies(text,model)
+    wrappers = json.loads(inventory)[2]
+    spans = abi.census.index(model)
+    def body(k):
+        return model[spans[k]].decode()
+    base = files["src/v8_base.sail"]
+    constants = observation_choices(text.decode(),model.decode(),body,oracles)
+    raw = [body(f"z_get_{reg}_Type_{field}") for reg,field in OBSERVATION_FIELDS]
+    getters = json.loads(observation("getters",[OBSERVATION_FIELDS,raw],base))
+    code = body("zCheckMOPSEnabled")
+    program = observation_gate(base,code)
+    errors = []
+    for label,before,after in STAGES["observe"]["controls"]:
+        changed = code.replace(before,after,1)
+        check(changed!=code,"empty mutation")
+        try:
+            observation_gate(base,changed)
+        except ValueError:
+            errors.append(label)
+        else:
+            raise ValueError("accepted "+label)
+    inputs = [oracles,wrappers,events,getters,list(constants.items()),contracts([program])[0]]
+    aliases,remaining,others = json.loads(observation("summary",inputs))
+    report = dict(paths=PATH_REPORT,wrappers=len(aliases),indices=len(set(aliases.values())),
+                  open_reads=remaining,other_helpers=Counter(others),mutations=errors)
+    data = dict(aliases=aliases,constants=constants,getters=getters,mops=program)
+    modules = {p[:-5]:v.decode() for p,v in archive.items() if p.endswith(".lean") and p!="PathRows.lean"}
+    for name in ("InnerObserve","FeatureBank"):
+        modules[name] = (HERE/(name+".lean")).read_text()
+    modules["ObservationRows"] = observation_module(**data)
+    return modules,data,report
 
 
 def request_module(calls):
@@ -949,13 +1372,13 @@ def request_module(calls):
 
 def request_proofs(args,plan):
     import execution_dimensions as dims
-    import inner_observe
-    import inner_paths
-    from inner_paths import paths,ep,pred
-    _,raw = dims.pinned(args.paths,inner_paths.REPORT)
-    _,obs = dims.pinned(args.observe,inner_observe.REPORT)
+    import inner_predicates as pred
+    import execution_writes_paths as paths
+    from execution_writes_paths import ep
+    _,raw = dims.pinned(args.paths,PATH_REPORT)
+    _,obs = dims.pinned(args.observe,STAGES["observe"]["report"])
     events = json.loads(raw["events.json"])
-    rs,tags,_,_ = inner_paths.inputs(args)
+    rs,tags,_,_ = path_inputs(args)
     inputs,contexts = [],{}
     for k,decoder in rs.items():
         rows = events[k][2]
@@ -968,7 +1391,7 @@ def request_proofs(args,plan):
             pred.configure(s,q)
             contexts[k] = pred.Context(s,q,fields,tags)
             aligned = [[[ty,v,n],[z,y,m]] for ((ty,v),_,n),((z,y),_,m)
-                       in inner_paths.align_events(k,decoder,q)]
+                       in paths.aligned_events(k,decoder,q)]
         inputs.append([k,rows,aligned])
     selected = run_checker("reconciliation/request_sites",["select"],[serialized(inputs)])
     calls = []
@@ -985,7 +1408,7 @@ def request_proofs(args,plan):
     files = {k[:-5]:v.decode() for k,v in obs.items() if k.endswith(".lean")}
     files.update({k:(HERE/(k+".lean")).read_text() for k in plan["local"]})
     files["RequestRows"] = lean
-    report = dict(paths=inner_paths.REPORT,observe=inner_observe.REPORT,**summary,
+    report = dict(paths=PATH_REPORT,observe=STAGES["observe"]["report"],**summary,
                   oracles=contracts([[t for row in calls for t in row[-1]]])[0])
     print(report,flush=True)
     seal(args,plan["report"],files,dict(requests=calls),report,plan["imports"],plan["negative"])
@@ -993,13 +1416,12 @@ def request_proofs(args,plan):
 
 def expansion_proofs(args,plan):
     import execution_helpers as helpers
-    import inner_paths
     import execution_dimensions as dims
     from execution_dimensions import abi
     check(bool(args.out)==bool(args.lean_bin),"use --lean-bin with --out")
     files,parts = {},[]
     deps = ((args.guarded,STAGES["guarded"]["report"]),(args.requests,STAGES["requests"]["report"]),
-            (args.paths,inner_paths.REPORT),(args.operands/"helpers",helpers.REPORT))
+            (args.paths,PATH_REPORT),(args.operands/"helpers",helpers.REPORT))
     for src,pin in deps:
         _,part = dims.pinned(src,pin)
         parts.append(part)
@@ -1030,7 +1452,7 @@ def expansion_proofs(args,plan):
     check(audited==394,"different declaration inventory")
     data = {k+".lean":v.encode() for k,v in files.items()}
     data.update({"expansions.json":serialized(rows),"shapes.json":serialized(shapes)})
-    report = dict(model=abi.dec.MODEL,helpers=helpers.REPORT,paths=inner_paths.REPORT,
+    report = dict(model=abi.dec.MODEL,helpers=helpers.REPORT,paths=PATH_REPORT,
                   requests=STAGES["requests"]["report"],guarded=STAGES["guarded"]["report"],operands=base.REPORT,
                   controls=edits,calls=len(rows),shapes=len(shapes),a32=22,a64=5,
                   audited=audited,logs=logs,files={k:digest(v) for k,v in data.items()})
@@ -1147,10 +1569,9 @@ def reply_proofs(args):
 
 
 def mask_proofs(args,plan):
-    import inner_paths
     import execution_dimensions as dims
     _,req = dims.pinned(args.requests,STAGES["requests"]["report"])
-    _,paths = dims.pinned(args.paths,inner_paths.REPORT)
+    _,paths = dims.pinned(args.paths,PATH_REPORT)
     parent,data = dims.pinned(args.operands/"replies",REPLY_REPORT)
     source,c,_ = reply_inputs(args.packet,args.arm)
     bundle = b"[" + b",".join([req["requests.json"],paths["events.json"],data["sites.json"]]) + b"]"
@@ -1170,7 +1591,7 @@ def mask_proofs(args,plan):
     for name in plan["local"]:
         files[name] = (HERE/(name+".lean")).read_text()
     files["MaskRows"] = lean.decode()
-    report = dict(requests=STAGES["requests"]["report"],paths=inner_paths.REPORT,replies=REPLY_REPORT,
+    report = dict(requests=STAGES["requests"]["report"],paths=PATH_REPORT,replies=REPLY_REPORT,
                   helper=projected,transfers=len(records),consumers=30,
                   throws=throws,assertions=asserts,mutations=tests)
     print(projected,flush=True)
@@ -1229,15 +1650,24 @@ def main():
     elif args.stage == "interaction":
         files = {name:(HERE/(name+".lean")).read_text() for name in plan["files"]}
         seal(args,plan["report"],files,{},{"interface":plan["interface"]},plan["imports"],plan["negative"])
-    elif args.stage in ("plain","guarded","builtin"):
-        import inner_replies
-        inner_replies.availability(args,plan)
+    elif args.stage in ("plain","guarded","builtin","availability"):
+        availability(args,plan)
     elif args.stage == "lengths":
         length_proofs(args)
     elif args.stage == "returns":
         decoder_returns(args,plan)
     elif args.stage == "flow":
         decoder_flow(args,plan)
+    elif args.stage == "primitive":
+        modules,data,report = primitive_projection(args)
+        seal(args,plan["report"],modules,data,report,plan["imports"],plan["negative"])
+        print("Verified 12 low scans and 24 IT operands under T16 fetch provenance.")
+    elif args.stage == "paths":
+        path_proofs(args,plan)
+    elif args.stage == "observe":
+        modules,data,report = observation_projection(args)
+        print(report["indices"],"feature indices,",report["other_helpers"],flush=True)
+        seal(args,plan["report"],modules,data,report,plan["imports"],plan["negative"])
     elif args.stage == "requests":
         request_proofs(args,plan)
     elif args.stage == "expand":

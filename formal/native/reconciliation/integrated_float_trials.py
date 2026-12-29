@@ -1,9 +1,8 @@
 """Native reset-to-conversion observations for both integrated Arm objects."""
 import argparse
-from dataclasses import asdict
+from dataclasses import dataclass
 import itertools
 import json
-import math
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -13,7 +12,6 @@ from tempfile import TemporaryDirectory
 
 import integrated_build as build
 import integrated_float as decode
-import integrated_float_reference as reference
 import integrated_policy as policy
 import operand_proofs as proof
 import thumb_reset
@@ -85,6 +83,10 @@ def words(code):
     return struct.pack("<"+"I"*(len(code)+1),len(code),*code)
 
 
+def unpack(raw):
+    return struct.unpack_from(f"<{len(raw)//4-1}I",raw,4)
+
+
 def invoke(exe,raw):
     p = subprocess.run([exe],input=raw,capture_output=True,timeout=15)
     check(not p.returncode and not p.stderr,f"conversion trial exit {p.returncode} {p.stderr[:180]!r}")
@@ -95,17 +97,52 @@ LINKS = ("e48378e8e9502653773b4008e8e95043a24a5c115fdc8c53e72fc706a0010f85",
 ANSWER = struct.Struct("<QB")
 
 
+@dataclass(frozen=True)
+class Table:
+    clauses: bytes
+    forms: list
+
+
+def native(mode,*inputs):
+    return proof.run_checker("reconciliation/float_trials",[mode],inputs)
+
+
 def forms(packet,arm):
-    table = {}
-    for tag,name,mask,_ in decode.clauses(packet,arm):
-        check(mask.endswith("."*10),"fixed destination or source")
-        choices = [("01" if symbol=="." else symbol) for symbol in mask[:-10]]
-        for bits in itertools.product(*choices):
-            word = int("".join(bits),2)<<10
-            check(word not in table,"overlapping float mask")
-            table[word] = reference.classify(word,tag,name.split("_")[1])
-    check(len(table)==129 and sum(f.valid for f in table.values())==83,"selector coverage")
-    return dict(sorted(table.items(),key=lambda kv:(kv[0]>>31,(kv[0]>>22)&3,(kv[0]>>16)&31)))
+    clauses = proof.serialized([[tag,name,mask] for tag,name,mask,_ in decode.clauses(packet,arm)])
+    return Table(clauses,json.loads(native("forms",clauses)))
+
+
+def programs(table):
+    data = native("programs",table.clauses)
+    at = 0
+    while at<len(data):
+        length = data[at]
+        at += 1
+        name = data[at:at+length].decode("ascii")
+        at += length
+        n, = struct.unpack_from("<I",data,at)
+        end = at+4+4*n
+        check(0<n<=512 and end<=len(data),"bad conversion program")
+        yield name,data[at:end]
+        at = end
+
+
+def predictions(table,batch):
+    commands = b"".join(struct.pack("<I",name=="binary16")+raw for name,raw in batch)
+    data = native("predict",table.clauses,commands)
+    at = 0
+    for name,raw in batch:
+        meta,states,answers = struct.unpack_from("<3Q",data,at)
+        at += 24
+        begin = at+meta
+        end = begin+states
+        check(states==STATE.size*(len(raw)//4) and answers%ANSWER.size==0 and
+              end+answers<=len(data),"bad conversion observations")
+        stats = Counter(programs=1,snapshots=len(raw)//4)
+        stats.update(json.loads(data[at:begin]))
+        yield name,raw,stats,data[begin:end],data[end:end+answers]
+        at = end+answers
+    check(at==len(data),"extra conversion observations")
 
 
 def compare(data,actual,code):
@@ -120,36 +157,22 @@ def compare(data,actual,code):
     raise ValueError("unaccounted snapshot bytes")
 
 
-def prediction(code,table,counts,half):
-    machine = reference.Machine(table,counts)
-    states = bytearray(STATE.pack(*machine.state()))
-    answers = bytearray()
-    for w in code:
-        states.extend(STATE.pack(*machine.step(w)))
-        if half and (w&~1023) in table and table[w&~1023].op=="to_int":
-            answers.extend(ANSWER.pack(machine.x[w&31],machine.fpsr))
-    return states,answers
-
-
 def collect(table,binaries=(),scheduler=map):
     # Bound pending trace bytes even when the executor finishes out of order.
-    suites = itertools.chain(reference.programs(table),reference.exhaustive(table))
+    suites = programs(table)
     counters = {"boundary":Counter(),"binary16":Counter()}
     inputs,results = bytearray(),bytearray()
     index = []
     def run(test):
-        name,code = test
-        half = name=="binary16"
-        stats = Counter(programs=1,snapshots=len(code)+1)
-        data,answers = prediction(code,table,stats,half)
-        raw = words(code)
+        name,raw,stats,data,answers = test
         for binary in binaries:
             observed = invoke(binary,raw)
-            compare(data,observed,code)
+            if data!=observed:
+                compare(data,observed,unpack(raw))
             data = observed
         return name,stats,raw,answers,proof.digest(data)
     while batch:=list(itertools.islice(suites,64)):
-        for name,counts,raw,answers,observations in scheduler(run,batch):
+        for name,counts,raw,answers,observations in scheduler(run,predictions(table,batch)):
             counters["binary16" if name=="binary16" else "boundary"].update(counts)
             index.append((name,len(inputs),len(raw),len(results),len(answers),observations))
             inputs.extend(raw)
@@ -190,37 +213,13 @@ FALSE = [
 
 
 def binary16_check(table,data):
-    """Independent cross-check of every exhaustive result and status.
-
-    Python binary64 represents all finite binary16 inputs exactly, including
-    their half-unit offsets. NaNs and infinities have separate saturation rules.
-    """
-    targets = [f for f in table.values() if f.op=="to_int" and f.valid and f.fsize==16]
-    rows = ANSWER.iter_unpack(data)
-    for pattern in range(65536):
-        value, = struct.unpack("<e",pattern.to_bytes(2,"little"))
-        finite = math.isfinite(value)
-        if finite:
-            away = math.floor(value+0.5) if value>=0 else math.ceil(value-0.5)
-            rounded = (round(value),math.ceil(value),math.floor(value),math.trunc(value),away)
-        for f in targets:
-            lo = 0 if f.unsigned else -(1<<(f.isize-1))
-            hi = (1<<f.isize)-1 if f.unsigned else (1<<(f.isize-1))-1
-            if finite:
-                n = rounded[f.mode]
-                flags = 1 if n<lo or n>hi else 16 if n!=value else 0
-                answer = max(lo,min(n,hi))
-            else:
-                flags = 1
-                answer = 0 if math.isnan(value) else lo if value<0 else hi
-            check(next(rows,None)==(answer%(1<<f.isize),flags),"binary16 disagreement")
-    check(next(rows,None) is None,"extra binary16 row")
-    return len(targets)*65536
+    return int(native("binary16",table.clauses,data))
 
 
 def reject_controls(table):
-    code = next(c for label,c in reference.programs(table) if label=="disabled")
-    expected,_ = prediction(code,table,Counter(),False)
+    case = next(test for test in programs(table) if test[0]=="disabled")
+    (_,raw,_,expected,_), = predictions(table,[case])
+    code = unpack(raw)
     slots = [0,2,3,7,10,11,12,46,47,110]
     for slot in slots:
         bad = bytearray(expected)
@@ -244,8 +243,7 @@ def recorded_oracles():
 def receipt(a,c,table,observations):
     counters,index,blobs = observations
     totals = counters["boundary"]+counters["binary16"]
-    forms_json = [asdict(f) for f in table.values()]
-    counts = Counter(form.op for form in table.values() if form.valid)
+    counts = Counter(form["op"] for form in table.forms if form["valid"])
     check(counts=={"js":1,"to_fp":12,"to_int":60,"mov_to_fp":5,"mov_to_int":5},"legal forms")
     check(totals["CPTR_EL3 trap"]==83 and totals["bad encoding"]==92,"trap count")
     report = dict(combined=build.REPORT,policy=policy.REPORT,decoder_body=decode.BODY,
@@ -259,7 +257,7 @@ def receipt(a,c,table,observations):
     module = "IntegratedFloatRounding"
     files = {module:(proof.HERE/(module+".lean")).read_text()}
     imports = "import "+module+"\nopen NiuePay.IntegratedFloatRounding"
-    proof.seal(a,REPORT,files,dict(forms=forms_json,traces=index),report,imports,FALSE,blobs)
+    proof.seal(a,REPORT,files,dict(forms=table.forms,traces=index),report,imports,FALSE,blobs)
 
 
 def main():

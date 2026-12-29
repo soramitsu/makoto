@@ -1,7 +1,7 @@
 # Supplying every consumed operand reply
 
 The [helper proof](inner-builtin.md) identifies 339 sites that still
-need a defined reply for a write. The [reply reader](inner_replies.py)
+need a defined reply for a write. The [native reply reader](site_tables/README.md)
 reconstructs those sites from 249 decoders, 87 programs and 60
 reply-bearing histories. The resulting packet covers every site in
 that set, including the three IT checks and ten register-extension
@@ -103,11 +103,11 @@ Use the [join replay variables](inner-join.md), the `plain`,
 
 ```sh
 ulimit -S -s 65520
-python3.12 -OBS inner_replies.py --packet "$packet" --arm "$arm" \
+python3.12 -OBS operand_proofs.py --run-availability --packet "$packet" --arm "$arm" \
   --root "$root" --operands "$operands" --paths "$paths" \
   --plain "$plain" --guarded "$guarded" --builtin "$builtin" \
   --out "$replies" --lean-bin "$leanbin"
-python3.12 -OBS inner_replies.py --packet "$packet" --arm "$arm" \
+python3.12 -OBS operand_proofs.py --run-availability --packet "$packet" --arm "$arm" \
   --root "$root" --operands "$operands" --paths "$paths" \
   --plain "$plain" --guarded "$guarded" --builtin "$builtin" \
   --archive "$replies"

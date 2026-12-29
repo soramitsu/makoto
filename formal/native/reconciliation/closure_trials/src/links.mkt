@@ -1,0 +1,35 @@
+// Keep the independent Sail and C observers on the same reset boundary.
+use std::bytes::concat;
+use std::bytes::find;
+use std::source_text::replace_span;
+use std::source_text::replace_unique;
+
+fn splice(text: &[u8], start: usize, first: &[u8], stop: &[u8], body: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let a = find(&text,&first,start);
+    let b = find(&text,&stop,a);
+    if a >= b || b >= text.len() { return None; }
+    replace_span(&text,a,b,&body)
+}
+
+pub fn observe(wrapped: &[u8], hook: &[u8]) -> Option<Vec<u8>> {
+    if hook.len() == 0 || wrapped.len() == 0 { return None; }
+    splice(&wrapped,0,b"static void record_byte(",b"\nvoid write_mem(",&hook)
+}
+
+pub fn plugin(source: &[u8], state: &[u8]) -> Option<Vec<u8>> {
+    if state.len() == 0 || source.len() == 0 { return None; }
+    let options = replace_unique(&source,b"  | 'u' -> V_unit",
+        b"  | 'o' -> V_ctor (\"None\",[V_unit])\n  | 'u' -> V_unit")?;
+    let seeds = splice(&options,0,b"    let seed = List.fold_left",b"    Hashtbl.add seeds",b"")?;
+    let memory = concat(&state,b"\nlet access op args =")?;
+    let access = replace_unique(&seeds,b"let access op args =",&memory)?;
+    let image = replace_unique(&access,b"~default:Big_int.zero in",
+        b"~default:(Option.value (Hashtbl.find_opt image (at i)) ~default:Big_int.zero) in")?;
+    let start = find(&image,b"let run_bank",0);
+    let begin = splice(&image,start,b"  Hashtbl.clear memory;",b"  let name = take ()",
+                       b"  let mode,phase,seed = start () in\n")?;
+    let complete = splice(&begin,start,b"  position:=\"outcome\";",b"let execute_bank",
+                          b"  complete mode phase seed result\n\n")?;
+    let loaded = replace_unique(&complete,b"  read_seeds ();",b"  read_seeds (); load_image ();")?;
+    replace_unique(&loaded,b"  execute_bank state;\n  execute state",b"  execute_bank state")
+}

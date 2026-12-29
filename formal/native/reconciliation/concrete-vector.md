@@ -19,7 +19,9 @@ Run from the repository root with a Kamotsu built from this checkout.
 The [trial generator](simd_trials/src/main.mkt) emits the setup instructions,
 exception states, all 111 words of each snapshot and the observer sources.
 The [driver](concrete_vector.py) supplies the authenticated selector
-table, captured registers and independent extension results. The
+table and captured registers to the [extension reader](vector_extra/README.md).
+That reader checks hardware admission and generates the additional
+requests for instructions missing on the reference CPU. The
 [standalone test](simd_trials/test.sh) checks four initial frames,
 96 legal conversion forms, 12 reserved encodings, both trap paths
 and the first and last pages of each binary16 sweep without a Sail build.
@@ -28,6 +30,7 @@ and the first and last pages of each binary16 sweep without a Sail build.
 d=formal/native/reconciliation
 export KAMOTSU="$PWD/target/release/kamotsu"
 sh "$d/simd_trials/test.sh"
+sh "$d/vector_extra/test.sh"
 sh "$d/vector_selectors/test.sh"
 sh "$d/vector_elements/test.sh"
 q=target/services-02
@@ -110,7 +113,7 @@ inside the object.
 on four input frames. It records SIGILL or the resulting X0–X3, V0–V3,
 NZCV, FPCR and FPSR. It exercises 2,275 accepted words directly. For
 the other 66 accepted words the host lacks the needed extensions.
-[Separate arithmetic references](concrete_vector_extra.py) cover the
+[Separate arithmetic references](vector_extra/src/arithmetic.mkt) cover the
 21 I8MM, 19 SM3 and two SM4 cases on all four frames. They cover the
 24 BF16 cases on three frames chosen for exact finite results. The
 remaining 1,079 words fault on the host and must deliver the undefined

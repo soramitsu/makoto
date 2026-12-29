@@ -974,8 +974,17 @@ of repeated unsigned literals in closed formulas. It checks bounds
 before using the repeated value. All complete modes require zero envelopes left at
 decoding. Use the matching version to reproduce an older check.
 
+Version 23 adds quotient observations. Version 24 checks two-part
+decreasing measures with a sparse first comparison and a grounded
+second one. Version 25 adds congruence for unsigned bitwise AND and OR
+in class splits. Version 26 can select a smaller set of hypotheses for
+bounded reads and implications. It chooses premises from the statement
+before reading any matrix weights. An unsupported goal or an unchecked
+receipt still prevents complete replay. See the
+[receipt measurements](../docs/native-proof-tasks.md#focused-receipts-and-payload-proofs-on-2026-12-29).
+
 ```sh
-"$out/makoto-derive" replay-complete-v8 "$ofuda" "$ofuda_id_hex" "$artifact" "$evidence_dir" "$package"
+"$out/makoto-derive" replay-complete-v26 "$ofuda" "$ofuda_id_hex" "$artifact" "$evidence_dir" "$package"
 sh selfhost/sparse-replay-test.sh "$out/makoto-derive" "$out/makoto-seed"
 sh selfhost/control-components-test.sh "$out/makoto-seed"
 sh selfhost/nested-premises-test.sh "$out/makoto-seed"
@@ -1061,6 +1070,28 @@ statement limit, 16 MiB evidence limit and empty definitions restriction
 apply here too. The evidence covers the source obligations. Distribution
 of the trusted pin and qualification of the native toolchain remain
 separate steps.
+
+### Check closed payloads
+
+Use the payload profile for a binary package with supported enum
+projections, word ranges and optional values. Its pin binds the
+source log, compiler input, declaration and statement archive, and
+obligation count. The issuer checks every serialized method selection
+before returning evidence. An independent replay regenerates the
+declarations and goals from the supplied package. The ordinary binary
+profile remains separate.
+
+```sh
+"$out/makoto-derive" source-payload-candidate-v1 "$pkg" > candidate
+# Supply an independently checked payload pin for issuance and replay.
+"$out/makoto-derive" issue-payload-v1 "$pkg" "$pin" > proofs
+"$out/makoto-derive" source-payload-v1 "$pkg" "$pin" proofs
+sh selfhost/source-payload-test.sh "$out/makoto-derive" std
+```
+
+The [payload tests](source-payload-test.sh) include altered programs
+whose witnesses have been rebound to the correct new statement hashes.
+Matching the hashes alone cannot establish these claims.
 
 ### Build and verify a local executable
 
@@ -1449,7 +1480,7 @@ local before evaluating a call with a slice argument.
 
 [Linked models through 63](../docs/native-proof-tasks.md#archive-71-and-linked-model-63-on-2026-12-29)
 accounted for 98,166 source statements. The current verifier pin covers
-107,829 statements, including the additional model rules through version
+108,362 statements, including the additional model rules through version
 99 and the expanded receipt checker.
 The [Pairs test](source-pairs-test.sh) checks 12 nested return claims
 and a selected Torii contract. For the full Torii comparison, run
@@ -1727,7 +1758,7 @@ The executable is published as `target/producer-check/makoto-reissue`
 only after those checks pass. The producer's choice of how to search
 for a witness never authorizes the resulting proof.
 
-The [producer inventory](source-pinned/producer.stream) covers 24,457
+The [producer inventory](source-pinned/producer.stream) covers 24,720
 statements. Frame and mixed implication proofs run after the earlier
 strategies. The [ordered stream comparison](../docs/native-proof-tasks.md#replaying-the-compiler-and-package-manager-in-makoto-on-2026-12-29)
 checks both the recovered obligations and the bytes of earlier successes.

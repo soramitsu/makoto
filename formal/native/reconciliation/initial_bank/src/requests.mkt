@@ -1,0 +1,167 @@
+// Decode only the direct observation of each pair. The other observation
+// belongs to the separately instrumented helper run.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::integer;
+use std::byte_writer::hexadecimal;
+use std::byte_fields::word;
+use std::byte_fields::text_line;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::copy;
+use std::bytes::occurrences;
+use std::decimal::parse_u64;
+use std::little_endian::load64;
+use std::source_text::replace_unique;
+
+struct Cursor { at: usize }
+
+fn one(text: &[u8], cursor: &mut Cursor) -> Option<Vec<u8>> uses alloc {
+    let span = word(&text,cursor.at)?;
+    if span.start > span.end || span.end > text.len() { return None; }
+    let value = copy(&text[span.start..span.end])?;
+    cursor.at = span.next;
+    Some(value)
+}
+
+fn show(out: &mut Writer, text: &[u8], cursor: &mut Cursor, prefix: &[u8]) -> Option<()> uses alloc {
+    let span = word(&text,cursor.at)?;
+    if span.start > span.end || span.end > text.len() { return None; }
+    put(&mut out,&prefix);
+    put(&mut out,&text[span.start..span.end]);
+    cursor.at = span.next;
+    Some(())
+}
+
+fn entry(out: &mut Writer, text: &[u8]) -> Option<()> uses alloc {
+    let mut at = Cursor { at:0 };
+    let _target = one(&text,&mut at)?;
+    let _traced = one(&text,&mut at)?;
+    show(&mut out,&text,&mut at,b" ")?;
+    let count = one(&text,&mut at)?;
+    let n = parse_u64(&count)?;
+    if n > 32 { return None; }
+    put(&mut out,b" ");
+    put(&mut out,&count);
+    for i in 0u64..n { show(&mut out,&text,&mut at,b" ")?; }
+    let marker = one(&text,&mut at)?;
+    if !equal(&marker,b"reg") && !equal(&marker,b".") { return None; }
+    Some(())
+}
+
+fn fields(out: &mut Writer, bank: &[u8], cursor: &mut Cursor, prefix: &[u8],
+          marker: &[u8], count: usize, vector: bool) -> Option<()> uses alloc {
+    let token = one(&bank,&mut cursor)?;
+    if !equal(&token,&marker) { return None; }
+    put(&mut out,&prefix);
+    for i in 0usize..count {
+        if vector { show(&mut out,&bank,&mut cursor,b" b")?; }
+        else { show(&mut out,&bank,&mut cursor,b" ")?; }
+    }
+    Some(())
+}
+
+fn registers(out: &mut Writer, bank: &[u8]) -> Option<()> uses alloc {
+    let mut cursor = Cursor { at:0 };
+    let branch = one(&bank,&mut cursor)?;
+    if equal(&branch,b"0") { put(&mut out,b" reg __BranchTaken f"); }
+    else if equal(&branch,b"1") { put(&mut out,b" reg __BranchTaken t"); }
+    else { return None; }
+    for i in 0usize..33 {
+        if i == 0 { put(&mut out,b" reg _PC"); }
+        else if i == 1 { put(&mut out,b" reg SP_EL0"); }
+        else {
+            put(&mut out,b" reg R");
+            number(&mut out,(i-2) as u64);
+        }
+        let value = one(&bank,&mut cursor)?;
+        put(&mut out,b" b64:");
+        hexadecimal(&mut out,parse_u64(&value)?,0);
+    }
+    fields(&mut out,&bank,&mut cursor,b" reg PSTATE r32",b"r32",64,false)?;
+    fields(&mut out,&bank,&mut cursor,b" reg FPSR r1",b"r1",2,false)?;
+    fields(&mut out,&bank,&mut cursor,b" reg _Z v32",b"32",32,true)?;
+    fields(&mut out,&bank,&mut cursor,b" reg _P v16",b"16",16,true)?;
+    fields(&mut out,&bank,&mut cursor,b" reg _ZA v256",b"256",256,true)?;
+    show(&mut out,&bank,&mut cursor,b" reg _ZT0 b")?;
+    let status = one(&bank,&mut cursor)?;
+    let result_code = one(&bank,&mut cursor)?;
+    if !equal(&status,b"status") || !equal(&result_code,b"0") { return None; }
+    match word(&bank,cursor.at) { Some(_) => { return None; }, None => {}, }
+    put(&mut out,b" .\n");
+    Some(())
+}
+
+fn row(out: &mut Writer, text: &[u8], index: usize, mode: i64) -> Option<()> uses alloc {
+    let end = find(&text,b" end ",0);
+    if end > text.len() || text.len()-end < 5 || occurrences(&text,b" end ") != 1 { return None; }
+    let stop = find(&text,b" bank ",end+5);
+    if end+5 > stop || stop > text.len() || text.len()-stop < 6 ||
+       occurrences(&text[end+5..text.len()],b" bank ") != 1 { return None; }
+    number(&mut out,index as u64);
+    put(&mut out,b" ");
+    integer(&mut out,mode);
+    entry(&mut out,&text[0..end])?;
+    put(&mut out,b" ");
+    put(&mut out,&text[end+5..stop]);
+    registers(&mut out,&text[stop+6..text.len()])
+}
+
+fn control(out: &mut Writer, index: u64, text: &[u8], old_value: &[u8], new_value: &[u8])
+    -> Option<()> uses alloc {
+    let changed = replace_unique(&text,&old_value,&new_value)?;
+    number(&mut out,index);
+    put(&mut out,b" ");
+    put(&mut out,&changed);
+    put(&mut out,b"\n");
+    Some(())
+}
+
+fn controls(out: &mut Writer, first: &[u8]) -> Option<()> uses alloc {
+    control(&mut out,4180,&first,b"R0 b64:1000",b"R0 b64:1001")?;
+    control(&mut out,4181,&first,b"b2048:e101221 ",b"b2048:e101220 ")?;
+    control(&mut out,4182,&first,b" -1 . reg ",b" 1 . reg ")?;
+    control(&mut out,4183,&first,b"i32 i2 i1 ",b"i32 i2 i2 ")?;
+    control(&mut out,4184,&first,b"_PC b64:1000",b"_PC b64:1004")?;
+    control(&mut out,4185,&first,b"reg FPSR r1 bits b64:0",b"reg FPSR r1 bits b64:1")
+}
+
+pub fn project(log: &[u8], commands: &[u8], suite: bool) -> Option<Vec<u8>> {
+    if commands.len()%280 != 0 { return None; }
+    let mut out = writer();
+    let count = commands.len()/280;
+    let mut at = 0usize;
+    let mut selected = 0usize;
+    let mut extra: Vec<u8> = vec_new();
+    for i in 0usize..count {
+        if i%2 == 1 { continue; }
+        let line = text_line(&log,at)?;
+        if line.start > line.end || line.end > log.len() || line.next > log.len() { return None; }
+        let offset = i*%280 +% 8;
+        if offset > commands.len() || commands.len()-offset < 8 { return None; }
+        let mode = load64(&commands,offset) as% i64;
+        let mut buffer = writer();
+        row(&mut buffer,&log[line.start..line.end],i/2,mode)?;
+        let data = finish(buffer)?;
+        if i == 0 && suite {
+            if data.len() < 3 { return None; }
+            let mut tail = writer();
+            controls(&mut tail,&data[2..data.len()-1])?;
+            extra = finish(tail)?;
+        }
+        put(&mut out,&data);
+        at = line.next;
+        if at < log.len() {
+            let skipped = text_line(&log,at)?;
+            at = skipped.next;
+        }
+        selected = selected+%1;
+    }
+    if at != log.len() || selected == 0 && suite { return None; }
+    if selected == 0 { put(&mut out,b"\n"); }
+    put(&mut out,&extra);
+    finish(out)
+}

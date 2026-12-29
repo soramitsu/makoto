@@ -9,7 +9,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 
 import concrete_replay as audit
-from concrete_replay import abi, check, read, trace, initial, policy, digest, serialized
+from concrete_replay import abi, check, read, trace, policy, digest, serialized
 
 PIN = "51ad63a35145c56f4ffa1b0dfc6ae71a5a62d012a94355035d894b5c182b9fb3"
 
@@ -80,7 +80,7 @@ def assemble(a,keys,driver,inputs,seeds,direct,c,verdicts,traffic):
             "sail-memory.txt":traffic,"independent.txt":verdicts,"inventory.json":serialized(log)}
     report = dict(driver=digest(driver),seeds=digest(seeds),model=policy.MODEL,object=policy.OBJECT,
                   abi=abi_stats,targets=len(keys),counts=dict(totals),outcomes=dict(outcomes),
-                  bank=digest(initial.requests(direct,inputs)),plugin=digest(audit.plugin()),
+                  bank=digest(trace.bank_requests(direct,inputs)),plugin=digest(audit.plugin()),
                   memory=audit.ram_validate(c,483),files={k:digest(v) for k,v in data.items()})
     data["report.json"] = serialized(report)
     return data
@@ -100,7 +100,7 @@ def main():
         with TemporaryDirectory() as tmp:
             work = Path(tmp).resolve()
             direct,c = native(work,a,model,runtime,driver,inputs)
-            bank = initial.requests(direct,inputs)
+            bank = trace.bank_requests(direct,inputs)
             empty,v,r = audit.sail_run(a.packet,work,a.switch,a.z3,a.memo,b"",b"",seeds,bank)
             check(not empty,"unexpected helper replay")
     else:
@@ -123,4 +123,3 @@ def main():
 
 if __name__=="__main__":
     main()
-

@@ -2,7 +2,7 @@
 
 The [availability partition](inner-replies.md) records 12 sites
 using the lowest-set-bit primitive and 24 requiring instruction-set
-support. [The reader](inner_primitive.py) matches those 36 sites
+support. [The native reader](primitive_sites/README.md) matches those 36 sites
 to the precise decoder, local ordinal, ordered program, early
 event code and previous proof ticket. The generated result is
 `NiuePay.InnerPrimitive.available`. It supplies the operand
@@ -71,11 +71,11 @@ directory `primitive`.
 
 ```sh
 ulimit -S -s 65520
-python3.12 -OBS inner_primitive.py --packet "$packet" --arm "$arm" \
+python3.12 -OBS operand_proofs.py --run-primitive --packet "$packet" --arm "$arm" \
   --root "$root" --operands "$operands" --paths "$paths" \
   --guarded "$guarded" --builtin "$builtin" --replies "$replies" \
   --out "$primitive" --lean-bin "$leanbin"
-python3.12 -OBS inner_primitive.py --packet "$packet" --arm "$arm" \
+python3.12 -OBS operand_proofs.py --run-primitive --packet "$packet" --arm "$arm" \
   --root "$root" --operands "$operands" --paths "$paths" \
   --guarded "$guarded" --builtin "$builtin" --replies "$replies" \
   --archive "$primitive"

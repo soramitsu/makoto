@@ -1,0 +1,280 @@
+use std::bit_fields::rotate_left32;
+use std::binary_conversion::from_integer;
+use std::little_endian::load32;
+use std::bytes::equal;
+use std::bytes::starts_with;
+
+// Extension families. Operations inside a family are specified below.
+const SM3: u8 = 1;
+const SM4: u8 = 2;
+const I8MM: u8 = 3;
+const BF16: u8 = 4;
+
+fn code(name: &[u8]) -> Option<[u8;2]> {
+    // TT1/TT2 and variants a/b occupy the four consecutive TT slots.
+    if equal(&name,b"sm3ss1") { return Some([SM3,0]); }
+    if equal(&name,b"sm3partw1") { return Some([SM3,1]); }
+    if equal(&name,b"sm3partw2") { return Some([SM3,2]); }
+    if equal(&name,b"sm3tt1a") { return Some([SM3,3]); }
+    if equal(&name,b"sm3tt1b") { return Some([SM3,4]); }
+    if equal(&name,b"sm3tt2a") { return Some([SM3,5]); }
+    if equal(&name,b"sm3tt2b") { return Some([SM3,6]); }
+    if equal(&name,b"sm4e") { return Some([SM4,0]); }
+    if equal(&name,b"sm4ekey") { return Some([SM4,1]); }
+    if equal(&name,b"smmla") { return Some([I8MM,0]); }
+    if equal(&name,b"ummla") { return Some([I8MM,1]); }
+    if equal(&name,b"usmmla") { return Some([I8MM,2]); }
+    if equal(&name,b"usdot") { return Some([I8MM,3]); }
+    if equal(&name,b"sudot") { return Some([I8MM,4]); }
+    if equal(&name,b"bfcvt") { return Some([BF16,0]); }
+    if equal(&name,b"bfcvtn") { return Some([BF16,1]); }
+    if equal(&name,b"bfmmla") { return Some([BF16,2]); }
+    if equal(&name,b"bfdot") { return Some([BF16,3]); }
+    if equal(&name,b"bfmlal") { return Some([BF16,4]); }
+    if name.len() == 0 || starts_with(&name,b"sm3") || starts_with(&name,b"sm4") ||
+       starts_with(&name,b"bf") { return None; }
+    Some([0,0])
+}
+
+pub fn classify(name: &[u8], word: u32, indexed: bool) -> Option<Instruction> {
+    let op = code(&name)?;
+    if op[0] > BF16 { return None; }
+    Some(Instruction { family:op[0],variant:op[1],word:word,indexed:indexed })
+}
+
+fn pack(row: [u32;4]) -> [u64;2] {
+    [(row[0] as u64) | ((row[1] as u64) <<% 32),
+     (row[2] as u64) | ((row[3] as u64) <<% 32)]
+}
+
+fn lanes(frame: &[u8], pos: usize) -> [u32;4] {
+    [load32(&frame,pos),load32(&frame,pos+%4),load32(&frame,pos+%8),load32(&frame,pos+%12)]
+}
+
+fn permute(value: u32) -> u32 {
+    value ^ rotate_left32(value,15) ^ rotate_left32(value,23)
+}
+
+// Evaluate a single instruction over four 32-bit lanes. No instruction
+// in these fixtures changes a register other than V0.
+fn sm3(op: u8, word: u32, d: [u32;4], n: [u32;4], m: [u32;4], a: [u32;4])
+    -> Option<[u32;4]> {
+    if op == 0 {
+        let high = rotate_left32(rotate_left32(n[3],12)+%m[3]+%a[3],7);
+        return Some([0,0,0,high]);
+    }
+    if op == 1 {
+        let mut x = [0u32;4];
+        for i in 0usize..3 { x[i] = permute(d[i]^n[i]^rotate_left32(m[i+1],15)); }
+        x[3] = permute(d[3]^n[3]^rotate_left32(x[0],15));
+        return Some(x);
+    }
+    if op == 2 {
+        let mut t = [0u32;4];
+        for i in 0usize..4 { t[i] = n[i]^rotate_left32(m[i],7); }
+        t[3] = t[3]^permute(rotate_left32(t[0],15));
+        for i in 0usize..4 { t[i] = t[i]^d[i]; }
+        return Some(t);
+    }
+    if op > 6 { return None; }
+    let first = op <= 4;
+    let mut v = d[1]^d[2]^d[3];
+    if op == 4 { v = (d[1]&d[2]) | (d[3]&(d[1]|d[2])); }
+    if op == 6 { v = (d[3]&d[2]) | ((u32::MAX^d[3])&d[1]); }
+    let i = ((word >> 12)&3) as usize;
+    if i >= 4 { return None; }
+    let term = if first { n[3]^rotate_left32(d[3],12) } else { n[3] };
+    let mut z = v +% d[0] +% term +% m[i];
+    if !first { z = z^rotate_left32(z,9)^rotate_left32(z,17); }
+    let middle = if first { rotate_left32(d[2],9) } else { rotate_left32(d[2],19) };
+    Some([d[1],middle,d[3],z])
+}
+
+fn substitute(x: u32) -> Option<u32> {
+    let table = [
+        0xd6u8,0x90,0xe9,0xfe,0xcc,0xe1,0x3d,0xb7,0x16,0xb6,0x14,0xc2,0x28,0xfb,0x2c,0x05,
+        0x2b,0x67,0x9a,0x76,0x2a,0xbe,0x04,0xc3,0xaa,0x44,0x13,0x26,0x49,0x86,0x06,0x99,
+        0x9c,0x42,0x50,0xf4,0x91,0xef,0x98,0x7a,0x33,0x54,0x0b,0x43,0xed,0xcf,0xac,0x62,
+        0xe4,0xb3,0x1c,0xa9,0xc9,0x08,0xe8,0x95,0x80,0xdf,0x94,0xfa,0x75,0x8f,0x3f,0xa6,
+        0x47,0x07,0xa7,0xfc,0xf3,0x73,0x17,0xba,0x83,0x59,0x3c,0x19,0xe6,0x85,0x4f,0xa8,
+        0x68,0x6b,0x81,0xb2,0x71,0x64,0xda,0x8b,0xf8,0xeb,0x0f,0x4b,0x70,0x56,0x9d,0x35,
+        0x1e,0x24,0x0e,0x5e,0x63,0x58,0xd1,0xa2,0x25,0x22,0x7c,0x3b,0x01,0x21,0x78,0x87,
+        0xd4,0x00,0x46,0x57,0x9f,0xd3,0x27,0x52,0x4c,0x36,0x02,0xe7,0xa0,0xc4,0xc8,0x9e,
+        0xea,0xbf,0x8a,0xd2,0x40,0xc7,0x38,0xb5,0xa3,0xf7,0xf2,0xce,0xf9,0x61,0x15,0xa1,
+        0xe0,0xae,0x5d,0xa4,0x9b,0x34,0x1a,0x55,0xad,0x93,0x32,0x30,0xf5,0x8c,0xb1,0xe3,
+        0x1d,0xf6,0xe2,0x2e,0x82,0x66,0xca,0x60,0xc0,0x29,0x23,0xab,0x0d,0x53,0x4e,0x6f,
+        0xd5,0xdb,0x37,0x45,0xde,0xfd,0x8e,0x2f,0x03,0xff,0x6a,0x72,0x6d,0x6c,0x5b,0x51,
+        0x8d,0x1b,0xaf,0x92,0xbb,0xdd,0xbc,0x7f,0x11,0xd9,0x5c,0x41,0x1f,0x10,0x5a,0xd8,
+        0x0a,0xc1,0x31,0x88,0xa5,0xcd,0x7b,0xbd,0x2d,0x74,0xd0,0x12,0xb8,0xe5,0xb4,0xb0,
+        0x89,0x69,0x97,0x4a,0x0c,0x96,0x77,0x7e,0x65,0xb9,0xf1,0x09,0xc5,0x6e,0xc6,0x84,
+        0x18,0xf0,0x7d,0xec,0x3a,0xdc,0x4d,0x20,0x79,0xee,0x5f,0x3e,0xd7,0xcb,0x39,0x48];
+    let mut out = 0u32;
+    for i in 0u32..4 {
+        let shift = 8*i;
+        let index = ((x >> shift)&255) as usize;
+        if index >= 256 { return None; }
+        out = out | ((table[index] as u32) <<% shift);
+    }
+    Some(out)
+}
+
+fn sm4(key: bool, state: [u32;4], words: [u32;4]) -> Option<[u32;4]> {
+    let mut s = state;
+    for i in 0usize..4 {
+        let t = substitute(s[1]^s[2]^s[3]^words[i])?;
+        let mut a = s[0]^t;
+        if key { a = a^rotate_left32(t,13)^rotate_left32(t,23); }
+        else { a = a^rotate_left32(t,2)^rotate_left32(t,10)^rotate_left32(t,18)^rotate_left32(t,24); }
+        s = [s[1],s[2],s[3],a];
+    }
+    Some(s)
+}
+
+// All dot products accumulate modulo 2^32. Sign extension therefore only
+// needs the low 32 bits of each two's complement byte.
+fn octet(x: u8, unsigned: bool) -> u32 {
+    if unsigned || x < 128 { return x as u32; }
+    (x as u32) | 0xffffff00
+}
+
+fn group(word: u32) -> usize {
+    ((((word >> 11)&1) <<% 1) | ((word >> 21)&1)) as usize
+}
+
+fn dot_product(op: &Instruction, d: [u32;4], frame: &[u8]) -> Option<[u32;4]> {
+    if op.variant > 4 || frame.len() != 120 { return None; }
+    let un = op.variant != 0 && op.variant != 4;
+    let um = op.variant == 1 || op.variant == 4;
+    let rows = op.variant < 3;
+    let width = if rows { 8usize } else { 4usize };
+    let mut out = [0u32;4];
+    for i in 0usize..4 {
+        if !rows && i >= 2 && (op.word & 0x40000000) == 0 { break; }
+        let left = if rows { i/2 } else { i };
+        let right = if rows { i%2 } else if op.indexed { group(op.word) } else { i };
+        let mut value = d[i];
+        for j in 0usize..width {
+            let n = 48usize+%left*%width+%j;
+            let m = 64usize+%right*%width+%j;
+            if n >= 64 || m >= 80 || n >= frame.len() || m >= frame.len() { return None; }
+            value = value+%octet(frame[n],un)*%octet(frame[m],um);
+        }
+        out[i] = value;
+    }
+    Some(out)
+}
+
+pub fn evaluate(op: &Instruction, frame: &[u8]) -> Option<[u64;2]> {
+    if frame.len() != 120 || op.family == 0 || op.family >= BF16 { return None; }
+    let d = lanes(&frame,32);
+    let n = lanes(&frame,48);
+    let m = lanes(&frame,64);
+    if op.family == SM3 {
+        let answer = sm3(op.variant,op.word,d,n,m,lanes(&frame,80))?;
+        return Some(pack(answer));
+    }
+    if op.family == SM4 {
+        if op.variant == 0 { return Some(pack(sm4(false,d,n)?)); }
+        if op.variant == 1 { return Some(pack(sm4(true,n,m)?)); }
+    }
+    if op.family == I8MM { return Some(pack(dot_product(&op,d,&frame)?)); }
+    None
+}
+// These signed integers are chosen so that all BF16 inputs and all
+// binary32 intermediates are exact. Exercise positive, negative and zero.
+struct Values {
+    d: [i32;4],
+    n: [i32;8],
+    m: [i32;8],
+}
+
+fn sample(k: u32) -> Option<Values>
+    ensures match result { Some(_) => k <= 2, None => true, }
+{
+    if k > 2 { return None; }
+    let mut v = Values { d:[1,7,8,-11], n:[-1,2,3,-4,5,6,-7,8], m:[11,-13,17,19,23,-29,31,37] };
+    let sign = if k == 2 { -1i32 } else { k as i32 };
+    for i in 0usize..4 { v.d[i] = v.d[i]*%sign; }
+    for i in 0usize..8 {
+        v.n[i] = v.n[i]*%sign;
+        v.m[i] = v.m[i]*%sign;
+    }
+    Some(v)
+}
+
+fn single(value: i32) -> Option<u32> {
+    if value <= -16777216 || value >= 16777216 { return None; }
+    let bits = (value as% u32) as u64;
+    let x = from_integer(bits,32,false,32,0)?;
+    if x.invalid || x.overflow || x.inexact || x.bits > 0xffffffff { return None; }
+    Some(x.bits as u32)
+}
+
+fn floats(values: &[i32]) -> Option<[u64;2]> {
+    if values.len() < 4 { return None; }
+    let mut result_bits = [0u32;4];
+    for i in 0usize..4 {
+        if i >= values.len() { return None; }
+        result_bits[i] = single(values[i])?;
+    }
+    Some(pack(result_bits))
+}
+
+fn bfloat(values: &[i32], lanes: usize) -> Option<[u64;2]> {
+    if lanes > 8 || lanes > values.len() { return None; }
+    let mut result_bits = [0u64;2];
+    for i in 0usize..lanes {
+        if i >= 8 || i >= values.len() || values[i] <= -256 || values[i] >= 256 { return None; }
+        let value = single(values[i])?;
+        if (value & 65535) != 0 { return None; }
+        let shift = 16u32 *% ((i%4) as u32);
+        result_bits[i/4] = result_bits[i/4] | (((value >> 16) as u64) <<% shift);
+    }
+    Some(result_bits)
+}
+
+pub fn frame(k: u32, converting: bool) -> Option<[u64;15]> {
+    let v = sample(k)?;
+    let d = floats(&v.d)?;
+    let n = if converting { floats(&v.n)? } else { bfloat(&v.n,8)? };
+    let m = bfloat(&v.m,8)?;
+    Some([0,0,0,0,d[0],d[1],n[0],n[1],m[0],m[1],0,0,9,0,0])
+}
+
+pub fn bf(op: &Instruction, k: u32) -> Option<[u64;2]> {
+    if op.family != BF16 || op.variant > 4 { return None; }
+    let v = sample(k)?;
+    let q = ((op.word >> 30)&1) as usize;
+    if op.variant == 0 { return bfloat(&v.n,1); }
+    if op.variant == 1 {
+        let half = bfloat(&v.n,4)?;
+        if q == 0 { return Some(half); }
+        let low = floats(&v.d)?;
+        return Some([low[0],half[0]]);
+    }
+    let mut out = [0i32;4];
+    let index = group(op.word);
+    for i in 0usize..4 {
+        if op.variant == 4 {
+            let n = 2*i+%q;
+            let m = if op.indexed { 2usize*%index+%(((op.word >> 20)&1) as usize) } else { n };
+            if n >= 8 || m >= 8 { return None; }
+            out[i] = v.d[i]+%v.n[n]*%v.m[m];
+            continue;
+        }
+        let matrix = op.variant == 2;
+        if !matrix && q == 0 && i >= 2 { break; }
+        let width = if matrix { 4usize } else { 2usize };
+        let left = if matrix { i/2 } else { i };
+        let right = if matrix { i%2 } else if op.indexed { index } else { i };
+        let mut acc = v.d[i];
+        for j in 0usize..width {
+            let n = left*%width+%j;
+            let m = right*%width+%j;
+            if n >= 8 || m >= 8 { return None; }
+            acc = acc+%v.n[n]*%v.m[m];
+        }
+        out[i] = acc;
+    }
+    floats(&out)
+}

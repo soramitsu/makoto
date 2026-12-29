@@ -8,7 +8,7 @@ and the two assurance profiles are unchanged.
 
 ## Direct calls and pairs
 
-[The generator](closure_state.py) joins the two earlier target sets
+[The Makoto generator](closure_trials/README.md) joins the two earlier target sets
 by symbol. It reconstructs the direct arguments and compares them
 with the typechecked inputs. The first 5,146 calls each start in a
 fresh child. Another 341 children run two calls. A first call is
@@ -19,7 +19,8 @@ The new execution initializes the 2,406 distinct addresses with byte
 start at zero. A store followed by a load executes without resetting
 registers or memory.
 
-[The C harness](closure_run.c) uses the assigned initial registers
+The [register reader](initial_bank/README.md) fills the
+[C harness](closure_run.c) using the assigned initial registers
 from the first comparison. It invokes actual exported symbols in the
 policy object. A second link observes the ordered byte RAM transactions.
 The complete register dumps agreed byte for byte across links. The
@@ -126,11 +127,15 @@ sequences still require proofs.
 
 For a frozen packet, use the reader in its restored tree. For the
 [current checker](packets/README.md) use matching local sources.
+Set `KAMOTSU` to an absolute path built from this checkout.
+The two shell fixtures run without the archived packet.
 
 ```sh
 q=target/services-02
 p="$q/qualification-closure-20261222"
 d=formal/native/reconciliation
+sh "$d/initial_bank/test.sh"
+sh "$d/closure_trials/test.sh"
 python3.12 -OBS "$d/semantics_packet.py" --stage closure "$p" --jobs 3
 ```
 

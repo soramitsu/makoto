@@ -1,0 +1,41 @@
+import InnerReplyCells
+namespace NiuePay.InnerReplies
+open OperandMachine OperandSites InnerPaths
+set_option autoImplicit false
+set_option maxRecDepth 65536
+set_option maxHeartbeats 32000000
+noncomputable section
+structure Ticket where
+  decoder : String
+  localIndex : Nat
+  globalIndex : Nat
+  gated : Bool
+  mode : Mode
+  code : Code
+  path : entry code.early mode
+
+@ROWS@
+def profile (b : List Ticket) : Profile := b.map (fun x => (x.gated,x.mode))
+theorem count : table.flatten.length = 339 := by rfl
+theorem certified : validRows OperandCorpus.programs (table.map profile) = true := by decide +kernel
+def site (i : Fin 4817) (t : Ticket) : Site := ⟨t.gated,i⟩
+
+theorem enough (i : Fin 4817) (b : List Ticket) (x : Ticket) (r : Registers)
+    (found : table[i.val]? = some b) (member : x ∈ b) (ok : requirements r x.mode) :
+    atCall (site i x) r :=
+  available _ certified _ (profile b) _ _ (by simp [site,found])
+    (List.mem_map.mpr ⟨x,member,rfl⟩) ok
+
+theorem from_path {σ : Type} (i : Fin 4817) (b : List Ticket) (x : Ticket)
+    (found : table[i.val]? = some b) (member : x ∈ b) (r : Registers)
+    (m : Machine σ) (s t : Store σ) (word : m.lengths.word = r.word.toNat)
+    (ok : source m x.code.early s = .ok t) (more : condition r x.mode) :
+    atCall (site i x) r :=
+  enough i b x r found member (InnerReplies.reached m s t _ r word _ x.path ok more)
+
+#print axioms count
+#print axioms certified
+#print axioms enough
+#print axioms from_path
+end
+end NiuePay.InnerReplies

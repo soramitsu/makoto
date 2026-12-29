@@ -1,0 +1,785 @@
+// Assemble the proof inputs from the image reader and the independent
+// frame interpreters. All file names are fixed under a private job directory.
+use std::bytes::copy;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::byte_writer::decimal_words_le;
+use std::decimal::digits;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json::is_value;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_members::object;
+use std::json_members::overlay;
+use std::json_members::select_fields;
+use std::json_text::compact;
+use std::json_order::sorted_ascii;
+use std::json_value::encoded;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::string;
+
+fn read(path: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    match std::file_snapshot::read(&path,67108864) { Ok(raw) => Some(raw), Err(_) => None, }
+}
+
+fn json(path: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let data = read(&path)?;
+    compact(&data)
+}
+
+fn at(d: &[u8], row: usize, index: usize) -> Option<u64> {
+    unsigned(&d,item(&d,row,index))
+}
+
+fn num(d: &[u8], row: usize, key: &[u8]) -> Option<u64> {
+    unsigned(&d,field(&d,row,&key))
+}
+
+fn text(d: &[u8], row: usize, key: &[u8]) -> Option<Vec<u8>> uses alloc {
+    string(&d,field(&d,row,&key))
+}
+
+fn attr(fields: &mut Vec<u8>, key: &[u8], n: u64) -> Option<()> uses alloc {
+    let value = digits(n)?;
+    add(&mut fields,&key,&value,false)
+}
+
+fn digest(path: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    match std::file_snapshot::digest(&path,0x1fffffffffffffffu64) {
+        Ok(d) => copy(&d.hash),
+        Err(_) => None,
+    }
+}
+
+fn pin(d: &[u8], row: usize, key: &[u8], path: &[u8]) -> Option<()> uses alloc,fs {
+    let expected = text(&d,row,&key)?;
+    let actual = digest(&path)?;
+    if !equal(&expected,&actual) { return None; }
+    Some(())
+}
+
+fn report(path: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let d = json(&path)?;
+    pin(&d,0,b"image_sha256",b"image")?;
+    Some(d)
+}
+
+fn publish(record: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let sorted = sorted_ascii(&record)?;
+    let pretty = std::json_text::indented(&sorted,2)?;
+    concat(&pretty,b"\n")
+}
+
+fn packet(head: &[u8], body: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let line = concat(&head,b"\n")?;
+    concat(&line,&body)
+}
+
+struct Entry {
+    fid: usize,
+    pc: u64,
+    a: usize,
+    b: usize,
+    name: Vec<u8>,
+    frame: bool,
+    fixture: bool,
+}
+
+fn entries(view: &[u8], size: usize) -> Option<Vec<Entry>> uses alloc,fs {
+    let ranges = array_offsets(&view,field(&view,0,b"entries"))?;
+    let program = json(b"core")?;
+    let fns = array_offsets(&program,field(&program,0,b"fns"))?;
+    let mut rows: Vec<Entry> = vec_new();
+    for i in 0usize..ranges.len() {
+        if i >= ranges.len() { return None; }
+        let r = ranges[i];
+        let fid = at(&view,r,0)? as usize;
+        let pc = at(&view,r,1)?;
+        let file = at(&view,r,2)? as usize;
+        let len = at(&view,r,3)? as usize;
+        if pc == 0 || pc%4 != 0 || fid >= fns.len() || file > size || len == 0 || len%4 != 0 || len > size-file { return None; }
+        let fun = fns[fid];
+        let id = field(&program,fun,b"name");
+        let owner = text(&program,id,b"module")?;
+        let local = text(&program,id,b"name")?;
+        let prefix = concat(&owner,b"::")?;
+        let name = concat(&prefix,&local)?;
+        let frame = equal(&owner,b"frame");
+        let fixture = frame && is_value(&program,field(&program,fun,b"test"),b"true");
+        for j in 0usize..rows.len() {
+            if j >= rows.len() || rows[j].pc == pc || rows[j].fid == fid { return None; }
+        }
+        let room = vec_try_reserve(&mut rows,1);
+        if !room { return None; }
+        vec_push(&mut rows,Entry { fid:fid,pc:pc,a:file,b:file+len,name:name,frame:frame,fixture:fixture });
+    }
+    Some(rows)
+}
+
+fn lookup(rows: &[Entry], name: &[u8]) -> Option<usize> {
+    let mut found = rows.len();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if !equal(&rows[i].name,&name) { continue; }
+        if found != rows.len() { return None; }
+        found = i;
+    }
+    if found >= rows.len() { return None; }
+    Some(found)
+}
+
+fn selected(rows: &[Entry], short: &[u8]) -> Option<usize> uses alloc {
+    let name = concat(b"frame::",&short)?;
+    lookup(&rows,&name)
+}
+
+fn symbol(view: &[u8], row: &Entry, specific: bool) -> Option<()> uses alloc {
+    if row.a >= row.b { return None; }
+    let symbols = array_offsets(&view,field(&view,0,b"symbols"))?;
+    let id = digits(row.fid as u64)?;
+    let abi = concat(b"_mk_fn",&id)?;
+    let mut found = false;
+    for i in 0usize..symbols.len() {
+        if i >= symbols.len() { return None; }
+        let r = symbols[i];
+        if at(&view,r,1)? != row.a as u64 || at(&view,r,2)? != (row.b-row.a) as u64 { continue; }
+        if specific {
+            let name = string(&view,item(&view,r,0))?;
+            if !equal(&name,&abi) { continue; }
+        }
+        if found { return None; }
+        found = true;
+    }
+    if !found { return None; }
+    Some(())
+}
+
+fn body(image: &[u8], entry: &Entry) -> Option<Vec<u8>> uses alloc {
+    if entry.a >= entry.b || entry.b > image.len() { return None; }
+    copy(&image[entry.a..entry.b])
+}
+
+fn common() -> Option<Vec<u8>> uses alloc,fs {
+    let image = digest(b"image")?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"image_sha256",&image,true)?;
+    Some(fields)
+}
+
+fn helper() -> Option<u64> uses alloc,fs {
+    let code = json(b"helper")?;
+    at(&code,item(&code,0,0),0)
+}
+
+fn labels(d: &[u8], target: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&d,field(&d,0,b"imports"))?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    let mut comma = false;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let r = rows[i];
+        let label = string(&d,item(&d,r,1))?;
+        if equal(&target,b"stops") && !equal(&label,b"___stack_chk_fail") && !equal(&label,b"_exit") { continue; }
+        if comma { put(&mut out,b","); }
+        comma = true;
+        number(&mut out,at(&d,r,0)?);
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+// Sort by actual address. Each closed test is still processed in the
+// original ABI order, which also fixes the order of the concatenated code.
+fn addresses(rows: &[Entry], frame_only: bool, include_names: bool) -> Option<Vec<u8>> uses alloc,fs {
+    let crc = if frame_only && !include_names { helper()? } else { 0u64 };
+    let mut out = writer();
+    put(&mut out,b"[");
+    let mut prior = 0u64;
+    let mut pending = crc != 0;
+    for step in 0usize..rows.len() {
+        let mut pos = rows.len();
+        let mut pc = u64::MAX;
+        for i in 0usize..rows.len() {
+            if i >= rows.len() { return None; }
+            if frame_only && !rows[i].frame { continue; }
+            if rows[i].pc > prior && rows[i].pc < pc { pc = rows[i].pc; pos = i; }
+        }
+        if pos >= rows.len() { break; }
+        if step != 0 { put(&mut out,b","); }
+        if pending && crc <= pc {
+            if crc == pc { return None; }
+            number(&mut out,crc);
+            put(&mut out,b",");
+            pending = false;
+        }
+        if include_names {
+            let key = copy(&rows[pos].name)?;
+            let start = if frame_only { 7usize } else { 0usize };
+            if key.len() <= start { return None; }
+            let label = std::json_string::encode(&key[start..key.len()])?;
+            put(&mut out,b"[");
+            number(&mut out,pc);
+            put(&mut out,b",");
+            put(&mut out,&label);
+            put(&mut out,b"]");
+        } else { number(&mut out,pc); }
+        prior = pc;
+    }
+    if prior == 0 { return None; }
+    if pending { put(&mut out,b","); number(&mut out,crc); }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn trace(d: &[u8], row: &Entry) -> Option<usize> uses alloc {
+    let tests = array_offsets(&d,0)?;
+    let mut found = d.len();
+    for i in 0usize..tests.len() {
+        if i >= tests.len() { return None; }
+        let r = tests[i];
+        if num(&d,r,b"fid")? != row.fid as u64 { continue; }
+        if found != d.len() || num(&d,r,b"start")? != row.pc { return None; }
+        found = r;
+    }
+    if found >= d.len() { return None; }
+    Some(found)
+}
+
+fn closed(row: &Entry, core: &[u8], names: &[usize]) -> Option<()> {
+    if !row.fixture || row.fid >= names.len() { return None; }
+    let fn_ = names[row.fid];
+    if !is_value(&core,field(&core,fn_,b"ret"),b"\"Unit\"") ||
+       count(&core,field(&core,fn_,b"params"))? != 0 ||
+       count(&core,field(&core,fn_,b"requires"))? != 0 ||
+       count(&core,field(&core,fn_,b"effects"))? != 0 { return None; }
+    Some(())
+}
+
+fn domains(image: &[u8], view: &[u8], rows: &[Entry]) -> Option<Vec<u8>> uses alloc,fs {
+    let traces = json(b"traces")?;
+    let core = json(b"core")?;
+    let names = array_offsets(&core,field(&core,0,b"fns"))?;
+    let ids = addresses(&rows,false,true)?;
+    let mut jobs = writer();
+    let mut code = writer();
+    let mut n = 0usize;
+    put(&mut jobs,b"{\"entries\":");
+    put(&mut jobs,&ids);
+    put(&mut jobs,b",\"fixtures\":[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if !rows[i].fixture { continue; }
+        closed(&rows[i],&core,&names)?;
+        symbol(&view,&rows[i],true)?;
+        let observed = trace(&traces,&rows[i])?;
+        let fields = select_fields(&traces,observed,b"[\"fid\",\"start\",\"unit\",\"observed\",\"seen\"]")?;
+        let raw = body(&image,&rows[i])?;
+        let mut additions: Vec<u8> = vec_new();
+        attr(&mut additions,b"size",raw.len() as u64)?;
+        let size = object(&additions)?;
+        let row = overlay(&fields,&size)?;
+        if n > 0 { put(&mut jobs,b","); }
+        put(&mut jobs,&row);
+        put(&mut code,&raw);
+        if n >= 7 { return None; }
+        n += 1;
+    }
+    if n == 0 || n != count(&traces,0)? { return None; }
+    put(&mut jobs,b"]}");
+    let head = finish(jobs)?;
+    let bytes = finish(code)?;
+    packet(&head,&bytes)
+}
+
+fn domain_result(rendered: &[u8], replay: bool) -> Option<Vec<u8>> uses alloc,fs {
+    let mut fields = common()?;
+    let core = digest(b"core")?;
+    add(&mut fields,b"core_sha256",&core,true)?;
+    add_value(&mut fields,b"sites",&rendered,item(&rendered,0,1))?;
+    add(&mut fields,b"assumptions",b"[\"valid private Darwin stack; incoming SP is aligned\",\"stable process canary\",\"certified frame and CRC64 callees\"]",false)?;
+    let receipt = object(&fields)?;
+    if replay {
+        let previous = read(b"previous")?;
+        let pinned = sorted_ascii(&previous)?;
+        if !equal(&receipt,&pinned) { return None; }
+    }
+    publish(&receipt)
+}
+
+fn bounded(rows: &[Entry]) -> Option<bool> {
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if equal(&rows[i].name,b"frame::inspect_header_bounded") { return Some(true); }
+    }
+    Some(false)
+}
+
+fn caller(i: usize, limit: bool) -> Option<Vec<u8>> uses alloc {
+    if i == 0 { return copy(b"write_header"); }
+    if i == 1 {
+        if limit { return copy(b"inspect_header_bounded"); }
+        return copy(b"inspect_header");
+    }
+    if i == 2 { return copy(b"seal_frame"); }
+    if i == 3 { return copy(b"open_frame"); }
+    if i == 4 { return copy(b"write_frame"); }
+    None
+}
+
+fn handoff(image: &[u8], view: &[u8], rows: &[Entry]) -> Option<Vec<u8>> uses alloc,fs {
+    let limit = bounded(&rows)?;
+    let mut out = writer();
+    let mut raw = writer();
+    let mut wrapper = 0usize;
+    if limit {
+        let i = selected(&rows,b"inspect_header")?;
+        if i >= rows.len() { return None; }
+        symbol(&view,&rows[i],false)?;
+        let code = body(&image,&rows[i])?;
+        wrapper = code.len();
+        put(&mut raw,&code);
+    }
+    let names = addresses(&rows,true,true)?;
+    put(&mut out,b"{\"entries\":");
+    put(&mut out,&names);
+    put(&mut out,b",\"imports\":");
+    put_json(&mut out,&view,field(&view,0,b"imports"))?;
+    put(&mut out,b",\"wrapper\":");
+    number(&mut out,wrapper as u64);
+    put(&mut out,b",\"bodies\":[");
+    let mut claims = copy(b"[]")?;
+    for i in 0usize..5usize {
+        let name = caller(i,limit)?;
+        let index = selected(&rows,&name)?;
+        if index >= rows.len() { return None; }
+        symbol(&view,&rows[index],false)?;
+        let code = body(&image,&rows[index])?;
+        let file = concat(&name,b".dom")?;
+        let d = json(&file)?;
+        let b = field(&d,0,b"body");
+        if num(&d,b,b"start")? != rows[index].pc || num(&d,b,b"size")? != code.len() as u64 { return None; }
+        let role = text(&d,b,b"name")?;
+        if !equal(&role,&name) { return None; }
+        if i > 0 { put(&mut out,b","); }
+        put_json(&mut out,&d,b)?;
+        put(&mut raw,&code);
+        let group = encoded(&d,field(&d,0,b"claims"))?;
+        let joined = std::json_array::concat(&claims,&group)?;
+        claims = joined;
+    }
+    put(&mut out,b"],\"claims\":");
+    put(&mut out,&claims);
+    put(&mut out,b"}");
+    let header = finish(out)?;
+    let code = finish(raw)?;
+    packet(&header,&code)
+}
+
+fn handoff_result(rendered: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let published = json(b"rows")?;
+    let forwards = num(&published,0,b"wrapper")? > 0;
+    if forwards == is_value(&rendered,item(&rendered,0,0),b"null") ||
+       count(&rendered,item(&rendered,0,1))? != 6 { return None; }
+    let header = json(b"write_header.dom")?;
+    let mut fields = common()?;
+    add_value(&mut fields,b"mutation_controls",&header,field(&header,0,b"mutations"))?;
+    add(&mut fields,b"domain",b"valid disjoint caller loans and private Darwin stack",true)?;
+    add_value(&mut fields,b"sites",&rendered,item(&rendered,0,2))?;
+    add_value(&mut fields,b"memory_imports",&rendered,item(&rendered,0,3))?;
+    let receipt = object(&fields)?;
+    publish(&receipt)
+}
+
+fn guard(label: &[u8], d: &[u8]) -> Option<()> uses alloc,fs {
+    let slot = field(&d,field(&d,0,b"guard_proofs"),&label);
+    if count(&d,slot)? != 3 { return None; }
+    let dir = concat(b"header/",&label)?;
+    let prefix = concat(&dir,b"/")?;
+    let stem = concat(b"HeaderGuards",&label)?;
+    let file = concat(&stem,b".lean")?;
+    let model = concat(&prefix,&file)?;
+    let cnf = concat(&prefix,b"problem.cnf")?;
+    let lrat = concat(&prefix,b"refutation.lrat")?;
+    pin(&d,slot,&file,&model)?;
+    pin(&d,slot,b"problem.cnf",&cnf)?;
+    pin(&d,slot,b"refutation.lrat",&lrat)
+}
+
+fn checksum(target: u64) -> Option<()> uses alloc,fs {
+    let d = report(b"crc/progress.json")?;
+    let name = text(&d,0,b"helper")?;
+    if !equal(&name,b"_mk_crc64_xz_copy") || num(&d,0,b"address")? != target { return None; }
+    pin(&d,0,b"obligation_sha256",b"crc/Crc64Progress.lean")
+}
+
+fn callee(d: &[u8], label: &[u8]) -> Option<u64> uses alloc {
+    let rows = array_offsets(&d,field(&d,0,b"targets"))?;
+    let mut pc = 0u64;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let r = rows[i];
+        let role = string(&d,item(&d,r,1))?;
+        if !equal(&role,&label) { continue; }
+        if pc != 0 { return None; }
+        pc = at(&d,r,0)?;
+    }
+    if pc == 0 { return None; }
+    Some(pc)
+}
+
+fn writer_input(image: &[u8], view: &[u8], rows: &[Entry], name: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let d = json(&name)?;
+    let pos = selected(&rows,&name)?;
+    if pos >= rows.len() || num(&d,0,b"start")? != rows[pos].pc { return None; }
+    let role = text(&d,0,b"name")?;
+    if !equal(&role,&name) { return None; }
+    symbol(&view,&rows[pos],false)?;
+    let header = report(b"header/header-progress.json")?;
+    let checked = field(&header,field(&header,0,b"entries"),b"frame::write_header");
+    if callee(&d,b"write_header")? != num(&header,checked,b"pc")? { return None; }
+    checksum(callee(&d,b"crc")?)?;
+    pin(&header,0,b"proof_sha256",b"header/HeaderProgress.lean")?;
+    guard(b"Plain",&header)?;
+    guard(b"Padded",&header)?;
+    let bytes = body(&image,&rows[pos])?;
+    packet(&d,&bytes)
+}
+
+fn writer_result(d: &[u8], write: bool) -> Option<Vec<u8>> uses alloc,fs {
+    let input = json(b"rows")?;
+    let mut fields = common()?;
+    let partition = if write { digest(b"out/arguments/WritePaths.lean")? } else { digest(b"out/arguments/SealPaths.lean")? };
+    let checked = if write { digest(b"out/WriteFrame.lean")? } else { digest(b"out/SealFrame.lean")? };
+    if write {
+        add(&mut fields,b"entry",b"frame::write_frame",true)?;
+        add(&mut fields,b"theorem",b"WriteFrame.nativeReturns",true)?;
+    } else {
+        add(&mut fields,b"entry",b"frame::seal_frame",true)?;
+        add(&mut fields,b"theorem",b"SealFrame.nativeReturns",true)?;
+    }
+    attr(&mut fields,b"pc",num(&input,0,b"start")?)?;
+    add(&mut fields,b"proof_sha256",&checked,true)?;
+    add(&mut fields,b"partition_sha256",&partition,true)?;
+    add_value(&mut fields,b"paths",&d,item(&d,0,2))?;
+    add(&mut fields,b"domain",b"valid disjoint Darwin loans, legal Layout, private stack, returning libc and AArch64 PMULL",true)?;
+    let receipt = object(&fields)?;
+    publish(&receipt)
+}
+
+// The scan proof uses edges decoded by the independent finite-cost
+// observer. Include every function start, including non-Core helpers.
+fn scan(image: &[u8], view: &[u8], rows: &[Entry]) -> Option<Vec<u8>> uses alloc {
+    let pos = selected(&rows,b"open_frame")?;
+    if pos >= rows.len() { return None; }
+    let code = body(&image,&rows[pos])?;
+    let stops = labels(&view,b"stops")?;
+    let imports = labels(&view,b"imports")?;
+    let spans = array_offsets(&view,field(&view,0,b"functions"))?;
+    let mut env = writer();
+    put(&mut env,b"{\"imports\":");
+    put(&mut env,&imports);
+    put(&mut env,b",\"stops\":");
+    put(&mut env,&stops);
+    put(&mut env,b",\"probes\":");
+    put_json(&mut env,&view,field(&view,0,b"probes"))?;
+    put(&mut env,b",\"start\":");
+    number(&mut env,rows[pos].pc);
+    put(&mut env,b",\"starts\":[");
+    for i in 0usize..spans.len() {
+        if i >= spans.len() { return None; }
+        if i > 0 { put(&mut env,b","); }
+        number(&mut env,at(&view,spans[i],0)?);
+    }
+    put(&mut env,b"]}");
+    let graph = finish(env)?;
+    packet(&graph,&code)
+}
+
+fn scanner() -> Option<Vec<u8>> uses alloc,fs {
+    let loans = json(b"open_frame")?;
+    let inspected = string(&loans,item(&loans,0,0))?;
+    let name = concat(b"frame::",&inspected)?;
+    let helper_pc = at(&loans,0,2)?;
+    checksum(helper_pc)?;
+    let bounds = report(b"control/bounds.json")?;
+    let ranks = field(&bounds,0,b"transitive");
+    pin(&bounds,ranks,b"source_sha256",b"control/Transitive.lean")?;
+    let table = field(&bounds,ranks,b"entry_bounds");
+    let cap = num(&bounds,table,&name)?;
+    let env = json(b"rows")?;
+    let graph = json(b"edges")?;
+    let mut fields: Vec<u8> = vec_new();
+    attr(&mut fields,b"start",num(&env,0,b"start")?)?;
+    attr(&mut fields,b"header",at(&loans,0,1)?)?;
+    attr(&mut fields,b"helper",helper_pc)?;
+    attr(&mut fields,b"header_site",at(&loans,0,3)?)?;
+    attr(&mut fields,b"helper_site",at(&loans,0,4)?)?;
+    attr(&mut fields,b"bound",cap)?;
+    add(&mut fields,b"mode",b"frame",true)?;
+    add(&mut fields,b"graph",&graph,false)?;
+    object(&fields)
+}
+
+fn reader_result(d: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let data = json(b"scan")?;
+    let body = read(b"code")?;
+    if body.len() == 0 || body.len()%4 != 0 { return None; }
+    let mut fields = common()?;
+    let theorem = digest(b"out/OpenFrame.lean")?;
+    add(&mut fields,b"entry",b"frame::open_frame",true)?;
+    attr(&mut fields,b"pc",num(&data,0,b"start")?)?;
+    attr(&mut fields,b"words",(body.len()/4) as u64)?;
+    attr(&mut fields,b"callee_header_bound",num(&data,0,b"bound")?)?;
+    add(&mut fields,b"proof_sha256",&theorem,true)?;
+    let head = at(&d,0,2)?;
+    if head > 0xffffffff { return None; }
+    let mut scan: Vec<u8> = vec_new();
+    attr(&mut scan,b"head",head)?;
+    attr(&mut scan,b"all_zero",head+16)?;
+    attr(&mut scan,b"nonzero",at(&d,0,4)?)?;
+    add(&mut scan,b"bound",b"4 * padding length",true)?;
+    let padding = object(&scan)?;
+    add(&mut fields,b"padding",&padding,false)?;
+    let calls = array_offsets(&d,item(&d,0,3))?;
+    if calls.len() != 2 { return None; }
+    let mut pairs: Vec<u8> = vec_new();
+    for i in 0usize..calls.len() {
+        if i >= calls.len() { return None; }
+        let site = digits(at(&d,calls[i],0)?)?;
+        attr(&mut pairs,&site,at(&d,calls[i],1)?)?;
+    }
+    let transfers = object(&pairs)?;
+    add(&mut fields,b"calls",&transfers,false)?;
+    let mut files: Vec<u8> = vec_new();
+    let module = digest(b"out/arguments/OpenReaderLoans.lean")?;
+    let cnf = digest(b"out/arguments/problem.cnf")?;
+    let lrat = digest(b"out/arguments/refutation.lrat")?;
+    add(&mut files,b"OpenReaderLoans.lean",&module,true)?;
+    add(&mut files,b"problem.cnf",&cnf,true)?;
+    add(&mut files,b"refutation.lrat",&lrat,true)?;
+    let args = object(&files)?;
+    add(&mut fields,b"arguments",&args,false)?;
+    add(&mut fields,b"domain",b"typed nonwrapping input and schema, private stack, disjoint result, terminating Darwin ABI helpers",true)?;
+    let receipt = object(&fields)?;
+    publish(&receipt)
+}
+
+fn dependency(writer: bool) -> Option<Vec<u8>> uses alloc,fs {
+    if writer {
+        let d = report(b"parent/frame-write-progress.json")?;
+        pin(&d,0,b"proof_sha256",b"parent/WriteFrame.lean")?;
+        pin(&d,0,b"partition_sha256",b"parent/arguments/WritePaths.lean")?;
+        return Some(d);
+    }
+    let d = report(b"parent/frame-seal-progress.json")?;
+    pin(&d,0,b"proof_sha256",b"parent/SealFrame.lean")?;
+    pin(&d,0,b"partition_sha256",b"parent/arguments/SealPaths.lean")?;
+    Some(d)
+}
+
+fn encoder(image: &[u8], rows: &[Entry]) -> Option<Vec<u8>> uses alloc,fs {
+    let parent = dependency(false)?;
+    let sealed = selected(&rows,b"seal_frame")?;
+    let caller = lookup(&rows,b"encoder::seal")?;
+    if sealed >= rows.len() || caller >= rows.len() || num(&parent,0,b"pc")? != rows[sealed].pc { return None; }
+    let raw = body(&image,&rows[caller])?;
+    let mut out = writer();
+    put(&mut out,b"{\"module\":\"encoder\",\"name\":\"seal\",\"target\":");
+    number(&mut out,rows[sealed].pc);
+    put(&mut out,b",\"base\":");
+    number(&mut out,rows[caller].pc);
+    put(&mut out,b",\"code\":");
+    decimal_words_le(&mut out,&raw,false);
+    put(&mut out,b"}");
+    let header = finish(out)?;
+    packet(&header,&raw)
+}
+
+fn encoder_data() -> Option<Vec<u8>> uses alloc,fs {
+    let seen = json(b"visited")?;
+    let call = json(b"rows")?;
+    let mut fields: Vec<u8> = vec_new();
+    attr(&mut fields,b"start",num(&call,0,b"base")?)?;
+    attr(&mut fields,b"target",num(&call,0,b"target")?)?;
+    add_value(&mut fields,b"seen",&seen,item(&seen,0,0))?;
+    object(&fields)
+}
+
+fn encoder_result(d: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let parent = dependency(false)?;
+    let mut fields = common()?;
+    let theorem = digest(b"out/EncoderSeal.lean")?;
+    add(&mut fields,b"entry",b"encoder::seal",true)?;
+    add(&mut fields,b"proof_sha256",&theorem,true)?;
+    add(&mut fields,b"theorem",b"EncoderSeal.nativeReturns",true)?;
+    add_value(&mut fields,b"domain",&parent,field(&parent,0,b"domain"))?;
+    let caller = encoded(&d,item(&d,0,1))?;
+    let bound = object(&fields)?;
+    let receipt = overlay(&caller,&bound)?;
+    publish(&receipt)
+}
+
+fn fixture_list(rows: &[Entry]) -> Option<Vec<u8>> uses alloc,fs {
+    let writer_record = dependency(true)?;
+    if writer_record.len() == 0 { return None; }
+    let core = json(b"core")?;
+    let fns = array_offsets(&core,field(&core,0,b"fns"))?;
+    let traces = json(b"traces")?;
+    let mut out = writer();
+    let mut found = 0usize;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if !rows[i].fixture { continue; }
+        closed(&rows[i],&core,&fns)?;
+        let observed = trace(&traces,&rows[i])?;
+        if observed >= traces.len() || found >= 7 { return None; }
+        number(&mut out,rows[i].fid as u64);
+        put(&mut out,b"\n");
+        found += 1;
+    }
+    let expected = if bounded(&rows)? { 7usize } else { 5usize };
+    if found != expected || found != count(&traces,0)? { return None; }
+    finish(out)
+}
+
+fn fixture_data(view: &[u8], rows: &[Entry], entry: &Entry) -> Option<Vec<u8>> uses alloc,fs {
+    let names = addresses(&rows,true,false)?;
+    let imports = labels(&view,b"imports")?;
+    let stops = labels(&view,b"stops")?;
+    let ranks = report(b"control/bounds.json")?;
+    let traces = json(b"traces")?;
+    let row = trace(&traces,&entry)?;
+    let keys = b"[\"fid\",\"start\",\"binders\",\"args\",\"unit\",\"lines\",\"guards\",\"visits\",\"calls\"]";
+    let observed = select_fields(&traces,row,&keys)?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"names",&names,false)?;
+    add(&mut fields,b"imports",&imports,false)?;
+    add(&mut fields,b"stops",&stops,false)?;
+    let transitive = field(&ranks,0,b"transitive");
+    add_value(&mut fields,b"limits",&ranks,field(&ranks,transitive,b"entry_bounds"))?;
+    let extra = object(&fields)?;
+    overlay(&observed,&extra)
+}
+
+fn fixture(image: &[u8], view: &[u8], rows: &[Entry]) -> Option<Vec<u8>> uses alloc,fs {
+    let id = json(b"id")?;
+    let fid = unsigned(&id,0)? as usize;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if rows[i].fid != fid || !rows[i].fixture { continue; }
+        let data = fixture_data(&view,&rows,&rows[i])?;
+        let code = body(&image,&rows[i])?;
+        return packet(&data,&code);
+    }
+    None
+}
+
+fn fixture_row(entry: &Entry) -> Option<Vec<u8>> uses alloc,fs {
+    let id = digits(entry.fid as u64)?;
+    let filename = concat(b"fixture-",&id)?;
+    let rendered = json(&filename)?;
+    let row = item(&rendered,0,1);
+    let expected = concat(b"FrameFixture",&id)?;
+    let name = text(&rendered,row,b"module")?;
+    if !equal(&expected,&name) { return None; }
+    let stem = concat(b"out/",&name)?;
+    let file = concat(&stem,b".lean")?;
+    let theorem = digest(&file)?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"proof_sha256",&theorem,true)?;
+    let pin = object(&fields)?;
+    let data = encoded(&rendered,row)?;
+    overlay(&data,&pin)
+}
+
+fn fixture_result(rows: &[Entry]) -> Option<Vec<u8>> uses alloc,fs {
+    let jobs = fixture_list(&rows)?;
+    if jobs.len() == 0 { return None; }
+    let mut names = writer();
+    put(&mut names,b"[");
+    let mut entries: Vec<u8> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if !rows[i].fixture { continue; }
+        if entries.len() > 0 { put(&mut names,b","); }
+        let key = std::json_string::encode(&rows[i].name)?;
+        put(&mut names,&key);
+        let row = fixture_row(&rows[i])?;
+        add(&mut entries,&rows[i].name,&row,false)?;
+    }
+    put(&mut names,b"]");
+    let list = finish(names)?;
+    let heading = std::json_display::diagnostic(&list)?;
+    let data = object(&entries)?;
+    let mut fields = common()?;
+    add(&mut fields,b"entries",&data,false)?;
+    add(&mut fields,b"domain",b"closed Unit fixtures, aligned private Darwin stack, stable process guard and proved callee ABI",true)?;
+    let receipt = object(&fields)?;
+    let file = publish(&receipt)?;
+    packet(&heading,&file)
+}
+
+fn run(mode: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    if equal(&mode,b"domains-result") || equal(&mode,b"domains-replay") {
+        let rendered = json(b"rendered")?;
+        return domain_result(&rendered,equal(&mode,b"domains-replay"));
+    }
+    if equal(&mode,b"write-result") || equal(&mode,b"seal-result") {
+        let rendered = json(b"rendered")?;
+        return writer_result(&rendered,equal(&mode,b"write-result"));
+    }
+    if equal(&mode,b"scan") { return scanner(); }
+    if equal(&mode,b"open-result") {
+        let rendered = json(b"rendered")?;
+        return reader_result(&rendered);
+    }
+    if equal(&mode,b"encoder-data") { return encoder_data(); }
+    if equal(&mode,b"encoder-result") {
+        let rendered = json(b"rendered")?;
+        return encoder_result(&rendered);
+    }
+    if equal(&mode,b"public-result") {
+        let rendered = json(b"rendered")?;
+        return handoff_result(&rendered);
+    }
+    let image = read(b"image")?;
+    let view = json(b"view")?;
+    let rows = entries(&view,image.len())?;
+    if equal(&mode,b"seal_frame") || equal(&mode,b"write_frame") {
+        return writer_input(&image,&view,&rows,&mode);
+    }
+    if equal(&mode,b"open_frame") { return scan(&image,&view,&rows); }
+    if equal(&mode,b"fixtures") { return fixture_list(&rows); }
+    if equal(&mode,b"fixture") { return fixture(&image,&view,&rows); }
+    if equal(&mode,b"fixtures-result") { return fixture_result(&rows); }
+    if equal(&mode,b"encoder") { return encoder(&image,&rows); }
+    if equal(&mode,b"public") { return handoff(&image,&view,&rows); }
+    if equal(&mode,b"reader") {
+        if bounded(&rows)? { return copy(b"stream"); }
+        return copy(b"reader");
+    }
+    if equal(&mode,b"domains") { return domains(&image,&view,&rows); }
+    None
+}
+
+fn main() -> u8 uses alloc,fs,env,io {
+    let mut mode = [0u8;32];
+    let n = os_arg(1,&mut mode);
+    let mut extra = [0u8;1];
+    let last = os_arg(2,&mut extra);
+    if last != -2 || n <= 0 { return 1; }
+    match run(&mode[0..n as usize]) {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid linked frame progress evidence\n"); 1 },
+    }
+}

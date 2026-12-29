@@ -4,7 +4,6 @@ from collections import Counter
 import re
 from pathlib import Path
 
-import inner_observe
 from execution_writes_paths import return_observation
 import integrated_policy as policy
 import operand_proofs as proof
@@ -161,7 +160,7 @@ def extract(packet,arm):
     # Validate the old fallback independently of the new table.
     names = ["zUnpredictable_"+k for k in ("BASEOVERLAP","DATAOVERLAP","LDPOVERLAP",
              "MOPSOVERLAP31","VMSR","WBOVERLAPLD","WBOVERLAPST")]
-    inner_observe.choices(text,c,lambda k:old if k==policy.CALL else body(k),names)
+    proof.observation_choices(text,c,lambda k:old if k==policy.CALL else body(k),names)
     check(b"#define EQUAL(type) eq_ ## type\n" in files["sail.h"] and
           "static bool EQUAL(zConstraint)(enum zConstraint op1, enum zConstraint op2) {\n"
           "  return op1 == op2;\n}" in c and

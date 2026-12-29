@@ -52,7 +52,11 @@ cmp "$tmp/pin" "$tmp/again"
 cmp "$tmp/again.c" "$tmp/app.c"
 "$checked" < "$tmp/input" > "$tmp/checked.c"
 # bytes (59), bench (9) and mt19937 (34), including seed_words.
-[ "$(grep -c '^m_bool admitted=1;' "$tmp/checked.c")" = 102 ]
+examples=$(grep -c '^m_bool admitted=1;' "$tmp/checked.c" || :)
+if [ "$examples" != 102 ]; then
+    echo "Standard imports emitted $examples of 102 expected examples." >&2
+    exit 1
+fi
 for mode in app checked; do
     for test in 0 1; do
         set --
@@ -74,18 +78,23 @@ refuse lock "$dir"
 sed '/alloc = true/d' "$tmp/manifest" > "$dir/Kamotsu.toml"
 refuse lock "$dir"
 cp "$tmp/manifest" "$dir/Kamotsu.toml"
-for edit in 's/std::bytes::find/std::unknown::find/' 's/std::bytes::find/__std_bytes::find/' 's/std::bytes::find/std::bytes/' 's/std::bytes::find/std::Bytes::find/'; do
+for edit in 's/std::bytes::find/std::unknown::find/' 's/std::bytes::find/__std_bytes::find/' 's/std::bytes::find/std::bytes:find/' 's/std::bytes::find/std::Bytes::find/'; do
     sed "$edit" "$tmp/main" > "$dir/src/main.mkt"
     refuse lock "$dir"
 done
+# A whole-module import requires the caller to qualify find as bytes::find.
+sed 's/std::bytes::find/std::bytes/' "$tmp/main" > "$dir/src/main.mkt"
+"$driver" lock "$dir" > "$tmp/module.pin"
+"$driver" locked "$dir" "$tmp/module.pin" > "$tmp/module"
+if "$checked" < "$tmp/module" > "$tmp/bad.c" 2> "$tmp/error"; then exit 1; fi
 # Resolving a module conveys no permission to call its private functions.
 sed '1a\
 use std::bench::select;
 ' "$tmp/main" > "$dir/src/main.mkt"
 "$driver" source "$dir" > "$tmp/private"
 if "$checked" < "$tmp/private" > "$tmp/bad.c" 2> "$tmp/error"; then exit 1; fi
-# A task import selects the language form. The detached form below
-# must still fail even though the compiler supports joined tasks.
+# Preserve the task import in the locked source. The checked compiler
+# must reject this unannotated detached launch.
 sed '/^\[capabilities\]/a\
 thread = true
 ' "$tmp/manifest" > "$dir/Kamotsu.toml"
@@ -103,4 +112,4 @@ grep -q '^use std::task;$' "$tmp/task"
 if "$checked" < "$tmp/task" > "$tmp/task.c" 2> "$tmp/error"; then exit 1; fi
 sed 's/std::task/std::unknown/' "$tmp/task" > "$dir/src/main.mkt"
 refuse lock "$dir"
-echo 'Standard imports passed both modes, 102 checked examples, relocation and source controls.'
+echo "Standard imports passed both modes, $examples checked examples, relocation and source controls."

@@ -1,0 +1,187 @@
+use std::bytes::equal;
+use std::bytes::copy;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::little_endian::load32;
+use std::little_endian::load64;
+use std::sha256::hex;
+
+fn reject(msg: &[u8]) -> Option<()> uses io
+    ensures result == None
+{
+    eprint_bytes(&msg);
+    eprint_bytes(b"\n");
+    None
+}
+
+fn file_name(index: usize) -> Option<Vec<u8>> uses alloc {
+    let files = b"opening.bin instructions.bin 0/pc.bin 0/out 0/memory.bin cuts.bin heap-counts.bin";
+    let item = std::byte_fields::column(&files,index,32)?;
+    copy(&files[item.start..item.end])
+}
+
+fn pinned(index: usize, hash: &[u8]) -> bool {
+    if index == 0 { return equal(&hash,b"4b6c0303b5f1e3f0e0487684b387a72c472fcf3412ec682460bc686c6cf6204a"); }
+    if index == 1 { return equal(&hash,b"574002ec18ca238cfa4f3053b157d5e2dee55c41be1fe088cb527858618390f6"); }
+    if index == 2 { return equal(&hash,b"ed1d2fa95298aa91c25ec2f2c1fea2d09fb5253b21871df55ab51e5639e45483"); }
+    if index == 3 { return equal(&hash,b"9da3d737ee42ea64eee5022b9666d2ac43cddfa81158645372d6cbe1d9613b27"); }
+    if index == 4 { return equal(&hash,b"c81ce187be80694d29e8acf1ba02fa1e3a4583364d2a2859281bfc1345cdec60"); }
+    if index == 5 { return equal(&hash,b"9087b7a531585b86a6b93cc705080ef11372dd6c46f7c366cf32176b1274d12b"); }
+    index == 6 && equal(&hash,b"7b15778a7ab2313f3a57140fcb5278998ed6511f979c39d782fc663a175a879a")
+}
+
+fn path(dir: &[u8], file: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match std::path::join(&dir,&file) { Ok(p) => Some(p), Err(_) => None, }
+}
+
+fn checked(root: &[u8], i: usize, changed: bool, pins: &mut Vec<u8>) -> Option<Vec<u8>> uses fs,io,alloc {
+    let sizes = [50542544usize,8260,384,542544,541968,3840,96];
+    if i >= 7 { return None; }
+    let file = file_name(i)?;
+    let p = path(&root,&file)?;
+    let mut data = match std::file_snapshot::read(&p,sizes[i]) {
+        Ok(v) => v,
+        Err(_) => { eprint_bytes(b"invalid "); reject(&file)?; return None; },
+    };
+    let n = data.len();
+    if changed && n > 0 && n <= data.len() { data[n-1] = data[n-1]^1; }
+    let hash = hex(&data);
+    if n != sizes[i] || !pinned(i,&hash) {
+        eprint_bytes(b"changed ");
+        reject(&file)?;
+        return None;
+    }
+    std::json_members::add(&mut pins,&file,&hash,true)?;
+    Some(data)
+}
+
+pub fn trial(root: &[u8], name: &[u8]) -> Option<Vec<u8>> {
+    if name.len() == 0 { return None; }
+    let mut pins: Vec<u8> = vec_new();
+    for i in 0usize..7 {
+        let key = file_name(i)?;
+        if equal(&key,&name) { return checked(&root,i,true,&mut pins); }
+    }
+    None
+}
+
+// Packet headers contain the successor PC, fetch, tag count, memory
+// width, direction and number of changed register slots. Check complete
+// framing before consuming the next record.
+fn schedule(cuts: &[u8], packets: &[u8], pcs: &[u8]) -> Option<()> uses io {
+    if cuts.len() != 3840 || pcs.len() != 384 { return None; }
+    let mut p = 0usize;
+    let mut previous = 0u64;
+    for i in 0usize..96 {
+        if p > packets.len() || packets.len()-p < 16 { return reject(b"truncated entry header"); }
+        let tags = packets[p+12] as usize;
+        let count = packets[p+13] as usize;
+        let changes = packets[p+15] as usize;
+        let n = 16+tags+9*(count+changes);
+        if tags < 12 || count > 32 || packets[p+14] > 1 || changes > 97 || n > packets.len()-p {
+            return reject(b"bad entry packet bounds");
+        }
+        let off = i*40;
+        if off > cuts.len() || cuts.len()-off < 40 || 4*i > pcs.len() || pcs.len()-4*i < 4 { return None; }
+        let pc = 0x100174000u64+(load32(&pcs,i*4) as u64);
+        let mut next = 0x1001b89d0u64;
+        if i < 95 { next = 0x100174000u64+(load32(&pcs,4*i+4) as u64); }
+        if load64(&cuts,off+24) != pc || load64(&packets,p) != next ||
+           load64(&cuts,off+32) != load32(&packets,p+8) as u64 { return reject(b"new PC or fetch"); }
+        let start = load64(&cuts,off);
+        let model = load64(&cuts,off+8);
+        let end = load64(&cuts,off+16);
+        if start != previous || start >= model || model > 442036 || end != model+64 {
+            return reject(b"different model or observer span");
+        }
+        previous = end;
+        p += n;
+    }
+    if p != packets.len() { return reject(b"wrong entry record coverage"); }
+    if previous != 442036 { return reject(b"bad prefix length"); }
+    Some(())
+}
+
+pub fn wire(root: &[u8], work: &[u8]) -> Option<Vec<u8>> {
+    if root.len() == 0 { return None; }
+    let mut pins: Vec<u8> = vec_new();
+    let mut packets: Vec<u8> = vec_new();
+    let mut pcs: Vec<u8> = vec_new();
+    let mut cuts: Vec<u8> = vec_new();
+    for i in 0usize..7 {
+        let blob = checked(&root,i,false,&mut pins)?;
+        if i == 1 { packets = blob; }
+        else if i == 2 { pcs = blob; }
+        else if i == 5 { cuts = blob; }
+    }
+    schedule(&cuts,&packets,&pcs)?;
+    let file = path(&work,b"cuts.bin")?;
+    match std::fs::write_new(&file,&cuts) { Ok(_) => {}, Err(_) => { return None; }, }
+    Some(pins)
+}
+
+pub fn samples(raw: &[u8], cuts: &[u8], bank: bool) -> Option<()> {
+    if cuts.len() != 3840 || raw.len() != 442036*72 { return None; }
+    let mut previous = 0usize;
+    for i in 0usize..96 {
+        let off = 40*i;
+        if off > cuts.len() || cuts.len()-off < 40 { return None; }
+        let start = load64(&cuts,off) as usize;
+        let model = load64(&cuts,off+8) as usize;
+        let end = load64(&cuts,off+16) as usize;
+        if start != previous || start >= model || model > 442036 || end != model+64 || end > 442036 {
+            return reject(b"unexpected observer count");
+        }
+        let mut borrowed = false;
+        for k in start..model {
+            if k >= 442036 { return None; }
+            let p = 72*k;
+            if p > raw.len() || raw.len()-p < 72 { return None; }
+            if load64(&raw,p+8) >= 4294967296 {
+                let op = load64(&raw,p);
+                if op == 0 { borrowed = true; }
+                if op == 1 { borrowed = false; }
+            }
+        }
+        if borrowed { return reject(b"borrow crosses step"); }
+        for j in 0usize..32 {
+            let p = 72*(model+2*j);
+            if p > raw.len() || raw.len()-p < 144 { return None; }
+            if load64(&raw,p) != 2 || load64(&raw,p+40) != 32 || load64(&raw,p+48) != 16 ||
+               load64(&raw,p+56) != j as u64 || load64(&raw,p+72) != 4 {
+                return reject(b"different observer guards");
+            }
+            if bank && load64(&raw,p+120) != 0 { return reject(b"unexpected observed limb count"); }
+        }
+        previous = end;
+    }
+    if previous != 442036 { return reject(b"bad prefix length"); }
+    Some(())
+}
+
+fn valid(data: &[u8]) -> bool uses alloc {
+    if data.len() != 196 { return false; }
+    let a = hex(&data[0..84]);
+    let b = hex(&data[84..196]);
+    equal(&a,b"3c58913ec404c032d4d883c407f5cc72c2341492ea793b19deadbe8ea582518b") &&
+        equal(&b,b"87586af0979e284074a54a2cb0557a5048132558c3b6516f92e33e02461b1dd8")
+}
+
+pub fn code(data: &[u8]) -> Option<Vec<u8>> {
+    if data.len() != 196 || !valid(&data) { reject(b"different observer code")?; return None; }
+    let mut changed = copy(&data)?;
+    for i in 0usize..196 {
+        for bit in 0usize..8 {
+            if i >= changed.len() { return None; }
+            changed[i] = data[i]^(1u8 << (bit as u32));
+            if valid(&changed) { reject(b"accepted changed observer code")?; return None; }
+            changed[i] = data[i];
+        }
+    }
+    let mut out = writer();
+    put(&mut out,b"namespace NiuePay.HeapBankData\ndef text : Nat := 0x");
+    std::byte_writer::hex_integer(&mut out,&data,true);
+    put(&mut out,b"\nend NiuePay.HeapBankData\n");
+    finish(out)
+}

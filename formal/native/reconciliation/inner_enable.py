@@ -5,7 +5,6 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import inner_effects as effects
-import inner_enable_observed as observed
 import inner_enable_paths as paths
 import operand_proofs as proof
 import execution_dimensions as dims
@@ -14,6 +13,38 @@ from execution_dimensions import abi, parent as base, check, read
 REPORT = "2759e6913c361a0ef44bb8ddfda933c5b5fc97927974b87cffd7ef2b2770fab1"
 digest = proof.digest
 native = effects.native
+
+
+TAKE = "AArch64_TakeException"
+DEBUG = TAKE+"InDebugState"
+STOP = "EndOfInstruction"
+EXTRA = (TAKE,DEBUG,STOP,"EDSCR_read","ThisInstrAddr","ExceptionSyndrome")
+
+
+def boundary_check(mode,values,*inputs):
+    return proof.run_checker("reconciliation/enable_boundary",[mode],
+                             [proof.serialized(values),*inputs])
+
+
+def load(text,model,spans):
+    keys = paths.HELPERS+EXTRA
+    c = {k:model[spans["z"+k]].decode() for k in keys}
+    getters = [[bank,key,low,width,model[spans["z_get_"+bank+"_Type_"+key]].decode()]
+               for bank,parts in paths.FIELDS.items() for key,(low,width) in parts.items()]
+    template = (proof.HERE/"enable_boundary/getter.c.in").read_bytes()
+    sail,fields = json.loads(boundary_check("project",[keys,getters],text.encode(),template))
+    return sail,c,fields
+
+
+def boundary(s,c):
+    source = [s[k] for k in ("EDSCR_read","ThisInstrAddr","ExceptionSyndrome")]
+    reads = [proof.helper_c("z"+k,c[k]) for k in ("EDSCR_read","ThisInstrAddr")]
+    boundary_check("boundary",[*source,c["EDSCR_read"],c["ExceptionSyndrome"],*reads])
+
+
+def interruption(s,c):
+    rows = [[s[k],proof.helper_c("z"+k,c[k])[2]] for k in (STOP,DEBUG,TAKE)]
+    return json.loads(boundary_check("exits",rows))
 
 
 def matrix(mode,*parts):
@@ -66,8 +97,8 @@ def controls(s,c):
         dst = a if lang is s else b
         dst[k] = dst[k].replace(x,y)
         try:
-            if k in observed.EXTRA:
-                observed.interruption(a,b)
+            if k in EXTRA:
+                interruption(a,b)
             else:
                 paths.project(paths.Machine(False,a),paths.Machine(True,b))
         except ValueError:
@@ -93,7 +124,7 @@ def inputs(a):
     tree = a.packet/"inputs/new/arm-v9.4-a"
     docs = [read(tree/k,12<<20,pin).decode() for k,pin in abi.source.pin.arm(tree,"new")[0]["inputs"]]
     model = read(a.arm/"compiler/fixed/arm-v9.4-a/c/armv9.c",512<<20,abi.dec.MODEL)
-    programs = observed.load("\n".join(docs),model,abi.census.index(model))
+    programs = load("\n".join(docs),model,abi.census.index(model))
     return parent,programs,harness(model)
 
 
@@ -106,8 +137,8 @@ def main():
     if a.out and not (a.object and a.gmp and a.lean_bin):
         p.error("fresh replay requires --object, --gmp and --lean-bin")
     parent,(s,c,fields),driver = inputs(a)
-    observed.boundary(s,c)
-    exits = observed.interruption(s,c)
+    boundary(s,c)
+    exits = interruption(s,c)
     left,right = paths.Machine(False,s),paths.Machine(True,c)
     columns,roots,counts = paths.project(left,right)
     nodes = columns[0]

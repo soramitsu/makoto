@@ -35,6 +35,31 @@ def observed_c(flow,rows=None):
     return [((kind,value),flow.paths[i],i) for i,kind,value in rows]
 
 
+def erased_arms(decoders):
+    from operand_proofs import serialized, run_checker
+    data = serialized([[k,d.observed] for k,d in decoders.items()])
+    settings = (Path(__file__).parent/"inner_events/events.json").read_bytes()
+    flags = json.loads(run_checker("reconciliation/decoder_exits",["flags"],[data,settings]))
+    return dict(zip(decoders,flags,strict=True))
+
+
+def aligned_events(k,decoder,flow,*,changed=False,erased=None):
+    """Pair live source events with the C positions used to resolve predicates."""
+    if erased is None:
+        erased = erased_arms({k:decoder})[k]
+    events = []
+    for (event,path,n),dead in zip(decoder.observed,erased,strict=True):
+        if dead:
+            continue
+        if k==ep.abi.INSERT and n==decoder.observed[-1][2]:
+            check([z for z,_,side in path[-2:] if not side]==[("esize","128"),("esize","256")],
+                  "erased fallback cases")
+            path = path[:-2]
+        events.append((event,path,n))
+    generated = observed_c(flow,None if changed else decoder.generated)
+    return list(zip(events,generated,strict=True))
+
+
 def return_observation(code, *, transfers=False):
     from operand_proofs import run_checker, serialized
     mode = "transfers" if transfers else "earlier"

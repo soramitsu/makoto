@@ -1,6 +1,6 @@
 # Linked guard obligations
 
-The [failure flow host](../failure_flow.py) passes the observed artifact
+The [guard observer](../guard_observer/README.md) passes the observed artifact
 hashes, ordered epilogues and normal-return records to Makoto. The linked
 mode matches each epilogue to its six instruction words by name in reload
 order. The typed mode checks the linked theorem and model hashes and emits
@@ -13,8 +13,8 @@ and independently checks each generated module before publishing the report.
 The [Makoto decoder](src/sites.mkt) checks the two loads of the Darwin
 process guard against a single loader binding, reconstructs the FP-relative
 spill and checks the frame depth. It recognizes both epilogue load orders.
-The host compares the complete list of sites with an independent register
-decoder. The Lean proofs check instruction effects, control-flow edges and
+The observer compares the complete list of sites with an independent
+[register decoder](../guard_observer/src/reference.mkt). The Lean proofs check instruction effects, control-flow edges and
 all direct stores through FP or SP between each save and comparison.
 The normal result still assumes that the process guard stays stable and
 that indirect writes and callees preserve the saved bytes.
@@ -34,7 +34,7 @@ and missing entries. Use the pinned Lean toolchain for independent replay.
 
 ```sh
 GUARD_GOALS_CHECK_LEAN=1 sh formal/native/release/guard_goals/test.sh
-python3 -B formal/native/release/failure_flow.py --mode canaries "$image" "$work/canaries"
+sh formal/native/release/failure_flow.sh --mode canaries "$image" "$work/canaries"
 ```
 
 ## Linked and typed guards
@@ -45,8 +45,8 @@ directory containing `normal` and `reload`. `flow` contains the accepted
 `FailureExcluded.lean` and `control` contains the control bounds modules.
 
 ```sh
-python3 -B formal/native/release/failure_flow.py --mode linked "$flow" "$guards" "$control" "$work/linked"
-python3 -B formal/native/release/failure_flow.py --mode typed "$flow" "$work/linked" "$guards" "$control" "$work/typed"
+sh formal/native/release/failure_flow.sh --mode linked "$flow" "$guards" "$control" "$work/linked"
+sh formal/native/release/failure_flow.sh --mode typed "$flow" "$work/linked" "$guards" "$control" "$work/typed"
 ```
 
 ## Reload and normal-return proofs
@@ -56,12 +56,12 @@ stack depths, canary address, save, comparison, branch and failure sites.
 It emits one post-body theorem for each protected entry. The `normal` mode
 binds these sites to the body proofs of the eight observer families. It
 emits the normal-branch theorems in family order and uses the original
-reload index for each routine. The host still decodes the actual image,
-supplies independent instruction semantics and invokes Lean and leanchecker.
+reload index for each routine. The observer binds the image to the Core
+ranges and supplies independent instruction observations for Lean replay.
 
 ```sh
-python3 -B formal/native/release/guard_package.py "$image" "$core" "$work/reload" --mode reload
-python3 -B formal/native/release/guard_package.py "$image" "$core" "$work/normal" --mode normal --proofs "$guards"
+sh formal/native/release/failure_flow.sh --mode reload "$image" "$core" "$work/reload"
+sh formal/native/release/failure_flow.sh --mode normal "$image" "$core" "$work/normal" "$guards"
 ```
 
 The second command expects an existing guard proof directory with the

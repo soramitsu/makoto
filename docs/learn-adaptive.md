@@ -134,6 +134,12 @@ recovered all 18 exceptions on those five teachers. Parity passed
 on the 9,280 two-exception teachers. Both parity versions missed
 the same five teachers on 2,816 new panels.
 
+[Fewer probes after two visible changes](#fewer-probes-after-two-visible-changes)
+recovered the five misses and retained all 56,443 earlier passes.
+On 9,792 two-exception teachers the learner used **1.94%
+fewer calls**. Both parity versions missed the same eleven teachers
+on 2,816 new panels.
+
 ## Search at equal budgets
 
 The [Rust driver](../crates/makoto-learn/examples/induction_ranking.rs)
@@ -4233,6 +4239,219 @@ rebuilds reproduced the executable, Ofuda and lock bytes. These
 checks establish the declared contracts. The accuracy counts come
 from running the learned programs on the benchmark inputs.
 
+### Fewer probes after two visible changes
+
+The [one-bit search](../crates/makoto-learn/src/induction/bit.rs)
+found all 19 exceptions on the five teachers missed by `ecfebf23`.
+Each miss came from two comparisons changing between probes.
+The outer probes saw the same bit on either side. On 119076 the
+learner first had to fix the outer field to make the two inner
+changes observable. One probe between the two changes allowed
+the learner to bisect both sides.
+
+| Seed | Field | Interval, from zero | Pair within interval | New probe |
+| ---: | --- | ---: | ---: | ---: |
+| 118029 | 64-bit outer y | 947 of 2,048 | 13.801–19.179% | 3/16 |
+| 118063 | 32-bit outer y | 1,488 of 2,048 | 31.797–33.267% | 21/64 |
+| 119076 | 32-bit inner y | 60 of 128 | 45.479–46.381% | 11/24 |
+| 121022 | 64-bit outer x | 1,495 of 2,048 | 26.690–27.565% | 35/128 |
+| 122063 | 32-bit outer x | 52 of 128 | 59.237–59.615% | 19/32 |
+
+The five cases informed probe spacing. The learner receives
+training rows, field widths, labels and a parity bit on requested
+probes. It receives no teacher source, seed, input-value hints,
+exception count or comparison orderings. Only disagreements on
+ordinary labels can trigger repairs.
+
+#### Why two-exception teachers cost less
+
+When two changes are visible, the learner still needs to check for
+a hidden pair. With exactly two exceptions it usually finishes that
+sweep. The revised [initial search](learn.md#induce-an-expression-from-whole-values)
+uses one probe at 19/32 in place of two nearby probes in both the
+second and fifth intervals of a block. The sixth interval uses 7/8
+between the probes at 420/512 and 31/32. The seventh stops at 7/8.
+The other half of the block reflects these positions. That removes
+eight ordinary probes per block of sixteen intervals, saving up to
+64 over eight blocks. The optional passes still have room for 352
+landmarks and 160 splits of the widest gaps. Two probes moved to
+the optional pass, so smaller budgets can reach different points.
+
+Behind a shared guard, the middle two intervals in each group of
+eight now straddle the midpoint at 13/24 and 11/24. On the third
+binary retry the learner tries 3/16 and its reflection. On the last
+retry it varies the cuts near 5/16 at opposite ends of each group of
+eight. At 16 bits it retains the previous cuts to avoid an overlap
+after rounding. The limits remain 4,096 ordinary attempts, 30,720
+extra attempts and 65,536 additional teacher calls in total. The
+checks on training neighbors, relationships between fields, powers
+of two and values near word boundaries are unchanged.
+
+The following simulation isolates each change on the 56,352 earlier
+multiple-exception teachers. Each row includes all preceding changes.
+Attempts count requests to the parity sweep. The full learner can
+reuse cached rows and also makes label-only requests.
+
+| Sweep | Misses | Attempts | Two-exception attempts | Peak |
+| --- | ---: | ---: | ---: | ---: |
+| Previous | 5 | 46,833,230 | 23,239,848 | 33,506 |
+| Shift inner probes | 4 | 46,832,931 | 23,239,848 | 33,506 |
+| Shift retry probes | 1 | 46,818,964 | 23,239,848 | 33,506 |
+| Move a short probe to 19/32 | 0 | 46,818,726 | 23,239,874 | 33,506 |
+| **Consolidate nearby probes** | **0** | **46,194,774** | **22,619,169** | **33,506** |
+
+#### Five-teacher replay with 64 training rows
+
+Each target matched its entire evaluation panel. The learner went
+from 9 to 19 exceptions found and matched all 25,859 rows while
+using **19.44% fewer calls**. Every teacher used fewer calls.
+
+| Seed | Previous calls | Revised calls | Previous bits | Revised bits | Full feedback calls |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 118029 | 33,196 | 27,394 | 32,228 | 27,254 | 1,462 |
+| 118063 | 27,806 | 22,571 | 26,999 | 22,435 | 1,036 |
+| 119076 | 2,586 | 2,300 | 1,786 | 1,487 | 922 |
+| 121022 | 23,998 | 18,744 | 23,032 | 18,603 | 1,455 |
+| 122063 | 2,860 | 1,858 | 2,052 | 1,723 | 1,057 |
+| **Total** | **90,446** | **72,867** | **86,097** | **71,502** | **5,932** |
+
+Full feedback passed all five using 21,986 comparison orderings.
+Guided search passed all five using 4,776 calls and input-value
+hints. Automatic search with labels alone used 326,670 calls,
+opaque search used 324,948 and double-budget opaque search used
+651,614. All three missed all five teachers. The constant, any-equal
+and first-less bit controls also missed all five.
+
+#### Query costs across 59,264 panels
+
+Each parity column gives exact panels and additional teacher calls.
+Full comparison feedback passed every panel. The first five rows
+overlap and belong to the earlier 56,448 panels. The 320 controls
+are part of the 9,792 two-exception teachers. The combined row
+counts each panel once and excludes focused replays. A negative
+saving means the revised search used more calls.
+
+| Group | Previous parity | Revised parity | Calls saved | Full feedback calls |
+| --- | ---: | ---: | ---: | ---: |
+| Five misses | 0/5 · 90,446 | 5/5 · 72,867 | 17,579 | 5,932 |
+| Two sets containing the misses | 2,811/2,816 · 4,265,683 | 2,816/2,816 · 4,215,511 | 50,172 | 3,208,076 |
+| Wide controls | 96/96 · 186,758 | 96/96 · 186,759 | -1 | 99,283 |
+| Two-exception controls | 320/320 · 1,058,200 | 320/320 · 1,037,942 | 20,258 | 343,362 |
+| All earlier two-exception teachers | 9,792/9,792 · 31,925,285 | 9,792/9,792 · 31,304,606 | 620,679 | 10,510,026 |
+| All earlier panels | 56,443/56,448 · 85,476,003 | 56,448/56,448 · 84,834,563 | 641,440 | 64,322,019 |
+| Two new sets | 2,805/2,816 · 4,246,643 | 2,805/2,816 · 4,213,612 | 33,031 | 3,207,846 |
+| **Combined** | 59,248/59,264 · 89,722,646 | 59,253/59,264 · 89,048,175 | 674,471 | 67,529,865 |
+
+The revised sweep retained all 56,443 earlier passes and saved
+**641,440 calls (0.75%)** across the earlier 56,448
+panels. On the 9,792 two-exception teachers, the median fell
+from 3,146 to 3,082 calls and the 95th percentile
+from 3,174 to 3,110. The 320 controls saved
+20,258 calls (1.91%).
+
+The two new sets were held out of development. Both versions passed
+511 of 512 new two-exception teachers. Calls fell from 1,639,404
+to 1,606,817 (1.99%). Across **all 10,304 two-exception
+teachers**, 10,223 needed fewer calls and 81 were unchanged.
+Total calls fell from 33,564,689 to 32,911,423, saving
+**653,266 (1.95%)**.
+
+Both versions passed 2,805 of 2,816 new panels. Each missed the
+same eleven teachers, with two missed inputs per teacher. Six
+four-exception teachers hid an outer pair (124042, 124062,
+125051, 125118, 125044 and 125080). Four others hid two inner
+changes behind a shared guard (125021, 128032, 128047 and
+128076).
+
+On the remaining teacher, 64-bit two-exception seed 123018, the
+two changes fell at 62.72% and 67.50% of interval 889 of 2,048.
+Neither the binary grid nor the last two cuts at 10/32 and 25/32
+exposed a change. Both versions used 12,542 parity bits and
+65,373 total calls without finding either exception. The holdouts
+were scored after fixing the probe schedule.
+
+Across all 59,264 panels, the revised sweep used fewer calls on
+10,355, the same number on 48,905 and more on 4.
+Three four-exception cases used more calls (110090 added 593,
+62026 added 567 and 71018 added 357). One wide control used one
+more call. All four stayed exact. None of the two-exception teachers
+used more calls. The 22 mismatches in
+305,901,728 evaluation rows were all on the new holdouts.
+Peak usage was 65,373 calls and 33,506 parity bits.
+Full feedback passed every panel using
+200,427,372 comparison orderings.
+
+#### Sensitivity to placement
+
+All 2,336 outer and 784 inner trials centered around the chosen
+probes passed. These trials cover both field orders and both
+comparison directions, including reflections, across widths 16 to
+64. The two last-retry positions start at width 17. The ordinary
+edge test also caught an earlier candidate that dropped the 31/32
+probe. The revised sweep retains it.
+
+The next trials place two changes just under 1/64 of an interval
+apart. They move the pair across 32-bit and 64-bit inputs. The first
+three rows use two offset grids over 32 cells. Each retry row uses
+127 placements in each of eight fine cells. Counts show where the
+sweep bracketed both changes.
+
+| Sweep | Placements | Previous | Revised | Gains | Losses |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Initially flat, one pair | 16,192 | 384 | 384 | 0 | 0 |
+| Two changes initially visible | 16,192 | 2,728 | 2,632 | 72 | 168 |
+| Shared guard | 16,192 | 2,628 | 2,628 | 64 | 64 |
+| First binary retry | 2,032 | 272 | 272 | 0 | 0 |
+| Second binary retry | 2,032 | 304 | 304 | 0 | 0 |
+| Third binary retry | 2,032 | 320 | 312 | 8 | 16 |
+| Fourth binary retry | 2,032 | 336 | 336 | 0 | 0 |
+| Final nonbinary retry | 2,032 | 144 | 144 | 8 | 8 |
+
+The cheaper initial sweep caught 96 fewer placements on balance
+when two changes were visible. Matching endpoints can still hide
+any even number of changes in an unprobed gap.
+
+Across six archived simulations with 11,264 teachers apiece the
+revised sweep gained one teacher and lost none. In a separate new
+simulation, both versions found every exception on the same 11,234
+of 11,264 teachers. Attempts fell from 9,675,742 to 9,545,076.
+The new simulation uses eight groups starting at base 100000000
+and increasing by 3000. Each stream key is the first 64 bits of
+SHA-256 of the UTF-8 string `Makoto Learn parity sweep audit BASE LAYOUT`.
+These simulations test the probe schedule in isolation.
+
+#### CLI and native verification
+
+The CLI used 128 training rows. All 1,033 fits had the expected
+outcomes. The table counts teacher calls for one run per teacher.
+On the five replays the CLI ran each probe method three times and
+four other controls once. Memory and representation search published
+programs that missed all five. Discovery and bit-tree search published
+none for these teachers.
+
+| CLI suite | Previous parity | Revised parity | Full feedback | Guided |
+| --- | ---: | ---: | ---: | ---: |
+| Five misses | 0/5 · 92,366 | 5/5 · 73,251 | 5/5 · 7,852 | 5/5 · 6,696 |
+| Two exceptions | 64/64 · 217,954 | 64/64 · 213,864 | 64/64 · 93,277 | 64/64 · 82,944 |
+| Wide | 8/8 · 24,672 | 8/8 · 24,673 | 8/8 · 10,844 | 8/8 · 10,176 |
+| Opaque | 10/10 · 26,929 | 10/10 · 26,929 | 10/10 · 16,767 | — |
+
+The eight wide controls used one extra call in total. The CLI
+builds (`ecfebf23` and `8081edca`) differed in the two induction
+files and 14 standard library files. The matched Rust comparison
+used one driver and identical dependencies to isolate the change to
+the sweep. All 126 ranking rows matched apart from timing.
+
+The five learned programs passed native verification under their
+original contracts and again with a postcondition for every
+exceptional input. These additional checks used the evaluation
+fixtures. The learned source, model and validation data matched
+the original runs. All ten releases verified, covering 50 original
+and 88 strengthened obligations with zero assumptions. Locked
+rebuilds reproduced the executable, Ofuda and lock bytes. The
+verifier checks the declared contracts. The accuracy figures
+measure agreement on the tested inputs.
+
 ### Native comparison with and without known IDs
 
 The updated `--wide` driver ran 440 learning commands. It tested 17
@@ -4685,6 +4904,12 @@ compare the previous sweep. The Rust driver also accepts
 `--seventeen-holdout` and `--seventeen-validation`. They use the same
 stream recipe with bases 117000 and 120000, each with 1,408 teachers.
 
+Use `--seventeen-five` in either driver for the five misses on those
+sets. Pass `--previous /path/to/ecfebf23/kamotsu` to the CLI to compare
+the previous sweep. The Rust driver accepts `--eighteen-holdout` and
+`--eighteen-validation` for two more sets of 1,408 teachers each.
+They use bases 123000 and 126000 and the same six layouts.
+
 ```sh
 cargo run --release --locked -p makoto-learn --example induction_ranking > search.csv
 cargo run --release --locked -p makoto-learn --example counterexamples > wide.csv
@@ -4720,14 +4945,15 @@ for suite in new-three follow holdout extended unseen holdout-three validation r
              fourteen-holdout fourteen-validation fourteen-five \
              fifteen-holdout fifteen-validation fifteen-two \
              sixteen-holdout sixteen-validation sixteen-five \
-             seventeen-holdout seventeen-validation
+             seventeen-holdout seventeen-validation seventeen-five \
+             eighteen-holdout eighteen-validation
 do
   cargo run --release --locked -p makoto-learn --example counterexamples -- "--$suite" > "$suite.csv"
 done
 cargo build --release --locked -p kamotsu -p makotoc \
   --config 'profile.release.package.kamotsu.opt-level=1'
 bin="${CARGO_TARGET_DIR:-target}/release"
-for suite in eleven-five twelve-five thirteen-three fourteen-five fifteen-two sixteen-five
+for suite in eleven-five twelve-five thirteen-three fourteen-five fifteen-two sixteen-five seventeen-five
 do
   python3 -B examples/learn-general/adaptive.py "--$suite" --controls \
     --kamotsu "$bin/kamotsu" --makotoc "$bin/makotoc" \

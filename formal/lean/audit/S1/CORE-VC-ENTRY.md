@@ -40,6 +40,13 @@ declaration IDs, branch hints, syntax depth and translation fuel fixed.
 It proves correctness without asserting that the original 4,096 or
 8,192 estimate always suffices.
 
+A second [release proof](frame_raw_release.lean.inc) executes all
+regenerated requests on the pinned source-value driver. Successful
+execution determines the host relation and proves its histories.
+For both entry routes the only premise is that the run on the supplied
+package succeeds. The [replay instructions](FRAME-REPLAY.md#executing-a-scalar-release)
+also give a comparison against the Rust interpreter on a fresh release.
+
 Use the [scalar host replay](scalar_host.sh) with Kamotsu, Lean 4.30.0
 and `leanchecker` from the repository root. The general proof needs
 no release archive. To reuse checked prerequisites from a previous

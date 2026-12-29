@@ -2,14 +2,14 @@
 
 The [Makoto renderer](src/main.mkt) specializes the callee propositions
 for the stack slots and descriptor lengths at each recorded call. The
-[host](../frame_seal_progress.py) supplies the linked instructions,
+[native driver](../frame_progress/README.md) supplies the linked instructions,
 symbolic values, branch outcomes and transfer arguments. The shared
 [dependency pass](../term_bindings/src/term_bindings.mkt) selects the
 assignments needed by the guard expression. Lean checks the trace against
 the linked words and requires each reached callee to finish under its
 own preconditions.
 
-The encoder uses the same host to exercise all 48 ABI inputs. Makoto
+The encoder uses the same driver to exercise all 48 ABI inputs. Makoto
 requires every instruction offset, decodes the unique direct call and
 checks its target before emitting the [encoder module](Encoder.lean.inc).
 Lean checks the wrapper and imports the matching seal proof.
@@ -23,18 +23,19 @@ backward call. It also checks malformed observations.
 ```sh
 release=formal/native/release
 sh "$release/frame_paths/test.sh"
+sh "$release/frame_progress/test.sh"
 sh "$release/control_bounds.sh" --image "$IMAGE" --core "$CORE" --out "$work/bounds"
 sh "$release/crc64_progress.sh" --image "$IMAGE" --core "$CORE" --out "$work/crc64"
 sh "$release/link_slot_memory_header.sh" --progress "$work/bounds" \
     "$IMAGE" "$CORE" "$work/header"
 for name in write_frame seal_frame
 do
-    python3 -B "$release/frame_seal_progress.py" --entry "$name" \
+    sh "$release/frame_seal_progress.sh" --entry "$name" \
         "$IMAGE" "$CORE" "$work/$name" "$work/header" "$work/bounds" "$work/crc64"
 done
-python3 -B "$release/frame_seal_progress.py" --entry fixtures --frame-proof "$work/write_frame" \
+sh "$release/frame_seal_progress.sh" --entry fixtures --frame-proof "$work/write_frame" \
     "$IMAGE" "$CORE" "$work/fixtures" "$work/header" "$work/bounds" "$work/crc64"
-python3 -B "$release/frame_seal_progress.py" --entry encoder --frame-proof "$work/seal_frame" \
+sh "$release/frame_seal_progress.sh" --entry encoder --frame-proof "$work/seal_frame" \
     "$IMAGE" "$CORE" "$work/encoder" "$work/header" "$work/bounds" "$work/crc64"
 ```
 
@@ -51,9 +52,9 @@ the call instruction, stack range and alignment for each supplied slot.
 The runtime helper calls are covered by the separate progress proof above.
 
 ```sh
-python3 -B "$release/frame_seal_progress.py" --entry domains \
+sh "$release/frame_seal_progress.sh" --entry domains \
     "$IMAGE" "$CORE" "$work/domains"
-python3 -B "$release/frame_seal_progress.py" --entry domains \
+sh "$release/frame_seal_progress.sh" --entry domains \
     --replay "$work/domains/fixture-domains.json" "$IMAGE" "$CORE" "$work/recheck"
 ```
 
@@ -86,15 +87,15 @@ three and checks that only the inclusive comparison accepts.
 The [transfer renderer](src/transfers.mkt) walks the instruction words
 and matches the observed call sites to the frame entries, private stack
 records and Darwin imports. It checks the default reader wrapper when
-present. The [observer](../frame_seal_progress.py) supplies the loan
+present. The [observer](../frame_progress/README.md) supplies the loan
 propositions from its symbolic executions, including separate plain and
 padded cases for the header writer. Replay regenerates each module and
 checks the corresponding SAT instance before using a recorded proof.
 
 ```sh
-python3 -B "$release/frame_seal_progress.py" --entry public \
+sh "$release/frame_seal_progress.sh" --entry public \
     "$IMAGE" "$CORE" "$work/public"
-python3 -B "$release/frame_seal_progress.py" --entry public --replay "$work/public" \
+sh "$release/frame_seal_progress.sh" --entry public --replay "$work/public" \
     "$IMAGE" "$CORE" "$work/public-replay"
 ```
 
@@ -121,7 +122,7 @@ commands.
 ```sh
 for name in seal_frame write_frame
 do
-    python3 -B "$release/frame_seal_progress.py" --entry "$name" \
+    sh "$release/frame_seal_progress.sh" --entry "$name" \
         --replay-arguments "$work/$name/arguments" "$IMAGE" "$CORE" \
         "$work/$name-replay" "$work/header" "$work/bounds" "$work/crc64"
 done

@@ -1,0 +1,261 @@
+use std::byte_fields::Span;
+use std::byte_fields::line;
+use std::byte_fields::split_ranges;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::words64_le;
+use std::byte_writer::finish;
+use std::bytes::find;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::signed;
+use std::json_value::string;
+
+fn image_rows(out: &mut Writer, doc: &[u8], position: usize, binary: bool) -> Option<()> uses alloc {
+    let rows = array_offsets(&doc,position)?;
+    if rows.len() > 10000 { return None; }
+    if binary {
+        let n = [rows.len() as u64];
+        words64_le(&mut out,&n);
+    }
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = array_offsets(&doc,rows[i])?;
+        if row.len() != 2 { return None; }
+        let p = unsigned(&doc,row[0])?;
+        let v = unsigned(&doc,row[1])?;
+        if v > 255 { return None; }
+        if binary {
+            let words = [p,v];
+            words64_le(&mut out,&words);
+        } else {
+            number(&mut out,p);
+            put(&mut out,b" ");
+            number(&mut out,v);
+            put(&mut out,b"\n");
+        }
+    }
+    Some(())
+}
+
+pub fn image(doc: &[u8]) -> Option<Vec<u8>> {
+    if doc.len() == 0 { return None; }
+    let mut out = writer();
+    image_rows(&mut out,&doc,0,false)?;
+    finish(out)
+}
+
+fn modes(doc: &[u8]) -> Option<Vec<u64>> uses alloc {
+    let rows = array_offsets(&doc,0)?;
+    if rows.len() != 10 { return None; }
+    let mut keys: Vec<u64> = vec_new();
+    let mut last = 0u64;
+    for i in 0usize..10 {
+        if i >= rows.len() { return None; }
+        let value = unsigned(&doc,rows[i])?;
+        if value > 15 || (i > 0 && value <= last) { return None; }
+        let space = vec_try_reserve(&mut keys,1);
+        if !space { return None; }
+        vec_push(&mut keys,value);
+        last = value;
+    }
+    Some(keys)
+}
+
+fn trial(doc: &[u8], full: &[usize], offset: usize) -> Option<Vec<usize>> uses alloc {
+    let index = unsigned(&doc,offset)?;
+    if index >= full.len() as u64 { return None; }
+    let i = index as usize;
+    if i >= full.len() { return None; }
+    let call = array_offsets(&doc,full[i])?;
+    if call.len() != 3 { return None; }
+    Some(call)
+}
+
+// Each child reads its reset mode and at most two back-to-back invocations.
+// A zero call count requests the initial state alone.
+pub fn wire(doc: &[u8], resets: &[u8]) -> Option<Vec<u8>> {
+    if doc.len() == 0 || resets.len() == 0 { return None; }
+    let plan = array_offsets(&doc,0)?;
+    if plan.len() != 3 { return None; }
+    let full = array_offsets(&doc,plan[0])?;
+    let schedule = array_offsets(&doc,plan[1])?;
+    let keys = modes(&resets)?;
+    let mut out = writer();
+    image_rows(&mut out,&doc,plan[2],true)?;
+    for i in 0usize..keys.len() {
+        if i >= keys.len() { return None; }
+        let mut seed = [0u64;68];
+        seed[0] = keys[i];
+        words64_le(&mut out,&seed);
+    }
+    for i in 0usize..schedule.len() {
+        if i >= schedule.len() { return None; }
+        let chain = array_offsets(&doc,schedule[i])?;
+        if chain.len() == 0 || chain.len() > 2 { return None; }
+        let mut row = [0u64;68];
+        row[1] = chain.len() as u64;
+        for phase in 0usize..chain.len() {
+            if phase >= chain.len() || phase >= 2 { return None; }
+            let call = trial(&doc,&full,chain[phase])?;
+            if call.len() != 3 { return None; }
+            let mode = unsigned(&doc,call[0])?;
+            if phase != 0 && mode != row[0] { return None; }
+            row[0] = mode;
+            let args = array_offsets(&doc,call[1])?;
+            if args.len() != 33 { return None; }
+            for k in 0usize..33 {
+                if k >= args.len() { return None; }
+                row[2+33*phase+k] = signed(&doc,args[k])? as% u64;
+            }
+        }
+        words64_le(&mut out,&row);
+    }
+    finish(out)
+}
+
+struct Seed {
+    mode: u64,
+    start: usize,
+    stop: usize,
+    fields: Vec<Span>,
+}
+
+fn snapshot(text: &[u8], pos: usize) -> Option<Span> {
+    let row = line(&text,pos)?;
+    if row.start != pos || row.end < row.start || row.end >= text.len() || row.end-row.start < 2 ||
+       text[row.end] != 10 || text[row.end-1] != 46 || text[row.end-2] != 32 { return None; }
+    Some(Span { start:row.start,end:row.end-2,next:row.next })
+}
+
+fn seed(text: &[u8], mode: u64, keys: &[u8], names: &[usize]) -> Option<Vec<Span>> uses alloc {
+    let fields = split_ranges(&text,b" reg ")?;
+    if fields.len() == 0 || fields.len()-1 != names.len() { return None; }
+    let mut header = writer();
+    number(&mut header,mode);
+    let expected = finish(header)?;
+    if fields[0].end > text.len() || !equal(&text[0..fields[0].end],&expected) { return None; }
+    for i in 0usize..names.len() {
+        if i >= names.len() || i+1 >= fields.len() { return None; }
+        let name = string(&keys,names[i])?;
+        let a = fields[i+1].start;
+        let b = fields[i+1].end;
+        if a >= b || b > text.len() { return None; }
+        let p = find(&text[a..b],b" ",0);
+        if p > b-a || !equal(&text[a..a+p],&name) { return None; }
+    }
+    Some(fields)
+}
+
+fn compare(out: &mut Writer, base: &[u8], seeds: &[Span], text: &[u8],
+           expected: &[u8], last: bool) -> Option<()> uses alloc {
+    let values = split_ranges(&text,b" reg ")?;
+    if values.len() != seeds.len() || values.len() == 0 { return None; }
+    let end = values[0].end;
+    if end > text.len() || expected.len() >= end || !starts_with(&text,&expected) { return None; }
+    if !equal(&text[expected.len()..end],b"-1") {
+        if !last || end-expected.len() != 1 { return None; }
+        let tag = text[end-1];
+        if tag != 49 && tag != 54 && tag != 55 { return None; }
+    }
+    put(&mut out,&text[0..end]);
+    for i in 1usize..values.len() {
+        if i >= values.len() || i >= seeds.len() { return None; }
+        let a = values[i].start;
+        let b = values[i].end;
+        let x = seeds[i].start;
+        let y = seeds[i].end;
+        if a >= b || b > text.len() || x >= y || y > base.len() { return None; }
+        if equal(&text[a..b],&base[x..y]) { continue; }
+        let p = find(&text[a..b],b" ",0);
+        let q = find(&base[x..y],b" ",0);
+        if p > b-a || q > y-x || !equal(&text[a..a+p],&base[x..x+q]) { return None; }
+        put(&mut out,b" reg ");
+        put(&mut out,&text[a..b]);
+    }
+    put(&mut out,b" .\n");
+    Some(())
+}
+
+fn header(doc: &[u8], call: &[usize], ordinal: usize, phase: usize) -> Option<Vec<u8>> uses alloc {
+    if call.len() != 3 { return None; }
+    let mode = unsigned(&doc,call[0])?;
+    let entry = string(&doc,call[2])?;
+    if find(&entry,b" end ",0) != entry.len() { return None; }
+    let mut h = writer();
+    number(&mut h,ordinal as u64);
+    put(&mut h,b" ");
+    number(&mut h,mode);
+    put(&mut h,b" ");
+    number(&mut h,phase as u64);
+    put(&mut h,b" ");
+    put(&mut h,&entry);
+    put(&mut h,b" end ");
+    finish(h)
+}
+
+fn select(seeds: &[Seed], mode: u64) -> Option<usize> {
+    for i in 0usize..seeds.len() {
+        if i >= seeds.len() { return None; }
+        if seeds[i].mode == mode { return Some(i); }
+    }
+    None
+}
+
+// Each unchanged register is implicit in the stored row. Changes are
+// relative to the initial state even for the second call in a pair.
+pub fn reduce(doc: &[u8], resets: &[u8], keys: &[u8], text: &[u8]) -> Option<Vec<u8>> {
+    if text.len() == 0 || find(&text,b"\0",0) < text.len() { return None; }
+    let plan = array_offsets(&doc,0)?;
+    if plan.len() != 2 { return None; }
+    let full = array_offsets(&doc,plan[0])?;
+    let schedule = array_offsets(&doc,plan[1])?;
+    let reset = modes(&resets)?;
+    let names = array_offsets(&keys,0)?;
+    let mut seeds: Vec<Seed> = vec_new();
+    let mut at = 0usize;
+    for i in 0usize..reset.len() {
+        if i >= reset.len() { return None; }
+        let row = snapshot(&text,at)?;
+        if row.start > row.end || row.end > text.len() || row.next > text.len() { return None; }
+        let fields = seed(&text[row.start..row.end],reset[i],&keys,&names)?;
+        let image = Seed { mode:reset[i],start:row.start,stop:row.end,fields:fields };
+        let room = vec_try_reserve(&mut seeds,1);
+        if !room { return None; }
+        vec_push(&mut seeds,image);
+        at = row.next;
+    }
+    let mut out = writer();
+    if at > text.len() { return None; }
+    put(&mut out,&text[0..at]);
+    put(&mut out,b"\0");
+    let mut ordinal = 0usize;
+    for i in 0usize..schedule.len() {
+        if i >= schedule.len() { return None; }
+        let chain = array_offsets(&doc,schedule[i])?;
+        if chain.len() == 0 || chain.len() > 2 { return None; }
+        for phase in 0usize..chain.len() {
+            if phase >= chain.len() { return None; }
+            let call = trial(&doc,&full,chain[phase])?;
+            if call.len() != 3 { return None; }
+            let mode = unsigned(&doc,call[0])?;
+            let index = select(&seeds,mode)?;
+            if index >= seeds.len() { return None; }
+            let a = seeds[index].start;
+            let b = seeds[index].stop;
+            let row = snapshot(&text,at)?;
+            if a > b || b > text.len() || row.start > row.end || row.end > text.len() { return None; }
+            let expected = header(&doc,&call,ordinal,phase)?;
+            compare(&mut out,&text[a..b],&seeds[index].fields,&text[row.start..row.end],
+                    &expected,phase+1 == chain.len())?;
+            ordinal = ordinal+%1;
+            at = row.next;
+        }
+    }
+    if at != text.len() { return None; }
+    finish(out)
+}

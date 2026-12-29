@@ -1,0 +1,506 @@
+// Confirm the SVE access-check boundary before trusting either decision graph.
+use std::bytes::copy;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::bytes::ends_with;
+use std::bytes::find;
+use std::bytes::occurrences;
+use std::byte_fields::trim_ascii;
+use std::byte_fields::identifier;
+use std::byte_pattern::search;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::c_tokens::numbered_bindings;
+use std::decimal::parse_u64;
+use std::decimal::digits;
+use std::file_args::read_argument;
+use std::json::item;
+use std::json::is_value;
+use std::json::count;
+use std::json_string::encode;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::json_text::compact;
+use std::source_text::unique_declaration;
+use std::source_text::words;
+use std::template::render;
+use std::template::render_two;
+
+fn code_name(s: &[u8]) -> Option<()> {
+    let name = identifier(&s,0)?;
+    if name.start != 0 || name.end != s.len() { return None; }
+    Some(())
+}
+
+fn sail(text: &[u8], key: &[u8]) -> Option<Vec<u8>> uses alloc {
+    code_name(&key)?;
+    let label = concat(b"function ",&key)?;
+    if equal(&key,b"HaveEL") {
+        let body = unique_declaration(&text,&label,false)?;
+        if !equal(&body,b"function HaveEL(el) = true") { return None; }
+        return Some(body);
+    }
+    let body = unique_declaration(&text,&label,true)?;
+    let i = find(&body,b"=",0);
+    if i <= label.len() || i >= body.len() || body[label.len()] != 32 ||
+       !starts_with(&body[i-1..body.len()],b" = {") { return None; }
+    Some(body)
+}
+
+fn field_range(source: &[u8], bank: &[u8], name: &[u8], low: u64, width: u64)
+    -> Option<()> uses alloc
+{
+    let bits = if equal(&bank,b"EDSCR") { 32u64 } else { 64u64 };
+    if width == 0 || low >= bits || width > bits-low { return None; }
+    let n = digits(bits)?;
+    let label = render_two(b"bitfield @0@_Type : bits(@1@) =",&bank,&n)?;
+    let i = find(&source,&label,0);
+    if i >= source.len() || label.len() >= source.len()-i || i > 0 && source[i-1] != 10 ||
+       find(&source,&label,i+1) != source.len() { return None; }
+    let start = i+label.len();
+    let brace = find(&source,b"{",start);
+    if brace < start || brace >= source.len() { return None; }
+    let space = trim_ascii(&source[start..brace]);
+    if space.start != space.end { return None; }
+    let end = find(&source,b"}",brace);
+    if end <= brace || end >= source.len() { return None; }
+    let fields = copy(&source[brace+1..end])?;
+    let pattern = concat(&name,b" : @d@..@d@")?;
+    let hit = search(&fields,&pattern,0)?;
+    if hit.captures.len() != 2 || hit.start >= fields.len() || hit.end > fields.len() ||
+       parse_u64(&hit.captures[0])? != low+width-1 || parse_u64(&hit.captures[1])? != low { return None; }
+    if hit.start > 0 {
+        let c = fields[hit.start-1];
+        if c == 95 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c >= 48 && c <= 57 { return None; }
+    }
+    let other = search(&fields,&pattern,hit.end)?;
+    if other.start < fields.len() { return None; }
+    Some(())
+}
+
+fn getter(out: &mut Writer, d: &[u8], row: usize, source: &[u8], template: &[u8])
+    -> Option<()> uses alloc
+{
+    if count(&d,row)? != 5 { return None; }
+    let bank = string(&d,item(&d,row,0))?;
+    let name = string(&d,item(&d,row,1))?;
+    code_name(&bank)?;
+    code_name(&name)?;
+    let low = unsigned(&d,item(&d,row,2))?;
+    let width = unsigned(&d,item(&d,row,3))?;
+    field_range(&source,&bank,&name,low,width)?;
+    let key = render_two(b"\"z_get_@0@_Type_@1@\": [",&bank,&name)?;
+    let values = [bank,name,digits(low)?,digits(width)?];
+    let expected = render(&template,&values)?;
+    let actual = string(&d,item(&d,row,4))?;
+    let families = b"zcbz3 zgaz3 end_function_ end_block_exception_";
+    let bindings = numbered_bindings(&expected,&actual,&families)?;
+    if bindings != 4 { return None; }
+    put(&mut out,&key);
+    number(&mut out,low);
+    put(&mut out,b",");
+    number(&mut out,width);
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn project(d: &[u8], source: &[u8], template: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let functions = array_offsets(&d,item(&d,0,0))?;
+    let fields = array_offsets(&d,item(&d,0,1))?;
+    let implementation = sail(&source,b"__IMPDEF_boolean")?;
+    let tokens = words(&implementation)?;
+    let choices = sail(&source,b"ImpDefBool")?;
+    if !equal(&tokens,b"function __IMPDEF_boolean x = { return(ImpDefBool(x)) }") ||
+       occurrences(&choices,b"\"EL3 trap priority when SDD == '1'\"") != 1 ||
+       occurrences(&choices,b"else if x == \"EL3 trap priority when SDD == '1'\" then {\n        return(false)") != 1 {
+        return None;
+    }
+    let mut out = writer();
+    put(&mut out,b"[{");
+    for i in 0usize..functions.len() {
+        if i >= functions.len() { return None; }
+        let name = string(&d,functions[i])?;
+        let body = sail(&source,&name)?;
+        let quoted = encode(&body)?;
+        if i != 0 { put(&mut out,b","); }
+        put_json(&mut out,&d,functions[i])?;
+        put(&mut out,b":");
+        put(&mut out,&quoted);
+    }
+    put(&mut out,b"},{");
+    for i in 0usize..fields.len() {
+        if i >= fields.len() { return None; }
+        if i != 0 { put(&mut out,b","); }
+        getter(&mut out,&d,fields[i],&source,&template)?;
+    }
+    put(&mut out,b"}]");
+    finish(out)
+}
+
+// Each state bit describes the incoming exception latch. A helper may
+// have raised the latch before a test. A forced transfer cannot clear it.
+fn forward(states: &mut [u8], pc: usize, dest: usize, flags: u8) -> Option<()> {
+    if dest <= pc || dest >= states.len() { return None; }
+    states[dest] = states[dest] | flags;
+    Some(())
+}
+
+fn explore(out: &mut Writer, d: &[u8], data: usize, debug: bool) -> Option<()> uses alloc {
+    let body = string(&d,item(&d,data,0))?;
+    if !ends_with(&body,b"    EndOfInstruction()\n}") { return None; }
+    let returns = occurrences(&body,b"return(");
+    if debug {
+        if returns != 0 { return None; }
+    } else {
+        let branch = b"AArch64_TakeExceptionInDebugState(target_el, exception_in);\n        return()";
+        if returns != 1 || find(&body,&branch,0) == body.len() { return None; }
+    }
+    let code = array_offsets(&d,item(&d,data,1))?;
+    let mut states: Vec<u8> = vec_new();
+    for i in 0usize..code.len() {
+        let ok = vec_try_reserve(&mut states,1);
+        if !ok { return None; }
+        vec_push(&mut states,if i == 0 { 1u8 } else { 0u8 });
+    }
+    let mut stop = false;
+    let mut call = false;
+    let mut exit = code.len();
+    let mut seen = 0usize;
+    for i in 0usize..code.len() {
+        if i >= states.len() || i >= code.len() { return None; }
+        let mut flags = states[i];
+        if flags == 0 { continue; }
+        if seen > usize::MAX-2 { return None; }
+        seen += if flags == 3 { 2usize } else { 1usize };
+        let row = code[i];
+        let op = item(&d,row,0);
+        let arg = item(&d,row,1);
+        let rhs = item(&d,row,2);
+        if is_value(&d,op,b"\"return\"") {
+            if flags != 2 || exit < code.len() { return None; }
+            exit = i;
+        } else if is_value(&d,op,b"\"jump\"") {
+            let target = unsigned(&d,arg)? as usize;
+            forward(&mut states,i,target,flags)?;
+        } else if is_value(&d,op,b"\"test\"") {
+            let target = unsigned(&d,rhs)? as usize;
+            if is_value(&d,arg,b"[\"var\",\"have_exception\"]") {
+                forward(&mut states,i,i+1,2)?;
+                if flags != 2 { forward(&mut states,i,target,1)?; }
+            } else {
+                forward(&mut states,i,i+1,flags)?;
+                forward(&mut states,i,target,flags)?;
+            }
+        } else {
+            if is_value(&d,op,b"\"assign\"") {
+                if is_value(&d,arg,b"\"have_exception\"") { return None; }
+                if is_value(&d,item(&d,rhs,0),b"\"call\"") {
+                    let callee = item(&d,rhs,1);
+                    if is_value(&d,callee,b"\"zEndOfInstruction\"") {
+                        stop = true;
+                        flags = 2;
+                    } else if is_value(&d,callee,b"\"zAArch64_TakeExceptionInDebugState\"") {
+                        if debug { return None; }
+                        call = true;
+                        flags = 2;
+                    }
+                }
+            }
+            forward(&mut states,i,i+1,flags)?;
+        }
+    }
+    if exit == code.len() || !stop || !debug && !call { return None; }
+    put(&mut out,b"[");
+    number(&mut out,code.len() as u64);
+    put(&mut out,b",");
+    number(&mut out,seen as u64);
+    put(&mut out,b",[");
+    number(&mut out,exit as u64);
+    put(&mut out,b"],[");
+    if call { put(&mut out,b"\"AArch64_TakeExceptionInDebugState\","); }
+    put(&mut out,b"\"EndOfInstruction\"]]");
+    Some(())
+}
+
+fn transfers(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if count(&d,0)? != 3 { return None; }
+    let end = item(&d,0,0);
+    let text = string(&d,item(&d,end,0))?;
+    let body = words(&text)?;
+    let code = array_offsets(&d,item(&d,end,1))?;
+    if !equal(&body,b"function EndOfInstruction () = { throw(Error_ExceptionTaken()) }") ||
+       code.len() != 12 ||
+       !is_value(&d,code[3],b"[\"eval\",[\"call\",\"zError_ExceptionTaken\",[[\"ref\",\"zgaz3123\"],[\"var\",\"UNIT\"]]]]") ||
+       !is_value(&d,code[4],b"[\"eval\",[\"call\",\"COPY:zexception\",[[\"var\",\"current_exception\"],[\"var\",\"zgaz3123\"]]]]") ||
+       !is_value(&d,code[5],b"[\"assign\",\"have_exception\",[\"var\",\"true\"],false]") ||
+       !is_value(&d,code[8],b"[\"jump\",11]") ||
+       !is_value(&d,code[11],b"[\"return\",[\"var\",\"UNIT\"]]") { return None; }
+    let mut out = writer();
+    put(&mut out,b"{\"AArch64_TakeExceptionInDebugState\":");
+    explore(&mut out,&d,item(&d,0,1),true)?;
+    put(&mut out,b",\"AArch64_TakeException\":");
+    explore(&mut out,&d,item(&d,0,2),false)?;
+    put(&mut out,b"}");
+    finish(out)
+}
+
+// Interpret the two short reads over symbols for the incoming EDSCR and
+// PC. An opaque payload is sufficient for EDSCR[30:29]. Its value cannot
+// affect SDD or STATUS, but the base, destination and range must agree.
+// Cell kinds: uninitialized, integer, true, unit, EDSCR, PC, updated
+// EDSCR, selected PC, opaque data, location string.
+#[derive(Copy)]
+struct Cell {
+    kind: u8,
+    n: u64,
+    width: u64,
+}
+
+fn symbol(kind: u8) -> Cell {
+    Cell { kind:kind, n:0, width:0 }
+}
+
+fn integer(n: u64) -> Cell {
+    Cell { kind:1, n:n, width:0 }
+}
+
+fn value(v: Cell) -> Option<u64> {
+    if v.kind != 1 || v.width != 0 { return None; }
+    Some(v.n)
+}
+
+struct Frame {
+    names: Pool,
+    cells: Vec<Cell>,
+}
+
+fn lookup(env: &Frame, key: &[u8]) -> Option<Cell> {
+    let i = locate(&env.names,&key)?;
+    if i >= env.cells.len() || env.cells[i].kind == 0 { return None; }
+    Some(env.cells[i])
+}
+
+fn store(env: &mut Frame, key: &[u8], v: Cell, fresh: bool) -> Option<()> uses alloc {
+    if !fresh && ends_with(&key,b".zbits") {
+        if !equal(&key,b"zghz31121.zbits") { return None; }
+        let i = locate(&env.names,b"zghz31121")?;
+        if i >= env.cells.len() { return None; }
+        env.cells[i] = v;
+        return Some(());
+    }
+    if !fresh && locate(&env.names,&key) == None {
+        if !starts_with(&key,b"zghz3") || key.len() <= 5 { return None; }
+        let n = parse_u64(&key[5..key.len()])?;
+    }
+    let i = intern(&mut env.names,&key)?;
+    if i == env.cells.len() {
+        let room = vec_try_reserve(&mut env.cells,1);
+        if !room { return None; }
+        vec_push(&mut env.cells,v);
+    } else {
+        if i >= env.cells.len() { return None; }
+        env.cells[i] = v;
+    }
+    Some(())
+}
+
+fn operation(k: &[u8], a: &[Cell]) -> Option<Cell> {
+    if a.len() == 1 && (equal(&k,b"UINT64_C") || equal(&k,b"INT64_C") ||
+       equal(&k,b"COPY:sail_int") || equal(&k,b"CONVERT_OF:mach_int:sail_int") ||
+       equal(&k,b"CONVERT_OF:sail_int:mach_int") || equal(&k,b"z__id")) { return Some(a[0]); }
+    if a.len() == 2 {
+        if equal(&k,b"CONVERT_OF:lbits:sbits") || equal(&k,b"CONVERT_OF:sbits:lbits") ||
+           equal(&k,b"CONVERT_OF:fbits:lbits") || equal(&k,b"CONVERT_OF:fbits:sbits") {
+            if a[1].kind != 2 { return None; }
+            return Some(a[0]);
+        }
+        if equal(&k,b"eq_int") { return Some(integer(if value(a[0])? == value(a[1])? { 1 } else { 0 })); }
+        if equal(&k,b"sub_int") {
+            let x = value(a[0])?;
+            let y = value(a[1])?;
+            if y > x { return None; }
+            return Some(integer(x-y));
+        }
+        if equal(&k,b"safe_rshift") { return Some(symbol(8)); }
+        if equal(&k,b"sail_assert") && a[0].kind == 2 && a[1].kind == 9 { return Some(symbol(3)); }
+    }
+    if a.len() == 3 && (equal(&k,b"CONVERT_OF:lbits:fbits") || equal(&k,b"CONVERT_OF:sbits:fbits")) {
+        if a[2].kind != 2 || a[0].width != 0 { return None; }
+        return Some(Cell { kind:a[0].kind, n:a[0].n, width:value(a[1])? });
+    }
+    if equal(&k,b"vector_update_subrange_lbits") && a.len() == 4 && a[0].kind == 4 &&
+       a[0].width == 32 && value(a[1])? == 30 && value(a[2])? == 29 { return Some(symbol(6)); }
+    if equal(&k,b"vector_subrange_lbits") && a.len() == 3 && a[0].kind == 5 &&
+       a[0].width == 64 && value(a[1])? == 63 && value(a[2])? == 0 { return Some(symbol(7)); }
+    None
+}
+
+fn evaluate(env: &mut Frame, d: &[u8], pos: usize, depth: usize) -> Option<Cell>
+    uses alloc
+    decreases depth
+{
+    if depth == 0 { return None; }
+    let op = item(&d,pos,0);
+    let arg = item(&d,pos,1);
+    if is_value(&d,op,b"\"var\"") {
+        let key = string(&d,arg)?;
+        if equal(&key,b"zghz31121.zbits") { return lookup(&env,b"zghz31121"); }
+        if equal(&key,b"true") { return Some(symbol(2)); }
+        if equal(&key,b"UNIT") { return Some(symbol(3)); }
+        if equal(&key,b"UINT64_MAX") { return Some(symbol(8)); }
+        return lookup(&env,&key);
+    }
+    if is_value(&d,op,b"\"lit\"") {
+        let text = string(&d,arg)?;
+        return Some(integer(parse_u64(&text)?));
+    }
+    if is_value(&d,op,b"\"string\"") { return Some(symbol(9)); }
+    let right = item(&d,pos,2);
+    if is_value(&d,op,b"\"-\"") || is_value(&d,op,b"\">>\"") || is_value(&d,op,b"\"&\"") ||
+       is_value(&d,op,b"\"+\"") || is_value(&d,op,b"\">\"") {
+        let left_value = evaluate(&mut env,&d,arg,depth-1)?;
+        let right_value = evaluate(&mut env,&d,right,depth-1)?;
+        return Some(symbol(8));
+    }
+    if !is_value(&d,op,b"\"call\"") { return None; }
+    let key = string(&d,arg)?;
+    let args = array_offsets(&d,right)?;
+    let pointer = args.len() > 0 && is_value(&d,item(&d,args[0],0),b"\"ref\"");
+    let start = if pointer { 1usize } else { 0usize };
+    if start > args.len() || args.len()-start > 4 { return None; }
+    let mut values = [symbol(0);4];
+    for i in start..args.len() {
+        if i < start || i-start >= 4 || i >= args.len() { return None; }
+        let child = evaluate(&mut env,&d,args[i],depth-1)?;
+        values[i-start] = child;
+    }
+    let result_cell = if starts_with(&key,b"CREATE:") || starts_with(&key,b"RECREATE:") ||
+                         starts_with(&key,b"KILL:") {
+        if !pointer || args.len() != 1 { return None; }
+        symbol(0)
+    } else {
+        if start > args.len() || args.len()-start > 4 { return None; }
+        operation(&key,&values[0..args.len()-start])?
+    };
+    if !pointer { return Some(result_cell); }
+    if args.len() == 0 { return None; }
+    let name = string(&d,item(&d,args[0],1))?;
+    store(&mut env,&name,result_cell,false)?;
+    Some(symbol(3))
+}
+
+fn trace(d: &[u8], data: usize, debug: bool) -> Option<()> uses alloc {
+    let mut env = Frame { names:pool(), cells:vec_new() };
+    let code = array_offsets(&d,item(&d,data,2))?;
+    let args = item(&d,data,1);
+    let dest = string(&d,item(&d,item(&d,args,0),1))?;
+    if debug {
+        let mut register = 0usize;
+        let mut update = 0usize;
+        for i in 0usize..code.len() {
+            if i >= code.len() || register > 1 || update > 1 { return None; }
+            if is_value(&d,item(&d,code[i],0),b"\"assign\"") {
+                let name = item(&d,code[i],1);
+                if is_value(&d,name,b"\"zghz31121\"") { register += 1; }
+                if is_value(&d,name,b"\"zghz31121.zbits\"") { update += 1; }
+            }
+        }
+        if register != 1 || update != 1 { return None; }
+        store(&mut env,b"z_EDSCR",symbol(4),true)?;
+        store(&mut env,b"zMDCCSR_EL0.zbits",symbol(8),true)?;
+    } else {
+        store(&mut env,&dest,symbol(0),true)?;
+        store(&mut env,b"z_PC",symbol(5),true)?;
+        store(&mut env,b"zN",integer(64),true)?;
+    }
+    let mut pc = 0usize;
+    while pc < code.len() decreases code.len()-pc {
+        let row = code[pc];
+        let op = item(&d,row,0);
+        let arg = item(&d,row,1);
+        let rhs = item(&d,row,2);
+        let mut next = pc+1;
+        if is_value(&d,op,b"\"declare\"") {
+            let name = string(&d,arg)?;
+            store(&mut env,&name,symbol(0),true)?;
+        } else if is_value(&d,op,b"\"assign\"") {
+            let name = string(&d,arg)?;
+            let v = evaluate(&mut env,&d,rhs,64)?;
+            store(&mut env,&name,v,false)?;
+        } else if is_value(&d,op,b"\"jump\"") {
+            next = unsigned(&d,arg)? as usize;
+        } else if is_value(&d,op,b"\"test\"") {
+            let v = evaluate(&mut env,&d,arg,64)?;
+            if value(v)? == 0 { next = unsigned(&d,rhs)? as usize; }
+        } else if is_value(&d,op,b"\"eval\"") {
+            let v = evaluate(&mut env,&d,arg,64)?;
+        } else if is_value(&d,op,b"\"return\"") {
+            let v = evaluate(&mut env,&d,arg,64)?;
+            if debug && v.kind == 6 { return Some(()); }
+            if debug { return None; }
+            break;
+        } else { return None; }
+        if next <= pc || next > code.len() { return None; }
+        pc = next;
+    }
+    if debug { return None; }
+    let result_cell = lookup(&env,&dest)?;
+    if result_cell.kind != 7 { return None; }
+    Some(())
+}
+
+fn matches_source(d: &[u8], pos: usize, expected: &[u8]) -> Option<()> uses alloc {
+    let raw = string(&d,pos)?;
+    let actual = words(&raw)?;
+    if !equal(&actual,&expected) { return None; }
+    Some(())
+}
+
+fn boundary(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let data = array_offsets(&d,0)?;
+    if data.len() != 7 { return None; }
+    matches_source(&d,data[0],b"function EDSCR_read () = { r : EDSCR_Type = _EDSCR; r.bits[30 .. 29] = Slice(MDCCSR_EL0.bits, 29, 2); return(r) }")?;
+    matches_source(&d,data[1],b"function ThisInstrAddr N = { assert(N == 64 | N == 32 & UsingAArch32()); return(_PC[N - 1 .. 0]) }")?;
+    matches_source(&d,data[2],b"function ExceptionSyndrome exceptype = { r : ExceptionRecord = undefined; r.exceptype = exceptype; r.syndrome = Zeros(25); r.syndrome2 = Zeros(24); r.vaddress = Zeros(64); r.ipavalid = false; r.NS = 0b0; r.ipaddress = Zeros(56); r.paddress.paspace = __UNKNOWN_PASpace(); r.paddress.address = __UNKNOWN_bits(56); r.trappedsyscallinst = false; return(r) }")?;
+    let debug = string(&d,data[3])?;
+    let syndrome = string(&d,data[4])?;
+    if find(&debug,b"zghz31121 = z_EDSCR;",0) == debug.len() ||
+       find(&debug,b"return zghz31121;",0) == debug.len() ||
+       find(&syndrome,b"zghz33691.zexceptype = zexceptype;",0) == syndrome.len() ||
+       find(&syndrome,b"zghz33691.zsyndrome = UINT64_C(0b0000000000000000000000000);",0) == syndrome.len() ||
+       find(&syndrome,b"return zghz33691;",0) == syndrome.len() { return None; }
+    trace(&d,data[5],true)?;
+    trace(&d,data[6],false)?;
+    copy(b"ok")
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs {
+    let mode = std::file_args::path_argument(1)?;
+    let raw = read_argument(2,8388608)?;
+    let data = compact(&raw)?;
+    if equal(&mode,b"project") {
+        let text = read_argument(3,67108864)?;
+        let template = read_argument(4,65536)?;
+        return project(&data,&text,&template);
+    }
+    if equal(&mode,b"boundary") { return boundary(&data); }
+    if equal(&mode,b"exits") { return transfers(&data); }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(out) => { print_bytes(&out); 0 },
+        None => { eprint_bytes(b"invalid SVE exception boundary\n"); 1 },
+    }
+}

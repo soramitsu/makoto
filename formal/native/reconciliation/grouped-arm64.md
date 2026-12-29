@@ -944,11 +944,11 @@ with Path(sys.argv[3]).open("xb") as f:
 PY
 sh "$d/sail_heap_epoch.sh" --build "$work/steps/model" --request "$work/request" \
   --output "$work/epoch" --mutations
-"$py" -OB "$d/heap_certificate.py" --heap "$work/epoch/heap.bin" --samples 2 \
+sh "$d/heap_certificate.sh" --heap "$work/epoch/heap.bin" --samples 2 \
   --epoch --lean-bin "$LEAN_BIN" --output "$work/epoch-proof"
 sh "$d/heap_witnesses/test.sh"
 MAKOTO_TEST_HEAP_LEAN="$work/epoch-proof/lean" MAKOTO_TEST_LEAN_BIN="$LEAN_BIN" \
-  MAKOTO_TEST_EPOCH_RUN="$work/epoch" "$py" -OB "$d/heap_certificate.py" --controls
+  MAKOTO_TEST_EPOCH_RUN="$work/epoch" sh "$d/heap_certificate.sh" --controls
 ```
 
 The API and allocator observations do not expose GMP internals.
@@ -967,12 +967,12 @@ instruction. To recheck an existing capture, omit both `--build` and
 
 ```sh
 sh "$d/heap_guards/test.sh"
-"$py" -OB "$d/sail_heap_transient.py" --build "$work/steps/model" \
+sh "$d/sail_heap_transient.sh" --build "$work/steps/model" \
   --request "$work/request" --run "$work/transient" --output "$work/transient-proof" \
   --lean-bin "$LEAN_BIN"
 MAKOTO_TEST_TRANSIENT_RUN="$work/transient" \
   MAKOTO_TEST_TRANSIENT_LEAN="$work/transient-proof/lean" \
-  MAKOTO_TEST_LEAN_BIN="$LEAN_BIN" "$py" -OB "$d/sail_heap_transient.py" --controls
+  MAKOTO_TEST_LEAN_BIN="$LEAN_BIN" sh "$d/sail_heap_transient.sh" --controls
 sh "$d/sail_heap_gmp.sh" --build "$work/steps/model" \
   --request "$work/request" --run "$work/gmp-resize" --output "$work/gmp-proof" \
   --lean-bin "$LEAN_BIN" --mutations
@@ -982,7 +982,7 @@ The [transient observer](sail_heap_transient.h) records allocations,
 retirements, both halves of a resize and the vector and long-bit guards
 between samples. The [Makoto checker](heap_guards/README.md) checks both
 allocation tables and their address-independent digests. It chooses 21
-changes and checks each diagnostic from the [reader](sail_heap_transient.py),
+changes and checks each diagnostic from the [reader](sail_heap_transient.sh),
 which reconstructs the whole allocation table at the second boundary.
 [HeapTransient](HeapTransient.lean)
 checks the register rows and lifetimes touched by the probes. It checks

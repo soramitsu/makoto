@@ -7,7 +7,7 @@ routine, all eight body families, and four kinds of saved-register loan.
 Changed function bounds, a missing failure site, incorrect stack offsets,
 incomplete or repeated claims and a missing compressor call must fail.
 
-[The guard host](../guard_package.py) binds the image to its Core and
+[The guard body checker](../guard_bodies/README.md) binds the image to its Core and
 supplies the independent instruction decoder's observations. The Makoto
 scanner partitions functions into blocks of up to 80 instructions and
 checks each failure site against the complete code stream. The generated
@@ -23,7 +23,7 @@ writing reports. Use the root of the existing guard proof directory as
 `guards` for these commands.
 
 ```sh
-python3 -B formal/native/release/guard_package.py "$image" "$core" "$work/bodies" --mode bodies --proofs "$guards"
+sh formal/native/release/failure_flow.sh --mode bodies "$image" "$core" "$work/bodies" "$guards"
 python3 -B formal/native/release/link_slot_memory_package.py --loans-only "$image" "$guards" "$work/loans"
 ```
 
@@ -32,7 +32,8 @@ The loan command expects `bodies` inside the guard archive. The complete
 
 ## Failure exclusion
 
-The `flow` mode consumes the complete text section, the decoded entries,
+The [guard observer](../guard_observer/README.md) supplies the `flow`
+mode with the complete text section, the decoded entries,
 imports and stack probes, and the independent guard observations. It
 matches each gate to a normal-return proof and checks each failure call's
 actual instruction and target. The gate model excludes transfers into
@@ -44,9 +45,9 @@ With the control bounds in `control` and all eight body groups, reload
 proofs and normal-return proofs in `guards`, run these commands.
 
 ```sh
-python3 -B formal/native/release/failure_flow.py --mode flow "$image" "$work/flow" "$control" "$guards"
-python3 -B formal/native/release/failure_flow.py --mode linked "$work/flow" "$guards" "$control" "$work/linked"
-python3 -B formal/native/release/failure_flow.py --mode typed "$work/flow" "$work/linked" "$guards" "$control" "$work/typed"
+sh formal/native/release/failure_flow.sh --mode flow "$image" "$work/flow" "$control" "$guards"
+sh formal/native/release/failure_flow.sh --mode linked "$work/flow" "$guards" "$control" "$work/linked"
+sh formal/native/release/failure_flow.sh --mode typed "$work/flow" "$work/linked" "$guards" "$control" "$work/typed"
 ```
 
 The `protected` mode joins the body, reload, normal, flow, linked and

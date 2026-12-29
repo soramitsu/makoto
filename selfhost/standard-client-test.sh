@@ -18,15 +18,25 @@ makoto = "0.2.0"
 [capabilities]
 alloc = true
 EOF
+total=0
 run() {
     "$driver" lock "$tmp" > "$tmp/pin"
     "$driver" locked "$tmp" "$tmp/pin" > "$tmp/input"
-    [ "$(grep -c '^#file ' "$tmp/input")" -eq "$1" ]
+    modules=$(grep -c '^#file ' "$tmp/input" || :)
+    if [ "$modules" != "$1" ]; then
+        echo "Standard client resolved $modules of $1 expected modules." >&2
+        exit 1
+    fi
     "$driver" build-locked "$tmp" "$tmp/pin" > "$tmp/normal.c"
     "$driver" build-checked-locked "$tmp" "$tmp/pin" > "$tmp/checked.c"
     "$checked" < "$tmp/input" > "$tmp/direct.c"
     cmp "$tmp/checked.c" "$tmp/direct.c"
-    [ "$(grep -c '^m_bool admitted=1;' "$tmp/checked.c")" -eq "$2" ]
+    examples=$(grep -c '^m_bool admitted=1;' "$tmp/checked.c" || :)
+    if [ "$examples" != "$2" ]; then
+        echo "Standard client emitted $examples of $2 expected examples." >&2
+        exit 1
+    fi
+    total=$((total + examples))
     for mode in normal checked; do
         for test in 0 1; do
             set -- -std=c11 -Werror=return-type -Werror=incompatible-pointer-types
@@ -75,6 +85,7 @@ fn main() uses alloc {
     }
 }
 EOF
+# byte_writer (75), bytes (59), hex (49), json (38) and little_endian (42).
 run 5 263
 cat > "$tmp/src/main.mkt" <<'EOF'
 use std::byte_fields::Span;
@@ -104,5 +115,6 @@ fn main() {
     assert output[3] == 2;
 }
 EOF
-run 4 347
-echo 'Locked comparison, writer, field, source text and endian clients passed with 614 checked examples.'
+# byte_fields (142), source_text (109), bytes (59) and little_endian (42).
+run 4 352
+echo "Locked comparison, writer, field, source text and endian clients passed with $total checked examples."

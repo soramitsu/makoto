@@ -89,11 +89,12 @@ literal_rup() (
     "$checker" "$cnf" "$proof" >/dev/null
 )
 
+# A fourth argument adds the caller's checked dependency directories.
 literal_lean() (
     folder=$1
     module=$2
     replay=$3
-    export LEAN_PATH="$folder"
+    export LEAN_PATH="$folder${4:+:$4}"
     cd "$formal"
     if [ "$replay" != plain ]; then
         export MAKOTO_CORE_LRAT_DIR="$folder"

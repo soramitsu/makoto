@@ -1,0 +1,41 @@
+/// A classified instruction. Family zero uses the ordinary hardware
+/// result. Families 1..4 select SM3, SM4, I8MM and BF16 respectively.
+pub struct Instruction {
+    pub family: u8,
+    pub variant: u8,
+    pub word: u32,
+    pub indexed: bool,
+}
+
+pub fn classify(name: &[u8], word: u32, indexed: bool) -> Option<Instruction>
+    ensures match result { Some(op) => op.family <= 4 && op.word == word && op.indexed == indexed, None => true, };
+
+example classify(b"usdot",4,true) forbids Some(Instruction { family:3,variant:3,word:4,indexed:false });
+example classify(b"sm3bad",0,true) admits None;
+example classify(b"bfother",1,false) admits None;
+example classify(b"sm4e",12,false) admits Some(Instruction { family:2,variant:0,word:12,indexed:false });
+example classify(b"usdot",4,true) admits Some(Instruction { family:3,variant:3,word:4,indexed:true });
+example classify(b"bfcvt",0,false) admits Some(Instruction { family:4,variant:0,word:0,indexed:false });
+
+/// V0 for a non-BF16 extension on a complete 15-word input frame.
+pub fn evaluate(op: &Instruction, frame: &[u8]) -> Option<[u64;2]>
+    ensures match result { Some(_) => frame.len() == 120 && op.family > 0 && op.family < 4, None => true, };
+
+example evaluate(Instruction { family:1,variant:0,word:0,indexed:false },[0u8;120]) admits Some([0,0]);
+example evaluate(Instruction { family:3,variant:1,word:0,indexed:false },[0u8;119]) admits None;
+example evaluate(Instruction { family:4,variant:1,word:0,indexed:false },[0u8;120]) forbids Some([0,0]);
+
+/// BF16 inputs and V0 outputs with sign cases 0, 1 and 2 denoting
+/// all zeros, the input vector and the negated input vector.
+pub fn frame(k: u32, converting: bool) -> Option<[u64;15]>
+    ensures match result { Some(_) => k <= 2, None => true, };
+
+pub fn bf(op: &Instruction, k: u32) -> Option<[u64;2]>
+    ensures match result { Some(_) => op.family == 4 && k <= 2, None => true, };
+
+example frame(3,false) forbids Some([0u64;15]);
+example frame(3,false) admits None;
+example frame(0,false) admits Some([0,0,0,0,0,0,0,0,0,0,0,0,9,0,0]);
+example bf(Instruction { family:4,variant:0,word:0,indexed:false },1) admits Some([0xbf80,0]);
+example bf(Instruction { family:4,variant:0,word:0,indexed:false },2) admits Some([0x3f80,0]);
+example bf(Instruction { family:4,variant:4,word:0,indexed:false },3) forbids Some([0,0]);

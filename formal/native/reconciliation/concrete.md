@@ -48,7 +48,7 @@ The [native driver](concrete_trace.c) uses a fork per invocation from
 a single initialized parent. An [independent link](concrete_trace.py)
 calls each original symbol twice in the pinned object. Any failed process,
 assertion, non-unit normal return, inconsistent duplicate or changed
-observation fails qualification. The [initial register reader](concrete_initial.py)
+observation fails qualification. The [initial register reader](initial_bank/README.md)
 executes the same assignment prefix in fresh children. It exports 1,329
 registers for each of ten initialization modes and checks both GIC option
 registers are `None`. The interpreter reverses the storage order for
@@ -121,13 +121,15 @@ recorded comparisons. Use the original reader for the frozen packet.
 The [current reader](packets/README.md) builds the Makoto checker locally
 and requires matching source hashes. Set `KAMOTSU` to an absolute path
 to a Kamotsu built from this checkout. Run the offline fixtures for the
-[ABI](concrete_abi/README.md), [Sail declarations](typed_calls/README.md)
-and [RAM recorder](ram_trials/README.md) without the large packet.
+[ABI](concrete_abi/README.md), [Sail declarations](typed_calls/README.md),
+[RAM recorder](ram_trials/README.md) and [initial state](initial_bank/README.md)
+without the large packet.
 
 ```sh
 q=target/services-02
 root="$q/qualification-concrete-20261222"
 d=formal/native/reconciliation
+sh "$d/initial_bank/test.sh"
 python3.12 -OBS "$d/semantics_packet.py" --stage concrete "$root" --jobs 3
 ```
 

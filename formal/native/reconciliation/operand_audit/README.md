@@ -26,6 +26,9 @@ Locally added sources cannot replace inherited modules.
 | `--run-arithmetic` | [Generate the integer range lemmas](../execution-write-arithmetic.md) and check the three signed shifts |
 | `--run-closure` | Assemble the [closed argument programs](../operand_catalog/README.md) from all three operand families |
 | `--run-entry` | Match [helper replies and condition reads](../execution-sites.md) to their call coordinates |
+| `--run-paths` | [Match guarded events, throws and selector assertions](../decoder_paths/README.md) in instruction order |
+| `--run-primitive` | [Bind 36 early uses of IT state and low-bit scans](../primitive_sites/README.md) to earlier proof rows |
+| `--run-observe` | [Resolve register reads and MOPS checks](../observations/README.md) before matching inner helper requests |
 | `--run-requests` | [Pair early helper requests](../request_sites/README.md) and render their Lean source |
 | `--run-lengths` | [Check decoder selector trees](../length_selectors/README.md) and join each arm to its ordered execution site |
 | `--run-returns` | [Check pending transfers](../decoder_exits/README.md) and render the return graph and summaries |
@@ -34,6 +37,7 @@ Locally added sources cannot replace inherited modules.
 | `--run-plain` | Scan writes, locals and scalar guards for [4,817 programs](../site_tables/README.md) |
 | `--run-guarded` | Match 71 guarded sites to early paths |
 | `--run-builtin` | Resolve the helper rules at 330 further sites |
+| `--run-availability` | [Match 339 reply sites](../inner-replies.md) and check the four families cover all 11,235 calls |
 | `--run-invocation` | Select [11,235 ordered witnesses](../site_tables/README.md) |
 | `--run-selected` | Check four feature slots in the generated Arm feature order |
 | `--run-realized` | Combine the four [early helper proofs](../inner-paths.md) |

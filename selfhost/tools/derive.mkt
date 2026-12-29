@@ -1,3 +1,4 @@
+mod payload;
 mod proof_frames;
 mod stream_proof;
 mod proof_stream;
@@ -49,6 +50,9 @@ mod storage;
 mod scan;
 mod modules;
 
+use payload::closed_payload;
+use payload::nullary_return;
+use payload::weaken_words;
 use resolver::resolve_pinned;
 use stream_proof::stream_start;
 use stream_proof::stream_group;
@@ -1542,7 +1546,9 @@ fn check_source(s: &[u8], dir: &[u8], counts: &mut [u64; 3], strict: bool, evide
         }
         if level >= 5 {
             print_uint(totals[11]);
-            if level >= 45 { print_str(" focused matrix witnesses replayed with makoto-focused-data/1 and makoto-computed-data/2. "); }
+            if level >= 63 { print_str(" focused matrix witnesses replayed with makoto-focused-data/3 and makoto-computed-data/2. "); }
+            else if level >= 60 { print_str(" focused matrix witnesses replayed with makoto-focused-data/2 and makoto-computed-data/2. "); }
+            else if level >= 45 { print_str(" focused matrix witnesses replayed with makoto-focused-data/1 and makoto-computed-data/2. "); }
             else if level >= 32 { print_str(" focused matrix witnesses replayed with makoto-focused-data/1 and makoto-computed-data/1. "); }
             else { print_str(" focused matrix witnesses replayed with makoto-focused-data/1. "); }
         }
@@ -1550,7 +1556,9 @@ fn check_source(s: &[u8], dir: &[u8], counts: &mut [u64; 3], strict: bool, evide
             print_uint(totals[12]);
             print_str(" contextual and ");
             print_uint(totals[13]);
-            if level >= 29 { print_str(" focused singleton witnesses replayed with makoto-context-data/2 and makoto-focused-slices/1. "); }
+            if level >= 63 { print_str(" focused singleton witnesses replayed with makoto-context-data/2, makoto-focused-slices/1 and makoto-focused-data/3. "); }
+            else if level >= 60 { print_str(" focused singleton witnesses replayed with makoto-context-data/2, makoto-focused-slices/1 and makoto-focused-data/2. "); }
+            else if level >= 29 { print_str(" focused singleton witnesses replayed with makoto-context-data/2 and makoto-focused-slices/1. "); }
             else if level >= 27 { print_str(" focused singleton witnesses replayed with makoto-context-data/1 and makoto-focused-slices/1. "); }
             else { print_str(" focused singleton witnesses replayed with makoto-context-data/1. "); }
         }
@@ -1588,14 +1596,16 @@ fn check_source(s: &[u8], dir: &[u8], counts: &mut [u64; 3], strict: bool, evide
         }
         if level >= 11 {
             print_uint(totals[18]);
-            if level >= 53 { print_str(" split class witnesses replayed with makoto-class-splits/4. "); }
+            if level >= 62 { print_str(" split class witnesses replayed with makoto-class-splits/5. "); }
+            else if level >= 53 { print_str(" split class witnesses replayed with makoto-class-splits/4. "); }
             else if level >= 52 { print_str(" split class witnesses replayed with makoto-class-splits/3. "); }
             else if level >= 31 { print_str(" split class witnesses replayed with makoto-class-splits/2. "); }
             else { print_str(" split class witnesses replayed with makoto-class-splits/1. "); }
         }
         if level >= 13 {
             print_uint(totals[19]);
-            if level >= 54 { print_str(" component witnesses replayed with makoto-class-components/4. "); }
+            if level >= 61 { print_str(" component witnesses replayed with makoto-class-components/5. "); }
+            else if level >= 54 { print_str(" component witnesses replayed with makoto-class-components/4. "); }
             else if level >= 36 { print_str(" component witnesses replayed with makoto-class-components/3. "); }
             else if level >= 26 { print_str(" component witnesses replayed with makoto-class-components/2. "); }
             else { print_str(" paired class witnesses replayed with makoto-class-components/1. "); }
@@ -19775,6 +19785,136 @@ fn replay_level(mode: &[u8]) -> usize {
     return level;
 }
 
+
+// Source-only selections. This profile reads the ordinary, regenerated
+// statements. It never accepts a caller-supplied archive or adds facts.
+// Keep the three reductions outside every published method table.
+fn payload_selected(s: &[u8], d: &[u8], method: usize) -> bool uses alloc {
+    if method == 1224 {
+        let mut reduced: Vec<u8> = vec_new();
+        return closed_payload(&s, &d, &mut reduced) && establish_statement(&reduced);
+    }
+    if method == 1225 { return nullary_return(&s, &d); }
+    if method == 1226 {
+        let mut reduced: Vec<u8> = vec_new();
+        return weaken_words(&s, &mut reduced) && projected_claim(&reduced);
+    }
+    return method != 0 && method <= 1223 && selected_profile(&s, &d, method, 360);
+}
+
+fn payload_propose(s: &[u8], d: &[u8]) -> usize uses alloc {
+    let prior_code = selection_proposal(&s, &d, 360);
+    if prior_code != 0 { return prior_code; }
+    if payload_selected(&s, &d, 1224) { return 1224; }
+    if payload_selected(&s, &d, 1225) { return 1225; }
+    if payload_selected(&s, &d, 1226) { return 1226; }
+    return 0;
+}
+
+// Each line, including its final newline, must equal the canonical
+// encoding of the independently reconstructed binding and method.
+fn payload_method(line: &[u8], base: &[u8], goal: &[u8], id: &[u8], suffix: &[u8]) -> usize uses alloc {
+    if line.len() < 3 || line.len() > 2048 { return 0; }
+    let prefix = witness_binding(&line, &base, &goal, &id);
+    let first = witness_text(&line, prefix, &suffix);
+    let mut n: [u64; 1] = [0; 1];
+    let end = witness_unsigned(&line, first, &mut n);
+    if end != line.len()-2 || n[0] == 0 || n[0] > 1226 || (n[0] > 438 && n[0] < 500) { return 0; }
+    let mut expected: Vec<u8> = vec_new();
+    if !selection_emit(&base, &goal, &id, n[0] as usize, &suffix, &mut expected)
+        || !bytes_equal(&line, &expected) { return 0; }
+    return n[0] as usize;
+}
+
+fn payload_issue(s: &[u8], base: &[u8], first: usize, defs: &[u8], suffix: &[u8], out: &mut Vec<u8>) -> bool uses alloc, io {
+    if first >= s.len() || out.len() != 0 { return false; }
+    let mut i = first + 1;
+    while i < s.len()
+        decreases s.len() - i
+    {
+        let name = stop_record(&s, i);
+        if name <= i || name >= s.len() || !archive_id(&s[i..name]) { return false; }
+        let end = stop_record(&s, name+1);
+        if end <= name+1 || end >= s.len() { return false; }
+        let mut goal: Vec<u8> = vec_new();
+        if !archive_goal(&defs, &s[name+1..end], &mut goal) { return false; }
+        let method = payload_propose(&s[name+1..end], &s[0..first]);
+        if !selection_emit(&base, &goal, &s[i..name], method, &suffix, &mut out) || out.len() > 16777216 {
+            eprint_bytes(b"Cannot establish ");
+            eprint_bytes(&s[i..name]);
+            eprint_bytes(b"\n");
+            return false;
+        }
+        i = end + 1;
+    }
+    return out.len() > 0;
+}
+
+fn payload_replay(s: &[u8], base: &[u8], first: usize, defs: &[u8], suffix: &[u8], wire: &[u8]) -> bool uses alloc, io {
+    if first >= s.len() || wire.len() == 0 || wire.len() > 16777216 { return false; }
+    let mut i = first + 1;
+    let mut pos: usize = 0;
+    while i < s.len()
+        decreases s.len() - i
+    {
+        let name = stop_record(&s, i);
+        if name <= i || name >= s.len() || !archive_id(&s[i..name]) { return false; }
+        let end = stop_record(&s, name+1);
+        if end <= name+1 || end >= s.len() { return false; }
+        let mut next = pos;
+        while next < wire.len() && wire[next] != 10
+            decreases wire.len() - next
+        { next += 1; }
+        if next <= pos || next >= wire.len() { return false; }
+        let mut goal: Vec<u8> = vec_new();
+        if !archive_goal(&defs, &s[name+1..end], &mut goal) { return false; }
+        let method = payload_method(&wire[pos..next+1], &base, &goal, &s[i..name], &suffix);
+        if method == 0 || !payload_selected(&s[name+1..end], &s[0..first], method) {
+            eprint_bytes(b"Cannot replay ");
+            eprint_bytes(&s[i..name]);
+            eprint_bytes(b"\n");
+            return false;
+        }
+        i = end + 1;
+        pos = next + 1;
+    }
+    return pos == wire.len();
+}
+
+fn payload_source(root: &[u8], pin: &[u8], wire: &[u8], candidate: bool, issue: bool) -> u8 uses io, fs, alloc {
+    let mut log: Vec<u8> = vec_new();
+    let mut input: Vec<u8> = vec_new();
+    let mut claims: Vec<u8> = vec_new();
+    if !binary_inputs(&root, &mut log, &mut input) { return 1; }
+    let count = binary_claims(&input, &mut claims);
+    if count == 0 { return 1; }
+    let mut record: Vec<u8> = vec_new();
+    if !append_bytes(&mut record, b"makoto-source-payload/1 sha256:")
+        || !digest_append(&log, &mut record) || !append_bytes(&mut record, b" sha256:")
+        || !digest_append(&input, &mut record) || !append_bytes(&mut record, b" sha256:")
+        || !digest_append(&claims, &mut record) || !append_bytes(&mut record, b" ")
+        || !put_decimal(&mut record, count) || !append_bytes(&mut record, b"\n") { return 1; }
+    if !candidate && !bytes_equal(&pin, &record) { return 1; }
+    let first = stop_record(&claims, 0);
+    if first == 0 || first >= claims.len() { return 1; }
+    let mut defs: Vec<u8> = vec_new();
+    let mut base: Vec<u8> = vec_new();
+    let suffix = b"\"profile\":\"makoto-payload-selection/1\",\"method\":";
+    if !archive_digest(b"makoto.definitions.v1", &claims[0..first], &mut defs)
+        || !archive_digest(b"makoto.payload-selection.v1", &record, &mut base) { return 1; }
+    if candidate || issue {
+        let mut out: Vec<u8> = vec_new();
+        if wire.len() != 0 || !payload_issue(&claims, &base, first, &defs, &suffix, &mut out)
+            || !payload_replay(&claims, &base, first, &defs, &suffix, &out) { return 3; }
+        if candidate { print_bytes(&record); } else { print_bytes(&out); }
+        return 0;
+    }
+    if !payload_replay(&claims, &base, first, &defs, &suffix, &wire) { return 1; }
+    print_uint(count);
+    print_str(" declared source payload proofs independently replayed.\n");
+    return 0;
+}
+
 fn main() -> u8 uses io, env, fs, alloc {
     let mut path: Vec<u8> = vec_new();
     let mut pin: Vec<u8> = vec_new();
@@ -19783,6 +19923,25 @@ fn main() -> u8 uses io, env, fs, alloc {
     let mut package: Vec<u8> = vec_new();
     let mut mode: Vec<u8> = vec_new();
     if !argument(1, &mut mode) { return 2; }
+    let trial_payload = bytes_equal(&mode, b"source-payload-candidate-v1");
+    let issue_payload = bytes_equal(&mode, b"issue-payload-v1");
+    if trial_payload || issue_payload || bytes_equal(&mode, b"source-payload-v1") {
+        let mut wire: Vec<u8> = vec_new();
+        if !argument(2, &mut package) { return 2; }
+        if trial_payload {
+            if !argument_absent(3) { return 2; }
+        } else {
+            if !argument(3, &mut path) { return 2; }
+            if !read_file(&path, &mut pin) { return 1; }
+            if issue_payload {
+                if !argument_absent(4) { return 2; }
+            } else {
+                if !argument(4, &mut evidence) || !argument_absent(5) { return 2; }
+                if !read_file(&evidence, &mut wire) || wire.len() == 0 { return 1; }
+            }
+        }
+        return payload_source(&package, &pin, &wire, trial_payload, issue_payload);
+    }
     if bytes_equal(&mode, b"evidence-lock-v1") {
         if !argument(2, &mut package) || !argument(3, &mut path) || !argument_absent(4) { return 2; }
         if !read_file(&path, &mut pin) { return 1; }
@@ -20063,6 +20222,10 @@ fn main() -> u8 uses io, env, fs, alloc {
         return 0;
     }
     let mut level = replay_level(&mode);
+    let selections = bytes_equal(&mode, b"replay-complete-v26");
+    let masks = bytes_equal(&mode, b"replay-complete-v25");
+    let measures = bytes_equal(&mode, b"replay-complete-v24");
+    let quotients = bytes_equal(&mode, b"replay-complete-v23");
     let expanded = bytes_equal(&mode, b"replay-complete-v22");
     let array_views = bytes_equal(&mode, b"replay-complete-v21");
     let encodings = bytes_equal(&mode, b"replay-complete-v20");
@@ -20084,8 +20247,12 @@ fn main() -> u8 uses io, env, fs, alloc {
     let bytes = bytes_equal(&mode, b"replay-complete-v4");
     let nested = bytes_equal(&mode, b"replay-complete-v3");
     let sparse = bytes_equal(&mode, b"replay-complete-v2");
-    let complete = expanded || array_views || encodings || comparisons || roots || components || paired || classes || indices || products || lengths || decisions || forced || wide || repetitions || splits || scalars || implication || bytes || nested || sparse || bytes_equal(&mode, b"replay-complete-v1");
-    if expanded { level = 59; }
+    let complete = selections || masks || measures || quotients || expanded || array_views || encodings || comparisons || roots || components || paired || classes || indices || products || lengths || decisions || forced || wide || repetitions || splits || scalars || implication || bytes || nested || sparse || bytes_equal(&mode, b"replay-complete-v1");
+    if selections { level = 63; }
+    else if masks { level = 62; }
+    else if measures { level = 61; }
+    else if quotients { level = 60; }
+    else if expanded { level = 59; }
     else if array_views { level = 58; }
     else if encodings { level = 57; }
     else if comparisons { level = 56; }
@@ -20113,7 +20280,7 @@ fn main() -> u8 uses io, env, fs, alloc {
     if strict { first = 2; }
     if !argument(first, &mut path) || !argument(first + 1, &mut pin) || !argument(first + 2, &mut binary)
         || !argument(first + 3, &mut evidence) || !argument(first + 4, &mut package) || !argument_absent(first + 5) {
-        eprint_bytes(b"usage: makoto-derive [strict|replay|replay-sliced|replay-countdown|replay-tree|replay-abstract|replay-focused|replay-context|replay-grounded|replay-cases|replay-frames|replay-classes|replay-splits|replay-range-frames|replay-class-components|replay-control|replay-infix|replay-quotient|replay-cuts|replay-observed-bytes|replay-implication-frames|replay-intro-leaves|replay-grounded-slices|replay-mixed-cases|replay-intro-classes|replay-premise-splits|replay-relational|replay-mixed-components|replay-slice-lengths|replay-observed-masks|replay-context-slices|replay-ordered-affine|replay-prepared-classes|replay-computed|replay-pruned|replay-grounded-cases|replay-bounded-components|replay-sliced-sums|replay-direct-cases|replay-control-components|replay-nested-premises|replay-complete-v1|replay-complete-v2|replay-complete-v3|replay-complete-v4|replay-complete-v5|replay-complete-v6|replay-complete-v7|replay-complete-v8|replay-complete-v9|replay-complete-v10|replay-complete-v11|replay-complete-v12|replay-complete-v13|replay-complete-v14|replay-complete-v15|replay-complete-v16|replay-complete-v17|replay-complete-v18|replay-complete-v19|replay-complete-v20|replay-complete-v21|replay-complete-v22] OFUDA PIN ARTIFACT EVIDENCE_DIR PACKAGE\n");
+        eprint_bytes(b"usage: makoto-derive [strict|replay|replay-sliced|replay-countdown|replay-tree|replay-abstract|replay-focused|replay-context|replay-grounded|replay-cases|replay-frames|replay-classes|replay-splits|replay-range-frames|replay-class-components|replay-control|replay-infix|replay-quotient|replay-cuts|replay-observed-bytes|replay-implication-frames|replay-intro-leaves|replay-grounded-slices|replay-mixed-cases|replay-intro-classes|replay-premise-splits|replay-relational|replay-mixed-components|replay-slice-lengths|replay-observed-masks|replay-context-slices|replay-ordered-affine|replay-prepared-classes|replay-computed|replay-pruned|replay-grounded-cases|replay-bounded-components|replay-sliced-sums|replay-direct-cases|replay-control-components|replay-nested-premises|replay-complete-v1|replay-complete-v2|replay-complete-v3|replay-complete-v4|replay-complete-v5|replay-complete-v6|replay-complete-v7|replay-complete-v8|replay-complete-v9|replay-complete-v10|replay-complete-v11|replay-complete-v12|replay-complete-v13|replay-complete-v14|replay-complete-v15|replay-complete-v16|replay-complete-v17|replay-complete-v18|replay-complete-v19|replay-complete-v20|replay-complete-v21|replay-complete-v22|replay-complete-v23|replay-complete-v24|replay-complete-v25|replay-complete-v26] OFUDA PIN ARTIFACT EVIDENCE_DIR PACKAGE\n");
         return 2;
     }
     let mut s: Vec<u8> = vec_new();

@@ -11,7 +11,7 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
-from core_binding import encoded, execution_bounds, run_checker, literal_replay, checksum_domains, forward_domains, release_lean
+from core_binding import encoded, execution_bounds, failure_flow, frame_progress, run_checker, literal_replay, checksum_domains, forward_domains, release_lean
 from macho import PIN, linkage, signed, words
 from release.acyclic_progress import compile_module
 from macho import Image, require
@@ -20,9 +20,8 @@ from native_suite import proof_sources, return_stage
 from package_closed import PackageCalls
 from utf8 import release_proof as utf8_release
 from release import (
-    frame_seal_progress,
     sha_stream_bounds,
-    failure_flow, link_slot_memory,
+    link_slot_memory,
 )
 from release.normal_effects import check_containers
 from norito import build as linked_build
@@ -628,18 +627,18 @@ def run(args, stage):
     with ThreadPoolExecutor(max_workers=3) as pool:
         certificate = pool.submit(source_replay)
         work = {
-            "guards": pool.submit(failure_flow.canary_proofs, image, stage / "guards"),
+            "guards": pool.submit(failure_flow, "canaries", image, stage / "guards"),
             "sha": pool.submit(sha_stream_bounds.stack_loans, image, core, stage / "sha"),
             "bounds": pool.submit(execution_bounds, image, core, stage / "bounds",
                                   replay / "bounds/bounds.json" if replay else None),
             "fixtures": pool.submit(check_closed_calls, image, core, stage / "fixtures"),
             "readers": pool.submit(readers),
-            "frame_fixtures": pool.submit(frame_seal_progress.fixture_domains, imagefile, corefile, stage / "frame-fixtures",
-                                          replay / "frame-fixtures/fixture-domains.json" if replay else None),
+            "frame_fixtures": pool.submit(frame_progress, "domains", imagefile, corefile, stage / "frame-fixtures",
+                                          replay=replay / "frame-fixtures/fixture-domains.json" if replay else None),
             "crc": pool.submit(checksum_domains, imagefile, corefile, stage / "crc", replay / "crc" if replay else None),
             "forward": pool.submit(forward_domains, imagefile, corefile, stage / "forward",
                                    replay / "forward/domains.json" if replay else None),
-            "frame": pool.submit(frame_seal_progress.public_domains, image, core, stage / "frame", replay / "frame" if replay else None),
+            "frame": pool.submit(frame_progress, "public", image, core, stage / "frame", replay=replay / "frame" if replay else None),
             "literal": pool.submit(literal_replay, "domains", image, core, stage / "literal",
                                    replay=replay / "literal" if replay else None),
             "text": pool.submit(utf8_release, image, core, stage / "text", mode="imports"),

@@ -9,8 +9,10 @@ requires neither a Sail installation nor a CPU with those extensions.
 The [vector driver](../concrete_vector.py) uses the full authenticated
 dispatch table. The [closure driver](../closure_vector.py) checks the
 80 conversions to integers with all 64 control combinations and
-first-fault cases. The [scalar reference](../integrated_float_reference.py)
-remains independent of the [Makoto conversion arithmetic](../../../../std/binary_conversion.mkt).
+first-fault cases. The [scalar trials](../float_trials/README.md) use
+the same [conversion arithmetic](../../../../std/binary_conversion.mkt)
+and check every binary16 answer separately with an
+[independent fixed-point calculation](../float_trials/src/half_check.mkt).
 The host compares every simulated machine state against each linked
 observer in the full live runs.
 

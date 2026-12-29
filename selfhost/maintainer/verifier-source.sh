@@ -28,7 +28,7 @@ if [ "$mode" = producer ]; then
 else
     set -- abstracted algebra body buffers component countdown declarations \
         focus focused integers intro lower main observed optional projection \
-        quantified ranges receipts renderer selection
+        payload quantified ranges receipts renderer selection
 fi
 for name
 do

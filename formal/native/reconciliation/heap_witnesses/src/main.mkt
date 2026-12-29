@@ -1,3 +1,7 @@
+mod inputs;
+mod packed;
+mod stamps;
+use packed::witnesses;
 use std::byte_fields::contains_word;
 use std::byte_fields::word;
 use std::json::is_value;
@@ -9,15 +13,11 @@ use std::json_value::same_encoded;
 use std::json_value::string;
 use std::json_value::unsigned;
 use std::byte_fields::column;
-use std::byte_index::Key;
-use std::byte_index::lookup;
-use std::byte_index::sort_unique;
 use std::byte_writer::finish;
 use std::byte_writer::hex_integer;
 use std::byte_writer::put;
 use std::byte_writer::writer;
 use std::byte_writer::Writer;
-use std::bytes::append;
 use std::bytes::copy;
 use std::bytes::equal;
 use std::bytes::find;
@@ -28,8 +28,6 @@ use std::little_endian::load16;
 use std::little_endian::load64;
 use std::little_endian::store16;
 use std::little_endian::store64;
-use std::permutation::inverse;
-use std::permutation::order_u64;
 use std::sha256::hex;
 
 fn fail(message: &[u8]) -> Option<Vec<u8>> uses io
@@ -38,61 +36,6 @@ fn fail(message: &[u8]) -> Option<Vec<u8>> uses io
     eprint_bytes(&message);
     eprint_bytes(b"\n");
     None
-}
-
-// The 72-byte observation stays in original order. Append the two
-// rank/order pairs and the prior row selected by the allocation serial.
-// Lean checks each direction of both permutations and all predecessor uses.
-fn witnesses(rows: &[u8], previous: &[u8]) -> Option<Vec<u8>> uses alloc {
-    if rows.len()%72 != 0 || rows.len()/72 > 32768 || previous.len()%16 != 0 { return None; }
-    let mut index: Vec<Key> = vec_new();
-    for i in 0usize..previous.len()/16 {
-        let start = 16*i;
-        if start > previous.len() || previous.len()-start < 16 { return None; }
-        let rank = load64(&previous,start+8) as usize;
-        if rank >= 32768 { return None; }
-        let ready = vec_try_reserve(&mut index,1);
-        if !ready { return None; }
-        vec_push(&mut index,Key { start: start, end: start+8, value: rank });
-    }
-    let unique = sort_unique(&previous,&mut index);
-    if !unique { return None; }
-
-    let mut addresses: Vec<u64> = vec_new();
-    let mut serials: Vec<u64> = vec_new();
-    for i in 0usize..rows.len()/72 {
-        let start = 72*i;
-        if start > rows.len() || rows.len()-start < 72 { return None; }
-        let a = vec_try_reserve(&mut addresses,1);
-        let b = vec_try_reserve(&mut serials,1);
-        if !a || !b { return None; }
-        vec_push(&mut addresses,load64(&rows,start+32));
-        vec_push(&mut serials,load64(&rows,start+24));
-    }
-    let by_address = order_u64(&addresses)?;
-    let by_serial = order_u64(&serials)?;
-    let address_rank = inverse(&by_address)?;
-    let serial_rank = inverse(&by_serial)?;
-    let mut out: Vec<u8> = vec_new();
-    for i in 0usize..rows.len()/72 {
-        let start = 72*i;
-        if start > rows.len() || rows.len()-start < 72 || i >= address_rank.len() ||
-           i >= serial_rank.len() || i >= by_address.len() || i >= by_serial.len() { return None; }
-        let prior = match lookup(&previous,&index,&rows[start+24..start+32]) {
-            Some(j) => j, None => 0usize,
-        };
-        let fields = [address_rank[i],by_address[i],serial_rank[i],by_serial[i],prior];
-        let mut extra = [0u8;10];
-        for j in 0usize..5 {
-            if fields[j] >= 32768 { return None; }
-            let stored = store16(&mut extra,j*2,fields[j] as u16);
-            if !stored { return None; }
-        }
-        let stored = append(&mut out,&rows[start..start+72]);
-        let added = append(&mut out,&extra);
-        if !stored || !added { return None; }
-    }
-    Some(out)
 }
 
 // Construct the independent examples from wire words. Every returned
@@ -549,8 +492,100 @@ fn refusals(doc: &[u8]) -> Option<Vec<u8>> uses alloc,io {
     }
     copy(b"Rejected 49 changed or malformed snapshot inputs.\n")
 }
+// Preserve the wire boundary between the independent control generator
+// and the command being tested. Inputs include zero-length files.
+fn split_cases(root: &[u8], data: &[u8], count: usize) -> Option<()> uses alloc,fs {
+    let mut pos = 0usize;
+    for i in 0usize..count {
+        if pos > data.len() || data.len()-pos < 8 { return None; }
+        let size = load64(&data,pos) as usize;
+        pos += 8;
+        if size > data.len()-pos { return None; }
+        let name = std::decimal::digits(i as u64)?;
+        let path = match std::path::join(&root,&name) { Ok(p) => p, Err(_) => { return None; }, };
+        match std::fs::write_new(&path,&data[pos..pos+size]) { Ok(_) => {}, Err(_) => { return None; }, }
+        pos += size;
+    }
+    if pos != data.len() { return None; }
+    Some(())
+}
+
+fn replies(root: &[u8]) -> Option<Vec<u8>> uses alloc,io,fs {
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0u64..49 {
+        let name = std::decimal::digits(i)?;
+        let path = match std::path::join(&root,&name) { Ok(p) => p, Err(_) => { return None; }, };
+        let output = match std::file_snapshot::read(&path,4096) {
+            Ok(data) => data, Err(_) => { return fail(b"missing refusal"); },
+        };
+        let span = std::byte_fields::trim_ascii(&output);
+        let text = std::json_string::encode(&output[span.start..span.end])?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,&text);
+    }
+    put(&mut out,b"]");
+    let doc = finish(out)?;
+    refusals(&doc)
+}
+
+fn probe() -> Option<Vec<u8>> uses alloc,io {
+    let before = small(1)?;
+    let after = small(2)?;
+    let mut prior = writer();
+    for i in 0usize..1394 {
+        if i*72+32 > before.len() { return None; }
+        wire_word(&mut prior,load64(&before,i*72+24));
+        wire_word(&mut prior,i as u64);
+    }
+    let rows = finish(prior)?;
+    let earlier = witnesses(&before,b"")?;
+    let later = witnesses(&after,&rows)?;
+    kernel(&earlier,&later)
+}
+
 fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
     let mode = path_argument(1)?;
+    if equal(&mode,b"records") || equal(&mode,b"expression") {
+        let field = path_argument(2)?;
+        let n = std::decimal::canonical_u64(&field)?;
+        let bytes = read_argument(3,67108864)?;
+        if equal(&mode,b"records") { return stamps::records(&bytes,n); }
+        return stamps::lookup_tree(&bytes,n as usize);
+    }
+    if equal(&mode,b"probe") { return probe(); }
+    if equal(&mode,b"fixtures") {
+        let good = path_argument(2)?;
+        let bad = path_argument(3)?;
+        let records = examples()?;
+        let changes = malformed()?;
+        split_cases(&good,&records,13)?;
+        split_cases(&bad,&changes,32)?;
+        return copy(b"ok");
+    }
+    if equal(&mode,b"replies") {
+        let root = path_argument(2)?;
+        return replies(&root);
+    }
+    if equal(&mode,b"extend") {
+        let profile = path_argument(2)?;
+        let facts = read_argument(3,1048576)?;
+        return inputs::extend(&profile,&facts);
+    }
+    if equal(&mode,b"plan") || equal(&mode,b"report") {
+        let doc = read_argument(2,1048576)?;
+        return inputs::qualify(&doc,equal(&mode,b"plan"));
+    }
+    if equal(&mode,b"prepare") {
+        let selection = path_argument(6)?;
+        return inputs::create(&selection);
+    }
+    if equal(&mode,b"render") {
+        let raw = read_argument(2,67108864)?;
+        let samples = path_argument(3)?;
+        let file = path_argument(4)?;
+        return stamps::render(&raw,&samples,&file);
+    }
     if equal(&mode,b"pack") {
         let rows = read_argument(2,32768*72)?;
         let prior = read_argument(3,32768*16)?;

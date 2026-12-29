@@ -3,14 +3,13 @@ import argparse
 import json
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 import itertools
 from pathlib import Path
 import struct
 import subprocess
 from tempfile import TemporaryDirectory
 
-import concrete_vector_extra as extra
 import dispatch_c
 import dispatch_audit as audit
 import integrated_build as build
@@ -71,9 +70,6 @@ def bind(packet, model, sites):
 
 
 SIMD = "reconciliation/simd_trials"
-HOST_ROW = struct.Struct("<16Q")
-FRAME = struct.Struct("<15Q")
-REQUEST = struct.Struct("<17Q")
 KINDS = ("paired", "merge", "half1", "half4", "half8", "controls",
          "nan", "infinity", "inexact", "denormal", "invalid", "disabled")
 
@@ -115,50 +111,41 @@ def packets(mode, data, *options):
         cursor = after
 
 
+@dataclass(frozen=True)
+class Comparison:
+    selectors: list
+    groups: list
+
+
 def compare_host(words,raw,forms,rejected):
     check(proof.digest(raw)==DATA,"unexpected hardware result")
-    seen = iter(HOST_ROW.iter_unpack(raw))
-    valid,illegal,paths = {},{},[]
+    rows = [[word,row["tag"],row["k"],int("_element_" in row["execute"]),
+             1 if word in forms else 2 if word in rejected else 0]
+            for word,row in words.items()]
+    seeds = proof.run_checker(SIMD, ["seeds"], [])
     choices = proof.serialized(list(forms.values()))
-    results = iter(FRAME.iter_unpack(proof.run_checker(SIMD, ["answers"], [choices])))
-    for frame in FRAME.iter_unpack(proof.run_checker(SIMD, ["seeds"], [])):
-        direct = []
-        for word,row in words.items():
-            fault,*answer = next(seen)
-            tag = row["tag"]
-            ext = extra.extension(row["k"])
-            check(fault in (0,1) and (fault or not ext),"unexpected CPU extension")
-            if fault:
-                check(tuple(answer)==frame,"SIGILL changed output")
-            accepted = not fault or ext is not None
-            if word in forms or word in rejected:
-                check(accepted==(word in forms),"conversion admission")
-                if accepted:
-                    check(tuple(answer)==next(results),"lane arithmetic disagreement")
-            if accepted:
-                check(word not in illegal,"state-dependent failure")
-                valid[word] = tag
-            else:
-                check(word not in valid,"state-dependent admission")
-                illegal[word] = tag
-            if not fault:
-                direct.append((word,tag,answer))
-            elif ext and ext!="bf16":
-                indexed = "_element_" in row["execute"]
-                value = extra.predict(row["k"],word,indexed,frame)
-                direct.append((word,tag,value))
-        paths.append((frame,direct))
-    check(next(results,None) is None and next(seen,None) is None and len(valid)==2341 and len(illegal)==1079,"hardware count")
-    for frame,values,converting in extra.bfloat_cases():
-        req = []
-        for word,row in words.items():
-            op = row["k"]
-            if extra.extension(op)=="bf16" and op.startswith("bfcvt")==converting:
-                result = extra.bf(op,word,values,"_element_" in row["execute"])
-                req.append((word,row["tag"],extra.result(frame,result)))
-        paths.append((frame,req))
-    check({w for _,requests in paths for w,_,_ in requests}==set(valid),"untested model forms")
-    return valid,illegal,paths
+    expected = proof.run_checker(SIMD, ["answers"], [choices])
+    data = proof.run_checker("reconciliation/vector_extra", [], [
+        proof.serialized(rows),seeds,raw,expected])
+    at = 0
+    def block():
+        nonlocal at
+        length, = struct.unpack_from("<Q",data,at)
+        at += 8
+        end = at+length
+        check(end<=len(data),"short vector observations")
+        result = data[at:end]
+        at = end
+        return result
+    selectors = json.loads(block())
+    valid,illegal = {},{}
+    for word,tag,admitted,_ in selectors:
+        (valid if admitted else illegal)[word] = tag
+    check(len(valid)==2341 and len(illegal)==1079,"hardware count")
+    # Four hardware frames and three pairs of exact BF16 frames.
+    groups = [block() for _ in range(10)]
+    check(at==len(data),"extra vector observations")
+    return valid,illegal,Comparison(selectors,groups)
 
 
 def cover(words,bindings,valid):
@@ -167,13 +154,9 @@ def cover(words,bindings,valid):
 
 
 def programs(valid,invalid,paths,forms):
-    for frame, requests in paths:
-        if requests:
-            raw = bytearray(FRAME.pack(*frame))
-            for word, tag, result in requests:
-                raw.extend(REQUEST.pack(word, tag, *result))
-            for name, code, data, _ in packets("groups", raw):
-                yield name, code, data
+    for raw in paths.groups:
+        for name, code, data, _ in packets("groups", raw):
+            yield name, code, data
     choices = proof.serialized(list(forms.values()))
     for name, code, data, _ in packets("merge", choices):
         yield name, code, data
@@ -333,8 +316,7 @@ def main():
                   coverage=coverage,total=total,
                   oracles={name:recorded[name] for name in
                            ("concrete_vector_convert","concrete_vector_extra","integrated_float_reference")})
-    selectors = [(w,r["tag"],w in valid,extra.extension(r["k"])) for w,r in words.items()]
-    tables = dict(targets=targets,bindings=bindings,selectors=selectors,arithmetic=roles,
+    tables = dict(targets=targets,bindings=bindings,selectors=paths.selectors,arithmetic=roles,
                   forms=list(forms.values()),traces=index)
     blobs = {"hardware.bin":raw,"hardware.c":c,"cases.s":asm,"driver.c":source,"programs.bin":inputs}
     module = "ConcreteVector"

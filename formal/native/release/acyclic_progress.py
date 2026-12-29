@@ -287,11 +287,11 @@ def run(image, core, out, control, readers, fixtures, domains, libraries):
 def progress_workers():
     """Only the existing proof workers in the local schedule can be selected."""
     from functools import partial
-    from core_binding import literal_replay, header_replay, crc_progress, prefix_progress, linked_range
+    from core_binding import literal_replay, header_replay, crc_progress, prefix_progress, linked_range, frame_progress, failure_flow
     from native_suite import field_proof, return_stage
     from utf8 import release_proof as utf8_release
     from macho import check_sha_tests
-    from release import (acyclic_progress, failure_flow, frame_seal_progress,
+    from release import (acyclic_progress,
                          guard_package, link_slot_memory,
                          sha_stream_bounds)
     from release.normal_effects import check_containers
@@ -306,14 +306,9 @@ def progress_workers():
         "check_containers": check_containers,
         "crc_progress": crc_progress,
         "prefix_progress": prefix_progress,
-        "failure_flow.guard_contracts": failure_flow.guard_contracts,
-        "failure_flow.linked_guards": failure_flow.linked_guards,
-        "failure_flow.run": failure_flow.run,
+        "failure_flow": failure_flow,
         "field_proof": field_proof,
-        "frame_seal_progress.encoder_seal": frame_seal_progress.encoder_seal,
-        "frame_seal_progress.fixtures": frame_seal_progress.fixtures,
-        "frame_seal_progress.open_frame": frame_seal_progress.open_frame,
-        "frame_seal_progress.run": frame_seal_progress.run,
+        "frame_progress": frame_progress,
         "guard_package.run": guard_package.run,
         "linked_range": linked_range,
         "link_slot_memory.array_progress": link_slot_memory.array_progress,

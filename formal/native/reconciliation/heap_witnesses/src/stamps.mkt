@@ -1,0 +1,490 @@
+// A snapshot is a sequence of 72-byte rows. Build indexes from the
+// recording, never from annotations supplied by the producer. Lean
+// rechecks the recorded words and all five auxiliary columns.
+use std::byte_index::Key;
+use std::byte_index::lookup;
+use std::byte_index::sort_unique;
+use std::byte_writer::writer;
+use std::byte_writer::Writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::byte_writer::hex_integer;
+use std::byte_writer::words64_le;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::decimal::digits;
+use std::little_endian::load64;
+use std::permutation::order_u64;
+use std::sha256::hex;
+use packed::witnesses;
+
+fn fail(message: &[u8]) -> Option<()> uses io
+    ensures result == None
+{
+    eprint_bytes(&message);
+    eprint_bytes(b"\n");
+    None
+}
+
+fn range(row: &[u8]) -> bool {
+    if row.len() != 72 { return false; }
+    let base = load64(&row,32);
+    let size = load64(&row,40);
+    let align = load64(&row,48);
+    if base == 0 || size == 0 || size > u64::MAX-base ||
+       base != load64(&row,56) || size != load64(&row,64) { return false; }
+    if align != 1 && align != 2 && align != 4 && align != 8 && align != 16 { return false; }
+    align > 0 && base%align == 0
+}
+
+fn shape(rows: &[u8], i: usize, row: &[u8]) -> Option<()> uses io {
+    if row.len() != 72 || !range(&row) { return fail(b"invalid heap range"); }
+    let owner = load64(&row,0);
+    let kind = load64(&row,8);
+    let parent = load64(&row,16);
+    let serial = load64(&row,24);
+    if i < 1391 {
+        if owner != i as u64 || kind != 0 || parent != 0 || serial != (i+1) as u64 {
+            return fail(b"invalid root");
+        }
+        return Some(());
+    }
+    if parent == 0 || parent > i as u64 || parent > 32768 || kind > 3 || serial <= 1391 {
+        return fail(b"invalid allocation parent");
+    }
+    let p = (parent as usize-1)*72;
+    if p > rows.len() || rows.len()-p < 72 { return None; }
+    if load64(&rows,p) != owner || load64(&rows,p+8) >= kind || load64(&rows,p+64) < 16 {
+        return fail(b"invalid allocation parent");
+    }
+    let size = load64(&row,40);
+    if kind != 1 && (load64(&row,48) != 8 || (kind == 2 && size != 16) ||
+                     (kind == 3 && size%8 != 0)) { return fail(b"invalid GMP shape"); }
+    Some(())
+}
+
+fn ids(rows: &[u8]) -> Option<Vec<Key>> uses alloc,io {
+    let mut index: Vec<Key> = vec_new();
+    for i in 0usize..rows.len()/72 {
+        if i > 32768 { return None; }
+        let p = 72*i+24;
+        let ok = vec_try_reserve(&mut index,1);
+        if !ok { return None; }
+        vec_push(&mut index,Key { start:p,end:p+8,value:i });
+    }
+    let sorted = sort_unique(&rows,&mut index);
+    if !sorted { fail(b"duplicate allocation identity")?; }
+    Some(index)
+}
+
+fn persistent(row: &[u8], prior: &[u8], index: &[Key]) -> Option<()> uses io {
+    if row.len() != 72 { return None; }
+    let j = match lookup(&prior,&index,&row[24..32]) {
+        Some(k) => k, None => { return fail(b"retired allocation returned"); },
+    };
+    if j >= 32768 { return None; }
+    let p = 72*j;
+    if p > prior.len() || prior.len()-p < 72 { return None; }
+    if !equal(&prior[p..p+16],&row[0..16]) || !equal(&prior[p+24..p+72],&row[24..72]) {
+        return fail(b"altered persistent allocation");
+    }
+    Some(())
+}
+
+fn disjoint(rows: &[u8], addresses: &[u64]) -> Option<()> uses io,alloc {
+    let order = order_u64(&addresses)?;
+    let mut stop = 1u64;
+    for i in 0usize..order.len() {
+        if i >= order.len() || order[i] >= 32768 { return None; }
+        let p = order[i]*72;
+        if p > rows.len() || rows.len()-p < 72 { return None; }
+        let base = load64(&rows,p+32);
+        let size = load64(&rows,p+40);
+        if base < stop || size > u64::MAX-base { return fail(b"overlapping object storage"); }
+        stop = base+size;
+    }
+    Some(())
+}
+
+struct History {
+    tick: u64,
+    high: u64,
+    births: u64,
+    retired: u64,
+    resize: [u64;9],
+}
+
+fn transitions(state: &mut History, tick: u64, prior: &[u8], rows: &[u8], current: &[Key])
+    -> Option<Vec<u8>> uses alloc
+{
+    let mut earlier = writer();
+    if prior.len() == 0 { return finish(earlier); }
+    let mut retired: Vec<Key> = vec_new();
+    let mut kept = 0usize;
+    for i in 0usize..prior.len()/72 {
+        if i >= 32768 { return None; }
+        let p = 72*i;
+        if p > prior.len() || prior.len()-p < 72 { return None; }
+        let pair = [load64(&prior,p+24),i as u64];
+        words64_le(&mut earlier,&pair);
+        match lookup(&rows,&current,&prior[p+24..p+32]) {
+            Some(_) => {
+                if kept >= 32768 { return None; }
+                kept += 1;
+            },
+            None => {
+                let ok = vec_try_reserve(&mut retired,1);
+                if !ok { return None; }
+                vec_push(&mut retired,Key { start:p+32,end:p+40,value:i });
+            },
+        }
+    }
+    if kept > current.len() { return None; }
+    let fresh = (current.len()-kept) as u64;
+    if fresh > u64::MAX-state.births || retired.len() as u64 > u64::MAX-state.retired { return None; }
+    state.births += fresh;
+    state.retired += retired.len() as u64;
+    if state.resize[1] != 0 || retired.len() == 0 { return finish(earlier); }
+    let sorted = sort_unique(&prior,&mut retired);
+    if !sorted { return None; }
+    for i in 0usize..rows.len()/72 {
+        if i >= 32768 { return None; }
+        let p = i*72;
+        if p > rows.len() || rows.len()-p < 72 { return None; }
+        let j = match lookup(&prior,&retired,&rows[p+32..p+40]) {
+            None => usize::MAX, Some(k) => k,
+        };
+        if j == usize::MAX { continue; }
+        if j >= 32768 { return None; }
+        let q = j*72;
+        if q > prior.len() || prior.len()-q < 72 { return None; }
+        if load64(&prior,q) == load64(&rows,p) && load64(&prior,q+40) != load64(&rows,p+40) {
+            state.resize = [state.tick,tick,j as u64,i as u64,load64(&rows,p),
+                load64(&prior,q+24),load64(&rows,p+24),load64(&prior,q+40),load64(&rows,p+40)];
+            break;
+        }
+    }
+    finish(earlier)
+}
+
+// Each leaf places at most 64 consecutive records in a single little-
+// endian integer. A balanced tree avoids a linear chain of reductions.
+fn expression(out: &mut Writer, data: &[u8], width: usize, lo: usize, hi: usize, fuel: usize)
+    -> Option<()> uses alloc
+    decreases fuel
+{
+    if fuel == 0 || lo >= hi || width == 0 || width > 4096 || hi > 1048576 { return None; }
+    if hi-lo <= 64 {
+        if hi > usize::MAX/width || lo > usize::MAX/width { return None; }
+        if hi*width > data.len() || lo*width > hi*width { return None; }
+        put(&mut out,b"(0x");
+        hex_integer(&mut out,&data[lo*width..hi*width],true);
+        put(&mut out,b" >>> (");
+        number(&mut out,(width*8) as u64);
+        put(&mut out,b"*(i-");
+        number(&mut out,lo as u64);
+        put(&mut out,b")))");
+        return Some(());
+    }
+    let mid = lo+(hi-lo)/2;
+    put(&mut out,b"(if i < ");
+    number(&mut out,mid as u64);
+    put(&mut out,b" then ");
+    expression(&mut out,&data,width,lo,mid,fuel-1)?;
+    put(&mut out,b" else ");
+    expression(&mut out,&data,width,mid,hi,fuel-1)?;
+    put(&mut out,b")");
+    Some(())
+}
+
+fn stamp(out: &mut Writer, i: u64, tick: u64, high: u64, data: &[u8]) -> Option<()> uses alloc {
+    let id = digits(i)?;
+    put(&mut out,b"def state");
+    put(&mut out,&id);
+    put(&mut out,b" : Stamp := ⟨");
+    number(&mut out,tick);
+    put(&mut out,b", ⟨");
+    number(&mut out,(data.len()/82) as u64);
+    put(&mut out,b", ");
+    number(&mut out,high);
+    put(&mut out,b", fun i =>\n  ");
+    expression(&mut out,&data,82,0,data.len()/82,16)?;
+    put(&mut out,b"⟩⟩\n\n");
+    let safe = std::template::render_one(b"private theorem safe@0@ : accept state@0@.table = true := by decide +kernel\n",&id)?;
+    put(&mut out,&safe);
+    if i > 0 {
+        let prior = digits(i-1)?;
+        let edge = std::template::render_two(b"private theorem edge@0@ : transition state@1@.table state@0@.table = true := by decide +kernel\n",&id,&prior)?;
+        put(&mut out,&edge);
+    }
+    put(&mut out,b"\n");
+    Some(())
+}
+
+fn theorems(out: &mut Writer) -> () uses alloc {
+    put(&mut out,b"def atSample (i : Nat) := current state0 changesAt i\n");
+    put(&mut out,b"\n");
+    put(&mut out,b"theorem layout {i : Nat} (hi : i < samples) : accept (atSample i) = true :=\n");
+    put(&mut out,b"  (atTick certificate hi).1\n");
+    put(&mut out,b"\n");
+    put(&mut out,b"theorem safe {i : Nat} (hi : i < samples) : Valid (regions (atSample i)) :=\n");
+    put(&mut out,b"  available certificate hi\n");
+    put(&mut out,b"\n");
+    put(&mut out,b"theorem owners {i : Nat} (hi : i < samples) {r : Region} (h : r ∈ regions (atSample i)) :\n");
+    put(&mut out,b"    row (atSample i) r.owner ∈ regions (atSample i) ∧\n");
+    put(&mut out,b"    Root r.owner (row (atSample i) r.owner) ∧\n");
+    put(&mut out,b"    (r.kind = 0 → r = row (atSample i) r.owner) :=\n");
+    put(&mut out,b"  origin (layout hi) h\n");
+    put(&mut out,b"\n");
+    put(&mut out,b"theorem changes {i j : Nat} (le : i ≤ j) (last : j < samples) :\n");
+    put(&mut out,b"    Follows (atSample i) (atSample j) := across certificate le last\n");
+    put(&mut out,b"\n");
+    put(&mut out,b"theorem frame {i : Nat} (hi : i < samples) {before after : Memory} {log : List Store}\n");
+    put(&mut out,b"    {owner addr n a k : Nat} (done : run (regions (atSample i)) before log = some after)\n");
+    put(&mut out,b"    (other : ∀ s ∈ log, s.owner ≠ owner)\n");
+    put(&mut out,b"    (ref : resolve (regions (atSample i)) owner addr n = some a) (hk : k < n) :\n");
+    put(&mut out,b"    after (a+k) = before (a+k) := outside (safe hi) done other ref hk\n");
+    put(&mut out,b"\n");
+    put(&mut out,b"theorem retirement {i j k : Nat} (ij : i ≤ j) (jk : j ≤ k) (hk : k < samples)\n");
+    put(&mut out,b"    {x y : Region} (hx : x ∈ regions (atSample i)) (hy : y ∈ regions (atSample j))\n");
+    put(&mut out,b"    (addr : x.base = y.base) (newId : x.id ≠ y.id) (p w : Nat) :\n");
+    put(&mut out,b"    redeem (regions (atSample k)) x.owner x.id p w = none :=\n");
+    put(&mut out,b"  reuse certificate ij jk hk hx hy addr newId p w\n");
+    put(&mut out,b"\n");
+    put(&mut out,b"theorem lineage {i j : Nat} (hi : i < samples) (hj : j < (atSample i).count) :\n");
+    put(&mut out,b"    HeapProvenance.Rooted (atSample i) (row (atSample i) j).owner j :=\n");
+    put(&mut out,b"  HeapProvenance.rooted (layout hi) hj\n");
+    put(&mut out,b"\n");
+    put(&mut out,b"theorem pinned {i j k : Nat} (ij : i ≤ j) (hj : j < samples) (hk : k < 1391) :\n");
+    put(&mut out,b"    row (atSample i) k = row (atSample j) k :=\n");
+    put(&mut out,b"  unchanged (layout (Nat.lt_of_le_of_lt ij hj)) (layout hj) (changes ij hj) hk\n");
+    put(&mut out,b"\n");
+    put(&mut out,b"#print axioms certificate\n");
+    put(&mut out,b"#print axioms layout\n");
+    put(&mut out,b"#print axioms safe\n");
+    put(&mut out,b"#print axioms owners\n");
+    put(&mut out,b"#print axioms changes\n");
+    put(&mut out,b"#print axioms frame\n");
+    put(&mut out,b"#print axioms retirement\n");
+    put(&mut out,b"#print axioms lineage\n");
+    put(&mut out,b"#print axioms pinned\n");
+}
+
+fn in_place(values: &[Vec<u8>]) -> Option<Vec<u8>> uses alloc {
+    let mut body = writer();
+    put(&mut body,b"\n");
+    put(&mut body,b"theorem inPlace :\n");
+    put(&mut body,b"    let x := row (atSample @0@) @2@\n");
+    put(&mut body,b"    let y := row (atSample @1@) @3@\n");
+    put(&mut body,b"    (x.owner = @4@ ∧ y.owner = @4@ ∧ x.id = @5@ ∧ y.id = @6@ ∧\n");
+    put(&mut body,b"     x.size = @7@ ∧ y.size = @8@ ∧ x.base = y.base) ∧\n");
+    put(&mut body,b"    redeem (regions (atSample @0@)) x.owner x.id x.base x.size = some x.base ∧\n");
+    put(&mut body,b"    redeem (regions (atSample @1@)) y.owner y.id y.base y.size = some y.base ∧\n");
+    put(&mut body,b"    ∀ k, @1@ ≤ k → k < samples → ∀ p w,\n");
+    put(&mut body,b"      redeem (regions (atSample k)) x.owner x.id p w = none := by\n");
+    put(&mut body,b"  dsimp only\n");
+    put(&mut body,b"  have old : @2@ < (atSample @0@).count := by decide\n");
+    put(&mut body,b"  have new : @3@ < (atSample @1@).count := by decide\n");
+    put(&mut body,b"  refine ⟨by decide, HeapProvenance.authorized (layout (by decide)) old,\n");
+    put(&mut body,b"    HeapProvenance.authorized (layout (by decide)) new, ?_⟩\n");
+    put(&mut body,b"  intro k le hk\n");
+    put(&mut body,b"  exact retirement (i := @0@) (by decide) le hk (membership.mpr ⟨_,old,rfl⟩)\n");
+    put(&mut body,b"    (membership.mpr ⟨_,new,rfl⟩) (by decide) (by decide)\n");
+    put(&mut body,b"\n");
+    put(&mut body,b"#print axioms inPlace\n");
+    let text = finish(body)?;
+    std::template::render(&text,&values)
+}
+
+fn conclude(out: &mut Writer, count: u64, info: &mut Writer, state: &History) -> Option<()> uses alloc {
+    if count == 0 { return None; }
+    put(&mut out,b"def changesAt : List Stamp := [");
+    for i in 1u64..count {
+        if i > 1 { put(&mut out,b", "); }
+        put(&mut out,b"state");
+        number(&mut out,i);
+    }
+    put(&mut out,b"]\n\ntheorem certificate : timeline samples state0 changesAt = true := by\n");
+    put(&mut out,b"  unfold changesAt\n  exact start (by decide) safe0 ");
+    for i in 1u64..count {
+        let prev = digits(i-1)?;
+        let id = digits(i)?;
+        let step = std::template::render_two(b"(extend (s := state@0@) (next := state@1@) (by decide) edge@1@ safe@1@ ",&prev,&id)?;
+        put(&mut out,&step);
+    }
+    put(&mut out,b"(by decide)");
+    for _i in 1u64..count { put(&mut out,b")"); }
+    put(&mut out,b"\n\n");
+    theorems(&mut out);
+    put(&mut info,b"],\"new_ids\":");
+    number(&mut info,state.births);
+    put(&mut info,b",\"retired_ids\":");
+    number(&mut info,state.retired);
+    put(&mut info,b",\"in_place_resize\":");
+    if state.resize[1] != 0 {
+        let mut nums: Vec<Vec<u8>> = vec_new();
+        for i in 0usize..9 {
+            let n = digits(state.resize[i])?;
+            let ready = vec_try_reserve(&mut nums,1);
+            if !ready { return None; }
+            vec_push(&mut nums,n);
+        }
+        let claim = in_place(&nums)?;
+        put(&mut out,&claim);
+        let resize = std::template::render(b"{\"before\":@0@,\"after\":@1@,\"old_index\":@2@,\"index\":@3@,\"owner\":@4@,\"old_id\":@5@,\"new_id\":@6@,\"old_size\":@7@,\"size\":@8@}",&nums)?;
+        put(&mut info,&resize);
+    } else { put(&mut info,b"null"); }
+    put(&mut out,b"end NiuePay.HeapObserved\n");
+    put(&mut info,b",\"scope\":\"register-root reservations and reported lifetimes at observed step boundaries\"}");
+    Some(())
+}
+
+fn summary(info: &mut Writer, tick: u64, n: usize, high: u64, counts: &[u64], sizes: &[u64])
+    -> Option<()> uses alloc
+{
+    if n < 1391 || counts.len() != 4 || sizes.len() != 2 { return None; }
+    put(&mut info,b"{\"tick\":"); number(&mut info,tick);
+    put(&mut info,b",\"rows\":"); number(&mut info,n as u64);
+    put(&mut info,b",\"dynamic\":"); number(&mut info,(n-1391) as u64);
+    put(&mut info,b",\"vectors\":"); number(&mut info,counts[1]);
+    put(&mut info,b",\"headers\":"); number(&mut info,counts[2]);
+    put(&mut info,b",\"limbs\":"); number(&mut info,counts[3]);
+    put(&mut info,b",\"roots\":"); number(&mut info,counts[0]);
+    put(&mut info,b",\"high\":"); number(&mut info,high);
+    put(&mut info,b",\"static_bytes\":"); number(&mut info,sizes[0]);
+    put(&mut info,b",\"dynamic_bytes\":"); number(&mut info,sizes[1]);
+    put(&mut info,b"}");
+    Some(())
+}
+
+fn snapshot(rows: &[u8], prior: &[u8], tick: u64, state: &mut History, info: &mut Writer)
+    -> Option<Vec<u8>> uses io,alloc
+{
+    let mut seen = std::byte_pool::pool();
+    let previous = ids(&prior)?;
+    let mut counts = [0u64;4];
+    let mut sizes = [0u64;2];
+    let mut high = state.high;
+    let mut addresses: Vec<u64> = vec_new();
+    for i in 0usize..rows.len()/72 {
+        if i >= 32768 { return None; }
+        let p = i*72;
+        if p > rows.len() || rows.len()-p < 72 { return None; }
+        shape(&rows,i,&rows[p..p+72])?;
+        let id = std::byte_pool::intern(&mut seen,&rows[p+24..p+32])?;
+        if id != i { fail(b"duplicate allocation identity")?; return None; }
+        let serial = load64(&rows,p+24);
+        if serial <= state.high { persistent(&rows[p..p+72],&prior,&previous)?; }
+        if serial > high { high = serial; }
+        let kind = load64(&rows,p+8) as usize;
+        if kind > 3 || counts[kind] >= 32768 { return None; }
+        counts[kind] += 1;
+        let side = if i < 1391 { 0usize } else { 1usize };
+        let size = load64(&rows,p+40);
+        if side > 1 || size > u64::MAX-sizes[side] {
+            fail(b"overlapping object storage")?;
+            return None;
+        }
+        sizes[side] += size;
+        let ready = vec_try_reserve(&mut addresses,1);
+        if !ready { return None; }
+        vec_push(&mut addresses,load64(&rows,p+32));
+    }
+    disjoint(&rows,&addresses)?;
+    let current = ids(&rows)?;
+    let earlier = transitions(&mut state,tick,&prior,&rows,&current)?;
+    state.high = high;
+    state.tick = tick;
+    summary(&mut info,tick,rows.len()/72,high,&counts,&sizes)?;
+    witnesses(&rows,&earlier)
+}
+
+fn timeline(raw: &[u8], samples: u64, out: &mut Writer, info: &mut Writer, spans: bool) -> Option<()> uses alloc,io {
+    let mut state = History { tick:0, high:0, births:0, retired:0, resize:[0u64;9] };
+    let mut count = 0u64;
+    let mut prior: Vec<u8> = vec_new();
+    let mut cursor = 0usize;
+    while cursor < raw.len()
+        decreases raw.len()-cursor
+    {
+        if raw.len()-cursor < 16 { break; }
+        let tick = load64(&raw,cursor);
+        let n = load64(&raw,cursor+8);
+        cursor += 16;
+        if n == 0 {
+            if count == 0 || tick <= state.tick || tick != samples || cursor != raw.len() {
+                return fail(b"invalid heap footer");
+            }
+            if spans { return Some(()); }
+            return conclude(&mut out,count,&mut info,&state);
+        }
+        if tick >= samples || (count > 0 && tick <= state.tick) || (count == 0 && tick != 0) {
+            return fail(b"invalid heap clock");
+        }
+        if n < 1391 || n > 32768 { return fail(b"invalid heap snapshot bounds"); }
+        let size = 72*(n as usize);
+        if cursor > raw.len() || size > raw.len()-cursor { return fail(b"invalid heap snapshot bounds"); }
+        let stop = cursor+size;
+        if spans {
+            let span = [tick,cursor as u64,stop as u64];
+            words64_le(&mut out,&span);
+            state.tick = tick;
+        } else {
+            if count > 0 { put(&mut info,b","); }
+            let bytes = snapshot(&raw[cursor..stop],&prior,tick,&mut state,&mut info)?;
+            stamp(&mut out,count,tick,state.high,&bytes)?;
+            prior = copy(&raw[cursor..stop])?;
+        }
+        if count >= 20069980 { return None; }
+        count += 1;
+        cursor = stop;
+    }
+    fail(b"missing heap footer")
+}
+
+pub fn render(raw: &[u8], text: &[u8], file: &[u8]) -> Option<Vec<u8>> {
+    if file.len() == 0 { return None; }
+    let samples = match std::decimal::parse_u64(&text) { Some(n) => n, None => 0u64, };
+    if samples < 2 || samples > 20069980 {
+        fail(b"invalid expected sample count")?;
+        return None;
+    }
+    let mut out = writer();
+    put(&mut out,b"import HeapProvenance\n\nnamespace NiuePay.HeapObserved\n");
+    put(&mut out,b"open HeapSafety HeapLayout HeapEpoch HeapAccess\nset_option autoImplicit false\n");
+    put(&mut out,b"set_option maxRecDepth 80000\nset_option maxHeartbeats 30000000\n");
+    put(&mut out,b"set_option exponentiation.threshold 2048\n\ndef samples : Nat := ");
+    number(&mut out,samples);
+    put(&mut out,b"\n\n");
+    let mut info = writer();
+    let digest = hex(&raw);
+    put(&mut info,b"{\"heap_sha256\":\""); put(&mut info,&digest);
+    put(&mut info,b"\",\"samples\":"); number(&mut info,samples);
+    put(&mut info,b",\"snapshots\":[");
+    timeline(&raw,samples,&mut out,&mut info,false)?;
+    let lean = finish(out)?;
+    let report = finish(info)?;
+    match std::fs::write_new(&file,&lean) { Ok(_) => Some(report), Err(_) => None, }
+}
+
+pub fn records(raw: &[u8], samples: u64) -> Option<Vec<u8>> {
+    if samples < 2 || samples > 20069980 { return None; }
+    let mut out = writer();
+    let mut info = writer();
+    timeline(&raw,samples,&mut out,&mut info,true)?;
+    finish(out)
+}
+
+pub fn lookup_tree(data: &[u8], width: usize) -> Option<Vec<u8>> {
+    if width == 0 || width > 4096 || data.len()%width != 0 { return None; }
+    let mut out = writer();
+    if data.len() == 0 {
+        put(&mut out,b"(0x0 >>> (");
+        number(&mut out,(width*8) as u64);
+        put(&mut out,b"*(i-0)))");
+    } else {
+        expression(&mut out,&data,width,0,data.len()/width,16)?;
+    }
+    finish(out)
+}

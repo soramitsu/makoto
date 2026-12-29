@@ -412,6 +412,72 @@ def header_replay(mode, image, core, out, *dependencies):
         return json.loads((out / (records[mode] + ".json")).read_bytes())
 
 
+def guard_site(image, start, code, depths, terminal, slot):
+    """Supply the independent decoder with one proposed code and depth stream."""
+    raw = b"".join(word.to_bytes(4, "little") for word in code)
+    data = dict(start=start, symbol="", depths=depths, terminal=terminal, slot=slot)
+    site = json.loads(run_checker("release/guard_observer", ["one"], [encoded(data), raw]))
+    if site is not None:
+        site["symbol"] = image.function(start)[0]
+    return site
+
+
+def expected_guarded_entries(names):
+    return set(json.loads(run_checker("release/guard_observer", ["expected"], [encoded(sorted(names))])))
+
+
+def compile_guard_module(path, out):
+    subprocess.run(["sh", HERE / "release/guard_observer/compile.sh", path, out], check=True)
+
+
+def failure_flow(mode, *inputs):
+    reports = {"canaries": "guards", "flow": "failure-flow", "linked": "linked-guards",
+               "typed": "failure-guard-contracts", "normal": "normal-guards", "reload": "reload",
+               "bodies": "package-guards"}
+    packages = ["release/guard_observer", "release/guard_inventory" if mode == "flow" else "release/guard_goals"]
+    args = list(inputs)
+    with tempfile.TemporaryDirectory(prefix="failure-flow-") as temp:
+        if mode == "bodies":
+            packages.extend(("release/guard_inventory", "release/guard_writes", "release/guard_bodies"))
+        if mode in ("canaries", "flow", "normal", "reload", "bodies"):
+            packages.extend(("image", "linked_flow", "release/return_replay"))
+        if mode in ("normal", "reload", "bodies"):
+            args[:2] = _frame_files(temp, *args[:2])
+        elif mode in ("canaries", "flow"):
+            image = Path(temp) / "image"
+            image.write_bytes(args[0].data)
+            args[0] = image
+        command = ["sh", HERE / "release/failure_flow.sh", "--mode", mode, *args]
+        subprocess.run(command, env=_tools(*packages), check=True, stdout=subprocess.DEVNULL)
+    out = inputs[{"flow": 1, "normal": 2, "bodies": 2}.get(mode, -1)]
+    return json.loads((Path(out) / (reports[mode] + ".json")).read_bytes())
+
+
+def frame_progress(mode, image, core, out, *archives, replay=None):
+    """Run one frame proof from the progress schedule or composition archive."""
+    reports = {"domains": "fixture-domains", "public": "domains", "seal_frame": "frame-seal-progress",
+               "write_frame": "frame-write-progress", "open_frame": "frame-open-progress",
+               "encoder": "encoder-seal-progress", "fixtures": "frame-fixture-progress"}
+    packages = ["image", "release/progress_audit", "release/frame_progress"]
+    packages.append("release/parse_paths" if mode == "open_frame" else "release/frame_paths")
+    if mode in ("domains", "fixtures"):
+        packages.append("frame_closed")
+    elif mode == "encoder":
+        packages.extend(("core_tables", "checked_buffers", "checked_calls"))
+    else:
+        packages.extend(("core_tables", "frame_trace", "rup_check"))
+    with tempfile.TemporaryDirectory(prefix="frame-progress-") as temp:
+        files = (image, core) if isinstance(image, Path) else _frame_files(temp, image, core)
+        args = ["sh", HERE / "release/frame_seal_progress.sh", "--entry", mode]
+        if replay is not None:
+            args.extend(["--replay" if mode in ("public", "domains") else "--replay-arguments", replay])
+        if mode in ("fixtures", "encoder"):
+            args.extend(["--frame-proof", archives[0]])
+            archives = archives[1:]
+        subprocess.run([*args, *files, out, *archives], env=_tools(*packages), stdout=subprocess.DEVNULL, check=True)
+    return json.loads((Path(out) / (reports[mode] + ".json")).read_bytes())
+
+
 def frame_replay(mode, image, core, out):
     """Use the standalone linked-frame observer on in-memory suite inputs."""
     with tempfile.TemporaryDirectory(prefix="frame-replay-") as temp:

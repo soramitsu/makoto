@@ -33,7 +33,7 @@ range and set predicates and inlined local definitions. Unsigned
 constants, enum tags and placeholders for unspecified values follow
 the [write model](execution-writes.md).
 
-[The ordered projection](inner_paths.py) has 3,421 shared expression
+[The ordered projection](decoder_paths/README.md) has 3,421 shared expression
 nodes. Its 7,348 early events include 4,640 Undefined, 809 Unpredictable
 and 633 See throws, 742 assertions, 413 EndOfInstruction calls, three
 Unreachable calls, 20 writes to BTypeCompatible and 88 calls to other
@@ -51,7 +51,7 @@ uses an explicit pending slot. The proof compares short-circuit tests,
 the first failing assertion or throw, locations, payloads, updates
 before a fault and the successful continuation. The early and selected
 assertions use the same instruction word and read interface. The
-[generated inventory](inner_paths.py) checks the decoder, event and
+[generated inventory](decoder_paths/README.md) checks the decoder, event and
 selected-assertion counts. It records test references, source and C
 line indices in the normalized bodies, and the exact error spans.
 The source and C spellings are translated to a common event language
@@ -81,8 +81,8 @@ following using ordered Boolean decision diagrams.
 and Boolean reduction laws. The reader checks the concrete graph
 instances, storing a digest of the diagram nodes for each decoder.
 Its six negative controls change a failure edge, jump, exception exit,
-pending check, return and lexical predicate. A graph replay remains
-part of the trusted Python audit.
+pending check, return and lexical predicate. The Makoto graph reader and the host extraction of its inputs remain
+trusted for the connection to the source and compiled models.
 
 ### Returns and observations
 
@@ -102,7 +102,7 @@ no flag aliasing, runtime calls that preserve the flag, and destructors
 that preserve the observable projection. It makes no lifetime or
 termination claim for the callees.
 
-[The observation reader](inner_observe.py) binds all 71 direct feature
+[The observation reader](observations/README.md) binds all 71 direct feature
 wrappers in the tests to 70 feature indices using the [feature-bank
 proof](feature-bank.md). It checks six control-register field getters,
 EL0 through EL3 and the emitted choice `Constraint_NONE` for seven
@@ -271,7 +271,8 @@ check_inner() {
   shift
   local runner=("$d/inner_$name.py")
   case "$name" in
-    join|plain|guarded|builtin|expand|masks|requests|returns|flow|chain|selected|invocation) runner=("$d/operand_proofs.py" "--run-$name") ;;
+    replies) runner=("$d/operand_proofs.py" --run-availability) ;;
+    join|plain|guarded|builtin|expand|masks|requests|observe|primitive|paths|lengths|returns|flow|chain|selected|invocation) runner=("$d/operand_proofs.py" "--run-$name") ;;
   esac
   python3.12 -OBS "${runner[@]}" "$@" --out "$work/$name" --lean-bin "$leanbin"
 }

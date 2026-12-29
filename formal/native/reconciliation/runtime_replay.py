@@ -20,7 +20,6 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 import closure_execution
-import closure_state
 import closure_vector
 import concrete_replay
 import concrete_scalar
@@ -403,13 +402,13 @@ def retail(lab):
 def sequences(lab,driver,keys,full,image,schedule,folder,report,seeds):
     """Direct Sail-target calls with the complete register bank and byte traffic."""
     a = SimpleNamespace(build=lab.a.restricted,gmp=lab.a.gmp)
-    inputs = closure_state.encode(full,image,schedule)
+    inputs = closure_execution.encode(full,image,schedule)
     check(digest(driver)==report["driver"] and digest(inputs)==report["inputs"],"recorded sequence inputs")
     def run():
-        plain,log = closure_state.native(lab.folder("bank"),a,lab.changed,lab.files,driver,inputs)
+        plain,log = closure_execution.native(lab.folder("bank"),a,lab.changed,lab.files,driver,inputs)
         check(digest(plain)==report["native"],"register bank differs from the pinned digest")
         same(kept(folder,report,"native.txt"),log,"byte traffic")
-        first,bank = closure_state.reduce_bank(plain,keys,full,schedule)
+        first,bank = closure_execution.reduce_bank(plain,keys,full,schedule)
         same(seeds,first,"initial bank")
         same(kept(folder,report,"bank.txt"),bank,"register changes")
         return dict(bank=digest(plain),bytes=len(plain),traffic=digest(log))
@@ -419,15 +418,15 @@ def sequences(lab,driver,keys,full,image,schedule,folder,report,seeds):
 def execution(lab):
     folder = lab.a.closure/"execution"
     report = recorded(folder,closure_execution.REPORT)
-    _,_,driver,keys,programs,sigs = closure_state.generate(lab.a)
-    full,_,image,schedule = closure_state.prepare(lab.a,programs,sigs)
+    _,_,driver,keys,programs,sigs = closure_execution.generate(lab.a)
+    full,image,schedule = closure_execution.prepare(lab.a,programs,sigs)
     return sequences(lab,driver,keys,full,image,schedule,folder,report,kept(folder,report,"seeds.txt"))
 
 
 def atomic(lab):
     folder = lab.a.closure/"atomic"
     report = recorded(folder,closure_execution.ATOMIC_REPORT)
-    _,_,direct,keys,_,_ = closure_state.generate(lab.a)
+    _,_,direct,keys,_,_ = closure_execution.generate(lab.a)
     _,full,schedule,image = closure_execution.atomic_corpus()
     parent = recorded(lab.a.execution,closure_execution.REPORT)
     return sequences(lab,closure_execution.atomic_driver(direct),keys,full,image,schedule,folder,report,
@@ -486,7 +485,7 @@ def replayed(lab):
     model,runtime,driver,probes,helpers,requests,_ = concrete_replay.generate(lab.a)
     check(digest(driver)==report["direct"] and digest(probes)==report["instrumentation"] and
           requests==kept(folder,report,"cases.bin") and helpers==kept(folder,report,"helpers.txt"),"replay inputs")
-    seeds,_ = concrete_replay.initial.initial(driver,model[:model.index(b"unit zexecute_")].decode(),
+    seeds,_ = concrete_replay.trace.bank_driver(driver,model[:model.index(b"unit zexecute_")].decode(),
                                               policy.source(lab.a.packet)[1])
     check(digest(seeds)==report["seed_driver"],"seed driver")
     files = {k:kept(folder,report,k) for k in ("direct.log","paired.log","seeds.txt","c-memory.txt")}

@@ -1,0 +1,151 @@
+// Independent proposal for the register locations in the saved-guard
+// proof. The guard_goals decoder and Lean check the same bytes separately.
+use std::bytes::concat;
+use std::bytes::copy;
+use std::bit_fields::relative;
+use std::little_endian::load32;
+use std::json_value::unsigned;
+use std::json::item;
+use std::json_members::add;
+use std::json_members::object;
+use std::decimal::digits;
+
+struct Load {
+    reg: u64,
+    page: u64,
+    offset: u64,
+}
+
+fn word(raw: &[u8], position: usize) -> Option<u64> {
+    if position >= raw.len()/4 || position >= 16777216 { return None; }
+    Some(load32(&raw,4*position) as u64)
+}
+
+fn address(base: u64, i: usize) -> Option<u64> {
+    if base > 0xffffffff || i >= 16777216 { return None; }
+    Some(base+4*(i as u64))
+}
+
+fn load(raw: &[u8], i: usize, start: u64, slot: u64) -> Option<Load> {
+    if i >= 16777216 { return None; }
+    let page_op = word(&raw,i)?;
+    let reg = page_op&31;
+    if page_op&0x9f000000 != 0x90000000 || reg >= 31 { return None; }
+    let pointer = word(&raw,i+1)?;
+    let read = word(&raw,i+2)?;
+    let expected = 0xf9400000u64 | (reg<<5) | reg;
+    if pointer&0xffc003ff != expected || read != expected { return None; }
+    let pc = address(start,i)?;
+    let immediate = ((page_op>>29)&3) | (((page_op>>5)&0x7ffff)<<2);
+    let page = relative(pc&0xfffffffffffff000,immediate,21,12)?;
+    let offset = ((pointer>>10)&4095)<<3;
+    if page > slot || slot-page != offset { return None; }
+    Some(Load { reg:reg,page:page,offset:offset })
+}
+
+// A routine without a fatal call has no guard obligation. A routine
+// containing one needs exactly one such final call and its own B.NE.
+fn failure(raw: &[u8], base: u64, terminal: u64) -> Option<bool> {
+    let n = raw.len()/4;
+    let mut found = false;
+    for i in 0usize..n {
+        let op = word(&raw,i)?;
+        if op>>26 != 37 { continue; }
+        let pc = address(base,i)?;
+        let target = relative(pc,op&0x3ffffff,26,2)?;
+        if target != terminal { continue; }
+        if found || i+1 != n { return None; }
+        found = true;
+    }
+    Some(found)
+}
+
+fn comparison(raw: &[u8], base: u64, fatal: u64) -> Option<usize> {
+    let mut found = 0usize;
+    for i in 0usize..(raw.len()/4) {
+        let op = word(&raw,i)?;
+        if op&0xff00001f != 0x54000001 { continue; }
+        let pc = address(base,i)?;
+        if relative(pc,(op>>5)&0x7ffff,19,2)? != fatal { continue; }
+        if i < 5 || found != 0 { return None; }
+        found = i;
+    }
+    if found < 5 { return None; }
+    Some(found-5)
+}
+
+fn save(raw: &[u8], ep: usize, restore: u64) -> Option<usize> {
+    let mut found = 0usize;
+    let store_op = restore&0xffbfffe0;
+    for i in 0usize..ep {
+        if i < 3 || word(&raw,i)?&0xffffffe0 != store_op { continue; }
+        if word(&raw,i-3)?&0x9f000000 != 0x90000000 { continue; }
+        if found != 0 { return None; }
+        found = i;
+    }
+    if found < 3 { return None; }
+    Some(found-3)
+}
+
+fn frame(raw: &[u8], before: usize) -> Option<usize> {
+    let mut pos = before;
+    for i in 0usize..before {
+        if word(&raw,i)?&0xffc003ff != 0x910003fd { continue; }
+        if pos != before { return None; }
+        pos = i;
+    }
+    if pos == before { return None; }
+    Some(pos)
+}
+
+fn numeric(items: &mut Vec<u8>, key: &[u8], value: u64) -> Option<()> uses alloc {
+    let spelling = digits(value)?;
+    add(&mut items,&key,&spelling,false)
+}
+
+pub fn site(raw: &[u8], base: u64, stack: &[u8], packed: bool, terminal: u64, slot: u64, symbol: &[u8])
+    -> Option<Vec<u8>> {
+    if raw.len() == 0 || raw.len()%4 != 0 || raw.len() > 67108864 || base > 0xffffffff { return None; }
+    if !failure(&raw,base,terminal)? { return copy(b"null"); }
+    if raw.len() < 4 { return None; }
+    let fatal = address(base,raw.len()/4-1)?;
+    let ep = comparison(&raw,base,fatal)?;
+    if ep > 16777216 { return None; }
+    let reversed = word(&raw,ep)?&0x9f000000 == 0x90000000;
+    let compare = load(&raw,if reversed { ep } else { ep+1 },base,slot)?;
+    let restore = word(&raw,if reversed { ep+3 } else { ep })?;
+    let saved = restore&31;
+    if restore&0xffe00fe0 != 0xf84003a0 || saved == compare.reg { return None; }
+    let bits = (restore>>12)&511;
+    if bits < 256 || bits > 511 || bits%8 != 0 { return None; }
+    let magnitude = digits(512-bits)?;
+    let displacement = concat(b"-",&magnitude)?;
+    let pro = save(&raw,ep,restore)?;
+    if pro > 16777216 { return None; }
+    let source = load(&raw,pro,base,slot)?;
+    if word(&raw,pro+3)?&31 != source.reg { return None; }
+    let setup = frame(&raw,pro)?;
+    let offset = (word(&raw,setup)?>>10)&4095;
+    let depth = if packed { word(&stack,setup)? } else { unsigned(&stack,item(&stack,0,setup))? };
+    if depth < offset { return None; }
+    let mut data: Vec<u8> = vec_new();
+    numeric(&mut data,b"frameDepth",depth-offset)?;
+    numeric(&mut data,b"start",base)?;
+    numeric(&mut data,b"setup",address(base,setup)?)?;
+    numeric(&mut data,b"save",address(base,pro)?)?;
+    numeric(&mut data,b"checkAt",address(base,ep)?)?;
+    numeric(&mut data,b"branch",address(base,ep+5)?)?;
+    numeric(&mut data,b"failure",fatal)?;
+    add(&mut data,b"fp_offset",&displacement,false)?;
+    add(&mut data,b"symbol",&symbol,true)?;
+    numeric(&mut data,b"proreg",source.reg)?;
+    numeric(&mut data,b"pro_page",source.page)?;
+    numeric(&mut data,b"pro_add",source.offset)?;
+    numeric(&mut data,b"chkreg",compare.reg)?;
+    numeric(&mut data,b"ep_page",compare.page)?;
+    numeric(&mut data,b"ep_add",compare.offset)?;
+    numeric(&mut data,b"savedreg",saved)?;
+    if reversed { add(&mut data,b"reversed_loads",b"true",false)?; }
+    else { add(&mut data,b"reversed_loads",b"false",false)?; }
+    object(&data)
+}

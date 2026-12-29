@@ -91,3 +91,52 @@ if cmp -s baseline observed; then exit 1; fi
 rm sources/Cargo.lock
 refuse sources sources
 echo 'Matched 1,036 declaration rows and 14 ordered edits. Checked malformed graphs and source changes.'
+
+# Original Lean probe output and the independent driver's byte digests.
+gzip -dc "$here/fixture/rows.jsonl.gz" >joins
+gzip -dc "$here/fixture/branches.jsonl.gz" >branches
+for key in roots layers targets; do "$bin" join-plan "$key" >"$key"; done
+for n in 0 1 2 3 4 5 6 7 8 9 10 11 12; do
+    case "$n" in 7|8|9|10|12) inputs=branches ;; *) inputs=joins ;; esac
+    "$bin" join-rows "$inputs" "$n" >"join$n"
+done
+shasum -a 256 -c "$here/fixture/joins.sha256"
+refuse join-plan other
+refuse join-rows joins 13
+refuse join-rows joins 12
+refuse join-rows branches 11
+sed '1d' branches >bad
+refuse join-rows bad 7
+sed '1s/.*/[{},null,null,null,false]/' branches >bad
+refuse join-rows bad 7
+sed '$s/.*/[[],[],[],[],[]]/' joins >bad
+refuse join-rows bad 1
+refuse join-rows bad 6
+printf 'Checked 4225 Rust joins on 65 optional states.\n' >positive
+refuse join-check positive 11 0
+echo 'Checked 48 Rust If traces and function verdicts (21 accepted, 27 refused).' >>positive
+"$bin" join-check positive 11 0 >reported
+cmp positive reported
+refuse join-check positive 11 1
+refuse join-check positive 0 1
+i=0
+for what in 0/0 64/64 64/64 64/64 64/64 64/64 64/64 'branch 0/yes' 'branch 0/no' 'branch 0/joined' 'branch 0/verdict'; do
+    echo "assertion failed: join mismatch at $what" >log
+    "$bin" join-check log "$i" 101 >reply
+    test ! -s reply
+    refuse join-check log "$i" 0
+    echo "assertion failed: join mismatch at ${what}0" >log
+    refuse join-check log "$i" 101
+    i=$((i+1))
+done
+printf 'tests' >original
+printf 'harness' >observer
+digest() { shasum -a 256 | cut -d' ' -f1; }
+manifest() { printf '{"crates/makoto-validate/src":{"validate/tests.rs":"%s"}}' "$1"; }
+manifest "$(digest <original)" >before
+manifest "$(printf 'tests\nharness' | digest)" >expected
+"$bin" join-source before original observer >patched
+cmp expected patched
+echo x >>original
+refuse join-source before original observer
+echo 'Matched the two Lean tables, all eleven changes and the instrumented Rust test digest.'

@@ -11,7 +11,6 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
-import concrete_initial as initial
 import operand_proofs as proof
 import concrete_trace as trace
 import integrated_policy as policy
@@ -150,7 +149,7 @@ def generate(a):
     return model,runtime,raw,probes,helpers,requests,keys
 
 
-def native(a,work,model,runtime,raw,probes,requests):
+def native(a,work,model,runtime,raw,probes,requests,seed_driver):
     obj = policy.verify_folder(a.build,model,runtime)
     gmp = a.gmp.resolve()
     direct = policy.build.link(work,gmp,raw,obj,runtime,policy=True)
@@ -165,7 +164,12 @@ def native(a,work,model,runtime,raw,probes,requests):
         check(run.returncode==0 and not run.stderr and not run.stdout,"model diagnostics "+
               str((run.returncode,run.stderr[:500],run.stdout[:500])))
         return read(work/filename,64<<20)
-    return launch(direct,"plain"),launch(work/"recorder","pairs")
+    plain,pairs = launch(direct,"plain"),launch(work/"recorder","pairs")
+    (work/"seeds").mkdir()
+    seed = policy.build.link(work/"seeds",gmp,seed_driver,obj,runtime,policy=True)
+    run = subprocess.run([seed],capture_output=True,check=True,timeout=30)
+    check(not run.stderr,"unexpected initial state diagnostics")
+    return plain,pairs,run.stdout
 
 
 def extract(keys,plain,pairs):
@@ -236,7 +240,7 @@ def endpoint(keys,events,seeds,actual,traffic,reference):
         check(mode not in modes and row.endswith(".") and row.count(" reg ")==1329,
               "invalid initial image")
         modes[mode] = digest(row.encode())
-    check(list(modes)==initial.MODES,"wrong initial modes")
+    check(list(modes)==trace.MODES,"wrong initial modes")
     lines = actual.decode().splitlines()
     bad = ["different R0","different _Z","terminal ok vs Error_ExceptionTaken",
            "different _Z","different _PC","different FPSR"]
@@ -278,7 +282,7 @@ def assemble(keys,raw,probes,helpers,requests,plain,pairs,verdicts,seed_driver,
     stats.update(model=policy.MODEL,object=policy.OBJECT,direct=digest(raw),instrumentation=digest(probes),
                  sail_target=digest(plugin()),seed_driver=digest(seed_driver),
                  memory_observer=digest(ram_instrument(runtime["rts.c"])),
-                 bank_suite=digest(initial.suite(plain,requests)),
+                 bank_suite=digest(trace.bank_requests(plain,requests,controls=True)),
                  files={k:digest(v) for k,v in data.items()})
     data["report.json"] = serialized(stats)
     return data
@@ -464,18 +468,16 @@ def main():
     if a.run_arguments:
         return check_arguments(a)
     model,runtime,raw,probes,helpers,requests,keys = generate(a)
-    seed_driver,_ = initial.initial(raw,model[:model.index(b"unit zexecute_")].decode(),
+    seed_driver,_ = trace.bank_driver(raw,model[:model.index(b"unit zexecute_")].decode(),
                                     policy.source(a.packet)[1])
     if a.out:
         check(all((a.build,a.gmp,a.switch,a.z3)),"supply --build --gmp --switch and --z3")
         with TemporaryDirectory() as tmp:
             work = Path(tmp).resolve()
-            plain,pairs = native(a,work,model,runtime,raw,probes,requests)
-            (work/"seeds").mkdir()
-            seeds = initial.capture(work/"seeds",a,model,runtime,seed_driver)
+            plain,pairs,seeds = native(a,work,model,runtime,raw,probes,requests,seed_driver)
             reference = ram_capture(work,a,model,runtime,raw,requests,plain)
             sail,_ = suite(extract(keys,plain,pairs))
-            bank = initial.suite(plain,requests)
+            bank = trace.bank_requests(plain,requests,controls=True)
             print("All native links agree. Running the Sail interpreter.",flush=True)
             verdicts,independent,traffic = sail_run(a.packet,work,a.switch,a.z3,a.memo,helpers,sail,seeds,bank)
     else:

@@ -1,0 +1,791 @@
+mod reference;
+use reference::site;
+use std::bytes::equal;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::encoded;
+use std::json_text::compact;
+use std::json_order::sorted_ascii;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_members::object;
+use std::json_members::overlay;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::file_args::read_argument;
+
+fn at(d: &[u8], r: usize, col: usize) -> Option<u64> {
+    unsigned(&d,item(&d,r,col))
+}
+
+fn num(d: &[u8], r: usize, key: &[u8]) -> Option<u64> {
+    unsigned(&d,field(&d,r,&key))
+}
+
+fn text(d: &[u8], r: usize, key: &[u8]) -> Option<Vec<u8>> uses alloc {
+    string(&d,field(&d,r,&key))
+}
+
+fn one() -> Option<Vec<u8>> uses alloc,env,fs {
+    let raw = read_argument(3,67108864)?;
+    let input = read_argument(2,67108864)?;
+    let d = compact(&input)?;
+    let name = text(&d,0,b"symbol")?;
+    let stack = encoded(&d,field(&d,0,b"depths"))?;
+    site(&raw,num(&d,0,b"start")?,&stack,false,num(&d,0,b"terminal")?,num(&d,0,b"slot")?,&name)
+}
+fn expected(doc: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let names = array_offsets(&doc,0)?;
+    let mut extra = false;
+    let mut bounded = false;
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let name = string(&doc,names[i])?;
+        if equal(&name,b"sha512::update_prefix") { extra = true; }
+        if equal(&name,b"frame::inspect_header_bounded") { bounded = true; }
+    }
+    let mut out = writer();
+    put(&mut out,b"[");
+    put(&mut out,b"\"frame::checksum_and_alignment\"");
+    put(&mut out,b",\"frame::in_place_and_prepared_frames_agree\"");
+    put(&mut out,b",\"frame::invalid_output_is_atomic\"");
+    put(&mut out,b",\"frame::rejects_malformed_frames\"");
+    put(&mut out,b",\"frame::streamed_header_and_checksum\"");
+    put(&mut out,b",\"literal::literal_and_standard_checks\"");
+    put(&mut out,b",\"literal::literal_roundtrip_and_capacity\"");
+    put(&mut out,b",\"literal::literal_spelling_and_invalid_text\"");
+    put(&mut out,b",\"payload::backpatch_nested_derived_fields\"");
+    put(&mut out,b",\"payload::byte_and_string_payloads\"");
+    put(&mut out,b",\"payload::option_result_and_field_boundaries\"");
+    put(&mut out,b",\"payload::scalar_payloads\"");
+    put(&mut out,b",\"sha256::schema_digest_block_boundaries\"");
+    put(&mut out,b",\"sha256::schema_hash\"");
+    put(&mut out,b",\"sha2::digest\"");
+    put(&mut out,b",\"sha2::digest224\"");
+    put(&mut out,b",\"sha2::finalize\"");
+    put(&mut out,b",\"sha2::incremental_across_blocks\"");
+    put(&mut out,b",\"sha2::known_answers_and_padding\"");
+    put(&mut out,b",\"sha2::new\"");
+    put(&mut out,b",\"sha2::sha224_known_answer\"");
+    put(&mut out,b",\"sha2::update\"");
+    put(&mut out,b",\"sha512::digest\"");
+    put(&mut out,b",\"sha512::finalize\"");
+    put(&mut out,b",\"sha512::new\"");
+    put(&mut out,b",\"sha512::split_message_and_bad_width\"");
+    put(&mut out,b",\"sha512::update\"");
+    put(&mut out,b",\"sha512::widths_and_padding\"");
+    put(&mut out,b",\"simdutf8::utf8_cross_word_and_bounded_tail\"");
+    put(&mut out,b",\"text::empty\"");
+    put(&mut out,b",\"text::owns_validated_bytes_and_preserves_failures\"");
+    if extra { put(&mut out,b",\"sha512::update_prefix\""); }
+    if bounded { put(&mut out,b",\"frame::streamed_header_uses_the_protocol_payload_limit\""); }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn read(path: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    match std::file_snapshot::read(&path,67108864) { Ok(data) => Some(data), Err(_) => None, }
+}
+
+fn json(path: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let raw = read(&path)?;
+    compact(&raw)
+}
+
+fn digest(path: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    match std::file_snapshot::digest(&path,0x1fffffffffffffffu64) {
+        Ok(d) => copy(&d.hash),
+        Err(_) => None,
+    }
+}
+
+fn attr(fields: &mut Vec<u8>, key: &[u8], n: u64) -> Option<()> uses alloc {
+    let spelling = std::decimal::digits(n)?;
+    add(&mut fields,&key,&spelling,false)
+}
+
+fn slice(image: &[u8], d: &[u8], r: usize, first: usize) -> Option<Vec<u8>> uses alloc {
+    if first > 1 { return None; }
+    let a = at(&d,r,first)? as usize;
+    let b = at(&d,r,first+1)? as usize;
+    if a >= b || b > image.len() { return None; }
+    copy(&image[a..b])
+}
+
+fn binding(image: &[u8], index: &[u8]) -> Option<u64> uses alloc {
+    let patches = array_offsets(&index,field(&index,0,b"patches"))?;
+    let mut slot = 0u64;
+    for i in 0usize..patches.len() {
+        if i >= patches.len() { return None; }
+        let r = patches[i];
+        if count(&index,r)? != 5 || at(&index,r,3)? != 1 || at(&index,r,4)? != 0 { continue; }
+        let name = slice(&image,&index,r,1)?;
+        if !equal(&name,b"___stack_chk_guard") { continue; }
+        if slot != 0 { return None; }
+        slot = at(&index,r,0)?;
+    }
+    if slot == 0 { return None; }
+    Some(slot)
+}
+
+fn terminal(links: &[u8], closed: bool) -> Option<u64> uses alloc {
+    let imports = array_offsets(&links,field(&links,0,b"imports"))?;
+    let mut pc = 0u64;
+    let mut copy_seen = false;
+    let mut move_seen = false;
+    let mut zero_seen = false;
+    for i in 0usize..imports.len() {
+        if i >= imports.len() { return None; }
+        let r = imports[i];
+        let name = string(&links,item(&links,r,1))?;
+        if equal(&name,b"___stack_chk_fail") {
+            if pc != 0 { return None; }
+            pc = at(&links,r,0)?;
+        } else if equal(&name,b"_memcpy") { copy_seen = true; }
+        else if equal(&name,b"_memmove") { move_seen = true; }
+        else if equal(&name,b"_bzero") { zero_seen = true; }
+        else if closed || equal(&name,b"_exit") { return None; }
+    }
+    if pc == 0 || closed && (!copy_seen || !move_seen || !zero_seen) { return None; }
+    Some(pc)
+}
+
+fn distinct(image: &[u8], d: &[u8], symbols: &[usize], key: &[u8], target: usize) -> Option<bool> {
+    for i in 0usize..symbols.len() {
+        if i >= symbols.len() { return None; }
+        let r = symbols[i];
+        if r == target { continue; }
+        let a = at(&d,r,0)? as usize;
+        let b = at(&d,r,1)? as usize;
+        if a >= b || b > image.len() { return None; }
+        if equal(&image[a..b],&key) { return Some(false); }
+    }
+    Some(true)
+}
+
+fn symbol(image: &[u8], d: &[u8], symbols: &[usize], pc: u64, section: u64) -> Option<Vec<u8>> uses alloc {
+    let mut position = d.len();
+    for i in 0usize..symbols.len() {
+        if i >= symbols.len() { return None; }
+        let r = symbols[i];
+        if at(&d,r,2)? != pc || at(&d,r,3)? != section { continue; }
+        let key = slice(&image,&d,r,0)?;
+        if !distinct(&image,&d,&symbols,&key,r)? { continue; }
+        if position != d.len() { return None; }
+        position = r;
+    }
+    if position >= d.len() { return None; }
+    slice(&image,&d,position,0)
+}
+
+// The linked_flow observer supplies one verified proposal per word.
+// Check that its ordered batches cover the exact on-disk text section.
+fn observe(closed: bool) -> Option<Vec<u8>> uses alloc,fs {
+    let d = json(b"index")?;
+    let image = read(b"image")?;
+    let raw = read(b"code")?;
+    let depths = read(b"depths")?;
+    let links = json(b"links")?;
+    let slot = binding(&image,&d)?;
+    let fatal = terminal(&links,closed)?;
+    let text_id = num(&d,0,b"text")?;
+    let section = item(&d,field(&d,0,b"sections"),text_id as usize);
+    let base = at(&d,section,2)?;
+    let size = at(&d,section,3)? as usize;
+    let file = at(&d,section,4)? as usize;
+    if file > image.len() || size > image.len()-file || size != raw.len() ||
+       base > 0xffffffff || size > 67108864 || depths.len() != size { return None; }
+    if !equal(&image[file..file+size],&raw) { return None; }
+    let routines = array_offsets(&d,field(&d,0,b"functions"))?;
+    let symbols = array_offsets(&d,field(&d,0,b"symbols"))?;
+    let mut rows = writer();
+    let mut sites = writer();
+    let mut comma = false;
+    let mut offset = 0usize;
+    put(&mut rows,b"[");
+    put(&mut sites,b"[");
+    for i in 0usize..routines.len() {
+        if i >= routines.len() || offset >= size || offset > 67108864 { return None; }
+        let r = routines[i];
+        let pc = at(&d,r,0)?;
+        let pos = at(&d,r,1)? as usize;
+        let len = at(&d,r,2)? as usize;
+        if pos < file || pos-file != offset || pc != base+offset as u64 ||
+           len == 0 || len%4 != 0 || len > size-offset { return None; }
+        let end = offset+len;
+        if end > raw.len() || end > depths.len() || end < offset { return None; }
+        let name = symbol(&image,&d,&symbols,pc,text_id)?;
+        let record = site(&raw[offset..end],pc,&depths[offset..end],true,fatal,slot,&name)?;
+        if !equal(&record,b"null") {
+            if comma { put(&mut sites,b","); }
+            put(&mut sites,&record);
+            comma = true;
+        }
+        if i != 0 { put(&mut rows,b","); }
+        let mut fields: Vec<u8> = vec_new();
+        attr(&mut fields,b"start",pc)?;
+        attr(&mut fields,b"size",len as u64)?;
+        add(&mut fields,b"symbol",&name,true)?;
+        let row = object(&fields)?;
+        put(&mut rows,&row);
+        offset = end;
+    }
+    if offset != size || !comma { return None; }
+    put(&mut rows,b"]");
+    put(&mut sites,b"]");
+    let records = finish(sites)?;
+    let functions = finish(rows)?;
+    let mut facts: Vec<u8> = vec_new();
+    attr(&mut facts,b"start",base)?;
+    attr(&mut facts,b"slot",slot)?;
+    attr(&mut facts,b"terminal",fatal)?;
+    add(&mut facts,b"sites",&records,false)?;
+    add(&mut facts,b"rows",&functions,false)?;
+    let layout = json(b"layout")?;
+    add_value(&mut facts,b"imports",&layout,field(&layout,0,b"imports"))?;
+    add_value(&mut facts,b"probes",&layout,field(&layout,0,b"probes"))?;
+    object(&facts)
+}
+
+fn canaries() -> Option<Vec<u8>> uses alloc,fs {
+    let observed = json(b"observed")?;
+    std::json_members::select_fields(&observed,0,b"[\"rows\",\"start\",\"imports\",\"probes\",\"terminal\",\"slot\"]")
+}
+
+fn compare(d: &[u8], key: &[u8], value: &[u8]) -> Option<()> uses alloc {
+    let declared = text(&d,0,&key)?;
+    if !equal(&declared,&value) { return None; }
+    Some(())
+}
+
+fn checked_model(d: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let names = array_offsets(&d,field(&d,0,b"entries"))?;
+    let mut observations = writer();
+    put(&mut observations,b"[");
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let r = names[i];
+        let model = text(&d,r,b"model")?;
+        if !std::lean_tokens::identifier(&model,false) || std::bytes::occurrences(&model,b"'") > 0 { return None; }
+        let prefix = concat(b"guards/normal/",&model)?;
+        let path = concat(&prefix,b".lean")?;
+        let hash = digest(&path)?;
+        let mut fields: Vec<u8> = vec_new();
+        add(&mut fields,b"source_sha256",&hash,true)?;
+        let pin = object(&fields)?;
+        let original = encoded(&d,r)?;
+        let row = overlay(&original,&pin)?;
+        if i > 0 { put(&mut observations,b","); }
+        put(&mut observations,&row);
+    }
+    put(&mut observations,b"]");
+    finish(observations)
+}
+
+fn flow() -> Option<Vec<u8>> uses alloc,fs {
+    let image = digest(b"image")?;
+    let normal = json(b"guards/normal/normal-guards.json")?;
+    let reload = json(b"guards/reload/reload.json")?;
+    let limits = json(b"control/bounds.json")?;
+    compare(&normal,b"image_sha256",&image)?;
+    compare(&reload,b"image_sha256",&image)?;
+    compare(&limits,b"image_sha256",&image)?;
+    let bounds = read(b"control/ControlBounds.lean")?;
+    let required = read(b"release/ControlBounds.lean.inc")?;
+    if !equal(&required,&bounds) { return None; }
+    let guard = read(b"guards/reload/GuardModel.lean")?;
+    let rules = read(b"release/guards.lean.inc")?;
+    let canonical = concat(b"import Flow\n",&rules)?;
+    if !equal(&guard,&canonical) { return None; }
+    let models = checked_model(&normal)?;
+    let sites = json(b"observed")?;
+    let env = json(b"environment")?;
+    let mut fields: Vec<u8> = vec_new();
+    add_value(&mut fields,b"entries",&env,field(&env,0,b"starts"))?;
+    add(&mut fields,b"normal",&models,false)?;
+    let extra = object(&fields)?;
+    let base = std::json_members::select_fields(&sites,0,b"[\"sites\",\"slot\",\"start\",\"imports\",\"probes\",\"terminal\"]")?;
+    overlay(&base,&extra)
+}
+
+// Check all chunk names before any name from a generated job is used as
+// a file path. The partition contains exactly one part per 2 KiB of code.
+fn parts() -> Option<Vec<u8>> uses alloc,fs {
+    let generated = json(b"generated")?;
+    let code = read(b"code")?;
+    let rows = array_offsets(&generated,item(&generated,0,1))?;
+    if code.len() == 0 || code.len() > 67108864 || rows.len() != (code.len()+2047)/2048 { return None; }
+    let mut plan = writer();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() || i >= 32768 { return None; }
+        let name = string(&generated,item(&generated,rows[i],0))?;
+        let index = std::decimal::digits((i as u64)*8)?;
+        let expected = concat(b"FailurePart",&index)?;
+        if !equal(&name,&expected) { return None; }
+        put(&mut plan,&name);
+        put(&mut plan,b"\n");
+    }
+    finish(plan)
+}
+
+fn normal_hashes() -> Option<Vec<u8>> uses alloc,fs {
+    let files = match std::directory::names(b"guards/normal",16384) {
+        Ok(entries) => entries,
+        Err(_) => { return None; },
+    };
+    let mut names: Vec<u8> = vec_new();
+    for i in 0usize..files.len() {
+        if i >= files.len() { return None; }
+        let name = copy(&files[i])?;
+        if name.len() <= 5 || !std::bytes::starts_with(&name,b"GuardNormal") || !std::bytes::ends_with(&name,b".lean") { continue; }
+        let path = concat(b"guards/normal/",&name)?;
+        let value = digest(&path)?;
+        add(&mut names,&name[0..name.len()-5],&value,true)?;
+    }
+    object(&names)
+}
+
+fn group(i: usize) -> Option<Vec<u8>> uses alloc {
+    if i == 0 { return copy(b"frame"); }
+    if i == 1 { return copy(b"units"); }
+    if i == 2 { return copy(b"sha_fixtures"); }
+    if i == 3 { return copy(b"init"); }
+    if i == 4 { return copy(b"final"); }
+    if i == 5 { return copy(b"digest"); }
+    if i == 6 { return copy(b"text"); }
+    if i == 7 { return copy(b"update"); }
+    None
+}
+
+fn contracts(named: bool) -> Option<Vec<u8>> uses alloc,fs {
+    let mut rows = writer();
+    put(&mut rows,b"[");
+    for i in 0usize..8usize {
+        let name = group(i)?;
+        let stem = concat(b"guards/",&name)?;
+        let mut path: Vec<u8> = vec_new();
+        if i == 0 { path = concat(&stem,b"/frame-guards.json")?; }
+        if i == 1 { path = concat(&stem,b"/unit-guards.json")?; }
+        if i == 2 { path = concat(&stem,b"/sha-fixture-guards.json")?; }
+        if i == 3 { path = concat(&stem,b"/initial-guards.json")?; }
+        if i == 4 { path = concat(&stem,b"/final-guards.json")?; }
+        if i == 5 { path = concat(&stem,b"/digest-guards.json")?; }
+        if i == 6 { path = concat(&stem,b"/text-guards.json")?; }
+        if i == 7 { path = concat(&stem,b"/sha-guard.json")?; }
+        let report = json(&path)?;
+        if i != 0 { put(&mut rows,b","); }
+        if named {
+            put(&mut rows,b"[");
+            let label = std::json_string::encode(&name)?;
+            put(&mut rows,&label);
+            put(&mut rows,b",");
+        }
+        put(&mut rows,&report);
+        if named { put(&mut rows,b"]"); }
+    }
+    put(&mut rows,b"]");
+    finish(rows)
+}
+
+fn linked(typed: bool) -> Option<Vec<u8>> uses alloc,fs {
+    let flow = json(b"flow/failure-flow.json")?;
+    let theorem = digest(b"flow/FailureExcluded.lean")?;
+    let normal = json(b"guards/normal/normal-guards.json")?;
+    let checksum = digest(b"guards/normal/normal-guards.json")?;
+    let reload = json(b"guards/reload/reload.json")?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"flow",&flow,false)?;
+    add(&mut fields,b"proof_sha256",&theorem,true)?;
+    add(&mut fields,b"normal",&normal,false)?;
+    add(&mut fields,b"normal_sha256",&checksum,true)?;
+    add(&mut fields,b"reload",&reload,false)?;
+    if typed {
+        let receipt = json(b"linked/linked-guards.json")?;
+        let source = digest(b"linked/ProtectedNoFailure.lean")?;
+        let hashes = normal_hashes()?;
+        let rows = contracts(false)?;
+        add(&mut fields,b"linked",&receipt,false)?;
+        add(&mut fields,b"linked_sha256",&source,true)?;
+        add(&mut fields,b"sources",&hashes,false)?;
+        add(&mut fields,b"groups",&rows,false)?;
+    }
+    object(&fields)
+}
+
+fn typed_jobs(checked: bool) -> Option<Vec<u8>> uses alloc,fs {
+    let d = json(b"generated")?;
+    let jobs = array_offsets(&d,field(&d,0,b"jobs"))?;
+    let receipt = field(&d,0,b"report");
+    let entries = field(&d,receipt,b"entries");
+    if jobs.len() == 0 || count(&d,entries)? != jobs.len() { return None; }
+    let mut out = writer();
+    for i in 0usize..jobs.len() {
+        if i >= jobs.len() { return None; }
+        let r = jobs[i];
+        let kind = group(at(&d,r,0)? as usize)?;
+        let model = string(&d,item(&d,r,2))?;
+        if !std::lean_tokens::identifier(&model,false) { return None; }
+        let module = concat(b"Admitted",&model)?;
+        if checked {
+            let label = string(&d,item(&d,r,1))?;
+            let row = field(&d,entries,&label);
+            let expected = text(&d,row,b"proof_sha256")?;
+            let stem = concat(b"out/",&module)?;
+            let file = concat(&stem,b".lean")?;
+            let actual = digest(&file)?;
+            if !equal(&expected,&actual) { return None; }
+        }
+        put(&mut out,&kind);
+        put(&mut out,b" ");
+        put(&mut out,&module);
+        put(&mut out,b"\n");
+    }
+    if checked { return encoded(&d,receipt); }
+    finish(out)
+}
+
+fn publish(d: &[u8], summary: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let heading = concat(&summary,b"\n")?;
+    let sorted = sorted_ascii(&d)?;
+    let pretty = std::json_text::indented(&sorted,2)?;
+    let printed = concat(&heading,&pretty)?;
+    concat(&printed,b"\n")
+}
+
+fn output(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let summary = std::json_display::diagnostic(&d)?;
+    publish(&d,&summary)
+}
+
+fn flow_result() -> Option<Vec<u8>> uses alloc,fs {
+    let image = digest(b"image")?;
+    let theorem = digest(b"out/FailureExcluded.lean")?;
+    let contracts = digest(b"guards/normal/normal-guards.json")?;
+    let facts = json(b"observed")?;
+    let code = read(b"code")?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"image_sha256",&image,true)?;
+    add(&mut fields,b"proof_sha256",&theorem,true)?;
+    attr(&mut fields,b"entries",count(&facts,field(&facts,0,b"rows"))? as u64)?;
+    attr(&mut fields,b"words",(code.len()/4) as u64)?;
+    attr(&mut fields,b"guarded_entries",count(&facts,field(&facts,0,b"sites"))? as u64)?;
+    attr(&mut fields,b"failure_stub",num(&facts,0,b"terminal")?)?;
+    add(&mut fields,b"guard_contracts_sha256",&contracts,true)?;
+    add(&mut fields,b"property",b"no finite call/return trace from a linked entry calls a nonreturning Darwin import",true)?;
+    add(&mut fields,b"domain",b"normal AArch64 execution, valid return stack and Darwin memory calls, matched process guard and saved spill at every comparison",true)?;
+    let d = std::json_members::ordered_object(&fields)?;
+    output(&d)
+}
+
+fn linked_result() -> Option<Vec<u8>> uses alloc,fs {
+    let generated = json(b"generated")?;
+    let d = encoded(&generated,field(&generated,0,b"report"))?;
+    let theorem = digest(b"out/ProtectedNoFailure.lean")?;
+    compare(&d,b"proof_sha256",&theorem)?;
+    output(&d)
+}
+
+fn typed_result() -> Option<Vec<u8>> uses alloc,fs {
+    let d = typed_jobs(true)?;
+    let heading = std::decimal::digits(num(&d,0,b"typed_variants")?)?;
+    publish(&d,&heading)
+}
+
+fn proof_hash(out: &mut Vec<u8>, name: &[u8]) -> Option<()> uses alloc,fs {
+    let path = concat(b"out/",&name)?;
+    let hash = digest(&path)?;
+    add(&mut out,&name,&hash,true)
+}
+
+fn checked_sites(generated: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let proposed = json(b"observed")?;
+    let report = encoded(&generated,item(&generated,0,3))?;
+    let rows = field(&proposed,0,b"sites");
+    let n = count(&proposed,rows)?;
+    let sites = encoded(&proposed,rows)?;
+    let claims = encoded(&report,field(&report,0,b"sites"))?;
+    let ordered = sorted_ascii(&claims)?;
+    if !equal(&sites,&ordered) || n == 0 || num(&report,0,b"failure_calls")? != n as u64 { return None; }
+    let functions = count(&proposed,field(&proposed,0,b"rows"))?;
+    let code = read(b"code")?;
+    if num(&report,0,b"routines")? != functions as u64 ||
+       code.len()%4 != 0 || num(&report,0,b"instructions")? != (code.len()/4) as u64 { return None; }
+    Some(report)
+}
+
+fn canary_result() -> Option<Vec<u8>> uses alloc,fs {
+    let generated = json(b"generated")?;
+    let report = checked_sites(&generated)?;
+    let before = json(b"before")?;
+    let after = json(b"after")?;
+    if !equal(&before,&after) { return None; }
+    let mut proofs: Vec<u8> = vec_new();
+    proof_hash(&mut proofs,b"GuardModel.lean")?;
+    proof_hash(&mut proofs,b"GuardSequences.lean")?;
+    let batches = count(&generated,item(&generated,0,1))?;
+    for i in 0usize..batches {
+        let index = std::decimal::digits(i as u64)?;
+        let stem = concat(b"GuardEdges",&index)?;
+        let name = concat(&stem,b".lean")?;
+        proof_hash(&mut proofs,&name)?;
+    }
+    proof_hash(&mut proofs,b"GuardMutations.lean")?;
+    let flow = digest(b"release/../Flow.lean")?;
+    add(&mut proofs,b"Flow.lean",&flow,true)?;
+    let files = object(&proofs)?;
+    let mut fields: Vec<u8> = vec_new();
+    let image = digest(b"image")?;
+    add(&mut fields,b"image_sha256",&image,true)?;
+    add(&mut fields,b"verification_sources",&before,false)?;
+    add(&mut fields,b"proofs",&files,false)?;
+    let assumptions = b"[\"Darwin imports and page-aligned image slide follow loader bindings\",\"returning calls obey the Darwin ABI; verified control flow models normal execution\",\"valid private stack and nonwrapping stack accesses\",\"the guard remains stable and indirect stores or callees preserve its saved bytes; the proof independently checks X29 and all direct FP/SP stores\"]";
+    add(&mut fields,b"assumptions",&assumptions,false)?;
+    let details = object(&fields)?;
+    let receipt = overlay(&report,&details)?;
+    let mut heading = writer();
+    put(&mut heading,b"Checked ");
+    number(&mut heading,num(&report,0,b"failure_calls")?);
+    put(&mut heading,b" failure calls and ");
+    number(&mut heading,num(&report,0,b"instructions")?);
+    put(&mut heading,b" instructions");
+    let line = finish(heading)?;
+    publish(&receipt,&line)
+}
+
+fn names() -> Option<Vec<u8>> uses alloc,fs {
+    let d = json(b"core")?;
+    let fns = array_offsets(&d,field(&d,0,b"fns"))?;
+    let mut labels = writer();
+    put(&mut labels,b"[");
+    for i in 0usize..fns.len() {
+        if i >= fns.len() { return None; }
+        let pair = field(&d,fns[i],b"name");
+        let prefix = text(&d,pair,b"module")?;
+        let item_name = text(&d,pair,b"name")?;
+        let path = concat(&prefix,b"::")?;
+        let label = concat(&path,&item_name)?;
+        let literal = std::json_string::encode(&label)?;
+        if i != 0 { put(&mut labels,b","); }
+        put(&mut labels,&literal);
+    }
+    put(&mut labels,b"]");
+    finish(labels)
+}
+
+fn where_saved(ranges: &[u8], offsets: &[usize], pc: u64) -> Option<usize> {
+    let mut found = ranges.len();
+    for i in 0usize..offsets.len() {
+        if i >= offsets.len() { return None; }
+        let row = offsets[i];
+        if at(&ranges,row,1)? == pc {
+            if found != ranges.len() { return None; }
+            found = row;
+        }
+    }
+    if found >= ranges.len() { return None; }
+    Some(found)
+}
+
+fn max_depth(depths: &[u8]) -> Option<u64> {
+    if depths.len()%4 != 0 || depths.len() == 0 || depths.len() > 67108864 { return None; }
+    let mut high = 0u64;
+    for i in 0usize..depths.len()/4 {
+        if i >= 16777216 { return None; }
+        let n = std::little_endian::load32(&depths,i*4) as u64;
+        if high < n { high = n; }
+    }
+    Some(high)
+}
+
+// Only the bound Core range can identify a guard. Detect missing,
+// duplicated and unexpected guarded routines before selecting any goals.
+fn branches(normal: bool) -> Option<Vec<u8>> uses alloc,fs {
+    let observed = json(b"observed")?;
+    let sites = array_offsets(&observed,field(&observed,0,b"sites"))?;
+    let base = num(&observed,0,b"start")?;
+    let code = read(b"code")?;
+    let depths = read(b"depths")?;
+    let ranges = json(b"ranges")?;
+    let offsets = array_offsets(&ranges,0)?;
+    let all = names()?;
+    let wanted = expected(&all)?;
+    let inventory = std::json_array::sorted_strings(&wanted,0,true)?;
+    let mut labels = writer();
+    let mut rows = writer();
+    put(&mut labels,b"[");
+    put(&mut rows,b"[");
+    for i in 0usize..sites.len() {
+        if i >= sites.len() { return None; }
+        let s = sites[i];
+        let pc = num(&observed,s,b"start")?;
+        let range = where_saved(&ranges,&offsets,pc)?;
+        let fid = at(&ranges,range,0)?;
+        let size = at(&ranges,range,3)? as usize;
+        if pc < base || pc-base > 67108864 || size > 67108864 { return None; }
+        let start = (pc-base) as usize;
+        let end = start+size;
+        if end > code.len() || end > depths.len() || start >= end { return None; }
+        let name = item(&all,0,fid as usize);
+        let depth = max_depth(&depths[start..end])?;
+        let mut values: Vec<u8> = vec_new();
+        add_value(&mut values,b"name",&all,name)?;
+        attr(&mut values,b"fid",fid)?;
+        attr(&mut values,b"depth",depth)?;
+        add_value(&mut values,b"site",&observed,s)?;
+        if normal {
+            let mut words = writer();
+            std::byte_writer::decimal_words_le(&mut words,&code[start..end],false);
+            let instructions = finish(words)?;
+            add(&mut values,b"words",&instructions,false)?;
+        }
+        let row = object(&values)?;
+        if i != 0 { put(&mut rows,b","); put(&mut labels,b","); }
+        put(&mut rows,&row);
+        put_json(&mut labels,&all,name)?;
+    }
+    put(&mut labels,b"]");
+    put(&mut rows,b"]");
+    let protected = finish(labels)?;
+    let actual = std::json_array::sorted_strings(&protected,0,true)?;
+    if !equal(&actual,&inventory) { return None; }
+    let records = finish(rows)?;
+    let image = digest(b"image")?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"image_sha256",&image,true)?;
+    attr(&mut fields,b"cookie",num(&observed,0,b"slot")?)?;
+    add(&mut fields,b"rows",&records,false)?;
+    if normal {
+        let reload = json(b"guards/reload/reload.json")?;
+        let groups = contracts(true)?;
+        add(&mut fields,b"reload",&reload,false)?;
+        add(&mut fields,b"groups",&groups,false)?;
+    } else {
+        add(&mut fields,b"expected",&inventory,false)?;
+    }
+    object(&fields)
+}
+
+fn reload_sequences() -> Option<Vec<u8>> uses alloc,fs {
+    let data = json(b"sequences")?;
+    let _report = checked_sites(&data)?;
+    let source = string(&data,item(&data,0,0))?;
+    let header = b"import GuardModel\nopen Norito.Release.Guards\nopen Norito.Native.Flow\n";
+    if source.len() < header.len() || !std::bytes::starts_with(&source,&header) { return None; }
+    concat(b"import GuardModel\nopen Norito.Release.Guards Norito.Native.Flow\n",&source[header.len()..source.len()])
+}
+
+fn named_group(label: &[u8]) -> Option<()> uses alloc {
+    for i in 0usize..8usize {
+        let name = group(i)?;
+        if equal(&name,&label) { return Some(()); }
+    }
+    None
+}
+
+fn normal_jobs(checked: bool) -> Option<Vec<u8>> uses alloc,fs {
+    let d = json(b"generated")?;
+    let jobs = array_offsets(&d,field(&d,0,b"jobs"))?;
+    let receipt = field(&d,0,b"report");
+    let entries = array_offsets(&d,field(&d,receipt,b"entries"))?;
+    if jobs.len() == 0 || entries.len() != jobs.len() { return None; }
+    let mut out = writer();
+    for i in 0usize..jobs.len() {
+        if i >= jobs.len() || i >= entries.len() { return None; }
+        let record = entries[i];
+        let kind = string(&d,item(&d,jobs[i],0))?;
+        named_group(&kind)?;
+        let module = text(&d,record,b"model")?;
+        if !std::lean_tokens::identifier(&module,false) { return None; }
+        if checked {
+            let stem = concat(b"out/",&module)?;
+            let file = concat(&stem,b".lean")?;
+            let value = digest(&file)?;
+            let expected = text(&d,record,b"sha256")?;
+            if !equal(&expected,&value) { return None; }
+        }
+        put(&mut out,&kind);
+        put(&mut out,b" ");
+        put(&mut out,&module);
+        put(&mut out,b"\n");
+    }
+    if checked { return encoded(&d,receipt); }
+    finish(out)
+}
+
+fn branch_result(normal: bool) -> Option<Vec<u8>> uses alloc,fs {
+    if normal {
+        let report = normal_jobs(true)?;
+        let n = std::decimal::digits(count(&report,field(&report,0,b"entries"))? as u64)?;
+        let line = concat(&n,b" complete normal guard checks")?;
+        return publish(&report,&line);
+    }
+    let generated = json(b"generated")?;
+    let d = encoded(&generated,field(&generated,0,b"report"))?;
+    let theorem = digest(b"out/GuardReload.lean")?;
+    compare(&d,b"source_sha256",&theorem)?;
+    let n = std::decimal::digits(count(&d,field(&d,0,b"entries"))? as u64)?;
+    let line = concat(&n,b" epilogues connected")?;
+    publish(&d,&line)
+}
+fn run(mode: &[u8]) -> Option<Vec<u8>> uses alloc,env,fs {
+    let mut extra = [0u8;1];
+    if equal(&mode,b"inventory") {
+        let last = os_arg(3,&mut extra);
+        if last != -2 { return None; }
+        let paths = read_argument(2,1048576)?;
+        return std::file_manifest::hashes(&paths,false,67108864);
+    }
+    if equal(&mode,b"expected") {
+        let last = os_arg(3,&mut extra);
+        if last != -2 { return None; }
+        let input = read_argument(2,67108864)?;
+        let doc = compact(&input)?;
+        return expected(&doc);
+    }
+    if equal(&mode,b"one") {
+        let last = os_arg(4,&mut extra);
+        if last != -2 { return None; }
+        return one();
+    }
+    let last = os_arg(2,&mut extra);
+    if last != -2 { return None; }
+    if equal(&mode,b"observe") || equal(&mode,b"closed") { return observe(equal(&mode,b"closed")); }
+    if equal(&mode,b"canaries") { return canaries(); }
+    if equal(&mode,b"reload") || equal(&mode,b"normal") { return branches(equal(&mode,b"normal")); }
+    if equal(&mode,b"sequences") { return reload_sequences(); }
+    if equal(&mode,b"normal-jobs") { return normal_jobs(false); }
+    if equal(&mode,b"reload-result") { return branch_result(false); }
+    if equal(&mode,b"normal-result") { return branch_result(true); }
+    if equal(&mode,b"flow") { return flow(); }
+    if equal(&mode,b"parts") { return parts(); }
+    if equal(&mode,b"typed") || equal(&mode,b"linked") { return linked(equal(&mode,b"typed")); }
+    if equal(&mode,b"jobs") { return typed_jobs(false); }
+    if equal(&mode,b"sites") {
+        let generated = json(b"generated")?;
+        return checked_sites(&generated);
+    }
+    if equal(&mode,b"flow-result") { return flow_result(); }
+    if equal(&mode,b"linked-result") { return linked_result(); }
+    if equal(&mode,b"typed-result") { return typed_result(); }
+    if equal(&mode,b"canaries-result") { return canary_result(); }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    let mut mode = [0u8;32];
+    let n = os_arg(1,&mut mode);
+    if n <= 0 { return 1; }
+    match run(&mode[0..n as usize]) {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid linked guard evidence\n"); 1 },
+    }
+}

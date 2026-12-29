@@ -16,7 +16,7 @@ unreached stores and calls, and generates the Lean range proofs. It
 also proposes a shifted SHA-224 result. The interpreter must observe
 that the altered result crosses the saved guard.
 
-For closed frame fixtures, the independent [caller interpreter](../frame_seal_progress.py)
+For closed frame fixtures, the independent [caller interpreter](../../frame_closed/README.md)
 checks the ABI, the Unit return and the saved guard. Makoto checks each
 observed write against the instruction, including both operands of
 paired stores and the complete writable loan at every call. It checks

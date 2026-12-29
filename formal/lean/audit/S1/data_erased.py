@@ -15,7 +15,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[3]
-PROOF = "DataErasedLittleVerify"
+PROOF = "DataErasedVarintPublicRoundtrip"
 PARENTS = ("DataBytes", "DataGoalReturn", "DataCallPlaces", "DataGoalMeaning")
 TARGETS = (
     "joined",
@@ -170,6 +170,86 @@ TARGETS = (
     "Little.actualResult",
     "Little.verified",
     "Little.contentsOf",
+    "Varint.frame",
+    "Varint.stopAt",
+    "Varint.accepts",
+    "Varint.keyBound",
+    "Varint.hornerInt",
+    "Varint.preserve",
+    "Varint.Parts.frame",
+    "Varint.Parts.shortest",
+    "Varint.contextParts",
+    "Varint.field",
+    "Varint.accepted",
+    "Varint.read",
+    "Varint.keyRead",
+    "Varint.valReadBack",
+    "Varint.valid",
+    "Varint.shown",
+    "Varint.fourInputs",
+    "Varint.equation",
+    "Varint.valueEquations",
+    "Varint.equations",
+    "Varint.prepared",
+    "Varint.callerChecked",
+    "Varint.allRows",
+    "Varint.fromBytes",
+    "Varint.Encode.lowBits",
+    "Varint.Scan.initial",
+    "Varint.Scan.tested",
+    "Varint.Scan.taking",
+    "Varint.Scan.exiting",
+    "Varint.Fold.positive",
+    "Varint.Fold.nonnegative",
+    "Varint.Fold.mono",
+    "Varint.Fold.decrease",
+    "Varint.Fold.mod128",
+    "Varint.Fold.decoded",
+    "Varint.Fold.safe",
+    "Varint.Fold.exactValue",
+    "Varint.Decode.locate",
+    "Varint.Decode.rejected",
+    "Varint.Decode.equivalent",
+    "Varint.Put.width_step",
+    "Varint.Put.snoc",
+    "Varint.Put.enough",
+    "Varint.Put.increment",
+    "Varint.Put.write",
+    "Varint.Put.firstDigit",
+    "Varint.Put.lastDigit",
+    "Varint.Put.extend",
+    "Varint.Put.continuationIff",
+    "Varint.Put.outsideIff",
+    "Varint.Put.Write.continues",
+    "Varint.Put.Write.outside",
+    "Varint.proved",
+    "Varint.callees",
+    "Varint.verified",
+    "Varint.closure",
+    "Varint.member",
+    "Varint.Public.matched",
+    "Varint.Public.paramsOf",
+    "Varint.Public.written",
+    "Varint.Public.readBack",
+    "Varint.Public.bufferFits",
+    "Varint.Public.bufferCleared",
+    "Varint.Public.offset",
+    "Varint.Public.putReady",
+    "Varint.Public.readReady",
+    "Varint.Public.survives",
+    "Varint.Public.valueType",
+    "Varint.Public.restored",
+    "Varint.Public.byteList",
+    "Varint.Public.bytesOf",
+    "Varint.Public.result",
+    "Varint.Public.imageBuffer",
+    "Varint.Public.bytesWritten",
+    "Varint.Public.bytesRead",
+    "Varint.Public.checked",
+    "Varint.Public.putVarint",
+    "Varint.Public.readVarint",
+    "Varint.Public.readsWritten",
+    "Varint.Public.roundtrip",
 )
 
 MANIFEST = """[package]
@@ -457,6 +537,7 @@ def production(
         (universal, ["5", "6"]),
         (prost, ["21", "47"]),
         (prost, ["20"]),
+        (prost, ["7", "8", "23", "30", "31"]),
     ]:
         rows.extend(
             subprocess.check_output(
@@ -538,17 +619,44 @@ def check(args):
         "and a wrong divisor rejected"
     )
     require(writers and writers[-1] == written, "little-endian writer results changed")
+    field = execute(tree, "DataErasedVarintProbe.lean", prost)
+    caller = (
+        "28 caller goals proved, 149 callee goals generated, 15 returns, 45 limits, "
+        "28 false claims, 28 missing contexts, 2 missing contracts, 11 exchanged definitions "
+        "and a wrong multiplier rejected"
+    )
+    require(field == [caller], "varint caller results changed")
+    callees = execute(tree, "DataErasedVarintCompleteProbe.lean", prost)
+    complete = (
+        "149 callee goals proved, 177 total, 149 false claims, 137 missing contexts "
+        "and 5 changed callees rejected with 5 changed returns"
+    )
+    require(callees and callees[-1] == complete, "varint callee results changed")
+    api = (
+        "36 exact writes, 72 matching reads, 3 permissive reads, 13 errors preserving "
+        "the cursor, 372 limits and 10 contract or result edits rejected"
+    )
     require(
-        rows + runtime[:-1] + interleaved[:-1] + table[:-1] + forall[:-1] + writers[:-1]
+        execute(tree, "DataErasedVarintPublicProbe.lean", prost) == [api],
+        "varint public results changed",
+    )
+    require(
+        rows
+        + runtime[:-1]
+        + interleaved[:-1]
+        + table[:-1]
+        + forall[:-1]
+        + writers[:-1]
+        + callees[:-1]
         == expected
-        and len(expected) == 272,
+        and len(expected) == 419,
         "ordered Ukehi obligations changed",
     )
     require(
         all(p.read_bytes() == data for p, data in files.items()), "changed Core bytes"
     )
     print(
-        "250 Ukehi rows matched, 7 additional nested sites, 24 scalar goals proved, "
+        "392 Ukehi rows matched, 7 additional nested sites, 24 scalar goals proved, "
         "4 executions and 22 rejected edits"
     )
     print(summary)
@@ -557,6 +665,9 @@ def check(args):
     print(digits)
     print(assertions)
     print(written)
+    print(caller)
+    print(complete)
+    print(api)
 
 
 if __name__ == "__main__":

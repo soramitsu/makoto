@@ -32,6 +32,8 @@ jq -e -s '.[0] as $a | .[1] as $b | .[2] as $c |
   all($a | keys[]; . as $key | $a[$key] == $b[$key]) and
   all($b | keys[]; . as $key | $b[$key] == $c[$key]) and
   ($a["formal/native/linked_library/src/main.mkt"] != null) and
+  ($a["formal/native/release/guard_observer/src/reference.mkt"] != null) and
+  ($a["formal/native/release/guard_observer/compile.sh"] != null) and
   ($a["formal/native/utf8.sh"] != null) and
   ($a["formal/native/utf8_machine/src/scalar.mkt"] != null) and
   ($a["formal/native/utf8_machine/src/lanes.mkt"] != null) and
@@ -86,6 +88,15 @@ jq -e -s '.[0] as $a | .[1] as $b | .[2] as $c |
   ($b["formal/native/release/encoder/src/receipt.mkt"] != null) and
   ($b["formal/native/release/physical_returns.lean.inc"] == null) and
   ($b["formal/native/release/fixture_progress/src/walk.mkt"] == null) and
+  ($b["formal/native/release/frame_progress/src/main.mkt"] == null) and
+  ($c["formal/native/release/failure_flow.sh"] != null) and
+  ($c["formal/native/release/linked_guards.lean.inc"] != null) and
+  ($c["formal/native/release/guard_indirect_reload.lean.inc"] != null) and
+  ($c["formal/native/release/guard_units/Closed.lean.inc"] != null) and
+  ($c["formal/native/release/guard_bodies/groups.json"] != null) and
+  ($c["formal/native/release/guard_bodies/src/main.mkt"] != null) and
+  ($c["formal/native/release/frame_seal_progress.sh"] != null) and
+  ($c["formal/native/release/frame_progress/src/main.mkt"] != null) and
   ($c["formal/native/release/fixture_progress/src/walk.mkt"] != null) and
   ($c["formal/native/release/fixture_progress/Text.lean.inc"] != null) and
   ($c["formal/native/release/literal_fixture_progress.sh"] != null) and

@@ -51,7 +51,7 @@ def scalar_observations(family, image, core, entries):
 def guard_observations(image, core, entries):
     """Supply the independently lifted stack locations and actual instruction words."""
     from macho import annotate, linkage, words
-    from release.failure_flow import expected_guarded_entries, guard_site
+    from core_binding import expected_guarded_entries, guard_site
 
     starts = set(image.starts)
     imports, probes = linkage(image)

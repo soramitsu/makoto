@@ -661,6 +661,7 @@ fn class_term(m: &[u64], state: &mut [u64; 65535], p: usize, depth: usize) -> us
         && op != 36 && op != 39 && op != 40 && op != 41 && op != 42 && op != 43 && op != 54
         && !(state[11] == 1 && (op == 49 || op == 50))
         && !(state[12] == 2 && ((op >= 33 && op <= 35) || op == 38))
+        && !(state[12] == 3 && (op == 26 || op == 38))
         && !(state[12] == 1 && (op == 26 || (op >= 33 && op <= 35) || op == 37 || op == 38
             || (op >= 46 && op <= 48) || op == 51 || op == 53))
         && !(state[10] == 1 && (op == 44 || op == 45))) { return 0; }
@@ -2137,16 +2138,18 @@ fn class_branches(s: &[u8], m: &mut [u64; 65535], ctx: &mut [u64; 65535], g: &[u
 
 // Mode 0 preserves the original split frontier. Mode 1 uses single
 // scaled terms. Modes 2 and 3 also propagate paired scales, with and
-// without quotient tightening respectively.
+// without quotient tightening respectively. Mode 4 keeps the original
+// frontier and admits unsigned 64-bit AND and OR by congruence alone.
 fn class_branches_as(wide: bool, mode: usize, s: &[u8], m: &mut [u64; 65535], ctx: &mut [u64; 65535], g: &[u64], plan: &mut Vec<u8>, minimum: usize, premise: bool, signed: bool) -> bool uses alloc {
-    if mode > 3 || (mode > 0 && !wide) { return false; }
-    let scaled = mode != 0;
+    let scaled = mode > 0 && mode <= 3;
+    if mode > 4 || (scaled && !wide) { return false; }
     let mut state: [u64; 65535] = [0; 65535];
     state[10] = 1;
     if signed { state[11] = 1; }
     // Only congruence of equal arguments is used for option operations
     // and unsigned 64-bit or. Neither supplies an arithmetic identity.
     if scaled { state[12] = 2; }
+    if mode == 4 { state[12] = 3; }
     if wide { state[13] = 1; }
     if !class_start(&mut m, &mut ctx, &g, &mut state) { return false; }
     if !class_lists(&s, &m, &mut state) { return false; }
@@ -2175,7 +2178,7 @@ fn class_branches_as(wide: bool, mode: usize, s: &[u8], m: &mut [u64; 65535], ct
             state[6] = 1;
         } else if class_matrix(&m, &mut state, &mut cells) {
             let quotients = premise || (scaled && mode != 3 && state[5] <= 128);
-            let decision = split_frontier(&cells, &mut state, quotients, scaled, mode >= 2);
+            let decision = split_frontier(&cells, &mut state, quotients, scaled, scaled && mode >= 2);
             if decision == 0 { return false; }
             // At a terminal node without a gate, the prepared path
             // may emit its full matrix even if the interval test is
@@ -2595,16 +2598,21 @@ pub fn replay_splits(s: &[u8], cert: &[u8], start: usize) -> usize {
 // could be built. Keep the original context and every terminal matrix.
 pub fn replay_scaled_splits(s: &[u8], cert: &[u8], start: usize) -> bool {
     if s.len() == 0 || s.len() > 262143 || cert.len() > 1048576 || start >= cert.len() { return false; }
-    return scaled_tree(1, &s, &cert, start);
+    return split_tree(1, &s, &cert, start);
 }
 
-fn scaled_tree(mode: usize, s: &[u8], cert: &[u8], start: usize) -> bool uses alloc {
+pub fn replay_mask_splits(s: &[u8], cert: &[u8], start: usize) -> bool {
+    if s.len() == 0 || s.len() > 262143 || cert.len() > 1048576 || start >= cert.len() { return false; }
+    return split_tree(4, &s, &cert, start);
+}
+
+fn split_tree(mode: usize, s: &[u8], cert: &[u8], start: usize) -> bool uses alloc {
     let mut m: [u64; 65535] = [0; 65535];
     let mut ctx: [u64; 65535] = [0; 65535];
     let mut g: [u64; 1026] = [0; 1026];
     let mut plan: Vec<u8> = vec_new();
     if !focus_source(&s, &mut m, &mut ctx, &mut g) { return false; }
-    if !class_branches_as(true, mode, &s, &mut m, &mut ctx, &g, &mut plan, 2, false, false) { return false; }
+    if !class_branches_as(mode != 4, mode, &s, &mut m, &mut ctx, &g, &mut plan, 2, false, false) { return false; }
     return split_verify(&plan, &cert, start);
 }
 
@@ -2613,8 +2621,8 @@ fn scaled_tree(mode: usize, s: &[u8], cert: &[u8], start: usize) -> bool uses al
 pub fn replay_paired_splits(prepared: bool, s: &[u8], cert: &[u8], start: usize) -> bool {
     if s.len() == 0 || s.len() > 262143 || cert.len() > 1048576 || start >= cert.len() { return false; }
     if !prepared {
-        if scaled_tree(2, &s, &cert, start) { return true; }
-        return scaled_tree(3, &s, &cert, start);
+        if split_tree(2, &s, &cert, start) { return true; }
+        return split_tree(3, &s, &cert, start);
     }
     if s.len() < 16 { return false; }
     let mut plan: Vec<u8> = vec_new();

@@ -5,7 +5,7 @@ from pathlib import Path
 import re
 
 import terminal_boot as fb
-import inner_observe as observations
+from inner_predicates import ObservedFlow
 import operand_proofs as proof
 import execution_dimensions as dims
 import execution_writes_paths as paths
@@ -23,7 +23,7 @@ NAMES = (T,R,R+"Syndrome",C,B,FAULT,BR,BTI,"FailTransaction","FailTransaction__1
          "ThisInstr","ThisInstrAddr","ExceptionSyndrome")
 
 
-class Flow(observations.Flow):
+class Flow(ObservedFlow):
     def read(self,raw,n,path):
         if raw=='z__IMPDEF_boolean("")':
             return ("impdef",)
@@ -86,7 +86,7 @@ def cases(src,c):
             check(not guard,"missing default")
         result, = re.findall(r"zcbz32402 = (\w+);",part)
         actual = q.pred(result,len(q.lines))
-        expected = ("impdef",) if value=='__IMPDEF_boolean("")' else observations.source(value)
+        expected = ("impdef",) if value=='__IMPDEF_boolean("")' else proof.freeze(json.loads(proof.observation("predicate",value)))
         check(actual==expected,"transaction reply "+str((actual,expected))[:192])
         terms.append((pattern,value))
     return terms
