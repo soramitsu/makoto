@@ -164,6 +164,16 @@ printf '%s\n' 'Echo worker notified at 103 and retired at 107 with three listene
 test "$(cat result)" = ok
 sed 's/six clocks/five clocks/' notified >bad
 reject probe task-levels HostWorkerSignalProbe bad
+printf '%s\n' 'Echo joint replay checked early and late unpark, a full trace from Core and eight rejected selections.' >together
+"$bin" probe task-levels HostWorkerSignalTraceProbe together >result
+test "$(cat result)" = ok
+sed 's/eight rejected/seven rejected/' together >bad
+reject probe task-levels HostWorkerSignalTraceProbe bad
+printf '%s\n' 'Echo kept the listener parked through six sibling turns and checked both eight-turn signal orders, two retained permits and three refusals.' >blocked
+"$bin" probe task-levels HostWorkerSignalBoundProbe blocked >result
+test "$(cat result)" = ok
+sed 's/two retained/no retained/' blocked >bad
+reject probe task-levels HostWorkerSignalBoundProbe bad
 printf '%s\n' 'Echo rejected 5 allocation layout changes. Cut 5 reference and 4 delegated prefixes at the first spawn, preserving 6 full runs on failed checks.' >query47
 "$bin" probe task-levels HostMixedQueriesProbe query47 >result
 test "$(cat result)" = ok

@@ -4653,22 +4653,31 @@ tries the earlier replay first. Both routes use the same original
 bytes. Scalar questions without a mentioned length variable in
 the conclusion can use 4096 search steps. Other questions keep 768.
 
-The x64 run read 847 canonical receipts and checked 530 direct or
-interval candidates. It proved 443 claims with their recorded weights,
-including all 373 earlier successes. The sequence pass added 63
-identifiers and the higher bound added seven. There are 37 direct,
-50 interval and 317 other receipts still open to this replay. The
-scheduler obligations and correspondence with arbitrary Rust
-output also remain separate.
+[The singleton check](HostMixedReceiptSingleton.lean) requires
+a proof of the original claim under all its premises and a replay
+of the exact canonical witness. It handles some congruence and
+contextual receipts as well as more bounds. [The evaluator](HostMixedReceiptOption.lean)
+covers concrete expressions, option arms and facts learned from
+premises. [The universal rule](HostMixedReceiptWindow.lean)
+checks both endpoints and the entire integer range it recognizes.
+This is an independent sufficient condition. It does not prove
+that the Rust implementation used the same simplification.
+[The remaining duties](HostMixedReceiptRemainder.lean) keep
+every unsuccessful public question and the internal call laws.
 
 [Windows run 238](https://github.com/soramitsu/makoto/actions/runs/52585055779)
 supplied the matching ARM64 reviewed and provider archives. Their
 847 receipts agree with x64 apart from the release base. The older
 113-question TLS fixture still fails the 119-question input check.
-The three replay runs on the matched set proved the same 373,
-436 and 443 claims as x64. The final reports match byte for byte.
-These are Lean checks on the release artifacts from native Windows
-jobs. The host running the audit does not need Windows.
+The local Lean replays on native Windows artifacts proved the same
+373, 436, 443 and 559 claims on both platforms. The sequence pass
+added 63 identifiers, the higher scalar bound added seven and the
+new singleton route added 116. No earlier success reopened. The
+final reports match byte for byte. Of 774 candidates the proof
+covers 421 direct, 37 bounds, 36 congruence and 65 contextual
+receipts. The other 288 questions include 73 outside those four
+selectors. Scheduler safety and correspondence with arbitrary
+Rust output also remain separate.
 
 ### Echo configuration and the first fork
 
@@ -4739,6 +4748,30 @@ excludes a timeout for an unbounded wait. Cancellation, a
 notification before or after parking and a wait with no progress
 remain distinct. These checks do not establish total correctness
 for an arbitrary host or scheduler.
+
+### Parent decisions and worker intervals
+
+[The trace](HostWorkerSignalTrace.lean) records ordinary selections,
+parking, notification and resume with their exact choices.
+[The entry check](HostWorkerSignalEntry.lean) ties this trace to the
+released bytes and checks both drops for a final return. The
+paired probes verified both orders of two sibling notifications,
+the listener's unchanged state through six worker turns and an
+early permit. [The interval rule](HostWorkerSignalBound.lean)
+also includes prior worker turns when charging an interval with
+no parent selection. A notification before a later clock cutoff
+can be valid even when the whole retirement step is unavailable.
+
+For the task table, [the induction rule](HostTaskSegmentProof.lean)
+places an invariant at entry and after every continuing parent
+turn. Before the next parent turn it checks every worker-only
+interval up to the number of issued slots times the worker budget.
+Each reachable table still needs progress and exclusion of all
+faults. [The certificate rule](HostMixedSoloParent.lean) applies
+this equivalence to handoffs for the configured observation and
+retains the complete obligations for other observations. Finding
+such an invariant for every input is open. A successful joint
+trace alone cannot establish it.
 
 ## Package checks for boxes and vectors
 

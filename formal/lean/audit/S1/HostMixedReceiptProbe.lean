@@ -1,4 +1,4 @@
-import HostMixedReceiptExtension
+import HostMixedReceiptRemainder
 import Lean.Data.Json
 
 open Makoto.S1
@@ -40,11 +40,41 @@ private def checkSequences : IO Unit := do
       simplify (.bin .eq lit other) = .bin .eq lit other do
     throw (IO.userError "sequence polarity or length")
 
+open Makoto.S1.Raw.Full.Goal Receipts.Consequences in
+private def checkLogic : IO Unit := do
+  let q : Term := .var (.bound 3)
+  let bound (j : Nat) (n : Int) (body : Term) : Term :=
+    .all 3 .MathInt (.bin .imp (.bin .le (.int 0) q)
+      (.bin .imp (.bin .lt (.var (.bound j)) (.int n)) body))
+  let body : Term := .bin .lt q (.int 3)
+  let lit : Term := .node (.Slice .MathInt) .list (.cons (.int 8) .nil)
+  let value : Term := .node (.Option .MathInt) .some (.cons (.int 2) .nil)
+  let probe (i : Int) : Term := .bin .eq (.get .MathInt lit (.int i)) (.int 8)
+  let guard (j : Nat) (n : Int) : Term := .all 3 .MathInt (.bin .imp
+    (.bin .eq value (.node (.Option .MathInt) .some (.cons (.var (.bound j)) .nil)))
+    (.bin .lt q (.int n)))
+  let arm (j : Nat) : Term := .pick (.Option .MathInt) (some 1) (some j) value body (.prop false)
+  let premise : Term := .bin .eq q (.int 2)
+  let s := extend blank premise
+  unless close blank (bound 3 3 body) && !(close blank (bound 3 4 body)) &&
+      !(close blank (bound 9 3 body)) && !(close s (bound 3 4 body)) &&
+      !(close blank (bound 3 65 (.bin .lt q (.int 65)))) &&
+      close blank (probe 0) && !(close blank (probe 1)) && !(close blank (.not (probe (-1)))) &&
+      close blank (arm 3) && !(close blank (arm 4)) &&
+      close blank (guard 3 3) && !(close blank (guard 3 2)) && !(close blank (guard 4 3)) &&
+      close s body && !(close blank body) && !(close blank (.not body)) &&
+      !(close (extend blank (.not premise)) body) &&
+      !(close blank (.bin .imp (.prop true) (.prop false))) do
+    throw (IO.userError "unjustified alias, payload, loop bound or polarity")
+
 private def checkMutation (c : Cert) (g : Ukehi.Claim)
     (raw : Bytes) : IO Unit := do
   let changed := { c with weights := c.weights.map (·.map (fun _ => 0)) }
   let some altered := EvidenceWire.canonical changed | throw (IO.userError "changed wire")
-  if altered == raw || (EvidenceRead.read altered).isNone || (EvidenceRead.read (raw ++ [10])).isSome ||
+  let some unhandled := EvidenceWire.canonical {c with translation := .expanded} |
+    throw (IO.userError "changed selector")
+  if Receipts.Consequences.replay unhandled g || Receipts.Consequences.replay altered g ||
+      Receipts.Consequences.replay raw (.example (.prop false)) || altered == raw || (EvidenceRead.read altered).isNone || (EvidenceRead.read (raw ++ [10])).isSome ||
       Receipts.assess altered g || Receipts.Sequences.again altered g ||
       Receipts.assess raw (.example (.prop false)) then
     throw (IO.userError s!"accepted control for {c.id}")
@@ -60,6 +90,7 @@ def main (paths : List String) : IO Unit := do
   let inputs::receipts::packs := paths | throw (IO.userError "inputs receipts packages")
   checkSelection
   checkSequences
+  checkLogic
   let mut total := 0
   let mut passed := 0
   let mut checked := 0
@@ -81,9 +112,9 @@ def main (paths : List String) : IO Unit := do
     let mut ids := []
     let mut considered := 0
     for (c,i) in cs.zipIdx do
-      let possible := decide (c.translation = .direct ∨ c.translation = .bounds)
+      let possible := decide (c.translation = .direct) || Receipts.Consequences.allowed c.translation
       if possible then considered := considered + 1
-      if Receipts.Sequences.accepts rows ls i then
+      if Receipts.singleton.accepts rows ls i then
         unless possible do throw (IO.userError s!"unexpected selector {c.id}")
         let some raw := rows[i]? | throw (IO.userError "missing evidence")
         let some (k,g) := ls[i]? | throw (IO.userError "missing statement")
@@ -97,4 +128,4 @@ def main (paths : List String) : IO Unit := do
     checked := checked + considered
     IO.println s!"total {pack} {ids.length} of {considered} among {cs.length}"
     (← IO.getStdout).flush
-  IO.println s!"Replayed {passed} of {checked} direct or bounds receipts among {total} canonical receipts. Rejected zero weights and false conclusions for each success."
+  IO.println s!"Replayed {passed} of {checked} direct, bounds, congruence or contextual receipts among {total} canonical receipts. Rejected zero weights and false conclusions for each success."
