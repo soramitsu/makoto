@@ -79,6 +79,26 @@ reject probe task-levels HostTaskCoverageWindowsProbe bad
 sed 's/47 stale/46 stale/' issued >bad
 reject probe task-levels HostTaskEchoIssuedProbe bad
 reject probe task-levels HostTaskEchoIssuedProbe windows
+printf '%s\n' 'Echo denial checked 9 fixed clocks and 6 renewed services. Preserved 10 limits, reached 5 new copies without a worker and rejected a changed counter.' >deny46
+"$bin" probe task-levels HostTaskClockDenyProbe deny46 >result
+test "$(cat result)" = ok
+sed 's/10 limits/9 limits/' deny46 >bad
+reject probe task-levels HostTaskClockDenyProbe bad
+printf '%s\n' 'Echo grants kept 6 limits and reached 5 new copies at tick 79. Checked 24 mixed launches and 10 worker entries with counter updates.' >admitProbe46
+"$bin" probe task-levels HostTaskClockAdmittedProbe admitProbe46 >result
+test "$(cat result)" = ok
+sed 's/24 mixed/23 mixed/' admitProbe46 >bad
+reject probe task-levels HostTaskClockAdmittedProbe bad
+printf '%s\n' 'Echo compared 15 allocator mutations. Checked 6 divergent refusal exits, 4 delegated wrappers and 5 unused answers. Retained 6 live and 6 faulting alternatives.' >alt46
+"$bin" probe task-levels HostMixedComplementProbe alt46 >result
+test "$(cat result)" = ok
+sed 's/15 allocator/14 allocator/' alt46 >bad
+reject probe task-levels HostMixedComplementProbe bad
+printf '%s\n' 'Rules v1 matched 428 ordered identifiers in 42 bodies and declarations. Kept 5 additional call laws. Refused missing bodies, altered labels, 84 cross-item swaps and changes to lemma declarations or call laws.' >one46
+"$bin" probe task-levels HostMixedRuleOneProbe one46 >result
+test "$(cat result)" = ok
+sed 's/428 ordered/427 ordered/' one46 >bad
+reject probe task-levels HostMixedRuleOneProbe bad
 printf '%s\n' 'Echo offset 17 checked two launches and two counter increments at index 19. Retained 10 clock faults, two invalid dispatches and a refused spawn.' >offset45
 "$bin" probe task-levels HostMixedOffsetProbe offset45 >result
 test "$(cat result)" = ok

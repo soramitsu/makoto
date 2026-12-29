@@ -4458,6 +4458,54 @@ excludes lemma duties and unrecognized refinements. Printed text,
 the inventory reader and the binding of production evidence to the
 release still require independent checks.
 
+### The next listener copy
+
+[The denial check](HostTaskClockDeny.lean) reads the parent
+continuation with no task ID. After conversion at tick 64 the
+parent closes the socket and increments the failure count by tick
+69. [The next copy](HostTaskClockDenyResult.lean) needs tick 83.
+With this checked denial path, every caller clock from 29 to 82
+admits a scheduler fault on the fixed service when the service
+uses the caller's own clock.
+
+[An admitted parent](HostTaskClockAdmitted.lean) can run again
+before the worker gets a turn. It reaches the next copy at 79.
+For a renewable service with a slice of at least five and both paths
+checked, [the clock requirement](HostTaskClockAdmittedBudget.lean)
+is one of the following.
+
+* A minimum of at least 83.
+* A minimum of at least 79 and a slice of at least 14.
+* A slice of at least 15.
+
+These bounds pay for the two parent paths. The proof retains the
+later denial continuation and all schedules after either first move
+on admission. A slice of 14 with a minimum of 57 fails if the parent
+is chosen twice after the first grant.
+
+[Allocation alternatives](HostMixedForkPoint.lean) only require
+new checks at reachable first differences. Compare the two oracles
+at the actual wrapper cursor on the common prefix. For a lone
+listener, [the opposite answer](HostMixedComplement.lean) sometimes
+leads immediately to return. [The combined rule](HostMixedRefusal.lean)
+keeps all other outcomes, including faults, uncovered listener
+setups and other inputs. This still leaves universal continuation
+safety open.
+
+### Rules v1 inventory and execution
+
+[The ordered check](HostMixedRuleOne.lean) links each published
+identifier to its claim and keeps additional call laws in a
+separate list. Both lists require validity. Under the static,
+model, declaration and execution premises, this gives the package
+and task contracts on decoded Core. [The release rule](HostMixedClosed.lean)
+covers the fourteen eligible Windows routes. The four host services
+use their existing execution proofs. The other ten derive execution
+from the ordinary generator and its static premises. The general
+heap route is excluded. Echo still needs the scheduler argument.
+These inventory checks do not verify the Rust printer or the full
+production receipt.
+
 ## Package checks for boxes and vectors
 
 [The step comparison](HostHeapStepBudget.lean) applies to every

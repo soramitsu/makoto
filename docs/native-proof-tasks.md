@@ -37733,8 +37733,8 @@ allows equal levels on calls and lock callbacks. Both check targets
 and effects. The [pricing rule](../formal/lean/audit/S1/HostTaskAllowance.lean)
 reserves enough for a new worker even if it starts at tick zero.
 
-The kernel replay checked 3,896 declarations and 957 named conclusions
-in 262 modules. Strict descent passed 251 edges in 14 Windows packages.
+The kernel replay checked 4,213 declarations and 1,047 named conclusions
+in 289 modules. Strict descent passed 251 edges in 14 Windows packages.
 It refused recursive `workspace` and two inserted cycles in Echo.
 The spawn check passed all 255 edges in all 15 packages and both
 same-task cycles. It rejected direct and indirect spawn cycles.
@@ -37948,6 +37948,23 @@ against the five Windows service inventories. It rejected every
 changed identifier and class, all 63 adjacent cross-item swaps and
 duplicate identifiers. The Rust printer, the inventory parser and
 production receipt correspondence remain outside this theorem.
+
+[First listener continuation](../formal/lean/audit/S1/real_goals.md#the-next-listener-copy)
+now covers the accepted parent at tick 79 and the rejected spawn
+at tick 83. The task-levels command compared 15 denial and 11
+admission cases, retained 16 limits and checked 24 mixed launches
+with ten worker entries and counter updates. It also compared 15
+allocation mutations. Six divergent returns closed immediately.
+The live worker schedules and later copies still need proof.
+
+[Rules v1 inventory](../formal/lean/audit/S1/real_goals.md#rules-v1-inventory-and-execution)
+matched **428 identifiers** across the remaining **42 bodies** and
+their declarations. Five additional call laws stayed separate.
+Omitting bodies and swapping adjacent records across any of the
+84 item boundaries failed. Together the checks match **847/847**
+identifiers and **74/74** bodies. Ordinary question coverage remains
+**648/847**. The inventories do not settle general rules v2 or Rust
+receipt correspondence.
 
 #### Erased assertions and lemma calls
 
