@@ -106,8 +106,10 @@ pub(in crate::recipe) fn inventory_units(
         Path::new("/usr/include").join(format!("{}-linux-musl", linux.platform.architecture));
     let stage = Stage::new(&std::env::temp_dir())?;
     let mut result = Vec::new();
-    for unit in units {
-        let dir = stage.0.join(unit.object);
+    // Inventory covers all reachable variants, including host.c with and without
+    // OpenSSL. Variants share an object name but must never share staged inputs.
+    for (index, unit) in units.iter().enumerate() {
+        let dir = stage.0.join(format!("unit-{index}"));
         source(&dir, unit, libs)?;
         let mut cc = linux.platform.compiler(&resource, &clang, &musl);
         unit_flags(&mut cc, unit);
@@ -628,6 +630,39 @@ mod tests {
         });
         assert_eq!(one.digest, two.digest);
         println!("{} bytes, artifact {}", one.size, one.digest);
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    #[test]
+    #[cfg_attr(
+        not(feature = "linux-recipe-tests"),
+        ignore = "requires the Linux release toolchain"
+    )]
+    fn inventory_separates_variants_with_the_same_object_name() {
+        let recipe = crate::Recipe::for_target(Target::native().unwrap()).unwrap();
+        let libs = HostLibraries::measure(HostNeeds::thread(), &crate::HostPrefixes::from_environment()).unwrap();
+        let first = Unit {
+            name: "shared.c",
+            source: "shared.c",
+            object: "shared.o",
+            text: "#include <stdint.h>\n",
+            defines: &[],
+            includes: &[],
+            headers: &[],
+        };
+        let second = Unit {
+            name: "shared.c (alternate headers)",
+            text: "#include <stddef.h>\n",
+            ..first
+        };
+        let headers = crate::recipe::inventory_units(&[&first, &second], &libs, &recipe).unwrap();
+        assert_eq!(headers.len(), 2);
+        assert!(!headers[0].logical.is_empty());
+        assert!(!headers[1].logical.is_empty());
+        assert_ne!(headers[0].logical, headers[1].logical);
     }
 
     #[cfg(all(
