@@ -4616,6 +4616,38 @@ typed slice values. The probe checks two distinct mutable slices
 through four allocations and a negative source edit comparing the
 wrong lengths. Other postconditions still need a separate proof.
 
+[The branch scan](HostHeapForkCheck.lean) checks both sides of each
+conditional and all arms of each exhaustive switch, including calls
+with further branches. It joins their live local facts and takes
+separate maxima for steps, depth and allocation replies. [The execution
+proof](HostHeapForkBranch.lean) follows the actual arm, spends no tick
+on the pop and returns the unspent names to the caller. The driver
+needs at most twice the step count in fuel. [The package theorem](HostHeapForkPackage.lean)
+checks the same exclusive slice length clauses and covers every
+initial allocation cursor. It requires each arm to rejoin normally
+before the final return. It does not handle loops or recursive calls.
+
+[The four-body fixture](HostHeapFork.mkt) has a nested call that takes
+6, 10 or 13 steps. In a separate function a box grant selects the
+six-step arm and a refusal takes eight steps, including the final
+return. The first case makes two requests and the second makes three.
+The probe checked all eight reply triples starting at index 23 and
+tested step, depth and fuel limits independently.
+
+[The early-return scan](HostHeapEarlyScan.lean) places the unexecuted
+suffix of the current block on a stack when it enters an arm. A
+normal exit resumes that suffix at the static state reached by this
+arm. A return skips every pending suffix of the current function.
+[The path rule](HostHeapEarlyPaths.lean) tracks the actual saved
+windows, including when the caller is suspended. The scan may revisit
+a suffix for each path. Fuel bounds its descent along a single path.
+
+[The second fixture](HostHeapEarly.mkt) checks nesting, calls and a
+return in a switch selected by the first allocation reply. Its caller
+can take 6, 7, 9 or 10 steps with zero, one or two uncharged pops.
+The [package theorem](HostHeapEarlyCertified.lean) uses the same call,
+entry and budget proofs as the checker for arms that rejoin.
+
 [The box package check](HostHeapSeriesPackage.lean) covers all
 executable functions. Direct allocations need depth one. A helper
 call requires depth two. [At depth one](HostHeapShallow.lean) the

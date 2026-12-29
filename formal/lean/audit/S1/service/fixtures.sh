@@ -37,6 +37,8 @@ sample() {
         vchain) source_file=HostHeapVecPackage.mkt;;
         contractbox) source_file=HostHeapPost.mkt;;
         deepchain) source_file=HostHeapAcross.mkt;;
+        forkbox) source_file=HostHeapFork.mkt;;
+        earlybox) source_file=HostHeapEarly.mkt;;
         loanbox) source_file=HostHeapAcrossLoan.mkt;;
         sharecall) source_file=HostHeapShared.mkt;;
         aliascall) source_file=HostHeapAlias.mkt;;

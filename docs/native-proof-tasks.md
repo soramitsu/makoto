@@ -36949,7 +36949,7 @@ sh "$audit/host_call_audit.sh" heap-bounds --jobs 3 --work /tmp/s1-heap-bounds \
 ```
 
 [The budget and source contract replay](../formal/lean/audit/S1/real_goals.md#comparing-depth-and-steps-in-the-mixed-machine)
-audited 301 declarations. One required return budget per input
+audited 546 declarations. One required return budget per input
 suffices for a terminating function. The comparison uses all positive
 equal step and depth pairs for a function allowed to diverge.
 [The source example](../formal/lean/audit/S1/HostHeapPost.mkt) had
@@ -36973,6 +36973,23 @@ passed all four native obligations. The Lean check covered 64 executions,
 and four invalid inputs. Comparing the left slice with the old right
 length in source failed at the first postcondition. This proof allows
 updates to the elements. Other postconditions require separate proofs.
+
+[The branch package theorem](../formal/lean/audit/S1/HostHeapForkPackage.lean)
+covers nested direct calls with allocations in both conditional and
+switch arms. For every admissible input, initial cursor and allocation
+stream, a bound on steps and depth suffices for return. Each completed
+arm uses one extra unit of interpreter fuel without advancing the step
+counter. The [compiled example](../formal/lean/audit/S1/HostHeapFork.mkt)
+checked four bodies, 1,728 budget combinations and 18 branch edits.
+The package checker also refused a short scan and two byte changes.
+
+The [early-return scan](../formal/lean/audit/S1/HostHeapEarlyScan.lean)
+follows the pending suffixes of every arm up to a checked return. It
+covers callees that return from inside an arm. The
+[second package](../formal/lean/audit/S1/HostHeapEarly.mkt) passed
+at scan fuel 12 and failed at 11. Its four bodies passed 864 checks
+of step, fuel and depth limits. Ten malformed returns and changed
+continuations were refused. Loops and recursive calls remain open.
 
 #### Windows entry safety and shared wrappers
 

@@ -469,6 +469,18 @@ while read -r job plan replay finite allocator; do
         printf '%s  finite.json\n%s  probe.lean\n' "$finite" "$allocator" | shasum -a 256 -c - >/dev/null
     fi
 done <"$here/heap.tsv"
+printf '%s\n' 'Box branches, 4 bodies, 1728 budget checks, 18 branch mutations, short scan and 2 byte changes rejected' >forkbox
+"$bin" probe heap-bounds HostHeapForkProbe forkbox >result
+test "$(cat result)" = ok
+sed 's/1728/1727/' forkbox >bad
+reject probe heap-bounds HostHeapForkProbe bad
+reject probe heap-bounds HostHeapAcrossPackageProbe forkbox
+printf '%s\n' 'Early box returns, 4 bodies, 864 budget checks, 10 return and continuation edits, previous checker, scan and 2 byte controls' >earlybox
+"$bin" probe heap-bounds HostHeapEarlyProbe earlybox >result
+test "$(cat result)" = ok
+sed 's/864/863/' earlybox >bad
+reject probe heap-bounds HostHeapEarlyProbe bad
+reject probe heap-bounds HostHeapForkProbe earlybox
 
 printf 'Root\0import Base Local\n\0Base\0import Init\n\0' >basis
 printf 'import Base\n' >Local.lean
