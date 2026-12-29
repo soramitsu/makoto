@@ -1,4 +1,4 @@
-import HostCellFiniteDropRetry
+import HostCellFiniteMeetingFinish
 
 /-! Repeat the raw run with a single allowance set before entry.
     Feed the control machine only advice recovered from this execution. -/
@@ -69,6 +69,33 @@ private def discharge (p : Schema.Program) (f : Schema.Func) (b : Budget)
   if (Finite.Joint.execute p {b with steps := b.steps-1} f id pool).isSome then
     failTest "short cleanup"
 
+private def meeting (p : Schema.Program) (f : Schema.Func) (r : Mutex.Table) (u : Start) :
+    IO Unit := do
+  let b := Park.Recheck.limit
+  let codes := Park.codes (-125) (-110)
+  for now in [0,Cooperative.never,Cooperative.never+1] do
+    let turn := Meeting.turn p f b now codes
+    for schedule in [[Meeting.Turn.worker,.parent],[.parent,.worker,.parent]] do
+      let mut x := Meeting.start r u
+      for task in schedule do
+        if (Meeting.release p f id x).isSome then failTest "premature cleanup"
+        let some next := turn x task | failTest "disabled task"
+        if (turn next task).isSome then failTest "consecutive wake or return"
+        x := next
+      if (turn x .worker).isSome || (turn x .parent).isSome then failTest "extra turn"
+      let some (.live 10 caller) := x.pool.tasks.read 1 | failTest "missing parent"
+      let some (.done 14 value) := x.pool.tasks.read 2 | failTest "unfinished worker"
+      unless x.status.id == 1 && x.status.wake.isNone && x.status.wait == .ready &&
+          !x.status.permit && value == Raw.Full.unit && caller.ctrl.ticks == 129 &&
+          (store caller).locals[48]? == some (number 0 .I64) do failTest "stale wake"
+      let some (last,c,v) := Meeting.release p f id x | failTest "joint release"
+      unless c.ticks == 138 && v == number 0 .U8 && (last.cells.read 1).isNone &&
+          (last.cells.read 2).isNone && last.cells.next == 3 do failTest "cleanup after wake"
+      let wrong := x.pool.replaceCell 2 (some ⟨.atomic,3,EchoCounter.word 0⟩)
+      if (Meeting.release p f id {x with pool := wrong}).isSome then failTest "stale counter"
+      if (Meeting.release p f id {x with pool := x.pool.replaceCell 2 none}).isSome then
+        failTest "missing counter"
+
 private def retire (p : Schema.Program) (f : Schema.Func) (s : Chain)
     (direct a v q : Start) : IO Unit := do
   let m := Finite.full p f
@@ -90,6 +117,7 @@ private def retire (p : Schema.Program) (f : Schema.Func) (s : Chain)
       if n == 2 then
         discharge p f Ending.enough closed direct
       else
+        meeting p f r a
         for order in [Park.Order.permitFirst,.parkFirst] do
           let some ⟨_,.returned resumed⟩ := Park.play p Park.Recheck.limit a w 0 (-125) (-110) order
             | failTest "missed wake"
@@ -143,3 +171,5 @@ def main (args : List String) : IO Unit := do
   retire p f s u a v q
   IO.println "Echo ran both drops and returned zero in 4 poll orders with 3 wrapper assignments each."
   IO.println "Checked every intermediate registry, 4 live-worker refusals and 12 changed cleanup inputs."
+  IO.println "Echo joined 12 wake schedules to the second load and return. All ended within 3 selections."
+  IO.println "Rejected 30 early releases, 30 duplicate selections and 24 changed counter tables."

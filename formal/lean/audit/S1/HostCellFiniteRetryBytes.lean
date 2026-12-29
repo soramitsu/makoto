@@ -29,6 +29,7 @@ structure Completed (p : Schema.Program) (f : Func) (s : Chain) (z child g u v q
     (last : Ending.Ctrl) : Prop where
   parent : Detach.Checked p f s z child g
   poll : ∃ a, Detach.Cutoff p f g 0 a u
+  parkSite : Park.park p limit u = some (Raw.step Raw.machine p limit {switches := true} u.ctrl).state
   resumed : (Park.resume p limit u).ctrl.ticks = 129 ∧
     (store (Park.resume p limit u)).locals[48]? = some (number 0 .I64)
   compared : Repeated p f u v q
@@ -66,7 +67,7 @@ theorem fromBytes (ok : check bs = some (p,f,s,z,child,g,u,v,q,last)) :
   have done := Ending.ended result value
   have second := repeated atTest pending.frame free ran
   have room : 129 ≤ limit.steps := by decide
-  refine ⟨unique,cert,⟨a,atTest⟩,
+  refine ⟨unique,cert,⟨a,atTest⟩,(Park.switched atTest decl free room).2.2,
     ⟨(Park.switched atTest decl free room).2.1,(Park.installed free p limit).2.1⟩,
     second,done,execution cert atTest tail decl free second done,?_⟩
   intro name ne

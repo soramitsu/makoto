@@ -3335,6 +3335,17 @@ and [both early orders](HostCellFiniteDropRetry.lean) end this way.
 The latter preserve the entire registry across the second poll.
 The earlier 128-tick run still stops at its resource limit.
 
+[The cooperative machine](HostCellFiniteMeeting.lean) advances the task
+table and the parent’s wake state together from the incremented table.
+If the worker posts first, two selections suffice. Otherwise the blocked
+parent needs a third selection to resume. [The bound](HostCellFiniteMeetingBound.lean)
+requires progress at every nonterminal node and covers every enabled
+choice. [The replay](HostCellFiniteMeetingPoll.lean) reads the load site
+and counter from the resumed state. [The release theorem](HostCellFiniteMeetingFinish.lean)
+equates successful cleanup with the unique terminal state for every
+reachable prefix. Its starting point fixes a single worker at its
+notification and a parent about to park after a zero poll.
+
 [The complete-line proof](HostCellCompleteProgram.lean) uses a local
 positive read containing a newline. The parser and seven charged
 caller instructions share the original worker budget. On a successful

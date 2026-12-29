@@ -76,10 +76,16 @@ printf '%s\n' \
     'Echo replayed park and the second poll through return in 178 transitions, 138 ticks.' \
     'Echo retry checked 4 budgets, 138 shortages, 5 cursors and 2 wrong continuations.' \
     'Echo ran both drops and returned zero in 4 poll orders with 3 wrapper assignments each.' \
-    'Checked every intermediate registry, 4 live-worker refusals and 12 changed cleanup inputs.' >cleanup
+    'Checked every intermediate registry, 4 live-worker refusals and 12 changed cleanup inputs.' \
+    'Echo joined 12 wake schedules to the second load and return. All ended within 3 selections.' \
+    'Rejected 30 early releases, 30 duplicate selections and 24 changed counter tables.' >cleanup
 "$bin" probe echo-dispatch HostCellFiniteFinishProbe cleanup >result
 test "$(cat result)" = ok
 sed 's/4 poll orders/3 poll orders/' cleanup >bad
+reject probe echo-dispatch HostCellFiniteFinishProbe bad
+sed 's/30 early releases/29 early releases/' cleanup >bad
+reject probe echo-dispatch HostCellFiniteFinishProbe bad
+sed 's/12 wake schedules/11 wake schedules/' cleanup >bad
 reject probe echo-dispatch HostCellFiniteFinishProbe bad
 sed 's/12 changed cleanup/11 changed cleanup/' cleanup >bad
 reject probe echo-dispatch HostCellFiniteFinishProbe bad

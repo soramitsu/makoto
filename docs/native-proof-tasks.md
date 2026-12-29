@@ -15214,6 +15214,22 @@ sources. A stale entry proof was refused. Controls cover signed words,
 zero-weight omission, empty and ragged matrices, missing and swapped
 weights, trailing data, unavailable plans, false verdicts and errors.
 
+The [executable package theorem](../formal/lean/audit/S1/frame_raw_release.lean.inc)
+derives both results directly from running the pinned source-value
+interpreter on the [regenerated requests](../formal/lean/audit/S1/FrameRawPackage.lean).
+It constructs the host observations and their storage histories in
+order. Conversely, a release with covered histories has a successful
+execution. For a separately accepted package only its own generated
+requests require interpreter agreement.
+
+Run `bash formal/lean/audit/S1/frame_raw.sh --work "$work/raw" --jobs 2 --scalar`
+to check this proof. The joint audit checked 629 declarations in
+eighteen modules over 239 prerequisites. The [release comparison](../formal/lean/audit/S1/FRAME-REPLAY.md#comparing-a-release-with-rust)
+also ran both routes on six freshly verified loop receipts. All eleven
+requests matched the Rust adapter on answer and count, 15,705 statements
+in all. The comparison rejected a changed tick count. Changed Prelude,
+Core, Ofuda or witness bytes and a missing receipt failed the replay.
+
 [S1-05](assurance-ledger.md) remains conditional. Prove that each
 accepted Rust release supplies the checked package fields and direct
 verifier observations. The decoder, canonical writer and generated rows
@@ -34139,7 +34155,7 @@ sh "$audit/host_call_audit.sh" echo-dispatch --jobs 3 --work /tmp/s1-echo-dispat
 ```
 
 [The dispatch audit](../formal/lean/audit/S1/real_goals.md#echo-first-accept-and-worker-dispatch)
-checked 3,418 theorem declarations, 542 named conclusions and 29
+checked 3,491 theorem declarations, 559 named conclusions and 29
 executable probes. After two
 grants, the parent takes 26 ordinary transitions to the first launch.
 The same scheduler handles refusal and grant. On grant, task 2 enters
@@ -34267,7 +34283,20 @@ use the completed worker's table. [The retry](../formal/lean/audit/S1/HostCellFi
 uses the second poll's table after the cooperative wake. The probe
 replayed all four orders with three assignments of wrapper names,
 refused four pools with a live worker and rejected twelve edits to the
-handles, identities or budget. Wake delivery remains a separate model.
+handles, identities or budget.
+
+[The cooperative step](../formal/lean/audit/S1/HostCellFiniteMeetingStep.lean)
+now posts the wake and marks task 2 done in the same selection. The
+parent retains the destination of the decoded park while blocked.
+[Every enabled prefix](../formal/lean/audit/S1/HostCellFiniteMeetingFinish.lean)
+from this meeting point extends to the same resumed table in at most
+three selections in total. The second poll reads the counter from that
+table. Cleanup succeeds exactly at the end of the meeting. The probe
+ran 12 schedules with clocks below, at and above the no-deadline value.
+It refused 30 early releases, 30 duplicate selections and 24 changed
+counter tables. The theorem begins after the increment, with a zero
+already read by the parent. It does not cover arbitrary service inputs
+or general schedules.
 
 [Complete input lines](../formal/lean/audit/S1/HostCellCompleteProgram.lean)
 use the first newline of an admitted positive read. In both task

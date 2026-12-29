@@ -185,6 +185,35 @@ primitive execution and memory effects, including the contents of
 shared and borrowed slots. The type preservation theorem starts from
 the extracted Core program.
 
+### Executing a scalar release
+
+[Execution.prepare](FrameRawPackage.lean) builds the entire request
+list from the original Prelude, Core, Ofuda and named evidence files.
+For each goal it compiles the suggested plan, regenerates the signed
+matrices and pairs them with the corresponding weights. It checks
+certificate identity, canonical encoding, selector, nonempty branches
+and equal list lengths before pairing. A release with a given host
+relation is equivalent to successful preparation and an accepting
+host observation for every request on this list.
+
+[Execution.run](frame_raw_release.lean.inc) then
+[transports and executes](FrameRawCommands.lean) each request at the
+fixed driver limit, using the four pinned kernel functions. It returns
+one record per branch, in order, including repeated inputs. Each record
+contains the transported cells, weights, column count, statement count
+and Boolean answer. A rejected matrix, an incomplete run or a false
+answer fails the entire replay.
+
+For any package accepted by this execution, `derived` constructs the
+release and the storage histories for its records. `entryCorrect` and
+`structuredCorrect` prove the two total correctness results from the
+execution alone. The converse `exactness` shows that any release with
+covered storage histories has such an execution. For a separately
+accepted release, `required` reduces the remaining interpreter check
+to the accepting inputs in that release's regenerated list. Agreement
+on unrelated calls is unnecessary. The proof does not establish that
+the Rust verifier uses these package fields and sends those requests.
+
 ### Controls and replay
 
 [The controls](FrameControls.lean) follow a helper that clears its
@@ -240,8 +269,8 @@ statement counts matched Lean. The cases include a wide product, a
 two-column cancellation, zero weights, a bad sign and a short row.
 This sample checks the implementation on those inputs only.
 
-To include the scalar batch, append `--scalar` and supply checked
-objects for the scalar imports too. For example, after running
+For the batch and package theorems, append `--scalar` and supply
+checked objects for the scalar imports too. After running
 [scalar_host.sh](scalar_host.sh) with `--work "$work/host"`, use
 
 ```sh
@@ -249,9 +278,46 @@ bash formal/lean/audit/S1/frame_raw.sh --work "$work/full" --jobs 2 --scalar \
   --checked "$work/simulation/lean" --checked "$work/host/lean"
 ```
 
-The scalar run checked 577 declarations across fifteen modules,
-reusing 145 prerequisites after comparing their sources. Omit both
+The scalar run checked 629 declarations across eighteen modules,
+reusing 239 prerequisites after comparing their sources. Omit both
 `--checked` arguments to rebuild the entire import tree.
+
+### Comparing a release with Rust
+
+The [release comparison](frame_raw_compare.lean.inc) takes a nonempty
+scalar release and runs the executable replay in Lean. It submits each
+transported request to the Rust audit adapter and compares every answer
+and statement count. This control is independent of the general kernel
+theorem. It does not trace the verifier's own choice of requests.
+
+To reproduce the loop control from the repository root, use the same
+Kamotsu executable for the build and verification. The following
+example uses an unreviewed local release in a temporary package.
+`--release` includes the scalar proof. Use `structured` in place of
+`entry` to check the second route.
+
+```sh
+s1=formal/lean/audit/S1
+work=$(mktemp -d)
+export KAMOTSU="$PWD/target/release/kamotsu"
+cp -R "$s1/fixture" "$work/loop"
+cp "$s1/entry_loop/main.mkt" "$work/loop/src/main.mkt"
+: > "$work/loop/src/main.spec.mkt"
+release=$work/loop/target/release
+"$KAMOTSU" --package "$work/loop" build --release --unreviewed
+"$KAMOTSU" --package "$work/loop" verify --unreviewed "$release/arith.ofuda" "$release/arith"
+bash "$s1/frame_raw.sh" --work "$work/compared" --jobs 2 \
+  --release entry formal/lean/Makoto/Prelude.lean "$s1/entry_loop/core.json" \
+  "$release/arith.ofuda" "$release/arith.evidence"
+```
+
+Both routes accepted the six original receipts and generated the same
+eleven requests. The answers and counts matched Rust on all eleven,
+with 635 to 3,085 statements per call and 15,705 in all. Changes to
+the Prelude, a Core argument, the Ofuda entry name and an evidence
+file failed. Removing a receipt also failed. A changed statement count
+failed the comparison. The successful request and response logs are
+under `$work/compared/logs/release`.
 
 ## Reproduction
 
