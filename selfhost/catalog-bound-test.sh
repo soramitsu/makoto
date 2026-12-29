@@ -16,14 +16,21 @@ frame() {
 frame 2
 "$derive" inventory "$tmp/input" > "$tmp/reference"
 [ -s "$tmp/reference" ]
-# Keep the original boundary and check the last two slots in body_record.
-for size in 1024 1025 2048; do
+# Preserve the old boundaries. body_record now stores 4,096 pairs in
+# slots 1795..9987, including the last signature at index 9986.
+for size in 1024 1025 2048 2049 4096; do
     frame "$size"
-    "$derive" inventory "$tmp/input" > "$tmp/full"
-    cmp "$tmp/reference" "$tmp/full"
+    if ! "$derive" inventory "$tmp/input" > "$tmp/full" || ! cmp "$tmp/reference" "$tmp/full"; then
+        echo "Expected the reference inventory for $size visible declarations." >&2
+        exit 1
+    fi
 done
-frame 2049
+frame 4097
 rc=0
 "$derive" inventory "$tmp/input" > "$tmp/over" 2> "$tmp/log" || rc=$?
-[ "$rc" = 1 ] && [ ! -s "$tmp/over" ] || exit 1
-echo 'The verifier resolved 2,048 visible declarations and refused the next before publishing statements.'
+if [ "$rc" != 1 ] || [ -s "$tmp/over" ]; then
+    echo "Expected 4,097 declarations to fail with status 1 and empty output. Got status $rc and $(wc -c < "$tmp/over") bytes." >&2
+    cat "$tmp/log" >&2
+    exit 1
+fi
+echo 'The verifier resolved 4,096 visible declarations and refused the next before publishing statements.'

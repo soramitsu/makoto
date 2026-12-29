@@ -1,4 +1,4 @@
-import DataErasedBlock
+import DataErasedChoice
 
 /-! Immutable snapshots of bounded integer arrays. Their logical image
     has the same list of elements as a slice. The executable store keeps

@@ -26,10 +26,40 @@ while read -r job plan audit; do
     "$bin" audit "$job" >audit.lean
     printf '%s  plan.json\n%s  audit.lean\n' "$plan" "$audit" | shasum -a 256 -c - >/dev/null
 done <"$here/cases.tsv"
-printf 'Echo rounds completed at ticks 27, 106 and 300 in both orders.\nEcho rounds checked split input, wraparound and 36 refused continuations.\n' >rounds
+printf 'Echo rounds completed at ticks 27, 106 and 300 in both orders.\nEcho rounds checked split input, wraparound and 36 refused continuations.\nEcho worker rights: 6 complete releases, 12 occupied slots and 12 wrong handles refused.\nEcho worker ownership matched 26 prefixes and detected 18 edited task tables.\nEcho interleaving checked 13 parent conversions, 26 cutoffs and 3 resumed completions.\nEcho worker replay refused 5 live selections at zero budget or after a counter update.\nEcho deadlines checked 4 launch limits, 6 caller return limits and 6 exact seven-tick endings.\n' >rounds
 "$bin" probe echo-worker-clock HostCellContinuousRoundsProbe rounds >result
 test "$(cat result)" = ok
 reject probe echo-dispatch HostCellContinuousRoundsProbe rounds
+sed 's/6 exact seven-tick endings/5 exact seven-tick endings/' rounds >bad
+reject probe echo-worker-clock HostCellContinuousRoundsProbe bad
+sed 's/26 cutoffs/25 cutoffs/' rounds >bad
+reject probe echo-worker-clock HostCellContinuousRoundsProbe bad
+sed 's/5 live selections/4 live selections/' rounds >bad
+reject probe echo-worker-clock HostCellContinuousRoundsProbe bad
+sed 's/26 prefixes/25 prefixes/' rounds >bad
+reject probe echo-worker-clock HostCellContinuousRoundsProbe bad
+sed 's/12 occupied slots/11 occupied slots/' rounds >bad
+reject probe echo-worker-clock HostCellContinuousRoundsProbe bad
+printf '%s\n' 'Echo closure checked 14 schedules, 4 capture edits, 2 missing bodies and 8 release refusals.' >closure_entry
+"$bin" probe echo-worker-clock HostCellRelayEntryProbe closure_entry >result
+test "$(cat result)" = ok
+sed 's/14 schedules/13 schedules/' closure_entry >bad
+reject probe echo-worker-clock HostCellRelayEntryProbe bad
+printf '%s\n' 'Echo setup checked 16 suffix changes, 12 terminal denials, 4 publications and 16 earlier cutoffs.' >suffix
+"$bin" probe echo-worker-clock HostCellEntrySuffixProbe suffix >result
+test "$(cat result)" = ok
+sed 's/12 terminal/11 terminal/' suffix >bad
+reject probe echo-worker-clock HostCellEntrySuffixProbe bad
+printf '%s\n' 'Echo entry checked 4 allocation denials, 4 declined spawns and 8 service entries at turns 41 and 42.' >origin
+"$bin" probe echo-worker-clock HostCellRelayOriginProbe origin >result
+test "$(cat result)" = ok
+sed 's/8 service/7 service/' origin >bad
+reject probe echo-worker-clock HostCellRelayOriginProbe bad
+printf '%s\n' 'Echo streams checked 2 unread suffixes, 8 worker entries, 4 declined spawns and 2 changed accept replies.' >streams
+"$bin" probe echo-worker-clock HostCellRelayStreamsProbe streams >result
+test "$(cat result)" = ok
+sed 's/4 declined/3 declined/' streams >bad
+reject probe echo-worker-clock HostCellRelayStreamsProbe bad
 sed 's/106/105/' rounds >bad
 reject probe echo-worker-clock HostCellContinuousRoundsProbe bad
 printf '%s\n' 'Constructor entry: 8 handoffs, 8 ordinary refusals and 8 rejected changes.' \
@@ -39,12 +69,15 @@ printf '%s\n' 'Constructor entry: 8 handoffs, 8 ordinary refusals and 8 rejected
     'Startup limits checked 32 budget pairs with 24 limits, 4 returns and 4 handoffs.' \
     'Combined entry checked 32 routes and 5 ordinary refusals.' \
     'Task costs checked 12 constructor and publication steps at 2 rates, with 24 stale ticks rejected.' \
-    'Scheduler replay checked 3 Echo exits, 6 model outcomes and 12 disabled traces.' >constructor
+    'Scheduler replay checked 3 Echo exits, 6 model outcomes and 12 disabled traces.' \
+    'Matching listener histories completed 8 schedules. Refused 2 changed replies and detected 2 changed suffixes.' >constructor
 "$bin" probe echo-worker-clock HostCellEntryProbe constructor >result
 test "$(cat result)" = ok
 sed 's/3 clean exits/4 clean exits/' constructor >bad
 reject probe echo-worker-clock HostCellEntryProbe bad
 sed 's/12 returns/11 returns/' constructor >bad
+reject probe echo-worker-clock HostCellEntryProbe bad
+sed 's/2 changed suffixes/1 changed suffixes/' constructor >bad
 reject probe echo-worker-clock HostCellEntryProbe bad
 sed 's/12 disabled traces/11 disabled traces/' constructor >bad
 reject probe echo-worker-clock HostCellEntryProbe bad
@@ -70,6 +103,36 @@ reject probe echo-worker-clock HostCellJoinedProbe bad
 sed 's/21 absent/20 absent/' race >bad
 reject probe echo-worker-clock HostCellRaceProbe bad
 reject probe echo-dispatch HostCellJoinedProbe joined
+printf '%s\n' \
+    'Echo finite return: 167 transitions, 132 ticks, counter then mutex, result 0.' \
+    'Echo finite return checked 4 budgets and rejected 132 shortages, early poll and 4 edits.' \
+    'Echo replayed park and the second poll through return in 178 transitions, 138 ticks.' \
+    'Echo retry checked 4 budgets, 138 shortages, 5 cursors and 2 wrong continuations.' \
+    'Echo ran both drops and returned zero in 4 poll orders with 3 wrapper assignments each.' \
+    'Checked every intermediate registry, 4 live-worker refusals and 12 changed cleanup inputs.' \
+    'Echo joined 12 wake schedules to the second load and return. All ended within 3 selections.' \
+    'Rejected 30 early releases, 30 duplicate selections and 24 changed counter tables.' \
+    'Echo joined 21 earlier schedules in at most 5 selections and rejected 90 early releases.' >cleanup
+"$bin" probe echo-dispatch HostCellFiniteFinishProbe cleanup >result
+test "$(cat result)" = ok
+sed 's/4 poll orders/3 poll orders/' cleanup >bad
+reject probe echo-dispatch HostCellFiniteFinishProbe bad
+sed 's/90 early releases/89 early releases/' cleanup >bad
+reject probe echo-dispatch HostCellFiniteFinishProbe bad
+sed 's/30 early releases/29 early releases/' cleanup >bad
+reject probe echo-dispatch HostCellFiniteFinishProbe bad
+sed 's/12 wake schedules/11 wake schedules/' cleanup >bad
+reject probe echo-dispatch HostCellFiniteFinishProbe bad
+sed 's/12 changed cleanup/11 changed cleanup/' cleanup >bad
+reject probe echo-dispatch HostCellFiniteFinishProbe bad
+printf '%s\n' \
+    'Echo relayed both handles from slot 14 to 7 on 4 scalar inputs.' \
+    'Rejected 4 range violations, 7 invalid frames, 2 exhausted budgets and 2 handle copies.' \
+    'Checked 4 spawn requests and 4 with exchanged caller and worker IDs. Rejected 16 relay edits.' >relay
+"$bin" probe echo-dispatch HostEchoChildProbe relay >result
+test "$(cat result)" = ok
+sed 's/16 relay edits/15 relay edits/' relay >bad
+reject probe echo-dispatch HostEchoChildProbe bad
 reject extend echo-composition "$here/echo-parents.txt" "$here/../../lean/audit/S1"
 # Keep the direct imports supplied by the base proof opaque. Check the
 # real Lean files beyond them in stack order, with the last four roots

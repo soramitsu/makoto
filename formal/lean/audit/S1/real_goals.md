@@ -1756,6 +1756,45 @@ control stack. An early return restores the saved caller's own
 obligation. A switch must preserve both indices in every arm and
 in its pattern bindings. An assignment must leave both slots alone.
 
+[Pair histories](DataCallGuardHistory.lean) give a separate local
+rule for multiple comparisons. Any potential write drops every
+affected inequality, including argument moves and mutable loans.
+On the first ordinary return, unaffected pairs survive. A fresh
+comparison uses the written values. Only pairs of declared usize
+slots contribute hypotheses. For a reached call, passing the
+generated questions supplies its checked site and description.
+[The controls](DataCallGuardRefresh.lean) use the swap row generator.
+[The traversal](DataCallGuardFlowScan.lean) now derives a list of
+available pairs for each reachable call in its fragment. The
+[loop check](DataCallGuardFlowLoop.lean) begins with all incoming
+pairs, intersects with the back edge and rechecks both blocks after
+losing a fact. Only the final traversal supplies rows. A branch
+tests the result of an adjacent equality or inequality between
+copies and keeps the pairs common to its two exits.
+
+[The proof](DataCallGuardFlowTrace.lean) relates every continuing
+machine prefix to a stack of residual blocks and loop phases. The
+first return to a saved frame restores its outstanding proof.
+[The entry checker](HostEntrySafety.lean) accepts either guarded
+scan and requires the same call premise for every input stream.
+[Three-index controls](DataCallGuardFlowExamples.lean) check both
+pairs before and after a nested call and an index update. The
+checker drops the affected pair on a write in just one branch or on
+a later iteration. It refuses stale and reversed comparisons even
+when the ordinary type check accepts the program.
+
+[Switches](DataCallGuardFlowSwitch.lean) discard facts about moved
+operands and pattern destinations before checking each arm. The join
+keeps only incoming pairs preserved on every arm. The scanner keeps
+[separate requirements](DataCallGuardFlowStack.lean) for the header
+and exit of each loop. Unwinding skips blocks and counts the original
+loop delimiters. On a successful jump the active facts must cover the
+chosen target, including a target outside an inner loop.
+[The nested controls](DataCallGuardFlowRoutes.lean) carry two pairs
+across calls, both branches of a switch and a depth-one break or
+continue. The checker refused stale writes in either arm and just
+before the jump, as well as out-of-range depths.
+
 [The series proof](DataCallGuardSeries.lean) checks a decoded caller
 that interleaves three swaps with Boolean output and byte input.
 [The probe](DataCallGuardProbe.lean) checks both comparison forms
@@ -3134,6 +3173,143 @@ the optional task in 35. The ordinary store must leave both handle slots
 and the launch and reply temporaries free. The first worker must receive
 the accepted socket, wake value and allocation cursor from this run.
 
+[The capture check](HostCellRelayStore.lean) compares each argument
+and the ordered grant list with the request produced by the spawn.
+It checks the cell tags even though the local values omit them.
+[The call rule](HostCellRelayStep.lean) accepts a direct unit call
+from a closure with signed and unsigned 64-bit numbers and shared
+handles. It checks distinct positive cell IDs, the corresponding
+types, the worker's cleanup plan and the available time and depth.
+The worker receives the handles. Each corresponding ordinary slot
+stays empty. The saved caller can neither move nor drop the same
+capture again. The rule assumes the parent already owns the grants.
+
+[The Echo instance](HostCellRelayEcho.lean) proves that a delivered
+request and the checked worker yield the same child and worker as
+the scheduler, including both stacks and the ordinary stores.
+[The probe](HostEchoChildProbe.lean) also exchanges the two function
+IDs and adjusts the direct call. The same check runs on both layouts.
+
+[The frame proof](HostCellRelayFrame.lean) follows a worker activation
+through ordinary calls and returns, including calls made by a callee.
+[The worker proof](HostCellRelayWorker.lean) shows that typed ordinary
+memory has a hole at every shared slot. An ordinary drop there would
+need a live value, so no successful ordinary step can drop a worker
+handle. [The lock proof](HostCellRelayLock.lean) identifies the request
+with the captured mutex and follows the suspended frame through the
+callback and publication.
+
+[The rounds proof](HostCellRelayRounds.lean) starts from the decoded
+program and reaches the same worker in either granted launch order.
+After choosing a host tape and capacity, each successful sequence of
+worker turns keeps the two original handles apart from ordinary
+values. On completion the worker returns unit and its entire auxiliary
+frame is empty after release.
+
+[The registry proof](HostCellRelayOwners.lean) assigns distinct names
+to the mutex and counter and counts their references across the whole
+task table. Each appears twice while both tasks hold a pair. After
+the worker releases the counter and then the mutex, only the parent's
+pair remains. Every split of an accepted replay gives the reference
+counts at that prefix and the net registry change for the rest of the
+replay. [The probe](HostCellContinuousRoundsProbe.lean) checks every
+prefix of six runs. It also checks wrong handles and invalid ordinary
+values in either worker slot, and detects missing, substituted and
+stale references after completion.
+
+[The commutation proof](HostCellRelayCommute.lean) shows that updating
+another task's continuation leaves both acceptance and refusal of the
+worker replay unchanged when the shared cells are untouched.
+[The combined scheduler](HostCellRelaySelect.lean) starts after the
+worker receives its tape and capacity. Only the worker holds the mutex
+in slot 1 at these boundaries. The scheduler uses that fact to select
+the continuous worker action or the checked parent action.
+[The parent](HostCellRelayParent.lean) converts the spawn answer to
+the source option, advancing from tick 62 to 64. A further parent
+selection faults at its original limit.
+
+[The insertion proof](HostCellRelayInsert.lean) places this conversion
+at any boundary of a successful worker replay, even after completion.
+It identifies the exact result and preserves the reference counts.
+[The step proof](HostCellRelayAdvance.lean) covers every task choice
+when a complete worker replay exists, including a second parent
+selection before worker completion. [The bound](HostCellRelayBounds.lean)
+for a worker that finishes in `n` turns is `n+2` scheduler actions if
+the conversion is pending and `n+1` otherwise. Both bounds are attained.
+Every maximal schedule in this phase ends at the parent limit.
+[The initial states](HostCellRelaySchedule.lean) follow from inspected
+bytes in both granted orders.
+
+[The payload proof](HostCellRelayCells.lean) starts with a valid
+statistics record and a 64-bit counter. It proves that a selected
+live worker has a continuing scheduler step exactly when the replay
+returns that table. Updates preserve the two cell conditions.
+[Each continuing action](HostCellRelayBudget.lean) reduces the sum
+of the worker's remaining ticks and the possible parent selections.
+[Every running state](HostCellRelayPartial.lean) matches a successful
+worker prefix with at most one parent conversion. The reference counts
+remain aligned, including on paths where the next worker turn fails.
+
+[For any admitted tape](HostCellRelayTapes.lean) and worker step budget
+`B`, the worker starts at tick one. The schedule has at most
+`max(0, B - 1) + 2` actions with the parent conversion pending or
+`max(0, B - 1) + 1` after conversion. [The verdict](HostCellRelayFinal.lean)
+separates the parent's actual cutoff from the model's invalid fallback.
+The latter is reachable exactly when the replay refuses a live worker
+turn. A complete worker replay rules out that fallback. The parent
+still has its original 64-tick budget.
+
+[The deadline proof](HostCellRelayDeadline.lean) identifies two causes
+of worker refusal. The checked dispatch uses one tick to enter the worker.
+An allowance of zero or one tick leaves the first instruction unpaid.
+[The raw step and full interpreter](HostCellRelayExit.lean) both
+report exhaustion there.
+
+[The return threshold](HostCellRelayTail.lean) starts from a successful
+worker ending after the counter write. At fixed depth, exactly seven
+additional ticks suffice. [The prefix proof](HostCellRelayWindow.lean)
+preserves the ordinary data, saved frames and both raw drops when
+changing the allowance. With six ticks the worker reaches its saved
+caller. The caller's return now exceeds the allowance and the scheduler
+publishes no completion. [The search](HostCellRelaySearch.lean) and
+[atomic update](HostCellRelayCounter.lean) replay from the live worker
+before the counter, with the new allowance and its own search bound.
+Other refusals still need individual explanations.
+
+[The task entry proof](HostCellRelayEntry.lean) starts with the
+reviewed bytes and the 64-tick, depth-three scheduler. When both
+allocations and the spawn succeed, [the closure check](HostCellRelayAdmission.lean)
+and the actual selection of task 2 agree on the first call from
+function 14 into function 7. The parent can convert the spawn answer
+either before or after that call.
+
+[The worker invariant](HostCellRelayProtection.lean) covers every
+admitted worker tape and every reachable pool after the grant. A live
+worker has one enabled result. The registry counts both references
+to each object. A completed worker returned unit, cleared its rights
+and left one reference to each object. Each continuing selection
+preserves the counts and handles required in its new state. Every
+schedule ends at a named limit within five selections after the
+grant, or four after the parent converts first. This bound includes
+the terminal action. The parent can reach its limit before the worker
+finishes.
+
+[The staged proof](HostCellRelayOrigin.lean) starts earlier, at
+function 10 with [a matching listener history](HostCellEntryStreams.lean).
+It follows the 32-step ordinary startup and both constructors. A
+[forced prefix](HostCellRelaySolo.lean) cannot introduce another task.
+Every spawn has a refusal alternative, so a unique next state must
+agree with that alternative. A denied allocation leaves only the main
+task through the exit at step 35 or 38.
+
+With two grants, [both spawn replies](HostCellRelayEvery.lean) can
+occur at step 40. Refusal keeps the worker absent. On success the
+closure can call the service at step 41, or step 42 if the parent
+converts the spawn result first. Every reachable pool with another
+task descends from the successful fork and satisfies the same worker
+and reference-count invariants. These counts of transitions begin at
+the program entry. They differ from the Core clock.
+
 [External wrapper accounting](HostCellAliases.lean) uses distinct names
 for the mutex and counter, with their payloads kept in the scheduler.
 Copying the handles into slots 1 and 2 increases each count from one to
@@ -3289,8 +3465,7 @@ return of zero at site 76. [The threshold](HostCellFiniteThreshold.lean)
 is 132 ticks. Every smaller step allowance faults on this advice.
 [The ownership projection](HostCellFiniteRetire.lean) requires the
 worker to be done and the two wrapper names to differ. The counter
-and mutex releases leave no registry entry. This projection is
-separate from the control replay. [A load between the increment
+and mutex releases leave no registry entry. [A load between the increment
 and worker return](HostCellFiniteLate.lean) reads one as well.
 The table refuses cleanup while task two is live.
 
@@ -3304,6 +3479,32 @@ uses the worker's actual cell and replays 178 transitions with one
 138-tick budget. The wake model and ownership projection use that
 same schedule. A general refinement to live listener execution and
 scheduler fairness remain open.
+
+[Joint cleanup](HostCellFiniteDropMachine.lean) uses the actual
+parent control and auxiliary frame in the worker-complete pool. The
+decoded drop determines the wrapper slot. Reading its live handle
+identifies the registry key. [The count proof](HostCellFiniteDropOwners.lean)
+matches the heap against the parent and worker after each drop.
+[The executor](HostCellFiniteDropResult.lean) preserves the cursor,
+retires both names and returns the byte produced by the source
+return instruction. [Both direct orders](HostCellFiniteDropPaths.lean)
+and [both early orders](HostCellFiniteDropRetry.lean) end this way.
+The latter preserve the entire registry across the second poll.
+The earlier 128-tick run still stops at its resource limit.
+
+[The cooperative machine](HostCellFiniteMeeting.lean) advances the task
+table and the parent’s wake state together from the incremented table.
+If the worker posts first, two selections suffice. Otherwise the blocked
+parent needs a third selection to resume. [The bound](HostCellFiniteMeetingBound.lean)
+requires progress at every nonterminal node and covers every enabled
+choice. [The replay](HostCellFiniteMeetingPoll.lean) reads the load site
+and counter from the resumed state. [The release theorem](HostCellFiniteMeetingFinish.lean)
+equates successful cleanup with the unique terminal state for every
+reachable prefix. [Earlier scheduling](HostCellFiniteMeetingEarly.lean) includes both
+worker steps before the notification. Every enabled order from the
+zero poll, with the parent at its park site, reaches the same resumed
+pool in at most five selections. The probe exercises all four park
+positions before handoff and all three after it, at three clock values.
 
 [The complete-line proof](HostCellCompleteProgram.lean) uses a local
 positive read containing a newline. The parser and seven charged
@@ -3406,6 +3607,69 @@ Both entries return true for every `u32` input given sufficient resources.
 [The probe](DataErasedForallProbe.lean) compares another 44 published
 questions from prost slots 21 and 47.
 
+[Nested proof steps](DataErasedTree.lean) under a quantified assertion
+can use branches, local proofs and lemma calls. The branch tests guard
+their exported facts. All instantiated lemma conclusions have separate
+obligations. [The nested fixture](DataErasedTree.mkt) checks this rule
+under dependent bounds and an optional guard. Its 13 body questions
+and three lemma laws hold, with a true return for every `u32` input
+given sufficient resources.
+
+[The ghost match proof](DataErasedChoice.lean) covers any number of
+tests followed by a wildcard, with no payload bindings. Every arm
+contributes only implications guarded by its test.
+[The match fixture](DataErasedChoice.mkt) exercises five matches,
+including one inside a local assertion proof. It discharges 14 questions
+for an entry that returns true for every `u32` with enough resources.
+
+[The snapshot rule for local proofs](DataErasedLocals.lean)
+supports leading snapshots of integer arrays and slices inside
+`assert ... by`. It keeps the fresh variables and facts inside the proof.
+[A fixture](DataErasedLocals.mkt) uses three such bindings, including
+one in a branch, and checks the empty ghost slots at every runtime step.
+
+[The recursive rule](DataErasedForall.lean) allows universally
+quantified assertions to nest through branches and local proofs.
+It uses the maximum nesting depth of the supplied statements and
+proves each guarded conclusion with its own variables in scope.
+[The fixture](DataErasedDeep.mkt) checks eight questions at three
+quantifier levels and returns true for all `u32` inputs given enough
+resources.
+
+[The finite coverage rule](DataErasedCoverage.lean) derives
+exhaustiveness from the simulated Boolean, option or enum value
+of the matched local. [A fixture](DataErasedFinite.mkt) discharges
+nine questions across three matches without wildcards.
+
+[The option proof](DataErasedNamed.lean) checks a named `Some` payload
+in a match that finishes a local assertion proof. Its equation and
+type bounds stay under the arm test. [The fixture](DataErasedNamed.mkt)
+checks 11 questions for both option values, with a quantified snapshot
+read in the first match.
+
+[The whole-table theorem](DataErasedOriginal.lean) verifies the
+original contracts and ownership for every executable body accepted by
+the terminating checker. It allows arbitrary admissible arguments
+satisfying the preconditions and direct calls with statically disjoint
+loans. The [source interpretation](DataErasedContracts.lean) and
+[obligation interpretation](DataErasedTruth.lean) agree across ghost
+projection given identical type tables and slice bounds. The
+[exchange fixture](DataErasedOriginal.mkt) checks ten questions across
+three bodies, including the returned old value and final destination
+after a mutable loan.
+
+[The resource proof](DataErasedLimits.lean) preserves the site and tick
+of a limit through nested calls when omitted functions are restored.
+[The safety rule](DataErasedSafety.lean) covers every input stream and
+budget, including [recursive entries](DataErasedSafety.mkt) that may
+diverge. [The package rule](DataErasedPackage.lean) establishes the
+ordinary `Goal.Package.Correct` predicate on the original program, with
+eventual return required for total functions. [The evidence rule](DataErasedEvidence.lean)
+checks every proof against its regenerated goal and refuses missing or
+extra proofs and rows. [The two-program probe](DataErasedEvidenceProbe.lean)
+uses verified equality and binder checks. The general connection to
+production certificates is still open.
+
 [The fixed-width writer proof](DataErasedLittleVerify.lean) covers
 prost slots 20 and 21 on the original bytes. It checks the
 [source contracts](DataErasedLittleContract.lean) and the
@@ -3419,9 +3683,37 @@ and a payload in range, the theorem guarantees return with sufficient
 resources. It proves the result offset, the encoded value, preservation
 outside the interval and the original runtime ownership guarantees.
 [The probe](DataErasedLittleProbe.lean) includes a changed divisor that
-computes the wrong bytes. Slot 47 still needs proofs of its 25 body
-questions and three lemma laws. General proof-local bindings, arbitrary
-inner proof steps and specification functions also remain open.
+computes the wrong bytes.
+
+[The field theorem](DataErasedVarintVerify.lean) checks all 28 caller
+questions at prost slot 47, including three instantiated laws. It uses
+[the original value equations](DataErasedVarintValues.lean) and
+[the source predicates](DataErasedVarintPredicates.lean). It shows that
+the key bytes survive the second write and that both canonical reads
+recover the written values and advance to the expected positions.
+[The complete verifier](DataErasedVarintComplete.lean) discharges the
+149 questions for slots 7, 8, 23, 30 and 31, including seven lemma laws.
+Its `verified` theorem derives return of `true` on the original bytes
+for every legal field number and `u64` payload given sufficient resources.
+The `member` theorem also gives termination of a selected nondiverging
+body for admissible inputs satisfying its projected precondition.
+[The caller controls](DataErasedVarintProbe.lean) include a changed
+multiplier that makes the runtime return `false`.
+[The callee controls](DataErasedVarintCompleteProbe.lean) change each
+of the five callees separately. Every change passes the caller checks,
+fails the callee proof and makes the round trip return `false`.
+
+[The public entry theorems](DataErasedVarintPublicVerify.lean) derive
+the reader and writer preconditions for arbitrary byte slices shorter
+than 2^64, given an in-bounds cursor and limit or sufficient room to
+write. [The return proofs](DataErasedVarintPublicBytes.lean) recover
+the result variant, payload and cursor, including an unchanged cursor
+on a failed read. [The composition](DataErasedVarintPublicRoundtrip.lean)
+shows that either mode recovers every written `u64` at an arbitrary
+offset with arbitrary surrounding bytes. [The probe](DataErasedVarintPublicProbe.lean)
+also checks truncated, overflowing and non-minimal inputs.
+General proof-local bindings, other named patterns and arbitrary
+specification functions also remain open.
 
 [The entry theorem](HostCellJoinedProgram.lean) connects that
 scheduler to the real ordinary entry at slot 10. It uses the
@@ -3464,6 +3756,40 @@ preserves that suffix, the allocation cursor and the unused stock.
 With the reviewed missing environment values a checked listen error
 returns 1 at tick 27. A checked success transfers at tick 28.
 These results say nothing about tapes for which recording failed.
+
+[The observed history](HostCellEntryRecorded.lean) matches its
+originating tape. A [replacement](HostCellEntryResume.lean) can
+change replies to requests that were never made. When the actual
+replies and the remaining tape agree, it reaches the same constructor
+with the same control, memory and reserved identities. For the
+reviewed Echo listener, [the entry theorem](HostCellEntryStreams.lean)
+starts with this replacement in memory. Each scheduler prefix
+can finish within the remaining part of the bound of 35, 38 or 45
+transitions, according to the allocation oracle. The service tape
+can still vary independently.
+
+[The setup proof](HostCellEntryPublishedBytes.lean) allows an arbitrary
+suffix on the parent tape. It takes the decoded program through both
+allocations, under any allocation oracle. Either refusal terminates
+with the original postconditions. [Two grants](HostCellEntryPublication.lean)
+reach a single parent with the new tape, the same allocated cells and
+next identity 2. This result stops at publication for the changed suffix.
+The probe exercised four suffixes under each of four pairs of decisions
+and checked all 16 paths with one fewer transition.
+
+[The ordinary path proof](HostCellRelayPath.lean) records only the
+requests issued between publication and the first handle copy. Each
+replay with the same answers reaches the same control, data, host
+world and rights. The unread tape can differ. On the reviewed input
+the log contains one accept request returning socket 1.
+
+[The staged result](HostCellRelayStreams.lean) takes every such suffix
+through the spawn and the admission of function 14. The call to
+function 7 receives exactly the remaining parent tape. The scheduler
+can supply any admitted worker replies independently. The bound of
+45 transitions, per-task progress and registry counts hold in both
+orders. An allocation denial still needs only the three startup
+answers. A changed accept result requires a separate path.
 
 [The budget theorem](HostCellEntryLimits.lean) covers both outcomes
 at arbitrary program and evaluator allowances with fixed call depth.
@@ -3509,6 +3835,9 @@ set of bodies. [The driver](../../../native/s1_host/subset.sh) checks 42 ordinar
 29 host entries on the reviewed Windows inputs. A whole-program
 claim requires every body. The accepted Echo selection omits slots
 7, 10 and 14. This result allows named faults and limits.
+[The separate proof for function 14](HostCellRelayEntry.lean) uses
+the delivered captures and task scheduler. It leaves this ordinary
+entry count unchanged.
 
 [The shared wrapper check](HostHeapSharedPackage.lean) chooses
 between the ordinary package contracts and a three-statement

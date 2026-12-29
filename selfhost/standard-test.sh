@@ -51,8 +51,12 @@ cmp "$tmp/pin" "$tmp/again"
 "$driver" build-locked "$dir" "$tmp/pin" > "$tmp/again.c"
 cmp "$tmp/again.c" "$tmp/app.c"
 "$checked" < "$tmp/input" > "$tmp/checked.c"
-# bytes (16), bench (9) and mt19937 (13), including seed_words.
-[ "$(grep -c '^m_bool admitted=1;' "$tmp/checked.c")" = 38 ]
+# bytes (59), bench (9) and mt19937 (34), including seed_words.
+examples=$(grep -c '^m_bool admitted=1;' "$tmp/checked.c" || :)
+if [ "$examples" != 102 ]; then
+    echo "Standard imports emitted $examples of 102 expected examples." >&2
+    exit 1
+fi
 for mode in app checked; do
     for test in 0 1; do
         set --
@@ -84,8 +88,8 @@ use std::bench::select;
 ' "$tmp/main" > "$dir/src/main.mkt"
 "$driver" source "$dir" > "$tmp/private"
 if "$checked" < "$tmp/private" > "$tmp/bad.c" 2> "$tmp/error"; then exit 1; fi
-# A task import selects the language form. Preserve its source identity
-# for inspection while compilation lacks task spawning.
+# Preserve the task import in the locked source. The checked compiler
+# rejects detaching a worker without captures.
 sed '/^\[capabilities\]/a\
 thread = true
 ' "$tmp/manifest" > "$dir/Kamotsu.toml"
@@ -103,4 +107,4 @@ grep -q '^use std::task;$' "$tmp/task"
 if "$checked" < "$tmp/task" > "$tmp/task.c" 2> "$tmp/error"; then exit 1; fi
 sed 's/std::task/std::unknown/' "$tmp/task" > "$dir/src/main.mkt"
 refuse lock "$dir"
-echo 'Standard imports passed both modes, 38 checked examples, relocation and source controls.'
+echo "Standard imports passed both modes, $examples checked examples, relocation and source controls."

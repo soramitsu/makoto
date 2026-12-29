@@ -1,3 +1,4 @@
+import DataCallGuardFlowExamples
 import HostEntrySafety
 import DataCallGuardSwap
 
@@ -19,7 +20,14 @@ private def controls : IO Unit := do
   for bad in [bytes.dropLast,bytes ++ [32]] do
     if (verify bad 8 .guarded false).isSome then
       failed "changed Core"
-  IO.println "Two guarded branches accepted. Two duplicate-site edits, a short scan and two wire edits refused."
+  for mode in [Guard.Flow.Edit.keep,.fresh,.stale,.side,.back,.wrong] do
+    let p := Guard.Flow.exampleCore true false 2 mode
+    let wire := Guard.Nested.wire p
+    let safe := mode == .keep || mode == .fresh
+    if Guard.verify p 24 || (verify wire 24 .guarded true).isSome != safe then failed "two pairs"
+  let fresh := Guard.Nested.wire (Guard.Flow.exampleCore true false 2 .fresh)
+  if (verify fresh 4 .guarded false).isSome then failed "short comparison scan"
+  IO.println "Four guarded programs passed. Refused two duplicate sites, four stale or misdirected comparisons, two short scans and two wire edits."
 
 private def hostSet (name : String) : Option (List Nat × List Nat) :=
   match name with

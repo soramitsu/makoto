@@ -14,7 +14,7 @@ fi
 cd "$work"
 cases=$here/cases.json
 "$bin" plan "$cases" > requests.json
-jq -e '(.packages | length) == 5 and (.cases | length) == 26 and
+jq -e '(.packages | length) == 5 and (.cases | length) == 27 and
        (.cases | all(length == 3)) and (has("outcomes") | not)' requests.json >/dev/null
 # The integration test observes real builds and bindings. Exercise the verdict
 # separately here so that changing any single observation must fail closed.
@@ -28,7 +28,7 @@ verify() {
     "$bin" verify "$cases" "$1" "$manifest" "$manifest" "$code" "$2" "$spec" "$spec"
 }
 verify obs "$code" > result
-grep -q 'Matched 26 Core binding outcomes' result
+grep -q 'Matched 27 Core binding outcomes' result
 refuse() {
     rc=0
     "$@" > partial 2> error || rc=$?
@@ -43,8 +43,9 @@ done
 refuse verify obs "$spec"
 grep -q 'staged dependency differs' error
 for change in '.staging[3]=false' '.refused[1]=false' 'del(.results[2])' \
-    '.results[0][1]="other"' '.results[25]=["ok",{}]'; do
+    '.results[0][1]="other"' '.results[25]=["ok",{}]' \
+    '.results[26]=["ok",{}]' '.results[25]=.results[26]' '.results[26]=.results[25]'; do
     jq "$change" obs > changed
     refuse verify changed "$code"
 done
-echo "Checked Core binding plan and verifier with nine refusals."
+echo "Checked Core binding plan and verifier with twelve refusals."

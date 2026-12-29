@@ -40,6 +40,7 @@ structure Worker (p : Schema.Program) (f : Func) (s : Chain) (g q : Start) (r : 
   loaded : (store (Detach.resume p g 0)).locals[46]? = some (EchoCounter.word 0)
   incremented : Again.Count r 1
   target : Wake.exit p q = some (1,fun _ => none)
+  returned : (full p f).dispatch q = .ret Raw.Full.unit
   returnStep : Tasks.Step (full p f) (.running r) (.running (finished r))
   retained : (finished r).tasks.read 1 = some (.live 10 (Detach.resume p g 0))
   done : (finished r).tasks.read 2 = some (.done 14 Raw.Full.unit)
@@ -109,7 +110,7 @@ theorem concrete (cert : Detach.Checked p f s z child g)
     exact .finish (by decide)
   obtain ⟨_,_,_,_,parent,_⟩ := cert.steps
   refine ⟨orders,.step (.step (.step hit first) next) second,live,inTask,(parent.installed 0).2.1,
-    ?_,target,endStep,live,rfl,rfl⟩
+    ?_,target,ret,endStep,live,rfl,rfl⟩
   rfl
 
 theorem worker (cert : Detach.Checked p f s z child g)

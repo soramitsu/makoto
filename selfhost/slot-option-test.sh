@@ -35,7 +35,16 @@ MKT
 done > "$tmp/constructors"
 cp "$tmp/constructors" "$tmp/source"
 cat >> "$tmp/source" <<'MKT'
+fn empty_slots() -> Option<Vec<i64>> uses alloc {
+    Some(vec_new())
+}
 fn check_slots(n: usize) -> bool uses alloc {
+    let empty: Option<Vec<i64>> = empty_slots();
+    let slots: Vec<i64> = match empty {
+        Some(v) => v,
+        None => { return false; }
+    };
+    assert slots.len() == 0;
     let hm: Option<Vec<i64>> = zeros_i64(n);
     let mut handles: Vec<i64> = match hm {
         Some(v) => v,
@@ -102,7 +111,7 @@ fn bad() -> Option<Vec<i64>> uses alloc {let a:Vec<usize> = vec_new();Some(a)} f
 fn bad() -> Option<Vec<i64>> {None} fn main(){}
 struct Thing { values: Option<Vec<i64>> } fn main(){}
 fn bad() -> Option<Vec<i64>> uses alloc {let a: Option<Vec<i64>> = zeros_i64(2); a} fn main(){}
-fn bad() -> Option<Vec<i64>> uses alloc {Some(vec_new())} fn main(){}
+fn bad() -> Option<Vec<i64>> uses alloc {Some(vec_new(1))} fn main(){}
 fn bad() -> Option<Vec<i64>> uses alloc {Some(4i64)} fn main(){}
 fn bad() -> Option<Vec<i64>> uses alloc {let v:Vec<i64> = vec_new();Some(v,v)} fn main(){}
 MKT

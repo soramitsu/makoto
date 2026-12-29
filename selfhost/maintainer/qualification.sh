@@ -34,7 +34,9 @@ statements=$work/statements
 if [ "$#" = 4 ]; then cmp "$4" "$statements" >&2; fi
 "$bin/makoto-claims" verify "$artifact.ofuda" "$pin" "$artifact" \
     "$artifact.evidence" "$pkg" "$statements" >&2
-"$bin/makoto-derive" replay "$artifact.ofuda" "$pin" "$artifact" \
+# The compiler's type-code postconditions use arithmetic case splits.
+# Require complete replay of every supplied witness before issuing a pin.
+"$bin/makoto-derive" replay-complete-v8 "$artifact.ofuda" "$pin" "$artifact" \
     "$artifact.evidence" "$pkg" >&2
 # One NUL follows the definitions and two follow each id-statement pair.
 fields=$(tr -cd '\000' < "$statements" | wc -c)
