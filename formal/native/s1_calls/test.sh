@@ -174,6 +174,21 @@ printf '%s\n' 'Echo kept the listener parked through six sibling turns and check
 test "$(cat result)" = ok
 sed 's/two retained/no retained/' blocked >bad
 reject probe task-levels HostWorkerSignalBoundProbe bad
+printf '%s\n' 'Echo checked five single-worker prefixes, seven two-worker prefixes through two turns, a cut at 105 steps and three invalid selections.' >enumerated
+"$bin" probe task-levels HostTaskSegmentProbe enumerated >result
+test "$(cat result)" = ok
+sed 's/five single/four single/' enumerated >bad
+reject probe task-levels HostTaskSegmentProbe bad
+printf '%s\n' 'Echo closed a refusal at depth seven and refuted the ordinary task driver at depth nine with a cooperative notification.' >endcase
+"$bin" probe task-levels HostTaskSegmentEndProbe endcase >result
+test "$(cat result)" = ok
+sed 's/depth nine/depth ten/' endcase >bad
+reject probe task-levels HostTaskSegmentEndProbe bad
+printf '%s\n' 'Echo verified progress at 106, three reachable driver faults, a failed lock callback, a blocked worker and an idle table.' >badcases
+"$bin" probe task-levels HostTaskSegmentProgressProbe badcases >result
+test "$(cat result)" = ok
+sed 's/three reachable/no reachable/' badcases >bad
+reject probe task-levels HostTaskSegmentProgressProbe bad
 printf '%s\n' 'Echo rejected 5 allocation layout changes. Cut 5 reference and 4 delegated prefixes at the first spawn, preserving 6 full runs on failed checks.' >query47
 "$bin" probe task-levels HostMixedQueriesProbe query47 >result
 test "$(cat result)" = ok

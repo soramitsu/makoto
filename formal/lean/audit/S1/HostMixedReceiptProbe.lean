@@ -1,4 +1,4 @@
-import HostMixedReceiptRemainder
+import HostMixedReceiptLimits
 import Lean.Data.Json
 
 open Makoto.S1
@@ -67,15 +67,95 @@ private def checkLogic : IO Unit := do
       !(close blank (.bin .imp (.prop true) (.prop false))) do
     throw (IO.userError "unjustified alias, payload, loop bound or polarity")
 
+open Makoto.S1.Raw.Full.Goal Receipts.Consequences in
+private def checkConjunct : IO Unit := do
+  let a : Term := .bin .lt (.var (.free 0 .MathInt)) (.int 1)
+  let b : Term := .bin .lt (.var (.free 1 .MathInt)) (.int 2)
+  let c : Term := .bin .lt (.var (.free 2 .MathInt)) (.int 3)
+  let both := Term.bin .and a (.bin .and b c)
+  let test := fun (t : Term) => prove ⟨none,.assertion,[],[t],b⟩
+  unless test both && prove ⟨none,.assertion,[],[both],both⟩ &&
+      !(test (.not both)) && !(test (.bin .or a both)) &&
+      !(test (.bin .imp a both)) && !(test (.bin .iff a both)) do
+    throw (IO.userError "invalid conjunct extraction")
+  let left := Term.field 0 0 (.var (.free 0 (.Struct 0)))
+  let right := Term.field 0 1 (.var (.free 0 (.Struct 0)))
+  let one := Term.bin .eq left (.int 1)
+  let two := Term.bin .eq right (.int 2)
+  let observations := Term.bin .and one two
+  let testPair := fun (h x y : Term) => prove ⟨none,.assertion,[],[h],.bin .lt x y⟩
+  unless testPair observations left right && !(testPair observations right left) &&
+      !(testPair (.bin .or one two) left right) && !(testPair (.bin .imp one two) left right) &&
+      !(testPair (.not observations) left right) do
+    throw (IO.userError "unjustified field comparison")
+
+open Makoto.S1.Raw.Full.Goal Receipts.Operands in
+private def checkOperands : IO Unit := do
+  let vars : List Var := (List.range 14).map fun i => ⟨i,.MathInt,.result⟩
+  let v := fun i => Term.var (.free i .MathInt)
+  let start := Term.bin .le (.int 0) (v 0)
+  let upper := Term.bin .le (v 0) (.int 255)
+  let path := (List.range 12).map fun i => Term.bin .eq (v (i+1)) (v i)
+  let linked := fun (n : Int) => Term.bin .eq (v 13) (.bin .mul (v 12) (.int n))
+  let target := fun (n : Int) => Term.bin .le (v 13) (.int n)
+  let probe := fun (limit : Nat) (assumptions : List Term) (goal : Term) =>
+    (projected limit ⟨none,.assertion,vars,assumptions,goal⟩).any fun h =>
+      (Raw.Full.Goal.Cert.question id (fun _ => true) 8 h).any fun q => Saved.establish q 7
+  let chain := [start,upper] ++ path
+  let good := chain ++ [linked 1000]
+  let correct := target 255000
+  unless probe 64 good correct && !(probe 64 good (target 254999)) &&
+      !(probe 64 (chain ++ [linked 1001]) correct) &&
+      !(probe 64 ([start] ++ path ++ [linked 1000]) correct) &&
+      !(probe 64 ([start,upper] ++ path.tail ++ [linked 1000]) correct) &&
+      !(probe 64 ([start,.not upper] ++ path ++ [linked 1000]) correct) &&
+      !(probe 64 ([start,.bin .or upper (.prop true)] ++ path ++ [linked 1000]) correct) &&
+      !(probe 8 good correct) do
+    throw (IO.userError "missing operand or incorrect interval at a bounds check")
+
+open Makoto.S1.Raw.Full.Goal in
+private def checkLimits : IO Unit := do
+  let v := fun i => Term.var (.free i .MathInt)
+  let test := fun hs goal => Receipts.Limits.prove ⟨none,.assertion,[],hs,goal⟩
+  let bounded := fun (a : Term) (hi : Int) =>
+    Term.bin .and (.bin .le (.int 0) a) (.bin .le a (.int hi))
+  let xor := fun w sg => Term.word .bxor w sg (v 0) (v 1)
+  let mask := fun k => Term.bin .eq (v 2) (.word .band 12 false (v 0) (.int k))
+  let readAt := fun (i : Int) (r : Term) =>
+    Term.bin .eq (.get .MathInt (.fill 3 (v 0)) (.int i)) r
+  unless test [] (bounded (xor 8 false) 255) && !(test [] (bounded (xor 9 false) 255)) &&
+      !(test [] (bounded (xor 8 true) 255)) && !(test [] (bounded (xor 8 false) 254)) &&
+      test [mask 31] (bounded (v 2) 31) && !(test [mask 63] (bounded (v 2) 31)) &&
+      !(test [.not (mask 31)] (bounded (v 2) 31)) &&
+      test [] (readAt 2 (v 0)) && !(test [] (readAt 2 (v 1))) &&
+      !(test [] (readAt 3 (v 0))) && !(test [] (readAt (-1) (v 0))) do
+    throw (IO.userError "changed word bound, mask or repeated-value read")
+  let start := Term.bin .le (.int 0) (v 0)
+  let order := Term.bin .le (v 0) (v 1)
+  let top := Term.bin .le (v 1) (.int 100)
+  let diff := Term.bin .eq (v 2) (.bin .sub (v 1) (v 0))
+  let halve := fun k => Term.bin .eq (v 3) (.bin .div (v 2) (.int k))
+  let path := [start,order,top,diff]
+  let goal := fun i => bounded (.bin .add (v i) (v 3)) 100
+  unless test (path ++ [halve 2]) (goal 0) && !(test (path ++ [halve 2]) (goal 1)) &&
+      !(test (path ++ [halve 0]) (goal 0)) && !(test [start,top,diff,halve 2] (goal 0)) &&
+      !(test [start,order,diff,halve 2] (goal 0)) &&
+      !(test [start,order,top,.bin .eq (v 2) (.bin .sub (v 0) (v 1)),halve 2] (goal 0)) do
+    throw (IO.userError "changed midpoint operands or absent order premise")
+
 private def checkMutation (c : Cert) (g : Ukehi.Claim)
     (raw : Bytes) : IO Unit := do
   let changed := { c with weights := c.weights.map (·.map (fun _ => 0)) }
   let some altered := EvidenceWire.canonical changed | throw (IO.userError "changed wire")
   let some unhandled := EvidenceWire.canonical {c with translation := .expanded} |
     throw (IO.userError "changed selector")
-  if Receipts.Consequences.replay unhandled g || Receipts.Consequences.replay altered g ||
+  if Receipts.Limits.extra unhandled g || Receipts.Limits.extra altered g ||
+      Receipts.Limits.extra raw (.example (.prop false)) ||
+      Receipts.Operands.extra unhandled g || Receipts.Operands.extra altered g ||
+      Receipts.Operands.extra raw (.example (.prop false)) ||
+      Receipts.Consequences.replay unhandled g || Receipts.Consequences.replay altered g ||
       Receipts.Consequences.replay raw (.example (.prop false)) || altered == raw || (EvidenceRead.read altered).isNone || (EvidenceRead.read (raw ++ [10])).isSome ||
-      Receipts.assess altered g || Receipts.Sequences.again altered g ||
+      Receipts.Combined.checked altered g ||
       Receipts.assess raw (.example (.prop false)) then
     throw (IO.userError s!"accepted control for {c.id}")
 
@@ -91,6 +171,9 @@ def main (paths : List String) : IO Unit := do
   checkSelection
   checkSequences
   checkLogic
+  checkConjunct
+  checkOperands
+  checkLimits
   let mut total := 0
   let mut passed := 0
   let mut checked := 0
@@ -114,10 +197,10 @@ def main (paths : List String) : IO Unit := do
     for (c,i) in cs.zipIdx do
       let possible := decide (c.translation = .direct) || Receipts.Consequences.allowed c.translation
       if possible then considered := considered + 1
-      if Receipts.singleton.accepts rows ls i then
+      let some raw := rows[i]? | throw (IO.userError "missing evidence")
+      let some (k,g) := ls[i]? | throw (IO.userError "missing statement")
+      if Receipts.Limits.run raw g then
         unless possible do throw (IO.userError s!"unexpected selector {c.id}")
-        let some raw := rows[i]? | throw (IO.userError "missing evidence")
-        let some (k,g) := ls[i]? | throw (IO.userError "missing statement")
         unless k.id == c.id do throw (IO.userError "mismatched goal")
         checkMutation c g raw
         ids := c.id :: ids

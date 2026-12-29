@@ -4670,14 +4670,22 @@ supplied the matching ARM64 reviewed and provider archives. Their
 847 receipts agree with x64 apart from the release base. The older
 113-question TLS fixture still fails the 119-question input check.
 The local Lean replays on native Windows artifacts proved the same
-373, 436, 443 and 559 claims on both platforms. The sequence pass
-added 63 identifiers, the higher scalar bound added seven and the
-new singleton route added 116. No earlier success reopened. The
-final reports match byte for byte. Of 774 candidates the proof
-covers 421 direct, 37 bounds, 36 congruence and 65 contextual
-receipts. The other 288 questions include 73 outside those four
-selectors. Scheduler safety and correspondence with arbitrary
-Rust output also remain separate.
+373, 436, 443, 559, 567, 589 and 594 claims on both platforms.
+No earlier success reopened. The final reports match byte for byte.
+Of 774 candidates the proof covers 421 direct, all 72 bounds,
+36 congruence and 65 contextual receipts. The other 253 questions
+include 73 outside those four selectors.
+
+[Premise facts](HostMixedReceiptFacts.lean) added eight Echo bounds.
+[Operand selection](HostMixedReceiptOperands.lean) keeps the facts
+used by each arithmetic term. [The eager store](HostMixedReceiptStore.lean)
+denotes the same interval updates as the original product checker.
+These rules added 22 bounds, including 14 in TLS. The remaining
+five use [word](HostMixedReceiptWords.lean), [midpoint](HostMixedReceiptMidpoint.lean)
+and [alias](HostMixedReceiptResolve.lean) reasoning. [Replay](HostMixedReceiptLimits.lean)
+still needs the original claim and weights. Removing duplicate
+arithmetic projections [preserves the result](HostMixedReceiptCombined.lean).
+The full Rust correspondence proof remains open.
 
 ### Echo configuration and the first fork
 
@@ -4770,8 +4778,34 @@ Each reachable table still needs progress and exclusion of all
 faults. [The certificate rule](HostMixedSoloParent.lean) applies
 this equivalence to handoffs for the configured observation and
 retains the complete obligations for other observations. Finding
-such an invariant for every input is open. A successful joint
-trace alone cannot establish it.
+such an invariant for the ordinary driver fails on a real handoff.
+
+### Exhaustive checks between parent turns
+
+[The worker list](HostTaskSegmentComplete.lean) contains exactly
+the running tables of worker-only prefixes within the given depth.
+[The progress check](HostTaskSegmentProgress.lean) separately
+requires an enabled task and excludes every fault, including a
+failed mutex callback. [Parent renewals](HostTaskSegmentRenew.lean)
+check both outcomes at a fork. [The decision rule](HostTaskSegmentDecision.lean)
+equates safety to passing at every parent depth. A closed tree
+also [bounds running logs](HostTaskSegmentBudget.lean). At depth
+zero an incomplete check may pass but a closed check never does.
+[The suffix rule](HostTaskSegmentRelease.lean) starts at any recorded
+prefix from the decoded entry.
+
+Run the three HostTaskSegment probes with `task-levels`. They
+checked five one-worker prefixes and seven two-worker prefixes
+through two turns. For a limit of one, the spawn refusal closed
+at depth seven. With worker budget (107,4), the whole tree
+passed at depth eight and failed at depth nine. The worker at
+tick 99 needs a notification. The ordinary table driver returns
+invalid there. The cooperative trace successfully consumes the
+notification and records a permit. [The driver rejection rule](HostMixedSoloRefusal.lean)
+excludes a certificate using the failing driver when the policy
+selects the replayed oracle. It says nothing about runtime failure
+on Windows. Complete cooperative coverage for all inputs, clocks,
+allocations and reply tapes is still open.
 
 ## Package checks for boxes and vectors
 
