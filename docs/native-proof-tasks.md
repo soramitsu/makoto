@@ -19798,7 +19798,7 @@ python3 -B "$audit/echo_dispatch.py" --jobs 3 --work /tmp/s1-echo-dispatch \
 ```
 
 [The dispatch audit](../formal/lean/audit/S1/real_goals.md#echo-first-accept-and-worker-dispatch)
-checked 770 theorem declarations and ten executable probes. After two
+checked 770 theorem declarations and eleven executable probes. After two
 grants, the parent takes 26 ordinary transitions to the first launch.
 The same scheduler handles refusal and grant. On grant, task 2 enters
 function 7 with both shared handles. The independent raw control replay
@@ -19823,6 +19823,8 @@ reaches the first loop body with the caller still saved. Under the
 checked handoff and close premises, [the first read](../formal/lean/audit/S1/HostCellWorkerProgram.lean)
 resumes the worker on a positive status. A nonpositive status closes
 the socket and changes the counter from zero to one in the same turn.
+The worker probe exercised both scheduler orders and 20 reply and
+counter cases, rejecting six malformed cells and six malformed frames.
 
 The ordinary driver still refuses at site 12. The first open steps
 include scheduling through worker completion and shutdown, releasing

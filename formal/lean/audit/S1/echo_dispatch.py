@@ -85,6 +85,9 @@ TARGETS = {
     "toPath continuation original allowance scheduledAllowance",
 }
 CONTROLS = {
+    "HostCellWorkerProbe": [
+        "Echo worker: 2 scheduler orders, 20 reply and counter cases, 6 bad cells and 6 bad frames rejected."
+    ],
     "HostCellChoicesProbe": [
         "Echo choices: fork at 57, refusal and grant at 62, parent at 64 sites 58/59.",
         "Echo choices: legacy invalid, corrected limit, raw abort steps. Worker 14->7 at tick 1 delegated in both orders.",
