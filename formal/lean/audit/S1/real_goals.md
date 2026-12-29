@@ -3759,6 +3759,26 @@ ordinary questions and counted 14 added laws for the formatter and
 writer. It matched 18 returns and 54 resource limits and rejected
 14 changed inputs, including changed endpoints and missing premises.
 
+[The formatter proof](DataErasedMoneyProof.lean) answers 68 ordinary
+questions independently of the meaning of specification functions.
+These include the bound at site 23 and [the quantified agreements](DataErasedMoneyAgreement.lean)
+outside the writes. The probe rejected 68 false claims and 58 missing
+contexts. The table retains 36 questions, including 17 for digit
+counting, 14 added laws and five ordinary questions involving the
+definitions of width, digit membership and decimal decoding.
+
+[The public formatter theorem](DataErasedCurrencyBytes.lean) closes
+all 104 questions for the three functions, including 20 added laws.
+It verifies [the nine decoded definition equations](DataErasedCurrencyEquations.lean).
+[The transfer theorem](DataErasedMeaning.lean) reuses the width proof
+after checking every specification call in a question. For every
+positive unsigned 128-bit amount and a sufficiently large byte slice
+shorter than `2^64`, adequate execution resources yield the canonical
+prefix, the original amount, its exact byte count and an unchanged
+suffix. The probe rejected 104 false claims, 82 missing contexts,
+104 unsupported calls, nine altered definitions and eight changed
+declarations. This theorem does not cover the parser.
+
 [The fixed-width writer proof](DataErasedLittleVerify.lean) covers
 prost slots 20 and 21 on the original bytes. It checks the
 [source contracts](DataErasedLittleContract.lean) and the
@@ -4142,6 +4162,35 @@ permits reuse of an old copied scalar only after checking its other
 copy and both ownership slots. A failed check gives no execution
 theorem. This result covers the parent selections. It leaves arbitrary
 interleaving, poll saturation and the full service invariant open.
+
+### Echo worker turns and the shared counter
+
+[Mixed replay](HostTaskRoundMixed.lean) starts from the decoded entry.
+An event either completes one parent round or selects a worker once.
+The worker step permits the actual host or lock choice when its
+admission is proved. The executable uses the default choice and refuses
+to invent a reply. At every cut, the same prefix produces one table.
+Each granted worker has a live continuation or its original returned
+value. [Completed rows](HostTaskRoundRetain.lean) survive subsequent
+events and cannot be selected again. These worker turns exclude spawn
+and join. A worker can run between two parent rounds in this replay.
+
+[Initialization](HostTaskRoundCounterStart.lean) checks the actual
+zero operand of the atomic constructor and the seven setup selections.
+[Counter accounting](HostTaskRoundBill.lean) then applies to every
+running scheduler suffix, including interruptions within a parent
+round. The log records the selected task and dispatched action at
+each step. Each atomic operation adds one to cell 2 modulo 2^64.
+At any cut of a successful mixed replay the count equals the number
+of launch denials plus the worker atomic operations, modulo 2^64.
+The theorem counts actual operations. It makes no assumption that
+every granted worker has already run or will eventually finish.
+
+The Windows Echo probes check six worker selections after three
+launch attempts and a separate mixed schedule with 15 cuts. They
+also test wraparound, a nonzero constructor and missing or mistyped
+cells. These results do not establish progress or fault freedom for
+all schedules, resource limits or host inputs.
 
 ## Package checks for boxes and vectors
 

@@ -1,5 +1,4 @@
-import DataCallPlaces
-import DataErasedLastIndex
+import DataErasedCurrencyBytes
 import ErasedPrinter
 
 open Makoto.S1 Schema Raw Full Goal Erased.Interleaved
@@ -63,20 +62,48 @@ private def altered (p : Schema.Program) (f : Func) (g : Obligation) : IO Unit :
       | failed "changed question lost"
     if Erased.Subrange.accepts claim then failed "unexpected upper bound"
 
+private def equations (p : Schema.Program) (f : Func) : IO Unit := do
+  for i in [:9] do
+    let some spec := p.specFns[i]? | failed "spec slot"
+    let bad := {spec with body := {spec.body with kind := .Int "0"}}
+    if Erased.Currency.definitions {p with specFns := p.specFns.set i bad} then
+      failed "changed specification"
+  for i in [:5] do
+    if Erased.Currency.signature p {f with ensures := f.ensures.eraseIdx i} then
+      failed "missing guarantee"
+  for bad in [{f with requires := []},{f with params := f.params.reverse},
+      {f with mayDiverge := true}] do
+    if Erased.Currency.signature p bad then failed "altered entry"
+
+private def invalid (gs : List Obligation) (i : Nat) : IO Unit := do
+  let missing := gs.filter fun g => !Erased.Currency.proves {g with hyps := []}
+  let expected := if i == 10 then 47 else if i == 15 then 10 else 25
+  unless missing.length == expected do failed "context dependence"
+  for g in gs do
+    if Erased.Currency.proves {g with claim := .prop false} then failed "false obligation"
+    let unknown := Term.all 1 .MathInt (.app 9 (.cons (.var (.bound 1)) .nil))
+    if Erased.dependsOn Erased.Currency.supported {g with hyps := unknown :: g.hyps} then
+      failed "unsupported function below quantifier"
+
 def main (args : List String) : IO Unit := do
   let [path] := args | failed "expected Core"
   let bs := (← IO.FS.readBinFile path).data.toList
-  let some p := Erased.read bs | failed "decode"
+  let some (p,f,_) := Erased.Currency.inspect bs 64 | failed "currency verifier"
+  equations p f
   let keep := fun i => [10,15,16].contains i
   let level := fun i => if i == 10 then 1 else 0
   let q := Table.retain p keep
   let some rows := Table.inspect (Calls.sureWith true) q level 64 | failed "format and callees"
+  unless Erased.Currency.checks rows do failed "incomplete proof"
   unless ((Erased.Subrange.remaining rows).map (fun r => r.2.length)).sum == 103 do
     failed "unexpected remaining obligations"
+  unless ((Erased.Formatter.remaining rows).map (fun r => r.2.length)).sum == 36 do
+    failed "unexpected unproved questions"
   for (i,count,laws) in [(10,46,9),(15,11,6),(16,27,5)] do
     let some f := p.fns[i]? | failed "body"
     let some (_,gs) := rows[i]? | failed "row"
     unless (Erased.goals p f 64).isSome do failed "erased"
+    invalid gs i
     let original := gs.filter (fun g => decide (g.cls ≠ .lemmaLaw))
     unless original.length == count && gs.length == count+laws do failed "row count"
     if i == 10 then
@@ -84,8 +111,21 @@ def main (args : List String) : IO Unit := do
       unless Erased.Subrange.accepts goal do failed "prefix bounds"
       altered p f goal
     if i != 15 then
+      let checked := original.filter Erased.Formatter.proved
+      let openSites := (original.filter fun g => !Erased.Formatter.proved g).map (·.site)
+      let expected := if i == 10 then [25] else [11,14,15,16]
+      unless openSites == expected.map some do failed "open formatter sites"
+      let missing := checked.filter fun g => !Erased.Formatter.proved {g with hyps := []}
+      unless missing.length == (if i == 10 then 39 else 19) do failed "missing contexts"
+      for g in checked do
+        if Erased.Formatter.proved {g with claim := .prop false} then failed "false claim"
       IO.println s!"function {i}"
       for row in erasedRows p f original do IO.println row
   for m in [1,5,99,100,700,1250,99999,100000,340282366920938463463374607431768211455] do
     for extra in [0,3] do run p m extra
-  IO.println "73 format and writer goals, 14 added laws, 1 subrange bound proved, 18 matched returns, 54 matched limits and 14 rejected edits"
+  IO.println ("73 format and writer goals, 14 added laws, 68 ordinary goals proved, " ++
+    "18 matched returns, 54 matched limits and 14 rejected edits, " ++
+    "68 false claims and 58 missing contexts rejected")
+  IO.println ("104 monetary obligations proved under 9 checked definitions, " ++
+    "104 false claims, 82 missing contexts, 104 unsupported calls, " ++
+    "9 changed definitions and 8 changed declarations rejected")

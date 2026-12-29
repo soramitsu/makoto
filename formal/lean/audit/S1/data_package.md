@@ -285,6 +285,31 @@ solving the previous families. [Interval.verifyAt](DataRankedIntervalFill.lean)
 requires the entire definition table covered. A [four-row table](DataRankedIntervalCases.lean)
 passed, including both helper layers and both arities. Eight changes failed.
 
+### Forward movement and positive predicates
+
+The [forward recurrence](DataRankedPadded.lean) increments an
+integer position. Negate that position to use the integer trajectory
+theorem. A closed initial expression and the outer U64 OR give a
+finite range at each step. [Its model](DataRankedPaddedModel.lean)
+covers arbitrary arguments.
+
+[Check each call](DataRankedPositive.lean) in a group of Boolean
+equations. Tests, let initializers and actual arguments must depend
+only on earlier rows. Recursive predicates may occur in conjunctions,
+disjunctions and branches. The [least fixed point](DataRankedLeast.lean)
+gives the least simultaneous truth assignment for fixed earlier
+answers. [Evaluating the original bodies](DataRankedBooleanModel.lean)
+with that assignment supplies the images as well as their truth values.
+
+[Composition](DataRankedBooleanFill.lean) first interprets earlier
+rows, then the predicates, then ranked callers. With a [closed
+prefix and unchanged layout](DataRankedBooleanPrefix.lean), every
+model of that prefix extends to a full model with the same prefix
+answers, and every full model restricts to the prefix. The
+[controls](DataRankedBooleanCases.lean) check a forward recurrence
+and two predicates with a base and later caller. Five changes to the
+recurrence and nine changes to predicate uses or scheduling failed.
+
 ## Results
 
 | Check | What the result establishes |

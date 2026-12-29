@@ -79,6 +79,21 @@ reject probe task-levels HostTaskCoverageWindowsProbe bad
 sed 's/47 stale/46 stale/' issued >bad
 reject probe task-levels HostTaskEchoIssuedProbe bad
 reject probe task-levels HostTaskEchoIssuedProbe windows
+printf '%s\n' 'Echo interleaved 6 moves of workers 2 and 3 through both returns. Refused parent, absent and done rows, spawn, join, missing host answer and missing counter.' >worker
+"$bin" probe task-levels HostTaskRoundWorkerProbe worker >result
+test "$(cat result)" = ok
+sed 's/6 moves/5 moves/' worker >bad
+reject probe task-levels HostTaskRoundWorkerProbe bad
+printf '%s\n' 'Echo replayed 5 parent rounds and 9 worker turns at all 15 cuts. Preserved 3 results and counter 5. Refused unissued and completed workers, wrong retry counts and trailing data.' >mixed
+"$bin" probe task-levels HostTaskRoundMixedProbe mixed >result
+test "$(cat result)" = ok
+sed 's/15 cuts/14 cuts/' mixed >bad
+reject probe task-levels HostTaskRoundMixedProbe bad
+printf '%s\n' 'Echo counted one denial and one worker increment. Both wrapped at 2^64 and refused 3 missing or mistyped cells. A nonzero constructor replayed but failed the zero check.' >ctrprobe
+"$bin" probe task-levels HostTaskRoundCounterProbe ctrprobe >result
+test "$(cat result)" = ok
+sed 's/3 missing/2 missing/' ctrprobe >bad
+reject probe task-levels HostTaskRoundCounterProbe bad
 printf '%s\n' 'Echo mixed coverage found both parent faults after 10 selections and refused 4 invalid traces or packets.' >excluded
 "$bin" probe task-levels HostTaskCoverageLimitProbe excluded >result
 test "$(cat result)" = ok

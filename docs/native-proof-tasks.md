@@ -35658,7 +35658,7 @@ bash formal/lean/audit/S1/ranked.sh --work "$work/ranked" --jobs 2
 ```
 
 The [replay](../formal/lean/audit/S1/data_package.md#ranked-specification-equations)
-checked 1,636 theorem declarations in fifty-six modules over 214 prerequisites.
+checked 2,027 theorem declarations in sixty-four modules over 214 prerequisites.
 The [model](../formal/lean/audit/S1/DataRankedMeaning.lean) gives all
 declared specification functions a unique meaning on every argument
 list. The [scanner](../formal/lean/audit/S1/DataRankedScan.lean)
@@ -35770,11 +35770,24 @@ eight changes failed. The [combined check](../formal/lean/audit/S1/DataRankedInt
 supplies a joint solution on **70/86 Norito equations** given the
 other 16 answers.
 
+The [forward model](../formal/lean/audit/S1/DataRankedPaddedModel.lean)
+covers `simdutf8::padded`. The [least simultaneous truth assignment](../formal/lean/audit/S1/DataRankedLeast.lean)
+for `simdutf8::scan` and `simdutf8::walk` supplies [both predicate
+equations](../formal/lean/audit/S1/DataRankedBooleanModel.lean).
+[Four dependent rows](../formal/lean/audit/S1/DataRankedBooleanFill.lean)
+are interpreted afterward. This yields **73/86 Norito equations**
+given the other 13 answers. The [prefix check](../formal/lean/audit/S1/DataRankedBooleanPrefix.lean)
+also passed. A full interpretation exists exactly when the first
+30 dependency equations of this Core have one, and every prefix
+interpretation extends unchanged. This statement uses the types and
+slice limit of the containing program. [Two small tables](../formal/lean/audit/S1/DataRankedBooleanCases.lean)
+passed and 14 changes failed.
+
 Fresh Core matched the archived bytes after the compiler replayed
 661 and 2,810 obligations respectively. The [reader](../formal/lean/audit/S1/DataRankedBytes.lean)
 agrees with `decodeAt` at every split depth and rejected both inputs
 with a trailing newline. The inventory leaves the other recursions,
-including `simdutf8::scan` and `simdutf8::walk`, open.
+including `sha2::load_words` and `sha512::zeroed`, open.
 
 The [package theorem](../formal/lean/audit/S1/DataRankedPackage.lean)
 derives correctness for every such interpretation when all generated
@@ -37694,8 +37707,8 @@ allows equal levels on calls and lock callbacks. Both check targets
 and effects. The [pricing rule](../formal/lean/audit/S1/HostTaskAllowance.lean)
 reserves enough for a new worker even if it starts at tick zero.
 
-The kernel replay checked 1,869 declarations and 345 named conclusions
-in 116 modules. Strict descent passed 251 edges in 14 Windows packages.
+The kernel replay checked 2,148 declarations and 417 named conclusions
+in 131 modules. Strict descent passed 251 edges in 14 Windows packages.
 It refused recursive `workspace` and two inserted cycles in Echo.
 The spawn check passed all 255 edges in all 15 packages and both
 same-task cycles. It rejected direct and indirect spawn cycles.
@@ -37799,6 +37812,17 @@ denials. The controls refused incorrect retry counts, short clocks,
 a missing counter, ten inconsistent clocks, ten stale worker IDs and
 altered bytes. Progress for arbitrary worker interleavings, saturated
 poll counts and all host tapes remains open.
+
+The same command checks [worker turns and counter updates](../formal/lean/audit/S1/real_goals.md#echo-worker-turns-and-the-shared-counter).
+Five parent rounds and nine worker selections preserved three results
+and a counter of five across all 15 cuts. Replaying a completed worker,
+selecting an unissued ID, changing the retry count or adding a byte
+failed. The initializer check rejected a working constructor changed
+from zero to one. Both a denied launch and a worker update wrapped at
+2^64. [The counter proof](../formal/lean/audit/S1/HostTaskRoundBill.lean)
+covers every running suffix after checked initialization. Worker
+inventory across interruptions inside a parent round and scheduling
+progress under arbitrary inputs remain open.
 
 #### Erased assertions and lemma calls
 
@@ -38242,7 +38266,40 @@ laws. It matched 18 returns through the largest unsigned 128-bit
 input, checked the formatted bytes and untouched suffix, matched
 54 resource limits and rejected 14 changes to the program or proof.
 
-The audit checked 2,657 theorem declarations. The production printer and
+[The arithmetic proof](../formal/lean/audit/S1/DataErasedMoneyProof.lean)
+discharges 68 of the 73 ordinary formatter and writer questions under
+any specification interpretation. This includes the bound at site 23.
+[The agreement proof](../formal/lean/audit/S1/DataErasedMoneyAgreement.lean)
+opens the universal range at an arbitrary integer. It proves that the
+three writes preserve the integer prefix and the untouched suffix.
+The probe rejected all 68 false claims and 58 missing contexts. Ten
+constant checks need no hypotheses. The three-function table retains
+36 questions, including the 17 for `digit_count`, 14 added laws and
+the five ordinary questions at formatter site 25 and writer sites 11,
+14, 15 and 16.
+
+[The closed formatter proof](../formal/lean/audit/S1/DataErasedCurrencyBytes.lean)
+answers all 104 questions for `format`, `write_digits` and
+`digit_count`, including 20 instantiated laws. It uses one
+[interpretation of nine specification functions](../formal/lean/audit/S1/DataErasedCurrency.lean).
+[The equation proof](../formal/lean/audit/S1/DataErasedCurrencyEquations.lean)
+checks each decoded definition. [The transfer proof](../formal/lean/audit/S1/DataErasedMeaning.lean)
+reuses a question under a larger interpretation only when every
+function mentioned in the claim and hypotheses retains its meaning.
+
+For any positive unsigned 128-bit amount `m`, a byte slice shorter
+than `2^64` needs room for `width(m / 100) + 3` bytes. With sufficient
+steps, depth and evaluation fuel, the original entry returns that
+count, between 4 and 40. The proof recovers the actual bytes, proves
+the prefix canonical with decoded amount `m`, and preserves the buffer
+length and suffix. It also establishes the original five guarantees
+and runtime ownership and trace conditions. The probe rejected 104
+false claims, 82 missing contexts, 104 unsupported calls inside
+quantifiers, nine changed definitions and eight declaration edits.
+This result covers the three selected bodies. The remaining amount
+functions, including the parser, need separate proofs.
+
+The audit checked 3,157 theorem declarations. The production printer and
 the Lean generator agreed on 617 ordered body questions, including
 297 for prost, 40 for Echo, 84 for the three amount functions
 and 196 across the 21 fixtures. The probes checked seven further

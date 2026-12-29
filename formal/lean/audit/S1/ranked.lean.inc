@@ -8,6 +8,7 @@ import DataRankedFiniteCases
 import DataRankedAbsorbCases
 import DataRankedBindingCases
 import DataRankedIntervalCases
+import DataRankedBooleanCases
 import DataRankedPrefixPackage
 
 open Lean
@@ -32,7 +33,10 @@ run_cmd do
     `DataRankedBinding, `DataRankedBindingCases,
     `DataRankedTrajectory, `DataRankedHelper, `DataRankedInterval, `DataRankedIntervalEquation,
     `DataRankedIntervalModel, `DataRankedIntervalAgreement, `DataRankedSupply,
-    `DataRankedIntervalFill, `DataRankedIntervalCases]
+    `DataRankedIntervalFill, `DataRankedIntervalCases,
+    `DataRankedPadded, `DataRankedPaddedModel, `DataRankedPositive, `DataRankedLeast,
+    `DataRankedBooleanModel, `DataRankedBooleanFill, `DataRankedBooleanPrefix,
+    `DataRankedBooleanCases]
   for m in modules do
     let some i := env.getModuleIdx? m | throwError "missing module {m}"
     let some data := env.header.moduleData[i]? | throwError "missing declarations for {m}"
@@ -85,7 +89,15 @@ run_cmd do
              `Interval.bounded, `Interval.equation, `Interval.supplied, `Interval.agree,
              `Supply.merge, `Supply.modeled, `Supply.correct,
              `Interval.existsMeaning, `Interval.modeled, `Interval.correct,
-             `Controls.Endpoints.complete, `Controls.Endpoints.equations, `Controls.Endpoints.refused] do
+             `Controls.Endpoints.complete, `Controls.Endpoints.equations, `Controls.Endpoints.refused,
+             `Padded.equation, `Padded.supplied, `Padded.existsMeaning, `Padded.modeled,
+             `Positive.mono, `Positive.equal, `Positive.fixed, `Positive.monotone,
+             `Positive.equation, `Positive.keeps, `Positive.solved, `Positive.leastTruth,
+             `Positive.solve, `Positive.modeled, `Positive.correct,
+             `Positive.restrict, `Positive.extend, `Positive.possible,
+             `Controls.Booleans.recognized, `Controls.Booleans.forwardSolved,
+             `Controls.Booleans.altered, `Controls.Booleans.complete, `Controls.Booleans.equations,
+             `Controls.Booleans.extendsBase, `Controls.Booleans.refused] do
     unless checked.contains (`Makoto.S1.Raw.Full.Goal.Ranked ++ k) do
       throwError "missing ranked specification theorem {k}"
   logInfo m!"Audited {checked.size} theorem declarations in {modules.size} ranked specification modules."

@@ -1,5 +1,5 @@
 import DataRankedBytes
-import DataRankedIntervalFill
+import DataRankedBooleanPrefix
 
 /-! Find candidate ranks for individual definitions in canonical Core.
     Recheck the complete assignment after scheduling. The theorem
@@ -35,6 +35,17 @@ private def independent (p : Program) (u : Plan) (start : Array Nat) : Array Nat
         chosen := chosen.push i
   return chosen
 
+private def callers (p : Program) (group : Nat → Bool) : Array Nat := Id.run do
+  let mut moved := #[]
+  for _ in [:p.specFns.length] do
+    let start := moved.size
+    for (f,i) in p.specFns.zipIdx do
+      if !group i && !moved.contains i &&
+          !says (fun j => !group j && !moved.contains j) f.body then
+        moved := moved.push i
+    if moved.size == start then break
+  return moved
+
 def main (paths : List String) : IO Unit := do
   if paths.isEmpty then throw (IO.userError "expected canonical Core files")
   for path in paths do
@@ -65,6 +76,20 @@ def main (paths : List String) : IO Unit := do
     let rest := fun i => unsolved i && !Interval.known p i
     unless Interval.check p rest u do
       throw (IO.userError s!"invalid interval interpretation in {path}")
+    let left := fun i => rest i && !Padded.known p i
+    unless Padded.check p left u do
+      throw (IO.userError s!"invalid forward recurrence in {path}")
+    let group := fun i => left i && (p.specFns[i]?).any fun f => decide (f.ret = .Bool)
+    let later := callers p group
+    let openRows := fun i => left i && !group i
+    unless Positive.plan p openRows group later.contains u do
+      throw (IO.userError s!"invalid Boolean interpretation in {path}")
+    if p.package == "norito" then
+      unless Positive.cut p 30 group later.contains u do
+        throw (IO.userError s!"invalid dependency prefix in {path}")
+      IO.println "Every model of the first 30 declarations extends to this table."
+    let mut linear := #[]
+    let mut positive := #[]
     let mut intervals := #[]
     let mut absorbed := #[]
     let mut extra := #[]
@@ -75,15 +100,20 @@ def main (paths : List String) : IO Unit := do
       if FiniteChain.known p i then extra := extra.push name
       else if Absorb.known p i then absorbed := absorbed.push name
       else if Interval.active p i then intervals := intervals.push name
-      else if pending i then unresolved := unresolved.push name
+      else if Padded.known p i then linear := linear.push name
+      else if group i then positive := positive.push name
+      else if openRows i then unresolved := unresolved.push name
       else if f.recursive then recursive := recursive.push name
+    let determined := p.specFns.zipIdx.countP fun (_,i) => !pending i
     let ranked := p.specFns.zipIdx.countP fun (_,i) => !remaining i
     IO.println s!"{p.package} ranked {ranked}/{p.specFns.length} with {free.size} independent."
-    IO.println s!"{p.package} {p.specFns.length - unresolved.size - extra.size - absorbed.size - intervals.size}/{p.specFns.length} equations solved relative to {unresolved.size + extra.size + absorbed.size + intervals.size} remaining."
+    IO.println s!"{p.package} {determined}/{p.specFns.length} equations solved relative to {p.specFns.length - determined} remaining."
     IO.println s!"Independent of the remaining equations {closed.size}/{p.specFns.length}."
     IO.println s!"Solved recursions {recursive}"
     IO.println s!"Finite recurrences with chosen solutions {extra}"
     IO.println s!"Product and conjunction recurrences with chosen solutions {absorbed}"
     IO.println s!"Interval recurrences with chosen solutions {intervals}"
+    IO.println s!"Forward recurrences with chosen solutions {linear}"
+    IO.println s!"Positive Boolean recurrences {positive}, {later.size} dependent rows."
     IO.println s!"After those choices {p.specFns.length - unresolved.size}/{p.specFns.length} solved, {unresolved.size} remaining."
     IO.println s!"Remaining {unresolved}"

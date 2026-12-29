@@ -21,7 +21,7 @@ PROOFS = (
     "DataErasedDemand",
     "DataErasedTransfer",
     "DataErasedReserved",
-    "DataErasedLastIndex",
+    "DataErasedCurrencyBytes",
 )
 PARENTS = ("DataBytes", "DataGoalReturn", "DataCallPlaces", "DataGoalMeaning")
 TARGETS = (
@@ -258,6 +258,86 @@ TARGETS = (
     "Subrange.fitsAfterWrite",
     "Subrange.valid",
     "Subrange.complete",
+    "sameTerm",
+    "transport",
+    "Currency.countInt",
+    "Currency.widthOnly",
+    "Currency.digitCount",
+    "Currency.Written.digit",
+    "Currency.Written.append",
+    "Currency.Written.step",
+    "Currency.Written.value",
+    "Currency.checked",
+    "Currency.intact",
+    "Currency.unchanged",
+    "Currency.returned",
+    "Currency.fromBytes",
+    "Currency.numeral",
+    "Currency.ready",
+    "Currency.emitted",
+    "Currency.isDigit",
+    "Currency.areDigits",
+    "Currency.decimal",
+    "Currency.runAt",
+    "Currency.length",
+    "Currency.wellFormed",
+    "Currency.accepts",
+    "Currency.result",
+    "Currency.amountOf",
+    "Currency.width",
+    "Currency.digitsEq",
+    "Currency.decEq",
+    "Currency.guardEq",
+    "Currency.runEq",
+    "Currency.formedEq",
+    "Currency.amountEq",
+    "Currency.acceptedEq",
+    "Currency.canonicalEq",
+    "Currency.widthEq",
+    "Currency.equations",
+    "Currency.fraction",
+    "Currency.finish",
+    "Currency.formatted",
+    "Currency.finalLaw",
+    "Currency.sound",
+    "Currency.shown",
+    "Currency.equation",
+    "Currency.parameters",
+    "Currency.matched",
+    "Currency.suffix",
+    "Currency.decodeAgrees",
+    "Currency.digitsAgree",
+    "Currency.verified",
+    "Currency.projected",
+    "Currency.restores",
+    "Currency.member",
+    "Currency.prefixCount",
+    "Currency.followed",
+    "Currency.Whole.run",
+    "Currency.retained",
+    "Currency.hasDigits",
+    "Currency.valueOf",
+    "Currency.produced",
+    "Formatter.valid",
+    "Formatter.fixedSlot",
+    "Formatter.Fixed.length",
+    "Formatter.Fixed.add",
+    "Formatter.agreements",
+    "Formatter.preservation",
+    "Formatter.lengthPrefix",
+    "Formatter.bounded",
+    "Formatter.leadingByte",
+    "Formatter.sound",
+    "Formatter.complete",
+    "Formatter.result",
+    "Formatter.sized",
+    "Formatter.keeps",
+    "Formatter.beforeEnd",
+    "Formatter.cells",
+    "Formatter.updated",
+    "Formatter.actual",
+    "Formatter.pointer",
+    "Formatter.verified",
     "Snapshot.asSlice",
     "Snapshot.copied",
     "Snapshot.learn",
@@ -1017,10 +1097,16 @@ def check(args):
     )
     parts = execute(tree, "DataErasedSubrangeProbe.lean", amount)
     prefix = (
-        "73 format and writer goals, 14 added laws, 1 subrange bound proved, "
-        "18 matched returns, 54 matched limits and 14 rejected edits"
+        "73 format and writer goals, 14 added laws, 68 ordinary goals proved, "
+        "18 matched returns, 54 matched limits and 14 rejected edits, "
+        "68 false claims and 58 missing contexts rejected"
     )
-    require(parts and parts[-1] == prefix, "subrange verification changed")
+    money = (
+        "104 monetary obligations proved under 9 checked definitions, "
+        "104 false claims, 82 missing contexts, 104 unsupported calls, "
+        "9 changed definitions and 8 changed declarations rejected"
+    )
+    require(parts[-2:] == [prefix, money], "amount verification changed")
     forall = execute(
         tree,
         "DataErasedForallProbe.lean",
@@ -1145,7 +1231,7 @@ def check(args):
         + transfer[:-1]
         + writers[:-1]
         + callees[:-1]
-        + parts[:-1]
+        + parts[:-2]
         == expected
         and len(expected) == 670,
         "ordered Ukehi obligations changed",
@@ -1162,6 +1248,7 @@ def check(args):
     print(signed)
     print(digits)
     print(prefix)
+    print(money)
     print(assertions)
     print(restored)
     print(safety)
