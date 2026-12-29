@@ -1,4 +1,4 @@
-import HostMixedReceiptAgreement
+import HostMixedReceiptGrounded
 import Lean.Data.Json
 
 open Makoto.S1
@@ -191,13 +191,59 @@ private def checkSplice : IO Unit := do
       !(test [sized ok (x 2) 10,block,keep ok] 11 11 .MathInt) do
     throw (IO.userError "changed suffix read, length, guard or branch")
 
-private def checkMutation (c : Cert) (g : Ukehi.Claim)
+open Makoto.S1.Raw.Full.Goal Receipts.Order in
+private def checkOrder : IO Unit := do
+  let vars : List Var := [⟨0,.Slice .MathInt,.result⟩,⟨1,.Seq .MathInt,.result⟩]
+  let x := Term.var (.free 0 (.Slice .MathInt))
+  let y := Term.var (.free 1 (.Seq .MathInt))
+  let sign := fun i => Term.bin .le (.int 0) (.var (.free i .MathInt))
+  let question := fun a b => rank ⟨none,.assertion,vars,[.bin .eq b a],.bin .le (.int 0) (.len a)⟩
+  let rem := Term.bin .eq (.len y) (.bin .mod (.int 1) (.int 3))
+  let fill := Term.bin .eq x (.fill 8 (.int 0))
+  let some goal := ranked ⟨none,.assertion,vars,[rem,fill],.bin .lt (.len y) (.len x)⟩ |
+    throw (IO.userError "missing projected length question")
+  unless question y x = [sign 1,sign 3] ∧ question x y = [sign 3,sign 1] ∧
+      goal.hyps = [sign 1,sign 3] ∧
+      goal.claim = .bin .lt (.var (.free 3 .MathInt)) (.var (.free 1 .MathInt)) do
+    throw (IO.userError "changed declaration order, projection or unsupported premise")
+  let row := fun (k a b : Int) (i : Nat) => if i == 0 then k else if i == 1 then a else b
+  let a := row 0 1 0
+  let b := row 0 (-1) 1
+  let c := row (-1) 0 (-1)
+  let ms : Prefix.Marks := [(a,true),(b,true),(c,true)]
+  unless opposite 2 [(a,true),(a,false)] && !(opposite 2 [(a,true),(a,true)]) &&
+      !(opposite 2 ms) && conflicts 2 ms && !(conflicts 2 [(a,true),(b,true),(c,false)]) &&
+      !(conflicts 2 [(a,true),(row 0 (-2) 1,true),(c,true)]) &&
+      !(conflicts 2 [(a,true),(b,true),(row 0 0 (-1),true)]) &&
+      !(hints 2 [[1,1]]).difference 1 ms && (hints 2 [[1,1,1]]).difference 1 ms do
+    throw (IO.userError "changed prefix sign, coefficient, bound or witness width")
+
+open Makoto.S1.Raw.Full.Goal Receipts.Grounded in
+private def checkModel (p : Schema.Program) : IO Unit := do
+  if Search.recognized p then
+    let test := fun (q : Schema.Program) i (xs : List Int) =>
+      statement q (.example (.app i (.cons (Search.literal xs) .nil)))
+    let missing := {p with specFns := []}
+    let changed := {p with specFns := p.specFns.map fun f => {f with params := []}}
+    unless test p 0 [3,3,7,11] && test p 0 [] && !(test p 0 [3,7,4,11]) &&
+        !(test p 1 [3,3,7,11]) && !(test missing 0 [3,3,7,11]) &&
+        !(test changed 0 [3,3,7,11]) && !(issued p (.prop false)) do
+      throw (IO.userError "changed order, application identity or specification definition")
+
+private def modeled : Receipts.Modeled := Receipts.Grounded.joined
+
+private def checkMutation (p : Schema.Program) (c : Cert) (g : Ukehi.Claim)
     (raw : Bytes) : IO Unit := do
   let changed := { c with weights := c.weights.map (·.map (fun _ => 0)) }
   let some altered := EvidenceWire.canonical changed | throw (IO.userError "changed wire")
   let some unhandled := EvidenceWire.canonical {c with translation := .expanded} |
     throw (IO.userError "changed selector")
-  if Receipts.Agreement.extra unhandled g || Receipts.Agreement.extra altered g ||
+  if modeled.check p unhandled g || modeled.check p altered g ||
+      modeled.check p raw (.example (.prop false)) ||
+      Receipts.Order.direct unhandled (Receipts.dutyOf g) ||
+      Receipts.Order.direct altered (Receipts.dutyOf g) ||
+      Receipts.Order.direct raw (Receipts.dutyOf (.example (.prop false))) ||
+      Receipts.Agreement.extra unhandled g || Receipts.Agreement.extra altered g ||
       Receipts.Agreement.extra raw (.example (.prop false)) ||
       Receipts.Limits.extra unhandled g || Receipts.Limits.extra altered g ||
       Receipts.Limits.extra raw (.example (.prop false)) ||
@@ -226,13 +272,15 @@ def main (paths : List String) : IO Unit := do
   checkLimits
   checkAgreement
   checkSplice
+  checkOrder
   let mut total := 0
   let mut passed := 0
   let mut checked := 0
   for pack in packs do
     let obs := (← IO.FS.readBinFile (inputs ++ "/" ++ pack ++ ".ukehi")).data.toList
     let core := (← IO.FS.readBinFile (inputs ++ "/" ++ pack ++ ".json")).data.toList
-    let some (d,_,_,ls) := Receipts.audit core obs | throw (IO.userError pack)
+    let some (d,p,_,ls) := Receipts.audit core obs | throw (IO.userError pack)
+    checkModel p
     let dir := System.FilePath.mk receipts / pack
     let (profile,base) ← readOfuda dir
     let mut rows := []
@@ -251,10 +299,10 @@ def main (paths : List String) : IO Unit := do
       if possible then considered := considered + 1
       let some raw := rows[i]? | throw (IO.userError "missing evidence")
       let some (k,g) := ls[i]? | throw (IO.userError "missing statement")
-      if Receipts.Agreement.run raw g then
+      if modeled.run p raw g then
         unless possible do throw (IO.userError s!"unexpected selector {c.id}")
         unless k.id == c.id do throw (IO.userError "mismatched goal")
-        checkMutation c g raw
+        checkMutation p c g raw
         ids := c.id :: ids
         IO.println s!"accepted {pack} {i} {c.id}"
         (← IO.getStdout).flush

@@ -4670,10 +4670,10 @@ supplied the matching ARM64 reviewed and provider archives. Their
 847 receipts agree with x64 apart from the release base. The older
 113-question TLS fixture still fails the 119-question input check.
 The local Lean replays on native Windows artifacts proved the same
-373, 436, 443, 559, 567, 589, 594 and 607 claims on both platforms.
+373, 436, 443, 559, 567, 589, 594, 607, 644 and 716 claims on both platforms.
 No earlier success reopened. The final reports match byte for byte.
-Of 774 candidates the proof covers 421 direct, all 72 bounds,
-all 48 congruence and 66 contextual receipts. The other 240 questions
+Of 774 candidates the proof covers all 458 direct, all 72 bounds,
+all 48 congruence and 138 contextual receipts. The other 131 questions
 include 73 outside those four selectors.
 
 [Premise facts](HostMixedReceiptFacts.lean) added eight Echo bounds.
@@ -4688,9 +4688,23 @@ arithmetic projections [preserves the result](HostMixedReceiptCombined.lean).
 [The congruence check](HostMixedReceiptAgreement.lean) added
 the last twelve congruence claims and one contextual claim.
 It checks known guards, both cases of a disjunction, equal
-arguments and reads outside a checked prefix update. There
-are still 37 direct and 130 contextual questions in addition
-to those outside this group. Full Rust correspondence is open.
+arguments and reads outside a checked prefix update.
+
+[Length order](HostMixedReceiptOrder.lean) follows the first
+occurrence in the claim and then the premises. The [branch
+schedule](HostMixedReceiptSchedule.lean) uses weight lengths to
+propose cuts. The original weights must pass on all regenerated
+branches. This closed the last 37 direct receipts.
+
+[Definition-dependent proofs](HostMixedReceiptModeled.lean)
+apply to every meaning satisfying the decoded equations.
+[The additional contextual check](HostMixedReceiptGrounded.lean)
+establishes the original statement with a body rule, a checked
+declaration or an example proof. It then replays the original
+singleton certificate. It adds 72 claims, including 12 in Echo.
+A separate premise in `inhabited` requires existence of a model.
+There remain 58 contextual receipts with longer weight vectors.
+Full Rust correspondence is open.
 
 ### Echo configuration and the first fork
 
@@ -4870,6 +4884,34 @@ thresholds 114, 221 and 328, retirement at 348, and automated
 recovery from clocks 64, 105 and 106. They rejected three
 malformed mutex requests and preserved the three unrelated
 failures above.
+
+### Cooperative clock limits and finite depth
+
+[The joint clock search](HostWorkerCoopQualify.lean) checks a
+proposed pair of worker and listener ceilings by replaying all
+choices from the original input. It preserves the call depths.
+It keeps the existing clocks when the suffix already closes.
+[The release theorem](HostWorkerCoopRelease.lean) transfers an
+accepted search at the empty prefix to the decoded execution.
+[The depth criterion](HostWorkerJointCriterion.lean) proves the
+converse for fixed clocks. Some finite depth suffices exactly
+when every reachable state is ready and no infinite path exists.
+This is a characterization. The bounded search can leave an
+instance undecided.
+
+Run the larger form of the task-levels probe from the checked
+tree with the stack settings above.
+
+```sh
+LEAN_PATH=/tmp/s1-task-levels lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
+  "$audit/HostWorkerCoopProbe.lean" --whole /tmp/s1-task/inputs/echo.json
+```
+
+Both spawn outcomes for the one-byte input closed within 24
+levels. The worker moved from 106 to 107 ticks and the listener
+from 128 to 150. A closed prefix retained both clocks and the
+probe refused three invalid requests. Arbitrary input and tape
+coverage remains open.
 
 ## Package checks for boxes and vectors
 

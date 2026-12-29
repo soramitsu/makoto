@@ -204,6 +204,11 @@ printf '%s\n' 'Echo recovered a deadline at 64, a short return at 105 and a lock
 test "$(cat result)" = ok
 sed 's/at 105/at 104/' reserve >bad
 reject probe task-levels HostWorkerReserveProbe bad
+printf '%s\n' 'Echo raised the worker clock from 106 to 107 and the listener clock from 128 to 150, retained both on a closed prefix and refused three invalid requests.' >coop
+"$bin" probe task-levels HostWorkerCoopProbe coop >result
+test "$(cat result)" = ok
+sed 's/from 106/from 105/' coop >bad
+reject probe task-levels HostWorkerCoopProbe bad
 printf '%s\n' 'Echo rejected 5 allocation layout changes. Cut 5 reference and 4 delegated prefixes at the first spawn, preserving 6 full runs on failed checks.' >query47
 "$bin" probe task-levels HostMixedQueriesProbe query47 >result
 test "$(cat result)" = ok
