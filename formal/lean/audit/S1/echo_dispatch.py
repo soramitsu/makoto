@@ -15,7 +15,7 @@ ROOTS = [
     "HostCellLifetimeProbe",
     "HostCellRetireExit",
     "HostCellChoicesProgram",
-    "HostCellWorkerStart",
+    "HostCellWorkerProgram",
 ]
 PENDING = [
     "HostCellOrdinary",
@@ -40,6 +40,10 @@ PENDING = [
     "HostCellFuel",
     "HostCellDispatch",
     "HostCellWorkerStart",
+    "HostCellWorkerReceive",
+    "HostCellWorkerClose",
+    "HostCellWorkerAction",
+    "HostCellWorkerProgram",
     "HostCellTurns",
     "HostCellChoices",
     "HostCellChoicesRows",
@@ -65,7 +69,8 @@ TARGETS = {
     "visited resumed Arrived.delegate Arrived.branches Arrived.prepared Arrived.caller Arrived.ordinary "
     "Arrived.scheduler parentClearAt vacantAfterArgs workerClear Arrived.memory Arrived.locate scheduled "
     "Scheduled.memory Scheduled.childCursor dispatchChild Scheduled.runChild",
-    ACCEPT + ".WorkerTurn": "runs entry startup",
+    ACCEPT + ".WorkerTurn": "runs entry startup positive nonpositive cursor runClose issued action "
+    "resident readback scheduled",
     ACCEPT + ".Choices": "noAtomic preserve prefixRun regression forward Row.step firstSteps exhaustive "
     "reachable progress everyStep otherFault continuing serviceIn selectedIn increment "
     "Forced.agrees mutexForced counterForced deniedSetup grantedSetup prelude program",

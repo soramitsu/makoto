@@ -2900,8 +2900,12 @@ action by task 2 with the original registry intact. [The choice
 probe](HostCellChoicesProbe.lean) rejected 70 absent selections and
 checked both worker orders and counter wraparound.
 [Worker startup](HostCellWorkerStart.lean) checks the saved caller
-and reaches the first loop body in function 7. Completion of the
-service and reclamation on the successful path remain open.
+and reaches the first loop body in function 7. [The service step](HostCellWorkerProgram.lean)
+uses the worker's first reply. Given the checked handoff and close
+conditions, a positive status resumes the worker with the socket open.
+A nonpositive status closes the socket and increments the registered
+counter in that same turn. Completion of the service and reclamation
+on the successful path remain open.
 
 ## Package checks for boxes and vectors
 
