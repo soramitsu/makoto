@@ -114,6 +114,16 @@ printf '%s\n' 'Echo at depth 13 checked 84 entry runs, 20 listener exits, 6 hand
 test "$(cat result)" = ok
 sed 's/58 limits/57 limits/' fuel >bad
 reject probe task-levels HostMixedFuelCertificateProbe bad
+printf '%s\n' 'Echo replayed 12 reference transcripts over 120 budget and oracle combinations. Checked 24 exits, 24 handoffs, 72 limits, 12 short captures and a changed entry.' >replay
+"$bin" probe task-levels HostMixedReplayCoverProbe replay >result
+test "$(cat result)" = ok
+sed 's/72 limits/71 limits/' replay >bad
+reject probe task-levels HostMixedReplayCoverProbe bad
+printf '%s\n' 'Echo checked worker ticks 94, 99 and 106, two schedules with live siblings and six refusals including a 105-step worker with a 100000-step listener.' >duration
+"$bin" probe task-levels HostWorkerProbe duration >result
+test "$(cat result)" = ok
+sed 's/105-step worker/106-step worker/' duration >bad
+reject probe task-levels HostWorkerProbe bad
 printf '%s\n' 'Echo rejected 5 allocation layout changes. Cut 5 reference and 4 delegated prefixes at the first spawn, preserving 6 full runs on failed checks.' >query47
 "$bin" probe task-levels HostMixedQueriesProbe query47 >result
 test "$(cat result)" = ok

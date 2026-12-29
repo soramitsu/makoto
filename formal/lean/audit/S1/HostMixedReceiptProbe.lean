@@ -1,0 +1,82 @@
+import HostMixedReceiptSource
+import Lean.Data.Json
+
+open Makoto.S1
+open Makoto.S1.HostLive.StaticFlow.CellStep.Constructor.Entry.Dispatch.Rules.Levels.Coverage.Transcript.ServiceRows.Discharged.Binding.QuestionText
+open NativeProof EvidenceReplay
+
+/-! Exercise the independent path on matching published Windows Ofuda.
+    The caller supplies one directory per package in the same build, each
+    containing ofuda and ordinally named certificates. The matching build
+    must still verify the archive and its signed release separately. -/
+
+open Makoto.S1.HostLive.StaticFlow.CellStep.Constructor.Entry.Dispatch.Rules.Levels.Coverage.Transcript.ServiceRows
+
+private def checkSelection : IO Unit := do
+  let xs : List Raw.Full.Goal.Var := [⟨0,.Slice .MathInt,.result⟩,⟨1,.Slice .MathInt,.result⟩]
+  let eq : Raw.Full.Goal.Term := .bin .eq (.var (.free 0 (.Slice .MathInt)))
+      (.var (.free 1 (.Slice .MathInt)))
+  let some h := Receipts.Lengths.choosePremise xs eq | throw (IO.userError "length consequence")
+  unless (Receipts.Lengths.usable xs eq).isNone &&
+      (Receipts.Lengths.choosePremise xs (.not eq)).isNone &&
+      (Receipts.Lengths.choosePremise xs (.bin .imp (.prop true) eq)).isNone &&
+      (Receipts.Lengths.choosePremise xs (.bin .or (.prop false) eq)).isNone &&
+      (Raw.Full.Goal.Cert.formula (xs.zipIdx.map Receipts.Lengths.shift) id 32 h).isSome do
+    throw (IO.userError "changed polarity or unsupported length claim")
+
+private def checkMutation (c : Cert) (g : Ukehi.Claim)
+    (raw : Bytes) : IO Unit := do
+  let changed := { c with weights := c.weights.map (·.map (fun _ => 0)) }
+  let some altered := EvidenceWire.canonical changed | throw (IO.userError "changed wire")
+  if altered == raw || (EvidenceRead.read altered).isNone || (EvidenceRead.read (raw ++ [10])).isSome ||
+      Receipts.assess altered g || Receipts.assess raw (.example (.prop false)) then
+    throw (IO.userError s!"accepted control for {c.id}")
+
+private def readOfuda (dir : System.FilePath) : IO (String × Bytes) := do
+  let file ← IO.ofExcept (Lean.Json.parse (← IO.FS.readFile (dir / "ofuda")))
+  let some base := EvidenceRead.digest (← IO.ofExcept (file.getObjVal? "base")) |
+    throw (IO.userError "invalid base")
+  let profile ← IO.ofExcept (do (← (← file.getObjVal? "toolchain").getObjVal? "saniwa_profile").getStr?)
+  return (profile,base)
+
+def main (paths : List String) : IO Unit := do
+  let inputs::receipts::packs := paths | throw (IO.userError "inputs receipts packages")
+  checkSelection
+  let mut total := 0
+  let mut passed := 0
+  let mut checked := 0
+  for pack in packs do
+    let obs := (← IO.FS.readBinFile (inputs ++ "/" ++ pack ++ ".ukehi")).data.toList
+    let core := (← IO.FS.readBinFile (inputs ++ "/" ++ pack ++ ".json")).data.toList
+    let some (d,_,_,ls) := Receipts.audit core obs | throw (IO.userError pack)
+    let dir := System.FilePath.mk receipts / pack
+    let (profile,base) ← readOfuda dir
+    let mut rows := []
+    for i in [:d.goals.length] do
+      rows := (← IO.FS.readBinFile (dir / s!"{i}.cert")).data.toList :: rows
+    rows := rows.reverse
+    let some cs := Receipts.receive d profile base rows | throw (IO.userError (pack ++ " mismatch"))
+    if cs.length != d.goals.length || (Receipts.receive d profile base rows.reverse).isSome ||
+        (Receipts.receive d profile base rows.tail).isSome ||
+        (Receipts.receive d profile [] rows).isSome ||
+        (Receipts.receive d "" base rows).isSome then throw (IO.userError (pack ++ " controls"))
+    let mut ids := []
+    let mut considered := 0
+    for (c,i) in cs.zipIdx do
+      let possible := decide (c.translation = .direct ∨ c.translation = .bounds)
+      if possible then considered := considered + 1
+      if Receipts.answer rows ls i then
+        unless possible do throw (IO.userError s!"unexpected selector {c.id}")
+        let some raw := rows[i]? | throw (IO.userError "missing evidence")
+        let some (k,g) := ls[i]? | throw (IO.userError "missing statement")
+        unless k.id == c.id do throw (IO.userError "mismatched goal")
+        checkMutation c g raw
+        ids := c.id :: ids
+        IO.println s!"accepted {pack} {i} {c.id}"
+        (← IO.getStdout).flush
+    total := total + cs.length
+    passed := passed + ids.length
+    checked := checked + considered
+    IO.println s!"total {pack} {ids.length} of {considered} among {cs.length}"
+    (← IO.getStdout).flush
+  IO.println s!"Replayed {passed} of {checked} direct or bounds receipts among {total} canonical receipts. Rejected zero weights and false conclusions for each success."

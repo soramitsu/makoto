@@ -336,8 +336,12 @@ struct Addressed {
     raw: Vec<u8>,
 }
 
-fn unpack(name: &[u8], archive: &[u8], dest: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
-    if !service(&name) { return None; }
+struct Bundle {
+    packet: Vec<u8>,
+    bodies: Vec<Addressed>,
+}
+
+fn collect(name: &[u8], archive: &[u8]) -> Option<Bundle> uses alloc {
     let dir = directory(&archive)?;
     let member_name = concat(&name,b".ofuda")?;
     let raw = extract(&archive,&dir,&member_name,67108864)?;
@@ -362,13 +366,98 @@ fn unpack(name: &[u8], archive: &[u8], dest: &[u8]) -> Option<Vec<u8>> uses allo
         if !room { return None; }
         vec_push(&mut data,Addressed { key:key, raw:bytes });
     }
+    Some(Bundle { packet:raw, bodies:data })
+}
+
+fn unpack(name: &[u8], archive: &[u8], dest: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    if !service(&name) { return None; }
+    let bundle = collect(&name,&archive)?;
     let listed = match names(&dest,0) { Ok(v) => v, Err(_) => { return None; }, };
     if listed.len() != 0 { return None; }
-    for i in 0usize..data.len() {
-        if i >= data.len() { return None; }
-        file(&dest,&data[i].key,&data[i].raw,false)?;
+    for i in 0usize..bundle.bodies.len() {
+        if i >= bundle.bodies.len() { return None; }
+        file(&dest,&bundle.bodies[i].key,&bundle.bodies[i].raw,false)?;
     }
-    Some(raw)
+    copy(&bundle.packet)
+}
+
+fn same_field(doc: &[u8], pos: usize, key: &[u8], want: &[u8]) -> Option<()> uses alloc {
+    let value = text(&doc,pos,&key)?;
+    if equal(&value,&want) { Some(()) } else { None }
+}
+
+// Include service, declaration and example receipts in the same order as
+// their observed Ukehi questions. No slot numbering from the function-only
+// table is used here. Compare all source identities before writing a file.
+fn ordered(name: &[u8], raw: &[u8], observer: &[u8], bundle: &Bundle, dest: &[u8], check: bool)
+    -> Option<Vec<u8>> uses alloc,fs
+{
+    let packet = document(&bundle.packet)?;
+    let seen = document(&observer)?;
+    let tools = field(&packet,0,b"toolchain")?;
+    let release = text(&packet,0,b"core")?;
+    let core = v1(b"core",&raw)?;
+    if !equal(&release,&core) { return None; }
+    same_field(&seen,0,b"name",&name)?;
+    same_field(&seen,0,b"core",&core)?;
+    let definitions = text(&packet,0,b"definitions")?;
+    let prelude = text(&packet,tools,b"prelude")?;
+    let version = unsigned(&packet,field(&packet,tools,b"ukehi_rules")?)?;
+    same_field(&seen,0,b"definitions",&definitions)?;
+    same_field(&seen,0,b"prelude",&prelude)?;
+    if version != unsigned(&seen,field(&seen,0,b"rules")?)? { return None; }
+    let asks = rows(&seen,0,b"goals")?;
+    let obligations = rows(&packet,0,b"obligations")?;
+    if asks.len() == 0 || asks.len() != obligations.len() || asks.len() != bundle.bodies.len() { return None; }
+    let base = text(&packet,0,b"base")?;
+    let mut ids = pool();
+    for i in 0usize..asks.len() {
+        if i >= asks.len() || i >= obligations.len() || i >= bundle.bodies.len() { return None; }
+        let ask = asks[i];
+        let pos = obligations[i];
+        let id = text(&packet,pos,b"id")?;
+        let goal = text(&packet,pos,b"goal")?;
+        let label = text(&packet,pos,b"class")?;
+        same_field(&seen,ask,b"id",&id)?;
+        same_field(&seen,ask,b"goal",&goal)?;
+        same_field(&seen,ask,b"class",&label)?;
+        let added = intern(&mut ids,&id);
+        if added? != i { return None; }
+        let axioms = rows(&packet,pos,b"axioms")?;
+        let deps = rows(&packet,pos,b"depends_on")?;
+        same_field(&packet,pos,b"status",b"proved")?;
+        if axioms.len() != 0 || deps.len() != 0 { return None; }
+        bind(&bundle.bodies[i].raw,&base,&id,&goal)?;
+    }
+    let tag = identity(&packet)?;
+    if asks.len() > usize::MAX-1 { return None; }
+    let limit = if check { asks.len()+1 } else { 0usize };
+    let listed = match names(&dest,limit) { Ok(v) => v, Err(_) => { return None; }, };
+    if listed.len() != limit { return None; }
+    file(&dest,b"ofuda",&bundle.packet,check)?;
+    for i in 0usize..bundle.bodies.len() {
+        if i >= bundle.bodies.len() { return None; }
+        let mut out = writer();
+        number(&mut out,i as u64);
+        put(&mut out,b".cert");
+        let path = finish(out)?;
+        file(&dest,&path,&bundle.bodies[i].raw,check)?;
+    }
+    Some(tag)
+}
+
+fn identity(packet: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let target = text(&packet,field(&packet,0,b"codegen")?,b"target")?;
+    let build = text(&packet,field(&packet,0,b"toolchain")?,b"build")?;
+    let t = encode(&target)?;
+    let b = encode(&build)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    put(&mut out,&t);
+    put(&mut out,b",");
+    put(&mut out,&b);
+    put(&mut out,b"]");
+    finish(out)
 }
 
 fn run() -> Option<Vec<u8>> uses alloc, env, fs {
@@ -389,6 +478,16 @@ fn run() -> Option<Vec<u8>> uses alloc, env, fs {
         let raw = read_argument(2,1048576)?;
         return suite(&raw);
     }
+    if (equal(&mode,b"stage-ordered") || equal(&mode,b"verify-ordered")) && arity(6) {
+        let name = path_argument(2)?;
+        if !service(&name) && !windows(&name) { return None; }
+        let raw = read_argument(3,67108864)?;
+        let observer = read_argument(4,67108864)?;
+        let archive = read_argument(5,536870912)?;
+        let dest = path_argument(6)?;
+        let bundle = collect(&name,&archive)?;
+        return ordered(&name,&raw,&observer,&bundle,&dest,equal(&mode,b"verify-ordered"));
+    }
     let check = equal(&mode,b"verify");
     if !arity(6) || (!check && !equal(&mode,b"stage")) { return None; }
     let name = path_argument(2)?;
@@ -396,18 +495,8 @@ fn run() -> Option<Vec<u8>> uses alloc, env, fs {
     let release = read_argument(4,67108864)?;
     let packet = document(&release)?;
     let dest = path_argument(6)?;
-    let target = text(&packet,field(&packet,0,b"codegen")?,b"target")?;
-    let build = text(&packet,field(&packet,0,b"toolchain")?,b"build")?;
     let table = prepare(&name,&raw,&packet)?;
-    let t = encode(&target)?;
-    let b = encode(&build)?;
-    let mut out = writer();
-    put(&mut out,b"[");
-    put(&mut out,&t);
-    put(&mut out,b",");
-    put(&mut out,&b);
-    put(&mut out,b"]");
-    let tag = finish(out)?;
+    let tag = identity(&packet)?;
     stage(&dest,&raw,&table,check)?;
     Some(tag)
 }

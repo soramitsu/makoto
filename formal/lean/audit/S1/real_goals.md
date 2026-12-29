@@ -4602,6 +4602,59 @@ A failing reference schedule remains a failure. The executable
 check kept the cursor at two across 56 tables with four caller
 clocks. Stability for arbitrary continuations is still open.
 
+### Entry transcripts and interleaved workers
+
+[The replay rule](HostMixedReplayCover.lean) uses one reference
+execution for a fixed world, input oracle, call depth, host
+observation and tape. The reference has an arbitrary recording
+limit and refuses every allocation. For a successful recording
+the proof recovers every ordinary exit and short run at all fuel
+and clock settings. It allows any allocation choices, restores
+the caller's stock of fresh names and preserves the remaining tape.
+A synchronization still needs the scheduler proof for its exact
+starting state. [The transfer](HostMixedReplayBounds.lean) also
+allows another tape agreeing on just the recorded answers.
+An unsuccessful recording retains the earlier test for every fuel.
+
+The depth 3, 4 and 13 controls used different environment replies,
+a nonempty observation and world, two cursors and the two constant
+allocation choices. Twelve recordings predicted 24 ordinary exits,
+24 handoffs and 72 limits in 120 executions. Cutting each recording
+short or removing the entry function made capture fail.
+
+[The worker account](HostWorkerCount.lean) follows an allocated
+slot through other tasks' selections. A positive number n of
+successful selections costs at least n worker ticks. Completion or
+reaping requires at least n + 6. [The log proof](HostWorkerHistory.lean)
+retains an explicit unchecked site if the listener driver does not
+use the verified worker operation there. The continuous worker
+model has no such premise. The test replayed two schedules with
+siblings, checked ticks 94, 99 and 106 and rejected a worker with
+105 steps even when the listener had 100000. The bound does not
+guarantee a worker is ever scheduled.
+
+### Windows receipt replay by identifier
+
+[The ordered export](../../../native/s1_contracts/README.md) checks
+the archive's Core and declaration identities, the order and
+uniqueness of published questions and the bytes for each receipt.
+[The source proof](HostMixedReceiptSource.lean) binds a successful
+weight check to the question at its original position and proves
+that claim for every interpretation. It uses the independently
+generated claim. The remaining questions are exactly the ones
+where this replay returned false. Rules v1 retain the internal
+call laws as well.
+
+The x64 run read 847 canonical receipts, tried 530 direct or
+interval candidates and proved 373 claims with their recorded
+weights. The supported 14-package ARM64 set gave the same 313
+claims as x64 out of 432 candidates among 728 receipts. The older
+ARM64 TLS archive had 113 questions and failed the 119-question
+input check. Its results are excluded. The other 474 x64 questions
+remain open to this particular arithmetic replay. The scheduler
+obligations and correspondence with arbitrary Rust output also
+remain separate.
+
 ## Package checks for boxes and vectors
 
 [The step comparison](HostHeapStepBudget.lean) applies to every

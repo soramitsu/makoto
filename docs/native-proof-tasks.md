@@ -37761,8 +37761,8 @@ allows equal levels on calls and lock callbacks. Both check targets
 and effects. The [pricing rule](../formal/lean/audit/S1/HostTaskAllowance.lean)
 reserves enough for a new worker even if it starts at tick zero.
 
-The kernel replay checked 5,093 declarations and 1,316 named conclusions
-in 363 modules. Strict descent passed 251 edges in 14 Windows packages.
+The kernel replay checked 5,306 declarations and 1,377 named conclusions
+in 378 modules. Strict descent passed 251 edges in 14 Windows packages.
 It refused recursive `workspace` and two inserted cycles in Echo.
 The spawn check passed all 255 edges in all 15 packages and both
 same-task cycles. It rejected direct and indirect spawn cycles.
@@ -38025,6 +38025,31 @@ unrecorded inputs to one ordinary execution per fuel and retains
 the original clock on every reachable handoff. Still open are
 the suffix after a grant, unrecognized reads and requests, worker
 safety on arbitrary tapes, and the general rules v2 theorem.
+
+The `task-levels` audit also checks
+[arbitrary entry recordings and worker slots](../formal/lean/audit/S1/real_goals.md#entry-transcripts-and-interleaved-workers).
+Twelve successful recordings predicted 120 executions at two
+allocation cursors. The worker audit checked two schedules with
+siblings and six rejections. Unrecognized recordings retain the
+per-fuel proof and unchecked worker sites remain explicit.
+
+Use the same Windows archive pair and question inputs for the
+[ordered receipt replay](../formal/lean/audit/S1/real_goals.md#windows-receipt-replay-by-identifier).
+
+```sh
+sh "$audit/windows_receipts.sh" --work /tmp/windows-receipt-audit \
+  --inputs /tmp/s1-task/inputs --checked /tmp/s1-task-levels \
+  --reviewed "$REVIEWED" --provider "$PROVIDER"
+```
+
+On x64 this proved **373/847** claims directly from canonical
+receipts, including 91/233 in Echo and 60/119 in TLS. It replayed
+353 direct and 20 interval witnesses. Replacing the weights with
+zero or the conclusion with false failed for every success. The
+14 matched ARM64 packages replayed the same 313 identifiers as
+x64. The remaining x64 selectors include 105 direct, 52 interval
+and 317 other receipts. A matching ARM64 TLS archive is still
+needed for this comparison.
 
 #### Erased assertions and lemma calls
 
