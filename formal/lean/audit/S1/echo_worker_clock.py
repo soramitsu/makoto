@@ -9,7 +9,7 @@ import echo_dispatch
 import real_goals as real
 
 machine = composition.machine
-ROOTS = ["HostCellContinuousPlay", "HostCellJoinedProgram", "HostCellShiftProgram"]
+ROOTS = ["HostCellContinuousPlay", "HostCellJoinedSchedule", "HostCellShiftProgram"]
 TARGETS = {
     "Nested.After.Minimum.Prefix": (
         "Slots.write Slots.checked Slots.loaded Slots.testByte readback Slots.save Slots.add "
@@ -20,7 +20,9 @@ TARGETS = {
     ),
     "Joined": (
         "relax shorten prepend residual terminal advance ordinary onLimit onExit scheduled switch "
-        "compose reached fromBytes safety checked starts scheduledPath extract launch release program"
+        "compose reached fromBytes safety checked starts scheduledPath extract launch release program "
+        "Fixed.append Fixed.path Path.first Fixed.last independentNext single exactSwitch seekMore "
+        "assembled timed Fixed.remaining forcedPath finalPool Fixed.finish retires execution"
     ),
     "Race": (
         "shorter completes remaining bounded settles pair advance spentParent exchange late early "

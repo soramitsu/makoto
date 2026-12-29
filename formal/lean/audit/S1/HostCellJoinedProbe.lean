@@ -1,4 +1,4 @@
-import HostCellJoinedProgram
+import HostCellJoinedSchedule
 
 open Makoto.S1 Raw Full Goal HostLive StaticFlow CellStep Mutex Accept
 open HostReserve.VC.Package.Echo.Parent (emptyObs grant)
@@ -35,6 +35,17 @@ private def play (p : Schema.Program) (f : Schema.Func) (start : Joined.Phase)
       else
         let .ret v := m.dispatch q | bad "missing exit"
         unless v == number 2 .U8 do bad "status"
+        let some cleaned := Lifetime.Retire.finish p id table | bad "cleanup"
+        unless cleaned.after.refs.isEmpty && cleaned.after.cells.isEmpty &&
+            cleaned.after.data.store.retired == (if o 0 then [1] else []) &&
+            cleaned.cells.next == table.cells.next &&
+            (List.range cleaned.cells.next).all (fun i => (cleaned.cells.read i).isNone) do
+          bad "remaining cell"
+        let broken := {table with cells := table.cells.put 1 none}
+        if (Lifetime.Retire.finish p id broken).isSome then bad "missing mutex"
+        if (Lifetime.Retire.finish p id {table with tasks := table.tasks.put 1 none}).isSome then
+          bad "missing parent"
+        unless n + 1 + Race.turns o == (if o 0 then 38 else 35) do bad "wrong exit time"
       return n+1
     | _ => bad "wrong task state"
   bad "missing switch"
@@ -42,7 +53,8 @@ private def play (p : Schema.Program) (f : Schema.Func) (start : Joined.Phase)
 def main (args : List String) : IO Unit := do
   let [file] := args | bad "reviewed Core"
   let bs := (← IO.FS.readBinFile file).data.toList
-  let some (p,_) := Joined.verify bs | bad "release"
+  let some (p,_) := Joined.timedVerify bs | bad "release"
+  if Joined.tight p 30 || Joined.tight p 32 then bad "inexact switch"
   let some f := p.fns[10]? | bad "main entry"
   let some c := Raw.beginAt Raw.machine p 10 | bad "control"
   let some t := Calls.prepare p f [] | bad "frame"

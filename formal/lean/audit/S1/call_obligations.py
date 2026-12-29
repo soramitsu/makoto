@@ -189,7 +189,7 @@ CONCLUSIONS = {
         "distinct equal firstBounds secondBounds"
     ),
     "Raw.Full.Calls.Separation.Local.Pre.StoreView.Guard": (
-        "compared branch trueAt opened jump acting planned paid advance trace facts required withSites word "
+        "readOnly computes preserved compared branch trueAt opened jump acting planned paid advance trace facts required withSites word "
         "yielded walked scanned checked fromBytes sound valid verifiedBytes "
         "prepareAll streamed limited "
         "Swap.accepted Swap.rows Swap.short Swap.admissible Swap.run Swap.controls Swap.passed Swap.negated"
@@ -292,7 +292,7 @@ PROBES = {
         "Windows scratch: 36 byte pairs, 1 recursive workspace, 111 limits.",
     ],
     "DataCallGuardProbe": [
-        "Guarded swap: four swaps, two skipped, four bounds refusals, six changed guards rejected.",
+        "Guarded swap: 14 swaps, 7 skipped, 14 bounds refusals, 7 step limits, 10 edits rejected.",
         "Windows ordinary calls: 59/74 bodies, exact slots checked.",
         "Windows guarded calls: 15 full scans, 10 verified, 0 additional facts.",
         "Windows scratch calls: 3 workspaces at 2 sites, 6 invalid sizes refused.",

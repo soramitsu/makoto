@@ -1,7 +1,7 @@
 import DataCallGuardOrdinary
 
-/-! Preservation across every ordinary step. The only operations that
-    can transfer an active guard are the comparison and conditional. -/
+/-! Preservation across every ordinary step. Carry unequal indices
+    through local computations whose inputs leave the store intact. -/
 namespace Makoto.S1.Raw.Full.Calls.Separation.Local.Pre.StoreView.Guard
 open Schema Goal
 set_option autoImplicit false
@@ -12,6 +12,47 @@ variable {p : Program} {sites : List Site} {u : Stage} {x : Stmt} {f : Func}
   {c z : Config Window} {b : Budget} {s t : State} {d : Change}
   {k : Spine Window} {next : Window} {n : Nat}
 
+theorem readOnly {m u : Store} {v : Value} {a : Operand}
+    (safe : reads a = true) (ok : readOperand m a = some (v,u)) : u = m := by
+  cases a with
+  | Copy => exact (copied ok).1
+  | Const =>
+    simp only [readOperand,Option.bind_eq_bind,Option.bind_eq_some_iff,Option.pure_def,
+      Option.some.injEq,Prod.mk.injEq] at ok
+    exact ok.choose_spec.2.2.symm
+  | Move => contradiction
+
+theorem computes {m u : Store} {v : Value} {r : Rvalue}
+    (safe : unchanged r = true) (ok : compute m r = .ok (v,u)) : u = m := by
+  cases r <;> try contradiction
+  case Use | Coerce =>
+    exact readOnly safe (mustOk.mp ok)
+  case Unary =>
+    simp only [compute,bindOk,mustOk,pureOk,Prod.exists,Prod.mk.injEq] at ok
+    obtain ⟨_,_,got,_,_,rfl,rfl⟩ := ok
+    exact readOnly safe got
+  case Binary =>
+    simp only [unchanged,Bool.and_eq_true] at safe
+    simp only [compute,bindOk,mustOk,pureOk,Prod.exists,Prod.mk.injEq] at ok
+    obtain ⟨_,_,got,_,_,second,_,_,rfl,rfl⟩ := ok
+    exact (readOnly safe.2 second).trans (readOnly safe.1 got)
+  all_goals
+    simp only [compute,bindOk,mustOk,reqOk,pureOk,Prod.mk.injEq] at ok
+    grind
+
+theorem preserved {i j h : Nat} {r : Rvalue} (active : Distinct s.live.store i j)
+    (left : i ≠ h) (right : j ≠ h) (stable : unchanged r = true)
+    (ok : perform p s (.Let h r) = .ok d) :
+    d.advice = {} ∧ Distinct d.data.live.store i j := by
+  simp only [perform,inside,Full.perform,bindOk,mustOk,pureOk,Prod.exists] at ok
+  obtain ⟨_,_,_,_,_,⟨_,_,read,_,put,rfl⟩,rfl⟩ := ok
+  have same := computes stable read
+  cases same
+  letI : Meaning := ⟨fun _ _ => .unit,fun _ _ => False⟩
+  have wrote := (assignSlot put).2
+  obtain ⟨x,y,first,second,both⟩ := active
+  exact ⟨rfl,x,y,(Static.slotNe wrote left).trans first,(Static.slotNe wrote right).trans second,both⟩
+
 theorem paid (all : All p sites) (code : Code p sites c.live.fid u (x::machine.rest next))
     (active : Active s.live.store u) (tail : Stack p sites c.live.fid k) (saved : Saved p sites c)
     (ok : perform p s x.kind = .ok d) :
@@ -21,6 +62,10 @@ theorem paid (all : All p sites) (code : Code p sites c.live.fid u (x::machine.r
   cases code with
   | ordinary _ below later =>
     exact acting (cons.mpr ⟨later,tail⟩) saved (planned all below)
+  | keep left right stable later =>
+    obtain ⟨advice,same⟩ := preserved active left right stable ok
+    rw [advice]
+    exact ⟨⟨⟨_,later,same⟩,tail⟩,saved⟩
   | guarded _ _ later =>
     exact acting (cons.mpr ⟨later,tail⟩) saved (invoking all)
   | letCompare left right later =>
@@ -102,6 +147,7 @@ theorem trace {fid : Nat} {args : List Value} {m : Store} {input : Oracle}
   obtain ⟨g,here,code,body,rfl⟩ := first
   exact along all ⟨safe (opened (all _ _ _ here body)),by simp [Saved]⟩ path
 
+#print axioms preserved
 #print axioms paid
 #print axioms advance
 #print axioms trace

@@ -5,7 +5,9 @@ import DataCertSteps
 
 /-! Two runtime slice indices. Both are checked before their comparison.
     Duplicate variants reuse one site number in both arms. The unguarded
-    call must fail independently, whether it comes first or second. -/
+    call must fail independently, whether it comes first or second.
+    Compare the generated rows even when a stale index or a move
+    also fails static admission. -/
 namespace Makoto.S1.Raw.Full.Calls.Separation.Local.Pre.StoreView.Guard
 open Schema Goal
 set_option autoImplicit false
@@ -17,23 +19,43 @@ open Exchange (byte span wordTy dst swap)
 inductive Variant where
   | correct | reversed | duplicate | equal | interrupted
   | negated | negatedDuplicate | negatedInterrupted
+  | chain | negatedChain | mixed | repeated | casted
+  | changedLeft | changedRight | moved | movedRight
   deriving DecidableEq
 
 def loans : List Arg := [.Mut ⟨0,[.Index 3]⟩,.Mut ⟨0,[.Index 4]⟩]
 def call : Stmt := ⟨.Call none (.Fn 0) loans [],4,span⟩
 def intervening : Stmt := ⟨.Let 6 (.Use (.Copy 5)),5,span⟩
 
+def copyBack : Stmt := ⟨.Let 5 (.Use (.Copy 6)),8,span⟩
+def delayed (middle : StmtKind) : Block :=
+  [intervening,⟨middle,7,span⟩,copyBack,call]
+
 def body (mode : Variant) : Block :=
+  let (op,yes,no) : BinOp × Block × Block := match mode with
+    | .correct => (.Ne,[call],[])
+    | .reversed => (.Ne,[],[call])
+    | .duplicate => (.Ne,[call],[call])
+    | .equal => (.Eq,[call],[])
+    | .interrupted => (.Ne,[intervening,call],[])
+    | .negated => (.Eq,[],[call])
+    | .negatedDuplicate => (.Eq,[call],[call])
+    | .negatedInterrupted => (.Eq,[],[intervening,call])
+    | .chain => (.Ne,delayed (.Let 6 (.Use (.Copy 5))),[])
+    | .negatedChain => (.Eq,[],delayed (.Let 6 (.Use (.Const (.Bool false)))))
+    | .repeated => (.Ne,[intervening,call,call],[])
+    | .mixed => (.Ne,[intervening,⟨.Let 6 (.Unary .Not (.Copy 5)),7,span⟩,
+        ⟨.Let 6 (.Load ⟨5,[]⟩),8,span⟩,⟨.Let 1 (.Len dst),9,span⟩,
+        ⟨.Let 5 (.Binary .Ne (.Copy 3) (.Copy 4)),10,span⟩,call],[])
+    | .casted => (.Ne,delayed (.Let 2 (.Cast (.Copy 3) .Usize false)),[])
+    | .changedLeft => (.Ne,delayed (.Let 3 (.Use (.Copy 4))),[])
+    | .changedRight => (.Eq,[],delayed (.Let 4 (.Use (.Copy 3))))
+    | .moved => (.Eq,[],delayed (.Let 1 (.Use (.Move 3))))
+    | .movedRight => (.Ne,delayed (.Let 6 (.Binary .Ne (.Copy 3) (.Move 4))),[])
   [⟨.BoundsCheck 3 (.Copy 1) dst,0,span⟩,
    ⟨.BoundsCheck 4 (.Copy 2) dst,1,span⟩,
-   ⟨.Let 5 (.Binary
-       (if mode = .equal ∨ mode = .negated ∨ mode = .negatedDuplicate ∨ mode = .negatedInterrupted
-         then .Eq else .Ne) (.Copy 3) (.Copy 4)),2,span⟩,
-   ⟨.If (.Copy 5)
-       (if mode = .reversed ∨ mode = .negated ∨ mode = .negatedInterrupted then []
-        else if mode = .interrupted then [intervening,call] else [call])
-       (if mode = .reversed ∨ mode = .duplicate ∨ mode = .negated ∨ mode = .negatedDuplicate
-         then [call] else if mode = .negatedInterrupted then [intervening,call] else []),3,span⟩,
+   ⟨.Let 5 (.Binary op (.Copy 3) (.Copy 4)),2,span⟩,
+   ⟨.If (.Copy 5) yes no,3,span⟩,
    ⟨.Return none,6,span⟩]
 
 def caller (mode : Variant) : Func :=
@@ -51,7 +73,10 @@ def wire (mode : Variant) : List UInt8 :=
   | some (n,x) => Cert.Steps.unpack n x
   | none => []
 
-theorem accepted (mode : Variant) : accepts Mixed.rule (program mode) = true := by
+theorem accepted (mode : Variant) :
+    accepts Mixed.rule (program mode) = (match mode with
+      | .changedLeft | .changedRight | .moved | .movedRight => false
+      | _ => true) := by
   cases mode <;> evaluate
 
 def decisions (mode : Variant) (depth : Nat) : Option (List Bool) := do
@@ -60,8 +85,8 @@ def decisions (mode : Variant) (depth : Nat) : Option (List Bool) := do
 
 theorem rows (mode : Variant) :
     decisions mode 8 = some (match mode with
-      | .correct | .negated => [true]
-      | .duplicate => [true,false]
+      | .correct | .negated | .interrupted | .negatedInterrupted | .chain | .negatedChain | .mixed => [true]
+      | .duplicate | .repeated => [true,false]
       | .negatedDuplicate => [false,true]
       | _ => [false]) := by
   cases mode <;> evaluate
@@ -69,7 +94,9 @@ theorem rows (mode : Variant) :
 theorem short : goals (program .correct) 3 = none := by evaluate
 
 theorem controls (mode : Variant) :
-    verify (program mode) 8 = decide (mode = .correct ∨ mode = .negated) := by
+    verify (program mode) 8 = (match mode with
+      | .correct | .negated | .interrupted | .negatedInterrupted | .chain | .negatedChain | .mixed => true
+      | _ => false) := by
   cases mode <;> evaluate
 
 theorem passed : checkedCore (wire .correct) 8 = some (program .correct) := by evaluate

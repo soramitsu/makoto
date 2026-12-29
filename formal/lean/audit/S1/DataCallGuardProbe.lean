@@ -8,37 +8,46 @@ set_option autoImplicit false
 private def failed {α : Type} (why : String) : IO α := throw (IO.userError why)
 
 private def controls : IO Unit := do
-  for mode in [Guard.Swap.Variant.correct,.duplicate,.equal,.reversed,.interrupted,
-      .negated,.negatedDuplicate,.negatedInterrupted] do
+  let good : List (Guard.Swap.Variant × Nat) :=
+    [(.correct,0),(.negated,0),(.interrupted,1),(.negatedInterrupted,1),
+     (.chain,3),(.negatedChain,3),(.mixed,5)]
+  let bad : List Guard.Swap.Variant :=
+    [.duplicate,.equal,.reversed,.negatedDuplicate,.repeated,.casted]
+  let invalid : List Guard.Swap.Variant := [.changedLeft,.changedRight,.moved,.movedRight]
+  for mode in good.map Prod.fst ++ bad ++ invalid do
     let bytes := Guard.Swap.wire mode
     let some p := Subset.readCore bytes | failed "guarded wire decode"
-    unless accepts Mixed.rule p && (Guard.checkedCore bytes 8).isSome == decide (mode = .correct ∨ mode = .negated) do
-      failed "guarded verdict"
+    let pass := good.any (fun pair => pair.1 == mode)
+    unless accepts Mixed.rule p == !invalid.contains mode &&
+        (Guard.checkedCore bytes 8).isSome == pass do failed "guarded verdict"
     let some qs := Guard.goals p 8 | failed "guarded translation"
     let signature := qs.map (fun (i,q) => (i,q.site,q.hyps.length,Guard.proves q))
     let ok := (1,some 4,1,true)
     let missing := (1,some 4,0,false)
     let expected := match mode with
-      | .correct | .negated => [ok]
-      | .duplicate => [ok,missing]
+      | .duplicate | .repeated => [ok,missing]
       | .negatedDuplicate => [missing,ok]
-      | _ => [missing]
+      | _ => [if pass then ok else missing]
     unless signature == expected do failed "wrong guard, caller or site"
-  for mode in [Guard.Swap.Variant.correct,.negated] do
+  for (mode,delay) in good do
     let bytes := Guard.Swap.wire mode
     if (Guard.checkedCore bytes 3).isSome || (Scan.checkedCore bytes).isSome then
       failed "guarded call accepted without complete scan"
+    let steps := 6 + delay
     for (i,j,ys) in [(0,2,([9,8,7] : List UInt8)),(2,0,[9,8,7]),(1,1,[7,8,9])] do
-      match Calls.entryAt 256 bytes 1 (Generic.values [7,8,9] i j) ⟨6,1⟩ 7 with
+      match Calls.entryAt 256 bytes 1 (Generic.values [7,8,9] i j) ⟨steps,1⟩ (steps+1) with
       | .success out =>
-        unless out.state.ticks == (if i == j then 5 else 6) &&
+        unless out.state.ticks == (if i == j then 5 else steps) &&
             out.memory.live.store.locals[0]? == some (Generic.array ys) do failed "guarded result"
       | _ => failed "guarded run"
+    match Calls.entryAt 256 bytes 1 (Generic.values [7,8,9] 0 2) ⟨4+delay,1⟩ (steps+1) with
+    | .rejected .limit 4 ticks => unless ticks == 5+delay do failed "guarded limit ticks"
+    | _ => failed "missing guarded call limit"
     for (i,j,site) in [(3,1,0),(2,3,1)] do
-      match Calls.entryAt 256 bytes 1 (Generic.values [7,8,9] i j) ⟨6,1⟩ 7 with
+      match Calls.entryAt 256 bytes 1 (Generic.values [7,8,9] i j) ⟨steps,1⟩ (steps+1) with
       | .rejected .bounds k ticks => unless site == k && ticks == site+1 do failed "bounds origin"
       | _ => failed "missing bounds rejection"
-  IO.println "Guarded swap: four swaps, two skipped, four bounds refusals, six changed guards rejected."
+  IO.println "Guarded swap: 14 swaps, 7 skipped, 14 bounds refusals, 7 step limits, 10 edits rejected."
 
 private def scratch (p : Program) (caller site : Nat) (sizes : List Nat) : IO Unit := do
   let some f := p.fns[caller]? | failed "scratch function"

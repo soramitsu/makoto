@@ -18985,7 +18985,7 @@ Rust methods agreed on 4,225 joins of 65 synthetic states including
 absent exits. The comparison rejected seven altered results. The
 general link from Rust to modeled predecessor stores remains open.
 
-The call audit checked 5,436 theorem declarations. [The graph probe](../formal/lean/audit/S1/ValidatorBridgeProbe.lean)
+The call audit checked 5,513 theorem declarations. [The graph probe](../formal/lean/audit/S1/ValidatorBridgeProbe.lean)
 covered 202 functions and 162 edges across 15 Windows packages. It
 rejected all 161 edits that introduced a reverse edge between distinct
 functions. [The stack proof](../formal/lean/audit/S1/ValidatorBridgeStack.lean)
@@ -19064,17 +19064,26 @@ byte pairs at 20 ticks, a recursive workspace at 161 ticks and 111
 insufficient budgets. Six invalid scratch sizes were rejected.
 
 [The guarded scan](../formal/lean/audit/S1/DataCallGuardVerify.lean)
-adds a separation fact for a call at the start of the true arm
-of an inequality or the false arm of an equality. [The constructed swap](../formal/lean/audit/S1/DataCallGuardRunContract.lean)
-uses both bounds checks before the comparison. For every representable
+adds a separation fact for the first direct call in the true arm
+of `!=` or the false arm of `==`. [Local computations](../formal/lean/audit/S1/DataCallGuardStep.lean)
+may precede the call if they read without consuming their operands
+and write neither compared slot. The fact ends at the call.
+
+[The constructed swap](../formal/lean/audit/S1/DataCallGuardRunContract.lean)
+checks both bounds before comparing the indices and calls directly
+after the branch. For every representable
 slice and pair of indices, distinct in-range positions exchange in six
 ticks and equal ones leave the slice unchanged in five. Driver fuel
 needs one more turn in each case. With enough budget, a bad first
 index stops at site zero, tick one, and a bad second index after a
 valid first one stops at site one, tick two. The theorem classifies
-all shorter budgets too for the inequality program. The guard probe
-ran both forms and rejected six edits, including calls with the same
-site number on both arms and a statement between guard and call.
+all shorter budgets too for the inequality program.
+[The probe](../formal/lean/audit/S1/DataCallGuardProbe.lean) tested
+seven variants with zero, one, three or five intervening computations.
+It checked 14 swaps, seven equal-index skips, 14 bounds refusals and
+seven step limits. It rejected ten edits, including repeated sites,
+moves and writes to either index. The scan added no separation facts
+for the 15 released Windows packages.
 
 [The parameterized program](../formal/lean/audit/S1/DataCallGenericRun.lean)
 accepts any byte slice of length below 2^64 and any distinct pair of
@@ -20317,16 +20326,25 @@ keeps the locals unchanged through a ghost prefix while charging the
 steps, driver fuel and history. The proof assumes enough room for
 the prefix.
 
-The audit checked 92 declarations. The production printer and the
-Lean generator agreed on 77 ordered body questions, including 30
-for the newly accepted prost functions at slots 41, 42 and 44,
-40 for Echo and seven for the fixture. Seven further branch sites
-were checked separately. [The scalar check](../formal/lean/audit/S1/DataErasedScalar.lean)
-proved all nine fixture goals including two lemma laws. The probe
-checked four executions and 22 rejected edits. The compiler replayed
-1,408 prost, 502 amount and nine fixture obligations. General bindings
-inside proof blocks, assumptions, quantification and pattern matching
-remain open, as does the package proof for these libraries.
+[The entry rule](../formal/lean/audit/S1/DataErasedEntry.lean) composes
+that prefix with the executable suffix. [The scalar verifier](../formal/lean/audit/S1/DataErasedVerify.lean)
+checks the decoded function and regenerates its goals and lemma laws.
+For each accepted function and every `u32` input, execution returns
+`true` or reaches a resource limit. Sufficient depth, steps and driver
+fuel guarantee the return.
+
+The audit checked 153 declarations. The production printer and the
+Lean generator agreed on 92 ordered body questions, including 30 for
+prost slots 41, 42 and 44, 40 for Echo, 11 for `amount::digit_count`
+and 11 across the two fixtures. The probes checked seven further
+branch sites, 14 scalar goals, four executions and 22 rejected edits.
+[The runtime probe](../formal/lean/audit/S1/DataErasedRuntimeProbe.lean)
+checked 196 returns, 1,316 budget limits and 75 digit counts. It
+rejected 14 edits that still decoded. The compiler replayed 1,408
+prost, 502 amount and 15 fixture obligations. The digit-count checks
+leave its general validity proof open. General bindings inside proof
+blocks, assumptions, quantification, pattern matching and the package
+proofs for these libraries also remain open.
 
 ### Remaining source-soundness work
 

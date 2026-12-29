@@ -1637,12 +1637,16 @@ index bounds only against the matching array's recovered length.
 [The fixed swap](DataCallScanExample.lean) proves the exact return
 and the general call guarantees on the same decoded bytes.
 
-[The guarded scan](DataCallGuardScan.lean) remembers a comparison
-only at the start of the true arm of `!=` or the false arm of `==`. [The trace proof](DataCallGuardBytes.lean)
+[The guarded scan](DataCallGuardScan.lean) remembers unequal indices
+in the true arm of `!=` or the false arm of `==`. [The step proof](DataCallGuardStep.lean)
+preserves that fact up to the first direct call across local
+computations that read without consuming operands and leave both
+indices intact. [The trace proof](DataCallGuardBytes.lean)
 checks the origin of both operands at each reached call. An equal
 site number in another function cannot supply the fact.
-[The decoded swap](DataCallGuardRunExact.lean) fixes the result or
-first failure for all step, depth and driver limits.
+[The decoded swap](DataCallGuardRunExact.lean) with an immediate
+call fixes the result or first failure for all step, depth and
+driver limits.
 
 [The mixed checker](DataCallMixedRule.lean) retains the arithmetic
 duties at demanding sites. It accepts ordinary calls with scratch
@@ -3193,6 +3197,12 @@ nested assertion blocks and lemma calls. [The semantic rule](DataErasedGoal.lean
 retains the branch guard and requires the instantiated lemma law.
 [The control replay](DataErasedControl.lean) accounts for ghost
 instructions even when their execution leaves the store unchanged.
+[The entry rule](DataErasedEntry.lean) carries the remaining budget
+into the executable suffix. [The verifier](DataErasedVerify.lean)
+checks a unary `u32` function with a Boolean result. It proves a true
+return or a resource limit for every input, with a sufficient budget
+for the return. [The probe](DataErasedRuntimeProbe.lean) also tests
+75 inputs to `digit_count`, whose general validity remains open.
 
 [The entry theorem](HostCellJoinedProgram.lean) connects that
 scheduler to the real ordinary entry at slot 10. It uses the
