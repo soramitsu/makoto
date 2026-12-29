@@ -18973,7 +18973,7 @@ python3 -B "$audit/validator_bridge.py" --checked /tmp/s1-call-obligations \
   --work /tmp/s1-validator-bridge
 ```
 
-The audit checked 3,749 theorem declarations. [The graph probe](../formal/lean/audit/S1/ValidatorBridgeProbe.lean)
+The audit checked 5,076 theorem declarations. [The graph probe](../formal/lean/audit/S1/ValidatorBridgeProbe.lean)
 covered 202 functions and 162 edges across 15 Windows packages. It
 rejected all 161 edits that introduced a reverse edge between distinct
 functions. [The stack proof](../formal/lean/audit/S1/ValidatorBridgeStack.lean)
@@ -19000,6 +19000,34 @@ but is empty in the actual store. The two-element exchange succeeds,
 and the general initialization premise of the earlier theorem is false.
 The proof still needs a caller invariant, binder types, facts and heap
 preconditions.
+
+[The store proof](../formal/lean/audit/S1/DataCallStoreFacts.lean)
+constructs a valuation at the call, including actual vector size and
+capacity. [The loan proof](../formal/lean/audit/S1/DataCallLocalPreconditions.lean)
+compares generated preconditions with the actual request. A caller
+can still need branch facts. [The static scan](../formal/lean/audit/S1/DataCallScanBytes.lean)
+needs no path invariant. It finds each reached statement in its
+own decoded function, including across loops and nested calls. It
+regenerates rows in program order and checks the declared parameters
+and preconditions for the supported heap intrinsics. Unsupported
+required translations fail the scan.
+
+[The executable check](../formal/lean/audit/S1/DataCallScanVerify.lean)
+uses exact fixed-array lengths from the store. Both constructed swaps
+pass structural checks. Only the call at indices zero and two of a
+three-byte array passes both bounds. For every three-byte input the
+[return proof](../formal/lean/audit/S1/DataCallScanExample.lean)
+exchanges the endpoints in two ticks, at positive depth with two steps
+and two units of driver fuel. The index three variant fails at the first
+funded step. The controls reject a missing or reversed clause list,
+a changed parameter mode and a missing length fact.
+
+[The call inventory](../formal/lean/audit/S1/DataCallScanProbe.lean)
+found 253 direct calls in the 15 Windows releases. None generated
+a separation or heap precondition. Eight packages with 37 bodies
+passed the separate place check and empty scan. The outcome permits
+named faults and limits. The two scratch callers and the five service
+packages are outside this scan's automatic result.
 
 [The parameterized program](../formal/lean/audit/S1/DataCallGenericRun.lean)
 accepts any byte slice of length below 2^64 and any distinct pair of
@@ -19056,6 +19084,20 @@ in a temporary workspace using the offline Cargo cache. It checks all
 16 specification rows and five type rows. The Rust validator rejected
 161 reverse edges, three missing decreases and a predicate self-dependency.
 Six changes to the expected edges were detected at their exact positions.
+
+[The linearity proof](../formal/lean/audit/S1/ValidatorBridgeLinearity.lean)
+justifies ending the search on cyclic references. Its consequences
+include [explicit drops](../formal/lean/audit/S1/ValidatorBridgeDrop.lean),
+[vector truncation](../formal/lean/audit/S1/ValidatorBridgeDiscard.lean)
+and [allocation refusal](../formal/lean/audit/S1/ValidatorBridgeBox.lean).
+For a record marked Copy, [the second proof](../formal/lean/audit/S1/ValidatorBridgeCopyFormation.lean)
+requires the record to lack a linear mark and every field to be Copy.
+The Rust and Lean comparisons agreed at 1,257 local and result types.
+Five were linear and 1,144 were Copy. Marking every record linear gave
+31 linear positions. Separately, flipping Copy flags gave 1,154 Copy
+positions, with 12 changes. The comparison rejected eight altered
+classification results. A proof about the whole Rust validator remains
+open.
 [The store proof](../formal/lean/audit/S1/ValidatorBridgePlaceStore.lean)
 relates projection overlap to the facts retained after an assignment.
 Fourteen controls include differently named indices that select the same

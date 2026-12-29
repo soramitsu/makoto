@@ -1,4 +1,4 @@
-"""Compare the four E0910 graph models with the unmodified Rust validator.
+"""Compare graph, linearity and Copy models with the Rust validator.
 
 The checked directory is the trusted output of call_obligations.py. It
 supplies replayed Lean modules and the corresponding Windows Core files.
@@ -19,14 +19,19 @@ import data_subset as subset
 machine, real = subset.machine, subset.real
 EXPORT = "ValidatorBridgeEdges"
 OTHERS = "ValidatorBridgeSpecProbe"
+LINEAR = "ValidatorBridgeLinearityProbe"
+COPY = "ValidatorBridgeCopyProbe"
+PROBES = (EXPORT, OTHERS, LINEAR, COPY)
 HARNESS = "validator_bridge"
 EXPECTED = [
+    "Rust E0901: 1257 local and return types, 1144 Copy, 1154 with flags flipped",
+    "Rust E0925: 1257 local and return types, 5 linear, 31 with structs marked",
     "Rust E0910: 15 programs, 202 functions, 3798 pairs, 161 reverse edges refused",
     "Verified 5 lemmas, 7 lemma pairs, 16 specification rows and 5 predicate rows",
     "Rejected 3 missing decreases and 1 predicate self-dependency",
 ]
-# Each original edge must disappear only in the negative comparison.
-# The two absent edges must similarly be refused when added.
+# Remove or add one reference entry, including the slot whose
+# classification changes when the struct flags change.
 EDITS = [
     ("function", "mask", 5, 7, True),
     ("function", "mask", 7, 5, False),
@@ -34,6 +39,14 @@ EDITS = [
     ("lemma", "ledger", 0, 0, True),
     ("spec", "divrem", 3, 2, True),
     ("predicate", "echo", 2, 2, False),
+    ("linear", "echo", 10, 39, True),
+    ("linear", "echo", 10, 38, False),
+    ("marked", "echo", 10, 38, True),
+    ("marked", "echo", 10, 33, False),
+    ("copy", "echo", 10, 38, True),
+    ("copy", "echo", 5, 3, False),
+    ("flipped", "echo", 10, 38, False),
+    ("flipped", "echo", 5, 3, True),
 ]
 
 
@@ -84,9 +97,13 @@ def rows_for(inputs, edges, declarations):
     for line in declarations:
         family, name, i, *targets = line.split()
         key = (family, name, int(i))
-        real.require(family in ("lemma", "spec", "predicate") and key not in rows, "invalid declaration")
+        real.require(
+            family in ("lemma", "spec", "predicate", "linear", "marked", "copy", "flipped")
+            and key not in rows,
+            "invalid declaration",
+        )
         rows[key] = [int(j) for j in targets]
-    real.require(len(rows) == 228, "unexpected number of declaration rows")
+    real.require(len(rows) == 1036, "unexpected number of declaration rows")
     for targets in rows.values():
         real.require(sorted(set(targets), reverse=True) == targets, "repeated or unordered targets")
     return rows
@@ -111,7 +128,7 @@ def compare(binary, paths, rows, mismatch=None):
         real.require(
             result.returncode == 2 and not result.stdout
             and result.stderr.splitlines() == [mismatch],
-            f"did not detect changed edge {mismatch}: {result.stdout!r} {result.stderr!r}",
+            f"did not detect changed row {mismatch}: {result.stdout!r} {result.stderr!r}",
         )
 
 
@@ -119,10 +136,10 @@ def check(args):
     tree, checked = args.work.resolve(), args.checked.resolve()
     real.require(not tree.is_relative_to((real.ROOT / "crates").resolve()), "work inside Rust sources")
     tree.mkdir()
-    modules = (*subset.MODULES, *call_obligations.MODULES, EXPORT, OTHERS)
+    modules = (*subset.MODULES, *call_obligations.MODULES, *PROBES)
     known = {**subset.data_package.sources(), **subset.sources(modules)}
-    sources = machine.closure(known, [EXPORT, OTHERS])
-    probes = {name: sources.pop(name) for name in (EXPORT, OTHERS)}
+    sources = machine.closure(known, PROBES)
+    probes = {name: sources.pop(name) for name in PROBES}
     for name, source in probes.items():
         (tree / (name + ".lean")).write_text(source, encoding="utf-8")
     machine.load_dependencies(tree, [checked], sources)
@@ -134,6 +151,8 @@ def check(args):
         path.write_bytes(inputs[path])
     edges = machine.execute(tree, ["--run", tree / (EXPORT + ".lean"), *inputs])
     declarations = machine.execute(tree, ["--run", tree / (OTHERS + ".lean"), "--edges", *inputs])
+    for probe in (LINEAR, COPY):
+        declarations += machine.execute(tree, ["--run", tree / (probe + ".lean"), "--rows", *inputs])
     rows = rows_for(inputs, edges, declarations)
     (tree / "declarations.txt").write_text("\n".join(declarations) + "\n", encoding="utf-8")
     real.require(len(set(edges)) == len(edges) == 162, "unexpected function targets")
@@ -150,7 +169,7 @@ def check(args):
         edited[key] = sorted(targets ^ {j}, reverse=True)
         compare(
             binary, [tree / (name + ".json")], edited,
-            f"{family} graph mismatch {name} {i} {j}",
+            f"{family} row mismatch {name} {i} {j}",
         )
 
     real.require(
@@ -168,7 +187,7 @@ def check(args):
         )
     for path, data in inputs.items():
         real.require(data == path.read_bytes() == (checked / path.name).read_bytes(), "changed " + path.name)
-    print("Rejected six edited reference edges at their exact endpoints across all four graphs.")
+    print("Rejected six changed edges and eight changed type verdicts at their exact positions.")
 
 
 if __name__ == "__main__":

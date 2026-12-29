@@ -1626,6 +1626,17 @@ establishes the simulation despite an unrelated empty slot, and proves
 the earlier global initialization premise false. Calls with no
 separation duties still require their heap clauses.
 
+[The store valuation](DataCallStoreBinders.lean) assigns supported
+slots directly and binds vector dimensions separately. A symbolic
+default for an empty slot does not justify a read. [The source proof](DataCallOrigin.lean)
+locates the current instruction in the correct function, across nested
+calls, loops and returns. [The scan](DataCallScanBytes.lean) enumerates
+the direct call sites, recovering the site and array lengths without
+a path invariant. [The checker](DataCallScanVerify.lean) proves literal
+index bounds only against the matching array's recovered length.
+[The fixed swap](DataCallScanExample.lean) proves the exact return
+and the general call guarantees on the same decoded bytes.
+
 [The capacity probe](DataCallCapacityProbe.lean) exercises a guarded
 push on constructed Core. For each of six lengths it tries a full
 vector, one spare slot and maximum capacity with two byte values.
@@ -1648,8 +1659,15 @@ a temporary tree. It checks all 3,798 ordered function pairs, including
 202 self pairs, all seven lemma pairs, 16 specification rows and five
 type rows. The Windows examples have no predicate edges. The extra
 self-dependency case exercises rejection there. Six changes to the
-reference graphs must disagree at the edited positions. These comparisons
-leave correspondence with Rust on arbitrary inputs open.
+reference graphs must disagree at the edited positions. The comparison
+also checks [linear](ValidatorBridgeLinearity.lean) and [Copy](ValidatorBridgeCopy.lean)
+classifications on original types and two modified type tables. The
+5,028 results must agree, and the comparison must reject eight changed
+answers. [The drop proof](ValidatorBridgeDrop.lean) checks the exact
+retired owners. [The copy proof](ValidatorBridgeCopyRun.lean) covers
+local reads, projected loads, repetitions and slice extension under
+the two record formation premises. Correspondence with Rust on arbitrary
+inputs remains open.
 
 [The assignment check](ValidatorBridgePlaceStore.lean) retains a
 variant or vector-length fact only where the write cannot affect it.

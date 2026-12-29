@@ -52,6 +52,22 @@ MODULES = (
     "ValidatorBridgePlaceRead",
     "ValidatorBridgePlaceWrite",
     "ValidatorBridgePlaceStore",
+    "ValidatorBridgeLinearity",
+    "ValidatorBridgeLinearityStatic",
+    "ValidatorBridgeLinearityValues",
+    "ValidatorBridgeDiscard",
+    "ValidatorBridgeCopy",
+    "ValidatorBridgeCopyFormation",
+    "ValidatorBridgeCopyStatic",
+    "ValidatorBridgeCopyRun",
+    "ValidatorBridgeCopyCases",
+    "ValidatorBridgeDropPath",
+    "ValidatorBridgeDrop",
+    "ValidatorBridgeDropCases",
+    "DataBoxOracle",
+    "DataBoxOracleStep",
+    "ValidatorBridgeBox",
+    "ValidatorBridgeDiscardCases",
     "ValidatorBridgePlaceCases",
     "DataCallCapacity",
     "DataCallCapacityEffects",
@@ -65,8 +81,40 @@ MODULES = (
     "DataCallLocalContexts",
     "DataCallLocalHole",
     "DataCallLocalBytes",
+    "DataCallLocalMeasures",
+    "DataCallLocalPreconditions",
+    "DataCallLocalPreBytes",
+    "DataCallLocalPrePush",
+    "DataCallStoreView",
+    "DataCallStoreBinders",
+    "DataCallStoreFacts",
+    "DataCallStorePush",
+    "DataCallStoreSlice",
+    "DataCallStoreDisjoint",
+    "DataCallOriginStatements",
+    "DataCallOriginControl",
+    "DataCallOriginFrames",
+    "DataCallOrigin",
+    "DataCallArrayFacts",
+    "DataCallScanEmit",
+    "DataCallScanTable",
+    "DataCallScanGoals",
+    "DataCallScanBytes",
+    "DataCallScanWindows",
+    "DataCallScanRecords",
+    "DataCallScanVerify",
+    "DataCallStoreFixed",
+    "DataCallStoreFixedRunEffects",
+    "DataCallStoreFixedRun",
+    "DataCallScanFixed",
+    "DataCallScanExample",
+    "DataCallScanControls",
 )
 ROOTS = [
+    "ValidatorBridgeCopyCases",
+    "ValidatorBridgeDropCases",
+    "ValidatorBridgeBox",
+    "ValidatorBridgeDiscardCases",
     "DataCallContextBytes",
     "DataCallGenericRun",
     "DataCallGenericSlice",
@@ -77,8 +125,57 @@ ROOTS = [
     "ValidatorBridgePlaceCases",
     "DataCallCapacityLimits",
     "DataCallLocalBytes",
+    "DataCallLocalPrePush",
+    "DataCallStorePush",
+    "DataCallStoreSlice",
+    "DataCallStoreDisjoint",
+    "DataCallScanControls",
+    "DataCallScanWindows",
 ]
 CONCLUSIONS = {
+    "ValidatorBridge.Linearity.Copy": (
+        "searched inTable least survives check_iff flags allowedOf nested head child disjoint "
+        "taller change wrap derived admitted complete agrees duplicable localCopy projected "
+        "repeatMany extend"
+    ),
+    "ValidatorBridge.Linearity.Copy.Cases": (
+        "basics flagsNeeded fieldsNeeded enums operands loads values multiplicity"
+    ),
+    "ValidatorBridge.Linearity.Drops": (
+        "deeper stripped field element alternative projection ghost base atSpot admitted "
+        "extracted correct"
+    ),
+    "ValidatorBridge.Linearity.Drops.Cases": "root range index variant dereference exactOwners",
+    "ValidatorBridge.Linearity": (
+        "unfoldLinear found shortest available check_iff wrapper carry record variant refinement "
+        "staticFound staticComplete agrees clear admits_iff discarded box shared detach vecBound "
+        "truncate suffix boxInput refusal"
+    ),
+    "ValidatorBridge.Linearity.Cases": (
+        "direct nested task scalar owner inactive cycle handles missing boundary native carriedOwners "
+        "noLinear"
+    ),
+    "Raw.Full.Calls.Separation.Origin": "append stepForm stepAligned trace enclosing reached fromBytes",
+    "Raw.Full.Calls.Separation.Local.Pre.StoreView.Scan": (
+        "covers certified included correct known all_iff checked withSites fromBytes emptyScan "
+        "specEq declared sound valid verifiedBytes"
+    ),
+    "Raw.Full.Calls.Separation.Local.Pre.StoreView.FixedSwap": (
+        "generated accepted admissible checked invalid emptyFacts decoded emit declarations "
+        "asked fail scanned verified falseBound certified result swap onePastEffect canFinish "
+        "execution success cutoff onePast permutation passes missing modes swapped noFact"
+    ),
+    "Raw.Full.Calls.Separation.Local.Pre": (
+        "vectorLoan pair exactClauses clauses owes obliged fromBytes "
+        "Guarded.valid Guarded.missing Guarded.unguarded Guarded.full Guarded.describes "
+        "Guarded.locate Guarded.certified"
+    ),
+    "Raw.Full.Calls.Separation.Local.Pre.StoreView": (
+        "blankFits faithful sim binders measured describes owes obligedAt obliged fromBytes lengthFact knownFacts "
+        "Push.checked Push.path Push.reachedFacts Push.certified "
+        "Slice.checked Slice.holds Slice.reachedFacts Slice.certified "
+        "Disjoint.checked Disjoint.holds Disjoint.aliases Disjoint.reachedFacts Disjoint.certified"
+    ),
     "Raw.Full.Calls.Separation.Local": (
         "spotted ready reached exactRows atCall owes obliged fromBytes"
     ),
@@ -145,6 +242,27 @@ CONCLUSIONS = {
     ),
 }
 PROBES = {
+    "ValidatorBridgeCopyProbe": [
+        "Windows E0901: 15 tables, 1257 local and return types, 1144 Copy",
+        "Flipped struct flags: 1154 Copy, 12 changed positions",
+    ],
+    "DataCallScanProbe": [
+        "Array swap: 4 returns and 4 refusals, two obligations at caller 1 site 0.",
+        "Empty scan: mask (3 bodies)",
+        "Empty scan: divrem (6 bodies)",
+        "Empty scan: search (6 bodies)",
+        "Empty scan: transfer (5 bodies)",
+        "Empty scan: codec (6 bodies)",
+        "Empty scan: fill (5 bodies)",
+        "Empty scan: ledger (4 bodies)",
+        "Empty scan: octet (2 bodies)",
+        "Windows calls: 8 automatic, 15 full scans, 253 direct calls, 0 sites, 0 unsupported.",
+        "Generated 0 separation and 0 heap preconditions.",
+    ],
+    "ValidatorBridgeLinearityProbe": [
+        "Windows E0925: 1257 local and return types, 5 linear, 3 discard records",
+        "Marked structs: 1257 repeated type checks, 31 linear",
+    ],
     "ValidatorBridgeSpecProbe": [
         "Windows E0910: 15 packages, 16 specification functions, 3 specification edges",
         "Refinement dependencies: 5 type slots, 1 refinement definition, 0 predicate edges",
@@ -178,7 +296,7 @@ def check(args):
     known = {**subset.data_package.sources(), **subset.sources(subset.MODULES)}
     all_sources = {**known, **new, **probes}
     closure = machine.closure(all_sources, [*ROOTS, *probes])
-    parents = {n: s for n, s in closure.items() if n in known}
+    parents = {n: s for n, s in closure.items() if n in known and n not in new}
     machine.load_dependencies(tree, [args.checked.resolve()], parents)
     machine.replay(tree, new, args.jobs)
     targets = [

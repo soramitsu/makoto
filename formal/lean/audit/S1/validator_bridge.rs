@@ -1,18 +1,21 @@
-//! Compare all four call graph decisions with the Rust validator.
+//! Compare all four graph checks and linear and Copy types with the Rust validator.
+//! The edited copies exercise is_linear and is_copy without asking whether
+//! the changed declarations still define valid programs.
 //! For functions and lemmas, retain one source body and add a single
 //! return edge. The diagnostic E0910 is the observable. Other diagnostics
 //! on incomplete programs are expected. Unchanged inputs must pass all
 //! validation checks. Specification and predicate tables are public.
 use makoto_base::Span;
 use makoto_core::{
-    FnId, GhostKind, GhostStmt, LemmaId, Program, Site, Spec, SpecKind, Ty, TypeDef, TypeId,
+    FnId, GhostKind, GhostStmt, LemmaId, Program, Site, Spec, SpecKind, StructDef, Ty, TypeDef,
+    TypeId,
 };
 use makoto_validate::{
     build::{call, s_coerce},
     dependencies::spec_dependencies,
     predicate_cycles::predicate_dependencies,
     validate,
-    validate::E_CALL_GRAPH,
+    validate::{is_copy, is_linear, E_CALL_GRAPH},
 };
 use std::{collections::BTreeMap, env, fs, io, process};
 
@@ -36,7 +39,7 @@ fn compare(rows: &mut Rows, family: &str, p: &Program, i: usize, actual: Vec<usi
             .find(|j| !expected.contains(j))
             .or_else(|| expected.iter().find(|j| !actual.contains(j)))
             .expect("row contains a duplicate or is out of order");
-        eprintln!("{family} graph mismatch {} {i} {j}", p.package);
+        eprintln!("{family} row mismatch {} {i} {j}", p.package);
         process::exit(2);
     }
 }
@@ -150,6 +153,47 @@ fn declarations(rows: &mut Rows, p: &Program) -> (usize, usize) {
     (measures, coercions)
 }
 
+fn classifications(
+    rows: &mut Rows,
+    p: &Program,
+    names: (&str, &str),
+    edit: fn(&mut StructDef),
+    test: fn(&Program, &Ty) -> bool,
+) -> (usize, usize, usize) {
+    let mut changed = p.clone();
+    for ty in &mut changed.types {
+        if let TypeDef::Struct(record) = ty {
+            edit(record);
+        }
+    }
+    let (mut count, mut original, mut edited) = (0, 0, 0);
+    for (i, f) in p.fns.iter().enumerate() {
+        let mut first = Vec::new();
+        let mut second = Vec::new();
+        let types = f
+            .locals
+            .iter()
+            .map(|d| &d.ty)
+            .chain(std::iter::once(&f.ret));
+        for (j, ty) in types.enumerate() {
+            count += 1;
+            if test(p, ty) {
+                first.push(j);
+                original += 1;
+            }
+            if test(&changed, ty) {
+                second.push(j);
+                edited += 1;
+            }
+        }
+        first.reverse();
+        second.reverse();
+        compare(rows, names.0, p, i, first);
+        compare(rows, names.1, p, i, second);
+    }
+    (count, original, edited)
+}
+
 fn main() {
     let mut rows = Rows::new();
     for line in io::stdin().lines() {
@@ -167,10 +211,32 @@ fn main() {
     let (mut packages, mut function_count, mut lemma_count) = (0, 0, 0);
     let (mut function_pairs, mut lemma_pairs, mut mutations) = (0, 0, 0);
     let (mut specs, mut types, mut measures, mut coercions) = (0, 0, 0, 0);
+    let (mut positions, mut linear, mut marked) = (0, 0, 0);
+    let (mut copies, mut flipped) = (0, 0);
     for path in env::args().skip(1) {
         let p: Program = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         // Preserve the legacy scratch rule for 0.1 programs in this corpus.
         validate(&p).unwrap();
+        let (count, original, edited) = classifications(
+            &mut rows,
+            &p,
+            ("linear", "marked"),
+            |r| r.linear = true,
+            is_linear,
+        );
+        positions += count;
+        linear += original;
+        marked += edited;
+        let (again, original, edited) = classifications(
+            &mut rows,
+            &p,
+            ("copy", "flipped"),
+            |r| r.copy = !r.copy,
+            is_copy,
+        );
+        assert_eq!(count, again);
+        copies += original;
+        flipped += edited;
         let (pairs, edits) = functions(&mut rows, &p);
         function_pairs += pairs;
         mutations += edits;
@@ -185,6 +251,8 @@ fn main() {
         types += p.types.len();
     }
     assert!(rows.is_empty(), "unknown reference rows");
+    println!("Rust E0901: {positions} local and return types, {copies} Copy, {flipped} with flags flipped");
+    println!("Rust E0925: {positions} local and return types, {linear} linear, {marked} with structs marked");
     println!("Rust E0910: {packages} programs, {function_count} functions, {function_pairs} pairs, {mutations} reverse edges refused");
     println!("Verified {lemma_count} lemmas, {lemma_pairs} lemma pairs, {specs} specification rows and {types} predicate rows");
     println!("Rejected {measures} missing decreases and {coercions} predicate self-dependency");
