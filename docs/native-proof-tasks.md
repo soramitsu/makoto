@@ -37806,10 +37806,10 @@ allows equal levels on calls and lock callbacks. Both check targets
 and effects. The [pricing rule](../formal/lean/audit/S1/HostTaskAllowance.lean)
 reserves enough for a new worker even if it starts at tick zero.
 
-The kernel replay checked 8,094 declarations and 2,024 named conclusions
-in 593 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 8,331 declarations and 2,089 named conclusions
+in 628 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
-names. All 2,024 names were compared in order and deleting a target
+names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests
 also check group boundaries at 768, 769, 1,536 and 1,537 names. Strict descent passed 251 edges in 14 Windows packages.
 It refused recursive `workspace` and two inserted cycles in Echo.
@@ -38091,15 +38091,15 @@ sh "$audit/windows_receipts.sh" --work /tmp/windows-receipt-audit \
   --reviewed "$REVIEWED" --provider "$PROVIDER"
 ```
 
-This replay proved **810/847** published claims, including
-222/233 in Echo and all 119 in TLS. Use the matched ARM64 archives
+This replay proved **847/847** published claims, including
+all 233 in Echo and all 119 in TLS. Use the matched ARM64 archives
 from [run 238](https://github.com/soramitsu/makoto/actions/runs/52585055779)
 in a fresh work directory to include all 119 TLS questions.
 The local reports on the x64 and ARM64 artifacts matched at
-373, 436, 443, 559, 567, 589, 594, 607, 644, 716, 765 and 810 successes, with no lost identifiers.
+373, 436, 443, 559, 567, 589, 594, 607, 644, 716, 765, 810 and 847 successes, with no lost identifiers.
 All 847 candidates entered the sixteen selector checks. All 651
 receipts outside the contextual family passed. The contextual
-family passed 159 of 196. Replacing the weights with
+family passed all 196. Replacing the weights with
 zero or the conclusion with false failed for every success.
 [First-use length order](../formal/lean/audit/S1/HostMixedReceiptOrder.lean)
 closed the last 37 direct cases. [Decoded equations](../formal/lean/audit/S1/HostMixedReceiptModeled.lean)
@@ -38111,10 +38111,17 @@ six more contextual cases and five focused ones. This covers
 all 80 workspace claims. [The next 45 proofs](../formal/lean/audit/S1/HostMixedReceiptPublic.lean)
 closed the remaining focused and service cases as well as 15
 contextual questions. They include a regression for dependency
-batches with fewer than eight entries. The 37 open contextual
-cases concern Echo (11), ledger (8), fill (6), search (5), divrem
-(3), crypto (2), codec (1) and pair (1). A successful
-receipt does not establish the general generator theorem.
+batches with fewer than eight entries.
+
+[The last 37 contextual proofs](../formal/lean/audit/S1/HostMixedReceiptComplete.lean)
+cover Echo (11), ledger (8), fill (6), search (5), divrem (3),
+crypto (2), codec (1) and pair (1). The probe now rejects a package
+with even one open position. Checked projections use the recorded
+vectors as well as a semantic proof of the original claim. Under
+the decoded equations the remaining packet duties are exactly its
+internal claims. There are none for version two service rows. This
+result concerns published claims. Proving the generator correct for
+arbitrary decoded Core programs remains open.
 
 The same `task-levels` command runs the
 [configured listener and worker checks](../formal/lean/audit/S1/real_goals.md#echo-configuration-and-the-first-fork).

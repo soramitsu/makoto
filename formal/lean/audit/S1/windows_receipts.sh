@@ -60,7 +60,19 @@ modules='HostMixedPrintedObserver HostMixedPrintedRead DataPackageFiles
     HostMixedReceiptFresh HostMixedReceiptObserved HostMixedReceiptFields
     HostMixedReceiptComponents HostMixedReceiptBranchType HostMixedReceiptBranchFacts
     HostMixedReceiptBranchPlan HostMixedReceiptBranchChoice HostMixedReceiptDigitValues
-    HostMixedReceiptDigitReads HostMixedReceiptDigits HostMixedReceiptPublic'
+    HostMixedReceiptDigitReads HostMixedReceiptDigits HostMixedReceiptPublic
+    HostMixedReceiptBind HostMixedReceiptUniversal HostMixedReceiptInstances
+    HostMixedReceiptReadType HostMixedReceiptIndexedFacts HostMixedReceiptReadPlan
+    HostMixedReceiptIndexed HostMixedReceiptAbsent HostMixedReceiptAbsentMark
+    HostMixedReceiptReopen HostMixedReceiptAbsence HostMixedReceiptLookupAnswer
+    HostMixedReceiptLookupVars HostMixedReceiptLookupRead HostMixedReceiptLookupRows
+    HostMixedReceiptLookupPlan HostMixedReceiptLookup HostMixedReceiptOrderedReads
+    HostMixedReceiptDivision HostMixedReceiptDivisionPlan HostMixedReceiptOrderedPlan
+    HostMixedReceiptOrderedReplay HostMixedReceiptByteColumns HostMixedReceiptFillReads
+    HostMixedReceiptSavedBytes HostMixedReceiptFillWindow HostMixedReceiptByteReplay
+    HostMixedReceiptTruncatingRows HostMixedReceiptPrefixRows HostMixedReceiptTransferRows
+    HostMixedReceiptContextPlan HostMixedReceiptEchoCalls HostMixedReceiptEchoLoops
+    HostMixedReceiptEchoPlan HostMixedReceiptComplete'
 check_sources() {
     for module in $modules; do
         cmp "$here/$module.lean" "$checked/$module.lean"

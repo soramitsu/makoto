@@ -4687,12 +4687,12 @@ supplied the matching ARM64 reviewed and provider archives. Their
 847 receipts agree with x64 apart from the release base. The older
 113-question TLS fixture still fails the 119-question input check.
 The local Lean replays on native Windows artifacts proved the same
-373, 436, 443, 559, 567, 589, 594, 607, 644, 716, 765 and 810 claims on both platforms.
+373, 436, 443, 559, 567, 589, 594, 607, 644, 716, 765, 810 and 847 claims on both platforms.
 No earlier success reopened. The final reports match byte for byte.
 All 847 candidates across sixteen selectors enter the replay.
 All 651 receipts outside the contextual family passed, including all
-19 focused and 11 tree receipts. The remaining 37 questions are
-among the 196 contextual receipts.
+19 focused and 11 tree receipts. All 196 contextual receipts
+also passed.
 
 [Premise facts](HostMixedReceiptFacts.lean) added eight Echo bounds.
 [Operand selection](HostMixedReceiptOperands.lean) keeps the facts
@@ -4753,8 +4753,24 @@ cover the additional ledger and Echo projections.
 close 15 more contextual questions. [Additional service rules](HostMixedReceiptMisc.lean)
 check the original statement, selector, component metadata and
 ordered weights. [The combined check](HostMixedReceiptPublic.lean)
-retains earlier successes. It leaves contextual questions about
-lists, arithmetic and calls. Full Rust correspondence is open.
+retains earlier successes.
+
+[Indexed reads](HostMixedReceiptIndexed.lean), [search results](HostMixedReceiptLookup.lean)
+and [ordered reads](HostMixedReceiptOrderedReplay.lean) use the
+decoded definitions and original premises. [Byte operations](HostMixedReceiptByteReplay.lean)
+include prefix updates and the three ways a read can meet a fill
+window. [Truncation and transfers](HostMixedReceiptContextPlan.lean)
+and [Echo calls and loops](HostMixedReceiptEchoPlan.lean) replay
+the projected arithmetic in order. Each proof must still justify
+the original statement. A successful projection alone is insufficient.
+
+[The complete check](HostMixedReceiptComplete.lean) visits every
+position of the decoded question document. With the program and
+observer checked, canonical receipts in order and a meaning satisfying
+the decoded equations, this leaves exactly the internal duties of
+the generated packet. For version two service rows there are no
+such duties. The original observer and the correspondence between
+the Lean and Rust generators remain separate obligations.
 
 ### Echo configuration and the first fork
 

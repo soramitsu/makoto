@@ -1,4 +1,4 @@
-import HostMixedReceiptPublic
+import HostMixedReceiptComplete
 import Lean.Data.Json
 
 open Makoto.S1
@@ -241,7 +241,7 @@ private def checkBatches : IO Unit := do
       batches rows 40 [name 39] (List.range 39) == List.range 40 do
     throw (IO.userError "incomplete dependency chain or excessive premise budget")
 
-private def modeled : Receipts.Modeled := Receipts.Focus.combined
+private def modeled : Receipts.Modeled := Receipts.Subgoals.total
 
 private def checkMutation (p : Schema.Program) (c : Cert) (g : Ukehi.Claim)
     (raw : Bytes) : IO Unit := do
@@ -304,6 +304,11 @@ def main (paths : List String) : IO Unit := do
         (Receipts.receive d profile base rows.tail).isSome ||
         (Receipts.receive d profile [] rows).isSome ||
         (Receipts.receive d "" base rows).isSome then throw (IO.userError (pack ++ " controls"))
+    unless Receipts.Subgoals.complete p rows d ls do
+      for (c,i) in cs.zipIdx do
+        unless modeled.accepts p rows ls i do
+          throw (IO.userError s!"open receipt {pack} {i} {c.id}")
+      throw (IO.userError (pack ++ " incomplete"))
     let mut ids := []
     let mut considered := 0
     for (c,i) in cs.zipIdx do
@@ -313,13 +318,12 @@ def main (paths : List String) : IO Unit := do
       if possible then considered := considered + 1
       let some raw := rows[i]? | throw (IO.userError "missing evidence")
       let some (k,g) := ls[i]? | throw (IO.userError "missing statement")
-      if modeled.run p raw g then
-        unless possible do throw (IO.userError s!"unexpected selector {c.id}")
-        unless k.id == c.id do throw (IO.userError "mismatched goal")
-        checkMutation p c g raw
-        ids := c.id :: ids
-        IO.println s!"accepted {pack} {i} {c.id}"
-        (← IO.getStdout).flush
+      unless possible do throw (IO.userError s!"unexpected selector {c.id}")
+      unless k.id == c.id do throw (IO.userError "mismatched goal")
+      checkMutation p c g raw
+      ids := c.id :: ids
+      IO.println s!"accepted {pack} {i} {c.id}"
+      (← IO.getStdout).flush
     total := total + cs.length
     passed := passed + ids.length
     checked := checked + considered
