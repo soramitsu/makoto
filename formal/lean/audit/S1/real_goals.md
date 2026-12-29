@@ -1895,8 +1895,8 @@ Given the function slot, successful initialization and acceptance,
 limit, depth and evaluator fuel. The [example](ValidatorBridgeJoinBranchCases.lean)
 proves this for both values of the Boolean parameter.
 
-[The comparison](validator_join.sh) audits 60 named conclusions and
-771 theorem declarations including helpers. A disposable validator
+[The comparison](validator_join.sh) audits 72 named conclusions and
+843 theorem declarations including helpers. A disposable validator
 build compares all 4,225 ordered Rust joins of 65 optional states with
 the Lean results. It rejects an invented exit, five shortened state
 fields and a changed hole mark.
@@ -1925,7 +1925,22 @@ limit faults.
 continue and a break in 10 and 7 ticks. Rust agreed on all six
 programs, accepting one. The slot check accepted 12 of 74 executable
 bodies across nine Windows packages. No complete package passed
-this restricted check. Correspondence with Rust on arbitrary inputs
+this restricted check.
+
+[The call check](ValidatorBridgeJoinHost.lean) shares the control
+flow traversal across ordinary and host bodies. It delegates other
+operations to the selected rules. [Ordinary calls](ValidatorBridgeJoinCalls.lean)
+use the existing loan and constant byte rules. [The selection theorem](ValidatorBridgeJoinHostSlots.lean)
+requires a nonempty set of entries closed under direct calls. Whole
+mode checks that every executable body belongs to that set. The host
+guarantee uses admissible arguments, positive depth and arbitrary
+worlds, input tapes and driver fuel.
+
+[The probe](ValidatorBridgeJoinHostProbe.lean) checked 42 ordinary
+and 29 host bodies, including all bodies in 14 packages. It refused
+15 missing callees. Echo still excludes slots 7, 10 and 14, whose
+declarations use shared or task state. These are results for the
+modeled static checks. The comparison with Rust on arbitrary inputs
 remains open.
 
 [The assignment check](ValidatorBridgePlaceStore.lean) retains a

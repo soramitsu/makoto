@@ -34,7 +34,7 @@ for file in roots layers targets; do "$validator" join-plan "$file" >"$work/$fil
 "$package" collect "$work/roots" "$here" "$work" >"$work/modules"
 {
     cat "$work/layers"
-    printf '%s\n' ValidatorBridgeJoinProbe ValidatorBridgeJoinBranchProbe ValidatorBridgeJoinNestedProbe
+    printf '%s\n' ValidatorBridgeJoinProbe ValidatorBridgeJoinBranchProbe ValidatorBridgeJoinNestedProbe ValidatorBridgeJoinHostProbe
 } >"$work/local"
 while IFS= read -r module; do
     grep -Fqx "$module $module.lean" "$work/modules" || fail "missing join module $module"
@@ -73,6 +73,9 @@ done
 probe ValidatorBridgeJoinNestedProbe "$@" >"$work/selection" || { tail -c 3500 "$work/selection" >&2; exit 1; }
 cmp "$fixtures/nested.txt" "$work/selection" || fail 'changed slot coverage or execution cutoffs'
 cat "$work/selection"
+probe ValidatorBridgeJoinHostProbe "$@" >"$work/host-selection" || { tail -c 3500 "$work/host-selection" >&2; exit 1; }
+cmp "$fixtures/host.txt" "$work/host-selection" || fail 'changed call coverage or closure controls'
+cat "$work/host-selection"
 "$validator" join-rows "$work/joins" 11 >"$work/original-rows" || fail 'incomplete join table'
 "$validator" join-rows "$work/branches" 12 >"$work/original-branches" || fail 'incomplete branch table'
 

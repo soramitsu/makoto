@@ -23,7 +23,10 @@ def checkArms (check : Check) (arms : List SwitchArm) (moved : Bool) (t : Ty) (s
     let u ← arrive p f moved t s arm.pattern
     check arm.body u
 
-def inspect (check : Check) : StmtKind → St → Option Out
+abbrev Action := StmtKind → St → Option Out
+
+/-- Only the straight-line rules are supplied by the caller. -/
+def inspectWith (fallback : Action) (check : Check) : StmtKind → St → Option Out
   | .If c yes no,st => do
     let (t,u) ← operand p f st c
     guard (t = .Bool)
@@ -42,18 +45,22 @@ def inspect (check : Check) : StmtKind → St → Option Out
     let r ← iterate (round p f (check head) cond (check body)) (patience f) st
     let found ← gather r.leave
     return ⟨found,r.outs⟩
-  | k,st => Static.action p f k st
+  | k,st => fallback k st
 
-def scan : Nat → Check
+abbrev inspect := inspectWith p f (Static.action p f)
+
+def scanWith (visit : Check → Action) : Nat → Check
   | 0,_,_ => none
   | _+1,[],s => some ⟨some s,[]⟩
   | n+1,⟨k,_,_⟩::xs,s => do
-    let a ← inspect p f (scan n) k s
+    let a ← visit (scanWith visit n) k s
     match a.next with
     | none => guard xs.isEmpty; return a
     | some u =>
-      let b ← scan n xs u
+      let b ← scanWith visit n xs u
       return ⟨b.next,a.exits ++ b.exits⟩
+
+abbrev scan := scanWith (inspect p f)
 
 variable {p f} {check : Check}
 
@@ -74,7 +81,7 @@ theorem inspected (same : Checked p f check) (k : StmtKind) :
   intro st result ok
   cases k <;> try exact ok
   all_goals
-    simp only [inspect,Static.action,Option.bind_eq_bind,Option.bind_eq_some_iff,guarded,
+    simp only [inspect,inspectWith,Static.action,Option.bind_eq_bind,Option.bind_eq_some_iff,guarded,
       Option.pure_def,Option.some.injEq,Prod.exists] at ok ⊢
   case If cond yes no =>
     obtain ⟨t,u,get,v,ty,a,one,b,two,found,joined,rfl⟩ := ok
@@ -95,7 +102,7 @@ theorem scanned {n : Nat} : Checked p f (scan p f n) := by
     | nil => exact ok
     | cons x xs =>
       obtain ⟨k,site,span⟩ := x
-      simp only [scan,Static.block,Static.stmt,Option.bind_eq_bind,Option.bind_eq_some_iff] at ok ⊢
+      simp only [scan,scanWith,Static.block,Static.stmt,Option.bind_eq_bind,Option.bind_eq_some_iff] at ok ⊢
       obtain ⟨a,first,tail⟩ := ok
       refine ⟨a,inspected ih k first,?_⟩
       cases h : a.next with

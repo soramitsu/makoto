@@ -35969,8 +35969,8 @@ sh "$audit/validator_join.sh" --checked /tmp/s1-call-obligations \
   --work /tmp/s1-validator-join
 ```
 
-[The join audit](../formal/lean/audit/S1/validator_join.sh) checked 771
-theorem declarations including 60 named conclusions. [The merge proof](../formal/lean/audit/S1/ValidatorBridgeJoin.lean)
+[The join audit](../formal/lean/audit/S1/validator_join.sh) checked 843
+theorem declarations including 72 named conclusions. [The merge proof](../formal/lean/audit/S1/ValidatorBridgeJoin.lean)
 models the first mark retained per place, including conflicting
 duplicates. At a common continuation it permits a checked read or
 write from any modeled predecessor. A retained vector length alone
@@ -36003,9 +36003,16 @@ bodies in nine packages and **0 of 15** whole Windows packages.
 The two executions returned in 10 and 7 ticks. Rust agreed on the
 original and all five changed programs. Run
 `sh formal/native/s1_validator/test.sh` for the three saved tables
-and twelve changes. Calls and general loan states still need a
-broader transfer rule. The general link from Rust acceptance to
-this checker remains open.
+and twelve changes.
+
+The same audit now runs the [call and loan transfer](../formal/lean/audit/S1/ValidatorBridgeJoinHostSlots.lean).
+The modeled check accepted **71 of 74** bodies and every executable
+body in **14 of 15** packages. It covered 42 ordinary bodies and 29
+host bodies, including 13 of 16 in Echo. Omitting any of 15 required
+host callees failed. The check refused whole Echo and the additional
+slots 7, 10 and 14. Shared, atomic, mutex and task values, and a
+general link from Rust acceptance to the modeled static checks
+remain open.
 
 The call audit checked 5,889 theorem declarations. [The graph probe](../formal/lean/audit/S1/ValidatorBridgeProbe.lean)
 covered 202 functions and 162 edges across 15 Windows packages. It

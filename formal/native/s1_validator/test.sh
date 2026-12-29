@@ -97,6 +97,7 @@ gzip -dc "$here/fixture/rows.jsonl.gz" >joins
 gzip -dc "$here/fixture/branches.jsonl.gz" >branches
 gzip -dc "$here/fixture/nested.jsonl.gz" >nested
 cp "$here/fixture/nested.txt" selection
+cp "$here/fixture/host.txt" host-selection
 for key in roots layers targets; do "$bin" join-plan "$key" >"$key"; done
 for n in 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14; do
     case "$n" in 7|8|9|10|12) inputs=branches ;; 13|14) inputs=nested ;; *) inputs=joins ;; esac
