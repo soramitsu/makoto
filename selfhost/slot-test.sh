@@ -67,6 +67,12 @@ fn main() uses alloc {
     assert b[2] == usize::MAX;
     a[2] = 0;
     assert b[2] != a[2];
+    let mut words: Vec<u32> = vec_new();
+    let room = vec_try_reserve(&mut words, 1);
+    assert room;
+    vec_push(&mut words, u32::MAX);
+    let word: u32 = words[0];
+    assert word == u32::MAX;
 }
 MKT
 cat > "$tmp/byte128" <<'MKT'
@@ -142,7 +148,7 @@ while read -r source; do
     done
 done <<'BAD'
 fn main(){ let mut v:Vec<usize> = vec_new(); }
-fn main() uses alloc { let mut v:Vec<u32> = vec_new(); }
+fn main() uses alloc { let mut v:Vec<u32> = vec_new(); vec_push(&mut v,1usize); }
 fn main() uses alloc { let mut v:Vec<usize> = vec_new(); let x=v; }
 fn main() uses alloc { let mut v:Vec<usize> = vec_new(); let x:Vec<usize> = v; }
 fn main() uses alloc { let mut v:Vec<usize> = vec_new(); v=vec_new(); }
@@ -185,4 +191,4 @@ mod a; fn main(){} #file a pub fn f(){} #spec a pub fn f(,);
 mod a; fn main(){} #file a pub fn f(x:u8,){} #spec a pub fn f(x:usize);
 mod a; fn main(){} #file a pub fn f(x:u8,y:u8){} #spec a pub fn f(x:u8,);
 BAD
-echo 'Vec<usize>, scalar u128 loans and vector slices passed 10 traps and 43 refusals.'
+echo 'Vec<usize>, Vec<u32>, scalar u128 loans and vector slices passed 10 traps and 43 refusals.'

@@ -8,7 +8,7 @@ trap 'exit 1' HUP INT TERM
 fail() { printf 'Proof snapshots of borrowed records failed (%s)\n' "$1" >&2; exit 1; }
 build() {
     "$1" < "$2" > "$work/test.c" || fail "$2"
-    set -- -std=c11 -Werror=return-type -O1
+    set -- -std=c11 -Werror=return-type -Werror=incompatible-pointer-types -O1
     if [ "${SANITIZE:-0}" = 1 ]; then
         set -- "$@" -fsanitize=address,undefined -fno-sanitize-recover=all
     fi
@@ -68,6 +68,7 @@ for change in 's/older: Cell/older: Other/' \
     's/changed(before, r)/changed(missing, r)/' \
     's/r.count += 1;/before.count += 1;/' \
     's/r.count += 1;/r.count = before.count;/' \
+    's/r.count += 1;/r.count += before[0].len();/' \
     's/r.count += 1;/let escape: Cell = before;/'
 do
     mutate "$change"
@@ -76,4 +77,4 @@ do
         [ "$rc" = 1 ] || fail "$change"
         grep -q "unsupported or invalid" "$work/error" || fail "diagnostic $change"
 done
-echo "Proof snapshots of borrowed records passed both modes, 3 traps and 8 refusals."
+echo "Proof snapshots of borrowed records passed both modes, 3 traps and 9 refusals."
