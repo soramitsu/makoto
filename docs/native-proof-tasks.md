@@ -19843,6 +19843,25 @@ updates to the elements. Other postconditions require separate proofs.
 
 #### Windows entry safety and shared wrappers
 
+For a fresh replay use a new work directory, a fixed compiler and
+both sets of release archives from the same Windows target. Put the
+pinned Lean tools, `leanchecker` and Cargo on `PATH`.
+
+```sh
+python3 -B "$audit/windows_safety.py" --jobs 3 --work /tmp/s1-windows-safety \
+  --compiler "$PWD/target/release/makotoc" \
+  --reviewed "$REVIEWED" --provider "$PROVIDER"
+```
+
+[The driver](../formal/lean/audit/S1/windows_safety.py) rebuilds the
+383 Lean prerequisites before comparing all 847 questions across 15
+packages. It checks the selected bodies, calls and heap budgets, then
+writes the accepted and excluded slots to `entries/entries.json`.
+The comparison checks that the questions match the release. Entry
+safety has the narrower coverage described below.
+
+To run individual stages with their checked inputs, use these commands.
+
 ```sh
 python3 -B "$audit/entry_safety.py" --work /tmp/s1-entry-safety \
   --calls /tmp/s1-call-obligations --stack /tmp/s1-heap-stack \
