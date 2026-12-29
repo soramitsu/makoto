@@ -78,6 +78,8 @@ cat > "$tmp/direct" <<'MK'
 #[derive(Copy)]
 pub enum Band { Low, High }
 #[derive(Copy)]
+pub enum Interval { Bounds(u8, u8) }
+#[derive(Copy)]
 struct Pair { active: bool, value: u32 }
 fn classify(n: u8) -> Option<Band> {
     Some(match n { 1 => Band::Low, 0xffu8 => Band::High, _ => Band::Low })
@@ -108,6 +110,10 @@ fn main() {
     let mut value = Band::Low;
     value = match c { Some(x) => x, None => Band::Low };
     assert value == Band::High;
+    let interval = Interval::Bounds(1, 255);
+    match interval {
+        Interval::Bounds(low, high) => { assert low == 1 && high == 255; }
+    }
     let row = Pair { value: 4, active: true };
     assert row.active && row.value == 4;
     let pair = bytes(8);
@@ -161,7 +167,7 @@ reject wrong-size 'fn f() -> Option<[u8;2]> { Some([1u8]) } fn main() {}'
 reject bad-payload 'fn f() -> Option<[u8;2]> { Some([1u16,2]) } fn main() {}'
 reject bad-equality 'fn main() { let x: Option<[u8;2]> = None; assert x == Some([1u8]); }'
 reject unsupported-derive '#[derive(Clone)] pub enum Band { Low } fn main() {}'
-reject unsupported-variant '#[derive(Copy)] pub enum Band { Low(u8,u8) } fn main() {}'
+reject missing-variant-field '#[derive(Copy)] pub enum Interval { Bounds(u8, u8) } fn main() { let x = Interval::Bounds(1); }'
 reject missing-field '#[derive(Copy)] struct X { a:u8, b:u8 } fn main() { let x = X { b:1 }; }'
 reject duplicate-field '#[derive(Copy)] struct X { a:u8, b:u8 } fn main() { let x = X { b:1, b:2 }; }'
 reject immutable-assignment 'fn main() { let x = 0u8; let a = Some(1u8); x = match a { Some(v) => v, None => 2 }; }'
