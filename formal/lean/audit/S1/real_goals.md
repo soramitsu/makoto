@@ -3096,6 +3096,18 @@ uses the worker's actual cell and replays 178 transitions with one
 same schedule. A general refinement to live listener execution and
 scheduler fairness remain open.
 
+[The complete-line proof](HostCellCompleteProgram.lean) uses a local
+positive read containing a newline. The parser and seven charged
+caller instructions share the original worker budget. On a successful
+call the suspended sender owns the progress record, borrows the
+buffer and saves both callers. [The continuation](HostCellCompleteReport.lean)
+checks the first activation against the independently budgeted drain.
+The final report counts the input, a prefix sent and the attempts.
+Publication requires the lock and the callback's own preconditions.
+[The probe](HostCellCompleteProbe.lean) checks the original clock in
+both orders, including four returns at tick 62 followed by a cutoff
+at tick 64. It rejects 12 malformed entries and 14 short clocks.
+
 ## Package checks for boxes and vectors
 
 [The step comparison](HostHeapStepBudget.lean) applies to every

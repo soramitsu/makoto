@@ -14,6 +14,7 @@ ROOTS = [
     "HostCellRunBoth",
     "HostCellDeclineBytes",
     "HostCellFiniteRetryBytes",
+    "HostCellCompleteReport",
     "HostEchoListenContract",
     "HostCellLifetimeProbe",
     "HostCellRetireExit",
@@ -155,6 +156,11 @@ PENDING = [
     "HostEchoListenContract",
     "HostCellBufferAction",
     "HostCellBufferProgram",
+    "HostCellCompleteControl",
+    "HostCellCompleteEntry",
+    "HostCellCompleteProgram",
+    "HostCellCompleteFirst",
+    "HostCellCompleteReport",
 ]
 STEP = "HostLive.StaticFlow.CellStep"
 ACCEPT = STEP + ".Mutex.Accept"
@@ -162,6 +168,9 @@ TARGETS = {
     "Raw": (
         "continuedStep continuedRun withinBudget returnedBound continuedBound runBound "
         "stepEither runEither insufficient"
+    ),
+    ACCEPT + ".Complete": (
+        "control line Line.readyToSend reached classified localRun fromBytes first verified join continueFromBytes"
     ),
     ACCEPT + ".Finite.Trace": "ordinary setup visit toSpawn",
     ACCEPT + ".Finite.Ending": "post ordinary afterGrant ended resultAt execution fromBytes",
@@ -240,6 +249,11 @@ TARGETS = {
     "toPath continuation original allowance scheduledAllowance Allowance.whole",
 }
 CONTROLS = {
+    "HostCellCompleteProbe": [
+        "Echo complete: 12 sender calls at ticks 48 and 61, 2 parser cutoffs in both orders.",
+        "Echo complete: 4 returns at tick 62, 8 sender cutoffs and 4 caller cutoffs at 64.",
+        "Echo complete: 12 invalid inputs and 14 short worker clocks rejected.",
+    ],
     "HostCellFiniteLateProbe": [
         "Echo late poll loaded 1 before worker return, deposited a permit and cleared both cells.",
         "Both late orders preserved the parent and refused a repeat worker turn.",

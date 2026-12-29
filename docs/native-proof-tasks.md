@@ -19913,7 +19913,7 @@ python3 -B "$audit/echo_dispatch.py" --jobs 3 --work /tmp/s1-echo-dispatch \
 ```
 
 [The dispatch audit](../formal/lean/audit/S1/real_goals.md#echo-first-accept-and-worker-dispatch)
-checked 2,542 theorem declarations and 25 executable probes. After two
+checked 2,645 theorem declarations and 26 executable probes. After two
 grants, the parent takes 26 ordinary transitions to the first launch.
 The same scheduler handles refusal and grant. On grant, task 2 enters
 function 7 with both shared handles. The independent raw control replay
@@ -20016,9 +20016,21 @@ word from the worker's final table and returns zero after 178 raw
 transitions and 138 ticks. The probes checked 12 wake paths, four
 sufficient budgets, all 138 smaller ones, five cursors and two wrong
 continuations. Scheduling, cooperative wake and registry reclamation
-remain separate models. Still open are complete lines through the worker
-update and general scheduling and inputs. Echo remains outside the
-complete package count.
+remain separate models.
+
+[Complete input lines](../formal/lean/audit/S1/HostCellCompleteProgram.lean)
+use the first newline of an admitted positive read. In both task
+orders, the worker either exhausts its 64 ticks in the parser or
+caller, or lends the whole buffer and the progress record to the
+sender. [The continuation](../formal/lean/audit/S1/HostCellCompleteReport.lean)
+matches that first activation to the send, shift and writeback proofs
+with separate budgets. Publishing the resulting counts requires
+lock acquisition and a valid callback state. Of 14 scheduled runs,
+two stopped in the parser and 12 reached the sender at tick 48 or 61.
+Eight stopped inside it. Four returned at tick 62 and stopped at site
+38 two ticks later. None reached publication on that clock. General
+execution through the update, scheduling and host inputs remain open.
+Echo remains outside the complete package count.
 
 ### Remaining source-soundness work
 
