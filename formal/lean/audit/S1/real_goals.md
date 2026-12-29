@@ -3297,6 +3297,19 @@ for the return. [The probe](DataErasedRuntimeProbe.lean) also tests
 execution through arbitrary outer-block proof sites while keeping
 the original callee bodies and failure locations.
 
+[The stack theorem](DataErasedTableEntry.lean) handles those sites
+throughout a selected closure of ordinary calls. It proves return
+on the original Core from valid questions, admissible input, entry
+requirements and checked call levels for a terminating entry.
+[The signed verifier](DataErasedShapes.lean) checks the two
+[specification bodies](DataErasedEquations.lean) and discharges the
+78 questions at prost slots 9, 10, 11, 12, 15, 17, 41, 42 and 44.
+The three round trips return `true` on every in-range input with
+sufficient depth, steps and evaluation fuel. [The probe](DataErasedTableProbe.lean)
+also checks a three-level call with interleaved lemma calls.
+Other ghost bindings, quantified proofs and arbitrary specification
+functions remain outside this check.
+
 [The entry theorem](HostCellJoinedProgram.lean) connects that
 scheduler to the real ordinary entry at slot 10. It uses the
 [engine step](HostCellJoinedStep.lean) until the statistics

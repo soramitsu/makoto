@@ -2,7 +2,7 @@
 
 Use the pinned Lean and an offline Cargo cache. Set KAMOTSU to the matching
 compiler driver, or supply prebuilt S1_PACKAGE and S1_CALLS. Without --proof,
-the audit replays all DataBytes dependencies from source.
+the audit replays all byte, call and obligation dependencies from source.
 """
 
 import argparse
@@ -15,7 +15,8 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[3]
-PROOF = "DataErasedMatchCalls"
+PROOF = "DataErasedShapes"
+PARENTS = ("DataBytes", "DataGoalReturn", "DataCallPlaces", "DataGoalMeaning")
 TARGETS = (
     "joined",
     "checked",
@@ -68,6 +69,58 @@ TARGETS = (
     "Interleaved.verified",
     "Interleaved.entry",
     "Interleaved.fromBytes",
+    "Interleaved.Table.retained",
+    "Interleaved.Table.restored",
+    "Interleaved.Table.fitsEq",
+    "Interleaved.Table.lendEq",
+    "Interleaved.Table.prepareEq",
+    "Interleaved.Table.shapeEq",
+    "Interleaved.Table.finishEq",
+    "Interleaved.Table.answerEq",
+    "Interleaved.Table.invokeEq",
+    "Interleaved.Table.reaches",
+    "Interleaved.Table.performed",
+    "Interleaved.Table.planEq",
+    "Interleaved.Table.both",
+    "Interleaved.Table.nextTable",
+    "Interleaved.Table.effectEq",
+    "Interleaved.Table.pairedTable",
+    "Interleaved.Table.entry",
+    "Interleaved.Table.followsCode",
+    "Interleaved.Table.calleeSlots",
+    "Interleaved.Table.correct",
+    "Interleaved.Table.safeCalls",
+    "Interleaved.Table.terminates",
+    "Interleaved.Table.totalStack",
+    "Interleaved.Table.atMember",
+    "Interleaved.Table.accepted",
+    "Interleaved.Table.bodyRow",
+    "Interleaved.Table.layers",
+    "Interleaved.Table.coverage",
+    "Interleaved.Table.generated",
+    "Interleaved.Table.safeTable",
+    "Interleaved.Table.totalTable",
+    "Interleaved.Table.fromBytes",
+    "Interleaved.Table.connected",
+    "Interleaved.Table.decided",
+    "Interleaved.Table.checkedRows",
+    "Interleaved.Table.transfer",
+    "Interleaved.Table.returnsTrue",
+    "Interleaved.Table.verified",
+    "Interleaved.Table.unsigned",
+    "Interleaved.Table.Shapes.Pattern.sound",
+    "Interleaved.Table.Shapes.checked",
+    "Interleaved.Table.Shapes.bounded",
+    "Interleaved.Table.Shapes.zzValue",
+    "Interleaved.Table.Shapes.unzzValue",
+    "Interleaved.Table.Shapes.judgedCases",
+    "Interleaved.Table.Shapes.intEq",
+    "Interleaved.Table.Shapes.rendered",
+    "Interleaved.Table.Shapes.equations",
+    "Interleaved.Table.Shapes.sound",
+    "Interleaved.Table.Shapes.allRows",
+    "Interleaved.Table.Shapes.independent",
+    "Interleaved.Table.Shapes.verified",
 )
 
 MANIFEST = """[package]
@@ -113,9 +166,12 @@ def prepare_core_stack():
 
 
 def driver(name, tree):
-    return os.environ.get(name.upper()) or subprocess.check_output(
-        ["sh", HERE / "service_build.sh", name, tree], encoding="utf-8"
-    ).strip()
+    return (
+        os.environ.get(name.upper())
+        or subprocess.check_output(
+            ["sh", HERE / "service_build.sh", name, tree], encoding="utf-8"
+        ).strip()
+    )
 
 
 def write_names(path, items):
@@ -128,7 +184,7 @@ def replay(tree, proof, jobs):
     calls = driver("s1_calls", tree)
     logs = tree / "logs"
     logs.mkdir()
-    roots = write_names(logs / "parents", ["DataBytes"])
+    roots = write_names(logs / "parents", PARENTS)
     listing = subprocess.check_output(
         [package, "collect", roots, HERE, tree], encoding="utf-8"
     )
@@ -146,9 +202,7 @@ def replay(tree, proof, jobs):
     printer = (
         "import DataGoalGen\n"
         + "open Makoto.S1.Schema Makoto.S1.Raw Makoto.S1.Raw.Full Makoto.S1.Raw.Full.Goal\n"
-        + fragment(
-            "DataGoalVM.lean", "private def spelled ", "private def functions "
-        )
+        + fragment("DataGoalVM.lean", "private def spelled ", "private def functions ")
         + "def erasedRows := shown\n"
     )
     (tree / "ErasedPrinter.lean").write_text(printer, encoding="utf-8")
@@ -303,7 +357,7 @@ def interleaved_edits(tree, compiled):
         yield path
 
 
-def production(tree, jobs, prost, echo, fixture, branch, amount, mixed):
+def production(tree, jobs, prost, echo, fixture, branch, amount, mixed, nested):
     source = tree / "source"
     source.mkdir()
     for rel in (
@@ -347,6 +401,8 @@ def production(tree, jobs, prost, echo, fixture, branch, amount, mixed):
         (branch, ["5"]),
         (amount, ["15"]),
         (mixed, ["5"]),
+        (nested, ["5", "6", "7"]),
+        (prost, ["9", "10", "11", "12", "15", "17"]),
     ]:
         rows.extend(
             subprocess.check_output(
@@ -372,13 +428,17 @@ def check(args):
     fixture = compile_package(tree, compiler, "ghostarms", "DataErased")
     branch = compile_package(tree, compiler, "ghostruntime", "DataErasedRuntime")
     mixed = compile_package(tree, compiler, "ghostmatch", "DataErasedMatch")
+    nested = compile_package(tree, compiler, "ghosttable", "DataErasedTable")
     original = (prost, amount, echo, fixture)
     changes = list(edits(tree, fixture))
     mixed_changes = list(interleaved_edits(tree, mixed))
     files = {
-        p: p.read_bytes() for p in (*original, branch, mixed, *changes, *mixed_changes)
+        p: p.read_bytes()
+        for p in (*original, branch, mixed, nested, *changes, *mixed_changes)
     }
-    expected = production(tree, args.jobs, prost, echo, fixture, branch, amount, mixed)
+    expected = production(
+        tree, args.jobs, prost, echo, fixture, branch, amount, mixed, nested
+    )
     rows = execute(tree, "DataErasedProbe.lean", *original)
     runtime = execute(
         tree, "DataErasedRuntimeProbe.lean", fixture, branch, amount, *changes
@@ -394,19 +454,28 @@ def check(args):
         "27 matched returns, 81 matched limits, 8 rejected edits and 16 edited runs"
     )
     require(interleaved and interleaved[-1] == paired, "projected execution changed")
+    table = execute(tree, "DataErasedTableProbe.lean", nested, prost)
+    signed = (
+        "93 proved, 6 verified entries, 39 matched returns, 117 matched limits, "
+        "12 fixture controls, 78 false claims, 59 missing hypotheses, 2 exchanged bodies "
+        "and 3 changed returns rejected"
+    )
+    require(table and table[-1] == signed, "call closure results changed")
     require(
-        rows + runtime[:-1] + interleaved[:-1] == expected and len(expected) == 108,
+        rows + runtime[:-1] + interleaved[:-1] + table[:-1] == expected
+        and len(expected) == 177,
         "ordered Ukehi obligations changed",
     )
     require(
         all(p.read_bytes() == data for p, data in files.items()), "changed Core bytes"
     )
     print(
-        "100 Ukehi rows matched, 7 additional nested sites, 24 scalar goals proved, "
+        "160 Ukehi rows matched, 7 additional nested sites, 24 scalar goals proved, "
         "4 executions and 22 rejected edits"
     )
     print(summary)
     print(paired)
+    print(signed)
 
 
 if __name__ == "__main__":
@@ -419,7 +488,7 @@ if __name__ == "__main__":
         "--compiler", type=Path, required=True, help="makotoc executable"
     )
     parser.add_argument(
-        "--proof", type=Path, help="reuse trusted DataBytes objects from data_package.sh"
+        "--proof", type=Path, help="reuse trusted package objects from data_package.sh"
     )
     parser.add_argument(
         "--echo", type=Path, required=True, help="Windows echo canonical Core"

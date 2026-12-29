@@ -34246,15 +34246,38 @@ statements in the outer block. It projects only the initial cursor
 and keeps the original callee bodies. The probe matched 27 returns
 and 81 limits, rejected eight edits and compared 16 edited runs.
 
-The audit checked 237 declarations. The production printer and the
-Lean generator agreed on 100 ordered body questions, including 30 for
-prost slots 41, 42 and 44, 40 for Echo, 11 for `amount::digit_count`
-and 19 across the three fixtures. The probes checked seven further
+[The stack proof](../formal/lean/audit/S1/DataErasedTableRun.lean)
+projects the proof sites in every function. It preserves calls, returns,
+resource failures and the execution history. [The entry theorem](../formal/lean/audit/S1/DataErasedTableEntry.lean)
+checks a selected set of bodies and their call levels, then restores the
+full declaration table. It uses admissible arguments, entry requirements,
+valid generated questions and an entry without divergence permission.
+With enough resources it proves termination, the projected contracts
+and the runtime ownership guarantee on the original Core.
+
+[The signed verifier](../formal/lean/audit/S1/DataErasedShapes.lean)
+discharges all 78 questions for three prost round trips and their six
+callees. [The equations](../formal/lean/audit/S1/DataErasedEquations.lean)
+check the original `zz` and `unzz` bodies. For every in-range input,
+slots 41, 42 and 44 return `true` with sufficient resources. Their
+postconditions hold for every interpretation of the remaining
+specification functions. [The nested fixture](../formal/lean/audit/S1/DataErasedTable.mkt)
+adds three `u32` entries with 12 body questions and three lemma laws.
+[The stack probe](../formal/lean/audit/S1/DataErasedTableProbe.lean)
+compared 39 returns and 117 resource limits. It rejected 12 fixture
+controls, 78 false claims, 59 cases with missing hypotheses, two
+exchanged specification bodies and three changed returns. The other
+19 prost claims establish that constant divisors are nonzero.
+
+The audit checked 623 theorem declarations. The production printer and
+the Lean generator agreed on 160 ordered body questions, including
+78 for prost, 40 for Echo, 11 for `amount::digit_count`
+and 31 across the four fixtures. The probes checked seven further
 branch sites, 24 scalar goals, four executions and 22 rejected edits.
 [The runtime probe](../formal/lean/audit/S1/DataErasedRuntimeProbe.lean)
 checked 196 returns, 1,316 budget limits and 75 digit counts. It
 rejected 14 edits that still decoded. The compiler replayed 1,408
-prost, 502 amount and 25 fixture obligations. The digit-count checks
+prost, 502 amount and 39 fixture obligations. The digit-count checks
 leave its general validity proof open. General bindings inside proof
 blocks, assumptions, quantification, pattern matching and the package
 proofs for these libraries also remain open.
