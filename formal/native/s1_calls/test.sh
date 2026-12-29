@@ -634,6 +634,15 @@ sed 's/6 code edits/5 code edits/' partition >bad
 reject probe heap-bounds HostLoanPartitionProbe bad
 reject probe heap-bounds HostLoanPartitionProbe recurbox
 reject probe heap-bounds HostHeapRecurProbe partition
+printf '%s\n' 'Split loans, 9 bodies, 4 example returns, 36 merges, 5 edits refused, 3 offsets checked, bounds, overflow and 3 cutoffs' >split
+"$bin" probe heap-bounds HostLoanSplitProbe split >result
+test "$(cat result)" = ok
+sed 's/36 merges/35 merges/' split >bad
+reject probe heap-bounds HostLoanSplitProbe bad
+sed 's/5 edits/4 edits/' split >bad
+reject probe heap-bounds HostLoanSplitProbe bad
+reject probe heap-bounds HostLoanSplitProbe partition
+reject probe heap-bounds HostLoanPartitionProbe split
 
 printf 'Root\0import Base Local\n\0Base\0import Init\n\0' >basis
 printf 'import Base\n' >Local.lean

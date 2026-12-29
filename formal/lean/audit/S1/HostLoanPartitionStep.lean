@@ -1,4 +1,4 @@
-import HostLoanPartition
+import HostLoanOffset
 
 /-! Propagate the input of each successfully executed check. Both range
     operands are read before either destination is updated. Unknown writes
@@ -12,6 +12,8 @@ set_option maxRecDepth 8192
 def carry (src : Sources) : StmtKind → Option Sources
   | .Let i (.Len _) => some (update src i none)
   | .Let i (.Use o) => if reads o then some (update src i (source src o)) else none
+  | .Let i (.Binary op a b) =>
+    if reads a && reads b then some (update src i (offset src op a b)) else none
   | .BoundsCheck i o _ => if reads o then some (update src i (source src o)) else none
   | .RangeCheck _ lo hi i j =>
     if reads lo && reads hi then some (update (update src i (source src lo)) j (source src hi))
@@ -70,6 +72,18 @@ theorem carried (tracked : Tracks src v s.live.store) (next : carry src x.kind =
       obtain ⟨_,_,_,_,_,⟨_,_,get,_,put,rfl⟩,rfl⟩ := ok
       obtain ⟨rfl,a⟩ := read tracked (by assumption) get
       exact ⟨rfl,write tracked a put⟩
+    case Binary op a b =>
+      simp only [carry] at next
+      split at next <;> try contradiction
+      rename_i safe
+      cases next
+      obtain ⟨left,right⟩ := Bool.and_eq_true_iff.mp safe
+      simp only [perform,inside,Full.perform,compute,bindOk,mustOk,reqOk,pureOk,
+        Prod.exists,Prod.mk.injEq] at ok
+      obtain ⟨_,_,_,_,_,⟨_,_,⟨_,_,aRead,_,_,bRead,_,derived,rfl,rfl⟩,_,put,rfl⟩,rfl⟩ := ok
+      obtain ⟨rfl,base⟩ := read tracked left aRead
+      obtain ⟨rfl,constant⟩ := read tracked right bRead
+      exact ⟨rfl,write tracked (shifted base constant derived) put⟩
   case BoundsCheck =>
     simp only [carry] at next
     split at next <;> try contradiction

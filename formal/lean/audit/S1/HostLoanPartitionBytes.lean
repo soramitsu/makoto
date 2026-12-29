@@ -54,6 +54,19 @@ theorem verifiedBytes (ok : checkedCore bs depth = some p) (index : p.fns[fid]? 
   obtain ⟨read,accept,all⟩ := checked ok
   exact ⟨uniqueAt read,fromBytesAt read lends accept index body good fun _ _ begins => paidCalls all begins⟩
 
+theorem admitted {input : Oracle} (accept : accepts rule p = true) (all : All p)
+    (index : p.fns[fid]? = some f) (body : f.body = some code) (good : Admissible p f args) :
+    ((∃ out, enter p fid args b n input = .success out ∧
+      Ensures p fid args b n out input ∧ Lengths p f args out) ∨
+    ∃ why i ticks, enter p fid args b n input = .rejected why i ticks ∧
+      why ∈ [Fault.bounds,.overflow,.divZero,.shift,.variant,.unreachable,.limit]) := by
+  rcases outcome (b := b) (n := n) (input := input) lends accept index body good
+      (fun _ _ begins => paidCalls all begins) with ⟨out,done⟩ | bad
+  · obtain ⟨g,c,m,begins,_⟩ := Calls.opened done
+    obtain rfl : g = f := Option.some.inj (begins.2.1.symm.trans index)
+    exact .inl ⟨out,done,ensured done,lengths lends accept begins (paidCalls all begins) done⟩
+  · exact .inr bad
+
 theorem withInput {input : Oracle} (ok : checkedCore bs depth = some p)
     (index : p.fns[fid]? = some f) (body : f.body = some code) (good : Admissible p f args) :
     (∀ q, Represents bs q ↔ q = p) ∧
@@ -62,16 +75,11 @@ theorem withInput {input : Oracle} (ok : checkedCore bs depth = some p)
     ∃ why i ticks, enter p fid args b n input = .rejected why i ticks ∧
       why ∈ [Fault.bounds,.overflow,.divZero,.shift,.variant,.unreachable,.limit]) := by
   obtain ⟨read,accept,all⟩ := checked ok
-  refine ⟨uniqueAt read,?_⟩
-  rcases outcome (b := b) (n := n) (input := input) lends accept index body good
-      (fun _ _ begins => paidCalls all begins) with ⟨out,done⟩ | bad
-  · obtain ⟨g,c,m,begins,_⟩ := Calls.opened done
-    obtain rfl : g = f := Option.some.inj (begins.2.1.symm.trans index)
-    exact .inl ⟨out,done,ensured done,lengths lends accept begins (paidCalls all begins) done⟩
-  · exact .inr bad
+  exact ⟨uniqueAt read,admitted accept all index body good⟩
 
 #print axioms lends
 #print axioms checked
 #print axioms verifiedBytes
+#print axioms admitted
 #print axioms withInput
 end Makoto.S1.Raw.Full.Calls.Partition

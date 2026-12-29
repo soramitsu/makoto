@@ -5055,6 +5055,24 @@ this result. Run the [probe](HostLoanPartitionProbe.lean) with
 The same eight of the 15 Windows packages pass this rule and the
 previous static rule.
 
+### Index offsets and the split example
+
+[The offset rule](HostLoanOffset.lean) compares two indices based
+on one slot after adding or subtracting a constant. It uses the
+result of the checked arithmetic step. An overflow stops execution
+before the call. [The table theorem](HostLoanPartitionTable.lean)
+applies the separation proof to a decoded program with ghost steps.
+It transports the result back to the original call, retaining the
+fault site and tick count. The theorem concerns runtime locations.
+Static assertions still need their own proofs.
+
+Run the [split probe](HostLoanSplitProbe.lean) under `heap-bounds`.
+It checks all nine bodies of [split](../../../../examples/0.2/split),
+including two quantified ghost assertions in the input program.
+It compares four example results and 36 merges including empty
+inputs and duplicate elements. Offset tests cover successful calls,
+bounds, overflow and resource cutoffs.
+
 [The box package check](HostHeapSeriesPackage.lean) covers all
 executable functions. Direct allocations need depth one. A helper
 call requires depth two. [At depth one](HostHeapShallow.lean) the
