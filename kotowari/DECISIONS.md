@@ -1693,6 +1693,33 @@ actix-web, tokio, reqwest and serde code, with Kasumi as the only state store.
   for background jobs (tokio, under actix-server, registers through
   signal-hook-registry, which installs its `SA_RESTART` handler whatever the previous
   action was; the port keeps that behaviour).
+- **D-217. TLS releases on macOS and Linux link one static OpenSSL that the compiler
+  names.** A release that needed TLS or OpenSSL-backed cryptography was refused on both
+  systems (`K0102`): the installed OpenSSL has no fixed content, was built for the macOS
+  it was installed on, and imports the dynamic loader and other functions no recipe
+  permits. Linux had no OpenSSL input at all, so a TLS program could not even be built
+  there. Now `MAKOTO_UNIX_CRYPTO` names a directory with OpenSSL's headers, its two static
+  archives and a `provider.lock`, and the recipes `cc-macos-arm64/3`,
+  `cc-linux-x86_64-musl/3` and `cc-linux-arm64-musl/3` link it. The source pin is the one
+  the Windows provider uses. A program that links no TLS or cryptographic operation keeps
+  recipe `/2` and its bytes. The lock alone would let anyone who can write the directory
+  substitute an archive and write a matching lock, and an approval given afterwards would
+  say nothing about where the archive came from. So a release also requires that the compiler's
+  embedded list, `unix-providers-qualified.txt`, names the lock digest. The list proves
+  equality with recorded bytes, not their origin: the record rests on who built the
+  provider and on anyone's rebuild. It starts empty, and TLS releases stay refused until a
+  provider has been built twice from the pinned source with equal bytes and entered.
+  Entering one changes the toolchain identity, so it precedes a freeze. Checked builds on
+  macOS keep the installed OpenSSL; on Linux they use the provider, listed or not. The
+  trust store of `os_tls_verified` is then `/etc/ssl/cert.pem`. The provider keeps
+  OpenSSL's assembly, unlike the Windows one: the portable C code is slower, and its AES
+  reads tables at positions that depend on the key. Rejected: the installed OpenSSL in a
+  release (above); adding blst (the gateway, which needs these releases, uses TLS only);
+  widening `/2` (certificates that name it would change their meaning); the dynamic
+  OpenSSL of a Linux host (it breaks the static closure); a list outside the compiler, or
+  a setting to add to it (whoever controls the environment could name their own archive);
+  cross-building the Linux recipe on macOS (the verifier rebuilds with the same measured
+  tools).
 
 ## Release verification
 

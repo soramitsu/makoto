@@ -319,6 +319,7 @@ fn decoded_result(
     requires jwt_claims::passed_exp_ok(claims, v, now)
     requires jwt_claims::passed_nbf_ok(claims, v, now)
     requires jwt_claims::passed_aud_ok(claims, v)
+    ensures is_ok(result) ==> unwrap_spec(result).alg == alg
     ensures is_ok(result) ==> unwrap_spec(result).allowed_index < allowed.len()
         && allowed[unwrap_spec(result).allowed_index] == unwrap_spec(result).alg
     ensures is_ok(result) ==> jwt_alg::in_family(unwrap_spec(result).alg as int, family as int)
@@ -367,8 +368,9 @@ fn decoded_result(
 /// every other module out; conformance/bypass.py enumerates the struct
 /// literals and call sites in this package). It takes by value a
 /// `jwt_sig::Verified` and a `jwt_claims::Passed`, both with code `OK`: a
-/// `Verified` has code `OK` only when `jwt_sig::verified` saw the signature
-/// verify, a `Passed` only when `jwt_claims::passed` saw `validate` return
+/// `Verified` has code `OK` only when `jwt_sig::verified` or
+/// `jwt_sig::verified_prepared` verified the signature. A `Passed` has code
+/// `OK` only when `jwt_claims::passed` saw `validate` return
 /// `OK`, and no other module can build or change either. So no path
 /// returns `Ok(Decoded)` without both checks having passed. The scalars are
 /// the witnesses' own fields (the last precondition). Called only by
@@ -423,6 +425,7 @@ fn assemble(
             && exp - v.reject_tokens_expiring_in_less_than >= now -% v.leeway
     requires v.validate_nbf && nbf_state == jwt_claims::PARSED ==> nbf <= now +% v.leeway
     requires v.validate_aud && aud_state == jwt_claims::PARSED ==> v.has_aud
+    ensures is_ok(result) ==> unwrap_spec(result).alg == alg
     ensures is_ok(result) ==> unwrap_spec(result).allowed_index < allowed.len()
         && allowed[unwrap_spec(result).allowed_index] == unwrap_spec(result).alg
     ensures is_ok(result) ==> jwt_alg::in_family(unwrap_spec(result).alg as int, family as int)
@@ -481,6 +484,84 @@ pub fn decode(
         return Err(a);
     }
     let sig = check_signature(&token, h.payload_end, h.alg, family, &key, &exponent);
+    let sc = jwt_sig::code_of(sig);
+    if sc != jwt_alg::OK {
+        return Err(sc);
+    }
+    let claims = check_payload(&token, h.header_end + 1, h.payload_end, &mut payload_buf, v, &iss, &aud, &sub, now);
+    let cc = jwt_claims::code_of(claims);
+    if cc != jwt_alg::OK {
+        return Err(cc);
+    }
+    decoded_result(
+        &allowed,
+        family,
+        v,
+        now,
+        header_buf.len(),
+        payload_buf.len(),
+        h.alg,
+        h.typ_start,
+        h.typ_end,
+        h.kid_start,
+        h.kid_end,
+        h.header_len,
+        index,
+        sig,
+        claims,
+    )
+}
+
+fn check_prepared(p: &ed25519_dalek::Prepared, token: &[u8], payload_end: usize, alg: u8, family: u8, key: &[u8]) -> jwt_sig::Verified
+    requires payload_end < token.len()
+    ensures jwt_sig::verified_code(result) == jwt_alg::OK ==> alg == jwt_alg::EDDSA
+    ensures jwt_sig::verified_code(result) == jwt_alg::OK ==> jwt_sig::verified_alg(result) == alg
+    ensures jwt_sig::verified_code(result) == jwt_alg::OK ==> jwt_sig::verified_family(result) == family
+    ensures jwt_sig::verified_code(result) == jwt_alg::OK ==> jwt_sig::verified_message_len(result) == payload_end
+{
+    let mut sig = [0u8; 512];
+    let decoded = segment(&token, payload_end + 1, token.len(), &mut sig);
+    let slen = match decoded {
+        Ok(n) => n,
+        Err(e) => {
+            // A well-formed signature longer than any supported key's: the
+            // crate would decode it and fail verification.
+            if e == jwt_alg::BUFFER {
+                return jwt_sig::refused(jwt_alg::INVALID_SIGNATURE);
+            }
+            return jwt_sig::refused(jwt_alg::BASE64);
+        }
+    };
+    if slen > sig.len() {
+        return jwt_sig::refused(jwt_alg::INVALID_SIGNATURE);
+    }
+    jwt_sig::verified_prepared(&p, alg, family, &key, &token[0..payload_end], &sig[0..slen])
+}
+
+pub fn decode_prepared(
+    p: &ed25519_dalek::Prepared,
+    token: &[u8],
+    header_buf: &mut [u8],
+    payload_buf: &mut [u8],
+    family: u8,
+    key: &[u8],
+    allowed: &[u8],
+    v: Validation,
+    iss: &[u8],
+    aud: &[u8],
+    sub: &[u8],
+    now: u64,
+) -> Result<Decoded, u8> {
+    let h = read_header(&token, &mut header_buf);
+    if h.code != jwt_alg::OK {
+        return Err(h.code);
+    }
+    let index = position(&allowed, h.alg);
+    let a = check_alg(&allowed, family, h.alg, index);
+    if a != jwt_alg::OK {
+        return Err(a);
+    }
+    let sig = check_prepared(&p, &token, h.payload_end, h.alg, family, &key);
     let sc = jwt_sig::code_of(sig);
     if sc != jwt_alg::OK {
         return Err(sc);

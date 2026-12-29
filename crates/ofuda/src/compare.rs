@@ -321,6 +321,17 @@ mod tests {
             rt(&|r| r.components.push(RuntimeComponent { id: "openssl".into(), digest: d(9) })),
             vec![(codes::ENTRY_EXTRA, "runtime.components[openssl]".into())]
         );
+        // A release with the static OpenSSL provider names its lock. A verifier with another
+        // provider, or a certificate that hides or adds one, differs at the source step.
+        let provider = |value| RuntimeComponent { id: "unix-static-crypto/1".into(), digest: d(value) };
+        let mut linked = o.clone();
+        linked.services.as_mut().unwrap().runtime.as_mut().unwrap().components.push(provider(1));
+        let mut substitute = linked.clone();
+        substitute.services.as_mut().unwrap().runtime.as_mut().unwrap().components.last_mut().unwrap().digest = d(2);
+        let named = "runtime.components[unix-static-crypto/1]";
+        assert_eq!(fields(&compare(&linked, &substitute)), vec![(codes::FIELD_DIFFERS, format!("{named}.digest"))]);
+        assert_eq!(fields(&compare(&linked, &o)), vec![(codes::ENTRY_MISSING, named.into())]);
+        assert_eq!(fields(&compare(&o, &linked)), vec![(codes::ENTRY_EXTRA, named.into())]);
         assert_eq!(tampered(&|s| s.runtime = None), vec![(codes::FIELD_DIFFERS, "runtime".into())]);
         assert_eq!(tampered(&|s| s.std = d(9)), vec![(codes::FIELD_DIFFERS, "toolchain.std".into())]);
         assert_eq!(tampered(&|s| s.intrinsic_contracts = d(9)), vec![(codes::FIELD_DIFFERS, "toolchain.intrinsic_contracts".into())]);

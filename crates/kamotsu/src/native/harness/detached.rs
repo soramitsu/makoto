@@ -40,6 +40,9 @@ fn plain(p: &Program, v: &Value, fixture: bool) -> bool {
             xs.iter().all(|x| plain(p, x, fixture))
         }
         Value::Option(Some(x)) | Value::Box(x) => plain(p, x, fixture),
+        // Output only. A Shared<Mutex<T>> exposes the opaque cell kind
+        // under the observation protocol, never the protected contents.
+        Value::Shared(x) if !fixture && matches!(x.as_ref(), Value::Mutex(_)) => true,
         Value::Shared(_) | Value::Mutex(_) | Value::Atomic(_) | Value::Task(_) => false,
         // A record nested under a linear wrapper must not hide an
         // encoded host ID either. Plain non-linear results are unrestricted.
@@ -256,6 +259,14 @@ mod tests {
                     }
                 }
                 pub fn empty() -> Reply { Reply::Empty }
+                pub fn shared_cell(enabled: bool) -> Option<Holder> {
+                    if !enabled { return None; }
+                    let cell: Option<Shared<Mutex<Count>>> = shared_try_new(Mutex::new(Count { n: 4 }));
+                    match cell {
+                        Some(c) => Some(Holder { tag: 7, cell: Some(c) }),
+                        None => None,
+                    }
+                }
                 pub fn share(enabled: bool) -> Option<Shared<u8>> {
                     if enabled { return shared_try_new(4u8); }
                     None
@@ -300,6 +311,18 @@ mod tests {
                     uses alloc
                     ensures enabled || result == None;
                 example share(false) == None;
+
+                pub struct Count { n: u64 }
+                pub struct Holder { tag: u8, cell: Option<Shared<Mutex<Count>>> }
+                pub fn shared_cell(enabled: bool) -> Option<Holder>
+                    uses alloc
+                    ensures match result {
+                        Some(h) => enabled && h.tag == 7 && match h.cell { Some(_) => true, None => false },
+                        None => true,
+                    };
+                example shared_cell(true) admits None;
+                example shared_cell(true) forbids Some(Holder { tag: 7, cell: None });
+                example shared_cell(false) == None;
             "#),
         ];
         check_linked_package_as(LanguageProfile::V0_2, files, &Options::default(), &[])
@@ -439,6 +462,43 @@ mod tests {
         let invalid = execute(&mut suite, case);
         assert!(matches!(invalid.outcome, Outcome::Fault(f) if f.class.name() == "unreachable"));
         assert_eq!(invalid.output, b"\n#makoto-observations result=");
+    }
+
+    #[test]
+    fn shared_mutex_output_uses_native_shape_and_releases_the_extra_reference() {
+        let p = fixture();
+        let reports = Interpreter::new(&p)
+            .unwrap()
+            .run_examples(&mut Vec::new())
+            .unwrap();
+        for (index, want) in [(9, "Some({7,Some(<mutex>)})"),
+                              (10, "Some({7,Some(<mutex>)})"), (11, "None")] {
+            let ex = &p.examples[index];
+            let report = &reports.examples[index];
+            assert!(report.passed(), "{report:?}");
+            let mut suite = p.clone();
+            let (case, refs) = observed_example_harness(
+                &mut suite, ex, &report.inputs, report.run.as_ref(),
+            ).unwrap();
+            assert!(refs.is_empty());
+            let run = execute(&mut suite, case);
+            assert_eq!(run.outcome, Outcome::Returned(Value::Unit));
+            assert!(run.conformance.is_empty());
+            assert_eq!(run.output, format!("\n#makoto-observations result={want}").as_bytes());
+        }
+        // A different execution must not inherit the expected tag or fields.
+        let report = &reports.examples[11];
+        let mut suite = p.clone();
+        let (case, _) = observed_example_harness(
+            &mut suite, &p.examples[11], &[SpecValue::Bool(true)], report.run.as_ref(),
+        ).unwrap();
+        let run = execute(&mut suite, case);
+        assert_eq!(run.output, b"\n#makoto-observations result=Some({7,Some(<mutex>)})");
+        let Outcome::Returned(ref value) = reports.examples[9].run.as_ref().unwrap().outcome else {
+            panic!("missing value");
+        };
+        assert!(plain(&p, value, false));
+        assert!(!plain(&p, value, true));
     }
 
     #[test]

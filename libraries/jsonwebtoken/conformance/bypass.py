@@ -312,17 +312,21 @@ NO_AUTO_SIG = {"service_contract", "service_contract_pub"}
 # call the functions that build or hand them on.
 LITERALS = {
     "Decoded": [("jwt_verify.mkt", "assemble")],
-    "Verified": [("jwt_sig.mkt", "verified"), ("jwt_sig.mkt", "refused")],
+    "Verified": [("jwt_sig.mkt", "verified"), ("jwt_sig.mkt", "verified_prepared"), ("jwt_sig.mkt", "refused")],
     "Passed": [("jwt_claims.mkt", "accept"), ("jwt_claims.mkt", "refused")],
 }
 CALLS = {
     r"\bassemble\(": [("jwt_verify.mkt", "decoded_result")],
-    r"\bdecoded_result\(": [("jwt_verify.mkt", "decode")],
+    r"\bdecoded_result\(": [("jwt_verify.mkt", "decode"), ("jwt_verify.mkt", "decode_prepared")],
     r"\bjwt_sig::verified\(": [("jwt_verify.mkt", "check_signature")],
     r"\bjwt_claims::passed\(": [("jwt_verify.mkt", "check_payload")],
     r"\baccept\(": [("jwt_claims.mkt", "passed")],
     r"\bcheck_signature\(": [("jwt_verify.mkt", "decode")],
-    r"\bcheck_payload\(": [("jwt_verify.mkt", "decode")],
+    r"\bcheck_payload\(": [("jwt_verify.mkt", "decode"), ("jwt_verify.mkt", "decode_prepared")],
+    r"\bcheck_prepared\(": [("jwt_verify.mkt", "decode_prepared")],
+    r"\bjwt_sig::verified_prepared\(": [("jwt_verify.mkt", "check_prepared")],
+    r"(?<!:)\bverify_prepared\(": [("jwt_sig.mkt", "verified_prepared")],
+    r"\bed25519_dalek::verify_prepared\(": [("jwt_sig.mkt", "verify_prepared")],
 }
 SPEC_OWNER = {"Decoded": "jwt_verify.spec.mkt", "Verified": "jwt_sig.spec.mkt", "Passed": "jwt_claims.spec.mkt"}
 FN_RE = re.compile(r"^(?:pub )?fn (\w+)\(")
@@ -406,6 +410,40 @@ def enumerate_sites(src):
             break
         pos = m.end()
     report.append("decode order: " + ("as expected" if pos else "NOT as expected"))
+    # Compare whole function bodies, including each refusal and its order.
+    # Only the explicit EdDSA dispatch and additional table argument differ.
+    def function_body(path, name):
+        with open(os.path.join(src, path)) as source:
+            text = source.read()
+        matches = list(re.finditer(r"^(?:pub )?fn " + name + r"\(", text, re.M))
+        if len(matches) != 1:
+            raise ValueError("expected exactly one " + name)
+        start = text.index("{", matches[0].start())
+        return text[start:text.index("\n}", start) + 2]
+
+    def compare_body(path, ordinary, prepared, old, new):
+        expected = function_body(path, ordinary)
+        actual = function_body(path, prepared)
+        if expected.count(old) != 1 or expected.replace(old, new) != actual:
+            problems.append(prepared + ": unexpected divergence from " + ordinary)
+        else:
+            report.append(prepared + ": checked against " + ordinary)
+
+    compare_body("jwt_verify.mkt", "decode", "decode_prepared",
+                 "check_signature(&token, h.payload_end, h.alg, family, &key, &exponent)",
+                 "check_prepared(&p, &token, h.payload_end, h.alg, family, &key)")
+    compare_body("jwt_verify.mkt", "check_signature", "check_prepared",
+                 "jwt_sig::verified(alg, family, &key, &exponent,",
+                 "jwt_sig::verified_prepared(&p, alg, family, &key,")
+    compare_body("jwt_sig.mkt", "verify_eddsa", "verify_prepared",
+                 "ed25519_dalek::verify_strict(&k, &sg, &message)",
+                 "ed25519_dalek::verify_prepared(&p, &k, &sg, &message)")
+    compare_body("jwt_sig.mkt", "verified", "verified_prepared",
+                 "let ok = verify_signature(alg, family, &key, &exponent, &message, &signature);",
+                 """if alg != jwt_alg::EDDSA || jwt_alg::family(alg) != family {
+        return refused(jwt_alg::INVALID_SIGNATURE);
+    }
+    let ok = verify_prepared(&p, &key, &message, &signature);""")
     return report, problems
 
 

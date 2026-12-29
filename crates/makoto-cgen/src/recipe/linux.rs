@@ -169,16 +169,19 @@ impl Platform {
     }
 
     fn linker(&self) -> Command {
-        self.link_for(&[])
+        self.link_for(&[], &[])
     }
 
-    fn link_for(&self, units: &[&Unit]) -> Command {
+    /// The link of `units` and the staged `archives` of a provider, which come before the
+    /// C library they call.
+    fn link_for(&self, units: &[&Unit], archives: &[PathBuf]) -> Command {
         let mut command = tool_command(self.loader, LLD);
         command
             .args(["-m", self.emulation, "-z", self.max_page_size])
             .args(LINK_FLAGS)
             .args(&LINK_ARGS[..3])
             .args(units.iter().map(|unit| unit.object))
+            .args(archives)
             .args(&LINK_ARGS[3..]);
         command
     }
@@ -565,10 +568,14 @@ fn is_relocatable(bytes: &[u8], machine: u16) -> bool {
 
 #[cfg(test)]
 fn inspect_link_inputs(bytes: &[u8]) -> Result<(), Diagnostics> {
-    inspect_link_for(bytes, &[])
+    inspect_link_for(bytes, &[], &[])
 }
 
-fn inspect_link_for(bytes: &[u8], units: &[&Unit]) -> Result<(), Diagnostics> {
+fn inspect_link_for(
+    bytes: &[u8],
+    units: &[&Unit],
+    archives: &[PathBuf],
+) -> Result<(), Diagnostics> {
     let error = || diagnostic(BUILD, "unrecognized Linux linker dependency inventory");
     let text = std::str::from_utf8(bytes)
         .map_err(|_| error())?
@@ -579,7 +586,16 @@ fn inspect_link_for(bytes: &[u8], units: &[&Unit]) -> Result<(), Diagnostics> {
         .and_then(|line| line.strip_prefix("program:"))
         .ok_or_else(error)?;
     let reported: BTreeSet<_> = first.split_ascii_whitespace().collect();
-    let expected: BTreeSet<_> = LINK_ARGS.iter().copied().chain(units.iter().map(|unit| unit.object)).collect();
+    let archives: Vec<_> = archives
+        .iter()
+        .map(|path| path.to_str().ok_or_else(error))
+        .collect::<Result<_, _>>()?;
+    let expected: BTreeSet<_> = LINK_ARGS
+        .iter()
+        .copied()
+        .chain(units.iter().map(|unit| unit.object))
+        .chain(archives)
+        .collect();
     if reported != expected {
         return Err(error());
     }
@@ -660,7 +676,11 @@ pub(super) fn build(
         fs::write(path.join(name), bytes)
             .map_err(|_| diagnostic(IO, "could not stage a measured Linux linker input"))?;
     }
-    let mut linker = recipe.platform.link_for(&units);
+    let archives = recipe
+        .runtime
+        .as_deref()
+        .map_or_else(Vec::new, crate::HostLibraries::linked_archives);
+    let mut linker = recipe.platform.link_for(&units, &archives);
     run(
         &mut linker,
         path,
@@ -669,7 +689,7 @@ pub(super) fn build(
     )?;
     let report = fs::read(path.join("link.d"))
         .map_err(|_| diagnostic(IO, "could not read the Linux linker dependency inventory"))?;
-    inspect_link_for(&report, &units)?;
+    inspect_link_for(&report, &units, &archives)?;
     let bytes = fs::read(path.join("program"))
         .map_err(|_| diagnostic(IO, "could not read the linked Linux executable"))?;
     elf::inspect(&bytes, recipe.platform.machine)

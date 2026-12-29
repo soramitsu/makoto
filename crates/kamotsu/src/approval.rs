@@ -196,21 +196,22 @@ impl Tools {
 
     /// The identity of the native recipe. `native::recipe` keeps its measurement for the
     /// process, so the command later builds with exactly these tools.
-    pub fn native(&mut self, services: bool) -> Result<NativeTools, Diagnostics> {
+    pub fn native(&mut self, base: &PlanRecord) -> Result<NativeTools, Diagnostics> {
+        let needs = base.bound_needs(self.host_needs);
         self.native
-            .get_or_insert_with(|| crate::native::planned_recipe(services, self.host_needs).map(|r| NativeTools::measured(&r)))
+            .get_or_insert_with(|| crate::native::planned_recipe(base.services_recipe(), needs).map(|r| NativeTools::measured(&r)))
             .clone()
     }
 
     /// The installed libraries a checked native build links and the headers its host
     /// runtime reads, by content. A library that cannot be found, or a runtime that
     /// cannot be inventoried, is an error and never an empty identity.
-    /// `native::host_libraries` keeps its measurement for the process, so the command
+    /// `native::planned_libraries` keeps its measurement for the process, so the command
     /// later compiles against these headers and links these bytes.
-    pub fn host(&mut self) -> Result<HostInputs, Diagnostics> {
-        let needs = self.host_needs;
+    pub fn host(&mut self, base: &PlanRecord) -> Result<HostInputs, Diagnostics> {
+        let needs = base.bound_needs(self.host_needs);
         self.host
-            .get_or_insert_with(|| crate::native::host_libraries(needs).and_then(|measured| HostInputs::measured(&measured)))
+            .get_or_insert_with(|| crate::native::planned_libraries(base.release(), needs).and_then(|measured| HostInputs::measured(&measured)))
             .clone()
     }
 
@@ -246,7 +247,7 @@ impl Tools {
         let mut record = base.clone();
         let mut missing = Unmeasured::default();
         if native {
-            match self.native(base.services_recipe()) {
+            match self.native(base) {
                 Ok(tools) => record.native = Some(tools),
                 Err(d) => {
                     missing.identities.push("native compiler, linker, SDK and import inspector");
@@ -254,7 +255,7 @@ impl Tools {
                 }
             }
             if self.binds_host_libraries(base) {
-                match (self.host(), &mut record.native) {
+                match (self.host(base), &mut record.native) {
                     (Ok(host), Some(tools)) => tools.bind_host(host),
                     (Ok(_), None) => {}
                     (Err(d), _) => {
@@ -453,8 +454,8 @@ pub(crate) fn gate(ctx: &Ctx, op: Operation, inputs: &PlanInputs) -> Result<Plan
     if actual == expect.digest {
         // The build that follows reads only the host inputs this record binds, which
         // are none for a record without the native identity or without host operations.
-        let bound = if native && tools.binds_host_libraries(&base) { tools.host_needs } else { makoto_cgen::HostNeeds::default() };
-        crate::native::seal_host_libraries(bound);
+        let bound = if native && tools.binds_host_libraries(&base) { base.bound_needs(tools.host_needs) } else { makoto_cgen::HostNeeds::default() };
+        crate::native::seal_host_libraries(base.release(), bound);
         *approved_kernel() = record.kernel.clone();
         ctx.reporter.status("Kamotsu", format!("approval digest {actual} matches --expect-plan"));
         report(Some(actual), None, &[], &[]);

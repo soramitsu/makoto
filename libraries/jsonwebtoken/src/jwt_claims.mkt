@@ -112,62 +112,41 @@ pub fn text_or_set(data: &[u8], s: Span) -> TextClaim {
     TextClaim { state: FAILED, multiple: false, start: 0, end: 0 }
 }
 
-/// A member of the claims object: absent, or present with its value span.
-fn member(data: &[u8], root: Span, name: &[u8]) -> Result<Span, u8>
-    ensures is_err(result) ==> result == Err(jwt_alg::JSON)
-{
-    let r = json_read::get(&data, root, &name);
-    match r {
-        Ok(v) => Ok(v),
-        Err(_) => Err(jwt_alg::JSON),
-    }
+// As in json_read::get, compare decoded names and reject duplicates of
+// the requested members only. The application schema is checked separately.
+fn registered_field(data: &[u8], name: Span) -> usize {
+    if json_read::string_equals(&data, name, b"exp") { return 0; }
+    if json_read::string_equals(&data, name, b"nbf") { return 1; }
+    if json_read::string_equals(&data, name, b"sub") { return 2; }
+    if json_read::string_equals(&data, name, b"iss") { return 3; }
+    if json_read::string_equals(&data, name, b"aud") { return 4; }
+    5
 }
 
-fn numeric_member(data: &[u8], root: Span, name: &[u8]) -> Result<NumClaim, u8>
+fn numeric_field(data: &[u8], v: Span) -> Result<NumClaim, u8>
     ensures is_ok(result) ==> unwrap_spec(result).state <= 2
     ensures is_err(result) ==> result == Err(jwt_alg::JSON)
 {
-    let got = member(&data, root, &name);
-    let v = match got {
-        Ok(v) => v,
-        Err(_) => {
-            return Err(jwt_alg::JSON);
-        }
-    };
     if !json_read::present(v) {
         return Ok(NumClaim { state: NOT_PRESENT, value: 0 });
     }
     numeric(&data, v)
 }
 
-fn text_member(data: &[u8], root: Span, name: &[u8]) -> Result<TextClaim, u8>
+fn text_field(data: &[u8], v: Span) -> Result<TextClaim, u8>
     ensures is_ok(result) ==> unwrap_spec(result).state <= 2
     ensures is_err(result) ==> result == Err(jwt_alg::JSON)
 {
-    let got = member(&data, root, &name);
-    let v = match got {
-        Ok(v) => v,
-        Err(_) => {
-            return Err(jwt_alg::JSON);
-        }
-    };
     if !json_read::present(v) {
         return Ok(TextClaim { state: NOT_PRESENT, multiple: false, start: 0, end: 0 });
     }
     text(&data, v)
 }
 
-fn set_member(data: &[u8], root: Span, name: &[u8]) -> Result<TextClaim, u8>
+fn set_field(data: &[u8], v: Span) -> Result<TextClaim, u8>
     ensures is_ok(result) ==> unwrap_spec(result).state <= 2
     ensures is_err(result) ==> result == Err(jwt_alg::JSON)
 {
-    let got = member(&data, root, &name);
-    let v = match got {
-        Ok(v) => v,
-        Err(_) => {
-            return Err(jwt_alg::JSON);
-        }
-    };
     if !json_read::present(v) {
         return Ok(TextClaim { state: NOT_PRESENT, multiple: false, start: 0, end: 0 });
     }
@@ -366,42 +345,67 @@ fn object_view(data: &[u8], root: Span) -> Result<ClaimsView, u8>
         && unwrap_spec(result).aud_state <= 2
     ensures is_err(result) ==> result == Err(jwt_alg::JSON)
 {
-    let r0 = numeric_member(&data, root, b"exp");
+    let mut fields = [Span { start: root.end, end: root.end }; 5];
+    let mut at = root.start;
+    if at >= root.end {
+        return Err(jwt_alg::JSON);
+    }
+    while at < root.end
+        invariant at <= root.end
+        decreases root.end - at
+    {
+        let e = json_read::entry(&data, root, at);
+        if e.status == json_read::ENTRY_END {
+            break;
+        }
+        if e.status != json_read::ENTRY_ITEM {
+            return Err(jwt_alg::JSON);
+        }
+        let i = registered_field(&data, e.key);
+        if i < 5 {
+            if json_read::present(fields[i]) {
+                return Err(jwt_alg::JSON);
+            }
+            fields[i] = e.value;
+        }
+        at = e.next;
+    }
+    let r0 = numeric_field(&data, fields[0]);
     let exp = match r0 {
         Ok(c) => c,
         Err(_) => {
             return Err(jwt_alg::JSON);
         }
     };
-    let r1 = numeric_member(&data, root, b"nbf");
+    let r1 = numeric_field(&data, fields[1]);
     let nbf = match r1 {
         Ok(c) => c,
         Err(_) => {
             return Err(jwt_alg::JSON);
         }
     };
-    object_rest(&data, root, exp.state, exp.value, nbf.state, nbf.value)
+    object_rest(&data, &fields, exp.state, exp.value, nbf.state, nbf.value)
 }
 
-fn object_rest(data: &[u8], root: Span, exp_state: u8, exp: u64, nbf_state: u8, nbf: u64) -> Result<ClaimsView, u8>
+fn object_rest(data: &[u8], fields: &[Span; 5], exp_state: u8, exp: u64, nbf_state: u8, nbf: u64) -> Result<ClaimsView, u8>
     ensures is_ok(result) ==> unwrap_spec(result).exp_state <= 2 && unwrap_spec(result).nbf_state <= 2
         && unwrap_spec(result).sub_state <= 2 && unwrap_spec(result).iss_state <= 2
         && unwrap_spec(result).aud_state <= 2
     ensures is_err(result) ==> result == Err(jwt_alg::JSON)
 {
-    let r2 = text_member(&data, root, b"sub");
+    let r2 = text_field(&data, fields[2]);
     let sub = match r2 {
         Ok(c) => c,
         Err(_) => {
             return Err(jwt_alg::JSON);
         }
     };
-    object_sets(&data, root, exp_state, exp, nbf_state, nbf, sub.state, sub.start, sub.end)
+    object_sets(&data, &fields, exp_state, exp, nbf_state, nbf, sub.state, sub.start, sub.end)
 }
 
 fn object_sets(
     data: &[u8],
-    root: Span,
+    fields: &[Span; 5],
     exp_state: u8,
     exp: u64,
     nbf_state: u8,
@@ -415,14 +419,14 @@ fn object_sets(
         && unwrap_spec(result).aud_state <= 2
     ensures is_err(result) ==> result == Err(jwt_alg::JSON)
 {
-    let r3 = set_member(&data, root, b"iss");
+    let r3 = set_field(&data, fields[3]);
     let iss = match r3 {
         Ok(c) => c,
         Err(_) => {
             return Err(jwt_alg::JSON);
         }
     };
-    let r4 = set_member(&data, root, b"aud");
+    let r4 = set_field(&data, fields[4]);
     let aud = match r4 {
         Ok(c) => c,
         Err(_) => {

@@ -76,10 +76,11 @@ pub fn recipe() -> Result<Recipe, Diagnostics> {
 
 /// Resolve the planned recipe from locally measured inputs only. An approved
 /// invocation can reuse its measurement but cannot extend it after approval.
+/// `needs` are those the plan record binds (`PlanRecord::bound_needs`).
 pub(crate) fn planned_recipe(services: bool, needs: makoto_cgen::HostNeeds) -> Result<Recipe, Diagnostics> {
     let base = recipe()?;
     if services {
-        base.with_services_runtime(host_libraries(needs)?)
+        base.with_services_runtime(planned_libraries(true, needs)?)
     } else {
         Ok(base)
     }
@@ -93,13 +94,24 @@ pub(crate) fn release_recipe(verified: &VerifiedPackage<'_>, base: Recipe) -> Re
         return Ok(base);
     }
     makoto_cgen::check_target(verified.program(), base.target())?;
-    if (!base.target().is_windows() && needs != makoto_cgen::HostNeeds::thread())
-        || verified.package().manifest.runtime_config().is_none()
-    {
+    // The static OpenSSL provider of macOS and Linux holds no blst: a release that signs
+    // with BLS stays refused there.
+    let supported = base.target().is_windows() || needs == makoto_cgen::HostNeeds::thread() || needs.within_unix_provider();
+    if !supported || verified.package().manifest.runtime_config().is_none() {
         return Err(crate::prove::one(codes::NATIVE_UNAVAILABLE,
             "services releases require a runtime grant and a supported native recipe for every host operation"));
     }
-    base.with_services_runtime(host_libraries(needs)?)
+    base.with_services_runtime(planned_libraries(true, needs)?)
+}
+
+/// The runtime components of a release whose program has `needs` within the static OpenSSL
+/// provider of macOS and Linux. The provider is the one the release links, from the same
+/// kept measurement. No native tool runs, so source replay can use this.
+pub(crate) fn provider_components(needs: makoto_cgen::HostNeeds) -> Result<Vec<(&'static str, Digest)>, Diagnostics> {
+    kept_host_libraries(true, |kept| {
+        kept.provide(needs, makoto_cgen::HostLibraries::with_unix_provider)?;
+        kept.measured.restricted(needs).ok_or_else(unapproved)?.provider_release_components()
+    })
 }
 
 fn measure() -> Result<Recipe, Diagnostics> {
@@ -117,7 +129,14 @@ fn measure() -> Result<Recipe, Diagnostics> {
     })
 }
 
-/// The host libraries measured so far in this process.
+fn unapproved() -> Diagnostics {
+    crate::prove::one(
+        codes::PLAN_NOT_APPROVED,
+        "the checked native build needs a host library or a header of the host runtime that the approved plan did not bind; nothing was linked",
+    )
+}
+
+/// The host libraries measured so far in this process, for one kind of build.
 #[derive(Default)]
 struct KeptHostLibraries {
     measured: makoto_cgen::HostLibraries,
@@ -135,6 +154,19 @@ impl KeptHostLibraries {
         self.sealed = true;
     }
 
+    /// Measure the static OpenSSL provider of macOS and Linux when `needs` is within it and
+    /// it is not measured yet. After approval nothing is measured.
+    fn provide(
+        &mut self,
+        needs: makoto_cgen::HostNeeds,
+        provider: impl FnOnce(&makoto_cgen::HostLibraries) -> Result<makoto_cgen::HostLibraries, Diagnostics>,
+    ) -> Result<(), Diagnostics> {
+        if needs.within_unix_provider() && !self.sealed && self.measured.restricted(needs).is_none() {
+            self.measured = provider(&self.measured)?;
+        }
+        Ok(())
+    }
+
     /// What was measured for `needs`, and nothing else this process measured: a process
     /// may plan several roots, and each root's identity must be the one it has alone.
     /// `prefixes` and `inventory` are consulted only when something `needs` requires is
@@ -148,15 +180,10 @@ impl KeptHostLibraries {
         if let Some(measured) = self.measured.restricted(needs).filter(makoto_cgen::HostLibraries::binds_runtime) {
             return Ok(measured);
         }
-        let mut out = Diagnostics::new();
         if self.sealed {
-            out.push(Diagnostic::error(
-                codes::PLAN_NOT_APPROVED,
-                Span::DUMMY,
-                "the checked native build needs a host library or a header of the host runtime that the approved plan did not bind; nothing was linked",
-            ));
-            return Err(out);
+            return Err(unapproved());
         }
+        let mut out = Diagnostics::new();
         match self.measured.extended(needs, &prefixes()).and_then(|libraries| inventory(&libraries)) {
             Ok(measured) => {
                 self.measured = measured;
@@ -174,11 +201,40 @@ impl KeptHostLibraries {
     }
 }
 
-static HOST_LIBRARIES: std::sync::Mutex<Option<KeptHostLibraries>> = std::sync::Mutex::new(None);
+/// The measurements of a process. On macOS a checked build links the installed OpenSSL and
+/// a release links the static provider. They are two measurements, sealed apart, and
+/// neither is ever used for the other. Elsewhere both kinds of build link the same files
+/// and share one measurement.
+#[derive(Default)]
+struct KeptBuilds {
+    checked: KeptHostLibraries,
+    release: KeptHostLibraries,
+}
 
-fn kept_host_libraries<T>(use_kept: impl FnOnce(&mut KeptHostLibraries) -> T) -> T {
+impl KeptBuilds {
+    fn of(&mut self, release: bool) -> &mut KeptHostLibraries {
+        if release && cfg!(target_os = "macos") { &mut self.release } else { &mut self.checked }
+    }
+
+    /// Seal what the process may still use after a plan of one kind of build was approved.
+    /// The approved record binds nothing of the other kind, so none of it is supplied.
+    fn seal(&mut self, release: bool, bound: makoto_cgen::HostNeeds) {
+        if cfg!(target_os = "macos") {
+            self.of(!release).seal(makoto_cgen::HostNeeds::default());
+        }
+        self.of(release).seal(bound);
+    }
+}
+
+static HOST_LIBRARIES: std::sync::Mutex<Option<KeptBuilds>> = std::sync::Mutex::new(None);
+
+fn kept_builds<T>(use_kept: impl FnOnce(&mut KeptBuilds) -> T) -> T {
     let mut kept = HOST_LIBRARIES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    use_kept(kept.get_or_insert_with(KeptHostLibraries::default))
+    use_kept(kept.get_or_insert_with(KeptBuilds::default))
+}
+
+fn kept_host_libraries<T>(release: bool, use_kept: impl FnOnce(&mut KeptHostLibraries) -> T) -> T {
+    kept_builds(|kept| use_kept(kept.of(release)))
 }
 
 /// What a checked native build reads beyond the recipe for `needs`: the headers and
@@ -195,11 +251,21 @@ fn kept_host_libraries<T>(use_kept: impl FnOnce(&mut KeptHostLibraries) -> T) ->
 /// The result holds what `needs` requires and nothing else the process has measured,
 /// so the identity of one root does not depend on the roots planned before it.
 pub fn host_libraries(needs: makoto_cgen::HostNeeds) -> Result<makoto_cgen::HostLibraries, Diagnostics> {
-    kept_host_libraries(|kept| {
+    planned_libraries(false, needs)
+}
+
+/// As [`host_libraries`], for a checked build or for a `release`. TLS and cryptography come
+/// from the static OpenSSL provider in every Linux build and in a macOS release
+/// (`kotowari/05-toolchain.md` §11.6).
+pub(crate) fn planned_libraries(release: bool, needs: makoto_cgen::HostNeeds) -> Result<makoto_cgen::HostLibraries, Diagnostics> {
+    kept_host_libraries(release, |kept| {
         if cfg!(windows) && (needs.crypto() || needs.tls()) && !kept.sealed
             && kept.measured.restricted(needs).is_none()
         {
             kept.measured = makoto_cgen::HostLibraries::windows_provider()?;
+        }
+        if cfg!(target_os = "linux") || release && cfg!(target_os = "macos") {
+            kept.provide(needs, makoto_cgen::HostLibraries::with_unix_provider)?;
         }
         // The runtime's units are inventoried with the recipe's compiler, against the
         // measured library headers.
@@ -207,10 +273,10 @@ pub fn host_libraries(needs: makoto_cgen::HostNeeds) -> Result<makoto_cgen::Host
     })
 }
 
-/// A command passed plan approval of a record that binds the host inputs of `bound`. Its
-/// builds use only what that record binds.
-pub(crate) fn seal_host_libraries(bound: makoto_cgen::HostNeeds) {
-    kept_host_libraries(|kept| kept.seal(bound));
+/// A command passed plan approval of a record that binds the host inputs of `bound`, for a
+/// `release` or for checked builds. Its builds use only what that record binds.
+pub(crate) fn seal_host_libraries(release: bool, bound: makoto_cgen::HostNeeds) {
+    kept_builds(|kept| kept.seal(release, bound));
 }
 
 /// The tool identities as the Ofuda records them.
@@ -437,6 +503,136 @@ mod tests {
         assert_eq!(kept.libraries(of_crypto(), || prefixes.clone(), inventory(of_crypto())).unwrap(), alone);
         assert_eq!(kept.libraries(all, || prefixes.clone(), inventory(all)).unwrap(), first);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A directory the compiler accepts as a static OpenSSL provider of this host. Its lock
+    /// is correct and its archives are stand-ins, so no release accepts it.
+    #[cfg(any(all(target_os = "macos", target_arch = "aarch64"), all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))))]
+    fn provider(name: &str, archive: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("kamotsu-unix-provider-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let archive = format!("!<arch>\n{archive}");
+        for (path, bytes) in [
+            ("include/openssl/ssl.h", "ssl"),
+            ("include/openssl/evp.h", "evp"),
+            ("lib/libcrypto.a", archive.as_str()),
+            ("lib/libssl.a", "!<arch>\nssl"),
+            ("provider.lock", ""),
+        ] {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+        }
+        let lock = makoto_cgen::recipe::unix_provider_inventory(&root).unwrap();
+        std::fs::write(root.join("provider.lock"), lock).unwrap();
+        root
+    }
+
+    #[cfg(any(all(target_os = "macos", target_arch = "aarch64"), all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))))]
+    #[test]
+    fn a_provider_is_measured_once_and_never_after_approval() {
+        let root = provider("kept", "one");
+        let with = |libraries: &HostLibraries| libraries.with_unix_provider_at(&root);
+        let again = |_: &HostLibraries| -> Result<HostLibraries, Diagnostics> { panic!("measured again") };
+        let none = || HostPrefixes { openssl: Vec::new(), blst: Vec::new() };
+        let mut kept = KeptHostLibraries::default();
+        // A program without TLS, and one that also signs with BLS, measure no provider.
+        kept.provide(of_files(), again).unwrap();
+        kept.provide(of_tls().with(of_bls()), again).unwrap();
+        kept.provide(of_tls(), with).unwrap();
+        let tls = kept.libraries(of_tls(), none, inventory(of_tls())).unwrap();
+        assert!(tls.unix_provider_lock().is_some());
+        // Other bytes in the directory change nothing for this process: what it measured
+        // is what it approved, and a build refuses files that differ from it.
+        std::fs::write(root.join("lib/libcrypto.a"), "!<arch>\ntwo").unwrap();
+        kept.provide(of_crypto(), again).unwrap();
+        kept.seal(of_tls());
+        kept.provide(of_tls(), again).unwrap();
+        assert_eq!(kept.libraries(of_tls(), || panic!("measured again"), inventoried_again).unwrap(), tls);
+        // A plan without TLS was approved: no provider follows it.
+        let mut kept = KeptHostLibraries::default();
+        kept.libraries(of_files(), none, inventory(of_files())).unwrap();
+        kept.seal(of_files());
+        kept.provide(of_tls(), again).unwrap();
+        let refused = kept.libraries(of_tls(), || panic!("measured after approval"), inventoried_again).unwrap_err();
+        assert_eq!(refused.iter().map(|d| d.code.as_str()).collect::<Vec<_>>(), [codes::PLAN_NOT_APPROVED]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// On macOS a checked build links the installed OpenSSL and a release the provider.
+    /// Neither measurement stands in for the other, before or after an approval.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn a_checked_build_and_a_release_never_share_a_measurement() {
+        let (installed, prefixes) = prefixes("separate");
+        let root = provider("separate", "one");
+        let none = || HostPrefixes { openssl: Vec::new(), blst: Vec::new() };
+        let measured = || {
+            let mut kept = KeptBuilds::default();
+            let checked = kept.of(false).libraries(of_tls(), || prefixes.clone(), inventory(of_tls())).unwrap();
+            // The installed library is measured. The release finds nothing of it.
+            assert!(kept.of(true).measured.restricted(of_tls()).is_none());
+            kept.of(true).provide(of_tls(), |libraries| libraries.with_unix_provider_at(&root)).unwrap();
+            let release = kept.of(true).libraries(of_tls(), none, inventory(of_tls())).unwrap();
+            assert_ne!(checked, release);
+            assert!(checked.unix_provider_lock().is_none() && release.unix_provider_lock().is_some());
+            assert_eq!(kept.of(false).libraries(of_tls(), none, inventoried_again).unwrap(), checked);
+            (kept, checked, release)
+        };
+        let refused = |kept: &mut KeptBuilds, release: bool| {
+            for needs in [of_tls(), of_crypto(), of_files()] {
+                let refused = kept.of(release).libraries(needs, || panic!("measured after approval"), inventoried_again).unwrap_err();
+                assert_eq!(refused.iter().map(|d| d.code.as_str()).collect::<Vec<_>>(), [codes::PLAN_NOT_APPROVED]);
+            }
+        };
+        let (mut kept, _, release) = measured();
+        kept.seal(true, of_tls());
+        assert_eq!(kept.of(true).libraries(of_tls(), none, inventoried_again).unwrap(), release);
+        refused(&mut kept, false);
+        let (mut kept, checked, _) = measured();
+        kept.seal(false, of_tls());
+        assert_eq!(kept.of(false).libraries(of_tls(), none, inventoried_again).unwrap(), checked);
+        refused(&mut kept, true);
+        for root in [installed, root] {
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    /// The record and the approval of a release with the provider follow its bytes.
+    #[cfg(any(all(target_os = "macos", target_arch = "aarch64"), all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))))]
+    #[test]
+    fn a_relocked_substitute_is_another_approval() {
+        use crate::package::plan::tests::{fake_tools, sample};
+        use crate::package::plan::{HostInputs, NativeTools, PlanRecord};
+        let (one, two) = (provider("approved", "one"), provider("substitute", "two"));
+        let record = |root: &Path| {
+            let measured = HostLibraries::none()
+                .with_unix_provider_at(root)
+                .and_then(|libraries| inventory(of_tls())(&libraries))
+                .unwrap()
+                .restricted(of_tls())
+                .unwrap();
+            // No release takes either directory: this compiler names neither lock.
+            let refused = measured.provider_release_components().unwrap_err();
+            assert!(refused.iter().any(|d| d.message.contains("not one this compiler names for releases")), "{refused:?}");
+            let mut native: NativeTools = fake_tools();
+            native.bind_host(HostInputs::measured(&measured).unwrap());
+            let mut record: PlanRecord = sample();
+            record.recipe.as_mut().unwrap().0 = makoto_cgen::recipe::UNIX_CRYPTO_RECIPE_ID.into();
+            record.native = Some(native);
+            record
+        };
+        let (approved, substitute) = (record(&one), record(&two));
+        assert!(approved.services_recipe() && approved.links_host_libraries());
+        assert_eq!(approved.digest(), substitute.digest());
+        assert_eq!(approved.approval_digest(), record(&one).approval_digest());
+        // `approval::gate` answers K0007 when the two digests differ, and names the file.
+        assert_ne!(approved.approval_digest(), substitute.approval_digest());
+        let changes: Vec<_> = substitute.changes_since(&approved).into_iter().map(|c| c.input).collect();
+        assert_eq!(changes, ["host library openssl lib/libcrypto.a"]);
+        for root in [one, two] {
+            std::fs::remove_dir_all(root).unwrap();
+        }
     }
 
     #[test]

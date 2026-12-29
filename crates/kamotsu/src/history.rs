@@ -377,7 +377,7 @@ impl Execution {
             }
             let mut complete = true;
             if native.host_runtime.is_none() && record.links_host_libraries() && !self.host_needs.is_empty() {
-                match crate::native::host_libraries(self.host_needs).and_then(|measured| HostInputs::measured(&measured)) {
+                match crate::native::planned_libraries(record.release(), record.bound_needs(self.host_needs)).and_then(|measured| HostInputs::measured(&measured)) {
                     Ok(host) => native.bind_host(host),
                     // The sources name a library that cannot be measured here, and the
                     // program built without it. A record that omits what the sources

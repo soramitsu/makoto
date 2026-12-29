@@ -3,14 +3,14 @@
 // `Verified` witness. Every other algorithm fails closed.
 //
 // `Verified` has no public field, so no other module can build one (E0333,
-// conformance/bypass.py); `verified` is its only constructor and returns one
-// only when `verify_signature` accepted. `jwt_verify::decode` cannot return
+// conformance/bypass.py); `verified` and `verified_prepared` accept only
+// after signature verification. `jwt_verify::decode` cannot return
 // `Ok` without one (its `decoded_result` takes it by value).
 
 /// The signature decision of `decode`, as a witness: `code` is `OK` only
-/// when `verify_signature(alg, family, key, exponent, message, signature)`
+/// when signature verification (ordinary or prepared)
 /// returned true for a message of `message_len` bytes. Private fields: no
-/// other module can build or change one (E0333). Built only by `verified`
+/// other module can build or change one (E0333). Built only by the two verifying functions
 /// and by `refused`, whose code is never `OK`.
 #[derive(Copy)]
 pub struct Verified {
@@ -154,3 +154,16 @@ pub fn alg_of(s: Verified) -> u8
 
 example alg_of(Verified { code: 0, alg: 12, family: 4, message_len: 0 }) == 12;
 example alg_of(Verified { code: 0, alg: 12, family: 4, message_len: 0 }) != 4;
+
+/// Strict EdDSA only. The table must match the exact verification key.
+pub fn verified_prepared(p: &ed25519_dalek::Prepared, alg: u8, family: u8, key: &[u8], message: &[u8], signature: &[u8]) -> Verified
+    ensures verified_code(result) == jwt_alg::OK || verified_code(result) == jwt_alg::INVALID_SIGNATURE
+    ensures verified_code(result) == jwt_alg::OK ==> verified_alg(result) == alg
+    ensures verified_code(result) == jwt_alg::OK ==> verified_family(result) == family
+    ensures verified_code(result) == jwt_alg::OK ==> (verified_message_len(result) as int) == message.len()
+    ensures verified_code(result) == jwt_alg::OK ==> jwt_alg::family_of(alg as int) == family as int
+    ensures verified_code(result) == jwt_alg::OK ==> alg == jwt_alg::EDDSA;
+
+example verified_prepared(ed25519_dalek::disabled([0u8; 32]), 1, 1, [0u8; 32], [], [0u8; 32]) == Verified { code: 2, alg: 0, family: 0, message_len: 0 };
+
+example verified_prepared(ed25519_dalek::disabled([0u8; 32]), 1, 1, [0u8; 32], [], [0u8; 32]) != Verified { code: 0, alg: 0, family: 0, message_len: 0 };
