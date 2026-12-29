@@ -9,7 +9,7 @@ set_option autoImplicit false
 set_option maxHeartbeats 4800000
 set_option maxRecDepth 8192
 
-variable {p : Schema.Program} {f g : Func} {i j n : Nat} {edge : Link}
+variable {h : Nat → Nat} {p : Schema.Program} {f g : Func} {i j n : Nat} {edge : Link}
     {xs : List Stmt} {bs : List UInt8} {b : Raw.Budget} {obs : Machine.Obs}
 variable {q : Node obs} {inv : Contract obs} {rest : Driver obs} {o : Heap.Oracle}
     {m : Driver obs} {a : Action obs}
@@ -25,12 +25,12 @@ def moves (p : Schema.Program) (b : Raw.Budget) (m : Driver obs) (q : Node obs) 
   | .withLock _ _ call => ∀ v, Advance p b q (call.resume v)
   | .atomic _ t op => ∀ v, Advance p b q (op.commit (m.wrap t) v).1
 
-theorem cheaperAt (ok : review p = .accepted) {v : Node obs} (step : Advance p b q v) :
-    price b (rates p b) v < price b (rates p b) q :=
+theorem cheaperAt (ok : Suitable p h) {v : Node obs} (step : Advance p b q v) :
+    price b (charge h b) v < price b (charge h b) q :=
   Nat.lt_of_le_of_lt (Nat.le_add_right _ _) (paid ok step)
 
-theorem costs (ok : review p = .accepted) (step : moves p b m q a) :
-    Tasks.Bound.spends m (price b (rates p b)) q a := by
+theorem costs (ok : Suitable p h) (step : moves p b m q a) :
+    Tasks.Bound.spends m (price b (charge h b)) q a := by
   cases a <;> simp only [moves,Tasks.Bound.spends] at step ⊢
   · exact cheaperAt ok step
   · exact fun v h => cheaperAt ok (step v h)
@@ -41,14 +41,14 @@ def Clocked (p : Schema.Program) (b : Raw.Budget) (inv : Contract obs) (rest : D
   ∀ tag q, Separate q → inv.frame tag q → make p b q = none → wrapper p b q = none →
     ∀ o, moves p b (machine p b o rest) q (rest.dispatch q)
 
-theorem remaining (ok : review p = .accepted) (steps : Clocked p b inv rest) :
-    Remaining p b inv rest (rates p b) := by
+theorem remaining (ok : Suitable p h) (steps : Clocked p b inv rest) :
+    Remaining p b inv rest (charge h b) := by
   intro tag q free frame main wrap o
   exact costs ok (steps tag q free frame main wrap o)
 
-theorem ranked (ok : review p = .accepted) (steps : Clocked p b inv rest)
+theorem ranked (ok : Suitable p h) (steps : Clocked p b inv rest)
     (goals : Constructor.AllGoals inv p b rest) (o : Heap.Oracle) :
-    Tasks.Bound.ranked (machine p b o rest) (spec inv p b) (price b (rates p b)) :=
+    Tasks.Bound.ranked (machine p b o rest) (spec inv p b) (price b (charge h b)) :=
   rankedCalls goals (remaining ok steps)
 
 #print axioms cheaperAt

@@ -3922,23 +3922,29 @@ returned value depends on the schedule, every maximal path reaches
 a return satisfying the source contract. This rule does not cover
 the step-limited service run.
 
-[The task level check](HostTaskLevels.lean) computes levels from
-[all calls, lock callbacks and spawns](HostTaskEdges.lean) in the
-decoded package. It checks every edge for a lower target level and
-the caller's permission to use the target's effects. A nonempty
-[cycle](HostTaskDescent.lean) precludes success. A worker launch
-also requires the thread effect, as does a lock call.
+[The strict check](HostTaskLevels.lean) requires a lower level on
+[every call, lock callback and spawn](HostTaskEdges.lean) in the
+decoded package. A nonempty [cycle](HostTaskDescent.lean) precludes
+success. [The spawn check](HostTaskStrata.lean) also permits equal
+levels on calls and lock callbacks. It rechecks the computed levels
+against every edge. No cycle through a spawn can pass. Both checks
+require declared targets and permission for their effects.
 
 [The allowance proof](HostTaskAllowance.lean) sets the lowest price
 to one unit per tick. At the next level, one tick covers a worker's
 entire lower-level allowance with a unit left over. A
 [fetched spawn](HostTaskNested.lean) in an enclosing source block
-selects a checked edge. The remaining continuations must advance the
-clock and keep their function or descend a checked chain.
-[The package theorem](HostTaskStratified.lean) then derives total
-correctness under the existing mixed safety goals. The graph review
-does not discharge those goals or verify the remaining driver
-actions.
+selects a checked edge. [Both package theorems](HostTaskStratified.lean)
+retain the mixed safety goals and the clock premise for residual actions.
+
+[Frame provenance](HostTaskLevelSource.lean) identifies code in live
+and saved frames. It survives [one step](HostTaskLevelStep.lean) and
+[execution from entry](HostTaskLevelReach.lean). For continuing
+[fetched instructions](HostTaskLevelEarn.lean), this connects an
+aligned driver step to the checked edges. [Two counterexamples](HostTaskLevelCuts.lean)
+explain why that argument alone cannot cover the full driver. A lock
+wait can spend zero ticks. A callback can return to a higher caller
+without a forward edge to that caller.
 
 ## Package checks for boxes and vectors
 

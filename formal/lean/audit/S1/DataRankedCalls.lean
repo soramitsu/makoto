@@ -1,4 +1,4 @@
-import DataRankedMeaning
+import DataRankedMeasure
 
 /-! Check calls by looking up the callee's selected parameter in
     the actual argument list. The caller and callee need not use the
@@ -18,16 +18,11 @@ structure Plan where
 def Plan.rank (u : Plan) (p : Program) : Order :=
   ⟨u.level,fun i xs =>
     match p.specFns[i]? with
-    | some f => ((View.given f xs).cur (u.key i)).num.toNat
+    | some f => size ((View.given f xs).cur (u.key i))
     | none => 0⟩
 
 def prior (p : Program) (u : Plan) (i j : Nat) : Bool :=
   decide (j < p.specFns.length ∧ u.level j < u.level i)
-
-def decrement (key : Nat) : Spec → Bool
-  | ⟨.Binary .Sub ⟨.Local x,.MathInt,_⟩ ⟨.Int d,.MathInt,_⟩,.MathInt,_⟩ =>
-    x == key && decide (0 < d.toInt?.getD 0)
-  | _ => false
 
 def descends (p : Program) (u : Plan) (i j : Nat) (args : List Spec) : Bool :=
   u.level j == u.level i && saysAll (prior p u i) args &&
@@ -58,32 +53,21 @@ theorem lookup (keys : List Nat) (ok : (keys.zip args).lookup key = some e) :
       · simp [List.lookup_cons,beq_eq_false_iff_ne.mpr eq] at ok
         simp [means,List.lookup_cons,beq_eq_false_iff_ne.mpr eq,ih ok]
 
-theorem decreases (ok : decrement key e = true) (pos : 0 < (v.cur key).num) :
-    (@mean M p v e).num.toNat < (v.cur key).num.toNat := by
-  unfold decrement at ok
-  split at ok <;> try contradiction
-  simp only [Bool.and_eq_true,beq_iff_eq,decide_eq_true_eq] at ok
-  obtain ⟨rfl,lt⟩ := ok
-  have sub : ∀ a b : Image, meanBinary .Sub false a b = .int (a.num - b.num) := fun _ _ => rfl
-  have math : isBool p .MathInt = false := rfl
-  simp only [mean,math,sub,Image.numInt]
-  omega
-
-theorem earlier (ok : descends p u i j args = true) (pos : 0 < (v.cur (u.key i)).num)
-    (size : (u.rank p).measure i xs = (v.cur (u.key i)).num.toNat) :
+theorem earlier (ok : descends p u i j args = true) (pos : 0 < size (v.cur (u.key i)))
+    (ranked : (u.rank p).measure i xs = size (v.cur (u.key i))) :
     Earlier p (u.rank p) j (@means M p v args) i xs := by
   simp only [descends,Bool.and_eq_true,beq_iff_eq,Option.any_eq_true] at ok
   obtain ⟨⟨level,_⟩,g,callee,e,found,dec⟩ := ok
   refine ⟨(List.getElem?_eq_some_iff.mp callee).choose,.inr ⟨level,?_⟩⟩
-  rw [size]
+  rw [ranked]
   simp only [Plan.rank,callee,View.given,lookup _ found,Option.getD_some]
   exact decreases dec pos
 
 theorem Agree.descending (h : Agree p (u.rank p) M N i xs)
-    (ok : descends p u i j args = true) (pos : 0 < (v.cur (u.key i)).num)
-    (size : (u.rank p).measure i xs = (v.cur (u.key i)).num.toNat) (ty : Ty) (sp : Span) :
+    (ok : descends p u i j args = true) (pos : 0 < size (v.cur (u.key i)))
+    (ranked : (u.rank p).measure i xs = size (v.cur (u.key i))) (ty : Ty) (sp : Span) :
     @mean M p v ⟨.Call j args,ty,sp⟩ = @mean N p v ⟨.Call j args,ty,sp⟩ := by
-  have small := h _ _ (earlier (M := N) ok pos size)
+  have small := h _ _ (earlier (M := N) ok pos ranked)
   have lower := (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp ok).1).2
   simp only [mean,h.priorSame.means args v lower,small.1,small.2]
 

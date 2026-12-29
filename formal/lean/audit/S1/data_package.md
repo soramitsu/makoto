@@ -62,16 +62,23 @@ writer laws alone cannot admit that package.
 law tables with a different interpretation check. Assign each
 specification function a level and a local number for the decreasing
 argument. A call to a lower level can use any arguments whose expressions
-use lower levels. A call within the same level must pass the caller's
-selected local minus a positive integer literal in the position of the
-callee's selected parameter. The [call check](DataRankedCalls.lean)
-looks up that position in the callee's own parameter list.
+use lower levels. A call within the same level must decrease the
+[rank](DataRankedMeasure.lean) of the selected argument. The
+[call check](DataRankedCalls.lean) finds it in the callee's parameter list.
 
-The [branch check](DataRankedScan.lean) requires a comparison with an
-integer literal that implies the selected local is positive. Either arm
-of a conditional can establish this fact. [Existence and uniqueness](DataRankedMeaning.lean)
-use the level and the nonnegative part of the selected argument, in
-that order. The equations hold at every declared function for every
+The rank of an integer is its nonnegative part. The rank of a sequence
+is its length. For arbitrary images the proof uses the maximum of both.
+Subtracting a positive literal from the integer or length decreases
+a positive rank. A slice can instead drop a positive number of elements
+at the front or put its upper endpoint strictly below the old length.
+The proof includes endpoints clipped to the available sequence.
+
+The [guard check](DataRankedGuard.lean) establishes positivity by an
+integer comparison or a sequence length test against zero. Either arm
+of a conditional can establish this fact. The [scanner](DataRankedScan.lean)
+tracks the fact through nested conditionals. [Existence and uniqueness](DataRankedMeaning.lean)
+use the level first and the argument rank second.
+The equations hold at every declared function for every
 argument list, including calls outside the precondition. This proof
 covers specification recursion. Calls between executable functions
 still require the ordinary layering check.
@@ -85,10 +92,37 @@ bash formal/lean/audit/S1/ranked.sh --work "$work/ranked" --jobs 2
 ```
 
 The [controls](DataRankedCases.lean) check two mutually recursive
-Boolean equations with different argument positions. They refuse a
+Boolean equations with different argument positions and a second group
+that removes elements from opposite ends of a sequence. They refuse a
 reversed guard, zero and negative decrements, an unknown target, the
-wrong parameter and an invalid level assignment. This is a check of
+wrong parameter, an invalid level assignment and five changes to
+the sequence guard and the slice endpoints. This is a check of
 the equations. Rust acceptance of those declarations is outside its scope.
+
+### Workspace at negative indices
+
+[The recurrence theorem](DataRankedChain.lean) handles equations on
+integer indices with a base at zero. At negative indices the state
+must be unchanged and the recursive step must have a right inverse
+that preserves admissible values. A choice at minus one and the
+inverse then determine a solution below zero. All solutions agree
+at nonnegative indices by induction from the base.
+
+[Workspace](DataRankedWorkspace.lean) checks equality to zero.
+The recursive clause still applies to negative indices. The
+[extension proof](DataRankedExtension.lean) uses the existing source
+shape check and permits a separate byte at minus one for every
+sequence. The choices zero and one give distinct meanings there.
+Nonetheless every pair of meanings agrees on the total for each
+sequence and nonnegative index.
+
+[Combined.verifyAt](DataRankedCombined.lean) admits either
+interpretation check and proves package correctness under every
+meaning satisfying the equations. The theorem restricts agreement
+for the Workspace total to sequence arguments and nonnegative
+integer indices. The two routes are disjoint. A well-founded
+interpretation of the entire Workspace table would contradict
+the two solutions at minus one.
 
 ## Results
 

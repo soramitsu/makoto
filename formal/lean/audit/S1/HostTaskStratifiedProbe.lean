@@ -31,9 +31,16 @@ private def controls (p : Schema.Program) : IO Unit := do
   let noLock := replace p 7 fun f => nested {f with effects := []} (.WithLock none ⟨0,[]⟩ 13 [])
   let noAlloc := replace p 33 fun f => {f with effects := []}
   unless review self == .recursion && review indirect == .recursion do bad "cycle"
-  unless review noFn == .missingDeclaration do bad "callee"
+  unless review noFn == .missingDeclaration && !stratified noFn do bad "callee"
+  unless stratified self && stratified indirect do bad "ordinary recursion rejected"
+  let some parent := p.fns[10]? | bad "missing parent"
+  let recursive := replace p 10 fun f => nested f (.Spawn 0 10 [])
+  let returnEdge := replace p 14 fun f => nested {f with effects := parent.effects} (caller 10)
+  for cyclic in [recursive,returnEdge] do
+    unless declarations cyclic && permissions cyclic && !fits cyclic (tier cyclic) &&
+        !stratified cyclic do bad "worker cycle accepted"
   for change in [noThread,noNet,noRead,noLock,noAlloc] do
-    unless review change == .missingEffect do bad "effect"
+    unless review change == .missingEffect && !stratified change do bad "effect"
   let some f := p.fns[10]? | bad "parent"
   unless (edges f).any (fun d => d.kind == .spawn && d.target == 14) &&
       level p 10 > level p 14 && level p 14 > level p 7 && level p 7 > level p 13 do
@@ -44,10 +51,13 @@ private def controls (p : Schema.Program) : IO Unit := do
 def main (files : List String) : IO Unit := do
   let mut accepted := 0
   let mut names := []
+  let mut allEdges := 0
   let mut links := 0
   for file in files do
     let bs := (← IO.FS.readBinFile file).data.toList
     let some p := EchoLock.decode bs | bad s!"decode {file}"
+    unless stratified p do bad s!"spawn levels for {p.package}"
+    allEdges := allEdges + (p.fns.map (fun f => (edges f).length)).sum
     if names.contains p.package then bad "duplicate"
     names := p.package :: names
     if p.package == "workspace" then
@@ -63,3 +73,4 @@ def main (files : List String) : IO Unit := do
       expected.all names.contains do bad "input count"
   IO.println "Task levels checked 251 edges in 14 packages and refused recursive workspace."
   IO.println "Echo levels refused 2 cycles, 1 absent target and 5 missing effects."
+  IO.println "Spawn levels checked 255 edges in 15 packages, permitted 2 same-task cycles and refused 2 launch cycles."

@@ -44,8 +44,34 @@ theorem totalFromBytes (ok : inspected bs = some p)
       let req := actual input o rs
       Complete p req f rest (rates p input.budget) (read bs req) := by
   obtain ⟨dec,reviewed⟩ := inspectedSound ok
-  exact total dec checked (remaining reviewed steps)
+  exact total dec checked (remaining (strict reviewed) steps)
 
+def checkStrata (bs : List UInt8) : Option Schema.Program := do
+  let p ← EchoLock.decode bs
+  guard (stratified p)
+  return p
+
+omit [Meaning] in
+theorem strataSound (ok : checkStrata bs = some p) :
+    Raw.decodeAll bs = some p ∧ declarations p = true ∧ permissions p = true ∧
+    Suitable p (tier p) := by
+  simp only [checkStrata,EchoLock.decodeExact,Option.bind_eq_bind,Option.bind_eq_some_iff,
+    Calls.guarded,Option.pure_def,Option.some.injEq] at ok
+  obtain ⟨_,dec,_,tested,rfl⟩ := ok
+  exact ⟨dec,accepted tested⟩
+
+theorem recursiveFromBytes (ok : checkStrata bs = some p)
+    (checked : Goals p input f false inv rest tags)
+    (steps : Clocked p input.budget inv rest) :
+    (∀ y, Raw.Represents bs y ↔ y = p) ∧
+    ∀ o, ∀ rs : Machine.Tape obs,
+      let req := actual input o rs
+      Complete p req f rest (charge (tier p) input.budget) (read bs req) := by
+  obtain ⟨dec,_,_,safe⟩ := strataSound ok
+  exact total dec checked (remaining safe steps)
+
+#print axioms strataSound
+#print axioms recursiveFromBytes
 #print axioms inspectedSound
 #print axioms permissionFromBytes
 #print axioms totalFromBytes

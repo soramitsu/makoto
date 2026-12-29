@@ -35658,13 +35658,32 @@ bash formal/lean/audit/S1/ranked.sh --work "$work/ranked" --jobs 2
 ```
 
 The [replay](../formal/lean/audit/S1/data_package.md#ranked-specification-equations)
-checked 201 theorem declarations in five modules over 212 prerequisites.
+checked 367 theorem declarations in eleven modules over 212 prerequisites.
 The [model](../formal/lean/audit/S1/DataRankedMeaning.lean) gives all
 declared specification functions a unique meaning on every argument
 list. The [scanner](../formal/lean/audit/S1/DataRankedScan.lean)
-checks groups of functions that decrease an integer parameter under
-a positivity guard. Parameter numbers and arities can differ. Two
-mutually recursive Boolean equations passed and six changes failed.
+checks groups of functions that decrease an integer or shorten a
+sequence under a positivity guard. Parameter numbers and arities can
+differ. Two mutually recursive groups passed and eleven changes failed.
+
+Run the [inventory](../formal/lean/audit/S1/DataRankedProbe.lean) on
+the fifteen canonical Windows inputs from the countdown audit.
+
+```sh
+ulimit -s "$(ulimit -H -s)"
+LEAN_PATH="$work/ranked/lean" lean -j1 -s131072 -M4200 -DwarningAsError=true \
+  --run formal/lean/audit/S1/DataRankedProbe.lean /tmp/s1-releases/inputs/*.json
+```
+
+Using declaration order and each function's last parameter, the
+scanner accepted **14/15 tables** including six of the seven nonempty
+tables, covering 14 of 16 definitions. Ledger shortens a sequence and
+Echo decreases an integer. The [combined check](../formal/lean/audit/S1/DataRankedCombined.lean)
+accepted all **15/15 tables**. This inventory tests specification
+equations. [Workspace](../formal/lean/audit/S1/DataRankedExtension.lean)
+has distinct solutions at minus one. On every sequence, all solutions
+agree at every nonnegative integer index. The check refused four
+changes to its guard, target and decrement.
 
 The [package theorem](../formal/lean/audit/S1/DataRankedPackage.lean)
 derives correctness for every such interpretation when all generated
@@ -37577,21 +37596,28 @@ sh "$audit/host_call_audit.sh" task-levels --jobs 3 --work /tmp/s1-task-levels \
   --claims /tmp/s1-complete-claims --reviewed "$REVIEWED" --provider "$PROVIDER"
 ```
 
-[The level check](../formal/lean/audit/S1/HostTaskLevels.lean)
-requires strict descent for calls, lock callbacks and spawns,
-including nested blocks. It checks the declared effects on each
-edge and intrinsic. The [pricing rule](../formal/lean/audit/S1/HostTaskAllowance.lean)
+[The strict check](../formal/lean/audit/S1/HostTaskLevels.lean)
+requires descent for calls, lock callbacks and spawns, including
+nested blocks. [The spawn check](../formal/lean/audit/S1/HostTaskStrata.lean)
+allows equal levels on calls and lock callbacks. Both check targets
+and effects. The [pricing rule](../formal/lean/audit/S1/HostTaskAllowance.lean)
 reserves enough for a new worker even if it starts at tick zero.
-[The total theorem](../formal/lean/audit/S1/HostTaskStratified.lean)
-retains the mixed safety goals and requires the remaining actions
-to advance time and preserve or lower the active procedure level
-along checked edges. Proving those facts for general Core remains open.
 
-The kernel replay checked 136 declarations and 24 named conclusions.
-The probe checked 251 edges across 14 Windows packages. It refused
-recursive `workspace`, two cycles inserted into Echo, one absent
-target and five missing effects. These counts measure the graph
-check. They do not qualify those packages for total correctness.
+The kernel replay checked 196 declarations and 50 named conclusions
+in 13 modules. Strict descent passed 251 edges in 14 Windows packages.
+It refused recursive `workspace` and two inserted cycles in Echo.
+The spawn check passed all 255 edges in all 15 packages and both
+same-task cycles. It rejected direct and indirect spawn cycles.
+Both checks refused one missing target and five missing effects.
+
+[The total theorems](../formal/lean/audit/S1/HostTaskStratified.lean)
+still require the mixed safety goals and a clock argument. The
+[frame proof](../formal/lean/audit/S1/HostTaskLevelReach.lean)
+traces fetched code to its declaration. [Payment](../formal/lean/audit/S1/HostTaskLevelEarn.lean)
+covers continuing fetched instructions with aligned procedure IDs.
+[Lock waits and callback returns](../formal/lean/audit/S1/HostTaskLevelCuts.lean)
+show why an argument using just ticks and the current procedure's
+level fails for general Core.
 
 #### Erased assertions and lemma calls
 
