@@ -139,6 +139,31 @@ printf '%s\n' 'Echo worker tracker checked two listeners, two sibling retirement
 test "$(cat result)" = ok
 sed 's/five changed/four changed/' tracker >bad
 reject probe task-levels HostWorkerAllProbe bad
+printf '%s\n' 'Echo closed after 1 and 2 accepts and checked 6 poll outcomes and 4 budget cuts.' >waiting
+"$bin" probe task-levels HostTaskPositiveWaitProbe waiting >result
+test "$(cat result)" = ok
+sed 's/4 budget cuts/3 budget cuts/' waiting >bad
+reject probe task-levels HostTaskPositiveWaitProbe bad
+printf '%s\n' 'Echo checked a pending park, early and repeated notification, two cancellations and both exits.' >waking
+"$bin" probe task-levels HostTaskPositiveWakeProbe waking >result
+test "$(cat result)" = ok
+sed 's/two cancellations/no cancellations/' waking >bad
+reject probe task-levels HostTaskPositiveWakeProbe bad
+printf '%s\n' 'Echo checked the positive waiter at 84 and 91, two refused entries followed by Core calls, positive-worker ticks 94 and 99, a four-turn quiet retirement and five controls.' >installed
+"$bin" probe task-levels HostWorkerInstalledProbe installed >result
+test "$(cat result)" = ok
+sed 's/five controls/four controls/' installed >bad
+reject probe task-levels HostWorkerInstalledProbe bad
+printf '%s\n' 'Echo checked 11 launches, 7 refusals, 2 shutdowns, 1 pending park, 2 loop headers and 5 absent tasks.' >parent
+"$bin" probe task-levels HostTaskVariableReturnProbe parent >result
+test "$(cat result)" = ok
+sed 's/7 refusals/6 refusals/' parent >bad
+reject probe task-levels HostTaskVariableReturnProbe bad
+printf '%s\n' 'Echo worker notified at 103 and retired at 107 with three listener exits, two wake races, six clocks and four refusals.' >notified
+"$bin" probe task-levels HostWorkerSignalProbe notified >result
+test "$(cat result)" = ok
+sed 's/six clocks/five clocks/' notified >bad
+reject probe task-levels HostWorkerSignalProbe bad
 printf '%s\n' 'Echo rejected 5 allocation layout changes. Cut 5 reference and 4 delegated prefixes at the first spawn, preserving 6 full runs on failed checks.' >query47
 "$bin" probe task-levels HostMixedQueriesProbe query47 >result
 test "$(cat result)" = ok

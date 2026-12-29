@@ -4665,7 +4665,10 @@ output also remain separate.
 supplied the matching ARM64 reviewed and provider archives. Their
 847 receipts agree with x64 apart from the release base. The older
 113-question TLS fixture still fails the 119-question input check.
-The first replay on the matched set proved the same 373 claims.
+The three replay runs on the matched set proved the same 373,
+436 and 443 claims as x64. The final reports match byte for byte.
+These are Lean checks on the release artifacts from native Windows
+jobs. The host running the audit does not need Windows.
 
 ### Echo configuration and the first fork
 
@@ -4694,6 +4697,48 @@ entry conditions. It derives a bound for each worker from its own
 budget, including turns interleaved with other jobs. This bound
 does not establish successful entry with every waiter ID or a
 successful return on every continuation.
+
+### Echo scheduling after spawn
+
+[The return proof](HostTaskVariableResume.lean) checks the live
+option at site 55, the four ticks of conversion, the worker right
+and the result after detaching. Refusal leaves a copyable error.
+[The denial path](HostTaskVariableDenial.lean) pays for the socket
+close, increments cell 2 and resumes at the loop header. It
+permits a previous count from an earlier refusal. At the limit
+[the shutdown path](HostTaskVariableShutdown.lean) checks the
+listener close, the atomic load of the actual cell and the
+comparison. A completed count returns zero after dropping both
+source handles. A pending park still requires a scheduler choice.
+
+[The schedule replay](HostTaskVariableRelease.lean) requires
+the decoded entry, the checked worker layout and successful
+selections. It gives a path from the actual initial task to the
+reported table. The exit theorem then checks the parent at site
+71 against the live dispatcher. A trace supplies task IDs and
+spawn choices only. A lock or host choice which requires more
+input stops that replay. The probe checked eleven launches and
+seven refusals across five schedules. Two ended at a loop header,
+two reached the zero return and one was pending at site 72.
+
+[The entry check](HostWorkerActivate.lean) uses the saved waiter
+and worker budget. [The worker bound](HostWorkerParentGap.lean)
+limits the length of a successful suffix without the parent to
+the number of issued worker slots times the worker budget.
+[The caller proof](HostMixedSoloContinued.lean) applies this
+account to the configured listener and retains the universal
+entry and scheduler duties.
+
+[The notification proof](HostWorkerSignalWake.lean) separately
+checks the worker's unpark and the listener's permit or wake.
+The positive worker notifies at tick 103 and retires at 107.
+[The clock test](HostWorkerSignalReturn.lean) distinguishes a
+notification from the later retirement. The quiet worker can
+retire at tick 106. [The Windows park rule](HostTaskPositiveSignal.lean)
+excludes a timeout for an unbounded wait. Cancellation, a
+notification before or after parking and a wait with no progress
+remain distinct. These checks do not establish total correctness
+for an arbitrary host or scheduler.
 
 ## Package checks for boxes and vectors
 

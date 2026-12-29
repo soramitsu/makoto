@@ -37772,8 +37772,8 @@ allows equal levels on calls and lock callbacks. Both check targets
 and effects. The [pricing rule](../formal/lean/audit/S1/HostTaskAllowance.lean)
 reserves enough for a new worker even if it starts at tick zero.
 
-The kernel replay checked 5,879 declarations and 1,491 named conclusions
-in 408 modules. Strict descent passed 251 edges in 14 Windows packages.
+The kernel replay checked 6,502 declarations and 1,607 named conclusions
+in 442 modules. Strict descent passed 251 edges in 14 Windows packages.
 It refused recursive `workspace` and two inserted cycles in Echo.
 The spawn check passed all 255 edges in all 15 packages and both
 same-task cycles. It rejected direct and indirect spawn cycles.
@@ -38061,7 +38061,8 @@ zero or the conclusion with false failed for every success. All
 direct, 50 interval and 317 other receipts. Use the matched ARM64
 archives from [run 238](https://github.com/soramitsu/makoto/actions/runs/52585055779)
 in a fresh work directory to include all 119 TLS questions. The
-original replay on both targets agreed on all 373 identifiers.
+reports on both targets agreed at each step, from 373 to 436 to
+443 proofs. The ordered reports match byte for byte.
 
 The same `task-levels` command runs the
 [configured listener and worker checks](../formal/lean/audit/S1/real_goals.md#echo-configuration-and-the-first-fork).
@@ -38069,9 +38070,18 @@ Both fork outcomes passed on nine Echo settings. The controls
 checked 18 shortened entries, four positive waiter setups, six
 setup rejections, missing cells and a blocked join. The worker
 audit tracked two sibling retirements and checked five changed
-declarations. The next open cases include the parent after
-spawn, worker entry with a nonzero waiter and arbitrary scheduler
-continuations after a fork.
+declarations.
+
+[The post-spawn probes](../formal/lean/audit/S1/real_goals.md#echo-scheduling-after-spawn)
+run under the same command. They replayed 11 launches and 7
+refusals through two returns, two resumed loops and a pending
+wait. They checked six poll outcomes, both permit orderings,
+cancellation and a positive worker with ticks 94, 99, 103 and
+107. The quiet worker retired at 106. The worker bound holds
+for every successful selection log under the stated listener
+conditions. Open cases include safety of all post-spawn
+interleavings, the connection to the full host and arbitrary
+input tapes, allocation and the general rules v2 theorem.
 
 #### Erased assertions and lemma calls
 
