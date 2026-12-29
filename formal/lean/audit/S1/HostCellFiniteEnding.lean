@@ -21,13 +21,17 @@ theorem post (trace : Post.Trace p budget j sites c v) :
   | done => rfl
   | step _ _ running _ ih => simp only [List.map_cons,Raw.run,running,Raw.continuing,if_true,ih]
 
-theorem ordinary (path : RouteAt budget p f o sites q z) :
-    ∃ xs, xs.length = sites.length ∧ Raw.run Raw.machine p budget q.ctrl xs = (.running,z.ctrl) := by
-  obtain ⟨len,ran⟩ := Trace.ordinary path.result.1
-  exact ⟨_,len,ran⟩
+theorem ordinary {lim : Raw.Budget} (path : RouteAt lim p f o sites q z) :
+    ∃ xs, xs.length = sites.length ∧ Raw.run Raw.machine p lim q.ctrl xs = (.running,z.ctrl) := by
+  induction path with
+  | endAt => exact ⟨[],rfl,rfl⟩
+  | @step i ns q t d _ _ _ go _ _ _ ih =>
+    obtain ⟨ys,len,run⟩ := ih
+    refine ⟨d.advice :: ys,congrArg Nat.succ len,?_⟩
+    simpa only [Raw.run,go.2.2.1,Raw.continuing,if_true] using run
 
-theorem afterGrant {s : Chain} {child : Start}
-    (cert : Detach.Checked p f s z child g) (cut : Detach.Cutoff p f g 1 a u) :
+theorem afterGrant {s : Chain} {child : Start} {x : Int}
+    (cert : Detach.Checked p f s z child g) (cut : Detach.Cutoff p f g x a u) :
     ∃ xs, xs.length = 27 + (Detach.tailSites a).length ∧
       Raw.run Raw.machine p budget z.ctrl xs = (.running,u.ctrl) := by
   obtain ⟨stop,t,r,used,pend,_⟩ := cert.steps
@@ -36,7 +40,7 @@ theorem afterGrant {s : Chain} {child : Start}
   obtain ⟨cmp,m,compared⟩ := ordinary (cut.first grant)
   obtain ⟨tail,l,last⟩ := ordinary (cut.pop grant)
   have load : Raw.run Raw.machine p budget g.ctrl [({} : Raw.Advice)] =
-      (.running,(Detach.resume p g 1).ctrl) := by
+      (.running,(Detach.resume p g x).ctrl) := by
     simp only [Raw.run,pend.go,Raw.continuing,if_true]
     rfl
   refine ⟨([55,56,0].map (Post.advice childId)) ++

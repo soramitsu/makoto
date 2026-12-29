@@ -1,7 +1,7 @@
 import HostCellFiniteThreshold
-import HostCellFiniteRetire
+import HostCellFiniteLate
 
-/-! Connect the completed worker's poll and ownership projection to
+/-! Connect the post-increment poll and ownership projection to
     the two drops and the zero return. The task table gives the
     prefix to the poll. The full raw control replay uses one budget. -/
 namespace Makoto.S1.HostLive.StaticFlow.CellStep.Mutex.Accept.Finite.Ending
@@ -32,6 +32,14 @@ structure Completed (p : Schema.Program) (f : Func) (s : Chain) (z child g u : S
   free : Separate u
   exit : Ended p f u last
   played : ∃ c xs, Execution p c xs last
+  afterAdd : ∀ name : Nat → Nat, name 1 ≠ name 2 →
+    ∃ r q, Tasks.Reachable (full p f) (.running s.firstPool) (.running r) ∧
+      Waiting p f z g r 2 ∧
+      let v := polled p g r 2
+      Late.Notification p f g v q ∧
+      Tasks.Reachable (full p f) (.running s.firstPool) (.running (Park.finished v)) ∧
+      (Detach.resume p g 1).aux = fixed ∧
+      Retire.Cleared p name (Park.finished v) (Detach.resume p g 1)
   cleanup : ∀ name : Nat → Nat, name 1 ≠ name 2 →
     ∃ r, Tasks.Reachable (full p f) (.running s.firstPool) (.running r) ∧
       Waiting p f z g r 3 ∧
@@ -60,7 +68,8 @@ theorem fromBytes (ok : check bs = some (p,f,s,z,child,g,u,last)) :
   obtain ⟨direct,value⟩ := Bool.and_eq_true_iff.mp tail
   have done := ended result value
   refine ⟨unique,cert,⟨a,atTest⟩,after.trans prior,(after.trans prior).trans pending.frame,
-    free,done,execution cert atTest (List.isEmpty_iff.mp direct) done,?_⟩
+    free,done,execution cert atTest (List.isEmpty_iff.mp direct) done,
+    fun _ ne => (Late.fromBytes read job ne).2,?_⟩
   intro name ne
   obtain ⟨_,r,reach,wait,_,poll,_,clear⟩ := Retire.fromBytes read job ne
   exact ⟨r,reach,wait,poll,clear,clear.erased.empty⟩

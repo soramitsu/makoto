@@ -31,56 +31,60 @@ def here (c : Ctrl) : Option Command := do
   let (stmt,_) ← Raw.machine.fetch w
   command stmt
 
-def step (p : Schema.Program) (c : Ctrl) := Raw.step Raw.machine p enough {} c
+def stepAt (lim : Raw.Budget) (p : Schema.Program) (c : Ctrl) := Raw.step Raw.machine p lim {} c
 
-def release (p : Schema.Program) (f : Func) (q : Start) : Option Ctrl := do
+def releaseAt (lim : Raw.Budget) (p : Schema.Program) (f : Func) (q : Start) : Option Ctrl := do
   guard (here q.ctrl == some .leave)
-  let a := step p q.ctrl
+  let a := stepAt lim p q.ctrl
   guard (a.status == .running)
   guard (here a.state == some (.drop 74 17))
   guard (EchoClose.dropSlot f 17 == some 17)
-  let b := step p a.state
+  let b := stepAt lim p a.state
   guard (b.status == .running)
   guard (here b.state == some (.drop 75 12))
   guard (EchoClose.dropSlot f 12 == some 12)
-  let c := step p b.state
+  let c := stepAt lim p b.state
   guard (c.status == .running)
   guard (here c.state == some .success)
-  let d := step p c.state
-  guard (d.status == .returned && d.state.ticks == 132)
+  let d := stepAt lim p c.state
+  guard (d.status == .returned && d.state.ticks == lim.steps)
   return d.state
+
+abbrev release := releaseAt enough
 
 def returned (p : Schema.Program) (q : Start) : Bool :=
   match HostLive.Machine.perform p q.data.host (.Return (some (.Const (.Int "0" .U8)))) with
   | .ok ⟨v,_,some value⟩ => value == number 0 .U8 && Calls.finish p v.calls value
   | _ => false
 
-def next (p : Schema.Program) (c : Ctrl) := (step p c).state
+def nextAt (lim : Raw.Budget) (p : Schema.Program) (c : Ctrl) := (stepAt lim p c).state
 def ops : List Raw.Advice := [{},{},{},{}]
 
 variable {p : Schema.Program} {f : Func} {q : Start} {last : Ctrl}
 
-structure Ended (p : Schema.Program) (f : Func) (q : Start) (last : Ctrl) : Prop where
+structure EndedAt (lim : Raw.Budget) (p : Schema.Program) (f : Func) (q : Start) (last : Ctrl) : Prop where
   leave : here q.ctrl = some .leave
-  counter : here (next p q.ctrl) = some (.drop 74 17)
+  counter : here (nextAt lim p q.ctrl) = some (.drop 74 17)
   atomic : EchoClose.dropSlot f 17 = some 17
-  lock : here (next p (next p q.ctrl)) = some (.drop 75 12)
+  lock : here (nextAt lim p (nextAt lim p q.ctrl)) = some (.drop 75 12)
   mutex : EchoClose.dropSlot f 12 = some 12
-  value : here (next p (next p (next p q.ctrl))) = some .success
-  run : Raw.run Raw.machine p enough q.ctrl ops = (.returned,last)
-  ticks : last.ticks = 132
+  value : here (nextAt lim p (nextAt lim p (nextAt lim p q.ctrl))) = some .success
+  run : Raw.run Raw.machine p lim q.ctrl ops = (.returned,last)
+  ticks : last.ticks = lim.steps
   answer : ∃ v advice, HostLive.Machine.perform p q.data.host
       (.Return (some (.Const (.Int "0" .U8)))) =
       .ok ⟨v,advice,some (number 0 .U8)⟩ ∧ Calls.finish p v.calls (number 0 .U8) = true
 
-theorem ended (ran : release p f q = some last) (ok : returned p q = true) :
-    Ended p f q last := by
-  simp only [release,Option.bind_eq_bind,Option.bind_eq_some_iff,Calls.guarded,
+abbrev Ended := EndedAt enough
+
+theorem ended {lim : Raw.Budget} (ran : releaseAt lim p f q = some last) (ok : returned p q = true) :
+    EndedAt lim p f q last := by
+  simp only [releaseAt,Option.bind_eq_bind,Option.bind_eq_some_iff,Calls.guarded,
     Bool.and_eq_true,beq_iff_eq,Option.pure_def,Option.some.injEq] at ran
   obtain ⟨_,leave,_,one,_,counter,_,atomic,_,two,_,lock,_,mutex,_,three,_,value,_,
     ⟨done,ticks⟩,rfl⟩ := ran
   refine ⟨leave,counter,atomic,lock,mutex,value,?_,ticks,?_⟩
-  · unfold step at *
+  · unfold stepAt at *
     simp only [ops,Raw.run,one,two,three,done,Raw.continuing,if_true,Bool.false_eq_true,
       if_false]
   · unfold returned at ok

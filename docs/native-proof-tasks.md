@@ -19871,7 +19871,7 @@ python3 -B "$audit/echo_dispatch.py" --jobs 3 --work /tmp/s1-echo-dispatch \
 ```
 
 [The dispatch audit](../formal/lean/audit/S1/real_goals.md#echo-first-accept-and-worker-dispatch)
-checked 2,414 theorem declarations and 23 executable probes. After two
+checked 2,542 theorem declarations and 25 executable probes. After two
 grants, the parent takes 26 ordinary transitions to the first launch.
 The same scheduler handles refusal and grant. On grant, task 2 enters
 function 7 with both shared handles. The independent raw control replay
@@ -19962,10 +19962,21 @@ three the raw control trace takes 167 transitions and exactly 132 ticks.
 The probe exercised four sufficient budgets, all 132 smaller budgets,
 an early poll and four changed cursors. [The ownership projection](../formal/lean/audit/S1/HostCellFiniteRetire.lean)
 clears both registry entries for distinct wrapper names. The listener
-close reply remains −1. Still open are the early-poll continuation,
-complete lines through the worker update, and arbitrary scheduling
-and host inputs.
-Echo remains outside the complete package count.
+close reply remains −1.
+
+[The other late poll](../formal/lean/audit/S1/HostCellFiniteLate.lean)
+reads one after the increment and before worker return. Reclamation
+is refused until task two finishes. [Both early polls](../formal/lean/audit/S1/HostCellFiniteParkTask.lean)
+save zero before the increment. With a permit already posted or a
+wake after parking, task one resumes at tick 129. [The retry](../formal/lean/audit/S1/HostCellFiniteRetryBytes.lean)
+checks the retained zero and the accepted count, reads the incremented
+word from the worker's final table and returns zero after 178 raw
+transitions and 138 ticks. The probes checked 12 wake paths, four
+sufficient budgets, all 138 smaller ones, five cursors and two wrong
+continuations. Scheduling, cooperative wake and registry reclamation
+remain separate models. Still open are complete lines through the worker
+update and general scheduling and inputs. Echo remains outside the
+complete package count.
 
 ### Remaining source-soundness work
 

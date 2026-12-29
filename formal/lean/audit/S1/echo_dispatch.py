@@ -13,7 +13,7 @@ ROOTS = [
     "HostCellOwners",
     "HostCellRunBoth",
     "HostCellDeclineBytes",
-    "HostCellFiniteFinish",
+    "HostCellFiniteRetryBytes",
     "HostEchoListenContract",
     "HostCellLifetimeProbe",
     "HostCellRetireExit",
@@ -140,7 +140,15 @@ PENDING = [
     "HostCellFiniteEnding",
     "HostCellFiniteReturn",
     "HostCellFiniteThreshold",
+    "HostCellFinitePark",
+    "HostCellFiniteParkWake",
+    "HostCellFiniteParkTask",
+    "HostCellFiniteParkRetire",
+    "HostCellFiniteLate",
     "HostCellFiniteFinish",
+    "HostCellFiniteRetry",
+    "HostCellFiniteRetryRun",
+    "HostCellFiniteRetryBytes",
     "HostEchoListenReplay",
     "HostEchoListenDrive",
     "HostEchoListenEntry",
@@ -156,7 +164,10 @@ TARGETS = {
         "stepEither runEither insufficient"
     ),
     ACCEPT + ".Finite.Trace": "ordinary setup visit toSpawn",
-    ACCEPT + ".Finite.Ending": "post ordinary afterGrant ended execution fromBytes",
+    ACCEPT + ".Finite.Ending": "post ordinary afterGrant ended resultAt execution fromBytes",
+    ACCEPT + ".Finite.Late": "commute cleanup afterAdd fromBytes",
+    ACCEPT + ".Finite.Park": "switched installed complete worker fromBytes cleared retireFromBytes",
+    ACCEPT + ".Finite.Park.Recheck": "repeated readOne execution fromBytes",
     ACCEPT + ".Finite.Retire": (
         "advance polledResident beforePoll aligned released erasedBoth cleanup fromBytes"
     ),
@@ -229,9 +240,19 @@ TARGETS = {
     "toPath continuation original allowance scheduledAllowance Allowance.whole",
 }
 CONTROLS = {
+    "HostCellFiniteLateProbe": [
+        "Echo late poll loaded 1 before worker return, deposited a permit and cleared both cells.",
+        "Both late orders preserved the parent and refused a repeat worker turn.",
+    ],
+    "HostCellFiniteParkProbe": [
+        "Echo finite park passed 12 wake paths across 2 early polls, 2 orders and 3 clock values.",
+        "Both orders resumed at tick 129 and refused a short budget, busy slot, changed call or wrong task.",
+    ],
     "HostCellFiniteFinishProbe": [
         "Echo finite return: 167 transitions, 132 ticks, counter then mutex, result 0.",
         "Echo finite return checked 4 budgets and rejected 132 shortages, early poll and 4 edits.",
+        "Echo replayed park and the second poll through return in 178 transitions, 138 ticks.",
+        "Echo retry checked 4 budgets, 138 shortages, 5 cursors and 2 wrong continuations.",
     ],
     "HostCellFiniteRetireProbe": [
         "Echo finite retirement cleared cells 2 and 1 after the poll for 3 sets of wrapper names.",

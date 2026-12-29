@@ -3063,8 +3063,20 @@ is 132 ticks. Every smaller step allowance faults on this advice.
 [The ownership projection](HostCellFiniteRetire.lean) requires the
 worker to be done and the two wrapper names to differ. The counter
 and mutex releases leave no registry entry. This projection is
-separate from the control replay. An earlier load of zero still
-needs the park, wake and repeat of the comparison.
+separate from the control replay. [A load between the increment
+and worker return](HostCellFiniteLate.lean) reads one as well.
+The table refuses cleanup while task two is live.
+
+[The early schedules](HostCellFiniteParkTask.lean) commute the load
+with worker entry. Both save zero. [The wake model](HostCellFiniteParkWake.lean)
+delivers the worker's permit before or after the parent parks and
+restores the same slot at tick 129. [The resumed poll](HostCellFiniteRetry.lean)
+checks the previous word, comparison flag and accepted count before
+overwriting the two temporaries. [The return](HostCellFiniteRetryBytes.lean)
+uses the worker's actual cell and replays 178 transitions with one
+138-tick budget. The wake model and ownership projection use that
+same schedule. A general refinement to live listener execution and
+scheduler fairness remain open.
 
 ## Package checks for boxes and vectors
 
