@@ -3200,6 +3200,12 @@ transferred handle. [The entry proof](HostHeapHandoffEntry.lean)
 tracks both allocation answers and conserves the owner inventory
 through each return. The probe includes three transfers in a row.
 
+[The package proof](HostHeapDelegatedPackage.lean) requires its
+own entry proof for every public, main and test body. A private
+recipient can be covered through an exposed wrapper's checked
+transfer. [The replay](host_heap_delegated.py) tests changes that
+would leave a recipient without a qualifying call.
+
 [The nested package check](HostHeapAcrossPackage.lean) applies the
 computed bounds independently to every body. It uses the same decoded
 program to prove the package goals and contracts at any allocation

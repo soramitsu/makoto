@@ -19853,6 +19853,8 @@ python3 -B "$audit/host_heap_alias.py" --jobs 3 --work /tmp/s1-heap-alias \
   --compiler "$PWD/target/release/makotoc" --proof /tmp/s1-heap-shared
 python3 -B "$audit/host_heap_handoff.py" --jobs 3 --work /tmp/s1-heap-handoff \
   --compiler "$PWD/target/release/makotoc" --proof /tmp/s1-heap-alias
+python3 -B "$audit/host_heap_delegated.py" --jobs 3 --work /tmp/s1-heap-delegated \
+  --compiler "$PWD/target/release/makotoc" --proof /tmp/s1-heap-handoff
 ```
 
 [Entry safety](../formal/lean/audit/S1/HostEntrySafety.lean) covers
@@ -19897,6 +19899,16 @@ generated no source obligations. Its independent execution audit
 checked 192 declarations, three callers, five call sites, 600 budget
 cases and 57 refusals. This covers selected callers. The recipient
 requires a live handle from its caller.
+
+[The package rule](../formal/lean/audit/S1/HostHeapDelegatedPackage.lean)
+requires independent entry proofs for public, test and main bodies.
+It admits a private recipient through a checked call from an exposed
+wrapper. [The site check](../formal/lean/audit/S1/HostHeapDelegatedSite.lean)
+requires the actual transfer in the success arm. The audit checked
+32 declarations, eight standalone entries and one private recipient.
+All ten native obligations replayed, 26 calls returned as expected
+and 19 edits failed. Recursive transfers and escaping shared results
+remain open.
 
 #### Completing a scheduled pair of source calls
 
