@@ -3265,6 +3265,24 @@ publishes no completion. [The search](HostCellRelaySearch.lean) and
 before the counter, with the new allowance and its own search bound.
 Other refusals still need individual explanations.
 
+[The task entry proof](HostCellRelayEntry.lean) starts with the
+reviewed bytes and the 64-tick, depth-three scheduler. When both
+allocations and the spawn succeed, [the closure check](HostCellRelayAdmission.lean)
+and the actual selection of task 2 agree on the first call from
+function 14 into function 7. The parent can convert the spawn answer
+either before or after that call.
+
+[The worker invariant](HostCellRelayProtection.lean) covers every
+admitted worker tape and every reachable pool after the grant. A live
+worker has one enabled result. The registry counts both references
+to each object. A completed worker returned unit, cleared its rights
+and left one reference to each object. Each continuing selection
+preserves the counts and handles required in its new state. Every
+schedule ends at a named limit within five selections after the
+grant, or four after the parent converts first. This bound includes
+the terminal action. The parent can reach its limit before the worker
+finishes.
+
 [External wrapper accounting](HostCellAliases.lean) uses distinct names
 for the mutex and counter, with their payloads kept in the scheduler.
 Copying the handles into slots 1 and 2 increases each count from one to
@@ -3596,6 +3614,12 @@ exhaustiveness from the simulated Boolean, option or enum value
 of the matched local. [A fixture](DataErasedFinite.mkt) discharges
 nine questions across three matches without wildcards.
 
+[The option proof](DataErasedNamed.lean) checks a named `Some` payload
+in a match that finishes a local assertion proof. Its equation and
+type bounds stay under the arm test. [The fixture](DataErasedNamed.mkt)
+checks 11 questions for both option values, with a quantified snapshot
+read in the first match.
+
 [The fixed-width writer proof](DataErasedLittleVerify.lean) covers
 prost slots 20 and 21 on the original bytes. It checks the
 [source contracts](DataErasedLittleContract.lean) and the
@@ -3638,7 +3662,7 @@ on a failed read. [The composition](DataErasedVarintPublicRoundtrip.lean)
 shows that either mode recovers every written `u64` at an arbitrary
 offset with arbitrary surrounding bytes. [The probe](DataErasedVarintPublicProbe.lean)
 also checks truncated, overflowing and non-minimal inputs.
-Other proof-local bindings, named pattern bindings and arbitrary
+General proof-local bindings, other named patterns and arbitrary
 specification functions also remain open.
 
 [The entry theorem](HostCellJoinedProgram.lean) connects that
@@ -3739,6 +3763,9 @@ set of bodies. [The driver](../../../native/s1_host/subset.sh) checks 42 ordinar
 29 host entries on the reviewed Windows inputs. A whole-program
 claim requires every body. The accepted Echo selection omits slots
 7, 10 and 14. This result allows named faults and limits.
+[The separate proof for function 14](HostCellRelayEntry.lean) uses
+the delivered captures and task scheduler. It leaves this ordinary
+entry count unchanged.
 
 [The shared wrapper check](HostHeapSharedPackage.lean) chooses
 between the ordinary package contracts and a three-statement

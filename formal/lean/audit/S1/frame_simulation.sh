@@ -7,13 +7,15 @@ here=$(cd "$(dirname "$0")" && pwd -P)
 root=$(cd "$here/../../../.." && pwd -P)
 pkg=$root/formal/native/s1_package
 usage() {
-    echo "usage: $0 --work NEW [--jobs 1..4] [--checked TRUSTED_OBJECTS]"
+    echo "usage: $0 --work NEW [--jobs 1..4] [--checked TRUSTED_OBJECTS] [--events]"
     echo 'Use the project/formal/lean/.lake/build/lib/lean tree from frame_replay.sh,'
     echo 'or omit --checked to rebuild the complete dependency closure.'
+    echo "Use --events to run the ordinary Rust interpreter on the checked loop and call controls."
 }
 fail() { echo "$*" >&2; exit 2; }
-work='' checked='' jobs=2
+work='' checked='' jobs=2 events=
 while (( $# )); do
+    if [[ $1 == --events ]]; then events=1; shift; continue; fi
     case "$1" in -h|--help) usage; exit 0 ;; esac
     [[ $# -gt 1 && -n $2 ]] || fail "missing value for $1"
     case "$1" in
@@ -62,10 +64,11 @@ for name in arithmetic frames rvalues entry refinement; do
     cat "$logs/$script.txt"
 done
 
-printf '%s\n' FrameSlotControls FrameSlotRelation FrameHeapControls > "$logs/roots"
+printf '%s\n' FrameSlotControls FrameSlotRelation FrameHeapControls FrameEventControls > "$logs/roots"
 "$S1_PACKAGE" layers "$logs/roots" "$here" "$tree" > "$logs/all"
 cp "$here/frame_simulation.lean.inc" "$logs/check.lean"
 cp "$here/frame_slots.sh" "$here/frame_slots.rs.in" "$logs/"
+if [[ $events ]]; then cp "$here/frame_events.sh" "$here/frame_events.rs" "$logs/"; fi
 : > "$logs/layers"
 : > "$logs/parents"
 while IFS= read -r level; do
@@ -94,6 +97,11 @@ sh "$pkg/replay.sh" "$tree" "$logs" "$jobs"
 bash "$logs/frame_slots.sh" "$snapshot" "$logs/frame_slots.rs.in" "$tree" "$work/slots"
 cmp "$here/frame_slots.sh" "$logs/frame_slots.sh"
 cmp "$here/frame_slots.rs.in" "$logs/frame_slots.rs.in"
+if [[ $events ]]; then
+    bash "$logs/frame_events.sh" "$root" "$logs/frame_events.rs" "$tree" "$work/events"
+    cmp "$here/frame_events.sh" "$logs/frame_events.sh"
+    cmp "$here/frame_events.rs" "$logs/frame_events.rs"
+fi
 "$FRAME_REPLAY" inputs "$root" > "$logs/after"
 cmp "$logs/inputs" "$logs/after"
 "$FRAME_REPLAY" inputs "$snapshot" > "$logs/frozen"

@@ -30,7 +30,7 @@ def one (p : Program) (f : Func) (entry : List (Option Term)) (go : Walk)
   | .AssertBy prop steps =>
     let ds ← defined p env σ.scope prop
     let t ← render p env true prop
-    let gs ← Scoped.prove p f go site t steps σ
+    let gs ← Scoped.prove p f entry go site t steps σ
     return ⟨[t],σ.duties (some site) ds ++ gs⟩
   | .AssertForall bs g a steps =>
     let (t,gs) ← Universal.generate p σ site env bs g a steps

@@ -69,6 +69,7 @@ audit/NativeProof/runner/src/listing.mkt|let constructor = b"k_opaque";
 audit/NativeProof/runner/src/prefix.mkt|if equal(&s[a..i], b"k_unsafe") {
 audit/S1/render/test.sh|'.cases[0].info.goals[2].statement="1 = 1; k_sorry"' \
 audit/S1/loan_cases/check.sh|set -- "$@" --k_extern "$name=$file"
+audit/S1/frame_events.sh|libs+=(--k_extern "$name=${candidates[0]}")
 audit/NativeProof/wide_division.sh|-L "dependency=${cgen%/*}/deps" --k_extern "makoto_front=$front" \
 audit/NativeProof/wide_division.sh|--k_extern "makoto_cgen=$cgen" -o "$work/observe"
 audit/NativeProof/text_contracts.sh|-L "dependency=$(dirname "$validate")" --k_extern "makoto_front=$front" \

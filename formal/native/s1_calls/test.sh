@@ -40,6 +40,11 @@ sed 's/26 prefixes/25 prefixes/' rounds >bad
 reject probe echo-worker-clock HostCellContinuousRoundsProbe bad
 sed 's/12 occupied slots/11 occupied slots/' rounds >bad
 reject probe echo-worker-clock HostCellContinuousRoundsProbe bad
+printf '%s\n' 'Echo closure checked 14 schedules, 4 capture edits, 2 missing bodies and 8 release refusals.' >closure_entry
+"$bin" probe echo-worker-clock HostCellRelayEntryProbe closure_entry >result
+test "$(cat result)" = ok
+sed 's/14 schedules/13 schedules/' closure_entry >bad
+reject probe echo-worker-clock HostCellRelayEntryProbe bad
 sed 's/106/105/' rounds >bad
 reject probe echo-worker-clock HostCellContinuousRoundsProbe bad
 printf '%s\n' 'Constructor entry: 8 handoffs, 8 ordinary refusals and 8 rejected changes.' \

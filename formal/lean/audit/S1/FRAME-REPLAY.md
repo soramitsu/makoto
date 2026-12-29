@@ -179,8 +179,21 @@ statement from any heap representing the current slots. The
 including states with no successor. Any two legal address choices
 produce the same tagged result for that step. Finite accepting histories
 in this driver are equivalent to `Cursor.agrees` on host-generated
-inputs. Connecting actual Rust references, primitive operations and
-control flow to the driver remains open.
+inputs.
+
+The [frame loop](FrameEventPass.lean) keeps the active frame and
+continuation at the end of each vector. [Dispatch](FrameEventDispatch.lean)
+produces a signal before the driver handles it. The caller continues
+at the next statement, and the driver checks depth before pushing a
+callee. [Return](FrameEventStack.lean) pops the callee before locating
+the caller and restoring its mutable roots.
+
+[Finite paths](FrameEventHistory.lean) correspond in both directions
+to tagged executions with the same iteration count, result, statement
+count and final slots. Acceptance on generated inputs is equivalent to
+`Cursor.agrees`. This covers the arithmetic fragment with contracts
+disabled. Connecting Rust control flow, primitive operations and
+reference behavior to these signals and transitions remains open.
 
 ### Source values and the pinned kernel
 
@@ -313,15 +326,32 @@ snapshot into a separately allocated `Arc` preserved all 94 tag and
 payload cases but changed 189 ownership rows. These checks cover the
 extracted methods on these examples only.
 
+Pass `--events` for the [full interpreter control](frame_events.rs).
+The earlier nine-tick sample is a model example. Its uninitialized
+result on a path with no loop iterations prevents ordinary validation.
+The [validated example](FrameEventControls.lean) initializes a result
+before the loop, uses a fresh call temporary and writes the answer back
+before the next iteration. The helper clears its mutable parameter.
+
+The [comparison](frame_events.sh) builds `makoto-interp` offline in
+a fresh Cargo target. Set `FRAME_EVENT_DEPS` to a trusted matching
+`target/debug/deps` directory to reuse the three libraries instead.
+The eight Rust runs matched Lean on the Boolean, statement count and
+final mutable referent. A skipped loop took four statements. A direct
+return took nine and a conditional return took ten. Lower limits
+stopped eight executions at the step bound and four at the depth bound.
+The validator also rejected four variants that used the call temporary
+after a potentially empty loop.
+
 Run the [simulation replay](frame_simulation.sh) with the same tools as
-the frame audit. It reruns the five source readers and checks 39
-additional modules with 856 theorem declarations over 43 prerequisites.
+the frame audit. It reruns the five source readers and checks 44
+additional modules with 917 theorem declarations over 43 prerequisites.
 To reuse trusted objects from the preceding fresh frame audit, append
 `--checked "$work/replay/project/formal/lean/.lake/build/lib/lean"`.
 The driver compares each reused module's source with the fresh closure.
 
 ```sh
-bash formal/lean/audit/S1/frame_simulation.sh --work "$work/simulation" --jobs 2
+bash formal/lean/audit/S1/frame_simulation.sh --work "$work/simulation" --jobs 2 --events
 ```
 
 For the [source-value replay](frame_raw.sh), run the following command

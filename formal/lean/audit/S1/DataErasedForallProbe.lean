@@ -310,8 +310,51 @@ private def exhaustive (bs : List UInt8) : IO Unit := do
   for x in [0,1,2,128,4294967295] do run p 5 8 1 x
   finiteChanges p f
 
+private def namedChanges (p : Schema.Program) (f : Func) : IO Unit := do
+  let some code := f.body | failed "named body"
+  let some x := code[4]? | failed "named match"
+  let .Ghost (.AssertBy prop [snap,choice]) := x.kind | failed "named proof"
+  let .Match a [someArm,noneArm] := choice.kind | failed "option arms"
+  let .Some (some b) := someArm.pattern | failed "payload name"
+  let [equation,bound,all] := someArm.steps | failed "payload facts"
+  let .Assert relation hint := equation.kind | failed "payload assertion"
+  let some y := code[5]? | failed "second match"
+  let .Ghost (.AssertBy prop' [choice']) := y.kind | failed "second proof"
+  let .Match a' [_,wild] := choice'.kind | failed "wildcard"
+  let set := fun (s : Spec) (xs : List GhostArm) =>
+    let proof := [snap,{choice with kind := .Match s xs}]
+    code.set 4 {x with kind := .Ghost (.AssertBy prop proof)}
+  let binding := fun (binder : Binder) =>
+    set a [{someArm with pattern := .Some (some binder)},noneArm]
+  let wrong := {equation with kind := .Assert {relation with kind := .Bool false} hint}
+  let edit := fun (steps : List GhostStmt) => set a [{someArm with steps},noneArm]
+  let leaked := code.set 5 {y with kind := .Ghost (.AssertBy prop' [choice',bound])}
+  let missing := code.set 4 {x with kind := .Ghost (.AssertBy prop [choice])}
+  for changed in [binding {b with id := 600},binding {b with ty := .Int .U8},
+      binding {b with range := some (relation,relation)},set {a with ty := .Option .Bool} [someArm,noneArm],
+      set a [someArm],set a [someArm,someArm],set a [noneArm,someArm],
+      set a [{someArm with pattern := .Some none},noneArm],
+      set a [someArm,{noneArm with steps := [bound]}],set a' [{someArm with steps := [wrong]},wild],
+      edit [wrong,bound,all],edit [equation,{bound with kind := .Assume relation},all],
+      leaked,missing] do
+    treeEdit {p with fns := p.fns.set 5 {f with body := some changed}} 8
+
+private def names (bs : List UInt8) : IO Unit := do
+  let some (p,f,_) := Erased.Universal.verify bs (· == 5) id 64 5 .U32 | failed "named verification"
+  let some gs := Erased.goals p f 64 | failed "named goals"
+  unless gs.map (·.binders.length) == [7,7,7,8,8,6,6,6,5,5,5] do failed "named scopes"
+  IO.println "function 5"
+  for row in erasedRows p f gs do IO.println row
+  let mut stripped := 0
+  for g in gs do
+    if Erased.Universal.admits {g with claim := .prop false} then failed "false named claim"
+    if !Erased.Universal.admits {g with hyps := []} then stripped := stripped + 1
+  unless stripped == 9 do failed "named premise count"
+  for x in [0,1,2,128,4294967295] do run p 5 8 1 x
+  namedChanges p f
+
 def main (args : List String) : IO Unit := do
-  let [path,lib,extra,arms,bound,deeperPath,finitePath] := args | failed "expected seven Core files"
+  let [path,lib,extra,arms,bound,deeperPath,finitePath,namePath] := args | failed "expected eight Core files"
   fixture (← IO.FS.readBinFile path).data.toList
   prost (← IO.FS.readBinFile lib).data.toList
   tree (← IO.FS.readBinFile extra).data.toList
@@ -319,6 +362,7 @@ def main (args : List String) : IO Unit := do
   localProofs (← IO.FS.readBinFile bound).data.toList
   deeper (← IO.FS.readBinFile deeperPath).data.toList
   exhaustive (← IO.FS.readBinFile finitePath).data.toList
+  names (← IO.FS.readBinFile namePath).data.toList
   IO.println ("13 goals proved, 2 verified entries, 10 matched returns, 30 matched limits, " ++
     "13 false claims, 10 missing contexts, 2 unsupported reads and 13 decoded edits rejected, " ++
     "44 proST rows, 16 nested goals proved with 5 matched returns, 15 limits, " ++
@@ -330,4 +374,6 @@ def main (args : List String) : IO Unit := do
     "8 deep goals proved with 5 matched returns, 15 limits, 8 false claims, " ++
     "6 stripped contexts and 10 decoded edits rejected, " ++
     "9 finite match goals proved with 5 matched returns, 15 limits, 9 false claims, " ++
-    "7 stripped contexts and 14 decoded edits rejected")
+    "7 stripped contexts and 14 decoded edits rejected, " ++
+    "11 named goals proved with 5 matched returns, 15 limits, 11 false claims, " ++
+    "9 stripped contexts and 14 decoded edits rejected")

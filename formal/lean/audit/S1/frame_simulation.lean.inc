@@ -2,6 +2,7 @@ import Lean
 import FrameSlotControls
 import FrameSlotRelation
 import FrameHeapControls
+import FrameEventControls
 
 open Lean
 
@@ -17,7 +18,9 @@ run_cmd do
                `FrameSlotReverse, `FrameSlotExact, `FrameSlotEquivalence, `FrameSlotRelation,
                `FrameHeap, `FrameHeapOps, `FrameHeapAssignment, `FrameHeapRealization,
                `FrameHeapBind, `FrameHeapReturn, `FrameHeapExecution, `FrameHeapDriver,
-               `FrameHeapLift, `FrameHeapPaths, `FrameHeapCounts, `FrameHeapControls] do
+               `FrameHeapLift, `FrameHeapPaths, `FrameHeapCounts, `FrameHeapControls,
+               `FrameEventStack, `FrameEventDispatch, `FrameEventPass, `FrameEventHistory,
+               `FrameEventControls] do
     let some i := env.getModuleIdx? mod | throwError "missing module {mod}"
     let some data := env.header.moduleData[i]? | throwError "missing declarations in {mod}"
     let before := checked.size
@@ -64,7 +67,12 @@ run_cmd do
                `Storage.Memory.delta, `Storage.Memory.sole, `Storage.Memory.copyOnWrite,
                `Storage.Memory.transferred, `Storage.Memory.cloned, `Storage.Memory.promoted,
                `Storage.Memory.detached, `Storage.Memory.Samples.count, `Storage.Memory.Samples.inPlace,
-               `Storage.Memory.Samples.ownersAtStart, `Storage.Memory.Samples.choice] do
+               `Storage.Memory.Samples.ownersAtStart, `Storage.Memory.Samples.choice,
+               `Storage.Memory.Events.popped, `Storage.Memory.Events.noCallAtLimit,
+               `Storage.Memory.Events.dispatch, `Storage.Memory.Events.split, `Storage.Memory.Events.one,
+               `Storage.Memory.Events.transition, `Storage.Memory.Events.passes, `Storage.Memory.Events.returns,
+               `Storage.Memory.Events.histories, `Storage.Memory.Events.indexed,
+               `Storage.Memory.Events.Trials.path, `Storage.Memory.Events.Trials.count] do
     unless checked.contains (`NativeProof.Frames ++ key) do
       throwError "missing theorem NativeProof.Frames.{key}"
   logInfo m!"Audited {checked.size} theorem declarations."

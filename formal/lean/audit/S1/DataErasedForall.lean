@@ -92,11 +92,10 @@ theorem exported : Owes p (exportBody p g a) (body p g a) := by
     have right : u.holds p ρ ↔ (mean p v a).yes := renders a shown eq
     rw [Term.imp,Term.holdsImp,left,right]
 
-theorem layerSound (calls : Reliable p under) : Reliable p (layer p under) := by
-  intro σ site E bs g a steps t gs total ρ ok sound fine facts
-  simp only [layer,Option.bind_eq_bind,Option.bind_eq_some_iff,Option.pure_def,
-    Option.some.injEq,Static.guarded,Prod.mk.injEq] at ok
-  obtain ⟨_,_,_,run,_,closed,rfl,rfl⟩ := ok
+/-- Interpret the current terms pointwise. This view lets a fresh binder
+    extend the proof context independently of the executable store. -/
+theorem representative (E : Env) (fine : Typed p ρ) (facts : ∀ z ∈ σ.facts, z.holds p ρ) :
+    ∃ v, Ready p ρ E σ.scope v := by
   let look := fun (x : Option Term) => (x.map (·.val p ρ)).getD Image.unit
   let view : View := ⟨fun l => look (E.cur[l]?).join,fun l => look (E.old[l]?).join,
     look E.result,fun j => look (E.bound.lookup j)⟩
@@ -106,9 +105,16 @@ theorem layerSound (calls : Reliable p under) : Reliable p (layer p under) := by
     · intro i u eq; simp [view,look,eq]
     · intro u eq; simp [view,look,eq]
     · intro i u eq; simp [view,look,eq]
-  have ready : Ready p ρ E σ.scope view := ⟨shown,fine,facts⟩
+  exact ⟨view,shown,fine,facts⟩
+
+theorem layerSound (calls : Reliable p under) : Reliable p (layer p under) := by
+  intro σ site E bs g a steps t gs total ρ ok sound fine facts
+  simp only [layer,Option.bind_eq_bind,Option.bind_eq_some_iff,Option.pure_def,
+    Option.some.injEq,Static.guarded,Prod.mk.injEq] at ok
+  obtain ⟨_,_,_,run,_,closed,rfl,rfl⟩ := ok
+  obtain ⟨v,ready⟩ := representative (σ := σ) E fine facts
   have all := universal (guardedConclusion calls) bs ready run sound
-  exact (encloses false bs shown exported closed).mpr all
+  exact (encloses false bs ready.shown exported closed).mpr all
 
 /-- Count the maximum number of enclosed assertions down a branch.
     Ordinary block length consumes no part of this measure. -/
@@ -138,6 +144,7 @@ theorem generated (ok : generate p σ site E bs g a steps = some (t,gs))
     (sound : Sound p total gs) (fine : Typed p ρ) (facts : ∀ z ∈ σ.facts, z.holds p ρ) :
     t.holds p ρ := nested p (nesting steps + 1) ok sound fine facts
 
+#print axioms representative
 #print axioms layerSound
 #print axioms nested
 #print axioms justified
