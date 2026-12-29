@@ -51,8 +51,8 @@ use std::path::{Path, PathBuf};
 /// runtime inputs of the recipe the artifact links, ascending by id. A verifier regenerates
 /// them from its own recipe at step 4.
 ///
-/// Source replay uses the embedded runtime digests and, for the Windows static
-/// provider, remeasures the local files. The native rebuild occurs at step 7.
+/// Source replay uses the embedded runtime digests and, for a static provider,
+/// remeasures the local files. The native rebuild occurs at step 7.
 pub(crate) fn runtime_components(pkg: &Package) -> Result<Vec<ofuda::ofuda::RuntimeComponent>, Diagnostics> {
     let needs = makoto_cgen::HostNeeds::of_program(pkg.program());
     if !needs.runtime() {
@@ -63,7 +63,11 @@ pub(crate) fn runtime_components(pkg: &Package) -> Result<Vec<ofuda::ofuda::Runt
             return Ok(crate::native::host_libraries(needs)?.runtime_components().into_iter()
                 .map(|(id, digest)| ofuda::ofuda::RuntimeComponent { id: id.into(), digest }).collect());
         }
-        return Err(crate::prove::one(codes::NATIVE_UNAVAILABLE, "the services release recipe excludes external TLS and cryptographic archives"));
+        if needs.within_unix_provider() {
+            return Ok(crate::native::provider_components(needs)?.into_iter()
+                .map(|(id, digest)| ofuda::ofuda::RuntimeComponent { id: id.into(), digest }).collect());
+        }
+        return Err(crate::prove::one(codes::NATIVE_UNAVAILABLE, "the services release recipe excludes the external archive of BLS signing"));
     }
     Ok(makoto_cgen::HostLibraries::embedded_runtime_components().into_iter()
         .map(|(id, digest)| ofuda::ofuda::RuntimeComponent { id: id.into(), digest }).collect())

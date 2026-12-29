@@ -35,10 +35,18 @@ while [ "$#" -gt 0 ]; do
         --compiler) compiler=$2;;
         --static) static=$2;;
         --calls) calls_dir=$2;;
+        --stack) stack=$2;;
         --finite) finite=$2;;
         --services) services=$2;;
         --pending) pending=$2;;
         --claims) claims=$2;;
+        --shared) shared=$2;;
+        --contracts) contracts=$2;;
+        --records|--composition) records=$2;;
+        --owners) owners=$2;;
+        --workers) worker_tree=$2;;
+        --setup) setup=$2;;
+        --dispatch) dispatch=$2;;
         --ports) ports=$2;;
         --transfer) transfer=$2;;
         --stats) stats=$2;;
@@ -93,7 +101,10 @@ case "$kind" in
     contracts)
         # shellcheck source=formal/native/s1_host/contracts.sh
         . "$host_pkg/contracts.sh";;
-    program|extend|tables)
+    owners)
+        . "$host_pkg/scheduler.sh"
+        task_owners;;
+    program|extend|tables|scheduler)
         # shellcheck source=formal/native/s1_host/echo.sh
         . "$host_pkg/echo.sh";;
     *) fail "unknown host job $task";;

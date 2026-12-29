@@ -14,10 +14,6 @@ fn equality_ignores_padding_and_inactive_option_payloads() {
 }
 
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "requires the optional Windows Clang ASan and UBSan runtimes"
-)]
 fn equality_ignores_padding_and_inactive_option_payloads_under_sanitizers() {
     check_padding_and_inactive_option_payloads(true);
 }
@@ -53,9 +49,11 @@ fn check_padding_and_inactive_option_payloads(sanitize: bool) {
 {helpers}
 int main(void) {{
     {struct_name} left = {{.f0 = 9, .f1 = 42}}, right = {{.f0 = 9, .f1 = 42}};
-    _Static_assert(offsetof({struct_name}, f1) > sizeof(left.f0), "fixture needs padding");
+    // Keep the Windows SDK's null-based offsetof macro in a constant expression.
+    enum {{ word_offset = offsetof({struct_name}, f1) }};
+    _Static_assert(word_offset > sizeof(left.f0), "fixture needs padding");
     unsigned char *x = (unsigned char *)&left, *y = (unsigned char *)&right;
-    for (size_t i = sizeof(left.f0); i < offsetof({struct_name}, f1); ++i) {{
+    for (size_t i = sizeof(left.f0); i < word_offset; ++i) {{
         x[i] = 0x22;
         y[i] = 0x99;
     }}
@@ -93,10 +91,6 @@ fn scalar_array_equality_handles_every_lane_and_tail() {
 }
 
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "requires the optional Windows Clang ASan and UBSan runtimes"
-)]
 fn scalar_array_equality_handles_every_lane_and_tail_under_sanitizers() {
     check_scalar_array_equality(true);
 }

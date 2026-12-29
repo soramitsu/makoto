@@ -17,6 +17,7 @@
 //! is taken from the compiler's own dependency report for each unit, against the staged
 //! library headers, and the build accepts no header outside it.
 
+use crate::recipe::unix_provider::{self, UnixProvider};
 use crate::recipe::{diagnostic, BUILD, IO};
 use makoto_base::{digest, Diagnostic, Diagnostics, Digest, DigestKind, Span};
 use makoto_core::{HostOp, Intrinsic, Program};
@@ -112,6 +113,19 @@ impl HostNeeds {
 
     pub fn is_empty(self) -> bool {
         self == Self::default()
+    }
+
+    /// Whether the static OpenSSL provider of macOS and Linux supplies what is needed
+    /// beyond the runtime. It holds no blst, so BLS signing is outside it.
+    pub fn within_unix_provider(self) -> bool {
+        self.runtime && (self.tls || self.crypto) && !self.bls
+    }
+
+    /// These needs without BLS signing: what the plan of a release binds of the static
+    /// OpenSSL provider when the sources also name BLS signing. A program that uses it is
+    /// refused by its own needs, whatever its plan bound.
+    pub fn without_bls(self) -> Self {
+        Self { bls: false, ..self }
     }
 
     /// Whether everything `other` requires is required here too.
@@ -286,6 +300,9 @@ pub struct HostLibraries {
     runtime: BTreeMap<&'static str, UnitHeaders>,
     /// Windows release builds read only compiler-staged headers.
     windows_headers: Option<Digest>,
+    /// Set when the OpenSSL among `libraries` is the provisioned static provider of macOS
+    /// and Linux. An installed OpenSSL never has it, whatever its bytes are.
+    unix_provider: Option<UnixProvider>,
 }
 
 fn unavailable(message: String) -> Diagnostics {
@@ -301,7 +318,7 @@ fn plain(name: &str) -> bool {
     !name.is_empty() && !name.starts_with('.') && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
-fn headers_digest(files: &BTreeMap<String, Digest>) -> Digest {
+pub(crate) fn headers_digest(files: &BTreeMap<String, Digest>) -> Digest {
     let mut inventory = String::from("makoto.host-library.headers.v1\n");
     for (path, digest) in files {
         inventory.push_str(&format!("{path} {digest}\n"));
@@ -425,6 +442,56 @@ impl HostLibraries {
         })
     }
 
+    /// This measurement with the static OpenSSL provider that `MAKOTO_UNIX_CRYPTO` names,
+    /// for the native target. It supplies TLS and cryptography without BLS signing. What
+    /// was inventoried is kept. A measurement that holds an installed library is refused:
+    /// the provider and an installed OpenSSL are never one measurement.
+    pub fn with_unix_provider(&self) -> Result<Self, Diagnostics> {
+        self.with_measured_provider(unix_provider::measure)
+    }
+
+    /// As [`Self::with_unix_provider`], for the directory `root`. For tests of callers.
+    /// Whether a release accepts the provider is still this compiler's own list.
+    #[doc(hidden)]
+    pub fn with_unix_provider_at(&self, root: &Path) -> Result<Self, Diagnostics> {
+        self.with_measured_provider(|| unix_provider::measure_native(root))
+    }
+
+    pub(crate) fn with_measured_provider(
+        &self,
+        measure: impl FnOnce() -> Result<(HostLibrary, UnixProvider), Diagnostics>,
+    ) -> Result<Self, Diagnostics> {
+        if !self.libraries.is_empty() || self.windows_headers.is_some() {
+            return Err(diagnostic(BUILD, "the static OpenSSL provider cannot extend a measurement that holds another library"));
+        }
+        let (library, provider) = measure()?;
+        let supplied = HostNeeds { runtime: true, tls: true, crypto: true, bls: false };
+        Ok(Self { needs: self.needs.with(supplied), libraries: vec![library], unix_provider: Some(provider), ..self.clone() })
+    }
+
+    pub(crate) fn unix_provider(&self) -> Option<&UnixProvider> {
+        self.unix_provider.as_ref()
+    }
+
+    /// The runtime components of a release that links the static OpenSSL provider for these
+    /// needs. Reading the provider's files is enough, no native tool runs. A provider that
+    /// this compiler does not name for releases is refused here too, so that a verifier
+    /// which never rebuilds the program does not accept one.
+    pub fn provider_release_components(&self) -> Result<Vec<(&'static str, Digest)>, Diagnostics> {
+        const REFUSAL: &str = "the runtime components of this release need the static OpenSSL provider of this host";
+        let admitted = match crate::Target::native() {
+            Some(target) => unix_provider::admitted(self, target, true, REFUSAL)?,
+            None => None,
+        };
+        admitted.ok_or_else(|| diagnostic(BUILD, REFUSAL))?;
+        Ok(self.runtime_components())
+    }
+
+    /// The digest of the lock of the static OpenSSL provider, when this measurement holds it.
+    pub fn unix_provider_lock(&self) -> Option<Digest> {
+        self.unix_provider.map(|provider| provider.lock)
+    }
+
     /// The measurement that covers no library: a program without these operations.
     pub fn none() -> Self {
         Self::default()
@@ -468,7 +535,7 @@ impl HostLibraries {
             }
             libraries.insert(layout.name, entry);
         }
-        Ok(Self { needs, libraries: libraries.into_values().collect(), runtime: self.runtime.clone(), windows_headers: self.windows_headers })
+        Ok(Self { needs, libraries: libraries.into_values().collect(), ..self.clone() })
     }
 
     /// This measurement with the header inventory of every unit of the host runtime
@@ -595,7 +662,7 @@ impl HostLibraries {
             }
             return Some(Self { needs, ..self.clone() });
         }
-        let libraries = self
+        let libraries: Vec<_> = self
             .libraries
             .iter()
             .filter_map(|library| {
@@ -609,7 +676,10 @@ impl HostLibraries {
             .collect();
         let units = reachable_units(needs);
         let runtime = self.runtime.iter().filter(|(name, _)| units.iter().any(|unit| unit.name == **name)).map(|(name, headers)| (*name, headers.clone())).collect();
-        Some(Self { needs, libraries, runtime, windows_headers: self.windows_headers.filter(|_| needs.runtime()) })
+        // A build that links no library has no provider: it is the same build, with the
+        // same identity, whether or not the process measured one.
+        let unix_provider = self.unix_provider.filter(|_| !libraries.is_empty());
+        Some(Self { needs, libraries, runtime, windows_headers: self.windows_headers.filter(|_| needs.runtime()), unix_provider })
     }
 
     /// The measured runtime inputs a build within these needs links, by component id in
@@ -651,7 +721,11 @@ impl HostLibraries {
             files.push((unit.source, unit.text));
             components.push((mimalloc::ID, sources(mimalloc::ID, &files)));
         }
-        for library in &self.libraries {
+        if let Some(provider) = &self.unix_provider {
+            // The lock names every header and both archives.
+            components.push((unix_provider::ID, provider.lock));
+        }
+        for library in self.libraries.iter().filter(|library| self.unix_provider.is_none() || library.name != OPENSSL.name) {
             let mut text = format!("makoto.runtime-component.v1\n{}\nheaders {}\n", library.name, library.headers);
             for (path, value) in &library.libraries {
                 text.push_str(&format!("{path} {value}\n"));
@@ -665,6 +739,22 @@ impl HostLibraries {
     /// Measure the libraries `needs` requires.
     pub fn measure(needs: HostNeeds, prefixes: &HostPrefixes) -> Result<Self, Diagnostics> {
         Self::none().extended(needs, prefixes)
+    }
+
+    /// The staged archives a recipe with this measurement links, by path below the stage
+    /// and in link order: `libssl` before the `libcrypto` it calls.
+    pub(crate) fn linked_archives(&self) -> Vec<PathBuf> {
+        let mut archives = Vec::new();
+        if self.needs.tls {
+            archives.push(PathBuf::from("host-libs/openssl/lib/libssl.a"));
+        }
+        if self.needs.tls || self.needs.crypto {
+            archives.push(PathBuf::from("host-libs/openssl/lib/libcrypto.a"));
+        }
+        if self.needs.bls {
+            archives.push(PathBuf::from("host-libs/blst/lib/libblst.a"));
+        }
+        archives
     }
 
     /// Copy the archives a build with `needs` links into `stage/host-libs/<name>`,

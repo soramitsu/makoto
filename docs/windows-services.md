@@ -20,7 +20,10 @@ Shell32 and Winsock. Windows supplies the loader, system DLLs and services.
 
 - Each task owns a Windows thread. A semaphore limits active workers.
   Joining, parking, sleeps, blocking file transfers and socket waits release
-  the worker. Cancellation requests stop pending name resolution and wait
+  the worker. A spawned task can cancel itself while another task waits
+  for its result. Cancellation stays visible to later waits. Self-join is
+  invalid. A join reserves the result and excludes another join or detach.
+  Cancellation requests stop pending name resolution and wait
   for its completion before releasing the address buffers. Regular file
   transfers have individual completion events and explicit offsets. A
   pending transfer observes cancellation even if it arrived during submission.
@@ -67,6 +70,14 @@ Shell32 and Winsock. Windows supplies the loader, system DLLs and services.
 
 ## Reproduce on each native host
 
+The portable C tests use the Windows SDK and MSVC runtime. If Clang and
+LLD are installed outside the release directory, set
+`$env:MAKOTO_TEST_CLANG` to the absolute path of `clang.exe` and run
+`cargo test --release --locked -p makoto-cgen`. The tests use binary
+streams and trap on undefined behavior without a separate sanitizer runtime.
+The release recipes and freestanding ABI tests still require the pinned
+tools in `C:/Program Files/LLVM/bin`.
+
 Run these commands in a disposable checkout. Select `aarch64` for Windows
 on ARM64. Keep the same compiler executable for each complete sequence.
 
@@ -81,7 +92,10 @@ python -B scripts/check-windows-services.py --kamotsu target/release/kamotsu.exe
 
 The C ABI regression builds the client twice, compares PE bytes, checks
 import restrictions and runs it against real files, clocks, tasks and TCP
-sockets. The package gate checks `gate`, a file and process-input fixture
+sockets. The same test command runs a generated program with four workers
+in both checked and release mode. Each worker updates a shared mutex
+payload and a shared atomic 1,000 times. Both totals must equal 4,000.
+The package gate checks `gate`, a file and process-input fixture
 and `echo`. An additional unreviewed run of `host_additions` exercises
 modes 6 and 7, IPv4 and IPv6 listeners, `TCP_NODELAY` and the unsupported
 POSIX operations. The gate verifies the Ofuda, executes each PE, rejects changed

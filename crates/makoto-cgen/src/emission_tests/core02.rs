@@ -197,12 +197,7 @@ void mk_rt_main(int argc, char **argv, void (*entry)(void *), void *ret, uint32_
 
 fn test_clang() -> Command {
     #[cfg(windows)]
-    {
-        let mut cc = Command::new(r"C:\Program Files\LLVM\bin\clang.exe");
-        cc.arg(format!("--target={}-pc-windows-msvc", std::env::consts::ARCH));
-        cc.arg("-D_CRT_SECURE_NO_WARNINGS");
-        cc
-    }
+    return crate::windows_clang::compiler();
     #[cfg(not(windows))]
     Command::new("/usr/bin/clang")
 }
@@ -226,11 +221,10 @@ pub(super) fn native(source: &str, extra: &[&str], sanitize: bool) -> Output {
         "-Wextra",
         "-Werror",
     ]);
-    if sanitize && cfg!(windows) {
-        // The Windows LLVM distributions do not supply the ASan runtime
-        // for both targets. Trap on undefined behavior without a runtime.
-        cc.args(["-fsanitize=undefined", "-fsanitize-trap=all", "-fno-omit-frame-pointer"]);
-    } else if sanitize {
+    if sanitize {
+        #[cfg(windows)]
+        crate::windows_clang::sanitize(&mut cc);
+        #[cfg(not(windows))]
         cc.args(["-fsanitize=undefined,address", "-fno-sanitize-recover=all", "-fno-omit-frame-pointer"]);
     }
     cc.arg("program.c");
@@ -1522,6 +1516,7 @@ fn runtime_sources() -> Option<PathBuf> {
     std::env::var_os("MAKOTO_RUNTIME_SRC").map(PathBuf::from).filter(|dir| dir.join("rt_sched.c").exists())
 }
 
+#[cfg(not(windows))]
 #[derive(Clone, Copy, Debug)]
 enum Sanitizer {
     None,
@@ -1531,6 +1526,7 @@ enum Sanitizer {
 
 /// Compile `source` with the runtime units the scheduler tests of `tests/runtime/run.sh` link
 /// (no TLS), with the same warning flags, and run it.
+#[cfg(not(windows))]
 fn on_runtime(source: &str, runtime: &std::path::Path, sanitizer: Sanitizer) -> Output {
     let dir = Directory::new();
     fs::write(dir.0.join("program.c"), source).unwrap();
@@ -1588,14 +1584,8 @@ fn runtime_declarations_agree_with_rt_abi_h() {
     assert!(out.status.success(), "{}\n{unit}", String::from_utf8_lossy(&out.stderr));
 }
 
-#[test]
-#[cfg_attr(windows, ignore = "requires the POSIX task scheduler and its sanitizer runtimes")]
-fn spawned_tasks_share_a_lock_and_an_atomic_on_the_real_runtime() {
+fn contention_program() -> Program {
     use BinOp::*;
-    let Some(runtime) = runtime_sources() else {
-        eprintln!("skipped: no runtime sources (set MAKOTO_RUNTIME_SRC)");
-        return;
-    };
     let mutex = Ty::Mutex(bx(u64t()));
     let atomic = Ty::Atomic(bx(u64t()));
     let shared_mutex = Ty::Shared(bx(mutex.clone()));
@@ -1713,7 +1703,39 @@ fn spawned_tasks_share_a_lock_and_an_atomic_on_the_real_runtime() {
         ),
     ];
     main_fn(&mut b, f, body);
-    let program = b.finish();
+    b.finish()
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "requires pinned Windows Clang and LLD"]
+fn windows_services_spawned_tasks_share_a_lock_and_an_atomic() {
+    use crate::{HostLibraries, HostNeeds, HostPrefixes, Recipe, Target};
+    let base = Recipe::for_target(Target::native().unwrap()).unwrap();
+    let needs = HostNeeds::thread();
+    let libs = HostLibraries::measure(needs, &HostPrefixes::from_environment()).unwrap();
+    let inventory = libs.inventoried(needs, &base).unwrap();
+    let recipe = base.with_services_runtime(inventory).unwrap();
+    let program = contention_program();
+    let config = crate::Runtime { workers: 4, task_stack_kib: 1024, max_handles: 65536 };
+    for mode in [Mode::Checked, Mode::Release] {
+        let dir = Directory::new();
+        let c = crate::emit::translation_unit_with(&program, mode, &[], None, &config).unwrap();
+        let artifact = crate::build(&c, &recipe, &dir.0).unwrap();
+        let out = Command::new(&artifact.path).output().unwrap();
+        assert!(out.status.success() && out.stderr.is_empty(), "{mode:?}: {out:?}");
+        assert_eq!(out.stdout, b"4000\n4000\n", "{mode:?}");
+    }
+}
+
+#[cfg(not(windows))]
+#[test]
+fn spawned_tasks_share_a_lock_and_an_atomic_on_the_real_runtime() {
+    let Some(runtime) = runtime_sources() else {
+        eprintln!("skipped: no runtime sources (set MAKOTO_RUNTIME_SRC)");
+        return;
+    };
+    let program = contention_program();
     // Sanitizers need deeper task stacks, as in tests/runtime/run.sh.
     let config = crate::Runtime { workers: 4, task_stack_kib: 1024, max_handles: 65536 };
     for mode in [Mode::Checked, Mode::Release] {

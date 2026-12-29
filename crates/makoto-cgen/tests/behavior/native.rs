@@ -4,6 +4,10 @@ use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU32, Ordering};
 
+#[cfg(windows)]
+#[path = "../support/windows_clang.rs"]
+pub(crate) mod windows_clang;
+
 pub(crate) struct Directory(pub(crate) PathBuf);
 
 impl Directory {
@@ -33,14 +37,20 @@ pub(crate) fn compile_and_run(source: &str, sanitize: bool) -> Output {
     fs::write(dir.0.join("program.c"), source).unwrap();
     #[cfg(windows)]
     let (mut cc, executable) = {
-        let mut clang = Command::new(r"C:\Program Files\LLVM\bin\clang.exe");
-        clang
-            .arg(format!(
-                "--target={}-pc-windows-msvc",
-                std::env::consts::ARCH
-            ))
-            .arg("-fuse-ld=lld");
-        (clang, "program.exe")
+        let mut cc = windows_clang::command();
+        // The MSVC runtime lacks the __cpu_model used by Clang's dynamic
+        // PCLMUL check. Select the CRC variant on the executing test host.
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("pclmulqdq") {
+            cc.arg("-mpclmul");
+        } else {
+            cc.args(["-DMK_CRC64_TEST_PORTABLE", "-DMK_CCITT_TEST_PORTABLE"]);
+        }
+        // The test runs portable C under the MSVC CRT. Match the byte streams
+        // provided by the freestanding Windows recipe before main starts.
+        fs::write(dir.0.join("streams.c"), include_str!("../support/streams.c")).unwrap();
+        cc.arg("streams.c");
+        (cc, "program.exe")
     };
     #[cfg(not(windows))]
     let (mut cc, executable) = (Command::new("/usr/bin/clang"), "program");
@@ -54,6 +64,9 @@ pub(crate) fn compile_and_run(source: &str, sanitize: bool) -> Output {
         "-Werror",
     ]);
     if sanitize {
+        #[cfg(windows)]
+        windows_clang::sanitize(&mut cc);
+        #[cfg(not(windows))]
         cc.args([
             "-fsanitize=undefined,address",
             "-fno-sanitize-recover=all",

@@ -14,6 +14,24 @@ def readyConsoleOutput (p : Schema.Program) (f : Func) (st : Static.St) : Calls.
     RangeReady.argument p f st (.Shared q) (.Ref,.Slice (.Int .U8))
   | out => Calls.readyOutput f st out
 
+/-- Console output uses exactly the same checker in the general call
+    semantics, including every byte-root and checked range case. -/
+theorem readyConsoleAgreement (p : Schema.Program) (f : Func) (st : Static.St) (out : Calls.Output) :
+    readyConsoleOutput p f st out = Calls.readyOutput f st out := by
+  cases out with
+  | literal | scalar => rfl
+  | bytes q =>
+    obtain ⟨j,proj⟩ := q
+    cases proj with
+    | nil =>
+      simp only [readyConsoleOutput,RangeReady.argument,ScalarReady.argument,Bool.or_false]
+      rfl
+    | cons z tail =>
+      cases z <;> try rfl
+      cases tail <;> rfl
+
+#print axioms readyConsoleAgreement
+
 def console (p : Schema.Program) (f : Func) (st : Static.St)
     (dst : Option Nat) (i : Nat) (args : List Arg) (ghosts : List Spec) : Bool :=
   (Calls.printSite p dst i args ghosts).any (readyConsoleOutput p f st)

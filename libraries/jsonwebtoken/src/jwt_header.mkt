@@ -114,27 +114,6 @@ struct Member {
     end: usize,
 }
 
-fn member(data: &[u8], root: Span, name: &[u8]) -> Member {
-    let r = json_read::get(&data, root, &name);
-    match r {
-        Ok(v) => Member { ok: true, start: v.start, end: v.end },
-        Err(_) => Member { ok: false, start: 0, end: 0 },
-    }
-}
-
-/// An `Option<String>` member: present at most once, absent, null or a string.
-fn opt_string(data: &[u8], root: Span, name: &[u8]) -> bool {
-    let m = member(&data, root, &name);
-    if !m.ok {
-        return false;
-    }
-    let s = Span { start: m.start, end: m.end };
-    if !json_read::present(s) || json_read::is_null(&data, s) {
-        return true;
-    }
-    json_read::kind(&data, s) == json_read::KIND_STRING
-}
-
 /// Whether `s` is an array whose elements are all strings.
 fn string_array(data: &[u8], s: Span) -> bool {
     if json_read::kind(&data, s) != json_read::KIND_ARRAY {
@@ -162,71 +141,66 @@ fn string_array(data: &[u8], s: Span) -> bool {
 
 /// An `Option<Vec<String>>` member: present at most once, absent, null or an
 /// array of strings.
-fn opt_strings(data: &[u8], root: Span, name: &[u8]) -> bool {
-    let m = member(&data, root, &name);
-    if !m.ok {
-        return false;
+// Index the same fifteen registered names as field(). Unique fields
+// include null values. Extra fields must be strings and are counted
+// individually, including repeated extra names, as in extra_count.
+fn index_header(data: &[u8], root: Span, fields: &mut [Span; 16]) -> usize
+    ensures result != NO_COUNT ==> result <= data.len()
+{
+    let mut extras: usize = 0;
+    let mut at = root.start;
+    while at < root.end
+        invariant root.start <= at && extras <= at
+        decreases root.end - at
+    {
+        let e = json_read::entry(&data, root, at);
+        if e.status == json_read::ENTRY_END {
+            if extras > data.len() { return NO_COUNT; }
+            return extras;
+        }
+        if e.status != json_read::ENTRY_ITEM {
+            return NO_COUNT;
+        }
+        let index = field(&data, e.key);
+        if index == 0 {
+            if json_read::kind(&data, e.value) != json_read::KIND_STRING {
+                return NO_COUNT;
+            }
+            extras += 1;
+        } else {
+            if index >= 16 || json_read::present(fields[index]) {
+                return NO_COUNT;
+            }
+            let v = e.value;
+            if index != 2 && !json_read::is_null(&data, v) {
+                if index == 5 {
+                    if !jwt_jwk::crate_jwk_ok(&data, v) { return NO_COUNT; }
+                } else if index == 8 || index == 11 {
+                    if !string_array(&data, v) { return NO_COUNT; }
+                } else if json_read::kind(&data, v) != json_read::KIND_STRING {
+                    return NO_COUNT;
+                }
+            }
+            fields[index] = v;
+        }
+        at = e.next;
     }
-    let s = Span { start: m.start, end: m.end };
-    if !json_read::present(s) || json_read::is_null(&data, s) {
-        return true;
-    }
-    string_array(&data, s)
+    NO_COUNT
 }
 
-/// The `Option<Jwk>` member: present at most once, absent, null or a crate `Jwk`.
-fn opt_jwk(data: &[u8], root: Span) -> bool {
-    let m = member(&data, root, b"jwk");
-    if !m.ok {
-        return false;
-    }
-    let s = Span { start: m.start, end: m.end };
-    if !json_read::present(s) || json_read::is_null(&data, s) {
-        return true;
-    }
-    jwt_jwk::crate_jwk_ok(&data, s)
-}
-
-/// The members the services never read: their types and uniqueness.
-fn others_ok(data: &[u8], root: Span) -> bool {
-    if !opt_string(&data, root, b"cty") || !opt_string(&data, root, b"jku") {
-        return false;
-    }
-    if !opt_string(&data, root, b"x5u") || !opt_string(&data, root, b"x5t") {
-        return false;
-    }
-    if !opt_string(&data, root, b"x5t#S256") || !opt_string(&data, root, b"enc") {
-        return false;
-    }
-    if !opt_string(&data, root, b"zip") || !opt_string(&data, root, b"url") {
-        return false;
-    }
-    if !opt_string(&data, root, b"nonce") || !opt_strings(&data, root, b"x5c") {
-        return false;
-    }
-    opt_strings(&data, root, b"crit") && opt_jwk(&data, root)
-}
-
-/// An `Option<String>` member as a `Member`: the span of a present, non-null
-/// string, or 0..0; `ok` is false when it repeats or has another type.
-fn text_member(data: &[u8], root: Span, name: &[u8]) -> Member
+fn text_member(data: &[u8], s: Span) -> Member
     ensures result.ok ==> result.start <= result.end && result.end <= data.len()
 {
-    let m = member(&data, root, &name);
-    if !m.ok {
-        return Member { ok: false, start: 0, end: 0 };
-    }
-    let s = Span { start: m.start, end: m.end };
     if !json_read::present(s) || json_read::is_null(&data, s) {
         return Member { ok: true, start: 0, end: 0 };
     }
     if json_read::kind(&data, s) != json_read::KIND_STRING {
         return Member { ok: false, start: 0, end: 0 };
     }
-    if !(m.start <= m.end && m.end <= data.len()) {
+    if !(s.start <= s.end && s.end <= data.len()) {
         return Member { ok: false, start: 0, end: 0 };
     }
-    Member { ok: true, start: m.start, end: m.end }
+    Member { ok: true, start: s.start, end: s.end }
 }
 
 pub fn parse(data: &[u8]) -> Result<Header, u8> {
@@ -240,15 +214,22 @@ pub fn parse(data: &[u8]) -> Result<Header, u8> {
     if json_read::kind(&data, root) != json_read::KIND_OBJECT {
         return Err(jwt_alg::JSON);
     }
-    let extras = extra_count(&data, root);
+    let mut fields = [Span { start: root.end, end: root.end }; 16];
+    let extras = index_header(&data, root, &mut fields);
     if extras == NO_COUNT {
         return Err(jwt_alg::JSON);
     }
-    let a = member(&data, root, b"alg");
-    if !a.ok {
-        return Err(jwt_alg::JSON);
-    }
-    let alg_span = Span { start: a.start, end: a.end };
+    indexed_header(&data, fields[2], fields[1], fields[6], extras)
+}
+
+fn indexed_header(data: &[u8], alg_span: Span, typ_span: Span, kid_span: Span, extras: usize) -> Result<Header, u8>
+    ensures is_ok(result) ==> 1 <= unwrap_spec(result).alg && unwrap_spec(result).alg <= 12
+    ensures is_ok(result) ==> unwrap_spec(result).typ_start <= unwrap_spec(result).typ_end
+        && unwrap_spec(result).typ_end <= data.len()
+    ensures is_ok(result) ==> unwrap_spec(result).kid_start <= unwrap_spec(result).kid_end
+        && unwrap_spec(result).kid_end <= data.len()
+    ensures is_err(result) ==> result == Err(jwt_alg::JSON)
+{
     if !json_read::present(alg_span) {
         return Err(jwt_alg::JSON);
     }
@@ -256,15 +237,12 @@ pub fn parse(data: &[u8]) -> Result<Header, u8> {
     if alg < 1 || alg > 12 {
         return Err(jwt_alg::JSON);
     }
-    let typ = text_member(&data, root, b"typ");
+    let typ = text_member(&data, typ_span);
     if !typ.ok {
         return Err(jwt_alg::JSON);
     }
-    let kid = text_member(&data, root, b"kid");
+    let kid = text_member(&data, kid_span);
     if !kid.ok {
-        return Err(jwt_alg::JSON);
-    }
-    if !others_ok(&data, root) {
         return Err(jwt_alg::JSON);
     }
     Ok(Header {

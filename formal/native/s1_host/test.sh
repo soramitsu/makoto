@@ -40,7 +40,7 @@ while read -r task kind args; do
     reject options "$here/jobs" "$task" flags
     count=$((count+1))
 done <jobs.list
-test "$count" -eq 32
+test "$count" -eq 44
 for task in dummy subset echo-wake echo-program reserve-files shared-heap; do
     if sh "$audit/host_call_audit.sh" "$task" --work unexpected --jobs 2 >out 2>err; then exit 1; fi
     test ! -e unexpected
@@ -85,6 +85,16 @@ cmp actual observation
 echo extra >>observation
 reject probe expected P observation
 
+printf '%s\n' '{"core":"id","bodies":[{"id":5},{"id":7},{"id":10},{"id":14},{"id":20}]}' >transcript
+echo 'echo host [5, 20]' >row
+test "$("$bin" entry transcript echo row)" = '{"core":"id","excluded":[7,10,14],"route":"host","slots":[5,20]}'
+for bad in 'echo guarded [5,20]' 'echo host [5,7,20]' 'echo host [20,5]' 'files host [5,20]'; do
+    echo "$bad" >row
+    reject entry transcript echo row
+done
+echo 'mask guarded [5,7,10,14,20]' >row
+test "$("$bin" entry transcript mask row)" = '{"core":"id","excluded":[],"route":"guarded","slots":[5,7,10,14,20]}'
+
 cat >rows <<'EOF'
 z {"slots":[1],"bodies":1,"released_ids":["id"],"additional":0,"scalar_certified":true,"mutations":5}
 a {"slots":[0],"bodies":2,"released_ids":[],"additional":1,"scalar_certified":false,"mutations":0}
@@ -104,4 +114,5 @@ cat rows rows >duplicate
 reject subsets duplicate
 echo 'a {}' >incomplete
 reject subsets incomplete
+sh "$here/test-scheduler.sh"
 echo "Checked $count host jobs, ordered proof inputs, Echo tables, probe refusals and scalar report controls."

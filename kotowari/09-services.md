@@ -330,5 +330,10 @@ replays the conformance corpus of D-198.
 - Windows TLS 1.3 clients, servers and crypto operations require the
   [static provider](../docs/windows-services.md#static-tls-and-cryptography).
   Tasks do not migrate between workers.
+- Releases with TLS or crypto operations on macOS and Linux require a
+  [static provider](../docs/unix-services.md) that the compiler names (ch. 05 §11.6). None
+  is named yet, so these releases are refused. The list binds bytes. That they were built
+  from the pinned source rests on who made the entry and on repeated builds. BLS signing
+  has no release on these systems.
 - Performance parity for crypto kernels (P3) depends on back-end instruction kernels (ch. 05
   §7.3) and is the gate most likely to fail.

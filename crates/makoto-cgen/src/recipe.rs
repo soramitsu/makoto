@@ -6,12 +6,17 @@
 //! libSystem link stubs. The runtime loader and the running OS remain environment assumptions.
 //!
 //! For macOS releases the only allowed dynamic library is libSystem. The original
-//! recipe admits only IMPORTS. The measured 0.2 runtime adds RUNTIME_IMPORTS.
+//! recipe admits only IMPORTS. The measured 0.2 runtime adds RUNTIME_IMPORTS, and the
+//! static OpenSSL provider the names in macos-provider-imports.txt.
 
 mod elf;
 mod linux;
 mod pe;
+pub(crate) mod unix_provider;
 pub(crate) mod windows;
+
+#[doc(hidden)]
+pub use unix_provider::unix_provider_inventory;
 
 use crate::host_libraries::{compiled_units, Unit, UnitHeaders};
 use makoto_base::{
@@ -36,6 +41,14 @@ pub const WINDOWS_CRYPTO_RECIPE_ID: &str = match DEFAULT_TARGET {
     Target::Arm64Windows => "cc-windows-arm64/3",
     Target::X86_64Windows => "cc-windows-x86_64/3",
     _ => "unavailable-windows-provider",
+};
+/// The macOS or Linux recipe with the provisioned static OpenSSL. `/2` keeps its meaning:
+/// the embedded runtime and no library.
+pub const UNIX_CRYPTO_RECIPE_ID: &str = match DEFAULT_TARGET {
+    Target::Arm64AppleMacos => "cc-macos-arm64/3",
+    Target::Arm64LinuxMusl => "cc-linux-arm64-musl/3",
+    Target::X86_64LinuxMusl => "cc-linux-x86_64-musl/3",
+    _ => "unavailable-unix-provider",
 };
 /// Embedded runtime recipes have independent identities from the runtime-free builds.
 pub const SERVICES_RECIPE_ID: &str = match DEFAULT_TARGET {
@@ -666,8 +679,10 @@ impl Recipe {
     }
     pub fn id(&self) -> &'static str {
         match &self.platform {
-            PlatformRecipe::Darwin(r) if r.runtime.is_some() => SERVICES_RECIPE_ID,
-            PlatformRecipe::Linux(r, _) if r.runtime.is_some() => SERVICES_RECIPE_ID,
+            PlatformRecipe::Darwin(DarwinRecipe { runtime: Some(runtime), .. })
+            | PlatformRecipe::Linux(linux::LinuxRecipe { runtime: Some(runtime), .. }, _) => {
+                if runtime.unix_provider().is_some() { UNIX_CRYPTO_RECIPE_ID } else { SERVICES_RECIPE_ID }
+            }
             PlatformRecipe::Windows(r, _) if r.provider.is_some() => WINDOWS_CRYPTO_RECIPE_ID,
             PlatformRecipe::Windows(r, _) if r.services => windows::services::id(self.target),
             _ => self.target.recipe_id(),
@@ -676,46 +691,66 @@ impl Recipe {
 
     /// Extend the native recipe with the measured toolchain
     /// runtime. Its identity commits to all additional inputs and commands.
-    /// Windows uses a separate identity for the static provider.
+    /// Windows, macOS and Linux use a separate identity for the static provider.
     pub fn with_services_runtime(mut self, libraries: crate::HostLibraries) -> Result<Self, Diagnostics> {
         if let PlatformRecipe::Windows(recipe, _) = &mut self.platform {
             self.digest = windows::services::attach(recipe, self.digest, &libraries)?;
             return Ok(self);
         }
         if let PlatformRecipe::Linux(recipe, _) = &mut self.platform {
-            self.digest = linux::attach_runtime(recipe, self.digest, libraries)?;
+            self.digest = linux::attach_runtime(recipe, self.digest, libraries, true)?;
             return Ok(self);
         }
         let PlatformRecipe::Darwin(ref mut darwin) = self.platform else {
             return Err(diagnostic(NO_HOST_RUNTIME, "the embedded services release recipe requires a supported native target"));
         };
-        if darwin.runtime.is_some() || libraries.needs() != crate::HostNeeds::thread() || !libraries.libraries().is_empty() {
-            return Err(diagnostic(BUILD, "the services release requires exactly the embedded runtime, without installed libraries"));
+        const REFUSAL: &str = "the services release requires exactly the embedded runtime, without installed libraries";
+        if darwin.runtime.is_some() {
+            return Err(diagnostic(BUILD, REFUSAL));
         }
+        let provider = unix_provider::admitted(&libraries, self.target, true, REFUSAL)?.copied();
+        self.digest = Self::darwin_services_identity(self.digest, &libraries, provider)?;
+        darwin.runtime = Some(Box::new(libraries));
+        Ok(self)
+    }
+
+    /// The identity of the macOS recipe `base` extended with the runtime of `libraries`.
+    /// Without a provider this is the `/2` record, unchanged by the existence of `/3`.
+    fn darwin_services_identity(
+        base: Digest, libraries: &crate::HostLibraries, provider: Option<unix_provider::UnixProvider>,
+    ) -> Result<Digest, Diagnostics> {
         let headers = libraries.runtime_headers().ok_or_else(|| diagnostic(BUILD, "missing services runtime header inventory"))?;
         let units = compiled_units(libraries.needs());
         let mut record = from_canonical("{}").map_err(|_| diagnostic(ENV, "invalid services recipe identity"))?;
         record["id"] = SERVICES_RECIPE_ID.into();
-        record["base"] = self.digest.to_string().into();
+        record["base"] = base.to_string().into();
         record["headers"] = headers.to_string().into();
         record["components"] = libraries.runtime_components().into_iter()
             .map(|(name, value)| vec![name.to_string(), value.to_string()]).collect::<Vec<_>>().into();
         record["program"] = CC_ARGS.iter().chain(&["-fstack-check"]).chain(COMPILE).copied().collect::<Vec<_>>().into();
         record["units"] = units.iter().map(|unit| {
-            let mut args: Vec<String> = CC_ARGS.iter().chain(RUNTIME_CC).chain(UNIT_CC).map(|s| s.to_string()).collect();
+            let mut args: Vec<String> = CC_ARGS.iter().chain(RUNTIME_CC).map(|s| s.to_string()).collect();
+            args.extend(unit.defines.iter().map(|define| format!("-D{define}")));
+            args.extend(unit.includes.iter().flat_map(|library| ["-I".to_owned(), format!("host-libs/{library}/include")]));
+            args.extend(UNIT_CC.iter().map(|s| s.to_string()));
             args.extend([unit.source.into(), "-o".into(), format!("../{}", unit.object)]);
             args
         }).collect::<Vec<_>>().into();
+        let archives: Vec<_> = libraries.linked_archives().iter().map(|path| path.display().to_string()).collect();
         let mut link = HOST_LINK.to_vec();
         link.extend(["-fatal_warnings", "program.o"]);
         link.extend(units.iter().map(|unit| unit.object));
+        link.extend(archives.iter().map(String::as_str));
         link.push("{sdk}/usr/lib/libSystem.tbd");
         record["link"] = link.into();
         record["imports"] = RUNTIME_IMPORTS.to_vec().into();
+        if let Some(provider) = provider {
+            record["id"] = UNIX_CRYPTO_RECIPE_ID.into();
+            record["provider"] = provider.lock.to_string().into();
+            record["provider_imports"] = unix_provider::imports().into();
+        }
         let bytes = to_canonical(&record).map_err(|_| diagnostic(ENV, "invalid services recipe identity"))?;
-        self.digest = digest(DigestKind::Recipe, bytes.as_bytes());
-        darwin.runtime = Some(Box::new(libraries));
-        Ok(self)
+        Ok(digest(DigestKind::Recipe, bytes.as_bytes()))
     }
     pub fn tools(&self) -> &ToolIdentities {
         match &self.platform {
@@ -745,12 +780,15 @@ impl Stage {
         loop {
             let seq = NEXT_STAGE.fetch_add(1, Ordering::Relaxed);
             let path = parent.join(format!(".makoto-stage-{}-{seq}", std::process::id()));
-            let mut builder = fs::DirBuilder::new();
+            #[cfg(not(unix))]
+            let builder = fs::DirBuilder::new();
             #[cfg(unix)]
-            {
+            let builder = {
                 use std::os::unix::fs::DirBuilderExt;
+                let mut builder = fs::DirBuilder::new();
                 builder.mode(0o700);
-            }
+                builder
+            };
             match builder.create(&path) {
                 Ok(()) => return Ok(Self(path)),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -1381,8 +1419,9 @@ fn compile_unit(stage: &Stage, unit: &Unit, recipe: &DarwinRecipe, libraries: &c
 fn link_host(stage: &Stage, objects: &[&str], archives: &[PathBuf], recipe: &DarwinRecipe, sanitizer: Option<Sanitizer>) -> Result<(), Diagnostics> {
     let mut link = command("ld");
     substitute(&mut link, HOST_LINK, &recipe.resource, &recipe.tools.sdk.version);
-    if recipe.runtime.is_some() {
-        if !archives.is_empty() || sanitizer.is_some() {
+    if let Some(runtime) = &recipe.runtime {
+        // A release links the staged archives of its provider, or none.
+        if archives != release_archives(runtime) || sanitizer.is_some() {
             return Err(diagnostic(BUILD, "unexpected link input in a services release"));
         }
         link.arg("-fatal_warnings");
@@ -1415,15 +1454,29 @@ fn link_host(stage: &Stage, objects: &[&str], archives: &[PathBuf], recipe: &Dar
         return Err(diagnostic(BUILD, "the linker did not report the requested sanitizer runtime"));
     }
     check_inputs(&allowed, opened)?;
-    if recipe.runtime.is_some() {
+    if let Some(runtime) = &recipe.runtime {
         let report = run(command("dyld_info").args(INSPECT), &stage.0, CLOSURE, "could not inspect linked import inventory")?;
-        return check_linked_imports(&report, RUNTIME_IMPORTS);
+        return check_linked_imports(&report, &release_imports(runtime));
     }
     let dylibs = run(command("dyld_info").args(HOST_INSPECT), &stage.0, CLOSURE, "could not inspect the linked libraries")?;
     match sanitizer {
         None => check_linked_dylibs(&dylibs),
         Some(san) => check_instrumented_dylibs(&dylibs, san, extra.as_deref().and_then(Path::parent).expect("sanitizer directory")),
     }
+}
+
+/// The archives a macOS release links, by path below its stage: those of its provider.
+fn release_archives(runtime: &crate::HostLibraries) -> Vec<PathBuf> {
+    if runtime.unix_provider().is_some() { runtime.linked_archives() } else { Vec::new() }
+}
+
+/// What a macOS release may import besides `IMPORTS`.
+fn release_imports(runtime: &crate::HostLibraries) -> Vec<&'static str> {
+    let mut imports = RUNTIME_IMPORTS.to_vec();
+    if runtime.unix_provider().is_some() {
+        imports.extend(unix_provider::imports());
+    }
+    imports
 }
 
 /// A development test binary must load precisely libSystem and the requested runtime.
@@ -1589,7 +1642,7 @@ fn build_host_unit(
             if needs != libraries.needs() {
                 return Err(diagnostic(BUILD, "the Linux runtime requirements differ from the measured inputs"));
             }
-            linux::attach_runtime(&mut measured, recipe.digest, libraries.clone())?;
+            linux::attach_runtime(&mut measured, recipe.digest, libraries.clone(), false)?;
         }
         check_translation_unit(c)?;
         return linux::build(c, &measured, tools, out_dir);

@@ -320,7 +320,7 @@ pub fn run_requested(ctx: &Ctx, options: &PlanOptions) -> i32 {
         .collect();
     let recipe_id = base.recipe.as_ref().map_or(makoto_cgen::recipe::RECIPE_ID, |(id, _)| id.as_str());
     let measured = match tools.native_measured() {
-        Some(Ok(_)) => Some(crate::native::planned_recipe(base.services_recipe(), inputs.host_needs())),
+        Some(Ok(_)) => Some(crate::native::planned_recipe(base.services_recipe(), base.bound_needs(inputs.host_needs()))),
         Some(Err(d)) => Some(Err(d.clone())),
         None => None,
     };
@@ -352,11 +352,11 @@ pub fn run_requested(ctx: &Ctx, options: &PlanOptions) -> i32 {
         .collect::<Vec<_>>();
     // The measurement is kept for the process, so this returns what the approvals bound.
     let host_measured = match tools.host_measured() {
-        Some(Ok(_)) => Some(crate::native::host_libraries(host_needs)),
+        Some(Ok(_)) => Some(crate::native::planned_libraries(release, base.bound_needs(host_needs))),
         Some(Err(d)) => Some(Err(d.clone())),
         None => None,
     };
-    let host_libraries = match (&host_measured, binds_host_libraries && native_needed) {
+    let mut host_libraries = match (&host_measured, binds_host_libraries && native_needed) {
         (_, false) => json!({ "status": "not-applicable" }),
         (None, true) => json!({ "status": "not-measured", "operations": host_operations }),
         (Some(Err(d)), true) => json!({
@@ -378,6 +378,12 @@ pub fn run_requested(ctx: &Ctx, options: &PlanOptions) -> i32 {
             })).collect::<Vec<_>>(),
         }),
     };
+    // The lock of the static OpenSSL provider. An installed library has none.
+    if let Some(Ok(measured)) = host_measured.as_ref().filter(|_| binds_host_libraries && native_needed) {
+        if let Some(lock) = measured.unix_provider_lock() {
+            host_libraries["provider_lock"] = json!(lock.to_string());
+        }
+    }
     let recipe = if library {
         json!({ "status": "not-applicable" })
     } else if let Some(Ok(measured)) = &measured {

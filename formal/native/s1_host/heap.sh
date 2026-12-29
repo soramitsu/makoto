@@ -43,7 +43,7 @@ heap_probes() {
         fi
     done <"$job/probes"
     if [ "$task" = task-source ]; then
-        check_core "$job/post.json" "$proof/contractbox.json"
+        check_core "$job/post.json" "$proof/samples/contractbox.json"
         recheck_binding gate
     fi
 }
@@ -51,7 +51,7 @@ if [ "$kind" = reserve ]; then
     name=$(host text "$job/plan" package)
     inventory "$name" "$job/before-$name"
 elif [ "$task" = task-source ]; then
-    cp "$proof/contractbox.json" "$job/post.json"
+    cp "$proof/samples/contractbox.json" "$job/post.json"
     bind_core gate
 fi
 mkdir "$work"

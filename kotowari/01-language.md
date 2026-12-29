@@ -1202,8 +1202,12 @@ No finite set of integer and range patterns covers every `BigInt` or
 - `mem_replace(&mut p, x) -> T` and `mem_swap(&mut a, &mut b)` move values out of and into
   places that cannot be moved from directly, such as fields, elements and payloads.
 
-The heap intrinsics, with their schemas (`T` any executable type unless stated). Their
-trusted contracts are in `std::intrinsics` (D-181). `cap(v)` is the capacity view.
+The following heap intrinsics accept any executable type `T` subject to the
+collection and ownership rules above and the bounds in the table.
+`box_try_new` and `shared_try_new` require a non-linear payload because
+a failed allocation drops the argument. Likewise `vec_truncate` drops
+the removed elements. The trusted contracts are in `std::intrinsics`
+(D-181). `cap(v)` is the capacity view.
 
 | Intrinsic | Effect | Contract summary |
 | --- | --- | --- |

@@ -634,7 +634,7 @@ pub fn decode_block(t: &mut Table, block: &[u8], out: &mut [u8], at: usize, max_
 
 // ---------------------------------------------------------------------------------------
 // The encoder: static-table references and literals without indexing (RFC 7541 §6.1,
-// §6.2.2). It never adds to the peer's dynamic table.
+// §6.2.2). Authorization uses the never-indexed literal (§6.2.3).
 
 /// `list[a..a+n)` equals the constant span `src[s..e)`.
 fn same_span(list: &[u8], a: usize, n: usize, src: &[u8], s: usize, e: usize) -> bool {
@@ -726,12 +726,19 @@ fn encode_field(list: &[u8], f: Field, out: &mut [u8], p: usize, huffman: bool) 
     ensures result > 0 ==> p + result <= out.len()
 {
     let m = find_static(&list, f);
-    if m.full > 0 {
+    // HPACK static entry 23 is authorization. Keep even its empty value
+    // in the never-indexed representation, including across intermediaries.
+    let authorization: bool = m.named == 23;
+    if m.full > 0 && !authorization {
         return encode_int(&mut out, p, m.full, 7, 128);
     }
     let mut k: usize = 0;
     if m.named > 0 {
-        k = encode_int(&mut out, p, m.named, 4, 0);
+        let mut prefix: u8 = 0;
+        if authorization {
+            prefix = 16;
+        }
+        k = encode_int(&mut out, p, m.named, 4, prefix);
         if k == 0 {
             return 0;
         }

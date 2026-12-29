@@ -365,14 +365,32 @@ impl PlanRecord {
     }
 
     pub fn services_recipe(&self) -> bool {
-        self.recipe.as_ref().is_some_and(|(id, _)| id == makoto_cgen::recipe::SERVICES_RECIPE_ID
-            || cfg!(windows) && id == makoto_cgen::recipe::WINDOWS_CRYPTO_RECIPE_ID)
+        self.unix_provider_recipe()
+            || self.recipe.as_ref().is_some_and(|(id, _)| id == makoto_cgen::recipe::SERVICES_RECIPE_ID
+                || cfg!(windows) && id == makoto_cgen::recipe::WINDOWS_CRYPTO_RECIPE_ID)
     }
 
-    /// Bind runtime headers for checked builds and the embedded 0.2 release
-    /// recipe. Only development builds can additionally link installed archives.
+    /// Whether this is a macOS or Linux release with the static OpenSSL provider.
+    fn unix_provider_recipe(&self) -> bool {
+        self.recipe.as_ref().is_some_and(|(id, _)| id == makoto_cgen::recipe::UNIX_CRYPTO_RECIPE_ID)
+    }
+
+    pub fn release(&self) -> bool {
+        self.operation == "release"
+    }
+
+    /// What the native identity of this record binds for sources that name `needs`. The
+    /// words of a source can name BLS signing that the program never calls, and the static
+    /// OpenSSL provider holds none. A program that calls it is refused when its release
+    /// recipe is selected (`native::release_recipe`).
+    pub fn bound_needs(&self, needs: HostNeeds) -> HostNeeds {
+        if self.unix_provider_recipe() { needs.without_bls() } else { needs }
+    }
+
+    /// Bind runtime headers for checked builds and the 0.2 services releases. A
+    /// development build can link installed archives, a release only a static provider.
     pub fn links_host_libraries(&self) -> bool {
-        self.operation != "release" || self.services_recipe()
+        !self.release() || self.services_recipe()
     }
 
     /// Parse a record written by `plan --emit`. Any JSON layout is accepted; the digests
@@ -604,9 +622,9 @@ impl PlanInputs {
     /// The complete record of the source plan, without tool identities. A locked release
     /// also binds the exact lock bytes it is asked to enforce.
     pub fn record(&self, release: bool, requested: Option<Profile>, locked: bool) -> PlanRecord {
-        let services = release && self.runtime_grant && self.host == HostNeeds::thread()
-            && makoto_cgen::Target::native().is_some();
-        let provider = release && cfg!(windows) && self.runtime_grant && (self.host.tls() || self.host.crypto());
+        let native = makoto_cgen::Target::native().is_some();
+        let services = release && self.runtime_grant && self.host == HostNeeds::thread() && native;
+        let provider = release && self.runtime_grant && (self.host.tls() || self.host.crypto());
         PlanRecord {
             schema: RECORD_SCHEMA.into(),
             root: self.root.clone(),
@@ -615,7 +633,8 @@ impl PlanInputs {
             toolchain: crate::identity::build_digest(),
             recipe: (!self.library).then(|| {
                 (
-                    if provider { makoto_cgen::recipe::WINDOWS_CRYPTO_RECIPE_ID }
+                    if provider && cfg!(windows) { makoto_cgen::recipe::WINDOWS_CRYPTO_RECIPE_ID }
+                    else if provider && native { makoto_cgen::recipe::UNIX_CRYPTO_RECIPE_ID }
                     else if services { makoto_cgen::recipe::SERVICES_RECIPE_ID }
                     else { makoto_cgen::recipe::RECIPE_ID }.to_owned(),
                     makoto_cgen::recipe::TARGET_NAME.to_owned(),
@@ -658,6 +677,30 @@ pub(crate) mod tests {
         let runtime = inputs.record(true, None, false);
         assert_eq!(runtime.services_recipe(), makoto_cgen::Target::native().is_some());
         assert!(!inputs.record(false, None, false).services_recipe());
+
+        // TLS or cryptography selects the recipe with the static provider, in a release
+        // with a runtime grant only. The provider holds no blst, so its plan binds none.
+        use makoto_cgen::recipe::{RECIPE_ID, UNIX_CRYPTO_RECIPE_ID, WINDOWS_CRYPTO_RECIPE_ID};
+        let id = |record: &PlanRecord| record.recipe.as_ref().unwrap().0.clone();
+        let unix = makoto_cgen::Target::native().is_some_and(|target| !target.is_windows());
+        let expected = if unix { UNIX_CRYPTO_RECIPE_ID } else if cfg!(windows) { WINDOWS_CRYPTO_RECIPE_ID } else { RECIPE_ID };
+        for op in [HostOp::TlsVerified, HostOp::ChachaSeal, HostOp::BlsSign] {
+            inputs.host = HostNeeds::of(op);
+            let release = inputs.record(true, None, false);
+            assert_eq!(id(&release), expected);
+            assert_eq!(release.services_recipe(), makoto_cgen::Target::native().is_some());
+            assert_eq!(release.links_host_libraries(), release.services_recipe());
+            assert_eq!(release.bound_needs(inputs.host).bls(), inputs.host.bls() && !unix);
+            let checked = inputs.record(false, None, false);
+            assert_eq!(id(&checked), RECIPE_ID);
+            assert_eq!(checked.bound_needs(inputs.host), inputs.host);
+        }
+        inputs.host = HostNeeds::thread();
+        assert_eq!(inputs.record(true, None, false).digest(), runtime.digest());
+        assert_eq!(runtime.bound_needs(inputs.host), inputs.host);
+        inputs.host = HostNeeds::of(HostOp::TlsVerified);
+        inputs.runtime_grant = false;
+        assert_eq!(id(&inputs.record(true, None, false)), RECIPE_ID);
     }
 
     #[test]

@@ -754,7 +754,9 @@ These extend §3. The validator code range is `E0920`–`E0939` (ch. 05 §11.7).
   `Scratch` or `Const` reaches a `Spawn`. The `WithLock` callee is total, and its effect
   set is ⊆ {`alloc`} (`E0924`).
 - **Intrinsic schemas.** Every `Heap`, `Sync` and `Host` record matches its schema at its
-  instantiation, and every call matches the record (`E0925`).
+  instantiation, and every call matches the record (`E0925`). The type
+  argument of `VecTruncate`, `BoxTryNew` or `SharedTryNew` must be non-linear.
+  This check applies to the record even when no caller uses it.
 - **Partial.** Total functions call no partial function. Self-recursion and loops in a
   partial function may omit `decreases` (`E0926`).
 - **Shared is read-only.** No `Arg::Mut`, `Assign` or `Drop` place passes through a

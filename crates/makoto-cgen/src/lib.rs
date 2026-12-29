@@ -42,6 +42,9 @@ mod utf8_words;
 mod walk;
 #[cfg(test)]
 mod emission_tests;
+#[cfg(all(test, windows))]
+#[path = "../tests/support/windows_clang.rs"]
+mod windows_clang;
 
 pub use emit::{public_symbol, qualify_library_types};
 pub use host_libraries::{HostLibraries, HostLibrary, HostNeeds, HostPrefixes};

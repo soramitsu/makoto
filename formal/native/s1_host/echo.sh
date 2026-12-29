@@ -4,6 +4,7 @@
 set -eu
 claims_pkg=$here/claims
 rows_pkg=$native/s1_echo_rows
+row_syntax=$here/EchoRowSyntax.lean
 if [ -z "${S1_ECHO_ROWS:-}" ]; then S1_ECHO_ROWS=$(build_driver s1_echo_rows); fi
 if [ -z "${RECEIPT_IDENTITY:-}" ]; then RECEIPT_IDENTITY=$(build_driver receipt_identity); fi
 if [ -z "${S1_CLAIMS_DRIVER:-}" ]; then
@@ -24,8 +25,12 @@ echo_release() {
     cmp "$1/echo.ukehi" "$1/release/ukehi"
     host value "$1/release/result" matched_ids >"$1/ids"
     "$S1_ECHO_ROWS" inventory "$1/rows" "$1/echo.ukehi" "$1/ids" >/dev/null
-    cmp "$1/echo.json" "$static/echo.json"
-    cmp "$1/echo.json" "$ports/proof/echo.json"
+    if [ "$kind" = scheduler ]; then
+        scheduler_inputs "$1"
+    else
+        cmp "$1/echo.json" "$static/echo.json"
+        cmp "$1/echo.json" "$ports/proof/echo.json"
+    fi
 }
 claims_plan() {
     "$S1_ECHO_ROWS" plan "$1" "$before/rows" "$rows_pkg/plans.json" >"$job/request"
@@ -46,7 +51,7 @@ claims_plan() {
 generate_rows() {
     : >"$job/generated"
     while read -r family slot module; do
-        lean_run --run "$here/EchoRowSyntax.lean" "$tree/echo.json" "$slot" >"$job/syntax" ||
+        lean_run --run "$row_syntax" "$tree/echo.json" "$slot" >"$job/syntax" ||
             { tail -c 3500 "$job/syntax" >&2; exit 1; }
         "$S1_ECHO_ROWS" "$family" "$job/syntax" "$job/$family.rows" >"$job/output"
         host keys "$job/output" >>"$job/generated"
@@ -195,7 +200,13 @@ program_proofs() {
 }
 before=$job/before
 echo_packet "$before"
-if [ "$kind" = tables ]; then table_proofs; else program_proofs; fi
+case "$kind" in
+    tables) table_proofs;;
+    scheduler)
+        . "$host_pkg/scheduler.sh"
+        scheduler_echo;;
+    *) program_proofs;;
+esac
 echo_packet "$job/after"
 if [ "$kind" != tables ]; then echo_release "$job/after"; fi
 for file in echo.json echo.ukehi echo.statements ofuda rows; do cmp "$before/$file" "$job/after/$file"; done

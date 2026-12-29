@@ -220,10 +220,6 @@ fn representable_casts_need_no_runtime_check() {
 }
 
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "requires the optional Windows Clang ASan and UBSan runtimes"
-)]
 fn words_execute_against_model_under_sanitizers() {
     execute_words_against_model(true);
 }
@@ -333,16 +329,13 @@ int main(void) {{
     fs::write(dir.join("cases"), vectors).unwrap();
     for portable in [false, true] {
         #[cfg(windows)]
-        let (mut cc, executable) = {
-            let mut clang = Command::new(r"C:\Program Files\LLVM\bin\clang.exe");
-            clang
-                .arg(format!("--target={}-pc-windows-msvc", std::env::consts::ARCH))
-                .args(["-fuse-ld=lld", "-D_CRT_SECURE_NO_WARNINGS"]);
-            (clang, "words.exe")
-        };
+        let (mut cc, executable) = (crate::windows_clang::command(), "words.exe");
         #[cfg(not(windows))]
         let (mut cc, executable) = (Command::new("/usr/bin/cc"), "words");
         if sanitize {
+            #[cfg(windows)]
+            crate::windows_clang::sanitize(&mut cc);
+            #[cfg(not(windows))]
             cc.args(["-fsanitize=undefined,address", "-fno-sanitize-recover=all"]);
         }
         if portable {

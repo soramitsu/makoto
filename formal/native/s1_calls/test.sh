@@ -26,6 +26,13 @@ while read -r job plan audit; do
     "$bin" audit "$job" >audit.lean
     printf '%s  plan.json\n%s  audit.lean\n' "$plan" "$audit" | shasum -a 256 -c - >/dev/null
 done <"$here/cases.tsv"
+printf 'Echo rounds completed at ticks 27, 106 and 300 in both orders.\nEcho rounds checked split input, wraparound and 36 refused continuations.\n' >rounds
+"$bin" probe echo-worker-clock HostCellContinuousRoundsProbe rounds >result
+test "$(cat result)" = ok
+reject probe echo-dispatch HostCellContinuousRoundsProbe rounds
+sed 's/106/105/' rounds >bad
+reject probe echo-worker-clock HostCellContinuousRoundsProbe bad
+reject extend echo-composition "$here/echo-parents.txt" "$here/../../lean/audit/S1"
 # Keep the direct imports supplied by the base proof opaque. Check the
 # real Lean files beyond them in stack order, with the last four roots
 # of the records job included in the same audit.
@@ -177,7 +184,7 @@ printf '6 starting pools, 78724 schedules, at most 20 steps\n2306 blocked prefix
 test "$(cat result)" = ok
 sed 's/5420/5419/' wake >bad
 reject probe echo-wake EchoWakeProbe bad
-echo 'Checked 28 S1 plans, Lean audits, dependency order, service coverage, allocator probes and changed evidence.'
+echo 'Checked 38 S1 plans, Lean audits, dependency order, service coverage, allocator probes and changed evidence.'
 
 # Sibling imports are not cache roots. Visit new modules in the caller's
 # order, resolving only their external parents against the supplied cache.

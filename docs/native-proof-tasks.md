@@ -32789,6 +32789,14 @@ sh "$audit/host_call_audit.sh" subset --work /tmp/s1-subsets \
 sh formal/native/s1_goals/test.sh
 ```
 
+The audit checked 979 theorem declarations. [Overlapping selections](../formal/lean/audit/S1/DataSubsetSafety.lean)
+can establish safety for the original program when they cover every
+defined function and each part retains its callees. [The Octet proof](../formal/lean/audit/S1/DataSubsetOctet.lean)
+reuses the checked rows across two such selections. The execution probe
+matched 799 budget cutoffs and 161 returns across Octet, Gate and Codec.
+It rejected seven changes to the selections and five changes to rows,
+and checked that a helper marked `mayDiverge` cannot claim termination.
+
 [Conditional execution](../formal/lean/audit/S1/DataSubsetProof.lean)
 covers **52/74** bodies, with **395** ordered release questions and five
 additional lemma laws. The rules v2 portion has **10/32** bodies and 131
@@ -32802,6 +32810,185 @@ and nine selection controls failed. The independent Echo check retained
 40/40 parser proofs and both executions on 268 inputs. The other 75
 selected Echo rows, all four Crypto bodies and the general simulation
 of the five complete rules v2 packages remain open.
+
+#### Windows call obligations and function graphs
+
+Use the checked selections and the same reviewed inputs.
+
+```sh
+sh "$audit/host_call_audit.sh" call-obligations --work /tmp/s1-call-obligations \
+  --checked /tmp/s1-subsets --inputs /tmp/s1-task/inputs \
+  --reviewed "$REVIEWED" --provider "$PROVIDER"
+python3 -B "$audit/validator_bridge.py" --checked /tmp/s1-call-obligations \
+  --work /tmp/s1-validator-bridge
+```
+
+The audit checked 5,436 theorem declarations. [The graph probe](../formal/lean/audit/S1/ValidatorBridgeProbe.lean)
+covered 202 functions and 162 edges across 15 Windows packages. It
+rejected all 161 edits that introduced a reverse edge between distinct
+functions. [The stack proof](../formal/lean/audit/S1/ValidatorBridgeStack.lean)
+relates the cycle diagnostic to the graph traversal. [The call probe](../formal/lean/audit/S1/DataCallSeparationProbe.lean)
+checked 730 loan orders and two shared overlaps. It rejected five
+malformed calls and tested nine heap clauses. The call rules
+still require a proof that the supplied [symbolic contexts](../formal/lean/audit/S1/DataCallContexts.lean)
+hold at entry and are preserved during execution.
+
+The [indexed exchange](../formal/lean/audit/S1/DataCallContextBytes.lean)
+discharges those premises on a constructed 1,870-byte Core program.
+It exchanges two mutable elements of `[7, 9]` in four steps at depth
+one. The safety theorem permits any step limit, depth and driver fuel.
+Removing the row breaks the check. Giving both indices the same value
+regenerates a false row. The remaining work includes deriving contexts
+from arbitrary callers, including loops and nested loans.
+
+[The localized proof](../formal/lean/audit/S1/DataCallLocalRows.lean)
+derives the index reads used by the separation rows at the current call
+from the checked places and their tickets. An unrelated symbolic index
+can be empty. [The regression](../formal/lean/audit/S1/DataCallLocalBytes.lean)
+decodes 1,975 bytes of constructed Core. Slot 3 is symbolically 42
+but is empty in the actual store. The two-element exchange succeeds,
+and the general initialization premise of the earlier theorem is false.
+The proof still needs a caller invariant, binder types, facts and heap
+preconditions.
+
+[The store proof](../formal/lean/audit/S1/DataCallStoreFacts.lean)
+constructs a valuation at the call, including actual vector size and
+capacity. [The loan proof](../formal/lean/audit/S1/DataCallLocalPreconditions.lean)
+compares generated preconditions with the actual request. A caller
+can still need branch facts. [The static scan](../formal/lean/audit/S1/DataCallScanBytes.lean)
+needs no path invariant. It finds each reached statement in its
+own decoded function, including across loops and nested calls. It
+regenerates rows in program order and checks the declared parameters
+and preconditions for the supported heap intrinsics. Unsupported
+required translations fail the scan.
+
+[The executable check](../formal/lean/audit/S1/DataCallScanVerify.lean)
+uses exact fixed-array lengths from the store. Both constructed swaps
+pass structural checks. Only the call at indices zero and two of a
+three-byte array passes both bounds. For every three-byte input the
+[return proof](../formal/lean/audit/S1/DataCallScanExample.lean)
+exchanges the endpoints in two ticks, at positive depth with two steps
+and two units of driver fuel. The index three variant fails at the first
+funded step. The controls reject a missing or reversed clause list,
+a changed parameter mode and a missing length fact.
+
+[The call inventory](../formal/lean/audit/S1/DataCallScanProbe.lean)
+found 253 direct calls in the 15 Windows releases. None generated
+a separation or heap precondition. Eight packages with 37 bodies
+passed the separate place check and empty scan. The outcome permits
+named faults and limits. The two scratch callers and the five service
+packages are outside this scan's automatic result.
+
+[The mixed rule](../formal/lean/audit/S1/DataCallMixedRule.lean)
+also accepts the two scratch callers. That gives ten complete
+packages with 42 bodies. The same 15 scans needed no extra arithmetic
+facts. The service packages still contain host calls outside the
+ordinary machine. [The literal check](../formal/lean/audit/S1/DataCallMixedLiterals.lean)
+allows immutable byte constants alongside an exclusive loan at the
+two ordinary calls in Crypto's `sign`. It rejects 12 edits.
+[The byte output rule](../formal/lean/audit/S1/DataCallFlow.lean)
+checks both endpoints of a ranged view and passes the selected bytes
+to the output event. At site 18 the [probe](../formal/lean/audit/S1/DataCallByteProbe.lean)
+rejected twelve static changes and six malformed views. The ordinary
+rule accepts 59 of 74 individual bodies, including `sign`. The probe
+checks the exact function indices in every package. Crypto as a whole
+still needs the host model.
+
+The
+[stream proof](../formal/lean/audit/S1/DataCallGuardInput.lean) covers
+every input stream and distinguishes a real depth or step cutoff
+when driver fuel exceeds the initial rank. The probes checked 36
+byte pairs at 20 ticks, a recursive workspace at 161 ticks and 111
+insufficient budgets. Six invalid scratch sizes were rejected.
+
+[The guarded scan](../formal/lean/audit/S1/DataCallGuardVerify.lean)
+adds a separation fact for a call at the start of the true arm
+of an inequality or the false arm of an equality. [The constructed swap](../formal/lean/audit/S1/DataCallGuardRunContract.lean)
+uses both bounds checks before the comparison. For every representable
+slice and pair of indices, distinct in-range positions exchange in six
+ticks and equal ones leave the slice unchanged in five. Driver fuel
+needs one more turn in each case. With enough budget, a bad first
+index stops at site zero, tick one, and a bad second index after a
+valid first one stops at site one, tick two. The theorem classifies
+all shorter budgets too for the inequality program. The guard probe
+ran both forms and rejected six edits, including calls with the same
+site number on both arms and a statement between guard and call.
+
+[The parameterized program](../formal/lean/audit/S1/DataCallGenericRun.lean)
+accepts any byte slice of length below 2^64 and any distinct pair of
+in-bounds positions. The result has the two bytes exchanged, the same
+length and all other positions unchanged. It takes exactly four ticks
+with depth at least one, four steps and four units of driver fuel.
+Each insufficient budget yields `limit`. These two constructed programs
+exercise `MemSwap` in the Lean machine. It has no published contract.
+
+[The single-loan program](../formal/lean/audit/S1/DataCallGenericSlice.lean)
+uses both published `SliceSwap` preconditions on 5,795 bytes of constructed
+Core. It permits equal indices. At individual checked calls the vector
+proofs establish the [push](../formal/lean/audit/S1/DataCallGenericPush.lean),
+[remove and extend](../formal/lean/audit/S1/DataCallGenericVector.lean)
+preconditions from concrete comparisons. They include a full vector,
+removal at the length, exact fill and overfill. None of the 15 Windows
+packages contains these four operations. `VecInsert` and `VecSwapRemove`
+still have no published preconditions.
+
+[The guarded push](../formal/lean/audit/S1/DataCallCapacityRun.lean)
+decodes 5,165 bytes of constructed Core and uses both published heap
+records. At positive depth a full vector returns `false` unchanged in
+five ticks. A vector with spare capacity appends one byte and returns
+`true` in six. Both paths preserve identity and capacity. [The cutoff
+proof](../formal/lean/audit/S1/DataCallCapacityLimits.lean) covers
+each insufficient step, depth or driver fuel budget. The probe checked
+36 byte entries, 192 pushes, 216 full returns and 6,504 limits. It
+detected 14 changes to decoding, recorded contracts, calls and guards.
+The connection to compiler-generated caller evidence remains open.
+
+The [validator regression](../crates/makoto-validate/src/validate/profile_02.rs)
+also checks the drop rule for `VecTruncate`, `BoxTryNew` and
+`SharedTryNew`. Each rejects direct and nested linear types and task
+handles with `E0925`, while accepting byte and owned non-linear
+payloads. Reproduce it on Windows with
+`cargo test --locked --offline -p makoto-validate discarding_heap_intrinsics`.
+This enforces a necessary ownership condition. The general connection
+between Rust validation and the Lean call machine remains open.
+
+The [executable visitor](../formal/lean/audit/S1/ValidatorBridgeVisitor.lean)
+matched all 162 function edges in 1,701 iterator steps. The separate
+[lemma visitor](../formal/lean/audit/S1/ValidatorBridgeLemmas.lean) found
+one edge among five lemmas in 21 steps. The proofs cover nested blocks
+and arms, repeated targets and direct recursion. The two graphs stay
+separate. [The full check](../formal/lean/audit/S1/ValidatorBridgeSpecChecks.lean)
+also covers specification and refinement dependencies, including
+recursive types. Across 16 specification functions there were three
+edges. The five type slots included one refinement and no predicate
+edges. The constructed controls include a predicate self-dependency.
+
+The second command builds [the Rust comparison](../formal/lean/audit/S1/validator_bridge.rs)
+in a temporary workspace using the offline Cargo cache. It checks all
+3,798 ordered function pairs including self pairs, seven lemma pairs,
+16 specification rows and five type rows. The Rust validator rejected
+161 reverse edges, three missing decreases and a predicate self-dependency.
+Six changes to the expected edges were detected at their exact positions.
+
+[The linearity proof](../formal/lean/audit/S1/ValidatorBridgeLinearity.lean)
+justifies ending the search on cyclic references. Its consequences
+include [explicit drops](../formal/lean/audit/S1/ValidatorBridgeDrop.lean),
+[vector truncation](../formal/lean/audit/S1/ValidatorBridgeDiscard.lean)
+and [allocation refusal](../formal/lean/audit/S1/ValidatorBridgeBox.lean).
+For a record marked Copy, [the second proof](../formal/lean/audit/S1/ValidatorBridgeCopyFormation.lean)
+requires the record to lack a linear mark and every field to be Copy.
+The Rust and Lean comparisons agreed at 1,257 local and result types.
+Five were linear and 1,144 were Copy. Marking every record linear gave
+31 linear positions. Separately, flipping Copy flags gave 1,154 Copy
+positions, with 12 changes. The comparison rejected eight altered
+classification results. A proof about the whole Rust validator remains
+open.
+[The store proof](../formal/lean/audit/S1/ValidatorBridgePlaceStore.lean)
+relates projection overlap to the facts retained after an assignment.
+Fourteen controls include differently named indices that select the same
+element and invalidate an old tag or vector length. The proof assumes
+the Raw typing, ownership, initialization and index checks. The general
+Rust validator and the translation from source to Core remain open.
 
 #### Static preparation and continuation of every Windows host site
 
@@ -33417,7 +33604,7 @@ sh "$audit/host_call_audit.sh" heap-stack --jobs 3 --work /tmp/s1-heap-stack \
 ```
 
 [The call and allocation replay](../formal/lean/audit/S1/real_goals.md#allocation-across-ordinary-calls)
-audited 447 declarations. The compiled `nest` and `wrap` case exercised
+audited 584 declarations. The compiled `nest` and `wrap` case exercised
 all four answer pairs at five signed inputs. It matched 20 sequences of
 effects and 20 complete byte runs, rejected 12 static edits, 60
 short budgets, shallow entry and missing identity stock. The vector
@@ -33439,6 +33626,17 @@ vectors gave ten returns and two nested projections. The probe
 rejected seven invalid inputs, checked 32 budget combinations and
 rejected two wrong posts and four entry controls. Arbitrary bodies,
 multiple live vector roots and production correspondence remain open.
+
+[The nested scan](../formal/lean/audit/S1/HostHeapAcrossCheck.lean)
+checks acyclic direct calls through any number of straight-line
+callees. It computes steps, depth and allocation requests. For every
+admitted input and allocation oracle, [the entry proof](../formal/lean/audit/S1/HostHeapAcrossEntry.lean)
+gives the typed result at sufficient budget and accounts for all
+issued, live and retired owners. A denial identifies the reached
+operation and the moved operand. [The compiled example](../formal/lean/audit/S1/HostHeapAcross.mkt)
+requires four frames, 14 steps and five allocation answers. The probe
+covered 160 paths and 320 runs, checked 1,280 nested draws and rejected
+480 short budgets and ten edits.
 
 #### Shared allocation and the last alias
 
@@ -33468,7 +33666,7 @@ sh "$audit/host_call_audit.sh" heap-bounds --jobs 3 --work /tmp/s1-heap-bounds \
 ```
 
 [The budget and source contract replay](../formal/lean/audit/S1/real_goals.md#comparing-depth-and-steps-in-the-mixed-machine)
-audited 275 declarations. One required return budget per input
+audited 301 declarations. One required return budget per input
 suffices for a terminating function. The comparison uses all positive
 equal step and depth pairs for a function allowed to diverge.
 [The source example](../formal/lean/audit/S1/HostHeapPost.mkt) had
@@ -33477,6 +33675,90 @@ one native obligation. Lean checked ten returns under both answers,
 the checked integer postcondition after allocation. Deriving general
 source clauses, finding bounds for arbitrary Core and proving agreement
 with the production generator remain open.
+
+[The nested package theorem](../formal/lean/audit/S1/HostHeapAcrossPackage.lean)
+checks all five compiled bodies, including callers with an owned
+argument. It derives the package goals and contracts for every
+allocation cursor. The probe checked 450 budgets and rejected 20
+edits, exhausted scan fuel and two byte changes.
+
+[The exclusive-slice proof](../formal/lean/audit/S1/HostHeapAcrossLoan.lean)
+accepts source clauses equating each returned slice length with its
+own input length. [The two-loan example](../formal/lean/audit/S1/HostHeapAcrossLoan.mkt)
+passed all four native obligations. The Lean check covered 64 executions,
+256 nested allocation checks, 192 short budgets, 12 invalid clauses
+and four invalid inputs. Comparing the left slice with the old right
+length in source failed at the first postcondition. This proof allows
+updates to the elements. Other postconditions require separate proofs.
+
+#### Windows entry safety and shared wrappers
+
+```sh
+sh "$audit/host_call_audit.sh" entry-safety --work /tmp/s1-entry-safety \
+  --calls /tmp/s1-call-obligations --stack /tmp/s1-heap-stack \
+  --inputs /tmp/s1-task/inputs --reviewed "$REVIEWED" --provider "$PROVIDER"
+sh "$audit/host_call_audit.sh" heap-shared --jobs 3 --work /tmp/s1-heap-shared \
+  --compiler "$PWD/target/release/makotoc" --proof /tmp/s1-heap-bounds
+sh "$audit/host_call_audit.sh" heap-alias --jobs 3 --work /tmp/s1-heap-alias \
+  --compiler "$PWD/target/release/makotoc" --proof /tmp/s1-heap-shared
+sh "$audit/host_call_audit.sh" heap-handoff --jobs 3 --work /tmp/s1-heap-handoff \
+  --compiler "$PWD/target/release/makotoc" --proof /tmp/s1-heap-alias
+sh "$audit/host_call_audit.sh" heap-delegated --jobs 3 --work /tmp/s1-heap-delegated \
+  --compiler "$PWD/target/release/makotoc" --proof /tmp/s1-heap-handoff
+```
+
+[Entry safety](../formal/lean/audit/S1/HostEntrySafety.lean) covers
+42 bodies in ten ordinary programs and 29 bodies in five closed host
+selections. The 25-declaration audit checked 71 of 74 bodies and
+14 complete programs. Echo still excludes `serve_connection`, `main`
+and the spawned closure. Removing any of 15 required callees failed,
+as did all three Echo additions and a claim of complete Echo coverage.
+Both execution models allow named faults and resource limits.
+Source contracts need a separate proof.
+
+[The shared wrapper replay](../formal/lean/audit/S1/HostHeapSharedPackage.lean)
+audited 912 declarations. The [compiled fixture](../formal/lean/audit/S1/HostHeapShared.mkt)
+covers four payload types and two ordinary returns. It checked 600
+budget combinations, twelve refusals by the ordinary engine and
+33 edits. The wrapper moves a payload to `SharedTryNew`, drops the
+optional and returns unit. The [reply proof](../formal/lean/audit/S1/HostHeapSharedContract.lean)
+checks the allocation answer against the published intrinsic contract.
+[The boundary proof](../formal/lean/audit/S1/HostHeapSharedBoundary.lean)
+shows why these bodies need the separate interpreter. Escaping handles,
+crossing between the interpreters and general wrapper postconditions
+remain open.
+
+[The alias extension](../formal/lean/audit/S1/HostHeapAliasPackage.lean)
+audited 193 declarations. One successful allocation can be followed
+by any checked sequence of local moves, clones and drops. The
+[history proof](../formal/lean/audit/S1/HostHeapAliasContract.lean)
+checks each clone against its declaration, the live source and the
+same cell. The last release retires the payload. On denial the
+empty arm creates no aliases. The [fixture](../formal/lean/audit/S1/HostHeapAlias.mkt)
+includes a clone of a clone, two drop orders, 900 budget checks and
+35 rejected edits. These are private single-cell scopes.
+
+[Direct transfers](../formal/lean/audit/S1/HostHeapHandoffEntry.lean)
+pass one live handle to a checked recipient while the caller may
+retain other aliases. [The call proof](../formal/lean/audit/S1/HostHeapHandoffInvoke.lean)
+uses the saved caller and actual return. At sufficient depth, fuel and
+ticks, both allocation answers return unit, conserve owners at every
+history cut and leave no live cell. The
+[compiled fixture](../formal/lean/audit/S1/HostHeapHandoff.mkt)
+generated no source obligations. Its independent execution audit
+checked 192 declarations, three callers, five call sites, 600 budget
+cases and 57 refusals. This covers selected callers. The recipient
+requires a live handle from its caller.
+
+[The package rule](../formal/lean/audit/S1/HostHeapDelegatedPackage.lean)
+requires independent entry proofs for public, test and main bodies.
+It admits a private recipient through a checked call from an exposed
+wrapper. [The site check](../formal/lean/audit/S1/HostHeapDelegatedSite.lean)
+requires the actual transfer in the success arm. The audit checked
+32 declarations, eight standalone entries and one private recipient.
+All ten native obligations replayed, 26 calls returned as expected
+and 19 edits failed. Recursive transfers and escaping shared results
+remain open.
 
 #### Completing a scheduled pair of source calls
 
@@ -33529,6 +33811,281 @@ body goals and six controls. Pair checked 12 body goals and rejected
 12 formula, 27 premise, two table and one Core edits. The array
 checks covered 20 example questions, 12 edits and five quantifier
 controls. General Core 0.2 soundness remains open.
+
+#### Shared references through scheduled package calls
+
+```sh
+sh "$audit/host_call_audit.sh" task-owners --jobs 2 --work /tmp/s1-task-owners \
+  --calls /tmp/s1-task-source --shared /tmp/s1-shared-heap \
+  --inputs /tmp/s1-task/inputs --reviewed "$REVIEWED"
+```
+
+The [scheduled call proof](../formal/lean/audit/S1/real_goals.md#ownership-through-calls-and-returns)
+audited 39 declarations and checked 948 live pools in 76 runs with
+six references to three cells and seven controls. The checked pair
+combines an allocation fixture and the released Gate program. The
+two-entry theorem allows arbitrary aligned reference lists. General
+drivers still need local balance, entry and continuation proofs.
+
+#### Echo execution and scheduled mutex updates
+
+```sh
+sh "$audit/host_call_audit.sh" echo-composition --jobs 3 --work /tmp/s1-echo-composition \
+  --records /tmp/s1-echo-records --contracts /tmp/s1-windows-contracts \
+  --owners /tmp/s1-task-owners --questions /tmp/s1-task \
+  --claims /tmp/s1-complete-claims --reviewed "$REVIEWED"
+```
+
+The [worker and package checks](../formal/lean/audit/S1/real_goals.md#echo-worker-frames-and-the-ordinary-execution-boundary)
+audited 635 declarations. All 233 released Echo questions were bound
+to the same program. The 13 ordinary bodies cover 168 of its 189 body
+questions. They have admissible input witnesses. The package total
+remains 14 of 15. The service and closure cannot receive live shared
+handles under the ordinary input predicate. The parent reaches a
+rejection at site 12 after successful listen. The separate mutex
+probe checked 35 schedules, 295 live pools and 12 controls. The two
+spawn probes refused 16 changes. The one-connection exit probe refused
+four. General concurrent execution from startup remains open.
+
+#### Worker arguments and finite accept sequences
+
+```sh
+sh "$audit/host_call_audit.sh" echo-workers --jobs 3 --work /tmp/s1-echo-workers \
+  --composition /tmp/s1-echo-composition --contracts /tmp/s1-windows-contracts \
+  --questions /tmp/s1-task --claims /tmp/s1-complete-claims --reviewed "$REVIEWED"
+```
+
+The [worker replay](../formal/lean/audit/S1/real_goals.md#worker-arguments-and-repeated-accepts)
+audited 206 declarations. Two projected signatures accepted six
+argument vectors at three boundary cases. All six attempts to use
+those vectors as live worker arguments failed. The finite sequence
+probe assigned tasks 2, 3 and 4 to sockets 17, 17 and 29. Its sample
+reports totaled nine received bytes and six sent bytes. It reached
+exit zero and rejected six changes. The theorem covers arbitrary
+nonempty bounded lists of successful accepts with serialized granted
+workers. Concurrent scheduling and setup still need composition.
+
+#### Echo parent setup on the live scheduler
+
+```sh
+sh "$audit/host_call_audit.sh" echo-setup --jobs 3 --work /tmp/s1-echo-setup \
+  --composition /tmp/s1-echo-composition --workers /tmp/s1-echo-workers \
+  --contracts /tmp/s1-windows-contracts --questions /tmp/s1-task \
+  --claims /tmp/s1-complete-claims --reviewed "$REVIEWED"
+```
+
+[The scheduler extension](../formal/lean/audit/S1/real_goals.md#echo-setup-with-registered-cells)
+audited 843 theorem declarations. All four combinations of the first
+two allocation decisions preserve the ordinary refusal at site 12.
+On the recovered parent state the extended scheduler reaches site 25
+or exits with status 2. The probes checked 12 counter runs, both arms
+of both switches and 54 controls across the constructor, slot, budget
+and cursor checks. The proof covers one host path. It does not yet
+establish general progress for programs with shared cells.
+
+#### Echo first accept and worker dispatch
+
+```sh
+sh "$audit/host_call_audit.sh" echo-dispatch --jobs 3 --work /tmp/s1-echo-dispatch \
+  --setup /tmp/s1-echo-setup --composition /tmp/s1-echo-composition \
+  --workers /tmp/s1-echo-workers --contracts /tmp/s1-windows-contracts \
+  --questions /tmp/s1-task --claims /tmp/s1-complete-claims --reviewed "$REVIEWED"
+```
+
+[The dispatch audit](../formal/lean/audit/S1/real_goals.md#echo-first-accept-and-worker-dispatch)
+checked 3,179 theorem declarations and 29 executable probes. After two
+grants, the parent takes 26 ordinary transitions to the first launch.
+The same scheduler handles refusal and grant. On grant, task 2 enters
+function 7 with both shared handles. The independent raw control replay
+needs 74 transitions to reach the spawn response at tick 62. On grant,
+both orders of the next parent and child turns reach the same pool.
+At the original tick limit the parent has used 77 transitions on grant
+or 76 on refusal. The dispatch probe rejected 318 edited inputs and
+invalid task selections, including surplus parent handles at launch
+and after both replies. The ownership check scanned all 48 auxiliary
+slots per live task across nine pools and detected 95 changes, including
+one that preserved the total count. Nine denied wrapper runs left zero
+references in the cleanup projection. Its frame check rejected 386
+changes to the live references, allocation count and mutex ID.
+
+The retirement probe checked nine exits with no remaining cells and
+rejected 26 registry or task edits. [The scheduler proof](../formal/lean/audit/S1/HostCellChoicesProgram.lean)
+shows that eleven continuing actions from the checked initial pool
+require both grants and a service action by task 2. The probe rejected
+70 absent task selections and checked the counter at zero and at
+the unsigned 64-bit maximum. [Worker startup](../formal/lean/audit/S1/HostCellWorkerStart.lean)
+reaches the first loop body with the caller still saved. Under the
+checked handoff and close premises, [the first read](../formal/lean/audit/S1/HostCellWorkerProgram.lean)
+resumes the worker on a positive status. A nonpositive status closes
+the socket and changes the counter from zero to one in the same turn.
+The worker probe exercised both scheduler orders and 20 reply and
+counter cases, including 14 worker completions. It rejected six
+malformed cells and 62 bad frames. [The ownership proof](../formal/lean/audit/S1/HostCellWorkerBalance.lean)
+checks that after worker completion the parent retains one reference to
+each shared cell, with either order of the preceding tasks.
+
+For the [checked Echo setup](../formal/lean/audit/S1/HostCellDecisionBytes.lean),
+the tape gives a first read of `-1`. The scheduler starts at the statistics
+constructor. Denying the first or second allocation exits with code 2
+in three or six turns respectively. Granting both reaches the parent's
+step limit in at most 13 turns, including any worker turns. The result
+covers every scheduling choice and proves a path to the unique terminal
+outcome from every reached state. A worker can finish before the parent
+hits the limit. The scheduler does not require that order.
+
+[Positive replies](../formal/lean/audit/S1/HostCellPositiveProgram.lean)
+are substituted locally at the worker boundary. The parser gets only
+the written prefix. The handoff probe checked eight reads across four
+lengths and rejected 32 changes. [The nested parser](../formal/lean/audit/S1/HostCellParserProgram.lean)
+returns to worker 7 with the checked value in slot 22 or reaches the
+original step limit. Both orders together gave 12 returns, six cutoffs
+and 36 negative controls, without consuming another host reply.
+
+The reviewed configuration has no connection limit. With a larger
+budget from the start, [the parent](../formal/lean/audit/S1/HostCellRunBytes.lean)
+reaches the second spawn request after exactly 106 transitions and
+84 ticks. Every smaller budget at the same depth stops with a step
+fault. The probe rejected all 84 short budgets, 19 altered sites and
+two occupied handle slots. [The second fork](../formal/lean/audit/S1/HostCellRunFork.lean)
+preserves task 2 and both registered cells. Grant creates task 3.
+Refusal leaves that slot free. Both branches were exercised at four
+positions of task 2. [The schedule proof](../formal/lean/audit/S1/HostCellRunBoth.lean)
+covers all orders after the first granted fork and bounds the
+remaining run by nine turns. With both workers new, all 20 orders
+of their six turns complete. [First-fork refusal](../formal/lean/audit/S1/HostCellDeclineBytes.lean)
+instead reaches the loop at tick 70 after a close attempt with status
+−1 and one increment. [The incomplete line probe](../formal/lean/audit/S1/HostCellBufferProbe.lean)
+found four parser cutoffs, two worker cutoffs and two lock callback
+depth failures. It rejected six invalid inputs.
+
+For [failed listen](../formal/lean/audit/S1/HostEchoListenContract.lean),
+the ordinary driver returns one at 27 ticks and 29 driver transitions.
+The audit checked 24 returns and all 56 shorter step or fuel allowances.
+[The finite path](../formal/lean/audit/S1/HostCellFiniteProgram.lean)
+uses the ASCII digit `1` as the second environment reply. With a
+128-tick allowance, the parent reaches the mutex at tick 74, obtains
+its identifier at site 28 and spawns at tick 110. The ordinary driver
+still refuses the mutex at site 12. The specialized scheduler supplies
+the shared operations. [The finite fork](../formal/lean/audit/S1/HostCellFiniteBytes.lean)
+passes the actual task ID and both handles to worker 7.
+
+[The scheduler proof](../formal/lean/audit/S1/HostCellFiniteResults.lean)
+covers the granted fork on this input. The four possible poll positions
+read zero, zero, one and one. The parent reaches its limit at site 72
+or 71 within five scheduler turns. The worker can return at tick 28.
+The probe checked 11 cooperative wake states and ten negative controls.
+Wake delivery remains a separate model.
+
+[The worker-first return](../formal/lean/audit/S1/HostCellFiniteFinish.lean)
+starts with the same bytes, both cell grants and the worker grant.
+After the worker returns, the parent reads one, breaks at site 71,
+drops the counter and mutex in that order, and returns zero. At depth
+three the raw control trace takes 167 transitions and exactly 132 ticks.
+The probe exercised four sufficient budgets, all 132 smaller budgets,
+an early poll and four changed cursors. [The ownership projection](../formal/lean/audit/S1/HostCellFiniteRetire.lean)
+clears both registry entries for distinct wrapper names. The listener
+close reply remains −1.
+
+[The other late poll](../formal/lean/audit/S1/HostCellFiniteLate.lean)
+reads one after the increment and before worker return. Reclamation
+is refused until task two finishes. [Both early polls](../formal/lean/audit/S1/HostCellFiniteParkTask.lean)
+save zero before the increment. With a permit already posted or a
+wake after parking, task one resumes at tick 129. [The retry](../formal/lean/audit/S1/HostCellFiniteRetryBytes.lean)
+checks the retained zero and the accepted count, reads the incremented
+word from the worker's final table and returns zero after 178 raw
+transitions and 138 ticks. The probes checked 12 wake paths, four
+sufficient budgets, all 138 smaller ones, five cursors and two wrong
+continuations. Scheduling, cooperative wake and registry reclamation
+remain separate models.
+
+[Complete input lines](../formal/lean/audit/S1/HostCellCompleteProgram.lean)
+use the first newline of an admitted positive read. In both task
+orders, the worker either exhausts its 64 ticks in the parser or
+caller, or lends the whole buffer and the progress record to the
+sender. [The continuation](../formal/lean/audit/S1/HostCellCompleteReport.lean)
+matches that first activation to the send, shift and writeback proofs
+with separate budgets. Publishing the resulting counts requires
+lock acquisition and a valid callback state. Of 14 scheduled runs,
+two stopped in the parser and 12 reached the sender at tick 48 or 61.
+Eight stopped inside it. Four returned at tick 62 and stopped at site
+38 two ticks later. None reached publication on that clock.
+
+[The nested run](../formal/lean/audit/S1/HostCellNestedDrive.lean)
+matches the worker's actual remaining ticks against the verified
+standalone host call. A cutoff identifies a prefix of that execution
+on the same tape. [The scheduler result](../formal/lean/audit/S1/HostCellNestedProgram.lean)
+either identifies a clock limit or restores both handles, the progress
+record at slot 26 and the count at slot 27. The replay rejects eight
+malformed writebacks and four empty driver budgets.
+
+[The constructor rules](../formal/lean/audit/S1/HostCellConstructorGoals.lean)
+read a moved refined counter pair or a literal U64 at the current Core
+cursor. They check the next shared wrapper once. The
+[freshness proof](../formal/lean/audit/S1/HostCellConstructorFresh.lean)
+extends that check to any positive fresh identifier. Both allocation
+answers must satisfy the continuation. For every finite interleaving,
+[the scheduler theorem](../formal/lean/audit/S1/HostCellConstructorPolicy.lean)
+derives frame and registry safety and a possible next step for a live
+pool. It requires the remaining actions to satisfy their contract,
+handle and host reply obligations. Progress permits infinite executions.
+
+[Echo startup](../formal/lean/audit/S1/HostCellConstructorRun.lean) takes
+three actions on first denial or six on second denial or success.
+[The handoff](../formal/lean/audit/S1/HostCellConstructorService.lean)
+uses the general constructors for the first six actions, then the
+existing launcher. Every schedule continuing for eleven actions
+fires the worker with the initial cells intact. The replay checks
+four allocation schedules, two relabelled sites, both worker orders
+and 24 refused edits. The ordinary interpreter still stops at site 12.
+
+[The count update](../formal/lean/audit/S1/HostCellAfterProgram.lean)
+uses the remaining worker clock through the shift or lock boundary.
+A full send uses six more ticks and a short send uses eight. The
+[lock proof](../formal/lean/audit/S1/HostCellPostCountTrace.lean)
+classifies any residual allowance at the reached lock. The controls
+cover 28 cutoff positions, four exact returns and 108 callback runs.
+The ordinary callback took 23 ticks and the saturated one took 22.
+The separate callback controls use an earlier sender clock.
+General execution through repeated updates and arbitrary scheduling
+and host inputs remain open.
+Echo remains outside the complete package count.
+
+#### Echo worker clock and repeated updates
+
+```sh
+sh "$audit/host_call_audit.sh" echo-worker-clock --jobs 3 --work /tmp/s1-echo-clock \
+  --dispatch /tmp/s1-echo-dispatch --composition /tmp/s1-echo-composition \
+  --contracts /tmp/s1-windows-contracts --questions /tmp/s1-task \
+  --claims /tmp/s1-complete-claims --reviewed "$REVIEWED"
+```
+
+The audit checked 530 declarations and four probes. On the reviewed
+64-tick allowance, [the lower bound](../formal/lean/audit/S1/HostCellMinimumProgram.lean)
+covers every admitted positive first receive containing a newline.
+The parser and sender each need at least 14 ticks to return.
+The worker runs out of time before the shift at site 44 or the
+statistics update at site 47. The probe used eight tapes, both
+orders and five negative controls. With the sender started earlier,
+[the shift check](../formal/lean/audit/S1/HostCellShiftProgram.lean)
+covered empty and nonempty suffixes, eight guard cutoffs and the
+return to sites 47 and 24.
+
+[The continuous replay](../formal/lean/audit/S1/HostCellContinuousPlay.lean)
+starts at either reached worker launch with a new host tape and
+chosen capacity. Each accepted worker turn uses one running clock,
+including nested calls, the mutex callback and both returns.
+The search proposes a transition count. The replay checks the cursor,
+saved frames and actual current cell. It needs a conservative reserve
+of 27 ticks from the lock. A refusal does not establish exhaustion.
+The single-update probe checked eight paths and ten refusals.
+[The multi-turn probe](../formal/lean/audit/S1/HostCellContinuousRoundsProbe.lean)
+completed at ticks 27, 106 and 300 in both orders at depth four
+with 700 ticks available. It checked a split line, a short write,
+counter wraparound and 36 invalid continuations. The theorem bounds
+every accepted sequence by the remaining worker time. It assumes
+the worker alone is selected in that sequence. Arbitrary inputs
+and interleavings, wake delivery and reclamation still need a joint
+proof.
 
 ### Remaining source-soundness work
 

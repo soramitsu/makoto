@@ -11,9 +11,18 @@ heapchecks 65ae149983dadf69f045ebad41a58e771727b0312bceae34800e0f8473cee959
 callchain f9d6c32cc1d5781c387c392adc45b98b68845fa51ba9662e1fc5ccc1f9b2b490
 vchain 5902be1fe33b8784bd4c7b05f98c6642f3322a9312a3e2fe9334b30dc094949f
 contractbox 398625e03dcd3e84e603b7fb943067117599e4e5655cd3baf32de3cf0418e442
+deepchain 03b3672cd3444e2ffc6701e18ac54ab66fdbaf68fb0f3e4b2d038f416fd13921
+loanbox 96a2ce4a668bf23c43187f71740d1c66f2b81c2b7ea20c7c817da4f8ec20e54f
+sharecall f56cde6aff5570b56d932648b17fedb044305e8654304f3f8412e415e86f34b2
+aliascall 54f29547c8311d7b65beff10b7e8863e379f34dfd3fe918c583afc68e19e2f93
+handoff f6969ed24f1549ca96a84c16577044d59ffcb42bc27644db2a51d9278557354e
+delegated 214b94d456d109995cbc3958ed72b8175c4c9a3416953d55871feb4495943227
 sharedheap 45f49509e7b58f6222675d49f7ca749d30805848b3a9b264298c487a7d5f10bd
 CASES
 reject "$driver" manifest unknown
+"$driver" edit Crossed HostHeapAcrossLoan.mkt > "$tmp/crossed"
+[ "$(digest "$tmp/crossed")" = 6772140c3add91e7706a623e42eade0fb9713cc6d21fe205275ab77cb0816283 ]
+reject "$driver" edit Crossed "$tmp/crossed"
 while read -r name expected; do
     "$driver" edit "$name" task/main.mkt > "$tmp/edited"
     [ "$(digest "$tmp/edited")" = "$expected" ]

@@ -270,7 +270,7 @@ with the last ordinary success of its kind.
 | `check`, `run`, `test` | null | measured when the profile in effect is `saniwa/0.1` |
 | `build` | measured for a binary root, with its host inputs; null for a library | as above |
 | `test --native` | measured, with its host inputs | as above |
-| `build --release` | measured for a binary root, null for a library; never a host input | measured when the release profile is `saniwa/0.1` |
+| `build --release` | measured for a binary root, null for a library; host inputs only for a 0.2 services recipe (§11.6) | measured when the release profile is `saniwa/0.1` |
 
 **Host inputs of checked builds.** A checked native build (`build`, `test --native`) of
 a program that uses an operation of the external host runtime (every `os_` operation but
@@ -333,7 +333,10 @@ compiles. A root whose sources name no operation of the external host runtime ha
 neither entry, and its approval digests are the ones it had before the entries existed.
 A root that names only operations without a library (`os_open`, `os_unix_seconds`) has
 `host_runtime` and no `host_libraries`. A release is built under the closed recipe: it
-compiles no host runtime and links no host library. A required input that cannot be
+compiles no host runtime and links no host library. A 0.2 services release (§11.6)
+compiles the runtime and can link a static provider, so its approval binds both. Its plan
+names the recipe by the same words of the sources, and the build selects it from the
+compiled program. A required input that cannot be
 measured is never replaced by an empty entry: the plan of the checked classes is
 incomplete, as for an unmeasurable recipe.
 
@@ -473,13 +476,14 @@ they enter neither digest.
 | `SANIWA_PRODUCER_SECONDS`, `SANIWA_TEST_WATCHDOG_MS` | Saniwa's producer watchdog, at every Lean producer step | an inconclusive outcome (`W0012`) instead of evidence in that run; never the verdict of accepted evidence | show it among the settings outside the plan |
 | `MAKOTO_WINDOWS_CRYPTO` | native Windows TLS or crypto planning, checked builds, releases and verification | absolute location of the provisioned static provider. The plan binds the provider inventory and linked bytes. The runtime does not use this variable to load code | a trusted [provider directory](../docs/windows-services.md#static-tls-and-cryptography) |
 | `MAKOTO_BLST_PREFIX`, else a source-tree `target/host-libs/blst` (development builds), `/opt/homebrew/opt/blst`, `/usr/local` | the plan and the checked native builds (`build`, `test --native`) of a program whose sources name the BLS signing host operation | where blst is read, and availability. The header and archive contents are in the approval digest of the checked classes and the build links verified copies (§2.2), so other bytes are another digest | — |
-| `/opt/homebrew/opt/openssl@3` (fixed) | the plan and the checked native builds of programs whose sources name a TLS or cryptographic host operation | availability; its header and static archive contents are bound as above | — |
+| `MAKOTO_UNIX_CRYPTO` | macOS: planning, building and verifying a release that needs TLS or cryptography. Linux: checked builds of such a program too | absolute location of the static OpenSSL provider, and availability. Its lock, headers and archives are in the approval digest, and a release links it only when the compiler names the lock (§11.6). A program without TLS or cryptography never reads the variable | a trusted [provider directory](../docs/unix-services.md) |
+| `/opt/homebrew/opt/openssl@3` (fixed) | macOS: the plan and the checked native builds of programs whose sources name a TLS or cryptographic host operation. A release never reads it | availability; its header and static archive contents are bound as above | — |
 | SDK and compiler headers the checked host runtime reads beyond the generated prelude's (`sys/socket.h`, `netdb.h`, …) | the plan and the checked native builds of programs whose sources name an operation of the external host runtime | nothing outside a digest: their names and contents are `host_runtime` in the approval digest of the checked classes, and the build refuses a header outside the inventory or with other bytes (§2.2, D-161) | — |
 | the compiler runtime archive (`libclang_rt.osx.a`) | nothing: the checked host link is the recipe's linker, which is not given the archive, and every file the linker opened is checked against the stage and the recipe (§2.2, D-162) | nothing | — |
-| `OPENSSL_CONF`, `OPENSSL_CONF_INCLUDE`, else `openssl.cnf` in the directory compiled into the measured archive (`/opt/homebrew/etc/openssl@3` for Homebrew); `OPENSSL_MODULES`, `OPENSSL_ENGINES` | nothing: the host runtime initializes OpenSSL with `OPENSSL_INIT_NO_LOAD_CONFIG` before any other OpenSSL call, so no configuration file is read and no provider module or engine is loaded (D-159) | nothing | — |
-| the trust store of `os_tls_verified`, Windows ROOT on Windows or `cert.pem` in the directory compiled into the measured `libcrypto.a` on macOS and Linux (D-211) | a checked executable, each time it runs `os_tls_verified` | which certificate authorities that operation trusts. The contents are a run-time input like the peer and the clock (ch. 01 §6.4). They do not affect the executable bytes or the plan digest. Neither `SSL_CERT_FILE` nor `SSL_CERT_DIR` selects the store. | — |
+| `OPENSSL_CONF`, `OPENSSL_CONF_INCLUDE`, else `openssl.cnf` in the directory compiled into the measured archive (`/opt/homebrew/etc/openssl@3` for Homebrew, `/etc/ssl` for the Unix static provider); `OPENSSL_MODULES`, `OPENSSL_ENGINES` | nothing: the host runtime initializes OpenSSL with `OPENSSL_INIT_NO_LOAD_CONFIG` before any other OpenSSL call, so no configuration file is read and no provider module or engine is loaded (D-159) | nothing | — |
+| the trust store of `os_tls_verified`, Windows ROOT on Windows or `cert.pem` in the directory compiled into the measured `libcrypto.a` on macOS and Linux (D-211). The Unix static provider uses `/etc/ssl/cert.pem` and trusts no authorities if that file is missing. | a checked executable, each time it runs `os_tls_verified` | which certificate authorities that operation trusts. The contents are a run-time input like the peer and the clock (ch. 01 §6.4). They do not affect the executable bytes or the plan digest. Neither `SSL_CERT_FILE` nor `SSL_CERT_DIR` selects the store. | — |
 | the operating system's random source, as the measured `libcrypto.a` reads it: `CCRandomGenerateBytes`, else the random devices it names (`/dev/urandom`, `/dev/random`) | a checked executable that links `libcrypto`, when OpenSSL seeds its random generator: a TLS handshake | the secrets of the handshake, and availability. Never the executable's bytes or a plan digest. `os_random` asks the operating system directly (`arc4random_buf`) | — |
-| `OPENSSL_armcap` | OpenSSL's processor capability setup, in a checked executable that links `libcrypto`, before `main` | which implementation of an algorithm runs, and availability: a value that names an instruction the processor lacks stops the program. Never a result, the executable's bytes or a plan digest. `QLOGDIR` and `OSSL_QFILTER`, which the archive also names, are read only for QUIC connections, and the runtime opens none | — |
+| `OPENSSL_armcap`, on x86-64 `OPENSSL_ia32cap` | OpenSSL's processor capability setup, in a checked executable that links `libcrypto`, before `main` | which implementation of an algorithm runs, and availability: a value that names an instruction the processor lacks stops the program. Never a result, the executable's bytes or a plan digest. `QLOGDIR` and `OSSL_QFILTER`, which the archive also names, are read only for QUIC connections, and the runtime opens none | — |
 | `PATH` | `git` for `fetch` and `update` | availability only: Kamotsu rehashes every object against its pin; `GIT_*` variables are removed and global and system Git configuration ignored | a fixed or configured Git executable |
 | `TMPDIR` | Saniwa scratch directories for replay and production; the scratch stage in which the headers of the host runtime are inventoried | availability only: the stage holds verified copies of measured files and the toolchain's own sources | scratch under the package target |
 | process umask | files created without an explicit mode: locks, plan records, build outputs outside a release generation | their modes only, never bytes, digests or verdicts. A published generation does not follow it: publication sets every directory and executable file to 0755 and every other file to 0644 (§2, layout under `target/`) | — |
@@ -2751,9 +2755,11 @@ reader refuses them as unknown fields, which is the intended outcome.
 `cc-macos-arm64/2` for a 0.2 program requiring the embedded host or task runtime.
 The recipe binds the underlying tool measurements, runtime units, headers, compile
 and link arguments and the additional permitted imports from libSystem. A program
-without those runtime requirements continues to use the original recipe. Runtime
-releases that need external TLS or cryptographic archives are refused on Apple
-and Linux hosts. Windows has a separate static provider recipe described below.
+without those runtime requirements continues to use the original recipe. A program
+that links a TLS or OpenSSL-backed cryptographic operation needs a static provider
+that the compiler names, on every host (*Unix static provider* and *Windows static
+provider* below). The Unix list names none yet, so on Apple and Linux hosts such a
+release is refused. A release that needs BLS signing is refused there in any case.
 
 Restricted C11 (§7.1) gains: unions (in enum layouts only), `_Atomic` integer types with
 `memory_order_seq_cst` (in `Atomic` and `Shared` reference counts only), `unsigned
@@ -2856,7 +2862,8 @@ loan rules). Layout, all trusted (ch. 00 §4):
   allowlists gain the socket, polling, `mmap`/`mprotect`, futex or `os_unfair_lock`, and
   `pthread` symbols the runtime uses, and the file, path and signal calls of D-206, D-214
   and D-215 (`openat`, `fstatat`, `getegid`, `strchr`, `strrchr`, `pipe`, `pthread_once`,
-  `pthread_sigmask`, `sigaction`). Nothing else is allowed.
+  `pthread_sigmask`, `sigaction`). Nothing else is allowed. The `/3` recipes add a static
+  OpenSSL (*Unix static provider* below).
 - **Windows services.** `cc-windows-arm64/2` and `cc-windows-x86_64/2` bind the
   corresponding console recipe, the services compile and link flags, the embedded
   headers, and the sources and import declarations of `windows-host-runtime/1`.
@@ -2875,6 +2882,41 @@ loan rules). Layout, all trusted (ch. 00 §4):
   [provider recipe](../docs/windows-services.md#static-tls-and-cryptography)
   permits additional named imports and the static CRT load configuration
   only for this profile. The assurance stage remains S0.
+- **Unix static provider.** `cc-macos-arm64/3`, `cc-linux-x86_64-musl/3` and
+  `cc-linux-arm64-musl/3` are the `/2` recipes with a static OpenSSL. The compiled
+  program selects them: one that links no TLS or cryptographic operation keeps `/2`, its
+  recipe digest and its bytes. The runtime's own C units are compiled against the
+  provider's headers. BLS signing is not in the provider and stays refused (`K0102`).
+  - *The directory.* `MAKOTO_UNIX_CRYPTO` names it. It holds exactly
+    `include/openssl/*.h`, `lib/libcrypto.a`, `lib/libssl.a` and `provider.lock`, without
+    links or other files. The lock is canonical JSON: the target, the version and SHA-256
+    of the pinned OpenSSL source, the configure options, and the digest of each file. The
+    compiler regenerates it from its own pins and the directory and requires equal bytes.
+  - *What a release accepts.* Only a provider whose lock digest the compiler names for
+    the target in its embedded list `unix-providers-qualified.txt`. An environment, a
+    manifest or a policy cannot add one. The list is empty until a provider has been built
+    from the pinned source, and then no release with TLS is possible.
+  - *What this proves.* The linked bytes equal the bytes recorded in the list. It does
+    **not** prove that those bytes came from the pinned source: anyone can write a correct
+    lock over any archive. That rests on who made the entry and on anyone who repeats the
+    build and gets the same lock. The provider is part of the trusted base, as the
+    compiler, the linker and the runtime are.
+  - *What is bound.* The lock and archive digests enter the recipe digest. The approval
+    digest binds the headers and archives, and the Ofuda lists `unix-static-crypto/1` with
+    the digest of the lock. Verification measures the verifier's own provider and never
+    one the certificate names.
+  - *What is linked.* The exact set of archives, staged as verified copies. On macOS the
+    additional imports are the closed list `macos-provider-imports.txt`, whose digest is
+    in the recipe. On Linux the program is static and its link inputs are the closed set.
+  - *Refusals.* No provider, or one for another target: `C0721`. A lock, file or archive
+    that differs, or a provider the compiler does not name: `C0712`. An import outside the
+    lists: `C0713`. A plan approved with another provider: `K0007`. Another component in
+    the certificate: `O0701`.
+  - *Checked builds.* macOS keeps the installed OpenSSL. Linux has no fixed location for
+    one, so it uses the provider, which need not be on the list.
+
+  The [provider guide](../docs/unix-services.md) has the build. The assurance stage
+  remains S0.
 - **Performance rules.** No garbage collector and no reference counting except
   `Shared`. Monomorphised containers. Proved checks erased in release. `restrict` from
   loans. Bulk byte operations and recognised kernels (§7.3) apply to `Vec` and slice

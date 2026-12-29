@@ -86,6 +86,39 @@ and entry functions that borrow. They use at most `propext`, `Classical.choice` 
 * `Lengths` in [DataCallSafe](DataCallSafe.lean): a slice that is lent exclusively
   from outside keeps its number of elements.
 
+[The call-context rule](DataCallContexts.lean) derives `Sound` along
+every running path. Each `Point.Valid` checks the caller and target,
+regenerates every loan row, proves the rows under the symbolic facts
+and checks any [published heap clauses](DataCallClauses.lean) on the
+values actually lent. The invariant `Tracks` must hold on entry,
+identify each call by site and arguments, and survive each running step.
+It must also supply initialized indices. The symbolic store alone
+permits a hole to agree with an arbitrary term.
+
+[The two-loan program](DataCallGenericRun.lean) passes two different
+elements of one mutable byte slice to `MemSwap`. The general proof
+assumes only that the length fits in 64 bits and the two positions
+are distinct and in range. It identifies the bytes at both positions
+and preserves every other byte. With depth at least one, four steps
+and four units of driver fuel suffice. Every smaller allowance gives
+`limit`. This is constructed Core. The published intrinsic list omits
+`MemSwap`.
+
+[The single-loan program](DataCallGenericSlice.lean) instead lends
+one whole slice to `SliceSwap`. It proves both published bounds on
+the actual arguments. Equal indices are valid here. Both programs
+use the byte decoder and establish their own call invariants.
+[The Windows audit](real_goals.md#windows-call-obligations-and-function-graphs)
+checks these results along with malformed calls and heap clauses.
+
+[The guarded vector caller](DataCallCapacityRun.lean) reads the
+capacity, checks the current length and pushes one byte only when it
+fits. The caller establishes its own invariant and uses the published
+records for both calls. The full branch takes five ticks, including
+at capacity zero. The successful push takes six and retains the
+original identity and capacity. [The limits proof](DataCallCapacityLimits.lean)
+covers zero depth and every shortage of steps or fuel.
+
 [DataVecInstance](DataVecInstance.lean) and [DataEntryInstance](DataEntryInstance.lean)
 have programs for every premise. The kernel evaluates their runs.
 
@@ -146,9 +179,13 @@ validator, the interpreter or Ukehi.
 * The Rust validator, interpreter, Ukehi and compiler
 * Termination
 
-A vector of linear values can be emptied by `VecTruncate` in Core that the validator
-accepts. The front end refuses such a vector (`E0666`), and Ukehi refuses the
-operation. The checker here refuses the program.
+The Rust validator rejects a `VecTruncate` record with a linear element
+type (`E0925`). This agrees with the Lean call checker and the front end's
+restriction on vector elements (`E0666`). The validator also rejects
+`BoxTryNew` and `SharedTryNew` with a linear payload because allocation
+refusal drops the input. [The regression](../../../../crates/makoto-validate/src/validate/profile_02.rs)
+covers nested types, task handles, Copy values and affine values.
+Ukehi still lacks a published `VecTruncate` contract.
 
 ## Reproduction
 

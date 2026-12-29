@@ -609,8 +609,20 @@ impl<'p> Gen<'p> {
                 out.push(b::while_(head, Operand::Copy(more), vec![], vec![remaining], body));
                 self.text(out, "]");
             }
-            // Only a statically present but dynamically absent Shared is
-            // admitted by check_observations. Never dereference it by guess.
+            // The interpreter renders a shared mutex as an opaque <mutex>.
+            // Reach this branch through the actual native tags and fields.
+            // Retain and release the returned handle via the normal checked
+            // heap operation. No lock, payload read, fabricated input or
+            // additional reference survives the observation.
+            Ty::Shared(inner) if self.observed.is_some() && matches!(inner.as_ref(), Ty::Mutex(_)) => {
+                let held = self.local(base.clone(), false);
+                let retain = self.heap(HeapOp::SharedClone, inner)?;
+                out.push(b::call(Some(held), retain, vec![Arg::Shared(place)]));
+                out.push(b::drop_(Place::local(held)));
+                self.text(out, "<mutex>");
+            }
+            // Other present Shared values remain unsupported. If the
+            // interpreter saw None, a native Some still has to disagree.
             Ty::Shared(_) if self.observed.is_some() => self.text(out, "<unexpected-shared>"),
             Ty::Struct(id) => {
                 let TypeDef::Struct(s) = self.p.ty(*id) else { return Err("not a struct".into()) };

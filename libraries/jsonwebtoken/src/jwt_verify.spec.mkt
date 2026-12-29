@@ -26,14 +26,14 @@ pub struct HeaderOnly {
     pub header_len: usize,
 }
 
-/// A token that passed `decode`. The header fields are as in `HeaderOnly`
+/// A token that passed `decode` or `decode_prepared`. The header fields are as in `HeaderOnly`
 /// (spans index the header buffer); the payload buffer holds `payload_len`
 /// bytes of claims JSON; `allowed_index` is where the header algorithm sits
 /// in the allow-list. The claim fields are the `TryParse` states (and values
 /// of `exp`, `nbf`) of `jwt_claims::ClaimsView` for those claims.
 ///
 /// The private field `sealed` means no other module can build a `Decoded`
-/// (E0333): only `decode` returns one, through `decoded_result`, which needs
+/// (E0333). Both `decode` and `decode_prepared` use `decoded_result`, which needs
 /// a `jwt_sig::Verified` and a `jwt_claims::Passed` (NOTES.md "Decode's Ok
 /// by construction"). The public fields can be read, and a caller can change
 /// its own copy.
@@ -319,6 +319,76 @@ example decode(
     4,
     [0u8; 32],
     [],
+    [12u8],
+    Validation {
+        require_exp: true, require_nbf: false, require_sub: false, require_iss: false, require_aud: false,
+        leeway: 60, reject_tokens_expiring_in_less_than: 0, validate_exp: true, validate_nbf: false,
+        validate_aud: true, has_iss: false, has_aud: false, has_sub: false,
+    },
+    [],
+    [],
+    [],
+    0,
+) != Ok(Decoded {
+    alg: 12, typ_start: 0, typ_end: 0, kid_start: 0, kid_end: 0, header_len: 0, payload_len: 0,
+    allowed_index: 0, exp_state: 0, exp: 0, nbf_state: 0, nbf: 0, sub_state: 0, iss_state: 0, aud_state: 0,
+    sealed: true,
+});
+
+/// Same decode policy and witnesses, restricted to strict EdDSA.
+pub fn decode_prepared(
+    p: &ed25519_dalek::Prepared,
+    token: &[u8],
+    header_buf: &mut [u8],
+    payload_buf: &mut [u8],
+    family: u8,
+    key: &[u8],
+    allowed: &[u8],
+    v: Validation,
+    iss: &[u8],
+    aud: &[u8],
+    sub: &[u8],
+    now: u64,
+) -> Result<Decoded, u8>
+    ensures is_ok(result) ==> unwrap_spec(result).allowed_index < allowed.len()
+        && allowed[unwrap_spec(result).allowed_index] == unwrap_spec(result).alg
+    ensures is_ok(result) ==> jwt_alg::in_family(unwrap_spec(result).alg as int, family as int)
+    ensures is_ok(result) ==> forall |k in 0..allowed.len()| jwt_alg::in_family(allowed[k] as int, family as int)
+    ensures is_ok(result) ==> unwrap_spec(result).alg == jwt_alg::EDDSA
+    ensures is_ok(result) ==> unwrap_spec(result).header_len <= header_buf.len()
+        && unwrap_spec(result).payload_len <= payload_buf.len()
+    ensures is_ok(result) ==> spans_ok(unwrap_spec(result))
+    ensures is_ok(result) ==> states_ok(unwrap_spec(result), v)
+    ensures is_ok(result) ==> times_ok(unwrap_spec(result), v, now)
+    ensures is_ok(result) ==> allowed.len() > 0
+    ensures header_buf.len() == old(header_buf).len() && payload_buf.len() == old(payload_buf).len();
+
+example decode_prepared(
+    ed25519_dalek::disabled([0u8; 32]),
+    b"e30.e30",
+    [0u8; 4] => [0u8; 4],
+    [0u8; 4] => [0u8; 4],
+    4,
+    [0u8; 32],
+    [],
+    Validation {
+        require_exp: true, require_nbf: false, require_sub: false, require_iss: false, require_aud: false,
+        leeway: 60, reject_tokens_expiring_in_less_than: 0, validate_exp: true, validate_nbf: false,
+        validate_aud: true, has_iss: false, has_aud: false, has_sub: false,
+    },
+    [],
+    [],
+    [],
+    0,
+) == Err(jwt_alg::INVALID_TOKEN);
+
+example decode_prepared(
+    ed25519_dalek::disabled([0u8; 32]),
+    b"e30.e30",
+    [0u8; 4] => [0u8; 4],
+    [0u8; 4] => [0u8; 4],
+    4,
+    [0u8; 32],
     [12u8],
     Validation {
         require_exp: true, require_nbf: false, require_sub: false, require_iss: false, require_aud: false,

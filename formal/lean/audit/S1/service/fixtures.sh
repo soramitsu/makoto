@@ -10,6 +10,22 @@ prepare_core_stack() {
     if [ "$soft" != unlimited ] && [ "$soft" -lt "$wanted" ]; then ulimit -S -s "$wanted"; fi
 }
 
+cross_loan() {
+    # The first postcondition must refer to the original length of its own slice.
+    mkdir -p "$work/crossed/src"
+    cp "$folder/Kamotsu.toml" "$work/crossed/Kamotsu.toml"
+    "$driver" edit Crossed "$tmp/source" > "$work/crossed/src/main.mkt"
+    if (cd "$work" && "$compiler" emit-core "$work/crossed") > "$tmp/out" 2> "$tmp/err"; then
+        die "compiler accepted the crossed loan postcondition"
+    fi
+    if [ -s "$tmp/out" ] || ! grep -Fq K0201 "$tmp/err" || ! grep -Fq K0208 "$tmp/err" ||
+            ! grep -Fq 'main::send#s5.postcondition.1' "$tmp/err"; then
+        cat "$tmp/err" >&2
+        die "unexpected cross-loan diagnostic"
+    fi
+    echo "Cross-loan source edit refused at first send postcondition"
+}
+
 sample() {
     folder=$work/$1
     case $1 in
@@ -20,16 +36,32 @@ sample() {
         callchain) source_file=HostHeapChain.mkt;;
         vchain) source_file=HostHeapVecPackage.mkt;;
         contractbox) source_file=HostHeapPost.mkt;;
+        deepchain) source_file=HostHeapAcross.mkt;;
+        loanbox) source_file=HostHeapAcrossLoan.mkt;;
+        sharecall) source_file=HostHeapShared.mkt;;
+        aliascall) source_file=HostHeapAlias.mkt;;
+        handoff) source_file=HostHeapHandoff.mkt;;
+        delegated) source_file=HostHeapDelegated.mkt;;
         sharedheap) source_file=SharedHeap.mkt;;
         *) die "unknown service sample $1";;
     esac
     mkdir -p "$folder/src"
     cp "$source_file" "$tmp/source"
     cp "$tmp/source" "$folder/src/main.mkt"
-    "$driver" manifest "$1" > "$folder/Kamotsu.toml"
+    if [ "$1" = delegated ]; then
+        cp HostHeapDelegated.spec.mkt "$tmp/spec"
+        cp "$tmp/spec" "$folder/src/main.spec.mkt"
+    fi
+    "$driver" manifest "$1" > "$tmp/manifest"
+    cp "$tmp/manifest" "$folder/Kamotsu.toml"
     (cd "$work" && "$compiler" emit-core "$folder") > "$tmp/raw"
     cmp -s "$tmp/source" "$folder/src/main.mkt" || die "sample changed during compilation"
+    cmp -s "$tmp/manifest" "$folder/Kamotsu.toml" || die "manifest changed during compilation"
+    if [ "$1" = delegated ]; then
+        cmp -s "$tmp/spec" "$folder/src/main.spec.mkt" || die "specification changed during compilation"
+    fi
     "$driver" core "$tmp/raw" > "$work/$1.json"
+    if [ "$1" = loanbox ]; then cross_loan; fi
 }
 
 workers() {

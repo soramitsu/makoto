@@ -96,11 +96,7 @@ int main(void) {{
     fs::write(dir.join("cases"), bytes).unwrap();
     fs::write(dir.join("division.c"), source).unwrap();
     #[cfg(windows)]
-    let (mut cc, exe) = {
-        let mut clang = Command::new(r"C:\Program Files\LLVM\bin\clang.exe");
-        clang.args(["-fuse-ld=lld", "-D_CRT_SECURE_NO_WARNINGS"]);
-        (clang, "division.exe")
-    };
+    let (mut cc, exe) = (crate::windows_clang::command(), "division.exe");
     #[cfg(not(windows))]
     let (mut cc, exe) = (Command::new("/usr/bin/cc"), "division");
     let status = cc

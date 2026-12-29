@@ -23,10 +23,13 @@ for qualification.
 The [driver](../../lean/audit/S1/host_call_audit.sh) runs the compilers and
 observers. Its Makoto helpers check arguments, match the dependency
 lists, pair probes and samples, build Echo proof jobs and prepare the
-ordered subset report. The [subset](subset.sh) records each selected
-body and separates scalar certificates from conditional results. The
-[Echo audits](echo.sh) regenerate the original claims and row sources
-before accepting cached parent modules. The [heap](heap.sh) and
+ordered subset report. The [subset driver](subset.sh) checks body
+selections, call obligations and entry safety against the same Windows
+inputs. It separates scalar certificates from conditional results.
+The [Echo audits](echo.sh) regenerate the original claims and row sources
+before accepting cached parent modules. The [scheduler checks](scheduler.sh)
+bind task ownership, worker dispatch and clock probes to those inputs.
+The [heap](heap.sh) and
 [contracts](contracts.sh) jobs use the same proof scheduler. Optional
 service caches can supply only the dependency closures selected by the
 contract plan.

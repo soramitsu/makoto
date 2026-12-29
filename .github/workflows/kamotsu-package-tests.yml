@@ -505,6 +505,7 @@ on:
       - 'scripts/windows-reviews/**'
       - 'scripts/check-windows-services.py'
       - 'scripts/windows-crypto/**'
+      - 'scripts/unix-crypto/**'
       - 'examples/**'
       - 'libraries/actix_web/**'
       - 'libraries/http1/**'
@@ -1013,6 +1014,10 @@ jobs:
         with:
           python-version: '3.13'
       - *proof_tools
+      - name: Test S1 replay inputs and rejection controls
+        run: |
+          sh formal/native/s1_calls/test.sh
+          sh formal/native/s1_host/test.sh
       - name: Replay signed endpoint, joined length and disjoint read proofs
         run: cargo test --release --locked --offline -p kamotsu --lib -- joined_lengths_after_repeated_slice_and_box_calls joined_slice_reads_ signed_ranges_ signed_rectangles_
       - *pinned_lean
@@ -1151,6 +1156,7 @@ jobs:
           cargo test --release --locked -p kamotsu \
             --test services_std --test services_core --test services_soundness \
             --test services_reserve --test services_env --test services_tcp \
+            --test services_plan_recipe \
             -- --include-ignored --skip s2_20_moved_on_one_branch \
             --skip s2_40_drops_on_question_and_break --test-threads=2
       - name: Verify test-signed services fixtures and reproduce their Linux releases
@@ -1166,14 +1172,17 @@ jobs:
       - name: Check the Tokio interpreter with 10,000 tasks for each of 16 scheduler seeds
         if: matrix.suite == 'frameworks'
         run: /usr/bin/python3 -B scripts/check-services-frameworks.py --tokio-seeds --jobs 2
-      # Tokio and Actix Web include TLS calls. The Linux /2 recipe currently
-      # supports only embedded runtime components, without installed libraries.
+      # Tokio and Actix Web include TLS calls. On Linux these need the static
+      # OpenSSL provider (docs/unix-services.md), which this job does not build.
       - name: Run the native JSON application against the full comparison corpus
         if: matrix.suite == 'frameworks'
         run: /usr/bin/python3 -B scripts/check-services-frameworks.py --conformance --package serde_json
       - name: Check Tokio synchronization and Actix Web HTTP with glibc and system OpenSSL
         if: matrix.suite == 'frameworks'
         run: /usr/bin/python3 -B scripts/check-services-glibc.py
+      - name: Check the static OpenSSL provider builder without building one
+        if: matrix.suite == 'frameworks'
+        run: /usr/bin/python3 -B scripts/unix-crypto/test_build.py
 
   linux-native-release:
     if: github.event_name != 'workflow_dispatch'
@@ -1347,6 +1356,8 @@ jobs:
         run: python -B -m unittest discover -s formal/native/windows -p '*_tests.py'
       - name: Run workspace unit tests on native Windows
         run: cargo unit --release
+      - name: Compare generated C with the interpreter and reference CRCs on Windows
+        run: cargo test --release --locked -p makoto-cgen --test behavior --test crc16_kernel --test crc64_kernel
       - run: cargo test --release --locked -p makoto-cgen --lib both_windows_images_are_reproducible_and_restrict_imports -- --ignored
       - run: cargo test --release --locked -p makoto-cgen --lib windows_emitted_harness_dispatches_only_valid_selectors -- --ignored
       - name: Check the freestanding Windows services ABI and link closure
