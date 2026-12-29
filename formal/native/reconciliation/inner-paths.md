@@ -272,7 +272,7 @@ check_inner() {
   local runner=("$d/inner_$name.py")
   case "$name" in
     replies) runner=("$d/operand_proofs.py" --run-availability) ;;
-    join|plain|guarded|builtin|expand|masks|requests|observe|primitive|paths|lengths|returns|flow|chain|selected|invocation) runner=("$d/operand_proofs.py" "--run-$name") ;;
+    join|plain|guarded|builtin|expand|masks|requests|observe|primitive|enable|paths|lengths|returns|flow|chain|selected|invocation) runner=("$d/operand_proofs.py" "--run-$name") ;;
   esac
   python3.12 -OBS "${runner[@]}" "$@" --out "$work/$name" --lean-bin "$leanbin"
 }

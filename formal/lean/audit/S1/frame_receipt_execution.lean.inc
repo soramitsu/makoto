@@ -1,4 +1,4 @@
-import FrameReceiptUnique
+import FrameReceiptCoverage
 import FrameRawRelease
 
 /-! Replay the external callback arguments directly through the pinned
@@ -63,10 +63,21 @@ theorem correct (ok : replay route prelude x os = some rs) :
     ∀ p, CoreBytes.Projected (Verify.packBytes x.core) Schema.decode p → route.correct p :=
   Execution.correct (original ok).2
 
+theorem realization : Execution.run route prelude x = some rs ↔
+    ∃ os, replay route prelude x os = some rs ∧
+      ∀ other, compare route prelude x other = some () → other = os := by
+  constructor
+  · intro ran
+    obtain ⟨os,ok,_⟩ := hostRelease.mp (Execution.derived ran).1
+    exact ⟨os,(equivalent ok).trans ran,fun _ checked => exactInput checked ok⟩
+  · rintro ⟨_,accepted,_⟩
+    exact (original accepted).2
+
 run_cmd do
   checkNativeProofAxioms ``equivalent
   checkNativeProofAxioms ``deterministic
   checkNativeProofAxioms ``reports
   checkNativeProofAxioms ``correct
+  checkNativeProofAxioms ``realization
 
 end Makoto.S1.ScalarHost.Intake

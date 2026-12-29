@@ -63,6 +63,42 @@ class HelperReader(ControlReader):
         return Reader.arm(self)
 
 
+class EnableReader(HelperReader):
+    def s_stmt(self):
+        if self.peek()=="return":
+            self.expect("return (")
+            if self.eat(")"):
+                return ("return",("lit","0"))
+            v = self.expr()
+            self.take(")")
+            return ("return",v)
+        if self.eat("throw"):
+            self.expect("( Error_Undefined ( ) )")
+            return ("undefined",)
+        if self.peek()=="except" and self.peek(1)==".":
+            self.expect("except . syndrome [")
+            hi = self.expr()
+            self.take("..")
+            lo = self.expr()
+            self.expect("] =")
+            return ("patch",hi,lo,self.expr())
+        return super().s_stmt()
+
+
+def enable_source(k,text):
+    if k=="HaveEL":
+        check(text=="function HaveEL(el) = true","HaveEL")
+        return ("el",),(("return",("var","true")),)
+    if k=="ELIsInHost":
+        text = re.sub(r"\? if \? == EL([0-3]) =>",r"EL\1 =>",text)
+        text = text.replace("return(undefined : bool)","return(undefined)")
+    p = EnableReader(text,False)
+    name,args = p.s_head()
+    body = p.block()
+    check(name==k and p.peek()=="<end>","wrong source " + k)
+    return args,body
+
+
 @dataclass
 class Body:
     params: tuple

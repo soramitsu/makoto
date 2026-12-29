@@ -7,7 +7,8 @@ Unit fixtures. The host compiles the source and records its identity
 alongside the image identity. The claim retains the frame, callee and
 ABI assumptions in the report.
 
-For the six closed SHA and schema fixtures, the independent
+For the six closed SHA and schema fixtures, the [entry observer](../guard_entries/README.md)
+runs the independent
 [register interpreter](../../sha_wrappers/src/machine.mkt) observes the base,
 index and actual writes of each reached store and records the writable
 arguments at calls. The [Makoto generator](src/closed.mkt) checks those
@@ -42,8 +43,8 @@ To regenerate from a matching historical image and Core pair, run
 
 ```sh
 python3 -B formal/native/release/guard_package.py --mode units "$image" "$core" "$work/units"
-python3 -B formal/native/release/guard_package.py --mode sha-fixtures "$image" "$core" "$work/sha-fixtures"
-python3 -B formal/native/release/guard_package.py --mode frame "$image" "$core" "$work/frame"
+sh formal/native/release/failure_flow.sh --mode sha-fixtures "$image" "$core" "$work/sha-fixtures"
+sh formal/native/release/failure_flow.sh --mode frame "$image" "$core" "$work/frame"
 ```
 
 Use empty output directories for fresh runs. The commands cover the

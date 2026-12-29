@@ -117,9 +117,8 @@ CPY direction split gives ten execution arms in `steps.json`.
   fault before any request. It keeps the exact completed prefix,
   including a successful byte load before a failed store, or a
   successful granule write before a failed tag request.
-* [The stage composition](IntegratedProtocol.lean) uses both generated
-  [setup](integrated_memory_extract.py) and
-  [continuation](integrated_memory_resume.py) expressions.
+* [The stage composition](IntegratedProtocol.lean) uses the generated
+  [setup and continuation expressions](mops_setup/README.md).
   `delivery` separates invalid SETG alignment, successful completion
   and interruption at the first failed Main request. `success` gives
   completion with the exact block budget and no injected failure.

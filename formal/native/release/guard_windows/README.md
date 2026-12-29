@@ -1,6 +1,6 @@
 # SHA and Text stack guards
 
-The [guard host](../guard_package.py) observes the linked instructions
+The [entry observer](../guard_entries/README.md) observes the linked instructions
 between the canary save and reload. The [linked interpreter](../../sha_wrappers/src/machine.mkt)
 checks finalizer and digest memory accesses,
 output bytes and the success result. Makoto checks the observed paths
@@ -37,8 +37,8 @@ directory and the toolchain pinned by `formal/lean`.
 
 ```sh
 sh formal/native/release/guard_windows/test.sh
-python3 -B formal/native/release/guard_package.py "$image" "$core" "$work/final" --mode final
-python3 -B formal/native/release/guard_package.py "$image" "$core" "$work/digest" --mode digest
+sh formal/native/release/failure_flow.sh --mode final "$image" "$core" "$work/final"
+sh formal/native/release/failure_flow.sh --mode digest "$image" "$core" "$work/digest"
 (cd formal/lean && lake build Makoto.Utf8 Makoto.NativeLoops)
 python3 -B formal/native/release/guard_package.py "$image" "$core" "$work/text" --mode text
 ```

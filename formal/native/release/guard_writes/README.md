@@ -1,6 +1,6 @@
 # Constructor and streaming stack guards
 
-The [guard host](../guard_package.py) collects every linked constructor
+The [entry observer](../guard_entries/README.md) collects every linked constructor
 and the independent Core and machine results for each initializer tag.
 Makoto compares the byte sequences, checks that their visited words cover
 every normal instruction, and decodes stores between the canary save and
@@ -30,7 +30,7 @@ and the Lean toolchain pinned by `formal/lean`.
 
 ```sh
 sh formal/native/release/guard_writes/test.sh
-python3 -B formal/native/release/guard_package.py "$image" "$core" "$work/initial" --mode initial
+sh formal/native/release/failure_flow.sh --mode initial "$image" "$core" "$work/initial"
 python3 -B formal/native/release/guard_package.py "$image" "$core" "$work/updates" --mode updates
 ```
 

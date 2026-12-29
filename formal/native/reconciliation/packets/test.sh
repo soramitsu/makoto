@@ -39,7 +39,7 @@ for stage in retry operands inner effects integrated concrete closure semantics;
     case "$stage" in
         retry) matches trace 06fc352704f0c7ee52137c20342d602a7b492a3cffae62880409307d8ebfa13a ;;
         operands) matches trace 45248c2f8dad23ff7805e129df6518af25ebbf98bf9f0bbc7aee707377e58b57 ;;
-        inner) matches trace 50d7eed5cf27a0e88a39a5213af92cc8e3265b037a579c8ca85db5a607d9faba ;;
+        inner) matches trace 799a5100c985ac98bb64ad841ee01edc4a641c8e067dad4441492c8b9c385d18 ;;
         effects) matches trace ab91c39dc96834331d7cd417e28c5dfd24555a747c809c2ebc247f4a93b35787 ;;
         integrated) matches trace 6577fd1e1ae5fef75f0d8da2623201689d0ac31c586b3f9bd8800244b3e8800d ;;
         concrete) matches trace 48c366f7f624fec173bd4076a7a7ce8c8903b2632d0410e2f920491205ad7a17 ;;

@@ -28,6 +28,7 @@ Locally added sources cannot replace inherited modules.
 | `--run-entry` | Match [helper replies and condition reads](../execution-sites.md) to their call coordinates |
 | `--run-paths` | [Match guarded events, throws and selector assertions](../decoder_paths/README.md) in instruction order |
 | `--run-primitive` | [Bind 36 early uses of IT state and low-bit scans](../primitive_sites/README.md) to earlier proof rows |
+| `--run-enable` | [Compare SVE access decisions](../enable_decisions/README.md) across 2,146 demand paths and 24 EL3 cases |
 | `--run-observe` | [Resolve register reads and MOPS checks](../observations/README.md) before matching inner helper requests |
 | `--run-requests` | [Pair early helper requests](../request_sites/README.md) and render their Lean source |
 | `--run-lengths` | [Check decoder selector trees](../length_selectors/README.md) and join each arm to its ordered execution site |

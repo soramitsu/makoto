@@ -142,6 +142,59 @@ may correspond to one source state. It suffices to relate initial
 arguments, each such transition and the accepting return. The proof
 supplies the intermediate ownership tags and the slot histories.
 
+The [address model](FrameHeap.lean) distinguishes shared allocations
+from immutable borrowed inputs. It tracks holders in suspended frames
+and saved snapshots as well as local aliases. A [write](FrameHeapOps.lean)
+can reuse a unique allocation in place. It must detach when another
+slot or snapshot holds that address. Borrowed values become owned on
+write. All protected slots retain their previous values and tags.
+
+The [owner count proof](FrameHeapCounts.lean) counts each shared slot
+in the active frame and suspended callers, plus saved references.
+A writer can reuse its allocation exactly when it holds the only
+reference in this model. With several owners it must move to a fresh
+address, retain the other owners and leave one owner at the new
+address. Moving a mutable argument out of its slot preserves the count.
+Promoting an owned array for a loan creates two owners.
+
+The [assignment proof](FrameHeapAssignment.lean) covers whole copies
+and single-index writes for arithmetic kernel values. It reads the
+index before mutating the root and gives the exact tagged driver step.
+[Conversely](FrameHeapRealization.lean), every successful tagged
+assignment can be realized with addresses. A fresh address exists for
+every finite set of holders.
+
+[Argument binding](FrameHeapBind.lean) protects each acquired slot
+while the next operand is evaluated. This includes a mutable argument
+that has already moved out of the caller. [Sparse return](FrameHeapReturn.lean)
+transfers the actual slot and stores the result last. Its projection
+agrees on failures, including missing or repeated parameter slots.
+
+The [address driver](FrameHeapDriver.lean) covers all seven
+[statement forms](FrameHeapExecution.lean) and all three loop phases.
+It uses the typed evaluator for primitive expressions. The
+[lifting proof](FrameHeapLift.lean) realizes each successful tagged
+statement from any heap representing the current slots. The
+[transition theorem](FrameHeapPaths.lean) gives both directions,
+including states with no successor. Any two legal address choices
+produce the same tagged result for that step. Finite accepting histories
+in this driver are equivalent to `Cursor.agrees` on host-generated
+inputs.
+
+The [frame loop](FrameEventPass.lean) keeps the active frame and
+continuation at the end of each vector. [Dispatch](FrameEventDispatch.lean)
+produces a signal before the driver handles it. The caller continues
+at the next statement, and the driver checks depth before pushing a
+callee. [Return](FrameEventStack.lean) pops the callee before locating
+the caller and restoring its mutable roots.
+
+[Finite paths](FrameEventHistory.lean) correspond in both directions
+to tagged executions with the same iteration count, result, statement
+count and final slots. Acceptance on generated inputs is equivalent to
+`Cursor.agrees`. This covers the arithmetic fragment with contracts
+disabled. Connecting Rust control flow, primitive operations and
+reference behavior to these signals and transitions remains open.
+
 ### Source values and the pinned kernel
 
 The [source-value driver](FrameRawDriver.lean) evaluates expressions
@@ -176,6 +229,46 @@ a host-generated argument list establish the initial typing condition.
 For either Boolean result, `observedReport` then constructs the typed
 interpreter report at the default limits. Its verdict and statement
 count agree with the raw run.
+
+The [event path proof](FrameRawEventStep.lean) replaces the typed
+primitive evaluator with source operations. Static checking supplies
+the operand types at each reached instruction. Copies still use the
+whole slot, preserving a shared address or borrowed reference.
+[At every fuel bound](FrameRawEventHistory.lean), the ordinary
+source-value driver returns a Boolean exactly when a path of at most
+that length returns the same Boolean at the same statement count.
+
+The [word proof](FrameRawEventWords.lean) admits arbitrary arrays of
+64-bit words and a 64-bit column count. It covers malformed matrix
+shapes as well as all host-generated requests. An accepting event
+path for each accepting call on these words establishes
+`RuntimeRefinement.Refines`. For the [pinned program](frame_raw_events.lean.inc)
+the signature and static checks are discharged. The proof reconstructs
+an event path and typed report for every recorded result, including
+rejections, and proves `Refines` for the finite call relation.
+
+### Executable frame vectors
+
+The [vector driver](FrameVectorRun.lean) runs the active frame and
+continuation at the ends of their respective lists. It computes
+[snapshots and writes](FrameVectorSlots.lean) with shared addresses,
+updating a sole holder in place and detaching when aliases remain.
+[Argument acquisition](FrameVectorArgs.lean) appends each argument
+and writeback in order. [Statement execution](FrameVectorIssue.lean)
+produces a signal for the [outer loop](FrameVectorPass.lean).
+
+Each successful pass is an event. Conversely, any possible event
+allows the [argument loop](FrameVectorAcquire.lean) and
+[frame loop](FrameVectorEnabled.lean) to proceed using any allocator
+that avoids live addresses. The [equivalence proof](FrameVectorExact.lean)
+covers every iteration allowance and both the presence and absence of
+a Boolean result. On entry with word inputs, the initial heap and the
+choice of fresh addresses cannot change the verdict or statement count.
+
+The [pinned criterion](frame_raw_events.lean.inc) reduces `Raw.covered`
+to a successful computation on each accepting generated request.
+Connecting those computations to all real Rust executions still
+requires a proof of the Rust operations and control flow.
 
 ### Recorded matrix calls
 
@@ -263,23 +356,47 @@ as the source readers. A [small harness](frame_slots.rs.in) supplies
 value and frame carriers. It compares storage tags and contents for 94
 examples, including empty arrays, the maximum word, past-end writes
 and non-executable slots. Replacing a shared loan's snapshot with a
-plain clone changed 30 rows. The comparison checks the extracted
-methods on these examples only.
+plain clone changed 30 rows.
+
+The [ownership controls](FrameHeapControls.lean) exercise 192 arrangements
+of locals, suspended callers and saved snapshots with strong references
+only. They compare owner counts, pointer equality and payloads before
+and after a write. The Rust methods matched every row. Copying each
+snapshot into a separately allocated `Arc` preserved all 94 tag and
+payload cases but changed 189 ownership rows. These checks cover the
+extracted methods on these examples only.
+
+Pass `--events` for the [full interpreter control](frame_events.rs).
+The earlier nine-tick sample is a model example. Its uninitialized
+result on a path with no loop iterations prevents ordinary validation.
+The [validated example](FrameEventControls.lean) initializes a result
+before the loop, uses a fresh call temporary and writes the answer back
+before the next iteration. The helper clears its mutable parameter.
+
+The [comparison](frame_events.sh) builds `makoto-interp` offline in
+a fresh Cargo target. Set `FRAME_EVENT_DEPS` to a trusted matching
+`target/debug/deps` directory to reuse the three libraries instead.
+The eight Rust runs matched Lean on the Boolean, statement count and
+final mutable referent. A skipped loop took four statements. A direct
+return took nine and a conditional return took ten. Lower limits
+stopped eight executions at the step bound and four at the depth bound.
+The validator also rejected four variants that used the call temporary
+after a potentially empty loop.
 
 Run the [simulation replay](frame_simulation.sh) with the same tools as
-the frame audit. It reruns the five source readers and checks 27
-additional modules with 604 theorem declarations over 43 prerequisites.
+the frame audit. It reruns the five source readers and checks 44
+additional modules with 917 theorem declarations over 43 prerequisites.
 To reuse trusted objects from the preceding fresh frame audit, append
 `--checked "$work/replay/project/formal/lean/.lake/build/lib/lean"`.
 The driver compares each reused module's source with the fresh closure.
 
 ```sh
-bash formal/lean/audit/S1/frame_simulation.sh --work "$work/simulation" --jobs 2
+bash formal/lean/audit/S1/frame_simulation.sh --work "$work/simulation" --jobs 2 --events
 ```
 
 For the [source-value replay](frame_raw.sh), run the following command
 with the same Kamotsu and an offline Cargo cache. Omit `--checked` to
-rebuild the 69 prerequisite modules. Pass `--runner PATH` to reuse a
+rebuild the 84 prerequisite modules. Pass `--runner PATH` to reuse a
 frozen `native_kernel_audit` executable from this source revision.
 
 ```sh
@@ -287,12 +404,12 @@ bash formal/lean/audit/S1/frame_raw.sh --work "$work/raw" --jobs 2 \
   --checked "$work/simulation/lean"
 ```
 
-The audit checked 575 theorem declarations in fifteen modules, including
+The audit checked 750 theorem declarations in 27 modules, including
 the pinned instance. The [kernel controls](FrameRawCases.lean) test
 the two nested-call outcomes, short fuel, arithmetic faults, invalid
 array access and a cross-tag comparison. In a separate [executable
 comparison](frame_raw_trials.lean.inc), all twelve Rust verdicts and
-statement counts matched Lean. The cases include a wide product, a
+statement counts matched both Lean drivers. The cases include a wide product, a
 two-column cancellation, zero weights, a bad sign and a short row.
 This sample checks the implementation on those inputs only.
 
@@ -305,8 +422,8 @@ bash formal/lean/audit/S1/frame_raw.sh --work "$work/full" --jobs 2 --scalar \
   --checked "$work/simulation/lean" --checked "$work/host/lean"
 ```
 
-The scalar run checked 639 declarations across nineteen modules,
-reusing 243 prerequisites after comparing their sources. Omit both
+The scalar run checked 814 declarations across 31 modules,
+reusing 258 prerequisites after comparing their sources. Omit both
 `--checked` arguments to rebuild the entire import tree.
 
 ### Comparing a release with Rust
@@ -383,6 +500,21 @@ runs the recorded words through the pinned frame interpreter and
 derives the typed reports and package correctness. Trust in the Rust
 hook as an observation of production behavior remains separate.
 
+The [converse](FrameReceiptCoverage.lean) reconstructs all receipt
+groups for every accepted scalar host release. For a trace that passes
+the input comparison, host acceptance is equivalent to a successful
+return on each submitted call. This holds for any interpreter relation.
+The `realization` theorem constructs a unique matching trace for every
+successful independent package execution, with identical reports.
+
+The [callback proof](frame_receipt_events.lean.inc) characterizes the
+ordered reports directly by source operations. After comparison, each
+recorded call is a generated request. A finite accepting path from
+any one initial heap determines the statement count uniquely. Replay
+recovers that count from every initial heap within the standard budget.
+For a separate host release with this trace, it suffices to establish
+such a path just for the calls on the trace.
+
 After the loop build above, use the checked scalar frame objects and
 the package from that run. The script uses jq for the obligation index.
 The [Lean reader](frame_receipt_reader.lean.inc) reads all numbers from
@@ -400,8 +532,8 @@ Pass `--observer PATH` and `--runner PATH` to reuse a matching Kamotsu
 library test binary and `native_kernel_audit` from the same frozen
 source revision. The toolchain identity must match the release.
 
-The replay checked 58 theorem declarations across four modules over
-256 source-matched prerequisites. Both routes matched all six actual
+The replay checked 87 theorem declarations across six modules over
+273 source-matched prerequisites. Both routes matched all six actual
 Rust receipt traces and eleven calls. The independent adapter matched
 their verdicts and all 15,705 statements. Ten altered traces failed,
 including changed weights, identifiers and arguments, extra or missing

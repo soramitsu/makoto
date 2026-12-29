@@ -13,8 +13,6 @@ import effect_mops
 import integrated_build as build
 import integrated_memory_binding as binding
 import thumb_reset
-import integrated_memory_extract as extract
-import integrated_memory_resume as resume
 import integrated_policy as policy
 import operand_proofs as proof
 from execution_dimensions import check
@@ -189,10 +187,11 @@ def main():
                   positions=5*len(selectors))
     print("Memory",counts,"distinct setup outcomes",len(samples),flush=True)
     files = {n:(proof.HERE/(n+".lean")).read_text() for n in ("IntegratedMemory","IntegratedMemorySetup")}
-    files["IntegratedMemoryExtracted"] = extract.lean(tables["effects"])
+    generated = binding.equations(tables)
+    files["IntegratedMemoryExtracted"] = generated["IntegratedMemoryExtracted"]
     files["IntegratedMemoryObserved"] = observations(samples)
     files["IntegratedMemoryResume"] = (proof.HERE/"IntegratedMemoryResume.lean").read_text()
-    files["IntegratedMemoryGate"] = resume.lean(tables["resume"])
+    files["IntegratedMemoryGate"] = generated["IntegratedMemoryGate"]
     imports = "import IntegratedMemoryObserved\nimport IntegratedMemoryGate\nopen NiuePay.IntegratedMemory"
     proof.seal(a,REPORT,files,tables,report,imports,FALSE,blobs)
 

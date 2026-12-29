@@ -20,9 +20,11 @@ fn flat_cuts(cell: u64) -> [u64; 2] {
     match cell % 8 {
         0 => [10, if cell / 8 % 4 == 3 { 29 } else { 30 }],
         7 => [if (cell / 8).is_multiple_of(4) { 3 } else { 2 }, 22],
-        // Halfway between 3/4 and 13/16, and its reflection.
-        1 => [10, 25],
-        6 => [7, 22],
+        // Normally take the midpoint of 3/4 and 13/16. In the
+        // last block of eight, probe closer to 2/3 instead. The
+        // first block reflects that choice just above 1/3.
+        1 => [10, if cell / 8 % 8 == 7 { 21 } else { 25 }],
+        6 => [if (cell / 8).is_multiple_of(8) { 11 } else { 7 }, 22],
         _ => [10, 22],
     }
 }
@@ -451,11 +453,13 @@ fn sweep(
                 let parts = if level == LAST_RETRY {
                     &flat_cuts(i)[..]
                 } else if short && level == SHORT_DEPTH {
-                    // Shift a quarter cut by 1/32 towards the center
-                    // of the second cell, and reflect in the seventh.
-                    match i % 16 {
-                        2 => &[18][..],
-                        13 => &[14][..],
+                    // Move a quarter cut 1/32 towards the center in
+                    // cells 1, 7 and 9 of sixteen, counting from zero.
+                    // The opposite cells reflect these cuts. Each
+                    // cell here consists of two half-steps.
+                    match i % 32 {
+                        2 | 14 | 18 => &[18][..],
+                        13 | 17 | 29 => &[14][..],
                         _ => &[16][..],
                     }
                 } else {
@@ -598,8 +602,16 @@ fn refine_inner(
             // Reflect the staggered cuts near fifths, quarters
             // and the edge at opposite ends of each block.
             let lane = (i % 8).min(7 - i % 8);
+            // In the four central cells, stagger the cuts near
+            // sixths and thirds. Save the midpoint for the two
+            // end cells, which need a different central probe.
+            let middle = (6..=9).contains(&(i % 16));
             for &part in parts {
                 let (part, divisor) = match (lane, part, divisor) {
+                    (0, 6, 40) if middle => (11, 64),
+                    (0, 12, 40) if middle => (5, 18),
+                    (0, 19, 40) if !middle => (1, 2),
+                    (1, 6, 40) if middle => (1, 3),
                     (0, 4, 40) => (2, 3),
                     (0, 24, 40) => (7, 12),
                     (0, 36, 40) => (7, 8),
@@ -706,24 +718,23 @@ fn subdivide(
     let max = u64::MAX >> (64 - width);
     // Positions in 512ths of a cell, grouped into ordinary and
     // optional probes. Mirror these eight cells to form a block of
-    // sixteen. In the second and fifth cells, use one cut at
-    // 19/32 between 1/2 and 21/32 or 11/16. In the sixth cell
-    // use 7/8 between the cut at 420 and the edge probe at 496.
-    // The seventh cell ends at 7/8, leaving a gap of one eighth.
-    // Each block adds 102 ordinary and 44 optional probes to the
+    // sixteen. In cells 2 and 6 one landmark replaces two close
+    // neighbors. Add an edge probe in cell 0 and let the shifted
+    // quarter in cell 7 cover the gap before the midpoint.
+    // Each block adds 98 ordinary and 44 optional probes to the
     // coarse grid. Across eight blocks that leaves 160 gap splits.
     const ANCHORS: [(&[u64], &[u64]); 8] = [
-        (&[64, 352, 168, 430, 96, 48], &[456, 488]),
+        (&[64, 352, 168, 430, 96, 48], &[456, 488, 24]),
         (&[64, 448, 205, 24], &[336, 224, 304]),
         (
-            &[72, 192, 410, 336, 112, 476, 224, 352, 16, 46, 52],
+            &[72, 192, 410, 348, 112, 476, 224, 16, 46, 52],
             &[92, 240, 488],
         ),
-        (&[102, 416, 160, 307, 32, 480, 232], &[196, 24, 284]),
+        (&[102, 416, 160, 307, 32, 478, 232], &[196, 24, 284]),
         (&[410, 96, 352, 205, 480], &[32, 304, 228]),
         (&[448, 320, 102, 176, 400, 36, 288, 496], &[160, 420, 24]),
-        (&[448, 64, 307, 192, 24], &[176, 288, 224]),
-        (&[160, 344, 82, 416, 464], &[56, 24]),
+        (&[448, 64, 307, 180, 24], &[288, 224]),
+        (&[358, 82, 416, 464], &[56, 24]),
     ];
     let mut left = extra.min(512);
     for optional in [false, true] {
@@ -783,13 +794,20 @@ fn subdivide(
         let Some((span, lo, b)) = gaps.pop() else {
             break;
         };
-        // Bias the split toward the staggered 307/512 cut in
-        // the fourth cell. Mirror it in the fifth. Use the
-        // observed gap even when an endpoint lacks a bit.
-        let split = match lo / step % 8 {
-            3 => lo + span / 3,
-            4 => (lo + span) - span / 3,
-            _ => lo + span / 2,
+        // Stagger the split near the consolidated landmarks.
+        // Use the observed span, which can grow when a cached
+        // label has no bit. Reflect the offset across the block.
+        let lane = lo / step % 16;
+        let shift = match lane.min(15 - lane) {
+            2 if span > step * 5 / 32 => span / 2 - span / 16,
+            3 => span / 3,
+            4 => span / 4,
+            _ => span / 2,
+        };
+        let split = if lane < 8 {
+            lo + shift
+        } else {
+            lo + span - shift
         };
         // A cached split can lack a bit. Charge each neighbor
         // to the same allowance. Every queued gap spans > 64 values.
@@ -927,12 +945,12 @@ fn pair_offsets(depth: u32, step: u64) -> Vec<([u64; 8], u64)> {
             cycle([25, 22, 22, 25], 128),
         ]
     } else if depth == ROOT_DEPTH + 2 {
-        // Vary the first sixteenth by one sixty-fourth at the ends
-        // of a four-cell group.
+        // Step down from 5/64 through 1/16 to 3/64 in
+        // the second half of each group of four.
         [
             fixed(1, 4),
             fixed(3, 20),
-            cycle([5, 4, 4, 3], 64),
+            cycle([5, 4, 3, 3], 64),
             // In the cell with the 11/25 cut, probe just below
             // the midpoint. Keep a full step between the two cuts
             // on 16-bit inputs. The next pass reflects this one.
@@ -978,7 +996,9 @@ fn pair_offsets(depth: u32, step: u64) -> Vec<([u64; 8], u64)> {
         fixed(3, 7)
     };
     let inner = match depth - ROOT_DEPTH {
-        1 => alternating(47, 50, 128),
+        // In the central pair of cells move a cut toward the
+        // sixth. Its mirror lands at 27/32.
+        1 => ([47, 50, 47, 50, 20, 50, 47, 50], 128),
         2 => cycle([48, 43, 48, 48], 128),
         // Stagger 5/12 and 2/5 between the cuts at 3/8.
         3 => cycle([50, 45, 48, 45], 120),

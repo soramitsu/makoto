@@ -35,19 +35,19 @@ MKT
 done > "$tmp/constructors"
 cp "$tmp/constructors" "$tmp/source"
 cat >> "$tmp/source" <<'MKT'
-fn empty() -> Option<Vec<i64>> uses alloc { Some(vec_new()) }
-fn fresh() -> bool uses alloc {
-    let maybe: Option<Vec<i64>> = empty();
-    let mut slots: Vec<i64> = match maybe {
+fn empty_slots() -> Option<Vec<i64>> uses alloc {
+    Some(vec_new())
+}
+fn check_slots(n: usize) -> bool uses alloc {
+    let empty: Option<Vec<i64>> = empty_slots();
+    let mut slots: Vec<i64> = match empty {
         Some(v) => v,
         None => { return false; }
     };
     assert slots.len() == 0;
     if !vec_try_reserve(&mut slots, 1) { return false; }
     vec_push(&mut slots, -7i64);
-    slots[0] == -7i64
-}
-fn check_slots(n: usize) -> bool uses alloc {
+    assert slots[0] == -7i64;
     let hm: Option<Vec<i64>> = zeros_i64(n);
     let mut handles: Vec<i64> = match hm {
         Some(v) => v,
@@ -74,7 +74,6 @@ fn check_slots(n: usize) -> bool uses alloc {
     true
 }
 fn main() uses alloc {
-    assert fresh();
     assert check_slots(4);
     assert check_slots(0);
     assert !check_slots(usize::MAX);

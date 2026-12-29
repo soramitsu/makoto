@@ -1,12 +1,11 @@
 """Authenticate the source, dispatch routes and entry to each MOPS setup."""
 import json
 import re
+from pathlib import Path
 
 import dispatch_c
 import dispatch_audit as audit
 import effect_mops
-import integrated_memory_extract as extract
-import integrated_memory_resume as resume
 import execution_dimensions as dims
 from execution_dimensions import abi, check, read
 from operand_proofs import digest, run_checker, serialized
@@ -14,6 +13,24 @@ from operand_proofs import digest, run_checker, serialized
 
 KIND = ("cpy","cpyf","set","setg")
 REGS = (31<<16)|(31<<5)|31
+SETUP = "reconciliation/mops_setup"
+TEMPLATES = Path(__file__).with_name("mops_setup")
+
+
+def expressions(kind,src,body):
+    prologue,continuation = json.loads(run_checker(SETUP,["source",kind],[src.encode()]))
+    effect = json.loads(run_checker(SETUP,["extract",kind],[body]))
+    gate = json.loads(run_checker(SETUP,["evaluate",kind],[body]))
+    return effect | {"source":prologue}, gate | {"source":continuation}
+
+
+def equations(tables):
+    files = {}
+    for name,mode,key in (("IntegratedMemoryExtracted","setup-lean","effects"),
+                          ("IntegratedMemoryGate","gate-lean","resume")):
+        template = (TEMPLATES/(name+".lean.in")).read_bytes()
+        files[name] = run_checker(SETUP,[mode],[serialized(tables[key]),template]).decode()
+    return files
 
 
 def certain(word,tests):
@@ -163,12 +180,8 @@ def checked(a,model):
     effects,gates = [],[]
     for kind,target in zip(KIND,effect_mops.TARGETS,strict=True):
         src = function(sail["src/instrs64.sail"],target)
-        body = model[spans[target]].decode()
-        row = extract.extract(kind,body)
-        row["source"] = extract.source(kind,src)
+        row,gate = expressions(kind,src,model[spans[target]])
         effects.append(row)
-        gate = resume.evaluate(kind,body)
-        gate["source"] = resume.source(kind,src)
         gates.append(gate)
     return selectors,dict(sites=labels,words=words,effects=effects,resume=gates,
                           choices=assumptions(sail,model,spans))

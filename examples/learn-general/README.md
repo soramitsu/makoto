@@ -219,6 +219,13 @@ the previous parity sweep. The Rust example accepts `--seventeen-five`,
 [the benchmark results](../../docs/learn-adaptive.md#fewer-probes-after-two-visible-changes)
 for query costs and sensitivity to the spacing between changes.
 
+Use `adaptive.py --eighteen-eleven --controls` for the eleven misses
+on those two sets. Add `--previous /path/to/8081edca/kamotsu` for a
+matched comparison. The Rust example accepts `--eighteen-eleven`,
+`--nineteen-holdout` and `--nineteen-validation`. See
+[the eleven replays and new holdouts](../../docs/learn-adaptive.md#recovering-eleven-hidden-pairs)
+for call counts, placement tests and remaining failures.
+
 ## Fit the same calibration two ways
 
 Run these commands from the repository root. The first uses only

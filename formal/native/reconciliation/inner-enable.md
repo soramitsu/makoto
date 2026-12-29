@@ -1,6 +1,6 @@
 # SVE execution enablement and access traps
 
-This [extension](inner_enable.py) starts from the 64 execution targets
+This [extension](enable_decisions/README.md) starts from the 64 execution targets
 and 176 static calls in [the pattern-count packet](inner-effects.md).
 The generated `EnableRows.lean` composes the body theorem with the
 decision made by `CheckSVEEnabled`. It covers the original SVE, SME and
@@ -42,7 +42,7 @@ exception tag and resulting register state on that path only.
 
 ## Evidence
 
-The [readers](inner_enable_paths.py) execute restricted Sail syntax and
+The [native readers](enable_decisions/src/main.mkt) execute restricted Sail syntax and
 generated C control flow independently. They enumerate all values of
 each demanded field, preserving earlier reads of the same field.
 They retain the first exception and check that nested C calls return
@@ -110,10 +110,10 @@ packet and `out` to a new directory.
 
 ```sh
 ulimit -S -s 65520
-python3.12 -OBS "$d/inner_enable.py" --packet "$packet" --arm "$arm" \
+python3.12 -OBS "$d/operand_proofs.py" --run-enable --packet "$packet" --arm "$arm" \
     --root "$root" --operands "$operands" --effects "$effects" \
     --object "$object" --gmp /opt/homebrew/opt/gmp --lean-bin "$leanbin" --out "$out"
-python3.12 -OBS "$d/inner_enable.py" --packet "$packet" --arm "$arm" \
+python3.12 -OBS "$d/operand_proofs.py" --run-enable --packet "$packet" --arm "$arm" \
     --root "$root" --operands "$operands" --effects "$effects" --archive "$out"
 ```
 

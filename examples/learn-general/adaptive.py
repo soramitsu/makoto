@@ -49,6 +49,8 @@ Use --sixteen-five for the five misses from --sixteen-holdout and
 --sixteen-validation in build 583ac54c.
 Use --seventeen-five for the five misses from --seventeen-holdout and
 --seventeen-validation in build ecfebf23.
+Use --eighteen-eleven for the eleven misses from --eighteen-holdout and
+--eighteen-validation in build 8081edca.
 With --wide or --opaque, --bit and --previous together include the earlier
 compiler's parity search as well.
 """
@@ -393,6 +395,17 @@ def seventeen_five_cases():
     yield from multiple_streams({"multi_wide": words(0xE200D4A793502F18)}, (32,), range(122001, 122129), (32, 122063))
 
 
+def eighteen_eleven_cases():
+    yield from paired_cases(0x338246BB510D341E, range(123001, 123129), {64: {123018}}, two=True, binned=False)
+    yield from paired_cases(0x3B02E68994B1394B, range(124001, 124065), {32: {124042, 124062}})
+    # Advance the 32-bit draws of each independent stream before selecting a 64-bit case.
+    yield from multiple_streams({"shared": words(0x93A72065A02DFCC4)}, (32,), range(125001, 125129), (32, 125021))
+    for case in ((32, 125051), (32, 125118), (64, 125044), (64, 125080)):
+        yield from multiple_streams({"multi_wide": words(0xC9ADF5E7ECBFFF84)}, (32, 64), range(125001, 125129), case)
+    for case in ((32, 128032), (64, 128047), (64, 128076)):
+        yield from multiple_streams({"shared": words(0xE457A1F5D9EFF68C)}, (32, 64), range(128001, 128129), case)
+
+
 def multiple_teacher(width, family, seed, points, base, y_first=False):
     changes = {pair: 1 << i for i, pair in enumerate(points)}
 
@@ -723,7 +736,7 @@ def regressions(runs, opaque=False, multiple=False):
                 tail = "_multi_tail_" in case
                 expected = (mode in (FEEDBACK, BIT, "adaptive+guided")
                             or (mode == "previous+bit" and count == 2
-                                and case not in ("u32_multi_two_48075", "u64_multi_two_102028"))
+                                and case not in ("u32_multi_two_48075", "u64_multi_two_102028", "u64_multi_two_123018"))
                             or (tail and mode in ("adaptive+opaque", "adaptive+opaque2x")))
                 if row["status"] == "timeout":
                     yield f"{case} {mode} timed out"
@@ -761,6 +774,10 @@ def regressions(runs, opaque=False, multiple=False):
                         "u32_multi_wide_116075", "u64_shared_116115",
                         "u32_multi_wide_118063", "u64_multi_wide_118029", "u32_shared_119076",
                         "u64_multi_wide_121022", "u32_multi_wide_122063",
+                        "u32_multi_wide_124042", "u32_multi_wide_124062", "u32_shared_125021",
+                        "u32_multi_wide_125051", "u32_multi_wide_125118",
+                        "u64_multi_wide_125044", "u64_multi_wide_125080",
+                        "u32_shared_128032", "u64_shared_128047", "u64_shared_128076",
                     ) else 0
                     if (row["status"] != "mismatch" or row.get("found") != found or not row.get("feedback_bits")
                             or row["grid"]["inputs"] - row["grid"]["exact"] != count - found):
@@ -839,6 +856,7 @@ def main():
     suite.add_argument("--fifteen-two", action="store_true", help="compare the two misses from --fifteen-holdout and --fifteen-validation, including --bit")
     suite.add_argument("--sixteen-five", action="store_true", help="compare the five misses from --sixteen-holdout and --sixteen-validation, including --bit")
     suite.add_argument("--seventeen-five", action="store_true", help="compare the five misses from --seventeen-holdout and --seventeen-validation, including --bit")
+    suite.add_argument("--eighteen-eleven", action="store_true", help="compare the eleven misses from --eighteen-holdout and --eighteen-validation, including --bit")
     suite.add_argument("--wide", action="store_true", help="compare full-width exceptions with and without a vocabulary")
     suite.add_argument("--opaque", action="store_true", help="compare ten structured wide-input teachers without Core guidance")
     parser.add_argument("--jobs", type=int, default=6, help="parallel teachers, with sequential trials per teacher")
@@ -850,7 +868,7 @@ def main():
                         or args.shared_case or args.guard_three or args.trio_six or args.six_three or args.next_seven
                         or args.seven_eight or args.eight_one or args.nine_six or args.ten_eight
                         or args.eleven_five or args.twelve_five or args.thirteen_three or args.fourteen_five
-                        or args.fifteen_two or args.sixteen_five or args.seventeen_five)
+                        or args.fifteen_two or args.sixteen_five or args.seventeen_five or args.eighteen_eleven)
     if args.compare_bit:
         args.multiple = args.bit = True
     if min(args.jobs, args.trials, args.probe_trials, args.timeout) < 1:
@@ -860,7 +878,7 @@ def main():
                      "--two, --tight, --random-two, --three, --new-three, --holdout-three, --shared-case, "
                      "--guard-three, --trio-six, --six-three, --next-seven, --seven-eight, --eight-one, "
                      "--nine-six, --ten-eight, --eleven-five, --twelve-five, --thirteen-three, --fourteen-five, "
-                     "--fifteen-two, --sixteen-five, --seventeen-five, --wide or --opaque")
+                     "--fifteen-two, --sixteen-five, --seventeen-five, --eighteen-eleven, --wide or --opaque")
     builds = {}
     for key in ("kamotsu", "makotoc", *(["previous"] if args.previous else [])):
         path = shutil.which(getattr(args, key))
@@ -892,7 +910,9 @@ def main():
                 for mode in ("guided", "opaque", "feedback"):
                     bench.FLAGS["previous+" + mode] = bench.FLAGS["adaptive+" + mode]
         bench.CASES.clear()
-        if args.seventeen_five:
+        if args.eighteen_eleven:
+            cases = eighteen_eleven_cases()
+        elif args.seventeen_five:
             cases = seventeen_five_cases()
         elif args.sixteen_five:
             cases = sixteen_five_cases()

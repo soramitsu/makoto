@@ -40,3 +40,24 @@ if cmp -s "$work/lean.txt" "$work/changed.txt"; then
     exit 1
 fi
 echo 'Matched 94 Rust and Lean slot cases and detected a missing shared snapshot.'
+
+LEAN_PATH="$3" lean -j1 --stdin > "$work/counts.txt" <<'LEAN'
+import FrameHeapControls
+#eval NativeProof.Frames.Storage.Memory.Samples.rows.forM fun row => IO.println row
+LEAN
+[[ $(wc -l < "$work/counts.txt") == 192 ]]
+"$work/actual" owners > "$work/holders.txt"
+cmp "$work/counts.txt" "$work/holders.txt"
+
+# Copy into another Arc after promoting the source. The original 94
+# value and tag observations still match, but holder counts must differ.
+sed 's/Some(self.snapshot())/Some(match self.snapshot() { Self::Shared(v) => Self::Shared(Arc::new((*v).clone())), copy => copy })/' \
+    "$work/original.rs" > "$work/slot.inc.rs"
+run separate
+cmp "$work/lean.txt" "$work/separate.txt"
+"$work/separate" owners > "$work/clones.txt"
+if cmp -s "$work/counts.txt" "$work/clones.txt"; then
+    echo 'missed independently allocated Arc snapshots' >&2
+    exit 1
+fi
+echo 'Matched 192 Arc ownership cases and detected independently allocated snapshots.'

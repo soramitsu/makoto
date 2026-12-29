@@ -95,6 +95,8 @@ jq -e -s '.[0] as $a | .[1] as $b | .[2] as $c |
   ($c["formal/native/release/guard_units/Closed.lean.inc"] != null) and
   ($c["formal/native/release/guard_bodies/groups.json"] != null) and
   ($c["formal/native/release/guard_bodies/src/main.mkt"] != null) and
+  ($c["formal/native/release/guard_entries/src/main.mkt"] != null) and
+  ($c["formal/native/release/guard_entries/observe.sh"] != null) and
   ($c["formal/native/release/frame_seal_progress.sh"] != null) and
   ($c["formal/native/release/frame_progress/src/main.mkt"] != null) and
   ($c["formal/native/release/fixture_progress/src/walk.mkt"] != null) and

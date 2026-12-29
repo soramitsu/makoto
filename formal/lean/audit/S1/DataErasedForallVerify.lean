@@ -13,8 +13,30 @@ def parts : Term → List Term
   | .bin .and a b => parts a ++ parts b
   | x => [x]
 
+def opposite (g : Obligation) : Bool :=
+  match g.claim with
+  | .not (.bin .eq a b) =>
+    decide ((b = .yes ∧ a.eq .no ∈ g.hyps) ∨ (b = .no ∧ a.eq .yes ∈ g.hyps))
+  | _ => false
+
+theorem excluded [Meaning] {p : Program} {g : Obligation} (ok : opposite g = true) :
+    g.Valid p := by
+  intro ρ _ facts
+  unfold opposite at ok
+  split at ok <;> try contradiction
+  rename_i a b eq
+  rw [eq,Term.holdsNot,Term.holdsEq]
+  rcases of_decide_eq_true ok with ⟨rfl,seen⟩|⟨rfl,seen⟩
+  · have no := facts _ seen
+    simp only [Term.holdsEq,noVal] at no
+    simp [no]
+  · have yes := facts _ seen
+    simp only [Term.holdsEq,yesVal] at yes
+    simp [yes]
+
 def admits (g : Obligation) : Bool :=
-  Table.decideGoal g || Snapshot.reads g || (parts g.claim).all fun t => decide (t ∈ g.hyps.flatMap parts)
+  Table.decideGoal g || Snapshot.reads g || opposite g ||
+    (parts g.claim).all fun t => decide (t ∈ g.hyps.flatMap parts)
 
 def complete (rows : Table.Rows) := rows.all fun item => item.2.all admits
 
@@ -37,9 +59,11 @@ theorem components (t : Term) : (∀ u ∈ parts t, u.holds p ρ) ↔ t.holds p 
 
 theorem valid (ok : admits g = true) : g.Valid p := by
   rcases (Bool.or_eq_true _ _).mp ok with checked|fromFacts
-  · rcases (Bool.or_eq_true _ _).mp checked with easy|read
-    · exact Table.decided easy
-    · exact Snapshot.readValid read
+  · rcases (Bool.or_eq_true _ _).mp checked with prev|other
+    · rcases (Bool.or_eq_true _ _).mp prev with easy|read
+      · exact Table.decided easy
+      · exact Snapshot.readValid read
+    · exact excluded other
   intro ρ _ facts
   apply (components g.claim).mp
   intro t seen
@@ -57,6 +81,7 @@ theorem verified (ok : verify bs keep level fuel i ty = some (p,f,code))
   obtain ⟨⟨p,f,code,rows⟩,made,_,valid,rfl,rfl,rfl⟩ := ok
   exact Table.returnsTrue made (allRows valid) range
 
+#print axioms excluded
 #print axioms components
 #print axioms valid
 #print axioms verified

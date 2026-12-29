@@ -1167,6 +1167,31 @@ fn one_bit_retries_flat_cells_near_thirds_and_edges() {
 }
 
 #[test]
+fn one_bit_staggers_flat_cuts_in_opposite_blocks() {
+    for width in [16, 32, 64] {
+        let step = 1u64 << (width - 11);
+        // The last of eight blocks probes 21/32 in its second cell.
+        // Check its reflection and two unchanged neighboring blocks.
+        for (cell, part) in [(1209, 21), (838, 11), (1201, 25), (846, 7)] {
+            let center = cell * step + part * (step / 32);
+            let radius = (step / 256).max(1);
+            let (a, b) = (center - radius, center + radius);
+            let mut seen = std::collections::HashSet::new();
+            bit::probe(&[width], QUERY_LIMIT, false, |row| {
+                assert!(seen.insert(row[0]));
+                let bit = (a..b).contains(&row[0]);
+                Ok(Some((feedback::Trace::from_bit(Some(bit)), false)))
+            })
+            .unwrap();
+            for x in [a - 1, a, b - 1, b] {
+                assert!(seen.contains(&x), "{width} {cell} {x}");
+            }
+            assert!(seen.len() <= 34_816);
+        }
+    }
+}
+
+#[test]
 fn one_bit_stops_a_flat_retry_after_two_distinct_brackets() {
     let step = 1u64 << (32 - 11);
     // The first interval flips both probes. They reveal only one
@@ -1273,6 +1298,14 @@ fn one_bit_staggers_short_and_deep_cuts_in_reflected_cells() {
     // The other pair fits tightly around a nonbinary or staggered cut.
     // Reflect the outer guards to check both sides of each block.
     for (depth, phase, part, divisor) in [
+        (7, 0, 3, 64),
+        (7, 2, 87, 128),
+        (7, 3, 239, 256),
+        // The first quarter of the gap from 128 to 205 in 512ths.
+        (7, 4, 589, 2048),
+        (7, 6, 45, 128),
+        (7, 7, 9, 32),
+        (7, 7, 179, 256),
         (7, 0, 3, 32),
         (7, 1, 205, 512),
         (7, 1, 9, 32),
@@ -1302,6 +1335,7 @@ fn one_bit_staggers_short_and_deep_cuts_in_reflected_cells() {
         (7, 7, 7, 64),
         (7, 4, 205, 512),
         (7, 7, 41, 256),
+        (8, 3, 27, 32),
         (8, 6, 47, 128),
         (8, 1, 11, 64),
         (8, 2, 11, 64),
@@ -1309,6 +1343,7 @@ fn one_bit_staggers_short_and_deep_cuts_in_reflected_cells() {
         (8, 1, 25, 64),
         (8, 5, 9, 32),
         (8, 5, 31, 128),
+        (9, 6, 3, 64),
         (9, 0, 5, 64),
         (9, 3, 3, 64),
         (9, 1, 43, 128),
@@ -1530,6 +1565,10 @@ fn one_bit_splits_narrow_pairs_across_a_shared_block() {
             (50, 3, 4),
             (54, 5, 6),
             (54, 63, 64),
+            (48, 1, 2),
+            (54, 1, 3),
+            (55, 53, 64),
+            (55, 13, 18),
             (52, 6, 25),
             (52, 11, 24),
             (52, 205, 256),
@@ -2016,8 +2055,8 @@ fn one_bit_refines_thirds_on_retry_and_behind_a_shared_guard() {
 
 #[test]
 fn one_bit_limits_the_fine_grid_when_both_changes_are_visible() {
-    check_pair_budget(32, [0x2812_3456, 0x93ab_cdef], 1_904);
-    check_pair_budget(16, [0x2812, 0x93ab], 1_872);
+    check_pair_budget(32, [0x2812_3456, 0x93ab_cdef], 1_872);
+    check_pair_budget(16, [0x2812, 0x93ab], 1_840);
 }
 
 #[test]

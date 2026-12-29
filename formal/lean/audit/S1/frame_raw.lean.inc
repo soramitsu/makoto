@@ -2,6 +2,7 @@ import Lean
 import FrameRawCases
 import FrameRawProjection
 import FrameRawRecords
+import FrameRawEventTrials
 
 open Lean
 
@@ -12,7 +13,10 @@ run_cmd do
   let required := #[`audit.NativeProof.RuntimeOperators, `audit.NativeProof.RuntimeRaw,
                `FrameRawTypes, `FrameRawArguments, `FrameRawValue, `FrameRawStack, `FrameRawStep,
                `FrameRawDriver, `FrameRawHistory, `FrameRawLimit, `FrameRawCases, `FrameRawPinned,
-               `FrameRawObserved, `FrameRawRecords, `FrameRawProjection]
+               `FrameRawObserved, `FrameRawRecords, `FrameRawProjection,
+               `FrameRawEventStep, `FrameRawEventHistory, `FrameRawEventWords, `FrameRawEventTrials,
+               `FrameVectorSlots, `FrameVectorArgs, `FrameVectorIssue, `FrameVectorPass,
+               `FrameVectorRun, `FrameVectorAcquire, `FrameVectorEnabled, `FrameVectorExact]
   let scalar := (env.getModuleIdx? `FrameRawScalar).isSome
   let mods := if scalar then required ++ #[`FrameRawScalar, `FrameRawCommands, `FrameRawPackage,
     `FrameRawRelease] else required
@@ -36,9 +40,19 @@ run_cmd do
                `Cases.nested, `Cases.overflow, `Cases.underflow, `Cases.shift, `Cases.zero,
                `Cases.stale, `Cases.wrong, `Pinned.table, `Pinned.rejected,
                `Pinned.acceptance, `Pinned.replay, `Pinned.production, `Pinned.sound,
-               `execution, `independent, `exactVerdict, `generate, `observedReport, `histories] do
+               `execution, `independent, `exactVerdict, `generate, `observedReport, `histories,
+               `Events.compatible, `Events.signal, `Events.paths, `Events.boundedRun, `Events.generated,
+               `Events.equivalent, `Events.wordResult, `Events.report, `Events.refines, `Events.restricted,
+               `Pinned.eventCoverage, `Pinned.eventRefinement, `Pinned.trialWidths, `Pinned.trialPath,
+               `Pinned.trialReports, `Pinned.trialRefinement, `Pinned.vectorCriterion,
+               `Pinned.vectorTrials] do
     unless checked.contains (`NativeProof.Frames.Raw ++ key) do
       throwError "missing theorem NativeProof.Frames.Raw.{key}"
+  for key in #[`copied, `modified, `assigned, `bound, `issued, `advanced, `path, `report, `refines,
+               `canBind, `enabled, `projected, `exactRun, `exactWords, `independent, `equivalent,
+               `compare, `criterion] do
+    unless checked.contains (`NativeProof.Frames.Vector ++ key) do
+      throwError "missing theorem NativeProof.Frames.Vector.{key}"
   for key in #[`unique, `histories, `reported, `sent, `unlisted, `reversed, `arrayView, `check,
                `replayed, `unchanged, `covered, `storage, `accepted, `observed, `cancels, `twoColumns,
                `refutes, `faithful] do

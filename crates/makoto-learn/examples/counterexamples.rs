@@ -76,6 +76,9 @@
 //! `--seventeen-five` runs all controls on the five misses from those sets
 //! in build ecfebf23. `--eighteen-holdout` and `--eighteen-validation` each
 //! compare parity and full orderings on 1,408 more teachers.
+//! `--eighteen-eleven` runs all controls on the eleven misses from those sets
+//! in build 8081edca. `--nineteen-holdout` and `--nineteen-validation` each
+//! compare parity and full orderings on 1,408 more teachers.
 use makoto_core::{FnId, IntTy, Program};
 use makoto_front::{check_package, Options};
 use makoto_interp::{Interpreter, Outcome, Run, Value};
@@ -197,6 +200,9 @@ enum Suite {
     SeventeenFive,
     EighteenHoldout,
     EighteenValidation,
+    EighteenEleven,
+    NineteenHoldout,
+    NineteenValidation,
 }
 
 impl Suite {
@@ -249,6 +255,8 @@ impl Suite {
                 | Self::SeventeenValidation
                 | Self::EighteenHoldout
                 | Self::EighteenValidation
+                | Self::NineteenHoldout
+                | Self::NineteenValidation
         )
     }
 }
@@ -706,6 +714,17 @@ fn multiple_cases(trial: &Trial<'_>, panel: &[[u64; 2]], streams: &mut [u64; 4],
                 .collect(),
         };
         // Select by panel ID only after advancing the fixture streams.
+        if trial.suite == Suite::EighteenEleven
+            && !matches!(
+                (case, w, trial.seed),
+                ("multi_wide", 64, 123018 | 125044 | 125080)
+                    | ("multi_wide", 32, 124042 | 124062 | 125051 | 125118)
+                    | ("shared", 32, 125021 | 128032)
+                    | ("shared", 64, 128047 | 128076)
+            )
+        {
+            continue;
+        }
         if trial.suite == Suite::SeventeenFive
             && !matches!(
                 (case, w, trial.seed),
@@ -1099,7 +1118,10 @@ fn main() {
         (Some(flag), None, None) if flag == "--seventeen-five" => (Suite::SeventeenFive, true),
         (Some(flag), None, None) if flag == "--eighteen-holdout" => (Suite::EighteenHoldout, true),
         (Some(flag), None, None) if flag == "--eighteen-validation" => (Suite::EighteenValidation, true),
-        _ => panic!("usage: counterexamples [--multiple] [--bit] | --audit-labels | --fresh | --parity-case | --paired | --held | --cancellations | --stress | --stress-held | --close-pairs | --two | --tight | --tight-stress | --tight-held | --random-two | --extra | --blind | --three | --follow | --holdout | --new-three | --extended | --unseen | --holdout-three | --validation | --reserve | --shared-case | --guard-holdout | --guard-test | --guard-three | --trio-holdout | --trio-six | --six-holdout | --six-three | --next-holdout | --next-validation | --next-seven | --seven-holdout | --seven-validation | --seven-eight | --eight-holdout | --eight-validation | --eight-one | --nine-holdout | --nine-validation | --nine-six | --ten-holdout | --ten-validation | --ten-eight | --eleven-holdout | --eleven-validation | --eleven-five | --twelve-holdout | --twelve-validation | --twelve-five | --thirteen-holdout | --thirteen-validation | --thirteen-three | --fourteen-holdout | --fourteen-validation | --fourteen-five | --fifteen-holdout | --fifteen-validation | --fifteen-two | --sixteen-holdout | --sixteen-validation | --sixteen-five | --seventeen-holdout | --seventeen-validation | --seventeen-five | --eighteen-holdout | --eighteen-validation"),
+        (Some(flag), None, None) if flag == "--eighteen-eleven" => (Suite::EighteenEleven, true),
+        (Some(flag), None, None) if flag == "--nineteen-holdout" => (Suite::NineteenHoldout, true),
+        (Some(flag), None, None) if flag == "--nineteen-validation" => (Suite::NineteenValidation, true),
+        _ => panic!("usage: counterexamples [--multiple] [--bit] | --audit-labels | --fresh | --parity-case | --paired | --held | --cancellations | --stress | --stress-held | --close-pairs | --two | --tight | --tight-stress | --tight-held | --random-two | --extra | --blind | --three | --follow | --holdout | --new-three | --extended | --unseen | --holdout-three | --validation | --reserve | --shared-case | --guard-holdout | --guard-test | --guard-three | --trio-holdout | --trio-six | --six-holdout | --six-three | --next-holdout | --next-validation | --next-seven | --seven-holdout | --seven-validation | --seven-eight | --eight-holdout | --eight-validation | --eight-one | --nine-holdout | --nine-validation | --nine-six | --ten-holdout | --ten-validation | --ten-eight | --eleven-holdout | --eleven-validation | --eleven-five | --twelve-holdout | --twelve-validation | --twelve-five | --thirteen-holdout | --thirteen-validation | --thirteen-three | --fourteen-holdout | --fourteen-validation | --fourteen-five | --fifteen-holdout | --fifteen-validation | --fifteen-two | --sixteen-holdout | --sixteen-validation | --sixteen-five | --seventeen-holdout | --seventeen-validation | --seventeen-five | --eighteen-holdout | --eighteen-validation | --eighteen-eleven | --nineteen-holdout | --nineteen-validation"),
     };
     if suite == Suite::AuditLabels {
         println!("{}", labels::HEADER);
@@ -1168,7 +1190,10 @@ fn main() {
         | Suite::SeventeenValidation
         | Suite::SeventeenFive
         | Suite::EighteenHoldout
-        | Suite::EighteenValidation => replay(suite),
+        | Suite::EighteenValidation
+        | Suite::EighteenEleven
+        | Suite::NineteenHoldout
+        | Suite::NineteenValidation => replay(suite),
         // Keep dispatch exhaustive. Falling through to the default streams
         // can silently produce an empty report for a focused replay.
         Suite::Wide
@@ -1663,6 +1688,30 @@ fn replay(suite: Suite) {
                 0x32cb_9921_bbb4_dea1,
             ],
         ),
+        (
+            Suite::NineteenHoldout,
+            129000,
+            0xd445_5810_7c4f_45f3,
+            0xb898_7f16_d3d6_a912,
+            [
+                0x8150_78c6_a2d7_3d91,
+                0x885c_e084_db53_2fca,
+                0xa3a9_b573_9eaa_50be,
+                0x48c9_d762_03ad_8b2b,
+            ],
+        ),
+        (
+            Suite::NineteenValidation,
+            132000,
+            0xddfe_0063_bf0f_e6f9,
+            0x4172_17e7_c2a1_a480,
+            [
+                0x5eaf_9769_578c_13a8,
+                0xa377_de16_f97d_401e,
+                0x8752_4036_9367_1af1,
+                0x14b7_221c_dfa0_3532,
+            ],
+        ),
     ] {
         let selected = match suite {
             Suite::Three => matches!(batch, Suite::Extra | Suite::Blind),
@@ -1689,6 +1738,9 @@ fn replay(suite: Suite) {
             Suite::SixteenFive => matches!(batch, Suite::SixteenHoldout | Suite::SixteenValidation),
             Suite::SeventeenFive => {
                 matches!(batch, Suite::SeventeenHoldout | Suite::SeventeenValidation)
+            }
+            Suite::EighteenEleven => {
+                matches!(batch, Suite::EighteenHoldout | Suite::EighteenValidation)
             }
             _ => suite == batch,
         };

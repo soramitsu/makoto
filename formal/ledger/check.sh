@@ -13,6 +13,9 @@ page=$tmp/docs/assurance-ledger.md
 cat > "$tmp/source" <<'SOURCE'
   private noncomputable def step (x : Nat) := x
 pub(crate) fn run() {}
+partial fn retry(x: u32) -> u32
+// partial fn skipped()
+partial missing()
 // theorem commented : True
 theorem longer : True
 SOURCE
@@ -27,7 +30,7 @@ area = "First"
 title = "A claim"
 status = "conditional"
 proof = ["source::step"]
-source = ["source::run"]
+source = ["source::run", "source::retry"]
 depends = ["B"]
 assumes = "An assumption"
 remaining = "Resolve the premise"
@@ -88,5 +91,8 @@ reject '/^guide =/d' 'lacks a command or a negative control'
 reject 's/guide.md/missing.md/' 'missing or unreadable file'
 reject 's/source::step/source::commented/' 'missing declaration'
 reject 's/source::run/source::long/' 'missing declaration'
+reject 's/source::retry/source::retr/' 'missing declaration'
+reject 's/source::retry/source::skipped/' 'missing declaration'
+reject 's/source::retry/source::missing/' 'missing declaration'
 reject 's/\[\[entry\]\]/[[entry]/' 'invalid TOML'
 echo 'Ledger validation, rendering and rejection controls passed.'

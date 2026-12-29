@@ -430,25 +430,35 @@ def compile_guard_module(path, out):
     subprocess.run(["sh", HERE / "release/guard_observer/compile.sh", path, out], check=True)
 
 
-def failure_flow(mode, *inputs):
+def failure_flow(mode, *inputs, announce=False):
     reports = {"canaries": "guards", "flow": "failure-flow", "linked": "linked-guards",
                "typed": "failure-guard-contracts", "normal": "normal-guards", "reload": "reload",
-               "bodies": "package-guards"}
-    packages = ["release/guard_observer", "release/guard_inventory" if mode == "flow" else "release/guard_goals"]
+               "bodies": "package-guards", "initial": "initial-guards", "frame": "frame-guards",
+               "sha-fixtures": "sha-fixture-guards", "final": "final-guards", "digest": "digest-guards"}
+    observers = {"initial": ("initial_effects", "release/guard_writes"),
+                 "frame": ("frame_closed", "release/guard_units"),
+                 "sha-fixtures": ("sha_wrappers", "release/guard_units"),
+                 "final": ("sha_wrappers", "release/guard_windows"),
+                 "digest": ("initial_effects", "sha_wrappers", "release/guard_windows")}
+    packages = ["release/guard_observer"]
+    if mode in observers:
+        packages.extend(("release/guard_entries", *observers[mode]))
+    else:
+        packages.append("release/guard_inventory" if mode == "flow" else "release/guard_goals")
     args = list(inputs)
     with tempfile.TemporaryDirectory(prefix="failure-flow-") as temp:
         if mode == "bodies":
             packages.extend(("release/guard_inventory", "release/guard_writes", "release/guard_bodies"))
-        if mode in ("canaries", "flow", "normal", "reload", "bodies"):
+        if mode != "linked" and mode != "typed":
             packages.extend(("image", "linked_flow", "release/return_replay"))
-        if mode in ("normal", "reload", "bodies"):
+        if mode in observers or mode in ("normal", "reload", "bodies"):
             args[:2] = _frame_files(temp, *args[:2])
         elif mode in ("canaries", "flow"):
             image = Path(temp) / "image"
             image.write_bytes(args[0].data)
             args[0] = image
         command = ["sh", HERE / "release/failure_flow.sh", "--mode", mode, *args]
-        subprocess.run(command, env=_tools(*packages), check=True, stdout=subprocess.DEVNULL)
+        subprocess.run(command, env=_tools(*packages), check=True, stdout=None if announce else subprocess.DEVNULL)
     out = inputs[{"flow": 1, "normal": 2, "bodies": 2}.get(mode, -1)]
     return json.loads((Path(out) / (reports[mode] + ".json")).read_bytes())
 

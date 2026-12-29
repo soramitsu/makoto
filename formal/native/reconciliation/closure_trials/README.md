@@ -51,6 +51,8 @@ in 293,192 bytes and the corresponding 371-byte initial image.
 Three further schedule comparisons exercised tie breaking, changed
 writes and different register modes. Both readers rejected 41 changes
 to calls, traffic, schedules, register dumps and observer sources.
+The local release replayed 4,502 native goals and ran 931 native
+examples. The locked build reproduced the executable, Ofuda and evidence.
 
 The two implementations produced the same 14,981-byte OCaml plugin
 and 19,918-byte C observer. Clang checked the observer with the Sail

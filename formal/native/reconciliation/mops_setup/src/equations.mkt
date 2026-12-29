@@ -1,0 +1,120 @@
+// The statement templates carry the independent specification and proofs.
+// Rebuild only the generated C equations and event tests here.
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::bytes::equal;
+use std::json_object::index;
+use std::json_object::get;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::same;
+use std::template::render;
+use std::template::render_one;
+
+fn handler(name: &[u8], i: usize) -> bool {
+    (i == 0 && equal(&name,b"cpy")) || (i == 1 && equal(&name,b"cpyf")) ||
+    (i == 2 && equal(&name,b"set")) || (i == 3 && equal(&name,b"setg"))
+}
+
+fn writeback(doc: &[u8], row: usize, i: usize) -> Option<Vec<u8>> uses alloc {
+    let table = index(&doc,row)?;
+    let name = string(&doc,get(&table,b"kind")?)?;
+    if !handler(&name,i) { return None; }
+    let bindings = array_offsets(&doc,get(&table,b"bindings")?)?;
+    let abort = string(&doc,get(&table,b"abort")?)?;
+    let fields = array_offsets(&doc,get(&table,b"result")?)?;
+    if fields.len() != 4 || bindings.len() != (if i == 0 { 2usize } else { 1usize }) { return None; }
+    let mut out = writer();
+    for j in 0usize..bindings.len() {
+        if j >= bindings.len() { return None; }
+        let line = string(&doc,bindings[j])?;
+        put(&mut out,&line);
+        put(&mut out,b"\n");
+    }
+    if !equal(&abort,b"false") {
+        put(&mut out,b"  if ");
+        put(&mut out,&abort);
+        put(&mut out,b" then none else\n");
+    }
+    put(&mut out,b"  some \xe2\x9f\xa8");
+    for j in 0usize..4 {
+        if j >= fields.len() { return None; }
+        if j > 0 { put(&mut out,b",\n    "); }
+        let expr = string(&doc,fields[j])?;
+        put(&mut out,&expr);
+    }
+    put(&mut out,b"\xe2\x9f\xa9");
+    finish(out)
+}
+
+fn branch(doc: &[u8], row: usize, extra: bool) -> Option<Vec<u8>> uses alloc {
+    let event = array_offsets(&doc,row)?;
+    if event.len() != 2 { return None; }
+    let path = array_offsets(&doc,event[0])?;
+    let fault = string(&doc,event[1])?;
+    if path.len() == 0 { return None; }
+    let mut out = writer();
+    put(&mut out,b"  if ");
+    if extra { put(&mut out,b"(k == .setg) && "); }
+    for j in 0usize..path.len() {
+        if j >= path.len() { return None; }
+        if j > 0 { put(&mut out,b" && "); }
+        let condition = string(&doc,path[j])?;
+        put(&mut out,&condition);
+    }
+    put(&mut out,b" then ");
+    put(&mut out,&fault);
+    put(&mut out,b" else\n");
+    finish(out)
+}
+
+fn gate(doc: &[u8], rows: &[usize]) -> Option<Vec<u8>> uses alloc {
+    if rows.len() != 4 { return None; }
+    let first = index(&doc,rows[0])?;
+    let events = array_offsets(&doc,get(&first,b"events")?)?;
+    let stage = string(&doc,get(&first,b"stage")?)?;
+    if events.len() != 4 { return None; }
+    let mut out = writer();
+    for i in 0usize..4 {
+        if i >= rows.len() { return None; }
+        let table = index(&doc,rows[i])?;
+        let name = string(&doc,get(&table,b"kind")?)?;
+        let actual = string(&doc,get(&table,b"stage")?)?;
+        if !handler(&name,i) || !equal(&actual,&stage) { return None; }
+        let items = array_offsets(&doc,get(&table,b"events")?)?;
+        if items.len() != (if i == 3 { 6usize } else { 4usize }) { return None; }
+        for j in 0usize..items.len() {
+            if j >= items.len() { return None; }
+            if j < 4 {
+                if j >= events.len() || !same(&doc,events[j],items[j]) { return None; }
+            }
+            if i == 3 {
+                let line = branch(&doc,items[j],j >= 4)?;
+                put(&mut out,&line);
+            }
+        }
+    }
+    put(&mut out,b"  .start ");
+    put(&mut out,&stage);
+    finish(out)
+}
+
+pub fn lean(doc: &[u8], template: &[u8], resume: bool) -> Option<Vec<u8>> {
+    if doc.len() == 0 || template.len() == 0 { return None; }
+    let items = array_offsets(&doc,0)?;
+    if items.len() != 4 { return None; }
+    if resume {
+        let tests = gate(&doc,&items)?;
+        return render_one(&template,&tests);
+    }
+    let mut cases: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..4 {
+        if i >= items.len() { return None; }
+        let entry = writeback(&doc,items[i],i)?;
+        let room = vec_try_reserve(&mut cases,1);
+        if !room { return None; }
+        vec_push(&mut cases,entry);
+    }
+    render(&template,&cases)
+}

@@ -17,6 +17,7 @@ from the repository root with jq and shasum.
 ```sh
 sh formal/native/reconciliation/mops_trials/test.sh
 sh formal/native/reconciliation/mops_observer/test.sh
+sh formal/native/reconciliation/mops_setup/test.sh
 ```
 
 The archive check authenticates the
@@ -77,14 +78,14 @@ following questions.
   modulo-2⁵⁶ addition, and low nibbles to granule alignment. It covers
   wraparound, the signed count and the zero-length SETG exception to
   the destination alignment check.
-* [The prologue reader](integrated_memory_extract.py) matches the Sail
+* [The prologue reader](mops_setup/README.md) matches the Sail
   fragment and evaluates the corresponding generated C from entry to
   the Prologue arm up to the pre-size call. It follows local copies,
   conversions, branches and arithmetic. `IntegratedMemoryExtracted`
   compares those expressions with the setup equations. For every valid
   input `writeback` gives the values proposed for the destination,
   source, count and flags. `rejected` characterizes alignment aborts.
-* [The continuation reader](integrated_memory_resume.py) reads the
+* [The continuation reader](mops_setup/src/evaluator.mkt) reads the
   non-prologue arm through the count, mismatch and alignment tests.
   `IntegratedMemoryGate` proves the extracted result equals
   [the stage check](IntegratedMemoryResume.lean) for arbitrary register

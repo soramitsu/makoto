@@ -1102,6 +1102,146 @@ def decoder_flow(args,plan):
     seal(args,plan["report"],files,dict(flow=results),report,plan["imports"],plan["negative"])
 
 
+ENABLE = HERE/"enable_matrix"
+ENABLE_FIELDS = (ENABLE/"fields.json").read_bytes()
+ENABLE_EXITS = ("AArch64_TakeException","AArch64_TakeExceptionInDebugState","EndOfInstruction")
+ENABLE_READS = ("EDSCR_read","ThisInstrAddr","ExceptionSyndrome")
+
+
+def enable_check(mode,values,*inputs):
+    return run_checker("reconciliation/enable_boundary",[mode],[serialized(values),*inputs])
+
+
+def enable_bodies(text,model,spans):
+    names = [*STAGES["enable"]["helpers"],*ENABLE_EXITS,*ENABLE_READS]
+    c = {k:model[spans["z"+k]].decode() for k in names}
+    getters = [[bank,key,low,width,model[spans["z_get_"+bank+"_Type_"+key]].decode()]
+               for bank,parts in json.loads(ENABLE_FIELDS).items() for key,(low,width) in parts.items()]
+    template = (HERE/"enable_boundary/getter.c.in").read_bytes()
+    sail,fields = json.loads(enable_check("project",[names,getters],text.encode(),template))
+    return sail,c,fields
+
+
+def enable_boundary(s,c):
+    source = [s[k] for k in ENABLE_READS]
+    reads = [helper_c("z"+k,c[k]) for k in ENABLE_READS[:2]]
+    enable_check("boundary",[*source,c["EDSCR_read"],c["ExceptionSyndrome"],*reads])
+
+
+def enable_transfers(s,c):
+    rows = [[s[k],helper_c("z"+k,c[k])[2]] for k in reversed(ENABLE_EXITS)]
+    return json.loads(enable_check("exits",rows))
+
+
+def enable_matrix(mode,*parts):
+    return run_checker("reconciliation/enable_matrix",[mode],parts)
+
+
+def enable_programs(s,c,cases=b"[]"):
+    from execution_helpers_paths import enable_source
+    source,generated = [],[]
+    for key in STAGES["enable"]["helpers"]:
+        source.append([key,enable_source(key,s[key])])
+        _,params,body = helper_c("z"+key,c[key])
+        generated.append([key,[[n for _,n in params],body]])
+    raw = run_checker("reconciliation/enable_decisions",[],[
+        ENABLE_FIELDS,cases,serialized(source),serialized(generated)])
+    return json.loads(raw)
+
+
+def enable_projection(s,c):
+    left,right = enable_programs(s,c,enable_matrix("cases"))
+    columns = [left[0],right[0]]
+    roots = {k:[cell[0],right[1][k][0]] for k,cell in left[1].items()}
+    counts = {k:cell[1] for k,cell in left[1].items()}
+    check(len(left[0])==173 and sum(counts.values())==2146 and
+          counts["CheckSVEEnabled"]==1871,"wrong path domain")
+    expect = enable_matrix("observations",serialized(left[2]))
+    lean = enable_matrix("table",serialized([columns,roots,json.loads(ENABLE_FIELDS)]),
+        (ENABLE/"selectors.json").read_bytes(),(ENABLE/"EnableRows.lean.in").read_bytes()).decode()
+    return left[0],roots,counts,expect,lean
+
+
+def enable_controls(s,c):
+    edits = []
+    for lang,key,before,after in STAGES["enable"]["controls"]:
+        a,b = dict(s),dict(c)
+        dst = a if lang=="Sail" else b
+        check(before in dst[key],"unused mutation "+key)
+        dst[key] = dst[key].replace(before,after)
+        try:
+            if key in ENABLE_EXITS:
+                enable_transfers(a,b)
+            else:
+                enable_programs(a,b)
+        except ValueError:
+            edits.append([lang,key,before,after])
+        else:
+            raise ValueError("accepted "+key+" "+before)
+    return edits
+
+
+def enable_inputs(a):
+    import execution_dimensions as dims
+    import inner_effects as effects
+    import terminal_boot as native
+    from execution_dimensions import abi
+    report,parent = dims.pinned(a.effects,effects.REPORT)
+    check(report["model"]==abi.dec.MODEL==native.MODEL and
+          report["operands"]==base.REPORT and report["sites"]==SITE_REPORT,"effects profile")
+    _,old = dims.pinned(a.root/"execution-operands",base.REPORT)
+    _,sites = dims.pinned(a.operands/"sites",SITE_REPORT)
+    check(all(old[k]==sites[k]==parent[k] for k in ("ExecutionRows.lean","ExecutionOperands.lean")),
+          "different operand sources")
+    run_checker("reconciliation/enable_decisions",["--sites"],
+                [sites["labels.json"],parent["calls.json"],parent["targets.json"]])
+    tree = a.packet/"inputs/new/arm-v9.4-a"
+    docs = [read(tree/k,12<<20,pin).decode() for k,pin in abi.source.pin.arm(tree,"new")[0]["inputs"]]
+    model = read(a.arm/"compiler/fixed/arm-v9.4-a/c/armv9.c",512<<20,abi.dec.MODEL)
+    programs = enable_bodies("\n".join(docs),model,abi.census.index(model))
+    driver = enable_matrix("harness",model,effects.ABI.encode(),native.reset.abi(model).encode(),
+                           (ENABLE/"el3.c.in").read_bytes())
+    return parent,programs,driver
+
+
+def enable_proofs(a,plan):
+    import inner_effects as effects
+    import terminal_boot as native
+    from execution_dimensions import abi
+    parent,(s,c,fields),driver = enable_inputs(a)
+    enable_boundary(s,c)
+    exits = enable_transfers(s,c)
+    nodes,roots,counts,expect,lean = enable_projection(s,c)
+    check(len(fields)==17,"field count")
+    edits = enable_controls(s,c)
+    files = site_sources(parent)
+    files["InnerEnable"] = (HERE/"InnerEnable.lean").read_text()
+    files["EnableRows"] = lean
+    if a.archive:
+        old = json.loads(read(a.archive/"report.json",1<<20,plan["report"]))
+        logs,program = old["logs"],old["executable"]
+        raw = read(a.archive/"el3.bin",1<<20)
+    else:
+        raw,program = native.run(a.packet,a.object,a.gmp.resolve(),a.clang.resolve(),driver,b"")
+        with TemporaryDirectory() as tmp:
+            logs = base.dispatch_audit.replay(files,Path(tmp)/"proof",a.lean_bin.resolve(),1)
+    check(expect==raw and len(raw)==768,"EL3 outcomes")
+    check(validate(files,logs)==138,"proof inventory")
+    data = {k+".lean":v.encode() for k,v in files.items()}
+    data.update({"el3.bin":raw,"el3.c":driver,"targets.json":parent["targets.json"],
+                 "calls.json":parent["calls.json"],"graph.json":serialized([nodes,roots]),
+                 "fields.json":serialized(fields)})
+    report = dict(effects=effects.REPORT,sites=SITE_REPORT,model=abi.dec.MODEL,
+                  object=native.OBJECT,executable=program,runtime=digest(serialized(
+                      base.values.runtime(a.packet))),targets=64,calls=176,el3=24,
+                  paths=counts,nodes=len(nodes),exits=exits,controls=edits,
+                  bodies=[{k:digest(v.encode()) for k,v in part.items()} for part in (s,c)],
+                  audited=138,logs=logs,files={k:digest(v) for k,v in data.items()})
+    data["report.json"] = abi.serialize(report,pretty=True)
+    publish(a,plan["report"],data)
+    print("Checked 2146 demand paths, 24 EL3 outcomes, 15 controls and 138 proof dependencies.",plan["report"])
+
+
 PRIMITIVES = HERE/"primitive_sites"
 
 
@@ -1641,9 +1781,14 @@ def main():
         p.error("expected paths for "+args.stage+" "+", ".join(plan.get("inputs",())))
     if not plan.get("label") and args.jobs is not None and args.stage != "bindings":
         p.error("this stage runs serially")
-    if args.stage != "trials" and any((args.object,args.gmp,args.clang)):
-        p.error("object, GMP and compiler paths apply only to trial replay")
-    if args.stage == "trials":
+    if args.stage not in ("trials","enable") and any((args.object,args.gmp,args.clang)):
+        p.error("object, GMP and compiler paths apply only to native trial replay")
+    if args.stage == "enable":
+        if args.out and not (args.object and args.gmp and args.lean_bin):
+            p.error("fresh replay requires --object, --gmp and --lean-bin")
+        args.clang = args.clang or Path("/usr/bin/clang")
+        enable_proofs(args,plan)
+    elif args.stage == "trials":
         if args.out and not (args.object and args.gmp):
             p.error("fresh trials require --object and --gmp")
         scalar_trials(args,plan)

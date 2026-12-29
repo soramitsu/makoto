@@ -1,6 +1,8 @@
 import Lean
 import FrameSlotControls
 import FrameSlotRelation
+import FrameHeapControls
+import FrameEventControls
 
 open Lean
 
@@ -13,7 +15,12 @@ run_cmd do
                `FramePending, `FrameCursor, `FrameCharge, `FrameStep, `FrameExecution,
                `FrameCursorControls, `FrameSlot, `FrameSlotOps, `FrameSlotCalls, `FrameSlotDriver,
                `FrameSlotStep, `FrameSlotHistory, `FrameSlotControls, `FrameSlotReflection,
-               `FrameSlotReverse, `FrameSlotExact, `FrameSlotEquivalence, `FrameSlotRelation] do
+               `FrameSlotReverse, `FrameSlotExact, `FrameSlotEquivalence, `FrameSlotRelation,
+               `FrameHeap, `FrameHeapOps, `FrameHeapAssignment, `FrameHeapRealization,
+               `FrameHeapBind, `FrameHeapReturn, `FrameHeapExecution, `FrameHeapDriver,
+               `FrameHeapLift, `FrameHeapPaths, `FrameHeapCounts, `FrameHeapControls,
+               `FrameEventStack, `FrameEventDispatch, `FrameEventPass, `FrameEventHistory,
+               `FrameEventControls] do
     let some i := env.getModuleIdx? mod | throwError "missing module {mod}"
     let some data := env.header.moduleData[i]? | throwError "missing declarations in {mod}"
     let before := checked.size
@@ -47,7 +54,25 @@ run_cmd do
                `Storage.dispatchView, `Storage.stepView, `Storage.unavailable, `Storage.liftStep,
                `Storage.execution, `Storage.sameValues, `Storage.refused, `Storage.reconstruct,
                `Storage.complete, `Storage.equivalence, `Storage.recover, `Storage.recoverHistory,
-               `Storage.recoverCalls] do
+               `Storage.recoverCalls, `Storage.Memory.Keeps.stack, `Storage.Memory.Free.write,
+               `Storage.Memory.snapshot, `Storage.Memory.mutated, `Storage.Memory.extracted,
+               `Storage.Memory.detaches, `Storage.Memory.exclusive, `Storage.Memory.assignment,
+               `Storage.Memory.step, `Storage.Memory.unused, `Storage.Memory.realize,
+               `Storage.Memory.protectedArgument, `Storage.Memory.bindSlots, `Storage.Memory.call,
+               `Storage.Memory.restoreRead, `Storage.Memory.finishRead, `Storage.Memory.ret,
+               `Storage.Memory.dispatch, `Storage.Memory.advance, `Storage.Memory.initialRead,
+               `Storage.Memory.tagged, `Storage.Memory.bindExists, `Storage.Memory.dispatchExists,
+               `Storage.Memory.transition, `Storage.Memory.projectedUnique, `Storage.Memory.blocked,
+               `Storage.Memory.histories, `Storage.Memory.indexed,
+               `Storage.Memory.delta, `Storage.Memory.sole, `Storage.Memory.copyOnWrite,
+               `Storage.Memory.transferred, `Storage.Memory.cloned, `Storage.Memory.promoted,
+               `Storage.Memory.detached, `Storage.Memory.Samples.count, `Storage.Memory.Samples.inPlace,
+               `Storage.Memory.Samples.ownersAtStart, `Storage.Memory.Samples.choice,
+               `Storage.Memory.Events.popped, `Storage.Memory.Events.noCallAtLimit,
+               `Storage.Memory.Events.dispatch, `Storage.Memory.Events.split, `Storage.Memory.Events.one,
+               `Storage.Memory.Events.transition, `Storage.Memory.Events.passes, `Storage.Memory.Events.returns,
+               `Storage.Memory.Events.histories, `Storage.Memory.Events.indexed,
+               `Storage.Memory.Events.Trials.path, `Storage.Memory.Events.Trials.count] do
     unless checked.contains (`NativeProof.Frames ++ key) do
       throwError "missing theorem NativeProof.Frames.{key}"
   logInfo m!"Audited {checked.size} theorem declarations."

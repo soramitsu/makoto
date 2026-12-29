@@ -8,7 +8,11 @@ trap 'exit 1' HUP INT TERM
 fail() { printf 'Record vectors check failed (%s)\n' "$1" >&2; exit 1; }
 build() {
     "$1" < "$2" > "$work/test.c" || fail "$2"
-    cc -std=c11 -Werror=return-type -O1 "$work/test.c" -o "$work/test"
+    set -- -std=c11 -Werror=return-type -Werror=incompatible-pointer-types -O1
+    if [ "${SANITIZE:-0}" = 1 ]; then
+        set -- "$@" -fsanitize=address,undefined -fno-sanitize-recover=all
+    fi
+    "${CC:-cc}" "$@" "$work/test.c" -o "$work/test"
 }
 mutate() {
     sed "$1" "$work/main.mkt" > "$work/bad.mkt"
@@ -16,9 +20,11 @@ mutate() {
 }
 reject() {
     mutate "$1"
-    rc=0
-    "$checked" < "$work/bad.mkt" > "$work/bad.c" 2> "$work/err" || rc=$?
-    [ "$rc" -eq 1 ] || fail "$1"
+    for tool in "$seed" "$checked"; do
+        rc=0
+        "$tool" < "$work/bad.mkt" > "$work/bad.c" 2> "$work/err" || rc=$?
+        [ "$rc" -eq 1 ] || fail "$tool $1"
+    done
 }
 cat > "$work/main.mkt" <<'MKT'
 #[derive(Copy)] struct Cell { n: usize, flag: bool }
@@ -69,7 +75,7 @@ fn main() uses alloc {
     assert total(&cells[0..1]) == 3;
     assert total(&cells) == 12;
     let table = Table { rows: cells };
-    assert table.rows.len() == 2;
+    assert table.rows.len() == 2 && table.rows[0].n == 3;
     let last = table.rows[1];
     assert last.n == 9;
 }

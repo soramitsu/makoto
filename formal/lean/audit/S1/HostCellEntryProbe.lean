@@ -1,3 +1,4 @@
+import HostCellEntryStreams
 import HostCellEntryDecisions
 import TaskSelectionExample
 
@@ -10,8 +11,9 @@ set_option maxRecDepth 8192
 private def bad {α : Type} (msg : String) : IO α :=
   throw (IO.userError ("Constructor entry " ++ msg))
 
-private def staged (p : Schema.Program) (o : Heap.Oracle) : IO Unit := do
-  let a := Entry.original o
+private def staged (p : Schema.Program) (o : Heap.Oracle)
+    (replies := inputsAt 1) : IO Unit := do
+  let a := Entry.Transcript.input o replies
   let some f := p.fns[10]? | bad "function"
   let some c := Raw.beginAt Raw.machine p 10 | bad "initial control"
   let some t := Calls.prepare p f [] | bad "arguments"
@@ -161,6 +163,27 @@ private def refusals (p : Schema.Program) : IO Unit := do
     unless why == err && j == k && time == ticks do bad "changed refusal"
   IO.println "Combined entry checked 32 routes and 5 ordinary refusals."
 
+private def alternate (status : Int) : Machine.Tape emptyObs := fun n site =>
+  if n < 2 ∧ site.call.op = .listen then inputsAt status 3 site else inputsAt 1 n site
+
+private def histories (bs : List UInt8) : IO Unit := do
+  let some (p,_,x) := inspected bs | bad "scheduled transcript"
+  let [_,_,(site,_)] := x.log | bad "request count"
+  for status in [77,88] do
+    let rs := alternate status
+    unless (rs 0 site).val.status == status && (inputsAt 1 0 site).val.status != status &&
+        (unused rs x.log 0 site).val.status == 1 do bad "unused reply"
+    for k in [:4] do
+      let o := fun i : Nat => if i == 0 then k % 2 == 1 else decide (k ≥ 2)
+      staged p o rs
+    let early := input grant (inputsAt (-status))
+    if (Entry.enter p early).isSome then bad "failed listen handed off"
+    let other := input grant (fun n a =>
+      if n < 3 then inputsAt 1 n a else inputsAt status n a)
+    let some q := Entry.enter p other | bad "missing alternate handoff"
+    unless (q.data.host.tape 0 site).val.status == status do bad "lost unconsumed tape"
+  IO.println "Matching listener histories completed 8 schedules. Refused 2 changed replies and detected 2 changed suffixes."
+
 def main (args : List String) : IO Unit := do
   let [file] := args | bad "expected reviewed Echo Core"
   let bs := (← IO.FS.readBinFile file).data.toList
@@ -194,3 +217,4 @@ def main (args : List String) : IO Unit := do
   IO.println "Task costs checked 12 constructor and publication steps at 2 rates, with 24 stale ticks rejected."
   unless Tasks.Selection.Terminal.Example.check do bad "scheduler model"
   IO.println "Scheduler replay checked 3 Echo exits, 6 model outcomes and 12 disabled traces."
+  histories bs

@@ -26,14 +26,40 @@ while read -r job plan audit; do
     "$bin" audit "$job" >audit.lean
     printf '%s  plan.json\n%s  audit.lean\n' "$plan" "$audit" | shasum -a 256 -c - >/dev/null
 done <"$here/cases.tsv"
-printf 'Echo rounds completed at ticks 27, 106 and 300 in both orders.\nEcho rounds checked split input, wraparound and 36 refused continuations.\nEcho worker rights: 6 complete releases, 12 occupied slots and 12 wrong handles refused.\nEcho worker ownership matched 26 prefixes and detected 18 edited task tables.\n' >rounds
+printf 'Echo rounds completed at ticks 27, 106 and 300 in both orders.\nEcho rounds checked split input, wraparound and 36 refused continuations.\nEcho worker rights: 6 complete releases, 12 occupied slots and 12 wrong handles refused.\nEcho worker ownership matched 26 prefixes and detected 18 edited task tables.\nEcho interleaving checked 13 parent conversions, 26 cutoffs and 3 resumed completions.\nEcho worker replay refused 5 live selections at zero budget or after a counter update.\nEcho deadlines checked 4 launch limits, 6 caller return limits and 6 exact seven-tick endings.\n' >rounds
 "$bin" probe echo-worker-clock HostCellContinuousRoundsProbe rounds >result
 test "$(cat result)" = ok
 reject probe echo-dispatch HostCellContinuousRoundsProbe rounds
+sed 's/6 exact seven-tick endings/5 exact seven-tick endings/' rounds >bad
+reject probe echo-worker-clock HostCellContinuousRoundsProbe bad
+sed 's/26 cutoffs/25 cutoffs/' rounds >bad
+reject probe echo-worker-clock HostCellContinuousRoundsProbe bad
+sed 's/5 live selections/4 live selections/' rounds >bad
+reject probe echo-worker-clock HostCellContinuousRoundsProbe bad
 sed 's/26 prefixes/25 prefixes/' rounds >bad
 reject probe echo-worker-clock HostCellContinuousRoundsProbe bad
 sed 's/12 occupied slots/11 occupied slots/' rounds >bad
 reject probe echo-worker-clock HostCellContinuousRoundsProbe bad
+printf '%s\n' 'Echo closure checked 14 schedules, 4 capture edits, 2 missing bodies and 8 release refusals.' >closure_entry
+"$bin" probe echo-worker-clock HostCellRelayEntryProbe closure_entry >result
+test "$(cat result)" = ok
+sed 's/14 schedules/13 schedules/' closure_entry >bad
+reject probe echo-worker-clock HostCellRelayEntryProbe bad
+printf '%s\n' 'Echo setup checked 16 suffix changes, 12 terminal denials, 4 publications and 16 earlier cutoffs.' >suffix
+"$bin" probe echo-worker-clock HostCellEntrySuffixProbe suffix >result
+test "$(cat result)" = ok
+sed 's/12 terminal/11 terminal/' suffix >bad
+reject probe echo-worker-clock HostCellEntrySuffixProbe bad
+printf '%s\n' 'Echo entry checked 4 allocation denials, 4 declined spawns and 8 service entries at turns 41 and 42.' >origin
+"$bin" probe echo-worker-clock HostCellRelayOriginProbe origin >result
+test "$(cat result)" = ok
+sed 's/8 service/7 service/' origin >bad
+reject probe echo-worker-clock HostCellRelayOriginProbe bad
+printf '%s\n' 'Echo streams checked 2 unread suffixes, 8 worker entries, 4 declined spawns and 2 changed accept replies.' >streams
+"$bin" probe echo-worker-clock HostCellRelayStreamsProbe streams >result
+test "$(cat result)" = ok
+sed 's/4 declined/3 declined/' streams >bad
+reject probe echo-worker-clock HostCellRelayStreamsProbe bad
 sed 's/106/105/' rounds >bad
 reject probe echo-worker-clock HostCellContinuousRoundsProbe bad
 printf '%s\n' 'Constructor entry: 8 handoffs, 8 ordinary refusals and 8 rejected changes.' \
@@ -43,12 +69,15 @@ printf '%s\n' 'Constructor entry: 8 handoffs, 8 ordinary refusals and 8 rejected
     'Startup limits checked 32 budget pairs with 24 limits, 4 returns and 4 handoffs.' \
     'Combined entry checked 32 routes and 5 ordinary refusals.' \
     'Task costs checked 12 constructor and publication steps at 2 rates, with 24 stale ticks rejected.' \
-    'Scheduler replay checked 3 Echo exits, 6 model outcomes and 12 disabled traces.' >constructor
+    'Scheduler replay checked 3 Echo exits, 6 model outcomes and 12 disabled traces.' \
+    'Matching listener histories completed 8 schedules. Refused 2 changed replies and detected 2 changed suffixes.' >constructor
 "$bin" probe echo-worker-clock HostCellEntryProbe constructor >result
 test "$(cat result)" = ok
 sed 's/3 clean exits/4 clean exits/' constructor >bad
 reject probe echo-worker-clock HostCellEntryProbe bad
 sed 's/12 returns/11 returns/' constructor >bad
+reject probe echo-worker-clock HostCellEntryProbe bad
+sed 's/2 changed suffixes/1 changed suffixes/' constructor >bad
 reject probe echo-worker-clock HostCellEntryProbe bad
 sed 's/12 disabled traces/11 disabled traces/' constructor >bad
 reject probe echo-worker-clock HostCellEntryProbe bad

@@ -61,6 +61,7 @@ collect() {
     mkdir "$dest"
     cp "$kernel" "$dest/kernel.rs"
     cp "$s1/frame_raw_records.lean.inc" "$dest/FrameRawRecords.lean"
+    cp "$s1/frame_raw_events.lean.inc" "$dest/FrameRawEventTrials.lean"
     if [[ $scalar ]]; then
         cp "$s1/frame_raw_scalar.lean.inc" "$dest/FrameRawScalar.lean"
         cp "$s1/frame_raw_release.lean.inc" "$dest/FrameRawRelease.lean"
@@ -84,17 +85,17 @@ collect() {
 }
 collect "$logs/core"
 cp "$logs/core/check.lean" "$logs/check.lean"
-printf '%s\n' FrameRawCases FrameRawObserved FrameRawProjection > "$logs/roots"
+printf '%s\n' FrameRawCases FrameRawObserved FrameRawProjection FrameVectorExact > "$logs/roots"
 if [[ $scalar ]]; then echo FrameRawPackage >> "$logs/roots"; fi
 "$S1_PACKAGE" layers "$logs/roots" "$s1" "$tree" > "$logs/all"
-cp "$logs/core/FrameRawPinned.lean" "$logs/core/FrameRawRecords.lean" "$tree/"
+cp "$logs/core/FrameRawPinned.lean" "$logs/core/FrameRawRecords.lean" "$logs/core/FrameRawEventTrials.lean" "$tree/"
 if [[ $scalar ]]; then cp "$logs/core/FrameRawScalar.lean" "$logs/core/FrameRawRelease.lean" "$tree/"; fi
 : > "$logs/layers"
 : > "$logs/parents"
 while IFS= read -r level; do
     layer=''
     for module in $level; do
-        if [[ $module != FrameRaw* && $module != audit.NativeProof.RuntimeOperators &&
+        if [[ $module != FrameRaw* && $module != FrameVector* && $module != audit.NativeProof.RuntimeOperators &&
               $module != audit.NativeProof.RuntimeRaw && ${#checked[@]} -gt 0 ]]; then
             echo "$module" >> "$logs/parents"
         else
@@ -103,7 +104,7 @@ while IFS= read -r level; do
     done
     if [[ $layer ]]; then echo "${layer# }" >> "$logs/layers"; fi
 done < "$logs/all"
-printf '%s\n' FrameRawPinned FrameRawRecords >> "$logs/layers"
+printf '%s\n' FrameRawPinned FrameRawRecords FrameRawEventTrials >> "$logs/layers"
 if [[ $scalar ]]; then echo 'FrameRawScalar FrameRawRelease' >> "$logs/layers"; fi
 if (( ${#checked[@]} )); then
     bash "$pkg/reuse.sh" "$tree" "$logs/parents" "${checked[@]}"
@@ -142,7 +143,7 @@ while IFS= read -r level; do
     done
 done < "$logs/all"
 cat "$logs/audit"
-echo 'Pinned all four kernel functions. Proved and matched twelve Rust verdicts and statement counts.'
+echo 'Pinned all four kernel functions. Both drivers matched twelve Rust verdicts and statement counts.'
 if [[ $route ]]; then
     echo "Matched all $(wc -l < "$logs/release/requests") generated matrix calls for the $route package."
 fi

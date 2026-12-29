@@ -1,0 +1,152 @@
+// Compare Sail tokens to independently specified setup and continuation
+// arms. Whitespace can vary within a fragment, but its digest covers the
+// original bytes and the continuation boundary keeps its indentation.
+use std::bytes::equal;
+use std::bytes::find;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::source_text::words;
+use std::sha256::hex;
+
+fn alignment(out: &mut Writer) uses alloc {
+    put(&mut out,b"if setsize != Zeros(64) & not_bool(IsAligned__1(toaddress, TAG_GRANULE)) then { ");
+    put(&mut out,b"AArch64_Abort(toaddress, AlignmentFault(accdesc)) }; ");
+    put(&mut out,b"if not_bool(IsAligned__1(setsize, TAG_GRANULE)) then { ");
+    put(&mut out,b"AArch64_Abort(toaddress, AlignmentFault(accdesc)) }; ");
+}
+
+fn setup(k: u8) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"if stage == MOPSStage_Prologue then { if ");
+    if k == 0 {
+        put(&mut out,b"cpysize[63 .. 55] != 0b000000000 then { cpysize = 0x007FFFFFFFFFFFFF }; ");
+        put(&mut out,b"forward : bool = undefined; ");
+        put(&mut out,b"if UInt(fromaddress[55 .. 0]) > UInt(toaddress[55 .. 0]) & ");
+        put(&mut out,b"UInt(fromaddress[55 .. 0]) < UInt(toaddress[55 .. 0] + cpysize[55 .. 0]) then { ");
+        put(&mut out,b"forward = true } else if UInt(fromaddress[55 .. 0]) < UInt(toaddress[55 .. 0]) & ");
+        put(&mut out,b"UInt(fromaddress[55 .. 0] + cpysize[55 .. 0]) > UInt(toaddress[55 .. 0]) then { ");
+        put(&mut out,b"forward = false } else { forward = MemCpyDirectionChoice(fromaddress, toaddress, cpysize) }; ");
+    } else if k == 1 {
+        put(&mut out,b"[cpysize[63]] == 0b1 then { cpysize = 0x7FFFFFFFFFFFFFFF }; ");
+    } else if k == 2 {
+        put(&mut out,b"[setsize[63]] == 0b1 then { setsize = 0x7FFFFFFFFFFFFFFF }; ");
+    } else {
+        put(&mut out,b"[setsize[63]] == 0b1 then { setsize = 0x7FFFFFFFFFFFFFF0 }; ");
+        alignment(&mut out);
+    }
+    put(&mut out,b"if supports_option_a then { nzcv = 0b0000; ");
+    if k == 0 { put(&mut out,b"if forward then { "); }
+    if k < 2 {
+        put(&mut out,b"toaddress = toaddress + cpysize; fromaddress = fromaddress + cpysize; ");
+        put(&mut out,b"cpysize = Zeros(64) - cpysize");
+    } else {
+        put(&mut out,b"toaddress = toaddress + setsize; setsize = Zeros(64) - setsize");
+    }
+    if k == 0 {
+        put(&mut out,b" }; () } else { if not_bool(forward) then { ");
+        put(&mut out,b"toaddress = toaddress + cpysize; fromaddress = fromaddress + cpysize; ");
+        put(&mut out,b"nzcv = 0b1010 } else { nzcv = 0b0010 } };");
+    } else { put(&mut out,b" } else { nzcv = 0b0010 };"); }
+    finish(out)
+}
+
+fn mismatch(out: &mut Writer, cpy: bool, wrong: bool, last: bool) uses alloc {
+    put(&mut out,b"let wrong_option : bool = ");
+    if wrong { put(&mut out,b"true; let from_epilogue : bool = stage == MOPSStage_Epilogue; "); }
+    else if last { put(&mut out,b"false; let from_epilogue : bool = true; "); }
+    else { put(&mut out,b"false; let from_epilogue : bool = false; "); }
+    if cpy { put(&mut out,b"MismatchedMemCpyException(supports_option_a, d, s, n, "); }
+    else { put(&mut out,b"MismatchedMemSetException(supports_option_a, d, s, n, "); }
+    put(&mut out,b"wrong_option, from_epilogue, options_name");
+    if !cpy { put(&mut out,b", is_setg"); }
+    put(&mut out,b")");
+}
+
+fn continuation(k: u8) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    let cpy = k < 2;
+    if !cpy {
+        put(&mut out,b"let postsize : bits(64) = SETPostSizeChoice(toaddress, setsize, is_setg); ");
+        put(&mut out,b"assert([postsize[63]] == [setsize[63]] | postsize == Zeros(64)); ");
+        if k == 3 { put(&mut out,b"assert(postsize[3 .. 0] == 0b0000); "); }
+    }
+    put(&mut out,b"let zero_size_exceptions : bool = ");
+    if cpy { put(&mut out,b"MemCpyZeroSizeCheck(); if zero_size_exceptions | SInt(cpysize) != 0 then { "); }
+    else { put(&mut out,b"MemSetZeroSizeCheck(); if zero_size_exceptions | SInt(setsize) != 0 then { "); }
+    put(&mut out,b"if supports_option_a then { if [nzcv[1]] == 0b1 then { ");
+    mismatch(&mut out,cpy,true,false);
+    put(&mut out,b" }; () } else { if [nzcv[1]] == 0b0 then { ");
+    mismatch(&mut out,cpy,true,false);
+    put(&mut out,b" }; () } }; ");
+    if cpy {
+        put(&mut out,b"let postsize : bits(64) = CPYPostSizeChoice(toaddress, fromaddress, cpysize); ");
+        put(&mut out,b"assert([postsize[63]] == [cpysize[63]] | SInt(postsize) == 0); ");
+    }
+    put(&mut out,b"if stage == MOPSStage_Main then { ");
+    if cpy {
+        put(&mut out,b"stagecpysize = cpysize - postsize; ");
+        put(&mut out,b"if MemCpyParametersIllformedM(toaddress, fromaddress, cpysize) then { ");
+    } else {
+        put(&mut out,b"stagesetsize = setsize - postsize; ");
+        put(&mut out,b"if MemSetParametersIllformedM(toaddress, setsize, is_setg) then { ");
+    }
+    mismatch(&mut out,cpy,false,false);
+    put(&mut out,b" }; () } else { ");
+    if cpy {
+        put(&mut out,b"stagecpysize = postsize; if cpysize != postsize | ");
+        put(&mut out,b"MemCpyParametersIllformedE(toaddress, fromaddress, cpysize) then { ");
+    } else {
+        put(&mut out,b"stagesetsize = postsize; if setsize != postsize | ");
+        put(&mut out,b"MemSetParametersIllformedE(toaddress, setsize, is_setg) then { ");
+    }
+    mismatch(&mut out,cpy,false,true);
+    put(&mut out,b" }; () }");
+    if k == 3 {
+        put(&mut out,b"; ");
+        alignment(&mut out);
+        put(&mut out,b"()");
+    }
+    finish(out)
+}
+
+pub fn check(kind: &[u8], text: &[u8]) -> Option<Vec<u8>> {
+    if kind.len() == 0 || text.len() == 0 { return None; }
+    let k = if equal(&kind,b"cpy") { 0u8 } else if equal(&kind,b"cpyf") { 1u8 }
+            else if equal(&kind,b"set") { 2u8 } else if equal(&kind,b"setg") { 3u8 }
+            else { return None; };
+    let p = find(&text,b"if stage == MOPSStage_Prologue then {",0);
+    let q = if k < 2 {
+        find(&text,b"stagecpysize = CPYPreSizeChoice(toaddress, fromaddress, cpysize);",p)
+    } else {
+        find(&text,b"stagesetsize = SETPreSizeChoice(toaddress, setsize, is_setg);",p)
+    };
+    if p >= q || q >= text.len() { return None; }
+    let prologue = setup(k)?;
+    let before = words(&text[p..q])?;
+    if !equal(&before,&prologue) { return None; }
+    let outer = find(&text,b"    if stage == MOPSStage_Prologue then {",0);
+    let marker = find(&text,b"\n    } else {\n",outer);
+    if marker >= text.len() || text.len()-marker < 14 { return None; }
+    let a = marker+13;
+    let b = find(&text,b"\n    };",a);
+    if a >= b || b >= text.len() { return None; }
+    let guard = continuation(k)?;
+    let after = words(&text[a..b])?;
+    if !equal(&after,&guard) { return None; }
+    let first = hex(&text[p..q]);
+    let second = hex(&text[a..b]);
+    let limit = if k == 0 { 36028797018963967u64 } else if k == 3 { 9223372036854775792u64 }
+                else { 9223372036854775807u64 };
+    let mut out = writer();
+    put(&mut out,b"[{\"code\":\"");
+    put(&mut out,&first);
+    put(&mut out,b"\",\"limit\":");
+    number(&mut out,limit);
+    put(&mut out,b"},\"");
+    put(&mut out,&second);
+    put(&mut out,b"\"]\n");
+    finish(out)
+}

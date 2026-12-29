@@ -7,6 +7,7 @@ usage() {
     echo 'usage: failure_flow.sh [--mode flow] IMAGE OUT CONTROL GUARDS'
     echo '       failure_flow.sh --mode canaries IMAGE OUT'
     echo '       failure_flow.sh --mode reload IMAGE CORE OUT'
+    echo '       failure_flow.sh --mode {initial,frame,sha-fixtures,final,digest} IMAGE CORE OUT'
     echo '       failure_flow.sh --mode {bodies,normal} IMAGE CORE OUT GUARDS'
     echo '       failure_flow.sh --mode linked FLOW GUARDS CONTROL OUT'
     echo '       failure_flow.sh --mode typed FLOW LINKED GUARDS CONTROL OUT'
@@ -33,7 +34,7 @@ while [ "$n" -gt 0 ]; do
 done
 case "$mode" in
     canaries) [ "$#" = 2 ] || bad; image=$1; out=$2 ;;
-    reload) [ "$#" = 3 ] || bad; image=$1; core=$2; out=$3 ;;
+    initial|frame|sha-fixtures|final|digest|reload) [ "$#" = 3 ] || bad; image=$1; core=$2; out=$3 ;;
     bodies|normal) [ "$#" = 4 ] || bad; image=$1; core=$2; out=$3; guards=$(absolute "$4") ;;
     flow) [ "$#" = 4 ] || bad; image=$1; out=$2; control=$(absolute "$3"); guards=$(absolute "$4") ;;
     linked) [ "$#" = 4 ] || bad; flow=$(absolute "$1"); guards=$(absolute "$2"); control=$(absolute "$3"); out=$4 ;;
@@ -51,7 +52,10 @@ observer=${MAKOTO_GUARD_OBSERVER:-$(literal_build release/guard_observer)}
 if [ "$mode" = flow ]; then
     generator=${MAKOTO_GUARD_INVENTORY:-$(literal_build release/guard_inventory)}
 else
-    generator=${MAKOTO_GUARD_GOALS:-$(literal_build release/guard_goals)}
+    case "$mode" in
+        initial|frame|sha-fixtures|final|digest) ;;
+        *) generator=${MAKOTO_GUARD_GOALS:-$(literal_build release/guard_goals)} ;;
+    esac
 fi
 if [ "$mode" = bodies ]; then
     inventory=${MAKOTO_GUARD_INVENTORY:-$(literal_build release/guard_inventory)}
@@ -134,9 +138,14 @@ if [ -n "${image:-}" ]; then
     if [ "$mode" = flow ]; then check=closed; fi
     "$observer" "$check" >observed
 fi
-input_mode=$mode
-if [ "$mode" = bodies ]; then input_mode=reload; fi
-"$observer" "$input_mode" >input
+case "$mode" in
+    initial|frame|sha-fixtures|final|digest)
+        "$observer" reload >input
+        sh "$release/guard_entries/observe.sh" "$mode" "$out"
+        exit 0 ;;
+    bodies) "$observer" reload >input ;;
+    *) "$observer" "$mode" >input ;;
+esac
 case "$mode" in
     canaries)
         package=$release/guard_goals

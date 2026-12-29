@@ -15,10 +15,21 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[3]
-PROOF = "DataErasedVarintPublicRoundtrip"
+PROOFS = ("DataErasedVarintPublicRoundtrip", "DataErasedEvidence")
 PARENTS = ("DataBytes", "DataGoalReturn", "DataCallPlaces", "DataGoalMeaning")
 TARGETS = (
     "joined",
+    "Choice.guarded",
+    "Choice.exhaustive",
+    "Choice.tagHit",
+    "Choice.selected",
+    "Choice.coveredSlot",
+    "Choice.finished",
+    "Choice.covered",
+    "Scoped.proved",
+    "Named.guarded",
+    "Named.emitted",
+    "Named.checked",
     "checked",
     "valid",
     "erased",
@@ -86,6 +97,26 @@ TARGETS = (
     "Interleaved.Table.effectEq",
     "Interleaved.Table.pairedTable",
     "Interleaved.Table.entry",
+    "Interleaved.Table.Compatible.carry",
+    "Interleaved.Table.Compatible.field",
+    "Interleaved.Table.Compatible.names",
+    "Interleaved.Table.Compatible.mean",
+    "Interleaved.Table.Compatible.pre",
+    "Interleaved.Table.Compatible.post",
+    "Interleaved.Table.Compatible.sem",
+    "Interleaved.Table.Compatible.valid",
+    "Interleaved.Table.Compatible.all",
+    "Interleaved.Table.entries",
+    "Interleaved.Table.originalVerified",
+    "Interleaved.Table.allVerified",
+    "Interleaved.Table.originalSafe",
+    "Interleaved.Table.safeVerified",
+    "Interleaved.Table.packageCorrect",
+    "Interleaved.Table.correctBytes",
+    "Interleaved.Table.packageVerified",
+    "Interleaved.Table.Evidence.valid",
+    "Interleaved.Table.Evidence.verified",
+    "Interleaved.Table.Evidence.direct",
     "Interleaved.Table.followsCode",
     "Interleaved.Table.calleeSlots",
     "Interleaved.Table.correct",
@@ -130,11 +161,17 @@ TARGETS = (
     "Decimal.result",
     "Decimal.verified",
     "Universal.Ready.extend",
+    "Universal.Ready.join",
+    "Universal.gathered",
     "Universal.universal",
     "Universal.justified",
     "Universal.guardedConclusion",
     "Universal.exported",
+    "Universal.representative",
+    "Universal.layerSound",
+    "Universal.nested",
     "Universal.generated",
+    "Universal.excluded",
     "Universal.components",
     "Universal.valid",
     "Universal.allRows",
@@ -313,14 +350,25 @@ def replay(tree, proof, jobs):
     calls = driver("s1_calls", tree)
     logs = tree / "logs"
     logs.mkdir()
-    roots = write_names(logs / "parents", PARENTS)
-    listing = subprocess.check_output(
-        [package, "collect", roots, HERE, tree], encoding="utf-8"
-    )
-    parents = dict(line.split() for line in listing.splitlines())
+
+    def imports(label, names):
+        roots = write_names(logs / label, names)
+        listing = subprocess.check_output(
+            [package, "collect", roots, HERE, tree], encoding="utf-8"
+        )
+        return dict(line.split() for line in listing.splitlines())
+
+    parents = imports("parents", (*PARENTS, "DataPackage"))
+    reused = {}
     if proof is not None:
-        # A trusted object is usable only with its entire unchanged import tree.
-        for rel in parents.values():
+        # Older caches have the byte and call layers alone. Recompile the
+        # package layers unless their entire import tree can be checked.
+        reused = (
+            parents
+            if (proof / "DataPackage.olean").is_file()
+            else imports("base", PARENTS)
+        )
+        for rel in reused.values():
             path = proof / rel
             require(
                 path.read_bytes() == (tree / rel).read_bytes(), "changed parent " + rel
@@ -335,7 +383,7 @@ def replay(tree, proof, jobs):
         + "def erasedRows := shown\n"
     )
     (tree / "ErasedPrinter.lean").write_text(printer, encoding="utf-8")
-    schedule = write_names(logs / "schedule", [PROOF, "ErasedPrinter"])
+    schedule = write_names(logs / "schedule", [*PROOFS, "ErasedPrinter"])
     layers = subprocess.check_output(
         [package, "layers", schedule, HERE, tree], encoding="utf-8"
     ).splitlines()
@@ -344,17 +392,24 @@ def replay(tree, proof, jobs):
     for layer in layers:
         batch = []
         for name in layer.split():
-            if name not in parents or proof is None:
+            if name not in reused:
                 batch.append(name)
             if name not in parents and name != "ErasedPrinter":
                 modules.append(name)
         if batch:
             fresh.append(" ".join(batch))
     write_names(logs / "layers", fresh)
-    roots = write_names(logs / "roots", [PROOF])
+    roots = write_names(logs / "roots", PROOFS)
     selected = write_names(logs / "modules", modules)
     targets = write_names(
-        logs / "targets", ("Makoto.S1.Raw.Full.Goal.Erased." + name for name in TARGETS)
+        logs / "targets",
+        [
+            *("Makoto.S1.Raw.Full.Goal.Erased." + name for name in TARGETS),
+            "Makoto.S1.Raw.Full.Calls.Extend.reachLimit",
+            "Makoto.S1.Raw.Full.Calls.Extend.performLimit",
+            "Makoto.S1.Raw.Full.Calls.Extend.executeLimit",
+            "Makoto.S1.Raw.Full.Calls.Extend.enterLimit",
+        ],
     )
     audit = subprocess.check_output([calls, "theorems", roots, selected, targets])
     (logs / "check.lean").write_bytes(audit)
@@ -487,7 +542,24 @@ def interleaved_edits(tree, compiled):
 
 
 def production(
-    tree, jobs, prost, echo, fixture, branch, amount, mixed, nested, universal
+    tree,
+    jobs,
+    prost,
+    echo,
+    fixture,
+    branch,
+    amount,
+    mixed,
+    nested,
+    universal,
+    branched,
+    patterns,
+    scoped,
+    deep,
+    finite,
+    named,
+    contracts,
+    limited,
 ):
     source = tree / "source"
     source.mkdir()
@@ -536,6 +608,14 @@ def production(
         (prost, ["9", "10", "11", "12", "15", "17"]),
         (universal, ["5", "6"]),
         (prost, ["21", "47"]),
+        (branched, ["5"]),
+        (patterns, ["5"]),
+        (scoped, ["5"]),
+        (deep, ["5"]),
+        (finite, ["5"]),
+        (named, ["5"]),
+        (contracts, ["5", "6", "7"]),
+        (limited, ["5"]),
         (prost, ["20"]),
         (prost, ["7", "8", "23", "30", "31"]),
     ]:
@@ -565,15 +645,56 @@ def check(args):
     mixed = compile_package(tree, compiler, "ghostmatch", "DataErasedMatch")
     nested = compile_package(tree, compiler, "ghosttable", "DataErasedTable")
     universal = compile_package(tree, compiler, "ghostforall", "DataErasedForall")
+    branched = compile_package(tree, compiler, "ghosttree", "DataErasedTree")
+    patterns = compile_package(tree, compiler, "ghostchoice", "DataErasedChoice")
+    scoped = compile_package(tree, compiler, "ghostlocals", "DataErasedLocals")
+    deep = compile_package(tree, compiler, "ghostdeep", "DataErasedDeep")
+    finite = compile_package(tree, compiler, "ghostfinite", "DataErasedFinite")
+    named = compile_package(tree, compiler, "ghostnamed", "DataErasedNamed")
+    contracts = compile_package(tree, compiler, "ghostorig", "DataErasedOriginal")
+    limited = compile_package(tree, compiler, "ghostsafe", "DataErasedSafety")
     original = (prost, amount, echo, fixture)
     changes = list(edits(tree, fixture))
     mixed_changes = list(interleaved_edits(tree, mixed))
     files = {
         p: p.read_bytes()
-        for p in (*original, branch, mixed, nested, universal, *changes, *mixed_changes)
+        for p in (
+            *original,
+            branch,
+            mixed,
+            nested,
+            universal,
+            branched,
+            patterns,
+            scoped,
+            deep,
+            finite,
+            named,
+            contracts,
+            limited,
+            *changes,
+            *mixed_changes,
+        )
     }
     expected = production(
-        tree, args.jobs, prost, echo, fixture, branch, amount, mixed, nested, universal
+        tree,
+        args.jobs,
+        prost,
+        echo,
+        fixture,
+        branch,
+        amount,
+        mixed,
+        nested,
+        universal,
+        branched,
+        patterns,
+        scoped,
+        deep,
+        finite,
+        named,
+        contracts,
+        limited,
     )
     rows = execute(tree, "DataErasedProbe.lean", *original)
     runtime = execute(
@@ -605,13 +726,55 @@ def check(args):
         execute(tree, "DataErasedDecimalProbe.lean", amount) == [digits],
         "decimal width verification changed",
     )
-    forall = execute(tree, "DataErasedForallProbe.lean", universal, prost)
+    forall = execute(
+        tree,
+        "DataErasedForallProbe.lean",
+        universal,
+        prost,
+        branched,
+        patterns,
+        scoped,
+        deep,
+        finite,
+        named,
+    )
     assertions = (
         "13 goals proved, 2 verified entries, 10 matched returns, 30 matched limits, "
         "13 false claims, 10 missing contexts, 2 unsupported reads and 13 decoded edits rejected, "
-        "44 proST rows"
+        "44 proST rows, 16 nested goals proved with 5 matched returns, 15 limits, "
+        "16 false claims, 14 stripped contexts and 10 decoded edits rejected, "
+        "14 match goals proved with 5 matched returns, 15 limits, 14 false claims, "
+        "12 stripped contexts and 11 decoded edits rejected, "
+        "12 local goals proved with 5 matched returns, 15 limits, 12 false claims, "
+        "10 stripped contexts and 10 decoded edits rejected, "
+        "8 deep goals proved with 5 matched returns, 15 limits, 8 false claims, "
+        "6 stripped contexts and 10 decoded edits rejected, "
+        "9 finite match goals proved with 5 matched returns, 15 limits, 9 false claims, "
+        "7 stripped contexts and 14 decoded edits rejected, "
+        "11 named goals proved with 5 matched returns, 15 limits, 11 false claims, "
+        "9 stripped contexts and 14 decoded edits rejected"
     )
     require(forall and forall[-1] == assertions, "universal assertion results changed")
+    entries = execute(tree, "DataErasedOriginalProbe.lean", contracts)
+    restored = (
+        "10 goals proved, 3 entries, 11 matched returns, 33 matched limits, "
+        "10 false claims, 9 missing contexts, 10 decoded edits, 2 bad bounds and a width change rejected"
+    )
+    require(entries and entries[-1] == restored, "original contract results changed")
+    guarded = execute(tree, "DataErasedSafetyProbe.lean", limited)
+    safety = (
+        "4 recursive goals proved, 1064 matched returns, 7216 matched limits, "
+        "4 false claims, 3 missing contexts, 6 decoded edits and a totality claim rejected"
+    )
+    require(guarded and guarded[-1] == safety, "recursive entry results changed")
+    verified = (
+        "2 whole programs, 15 function rows and 14 goals verified, "
+        "19 evidence edits and 4 byte edits rejected"
+    )
+    require(
+        execute(tree, "DataErasedEvidenceProbe.lean", contracts, limited) == [verified],
+        "whole-program evidence replay changed",
+    )
     writers = execute(tree, "DataErasedLittleProbe.lean", prost)
     written = (
         "56 writer goals proved, 2 verified entries, 42 returns with exact bytes, 126 limits, "
@@ -646,17 +809,19 @@ def check(args):
         + interleaved[:-1]
         + table[:-1]
         + forall[:-1]
+        + entries[:-1]
+        + guarded[:-1]
         + writers[:-1]
         + callees[:-1]
         == expected
-        and len(expected) == 419,
+        and len(expected) == 510,
         "ordered Ukehi obligations changed",
     )
     require(
         all(p.read_bytes() == data for p, data in files.items()), "changed Core bytes"
     )
     print(
-        "392 Ukehi rows matched, 7 additional nested sites, 24 scalar goals proved, "
+        "473 Ukehi rows matched, 7 additional nested sites, 24 scalar goals proved, "
         "4 executions and 22 rejected edits"
     )
     print(summary)
@@ -664,6 +829,9 @@ def check(args):
     print(signed)
     print(digits)
     print(assertions)
+    print(restored)
+    print(safety)
+    print(verified)
     print(written)
     print(caller)
     print(complete)

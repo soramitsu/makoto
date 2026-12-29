@@ -53,6 +53,10 @@ sample 'lean = """' 'k_opaque hidden : Nat := 0' '"""'
 reject "$audit/runner/src/listing.mkt" "$p" 1
 sample 'lean = "k_opaque" + " hidden : Nat := 0"'
 reject "$audit/runner/src/listing.mkt" "$p" 1
+sample 'k_partial fn another(x: u32) -> u32'
+reject audit/S1/DataErasedSafety.mkt "$p" 1
+sample 'k_partial fn retry(x: u32) -> u32'
+reject audit/S1/DataErasedSafety.lean "$p" 1
 while IFS='|' read -r path reviewed; do
     sample "    $reviewed"
     check "$path" "$p"
@@ -60,6 +64,7 @@ while IFS='|' read -r path reviewed; do
     sample "    $reviewed // theorem unfinished : False := k_sorry"
     reject "$path" "$p"
 done <<'END'
+audit/S1/DataErasedSafety.mkt|k_partial fn retry(x: u32) -> u32
 audit/NativeProof/countdown_projection.rs|if !matches!(&t,Term::App(h,args) if **h==Term::Const("core-k_opaque") && args.len()==arity) {
 audit/S1/raw_data.rs|f.k_partial().public();
 audit/S1/raw_observe.rs|f.k_partial();
@@ -69,6 +74,7 @@ audit/NativeProof/runner/src/listing.mkt|let constructor = b"k_opaque";
 audit/NativeProof/runner/src/prefix.mkt|if equal(&s[a..i], b"k_unsafe") {
 audit/S1/render/test.sh|'.cases[0].info.goals[2].statement="1 = 1; k_sorry"' \
 audit/S1/loan_cases/check.sh|set -- "$@" --k_extern "$name=$file"
+audit/S1/frame_events.sh|libs+=(--k_extern "$name=${candidates[0]}")
 audit/NativeProof/wide_division.sh|-L "dependency=${cgen%/*}/deps" --k_extern "makoto_front=$front" \
 audit/NativeProof/wide_division.sh|--k_extern "makoto_cgen=$cgen" -o "$work/observe"
 audit/NativeProof/text_contracts.sh|-L "dependency=$(dirname "$validate")" --k_extern "makoto_front=$front" \

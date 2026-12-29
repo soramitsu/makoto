@@ -9,8 +9,6 @@ import effect_graph as graph
 import effect_mops as mops
 import integrated_build as build
 import integrated_memory_binding as binding
-import integrated_memory_extract as setup
-import integrated_memory_resume as gate
 import integrated_policy as policy
 import integrated_proof_rows as loops
 import operand_proofs as proof
@@ -184,10 +182,9 @@ def candidates(a):
     before = spans[policy.CALL]
     check(model[:before.start]==revised[:changed.start] and
           model[before.stop:]==revised[changed.stop:],"unrelated policy change")
-    generated = dict(IntegratedMemoryExtracted=setup.lean(setup_tables["effects"]),
-                     IntegratedMemoryGate=gate.lean(setup_tables["resume"]),
-                     IntegratedRows=loops.generate(arms),
-                     IntegratedBank=a32.wire_module("bind",wires,prior["EffectA32Rows.lean"]))
+    generated = binding.equations(setup_tables)
+    generated["IntegratedRows"] = loops.generate(arms)
+    generated["IntegratedBank"] = a32.wire_module("bind",wires,prior["EffectA32Rows.lean"])
     tables = dict(targets=programs,steps=arms,controls=controls,shifts=calls,pins=pins,
                   alignment=chain,setup=setup_tables["effects"],resume=setup_tables["resume"])
     info = dict(build=build.REPORT,model=build.MODEL,object=build.OBJECT,runtime=shift.SHIFT_FIXED,

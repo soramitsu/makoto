@@ -1,0 +1,45 @@
+    if stage == MOPSStage_Prologue then {
+        if [setsize[63]] == 0b1 then { setsize = 0x7FFFFFFFFFFFFFFF };
+        if supports_option_a then {
+            nzcv = 0b0000;
+            toaddress = toaddress + setsize;
+            setsize = Zeros(64) - setsize
+        } else { nzcv = 0b0010 };
+        stagesetsize = SETPreSizeChoice(toaddress, setsize, is_setg);
+    } else {
+        let postsize : bits(64) = SETPostSizeChoice(toaddress, setsize, is_setg);
+        assert([postsize[63]] == [setsize[63]] | postsize == Zeros(64));
+        let zero_size_exceptions : bool = MemSetZeroSizeCheck();
+        if zero_size_exceptions | SInt(setsize) != 0 then {
+            if supports_option_a then {
+                if [nzcv[1]] == 0b1 then {
+                    let wrong_option : bool = true;
+                    let from_epilogue : bool = stage == MOPSStage_Epilogue;
+                    MismatchedMemSetException(supports_option_a, d, s, n, wrong_option, from_epilogue, options_name, is_setg)
+                }; ()
+            } else {
+                if [nzcv[1]] == 0b0 then {
+                    let wrong_option : bool = true;
+                    let from_epilogue : bool = stage == MOPSStage_Epilogue;
+                    MismatchedMemSetException(supports_option_a, d, s, n, wrong_option, from_epilogue, options_name, is_setg)
+                }; ()
+            }
+        };
+        if stage == MOPSStage_Main then {
+            stagesetsize = setsize - postsize;
+            if MemSetParametersIllformedM(toaddress, setsize, is_setg) then {
+                let wrong_option : bool = false;
+                let from_epilogue : bool = false;
+                MismatchedMemSetException(supports_option_a, d, s, n, wrong_option, from_epilogue, options_name, is_setg)
+            };
+            ()
+        } else {
+            stagesetsize = postsize;
+            if setsize != postsize | MemSetParametersIllformedE(toaddress, setsize, is_setg) then {
+                let wrong_option : bool = false;
+                let from_epilogue : bool = true;
+                MismatchedMemSetException(supports_option_a, d, s, n, wrong_option, from_epilogue, options_name, is_setg)
+            };
+            ()
+        }
+    };

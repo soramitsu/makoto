@@ -48,3 +48,66 @@ example symbol_name(b"\0\0\0\0abcdefghijkl\0",0,16,17)
 example symbol_name(b"\x01\0\0\0abcdefghijkl\0_root\0",0,16,22) == None;
 example symbol_name(b"\x02\0\0\0abcdefghijkl\0a",0,16,18) == None;
 example symbol_name(b"",usize::MAX,0,0) != Some(Span { start:0, end:0, next:1 });
+
+/// Return the byte offset of one complete nlist_64 entry. Symbol
+/// indices are zero based, in contrast to n_sect.
+pub fn symbol_offset(data: &[u8], t: &Table, index: usize) -> Option<usize>
+    ensures match result { Some(p) => p+16 <= data.len() && index < t.symbols, None => true, };
+
+example symbol_offset(b"\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0",Table { sections:[], start:0, symbols:1, strings:0, stop:0, indirect:0, indirect_count:1 },0) == Some(0);
+example symbol_offset(b"\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0",Table { sections:[], start:0, symbols:1, strings:0, stop:0, indirect:0, indirect_count:1 },1) == None;
+example symbol_offset(b"",Table { sections:[], start:0, symbols:1, strings:0, stop:0, indirect:0, indirect_count:1 },0) != Some(0);
+
+/// Look up an indirect symbol table slot. Return the symbol index
+/// for an ordinary entry, rejecting local and absolute flags.
+pub fn indirect_symbol(data: &[u8], t: &Table, index: usize) -> Option<usize>
+    ensures match result { Some(id) => id < t.symbols && index < t.indirect_count && data.len() >= 4, None => true, };
+
+example indirect_symbol([0,0,0,0],Table { sections:[], start:0, symbols:1, strings:0, stop:0, indirect:0, indirect_count:1 },0) == Some(0);
+example indirect_symbol([1,0,0,0],Table { sections:[], start:0, symbols:1, strings:0, stop:0, indirect:0, indirect_count:1 },0) == None;
+example indirect_symbol([0,0,0,128],Table { sections:[], start:0, symbols:1, strings:0, stop:0, indirect:0, indirect_count:1 },0) == None;
+example indirect_symbol([0,0,0],Table { sections:[], start:0, symbols:1, strings:0, stop:0, indirect:0, indirect_count:1 },0) != Some(0);
+
+/// Compare a zero-padded sixteen-byte name in a section or segment
+/// header. A name occupying the entire field needs no terminator.
+pub fn matches_name(data: &[u8], pos: usize, name: &[u8]) -> bool
+    ensures result ==> pos+16 <= data.len() && name.len() <= 16;
+
+example matches_name(b"__compact_unwind",0,b"__compact_unwind") == true;
+example matches_name(b"__text\0\0\0\0\0\0\0\0\0\0",0,b"__text") == true;
+example matches_name(b"__text\0\0\0\0\0\0\0\0\0a",0,b"__text") == false;
+example matches_name(b"__text",0,b"__text") != true;
+
+/// Header location, virtual interval, file offset, relocation table
+/// and reserved fields of a section_64. first and stride are reserved1
+/// and reserved2, used by indirect symbol sections.
+pub struct Section {
+    pub header: usize,
+    pub address: u64,
+    pub bytes: u64,
+    pub offset: usize,
+    pub relocations: usize,
+    pub count: usize,
+    pub flags: u32,
+    pub first: usize,
+    pub stride: usize,
+}
+
+/// Read a one-based section index. Check the header, virtual interval
+/// and any nonempty relocation table. Zero-fill sections have a valid
+/// header but no file contents.
+pub fn section(data: &[u8], t: &Table, index: usize) -> Option<Section>
+    ensures match result { Some(s) => index > 0 && s.header+80 <= data.len() && s.address+s.bytes <= u64::MAX, None => true, };
+
+example section(b"",Table { sections:[], start:0, symbols:1, strings:0, stop:0, indirect:0, indirect_count:1 },0) == None;
+example section(b"",Table { sections:[0], start:0, symbols:1, strings:0, stop:0, indirect:0, indirect_count:1 },1) == None;
+example section(b"",Table { sections:[], start:0, symbols:1, strings:0, stop:0, indirect:0, indirect_count:1 },1) != Some(Section { header:0, address:0, bytes:2, offset:1, relocations:0, count:0, flags:0, first:0, stride:0 });
+
+/// Return the file-backed section contents. Reject absent offsets,
+/// truncated data and all three Mach-O zero-fill section types.
+pub fn content(data: &[u8], s: &Section) -> Option<Span>
+    ensures match result { Some(r) => r.start <= r.end && r.end <= data.len() && r.next == r.end, None => true, };
+
+example content(b"abc",Section { header:0, address:0, bytes:2, offset:1, relocations:0, count:0, flags:0, first:0, stride:0 }) == Some(Span { start:1, end:3, next:3 });
+example content(b"abc",Section { header:0, address:0, bytes:2, offset:1, relocations:0, count:0, flags:1, first:0, stride:0 }) == None;
+example content(b"ab",Section { header:0, address:0, bytes:2, offset:1, relocations:0, count:0, flags:0, first:0, stride:0 }) != Some(Span { start:1, end:3, next:3 });

@@ -1,0 +1,560 @@
+// The C fragments operate on bitvectors, Sail integers and booleans.
+// Each local carries a Lean expression, not the result of a test run.
+use std::byte_map::empty;
+use std::byte_map::size;
+use std::byte_map::key_at;
+use std::byte_map::duplicate;
+use std::byte_fields::trim_ascii;
+use std::byte_pattern::all;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::take;
+use std::bytes::find;
+use std::bytes::occurrences;
+use std::decimal::parse_u64;
+use std::json_string::encode;
+use std::sha256::hex;
+use std::byte_map::Map;
+use std::byte_map::contains;
+use std::byte_map::get;
+use std::byte_map::insert;
+use std::byte_map::remove;
+use std::byte_pattern::full_match;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::bytes::ends_with;
+use std::decimal::digits;
+use std::template::render_one;
+use std::template::render_two;
+use std::template::render_three;
+
+fn capture(text: &[u8], pattern: &[u8]) -> Vec<Vec<u8>> uses alloc {
+    match full_match(&text,&pattern) { Some(items) => items, None => vec_new(), }
+}
+
+fn literal(text: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if equal(&text,b"0") || equal(&text,b"1") { return copy(&text); }
+    if text.len() < 3 { return None; }
+    if starts_with(&text,b"0x") {
+        for i in 2usize..text.len() {
+            if i >= text.len() || (text[i] >= 97 && text[i] <= 102) { return None; }
+        }
+        return digits(std::hex::parse_u64(&text[2..text.len()])?);
+    }
+    if !starts_with(&text,b"0b") || text.len() > 66 { return None; }
+    let mut n = 0u64;
+    for i in 2usize..text.len() {
+        if i >= text.len() || text[i] < 48 || text[i] > 49 { return None; }
+        n = n*%2+%((text[i]-48) as u64);
+    }
+    digits(n)
+}
+
+fn arithmetic(env: &Map, text: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let parts = full_match(&text,b"((@*@ @*@ @w@) & UINT64_C(@w@))")?;
+    if parts.len() != 4 || (!equal(&parts[1],b"+") && !equal(&parts[1],b"-")) { return None; }
+    let lhs = if equal(&parts[0],b"UINT64_C(0x0000000000000000)") { copy(b"0")? }
+              else { get(&env,&parts[0])? };
+    let rhs = get(&env,&parts[2])?;
+    let expr = render_three(b"(@0@ @1@ @2@)",&lhs,&parts[1],&rhs)?;
+    if equal(&parts[3],b"0xFFFFFFFFFFFFFF") { return render_one(b"(low @0@)",&expr); }
+    if equal(&parts[3],b"0xFFFFFFFFFFFFFFFF") { return Some(expr); }
+    None
+}
+
+fn compare(env: &Map, text: &[u8], gate: bool, depth: usize) -> Option<Vec<u8>> uses alloc
+    decreases depth
+{
+    if depth == 0 { return None; }
+    if equal(&text,b"true") || equal(&text,b"false") || equal(&text,b"UNIT") { return copy(&text); }
+    if contains(&env,&text) { return get(&env,&text); }
+    let number = capture(&text,b"UINT64_C(@w@)");
+    if number.len() == 1 { return literal(&number[0]); }
+    if text.len() < 5 || text[0] != 40 || text[text.len()-1] != 41 { return None; }
+    let parts = full_match(&text[1..text.len()-1],b"@w@ @*@ @l@")?;
+    if parts.len() != 3 { return None; }
+    let a = get(&env,&parts[0])?;
+    if gate && equal(&parts[1],b"==") && equal(&parts[2],b"INT64_C(0)") {
+        if !equal(&a,b"signed 0") { return None; }
+        return copy(b"true");
+    }
+    let b = compare(&env,&parts[2],gate,depth-1)?;
+    if equal(&parts[1],b"<") || equal(&parts[1],b">") {
+        return render_three(b"decide (@0@ @1@ @2@)",&a,&parts[1],&b);
+    }
+    if !equal(&parts[1],b"==") && !equal(&parts[1],b"!=") { return None; }
+    if gate && equal(&parts[1],b"==") && equal(&a,b"0") && equal(&b,b"0") &&
+       starts_with(&parts[2],b"UINT64_C(0x") { return copy(b"true"); }
+    render_three(b"(@0@ @1@ @2@)",&a,&parts[1],&b)
+}
+
+fn value(env: &Map, text: &[u8], gate: bool) -> Option<Vec<u8>> uses alloc {
+    if equal(&text,b"zMemCpyDirectionChoice(zfromaddress, ztoaddress, zcpysizze)") {
+        return copy(b"false");
+    }
+    if starts_with(&text,b"((") { return arithmetic(&env,&text); }
+    let inverse = capture(&text,b"not(@w@)");
+    if inverse.len() == 1 {
+        let b = get(&env,&inverse[0])?;
+        if b.len() >= 6 && ends_with(&b,b" == 0)") {
+            return concat(&b[0..b.len()-6],b" != 0)");
+        }
+        return render_one(b"(!@0@)",&b);
+    }
+    let shift = capture(&text,b"(safe_rshift(UINT64_MAX, 64 - @d@) & (@w@ >> INT64_C(@d@)))");
+    if shift.len() == 3 {
+        let x = get(&env,&shift[1])?;
+        if equal(&shift[0],b"56") && equal(&shift[2],b"0") { return render_one(b"(low @0@)",&x); }
+        if equal(&shift[0],b"9") && equal(&shift[2],b"55") {
+            return render_one(b"((@0@ >>> 55) &&& 511)",&x);
+        }
+        if gate && equal(&shift[0],b"4") && equal(&shift[1],b"zpostsizze") &&
+           equal(&shift[2],b"0") && equal(&x,b"0") { return copy(b"0"); }
+        return None;
+    }
+    if gate && equal(&text,b"(UINT64_C(1) & (znzzcv >> INT64_C(1)))") {
+        return copy(b"((flags >>> 1) &&& 1)");
+    }
+    let bit = capture(&text,b"(UINT64_C(1) & (@w@ >> INT64_C(63)))");
+    if bit.len() == 1 {
+        let x = get(&env,&bit[0])?;
+        return render_one(b"((@0@ >>> 63) &&& 1)",&x);
+    }
+    let update = capture(&text,b"update_fbits(@w@, INT64_C(0), @w@)");
+    if update.len() == 2 {
+        let base = get(&env,&update[0])?;
+        let x = get(&env,&update[1])?;
+        if !equal(&base,b"0") || (!ends_with(&x,b" >>> 63) &&& 1)") &&
+           !(gate && ends_with(&x,b" &&& 1)"))) { return None; }
+        return Some(x);
+    }
+    let convert = capture(&text,b"CONVERT_OF(mach_int, sail_int)(@w@)");
+    if convert.len() == 1 {
+        let x = get(&env,&convert[0])?;
+        if gate {
+            if !equal(&x,b"signed n") && !equal(&x,b"signed 0") { return None; }
+        } else if !starts_with(&x,b"(low ") { return None; }
+        return Some(x);
+    }
+    let aligned = capture(&text,b"zIsAligned__1(@w@, @w@)");
+    if aligned.len() == 2 {
+        let x = get(&env,&aligned[0])?;
+        let granule = get(&env,&aligned[1])?;
+        if !equal(&granule,b"16") { return None; }
+        return render_one(b"((@0@ &&& 15) == 0)",&x);
+    }
+    compare(&env,&text,gate,64)
+}
+
+fn assign(env: &mut Map, name: &[u8], x: &[u8]) -> Option<Vec<u8>> uses alloc {
+    insert(&mut env,&name,&x)?;
+    Some(vec_new())
+}
+
+fn mismatch(env: &Map, text: &[u8], cpy: bool) -> Option<Vec<u8>> uses alloc {
+    let args = if cpy {
+        full_match(&text,b"zMismatchedMemCpyException(zsupports_option_a, @w@, @w@, @w@, @w@, @w@, zoptions_name)")?
+    } else {
+        full_match(&text,b"zMismatchedMemSetException(zsupports_option_a, @w@, @w@, @w@, @w@, @w@, zoptions_name, zis_setg)")?
+    };
+    if args.len() != 5 { return None; }
+    let d = get(&env,&args[0])?;
+    let s = get(&env,&args[1])?;
+    let n = get(&env,&args[2])?;
+    if !equal(&d,b"D") || !equal(&s,b"S") || !equal(&n,b"N") { return None; }
+    let wrong = get(&env,&args[3])?;
+    let last = get(&env,&args[4])?;
+    render_two(b".mismatch @0@ @1@",&wrong,&last)
+}
+
+fn continuation(env: &mut Map, name: &[u8], rhs: &[u8], cpy: bool) -> Option<Vec<u8>> uses alloc {
+    let neq = capture(&rhs,b"zneq_int(@w@, @w@)");
+    if neq.len() == 2 {
+        let a = get(&env,&neq[0])?;
+        let b = get(&env,&neq[1])?;
+        if !equal(&a,b"signed n") || !equal(&b,b"0") { return None; }
+        return assign(&mut env,&name,b"(n.toInt != 0)");
+    }
+    if equal(&rhs,b"eq_zMOPSStage(zstage, zMOPSStage_Main)") {
+        return assign(&mut env,&name,b"(!e)");
+    }
+    if equal(&rhs,b"eq_zMOPSStage(zstage, zMOPSStage_Epilogue)") {
+        return assign(&mut env,&name,b"e");
+    }
+    if equal(&name,b"zpostsizze") {
+        if (cpy && equal(&rhs,b"zCPYPostSizzeChoice(ztoaddress, zfromaddress, zcpysizze)")) ||
+           (!cpy && equal(&rhs,b"zSETPostSizzeChoice(ztoaddress, zsetsizze, zis_setg)")) {
+            return assign(&mut env,&name,b"0");
+        }
+    }
+    if (cpy && (equal(&rhs,b"zMemCpyParametersIllformedM(ztoaddress, zfromaddress, zcpysizze)") ||
+                equal(&rhs,b"zMemCpyParametersIllformedE(ztoaddress, zfromaddress, zcpysizze)"))) ||
+       (!cpy && (equal(&rhs,b"zMemSetParametersIllformedM(ztoaddress, zsetsizze, zis_setg)") ||
+                 equal(&rhs,b"zMemSetParametersIllformedE(ztoaddress, zsetsizze, zis_setg)"))) {
+        return assign(&mut env,&name,b"false");
+    }
+    if starts_with(&rhs,b"zMismatchedMem") { return mismatch(&env,&rhs,cpy); }
+    let assertion = capture(&rhs,b"sail_assert(@w@, \"src/instrs64.sail:@*@\")");
+    if assertion.len() == 2 {
+        let cond = get(&env,&assertion[0])?;
+        if !equal(&cond,b"true") { return None; }
+        for i in 0usize..assertion[1].len() {
+            if assertion.len() < 2 || i >= assertion[1].len() { return None; }
+            let c = assertion[1][i];
+            if c != 45 && c != 46 && !(c >= 48 && c <= 57) { return None; }
+        }
+        return Some(vec_new());
+    }
+    let x = value(&env,&rhs,true)?;
+    assign(&mut env,&name,&x)
+}
+
+fn statement(env: &mut Map, text: &[u8], cpy: bool, gate: bool) -> Option<Vec<u8>> uses alloc {
+    let declaration = capture(&text,b"@w@ @w@");
+    if declaration.len() == 2 {
+        if equal(&declaration[0],b"uint64_t") || equal(&declaration[0],b"int64_t") ||
+           equal(&declaration[0],b"fbits") || equal(&declaration[0],b"bool") ||
+           equal(&declaration[0],b"unit") { return Some(vec_new()); }
+        return None;
+    }
+    let reset = capture(&text,b"RECREATE(@w@)(&@w@)");
+    if reset.len() == 2 {
+        if !equal(&reset[0],b"lbits") && !equal(&reset[0],b"sail_int") &&
+           !equal(&reset[0],b"zFaultRecord") { return None; }
+        let _removed = remove(&mut env,&reset[1]);
+        return Some(vec_new());
+    }
+    let bits = capture(&text,b"CONVERT_OF(lbits, fbits)(&@w@, @w@, UINT64_C(@d@) , true)");
+    if bits.len() == 3 {
+        let v = get(&env,&bits[1])?;
+        if !equal(&bits[2],b"64") &&
+           (!equal(&bits[2],b"56") || !starts_with(&v,b"(low ")) { return None; }
+        return assign(&mut env,&bits[0],&v);
+    }
+    let integer = capture(&text,b"CONVERT_OF(sail_int, mach_int)(&@w@, @w@)");
+    if integer.len() == 2 {
+        if equal(&integer[1],b"zTAG_GRANULE") { return assign(&mut env,&integer[0],b"16"); }
+        if !gate { return None; }
+        let v = get(&env,&integer[1])?;
+        return assign(&mut env,&integer[0],&v);
+    }
+    if gate {
+        let zero = capture(&text,b"CONVERT_OF(sail_int, mach_int)(&@w@, INT64_C(0))");
+        if zero.len() == 1 { return assign(&mut env,&zero[0],b"0"); }
+    }
+    let cast = capture(&text,b"@w@(&@w@, @w@)");
+    if cast.len() == 3 {
+        if equal(&cast[0],b"zAlignmentFault") { return assign(&mut env,&cast[1],b"alignment"); }
+        let x = get(&env,&cast[2])?;
+        if equal(&cast[0],b"sail_unsigned") { return assign(&mut env,&cast[1],&x); }
+        if gate && equal(&cast[0],b"sail_signed") {
+            let converted = concat(b"signed ",&x)?;
+            return assign(&mut env,&cast[1],&converted);
+        }
+        return None;
+    }
+    let parts = full_match(&text,b"@w@ = @l@")?;
+    if parts.len() != 2 { return None; }
+    let fault = capture(&parts[1],b"zAArch64_Abort(ztoaddress, @w@)");
+    if fault.len() == 1 {
+        let cause = get(&env,&fault[0])?;
+        let dst = get(&env,b"ztoaddress")?;
+        if !equal(&cause,b"alignment") || !equal(&dst,b"d") { return None; }
+        insert(&mut env,b"abort",b"true")?;
+        if gate { return copy(b".alignment"); }
+        return Some(vec_new());
+    }
+    if gate { return continuation(&mut env,&parts[0],&parts[1],cpy); }
+    let x = value(&env,&parts[1],false)?;
+    assign(&mut env,&parts[0],&x)
+}
+
+fn join(cond: &[u8], yes: &[u8], no: &[u8], gate: bool) -> Option<Vec<u8>> uses alloc {
+    if gate && equal(&cond,b"true") { return copy(&yes); }
+    if gate && equal(&cond,b"false") { return copy(&no); }
+    if equal(&yes,&no) { return copy(&yes); }
+    if equal(&no,b"false") {
+        if equal(&yes,b"true") { return copy(&cond); }
+        if starts_with(&yes,b"decide ") || starts_with(&yes,b"((") {
+            return render_two(b"(@0@ && @1@)",&cond,&yes);
+        }
+    }
+    render_three(b"(if @0@ then @1@ else @2@)",&cond,&yes,&no)
+}
+
+struct Evaluation {
+    kind: u8,
+    gate: bool,
+    records: Writer,
+    count: usize,
+}
+
+fn emit(e: &mut Evaluation, value: &[u8]) -> Option<()> uses alloc {
+    if e.count > 0 { put(&mut e.records,b","); }
+    put(&mut e.records,&value);
+    if e.count >= 6 { return None; }
+    e.count += 1;
+    Some(())
+}
+
+fn merge(e: &mut Evaluation, env: &mut Map, cond: &[u8], yes: &Map, no: &Map)
+    -> Option<()> uses alloc {
+    let size_var = if e.kind < 2 { copy(b"zcpysizze")? } else { copy(b"zsetsizze")? };
+    for i in 0usize..size(&yes) {
+        let key = key_at(&yes,i)?;
+        if !contains(&no,&key) { continue; }
+        let a = get(&yes,&key)?;
+        let b = get(&no,&key)?;
+        let x = join(&cond,&a,&b,e.gate)?;
+        if !e.gate && !equal(&a,&b) {
+            let limit = equal(&key,&size_var) && equal(&b,b"size") && parse_u64(&a) != None;
+            let forward = equal(&key,b"zforward") && equal(&a,b"true") && equal(&b,b"false");
+            if limit || forward {
+                let bound = if limit { copy(b"n")? } else { copy(b"f")? };
+                let line = render_two(b"  let @0@ := @1@",&bound,&x)?;
+                let quoted = encode(&line)?;
+                emit(&mut e,&quoted)?;
+                insert(&mut env,&key,&bound)?;
+                continue;
+            }
+        }
+        insert(&mut env,&key,&x)?;
+    }
+    Some(())
+}
+
+fn path_to(path: &[u8], condition: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let quoted = encode(&condition)?;
+    if path.len() == 0 { return Some(quoted); }
+    render_two(b"@0@,@1@",&path,&quoted)
+}
+
+struct Token { value: Vec<u8>, delimiter: u8, next: usize }
+
+fn token(code: &[u8], pos: usize) -> Option<Token> uses alloc {
+    let mut end = pos;
+    while end < code.len() && code[end] != 123 && code[end] != 125 && code[end] != 59
+        decreases code.len()-end
+    {
+        end += 1;
+    }
+    if pos > end || end > code.len() { return None; }
+    let span = trim_ascii(&code[pos..end]);
+    if span.start > span.end || span.end > end-pos { return None; }
+    let value = copy(&code[pos+span.start..pos+span.end])?;
+    if end == code.len() { return Some(Token { value:value,delimiter:0,next:end }); }
+    Some(Token { value:value,delimiter:code[end],next:end+1 })
+}
+
+// The two arms see independent copies of the starting environment.
+// Variables defined in both arms survive the merge in byte order.
+fn block(e: &mut Evaluation, env: &mut Map, code: &[u8], pos: usize, path: &[u8], depth: usize)
+    -> Option<usize> uses alloc decreases depth
+{
+    if depth == 0 { return None; }
+    let mut at = pos;
+    while at < code.len()
+        decreases code.len()-at
+    {
+        let head = token(&code,at)?;
+        if head.next <= at || head.next > code.len() { return None; }
+        if head.delimiter == 0 || head.delimiter == 125 {
+            if head.value.len() != 0 || (head.delimiter == 0) != (depth == 64) { return None; }
+            return Some(head.next);
+        }
+        if head.delimiter == 59 {
+            let effect = statement(&mut env,&head.value,e.kind < 2,e.gate)?;
+            if effect.len() > 0 {
+                let output = encode(&effect)?;
+                let row = render_two(b"[[@0@],@1@]",&path,&output)?;
+                emit(&mut e,&row)?;
+            }
+            at = head.next;
+            continue;
+        }
+        if head.delimiter != 123 { return None; }
+        if head.value.len() == 0 {
+            let next = block(&mut e,&mut env,&code,head.next,&path,depth-1)?;
+            if next <= at || next > code.len() { return None; }
+            at = next;
+            continue;
+        }
+        let condition = full_match(&head.value,b"if (@w@)")?;
+        if condition.len() != 1 { return None; }
+        let cond = get(&env,&condition[0])?;
+        let mut yes = duplicate(&env)?;
+        let first = path_to(&path,&cond)?;
+        let middle = block(&mut e,&mut yes,&code,head.next,&first,depth-1)?;
+        let other = token(&code,middle)?;
+        if other.delimiter != 123 || !equal(&other.value,b"else") { return None; }
+        let mut no = duplicate(&env)?;
+        let inverted = render_one(b"(!@0@)",&cond)?;
+        let second = path_to(&path,&inverted)?;
+        let end = block(&mut e,&mut no,&code,other.next,&second,depth-1)?;
+        if end <= at || end > code.len() { return None; }
+        merge(&mut e,&mut env,&cond,&yes,&no)?;
+        at = end;
+    }
+    if depth != 64 { return None; }
+    Some(at)
+}
+
+fn prologue(cpy: bool, body: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let hits = all(&body,b"@w@ = eq_zMOPSStage(zstage, zMOPSStage_Prologue);@s@unit @w@;@s@if (@w@) {")?;
+    if hits.len() != 2 { return None; }
+    let start = hits[0].end;
+    for i in 0usize..2 {
+        if i >= hits.len() || hits[i].captures.len() != 3 ||
+           !equal(&hits[i].captures[0],&hits[i].captures[2]) { return None; }
+    }
+    let stop = if cpy {
+        find(&body,b"zstagecpysizze = zCPYPreSizzeChoice(ztoaddress, zfromaddress, zcpysizze);",start)
+    } else {
+        find(&body,b"zstagesetsizze = zSETPreSizzeChoice(ztoaddress, zsetsizze, zis_setg);",start)
+    };
+    if start >= stop || stop >= body.len() { return None; }
+    let span = trim_ascii(&body[start..stop]);
+    if span.end == 0 || span.end > stop-start || body[start+span.end-1] != 123 { return None; }
+    copy(&body[start..start+span.end])
+}
+
+fn alternate(cpy: bool, body: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let start = if cpy { find(&body,b"bool zzzero_sizze_exceptions;",0) }
+                else { find(&body,b"uint64_t zpostsizze;",0) };
+    if start >= body.len() { return None; }
+    let span = trim_ascii(&body[0..start]);
+    if span.end > start || !ends_with(&body[0..span.end],b"} else {") { return None; }
+    let mut depth = 0usize;
+    for i in start..body.len() {
+        if i >= body.len() || i < start { return None; }
+        if body[i] == 123 {
+            if depth == usize::MAX { return None; }
+            depth += 1;
+        } else if body[i] == 125 {
+            if depth == 0 { return copy(&body[start..i]); }
+            depth -= 1;
+        }
+    }
+    None
+}
+
+fn cleanup(code: &[u8], gate: bool, expected: usize) -> Option<Vec<u8>> uses alloc {
+    let exits = all(&code,b"if (have_exception) {  goto end_block_exception_@d@;  }")?;
+    if exits.len() != expected || (!gate && occurrences(&code,b"zAArch64_Abort") != expected) {
+        return None;
+    }
+    let mut out = writer();
+    let mut at = 0usize;
+    for i in 0usize..exits.len() {
+        if i >= exits.len() { return None; }
+        let start = exits[i].start;
+        if start < at || start >= code.len() { return None; }
+        let span = trim_ascii(&code[at..start]);
+        if span.end == 0 || span.end >= start-at { return None; }
+        let end = at+span.end;
+        let mut p = end-1;
+        while p > at && code[p-1] != 10 && code[p-1] != 59 && code[p-1] != 123
+            invariant p <= end-1 && p >= at
+            decreases p
+        {
+            p -= 1;
+        }
+        let line = trim_ascii(&code[p..end]);
+        if line.start > end-p { return None; }
+        let stmt = copy(&code[p+line.start..end])?;
+        let abort = capture(&stmt,b"@w@ = zAArch64_Abort(ztoaddress, @w@);");
+        if abort.len() != 2 {
+            if !gate { return None; }
+            let mismatch = capture(&stmt,b"@w@ = zMismatchedMem@w@(@*@;");
+            if mismatch.len() != 3 { return None; }
+        }
+        put(&mut out,&code[at..end]);
+        at = exits[i].end;
+    }
+    if at > code.len() { return None; }
+    put(&mut out,&code[at..code.len()]);
+    finish(out)
+}
+
+fn initial(kind: u8, gate: bool) -> Option<Map> uses alloc {
+    let mut env = empty();
+    insert(&mut env,b"ztoaddress",b"d")?;
+    insert(&mut env,b"zsupports_option_a",b"a")?;
+    let size = if kind < 2 { copy(b"zcpysizze")? } else { copy(b"zsetsizze")? };
+    if gate {
+        insert(&mut env,&size,b"n")?;
+        insert(&mut env,b"zd",b"D")?;
+        insert(&mut env,b"zs",b"S")?;
+        insert(&mut env,b"zn",b"N")?;
+    } else {
+        insert(&mut env,&size,b"size")?;
+        insert(&mut env,b"zfromaddress",b"s")?;
+        insert(&mut env,b"abort",b"false")?;
+    }
+    Some(env)
+}
+
+fn output(e: &mut Evaluation, kind: &[u8], env: &Map, raw: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    let records = take(&mut e.records)?;
+    let code = hex(&raw);
+    if e.gate {
+        let stage = if e.kind < 2 { get(&env,b"zstagecpysizze")? } else { get(&env,b"zstagesetsizze")? };
+        put(&mut out,b"{\"code\":\"");
+        put(&mut out,&code);
+        put(&mut out,b"\",\"events\":[");
+        put(&mut out,&records);
+        put(&mut out,b"],\"kind\":\"");
+        put(&mut out,&kind);
+        put(&mut out,b"\",\"stage\":\"");
+        put(&mut out,&stage);
+        put(&mut out,b"\"}\n");
+    } else {
+        let size = if e.kind < 2 { get(&env,b"zcpysizze")? } else { get(&env,b"zsetsizze")? };
+        let dst = get(&env,b"ztoaddress")?;
+        let src = get(&env,b"zfromaddress")?;
+        let flags = get(&env,b"znzzcv")?;
+        let abort = get(&env,b"abort")?;
+        put(&mut out,b"{\"abort\":\"");
+        put(&mut out,&abort);
+        put(&mut out,b"\",\"bindings\":[");
+        put(&mut out,&records);
+        put(&mut out,b"],\"code\":\"");
+        put(&mut out,&code);
+        put(&mut out,b"\",\"kind\":\"");
+        put(&mut out,&kind);
+        put(&mut out,b"\",\"result\":[\"");
+        put(&mut out,&dst);
+        put(&mut out,b"\",\"");
+        put(&mut out,&src);
+        put(&mut out,b"\",\"");
+        put(&mut out,&size);
+        put(&mut out,b"\",\"");
+        put(&mut out,&flags);
+        put(&mut out,b"\"]}\n");
+    }
+    finish(out)
+}
+
+pub fn evaluate(kind: &[u8], body: &[u8], gate: bool) -> Option<Vec<u8>> {
+    if body.len() == 0 || kind.len() == 0 { return None; }
+    let k = if equal(&kind,b"cpy") { 0u8 } else if equal(&kind,b"cpyf") { 1u8 }
+            else if equal(&kind,b"set") { 2u8 } else if equal(&kind,b"setg") { 3u8 }
+            else { return None; };
+    let raw = if gate { alternate(k < 2,&body)? } else { prologue(k < 2,&body)? };
+    if raw.len() == 0 { return None; }
+    let stop = if gate { raw.len() } else { raw.len()-1 };
+    let exits = (if gate { 4usize } else { 0usize }) + (if k == 3 { 2usize } else { 0usize });
+    let code = cleanup(&raw[0..stop],gate,exits)?;
+    let mut env = initial(k,gate)?;
+    let mut e = Evaluation { kind:k,gate:gate,records:writer(),count:0 };
+    let end = block(&mut e,&mut env,&code,0,b"",64)?;
+    if end != code.len() { return None; }
+    if gate && e.count != exits { return None; }
+    if !gate && e.count != (if k == 0 { 2usize } else { 1usize }) { return None; }
+    output(&mut e,&kind,&env,&raw)
+}

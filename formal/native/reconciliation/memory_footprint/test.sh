@@ -138,8 +138,11 @@ cp log changed
 printf x >>changed
 reject 'memory footprint length' compare expected load pc changed
 
-if command -v clang >/dev/null; then
-    clang -std=c11 -I "$here/.." "$here/trace.c" -o record
+# Lean adds its bundled clang to PATH. Build the trace with the host
+# compiler so its builtin headers match the system C library.
+if [ -z "${CC:-}" ] && command -v cc >/dev/null; then CC=cc; fi
+if [ -n "${CC:-}" ] || command -v clang >/dev/null; then
+    "${CC:-clang}" -std=c11 -I "$here/.." "$here/trace.c" -o record
     trace() {
         mkdir "$1-$2"
         (
