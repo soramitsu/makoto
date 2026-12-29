@@ -1,4 +1,4 @@
-import HostEchoChild
+import HostCellRelayEcho
 import HostEchoFailure
 import EchoModel
 
@@ -40,6 +40,54 @@ private def occupy (q : Node emptyObs) (i : Nat) : Node emptyObs :=
   let t := {s with locals := s.locals.set i (number 0 .U64)}
   {q with data := HostBox.commit q.data ⟨t,q.data.next,q.data.stock⟩}
 
+private def relay (p : Schema.Program) (q : Node emptyObs) (src dst : Nat)
+    (x y : Int) (b : Raw.Budget) (xs : List Closure.Slot) := do
+  let some f := p.fns[10]? | none
+  let c := Worker.Joint.Single.cells
+  Relay.dispatch p f 4 (EchoParent.Launch.versions f) (EchoParent.Launch.input f)
+    (c.cloned x y) 35 src EchoParent.captures dst xs b q
+
+private def compare (p : Schema.Program) (q : Node emptyObs) (src dst : Nat) (x y : Int) :
+    IO Unit := do
+  let c := Worker.Joint.Single.cells
+  let some (first,second) := relay p q src dst x y budget (Relay.echo c x y) | bad "relay"
+  let [saved] := second.data.host.calls.saved | bad "relay caller"
+  let some (.shared (.mutex mu)) := second.aux 1 | bad "relay mutex"
+  let some (.shared (.atomic atId)) := second.aux 2 | bad "relay counter"
+  unless first.ctrl.live.fid == src && second.ctrl.live.fid == dst && second.ctrl.ticks == 1 &&
+      saved.fid == src && saved.store.locals == (Child.scalars x y).locals &&
+      (store second).locals == (EchoStart.entry x y).locals && Calls.shape p second.data.host.calls &&
+      mu == c.mutexId && atId == c.counterId do bad "relay output"
+
+private def controls (p : Schema.Program) (q : Node emptyObs) : IO Unit := do
+  let c := Worker.Joint.Single.cells
+  let xs := Relay.echo c 17 1
+  let some f := p.fns[14]? | bad "relay source"
+  let some g := p.fns[7]? | bad "relay target"
+  let some [⟨.Call none (.Fn 7) args [],0,a⟩,⟨.Return none,1,b⟩] := f.body | bad "relay body"
+  let moved := {f with body := some (Relay.code 14 args a b)}
+  let swapped := {p with fns := (p.fns.set 7 moved).set 14 g}
+  for (x,y) in [(17,1),(0,0),(-(2^63),2^64-1),(2^63-1,0)] do
+    compare p q 14 7 x y
+    compare swapped q 7 14 x y
+  for (x,y) in [(-(2^63)-1,0),(2^63,0),(17,-1),(17,2^64)] do
+    if (relay p q 14 7 x y budget (Relay.echo c x y)).isSome then bad "relay range"
+  for stale in [xs.dropLast,Relay.echo c 18 1,Relay.echo c 17 2,
+      xs.set 1 (.cell {c.mu with tag := 9} (.Refined 9)),
+      xs.set 2 (.cell {c.atom with tag := c.counterTag+1} (.Int .U64)),
+      xs.set 2 (.cell {c.atom with id := c.mutexId} (.Int .U64)),
+      xs.set 1 (.cell {c.mu with id := 0} (.Refined 2))] do
+    if (relay p q 14 7 17 1 budget stale).isSome then bad "stale capture"
+  for i in [1,2] do
+    let edit := {f with body := some (Relay.code 7 (args.set i (.Value (.Copy i))) a b)}
+    if (relay {p with fns := p.fns.set 14 edit} q 14 7 17 1 budget xs).isSome then
+      bad "relay copied handle"
+  for fuel in ([⟨0,2⟩,⟨1,1⟩] : List Raw.Budget) do
+    if (relay p q 14 7 17 1 fuel xs).isSome then bad "relay exhaustion"
+  let noDrops := {g with body := some [⟨.Return none,1,b⟩]}
+  if (relay {p with fns := p.fns.set 7 noDrops} q 14 7 17 1 budget xs).isSome then
+    bad "lost cleanup"
+
 def main (paths : List String) : IO Unit := do
   let [file] := paths | bad "expected Echo core.json"
   let bs := (← IO.FS.readBinFile file).data.toList
@@ -68,3 +116,5 @@ def main (paths : List String) : IO Unit := do
     if (Child.spawn edit budget q c 17 1).isSome then bad "copied handle"
   IO.println "Echo relayed both handles from slot 14 to 7 on 4 scalar inputs."
   IO.println "Rejected 4 range violations, 7 invalid frames, 2 exhausted budgets and 2 handle copies."
+  controls p q
+  IO.println "Checked 4 spawn requests and 4 with exchanged caller and worker IDs. Rejected 16 relay edits."

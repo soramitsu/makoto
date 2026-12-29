@@ -12,7 +12,10 @@ if [ "$#" = 0 ]; then
 else
     bin=$(CDPATH="" cd -- "$(dirname "$1")" && pwd)/$(basename "$1")
 fi
-cd "$work"
+# The local build already owns $work/target. Keep the report fixture
+# separate so the same checks run with a supplied binary or a fresh build.
+mkdir "$work/fixture"
+cd "$work/fixture"
 reject() {
     code=0
     "$bin" "$@" >out 2>err || code=$?

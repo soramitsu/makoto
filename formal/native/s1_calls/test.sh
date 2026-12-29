@@ -70,6 +70,27 @@ reject probe echo-worker-clock HostCellJoinedProbe bad
 sed 's/21 absent/20 absent/' race >bad
 reject probe echo-worker-clock HostCellRaceProbe bad
 reject probe echo-dispatch HostCellJoinedProbe joined
+printf '%s\n' \
+    'Echo finite return: 167 transitions, 132 ticks, counter then mutex, result 0.' \
+    'Echo finite return checked 4 budgets and rejected 132 shortages, early poll and 4 edits.' \
+    'Echo replayed park and the second poll through return in 178 transitions, 138 ticks.' \
+    'Echo retry checked 4 budgets, 138 shortages, 5 cursors and 2 wrong continuations.' \
+    'Echo ran both drops and returned zero in 4 poll orders with 3 wrapper assignments each.' \
+    'Checked every intermediate registry, 4 live-worker refusals and 12 changed cleanup inputs.' >cleanup
+"$bin" probe echo-dispatch HostCellFiniteFinishProbe cleanup >result
+test "$(cat result)" = ok
+sed 's/4 poll orders/3 poll orders/' cleanup >bad
+reject probe echo-dispatch HostCellFiniteFinishProbe bad
+sed 's/12 changed cleanup/11 changed cleanup/' cleanup >bad
+reject probe echo-dispatch HostCellFiniteFinishProbe bad
+printf '%s\n' \
+    'Echo relayed both handles from slot 14 to 7 on 4 scalar inputs.' \
+    'Rejected 4 range violations, 7 invalid frames, 2 exhausted budgets and 2 handle copies.' \
+    'Checked 4 spawn requests and 4 with exchanged caller and worker IDs. Rejected 16 relay edits.' >relay
+"$bin" probe echo-dispatch HostEchoChildProbe relay >result
+test "$(cat result)" = ok
+sed 's/16 relay edits/15 relay edits/' relay >bad
+reject probe echo-dispatch HostEchoChildProbe bad
 reject extend echo-composition "$here/echo-parents.txt" "$here/../../lean/audit/S1"
 # Keep the direct imports supplied by the base proof opaque. Check the
 # real Lean files beyond them in stack order, with the last four roots

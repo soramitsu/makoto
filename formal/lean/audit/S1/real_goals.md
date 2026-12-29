@@ -3134,6 +3134,25 @@ the optional task in 35. The ordinary store must leave both handle slots
 and the launch and reply temporaries free. The first worker must receive
 the accepted socket, wake value and allocation cursor from this run.
 
+[The capture check](HostCellRelayStore.lean) compares each argument
+and the ordered grant list with the request produced by the spawn.
+It checks the cell tags even though the local values omit them.
+[The call rule](HostCellRelayStep.lean) accepts a direct unit call
+from a closure with signed and unsigned 64-bit numbers and shared
+handles. It checks distinct positive cell IDs, the corresponding
+types, the worker's cleanup plan and the available time and depth.
+The worker receives the handles. Each corresponding ordinary slot
+stays empty. The saved caller can neither move nor drop the same
+capture again. The rule assumes the parent already owns the grants.
+
+[The Echo instance](HostCellRelayEcho.lean) proves that a delivered
+request and the checked worker yield the same child and worker as
+the scheduler, including both stacks and the ordinary stores.
+[The probe](HostEchoChildProbe.lean) also exchanges the two function
+IDs and adjusts the direct call. The same check runs on both layouts.
+This covers the call step. The worker's remaining execution and the
+registry invariant still need their own proofs.
+
 [External wrapper accounting](HostCellAliases.lean) uses distinct names
 for the mutex and counter, with their payloads kept in the scheduler.
 Copying the handles into slots 1 and 2 increases each count from one to
@@ -3289,8 +3308,7 @@ return of zero at site 76. [The threshold](HostCellFiniteThreshold.lean)
 is 132 ticks. Every smaller step allowance faults on this advice.
 [The ownership projection](HostCellFiniteRetire.lean) requires the
 worker to be done and the two wrapper names to differ. The counter
-and mutex releases leave no registry entry. This projection is
-separate from the control replay. [A load between the increment
+and mutex releases leave no registry entry. [A load between the increment
 and worker return](HostCellFiniteLate.lean) reads one as well.
 The table refuses cleanup while task two is live.
 
@@ -3304,6 +3322,18 @@ uses the worker's actual cell and replays 178 transitions with one
 138-tick budget. The wake model and ownership projection use that
 same schedule. A general refinement to live listener execution and
 scheduler fairness remain open.
+
+[Joint cleanup](HostCellFiniteDropMachine.lean) uses the actual
+parent control and auxiliary frame in the worker-complete pool. The
+decoded drop determines the wrapper slot. Reading its live handle
+identifies the registry key. [The count proof](HostCellFiniteDropOwners.lean)
+matches the heap against the parent and worker after each drop.
+[The executor](HostCellFiniteDropResult.lean) preserves the cursor,
+retires both names and returns the byte produced by the source
+return instruction. [Both direct orders](HostCellFiniteDropPaths.lean)
+and [both early orders](HostCellFiniteDropRetry.lean) end this way.
+The latter preserve the entire registry across the second poll.
+The earlier 128-tick run still stops at its resource limit.
 
 [The complete-line proof](HostCellCompleteProgram.lean) uses a local
 positive read containing a newline. The parser and seven charged
@@ -3419,9 +3449,20 @@ and a payload in range, the theorem guarantees return with sufficient
 resources. It proves the result offset, the encoded value, preservation
 outside the interval and the original runtime ownership guarantees.
 [The probe](DataErasedLittleProbe.lean) includes a changed divisor that
-computes the wrong bytes. Slot 47 still needs proofs of its 25 body
-questions and three lemma laws. General proof-local bindings, arbitrary
-inner proof steps and specification functions also remain open.
+computes the wrong bytes.
+
+[The field theorem](DataErasedVarintVerify.lean) checks all 28 caller
+questions at prost slot 47, including three instantiated laws. It uses
+[the original value equations](DataErasedVarintValues.lean) and
+[the source predicates](DataErasedVarintPredicates.lean). It shows that
+the key bytes survive the second write and that both canonical reads
+recover the written values and advance to the expected positions.
+The execution conclusion for every legal field number and `u64` payload
+still requires the 149 rows from the five callees at slots 7, 8, 23, 30
+and 31. [The controls](DataErasedVarintProbe.lean) include a changed
+multiplier that makes the runtime return `false`. General proof-local
+bindings, arbitrary inner proof steps and specification functions
+also remain open.
 
 [The entry theorem](HostCellJoinedProgram.lean) connects that
 scheduler to the real ordinary entry at slot 10. It uses the

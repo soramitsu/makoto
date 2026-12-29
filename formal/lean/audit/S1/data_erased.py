@@ -15,7 +15,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[3]
-PROOF = "DataErasedLittleVerify"
+PROOF = "DataErasedVarintVerify"
 PARENTS = ("DataBytes", "DataGoalReturn", "DataCallPlaces", "DataGoalMeaning")
 TARGETS = (
     "joined",
@@ -170,6 +170,30 @@ TARGETS = (
     "Little.actualResult",
     "Little.verified",
     "Little.contentsOf",
+    "Varint.frame",
+    "Varint.stopAt",
+    "Varint.accepts",
+    "Varint.keyBound",
+    "Varint.hornerInt",
+    "Varint.preserve",
+    "Varint.Parts.frame",
+    "Varint.Parts.shortest",
+    "Varint.contextParts",
+    "Varint.field",
+    "Varint.accepted",
+    "Varint.read",
+    "Varint.keyRead",
+    "Varint.valReadBack",
+    "Varint.valid",
+    "Varint.shown",
+    "Varint.fourInputs",
+    "Varint.equation",
+    "Varint.valueEquations",
+    "Varint.equations",
+    "Varint.prepared",
+    "Varint.callerChecked",
+    "Varint.allRows",
+    "Varint.fromBytes",
 )
 
 MANIFEST = """[package]
@@ -538,6 +562,13 @@ def check(args):
         "and a wrong divisor rejected"
     )
     require(writers and writers[-1] == written, "little-endian writer results changed")
+    field = execute(tree, "DataErasedVarintProbe.lean", prost)
+    caller = (
+        "28 caller goals proved, 149 callee goals pending, 15 returns, 45 limits, "
+        "28 false claims, 28 missing contexts, 2 missing contracts, 11 exchanged definitions "
+        "and a wrong multiplier rejected"
+    )
+    require(field == [caller], "varint caller results changed")
     require(
         rows + runtime[:-1] + interleaved[:-1] + table[:-1] + forall[:-1] + writers[:-1]
         == expected
@@ -557,6 +588,7 @@ def check(args):
     print(digits)
     print(assertions)
     print(written)
+    print(caller)
 
 
 if __name__ == "__main__":

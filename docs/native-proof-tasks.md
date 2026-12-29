@@ -34139,7 +34139,8 @@ sh "$audit/host_call_audit.sh" echo-dispatch --jobs 3 --work /tmp/s1-echo-dispat
 ```
 
 [The dispatch audit](../formal/lean/audit/S1/real_goals.md#echo-first-accept-and-worker-dispatch)
-checked 3,179 theorem declarations and 29 executable probes. After two
+checked 3,418 theorem declarations, 542 named conclusions and 29
+executable probes. After two
 grants, the parent takes 26 ordinary transitions to the first launch.
 The same scheduler handles refusal and grant. On grant, task 2 enters
 function 7 with both shared handles. The independent raw control replay
@@ -34153,6 +34154,19 @@ slots per live task across nine pools and detected 95 changes, including
 one that preserved the total count. Nine denied wrapper runs left zero
 references in the cleanup projection. Its frame check rejected 386
 changes to the live references, allocation count and mutex ID.
+
+[The closure rule](../formal/lean/audit/S1/HostCellRelayStep.lean)
+checks the original spawn arguments and grants before a direct
+worker call. It derives typed ordinary stores with holes at shared
+slots and preserves the handle table across the call. [The Echo
+proof](../formal/lean/audit/S1/HostCellRelayEcho.lean) identifies
+the exact child and worker nodes used by the scheduler.
+[The probe](../formal/lean/audit/S1/HostEchoChildProbe.lean) checked
+four requests on the original program and four with the closure
+and worker IDs exchanged. It refused 16 edits to arguments, tags,
+identities, moves, budgets or cleanup. This step requires a checked
+spawn and a worker with a fixed handle layout. It leaves the ordinary
+entry coverage unchanged.
 
 The retirement probe checked nine exits with no remaining cells and
 rejected 26 registry or task edits. [The scheduler proof](../formal/lean/audit/S1/HostCellChoicesProgram.lean)
@@ -34241,8 +34255,19 @@ checks the retained zero and the accepted count, reads the incremented
 word from the worker's final table and returns zero after 178 raw
 transitions and 138 ticks. The probes checked 12 wake paths, four
 sufficient budgets, all 138 smaller ones, five cursors and two wrong
-continuations. Scheduling, cooperative wake and registry reclamation
-remain separate models.
+continuations.
+
+[The joint return](../formal/lean/audit/S1/HostCellFiniteDropResult.lean)
+executes each drop on the parent reached by the comparison. The live
+task table and heap agree between the drops and at return. The mutex
+remains present after releasing the counter. After releasing the mutex
+both cells are gone and the allocation cursor is unchanged.
+[The late polls](../formal/lean/audit/S1/HostCellFiniteDropPaths.lean)
+use the completed worker's table. [The retry](../formal/lean/audit/S1/HostCellFiniteDropRetry.lean)
+uses the second poll's table after the cooperative wake. The probe
+replayed all four orders with three assignments of wrapper names,
+refused four pools with a live worker and rejected twelve edits to the
+handles, identities or budget. Wake delivery remains a separate model.
 
 [Complete input lines](../formal/lean/audit/S1/HostCellCompleteProgram.lean)
 use the first newline of an admitted positive read. In both task
@@ -34582,7 +34607,27 @@ establishes the original postconditions and runtime ownership.
 claims, 48 cases with missing hypotheses, eight contract edits, two
 exchanged definitions and a divisor change that altered the output.
 
-The audit checked 1,067 theorem declarations. The production printer and
+[The field proof](../formal/lean/audit/S1/DataErasedVarintVerify.lean)
+discharges 25 body questions and three instantiated lemma laws for
+prost's `varint_field_roundtrip`. It checks all 11 specification
+equations used by the proof, including the
+[recursive value and stopping position](../formal/lean/audit/S1/DataErasedVarintValues.lean)
+and the [canonicality and frame predicates](../formal/lean/audit/S1/DataErasedVarintPredicates.lean).
+The proof shows that writing the value leaves the key intact.
+It uses the two read contracts to prove the returned values and
+positions on the successful paths and exclude the error branches.
+
+The remaining premise for execution is validity of the 149 generated
+questions for five callees. For every field number from 1 through
+536870911 and every `u64` payload, that premise gives return of `true`
+on the original Core with enough resources, together with runtime
+ownership and the source postcondition.
+[The field probe](../formal/lean/audit/S1/DataErasedVarintProbe.lean)
+checked 15 returns and 45 limits. It rejected 28 false claims,
+28 missing contexts, two missing contracts, 11 exchanged specification
+bodies and a multiplier change that made the round trip return `false`.
+
+The audit checked 1,332 theorem declarations. The production printer and
 the Lean generator agreed on 250 ordered body questions, including
 155 for prost, 40 for Echo, 11 for `amount::digit_count`
 and 44 across the five fixtures. The probes checked seven further
@@ -34590,10 +34635,11 @@ branch sites, 24 scalar goals, four executions and 22 rejected edits.
 [The runtime probe](../formal/lean/audit/S1/DataErasedRuntimeProbe.lean)
 checked 196 returns, 1,316 budget limits and 75 digit counts. It
 rejected 14 edits that still decoded. The compiler replayed 1,408
-prost, 502 amount and 52 fixture obligations. The 25 body questions
-and three lemma laws for `varint_field_roundtrip` remain open. Further
-work includes general bindings inside proof blocks, assumptions, other
-steps in quantified proofs, pattern matching and package proofs.
+prost, 502 amount and 52 fixture obligations. The field's open callees
+are `put_varint` (59 questions), `read_varint` (31), `put_key` (13),
+`varint_scan` (14) and `varint_fold` (32). Further work includes general
+bindings inside proof blocks, assumptions, other steps in quantified
+proofs, pattern matching and package proofs.
 
 ### Remaining source-soundness work
 
