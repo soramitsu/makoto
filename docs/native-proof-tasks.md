@@ -19743,7 +19743,7 @@ python3 -B "$audit/host_heap_stack.py" --jobs 3 --work /tmp/s1-heap-stack \
 ```
 
 [The call and allocation replay](../formal/lean/audit/S1/real_goals.md#allocation-across-ordinary-calls)
-audited 583 declarations. The compiled `nest` and `wrap` case exercised
+audited 584 declarations. The compiled `nest` and `wrap` case exercised
 all four answer pairs at five signed inputs. It matched 20 sequences of
 effects and 20 complete byte runs, rejected 12 static edits, 60
 short budgets, shallow entry and missing identity stock. The vector
@@ -19805,7 +19805,7 @@ python3 -B "$audit/host_heap_bounds.py" --jobs 3 --work /tmp/s1-heap-bounds \
 ```
 
 [The budget and source contract replay](../formal/lean/audit/S1/real_goals.md#comparing-depth-and-steps-in-the-mixed-machine)
-audited 285 declarations. One required return budget per input
+audited 301 declarations. One required return budget per input
 suffices for a terminating function. The comparison uses all positive
 equal step and depth pairs for a function allowed to diverge.
 [The source example](../formal/lean/audit/S1/HostHeapPost.mkt) had
@@ -19818,10 +19818,17 @@ with the production generator remain open.
 [The nested package theorem](../formal/lean/audit/S1/HostHeapAcrossPackage.lean)
 checks all five compiled bodies, including callers with an owned
 argument. It derives the package goals and contracts for every
-allocation cursor. The automatic check requires empty postcondition
-lists. The table theorem instead takes proofs of the source clauses.
-The probe checked 450 budgets and rejected 20 edits, exhausted scan
-fuel and two byte changes.
+allocation cursor. The probe checked 450 budgets and rejected 20
+edits, exhausted scan fuel and two byte changes.
+
+[The exclusive-slice proof](../formal/lean/audit/S1/HostHeapAcrossLoan.lean)
+accepts source clauses equating each returned slice length with its
+own input length. [The two-loan example](../formal/lean/audit/S1/HostHeapAcrossLoan.mkt)
+passed all four native obligations. The Lean check covered 64 executions,
+256 nested allocation checks, 192 short budgets, 12 invalid clauses
+and four invalid inputs. Comparing the left slice with the old right
+length in source failed at the first postcondition. This proof allows
+updates to the elements. Other postconditions require separate proofs.
 
 #### Completing a scheduled pair of source calls
 

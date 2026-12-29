@@ -25,6 +25,7 @@ structure Success (p : Schema.Program) (f : Func) (a : HostBox.Request obs) (cos
   tape : out.memory.host.tape = a.tape
   result : Static.Has p false f.ret out.value
   lengths : StaticFlow.Origin.lengths ⟨f,a.args⟩ p out.memory.host.calls
+  intact : ∀ k ∈ Calls.mutsOf f, Calls.intact p f out.memory.host.calls.live.store k = true
   distinct : (out.value.owners ++ Calls.engine.books out.memory.host.calls).Nodup
   issued : ∃ ids, (HostBox.start a f store).stock = ids ++ out.memory.stock ∧
     BoxOracle.grants a.oracle out.memory.next = BoxOracle.grants a.oracle a.next + ids.length ∧
@@ -78,6 +79,11 @@ theorem fromBytes (read : Raw.decodeAll bytes = some p) (index : p.fns[a.fid]? =
   have value : Static.Has p false f.ret v := by
     simp only [Calls.finish,Machine.put,active.fn,Bool.and_eq_true] at final
     exact Static.fitsHas final.2.1
+  have intact (k : Nat) (lent : k ∈ Calls.mutsOf f) : Calls.intact p f out k = true := by
+    rw [← active.back] at lent
+    obtain ⟨⟨k,q⟩,member,rfl⟩ := List.mem_map.mp lent
+    simp only [Calls.finish,Machine.put,active.fn,Bool.and_eq_true] at final
+    exact List.all_eq_true.mp final.2.2 (k,q) member
   obtain ⟨next,found,_⟩ := Series.head atEnd
   have room : before.ticks < a.budget.steps := by change 0+r.ticks < _; omega
   have last := lastStep (c := before) (k := []) (b := a.budget) rfl found room rfl returns
@@ -88,7 +94,7 @@ theorem fromBytes (read : Raw.decodeAll bytes = some p) (index : p.fns[a.fid]? =
     HostBox.fresh distinct a.oracle a.next a.fuel
   obtain ⟨_,unique,issued,stock',count,perm⟩ := HostReserve.owners fresh ran
   refine ⟨Raw.uniqueAt read,_,_,_,opening.trans ran,initial,prep,HostReserve.correct fresh ran,
-    ?_,?_,rfl,rfl,rfl,value,lengths,unique,⟨issued,stock',count,?_⟩,frame.shape,?_,?_⟩
+    ?_,?_,rfl,rfl,rfl,value,lengths,intact,unique,⟨issued,stock',count,?_⟩,frame.shape,?_,?_⟩
   · change 0+r.ticks+1 = r.ticks+1; omega
   · change (hist ++ [result]).length = r.ticks+1
     simp [size]

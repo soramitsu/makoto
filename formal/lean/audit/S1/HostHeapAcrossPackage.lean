@@ -1,6 +1,5 @@
-import HostHeapAcrossEntry
+import HostHeapAcrossLoan
 import HostHeapDepthPackage
-import HostHeapSeriesGoals
 
 /-! Check all ordinary bodies independently. The cost of each body
     includes every dynamic call it makes. A single successful budget
@@ -18,7 +17,7 @@ variable [Raw.Full.Goal.Meaning] {p : Schema.Program} {f : Func} {a : VC.Input}
 theorem generate (read : Raw.decodeAll bytes = some p)
     (index : p.fns[a.fid]? = some f) (fn : f.body = some code)
     (ok : measure p f n = some cost) (good : Static.Admissible p f a.args)
-    (post : Series.Clauses p f a.args)
+    (post : Series.Clauses p f a.args ∨ f.ensures.all (sameLength f) = true)
     (time : cost.ticks ≤ a.budget.steps) (depth : cost.depth ≤ a.budget.depth) :
     VC.Package.goals p a obs false (VC.Package.promises a.args) := by
   obtain ⟨r,checked,bound⟩ := Option.map_eq_some_iff.mp ok
@@ -43,12 +42,15 @@ theorem generate (read : Raw.decodeAll bytes = some p)
   change VC.accept false (VC.Bound.visiblePost (VC.Package.promises a.args) p f)
     (drive machine (HostReserve.engine obs oracle) p f a.budget fuel c (HostBox.start req f store))
   rw [← start,ran]
-  exact post _ _ success.result success.lengths
+  rcases post with clauses|loans
+  · exact clauses _ _ success.result success.lengths
+  · exact loanPost good success.lengths success.intact loans
 
 def Table (p : Schema.Program) :=
   ∀ (i : Nat) (f : Func) (code : Block), p.fns[i]? = some f → f.body = some code →
     ∃ n cost, measure p f n = some cost ∧
-      ∀ args, Static.Admissible p f args → Raw.Full.Goal.Requires p f args → Series.Clauses p f args
+      ∀ args, Static.Admissible p f args → Raw.Full.Goal.Requires p f args →
+        Series.Clauses p f args ∨ f.ensures.all (sameLength f) = true
 
 theorem goals (read : Raw.decodeAll bytes = some p)
     (decl : Bridge.declarations p = true) (hosts : GateRaw.Drive.bodyless p = true)
@@ -68,11 +70,11 @@ theorem goals (read : Raw.decodeAll bytes = some p)
     intro b pos depth time obs world
     exact VC.Bound.exactCheck.mpr ((rectangle obs world b pos).2 depth time)
 
-/-- Automatic checking omits no body. A postcondition on a definition
-    requires the separate clause proof in Table. -/
+/-- Automatic checking covers each executable body and each exclusive
+    slice length promise. Other postconditions need the separate proof in Table. -/
 def accepts (p : Schema.Program) (n : Nat) : Bool :=
   Bridge.declarations p && GateRaw.Drive.bodyless p &&
-    p.fns.all fun f => f.body.isNone || (f.ensures.isEmpty && (measure p f n).isSome)
+    p.fns.all fun f => f.body.isNone || (f.ensures.all (sameLength f) && (measure p f n).isSome)
 
 def verify (bytes : List UInt8) (n : Nat) : Option Schema.Program := do
   let p ← Raw.decodeAll bytes
@@ -88,12 +90,9 @@ theorem certified (ok : verify bytes n = some p) :
   have all : Table p := by
     intro i f code idx fn
     have good := List.all_eq_true.mp checked f (List.mem_of_getElem? idx)
-    simp only [fn,Option.isNone_some,Bool.false_or,Bool.and_eq_true,List.isEmpty_iff,
-      Option.isSome_iff_exists] at good
-    obtain ⟨none,cost,scanOk⟩ := good
-    refine ⟨n,cost,scanOk,?_⟩
-    intro args _ _ m v _ _ c member
-    simp [none] at member
+    simp only [fn,Option.isNone_some,Bool.false_or,Bool.and_eq_true,Option.isSome_iff_exists] at good
+    obtain ⟨loans,cost,scanOk⟩ := good
+    exact ⟨n,cost,scanOk,fun _ _ _ => .inr loans⟩
   have run := goals read decl hosts all
   exact ⟨Raw.uniqueAt read,fun k => ⟨run k,VC.Package.equivalent.mp (run k)⟩⟩
 

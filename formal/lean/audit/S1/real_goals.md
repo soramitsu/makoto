@@ -3146,8 +3146,12 @@ establish a sufficient bound.
 [The nested package check](HostHeapAcrossPackage.lean) applies the
 computed bounds independently to every body. It uses the same decoded
 program to prove the package goals and contracts at any allocation
-cursor. Nonempty postconditions need a separate proof that the
-returned value and loan lengths establish the clauses.
+cursor. [The loan rule](HostHeapAcrossLoan.lean) checks the decoded
+postcondition, links its current and old operands to the same
+exclusive parameter and proves the equality on logical images of
+typed slice values. The probe checks two distinct mutable slices
+through four allocations and a negative source edit comparing the
+wrong lengths. Other postconditions still need a separate proof.
 
 [The box package check](HostHeapSeriesPackage.lean) covers all
 executable functions. Direct allocations need depth one. A helper
