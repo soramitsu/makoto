@@ -53,7 +53,12 @@ EOF
 "$driver" locked "$tmp" "$tmp/pin" > "$tmp/input"
 "$driver" build-locked "$tmp" "$tmp/pin" > "$tmp/normal.c"
 "$checked" < "$tmp/input" > "$tmp/checked.c"
-[ "$(grep -c '^m_bool admitted=1;' "$tmp/checked.c")" = 33 ]
+# path (51), fs (10), json_text (30) and their shared bytes dependency (59).
+examples=$(grep -c '^m_bool admitted=1;' "$tmp/checked.c" || :)
+if [ "$examples" != 150 ]; then
+    echo "File and path imports emitted $examples of 150 expected examples." >&2
+    exit 1
+fi
 for mode in normal checked; do
     "${CC:-cc}" -std=c11 -Werror=return-type "$tmp/$mode.c" -o "$tmp/program"
     mkdir "$tmp/$mode"
@@ -76,4 +81,4 @@ reject 's/Ok(content) => {/Ok(content) => { vec_clear(\&mut content);/'
 reject 's/let value = compact(\&data);/let value: Option<Vec<u8>> = Some(data);/'
 reject 's/let again = read(\&location, 7);/let again: Result<Vec<u8>, i64> = Ok(data);/'
 reject 's/uses fs, alloc {/uses alloc {/'
-echo 'File and path results, JSON compaction, 33 examples and seven ownership and effect refusals passed.'
+echo "File and path results, JSON compaction, $examples examples and seven ownership and effect refusals passed."

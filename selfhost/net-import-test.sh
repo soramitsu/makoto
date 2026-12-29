@@ -37,7 +37,11 @@ EOF
 grep -q '^#file __std_net$' "$tmp/input"
 "$driver" build-locked "$tmp" "$tmp/pin" > "$tmp/normal.c"
 "$checked" < "$tmp/input" > "$tmp/checked.c"
-[ "$(grep -c '^m_bool admitted=1;' "$tmp/checked.c")" = 6 ]
+examples=$(grep -c '^m_bool admitted=1;' "$tmp/checked.c" || :)
+if [ "$examples" != 13 ]; then
+    echo "Standard TCP client emitted $examples of 13 expected examples." >&2
+    exit 1
+fi
 for mode in normal checked; do
     "${CC:-cc}" -std=c11 -Werror=return-type "$tmp/$mode.c" -o "$tmp/program"
     "$tmp/program"
@@ -59,4 +63,4 @@ sed '/^net = true$/d' "$tmp/Kamotsu.toml" > "$tmp/revised"
 mv "$tmp/revised" "$tmp/Kamotsu.toml"
 if "$driver" locked "$tmp" "$tmp/pin" > "$tmp/no-cap" 2>&1; then exit 1; fi
 if "$driver" freeze "$tmp" "$tmp/missing" > "$tmp/no-cap" 2>&1; then exit 1; fi
-echo 'Standard TCP client passed locked builds, six examples, five invalid clients and two capability controls.'
+echo "Standard TCP client passed locked builds, $examples examples, five invalid clients and two capability controls."
